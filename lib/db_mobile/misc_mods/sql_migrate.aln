@@ -290,17 +290,17 @@
         (concat-vals-loop a b (fx+ i 1) na n (vec-set out i v)))))
 
   ;; Integer and string keys are disjoint in the map's key space.
-  (type JoinKey (or i64 str))
+  (type ValueKey (or i64 str))
 
   ;; Integers already have a canonical immediate key; other known values retain the original string keys.
-  (def- join-key ((v dbt/DbVal)) -> (? JoinKey)
+  (def- join-key ((v dbt/DbVal)) -> (? ValueKey)
     (match v
       ((dbt/DbInt n) n)
       (_ (if (unknown-val-p v) nil (dbval-key v)))))
 
   ;; Prepend right rows in reverse scan order so buckets are ready to probe without sorting their keys.
   (def- build-right-hash ((rs (list dbt/DbRow)) (rcol i64)
-                          (hm (!map JoinKey (list (vec dbt/DbVal))))) -> (map JoinKey (list (vec dbt/DbVal)))
+                          (hm (!map ValueKey (list (vec dbt/DbVal))))) -> (map ValueKey (list (vec dbt/DbVal)))
     (if (null rs)
       hm
       (let* ((r (dbt/dbrow-vals (car rs)))
@@ -321,7 +321,7 @@
          (emit-join-matches lv (cdr ms) na (fx- rem 1) (cons row acc))))))
 
   ;; Probe left rows against pre-ordered right hash table to produce equi-joined rows (NULL and NaN keys never match).
-  (def- probe-left-join ((ls (list dbt/DbRow)) (lcol i64) (hm (map JoinKey (list (vec dbt/DbVal))))
+  (def- probe-left-join ((ls (list dbt/DbRow)) (lcol i64) (hm (map ValueKey (list (vec dbt/DbVal))))
                          (rem i64) (acc (list (vec dbt/DbVal)))) -> (res/Result (list (vec dbt/DbVal)) SqlErr)
     (if (null ls)
       (res/Ok (reverse acc))
@@ -335,10 +335,6 @@
               (res/Err (SqlBudgetExceeded))
               (probe-left-join (cdr ls) lcol hm left out)))))))
 
-  ;; Extract `(vec DbVal)` list from a `qr/QryResult` (tail-rec).
-  (def- qry-rows-to-vecs ((rs (list dbt/DbRow)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (null rs) (reverse acc) (qry-rows-to-vecs (cdr rs) (cons (dbt/dbrow-vals (car rs)) acc))))
-
   ;; Scan an already resolved table in order without projecting its rows into a second list.
   (def- snap-table-dbrows ((snap en/DbSnap) (tid i64) (max-rows i64)) -> (res/Result (list dbt/DbRow) SqlErr)
     (if (fx<= max-rows 0)
@@ -348,11 +344,6 @@
                           (qr/make-qrybudget 5000000 16777216 max-rows))
         ((res/Err _) (res/Err (SqlBudgetExceeded)))
         ((res/Ok qr0) (res/Ok (qr/qryresult-rows qr0))))))
-
-  ;; The rest of the SQL pipeline consumes value vectors, not full rows.
-  (def- snap-table-rows ((snap en/DbSnap) (tid i64) (max-rows i64)) -> (res/Result (list (vec dbt/DbVal)) SqlErr)
-    (with-ok rows (snap-table-dbrows snap tid max-rows)
-      (res/Ok (qry-rows-to-vecs rows nil))))
 
   ;; Multi-table hash INNER EQUI-JOIN on `left-tid.left-col = right-tid.right-col` over snapshot `snap`.
   (def join-tables-equi ((snap en/DbSnap) (left-tid i64) (left-col i64) (right-tid i64) (right-col i64)
@@ -379,6 +370,15 @@
       (strbuf-to-str sb)
       (let ((vk (dbval-key (row-col-or-null rv (car gcols)))))
         (build-group-key rv (cdr gcols) (strbuf-push-str! (strbuf-push-u32! sb (len vk)) vk)))))
+
+  ;; A single column needs no length prefix. Grouping retains NULL and NaN keys.
+  (def- group-key ((rv (vec dbt/DbVal)) (gcols (list i64))) -> ValueKey
+    (cond
+      ((null gcols) "")
+      ((null (cdr gcols))
+       (let ((v (row-col-or-null rv (car gcols))))
+         (match v ((dbt/DbInt n) n) (_ (dbval-key v)))))
+      (t (build-group-key rv gcols (strbuf-new 32)))))
 
   ;; Save the first row's original key values only when creating a group.
   (def- group-key-values ((rv (vec dbt/DbVal)) (gcols (list i64)) (i i64) (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
@@ -446,11 +446,11 @@
 
   ;; Group rows `rs` by multi-column keys `gcols` and compute `aggs` in O(R * A) time (tail-rec, deterministic key order).
   (def- group-rows-loop ((rs (list (vec dbt/DbVal))) (gcols (list i64)) (ng i64) (aggs (list SqlAggKind))
-                         (na i64) (gm (!map str SqlGroupRow)) (ord (list str))) -> (list SqlGroupRow)
+                         (na i64) (gm (!map ValueKey SqlGroupRow)) (ord (list ValueKey))) -> (list SqlGroupRow)
     (if (null rs)
-      (collect-groups (reverse ord) gm nil)
+      (collect-groups ord gm nil)
       (let* ((rv (car rs))
-             (ks (build-group-key rv gcols (strbuf-new 32)))
+             (ks (group-key rv gcols))
              (ex (get-or gm ks nil))
              (prev (if (null ex) nil (sqlgrouprow-aggs ex)))
              (keys (if (null ex) (group-key-values rv gcols 0 (vec-make ng (dbt/DbNull))) (sqlgrouprow-keys ex)))
@@ -458,9 +458,9 @@
         (group-rows-loop (cdr rs) gcols ng aggs na (put gm ks (make-sqlgrouprow keys out))
                          (if (null ex) (cons ks ord) ord)))))
 
-  ;; Extract `SqlGroupRow` list in insertion order `ks` (tail-rec).
-  (def- collect-groups ((ks (list str)) (gm (map str SqlGroupRow)) (acc (list SqlGroupRow))) -> (list SqlGroupRow)
-    (if (null ks) (reverse acc) (collect-groups (cdr ks) gm (cons (get gm (car ks)) acc))))
+  ;; Prepend groups from the reverse insertion order to restore first-seen order.
+  (def- collect-groups ((ks (list ValueKey)) (gm (map ValueKey SqlGroupRow)) (acc (list SqlGroupRow))) -> (list SqlGroupRow)
+    (if (null ks) acc (collect-groups (cdr ks) gm (cons (get gm (car ks)) acc))))
 
   ;; Multi-column GROUP BY over arbitrary row tuples `rows`, returning one `SqlGroupRow` per distinct composite key.
   (def group-rows-multi ((rows (list (vec dbt/DbVal))) (gcols (list i64))
@@ -490,27 +490,26 @@
   (def- scan-ident ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (ident-ch-p (byte s i))) (scan-ident s (fx+ i 1) n) i))
 
-  ;; Tokenize SQL query string into flat token list (single-quoted literals prefixed with `'` to keep string type).
+  ;; Tokenize SQL, retaining the opening quote as the string-token tag.
   (def- tok-sql ((s str) (i i64) (n i64) (acc (list str))) -> (res/Result (list str) SqlErr)
-    (cond
-      ((fx>= i n) (res/Ok (reverse acc)))
-      ((_cu/ws? (byte s i)) (tok-sql s (fx+ i 1) n acc))
-      ((fx= (byte s i) 39)
-       (let* ((pr (scan-qstr s (fx+ i 1) n (strbuf-new 16)))
-              (qs (car pr)))
-         (if (null qs)
-           (res/Err (SqlParseErr))
-           (tok-sql s (cdr pr) n (cons (cat "'" qs) acc)))))
-      ((or (fx= (byte s i) 44) (fx= (byte s i) 40) (fx= (byte s i) 41) (fx= (byte s i) 42) (fx= (byte s i) 59))
-       (tok-sql s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))
-      ((or (fx= (byte s i) 61) (fx= (byte s i) 60) (fx= (byte s i) 62) (fx= (byte s i) 33))
-       (if (and (fx< (fx+ i 1) n) (or (fx= (byte s (fx+ i 1)) 61) (fx= (byte s (fx+ i 1)) 62)))
-         (tok-sql s (fx+ i 2) n (cons (sub s i (fx+ i 2)) acc))
-         (tok-sql s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))
-      ((ident-ch-p (byte s i))
-       (let ((e (scan-ident s i n)))
-         (tok-sql s e n (cons (sub s i e) acc))))
-      (t (res/Err (SqlParseErr)))))
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (let* ((c (byte s i)) (next (fx+ i 1)))
+        (cond
+          ((_cu/ws? c) (tok-sql s next n acc))
+          ((fx= c 39)
+           (let* ((pr (scan-qstr s next n (strbuf-push-byte! (strbuf-new 16) 39))) (qs (car pr)))
+             (if (null qs) (res/Err (SqlParseErr)) (tok-sql s (cdr pr) n (cons qs acc)))))
+          ((or (fx= c 44) (fx= c 40) (fx= c 41) (fx= c 42) (fx= c 59))
+           (tok-sql s next n (cons (sub s i next) acc)))
+          ((or (fx= c 61) (fx= c 60) (fx= c 62) (fx= c 33))
+           (let* ((c2 (if (fx< next n) (byte s next) 0))
+                  (end (if (or (fx= c2 61) (fx= c2 62)) (fx+ next 1) next)))
+             (tok-sql s end n (cons (sub s i end) acc))))
+          ((ident-ch-p c)
+           (let ((end (scan-ident s next n)))
+             (tok-sql s end n (cons (sub s i end) acc))))
+          (t (res/Err (SqlParseErr)))))))
 
   ;; ASCII uppercase helper for case-insensitive SQL keyword matching.
   (def- up-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -602,7 +601,7 @@
       ((sql-keyword-p tok "NULL") (res/Ok (dbt/DbNull)))
       ((sql-keyword-p tok "TRUE") (res/Ok (dbt/DbBool t)))
       ((sql-keyword-p tok "FALSE") (res/Ok (dbt/DbBool nil)))
-      ((dec-real-tok-p tok 0 (len tok) nil 0 0)
+      ((and (fx>= (bytes-find-byte tok 0 46) 0) (dec-real-tok-p tok 0 (len tok) nil 0 0))
        (let ((rv (f64 tok)))
          (if (and (f64= rv rv) (f64= (f64- rv rv) 0.0))
            (res/Ok (dbt/DbReal (if (f64= rv 0.0) 0.0 rv)))
@@ -611,35 +610,33 @@
        (let ((iv (parse-i64-tok tok 0 (len tok) nil 0 nil)))
          (if (null iv) (res/Err (SqlBadExpr)) (res/Ok (dbt/DbInt iv)))))))
 
-  ;; Evaluate single WHERE comparison `(col-idx, op, lit)` against row `rv` with Kleene 3-valued NULL/NaN semantics:
-  ;; ordinary comparisons (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`) evaluate to false/UNKNOWN whenever either operand is NULL or NaN;
-  ;; `IS_NULL` / `IS_NOT_NULL` test NULL membership explicitly.
-  (def- eval-where-cmp ((rv (vec dbt/DbVal)) (cidx i64) (op str) (lit dbt/DbVal)) -> bool
+  ;; Positive masks encode which outcomes of dbval-compare satisfy a predicate.
+  ;; Negative codes test NULL directly. Every ordinary comparison with NULL or NaN is UNKNOWN.
+  (def- eval-where-cmp ((rv (vec dbt/DbVal)) (cidx i64) (op i64) (lit dbt/DbVal)) -> bool
     (let ((v (vec-ref rv cidx)))
       (cond
-        ((equal op "IS_NULL") (match v ((dbt/DbNull) t) (_ nil)))
-        ((equal op "IS_NOT_NULL") (match v ((dbt/DbNull) nil) (_ t)))
+        ((fx< op 0)
+         (eq (fx= op -1) (match v ((dbt/DbNull) t) (_ nil))))
         ((or (unknown-val-p v) (unknown-val-p lit)) nil)
-        (t
-         (cond
-           ((equal op "=") (fx= (cmp-dbval v lit) 0))
-           ((or (equal op "!=") (equal op "<>")) (not (fx= (cmp-dbval v lit) 0)))
-           ((equal op "<") (fx< (cmp-dbval v lit) 0))
-           ((equal op "<=") (fx<= (cmp-dbval v lit) 0))
-           ((equal op ">") (fx> (cmp-dbval v lit) 0))
-           ((equal op ">=") (fx>= (cmp-dbval v lit) 0))
-           (t nil))))))
+        (t (not (fx= (fxand op (fxshl 1 (fx+ (cmp-dbval v lit) 1))) 0))))))
 
-  ;; Filter rows by conjunctive WHERE predicates `((cidx . (op . lit)) ...)` (tail-rec).
-  (def- row-matches-preds ((rv (vec dbt/DbVal)) (ps (list (pair i64 (pair str dbt/DbVal))))) -> bool
-    (cond
-      ((null ps) t)
-      ((eval-where-cmp rv (car (car ps)) (car (cdr (car ps))) (cdr (cdr (car ps))))
-       (row-matches-preds rv (cdr ps)))
-      (t nil)))
+  ;; Filter rows by conjunctive WHERE predicates (column index, comparison code, literal).
+  (def- row-matches-preds ((rv (vec dbt/DbVal)) (ps (list (pair i64 (pair i64 dbt/DbVal))))) -> bool
+    (or (null ps)
+        (let* ((p (car ps)) (test (cdr p)))
+          (and (eval-where-cmp rv (car p) (car test) (cdr test))
+               (row-matches-preds rv (cdr ps))))))
+
+  ;; Filter during scan-row conversion, so rejected rows never enter the second list.
+  (def- qry-rows-to-vecs ((rs (list dbt/DbRow)) (ps (list (pair i64 (pair i64 dbt/DbVal))))
+                          (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rs)
+      (reverse acc)
+      (let ((row (dbt/dbrow-vals (car rs))))
+        (qry-rows-to-vecs (cdr rs) ps (if (row-matches-preds row ps) (cons row acc) acc)))))
 
   ;; Filter row list by WHERE predicate list (tail-rec).
-  (def- filter-rows ((rs (list (vec dbt/DbVal))) (ps (list (pair i64 (pair str dbt/DbVal))))
+  (def- filter-rows ((rs (list (vec dbt/DbVal))) (ps (list (pair i64 (pair i64 dbt/DbVal))))
                      (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (cond
       ((null rs) (reverse acc))
@@ -700,9 +697,16 @@
          (t (parse-sel-items (cdr ts) nil (cons (reverse cur) acc) (fx+ cnt 1)))))
       (t (parse-sel-items (cdr ts) (cons (car ts) cur) acc cnt))))
 
-  ;; True iff op is a supported binary SQL WHERE comparison operator.
-  (def- valid-where-op-p ((op str)) -> bool
-    (or (equal op "=") (equal op "!=") (equal op "<>") (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")))
+  ;; Compile an ordinary comparison to a mask for less (1), equal (2), and greater (4).
+  (def- where-op-mask ((op str)) -> i64
+    (cond
+      ((equal op "=") 2)
+      ((or (equal op "!=") (equal op "<>")) 5)
+      ((equal op "<") 1)
+      ((equal op "<=") 3)
+      ((equal op ">") 4)
+      ((equal op ">=") 6)
+      (t 0)))
 
   ;; Bind a column index directly, preserving the two lookup errors.
   (defmacro with-col (idx cols name body)
@@ -721,8 +725,8 @@
          (res/Ok (cons (reverse acc#) rest#)))))
 
   ;; Parse WHERE predicates up to the next clause, preserving the predicate limit.
-  (def- parse-where ((ts (list str)) (cols (list str)) (acc (list (pair i64 (pair str dbt/DbVal)))) (cnt i64))
-      -> (res/Result (pair (list (pair i64 (pair str dbt/DbVal))) (list str)) SqlErr)
+  (def- parse-where ((ts (list str)) (cols (list str)) (acc (list (pair i64 (pair i64 dbt/DbVal)))) (cnt i64))
+      -> (res/Result (pair (list (pair i64 (pair i64 dbt/DbVal))) (list str)) SqlErr)
     (cond
       ((fx>= cnt (SQL-MAX-WHERE-PREDS)) (res/Err (SqlBudgetExceeded)))
       ((or (null ts) (null (cdr ts)) (null (cdr (cdr ts)))) (res/Err (SqlParseErr)))
@@ -734,14 +738,16 @@
               (let ((kw (car operand)) (rest (cdr operand)))
                 (cond
                   ((sql-keyword-p kw "NULL")
-                   (next-predicate rest (cons cidx (cons "IS_NULL" (dbt/DbNull))) acc cols cnt))
+                   (next-predicate rest (cons cidx (cons -1 (dbt/DbNull))) acc cols cnt))
                   ((and (sql-keyword-p kw "NOT") (not (null rest)) (sql-keyword-p (car rest) "NULL"))
-                   (next-predicate (cdr rest) (cons cidx (cons "IS_NOT_NULL" (dbt/DbNull))) acc cols cnt))
+                   (next-predicate (cdr rest) (cons cidx (cons -2 (dbt/DbNull))) acc cols cnt))
                   (t (res/Err (SqlParseErr))))))
-             ((not (valid-where-op-p op)) (res/Err (SqlParseErr)))
              (t
-              (with-ok value (parse-sql-lit (car operand))
-                (next-predicate (cdr operand) (cons cidx (cons op value)) acc cols cnt)))))))))
+              (let ((mask (where-op-mask op)))
+                (if (fx= mask 0)
+                  (res/Err (SqlParseErr))
+                  (with-ok value (parse-sql-lit (car operand))
+                    (next-predicate (cdr operand) (cons cidx (cons mask value)) acc cols cnt)))))))))))
 
   ;; Parse comma-separated column names for `GROUP BY` capped at SQL-MAX-GROUP-COLS (tail-rec).
   (def- parse-group-cols ((ts (list str)) (cols (list str)) (acc (list i64)) (cnt i64))
@@ -756,6 +762,13 @@
              (parse-group-cols (cdr rest) cols acc1 (fx+ cnt 1))
              (res/Ok (cons (reverse acc1) rest))))))))
 
+  ;; Build a canonical aggregate label in one buffer, preserving the argument spelling.
+  (def- agg-label ((fn str) (arg str)) -> str
+    (let* (((buf !strbuf) (strbuf-new (fx+ 2 (fx+ (len fn) (len arg)))))
+           ((head !strbuf) (strbuf-push-str! buf fn))
+           ((body !strbuf) (strbuf-push-str! (strbuf-push-byte! head 40) arg)))
+      (strbuf-to-str (strbuf-push-byte! body 41))))
+
   ;; Parse one SELECT projection item into `(is-agg? . (label . (col-or-agg)))` where `agg-code`: 0=col, 1=COUNT, 2=SUM, 3=MIN, 4=MAX.
   (def- parse-one-proj ((it (list str)) (cols (list str))) -> (res/Result (pair str (pair i64 i64)) SqlErr)
     (cond
@@ -764,15 +777,20 @@
        (with-col cidx cols (car it)
          (res/Ok (cons (car it) (cons 0 cidx)))))
       ((and (fx= (len it) 4) (equal (nth 1 it) "(") (equal (nth 3 it) ")"))
-       (let* ((fn (up (nth 0 it)))
+       (let* ((tok (car it))
               (arg (nth 2 it))
-              (ac (cond ((equal fn "COUNT") 1) ((equal fn "SUM") 2) ((equal fn "MIN") 3) ((equal fn "MAX") 4) (t -1))))
+              (fn (cond ((sql-keyword-p tok "COUNT") "COUNT")
+                        ((sql-keyword-p tok "SUM") "SUM")
+                        ((sql-keyword-p tok "MIN") "MIN")
+                        ((sql-keyword-p tok "MAX") "MAX")
+                        (t ""))))
          (cond
-           ((fx< ac 0) (res/Err (SqlBadExpr)))
-           ((and (fx= ac 1) (equal arg "*")) (res/Ok (cons "COUNT(*)" (cons 1 -1))))
+           ((fx= (len fn) 0) (res/Err (SqlBadExpr)))
+           ((and (equal fn "COUNT") (equal arg "*")) (res/Ok (cons "COUNT(*)" (cons 1 -1))))
            (t
             (with-col cidx cols arg
-              (res/Ok (cons (cat fn (cat "(" (cat arg ")"))) (cons ac cidx))))))))
+              (let ((ac (cond ((equal fn "COUNT") 1) ((equal fn "SUM") 2) ((equal fn "MIN") 3) (t 4))))
+                (res/Ok (cons (agg-label fn arg) (cons ac cidx)))))))))
       (t (res/Err (SqlParseErr)))))
 
   ;; Parse all SELECT projection items (tail-rec).
@@ -816,7 +834,7 @@
 
   ;; Compile grouped SELECT projection plan into `(kind . pos)` pairs (`kind=0` -> group key slot, `kind=1` -> agg slot).
   ;; Fails closed with `SqlBadExpr` if any non-aggregated SELECT item is absent from `GROUP BY` or uses `*`.
-  (def- build-group-proj-plan ((ps (list (pair str (pair i64 i64)))) (gmap (map i64 i64)) (aidx i64)
+  (def- build-group-proj-plan ((ps (list (pair str (pair i64 i64)))) (gmap (? (map i64 i64))) (aidx i64)
                                (acc (list (pair i64 i64)))) -> (res/Result (list (pair i64 i64)) SqlErr)
     (if (null ps)
       (res/Ok (reverse acc))
@@ -825,7 +843,7 @@
         (cond
           ((fx< ac 0) (res/Err (SqlBadExpr)))
           ((fx= ac 0)
-           (let ((gp (get-or gmap ci -1)))
+           (let ((gp (if (null gmap) -1 (get-or gmap ci -1))))
              (if (fx< gp 0)
                (res/Err (SqlBadExpr))
                (build-group-proj-plan (cdr ps) gmap aidx (cons (cons 0 gp) acc)))))
@@ -871,7 +889,7 @@
   ;; Parse ORDER BY target expression (`col` or `FN(arg)`), returning `(values label rest-tokens)`.
   (def- parse-order-key ((ts (list str))) -> (values str (list str))
     (if (and (fx>= (len ts) 4) (equal (nth 1 ts) "(") (equal (nth 3 ts) ")"))
-      (values (cat (up (nth 0 ts)) (cat "(" (cat (nth 2 ts) ")"))) (cdr (cdr (cdr (cdr ts)))))
+      (values (agg-label (up (car ts)) (nth 2 ts)) (cdr (cdr (cdr (cdr ts)))))
       (values (car ts) (cdr ts))))
 
   ;; In explicit projections an identical label denotes the same expression, regardless of repetition.
@@ -929,11 +947,10 @@
   (def- finish-grouped ((rows (list (vec dbt/DbVal))) (projs (list (pair str (pair i64 i64))))
                         (gcols (list i64)) (aggs (list SqlAggKind)) (rest (list str)) (implicit bool))
       -> (res/Result SqlResult SqlErr)
-    (with-ok plan (build-group-proj-plan projs (build-gcol-map gcols 0 (map)) 0 nil)
-      (let* ((groups (group-rows-multi rows gcols aggs))
-             (out (if (and implicit (null groups))
-                    (list (init-aggs-loop aggs 0 (vec-make (len aggs) (dbt/DbNull))))
-                    (proj-group-rows groups plan (len plan) nil))))
+    (with-ok plan (build-group-proj-plan projs (if (null gcols) nil (build-gcol-map gcols 0 (map))) 0 nil)
+      (let ((out (if (and implicit (null rows))
+                   (list (init-aggs-loop aggs 0 (vec-make (len aggs) (dbt/DbNull))))
+                   (proj-group-rows (group-rows-multi rows gcols aggs) plan (len plan) nil))))
         (if (rows-finite-p out)
           (finish-order-limit rest (proj-labels projs nil) out nil)
           (res/Err (SqlBadExpr))))))
@@ -980,21 +997,26 @@
                                 (if (or (fx< li 0) (fx< ri 0))
                                   (res/Err (SqlUnknownCol))
                                   (with-ok jrows (join-tables-equi snap tid1 li tid2 ri max-rows)
-                                    (res/Ok (cons (append c1 c2) (cons jrows rest-j))))))))))
-                       (with-ok rows1 (snap-table-rows snap tid1 max-rows)
-                         (res/Ok (cons c1 (cons rows1 rest0))))))))
+                                    (res/Ok (cons (append c1 c2) (cons (cons nil jrows) rest-j))))))))))
+                       (with-ok rows1 (snap-table-dbrows snap tid1 max-rows)
+                         (res/Ok (cons c1 (cons (cons rows1 nil) rest0))))))))
             (with-ok jpr jstep
               (let* ((cols (car jpr))
-                     (rows0 (car (cdr jpr)))
+                     (inputs (car (cdr jpr)))
                      (rest1 (cdr (cdr jpr))))
                 (with-ok projs (parse-projs raw-items cols nil)
                   (let ((wstep
                           (if (and (not (null rest1)) (sql-keyword-p (car rest1) "WHERE"))
-                            (with-ok wpr (parse-where (cdr rest1) cols nil 0)
-                              (res/Ok (cons (filter-rows rows0 (car wpr) nil) (cdr wpr))))
-                            (res/Ok (cons rows0 rest1)))))
+                            (parse-where (cdr rest1) cols nil 0)
+                            (res/Ok (cons nil rest1)))))
                     (with-ok wpr wstep
-                      (let* ((rows1 (car wpr))
+                      (let* ((preds (car wpr))
+                             (scanned (car inputs))
+                             (joined (cdr inputs))
+                             (rows1 (cond
+                                      ((not (null scanned)) (qry-rows-to-vecs scanned preds nil))
+                                      ((null preds) joined)
+                                      (t (filter-rows joined preds nil))))
                              (rest2 (cdr wpr))
                              (aggs (projs-to-aggs projs nil))
                              (has-gb (and (not (null rest2)) (not (null (cdr rest2)))
