@@ -1016,14 +1016,16 @@
 (def- error-text ((e any)) -> str (if (hc/rterr-p e) (hc/rterr-msg e) (c/rterr-msg e)))
 
 ;; In a poisoned session every name that is no cleanup is refused, with and without its arguments. The cleanup names and
-;; the end of the session clear their state. None of it reaches the driver, and all objects stay as they were.
+;; the end of the session clear their state. The only driver call is closing the driver library that this session
+;; opened, and every other object stays as it was.
 (def- test-poisoned ((rig Rig)) -> bool (!io !ffi !actors)
   (let* ((dev (new-dev 9 0)) (bad (dev-with-poisoned dev t)) (cell (spawn bag-loop (list (map)))) (_l (keep! rig 'live nil))
          (st0 (run-all rig dev (c/hopper-state-new) "1" '("rt_cuda_sm90a_wgmma_init")))
          (st1 (run-cases rig dev st0 (append (rms-cases) (list (car (b1-cases)) (car (b2-cases))))))
          (st (run-all rig dev st1 "1509949440" '("h100_cu_alloc_async 1 4096 77")))
          (_w (wire-ok rig dev cell '("SCALE8_PREPARE")))
-         (before (calls dev 2)) (objects (recall rig 'live)))
+         (before (calls dev 2)) (objects (recall rig 'live))
+         (lib (c/sm90-cu-lib (c/hstate-sm90 st))))
     (check "objects are live" (fx> (length objects) 5))
     (check "the allocation context is known" (not (= (c/drv-alloc-ctx (c/hstate-drv-b1 st)) 0)))
     (run-poisoned rig bad st (hr/hopper-all-verb-names))
@@ -1041,8 +1043,8 @@
     (check-eq "closing gives a fresh state" (cons 0 (c/hopper-state-new)) (close-session rig bad cell st))
     (check-direct-poisoned rig bad (c/hstate-sm90 st))
     (check "wire state is cleared" (null (ask cell '(get scale8))))
-    (check-eq "driver calls of a poisoned session" before (calls dev 2))
-    (check-eq "live objects of a poisoned session" objects (recall rig 'live))))
+    (check-eq "driver calls of a poisoned session" (+ before 1) (calls dev 2))
+    (check-eq "live objects of a poisoned session" (cdr (without objects (list 'dl lib) nil)) (recall rig 'live))))
 
 ;; The functions that other runtime modules call directly check for themselves. In a capture as well, nothing is deferred.
 (def- check-direct-poisoned ((rig Rig) (bad Dev) (ws c/Sm90)) -> bool (!io !ffi !actors)
@@ -1545,7 +1547,7 @@
 ;; The runtime directory holds only Alien modules that call Alien.
 (def- test-sources () -> bool !fs-ro
   (let ((dir "ext/ml/rt_aln/hopper"))
-    (check-eq "modules" 9 (check-sources dir (sys-readdir dir) 0))))
+    (check-eq "modules" 11 (check-sources dir (sys-readdir dir) 0))))
 
 ;; Runs all parts. A failed check ends the program with an error.
 (def xa-cli-main () -> i64 (!io !ffi !fs-ro !try !actors)

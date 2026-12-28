@@ -1,0 +1,639 @@
+;;; ext/ml/rt_aln/hopper/hopper_ffi_fp8_lt.aln -- cuBLASLt FP8 typed FFI fast path and the Hopper driver contract.
+;;;
+;;; fp8_lt_prepare and fp8_lt_gemm_ex live here, with the engine teardown, abandon and stream-free hooks.
+;;; hopper_ffi_wgmma.aln builds the WGMMA entry points on the contract in this file, because both halves
+;;; share one session, one tensor table and one capture gate. This module holds every check, its order,
+;;; and the exact RT_FFI_OK / RT_FFI_E_* codes and messages. The runtime's state type implements
+;;; HopperFfiDriver for the session, tensors, stream, cuBLASLt engine and WGMMA registry, and its instance
+;;; decides the effects. No closure is stored.
+;;;
+;;; WGMMA modules, plans and launches belong to hopper_wgmma_tma, and their PTX to hopper_ptx_catalog. The
+;;; driver only answers the operations of that runtime through hffi-hopper-op.
+;;;
+;;; The FP8 auxiliary PTX comes straight from emit_cublaslt_fp8_ptx. Capture never initializes an engine
+;;; or allocates a workspace, and an initialized engine is never rebuilt while the session lives.
+;;;
+;;; Handles, addresses, dimensions and byte counts are exact integers, because an address can exceed the
+;;; 61-bit fixnum range. Values that the C ABI can hold get the C runtime's checks in the C order.
+;;; Typed-only values that no uint64_t or int64_t field could hold are refused by the same check that owns
+;;; that field, with handles first. The bias dtype is one of them: C ignores a uint32_t value there when
+;;; the epilogue has no bias, so only a value outside uint32_t is refused in that case. Floats travel as
+;;; binary32 bits, so -0.0, NaN payloads and infinities keep their exact meaning. A nil descriptor is the
+;;; NULL descriptor.
+;;;
+;;; This module delivers the Pure-Alien validated fast-path engine and the effect-polymorphic
+;;; HopperFfiDriver contract. Native libalien_ml_rt.so C-ABI client wiring lands in the
+;;; Phase-3A shared-library cutover ticket p2-69-lib-ml-rt-so-full-wired, once the rt_dw_* and
+;;; alien_ml_* compiler carve-out lands, matching the sibling rt_aln ports.
+
+(module hopper_ffi_fp8_lt
+  (import str :as s)
+  (import emit_cublaslt_fp8_ptx :as f8ptx)
+  (import hopper_wgmma_ctx :only (Sm90))
+  (export HopperFfiDriver hffi-poisoned-p hffi-cuda-p hffi-session-id hffi-stream
+          hffi-capture-state hffi-device-cc hffi-cublaslt-version hffi-fp8-force-fallback-p
+          hffi-fp8-driver-apis-p hffi-hopper-op hffi-fp8-engine hffi-wgmma-entries hffi-enter! hffi-leave! hffi-poison!
+          hffi-join-async! hffi-slot! hffi-wpack-invalidate! hffi-dense-invalidate! hffi-wpack-release!
+          hffi-fp8-alloc! hffi-fp8-init! hffi-fp8-warmup! hffi-fp8-cpu! hffi-fp8-cuda! hffi-fp8-abandon-host!
+          hffi-fp8-free! hffi-fp8-drop! hffi-fp8-on-stream-free! hffi-wgmma-alloc! hffi-wgmma-put!
+          hffi-wgmma-attn-cpu! hffi-wgmma-gemm-cpu! hffi-wgmma-remove! hffi-wgmma-free-table! hffi-wgmma-fork-reset!
+          HffiResult make-hffiresult hffiresult-p hffiresult-code hffiresult-message
+          HffiError make-hffierror hffierror-p hffierror-code hffierror-message
+          HffiSlot make-hffislot hffislot-p hffislot-dtype hffislot-numel hffislot-addr hffislot-nbytes
+          hffislot-alloc hffislot-cuda hffislot-external hffislot-mmap hffislot-read-only hffislot-kv-pool hffislot-metal
+          Fp8LtDesc make-fp8ltdesc fp8ltdesc-p fp8ltdesc-a fp8ltdesc-b fp8ltdesc-c fp8ltdesc-d fp8ltdesc-bias
+          fp8ltdesc-scale-a fp8ltdesc-scale-b fp8ltdesc-scale-c fp8ltdesc-scale-d fp8ltdesc-amax fp8ltdesc-row-amax
+          fp8ltdesc-m fp8ltdesc-n fp8ltdesc-k fp8ltdesc-alpha-bits fp8ltdesc-beta-bits fp8ltdesc-a-dtype
+          fp8ltdesc-b-dtype fp8ltdesc-d-dtype fp8ltdesc-bias-dtype fp8ltdesc-epilogue fp8ltdesc-scale-mode
+          fp8ltdesc-trans-a fp8ltdesc-trans-b fp8ltdesc-fast-accum fp8ltdesc-reserved
+          WgmmaAttnDesc make-wgmmaattndesc wgmmaattndesc-p wgmmaattndesc-q wgmmaattndesc-k wgmmaattndesc-v
+          wgmmaattndesc-cu-q wgmmaattndesc-cu-k wgmmaattndesc-out wgmmaattndesc-lse wgmmaattndesc-b
+          wgmmaattndesc-total-q wgmmaattndesc-total-k wgmmaattndesc-max-q wgmmaattndesc-h wgmmaattndesc-h-kv
+          wgmmaattndesc-head-dim wgmmaattndesc-mode wgmmaattndesc-eff-bits wgmmaattndesc-out-bits
+          wgmmaattndesc-reserved0 wgmmaattndesc-reserved1
+          WgmmaGemmDesc make-wgmmagemmdesc wgmmagemmdesc-p wgmmagemmdesc-x wgmmagemmdesc-w wgmmagemmdesc-offsets
+          wgmmagemmdesc-bias wgmmagemmdesc-alpha wgmmagemmdesc-out wgmmagemmdesc-g wgmmagemmdesc-total-m
+          wgmmagemmdesc-k wgmmagemmdesc-n wgmmagemmdesc-ab-bits wgmmagemmdesc-out-inv-bits wgmmagemmdesc-epilogue
+          wgmmagemmdesc-reserved
+          Fp8Engine make-fp8engine fp8engine-p fp8engine-present fp8engine-initialized fp8engine-has-hw-fp8
+          fp8engine-native-outer-vec
+          WgmmaEntry make-wgmmaentry wgmmaentry-p wgmmaentry-sid wgmmaentry-cu
+          Fp8Init make-fp8init fp8init-p fp8init-has-hw-fp8 fp8init-native-outer-vec fp8init-workspace
+          fp8init-ptx fp8init-fallback-ptx
+          Fp8Launch make-fp8launch fp8launch-p fp8launch-pointers fp8launch-bias-dtype fp8launch-has-hw-fp8
+          fp8launch-native-outer-vec fp8launch-workspace fp8launch-capturing
+          hopper-ffi-fp8-workspace-bytes hopper-ffi-result hopper-ffi-ok hopper-ffi-str-or hopper-ffi-handles-p
+          hopper-ffi-size-p hopper-ffi-mul-ok-p hopper-ffi-finite-p hopper-ffi-disjoint-p hopper-ffi-ptrs-of hopper-ffi-leave!
+          hopper-ffi-bad hopper-ffi-enter! hopper-ffi-lookup! hopper-ffi-invalidate! hopper-ffi-fp8-lt-prepare!
+          hopper-ffi-fp8-lt-gemm-ex! hopper-ffi-fp8-lt-abandon-session! hopper-ffi-fp8-lt-teardown!
+          hopper-ffi-fp8-lt-on-stream-free!)
+
+  ;; ---- typed values ----
+
+  ;; One FFI answer: an RT_FFI_* code and the message the C library would keep as its last error.
+  (struct HffiResult (code int) (message str))
+
+  ;; An engine failure as the cuBLASLt FP8 engine reports it: a short code and a message.
+  (struct HffiError (code str) (message str))
+
+  ;; A live tensor slot. addr is the device address on CUDA and the host address otherwise, and alloc is
+  ;; the allocation size behind nbytes, which an external tensor need not respect.
+  (struct HffiSlot (dtype int) (numel int) (addr int) (nbytes int) (alloc int) (cuda bool) (external bool)
+          (mmap bool) (read-only bool) (kv-pool bool) (metal bool))
+
+  ;; The 160-byte Fp8Lt descriptor. Handles are 0 when omitted, alpha and beta are binary32 bits, and the
+  ;; dtype, epilogue, scale-mode and flag fields keep their RT_FFI_FP8_* codes.
+  (struct Fp8LtDesc (a int) (b int) (c int) (d int) (bias int) (scale-a int) (scale-b int) (scale-c int)
+          (scale-d int) (amax int) (row-amax int) (m int) (n int) (k int) (alpha-bits int) (beta-bits int)
+          (a-dtype int) (b-dtype int) (d-dtype int) (bias-dtype int) (epilogue int) (scale-mode int)
+          (trans-a int) (trans-b int) (fast-accum int) (reserved int))
+
+  ;; The 128-byte jagged attention descriptor. eff and out scales are binary32 bits.
+  (struct WgmmaAttnDesc (q int) (k int) (v int) (cu-q int) (cu-k int) (out int) (lse int) (b int)
+          (total-q int) (total-k int) (max-q int) (h int) (h-kv int) (head-dim int) (mode int)
+          (eff-bits int) (out-bits int) (reserved0 int) (reserved1 int))
+
+  ;; The 96-byte grouped GEMM descriptor. ab_scale and out_inv_scale are binary32 bits.
+  (struct WgmmaGemmDesc (x int) (w int) (offsets int) (bias int) (alpha int) (out int) (g int)
+          (total-m int) (k int) (n int) (ab-bits int) (out-inv-bits int) (epilogue int) (reserved int))
+
+  ;; The session's FP8 engine as this module sees it: allocated, initialized, and its stored capabilities.
+  (struct Fp8Engine (present bool) (initialized bool) (has-hw-fp8 bool) (native-outer-vec bool))
+
+  ;; One session's WGMMA registry entry: the state that hopper_wgmma_tma keeps for its modules and kernels.
+  (struct WgmmaEntry (sid int) (cu Sm90))
+
+  ;; What FP8 engine initialization needs: capabilities, the workspace size, the auxiliary PTX for the
+  ;; architecture, and the sm_80 module to retry with when the hardware-FP8 module refuses to load.
+  (struct Fp8Init (has-hw-fp8 bool) (native-outer-vec bool) (workspace int) (ptx str) (fallback-ptx str))
+
+  ;; A packed FP8 GEMM for the engine: eleven pointers in descriptor order with an unused C or bias zeroed,
+  ;; the bias dtype the C packer writes, the stored capabilities, and the capture state.
+  (struct Fp8Launch (pointers (list int)) (bias-dtype int) (has-hw-fp8 bool) (native-outer-vec bool)
+          (workspace int) (capturing bool))
+
+  ;; ---- runtime interface ----
+
+  ;; The runtime as this module sees it. A step returns its value with the next runtime state, and a query
+  ;; only its value. Kernel steps receive work this module has already validated and planned, so their
+  ;; contract is to run it or to report the driver's failure, never to check it again.
+  (trait (HopperFfiDriver rt !e)
+    ;; Session queries. capture-state is negative when the stream query failed, 0 outside capture and
+    ;; positive inside it. device-cc is (major . minor), defaulting to 8.0 when the driver cannot say, and
+    ;; cublaslt-version loads cuBLASLt when it has to, because the capabilities need the real version.
+    (hffi-poisoned-p ((d rt)) -> bool !e)
+    (hffi-cuda-p ((d rt)) -> bool !e)
+    (hffi-session-id ((d rt)) -> int !e)
+    (hffi-stream ((d rt)) -> int !e)
+    (hffi-capture-state ((d rt)) -> int !e)
+    (hffi-device-cc ((d rt)) -> (pair int int) !e)
+    (hffi-cublaslt-version ((d rt)) -> int !e)
+    ;; ALIEN_ML_FP8_LT_FORCE_FALLBACK=1, in that exact spelling.
+    (hffi-fp8-force-fallback-p ((d rt)) -> bool !e)
+    ;; The module, launch and memory entry points of the CUDA driver that the FP8 engine needs.
+    (hffi-fp8-driver-apis-p ((d rt)) -> bool !e)
+    ;; One operation of the Hopper runtime session, as hopper_wgmma_ctx names and types it: 'snapshot,
+    ;; 'device-attr, 'module-load, 'tmap-encode, 'launch and the rest. The poisoned and capturing facts of
+    ;; 'snapshot have to agree with the queries above, and its environment holds the switches that
+    ;; hopper_wgmma_tma reads. 'ptx-source never arrives here, because the PTX comes from hopper_ptx_catalog.
+    (hffi-hopper-op ((d rt) (op sym) (args (list any))) -> any !e)
+    (hffi-fp8-engine ((d rt)) -> Fp8Engine !e)
+    (hffi-wgmma-entries ((d rt)) -> (list WgmmaEntry) !e)
+    ;; Enters the session under the runtime lock with its context bound: RT_FFI_OK, RT_FFI_E_CLOSED for a
+    ;; dead or shut-down session, or the CUDA bind failure. Leave ends an open capture after a failure.
+    (hffi-enter! ((d rt)) -> (pair HffiResult rt) !e)
+    (hffi-leave! ((d rt) (code int)) -> rt !e)
+    (hffi-poison! ((d rt)) -> rt !e)
+    ;; Joins pending asynchronous plans, and answers nil when a join failed. Only called on CUDA outside
+    ;; capture. A failed join has to leave the session poisoned, as rt_plan_async_join does in rt_plan.h,
+    ;; because the device state is unknown after it. The gate below calls hffi-poison! on that answer, so a
+    ;; driver that only reports the failure meets the requirement too, and a second poison changes nothing.
+    (hffi-join-async! ((d rt)) -> (pair bool rt) !e)
+    ;; The live tensor of a handle, or nil when it is stale. The handle is never 0.
+    (hffi-slot! ((d rt) (handle int)) -> (pair (? HffiSlot) rt) !e)
+    ;; Cache invalidation for written tensors, in the order this module asks for it.
+    (hffi-wpack-invalidate! ((d rt) (handle int) (addr int)) -> rt !e)
+    (hffi-dense-invalidate! ((d rt)) -> rt !e)
+    (hffi-wpack-release! ((d rt)) -> rt !e)
+    ;; FP8 engine life cycle. Allocation also installs the teardown and stream-free hooks. Initialization
+    ;; and warmup return nil, or the engine's message, and a failed initialization frees what it took.
+    (hffi-fp8-alloc! ((d rt)) -> (pair bool rt) !e)
+    (hffi-fp8-init! ((d rt) (init Fp8Init)) -> (pair (? str) rt) !e)
+    (hffi-fp8-warmup! ((d rt) (stream int) (scratch int) (workspace int)) -> (pair (? str) rt) !e)
+    ;; The double-precision CPU reference, which answers 0 or a bounds error, and the cuBLASLt dispatch,
+    ;; which answers nil or the engine's code and message. Capture never allocates in either engine step.
+    (hffi-fp8-cpu! ((d rt) (desc Fp8LtDesc) (pointers (list int))) -> (pair int rt) !e)
+    (hffi-fp8-cuda! ((d rt) (desc Fp8LtDesc) (launch Fp8Launch)) -> (pair (? HffiError) rt) !e)
+    ;; Host-only abandon, full free, dropping the engine with its hooks, and the stream-free hook.
+    (hffi-fp8-abandon-host! ((d rt)) -> rt !e)
+    (hffi-fp8-free! ((d rt)) -> rt !e)
+    (hffi-fp8-drop! ((d rt)) -> rt !e)
+    (hffi-fp8-on-stream-free! ((d rt) (stream int)) -> rt !e)
+    ;; WGMMA registry. Allocation finds or creates the session's entry with an empty sm90-new state and
+    ;; answers nil without memory. Put stores the state that a call of hopper_wgmma_tma returned, and it has
+    ;; to work on a session that the call poisoned.
+    (hffi-wgmma-alloc! ((d rt) (sid int)) -> (pair bool rt) !e)
+    (hffi-wgmma-put! ((d rt) (sid int) (cu Sm90)) -> rt !e)
+    ;; CPU references answer 0 or the failure this module maps. Attention uses -1 for the cu_k span, -2
+    ;; for a score buffer that overflows, -3 for one that cannot be allocated and -4 for a batch span, and
+    ;; every other nonzero answer is a row bounds error. Grouped GEMM uses -1 for its offsets span.
+    (hffi-wgmma-attn-cpu! ((d rt) (desc WgmmaAttnDesc) (pointers (list int)) (in-dtype i64) (out-dtype i64))
+      -> (pair int rt) !e)
+    (hffi-wgmma-gemm-cpu! ((d rt) (desc WgmmaGemmDesc) (pointers (list int)) (in-dtype i64) (out-dtype i64)
+                           (bias-f32 bool)) -> (pair int rt) !e)
+    ;; Teardown steps: drop a session's entries, free an empty registry, and forget the registry in a fork
+    ;; child without touching the parent's.
+    (hffi-wgmma-remove! ((d rt) (sid int)) -> rt !e)
+    (hffi-wgmma-free-table! ((d rt)) -> rt !e)
+    (hffi-wgmma-fork-reset! ((d rt)) -> rt !e))
+
+  ;; ---- shared checks ----
+
+  ;; The 32 MiB workspace every FP8 stream and graph lease gets.
+  (def hopper-ffi-fp8-workspace-bytes () -> int 33554432)
+
+  ;; Builds an answer.
+  (def hopper-ffi-result ((code int) (msg str)) -> HffiResult (make-hffiresult code msg))
+
+  ;; The successful answer.
+  (def hopper-ffi-ok () -> HffiResult (hopper-ffi-result 0 ""))
+
+  ;; A driver's message, or the fallback when it left the buffer empty.
+  (def hopper-ffi-str-or ((x any) (fb str)) -> str (if (and (stringp x) (not (equal x ""))) x fb))
+
+  ;; True for a value a uint64_t field can hold.
+  (def- u64-p ((x int)) -> bool (and (>= x 0) (<= x 18446744073709551615)))
+
+  ;; True when every handle fits its uint64_t field.
+  (def hopper-ffi-handles-p ((xs (list int))) -> bool
+    (cond ((null xs) t) ((u64-p (car xs)) (hopper-ffi-handles-p (cdr xs))) (t nil)))
+
+  ;; True for a size an int64_t field can hold without being negative, so 2^63 is already too large.
+  (def hopper-ffi-size-p ((x int)) -> bool (and (>= x 0) (<= x 9223372036854775807)))
+
+  ;; True when both operands and their product are nonnegative signed sizes.
+  (def hopper-ffi-mul-ok-p ((a int) (b int)) -> bool
+    (and (hopper-ffi-size-p a) (hopper-ffi-size-p b) (hopper-ffi-size-p (* a b))))
+
+  ;; True for finite binary32 bits: the magnitude stays below the infinities.
+  (def hopper-ffi-finite-p ((b int)) -> bool (and (>= b 0) (<= b 4294967295) (< (mod b 2147483648) 2139095040)))
+
+  ;; True for binary32 bits that are not a zero of either sign.
+  (def- nonzero-bits-p ((b int)) -> bool (> (mod b 2147483648) 0))
+
+  ;; Bytes of one element of a runtime dtype code, or 0 for a code the runtime does not know.
+  (def- dtype-size ((dt int)) -> int
+    (cond ((or (= dt 0) (= dt 2) (= dt 3)) 4) ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+          ((or (= dt 7) (= dt 8)) 2) ((or (= dt 6) (= dt 9)) 1) (t 0)))
+
+  ;; Validates one slot's backing: 0, 1 for a malformed backing, 2 for a misaligned or null CUDA buffer
+  ;; and 3 for the same on the host. An empty tensor may sit anywhere, including at address 0.
+  (def- backing ((x HffiSlot)) -> int
+    (let* ((eb (dtype-size (hffislot-dtype x))) (n (hffislot-numel x)) (nb (hffislot-nbytes x))
+           (addr (hffislot-addr x)))
+      (cond
+        ((or (= eb 0) (< n 0) (not (u64-p addr)) (not (u64-p nb)) (not (u64-p (hffislot-alloc x)))
+             (> (* n eb) 18446744073709551615)) 1)
+        ((or (not (= nb (* n eb))) (and (not (hffislot-external x)) (> nb (hffislot-alloc x)))) 1)
+        ((and (> nb 0) (or (= addr 0) (not (= (mod addr eb) 0)) (> nb (- 18446744073709551615 addr))))
+         (if (hffislot-cuda x) 2 3))
+        (t 0))))
+
+  ;; True when two nonempty byte ranges meet. The later start has to fall inside the earlier range.
+  (def- meet-p ((a int) (an int) (b int) (bn int)) -> bool
+    (if (<= a b) (< (- b a) an) (< (- a b) bn)))
+
+  ;; True when slots i and j may not appear together. fp8 allows an identical C and D for in-place
+  ;; accumulation, while the WGMMA check ignores a range on the other backend or at address 0.
+  (def- clash-p ((fp8 bool) (hs (list int)) (xs (list any)) (i i64) (j i64)) -> bool
+    (let* ((a (nth i xs)) (b (nth j xs)) (hi (nth i hs)) (hj (nth j hs)))
+      (and a b (> (hffislot-nbytes a) 0) (> (hffislot-nbytes b) 0)
+           (not (and fp8 (fx= i 2) (fx= j 3)
+                     (or (= hi hj) (and (= (hffislot-addr a) (hffislot-addr b))
+                                        (= (hffislot-nbytes a) (hffislot-nbytes b))))))
+           (or (= hi hj)
+               (and (or fp8 (and (= (if (hffislot-cuda a) 1 0) (if (hffislot-cuda b) 1 0))
+                                 (not (= (hffislot-addr a) 0)) (not (= (hffislot-addr b) 0))))
+                    (meet-p (hffislot-addr a) (hffislot-nbytes a) (hffislot-addr b) (hffislot-nbytes b)))))))
+
+  ;; Scans the pairs of slots, i before j, and stops at the first pair that holds a writable output and
+  ;; clashes. One loop walks both indexes, so its stack stays flat for any number of operands.
+  (def- disjoint-loop ((fp8 bool) (hs (list int)) (xs (list any)) (ws (list bool)) (n i64) (i i64) (j i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx>= j n) (disjoint-loop fp8 hs xs ws n (fx+ i 1) (fx+ i 2)))
+      ((and (or (nth i ws) (nth j ws)) (clash-p fp8 hs xs i j)) nil)
+      (t (disjoint-loop fp8 hs xs ws n i (fx+ j 1)))))
+
+  ;; True when every writable output is disjoint from everything else that has bytes.
+  (def hopper-ffi-disjoint-p ((fp8 bool) (hs (list int)) (xs (list any)) (ws (list bool))) -> bool
+    (disjoint-loop fp8 hs xs ws (length xs) 0 1))
+
+  ;; Collects the addresses of the slots into acc, which is in reverse order until the end.
+  (def- ptrs-loop ((xs (list any)) (acc (list int))) -> (list int)
+    (if (null xs)
+      (reverse acc)
+      (ptrs-loop (cdr xs) (cons (if (car xs) (hffislot-addr (car xs)) 0) acc))))
+
+  ;; Addresses of the slots in order, with 0 for an absent operand.
+  (def hopper-ffi-ptrs-of ((xs (list any))) -> (list int) (ptrs-loop xs nil))
+
+  ;; ---- session entry, slots and invalidation ----
+
+  ;; Answers r and leaves the session with its code, so a failure ends an open capture.
+  (def (hopper-ffi-leave! rt !e :where (HopperFfiDriver rt !e)) ((d rt) (r HffiResult)) -> (pair HffiResult rt) !e
+    (cons r (hffi-leave! d (hffiresult-code r))))
+
+  ;; Wraps a failure for the pipelines below.
+  (def hopper-ffi-bad ((r HffiResult)) -> pair (cons 'err r))
+
+  ;; The capture and asynchronous-plan gate after a successful session entry. A failed stream query
+  ;; poisons the session, prepare is refused inside capture, and pending plans join only outside it. A
+  ;; failed join poisons the session as well, so no later call can launch on a device in an unknown state.
+  (def- (capture-gate! rt !e :where (HopperFfiDriver rt !e)) ((d rt) (forbid bool) (op str)) -> (pair any rt) !e
+    (if (not (hffi-cuda-p d))
+      (cons (cons 'ok nil) d)
+      (let ((cap (hffi-capture-state d)))
+        (cond
+          ((< cap 0)
+           (cons (hopper-ffi-bad (hopper-ffi-result -10 (cat "ERR_SESSION_POISONED CUDA stream query failed " (if forbid "in " "before ") op)))
+                 (hffi-poison! d)))
+          ((> cap 0)
+           (cons (if forbid
+                   (hopper-ffi-bad (hopper-ffi-result -9 (cat "ERR_CAPTURE alien_ml_ffi_" op " must be called before CUDA Graph capture")))
+                   (cons 'ok t))
+                 d))
+          (t
+           (let ((j (hffi-join-async! d)))
+             (if (car j)
+               (cons (cons 'ok nil) (cdr j))
+               (cons (hopper-ffi-bad (hopper-ffi-result -10 (cat "ERR_SESSION_POISONED async plan join failed before " op)))
+                     (hffi-poison! (cdr j))))))))))
+
+  ;; Enters a live, healthy session and answers (ok . capturing) or (err . answer). The caller leaves
+  ;; with any error from here, because the lock is already held once entry succeeded.
+  (def (hopper-ffi-enter! rt !e :where (HopperFfiDriver rt !e)) ((d rt) (forbid bool) (op str)) -> (pair any rt) !e
+    (let ((e (hffi-enter! d)))
+      (cond
+        ((not (= (hffiresult-code (car e)) 0)) (cons (cons 'closed (car e)) (cdr e)))
+        ((hffi-poisoned-p (cdr e)) (cons (hopper-ffi-bad (hopper-ffi-result -10 "ERR_SESSION_POISONED session is poisoned")) (cdr e)))
+        (t (capture-gate! (cdr e) forbid op)))))
+
+  ;; Checks a resolved slot's kind, backend and backing, in that order.
+  (def- slot-error ((cuda bool) (x HffiSlot) (pfx str) (name str)) -> (? HffiResult)
+    (let ((v (backing x)))
+      (cond
+        ((or (hffislot-mmap x) (hffislot-read-only x) (hffislot-kv-pool x) (hffislot-metal x))
+         (hopper-ffi-result -1 (cat "ERR_INVALID_ARG " pfx " " name " rejects mmap, kv_pool, or Metal tensors")))
+        ((not (= (if (hffislot-cuda x) 1 0) (if cuda 1 0)))
+         (hopper-ffi-result -1 (cat "ERR_INVALID_ARG " pfx " " name " backend mismatch")))
+        ((= v 0) nil)
+        (t (hopper-ffi-result -1 (cat "ERR_INVALID_ARG " pfx " " name " "
+                        (if (= v 2) "misaligned or null CUDA buffer"
+                            (if (= v 3) "misaligned or null host buffer" "has malformed tensor backing"))))))))
+
+  ;; Resolves the operands that are left, in order. Handle 0 names no tensor and never reaches the
+  ;; runtime, whether the operand was required or the caller simply omitted it.
+  (def (hopper-ffi-lookup! rt !e :where (HopperFfiDriver rt !e))
+    ((d rt) (hs (list int)) (req (list bool)) (names (list str)) (pfx str) (acc (list any))) -> (pair any rt) !e
+    (if (null hs)
+      (cons (cons 'ok (reverse acc)) d)
+      (let ((h (car hs)) (name (car names)))
+        (if (= h 0)
+          (if (car req)
+            (cons (hopper-ffi-bad (hopper-ffi-result -1 (cat "ERR_INVALID_ARG " pfx " missing required " name " handle"))) d)
+            (hopper-ffi-lookup! d (cdr hs) (cdr req) (cdr names) pfx (cons nil acc)))
+          (let* ((f (hffi-slot! d h)) (x (car f)))
+            (if (null x)
+              (cons (hopper-ffi-bad (hopper-ffi-result -7 (cat "ERR_STALE_HANDLE " pfx " stale " name " handle"))) (cdr f))
+              (let ((e (slot-error (hffi-cuda-p (cdr f)) x pfx name)))
+                (if e
+                  (cons (hopper-ffi-bad e) (cdr f))
+                  (hopper-ffi-lookup! (cdr f) (cdr hs) (cdr req) (cdr names) pfx (cons x acc))))))))))
+
+  ;; Folds the slot invalidations of one operation into (runtime anything-written external-written).
+  (def- (invalidate-all! rt !e :where (HopperFfiDriver rt !e))
+    ((d rt) (hs (list int)) (xs (list any)) (ws (list bool)) (any-w bool) (ext bool)) -> any !e
+    (if (null hs)
+      (list d any-w ext)
+      (let ((x (car xs)))
+        (if (and (car ws) x (> (hffislot-nbytes x) 0))
+          (invalidate-all! (if (hffi-cuda-p d) d (hffi-wpack-invalidate! d (car hs) (hffislot-addr x)))
+                           (cdr hs) (cdr xs) (cdr ws) t
+                           (or ext (and (not (hffi-cuda-p d)) (hffislot-external x))))
+          (invalidate-all! d (cdr hs) (cdr xs) (cdr ws) any-w ext)))))
+
+  ;; Invalidates the written slots in order, then the dense cache, then the weight packs of an external
+  ;; CPU write. An empty output writes nothing, so it invalidates nothing either.
+  (def (hopper-ffi-invalidate! rt !e :where (HopperFfiDriver rt !e)) ((d rt) (hs (list int)) (xs (list any)) (ws (list bool))) -> rt !e
+    (let* ((st (invalidate-all! d hs xs ws nil nil))
+           (d1 (if (nth 1 st) (hffi-dense-invalidate! (car st)) (car st))))
+      (if (nth 2 st) (hffi-wpack-release! d1) d1)))
+
+  ;; ---- FP8 descriptor and slots ----
+
+  ;; A validated FP8 shape: element counts, runtime dtypes, and which operands have to be there.
+  (struct Fp8Shape (mk int) (nk int) (mn int) (d-rt int) (bias-rt int) (req (list bool)) (has-bias bool))
+
+  ;; The eleven handles in descriptor order.
+  (def- fp8-handles ((x Fp8LtDesc)) -> (list int)
+    (list (fp8ltdesc-a x) (fp8ltdesc-b x) (fp8ltdesc-c x) (fp8ltdesc-d x) (fp8ltdesc-bias x)
+          (fp8ltdesc-scale-a x) (fp8ltdesc-scale-b x) (fp8ltdesc-scale-c x) (fp8ltdesc-scale-d x)
+          (fp8ltdesc-amax x) (fp8ltdesc-row-amax x)))
+
+  ;; Maps an FP8 dtype code to its runtime dtype, or -1.
+  (def- fp8-rt-dtype ((dt int)) -> int
+    (cond ((or (= dt 0) (= dt 1)) 9) ((= dt 2) 8) ((= dt 3) 7) ((= dt 4) 0) (t -1)))
+
+  ;; Validates the descriptor alone, before the session is even entered, with the C codes -1 to -15.
+  (def- fp8-desc ((x Fp8LtDesc)) -> (pair int any)
+    (let* ((m (fp8ltdesc-m x)) (n (fp8ltdesc-n x)) (k (fp8ltdesc-k x)) (epi (fp8ltdesc-epilogue x))
+           (sm (fp8ltdesc-scale-mode x)) (adt (fp8ltdesc-a-dtype x)) (bdt (fp8ltdesc-b-dtype x))
+           (ddt (fp8ltdesc-d-dtype x)) (bias-dt (fp8ltdesc-bias-dtype x)) (d-rt (fp8-rt-dtype ddt))
+           (has-bias (and (>= epi 0) (= (mod epi 2) 1))) (d-fp8 (or (= ddt 0) (= ddt 1)))
+           (beta-nz (and (hopper-ffi-finite-p (fp8ltdesc-beta-bits x)) (nonzero-bits-p (fp8ltdesc-beta-bits x)))))
+      (cond
+        ((or (not (hopper-ffi-handles-p (fp8-handles x))) (not (= (fp8ltdesc-reserved x) 0))) (cons -1 nil))
+        ((or (< (fp8ltdesc-trans-a x) 0) (> (fp8ltdesc-trans-a x) 1) (< (fp8ltdesc-trans-b x) 0)
+             (> (fp8ltdesc-trans-b x) 1) (< (fp8ltdesc-fast-accum x) 0) (> (fp8ltdesc-fast-accum x) 1))
+         (cons -2 nil))
+        ((or (<= m 0) (<= n 0) (<= k 0) (> m 2147483647) (> n 2147483647) (> k 2147483647)) (cons -3 nil))
+        ((or (not (hopper-ffi-finite-p (fp8ltdesc-alpha-bits x))) (not (hopper-ffi-finite-p (fp8ltdesc-beta-bits x)))) (cons -4 nil))
+        ((or (and (not (= adt 0)) (not (= adt 1))) (and (not (= bdt 0)) (not (= bdt 1)))) (cons -5 nil))
+        ((and (= adt 1) (= bdt 1)) (cons -6 nil))
+        ((< d-rt 0) (cons -7 nil))
+        ((or (< epi 0) (> epi 7)) (cons -8 nil))
+        ((or (< sm 0) (> sm 2)) (cons -9 nil))
+        ((or (< bias-dt 0) (> bias-dt 4294967295)
+             (and has-bias (not (= bias-dt 2)) (not (= bias-dt 3)) (not (= bias-dt 4)))) (cons -10 nil))
+        ((and (not has-bias) (not (= (fp8ltdesc-bias x) 0))) (cons -11 nil))
+        ((and (= sm 0) (or (not (= (fp8ltdesc-scale-a x) 0)) (not (= (fp8ltdesc-scale-b x) 0)))) (cons -12 nil))
+        ((and (not d-fp8) (or (not (= (fp8ltdesc-scale-c x) 0)) (not (= (fp8ltdesc-scale-d x) 0)))) (cons -13 nil))
+        ((and (not beta-nz) (or (not (= (fp8ltdesc-c x) 0)) (not (= (fp8ltdesc-scale-c x) 0)))) (cons -14 nil))
+        ((or (not (hopper-ffi-mul-ok-p m k)) (not (hopper-ffi-mul-ok-p n k)) (not (hopper-ffi-mul-ok-p m n))) (cons -15 nil))
+        (t (cons 0 (make-fp8shape (* m k) (* n k) (* m n) d-rt (if has-bias (fp8-rt-dtype bias-dt) -1)
+                                  (list t t beta-nz t has-bias (= sm 2) (= sm 2) nil nil nil nil) has-bias))))))
+
+  ;; Checks (index dtype numel) rows in order, skipping absent operands. Dtype errors come back as
+  ;; -100-index and shape errors as -200-index, exactly as the C validator reports them.
+  (def- fp8-rows ((xs (list any)) (rows (list any))) -> int
+    (if (null rows)
+      0
+      (let* ((r (car rows)) (x (nth (nth 0 r) xs)))
+        (cond
+          ((null x) (fp8-rows xs (cdr rows)))
+          ((not (= (hffislot-dtype x) (nth 1 r))) (- -100 (nth 0 r)))
+          ((not (= (hffislot-numel x) (nth 2 r))) (- -200 (nth 0 r)))
+          (t (fp8-rows xs (cdr rows)))))))
+
+  ;; Validates all eleven slots: dtypes and shapes in C order, which puts D before C, then disjointness
+  ;; with the identical C and D exception. Backing has already refused a null or misaligned nonempty
+  ;; buffer, so the engine's own pointer and scale-alignment checks cannot fire first.
+  (def- fp8-slots ((x Fp8LtDesc) (sh Fp8Shape) (hs (list int)) (xs (list any))) -> int
+    (let* ((m (fp8ltdesc-m x)) (n (fp8ltdesc-n x)) (sm (fp8ltdesc-scale-mode x))
+           (rc (fp8-rows xs (list (list 0 9 (fp8shape-mk sh)) (list 1 9 (fp8shape-nk sh))
+                                  (list 3 (fp8shape-d-rt sh) (fp8shape-mn sh))
+                                  (list 2 (fp8shape-d-rt sh) (fp8shape-mn sh))
+                                  (list 4 (fp8shape-bias-rt sh) n) (list 5 0 (if (= sm 2) m 1))
+                                  (list 6 0 (if (= sm 2) n 1)) (list 7 0 1) (list 8 0 1) (list 9 0 1)
+                                  (list 10 0 m)))))
+      (cond ((not (= rc 0)) rc)
+            ((hopper-ffi-disjoint-p t hs xs '(nil nil nil t nil nil nil nil nil t t)) 0)
+            (t -300))))
+
+  ;; The name an exact index points at. Validation codes only ever produce a small one.
+  (def- name-at ((i int) (xs (list str))) -> str
+    (if (or (<= i 0) (null (cdr xs))) (car xs) (name-at (- i 1) (cdr xs))))
+
+  ;; Operand names in descriptor order.
+  (def- fp8-names () -> (list str)
+    '("a" "b" "c" "d" "bias" "scale_a" "scale_b" "scale_c" "scale_d" "amax_d" "row_amax_d"))
+
+  ;; The answer to a refused FP8 descriptor, with the C classification of its code.
+  (def- fp8-desc-error ((x Fp8LtDesc) (rc int)) -> HffiResult
+    (cond
+      ((or (= rc -5) (= rc -6) (= rc -7) (= rc -10))
+       (hopper-ffi-result -8 (cat "ERR_DTYPE fp8_lt_gemm_ex invalid dtype (" (str rc) ": a=" (str (fp8ltdesc-a-dtype x))
+                    " b=" (str (fp8ltdesc-b-dtype x)) " d=" (str (fp8ltdesc-d-dtype x))
+                    " bias=" (str (fp8ltdesc-bias-dtype x)) ")")))
+      ((or (= rc -3) (= rc -15))
+       (hopper-ffi-result -1 (cat "ERR_SHAPE fp8_lt_gemm_ex invalid dimensions or overflow (" (str rc) ": M="
+                    (str (fp8ltdesc-m x)) " N=" (str (fp8ltdesc-n x)) " K=" (str (fp8ltdesc-k x)) ")")))
+      (t (hopper-ffi-result -1 (cat "ERR_INVALID_ARG fp8_lt_gemm_ex invalid descriptor (" (str rc) ": epi="
+                      (str (fp8ltdesc-epilogue x)) " scale_mode=" (str (fp8ltdesc-scale-mode x)) ")")))))
+
+  ;; The answer to refused FP8 slots, naming the operand the coded error points at.
+  (def- fp8-slot-error ((rc int)) -> HffiResult
+    (cond
+      ((and (<= rc -100) (>= rc -110))
+       (hopper-ffi-result -8 (cat "ERR_DTYPE fp8_lt_gemm_ex " (name-at (- -100 rc) (fp8-names)) " dtype mismatch")))
+      ((and (<= rc -200) (>= rc -210))
+       (hopper-ffi-result -1 (cat "ERR_SHAPE fp8_lt_gemm_ex " (name-at (- -200 rc) (fp8-names)) " numel mismatch")))
+      (t (hopper-ffi-result -1 "ERR_INVALID_ARG fp8_lt writable output overlaps another operand"))))
+
+  ;; ---- FP8 engine ----
+
+  ;; Hardware FP8 needs sm_89 or newer, the native outer-vector path also needs cuBLASLt 12.9, and the
+  ;; forced fallback turns both off. An Ampere session keeps the verified sm_80 path.
+  (def- (fp8-caps rt !e :where (HopperFfiDriver rt !e)) ((d rt)) -> pair !e
+    (let* ((cc (hffi-device-cc d))
+           (hw (and (not (hffi-fp8-force-fallback-p d))
+                    (or (> (car cc) 8) (and (= (car cc) 8) (>= (cdr cc) 9))))))
+      (cons hw (and hw (>= (hffi-cublaslt-version d) 120900)))))
+
+  ;; True when an initialization message means cuBLASLt itself is unavailable.
+  (def- lt-unavailable-p ((msg str)) -> bool
+    (or (s/contains msg "libcublasLt unavailable") (s/contains msg "could not load cuBLASLt")
+        (s/contains msg "missing cuBLASLt symbol")))
+
+  ;; Initializes a freshly allocated or previously failed FP8 engine. The engine stays allocated after a
+  ;; failure, with its hooks installed, so a later call can simply try again.
+  (def- (fp8-init! rt !e :where (HopperFfiDriver rt !e)) ((d rt)) -> (pair any rt) !e
+    (let* ((caps (fp8-caps d)) (hw (car caps))
+           (init (make-fp8init hw (cdr caps) (hopper-ffi-fp8-workspace-bytes)
+                               (f8ptx/emit-fp8-aux-ptx (if hw "sm_89" "sm_80"))
+                               (if hw (f8ptx/emit-fp8-aux-ptx "sm_80") "")))
+           (r (hffi-fp8-init! d init)))
+      (if (null (car r))
+        (cons (cons 'ok (hffi-fp8-engine (cdr r))) (cdr r))
+        (let* ((msg (hopper-ffi-str-or (car r) "fp8_lt engine init failed"))
+              (no-lt (lt-unavailable-p msg)))
+          (cons (hopper-ffi-bad (hopper-ffi-result (if no-lt -9 -11) (cat (if no-lt "ERR_UNSUPPORTED " "ERR_CUDA ") msg))) (cdr r))))))
+
+  ;; Ensures the session's FP8 engine is initialized. Capture never initializes one, and the driver entry
+  ;; points are checked only when there is real work to do.
+  (def- (fp8-ensure! rt !e :where (HopperFfiDriver rt !e)) ((d rt) (capturing bool)) -> (pair any rt) !e
+    (let ((eng (hffi-fp8-engine d)))
+      (cond
+        ((and (fp8engine-present eng) (fp8engine-initialized eng)) (cons (cons 'ok eng) d))
+        (capturing
+         (cons (hopper-ffi-bad (hopper-ffi-result -9 "ERR_CAPTURE fp8_lt engine not prepared; call alien_ml_ffi_fp8_lt_prepare before capture")) d))
+        ((not (hffi-fp8-driver-apis-p d))
+         (cons (hopper-ffi-bad (hopper-ffi-result -9 "ERR_NO_CUDA fp8_lt requires CUDA driver alloc/module/launch APIs")) d))
+        ((fp8engine-present eng) (fp8-init! d))
+        (t
+         (let ((a (hffi-fp8-alloc! d)))
+           (if (car a)
+             (fp8-init! (cdr a))
+             (cons (hopper-ffi-bad (hopper-ffi-result -6 "ERR_OOM fp8_lt failed to allocate engine state")) (cdr a))))))))
+
+  ;; Scans for CUresult=2 that no digit follows.
+  (def- cu-oom-p ((msg str) (i i64)) -> bool
+    (let ((at (string-find msg "CUresult=2" i)))
+      (and (fx>= at 0)
+           (or (fx= (fx+ at 10) (len msg))
+               (let ((c (byte msg (fx+ at 10)))) (or (fx< c 48) (fx> c 57)))
+               (cu-oom-p msg (fx+ at 1))))))
+
+  ;; True when a warmup message reports an allocation failure. CUresult=2 is out of memory, but
+  ;; CUresult=201 is a different driver answer and must not match by prefix.
+  (def- oom-p ((msg str)) -> bool
+    (or (s/contains msg "OOM") (cu-oom-p msg 0)))
+
+  ;; Runs FP8 prepare inside an entered session. A CPU session is a validated no-op.
+  (def- (fp8-prepare-in! rt !e :where (HopperFfiDriver rt !e)) ((d rt) (scratch int)) -> (pair HffiResult rt) !e
+    (if (not (hffi-cuda-p d))
+      (hopper-ffi-leave! d (hopper-ffi-ok))
+      (let ((e (fp8-ensure! d nil)))
+        (if (eq (car (car e)) 'err)
+          (hopper-ffi-leave! (cdr e) (cdr (car e)))
+          (let ((w (hffi-fp8-warmup! (cdr e) (hffi-stream (cdr e)) scratch (hopper-ffi-fp8-workspace-bytes))))
+            (if (null (car w))
+              (hopper-ffi-leave! (cdr w) (hopper-ffi-ok))
+              (let* ((msg (hopper-ffi-str-or (car w) "fp8_lt_prepare warmup failed")) (oom (oom-p msg)))
+                (hopper-ffi-leave! (cdr w) (hopper-ffi-result (if oom -6 -11) (cat (if oom "ERR_OOM " "ERR_CUDA ") msg))))))))))
+
+  ;; Packs the CUDA launch the way the C packer does: an unused C or bias pointer becomes 0, and a
+  ;; missing bias still names f32 so the engine's plan key stays stable.
+  (def- fp8-launch-of ((x Fp8LtDesc) (sh Fp8Shape) (xs (list any)) (eng Fp8Engine) (capturing bool)) -> Fp8Launch
+    (let ((ps (hopper-ffi-ptrs-of xs)) (beta-nz (nonzero-bits-p (fp8ltdesc-beta-bits x))))
+      (make-fp8launch
+        (list (nth 0 ps) (nth 1 ps) (if beta-nz (nth 2 ps) 0) (nth 3 ps)
+              (if (fp8shape-has-bias sh) (nth 4 ps) 0) (nth 5 ps) (nth 6 ps) (nth 7 ps) (nth 8 ps)
+              (nth 9 ps) (nth 10 ps))
+        (if (fp8shape-has-bias sh) (fp8ltdesc-bias-dtype x) 4) (fp8engine-has-hw-fp8 eng)
+        (fp8engine-native-outer-vec eng) (hopper-ffi-fp8-workspace-bytes) capturing)))
+
+  ;; Maps an engine failure to its FFI code. A poisoned session outranks the engine's own code.
+  (def- fp8-engine-error ((poisoned bool) (e any)) -> HffiResult
+    (let* ((code (hffierror-code e))
+           (rc (cond (poisoned -10) ((equal code "ERR_CAPTURE") -9) ((equal code "BAD_DTYPE") -8)
+                     ((or (equal code "BAD_ARGS") (equal code "BAD_SHAPE") (equal code "OVERFLOW")) -1) (t -11))))
+      (hopper-ffi-result rc (cat (if (equal code "") "ERR_CUDA" code) " "
+                   (if (equal (hffierror-message e) "") "fp8_lt_gemm_ex failed" (hffierror-message e))))))
+
+  ;; Dispatches a validated FP8 GEMM. A failed CUDA dispatch still invalidates the writes, because a
+  ;; queued kernel may already have touched D, while a failed CPU reference writes nothing.
+  (def- (fp8-dispatch! rt !e :where (HopperFfiDriver rt !e))
+    ((d rt) (x Fp8LtDesc) (sh Fp8Shape) (hs (list int)) (xs (list any)) (capturing bool))
+    -> (pair HffiResult rt) !e
+    (let ((ws '(nil nil nil t nil nil nil nil nil t t)))
+      (if (not (hffi-cuda-p d))
+        (let ((r (hffi-fp8-cpu! d x (hopper-ffi-ptrs-of xs))))
+          (if (= (car r) 0)
+            (hopper-ffi-leave! (hopper-ffi-invalidate! (cdr r) hs xs ws) (hopper-ffi-ok))
+            (hopper-ffi-leave! (cdr r) (hopper-ffi-result -1 "ERR_INVALID_ARG fp8_lt_gemm_ex CPU bounds error"))))
+        (let ((e (fp8-ensure! d capturing)))
+          (if (eq (car (car e)) 'err)
+            (hopper-ffi-leave! (cdr e) (cdr (car e)))
+            (let* ((r (hffi-fp8-cuda! (cdr e) x (fp8-launch-of x sh xs (cdr (car e)) capturing)))
+                   (d1 (hopper-ffi-invalidate! (cdr r) hs xs ws)))
+              (hopper-ffi-leave! d1 (if (null (car r)) (hopper-ffi-ok) (fp8-engine-error (hffi-poisoned-p d1) (car r))))))))))
+
+  ;; Runs an FP8 GEMM inside an entered session: operands in order, then slots, then the dispatch.
+  (def- (fp8-gemm-in! rt !e :where (HopperFfiDriver rt !e))
+    ((d rt) (x Fp8LtDesc) (sh Fp8Shape) (capturing bool)) -> (pair HffiResult rt) !e
+    (let* ((hs (fp8-handles x)) (l (hopper-ffi-lookup! d hs (fp8shape-req sh) (fp8-names) "fp8_lt" nil)))
+      (if (eq (car (car l)) 'err)
+        (hopper-ffi-leave! (cdr l) (cdr (car l)))
+        (let* ((xs (cdr (car l))) (rc (fp8-slots x sh hs xs)))
+          (if (= rc 0) (fp8-dispatch! (cdr l) x sh hs xs capturing) (hopper-ffi-leave! (cdr l) (fp8-slot-error rc)))))))
+
+  ;; ---- entry points ----
+
+  ;; Pre-initializes the cuBLASLt FP8 engine and its workspaces before capture. The scratch size is
+  ;; checked before the session, so even a closed session hears about a size outside int64_t first.
+  (def (hopper-ffi-fp8-lt-prepare! rt !e :where (HopperFfiDriver rt !e)) ((d rt) (scratch int))
+    -> (pair HffiResult rt) !e
+    (cond
+      ((< scratch 0) (cons (hopper-ffi-result -1 "ERR_INVALID_ARG fp8_lt_prepare negative scratch_bytes") d))
+      ((not (hopper-ffi-size-p scratch))
+       (cons (hopper-ffi-result -6 "ERR_OOM fp8_lt_prepare scratch_bytes exceeds address space") d))
+      (t (let ((e (hopper-ffi-enter! d t "fp8_lt_prepare")))
+           (cond ((eq (car (car e)) 'closed) (cons (cdr (car e)) (cdr e)))
+                 ((eq (car (car e)) 'err) (hopper-ffi-leave! (cdr e) (cdr (car e))))
+                 (t (fp8-prepare-in! (cdr e) scratch)))))))
+
+  ;; Executes FP8 GEMM with its epilogue, scaling and amax outputs. A nil or refused descriptor never
+  ;; enters the session.
+  (def (hopper-ffi-fp8-lt-gemm-ex! rt !e :where (HopperFfiDriver rt !e)) ((d rt) (x (? Fp8LtDesc)))
+    -> (pair HffiResult rt) !e
+    (if (null x)
+      (cons (hopper-ffi-result -1 "ERR_INVALID_ARG fp8_lt_gemm_ex NULL desc") d)
+      (let ((v (fp8-desc x)))
+        (if (not (= (car v) 0))
+          (cons (fp8-desc-error x (car v)) d)
+          (let ((e (hopper-ffi-enter! d nil "fp8_lt_gemm_ex")))
+            (cond ((eq (car (car e)) 'closed) (cons (cdr (car e)) (cdr e)))
+                  ((eq (car (car e)) 'err) (hopper-ffi-leave! (cdr e) (cdr (car e))))
+                  (t (fp8-gemm-in! (cdr e) x (cdr v) (cdr (car e))))))))))
+
+
+  ;; ---- teardown ----
+
+  ;; Host-only teardown for an abandoned or poisoned session: no CUDA driver call is safe there.
+  (def (hopper-ffi-fp8-lt-abandon-session! rt !e :where (HopperFfiDriver rt !e)) ((d rt)) -> rt !e
+    (if (fp8engine-present (hffi-fp8-engine d)) (hffi-fp8-drop! (hffi-fp8-abandon-host! d)) d))
+
+  ;; Full FP8 teardown. Only an initialized engine has device state to free, and the hooks go with it.
+  (def (hopper-ffi-fp8-lt-teardown! rt !e :where (HopperFfiDriver rt !e)) ((d rt)) -> rt !e
+    (let ((eng (hffi-fp8-engine d)))
+      (if (fp8engine-present eng)
+        (hffi-fp8-drop! (if (fp8engine-initialized eng) (hffi-fp8-free! d) d))
+        d)))
+
+  ;; Notifies the FP8 engine that a stream was freed, so its eager workspace does not leak a table slot.
+  (def (hopper-ffi-fp8-lt-on-stream-free! rt !e :where (HopperFfiDriver rt !e)) ((d rt) (stream int)) -> rt !e
+    (if (fp8engine-present (hffi-fp8-engine d)) (hffi-fp8-on-stream-free! d stream) d))
+
+)

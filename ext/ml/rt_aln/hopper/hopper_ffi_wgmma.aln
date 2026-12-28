@@ -1,0 +1,392 @@
+;;; ext/ml/rt_aln/hopper/hopper_ffi_wgmma.aln -- Hopper sm_90a WGMMA typed FFI fast paths.
+;;;
+;;; wgmma_prepare, wgmma_jagged_attn_fwd and wgmma_grouped_gemm live here, with the session cleanup and
+;;; fork-reset hooks. The module builds on the HopperFfiDriver contract, session gate and tensor checks in
+;;; hopper_ffi_fp8_lt.aln, and it holds the WGMMA checks in their C order.
+;;;
+;;; Everything after the checks belongs to hopper_wgmma_tma: the architecture gate, module loading, launch
+;;; plans, shared memory, tensor maps, kernel names and unloading. This module calls it with the driver's
+;;; hffi-hopper-op as the session and stores the state it returns. The PTX comes from hopper_ptx_catalog.
+;;;
+;;; A module loads only outside capture, and once initialized it is never unloaded or reloaded while the
+;;; session lives, so a captured graph stays valid until the session is destroyed.
+;;;
+;;; This module delivers the Pure-Alien validated fast-path engine and the effect-polymorphic
+;;; HopperFfiDriver contract. Native libalien_ml_rt.so C-ABI client wiring lands in the
+;;; Phase-3A shared-library cutover ticket p2-69-lib-ml-rt-so-full-wired, once the rt_dw_* and
+;;; alien_ml_* compiler carve-out lands, matching the sibling rt_aln ports.
+
+(module hopper_ffi_wgmma
+  (import hopper_ffi_fp8_lt :as c)
+  (import hopper_ptx_catalog :only (hopper-ptx-emit))
+  (import hopper_wgmma_ctx :as hc)
+  (import hopper_wgmma_tma :as tma)
+  (export hopper-ffi-wgmma-prepare! hopper-ffi-wgmma-jagged-attn-fwd! hopper-ffi-wgmma-grouped-gemm!
+          hopper-ffi-wgmma-cleanup-session! hopper-ffi-wgmma-fork-reset!)
+
+  ;; ---- WGMMA descriptors and slots ----
+
+  ;; A validated attention shape, with the empty answer the C pipeline makes after its slot checks.
+  (struct AttnShape (q int) (kv int) (lse int) (cu int) (empty bool))
+
+  ;; A validated grouped-GEMM shape.
+  (struct GemmShape (x int) (w int) (off int) (gn int) (out int) (empty bool))
+
+  ;; The seven attention handles in descriptor order.
+  (def- attn-handles ((x c/WgmmaAttnDesc)) -> (list int)
+    (list (c/wgmmaattndesc-q x) (c/wgmmaattndesc-k x) (c/wgmmaattndesc-v x) (c/wgmmaattndesc-cu-q x)
+          (c/wgmmaattndesc-cu-k x) (c/wgmmaattndesc-out x) (c/wgmmaattndesc-lse x)))
+
+  ;; The six grouped-GEMM handles in descriptor order.
+  (def- gemm-handles ((x c/WgmmaGemmDesc)) -> (list int)
+    (list (c/wgmmagemmdesc-x x) (c/wgmmagemmdesc-w x) (c/wgmmagemmdesc-offsets x) (c/wgmmagemmdesc-bias x)
+          (c/wgmmagemmdesc-alpha x) (c/wgmmagemmdesc-out x)))
+
+  ;; Validates an attention descriptor with the C codes 1 to 7. Every size has to fit its int64_t field,
+  ;; even one that an empty operation never uses, and 2^63 answers like the negative it would be. A nonempty operation also has to fit the
+  ;; kernel grid, which is where an oversized max_q or batch of heads is refused.
+  (def- attn-desc ((x c/WgmmaAttnDesc)) -> (pair int any)
+    (let* ((b (c/wgmmaattndesc-b x)) (tq (c/wgmmaattndesc-total-q x)) (tk (c/wgmmaattndesc-total-k x))
+           (mq (c/wgmmaattndesc-max-q x)) (h (c/wgmmaattndesc-h x)) (hkv (c/wgmmaattndesc-h-kv x))
+           (hd (c/wgmmaattndesc-head-dim x)) (mode (c/wgmmaattndesc-mode x))
+           (sizes (and (c/hopper-ffi-size-p b) (c/hopper-ffi-size-p tq) (c/hopper-ffi-size-p tk)
+                       (c/hopper-ffi-size-p mq) (c/hopper-ffi-size-p h) (c/hopper-ffi-size-p hkv)))
+           (live (and (> b 0) (> tq 0) (> mq 0))))
+      (cond
+        ((or (not (c/hopper-ffi-handles-p (attn-handles x))) (not (= (c/wgmmaattndesc-reserved0 x) 0))
+             (not (= (c/wgmmaattndesc-reserved1 x) 0))) (cons 1 nil))
+        ((and (not (= hd 64)) (not (= hd 128)) (not (= hd 192)) (not (= hd 256))) (cons 2 nil))
+        ((or (< mode 0) (> mode 3)) (cons 3 nil))
+        ((or (not sizes) (= h 0) (= hkv 0) (not (= (mod h hkv) 0))) (cons 4 nil))
+        ((or (not (c/hopper-ffi-finite-p (c/wgmmaattndesc-eff-bits x))) (not (c/hopper-ffi-finite-p (c/wgmmaattndesc-out-bits x)))) (cons 5 nil))
+        ((or (= b 9223372036854775807) (not (c/hopper-ffi-mul-ok-p h hd)) (not (c/hopper-ffi-mul-ok-p hkv hd))
+             (not (c/hopper-ffi-mul-ok-p tq (* h hd))) (not (c/hopper-ffi-mul-ok-p tk (* hkv hd))) (not (c/hopper-ffi-mul-ok-p tq h))) (cons 6 nil))
+        ((and live (or (> mq 4194240) (> (* b h) 2147483647))) (cons 7 nil))
+        (t (cons 0 (make-attnshape (* tq h hd) (* tk hkv hd) (* h tq) (+ b 1) (not live)))))))
+
+  ;; Dtype of slot i. Every slot this reads was required, except an optional one the caller checked first.
+  (def- dt-of ((xs (list any)) (i i64)) -> int (c/hffislot-dtype (nth i xs)))
+
+  ;; Element count of slot i.
+  (def- num-of ((xs (list any)) (i i64)) -> int (c/hffislot-numel (nth i xs)))
+
+  ;; Validates the seven attention slots with the C codes 1 to 11: dtype pairs first, shapes second, and
+  ;; writable disjointness last. Read-only operands may share memory with each other.
+  (def- attn-slots ((sh AttnShape) (hs (list int)) (xs (list any))) -> int
+    (let ((dq (dt-of xs 0)) (do (dt-of xs 5)) (lse (nth 6 xs)))
+      (cond
+        ((and (not (= dq 8)) (not (= dq 9))) 1)
+        ((or (not (= (dt-of xs 1) dq)) (not (= (dt-of xs 2) dq))) 2)
+        ((or (not (= (dt-of xs 3) 2)) (not (= (dt-of xs 4) 2))) 3)
+        ((and (= dq 8) (not (= do 8))) 4)
+        ((and (= dq 9) (not (= do 8)) (not (= do 9))) 5)
+        ((and lse (not (= (c/hffislot-dtype lse) 0))) 6)
+        ((or (not (= (num-of xs 0) (attnshape-q sh))) (not (= (num-of xs 5) (attnshape-q sh)))) 7)
+        ((or (not (= (num-of xs 1) (attnshape-kv sh))) (not (= (num-of xs 2) (attnshape-kv sh)))) 8)
+        ((or (not (= (num-of xs 3) (attnshape-cu sh))) (not (= (num-of xs 4) (attnshape-cu sh)))) 9)
+        ((and lse (not (= (c/hffislot-numel lse) (attnshape-lse sh)))) 10)
+        ((c/hopper-ffi-disjoint-p nil hs xs '(nil nil nil nil nil t t)) 0)
+        (t 11))))
+
+  ;; Validates a grouped-GEMM descriptor with the C codes 1 to 5. The sizes follow the attention rule, so
+  ;; an empty operation refuses a K of 2^63 as well.
+  (def- gemm-desc ((x c/WgmmaGemmDesc)) -> (pair int any)
+    (let* ((g (c/wgmmagemmdesc-g x)) (tm (c/wgmmagemmdesc-total-m x)) (k (c/wgmmagemmdesc-k x))
+           (n (c/wgmmagemmdesc-n x)) (ep (c/wgmmagemmdesc-epilogue x)))
+      (cond
+        ((or (not (c/hopper-ffi-handles-p (gemm-handles x))) (not (= (c/wgmmagemmdesc-reserved x) 0))) (cons 1 nil))
+        ((or (< ep 0) (> ep 3)) (cons 2 nil))
+        ((not (and (c/hopper-ffi-size-p g) (c/hopper-ffi-size-p tm) (c/hopper-ffi-size-p k) (c/hopper-ffi-size-p n))) (cons 3 nil))
+        ((or (not (c/hopper-ffi-finite-p (c/wgmmagemmdesc-ab-bits x))) (not (c/hopper-ffi-finite-p (c/wgmmagemmdesc-out-inv-bits x)))) (cons 4 nil))
+        ((or (= g 9223372036854775807) (not (c/hopper-ffi-mul-ok-p tm k)) (not (c/hopper-ffi-mul-ok-p g n)) (not (c/hopper-ffi-mul-ok-p tm n))
+             (not (c/hopper-ffi-mul-ok-p (* g n) k))) (cons 5 nil))
+        (t (cons 0 (make-gemmshape (* tm k) (* g n k) (+ g 1) (* g n) (* tm n)
+                                   (or (= g 0) (= tm 0) (= n 0))))))))
+
+  ;; Validates the six grouped-GEMM slots with the C codes 1 to 14.
+  (def- gemm-slots ((x c/WgmmaGemmDesc) (sh GemmShape) (hs (list int)) (xs (list any))) -> int
+    (let ((dx (dt-of xs 0)) (do (dt-of xs 5)) (bias (nth 3 xs)) (alpha (nth 4 xs)))
+      (cond
+        ((and (not (= dx 8)) (not (= dx 9))) 1)
+        ((not (= (dt-of xs 1) dx)) 2)
+        ((not (= (dt-of xs 2) 2)) 3)
+        ((and (= dx 8) (not (= do 8)) (not (= do 0))) 4)
+        ((and (= dx 9) (not (= do 8)) (not (= do 0)) (not (= do 9))) 5)
+        ((and bias (not (= (c/hffislot-dtype bias) 8)) (not (= (c/hffislot-dtype bias) 0))) 6)
+        ((and alpha (not (= (c/hffislot-dtype alpha) 0))) 7)
+        ((not (= (num-of xs 0) (gemmshape-x sh))) 8)
+        ((not (= (num-of xs 1) (gemmshape-w sh))) 9)
+        ((not (= (num-of xs 2) (gemmshape-off sh))) 10)
+        ((and bias (not (= (c/hffislot-numel bias) (gemmshape-gn sh)))) 11)
+        ((and alpha (not (= (c/hffislot-numel alpha) (c/wgmmagemmdesc-g x)))) 12)
+        ((not (= (num-of xs 5) (gemmshape-out sh))) 13)
+        ((c/hopper-ffi-disjoint-p nil hs xs '(nil nil nil nil nil t)) 0)
+        (t 14))))
+
+  ;; The answer to a refused WGMMA stage. Stages are attention descriptor and slots, then grouped-GEMM
+  ;; descriptor and slots, and each one classifies its own codes as dtype, shape or a plain bad argument.
+  (def- wgmma-error ((stage int) (rc int) (op str) (detail str)) -> c/HffiResult
+    (let ((cls
+            (cond
+              ((= stage 0) (if (or (= rc 6) (= rc 7)) 2 1))
+              ((= stage 1)
+               (cond
+                 ((<= rc 6) 3)
+                 ((= rc 11) 1)
+                 (t 2)))
+              ((= stage 2) (if (= rc 5) 2 1))
+              (t
+               (cond
+                 ((<= rc 7) 3)
+                 ((= rc 14) 1)
+                 (t 2))))))
+      (if (= cls 3)
+        (c/hopper-ffi-result -8 (cat "ERR_DTYPE " op " dtype mismatch (" (str rc) ")"))
+        (c/hopper-ffi-result -1 (cat (if (= cls 2) "ERR_SHAPE " "ERR_INVALID_ARG ") op " " detail " (" (str rc) ")")))))
+
+  ;; ---- WGMMA modules and launches ----
+
+  ;; The entry of one session, or nil.
+  (def- entry-of ((es (list c/WgmmaEntry)) (sid int)) -> (? c/WgmmaEntry)
+    (cond ((null es) nil) ((= (c/wgmmaentry-sid (car es)) sid) (car es)) (t (entry-of (cdr es) sid))))
+
+  ;; One operation of the session that hopper_wgmma_tma runs on. The catalog answers for the PTX, and the
+  ;; driver for everything else.
+  (def- (session-op rt !e :where (c/HopperFfiDriver rt !e)) ((d rt) (op sym) (args (list any))) -> any !e
+    (if (eq op 'ptx-source)
+      (let ((r (hopper-ptx-emit (car args))))
+        (if (eq (car r) 'ok) (cdr r) (error (hc/rterr-msg (cdr r)))))
+      (c/hffi-hopper-op d op args)))
+
+  ;; True when the driver has what a module load and a launch need.
+  (def- (launch-apis-p !e) ((ctx (hc/HCtx !e))) -> bool !e
+    (and (hc/hctx-loaded ctx) (hc/hctx-has-module-load ctx) (hc/hctx-has-module-get-fn ctx) (hc/hctx-has-launch ctx)))
+
+  ;; Loads the WGMMA modules of one session. A failure leaves the entry allocated and uninitialized,
+  ;; because the initializer has already unloaded what it managed to load.
+  (def- (wgmma-init! rt !e :where (c/HopperFfiDriver rt !e)) ((d rt) (sid int) (old hc/Sm90)) -> (pair any rt) !e
+    (let* ((r (tma/rt-cuda-sm90a-wgmma-init (lambda ((op sym) (a (list any))) -> any (session-op d op a)) old))
+           (d1 (c/hffi-wgmma-put! d sid (cdr r))))
+      (cons (if (car (car r)) (cons 'ok (cdr r)) (c/hopper-ffi-bad (c/hopper-ffi-result -11 (cat "ERR_CUDA " (cdr (car r))))))
+            d1)))
+
+  ;; Ensures this session's PTX modules are loaded. Capture never loads one, and an initialized entry is
+  ;; handed back untouched so captured graphs stay valid until the session is destroyed. The answer is
+  ;; the state of hopper_wgmma_tma.
+  (def- (wgmma-ensure! rt !e :where (c/HopperFfiDriver rt !e)) ((d rt) (capturing bool)) -> (pair any rt) !e
+    (let* ((sid (c/hffi-session-id d)) (e (entry-of (c/hffi-wgmma-entries d) sid)))
+      (cond
+        ((and e (hc/sm90-initialized (c/wgmmaentry-cu e))) (cons (cons 'ok (c/wgmmaentry-cu e)) d))
+        (capturing
+         (cons (c/hopper-ffi-bad (c/hopper-ffi-result -9 "ERR_CAPTURE wgmma PTX modules not loaded; call alien_ml_ffi_wgmma_prepare before capture")) d))
+        ((not (launch-apis-p (lambda ((op sym) (a (list any))) -> any (session-op d op a))))
+         (cons (c/hopper-ffi-bad (c/hopper-ffi-result -9 "ERR_NO_CUDA wgmma requires CUDA driver module/launch APIs")) d))
+        (t
+         (let ((a (c/hffi-wgmma-alloc! d sid)))
+           (if (car a)
+             (wgmma-init! (cdr a) sid (if e (c/wgmmaentry-cu e) (hc/sm90-new)))
+             (cons (c/hopper-ffi-bad (c/hopper-ffi-result -6 "ERR_OOM wgmma failed to allocate session entry")) (cdr a))))))))
+
+  ;; Substitutes an aligned fallback address for an external empty tensor at address 0. A nonempty
+  ;; tensor, and an empty one with an address of its own, keep what the caller gave them.
+  (def- sub-ptr ((zero-dim int) (p int) (fb int)) -> int (if (and (= zero-dim 0) (= p 0)) fb p))
+
+  ;; Attention pointers, with K and V falling back to Q when there are no key tokens.
+  (def- attn-ptrs ((x c/WgmmaAttnDesc) (xs (list any))) -> (list int)
+    (let ((ps (c/hopper-ffi-ptrs-of xs)) (tk (c/wgmmaattndesc-total-k x)))
+      (list (nth 0 ps) (sub-ptr tk (nth 1 ps) (nth 0 ps)) (sub-ptr tk (nth 2 ps) (nth 0 ps))
+            (nth 3 ps) (nth 4 ps) (nth 5 ps) (nth 6 ps))))
+
+  ;; Grouped-GEMM pointers, with X and W falling back to the offsets when K is 0.
+  (def- gemm-ptrs ((x c/WgmmaGemmDesc) (xs (list any))) -> (list int)
+    (let ((ps (c/hopper-ffi-ptrs-of xs)) (k (c/wgmmagemmdesc-k x)))
+      (list (sub-ptr k (nth 0 ps) (nth 2 ps)) (sub-ptr k (nth 1 ps) (nth 2 ps)) (nth 2 ps)
+            (nth 3 ps) (nth 4 ps) (nth 5 ps))))
+
+  ;; The value of finite binary32 bits. The runtime narrows it again without a change.
+  (def- f32-of ((bits int)) -> f64 (f32-bits->f64 (hc/int-to-i64 bits)))
+
+  ;; Launches attention on the loaded modules, answers the raw driver result and stores the new state.
+  (def- (attn-launch! rt !e :where (c/HopperFfiDriver rt !e))
+    ((d rt) (cu hc/Sm90) (x c/WgmmaAttnDesc) (ps (list int)) (in i64) (out i64)) -> (pair i64 rt) !e
+    (let ((r (tma/rt-cuda-sm90a-jagged-attn-fwd
+               (lambda ((op sym) (a (list any))) -> any (session-op d op a))
+               cu in out (hc/int-to-i64 (c/wgmmaattndesc-head-dim x)) (nth 0 ps) (nth 1 ps) (nth 2 ps)
+               (nth 3 ps) (nth 4 ps) (nth 5 ps) (nth 6 ps) (c/wgmmaattndesc-b x) (c/wgmmaattndesc-total-q x)
+               (c/wgmmaattndesc-total-k x) (c/wgmmaattndesc-max-q x) (c/wgmmaattndesc-h x) (c/wgmmaattndesc-h-kv x)
+               (f32-of (c/wgmmaattndesc-eff-bits x)) (f32-of (c/wgmmaattndesc-out-bits x))
+               (hc/int-to-i64 (c/wgmmaattndesc-mode x)))))
+      (cons (car r) (c/hffi-wgmma-put! d (c/hffi-session-id d) (cdr r)))))
+
+  ;; Launches a grouped GEMM the same way. The runtime picks the Hopper microkernel, the older TMA kernel
+  ;; or the fallback, each with its own shared memory.
+  (def- (gemm-launch! rt !e :where (c/HopperFfiDriver rt !e))
+    ((d rt) (cu hc/Sm90) (x c/WgmmaGemmDesc) (ps (list int)) (in i64) (out i64) (bias-f32 bool)) -> (pair i64 rt) !e
+    (let ((r (tma/rt-cuda-sm90a-grouped-gemm
+               (lambda ((op sym) (a (list any))) -> any (session-op d op a))
+               cu in out bias-f32 (nth 0 ps) (nth 1 ps) (nth 2 ps) (nth 3 ps) (nth 4 ps) (nth 5 ps)
+               (c/wgmmagemmdesc-g x) (c/wgmmagemmdesc-total-m x) (c/wgmmagemmdesc-k x) (c/wgmmagemmdesc-n x)
+               (f32-of (c/wgmmagemmdesc-ab-bits x)) (f32-of (c/wgmmagemmdesc-out-inv-bits x))
+               (hc/int-to-i64 (c/wgmmagemmdesc-epilogue x)))))
+      (cons (car r) (c/hffi-wgmma-put! d (c/hffi-session-id d) (cdr r)))))
+
+  ;; Completes a WGMMA operation. A driver failure writes no invalidation, because the launch itself was
+  ;; refused, and a session the launch poisoned reports the poison rather than the CUDA error.
+  (def- (wgmma-complete! rt !e :where (c/HopperFfiDriver rt !e))
+    ((d rt) (r c/HffiResult) (cr i64) (op str) (hs (list int)) (xs (list any)) (ws (list bool)))
+    -> (pair c/HffiResult rt) !e
+    (cond
+      ((not (fx= cr 0))
+       (c/hopper-ffi-leave! d (c/hopper-ffi-result (if (c/hffi-poisoned-p d) -10 -11) (cat "ERR_CUDA " op " launch failed (" (str cr) ")"))))
+      ((= (c/hffiresult-code r) 0) (c/hopper-ffi-leave! (c/hopper-ffi-invalidate! d hs xs ws) r))
+      (t (c/hopper-ffi-leave! d r))))
+
+  ;; The CPU attention answer for one reference code.
+  (def- attn-cpu-error ((rc int)) -> c/HffiResult
+    (cond
+      ((= rc 0) (c/hopper-ffi-ok))
+      ((= rc -2) (c/hopper-ffi-result -6 "ERR_OOM wgmma_jagged_attn CPU score buffer overflow"))
+      ((= rc -3) (c/hopper-ffi-result -6 "ERR_OOM wgmma_jagged_attn CPU score buffer allocation failed"))
+      ((= rc -1) (c/hopper-ffi-result -1 "ERR_INVALID_ARG wgmma_jagged_attn invalid cu_k offset span"))
+      ((= rc -4) (c/hopper-ffi-result -1 "ERR_INVALID_ARG wgmma_jagged_attn invalid cu_q/cu_k offset span"))
+      (t (c/hopper-ffi-result -1 "ERR_INVALID_ARG wgmma_jagged_attn CPU row bounds error"))))
+
+  ;; Dispatches validated, nonempty attention on the CPU reference or the CUDA runtime. An operation that
+  ;; the runtime cannot plan answers its invalid-argument code 1 without a launch.
+  (def- (attn-dispatch! rt !e :where (c/HopperFfiDriver rt !e))
+    ((d rt) (x c/WgmmaAttnDesc) (hs (list int)) (xs (list any)) (cap bool)) -> (pair c/HffiResult rt) !e
+    (let ((in (if (= (dt-of xs 0) 9) 1 0)) (out (if (= (dt-of xs 5) 9) 1 0)) (ws '(nil nil nil nil nil t t)))
+      (if (not (c/hffi-cuda-p d))
+        (let ((r (c/hffi-wgmma-attn-cpu! d x (c/hopper-ffi-ptrs-of xs) in out)))
+          (wgmma-complete! (cdr r) (attn-cpu-error (car r)) 0 "wgmma_jagged_attn_fwd" hs xs ws))
+        (let ((e (wgmma-ensure! d cap)))
+          (if (eq (car (car e)) 'err)
+            (c/hopper-ffi-leave! (cdr e) (cdr (car e)))
+            (let ((r (attn-launch! (cdr e) (cdr (car e)) x (attn-ptrs x xs) in out)))
+              (wgmma-complete! (cdr r) (c/hopper-ffi-ok) (car r) "wgmma_jagged_attn_fwd" hs xs ws)))))))
+
+  ;; Dispatches a validated, nonempty grouped GEMM the same way.
+  (def- (gemm-dispatch! rt !e :where (c/HopperFfiDriver rt !e)) ((d rt) (x c/WgmmaGemmDesc) (hs (list int)) (xs (list any)) (cap bool)) -> (pair c/HffiResult rt) !e
+    (let* ((in (if (= (dt-of xs 0) 9) 1 0))
+           (do (dt-of xs 5))
+           (out
+             (cond
+               ((= do 0) 2)
+               ((= do 9) 1)
+               (t 0)))
+           (bias (nth 3 xs))
+           (bias-f32 (and bias (= (c/hffislot-dtype bias) 0)))
+           (ws '(nil nil nil nil nil t)))
+      (if (not (c/hffi-cuda-p d))
+        (let* ((r (c/hffi-wgmma-gemm-cpu! d x (c/hopper-ffi-ptrs-of xs) in out bias-f32))
+               (rc (car r)))
+          (wgmma-complete! (cdr r)
+                           (cond ((= rc 0) (c/hopper-ffi-ok))
+                                 ((= rc -1) (c/hopper-ffi-result -1 "ERR_INVALID_ARG wgmma_grouped_gemm invalid offsets span"))
+                                 (t (c/hopper-ffi-result -1 "ERR_INVALID_ARG wgmma_grouped_gemm CPU row bounds error")))
+                           0 "wgmma_grouped_gemm" hs xs ws))
+        (let ((e (wgmma-ensure! d cap)))
+          (if (eq (car (car e)) 'err)
+            (c/hopper-ffi-leave! (cdr e) (cdr (car e)))
+            (let ((r (gemm-launch! (cdr e) (cdr (car e)) x (gemm-ptrs x xs) in out bias-f32)))
+              (wgmma-complete! (cdr r) (c/hopper-ffi-ok) (car r) "wgmma_grouped_gemm" hs xs ws)))))))
+
+  ;; ---- entry points ----
+
+  ;; Loads the WGMMA modules inside an entered session, where a CPU session is a validated no-op.
+  (def- (wgmma-prepare-in! rt !e :where (c/HopperFfiDriver rt !e)) ((d rt)) -> (pair c/HffiResult rt) !e
+    (if (not (c/hffi-cuda-p d))
+      (c/hopper-ffi-leave! d (c/hopper-ffi-ok))
+      (let ((e (wgmma-ensure! d nil)))
+        (c/hopper-ffi-leave! (cdr e) (if (eq (car (car e)) 'err) (cdr (car e)) (c/hopper-ffi-ok))))))
+
+  ;; Runs attention inside an entered session. An empty operation still proves its operands first, then
+  ;; leaves before any module load, kernel or invalidation.
+  (def- (attn-in! rt !e :where (c/HopperFfiDriver rt !e))
+    ((d rt) (x c/WgmmaAttnDesc) (sh AttnShape) (cap bool)) -> (pair c/HffiResult rt) !e
+    (let* ((hs (attn-handles x))
+           (l (c/hopper-ffi-lookup! d hs '(t t t t t t nil) '("q" "k" "v" "cu_q" "cu_k" "out" "lse") "wgmma" nil)))
+      (if (eq (car (car l)) 'err)
+        (c/hopper-ffi-leave! (cdr l) (cdr (car l)))
+        (let* ((xs (cdr (car l))) (rc (attn-slots sh hs xs)))
+          (cond
+            ((not (= rc 0)) (c/hopper-ffi-leave! (cdr l) (wgmma-error 1 rc "wgmma_jagged_attn_fwd" "shape or overlap error")))
+            ((attnshape-empty sh) (c/hopper-ffi-leave! (cdr l) (c/hopper-ffi-ok)))
+            (t (attn-dispatch! (cdr l) x hs xs cap)))))))
+
+  ;; Runs a grouped GEMM inside an entered session, with the same empty-operation rule as attention.
+  (def- (gemm-in! rt !e :where (c/HopperFfiDriver rt !e))
+    ((d rt) (x c/WgmmaGemmDesc) (sh GemmShape) (cap bool)) -> (pair c/HffiResult rt) !e
+    (let* ((hs (gemm-handles x))
+           (l (c/hopper-ffi-lookup! d hs '(t t t nil nil t) '("x" "w" "offsets" "bias" "alpha" "out") "wgmma" nil)))
+      (if (eq (car (car l)) 'err)
+        (c/hopper-ffi-leave! (cdr l) (cdr (car l)))
+        (let* ((xs (cdr (car l))) (rc (gemm-slots x sh hs xs)))
+          (cond
+            ((not (= rc 0)) (c/hopper-ffi-leave! (cdr l) (wgmma-error 3 rc "wgmma_grouped_gemm" "shape or overlap error")))
+            ((gemmshape-empty sh) (c/hopper-ffi-leave! (cdr l) (c/hopper-ffi-ok)))
+            (t (gemm-dispatch! (cdr l) x hs xs cap)))))))
+
+  ;; Pre-loads the WGMMA and fallback modules before capture. An initialized session loads nothing twice.
+  (def (hopper-ffi-wgmma-prepare! rt !e :where (c/HopperFfiDriver rt !e)) ((d rt)) -> (pair c/HffiResult rt) !e
+    (let ((e (c/hopper-ffi-enter! d t "wgmma_prepare")))
+      (cond ((eq (car (car e)) 'closed) (cons (cdr (car e)) (cdr e)))
+            ((eq (car (car e)) 'err) (c/hopper-ffi-leave! (cdr e) (cdr (car e))))
+            (t (wgmma-prepare-in! (cdr e))))))
+
+  ;; Executes jagged attention on the CPU reference, sm_90a WGMMA+TMA, or the sm_89/sm_80 fallback.
+  (def (hopper-ffi-wgmma-jagged-attn-fwd! rt !e :where (c/HopperFfiDriver rt !e)) ((d rt) (x (? c/WgmmaAttnDesc))) -> (pair c/HffiResult rt) !e
+    (if (null x)
+      (cons (c/hopper-ffi-result -1 "ERR_INVALID_ARG wgmma_jagged_attn_fwd NULL desc") d)
+      (let ((v (attn-desc x)))
+        (if (not (= (car v) 0))
+          (cons (wgmma-error 0 (car v) "wgmma_jagged_attn_fwd" "invalid descriptor") d)
+          (let ((e (c/hopper-ffi-enter! d nil "wgmma_jagged_attn_fwd")))
+            (cond ((eq (car (car e)) 'closed) (cons (cdr (car e)) (cdr e)))
+                  ((eq (car (car e)) 'err) (c/hopper-ffi-leave! (cdr e) (cdr (car e))))
+                  (t (attn-in! (cdr e) x (cdr v) (cdr (car e))))))))))
+
+  ;; Executes the persistent grouped GEMM on the CPU reference or the CUDA runtime.
+  (def (hopper-ffi-wgmma-grouped-gemm! rt !e :where (c/HopperFfiDriver rt !e)) ((d rt) (x (? c/WgmmaGemmDesc)))
+    -> (pair c/HffiResult rt) !e
+    (if (null x)
+      (cons (c/hopper-ffi-result -1 "ERR_INVALID_ARG wgmma_grouped_gemm NULL desc") d)
+      (let ((v (gemm-desc x)))
+        (if (not (= (car v) 0))
+          (cons (wgmma-error 2 (car v) "wgmma_grouped_gemm" "invalid descriptor") d)
+          (let ((e (c/hopper-ffi-enter! d nil "wgmma_grouped_gemm")))
+            (cond ((eq (car (car e)) 'closed) (cons (cdr (car e)) (cdr e)))
+                  ((eq (car (car e)) 'err) (c/hopper-ffi-leave! (cdr e) (cdr (car e))))
+                  (t (gemm-in! (cdr e) x (cdr v) (cdr (car e))))))))))
+
+  ;; ---- teardown ----
+
+  ;; Releases one entry's modules. An abandoned or driverless session only closes a library it opened
+  ;; itself, because the driver may already be gone. The caller drops the entry, so its state ends here.
+  (def- (wgmma-release! rt !e :where (c/HopperFfiDriver rt !e)) ((d rt) (cu hc/Sm90) (abandoned bool)) -> rt !e
+    (cond
+      ((and (not abandoned) (c/hffi-cuda-p d) (hc/hctx-loaded (lambda ((op sym) (a (list any))) -> any (session-op d op a))))
+       (if (hc/sm90-initialized cu)
+         (progn (tma/rt-cuda-sm90a-wgmma-free (lambda ((op sym) (a (list any))) -> any (session-op d op a)) cu) d)
+         d))
+      ((not (= (hc/sm90-cu-lib cu) 0))
+       (progn (hc/hctx-dlclose (lambda ((op sym) (a (list any))) -> any (session-op d op a)) (hc/sm90-cu-lib cu)) d))
+      (t d)))
+
+  ;; Folds the releases of one session and removes its entries when it had any.
+  (def- (wgmma-release-all! rt !e :where (c/HopperFfiDriver rt !e))
+    ((d rt) (es (list c/WgmmaEntry)) (sid int) (abandoned bool) (seen bool)) -> (pair bool rt) !e
+    (cond
+      ((null es) (cons seen (if seen (c/hffi-wgmma-remove! d sid) d)))
+      ((= (c/wgmmaentry-sid (car es)) sid)
+       (wgmma-release-all! (wgmma-release! d (c/wgmmaentry-cu (car es)) abandoned) (cdr es) sid abandoned t))
+      (t (wgmma-release-all! d (cdr es) sid abandoned seen))))
+
+  ;; Releases every entry of one session, then drops them and an empty registry with them. The partition
+  ;; keeps other sessions' entries, and graphs have already been destroyed by the caller.
+  (def (hopper-ffi-wgmma-cleanup-session! rt !e :where (c/HopperFfiDriver rt !e)) ((d rt) (sid int) (abandoned bool)) -> rt !e
+    (c/hffi-wgmma-free-table! (cdr (wgmma-release-all! d (c/hffi-wgmma-entries d) sid abandoned nil))))
+
+  ;; Resets the registry in a fork child without touching parent memory or CUDA handles.
+  (def (hopper-ffi-wgmma-fork-reset! rt !e :where (c/HopperFfiDriver rt !e)) ((d rt)) -> rt !e
+    (c/hffi-wgmma-fork-reset! d)))
