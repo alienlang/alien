@@ -1,0 +1,398 @@
+;;; Trace context, latency histograms and bounded MVC telemetry for win64_ops_resilience_parity_test.aln.
+;;; Expected values come from the W3C Trace Context example, hand-counted buckets and Prometheus text,
+;;; and the documented caps of each ring and credit, never from a run of the library itself.
+
+(import cidr :as cidr)
+(import mvc.core :as core)
+(import mvc.telemetry_core :as tc)
+(import ops_show :as w)
+(import result :as res)
+(import web.otel :as o)
+(import web.types :as wt)
+
+;; Trace context as its fields, or the refusal.
+(def- trace ((s str)) -> any
+  (match (o/otel-parse-traceparent s)
+    ((res/Ok c) (list (o/tracecontext-version c) (o/tracecontext-trace-id c) (o/tracecontext-parent-id c)
+                      (o/tracecontext-trace-flags c) (o/tracecontext-tracestate c)))
+    ((res/Err e) (res/Err e))))
+
+;; Registry after recording one request per duration on the same series.
+(def- recorded ((r o/OtelRegistry) (ds (list i64))) -> o/OtelRegistry
+  (if (null ds) r (recorded (o/otel-record-req r "/a" "GET" "2xx" (car ds)) (cdr ds))))
+
+;; Registry as counts, buckets, sum, count and active connections.
+(def- registry ((r o/OtelRegistry)) -> any
+  (list (o/otelregistry-req-counts r) (o/otelregistry-hist-buckets r) (o/otelregistry-hist-sum-us r)
+    (o/otelregistry-hist-count r) (o/otelregistry-active-conns r)))
+
+;; Request carrying the given headers to the one route every middleware case shares.
+(def- traced-req ((hs (list (pair str str)))) -> wt/WebReq (w/req "GET" "/x" "api.example" hs ""))
+
+;; W3C trace context and the middleware that propagates it. The identifiers are SHA-256 prefixes of the
+;; documented material, worked out away from this library, and a duplicate or broken header mints a root.
+(def- o1 () -> str
+  (let* ((parent "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+         (h (funcall (o/otel-middleware "seed") (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "hi"))))
+         (call (lambda ((hs (list (pair str str)))) -> any (w/resp (funcall h (traced-req hs) (w/env))))))
+    (cat (w/check "O1 traceparent read"
+           (list (trace parent) (trace "01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-ff-extra")
+                 (trace "fe-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00")
+                 (o/otel-format-traceparent (o/make-tracecontext "00" "0af7651916cd43dd8448eb211c80319c" "b7ad6b7169203331" 5 ""))
+                 (list (o/otel-new-trace-id "svc" 0) (o/otel-new-span-id "svc" 0) (o/otel-new-trace-id "svc" -1)))
+           (list (list "00" "0af7651916cd43dd8448eb211c80319c" "b7ad6b7169203331" 1 "")
+                 (list "01" "0af7651916cd43dd8448eb211c80319c" "b7ad6b7169203331" 1 "")
+                 (list "fe" "0af7651916cd43dd8448eb211c80319c" "b7ad6b7169203331" 0 "")
+                 "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-05"
+                 (list "954f7af64486b0ce58f164896ad35411" "1d8ed1f939bc4bd0" "0673656a2f8fe01da3f21e0a940446a2")))
+      (w/check "O1 traceparent refusals"
+        (list (trace "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331")
+              (trace "00_0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+              (trace "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+              (trace "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra")
+              (trace "01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-")
+              (trace "00-00000000000000000000000000000000-b7ad6b7169203331-01")
+              (trace "00-0AF7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+              (trace "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01")
+              (trace "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-zz"))
+        (list (res/Err "otel: traceparent must be at least 55 bytes")
+              (res/Err "otel: traceparent missing '-' delimiters")
+              (res/Err "otel: unsupported or invalid traceparent version")
+              (res/Err "otel: traceparent length does not match its version")
+              (res/Err "otel: invalid future traceparent tail")
+              (res/Err "otel: invalid or all-zero trace-id")
+              (res/Err "otel: invalid or all-zero trace-id")
+              (res/Err "otel: invalid or all-zero parent-id")
+              (res/Err "otel: invalid trace-flags hex")))
+      (w/check "O1 middleware traces"
+        (list (funcall call nil)
+              (funcall call (list (cons "traceparent" parent) (cons "tracestate" "rojo=00f067aa0ba902b7") (cons "tracestate" "congo=t61rcWkgMzE")))
+              (funcall call (list (cons "traceparent" parent) (cons "traceparent" parent) (cons "tracestate" "rojo=1")))
+              (funcall call (list (cons "traceparent" parent) (cons "tracestate" "BAD KEY=1"))))
+        (list (list 200 (list (cons "traceparent" "00-b1fac345c23196f585af15ac5c5b6c18-f5670baeab7d43c2-01") (cons "content-type" "text/plain; charset=utf-8")) nil "hi")
+              (list 200 (list (cons "tracestate" "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE")
+                              (cons "traceparent" "00-0af7651916cd43dd8448eb211c80319c-f5670baeab7d43c2-01")
+                              (cons "content-type" "text/plain; charset=utf-8")) nil "hi")
+              (list 200 (list (cons "traceparent" "00-b1fac345c23196f585af15ac5c5b6c18-f5670baeab7d43c2-01") (cons "content-type" "text/plain; charset=utf-8")) nil "hi")
+              (list 200 (list (cons "traceparent" "00-0af7651916cd43dd8448eb211c80319c-f5670baeab7d43c2-01") (cons "content-type" "text/plain; charset=utf-8")) nil "hi"))))))
+
+;; Prometheus exposition of the small registry below, counted by hand.
+(def- small-text () -> str "# HELP http_requests_total Total HTTP requests processed.\n# TYPE http_requests_total counter\nhttp_requests_total{method=\"GET\",route=\"/a\",status_class=\"2xx\"} 2\nhttp_requests_total{method=\"POST\",route=\"/b\\\"x\",status_class=\"5xx\"} 1\n# HELP http_request_duration_seconds HTTP request latency histogram in seconds.\n# TYPE http_request_duration_seconds histogram\nhttp_request_duration_seconds_bucket{le=\"0.0005\"} 2\nhttp_request_duration_seconds_bucket{le=\"0.001\"} 2\nhttp_request_duration_seconds_bucket{le=\"0.005\"} 3\nhttp_request_duration_seconds_bucket{le=\"0.01\"} 3\nhttp_request_duration_seconds_bucket{le=\"0.025\"} 3\nhttp_request_duration_seconds_bucket{le=\"0.05\"} 3\nhttp_request_duration_seconds_bucket{le=\"0.1\"} 3\nhttp_request_duration_seconds_bucket{le=\"0.25\"} 3\nhttp_request_duration_seconds_bucket{le=\"0.5\"} 3\nhttp_request_duration_seconds_bucket{le=\"1.0\"} 3\nhttp_request_duration_seconds_bucket{le=\"2.5\"} 3\nhttp_request_duration_seconds_bucket{le=\"5.0\"} 3\nhttp_request_duration_seconds_bucket{le=\"10.0\"} 3\nhttp_request_duration_seconds_bucket{le=\"+Inf\"} 3\nhttp_request_duration_seconds_sum 0.002000\nhttp_request_duration_seconds_count 3\n# HELP http_active_connections Current number of active HTTP connections.\n# TYPE http_active_connections gauge\nhttp_active_connections 3\n")
+
+;; Fixed latency buckets at every boundary, label escaping, and the whole Prometheus exposition.
+(def- o2 () -> str
+  (let* ((edges (recorded (o/otel-registry-new)
+                  (list 0 500 501 1000 1001 5000 5001 10001 25001 50001 100001 250001 500001 1000001 2500001 5000001 10000001)))
+         (r (o/otel-set-active-conns
+              (o/otel-record-req (o/otel-record-req (o/otel-record-req (o/otel-registry-new) "/a" "GET" "2xx" 500) "/a" "GET" "2xx" 1500)
+                "/b\"x" "POST" "5xx" -5) 3)))
+    (cat (w/check "O2 histogram boundaries" (registry edges)
+           (list (put (map) "method=\"GET\",route=\"/a\",status_class=\"2xx\"" 17)
+                 #(2 2 2 1 1 1 1 1 1 1 1 1 1 1) 19448013 17 0))
+      (w/check "O2 label escaping"
+        (list (o/otel-prom-escape-label "a\\b\"c\nd\re") (o/otel-prom-escape-label (cat "x" (bytes-byte 1) (bytes-byte 127) "y")) (o/otel-prom-escape-label ""))
+        (list "a\\\\b\\\"c\\nde" "xy" ""))
+      (w/check "O2 prometheus text" (o/otel-render-prometheus r) (small-text))
+      (w/check "O2 metrics and probes"
+        (list (w/resp (funcall (o/otel-metrics-handler r) (traced-req nil) (w/env)))
+              (w/resp (funcall (o/otel-healthz-handler "api") (traced-req nil) (w/env)))
+              (w/resp (funcall (o/otel-readyz-handler "api" (lambda () -> bool t)) (traced-req nil) (w/env)))
+              (w/resp (funcall (o/otel-readyz-handler "api" (lambda () -> bool nil)) (traced-req nil) (w/env))))
+        (list (list 200 (list (cons "x-content-type-options" "nosniff") (cons "cache-control" "no-store")
+                              (cons "content-type" "text/plain; version=0.0.4; charset=utf-8")) nil (small-text))
+              (list 200 (list (cons "x-content-type-options" "nosniff") (cons "cache-control" "no-store")
+                              (cons "content-type" "application/json; charset=utf-8")) nil "{\"status\":\"ok\",\"service\":\"api\"}")
+              (list 200 (list (cons "x-content-type-options" "nosniff") (cons "cache-control" "no-store")
+                              (cons "content-type" "application/json; charset=utf-8")) nil "{\"status\":\"ready\",\"service\":\"api\"}")
+              (list 503 (list (cons "x-content-type-options" "nosniff") (cons "cache-control" "no-store")
+                              (cons "content-type" "application/json; charset=utf-8")) nil "{\"status\":\"not_ready\",\"service\":\"api\"}"))))))
+
+;; Distinct routes r0 to r2047, which fill the series budget exactly.
+(def- flood ((r o/OtelRegistry) (i i64)) -> o/OtelRegistry
+  (if (fx>= i 2048) r (flood (o/otel-record-req r (cat "/r" (str i)) "GET" "2xx" 0) (fx+ i 1))))
+
+;; Series overflow past 2048 and saturating arithmetic, including a forged short bucket vector.
+(def- o3 () -> str
+  (let* ((mx 1152921504606846975)
+         (r0 (flood (o/otel-registry-new) 0))
+         (r (o/otel-record-req (o/otel-record-req (o/otel-record-req (o/otel-record-req r0 "/new" "GET" "2xx" 1000)
+                "/other" "BREW" "9xx" 1000) "/newer" "GET" "2xx" 1000) "/r0" "GET" "2xx" 1000))
+         (counts (o/otelregistry-req-counts r))
+         (full (o/otel-record-req (o/make-otelregistry (map) (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 mx) mx mx 0) "/a" "GET" "2xx" 9999999999999)))
+    (cat (w/check "O3 overflow series"
+           (list (len (o/otelregistry-req-counts r0)) (len counts)
+                 (get counts "method=\"GET\",route=\"__overflow__\",status_class=\"2xx\"")
+                 (get counts "method=\"__other__\",route=\"__overflow__\",status_class=\"__other__\"")
+                 (get counts "method=\"GET\",route=\"/r0\",status_class=\"2xx\"")
+                 (get counts "method=\"GET\",route=\"/new\",status_class=\"2xx\"")
+                 (o/otelregistry-hist-sum-us r) (o/otelregistry-hist-count r))
+           (list 2048 2050 2 1 2 nil 4000 2052))
+      (w/check "O3 saturation"
+        (list (registry full)
+              (o/otelregistry-active-conns (o/otel-inc-active-conns (o/make-otelregistry (map) (vec-make 14 0) 0 0 5) -9))
+              (o/otelregistry-active-conns (o/otel-inc-active-conns (o/make-otelregistry (map) (vec-make 14 0) 0 0 mx) 10))
+              (o/otelregistry-active-conns (o/otel-set-active-conns (o/otel-registry-new) -1))
+              (o/otelregistry-hist-buckets (o/otel-record-req (o/make-otelregistry (map) (vec 5) 0 0 0) "/a" "GET" "2xx" 600)))
+        (list (list (put (map) "method=\"GET\",route=\"/a\",status_class=\"2xx\"" 1)
+                    (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 mx) mx mx 0)
+              0 mx 0 #(5 1 0 0 0 0 0 0 0 0 0 0 0 0))))))
+
+;; Queue names q0 on, for the registered-queue cap.
+(def- queues ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (queues (fx+ i 1) n (cons (cat "q" (str i)) acc))))
+
+;; Boot validation: each bound, queue, host and metrics authentication rule refuses on its own.
+(def- m1 () -> str
+  (let* ((tok (w/rep "k" 32)) (base (tc/telemetry-default-cfg "api" (tc/MetricsAuthLoopbackOnly))) (dev (tc/telemetry-dev-cfg "api"))
+         (cidrs (list (w/must (cidr/cidr-parse "10.0.0.0/8"))))
+         (v (lambda ((c tc/TelemetryCfg)) -> (res/Result bool str) (tc/telemetry-cfg-validate c t nil t nil)))
+         (auth (lambda ((a tc/MetricsAuthCfg) (peer bool) (tls bool)) -> (res/Result bool str)
+                 (tc/telemetry-cfg-validate (tc/telemetry-default-cfg "api" a) peer nil t tls))))
+    (cat (w/check "M1 accepted configurations"
+           (list (funcall v base) (tc/telemetry-cfg-validate dev nil t t nil)
+                 (funcall auth (tc/MetricsAuthBearer tok) nil t) (funcall auth (tc/MetricsAuthCidrs cidrs) t nil)
+                 (funcall auth (tc/MetricsAuthBoth tok cidrs) t t)
+                 (list (tc/telemetrycfg-trace-seed base) (tc/telemetrycfg-metrics-path base) (tc/telemetrycfg-trace-ring-cap base)
+                       (tc/telemetrycfg-max-pending-events base) (tc/telemetrycfg-max-pending-bytes base)
+                       (tc/telemetrycfg-producer-ring-max-bytes base) (tc/telemetrycfg-producer-batch-cap base)
+                       (tc/telemetrycfg-max-concurrent-scrapes base) (tc/telemetrycfg-stats-poll-interval-ms base)))
+           (list (res/Ok t) (res/Ok t) (res/Ok t) (res/Ok t) (res/Ok t)
+                 (list "mvc-trace-api" "/metrics" 128 4096 1048576 65536 64 4 1000)))
+      (w/check "M1 configuration refusals"
+        (list (funcall v (tc/telemetrycfg-with-service-name base "a b"))
+              (funcall v (tc/telemetrycfg-with-metrics-path base "metrics"))
+              (tc/telemetry-cfg-validate dev nil nil t nil)
+              (tc/telemetry-cfg-validate dev nil t nil nil)
+              (funcall v (tc/telemetrycfg-with-trace-ring-cap base 513))
+              (funcall v (tc/telemetrycfg-with-max-pending-events base 63))
+              (funcall v (tc/telemetrycfg-with-max-pending-bytes base 16383))
+              (funcall v (tc/telemetrycfg-with-producer-ring-max-bytes base 1023))
+              (funcall v (tc/telemetrycfg-with-producer-batch-cap base 257))
+              (funcall v (tc/telemetrycfg-with-producer-batch-cap (tc/telemetrycfg-with-max-pending-events base 64) 65))
+              (funcall v (tc/telemetrycfg-with-max-concurrent-scrapes base 17))
+              (funcall v (tc/telemetrycfg-with-stats-poll-interval-ms base 249))
+              (funcall v (tc/telemetrycfg-with-registered-queues base (queues 0 33 nil)))
+              (funcall v (tc/telemetrycfg-with-registered-queues base (list "__other__")))
+              (funcall v (tc/telemetrycfg-with-metrics-allowed-hosts base (list "a b"))))
+        (list (res/Err "telemetry: invalid service-name")
+              (res/Err "telemetry: metrics-path must start with '/' without whitespace/controls")
+              (res/Err "telemetry: dev-mode requires loopback http:// origin")
+              (res/Err "telemetry: dev-mode requires empty TrustedProxyCfg")
+              (res/Err "telemetry: trace-ring-cap must be in 0..512")
+              (res/Err "telemetry: max-pending-events must be in 64..65536")
+              (res/Err "telemetry: max-pending-bytes must be in 16384..16777216")
+              (res/Err "telemetry: producer-ring-max-bytes must be in 1024..65536")
+              (res/Err "telemetry: producer-batch-cap must be in 1..256")
+              (res/Err "telemetry: max-pending-events must be >= producer-batch-cap")
+              (res/Err "telemetry: max-concurrent-scrapes must be in 1..16")
+              (res/Err "telemetry: stats-poll-interval-ms must be in 250..60000")
+              (res/Err "telemetry: registered-queues exceeds 32 cap")
+              (res/Err "telemetry: invalid registered queue name")
+              (res/Err "telemetry: invalid host in metrics-allowed-hosts")))
+      (w/check "M1 authentication refusals"
+        (list (funcall auth (tc/MetricsAuthDisabled) t t)
+              (funcall auth (tc/MetricsAuthBearer "short") nil t)
+              (funcall auth (tc/MetricsAuthBearer tok) nil nil)
+              (funcall auth (tc/MetricsAuthCidrs cidrs) nil nil)
+              (funcall auth (tc/MetricsAuthCidrs nil) t nil)
+              (funcall auth (tc/MetricsAuthBoth tok nil) t t)
+              (funcall auth (tc/MetricsAuthLoopbackOnly) nil nil))
+        (list (res/Err "telemetry: MetricsAuthDisabled is forbidden outside dev-mode")
+              (res/Err "telemetry: MetricsAuthBearer token must be >= 32 visible ASCII bytes")
+              (res/Err "telemetry: MetricsAuthBearer requires TLS or dedicated management listener")
+              (res/Err "telemetry: MetricsAuthCidrs requires verified transport peer-addr provenance")
+              (res/Err "telemetry: MetricsAuthCidrs requires at least one CIDR")
+              (res/Err "telemetry: MetricsAuthBoth requires at least one CIDR")
+              (res/Err "telemetry: MetricsAuthLoopbackOnly requires verified transport peer-addr provenance"))))))
+
+;; Telemetry event as its variant and fields.
+(def- event ((e tc/TelemetryEvent)) -> any
+  (match e
+    ((tc/EvHttp m rt sc d tid sid) (list 'http m rt sc d tid sid))
+    ((tc/EvActiveConnsDelta d) (list 'delta d))
+    ((tc/EvActiveConnsSet c) (list 'conns c))
+    ((tc/EvSecReject r) (list 'sec r))
+    ((tc/EvRepoOp k) (list 'repo k))
+    ((tc/EvRevokeBarrier x) (list 'revoke x))
+    ((tc/EvJobDepth q d) (list 'depth q d))
+    ((tc/EvJobRun q x) (list 'run q x))
+    ((tc/EvJobDlq q) (list 'dlq q))
+    ((tc/EvStreamEvent k) (list 'stream k))))
+
+;; Ring as its count, bytes, cap and local drops.
+(def- ring ((r tc/ProducerRing)) -> any
+  (list (tc/producerring-event-count r) (tc/producerring-bytes r) (tc/producerring-max-bytes r) (tc/producerring-dropped-local r)))
+
+;; Batch as its events, count, bytes, drained drops and the ring that remains.
+(def- batch ((b tc/ProducerBatch)) -> any
+  (list (w/each event (tc/producerbatch-events b)) (tc/producerbatch-event-count b) (tc/producerbatch-bytes b)
+    (tc/producerbatch-dropped b) (ring (tc/producerbatch-rest b))))
+
+;; Push connection deltas i to n, each charged the minimum 32 bytes.
+(def- push-deltas ((r tc/ProducerRing) (i i64) (n i64)) -> tc/ProducerRing
+  (if (fx>= i n) r (push-deltas (tc/producer-ring-push r (tc/EvActiveConnsDelta i)) (fx+ i 1) n)))
+
+;; Event capping and the producer ring: local drops at the byte cap, FIFO batches and drained drops.
+(def- m2 () -> str
+  (let* ((big (tc/EvHttp "BREW" (w/rep "r" 200) 999 -5 (w/rep "t" 40) (w/rep "s" 20)))
+         (full (push-deltas (tc/producer-ring-new 1024) 0 40))
+         (b1 (tc/producer-ring-take-batch full 5 100000))
+         (b2 (tc/producer-ring-take-batch (tc/producerbatch-rest b1) 100 63))
+         (mixed (tc/producer-ring-push (tc/producerbatch-rest (tc/producer-ring-take-batch (push-deltas (tc/producer-ring-new 1024) 0 3) 1 100000)) (tc/EvActiveConnsDelta 9))))
+    (cat (w/check "M2 event caps and charges"
+           (list (event (tc/telemetry-cap-event big))
+                 (event (tc/telemetry-cap-event (tc/EvJobDepth (w/rep "q" 70) -3)))
+                 (event (tc/telemetry-cap-event (tc/EvSecReject "strange")))
+                 (w/each tc/telemetry-event-bytes
+                   (list (tc/telemetry-cap-event big) (tc/EvHttp "GET" "/a" 200 1 "t" "s") (tc/EvActiveConnsDelta 1)
+                         (tc/EvSecReject "csrf") (tc/EvJobDepth "mail" 5) (tc/EvJobRun "mail" "ok") (tc/EvStreamEvent "publish")
+                         (tc/EvRepoOp (w/rep "k" 500)))))
+           (list (list 'http "__other__" (w/rep "r" 96) 999 0 (w/rep "t" 32) (w/rep "s" 16))
+                 (list 'depth (w/rep "q" 64) 0) (list 'sec "other") (list 217 71 32 36 44 46 39 256)))
+      (w/check "M2 ring drops and batches"
+        (list (ring (tc/producer-ring-new 1)) (ring (tc/producer-ring-new 999999)) (ring full) (batch b1) (batch b2)
+              (batch (tc/producer-ring-take-batch mixed 100 100000))
+              (batch (tc/producer-ring-take-batch (tc/producer-ring-push (tc/producer-ring-new 1024) big) 100 10))
+              (batch (tc/producer-ring-take-batch (tc/producer-ring-new 1024) 5 100))
+              (let ((d (tc/producer-ring-drain-dropped full))) (list (car d) (ring (cdr d)))))
+        (list (list 0 0 1024 0) (list 0 0 65536 0) (list 32 1024 1024 8)
+              (list (list (list 'delta 0) (list 'delta 1) (list 'delta 2) (list 'delta 3) (list 'delta 4)) 5 160 8 (list 27 864 1024 0))
+              (list (list (list 'delta 5)) 1 32 0 (list 26 832 1024 0))
+              (list (list (list 'delta 1) (list 'delta 2) (list 'delta 9)) 3 96 0 (list 0 0 1024 0))
+              (list (list (list 'http "__other__" (w/rep "r" 96) 999 0 (w/rep "t" 32) (w/rep "s" 16))) 1 217 0 (list 0 0 1024 0))
+              (list nil 0 0 0 (list 0 0 1024 0))
+              (list 8 (list 32 1024 1024 0)))))))
+
+;; Compiled routes shared by the state cases.
+(def- routes () -> (vec core/RouteDoc)
+  (vec (core/make-routedoc "GET" "/a" "f/a" 'session 'html "a")
+       (core/make-routedoc "POST" "/posts/:id" "f/post" 'session 'html "post")))
+
+;; Telemetry configuration with two queues and a trace ring of three.
+(def- cfg () -> tc/TelemetryCfg
+  (tc/telemetrycfg-with-trace-ring-cap
+    (tc/telemetrycfg-with-registered-queues (tc/telemetry-default-cfg "api" (tc/MetricsAuthLoopbackOnly)) (list "mail" "sync")) 3))
+
+;; Trace ring entry as its fields.
+(def- entry ((e tc/TraceRingEntry)) -> any
+  (list (tc/traceringentry-trace-id e) (tc/traceringentry-span-id e) (tc/traceringentry-method e)
+    (tc/traceringentry-route e) (tc/traceringentry-status-class e) (tc/traceringentry-duration-us e)))
+
+;; Record one HTTP request per duration.
+(def- timed ((st tc/TelemetryState) (ds (list i64))) -> tc/TelemetryState
+  (if (null ds) st (timed (tc/telemetry-record-http st "GET" "/a" 200 (car ds) "t" "s") (cdr ds))))
+
+;; Repeat a duration n times in a list.
+(def- times ((d i64) (n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (times d (fx- n 1) (cons d acc))))
+
+;; All sixteen metric families of the state below, counted by hand.
+(def- families-text () -> str "# HELP http_requests_total Total HTTP requests processed.\n# TYPE http_requests_total counter\nhttp_requests_total{method=\"GET\",route=\"/a\",status_class=\"2xx\"} 1\nhttp_requests_total{method=\"GET\",route=\"/a\",status_class=\"4xx\"} 1\nhttp_requests_total{method=\"POST\",route=\"/posts/:id\",status_class=\"5xx\"} 1\nhttp_requests_total{method=\"__other__\",route=\"__unmatched__\",status_class=\"__other__\"} 1\n# HELP http_request_duration_seconds HTTP request latency histogram in seconds.\n# TYPE http_request_duration_seconds histogram\nhttp_request_duration_seconds_bucket{le=\"0.0005\"} 1\nhttp_request_duration_seconds_bucket{le=\"0.001\"} 2\nhttp_request_duration_seconds_bucket{le=\"0.005\"} 3\nhttp_request_duration_seconds_bucket{le=\"0.01\"} 4\nhttp_request_duration_seconds_bucket{le=\"0.025\"} 4\nhttp_request_duration_seconds_bucket{le=\"0.05\"} 4\nhttp_request_duration_seconds_bucket{le=\"0.1\"} 4\nhttp_request_duration_seconds_bucket{le=\"0.25\"} 4\nhttp_request_duration_seconds_bucket{le=\"0.5\"} 4\nhttp_request_duration_seconds_bucket{le=\"1.0\"} 4\nhttp_request_duration_seconds_bucket{le=\"2.5\"} 4\nhttp_request_duration_seconds_bucket{le=\"5.0\"} 4\nhttp_request_duration_seconds_bucket{le=\"10.0\"} 4\nhttp_request_duration_seconds_bucket{le=\"+Inf\"} 4\nhttp_request_duration_seconds_sum 0.014300\nhttp_request_duration_seconds_count 4\n# HELP http_active_connections Current number of active HTTP connections.\n# TYPE http_active_connections gauge\nhttp_active_connections 5\n# HELP mvc_security_rejections_total Security gate rejections by reason.\n# TYPE mvc_security_rejections_total counter\nmvc_security_rejections_total{reason=\"csrf\"} 1\nmvc_security_rejections_total{reason=\"other\"} 1\n# HELP mvc_repo_ops_total MvcRepo operations by kind.\n# TYPE mvc_repo_ops_total counter\nmvc_repo_ops_total{kind=\"read\"} 1\nmvc_repo_ops_total{kind=\"write\"} 1\n# HELP mvc_repo_reader_lease_hits_total Total reader lease hits.\n# TYPE mvc_repo_reader_lease_hits_total counter\nmvc_repo_reader_lease_hits_total 10\n# HELP mvc_repo_reader_lease_refreshes_total Total reader lease refreshes.\n# TYPE mvc_repo_reader_lease_refreshes_total counter\nmvc_repo_reader_lease_refreshes_total 2\n# HELP mvc_repo_reader_deltas_total Total incremental deltas applied by readers.\n# TYPE mvc_repo_reader_deltas_total counter\nmvc_repo_reader_deltas_total 30\n# HELP mvc_repo_reader_full_snaps_total Total full snapshots loaded by readers.\n# TYPE mvc_repo_reader_full_snaps_total counter\nmvc_repo_reader_full_snaps_total 1\n# HELP mvc_repo_revoke_barriers_total Revoke barrier outcomes.\n# TYPE mvc_repo_revoke_barriers_total counter\nmvc_repo_revoke_barriers_total{outcome=\"degraded\"} 1\n# HELP mvc_job_queue_depth Current pending jobs per queue.\n# TYPE mvc_job_queue_depth gauge\nmvc_job_queue_depth{queue=\"__other__\"} 0\nmvc_job_queue_depth{queue=\"mail\"} 5\n# HELP mvc_job_runs_total Job executions by queue and outcome.\n# TYPE mvc_job_runs_total counter\nmvc_job_runs_total{queue=\"__other__\",outcome=\"retry\"} 1\nmvc_job_runs_total{queue=\"mail\",outcome=\"dlq\"} 1\nmvc_job_runs_total{queue=\"mail\",outcome=\"ok\"} 1\n# HELP mvc_job_dlq_total Jobs moved to dead-letter queue.\n# TYPE mvc_job_dlq_total counter\nmvc_job_dlq_total{queue=\"mail\"} 1\nmvc_job_dlq_total{queue=\"sync\"} 1\n# HELP mvc_stream_active_subscribers Current active live stream subscribers.\n# TYPE mvc_stream_active_subscribers gauge\nmvc_stream_active_subscribers 6\n# HELP mvc_stream_events_total Live stream broker events by kind.\n# TYPE mvc_stream_events_total counter\nmvc_stream_events_total{kind=\"publish\"} 1\nmvc_stream_events_total{kind=\"revoke\"} 1\n# HELP mvc_telemetry_dropped_events_total Telemetry events dropped due to ring or credit backpressure.\n# TYPE mvc_telemetry_dropped_events_total counter\nmvc_telemetry_dropped_events_total 7\n")
+
+;; Closed label domains, the trace ring, series accounting, quantiles and all sixteen metric families.
+;; Unknown methods, routes, queues and outcomes collapse or vanish, so cardinality stays bounded.
+(def- m3 () -> str
+  (let* ((st0 (tc/telemetry-state-new (cfg) (routes)))
+         (st (tc/telemetry-state-with-poller-stats
+               (tc/telemetry-apply-batch st0
+                 (list (tc/EvHttp "GET" "/a" 200 400 "t1" "s1") (tc/EvHttp "BREW" "/nope" 999 900 "t2" "s2")
+                       (tc/EvHttp "POST" "/posts/:id" 503 4000 "t3" "s3") (tc/EvHttp "GET" "/a" 404 9000 "t4" "s4")
+                       (tc/EvSecReject "csrf") (tc/EvSecReject "strange") (tc/EvRepoOp "read") (tc/EvRepoOp "write")
+                       (tc/EvRepoOp "bogus") (tc/EvRevokeBarrier "degraded") (tc/EvRevokeBarrier "bogus")
+                       (tc/EvJobDepth "mail" 5) (tc/EvJobDepth "rogue" -3) (tc/EvJobRun "mail" "ok")
+                       (tc/EvJobRun "mail" "dlq") (tc/EvJobRun "rogue" "retry") (tc/EvJobRun "mail" "bogus")
+                       (tc/EvJobDlq "sync") (tc/EvStreamEvent "publish") (tc/EvStreamEvent "revoke")
+                       (tc/EvStreamEvent "bogus") (tc/EvActiveConnsSet 7) (tc/EvActiveConnsDelta -2)) 4)
+               (tc/make-readertotals 10 2 30 1) 6 123 3))
+         (q (timed st0 (append (times 400 10 nil) (times 900 5 nil) (times 4000 3 nil) (list 9000 20000000))))
+         (reg (tc/telemetrystate-otel q)))
+    (cat (w/check "M3 normalization"
+           (list (w/each tc/telemetry-norm-method (list "GET" "HEAD" "POST" "PUT" "PATCH" "DELETE" "OPTIONS" "TRACE" "CONNECT" "get" ""))
+                 (w/each tc/telemetry-status-to-class (list 99 100 199 200 299 300 399 400 499 500 599 600))
+                 (w/each (lambda ((i i64)) -> str (tc/telemetry-route-pattern (routes) i)) (list 0 1 2 -1)))
+           (list (list "GET" "HEAD" "POST" "PUT" "PATCH" "DELETE" "OPTIONS" "TRACE" "CONNECT" "__other__" "__other__")
+                 (list "__other__" "1xx" "1xx" "2xx" "2xx" "3xx" "3xx" "4xx" "4xx" "5xx" "5xx" "__other__")
+                 (list "/a" "/posts/:id" "__unmatched__" "__unmatched__")))
+      (w/check "M3 state and trace ring"
+        (list (tc/telemetry-series-count st) (tc/telemetrystate-dropped-events st) (tc/telemetrystate-stats-updated-unix st)
+              (w/each entry (tc/telemetrystate-trace-ring st))
+              (tc/telemetry-series-count st0) (tc/telemetrystate-trace-ring (timed (tc/telemetry-state-new (tc/telemetrycfg-with-trace-ring-cap (cfg) 0) (routes)) (list 1))))
+        (list 41 7 123
+              (list (list "t4" "s4" "GET" "/a" "4xx" 9000) (list "t3" "s3" "POST" "/posts/:id" "5xx" 4000)
+                    (list "t2" "s2" "__other__" "__unmatched__" "__other__" 900))
+              23 nil))
+      (w/check "M3 latency quantiles"
+        (list (let ((x (tc/telemetry-latency-quantiles q)))
+                (list (tc/latencyquantiles-count x) (tc/latencyquantiles-p50-us x) (tc/latencyquantiles-p95-us x) (tc/latencyquantiles-p99-us x)))
+              (w/each (lambda ((p i64)) -> i64 (tc/telemetry-hist-quantile-us reg p)) (list 0 1 50 51 75 90 95 99 100 150))
+              (tc/telemetry-hist-quantile-us (o/otel-registry-new) 50))
+        (list (list 20 500 10000 10000001) (list 500 500 500 1000 1000 5000 10000 10000001 10000001 10000001) 0))
+      (w/check "M3 sixteen families" (tc/telemetry-render-prometheus st) (families-text))
+      (w/check "M3 metrics responses"
+        (list (w/resp (tc/telemetry-metrics-resp st nil)) (w/resp (tc/telemetry-metrics-resp st t)))
+        (list (list 200 (list (cons "x-content-type-options" "nosniff") (cons "cache-control" "no-store")
+                              (cons "content-type" "text/plain; version=0.0.4; charset=utf-8")) nil (families-text))
+              (list 200 (list (cons "x-content-type-options" "nosniff") (cons "cache-control" "no-store")
+                              (cons "content-type" "text/plain; version=0.0.4; charset=utf-8")) nil 'empty))))))
+
+;; Metrics and dev-inspector admission: bearer, CIDR and loopback peers, duplicate headers, hosts and tokens.
+(def- m4 () -> str
+  (let* ((tok (w/rep "k" 32)) (cidrs (list (w/must (cidr/cidr-parse "10.0.0.0/8"))))
+         (bearer (tc/telemetry-default-cfg "api" (tc/MetricsAuthBearer tok)))
+         (net (tc/telemetry-default-cfg "api" (tc/MetricsAuthCidrs cidrs)))
+         (both (tc/telemetry-default-cfg "api" (tc/MetricsAuthBoth tok cidrs)))
+         (local (tc/telemetry-default-cfg "api" (tc/MetricsAuthLoopbackOnly)))
+         (off (tc/telemetry-default-cfg "api" (tc/MetricsAuthDisabled))) (dev (tc/telemetry-dev-cfg "api"))
+         (r (lambda ((hs (list (pair str str))) (peer str)) -> wt/WebReq (w/req "GET" "/metrics" "api.example" hs peer)))
+         (good (list (cons "authorization" (cat "Bearer " tok))))
+         (extract (lambda ((hs (list (pair str str)))) -> any
+                    (let ((c (tc/telemetry-extract-trace (funcall r hs "") "seed" 9)))
+                      (list (o/tracecontext-version c) (o/tracecontext-trace-id c) (o/tracecontext-parent-id c)
+                        (o/tracecontext-trace-flags c) (o/tracecontext-tracestate c))))))
+    (cat (w/check "M4 metrics admission"
+           (list (tc/telemetry-metrics-auth-ok-p bearer (funcall r good ""))
+                 (tc/telemetry-metrics-auth-ok-p bearer (funcall r (list (cons "authorization" "Bearer wrong")) ""))
+                 (tc/telemetry-metrics-auth-ok-p bearer (funcall r (append good good) ""))
+                 (tc/telemetry-metrics-auth-ok-p net (funcall r nil "10.1.2.3:9000"))
+                 (tc/telemetry-metrics-auth-ok-p net (funcall r nil "[::ffff:10.1.2.3]:9000"))
+                 (tc/telemetry-metrics-auth-ok-p net (funcall r nil "192.168.1.1:9000"))
+                 (tc/telemetry-metrics-auth-ok-p net (funcall r nil "not-an-ip"))
+                 (tc/telemetry-metrics-auth-ok-p both (funcall r good "192.168.1.1"))
+                 (tc/telemetry-metrics-auth-ok-p both (funcall r nil "10.1.2.3"))
+                 (tc/telemetry-metrics-auth-ok-p local (funcall r nil "127.0.0.2:9000"))
+                 (tc/telemetry-metrics-auth-ok-p local (funcall r nil "[::1]:9000"))
+                 (tc/telemetry-metrics-auth-ok-p off (funcall r nil "127.0.0.1"))
+                 (tc/telemetry-metrics-auth-ok-p dev (funcall r nil "")))
+           (list (res/Ok t) (res/Err 401) (res/Err 401) (res/Ok t) (res/Ok t) (res/Err 403) (res/Err 403)
+                 (res/Err 403) (res/Err 401) (res/Ok t) (res/Ok t) (res/Err 403) (res/Ok t)))
+      (w/check "M4 hosts and traces"
+        (list (tc/telemetry-metrics-host-ok-p local "api.example" (funcall r (list (cons "host" " API.Example ")) ""))
+              (tc/telemetry-metrics-host-ok-p local "other.example" (funcall r nil ""))
+              (tc/telemetry-metrics-host-ok-p (tc/telemetrycfg-with-metrics-allowed-hosts local (list "api.example")) "other.example" (funcall r nil ""))
+              (tc/telemetry-metrics-host-ok-p local "api.example" (funcall r (list (cons "host" "api.example") (cons "host" "api.example")) ""))
+              (tc/telemetry-metrics-host-ok-p local "api.example" (funcall r (list (cons "host" "else.example")) ""))
+              (funcall extract (list (cons "traceparent" "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00") (cons "tracestate" "rojo=1")))
+              (funcall extract nil)
+              (funcall extract (list (cons "traceparent" "broken"))))
+        (list t nil t nil nil
+              (list "00" "0af7651916cd43dd8448eb211c80319c" "74306431d6abd8bd" 0 "")
+              (list "00" "7badb9ce51204f6fa8183c072729980c" "74306431d6abd8bd" 1 "")
+              (list "00" "7badb9ce51204f6fa8183c072729980c" "74306431d6abd8bd" 1 "")))
+      (w/check "M4 dev admission"
+        (list (tc/telemetry-dev-allowed-p dev (funcall r nil "127.0.0.1:9000"))
+              (tc/telemetry-dev-allowed-p dev (funcall r (list (cons "x-forwarded-for" "10.0.0.1")) "127.0.0.1"))
+              (tc/telemetry-dev-allowed-p dev (funcall r nil "192.168.1.1"))
+              (tc/telemetry-dev-allowed-p local (funcall r nil "127.0.0.1"))
+              (tc/telemetry-dev-origin-ok-p (funcall r (list (cons "origin" "http://127.0.0.1:8080") (cons "sec-fetch-site" "same-origin")) "") "http://127.0.0.1:8080")
+              (tc/telemetry-dev-origin-ok-p (funcall r (list (cons "sec-fetch-site" "cross-site")) "") "http://127.0.0.1:8080")
+              (tc/telemetry-dev-origin-ok-p (funcall r nil "") "http://127.0.0.1:8080")
+              (tc/telemetry-dev-token-valid-p (funcall r (list (cons "x-mvc-dev-token" tok)) "") tok)
+              (tc/telemetry-dev-token-valid-p (funcall r (list (cons "cookie" (cat "a=1; _mvc_dev_token=" tok "; b=2"))) "") tok)
+              (tc/telemetry-dev-token-valid-p (funcall r (list (cons "cookie" (cat "_mvc_dev_token=" tok "; _mvc_dev_token=" tok))) "") tok)
+              (tc/telemetry-dev-token-valid-p (funcall r (list (cons "x-mvc-dev-token" tok) (cons "x-mvc-dev-token" tok)) "") tok)
+              (tc/telemetry-dev-token-valid-p (funcall r (list (cons "x-mvc-dev-token" "short")) "") "short")
+              (tc/telemetry-dev-auth-cookie-header tok))
+        (list t nil nil nil t nil nil t t nil nil nil
+              (cat "_mvc_dev_token=" tok "; HttpOnly; SameSite=Strict; Path=/mvc/_dev"))))))
+
+;; Every telemetry claim, in order.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (o1) (o2) (o3) (m1) (m2) (m3) (m4))))

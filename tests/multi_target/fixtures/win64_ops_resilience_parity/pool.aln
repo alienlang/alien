@@ -1,0 +1,417 @@
+;;; Trusted proxies, circuit breakers, live pool and drain actors, rate limits and shard queues.
+;;; Pure cases take every instant as an argument. The actors are driven one call at a time with long
+;;; cooldowns and timeouts that no schedule can beat, and only values the actors themselves decide are
+;;; judged, never a wall-clock reading or a lease deadline.
+
+(import ops_show :as w)
+(import result :as res)
+(import web.cache_attach :as ca)
+(import web.cache_core :as cc)
+(import web.proxy :as p)
+(import web.ratelimit :as rl)
+(import web.ratelimit_core :as rlc)
+(import web.types :as wt)
+
+;; Upstream target as its fields, with the exact circuit deadline a pure case chose.
+(def- target ((x p/UpstreamTarget)) -> any
+  (list (p/upstreamtarget-host x) (p/upstreamtarget-port x) (p/upstreamtarget-weight x)
+    (p/upstreamtarget-healthy x) (p/upstreamtarget-conns x) (p/upstreamtarget-failures x)
+    (p/upstreamtarget-open-until-ms x)))
+
+;; Live target with the actor's own deadline reduced to whether the circuit is open.
+(def- live-target ((x p/UpstreamTarget)) -> any
+  (list (p/upstreamtarget-host x) (p/upstreamtarget-healthy x) (p/upstreamtarget-conns x)
+    (p/upstreamtarget-failures x) (fx> (p/upstreamtarget-open-until-ms x) 0)))
+
+;; Append targets to a persistent vector, in order.
+(def- targets0 ((xs (list p/UpstreamTarget)) (acc (pvec p/UpstreamTarget))) -> (pvec p/UpstreamTarget)
+  (if (null xs) acc (targets0 (cdr xs) (pvec-push acc (car xs)))))
+
+;; Client information as its fields.
+(def- client ((c p/ClientInfo)) -> any
+  (list (p/clientinfo-client-ip c) (p/clientinfo-proto c) (p/clientinfo-host c) (p/clientinfo-trusted-p c)))
+
+;; Parsed address as its words, or nil.
+(def- addr ((s str)) -> any
+  (let ((x (p/ip-parse s)))
+    (if (null x) nil (match x ((p/IpV4 b) (list 'v4 b)) ((p/IpV6 a b c d) (list 'v6 a b c d))))))
+
+;; Parsed CIDR prefix, or its refusal.
+(def- prefix ((s str)) -> any
+  (match (p/ip-cidr-parse s)
+    ((res/Ok x) (match x ((p/CidrV4 n m) (list 'v4 n m)) ((p/CidrV6 a b c d l) (list 'v6 a b c d l))))
+    ((res/Err e) (res/Err e))))
+
+;; Trusted-proxy extraction and RFC 9110 hop-by-hop stripping. Forwarded claims count only behind a
+;; trusted peer with a fully trusted chain, so spoofed, mixed and malformed chains all fail closed.
+(def- p1 () -> str
+  (let* ((cfg (p/trusted-proxy-private-cfg 2))
+         (x (lambda ((hs (list (pair str str))) (peer str)) -> any
+              (client (p/proxy-extract-client (w/req "GET" "/x" "api.example" hs peer) cfg))))
+         (xff (list (cons "x-forwarded-for" "203.0.113.7, 10.0.0.1") (cons "x-forwarded-proto" "https")
+                    (cons "x-forwarded-host" "public.example"))))
+    (cat (w/check "P1 addresses and prefixes"
+           (list (w/each addr (list "10.1.2.3" "2001:db8::1" "::ffff:10.1.2.3" "010.1.2.3" "10.1.2.256" "[::1]" "10.1.2.3:80"))
+                 (w/each prefix (list "10.1.2.3/8" "10.1.2.3" "2001:db8::/32" "10.0.0.0/33" "2001:db8::/129" "bogus/8"))
+                 (list (p/ip-trusted-p "::ffff:10.1.2.3" cfg) (p/ip-trusted-p "172.31.255.255" cfg)
+                       (p/ip-trusted-p "172.32.0.1" cfg) (p/ip-trusted-p "203.0.113.7" cfg)
+                       (p/trustedproxycfg-max-hops (p/trusted-proxy-private-cfg 999))
+                       (match (p/trusted-proxy-cfg-build (list "10.0.0.0/8") 65) ((res/Ok _) 'ok) ((res/Err e) (res/Err e)))))
+           (list (list (list 'v4 167838211) (list 'v6 536939960 0 0 1) (list 'v6 0 0 65535 167838211) nil nil nil nil)
+                 (list (list 'v4 167772160 4278190080) (list 'v4 167838211 4294967295) (list 'v6 536939960 0 0 0 32)
+                       (res/Err "cidr: invalid IPv4 prefix length: 10.0.0.0/33")
+                       (res/Err "cidr: invalid IPv6 prefix length: 2001:db8::/129")
+                       (res/Err "cidr: invalid IP address: bogus/8"))
+                 (list t t nil nil 64 (res/Err "trusted-proxy: max-hops outside 0..64"))))
+      (w/check "P1 forwarded chains"
+        (list (funcall x xff "10.0.0.9:9000")
+              (funcall x (list (cons "x-forwarded-for" "198.51.100.1, 203.0.113.7, 10.0.0.1") (cons "x-forwarded-proto" "https")) "10.0.0.9")
+              (funcall x xff "203.0.113.9:9000")
+              (funcall x (append xff (list (cons "forwarded" "for=203.0.113.7"))) "10.0.0.9")
+              (funcall x (list (cons "x-forwarded-for" "203.0.113.7, bogus")) "10.0.0.9")
+              (client (p/proxy-extract-client (w/req "GET" "/x" "api.example" xff "10.0.0.9") (p/trusted-proxy-private-cfg 1)))
+              (funcall x (list (cons "forwarded" "for=203.0.113.7;proto=https;host=public.example")) "10.0.0.9")
+              (funcall x (list (cons "forwarded" "for=\"[2001:db8::7]\"")) "10.0.0.9")
+              (funcall x (list (cons "connection" "x-forwarded-for") (cons "x-forwarded-for" "203.0.113.7")) "10.0.0.9")
+              (funcall x nil "not-an-ip"))
+        (list (list "203.0.113.7" "https" "public.example" t)
+              (list "203.0.113.7" "http" "api.example" t)
+              (list "203.0.113.9" "http" "api.example" nil)
+              (list "10.0.0.9" "http" "api.example" t)
+              (list "10.0.0.9" "http" "api.example" t)
+              (list "10.0.0.1" "http" "api.example" t)
+              (list "203.0.113.7" "https" "public.example" t)
+              (list "2001:db8::7" "http" "api.example" t)
+              (list "10.0.0.9" "http" "api.example" t)
+              (list "not-an-ip" "http" "api.example" nil)))
+      (w/check "P1 upstream headers"
+        (list (p/proxy-strip-hop-by-hop
+                (list (cons "Connection" "keep-alive, X-Secret") (cons "keep-alive" "timeout=5") (cons "x-secret" "s")
+                      (cons "Transfer-Encoding" "chunked") (cons "te" "trailers") (cons "upgrade" "h2c")
+                      (cons "proxy-authorization" "Basic x") (cons "accept" "text/plain") (cons "x-keep" "1")))
+              (p/proxy-prepare-upstream-headers
+                (w/req "GET" "/x" "api.example"
+                  (append (list (cons "host" "api.example") (cons "connection" "x-secret") (cons "x-secret" "s")
+                                (cons "content-length" "4") (cons "accept" "text/plain") (cons "via" "1.0 old")) xff)
+                  "10.0.0.9:9000") cfg "edge")
+              (w/each p/proxy-valid-authority-p
+                (list "api.example:8443" "[2001:db8::1]:8443" "api.example:0" "user@api.example" "api.example/x"
+                      "-bad.example" "bad-.example" "api..example")))
+        (list (list (cons "accept" "text/plain") (cons "x-keep" "1"))
+              (list (cons "accept" "text/plain") (cons "x-forwarded-for" "203.0.113.7, 10.0.0.1, 10.0.0.9")
+                    (cons "x-forwarded-proto" "https") (cons "x-forwarded-host" "public.example")
+                    (cons "via" "1.0 old, 1.1 edge"))
+              (list t t nil nil nil nil nil nil))))))
+
+;; Passive circuit breaker: trips at the threshold, admits one half-open probe and resets on success.
+(def- p2 () -> str
+  (let* ((mx 1152921504606846975) (a0 (p/upstream-target-new "a" 8080 2))
+         (a1 (p/upstream-record-failure (p/upstream-acquire-conn a0) 3 10000 1000))
+         (a2 (p/upstream-record-failure (p/upstream-acquire-conn a1) 3 10000 1500))
+         (a3 (p/upstream-record-failure (p/upstream-acquire-conn a2) 3 10000 2000))
+         (probe (p/upstream-acquire-conn a3))
+         (again (p/upstream-record-failure probe 3 10000 12500))
+         (healed (p/upstream-record-success (p/upstream-acquire-conn again))))
+    (cat (w/check "P2 circuit transitions"
+           (list (target (p/upstream-target-new "a" 8080 0)) (target a1) (target a2) (target a3)
+                 (target probe) (target again) (target healed)
+                 (target (p/upstream-release-conn a0))
+                 (target (p/upstream-record-failure (p/upstream-target-new "b" 80 1) 0 0 -5))
+                 (let ((c (p/default-circuit-cfg)))
+                   (list (p/circuitcfg-failure-threshold c) (p/circuitcfg-cooldown-ms c) (p/circuitcfg-connect-timeout-ms c)
+                         (p/circuitcfg-read-timeout-ms c) (p/circuitcfg-max-body-bytes c))))
+           (list (list "a" 8080 1 t 0 0 0) (list "a" 8080 2 t 0 1 0) (list "a" 8080 2 t 0 2 0)
+                 (list "a" 8080 2 nil 0 3 12000) (list "a" 8080 2 nil 1 3 12000)
+                 (list "a" 8080 2 nil 0 4 22500) (list "a" 8080 2 t 0 0 0)
+                 (list "a" 8080 2 t 0 0 0) (list "b" 80 1 nil 0 1 1) (list 3 10000 2000 10000 1048576)))
+      (w/check "P2 availability and saturation"
+        (list (p/upstream-target-available-p a3 11999) (p/upstream-target-available-p a3 12000)
+              (p/upstream-target-available-p probe 12000) (p/upstream-target-available-p probe 999999)
+              (p/upstream-target-available-p (p/make-upstreamtarget "x" 80 1 nil 0 5 0) 999999)
+              (target (p/upstream-acquire-conn (p/make-upstreamtarget "x" 80 1 t mx 0 0)))
+              (target (p/upstream-record-failure (p/make-upstreamtarget "x" 80 1 t 1 mx 0) 3 10000 mx)))
+        (list nil t nil nil nil (list "x" 80 1 t mx 0 0) (list "x" 80 1 nil 0 mx mx))))))
+
+;; Target with the given weight, connections and health.
+(def- t3 ((host str) (weight i64) (conns i64) (healthy bool)) -> p/UpstreamTarget
+  (p/make-upstreamtarget host 8080 weight healthy conns (if healthy 0 3) (if healthy 0 10000)))
+
+;; Round-robin and weighted least-connections selection around open circuits.
+(def- p3 () -> str
+  (let* ((all (targets0 (list (t3 "b" 1 0 t) (t3 "c" 1 0 t)) (pvec-push (pvec-empty) (t3 "a" 1 0 t))))
+         (open (targets0 (list (t3 "b" 1 0 nil) (t3 "c" 1 0 t)) (pvec-push (pvec-empty) (t3 "a" 1 0 t))))
+         (none (targets0 (list (t3 "b" 1 0 nil)) (pvec-push (pvec-empty) (t3 "a" 1 0 nil))))
+         (load (targets0 (list (t3 "b" 1 3 t) (t3 "c" 3 9 t)) (pvec-push (pvec-empty) (t3 "a" 2 4 t))))
+         (tie (targets0 (list (t3 "b" 2 4 t) (t3 "c" 3 6 t)) (pvec-push (pvec-empty) (t3 "a" 1 2 t))))
+         (rr (lambda ((xs (pvec p/UpstreamTarget)) (cursor i64) (now i64)) -> (pair (? i64) i64)
+               (p/proxy-select-target xs (p/LbRoundRobin) cursor now))))
+    (w/check "P3 selection"
+      (list (funcall rr (pvec-empty) 5 0) (funcall rr all 0 0) (funcall rr all 2 0) (funcall rr all 7 0)
+            (funcall rr all -5 0) (funcall rr open 1 5000) (funcall rr open 1 10000) (funcall rr none 1 5000)
+            (p/proxy-select-target load (p/LbLeastConns) 0 0)
+            (p/proxy-select-target tie (p/LbLeastConns) 1 0)
+            (p/proxy-select-target open (p/LbLeastConns) 1 5000)
+            (p/proxy-select-target none (p/LbLeastConns) 0 5000))
+      (list (cons nil 0) (cons 0 1) (cons 2 0) (cons 1 2) (cons 0 1) (cons 2 0) (cons 1 2) (cons nil 1)
+            (cons 0 1) (cons 1 2) (cons 2 0) (cons nil 0)))))
+
+;; Lease as its identifier, index and live target, or nil.
+(def- lease ((x (? p/PoolLease))) -> any
+  (if (null x) nil (list (p/poollease-id x) (p/poollease-idx x) (live-target (p/poollease-target x)))))
+
+;; Lease that must have been granted.
+(def- got ((x (? p/PoolLease))) -> p/PoolLease (if (null x) (error "pool granted no lease") x))
+
+;; Pool snapshot as live targets, or nil.
+(def- snapshot ((pool p/ProxyPool)) -> any (!io !actors)
+  (let ((xs (p/proxy-pool-snapshot pool)))
+    (if (null xs) nil (list (live-target (pvec-ref xs 0)) (live-target (pvec-ref xs 1))))))
+
+;; Wait, within a bound, until the first target holds n connections again.
+(def- await-conns ((pool p/ProxyPool) (n i64) (tries i64)) -> any (!io !actors)
+  (let ((xs (p/proxy-pool-snapshot pool)))
+    (cond ((null xs) nil)
+      ((or (fx= (p/upstreamtarget-conns (pvec-ref xs 0)) n) (fx<= tries 0)) (snapshot pool))
+      (t (recv-match ((:after 10) (await-conns pool n (fx- tries 1))))))))
+
+;; Live pool actor: leases in order, reports, stale leases, an open circuit, crash reclamation and stop.
+(def- p4 () -> str (!io !actors !try)
+  (let* ((cfg (p/make-circuitcfg 2 60000 2000 10000 1048576))
+         (bad (list (p/proxy-pool-start nil (p/LbRoundRobin) cfg)
+                    (p/proxy-pool-start (list (p/upstream-target-new "a" 8080 1)) (p/LbRoundRobin)
+                      (p/make-circuitcfg 0 60000 1 1 1))
+                    (p/proxy-pool-start (list (p/upstream-target-new "a" 8080 1)) (p/LbRoundRobin)
+                      (p/make-circuitcfg 2 0 1 1 1))))
+         (pool (w/must (p/proxy-pool-start (list (p/upstream-target-new "a" 8080 1) (p/upstream-target-new "b" 8080 1))
+                         (p/LbRoundRobin) cfg)))
+         (l1 (got (p/proxy-pool-acquire pool))) (l2 (got (p/proxy-pool-acquire pool))) (l3 (got (p/proxy-pool-acquire pool)))
+         (seen1 (list (lease l1) (lease l2) (lease l3))))
+    (p/proxy-pool-report pool l2 nil)
+    (let ((after-fail (snapshot pool)))
+      (p/proxy-pool-release pool l1)
+      (p/proxy-pool-report pool l1 nil)
+      (let* ((after-stale (snapshot pool)) (l4 (got (p/proxy-pool-acquire pool))))
+        (p/proxy-pool-report pool l4 nil)
+        (let* ((open (snapshot pool)) (l5 (got (p/proxy-pool-acquire pool))) (l6 (got (p/proxy-pool-acquire pool)))
+               (me (self))
+               (child (spawn (lambda () (let ((_l (p/proxy-pool-acquire pool))) (send me 'held))) nil))
+               (held (recv-match ('held t) ((:after 5000) nil)))
+               (reclaimed (await-conns pool 3 500))
+               (stopped (list (p/proxy-pool-stop pool) (lease (p/proxy-pool-acquire pool)) (snapshot pool) (p/proxy-pool-stop pool))))
+          (cat (w/check "P4 pool refusals and leases"
+                 (list (w/each (lambda ((r (res/Result p/ProxyPool str))) -> any
+                                 (match r ((res/Ok _) 'ok) ((res/Err e) (res/Err e)))) bad) seen1 after-fail after-stale)
+                 (list (list (res/Err "proxy-pool: at least one upstream target is required")
+                             (res/Err "proxy-pool: failure-threshold must be >= 1")
+                             (res/Err "proxy-pool: cooldown-ms must be >= 1"))
+                       (list (list 1 0 (list "a" t 1 0 nil)) (list 2 1 (list "b" t 1 0 nil)) (list 3 0 (list "a" t 2 0 nil)))
+                       (list (list "a" t 2 0 nil) (list "b" t 0 1 nil))
+                       (list (list "a" t 1 0 nil) (list "b" t 0 1 nil))))
+            (w/check "P4 open circuit and reclamation"
+              (list (lease l4) open (lease l5) (lease l6) held reclaimed stopped)
+              (list (list 4 1 (list "b" t 1 1 nil))
+                    (list (list "a" t 1 0 nil) (list "b" nil 0 2 t))
+                    (list 5 0 (list "a" t 2 0 nil)) (list 6 0 (list "a" t 3 0 nil)) t
+                    (list (list "a" t 3 0 nil) (list "b" nil 0 2 t))
+                    (list t nil nil t)))))))))
+
+;; Drain status as its generation, draining flag and in-flight count, or nil.
+(def- status ((x (? p/DrainStatus))) -> any
+  (if (null x) nil (list (p/drainstatus-generation x) (p/drainstatus-draining x) (p/drainstatus-in-flight x))))
+
+;; Wait, within a bound, until a coordinator holds n requests again.
+(def- await-flight ((dc p/DrainCoord) (n i64) (tries i64)) -> any (!io !actors)
+  (let ((x (p/drain-status dc)))
+    (cond ((null x) nil)
+      ((or (fx= (p/drainstatus-in-flight x) n) (fx<= tries 0)) (status x))
+      (t (recv-match ((:after 10) (await-flight dc n (fx- tries 1))))))))
+
+;; Live drain actors: admission, a drain that times out and then completes, reload, crash and shutdown.
+(def- p5 () -> str (!io !actors !try)
+  (let* ((dc (p/drain-coord-start 7)) (s0 (status (p/drain-status dc))) (meta (p/drain-set-meta dc "alt"))
+         (e1 (p/drain-enter-req-meta dc)) (e2 (p/drain-enter-req dc)) (s1 (status (p/drain-status dc)))
+         (timed (p/drain-begin-and-wait dc 60)) (refused (p/drain-enter-req dc)))
+    (p/drain-leave-req dc)
+    (let ((s2 (status (p/drain-status dc))))
+      (p/drain-leave-req dc)
+      (let* ((s3 (status (p/drain-status dc))) (done (p/drain-begin-and-wait dc 1000))
+             (reloaded (status (p/drain-reload-gen dc))) (e3 (p/drain-enter-req-meta dc)) (me (self))
+             (child (spawn (lambda () (let ((_e (p/drain-enter-req dc))) (send me 'held))) nil))
+             (held (recv-match ('held t) ((:after 5000) nil)))
+             (reclaimed (await-flight dc 1 500))
+             (served (w/resp (p/drain-handle-req dc (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "hi"))
+                               (w/req "GET" "/x" "api.example" nil "") (w/env))))
+             (dc2 (p/drain-coord-start 1)) (all-timed (p/drain-begin-all-and-wait (vec dc dc2) 60))
+             (both (list (status (p/drain-status dc)) (status (p/drain-status dc2)))))
+        (p/drain-leave-req dc)
+        (let* ((all-done (p/drain-begin-all-and-wait (vec dc dc2) 1000))
+               (shed (w/resp (p/drain-handle-req dc (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "hi"))
+                               (w/req "GET" "/x" "api.example" nil "") (w/env))))
+               (stopped (list (p/drain-coord-stop dc) (status (p/drain-status dc)) (p/drain-enter-req dc)
+                              (p/drain-coord-stop dc) (p/drain-coord-stop dc2))))
+          (cat (w/check "P5 drain admission"
+                 (list s0 meta e1 e2 s1 timed refused s2 s3 done)
+                 (list (list 7 nil 0) t (cons 7 "alt") 7 (list 7 nil 2) nil nil (list 7 t 1) (list 7 t 0) t))
+            (w/check "P5 reload crash and stop"
+              (list reloaded e3 held reclaimed served all-timed both all-done shed stopped (w/resp (p/drain-503-resp)))
+              (list (list 8 nil 0) (cons 8 "alt") t (list 8 nil 1)
+                    (list 200 (list (cons "content-type" "text/plain; charset=utf-8")) nil "hi") nil
+                    (list (list 8 t 1) (list 1 t 0)) t
+                    (list 503 (list (cons "connection" "close") (cons "content-type" "text/plain; charset=utf-8")) nil "Service Unavailable")
+                    (list t nil nil t t)
+                    (list 503 (list (cons "connection" "close") (cons "content-type" "text/plain; charset=utf-8")) nil "Service Unavailable")))))))))
+
+;; Two-stage rate plan shared by the rate cases: two requests per ten seconds for a principal.
+(def- plan () -> rl/RlStagePlan
+  (w/must (rl/rl-stages-plan
+            (list (rlc/make-ratepolicy "net_pol" 10 10000 10 1 64)
+                  (rlc/make-ratepolicy "princ_pol" 2 10000 2 1 64)
+                  (rlc/make-ratepolicy "anon_pol" 1 10000 1 1 64))
+            (rlc/make-ratetablecfg 50 16 8 16 "0123456789abcdef0123456789abcdef") (rlc/rate-key-cfg-default)
+            (list (rl/make-rateroute "/api" "net_pol" ""))
+            (list (rl/make-rateroute "/api" "princ_pol" "anon_pol")))))
+
+;; Rate route as its fields.
+(def- route ((r rl/RateRoute)) -> any
+  (list (rl/rateroute-prefix r) (rl/rateroute-policy-id r) (rl/rateroute-anon-policy-id r)))
+
+;; Stage-plan refusal, or ok.
+(def- plan-result ((r (res/Result rl/RlStagePlan str))) -> any
+  (match r ((res/Ok _) 'ok) ((res/Err e) (res/Err e))))
+
+;; Rate-limit stage planning: disjoint policies, known routes and shard shares.
+(def- r1 () -> str
+  (let* ((tcfg (rlc/make-ratetablecfg 50 16 8 16 "0123456789abcdef0123456789abcdef")) (kcfg (rlc/rate-key-cfg-default))
+         (pols (list (rlc/make-ratepolicy "net_pol" 10 10000 10 1 64) (rlc/make-ratepolicy "princ_pol" 2 10000 2 1 64)))
+         (x (plan)))
+    (cat (w/check "R1 accepted stage plan"
+           (list (w/each route (rl/rl-plan-network-routes x)) (w/each route (rl/rl-plan-principal-routes x))
+                 (list (rl/rl-plan-stage-policy-p x (rl/RlStageNetwork) "net_pol")
+                       (rl/rl-plan-stage-policy-p x (rl/RlStageNetwork) "princ_pol")
+                       (rl/rl-plan-stage-policy-p x (rl/RlStagePrincipal) "princ_pol")
+                       (rl/rl-plan-stage-policy-p x (rl/RlStagePrincipal) "anon_pol")
+                       (rl/rl-plan-stage-policy-p x (rl/RlStagePrincipal) "nope"))
+                 (list (rl/RL-CALL-TIMEOUT-MS) (rl/RL-LANE-GRACE-MS) (rl/rl-plan-validate-shards x 1)
+                       (rl/rl-plan-validate-shards x 16) (rl/rl-plan-validate-shards x 17)))
+           (list (list (list "/api" "net_pol" "net_pol")) (list (list "/api" "princ_pol" "anon_pol"))
+                 (list t nil t t nil)
+                 (list 250 1000 (res/Ok t) (res/Ok t) (res/Err "ratelimit_core: shards must be in 1..16"))))
+      (w/check "R1 stage plan refusals"
+        (w/each plan-result
+          (list (rl/rl-stages-plan pols tcfg kcfg (list (rl/make-rateroute "/api" "net_pol" ""))
+                  (list (rl/make-rateroute "/api" "net_pol" "princ_pol")))
+                (rl/rl-stages-plan pols tcfg kcfg (list (rl/make-rateroute "/api" "nope" "")) nil)
+                (rl/rl-stages-plan pols tcfg kcfg nil (list (rl/make-rateroute "/api" "princ_pol" "nope")))
+                (rl/rl-stages-plan pols tcfg kcfg (list (rl/make-rateroute "/api/" "net_pol" "")) nil)
+                (rl/rl-stages-plan pols tcfg kcfg (list (rl/make-rateroute "/api" "net_pol" "")
+                                                      (rl/make-rateroute "/api" "net_pol" "")) nil)))
+        (list (res/Err "ratelimit: policy shared by network and principal stages: net_pol")
+              (res/Err "ratelimit: unknown policy id: nope")
+              (res/Err "ratelimit: unknown anon-policy id: nope")
+              (res/Err "ratelimit: invalid route prefix: /api/")
+              (res/Err "ratelimit: duplicate route prefix: /api"))))))
+
+;; Rate decision as its fields and overflow flag, or unavailable.
+(def- decision ((x rl/RateCheckOutcome)) -> any
+  (match x
+    ((rl/RateOk d ovf) (list (rlc/gcradecision-allowed d) (rlc/gcradecision-new-tat d) (rlc/gcradecision-limit d)
+                             (rlc/gcradecision-remaining d) (rlc/gcradecision-reset-s d)
+                             (rlc/gcradecision-retry-after-s d) ovf))
+    ((rl/RateUnavailable) 'unavailable)))
+
+;; A shard state and the decisions made so far, newest last.
+(def- decide ((st rl/RlShardState) (stage rl/RlStage) (k rlc/RateKey) (now i64)) -> (pair any rl/RlShardState)
+  (let ((r (rl/rl-shard-decide st stage k now))) (cons (decision (car r)) (cdr r))))
+
+;; Exact GCRA decisions through the stage gate, including one nanosecond early and a clock that goes back.
+(def- r2 () -> str
+  (let* ((alice (w/must (rlc/rate-key-make (rlc/KeyPrincipal) "" "r:alice" "princ_pol")))
+         (bob (w/must (rlc/rate-key-make (rlc/KeyPrincipal) "" "r:bob" "princ_pol")))
+         (net (w/must (rlc/rate-key-make (rlc/KeyNetwork) "" "n4:203.0.113.0/24" "net_pol")))
+         (st0 (rl/rl-shard-state-new (plan) 0 1))
+         (a (decide st0 (rl/RlStagePrincipal) alice 0))
+         (b (decide (cdr a) (rl/RlStagePrincipal) alice 0))
+         (c (decide (cdr b) (rl/RlStagePrincipal) alice 0))
+         (d (decide (cdr c) (rl/RlStagePrincipal) alice 4999999999))
+         (e (decide (cdr d) (rl/RlStagePrincipal) alice 5000000000))
+         (f (decide (cdr e) (rl/RlStagePrincipal) bob 5000000000))
+         (g (decide (cdr f) (rl/RlStagePrincipal) alice 0))
+         (h (decide (cdr g) (rl/RlStageNetwork) alice 6000000000))
+         (i (decide (cdr h) (rl/RlStageNetwork) net 6000000000)))
+    (w/check "R2 shard decisions"
+      (list (car a) (car b) (car c) (car d) (car e) (car f) (car g) (car h) (car i)
+            (car (decide (rl/rl-shard-state-new (plan) 0 17) (rl/RlStagePrincipal) alice 0))
+            (car (decide st0 (rl/RlStagePrincipal) alice -1)))
+      (list (list t 5000000000 2 1 5 0 nil) (list t 10000000000 2 0 10 0 nil)
+            (list nil 10000000000 2 0 10 5 nil) (list nil 10000000000 2 0 6 1 nil)
+            (list t 15000000000 2 0 10 0 nil) (list t 10000000000 2 1 5 0 nil)
+            (list nil 15000000000 2 0 10 5 nil) 'unavailable
+            (list t 7000000000 10 9 1 0 nil) 'unavailable 'unavailable))))
+
+;; Cache configuration as its fields, or its refusal.
+(def- cache-cfg ((r (res/Result cc/CacheCfg str))) -> any
+  (match r
+    ((res/Ok c) (list (cc/cachecfg-max-entries c) (cc/cachecfg-max-bytes c) (cc/cachecfg-max-value-bytes c)
+                      (cc/cachecfg-max-key-bytes c) (cc/cachecfg-small-pct c) (cc/cachecfg-ghost-entries c)
+                      (cc/cachecfg-default-ttl-ms c) (cc/cachecfg-max-ttl-ms c) (cc/cachecfg-evict-budget c)))
+    ((res/Err e) (res/Err e))))
+
+;; Pop a queue, returning the value and the rest as a pair for the next step.
+(def- pop ((q ca/IntQueue)) -> (pair (? i64) ca/IntQueue)
+  (let ((r (ca/iq-pop q))) (if (null r) (cons nil q) r)))
+
+;; Slot queues, runtime admission, shard shares and write aggregation for the bounded cache shell.
+(def- q1 () -> str
+  (let* ((nul (bytes-byte 0)) (cfg (cc/cache-cfg-default))
+         (q0 (ca/iq-push (ca/iq-push (ca/iq-push (ca/make-intqueue nil nil) 1) 2) 3))
+         (a (pop q0)) (q1 (ca/iq-push (cdr a) 4)) (b (pop q1)) (c (pop (cdr b))) (d (pop (cdr c))) (e (pop (cdr d)))
+         (env (lambda ((s (? str)) (fixed i64) (mbox i64)) -> (res/Result bool str) (ca/cache-runtime-env-check-impl s fixed mbox))))
+    (cat (w/check "Q1 slot queue and shards"
+           (list (list (ca/iq-len q0) (car a) (ca/iq-len q1) (car b) (car c) (car d) (car e) (ca/iq-len (cdr e)))
+                 (list (ca/iota-list 0 5 nil) (ca/iota-list 3 3 nil))
+                 (list (ca/shard-index-of "salt" "key1" 4) (ca/shard-index-of "salt" "key1" 7)
+                       (ca/shard-index-of "salt" "key2" 16) (ca/shard-index-of "salt" "key1" 0)
+                       (ca/shard-index-of "salt" "key1" -3))
+                 (list (ca/slice-ms-until 0 100000000 nil) (ca/slice-ms-until 0 5000000 nil)
+                       (ca/slice-ms-until 0 1 nil) (ca/slice-ms-until 5 5 nil) (ca/slice-ms-until 0 100000000 t)))
+           (list (list 3 1 3 2 3 4 nil 0) (list (list 0 1 2 3 4) nil) (list 3 2 12 0 0) (list 10 5 1 0 0)))
+      (w/check "Q1 runtime admission"
+        (list (funcall env nil 1 1) (funcall env "" 100000 500000) (funcall env "" 100001 1)
+              (funcall env "" 1 500001)
+              (funcall env (cat "ALIEN_ACR_MAX_LIVE=8" nul "ALIEN_ACR_MAX_MBOX=64" nul "ALIEN_ACR_MAX_LIVE=999" nul) 9 32)
+              (funcall env (cat "ALIEN_ACR_MAX_LIVE=8" nul "ALIEN_ACR_MAX_MBOX=64" nul) 9 32)
+              (funcall env (cat "ALIEN_ACR_MAX_LIVE=0" nul) 1 1)
+              (funcall env (cat "ALIEN_ACR_MAX_MBOX=x" nul) 1 1)
+              (funcall env (cat "XALIEN_ACR_MAX_LIVE=1" nul) 100000 1))
+        (list (res/Err "cache: /proc/self/environ unreadable (fail closed)") (res/Ok t)
+              (res/Err "cache: fixed actor count exceeds ALIEN_ACR_MAX_LIVE")
+              (res/Err "cache: shard mailbox bound exceeds ALIEN_ACR_MAX_MBOX / 2")
+              (res/Err "cache: fixed actor count exceeds ALIEN_ACR_MAX_LIVE") (res/Err "cache: fixed actor count exceeds ALIEN_ACR_MAX_LIVE")
+              (res/Err "cache: malformed ALIEN_ACR_MAX_LIVE in /proc/self/environ")
+              (res/Err "cache: malformed ALIEN_ACR_MAX_MBOX in /proc/self/environ") (res/Ok t)))
+      (w/check "Q1 shard shares and writes"
+        (list (cache-cfg (ca/shard-cfg-for cfg 4)) (cache-cfg (ca/shard-cfg-for cfg 0)) (cache-cfg (ca/shard-cfg-for cfg 17))
+              (list (ca/validate-shell-bounds cfg 4 1000 1051136 30000 262144 4)
+                    (ca/validate-shell-bounds cfg 4 1000 1051135 30000 262144 4)
+                    (ca/validate-shell-bounds cfg 257 1000 99999999 30000 1 4)
+                    (ca/validate-shell-bounds cfg 4 1001 99999999 30000 1 4)
+                    (ca/validate-shell-bounds cfg 4 1000 99999999 30001 1 4)
+                    (ca/validate-shell-bounds cfg 4 1000 99999999 30000 262145 4)
+                    (ca/validate-shell-bounds cfg 4 1000 99999999 30000 1 17))
+              (let ((ts (put (put (put (map) 0 (ca/make-targetslot 'final 'done 0)) 1 (ca/make-targetslot 'final 'mem-only 0))
+                          2 (ca/make-targetslot 'waiting 'done 0))))
+                (list (ca/agg-write-sym ts (list 0) nil nil) (ca/agg-write-sym ts (list 0 1) nil nil)
+                      (ca/agg-write-sym ts (list 0 1) t nil) (ca/agg-write-sym ts (list 9) nil nil)
+                      (ca/all-targets-final-p ts (list 0 1)) (ca/all-targets-final-p ts (list 0 2))
+                      (ca/all-targets-final-p ts (list 9)) (ca/any-target-phase-p ts (list 0 2) 'waiting))))
+        (list (list 2500 4194304 262144 512 10 1250 60000 2592000000 4096)
+              (res/Err "cache: shards must be in 1..16") (res/Err "cache: shards must be in 1..16")
+              (list (res/Ok t) (res/Err "cache: max-inflight-bytes below required slot payload bound")
+                    (res/Err "cache: slots must be in 1..256") (res/Err "cache: call-timeout-ms must be in 1..1000")
+                    (res/Err "cache: max-persist-timeout-ms must be in 1..30000")
+                    (res/Err "cache: persist-max-value-bytes out of range") (res/Err "cache: shards must be in 1..16"))
+              (list 'done 'mem-only 'unavail 'done t nil nil t))))))
+
+;; Every pool, drain, rate and shard claim, in order.
+(def xa-cli-main () -> i64 (!io !exec !actors !try)
+  (w/finish (cat (p1) (p2) (p3) (p4) (p5) (r1) (r2) (q1))))

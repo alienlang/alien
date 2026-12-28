@@ -128,6 +128,7 @@
         "win64_wide_simd_test.aln"
         "irv_regress_test.aln"
         "win64_large_buf_mem_parity_test.aln"
+        "win64_ops_resilience_parity_test.aln"
         "win64_stdlib_core_parity_test.aln"))
 
 ;; Partition discovered paths into `(cons heavy-paths rest-paths)` in O(N) using `hmap`. When folders share a
