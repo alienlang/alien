@@ -12,6 +12,7 @@
   (import image_ops :as ops)
   (import png_geom :as pg)
   (import png_unfilter :as pu)
+  (import png_scan :as ps)
 
   ;; Non-acyclic, ret-sroa-opaque Result Err builder (prevents -Os inlining and caller ret-sroa cloning).
   (def- (err-r a) ((msg str)) -> (res/Result a str)
@@ -27,6 +28,7 @@
     (match r ((res/Ok v) v) ((res/Err _) (ok-get r))))
 
   ;; Validated PNG header + palette/transparency metadata passed from the chunk parser to pixel reconstruction.
+  ;; Stays in this module: a type alias to another module's struct would break callers that match on PngSpec.
   (struct PngSpec
     (w i64)
     (h i64)
@@ -48,9 +50,7 @@
   (def png-expected-bytes ((w i64) (h i64) (ct i64) (bd i64) (interlace i64)) -> i64
     (pg/png-expected-bytes w h ct bd interlace))
 
-  ;; ---------------------------------------------------------------------------
   ;; Spec and raw/page input validation (design Section 4.2)
-  ;; ---------------------------------------------------------------------------
 
   ;; Derived output channel count for color-type ct and tRNS flag.
   (def- derived-out-ch ((ct i64) (has-trns bool)) -> i64
@@ -142,18 +142,22 @@
       (and (fx= (vec-len chunks) npages)
            (check-pages-loop chunks 0 (fx- npages 1) last-len))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Direct-layout predicate and packed palette LUT builder
-  ;; ---------------------------------------------------------------------------
+  ;; True iff the flat SIMD decoders of png_scan handle a validated sp: non-interlaced, and palette-indexed or no tRNS key.
+  (def- flat-spec? ((sp PngSpec)) -> bool
+    (and (fx= (pngspec-interlace sp) 0)
+         (or (fx= (pngspec-color-type sp) 3) (not (pngspec-has-trns sp)))))
 
-  ;; True iff sp decodes directly without palette lookup, sub-byte unpacking, or tRNS expansion.
-  (def- direct-spec? ((sp PngSpec)) -> bool
-    (let ((bd (pngspec-bit-depth sp)))
-      (and (not (fx= (pngspec-color-type sp) 3)) (not (pngspec-has-trns sp)) (or (fx= bd 8) (fx= bd 16)))))
+  ;; Direct validated entry for non-interlaced 8/16-bit non-palette non-tRNS u8-vec scanlines (routes bpp=6/8 to SIMD).
+  (def png-decode-direct-u8 ((raw u8-vec) (raw-len i64) (w i64) (h i64) (bpp i64)) -> (res/Result u8-vec str)
+    (ps/png-decode-direct-u8 raw raw-len w h bpp))
 
-  ;; Byte-swaps a 16-bit big-endian tRNS key to match little-endian u8-vec-u16-at loads.
-  (def- swap-u16 ((v i64)) -> i64
-    (fxor (fxshr v 8) (fxshl (fxand v 255) 8)))
+  ;; Direct validated entry for non-interlaced 8/16-bit non-palette non-tRNS flat-string scanlines.
+  (def png-decode-direct-str ((raw str) (w i64) (h i64) (bpp i64)) -> (res/Result u8-vec str)
+    (ps/png-decode-direct-str raw w h bpp))
+
+  ;; Builds a 1024-byte (256x4B) packed u8-vec palette for R5 flt=7/8 1-pass expand (RGB24 OOB slots hold 0xFF).
+  (def build-pal8-tab ((plte u8-vec) (trns u8-vec) (has-a bool) (pn i64)) -> u8-vec
+    (ps/build-pal8-tab plte trns has-a pn))
 
   ;; Fills packed palette LUT of size ntab (2/4/16/256): RGB24 or RGBA32 for i < lim, -1 for i >= lim.
   (def- fill-ptab ((plte u8-vec) (trns u8-vec) (has-a bool) (lim i64) (i i64) (tab !i64-vec)) -> i64-vec
@@ -174,309 +178,17 @@
         (fill-ptab (pngspec-plte sp) (pngspec-trns-alpha sp) (pngspec-has-trns sp) lim 0 (i64-vec-make ntab -1)))
       (i64-vec-make 0 0)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Fast flat-string non-interlaced and Adam7 reconstruction (tot <= max-flat-bytes)
-  ;; ---------------------------------------------------------------------------
+  ;; Output bytes per pixel for a validated PngSpec.
+  (def- spec-obpp ((sp PngSpec)) -> i64
+    (fx* (pngspec-out-ch sp) (fxshr (pngspec-out-depth sp) 3)))
 
-  ;; Unfilters direct 8/16-bit non-interlaced scanlines (bpp in {1,2,3,4}) straight from u8-vec raw into dst.
-  (def- decode-direct-u8-rows ((raw u8-vec) (pos i64) (dst !u8-vec) (y i64) (h i64) (rb i64)
-                                (bpp i64)) -> (res/Result u8-vec str)
-    (if (fx>= y h)
-      (res/Ok (ops/freeze-u8-local dst))
-      (let ((ft (u8-vec-ref raw pos)))
-        (if (fx> ft 4)
-          (err-r "png: invalid scanline filter type")
-          (let* ((row-off (fx* y rb))
-                 (prev-off (fx- row-off rb))
-                 (has-prev (fx> y 0))
-                 (flt (cond ((fx= ft 0) 0) ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0))
-                            ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
-                 (poff (if has-prev prev-off 0))
-                 ((d1 !u8-vec) (u8-vec-png-unfilter-row flt bpp dst row-off raw (fx+ pos 1) dst poff rb)))
-            (decode-direct-u8-rows raw (fx+ (fx+ pos 1) rb) d1 (fx+ y 1) h rb bpp))))))
+  ;; Unpacks pw pixels of unfiltered row[roff..] into dst[start..] with byte stride step; empty u8-vec on palette OOB.
+  (def- unpack-row ((dst !u8-vec) (sp PngSpec) (ptab i64-vec) (row &u8-vec) (roff i64) (start i64) (pw i64)
+                    (step i64)) -> !u8-vec
+    (ps/unpack-row-into dst (pngspec-color-type sp) (pngspec-bit-depth sp) (pngspec-has-trns sp) (pngspec-trns-r sp)
+                        (pngspec-trns-g sp) (pngspec-trns-b sp) (spec-obpp sp) ptab row roff start pw step))
 
-  ;; Deinterleaved SIMD unfilter for 16-bit RGB/RGBA (bpp in {6,8}): splits each row into even/odd byte planes
-  ;; (exact independent bpp/2=3/4 PNG filter streams), runs HW SIMD unfilter on both planes, then interleaves to dst.
-  (def- decode-direct16-u8-rows ((raw u8-vec) (pos i64) (rplan !u8-vec) (pplan !u8-vec) (dst !u8-vec)
-                                 (y i64) (h i64) (rb i64) (half i64) (bpp i64)
-                                 (hbpp i64)) -> (res/Result u8-vec str)
-    (if (fx>= y h)
-      (res/Ok (ops/freeze-u8-local dst))
-      (let ((ft (u8-vec-ref raw pos))
-            (si (fx+ pos 1)))
-        (if (fx> ft 4)
-          (err-r "png: invalid scanline filter type")
-          (let* ((row-off (fx* y rb))
-                 (has-prev (fx> y 0))
-                 (cur-base (if (fx= (fxand y 1) 0) 0 rb))
-                 (prev-base (fx- rb cur-base))
-                 (next-pos (fx+ si rb)))
-            (if (or (fx= ft 0) (fx= ft 2))
-              (let* (((d1 !u8-vec) (if (and (fx= ft 2) has-prev)
-                                     (u8-vec-png-unfilter-row 2 bpp dst row-off raw si dst (fx- row-off rb) rb)
-                                     (u8-vec-copy dst row-off raw si rb)))
-                     (need-p (and (fx< (fx+ y 1) h)
-                                  (let ((nft (u8-vec-ref raw next-pos))) (or (fx= nft 3) (fx= nft 4)))))
-                     ((pp1 !u8-vec) (if need-p (u8-vec-deinterleave pplan cur-base half d1 row-off 2 half) pplan)))
-                (decode-direct16-u8-rows raw next-pos rplan pp1 d1 (fx+ y 1) h rb half bpp hbpp))
-              (let* (((rp1 !u8-vec) (u8-vec-deinterleave rplan 0 half raw si 2 half))
-                     (flt (cond ((fx= ft 1) 1) ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
-                     ((pp1 !u8-vec) (u8-vec-png-unfilter-row flt hbpp pplan cur-base rp1 0 pplan
-                                                             (if has-prev prev-base 0) half))
-                     ((pp2 !u8-vec) (u8-vec-png-unfilter-row flt hbpp pp1 (fx+ cur-base half) rp1 half pp1
-                                                             (if has-prev (fx+ prev-base half) 0) half))
-                     ((d1 !u8-vec) (u8-vec-interleave dst row-off pp2 cur-base half 2 half)))
-                (decode-direct16-u8-rows raw next-pos rp1 pp2 d1 (fx+ y 1) h rb half bpp hbpp))))))))
-
-  ;; Copies flat string raw[0..n) into a fresh immutable u8-vec in one native memcpy (zero per-row allocation).
-  (def- str-to-u8-raw ((raw str)) -> u8-vec
-    (let ((n (len raw)))
-      (ops/freeze-u8-local (u8-vec-png-unfilter-row 0 1 (u8-vec-make n 0) 0 raw 0 (u8-vec-make 0 0) 0 n))))
-
-  ;; True iff (w, h, bpp) is a valid non-overflowing direct PNG scanline geometry (bpp in {1,2,3,4,6,8}).
-  (def- valid-direct-geom? ((w i64) (h i64) (bpp i64)) -> bool
-    (and (fx>= w 1) (fx<= w 1048576) (fx>= h 1) (fx<= h 1048576)
-         (or (fx= bpp 1) (fx= bpp 2) (fx= bpp 3) (fx= bpp 4) (fx= bpp 6) (fx= bpp 8))))
-
-  ;; Direct validated entry for non-interlaced 8/16-bit non-palette non-tRNS u8-vec scanlines (routes bpp=6/8 to SIMD).
-  (def png-decode-direct-u8 ((raw u8-vec) (raw-len i64) (w i64) (h i64) (bpp i64)) -> (res/Result u8-vec str)
-    (if (not (valid-direct-geom? w h bpp))
-      (err-r "png: raw scanline length mismatch")
-      (let* ((rb (fx* w bpp))
-             (expected (fx* h (fx+ rb 1)))
-             (tot (fx* h rb)))
-        (cond
-          ((or (not (fx= raw-len expected)) (fx> raw-len (u8-vec-len raw))
-               (fx> tot (ops/max-u8-vec-bytes)))
-           (err-r "png: raw scanline length mismatch"))
-          ((or (fx= bpp 6) (fx= bpp 8))
-           (decode-direct16-u8-rows raw 0 (u8-vec-make rb 0) (u8-vec-make (fxshl rb 1) 0)
-                                    (u8-vec-make tot 0) 0 h rb (fxshr rb 1) bpp (fxshr bpp 1)))
-          (t (decode-direct-u8-rows raw 0 (u8-vec-make tot 0) 0 h rb bpp))))))
-
-  ;; Direct validated entry for non-interlaced 8/16-bit non-palette non-tRNS flat-string scanlines.
-  (def png-decode-direct-str ((raw str) (w i64) (h i64) (bpp i64)) -> (res/Result u8-vec str)
-    (let ((n (len raw)))
-      (if (or (not (valid-direct-geom? w h bpp)) (not (fx= n (fx* h (fx+ (fx* w bpp) 1)))))
-        (err-r "png: raw scanline length mismatch")
-        (png-decode-direct-u8 (str-to-u8-raw raw) n w h bpp))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Consolidated 1-pass R5 flt=7/8 palette LUT builder and 8-bit palette decoder
-  ;; ---------------------------------------------------------------------------
-
-  ;; Populates 256-entry packed LE i32-vec palette (RGB24 OOB slots keep -1; RGBA32 packs signed alpha).
-  (def- build-pal8-i32! ((plte u8-vec) (trns u8-vec) (has-a bool) (pn i64) (i i64) (tab !i32-vec)) -> !i32-vec
-    (if (fx>= i pn)
-      tab
-      (let* ((po (fx* i 3))
-             (rgb (fxor (fxor (u8-vec-ref plte po) (fxshl (u8-vec-ref plte (fx+ po 1)) 8))
-                        (fxshl (u8-vec-ref plte (fx+ po 2)) 16)))
-             (v (if has-a
-                  (let ((a (u8-vec-ref trns i)))
-                    (fxor rgb (fxshl (fx- (fxxor a 128) 128) 24)))
-                  rgb)))
-        (build-pal8-i32! plte trns has-a pn (fx+ i 1) (i32-vec-set tab i v)))))
-
-  ;; Builds a 1024-byte (256x4B) packed u8-vec palette for R5 flt=7/8 1-pass expand (RGB24 OOB slots hold 0xFF).
-  (def build-pal8-tab ((plte u8-vec) (trns u8-vec) (has-a bool) (pn i64)) -> u8-vec
-    (let* ((pn0 (cond ((fx< pn 0) 0) ((fx> pn 256) 256) (t pn)))
-           (pmax (fx/ (u8-vec-len plte) 3))
-           (pn1 (if (fx< pn0 pmax) pn0 pmax))
-           (pn2 (if (and has-a (fx> pn1 (u8-vec-len trns))) (u8-vec-len trns) pn1))
-           ((ti !i32-vec) (build-pal8-i32! plte trns has-a pn2 0 (i32-vec-make 256 (if has-a 0 -1))))
-           ((tab !u8-vec) (u8-vec-make 1024 (if has-a 0 255)))
-           (emp (u8-vec-make 0 0)))
-      (ops/freeze-u8-local (u8-vec-png-unfilter-row 12 0 tab 0 ti 0 emp 0 256))))
-
-  ;; Direct 1-pass row loop for non-interlaced 8-bit palette images directly from u8-vec raw (zero str copy).
-  (def- decode-pal8-rows-u8 ((raw u8-vec) (ptab u8-vec) (has-a bool) (pn i64) (w i64) (h i64) (out-rb i64)
-                             (pos i64) (rowpair !u8-vec) (dst !u8-vec) (y i64)) -> (res/Result u8-vec str)
-    (if (fx>= y h)
-      (res/Ok (ops/freeze-u8-local dst))
-      (let* ((ft (u8-vec-ref raw pos))
-             (si (fx+ pos 1)))
-        (if (fx> ft 4)
-          (err-r "png: invalid scanline filter type")
-          (let* ((doff (fx* y out-rb))
-                 (has-prev (fx> y 0))
-                 (cur-off (if (fx= (fxand y 1) 0) 0 w))
-                 (prev-off (fx- w cur-off))
-                 (flt (cond ((fx= ft 0) 0) ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0))
-                            ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
-                 ((rp1 !u8-vec) (u8-vec-png-unfilter-row flt 1 rowpair cur-off raw si rowpair prev-off w)))
-            (if has-a
-              (if (and (fx< pn 256) (not (pg/palette-span-valid? rp1 cur-off (fx+ cur-off w) pn)))
-                (err-r "png: palette index out of range")
-                (let (((d1 !u8-vec) (u8-vec-png-unfilter-row 8 4 dst doff rp1 cur-off ptab 0 w)))
-                  (decode-pal8-rows-u8 raw ptab has-a pn w h out-rb (fx+ si w) rp1 d1 (fx+ y 1))))
-              (let (((d1 !u8-vec) (u8-vec-png-unfilter-row 7 3 dst doff rp1 cur-off ptab 0 w)))
-                (if (fx= (u8-vec-len d1) 0)
-                  (err-r "png: palette index out of range")
-                  (decode-pal8-rows-u8 raw ptab has-a pn w h out-rb (fx+ si w) rp1 d1 (fx+ y 1))))))))))
-
-  ;; Direct 1-pass decoder for flat non-interlaced 8-bit palette PNGs from contiguous inflated u8-vec.
-  (def- decode-pal8-u8-fast ((raw u8-vec) (raw-len i64) (plte u8-vec) (trns u8-vec) (has-a bool) (pn i64)
-                             (w i64) (h i64)) -> (res/Result u8-vec str)
-    (let* ((och (if has-a 4 3))
-           (out-rb (fx* w och))
-           (tot (fx* h out-rb)))
-      (if (or (fx<= w 0) (fx<= h 0) (not (fx= raw-len (fx* h (fx+ w 1)))) (fx> raw-len (u8-vec-len raw))
-              (fx> tot (ops/max-u8-vec-bytes)))
-        (err-r "png: raw scanline length mismatch")
-        (let ((ptab (build-pal8-tab plte trns has-a pn)))
-          (decode-pal8-rows-u8 raw ptab has-a pn w h out-rb 0 (u8-vec-make (fxshl w 1) 0) (u8-vec-make tot 0) 0)))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Zero-per-row-alloc SIMD sub-byte (1/2/4-bit) grayscale and palette decoder
-  ;; ---------------------------------------------------------------------------
-
-  ;; Compact 4-LUT bundle for non-interlaced 1/2/4-bit grayscale and palette decoding (reuses PngSpec for geometry).
-  (struct SbLuts
-    (lut-hi u8-vec)
-    (lut-lo u8-vec)
-    (lut4 u8-vec)
-    (ptab u8-vec))
-
-  ;; Fills 256-byte nibble extraction LUT (hi nibble when hi? is true, else lo nibble), multiplied by scale.
-  (def- fill-nib-lut ((scale i64) (hi? bool) (i i64) (lut !u8-vec)) -> u8-vec
-    (if (fx>= i 256)
-      (ops/freeze-u8-local lut)
-      (let ((n (if hi? (fxshr i 4) (fxand i 15))))
-        (fill-nib-lut scale hi? (fx+ i 1) (u8-vec-set lut i (fx* n scale))))))
-
-  ;; Fills 1024-byte 4-pixels-per-entry LUT for bd=1 (entries 0..15) or bd=2 (entries 0..255) scaled by scale.
-  (def- fill-sb-lut4 ((bd i64) (scale i64) (lim i64) (i i64) (lut !u8-vec)) -> u8-vec
-    (if (fx>= i lim)
-      (ops/freeze-u8-local lut)
-      (let* ((o (fxshl i 2))
-             (p0 (fx* (if (fx= bd 1) (fxand (fxshr i 3) 1) (fxand (fxshr i 6) 3)) scale))
-             (p1 (fx* (if (fx= bd 1) (fxand (fxshr i 2) 1) (fxand (fxshr i 4) 3)) scale))
-             (p2 (fx* (if (fx= bd 1) (fxand (fxshr i 1) 1) (fxand (fxshr i 2) 3)) scale))
-             (p3 (fx* (if (fx= bd 1) (fxand i 1) (fxand i 3)) scale))
-             ((l1 !u8-vec) (u8-vec-set (u8-vec-set lut o p0) (fx+ o 1) p1))
-             ((l2 !u8-vec) (u8-vec-set (u8-vec-set l1 (fx+ o 2) p2) (fx+ o 3) p3)))
-        (fill-sb-lut4 bd scale lim (fx+ i 1) l2))))
-
-  ;; Builds SbLuts once per non-interlaced 1/2/4-bit grayscale (no tRNS) or palette image.
-  (def- build-sb-luts ((sp PngSpec) (scale i64)) -> SbLuts
-    (let* ((ct (pngspec-color-type sp))
-           (bd (pngspec-bit-depth sp))
-           (emp (u8-vec-make 0 0))
-           (lhi (if (or (fx= bd 1) (fx= bd 4))
-                  (fill-nib-lut (if (fx= bd 4) scale 1) t 0 (u8-vec-make 256 0)) emp))
-           (llo (if (or (fx= bd 1) (fx= bd 4))
-                  (fill-nib-lut (if (fx= bd 4) scale 1) nil 0 (u8-vec-make 256 0)) emp))
-           (l4 (cond
-                 ((fx= bd 1) (fill-sb-lut4 1 scale 16 0 (u8-vec-make 1024 0)))
-                 ((fx= bd 2) (fill-sb-lut4 2 scale 256 0 (u8-vec-make 1024 0)))
-                 (t emp)))
-           (ptab (if (fx= ct 3)
-                   (build-pal8-tab (pngspec-plte sp) (pngspec-trns-alpha sp) (pngspec-has-trns sp) (pngspec-plte-n sp))
-                   emp)))
-      (make-sbluts lhi llo l4 ptab)))
-
-  ;; Unpacks the 1..7 trailing pixels of a non-aligned sub-byte scanline from byte b into out[doff..doff+tail-px).
-  (def- unpack-sb-tail ((b i64) (out !u8-vec) (doff i64) (k i64) (tail-px i64) (bd i64)
-                        (scale i64)) -> !u8-vec
-    (if (fx>= k tail-px)
-      out
-      (let* ((sh (fx- (fx- 8 bd) (fx* k bd)))
-             (mask (fx- (fxshl 1 bd) 1))
-             (v (fx* (fxand (fxshr b sh) mask) scale)))
-        (unpack-sb-tail b (u8-vec-set out (fx+ doff k) v) doff (fx+ k 1) tail-px bd scale))))
-
-  ;; Populates reusable scratch sc for bd=1 (4*fb bytes: hi, lo, interleaved nibbles) or bd=4 (2*fb bytes: hi, lo).
-  (def- prep-sb-sc! ((luts SbLuts) (bd i64) (fb i64) (src &u8-vec) (si i64) (sc !u8-vec)) -> !u8-vec
-    (cond
-      ((or (fx= fb 0) (fx= bd 2)) sc)
-      ((fx= bd 4)
-       (let (((s1 !u8-vec) (u8-vec-lut256 sc 0 src si (sbluts-lut-hi luts) fb)))
-         (u8-vec-lut256 s1 fb src si (sbluts-lut-lo luts) fb)))
-      (t
-       (let* (((s1 !u8-vec) (u8-vec-lut256 sc 0 src si (sbluts-lut-hi luts) fb))
-              ((s2 !u8-vec) (u8-vec-lut256 s1 fb src si (sbluts-lut-lo luts) fb)))
-         (u8-vec-interleave s2 (fxshl fb 1) s2 0 fb 2 fb)))))
-
-  ;; Writes w expanded bytes (scaled gray or palette indices) into out[doff..doff+w) from prepared sc and src[si..].
-  (def- write-sb-out! ((luts SbLuts) (bd i64) (w i64) (fb i64) (scale i64) (src &u8-vec) (si i64)
-                       (sc &u8-vec) (out !u8-vec) (doff i64)) -> !u8-vec
-    (let* ((ppb-sh (cond ((fx= bd 4) 1) ((fx= bd 2) 2) (t 3)))
-           (full-px (fxshl fb ppb-sh))
-           (tpx (fx- w full-px))
-           ((o1 !u8-vec)
-            (cond
-              ((fx= fb 0) out)
-              ((fx= bd 1)
-               (u8-vec-png-unfilter-row 8 4 out doff sc (fxshl fb 1) (sbluts-lut4 luts) 0 (fxshl fb 1)))
-              ((fx= bd 2)
-               (u8-vec-png-unfilter-row 8 4 out doff src si (sbluts-lut4 luts) 0 fb))
-              (t (u8-vec-interleave out doff sc 0 fb 2 fb)))))
-      (if (fx> tpx 0)
-        (unpack-sb-tail (u8-vec-ref src (fx+ si fb)) o1 (fx+ doff full-px) 0 tpx bd scale)
-        o1)))
-
-  ;; Expands unpacked sub-byte palette indices idx[0..w) into dst[doff..doff+out-rb); returns empty u8-vec on OOB.
-  (def- expand-sb-pal-row! ((sp PngSpec) (luts SbLuts) (idx &u8-vec) (dst !u8-vec) (doff i64)) -> !u8-vec
-    (let ((w (pngspec-w sp))
-          (pn (pngspec-plte-n sp)))
-      (if (pngspec-has-trns sp)
-        (if (and (fx< pn (fxshl 1 (pngspec-bit-depth sp))) (not (pg/palette-span-valid? idx 0 w pn)))
-          (u8-vec-make 0 0)
-          (u8-vec-png-unfilter-row 8 4 dst doff idx 0 (sbluts-ptab luts) 0 w))
-        (u8-vec-png-unfilter-row 7 3 dst doff idx 0 (sbluts-ptab luts) 0 w))))
-
-  ;; Zero-per-row-alloc SIMD row loop for non-interlaced 1/2/4-bit grayscale (no tRNS) and palette u8-vec inputs.
-  (def- decode-subbyte-u8-rows ((sp PngSpec) (luts SbLuts) (raw u8-vec) (pos i64) (rp !u8-vec) (sc !u8-vec)
-                                (idx !u8-vec) (dst !u8-vec) (y i64) (rb i64) (fb i64) (scale i64)
-                                (out-rb i64)) -> (res/Result u8-vec str)
-    (let ((h (pngspec-h sp)))
-      (if (fx>= y h)
-        (res/Ok (ops/freeze-u8-local dst))
-        (let* ((ft (u8-vec-ref raw pos))
-               (si (fx+ pos 1)))
-          (if (fx> ft 4)
-            (err-r "png: invalid scanline filter type")
-            (let* ((bd (pngspec-bit-depth sp))
-                   (w (pngspec-w sp))
-                   (doff (fx* y out-rb))
-                   (has-prev (fx> y 0))
-                   (cur-off (if (fx= (fxand y 1) 0) 0 rb))
-                   (prev-off (fx- rb cur-off))
-                   (flt (cond ((fx= ft 0) 0) ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0))
-                              ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
-                   ((rp1 !u8-vec) (u8-vec-png-unfilter-row flt 1 rp cur-off raw si rp prev-off rb))
-                   ((sc1 !u8-vec) (prep-sb-sc! luts bd fb rp1 cur-off sc))
-                   (next-pos (fx+ si rb)))
-              (if (fx= (pngspec-color-type sp) 0)
-                (let (((d1 !u8-vec) (write-sb-out! luts bd w fb scale rp1 cur-off sc1 dst doff)))
-                  (decode-subbyte-u8-rows sp luts raw next-pos rp1 sc1 idx d1 (fx+ y 1) rb fb scale out-rb))
-                (let* (((ix1 !u8-vec) (write-sb-out! luts bd w fb scale rp1 cur-off sc1 idx 0))
-                       ((d1 !u8-vec) (expand-sb-pal-row! sp luts ix1 dst doff)))
-                  (if (fx= (u8-vec-len d1) 0)
-                    (err-r "png: palette index out of range")
-                    (decode-subbyte-u8-rows sp luts raw next-pos rp1 sc1 ix1 d1 (fx+ y 1) rb fb scale out-rb))))))))))
-
-  ;; Allocates reusable scratch once and decodes non-interlaced 1/2/4-bit grayscale or palette rows from u8-vec raw.
-  (def- decode-subbyte-u8-fast ((sp PngSpec) (raw u8-vec) (tot i64)) -> (res/Result u8-vec str)
-    (let* ((ct (pngspec-color-type sp))
-           (bd (pngspec-bit-depth sp))
-           (w (pngspec-w sp))
-           (rb (pg/raw-row-bytes w ct bd))
-           (fb (fxshr w (cond ((fx= bd 4) 1) ((fx= bd 2) 2) (t 3))))
-           (scale (cond ((fx= ct 3) 1) ((fx= bd 4) 17) ((fx= bd 2) 85) (t 255)))
-           (luts (build-sb-luts sp scale))
-           (sc-len (cond ((fx= bd 1) (fxshl fb 2)) ((fx= bd 4) (fxshl fb 1)) (t 0)))
-           (idx-len (if (fx= ct 3) w 0)))
-      (decode-subbyte-u8-rows sp luts raw 0 (u8-vec-make (fxshl rb 1) 0) (u8-vec-make sc-len 0)
-                              (u8-vec-make idx-len 0) (u8-vec-make tot 0) 0 rb fb scale (fx* w (pngspec-out-ch sp)))))
-
-  ;; True iff sp qualifies for the zero-per-row-alloc sub-byte SIMD fast path (ct=0 no tRNS, or ct=3, bd<8, im=0).
-  (def- subbyte-fast-ok? ((sp PngSpec)) -> bool
-    (let ((ct (pngspec-color-type sp))
-          (bd (pngspec-bit-depth sp)))
-      (and (fx= (pngspec-interlace sp) 0) (fx< bd 8)
-           (or (and (fx= ct 0) (not (pngspec-has-trns sp))) (fx= ct 3)))))
+  ;; Flat-string Adam7 reconstruction (tot <= max-flat-bytes)
 
   ;; Decodes rows of Adam7 pass p directly from flat raw string into dst via reusable two-row scratch.
   (def- decode-a7-str-pass-rows ((sp PngSpec) (ptab i64-vec) (raw str) (pos i64) (rowpair !u8-vec)
@@ -491,7 +203,7 @@
                  (prev-off (fx- rb cur-off))
                  ((rp1 !u8-vec) (pu/unfilter-str-to-u8-unchecked! raw pos rowpair cur-off prev-off (fx> py 0) rb bpp))
                  (start (pg/a7-pass-row-start (pngspec-w sp) obpp p py))
-                 ((d1 !u8-vec) (unpack-row-into dst sp ptab rp1 cur-off start pw step)))
+                 ((d1 !u8-vec) (unpack-row dst sp ptab rp1 cur-off start pw step)))
             (if (fx= (u8-vec-len d1) 0)
               (err-r "png: palette index out of range")
               (decode-a7-str-pass-rows sp ptab raw (fx+ (fx+ pos 1) rb) rp1 d1 p (fx+ py 1) pw ph rb bpp obpp step)))))))
@@ -509,9 +221,7 @@
             (decode-a7-str-pass-rows sp ptab raw pos (u8-vec-make (fxshl rb 1) 0) dst p 0 pw ph rb bpp obpp
                                      (pg/a7-pixel-step obpp p)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 32 KiB chunked-input unfiltering and over-256-MiB strip reconstruction
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads one byte at global offset pos from 32 KiB inflated chunks.
   (def- chunk-byte ((chunks (vec u8-vec)) (pos i64)) -> i64
@@ -583,107 +293,6 @@
             (check-plte-row row nbi (if wrap (u8-vec-ref row nbi) cur) (if wrap (fx- 8 bd) nsh)
                             nrem bd mask plte-n))))))
 
-  ;; Scatters rem direct pixels of size bpp from row[so..] into dst[doff..] with byte stride step.
-  (def- unpack-direct-scatter ((dst !u8-vec) (row &u8-vec) (so i64) (doff i64) (rem i64) (bpp i64)
-                               (step i64)) -> !u8-vec
-    (if (fx<= rem 0) dst
-      (unpack-direct-scatter (u8-vec-copy dst doff row so bpp) row (fx+ so bpp) (fx+ doff step) (fx- rem 1) bpp step)))
-
-  ;; Unpacks one palette-indexed scanline (ct = 3, bd in 1/2/4/8) with folded OOB check; returns empty u8-vec on OOB.
-  (def- unpack-plte-row ((dst !u8-vec) (row &u8-vec) (bi i64) (cur i64) (sh i64) (doff i64) (rem i64)
-                         (step i64) (bd i64) (mask i64) (ptab i64-vec) (has-a bool)) -> !u8-vec
-    (let ((v (i64-vec-ref ptab (fxand (fxshr cur sh) mask))))
-      (if (fx< v 0) (u8-vec-make 0 0)
-        (let* (((d1 !u8-vec)
-                (if has-a (u8-vec-set-u32 dst doff v)
-                  (u8-vec-set (u8-vec-set-u16 dst doff (fxand v 65535)) (fx+ doff 2) (fxshr v 16))))
-               (nrem (fx- rem 1)))
-          (if (fx<= nrem 0) d1
-            (let* ((nsh (fx- sh bd)) (wrap (fx< nsh 0)) (nbi (if wrap (fx+ bi 1) bi)))
-              (unpack-plte-row d1 row nbi (if wrap (u8-vec-ref row nbi) cur) (if wrap (fx- 8 bd) nsh)
-                               (fx+ doff step) nrem step bd mask ptab has-a)))))))
-
-  ;; Unpacks one Gray16+tRNS scanline (ct = 0, bd = 16, has-trns = t) using one LE u32 store per pixel.
-  (def- unpack-gray16-trns-row ((dst !u8-vec) (row &u8-vec) (so i64) (doff i64) (rem i64) (step i64)
-                                (tkey i64)) -> !u8-vec
-    (if (fx<= rem 0) dst
-      (let* ((w (u8-vec-u16-at row so)) (o (if (fx= w tkey) w (fxor w 4294901760))))
-        (unpack-gray16-trns-row (u8-vec-set-u32 dst doff o) row (fx+ so 2) (fx+ doff step) (fx- rem 1) step tkey))))
-
-  ;; Unpacks one 1/2/4/8-bit grayscale scanline (ct = 0, bd <= 8; tkey >= 0 enables tRNS, -1 = opaque).
-  (def- unpack-gray-sub-row ((dst !u8-vec) (row &u8-vec) (bi i64) (cur i64) (sh i64) (doff i64) (rem i64)
-                             (step i64) (bd i64) (mask i64) (scale i64) (tkey i64)) -> !u8-vec
-    (let* ((raw (fxand (fxshr cur sh) mask)) (val (fx* raw scale))
-           ((d1 !u8-vec) (if (fx>= tkey 0)
-                           (u8-vec-set-u16 dst doff (if (fx= raw tkey) val (fxor val 65280)))
-                           (u8-vec-set dst doff val)))
-           (nrem (fx- rem 1)))
-      (if (fx<= nrem 0) d1
-        (let* ((nsh (fx- sh bd)) (wrap (fx< nsh 0)) (nbi (if wrap (fx+ bi 1) bi)))
-          (unpack-gray-sub-row d1 row nbi (if wrap (u8-vec-ref row nbi) cur) (if wrap (fx- 8 bd) nsh)
-                               (fx+ doff step) nrem step bd mask scale tkey)))))
-
-  ;; Unpacks one RGB8+tRNS scanline (ct = 2, bd = 8, has-trns = t) using one LE u32 store per pixel.
-  (def- unpack-rgb8-trns-row ((dst !u8-vec) (row &u8-vec) (so i64) (doff i64) (rem i64) (step i64)
-                              (tkey i64)) -> !u8-vec
-    (if (fx<= rem 0)
-      dst
-      (let* ((rgb (fxor (fxor (u8-vec-ref row so) (fxshl (u8-vec-ref row (fx+ so 1)) 8))
-                        (fxshl (u8-vec-ref row (fx+ so 2)) 16)))
-             (v (if (fx= rgb tkey) rgb (fxor rgb 4278190080))))
-        (unpack-rgb8-trns-row (u8-vec-set-u32 dst doff v) row (fx+ so 3) (fx+ doff step) (fx- rem 1) step tkey))))
-
-  ;; Unpacks one RGB16+tRNS scanline (ct = 2, bd = 16, has-trns = t) using two LE u32 stores per pixel.
-  (def- unpack-rgb16-trns-row ((dst !u8-vec) (row &u8-vec) (so i64) (doff i64) (rem i64) (step i64)
-                               (tr i64) (tg i64) (tb i64)) -> !u8-vec
-    (if (fx<= rem 0)
-      dst
-      (let* ((w0 (u8-vec-u16-at row so))
-             (w1 (u8-vec-u16-at row (fx+ so 2)))
-             (w2 (u8-vec-u16-at row (fx+ so 4)))
-             (a (if (and (fx= w0 tr) (fx= w1 tg) (fx= w2 tb)) 0 65535))
-             ((d1 !u8-vec) (u8-vec-set-u32 dst doff (fxor w0 (fxshl w1 16)))))
-        (unpack-rgb16-trns-row (u8-vec-set-u32 d1 (fx+ doff 4) (fxor w2 (fxshl a 16)))
-                               row (fx+ so 6) (fx+ doff step) (fx- rem 1) step tr tg tb))))
-
-  ;; Dispatches unpacking of one unfiltered row[roff..] into dst[start..] with byte stride step; empty u8-vec on palette OOB.
-  (def- unpack-row-into ((dst !u8-vec) (sp PngSpec) (ptab i64-vec) (row &u8-vec) (roff i64) (start i64)
-                         (pw i64) (step i64)) -> !u8-vec
-    (if (fx<= pw 0)
-      dst
-      (let ((ct (pngspec-color-type sp))
-            (bd (pngspec-bit-depth sp))
-            (has-a (pngspec-has-trns sp)))
-        (cond
-          ((fx= ct 3)
-           (unpack-plte-row dst row roff (u8-vec-ref row roff) (fx- 8 bd) start pw step bd
-                            (fx- (fxshl 1 bd) 1) ptab has-a))
-          ((and (not has-a) (or (fx= bd 8) (fx= bd 16)))
-           (let ((bpp (spec-obpp sp)))
-             (if (fx= step bpp)
-               (copy-u8-range dst start row roff (fx* pw bpp))
-               (unpack-direct-scatter dst row roff start pw bpp step))))
-          ((fx= ct 0)
-           (if (fx= bd 16)
-             (unpack-gray16-trns-row dst row roff start pw step (swap-u16 (pngspec-trns-r sp)))
-             (let ((scale (cond ((fx= bd 8) 1) ((fx= bd 4) 17) ((fx= bd 2) 85) (t 255)))
-                   (tkey (if has-a (pngspec-trns-r sp) -1)))
-               (unpack-gray-sub-row dst row roff (u8-vec-ref row roff) (fx- 8 bd) start pw step bd
-                                    (fx- (fxshl 1 bd) 1) scale tkey))))
-          ((fx= bd 8)
-           (let* ((tr (pngspec-trns-r sp))
-                  (tg (pngspec-trns-g sp))
-                  (tb (pngspec-trns-b sp))
-                  (tkey (if (and (fx<= tr 255) (fx<= tg 255) (fx<= tb 255))
-                          (fxor tr (fxor (fxshl tg 8) (fxshl tb 16)))
-                          -1)))
-             (unpack-rgb8-trns-row dst row roff start pw step tkey)))
-          (t
-           (unpack-rgb16-trns-row dst row roff start pw step
-                                  (swap-u16 (pngspec-trns-r sp))
-                                  (swap-u16 (pngspec-trns-g sp))
-                                  (swap-u16 (pngspec-trns-b sp))))))))
-
   ;; True iff u8-vec row satisfies palette bounds (always true for non-palette color types).
   (def- row-valid? ((sp PngSpec) (row u8-vec) (pw i64)) -> bool
     (if (and (fx= (pngspec-color-type sp) 3) (fx> pw 0))
@@ -695,10 +304,6 @@
           (t (check-plte-row row 0 (u8-vec-ref row 0) (fx- 8 bd) pw bd (fx- (fxshl 1 bd) 1) pn))))
       t))
 
-  ;; Output bytes per pixel for a validated PngSpec.
-  (def- spec-obpp ((sp PngSpec)) -> i64
-    (fx* (pngspec-out-ch sp) (fxshr (pngspec-out-depth sp) 3)))
-
   ;; Decodes rows of Adam7 pass p from 32 KiB chunks into contiguous affine dst using proved png_geom offsets.
   (def- decode-a7-pass-rows ((sp PngSpec) (ptab i64-vec) (chunks (vec u8-vec)) (pos i64) (dst !u8-vec) (prev u8-vec)
                              (p i64) (py i64) (pw i64) (ph i64) (rb i64) (bpp i64) (obpp i64)
@@ -708,7 +313,7 @@
       (let ((ur (unfilter-one-row chunks pos prev (fx> py 0) rb bpp)))
         (if (res/err-p ur) (re-err ur)
           (let* ((cur (ok-get ur)) (start (pg/a7-pass-row-start (pngspec-w sp) obpp p py))
-                 ((d1 !u8-vec) (unpack-row-into dst sp ptab cur 0 start pw step)))
+                 ((d1 !u8-vec) (unpack-row dst sp ptab cur 0 start pw step)))
             (if (fx= (u8-vec-len d1) 0) (err-r "png: palette index out of range")
               (decode-a7-pass-rows sp ptab chunks (fx+ (fx+ pos 1) rb) d1 cur p (fx+ py 1) pw ph rb bpp obpp step)))))))
 
@@ -734,7 +339,7 @@
       (let ((ur (unfilter-one-row chunks pos prev (fx> y 0) rb bpp)))
         (if (res/err-p ur) (re-err ur)
           (let* ((cur (ok-get ur))
-                 ((d1 !u8-vec) (unpack-row-into dst sp ptab cur 0 doff (pngspec-w sp) (spec-obpp sp))))
+                 ((d1 !u8-vec) (unpack-row dst sp ptab cur 0 doff (pngspec-w sp) (spec-obpp sp))))
             (if (fx= (u8-vec-len d1) 0) (err-r "png: palette index out of range")
               (decode-chunk-strip sp ptab chunks (fx+ (fx+ pos 1) rb) cur (fx+ y 1) ye rb bpp out-rb d1 (fx+ doff out-rb))))))))
 
@@ -791,7 +396,7 @@
         (if (fx>= gy cy1)
           dst
           (let (((d1 !u8-vec)
-                 (unpack-row-into dst sp ptab (vec-ref rows py) 0 (fx+ (fx* (fx- gy cy0) out-rb) x0-bytes) pw step)))
+                 (unpack-row dst sp ptab (vec-ref rows py) 0 (fx+ (fx* (fx- gy cy0) out-rb) x0-bytes) pw step)))
             (unpack-a7-pass-strip sp ptab rows d1 cy0 cy1 out-rb pw p x0-bytes step (fx+ py 1) ph))))))
 
   ;; Unpacks all 6 pre-unfiltered Adam7 passes (p = 0..5) for global rows [cy0 .. cy1) into one affine strip dst.
@@ -821,7 +426,7 @@
         (let ((ur (unfilter-one-row in-chunks pos prev (fx> py 0) rb bpp)))
           (if (res/err-p ur) (re-err ur)
             (let* ((cur (ok-get ur))
-                   ((d1 !u8-vec) (unpack-row-into dst sp ptab cur 0 (fx* (fx- gy cy0) out-rb) (pngspec-w sp) (spec-obpp sp))))
+                   ((d1 !u8-vec) (unpack-row dst sp ptab cur 0 (fx* (fx- gy cy0) out-rb) (pngspec-w sp) (spec-obpp sp))))
               (if (fx= (u8-vec-len d1) 0) (err-r "png: palette index out of range")
                 (stream-a7-pass6-strip sp ptab in-chunks (fx+ (fx+ pos 1) rb) cur (fx+ py 1) ph cy0 cy1 rb bpp out-rb d1))))))))
 
@@ -853,7 +458,7 @@
                (rb6 (if (fx> ph6 0) (pg/raw-row-bytes w (pngspec-color-type sp) (pngspec-bit-depth sp)) 0)))
           (build-a7-chunks sp ptab in-chunks (cdr pr) (car pr) (u8-vec-make 0 0) 0 ph6 rb6 0 h crows bpp out-rb nil)))))
 
-  ;; Wraps flat string raw into 32 KiB u8-vec chunks (used only when <= 64 MiB raw expands past max-flat-bytes).
+  ;; Wraps flat string raw (<= 64 MiB) into 32 KiB u8-vec chunks for sub-byte and tRNS rows and for strip output.
   (def- str-to-chunks ((raw str) (pos i64) (n i64) (acc (list u8-vec))) -> (vec u8-vec)
     (if (fx>= pos n)
       (let ((lst (reverse acc)))
@@ -862,9 +467,7 @@
              ((pg !u8-vec) (u8-vec-copy-str (u8-vec-make k 0) 0 (sub raw pos (fx+ pos k)))))
         (str-to-chunks raw (fx+ pos k) n (cons (ops/freeze-u8-local pg) acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Parameterized and public reconstruction entry points
-  ;; ---------------------------------------------------------------------------
 
   ;; Wraps a flat decoded pixel buffer result into the (flat, strips, strip-rows) storage tuple.
   (def- wrap-flat ((r (res/Result u8-vec str))) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)
@@ -879,28 +482,16 @@
         ((not (fx= (len raw) (ok-get vr)))
          (err-r "png: raw scanline length mismatch"))
         (t
-         (let* ((w (pngspec-w sp))
-                (h (pngspec-h sp))
-                (ct (pngspec-color-type sp))
+         (let* ((ct (pngspec-color-type sp))
                 (bd (pngspec-bit-depth sp))
                 (im (pngspec-interlace sp))
-                (bpp (pg/filter-bpp ct bd))
                 (obpp (spec-obpp sp))
-                (out-rb (fx* w obpp))
-                (tot (fx* h out-rb)))
+                (tot (fx* (pngspec-h sp) (fx* (pngspec-w sp) obpp))))
            (cond
-             ((fx> tot max-flat)
+             ((and (flat-spec? sp) (fx<= tot max-flat)) (png-decode-pixels-u8 sp (ps/str-to-u8-raw raw) (len raw)))
+             ((or (fx= im 0) (fx> tot max-flat))
               (png-decode-pixels-with sp (str-to-chunks raw 0 (len raw) nil) max-flat chunk-target))
-             ((and (fx= im 0) (or (direct-spec? sp) (and (fx= ct 3) (fx= bd 8)) (subbyte-fast-ok? sp)))
-              (png-decode-pixels-u8 sp (str-to-u8-raw raw) (len raw)))
-             (t
-              (wrap-flat
-                (if (fx= im 0)
-                  (let ((sr (decode-chunk-strip sp (build-ptab sp) (str-to-chunks raw 0 (len raw) nil) 0
-                                                (u8-vec-make 0 0) 0 h (pg/raw-row-bytes w ct bd) bpp out-rb
-                                                (u8-vec-make tot 0) 0)))
-                    (if (res/err-p sr) (re-err sr) (res/Ok (vec-ref (ok-get sr) 2))))
-                  (decode-a7-str-passes sp (build-ptab sp) raw 0 (u8-vec-make tot 0) 0 bpp obpp))))))))))
+             (t (wrap-flat (decode-a7-str-passes sp (build-ptab sp) raw 0 (u8-vec-make tot 0) 0 (pg/filter-bpp ct bd) obpp)))))))))
 
   ;; Reconstructs pixel storage from validated 32 KiB inflated pages with explicit strip-routing thresholds.
   (def png-decode-pixels-with ((sp PngSpec) (chunks (vec u8-vec)) (max-flat i64)
@@ -914,19 +505,19 @@
             ((not (valid-page-layout? chunks s)) (err-r "png: invalid inflated page layout"))
             (t
              (let* ((w (pngspec-w sp)) (h (pngspec-h sp)) (ct (pngspec-color-type sp)) (bd (pngspec-bit-depth sp))
-                    (bpp (pg/filter-bpp ct bd)) (out-rb (fx* w (spec-obpp sp))) (tot (fx* h out-rb))
-                    (ptab (build-ptab sp)))
-               (if (fx<= tot max-flat)
-                 (let (((dst !u8-vec) (u8-vec-make tot 0)))
-                   (if (fx= (pngspec-interlace sp) 0)
-                     (let ((sr (decode-chunk-strip sp ptab chunks 0 (u8-vec-make 0 0) 0 h
-                                                   (pg/raw-row-bytes w ct bd) bpp out-rb dst 0)))
-                       (if (res/err-p sr) (re-err sr) (res/Ok (vec (vec-ref (ok-get sr) 2) (vec) 0))))
-                     (wrap-flat (decode-a7-passes sp ptab chunks 0 dst 0 (spec-obpp sp) bpp))))
-                 (let ((crows (let ((c (fx/ chunk-target out-rb))) (if (fx< c 1) 1 c))))
-                   (if (fx= (pngspec-interlace sp) 0)
-                     (decode-chunked-noninterlaced sp ptab chunks 0 (u8-vec-make 0 0) 0 crows (pg/raw-row-bytes w ct bd) bpp out-rb nil)
-                     (decode-a7-chunked sp ptab chunks 0 crows out-rb bpp)))))))))))
+                    (bpp (pg/filter-bpp ct bd)) (obpp (spec-obpp sp)) (out-rb (fx* w obpp)) (tot (fx* h out-rb))
+                    (ptab (build-ptab sp))
+                    (flat (fx<= tot max-flat))    ; a flat image is one strip of h rows
+                    (crows (cond (flat h) ((fx< chunk-target out-rb) 1) (t (fx/ chunk-target out-rb)))))
+               (cond
+                 ((fx= (pngspec-interlace sp) 0)
+                  (let ((r (decode-chunked-noninterlaced sp ptab chunks 0 (u8-vec-make 0 0) 0 crows
+                                                         (pg/raw-row-bytes w ct bd) bpp out-rb nil)))
+                    (if (or (not flat) (res/err-p r))
+                      r
+                      (res/Ok (vec (vec-ref (vec-ref (ok-get r) 1) 0) (vec) 0)))))
+                 (flat (wrap-flat (decode-a7-passes sp ptab chunks 0 (u8-vec-make tot 0) 0 obpp bpp)))
+                 (t (decode-a7-chunked sp ptab chunks 0 crows out-rb bpp))))))))))
 
   ;; Reconstructs decoded pixel storage from a validated contiguous inflated scanline u8-vec (zero str copy on direct
   ;; 8/16-bit, pal8, and sub-byte gray/pal; other >64 MiB buffers fail closed before string conversion).
@@ -937,17 +528,13 @@
         ((or (not (fx= raw-len (ok-get vr))) (fx> raw-len (u8-vec-len raw)))
          (err-r "png: raw scanline length mismatch"))
         (t
-         (let* ((w (pngspec-w sp)) (h (pngspec-h sp)) (ct (pngspec-color-type sp)) (bd (pngspec-bit-depth sp))
-                (im (pngspec-interlace sp)) (out-rb (fx* w (spec-obpp sp))) (tot (fx* h out-rb))
+         (let* ((tot (fx* (pngspec-h sp) (fx* (pngspec-w sp) (spec-obpp sp))))
                 (flat-ok (fx<= tot (ops/max-u8-vec-bytes))))
            (cond
-             ((and (fx= im 0) (direct-spec? sp) flat-ok)
-              (wrap-flat (png-decode-direct-u8 raw raw-len w h (pg/filter-bpp ct bd))))
-             ((and (fx= im 0) (fx= ct 3) (fx= bd 8) flat-ok)
-              (wrap-flat (decode-pal8-u8-fast raw raw-len (pngspec-plte sp) (pngspec-trns-alpha sp)
-                                              (pngspec-has-trns sp) (pngspec-plte-n sp) w h)))
-             ((and (subbyte-fast-ok? sp) flat-ok)
-              (wrap-flat (decode-subbyte-u8-fast sp raw tot)))
+             ((and (flat-spec? sp) flat-ok)
+              (wrap-flat (ps/decode-flat-u8 (pngspec-w sp) (pngspec-h sp) (pngspec-color-type sp) (pngspec-bit-depth sp)
+                                            (pngspec-plte sp) (pngspec-plte-n sp) (pngspec-has-trns sp)
+                                            (pngspec-trns-alpha sp) raw raw-len tot)))
              ((fx> raw-len 67108864) (err-r "png: decoded scanline buffer exceeds 64 MiB"))
              (t (png-decode-pixels-str-with sp (bytes-from-tvec raw 0 raw-len)
                                             (ops/max-u8-vec-bytes) (ops/chunk-target-bytes)))))))))
@@ -960,81 +547,17 @@
   (def png-decode-pixels ((sp PngSpec) (chunks (vec u8-vec))) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)
     (png-decode-pixels-with sp chunks (ops/max-u8-vec-bytes) (ops/chunk-target-bytes)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Reduced-ceiling strip-routing self-check (design Section 7.2, portable to wasm32)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Concatenates strip u8-vecs into one flat string for byte comparison in self-check.
-  (def- strips-to-str ((strips (vec u8-vec)) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((s (vec-ref strips i)))
-        (strips-to-str strips (fx+ i 1) n (strbuf-push-str! sb (bytes-from-tvec s 0 (u8-vec-len s)))))))
-
-  ;; Builds deterministic filtered scanline payload of length n seeded by seed for self-check.
-  (def- mk-test-raw ((n i64) (seed i64) (i i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (mk-test-raw n seed (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* (fx+ i seed) 37) 11) 255)))))
-
-  ;; Prepends filter type bytes cycling 0..4 onto rows of length rb for h rows.
-  (def- mk-rows ((h i64) (rb i64) (y i64) (sb !strbuf)) -> str
-    (if (fx>= y h)
-      (strbuf-to-str sb)
-      (let* ((ft (fxmod y 5))
-             (row (mk-test-raw rb (fx* y 19) 0 (strbuf-new rb))))
-        (mk-rows h rb (fx+ y 1) (strbuf-push-str! (strbuf-push-byte! sb ft) row)))))
-
-  ;; Builds deterministic Adam7 filtered scanlines for an RGB8 image of size w x h.
-  (def- mk-a7-raw ((w i64) (h i64) (p i64) (sb !strbuf)) -> str
-    (if (fx>= p 7)
-      (strbuf-to-str sb)
-      (let ((pw (pg/a7-pass-w w p)) (ph (pg/a7-pass-h h p)))
-        (if (or (fx= pw 0) (fx= ph 0))
-          (mk-a7-raw w h (fx+ p 1) sb)
-          (mk-a7-raw w h (fx+ p 1) (strbuf-push-str! sb (mk-rows ph (fx* pw 3) 0 (strbuf-new (fx* ph (fx+ 1 (fx* pw 3)))))))))))
-
-  ;; Compares flat storage tuple vs chunked storage tuple for identical reconstructed bytes.
-  (def- storage-same? ((flat (tuple u8-vec (vec u8-vec) i64)) (ch (tuple u8-vec (vec u8-vec) i64))) -> bool
-    (let* ((fb (vec-ref flat 0))
-           (fs (bytes-from-tvec fb 0 (u8-vec-len fb)))
-           (cs (strips-to-str (vec-ref ch 1) 0 (vec-len (vec-ref ch 1)) (strbuf-new (u8-vec-len fb)))))
-      (and (fx= (vec-ref flat 2) 0) (fx> (vec-ref ch 2) 0) (equal fs cs))))
-
-  ;; Builds a 16-entry RGBA palette + alpha vector for strip-routing self-check.
-  (def- mk-test-plte ((i i64) (p !u8-vec) (a !u8-vec)) -> (pair u8-vec u8-vec)
-    (if (fx>= i 16)
-      (cons (ops/freeze-u8-local p) (ops/freeze-u8-local a))
-      (let* ((o (fx* i 3))
-             ((p1 !u8-vec) (u8-vec-set p o (fx* i 16)))
-             ((p2 !u8-vec) (u8-vec-set p1 (fx+ o 1) (fxand (fx* i 23) 255)))
-             ((p3 !u8-vec) (u8-vec-set p2 (fx+ o 2) (fx- 255 (fx* i 15))))
-             ((a1 !u8-vec) (u8-vec-set a i (if (fx= i 0) 0 255))))
-        (mk-test-plte (fx+ i 1) p3 a1))))
-
-  ;; Builds deterministic 8-bit palette scanlines (filter 0, indices in 0..15) for strip-routing self-check.
-  (def- mk-pal-rows ((w i64) (h i64) (y i64) (sb !strbuf)) -> str
-    (if (fx>= y h)
-      (strbuf-to-str sb)
-      (mk-pal-rows w h (fx+ y 1) (mk-pal-row w y 0 (strbuf-push-byte! sb 0)))))
-
-  ;; Appends w deterministic palette indices in 0..15 to sb.
-  (def- mk-pal-row ((w i64) (y i64) (x i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= x w)
-      sb
-      (mk-pal-row w y (fx+ x 1) (strbuf-push-byte! sb (fxand (fx+ x (fx* y 3)) 15)))))
-
   ;; Reduced-ceiling self-check verifying flat vs strip-chunked routing parity for RGB8, Adam7, and palette+tRNS.
   (def png-filter-check-selftest () -> (res/Result i64 str)
     (let* ((w 17) (h 13)
            (empty (u8-vec-make 0 0))
-           (pa (mk-test-plte 0 (u8-vec-make 48 0) (u8-vec-make 16 255)))
+           (pa (ps/mk-test-plte 0 (u8-vec-make 48 0) (u8-vec-make 16 255)))
            (sp0 (make-pngspec w h 8 2 0 3 8 'rgb empty 0 nil empty 0 0 0))
            (sp1 (make-pngspec w h 8 2 1 3 8 'rgb empty 0 nil empty 0 0 0))
            (sp2 (make-pngspec w h 8 3 0 4 8 'rgba (car pa) 16 t (cdr pa) 0 0 0))
-           (raw0 (mk-rows h (fx* w 3) 0 (strbuf-new (pg/png-expected-bytes w h 2 8 0))))
-           (raw1 (mk-a7-raw w h 0 (strbuf-new (pg/png-expected-bytes w h 2 8 1))))
-           (raw2 (mk-pal-rows w h 0 (strbuf-new (pg/png-expected-bytes w h 3 8 0))))
+           (raw0 (ps/mk-rows h (fx* w 3) 0 (strbuf-new (pg/png-expected-bytes w h 2 8 0))))
+           (raw1 (ps/mk-a7-raw w h 0 (strbuf-new (pg/png-expected-bytes w h 2 8 1))))
+           (raw2 (ps/mk-pal-rows w h 0 (strbuf-new (pg/png-expected-bytes w h 3 8 0))))
            (tot (fx* (fx* w h) 3))
            (tot2 (fx* (fx* w h) 4))
            (f0 (png-decode-pixels-str-with sp0 raw0 tot 120))
@@ -1044,10 +567,10 @@
            (f2 (png-decode-pixels-str-with sp2 raw2 tot2 160))
            (c2 (png-decode-pixels-str-with sp2 raw2 (fx- tot2 1) 160)))
       (cond
-        ((not (match f0 ((res/Ok a) (match c0 ((res/Ok b) (storage-same? a b)) ((res/Err _) nil))) ((res/Err _) nil)))
+        ((not (match f0 ((res/Ok a) (match c0 ((res/Ok b) (ps/storage-same? a b)) ((res/Err _) nil))) ((res/Err _) nil)))
          (err-r "selftest: non-interlaced flat vs strip-chunked mismatch"))
-        ((not (match f1 ((res/Ok a) (match c1 ((res/Ok b) (storage-same? a b)) ((res/Err _) nil))) ((res/Err _) nil)))
+        ((not (match f1 ((res/Ok a) (match c1 ((res/Ok b) (ps/storage-same? a b)) ((res/Err _) nil))) ((res/Err _) nil)))
          (err-r "selftest: Adam7 flat vs strip-chunked mismatch"))
-        ((not (match f2 ((res/Ok a) (match c2 ((res/Ok b) (storage-same? a b)) ((res/Err _) nil))) ((res/Err _) nil)))
+        ((not (match f2 ((res/Ok a) (match c2 ((res/Ok b) (ps/storage-same? a b)) ((res/Err _) nil))) ((res/Err _) nil)))
          (err-r "selftest: palette+tRNS flat vs strip-chunked mismatch"))
         (t (res/Ok 3))))))

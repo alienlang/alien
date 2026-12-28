@@ -1,0 +1,167 @@
+;;; lib/media_mods/media_meta_webp.aln -- WebP RIFF chunk checks and metadata injection.
+;;; Pure internal shard of media_meta; compiles with --caps none --strict-types.
+
+(module media_meta_webp
+  (export err-r with-webp-chunk webp-inject-meta)
+
+  (import result :as res)
+  (import media_meta_build :only (opt-len nuls list-str-len join-checked))
+
+  ;; Non-acyclic, ret-sroa-opaque Result Err builder (prevents -Os inlining and caller ret-sroa cloning); exported
+  ;; because with-webp-chunk expands to it in media_meta.
+  (def (err-r a) ((msg str)) -> (res/Result a str)
+    (let ((r (res/Err msg)))
+      (if (fx< (len msg) 0) (err-r msg) r)))
+
+  ;; Non-acyclic Err propagator for already-checked Err Results (zero err-err .rodata string; ret-sroa-opaque).
+  (def- (re-err a b) ((r (res/Result a str))) -> (res/Result b str)
+    (match r ((res/Err e) (err-r e)) ((res/Ok _) (re-err r))))
+
+  ;; Non-acyclic Ok unwrapper for already-checked Results (zero ok-val .rodata string; prevents -Os inlining).
+  (def- (ok-get a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err _) (ok-get r))))
+
+  ;; True iff lo <= x <= hi.
+  (def- in-range? ((x i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= x lo) (fx<= x hi)))
+
+  ;; Reads unsigned 16-bit little-endian integer from s at offset p.
+  (def- u16le-at ((s str) (p i64)) -> i64
+    (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+
+  ;; Reads unsigned 24-bit little-endian integer from s at offset p.
+  (def- u24le-at ((s str) (p i64)) -> i64
+    (fxor (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))
+          (fxshl (byte s (fx+ p 2)) 16)))
+
+  ;; Reads unsigned 32-bit big-endian integer from s at offset p.
+  (def- u32be-at ((s str) (p i64)) -> i64
+    (bytes-u32be-at s p))
+
+  ;; Reads unsigned 32-bit little-endian integer from s at offset p.
+  (def- u32le-at ((s str) (p i64)) -> i64
+    (bytes-u32-at s p))
+
+  ;; Encodes unsigned 32-bit integer as 4 little-endian bytes.
+  (def- enc-u32le ((v i64)) -> str
+    (bytes-u32 (fxand v 4294967295)))
+
+  ;; Encodes unsigned 24-bit integer as 3 little-endian bytes.
+  (def- enc-u24le ((v i64)) -> str
+    (sub (enc-u32le v) 0 3))
+
+  ;; Binds the tag, length and end offset of WebP RIFF chunk number cnt at pos around body after checking the 65,536-chunk
+  ;; cap, its bounds and that VP8X is a 10-byte first chunk; otherwise gives an Err Result.
+  (defmacro with-webp-chunk (data pos rend cnt tag clen nxt body)
+    `(cond
+       ((fx>= ,cnt 65536) (err-r "meta: WebP chunk count exceeds 65536"))
+       ((fx> (fx+ ,pos 8) ,rend) (err-r "meta: truncated WebP chunk header"))
+       (t
+        (let* ((,tag (bytes-u32be-at ,data ,pos))
+               (,clen (bytes-u32-at ,data (fx+ ,pos 4)))
+               (,nxt (fx+ (fx+ ,pos 8) (fx+ ,clen (fxand ,clen 1)))))
+          (cond
+            ((fx> ,nxt ,rend) (err-r "meta: truncated WebP chunk payload"))
+            ((and (fx= ,tag 1448097880) (not (and (fx= ,pos 12) (fx= ,clen 10))))
+             (err-r "meta: invalid or misplaced WebP VP8X chunk"))
+            (t ,body))))))
+
+  ;; Classified WebP chunks collected during RIFF remuxing (newest first). hdr packs the canvas header
+  ;; (w-1) | (h-1) << 24 | flags << 48 | kind << 56, kind 1 = simple VP8/VP8L or 2 = VP8X; 0 before either is seen.
+  (struct WebpInjSt
+    (hdr i64)
+    (img-chunks (list str))
+    (unk-chunks (list str)))
+
+  ;; True iff tag is a WebP frame-data chunk (VP8 , VP8L, or ANMF).
+  (def- webp-frame-tag? ((tag i64)) -> bool
+    (or (fx= tag 1448097824) (fx= tag 1448097868) (fx= tag 1095650630)))
+
+  ;; True iff tag is a WebP image/animation chunk (frame data, ALPH, or ANIM).
+  (def- webp-img-tag? ((tag i64)) -> bool
+    (or (webp-frame-tag? tag) (fx= tag 1095520328) (fx= tag 1095649613)))
+
+  ;; True iff any preserved WebP image/animation chunk carries frame data.
+  (def- webp-has-image? ((cs (list str))) -> bool
+    (and (not (null cs)) (or (webp-frame-tag? (u32be-at (car cs) 0)) (webp-has-image? (cdr cs)))))
+
+  ;; Packs a WebpInjSt canvas header.
+  (def- webp-pack-hdr ((kind i64) (flags i64) (wm1 i64) (hm1 i64)) -> i64
+    (fxor wm1 (fxor (fxshl hm1 24) (fxor (fxshl flags 48) (fxshl kind 56)))))
+
+  ;; Validates a VP8L signature and version, and derives hdr from the first simple VP8/VP8L chunk when hdr is still 0.
+  (def- webp-simple-hdr ((data str) (tag i64) (poff i64) (clen i64) (hdr i64)) -> (res/Result i64 str)
+    (cond
+      ((fx= tag 1448097868)
+       (if (or (fx< clen 5) (not (fx= (byte data poff) 47)))
+         (err-r "meta: invalid simple VP8L header")
+         (let ((bits (u32le-at data (fx+ poff 1))))
+           (cond
+             ((not (fx= (fxshr bits 29) 0)) (err-r "meta: unsupported VP8L version"))
+             ((not (fx= hdr 0)) (res/Ok hdr))
+             (t (res/Ok (webp-pack-hdr 1 (fxand (fxshr bits 24) 16) (fxand bits 16383) (fxand (fxshr bits 14) 16383))))))))
+      ((or (not (fx= hdr 0)) (not (fx= tag 1448097824))) (res/Ok hdr))
+      ((or (fx< clen 10) (not (fx= (fxand (byte data poff) 1) 0)) (not (fx= (u24le-at data (fx+ poff 3)) 2752925)))
+       (err-r "meta: invalid simple VP8 keyframe header"))
+      (t
+       (let ((w (fxand (u16le-at data (fx+ poff 6)) 16383))
+             (h (fxand (u16le-at data (fx+ poff 8)) 16383)))
+         (if (or (fx< w 1) (fx< h 1))
+           (err-r "meta: invalid VP8 dimensions")
+           (res/Ok (webp-pack-hdr 1 0 (fx- w 1) (fx- h 1))))))))
+
+  ;; Walks WebP RIFF chunks for injection, preserving image/animation and unknown chunks verbatim.
+  (def- webp-inj-walk ((data str) (pos i64) (rend i64) (cnt i64) (hdr i64)
+                       (imgs (list str)) (unks (list str))) -> (res/Result WebpInjSt str)
+    (if (fx>= pos rend)
+      (res/Ok (make-webpinjst hdr imgs unks))
+      (with-webp-chunk data pos rend cnt tag clen nxt
+        (let ((poff (fx+ pos 8))
+              (ncnt (fx+ cnt 1)))
+          (cond
+            ((fx= tag 1448097880)
+             (webp-inj-walk data nxt rend ncnt
+                            (webp-pack-hdr 2 (byte data poff) (u24le-at data (fx+ poff 4)) (u24le-at data (fx+ poff 7)))
+                            imgs unks))
+            ((or (fx= tag 1229144912) (fx= tag 1163413830) (fx= tag 1481461792))
+             (webp-inj-walk data nxt rend ncnt hdr imgs unks))
+            ((webp-img-tag? tag)
+             (let ((hr (webp-simple-hdr data tag poff clen hdr)))
+               (if (res/err-p hr) (re-err hr)
+                 (webp-inj-walk data nxt rend ncnt (ok-get hr) (cons (sub data pos nxt) imgs) unks))))
+            (t (webp-inj-walk data nxt rend ncnt hdr imgs (cons (sub data pos nxt) unks))))))))
+
+  ;; Builds a padded WebP RIFF chunk (4-byte FourCC + u32le length + payload + optional 0x00 pad).
+  (def- webp-make-chunk ((fcc str) (payload str)) -> str
+    (let ((n (len payload)))
+      (cat fcc (cat (enc-u32le n) (if (fx= (fxand n 1) 1) (cat payload (nuls 1)) payload)))))
+
+  ;; Injects metadata into a WebP RIFF byte stream, promoting simple VP8/VP8L to VP8X when needed.
+  (def webp-inject-meta ((data str) (icc (? str)) (exif (? str)) (xmp (? str))
+                         (max-working i64) (max-out i64)) -> (res/Result str str)
+    (let ((rend (fx+ 8 (u32le-at data 4))))
+      (cond
+        ((not (in-range? rend 12 (len data))) (err-r "meta: invalid WebP RIFF size"))
+        ((fx> (fx+ (opt-len icc) (fx+ (opt-len exif) (opt-len xmp))) max-working)
+         (err-r "meta: working memory budget exceeded"))
+        (t
+         (let ((wr (webp-inj-walk data 12 rend 0 0 nil nil)))
+           (if (res/err-p wr) (re-err wr)
+             (let* ((st (ok-get wr))
+                    (hdr (webpinjst-hdr st))
+                    (imgs (reverse (webpinjst-img-chunks st)))
+                    (new-f (fxor (if (null icc) 0 32) (fxor (if (null exif) 0 8) (if (null xmp) 0 4))))
+                    (need-vp8x (or (fx> new-f 0) (fx= (fxshr hdr 56) 2))))
+               (cond
+                 ((and need-vp8x (fx= hdr 0)) (err-r "meta: cannot promote WebP without VP8/VP8L header"))
+                 ((not (webp-has-image? imgs)) (err-r "meta: WebP missing image chunk"))
+                 (t
+                  (let* ((tail1 (if (null xmp) nil (list (webp-make-chunk "XMP " xmp))))
+                         (tail2 (if (null exif) tail1 (cons (webp-make-chunk "EXIF" exif) tail1)))
+                         (mid (append imgs (append (reverse (webpinjst-unk-chunks st)) tail2)))
+                         (with-icc (if (null icc) mid (cons (webp-make-chunk "ICCP" icc) mid)))
+                         (vp8x (cat (enc-u32le (fxor new-f (fxand (fxshr hdr 48) 18)))
+                                    (cat (enc-u24le hdr) (enc-u24le (fxshr hdr 24)))))
+                         (body (if need-vp8x (cons (webp-make-chunk "VP8X" vp8x) with-icc) with-icc))
+                         (riff-hdr (cat "RIFF" (cat (enc-u32le (fx+ 4 (list-str-len body 0))) "WEBP"))))
+                    (join-checked (cons riff-hdr body) max-out))))))))))))

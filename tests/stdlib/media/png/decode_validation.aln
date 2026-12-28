@@ -5,7 +5,8 @@
   (import png.decode_val_mods.roundtrip_meta :as roundtrip_meta)
   (import png.decode_val_mods.security_review :as security_review)
   (import png.decode_val_mods.w2 :as w2)
-  (export test-encode-roundtrips test-subbyte-trns-meta test-adam7 test-security-rejections test-review-regressions test-w2-validation test-w2-kernels)
+  (export test-encode-roundtrips test-subbyte-trns-meta test-adam7 test-security-rejections test-review-regressions test-w2-validation test-w2-kernels
+          test-pngspec-match test-flat-args test-unpack-negative-start)
 
   ;; Re-export test-encode-roundtrips from png.decode_val_mods.roundtrip_meta.
   (def test-encode-roundtrips () -> bool (roundtrip_meta/test-encode-roundtrips))
@@ -20,4 +21,10 @@
   ;; Re-export test-w2-validation from png.decode_val_mods.w2.
   (def test-w2-validation () -> bool (w2/test-w2-validation))
   ;; Re-export test-w2-kernels from png.decode_val_mods.w2.
-  (def test-w2-kernels () -> bool (w2/test-w2-kernels)))
+  (def test-w2-kernels () -> bool (w2/test-w2-kernels))
+  ;; Re-export test-pngspec-match from png.decode_val_mods.w2.
+  (def test-pngspec-match () -> bool (w2/test-pngspec-match))
+  ;; Re-export test-flat-args from png.decode_val_mods.w2.
+  (def test-flat-args () -> bool (w2/test-flat-args))
+  ;; Re-export test-unpack-negative-start from png.decode_val_mods.w2.
+  (def test-unpack-negative-start () -> bool (w2/test-unpack-negative-start)))

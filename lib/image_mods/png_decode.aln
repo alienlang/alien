@@ -13,6 +13,7 @@
   (import png_geom :as pg)
   (import png_zlib :as pz)
   (import png_filter :as pf)
+  (import png_scan :as ps)
 
   ;; Non-acyclic, ret-sroa-opaque Result Err builder (prevents -Os inlining and caller ret-sroa cloning).
   (def- (err-r a) ((msg str)) -> (res/Result a str)
@@ -286,8 +287,8 @@
                       (let ((ir (pz/zlib-inflate-png-work data 41 idat-end expected work)))
                         (if (res/err-p ir) (re-png-err ir)
                           (let ((pr (match (ok-get ir)
-                                      ((pz/PngInfU8 raw raw-len) (pf/png-decode-direct-u8 raw raw-len w h och))
-                                      ((pz/PngInfStr raw) (pf/png-decode-direct-str raw w h och))
+                                      ((pz/PngInfU8 raw raw-len) (ps/png-decode-direct-u8 raw raw-len w h och))
+                                      ((pz/PngInfStr raw) (ps/png-decode-direct-str raw w h och))
                                       ((pz/PngInfChunks _ _) (err-r "")))))
                             (if (res/err-p pr) (re-err pr)
                               (wrap-decoded (img/image-make-cs w h och 8 (ch-colorspace och) (ok-get pr)) -1 -1 nil ct 8)))))))))))))))
@@ -311,7 +312,7 @@
                  (direct-stream-ok
                   (pz/zlib-inflate-stream-work data idats itot w h obpp (u8-vec-make 0 0) 0 0 work))
                  (pal8-stream-ok
-                  (pz/zlib-inflate-stream-work data idats itot w h 1 (pf/build-pal8-tab (pngst-plte st) (pngst-trns st) has-t pn)
+                  (pz/zlib-inflate-stream-work data idats itot w h 1 (ps/build-pal8-tab (pngst-plte st) (pngst-trns st) has-t pn)
                                                och (if has-t pn 256) work))
                  (t (res/Err work)))))
       (match sr

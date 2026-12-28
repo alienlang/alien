@@ -38,7 +38,7 @@ ALN_LIB_DEPS := $(ALIEN_LIB)/compressors_mods/deflate_dp.aln $(ALIEN_LIB)/compre
                 $(ALIEN_LIB)/media_geom.aln $(ALIEN_LIB)/ml/bin_codec.aln \
                 $(ALIEN_LIB)/ml/math_pure.aln $(ALIEN_LIB)/ml/num.aln \
                 $(ALIEN_LIB)/image_mods/png.aln $(ALIEN_LIB)/image_mods/png_decode.aln \
-                $(ALIEN_LIB)/image_mods/png_enc.aln $(ALIEN_LIB)/image_mods/png_filter.aln \
+                $(ALIEN_LIB)/image_mods/png_enc.aln $(ALIEN_LIB)/image_mods/png_filter.aln $(ALIEN_LIB)/image_mods/png_scan.aln \
                 $(ALIEN_LIB)/image_mods/png_geom.aln $(ALIEN_LIB)/image_mods/png_unfilter.aln \
                 $(ALIEN_LIB)/image_mods/png_zlib.aln $(ALIEN_LIB)/result.aln $(ALIEN_LIB)/str.aln
 
