@@ -6,93 +6,31 @@
 
 (import msl_instrument :as inst)
 (import sh :as sh)
+(import devtools.ml_mobile_metal :as shader)
 (import str :as s)
+(import ml_mobile.metal_kernels_gpu :as gpu)
+(import ml_mobile.metal_ir :as ir)
+(import result :as r)
+(import result_io :as rio)
+(import ml_mobile.metal_msl_emit :as msl)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "emu" (list "tests/ml_mobile/msl_emu_bridge.cpp"))
+        (cons "metal-vectors" (list "tests/ml_mobile/msl/rt_msl_vectors.als"))
+        (cons "probe-inputs" (list "tests/ml_mobile/common/mlm_metal_probe_inputs.aln"))
         (cons "ftz-leaf" (list "tests/ml_mobile/msl/msl_ftz.als"))
         (cons "barrier-leaf" (list "tests/ml_mobile/msl/msl_barrier.als"))
         (cons "lane-leaf" (list "tests/ml_mobile/msl/msl_lane.als"))
         (cons "dump-aln" (list "tests/ml_mobile/msl/rt_msl_dump.aln"))
         (cons "emu-aln" (list "tests/ml_mobile/msl/rt_msl_cpu_emu.aln"))
         (cons "ftz-aln" (list "tests/ml_mobile/msl/rt_msl_ftz_emu.aln"))
-        (cons "mxcsr-aln" (list "tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln"))
-        (cons "open-native" (list "ext/ml_mobile/open/ampk_open_layout_s.als"))
-        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_s.als"))))
+        (cons "mxcsr-aln" (list "tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
-
-;; Freestanding C11 runtime sources needed to link the MSL dump binary.
-(def- audit-c-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
-        "ext/ml_mobile/ampk_fenv.c" "ext/ml_mobile/ampk_ops_text.c"
-        "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
-        "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_tier_wasm.c"
-        "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "ext/ml_mobile/ampk_cpu.c"))
-
-;; Compile a list of C11 sources into object files; returns (ok . objs).
-(def- compile-c-list ((cc str) (srcs (list str)) (dir str) (pfx str) (idx i64) (acc (list str))) -> (pair bool (list
-    str)) (!io !exec)
-  (if (null srcs)
-    (cons t (reverse acc))
-    (let* ((src (car srcs))
-           (obj (cat dir (cat "/" (cat pfx (cat "_" (cat (str idx) ".o"))))))
-           (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
-           (argv (cons cc (append (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                        "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c")
-                                  (append fenv (list src "-o" obj)))))
-           (r (sh/exec-cmd argv "")))
-      (if (fx= (at r 0) 0)
-        (compile-c-list cc (cdr srcs) dir pfx (fx+ idx 1) (cons obj acc))
-        (progn (print-err (cat "[FAIL] metal emu compile " (cat src (cat ": " (at r 2))))) (cons nil nil))))))
-
-;; True when byte c starts a C/MSL identifier or number token.
-(def- tok-start-b? ((c i64)) -> bool
-  (or (and (fx>= c 97) (fx<= c 122))
-    (and (fx>= c 65) (fx<= c 90))
-    (fx= c 95)
-    (and (fx>= c 48) (fx<= c 57))))
-
-;; True when byte c continues a C/MSL identifier or number token.
-(def- tok-cont-b? ((c i64)) -> bool
-  (or (tok-start-b? c) (fx= c 46)))
-
-;; Scan past end of line comment starting at i.
-(def- skip-line-cmt ((t0 str) (i i64) (n i64)) -> i64
-  (if (or (fx>= i n) (fx= (byte t0 i) 10)) i (skip-line-cmt t0 (fx+ i 1) n)))
-
-;; Scan past closing */ of block comment starting at i.
-(def- skip-blk-cmt ((t0 str) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= (fx+ i 1) n) n)
-    ((and (fx= (byte t0 i) 42) (fx= (byte t0 (fx+ i 1)) 47)) (fx+ i 2))
-    (t (skip-blk-cmt t0 (fx+ i 1) n))))
-
-;; Scan end of identifier/number token starting at i.
-(def- scan-ident ((t0 str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (tok-cont-b? (byte t0 i))) (scan-ident t0 (fx+ i 1) n) i))
-
-;; Lex C/MSL source ignoring comments and whitespace for exact freshness parity.
-(def- lex-msl-loop ((t0 str) (i i64) (n i64) (acc (list str))) -> (list str)
-  (if (fx>= i n)
-    (reverse acc)
-    (let ((c (byte t0 i))
-          (c2 (if (fx< (fx+ i 1) n) (byte t0 (fx+ i 1)) 0)))
-      (cond
-        ((or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10))
-         (lex-msl-loop t0 (fx+ i 1) n acc))
-        ((and (fx= c 47) (fx= c2 47))
-         (lex-msl-loop t0 (skip-line-cmt t0 (fx+ i 2) n) n acc))
-        ((and (fx= c 47) (fx= c2 42))
-         (lex-msl-loop t0 (skip-blk-cmt t0 (fx+ i 2) n) n acc))
-        ((tok-start-b? c)
-         (let ((j (scan-ident t0 (fx+ i 1) n)))
-           (lex-msl-loop t0 j n (cons (sub t0 i j) acc))))
-        (t (lex-msl-loop t0 (fx+ i 1) n (cons (sub t0 i (fx+ i 1)) acc)))))))
 
 ;; Verify every fma( occurrence in src lies strictly in [p-div, p-after).
 (def- check-fma-isolated ((src str) (pos i64) (p-div i64) (p-after i64)) -> bool
@@ -126,84 +64,265 @@
          (hi (if (< hi0 0) (+ hi0 4294967296) hi0)))
     (cat (hex32-s hi 0 nil) (hex32-s lo 0 nil))))
 
-;; Audit dumped verbatim MSL source against pinned length/hash macros, fma/sqrt isolation, and .metal tokens.
-(def- audit-dumped-msl ((kpath str) (orig-path str) (meta-line str)) -> i64 (!io !fs-ro)
-  (let* ((ws (s/split-ws (s/trim meta-line)))
-         (src (read-file kpath))
+;; Check the actual embedded bytes against the qualification pins and generated GPU IR output.
+(def- audit-dumped-msl ((kpath str)) -> i64 (!io !fs-ro)
+  (let* ((src (read-file kpath))
          (n (len src))
+         (hdr (read-file "ext/ml_mobile/include/ampk_metal.h"))
          (h-hex (hex64-s (bytes-xxh64 src 0 n 0)))
          (p-div (string-find src "ampk_f32_div(" 0))
          (p-sqrt (string-find src "ampk_f32_sqrt(" 0))
          (p-after (string-find src "SI V f16(" 0)))
     (cond
-      ((not (fx= (len ws) 3))
-       (print-err (cat "[FAIL] metal msl freshness: malformed dump metadata: " meta-line)) 1)
-      ((or (fx= n 0) (not (equal (str n) (car ws))) (not (equal (str n) (cadr ws))) (fx> n 20000))
-       (print-err (cat "[FAIL] metal msl freshness: len=" (cat (str n) (cat " meta=" meta-line)))) 1)
-      ((not (equal h-hex (car (cdr (cdr ws)))))
-       (print-err (cat "[FAIL] metal msl freshness: hash 0x" (cat h-hex (cat " != macro 0x" (car (cdr (cdr ws))))))) 1)
+      ((or (not (equal h-hex "fe531c1c59f8b074"))
+           (not (s/contains hdr (cat "#define AMPK_METAL_MSL_XXH64 0x" h-hex "ULL\n"))))
+       (print-err (cat "[FAIL] metal msl freshness: qualification hash changed to 0x" h-hex)) 1)
+      ((or (not (fx= n 19986))
+           (not (s/contains hdr (cat "#define AMPK_METAL_MSL_LEN " (str n) "u\n"))))
+       (print-err (cat "[FAIL] metal msl freshness: incorrect payload length " (str n))) 1)
       ((or (fx< p-div 0) (fx< p-sqrt 0) (fx< p-after 0) (not (and (fx< p-div p-sqrt) (fx< p-sqrt p-after))))
        (print-err "[FAIL] metal msl freshness: MSL helper anchor missing") 1)
       ((not (check-fma-isolated src 0 p-div p-after))
        (print-err "[FAIL] metal msl freshness: forbidden fma() outside ampk_f32_div/ampk_f32_sqrt") 1)
       ((not (check-no-bare-sqrt src 0))
        (print-err "[FAIL] metal msl freshness: forbidden bare sqrt() in MSL") 1)
-      ((not (equal (lex-msl-loop (read-file orig-path) 0 (len (read-file orig-path)) nil)
-                   (lex-msl-loop src 0 n nil)))
-       (print-err (cat "[FAIL] metal msl freshness: ampk_metal_msl.h is stale relative to " orig-path)) 1)
+      ((not (s/contains src "#pragma STDC FP_CONTRACT OFF"))
+       (print-err "[FAIL] metal msl freshness: missing FP_CONTRACT OFF") 1)
+      ((not (equal src (gpu/emit-msl)))
+       (print-err "[FAIL] metal msl freshness: embedded MSL differs from emitted GPU IR") 1)
       (t
        (print (cat "[PASS] metal msl freshness: len=" (cat (str n) (cat " B (<=20000), xxh64=0x" (cat h-hex
-           ", token-exact, fma/sqrt isolated")))))
+           ", GPU IR byte parity, fma/sqrt isolated")))))
        0))))
 
-;; Dump verbatim ampk_metal_msl_source() to k.metal and run Pure-Alien freshness/hash/fma/sqrt audits.
+;; Read the packed shader from the shipping Mach-O read-only section.
+(def- audit-apple-object ((objcopy str) (tgt str) (minos str) (dir str) (expected str))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let* ((prefix (cat dir "/" tgt))
+         (obj (cat prefix ".o"))
+         (section (cat prefix ".const"))
+         (payload (cat prefix ".metal"))
+         (r (shader/build-object tgt minos payload obj))
+         (c (if (fx= (at r 0) 0)
+              (sh/exec-cmd (list objcopy "--dump-section" (cat "__TEXT,__const=" section)
+                                 obj (cat prefix ".copy.o")) "")
+              r)))
+    (if (and (fx= (at c 0) 0)
+             (let* ((data (read-file section))
+                    (blob (read-file (cat payload ".blob")))
+                    (packed (shader/pack-msl expected)))
+               (and (equal (sub blob 0 4) (bytes-u32 (fx- (len blob) (len packed))))
+                    (s/ends-with blob packed)
+                    (fx>= (string-find data blob 0) 0))))
+      (progn (print (cat "[PASS] metal msl " tgt ": build-object read-only payload matches exactly")) 0)
+      (progn (print-err (cat "[FAIL] metal msl " tgt ": object payload audit " (at c 2))) 1))))
+
+;; Require the existing operators to survive compaction and separate punctuator fragments to stay distinct.
+(def- compact-punctuators-ok? () -> bool
+  (equal (msl/compact "x <<= 1 ; y >>= 2 ; p ->* m ; p -> * m ; x <= > y ; x << = 1 ; y >> = 2 ; <=> ; %: %: ; ...")
+         "x<<=1;y>>=2;p->*m;p-> *m;x<= >y;x<< =1;y>> =2;<=>;%: %:;...\n"))
+
+;; Keep assignment outside the conditional and bind else to the intended if through a loop.
+(def- emit-structure-ok? () -> bool
+  (equal (msl/emit-module
+           (ir/forms (function (type void) () test_emit ()
+                       (block (expression (assign (select a b c) d))
+                              (expression (select a b (assign c d)))
+                              (if a (while b (if c (expression d))) "else" (expression e)))))
+           nil)
+         "void test_emit(){(a?b:c)=d;a?b:c=d;if(a){while(b)if(c)d;}else e;}\n"))
+
+;; Verify that emitting each form fails and names it. Expressions run inside an expression statement and
+;; statements inside a function.
+(def- rejects-forms? ((forms (list ir/Form)) (reason str) (place i64)) -> bool (!io !try)
+  (or (null forms)
+      (let* ((form (car forms))
+             (stmt (if (fx= place 0) (ir/form (expression (insert-form form))) form))
+             (entry (if (fx< place 2) (ir/form (function (type void) () test_emit () (insert-form stmt))) form))
+             (want (if (equal reason "") (cat "invalid Metal operand count for " (str (ir/tag form))) reason)))
+        (match (rio/try-result (lambda () -> str (msl/emit-module (list entry) nil)))
+          ((r/Err msg)
+           (if (s/contains msg want) (rejects-forms? (cdr forms) reason place)
+             (progn (print-err (cat "[FAIL] metal msl: want " want ", got " msg)) nil)))
+          (_ (progn (print-err (cat "[FAIL] metal msl accepted: " want)) nil))))))
+
+;; Expression forms with one operand too few and one too many. A list with no upper limit has only the first case.
+(def- bad-expressions () -> (list ir/Form)
+  (ir/forms (add a) (add a b c) (assign a) (assign a b c) (neg) (neg a b) (address) (address a b)
+            (post-inc) (post-inc a b) (post-dec) (post-dec a b) (select a b) (select a b c d)
+            (index a) (index a b c) (field a) (field a b c) (scope a) (scope a b c) (group) (group a b)
+            (uint) (uint 1 2) (float) (float f1. f2.) (hex) (hex h1 h2) (hex-u32) (hex-u32 h1 h2)
+            (c-cast (type int) ()) (c-cast (type int) () a b) (call) (template a) (construct)))
+
+;; Statement forms with a wrong operand count.
+(def- bad-statements () -> (list ir/Form)
+  (ir/forms (expression) (expression a b) (macro-expression) (macro-expression a b) (while a) (while a (break) (break))
+            (if a) (if a (break) "else") (if a (break) "else" (break) b)
+            (for a b c) (for a b c (break) (break)) (prefix a ()) (prefix a () (break) b)
+            (declaration) (declaration (declare (type int) (binding () a () nil nil)) b)
+            (return) (return return a semi b) (macro-statement) (macro-statement a semi b)
+            (break a) (continue a) (empty a)))
+
+;; Module entries with a wrong operand count.
+(def- bad-entries () -> (list ir/Form)
+  (ir/forms (function (type void) () f ()) (function (type void) () f () (block) a)
+            (kernel () k ()) (kernel () k () (block) a) (struct s) (alias (type int)) (alias (type int) a b)
+            (namespace) (namespace a b) (include) (include a b) (define a) (define a (replacement b) c)
+            (define-function a ()) (define-function a () (replacement b) c)
+            (when-defined a) (when-defined a () () b) (unless-defined a) (unless-defined a () () b)
+            (fp-contract-off a) (clang-fp-contract-off a)))
+
+;; Forms nested in a declaration, a parameter or a macro, wrapped by the caller's entry.
+(def- rejects-nested? () -> bool (!io !try)
+  (let ((count "invalid Metal operand count for "))
+    (and (rejects-forms? (ir/forms (alias (type) a) (struct s (declare (type) (binding () a () nil nil)))) (cat count "type") 2)
+         (rejects-forms? (ir/forms (struct s (declare (type int)))) (cat count "declare") 2)
+         (rejects-forms? (ir/forms (struct s (declare (type int) (binding () a () nil)))
+                                   (struct s (declare (type int) (binding () a () nil nil b)))) (cat count "binding") 2)
+         (rejects-forms? (ir/forms (kernel () k ((parameter (type int) (binding () a () (attribute) nil))) (block))
+                                   (kernel () k ((parameter (type int) (binding () a () (attribute buffer 0 1) nil))) (block)))
+                         (cat count "attribute") 2)
+         (rejects-forms? (ir/forms (kernel () k ((parameter (type int))) (block))
+                                   (kernel () k ((parameter (type int) (binding () a () nil nil) b)) (block)))
+                         (cat count "parameter") 2)
+         (rejects-forms? (ir/forms (define a (replacement)) (define a (replacement b c))) (cat count "replacement") 2)
+         (rejects-forms? (ir/forms (define a (qualified-type (type int))) (define a (qualified-type (type int) () b)))
+                         (cat count "qualified-type") 2)
+         (rejects-forms? (ir/forms (define a (keyword))) (cat count "keyword") 2)
+         ;; Reject an extra item that is not counted as an operand: a pointer payload or a stray terminator.
+         (rejects-forms? (ir/forms (define a (qualified-type (type int) ((ptr b))))) "expected a Metal token" 2)
+         (rejects-forms? (ir/forms (return return a b) (macro-statement a b)) "expected a Metal statement terminator" 1)
+         (rejects-forms? (ir/forms (struct s (parameter (type int) b))) "expected Metal declaration" 2)
+         (rejects-forms? (ir/forms (kernel () k ((parameter (type int) (binding () a () (call buffer 0) nil))) (block)))
+                         "expected Metal attribute" 2))))
+
+;; Count FMA operands inside the one routine that may use FMA.
+(def- rejects-fma? ((x ir/Form)) -> bool !try
+  (match (rio/try-result
+           (lambda () -> str
+             (msl/emit-module (ir/forms (function (type void) () f () (expression (insert-form x)))) '(f))))
+    ((r/Err msg) (s/contains msg "invalid Metal operand count for fma"))
+    (_ nil)))
+
+;; Check that no form accepts a wrong operand count and that an unknown form fails.
+(def- emit-arities-ok? () -> bool (!io !try)
+  (and (rejects-forms? (bad-expressions) "" 0) (rejects-forms? (bad-statements) "" 1) (rejects-forms? (bad-entries) "" 2)
+       (rejects-nested?) (rejects-fma? (ir/form (fma a b))) (rejects-fma? (ir/form (fma a b c d)))
+       (rejects-forms? (ir/forms (mystery a)) "unsupported Metal form mystery" 0)))
+
+;; Audit the same object builder used by both Apple size gates.
+(def- audit-apple-objects ((dir str) (kpath str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((objcopy (tc/find-llvm-bin "LLVM_OBJCOPY" "llvm-objcopy"))
+        (expected (read-file kpath)))
+    (if (null objcopy)
+      (tc/skip "metal msl Apple object payload audit: llvm-objcopy not found")
+      (fx+ (audit-apple-object objcopy "aarch64-apple-ios" "15.0" dir expected)
+           (audit-apple-object objcopy "aarch64-apple-darwin" "14.0" dir expected)))))
+
+;; The body of the mtl_encode function in ampk_metal.m, or "" when the file no longer has it.
+(def- encode-source () -> str !fs-ro
+  (let* ((src (read-file "ext/ml_mobile/ampk_metal.m"))
+         (from (string-find src "static void mtl_encode(" 0))
+         (to (if (fx< from 0) -1 (string-find src "\n}\n" from))))
+    (if (fx< to 0) "" (sub src from (fx+ to 3)))))
+
+;; A recorder for each message that mtl_encode sends. The GNU runtime ABI looks a method up by selector name, so no
+;; Apple SDK is needed. The packets have distinct grid sizes, and the second one binds no weights.
+(def- encode-driver ((encode str)) -> str
+  (cat "#include \"ampk_rt_internal.h\"\n#include <stdio.h>\n#include <string.h>\ntypedef unsigned long NSUInteger;\n"
+       "typedef struct { NSUInteger width, height, depth; } MTLSize;\n@protocol MTLBuffer\n@end\n"
+       "@protocol MTLComputePipelineState\n@end\n@protocol MTLComputeCommandEncoder\n"
+       "- (void)setComputePipelineState:(id<MTLComputePipelineState>)p;\n"
+       "- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i;\n"
+       "- (void)setBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i;\n"
+       "- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;\n@end\n"
+       "static MTLSize MTLSizeMake(NSUInteger x, NSUInteger y, NSUInteger z) { return (MTLSize){x, y, z}; }\n"
+       "typedef struct { id<MTLComputePipelineState> pipes[AMPK_MTL_PIPELINE_COUNT]; } ampk_metal_ctx;\n" encode
+       "static char out[512]; static const void *args; static char objs[AMPK_MTL_PIPELINE_COUNT];\n"
+       "#define SAY(...) snprintf(out + strlen(out), sizeof(out) - strlen(out), __VA_ARGS__)\n"
+       "static int at(id p) { return (int)((char *)(__bridge void *)p - objs); }\n"
+       "static void on_pipe(id s, SEL c, id p) { (void)s; (void)c; SAY(\"P%d \", at(p)); }\n"
+       "static void on_buf(id s, SEL c, id b, NSUInteger o, NSUInteger i) { (void)s; (void)c; SAY(\"B%d+%lu@%lu \", at(b), o, i); }\n"
+       "static void on_bytes(id s, SEL c, const void *b, NSUInteger n, NSUInteger i) { (void)s; (void)c; SAY(\"A%d:%lu@%lu \", b == args, n, i); }\n"
+       "static void on_run(id s, SEL c, MTLSize g, MTLSize t) { (void)s; (void)c;\n"
+       "  SAY(\"D%lu,%lu,%lu/%lu,%lu,%lu\\n\", g.width, g.height, g.depth, t.width, t.height, t.depth); }\n"
+       "void __objc_exec_class(void *module) { (void)module; }\n"
+       "void *objc_msg_lookup(id s, SEL c) { const char *n = *(const char *const *)(const void *)c; (void)s;\n"
+       "  return !strcmp(n, \"setComputePipelineState:\") ? (void *)on_pipe : !strcmp(n, \"setBuffer:offset:atIndex:\") ? (void *)on_buf\n"
+       "       : !strcmp(n, \"setBytes:length:atIndex:\") ? (void *)on_bytes : (void *)on_run; }\n"
+       "int main(void) { ampk_metal_ctx ctx; id<MTLBuffer> bufs[3];\n"
+       "  ampk_mtl_packet p = {.pipe = 5, .gx = 7, .gy = 3, .tx = 64, .weights = 2, .aux = 1};\n"
+       "  ampk_mtl_packet q = {.pipe = 11, .gx = 2, .gy = 33, .tx = 128, .weights = UINT32_MAX, .aux = UINT32_MAX};\n"
+       "  for (unsigned i = 0; i < AMPK_MTL_PIPELINE_COUNT; i++) ctx.pipes[i] = (id)(void *)&objs[i];\n"
+       "  for (int i = 0; i < 3; i++) bufs[i] = (id)(void *)&objs[i];\n"
+       "  args = &p.args; mtl_encode(&ctx, (id)(void *)objs, bufs, &p);\n"
+       "  args = &q.args; mtl_encode(&ctx, (id)(void *)objs, bufs, &q);\n"
+       "  fputs(out, stdout); return 0; }\n"))
+
+;; Compile the shipping mtl_encode for this host and check every value that it hands to Metal, including the height of
+;; the threadgroup grid. A batch of more than 32 rows needs a height above 1.
+(def- check-encode ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (tc/find-llvm-bin "MLM_CLANG" "clang")) (encode (encode-source))
+        (src (cat dir "/encode.m")) (bin (cat dir "/encode"))
+        (want "P5 B2+0@1 B1+0@2 A1:144@3 D7,3,1/64,1,1\nP11 A1:144@3 D2,33,1/128,1,1\n"))
+    (cond
+      ((equal encode "") (print-err "[FAIL] metal encode: mtl_encode not found in ampk_metal.m") 1)
+      ((or (null cc) (not (equal (car (tc/host-os-arch)) "Linux")))
+       (tc/skip "metal encode: needs clang and a Linux host"))
+      (t (write-file src (encode-driver encode))
+         (let* ((c (sh/exec-cmd (list cc "-x" "objective-c" "-fobjc-runtime=gcc" "-std=gnu11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                      "-Wno-objc-root-class" "-Iext/ml_mobile" "-Iext/ml_mobile/include" src "-o" bin) ""))
+                (r (if (fx= (at c 0) 0) (sh/exec-cmd (list bin) "") c)))
+           (if (and (fx= (at r 0) 0) (equal (at r 1) want))
+             (progn (print "[PASS] metal encode: pipeline, bindings and both threadgroup dimensions reach Metal") 0)
+             (progn (print-err (cat "[FAIL] metal encode: got " (at r 1) (at r 2))) 1)))))))
+
+;; Run build_metal.aln as an app build does, into a directory that does not exist yet.
+(def- check-build-metal ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((top (cat dir "/build-metal")) (out (cat top "/new/dir")) (_ (sh/rm-rf top))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/metal/build_metal.aln" "aarch64-apple-ios" "15.0" out) ""))
+         (missing (if (fx= (at r 0) 0)
+                    (non-objects out (list "ampk_metal_s.o" "scalar_linked.o" "math_linked.o")) (list (at r 2)))))
+    (if (null missing)
+      (progn (print "[PASS] metal build script: creates its directory and writes three arm64 Mach-O objects") 0)
+      (progn (print-err (cat "[FAIL] metal build script: " (string-join missing " "))) 1))))
+
+;; The names in dir that are not arm64 Mach-O relocatable objects.
+(def- non-objects ((dir str) (names (list str))) -> (list str) !fs-ro
+  (if (null names) nil
+    (let* ((path (cat dir "/" (car names))) (data (if (sh/file-p path) (read-file path) "")) (rest (non-objects dir (cdr names))))
+      (if (and (fx> (len data) 32) (equal (sub data 0 8) (cat (bytes-u32 4277009103) (bytes-u32 16777228)))
+               (equal (sub data 12 16) (bytes-u32 1)))
+        rest (cons (car names) rest)))))
+
+;; Dump the Alien-S object through its C ABI and audit the exact bytes used by the emulator.
 (def- run-dump-audit ((cc str) (dir str) (kpath str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((co (compile-c-list cc (audit-c-srcs) dir "aud" 0 nil))
-         (mobj (cat dir "/aud_metal_meta_native.o"))
-         (m3obj (cat dir "/aud_metal_e3_native.o"))
-         (mfs (if (car co)
-                (tc/build-metal-native-obj (input-of "metal-native") (tc/host-alien-target) mobj)
-                (vec 1 "" "c compile failed")))
-         (mfs3 (if (fx= (at mfs 0) 0) (tc/build-metal-e3-obj (tc/host-alien-target) m3obj) mfs))
-         (e10r (if (fx= (at mfs3 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "text" dir) (cons mfs3 nil)))
-         (storage (cat dir "/msl_storage.o"))
-         (driver (cat dir "/msl_dump.o"))
+  (let* ((obj (cat dir "/ampk_metal_s.o"))
+         (dump-obj (cat dir "/emu_dump.o"))
          (dump-bin (cat dir "/emu_dump"))
-         (hdr "ext/ml_mobile/include/ampk_metal_msl.h")
-         (storage-c (sh/exec-cmd (list cc "-std=c11" "-DAMPK_METAL_MSL_DEFINE_STORAGE"
-                                       "-include" hdr "-x" "c" "-c" "/dev/null" "-o" storage) ""))
-         (pins (sh/exec-cmd (list cc "-E" "-P" "-include" hdr "-x" "c" "-")
-                            "ampk_msl_pins AMPK_METAL_MSL_LEN AMPK_METAL_MSL_XXH64\n"))
-         (driver-c (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                                      "--caps" "ffi,io" "--target" (tc/host-alien-target)
-                                      "--file" (input-of "dump-aln") "--out-obj" driver) ""))
-         (b (cond
-              ((not (car co)) (vec 1 "" "C runtime compilation failed"))
-              ((not (fx= (at (car e10r) 0) 0)) (car e10r))
-              ((not (fx= (at storage-c 0) 0)) storage-c)
-              ((not (fx= (at pins 0) 0)) pins)
-              ((not (fx= (at driver-c 0) 0)) driver-c)
-              (t
-               (sh/exec-cmd (append (list cc storage driver mobj m3obj)
-                                    (tc/runtime-leaves (input-of "open-native") (tc/host-alien-target) dir nil)
-                                    (cdr e10r) (cdr co) (tc/host-link-libs) (list "-lm" "-o" dump-bin)) "")))))
+         (tgt (tc/host-alien-target))
+         (c (shader/build-test-object tgt "" (cat dir "/shader.metal") obj (input-of "metal-vectors")))
+         (d (if (fx= (at c 0) 0)
+              (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--verify-ir"
+                                 "--caps" "ffi,fs,io" "--target" tgt "--file" (input-of "dump-aln") "--out-obj" dump-obj) "")
+              c))
+         (b (if (fx= (at d 0) 0)
+              (sh/exec-cmd (cons cc (append (list dump-obj obj (shader/build-linked-scalar tgt "" dir)
+                                            (shader/build-linked-math tgt "" dir))
+                                            (cons "-o" (cons dump-bin (tc/host-link-libs))))) "")
+              d)))
     (if (not (fx= (at b 0) 0))
-      (progn (print-err (cat "[FAIL] metal msl freshness build: " (at b 2))) 1)
+      (progn (print-err (cat "[FAIL] metal msl build: " (at b 2))) 1)
       (let ((r (sh/exec-cmd (list dump-bin kpath) "")))
         (if (fx= (at r 0) 0)
-          (let* ((tokens (s/split-ws (cadr (s/split-str (at pins 1) "ampk_msl_pins"))))
-                 (sz (car tokens))
-                 (hash (cadr tokens)))
-            (audit-dumped-msl kpath "ext/ml_mobile/ampk_metal_kernels.metal"
-                              (cat (s/trim (at r 1)) " " (sub sz 0 (fx- (len sz) 1))
-                                   " " (sub hash 2 (fx- (len hash) 3)))))
-          (progn (print-err (cat "[FAIL] metal msl dump: " (cat (at r 1) (at r 2)))) 1))))))
+          (audit-dumped-msl kpath)
+          (progn (print-err (cat "[FAIL] metal msl dump: " (at r 2))) 1))))))
 
 ;; Compile one Pure-Alien MSL conformance driver to a host object file.
 (def- compile-alien-msl ((tgt str) (src str) (out str)) -> (vec any) (!io !fs-ro !exec)
   (if (equal tgt "")
     (vec 1 "" "unsupported host alien target")
-    (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+    (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "probe-inputs")) "-O2" "--strict-types" "--verify-ir"
                        "--caps" (if (equal src (input-of "mxcsr-aln")) "ffi,io,actors" "ffi,io")
                        "--target" tgt "--file" src "--out-obj" out) "")))
 
@@ -297,12 +416,10 @@
               (instrument-msl gxx kpath gc-out (at copy 1)))))))
 
 ;; Build one Pure-Alien + thin C++17 MSL bridge binary (dir/bin_TAG) with one C/C++ compiler pair; returns the
-;; build result #(rc out err).
+;; build result #(rc out err). It links the Metal runtime object that run-dump-audit left in dir.
 (def- build-msl-bin ((cxx str) (cc str) (aln-o str) (extra (list str)) (kpath str) (dir str) (tag str))
   -> (vec any) (!io !fs-ro !exec)
-  (let* ((ap-obj (cat dir "/metal_apple_e3_native.o"))
-         (c2 (tc/build-metal-apple-e3-obj (tc/host-alien-target) ap-obj))
-         (e10r (if (fx= (at c2 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir) (cons c2 nil)))
+  (let* ((e10r (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir))
          (barrier (cat dir "/msl_barrier_native.o"))
          (ftz (cat dir "/msl_ftz_native.o"))
          (fenv (cat dir (cat "/fenv_" (cat tag ".o"))))
@@ -315,8 +432,12 @@
                leaves))
          (bin (cat dir (cat "/bin_" tag)))
          (def-k (cat "-DMSL_FILE=\"" (sh/basename kpath) "\""))
-         (tail (append (list (input-of "emu") aln-o ap-obj barrier ftz (cat dir "/msl_lane_native.o"))
-                       (if need-ftz (list "-DMSL_SOFTWARE_FTZ") nil) (if need-fenv (list fenv) nil) (cdr e10r)
+         (tail (append (list (input-of "emu") aln-o (cat dir "/ampk_metal_s.o") barrier ftz (cat dir "/msl_lane_native.o"))
+                       (if need-ftz (list "-DMSL_SOFTWARE_FTZ") nil) (if need-fenv (list fenv) nil)
+                       (if (fx= (at leaves 0) 0)
+                         (shader/with-cpu-objects (tc/host-alien-target) "" dir (cdr e10r)
+                                                  (cat dir "/math_e10_native.o") (cat dir "/ampk_scalar_s.o"))
+                         nil)
                        (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
     (if (fx= (at b3 0) 0)
       (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-ffp-contract=off" "-fno-fast-math"
@@ -446,8 +567,16 @@
               (print "[SKIP] metal emu: no C/C++ compiler found")
               0))
       (t
-       (let ((f0 (run-dump-audit d-cc dir kpath)))
-         (if (or (fx> f0 0) (not (fx= (prepare-ftz-shaders d-cxx (if clang-pair clxx nil) (if gc gxx nil) kpath ftz-cl ftz-gc) 0)) (not (fx= (prepare-leaves dir) 0)))
+       (let* ((dump (run-dump-audit d-cc dir kpath))
+              (f0 (cond ((not (fx= dump 0)) dump)
+                        ((not (compact-punctuators-ok?))
+                         (progn (print-err "[FAIL] metal msl: punctuator compaction") 1))
+                        ((not (emit-structure-ok?))
+                         (progn (print-err "[FAIL] metal msl: conditional expression or else binding") 1))
+                        ((not (emit-arities-ok?))
+                         (progn (print-err "[FAIL] metal msl: malformed form accepted") 1))
+                        (t (fx+ (audit-apple-objects dir kpath) (fx+ (check-encode dir) (check-build-metal dir)))))))
+         (if (or (fx> (tc/fails-of f0) 0) (not (fx= (prepare-ftz-shaders d-cxx (if clang-pair clxx nil) (if gc gxx nil) kpath ftz-cl ftz-gc) 0)) (not (fx= (prepare-leaves dir) 0)))
            (progn (print-err "[FAIL] metal emu: MSL audit or FTZ instrumentation failed") 1)
            (let* ((emu-o (cat dir "/rt_msl_cpu_emu.o"))
                   (ftz-o (cat dir "/rt_msl_ftz_emu.o"))
@@ -473,7 +602,7 @@
                   (fails (fx+ mutant-fail
                              (fx+ (fx+ (car r1) (fx+ (car r2) (car r3)))
                                   (fx+ (fx+ (car r4) (car r5)) (fx+ (car r6) (car r7))))))
-                  (skips (fx+ (fx+ (cdr r1) (fx+ (cdr r2) (cdr r3)))
+                  (skips (fx+ (fx+ (tc/skips-of f0) (fx+ (cdr r1) (fx+ (cdr r2) (cdr r3))))
                               (fx+ (fx+ (cdr r4) (cdr r5)) (fx+ (cdr r6) (cdr r7))))))
              (cond
                ((fx> fails 0) (print-err (cat "[FAIL] metal emu: " (cat (str fails) " check(s) failed"))) 1)

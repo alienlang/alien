@@ -1,5 +1,5 @@
 /* AMPK Metal backend internal interface: Section 7.4 envelope, Section 8.4 qualification table,
- * Step 4/9/10 eligibility, lifecycle hooks, and host test hooks (only ampk_metal.m defines MSL storage). */
+ * Step 4/9/10 eligibility, lifecycle hooks, and host test hooks. */
 #ifndef AMPK_METAL_H
 #define AMPK_METAL_H
 #include <stddef.h>
@@ -7,23 +7,10 @@
 #include "ampk.h"
 #include "ampk_metal_abi.h"
 #include "ampk_internal.h"
-#if defined(__has_include)
-#if __has_include("ampk_metal_msl.h")
-#include "ampk_metal_msl.h"
-#define AMPK_METAL_HAS_MSL_HEADER 1
-#endif
-#endif
-#if !defined(AMPK_METAL_HAS_MSL_HEADER)
-#define AMPK_METAL_MSL_XXH64 0x0ull
-#define AMPK_METAL_MSL_LEN 0u
-#if defined(AMPK_METAL_MSL_DEFINE_STORAGE) && AMPK_METAL_MSL_DEFINE_STORAGE
-static const char ampk_metal_msl_stub_src_[] = "";
-static inline const char *ampk_metal_msl_source(void) { return ampk_metal_msl_stub_src_; }
-static inline size_t ampk_metal_msl_len(void) { return 0u; }
-#else
-const char *ampk_metal_msl_source(void); size_t ampk_metal_msl_len(void);
-#endif
-#endif
+/* Runtime shader qualification pins. The emulator checks the actual embedded bytes. */
+#define AMPK_METAL_MSL_XXH64 0xfe531c1c59f8b074ULL
+#define AMPK_METAL_MSL_LEN 19986u
+AMPK_EXTERN_C AMPK_INTERNAL int64_t ampk_metal_msl_copy(uint8_t *dst, int64_t capacity);
 enum {
     AMPK_MTL_OK = 0, AMPK_MTL_REJ_NOT_TEXT = 1, AMPK_MTL_REJ_IOS_ON_MAC = 2, AMPK_MTL_REJ_UNQUALIFIED_DEVICE = 3,
     AMPK_MTL_REJ_UNQUALIFIED_OS = 4, AMPK_MTL_REJ_MSL_HASH = 5, AMPK_MTL_REJ_NO_ALLOWANCE = 6, AMPK_MTL_REJ_BUDGET = 7,
@@ -75,22 +62,21 @@ typedef struct {
 typedef struct { ampk_mtl_op_args a; uint32_t pipe, gx, tx, pad; } ampk_mtl_e4_probe_pkt;
 typedef struct { uint64_t fp0, fp1, step_bytes; uint32_t vocab, cached_valid, cached_idx, pad; } ampk_mtl_e5_post_io;
 typedef struct { ampk_mtl_op_args pair[2]; uint64_t row_off, gpu_off, r4_off, log_off; uint32_t row_str, n, v1_vid, nspans, w_sp_out, gx_out; uint64_t pad0; } ampk_mtl_e6_logits_io;
+/* Command and qualification state owned by ampk_metal_s.als. ampk_metal.m reads the packets and sets nspans and max_threads. */
+typedef struct { ampk_mtl_op_args args; uint32_t pipe, gx, gy, tx, weights, aux; } ampk_mtl_packet;
+typedef struct {
+    ampk_mtl_e3_op_desc desc; uint64_t views_off, views_len, ops_off, log_off, r4_off; uint32_t nspans, run_terminal; uint64_t op_count;
+    ampk_mtl_packet packets[2]; ampk_mtl_e6_logits_io logits; ampk_mtl_e5_post_io post;
+    uint64_t cursor, ctrl_off; uint32_t ready, taken, argmax, post_flags, cached, token, vocab, max_threads; uint64_t status;
+} ampk_mtl_command;
+typedef struct { ampk_mtl_packet packet; uint8_t scratch[280]; } ampk_mtl_qual_state;
+enum { AMPK_MTL_CMD_TERMINAL = 1, AMPK_MTL_CMD_MASKED = 2, AMPK_MTL_CMD_SAMPLE = 4, AMPK_MTL_CMD_FAULT = 8, AMPK_MTL_CMD_READY = 1, AMPK_MTL_QUALIFIED = 47 };
 AMPK_EXTERN_C AMPK_INTERNAL int64_t
-    ampk_mtl_init_check_bufs(AMPK_RO, AMPK_RW, int64_t, int64_t),
-    ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t), ampk_mtl_e3_verify_ftz_probe(AMPK_RO, AMPK_RO),
-    ampk_mtl_e3_verify_class2_mul(AMPK_RO, int64_t), ampk_mtl_e3_prep_argmax_probe(AMPK_RW, AMPK_RW, int64_t, int64_t),
-    ampk_mtl_e3_verify_prims_probe(AMPK_RO, AMPK_RO), ampk_mtl_e3_resolve_buf_view(AMPK_RO, AMPK_RO, AMPK_RW),
-    ampk_mtl_e3_op_pass1(AMPK_RO, AMPK_RO, AMPK_RW), ampk_mtl_e3_op_pass2(AMPK_RO, AMPK_RO, AMPK_RW),
-    ampk_mtl_e3_fill_probe_buf(AMPK_RW, int64_t), ampk_mtl_e4_fill_math_probe(AMPK_RW, int64_t),
-    ampk_mtl_e4_verify_math_probe(AMPK_RO, int64_t), ampk_mtl_e4_probe_op_a(AMPK_RW, int64_t, int64_t),
-    ampk_mtl_e4_probe_op_b(AMPK_RW, int64_t, int64_t),
-    ampk_mtl_e5_encode_argmax_args(AMPK_RW, int64_t, int64_t, int64_t, int64_t),
-    ampk_mtl_e5_post_step(AMPK_RO, AMPK_RW, int64_t), ampk_mtl_e5_prep_op_meta(AMPK_RO, AMPK_RO, AMPK_RW),
-    ampk_mtl_e6_prep_logits(AMPK_RO, AMPK_RO, AMPK_RW), ampk_mtl_e6_span_slice(AMPK_RO, int64_t, AMPK_RW),
-    ampk_mtl_e6_plan_slice(AMPK_RO, int64_t, int64_t, AMPK_RW), ampk_mtl_e6_fill_probe_common(AMPK_RW, AMPK_RW),
-    ampk_mtl_e7_verify_class1_kv(AMPK_RO), ampk_mtl_e7_prep_class2(AMPK_RW, AMPK_RW, int64_t),
-    ampk_mtl_e7_verify_class2_kv(AMPK_RO), ampk_mtl_e7_fill_matmul_xf(AMPK_RW, int64_t), ampk_mtl_e11_ftz_p5(AMPK_RW),
-    ampk_mtl_e11_ftz_kv_row(int64_t, int64_t, AMPK_RW, AMPK_RW),
-    ampk_mtl_e11_ftz_vectors(AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW);
+    ampk_mtl_command_begin(AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RW, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t),
+    ampk_mtl_command_next(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW), ampk_mtl_pipe_name(AMPK_RW, int64_t),
+    ampk_mtl_command_end(AMPK_RO, AMPK_RW, uint64_t *, int32_t *, int64_t, int64_t, int64_t),
+    ampk_mtl_qual_next(AMPK_RO, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, int64_t), ampk_mtl_init_status(int64_t, int64_t),
+    ampk_mtl_init_check_bufs(AMPK_RO, AMPK_RW, int64_t, int64_t), ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t),
+    ampk_mtl_e6_span_slice(AMPK_RO, int64_t, AMPK_RW);
 #endif
 #endif /* AMPK_METAL_H */

@@ -74,6 +74,11 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 ## 7. The Executor
 
 - **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,run,pool,tok,audio,image,wasm,wasi}.c`, `ampk_tier_{neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
+  - Metal is opt-in at link time. `libampk.a` holds no Objective-C or Metal object, and its weak stubs report the
+    backend as unsupported. `ext/ml_mobile/metal/build_metal.aln` builds `ampk_metal_s.o`, which holds the Metal qualification
+    probes, the STEP scheduler and the shader emitted from `lib/ml_mobile/metal_kernels_gpu.aln`. It also builds the
+    scalar and math leaves with the link signatures that `ampk_metal_s.o` imports. A Metal app links these three objects,
+    `ampk_metal.m`, `ampk_apple.m` and the Metal and Foundation frameworks ahead of `libampk.a`.
   - 11 zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32).
     Every symbol is hidden except the seven C entry points of the validators:
@@ -84,7 +89,6 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
       - `metal_meta_native.o` from `ext/ml_mobile/ampk_metal_meta_s.als`: qualification, eligibility, plan gate
         and stats. `ampk_run.c` keeps the open and hook mutexes, the test hooks and the host probe.
       - `metal_e3_native.o` from `ampk_metal_e3_s.als` and `host_e3_native.o` from `open/ampk_host_s.als`.
-        Apple `metal_apple_e3_native.o` uses `ext/ml_mobile/metal/ampk_metal_apple_e3_s.als`.
       - `ampk_validate_plan_s.o`, one module joined from three sources. `ext/ml_mobile/ampk_validate_plan_s.als` holds
         the C entry points of `ampk_validate.h` and `ampk_plan.h` (`ampk_validate_{prefix,tensors,plan,plan_ops,plan_full}`,
         `ampk_per_thread_scratch`, `ampk_plan_work_bytes`). Its `@fs-public` lines keep those seven visible in shared

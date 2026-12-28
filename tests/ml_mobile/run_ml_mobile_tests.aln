@@ -27,7 +27,8 @@
            (list "strict build (none) bench/verify/ml_mobile/verify_layout.aln")
            (list "strict build (none) bench/verify/ml_mobile/verify_control.aln")
            (list "strict build (none) bench/verify/ml_mobile/verify_plan.aln")
-           (list "strict build (none) bench/verify/ml_mobile/verify_vision.aln")))
+           (list "strict build (none) bench/verify/ml_mobile/verify_vision.aln")
+           (list "strict build (none) lib/ml_mobile/metal_kernels_gpu.aln")))
     ((equal id "fmt") (list (list "alien-fmt --check")))
     ((equal id "size") (list (list "size canaries") (list "size:")))
     ((equal id "abi")
@@ -222,6 +223,12 @@
       (progn (print (s/trim (at r 1))) (check-typed-source-manifest))
       (progn (print-err (cat "[FAIL] manifest: " (cat (at r 1) (at r 2)))) 1))))
 
+;; Include the Metal shader modules that live outside the owned directories.
+(def- metal-gpu-modules () -> (list str)
+  (list "lib/ml_mobile_mods/metal_gpu_attention.aln" "lib/ml_mobile_mods/metal_gpu_math.aln"
+        "lib/ml_mobile_mods/metal_gpu_matmul.aln" "lib/ml_mobile_mods/metal_gpu_preamble.aln"
+        "lib/ml_mobile_mods/metal_gpu_quant.aln"))
+
 ;; Read a table at a dynamic index so the compiler emits a nonempty .rodata section.
 (def- check-proc-leaf-audit ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((host (sh/exec-cmd (list "uname" "-s") "")))
@@ -277,7 +284,8 @@
 
 ;; Build the verification-only contracts just as strictly as the runtime and benchmark modules.
 (def- run-pure ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((lib-mods (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln"))
+  (let* ((lib-mods (append (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln")
+                           (metal-gpu-modules)))
          (bench-mods (keep-bench-pure (with-suffix (walk-dirs (list "bench/ml_mobile")) ".aln"))))
     (fx+ (fx+ (check-shipping-audit dir) (check-proc-leaf-audit dir))
       (fx+ (verify-typed-leaves dir)
@@ -374,7 +382,7 @@
 (def- run-fmt () -> i64 (!io !fs-ro !exec !try)
   (if (not (sh/exec-p "build/alien-fmt"))
     (progn (print "[SKIP] alien-fmt --check: build/alien-fmt not found") 0)
-    (let* ((files (alien-sources (walk-dirs (owned-dirs))))
+    (let* ((files (append (alien-sources (walk-dirs (owned-dirs))) (metal-gpu-modules)))
            (r (sh/exec-cmd (cons "build/alien-fmt" (cons "--check" files)) "")))
       (if (fx= (at r 0) 0)
         (progn (print (cat "[PASS] alien-fmt --check: " (cat (str (len files)) " owned .aln and .als files"))) 0)
@@ -646,7 +654,7 @@
 ;; failure count.
 (def- run-size () -> i64 (!io !fs-ro !try)
   (let* ((canary-fails (size-canaries))
-         (files (walk-dirs (owned-dirs)))
+         (files (append (metal-gpu-modules) (walk-dirs (owned-dirs))))
          (srcs (append (alien-sources files)
                        (with-suffix files ".c") (with-suffix files ".h")
                        (with-suffix files ".m") (with-suffix files ".cpp") (with-suffix files ".metal")))

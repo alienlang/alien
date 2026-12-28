@@ -1,0 +1,55 @@
+;;; Typed source forms for the AMPK Metal translation unit.
+(module ml_mobile.metal_ir
+  (export Form metal-symbol metal-text metal-int metal-group forms form group-items missing? tag child)
+
+  ;; Keep identifiers, integer literals and nested forms distinct after macro expansion.
+  (data Form
+    (metal-symbol (name sym))
+    (metal-text (text str))
+    (metal-int (value i64))
+    (metal-group (items (list Form))))
+
+  ;; Translate one source datum into a constructor call, preserving token spelling.
+  (def- form-code (x)
+    (cond ((null x) (list 'ml_mobile.metal_ir/metal-group nil))
+          ((symbolp x) (list 'ml_mobile.metal_ir/metal-symbol (list 'sym (str x))))
+          ((stringp x) (list 'ml_mobile.metal_ir/metal-text x))
+          ((integerp x) (list 'ml_mobile.metal_ir/metal-int x))
+          ((and (pairp x) (eq (car x) 'insert-form)) (cadr x))
+          ((pairp x) (list 'ml_mobile.metal_ir/metal-group (form-codes x)))
+          (t (error "invalid Metal IR datum"))))
+
+  ;; Translate a sequence in source order.
+  (def- form-codes (xs)
+    (if (null xs) nil
+      (let ((x (car xs)))
+        (if (and (pairp x) (eq (car x) 'insert-forms))
+          (list 'append (cadr x) (form-codes (cdr xs)))
+          (list 'cons (form-code x) (form-codes (cdr xs)))))))
+
+  ;; Construct a top-level declaration or a list of declarations.
+  (defmacro form (x) (form-code x))
+  (defmacro forms (&rest xs) (form-codes xs))
+
+  ;; Return the contents of a group, including an empty preprocessor branch.
+  (def group-items ((x Form)) -> (list Form)
+    (match x ((metal-group xs) xs) (_ (error "expected a Metal IR group"))))
+
+  ;; Empty groups stand for omitted operands and qualifiers.
+  (def missing? ((x Form)) -> bool
+    (match x ((metal-group xs) (null xs)) (_ nil)))
+
+  ;; Return the opcode of a group or the value of a symbol operand.
+  (def tag ((x Form)) -> sym
+    (match x
+      ((metal-symbol name) name)
+      ((metal-group xs)
+       (if (null xs) 'missing
+         (match (car xs) ((metal-symbol name) name) (_ 'missing))))
+      (_ 'missing)))
+
+  ;; Select an operand, treating any trailing positions as omitted.
+  (def child ((i i64) (xs (list Form))) -> Form
+    (cond ((null xs) (metal-group nil))
+          ((fx= i 0) (car xs))
+          (t (child (fx- i 1) (cdr xs))))))

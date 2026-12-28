@@ -1,0 +1,212 @@
+;;; Metal ABI, compact spelling, and the address-space and SIMT bindings.
+(module ml_mobile_mods.metal_gpu_preamble
+  (import ml_mobile.metal_ir :as ir)
+  (export entries)
+
+  ;; Define the dual-compile prelude, argument records, scalar aliases, and numeric constants.
+  (def- abi-and-types () -> (list ir/Form)
+    (ir/forms (when-defined "__METAL_VERSION__"
+      (        (include metal_stdlib)
+        (include metal_simdgroup_matrix)
+        (namespace metal)
+        (fp-contract-off)
+        (define "TG" (qualifiers threadgroup))
+        (define "TGP" (qualifiers threadgroup)))
+      (        (when-defined __clang__
+          ((fp-contract-off) (clang-fp-contract-off)))
+        (define "TG" (qualifiers static))
+        (define "TGP" (qualifiers))))
+      (unless-defined "AMPK_METAL_ABI_H"
+      (        (struct ampk_mtl_gpu_ctrl
+          (declare (type uint) (binding () status () nil nil) (binding () argmax_idx () nil nil))
+          (declare (type float) (binding () argmax_val () nil nil))
+          (declare (type uint) (binding () reserved (13) nil nil)))
+        (struct ampk_mtl_op_args
+          (declare
+            (type ulong)
+            (binding () status_off () nil nil)
+            (binding () in0_off () nil nil)
+            (binding () in1_off () nil nil)
+            (binding () out_off () nil nil)
+            (binding () wq_off () nil nil)
+            (binding () ws_off () nil nil)
+            (binding () aux_off () nil nil)
+            (binding () kv_base_off () nil nil)
+            (binding () kv_side_stride () nil nil)
+            (binding () kv_head_stride () nil nil))
+          (declare
+            (type uint)
+            (binding () in0_stride () nil nil)
+            (binding () in1_stride () nil nil)
+            (binding () out_stride () nil nil)
+            (binding () op () nil nil)
+            (binding () flags () nil nil)
+            (binding () n_rows () nil nil)
+            (binding () pos () nil nil)
+            (binding () dim0 () nil nil)
+            (binding () dim1 () nil nil)
+            (binding () dim2 () nil nil)
+            (binding () dt () nil nil)
+            (binding () layout () nil nil)
+            (binding () kv_row_bytes () nil nil))
+          (declare (type float) (binding () f0 () nil nil))
+          (declare (type uint) (binding () pad0 () nil nil) (binding () pad1 () nil nil)))
+        (struct ampk_mtl_probe_args
+          (declare
+            (type uint)
+            (binding () mode () nil nil)
+            (binding () count () nil nil)
+            (binding () base () nil nil)
+            (binding () fault_tg () nil nil)
+            (binding () fault_lane () nil nil)
+            (binding () fault_code () nil nil)
+            (binding () pad0 () nil nil)
+            (binding () pad1 () nil nil)))))
+      (alias (type float) "V")
+      (alias (type uint) "I")
+      (alias (type ulong) "L")
+      (alias (type ushort) "H")
+      (alias (type uchar) "B")
+      (alias (type bool) "K0")
+      (alias (type uint2) "U2")
+      (alias (type simdgroup_float8x8) "M8")
+      (define "SI" (qualifiers static inline))
+      (define "KV" (qualified-type (type kernel void) ()))
+      (define "R" (keyword return))
+      (define "EL" (keyword else))
+      (define "CN" (keyword continue))
+      (define "DV" (qualifiers device const))
+      (define "DU" (qualified-type (type device "B") ()))
+      (define "DC" (qualified-type (type "DV" "B") ()))
+      (define "DF" (qualified-type (type device "V") ()))
+      (define "CF" (qualified-type (type "DV" "V") ()))
+      (define "DI" (qualified-type (type device "I") ()))
+      (define "CI" (qualified-type (type "DV" "I") ()))
+      (define "AU" (qualified-type (type device atomic_uint) ()))
+      (define "TH" (qualifiers thread))
+      (define "TC" (qualifiers "TH" const))
+      (define "TI" (qualified-type (type "TH" int) ()))
+      (define-function "F" (x) (replacement (call (template as_type "V") x)))
+      (define-function "U" (x) (replacement (call (template as_type "I") x)))
+      (define "D" (replacement ampk_f32_div))
+      (define "Q" (replacement ampk_f32_sqrt))
+      (define "E3" (replacement (hex-u32 "h7F800000")))
+      (define "A3" (replacement (hex-u32 "h7FFFFFFF")))
+      (define "M2" (replacement (hex-u32 "h7FFFFF")))
+      (define "O3" (replacement (hex-u32 "h3F800000")))
+      (define "T3" (replacement (hex-u32 "h3FFFFFFF")))
+      (define "QN" (replacement (hex-u32 "h7FC00000")))
+      (define "SN" (replacement (hex-u32 h80000000)))
+      (define "MF" (replacement (hex-u32 "h0F0F0F0F")))
+      (define "H7" (replacement (hex-u32 "h7C00")))
+      (define "H8" (replacement (hex-u32 h8000)))
+      (define "H9" (replacement (hex-u32 "h7FFF")))
+      (define "B2" (replacement (group (shl (uint 1) 23))))
+      (define "MR" (replacement memory_order_relaxed))
+      (define-function "AL" (x) (replacement (call atomic_load_explicit (group x) "MR")))
+      (define-function "AS" (x v) (replacement (call atomic_store_explicit (group x) (group v) "MR")))
+      (define "TB" (replacement (call threadgroup_barrier (scope mem_flags mem_threadgroup))))
+      (define "SB" (replacement (call simdgroup_barrier (scope mem_flags mem_threadgroup))))
+      (define-function "SX" (x k) (replacement (call simd_shuffle_xor x k)))
+      (define-function
+      "Z4"
+      (x)
+      (replacement
+        (group
+          (comma
+            (assign (group x) (add (group x) (call "SX" x 1)))
+            (assign (group x) (add (group x) (call "SX" x 2)))))))
+      (define-function
+      "LP"
+      (i n)
+      (statements (for (declare (type "I") (binding () i () nil 0)) (lt i (call "I" n)) (post-inc i) nil)))
+      (define "L2" (statements (prefix "LP" (i 2) (prefix "LP" (j 2) nil))))))
+
+  ;; Declare buffer slots, launch coordinates, barriers, and slab address helpers.
+  (def- launch-and-addressing () -> (list ir/Form)
+    (ir/forms (define-function
+      "FR"
+      (i s n d)
+      (statements
+        (for (declare (type "I") (binding () i () nil (group s))) (lt i (call "I" n)) (add-assign i (call "I" d))
+          nil)))
+      (define-function "I0" (r) (replacement (group (add (add "S" (field a in0_off)) (mul (call "L" r) "IS")))))
+      (define-function "O0" (r) (replacement (group (add (add "S" (field a out_off)) (mul (call "L" r) "OS")))))
+      (define "WQ" (replacement (group (add "W" (field a wq_off)))))
+      (define "AX" (replacement (group (add "X" (field a aux_off)))))
+      (define "SO" (replacement (field a status_off)))
+      (define "IS" (replacement (field a in0_stride)))
+      (define "OS" (replacement (field a out_stride)))
+      (define "AF" (replacement (field a flags)))
+      (define "NR" (replacement (field a n_rows)))
+      (define "LY" (replacement (field a layout)))
+      (define "N0" (replacement (field a dim0)))
+      (define "D1" (replacement (field a dim1)))
+      (define "D2" (replacement (field a dim2)))
+      (define "WS" (replacement (field a ws_off)))
+      (define-function "L1" (p) (replacement (call f16 (call "W2" p))))
+      (define-function "L3" (p) (replacement (call "F" (call "W4" p))))
+      (define-function "S8" (x) (replacement (call "V" (call s8 x))))
+      (define-function "B8" (w j) (replacement (call "B" (shr (group w) (group (mul (group j) 8))))))
+      (define-function
+      "R8"
+      (p)
+      (replacement
+        (group
+          (add
+            (group (add (group (add (index p 0) (index p 1))) (group (add (index p 2) (index p 3)))))
+            (group (add (group (add (index p 4) (index p 5))) (group (add (index p 6) (index p 7)))))))))
+      (define-function "FL" (c) (replacement (call fail "S" "SO" c)))
+      (define "FE" (statements (expression (call "FL" 5)) (macro-expression (call "AS" (address er) (uint 1)))))
+      (define-function "FI" (k) (replacement (call "F" (index iu k))))
+      (define-function
+      "NN"
+      (x)
+      (statements (if (gt (group (bit-and (call "U" x) "A3")) "E3") (return "R" (call "F" "QN") nil))))
+      (define
+      "KA"
+      (parameters
+        (parameter (type "DU") (binding (ptr) "S" () (attribute buffer 0) nil))
+        (parameter (type "DC") (binding (ptr) "W" () (attribute buffer 1) nil))
+        (parameter (type "DC") (binding (ptr) "X" () (attribute buffer 2) nil))
+        (parameter (type constant ampk_mtl_op_args) (binding (ref) a () (attribute buffer 3) nil))))
+      (define
+      "G1"
+      (parameters
+        (parameter (type "I") (binding () g () (attribute threadgroup_position_in_grid) nil))
+        (parameter (type "I") (binding () t () (attribute thread_index_in_threadgroup) nil))
+        (parameter (type "I") (binding () p () (attribute threads_per_threadgroup) nil))))
+      (define
+      "GS"
+      (parameters
+        (parameter (type "I") (binding () s () (attribute simdgroup_index_in_threadgroup) nil))
+        (parameter (type "I") (binding () l () (attribute thread_index_in_simdgroup) nil))))
+      (define
+      "G2"
+      (parameters
+        (parameter (type "U2") (binding () g () (attribute threadgroup_position_in_grid) nil))
+        (parameter (type "I") (binding () t () (attribute thread_index_in_threadgroup) nil))
+        "GS"))
+      (define
+      "AB"
+      (statements
+        (declaration (declare (type "TG" "I") (binding () ab (1) nil nil)))
+        (if (not t)
+          (expression (assign (index ab 0) (call "AL" (c-cast (type "AU") (ptr) (group (add "S" "SO")))))))
+        (macro-statement "TB" semi)
+        (if (index ab 0) (return "R" nil nil))))
+      (define "AR" (statements (macro-statement "AB" semi) (if (ge g "NR") (return "R" nil nil))))
+      (define
+      "AE"
+      (statements
+        (declaration (declare (type "TG" "I") (binding () ab (1) nil nil)))
+        (declaration (declare (type "TG" atomic_uint) (binding () er () nil nil)))
+        (if (not t)
+          (block
+            (expression (assign (index ab 0) (call "AL" (c-cast (type "AU") (ptr) (group (add "S" "SO"))))))
+            (expression (call "AS" (address er) (uint 0)))))
+        (macro-statement "TB" nil)))))
+
+  ;; Return this section in shader dependency order.
+  (def entries () -> (list ir/Form)
+    (append (abi-and-types) (launch-and-addressing))))

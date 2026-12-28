@@ -1,22 +1,34 @@
-;;; Write the shader bytes exported by the generated production storage header.
+;;; Recover the native runtime shader bytes for the MSL emulator and byte audit.
 
-(extern-c x-source "ampk_metal_msl_source" () -> c-ptr)
-(extern-c x-length "ampk_metal_msl_len" () -> u64)
-(extern-c x-open "fopen" ((path c-str) (mode c-str)) -> c-ptr)
-(extern-c x-write "fwrite" ((src c-ptr) (sz u64) (n u64) (file c-ptr)) -> u64)
-(extern-c x-close "fclose" ((file c-ptr)) -> i32)
+(extern-c alloc "malloc" ((n u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c copy-msl "ampk_metal_msl_copy" ((p c-ptr) (n i64)) -> i64)
+(extern-c pipe-name "ampk_mtl_pipe_name" ((p c-ptr) (n i64) (pipe i64)) -> i64)
 
-;; Bound the native read before writing the verbatim shader to the scratch file.
-(def xa-cli-main () -> i64 (!io !ffi)
-  (let ((args (cdr (sys-argv)))
-        (n (x-length)))
-    (if (or (null args) (<= n 0) (> n 20000))
-      1
-      (let ((file (x-open (car args) "wb")))
-        (if (= file 0)
+;; Collect the shader offsets of the kernels that pipelines pipe..11 name. A missing or repeated kernel yields nil.
+(def- kernel-offsets ((src str) (buf int) (pipe i64) (seen (list i64))) -> (list i64) !ffi
+  (if (fx= pipe 12) seen
+    (let* ((ok (= (pipe-name buf 32 pipe) 1)) (raw (ffi-read-str buf 32))
+           (off (string-find src (cat "KV " (sub raw 0 (string-find raw (bytes-byte 0) 0)) "(") 0)))
+      (if (and ok (fx>= off 0) (not (member off seen))) (kernel-offsets src buf (fx+ pipe 1) (cons off seen)) nil))))
+
+;; Count the kernel entry points from off on.
+(def- entry-points ((src str) (off i64)) -> i64
+  (let ((next (string-find src "KV ampk_k_" off))) (if (fx< next 0) 0 (fx+ 1 (entry-points src (fx+ next 1))))))
+
+;; Write the actual embedded shader through the C ABI and check its buffer guards.
+(def xa-cli-main () -> i64 (!io !fs !ffi)
+  (let ((args (cdr (sys-argv))) (capacity 20000))
+    (if (not (fx= (len args) 1))
+      2
+      (let ((p (alloc capacity)))
+        (if (= p 0)
           1
-          (let ((written (x-write (x-source) 1 n file))
-                (closed (x-close file)))
-            (if (and (= written n) (fx= closed 0))
-              (progn (print (str n)) 0)
-              1)))))))
+          (let* ((n (copy-msl p capacity))
+                 (ok (and (fx> n 0) (fx<= n capacity)
+                          (= (copy-msl 0 capacity) 0) (= (copy-msl p (fx- n 1)) 0)))
+                 (src (if ok (ffi-read-str p n) ""))
+                 (named (and ok (fx= (entry-points src 0) 12) (fx= (len (kernel-offsets src p 0 nil)) 12))))
+            (release p)
+            (cond (named (write-file (car args) src) 0)
+                  (t (print-err "[FAIL] shader payload or pipeline names") 1))))))))

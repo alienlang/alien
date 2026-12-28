@@ -1,0 +1,28 @@
+;;; Drive the shipped qualification input generator from the host and MSL emulator suites.
+(module mlm_metal_probe_inputs
+  (export seed-ftz)
+
+  (extern-c alloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c release "free" ((p c-ptr)) -> void)
+  (extern-c fill-probe "ampk_mtl_e3_fill_probe_buf" ((w c-ptr) (wn i64) (mode i64)) -> i64)
+  (extern-c qualify "ampk_mtl_qual_next"
+    ((qe c-ptr) (qn i64) (slab c-ptr) (sn i64) (w c-ptr) (wn i64) (out c-ptr) (on i64)
+     (x c-ptr) (xn i64) (row c-ptr) (rn i64) (st c-ptr) (stn i64) (done i64)) -> i64)
+
+  ;; Supply the byte-exact result of math probe 7 to enter the first row dispatch.
+  (def seed-ftz ((slab int) (weights int)) -> bool !ffi
+    (let ((buf (alloc 1 1984)))
+      (if (= buf 0) nil
+        (let* ((qe buf) (out (ffi-ptr-add buf 128)) (x (ffi-ptr-add buf 384))
+               (row (ffi-ptr-add buf 1408)) (st (ffi-ptr-add buf 1536)))
+          (ffi-write-i32 qe 48 2)
+          (ffi-write-i32 slab 0 0)
+          (ffi-write-i32 out 0 2164260736) (ffi-write-i32 out 4 25165696)
+          (ffi-write-i32 out 8 25165696) (ffi-write-i32 out 12 3296408297)
+          (ffi-write-i32 out 16 637) (ffi-write-i32 out 20 4294934909)
+          (ffi-write-i32 out 24 4294967295) (ffi-write-i32 out 28 16124)
+          (ffi-write-i32 out 32 4294951420) (ffi-write-i32 out 36 4294967293)
+          (let ((ok (and (= (fill-probe weights 2048 0) 1)
+                         (= (qualify qe 120 slab 32768 weights 2048 out 256 x 256 row 32 st 448 7) 8))))
+            (release buf)
+            ok))))))

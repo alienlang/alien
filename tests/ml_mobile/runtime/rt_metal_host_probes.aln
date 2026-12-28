@@ -2,9 +2,20 @@
 
 (module rt_metal_host_probes
   (import rt_ffi_common :as fc)
+  (import mlm_metal_probe_inputs :as probe)
   (import rt_metal_host_abi :as ma)
 
   (export check-e3-metal-probe-and-views)
+
+  (extern-c command-begin "ampk_mtl_command_begin"
+    ((plan c-ptr) (pn i64) (lay c-ptr) (ln i64) (slab c-ptr) (sn i64) (cmd c-ptr) (cn i64) (first i64) (count i64)
+     (pos i64) (rows i64) (log-off i64) (vocab i64) (flags i64)) -> i64)
+  (extern-c command-next "ampk_mtl_command_next"
+    ((plan c-ptr) (pn i64) (mp c-ptr) (mn i64) (ten c-ptr) (tn i64) (meta c-ptr) (metan i64) (cmd c-ptr) (cn i64)) -> i64)
+  (extern-c command-end "ampk_mtl_command_end"
+    ((slab c-ptr) (sn i64) (cmd c-ptr) (cn i64) (bytes c-ptr) (tok c-ptr) (fp0 i64) (fp1 i64) (flags i64)) -> i64)
+  (extern-c pipe-name "ampk_mtl_pipe_name" ((dst c-ptr) (n i64) (pipe i64)) -> i64)
+  (extern-c init-status "ampk_mtl_init_status" ((reason i64) (created i64)) -> i64)
 
   ;; Helper: exact byte-for-byte equality of n bytes at a+ao vs b+bo.
   (def- e3-bytes-eq-loop ((a int) (ao i64) (b int) (bo i64) (i i64) (n i64)) -> bool (!ffi)
@@ -688,24 +699,24 @@
             mm0)))))
 
   ;; Check every FTZ vector lane against the exact dyadic binary64 formula the C header used.
-  (def- e11-ftz-vec-lanes ((x int) (y int) (w int) (b int) (wq int) (ct int) (st int) (i i64)) -> bool (!ffi)
+  (def- e11-ftz-vec-lanes ((slab int) (weights int) (i i64)) -> bool (!ffi)
     (cond
       ((fx>= i 256) t)
-      ((not (fx= (ffi-read-u32 x (fx* i 4))
+      ((not (fx= (ffi-read-u32 slab (fx+ 256 (fx* i 4)))
                  (f64->f32-bits (f64* (if (fx= (fxand i 1) 1) -1.0 1.0)
                                       (f64+ 0.25 (f64* (f64 (fxand i 15)) 0.0625)))))) nil)
       ((and (fx< i 32)
-            (not (and (fx= (ffi-read-u32 y (fx* i 4))
+            (not (and (fx= (ffi-read-u32 slab (fx+ 1536 (fx* i 4)))
                            (f64->f32-bits (f64* (if (fx= (fxand i 2) 2) -1.0 1.0)
                                                 (f64+ 0.3125 (f64* (f64 (fxand (fx+ i 3) 15)) 0.0625)))))
-                      (fx= (ffi-read-u32 w (fx* i 4)) (f64->f32-bits (f64+ 1.0 (f64* (f64 i) 0.015625))))
-                      (fx= (ffi-read-u32 b (fx* i 4))
+                      (fx= (ffi-read-u32 weights (fx* i 4)) (f64->f32-bits (f64+ 1.0 (f64* (f64 i) 0.015625))))
+                      (fx= (ffi-read-u32 weights (fx+ 512 (fx* i 4)))
                            (f64->f32-bits (f64+ -0.125 (f64* (f64 (fxand i 7)) 0.03125))))
-                      (fx= (ffi-read-u8 wq (fx+ i 2)) (fxand (fx- (fx* i 7) 100) 255))
+                      (fx= (ffi-read-u8 weights (fx+ 1026 i)) (fxand (fx- (fx* i 7) 100) 255))
                       (or (fx>= i 16)
-                          (and (fx= (ffi-read-u32 ct (fx* i 4)) (f64->f32-bits 0.8))
-                               (fx= (ffi-read-u32 st (fx* i 4)) (f64->f32-bits 0.6))))))) nil)
-      (t (e11-ftz-vec-lanes x y w b wq ct st (fx+ i 1)))))
+                          (and (fx= (ffi-read-u32 weights (fx+ 1536 (fx* i 4))) (f64->f32-bits 0.8))
+                               (fx= (ffi-read-u32 weights (fx+ 1792 (fx* i 4))) (f64->f32-bits 0.6))))))) nil)
+      (t (e11-ftz-vec-lanes slab weights (fx+ i 1)))))
 
   ;; Check every KV lane for one position and format against the exact dyadic binary64 formula.
   (def- e11-ftz-kv-lanes ((kv int) (vv int) (pos i64) (q8 i64) (j i64)) -> bool (!ffi)
@@ -720,34 +731,244 @@
                                        (f64+ 0.0625 (f64* (f64 b0) 0.03125)))))
              (e11-ftz-kv-lanes kv vv pos q8 (fx+ j 1))))))
 
-  ;; Verify the Wave E11 FTZ leaves exactly, including short slices, optional Q8 bytes, and both KV formats.
+  ;; Enter the shipped qualification path and check all seeded FTZ lanes and both KV formats.
   (def- check-e11-ftz-leaves () -> bool (!ffi)
-    (let* ((x (fc/xalloc 1024)) (y (fc/xalloc 128)) (w (fc/xalloc 128)) (b (fc/xalloc 128))
-           (wq (fc/xalloc 34)) (ct (fc/xalloc 64)) (st (fc/xalloc 64)) (kv (fc/xalloc 128)) (vv (fc/xalloc 128)))
-      (if (or (= x 0) (= y 0) (= w 0) (= b 0) (= wq 0) (= ct 0) (= st 0) (= kv 0) (= vv 0))
-        (progn (fc/xfree vv) (fc/xfree kv) (fc/xfree st) (fc/xfree ct) (fc/xfree wq)
-               (fc/xfree b) (fc/xfree w) (fc/xfree y) (fc/xfree x) nil)
-        (let* ((_ (ffi-memset x 165 1024)) (_ (ffi-memset wq 165 34))
-               (p5 (and (fx= (ma/e11-ftz-p5 x 95) 0) (fx= (ma/e11-ftz-p5 x 96) 1)
-                        (fx= (ffi-read-u32 x 0) 536870912) (fx= (ffi-read-u32 x 24) 2684354560)
-                        (fx= (ffi-read-u32 x 40) 1065353215) (fx= (ffi-read-u32 x 52) 536870910)
-                        (fx= (ffi-read-u32 x 68) 1) (fx= (ffi-read-u32 x 88) 2147555010)
-                        (fx= (ffi-read-u32 x 92) 0)))
-               (v1 (and p5 (fx= (ma/e11-ftz-vectors x 1023 y w b wq 34 ct st) 0)
-                        (fx= (ma/e11-ftz-vectors x 1024 y w b wq 33 ct st) 0)
-                        (fx= (ma/e11-ftz-vectors x 1024 y w b wq 34 ct st) 1)
-                        (e11-ftz-vec-lanes x y w b wq ct st 0)
-                        (fx= (ffi-read-u8 wq 0) 165) (fx= (ffi-read-u8 wq 1) 165)))
-               (v2 (and v1 (fx= (ma/e11-ftz-vectors x 1024 y w b (ffi-null-ptr) 0 ct st) 1)
-                        (e11-ftz-vec-lanes x y w b wq ct st 0)))
-               (k1 (and v2 (fx= (ma/e11-ftz-kv-row 65 0 kv vv) 1) (e11-ftz-kv-lanes kv vv 65 0 0)
-                        (fx= (ma/e11-ftz-kv-row 4294967295 1 kv vv) 1)
-                        (e11-ftz-kv-lanes kv vv 4294967295 1 0))))
-          (fc/xfree vv) (fc/xfree kv) (fc/xfree st) (fc/xfree ct) (fc/xfree wq)
-          (fc/xfree b) (fc/xfree w) (fc/xfree y) (fc/xfree x)
-          k1))))
+    (let* ((slab (fc/xalloc 32768)) (weights (fc/xalloc 2048))
+           (kv (fc/xalloc 128)) (vv (fc/xalloc 128))
+           (ok (and (not (= slab 0)) (not (= weights 0)) (not (= kv 0)) (not (= vv 0))
+                    (fx= (ma/e11-ftz-p5 slab 95) 0) (fx= (ma/e11-ftz-p5 slab 96) 1)
+                    (fx= (ffi-read-u32 slab 0) 536870912) (fx= (ffi-read-u32 slab 24) 2684354560)
+                    (fx= (ffi-read-u32 slab 40) 1065353215) (fx= (ffi-read-u32 slab 52) 536870910)
+                    (fx= (ffi-read-u32 slab 68) 1) (fx= (ffi-read-u32 slab 88) 2147555010)
+                    (fx= (ffi-read-u32 slab 92) 0)
+                    (probe/seed-ftz slab weights) (e11-ftz-vec-lanes slab weights 0)
+                    (fx= (ffi-read-u16 weights 1024) 11264)
+                    (fx= (ma/e11-ftz-kv-row 65 0 kv vv) 1) (e11-ftz-kv-lanes kv vv 65 0 0)
+                    (fx= (ma/e11-ftz-kv-row 4294967295 1 kv vv) 1)
+                    (e11-ftz-kv-lanes kv vv 4294967295 1 0))))
+      (fc/xfree vv) (fc/xfree kv) (fc/xfree weights) (fc/xfree slab)
+      ok))
 
-  ;; Wave E3-E6 direct unit tests for metal_e3_native.o and metal_apple_e3_native.o:
+  ;; One command under test: the PLAN fixture, a 128-byte slab with its control block at 64, and the 1168-byte state.
+  (struct Cmd (plan int) (layout int) (meta int) (slab int) (st int) (mp int) (ten int))
+
+  ;; Begin a command over the fixture's one LOGITS operation with three rows and logits at slab offset 16384.
+  (def- begin-cmd ((c Cmd) (count i64) (vocab i64) (flags i64)) -> i64 !ffi
+    (command-begin (Cmd-plan c) 240 (Cmd-layout c) 152 (Cmd-slab c) 128 (Cmd-st c) 1168 0 count 0 3 16384 vocab flags))
+
+  ;; Encode the next packet.
+  (def- next-packet ((c Cmd)) -> i64 !ffi
+    (command-next (Cmd-plan c) 240 (Cmd-mp c) 160 (Cmd-ten c) 192 (Cmd-meta c) 128 (Cmd-st c) 1168))
+
+  ;; Finish a command after footprints of 100 and 139 bytes.
+  (def- end-cmd ((c Cmd) (bytes int) (tok int) (flags i64)) -> i64 !ffi
+    (command-end (Cmd-slab c) 128 (Cmd-st c) 1168 bytes tok 100 139 flags))
+
+  ;; Check pipe, gx, tx, weights span and aux span of the packet at p.
+  (def- packet-p ((p int) (pipe i64) (gx i64) (tx i64) (w i64)) -> bool !ffi
+    (and (= (ffi-read-u32 p 144) pipe) (= (ffi-read-u32 p 148) gx) (= (ffi-read-u32 p 152) 1)
+         (= (ffi-read-u32 p 156) tx) (= (ffi-read-u32 p 160) w) (= (ffi-read-u32 p 164) 4294967295)))
+
+  ;; Check the packet sequence of a STEP: nothing without the terminal, quantize, decode and argmax with it, and no
+  ;; argmax under a logit mask.
+  (def- check-command-packets ((c Cmd) (exp int)) -> bool !ffi
+    (let ((p (+ (Cmd-st c) 384)) (threads (+ (Cmd-st c) 1156)))
+      (ffi-write-i32 threads 0 255)
+      (and (= (begin-cmd c 1 64 0) 1) (= (next-packet c) 0)
+           (= (begin-cmd c 1 64 1) 1) (= (next-packet c) 1)
+           (e3-bytes-eq p 0 exp 0 144) (e3-bytes-eq p 168 exp 144 144)
+           (packet-p p 3 1 64 4294967295) (packet-p (+ p 168) 4 4 128 0)
+           (= (next-packet c) 2) (= (next-packet c) 1) (packet-p p 10 1 32 4294967295)
+           (= (ffi-read-u64 p 0) 64) (= (ffi-read-u64 p 8) 16384) (= (ffi-read-u32 p 108) 64)
+           (= (next-packet c) 0)
+           (= (begin-cmd c 1 64 3) 1) (= (next-packet c) 1) (= (next-packet c) 2) (= (next-packet c) 0)
+           (progn (ffi-write-i32 threads 0 256) (= (begin-cmd c 1 64 4) 1))
+           (= (next-packet c) 1) (packet-p p 10 1 256 4294967295) (= (next-packet c) 0))))
+
+  ;; Check that a fused STEP caches its token, that a sample then skips the GPU, and that faults and invalid input
+  ;; drop or keep the token.
+  (def- check-command-results ((c Cmd) (bytes int) (tok int)) -> bool !ffi
+    (let ((ctrl (+ (Cmd-slab c) 64)))
+      (and (= (begin-cmd c 1 16 1) 1) (= (next-packet c) 1) (= (next-packet c) 2) (= (next-packet c) 1)
+           (progn (ffi-write-i32 ctrl 4 7) (= (end-cmd c bytes 0 3) 0)) (= (ffi-read-u64 bytes 0) 39)
+           ;; The cached sample needs no GPU, and an injected sample fault leaves the token cached.
+           (= (begin-cmd c 1 16 12) 0) (= (end-cmd c bytes tok 3) 8)
+           (= (begin-cmd c 1 16 4) 2) (= (end-cmd c bytes 0 0) 8) (= (end-cmd c bytes tok 0) 0)
+           (= (ffi-read-u32 tok 0) 7)
+           ;; Token 7 is outside a vocabulary of 7, so this sample runs and then rejects the GPU's index.
+           (= (begin-cmd c 1 7 4) 1) (progn (ffi-write-i32 ctrl 4 7) (= (end-cmd c bytes tok 1) 8))
+           (= (begin-cmd c 1 16 4) 2)
+           ;; A GPU fault code is returned as is, an unfinished command fails, and both drop the token.
+           (= (begin-cmd c 1 16 1) 1) (progn (ffi-write-i32 ctrl 0 5) (= (end-cmd c bytes 0 1) 5))
+           (= (begin-cmd c 1 16 4) 1) (= (ffi-read-u32 ctrl 0) 0) (= (end-cmd c bytes tok 0) 8)
+           ;; A STEP that fails before it reaches the GPU also drops the token.
+           (= (begin-cmd c 1 16 1) 1) (progn (ffi-write-i32 ctrl 4 7) (= (end-cmd c bytes 0 1) 0))
+           (= (begin-cmd c 1 16 4) 2)
+           (= (begin-cmd c 1 16 9) 0) (= (end-cmd c bytes 0 3) 8) (= (begin-cmd c 1 16 4) 1)
+           ;; Reject an operation count outside the PLAN, short buffers and a terminal without logits.
+           (= (begin-cmd c 2 16 1) 0)
+           (= (command-begin (Cmd-plan c) 240 (Cmd-layout c) 151 (Cmd-slab c) 128 (Cmd-st c) 1168 0 1 0 3 16384 16 1) 0)
+           (= (command-begin (Cmd-plan c) 240 (Cmd-layout c) 152 (Cmd-slab c) 127 (Cmd-st c) 1168 0 1 0 3 16384 16 1) 0)
+           (= (command-begin (Cmd-plan c) 240 (Cmd-layout c) 152 (Cmd-slab c) 128 (Cmd-st c) 1167 0 1 0 3 16384 16 1) 0)
+           (= (command-begin (Cmd-plan c) 240 (Cmd-layout c) 152 (Cmd-slab c) 128 (Cmd-st c) 1168 0 1 0 3 -1 16 1) 1)
+           (= (next-packet c) -1)
+           (= (command-begin (Cmd-plan c) 240 (Cmd-layout c) 152 (Cmd-slab c) 128 (Cmd-st c) 1168 0 1 0 3 -2 16 1) 1)
+           (= (next-packet c) -1)
+           ;; A slab too short for the control block, or a control offset outside it, fails before any write.
+           (= (begin-cmd c 1 16 1) 1) (= (end-short c bytes 127) 8) (= (end-short c bytes 63) 8) (= (end-short c bytes 0) 8)
+           (progn (ffi-write-u64 (Cmd-st c) 1120 65) (= (end-short c bytes 128) 8))
+           (progn (ffi-write-u64 (Cmd-st c) 1120 18446744073709551615) (= (end-short c bytes 128) 8))
+           (progn (ffi-write-u64 (Cmd-st c) 1120 9223372036854775808) (= (end-short c bytes 128) 8))
+           (= (ffi-read-u64 bytes 0) 39)
+           (progn (ffi-write-u64 (Cmd-st c) 1120 64) (= (end-short c bytes 128) 0)) (= (ffi-read-u64 bytes 0) 900))))
+
+  ;; Finish a command with a slab of sn bytes and a footprint growth of 900 bytes.
+  (def- end-short ((c Cmd) (bytes int) (sn i64)) -> i64 !ffi
+    (command-end (Cmd-slab c) sn (Cmd-st c) 1168 bytes 0 100 1000 3))
+
+  ;; Drive the production command planner over one LOGITS operation and compare it with the leaf tests' exact oracle.
+  (def- check-metal-command ((views int) (mp int) (ten int) (exp int)) -> bool !ffi
+    (let ((buf (fc/xalloc 2048)))
+      (if (= buf 0)
+        nil
+        (let ((c (make-Cmd buf (+ buf 240) (+ buf 392) (+ buf 520) (+ buf 648) mp ten)))
+          (ffi-memset buf 0 2048)
+          (ffi-write-i32 buf 4 1) (ffi-write-i32 buf 8 5)
+          (ffi-memcpy (+ buf 16) views 160)
+          (ffi-write-u16 buf 176 21) (ffi-write-i32 buf 188 1)
+          (ffi-write-u64 (Cmd-layout c) 16 64) (ffi-write-u64 (Cmd-layout c) 40 4096)
+          (ffi-write-u64 (Cmd-layout c) 72 8192)
+          (ffi-write-i32 (Cmd-st c) 368 2)
+          (write-logits-exp exp 0)
+          (let ((ok (and (check-command-packets c exp) (check-command-results c (+ buf 1824) (+ buf 1832)))))
+            (fc/xfree buf)
+            ok)))))
+
+  ;; Skip a disabled LOGITS at index 0, then encode a layer-2 KV_WRITE at index 1.
+  (def- check-command-kv ((views int) (mp int) (ten int) (exp int)) -> bool !ffi
+    (let ((buf (fc/xalloc 1880)))
+      (if (= buf 0) nil
+        (let* ((c (make-Cmd buf (+ buf 304) (+ buf 456) (+ buf 584) (+ buf 712) mp ten))
+               (layout (Cmd-layout c)) (st (Cmd-st c)) (pkt (+ st 384)))
+          (ffi-memset buf 0 1880)
+          (ffi-write-i32 buf 4 2) (ffi-write-i32 buf 8 5)
+          (ffi-memcpy (+ buf 16) views 160)
+          (ffi-write-u16 buf 176 21)
+          (ffi-write-u16 buf 240 19)
+          (ffi-write-i32 buf 248 0) (ffi-write-i32 buf 252 2) (ffi-write-i32 buf 272 2)
+          (ffi-write-u64 layout 16 64) (ffi-write-u64 layout 40 4096)
+          (ffi-write-u64 layout 56 16384) (ffi-write-u64 layout 120 128)
+          (ffi-write-u64 layout 128 1536) (ffi-write-u64 layout 136 4096)
+          (ffi-write-u64 layout 144 8192)
+          (ffi-write-i32 (Cmd-meta c) 52 8) (ffi-write-i32 (Cmd-meta c) 56 2)
+          (ffi-write-i32 (Cmd-meta c) 60 16) (ffi-write-i32 (Cmd-meta c) 76 8)
+          (ffi-memset pkt 165 168)
+          (ffi-memset exp 0 168)
+          (ffi-write-u64 exp 0 64) (ffi-write-u64 exp 8 5184) (ffi-write-u64 exp 16 6272)
+          (ffi-write-u64 exp 56 32768) (ffi-write-u64 exp 64 4096) (ffi-write-u64 exp 72 1536)
+          (ffi-write-i32 exp 80 256) (ffi-write-i32 exp 84 512) (ffi-write-i32 exp 92 19)
+          (ffi-write-i32 exp 100 3) (ffi-write-i32 exp 104 5) (ffi-write-i32 exp 108 8)
+          (ffi-write-i32 exp 112 2) (ffi-write-i32 exp 116 16) (ffi-write-i32 exp 120 8)
+          (ffi-write-i32 exp 128 128) (ffi-write-i32 exp 144 8) (ffi-write-i32 exp 148 6)
+          (ffi-write-i32 exp 152 1) (ffi-write-i32 exp 156 64)
+          (ffi-write-i32 exp 160 4294967295) (ffi-write-i32 exp 164 4294967295)
+          (let ((ok (and (= (command-begin buf 304 layout 152 (Cmd-slab c) 128 st 1168 0 2 5 3 -1 16 0) 1)
+                         (= (command-next buf 304 mp 160 ten 192 (Cmd-meta c) 128 st 1168) 1)
+                         (e3-bytes-eq pkt 0 exp 0 168)
+                         (= (command-next buf 304 mp 160 ten 192 (Cmd-meta c) 128 st 1168) 0)
+                         (no-argmax-p c -1) (no-argmax-p c -2) (no-argmax-p c -9223372036854775808)
+                         ;; Logits at offset 0 are valid, so the argmax follows the operation.
+                         (= (begin-kv c 0) 1) (= (next-kv c) 1) (= (next-kv c) 1) (= (ffi-read-u32 pkt 144) 10)
+                         (= (next-kv c) 0))))
+            (fc/xfree buf)
+            ok)))))
+
+  ;; Begin a terminal STEP over the KV_WRITE alone, with logits at slab offset log-off.
+  (def- begin-kv ((c Cmd) (log-off int)) -> i64 !ffi
+    (command-begin (Cmd-plan c) 304 (Cmd-layout c) 152 (Cmd-slab c) 128 (Cmd-st c) 1168 1 1 5 3 log-off 16 1))
+
+  ;; Encode the next packet of the KV_WRITE plan.
+  (def- next-kv ((c Cmd)) -> i64 !ffi
+    (command-next (Cmd-plan c) 304 (Cmd-mp c) 160 (Cmd-ten c) 192 (Cmd-meta c) 128 (Cmd-st c) 1168))
+
+  ;; Check that a STEP whose logits offset is negative neither encodes an argmax nor caches a token.
+  (def- no-argmax-p ((c Cmd) (log-off int)) -> bool !ffi
+    (and (= (begin-kv c log-off) 1) (= (ffi-read-u32 (Cmd-st c) 1136) 0) (= (ffi-read-u32 (Cmd-st c) 1140) 0)
+         (= (next-kv c) 1) (= (next-kv c) 0)))
+
+  ;; Write the TENSORS section of a Q8_0 matrix in span w and its F32 bias in span aux, out of three spans.
+  (def- write-bias-tensors ((ten int) (w i64) (aux i64)) -> i64 !ffi
+    (ffi-memset ten 0 192)
+    (ffi-write-i32 ten 0 2) (ffi-write-i32 ten 4 3)
+    (ffi-write-u16 ten 20 8) (ffi-write-i32 ten 28 w) (ffi-write-i32 ten 32 128)
+    (ffi-write-u64 ten 48 4608) (ffi-write-u64 ten 64 4864) (ffi-write-u64 ten 72 16)
+    (ffi-write-i32 ten 92 aux) (ffi-write-i32 ten 96 97) (ffi-write-u64 ten 112 8704)
+    (ffi-write-u64 ten (+ 144 (* w 16)) 4096) (ffi-write-u64 ten (+ 144 (* aux 16)) 8192)
+    0)
+
+  ;; Return the result of encoding the biased MATMUL when the context holds nspans buffers.
+  (def- encode-bias ((c Cmd) (nspans i64)) -> i64 !ffi
+    (ffi-write-i32 (Cmd-st c) 368 nspans)
+    (ffi-memset (+ (Cmd-st c) 384) 165 168)
+    (if (= (command-begin (Cmd-plan c) 240 (Cmd-layout c) 152 (Cmd-slab c) 128 (Cmd-st c) 1168 0 1 5 33 -1 16 0) 1)
+      (next-packet c)
+      -2))
+
+  ;; Check all 168 packet bytes with the weights in span w and the bias in span aux, then drop the last span. The
+  ;; larger of the two then equals the span count, so that one bound alone must reject the operation.
+  (def- check-bias-spans ((c Cmd) (exp int) (w i64) (aux i64)) -> bool !ffi
+    (write-bias-tensors (Cmd-ten c) w aux)
+    (ffi-write-i32 exp 160 w) (ffi-write-i32 exp 164 aux)
+    (and (= (encode-bias c 3) 1) (e3-bytes-eq (+ (Cmd-st c) 384) 0 exp 0 168) (= (next-packet c) 0)
+         (= (encode-bias c 2) -1)))
+
+  ;; Encode a biased MATMUL over 33 rows and 97 outputs, whose grid is 4 by 2, with both span orders.
+  (def- check-command-spans ((views int) (mp int) (exp int)) -> bool !ffi
+    (let ((buf (fc/xalloc 2016)))
+      (if (= buf 0) nil
+        (let ((c (make-Cmd buf (+ buf 240) (+ buf 392) (+ buf 520) (+ buf 648) mp (+ buf 1824))))
+          (ffi-memset buf 0 2016)
+          (ffi-write-i32 buf 4 1) (ffi-write-i32 buf 8 5)
+          (ffi-memcpy (+ buf 16) views 160)
+          (ffi-write-i32 buf 72 97)
+          (ffi-write-u16 buf 176 6) (ffi-write-u16 buf 178 4)
+          (ffi-write-i32 buf 184 1) (ffi-write-i32 buf 192 2) (ffi-write-i32 buf 196 4)
+          (ffi-write-u64 (Cmd-layout c) 16 64) (ffi-write-u64 (Cmd-layout c) 40 4096)
+          (ffi-memset exp 0 168)
+          (ffi-write-u64 exp 0 64) (ffi-write-u64 exp 8 5184) (ffi-write-u64 exp 24 6272)
+          (ffi-write-u64 exp 32 544) (ffi-write-u64 exp 40 768) (ffi-write-u64 exp 48 528)
+          (ffi-write-i32 exp 80 256) (ffi-write-i32 exp 88 512) (ffi-write-i32 exp 92 6) (ffi-write-i32 exp 96 4)
+          (ffi-write-i32 exp 100 33) (ffi-write-i32 exp 104 5) (ffi-write-i32 exp 108 128) (ffi-write-i32 exp 112 97)
+          (ffi-write-i32 exp 120 8) (ffi-write-i32 exp 144 5) (ffi-write-i32 exp 148 4) (ffi-write-i32 exp 152 2)
+          (ffi-write-i32 exp 156 128)
+          (let ((ok (and (check-bias-spans c exp 1 2) (check-bias-spans c exp 2 1))))
+            (fc/xfree buf)
+            ok)))))
+
+  ;; Check the pipeline function names and the rejection table of ampk_metal_init.
+  (def- check-metal-init-tables () -> bool !ffi
+    (let ((buf (fc/xalloc 32)))
+      (if (= buf 0)
+        nil
+        (let ((ok (and (fn-names-p buf 0 (list "embed" "norm" "head_rmsnorm" "quant_a8" "matmul_decode" "matmul_prefill" "elem"
+                                               "rope" "kv_write" "attn" "argmax" "probe_math"))
+                        (= (pipe-name buf 32 12) 0) (= (pipe-name buf 32 -1) 0) (= (pipe-name buf 26 0) 0)
+                        (= (init-status 0 1) 0) (= (init-status 27 0) 259) (= (init-status 27 1) 515)
+                        (= (init-status 7 1) 771) (= (init-status 26 1) 4) (= (init-status 29 0) 1028)
+                        (= (init-status 22 0) 1284) (= (init-status 5 0) 1540) (= (init-status 12 0) 1796))))
+          (fc/xfree buf)
+          ok))))
+
+  ;; Check the function names of the pipelines from pipe on.
+  (def- fn-names-p ((buf int) (pipe i64) (names (list str))) -> bool !ffi
+    (or (null names)
+        (and (fn-name-p buf pipe (cat "ampk_k_" (car names))) (fn-names-p buf (fx+ pipe 1) (cdr names)))))
+
+  ;; Check one NUL-terminated pipeline function name.
+  (def- fn-name-p ((buf int) (pipe i64) (want str)) -> bool !ffi
+    (and (= (pipe-name buf 32 pipe) 1) (equal (ffi-read-str buf (len want)) want) (= (ffi-read-u8 buf (len want)) 0)))
+
+  ;; Wave E3-E6 direct unit tests for metal_e3_native.o and the shipped Metal runtime:
   ;; fp_over_limit, FTZ/prims/class2-mul/argmax
   ;; probe verifiers, buffer view resolver, full 176-byte STEP oracle, 288-byte LOGITS oracles, and shipped fills.
   (def check-e3-metal-probe-and-views ((sp (vec int))) -> bool (!ffi)
@@ -812,6 +1033,8 @@
                           (check-e3-op-part1 views mp ten dsc exp)
                           (check-e3-op-part2 views mp ten dsc exp)
                           (check-e3-op-rej views mp ten dsc)
+                          (check-metal-command views mp ten exp) (check-command-kv views mp ten exp) (check-command-spans views mp exp)
+                          (check-metal-init-tables)
                           (check-e6-metal-host-leaves views ten exp)
                           (check-e7-metal-leaves) (check-e11-ftz-leaves))))
             (fc/xfree dsc) (fc/xfree ten) (fc/xfree mp)

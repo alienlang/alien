@@ -5,6 +5,7 @@
 ;;; Usage: test_metal_host.aln [--fast|--full] SCRATCH_DIR
 
 (import sh :as sh)
+(import devtools.ml_mobile_metal :as shader)
 (import str :as s)
 (import san_probe :as sp)
 (import ml_mobile.ampk_defs :as ad)
@@ -21,6 +22,8 @@
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "rt-metal" (list "tests/ml_mobile/runtime/rt_metal_host.aln"))
+        (cons "metal-vectors" (list "tests/ml_mobile/msl/rt_msl_vectors.als"))
+        (cons "probe-inputs" (list "tests/ml_mobile/common/mlm_metal_probe_inputs.aln"))
         (cons "rt-metal-abi" (list "tests/ml_mobile/runtime/rt_metal_host_abi.aln"))
         (cons "gate-oracle" (list "tests/ml_mobile/runtime/rt_metal_gate.aln"))
         (cons "open-native" (list "ext/ml_mobile/open/ampk_open_layout_s.als"))
@@ -298,7 +301,7 @@
       (let* ((obj (cat dir "/rt_metal_host.o"))
              (r0 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") tgt dir))
              (r (if (fx= (at r0 0) 0)
-                  (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--verify-ir"
+                  (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "probe-inputs")) "--strict-types" "--verify-ir"
                                      "--caps" "ffi,io,fs" "--target" tgt
                                      "--file" (input-of "rt-metal") "--out-obj" obj) "")
                   r0)))
@@ -334,7 +337,6 @@
 (def- check-metal-header-constants () -> i64 (!io !fs-ro)
   (let* ((h-mtl (read-file "ext/ml_mobile/include/ampk_metal.h"))
          (h-abi (read-file "ext/ml_mobile/include/ampk_metal_abi.h"))
-         (h-msl (read-file "ext/ml_mobile/include/ampk_metal_msl.h"))
          (h-pub (read-file "ext/ml_mobile/ampk.h"))
          (aln-abi (read-file (input-of "rt-metal-abi")))
          (c-hdr (cat h-pub (cat "\n" (cat h-mtl (cat "\n" h-abi)))))
@@ -381,7 +383,7 @@
                  (cons "k-rej-dev-bind" 30)))
          (r-c (tc/check-header-constants "metal host C-headers" c-hdr c-consts nil))
          (r-a (check-aln-consts aln-abi aln-consts))
-         (ok-str (and (has-exact-line-p h-msl "#define AMPK_METAL_MSL_XXH64 0xfe531c1c59f8b074ULL")
+         (ok-str (and (has-exact-line-p h-mtl "#define AMPK_METAL_MSL_XXH64 0xfe531c1c59f8b074ULL")
                       (has-exact-line-p h-mtl "#define AMPK_MTL_COMPILE_TAG \"safe-precise-nocontract\"")
                       (s/contains aln-abi "(fc/xalloc-cstr \"safe-precise-nocontract\")"))))
     (if (and (fx= r-c 0) (fx= r-a 0) ok-str)
@@ -423,9 +425,9 @@
            (i8-o (cat dir (cat "/i8_" (cat tag ".o"))))
            (ap-o (cat dir (cat "/ap_" (cat tag ".o"))))
            (mt-o (cat dir (cat "/mt_" (cat tag ".o"))))
-           (ap-e3-o (cat dir "/metal_apple_e3_native.o"))
+           (mtl-native (cat dir (cat "/metal_runtime_" (cat tag ".o"))))
            (bin-al (cat dir (cat "/mtl_al_" tag)))
-           (c0 (tc/build-metal-apple-e3-obj (tc/host-alien-target) ap-e3-o))
+           (c0 (shader/build-test-object (tc/host-alien-target) "" (cat dir "/metal_runtime.metal") mtl-native (input-of "metal-vectors")))
            (c1 (if (fx= (at c0 0) 0)
                  (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c"
                                                           "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) "")
@@ -451,7 +453,10 @@
            (ro (if (fx= (at c5 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c5 2)))))
            (shared (if (car ro)
                      (append (cdr ro)
-                             (append (append (tc/open-native-objs dir) (list ap-e3-o dp-o i8-o fenv-o)) mac-objs))
+                             (append (append (shader/with-cpu-objects (tc/host-alien-target) "" dir (tc/open-native-objs dir)
+                                                                    (cat dir "/math_e10_native.o")
+                                                                      (cat dir "/ampk_scalar_s.o"))
+                                             (list mtl-native dp-o i8-o fenv-o)) mac-objs))
                      nil))
            (l-al (if (car ro)
                    (sh/exec-cmd (cons cc (append extra (cons rt-obj (append shared (append (tc/host-link-libs) (list "-o" bin-al)))))) "")

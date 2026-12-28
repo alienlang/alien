@@ -162,7 +162,7 @@
                      "lay.r0_gpu_off 696 8 lay.r4_size 760 8 role_ptr[4] 2208 8 role_size[4] 2320 8 "
                      "metal_ctx 3656 8 metal_active 3664 4 metal_obj_created 3668 4 metal_stats 3672 104 metal_stats.fallback_reason 3680 4"))))
 
-  ;; Pipelines, limits and rejection reasons that ampk_metal_meta_s.als and ampk_metal_e3_s.als spell as numbers.
+  ;; Pipelines, limits and rejection reasons that ampk_metal_meta_s.als and ampk_metal_helpers.als spell as numbers.
   (def- metal-consts () -> (list str)
     (list "AMPK_MTL_F_CHECK_FINITE 65536 AMPK_MTL_PIPE_EMBED 0 AMPK_MTL_PIPE_NORM 1 AMPK_MTL_PIPE_HEAD_RMSNORM 2"
           "AMPK_MTL_PIPE_QUANT_A8 3 AMPK_MTL_PIPE_MATMUL_DECODE 4 AMPK_MTL_PIPE_MATMUL_PREFILL 5 AMPK_MTL_PIPE_ELEM 6"
@@ -190,6 +190,13 @@
                 (cat "120 device_model_prefix 0 8 gpu_family 8 8 os_build 16 8 msl_hash 24 8 compile_opts_tag 32 8 "
                      "allowance_bytes 40 8 profile 48 4 highest_apple_gpu_family 52 4 mtl_device_name 56 8 ftz 64 8 "
                      "env 72 48"))
+          (cons "ampk_mtl_packet" "168 args 0 144 pipe 144 4 gx 148 4 gy 152 4 tx 156 4 weights 160 4 aux 164 4")
+          (cons "ampk_mtl_command"
+                (cat "1168 desc 0 328 views_off 328 8 views_len 336 8 ops_off 344 8 log_off 352 8 r4_off 360 8 "
+                     "nspans 368 4 run_terminal 372 4 op_count 376 8 packets 384 336 logits 720 352 post 1072 40 "
+                     "cursor 1112 8 ctrl_off 1120 8 ready 1128 4 taken 1132 4 argmax 1136 4 post_flags 1140 4 "
+                     "cached 1144 4 token 1148 4 vocab 1152 4 max_threads 1156 4 status 1160 8"))
+          (cons "ampk_mtl_qual_state" "448 packet 0 168 scratch 168 280")
           (cons "ampk_metal_open_stats"
                 (cat "104 active 0 4 profile 4 4 fallback_reason 8 4 object_created 12 4 residual_bytes 16 8 "
                      "gpu_family 32 32 os_build 64 32 allowance_bytes 96 8"))

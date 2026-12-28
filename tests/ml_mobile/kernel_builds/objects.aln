@@ -289,9 +289,27 @@
           (print-err (cat "[FAIL] decoded-scan canary: " (cat (at c 0) (cat " was not flagged " (at r 2))))))
         (fx+ (if ok 0 1) (decoded-canary-loop cl od dir (cdr cases))))))
 
+  ;; Return the first word of words that text contains, or "".
+  (def- first-found ((text str) (words (list str))) -> str
+    (cond ((null words) "") ((s/contains text (car words)) (car words)) (t (first-found text (cdr words)))))
+
+  ;; Expand the archive rule for a Darwin host and check that it stays free of Metal. An app that never uses Metal
+  ;; then links libampk.a without Apple frameworks, and no leaf exports a link signature. Returns the failure count.
+  (def- check-darwin-archive ((mk str) (dir str)) -> i64 (!io !exec)
+    (let* ((out (cat dir "/darwin-rule"))
+           (r (sh/exec-cmd (list mk "-n" "HOST_OS=Darwin" "HOST_ARCH=arm64" "DARWIN_HOST=1" (cat "MLM_BUILD=" out)
+                                 "-o" "build/alien" "-o" "build/alien-run" "-o" "build/alien-ir-verify" (cat out "/libampk.a")) ""))
+           (bad (first-found (at r 1) (list "ampk_metal_s" "ampk_metal.m" "ampk_apple" "ampk_metal " "build_metal"
+                                            "AMPK_METAL_APPLE_STRONG" "-framework" "--emit-leaf-sigs"))))
+      (cond
+        ((or (not (fx= (at r 0) 0)) (not (s/contains (at r 1) "xa-mlm-metal-apple-src")))
+         (print-err (cat "[FAIL] Darwin archive rule: did not expand " (at r 2))) 1)
+        ((not (equal bad "")) (print-err (cat "[FAIL] Darwin archive rule: libampk.a pulls in " bad)) 1)
+        (t (print "[PASS] Darwin archive rule: libampk.a stays portable, with no Metal, Objective-C or link-signature object") 0))))
+
   ;; Audit the objects make ml-mobile-runtime ships on this host, then rebuild them with -ffp-contract=fast
   ;; (and FMA allowed, under clang) to prove the decoded scan sees fused instructions. Returns the failure count.
-  (def run-shipped-audit ((dir str) (open-src str) (metal-src str) (out-src str) (short-write-src str)
+  (def run-shipped-audit ((dir str) (open-src str) (metal-src str) (vectors str) (out-src str) (short-write-src str)
                            (fenv-src str) (dispatch-src str) (hostile-src str) (tier-in (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((mk (sh/which "make")) (od (sh/sys-which "objdump")) (cl (sh/sys-which "clang")) (ar (sh/sys-which "ar"))
           (cc (resolve-cc)))
@@ -308,7 +326,7 @@
                                  (cf (cons "-O2" (cons "-ffp-contract=fast" (if arm nil (list "-march=x86-64-v3")))))
                                  (ccr (sh/exec-cmd (cons cl (append cf (list "-c" fc "-o" (cat cd "/fma_c.o")))) "")))
                             (if (fx= (at ccr 0) 0) (scan-objs od cd (list "fma_c.o") arm 0) (cons 0 (at ccr 2)))))))
-             (fx+ (cond
+             (fx+ (fx+ (check-darwin-archive mk dir) (cond
                     ((not (equal (cdr real) "")) (print-err (cat "[FAIL] shipped-object audit: " (cdr real))) 1)
                     ((fx> (car real) 0)
                      (print-err (cat "[FAIL] shipped-object audit: " (cat (str (car real))
@@ -316,11 +334,11 @@
                      1)
                     (t (print
                         "[PASS] shipped-object audit: libampk.a holds one member per unit and no forbidden instruction")
-                       (let ((fa (tc/audit-freestanding-targets open-src metal-src
+                       (let ((fa (tc/audit-freestanding-targets open-src metal-src vectors
                                    (list "x86-64-linux" "x86-64-linux-android" "aarch64-linux" "aarch64-linux-android"
                                          "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim") dir)))
                          (fx+ (fx+ (car fa) (fx* (cdr fa) (tc/skip-mark)))
-                              (fx+ (short-write-test dir out-src short-write-src) (archive-link-tests dir fenv-src dispatch-src hostile-src tier-in))))))
+                              (fx+ (short-write-test dir out-src short-write-src) (archive-link-tests dir fenv-src dispatch-src hostile-src tier-in)))))))
                   (fx+ (fx+ (layout-fixtures) (if (null cl) 0 (decoded-canaries cl od dir)))
                   (cond
                     ((null cl) (skip "shipped-object audit canary: clang not found"))
