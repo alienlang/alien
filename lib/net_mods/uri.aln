@@ -36,9 +36,9 @@
   ;; Shared 256-byte RFC 3986 component-mask table (bits: 1=path, 2=qf, 4=userinfo, 8=reg, 16=ipvfuture).
   (defmacro comp-lut! (b)
     `(byte "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@_@@_@_________C__________W_@_@BC__________________________@@@@_@__________________________@@@_@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@" ,b))
-  ;; 256-byte span-scanner table literal (bits: 1=path, 2=path-nodot, 4=qf, 8=reg, 16=path-nodot-nocolon-noslash).
+  ;; 256-byte span-scanner table literal (bits: 1=path, 2=qf-nodot-nocolon, 4=qf, 8=reg, 16=path-nodot-nocolon-noslash).
   (defmacro fast-lut-str! ()
-    "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@_@@_@________MG__________G_@_@DW__________________________@@@@_@__________________________@@@_@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
+    "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@_@@_@________MG__________E_@_@FW__________________________@@@@_@__________________________@@@_@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
   ;; Single-byte lookup in fast-lut-str!.
   (defmacro fast-lut! (b) `(byte (fast-lut-str!) ,b))
   ;; 256-byte percent-encoding/varchar/LDH table (1=unres, 2=unres|res, 4=form, 8=varchar A-Za-z0-9_, 16=LDH A-Za-z0-9-).
@@ -105,6 +105,18 @@
   (defmacro lut8-and! (tb s i)
     `(fxand (fxand (fxand (byte ,tb (byte ,s (fx+ ,i 7))) (byte ,tb (byte ,s (fx+ ,i 6)))) (fxand (byte ,tb (byte ,s (fx+ ,i 5))) (byte ,tb (byte ,s (fx+ ,i 4)))))
             (fxand (fxand (byte ,tb (byte ,s (fx+ ,i 3))) (byte ,tb (byte ,s (fx+ ,i 2)))) (fxand (byte ,tb (byte ,s (fx+ ,i 1))) (byte ,tb (byte ,s ,i))))))
+  ;; True when the table entry (or AND of entries) x has class bit.
+  (defmacro in-class? (x bit) `(not (fx= (fxand ,x ,bit) 0)))
+  ;; End of the run of bytes of class mask from s[i] on. For short text a lookup per byte beats the 8-byte scanners and their constants.
+  (def- url-run ((s str) (i i64) (mask i64)) -> i64
+    (if (fx>= i (len s)) i (let ((b (byte s i))) (if (in-class? (fast-lut! b) mask) (url-run s (fx+ i 1) mask) i))))
+  ;; True when all bytes of s[0..i] are of class bit, two bytes per step from the end.
+  (def- url-all? ((s str) (i i64) (bit i64)) -> bool
+    (if (fx> i 0) (if (in-class? (fxand (fast-lut! (byte s i)) (fast-lut! (byte s (fx- i 1)))) bit) (url-all? s (fx- i 2) bit) nil)
+      (or (fx< i 0) (in-class? (fast-lut! (byte s 0)) bit))))
+  (def- enc-all? ((s str) (i i64) (bit i64)) -> bool
+    (if (fx> i 0) (if (in-class? (fxand (enc-lut! (byte s i)) (enc-lut! (byte s (fx- i 1)))) bit) (enc-all? s (fx- i 2) bit) nil)
+      (or (fx< i 0) (in-class? (enc-lut! (byte s 0)) bit))))
   ;; 8B-SWAR NOGC-leaf scan for the first byte of s[i..hi) that is not a literal reg-name character; start it with reg-end!.
   (def- reg-end ((s str) (i i64) (hi i64) (bad i64)) -> i64
     (if (fx= bad 0)
@@ -431,10 +443,27 @@
                       (span s ae q) (if (fx< q f) (span s (fx+ q 1) f) nil)
                       (if (fx< f n) (span s (fx+ f 1) n) nil)
                       (if ported (span s p ae) ""))))))))
+  ;; parse-text for 8 to 48 bytes that start with a lower-case http:// or https://, whose authority starts at alo. path-scan! takes
+  ;; over after a plain host and port when the rest has an escape; any other input goes to the general parser, as in parse-text.
+  (def- parse-short ((s str) (alo i64) (scheme str)) -> (res/Result Uri str)
+    (let* ((n (len s)) (h (url-run s alo 8)) (c (if (fx< h n) (byte s h) 47)))
+      (bind ((hf i64) (port i64) (ae i64))
+        (cond ((not (and (fx> h alo) (host-tail-ok! s alo h))) (values -1 -1 0)) ((or (fx= c 47) (fx= c 63) (fx= c 35)) (values h -1 h))
+              ((fx= c 58) (fast-origin-port s h (fx+ h 1) n 0 0)) (t (values -1 -1 0)))
+        (if (fx< hf 0) (parse-text-general s alo)
+          (let* ((q0 (url-run s ae 1)) (f0 (if (and (fx< q0 n) (fx= (byte s q0) 63)) (url-run s (fx+ q0 1) 4) q0)))
+            (bind ((ok bool) (_t i64) (q i64) (f i64))
+              (if (fx= (if (and (fx< f0 n) (fx= (byte s f0) 35)) (url-run s (fx+ f0 1) 4) f0) n) (values t 0 q0 f0) (path-scan! s ae ae n))
+              (if (not ok) (parse-text-general s alo)
+                (res/Ok (make-uri scheme nil (sub s alo h) (if (fx< port 0) nil port) (sub s ae q) (if (fx< q f) (sub s (fx+ q 1) f) nil)
+                          (if (fx< f n) (sub s (fx+ f 1) n) nil) (if (fx< port 0) "" (sub s (fx+ h 1) ae)))))))))))
   ;; Accept absolute and relative references; reject oversized inputs before scanning.
   (def (uri-parse a) ((input a)) -> (res/Result Uri str)
     (let ((x (erase-any! input)))
-      (if (and (stringp x) (fx<= (len x) 65536)) (parse-text x)
+      (if (and (stringp x) (fx<= (len x) 65536))
+        (let ((w (if (and (fx>= (len x) 8) (fx<= (len x) 48)) (bytes-u64-at x 0) (u64 0))))
+          (cond ((u64= w 3400000511170344040) (parse-short x 8 "https")) ((u64= (u64-and w 72057594037927935) 13281251946689640) (parse-short x 7 "http"))
+                (t (parse-text x))))
         (bad "expected a URI reference of at most 65536 bytes"))))
   ;; Byte length of one packed path segment code (bit 54 = leading '/', bits 27..53 = lo, bits 0..26 = hi).
   (def- seg-len ((code i64)) -> i64
@@ -485,6 +514,13 @@
                    (remove-dots (if (and (uri-host base) (fx= (len old) 0)) (cat "/" path)
                                   (cat (span old 0 (after-last-in old 47 0 (fx- (len old) 1))) path))))))
         (if (and inherit (null query)) (uri-query base) query) (uri-fragment ref))))
+  ;; Scan the path s back from i: the length of its directory, or -1 for an escape, an illegal byte, a dot segment before the last
+  ;; segment, or no leading '/'. next is the byte after i, e the directory length once known, else 0.
+  (def- plain-dir ((s str) (i i64) (next i64) (e i64)) -> i64
+    (if (fx< i 0) (if (fx= next 47) e -1)
+      (let ((b (byte s i)))
+        (cond ((not (in-class? (fast-lut! b) 1)) -1) ((not (fx= b 47)) (plain-dir s (fx- i 1) b e))
+              ((fx= e 0) (plain-dir s (fx- i 1) b (fx+ i 1))) ((fx= next 46) -1) (t (plain-dir s (fx- i 1) b e))))))
   ;; Revalidate a standalone host span using reg-name scanning when percent-free.
   (def- standalone-host? ((host str)) -> bool
     (let ((n (len host)))
@@ -826,6 +862,34 @@
                   (if rok (resolve-parsed-rel base scheme host r rq rf rn rfl)
                     (resolve-ref base ref)))))
             (resolve-ref base ref))))))
+  ;; Resolve against a parsed base of any shape after checking every field.
+  (def- (resolve-checked a b) ((raw a) (ref b)) -> (res/Result str str)
+    (let ((base (erase-any! raw))) (if (checked-base? base) (resolve-against base ref) (bad "expected an absolute base URI or parsed reference"))))
+  ;; Resolve against a parsed base; the common http(s) base with only a host, path and query takes resolve-plain.
+  (def- (resolve-parsed a b) ((raw a) (ref b)) -> (res/Result str str)
+    (let ((x (erase-any! raw)) (r (erase-any! ref)))
+      (if (not (and (stringp r) (match x ((Uri _ _ _ _ _ _ _ _) t) (_ nil)))) (resolve-checked raw ref)
+        (let ((scheme (at x 1)) (host (at x 3)) (path (at x 5)) (query (at x 6)) (digits (at x 8)))
+          (if (not (and (null (at x 2)) (null (at x 4)) (null (at x 7)) (stringp scheme) (stringp host) (stringp path) (stringp digits)
+                        (fx= (len digits) 0) (or (null query) (stringp query)))) (resolve-checked raw ref)
+            (resolve-plain x scheme host path (or query "") r))))))
+  ;; base is x, whose fields scheme to query are the others: check their bytes at once, then join a reference that has no scheme,
+  ;; authority, escape, fragment or dot segment. Another reference needs no second check of the base.
+  (def- (resolve-plain a) ((x a) (scheme str) (host str) (path str) (query str) (r str)) -> (res/Result str str)
+    (let* ((sn (len scheme)) (hn (len host)) (pn (len path)) (qn (len query)) (rn (len r))
+           (e (cond ((fx= pn 0) 0) ((fx> pn 128) -1) (t (plain-dir path (fx- pn 1) 0 0)))))
+      (if (not (and (fx>= e 0) (fx> hn 0) (fx<= (fx+ hn qn) 128) (or (fx= sn 5) (fx= sn 4)) (fx= (bytes-u32-at scheme 0) 1886680168)
+                    (or (fx= sn 4) (fx= (byte scheme 4) 115)) (host-tail-ok! host 0 hn) (url-all? host (fx- hn 1) 8) (url-all? query (fx- qn 1) 4)))
+        (resolve-checked x r)
+        (let ((r0 (if (fx= rn 0) 63 (byte r 0))) (pfx (if (fx= sn 5) "https://" "http://")))
+          (cond ((or (fx= r0 63) (fx> rn 128) (and (fx= r0 47) (fx> rn 1) (fx= (byte r 1) 47)) (not (plain-ref? r (fx- rn 1)))) (resolve-against (erase-any! x) r))
+                ((fx= r0 47) (res/Ok (cat pfx host r))) (t (res/Ok (cat pfx host (if (fx= e 0) "/" (sub path 0 e)) r))))))))
+  ;; True when s[0..i] has only query characters other than ':' and no '.' that starts a segment.
+  (def- plain-ref? ((s str) (i i64)) -> bool
+    (cond ((and (fx> i 0) (in-class? (fxand (fast-lut! (byte s i)) (fast-lut! (byte s (fx- i 1)))) 2)) (plain-ref? s (fx- i 2)))
+          ((fx< i 0) t)
+          (t (let ((b (byte s i)))
+               (if (or (in-class? (fast-lut! b) 2) (and (fx= b 46) (fx> i 0) (not (fx= (byte s (fx- i 1)) 47)))) (plain-ref? s (fx- i 1)) nil)))))
   ;; Resolve against absolute text or its parsed equivalent, honoring an explicit reference scheme.
   (def (uri-resolve a b) ((raw-base a) (ref b)) -> (res/Result str str)
     (let ((base (erase-any! raw-base)) (r (erase-any! ref)))
@@ -836,7 +900,7 @@
                   ((out !strbuf) (resolve-span-core base bn r rn 0 (strbuf-new (fx+ (fx+ bn rn) 2)))) (rs (strbuf-to-str out)))
              (if (fx> (len rs) 0) (res/Ok rs) (match (uri-parse base) ((res/Ok u) (resolve-against u ref)) ((res/Err e) (res/Err e)))))
            (match (uri-parse base) ((res/Ok u) (resolve-against u ref)) ((res/Err e) (res/Err e)))))
-        ((checked-base? base) (resolve-against base ref)) (t (bad "expected an absolute base URI or parsed reference")))))
+        (t (resolve-parsed base ref)))))
   ;; Preserve a missing delimiter while normalizing its optional contents.
   (def- norm-opt ((s (? str)) (fold bool)) -> (? str) (if s (normalize-slice s 0 (len s) fold) nil))
   ;; Compact general dot-segment remover for standalone remove-dots (relative and absolute paths).
@@ -1890,9 +1954,46 @@
                            ((and (null literal) (pairp sp))
                             (let ((opf1 (op-info op))) (if (fx< opf1 0) (fail-sb! out) (template-walk tail sp env (fxor opf1 1048576) rem out next))))
                            (t (fail-sb! out))))))))))))
+  ;; Percent-encode s from i on into out byte by byte, which is best for short text; clears out on a NUL byte.
+  (def- escape-bytes! ((s str) (i i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i (len s)) out
+      (let ((b (byte s i)))
+        (cond ((in-class? (enc-lut! b) 1) (escape-bytes! s (fx+ i 1) (strbuf-push-byte! out b)))
+              ((fx= b 0) (strbuf-clear! out)) (t (escape-bytes! s (fx+ i 1) (push-escape! out b)))))))
+  ;; Append a nonempty string, a single byte without a call.
+  (defmacro push-text! (out s n) `(if (fx= ,n 1) (strbuf-push-byte! ,out (byte ,s 0)) (strbuf-push-str! ,out ,s)))
+  ;; Continue at token list xs in template-walk, with the byte budget that out leaves.
+  (defmacro template-general! (xs env out fuel) `(let ((__u (strbuf-len ,out))) (template-walk ,xs nil ,env 0 (fx- 65536 __u) ,out ,fuel)))
+  ;; template-walk from the start of a token for the common tokens: a plain literal, or one unmodified variable with a string
+  ;; value under an operator that encodes reserved characters. Any other token, value or error continues in template-walk at the
+  ;; same token with the same budget.
+  (def- (template-short a v) ((raw-xs a) (env (map str v)) (out !strbuf) (fuel i64)) -> !strbuf
+    (let ((xs (erase-any! raw-xs)))
+      (if (not (and (pairp xs) (fx> fuel 1) (fx< (strbuf-len out) 60000))) (if (null xs) out (template-general! raw-xs env out fuel))
+        (let ((part (car xs)) (rest (cdr xs)))
+          (if (not (match part ((TemplateToken _ _ _) t) (_ nil))) (template-general! raw-xs env out fuel)
+            (let ((lit (at part 1)) (op (at part 2)) (sp (at part 3)))
+              (if (stringp lit)
+                (let ((n (len lit)))
+                  (if (or (fx= n 0) (fx> n 1024) (and (not (and (fx<= n 24) (url-all? lit (fx- n 1) 4))) (not (fx= (template-lit-ascii lit 0 n) n))))
+                    (template-general! raw-xs env out fuel)
+                    (template-short rest env (push-text! out lit n) (fx- fuel 1))))
+                (let* ((pb (cond ((eq op 'simple) 0) ((eq op 'query) 319) ((eq op 'path) 47) ((eq op 'continue) 294) ((eq op 'label) 46) ((eq op 'param) 315) (t -1)))
+                       (spec (if (and (fx>= pb 0) (null lit) (pairp sp) (null (cdr sp))) (car sp) nil)) (key (if (and (pairp spec) (eq (cdr spec) 0)) (car spec) nil))
+                       (name (if (stringp key) key "")) (nn (len name)))
+                  (if (or (fx= nn 0) (fx> nn 64) (not (if (fx= nn 1) (in-class? (enc-lut! (byte name 0)) 8) (enc-all? name (fx- nn 1) 8)))) (template-general! raw-xs env out fuel)
+                    (let* ((v (erase-any! (get env name))) (val (if (stringp v) v "")) (vn (len val)))
+                      (if (or (fx= vn 0) (fx> vn 1024)) (template-general! raw-xs env out fuel)
+                        (let (((o2 !strbuf) (cond ((fx= pb 0) out) ((fx< pb 256) (strbuf-push-byte! out pb))
+                                                  ((fx= nn 1) (strbuf-push-byte! (strbuf-push-u16! out (fxor (fxand pb 255) (fxshl (byte name 0) 8))) 61))
+                                                  (t (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out (fxand pb 255)) name) 61)))))
+                          (if (cond ((fx= vn 1) (in-class? (enc-lut! (byte val 0)) 1)) ((fx<= vn 24) (enc-all? val (fx- vn 1) 1)) (t (fx= (unres-end val 0 vn) vn)))
+                            (template-short rest env (push-text! o2 val vn) (fx- fuel 2))
+                            (let (((o3 !strbuf) (if (fx<= vn 24) (escape-bytes! val 0 o2) (t-write-at! val (unres-end val 0 vn) vn 0 0 o2))))
+                              (if (fx= (strbuf-len o3) 0) (fail-sb! o3) (template-short rest env o3 (fx- fuel 2)))))))))))))))))
   ;; Expand strings, lists, and maps from a parsed program in one pass into an affine strbuf (zero sentinel copy).
   (def (uri-template-expand a b) ((raw-template a) (raw-bindings b)) -> (res/Result str str)
     (let ((template (erase-any! raw-template)) (bindings (erase-any! raw-bindings)))
-      (if (not (and (uri-template-p template) (mapp bindings))) (bad "expected a parsed template and a bindings map")
-        (let ((s (strbuf-to-str (template-walk (at template 1) nil bindings 0 65536 (strbuf-new 128) 65536))))
+      (if (not (and (match template ((UriTemplate _) t) (_ nil)) (mapp bindings))) (bad "expected a parsed template and a bindings map")
+        (let ((s (strbuf-to-str (template-short (at template 1) bindings (strbuf-new 128) 65536))))
           (if (and (fx= (len s) 1) (fx= (byte s 0) 0)) (bad "invalid template value or expansion exceeds byte or work limit") (res/Ok s)))))))
