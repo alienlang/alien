@@ -36,15 +36,19 @@
   (def- colseg-has-null-p ((v i64-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil) ((fx= (i64-vec-ref v i) 0) t) (t (colseg-has-null-p v (fx+ i 1) n))))
 
-  ;; Pack ColSegment per-row 0/1 validity vector into AlienDW 56-bit-word bitmap.
-  (def- pack-colseg-valid-loop ((v i64-vec) (i i64) (n i64) (bm !i64-vec)) -> i64-vec
+  ;; Pack ColSegment per-row 0/1 validity vector into AlienDW 56-bit-word bitmap, storing each word w once (b is the
+  ;; bit of row i, at most 2^55).
+  (def- pack-colseg-valid-loop ((v i64-vec) (i i64) (n i64) (b i64) (w i64) (bm !i64-vec)) -> i64-vec
     (if (fx>= i n)
-      bm
-      (let ((ok (not (fx= (i64-vec-ref v i) 0)))) (pack-colseg-valid-loop v (fx+ i 1) n (dwc/dw-valid-set bm i ok)))))
+      (if (fx= b 1) bm (i64-vec-set bm (fx/ i 56) w))
+      (let ((w2 (if (fx= (i64-vec-ref v i) 0) w (fxor w b))))
+        (if (fx= b 36028797018963968)
+          (pack-colseg-valid-loop v (fx+ i 1) n 1 0 (i64-vec-set bm (fx/ i 56) w2))
+          (pack-colseg-valid-loop v (fx+ i 1) n (fxshl b 1) w2 bm)))))
 
   ;; Convert ColSegment validity vector into optional AlienDW bitmap (nil when all non-null).
   (def- colseg-valid->dw-bitmap ((v i64-vec) (n i64)) -> (? i64-vec)
-    (if (not (colseg-has-null-p v 0 n)) nil (pack-colseg-valid-loop v 0 n (i64-vec-make (dwc/dw-valid-words n) 0))))
+    (if (not (colseg-has-null-p v 0 n)) nil (pack-colseg-valid-loop v 0 n 1 0 (i64-vec-make (dwc/dw-valid-words n) 0))))
 
   ;; Convert packed i64-vec values [i..0] into a reversed f64 list for f64-vec-from-list.
   (def- i64-vec->f64-list ((src i64-vec) (i i64) (acc (list f64))) -> (list f64)
@@ -64,28 +68,35 @@
       (dws/DwBool (res/Ok (dwc/ChunkBool (i64-vec->u8-loop vals 0 (i64-vec-len vals) (u8-vec-make (i64-vec-len vals) 0)) bm)))
       (_ (res/Err (dws/DwErrTypeError (cat "ColSegment cannot wrap column type: " (dws/dw-type-name ty)))))))
 
-  ;; Build zone maps, optional SBBFs, and DictLocal tags for a single-chunk stripe.
-  (def- build-meta-for-cols ((sbbf-t (? i64-vec)) (sc dws/DwSchema) (chunks (pvec dwc/DwChunk))
-                             (cols (pvec dwc/DwColChunk)) (c i64) (ncols i64) (n-bloom i64)
-                             (zms (pvec dwc/DwZoneMap)) (bfs (pvec (? dwc/DwSbbf))) (dms (pvec dwc/DwDictMode)))
-      -> (tuple (pvec dwc/DwZoneMap) (pvec (? dwc/DwSbbf)) (pvec dwc/DwDictMode))
-    (if (fx>= c ncols)
-      (vec zms bfs dms)
-      (let* ((col (pvec-ref cols c)) (ty (dws/dwcoldef-type (pvec-ref (dws/dwschema-cols sc) c)))
-             (zm (dwc/dw-zone-build-col col))
-             (bf (if (and (fx> n-bloom 0) (not (null sbbf-t)))
-                   (dwc/dw-sbbf-build-col sbbf-t ty chunks c n-bloom)
-                   nil)))
-        (build-meta-for-cols sbbf-t sc chunks cols (fx+ c 1) ncols n-bloom
-                             (pvec-push zms zm) (pvec-push bfs bf) (pvec-push dms (dwc/DictLocal))))))
+  ;; Type of schema column c.
+  (def- col-type ((sc dws/DwSchema) (c i64)) -> dws/DwType (dws/dwcoldef-type (pvec-ref (dws/dwschema-cols sc) c)))
+
+  ;; Column index of the first primary key column, 0 when the schema names none.
+  (def- pk-col-idx ((sc dws/DwSchema)) -> i64
+    (let ((pks (dws/dwschema-pk-cols sc))) (if (fx> (pvec-len pks) 0) (pvec-ref pks 0) 0)))
+
+  ;; Column c of chunk ch.
+  (def- chunk-col ((ch dwc/DwChunk) (c i64)) -> dwc/DwColChunk (pvec-ref (dwc/dwchunk-cols ch) c))
+
+  ;; Assemble a DwStripe of the single chunk in chs from its columns cols, building the zone map, optional SBBF and
+  ;; DictLocal tag of columns [c..ncols).
+  (def- one-chunk-stripe ((sbbf-t (? i64-vec)) (sc dws/DwSchema) (nrows i64) (chs (pvec dwc/DwChunk))
+                          (cols (pvec dwc/DwColChunk)) (n-bloom i64) (c i64) (zms (pvec dwc/DwZoneMap))
+                          (bfs (pvec (? dwc/DwSbbf))) (dms (pvec dwc/DwDictMode))) -> dwc/DwStripe
+    (if (fx>= c (dws/dw-schema-col-count sc))
+      (dwc/make-dwstripe nrows chs zms bfs dms)
+      (let ((bf (if (and (fx> n-bloom 0) (not (null sbbf-t)))
+                  (dwc/dw-sbbf-build-col sbbf-t (col-type sc c) chs c n-bloom)
+                  nil)))
+        (one-chunk-stripe sbbf-t sc nrows chs cols n-bloom (fx+ c 1)
+                          (pvec-push zms (dwc/dw-zone-build-col (pvec-ref cols c))) (pvec-push bfs bf)
+                          (pvec-push dms (dwc/DictLocal))))))
 
   ;; Assemble a DwStripe directly from already-built DwColChunk vectors with zone maps and optional SBBFs.
   (def- make-stripe-from-colchunks ((sbbf-t (? i64-vec)) (sc dws/DwSchema) (nrows i64)
                                     (cols (pvec dwc/DwColChunk)) (n-bloom i64)) -> dwc/DwStripe
-    (let* ((ch (dwc/make-dwchunk nrows cols)) (chs (pvec-push (pvec-empty) ch))
-           (meta (build-meta-for-cols sbbf-t sc chs cols 0 (dws/dw-schema-col-count sc) n-bloom
-                                      (pvec-empty) (pvec-empty) (pvec-empty))))
-      (dwc/make-dwstripe nrows chs (vec-ref meta 0) (vec-ref meta 1) (vec-ref meta 2))))
+    (one-chunk-stripe sbbf-t sc nrows (pvec-push (pvec-empty) (dwc/make-dwchunk nrows cols)) cols n-bloom
+                      0 (pvec-empty) (pvec-empty) (pvec-empty)))
 
   ;; Directly wrap an AlienDB ColSegment into a DwStripe with zone maps and configurable SBBFs.
   (def db-colseg->dw-stripe-opts ((sbbf-t (? i64-vec)) (schema dws/DwSchema) (colseg dbst/ColSegment)
@@ -98,18 +109,17 @@
         ((or (not (fx= (i64-vec-len pks) n)) (not (fx= (i64-vec-len valv) n)))
          (res/Err (dws/DwErrInvalidArg "ColSegment pks/i64s/valid length mismatch")))
         ((fx= ncols 1)
-         (let* ((ty0 (dws/dwcoldef-type (pvec-ref (dws/dwschema-cols schema) 0)))
+         (let* ((ty0 (col-type schema 0))
                 (bm (colseg-valid->dw-bitmap valv n)))
            (try-ok ((c0 (wrap-colseg-chunk ty0 vals bm)))
              (res/Ok (make-stripe-from-colchunks sbbf-t schema n (pvec-push (pvec-empty) c0) n-bloom-blocks)))))
         ((fx= ncols 2)
-         (let* ((pk-cols (dws/dwschema-pk-cols schema))
-                (pk-idx (if (fx> (pvec-len pk-cols) 0) (pvec-ref pk-cols 0) 0)))
+         (let ((pk-idx (pk-col-idx schema)))
            (if (or (fx< pk-idx 0) (fx>= pk-idx 2))
              (res/Err (dws/DwErrInvalidArg "ColSegment schema pk-cols index out of range"))
              (let* ((val-idx (if (fx= pk-idx 0) 1 0))
-                    (ty-pk (dws/dwcoldef-type (pvec-ref (dws/dwschema-cols schema) pk-idx)))
-                    (ty-val (dws/dwcoldef-type (pvec-ref (dws/dwschema-cols schema) val-idx)))
+                    (ty-pk (col-type schema pk-idx))
+                    (ty-val (col-type schema val-idx))
                     (bm (colseg-valid->dw-bitmap valv n)))
                (try-ok ((c-pk (wrap-colseg-chunk ty-pk pks nil)) (c-val (wrap-colseg-chunk ty-val vals bm)))
                  (let ((cols (if (fx= pk-idx 0)
@@ -141,102 +151,75 @@
           seg
           (find-fresh-colseg csegs (cdr ks) snap tid)))))
 
-  ;; Check whether a DbVal is DbNull.
-  (def- dbval-null-p ((v dbt/DbVal)) -> bool (match v (dbt/DbNull t) (_ nil)))
-
-  ;; Check if any DbRow in list has DbNull at column index c.
-  (def- dbrows-col-has-null-p ((rows (list dbt/DbRow)) (c i64)) -> bool
-    (cond
-      ((null rows) nil)
-      ((dbval-null-p (at (dbt/dbrow-vals (car rows)) c)) t)
-      (t (dbrows-col-has-null-p (cdr rows) c))))
-
-  ;; Build AlienDW 56-bit validity bitmap directly from DbRow list for column c.
-  (def- dbrows-col-bitmap-loop ((rows (list dbt/DbRow)) (c i64) (i i64) (bm !i64-vec)) -> i64-vec
-    (if (null rows)
-      bm
-      (let ((ok (not (dbval-null-p (at (dbt/dbrow-vals (car rows)) c)))))
-        (dbrows-col-bitmap-loop (cdr rows) c (fx+ i 1) (dwc/dw-valid-set bm i ok)))))
-
-  ;; Extract packed i64-vec directly from DbRow list for column c without DwVal boxing.
-  (def- dbrows-col-i64-loop ((rows (list dbt/DbRow)) (c i64) (i i64) (out !i64-vec)) -> i64-vec
+  ;; Extract a packed lane per row directly from DbRow list for column c without DwVal boxing: the DbInt value (mode 0),
+  ;; a 0/1 DbBool (mode 1) or 0/1 validity (mode 2). A value of another type is 0 in modes 0 and 1.
+  (def- dbrows-col-i64-loop ((rows (list dbt/DbRow)) (c i64) (mode i64) (i i64) (out !i64-vec)) -> i64-vec
     (if (null rows)
       out
-      (let ((v (match (at (dbt/dbrow-vals (car rows)) c) ((dbt/DbInt x) x) (_ 0))))
-        (dbrows-col-i64-loop (cdr rows) c (fx+ i 1) (i64-vec-set out i v)))))
+      (let ((v (match (at (dbt/dbrow-vals (car rows)) c)
+                 (dbt/DbNull 0)
+                 ((dbt/DbInt x) (if (fx= mode 0) x (fxshr mode 1)))
+                 ((dbt/DbBool b) (if (or (fx= mode 2) (and b (fx= mode 1))) 1 0))
+                 (_ (fxshr mode 1)))))
+        (dbrows-col-i64-loop (cdr rows) c mode (fx+ i 1) (i64-vec-set out i v)))))
 
-  ;; Extract f64 list directly from DbRow list for column c.
-  (def- dbrows-col-f64-loop ((rows (list dbt/DbRow)) (c i64) (acc (list f64))) -> (list f64)
+  ;; Extract packed f64-vec directly from DbRow list for column c.
+  (def- dbrows-col-f64-loop ((rows (list dbt/DbRow)) (c i64) (i i64) (out !f64-vec)) -> f64-vec
     (if (null rows)
-      (reverse acc)
+      out
       (let ((v (match (at (dbt/dbrow-vals (car rows)) c) ((dbt/DbReal r) r) ((dbt/DbInt x) (f64 x)) (_ 0.0))))
-        (dbrows-col-f64-loop (cdr rows) c (cons v acc)))))
+        (dbrows-col-f64-loop (cdr rows) c (fx+ i 1) (f64-vec-set out i v)))))
 
-  ;; Extract packed u8-vec boolean column directly from DbRow list for column c.
-  (def- dbrows-col-bool-loop ((rows (list dbt/DbRow)) (c i64) (i i64) (out !u8-vec)) -> u8-vec
+  ;; Build a ChunkStrView with bitmap bm directly from DbRow list for column c, as dw-col-make-str-view does from a pvec:
+  ;; row i starts at byte off of the concatenated strings and stores its 7-byte prefix in pfx.
+  (def- dbrows-col-strs-loop ((rows (list dbt/DbRow)) (c i64) (bm (? i64-vec)) (i i64) (off i64)
+                              (offs !i64-vec) (pfx !i64-vec) (acc (list str))) -> dwc/DwColChunk
     (if (null rows)
-      out
-      (let ((v (match (at (dbt/dbrow-vals (car rows)) c) ((dbt/DbBool b) (if b 1 0)) (_ 0))))
-        (dbrows-col-bool-loop (cdr rows) c (fx+ i 1) (u8-vec-set out i v)))))
+      (dwc/ChunkStrView (i64-vec-set offs i off) (bytes-concat (reverse acc)) pfx bm)
+      (let ((st (match (at (dbt/dbrow-vals (car rows)) c) ((dbt/DbText st) st) ((dbt/DbBytes bs) bs) (_ ""))))
+        (dbrows-col-strs-loop (cdr rows) c bm (fx+ i 1) (fx+ off (len st)) (i64-vec-set offs i off)
+                              (i64-vec-set pfx i (dws/dw-str-prefix7 st)) (cons st acc)))))
 
-  ;; Extract string pvec directly from DbRow list for column c.
-  (def- dbrows-col-strs-loop ((rows (list dbt/DbRow)) (c i64) (acc (pvec str))) -> (pvec str)
-    (if (null rows)
-      acc
-      (let ((v (match (at (dbt/dbrow-vals (car rows)) c) ((dbt/DbText st) st) ((dbt/DbBytes bs) bs) (_ ""))))
-        (dbrows-col-strs-loop (cdr rows) c (pvec-push acc v)))))
-
-  ;; Materialize one non-ColSegment column directly from DbRow list into a packed DwColChunk.
+  ;; Materialize one non-ColSegment column of a type dw-db-map-schema produces directly from a list of n DbRows into a
+  ;; packed DwColChunk.
   (def- build-col-from-dbrows ((ty dws/DwType) (nullable bool) (rows (list dbt/DbRow)) (c i64) (n i64)) -> dwc/DwColChunk
-    (let* ((has-null (and nullable (dbrows-col-has-null-p rows c)))
-           (bm (if has-null (dbrows-col-bitmap-loop rows c 0 (i64-vec-make (dwc/dw-valid-words n) 0)) nil)))
+    (let ((bm (if nullable (colseg-valid->dw-bitmap (dbrows-col-i64-loop rows c 2 0 (i64-vec-make n 0)) n) nil)))
       (match ty
-        (dws/DwI64 (dwc/ChunkI64 (dbrows-col-i64-loop rows c 0 (i64-vec-make n 0)) bm))
-        (dws/DwTsUs (dwc/ChunkI64 (dbrows-col-i64-loop rows c 0 (i64-vec-make n 0)) bm))
-        ((dws/DwDec64 _) (dwc/ChunkI64 (dbrows-col-i64-loop rows c 0 (i64-vec-make n 0)) bm))
-        (dws/DwF64 (dwc/ChunkF64 (f64-vec-from-list (dbrows-col-f64-loop rows c nil)) bm))
-        (dws/DwBool (dwc/ChunkBool (dbrows-col-bool-loop rows c 0 (u8-vec-make n 0)) bm))
-        (dws/DwStrView (dwc/dw-col-make-str-view (dbrows-col-strs-loop rows c (pvec-empty)) bm))
-        (dws/DwStrDict (dwc/dw-col-make-str-dict (dbrows-col-strs-loop rows c (pvec-empty)) bm))
-        (dws/DwBytes
-         (let ((sv (dwc/dw-col-make-str-view (dbrows-col-strs-loop rows c (pvec-empty)) bm)))
-           (match sv ((dwc/ChunkStrView o b _ _) (dwc/ChunkBytes o b bm)) (_ sv))))
-        (_ (dwc/ChunkI64 (i64-vec-make n 0) bm)))))
+        (dws/DwI64 (dwc/ChunkI64 (dbrows-col-i64-loop rows c 0 0 (i64-vec-make n 0)) bm))
+        (dws/DwF64 (dwc/ChunkF64 (dbrows-col-f64-loop rows c 0 (f64-vec-make n 0.0)) bm))
+        (dws/DwBool
+         (dwc/ChunkBool (i64-vec->u8-loop (dbrows-col-i64-loop rows c 1 0 (i64-vec-make n 0)) 0 n (u8-vec-make n 0)) bm))
+        (_
+         (let ((sv (dbrows-col-strs-loop rows c bm 0 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) nil)))
+           (match ty
+             (dws/DwBytes (match sv ((dwc/ChunkStrView o b _ _) (dwc/ChunkBytes o b bm)) (_ sv)))
+             (_ sv)))))))
 
-  ;; Check whether all columns [c..ncols) are satisfied by fresh ColSegments (plus PK vector) of matching length nrows.
-  (def- all-cols-covered-p ((sc dws/DwSchema) (csegs (map i64 dbst/ColSegment)) (pk-idx i64)
-                            (snap dbst/DbSnap) (tid i64) (nrows i64) (c i64) (ncols i64)) -> bool
-    (if (fx>= c ncols)
-      t
-      (let* ((ty (dws/dwcoldef-type (pvec-ref (dws/dwschema-cols sc) c))) (seg (get csegs c))
-             (ok-pk (and (fx= c pk-idx) (match ty (dws/DwI64 t) (_ nil))))
-             (ok-seg (and (not (null seg))
-                          (colseg-matches-snap-p seg snap tid)
-                          (fx= (i64-vec-len (dbst/colsegment-pks seg)) nrows)
-                          (match ty (dws/DwI64 t) (dws/DwTsUs t) ((dws/DwDec64 _) t) (_ nil)))))
-        (if (or ok-pk ok-seg) (all-cols-covered-p sc csegs pk-idx snap tid nrows (fx+ c 1) ncols) nil))))
-
-  ;; Build all DwColChunks [c..ncols) using zero-copy ColSegments wherever available.
-  (def- build-fast-cols-loop ((sc dws/DwSchema) (csegs (map i64 dbst/ColSegment)) (any-seg dbst/ColSegment)
-                              (pk-idx i64) (snap dbst/DbSnap) (tid i64) (nrows i64)
-                              (rows-opt (? (list dbt/DbRow))) (c i64) (ncols i64)
-                              (acc (pvec dwc/DwColChunk))) -> (pvec dwc/DwColChunk)
-    (if (fx>= c ncols)
-      acc
+  ;; Build all DwColChunks [c..ncols) using zero-copy ColSegments wherever available, materializing the row list rows-opt
+  ;; at the first column without a usable ColSegment. Rejects a snapshot whose primary key index does not list exactly one
+  ;; row per key of pks, because its rows would land on the wrong keys.
+  (def- build-fast-cols-loop ((sc dws/DwSchema) (csegs (map i64 dbst/ColSegment)) (pks i64-vec)
+                              (pk-idx i64) (snap dbst/DbSnap) (tid i64)
+                              (rows-opt (? (list dbt/DbRow))) (c i64)
+                              (acc (pvec dwc/DwColChunk))) -> (res/Result (pvec dwc/DwColChunk) dws/DwErr)
+    (if (fx>= c (dws/dw-schema-col-count sc))
+      (res/Ok acc)
       (let* ((cd (pvec-ref (dws/dwschema-cols sc) c)) (ty (dws/dwcoldef-type cd)) (seg (get csegs c))
-             (chunk
-               (cond
-                 ((and (fx= c pk-idx) (match ty (dws/DwI64 t) (_ nil)))
-                  (dwc/ChunkI64 (dbst/colsegment-pks any-seg) nil))
-                 ((and (not (null seg)) (colseg-matches-snap-p seg snap tid)
-                       (fx= (i64-vec-len (dbst/colsegment-pks seg)) nrows)
-                       (match ty (dws/DwI64 t) (dws/DwTsUs t) ((dws/DwDec64 _) t) (_ nil)))
-                  (let ((bm (colseg-valid->dw-bitmap (dbst/colsegment-valid seg) nrows)))
-                    (dwc/ChunkI64 (dbst/colsegment-i64s seg) bm)))
-                 (t
-                  (let ((rs (if (null rows-opt) (dbst/db-snap-all-rows snap tid) rows-opt)))
-                    (build-col-from-dbrows ty (dws/dwcoldef-nullable cd) rs c nrows))))))
-        (build-fast-cols-loop sc csegs any-seg pk-idx snap tid nrows rows-opt (fx+ c 1) ncols (pvec-push acc chunk)))))
+             (nrows (i64-vec-len pks)) (is-i64 (match ty (dws/DwI64 t) (_ nil))))
+        (cond
+          ((and is-i64 (fx= c pk-idx))
+           (build-fast-cols-loop sc csegs pks pk-idx snap tid rows-opt (fx+ c 1) (pvec-push acc (dwc/ChunkI64 pks nil))))
+          ((and is-i64 (not (null seg)) (colseg-matches-snap-p seg snap tid)
+                (fx= (i64-vec-len (dbst/colsegment-pks seg)) nrows))
+           (build-fast-cols-loop sc csegs pks pk-idx snap tid rows-opt (fx+ c 1)
+                                 (pvec-push acc (dwc/ChunkI64 (dbst/colsegment-i64s seg)
+                                                              (colseg-valid->dw-bitmap (dbst/colsegment-valid seg) nrows)))))
+          (t
+           (let ((rs (if (null rows-opt) (dbst/db-snap-all-rows snap tid) rows-opt)))
+             (if (and (null rows-opt) (not (fx= (len rs) nrows)))
+               (res/Err (dws/DwErrInvalidArg "AlienDB pk-ord and ColSegment length mismatch"))
+               (build-fast-cols-loop sc csegs pks pk-idx snap tid rs (fx+ c 1)
+                                     (pvec-push acc (build-col-from-dbrows ty (dws/dwcoldef-nullable cd) rs c nrows))))))))))
 
   ;; Convert an AlienDB table snapshot into a DwTable using zero-copy ColSegments when present,
   ;; seamlessly falling back to dw.db_bridge/dw-db-ingest-snap when no ColSegment exists.
@@ -250,18 +233,12 @@
            (try-ok ((pr (dwb/dw-db-ingest-snap (dws/dw-sbbf-make-table) snap (dbt/tableschema-name db-sc))))
              (res/Ok (car pr)))
            (try-ok ((dw-sc (dwb/dw-db-map-schema db-sc)))
-             (let ((nrows (i64-vec-len (dbst/colsegment-pks any-seg))))
-                (if (fx= nrows 0)
-                  (res/Ok (dwc/dw-table-from-stripes dw-sc (pvec-empty)))
-                  (let* ((pk-cols (dws/dwschema-pk-cols dw-sc))
-                         (pk-idx (if (fx> (pvec-len pk-cols) 0) (pvec-ref pk-cols 0) 0))
-                         (ncols (dws/dw-schema-col-count dw-sc))
-                         (covered (all-cols-covered-p dw-sc csegs pk-idx snap table-id nrows 0 ncols))
-                         (rows-opt (if covered nil (dbst/db-snap-all-rows snap table-id)))
-                         (cols (build-fast-cols-loop dw-sc csegs any-seg pk-idx snap table-id nrows
-                                                     rows-opt 0 ncols (pvec-empty)))
-                         (stripe (make-stripe-from-colchunks nil dw-sc nrows cols 0)))
-                    (res/Ok (dwc/dw-table-from-stripes dw-sc (pvec-push (pvec-empty) stripe))))))))))))
+             (let* ((pks (dbst/colsegment-pks any-seg)) (nrows (i64-vec-len pks)))
+               (if (fx= nrows 0)
+                 (res/Ok (dwc/dw-table-from-stripes dw-sc (pvec-empty)))
+                 (try-ok ((cols (build-fast-cols-loop dw-sc csegs pks (pk-col-idx dw-sc) snap table-id nil 0 (pvec-empty))))
+                   (res/Ok (dwc/dw-table-from-stripes
+                             dw-sc (pvec-push (pvec-empty) (make-stripe-from-colchunks nil dw-sc nrows cols 0)))))))))))))
 
   ;; == 2. AlienDB TxnOp / CDC -> AlienDW DwCdcTx Translation ==
 
@@ -323,8 +300,8 @@
   ;; Open a pure HtapView from an immutable AlienDB DbSnap using the zero-copy fast path.
   (def htap-open ((snap dbst/DbSnap) (table-id i64)) -> (res/Result HtapView dws/DwErr)
     (try-ok ((tbl (db-snap->dw-table-fast snap table-id)))
-      (let ((tx (dbst/dbsnap-tx-id snap)) (src (if (fx> table-id 0) table-id 1)))
-         (res/Ok (make-htapview table-id src 1 tx tbl nil (pvec-empty) tx)))))
+      (let ((tx (dbst/dbsnap-tx-id snap)))
+        (res/Ok (make-htapview table-id (if (fx> table-id 0) table-id 1) 1 tx tbl nil (pvec-empty) tx)))))
 
   ;; Append all elements of pvec src into pvec dst.
   (def- pvec-append-loop ((dst (pvec a)) (src (pvec a)) (i i64) (n i64)) -> (pvec a)
@@ -349,69 +326,93 @@
   ;; short or out-of-range key (never produced by the AlienDB CDC path) is skipped instead of trapping the reader.
   (def- canonical-i64-pk-p ((pk-bs str)) -> bool (and (fx>= (len pk-bs) 10) (fixnump (bytes-i64-at pk-bs 2))))
 
-  ;; Collect i64 PKs suppressed relative to base-snap-tx into a map plus (min-pk . max-pk) bounds.
-  (def- collect-suppressed-i64-pks ((dels (pvec dwf/DwDelEntry)) (base-tx i64) (i i64) (n i64)
-                                    (m (map i64 bool)) (mn i64) (mx i64) (cnt i64))
-      -> (tuple (map i64 bool) i64 i64 i64)
+  ;; Prepend the i64 PKs suppressed relative to base-snap-tx to acc.
+  (def- collect-suppressed-i64-pks ((dels (pvec dwf/DwDelEntry)) (base-tx i64) (i i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx>= i n)
-      (vec m mn mx cnt)
-      (let* ((d (pvec-ref dels i)) (dtx (dwf/dwdelentry-tx-id d)) (dsq (dwf/dwdelentry-seq d))
-             (newer (or (fx> dtx base-tx) (and (fx= dtx base-tx) (fx> dsq 0)))))
-        (if (or (not newer) (not (canonical-i64-pk-p (dwf/dwdelentry-pk-bytes d))))
-          (collect-suppressed-i64-pks dels base-tx (fx+ i 1) n m mn mx cnt)
-          (let* ((pk-bs (dwf/dwdelentry-pk-bytes d)) (pk (bytes-i64-at pk-bs 2))
-                 (mn2 (if (or (fx= cnt 0) (< pk mn)) pk mn))
-                 (mx2 (if (or (fx= cnt 0) (> pk mx)) pk mx)))
-            (collect-suppressed-i64-pks dels base-tx (fx+ i 1) n (put m pk t) mn2 mx2 (fx+ cnt 1)))))))
+      acc
+      (let* ((d (pvec-ref dels i)) (dtx (dwf/dwdelentry-tx-id d)) (pk-bs (dwf/dwdelentry-pk-bytes d))
+             (newer (or (fx> dtx base-tx) (and (fx= dtx base-tx) (fx> (dwf/dwdelentry-seq d) 0)))))
+        (collect-suppressed-i64-pks dels base-tx (fx+ i 1) n
+                                    (if (and newer (canonical-i64-pk-p pk-bs)) (cons (bytes-i64-at pk-bs 2) acc) acc)))))
+
+  ;; Widen the bounds mn and mx to all PKs of ks and return them as a pair.
+  (def- pk-bounds ((ks (list i64)) (mn i64) (mx i64)) -> (pair i64 i64)
+    (if (null ks)
+      (cons mn mx)
+      (let ((pk (car ks))) (pk-bounds (cdr ks) (if (fx< pk mn) pk mn) (if (fx> pk mx) pk mx)))))
 
   ;; Build identity projection [0..ncols) as (pvec i64).
   (def- make-all-proj ((i i64) (ncols i64) (acc (pvec i64))) -> (pvec i64)
     (if (fx>= i ncols) acc (make-all-proj (fx+ i 1) ncols (pvec-push acc i))))
 
-  ;; Filter a ChunkI64 PK column against suppressed-pks map into a surviving DwSelVec.
-  (def- filter-unsuppressed-pks ((pk-vec i64-vec) (sup (map i64 bool)) (i i64) (n i64)
+  ;; Flag the low bits of PKs ks in tab, whose length is a power of two.
+  (def- mark-pks ((ks (list i64)) (tab !u8-vec)) -> u8-vec
+    (if (null ks) tab (mark-pks (cdr ks) (u8-vec-set tab (fxand (car ks) (fx- (len tab) 1)) 1))))
+
+  ;; Add PKs ks to the set m.
+  (def- put-pks ((ks (list i64)) (m (map i64 bool))) -> (map i64 bool)
+    (if (null ks) m (put-pks (cdr ks) (put m (car ks) t))))
+
+  ;; Double the size sz of the mark-pks table until it exceeds span = mx - mn, which makes it exact within [mn..mx] and
+  ;; which a span that wrapped below 0 never allows, or reaches limit or 1 MiB.
+  (def- del-table-size ((sz i64) (span i64) (limit i64)) -> i64
+    (if (or (fx>= sz limit) (fx= sz 1048576) (and (fx>= span 0) (fx> sz span))) sz (del-table-size (fxshl sz 1) span limit)))
+
+  ;; Filter a ChunkI64 PK column into a surviving DwSelVec, dropping suppressed PKs: those within [mn..mx] that tab flags
+  ;; and, unless tab is exact and sup nil, that sup holds. A lane outside the fixnum range is never suppressed.
+  (def- filter-unsuppressed-pks ((pk-vec i64-vec) (mn i64) (mx i64) (tab u8-vec) (sup (? (map i64 bool))) (i i64) (n i64)
                                  (out !i32-vec) (o i64)) -> dwc/DwSelVec
     (if (fx>= i n)
       (dwc/make-dwselvec out o)
       (let ((pk (i64-vec-ref pk-vec i)))
-        (if (has sup pk)
-          (filter-unsuppressed-pks pk-vec sup (fx+ i 1) n out o)
-          (filter-unsuppressed-pks pk-vec sup (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))))))
+        (if (and (fixnump pk) (fx>= pk mn) (fx<= pk mx) (fx= (u8-vec-ref tab (fxand pk (fx- (len tab) 1))) 1)
+                 (or (null sup) (has sup pk)))
+          (filter-unsuppressed-pks pk-vec mn mx tab sup (fx+ i 1) n out o)
+          (filter-unsuppressed-pks pk-vec mn mx tab sup (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))))))
 
-  ;; Filter chunks [ci..nc) of a stripe, dropping rows whose i64 PK is in sup.
-  (def- filter-stripe-chunks ((chs (pvec dwc/DwChunk)) (pk-idx i64) (proj (pvec i64)) (sup (map i64 bool))
-                              (ci i64) (nc i64) (acc (pvec dwc/DwChunk))) -> (pvec dwc/DwChunk)
+  ;; Filter chunks [ci..nc) of a stripe, dropping rows whose i64 PK is in ks.
+  (def- filter-stripe-chunks ((chs (pvec dwc/DwChunk)) (pk-idx i64) (proj (pvec i64)) (mn i64) (mx i64) (tab u8-vec)
+                              (sup (? (map i64 bool))) (ci i64) (nc i64) (acc (pvec dwc/DwChunk))) -> (pvec dwc/DwChunk)
     (if (fx>= ci nc)
       acc
       (let* ((ch (pvec-ref chs ci)) (nrows (dwc/dwchunk-rows ch))
-             (pk-col (pvec-ref (dwc/dwchunk-cols ch) pk-idx)))
+             (pk-col (chunk-col ch pk-idx)))
         (match pk-col
           ((dwc/ChunkI64 pkv _)
-           (let* ((sel (filter-unsuppressed-pks pkv sup 0 nrows (i32-vec-make nrows 0) 0))
+           (let* ((sel (filter-unsuppressed-pks pkv mn mx tab sup 0 nrows (i32-vec-make nrows 0) 0))
                   (slen (dwc/dwselvec-len sel)))
              (cond
-               ((fx= slen 0) (filter-stripe-chunks chs pk-idx proj sup (fx+ ci 1) nc acc))
-               ((fx= slen nrows) (filter-stripe-chunks chs pk-idx proj sup (fx+ ci 1) nc (pvec-push acc ch)))
-               (t (filter-stripe-chunks chs pk-idx proj sup (fx+ ci 1) nc
+               ((fx= slen 0) (filter-stripe-chunks chs pk-idx proj mn mx tab sup (fx+ ci 1) nc acc))
+               ((fx= slen nrows) (filter-stripe-chunks chs pk-idx proj mn mx tab sup (fx+ ci 1) nc (pvec-push acc ch)))
+               (t (filter-stripe-chunks chs pk-idx proj mn mx tab sup (fx+ ci 1) nc
                                         (pvec-push acc (dwes/dw-materialize-chunk ch proj sel)))))))
-          (_ (filter-stripe-chunks chs pk-idx proj sup (fx+ ci 1) nc (pvec-push acc ch)))))))
+          (_ (filter-stripe-chunks chs pk-idx proj mn mx tab sup (fx+ ci 1) nc (pvec-push acc ch)))))))
 
-  ;; Filter base stripes [si..ns), skipping stripes whose PK zone map cannot overlap [mn..mx].
-  (def- filter-base-stripes ((sc dws/DwSchema) (stripes (pvec dwc/DwStripe)) (pk-idx i64)
-                             (proj (pvec i64)) (sup (map i64 bool)) (mn i64) (mx i64)
-                             (si i64) (ns i64) (acc (pvec dwc/DwStripe))) -> (pvec dwc/DwStripe)
+  ;; Filter base stripes [si..ns), skipping stripes whose PK zone map cannot overlap the bounds [mn..mx] of ks. The first
+  ;; stripe that may overlap builds the table tab and, when that is not exact, the set sup. Past 1 KiB the table takes
+  ;; fewer than 8 bytes per delete and per row of that stripe, so clearing it stays cheap next to the scan.
+  (def- filter-base-stripes ((sc dws/DwSchema) (stripes (pvec dwc/DwStripe)) (pk-idx i64) (ks (list i64)) (mn i64) (mx i64)
+                             (tab (? u8-vec)) (sup (? (map i64 bool))) (si i64) (ns i64)
+                             (acc (pvec dwc/DwStripe))) -> (pvec dwc/DwStripe)
     (if (fx>= si ns)
       acc
       (let* ((st (pvec-ref stripes si)) (zm (pvec-ref (dwc/dwstripe-zones st) pk-idx))
              (may-hit (dwc/dw-zone-may-match zm (dwc/ZmBetween) (dws/DwValI64 mn) (dws/DwValI64 mx))))
         (if (not may-hit)
-          (filter-base-stripes sc stripes pk-idx proj sup mn mx (fx+ si 1) ns (pvec-push acc st))
-          (let* ((chs (dwc/dwstripe-chunks st))
-                 (fchs (filter-stripe-chunks chs pk-idx proj sup 0 (pvec-len chs) (pvec-empty))))
-            (if (fx= (pvec-len fchs) 0)
-              (filter-base-stripes sc stripes pk-idx proj sup mn mx (fx+ si 1) ns acc)
-              (let ((st2 (dwc/dw-stripe-from-chunks (i64-vec-make 0 0) sc fchs 0)))
-                (filter-base-stripes sc stripes pk-idx proj sup mn mx (fx+ si 1) ns (pvec-push acc st2)))))))))
+          (filter-base-stripes sc stripes pk-idx ks mn mx tab sup (fx+ si 1) ns (pvec-push acc st))
+          (let* ((chs (dwc/dwstripe-chunks st)) (span (fx- mx mn))
+                 (tab1 (if (null tab)
+                         (mark-pks ks (u8-vec-make (del-table-size 1024 span (fxshl (fx+ (len ks) (dwc/dwstripe-rows st)) 2)) 0))
+                         tab))
+                 (sup1 (if (or (not (null sup)) (and (fx>= span 0) (fx< span (len tab1))))
+                         sup
+                         (put-pks ks (map))))
+                 (fchs (filter-stripe-chunks chs pk-idx (make-all-proj 0 (dws/dw-schema-col-count sc) (pvec-empty))
+                                             mn mx tab1 sup1 0 (pvec-len chs) (pvec-empty))))
+            (filter-base-stripes sc stripes pk-idx ks mn mx tab1 sup1 (fx+ si 1) ns
+                                 (if (fx= (pvec-len fchs) 0)
+                                   acc
+                                   (pvec-push acc (dwc/dw-stripe-from-chunks (i64-vec-make 0 0) sc fchs 0)))))))))
 
   ;; Materialize an immutable DwTable applying merge-on-read CDC suppression and compacting live deltas.
   (def htap-materialize-dw ((view HtapView)) -> (res/Result dwc/DwTable dws/DwErr)
@@ -420,20 +421,15 @@
       (if (and (null p-rows) (fx= (pvec-len p-dels) 0))
         (res/Ok base-tbl)
         (let ((sc (dwc/dwtable-schema base-tbl)))
-          (try-ok ((live-deltas (dwb/dw-cdc-merge-on-read sc p-rows p-dels)))
-            (let* ((pk-cols (dws/dwschema-pk-cols sc))
-                    (pk-idx (if (fx> (pvec-len pk-cols) 0) (pvec-ref pk-cols 0) 0))
-                    (sup-info (collect-suppressed-i64-pks p-dels (htapview-base-snap-tx view)
-                                                          0 (pvec-len p-dels) (map) 0 0 0))
-                    (sup-cnt (vec-ref sup-info 3))
+          (try-ok ((live-deltas (if (null p-rows) (res/Ok nil) (dwb/dw-cdc-merge-on-read sc p-rows p-dels))))
+            (let* ((ks (collect-suppressed-i64-pks p-dels (htapview-base-snap-tx view) 0 (pvec-len p-dels) nil))
                     (base-stripes (dwc/dwtable-stripes base-tbl))
-                    (proj (make-all-proj 0 (dws/dw-schema-col-count sc) (pvec-empty)))
                     (kept-stripes
-                      (if (fx= sup-cnt 0)
+                      (if (null ks)
                         base-stripes
-                        (filter-base-stripes sc base-stripes pk-idx proj (vec-ref sup-info 0)
-                                             (vec-ref sup-info 1) (vec-ref sup-info 2)
-                                             0 (pvec-len base-stripes) (pvec-empty)))))
+                        (let ((bs (pk-bounds (cdr ks) (car ks) (car ks))))
+                          (filter-base-stripes sc base-stripes (pk-col-idx sc) ks (car bs) (cdr bs) nil nil
+                                               0 (pvec-len base-stripes) (pvec-empty))))))
                (if (null live-deltas)
                  (res/Ok (dwc/dw-table-from-stripes sc kept-stripes))
                  (let* ((delta-tbl (dwc/dw-build-table-from-rows (i64-vec-make 0 0) sc
@@ -453,44 +449,74 @@
 
   ;; == 4. Vectorized Analytical Queries on HtapView (AlienDW Execution Engine) ==
 
-  ;; Compute combined IntZone bounds across stripes for the dense DirectArray path, which needs non-null keys
-  ;; and values. Returns the dense capacity, 0 when every stripe is empty, or -1 to select the general path.
-  (def- dense-i64-group-cap ((stripes (pvec dwc/DwStripe)) (gcol i64) (vcol i64) (si i64) (ns i64) (mx i64)) -> i64
+  ;; Compute the dense capacity cap of the DirectArray path from the IntZone bounds of stripes [si..ns), which needs
+  ;; integer values and non-null keys in [0, 4096): 0 when every stripe is empty, or -1 to select the general path. Adds
+  ;; nulls, 8192 once a stripe reports NULL values, else 0.
+  (def- dense-i64-group-cap ((stripes (pvec dwc/DwStripe)) (gcol i64) (vcol i64) (si i64) (ns i64) (cap i64)
+                             (nulls i64)) -> i64
     (if (fx>= si ns)
-      (if (fx< mx 0) 0 (fx+ mx 1))
-      (let* ((zms (dwc/dwstripe-zones (pvec-ref stripes si))) (gzm (pvec-ref zms gcol)) (vzm (pvec-ref zms vcol))
-             (v-ok (match vzm ((dwc/IntZone _ _ _ vnc _) (fx= vnc 0)) (_ nil))))
-        (if (not v-ok)
-          -1
-          (match gzm
-            ((dwc/IntZone mn zmx nn gnc _)
-             (cond
-               ((not (fx= gnc 0)) -1)
-               ((fx= nn 0) (dense-i64-group-cap stripes gcol vcol (fx+ si 1) ns mx))
-               ((or (fx< mn 0) (fx>= zmx 4096)) -1)
-               (t (dense-i64-group-cap stripes gcol vcol (fx+ si 1) ns (if (fx> zmx mx) zmx mx)))))
-            (_ -1))))))
+      (fx+ cap nulls)
+      (let ((st (pvec-ref stripes si)))
+        (match (pvec-ref (dwc/dwstripe-zones st) vcol)
+          ((dwc/IntZone _ _ _ vnc _)
+           (match (pvec-ref (dwc/dwstripe-zones st) gcol)
+             ((dwc/IntZone mn mx nn gnc _)
+              (if (or (not (fx= gnc 0)) (and (not (fx= nn 0)) (or (fx< mn 0) (fx>= mx 4096))))
+                -1
+                (dense-i64-group-cap stripes gcol vcol (fx+ si 1) ns (if (and (not (fx= nn 0)) (fx>= mx cap)) (fx+ mx 1) cap)
+                                     (if (fx= vnc 0) nulls 8192))))
+             (_ -1)))
+          (_ -1)))))
 
   ;; True when fixnum a + v leaves the 61-bit range [-2^60, 2^60 - 1], which the exact general SUM reports as
   ;; DwErrOverflow.
   (def- i61-add-overflow-p ((a i64) (v i64)) -> bool
     (if (fx< v 0) (fx< a (fx- -1152921504606846976 v)) (fx> a (fx- 1152921504606846975 v))))
 
-  ;; Tight zero-alloc dense i64-group -> i64-sum loop over one DwChunk. Returns nil to defer to the general
-  ;; path on a NULL key or value, a key outside [0, cap), or (unless the stripe's zone map proves every
-  ;; partial sum fits, safe) a partial SUM leaving the 61-bit range.
-  (def- direct-i64-chunk-loop ((gv i64-vec) (gbm (? i64-vec)) (vv i64-vec) (vbm (? i64-vec))
-                               (i i64) (n i64) (cap i64) (safe bool) (cnts !i64-vec) (sums !i64-vec))
-      -> (? (pair i64-vec i64-vec))
+  ;; The dense accumulator acc has three lanes per group g from 3g on: the SUM over the current chunk (0 between chunks),
+  ;; the SUM over the finished ones, and a tag, 3 once the group holds a value and 1 while it holds nothing but NULLs.
+
+  ;; Set the last lane 3cap of acc, which defers the query to the general path.
+  (def- defer-dense ((cap i64) (acc !i64-vec)) -> !i64-vec (i64-vec-set acc (fx* cap 3) 1))
+
+  ;; Move the chunk SUMs of a chunk of rows keys gv into the finished ones, deferring when one leaves the 61-bit range.
+  ;; Visits the groups of its rows [i..) or all cap groups, whichever are fewer.
+  (def- merge-groups ((gv i64-vec) (rows i64) (i i64) (cap i64) (acc !i64-vec)) -> !i64-vec
+    (if (fx>= i (if (fx< rows cap) rows cap))
+      acc
+      (let* ((g (if (fx< rows cap) (i64-vec-ref gv i) i)) (k (fx+ g (fxshl g 1)))
+             (v (i64-vec-ref acc k)) (s (i64-vec-ref acc (fx+ k 1))))
+        (if (i61-add-overflow-p s v)
+          (defer-dense cap acc)
+          (merge-groups gv rows (fx+ i 1) cap (i64-vec-set (i64-vec-set acc k 0) (fx+ k 1) (fx+ s v)))))))
+
+  ;; Tight zero-alloc dense i64-group -> i64-sum loop over one DwChunk of non-null keys and values when no partial sum
+  ;; can overflow. A key outside [0, cap) defers.
+  (def- direct-i64-chunk-loop ((gv i64-vec) (vv i64-vec) (i i64) (n i64) (cap i64) (acc !i64-vec)) -> !i64-vec
     (if (fx>= i n)
-      (cons cnts sums)
-      (let ((g (i64-vec-ref gv i)) (v (i64-vec-ref vv i)))
-        (if (or (not (dwc/dw-valid-get gbm i)) (not (dwc/dw-valid-get vbm i)) (fx< g 0) (fx>= g cap)
-                (and (not safe) (i61-add-overflow-p (i64-vec-ref sums g) v)))
-          nil
-          (let* (((c1 !i64-vec) (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) 1)))
-                 ((s1 !i64-vec) (i64-vec-set sums g (fx+ (i64-vec-ref sums g) v))))
-            (direct-i64-chunk-loop gv gbm vv vbm (fx+ i 1) n cap safe c1 s1))))))
+      (merge-groups gv n 0 cap acc)
+      (let ((g (i64-vec-ref gv i)))
+        (if (or (fx< g 0) (fx>= g cap))
+          (defer-dense cap acc)
+          (let ((k (fx+ g (fxshl g 1))))
+            (direct-i64-chunk-loop gv vv (fx+ i 1) n cap
+                                   (i64-vec-set (i64-vec-set acc k (fx+ (i64-vec-ref acc k) (i64-vec-ref vv i)))
+                                                (fx+ k 2) 3)))))))
+
+  ;; direct-i64-chunk-loop with bitmaps, where a NULL value only marks its group and a NULL key defers. zone-trust is what
+  ;; the zone maps promise: 0 nothing, 1 no NULL value in any stripe, so finding one defers, and 2 also that sums over
+  ;; this stripe fit (stripe-sum-safe-p). Below 2 a partial SUM leaving the 61-bit range defers.
+  (def- checked-i64-chunk-loop ((gv i64-vec) (gbm (? i64-vec)) (vv i64-vec) (vbm (? i64-vec))
+                                (zone-trust i64) (i i64) (n i64) (cap i64) (acc !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      (merge-groups gv n 0 cap acc)
+      (let* ((g (i64-vec-ref gv i)) (ok (dwc/dw-valid-get vbm i)) (v (if ok (i64-vec-ref vv i) 0))
+             (k (if (and (fx>= g 0) (fx< g cap) (dwc/dw-valid-get gbm i) (or ok (fx= zone-trust 0))) (fx+ g (fxshl g 1)) -1)))
+        (if (or (fx< k 0) (and (fx< zone-trust 2) (i61-add-overflow-p (i64-vec-ref acc k) v)))
+          (defer-dense cap acc)
+          (let ((tag (fxor (i64-vec-ref acc (fx+ k 2)) (if ok 3 1))))
+            (checked-i64-chunk-loop gv gbm vv vbm zone-trust (fx+ i 1) n cap
+                                    (i64-vec-set (i64-vec-set acc k (fx+ (i64-vec-ref acc k) v)) (fx+ k 2) tag)))))))
 
   ;; True when the value zone map bounds every |v| by (2^60 - 1) / rows, so no partial sum over the stripe's
   ;; rows can leave the 61-bit range and the per-row overflow check can be skipped.
@@ -501,76 +527,61 @@
          (or (fx<= rows 0) (let ((lim (fx/ 1152921504606846975 rows))) (and (fx<= mx lim) (fx>= mn (fx- 0 lim))))))
         (_ nil))))
 
-  ;; Merge two row-count accumulators into a fresh young vector (counts cannot overflow).
-  (def- merge-i64-cnt ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64) (n i64)) -> i64-vec
-    (if (fx>= i n) out (merge-i64-cnt a b (i64-vec-set out i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) (fx+ i 1) n)))
-
-  ;; Merge two partial-sum accumulators into a fresh young vector, or nil when a sum leaves the 61-bit range.
-  (def- merge-i64-sum ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64) (n i64)) -> (? i64-vec)
-    (cond
-      ((fx>= i n) out)
-      ((i61-add-overflow-p (i64-vec-ref a i) (i64-vec-ref b i)) nil)
-      (t (merge-i64-sum a b (i64-vec-set out i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) (fx+ i 1) n))))
-
-  ;; Fold chunks [ci..nc) for vectorized dense i64 GROUP BY SUM(i64), or nil to use the general path.
+  ;; Fold chunks [ci..nc) of a stripe into acc for vectorized dense i64 GROUP BY SUM(i64), deferring when one needs the
+  ;; general path. A chunk whose columns do not match the schema stands in as one row with the invalid key -1.
   (def- direct-i64-chunks-loop ((chs (pvec dwc/DwChunk)) (ci i64) (nc i64) (gcol i64) (vcol i64) (cap i64)
-                                (safe bool) (tc i64-vec) (ts i64-vec)) -> (? (pair i64-vec i64-vec))
-    (if (fx>= ci nc)
-      (cons tc ts)
-      (let* ((ch (pvec-ref chs ci)) (cols (dwc/dwchunk-cols ch)))
-        (match (pvec-ref cols gcol)
-          ((dwc/ChunkI64 gv gbm)
-           (match (pvec-ref cols vcol)
-             ((dwc/ChunkI64 vv vbm)
-              (let ((pr (direct-i64-chunk-loop gv gbm vv vbm 0 (dwc/dwchunk-rows ch) cap safe
-                                               (i64-vec-make cap 0) (i64-vec-make cap 0))))
-                (if (null pr)
-                  nil
-                  (let ((ts2 (merge-i64-sum ts (cdr pr) (i64-vec-make cap 0) 0 cap)))
-                    (if (null ts2)
-                      nil
-                      (direct-i64-chunks-loop chs (fx+ ci 1) nc gcol vcol cap safe
-                                              (merge-i64-cnt tc (car pr) (i64-vec-make cap 0) 0 cap) ts2))))))
-             (_ nil)))
-          (_ nil)))))
-
-  ;; Fold stripes [si..ns) for vectorized dense i64 GROUP BY SUM(i64), or nil to use the general path.
-  (def- direct-i64-stripes-loop ((stripes (pvec dwc/DwStripe)) (si i64) (ns i64) (gcol i64) (vcol i64) (cap i64)
-                                 (tc i64-vec) (ts i64-vec)) -> (? (pair i64-vec i64-vec))
-    (if (fx>= si ns)
-      (cons tc ts)
-      (let* ((st (pvec-ref stripes si)) (chs (dwc/dwstripe-chunks st))
-             (pr (direct-i64-chunks-loop chs 0 (pvec-len chs) gcol vcol cap (stripe-sum-safe-p st vcol) tc ts)))
-        (if (null pr) nil (direct-i64-stripes-loop stripes (fx+ si 1) ns gcol vcol cap (car pr) (cdr pr))))))
-
-  ;; Drain non-empty dense group sums in ascending key order as (DwValI64 . DwValI64) pairs.
-  (def- drain-direct-i64 ((cnts i64-vec) (sums i64-vec) (i i64) (cap i64)
-                          (acc (list (pair dws/DwVal dws/DwVal)))) -> (list (pair dws/DwVal dws/DwVal))
-    (cond
-      ((fx>= i cap) (reverse acc))
-      ((fx> (i64-vec-ref cnts i) 0)
-       (drain-direct-i64 cnts sums (fx+ i 1) cap
-                         (cons (cons (dws/DwValI64 i) (dws/DwValI64 (i64-vec-ref sums i))) acc)))
-      (t (drain-direct-i64 cnts sums (fx+ i 1) cap acc))))
-
-  ;; Extract projected 2-column DwChunks into row list for general dw-exec-agg-general fallback.
-  (def- chunk-to-2col-rows ((ch dwc/DwChunk) (ty0 dws/DwType) (ty1 dws/DwType) (i i64) (n i64)
-                            (acc (list (pvec dws/DwVal)))) -> (list (pvec dws/DwVal))
-    (if (fx>= i n)
+                                (zone-trust i64) (acc !i64-vec)) -> !i64-vec
+    (if (or (fx>= ci nc) (fx= (i64-vec-ref acc (fx* cap 3)) 1))
       acc
-      (let* ((cols (dwc/dwchunk-cols ch)) (v0 (dwc/dw-col-val-at ty0 (pvec-ref cols 0) i))
-             (v1 (dwc/dw-col-val-at ty1 (pvec-ref cols 1) i))
-             (row (pvec-push (pvec-push (pvec-empty) v0) v1)))
-        (chunk-to-2col-rows ch ty0 ty1 (fx+ i 1) n (cons row acc)))))
+      (let* ((ch (pvec-ref chs ci)) (rows (dwc/dwchunk-rows ch)))
+        (direct-i64-chunks-loop chs (fx+ ci 1) nc gcol vcol cap zone-trust
+                                (match (chunk-col ch gcol)
+                                  ((dwc/ChunkI64 gv gbm)
+                                   (match (chunk-col ch vcol)
+                                     ((dwc/ChunkI64 vv vbm)
+                                      (if (and (fx= zone-trust 2) (null gbm) (null vbm))
+                                        (direct-i64-chunk-loop gv vv 0 rows cap acc)
+                                        (checked-i64-chunk-loop gv gbm vv vbm zone-trust 0 rows cap acc)))
+                                     (_ (direct-i64-chunk-loop (i64-vec-make 1 -1) gv 0 1 cap acc))))
+                                  (_ (direct-i64-chunk-loop (i64-vec-make 1 -1) (i64-vec-make 1 0) 0 1 cap acc)))))))
 
-  ;; Flatten materialized 2-column DwChunks into a row list.
-  (def- chunks-to-2col-rows ((chs (pvec dwc/DwChunk)) (ty0 dws/DwType) (ty1 dws/DwType)
-                             (ci i64) (nc i64) (acc (list (pvec dws/DwVal)))) -> (list (pvec dws/DwVal))
+  ;; Fold stripes [si..ns) into acc for vectorized dense i64 GROUP BY SUM(i64). no-nulls tells that no zone map reports a
+  ;; NULL value.
+  (def- direct-i64-stripes-loop ((stripes (pvec dwc/DwStripe)) (si i64) (ns i64) (gcol i64) (vcol i64) (cap i64)
+                                 (no-nulls bool) (acc !i64-vec)) -> !i64-vec
+    (if (fx>= si ns)
+      acc
+      (let* ((st (pvec-ref stripes si)) (chs (dwc/dwstripe-chunks st)))
+        (direct-i64-stripes-loop stripes (fx+ si 1) ns gcol vcol cap no-nulls
+                                 (direct-i64-chunks-loop chs 0 (pvec-len chs) gcol vcol cap
+                                                         (cond ((not no-nulls) 0) ((stripe-sum-safe-p st vcol) 2) (t 1)) acc)))))
+
+  ;; Drain the dense groups [0..g] of acc in ascending key order as (DwValI64 . DwValI64 or DwValNull) pairs.
+  (def- drain-direct-i64 ((acc i64-vec) (g i64) (out (list (pair dws/DwVal dws/DwVal))))
+      -> (list (pair dws/DwVal dws/DwVal))
+    (if (fx< g 0)
+      out
+      (let* ((k (fx+ g (fxshl g 1))) (tag (i64-vec-ref acc (fx+ k 2))))
+        (drain-direct-i64 acc (fx- g 1)
+                          (if (fx= tag 0)
+                            out
+                            (cons (cons (dws/DwValI64 g)
+                                        (if (fx= tag 1) (dws/DwValNull) (dws/DwValI64 (i64-vec-ref acc (fx+ k 1)))))
+                                  out))))))
+
+  ;; Extract rows [i..) of projected 2-column DwChunks [ci..nc) into a row list for the general dw-exec-agg-general
+  ;; fallback.
+  (def- chunks-to-2col-rows ((chs (pvec dwc/DwChunk)) (ty0 dws/DwType) (ty1 dws/DwType) (ci i64) (nc i64) (i i64)
+                             (acc (list (pvec dws/DwVal)))) -> (list (pvec dws/DwVal))
     (if (fx>= ci nc)
       (reverse acc)
       (let ((ch (pvec-ref chs ci)))
-        (chunks-to-2col-rows chs ty0 ty1 (fx+ ci 1) nc
-                             (chunk-to-2col-rows ch ty0 ty1 0 (dwc/dwchunk-rows ch) acc)))))
+        (if (fx>= i (dwc/dwchunk-rows ch))
+          (chunks-to-2col-rows chs ty0 ty1 (fx+ ci 1) nc 0 acc)
+          (chunks-to-2col-rows chs ty0 ty1 ci nc (fx+ i 1)
+                               (cons (pvec-push (pvec-push (pvec-empty) (dwc/dw-col-val-at ty0 (chunk-col ch 0) i))
+                                                (dwc/dw-col-val-at ty1 (chunk-col ch 1) i))
+                                     acc))))))
 
   ;; Convert dw-exec-agg-general 2-column output rows into (group-val . sum-val) pairs.
   (def- agg-rows->pairs ((rows (list (pvec dws/DwVal))) (acc (list (pair dws/DwVal dws/DwVal))))
@@ -586,24 +597,25 @@
       (let* ((sc (dwc/dwtable-schema tbl)) (ncols (dws/dw-schema-col-count sc)))
          (if (or (fx< group-col 0) (fx>= group-col ncols) (fx< val-col 0) (fx>= val-col ncols))
            (res/Err (dws/DwErrInvalidArg "group-col or val-col out of bounds"))
-           (let* ((gty (dws/dwcoldef-type (pvec-ref (dws/dwschema-cols sc) group-col)))
-                  (vty (dws/dwcoldef-type (pvec-ref (dws/dwschema-cols sc) val-col)))
+           (let* ((gty (col-type sc group-col))
+                  (vty (col-type sc val-col))
                   (stripes (dwc/dwtable-stripes tbl))
                   (ns (pvec-len stripes))
-                  (cap (if (and (match gty (dws/DwI64 t) (_ nil)) (match vty (dws/DwI64 t) (_ nil)))
-                         (dense-i64-group-cap stripes group-col val-col 0 ns -1)
-                         -1))
+                  (cap+nulls (if (and (match gty (dws/DwI64 t) (_ nil)) (match vty (dws/DwI64 t) (_ nil)))
+                               (dense-i64-group-cap stripes group-col val-col 0 ns 0 0)
+                               0))
+                  (cap (if (fx< cap+nulls 0) 0 (fxand cap+nulls 8191)))
                   (dense (if (fx> cap 0)
-                           (direct-i64-stripes-loop stripes 0 ns group-col val-col cap
-                                                    (i64-vec-make cap 0) (i64-vec-make cap 0))
+                           (direct-i64-stripes-loop stripes 0 ns group-col val-col cap (fx< cap+nulls 8192)
+                                                    (i64-vec-make (fx+ (fx* cap 3) 1) 0))
                            nil)))
              (cond
                ((fx= ns 0) (res/Ok nil))
-               ((not (null dense)) (res/Ok (drain-direct-i64 (car dense) (cdr dense) 0 cap nil)))
+               ((and (not (null dense)) (fx= (i64-vec-ref dense (fx* cap 3)) 0)) (res/Ok (drain-direct-i64 dense (fx- cap 1) nil)))
                (t
                 (let ((proj (pvec-push (pvec-push (pvec-empty) group-col) val-col)))
                   (try-ok ((chs (dwes/dw-scan-table-filtered tbl proj nil)))
-                    (let* ((rows (chunks-to-2col-rows chs gty vty 0 (pvec-len chs) nil))
+                    (let* ((rows (chunks-to-2col-rows chs gty vty 0 (pvec-len chs) 0 nil))
                             (gcs (pvec-push (pvec-empty) 0))
                             (aggs (pvec-push (pvec-empty) (dwp/make-dwaggspec (dwp/AggSum) 1 nil "sum_val"))))
                        (try-ok ((out-rows (dwea/dw-exec-agg-general rows gcs aggs)))
