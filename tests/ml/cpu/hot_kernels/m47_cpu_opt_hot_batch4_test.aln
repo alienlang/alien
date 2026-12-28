@@ -748,23 +748,37 @@
     (chk (cat label " rc=" (str rc) " out=" out " err=" err)
          (and (fx= rc 0) (fx>= (len out) (len expected)) (string-eq-at out (fx- (len out) (len expected)) expected)))))
 
-;; Tests llama3_serve directly plus tp4_oai_server, recsys_serve_cli & private f64-quantiles-50-99 / collect-rrs probes in parallel.
-(def- test-oai-cli-llama3! () -> bool (!io !fs !fs-ro !exec !actors !try)
+;; Probe program for the private f64-quantiles-50-99 of recsys_quant_overarch.
+(def- rqo-probe-src () -> str !fs-ro
+  (splice-priv-probe "lib/ml/recsys_core_mods/recsys_quant_overarch.aln" "ml.recsys_quant_overarch"
+                     "m47-q-probe" (rqo-quantiles-probe-body)))
+
+;; Probe program for the private collect-rrs of tp4_awq_engine.
+(def- rrs-probe-src () -> str !fs-ro
+  (splice-priv-probe "lib/ml/models_mods/tp4_awq_engine.aln" "ml.tp4_awq_engine" "m47-rrs-probe" (awq-rrs-probe-body)))
+
+;; Tests llama3_serve directly and checks that both private probes still splice into the live modules.
+(def- test-llama3-and-splices () -> bool (!io !fs-ro)
   (let* ((cfg-json "{\"hidden_size\":128,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"intermediate_size\":256,\"vocab_size\":1024,\"rms_norm_eps\":1e-5,\"rope_theta\":500000.0,\"tie_word_embeddings\":true}")
          (pc (l3/l3-parse-config-json cfg-json)))
     (chk "l3 parse config ok" (eq (car pc) 'ok))
     (chk "l3 param-count > 0" (fx> (l3/l3-param-count (car (cdr pc))) 0))
     (chk "l3 tie embeddings true" (l3/l3-config-tie-embeddings cfg-json)))
+  (chk "probe programs" (and (fx> (len (rqo-probe-src)) 0) (fx> (len (rrs-probe-src)) 0)))
+  (print "  [PASS] ml.llama3_serve parity")
+  t)
+
+;; Tests tp4_oai_server, recsys_serve_cli & private f64-quantiles-50-99 / collect-rrs with six probe programs, each compiled
+;; and run by its own compiler process at -O2 and at -O1 with a 64 KiB nursery, whatever mode this file runs in.
+(def- test-oai-cli-probes! () -> bool (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "m47_probes"
     (lambda ((td str))
       (let* ((p-oai (sh/path-join td "oai_cli.aln"))
              (p-q (sh/path-join td "rqo_q.aln"))
              (p-r (sh/path-join td "awq_rrs.aln"))
              (_w1 (write-file p-oai (oai-cli-probe-src)))
-             (_w2 (write-file p-q (splice-priv-probe "lib/ml/recsys_core_mods/recsys_quant_overarch.aln" "ml.recsys_quant_overarch"
-                                                     "m47-q-probe" (rqo-quantiles-probe-body))))
-             (_w3 (write-file p-r (splice-priv-probe "lib/ml/models_mods/tp4_awq_engine.aln" "ml.tp4_awq_engine"
-                                                     "m47-rrs-probe" (awq-rrs-probe-body))))
+             (_w2 (write-file p-q (rqo-probe-src)))
+             (_w3 (write-file p-r (rrs-probe-src)))
              (jobs (list (vec "oai-o2" (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" p-oai "--run" "main") nil nil 240)
                          (vec "oai-o1" (list "./build/alien" "-O1" "--gc-size" "65536" "--lib-dir" "lib" "--file" p-oai "--run" "main") nil nil 240)
                          (vec "q-o2" (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" p-q "--run" "main") nil nil 240)
@@ -778,21 +792,37 @@
         (check-probe-res "rqo quantiles -O1+GC64K" (nth 3 rs) "M47_PRIV_OK")
         (check-probe-res "awq collect-rrs -O2" (nth 4 rs) "M47_PRIV_OK")
         (check-probe-res "awq collect-rrs -O1+GC64K" (nth 5 rs) "M47_PRIV_OK"))))
-  (print "  [PASS] ml.tp4_oai_server, ml.recsys_serve_cli, ml.llama3_serve & private helper parity")
+  (print "  [PASS] ml.tp4_oai_server, ml.recsys_serve_cli & private helper parity")
   t)
 
-;; Entry point: runs all 9 parallel --fail-on-opt-fallback gates + all bit-exact & adversarial parity suites.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
-  (print "=== m47_cpu_opt_hot_batch4_test ===")
+;; Runs all 9 parallel --fail-on-opt-fallback gates and requires the exact target count.
+(def- test-opt-gates! () -> bool (!io !fs-ro !exec !actors !try)
   (let* ((specs (opt-hot-specs))
          (res (sh/run-parallel 4 (make-opt-jobs specs nil)))
          (tot (check-opt-results specs res 0)))
-    (chk "exact 72 active @opt-hot targets across 9 modules" (fx= tot 72))
-    (test-recsys-quant-serve!)
-    (test-recsys-quant-overarch!)
-    (test-cpu-emit!)
-    (test-triton!)
-    (test-tp4-awq-engine!)
-    (test-oai-cli-llama3!)
-    (print "M47_CPU_OPT_HOT_BATCH4_OK")
-    0))
+    (chk "exact 72 active @opt-hot targets across 9 modules" (fx= tot 72))))
+
+;; The parity suites that execute inside this process.
+(def- test-in-process! () -> bool (!io !fs-ro !net !try)
+  (test-recsys-quant-serve!)
+  (test-recsys-quant-overarch!)
+  (test-cpu-emit!)
+  (test-triton!)
+  (test-tp4-awq-engine!)
+  (test-llama3-and-splices))
+
+;; Entry point: runs every compiler process (9 gates, 6 probe runs) and all bit-exact & adversarial parity suites.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (print "=== m47_cpu_opt_hot_batch4_test ===")
+  (test-opt-gates!)
+  (test-in-process!)
+  (test-oai-cli-probes!)
+  (print "M47_CPU_OPT_HOT_BATCH4_OK")
+  0)
+
+;; Runs only the in-process suites, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !fs-ro !net !try)
+  (print "[SKIP] m47 compiler checks: 9 @opt-hot gates and 6 probe runs (-O2 and GC64K) not run by this entry, only by main")
+  (test-in-process!)
+  (print "M47_CPU_OPT_HOT_BATCH4_IN_PROCESS_OK")
+  0)
