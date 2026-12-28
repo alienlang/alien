@@ -1,0 +1,39 @@
+;;; Shared exact assertion and formatting helpers for W189 media/font/audio/video parity fixtures.
+(module w
+  (import result :as r)
+  (import str :as s)
+  (export check accepted refused raw hex-of finish)
+
+  ;; Print the observed value, or abort at the named check on mismatch.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name " = " got "\n")
+      (error (cat "wrong " name ": got " got ", expected " want))))
+
+  ;; Require Ok before inspecting the returned value.
+  (def (accepted a) ((name str) (value (r/Result a str))) -> a
+    (match value
+      ((r/Ok v) v)
+      ((r/Err e) (error (cat "wrong " name ": err:" e ", expected Ok")))))
+
+  ;; Require the exact refusal text, not merely any Err.
+  (def (refused a) ((name str) (value (r/Result a str)) (want-err str)) -> str
+    (match value
+      ((r/Err e) (check name (cat "err:" e) (cat "err:" want-err)))
+      ((r/Ok _) (error (cat "wrong " name ": accepted, expected err:" want-err)))))
+
+  ;; Decode fixture hex literals using stdlib str/hex-to-bytes.
+  (def raw ((hex str)) -> str
+    (or (s/hex-to-bytes hex) (error (cat "invalid fixture hex: " hex))))
+
+  ;; Encode a binary string to lowercase hexadecimal.
+  (def- hex-loop ((bs str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (string-length bs)) (strbuf-to-str sb)
+      (let* ((b (byte bs i)) (h (fxshr b 4)) (lo (fxand b 15))
+             ((s1 !strbuf) (strbuf-push-byte! sb (if (fx< h 10) (fx+ h 48) (fx+ h 87)))))
+        (hex-loop bs (fx+ i 1) (strbuf-push-byte! s1 (if (fx< lo 10) (fx+ lo 48) (fx+ lo 87)))))))
+
+  (def hex-of ((bs str)) -> str (hex-loop bs 0 (strbuf-new (fx* 2 (string-length bs)))))
+
+  ;; Print complete transcript only after every check passed.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (write-stdout text) (write-stdout "complete\n") 0))
