@@ -65,6 +65,12 @@
              (jpg-sos '(1 2 0 0 63 0)) (bytes-of '(0 255 208 0))
              (jpg-sos '(1 3 0 0 63 0)) (bytes-of '(0 255 208 0 255 217))))))
 
+  ;; Decodes clean at tight-w before the raw checks, so only the added bytes can push raw over the limit.
+  (def- check-tight-budget ((raw str) (clean str) (sc i64) (lim img/ImageLimits)
+                            (tight-w i64) (gen-w i64) (tag str)) -> i64 (!io)
+    (unwrap-ok (jth/jpeg-decode-scaled-work clean sc lim tight-w) (cat tag " clean at tight budget"))
+    (check-work-err-one raw clean sc lim tight-w gen-w tag))
+
   ;; Seals Wave M1C 3-LLM audit findings: non-8 prog-r5 budget bypass (#1), marker-loop DRI bypass (#2), and DC 2B double-charge (#4).
   (def test-m1c-audit-seal-regressions () -> i64 (!io)
     (let* ((lim (img/image-default-limits))
@@ -82,13 +88,14 @@
            (b422-1c-clean (build-base422-dri-junk 0 nil)) (b422-1c-junk (build-base422-dri-junk 200000 nil))
            ;; Finding #4: exact 3-DC-scan grayscale refinement budget (no 2-byte terminal marker double-charge).
            (jg0 (build-prog-dcref-gray 0 (jpg-sos '(1 1 0 1 63 0)) (bytes-of '(190 255 0 15 255 255)) (bytes-of '(255 217)))))
-      (run-cases! check-work-err-one
+      ;; Clean files cost 6,006 to 21,778 and stay under each tight budget. Files with added bytes cost 119,051 or more.
+      (run-cases! check-tight-budget
         (dc42-ff dc42-clean 2 lim 25000 500000 "audit1a 42dc-ff")
         (dc42-ff dc42-clean 4 lim 25000 500000 "audit1a 42dc-ff")
         (ac20-ff ac20-clean 2 lim 25000 500000 "audit1b 20ac-ff")
         (ac20-ff ac20-clean 4 lim 25000 500000 "audit1b 20ac-ff")
-        (p420-dri-ff p420-dri-clean 8 lim 5000 10000000 "audit2a p420-dri-ff")
-        (p420-dri-00 p420-dri-clean 8 lim 5000 10000000 "audit2a p420-dri-00")
+        (p420-dri-ff p420-dri-clean 8 lim 7000 10000000 "audit2a p420-dri-ff")
+        (p420-dri-00 p420-dri-clean 8 lim 7000 10000000 "audit2a p420-dri-00")
         (p420-ac-dri-00 p420-ac-dri-clean 8 lim 15000 10000000 "audit2a p420-ac-dri-00")
         (b422-junk b422-clean 8 lim 15000 500000 "audit2b b422-dri-junk")
         (b422-1c-junk b422-1c-clean 8 lim 15000 500000 "audit2b b422-1c-dri-junk"))
