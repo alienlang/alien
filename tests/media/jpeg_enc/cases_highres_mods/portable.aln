@@ -1,0 +1,63 @@
+;;; Portable JPEG encoder parity and error regressions.
+
+(module jpeg_enc.cases_highres_mods.portable
+  (export test-portable-parity test-portable-min-size test-portable-errors)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_thumb :as jth)
+  (import jpeg_color :as jc)
+  (import jpeg_enc_geom :as eg)
+  (import jpeg_fdct :as fdct)
+  (import jpeg_enc :as je)
+  (import media_simd_helpers :as simd)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_fast :as c)
+
+  ;; Requires jpeg-encode-portable to return exactly what jpeg-encode-opts returns (bytes or error) for im.
+  (def- chk-portable ((im img/Image) (q i64) (max-out i64)) -> (res/Result str str)
+    (let ((want (je/jpeg-encode-opts im (je/jpeg-enc-opts q 'auto t 0 max-out)))
+          (got (je/jpeg-encode-portable im q max-out)))
+      (if (equal want got) got
+        (error (cat "portable JPEG differs at q=" (str q) " max-out=" (str max-out) " w=" (str (img/image-width im)))))))
+
+  ;; Compares both encoders for im at several qualities, on the tokenized (large cap) and the streaming (cap < 64 KiB) path,
+  ;; and with the cap set exactly to and one byte below the encoded size.
+  (def- chk-portable-image ((im img/Image) (qs (list i64))) -> i64
+    (if (null qs) 0
+      (match (chk-portable im (car qs) 16777216)
+        ((res/Err e) (error (cat "portable JPEG failed: " e)))
+        ((res/Ok bs)
+         (chk-portable im (car qs) 65535)
+         (chk-portable im (car qs) 1024)
+         (if (fx> (len bs) 1024)
+           (match (chk-portable im (car qs) (len bs))
+             ((res/Ok _) (if (res/ok-p (chk-portable im (car qs) (fx- (len bs) 1))) (error "portable JPEG ignores max-out") 0))
+             ((res/Err e) (error (cat "portable JPEG rejects an exact cap: " e))))
+           0)
+         (chk-portable-image im (cdr qs))))))
+
+  ;; jpeg-encode-portable, the entry point of the full Wasm bundle, equals jpeg-encode-opts on smooth and noisy images.
+  (def test-portable-parity ((dims (list (pair i64 i64)))) -> i64
+    (if (null dims) 0
+      (let ((w (car (car dims))) (h (cdr (car dims))) (qs (list 1 50 75 100)))
+        (chk-portable-image (h/make-grad-img w h 3) qs)
+        (chk-portable-image (h/make-grad-img w h 1) qs)
+        (chk-portable-image (h/make-rand-img w h 3 (fx+ w h)) qs)
+        (test-portable-parity (cdr dims)))))
+
+  ;; A flat gray picture is close to the smallest scan that validate-cfg's size check allows, so a stricter check fails here:
+  ;; both encoders accept it at its exact size and refuse it one byte below.
+  (def test-portable-min-size () -> i64
+    (match (img/image-make 640 480 1 8 (u8-vec-make 307200 128))
+      ((res/Err e) (error e))
+      ((res/Ok im) (chk-portable-image im (list 75)))))
+
+  ;; Both encoders reject the same bad options and images with the same text.
+  (def test-portable-errors () -> i64
+    (let ((rgb (h/make-grad-img 16 16 3)) (rgba (h/make-grad-img 16 16 4)))
+      (if (or (res/ok-p (chk-portable rgb 0 65536)) (res/ok-p (chk-portable rgb 101 65536))
+              (res/ok-p (chk-portable rgb 75 1023)) (res/ok-p (chk-portable rgb 75 67108865))
+              (res/ok-p (chk-portable rgba 75 65536)) (res/ok-p (chk-portable (h/make-grad-img 640 480 3) 75 1024)))
+        (error "portable JPEG accepted a bad request") 0)))
+)

@@ -1,0 +1,60 @@
+;;; VP8L palette round trips and R5 pixel-stream round trips.
+
+(module gif_webp.vp8l_cases_mods.roundtrips
+  (export palette-source vp8l-roundtrips vp8l-r5-roundtrips)
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import webp_huffman :as wh)
+  (import webp_pixels :as wp)
+  (import webp_lossless :as webp)
+  (import media_decode :as md)
+  (import bmp :as bmp)
+  (import gif_webp.common :only (all-calls? argb32 bits! clone-u8 err? hex i32s-ok? ok put-bits put-vp8l-hdr! px-eq?
+            raster? rasters-ok? rgb32 rgba rgba32 vp8l-hash1 vp8l-raw-subimage vp8l-wrap when-ok))
+
+  ;; Builds a two-row palette pattern with RGB values under zero alpha, including partial alpha.
+  (def palette-source ((n i64) (i i64) (count i64) (out !strbuf)) -> str
+    (if (fx= i count) (strbuf-to-str out)
+      (let ((k (fx- i (fx* (fx/ i n) n))))
+        (palette-source n (fx+ i 1) count
+          (c/push-u32le out (rgba32 k (fxand (fx* 29 k) 255) (fxand (fx* 13 k) 255) (fxand (fx* 91 k) 255)))))))
+
+  ;; Tests both encoder transforms and the four palette bundling widths, including partial final bytes in each row.
+  (def vp8l-roundtrips ((sizes (list i64))) -> bool
+    (if (null sizes) t
+      (let* ((src (palette-source (car sizes) 0 407 (strbuf-new 1628))) (im (rgba 37 11 src)) (lim (c/codec-default-limits))
+             (pal (ok (webp/webp-lossless-encode-opts im t lim)))
+             (green (ok (webp/webp-lossless-encode-opts im nil lim))))
+        (and (rasters-ok? ((webp/webp-lossless-decode pal) 37 11 4 8 src)
+                          ((webp/webp-lossless-decode green) 37 11 4 8 src))
+             (vp8l-roundtrips (cdr sizes))))))
+
+  ;; Builds an n-pixel RGBA source of width w: kind 0 gray ramp (G-only prefix groups), 1 opaque RGB waves (G+R and
+  ;; constant-alpha groups), 2 sparse noise over a flat field (long Huffman codes through secondary tables), 3 tiles (LZ77).
+  (def- r5-src ((kind i64) (w i64) (i i64) (n i64) (seed i64) (out !strbuf)) -> str
+    (if (fx= i n)
+      (strbuf-to-str out)
+      (let* ((x (fx- i (fx* (fx/ i w) w))) (y (fx/ i w))
+             (s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+             (v (cond
+                  ((fx= kind 0) (let ((g (fxand (fx+ x (fx* 3 y)) 255))) (rgb32 g g g)))
+                  ((fx= kind 1) (rgb32 (fxand (fx* x 5) 255) (fxand (fx+ x y) 255) (fxand (fx* y 7) 255)))
+                  ((fx= kind 2) (if (fx= (fxand s1 15) 0) (fxand (fxshr s1 3) 4294967295) 2155905152))
+                  (t (let ((k (fxand (fx+ (fx/ x 4) (fx/ y 4)) 7)))
+                       (rgba32 (fx* k 31) (fx* k 57) 0 (fxand (fx* k 91) 255)))))))
+        (r5-src kind w (fx+ i 1) n s1 (c/push-u32le out v)))))
+
+  ;; The R5 flt=17 whole-image pixel-stream decoder (x86-64 leaf, AArch64 port, or exact library fallback) must round-trip
+  ;; >= 16384-pixel lossless images of every prefix-group kind, with and without the palette transform, byte for byte.
+  (def vp8l-r5-roundtrips ((kinds (list i64))) -> bool
+    (if (null kinds)
+      t
+      (let* ((src (r5-src (car kinds) 160 0 20480 (fx+ 7 (car kinds)) (strbuf-new 81920)))
+             (im (rgba 160 128 src)) (lim (c/codec-default-limits)))
+        (and (rasters-ok?
+               ((webp/webp-lossless-decode (ok (webp/webp-lossless-encode-opts im t lim))) 160 128 4 8 src)
+               ((webp/webp-lossless-decode (ok (webp/webp-lossless-encode-opts im nil lim))) 160 128 4 8 src))
+             (vp8l-r5-roundtrips (cdr kinds))))))
+
+)
