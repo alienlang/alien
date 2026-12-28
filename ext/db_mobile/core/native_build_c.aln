@@ -1,0 +1,317 @@
+;;; ext/db_mobile/core/native_build_c.aln -- What a C header declares and what a C source defines and calls on one target.
+;;; Usage: (import native_build_c :as c)   ; with --lib-dir ext/db_mobile/core
+;;;
+;;; native_build_kit.aln compares symbols of objects with C text that this host may not be able to compile, such as the Apple
+;;; code. This pure module reads that text the way a C compiler does: it joins continued lines, drops comments and
+;;; literals, follows #if, and then reads tokens.
+;;;
+;;; Scope: it reads our own C headers and sources to find ordinary drift, which is a missing, renamed, doubled or wrongly
+;;; visible function, or a lost constructor. It does not expand macros or open included files, and it does not prove that a
+;;; constructor runs when an Apple program starts. adm_core.c may go only after a real Apple build and start test confirms
+;;; that the CRC32C instructions are switched on.
+;;;
+;;; A macro call could declare anything, so it is an error where a declaration stands: a call without a type before it, and
+;;; everywhere outside of function bodies and static assertions a call of a name that the same text defines with
+;;; #define NAME(. The caller hands in one set of names, shared by every read of a header and of a C source, collected
+;;; once from all headers of the folder with function-macros, so a macro of one header is refused in the others.
+;;;
+;;; A condition that depends on something else than the target (a macro of a system header, a comparison) is undecided.
+;;; The caller says whether such lines count. Text that doesn't balance is an error, so nothing is dropped in silence.
+
+(module native_build_c
+  (import result :as r)
+  (import str :as s)
+  (export Code CFn cfn-name cfn-local cfn-start cfn-body Names function-macros names-union tokens functions calls-p)
+
+  ;; A list of tokens or lines.
+  (type Words (list str))
+
+  ;; What is known of each macro: 1 or 0 is its value, -1 means not defined, and 2 or no entry means unknown.
+  (type Macros (map str i64))
+
+  ;; Names of function-like macros.
+  (type Names (map str bool))
+
+  ;; The tokens of a C text, and the function-like macros that it defines on some line that may count.
+  (struct Code (words Words) (macros Names))
+
+  ;; ---- Comments and literals. ----
+
+  ;; True for a byte of a C identifier or number.
+  (def- word-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+
+  ;; Offset after the literal with quote q whose text goes on at i, or -1 for one that does not end on its line.
+  (def- literal-end ((txt str) (i i64) (q i64)) -> i64
+    (cond ((or (fx>= i (len txt)) (fx= (byte txt i) 10)) -1)
+          ((fx= (byte txt i) q) (fx+ i 1))
+          (t (literal-end txt (fx+ i (if (and (fx= (byte txt i) 92) (not (string-eq-at txt i "\\\n"))) 2 1)) q))))
+
+  ;; txt with a space for each comment and "" for each literal. The text from offset from to i is still to be copied.
+  (def- strip ((txt str) (i i64) (from i64) (acc Words)) -> (r/Result str str)
+    (if (fx>= i (len txt))
+      (r/Ok (string-join (reverse (cons (sub txt from (len txt)) acc)) ""))
+      (let ((b (byte txt i)))
+        (cond
+          ((string-eq-at txt i "/*")
+           (let ((e (string-find txt "*/" (fx+ i 2))))
+             (if (fx< e 0) (r/Err "a comment has no end") (strip txt (fx+ e 2) (fx+ e 2) (cons " " (cons (sub txt from i) acc))))))
+          ((string-eq-at txt i "//")
+           (let* ((q (string-find txt "\n" i)) (e (if (fx< q 0) (len txt) q))) (strip txt e e (cons (sub txt from i) acc))))
+          ((or (fx= b 34) (fx= b 39))
+           (let ((e (literal-end txt (fx+ i 1) b)))
+             (if (fx< e 0) (r/Err "a literal does not end on its line") (strip txt e e (cons "\"\"" (cons (sub txt from i) acc))))))
+          (t (strip txt (fx+ i 1) from acc))))))
+
+  ;; Offset after the word that goes on at i.
+  (def- word-end ((txt str) (i i64)) -> i64
+    (if (and (fx< i (len txt)) (word-byte-p (byte txt i))) (word-end txt (fx+ i 1)) i))
+
+  ;; The words and single other characters of txt from i on.
+  (def- lex ((txt str) (i i64) (acc Words)) -> Words
+    (cond ((fx>= i (len txt)) (reverse acc))
+          ((fx<= (byte txt i) 32) (lex txt (fx+ i 1) acc))
+          (t (let ((e (if (word-byte-p (byte txt i)) (word-end txt i) (fx+ i 1)))) (lex txt e (cons (sub txt i e) acc))))))
+
+  ;; Offset of the first byte of txt from i on that is no blank.
+  (def- blank-end ((txt str) (i i64)) -> i64
+    (if (and (fx< i (len txt)) (fx<= (byte txt i) 32)) (blank-end txt (fx+ i 1)) i))
+  ;; The macro that the #define line ln defines as function-like, or "". The "(" must follow its name without a space.
+  (def- function-macro ((ln str)) -> str
+    (let* ((b (blank-end ln (word-end ln (blank-end ln 1)))) (e (word-end ln b))) (if (string-eq-at ln e "(") (sub ln b e) "")))
+
+  ;; First token of ts, or "".
+  (def- first ((ts Words)) -> str (if (null ts) "" (car ts)))
+  ;; First token after the first one, or "".
+  (def- second ((ts Words)) -> str (if (null ts) "" (first (cdr ts))))
+  ;; ts without its first n tokens.
+  (def- skip ((ts Words) (n i64)) -> Words (if (or (null ts) (fx= n 0)) ts (skip (cdr ts) (fx- n 1))))
+  ;; True for an identifier.
+  (def- name-p ((w str)) -> bool
+    (and (not (equal w "")) (word-byte-p (byte w 0)) (not (and (fx>= (byte w 0) 48) (fx<= (byte w 0) 57)))))
+
+  ;; Lines of ls that define a function-like macro, with those of acc. Each line is free of comments and literals.
+  (def- macro-names ((ls Words) (acc Names)) -> Names
+    (if (null ls)
+      acc
+      (let* ((ln (s/trim-left (car ls))) (ts (if (string-eq-at ln 0 "#") (lex ln 1 nil) nil)) (nm (function-macro ln)))
+        (macro-names (cdr ls) (if (and (equal (first ts) "define") (not (equal nm ""))) (put acc nm t) acc)))))
+
+  ;; The function-like macro names that txt defines, on any #define line, whatever condition may say. No include is
+  ;; followed: the caller collects this from every header and hands the union to each read.
+  (def function-macros ((txt str)) -> (r/Result Names str)
+    (match (strip (s/replace-all (s/replace-all txt "\r\n" "\n") "\\\n" "") 0 0 nil)
+      ((r/Err e) (r/Err e))
+      ((r/Ok code) (r/Ok (macro-names (s/split-lines code) (map))))))
+
+  ;; a with b added.
+  (def names-union ((a Names) (b Names)) -> Names (names-union-from (map-keys b) a))
+  (def- names-union-from ((bs Words) (acc Names)) -> Names
+    (if (null bs) acc (names-union-from (cdr bs) (put acc (car bs) t))))
+
+  ;; ---- Conditions. 0 is false, 1 is true and 2 is undecided. ----
+
+  ;; Negation of a condition.
+  (def- not3 ((a i64)) -> i64 (cond ((fx= a 2) 2) ((fx= a 0) 1) (t 0)))
+  ;; Conjunction of two conditions.
+  (def- and3 ((a i64) (b i64)) -> i64 (cond ((or (fx= a 0) (fx= b 0)) 0) ((and (fx= a 1) (fx= b 1)) 1) (t 2)))
+  ;; Disjunction of two conditions.
+  (def- or3 ((a i64) (b i64)) -> i64 (not3 (and3 (not3 a) (not3 b))))
+
+  ;; What is known of macro nm.
+  (def- macro ((ms Macros) (nm str)) -> i64 (if (has ms nm) (get ms nm) 2))
+  ;; Whether macro nm is defined.
+  (def- defined3 ((ms Macros) (nm str)) -> i64
+    (let ((v (macro ms nm))) (cond ((not (name-p nm)) 2) ((fx= v 2) 2) ((fx= v -1) 0) (t 1))))
+
+  ;; Value of a word in a condition. An undefined macro is 0, as in C.
+  (def- word3 ((ms Macros) (w str)) -> i64
+    (cond ((equal w "0") 0) ((equal w "1") 1) ((name-p w) (let ((v (macro ms w))) (if (fx= v -1) 0 v))) (t 2)))
+
+  ;; The condition at the start of ts and the tokens after it. Text of another form stays unread, which cond3 sees.
+  (def- or-expr ((ms Macros) (ts Words)) -> (pair i64 Words) (or-more ms (and-expr ms ts)))
+  ;; Goes on with an || after p.
+  (def- or-more ((ms Macros) (p (pair i64 Words))) -> (pair i64 Words)
+    (if (and (equal (first (cdr p)) "|") (equal (second (cdr p)) "|"))
+      (let ((q (and-expr ms (skip (cdr p) 2)))) (or-more ms (cons (or3 (car p) (car q)) (cdr q))))
+      p))
+  ;; Operands of || .
+  (def- and-expr ((ms Macros) (ts Words)) -> (pair i64 Words) (and-more ms (operand ms ts)))
+  ;; Goes on with an && after p.
+  (def- and-more ((ms Macros) (p (pair i64 Words))) -> (pair i64 Words)
+    (if (and (equal (first (cdr p)) "&") (equal (second (cdr p)) "&"))
+      (let ((q (operand ms (skip (cdr p) 2)))) (and-more ms (cons (and3 (car p) (car q)) (cdr q))))
+      p))
+  ;; A word, defined, a negation or a condition in parentheses.
+  (def- operand ((ms Macros) (ts Words)) -> (pair i64 Words)
+    (let ((w (first ts)))
+      (cond
+        ((equal w "!") (let ((p (operand ms (cdr ts)))) (cons (not3 (car p)) (cdr p))))
+        ((equal w "(") (let ((p (or-expr ms (cdr ts)))) (if (equal (first (cdr p)) ")") (cons (car p) (cdr (cdr p))) (cons 2 ts))))
+        ((not (equal w "defined")) (cons (word3 ms w) (skip ts 1)))
+        ((equal (second ts) "(") (cons (defined3 ms (second (cdr ts))) (skip ts 4)))
+        (t (cons (defined3 ms (second ts)) (skip ts 2))))))
+
+  ;; Value of the whole condition ts.
+  (def- cond3 ((ms Macros) (ts Words)) -> i64 (let ((p (or-expr ms ts))) (if (null (cdr p)) (car p) 2)))
+
+  ;; Condition of directive d with the tokens ts after it.
+  (def- directive3 ((ms Macros) (d str) (ts Words)) -> i64
+    (cond ((equal d "else") 1)
+          ((or (equal d "ifdef") (equal d "elifdef")) (defined3 ms (first ts)))
+          ((or (equal d "ifndef") (equal d "elifndef")) (not3 (defined3 ms (first ts))))
+          (t (cond3 ms ts))))
+
+  ;; An open #if: whether the lines around it count, whether one of its branches so far was taken, and whether #else came.
+  (struct Open (outer bool) (taken i64) (last bool))
+
+  ;; The tokens of the lines that count, and the function-like macros that these lines define, with those of fs. keep says
+  ;; whether lines under an undecided condition count, and on whether the current one does.
+  (def- select ((lines Words) (ms Macros) (keep bool) (on bool) (opens (list Open)) (fs Names) (acc Words)) -> (r/Result Code str)
+    (if (null lines)
+      (if (null opens) (r/Ok (make-code (lex (string-join (reverse acc) "\n") 0 nil) fs)) (r/Err "an #if has no #endif"))
+      (let* ((ln (s/trim-left (car lines))) (ts (if (string-eq-at ln 0 "#") (lex ln 1 nil) nil)) (d (first ts)))
+        (cond
+          ((not (string-eq-at ln 0 "#")) (select (cdr lines) ms keep on opens fs (if on (cons ln acc) acc)))
+          ((member d (list "if" "ifdef" "ifndef"))
+           (let ((v (directive3 ms d (cdr ts)))) (select (cdr lines) ms keep (and on (counts v keep)) (cons (make-open on v nil) opens) fs acc)))
+          ((and (null opens) (member d (list "elif" "elifdef" "elifndef" "else" "endif"))) (r/Err (cat "an #" d " has no #if")))
+          ((equal d "endif") (select (cdr lines) ms keep (open-outer (car opens)) (cdr opens) fs acc))
+          ((member d (list "elif" "elifdef" "elifndef" "else"))
+           (let* ((o (car opens)) (v (directive3 ms d (cdr ts))) (now (and3 (not3 (open-taken o)) v)))
+             (if (open-last o)
+               (r/Err (cat "an #" d " comes after #else"))
+               (select (cdr lines) ms keep (and (open-outer o) (counts now keep))
+                       (cons (make-open (open-outer o) (or3 (open-taken o) v) (equal d "else")) (cdr opens)) fs acc))))
+          ;; The text gives this macro another meaning than the target does.
+          ((and on (member d (list "define" "undef")))
+           (let ((nm (if (equal d "define") (function-macro ln) "")))
+             (select (cdr lines) (put ms (second ts) 2) keep on opens (if (equal nm "") fs (put fs nm t)) acc)))
+          (t (select (cdr lines) ms keep on opens fs acc))))))
+  ;; Whether lines under condition v count.
+  (def- counts ((v i64) (keep bool)) -> bool (or (fx= v 1) (and keep (fx= v 2))))
+
+  ;; The tokens of C text txt that count when the macros are ms. keep says whether lines under an undecided condition do. The
+  ;; function-like macros under such a condition are always in the result, because a call may be one of them. shared holds
+  ;; the names from every header, so a macro of another header is refused here as well.
+  (def tokens ((txt str) (ms Macros) (keep bool) (shared Names)) -> (r/Result Code str)
+    (match (strip (s/replace-all (s/replace-all txt "\r\n" "\n") "\\\n" "") 0 0 nil)
+      ((r/Err e) (r/Err e))
+      ((r/Ok code)
+       (let ((lines (s/split-lines code)))
+         (match (select lines ms t t nil shared nil)
+           ((r/Err e) (r/Err e))
+           ((r/Ok all) (if keep (r/Ok all) (select lines ms nil t nil (code-macros all) nil))))))))
+
+  ;; ---- Declarations. ----
+
+  ;; A function at file scope: whether it is static, whether this declaration makes it a constructor, which runs when the
+  ;; library is loaded, and the tokens from the { of its body on, or nil for one without a body.
+  (struct CFn (name str) (local bool) (start bool) (body Words))
+
+  ;; Position in the declarations: the open brackets, innermost first, as 0 for "(", 1 for the "(" of a declarator like
+  ;; (*f), -1 for the "(" of a static assertion, 2 for "{" and 3 for the "{" of a function body; and of the current
+  ;; declaration, whether it is static, a typedef or a constructor, whether its type came, and which functions it names.
+  (struct Place (open (list i64)) (local bool) (typedef bool) (start bool) (typed bool) (names Words))
+  ;; The start of a declaration.
+  (def- fresh () -> Place (make-place nil nil nil nil nil nil))
+  ;; p with other open brackets, type and functions.
+  (def- at-name ((p Place) (open (list i64)) (typed bool) (names Words)) -> Place
+    (make-place open (place-local p) (place-typedef p) (place-start p) typed names))
+  ;; p with other open brackets.
+  (def- at-open ((p Place) (open (list i64))) -> Place (at-name p open (place-typed p) (place-names p)))
+
+  ;; True iff a function name can come next: only brackets of declarators are open.
+  (def- declarator-p ((open (list i64))) -> bool (or (null open) (and (fx= (car open) 1) (declarator-p (cdr open)))))
+
+  ;; True in a function body or a static assertion, where no declaration at file scope can stand.
+  (def- inner-p ((open (list i64))) -> bool (and (not (null open)) (or (fx= (car open) 3) (fx= (car open) -1) (inner-p (cdr open)))))
+
+  ;; True iff w is one of ws.
+  (def- one-of ((w str) (ws Words)) -> bool (not (null (member w ws))))
+  ;; True for a static assertion.
+  (def- assert-p ((w str)) -> bool (one-of w (list "_Static_assert" "static_assert")))
+  ;; True for __attribute__.
+  (def- attribute-p ((w str)) -> bool (one-of w (list "__attribute__" "__attribute")))
+  ;; Words of a type that a "(" can follow without naming a function.
+  (def- type-p ((w str)) -> bool
+    (one-of w (list "typeof" "__typeof__" "_Atomic" "int" "void" "char" "long" "short" "unsigned" "signed" "float" "double" "bool" "_Bool")))
+  ;; Words of a declaration that are no type.
+  (def- specifier-p ((w str)) -> bool
+    (one-of w (list "extern" "static" "typedef" "inline" "__inline" "__inline__" "register" "_Noreturn" "_Thread_local" "__thread" "__extension__" "const"
+                    "volatile" "restrict")))
+  ;; Words that a "(" can follow without naming a function.
+  (def- operator-p ((w str)) -> bool
+    (or (attribute-p w) (type-p w) (specifier-p w) (assert-p w)
+        (one-of w (list "_Alignas" "alignas" "__declspec" "__asm__" "asm" "_Pragma"))))
+
+  ;; True iff the attribute list ts, with depth brackets open before it, has the attribute constructor. Arguments of
+  ;; attributes are deeper than their names.
+  (def- constructor-p ((ts Words) (depth i64)) -> bool
+    (let ((w (first ts)))
+      (cond ((null ts) nil)
+            ((equal w "(") (constructor-p (cdr ts) (fx+ depth 1)))
+            ((equal w ")") (and (fx> depth 1) (constructor-p (cdr ts) (fx- depth 1))))
+            (t (or (and (fx= depth 2) (one-of w (list "constructor" "__constructor__"))) (constructor-p (cdr ts) depth))))))
+
+  ;; p after the first word of ts, outside of all brackets. A name before a "(" is no type, unless it is a word of one.
+  (def- specify ((p Place) (ts Words)) -> Place
+    (let ((w (car ts)))
+      (make-place nil (or (place-local p) (equal w "static")) (or (place-typedef p) (equal w "typedef"))
+                  (or (place-start p) (and (attribute-p w) (constructor-p (cdr ts) 0)))
+                  (or (place-typed p) (type-p w) (and (name-p w) (not (operator-p w)) (not (equal (second ts) "(")))) (place-names p))))
+
+  ;; Adds the functions of the finished declaration p to acc.
+  (def- finish ((p Place) (names Words) (body Words) (acc (list CFn))) -> (list CFn)
+    (if (or (null names) (place-typedef p))
+      acc
+      (finish p (cdr names) body (cons (make-cfn (car names) (place-local p) (place-start p) body) acc))))
+
+  ;; The functions that code c declares or defines at file scope, in order of the text.
+  (def functions ((c Code)) -> (r/Result (list CFn) str) (walk (code-words c) (code-macros c) "" (fresh) nil))
+
+  ;; functions from ts on, after token prev, at place p, when the function-like macros are ms.
+  (def- walk ((ts Words) (ms Names) (prev str) (p Place) (acc (list CFn))) -> (r/Result (list CFn) str)
+    (if (null ts)
+      (cond ((not (null (place-open p))) (r/Err "a bracket is never closed"))
+            ((not (null (place-names p))) (r/Err (cat "the declaration of " (car (place-names p)) " has no end")))
+            (t (r/Ok (reverse acc))))
+      (let ((w (car ts)) (open (place-open p)) (names (place-names p)))
+        (cond
+          ;; Even after a type: in int DECLARE(f); the function is f and not DECLARE.
+          ((and (has ms w) (equal (second ts) "(") (not (inner-p open))) (r/Err (cat w "(...) calls a macro, and macros are not expanded")))
+          ((equal w "(")
+           (cond
+             ;; int (f)(void) declares f.
+             ((and (declarator-p open) (name-p (second ts)) (equal (second (cdr ts)) ")") (equal (second (skip ts 2)) "("))
+              (walk (skip ts 3) ms (second ts) p acc))
+             ;; In adm_t (*f)(void), the name before the "(" is the type.
+             ((and (declarator-p open) (or (equal (second ts) "*") (equal (second ts) "^")))
+              (walk (cdr ts) ms w (at-name p (cons 1 open) (or (place-typed p) (name-p prev)) names) acc))
+             ((and (declarator-p open) (name-p prev) (not (operator-p prev)))
+              (if (place-typed p)
+                (walk (cdr ts) ms w (at-name p (cons 0 open) t (cons prev names)) acc)
+                (r/Err (cat prev "(...) has no type before it, and macros are not expanded"))))
+             (t (walk (cdr ts) ms w (at-open p (cons (if (assert-p prev) -1 0) open)) acc))))
+          ((equal w "{")
+           (cond ((and (null open) (equal prev "\"")) (r/Err "extern \"C\" { is not C"))
+                 ((and (null open) (not (null names))) (walk (cdr ts) ms w (at-open (fresh) (list 3)) (finish p names ts acc)))
+                 (t (walk (cdr ts) ms w (at-open p (cons 2 open)) acc))))
+          ((or (equal w ")") (equal w "}"))
+           (cond ((or (null open) (not (eq (equal w ")") (fx< (car open) 2)))) (r/Err (cat "a " w " closes nothing")))
+                 (t (walk (cdr ts) ms w (at-open p (cdr open)) acc))))
+          ((not (null open)) (walk (cdr ts) ms w p acc))
+          ((equal w ";") (walk (cdr ts) ms "" (fresh) (finish p names nil acc)))
+          (t (walk (cdr ts) ms w (specify p ts) acc))))))
+
+  ;; True iff the body of function f of code c calls the function nm. A declaration of nm within the body is no call, and
+  ;; neither is a macro of that name. This says nothing about whether the program ever gets there.
+  (def calls-p ((c Code) (f CFn) (nm str)) -> bool (and (not (has (code-macros c) nm)) (calls-from (cfn-body f) nm "" 0)))
+  ;; calls-p from ts on, after token prev, with depth open braces. The body ends with the brace that closes the first one.
+  (def- calls-from ((ts Words) (nm str) (prev str) (depth i64)) -> bool
+    (if (null ts)
+      nil
+      (let ((w (car ts)))
+        (or (and (fx> depth 0) (equal w nm) (equal (second ts) "(") (or (not (name-p prev)) (not (null (member prev (list "return" "else" "do"))))))
+            (and (not (and (equal w "}") (fx= depth 1)))
+                 (calls-from (cdr ts) nm w (cond ((equal w "{") (fx+ depth 1)) ((equal w "}") (fx- depth 1)) (t depth)))))))))

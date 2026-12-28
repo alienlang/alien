@@ -1,0 +1,433 @@
+;;; ext/db_mobile/core/native_build_kit.aln -- How to build and check the Pure-Alien host core of AlienDB Mobile on every target.
+;;; Usage: (import native_build_kit :as nb)   ; with --lib-dir ext/db_mobile/core
+;;;
+;;; The host core (ext/db_mobile/core/native/) implements adm_core.h in place of adm_core.c. This module is pure. It gives
+;;; the compile and link commands of all six targets, and it checks finished ELF and Mach-O objects through the readers in
+;;; `elf` and `macho`, so an x86-64 Linux host can check the Apple and Android objects too. These checks are about names and
+;;; kinds of symbols; they don't replace the link of the target's own linker.
+;;;
+;;; Rules that the commands follow:
+;;; - The core has a runtime of its own (--lib-prefix adm_host_) beside the one of the engine. Never compile both into one library.
+;;; - --lib-tc=r15 is for x86-64 Linux only; the compiler refuses it elsewhere.
+;;; - The core replaces adm_core.c and the walkers of adm_core_s.aln. It needs the adm_ns_* root (adm_native_state.als)
+;;;   and, beside every profile but full, the vector stubs (adm_native_vec_stub.als).
+;;; - Every program needs one engine profile: there is no build of this core like the one of adm_core.c with ADM_NO_NATIVE_ENGINE.
+;;; - Android hides every symbol of the core, because the library exports JNI names only. Apple and Linux keep the ABI visible
+;;;   and hide only the two leaves.
+;;; - A host that unloads the library first makes the calls of unload-calls. App libraries on Android and Apple stay loaded.
+
+(module native_build_kit
+  (import binfmt_wire :as w)
+  (import native_build_c :as c)
+  (import elf :as elf)
+  (import macho :as macho)
+  (import result :as r)
+  (export Kit kit-target Step step-name step-argv Obj obj-name obj-defs
+          targets apple-p android-p kit-for core-steps engine-steps object-path adapter-sources link-argv
+          export-map unload-calls read-object by-contract defined functions declared shared-macros duplicates unresolved host-contract contract-errors provider-errors
+          visibility-errors apple-gaps)
+
+  ;; ---- Targets. ----
+
+  ;; One build: checkout, folder of the core's sources, output folder, target triple, minimum OS version or Android API level,
+  ;; engine profile (local, core, search or full) and whether the seal library is linked.
+  (struct Kit (root str) (native str) (out str) (target str) (version str) (profile str) (seal bool))
+
+  ;; One compile command; it writes <out>/<name>.o.
+  (struct Step (name str) (argv (list str)))
+
+  ;; The supported targets.
+  (def targets () -> (list str)
+    (list "x86-64-linux" "aarch64-linux" "aarch64-linux-android" "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin"))
+
+  (def apple-p ((tgt str)) -> bool (string-eq-at tgt 0 "aarch64-apple-"))
+  (def android-p ((tgt str)) -> bool (equal tgt "aarch64-linux-android"))
+
+  ;; A build with the default OS version of the packagers, or nil for a target or profile that is not supported. native is the
+  ;; folder of the core's sources, nil for the one of the checkout root.
+  (def kit-for ((root str) (native (? str)) (out str) (tgt str) (profile str) (seal bool)) -> (? Kit)
+    (if (or (null (member tgt (targets))) (null (member profile (list "local" "core" "search" "full"))))
+      nil
+      (make-kit root (or native (cat root "/ext/db_mobile/core/native")) out tgt
+                (cond ((android-p tgt) "26") ((equal tgt "aarch64-apple-darwin") "14.0") ((apple-p tgt) "17.0") (t "")) profile seal)))
+
+  ;; ---- Compile commands. ----
+
+  ;; Path of the object that step name writes.
+  (def object-path ((k Kit) (name str)) -> str (cat (kit-out k) "/" name ".o"))
+
+  ;; Step that compiles src with the flags of its kind.
+  (def- step ((k Kit) (name str) (flags (list str)) (src str)) -> Step
+    (let ((tgt (kit-target k)))
+      (make-step name
+        (append (list (cat (kit-root k) "/build/alien") "--target" tgt)
+                (append (cond ((android-p tgt) (list "--android-api" (kit-version k))) ((apple-p tgt) (list "--minos" (kit-version k))) (t nil))
+                        (append (cons "-O2" flags) (list "--file" src "--out-obj" (object-path k name))))))))
+
+  ;; Flags of a --lib object. The Android link collects unused sections and exports nothing of these objects.
+  (def- lib-flags ((k Kit)) -> (list str)
+    (append (list "--strict-types" "--strict-c-abi" "--lib" "--lib-dir" (cat (kit-root k) "/lib"))
+            (if (android-p (kit-target k)) (list "--function-sections" "--hidden") nil)))
+
+  ;; What replaces adm_core.o and adm_core_s.o. The object of the core keeps the name adm_core.
+  (def core-steps ((k Kit)) -> (list Step)
+    (let ((dir (kit-native k)))
+      (append
+        (list (step k "adm_core"
+                    (append (lib-flags k)
+                            (append (list "--lib-prefix" "adm_host_" "--lib-dir" dir)
+                                    (if (equal (kit-target k) "x86-64-linux") (list "--lib-tc=r15") nil)))
+                    (cat dir (if (kit-seal k) "/adm_native_core_seal.aln" "/adm_native_core.aln")))
+              (step k "adm_native_state" (list "--hidden" "--allow-static-mut" "--verify-ir") (cat dir "/adm_native_state.als")))
+        (if (equal (kit-profile k) "full")
+          nil
+          (list (step k "adm_native_vec_stub" (list "--hidden" "--verify-ir") (cat dir "/adm_native_vec_stub.als")))))))
+
+  ;; Every other Alien object of the link: the engine, the codec, the leaves and, when asked for, the seal library.
+  (def engine-steps ((k Kit)) -> (list Step)
+    (let* ((lib (cat (kit-root k) "/lib/db_mobile/")) (core (cat (kit-root k) "/ext/db_mobile/core/")) (apple (apple-p (kit-target k)))
+           (leaf (list "--alien-s" "--hidden" "--verify-ir")))
+      (append
+        (list (step k "adm_engine" (lib-flags k) (cat lib "profile_" (kit-profile k) "_native.aln"))
+              ;; An Apple framework may re-export the codec, which adm_types.h declares.
+              (step k "adm_codec_s" (append (if apple nil (list "--hidden")) (list "--allow-static-mut" "--allow-crc32" "--verify-ir"))
+                    (cat core "adm_codec_s.als"))
+              (step k "adm_core_leaf_s" leaf (cat lib "adm_core_leaf_s.aln"))
+              (step k "adm_store_leaf_s" leaf (cat lib "adm_store_leaf_s.aln"))
+              ;; The Apple hooks call a function of this leaf and check its signature mark at link time.
+              (step k "adm_store_posix_leaf_s" (if apple (append leaf (list "--emit-leaf-sigs")) leaf) (cat core "adm_store_posix_leaf_s.aln")))
+        (append
+          (if apple
+            (list (step k "adm_apple_hooks_s" (list "--hidden" "--verify-ir" "--allow-extern-leaf" "adm_sp_s_boot_take:4")
+                        (cat core "adm_apple_hooks_s.als")))
+            nil)
+          (if (kit-seal k)
+            (list (step k "adm_seal" (append (lib-flags k) (list "--lib-prefix" "adm_seal_")) (cat lib "profile_seal_native.aln")))
+            nil)))))
+
+  ;; ---- Link commands. ----
+
+  (def- object-paths ((k Kit) (steps (list Step))) -> (list str)
+    (if (null steps) nil (cons (object-path k (step-name (car steps))) (object-paths k (cdr steps)))))
+
+  ;; Version script of the Android library, or nil where the link needs none.
+  (def export-map ((tgt str)) -> (? str)
+    (if (android-p tgt) "{\n  global:\n    Java_com_alien_dbmobile_*;\n  local:\n    *;\n};\n" nil))
+
+  ;; The C files of ext/db_mobile/core that every library still has beside the objects of the kit. A file that takes over a duty
+  ;; of adm_core.c belongs here too; apple-gaps gets the text of these files and of no other.
+  (def adapter-sources () -> (list str) (list "adm_store_posix.c"))
+
+  ;; Command that links every object of k and extra (the storage adapter and, on Android, the JNI objects) to out: a static
+  ;; library on Apple, else a shared one. tool is the C compiler driver, or libtool on Apple. map-path holds export-map.
+  (def link-argv ((k Kit) (tool str) (map-path str) (extra (list str)) (out str)) -> (list str)
+    (let ((objs (append (object-paths k (core-steps k)) (append (object-paths k (engine-steps k)) extra))) (tgt (kit-target k)))
+      (cond
+        ((apple-p tgt) (append (list tool "-static" "-o" out) objs))
+        ((android-p tgt)
+         (append (list tool "-shared" "-Wl,-soname,libaliendb_mobile.so" (cat "-Wl,--version-script=" map-path) "-Wl,-z,max-page-size=16384"
+                       "-Wl,-z,noexecstack" "-Wl,-z,relro" "-Wl,-z,now" "-Wl,-z,defs" "-Wl,--gc-sections" "-Wl,--as-needed" "-Wl,--build-id=sha1"
+                       "-o" out)
+                 (append objs (list "-lm" "-llog"))))
+        (t (append (list tool "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack" "-o" out) (append objs (list "-pthread" "-lm" "-ldl")))))))
+
+  ;; C calls, in order, that a host of target tgt makes after the last adm_shell_destroy and before dlclose, when no other
+  ;; thread uses the library any more. nil where the library stays loaded as long as the process.
+  (def unload-calls ((tgt str)) -> (list str)
+    (if (or (apple-p tgt) (android-p tgt))
+      nil
+      (list "adm_host_unload" "adm_host_alien_lib_thread_detach" "adm_host_alien_lib_shutdown")))
+
+  ;; ---- Symbols of a finished object. ----
+
+  ;; A symbol that an object defines for others, by its name for the linker. visible is false for a hidden (ELF) or private
+  ;; external (Mach-O) symbol, which a link of several objects still sees but a loader does not. weak gives way to another
+  ;; definition. kind is "function", "data", "common" (tentative data without a section) or "absolute" (a bare number).
+  (struct Def (name str) (visible bool) (weak bool) (kind str))
+
+  ;; An object: what the linker puts before a C name (nothing, or "_" on Apple), what it defines and what it can't do without,
+  ;; both by linker name. Local symbols and weak references are left out.
+  (struct Obj (name str) (under str) (defs (list Def)) (needs (list str)))
+
+  ;; What the linker puts before a C name on target tgt.
+  (def- under-of ((tgt str)) -> str (if (apple-p tgt) "_" ""))
+
+  ;; C name of the linker name raw in object o, or nil: on Apple, C can't reach a symbol without the leading underscore.
+  (def- c-name ((o Obj) (raw str)) -> (? str)
+    (let ((u (obj-under o))) (if (string-eq-at raw 0 u) (sub raw (len u) (len raw)) nil)))
+
+  ;; Kind of ELF symbol y, which is defined. Only STT_FUNC and STT_GNU_IFUNC in a section with code are functions.
+  (def- elf-kind ((shs (vec elf/ElfShdr)) (y elf/ElfSym)) -> str
+    (let* ((sh (elf/elfsym-shndx y)) (ty (elf/elfsym-type y)) (special (elf/elfsym-special-shndx y)) (in (and (not special) (fx< sh (len shs))))
+           (fl (if in (elf/elfshdr-flags (at shs sh)) 0)))
+      (cond ((and special (fx= sh 65522)) "common")
+            ((not in) "absolute")
+            ((and (or (fx= ty 2) (fx= ty 10)) (fixnump fl) (not (fx= (fxand fl 4) 0))) "function")
+            (t "data"))))
+
+  ;; The symbols of an ELF object from the i-th on. Binding 0 is local and 1 global. The others, of which 2 is weak, let a
+  ;; second definition pass.
+  (def- elf-object ((name str) (shs (vec elf/ElfShdr)) (ys (vec elf/ElfSym)) (i i64) (defs (list Def)) (needs (list str))) -> Obj
+    (if (fx>= i (len ys))
+      (make-obj name "" defs needs)
+      (let* ((y (at ys i)) (nm (elf/elfsym-name y)) (bind (elf/elfsym-bind y)))
+        (cond
+          ((or (fx= bind 0) (equal nm "")) (elf-object name shs ys (fx+ i 1) defs needs))
+          ((fx= (elf/elfsym-shndx y) 0) (elf-object name shs ys (fx+ i 1) defs (if (fx= bind 2) needs (cons nm needs))))
+          (t (elf-object name shs ys (fx+ i 1)
+                         (cons (make-def nm (null (member (elf/elf-sym-vis-name (elf/elfsym-other y)) (list "HIDDEN" "INTERNAL")))
+                                         (not (fx= bind 1)) (elf-kind shs y))
+                               defs)
+                         needs))))))
+
+  ;; Flags of all sections of a Mach-O object in the order that n_sect counts from 1.
+  (def- section-flags ((gs (vec macho/MachoSegment64)) (i i64) (j i64) (acc (list i64))) -> (list i64)
+    (cond ((fx>= i (len gs)) (reverse acc))
+          ((fx>= j (len (macho/machosegment64-sections (at gs i)))) (section-flags gs (fx+ i 1) 0 acc))
+          (t (section-flags gs i (fx+ j 1) (cons (macho/machosection64-flags (at (macho/machosegment64-sections (at gs i)) j)) acc)))))
+
+  ;; Kind of a Mach-O symbol of type kind ty (n_type and 0x0e) in section n of those with flags. 14 is N_SECT, and the flags
+  ;; 0x80000400 say that a section holds instructions.
+  (def- macho-kind ((flags (list i64)) (ty i64) (n i64)) -> str
+    (cond ((fx= ty 0) "common")
+          ((or (not (fx= ty 14)) (fx< n 1) (fx> n (len flags))) "absolute")
+          ((not (fx= (fxand (nth (fx- n 1) flags) 2147484672) 0)) "function")
+          (t "data")))
+
+  ;; The symbols of a Mach-O object from the i-th on. In n_type, 0xe0 marks a debug entry, 0x10 a private external, 0x01 an
+  ;; external, and 0x0e is the kind: 0 is undefined, or common when the value (its size) isn't 0, and 12 is undefined too.
+  ;; In n_desc, 0x80 marks a weak definition and 0x40 a weak reference.
+  (def- macho-object ((name str) (flags (list i64)) (ys (vec macho/MachoSym)) (i i64) (defs (list Def)) (needs (list str))) -> Obj
+    (if (fx>= i (len ys))
+      (make-obj name "_" defs needs)
+      (let* ((y (at ys i)) (n-type (macho/machosym-n-type y)) (ty (fxand n-type 14)) (nm (macho/machosym-name y)) (desc (macho/machosym-n-desc y)))
+        (cond
+          ((or (not (fx= (fxand n-type 224) 0)) (fx= (fxand n-type 1) 0)) (macho-object name flags ys (fx+ i 1) defs needs))
+          ((or (fx= ty 12) (and (fx= ty 0) (= (macho/machosym-n-value y) 0)))
+           (macho-object name flags ys (fx+ i 1) defs (if (fx= (fxand desc 64) 0) (cons nm needs) needs)))
+          (t (macho-object name flags ys (fx+ i 1)
+                           (cons (make-def nm (fx= (fxand n-type 16) 0) (and (not (fx= ty 0)) (not (fx= (fxand desc 128) 0)))
+                                           (macho-kind flags ty (macho/machosym-n-sect y)))
+                                 defs)
+                           needs))))))
+
+  ;; LC_BUILD_VERSION platform of an Apple target.
+  (def- apple-platform ((tgt str)) -> i64
+    (cond ((equal tgt "aarch64-apple-darwin") 1) ((equal tgt "aarch64-apple-ios") 2) (t 7)))
+
+  ;; Reads the bytes of object name, which must be a relocatable 64-bit little-endian object of target tgt.
+  (def read-object ((name str) (tgt str) (bytes str)) -> (r/Result Obj str)
+    (if (apple-p tgt)
+      (match (macho/macho-parse bytes)
+        ((r/Err e) (r/Err (cat name ": " e)))
+        ((r/Ok f)
+         (let* ((h (macho/machofile-header f)) (p (match (macho/machofile-build-version f) ((r/Some v) (macho/machobuildversion-platform v)) ((r/None) 0))))
+           (if (and (not (macho/machoheader-be h)) (fx= (macho/machoheader-cputype h) 16777228) (fx= (macho/machoheader-filetype h) 1) (fx= p (apple-platform tgt)))
+             (r/Ok (macho-object name (section-flags (macho/machofile-segments f) 0 0 nil) (macho/machofile-syms f) 0 nil nil))
+             (r/Err (cat name ": not a relocatable object for " tgt))))))
+      (match (elf/elf-parse bytes)
+        ((r/Err e) (r/Err (cat name ": " e)))
+        ((r/Ok f)
+         (let ((h (elf/elffile-ehdr f)))
+           (if (and (fx= (elf/elfehdr-class h) 2) (fx= (elf/elfehdr-data h) 1) (fx= (elf/elfehdr-type h) 1)
+                    (fx= (elf/elfehdr-machine h) (if (string-eq-at tgt 0 "x86-64-") 62 183)))
+             (r/Ok (elf-object name (elf/elffile-shdrs f) (elf/elffile-symtab f) 0 nil nil))
+             (r/Err (cat name ": not a relocatable object for " tgt))))))))
+
+  ;; Stands for an object for tgt that this host cannot compile, such as the C storage adapter for another target: it defines
+  ;; the C functions names.
+  (def by-contract ((name str) (tgt str) (names (list str))) -> Obj
+    (make-obj name (under-of tgt) (contract-defs (under-of tgt) names) nil))
+  (def- contract-defs ((u str) (names (list str))) -> (list Def)
+    (if (null names) nil (cons (make-def (cat u (car names)) t nil "function") (contract-defs u (cdr names)))))
+
+  ;; ---- C text. ----
+
+  ;; The macros that a compiler for tgt defines (1, or 0 for one with that value) or leaves undefined (-1) in a release build
+  ;; of the C code. ADM_HAS_SEAL is not here, because it depends on the build.
+  (def- macros-of ((tgt str)) -> (map str i64)
+    (let* ((apple (apple-p tgt)) (sim (equal tgt "aarch64-apple-ios-sim")) (mac (equal tgt "aarch64-apple-darwin")) (yes (lambda ((b bool)) -> i64 (if b 1 -1)))
+           (flag (lambda ((b bool)) -> i64 (cond ((not apple) -1) (b 1) (t 0)))) (x86 (string-eq-at tgt 0 "x86-64-")))
+      (map "__cplusplus" -1 "ADM_ENABLE_TEST_HOOKS" -1 "ADM_TEST_FAULT_INJECT" -1 "ADM_NO_NATIVE_ENGINE" -1 "_WIN32" -1 "__i386__" -1 "__arm__" -1
+           "__x86_64__" (funcall yes x86) "__aarch64__" (funcall yes (not x86)) "__arm64__" (funcall yes apple)
+           "__APPLE__" (funcall yes apple) "__MACH__" (funcall yes apple) "__linux__" (funcall yes (not apple)) "__ANDROID__" (funcall yes (android-p tgt))
+           "TARGET_OS_MAC" (funcall flag t) "TARGET_OS_OSX" (funcall flag mac) "TARGET_OS_IPHONE" (funcall flag (not mac))
+           "TARGET_OS_IOS" (funcall flag (not mac)) "TARGET_OS_SIMULATOR" (funcall flag sim) "TARGET_OS_MACCATALYST" (funcall flag nil))))
+
+  ;; The function-like macro names that the header texts txts define, collected once. The caller hands this set to each
+  ;; read of a header and of a C source, so a macro of one header is known in the others. No include is followed.
+  (def shared-macros ((txts (list str))) -> (r/Result c/Names str)
+    (if (null txts)
+      (r/Ok (map))
+      (match (c/function-macros (car txts))
+        ((r/Err e) (r/Err e))
+        ((r/Ok one) (match (shared-macros (cdr txts)) ((r/Err e) (r/Err e)) ((r/Ok rest) (r/Ok (c/names-union one rest))))))))
+
+  ;; The adm_ functions that header text txt declares for tgt. Static ones are not for the linker. Declarations under a
+  ;; condition that the target doesn't decide are in the result too, so that a check which misses one says so. shared
+  ;; holds the names of every header, so a macro of another header is refused here as well.
+  (def declared ((tgt str) (txt str) (shared c/Names)) -> (r/Result (list str) str)
+    (match (c/tokens txt (macros-of tgt) t shared)
+      ((r/Err e) (r/Err e))
+      ((r/Ok ts)
+       (match (c/functions ts) ((r/Err e) (r/Err e)) ((r/Ok fs) (r/Ok (sorted (map-keys (own-functions fs nil (map))))))))))
+  ;; Adds the names of the functions fs that are not static, and with bodies only those that have one, to acc.
+  (def- own-functions ((fs (list c/CFn)) (bodies bool) (acc (map str bool))) -> (map str bool)
+    (if (null fs)
+      acc
+      (let ((f (car fs)))
+        (own-functions (cdr fs) bodies
+          (if (and (not (c/cfn-local f)) (string-eq-at (c/cfn-name f) 0 "adm_") (or (not bodies) (not (null (c/cfn-body f))))) (put acc (c/cfn-name f) t) acc)))))
+
+  ;; Names xs in bytewise order.
+  (def- sorted ((xs (list str))) -> (list str) (w/sort-list xs name-le))
+  (def- name-le ((a str) (b str)) -> bool (le-from a b 0))
+  (def- le-from ((a str) (b str) (i i64)) -> bool
+    (cond ((fx>= i (len a)) t) ((fx>= i (len b)) nil) ((fx= (byte a i) (byte b i)) (le-from a b (fx+ i 1))) (t (fx< (byte a i) (byte b i)))))
+
+  ;; ---- Checks. Each returns what is wrong, one text per problem, and nil when all is well. ----
+
+  ;; The linker names that objs define, of whatever kind.
+  (def defined ((objs (list Obj))) -> (map str bool) (defined-loop objs (map)))
+  (def- defined-loop ((objs (list Obj)) (acc (map str bool))) -> (map str bool)
+    (if (null objs) acc (defined-loop (cdr objs) (add-defs (obj-defs (car objs)) acc))))
+  (def- add-defs ((ds (list Def)) (acc (map str bool))) -> (map str bool)
+    (if (null ds) acc (add-defs (cdr ds) (put acc (def-name (car ds)) t))))
+
+  ;; The C names of the functions that objs define for good. Data, a number or a weak definition is none, nor is a name that C
+  ;; can't reach.
+  (def functions ((objs (list Obj))) -> (map str bool) (functions-loop objs (map)))
+  (def- functions-loop ((objs (list Obj)) (acc (map str bool))) -> (map str bool)
+    (if (null objs) acc (functions-loop (cdr objs) (add-functions (car objs) (obj-defs (car objs)) acc))))
+  (def- add-functions ((o Obj) (ds (list Def)) (acc (map str bool))) -> (map str bool)
+    (if (null ds)
+      acc
+      (let* ((d (car ds)) (nm (c-name o (def-name d))))
+        (add-functions o (cdr ds) (if (or (null nm) (def-weak d) (not (equal (def-kind d) "function"))) acc (put acc nm t))))))
+
+  ;; Linker names with more than one definition that doesn't give way: a static link of objs fails on each of them. Weak and
+  ;; common definitions give way.
+  (def duplicates ((objs (list Obj))) -> (list str) (duplicates-from objs (map) nil))
+  (def- duplicates-from ((objs (list Obj)) (seen (map str str)) (bad (list str))) -> (list str)
+    (if (null objs)
+      (sorted bad)
+      (let ((p (note-defs (obj-defs (car objs)) (obj-name (car objs)) seen bad))) (duplicates-from (cdr objs) (car p) (cdr p)))))
+  (def- note-defs ((ds (list Def)) (o str) (seen (map str str)) (bad (list str))) -> (pair (map str str) (list str))
+    (if (null ds)
+      (cons seen bad)
+      (let* ((d (car ds)) (nm (def-name d)))
+        (cond ((or (def-weak d) (equal (def-kind d) "common")) (note-defs (cdr ds) o seen bad))
+              ((has seen nm) (note-defs (cdr ds) o seen (cons (cat nm ": in " (get seen nm) " and " o) bad)))
+              (t (note-defs (cdr ds) o (put seen nm o) bad))))))
+
+  ;; Linker names of this project that an object needs and none defines. Names of the system libraries are for the linker to
+  ;; check.
+  (def unresolved ((objs (list Obj))) -> (list str) (sorted (unresolved-from objs (defined objs) nil)))
+  (def- unresolved-from ((objs (list Obj)) (have (map str bool)) (bad (list str))) -> (list str)
+    (if (null objs) bad (unresolved-from (cdr objs) have (note-needs (obj-needs (car objs)) (obj-name (car objs)) have bad))))
+  (def- note-needs ((ns (list str)) (o str) (have (map str bool)) (bad (list str))) -> (list str)
+    (cond ((null ns) bad)
+          ((or (has have (car ns)) (not (own-name-p (car ns)))) (note-needs (cdr ns) o have bad))
+          (t (note-needs (cdr ns) o have (cons (cat (car ns) ": needed by " o) bad)))))
+  (def- own-name-p ((nm str)) -> bool
+    (let ((i (if (string-eq-at nm 0 "_") 1 0))) (or (string-eq-at nm i "adm_") (string-eq-at nm i "alien_") (string-eq-at nm i "xa_"))))
+
+  ;; The functions of adm_types.h that the object of the core defines. All others there are for adm_codec_s.
+  (def- core-helpers () -> (list str)
+    (list "adm_hc_admq_policy" "adm_hc_admr_header" "adm_hc_classify_edition_state" "adm_hc_encode_vec_meta" "adm_hc_find_manifest_seg_meta"
+          "adm_hc_map_abi_err" "adm_hc_map_err" "adm_hc_mv_skip" "adm_hc_seal_inspect" "adm_hc_seal_validate_key_cfg" "adm_hc_verify_adrs_step"
+          "adm_hc_verify_sealed_inner_v1"))
+  ;; True for a function of test builds only.
+  (def- test-name-p ((nm str)) -> bool (string-eq-at nm 0 "adm_test_"))
+
+  ;; Functions that adm_types.h (types-h) declares and that not exactly their provider among objs defines, for good. Without
+  ;; the core in the build (has-core), its helpers must have no definition.
+  (def provider-errors ((types-h (list str)) (has-core bool) (objs (list Obj))) -> (list str) (providers-from types-h has-core objs nil))
+  (def- providers-from ((ns (list str)) (has-core bool) (objs (list Obj)) (bad (list str))) -> (list str)
+    (cond ((null ns) (sorted bad))
+          ((test-name-p (car ns)) (providers-from (cdr ns) has-core objs bad))
+          (t (let* ((nm (car ns)) (helper (not (null (member nm (core-helpers))))) (have (definers nm objs))
+                    (want (cond ((not helper) (list "adm_codec_s")) (has-core (list "adm_core")) (t nil))))
+               (providers-from (cdr ns) has-core objs
+                 (if (equal have want) bad (cons (cat nm ": defined by " (listed have) ", expected " (listed want)) bad)))))))
+  (def- listed ((ns (list str))) -> str (if (null ns) "nothing" (string-join ns " and ")))
+  ;; Names of the objects of objs that define the C name nm, with a note at a definition that is no strong function.
+  (def- definers ((nm str) (objs (list Obj))) -> (list str)
+    (if (null objs)
+      nil
+      (let* ((o (car objs)) (d (def-of (obj-defs o) (cat (obj-under o) nm))) (more (definers nm (cdr objs))))
+        (cond ((null d) more)
+              ((and (equal (def-kind d) "function") (not (def-weak d))) (cons (obj-name o) more))
+              (t (cons (cat (obj-name o) " (no strong function)") more))))))
+  ;; The definition of linker name raw in ds, or nil.
+  (def- def-of ((ds (list Def)) (raw str)) -> (? Def)
+    (cond ((null ds) nil) ((equal (def-name (car ds)) raw) (car ds)) (t (def-of (cdr ds) raw))))
+
+  ;; The C names of exactly what the object of the core defines: the functions that adm_core.h (core-h) declares and no
+  ;; object of others has, its helpers that adm_types.h (types-h) declares, adm_host_unload, and the runtime entries of the
+  ;; engine with the prefix adm_host_. provider-errors checks the rest of adm_types.h.
+  (def host-contract ((core-h (list str)) (types-h (list str)) (engine Obj) (others (list Obj))) -> (list str)
+    (let ((a (without core-h (functions others) (put (map) "adm_host_unload" t))))
+      (sorted (map-keys (runtime-names (map-keys (functions (list engine))) (helpers-in types-h a))))))
+  ;; Adds the names of ns that have lacks, apart from those of test builds, to acc.
+  (def- without ((ns (list str)) (have (map str bool)) (acc (map str bool))) -> (map str bool)
+    (cond ((null ns) acc) ((or (test-name-p (car ns)) (has have (car ns))) (without (cdr ns) have acc)) (t (without (cdr ns) have (put acc (car ns) t)))))
+  ;; Adds the helpers of the core in ns to acc.
+  (def- helpers-in ((ns (list str)) (acc (map str bool))) -> (map str bool)
+    (cond ((null ns) acc) ((null (member (car ns) (core-helpers))) (helpers-in (cdr ns) acc)) (t (helpers-in (cdr ns) (put acc (car ns) t)))))
+  (def- runtime-names ((ns (list str)) (acc (map str bool))) -> (map str bool)
+    (cond ((null ns) acc)
+          ((string-eq-at (car ns) 0 "alien_") (runtime-names (cdr ns) (put acc (cat "adm_host_" (car ns)) t)))
+          (t (runtime-names (cdr ns) acc))))
+
+  ;; Differences between the C functions want and what o defines: each of them must be a function that is not weak, and o may
+  ;; define nothing else, of whatever kind.
+  (def contract-errors ((want (list str)) (o Obj)) -> (list str)
+    (append (missing want (functions (list o)) nil) (extra o (obj-defs o) (functions (list (by-contract "" "" want))) nil)))
+  (def- missing ((want (list str)) (have (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null want) (sorted acc)) ((has have (car want)) (missing (cdr want) have acc)) (t (missing (cdr want) have (cons (cat "missing " (car want)) acc)))))
+  (def- extra ((o Obj) (ds (list Def)) (want (map str bool)) (acc (list str))) -> (list str)
+    (if (null ds)
+      (sorted acc)
+      (let ((nm (c-name o (def-name (car ds)))))
+        (extra o (cdr ds) want
+          (cond ((null nm) (cons (cat "extra " (def-name (car ds)) ", which is no C name") acc)) ((has want nm) acc) (t (cons (cat "extra " nm) acc)))))))
+
+  ;; Symbols of object o of core-steps with the wrong visibility on target tgt: only the object of the core is visible, and
+  ;; on Android nothing is.
+  (def visibility-errors ((tgt str) (o Obj)) -> (list str)
+    (wrong-visibility (obj-defs o) (and (equal (obj-name o) "adm_core") (not (android-p tgt))) (obj-name o) nil))
+  (def- wrong-visibility ((ds (list Def)) (want bool) (o str) (acc (list str))) -> (list str)
+    (cond ((null ds) (sorted acc)) ((eq (def-visible (car ds)) want) (wrong-visibility (cdr ds) want o acc))
+          (t (wrong-visibility (cdr ds) want o (cons (cat o ": " (def-name (car ds)) (if want " is hidden" " is visible")) acc)))))
+
+  ;; Platform duties of adm_core.c on Apple that nothing else has taken over: the functions of adm_apple_hooks.h (hooks) and the
+  ;; call of adm_codec_s_cpu, without which the codec never uses the CRC32C instructions. objs are the objects of the build
+  ;; for tgt and c-texts the texts of adapter-sources. Only code that is sure to be compiled for tgt counts. The call must be
+  ;; in the body of a function whose definition has __attribute__((constructor)), because only that runs before the first
+  ;; use of the codec. An object that needs adm_codec_s_cpu doesn't show when it calls it, so it doesn't count. No gap means
+  ;; that a constructor with the call was found, and not that it runs: only a start test on Apple shows that.
+  (def apple-gaps ((tgt str) (hooks (list str)) (objs (list Obj)) (c-texts (list str)) (shared c/Names)) -> (list str)
+    (match (c-duties (macros-of tgt) c-texts (functions objs) shared)
+      ((r/Err e) (list (cat "readable C sources: " e)))
+      ((r/Ok have)
+       (append (hook-gaps hooks have) (if (has have (cpu-duty)) nil (list (cpu-duty)))))))
+  ;; Name of the duty to call adm_codec_s_cpu.
+  (def- cpu-duty () -> str "the call of adm_codec_s_cpu in a constructor")
+  ;; Adds the functions that the C texts define, and cpu-duty if one of them fulfills it, to acc. shared holds the names
+  ;; of every header, so a call of such a macro is no call of the function.
+  (def- c-duties ((ms (map str i64)) (txts (list str)) (acc (map str bool)) (shared c/Names)) -> (r/Result (map str bool) str)
+    (if (null txts)
+      (r/Ok acc)
+      (match (c/tokens (car txts) ms nil shared)
+        ((r/Err e) (r/Err e))
+        ((r/Ok ts)
+         (match (c/functions ts)
+           ((r/Err e) (r/Err e))
+           ((r/Ok fs)
+            (let ((have (own-functions fs t acc))) (c-duties ms (cdr txts) (if (cpu-init-p ts fs) (put have (cpu-duty) t) have) shared))))))))
+  ;; True iff a constructor among the functions fs of code ts calls adm_codec_s_cpu.
+  (def- cpu-init-p ((ts c/Code) (fs (list c/CFn))) -> bool
+    (and (not (null fs)) (or (and (c/cfn-start (car fs)) (c/calls-p ts (car fs) "adm_codec_s_cpu")) (cpu-init-p ts (cdr fs)))))
+  (def- hook-gaps ((hooks (list str)) (have (map str bool))) -> (list str)
+    (cond ((null hooks) nil) ((has have (car hooks)) (hook-gaps (cdr hooks) have)) (t (cons (car hooks) (hook-gaps (cdr hooks) have))))))

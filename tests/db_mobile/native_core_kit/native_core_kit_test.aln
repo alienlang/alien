@@ -1,0 +1,18 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/native_core_kit/native_core_kit_test.aln -- Runs native_core_kit_suite.aln with the folder of the build kit
+;;; (ext/db_mobile/core/native_build_kit.aln) on the module path, which the shared suite runner doesn't add.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Entry point: run the suite and end with its status.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((script (sh/getenv "ALIEN_SCRIPT_PATH")))
+    (if (null script)
+      (progn (print-err "[FAIL] native_core_kit_test: ALIEN_SCRIPT_PATH is unset") 1)
+      (let* ((dir (sh/dirname script)) (root (sh/dirname (sh/dirname (sh/dirname dir))))
+             (r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                   "--lib-dir" (sh/path-join root "ext/db_mobile/core") (sh/path-join dir "native_core_kit_suite.aln")) nil)))
+        (if (equal (at r 1) "") 0 (write-stdout (at r 1)))
+        (if (equal (at r 2) "") 0 (print-err (s/rstrip-nl (at r 2))))
+        (at r 0)))))
