@@ -4,10 +4,10 @@
 ;;; Valgrind Memcheck (0 errors, 0 leaks), Clang trapping UBSan (incl. float-divide-by-zero),
 ;;; and 50-mutant kill suite for Burn-Down Wave BD11:
 ;;;   - ext/ml/rt_cuda_quant.h     <-> ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln
-;;;   - ext/ml/rt_cuda_hstu_fast.h <-> ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln
-;;;   - ext/ml/rt_cuda_tbe_fast.h  <-> ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln
-;;;   - ext/ml/rt_cuda_deltanet.h  <-> ext/ml/kernels/rt_deltanet_leaves.aln
-;;;   - ext/ml/rt_cuda_grammar.h   <-> ext/ml/kernels/rt_dist_llm_leaves.aln
+;;;   - ext/ml/rt_cuda_hstu_fast.h <-> ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln
+;;;   - ext/ml/rt_cuda_tbe_fast.h  <-> ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln
+;;;   - ext/ml/rt_cuda_deltanet.h  <-> ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln
+;;;   - ext/ml/rt_cuda_grammar.h   <-> ext/ml/kernels/rt_core_mods/rt_dist_llm_leaves.aln
 ;;; Set ALIEN_ML_BD11_MUTANTS=1 to run the full 50-mutant kill campaign across all 4 leaf
 ;;; files and all 5 rewritten C headers (100% explicit assertion kills; 0 compile/link kills).
 
@@ -2342,28 +2342,28 @@
       (list "m04_qs_res_inplace" "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" qs
             "(and (!= p6 p4) (!= (call-leaf qs_q_ptr_ov p4 ob p6 ob) 0))"
             "(!= (call-leaf qs_q_ptr_ov p4 ob p6 ob) 0)")
-      (list "m05_rcf_cache_ctx" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m05_rcf_cache_ctx" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(if (and (= es st) (!= em 0) (= em mod) (= ec ctx)) (return i))"
             "(if (and (= es st) (!= em 0) (= em mod)) (return i))")
-      (list "m06_rcf_hstu_zero_dbias" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m06_rcf_hstu_zero_dbias" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(if (and (= bm 2) (= scr 0))"
             "(if (and (= bm 2) (!= scr 0))")
-      (list "m07_rcf_tbe_pingpong" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m07_rcf_tbe_pingpong" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(set! kin kout) (set! vin vout) (set! kout tk) (set! vout tv)"
             "(set! kin kin) (set! vin vin) (set! kout kout) (set! vout vout)")
-      (list "m08_rcf_tbe_sr_fn" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m08_rcf_tbe_sr_fn" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(ufn i64 (if (!= use_sr 0) (+ 10 ksel) (+ 6 ksel)))"
             "(ufn i64 (if (!= use_sr 0) (+ 6 ksel) (+ 6 ksel)))")
-      (list "m09_dn_verb_opt_mask" "ext/ml/kernels/rt_deltanet_leaves.aln" dn
+      (list "m09_dn_verb_opt_mask" "ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln" dn
             "(return (call-leaf dn_ret_verb out 15 ntoks 14 9 5 224 0))"
             "(return (call-leaf dn_ret_verb out 15 ntoks 14 9 5 0 0))")
-      (list "m10_dn_pack_v9_p1" "ext/ml/kernels/rt_deltanet_leaves.aln" dn
+      (list "m10_dn_pack_v9_p1" "ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln" dn
             "(put-u64! out 248 (call-leaf dn_p req 1))"
             "(put-u64! out 248 (call-leaf dn_p req 0))")
-      (list "m11_dn_moe_td_shape" "ext/ml/kernels/rt_deltanet_leaves.aln" dn
+      (list "m11_dn_moe_td_shape" "ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln" dn
             "(!= (field-get DnMoeExpIn td_s1 in 0) idim)"
             "(!= (field-get DnMoeExpIn td_s1 in 0) dim)")
-      (list "m12_dllm_gr_mask_gy" "ext/ml/kernels/rt_dist_llm_leaves.aln" "auto"
+      (list "m12_dllm_gr_mask_gy" "ext/ml/kernels/rt_core_mods/rt_dist_llm_leaves.aln" "auto"
             "(field-put! DllmGrLaunchHdr gy out 0 p0)"
             "(field-put! DllmGrLaunchHdr gy out 0 1)")
       (list "m13_hdr_quant_f16_entry" "ext/ml/rt_cuda_quant.h" ""
@@ -2413,51 +2413,51 @@
 (def- mutants-r2-r5 ((qs str) (dn str)) -> (list (list str))
   (list
       ;; 22 new R2 mutants (m25..m46) covering all Opus/Neon R1 listed gaps
-      (list "m25_rcf_hstu_kv_swap" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m25_rcf_hstu_kv_swap" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             (cat "(put-u64! out (+ a 8) (field-get RcfHstuReq pk req 0))\n"
                  "        (put-u64! out (+ a 16) (field-get RcfHstuReq pv req 0))")
             (cat "(put-u64! out (+ a 8) (field-get RcfHstuReq pv req 0))\n"
                  "        (put-u64! out (+ a 16) (field-get RcfHstuReq pk req 0))"))
-      (list "m26_rcf_hstu_scale_bits" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m26_rcf_hstu_scale_bits" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(put-u64! out (+ a 176) (bit-and (field-get RcfHstuSchedIn scale_bits ex 0) m32))"
             "(put-u64! out (+ a 176) 0)")
-      (list "m27_rcf_hstu_dbias_8" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m27_rcf_hstu_dbias_8" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(let ((doff i64 (* nqkv 12))"
             "(let ((doff i64 (* nqkv 8))")
-      (list "m28_rcf_hstu_odd_bf16" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m28_rcf_hstu_odd_bf16" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(if (and (= bwd 0) (!= (bit-and nb_out 3) 0))"
             "(if (and (= bwd 0) (= 1 0))")
-      (list "m29_rcf_tbe_nb_nt_swap" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m29_rcf_tbe_nb_nt_swap" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(put-u64! out 432 nb) (put-u64! out 440 nt)"
             "(put-u64! out 432 nt) (put-u64! out 440 nb)")
-      (list "m30_rcf_tbe_kin_fill" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m30_rcf_tbe_kin_fill" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(put-u64! out 224 kin) (put-u64! out 232 m32) (put-u64! out 240 nl)"
             "(put-u64! out 224 kin) (put-u64! out 232 0) (put-u64! out 240 nl)")
-      (list "m31_rcf_tbe_ro64_flag" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m31_rcf_tbe_ro64_flag" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(ro64 i64 (bit-and (shr dtf 1) 1))"
             "(ro64 i64 0)")
-      (list "m32_rcf_tbe_sr_k1" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m32_rcf_tbe_sr_k1" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(k0 i64 (bit-and srk m32)) (k1 i64 (shr srk 32))"
             "(k0 i64 (bit-and srk m32)) (k1 i64 0)")
-      (list "m33_rcf_cache_op2_miss" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
+      (list "m33_rcf_cache_op2_miss" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "auto"
             "(if (= op 2) (return -1))"
             "(if (= op 99) (return -1))")
-      (list "m34_dn_pack_v7_ua0_flt" "ext/ml/kernels/rt_deltanet_leaves.aln" dn
+      (list "m34_dn_pack_v7_ua0_flt" "ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln" dn
             "(call-leaf dn_pack_pu req out 0 9 6) (put-u64! out 160 ua0) (put-u64! out 168 flt)"
             "(call-leaf dn_pack_pu req out 0 9 6) (put-u64! out 160 flt) (put-u64! out 168 ua0)")
-      (list "m35_dn_pack_v14_grp_p5" "ext/ml/kernels/rt_deltanet_leaves.aln" dn
+      (list "m35_dn_pack_v14_grp_p5" "ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln" dn
             "(put-u64! out 256 (call-leaf dn_p req 5)) (put-u64! out 264 (call-leaf dn_p req 6))"
             "(put-u64! out 256 (call-leaf dn_p req 4)) (put-u64! out 264 (call-leaf dn_p req 6))")
-      (list "m36_dn_pack_v15_grp_p7" "ext/ml/kernels/rt_deltanet_leaves.aln" dn
+      (list "m36_dn_pack_v15_grp_p7" "ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln" dn
             "(put-u64! out 88 (call-leaf dn_p req 7))"
             "(put-u64! out 88 (call-leaf dn_p req 6))")
-      (list "m37_dn_moe_dn_qwork" "ext/ml/kernels/rt_deltanet_leaves.aln" dn
+      (list "m37_dn_moe_dn_qwork" "ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln" dn
             "(field-put! DnMoeExpOut dn_qwork out 0 (shl (* dim (shr idim 7)) 5))"
             "(field-put! DnMoeExpOut dn_qwork out 0 (shl (* idim (shr idim 7)) 5))")
-      (list "m38_dllm_gr_bf16_dt" "ext/ml/kernels/rt_dist_llm_leaves.aln" "auto"
+      (list "m38_dllm_gr_bf16_dt" "ext/ml/kernels/rt_core_mods/rt_dist_llm_leaves.aln" "auto"
             "(call-leaf dllm_gr_put_sreq out_reqs 0 0 (if (= op 1) 8 0) -1 n0 0)"
             "(call-leaf dllm_gr_put_sreq out_reqs 0 0 0 -1 n0 0)")
-      (list "m39_dllm_gr_adv_v_ns" "ext/ml/kernels/rt_dist_llm_leaves.aln" "auto"
+      (list "m39_dllm_gr_adv_v_ns" "ext/ml/kernels/rt_core_mods/rt_dist_llm_leaves.aln" "auto"
             (cat "(put-u64! out 64 (bit-and p0 m32)) (put-u64! out 72 (bit-and p1 m32))\n"
                  "              (put-u64! out 80 (bit-and p2 m32)) (put-u64! out 88 (bit-and p3 m32))")
             (cat "(put-u64! out 64 (bit-and p0 m32)) (put-u64! out 72 (bit-and p2 m32))\n"

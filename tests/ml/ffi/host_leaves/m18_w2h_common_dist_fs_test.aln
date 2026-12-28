@@ -5,8 +5,8 @@
 ;;; and Clang UBSan host-integration suite for Wave 2H freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_common_leaves.aln (cmn_as_*)
 ;;;   - ext/ml/kernels/rt_tail_mods/rt_dist_leaves.aln (dist_as_*)
-;;;   - ext/ml/kernels/rt_dist_shm_dma_leaves.aln (dma_as_*)
-;;;   - ext/ml/kernels/rt_dist_graph_leaves.aln (dg_as_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_dist_shm_dma_leaves.aln (dma_as_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_dist_graph_leaves.aln (dg_as_*)
 
 (import sh :as sh)
 (import str :as s)
@@ -511,7 +511,7 @@
          (src-copy (sh/path-join cdir "rt_dist_graph_leaves.aln"))
          (out-o (sh/path-join cdir "rt_dist_graph_leaves.o"))
          (sc-p (cat out-o ".sha256"))
-         (_cp (write-file src-copy (read-file "ext/ml/kernels/rt_dist_graph_leaves.aln")))
+         (_cp (write-file src-copy (read-file "ext/ml/kernels/rt_core_mods/rt_dist_graph_leaves.aln")))
          (qdef "xa-dg-layout-src,xa-dg-hash-src,xa-dg-policy-a-src,xa-dg-policy-b-src")
          (cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                     "--src" src-copy "--quoted-def" qdef "--visibility" "hidden" "--cache"
@@ -695,7 +695,7 @@
          (sc-p (cat out-o ".sha256"))
          (qdef "xa-dg-layout-src,xa-dg-hash-src,xa-dg-policy-a-src,xa-dg-policy-b-src")
          (cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                    "--src" "ext/ml/kernels/rt_dist_graph_leaves.aln" "--quoted-def" qdef
+                    "--src" "ext/ml/kernels/rt_core_mods/rt_dist_graph_leaves.aln" "--quoted-def" qdef
                     "--visibility" "hidden" "--cache" "--out" out-o "--alien" tc-alien))
          (r1 (sh/exec-cmd cmd ""))
          (_c1 (wa/chk! (cat "tc cold build failed: " (at r1 2)) (fx= (at r1 0) 0)))
@@ -743,7 +743,7 @@
          (_m-c1 (sh/exec-cmd (list "chmod" deny-mode tc-s2) ""))
          (rf4 (sh/exec-cmd (append cmd (list "--compiler" tc-s2)) ""))
          (rf5 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                 "--src" "ext/ml/kernels/rt_dist_graph_leaves.aln" "--quoted-def" qdef
+                                 "--src" "ext/ml/kernels/rt_core_mods/rt_dist_graph_leaves.aln" "--quoted-def" qdef
                                  "--visibility" "hidden" "--cache" "--out" (sh/path-join od "cold_0641.o")
                                  "--alien" tc-alien "--compiler" tc-s2) ""))
          (_m-c2 (sh/exec-cmd (list "chmod" "0755" tc-s2) ""))
@@ -771,11 +771,11 @@
                                         "xa-dist-layout-src,xa-dist-core-src,xa-dist-ring-src,xa-dist-fault-src,xa-dist-wire-src,xa-dist-plan-src,xa-dist-plan-b-src"
                                         (sh/path-join tmp "rt_dist_leaves.o")))
                               (dma-o (wa/build-leaf!
-                                       "ext/ml/kernels/rt_dist_shm_dma_leaves.aln"
+                                       "ext/ml/kernels/rt_core_mods/rt_dist_shm_dma_leaves.aln"
                                        "xa-dma-layout-src,xa-dma-geom-src,xa-dma-sched-src,xa-dma-verify-src,xa-dma-ops-src"
                                        (sh/path-join tmp "rt_dist_shm_dma_leaves.o")))
                               (dg-o (wa/build-leaf!
-                                      "ext/ml/kernels/rt_dist_graph_leaves.aln"
+                                      "ext/ml/kernels/rt_core_mods/rt_dist_graph_leaves.aln"
                                       "xa-dg-layout-src,xa-dg-hash-src,xa-dg-policy-a-src,xa-dg-policy-b-src"
                                       (sh/path-join tmp "rt_dist_graph_leaves.o")))
                               (objs (list cmn-o dist-o dma-o dg-o))

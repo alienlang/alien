@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln -- Builds and runs dw_host_whitebox_cabi.aln against
-;;; ext/ml/dw_gpu/dw_guards.h and the leaf object of ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln.
+;;; ext/ml/dw_gpu/dw_guards.h and the leaf object of ext/ml/kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln.
 ;;;
 ;;;   dw_host_whitebox_test.aln LEAF_O         strict C11, ASan + UBSan and TSan builds with $CC (default cc) and $ALIEN
 ;;;   dw_host_whitebox_test.aln --harness DIR [TARGET]

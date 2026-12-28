@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w9c_cuda_recsys_fast_fs_test.aln
 ;;; Certification suite for Wave 9C freestanding Typed Alien-S CUDA RecSys/HSTU/TBE/Top-K fast leaves:
-;;;   - ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln (13 GLOBAL HIDDEN rcf_as_* symbols)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln (13 GLOBAL HIDDEN rcf_as_* symbols)
 ;;; Verifies x86-64-none (elf64) + aarch64-none (elf64 + macho64 LC_SEGMENT_64 nreloc==0 & LC_SYMTAB N_PEXT),
 ;;; --strict-unpriv, 0 UND, 0 relocs, exact 13/13 symbol census, --batch-w2 w9c/cuda-recsys-fast & w1b,
 ;;; 7-source freshness + .o SHA-256 sidecar + 13/13 .symtab binding + 0/13 leaked .dynsym on BOTH
@@ -21,7 +21,7 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w9c_cuda_recsys_fast_fs_test FAIL: " msg))))
 
-;; Exact list of 13 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln.
+;; Exact list of 13 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln.
 (def- w9c-syms () -> (list str)
   (list "rcf_as_parse_mode" "rcf_as_hstu_smem" "rcf_as_hstu_shape_plan" "rcf_as_hstu_pick"
         "rcf_as_tbe_fwd_plan" "rcf_as_tbe_bwd_plan" "rcf_as_silu_plan" "rcf_as_topk_plan"
@@ -104,7 +104,7 @@
          (vf (find-tool "alien-ir-verify"))
          (out-o (sh/path-join tmp name))
          (argv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                     "--src" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln"
+                     "--src" "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln"
                      "--quoted-def" "auto" "--visibility" "hidden"
                      "--target" tgt "--format" fmt "--platform" "macos" "--minos" "14.0"
                      "--out" out-o "--alien" al "--compiler" comp "--verifier" vf))
@@ -152,7 +152,7 @@
         (s2 (path-mtime "ext/ml/rt_cuda_tbe_fast.h"))
         (s3 (path-mtime "ext/ml/rt_cuda_recsys.h"))
         (s4 (path-mtime "ext/ml/rt_cuda_topk_fast.h"))
-        (s5 (path-mtime "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln"))
+        (s5 (path-mtime "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln"))
         (s6 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln"))
         (s7 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln")))
     (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0) (fx<= s6 0) (fx<= s7 0)

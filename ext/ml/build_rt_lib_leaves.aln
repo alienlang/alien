@@ -2,7 +2,7 @@
 ;;; ext/ml/build_rt_lib_leaves.aln -- Atomic builder for freestanding Alien-S leaf objects
 ;;; required whenever compiling ext/ml/alien_ml_rt_lib.c directly (outside root Makefile).
 ;;;
-;;; Compiles ext/ml/kernels/rt_dlpack_leaves.aln and ext/ml/kernels/rt_dw_stream_leaves.aln
+;;; Compiles ext/ml/kernels/rt_core_mods/rt_dlpack_leaves.aln and ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln
 ;;; (and optionally rt_hopper_soc_leaves.aln via --with-hsoc) with --lib --freestanding --hidden
 ;;; --caps ffi --verify-ir into --out-dir <dir>, rejecting symlinked output dirs/targets and
 ;;; publishing exclusively staged objects via atomic sys-rename.
@@ -410,20 +410,24 @@
     (let ((p (sh/path-join kdir (cat (car es) "/" file))))
       (if (and (mp/topic-p (car es)) (sys-lstat p)) p (topic-twin kdir file (cdr es))))))
 
-;; Path of leaf source name in the kernel directory kdir or in one of its topic folders. Returns the direct path when
-;; there is no such file, so the caller reports it. Raises on a symlink, on two files with that name, or when the only file
-;; has the other extension. Module lookup lets a direct file win over a topic file with the same extension, so that pair is
-;; refused here.
+;; Path of leaf source name in the kernel directory kdir or in one of its topic folders. Accepts that exact file name only.
+;; Refuses a flat copy beside a topic-folder copy, because the lookup would pick the flat one while the Makefile depends on
+;; the other. That holds without a TOPIC-FOLDERS marker too, where the lookup sees only the flat copy. A kdir that cannot be
+;; listed is an error only with the marker. Returns the direct path when there is no such file, so the caller reports it.
 (def- leaf-source ((kdir str) (name str)) -> str !fs-ro
   (let* ((rel (mp/locate-in kdir name))
          (src (sh/path-join kdir rel))
-         (twin (if (and (equal (mp/flat-path rel) rel) (sys-lstat src)) (topic-twin kdir rel (sys-readdir kdir)) nil)))
+         (es (if (and (equal (mp/flat-path rel) rel) (sys-lstat src)) (sys-readdir-result kdir) nil))
+         (_es (if (and (numberp es) (mp/marked-p kdir)) (error (cat "build_rt_lib_leaves: cannot read directory " kdir)) t))
+         (twin (topic-twin kdir rel (if (numberp es) nil es))))
     (cond
-      (twin (error (cat "Module error: two files hold the same module: " src " and " twin)))
-      ((equal (sh/basename rel) name) src)
-      (t (error (cat "Module error: leaf source is not " name ": " src))))))
+      (twin
+       (error (cat "build_rt_lib_leaves: flat and topic-folder copies of one leaf refused: two files hold the same module: "
+                   src " and " twin)))
+      ((not (equal (sh/basename rel) name)) (error (cat "build_rt_lib_leaves: leaf source is not " name ": " src)))
+      (t src))))
 
-;; Refuse non-regular siblings even on a warm W3A archive hit.
+;; Resolve and check W3A inputs even on a warm archive hit.
 (def- w3a-part-sha ((dir str) (name str)) -> str !fs-ro
   (let ((p (leaf-source dir name)))
     (if (reg-stat-p (sys-lstat p)) (s/bytes-to-hex (sha256 (read-file p))) (error (cat "invalid W3A source: " p)))))
@@ -666,7 +670,7 @@
                    (at tr 1)
                    (progn (print-err (cat "build_rt_lib_leaves: " (str (at tr 1)))) nil)))))))))))
 
-;; Returns t iff name is an allowlisted freestanding leaf base name under ext/ml/kernels/.
+;; Returns t iff name is an allowlisted freestanding leaf base name under ext/ml/kernels/ or its topic folders.
 (def- valid-leaf-name-p ((name str)) -> bool
   (or (equal name "rt_dlpack_leaves")
       (equal name "rt_dw_stream_leaves")
@@ -796,9 +800,9 @@
                                                (if (not (eq (car bt) 'ok))
                                                  (progn (print-err (cat "build_rt_lib_leaves: " (cdr bt))) nil)
                                                  (let ((target (cdr bt)))
-                                                   (and (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dlpack_leaves.aln")
+                                                   (and (compile-leaf! alien lib-dir out-dir target (leaf-source kdir "rt_dlpack_leaves.aln")
                                                                        (sh/path-join out-dir "rt_dlpack_leaves.o"))
-                                                        (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dw_stream_leaves.aln")
+                                                        (compile-leaf! alien lib-dir out-dir target (leaf-source kdir "rt_dw_stream_leaves.aln")
                                                                        (sh/path-join out-dir "rt_dw_stream_leaves.o"))
                                                         (if with-hsoc
                                                           (compile-leaf! alien lib-dir out-dir target (leaf-source kdir "rt_hopper_soc_leaves.aln")

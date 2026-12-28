@@ -700,7 +700,7 @@
     (let* ((row (car rows)) (src (sh/path-join dir "fault.aln")) (exe (sh/path-join dir "fault"))
            (out (sh/path-join (sh/path-join dir "fault_o") "rt_dist_shm_dma_leaves.o")))
       (sh/mkdir-p (sh/dirname out))
-      (write-file src (plant! (car row) (read-file "ext/ml/kernels/rt_dist_shm_dma_leaves.aln") (nth 1 row) (nth 2 row)))
+      (write-file src (plant! (car row) (read-file "ext/ml/kernels/rt_core_mods/rt_dist_shm_dma_leaves.aln") (nth 1 row) (nth 2 row)))
       (must-run! (cat "build leaf fault " (car row))
         (list (find-bin "build/alien-run" "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--src" src
               "--quoted-def" (leaf-defs) "--out" out "--visibility" "hidden" "--no-cache"

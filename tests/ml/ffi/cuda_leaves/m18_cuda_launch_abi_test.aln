@@ -296,10 +296,10 @@
 ;; One-fault variants cover leaf semantics, launch-arg routing, FA4 dispatch, FP8 flags/grid, and XFORM error order.
 (def- mutants () -> (list (list str))
   (list
-    (list "s3-query-grid" "kernels/rt_cuda_flash_attn_leaves.aln" "5 (* qh qt) 1 128 0" "5 (* kh qt) 1 128 0")
-    (list "flash-prep-nkv" "kernels/rt_cuda_flash_attn_leaves.aln" "(field-get FaBwdOut nkv bo 0) 0))" "(field-get FaBwdOut rows bo 0) 0))")
-    (list "flash-dq-misroute" "kernels/rt_cuda_flash_attn_leaves.aln" "(put-u64! out p (load-u64 ptrs 48))" "(put-u64! out p (load-u64 ptrs 56))")
-    (list "flash-det-prep-nkv" "kernels/rt_cuda_flash_attn_leaves.aln" "(if (= det 0) (field-get FaBwdOut nkv bo 0) 0)" "(field-get FaBwdOut nkv bo 0)")
+    (list "s3-query-grid" "kernels/rt_core_mods/rt_cuda_flash_attn_leaves.aln" "5 (* qh qt) 1 128 0" "5 (* kh qt) 1 128 0")
+    (list "flash-prep-nkv" "kernels/rt_core_mods/rt_cuda_flash_attn_leaves.aln" "(field-get FaBwdOut nkv bo 0) 0))" "(field-get FaBwdOut rows bo 0) 0))")
+    (list "flash-dq-misroute" "kernels/rt_core_mods/rt_cuda_flash_attn_leaves.aln" "(put-u64! out p (load-u64 ptrs 48))" "(put-u64! out p (load-u64 ptrs 56))")
+    (list "flash-det-prep-nkv" "kernels/rt_core_mods/rt_cuda_flash_attn_leaves.aln" "(if (= det 0) (field-get FaBwdOut nkv bo 0) 0)" "(field-get FaBwdOut nkv bo 0)")
     (list "flash-dv-zero-drop" "rt_cuda_flash_attn.h"
           "ok = rt_flash_zero(st, s[RT_FLASH_DK], errcode, errbuf, errsz) && rt_flash_zero(st, s[RT_FLASH_DV], errcode, errbuf, errsz);"
           "ok = rt_flash_zero(st, s[RT_FLASH_DK], errcode, errbuf, errsz);")
@@ -311,20 +311,20 @@
           "if (plan.use_v2 && !used_fa4) st->cu.flash.bwd_v2_launches++;"
           "{ (void)used_fa4; if (plan.use_v2) st->cu.flash.bwd_v2_launches++; }")
     (list "flash-wrong-function" "rt_cuda_flash_attn.h" "rt_fa_launch(st, fn[kind], (unsigned)step->gx" "rt_fa_launch(st, fn[FA_BWD_DELTA], (unsigned)step->gx")
-    (list "fp8-beta-argument" "kernels/rt_cublaslt_fp8_leaves.aln" "out 112 (load-u32 desc 64)" "out 112 (load-u32 desc 60)")
-    (list "fp8-negative-zero" "kernels/rt_cublaslt_fp8_leaves.aln" "(bit-and (load-u32 desc 64) 2147483647)" "(load-u32 desc 64)")
-    (list "fp8-do-amax-drop" "kernels/rt_cublaslt_fp8_leaves.aln" "(if (and (!= (bit-and control 8) 0) (!= (load-u64 desc 144) 0)) 1 0)" "0")
-    (list "fp8-scale-c-alias" "kernels/rt_cublaslt_fp8_leaves.aln"
+    (list "fp8-beta-argument" "kernels/rt_core_mods/rt_cublaslt_fp8_leaves.aln" "out 112 (load-u32 desc 64)" "out 112 (load-u32 desc 60)")
+    (list "fp8-negative-zero" "kernels/rt_core_mods/rt_cublaslt_fp8_leaves.aln" "(bit-and (load-u32 desc 64) 2147483647)" "(load-u32 desc 64)")
+    (list "fp8-do-amax-drop" "kernels/rt_core_mods/rt_cublaslt_fp8_leaves.aln" "(if (and (!= (bit-and control 8) 0) (!= (load-u64 desc 144) 0)) 1 0)" "0")
+    (list "fp8-scale-c-alias" "kernels/rt_core_mods/rt_cublaslt_fp8_leaves.aln"
           "(field-put! Fp8PostReq has_scc req 0 (load-u64 desc 128))"
           "(field-put! Fp8PostReq has_scc req 0 (load-u64 desc 136))")
-    (list "fp8-c-ptr-drop" "kernels/rt_cublaslt_fp8_leaves.aln"
+    (list "fp8-c-ptr-drop" "kernels/rt_core_mods/rt_cublaslt_fp8_leaves.aln"
           "(and (!= (load-u64 desc 88) 0) (!= (bit-and (load-u32 desc 64) 2147483647) 0))"
           "(!= (bit-and (load-u32 desc 64) 2147483647) 0)")
-    (list "fp8-m-clamp" "kernels/rt_cublaslt_fp8_leaves.aln"
+    (list "fp8-m-clamp" "kernels/rt_core_mods/rt_cublaslt_fp8_leaves.aln"
           "(if (or (< d0 1) (> d0 2147483647)) (return -1))\n            (set! gx d0)))"
           "(if (or (< d0 1) (> d0 2147483647)) (return -1))\n            (set! gx (call-leaf fp8_clamp_grid d0 1))))")
     (list "fp8-wrong-input" "rt_cublaslt_fp8.h" "fp8_as_post_args(F8_IN(*desc), (int64_t)in_p, flags" "fp8_as_post_args(F8_IN(*desc), (int64_t)(in_p + 1), flags")
-    (list "xform-dropped-offset" "kernels/rt_cuda_xform_leaves.aln" "io (+ dst 8) (load-u64 pair 8)" "io (+ dst 8) 0")
+    (list "xform-dropped-offset" "kernels/rt_core_mods/rt_cuda_xform_leaves.aln" "io (+ dst 8) (load-u64 pair 8)" "io (+ dst 8) 0")
     (list "xform-lost-diagnostic" "rt_cuda_xform_ops.h" "if (bad >= 0) return XF_ERR" "if (bad > 3) return XF_ERR")
     (list "xform-err-order" "rt_cuda_xform_ops.h"
           "    if (brc != 0) return XF_ERR(\"ERR_INVALID_ARG\", \"%s: invalid CUDA slot or offset (rc=%lld)\", verb, (long long)brc);\n    if (bad >= 0) return XF_ERR(\"ERR_PARSE\", \"bad tensor token '%s'\", toks[bad] ? toks[bad] : \"\");"

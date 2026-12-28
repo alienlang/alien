@@ -8,7 +8,7 @@
 ;;;   sh_adam_tw_max                 largest step / limit: infinity for a limit of 0 unless the step is 0, and NaN must show
 ;;; Also compares the text of the four kernels with 27 pinned 64-bit operands of the old text, since two of the faults change
 ;;; no f32 result, and checks that the helpers for 64-bit constants refuse anything but 16 upper-case hex digits.
-;;; The CPU path is ext/ml/kernels/rt_dw_stream_leaves.aln, compiled here as an ordinary program.
+;;; The CPU path is ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln, compiled here as an ordinary program.
 ;;; Not checked: races, real GPU rounding, the kernels around these four.
 ;;;
 ;;; Regression: from 2026-12-22 on, all 64-bit constants of these kernels had their halves swapped, and two more were mistyped.
@@ -91,7 +91,7 @@
   (sh/with-temp-dir "m18_dw_hash_"
     (lambda ((dir str)) -> (list str)
       (let ((file (sh/path-join dir "cpu.aln")))
-        (write-file file (cat "(defmacro no-export (a b c d e) nil)\n" (s/replace-all (read-file "ext/ml/kernels/rt_dw_stream_leaves.aln") "\n(export-c " "\n(no-export ")
+        (write-file file (cat "(defmacro no-export (a b c d e) nil)\n" (s/replace-all (read-file "ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln") "\n(export-c " "\n(no-export ")
                               "\n(def main () -> str !io (progn\n" lines "\"end\"))\n"))
         (let ((r (sh/exec-cmd (list alien "-O1" "--lib-dir" "lib" "--file" file "--run" "main") "")))
           (if (fx= (at r 0) 0) (numbers (s/split-lines (at r 1))) (error (cat "CPU path: " (at r 2)))))))))

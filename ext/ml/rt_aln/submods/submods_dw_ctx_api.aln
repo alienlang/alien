@@ -14,7 +14,7 @@
 ;;; C code would have written through that pointer.
 ;;;
 ;;; msg-text, msg-status, ffi-status, status-prefix, and the CUDA gate restate definitions in
-;;; ext/ml/kernels/rt_dw_stream_leaves.aln, which is freestanding and cannot be imported. The session
+;;; ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln, which is freestanding and cannot be imported. The session
 ;;; test reads both files and fails when any of the five differ.
 
 (module submods_dw_ctx_api

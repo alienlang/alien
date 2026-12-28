@@ -1,5 +1,5 @@
 ;;; tests/ml/ffi/cuda_leaves/m18_c9d_reference.aln -- Test-only freestanding Typed Alien-S reference for the DW arena planner.
-;;; Independent translation of the uint64_t C planner that ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln replaced.
+;;; Independent translation of the uint64_t C planner that ext/ml/kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln replaced.
 ;;; It shares no code with those leaves, so a differential test can treat the results here as the expected ones.
 ;;;
 ;;;   test_c9d_validate(cfg)   -> 0 DW_OK, 1 DW_ERR_INVALID_ARG or 2 DW_ERR_PLAN_INVALID.

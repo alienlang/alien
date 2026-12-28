@@ -1392,7 +1392,7 @@
 ;; Compares the pure error catalog and CUDA gate with the C leaves they restate. The leaf file is
 ;; freestanding and cannot be imported, so this reads both sources and compares parsed definitions.
 (def- test-leaf-parity () -> i64 !fs-ro
-  (let ((leaves (parse-lisp (read-file "ext/ml/kernels/rt_dw_stream_leaves.aln")))
+  (let ((leaves (parse-lisp (read-file "ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln")))
         (api (cdr (car (parse-lisp (read-file "ext/ml/rt_aln/submods/submods_dw_ctx_api.aln"))))))
     (let ((same (lambda (leaf ours)
                      (let ((want (def-body leaves leaf)))

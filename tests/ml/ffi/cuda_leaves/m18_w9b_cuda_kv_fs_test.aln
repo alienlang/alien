@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w9b_cuda_kv_fs_test.aln
 ;;; Certification suite for Wave 9B freestanding Typed Alien-S CUDA KV leaves:
-;;;   - ext/ml/kernels/rt_cuda_kv_leaves.aln (24 GLOBAL HIDDEN kv_as_* symbols)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_kv_leaves.aln (24 GLOBAL HIDDEN kv_as_* symbols)
 ;;; Covers ext/ml/rt_cuda_kv_quant.h (6 kv_as_kvq_*) and ext/ml/rt_cuda_kv_xfer.h (18 kv_as_kvx_*):
 ;;; 3-target --strict-unpriv --verify-ir --visibility hidden (x86-64 ELF64, AArch64 ELF64 & Mach-O64),
 ;;; 0 UND, 0 relocs (ELF64 readelf -r + Mach-O64 LC_SEGMENT_64 nreloc==0), exact 24-symbol census
@@ -22,7 +22,7 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w9b_cuda_kv_fs_test FAIL: " msg))))
 
-;; Exact list of all 24 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cuda_kv_leaves.aln.
+;; Exact list of all 24 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_core_mods/rt_cuda_kv_leaves.aln.
 (def- w9b-syms () -> (list str)
   (list "kv_as_kvq_variant_idx" "kv_as_kvq_kernel_name"
         "kv_as_kvq_classify_verb" "kv_as_kvq_make_plan" "kv_as_kvq_write_plan" "kv_as_kvq_decode_plan"
@@ -110,7 +110,7 @@
          (vf (find-tool "alien-ir-verify"))
          (out-o (sh/path-join tmp name))
          (argv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                     "--src" "ext/ml/kernels/rt_cuda_kv_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
+                     "--src" "ext/ml/kernels/rt_core_mods/rt_cuda_kv_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
                      "--target" tgt "--format" fmt "--platform" "macos" "--minos" "14.0"
                      "--out" out-o "--alien" al "--compiler" comp "--verifier" vf))
          (r (sh/exec-cmd argv "")))
@@ -155,7 +155,7 @@
   (let ((mt (path-mtime bin))
         (s1 (path-mtime "ext/ml/rt_cuda_kv_quant.h"))
         (s2 (path-mtime "ext/ml/rt_cuda_kv_xfer.h"))
-        (s3 (path-mtime "ext/ml/kernels/rt_cuda_kv_leaves.aln"))
+        (s3 (path-mtime "ext/ml/kernels/rt_core_mods/rt_cuda_kv_leaves.aln"))
         (s4 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln"))
         (s5 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln")))
     (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0)

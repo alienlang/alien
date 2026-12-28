@@ -1,6 +1,6 @@
 ;;; tests/ml/ffi/host_leaves/m18_w7a_parquet_dynemb_fs_test.aln -- Wave 7A freestanding Typed Alien-S test suite.
 ;;;
-;;; Verifies the 3 Wave 7A freestanding leaf modules (ext/ml/kernels/rt_dyn_emb_leaves.aln,
+;;; Verifies the 3 Wave 7A freestanding leaf modules (ext/ml/kernels/rt_core_mods/rt_dyn_emb_leaves.aln,
 ;;; rt_parquet_wire_leaves.aln, rt_parquet_arrow_leaves.aln) covering ext/ml/rt_dyn_emb.h and
 ;;; ext/ml/rt_parquet_ops.h:
 ;;;   1. Cross-arch build + alien-ir-verify --strict-unpriv on host ELF64 + AArch64 ELF64 + AArch64 Mach-O64.
@@ -95,7 +95,7 @@
   (let ((mt (path-mtime bin))
         (s1 (path-mtime "ext/ml/rt_dyn_emb.h"))
         (s2 (path-mtime "ext/ml/rt_parquet_ops.h"))
-        (s3 (path-mtime "ext/ml/kernels/rt_dyn_emb_leaves.aln"))
+        (s3 (path-mtime "ext/ml/kernels/rt_core_mods/rt_dyn_emb_leaves.aln"))
         (s4 (path-mtime "ext/ml/kernels/rt_cuda_mods/rt_parquet_wire_leaves.aln"))
         (s5 (path-mtime "ext/ml/kernels/rt_cuda_mods/rt_parquet_arrow_leaves.aln"))
         (s6 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln")))

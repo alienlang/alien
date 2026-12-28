@@ -514,7 +514,8 @@
   (let ((cc (sh/which "gcc")))
     (if (null cc)
       (progn (print "[SKIP] base daemon: gcc not found") nil)
-      (let* ((w2f (if (sh/file-p (sh/path-join base "ext/ml/kernels/rt_cuda_kernels_leaves.aln"))
+      (let* ((w2f (if (or (sh/file-p (sh/path-join base "ext/ml/kernels/rt_core_mods/rt_cuda_kernels_leaves.aln"))
+                          (sh/file-p (sh/path-join base "ext/ml/kernels/rt_cuda_kernels_leaves.aln")))
                     (rb/w2-leaf-flags base (sh/dirname out)) nil))
              (r (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
                                            (sh/path-join base "ext/ml/alien_ml_rt.c"))

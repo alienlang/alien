@@ -31,7 +31,7 @@ $(LEAF_TOOL_STAMP): force-leaf-tools
 	if [ "$$cur" != "$(LEAF_TOOL_KEY)" ]; then printf '%s' "$(LEAF_TOOL_KEY)" > "$@"; fi
 
 # Freestanding Typed Alien-S leaf object that every includer of dw_guards.h links.
-LEAF_SRC := ../kernels/rt_c9d_dw_arena_guards_leaves.aln
+LEAF_SRC := ../kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln
 LEAF_DEFS := -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES
 LEAF_TARGET ?= $(if $(filter Darwin,$(shell uname -s)),aarch64-apple-darwin,$(if $(filter aarch64 arm64,$(shell uname -m)),aarch64-linux,x86-64-linux))
 LEAF_BUILD = "$(ALIEN)" --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target "$(LEAF_TARGET)" --file $(LEAF_SRC) --out-obj

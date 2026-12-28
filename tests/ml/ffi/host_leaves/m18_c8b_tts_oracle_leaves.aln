@@ -1,6 +1,6 @@
 ;;; tests/ml/ffi/host_leaves/m18_c8b_tts_oracle_leaves.aln
 ;;; Test-only Typed Alien-S differential oracle for Wave C8B TTS freestanding leaves
-;;; (ext/ml/kernels/rt_c8b_tts_leaves.aln).
+;;; (ext/ml/kernels/rt_core_mods/rt_c8b_tts_leaves.aln).
 ;;;
 ;;; Holds all convertible TTS oracle logic: golden 64-byte descriptor reconstruction,
 ;;; full-byte descriptor/padding verification, surrounding canary fill & verification,

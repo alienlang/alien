@@ -2,10 +2,10 @@
 ;;; tests/ml/ffi/cuda_leaves/m18_w3b_cublaslt_fs_test.aln -- Wave 3B freestanding Typed Alien-S C-ABI,
 ;;; zero-UND, shared-library leak, Option C fail-closed #error, and trapping UBSan
 ;;; parity suite for:
-;;;   - ext/ml/kernels/rt_cublas_leaves.aln      (ext/ml/rt_cublas.h)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cublas_leaves.aln      (ext/ml/rt_cublas.h)
 ;;;   - ext/ml/kernels/rt_cublaslt_leaves.aln    (ext/ml/rt_cublaslt.h)
-;;;   - ext/ml/kernels/rt_cublaslt_fp8_leaves.aln (ext/ml/rt_cublaslt_fp8.h)
-;;;   - ext/ml/kernels/rt_cublaslt_fp4_leaves.aln (ext/ml/rt_cublaslt_fp4.h)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cublaslt_fp8_leaves.aln (ext/ml/rt_cublaslt_fp8.h)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cublaslt_fp4_leaves.aln (ext/ml/rt_cublaslt_fp4.h)
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
@@ -1373,13 +1373,13 @@
                       (o-lt (sh/path-join tmp "rt_cublaslt_leaves.o"))
                       (o-fp8 (sh/path-join tmp "rt_cublaslt_fp8_leaves.o"))
                       (o-fp4 (sh/path-join tmp "rt_cublaslt_fp4_leaves.o")))
-                  (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_cublas_leaves.aln"
+                  (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_core_mods/rt_cublas_leaves.aln"
                                          "xa-cb-layout-src,xa-cb-core-src" o-cb)
                   (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_cublaslt_leaves.aln"
                                          "auto" o-lt)
-                  (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_cublaslt_fp8_leaves.aln"
+                  (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_core_mods/rt_cublaslt_fp8_leaves.aln"
                                          "xa-fp8-layout-src,xa-fp8-util-src,xa-fp8-plan-src,xa-fp8-tune-src" o-fp8)
-                  (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_cublaslt_fp4_leaves.aln"
+                  (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_core_mods/rt_cublaslt_fp4_leaves.aln"
                                          "xa-fp4-layout-src,xa-fp4-core-src,xa-fp4-plan-src" o-fp4)
                   (let ((objs (list o-cb o-lt o-fp8 o-fp4)))
                     (audit-so-no-leaks! tmp cc objs)

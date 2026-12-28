@@ -1,5 +1,5 @@
 ;;; Run from the repository root with build/alien-run --lib-dir lib tests/ml/run_ml_tests.aln m70.
-;;; CPU_ISTFT_F64 window energies, seams and extended range (ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln),
+;;; CPU_ISTFT_F64 window energies, seams and extended range (ext/ml/kernels/rt_core_mods/rt_cpu_pr1_istft_leaves.aln),
 ;;; called directly and compared exactly with independent definitions. A C caller repeats the table and
 ;;; seam checks at guard pages and runs whole ops from ext/ml/rt_cpu_pr1_ops.h, under GCC SSP,
 ;;; trapping UBSan and Valgrind. m43 covers the op through the built runtime.
@@ -402,7 +402,7 @@
                       ;; Header emission invokes the compiler directly, so include the same private groups as the object.
                       (write-file (sh/path-join tmp "istft.aln")
                         (cat (read-file "ext/ml/kernels/rt_w3_common_leaves.aln") "\n"
-                             (read-file "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln")))
+                             (read-file "ext/ml/kernels/rt_core_mods/rt_cpu_pr1_istft_leaves.aln")))
                       (run! (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-O2" "--file" (sh/path-join tmp "istft.aln")
                                   "--quoted-def" (cat "xa-ml-wide-src,xa-ml-split-src,xa-ml-mul-ok-src,xa-ml-add-ok-src,xa-ml-work-lt-src,"
                                                       "xa-pr1-istft-layout-src,xa-pr1-istft-util-src,xa-pr1-istft-plan-src,xa-pr1-istft-runtime-src,"

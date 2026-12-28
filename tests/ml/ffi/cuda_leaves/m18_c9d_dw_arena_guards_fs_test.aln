@@ -1,5 +1,5 @@
 ;;; tests/ml/ffi/cuda_leaves/m18_c9d_dw_arena_guards_fs_test.aln -- Wave C9D: certifies the freestanding Typed Alien-S leaves behind
-;;; ext/ml/dw_gpu/dw_guards.h (ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln).
+;;; ext/ml/dw_gpu/dw_guards.h (ext/ml/kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln).
 ;;;
 ;;;   Gate 1: the header fails with its own #error without -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES and compiles with it (C11, C++11).
 ;;;   Gate 2: 8 exact hidden exports, 0 undefined symbols. No ELF64 relocations; arm64 Mach-O64 permits only BRANCH26
@@ -82,7 +82,7 @@
   t)
 
 ;; Source shared by the three target builds.
-(def- leaf-src () -> str "ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln")
+(def- leaf-src () -> str "ext/ml/kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln")
 
 ;; Enable the thin C wrappers only when the leaf object is available.
 (def- leaf-def () -> str "-DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES")

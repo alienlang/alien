@@ -2,8 +2,8 @@
 ;;; tests/ml/ffi/host_leaves/m18_c8b_audio_omni_tts_fs_test.aln
 ;;; Comprehensive Wave C8B certification suite for freestanding zero-UND hidden Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln (11 hidden c8b_c1d_* exports)
-;;;   - ext/ml/kernels/rt_c8b_tts_leaves.aln         (8 hidden c8b_tts_* exports)
-;;;   - ext/ml/kernels/rt_c8b_audio_omni_leaves.aln (11 hidden c8b_{wh,om,ot}_* exports)
+;;;   - ext/ml/kernels/rt_core_mods/rt_c8b_tts_leaves.aln         (8 hidden c8b_tts_* exports)
+;;;   - ext/ml/kernels/rt_core_mods/rt_c8b_audio_omni_leaves.aln (11 hidden c8b_{wh,om,ot}_* exports)
 ;;; Gates:
 ;;;   1. 3-target cross-compile (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64) + Pure-Alien
 ;;;      lib/elf + lib/macho audit: 0 UND, 0 relocs, 100% STV_HIDDEN / N_PEXT, exact 30-symbol census.
@@ -916,9 +916,9 @@
                         (o1 (build-and-audit-3targets! ar al vf tmp "rt_c8b_conv1d_leaves"
                                                        "ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln" (c1d-syms)))
                         (o2 (build-and-audit-3targets! ar al vf tmp "rt_c8b_tts_leaves"
-                                                       "ext/ml/kernels/rt_c8b_tts_leaves.aln" (tts-syms)))
+                                                       "ext/ml/kernels/rt_core_mods/rt_c8b_tts_leaves.aln" (tts-syms)))
                         (o3 (build-and-audit-3targets! ar al vf tmp "rt_c8b_audio_omni_leaves"
-                                                       "ext/ml/kernels/rt_c8b_audio_omni_leaves.aln" (ao-syms)))
+                                                       "ext/ml/kernels/rt_core_mods/rt_c8b_audio_omni_leaves.aln" (ao-syms)))
                         (c1d-ref (build-and-audit-3targets! ar al vf tmp "m18_c8b_conv1d_ref_leaves"
                                                             "tests/ml/ffi/host_leaves/m18_c8b_conv1d_ref_leaves.aln"
                                                             (list "c8bt_c1d_case" "c8bt_c1d_check")))
@@ -927,8 +927,8 @@
                                                            (list "c8bt_ao_case" "c8bt_ao_check" "c8bt_ao_mel")))
                         (objs (list o1 o2 o3))
                         (src-mt (max-mtime (list "ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln"
-                                                 "ext/ml/kernels/rt_c8b_tts_leaves.aln"
-                                                 "ext/ml/kernels/rt_c8b_audio_omni_leaves.aln"
+                                                 "ext/ml/kernels/rt_core_mods/rt_c8b_tts_leaves.aln"
+                                                 "ext/ml/kernels/rt_core_mods/rt_c8b_audio_omni_leaves.aln"
                                                  "ext/ml/kernels/rt_w3_common_leaves.aln") 0)))
                    (print "[OK] Gate 1: All 3 C8B modules (30 exports) verified across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64")
                    (run-synth-binary-auditor-controls!)

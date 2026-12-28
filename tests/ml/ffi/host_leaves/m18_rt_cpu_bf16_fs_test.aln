@@ -65,7 +65,7 @@
 (def- build! ((tmp str) (target str) (fmt str)) -> str (!io !fs-ro !exec)
   (let ((obj (sh/path-join tmp (cat target "." fmt ".o"))))
     (checked (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                   "--src" "ext/ml/kernels/rt_cpu_bf16_leaves.aln" "--quoted-def" "auto"
+                   "--src" "ext/ml/kernels/rt_core_mods/rt_cpu_bf16_leaves.aln" "--quoted-def" "auto"
                    "--target" target "--format" fmt "--visibility" "hidden" "--allow-fp-simd" "--no-cache"
                    "--alien" (find-tool "alien") "--compiler" (find-tool "alien-compiler")
                    "--verifier" (find-tool "alien-ir-verify") "--out" obj))
