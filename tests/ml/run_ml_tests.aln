@@ -2081,11 +2081,395 @@
     (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/ml/cpu/run_cpu_fuzz.aln")
     nil "CPU_FUZZ_PASSED" tally))
 
+;; True when filename matches one of the Pure-Alien rt_aln test suite patterns:
+;; test_*.aln, *_test.aln, or *_suite.aln (excluding helper libraries and runners).
+(def- rt-aln-test-name? ((name str)) -> bool
+  (and (not (s/contains name "/"))
+       (s/ends-with name ".aln")
+       (or (s/starts-with name "test_")
+           (s/ends-with name "_test.aln")
+           (s/ends-with name "_suite.aln"))))
+
+;; Collect sorted immediate subdirectory names under dir (skipping dotfiles);
+;; when exclude-cpu-io is true, omit cpu and io so unqualified names cannot shadow across them.
+(def- rt-aln-subdirs ((dir str) (names (list str)) (exclude-cpu-io bool) (acc (list str))) -> (list str) !fs-ro
+  (if (null names)
+    (s/sort-strings acc)
+    (let ((n (car names)))
+      (if (or (equal n ".") (equal n "..") (s/starts-with n ".")
+              (and exclude-cpu-io (or (equal n "cpu") (equal n "io"))))
+        (rt-aln-subdirs dir (cdr names) exclude-cpu-io acc)
+        (let ((st (sys-lstat (sh/path-join dir n))))
+          (rt-aln-subdirs dir (cdr names) exclude-cpu-io
+            (if (and st (fx= (fxand (nth 2 st) 61440) 16384))
+              (cons n acc)
+              acc)))))))
+
+;; Inspect directory entries under root/prefix, separating runnable suites from error diagnostics
+;; (empty test files, symlinks, unreadable dirs, and tests nested 2+ levels deep).
+(def- rt-aln-scan-nested ((root str) (rel-dir str) (names (list str)) (errs (list str))) -> (list str) !fs-ro
+  (if (null names)
+    errs
+    (let ((n (car names)))
+      (if (or (equal n ".") (equal n "..") (s/starts-with n "."))
+        (rt-aln-scan-nested root rel-dir (cdr names) errs)
+        (let* ((rel (cat rel-dir "/" n))
+               (st (sys-lstat (sh/path-join root rel)))
+               (mode (if st (fxand (nth 2 st) 61440) 0)))
+          (cond
+            ((fx= mode 40960)
+             (rt-aln-scan-nested root rel-dir (cdr names)
+               (cons (cat rel " (symlink not allowed)") errs)))
+            ((fx= mode 16384)
+             (let ((sub (sys-readdir-result (sh/path-join root rel))))
+               (rt-aln-scan-nested root rel-dir (cdr names)
+                 (if (integerp sub)
+                   (cons (cat rel " (unreadable directory)") errs)
+                   (rt-aln-scan-nested root rel sub errs)))))
+            ((rt-aln-test-name? n)
+             (rt-aln-scan-nested root rel-dir (cdr names)
+               (cons (cat rel " (nested more than 1 directory deep)") errs)))
+            (t (rt-aln-scan-nested root rel-dir (cdr names) errs))))))))
+
+;; Collect (suites . errs) from one directory at depth 0 or 1 under tests/ml/rt_aln.
+(def- rt-aln-collect-dir ((root str) (prefix str) (depth i64) (names (list str))
+                          (suites (list str)) (errs (list str))) -> (pair (list str) (list str)) !fs-ro
+  (if (null names)
+    (cons suites errs)
+    (let ((name (car names)))
+      (if (or (equal name ".") (equal name "..") (s/starts-with name "."))
+        (rt-aln-collect-dir root prefix depth (cdr names) suites errs)
+        (let* ((rel (if (equal prefix "") name (cat prefix "/" name)))
+               (full (sh/path-join root rel))
+               (st (sys-lstat full))
+               (mode (if st (fxand (nth 2 st) 61440) 0)))
+          (cond
+            ((null st)
+             (rt-aln-collect-dir root prefix depth (cdr names) suites
+               (if (rt-aln-test-name? name) (cons (cat rel " (unstatable entry)") errs) errs)))
+            ((fx= mode 40960)
+             (rt-aln-collect-dir root prefix depth (cdr names) suites
+               (cons (cat rel " (symlink not allowed)") errs)))
+            ((fx= mode 16384)
+             (if (fx= depth 0)
+               (let ((sub (sys-readdir-result full)))
+                 (if (integerp sub)
+                   (rt-aln-collect-dir root prefix depth (cdr names) suites
+                     (cons (cat rel " (unreadable directory)") errs))
+                   (let ((r (rt-aln-collect-dir root rel 1 sub suites errs)))
+                     (rt-aln-collect-dir root prefix depth (cdr names) (car r) (cdr r)))))
+               (let ((sub (sys-readdir-result full)))
+                 (rt-aln-collect-dir root prefix depth (cdr names) suites
+                   (if (integerp sub)
+                     (cons (cat rel " (unreadable directory)") errs)
+                     (rt-aln-scan-nested root rel sub errs))))))
+            ((rt-aln-test-name? name)
+             (cond
+               ((not (fx= mode 32768))
+                (rt-aln-collect-dir root prefix depth (cdr names) suites
+                  (cons (cat rel " (not a regular file)") errs)))
+               ((fx<= (car st) 0)
+                (rt-aln-collect-dir root prefix depth (cdr names) suites
+                  (cons (cat rel " (empty 0-byte test file)") errs)))
+               (t
+                (rt-aln-collect-dir root prefix depth (cdr names) (cons rel suites) errs))))
+            (t
+             (rt-aln-collect-dir root prefix depth (cdr names) suites errs))))))))
+
+;; Auto-discover all Pure-Alien rt_aln test suites under tests/ml/rt_aln and its immediate subdirectories.
+;; Returns (sorted-suites . sorted-discovery-errors).
+(def- discover-rt-aln-suites ((repo-dir str)) -> (pair (list str) (list str)) !fs-ro
+  (let* ((root (sh/path-join repo-dir "tests/ml/rt_aln"))
+         (st (sys-lstat root)))
+    (cond
+      ((null st) (cons nil nil))
+      ((fx= (fxand (nth 2 st) 61440) 40960)
+       (cons nil (list "tests/ml/rt_aln (symlink not allowed)")))
+      ((not (fx= (fxand (nth 2 st) 61440) 16384))
+       (cons nil (list "tests/ml/rt_aln (not a directory)")))
+      (t
+       (let ((ents (sys-readdir-result root)))
+         (if (integerp ents)
+           (cons nil (list "tests/ml/rt_aln (unreadable directory)"))
+           (let ((res (rt-aln-collect-dir root "" 0 (s/sort-strings ents) nil nil)))
+             (cons (s/sort-strings (car res)) (s/sort-strings (cdr res))))))))))
+
+;; Build --lib-dir arguments only for directories that actually exist on disk.
+(def- rt-aln-sub-lib-flags ((rt-dir str) (subs (list str)) (acc (list str))) -> (list str)
+  (if (null subs)
+    (reverse acc)
+    (rt-aln-sub-lib-flags rt-dir (cdr subs)
+      (cons (sh/path-join rt-dir (car subs)) (cons "--lib-dir" acc)))))
+
+(def- rt-aln-opt-dir ((repo-dir str) (rel str)) -> (list str) !fs-ro
+  (if (sh/dir-p (sh/path-join repo-dir rel)) (list "--lib-dir" rel) nil))
+
+;; Build --lib-dir arguments covering existing dirs among lib, ext/ml/kernels (+ topic subdirs),
+;; ext/ml/hopper, ext/ml/rt_aln, and non-cpu/io subdirs of ext/ml/rt_aln (cpu/io use qualified cpu.X / io.X).
+(def- rt-aln-lib-flags ((repo-dir str)) -> (list str) !fs-ro
+  (let* ((base (append (rt-aln-opt-dir repo-dir "lib")
+                       (append (rt-aln-opt-dir repo-dir "ext/ml/kernels")
+                               (append (rt-aln-opt-dir repo-dir "ext/ml/hopper")
+                                       (rt-aln-opt-dir repo-dir "ext/ml/rt_aln")))))
+         (k-dir (sh/path-join repo-dir "ext/ml/kernels"))
+         (k-ents (if (sh/dir-p k-dir) (sys-readdir-result k-dir) -1))
+         (with-k (if (integerp k-ents)
+                   base
+                   (append base (rt-aln-sub-lib-flags "ext/ml/kernels" (rt-aln-subdirs k-dir k-ents nil nil) nil))))
+         (rt-dir (sh/path-join repo-dir "ext/ml/rt_aln"))
+         (ents (if (sh/dir-p rt-dir) (sys-readdir-result rt-dir) -1)))
+    (if (integerp ents)
+      with-k
+      (append with-k (rt-aln-sub-lib-flags "ext/ml/rt_aln" (rt-aln-subdirs rt-dir ents t nil) nil)))))
+
+;; True when any of the first n lines of a suite file is exactly `;;; Runner: alien-run`.
+;; Suites using alien-run execute top-level/xa-cli-main code and cannot use extern-c.
+(def- rt-aln-wants-alien-run-lines? ((lines (list str)) (rem i64)) -> bool
+  (cond
+    ((or (null lines) (fx<= rem 0)) nil)
+    ((equal (s/trim (car lines)) ";;; Runner: alien-run") t)
+    (t (rt-aln-wants-alien-run-lines? (cdr lines) (fx- rem 1)))))
+
+(def- rt-aln-wants-alien-run? ((path str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (read-file path)))))
+    (if (and (eq (at tr 0) 'ok) (stringp (at tr 1)))
+      (rt-aln-wants-alien-run-lines? (s/split-lines (at tr 1)) 20)
+      nil)))
+
+;; Wrap argv with timeout/gtimeout (via sh/find-timeout) when available, using --foreground so
+;; outer termination signals propagate cleanly without stranding child processes.
+(def- rt-aln-wrap-timeout ((tbin (? str)) (secs str) (cmd (list str))) -> (list str)
+  (if (stringp tbin)
+    (cons tbin (cons "--foreground" (cons "-k" (cons "10" (cons secs cmd)))))
+    cmd))
+
+;; ASCII lowercase for one byte (A..Z -> a..z).
+(def- rt-aln-ascii-lc ((b i64)) -> i64
+  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+;; Word character predicate for pass/fail token matching: ASCII letters and digits only
+;; (so underscores like CPU_BF16_ALL_PASSED, brackets, spaces and punctuation delimit words).
+(def- rt-aln-alnum? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))))
+
+(def- rt-aln-word-bound? ((s str) (pos i64) (slen i64)) -> bool
+  (if (or (fx< pos 0) (fx>= pos slen)) t (not (rt-aln-alnum? (byte s pos)))))
+
+;; Case-insensitive ASCII match of lowercase needle at offset i in hay.
+(def- rt-aln-ci-at? ((hay str) (needle str) (i i64) (j i64) (nlen i64)) -> bool
+  (cond
+    ((fx>= j nlen) t)
+    ((fx= (rt-aln-ascii-lc (byte hay (fx+ i j))) (byte needle j))
+     (rt-aln-ci-at? hay needle i (fx+ j 1) nlen))
+    (t nil)))
+
+;; True when lowercase needle occurs as a whole word (bounded by non-alnum) inside hay.
+(def- rt-aln-has-word? ((hay str) (needle str) (i i64) (slen i64) (nlen i64)) -> bool
+  (cond
+    ((fx> (fx+ i nlen) slen) nil)
+    ((and (rt-aln-word-bound? hay (fx- i 1) slen)
+          (rt-aln-word-bound? hay (fx+ i nlen) slen)
+          (rt-aln-ci-at? hay needle i 0 nlen))
+     t)
+    (t (rt-aln-has-word? hay needle (fx+ i 1) slen nlen))))
+
+;; Skip spaces/tabs starting at i in s.
+(def- rt-aln-skip-ws ((s str) (i i64) (slen i64)) -> i64
+  (if (and (fx< i slen) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+    (rt-aln-skip-ws s (fx+ i 1) slen)
+    i))
+
+;; True when whole-word w1 is followed by 1+ spaces/tabs and whole-word w2 (case-insensitive).
+(def- rt-aln-has-phrase? ((s str) (w1 str) (w2 str) (i i64) (slen i64)) -> bool
+  (let ((l1 (len w1))
+        (l2 (len w2)))
+    (cond
+      ((fx> (fx+ i l1) slen) nil)
+      ((and (rt-aln-word-bound? s (fx- i 1) slen)
+            (rt-aln-ci-at? s w1 i 0 l1)
+            (fx< (fx+ i l1) slen)
+            (or (fx= (byte s (fx+ i l1)) 32) (fx= (byte s (fx+ i l1)) 9)))
+       (let ((j (rt-aln-skip-ws s (fx+ i l1) slen)))
+         (if (and (fx<= (fx+ j l2) slen)
+                  (rt-aln-ci-at? s w2 j 0 l2)
+                  (rt-aln-word-bound? s (fx+ j l2) slen))
+           t
+           (rt-aln-has-phrase? s w1 w2 (fx+ i 1) slen))))
+      (t (rt-aln-has-phrase? s w1 w2 (fx+ i 1) slen)))))
+
+;; Scan decimal digits starting at i; returns (next-idx . nonzero-p).
+(def- rt-aln-scan-digits ((s str) (i i64) (slen i64) (nz bool)) -> (pair i64 bool)
+  (if (and (fx< i slen) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (rt-aln-scan-digits s (fx+ i 1) slen (or nz (not (fx= (byte s i) 48))))
+    (cons i nz)))
+
+;; True when line contains "<N> failed" (case-insensitive) for any integer N > 0.
+(def- rt-aln-has-nonzero-failed? ((s str) (i i64) (slen i64)) -> bool
+  (cond
+    ((fx>= i slen) nil)
+    ((and (rt-aln-word-bound? s (fx- i 1) slen)
+          (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+     (let* ((dr (rt-aln-scan-digits s i slen nil))
+            (e (car dr))
+            (nz (cdr dr))
+            (j (rt-aln-skip-ws s e slen)))
+       (if (and nz (fx> j e) (fx<= (fx+ j 6) slen)
+                (rt-aln-ci-at? s "failed" j 0 6)
+                (rt-aln-word-bound? s (fx+ j 6) slen))
+         t
+         (rt-aln-has-nonzero-failed? s e slen))))
+    (t (rt-aln-has-nonzero-failed? s (fx+ i 1) slen))))
+
+(def- rt-aln-skip-line? ((ln str)) -> bool
+  (let ((tr (s/trim ln)))
+    (or (s/starts-with tr "[SKIP]") (s/starts-with tr "[SKIP-SUITE]"))))
+
+;; True when any line reports a failure: [FAIL] anywhere, FAIL: prefix, "not ok", "0 passed", or "<N> failed" (N > 0).
+(def- rt-aln-has-fail-line? ((lines (list str))) -> bool
+  (if (null lines)
+    nil
+    (let* ((ln (car lines))
+           (tr (s/trim ln))
+           (n (len ln)))
+      (if (or (s/contains ln "[FAIL]")
+              (s/starts-with tr "FAIL:")
+              (and (not (rt-aln-skip-line? ln))
+                   (or (rt-aln-has-phrase? ln "not" "ok" 0 n)
+                       (rt-aln-has-phrase? ln "0" "passed" 0 n)
+                       (rt-aln-has-nonzero-failed? ln 0 n))))
+        t
+        (rt-aln-has-fail-line? (cdr lines))))))
+
+;; True when any non-[SKIP] output line contains whole-word pass, passed, or ok (case-insensitive, _ is a boundary).
+(def- rt-aln-has-pass-signal? ((lines (list str))) -> bool
+  (if (null lines)
+    nil
+    (let* ((ln (car lines))
+           (n (len ln)))
+      (if (and (not (rt-aln-skip-line? ln))
+               (or (rt-aln-has-word? ln "pass" 0 n 4)
+                   (rt-aln-has-word? ln "passed" 0 n 6)
+                   (rt-aln-has-word? ln "ok" 0 n 2)))
+        t
+        (rt-aln-has-pass-signal? (cdr lines))))))
+
+;; Report discovery errors (empty files, symlinks, unreadable dirs, deep nesting) as explicit [FAIL] entries.
+(def- rt-aln-report-discovery-errs ((errs (list str)) (tally (list i64))) -> (list i64) !io
+  (if (null errs)
+    tally
+    (progn
+      (print (cat "[FAIL] rt_aln/" (car errs)))
+      (rt-aln-report-discovery-errs (cdr errs) (tally-fail tally)))))
+
+;; Evaluate one executed rt_aln suite result (stdout, stderr, rc), counting [SKIP] and [SKIP-SUITE] accurately.
+(def- rt-aln-record-result ((rel str) (run any) (timeout-s str) (tally (list i64))) -> (list i64) !io
+  (let* ((rc (at run 0))
+         (out (at run 1))
+         (err (at run 2))
+         (combined (cat out "\n" err))
+         (lines (s/split-lines combined))
+         (has-fail (or (not (null (tk/fail-lines combined)))
+                       (rt-aln-has-fail-line? lines))))
+    (cond
+      ((fx= rc 124)
+       (print (cat "[FAIL] rt_aln/" rel " (timed out after " timeout-s "s)"))
+       (if (fx> (len combined) 1) (print (s/rstrip-nl combined)) nil)
+       (tally-skips lines (tally-fail tally) nil))
+      ((not (fx= rc 0))
+       (print (cat "[FAIL] rt_aln/" rel " (rc=" (str rc) ")"))
+       (if (fx> (len combined) 1) (print (s/rstrip-nl combined)) nil)
+       (tally-skips lines (tally-fail tally) nil))
+      (has-fail
+       (print (cat "[FAIL] rt_aln/" rel " (failure line reported with rc=0)"))
+       (print (s/rstrip-nl combined))
+       (tally-skips lines (tally-fail tally) nil))
+      ((and (tk/has-skip-suite out) (not (rt-aln-has-pass-signal? lines)))
+       (tally-suite-skip (cat "rt_aln/" rel) lines tally))
+      ((not (rt-aln-has-pass-signal? lines))
+       (print (cat "[FAIL] rt_aln/" rel " (exited 0 with no pass/ok output)"))
+       (if (fx> (len combined) 1) (print (s/rstrip-nl combined)) nil)
+       (tally-skips lines (tally-fail tally) nil))
+      (t
+       (print (cat "[PASS] rt_aln/" rel))
+       (tally-skips lines (tally-pass tally) t)))))
+
+;; Compile and execute each discovered tests/ml/rt_aln suite in deterministic sorted order.
+;; Suites with an exact `;;; Runner: alien-run` header line run under alien-run (no extern-c);
+;; all other suites compile with -O2 --link-exe -ldl -lpthread -lm.
+(def- run-rt-aln-list ((repo-dir str) (alien str) (alien-run str) (tbin (? str)) (tmp-dir str)
+                       (lib-flags (list str)) (suites (list str)) (idx i64) (tally (list i64)))
+    -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null suites)
+    tally
+    (let* ((rel (car suites))
+           (src (cat "tests/ml/rt_aln/" rel))
+           (full-src (sh/path-join repo-dir src))
+           (env (list (cons "TMPDIR" tmp-dir))))
+      (if (rt-aln-wants-alien-run? full-src)
+        (let* ((cmd (rt-aln-wrap-timeout tbin "240" (append (cons alien-run lib-flags) (list src))))
+               (run (sh/exec-in-dir repo-dir env cmd ""))
+               (t1 (rt-aln-record-result rel run "240" tally)))
+          (run-rt-aln-list repo-dir alien alien-run tbin tmp-dir lib-flags (cdr suites) (fx+ idx 1) t1))
+        (let* ((bin (sh/path-join tmp-dir (cat "rt_aln_" (str idx) ".bin")))
+               (bcmd (rt-aln-wrap-timeout tbin "300"
+                       (append (cons alien (cons "-O2" lib-flags))
+                               (list "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
+               (built (sh/exec-in-dir repo-dir env bcmd "")))
+          (if (not (fx= (at built 0) 0))
+            (progn
+              (print (cat "[FAIL] rt_aln/" rel
+                          (if (fx= (at built 0) 124)
+                            " (compile timed out after 300s)"
+                            (cat " (compile rc=" (str (at built 0)) ")"))))
+              (print (s/rstrip-nl (cat (at built 1) "\n" (at built 2))))
+              (run-rt-aln-list repo-dir alien alien-run tbin tmp-dir lib-flags (cdr suites) (fx+ idx 1) (tally-fail tally)))
+            (let* ((rcmd (rt-aln-wrap-timeout tbin "180" (list bin)))
+                   (run (sh/exec-in-dir repo-dir env rcmd ""))
+                   (_rm (if (sys-lstat bin) (sys-unlink bin) nil))
+                   (t1 (rt-aln-record-result rel run "180" tally)))
+              (run-rt-aln-list repo-dir alien alien-run tbin tmp-dir lib-flags (cdr suites) (fx+ idx 1) t1))))))))
+
+;; Resolve alien-run: repo build/alien-run, sibling <alien>-run, or alien-run on PATH.
+(def- resolve-alien-run ((repo-dir str) (alien str)) -> str (!fs-ro !exec)
+  (let* ((ar-repo (sh/path-join repo-dir "build/alien-run"))
+         (ar-sib (cat alien "-run"))
+         (ar-path (sh/which "alien-run")))
+    (cond
+      ((and (sh/file-p ar-repo) (sh/exec-p ar-repo)) ar-repo)
+      ((and (sh/file-p ar-sib) (sh/exec-p ar-sib)) ar-sib)
+      ((stringp ar-path) ar-path)
+      (t ar-sib))))
+
+;; Run every auto-discovered Pure-Alien runtime suite under tests/ml/rt_aln/.
+(def- run-rt-aln ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
+    -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((found (discover-rt-aln-suites repo-dir))
+         (suites (car found))
+         (errs (cdr found))
+         (t0 (rt-aln-report-discovery-errs errs tally)))
+    (if (null suites)
+      (if (null errs)
+        (progn
+          (print "[SKIP] rt_aln: no matching suites in tests/ml/rt_aln/ yet")
+          (tally-skip t0))
+        t0)
+      (let* ((alien-run (resolve-alien-run repo-dir alien))
+             (tbin (sh/find-timeout))
+             (_w (if (stringp tbin)
+                   0
+                   (progn
+                     (print "[WARN] rt_aln: timeout/gtimeout not found; running without per-test time limits")
+                     0))))
+        (run-rt-aln-list repo-dir alien alien-run tbin tmp-dir (rt-aln-lib-flags repo-dir) suites 0 t0)))))
+
 ;; Dispatches extended sections when selected directly or via all.
 (def- run-selected-section ((repo-dir str) (alien str) (tmp-dir str) (section str))
   -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((equal section "fp8") (run-fp8 repo-dir alien (tally-init)))
+    ((equal section "rt_aln") (run-rt-aln repo-dir alien tmp-dir (tally-init)))
     ((equal section "cpu_fuzz") (run-cpu-fuzz-section repo-dir (tally-init)))
     ((equal section "m14_parity")
      (let* ((rt-bin (m12-rt-bin repo-dir alien tmp-dir))
@@ -2098,10 +2482,13 @@
                   (run-section repo-dir alien tmp-dir section)))
             (t1 (if (or (equal section "m13") (equal section "all"))
                   (run-m13 repo-dir alien tmp-dir t0)
-                  t0)))
-       (if (or (equal section "m14") (equal section "all"))
-         (run-m14 repo-dir alien tmp-dir t1)
-         t1)))))
+                  t0))
+            (t2 (if (or (equal section "m14") (equal section "all"))
+                  (run-m14 repo-dir alien tmp-dir t1)
+                  t1)))
+       (if (equal section "all")
+         (run-rt-aln repo-dir alien tmp-dir t2)
+         t2)))))
 
 ;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites, run like m12-cpu-tests
 ;; (name entry marker needs flags; run-m12-tests): every one builds or reuses alien-ml-rt, so a host without a C compiler
@@ -2760,7 +3147,7 @@
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
   (cat "usage: tests/ml/run_ml_tests.aln [--fast|--full] [--jobs N] [--section NAME "
-       "| NAME], where NAME is [all|cpu|cpu_fuzz|serve|train|pure_gpu|m68|m70|m71|m0|m1a|m1b|m2a"
+       "| NAME], where NAME is [all|cpu|cpu_fuzz|rt_aln|serve|train|pure_gpu|m68|m70|m71|m0|m1a|m1b|m2a"
        "|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli"
        "|verify [--cert <path>]|cuda|p1b_frontier|vlm_sm90a|multigpu]"))
 
@@ -2813,7 +3200,7 @@
          (fmode (at fl 1))
          (rest0 (at fl 2))
          (ferr (at fl 3))
-         (valid-sections (list "all" "cpu" "cpu_fuzz" "serve" "train" "pure_gpu" "m68" "m70" "m71" "m0" "m1a"
+         (valid-sections (list "all" "cpu" "cpu_fuzz" "rt_aln" "serve" "train" "pure_gpu" "m68" "m70" "m71" "m0" "m1a"
                                 "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10"
                                 "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "p1b_frontier"
                                 "vlm_sm90a" "multigpu")))
@@ -2882,7 +3269,12 @@
 (def- run-cpu-parallel ((jobs-arg i64) (fast bool) (sp (tuple str i64 i64))) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
          (jobs (if (fx> jobs-arg 0) jobs-arg 8))
-         (secs (part-slice (cpu-workers (cpu-ml-sections fast)) "cpu" (at sp 1) (at sp 2)))
+         (repo-dir (resolve-repo-dir))
+         (base-secs (cpu-ml-sections fast))
+         (full-secs (if (and (stringp repo-dir) (not (equal (discover-rt-aln-suites repo-dir) (cons nil nil))))
+                      (append base-secs (list "rt_aln"))
+                      base-secs))
+         (secs (part-slice (cpu-workers full-secs) "cpu" (at sp 1) (at sp 2)))
          (env (list (cons "ALIEN_ML_FAST" (if fast "1" "0"))))
          (cwd (or (sh/cwd) "."))
          (jlist (build-ml-par-jobs (car (sys-argv)) env cwd fast secs nil))
@@ -2912,9 +3304,10 @@
       '("  --fast / --full  Select 2-mode (-O2, GC64K) or full 3-mode (-O1, -O2, GC64K) matrix"
         "  --jobs N         Parallel worker count for cpu suite (1..32; default 8)"
         "  --section NAME   Run section NAME; same as naming it last, but may come before other flags"
-        "  cpu              Run CPU milestones (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train in --fast; adds m2a,m8 in --full)"
+        "  cpu              Run CPU milestones (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train in --fast; adds m2a,m8 in --full; adds rt_aln when tests exist)"
         "  SECTION_a, _b..  One part of cpu (5 parts), m0, m2a, m8, serve, train or pure_gpu; SECTION runs every part"
         "  cpu_fuzz         Run the standalone ISA and sanitizer fuzz matrix"
+        "  rt_aln           Auto-discover tests/ml/rt_aln/ suites (max 1 subdir deep; test_*, *_test, *_suite; ;;; Runner: alien-run)"
         "  serve            Run AlienServe CPU host test (mock CUDA + k_sample_rows) and real-engine ACR E2E suite"
         "  train            Run AlienTrain-GPU host whitebox, Pure-Alien control-plane, and ext/ml pinned async DMA tests"
         "  m0..m12          Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)"
