@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The compiler expands its own macros 1.39x faster (3.59 s to 2.58 s), because the direct evaluator's step cap now
+  grows with the number of forms. The compiler had outgrown the fixed cap, so it threw that work away and repeated it
+  in the sandbox JIT, which had turned the dense AIR-L parity suite red. The `par-let` nursery checks read the
+  surviving bytes of the scratch heap, whose collections no longer count as the caller's, and the Win64 `fd-open`
+  check runs the disassembled flag translation on every access mode and flag set.
 - **Runtime / GC (`rt_b_unwind_protect` MV-lane clamping across x86-64, AArch64, and Wasm32):** Clamp unused
   multi-value return lanes (`k >= mv_count`) to `nil` before saving them into counted GC root slots on
   `unwind-protect` across x86-64, AArch64, and Wasm32 (preventing stale unboxed register values in native
