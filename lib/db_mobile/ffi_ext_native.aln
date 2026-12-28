@@ -196,4 +196,4 @@
                         ((fx> rlen (ADM-ADMH-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
                         ((fx< cap rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
                         ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
-                        (t (progn (ffi-write-bytes dst rlen raw) rlen)))))))))))))))
+                        (t (ffi-write-bytes dst rlen raw)))))))))))))))

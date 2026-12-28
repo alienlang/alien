@@ -16,6 +16,53 @@
   ;; Read the execution status without inspecting the payload.
   (def- exec-code ((table (sl/FfiSlotTable i64)) (handle int)) -> i64 (car (sl/ffi-table-get-for-exec table handle)))
 
+  ;; Assemble the four raw LE words with the largest unsigned 32-bit flags value.
+  (def- vec-meta-header ((inc str) (sid str) (tid str) (max-bytes str)) -> str
+    (cat inc sid tid max-bytes (bytes-u32 4294967295)))
+
+  ;; Each wire fixture names its expected import ID, or nil for a refusal.
+  (struct VecMetaCase (label str) (raw str) (expected-id (? str)))
+
+  ;; Check every decoder result, including the cleared fields on each refusal.
+  (def- check-vec-meta-cases ((cases (list VecMetaCase))) -> bool
+    (if (null cases)
+      t
+      (let* ((row (car cases)) (expected-id (VecMetaCase-expected-id row)))
+        (bind (ok inc sid tid max-bytes flags id) (sl/ffi-decode-vec-meta (VecMetaCase-raw row))
+          (and (fx/chk (VecMetaCase-label row)
+                 (if (null expected-id)
+                   (and (not ok) (fx= inc 0) (fx= sid 0) (fx= tid 0) (fx= max-bytes 0) (fx= flags 0) (equal id ""))
+                   (and ok (fx= inc 4294967297) (fx= sid -4294967298) (fx= tid 3) (fx= max-bytes 4096)
+                        (fx= flags 4294967295) (equal id expected-id))))
+               (check-vec-meta-cases (cdr cases)))))))
+
+  ;; Exercise initial and final prefix bytes, inclusive wire lengths and signed header validation.
+  (def- test-ffi-vec-meta () -> bool
+    (let* ((inc (bytes-u64 4294967297)) (sid (bytes-u64 -4294967298))
+           (tid (bytes-u64 3)) (max-bytes (bytes-u64 4096))
+           ;; The first values outside the signed 61-bit range, encoded as raw LE words.
+           (too-high (cat (bytes-u32 0) (bytes-u32 268435456)))
+           (too-low (cat (bytes-u32 4294967295) (bytes-u32 4026531839)))
+           (header (vec-meta-header inc sid tid max-bytes))
+           (prefix "vec-import-")
+           (block "0123456789abcdef")
+           (pad (cat block block block block))
+           ;; 256 bytes, with a NUL, a high byte, and a distinct final byte.
+           (long-id (cat prefix (bytes-byte 0) (bytes-byte 255) (sub (cat pad pad pad pad) 0 242) "z")))
+      (check-vec-meta-cases
+        (list (make-VecMetaCase "vec-meta-length-46" (cat header (sub prefix 0 10)) nil)
+              (make-VecMetaCase "vec-meta-length-47" (cat header prefix) prefix)
+              (make-VecMetaCase "vec-meta-length-292" (cat header long-id) long-id)
+              (make-VecMetaCase "vec-meta-length-293" (cat header long-id "z") nil)
+              (make-VecMetaCase "vec-meta-prefix-first" (cat header "Xec-import-") nil)
+              (make-VecMetaCase "vec-meta-prefix-last" (cat header "vec-importX") nil)
+              (make-VecMetaCase "vec-meta-inc-zero" (cat (vec-meta-header (bytes-u64 0) sid tid max-bytes) prefix) nil)
+              (make-VecMetaCase "vec-meta-inc-negative" (cat (vec-meta-header (bytes-u64 -1) sid tid max-bytes) prefix) nil)
+              (make-VecMetaCase "vec-meta-inc-out-of-i61" (cat (vec-meta-header too-high sid tid max-bytes) prefix) nil)
+              (make-VecMetaCase "vec-meta-sid-out-of-i61" (cat (vec-meta-header inc too-low tid max-bytes) prefix) nil)
+              (make-VecMetaCase "vec-meta-tid-out-of-i61" (cat (vec-meta-header inc sid too-high max-bytes) prefix) nil)
+              (make-VecMetaCase "vec-meta-max-bytes-out-of-i61" (cat (vec-meta-header inc sid tid too-low) prefix) nil)))))
+
   ;; Verify open, Idle/Pending/Poisoned transitions, short-read -len, double-close, cap-full, and out-of-i61 rejection.
   (def test-ffi-slot () -> bool
     (let* ((t0 (sl/ffi-table-empty 2)) (o1 (sl/ffi-table-open t0 100)) (h1 (cdr o1))
@@ -50,6 +97,8 @@
            (fx/chk "replace-idle" (and (fx= (car rep-idle) 0)
                                     (let ((slot (cdr rep-idle))) (and (not (null slot)) (fx= (sl/ffislot-payload slot) 555)))
                                     (fx= (car (sl/ffi-table-check-read t7 h1 64)) (sl/ADM-ABI-ERR-NO-RESP))))
+           (fx/chk "replace-zero" (equal (sl/ffi-table-replace-idle t2 0 555) t2))
+           (fx/chk "replace-negative" (equal (sl/ffi-table-replace-idle t2 -1 555) t2))
            (fx/chk "replace-pend" (and (fx= (exec-code t8 h1) (sl/ADM-ABI-ERR-RESP-PENDING))
                                     (fx= (car rep-pend-rd) (car chk-full-rd)) (equal (cdr rep-pend-rd) (cdr chk-full-rd))
                                     (let ((before (cdr chk-back-idle)) (after (cdr rep-pend-idle)))
@@ -57,7 +106,8 @@
                                            (fx= (sl/ffislot-payload after) (sl/ffislot-payload before))
                                            (fx= (sl/ffislot-payload after) 101)))))
            (fx/chk "replace-gone" (fx= (car rep-gone) (sl/ADM-ABI-ERR-BAD-HANDLE)))
-           (fx/chk "replace-pois" (fx= (car rep-pois) (sl/ADM-ABI-ERR-POISONED))))))
+           (fx/chk "replace-pois" (fx= (car rep-pois) (sl/ADM-ABI-ERR-POISONED)))
+           (test-ffi-vec-meta))))
 
   ;; Verify create, new-id, intra-batch/staged duplicate-key, synced tombstone insert guard (M4/Sol#3),
   ;; held out-of-order OP-FLUSHED (Sol#10), queries, aggregates, and live query SHA-256 dedup.
