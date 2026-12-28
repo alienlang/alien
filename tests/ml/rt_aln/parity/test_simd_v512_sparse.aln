@@ -1,0 +1,594 @@
+;;; Auto-discovered by run_ml_tests.aln rt_aln. Builds and tests both -O1 and -O2, using libc only for the host ABI.
+;;; Each invocation tests both ALIEN_NO_AVX512=0 and =1 in fresh child processes. ALIEN_V512_SPARSE_TEST_SO and
+;;; ALIEN_V512_SPARSE_TEST_PROBE_SO allow using prebuilt libraries without running compilers under an instrument.
+
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+(struct Guard (base i64) (p i64) (size i64))
+(struct Api (spmm i64) (argmax i64) (stats i64) (q8 i64) (narrow i64) (widen i64) (hn i64) (hw i64) (overlap i64))
+
+;; Names failing cases, including the first wrong bit pattern or numeric result.
+(def- check ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "simd_v512_sparse: " msg))))
+
+;; Iterates effectful test fixtures without retaining a list of results.
+(def- (each !e) ((i i64) (end i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i end) 0 (progn (funcall f i) (each (fx+ i 1) end f))))
+
+;; Places the last byte immediately before a PROT_NONE page, using Linux sysconf(_SC_PAGESIZE).
+(def- guard ((n i64)) -> Guard (!ffi)
+  (let* ((pg (c-sysconf 30))
+         (_ (check (fx> pg 0) "sysconf(_SC_PAGESIZE)"))
+         (used (if (fx> n 0) n 1))
+         (data (fx* pg (fx/ (fx+ used (fx- pg 1)) pg)))
+         (size (fx+ data pg)) (base (c-mmap 0 size 3 34 -1 0)))
+    (check (and (not (= base -1)) (not (= base 0))) "mmap")
+    (let ((end (ffi-ptr-add base data)))
+      (check (= (c-mprotect end pg 0) 0) "mprotect")
+      (make-guard base (ffi-ptr-add end (fx- 0 used)) size))))
+
+;; Releases the mapping, including the inaccessible page.
+(def- unguard ((g Guard)) -> i64 !ffi
+  (check (= (c-munmap (guard-base g) (guard-size g)) 0) "munmap"))
+
+;; Reads one f32 as raw bits, so signed zeros and signaling NaNs are not changed by the harness.
+(def- bits@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* 4 i)))
+
+;; Writes the exact bits of an f32 fixture without using floating-point arithmetic.
+(def- bits! ((p i64) (i i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* 4 i) (if (fx>= v 2147483648) (fx- v 4294967296) v)) 0))
+
+;; Writes a numeric fixture rounded to f32.
+(def- f! ((p i64) (i i64) (v f64)) -> i64 !ffi (bits! p i (f64->f32-bits v)))
+
+;; Reads a numeric fixture in f64 for the independent oracle.
+(def- f@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* 4 i)))
+
+;; True for any NaN bit pattern, including signaling NaNs.
+(def- nan32? ((b i64)) -> bool (fx> (fxand b 2147483647) 2139095040))
+
+;; Absolute value for finite numeric comparisons.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Absolute error relative to max(1, |want|), poisoned by a NaN in either operand or the prior maximum.
+(def- worst-gap ((worst f64) (got f64) (want f64)) -> f64
+  (if (and (f64= worst worst) (f64= got got) (f64= want want))
+    (let* ((mag (absf want)) (d (f64/ (absf (f64- got want)) (if (f64> mag 1.0) mag 1.0))))
+      (if (f64= d d) (if (f64> worst d) worst d) (f64/ 1.0 0.0)))
+    (f64/ 1.0 0.0)))
+
+;; Verifies that later cells cannot hide a NaN introduced into a numeric comparison.
+(def- check-gap! () -> i64
+  (let ((nan (f64/ 0.0 0.0)))
+    (check (and (f64> (worst-gap (worst-gap 0.0 nan 0.0) 1.0 1.0) 1.0)
+                (f64> (worst-gap (worst-gap 0.0 0.0 nan) 1.0 1.0) 1.0)
+                (f64= (worst-gap (worst-gap 0.0 1.25 1.0) 4.0 4.0) 0.25)) "worst-gap must retain errors in any cell")))
+
+;; Resolves a C entry point, failing before any indirect call through a missing symbol.
+(def- symbol! ((h i64) (sym str)) -> i64 !ffi
+  (let ((p (c-dlsym h sym))) (check (not (= p 0)) (cat "missing " sym)) p))
+
+;; Loads the complete sparse and sampling ABI.
+(def- load-api ((h i64)) -> Api (!ffi)
+  (make-api (symbol! h "v512_csr_spmm_f32") (symbol! h "v512_argmax_f32") (symbol! h "v512_masked_softmax_stats_f32")
+            (symbol! h "v512_dequant_q8_f32") (symbol! h "v512_f32_to_bf16_rne") (symbol! h "v512_bf16_to_f32")
+            (symbol! h "v512_f32_to_f16_rne") (symbol! h "v512_f16_to_f32") (symbol! h "v512_sparse_check_overlap")))
+
+;; Calls the exported CSR leaf with explicit element counts.
+(def- spmm! ((f i64) (m i64) (n i64) (k i64) (nz i64) (r i64) (rl i64) (c i64) (cl i64) (v i64) (vl i64)
+             (b i64) (bl i64) (y i64) (yl i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64)
+             f m n k nz r rl c cl v vl b bl y yl))
+
+;; Calls the masked preparation stage with explicit spans and temperature.
+(def- stats! ((f i64) (x i64) (xl i64) (m i64) (ml i64) (dst i64) (dl i64) (best i64) (n i64) (temp f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64 f32) -> i64) f x xl m ml dst dl best n temp))
+
+;; Calls the row argmax leaf; the result index and exact winning bits are separately checked.
+(def- argmax! ((f i64) (x i64) (xl i64) (n i64) (best i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 i64 c-ptr) -> i64) f x xl n best))
+
+;; Calls one of the bulk casts. The native f32, f16, and BF16 pointers all occupy one ABI word.
+(def- cast! ((f i64) (dst i64) (dl i64) (src i64) (sl i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) f dst dl src sl n))
+
+;; Calls Q8_0 with independent byte, f32 scale, and f32 destination spans.
+(def- q8! ((f i64) (dst i64) (dl i64) (q i64) (ql i64) (sc i64) (sl i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) f dst dl q ql sc sl n))
+
+;; Accumulates a single CSR cell in f64, following the fixture's logical CSR entries.
+(def- dot ((v i64) (c i64) (b i64) (p i64) (end i64) (n i64) (j i64) (a f64)) -> f64 !ffi
+  (if (fx>= p end) a
+    (let ((bi (fx+ (fx* (bits@ c p) n) j)))
+      (dot v c b (fx+ p 1) end n j (f64+ a (f64* (f@ v p) (f@ b bi)))))))
+
+;; Checks every output cell, not merely the maximum or one row.
+(def- matrix-gap ((r i64) (v i64) (c i64) (b i64) (y i64) (n i64) (i i64) (nn i64) (e f64)) -> f64 !ffi
+  (if (fx>= i nn) e
+    (let* ((row (fx/ i n)) (ref (dot v c b (bits@ r row) (bits@ r (fx+ row 1)) n (fxmod i n) 0.0)))
+      (matrix-gap r v c b y n (fx+ i 1) nn (worst-gap e (f@ y i) ref)))))
+
+;; Exercises mixed sparsity, empty rows, duplicate/unsorted columns, and the final dense row at a guard page.
+(def- matrix-case! ((api Api) (m i64) (n i64) (k i64)) -> f64 !ffi
+  (let* ((nz (if (= k 0) 0 (fx* 3 (fx/ (fx+ m 1) 2))))
+         (rg (guard (fx* 4 (fx+ m 1)))) (cg (guard (fx* 4 nz))) (vg (guard (fx* 4 nz)))
+         (bg (guard (fx* 4 (fx* k n)))) (yg (guard (fx* 4 (fx* m n))))
+         (r (guard-p rg)) (c (guard-p cg)) (v (guard-p vg)) (b (guard-p bg)) (y (guard-p yg)))
+    (each 0 (fx+ m 1) (lambda ((i i64)) -> i64 (bits! r i (if (= k 0) 0 (fx* 3 (fx/ (fx+ i 1) 2))))))
+    (each 0 nz (lambda ((i i64)) -> i64
+                 (bits! c i (if (= (fxmod i 3) 1) 0 (fx- k 1)))
+                 (f! v i (f64/ (f64 (fx- (fxmod (fx* i 7) 31) 11)) 17.0))))
+    (each 0 (fx* k n) (lambda ((i i64)) -> i64 (f! b i (f64/ (f64 (fx- (fxmod (fx* i 13) 101) 55)) 71.0))))
+    (each 0 (fx* m n) (lambda ((i i64)) -> i64 (bits! y i 2143333325)))
+    (check (= (spmm! (api-spmm api) m n k nz r (fx+ m 1) c nz v nz b (fx* k n) y (fx* m n)) 0) "CSR valid")
+    (let ((gap (matrix-gap r v c b y n 0 (fx* m n) 0.0)))
+      (unguard rg) (unguard cg) (unguard vg) (unguard bg) (unguard yg)
+      gap)))
+
+;; Runs varied row and column sizes; K crosses zero, one, and a vector boundary separately.
+(def- matrix-sweep! ((api Api) (ns (list i64)) (err f64)) -> f64 !ffi
+  (if (null ns) err
+    (let* ((n (car ns)) (a (matrix-case! api 3 n 17)) (b (matrix-case! api n 17 1))
+           (z (matrix-case! api 1 n 0)))
+      (matrix-sweep! api (cdr ns) (worst-gap (worst-gap (worst-gap err a 0.0) b 0.0) z 0.0)))))
+
+;; Rejections must not touch the destination, even when a later CSR row or column is wrong.
+(def- matrix-reject! ((api Api) (p i64) (q i64)) -> i64 (!ffi !dyn)
+  (let* ((r p) (c (ffi-ptr-add p 32)) (v (ffi-ptr-add p 64)) (b (ffi-ptr-add p 128)) (y q)
+         (go (lambda ((m i64) (n i64) (k i64) (nz i64) (rp i64) (rl i64) (cp i64) (cl i64) (vp i64) (vl i64)
+                      (bp i64) (bl i64) (yp i64) (yl i64)) -> i64
+               (spmm! (api-spmm api) m n k nz rp rl cp cl vp vl bp bl yp yl))))
+    (bits! r 0 0) (bits! r 1 1) (bits! r 2 3) (bits! r 3 3)
+    (bits! c 0 0) (bits! c 1 1) (bits! c 2 0) (bits! y 0 1065353217)
+    (check (and (= (funcall go 3 0 2 3 r 4 c 3 v 3 b 0 y 0) 0)
+                (= (funcall go 3 0 2 3 r 3 c 3 v 3 b 0 y 0) -1)
+                (= (funcall go 3 0 2 3 r 4 0 3 v 3 b 0 y 0) -1)
+                (= (funcall go 3 0 2 3 r 4 c 3 0 3 b 0 y 0) -1)
+                (= (funcall go 3 0 2 3 r 4 c 3 v 3 0 0 y 0) -1)
+                (= (funcall go 3 0 2 3 r 4 c 3 v 3 b 0 0 0) -1)
+                (= (funcall go 3 0 2 3 0 4 c 3 v 3 b 0 y 0) -1)
+                (= (funcall go -1 0 2 3 r 4 c 3 v 3 b 0 y 0) -1)
+                (= (funcall go 3 0 1073741825 3 r 4 c 3 v 3 b 0 y 0) -1)
+                (= (funcall go 3 0 2 1073741825 r 4 c 3 v 3 b 0 y 0) -1)
+                (= (funcall go 3 0 2 3 r 4 c 2 v 3 b 0 y 0) -1)
+                (= (funcall go 3 0 2 3 r 4 c 3 v 2 b 0 y 0) -1)
+                (= (funcall go 3 1 2 3 r 4 c 3 v 3 b 1 y 3) -1)
+                (= (funcall go 3 1 2 3 r 4 c 3 v 3 b 2 y 2) -1)) "CSR argument spans before empty")
+    (check (and (= (funcall go 3 1 2 3 r 4 c 3 v 3 b 2 r 3) -1)
+                (= (funcall go 3 1 2 3 r 4 c 3 v 3 b 2 c 3) -1)
+                (= (funcall go 3 1 2 3 r 4 c 3 v 3 b 2 v 3) -1)
+                (= (funcall go 3 1 2 3 r 4 c 3 v 3 b 2 b 3) -1)) "CSR rejects each output alias")
+    (bits! r 0 1)
+    (check (= (funcall go 3 0 2 3 r 4 c 3 v 3 b 0 y 0) -1) "CSR offset origin")
+    (bits! r 0 0) (bits! r 2 2) (bits! r 3 2)
+    (check (= (funcall go 3 0 2 3 r 4 c 3 v 3 b 0 y 0) -1) "CSR final offset")
+    (bits! r 3 3) (bits! r 1 2) (bits! r 2 1)
+    (check (= (funcall go 3 0 2 3 r 4 c 3 v 3 b 0 y 0) -1) "CSR monotonic before empty")
+    (bits! r 1 1) (bits! r 2 3) (bits! c 2 2)
+    (check (and (= (funcall go 3 0 2 3 r 4 c 3 v 3 b 0 y 0) -1)
+                (= (funcall go 3 1 2 3 r 4 c 3 v 3 b 2 y 3) -1) (= (bits@ y 0) 1065353217)) "CSR column bound and no writes")
+    (bits! c 2 0) (bits! v 0 2139095040) (f! b 0 2.0) (f! b 1 0.0)
+    (check (and (= (funcall go 1 1 2 1 r 2 c 1 v 1 b 2 y 1) 0) (= (bits@ y 0) 2139095040)) "CSR infinity")
+    (f! b 0 0.0)
+    (check (and (= (funcall go 1 1 2 1 r 2 c 1 v 1 b 2 y 1) 0) (nan32? (bits@ y 0))) "CSR inf times zero")
+    ;; -2^40 + (2^20 + 1/8) * (2^20 - 1/8) = -1/64. Separate f32 multiply/add would lose it.
+    (bits! r 1 2) (bits! c 0 0) (bits! c 1 1)
+    (f! v 0 -1048576.0) (f! v 1 1048576.125) (f! b 0 1048576.0) (f! b 1 1048575.875)
+    (check (and (= (funcall go 1 1 2 2 r 2 c 2 v 2 b 2 y 1) 0) (f64= (f@ y 0) -0.015625)) "CSR fused cancellation")))
+
+;; Uses start/end ranges, wraparound, and addresses across the signed boundary.
+(def- overlap-cases! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((over (lambda ((a int) (an i64) (b int) (bn i64)) -> i64
+                (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-overlap api) a an b bn))))
+    (check (and (= (funcall over 8 4 12 5) 0) (= (funcall over 8 5 12 5) 1)
+                (= (funcall over 12 5 8 4) 0) (= (funcall over 12 5 8 5) 1)
+                (= (funcall over 9 0 8 4) 0) (= (funcall over 8 4 9 0) 0)
+                (= (funcall over 8 4 8 4) 1) (= (funcall over -2 2 5 5) 1)
+                (= (funcall over 5 5 -2 2) 1) (= (funcall over -2 1 5 5) 0)
+                (= (funcall over 9223372036854775807 2 -9223372036854775808 1) 1)
+                (= (funcall over -9223372036854775808 5 9223372036854775807 1) 0)) "unsigned range overlap")))
+
+;; Checks argmax on descending negatives, ties across tiles, infinities, signed zeros, and two NaNs.
+(def- arg-case! ((api Api) (n i64) (x i64) (best i64)) -> i64 (!ffi !dyn)
+  (bits! best 0 305419896)
+  (if (= n 0)
+    (check (and (= (argmax! (api-argmax api) x 0 0 best) -1) (= (bits@ best 0) 305419896)) "empty argmax")
+    (let* ((last (fx- n 1)) (prev (if (fx> n 1) (fx- n 2) 0))
+           (arg (lambda () -> i64 (argmax! (api-argmax api) x n n best))))
+      (each 0 n (lambda ((i i64)) -> i64 (f! x i (f64 (fx- i n)))))
+      (check (and (= (funcall arg) last) (= (bits@ best 0) 3212836864)) "argmax at last negative element")
+      (bits! x prev 2139095040) (bits! x last 2139095040)
+      (check (and (= (funcall arg) prev) (= (bits@ best 0) 2139095040)) "argmax ties at positive infinity")
+      (bits! x prev 4286906659)
+      (if (not (= prev last)) (bits! x last 2143333312) 0)
+      (check (and (= (funcall arg) prev) (= (bits@ best 0) 4286906659)) "argmax first NaN bits")
+      (each 0 n (lambda ((i i64)) -> i64 (bits! x i 4286578688)))
+      (check (and (= (funcall arg) 0) (= (bits@ best 0) 4286578688)) "argmax all negative infinity")
+      (bits! x 0 2147483648)
+      (if (> n 1) (bits! x last 0) 0)
+      (check (and (= (funcall arg) 0) (= (bits@ best 0) 2147483648)) "argmax signed zero tie"))))
+
+;; Sweep the unique maximum and a lone signaling NaN through every position, including the 64-value rescan blocks.
+(def- arg-lanes! ((api Api) (n i64) (x i64) (best i64)) -> i64 !ffi
+  ;; Raw encodings for -1.0, +2.0 and signaling NaNs 0x7f800001, 0x7fbfffff, 0xff800001.
+  (let ((f (api-argmax api)) (low 3212836864) (high 1073741824) (snans '(2139095041 2143289343 4286578689)))
+    (each 0 n (lambda ((i i64)) -> i64 (bits! x i low)))
+    (each 0 n (lambda ((i i64)) -> i64
+                (bits! x i high)
+                (check (and (= (argmax! f x n n best) i) (= (bits@ best 0) high))
+                       (cat "argmax unique maximum at index " (str i) " of " (str n)))
+                (let ((snan (nth (fxmod i 3) snans)))
+                  (bits! x i snan)
+                  (check (and (= (argmax! f x n n best) i) (= (bits@ best 0) snan))
+                         (cat "argmax signaling NaN at index " (str i) " of " (str n))))
+                (bits! x i low)))))
+
+;; Sets a mask whose active lanes are not a contiguous prefix, including set bits beyond the last logit.
+(def- mask! ((m i64) (i i64) (value i64)) -> i64 !ffi (progn (ffi-write-u16 m (fx* 2 i) value) 0))
+
+;; Checks the prepared logits and maximum against direct division in f64.
+(def- stats-gap ((x i64) (y i64) (i i64) (n i64) (err f64) (top f64)) -> (pair f64 f64) !ffi
+  (cond
+    ((fx>= i n) (cons err top))
+    ((= (fxand (fxshl 1 (fxand i 15)) 37138) 0)
+     (progn (check (= (bits@ y i) 4286578688) "masked logit must be -inf")
+            (stats-gap x y (fx+ i 1) n err top)))
+    (t
+     (let ((want (f64/ (f@ x i) 0.7)))
+       (stats-gap x y (fx+ i 1) n (worst-gap err (f@ y i) want) (if (f64> want top) want top))))))
+
+;; Checks scale, mask polarity, untouched empty output, all masked, active NaN and in-place behavior at a page end.
+(def- stats-case! ((api Api) (x i64) (y i64) (m i64) (best i64) (n i64) (nw i64)) -> i64 (!ffi !dyn)
+  (let ((go (lambda ((dst i64) (temp f64)) -> i64 (stats! (api-stats api) x n m nw dst n best n temp))))
+    (bits! best 0 305419896)
+    (if (= n 0)
+      (check (and (= (funcall go y 1.0) 0) (= (bits@ best 0) 305419896)) "empty stats")
+      (progn
+        (each 0 nw (lambda ((i i64)) -> i64 (mask! m i 37138)))
+        (each 0 n (lambda ((i i64)) -> i64
+                    (if (= (fxand (fxshl 1 (fxand i 15)) 37138) 0) (bits! x i 2143294004) (f! x i (f64 (fx- i n))))))
+        (check (= (funcall go y 0.7) 0) "stats valid")
+        (let ((gap (stats-gap x y 0 n 0.0 (f64/ -1.0 0.0))))
+          (check (and (f64< (car gap) 1.0e-6)
+                      (if (= n 1) (= (bits@ best 0) 4286578688) (f64< (worst-gap 0.0 (f@ best 0) (cdr gap)) 1.0e-6)))
+                 "stats accuracy and maximum"))
+        (each 0 nw (lambda ((i i64)) -> i64 (mask! m i 0)))
+        (check (and (= (funcall go y 1.0) 0) (= (bits@ best 0) 4286578688)) "all masked maximum")
+        (if (= (fxand n 15) 0) 0 (mask! m (fx- nw 1) 32768))
+        (check (and (= (funcall go y 1.0) 0) (= (bits@ y (fx- n 1)) 4286578688)) "mask bits past tail")
+        (mask! m 0 1) (bits! x 0 4290847557)
+        (check (and (= (funcall go x 0.5) 0) (= (bits@ best 0) 4290847557) (= (bits@ x 0) 4290847557)) "active NaN in place")
+        (bits! x 0 2139095040)
+        (check (and (= (funcall go y 1.0) 0) (= (bits@ best 0) 2139095040)) "active positive infinity")))))
+
+;; Tests sampling with source, mask and destination immediately before guard pages.
+(def- sampling-case! ((api Api) (n i64) (best i64)) -> i64 (!ffi !dyn)
+  (let* ((nw (fx/ (fx+ n 15) 16)) (g (guard (fx* 4 n))) (d (guard (fx* 4 n))) (m (guard (fx* 2 nw))))
+    (arg-case! api n (guard-p g) best)
+    (if (or (= n 16) (= n 32) (= n 129)) (arg-lanes! api n (guard-p g) best) 0)
+    (stats-case! api (guard-p g) (guard-p d) (guard-p m) best n nw)
+    (unguard g) (unguard d) (unguard m)))
+
+;; Rejects short/null buffers and overlap, even with zero logits; the output sentinel never changes.
+(def- sampling-reject! ((api Api) (p i64) (q i64)) -> i64 (!ffi !dyn)
+  (let* ((x p) (d (ffi-ptr-add p 128)) (m (ffi-ptr-add p 256)) (best q)
+         (s (lambda ((x0 i64) (xl i64) (m0 i64) (ml i64) (d0 i64) (dl i64) (b0 i64) (n i64) (temp f64)) -> i64
+              (stats! (api-stats api) x0 xl m0 ml d0 dl b0 n temp)))
+         (a (lambda ((x0 i64) (xl i64) (n i64) (b0 i64)) -> i64 (argmax! (api-argmax api) x0 xl n b0))))
+    (bits! best 0 305419896) (bits! d 0 305419896)
+    (check (and (= (funcall a 0 16 16 best) -1) (= (funcall a x 16 16 0) -1) (= (funcall a x 16 16 x) -1)
+                (= (funcall a x 15 16 best) -1) (= (funcall a x 1073741825 1073741825 best) -1)
+                (= (funcall a x 16 -1 best) -1)) "argmax rejects invalid spans")
+    (check (and (= (funcall s 0 0 m 0 d 0 best 0 1.0) -1) (= (funcall s x 0 0 0 d 0 best 0 1.0) -1)
+                (= (funcall s x 0 m 0 0 0 best 0 1.0) -1) (= (funcall s x 0 m 0 d 0 0 0 1.0) -1)
+                (= (funcall s x -1 m 0 d 0 best 0 1.0) -1) (= (funcall s x 0 m -1 d 0 best 0 1.0) -1)
+                (= (funcall s x 0 m 0 d -1 best 0 1.0) -1) (= (funcall s x 16 m 0 d 16 best 16 1.0) -1)
+                (= (funcall s x 16 m 1 d 15 best 16 1.0) -1) (= (funcall s x 15 m 1 d 16 best 16 1.0) -1)
+                (= (funcall s x 0 m 0 d 0 best 0 0.0) -1) (= (funcall s x 0 m 0 d 0 best 0 -0.5) -1)
+                (= (funcall s x 0 m 0 d 0 best 0 (f64/ 1.0 0.0)) -1)
+                (= (funcall s x 0 m 0 d 0 best 0 (f64/ 0.0 0.0)) -1)) "stats arguments before empty")
+    (check (and (= (funcall s x 16 m 1 (ffi-ptr-add x 4) 16 best 16 1.0) -1)
+                (= (funcall s x 16 m 1 m 16 best 16 1.0) -1)
+                (= (funcall s x 16 m 1 d 16 d 16 1.0) -1)
+                (= (funcall s x 16 m 1 d 16 x 16 1.0) -1)
+                (= (funcall s x 16 m 1 d 16 m 16 1.0) -1)
+                (= (bits@ d 0) 305419896) (= (bits@ best 0) 305419896)) "stats output overlaps and no writes")))
+
+;; Independent BF16 oracle: choose the nearer endpoint by comparing discarded bits to the midpoint.
+(def- bf16-ref ((bits i64)) -> i64
+  (let ((hi (fxshr bits 16))
+        (lo (fxand bits 65535)))
+    (cond
+      ((nan32? bits) (fxor hi 64))
+      ((or (> lo 32768) (and (= lo 32768) (= (fxand hi 1) 1))) (fx+ hi 1))
+      (t hi))))
+
+;; The half oracle forms exact binary32 bits, including normalized values for binary16 subnormals.
+(def- half-denorm ((mant i64) (exp i64)) -> i64
+  (if (fx>= mant 1024) (fxor (fxshl exp 23) (fxshl (fx- mant 1024) 13))
+    (half-denorm (fxshl mant 1) (fx- exp 1))))
+
+;; Widen one IEEE binary16 bit pattern according to its sign, exponent and significand.
+(def- half-ref ((h i64)) -> i64
+  (let ((sign (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+    (fxor sign (cond ((= e 0) (if (= m 0) 0 (half-denorm m 113)))
+                     ((= e 31) (if (= m 0) 2139095040 (fxor 2143289344 (fxshl m 13))))
+                     (t (fxor (fxshl (fx+ e 112) 23) (fxshl m 13)))))))
+
+;; Rotates through even/odd ties, above/below-half, subnormals, zeros, overflow, infinities and both kinds of NaN.
+(def- cast-bits ((i i64)) -> i64
+  (nth (fxmod i 20) '(1065385984 1065451520 1065385983 1065385985 3212935168 2139095041 4286906659
+                    2143294004 4291301940 32768 98304 2147483648 0 2139095039 4286578687
+                    2139095040 4286578688 2155872255 8421376 2147516417)))
+
+;; Checks exactly sized cast inputs and outputs across vector and tail boundaries.
+(def- cast-case! ((api Api) (n i64)) -> i64 !ffi
+  (let* ((g (guard (fx* 4 n))) (b (guard (fx* 2 n))) (out (guard (fx* 4 n)))
+         (x (guard-p g)) (h (guard-p b)) (y (guard-p out)))
+    (each 0 n (lambda ((i i64)) -> i64 (bits! x i (cast-bits i))))
+    (check (= (cast! (api-narrow api) h n x n n) 0) "BF16 RNE valid")
+    (check (= (cast! (api-widen api) y n h n n) 0) "BF16 widen valid")
+    (each 0 n (lambda ((i i64)) -> i64
+                (let ((want (bf16-ref (cast-bits i))))
+                  (check (and (= (ffi-read-u16 h (fx* 2 i)) want) (= (bits@ y i) (fxshl want 16)))
+                         (cat "BF16 exact bits at lane " (str i))))))
+    (check (= (cast! (api-hn api) h n x n n) 0) "FP16 RNE valid")
+    (check (= (cast! (api-hw api) y n h n n) 0) "FP16 widen valid")
+    (each 0 n (lambda ((i i64)) -> i64
+                (let ((want (nth (fxmod i 20) '(15364 15372 15364 15364 48140 32256 32256 32256 32256
+                                                0 0 32768 0 31744 64512 31744 64512 32768 0 32768))))
+                  (check (and (= (ffi-read-u16 h (fx* 2 i)) want) (= (bits@ y i) (half-ref want))) "FP16 fixture bits"))))
+    (unguard g) (unguard b) (unguard out)))
+
+;; Checks binary16 ties at even and odd values, at zero/subnormal, and at the infinity boundary.
+(def- fp16-ties! ((api Api) (x i64) (h i64)) -> i64 !ffi
+  (let ((bits '(1065357312 1065365504 855638016 855638017 1199566848 1199566847 3212840960 3212849152 2147483648))
+        (want '(15360 15362 0 1 31744 31743 48128 48130 32768)))
+    (each 0 9 (lambda ((i i64)) -> i64 (bits! x i (nth i bits))))
+    (check (= (cast! (api-hn api) h 9 x 9 9) 0) "FP16 ties accepted")
+    (each 0 9 (lambda ((i i64)) -> i64 (check (= (ffi-read-u16 h (fx* i 2)) (nth i want)) "FP16 midpoint")))))
+
+;; Checks every BF16 high word at the exact midpoint, then one bit below or above.
+(def- bf16-midpoints! ((api Api) (x i64) (out i64) (n i64) (lo i64)) -> i64 !ffi
+  (each 0 n (lambda ((i i64)) -> i64 (bits! x i (fxor (fxshl i 16) lo))))
+  (check (= (cast! (api-narrow api) out n x n n) 0) "BF16 exhaustive midpoint cast accepted")
+  (each 0 n (lambda ((i i64)) -> i64
+              (check (= (ffi-read-u16 out (fx* i 2)) (bf16-ref (fxor (fxshl i 16) lo))) "BF16 exhaustive midpoint"))))
+
+;; Checks every BF16 and binary16 encoding. Binary16 roundtrip is exact for non-NaNs, canonical for NaNs.
+(def- cast-all-half! ((api Api)) -> i64 !ffi
+  (let* ((n 65536) (h (guard (fx* 2 n))) (x (guard (fx* 4 n))) (b (guard (fx* 2 n)))
+         (hp (guard-p h)) (xp (guard-p x)) (bp (guard-p b)))
+    (each 0 n (lambda ((i i64)) -> i64 (mask! hp i i)))
+    (check (= (cast! (api-widen api) xp n hp n n) 0) "all BF16 encodings accepted")
+    (each 0 n (lambda ((i i64)) -> i64 (check (= (bits@ xp i) (fxshl i 16)) "all BF16 widen bits")))
+    (check (= (cast! (api-hw api) xp n hp n n) 0) "all FP16 encodings accepted")
+    (each 0 n (lambda ((i i64)) -> i64 (check (= (bits@ xp i) (half-ref i)) "all FP16 widen bits")))
+    (check (= (cast! (api-hn api) bp n xp n n) 0) "FP16 roundtrip accepted")
+    (each 0 n (lambda ((i i64)) -> i64
+                (check (= (ffi-read-u16 bp (fx* 2 i)) (if (> (fxand i 32767) 31744) 32256 i)) "all FP16 roundtrips")))
+    (bf16-midpoints! api xp bp n 32767) (bf16-midpoints! api xp bp n 32768) (bf16-midpoints! api xp bp n 32769)
+    (unguard h) (unguard x) (unguard b)))
+
+;; Verifies each cast validates its own counts, pointers and byte alias ranges.
+(def- cast-reject! ((fs (list i64)) (p i64) (q i64)) -> i64 !ffi
+  (if (null fs) 0
+    (let ((f (car fs)))
+      (check (and (= (cast! f 0 0 p 0 0) -1) (= (cast! f q 0 0 0 0) -1)
+                  (= (cast! f q -1 p 0 0) -1) (= (cast! f q 0 p -1 0) -1)
+                  (= (cast! f q 15 p 16 16) -1) (= (cast! f q 16 p 15 16) -1)
+                  (= (cast! f q 0 p 0 -1) -1) (= (cast! f q 1073741825 p 1073741825 1073741825) -1)
+                  (= (cast! f (ffi-ptr-add p 2) 16 p 16 16) -1)) "cast arguments before empty and partial overlap")
+      (cast-reject! (cdr fs) p q))))
+
+;; Q8_0 reference with all 256 signed values and independent block scales.
+(def- q8-gap ((a i64) (sc i64) (y i64) (i i64) (n i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err
+    (let* ((u (ffi-read-u8 a i)) (v (if (fx>= u 128) (fx- u 256) u)) (want (f64* (f64 v) (f@ sc (fx/ i 32)))))
+      (q8-gap a sc y (fx+ i 1) n (worst-gap err (f@ y i) want)))))
+
+;; Checks exact last blocks, per-block scale, signed bytes, zeros and exceptional scales.
+(def- q8-case! ((api Api) (blocks i64)) -> i64 (!ffi !dyn)
+  (let* ((n (fx* 32 blocks)) (a (guard n)) (s (guard (fx* 4 blocks))) (d (guard (fx* 4 n)))
+         (ap (guard-p a)) (sp (guard-p s)) (dp (guard-p d))
+         (go (lambda () -> i64 (q8! (api-q8 api) dp n ap n sp blocks blocks))))
+    (each 0 n (lambda ((i i64)) -> i64 (progn (ffi-write-u8 ap i (fxand (fx* i 53) 255)) 0)))
+    (each 0 blocks (lambda ((i i64)) -> i64 (f! sp i (f64/ (f64 (fx- i 3)) 7.0))))
+    (check (= (funcall go) 0) "Q8 valid")
+    (check (f64< (q8-gap ap sp dp 0 n 0.0) 1.0e-6) "Q8 numeric parity")
+    (if (> blocks 0)
+      (progn
+        (bits! sp 0 2147483648)
+        (check (and (= (funcall go) 0) (= (bits@ dp 0) 2147483648) (= (bits@ dp 3) 0)) "Q8 signs of zero")
+        (bits! sp 0 2139095040)
+        (check (and (= (funcall go) 0) (nan32? (bits@ dp 0)) (= (bits@ dp 1) 2139095040)
+                    (= (bits@ dp 3) 4286578688)) "Q8 infinite scale")
+        (bits! sp 0 2143330595)
+        (check (and (= (funcall go) 0) (nan32? (bits@ dp 31))) "Q8 NaN scale")) 0)
+    (unguard a) (unguard s) (unguard d)))
+
+;; Rejects invalid counts, short/null spans, and aliasing the quantized bytes or scales.
+(def- q8-reject! ((api Api) (p i64) (q i64)) -> i64 !ffi
+  (let ((s (ffi-ptr-add p 128)) (f (api-q8 api)))
+    (check (and (= (q8! f 0 0 p 0 s 0 0) -1) (= (q8! f q 0 0 0 s 0 0) -1) (= (q8! f q 0 p 0 0 0 0) -1)
+                (= (q8! f q 0 p 0 s -1 0) -1) (= (q8! f q 31 p 32 s 1 1) -1) (= (q8! f q 32 p 31 s 1 1) -1)
+                (= (q8! f q 32 p 32 s 0 1) -1) (= (q8! f q 32 p 32 s 1 -1) -1)
+                (= (q8! f q 32 p 32 s 1 33554433) -1)
+                (= (q8! f p 32 p 32 s 1 1) -1) (= (q8! f s 32 p 32 s 1 1) -1)) "Q8 argument spans and overlaps")))
+
+;; Tests all exact-tail sizes plus boundaries spanning multiple blocks.
+(def- edge-sweep! ((api Api) (ns (list i64)) (best i64)) -> i64 (!ffi !dyn)
+  (if (null ns) 0
+    (progn (sampling-case! api (car ns) best) (cast-case! api (car ns)) (q8-case! api (car ns))
+           (edge-sweep! api (cdr ns) best))))
+
+;; Runs the same checks through each verified object, without a reference implementation linked into the kernel.
+(def- verify-so! ((so str) (label str)) -> i64 (!io !ffi !dyn)
+  (let ((h (c-dlopen so 2)))
+    (check (not (= h 0)) "dlopen")
+    (let* ((api (load-api h)) (p (guard 512)) (q (guard 512)) (a (guard-p p)) (b (guard-p q))
+           (ns '(0 1 2 4 7 8 15 16 17 31 32 33 65 129)) (gap (matrix-sweep! api ns 0.0)))
+      (check (f64< gap 1.0e-6) (cat "CSR numeric parity: " (str gap)))
+      (check-gap!) (overlap-cases! api) (matrix-reject! api a b) (sampling-reject! api a b)
+      (cast-reject! (list (api-narrow api) (api-widen api) (api-hn api) (api-hw api)) a b)
+      (q8-reject! api a b) (edge-sweep! api ns b) (fp16-ties! api a b) (cast-all-half! api)
+      (unguard p) (unguard q)
+      (check (= (c-dlclose h) 0) "dlclose")
+      (print (cat "[PASS] " label ": CSR, argmax, softmax stats, Q8, BF16 and FP16 (CSR worst gap " (str gap) ")"))
+      0)))
+
+;; Runs one build step, reporting verifier output rather than accepting an empty object.
+(def- step! ((argv (list str))) -> i64 (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (check (= (at r 0) 0) (cat (at r 1) (at r 2)))
+    (if (> (len (at r 1)) 0) (print (at r 1)) 0)
+    0))
+
+;; Compiles a verified object and refuses unresolved symbols at link time.
+(def- build-so! ((alien str) (ld str) (src str) (out str) (opt str)) -> str (!exec !io)
+  (let ((obj (cat out ".o")) (so (cat out ".so")))
+    (step! (list alien "--file" src "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! (list ld "-shared" "-z" "defs" "-o" so obj))
+    so))
+
+;; Uses the same runtime CPUID, OS-state and environment check as the leaves without editing their module.
+(def- build-probe! ((alien str) (ld str) (dir str)) -> str (!exec !io !fs)
+  (let ((src (cat dir "/probe.als")))
+    (write-file src "(def probe () -> i64 (return (if (cpu-has-avx512) 1 0)))\n")
+    (build-so! alien ld src (cat dir "/probe") "-O1")))
+
+;; Reads the probe in the same process environment as the kernel under test.
+(def- probe! ((so str)) -> i64 !ffi
+  (let ((h (c-dlopen so 2)))
+    (check (not (= h 0)) "dlopen probe")
+    (let ((got (call-c-fn (c-fn () -> i64) (symbol! h "probe"))))
+      (check (= (c-dlclose h) 0) "dlclose probe")
+      (check (or (= got 0) (= got 1)) "invalid AVX-512 probe result")
+      got)))
+
+;; Runs the complete suite on each library in this mode, labeling its optimization level.
+(def- verify-libs! ((libs (list (pair str str))) (label str)) -> i64 (!io !ffi !dyn)
+  (if (null libs) 0
+    (let ((entry (car libs)))
+      (verify-so! (cdr entry) (cat (car entry) " " label))
+      (verify-libs! (cdr libs) label))))
+
+;; A child sets its own environment before any library populates its dispatch cache.
+(def- child-suite! ((libs (list (pair str str))) (probe str) (mode str) (label str)) -> i64 (!io !ffi !dyn)
+  (check (= (c-setenv "ALIEN_NO_AVX512" mode 1) 0) "set ALIEN_NO_AVX512")
+  (let ((wide (probe! probe)))
+    (cond
+      ((equal mode "1")
+       (check (= wide 0) "ALIEN_NO_AVX512=1 did not disable detection")
+       (verify-libs! libs label))
+      ((= wide 1) (verify-libs! libs label))
+      (t (print "[SKIP] simd_v512_sparse: CPU or OS lacks AVX-512 support") 0))))
+
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-getppid "getppid" () -> i32)
+(extern-c c-prctl "prctl" ((op i32) (a2 u64) (a3 u64) (a4 u64) (a5 u64)) -> i32)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-sigemptyset "sigemptyset" ((set c-ptr)) -> i32)
+(extern-c c-sigaddset "sigaddset" ((set c-ptr) (sig i32)) -> i32)
+(extern-c c-sigprocmask "sigprocmask" ((how i32) (set c-ptr) (old c-ptr)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-usleep "usleep" ((usec u32)) -> i32)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+
+;; Makes the backup deadline fatal even with an inherited ignored or blocked SIGALRM.
+(def- arm-child-alarm! () -> i64 !ffi
+  (let* ((mask (guard 128)) (p (guard-p mask)) ; Linux x86-64 libc sigset_t
+         (ok (and (not (= (c-signal 14 0) -1)) ; SIGALRM, SIG_DFL
+                  (= (c-sigemptyset p) 0) (= (c-sigaddset p 14) 0)
+                  (= (c-sigprocmask 1 p 0) 0)))) ; SIG_UNBLOCK
+    (unguard mask)
+    (check ok "configure child SIGALRM")
+    (c-alarm 30)))
+
+;; Die with the parent even under a foreground-only timeout. The PPID check closes the fork/prctl race.
+;; Catch child assertions locally so they cannot unwind into the parent's scratch-directory cleanup.
+(def- run-child! ((libs (list (pair str str))) (probe str) (mode str) (label str) (parent i64)) -> i64 (!io !ffi !try !dyn)
+  (let ((armed (c-prctl 1 9 0 0 0))) ; PR_SET_PDEATHSIG, SIGKILL
+    (if (not (= (c-getppid) parent)) (c-exit 124) 0)
+    (let ((r (xa-try (lambda () -> i64
+                       (check (= armed 0) "prctl(PR_SET_PDEATHSIG)")
+                       (arm-child-alarm!)
+                       (child-suite! libs probe mode label)))))
+      (if (eq (at r 0) 'ok) (c-exit 0)
+        (progn (print-err (cat "[FAIL] " label ": " (str (at r 1)))) (c-exit 1))))
+    0))
+
+;; Capture errno immediately so EINTR is distinguishable from other wait failures.
+(def- wait-child! ((pid i64) (p i64) (flags i64)) -> i64 !ffi
+  (let ((r (c-waitpid pid p flags)))
+    (if (< r 0) (fx- 0 (ffi-read-i32 (c-errno) 0)) r)))
+
+;; Poll against a monotonic deadline; interruptions cannot extend it or cause a false failure.
+(def- poll-child! ((pid i64) (p i64) (deadline i64)) -> i64 (!io !ffi)
+  (let ((r (wait-child! pid p 1))) ; WNOHANG
+    (cond
+      ((or (> r 0) (and (< r 0) (not (= r -4)))) r) ; -EINTR
+      ((>= (sys-time-ns) deadline) 0)
+      (t (c-usleep 10000) (poll-child! pid p deadline)))))
+
+;; Reap after sending SIGKILL, retrying an interrupted wait.
+(def- reap-child! ((pid i64) (p i64)) -> i64 !ffi
+  (let ((r (wait-child! pid p 0)))
+    (if (= r -4) (reap-child! pid p) r)))
+
+;; Bounds each dispatch mode to 25 seconds so the parent normally diagnoses the hang before the child alarm.
+(def- run-mode! ((libs (list (pair str str))) (probe str) (mode str) (label str)) -> i64 (!io !ffi !try !dyn)
+  (let* ((status (guard 4)) (p (guard-p status)) (deadline (+ (sys-time-ns) 25000000000))
+         (parent (c-getpid)) (pid (c-fork)))
+    (if (= pid 0) (run-child! libs probe mode label parent)
+      (let* ((waited (if (> pid 0) (poll-child! pid p deadline) -1))
+             (reaped (if (= waited 0) (progn (c-kill pid 9) (reap-child! pid p)) waited))
+             (code (if (= reaped pid) (bits@ p 0) -1)))
+        (unguard status)
+        (check (> pid 0) "fork")
+        (if (or (= waited 0) (= code 14)) ; SIGALRM wait status
+          (error (cat "[FAIL] child hung in " label (if (= reaped pid) "" " (reap failed)")))
+          (check (= reaped pid) (cat "waitpid for " label ": " (str reaped))))
+        code))))
+
+;; The children have independent caches and never modify the parent's exact inherited value (including unset).
+(def- verify-modes! ((libs (list (pair str str))) (probe str)) -> i64 (!io !exec !ffi !try !dyn)
+  (let* ((old (sh/getenv "ALIEN_NO_AVX512")) (wide (run-mode! libs probe "0" "AVX-512"))
+         (base (run-mode! libs probe "1" "fallback")))
+    (check (equal (sh/getenv "ALIEN_NO_AVX512") old) "parent ALIEN_NO_AVX512 changed")
+    (check (and (= wide 0) (= base 0)) (cat "child wait statuses: AVX-512=" (str wide) ", fallback=" (str base)))))
+
+;; Builds only the libraries not supplied by the caller and tests each optimization level in both modes.
+(def- run-suite! ((alien str) (ld str) (dir str) (so (? str)) (probe-so (? str))) -> i64 (!io !exec !ffi !fs !try !dyn)
+  (let ((probe (if (stringp probe-so) probe-so (build-probe! alien ld dir)))
+        (src "ext/ml/rt_aln/cpu/simd_v512_sparse.als"))
+    (verify-modes!
+      (if (stringp so) (list (cons "prebuilt" so))
+        (list (cons "-O1" (build-so! alien ld src (cat dir "/kernels-O1") "-O1"))
+              (cons "-O2" (build-so! alien ld src (cat dir "/kernels-O2") "-O2"))))
+      probe)))
+
+;; Standalone native runner; the AVX-512 contract only supports x86-64 ELF.
+(def main () -> i64 (!io !exec !ffi !fs !fs-ro !try !dyn)
+  (let ((alien (sh/getenv-or "ALIEN" "build/alien")) (ld (sh/which "ld"))
+        (so (sh/getenv "ALIEN_V512_SPARSE_TEST_SO")) (probe (sh/getenv "ALIEN_V512_SPARSE_TEST_PROBE_SO")))
+    (cond
+      ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] simd_v512_sparse: needs x86-64 Linux ELF") 0)
+      ((and (stringp so) (stringp probe)) (verify-modes! (list (cons "prebuilt" so)) probe))
+      ((not (sh/exec-p alien)) (print "[SKIP-SUITE] simd_v512_sparse: alien not found") 0)
+      ((null ld) (print "[SKIP-SUITE] simd_v512_sparse: ld not found") 0)
+      (t (sh/with-temp-dir "simd-v512-sparse" (lambda ((dir str)) -> i64 (run-suite! alien ld dir so probe)))))))
