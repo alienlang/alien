@@ -591,7 +591,63 @@
 (def- g-r2-regressions () -> bool
   (and (check-open-and-checkpoint-faults) (check-fence-and-reopen-faults) (check-reopen-space-accounting)))
 
+;; Group 7: exactly enough creation space succeeds; one byte less refuses without changing the store.
+(def- g-create-space-boundary () -> bool
+  (steps ((:let fs (fresh "space"))
+          (d0 (new fs "space" "0000000000000091" 8388608))
+          (:let needed (sm/sim-ed-used-bytes (sm/simdb-fs d0) "space" "0000000000000091"))
+          (exact (new fs "space" "0000000000000091" needed))
+          (:check (and (fx= (sm/simdb-free-bytes exact) 0)
+                       (equal (sm/simdb-fs exact) (sm/simdb-fs d0))))
+          (sf (fails (new fs "space" "0000000000000091" (fx- needed 1)) 110)))
+    (and (equal (sm/simfail-fs sf) fs) (null (sm/simfail-engine sf))
+         (fx= (sm/simfail-free-bytes sf) (fx- needed 1)))))
+
+;; Group 8: a negative creation counter is a simulator argument error, not a storage-quota error.
+(def- g-create-negative-free () -> bool
+  (steps ((:let fs (fresh "negative"))
+          (good (new fs "negative" "0000000000000092" 8388608))
+          (:check (db-space= good "negative" "0000000000000092"))
+          (sf (fails (new fs "negative" "0000000000000092" -1) 1)))
+    (and (equal (sm/simfail-fs sf) fs) (null (sm/simfail-engine sf))
+         (fx= (sm/simfail-free-bytes sf) -1))))
+
+;; Group 9: explicit read-only recovery works; simultaneously requiring writes is a zero-write bad argument.
+(def- g-reopen-conflicting-options () -> bool
+  (steps ((d0 (new (fresh "options") "options" "0000000000000093" 8388608))
+          (:let fs (sm/simdb-fs d0))
+          (:let free (sm/simdb-free-bytes d0))
+          (good (reopen-with fs "options" free 2 "SALT0002" 0 t nil))
+          (:check (and (en/engine-read-only (sm/simdb-engine good))
+                       (not (sm/simdb-degraded-ro good))
+                       (fx= (sm/simdb-free-bytes good) free)
+                       (fx= (st/sim-probes (sm/simdb-fs good)) (fx+ (st/sim-probes fs) 1))
+                       (fx= (st/sim-flushes (sm/simdb-fs good)) (st/sim-flushes fs))
+                       (absent-p (sm/simdb-fs good) "options" "0000000000000093" "log-2.adml")))
+          (sf (fails (reopen-with fs "options" free 2 "SALT0002" 0 t t) 1)))
+    (and (equal (sm/simfail-fs sf) fs) (null (sm/simfail-engine sf))
+         (fx= (sm/simfail-free-bytes sf) free))))
+
+;; Group 10: credit reaches u60 max exactly; overflow preserves the prior counter instead of zeroing it.
+(def- g-crash-credit-overflow () -> bool
+  (steps ((d0 (new (fresh "credit") "credit" "0000000000000094" 8388608))
+          (:let fs (st/sim-put-raw (sm/simdb-fs d0) "credit" "0000000000000094"
+                                  "tmp" "abcd" nil))
+          (:let pending (sm/sim-db-with-fs d0 fs))
+          (:let cap (dbt/DB-U60-MAX))
+          (good (sm/sim-db-crash-and-reopen (sm/sim-db-with-free pending (fx- cap 4))
+                                           t 2 "SALT0002" 0 t nil))
+          (:check (and (fx= (sm/simdb-free-bytes good) cap)
+                       (absent-p (sm/simdb-fs good) "credit" "0000000000000094" "tmp")))
+          (overflow (sm/sim-db-crash-and-reopen (sm/sim-db-with-free pending (fx- cap 1))
+                                               t 2 "SALT0002" 0 t nil)))
+    (and (fx= (sm/simdb-free-bytes overflow) (fx- cap 1))
+         (equal (sm/simdb-fs overflow) (sm/simdb-fs good))
+         (en/engine-read-only (sm/simdb-engine overflow)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-modes-and-ro g-ckpt-rotate-and-obsolete g-migration-and-12-logs
-                    g-faults-recovery-crashes-and-guards g-fuzz-oracle g-r2-regressions) 1))
+                    g-faults-recovery-crashes-and-guards g-fuzz-oracle g-r2-regressions
+                    g-create-space-boundary g-create-negative-free g-reopen-conflicting-options
+                    g-crash-credit-overflow) 1))
