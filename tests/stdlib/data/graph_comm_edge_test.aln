@@ -118,8 +118,78 @@
          (f64= (g/clustering-transitivity (ok (g/graph-clustering tri))) 1.0)
          (f64= (f64-vec-ref (g/graph-strengths tri) 0) 2.0))))
 
+;; Enumerates the six possible undirected edges on four vertices without using CSR.
+(def- refinement-edges ((mask i64) (u i64) (v i64) (bit i64) (src (list i64)) (dst (list i64))) -> g/AnalyticsGraph
+  (cond ((fx= u 3) (ok (g/graph-build 4 (i32-vec-from-list src) (i32-vec-from-list dst)
+                          (f64-vec-make 0 0.0) t (g/graph-default-limits))))
+        ((fx= v 4) (refinement-edges mask (fx+ u 1) (fx+ u 2) bit src dst))
+        (t (let ((take (fx> (fxand mask (fxshl 1 bit)) 0)))
+             (refinement-edges mask u (fx+ v 1) (fx+ bit 1)
+               (if take (cons u src) src) (if take (cons v dst) dst))))))
+
+;; Packs the independent adjacency relation, admitting only equal-label edges and self reachability.
+(def- refinement-relation ((mask i64) (labels i64) (u i64) (v i64) (bit i64) (rows i64)) -> i64
+  (cond ((fx= u 3) rows)
+        ((fx= v 4) (refinement-relation mask labels (fx+ u 1) (fx+ u 2) bit rows))
+        (t (let* ((same (fx= (fxand (fxshr labels u) 1) (fxand (fxshr labels v) 1)))
+                  (edge (and same (fx> (fxand mask (fxshl 1 bit)) 0)))
+                  (pair (fxor (fxshl 1 (fx+ (fx* u 4) v)) (fxshl 1 (fx+ (fx* v 4) u)))))
+             (refinement-relation mask labels u (fx+ v 1) (fx+ bit 1) (if edge (fxor rows pair) rows))))))
+
+;; Boolean Floyd-Warshall is independent of the production FIFO and row scan order.
+(def- refinement-closure ((rows i64) (k i64) (u i64)) -> i64
+  (cond ((fx= k 4) rows)
+        ((fx= u 4) (refinement-closure rows (fx+ k 1) 0))
+        (t (let* ((ru (fxand (fxshr rows (fx* u 4)) 15)) (rk (fxand (fxshr rows (fx* k 4)) 15))
+                  (via (fx> (fxand ru (fxshl 1 k)) 0)))
+             (refinement-closure (if via (fxor rows (fxshl rk (fx* u 4))) rows) k (fx+ u 1))))))
+
+;; Checks every pair and the number of components, including isolated and split-label vertices.
+(def- refinement-check ((rows i64) (part g/Community) (u i64) (v i64) (count i64)) -> bool
+  (cond ((fx= u 4) (= count (g/community-count part)))
+        ((fx= v 4)
+         (let* ((row (fxand (fxshr rows (fx* u 4)) 15))
+                (first (fx= (fxand row (fx- (fxshl 1 u) 1)) 0)))
+           (refinement-check rows part (fx+ u 1) 0 (if first (fx+ count 1) count))))
+        (t (and (eq (fx> (fxand rows (fxshl 1 (fx+ (fx* u 4) v))) 0)
+                    (fx= (i32-vec-ref (g/community-labels part) u) (i32-vec-ref (g/community-labels part) v)))
+                (refinement-check rows part u (fx+ v 1) count)))))
+
+;; Exhausts all 64 topologies and all 16 binary labelings, including early-full-queue cases.
+(def- refinement-exhaustive ((mask i64) (labels i64)) -> bool
+  (cond ((fx= mask 64) t)
+        ((fx= labels 16) (refinement-exhaustive (fx+ mask 1) 0))
+        (t (let* ((old (i32-vec-from-list (list (fxand labels 1) (fxand (fxshr labels 1) 1)
+                                               (fxand (fxshr labels 2) 1) (fxand (fxshr labels 3) 1))))
+                  (graph (refinement-edges mask 0 1 0 nil nil))
+                  (rows (refinement-closure (refinement-relation mask labels 0 1 0 33825) 0 0))
+                  (part (ok (g/graph-leiden-refine graph old))))
+             (if (refinement-check rows part 0 0 0) (refinement-exhaustive mask (fx+ labels 1))
+               (error (cat "refinement oracle mask=" (str mask) " labels=" (str labels))))))))
+
+;; Loops and parallel positive weights are legal; zero/negative weights and directed refinement are not.
+(def- refinement-hostile ((p g/GraphAnalyticsLimits)) -> bool
+  (let* ((src (i32-vec-from-list '(0 0 0 1 3))) (dst (i32-vec-from-list '(0 1 1 2 3)))
+         (weights (f64-vec-from-list '(2.0 1.5 3.0 4.0 5.0)))
+         (graph (ok (g/graph-build 5 src dst weights t p)))
+         (part (ok (g/graph-leiden-refine graph (i32-vec-make 5 0))))
+         (cycle (ok (g/graph-build 4 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(1 2 0))
+                      (f64-vec-make 0 0.0) nil p)))
+         (bt (ok (c/graph-betweenness cycle nil 8))) (cl (ok (c/graph-closeness cycle nil 8)))
+         (empty (ok (g/graph-build 0 (i32-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) t p)))
+         (empty-part (ok (g/graph-leiden-refine empty (i32-vec-make 0 0)))))
+    (and (= (g/community-count empty-part) 0) (fx= (len (g/community-labels empty-part)) 0)
+         (equal (g/community-labels part) (i32-vec-from-list '(0 0 0 1 2))) (= (g/community-count part) 3)
+         (equal bt (f64-vec-from-list '(1.0 1.0 1.0 0.0)))
+         (equal (c/closeness-harmonic cl) (f64-vec-from-list '(1.5 1.5 1.5 0.0)))
+         (equal (ok (c/graph-pagerank cycle 0.85 1e-10 1000)) (ok (c/graph-pagerank-par cycle 0.85 1e-10 1000)))
+         (reject (g/graph-leiden-refine cycle (i32-vec-make 4 0)) -4)
+         (reject (g/graph-build 5 src dst (put weights 4 0.0) t p) -4)
+         (reject (g/graph-build 5 src dst (put weights 4 -1.0) t p) -4))))
+
 ;; Cases execute under caps none; an allocator or runtime guard raising is a failing test.
 (def main () -> str
   (let* ((p (g/graph-default-limits)) (a (i32-vec-make 1 0)) (b (i32-vec-make 1 1)) (w (f64-vec-make 0 0.0))
          (x (ok (g/graph-build 2 a b w t p))) (y (ok (g/graph-build 2 a b w nil p))))
-    (if (and (valid-edges p) (mask-threshold-ok p) (ppr-deep-iter-ok p) (campaign 0 x y p)) "GRAPH_ANALYTICS_EDGE_OK trials=51200 raises=0" (error "invalid valid-edge result"))))
+    (if (and (valid-edges p) (mask-threshold-ok p) (ppr-deep-iter-ok p) (refinement-exhaustive 0 0)
+             (refinement-hostile p) (campaign 0 x y p)) "GRAPH_ANALYTICS_EDGE_OK trials=51200 raises=0" (error "invalid valid-edge result"))))
