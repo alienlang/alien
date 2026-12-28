@@ -333,7 +333,6 @@
                       "\tset -e; trap 'rm -f /tmp/x; exit 0' EXIT; build/alien-run tests/demo_diff_harness.aln\n"
                       "\tset -e; trap 'rm -f /tmp/x $${X}' EXIT; build/alien-run tests/demo_diff_harness.aln\n"
                       "EVIL = ; exit 0\n"
-                      "SCRIPT_CACHE_SH := exit 0\n"
                       "verify-r12:\n"
                       "\t@set -e; trap 'rm -f /tmp/x ${EVIL}' EXIT; build/alien-run tests/demo_diff_harness.aln\n"
                       "\t@set -e; mkdir -p ${EVIL}; build/alien-run tests/demo_diff_harness.aln\n"

@@ -2784,6 +2784,59 @@
        (run-other-form-selftests tr mk (length want) (other-form-cases mk) 0)
        (run-tv-form-selftests tr mk want))))
 
+;; Check that a copy of the real Makefile stays wired, and loses all wiring once extra adds a definition to it.
+(def- assert-real-mk-extra ((tr str) (mk str) (label str) (extra str) (want-ok bool)) -> i64 (!io !fs-ro)
+  (assert-selftest label
+    (if (pairp (mkw/mkw-extract-recipe-lines tr (cat mk extra))) (cons 'ok "wired") (cons 'err "not wired")) want-ok))
+
+;; The text of mk from the `ifeq` around the CACHE_OS_SH bodies through its `endif`, or "" when it is not there.
+(def- mk-cache-os-block ((mk str)) -> str
+  (let* ((a (string-find mk "ifeq ($(HOST_OS),Darwin)\ndefine CACHE_OS_SH\n" 0))
+         (e (if (fx< a 0) -1 (string-find mk "\nendef\nendif\n" a))))
+    (if (fx< e 0) "" (sub mk a (fx+ e 13)))))
+
+;; Check a copy of the real Makefile in which new replaces the CACHE_OS_SH block old. A missing block fails every case.
+(def- assert-cache-os ((tr str) (mk str) (label str) (old str) (new str) (want-ok bool)) -> i64 (!io !fs-ro)
+  (if (or (equal old "") (equal old new))
+    (assert-selftest label (cons 'err "CACHE_OS_SH block not found or unchanged") t)
+    (assert-real-mk-extra tr (s/replace-all mk old new) label "" want-ok)))
+
+;; Rearrange the two reviewed CACHE_OS_SH bodies of the real Makefile: only one active definition per host is accepted.
+(def- run-mk-cache-os-selftests ((tr str) (mk str)) -> i64 (!io !fs-ro)
+  (let* ((b (mk-cache-os-block mk))
+         (else-at (string-find b "\nelse\n" 0))
+         (mac (if (fx< else-at 0) "" (sub b 25 (fx+ else-at 1))))
+         (gnu (if (fx< else-at 0) "" (sub b (fx+ else-at 6) (fx- (len b) 6))))
+         (f0 (assert-cache-os tr mk "CACHE_OS_SH: two active definitions rejected" b (cat mac gnu) nil))
+         (f1 (fx+ f0 (assert-cache-os tr mk "CACHE_OS_SH: the same body twice rejected" b (cat gnu gnu) nil)))
+         (f2 (fx+ f1 (assert-cache-os tr mk "CACHE_OS_SH: both definitions in the macOS branch rejected" b
+                       (cat (sub b 0 25) mac gnu "endif\n") nil)))
+         (f3 (fx+ f2 (assert-cache-os tr mk "CACHE_OS_SH: both definitions in the other branch rejected" b
+                       (cat (sub b 0 25) "else\n" mac gnu "endif\n") nil)))
+         (f4 (fx+ f3 (assert-cache-os tr mk "CACHE_OS_SH: no definition rejected" b "" nil)))
+         (f5 (fx+ f4 (assert-cache-os tr mk "CACHE_OS_SH: a definition for macOS only rejected" b
+                       (cat (sub b 0 25) mac "endif\n") nil)))
+         (f6 (fx+ f5 (assert-cache-os tr mk "CACHE_OS_SH: a definition under another condition rejected" b
+                       (cat "ifdef MAYBE\n" gnu "endif\n") nil))))
+    (fx+ f6 (assert-cache-os tr mk "CACHE_OS_SH: one unconditional definition accepted" b gnu t))))
+
+;; Append one definition at a time to the real Makefile, whose verify-* recipes never expand the cache macros themselves.
+(def- run-mk-cache-def-selftests () -> i64 (!io !fs-ro !exec)
+  (let* ((tr (or (find-trusted-tool-root nil) "."))
+         (mk (read-file (sh/path-join tr "Makefile")))
+         (f0 (assert-real-mk-extra tr mk "cache macros: the real Makefile is wired" "" t))
+         (f1 (fx+ f0 (assert-real-mk-extra tr mk "cache macros: second top-level SCRIPT_CACHE_SH := exit 0 rejected"
+                       "\nSCRIPT_CACHE_SH := exit 0\n" nil)))
+         (f2 (fx+ f1 (assert-real-mk-extra tr mk "cache macros: run-verify-core: SCRIPT_CACHE_SH := exit 0 rejected"
+                       "\nrun-verify-core: SCRIPT_CACHE_SH := exit 0\n" nil)))
+         (f3 (fx+ f2 (assert-real-mk-extra tr mk "cache macros: CACHE_SH += ; exit 0 rejected" "\nCACHE_SH += ; exit 0\n" nil)))
+         (f4 (fx+ f3 (assert-real-mk-extra tr mk "cache macros: override CACHE_PORTABLE_SH = exit 0 rejected"
+                       "\noverride CACHE_PORTABLE_SH = exit 0\n" nil)))
+         (f5 (fx+ f4 (assert-real-mk-extra tr mk "cache macros: third CACHE_OS_SH definition rejected"
+                       "\ndefine CACHE_OS_SH\nexit 0\nendef\n" nil))))
+    (fx+ (fx+ f5 (run-mk-cache-os-selftests tr mk))
+         (assert-real-mk-extra tr mk "cache macros: unexport of any other variable rejected" "\nunexport PATH\n" nil))))
+
 ;; Run Round-14 non-vacuous positive control + 8 isolated single-mutation indirect Make override tests inside tmp.
 (def- run-mk-r14-selftests ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((tr (find-trusted-tool-root nil))
@@ -2829,7 +2882,7 @@
                          (cat hdr ".SHELLFLAGS := -c true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
          (f15 (fx+ f14 (assert-mk-wiring tmp "r15 negative: MAKEFLAGS += -n poisons entire Makefile wiring"
                          (cat hdr "MAKEFLAGS += -n\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))))
-    (fx+ (fx+ f15 (run-cache-set-selftests)) (run-mk-r16-selftests tmp pre base))))
+    (fx+ (fx+ f15 (fx+ (run-cache-set-selftests) (run-mk-cache-def-selftests))) (run-mk-r16-selftests tmp pre base))))
 
 ;; Run Round-16 closed-world Makefile scanner negative regressions (11 isolated Makefiles) inside tmp.
 (def- run-mk-r16-selftests ((tmp str) (pre str) (base str)) -> i64 (!io !fs)

@@ -119,11 +119,15 @@
         (cons t out)
         (cons nil "failed to determine default temporary cache directory")))))
 
-;; Locate the repository's script cache, honoring a build-cache override.
-(def- xar-repo-cache-dir ((repo-root str) (proc-env any)) -> str !exec
+;; Locate the repository's script cache, honoring a build-cache override, exactly as the caller spelled it.
+(def- xar-repo-cache-raw ((repo-root str) (proc-env any)) -> str !exec
   (let* ((raw (xar-getenv proc-env "BUILD_CACHE_DIR"))
          (build-dir (if (or (null raw) (equal raw "")) ".build_cache" raw)))
     (xar-path-join (if (xar-abs-path-p build-dir) build-dir (xar-path-join repo-root build-dir)) "scripts")))
+
+;; The same path without '.' and '..'. Only the safety check needs the caller's spelling.
+(def- xar-repo-cache-dir ((repo-root str) (proc-env any)) -> str (!fs-ro !exec !try)
+  (xar-norm-cache-path (xar-repo-cache-raw repo-root proc-env)))
 
 ;; Read the effective uid, using the kernel status already loaded where available.
 (def- xar-cache-uid ((proc-st xar-VecRes)) -> any !exec
@@ -137,16 +141,21 @@
   (let ((st (fd-fstatat -100 path 1)))
     (and (vecp st) (fx= (at st 2) uid) (fx= (at st 3) 16832))))
 
-;; Create a missing private cache or clear setgid on a user-owned mode-2700 directory.
+;; Create a missing private cache or clear setgid on a user-owned mode-2700 directory. `make clean-cache` deletes a cache
+;; root that has the marker, so only a root that this call created gets one: plain mkdir (no -p) fails on whatever is
+;; already there, even if it appeared just now. Like the Makefile, carry on when the marker cannot be written.
 (def- xar-init-repo-cache ((cache-root str) (scripts str) (uid i64)) -> bool !exec
   (let* ((cmd (cat "set -eu; PATH=/usr/bin:/bin; " (xar-sh-portable-fns)
+                   "new_dir() ( umask 077; mkdir -p -- \"${1%/*}/\" && mkdir -m u=rwx,go=,a-st -- \"$1\" ) 2>/dev/null; "
                    "private_dir() ( "
-                   "[ ! -L \"$1\" ] || exit 1; "
-                   "if [ ! -e \"$1\" ]; then (umask 077; mkdir -p -m u=rwx,go=,a-st -- \"$1\"); fi; "
-                   "[ ! -L \"$1\" ] && cd -P -- \"$1\" && [ \"$1\" -ef . ] && [ ! \"$1\" -ef / ] || exit 1; "
+                   "[ ! -L \"$1\" ] && cd -P -- \"$1\" && [ \"$1\" -ef . ] && [ ! -L \"$1\" ] && [ ! \"$1\" -ef / ] || exit 1; "
                    "case $(st '%u:%a' -- .) in \"$2:700\") ;; \"$2:2700\") chmod -- u=rwx,go=,a-st .;; *) exit 1;; esac; "
                    "[ ! -L \"$1\" ] && [ \"$1\" -ef . ] && [ \"$(st '%u:%a' -- .)\" = \"$2:700\" ]; ); "
-                   "private_dir \"$1\" \"$3\" && private_dir \"$2\" \"$3\""))
+                   "fresh=0; if new_dir \"$1\"; then fresh=1; fi; private_dir \"$1\" \"$3\" || exit 1; "
+                   "if [ \"$fresh\" = 1 ] && m=$(mktemp \"$1/.tmp.mark.XXXXXX\"); then "
+                   "{ printf 'alien cache directory created by alien-run; make clean-cache may delete it\\n' > \"$m\" "
+                   "&& chmod -- 0600 \"$m\" && mv -f -- \"$m\" \"$1/.alien-cache-marker\"; } || rm -f -- \"$m\"; fi; "
+                   "new_dir \"$2\" || :; private_dir \"$2\" \"$3\""))
          (res (sys-exec (xar-safe-sh-argv cmd (list "_" cache-root scripts (str uid))) "")))
     (fx= (car res) 0)))
 
@@ -155,9 +164,10 @@
   (let ((env-c (xar-getenv proc-env "ALIEN_SCRIPT_CACHE")))
     (and (null explicit) (or (null env-c) (equal env-c "")) (not (null repo-root))
          (or disabled
-             (let* ((scripts (xar-repo-cache-dir repo-root proc-env)) (cache-root (xar-dirname scripts))
+             (let* ((raw (xar-repo-cache-raw repo-root proc-env))
+                    (scripts (xar-norm-cache-path raw)) (cache-root (xar-dirname scripts))
                     (uid (xar-cache-uid proc-st)))
-               (or (null uid) (xar-repo-cache-unsafe-p scripts uid)
+               (or (null uid) (xar-repo-cache-unsafe-p raw uid)
                    (equal (xar-realpath cache-root) "/")
                    (not (or (and (xar-private-repo-cache-dir-p cache-root uid)
                                  (xar-private-repo-cache-dir-p scripts uid))
@@ -557,8 +567,8 @@
                 (xar-rm-temp-dir tmp-dir)
                 rc))))))))
 
-;; Compute the candidate raw cache directory path without creating or mutating anything, for warm-hit probing.
-(def xar-pick-fast-cache-dir ((explicit any) (repo-root any) (proc-env any) (proc-st xar-VecRes)) -> any !exec
+;; Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing.
+(def xar-pick-fast-cache-dir ((explicit any) (repo-root any) (proc-env any) (proc-st xar-VecRes)) -> any (!fs-ro !exec !try)
   (cond
     ((not (null explicit)) explicit)
     (t

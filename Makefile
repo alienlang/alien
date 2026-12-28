@@ -59,6 +59,8 @@ DERIVED_CACHE_DIR ?= $(BUILD_CACHE_DIR)/derived
 endif
 endif
 export DERIVED_CACHE_DIR
+# A script cache from the caller's environment would reach recipes that never validate it. SCRIPT_CACHE_SH exports its own.
+unexport ALIEN_SCRIPT_CACHE
 # abspath splits words, so prefix rather than normalize when the directory contains spaces.
 override export ALIEN_DERIVED_CACHE := $(if $(findstring $(space),$(DERIVED_CACHE_DIR)),$(if $(filter /%,$(firstword $(DERIVED_CACHE_DIR))),,$(CURDIR)/)$(DERIVED_CACHE_DIR),$(abspath $(DERIVED_CACHE_DIR)))
 ifneq ($(NO_CACHE),0)
@@ -296,7 +298,8 @@ derived_trim() { { [ -n "$$1" ] && [ -d "$$1" ] && [ ! -L "$$1" ]; } || return 0
 	done; return 0; }
 endef
 
-# Keep cache paths from make overrides as shell data.
+# Keep cache paths from make overrides as shell data. The environment and the command line reach the shell on their own;
+# an extra makefile must `export` its BUILD_CACHE_DIR, XAO_CACHE_DIR or STDLIB_CACHE_DIR, or recipes use the defaults.
 define SCRIPT_CACHE_SH
 $(CACHE_SH); cache_dir="$${BUILD_CACHE_DIR:-.build_cache}"; \
 if cache_init && _cache_dir_create "$$cache_dir/scripts" "$$uid"; then export ALIEN_SCRIPT_CACHE="$$cache_dir/scripts"; \

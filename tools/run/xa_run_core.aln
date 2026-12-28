@@ -957,6 +957,23 @@
   (or (xar-has-bad-ctrl-p path)
       (not (null (xar-walk-abs-symlink-stack (xar-split-slashes path) nil uid)))))
 
+;; Resolve '.' and '..' in a repository cache path as that walk does, so later steps create and test the path it checked.
+(def- xar-norm-abs-segs ((segs xar-StrList) (stk xar-StrList)) -> str (!fs-ro !try)
+  (if (null segs)
+    (if (null stk) "/" (car stk))
+    (let ((seg (car segs)))
+      (cond
+        ((equal seg ".") (xar-norm-abs-segs (cdr segs) stk))
+        ((equal seg "..") (xar-norm-abs-segs (cdr segs) (if (null stk) nil (cdr stk))))
+        (t
+         (let* ((next (if (null stk) (cat "/" seg) (cat (car stk) "/" seg)))
+                (os (if (null stk) (xar-apple-os-symlink-target next) nil)))
+           (xar-norm-abs-segs (cdr segs) (if (null os) (cons next stk) (list os "/private")))))))))
+
+;; A clean absolute path stays as it is; any other one loses its '.', '..' and empty components.
+(def xar-norm-cache-path ((path str)) -> str (!fs-ro !try)
+  (if (xar-abs-clean-p path) path (xar-norm-abs-segs (xar-split-slashes path) nil)))
+
 ;; Check every incrementally-pushed prefix of a relative path without prepending $PWD.
 (def xar-check-rel-symlink-hit ((rel-path str)) -> any (!fs-ro !try)
   (xar-walk-rel-symlink-stack (xar-split-slashes rel-path) nil))
