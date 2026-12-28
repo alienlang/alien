@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/leaf_s/test_layout_v2_leaf_s.aln -- the C API of am_layout_v2.h, which am_layout_leaf_s.aln defines:
+;;; tests/touch/leaf_s/test_layout_v2_leaf_s.aln -- the C API of am_layout_v2.h, which am_layout_leaf_s.als defines:
 ;;; goldens and seeded parity against digests of the replaced C11 (-O2 and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU,
 ;;; Wasm32 via Node), arguments with garbage above their width (varlist_cases/registers.aln), exact-exit leaf mutants
 ;;; and ABI pin mutants. The programs under pure_drivers/layout_* are Alien on every target.
@@ -140,7 +140,7 @@
         (vec "am_varlist_window_checked" "int"
              '("const AmVarList *" "int64_t" "int64_t" "uint32_t" "AmVarListWindow *"))))
 
-;; Canonical --emit-header prototypes emitted by am_layout_leaf_s.aln for those same 10 exports.
+;; Canonical --emit-header prototypes emitted by am_layout_leaf_s.als for those same 10 exports.
 (def- varlist-leaf-abi () -> (list (tuple str str (list str)))
   (list (vec "am_varlist_clamp_height" "ptrdiff_t" '("size_t"))
         (vec "am_varlist_init" "ptrdiff_t"

@@ -413,17 +413,8 @@
          (list "984e80811e3b706157eeccc5f65139f79b583dc3c0c0daa005506fff97c51f59"
                "984e80811e3b706157eeccc5f65139f79b583dc3c0c0daa005506fff97c51f59"
                "18bc49056145134fc86f8e98390e0972fbcffee70d5c51c2cc96e6fe8e7fc59c"
-               "7fa642299dd7868af379fd7310db7a034a7c896518ce1b6a756810204c97847f")
-         "lay_fill"
-         (list "7f2bac081cf56000cc11a9ed36362096dafe9c4c70616af010014bf5f2a98d98"
-               "7f2bac081cf56000cc11a9ed36362096dafe9c4c70616af010014bf5f2a98d98"
-               "6dd302a5d35b1fa465cd7e68f5a9eefd6e89cc026a45a9145efc73fdc89b201f"
-               "508cfc10858a729fefb7c4dd5bc51a72769702cf0c5f73afee572fc4ab61ef38"))
-    (map "lay_fill"
-         (list "753ede566915cf2c4f6fd6565eda6fc5fcee63cfa739363028bb8b565f1c1646"
-               "753ede566915cf2c4f6fd6565eda6fc5fcee63cfa739363028bb8b565f1c1646"
-               "d7f0a52aa117cdc0e43134b38c42ed72662a8d26ce9f68a8697a2b21a1b9a9fd"
-               "7fae0004f110aed8e7260a9a83622a5e8faeeb3a522703c8b5c5079b80f0fdb2"))))
+               "7fa642299dd7868af379fd7310db7a034a7c896518ce1b6a756810204c97847f"))
+    (map)))
 
 ;; Functions with the same linked shape in Dev and release, added to the mode's own.
 (def- linked-witnesses ((dev bool)) -> (map str (list str))
@@ -433,11 +424,6 @@
                "a4bcb60c86a8a110f943706474d549067b68e2d8434a98665975230cfe5aa7b5"
                "de105311de1241d4b29d77052b7cdf7b924a2822fbf5171fcbffa184a52b9142"
                "de105311de1241d4b29d77052b7cdf7b924a2822fbf5171fcbffa184a52b9142")
-         "lay_intrinsic"
-         (list "89953bae4d5796dafbf8b4c9e8223e073489b92e39cb5704c9019e813ed60d0b"
-               "e42fb1af631f1dc1fc6eb1dddc5cabcdd49282888ed210ef62cab1ecda2c1a4a"
-               "b388c85e8134e033890b6b23c120690de7d7b54f7888dd0a1f1ae2787466ca13"
-               "90493643d46bb2b43dd709bf21234d524eb5d19cb99664b7af2050e982242171")
          "val_eq_rec"
          (list "d6cffbc9176884941dd5766751947e3776a20b0e606b72683cd73f1c61341386"
                "d6cffbc9176884941dd5766751947e3776a20b0e606b72683cd73f1c61341386"
@@ -482,24 +468,19 @@
               (cons (tuple (at frame 0) (map-keys edges)) out) names proofs (at cw 0) (at cw 1)))))
 
 ;; Recursive self edges are exceptional. The linked function must belong to a
-;; reviewed core revision (see bound-sources). Counts include the guard-failure
-;; frame. Walks without a local guard run only over the validated layout tree.
+;; reviewed core revision (see bound-sources). Counts include the guard-failure frame.
 (def- recursion-frames ((name str)) -> i64
   (cond
     ((includes name '("conf_val" "enc_val" "dec_direct" "dec_generic")) 66)
     ((equal name "val_eq_rec") 258)
-    ;; Both measurement rounds descend only to validated children, never into one another.
-    ((includes name '("lay_fill" "lay_intrinsic")) 258)
     (t (error (cat "wasm audit: unaudited recursive edge: " name)))))
 
 ;; Pin the traversal proofs, not compiler-dependent disassembly. Re-review the
-;; depth constants, increment and guard order, and the validated-tree premise
-;; before updating these digests (including when adopting the UI profile core).
+;; depth constants, increment and guard order before updating these digests (including when adopting the UI profile core).
 ;; State migration in am_reload.c is not recursive: its leaf keeps an explicit stack
 ;; that stops at 64 levels.
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "f66426d9529b1249b3fa05cec4068209d9cacd24bc39750a794782cd0384df84")
-        (tuple "am_vm.c" "f2888d9cb1b44e99c273ef7d65fafdb4c98636dadbf5edd8f5af6bf9ed23f067")
+  (list (tuple "am_vm.c" "f2888d9cb1b44e99c273ef7d65fafdb4c98636dadbf5edd8f5af6bf9ed23f067")
         (tuple "am_codec.c" "9c7924351100bf69fbe34f41a2882fa051cd021369f9d43930540de27867dd8e")
         (tuple "am_reload.c" "c4346d2fd591a06d338302b1279e8d1a71e1d9492d67c444789d5bb6810a59ec")))
 
@@ -509,33 +490,6 @@
     (let* ((pin (car pins)) (name (at pin 0)) (bytes (read-file (cat core "/" name))))
       (need (equal (s/bytes-to-hex (sha256 bytes)) (at pin 1)) (cat "re-audit recursion after changing " name))
       (check-bound-sources core (cdr pins)))))
-
-;; Check whether a function name survived linking (not inlined into its caller).
-(def- has-name ((ids (list i64)) (names (map i64 str)) (want str)) -> bool
-  (cond
-    ((null ids) nil)
-    ((equal (get-or names (car ids) "") want) t)
-    (t (has-name (cdr ids) names want))))
-
-;; The layout cycle's two linked names were checked exactly once in bodies.
-(def- named-id ((ids (list i64)) (names (map i64 str)) (want str)) -> i64
-  (need (not (null ids)) (cat "missing layout cycle member: " want))
-  (if (equal (get-or names (car ids) "") want) (car ids) (named-id (cdr ids) names want)))
-
-;; M1's lay_fill no longer inlines lay_fill_children at -Os. The pinned
-;; bodies allow only guarded descent: fill checks depth <= 256 before calling
-;; children, which increments it before calling fill. Root and row producers
-;; start at 1 and parent depth + 1. Charge 258 of each frame (including the
-;; possible guard failure), and retain both members' outgoing calls.
-(def- collapse-fill ((graph (vec (tuple i64 (list i64)))) (names (map i64 str))) -> (vec (tuple i64 (list i64)))
-  (let* ((ids (map-keys names)) (fill (named-id ids names "lay_fill"))
-         (children (named-id ids names "lay_fill_children"))
-         (f (at graph fill)) (c (at graph children)) (fc (at f 1)) (cc (at c 1)))
-    (need (and (includes children fc) (includes fill cc) (not (includes fill fc)) (not (includes children cc)))
-          "unexpected layout recursion shape")
-    (put (put graph fill (tuple (* 258 (+ (at f 0) (at c 0)))
-                                (append (without children fc) (without fill cc))))
-         children (tuple 0 (list fill)))))
 
 ;; Calculate longest simultaneous native frame usage on the collapsed graph.
 ;; Only witnessed self recursion is bounded; all other cycles fail.
@@ -581,10 +535,7 @@
     (need (and (= (at nf 0) (at nc 0)) (= (at ft 1) (len funcs))) "function/code count mismatch")
     (check-exports ex (at ne 1) (at ne 0) (expected-exports dev) nil sig fn-types)
     (let* ((proofs (linked-witnesses dev))
-           (linked (bodies code (at nc 1) (at nc 0) sig fn-types table nil names proofs proofs 15))
-           (graph (if (has-name (map-keys names) names "lay_fill_children")
-                    (collapse-fill linked names)
-                    linked))
+           (graph (bodies code (at nc 1) (at nc 0) sig fn-types table nil names proofs proofs 15))
            (max-stack (at (longest (all-ids (len graph) nil) graph names (map) (map) 0) 0)))
       (need (<= max-stack 196608) (cat "stack budget exceeded: " (str max-stack)))
       max-stack)))
@@ -697,10 +648,17 @@
 
 ;; Both VM variants and the AOT-only core require these hidden integer kernels.
 (def- core-leaf ((alien str) (core str) (tmp str) (stem str)) -> str !exec
-  (let ((obj (cat tmp "/" stem ".o")) (ext (if (includes stem '("am_reload_leaf_s" "am_codec_leaf_s" "am_reconcile_leaf_s")) ".als" ".aln")))
-    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
-                   "--file" (cat core "/" stem ext) "--out-obj" obj))
+  (let ((obj (cat tmp "/" stem ".o")) (ext (if (includes stem '("am_layout_leaf_s" "am_reload_leaf_s" "am_codec_leaf_s" "am_reconcile_leaf_s")) ".als" ".aln")))
+    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir" "--emit-struct-defs"
+                   "--file" (cat core "/" stem ext) "--emit-header" (cat tmp "/" stem ".h") "--out-obj" obj))
     obj))
+
+;; Compare each field of the layout leaf's structs with the C structs that this build compiles. The number of offsets in the
+;; leaf's header makes a field without a pin an error too.
+(def- check-layout-pins ((flags (list str)) (core str) (tmp str)) -> str (!exec !fs-ro)
+  (let* ((hdr (cat tmp "/am_layout_leaf_s.h")) (fields (- (len (s/split-str (read-file hdr) "_OFF_")) 1)))
+    (command (append flags (list "-fsyntax-only" "-DAM_LAYOUT_PINS" (cat "-DAM_LAYOUT_FIELDS=" (str fields)) "-include" hdr
+                                 "-x" "c" (cat core "/am_layout_v2.h"))))))
 
 ;; Both engines use the bridge policy and the separate Wasm linear-memory leaf.
 (def- web-leaves ((alien str) (web str) (tmp str)) -> (list str) !exec
@@ -730,8 +688,10 @@
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
-         (core-eng (if dev (list "am_codec.c" "am_layout.c" "am_runtime.c" "am_vm.c" "am_reload.c")
-                     (list "am_codec.c" "am_layout.c" "am_runtime.c" "am_vm.c")))
+         ;; Without inlining, release C is smaller, as in the AOT core. Only the codec isn't.
+         (outline (if dev nil (list "-mllvm" "-inline-threshold=0")))
+         (core-eng (if dev (list "am_runtime.c" "am_vm.c" "am_reload.c")
+                     (list "am_runtime.c" "am_vm.c")))
          (aux-eng (list "am_ambp_stream.c"))
          (core-src (prefix-names (cat core "/") core-eng))
          (aux-src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") aux-eng)))
@@ -745,14 +705,23 @@
          (file (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
-    ;; Core leaves go before VM leaves: this object order compresses better and keeps the release VM within its gzip cap.
-    (let ((objects (append (web-leaves alien web tmp) (compile-files aux-src aux-flags tmp nil)
-                           (core-leaves alien core tmp) (vm-leaves alien core tmp)
-                           (compile-files core-src core-flags tmp nil)
-                           (if dev (reload-leaves alien core tmp) nil))))
+    (let* ((leaves (append (web-leaves alien web tmp) (vm-leaves alien core tmp) (core-leaves alien core tmp)
+                           (if dev (reload-leaves alien core tmp) nil)))
+           (_ (check-layout-pins core-flags core tmp))
+           (c-objs (append (compile-files aux-src (append aux-flags outline) tmp nil)
+                           (compile-files (list (cat core "/am_codec.c")) core-flags tmp nil)
+                           (compile-files core-src (append core-flags outline) tmp nil)))
+           ;; This order of the same objects puts similar code of the release VM within reach of gzip.
+           (objects (if dev (append leaves c-objs)
+                      (prefix-names (cat tmp "/")
+                        (list "am_codec_leaf_s.o" "am_codec.c.o" "am_vm_leaf_s.o" "am_vm.c.o"
+                              "am_reconcile_leaf_s.o" "am_runtime.c.o" "am_core_leaf_s.o" "am_layout_leaf_s.o" "am_anim_abi.o"
+                              "am_wasm_memory_s.o" "am_wasm_exports.c.o" "am_ambp_stream.c.o" "am_wasm_exports_s.o")))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--compress-relocations" "--merge-data-segments"
-                            "--lto-O3" "-o" wasm) objects)))
+                            "--lto-O3" "-o" wasm)
+                       (if dev nil (list "-mllvm" "-inline-threshold=-25"))
+                       objects)))
   (check-bound-sources core (bound-sources))
   (let* ((audited (read-file wasm))
          (stack (audit audited dev))
@@ -798,25 +767,36 @@
 (def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
-         (engine (list "am_codec.c" "am_layout.c" "am_runtime.c" "am_vm.c"))
+         (engine (list "am_runtime.c" "am_vm.c"))
          (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
          (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-mbulk-memory" "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
-                      "-mllvm" "-inline-threshold=0"
                       "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
                       "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core) (cat "-I" tmp)))
          (file "alien_touch_core.wasm")
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
-    (let ((objects (append (core-leaves alien core tmp) (web-leaves alien web tmp) (compile-files src flags tmp nil))))
-      ;; Remove padded LEB slots from the mixed C/Alien-S AOT module.
+    (core-leaves alien core tmp)
+    (web-leaves alien web tmp)
+    (check-layout-pins flags core tmp)
+    ;; Only the codec is smaller with the default inlining.
+    (compile-files (list (cat core "/am_codec.c")) flags tmp nil)
+    (compile-files src (append flags (list "-mllvm" "-inline-threshold=0")) tmp nil)
+    (let ((objects (prefix-names (cat tmp "/")
+                     (list "am_codec.c.o" "am_vm.c.o" "am_runtime.c.o" "am_reconcile_leaf_s.o" "am_wasm_aot_exports.c.o"
+                           "am_wasm_exports_s.o" "am_core_leaf_s.o" "am_codec_leaf_s.o" "am_wasm_memory_s.o"
+                           "am_layout_leaf_s.o"))))
+      ;; Remove padded LEB slots from the mixed C/Alien-S AOT module. Strength reduction and both kinds of loop
+      ;; invariant motion add bytes to it, so they are off or limited.
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                              "--strip-debug" "--compress-relocations" "--merge-data-segments" "--lto-O3"
-                             "-mllvm" "-inline-threshold=-25" (cat "--Map=" tmp "/aot_core.map") "-o" wasm)
-                       ;; Put C LTO inputs before the prebuilt leaves. This object order keeps the
-                       ;; compressed AlienPic core plus app within the existing cold bundle cap.
+                             "-mllvm" "-inline-threshold=-25" "-mllvm" "-disable-lsr"
+                             "-mllvm" "-disable-machine-licm" "-mllvm" "-licm-mssa-optimization-cap=0"
+                             (cat "--Map=" tmp "/aot_core.map") "-o" wasm)
+                       ;; This object order puts similar code within reach of gzip, which keeps the compressed AlienPic
+                       ;; core plus app within the existing cold bundle cap.
                        (append (prefix-names "--export=am_rt_" (without "mk_effect" (rt-names (rt-exports))))
-                               (reverse objects)))))
+                               objects))))
     (check-aot-link-map (cat tmp "/aot_core.map"))
     (check-aot-exports (read-file wasm))
     (check-bound-sources core (bound-sources))

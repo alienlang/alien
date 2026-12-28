@@ -505,6 +505,8 @@ static inline AmTProp *am_tree_find_prop(uint8_t *buf, const AmTNode *n, uint16_
 /* Measurement cache and suspended measurement batch                         */
 /* ========================================================================= */
 
+/* A slot of the measurement cache. C only reserves and clears the slots. am_layout_leaf_s.als alone reads and fills their
+ * 40 bytes, and it lays them out in its own way, like an AmMReq, not by these fields. */
 typedef struct {
     uint64_t hash;
     uint32_t str_off;
@@ -770,7 +772,7 @@ struct AmApp {
 #define AM_APP_MAGIC 0x50414D41U /* "AMAP" */
 
 /* ========================================================================= */
-/* Kernel entrypoints (am_layout.c, am_runtime.c for reconcile)              */
+/* Kernel entrypoints (layout driver and reconcile in am_runtime.c)          */
 /* ========================================================================= */
 
 typedef struct {
@@ -780,14 +782,6 @@ typedef struct {
     int32_t grow;
     int32_t shrink;
 } AmFlexItem;
-
-/* Exact frozen integer Flexbox main-axis resolution (TOUCH 4.1). */
-int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t total_gaps,
-                    int64_t *sizes, uint8_t *scratch_flags, uint32_t *scratch_idx,
-                    int64_t *work_budget);
-/* Justify offsets: out_pos[i] = main offset of item i (relative to inner start). */
-int am_flex_positions(const int64_t *sizes, uint32_t n, int64_t inner, int64_t gap,
-                      uint8_t justify, int64_t *out_pos);
 
 typedef struct {
     uint32_t total;
@@ -815,15 +809,7 @@ typedef struct {
     int64_t  window_origin;
 } AmLazyOut;
 
-int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *out);
-
 int  am_layout_run(AmApp *app);
-uint32_t am_mcache_lookup(AmApp *app, const AmMKey *k, int32_t *w, int32_t *h);
-void am_mcache_flush(AmApp *app, uint32_t env_gen);
-/* Caches one host measurement. AM_ERR_OOM when the text exceeds cfg.mcache_pool_bytes, or when a
- * second capacity flush in the same turn shows the frame's measurement working set exceeds the
- * slab tier's cache (the restarted layout would only evict and re-request its own entries). */
-int  am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h);
 
 /* Reconcile in am_reconcile_leaf_s.als (TOUCH 3.1, 4.2, 4.3). Both return the patch length or an error. */
 int am_reconcile_emit(AmApp *app);

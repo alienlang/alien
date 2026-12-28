@@ -11,7 +11,7 @@
                "(if (< (ptr-addr types) 0) (return -22))\n  (let ((n i64 (len d)) (p i64 2))" "app")
           (vec "ext/touch/core/am_reload_leaf_s.als" "(if (or (slice-null? dst) (slice-null? ev) (<= (len ev) 0)"
                "(if (or (< (ptr-addr off) 0) (slice-null? dst) (slice-null? ev) (<= (len ev) 0)" "reload")
-          (vec "ext/touch/core/am_layout_leaf_s.aln" "(if (or (ptr-null? vl) (<= y 0)) (return 0))"
+          (vec "ext/touch/core/am_layout_leaf_s.als" "(if (or (ptr-null? vl) (<= y 0)) (return 0))"
                "(if (or (< (ptr-addr vl) 0) (<= y 0)) (return 0))" "varlist")
           (vec "ext/touch/core/am_anim_abi.als" "(if (not (ptr-null? vel)) (ptr-put-f64! vel 0 (load-f64 s 8)))"
                "(if (> (ptr-addr vel) 0) (ptr-put-f64! vel 0 (load-f64 s 8)))" "anim")))

@@ -1,4 +1,4 @@
-;;; Drives the variable-height list API of am_layout_leaf_s.aln: fail-closed guards, hand-computed goldens, the
+;;; Drives the variable-height list API of am_layout_leaf_s.als: fail-closed guards, hand-computed goldens, the
 ;;; row budget, scroll anchoring, host validation and a seeded corpus against pinned digests. `run` returns 0 or the
 ;;; number of the first failed check; layout_probe.als does the 64-bit byte work.
 (module layout_driver

@@ -27,7 +27,7 @@
            (leaves (ensure-core-leaves root wd (not aot-only)))
            (core-os (if dev leaves (drop-reload-leaf leaves)))
            (core (append (list "ext/touch/core/am_ambp_stream.c"
-                               "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                               "ext/touch/core/am_codec.c"
                                "ext/touch/core/am_runtime.c"
                                "ext/touch/core/am_vm.c")
                          (if aot-only nil (list "ext/touch/core/am_reload.c"))))

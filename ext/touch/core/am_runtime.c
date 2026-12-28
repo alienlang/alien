@@ -49,6 +49,8 @@ int64_t am_core_s_event_route(IN, IN, int64_t);
 int64_t am_rec_s_run(IO, uint32_t *);
 int64_t am_rec_s_window(IO, int64_t, int64_t, int64_t, int64_t);
 int64_t am_rec_s_header(IO, int64_t, int64_t, int64_t, int64_t, int64_t);
+int64_t am_layout_s_run(IO, int64_t *, int64_t *, int64_t, int64_t);
+int64_t am_layout_s_insert(IO, int64_t, int64_t, int64_t, int64_t, int64_t);
 #undef IN
 #undef IO
 #pragma GCC visibility pop
@@ -701,6 +703,27 @@ static int reconcile(AmApp *app, uint32_t full) {
 
 int am_reconcile_emit(AmApp *app) { return reconcile(app, app->turn.want_full_reset); }
 int am_reconcile_recovery(AmApp *app) { return reconcile(app, 2); }
+
+/* The layout itself is am_layout_leaf_s.als. A leaf cannot call C on Wasm, so it returns 2 to have row job[6] of list
+ * job[5] rendered, and 3 to look that list up in the committed tree and in this turn's scroll events. */
+int am_layout_run(AmApp *app) {
+    AmCodeSlot *slot = &app->code[app->turn.staged_code_slot];
+    uint8_t *old = app->turn.has_old_tree ? app->tree_buf[app->tree_active] : NULL;
+    uint32_t *lists = NULL, *events = NULL, n = UINT32_MAX, m = 0; /* UINT32_MAX: no tables yet */
+    int64_t *job = (int64_t *)(void *)app->ev_recs, rc = 1;
+    AmVal v = am_engine_has_render_row(slot);
+    while ((rc = am_layout_s_run((uint8_t *)app, (int64_t)app->slab_bytes, job, &app->ctx.work, rc, (int64_t)v)) > 1) {
+        if (rc == 2) rc = am_engine_render_row(app, slot, app->turn.staged_state, (uint32_t)job[5], (uint32_t)job[6], &v);
+        else if (n != UINT32_MAX || ((rc = am_index_old_lists(app, old, &lists, &n)) == AM_OK &&
+                                     (rc = am_staged_ht_build(app, 0, &events, &m)) == AM_OK))
+            v = am_old_list(old, lists, n, (uint32_t)job[5]) | (AmVal)am_staged_ht_find(app, events, m, 0, (uint32_t)job[5]) << 32, rc = 3;
+    }
+    if (rc == AM_OK) {
+        if (app->frame.used > app->stats.frame_arena_peak) app->stats.frame_arena_peak = (uint32_t)app->frame.used;
+        app->stats.tree_bytes_copied = am_tree_bytes(am_tree_hdr(app->tree_buf[1U - app->tree_active]));
+    }
+    return (int)rc;
+}
 
 static int am_turn_pipeline(AmApp *app, AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
     AmTurn *t = &app->turn;
@@ -1390,9 +1413,9 @@ int am_app_provide_measures(AmApp *app, uint64_t token, const uint8_t *ammr, siz
     for (uint32_t i = 0; i < app->mreq_count; ++i) {
         const uint8_t *p = ammr + AM_AMMR_HDR_SIZE + 12U * (size_t)i;
         const AmMReq *q = &app->mreqs[am_rd_u32(p) - app->mreqs[0].req_id];
-        AmMKey key = { q->font_id, q->font_weight, q->max_lines, q->font_size_q4,
-                       q->max_w_q4, app->mmq_buf + q->text_off, q->text_len };
-        int mrc = am_mcache_insert(app, &key, am_rd_i32(p + 4), am_rd_i32(p + 8));
+        const uint8_t *k = (const uint8_t *)&q->font_id; /* sixteen key bytes, as in an AMMQ record */
+        int mrc = (int)am_layout_s_insert((uint8_t *)app, (int64_t)app->slab_bytes, (int64_t)am_rd_u64(k), (int64_t)am_rd_u64(k + 8),
+                                          app->mmq_buf - (uint8_t *)app + q->text_off, am_rd_i32(p + 4), am_rd_i32(p + 8));
         if (mrc != AM_OK) { am_turn_rollback(app); am_app_leave(app); return mrc; }
     }
     rc = am_turn_pipeline(app, out_patch, out_measure);

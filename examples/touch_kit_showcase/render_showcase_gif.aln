@@ -77,12 +77,12 @@
 
 ;; Single canonical manifest of compiled C11 core runtime sources under ext/touch/core/ (shared by cc build & freshness hash).
 (def- core-c-sources () -> (list str)
-  (list "am_ambp_stream.c" "am_codec.c" "am_layout.c" "am_reload.c" "am_runtime.c" "am_vm.c"))
+  (list "am_ambp_stream.c" "am_codec.c" "am_reload.c" "am_runtime.c" "am_vm.c"))
 
 ;; Remaining C/H headers and companion files under ext/touch/core/ hashed into the freshness signature.
 (def- core-extra-files () -> (list str)
   (list "am_ambp_stream.h" "am_anim_abi.als" "am_anim.h" "am_aot_rt.h" "am_arena.h"
-        "am_layout_leaf_s.aln" "am_reconcile_leaf_s.als"
+        "am_layout_leaf_s.als" "am_reconcile_leaf_s.als"
         "am_layout_v2.h" "am_mem.h"
         "am_primitives.h" "am_protocol.h" "am_rt_gc.h" "am_rt_slab.h"
         "am_runtime.h" "am_vm_leaf_s.als"))
@@ -885,7 +885,7 @@
              (_rec (need (= (at rec-r 0) 0) (cat "reconcile leaf compile failed:\n" (at rec-r 2))))
              (layout-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden"
                                           "--target" htgt "-O2" "--verify-ir" "--file" (cat core
-                                            "/am_layout_leaf_s.aln")
+                                            "/am_layout_leaf_s.als")
                                           "--out-obj" layout-o) ""))
              (_layout (need (= (at layout-r 0) 0) (cat "am_layout_leaf_s compile failed:\n" (at layout-r 2))))
              (df-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt

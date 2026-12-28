@@ -1,6 +1,6 @@
 ;;; A child runs one layout mutant. The parent reads its case word only after waitpid,
 ;;; so a fault needs no signal handler and cannot reenter the Alien runtime.
-(extern-c cases "layout_leaf_cases" ((arena c-ptr) (n i64) (out c-ptr) (osize i64) (base i64) (ptrsize i64)) -> i64)
+(extern-c cases "layout_leaf_cases" ((arena c-ptr) (n i64) (base i64)) -> i64)
 (extern-c map-shared "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c fork-child "fork" () -> i32)
 (extern-c wait-child "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
@@ -30,8 +30,7 @@
     (if (or (= p -1) (= p 18446744073709551615) (= p 0)) 255
       (let ((status (ffi-ptr-add p 5024))
             (core-lim (ffi-ptr-add p 5032))
-            (out (ffi-ptr-add p 5048))
-            (cpu-lim (ffi-ptr-add p 5104)))
+            (cpu-lim (ffi-ptr-add p 5048)))
         ;; RLIMIT_CPU (0) = 10s soft/hard so looping children cannot outlive a killed parent.
         (ffi-write-u64 cpu-lim 0 10)
         (ffi-write-u64 cpu-lim 8 10)
@@ -40,7 +39,7 @@
                 ((fx= pid 0)
                  ;; RLIMIT_CORE (4) = 0 so expected mutant crashes do not write core files.
                  (exit-now (if (and (fx= (limit 4 core-lim) 0) (fx= (limit 0 cpu-lim) 0))
-                             (exit-code (cases p 5024 out 56 p 8)) 255))
+                             (exit-code (cases p 5024 p)) 255))
                  255)
                 ((fx= (wait-child pid status 0) pid) (result p (ffi-read-u32 status 0) (if darwin 10 7)))
                 (t 255)))))))

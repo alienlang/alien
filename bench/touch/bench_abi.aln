@@ -483,7 +483,7 @@
   (list (vec "am_core_leaf_s" "lib/touch/am_core_leaf_s.aln" "-O2")
         (vec "am_core_aot_leaf_s" "lib/touch/am_core_aot_leaf_s.aln" "-O2")
         (vec "am_core_reload_leaf_s" "lib/touch/am_core_reload_leaf_s.aln" "-O2")
-        (vec "am_layout_leaf_s" "ext/touch/core/am_layout_leaf_s.aln" "-O2")
+        (vec "am_layout_leaf_s" "ext/touch/core/am_layout_leaf_s.als" "-O2")
         (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.als" "-O2")
         (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
         (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
@@ -710,7 +710,7 @@
 ;; Core C sources for linking app hosts and engine drivers.
 (def- babi-core-c () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_layout.c" "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
 ;; Build and verify app_first_frame and app_turns (AOT + VM fallback) end-to-end plus Valgrind 0xb4.

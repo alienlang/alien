@@ -52,7 +52,7 @@
         (vec "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot_leaf_s" (list "--hidden" "-O2"))
         (vec "ext/touch/core/am_anim_abi.als" "am_anim_abi" (list "--hidden" "--allow-fp-simd" "-O2"))
         (vec "ext/touch/core/am_codec_leaf_s.als" "am_codec_leaf_s" (list "--hidden" "-Os"))
-        (vec "ext/touch/core/am_layout_leaf_s.aln" "am_layout_leaf_s" (list "--hidden" "-O2"))
+        (vec "ext/touch/core/am_layout_leaf_s.als" "am_layout_leaf_s" (list "--hidden" "-O2"))
         (vec "ext/touch/core/am_reconcile_leaf_s.als" "am_reconcile_leaf_s" (list "--hidden" "-O2"))
         (vec "lib/touch/am_core_reload_leaf_s.aln" "am_core_reload_leaf_s" (list "--hidden" "-O2"))
         (vec "ext/touch/core/am_reload_leaf_s.als" "am_reload_leaf_s" (list "--hidden" "-Os"))
@@ -89,8 +89,7 @@
                     (extra (list str))) -> i64 (!io !exec)
   (let* ((so (cat wd "/libam_jni_" label ".so"))
          (rel (if (= kind 0) leaves (drop-suffix leaves "_reload_leaf_s_host.o")))
-         (srcs (core-srcs root (list "am_ambp_stream" "am_codec" "am_layout"
-                                     "am_reload" "am_runtime" "am_vm"))))
+         (srcs (core-srcs root (list "am_ambp_stream" "am_codec" "am_reload" "am_runtime" "am_vm"))))
     (run (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-pthread" "-Wl,-z,nodelete"
                        "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" root "/ext/touch/android") (cat "-I" root "/ext/touch/core")
                        "-o" so obj (cat root "/ext/touch/android/am_jni_bridge.c"))

@@ -115,7 +115,6 @@
 (def- core-app-dbg-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_layout.c"
         "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
@@ -125,7 +124,6 @@
 (def- core-app-aot-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_layout.c"
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
@@ -133,7 +131,6 @@
 (def- core-ios-uikit-dbg-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_layout.c"
         "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"
@@ -143,7 +140,6 @@
 (def- core-ios-uikit-aot-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_layout.c"
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"
         "ext/touch/ios/am_ios_reconciler.c"))
@@ -822,7 +818,7 @@
 (def- kernel-cmd ((tgt str) (stem str) (out str)) -> (list str)
   (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt)
           (if (equal tgt "aarch64-apple-ios") (list "--minos" "17.0") nil)
-          (list "-O2" "--verify-ir" "--file" (cat "ext/touch/core/am_" stem (if (member stem '("reconcile" "vm")) "_leaf_s.als" "_leaf_s.aln")) "--out-obj" out)))
+          (list "-O2" "--verify-ir" "--file" (cat "ext/touch/core/am_" stem (if (member stem '("layout" "reconcile" "vm")) "_leaf_s.als" "_leaf_s.aln")) "--out-obj" out)))
 
 ;; What a C11 link adds to the module and its engine: nothing but linker roots for the measured program, or the Alien host
 ;; and its slab-address leaf for the program that shows the same inputs commit a frame.

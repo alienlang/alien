@@ -193,7 +193,7 @@ Every non-core host item has a stated invariant and a named Wave 4 test (`settle
 ### 4.4 Native Control Projection (`AM_VIEW_NATIVE`) and Per-Pipeline Scope
 
 - Adapters register `"touch_kit.caps"` (emitting `(host_native_views_mask, host_code_epoch)` after binding publication), `"touch_kit.slider"` (`<= 256 B` JSON, `"bind_id"` + `"seq"`), `"touch_kit.picker"` (`<= 1,024 B` JSON, `<= 32` opts, `"bind_id"` + `"seq"`).
-- Unregistered stock hosts keep `host_native_views_mask = 0` (pure fallbacks); mount exceptions emit `arg0 = -1, arg1_u = kindBit` to clear the bit. Forbidden in `AM_VIEW_LAZY_LIST` `render-row` (`am_layout.c:654`, aggregate cap `AM_NATIVE_CONFIG_AGG_WIDGET = 8,192 B`).
+- Unregistered stock hosts keep `host_native_views_mask = 0` (pure fallbacks); mount exceptions emit `arg0 = -1, arg1_u = kindBit` to clear the bit. Forbidden in `AM_VIEW_LAZY_LIST` `render-row` (`am_layout_leaf_s.als`, aggregate cap `AM_NATIVE_CONFIG_AGG_WIDGET = 8,192 B`).
 - Generated SwiftUI (`touch.aot_swift`) and Compose (`touch.aot_kotlin`): `lib/touch/aot_swift_ui.aln:1092` hardcodes `arg1_u = 0` (no `host_code_epoch` or `failed_kind_bit`), so v1 uses pure fallbacks (`kit-slider-stepper` / `kit-picker-sheet`); custom native slots go through the generated `nativeSlot` closure.
 
 ## 5. Security and Three-Layer Capability Architecture

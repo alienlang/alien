@@ -13,7 +13,6 @@
   (def core-srcs () -> (list str)
     (list "ext/touch/core/am_ambp_stream.c"
           "ext/touch/core/am_codec.c"
-          "ext/touch/core/am_layout.c"
           "ext/touch/core/am_reload.c"
           "ext/touch/core/am_runtime.c"
           "ext/touch/core/am_vm.c"))
@@ -159,7 +158,7 @@
   (def layout-leaf-build ((label str) (tgt str) (opt str) (extra (list str)) (o str)) -> i64 (!io !exec)
     (run label
       (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt)
-              (append extra (list opt "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" o)))))
+              (append extra (list opt "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.als" "--out-obj" o)))))
 
   ;; Compile the hidden core leaves once per scratch dir for the host.
   (def core-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
@@ -315,7 +314,6 @@
   (def- warning-units () -> (list (list str))
     (list (list "ext/touch/core/am_ambp_stream.c")
           (list "ext/touch/core/am_codec.c")
-          (list "ext/touch/core/am_layout.c")
           (list "ext/touch/core/am_reload.c")
           (list "ext/touch/core/am_runtime.c")
           (list "ext/touch/core/am_vm.c")

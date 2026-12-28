@@ -29,7 +29,7 @@
            (cases (build-output (list alien "--alien-s" "--target" htgt "-Os" "--verify-ir" "--file"
                                       (cat root "/tests/touch/leaf_s/codec_cases.als")) "--out-obj" (cat wd "/codec_cases.o")))
            (srcs (join-paths root (list "tests/touch/touch_test_abi.c" "ext/touch/core/am_codec.c"
-                                        "ext/touch/core/am_layout.c" "ext/touch/core/am_reload.c"
+                                        "ext/touch/core/am_reload.c"
                                         "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")))
            (args (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" root "/ext/touch/core"))
                          srcs objects (list driver cases "-pthread")))

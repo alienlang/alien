@@ -264,7 +264,7 @@
   ;; App exercising Round 4 C-arena list-processing order parity:
   ;; Turn 0 mounts a tap button; Turn 1 triggers
   ;; VStack[ VStack[ lazy(list 7, itemH=16, h=8000 -> -11) ], lazy(list 8, h=640 -> render-row returns nested lazy -> -1) ].
-  ;; C's lay_fill_children places list 8 BEFORE list 7 in the arena, so ALL engines must return -1 (NOT -11)!
+  ;; the layout leaf places list 8 BEFORE list 7 in the arena, so ALL engines must return -1 (NOT -11)!
   (def edge-lazy-arena-order-src () -> str
     (cat "(struct AoSt (x i64))\n"
          "(def init () -> AoSt (make-AoSt 0))\n"

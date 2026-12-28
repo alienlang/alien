@@ -8,7 +8,8 @@
   (import layout_cases.driver :only (entry build-cases))
   (import layout_cases.mutants :only (flex-guard-mutants justify-mutants place-mutants resolve-guard-mutants
     resolve-math-mutants resolve-state-mutants geometry-mutants placement-mutants flex-mutants width-mutants
-    place-child-mutants window-mutants record-mutants walk-mutants))
+    place-child-mutants window-mutants record-mutants walk-mutants
+    forged-mutants))
   (export trees native cross)
 
   ;; Link each mutant against the same immutable cases and fork-and-wait entry.
@@ -21,7 +22,7 @@
     -> i64 (!io !exec !fs !fs-ro)
     (if (null cases) done
       (let* ((m (car cases)) (old (at m 1)) (stem (cat dir "/mutant-" (str done)))
-             (bad (cat stem ".aln")) (obj (cat stem ".o")))
+             (bad (cat stem ".als")) (obj (cat stem ".o")))
         (if (not (= (len (s/split-str src old)) 2)) (error (cat "non-unique mutant anchor: " old)))
         (oa/need-absent (list bad))
         (write-file bad (s/replace-all src old (at m 2)))
@@ -38,7 +39,7 @@
         (oa/need-absent (list src))
         (write-file src
           (cat ";; A pure stub tests the supervisor, not a production layout replacement.\n"
-               "(def layout_leaf_cases ((p (slice u8 mut)) (out (slice u8 mut)) (base i64) (ptrsize i64)) -> i64\n"
+               "(def layout_leaf_cases ((p (slice u8 mut)) (base i64)) -> i64\n"
                "  (put-u32! p 5020 " (str (at row 1)) ") (return " (str (at row 0)) "))\n"))
         (need-run (list "build/alien" "--alien-s" "--target" target "-O2" "--verify-ir" "--file" src "--out-obj" obj) 0)
         (need-written (list obj))
@@ -67,49 +68,62 @@
         (compile-leaf (car srcs) target "-Os" obj (cat obj ".h"))
         (cons obj (core-leaves (cdr srcs) target dir)))))
 
-  ;; Run the tree cases on one am_layout.c and demand their exit status.
-  (def- tree-run ((cc-args (list str)) (src str) (objs (list str)) (bin str) (want i64)) -> bool (!io !exec !fs-ro)
-    (build-output (append cc-args (cons src objs)) bin)
+  ;; Link the tree cases with the C core and one layout leaf object and demand the exit status.
+  (def- tree-run ((cc-args (list str)) (objs (list str)) (bin str) (want i64)) -> bool (!io !exec !fs-ro)
+    (build-output (append cc-args objs) bin)
     (need-run (list bin) want)
     t)
 
-  ;; Mutate am_layout.c alone; every other object is reused.
-  (def- walk-kills ((cases (list (tuple i64 str str))) (cc-args (list str)) (objs (list str)) (dir str) (src str)
-                     (done i64))
+  ;; Mutate the layout leaf alone; every other object is reused.
+  (def- walk-kills ((cases (list (tuple i64 str str))) (cc-args (list str)) (base-objs (list str))
+                     (dir str) (target str) (leafsrc str) (done i64))
     -> i64 (!io !exec !fs !fs-ro)
     (if (null cases) done
-      (let* ((m (car cases)) (stem (cat dir "/walk-" (str done))) (bad (cat stem ".c")))
-        (if (not (= (len (s/split-str src (at m 1))) 2)) (error (cat "non-unique walk mutant anchor: " (at m 1))))
+      (let* ((m (car cases)) (stem (cat dir "/walk-" (str done))) (bad (cat stem ".als"))
+             (obj (cat stem ".o")) (hdr (cat stem ".h")))
+        (if (not (= (len (s/split-str leafsrc (at m 1))) 2)) (error (cat "non-unique walk mutant anchor: " (at m 1))))
         (oa/need-absent (list bad))
-        (write-file bad (s/replace-all src (at m 1) (at m 2)))
+        (write-file bad (s/replace-all leafsrc (at m 1) (at m 2)))
         (need-written (list bad))
-        (tree-run cc-args bad objs (cat stem ".bin") (at m 0))
-        (walk-kills (cdr cases) cc-args objs dir src (+ done 1)))))
+        (compile-leaf bad target "-Os" obj hdr)
+        (tree-run cc-args (append base-objs (list obj)) (cat stem ".bin") (at m 0))
+        (walk-kills (cdr cases) cc-args base-objs dir target leafsrc (+ done 1)))))
+
+  ;; Compile one of the hosted programs that drive the C core around the leaf.
+  (def- tree-driver ((name str) (target str) (obj str)) -> str (!io !exec !fs-ro)
+    (oa/need-absent (list obj))
+    (need-run (list "build/alien" "--target" target "--lib-dir" "lib" "--lib-dir" "tests/touch/c11" "--strict-types"
+                    "--caps" "ffi,io" "-O2" "--file" (cat "tests/touch/leaf_s/" name) "--out-obj" obj) 0)
+    (need-written (list obj))
+    obj)
 
   ;; Whole layouts against digests of the C passes that the leaf replaced, at both leaf levels and under ASan+UBSan.
   (def trees ((dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((od (subdir dir "tree")) (drv (cat od "/cases.o")) (os (cat od "/os.o")) (o2 (cat od "/o2.o"))
-           (core (cat od "/core.o")) (src "ext/touch/core/am_layout.c")
+    (let* ((od (subdir dir "tree")) (drv (tree-driver "layout_tree_cases.aln" target (cat od "/cases.o")))
+           (forged (tree-driver "layout_cases/forged_cases.aln" target (cat od "/forged.o")))
+           (os (cat od "/os.o")) (o2 (cat od "/o2.o")) (core (cat od "/core.o"))
            (args (list cc "-std=c11" "-O2" "-Iext/touch/core" "-pthread"))
+           (san (append args (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")))
            (leaves (core-leaves
                      (list "ext/touch/core/am_anim_abi.als" "ext/touch/core/am_codec_leaf_s.als"
                            "ext/touch/core/am_reconcile_leaf_s.als" "ext/touch/core/am_reload_leaf_s.als"
                            "ext/touch/core/am_vm_leaf_s.als" "lib/touch/am_core_leaf_s.aln"
                            "lib/touch/am_core_aot_leaf_s.aln" "lib/touch/am_core_reload_leaf_s.aln") target od)))
-      (oa/need-absent (list drv))
-      (need-run (list "build/alien" "--target" target "--lib-dir" "lib" "--lib-dir" "tests/touch/c11" "--strict-types"
-                      "--caps" "ffi,io" "-O2" "--file" "tests/touch/leaf_s/layout_tree_cases.aln" "--out-obj" drv) 0)
-      (need-written (list drv))
       (compile-leaf (source) target "-Os" os (cat od "/os.h"))
       (compile-leaf (source) target "-O2" o2 (cat od "/o2.h"))
-      (tree-run (append args (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
-                src (append (core-srcs) (cons drv (cons os leaves))) (cat od "/san") 0)
+      (tree-run san (append (core-srcs) (cons drv (cons os leaves))) (cat od "/san") 0)
+      (tree-run san (append (core-srcs) (cons forged (cons os leaves))) (cat od "/forged-san") 0)
       ;; One relocatable object of the unchanged C core keeps each mutant's link short.
       (build-output (append args (cons "-r" (cons "-nostdlib" (core-srcs)))) core)
-      (tree-run args src (cons drv (cons core (cons o2 leaves))) (cat od "/o2") 0)
-      (print "[PASS] layout trees -O2 and -Os + ASan/UBSan: 4,200 views and the limits match the replaced C passes")
-      (let ((kills (walk-kills (walk-mutants) args (cons drv (cons core (cons os leaves))) od (read-file src) 0)))
+      (tree-run args (cons drv (cons core (cons o2 leaves))) (cat od "/o2") 0)
+      (tree-run args (cons forged (cons core (cons o2 leaves))) (cat od "/forged-o2") 0)
+      (print "[PASS] layout trees -O2 and -Os + ASan/UBSan: 5,400 views and the limits match the replaced C passes")
+      (print "[PASS] forged views and answers -O2 and -Os + ASan/UBSan: 63 cases and 256 bytes of a native kind match the replaced C passes, 15 wrong answers refused")
+      (let ((kills (walk-kills (walk-mutants) args (cons drv (cons core leaves)) od target (read-file (source)) 0)))
         (print (cat "[PASS] layout walk exact-exit mutants: " (str kills) "/" (str (len (walk-mutants))))))
+      (let ((kills (walk-kills (forged-mutants) args (cons forged (cons core leaves)) (subdir od "forged") target
+                               (read-file (source)) 0)))
+        (print (cat "[PASS] forged views and limits exact-exit mutants: " (str kills) "/" (str (len (forged-mutants))))))
       0))
 
   ;; Native cases execute the audited standalone object; only Memcheck instruments its memory accesses.
@@ -118,7 +132,9 @@
            (obj (cat od "/am_layout_leaf_s_" target ".o"))
            (hdr (cat od "/am_layout_leaf_s_" target ".h")) (vg (sh/which "valgrind")))
       (need-written (list obj hdr))
-      (build-output (append (c-flags cc opt) (list "-include" hdr "-c" "ext/touch/core/am_layout.c")) (cat od "/layout.o"))
+      ;; The C caller's own prototypes must match the emitted ones.
+      (build-output (append (c-flags cc opt) (list "-Iext/touch/core" "-include" hdr "-c" "ext/touch/core/am_runtime.c"))
+                    (cat od "/runtime.o"))
       (build-output (list cc driver cases obj) bin)
       (need-run (list bin) 0)
       (print (cat "[PASS] layout leaf native " opt ": guards, rows and 60,000 oracle checks (audited standalone object)"))

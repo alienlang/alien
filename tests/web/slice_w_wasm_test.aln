@@ -959,11 +959,12 @@
     (chk (s/contains (at rr 2) problem) (cat "audit stderr missing '" problem "': " (at rr 2)))
     (chk (not (sh/exists-p (cat tmp "/reject-output"))) "reject-output must not exist")))
 
-;; Reverse the later layout row. The first row limits the match to one half of the columns,
-;; so the later digest still matches individually but no column matches the whole module.
+;; val_eq_rec has four distinct digests, and conf_val differs between the first two columns and the last two. Reverse only
+;; the later row so the first pins the toolchain: every digest still matches individually but no Clang column matches
+;; the module.
 (def- check-mixed-columns ((tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
-  (let* ((name (if (fx> (debug-function-id bytes "lay_fill") (debug-function-id bytes "lay_intrinsic"))
-                 "lay_fill" "lay_intrinsic"))
+  (let* ((name (if (fx> (debug-function-id bytes "conf_val") (debug-function-id bytes "val_eq_rec"))
+                 "conf_val" "val_eq_rec"))
          (src (read-file "ext/touch/web/build_wasm.aln"))
          (main (string-find src "(def xa-cli-main " 0))
          (script (cat tmp "/mixed-columns.aln"))
@@ -996,8 +997,8 @@
 ;; Check the mixed-toolchain witness set and ten mutated release Wasm binaries.
 (def- check-audit-rejections ((node-bin str) (tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
   (let* ((out-id (at (export-entry bytes "am_wasm_out_ptr") 0))
-         (lay (debug-function-id bytes "lay_fill"))
-         (intrinsic (debug-function-id bytes "lay_intrinsic"))
+         (conf (debug-function-id bytes "conf_val"))
+         (val-eq (debug-function-id bytes "val_eq_rec"))
          (gen-id (at (export-entry bytes "am_wasm_instance_gen") 0))
          (cycle (replace-body (replace-body bytes out-id (self-call gen-id 0)) gen-id (self-call out-id 0)))
          (leak (bytes-of (list 1 1 127 35 0 65 16 107 34 0 36 0 65 1 11)))
@@ -1011,9 +1012,9 @@
     (check-mixed-columns tmp bytes)
     (expect-audit-rejection node-bin tmp (drop-codec-depth-guard bytes) "changed linked recursion witness: conf_val")
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id (self-call out-id 0)) "unaudited recursive edge: am_wasm_out_ptr")
-    (expect-audit-rejection node-bin tmp (replace-body bytes lay (self-call lay (function-arity bytes lay))) "changed linked recursion witness: lay_fill")
-    (expect-audit-rejection node-bin tmp (replace-body bytes intrinsic (bytes-of (list 0 65 0 11)))
-                            "changed linked recursion witness: lay_intrinsic")
+    (expect-audit-rejection node-bin tmp (replace-body bytes conf (self-call conf (function-arity bytes conf))) "changed linked recursion witness: conf_val")
+    (expect-audit-rejection node-bin tmp (replace-body bytes val-eq (bytes-of (list 0 65 0 11)))
+                            "changed linked recursion witness: val_eq_rec")
     (expect-audit-rejection node-bin tmp cycle "call cycle at am_wasm_")
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id leak) "missing stack restore")
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id early) "stack restore bypassed by early exit")
@@ -1185,7 +1186,7 @@
                                      "--file" "ext/touch/core/am_reconcile_leaf_s.als" "--out-obj" rec-o) ""))
              (_ (chk-eq-i (at rec 0) 0 (cat "reconcile leaf: " (at rec 2))))
              (r-yf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2"
-                                      "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o)
+                                      "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.als" "--out-obj" lay-o)
                                         ""))
              (_ (chk-eq-i (at r-yf 0) 0 (cat "am_layout_leaf_s compile failed: " (at r-yf 2))))
              (r-vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
@@ -1197,7 +1198,7 @@
              (_ (chk-eq-i (at r-cf 0) 0 (cat "am_codec_leaf_s compile failed: " (at r-cf 2))))
              (r-cc (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                       "-DALIEN_TOUCH_RELEASE" "-DAM_NO_HOST_ALLOC" "-I" "ext/touch/core" src
-                                      "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                                      "ext/touch/core/am_codec.c"
                                       "ext/touch/core/am_runtime.c"
                                       "ext/touch/core/am_vm.c" core-o aot-o lay-o rec-o codec-o vm-o "-o" exe) ""))
              (_ (chk-eq-i (at r-cc 0) 0 (cat "native-counter compile failed: " (at r-cc 2))))
