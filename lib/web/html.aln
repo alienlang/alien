@@ -318,12 +318,12 @@
   ;; fragment, which has no close tag and no nesting level) and the enclosing frame.
   (struct RFr (rest (list HtmlNode)) (op str) (up (? RFr)))
 
-  ;; Cold non-acyclic HJsonScript emitter for render-loop.
+  ;; Validate the complete script before writing anything, then escape directly into the tree buffer.
   (def- push-json-script-node! ((id str) (js str) (sb !strbuf)) -> !strbuf
-    (cond ((fx< (len id) 0) (push-json-script-node! id js sb)) ((not (esc/valid-json-script-id-p id)) sb)
-          (t (match (html-escape-json-script js) ((res/Err _) sb)
-               ((res/Ok safe-js)
-                (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "<script type=\"application/json\" id=\"") id) "\">") safe-js) "</script>"))))))
+    (if (and (esc/valid-json-script-id-p id) (jscan/json-valid-p js))
+      (let (((out !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "<script type=\"application/json\" id=\"") id) "\">")))
+        (strbuf-push-str! (esc/push-json-script-loop js 0 (len js) 0 out) "</script>"))
+      sb))
   ;; Cold non-acyclic HScriptBootstrap emitter for render-loop.
   (def- push-bootstrap-node! ((mf ScriptManifest) (aid sym) (nonce str) (sb !strbuf)) -> !strbuf
     (if (fx< (len nonce) 0) (push-bootstrap-node! mf aid nonce sb)
@@ -735,16 +735,6 @@
         ((fx= (len out) 0) (make-safehtmlbuilder (safehtmlbuilder-chunks b0) st pend d 0 nil tot res m))
         (t (make-safehtmlbuilder (cons out (safehtmlbuilder-chunks b0)) st pend d 0 nil tot res m)))))
 
-  ;; Inline code at program offset j (see code-at).
-  (defmacro code-at-m (prog j)
-    `(let ((p# ,prog) (j# ,j))
-       (if (fx< j# (len p#)) (esc/html-prog-code (byte p# j#)) -1)))
-
-  ;; Inline operand of the hole code at program offset j (see val-at).
-  (defmacro val-at-m (prog j vals)
-    `(let ((h# (code-at-m ,prog ,j)) (v# ,vals))
-       (if (and (fx>= h# 0) (fx< h# (len v#))) (at v# h#) nil)))
-
   ;; Emit attribute operation op on the pending start tag of tag (exactly the html-sb-attr / shb-attr-tagged rules).
   (def- push-prog-attr! ((op i64) (tag sym) (nm (? sym)) (x str) (y str) (sb !strbuf)) -> !strbuf
     (cond
@@ -755,26 +745,6 @@
 
   ;; True iff op is an attribute opcode ("a", "u", "d" or "r").
   (def- attr-op-p ((op i64)) -> bool (or (fx= op 97) (fx= op 117) (fx= op 100) (fx= op 114)))
-
-  ;; Inline fast attribute operation of run-fast: a no-op without a pending start tag, else one attribute; a
-  ;; malformed operation falls back (nil).
-  (defmacro run-attr-step (op)
-    `(let* ((named# (or (fx= ,op 97) (fx= ,op 117)))
-            (nm# (if named# (attr-of-code (code-at-m prog (fx+ i 1))) nil))
-            (x# (if named# "" (val-at-m prog (fx+ i 1) vals)))
-            (y# (val-at-m prog (fx+ i 2) vals)))
-       (cond
-         ((or (and named# (null nm#)) (null x#) (null y#)) nil)
-         ((not pend) (run-fast b0 prog (fx+ i 3) vals st pend d res m sb))
-         (t (run-fast b0 prog (fx+ i 3) vals st pend d res m (push-prog-attr! ,op (car st) nm# x# y# sb))))))
-
-  ;; Inline fast "o" of run-fast: html-sb-open of an allowed tag below depth 128 outside RCDATA; nil to fall back.
-  (defmacro run-open-step ()
-    `(let* ((c# (code-at-m prog (fx+ i 1))) (tag# (tag-of-code c#)))
-       (if (or (null tag#) (rcdata-top-p st) (fx>= d 128)) nil
-         (let* ((lit# (tag-open-lit-code c#)) (close# (if (html-void-tag-p tag#) 0 (fx+ 2 (len lit#)))))
-           (run-fast b0 prog (fx+ i 2) vals (cons tag# st) t (fx+ d 1) (fx+ res (fx+ close# 1))
-             (shb-meta-open m tag# (fx+ d 1)) (strbuf-push-str! sb lit#))))))
 
   ;; Fast-path interpreter of one run, a single self tail-recursive loop: sealing operations first close a pending
   ;; start tag (">" moves from the reservation into the output and a void element leaves the stack; closing a
@@ -787,17 +757,27 @@
       (run-finish b0 st pend d res m sb)
       (let ((op (byte prog i)))
         (cond
-          ((attr-op-p op) (run-attr-step op))
+          ((attr-op-p op)
+           (let* ((named (or (fx= op 97) (fx= op 117)))
+                  (nm (if named (attr-of-code (code-at prog (fx+ i 1))) nil))
+                  (x (if named "" (val-at prog (fx+ i 1) vals))) (y (val-at prog (fx+ i 2) vals)))
+             (if (or (and named (null nm)) (null x) (null y)) nil
+               (run-fast b0 prog (fx+ i 3) vals st pend d res m (if pend (push-prog-attr! op (car st) nm x y sb) sb)))))
           ((and pend (fx= op 99) (html-void-tag-p (car st)))
            (run-fast b0 prog (fx+ i 1) vals (cdr st) nil (fx- d 1) (fx- res 1) m (strbuf-push-byte! sb 62)))
           (pend
            (let ((void (html-void-tag-p (car st))))
              (run-fast b0 prog i vals (if void (cdr st) st) nil (if void (fx- d 1) d) (fx- res 1) m (strbuf-push-byte! sb 62))))
           ((fx= op 116)
-           (let ((v (val-at-m prog (fx+ i 1) vals)))
+           (let ((v (val-at prog (fx+ i 1) vals)))
              (if (or (null v) (and (fx>= d 128) (not (rcdata-top-p st)))) nil
                (run-fast b0 prog (fx+ i 2) vals st nil d res m (strbuf-push-html-text! sb v)))))
-          ((fx= op 111) (run-open-step))
+          ((fx= op 111)
+           (let* ((c (code-at prog (fx+ i 1))) (tag (tag-of-code c)))
+             (if (or (null tag) (rcdata-top-p st) (fx>= d 128)) nil
+               (let* ((lit (tag-open-lit-code c)) (close (if (html-void-tag-p tag) 0 (fx+ 2 (len lit)))))
+                 (run-fast b0 prog (fx+ i 2) vals (cons tag st) t (fx+ d 1) (fx+ res (fx+ close 1))
+                   (shb-meta-open m tag (fx+ d 1)) (strbuf-push-str! sb lit))))))
           ((and (fx= op 99) (pairp st))
            (let* ((tag (car st)) (lit (tag-close-lit tag)))
              (run-fast b0 prog (fx+ i 1) vals (cdr st) nil (fx- d 1) (fx- res (len lit)) (shb-meta-close m tag)
@@ -1073,20 +1053,12 @@
             (shb-overflow b)))
         b)))
 
-  ;; Structural reason code (see embed-msg) for refusing frag, or 0 when allowed, at depth ed of the sealed element
-  ;; stack es after tot output bytes: root, live and ids describe the document so far, form / inter whether one is open
-  ;; around frag.
-  (defmacro embed-why (frag ed es tot root live form inter ids)
-    `(let* ((fg# ,frag) (ed# ,ed) (es# ,es))
-       (cond
-         ((or (fx>= ed# 128) (fx> (fx+ ed# (safehtml-max-depth fg#)) 128)) 3)
-         ((rcdata-top-p es#) 4)
-         (t (embed-clash fg# es# ,tot ,root ,live ,form ,inter ,ids)))))
-
-  ;; The refusal codes of embed-why that depend on what the document already contains.
-  (def- embed-clash ((frag SafeHtml) (es (list sym)) (tot i64) (root bool) (live bool) (form bool) (inter bool)
-                     (ids (list str))) -> i64
+  ;; Structural refusal code at the post-seal depth and stack, or 0 when frag can be embedded.
+  (def- embed-why ((frag SafeHtml) (ed i64) (es (list sym)) (tot i64) (root bool) (live bool) (form bool) (inter bool)
+                   (ids (list str))) -> i64
     (cond
+      ((or (fx>= ed 128) (fx> (fx+ ed (safehtml-max-depth frag)) 128)) 3)
+      ((rcdata-top-p es) 4)
       ((not (null (safehtml-page frag))) 5)
       ((safehtml-has-dup-script-id frag) 6)
       ((and live (safehtml-has-live-root frag)) 7)
@@ -1225,14 +1197,10 @@
   ;; embed has sealed the pending start tag (flag 16, cleared by its seal: seal t); DxAttr op 0 only checks operands.
   (data DxSeg
     (DxLit (s str) (res i64))
-    (DxText (h i64) (res i64))
-    (DxLitText (lead str) (h i64) (res i64))
-    (DxInt (res i64))
-    (DxLitInt (lead str) (res i64))
+    (DxText (lead (? str)) (h i64) (res i64))
+    (DxInt (lead (? str)) (res i64))
     (DxAttr (op i64) (tag sym) (nm (? sym)) (x i64) (y i64) (res i64))
-    (DxFastAttr (url bool) (h i64) (res i64))
     (DxLitFastAttr (lead str) (url bool) (h i64) (res i64))
-    (DxPfxVal (url bool) (pfx str) (res i64))
     (DxLitPfxVal (lead str) (url bool) (pfx str) (res i64))
     (DxRepeat (k i64) (skip i64) (maxd i64) (flags i64))
     (DxEnd)
@@ -1266,9 +1234,9 @@
       (if (or (fx< hi 0) (fx< lo 0)) -1
         (let ((n (fx+ (fx* 91 hi) lo))) (if (fx> (fx+ (fx+ j 2) n) (len prog)) -1 n)))))
 
-  ;; Segments segs (newest first) with the pending literal lit, reserving res, flushed in front.
-  (defmacro pc-flushed (has-lit lit res segs)
-    `(let ((sg# ,segs)) (if ,has-lit (cons (DxLit (strbuf-to-str ,lit) ,res) sg#) sg#)))
+  ;; Flush pending bytes without consuming the buffer that the next step will clear and reuse.
+  (def- pc-flushed ((has-lit bool) (lit &strbuf) (res i64) (segs (list DxSeg))) -> (list DxSeg)
+    (if has-lit (cons (DxLit (strbuf-to-str lit) res) segs) segs))
 
   ;; Plan a prefix+int attribute ("p" plain, "P" URL): nil when malformed, not allowed on tag, or after an embed.
   (def- pc-pfx-attr ((prog str) (i i64) (op i64) (tag sym) (flags i64)) -> (? PcAttr)
@@ -1293,55 +1261,6 @@
               (if (fx= op 97) (html-attr-allowed-p nm) (html-url-attr-p nm)))
          (PcVal (if (and (fx= op 97) (uid-attr-p tag nm)) (cat (attr-lead nm) "u-") (attr-lead nm)) (fx= op 117) y nil next))
         (t (PcSeg (DxAttr op tag nm x y res) next)))))
-
-  ;; pc-loop step: append planned attribute p (malformed when nil).
-  (defmacro pc-attr-step (p)
-    `(let ((p# ,p))
-       (if (null p#) (dx-bad-plan prog)
-         (match p#
-           ((PcSeg seg next)
-            (let ((sg (cons seg (pc-flushed hl lit res segs))))
-              (pc-loop prog (fx+ next 0) st pend d res maxd flags sg nil stk (strbuf-clear! lit))))
-           ((PcVal lead url h pfx next)
-            (let* (((lit1 !strbuf) (strbuf-push-str! lit lead)) (ls (strbuf-to-str lit1))
-                   (g (if (null pfx) (DxLitFastAttr ls url h res) (DxLitPfxVal ls url pfx res))))
-              (pc-loop prog (fx+ next 0) st pend d res maxd flags (cons g segs) t stk (strbuf-push-byte! (strbuf-clear! lit1) 34))))))))
-
-  ;; pc-loop step: inline attribute literal ("s" plain, "S" URL), checked and escaped into the pending literal (a DxIf
-  ;; after an embed on the pending tag) and skipped without a pending tag.
-  (defmacro pc-inline-attr-step ()
-    `(let ((nm# (attr-of-code (code-at prog (fx+ i 1)))) (n# (dx-lit-len prog (fx+ i 2))))
-       (if (or (null nm#) (fx< n# 0)) (dx-bad-plan prog)
-         (let* ((next# (fx+ (fx+ i 4) n#)) (cut# (and pend (fx> (fxand flags 16) 0)))
-                (sg# (if cut# (pc-flushed hl lit res segs) segs))
-                ((l0# !strbuf) (if cut# (strbuf-clear! lit) lit))
-                ((l1# !strbuf)
-                 (if pend (push-prog-attr! (if (fx= op 115) 97 117) (car st) nm# "" (sub prog (fx+ i 4) next#) l0#) l0#))
-                (sg1# (if cut# (cons (DxIf (strbuf-to-str l1#) res nil) sg#) sg#)))
-           (pc-loop prog next# st pend d res maxd flags sg1# (and (not cut#) (or hl pend)) stk
-             (if cut# (strbuf-clear! l1#) l1#))))))
-
-  ;; pc-loop step: open tag code tc exactly like html-sb-open from a sealed state, malformed where the fold drops it.
-  (defmacro pc-open-step ()
-    `(let* ((tc# (code-at-m prog (fx+ i 1))) (tag# (tag-of-code tc#)))
-       (if (or (null tag#) (rcdata-top-p st) (fx>= d 128)) (dx-bad-plan prog)
-         (let* ((ol# (tag-open-lit-code tc#)) (d1# (fx+ d 1)) (root# (or (eq tag# 'html) (eq tag# 'head) (eq tag# 'body)))
-                (f# (cond ((eq tag# 'form) 2) ((or (eq tag# 'a) (eq tag# 'button)) 4) (t 0)))
-                (res1# (fx+ res (if (html-void-tag-p tag#) 1 (fx+ 3 (len ol#)))))
-                ((lit1# !strbuf) (strbuf-push-str! lit ol#))
-                (sg# (if root# (cons (DxFlag 1) (cons (DxLit (strbuf-to-str lit1#) res1#) segs)) segs)))
-           (pc-loop prog (fx+ i 2) (cons tag# st) t d1# res1# (if (fx> d1# maxd) d1# maxd) (fxor flags f#)
-             sg# (not root#) stk (if root# (strbuf-clear! lit1#) lit1#))))))
-
-  ;; pc-loop step: leave a repeat body with an end segment and the block's DxRepeat, which pc-link moves to its "[".
-  (defmacro pc-end-step ()
-    `(if (or (null stk) pend) (dx-bad-plan prog)
-       (match (car stk)
-         ((PcFr _n k ost od ores omaxd oflags)
-          (if (not (equal st ost)) (dx-bad-plan prog)
-            (let ((sg (cons (DxRepeat k 0 maxd flags) (cons (if hl (DxLitEnd (strbuf-to-str lit) res) (DxEnd)) segs))))
-              (pc-loop prog (fx+ i 1) ost nil (fx+ od 0) (fx+ ores 0) (fx+ omaxd 0) (fx+ oflags 0) sg nil (cdr stk)
-                (strbuf-clear! lit))))))))
 
   ;; Finished segments segs (newest first) in program order before out, n segments long: the DxRepeat planned at a "]"
   ;; waits in open (its skip holding n) for the k = -1 marker of its "[" and takes its place, skipping past the block.
@@ -1372,12 +1291,36 @@
               ((null stk) 0)
               (t -1))))
       (cond
-        ((or (fx= op 115) (fx= op 83)) (pc-inline-attr-step))
+        ((or (fx= op 115) (fx= op 83)) (let ((nm (attr-of-code (code-at prog (fx+ i 1)))) (n (dx-lit-len prog (fx+ i 2))))
+            (if (or (null nm) (fx< n 0)) (dx-bad-plan prog)
+              (let* ((next (fx+ (fx+ i 4) n)) (cut (and pend (fx> (fxand flags 16) 0)))
+                     (sg (if cut (pc-flushed hl lit res segs) segs))
+                     ((l0 !strbuf) (if cut (strbuf-clear! lit) lit))
+                     ((l1 !strbuf)
+                      (if pend (push-prog-attr! (if (fx= op 115) 97 117) (car st) nm "" (sub prog (fx+ i 4) next) l0) l0))
+                     (sg1 (if cut (cons (DxIf (strbuf-to-str l1) res nil) sg) sg)))
+                (pc-loop prog next st pend d res maxd flags sg1 (and (not cut) (or hl pend)) stk
+                  (if cut (strbuf-clear! l1) l1))))))
         ((or (attr-op-p op) (fx= op 112) (fx= op 80))
-         (pc-attr-step (cond ((attr-op-p op) (pc-attr prog i op (if pend (car st) nil) flags res))
-                             (pend (pc-pfx-attr prog i op (car st) flags))
-                             (t nil))))
-        ((fx= op 93) (pc-end-step))
+         (let ((attr (cond ((attr-op-p op) (pc-attr prog i op (if pend (car st) nil) flags res))
+                           (pend (pc-pfx-attr prog i op (car st) flags))
+                           (t nil))))
+           (if (null attr) (dx-bad-plan prog)
+             (match attr
+               ((PcSeg seg next)
+                (let ((sg (cons seg (pc-flushed hl lit res segs))))
+                  (pc-loop prog (fx+ next 0) st pend d res maxd flags sg nil stk (strbuf-clear! lit))))
+               ((PcVal lead url h pfx next)
+                (let* (((lit1 !strbuf) (strbuf-push-str! lit lead)) (ls (strbuf-to-str lit1))
+                       (g (if (null pfx) (DxLitFastAttr ls url h res) (DxLitPfxVal ls url pfx res))))
+                  (pc-loop prog (fx+ next 0) st pend d res maxd flags (cons g segs) t stk (strbuf-push-byte! (strbuf-clear! lit1) 34))))))))
+        ((fx= op 93) (if (or (null stk) pend) (dx-bad-plan prog)
+            (match (car stk)
+              ((PcFr _n k ost od ores omaxd oflags)
+               (if (not (equal st ost)) (dx-bad-plan prog)
+                 (let ((sg (cons (DxRepeat k 0 maxd flags) (cons (if hl (DxLitEnd (strbuf-to-str lit) res) (DxEnd)) segs))))
+                   (pc-loop prog (fx+ i 1) ost nil (fx+ od 0) (fx+ ores 0) (fx+ omaxd 0) (fx+ oflags 0) sg nil (cdr stk)
+                     (strbuf-clear! lit))))))))
         ((or (fx= op 33) (fx= op 109))
          (let* ((k (if (fx= op 33) 0 (code-at prog (fx+ i 1)))) (void (and pend (html-void-tag-p (car st))))
                 (skip (and (fx= op 33) (or pend (pairp st)))))
@@ -1401,18 +1344,26 @@
          (let ((cl (tag-close-lit (car st))))
            (pc-loop prog (if (fx= op 0) i (fx+ i 1)) (cdr st) nil (fx- d 1) (fx- res (len cl)) maxd flags segs t stk
              (strbuf-push-str! lit cl))))
-        ((fx= op 111) (pc-open-step))
+        ((fx= op 111) (let* ((tc (code-at prog (fx+ i 1))) (tag (tag-of-code tc)))
+            (if (or (null tag) (rcdata-top-p st) (fx>= d 128)) (dx-bad-plan prog)
+              (let* ((ol (tag-open-lit-code tc)) (d1 (fx+ d 1)) (root (or (eq tag 'html) (eq tag 'head) (eq tag 'body)))
+                     (f (cond ((eq tag 'form) 2) ((or (eq tag 'a) (eq tag 'button)) 4) (t 0)))
+                     (res1 (fx+ res (if (html-void-tag-p tag) 1 (fx+ 3 (len ol)))))
+                     ((lit1 !strbuf) (strbuf-push-str! lit ol))
+                     (sg (if root (cons (DxFlag 1) (cons (DxLit (strbuf-to-str lit1) res1) segs)) segs)))
+                (pc-loop prog (fx+ i 2) (cons tag st) t d1 res1 (if (fx> d1 maxd) d1 maxd) (fxor flags f)
+                  sg (not root) stk (if root (strbuf-clear! lit1) lit1))))))
         ((or (fx= op 116) (fx= op 120) (fx= op 105))
-         (let ((h (if (fx= op 105) 0 (code-at-m prog (fx+ i 1)))) (n (if (fx= op 120) (dx-lit-len prog (fx+ i 1)) 0)))
+         (let ((h (if (fx= op 105) 0 (code-at prog (fx+ i 1)))) (n (if (fx= op 120) (dx-lit-len prog (fx+ i 1)) 0)))
            (cond
              ((or (fx< h 0) (fx< n 0) (and (fx>= d 128) (not (rcdata-top-p st)))) (dx-bad-plan prog))
              ((fx= op 120)
               (pc-loop prog (fx+ (fx+ i 3) n) st nil d res maxd flags segs t stk
                 (strbuf-push-html-text! lit (sub prog (fx+ i 3) (fx+ (fx+ i 3) n)))))
-             (t (let ((g (cond ((fx= op 116) (if hl (DxLitText (strbuf-to-str lit) h res) (DxText h res)))
-                               (hl (DxLitInt (strbuf-to-str lit) res)) (t (DxInt res)))))
-                  (pc-loop prog (if (fx= op 116) (fx+ i 2) (fx+ i 1)) st nil d res maxd flags (cons g segs) nil stk
-                    (strbuf-clear! lit)))))))
+             (t
+              (let* ((lead (if hl (strbuf-to-str lit) nil)) (g (if (fx= op 116) (DxText lead h res) (DxInt lead res))))
+                (pc-loop prog (if (fx= op 116) (fx+ i 2) (fx+ i 1)) st nil d res maxd flags (cons g segs) nil stk
+                  (strbuf-clear! lit)))))))
         ((fx= op 91)
          (let ((k (code-at prog (fx+ i 1))) (n (if (null stk) 1 (match (car stk) ((PcFr n0 _k _st _d _r _m _f) (fx+ n0 1))))))
            (if (or (fx< k 0) (fx> n 128)) (dx-bad-plan prog)
@@ -1472,30 +1423,6 @@
         (t (values 1 (if (fx> dm maxd) dm maxd) (fxor (fxor (fxand flags 15) (frag-flags doc)) (if pend 16 0))
              (esc/prepend-ids (safehtml-script-ids doc) ids) pr)))))
 
-  ;; Embed kid doc inline inside dx-exec so dx-exec stays strictly self-tail-recursive (O(1) Wasm32 stack).
-  (defmacro dx-embed-step (doc pend st d res)
-    `(bind ((et# i64) (md# i64) (fl# i64) (id# (list str)) (pr# bool))
-           (dx-embed-check ,doc ,pend ,st ,d ,res (fx+ tot (strbuf-len sb)) maxd flags ids)
-       (cond
-         ((fx< et# 0) (dx-empty))
-         ((fx= et# 0) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb st1))
-         (t (let* ((raw# (doc-raw-str ,doc))
-                   ((sb1# !strbuf) (if pr# (strbuf-push-byte! sb 62) sb)))
-              (if (fx< (len raw#) 1024)
-                (dx-exec plan (fx+ i 1) fr ctl md# fl# id# cs tot (strbuf-push-str! sb1# raw#) st1)
-                (let ((n# (strbuf-len sb1#)))
-                  (dx-exec plan (fx+ i 1) fr ctl md# fl# id# (cons raw# (cons (sb-str! sb1#) cs))
-                    (fx+ tot (fx+ n# (len raw#))) (strbuf-new 4096) st1))))))))
-
-  ;; Enter a repeat at i: merge its block metadata and run its body once per frame (skipping it without frames).
-  (defmacro dx-repeat-step (k skip bmaxd bflags)
-    `(match (dx-kid fr ,k)
-       ((DxRep frames)
-        (if (null frames) (dx-exec plan (fx+ i ,skip) fr ctl maxd flags ids cs tot sb st1)
-          (dx-exec plan (fx+ i 1) (car frames) (cons (make-dxctl (fx+ i 1) (cdr frames) fr) ctl)
-            (if (fx> ,bmaxd maxd) ,bmaxd maxd) (fxor flags ,bflags) ids cs tot sb st1)))
-       (_ (dx-empty))))
-
   ;; Leave a repeat body: the next frame reruns it, otherwise the enclosing frame resumes.
   (defmacro dx-end-step ()
     `(if (null ctl) (dx-empty)
@@ -1520,26 +1447,18 @@
        (let ((st1 (fx- steps 1)))
          (match (at plan i)
            ((DxLit s res) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-str! sb s)))
-           ((DxText h res)
+           ((DxText lead h res)
             (let ((v (dx-str fr h)))
-              (if (null v) (dx-empty) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-html-text! sb v)))))
-           ((DxLitText lead h res)
-            (let ((v (dx-str fr h)))
-              (if (null v) (dx-empty) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-html-text! (strbuf-push-str! sb lead) v)))))
-           ((DxInt _res) (dx-empty))
-           ((DxLitInt _lead _res) (dx-empty))
-           ((DxPfxVal _u _pf _r) (dx-empty))
+              (if (null v) (dx-empty)
+                (dx-next res (fx+ i 1) fr ctl maxd flags ids
+                  (strbuf-push-html-text! (if (null lead) sb (strbuf-push-str! sb lead)) v)))))
+           ((DxInt _lead _res) (dx-empty))
            ((DxLitPfxVal _l _u _pf _r) (dx-empty))
            ((DxAttr op tag nm x y res)
             (let ((xv (if (fx< x 0) "" (dx-str fr x))) (yv (dx-str fr y)))
               (cond ((or (null xv) (null yv)) (dx-empty))
                     ((or (fx= op 0) (fx> (fxand flags 16) 0)) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb st1))
                     (t (dx-next res (fx+ i 1) fr ctl maxd flags ids (push-prog-attr! op tag nm xv yv sb))))))
-           ((DxFastAttr url h res)
-            (let ((yv (dx-str fr h)))
-              (if (null yv) (dx-empty)
-                (dx-next res (fx+ i 1) fr ctl maxd flags ids
-                  (if url (esc/strbuf-push-safe-url! sb yv) (esc/strbuf-push-html-attr! sb yv))))))
            ((DxLitFastAttr lead url h res)
             (let ((yv (dx-str fr h)))
               (if (null yv) (dx-empty)
@@ -1549,7 +1468,12 @@
            ((DxIf s res seal)
             (if (fx= (fxand flags 16) 0) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-str! sb s))
               (dx-exec plan (fx+ i 1) fr ctl maxd (if seal (fxand flags -17) flags) ids cs tot sb st1)))
-           ((DxRepeat k skip bmaxd bflags) (dx-repeat-step k skip bmaxd bflags))
+           ((DxRepeat k skip bmaxd bflags) (match (dx-kid fr k)
+                                              ((DxRep frames)
+                                               (if (null frames) (dx-exec plan (fx+ i skip) fr ctl maxd flags ids cs tot sb st1)
+                                                 (dx-exec plan (fx+ i 1) (car frames) (cons (make-dxctl (fx+ i 1) (cdr frames) fr) ctl)
+                                                   (if (fx> bmaxd maxd) bmaxd maxd) (fxor flags bflags) ids cs tot sb st1)))
+                                              (_ (dx-empty))))
            ((DxEnd) (dx-end-step))
            ((DxLitEnd tl res)
             (let* (((sb !strbuf) (strbuf-push-str! sb tl)) (n1 (strbuf-len sb)))
@@ -1559,7 +1483,18 @@
            ((DxFlag f) (dx-exec plan (fx+ i 1) fr ctl maxd (fxor flags f) ids cs tot sb st1))
            ((DxEmbed k pend st d res)
             (match (dx-kid fr k)
-              ((DxDoc doc) (dx-embed-step doc pend st d res))
+              ((DxDoc doc) (bind ((et i64) (md i64) (fl i64) (id (list str)) (pr bool))
+                                  (dx-embed-check doc pend st d res (fx+ tot (strbuf-len sb)) maxd flags ids)
+                              (cond
+                                ((fx< et 0) (dx-empty))
+                                ((fx= et 0) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb st1))
+                                (t (let* ((raw (doc-raw-str doc))
+                                          ((sb1 !strbuf) (if pr (strbuf-push-byte! sb 62) sb)))
+                                     (if (fx< (len raw) 1024)
+                                       (dx-exec plan (fx+ i 1) fr ctl md fl id cs tot (strbuf-push-str! sb1 raw) st1)
+                                       (let ((n (strbuf-len sb1)))
+                                         (dx-exec plan (fx+ i 1) fr ctl md fl id (cons raw (cons (sb-str! sb1) cs))
+                                           (fx+ tot (fx+ n (len raw))) (strbuf-new 4096) st1))))))))
               (_ (dx-empty))))
            ((DxDoctype res)
             (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0))) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb st1)
@@ -1602,30 +1537,6 @@
           (dx-exec-flat plan (fx+ i 1) ss is ,sbx (dxflatctl-body c#) (dxflatctl-rem c#) ds (cdr ctl) maxd flags ids ,csx ,totx st1)))
        (t (dx-exec-flat plan (fx+ i 1) ss is ,sbx -1 0 ds nil maxd flags ids ,csx ,totx st1))))
 
-  ;; Embed a pre-sealed SafeHtml inline inside dx-exec-flat so dx-exec-flat stays strictly self-tail-recursive.
-  (defmacro dx-flat-embed-step (doc pend st d res)
-    `(bind ((et# i64) (md# i64) (fl# i64) (id# (list str)) (pr# bool))
-           (dx-embed-check ,doc ,pend ,st ,d ,res (fx+ tot (strbuf-len sb)) maxd flags ids)
-       (cond
-         ((fx< et# 0) (dx-empty))
-         ((fx= et# 0) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem (cdr ds) ctl maxd flags ids cs tot st1))
-         (t (let* (((sb1# !strbuf) (if pr# (strbuf-push-byte! sb 62) sb))
-                   (dc# (safehtml-chunks ,doc)) (dl# (safehtml-nbytes ,doc)))
-              (cond
-                ((not (null dc#))
-                 (let* ((n# (strbuf-len sb1#))
-                        (cs1# (if (fx> n# 0) (cons (sb-str! sb1#) cs) cs))
-                        (cs2# (esc/prepend-chunks-rev dc# cs1#)))
-                   (dx-exec-flat plan (fx+ i 1) ss is (strbuf-new 256) lbody lrem (cdr ds) ctl md# fl# id#
-                     cs2# (fx+ tot (fx+ n# dl#)) st1)))
-                ((fx< dl# 1024)
-                 (dx-exec-flat plan (fx+ i 1) ss is (strbuf-push-str! sb1# (safehtml-raw ,doc)) lbody lrem (cdr ds) ctl
-                   md# fl# id# cs tot st1))
-                (t (let ((n# (strbuf-len sb1#)))
-                     (dx-exec-flat plan (fx+ i 1) ss is (strbuf-new 256) lbody lrem (cdr ds) ctl md# fl# id#
-                       (cons (safehtml-raw ,doc) (if (fx> n# 0) (cons (sb-str! sb1#) cs) cs))
-                       (fx+ tot (fx+ n# dl#)) st1)))))))))
-
   ;; Stream a validated direct plan over flat sequential operand lists; places the 6 hottest arguments
   ;; (plan, i, ss, is, sb, lbody) in x86-64 register slots and defers multi-chunk concatenation until serialization.
   (def- dx-exec-flat ((plan (vec DxSeg)) (i i64) (ss (list str)) (is (list i64)) (sb !strbuf)
@@ -1646,41 +1557,20 @@
        (let ((st1 (fx- steps 1)))
          (match (at plan i)
            ((DxLit s res) (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb s) lbody lrem ds ctl maxd flags ids))
-           ((DxText _h res)
-            (if (null ss) (dx-empty)
-              (dx-flat-next res (fx+ i 1) (cdr ss) is (esc/strbuf-push-html-text! sb (car ss)) lbody lrem ds ctl maxd flags ids)))
-           ((DxLitText lead _h res)
-            (if (null ss) (dx-empty)
-              (dx-flat-next res (fx+ i 1) (cdr ss) is (esc/strbuf-push-html-text! (strbuf-push-str! sb lead) (car ss)) lbody lrem ds ctl maxd flags ids)))
-           ((DxInt res)
-            (if (null is) (dx-empty)
-              (dx-flat-next res (fx+ i 1) ss (cdr is) (dx-push-i64! sb (car is)) lbody lrem ds ctl maxd flags ids)))
-           ((DxLitInt lead res)
-            (if (null is) (dx-empty)
-              (dx-flat-next res (fx+ i 1) ss (cdr is) (dx-push-i64! (strbuf-push-str! sb lead) (car is)) lbody lrem ds ctl maxd flags ids)))
-           ((DxFastAttr url _h res)
+           ((DxText lead _h res)
             (if (null ss) (dx-empty)
               (dx-flat-next res (fx+ i 1) (cdr ss) is
-                (if url (esc/strbuf-push-safe-url! sb (car ss)) (esc/strbuf-push-html-attr! sb (car ss)))
-                lbody lrem ds ctl maxd flags ids)))
+                (esc/strbuf-push-html-text! (if (null lead) sb (strbuf-push-str! sb lead)) (car ss)) lbody lrem ds ctl maxd flags ids)))
+           ((DxInt lead res)
+            (if (null is) (dx-empty)
+              (dx-flat-next res (fx+ i 1) ss (cdr is)
+                (dx-push-i64! (if (null lead) sb (strbuf-push-str! sb lead)) (car is)) lbody lrem ds ctl maxd flags ids)))
            ((DxLitFastAttr lead url _h res)
             (if (null ss) (dx-empty)
               (dx-flat-next res (fx+ i 1) (cdr ss) is
                 (let (((sb1 !strbuf) (strbuf-push-str! sb lead)))
                   (if url (esc/strbuf-push-safe-url! sb1 (car ss)) (esc/strbuf-push-html-attr! sb1 (car ss))))
                 lbody lrem ds ctl maxd flags ids)))
-           ((DxPfxVal url pfx res)
-             (cond
-               ((null is) (dx-empty))
-               ((fx= (car is) 1)
-                (if (null (cdr is)) (dx-empty)
-                  (let (((sb1 !strbuf) (if url (esc/strbuf-push-html-attr! sb pfx) sb)))
-                    (dx-flat-next res (fx+ i 1) ss (cdr (cdr is)) (dx-push-i64! sb1 (car (cdr is))) lbody lrem ds ctl maxd flags ids))))
-               ((null ss) (dx-empty))
-               (t
-                (dx-flat-next res (fx+ i 1) (cdr ss) (cdr is)
-                  (if url (esc/strbuf-push-safe-url! sb (cat pfx (car ss))) (esc/strbuf-push-html-attr! sb (car ss)))
-                  lbody lrem ds ctl maxd flags ids))))
            ((DxLitPfxVal lead url pfx res)
              (if (null is) (dx-empty)
                (let (((sb0 !strbuf) (strbuf-push-str! sb lead)))
@@ -1695,19 +1585,13 @@
                       (if url (esc/strbuf-push-safe-url! sb0 (cat pfx (car ss))) (esc/strbuf-push-html-attr! sb0 (car ss)))
                       lbody lrem ds ctl maxd flags ids))))))
            ((DxAttr op tag nm x _y res)
-             (cond
-               ((fx>= x 0)
-                (if (or (null ss) (null (cdr ss))) (dx-empty)
-                  (let ((xv (car ss)) (yv (car (cdr ss))) (ss2 (cdr (cdr ss))))
-                    (if (or (fx= op 0) (fx> (fxand flags 16) 0))
-                      (dx-exec-flat plan (fx+ i 1) ss2 is sb lbody lrem ds ctl maxd flags ids cs tot st1)
-                      (dx-flat-next res (fx+ i 1) ss2 is (push-prog-attr! op tag nm xv yv sb) lbody lrem ds ctl maxd flags ids)))))
-               ((null ss) (dx-empty))
-               (t
-                (let ((yv (car ss)) (ss2 (cdr ss)))
+            (let* ((takes-two (fx>= x 0)) (vs (if (and takes-two (pairp ss)) (cdr ss) ss)))
+              (if (null vs) (dx-empty)
+                (let ((ss2 (cdr vs)))
                   (if (or (fx= op 0) (fx> (fxand flags 16) 0))
                     (dx-exec-flat plan (fx+ i 1) ss2 is sb lbody lrem ds ctl maxd flags ids cs tot st1)
-                    (dx-flat-next res (fx+ i 1) ss2 is (push-prog-attr! op tag nm "" yv sb) lbody lrem ds ctl maxd flags ids))))))
+                    (dx-flat-next res (fx+ i 1) ss2 is (push-prog-attr! op tag nm (if takes-two (car ss) "") (car vs) sb)
+                      lbody lrem ds ctl maxd flags ids))))))
            ((DxIf s res seal)
             (if (fx= (fxand flags 16) 0)
               (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb s) lbody lrem ds ctl maxd flags ids)
@@ -1731,7 +1615,22 @@
            ((DxFlag f) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd (fxor flags f) ids cs tot st1))
            ((DxEmbed _k pend st d res)
             (if (null ds) (dx-empty)
-              (dx-flat-embed-step (car ds) pend st d res)))
+              (let ((doc (car ds)))
+                (bind ((et i64) (md i64) (fl i64) (id (list str)) (pr bool))
+                       (dx-embed-check doc pend st d res (fx+ tot (strbuf-len sb)) maxd flags ids)
+                   (cond
+                     ((fx< et 0) (dx-empty))
+                     ((fx= et 0) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem (cdr ds) ctl maxd flags ids cs tot st1))
+                     (t (let* (((sb1 !strbuf) (if pr (strbuf-push-byte! sb 62) sb))
+                               (dc (safehtml-chunks doc)) (dl (safehtml-nbytes doc)))
+                          (if (and (null dc) (fx< dl 1024))
+                            (dx-exec-flat plan (fx+ i 1) ss is (strbuf-push-str! sb1 (safehtml-raw doc)) lbody lrem (cdr ds) ctl
+                              md fl id cs tot st1)
+                            (let* ((n (strbuf-len sb1))
+                                   (cs1 (if (fx> n 0) (cons (sb-str! sb1) cs) cs))
+                                   (cs2 (if (null dc) (cons (safehtml-raw doc) cs1) (esc/prepend-chunks-rev dc cs1))))
+                              (dx-exec-flat plan (fx+ i 1) ss is (strbuf-new 256) lbody lrem (cdr ds) ctl md fl id
+                                cs2 (fx+ tot (fx+ n dl)) st1))))))))))
            ((DxDoctype res)
             (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0)))
               (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd flags ids cs tot st1)

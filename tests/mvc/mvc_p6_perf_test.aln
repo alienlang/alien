@@ -653,7 +653,7 @@
       (chk "p6b-find-56-after-barrier" (match f56 ((res/Ok r) (fx= (p6fastpost-id r) 56)) (_ nil)))
       (chk "p6b-repo-stopped-clean" (and stopped (mdl/mvc-repo-stopped-p repo))))))
 
-;; View exercising polymorphic DxPfxVal with BOTH i64 and non-i64 (str) operands + unsafe URL rejection!
+;; View covering prefixed attributes with i64 and str operands, including an unsafe URL.
 (v/defview p6b-poly-pfx-view ((n i64) (s str))
   (:article :id (cat "id-" (str n)) :data-tag "ok"
     (:a :href (cat "/items/" (str n)) "int")
@@ -661,7 +661,7 @@
     (:a :href (cat "javascript:alert(" (str n)) "xss")))
 
 ;; Verify all Round 1 adversarial review seals (JWT syntax/dup keys, PreVerified Origin binding,
-;; DxPfxVal non-i64 & URL XSS safety, form nesting/depth parity, SI lease rejection in bulk put, trailing packed bytes).
+;; prefixed attribute rendering and URL rejection, form nesting/depth parity, SI lease rejection in bulk put, trailing packed bytes).
 
 ;; Raw HS256 JWT signer for adversarial wire-payload tests (bypasses jwt-sign-hs256 claim validation).
 (def- raw-sign-hs256 ((key str) (payload str)) -> str
@@ -678,7 +678,7 @@
          (t-garb (raw-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"sub\":\"a\",\"exp\":1700003600}GARB"))
          (t-comma (raw-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"sub\":\"a\",\"exp\":1700003600,}"))
          (t-lead0 (raw-sign-hs256 key "{\"iss\":\"iss1\",\"aud\":\"aud1\",\"sub\":\"a\",\"exp\":01700003600}"))
-         ;; Polymorphic DxPfxVal with i64, str, and blocked javascript: URL!
+         ;; Prefixed attributes with i64 and str operands, plus a blocked URL.
          (phtml (html/safehtml-bytes (p6b-poly-pfx-view 7 "bob<1>")))
          ;; Nested <form> via html-sb-embed must be refused because fast form-open sets form-depth & contains-form!
          (inner-f (html/html-sb-finish (form/form-close (form/form-open (html/html-builder-new) "/b" "POST" "t2"))))
