@@ -4,10 +4,10 @@
   (import image :as img)
   (import jpeg_thumb.regressions_mods.final_budgets_scan_helpers :as h)
   (import jpeg_thumb.regressions_mods.final_budgets_scan_cases :as c)
-  (export check-work-err-one test-m1c-final-budget-regressions)
+  (export check-added-work-err test-m1c-final-budget-regressions)
 
-  ;; Asserts one scale fails with exact work-budget error at tight-w and matches clean bit-exact under gen-w.
-  (def check-work-err-one ((raw str) (clean str) (sc i64) (lim img/ImageLimits) (tight-w i64) (gen-w i64) (tag str)) -> i64 (!io) (h/check-work-err-one raw clean sc lim tight-w gen-w tag))
+  ;; Asserts clean still decodes at tight-w while raw fails there with the exact work-budget error and matches clean under gen-w.
+  (def check-added-work-err ((raw str) (clean str) (sc i64) (lim img/ImageLimits) (tight-w i64) (gen-w i64) (tag str)) -> i64 (!io) (h/check-added-work-err raw clean sc lim tight-w gen-w tag))
 
   ;; Regressions for progressive DRI 0xFF-fill budget bypass (Bug 1), baseline FF/DRI junk bypass (Bug 2), and post-EOI tail.
   (def test-m1c-final-budget-regressions () -> i64 (!io) (c/test-m1c-final-budget-regressions))
