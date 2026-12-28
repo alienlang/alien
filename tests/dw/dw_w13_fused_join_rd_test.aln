@@ -1,0 +1,774 @@
+;;; Wave 13 fused-join combined validity+value read regression suite (--strict-types --caps none).
+;;; Covers the product1 / eval-rp1 / eval-rp-mp / upd-aggs1-cont / mp-agg-loop reads in
+;;; dw.aql_exec_fused_join: nullable build and probe columns on I64/I32/Bool/F64/F32 plus
+;;; StrDict/StrView/Bytes/FixedF32/ListI64 fallback kinds, NULL operands never reading
+;;; truncated data arrays, f64 specials (NaN, Inf, -0.0 raw), all fused loop entries
+;;; (base, 1-way, multi-way), col-col/BETWEEN/CASE/SUM paths, and Direct1/Direct2 group reads.
+
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.aql_exec_fused_join :as fj)
+(import dw.aql_exec_semi :as sj)
+(import dw.aql_exec_vec :as sv)
+(import result :as res)
+
+;; Fail loudly with label if condition is false.
+(def check ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "DW_W13_FJRD_FAIL: " msg))))
+
+;; Build a DwSchema from a pvec of column defs, failing on invalid schema.
+(def mk-schema ((cols (pvec s/DwColDef))) -> s/DwSchema
+  (match (s/dw-make-schema "t" cols (pvec-empty))
+    ((res/Ok sc) sc)
+    ((res/Err e) (error (cat "mk-schema: " (s/dw-err-msg e))))))
+
+;; Build a single-stripe DwTable from schema and chunk list.
+(def mk-table ((sc s/DwSchema) (chs (pvec c/DwChunk))) -> c/DwTable
+  (let* ((st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs 0))
+         (sts (pvec-push (pvec-empty) st)))
+    (c/dw-table-from-stripes sc sts)))
+
+;; Approximate f64 equality within tolerance.
+(def f64-near ((a f64) (b f64) (eps f64)) -> bool
+  (let ((d (f64- a b)))
+    (and (f64= a a) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) eps)))))
+
+;; Assert a DwVal is DwValF64 near expected value.
+(def check-dw-f64 ((v s/DwVal) (want f64) (eps f64) (msg str)) -> bool
+  (match v
+    ((s/DwValF64 x) (check (f64-near x want eps) msg))
+    (_ (check nil (cat msg " (not f64)")))))
+
+;; 1-word validity bitmap from a bitmask.
+(def mk-bm1 ((mask i64)) -> i64-vec (i64-vec-make 1 mask))
+
+;; Compile one M1M sum agg over f64 columns (ac, bc).
+(def m1m-agg ((sc s/DwSchema) (ac i64) (bc i64)) -> (pvec fj/DwFusedAgg)
+  (let ((a (fj/dw-fj-compile-aggs sc
+             (pvec-push (pvec-empty)
+               (p/make-dwaggspec (p/AggSum) -1
+                 (p/ExprBin (p/BinMul) (p/ExprCol ac)
+                   (p/ExprBin (p/BinSub) (p/ExprLit (s/DwValF64 1.0)) (p/ExprCol bc))) "rev")))))
+    (if (null a) (error "m1m-agg nil") a)))
+
+;; Nullable 1-way base table: group col nullable, M1M with nullable operands.
+;; Rows: (g=5 ep=100 d=0.1), (g=NULL ep=50 d=0.2), (g=5 ep=NULL d=0.5), (g=7 ep=20 d=NULL).
+;; ep valid rows 0,1,3 (mask 1011=11); d valid rows 0,1,2 (mask 0111=7);
+;; both operands NULL are exercised on distinct rows (row2 NULL ep, row3 NULL d).
+;; Group 5 (min 5, span 3): valid row0 rev=90 -> fv[0]=90, cv[0]=1.
+;; NULL group -> slot span (3): row1 has valid operands, rev=50*0.8=40 -> fv[3]=40, cv[3]=1.
+;; Row2 NULL ep -> skipped. Row3 NULL d -> skipped (rev would be NaN otherwise).
+(def test-nullable-1way () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                  (s/make-dwcoldef "g" (s/DwI64) t))
+                         (s/make-dwcoldef "ep" (s/DwF64) t))
+                       (s/make-dwcoldef "d" (s/DwF64) t))))
+         (g (i64-vec-from-list (list 5 0 5 7)))
+         (epf (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 100.0) 1 50.0) 3 20.0))
+         (df (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 0.1) 1 0.2) 2 0.5))
+         (ch (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                         (c/ChunkI64 g (mk-bm1 13)))
+                                       (c/ChunkF64 epf (mk-bm1 11)))
+                                     (c/ChunkF64 df (mk-bm1 7)))))
+         (work (pvec-push (pvec-empty) (cons ch nil))))
+    (match (fj/dw-fj-base-slice sc work (m1m-agg sc 1 2) 0 5 3 0 1)
+      ((res/Ok st)
+       (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 90.0 1e-9) "g5 rev=90")
+            (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 1) "g5 count=1")
+            (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 1) 0.0 1e-9) "slot1 zero")
+            (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 1) 0) "slot1 count=0")
+            (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 2) 0.0 1e-9) "slot2 zero (NULL d skipped)")
+            (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 2) 0) "slot2 count=0")
+            (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 3) 40.0 1e-9) "null-group rev=40")
+            (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 3) 1) "null-group count=1")
+            (check (f64= (f64-vec-ref (fj/dwfjstate-fv st) 0) 90.0) "g5 exact")
+            (check (fx= (u8-vec-ref (fj/dwfjstate-used st) 0) 1) "g5 used")
+            (check (fx= (u8-vec-ref (fj/dwfjstate-used st) 1) 0) "slot1 unused")
+            (check (fx= (u8-vec-ref (fj/dwfjstate-used st) 2) 1) "slot2 used (NULL sum row)")
+            (check (fx= (u8-vec-ref (fj/dwfjstate-used st) 3) 1) "null-group used")))
+      ((res/Err _) (check nil "nullable-1way err")))))
+
+;; Truncated NULL chunks never read past the data array: 4-row chunk, data length 1,
+;; every row NULL. Count must be 0 and no trap.
+(def test-truncated-null () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                  (s/make-dwcoldef "g" (s/DwI64) nil))
+                         (s/make-dwcoldef "ep" (s/DwF64) t))
+                       (s/make-dwcoldef "d" (s/DwF64) t))))
+         (ep (f64-vec-make 1 100.0))
+         (ch (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                         (c/ChunkI64 (i64-vec-make 4 5) (mk-bm1 0)))
+                                       (c/ChunkF64 ep (mk-bm1 0)))
+                                     (c/ChunkF64 ep (mk-bm1 0)))))
+         (work (pvec-push (pvec-empty) (cons ch nil))))
+    (match (fj/dw-fj-base-slice sc work (m1m-agg sc 1 2) 0 5 3 0 1)
+      ((res/Ok st)
+       (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 0) "truncated count=0")
+            (check (f64= (f64-vec-ref (fj/dwfjstate-fv st) 0) 0.0) "truncated sum=0")))
+      ((res/Err _) (check nil "truncated err")))))
+
+;; NaN / Inf through the fused M1M loop and the global finalizer, plus raw -0.0.
+;; Rows: (ep=NaN d=0.5) -> rev NaN; (ep=Inf d=Inf) -> Inf*(1-Inf) = NaN; (ep=0.0 d=0.0) -> 0.0.
+;; Finalizer canon preserves NaN (result must be NaN). Signed zero is not observable through
+;; SUM (initial +0.0 absorbs -0.0) nor through canon (maps both zeroes to +0.0), so no
+;; -0.0 assertion is made here; NaN/Inf are the specials exercised.
+(def test-float-specials () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                  (s/make-dwcoldef "g" (s/DwI64) nil))
+                         (s/make-dwcoldef "ep" (s/DwF64) nil))
+                       (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (g (i64-vec-make 3 0))
+         (ep (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 nan) 1 inf))
+         (d (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 0.5) 1 inf))
+         (ch (c/make-dwchunk 3 (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                         (c/ChunkI64 g nil))
+                                       (c/ChunkF64 ep nil))
+                                     (c/ChunkF64 d nil))))
+         (work (pvec-push (pvec-empty) (cons ch nil)))
+         (aggs (m1m-agg sc 1 2)))
+    (match (fj/dw-fj-base-slice sc work aggs -1 0 0 0 1)
+      ((res/Ok st)
+       (let ((rows (fj/dw-fj-finalize-global aggs st)))
+         (and (check (fx= (length rows) 1) "special 1 row")
+              (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 3) "special count=3")
+              ;; NaN sum canonicalizes to NaN (payload may vary, value must be NaN).
+              (match (pvec-ref (car rows) 0)
+                ((s/DwValF64 x) (check (not (f64= x x)) "special result is NaN"))
+                (_ (check nil "special result not f64"))))))
+      ((res/Err _) (check nil "special err")))))
+
+;; BOOL and I32 chunk kinds read through the fused integer reads (dw-col-i64-at parity).
+;; MulCast over a BOOL cast operand: a f64 = [2,3], b bool = [1,1] -> rev = 2+3 = 5.
+;; M1M over an I32 "f64" operand (f64 view of an int chunk is 0.0): a = [10,20], bc=0.0 -> 30.
+(def test-bool-i32-kinds () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                  (s/make-dwcoldef "a" (s/DwF64) nil))
+                         (s/make-dwcoldef "b" (s/DwI64) nil))
+                       (s/make-dwcoldef "q" (s/DwF64) nil))
+                       (s/make-dwcoldef "a2" (s/DwF64) nil))))
+         (av (f64-vec-from-list (list 2.0 3.0)))
+         (b (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 1) 1 1))
+         (qv (i32-vec-from-list (list 7 8)))
+         (a2 (f64-vec-from-list (list 10.0 20.0)))
+         (ch (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                     (c/ChunkF64 av nil))
+                                   (c/ChunkBool b nil))
+                                 (c/ChunkI32 qv nil))
+                               (c/ChunkF64 a2 nil))))
+         (work (pvec-push (pvec-empty) (cons ch nil)))
+         (mulcast (p/ExprBin (p/BinMul) (p/ExprCol 0) (p/ExprCastF64 (p/ExprCol 1))))
+         (m1m-e (p/ExprBin (p/BinMul) (p/ExprCol 3)
+                 (p/ExprBin (p/BinSub) (p/ExprLit (s/DwValF64 1.0)) (p/ExprCol 2))))
+         (aggs (fj/dw-fj-compile-aggs sc
+                    (pvec-push (pvec-push (pvec-empty)
+                                  (p/make-dwaggspec (p/AggSum) -1 mulcast "mc"))
+                               (p/make-dwaggspec (p/AggSum) -1 m1m-e "m1")))))
+    (check (not (null aggs)) "bool/i32 aggs compiled")
+    (if (null aggs) nil
+      (match (fj/dw-fj-base-slice sc work aggs -1 0 0 0 1)
+        ((res/Ok st)
+         (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 5.0 1e-9) "mulcast rev=5")
+              (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 2) "mulcast count=2")
+              (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 1) 30.0 1e-9) "i32-as-f64 rev=30")
+              (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 1) 2) "i32-as-f64 count=2")))
+        ((res/Err _) (check nil "bool/i32 err"))))))
+
+;; F32 chunk kind through the fused float read (dw-col-f64-at converts f32 -> f64).
+;; M1M over (a=[10,20] f64) x (1 - bc) with bc F32 [0.0, 0.5] -> rev = 10 + 10 = 20.
+(def test-f32-kind () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "a" (s/DwF64) nil))
+                         (s/make-dwcoldef "bc" (s/DwF64) nil))))
+         (av (f64-vec-from-list (list 10.0 20.0)))
+         (bcv (f32-vec-set (f32-vec-set (f32-vec-make 2 0.0) 0 0.0) 1 0.5))
+         (ch (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-empty)
+                                     (c/ChunkF64 av nil))
+                                   (c/ChunkF32 bcv nil))))
+         (work (pvec-push (pvec-empty) (cons ch nil))))
+    (match (fj/dw-fj-base-slice sc work (m1m-agg sc 0 1) -1 0 0 0 1)
+      ((res/Ok st)
+       (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 20.0 1e-6) "f32 rev=20")
+            (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 2) "f32 count=2")))
+      ((res/Err _) (check nil "f32 err")))))
+
+;; Multi-way join with nullable build columns: post-filter on a nullable build column
+;; exercises 3VL Unknown (row dropped) next to True/False; this is a Global agg).
+;; Left: k=[1,2,3], ep=[10,20,30], d=[0.0,0.0,0.0] (rev = ep each).
+;; Build: rk=[1,2,3], a=[5,NULL,50] (NULL on rk=2 -> post a>=5 is Unknown -> row dropped).
+;; Count + M1M: rows 1 (rev 10) and 3 (rev 30), a>=5 keeps both (NULL row still dropped) -> fv=40 cv=2 global.
+(def test-mp-nullable-builds () -> bool
+  (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                              (s/make-dwcoldef "ep" (s/DwF64) nil))
+                            (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (k (i64-vec-from-list (list 1 2 3)))
+         (ep (f64-vec-from-list (list 10.0 20.0 30.0)))
+         (d (f64-vec-make 3 0.0))
+         (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 3
+                             (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k nil))
+                                                  (c/ChunkF64 ep nil))
+                                        (c/ChunkF64 d nil))))))
+         (rsc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "rk" (s/DwI64) nil))
+                              (s/make-dwcoldef "a" (s/DwI32) t))))
+         (rk (i64-vec-from-list (list 1 2 3)))
+         (a (i32-vec-from-list (list 5 99 50)))
+         (rt (mk-table rsc (pvec-push (pvec-empty) (c/make-dwchunk 3
+                             (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 rk nil))
+                                        (c/ChunkI32 a (mk-bm1 5)))))))
+         (mb (sj/dw-mp-build rt 0 0)))
+    (and (check (not (null mb)) "mp build non-nil")
+         (if (null mb) nil
+           (let* ((jsc (sj/dw-mp-join-schema lsc (list mb)))
+                  (aggs (fj/dw-fj-compile-aggs jsc
+                             (pvec-push (pvec-push (pvec-empty)
+                                           (p/make-dwaggspec (p/AggCountStar) -1 nil "n"))
+                                        (p/make-dwaggspec (p/AggSum) -1
+                                          (p/ExprBin (p/BinMul) (p/ExprCol 1)
+                                            (p/ExprBin (p/BinSub) (p/ExprLit (s/DwValF64 1.0)) (p/ExprCol 2))) "rev"))))
+                  (post (fj/dw-fj-compile-pred jsc
+                             (p/PredCmp (p/CmpGe) (p/ExprCol 4) (p/ExprLit (s/DwValI64 5)))))
+                  (po (sj/dw-mp-sort-probe-order (list mb)))
+                  (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil))))
+             (and (check (not (null aggs)) "mp aggs compiled")
+                  (check (not (null post)) "mp post compiled")
+                  (if (or (null aggs) (null post)) nil
+                    (match (fj/dw-fj-mp-slice lsc work (car po) (cdr po) (pvec-push (pvec-empty) mb)
+                                               post aggs -1 0 -1 0 1 1 0 1)
+                      ((res/Ok st)
+                       (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 1) 2) "mp m1m count=2")
+                            (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 1) 40.0 1e-9) "mp rev=40")))
+                      ((res/Err _) (check nil "mp err"))))))))))
+
+;; Direct2 group reads on provably non-NULL columns (the par caller guarantees zone maps
+;; have no NULLs here): two group columns must land in (g0-min0)*span1 + (g1-min1) slots.
+;; Left keys 1,2 join build rows; groups (g0,g1) = (1,10),(2,20) -> slots 0 and 30 (span1 20).
+(def test-mp-direct2 () -> bool
+  (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                              (s/make-dwcoldef "g0" (s/DwI64) nil))
+                            (s/make-dwcoldef "g1" (s/DwI64) nil))
+                         (s/make-dwcoldef "ep" (s/DwF64) nil))))
+         (k (i64-vec-from-list (list 1 2)))
+         (g0 (i64-vec-from-list (list 1 2)))
+         (g1 (i64-vec-from-list (list 10 20)))
+         (ep (f64-vec-from-list (list 7.0 8.0)))
+         (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 2
+                             (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k nil))
+                                                  (c/ChunkI64 g0 nil))
+                                        (c/ChunkI64 g1 nil))
+                                      (c/ChunkF64 ep nil))))))
+         (rsc (mk-schema (pvec-push (pvec-empty) (s/make-dwcoldef "rk" (s/DwI64) nil))))
+         (rk (i64-vec-from-list (list 1 2)))
+         (rt (mk-table rsc (pvec-push (pvec-empty) (c/make-dwchunk 2
+                             (pvec-push (pvec-empty) (c/ChunkI64 rk nil))))))
+         (mb (sj/dw-mp-build rt 0 0)))
+    (and (check (not (null mb)) "d2 build non-nil")
+    (if (null mb) nil
+      (let* ((jsc (sj/dw-mp-join-schema lsc (list mb)))
+             (aggs (fj/dw-fj-compile-aggs jsc
+                        (pvec-push (pvec-empty)
+                          (p/make-dwaggspec (p/AggCountStar) -1 nil "n"))))
+             (po (sj/dw-mp-sort-probe-order (list mb)))
+             (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil))))
+        (and (check (not (null aggs)) "d2 aggs compiled")
+             (if (null aggs) nil
+          (match (fj/dw-fj-mp-slice lsc work (car po) (cdr po) (pvec-push (pvec-empty) mb)
+                                    nil aggs 1 1 2 10 20 441 0 1)
+            ((res/Ok st)
+             (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 1) "d2 slot0 count=1")
+                  (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 30) 1) "d2 slot30 count=1")
+                  (check (fx= (u8-vec-ref (fj/dwfjstate-used st) 0) 1) "d2 slot0 used")
+                  (check (fx= (u8-vec-ref (fj/dwfjstate-used st) 30) 1) "d2 slot30 used")))
+            ((res/Err _) (check nil "d2 err"))))))))))
+
+;; Two distinct build tables with permuted rows: left keys [2,1,4,3] vs build1 [1,2,3,4]
+;; and build2 [4,3,2,1]; M1M over left ep (col1) and build2 a2 (col6) distinguishes
+;; always-first-table (would read build1 101..104) and left-row-instead-of-build-row.
+;; Correct revs: 1*(1-1002)=-1001, 2*(1-1001)=-2000, 3*(1-1004)=-3009, 4*(1-1003)=-4008 => -10018.
+(def test-mp-two-builds () -> bool
+  (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                              (s/make-dwcoldef "ep" (s/DwF64) nil))
+                            (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (k (i64-vec-from-list (list 2 1 4 3)))
+         (ep (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+         (d (f64-vec-make 4 0.0))
+         (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 4
+                             (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k nil))
+                                                  (c/ChunkF64 ep nil))
+                                        (c/ChunkF64 d nil))))))
+         (r1sc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "rk1" (s/DwI64) nil))
+                              (s/make-dwcoldef "a1" (s/DwF64) nil))))
+         (rk1 (i64-vec-from-list (list 1 2 3 4)))
+         (a1 (f64-vec-from-list (list 101.0 102.0 103.0 104.0)))
+         (rt1 (mk-table r1sc (pvec-push (pvec-empty) (c/make-dwchunk 4
+                             (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 rk1 nil))
+                                        (c/ChunkF64 a1 nil))))))
+         (r2sc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "rk2" (s/DwI64) nil))
+                              (s/make-dwcoldef "a2" (s/DwF64) nil))))
+         (rk2 (i64-vec-from-list (list 4 3 2 1)))
+         (a2 (f64-vec-from-list (list 1004.0 1003.0 1002.0 1001.0)))
+         (rt2 (mk-table r2sc (pvec-push (pvec-empty) (c/make-dwchunk 4
+                             (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 rk2 nil))
+                                        (c/ChunkF64 a2 nil))))))
+         (mb1 (sj/dw-mp-build rt1 0 0)) (mb2 (sj/dw-mp-build rt2 0 0)))
+    (and (check (not (null mb1)) "two-build mb1 non-nil")
+         (check (not (null mb2)) "two-build mb2 non-nil")
+         (if (or (null mb1) (null mb2)) nil
+           (let* ((jsc (sj/dw-mp-join-schema lsc (list mb1 mb2)))
+                  (aggs (fj/dw-fj-compile-aggs jsc
+                             (pvec-push (pvec-empty)
+                               (p/make-dwaggspec (p/AggSum) -1
+                                 (p/ExprBin (p/BinMul) (p/ExprCol 1)
+                                   (p/ExprBin (p/BinSub) (p/ExprLit (s/DwValF64 1.0)) (p/ExprCol 6))) "rev"))))
+                  (po (sj/dw-mp-sort-probe-order (list mb1 mb2)))
+                  (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil))))
+             (and (check (not (null aggs)) "two-build aggs compiled")
+                  (if (null aggs) nil
+                    (match (fj/dw-fj-mp-slice lsc work (car po) (cdr po)
+                                               (pvec-push (pvec-push (pvec-empty) mb1) mb2)
+                                               nil aggs -1 0 -1 0 1 1 0 1)
+                      ((res/Ok st)
+                       (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 4) "two-build count=4")
+                            (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) -10018.0 1e-9) "two-build rev=-10018")))
+                      ((res/Err _) (check nil "two-build err"))))))))))
+
+;; SUM of a float column (FaSumF64Col) over a base table with NULLs skipped and counted.
+;; vals [10.0, NULL, 20.0, 30.0] -> sum 60, count 3.
+(def test-base-col-sum () -> bool
+  (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI64) nil))
+                         (s/make-dwcoldef "v" (s/DwF64) t))))
+         (g (i64-vec-make 4 0))
+         (v (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 10.0) 2 20.0) 3 30.0))
+         (ch (c/make-dwchunk 4 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 g nil))
+                                     (c/ChunkF64 v (mk-bm1 13)))))
+         (work (pvec-push (pvec-empty) (cons ch nil)))
+         (aggs (fj/dw-fj-compile-aggs sc
+                    (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggSum) 1 nil "s")))))
+    (and (check (not (null aggs)) "colsum compiled")
+         (if (null aggs) nil
+           (match (fj/dw-fj-base-slice sc work aggs -1 0 0 0 1)
+             ((res/Ok st)
+              (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 60.0 1e-9) "colsum=60")
+                   (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 3) "colsum count=3")))
+             ((res/Err _) (check nil "colsum err")))))))
+
+;; Multi-table SUM of a float build column (FaSumF64Col): valid zeros sum to 0.0 (counted),
+;; all-NULL sums to NULL. Dropping the count update would turn the zero sum into NULL.
+(def test-mp-sumf64col-zero-vs-null () -> bool
+  (and (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                              (s/make-dwcoldef "ep" (s/DwF64) nil))
+                            (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (k (i64-vec-from-list (list 1 2)))
+         (ep (f64-vec-from-list (list 10.0 20.0)))
+         (d (f64-vec-make 2 0.0))
+         (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 2
+                             (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k nil))
+                                                  (c/ChunkF64 ep nil))
+                                        (c/ChunkF64 d nil))))))
+         (rsc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "rk" (s/DwI64) nil))
+                              (s/make-dwcoldef "v" (s/DwF64) nil))))
+         (rk (i64-vec-from-list (list 1 2)))
+         (v (f64-vec-from-list (list 0.0 0.0)))
+         (rt (mk-table rsc (pvec-push (pvec-empty) (c/make-dwchunk 2
+                             (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 rk nil))
+                                        (c/ChunkF64 v nil))))))
+         (mb (sj/dw-mp-build rt 0 0)))
+    (and (check (not (null mb)) "sumzero mb non-nil")
+         (if (null mb) nil
+           (let* ((jsc (sj/dw-mp-join-schema lsc (list mb)))
+                  (aggs (fj/dw-fj-compile-aggs jsc
+                             (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggSum) 4 nil "s"))))
+                  (po (sj/dw-mp-sort-probe-order (list mb)))
+                  (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil))))
+             (and (check (not (null aggs)) "sumzero aggs compiled")
+                  (if (null aggs) nil
+                    (match (fj/dw-fj-mp-slice lsc work (car po) (cdr po) (pvec-push (pvec-empty) mb)
+                                               nil aggs -1 0 -1 0 1 1 0 1)
+                      ((res/Ok st)
+                       (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 2) "sumzero count=2")
+                            (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 0.0 1e-9) "sumzero fv=0")
+                            (match (pvec-ref (car (fj/dw-fj-finalize-global aggs st)) 0)
+                              ((s/DwValF64 x) (check (f64= x 0.0) "sumzero final 0.0"))
+                              (_ (check nil "sumzero final not 0.0")))))
+                      ((res/Err _) (check nil "sumzero err"))))))))))
+  (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                         (s/make-dwcoldef "ep" (s/DwF64) nil))
+                       (s/make-dwcoldef "d" (s/DwF64) nil))))
+    (k (i64-vec-from-list (list 1 2)))
+    (ep (f64-vec-from-list (list 10.0 20.0)))
+    (d (f64-vec-make 2 0.0))
+    (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 2
+                        (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k nil))
+                                             (c/ChunkF64 ep nil))
+                                   (c/ChunkF64 d nil))))))
+    (rsc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "rk" (s/DwI64) nil))
+                         (s/make-dwcoldef "v" (s/DwF64) t))))
+    (rk (i64-vec-from-list (list 1 2)))
+    (v (f64-vec-from-list (list 7.0 8.0)))
+    (rt (mk-table rsc (pvec-push (pvec-empty) (c/make-dwchunk 2
+                        (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 rk nil))
+                                   (c/ChunkF64 v (mk-bm1 0)))))))
+    (mb (sj/dw-mp-build rt 0 0)))
+(and (check (not (null mb)) "sumnull mb non-nil")
+    (if (null mb) nil
+      (let* ((jsc (sj/dw-mp-join-schema lsc (list mb)))
+             (aggs (fj/dw-fj-compile-aggs jsc
+                        (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggSum) 4 nil "s"))))
+             (po (sj/dw-mp-sort-probe-order (list mb)))
+             (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil))))
+        (and (check (not (null aggs)) "sumnull aggs compiled")
+             (if (null aggs) nil
+               (match (fj/dw-fj-mp-slice lsc work (car po) (cdr po) (pvec-push (pvec-empty) mb)
+                                          nil aggs -1 0 -1 0 1 1 0 1)
+                 ((res/Ok st)
+                  (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 0) "sumnull count=0")
+                       (check (s/dw-val-null-p (pvec-ref (car (fj/dw-fj-finalize-global aggs st)) 0)) "sumnull final NULL")))
+                 ((res/Err _) (check nil "sumnull err"))))))))))
+
+;; Single build-table (1-way) join via dw-fj1-global-slice with NULL and unmatched join keys.
+;; Left keys [1, NULL, 2, 99], ep [10,20,30,40] -> joined revs 10+30=40, count 2.
+;; The NULL join-key row stores 1 (a build key): dropping the NULL check would wrongly match it.
+(def test-1way-join-null-keys () -> bool
+  (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) t))
+                              (s/make-dwcoldef "ep" (s/DwF64) nil))
+                            (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (k (i64-vec-from-list (list 1 1 2 99)))
+         (ep (f64-vec-from-list (list 10.0 20.0 30.0 40.0)))
+         (d (f64-vec-make 4 0.0))
+         (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 4
+                             (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k (mk-bm1 13)))
+                                                  (c/ChunkF64 ep nil))
+                                        (c/ChunkF64 d nil))))))
+         (rsc (mk-schema (pvec-push (pvec-empty) (s/make-dwcoldef "rk" (s/DwI64) nil))))
+         (rk (i64-vec-from-list (list 1 2)))
+         (rt (mk-table rsc (pvec-push (pvec-empty) (c/make-dwchunk 2
+                             (pvec-push (pvec-empty) (c/ChunkI64 rk nil))))))
+         (mb (sj/dw-mp-build rt 0 0)))
+    (and (check (not (null mb)) "1way mb non-nil")
+         (if (null mb) nil
+           (let* ((jsc (sv/dw-vec-make-join-schema lsc rsc (p/JoinInner)))
+                  (aggs (m1m-agg jsc 1 2))
+                  (uix (sj/dwmpbuild-ix mb)) (rcols (sj/dwmpbuild-rcols mb))
+                  (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil))))
+             (match (fj/dw-fj1-global-slice lsc work 0 nil uix rcols nil nil aggs 0 1)
+               ((res/Ok st)
+                (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 2) "1way count=2")
+                     (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 40.0 1e-9) "1way rev=40")))
+               ((res/Err _) (check nil "1way err"))))))))
+
+;; Multi-way post-filter col-col: k < a true for all 3 rows -> rev 60 count 3.
+(def test-mp-colcol () -> bool
+  (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                              (s/make-dwcoldef "ep" (s/DwF64) nil))
+                            (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (k (i64-vec-from-list (list 1 2 3)))
+         (ep (f64-vec-from-list (list 10.0 20.0 30.0)))
+         (d (f64-vec-make 3 0.0))
+         (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 3
+                             (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k nil))
+                                                  (c/ChunkF64 ep nil))
+                                        (c/ChunkF64 d nil))))))
+         (rsc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "rk" (s/DwI64) nil))
+                              (s/make-dwcoldef "a" (s/DwI64) nil))))
+         (rk (i64-vec-from-list (list 1 2 3)))
+         (a (i64-vec-from-list (list 5 15 25)))
+         (rt (mk-table rsc (pvec-push (pvec-empty) (c/make-dwchunk 3
+                             (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 rk nil))
+                                        (c/ChunkI64 a nil))))))
+         (mb (sj/dw-mp-build rt 0 0)))
+    (and (check (not (null mb)) "colcol mb non-nil")
+         (if (null mb) nil
+           (let* ((jsc (sj/dw-mp-join-schema lsc (list mb)))
+                  (aggs (m1m-agg jsc 1 2))
+                  (po (sj/dw-mp-sort-probe-order (list mb)))
+                  (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil)))
+                  (post (fj/dw-fj-compile-pred jsc
+                               (p/PredCmp (p/CmpLt) (p/ExprCol 0) (p/ExprCol 4)))))
+             (match (fj/dw-fj-mp-slice lsc work (car po) (cdr po) (pvec-push (pvec-empty) mb)
+                                       post aggs -1 0 -1 0 1 1 0 1)
+               ((res/Ok st)
+                (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 3) "colcol count=3")
+                     (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 60.0 1e-9) "colcol rev=60")))
+               ((res/Err _) (check nil "colcol err"))))))))
+
+;; Flipped col-col a < k is false for all rows -> count 0 (catches operand swap).
+(def test-mp-colcol-flip () -> bool
+  (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                              (s/make-dwcoldef "ep" (s/DwF64) nil))
+                            (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (k (i64-vec-from-list (list 1 2 3)))
+         (ep (f64-vec-from-list (list 10.0 20.0 30.0)))
+         (d (f64-vec-make 3 0.0))
+         (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 3
+                             (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k nil))
+                                                  (c/ChunkF64 ep nil))
+                                        (c/ChunkF64 d nil))))))
+         (rsc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "rk" (s/DwI64) nil))
+                              (s/make-dwcoldef "a" (s/DwI64) nil))))
+         (rk (i64-vec-from-list (list 1 2 3)))
+         (a (i64-vec-from-list (list 5 15 25)))
+         (rt (mk-table rsc (pvec-push (pvec-empty) (c/make-dwchunk 3
+                             (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 rk nil))
+                                        (c/ChunkI64 a nil))))))
+         (mb (sj/dw-mp-build rt 0 0)))
+    (and (check (not (null mb)) "colcolflip mb non-nil")
+         (if (null mb) nil
+           (let* ((jsc (sj/dw-mp-join-schema lsc (list mb)))
+                  (aggs (m1m-agg jsc 1 2))
+                  (po (sj/dw-mp-sort-probe-order (list mb)))
+                  (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil)))
+                  (post (fj/dw-fj-compile-pred jsc
+                               (p/PredCmp (p/CmpLt) (p/ExprCol 4) (p/ExprCol 0)))))
+             (match (fj/dw-fj-mp-slice lsc work (car po) (cdr po) (pvec-push (pvec-empty) mb)
+                                       post aggs -1 0 -1 0 1 1 0 1)
+               ((res/Ok st)
+                (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 0) "colcol-flip count=0"))
+               ((res/Err _) (check nil "colcol-flip err"))))))))
+
+;; BETWEEN a in [10,20] keeps a=10,15,20 -> rev 60 count 3 (endpoints match; strict < > would keep only 15).
+(def test-mp-between () -> bool
+  (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                              (s/make-dwcoldef "ep" (s/DwF64) nil))
+                            (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (k (i64-vec-from-list (list 1 2 3)))
+         (ep (f64-vec-from-list (list 10.0 20.0 30.0)))
+         (d (f64-vec-make 3 0.0))
+         (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 3
+                             (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k nil))
+                                                  (c/ChunkF64 ep nil))
+                                        (c/ChunkF64 d nil))))))
+         (rsc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "rk" (s/DwI64) nil))
+                              (s/make-dwcoldef "a" (s/DwI64) nil))))
+         (rk (i64-vec-from-list (list 1 2 3)))
+         (a (i64-vec-from-list (list 10 15 20)))
+         (rt (mk-table rsc (pvec-push (pvec-empty) (c/make-dwchunk 3
+                             (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 rk nil))
+                                        (c/ChunkI64 a nil))))))
+         (mb (sj/dw-mp-build rt 0 0)))
+    (and (check (not (null mb)) "between mb non-nil")
+         (if (null mb) nil
+           (let* ((jsc (sj/dw-mp-join-schema lsc (list mb)))
+                  (aggs (m1m-agg jsc 1 2))
+                  (po (sj/dw-mp-sort-probe-order (list mb)))
+                  (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil)))
+                  (post (fj/dw-fj-compile-pred jsc
+                               (p/PredBetween (p/ExprCol 4) (p/ExprLit (s/DwValI64 10)) (p/ExprLit (s/DwValI64 20))))))
+             (match (fj/dw-fj-mp-slice lsc work (car po) (cdr po) (pvec-push (pvec-empty) mb)
+                                       post aggs -1 0 -1 0 1 1 0 1)
+               ((res/Ok st)
+                (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 3) "between count=3")
+                     (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 60.0 1e-9) "between rev=60")))
+               ((res/Err _) (check nil "between err"))))))))
+
+;; CASE ep*(1-d) over two builds: cond a2 >= 1002 keeps keys 2,3,4 (revs 1,4,3);
+;; false row counts but does not sum (fv=8, cv=4).
+(def test-mp-case-two-builds () -> bool
+  (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                              (s/make-dwcoldef "ep" (s/DwF64) nil))
+                            (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (k (i64-vec-from-list (list 2 1 4 3)))
+         (ep (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+         (d (f64-vec-make 4 0.0))
+         (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 4
+                             (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k nil))
+                                                  (c/ChunkF64 ep nil))
+                                        (c/ChunkF64 d nil))))))
+         (r1sc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "rk1" (s/DwI64) nil))
+                              (s/make-dwcoldef "a1" (s/DwF64) nil))))
+         (rk1 (i64-vec-from-list (list 1 2 3 4)))
+         (a1 (f64-vec-from-list (list 101.0 102.0 103.0 104.0)))
+         (rt1 (mk-table r1sc (pvec-push (pvec-empty) (c/make-dwchunk 4
+                             (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 rk1 nil))
+                                        (c/ChunkF64 a1 nil))))))
+         (r2sc (mk-schema (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "rk2" (s/DwI64) nil))
+                              (s/make-dwcoldef "a2" (s/DwI64) nil))))
+         (rk2 (i64-vec-from-list (list 4 3 2 1)))
+         (a2 (i64-vec-from-list (list 1004 1003 1002 1001)))
+         (rt2 (mk-table r2sc (pvec-push (pvec-empty) (c/make-dwchunk 4
+                             (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 rk2 nil))
+                                        (c/ChunkI64 a2 nil))))))
+         (mb1 (sj/dw-mp-build rt1 0 0)) (mb2 (sj/dw-mp-build rt2 0 0)))
+    (and (check (not (null mb1)) "case mb1 non-nil")
+         (check (not (null mb2)) "case mb2 non-nil")
+         (if (or (null mb1) (null mb2)) nil
+           (let* ((jsc (sj/dw-mp-join-schema lsc (list mb1 mb2)))
+                  (m1m-e (p/ExprBin (p/BinMul) (p/ExprCol 1)
+                           (p/ExprBin (p/BinSub) (p/ExprLit (s/DwValF64 1.0)) (p/ExprCol 2))))
+                  (case-e (p/ExprCase (p/PredCmp (p/CmpGe) (p/ExprCol 6) (p/ExprLit (s/DwValI64 1002)))
+                              m1m-e (p/ExprLit (s/DwValF64 0.0))))
+                  (aggs (fj/dw-fj-compile-aggs jsc
+                             (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggSum) -1 case-e "c"))))
+                  (po (sj/dw-mp-sort-probe-order (list mb1 mb2)))
+                  (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil))))
+             (and (check (not (null aggs)) "case aggs compiled")
+                  (if (null aggs) nil
+                    (match (fj/dw-fj-mp-slice lsc work (car po) (cdr po)
+                                               (pvec-push (pvec-push (pvec-empty) mb1) mb2)
+                                               nil aggs -1 0 -1 0 1 1 0 1)
+                      ((res/Ok st)
+                       (and (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 4) "case count=4")
+                            (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 8.0 1e-9) "case rev=8")))
+                      ((res/Err _) (check nil "case err"))))))))))
+
+;; NULL group keys on multi-way Direct1: NULL lands in slot nslots-1 with its rev.
+;; Left groups [1, NULL, 2] ep [10,20,30] -> slots 0:10, 2:20(NULL span2), 1:30? gmin1 span2 => NULL slot2.
+;; The NULL group-key row stores 1 (slot 0): dropping the NULL check would collide with group 1.
+(def test-mp-direct1-null-group () -> bool
+  (let* ((lsc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                              (s/make-dwcoldef "g" (s/DwI64) t))
+                            (s/make-dwcoldef "ep" (s/DwF64) nil))
+                         (s/make-dwcoldef "d" (s/DwF64) nil))))
+         (k (i64-vec-from-list (list 1 2 3)))
+         (g (i64-vec-from-list (list 1 1 2)))
+         (ep (f64-vec-from-list (list 10.0 20.0 30.0)))
+         (d (f64-vec-make 3 0.0))
+         (lt (mk-table lsc (pvec-push (pvec-empty) (c/make-dwchunk 3
+                             (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 k nil))
+                                                  (c/ChunkI64 g (mk-bm1 5)))
+                                        (c/ChunkF64 ep nil))
+                                   (c/ChunkF64 d nil))))))
+         (rsc (mk-schema (pvec-push (pvec-empty) (s/make-dwcoldef "rk" (s/DwI64) nil))))
+         (rk (i64-vec-from-list (list 1 2 3)))
+         (rt (mk-table rsc (pvec-push (pvec-empty) (c/make-dwchunk 3
+                             (pvec-push (pvec-empty) (c/ChunkI64 rk nil))))))
+         (mb (sj/dw-mp-build rt 0 0)))
+    (and (check (not (null mb)) "d1null mb non-nil")
+         (if (null mb) nil
+           (let* ((jsc (sj/dw-mp-join-schema lsc (list mb)))
+                  (aggs (m1m-agg jsc 2 3))
+                  (po (sj/dw-mp-sort-probe-order (list mb)))
+                  (work (pvec-push (pvec-empty) (cons (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes lt) 0)) 0) nil))))
+             (and (check (not (null aggs)) "d1null aggs compiled")
+                  (if (null aggs) nil
+                    (match (fj/dw-fj-mp-slice lsc work (car po) (cdr po) (pvec-push (pvec-empty) mb)
+                                               nil aggs 1 1 -1 0 1 3 0 1)
+                      ((res/Ok st)
+                       (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 10.0 1e-9) "d1null slot0=10")
+                            (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 1) 30.0 1e-9) "d1null slot1=30")
+                            (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 2) 20.0 1e-9) "d1null nullslot=20")
+                            (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 2) 1) "d1null null count=1")))
+                      ((res/Err _) (check nil "d1null err"))))))))))
+
+;; Rare chunk kinds as float operands via dw-col-f64-at fallback (value 0.0 when valid).
+;; Each kind at 2 rows valid -> M1M sum = 10*(1-0)+20*(1-0)=30 count 2; all-NULL -> 0/0.
+(def test-chunk-kinds-fallback () -> bool
+  (and (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI64) nil))
+                                (s/make-dwcoldef "a" (s/DwF64) nil))
+                              (s/make-dwcoldef "b" (s/DwF64) nil))))
+           (av (f64-vec-from-list (list 10.0 20.0)))
+           (dict (pvec-push (pvec-push (pvec-empty) "x") "y"))
+           (ch (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 2 0) nil))
+                                       (c/ChunkF64 av nil))
+                                     (c/ChunkStrDict (i32-vec-from-list (list 0 1)) dict nil))))
+           (work (pvec-push (pvec-empty) (cons ch nil))))
+         (match (fj/dw-fj-base-slice sc work (m1m-agg sc 1 2) -1 0 0 0 1)
+           ((res/Ok st)
+            (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 30.0 1e-9) "strdict rev=30")
+                 (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 2) "strdict count=2")))
+           ((res/Err _) (check nil "strdict err"))))
+       (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI64) nil))
+                                (s/make-dwcoldef "a" (s/DwF64) nil))
+                              (s/make-dwcoldef "b" (s/DwF64) nil))))
+           (av (f64-vec-from-list (list 10.0 20.0)))
+           (ch (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 2 0) nil))
+                                       (c/ChunkF64 av nil))
+                                     (c/ChunkStrView (i64-vec-make 3 0) "ab" (i64-vec-make 2 0) nil))))
+           (work (pvec-push (pvec-empty) (cons ch nil))))
+         (match (fj/dw-fj-base-slice sc work (m1m-agg sc 1 2) -1 0 0 0 1)
+           ((res/Ok st)
+            (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 30.0 1e-9) "strview rev=30")
+                 (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 2) "strview count=2")))
+           ((res/Err _) (check nil "strview err"))))
+       (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI64) nil))
+                                (s/make-dwcoldef "a" (s/DwF64) nil))
+                              (s/make-dwcoldef "b" (s/DwF64) nil))))
+           (av (f64-vec-from-list (list 10.0 20.0)))
+           (ch (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 2 0) nil))
+                                       (c/ChunkF64 av nil))
+                                     (c/ChunkBytes (i64-vec-make 3 0) "ab" nil))))
+           (work (pvec-push (pvec-empty) (cons ch nil))))
+         (match (fj/dw-fj-base-slice sc work (m1m-agg sc 1 2) -1 0 0 0 1)
+           ((res/Ok st)
+            (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 30.0 1e-9) "bytes rev=30")
+                 (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 2) "bytes count=2")))
+           ((res/Err _) (check nil "bytes err"))))
+       (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI64) nil))
+                                (s/make-dwcoldef "a" (s/DwF64) nil))
+                              (s/make-dwcoldef "b" (s/DwF64) nil))))
+           (av (f64-vec-from-list (list 10.0 20.0)))
+           (ch (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 2 0) nil))
+                                       (c/ChunkF64 av nil))
+                                     (c/ChunkFixedF32 1 (f32-vec-make 2 0.0) nil))))
+           (work (pvec-push (pvec-empty) (cons ch nil))))
+         (match (fj/dw-fj-base-slice sc work (m1m-agg sc 1 2) -1 0 0 0 1)
+           ((res/Ok st)
+            (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 30.0 1e-9) "fixedf32 rev=30")
+                 (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 2) "fixedf32 count=2")))
+           ((res/Err _) (check nil "fixedf32 err"))))
+       (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI64) nil))
+                                (s/make-dwcoldef "a" (s/DwF64) nil))
+                              (s/make-dwcoldef "b" (s/DwF64) nil))))
+           (av (f64-vec-from-list (list 10.0 20.0)))
+           (ch (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 2 0) nil))
+                                       (c/ChunkF64 av nil))
+                                     (c/ChunkListI64 (i64-vec-make 3 0) (i64-vec-make 2 0) nil))))
+           (work (pvec-push (pvec-empty) (cons ch nil))))
+         (match (fj/dw-fj-base-slice sc work (m1m-agg sc 1 2) -1 0 0 0 1)
+           ((res/Ok st)
+            (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 30.0 1e-9) "listi64 rev=30")
+                 (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 2) "listi64 count=2")))
+           ((res/Err _) (check nil "listi64 err"))))
+       ;; NULL rare-kind rows are skipped (validity false -> no count).
+       (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI64) nil))
+                                (s/make-dwcoldef "a" (s/DwF64) nil))
+                              (s/make-dwcoldef "b" (s/DwF64) nil))))
+           (av (f64-vec-from-list (list 10.0 20.0)))
+           (dict (pvec-push (pvec-push (pvec-empty) "x") "y"))
+           (ch (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 2 0) nil))
+                                       (c/ChunkF64 av nil))
+                                     (c/ChunkStrDict (i32-vec-from-list (list 0 1)) dict (mk-bm1 0)))))
+           (work (pvec-push (pvec-empty) (cons ch nil))))
+         (match (fj/dw-fj-base-slice sc work (m1m-agg sc 1 2) -1 0 0 0 1)
+           ((res/Ok st)
+            (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 0.0 1e-9) "strdict-null rev=0")
+                 (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 0) "strdict-null count=0")))
+           ((res/Err _) (check nil "strdict-null err"))))
+       ;; String-view NULL bits gate the fallback: offsets/bytes decode to non-empty strings,
+       ;; but the NULL bitmap is all 0, so both rows must be skipped (ignoring it would count 2).
+       (let* ((sc (mk-schema (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "g" (s/DwI64) nil))
+                                (s/make-dwcoldef "a" (s/DwF64) nil))
+                              (s/make-dwcoldef "b" (s/DwF64) nil))))
+           (av (f64-vec-from-list (list 10.0 20.0)))
+           (ch (c/make-dwchunk 2 (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 2 0) nil))
+                                       (c/ChunkF64 av nil))
+                                     (c/ChunkStrView (i64-vec-from-list (list 0 1 2)) "ab" (i64-vec-make 2 0) (mk-bm1 0)))))
+           (work (pvec-push (pvec-empty) (cons ch nil))))
+         (match (fj/dw-fj-base-slice sc work (m1m-agg sc 1 2) -1 0 0 0 1)
+           ((res/Ok st)
+            (and (check (f64-near (f64-vec-ref (fj/dwfjstate-fv st) 0) 0.0 1e-9) "strview-null rev=0")
+                 (check (fx= (i64-vec-ref (fj/dwfjstate-cv st) 0) 0) "strview-null count=0")))
+           ((res/Err _) (check nil "strview-null err"))))))
+
+(def run-all () -> bool
+  (and (test-nullable-1way)
+       (test-truncated-null)
+       (test-float-specials)
+       (test-bool-i32-kinds)
+       (test-f32-kind)
+       (test-mp-nullable-builds)
+       (test-mp-direct2)
+       (test-mp-two-builds)
+       (test-base-col-sum)
+       (test-mp-sumf64col-zero-vs-null)
+       (test-1way-join-null-keys)
+       (test-mp-colcol)
+       (test-mp-colcol-flip)
+       (test-mp-between)
+       (test-mp-case-two-builds)
+       (test-mp-direct1-null-group)
+       (test-chunk-kinds-fallback)))
+
+;; Entry point returning pass marker.
+(def main () -> str
+  (if (run-all)
+    "DW_W13_FJRD_OK ALL_TESTS_PASSED"
+    "DW_W13_FJRD_FAILED"))
