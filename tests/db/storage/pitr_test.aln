@@ -874,6 +874,256 @@
          (r (pitr/pitr-replay-wal-tail snap wal (pitr/PitrTargetLatest))))
     (chk "pitr-apwr-fake-header-bomb-fails-closed" (err-has-p r "crc32c"))))
 
+;; Encode txns as one APWS segment, raising on error.
+(def- seg-of ((uuid str) (txns (list pitr/PitrTxnRecord))) -> (pair pitr/PitrSegEntry str)
+  (match (pitr/pitr-encode-wal-seg uuid 1 1 txns) ((res/Ok pr) pr) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Copy r with other LSN bounds, tx-id and frames.
+(def- respan ((r pitr/PitrTxnRecord) (start i64) (end i64) (tx-id i64) (frames str)) -> pitr/PitrTxnRecord
+  (pitr/make-pitrtxnrecord start end tx-id (pitr/pitrtxnrecord-commit-ts r) frames))
+
+;; Error text of r, or "" when r is Ok.
+(def- err-text ((r (res/Result st/DbSnap dbt/DbErr))) -> str
+  (match r ((res/Ok _) "") ((res/Err e) (dbt/db-err-msg e))))
+
+;; Offset of the APWR record at index k at or after off.
+(def- rec-off ((s str) (off i64) (k i64)) -> i64
+  (if (fx= k 0) off (rec-off s (fx+ off (fx+ 48 (bytes-u32-at s (fx+ off 36)))) (fx- k 1))))
+
+;; Copy of s with bit 0 of the byte at pos flipped.
+(def- flip-at ((s str) (pos i64)) -> str
+  (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) 1)) (sub s (fx+ pos 1) (len s))))
+
+;; Replay joins the frames of many records. Every record must still be a whole transaction that ends at its own LSN and
+;; tx-id, even when the joined frames alone would replay, and the records before a damaged one must still be checked.
+(def- test-pitr-replay-runs ((_work str)) -> bool !io
+  (let* ((uuid "0011223344556677")
+         (s0 (res/result-unwrap-or
+               (st/db-create-table (st/db-empty-snap uuid) (accounts-schema))
+               (st/db-empty-snap uuid)))
+         (two (lambda ((s st/DbSnap) (ts i64) (id i64)) -> (pair st/DbSnap pitr/PitrTxnRecord)
+                (step-pitr-txn s ts (list (st/TxnPut 1 id (mk-acct id "a" id))
+                                          (st/TxnPut 1 (fx+ id 1) (mk-acct (fx+ id 1) "b" id))))))
+         (p1 (funcall two s0 100 10)) (p2 (funcall two (car p1) 200 20)) (p3 (funcall two (car p2) 300 30))
+         (r1 (cdr p1)) (r2 (cdr p2)) (r3 (cdr p3))
+         (a1 (pitr/pitrtxnrecord-start-lsn r1)) (b1 (pitr/pitrtxnrecord-end-lsn r1)) (t1 (pitr/pitrtxnrecord-tx-id r1))
+         (a2 (pitr/pitrtxnrecord-start-lsn r2)) (b2 (pitr/pitrtxnrecord-end-lsn r2)) (t2 (pitr/pitrtxnrecord-tx-id r2))
+         (f1 (pitr/pitrtxnrecord-wal-frames r1)) (f2 (pitr/pitrtxnrecord-wal-frames r2))
+         (cut (fx- (len f1) 48))
+         (fails (lambda ((txns (list pitr/PitrTxnRecord)) (needle str)) -> bool
+                  (err-has-p (pitr/pitr-replay-wal-tail s0 (cdr (seg-of uuid txns)) (pitr/PitrTargetLatest)) needle)))
+         (ok-all (chk "replay-run-whole-transactions-ok"
+                   (match (pitr/pitr-replay-wal-tail s0 (cdr (seg-of uuid (list r1 r2 r3)))
+                                                     (pitr/PitrTargetLatest))
+                     ((res/Ok s) (and (fx= (st/dbsnap-lsn s) (st/dbsnap-lsn (car p3))) (fx= (row-bal s 31) 30)))
+                     ((res/Err _) nil))))
+         ;; The COMMIT frame sits in a record of its own, with LSN bounds that match the frames of both records.
+         (ok-split (chk "replay-run-split-transaction-fails"
+                     (funcall fails (list (respan r1 a1 (fx- b1 1) t1 (sub f1 0 cut))
+                                          (respan r1 b1 b1 t1 (sub f1 cut (len f1))) r2)
+                                    "truncated or uncommitted")))
+         ;; The first record ends in the middle of the second transaction.
+         (ok-moved (chk "replay-run-moved-boundary-fails"
+                     (funcall fails (list (respan r1 a1 b1 t1 (cat f1 (sub f2 0 36)))
+                                          (respan r2 a2 b2 t2 (sub f2 36 (len f2))))
+                                    "truncated or uncommitted")))
+         ;; Bounds that disagree with the frames of a record which is not the last one.
+         (ok-lsn (chk "replay-run-inner-end-lsn-mismatch-fails"
+                   (funcall fails (list (respan r1 a1 (fx+ b1 1) t1 f1) (respan r2 (fx+ a2 1) b2 t2 f2) r3)
+                                  "end-lsn mismatch")))
+         (ok-tx (chk "replay-run-inner-tx-id-mismatch-fails"
+                  (funcall fails (list (respan r1 a1 b1 (fx+ t1 7) f1) r2 r3) "tx-id mismatch")))
+         ;; The wrong tx-id of record 1 comes before the damage in record 3 and before a target that stops at record 3.
+         (bad (cdr (seg-of uuid (list (respan r1 a1 b1 (fx+ t1 7) f1) r2 r3))))
+         (off3 (rec-off bad 40 2))
+         (log-fails (lambda ((log str) (target pitr/PitrTarget)) -> bool
+                      (err-has-p (pitr/pitr-replay-wal-tail s0 log target) "tx-id mismatch")))
+         (ok-first (chk "replay-run-first-error-wins"
+                     (and (funcall log-fails (flip-at bad (fx+ off3 60)) (pitr/PitrTargetLatest))
+                          (funcall log-fails (sub bad 0 (fx+ off3 50)) (pitr/PitrTargetLatest))
+                          (funcall log-fails bad (pitr/PitrTargetLsn b2)))))
+         ;; A damaged frame inside an intact record 2 gives the error, with its offset, that record 2 gives on its own.
+         (bad2 (respan r2 a2 b2 t2 (flip-at f2 40)))
+         (alone (err-text (pitr/pitr-replay-wal-tail (car p1) (cdr (seg-of uuid (list bad2))) (pitr/PitrTargetLatest))))
+         (joined (cdr (seg-of uuid (list r1 bad2 r3))))
+         (ok-inner (chk "replay-run-inner-frame-error-is-exact"
+                     (and (fx>= (string-find alone "crc32c mismatch" 0) 0)
+                          (equal alone (err-text (pitr/pitr-replay-wal-tail s0 joined (pitr/PitrTargetLatest))))
+                          (equal alone (err-text (pitr/pitr-replay-wal-tail s0 (flip-at joined (fx- (len joined) 1))
+                                                                            (pitr/PitrTargetLatest))))))))
+    (and ok-all ok-split ok-moved ok-lsn ok-tx ok-first ok-inner)))
+
+;; Build n one-row transactions with name pad, newest first in acc.
+(def- big-txns ((snap st/DbSnap) (pad str) (i i64) (n i64) (acc (list pitr/PitrTxnRecord))) -> (list pitr/PitrTxnRecord)
+  (if (fx> i n)
+    (reverse acc)
+    (let ((p (step-pitr-txn snap (fx+ 1000 i) (list (st/TxnPut 1 i (mk-acct i pad (fx* 2 i)))))))
+      (big-txns (car p) pad (fx+ i 1) n (cons (cdr p) acc)))))
+
+;; A 2.4 MB segment needs several replay runs: check targets, damage and a torn tail in the first and in a later run.
+(def- test-pitr-long-replay ((_work str)) -> bool !io
+  (let* ((uuid "8899aabbccddeeff") (n 600)
+         (s0 (res/result-unwrap-or
+               (st/db-create-table (st/db-empty-snap uuid) (accounts-schema))
+               (st/db-empty-snap uuid)))
+         (base-lsn (st/dbsnap-lsn s0))
+         (s (cdr (seg-of uuid (big-txns s0 (bytes-from-tvec (u8-vec-make 4000 97) 0 4000) 1 n nil))))
+         (replay (lambda ((log str) (target pitr/PitrTarget)) -> (res/Result st/DbSnap dbt/DbErr)
+                   (pitr/pitr-replay-wal-tail s0 log target)))
+         (reaches (lambda ((r (res/Result st/DbSnap dbt/DbErr)) (k i64)) -> bool
+                    (match r
+                      ((res/Err _) nil)
+                      ((res/Ok sn) (and (fx= (st/dbsnap-lsn sn) (fx+ base-lsn k)) (fx= (st/db-snap-count sn 1) k)
+                                        (fx= (row-bal sn k) (fx* 2 k)))))))
+         (ok-tip (chk "long-replay-latest" (funcall reaches (funcall replay s (pitr/PitrTargetLatest)) n)))
+         (ok-lsn (chk "long-replay-lsn-targets"
+                   (and (funcall reaches (funcall replay s (pitr/PitrTargetLsn (fx+ base-lsn 7))) 7)
+                        (funcall reaches (funcall replay s (pitr/PitrTargetLsn (fx+ base-lsn 500))) 500))))
+         (ok-ts (chk "long-replay-ts-target" (funcall reaches (funcall replay s (pitr/PitrTargetTs 1400)) 400)))
+         (o500 (rec-off s 40 499))
+         (ok-torn (chk "long-replay-torn-tail-keeps-earlier-commits"
+                    (funcall reaches (funcall replay (sub s 0 (fx+ o500 2000)) (pitr/PitrTargetLatest)) 499)))
+         (ok-bad (chk "long-replay-damage-fails"
+                   (and (err-has-p (funcall replay (flip-at s (fx+ o500 2000)) (pitr/PitrTargetLatest))
+                                   "APWR record crc32c mismatch")
+                        (err-has-p (funcall replay (flip-at s (fx+ o500 20)) (pitr/PitrTargetLatest))
+                                   "header crc32c mismatch")
+                        (err-has-p (funcall replay (flip-at s 2000) (pitr/PitrTargetLatest))
+                                   "APWR record crc32c mismatch")))))
+    (and ok-tip ok-lsn ok-ts ok-torn ok-bad)))
+
+;; Copy of segment s with bit 4 of the byte at pos flipped inside the APWR record at off, and both CRCs of that record
+;; recomputed.
+(def- patch-rec ((s str) (off i64) (pos i64)) -> str
+  (let* ((s1 (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) 16)) (sub s (fx+ pos 1) (len s))))
+         (crc-off (fx+ off (fx+ 44 (bytes-u32-at s (fx+ off 36)))))
+         (body (cat (sub s1 off (fx+ off 40)) (dbt/enc-u32 (dbt/crc32c (sub s1 off (fx+ off 40))))
+                    (sub s1 (fx+ off 44) crc-off))))
+    (cat (sub s1 0 off) body (dbt/enc-u32 (dbt/crc32c body)) (sub s1 (fx+ crc-off 4) (len s1)))))
+
+;; Replay errors name the offset of the damaged record, and bit 60 in any of the four u60 header fields of a record
+;; whose CRCs match fails closed.
+(def- test-pitr-record-errors ((_work str)) -> bool !io
+  (let* ((uuid "0f1e2d3c4b5a6978")
+         (s0 (accounts-snap uuid))
+         (s (cdr (seg-of uuid (big-txns s0 "row" 1 3 nil))))
+         (o2 (rec-off s 40 1))
+         (text (lambda ((log str)) -> str (err-text (pitr/pitr-replay-wal-tail s0 log (pitr/PitrTargetLatest)))))
+         (at-o2 (lambda ((log str) (msg str)) -> bool (equal (funcall text log) (cat "corrupt-wal@" (str o2) ": " msg))))
+         (top-bit (lambda ((field i64)) -> bool
+                    (equal (funcall text (patch-rec s o2 (fx+ o2 (fx+ field 7)))) "range: u60 top 4 bits nonzero")))
+         (ok-off (chk "replay-error-names-record-offset"
+                   (and (fx> o2 40) (funcall at-o2 (flip-at s o2) "bad APWR record magic")
+                        (funcall at-o2 (flip-at s (fx+ o2 5)) "APWR record header crc32c mismatch")
+                        (funcall at-o2 (flip-at s (fx+ o2 50)) "APWR record crc32c mismatch")
+                        (funcall at-o2 (patch-rec s o2 (fx+ o2 4)) "APWR start-lsn > end-lsn"))))
+         (ok-start (chk "record-start-lsn-top-bit-fails" (funcall top-bit 4)))
+         (ok-end (chk "record-end-lsn-top-bit-fails" (funcall top-bit 12)))
+         (ok-tx (chk "record-tx-id-top-bit-fails" (funcall top-bit 20)))
+         (ok-ts (chk "record-commit-ts-top-bit-fails" (funcall top-bit 28))))
+    (and ok-off ok-start ok-end ok-tx ok-ts)))
+
+;; Snapshot of a database that holds only the empty accounts table.
+(def- accounts-snap ((uuid str)) -> st/DbSnap
+  (res/result-unwrap-or (st/db-create-table (st/db-empty-snap uuid) (accounts-schema)) (st/db-empty-snap uuid)))
+
+;; Replay segment s and check its n rows, then check that a heap cap is in effect: a 256 MB vector must not fit.
+(def- replay-capped ((s str) (n i64)) -> str !try
+  (match (pitr/pitr-replay-wal-tail (accounts-snap "8899aabbccddeeff") s (pitr/PitrTargetLatest))
+    ((res/Err e) (dbt/db-err-msg e))
+    ((res/Ok sn)
+     (cond
+       ((not (and (fx= (st/db-snap-count sn 1) n) (fx= (row-bal sn n) (fx* 2 n)))) "BAD ROWS")
+       ((eq (at (xa-try (lambda () (u8-vec-len (u8-vec-make 268435456 0)))) 0) 'ok) "NO HEAP CAP")
+       (t "HEAP_OK")))))
+
+;; Child entry point of test-pitr-replay-heap, which passes the segment as a file argument.
+(def replay-heap-600 ((s str)) -> str !try (replay-capped s 600))
+
+;; Child entry point like replay-heap-600, for a segment of four 4 MB rows.
+(def replay-heap-4 ((s str)) -> str !try (replay-capped s 4))
+
+;; Write a segment of n rows of row-len bytes to path, then replay it by calling fn-name in a fresh process of this
+;; binary with a 64 KiB nursery and a hard heap cap.
+(def- replay-fits ((path str) (fn-name str) (cap i64) (row-len i64) (n i64)) -> bool (!io !fs !exec)
+  (let* ((uuid "8899aabbccddeeff") (pad (bytes-from-tvec (u8-vec-make row-len 97) 0 row-len))
+         (_w (bytes-write-file (cdr (seg-of uuid (big-txns (accounts-snap uuid) pad 1 n nil))) path 420))
+         (r (sys-exec (list "/usr/bin/env" (cat "ALIEN_MAX_HEAP=" (str cap)) (car (sys-argv)) "--gc-size" "65536"
+                            "--call" fn-name "--file-arg" path) ""))
+         (ok (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "HEAP_OK" 0) 0))))
+    (if ok nil (print r))
+    ok))
+
+;; Batched replay must fit in the heap that replay of one record at a time needs. The four 4 MB rows may not share a run.
+(def- test-pitr-replay-heap ((work str)) -> bool (!io !fs !exec)
+  (let* ((path (cat work "/heap.apws"))
+         (ok-many (chk "replay-600-commits-in-5-mib-heap" (replay-fits path "replay-heap-600" 5242880 4000 600)))
+         (ok-big (chk "replay-4-mb-rows-in-48-mib-heap" (replay-fits path "replay-heap-4" 50331648 4194000 4))))
+    (and ok-many ok-big)))
+
+;; Encoded manifest s with byte pos set to b and both CRCs recomputed.
+(def- patch-manifest ((s str) (pos i64) (b i64)) -> str
+  (let* ((s1 (cat (sub s 0 pos) (bytes-byte b) (sub s (fx+ pos 1) (len s))))
+         (body (cat (sub s1 0 76) (dbt/enc-u32 (dbt/crc32c (sub s1 0 76))) (sub s1 80 (fx- (len s) 4)))))
+    (cat body (dbt/enc-u32 (dbt/crc32c body)))))
+
+;; Manifest fields keep all 60 bits, and top bits set in any of them fail closed even when both CRCs match.
+(def- check-manifest-u60s () -> bool !io
+  (let* ((big 1152921504606846975)
+         (seg (pitr/make-pitrsegentry 1099511627781 (fx- big 1) big 4294967296 (fx- big 2) 4294967295 (fx- big 3)
+                                      "seg_1099511627781.apws"))
+         (m (pitr/make-pitrmanifest 1 "0011223344556677" 4294967297 (fx- big 4) (fx- big 5) (fx- big 6) (fx- big 7) 9
+                                    (list seg)))
+         (s (match (pitr/pitr-manifest-encode m) ((res/Ok bs) bs) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (rejects (lambda ((pos i64)) -> bool
+                    (err-has-p (pitr/pitr-manifest-decode (patch-manifest s pos 31)) "u60 top 4 bits nonzero"))))
+    (chk "manifest-u60-fields"
+      (and (match (pitr/pitr-manifest-decode (patch-manifest s 0 65)) ((res/Ok m2) (equal m2 m)) ((res/Err _) nil))
+           (funcall rejects 31) (funcall rejects 39) (funcall rejects 63)
+           (funcall rejects 87) (funcall rejects 119) (funcall rejects 131)))))
+
+;; Replace the live WAL file of d with bs, then archive it.
+(def- archive-as ((d stor/DiskDb) (wpath str) (arch-dir str) (bs str)) -> (res/Result pitr/PitrArchiveIndex dbt/DbErr)
+    (!fs !fs-ro !try)
+  (let ((_w (bytes-write-file bs wpath 420))) (pitr/pitr-archive-disk-wal d arch-dir 1 0 1000)))
+
+;; Check an encoded segment against the table-driven dbt/crc32c, its time bounds when commit times fall, and range
+;; errors; then damage the header and the payload of a live WAL frame before archiving it.
+(def- test-pitr-codec-crc ((work str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((uuid "fedcba9876543210")
+         (mk (lambda ((lsn i64) (ts i64) (frames str)) -> pitr/PitrTxnRecord
+               (pitr/make-pitrtxnrecord lsn lsn lsn ts frames)))
+         (pr (seg-of uuid (list (funcall mk 5 300 "first frames") (funcall mk 6 100 "") (funcall mk 7 200 "x"))))
+         (e (car pr)) (s (cdr pr)) (o2 (rec-off s 40 1)) (o3 (rec-off s 40 2))
+         (crc-ok (lambda ((off i64) (end i64)) -> bool (fx= (bytes-u32-at s end) (dbt/crc32c (sub s off end)))))
+         (ok-crc (chk "segment-crcs-match-table-crc32c"
+                   (and (funcall crc-ok 0 36) (funcall crc-ok 40 80) (funcall crc-ok 40 (fx- o2 4))
+                        (funcall crc-ok o2 (fx+ o2 40)) (funcall crc-ok o2 (fx- o3 4))
+                        (funcall crc-ok o3 (fx+ o3 40)) (funcall crc-ok o3 (fx- (len s) 4))
+                        (fx= (pitr/pitrsegentry-crc32c e) (dbt/crc32c s)) (fx= (pitr/pitrsegentry-byte-len e) (len s)))))
+         (ok-ts (chk "segment-time-bounds"
+                  (and (fx= (pitr/pitrsegentry-min-ts e) 100) (fx= (pitr/pitrsegentry-max-ts e) 300)
+                       (let ((one (car (seg-of uuid (list (funcall mk 5 0 ""))))))
+                         (and (fx= (pitr/pitrsegentry-min-ts one) 0) (fx= (pitr/pitrsegentry-max-ts one) 0))))))
+         (ok-neg (chk "segment-negative-fields-rejected"
+                   (and (err-has-p (pitr/pitr-encode-wal-seg uuid 1 1 (list (funcall mk 5 -2 "")))
+                                   "u60 out of range: -2")
+                        (err-has-p (pitr/pitr-encode-wal-seg uuid 1 1 (list (funcall mk -4 -2 "")))
+                                   "u60 out of range: -4"))))
+         (db-dir (cat work "/crc_db"))
+         (d0 (match (stor/disk-db-create db-dir uuid (stor/DurableWalBuffered) 1000 1048576)
+               ((res/Ok d) d) ((res/Err er) (error (dbt/db-err-msg er)))))
+         (d1 (exec-ops-ddb d0 (list (st/TxnSchemaReg (accounts-schema)))))
+         (wpath (cat db-dir "/wal." (str (stor/diskdb-epoch d1)) ".adbw"))
+         (orig (read-file wpath))
+         (arch-dir (cat work "/crc_arch"))
+         (ok-live (chk "archive-damaged-live-frame-fails"
+                    (and (err-has-p (archive-as d1 wpath arch-dir (flip-at orig 48)) "live WAL frame header crc32c mismatch")
+                         (err-has-p (archive-as d1 wpath arch-dir (flip-at orig 70)) "live WAL frame payload crc32c mismatch")
+                         (match (archive-as d1 wpath arch-dir orig) ((res/Ok _) t) ((res/Err _) nil)))))
+         (_c (stor/disk-db-close d1)))
+    (and ok-crc ok-ts ok-neg ok-live (check-manifest-u60s))))
+
 ;; Run all PITR and unified vacuum torture suites inside fresh scratch directories; returns 0 on pass and raises via
 ;; tk/finish! otherwise, since --run main never maps a returned 1 to the exit status.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -887,5 +1137,10 @@
          (ok8 (in-storage-scratch "regm2" test-pitr-regressions-m2))
          (ok9 (in-storage-scratch "reghdr" test-pitr-regressions-hdr))
          (ok10 (in-storage-scratch "regdos" test-pitr-apwr-scan-dos))
-         (ok11 (in-storage-scratch "target" test-pitr-target-vs-snapshot)))
-    (tk/finish! (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11) "ALL PITR TESTS PASSED" "PITR TESTS FAILED")))
+         (ok11 (in-storage-scratch "target" test-pitr-target-vs-snapshot))
+         (ok12 (in-storage-scratch "runs" test-pitr-replay-runs))
+         (ok13 (in-storage-scratch "long" test-pitr-long-replay))
+         (ok14 (in-storage-scratch "crc" test-pitr-codec-crc))
+         (ok15 (in-storage-scratch "recerr" test-pitr-record-errors))
+         (ok16 (in-storage-scratch "heap" test-pitr-replay-heap)))
+    (tk/finish! (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16) "ALL PITR TESTS PASSED" "PITR TESTS FAILED")))

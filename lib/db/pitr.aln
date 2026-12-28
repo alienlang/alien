@@ -31,7 +31,7 @@
   ;; Sequence Result bindings, returning the first Err unchanged.
   (defmacro try-ok (bs body)
     (if (null bs) body
-      `(match ,(car (cdr (car bs))) ((res/Err e#) (res/Err e#)) ((res/Ok ,(car (car bs))) (try-ok ,(cdr bs) ,body)))))
+      `(match ,(car (cdr (car bs))) ((res/Err e#) (dbt/db-err e# "")) ((res/Ok ,(car (car bs))) (try-ok ,(cdr bs) ,body)))))
 
 
   ;; == 1. Core Data Structures ==
@@ -79,6 +79,16 @@
   (def- all-zero-tail-p ((s str) (off i64) (slen i64)) -> bool
     (cond ((fx>= off slen) t) ((fx= (byte s off) 0) (all-zero-tail-p s (fx+ off 1) slen)) (t nil)))
 
+  ;; Shared DbErrCorruptWal Result builder, kept out of line like the dbt/db-err-* builders.
+  (def- (corrupt-wal a) ((off i64) (msg str)) -> (res/Result a dbt/DbErr)
+    (if (fx< (len msg) 0) (corrupt-wal off msg) (dbt/db-err (dbt/DbErrCorruptWal off msg) msg)))
+
+  ;; CRC32C of s[off..end) read in place: no slice copy and no per-call lookup table.
+  (def- crc-span ((s str) (off i64) (end i64)) -> i64 (crc32c-str 0 s off (fx- end off)))
+
+  ;; CRC32C of the whole byte string s.
+  (def- crc-all ((s str)) -> i64 (crc32c-str 0 s 0 (len s)))
+
   ;; Join directory path and child filename with a single slash.
   (def- pjoin ((dir str) (name str)) -> str (cat dir "/" name))
 
@@ -105,7 +115,7 @@
     (cond
       ((fx= (len path) 0) (res/Ok acc))
       ((dir-exists-p path) (res/Ok acc))
-      ((path-exists-p path) (res/Err (dbt/DbErrIo (cat "path exists and is not a directory: " path))))
+      ((path-exists-p path) (dbt/db-err-io (cat "path exists and is not a directory: " path)))
       (t
        (let ((par (parent-dir path)))
          (if (or (fx= (len par) 0) (fx>= (len par) (len path)))
@@ -119,19 +129,19 @@
       (let* ((p (car ps)) (tr (xa-try (lambda () (sys-mkdir p)))))
         (if (or (and (vecp tr) (eq (vec-ref tr 0) 'ok)) (dir-exists-p p))
           (mkdir-p-create (cdr ps))
-          (res/Err (dbt/DbErrIo (cat "mkdir failed: " p)))))))
+          (dbt/db-err-io (cat "mkdir failed: " p))))))
 
   ;; Create directory path and any missing parents in O(1) call stack, failing closed on file collisions.
   (def- mkdir-p ((path str)) -> (res/Result bool dbt/DbErr) (!fs !fs-ro !try)
     (if (fx= (len path) 0)
-      (res/Err (dbt/DbErrIo "empty directory path"))
+      (dbt/db-err-io "empty directory path")
       (try-ok ((ps (mkdir-p-collect path nil))) (mkdir-p-create ps))))
 
   ;; Read an entire file safely into a byte string, surfacing I/O errors as DbErrIo.
   (def- safe-read-file ((path str)) -> (res/Result str dbt/DbErr) (!fs-ro !try)
     (match (res/from-try (xa-try (lambda () -> str (read-file path))))
       ((res/Ok bs) (res/Ok bs))
-      ((res/Err msg) (res/Err (dbt/DbErrIo (cat "read failed: " path ": " msg))))))
+      ((res/Err msg) (dbt/db-err-io (cat "read failed: " path ": " msg)))))
 
   ;; Loop fd-pwrite until all bytes of data[off..n) are written, failing closed on 0 or negative return.
   (def- pwrite-all ((fd i64) (data str) (off i64) (n i64) (path str)) -> (res/Result bool dbt/DbErr) !fs
@@ -139,31 +149,31 @@
       (res/Ok t)
       (let* ((chunk (if (fx= off 0) data (sub data off n))) (wrc (fd-pwrite fd chunk off)))
         (if (fx<= wrc 0)
-          (res/Err (dbt/DbErrIo (cat "pwrite failed: " path)))
+          (dbt/db-err-io (cat "pwrite failed: " path))
           (pwrite-all fd data (fx+ off wrc) n path)))))
 
   ;; Write data to path via fd-open + looped fd-pwrite + fd-fdatasync + fd-close for crash durability.
   (def- durable-write-file ((path str) (data str)) -> (res/Result bool dbt/DbErr) !fs
     (let ((fd (fd-open path 22 420)))
       (if (< fd 0)
-        (res/Err (dbt/DbErrIo (cat "open failed: " path ": errno=" (str (fx* fd -1)))))
+        (dbt/db-err-io (cat "open failed: " path ": errno=" (str (fx* fd -1))))
         (match (pwrite-all fd data 0 (len data) path)
           ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
           ((res/Ok _)
            (let* ((frc (fd-fdatasync fd)) (_c (fd-close fd)))
-             (if (< frc 0) (res/Err (dbt/DbErrIo (cat "fdatasync failed: " path))) (res/Ok t))))))))
+             (if (< frc 0) (dbt/db-err-io (cat "fdatasync failed: " path)) (res/Ok t))))))))
 
   ;; Atomically write data to path via temp file, fdatasync, rename, and optional directory fsync.
   (def- atomic-write-file ((dir str) (name str) (data str)) -> (res/Result bool dbt/DbErr) (!fs !try)
     (let* ((tmp (pjoin dir (cat name ".tmp"))) (dst (pjoin dir name)))
       (try-ok ((_ (durable-write-file tmp data)))
         (match (res/from-try (xa-try (lambda () -> bool (sys-rename tmp dst))))
-           ((res/Err msg) (res/Err (dbt/DbErrIo (cat "rename failed: " dst ": " msg))))
+           ((res/Err msg) (dbt/db-err-io (cat "rename failed: " dst ": " msg)))
            ((res/Ok ok)
             (if (not ok)
-              (res/Err (dbt/DbErrIo (cat "rename returned nil: " dst)))
+              (dbt/db-err-io (cat "rename returned nil: " dst))
               (let ((drc (fd-fsync-dir dir)))
-                (if (< drc 0) (res/Err (dbt/DbErrIo (cat "fsync-dir failed: " dir))) (res/Ok t)))))))))
+                (if (< drc 0) (dbt/db-err-io (cat "fsync-dir failed: " dir)) (res/Ok t)))))))))
 
   ;; Return byte size of path via sys-stat (size mtime mode is-dir), or 0 if absent or unreadable.
   (def- file-byte-size ((path str)) -> i64 (!fs-ro !try)
@@ -181,16 +191,24 @@
 
   ;; == 3. Segment Entry & Manifest Binary Codecs (APIT v1 & APIA v1) ==
 
+  ;; Encode ns in order as 8-byte u60 fields appended to acc, returning the first range error.
+  (def- enc-u60s ((ns (list i64)) (acc str)) -> (res/Result str dbt/DbErr)
+    (if (null ns) (res/Ok acc) (try-ok ((b (dbt/enc-u60 (car ns)))) (enc-u60s (cdr ns) (cat acc b)))))
+
+  ;; Check n consecutive 8-byte u60 fields at s[off..], returning the first decode error. After Ok, u60-at reads them.
+  (def- check-u60s ((s str) (off i64) (n i64)) -> (res/Result bool dbt/DbErr)
+    (if (fx= n 0) (res/Ok t) (try-ok ((_ (dbt/dec-u60 s off))) (check-u60s s (fx+ off 8) (fx- n 1)))))
+
+  ;; Read one u60 field that check-u60s accepted.
+  (def- u60-at ((s str) (off i64)) -> i64 (fxor (bytes-u32-at s off) (fxshl (bytes-u32-at s (fx+ off 4)) 32)))
+
   ;; Encode one PitrSegEntry into a length-prefixed binary chunk.
   (def- enc-seg-entry ((seg PitrSegEntry)) -> (res/Result str dbt/DbErr)
-    (try-ok ((b-id (dbt/enc-u60 (pitrsegentry-seg-id seg))) (b-sl (dbt/enc-u60 (pitrsegentry-start-lsn seg)))
-             (b-el (dbt/enc-u60 (pitrsegentry-end-lsn seg))) (b-mt (dbt/enc-u60 (pitrsegentry-min-ts seg)))
-             (b-xt (dbt/enc-u60 (pitrsegentry-max-ts seg))) (b-bl (dbt/enc-u60 (pitrsegentry-byte-len seg))))
+    (try-ok ((ids (enc-u60s (list (pitrsegentry-seg-id seg) (pitrsegentry-start-lsn seg) (pitrsegentry-end-lsn seg)
+                                  (pitrsegentry-min-ts seg) (pitrsegentry-max-ts seg)) ""))
+             (blen (dbt/enc-u60 (pitrsegentry-byte-len seg))))
       (let ((fn (pitrsegentry-file-name seg)))
-                        (res/Ok (bytes-concat
-                                  (list b-id b-sl b-el b-mt b-xt
-                                        (dbt/enc-u32 (pitrsegentry-crc32c seg))
-                                        b-bl (dbt/enc-u32 (len fn)) fn))))))
+        (res/Ok (bytes-concat (list ids (dbt/enc-u32 (pitrsegentry-crc32c seg)) blen (dbt/enc-u32 (len fn)) fn))))))
 
   ;; Encode a list of PitrSegEntry records in order.
   (def- enc-seg-list ((segs (list PitrSegEntry)) (acc (list str))) -> (res/Result str dbt/DbErr)
@@ -201,19 +219,18 @@
   ;; Decode one PitrSegEntry starting at off in s, returning (entry . next-off).
   (def- dec-seg-entry ((s str) (off i64) (end i64)) -> (res/Result (pair PitrSegEntry i64) dbt/DbErr)
     (if (fx> (fx+ off 56) end)
-      (res/Err (dbt/DbErrCorruptCkpt "truncated segment entry"))
-      (try-ok ((sid (dbt/dec-u60 s off)) (sl (dbt/dec-u60 s (fx+ off 8))) (el (dbt/dec-u60 s (fx+ off 16)))
-               (mt (dbt/dec-u60 s (fx+ off 24))) (xt (dbt/dec-u60 s (fx+ off 32))))
-        (let ((crc (bytes-u32-at s (fx+ off 40))))
-                       (try-ok ((bl (dbt/dec-u60 s (fx+ off 44))))
-                         (let* ((fnlen (bytes-u32-at s (fx+ off 52))) (fnstart (fx+ off 56))
-                                 (fnend (fx+ fnstart fnlen)))
-                            (if (or (fx< fnlen 0) (fx> fnend end))
-                              (res/Err (dbt/DbErrCorruptCkpt "truncated segment filename"))
-                              (let ((fname (sub s fnstart fnend)))
-                                (if (not (valid-seg-filename-p sid fname))
-                                  (res/Err (dbt/DbErrCorruptCkpt (cat "invalid segment filename: " fname)))
-                                  (res/Ok (cons (make-pitrsegentry sid sl el mt xt crc bl fname) fnend)))))))))))
+      (dbt/db-err-corrupt-ckpt "truncated segment entry")
+      (try-ok ((_ (check-u60s s off 5)) (_ (check-u60s s (fx+ off 44) 1)))
+        (let* ((sid (u60-at s off)) (fnstart (fx+ off 56)) (fnend (fx+ fnstart (bytes-u32-at s (fx+ off 52)))))
+          (if (fx> fnend end)
+            (dbt/db-err-corrupt-ckpt "truncated segment filename")
+            (let ((fname (sub s fnstart fnend)))
+              (if (not (valid-seg-filename-p sid fname))
+                (dbt/db-err-corrupt-ckpt (cat "invalid segment filename: " fname))
+                (res/Ok (cons (make-pitrsegentry sid (u60-at s (fx+ off 8)) (u60-at s (fx+ off 16))
+                                                 (u60-at s (fx+ off 24)) (u60-at s (fx+ off 32))
+                                                 (bytes-u32-at s (fx+ off 40)) (u60-at s (fx+ off 44)) fname)
+                              fnend)))))))))
 
   ;; Decode exactly n PitrSegEntry records starting at off in s, returning (entries . next-off).
   (def- dec-seg-list ((s str) (off i64) (end i64) (n i64) (acc (list PitrSegEntry)))
@@ -226,85 +243,82 @@
   (def pitr-manifest-encode ((m PitrManifest)) -> (res/Result str dbt/DbErr)
     (let ((uuid (pitrmanifest-db-uuid m)))
       (if (not (fx= (len uuid) 16))
-        (res/Err (dbt/DbErrConstraint "pitr manifest db-uuid must be 16 bytes"))
-        (try-ok ((b-ep (dbt/enc-u60 (pitrmanifest-epoch m))) (b-lsn (dbt/enc-u60 (pitrmanifest-base-lsn m)))
-                 (b-tx (dbt/enc-u60 (pitrmanifest-base-tx-id m))) (b-ts (dbt/enc-u60 (pitrmanifest-backup-ts m)))
-                 (b-sl (dbt/enc-u60 (pitrmanifest-snap-byte-len m)))
+        (dbt/db-err-constraint "pitr manifest db-uuid must be 16 bytes")
+        (try-ok ((ids (enc-u60s (list (pitrmanifest-epoch m) (pitrmanifest-base-lsn m) (pitrmanifest-base-tx-id m)
+                                      (pitrmanifest-backup-ts m) (pitrmanifest-snap-byte-len m)) ""))
                  (seg-bs (enc-seg-list (pitrmanifest-segments m) nil)))
           (let* ((hdr-body (bytes-concat
                                              (list "APIT" (dbt/enc-u16 (pitrmanifest-version m))
-                                                   (dbt/enc-u16 0) uuid b-ep b-lsn b-tx b-ts b-sl
+                                                   (dbt/enc-u16 0) uuid ids
                                                    (dbt/enc-u32 (pitrmanifest-snap-crc32c m))
                                                    (dbt/enc-u32 (len (pitrmanifest-segments m)))
                                                    (dbt/enc-u32 0))))
-                                 (hdr-crc (dbt/crc32c hdr-body))
+                                 (hdr-crc (crc-all hdr-body))
                                  (payload (bytes-concat (list hdr-body (dbt/enc-u32 hdr-crc) seg-bs)))
-                                 (full-crc (dbt/crc32c payload)))
+                                 (full-crc (crc-all payload)))
                             (res/Ok (cat payload (dbt/enc-u32 full-crc))))))))
 
   ;; Decode and validate an APIT v1 manifest, failing closed on any magic, version, length, or CRC error.
   (def pitr-manifest-decode ((s str)) -> (res/Result PitrManifest dbt/DbErr)
     (let ((slen (len s)))
       (cond
-        ((fx< slen 84) (res/Err (dbt/DbErrCorruptCkpt "APIT manifest truncated")))
-        ((not (string-eq-at s 0 "APIT")) (res/Err (dbt/DbErrCorruptCkpt "APIT manifest bad magic")))
-        ((not (fx= (bytes-u32-at s 76) (dbt/crc32c (sub s 0 76))))
-         (res/Err (dbt/DbErrCorruptCkpt "APIT manifest header crc32c mismatch")))
-        ((not (fx= (bytes-u32-at s (fx- slen 4)) (dbt/crc32c (sub s 0 (fx- slen 4)))))
-         (res/Err (dbt/DbErrCorruptCkpt "APIT manifest payload crc32c mismatch")))
-        ((not (fx= (bytes-u32-at s 72) 0)) (res/Err (dbt/DbErrCorruptCkpt "APIT manifest nonzero reserved field")))
+        ((fx< slen 84) (dbt/db-err-corrupt-ckpt "APIT manifest truncated"))
+        ((not (string-eq-at s 0 "APIT")) (dbt/db-err-corrupt-ckpt "APIT manifest bad magic"))
+        ((not (fx= (bytes-u32-at s 76) (crc-span s 0 76)))
+         (dbt/db-err-corrupt-ckpt "APIT manifest header crc32c mismatch"))
+        ((not (fx= (bytes-u32-at s (fx- slen 4)) (crc-span s 0 (fx- slen 4))))
+         (dbt/db-err-corrupt-ckpt "APIT manifest payload crc32c mismatch"))
+        ((not (fx= (bytes-u32-at s 72) 0)) (dbt/db-err-corrupt-ckpt "APIT manifest nonzero reserved field"))
         (t (dec-manifest-body s slen)))))
 
   ;; Decode validated APIT v1 manifest fields and segment entries after CRC checks pass.
   (def- dec-manifest-body ((s str) (slen i64)) -> (res/Result PitrManifest dbt/DbErr)
-    (try-ok ((ver (dbt/dec-u16 s 4)) (flags (dbt/dec-u16 s 6)))
+    (let ((ver (bytes-u16-at s 4)) (flags (bytes-u16-at s 6)))
       (cond
-            ((not (fx= ver 1)) (res/Err (dbt/DbErrCorruptCkpt "APIT manifest unsupported version")))
-            ((not (fx= flags 0)) (res/Err (dbt/DbErrCorruptCkpt "APIT manifest nonzero flags")))
+            ((not (fx= ver 1)) (dbt/db-err-corrupt-ckpt "APIT manifest unsupported version"))
+            ((not (fx= flags 0)) (dbt/db-err-corrupt-ckpt "APIT manifest nonzero flags"))
             (t
-             (let ((uuid (sub s 8 24)) (snap-crc (bytes-u32-at s 64)) (seg-cnt (bytes-u32-at s 68)))
-               (try-ok ((ep (dbt/dec-u60 s 24)) (blsn (dbt/dec-u60 s 32)) (btx (dbt/dec-u60 s 40))
-                        (bts (dbt/dec-u60 s 48)) (sl (dbt/dec-u60 s 56))
-                        (pr (dec-seg-list s 80 (fx- slen 4) seg-cnt nil)))
-                 (if (not (fx= (cdr pr) (fx- slen 4)))
-                                   (res/Err (dbt/DbErrCorruptCkpt "APIT manifest trailing bytes"))
-                                   (res/Ok (make-pitrmanifest ver uuid ep blsn btx bts sl snap-crc (car pr))))))))))
+             (try-ok ((_ (check-u60s s 24 5)) (pr (dec-seg-list s 80 (fx- slen 4) (bytes-u32-at s 68) nil)))
+               (if (not (fx= (cdr pr) (fx- slen 4)))
+                 (dbt/db-err-corrupt-ckpt "APIT manifest trailing bytes")
+                 (res/Ok (make-pitrmanifest ver (sub s 8 24) (u60-at s 24) (u60-at s 32) (u60-at s 40)
+                                            (u60-at s 48) (u60-at s 56) (bytes-u32-at s 64) (car pr)))))))))
 
   ;; Encode an APIA v1 WAL archive index manifest with header and full-payload CRC32C.
   (def pitr-archive-index-encode ((idx PitrArchiveIndex)) -> (res/Result str dbt/DbErr)
     (let ((uuid (pitrarchiveindex-db-uuid idx)))
       (if (not (fx= (len uuid) 16))
-        (res/Err (dbt/DbErrConstraint "archive index db-uuid must be 16 bytes"))
+        (dbt/db-err-constraint "archive index db-uuid must be 16 bytes")
         (try-ok ((seg-bs (enc-seg-list (pitrarchiveindex-segments idx) nil)))
           (let* ((hdr-body (bytes-concat
                               (list "APIA" (dbt/enc-u16 (pitrarchiveindex-version idx))
                                     (dbt/enc-u16 0) uuid
                                     (dbt/enc-u32 (len (pitrarchiveindex-segments idx))))))
-                  (hdr-crc (dbt/crc32c hdr-body))
+                  (hdr-crc (crc-all hdr-body))
                   (payload (bytes-concat (list hdr-body (dbt/enc-u32 hdr-crc) seg-bs)))
-                  (full-crc (dbt/crc32c payload)))
+                  (full-crc (crc-all payload)))
              (res/Ok (cat payload (dbt/enc-u32 full-crc))))))))
 
   ;; Decode and validate an APIA v1 WAL archive index manifest, failing closed on any corruption.
   (def pitr-archive-index-decode ((s str)) -> (res/Result PitrArchiveIndex dbt/DbErr)
     (let ((slen (len s)))
       (cond
-        ((fx< slen 36) (res/Err (dbt/DbErrCorruptCkpt "APIA archive index truncated")))
-        ((not (string-eq-at s 0 "APIA")) (res/Err (dbt/DbErrCorruptCkpt "APIA archive index bad magic")))
-        ((not (fx= (bytes-u32-at s 28) (dbt/crc32c (sub s 0 28))))
-         (res/Err (dbt/DbErrCorruptCkpt "APIA archive index header crc32c mismatch")))
-        ((not (fx= (bytes-u32-at s (fx- slen 4)) (dbt/crc32c (sub s 0 (fx- slen 4)))))
-         (res/Err (dbt/DbErrCorruptCkpt "APIA archive index payload crc32c mismatch")))
+        ((fx< slen 36) (dbt/db-err-corrupt-ckpt "APIA archive index truncated"))
+        ((not (string-eq-at s 0 "APIA")) (dbt/db-err-corrupt-ckpt "APIA archive index bad magic"))
+        ((not (fx= (bytes-u32-at s 28) (crc-span s 0 28)))
+         (dbt/db-err-corrupt-ckpt "APIA archive index header crc32c mismatch"))
+        ((not (fx= (bytes-u32-at s (fx- slen 4)) (crc-span s 0 (fx- slen 4))))
+         (dbt/db-err-corrupt-ckpt "APIA archive index payload crc32c mismatch"))
         (t
-         (try-ok ((ver (dbt/dec-u16 s 4)) (flags (dbt/dec-u16 s 6)))
+         (let ((ver (bytes-u16-at s 4)) (flags (bytes-u16-at s 6)))
            (cond
-                 ((not (fx= ver 1)) (res/Err (dbt/DbErrCorruptCkpt "APIA archive index unsupported version")))
-                 ((not (fx= flags 0)) (res/Err (dbt/DbErrCorruptCkpt "APIA archive index nonzero flags")))
+                 ((not (fx= ver 1)) (dbt/db-err-corrupt-ckpt "APIA archive index unsupported version"))
+                 ((not (fx= flags 0)) (dbt/db-err-corrupt-ckpt "APIA archive index nonzero flags"))
                  (t
                   (let ((uuid (sub s 8 24)) (seg-cnt (bytes-u32-at s 24)))
                     (try-ok ((pr (dec-seg-list s 32 (fx- slen 4) seg-cnt nil)))
                       (if (not (fx= (cdr pr) (fx- slen 4)))
-                         (res/Err (dbt/DbErrCorruptCkpt "APIA archive index trailing bytes"))
+                         (dbt/db-err-corrupt-ckpt "APIA archive index trailing bytes")
                          (res/Ok (make-pitrarchiveindex ver uuid (car pr)))))))))))))
 
   ;; == 4. APWS v1 WAL Segment Codec & Transaction Packaging ==
@@ -317,34 +331,35 @@
       (try-ok ((frames (wal/wal-encode-txn snap first-lsn tx-id ops)))
         (res/Ok (make-pitrtxnrecord first-lsn end-lsn tx-id commit-ts frames)))))
 
-  ;; Encode one APWR transaction record with 44-byte CRC32C-authenticated header and trailing payload CRC32C.
-  (def- enc-apwr-rec ((r PitrTxnRecord)) -> (res/Result str dbt/DbErr)
-    (try-ok ((b-sl (dbt/enc-u60 (pitrtxnrecord-start-lsn r))) (b-el (dbt/enc-u60 (pitrtxnrecord-end-lsn r)))
-             (b-tx (dbt/enc-u60 (pitrtxnrecord-tx-id r))) (b-ts (dbt/enc-u60 (pitrtxnrecord-commit-ts r))))
-      (let* ((frames (pitrtxnrecord-wal-frames r))
-                       (hdr (bytes-concat (list "APWR" b-sl b-el b-tx b-ts (dbt/enc-u32 (len frames)))))
-                       (hdr-crc (dbt/crc32c hdr)) (body (bytes-concat (list hdr (dbt/enc-u32 hdr-crc) frames)))
-                       (crc (dbt/crc32c body)))
-                  (res/Ok (cat body (dbt/enc-u32 crc))))))
+  ;; Push one APWR record (44-byte CRC32C-authenticated header, frames, trailing CRC32C) in pieces onto reversed acc, so
+  ;; its frames are copied only when the segment is joined. 1214729159 is the CRC32C of any bytes followed by their own
+  ;; little-endian CRC32C, here the header and its CRC.
+  (def- push-apwr-rec ((r PitrTxnRecord) (acc (list str))) -> (res/Result (list str) dbt/DbErr)
+    (try-ok ((h0 (enc-u60s (list (pitrtxnrecord-start-lsn r) (pitrtxnrecord-end-lsn r) (pitrtxnrecord-tx-id r)
+                                 (pitrtxnrecord-commit-ts r)) "APWR")))
+      (let* ((frames (pitrtxnrecord-wal-frames r)) (flen (len frames))
+             (hdr (cat h0 (dbt/enc-u32 flen))))
+        (res/Ok (cons (dbt/enc-u32 (crc32c-str 1214729159 frames 0 flen))
+                      (cons frames (cons (cat hdr (dbt/enc-u32 (crc-all hdr))) acc)))))))
 
   ;; Internal summary accumulated while encoding APWR transaction records for one segment.
-  (struct SegEncodeStats (body str) (end-lsn i64) (min-ts i64) (max-ts i64))
+  (struct SegEncodeStats (parts (list str)) (end-lsn i64) (min-ts i64) (max-ts i64))
 
   ;; Encode all PitrTxnRecords while verifying contiguous LSN bounds and collecting segment summary stats.
+  ;; Every accepted commit-ts is a u60, so the first call passes DB-U60-MAX and 0 as the empty min-ts and max-ts.
   (def- enc-apwr-loop ((txns (list PitrTxnRecord)) (prev-end i64) (min-ts i64) (max-ts i64)
                        (acc (list str))) -> (res/Result SegEncodeStats dbt/DbErr)
     (if (null txns)
-      (res/Ok (make-segencodestats (bytes-concat (reverse acc)) prev-end min-ts max-ts))
+      (res/Ok (make-segencodestats (reverse acc) prev-end min-ts max-ts))
       (let* ((r (car txns)) (sl (pitrtxnrecord-start-lsn r)) (el (pitrtxnrecord-end-lsn r))
              (ts (pitrtxnrecord-commit-ts r)))
         (cond
-          ((fx> sl el) (res/Err (dbt/DbErrConstraint "txn record start-lsn > end-lsn")))
+          ((fx> sl el) (dbt/db-err-constraint "txn record start-lsn > end-lsn"))
           ((and (fx>= prev-end 0) (not (fx= sl (fx+ prev-end 1))))
            (res/Err (dbt/DbErrSeqGap "non-contiguous LSN inside WAL segment")))
           (t
-           (try-ok ((bs (enc-apwr-rec r)))
-             (let ((lo (if (fx< prev-end 0) ts (imin min-ts ts))) (hi (if (fx< prev-end 0) ts (imax max-ts ts))))
-                (enc-apwr-loop (cdr txns) el lo hi (cons bs acc)))))))))
+           (try-ok ((acc2 (push-apwr-rec r acc)))
+             (enc-apwr-loop (cdr txns) el (imin min-ts ts) (imax max-ts ts) acc2)))))))
 
   ;; Encode a non-empty list of committed PitrTxnRecords into a sealed APWS v1 segment with explicit header flags.
   ;; Flag bit 0 (1) marks coarse archive-time timestamps (no per-commit wall-clock timestamps in live ADBW WAL).
@@ -352,20 +367,20 @@
                                    (txns (list PitrTxnRecord)))
       -> (res/Result (pair PitrSegEntry str) dbt/DbErr)
     (cond
-      ((not (fx= (len db-uuid) 16)) (res/Err (dbt/DbErrConstraint "seg db-uuid must be 16 bytes")))
-      ((null txns) (res/Err (dbt/DbErrConstraint "cannot encode empty WAL segment")))
-      ((fx< epoch 1) (res/Err (dbt/DbErrRange "epoch must be >= 1")))
-      ((or (fx< seg-id 0) (fx> seg-id 4294967295)) (res/Err (dbt/DbErrRange "seg-id must fit in u32")))
+      ((not (fx= (len db-uuid) 16)) (dbt/db-err-constraint "seg db-uuid must be 16 bytes"))
+      ((null txns) (dbt/db-err-constraint "cannot encode empty WAL segment"))
+      ((fx< epoch 1) (dbt/db-err-range "epoch must be >= 1"))
+      ((or (fx< seg-id 0) (fx> seg-id 4294967295)) (dbt/db-err-range "seg-id must fit in u32"))
       (t
-       (try-ok ((b-ep (dbt/enc-u60 epoch)) (stats (enc-apwr-loop txns -1 0 0 nil)))
-         (let* ((body (segencodestats-body stats)) (end-lsn (segencodestats-end-lsn stats))
+       (try-ok ((b-ep (dbt/enc-u60 epoch)) (stats (enc-apwr-loop txns -1 (dbt/DB-U60-MAX) 0 nil)))
+         (let* ((end-lsn (segencodestats-end-lsn stats))
                     (min-ts (segencodestats-min-ts stats)) (max-ts (segencodestats-max-ts stats))
                     (start-lsn (pitrtxnrecord-start-lsn (car txns)))
                     (hdr-body (bytes-concat (list "APWS" (dbt/enc-u16 1) (dbt/enc-u16 flags)
                                                   db-uuid b-ep (dbt/enc-u32 seg-id))))
-                    (hdr-crc (dbt/crc32c hdr-body))
-                    (seg-bytes (bytes-concat (list hdr-body (dbt/enc-u32 hdr-crc) body)))
-                    (seg-crc (dbt/crc32c seg-bytes)) (fname (cat "seg_" (str seg-id) ".apws"))
+                    (hdr-crc (crc-all hdr-body))
+                    (seg-bytes (bytes-concat (cons hdr-body (cons (dbt/enc-u32 hdr-crc) (segencodestats-parts stats)))))
+                    (seg-crc (crc-all seg-bytes)) (fname (cat "seg_" (str seg-id) ".apws"))
                     (entry (make-pitrsegentry seg-id start-lsn end-lsn min-ts max-ts seg-crc (len seg-bytes) fname)))
                (res/Ok (cons entry seg-bytes)))))))
 
@@ -377,24 +392,24 @@
   ;; Validate the 40-byte APWS v1 segment header, returning (epoch . flags) on success.
   (def- validate-apws-hdr ((s str) (exp-uuid str) (exp-seg-id i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
     (cond
-      ((fx< (len s) 40) (res/Err (dbt/DbErrCorruptWal 0 "APWS segment header truncated")))
-      ((not (string-eq-at s 0 "APWS")) (res/Err (dbt/DbErrCorruptWal 0 "APWS segment bad magic")))
-      ((not (fx= (bytes-u32-at s 36) (dbt/crc32c (sub s 0 36))))
-       (res/Err (dbt/DbErrCorruptWal 0 "APWS segment header crc32c mismatch")))
+      ((fx< (len s) 40) (corrupt-wal 0 "APWS segment header truncated"))
+      ((not (string-eq-at s 0 "APWS")) (corrupt-wal 0 "APWS segment bad magic"))
+      ((not (fx= (bytes-u32-at s 36) (crc-span s 0 36)))
+       (corrupt-wal 0 "APWS segment header crc32c mismatch"))
       ((and (fx> (len exp-uuid) 0) (not (equal (sub s 8 24) exp-uuid)))
-       (res/Err (dbt/DbErrCorruptWal 8 "APWS segment db-uuid mismatch")))
+       (corrupt-wal 8 "APWS segment db-uuid mismatch"))
       ((and (fx>= exp-seg-id 0) (not (fx= (bytes-u32-at s 32) exp-seg-id)))
-       (res/Err (dbt/DbErrCorruptWal 32 "APWS segment seg-id mismatch")))
+       (corrupt-wal 32 "APWS segment seg-id mismatch"))
       (t
-       (try-ok ((ver (dbt/dec-u16 s 4)) (flags (dbt/dec-u16 s 6)))
+       (let ((ver (bytes-u16-at s 4)) (flags (bytes-u16-at s 6)))
          (cond
-               ((not (fx= ver 1)) (res/Err (dbt/DbErrCorruptWal 4 "APWS segment unsupported version")))
+               ((not (fx= ver 1)) (corrupt-wal 4 "APWS segment unsupported version"))
                ((and (not (fx= flags 0)) (not (fx= flags 1)))
-                (res/Err (dbt/DbErrCorruptWal 6 "APWS segment unsupported flags")))
+                (corrupt-wal 6 "APWS segment unsupported flags"))
                (t
                 (try-ok ((ep (dbt/dec-u60 s 24)))
                   (if (fx< ep 1)
-                     (res/Err (dbt/DbErrCorruptWal 24 "APWS segment epoch must be >= 1"))
+                     (corrupt-wal 24 "APWS segment epoch must be >= 1")
                      (res/Ok (cons ep flags))))))))))
 
   ;; == 5. Online Hot Backup (Lock-Free MVCC Snapshot + Atomic APIT Manifest) ==
@@ -406,10 +421,10 @@
     (cond
       ((or (path-exists-p (pjoin backup-dir "manifest.apit"))
            (path-exists-p (pjoin backup-dir "base.snap")))
-       (res/Err (dbt/DbErrConflict (cat "backup directory already contains existing backup: " backup-dir))))
+       (dbt/db-err-conflict (cat "backup directory already contains existing backup: " backup-dir)))
       (t
        (try-ok ((_ (mkdir-p backup-dir)) (snap-bs (wal/ckpt-encode snap epoch)))
-         (let* ((snap-crc (dbt/crc32c snap-bs))
+         (let* ((snap-crc (crc-all snap-bs))
                     (m (make-pitrmanifest 1 (st/dbsnap-db-uuid snap) epoch
                                           (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap)
                                           backup-ts (len snap-bs) snap-crc nil)))
@@ -428,9 +443,9 @@
              (snap-bs (safe-read-file (pjoin backup-dir "base.snap"))))
       (cond
                ((not (fx= (len snap-bs) (pitrmanifest-snap-byte-len m)))
-                (res/Err (dbt/DbErrCorruptCkpt "base.snap byte length mismatch")))
-               ((not (fx= (dbt/crc32c snap-bs) (pitrmanifest-snap-crc32c m)))
-                (res/Err (dbt/DbErrCorruptCkpt "base.snap crc32c mismatch")))
+                (dbt/db-err-corrupt-ckpt "base.snap byte length mismatch"))
+               ((not (fx= (crc-all snap-bs) (pitrmanifest-snap-crc32c m)))
+                (dbt/db-err-corrupt-ckpt "base.snap crc32c mismatch"))
                (t
                 (let ((wm (wal/make-manifest (pitrmanifest-db-uuid m) (pitrmanifest-epoch m)
                                              (pitrmanifest-base-lsn m) (pitrmanifest-base-tx-id m))))
@@ -446,7 +461,7 @@
         (res/Ok (make-pitrarchiveindex 1 db-uuid nil))
         (try-ok ((bs (safe-read-file ipath)) (idx (pitr-archive-index-decode bs)))
           (if (not (equal (pitrarchiveindex-db-uuid idx) db-uuid))
-                (res/Err (dbt/DbErrConstraint "archive db-uuid mismatch"))
+                (dbt/db-err-constraint "archive db-uuid mismatch")
                 (res/Ok idx))))))
 
   ;; Return the last element of a non-empty PitrSegEntry list.
@@ -461,7 +476,7 @@
         (let ((existing (pitrarchiveindex-segments idx)))
            (cond
              ((and already-on-disk (not (null existing)) (fx<= sid (pitrsegentry-seg-id (last-seg existing))))
-              (res/Err (dbt/DbErrConflict (cat "archived segment already exists: " fname))))
+              (dbt/db-err-conflict (cat "archived segment already exists: " fname)))
              ((and (not (null existing))
                    (let ((prev (last-seg existing)))
                      (or (fx<= sid (pitrsegentry-seg-id prev))
@@ -480,13 +495,13 @@
     (let ((fname (pitrsegentry-file-name seg)) (sid (pitrsegentry-seg-id seg)))
       (cond
         ((not (valid-seg-filename-p sid fname))
-         (res/Err (dbt/DbErrConstraint (cat "invalid segment filename: " fname))))
+         (dbt/db-err-constraint (cat "invalid segment filename: " fname)))
         ((not (fx= (len seg-bytes) (pitrsegentry-byte-len seg)))
-         (res/Err (dbt/DbErrCorruptWal 0 "archived segment byte-len mismatch")))
-        ((not (fx= (dbt/crc32c seg-bytes) (pitrsegentry-crc32c seg)))
-         (res/Err (dbt/DbErrCorruptWal 0 "archived segment crc32c mismatch")))
+         (corrupt-wal 0 "archived segment byte-len mismatch"))
+        ((not (fx= (crc-all seg-bytes) (pitrsegentry-crc32c seg)))
+         (corrupt-wal 0 "archived segment crc32c mismatch"))
         ((fx> (pitrsegentry-start-lsn seg) (pitrsegentry-end-lsn seg))
-         (res/Err (dbt/DbErrConstraint "archived segment start-lsn > end-lsn")))
+         (dbt/db-err-constraint "archived segment start-lsn > end-lsn"))
         (t
          (try-ok ((_ (validate-apws-hdr seg-bytes db-uuid sid)) (_ (mkdir-p archive-dir)))
            (let ((spath (pjoin archive-dir fname)))
@@ -494,7 +509,7 @@
                    (archive-seg-commit archive-dir db-uuid seg seg-bytes nil)
                    (try-ok ((existing-bs (safe-read-file spath)))
                      (if (not (equal existing-bs seg-bytes))
-                        (res/Err (dbt/DbErrConflict (cat "archived segment already exists: " fname)))
+                        (dbt/db-err-conflict (cat "archived segment already exists: " fname))
                         (archive-seg-commit archive-dir db-uuid seg seg-bytes t))))))))))
 
   ;; Scan committed ADBW transactions from wal-bs[off..slen) after offset 36, emitting PitrTxnRecords with start-lsn > after-lsn.
@@ -527,24 +542,24 @@
     (let ((rem (fx- slen off)))
       (cond
         ((or (fx= rem 0) (fx< rem 32) (all-zero-tail-p s off slen)) (res/Ok (reverse acc)))
-        ((not (string-eq-at s off "ADBF")) (res/Err (dbt/DbErrCorruptWal off "live WAL bad frame magic")))
-        ((not (fx= (bytes-u32-at s (fx+ off 28)) (dbt/crc32c (sub s off (fx+ off 28)))))
-         (res/Err (dbt/DbErrCorruptWal off "live WAL frame header crc32c mismatch")))
+        ((not (string-eq-at s off "ADBF")) (corrupt-wal off "live WAL bad frame magic"))
+        ((not (fx= (bytes-u32-at s (fx+ off 28)) (crc-span s off (fx+ off 28))))
+         (corrupt-wal off "live WAL frame header crc32c mismatch"))
         ((or (not (fx= (at s (fx+ off 5)) 0)) (not (fx= (at s (fx+ off 6)) 0)) (not (fx= (at s (fx+ off 7)) 0)))
-         (res/Err (dbt/DbErrCorruptWal off "live WAL frame nonzero reserved bytes")))
+         (corrupt-wal off "live WAL frame nonzero reserved bytes"))
         (t
          (let* ((op (at s (fx+ off 4))) (plen (bytes-u32-at s (fx+ off 24))) (fend (fx+ off (fx+ 36 plen))))
            (if (or (fx< plen 0) (fx> fend slen))
              (res/Ok (reverse acc))
              (let ((pcrc-off (fx- fend 4)))
-               (if (not (fx= (bytes-u32-at s pcrc-off) (dbt/crc32c (sub s off pcrc-off))))
-                 (res/Err (dbt/DbErrCorruptWal off "live WAL frame payload crc32c mismatch"))
+               (if (not (fx= (bytes-u32-at s pcrc-off) (crc-span s off pcrc-off)))
+                 (corrupt-wal off "live WAL frame payload crc32c mismatch")
                  (try-ok ((lsn (dbt/dec-u60 s (fx+ off 8))) (ftid (dbt/dec-u60 s (fx+ off 16))))
                    (bind ((ok bool) (in2 bool) (to2 i64) (ts2 i64) (ti2 i64) (acc2 (list PitrTxnRecord)))
                            (step-adbw-frame s off fend op lsn ftid after-lsn commit-ts in-tx tx-off tx-sl tx-id acc)
                          (if ok
                            (scan-adbw-txns s fend slen after-lsn commit-ts in2 to2 ts2 ti2 acc2)
-                           (res/Err (dbt/DbErrCorruptWal off "unexpected ADBW frame sequence in live WAL")))))))))))))
+                           (corrupt-wal off "unexpected ADBW frame sequence in live WAL"))))))))))))
 
   ;; Read real ADBW WAL frames from a live DiskDb's wal.<epoch>.adbw, wrap committed txns with start-lsn > after-lsn
   ;; into an immutable APWS segment, and archive it into archive-dir.
@@ -556,7 +571,7 @@
       (try-ok ((wal-bs (safe-read-file wpath)) (_ (wal/wal-header-decode wal-bs uuid ep))
                (txns (scan-adbw-txns wal-bs 36 (len wal-bs) after-lsn commit-ts nil 0 0 0 nil)))
         (if (null txns)
-                 (res/Err (dbt/DbErrNotFound "no new committed WAL transactions to archive"))
+                 (dbt/db-err-notfound "no new committed WAL transactions to archive")
                  (try-ok ((pr (encode-wal-seg-with-flags uuid ep seg-id 1 txns)))
                    (pitr-archive-wal-seg archive-dir uuid (car pr) (cdr pr)))))))
 
@@ -570,10 +585,10 @@
              (el (pitrsegentry-end-lsn seg)) (fname (pitrsegentry-file-name seg)) (spath (pjoin archive-dir fname)))
         (cond
           ((not (valid-seg-filename-p sid fname))
-           (res/Err (dbt/DbErrCorruptWal 0 (cat "invalid segment filename: " fname))))
-          ((fx> sl el) (res/Err (dbt/DbErrCorruptWal 0 "segment start-lsn > end-lsn")))
+           (corrupt-wal 0 (cat "invalid segment filename: " fname)))
+          ((fx> sl el) (corrupt-wal 0 "segment start-lsn > end-lsn"))
           ((fx> (pitrsegentry-min-ts seg) (pitrsegentry-max-ts seg))
-           (res/Err (dbt/DbErrCorruptWal 0 "segment min-ts > max-ts")))
+           (corrupt-wal 0 "segment min-ts > max-ts"))
           ((and (fx>= prev-end 0) (not (fx= sl (fx+ prev-end 1))))
            (res/Err (dbt/DbErrSeqGap (cat "LSN gap before seg " (str sid)))))
           ((and (fx>= prev-id 0) (fx<= sid prev-id))
@@ -583,14 +598,14 @@
            (try-ok ((bs (safe-read-file spath)))
              (cond
                 ((not (fx= (len bs) (pitrsegentry-byte-len seg)))
-                 (res/Err (dbt/DbErrCorruptWal 0 (cat "segment size mismatch: " fname))))
-                ((not (fx= (dbt/crc32c bs) (pitrsegentry-crc32c seg)))
-                 (res/Err (dbt/DbErrCorruptWal 0 (cat "segment crc32c mismatch: " fname))))
+                 (corrupt-wal 0 (cat "segment size mismatch: " fname)))
+                ((not (fx= (crc-all bs) (pitrsegentry-crc32c seg)))
+                 (corrupt-wal 0 (cat "segment crc32c mismatch: " fname)))
                 (t
                  (try-ok ((hpr (validate-apws-hdr bs uuid sid)))
                    (let ((ep (car hpr)))
                       (if (and (fx>= prev-ep 0) (fx< ep prev-ep))
-                        (res/Err (dbt/DbErrCorruptWal 24 (cat "segment epoch regression: " fname)))
+                        (corrupt-wal 24 (cat "segment epoch regression: " fname))
                         (verify-segs-loop archive-dir uuid (cdr segs) el sid ep))))))))))))
 
   ;; Verify archive.apia and every archived WAL segment for presence, size, CRC32C, and LSN contiguity.
@@ -599,7 +614,7 @@
     (try-ok ((idx-bs (safe-read-file (pjoin archive-dir "archive.apia"))) (idx (pitr-archive-index-decode idx-bs)))
       (let ((uuid (pitrarchiveindex-db-uuid idx)))
             (if (and (fx> (len expected-uuid) 0) (not (equal uuid expected-uuid)))
-              (res/Err (dbt/DbErrConstraint "archive db-uuid does not match expected uuid"))
+              (dbt/db-err-constraint "archive db-uuid does not match expected uuid")
               (try-ok ((_ (verify-segs-loop archive-dir uuid (pitrarchiveindex-segments idx) -1 -1 -1)))
                 (res/Ok idx))))))
 
@@ -615,39 +630,24 @@
       ((PitrTargetTs tts) (fx> commit-ts tts))
       (PitrTargetLatest nil)))
 
-  ;; Replay one APWR record's embedded ADBW frames onto snap and verify zero truncation and exact end-lsn & tx-id.
-  (def- apply-apwr-frames ((snap st/DbSnap) (epoch i64) (frames str) (end-lsn i64) (tx-id i64) (off i64))
-      -> (res/Result st/DbSnap dbt/DbErr)
-    (try-ok ((wh (wal/wal-header-encode (st/dbsnap-db-uuid snap) epoch))
-             (wr (wal/wal-replay snap epoch (cat wh frames))))
-      (let ((snap2 (wal/walrecovery-snap wr)))
-            (cond
-              ((or (not (fx= (wal/walrecovery-truncated-bytes wr) 0)) (wal/walrecovery-needs-rollover wr))
-               (res/Err (dbt/DbErrCorruptWal off "APWR embedded frames truncated or uncommitted")))
-              ((not (fx= (st/dbsnap-lsn snap2) end-lsn))
-               (res/Err (dbt/DbErrCorruptWal off "APWR frame end-lsn mismatch")))
-              ((not (fx= (st/dbsnap-tx-id snap2) tx-id))
-               (res/Err (dbt/DbErrCorruptWal off "APWR frame tx-id mismatch")))
-              (t (res/Ok snap2))))))
-
-  ;; Check one APWR candidate at s[pos..slen) using table tbl and byte budget; returns -1 on valid record or exhausted budget.
-  (def- probe-apwr-at ((tbl i64-vec) (s str) (pos i64) (slen i64) (budget i64)) -> i64
+  ;; Check one APWR candidate at s[pos..slen), where the caller found the magic and at least 48 bytes, within a byte
+  ;; budget; returns -1 on valid record or exhausted budget.
+  (def- probe-apwr-at ((s str) (pos i64) (slen i64) (budget i64)) -> i64
     (cond
-      ((or (fx< pos 0) (fx> (fx+ pos 48) slen) (not (string-eq-at s pos "APWR"))) budget)
       ((fx< budget 40) -1)
-      ((not (fx= (bytes-u32-at s (fx+ pos 40)) (dbt/crc32c-with-table tbl s pos (fx+ pos 40)))) (fx- budget 40))
+      ((not (fx= (bytes-u32-at s (fx+ pos 40)) (crc-span s pos (fx+ pos 40)))) (fx- budget 40))
       (t
        (let* ((b1 (fx- budget 40)) (flen (bytes-u32-at s (fx+ pos 36))) (rec-end (fx+ pos (fx+ 48 flen))))
-         (if (or (fx< flen 0) (fx> rec-end slen))
+         (if (fx> rec-end slen)
            b1
            (let* ((crc-off (fx- rec-end 4)) (span (fx- crc-off pos)))
              (cond
                ((fx> span b1) -1)
-               ((fx= (bytes-u32-at s crc-off) (dbt/crc32c-with-table tbl s pos crc-off)) -1)
+               ((fx= (bytes-u32-at s crc-off) (crc-span s pos crc-off)) -1)
                (t (fx- b1 span)))))))))
 
   ;; Budgeted scan of s[pos..slen) for any later valid APWR record; fails closed (t) when byte or step budget exhausts.
-  (def- scan-valid-apwr-after ((tbl i64-vec) (s str) (pos i64) (slen i64) (budget i64) (steps i64)) -> bool
+  (def- scan-valid-apwr-after ((s str) (pos i64) (slen i64) (budget i64) (steps i64)) -> bool
     (if (fx> (fx+ pos 48) slen)
       nil
       (let ((idx (string-find s "APWR" pos)))
@@ -655,73 +655,125 @@
           ((or (fx< idx 0) (fx> (fx+ idx 48) slen)) nil)
           ((fx<= steps 0) t)
           (t
-           (let ((rem (probe-apwr-at tbl s idx slen budget)))
-             (if (fx< rem 0) t (scan-valid-apwr-after tbl s (fx+ idx 1) slen rem (fx- steps 1)))))))))
+           (let ((rem (probe-apwr-at s idx slen budget)))
+             (if (fx< rem 0) t (scan-valid-apwr-after s (fx+ idx 1) slen rem (fx- steps 1)))))))))
 
   ;; Scan s[pos..slen) for any later CRC-valid APWR record so mid-file corruption is never mistaken for a torn tail.
   (def- has-valid-apwr-after-p ((s str) (pos i64) (slen i64)) -> bool
     (let* ((rem (fx- slen pos)) (cap (if (fx> rem 536870912) 1073741824 (fx+ 65536 (fx* 2 rem)))))
-      (if (fx< rem 48) nil (scan-valid-apwr-after (dbt/crc32c-make-table) s pos slen cap 4096))))
+      (if (fx< rem 48) nil (scan-valid-apwr-after s pos slen cap 4096))))
 
-  ;; Replay APWR records from s starting at off.
-  ;; When allow-torn is t, only an incomplete/zeroed record at EOF with no later valid APWR record is treated as torn.
-  ;; Decode metadata of one CRC-verified APWR record, enforce LSN continuity, and apply if within target bounds.
-  ;; Returns (res/Ok (ReplayOut snap stopped? max-ts)) where stopped?=t halts replay cleanly at target.
-  (def- step-apwr-rec ((s str) (off i64) (flen i64) (epoch i64) (target PitrTarget)
-                       (snap st/DbSnap) (max-ts i64)) -> (res/Result ReplayOut dbt/DbErr)
-    (try-ok ((start-lsn (dbt/dec-u60 s (fx+ off 4))) (end-lsn (dbt/dec-u60 s (fx+ off 12)))
-             (tx-id (dbt/dec-u60 s (fx+ off 20))) (cts (dbt/dec-u60 s (fx+ off 28))))
-      (let ((cur-lsn (st/dbsnap-lsn snap)))
-                  (cond
-                    ((fx> start-lsn end-lsn) (res/Err (dbt/DbErrCorruptWal off "APWR start-lsn > end-lsn")))
-                    ((fx<= end-lsn cur-lsn) (res/Ok (make-replayout snap nil (imax max-ts cts))))
-                    ((record-past-target-p target end-lsn cts) (res/Ok (make-replayout snap t max-ts)))
-                    ((not (fx= start-lsn (fx+ cur-lsn 1)))
-                     (res/Err (dbt/DbErrCorruptWal off "APWR start-lsn gap against snapshot LSN")))
-                    (t
-                     (let ((frames (sub s (fx+ off 44) (fx+ off (fx+ 44 flen)))))
-                       (try-ok ((snap2 (apply-apwr-frames snap epoch frames end-lsn tx-id off)))
-                         (res/Ok (make-replayout snap2 nil (imax max-ts cts))))))))))
-
-  ;; Self-tail-recursive APWS replay loop (O(1) Wasm32 call stack under --wasm-no-tail-call).
-  (def- replay-apws-loop ((s str) (off i64) (slen i64) (epoch i64) (target PitrTarget)
-                          (allow-torn bool) (snap st/DbSnap) (max-ts i64))
+  ;; Decode metadata of one CRC-verified APWR record and enforce LSN continuity and target bounds, without applying it.
+  ;; Returns (res/Ok (ReplayOut pos stopped? max-ts)) where stopped?=t halts replay cleanly at target. pos is snap itself
+  ;; when the record is skipped or stops replay, else snap's tables at the record's end-lsn and tx-id.
+  (def- step-apwr-rec ((s str) (off i64) (target PitrTarget) (snap st/DbSnap) (max-ts i64))
       -> (res/Result ReplayOut dbt/DbErr)
+    (try-ok ((_ (check-u60s s (fx+ off 4) 4)))
+      (let ((start-lsn (u60-at s (fx+ off 4))) (end-lsn (u60-at s (fx+ off 12)))
+            (cts (u60-at s (fx+ off 28))) (cur-lsn (st/dbsnap-lsn snap)))
+        (cond
+          ((fx> start-lsn end-lsn) (corrupt-wal off "APWR start-lsn > end-lsn"))
+          ((fx<= end-lsn cur-lsn) (res/Ok (make-replayout snap nil (imax max-ts cts))))
+          ((record-past-target-p target end-lsn cts) (res/Ok (make-replayout snap t max-ts)))
+          ((not (fx= start-lsn (fx+ cur-lsn 1))) (corrupt-wal off "APWR start-lsn gap against snapshot LSN"))
+          (t
+           (res/Ok (make-replayout (st/make-dbsnap (st/dbsnap-db-uuid snap) (u60-at s (fx+ off 20)) end-lsn
+                                                   (st/dbsnap-tables snap) (st/dbsnap-name-to-id snap))
+                                   nil (imax max-ts cts))))))))
+
+  ;; True when the ADBW frames in s[off..end) end exactly at end and the last one closes a transaction (COMMIT or
+  ;; SINGLE_OP) with the 16-byte (lsn, tx-id) pair stored at s[key..key+16).
+  (def- frames-end-at-p ((s str) (off i64) (end i64) (key i64)) -> bool
+    (if (fx> (fx+ off 36) end)
+      nil
+      (let ((next (fx+ off (fx+ 36 (bytes-u32-at s (fx+ off 24))))) (op (at s (fx+ off 4))))
+        (if (fx< next end)
+          (frames-end-at-p s next end key)
+          (and (fx= next end) (or (fx= op (wal/WAL-OP-COMMIT)) (fx= op (wal/WAL-F-SINGLE-OP)))
+               (string-eq-at s (fx+ off 8) (sub s key (fx+ key 16))))))))
+
+  ;; A run of checked but not yet applied APWR records: where replay stands after it (see step-apwr-rec), the offset of
+  ;; the next record (the segment length when the segment is finished) and the frame slices to apply, newest first.
+  (struct ApwrRun (out ReplayOut) (next i64) (frames (list str)))
+
+  ;; Finish the segment at offset off: cleanly when ok, else as WAL corruption with msg.
+  (def- end-run ((ok bool) (out ReplayOut) (slen i64) (frames (list str)) (off i64) (msg str))
+      -> (res/Result ApwrRun dbt/DbErr)
+    (if ok (res/Ok (make-apwrrun out slen frames)) (corrupt-wal off msg)))
+
+  ;; True when the damaged record at off may be a torn last write: no valid record follows and s[zoff..slen) is all zero.
+  (def- torn-rec-p ((allow-torn bool) (s str) (off i64) (slen i64) (zoff i64)) -> bool
+    (and allow-torn (not (has-valid-apwr-after-p s (fx+ off 1) slen)) (all-zero-tail-p s zoff slen)))
+
+  ;; Check APWR records of s[off..slen) and collect their frames, up to and including the first record that ends at or
+  ;; after lim or whose frames do not close its own transaction.
+  ;; When allow-torn is t, only an incomplete/zeroed record at EOF with no later valid APWR record is treated as torn.
+  (def- scan-apwr-run ((s str) (off i64) (slen i64) (lim i64) (target PitrTarget) (allow-torn bool) (out ReplayOut)
+                       (frames (list str))) -> (res/Result ApwrRun dbt/DbErr)
     (let ((rem (fx- slen off)))
       (cond
-        ((fx= rem 0) (res/Ok (make-replayout snap nil max-ts)))
-        ((fx< rem 48)
-         (if allow-torn
-           (res/Ok (make-replayout snap nil max-ts))
-           (res/Err (dbt/DbErrCorruptWal off "truncated APWR record header"))))
+        ((fx< rem 48) (end-run (or allow-torn (fx= rem 0)) out slen frames off "truncated APWR record header"))
         ((not (string-eq-at s off "APWR"))
-         (if (and allow-torn (all-zero-tail-p s off slen))
-           (res/Ok (make-replayout snap nil max-ts))
-           (res/Err (dbt/DbErrCorruptWal off "bad APWR record magic"))))
-        ((not (fx= (bytes-u32-at s (fx+ off 40)) (dbt/crc32c (sub s off (fx+ off 40)))))
-         (if (and allow-torn
-                  (not (has-valid-apwr-after-p s (fx+ off 1) slen))
-                  (all-zero-tail-p s (fx+ off 44) slen))
-           (res/Ok (make-replayout snap nil max-ts))
-           (res/Err (dbt/DbErrCorruptWal off "APWR record header crc32c mismatch"))))
+         (end-run (and allow-torn (all-zero-tail-p s off slen)) out slen frames off "bad APWR record magic"))
+        ((not (fx= (bytes-u32-at s (fx+ off 40)) (crc-span s off (fx+ off 40))))
+         (end-run (torn-rec-p allow-torn s off slen (fx+ off 44))
+                  out slen frames off "APWR record header crc32c mismatch"))
         (t
-         (let* ((flen (bytes-u32-at s (fx+ off 36))) (rec-end (fx+ off (fx+ 48 flen))))
-           (if (or (fx< flen 0) (fx> rec-end slen))
-             (if (and allow-torn (not (has-valid-apwr-after-p s (fx+ off 1) slen)))
-               (res/Ok (make-replayout snap nil max-ts))
-               (res/Err (dbt/DbErrCorruptWal off "truncated APWR record payload")))
-             (let ((crc-off (fx- rec-end 4)))
-               (if (not (fx= (bytes-u32-at s crc-off) (dbt/crc32c (sub s off crc-off))))
-                 (if (and allow-torn
-                          (not (has-valid-apwr-after-p s (fx+ off 1) slen))
-                          (or (fx< (fx- slen rec-end) 48) (all-zero-tail-p s rec-end slen)))
-                   (res/Ok (make-replayout snap nil max-ts))
-                   (res/Err (dbt/DbErrCorruptWal off "APWR record crc32c mismatch")))
-                 (try-ok ((ro (step-apwr-rec s off flen epoch target snap max-ts)))
-                   (if (replayout-stopped ro)
-                      (res/Ok ro)
-                      (replay-apws-loop s rec-end slen epoch target allow-torn
-                                        (replayout-snap ro) (replayout-max-ts ro))))))))))))
+         (let* ((crc-off (fx+ off (fx+ 44 (bytes-u32-at s (fx+ off 36))))) (rec-end (fx+ crc-off 4)))
+           (cond
+             ((fx> rec-end slen)
+              (end-run (torn-rec-p allow-torn s off slen slen) out slen frames off "truncated APWR record payload"))
+             ((not (fx= (bytes-u32-at s crc-off) (crc-span s off crc-off)))
+              (end-run (torn-rec-p allow-torn s off slen (if (fx< (fx- slen rec-end) 48) slen rec-end))
+                       out slen frames off "APWR record crc32c mismatch"))
+             (t
+              (let ((cur-lsn (st/dbsnap-lsn (replayout-snap out))))
+                (try-ok ((out2 (step-apwr-rec s off target (replayout-snap out) (replayout-max-ts out))))
+                  (let* ((skip (fx= (st/dbsnap-lsn (replayout-snap out2)) cur-lsn)) (fs (fx+ off 44))
+                         (frames2 (if skip frames (cons (sub s fs crc-off) frames))))
+                    (cond
+                      ((replayout-stopped out2) (res/Ok (make-apwrrun out2 slen frames)))
+                      ((and (fx< rec-end lim) (or skip (frames-end-at-p s fs crc-off (fx+ off 12))))
+                       (scan-apwr-run s rec-end slen lim target allow-torn out2 frames2))
+                      (t (res/Ok (make-apwrrun out2 rec-end frames2))))))))))))))
+
+  ;; Replay the collected ADBW frames of run onto snap and verify zero truncation and the exact end-lsn & tx-id of run.
+  (def- apply-apwr-run ((snap st/DbSnap) (epoch i64) (run ApwrRun) (off i64)) -> (res/Result st/DbSnap dbt/DbErr)
+    (if (null (apwrrun-frames run))
+      (res/Ok snap)
+      (try-ok ((wh (wal/wal-header-encode (st/dbsnap-db-uuid snap) epoch))
+               (wr (wal/wal-replay snap epoch (bytes-concat (cons wh (reverse (apwrrun-frames run)))))))
+        (let ((snap2 (wal/walrecovery-snap wr)) (pos (replayout-snap (apwrrun-out run))))
+          (cond
+            ((or (not (fx= (wal/walrecovery-truncated-bytes wr) 0)) (wal/walrecovery-needs-rollover wr))
+             (corrupt-wal off "APWR embedded frames truncated or uncommitted"))
+            ((not (fx= (st/dbsnap-lsn snap2) (st/dbsnap-lsn pos))) (corrupt-wal off "APWR frame end-lsn mismatch"))
+            ((not (fx= (st/dbsnap-tx-id snap2) (st/dbsnap-tx-id pos))) (corrupt-wal off "APWR frame tx-id mismatch"))
+            (t (res/Ok snap2)))))))
+
+  ;; Self-tail-recursive APWS replay loop (O(1) Wasm32 call stack under --wasm-no-tail-call).
+  ;; Applies records in runs, one WAL replay per run; a run ends with the record that reaches win bytes. Every record of
+  ;; a run but the last is known to close a transaction at its own (end-lsn, tx-id), and the replay checks the last one,
+  ;; so a run that applies gives the same snapshot as its records one by one. Any error restarts from the run's first
+  ;; record with win 0, one record per run, to report what the first failing record reports on its own.
+  (def- replay-apws-loop ((s str) (off i64) (epoch i64) (target PitrTarget) (allow-torn bool) (snap st/DbSnap)
+                          (max-ts i64) (win i64)) -> (res/Result ReplayOut dbt/DbErr)
+    (match (try-ok ((run (scan-apwr-run s off (len s) (fx+ off win) target allow-torn
+                                        (make-replayout snap nil max-ts) nil))
+                    (snap2 (apply-apwr-run snap epoch run off)))
+             (let ((out (apwrrun-out run)))
+               (res/Ok (make-apwrrun (make-replayout snap2 (replayout-stopped out) (replayout-max-ts out))
+                                     (apwrrun-next run) nil))))
+      ((res/Err e) (if (fx= win 0) (dbt/db-err e "") (replay-apws-loop s off epoch target allow-torn snap max-ts 0)))
+      ((res/Ok run)
+       (let ((next (apwrrun-next run)) (out (apwrrun-out run)))
+         (if (fx>= next (len s))
+           (res/Ok out)
+           (replay-apws-loop s next epoch target allow-torn (replayout-snap out) (replayout-max-ts out) win))))))
+
+  ;; Bytes of APWR records after which replay applies a run (64 KiB). A run copies its frames, so a larger one
+  ;; needs a larger heap.
+  (def- REPLAY-RUN-BYTES () -> i64 65536)
 
   ;; Replay an unsealed/in-progress APWS WAL tail onto snap, stopping cleanly at any torn EOF tail or target.
   ;; Fails closed if an LSN target precedes snap's LSN, if a time target is negative or older than a commit in the tail
@@ -730,12 +782,12 @@
   (def pitr-replay-wal-tail ((snap st/DbSnap) (wal-bytes str) (target PitrTarget))
       -> (res/Result st/DbSnap dbt/DbErr)
     (if (match target ((PitrTargetLsn tlsn) (fx< tlsn (st/dbsnap-lsn snap))) (_ nil))
-      (res/Err (dbt/DbErrRange "target-lsn precedes base-lsn"))
+      (dbt/db-err-range "target-lsn precedes base-lsn")
       (try-ok ((hpr (validate-apws-hdr wal-bytes (st/dbsnap-db-uuid snap) -1))
-               (ro (replay-apws-loop wal-bytes 40 (len wal-bytes) (car hpr) target t snap 0)))
+               (ro (replay-apws-loop wal-bytes 40 (car hpr) target t snap 0 (REPLAY-RUN-BYTES))))
         ;; Replay applies no record past the target time, so only one that snap already held can raise max-ts above it.
         (if (match target ((PitrTargetTs tts) (fx> (replayout-max-ts ro) tts)) (_ nil))
-          (res/Err (dbt/DbErrRange "target-ts precedes base snapshot"))
+          (dbt/db-err-range "target-ts precedes base snapshot")
           (check-target-reached target ro)))))
 
   ;; Replay verified archived WAL segments in strict LSN order, re-verifying whole-segment CRC32C on read.
@@ -748,7 +800,7 @@
              (cur-lsn (st/dbsnap-lsn snap)))
         (cond
           ((not (valid-seg-filename-p sid fname))
-           (res/Err (dbt/DbErrCorruptWal 0 (cat "invalid segment filename: " fname))))
+           (corrupt-wal 0 (cat "invalid segment filename: " fname)))
           ((fx<= (pitrsegentry-end-lsn seg) cur-lsn)
            (replay-archive-segs archive-dir (cdr segs) target snap prev-ep (imax max-ts (pitrsegentry-max-ts seg))))
           ((fx> (pitrsegentry-start-lsn seg) (fx+ cur-lsn 1))
@@ -759,9 +811,9 @@
              ((res/Ok bs)
               (cond
                 ((not (fx= (len bs) (pitrsegentry-byte-len seg)))
-                 (res/Err (dbt/DbErrCorruptWal 0 (cat "segment size mismatch during replay: " fname))))
-                ((not (fx= (dbt/crc32c bs) (pitrsegentry-crc32c seg)))
-                 (res/Err (dbt/DbErrCorruptWal 0 (cat "segment crc32c mismatch during replay: " fname))))
+                 (corrupt-wal 0 (cat "segment size mismatch during replay: " fname)))
+                ((not (fx= (crc-all bs) (pitrsegentry-crc32c seg)))
+                 (corrupt-wal 0 (cat "segment crc32c mismatch during replay: " fname)))
                 (t
                  (match (validate-apws-hdr bs (st/dbsnap-db-uuid snap) sid)
                    ((res/Err e) (res/Err e))
@@ -769,7 +821,7 @@
                     (let ((ep (car hpr)) (flags (cdr hpr)))
                       (cond
                         ((and (fx>= prev-ep 0) (fx< ep prev-ep))
-                         (res/Err (dbt/DbErrCorruptWal 24 (cat "segment epoch regression during replay: " fname))))
+                         (corrupt-wal 24 (cat "segment epoch regression during replay: " fname)))
                         ((and (fx= flags 1)
                               (match target
                                 ((PitrTargetTs tts) (and (fx> tts max-ts) (fx< tts (pitrsegentry-min-ts seg))))
@@ -777,7 +829,7 @@
                          (res/Err (dbt/DbErrRange
                                     "target-ts falls inside coarse-timestamp archived segment; use PitrTargetLsn or exact archive boundary")))
                         (t
-                         (try-ok ((ro (replay-apws-loop bs 40 (len bs) ep target nil snap max-ts)))
+                         (try-ok ((ro (replay-apws-loop bs 40 ep target nil snap max-ts (REPLAY-RUN-BYTES))))
                            (if (replayout-stopped ro)
                               (res/Ok ro)
                               (replay-archive-segs archive-dir (cdr segs) target
@@ -785,25 +837,22 @@
 
   ;; Verify that an explicit LSN or timestamp recovery target was actually reached (fail closed if beyond archive tip).
   (def- check-target-reached ((target PitrTarget) (ro ReplayOut)) -> (res/Result st/DbSnap dbt/DbErr)
-    (let ((snap (replayout-snap ro)) (stopped (replayout-stopped ro)) (max-ts (replayout-max-ts ro)))
-      (match target
-        ((PitrTargetLsn tlsn)
-         (if (and (not stopped) (fx< (st/dbsnap-lsn snap) tlsn))
-           (res/Err (dbt/DbErrRange "recovery target not reached"))
-           (res/Ok snap)))
-        ((PitrTargetTs tts)
-         (if (and (not stopped) (fx< max-ts tts))
-           (res/Err (dbt/DbErrRange "recovery target not reached"))
-           (res/Ok snap)))
-        (PitrTargetLatest (res/Ok snap)))))
+    (let ((snap (replayout-snap ro)))
+      (if (or (replayout-stopped ro)
+              (match target
+                ((PitrTargetLsn tlsn) (fx>= (st/dbsnap-lsn snap) tlsn))
+                ((PitrTargetTs tts) (fx>= (replayout-max-ts ro) tts))
+                (PitrTargetLatest t)))
+        (res/Ok snap)
+        (dbt/db-err-range "recovery target not reached"))))
 
   ;; Validate that target does not precede the base backup snapshot point.
   (def- check-target-bounds ((m PitrManifest) (target PitrTarget)) -> (res/Result bool dbt/DbErr)
     (match target
       ((PitrTargetLsn tlsn)
-       (if (fx< tlsn (pitrmanifest-base-lsn m)) (res/Err (dbt/DbErrRange "target-lsn precedes base-lsn")) (res/Ok t)))
+       (if (fx< tlsn (pitrmanifest-base-lsn m)) (dbt/db-err-range "target-lsn precedes base-lsn") (res/Ok t)))
       ((PitrTargetTs tts)
-       (if (fx< tts (pitrmanifest-backup-ts m)) (res/Err (dbt/DbErrRange "target-ts precedes backup-ts")) (res/Ok t)))
+       (if (fx< tts (pitrmanifest-backup-ts m)) (dbt/db-err-range "target-ts precedes backup-ts") (res/Ok t)))
       (PitrTargetLatest (res/Ok t))))
 
   ;; Restore a DbSnap from base backup + WAL archive up to target, failing closed on any corruption, gap, or unreached target.
@@ -836,7 +885,7 @@
       -> (res/Result stor/DiskDb dbt/DbErr) (!fs !fs-ro !try)
     (try-ok ((snap (pitr-restore backup-dir archive-dir target)))
       (if (path-exists-p (pjoin out-dir "MANIFEST"))
-         (res/Err (dbt/DbErrConflict (cat "restore target dir already has MANIFEST: " out-dir)))
+         (dbt/db-err-conflict (cat "restore target dir already has MANIFEST: " out-dir))
          (try-ok ((_ (mkdir-p out-dir)))
            (let* ((uuid (st/dbsnap-db-uuid snap))
                    (m1 (wal/make-manifest uuid 1 (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap))))
@@ -874,13 +923,13 @@
   ;; Callers maintaining a PITR archive should use pitr-vacuum-wal-with-archive to verify archival continuity first.
   (def pitr-vacuum-wal ((ddb stor/DiskDb)) -> (res/Result WalVacuumOut dbt/DbErr) (!fs !fs-ro !try)
     (if (stor/diskdb-fenced-p ddb)
-      (res/Err (dbt/DbErrUncertainWrite "cannot vacuum WAL on fenced DiskDb handle"))
+      (dbt/db-err-uncertain "cannot vacuum WAL on fenced DiskDb handle")
       (let* ((dir (stor/diskdb-dir ddb)) (old-ep (stor/diskdb-epoch ddb)) (wal-before (stor/diskdb-wal-bytes ddb)))
         (match (stor/disk-db-checkpoint ddb)
           ((res/Err e) (res/Err e))
           ((res/Ok ddb2)
            (if (stor/diskdb-fenced-p ddb2)
-             (res/Err (dbt/DbErrUncertainWrite "checkpoint returned fenced DiskDb handle; skipping epoch pruning"))
+             (dbt/db-err-uncertain "checkpoint returned fenced DiskDb handle; skipping epoch pruning")
              (let* ((new-ep (stor/diskdb-epoch ddb2)) (wal-after (stor/diskdb-wal-bytes ddb2))
                     (lwm (read-prune-lwm dir))
                     (pruned-bytes (if (fx> new-ep old-ep) (prune-old-epochs dir lwm (fx- new-ep 1) 0) 0))
@@ -904,5 +953,5 @@
         ((res/Ok aidx)
          (let ((tip (archive-tip-lsn (pitrarchiveindex-segments aidx) 0)))
            (if (fx< tip cur-lsn)
-             (res/Err (dbt/DbErrConflict "unarchived WAL transactions exist; archive before vacuuming"))
+             (dbt/db-err-conflict "unarchived WAL transactions exist; archive before vacuuming")
              (pitr-vacuum-wal ddb))))))))
