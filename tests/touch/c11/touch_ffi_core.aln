@@ -62,7 +62,7 @@
     ;; Test counters & assertions
     test-reset-counts! test-checks test-fails check! check-eq! require!
     ;; Shared byte/file/AMEV/tree/measure helpers
-    alloc-bytes-from-str alloc-u8-list slurp-file-bounded slurp-file-bytes bytes-to-hex hex-to-buf sha256-hex-buf
+    alloc-bytes-from-str alloc-u8-list slurp-file-bounded slurp-file-bytes slurp-file-exact bytes-to-hex hex-to-buf sha256-hex-buf
     ev-new ev-free ev-buf ev-len ev-begin! ev-sync! ev-add! ev-viewport! ev-insets!
     ev-ui! ev-text! ev-async! ev-scroll-lazy-h!
     find-node measure-cell run-cell-turn)
@@ -732,8 +732,8 @@
   ;; Read a regular file of min-n to max-n bytes into a fresh C buffer -> (ptr . len), or (0 . 0). The open never blocks, the
   ;; type and size checked are those of the open file, and so is the number of bytes read. EINTR (4) starts a read again.
   (def slurp-file-bounded ((path str) (min-n i64) (max-n i64)) -> (pair int i64) (!io !ffi)
-    (let* ((size (xalloc 8))
-           (fd (if (and (fx>= min-n 0) (fx>= max-n min-n) (fx<= max-n 67108864)) (r-open-file path size) -1))
+    (let* ((size (c-malloc 8))
+           (fd (if (and (not (= size 0)) (fx>= min-n 0) (fx>= max-n min-n) (fx<= max-n 67108864)) (r-open-file path size) -1))
            (n (if (fx< fd 0) -1 (ffi-read-i64 size 0)))
            (p (if (and (fx>= fd 0) (>= n min-n) (<= n max-n)) (c-malloc (fx+ max-n 1)) 0))
            (got (if (= p 0) -1 (read-fd-loop fd p 0 (fx+ max-n 1)))))
@@ -744,6 +744,14 @@
   ;; Read a bounded regular binary file (1 B .. 16 MiB) into a fresh C buffer -> (ptr . len), or (0 . 0) on error.
   (def slurp-file-bytes ((path str)) -> (pair int i64) (!io !ffi)
     (slurp-file-bounded path 1 16777216))
+
+  ;; Read a bounded nonempty file, then give the C caller exactly its bytes so overreads cross the allocation boundary.
+  (def slurp-file-exact ((path str) (max-n i64)) -> (pair int i64) (!io !ffi)
+    (let* ((read (slurp-file-bounded path 1 max-n)) (got (cdr read))
+           (p (if (= (car read) 0) 0 (c-malloc got))))
+      (if (= p 0) nil (c-memcpy p (car read) got))
+      (xfree (car read))
+      (if (= p 0) (cons 0 0) (cons p got))))
 
   ;; Convert one nibble (0..15) to lowercase ASCII hex byte.
   (def- hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))

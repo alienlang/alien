@@ -1,0 +1,148 @@
+;;; C ABI oracle of ../unit/test_inc_compile.aln: verify the incremental and cold AMBC images
+;;; and compare the AMBP frames they commit on the same three turns.
+;;; Usage: test_inc_frames_c PREFIX... reads PREFIX.inc and PREFIX.cold.
+
+(import touch_ffi_core :as fc)
+(import touch_abi :only (abi-const abi-field abi-size))
+
+;; Index right after the last '/' in name, or 0 if name has no slash.
+(def- base-start ((name str) (i i64)) -> i64
+  (cond ((fx< i 0) 0)
+        ((fx= (byte name i) 47) (fx+ i 1))
+        (t (base-start name (fx- i 1)))))
+
+;; Check only the basename, not names of enclosing directories.
+(def- of-app? ((name str) (app str)) -> bool
+  (string-eq-at name (base-start name (fx- (len name) 1)) (cat app "-")))
+
+;; Report an oracle failure without skipping cleanup at the owning scope.
+(def- fail ((why str)) -> i64 !io
+  (print-err (cat "[FAIL] " why))
+  -1)
+
+;; Verify and load a whole AMBC image. Only a successfully loaded app escapes this scope.
+(def- load ((path str) (profile i64)) -> int (!io !ffi)
+  (let* ((bc (fc/slurp-file-exact path 4194304)) (view (fc/c-malloc (abi-size "AmBcView")))
+         (app (fc/c-am-create-cfg-prof profile 4294967295 (fc/c-slab-preset 3)))
+         (rc (cond
+               ((or (= (car bc) 0) (= view 0) (= app 0)) (fail (cat "read or allocate " path)))
+               (t (let* ((scratch (abi-field "AmApp" "verify_scratch" app))
+                         (v (if (fx= profile 0) (fc/c-am-bc-verify (car bc) (cdr bc) 4294967295 scratch view)
+                              (fc/c-am-bc-verify-prof profile (car bc) (cdr bc) 4294967295 scratch view))))
+                    (if (not (fx= v 0)) (fail (cat "verify " path " rc=" (str v)))
+                      (let ((l (fc/c-am-load-bc app (car bc) (cdr bc))))
+                        (if (fx= l 0) 0 (fail (cat "load " path " rc=" (str l)))))))))))
+    (fc/xfree view) (fc/xfree (car bc))
+    (if (fx= rc 0) app (progn (fc/c-am-destroy app) 0))))
+
+;; The old writer sees a two-record wire capacity (20 + 2 * 44 = 108 bytes); allocate an exact 108-byte AMEV buffer.
+(def- event-packet ((app int) (ev int) (rec int) (turn i64) (target i64) (ui bool)) -> i64 (!io !ffi)
+  (let* ((cap 108) (epoch (fc/c-am-ve app)) (pair? (and (fx= target 0) ui))
+         (hdr (fc/c-am-amev-wr-hdr ev cap 0 epoch (fc/c-am-fseq app) (if pair? 2 1))))
+    (if (not (fx= hdr 20)) (fail "event header")
+      (progn
+        (fc/c-memset rec 0 (abi-size "AmEvRec"))
+        (if (fx> target 0)
+          (progn (fc/wr-u8! rec 0 2) (fc/wr-u32! rec 4 target) (fc/wr-u32! rec 8 1) (fc/wr-u32! rec 32 epoch))
+          (progn (fc/wr-u8! rec 0 1) (ffi-write-i64 rec 16 16)
+                 (fc/wr-i32! rec 24 (fx* (fx+ 320 (fx* 24 turn)) 16))
+                 (fc/wr-i32! rec 28 10240) (fc/wr-u32! rec 52 (fx+ turn 1))))
+        (let* ((n (fc/c-am-amev-wr-rec (fc/ptr-add ev hdr) (fx- cap hdr) rec)) (pos (fx+ hdr n)))
+          (cond
+            ((not (fx= n 44)) (fail "event record"))
+            ((not pair?) pos)
+            (t (fc/c-memset rec 0 (abi-size "AmEvRec"))
+               (fc/wr-u8! rec 0 13) (fc/wr-u32! rec 52 (fx+ turn 1))
+               (let ((extra (fc/c-am-amev-wr-rec (fc/ptr-add ev pos) (fx- cap pos) rec)))
+                 (if (fx= extra 44) (fx+ pos extra) (fail "insets record"))))))))))
+
+;; Translate each measurement request to the original deterministic width and height; return the request extent.
+(def- measure-rows! ((q int) (reply int) (pos i64) (i i64) (count i64)) -> i64 !ffi
+  (if (fx= i count) pos
+    (let ((n (fc/rd-u16 q (fx+ pos 18))) (size (fc/rd-i32 q (fx+ pos 8))) (out (fx+ 24 (fx* 12 i))))
+      (fc/wr-u32! reply out (fc/rd-u32 q pos))
+      (fc/wr-i32! reply (fx+ out 4) (fx/ (fx* n size) 2))
+      (fc/wr-i32! reply (fx+ out 8) (fx/ (fx* size 5) 4))
+      (measure-rows! q reply (fx+ pos (fx+ 20 n)) (fx+ i 1) count))))
+
+;; Drive at most 16 measurement rounds with the real AMMR header writer and report its exact return length.
+(def- finish-turn ((app int) (pe int) (me int) (reply int) (rc i64) (rounds i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx= rc 2) 0)
+    ((and (fx= rc 1) (fx< rounds 16))
+     (let* ((q (abi-field "AmMeasureEnvelope" "ammq_bytes" me)) (count (fc/rd-u32 q 20))
+            (tok (fc/rd-u64 me 0)) (cap (fx+ 24 (fx* 12 512))))
+       (cond
+         ((fx> count 512) (fail "measure count"))
+         ((not (fx= (fc/c-am-ammr-wr-hdr reply cap (fc/rd-u16 me 12) tok (fc/rd-u32 me 8) count) 24)) (fail "measure header"))
+         ((not (fx= (measure-rows! q reply 24 0 count) (fc/rd-u32 me 24))) (fail "measure extent"))
+         (t (finish-turn app pe me reply
+              (fc/c-am-provide-measures app tok reply (fx+ 24 (fx* 12 count)) pe me) (fx+ rounds 1))))))
+    (t (fail (cat "am_app_step status " (str rc))))))
+
+;; Reuse the event, measure, and patch buffers across all three turns and both apps.
+(struct frames (ev int) (rec int) (me int) (reply int) (pa int) (pb int))
+
+;; Tap the target, or send the viewport and (for UI) its paired insets, then finish measuring.
+(def- turn! ((app int) (s frames) (pe int) (turn i64) (target i64) (ui bool)) -> i64 (!io !ffi)
+  (let* ((ev (frames-ev s)) (me (frames-me s)) (n (event-packet app ev (frames-rec s) turn target ui)))
+    (if (fx< n 0) n (finish-turn app pe me (frames-reply s) (fc/c-am-step app ev n pe me) 0))))
+
+;; Walk exactly the announced ops, retaining the last binding of tap (event 2) to handler 1.
+(def- button-ops ((p int) (n i64) (pos int) (op int) (left i64) (found i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx= left 0) (cond ((not (= (fc/rd-u64 pos 0) n)) (fail "AMBP extent"))
+                       ((fx= found 0) (fail "counter button")) (t found)))
+    ((not (fx= (fc/c-am-ambp-next-op p n pos op) 0)) (fail "AMBP op"))
+    (t (button-ops p n pos op (fx- left 1)
+         (if (and (fx= (fc/rd-u8 op 0) 11) (fx= (fc/rd-u32 op 8) 2) (fx= (fc/rd-u32 op 12) 1)) (fc/rd-u32 op 4) found)))))
+
+;; Reject a bad header before trusting its op count. Scratch holds size_t pos, flags, epoch, seq and count.
+(def- button ((pe int)) -> i64 (!io !ffi)
+  (let* ((p (abi-field "AmPatchEnvelope" "patch_bytes" pe)) (n (fc/rd-u32 pe 24))
+         (tmp (fc/c-malloc 24)) (op (fc/c-malloc (abi-size "AmBpOp")))
+         (id (cond
+               ((or (= tmp 0) (= op 0)) (fail "allocate AMBP parser scratch"))
+               ((not (fx= (fc/c-am-ambp-parse-hdr p n (fc/ptr-add tmp 8) (fc/ptr-add tmp 12)
+                                                 (fc/ptr-add tmp 16) (fc/ptr-add tmp 20)) 0)) (fail "AMBP header"))
+               (t (ffi-write-u64 tmp 0 (abi-const "AM_AMBP_HDR_SIZE"))
+                  (button-ops p n tmp op (fc/rd-u32 tmp 20) 0)))))
+    (fc/xfree op) (fc/xfree tmp)
+    id))
+
+;; Compare turns 0 to 2. Only the counter app is tapped after its first frame.
+(def- turns ((name str) (a int) (b int) (s frames) (turn i64) (target i64)) -> i64 (!io !ffi)
+  (if (fx= turn 3) 0
+    (let ((ui (of-app? name "alienpic")) (pa (frames-pa s)) (pb (frames-pb s)))
+      (cond
+        ((or (not (fx= (turn! a s pa turn target ui) 0)) (not (fx= (turn! b s pb turn target ui) 0))) -1)
+        ((not (and (fx= (fc/rd-u32 pb 24) (fc/rd-u32 pa 24))
+                   (fx= (fc/c-memcmp (ffi-read-ptr pa 16) (ffi-read-ptr pb 16) (fc/rd-u32 pa 24)) 0)))
+         (fail (cat name ": frames differ at turn " (str turn))))
+        (t (let ((next (if (and (fx= turn 0) (of-app? name "counter")) (button pa) target)))
+             (cond ((fx< next 0) next)
+                   ((not (and (fx= (fc/c-am-commit a (fc/rd-u64 pa 0)) 0) (fx= (fc/c-am-commit b (fc/rd-u64 pb 0)) 0))) (fail "commit frame"))
+                   (t (turns name a b s (fx+ turn 1) next)))))))))
+
+;; Own both apps and every per-pair allocation, including on the first failed assertion or allocation.
+(def- run-pair ((name str)) -> i64 (!io !ffi)
+  (let* ((profile (if (of-app? name "alienpic") 2 0)) (a (load (cat name ".inc") profile))
+         (b (if (= a 0) 0 (load (cat name ".cold") profile)))
+         (ev (fc/c-malloc 108)) (rec (fc/c-malloc (abi-size "AmEvRec")))
+         (me (fc/c-malloc (abi-size "AmMeasureEnvelope"))) (reply (fc/c-malloc (fx+ 24 (fx* 12 512))))
+         (pa (fc/c-malloc (abi-size "AmPatchEnvelope"))) (pb (fc/c-malloc (abi-size "AmPatchEnvelope")))
+         (rc (cond ((or (= a 0) (= b 0)) -1)
+                   ((or (= ev 0) (= rec 0) (= me 0) (= reply 0) (= pa 0) (= pb 0)) (fail "allocate frame scratch"))
+                   (t (turns name a b (make-frames ev rec me reply pa pb) 0 0)))))
+    (fc/xfree pb) (fc/xfree pa) (fc/xfree reply) (fc/xfree me) (fc/xfree rec) (fc/xfree ev)
+    (fc/c-am-destroy b) (fc/c-am-destroy a)
+    rc))
+
+;; Stop on the first failed pair and publish success only once all pairs have been compared.
+(def- run-apps ((names (list str))) -> i64 (!io !ffi)
+  (cond ((null names) (print "[PASS] C verification and byte-identical incremental/cold AMBP frames") 0)
+        ((fx= (run-pair (car names)) 0) (run-apps (cdr names)))
+        (t 1)))
+
+;; The unit gate supplies one or more AMBC image prefixes.
+(def main () -> i64 (!io !ffi) (run-apps (cdr (sys-argv))))

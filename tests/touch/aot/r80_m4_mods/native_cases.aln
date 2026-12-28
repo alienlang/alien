@@ -1,383 +1,434 @@
-;;; tests/touch/aot/r80_m4_mods/native_cases.aln -- Native C case text for the M5/M7 differential:
-;;; leaf boundaries, accessors, allocation arenas and every compact op.
+;;; tests/touch/aot/r80_m4_mods/native_cases.aln -- The M5/M7 differential program: direct AArch64 code against C11 AOT.
+;;; native_run.aln builds it for aarch64-linux without a libc and runs it under qemu-aarch64. Each case compares the return
+;;; code, sticky trap, meters, output and every written byte. Both runs reuse the same arena addresses. It covers leaf
+;;; boundaries, accessors, allocation arenas, the row renderer, callee-saved registers and every compact op.
 
-(module r80_m4_mods.native_cases
-  (export m7-native-tests accessor-native-tests arena-native-tests compact-native-tests)
+(import touch_abi :only (abi-off abi-size abi-const abi-field abi-set))
+(import touch.aot_arm64_enc :as enc)
+(import touch.fe :as fe)
+(import probe_host :only (alloc quit))
+(import r80_m4_mods.diff_module :only (compact-ops))
 
-  ;; Sweep depth and fuel around entry boundaries, signed near-multiples and copy tails.
-  (def m7-native-tests () -> str
-    "static int m7_leaves(void) {
-    for (int op = 15; op <= 18; ++op) {
-        for (unsigned depth = 253; depth <= 256; ++depth) {
-            for (int64_t fuel = 0; fuel <= 5; ++fuel) {
-                if (compare(op, am_val_from_i59(13), 128, 3, 0, depth, fuel)) return 60 + op;
-                if (compare(op, am_val_from_i59(13), 128, 3, AM_ERR_UTF8, depth, fuel)) return 70 + op;
-                if (compare(op, AM_FALSE, 128, 3, 0, depth, fuel)) return 80 + op;
-                if (compare(op, am_val_from_i59(13), 16, 0, 0, depth, fuel)) return 90 + op;
-            }
-        }
-    }
-    for (unsigned depth = 253; depth <= 256; ++depth) {
-        for (int64_t fuel = 0; fuel <= 9; ++fuel) {
-            if (compare(53, am_val_from_i59(2), 0, 0, 0, depth, fuel)) return 110;
-            for (int op = 54; op <= 55; ++op) {
-                if (compare(op, am_val_from_i59(1), 0, 0, 0, depth, fuel)) return 111;
-                if (compare(op, AM_FALSE, 0, 0, 0, depth, fuel)) return 112;
-            }
-        }
-    }
-    return 0;
-}
-static int m7_div_value(unsigned i, int64_t n) {
-    for (int op = 19 + 2 * (int)i; op < 21 + 2 * (int)i; ++op) {
-        if (compare(op, am_val_from_i59(n), 0, 0, 0, 0, 2)) return 1;
-    }
-    return 0;
-}
-static int m7_divmod(void) {
-    const int divisors[] = {3, 5, 7, 10, 100, 999, 9999, 10000};
-    const int64_t lo = -(INT64_C(1) << 58), hi = (INT64_C(1) << 58) - 1;
-    uint64_t seed = UINT64_C(0x6f2e53bc891a457d);
-    for (unsigned i = 0; i < sizeof(divisors) / sizeof(divisors[0]); ++i) {
-        const int d = divisors[i];
-        for (int k = -2; k <= 2; ++k) {
-            if (m7_div_value(i, d + k) || m7_div_value(i, -d + k) || m7_div_value(i, k)) return 150 + (int)i;
-        }
-        for (int k = 0; k <= d + 1; k += d > 7 ? d - 1 : 1) {
-            if (m7_div_value(i, hi - k) || m7_div_value(i, lo + k)) return 160 + (int)i;
-        }
-        if (m7_div_value(i, hi / d * d) || m7_div_value(i, lo / d * d)) return 170 + (int)i;
-        for (int k = 0; k < 256; ++k) {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            int64_t n = (int64_t)(seed & ((UINT64_C(1) << 59) - 1)) + lo;
-            if (m7_div_value(i, n) || m7_div_value(i, n / d * d)) return 180 + (int)i;
-        }
-        if (compare(19 + 2 * (int)i, AM_FALSE, 0, 0, 0, 0, 2) ||
-            compare(20 + 2 * (int)i, AM_TRUE, 0, 0, 0, 0, 2)) return 190 + (int)i;
-    }
-    return 0;
-}
-static int m7_copies(void) {
-    for (int n = 0; n <= 17; ++n) {
-        size_t cap = 8U * (unsigned)(2 * n + 3);
-        int units = 2 * n + 3;
-        for (int d = -1; d <= 1; ++d) {
-            if (compare(35 + n, AM_FALSE, cap, units + d, 0, 0, 2)) return 200 + n;
-            if (compare(35 + n, AM_TRUE, cap + d, units, 0, 0, 2)) return 220 + n;
-        }
-    }
-    return 0;
-}
-static AmApp cstr_app;
-static _Alignas(8) uint8_t s0_mem[64], s1_mem[64];
-static AmVal s0_strs[4], s1_strs[4];
-_Static_assert(offsetof(AmExecCtx, spaces) + 3U * sizeof(const AmArena *) == 40U, \"spaces[3]\");
-_Static_assert(offsetof(AmExecCtx, nspaces) == 80U, \"nspaces\");
-_Static_assert(offsetof(AmExecCtx, code_slot) == 112U, \"code_slot\");
-_Static_assert(offsetof(AmCodeSlot, strs) == 136U, \"strs\");
-_Static_assert(offsetof(AmCodeSlot, str_arena) == 144U, \"str_arena\");
-_Static_assert(offsetof(AmApp, cfg) + offsetof(AmSlabConfig, bc_max_strs) == 104U, \"bc_max_strs\");
-static AmVal seed_str(AmArena *a, const char *s, uint32_t len) {
-    AmObjHdr *h = am_arena_alloc_obj(a, AM_TAG_STR, len);
-    uint8_t *dst = (uint8_t *)h + 8;
-    for (uint32_t i = 0; i < len; ++i) dst[i] = (uint8_t)s[i];
-    h->flags = AM_OBJ_FLAG_FROZEN;
-    return am_val_make_ptr(h, AM_TAG_STR);
-}
-static int m8_cstr_case(uint32_t nspaces, const AmArena *sp1, const AmArena *sp3,
-                        const AmArena *sp4, int want_rc, AmVal want_val, int want_alloc) {
-    am_arena_init(&alloc, memory, 128, 213);
-    for (size_t j = 0; j < 128; ++j) memory[j] = 0xa5;
-    AmExecCtx want = {.app = &cstr_app, .arena = &alloc,
-                      .spaces = {&alloc, sp1, &obj, sp3, sp4}, .nspaces = nspaces,
-                      .fuel = 10, .work = 10, .code_slot = &cstr_app.code[0]};
-    AmVal wr = AM_TRUE, gr = AM_TRUE;
-    int rc = r80_c11_get_vtable()->fn_update(&want, am_val_from_i59(56), AM_NIL, &wr);
-    size_t used = alloc.used;
-    for (size_t j = 0; j < 128; ++j) expected[j] = memory[j];
-    am_arena_init(&alloc, memory, 128, 213);
-    for (size_t j = 0; j < 128; ++j) memory[j] = 0xa5;
-    AmExecCtx got = {.app = &cstr_app, .arena = &alloc,
-                     .spaces = {&alloc, sp1, &obj, sp3, sp4}, .nspaces = nspaces,
-                     .fuel = 10, .work = 10, .code_slot = &cstr_app.code[0]};
-    int gc = r80_arm_get_vtable()->fn_update(&got, am_val_from_i59(56), AM_NIL, &gr);
-    if (rc != want_rc || gc != rc || got.trap != want.trap || got.work != want.work ||
-        alloc.used != used || gr != wr) return 1;
-    if (want_val != 0U && wr != want_val) return 1;
-    if (want_alloc && used == 0U) return 1;
-    if (!want_alloc && used != 0U) return 1;
-    for (size_t j = 0; j < 128; ++j) if (memory[j] != expected[j]) return 1;
-    return 0;
-}
-static int m8_cstr_guard(void) {
-    cstr_app.cfg.bc_max_strs = 4U;
-    am_arena_init(&cstr_app.code[0].str_arena, s0_mem, sizeof(s0_mem), AM_ARENA_CODE);
-    am_arena_init(&cstr_app.code[1].str_arena, s1_mem, sizeof(s1_mem), AM_ARENA_CODE);
-    cstr_app.code[0].loaded = true; cstr_app.code[0].is_aot = true; cstr_app.code[0].strs = s0_strs;
-    cstr_app.code[1].loaded = true; cstr_app.code[1].is_aot = true; cstr_app.code[1].strs = s1_strs;
-    s0_strs[0] = seed_str(&cstr_app.code[0].str_arena, \"STALE0\", 6U);
-    s1_strs[0] = seed_str(&cstr_app.code[1].str_arena, \"SLOT1\", 5U);
-    if (m8_cstr_case(4U, &unrelated, &cstr_app.code[0].str_arena, NULL, AM_OK, s0_strs[0], 0)) return 240;
-    if (m8_cstr_case(3U, &unrelated, &cstr_app.code[0].str_arena, NULL, AM_OK, 0U, 1)) return 241;
-    if (m8_cstr_case(4U, &unrelated, &cstr_app.code[1].str_arena, NULL, AM_OK, s1_strs[0], 0)) return 242;
-    if (m8_cstr_case(4U, &unrelated, &unrelated, NULL, AM_OK, 0U, 1)) return 243;
-    if (m8_cstr_case(4U, &cstr_app.code[0].str_arena, &cstr_app.code[1].str_arena, NULL, AM_ERR_INVALID, 0U, 0)) return 244;
-    if (m8_cstr_case(5U, &unrelated, &cstr_app.code[0].str_arena, &cstr_app.code[0].str_arena, AM_ERR_INVALID, 0U, 0)) return 245;
-    if (m8_cstr_case(5U, &unrelated, &cstr_app.code[0].str_arena, &cstr_app.code[1].str_arena, AM_ERR_INVALID, 0U, 0)) return 246;
-    if (m8_cstr_case(4U, &unrelated, &unrelated, &cstr_app.code[0].str_arena, AM_OK, 0U, 1)) return 247;
-    return 0;
-}
-static int w25a_tests(void) {
-    /* STUB-MK-STRUCT5 (57: 56B, work=6) & STUB-MK-STRUCT6 (58: 64B, work=7): fast + slow OOM/fuel. */
-    for (int d = -1; d <= 1; ++d) {
-        if (compare(57, am_val_from_i59(-99), 56, 6 + d, 0, 0, 10)) return 210;
-        if (compare(57, am_val_from_i59(-99), (size_t)(56 + d), 6, 0, 0, 10)) return 211;
-        if (compare(57, am_val_from_i59(-99), 56, 6, AM_ERR_UTF8, 0, 10)) return 212;
-        if (compare(58, am_val_from_i59(777), 64, 7 + d, 0, 0, 10)) return 213;
-        if (compare(58, am_val_from_i59(777), (size_t)(64 + d), 7, 0, 0, 10)) return 214;
-        if (compare(58, am_val_from_i59(777), 64, 7, AM_ERR_UTF8, 0, 10)) return 215;
-    }
-    /* CMN negative immediates (ops 59..70) across 59-bit bounds, edges, work=0..4, and non-ints. */
-    const int64_t lo = -(INT64_C(1) << 58), hi = (INT64_C(1) << 58) - 1;
-    const int64_t vals[] = {lo, lo + 1, lo + 510, lo + 511, -512, -511, -510, -2, -1, 0, 1, 511, 512,
-                            hi - 511, hi - 510, hi - 1, hi};
-    for (int op = 59; op <= 70; ++op) {
-        for (unsigned i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i) {
-            if (compare(op, am_val_from_i59(vals[i]), 0, 4, 0, 0, 10)) return 220 + (op - 59);
-        }
-        if (compare(op, AM_FALSE, 0, 4, 0, 0, 10)) return 232;
-        if (compare(op, AM_NIL, 0, 4, 0, 0, 10)) return 233;
-        if (compare(op, AM_FALSE, 0, 0, 0, 0, 10)) return 234;
-        if (compare(op, AM_NIL, 0, 0, 0, 0, 10)) return 235;
-        if (compare(op, am_val_from_i59(-1), 0, 0, 0, 0, 10)) return 236;
-        if (compare(op, am_val_from_i59(-511), 0, 1, 0, 0, 10)) return 237;
-    }
-    return 0;
-}
-")
+(extern-c arm-vtable "r80_arm_get_vtable" () -> c-ptr)
+(extern-c c11-vtable "r80_c11_get_vtable" () -> c-ptr)
+(extern-c c-seal-code "r80_seal_code" ((page c-ptr) (n i64)) -> i64)
+(extern-c c-random "r80_random_i59" ((seed c-ptr) (n i64)) -> i64)
+;; The allocators and initializer of am_arena.h, which native_run.aln compiles out of line.
+(extern-c c-arena-init "r80_arena_init" ((a c-ptr) (base c-ptr) (cap u64) (id u32)) -> void)
+(extern-c c-alloc-obj "am_arena_alloc_obj" ((arena c-ptr) (tag u32) (n u32)) -> c-ptr)
+(extern-c c-alloc-obj-uninit "am_arena_alloc_obj_uninit" ((arena c-ptr) (tag u32) (n u32)) -> c-ptr)
 
-  ;; Every accessor against damaged objects, headers and spaces.
-  (def accessor-native-tests () -> str
-    "static int accessors(void) {
-    const uint8_t tags[] = {AM_TAG_PAIR, AM_TAG_PAIR, AM_TAG_VEC, AM_TAG_VEC, AM_TAG_VEC,
-                            AM_TAG_VEC, AM_TAG_STRUCT, AM_TAG_VEC};
-    am_arena_init(&unrelated, other, sizeof(other), 1);
-    unrelated.used = sizeof(other);
-    for (unsigned i = 0; i < sizeof(tags); ++i) {
-        for (int variant = 0; variant < 21; ++variant) {
-            size_t pos = variant == 1 ? 0 : 8;
-            no_base.used = variant == 20 ? SIZE_MAX - 7U : 0;     /* a space without a base holds nothing */
-            uint32_t len = tags[i] == AM_TAG_VEC && variant != 15 ? 8 : 16;
-            am_arena_init(&obj, input + pos, sizeof(input) - pos, variant == 18 ? AM_TAG_VEC : 241);
-            am_arena_init(&shadow, obj.base, obj.cap, obj.arena_id);
-            AmObjHdr *hdr = am_arena_alloc_obj(&obj, tags[i], len);
-            if (tags[i] == AM_TAG_STRUCT) {
-                AmStructObj *s = (AmStructObj *)hdr;
-                s->type_tag = 3;
-                s->field_count = variant == 17 ? 2 : 1;
-                am_struct_fields(s)[0] = variant == 16 ? AM_NIL : am_val_from_i59(11);
-            } else {
-                AmVal *elems = am_vec_elems(hdr);
-                elems[0] = variant == 16 ? AM_NIL : am_val_from_i59(-9);
-                if (len == 16) elems[1] = variant == 16 ? AM_NIL : am_val_from_i59(11);
-            }
-            AmVal v = am_val_make_ptr(hdr, tags[i]);
-            switch (variant) {
-            case 2: v = am_val_make_ptr(input, tags[i]); break;  /* below obj.base */
-            case 3: obj.used = 0; break;                         /* exactly at used */
-            case 4: obj.used = 7; break;
-            case 5: obj.used--; break;
-            case 6: hdr->kind_tag = AM_TAG_STR; break;
-            case 7: hdr->payload_len = len - 1; break;
-            case 8: hdr->payload_len = UINT32_MAX; break;
-            case 9: hdr->arena_id ^= 1U; break;
-            case 10: shadow.used = 7; break;                      /* too short even for header: continue */
-            case 11: shadow.used = 8; break;                      /* header hit: do not try later space */
-            case 12: shadow.used = obj.used; shadow.arena_id ^= 1U; break;
-            case 13: v = AM_FALSE; break;
-            /* A mistagged pointer whose bytes read as a vector header one byte further on. */
-            case 18: hdr->flags = AM_TAG_VEC; am_vec_elems(hdr)[0] = 0; v = am_val_make_ptr(hdr, AM_TAG_STR); break;
-            case 19: if (tags[i] == AM_TAG_STRUCT) { ((AmStructObj *)hdr)->field_count = 0; hdr->payload_len = 8; } break;
-            case 14: if (tags[i] == AM_TAG_VEC) { hdr->payload_len = 0; obj.used = 8; } break;
-            }
-            int op = i == 7 ? 13 : 4 + (int)i;
-            if (compare(op, v, 0, 0, 0, 0, 10)) return 30 + (int)i;
-            if (compare(op, v, 0, 0, AM_ERR_UTF8, 0, 10)) return 40 + (int)i;
-        }
-    }
-    no_base.used = 0;
-    return 0;
-}
-")
+;; Values, and the error codes and tags that touch_abi has no row for.
+(def- k-nil () -> i64 1) (def- k-false () -> i64 9) (def- k-true () -> i64 17)
+(def- tag-str () -> i64 2) (def- tag-vec () -> i64 3) (def- err-utf8 () -> i64 -24)
+(def- lo59 () -> i64 -288230376151711744) (def- hi59 () -> i64 288230376151711743)
+(def- size-max () -> int 18446744073709551615) (def- junk () -> int 12297829382473034410)
+;; A C int64_t argument as a 64-bit word, and a fixnum value.
+(def- word64 ((x i64)) -> int (if (fx< x 0) (+ 18446744073709551616 x) x))
+(def- fix ((x i64)) -> int (if (fx>= x 0) (* x 8) (* (+ 2305843009213693952 x) 8)))
 
-  ;; Allocation arenas and payload sizes that the runtime refuses.
-  (def arena-native-tests () -> str
-    "/* am_rt_mk_vnode compares its size with cap - used without checking used <= cap, so C11 can write past
- * such an arena. The direct fast path refuses it like every other allocation: check that verdict alone. */
-static int vnode_refused(AmVal v, int64_t work) {
-    AmExecCtx c = reset(1400, work, 0, 0, 20);
-    const size_t used = alloc.used;
-    AmVal out = AM_NIL;
-    const int rc = r80_arm_get_vtable()->fn_update(&c, am_val_from_i59(VNODE_OP), v, &out);
-    if (rc != (work < 1 ? AM_ERR_FUEL : AM_ERR_OOM) || c.trap != rc || c.work != (work < 1 ? 0 : work - 1) ||
-        alloc.used != used || out != AM_NIL) return 1;
-    for (size_t j = 0; j < 1464; ++j) if (memory[j] != 0xa5) return 1;
-    return 0;
-}
-/* Arenas am_arena_alloc_raw refuses: none at all, no base, used past cap, and sizes that would wrap. Every op has
- * to report AM_ERR_OOM (or AM_ERR_FUEL first) like C11 with the same work charged, and write nothing. */
-static int arena_faults(void) {
-    const AmArena odd[] = {
-        {.base = NULL, .cap = 24, .used = 0, .arena_id = 213}, {.base = NULL, .cap = SIZE_MAX, .used = 64, .arena_id = 213},
-        {.base = memory, .cap = 64, .used = 72, .arena_id = 213}, {.base = memory, .cap = 1400, .used = SIZE_MAX - 7U, .arena_id = 213},
-        {.base = memory, .cap = SIZE_MAX, .used = SIZE_MAX - 7U, .arena_id = 213}};
-    const AmVal vals[] = {am_val_from_i59(0), am_val_from_i59(2), am_val_from_i59(11), AM_FALSE};
-    int bad = 0;
-    for (unsigned k = 0; k <= sizeof(odd) / sizeof(odd[0]); ++k) {
-        no_arena = k == sizeof(odd) / sizeof(odd[0]);
-        odd_arena = no_arena ? NULL : &odd[k];
-        for (int op = 0; op < 71 + COMPACT_OPS && !bad; ++op) {
-            if (op == 2 || op == 3 || op == 12) continue; /* 4096-element ops only repeat the array constructor */
-            for (unsigned i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i)
-                for (int n = 0; n < 9; ++n) {
-                    const int64_t work = n == 8 ? 200 : n;
-                    bad |= op == VNODE_OP && odd_arena && odd[k].used > odd[k].cap && am_val_is_fixnum(vals[i])
-                               ? vnode_refused(vals[i], work) : compare(op, vals[i], 1400, work, 0, 0, 20);
-                }
-        }
-    }
-    odd_arena = NULL;
-    no_arena = false;
-    return bad ? 249 : 0;
-}
-/* Objects whose headers claim almost 4 GiB, in an arena that claims every byte there is. Only the
- * 0xFFFFFFF0-byte payload limit can refuse the copies, and it has to do so with the work charged and
- * `used` unchanged. Budgets around the exact charge: a short one still reports AM_ERR_FUEL first. */
-static int huge_case(int op, uint8_t tag, uint32_t len, int64_t units) {
-    const AmArena room[] = {{.base = memory, .cap = SIZE_MAX, .used = 0, .arena_id = 213},
-                            {.base = memory, .cap = SIZE_MAX, .used = 64, .arena_id = 213},
-                            {.base = memory, .cap = (size_t)1 << 40, .used = 0, .arena_id = 213}};
-    am_arena_init(&obj, input, sizeof(input), 241);
-    AmObjHdr *h = am_arena_alloc_obj(&obj, tag, 8);
-    h->payload_len = len;
-    obj.used = (size_t)1 << 33;
-    int bad = 0;
-    for (unsigned k = 0; k < sizeof(room) / sizeof(room[0]); ++k) {
-        odd_arena = &room[k];
-        bad |= compare(op, am_val_make_ptr(h, tag), 1400, INT64_MAX, 0, 0, 20);
-        for (int64_t work = units - 2; work < units + 3; ++work) bad |= compare(op, am_val_make_ptr(h, tag), 1400, work, 0, 0, 20);
-    }
-    odd_arena = NULL;
-    am_arena_init(&obj, input, sizeof(input), 241);
-    return bad;
-}
-static int payload_limit(void) {
-    /* The sums run from 0xFFFFFFF1, one byte past the limit, to 0x1FFFFFFFE, whose bit 32 is clear once aligned. */
-    const uint32_t strs[] = {UINT32_C(0xFFFFFFF0), UINT32_C(0xFFFFFFF8), UINT32_MAX};
-    for (unsigned k = 0; k < 3; ++k)
-        for (int op = 73; op < 71 + COMPACT_OPS; ++op) {
-            if (huge_case(op, AM_TAG_STR, strs[k], INT64_C(268435456))) return 248;
-            if (huge_case(op, AM_TAG_STR, strs[k], 1 + (int64_t)(2 * (uint64_t)strs[k] / 16))) return 248;
-        }
-    if (huge_case(PUSH_OP, AM_TAG_VEC, UINT32_C(0xFFFFFFF0), INT64_C(0x20000000))) return 248;
-    if (huge_case(PUSH_OP, AM_TAG_VEC, UINT32_C(0xFFFFFFF8), INT64_C(0x20000001))) return 248;
-    if (huge_case(SET_OP, AM_TAG_VEC, UINT32_C(0xFFFFFFF8), INT64_C(0x20000000))) return 248;
-    return 0;
-}
-")
+;; First op of the compact list, its fixed members and its end. A vnode without extras is five ops from the end.
+(def- push-op () -> i64 71) (def- set-op () -> i64 72)
+(def- ops-end () -> i64 (fx+ 71 (len (compact-ops (fe/MENil)))))
+(def- vnode-op () -> i64 (fx- (ops-end) 5))
 
-  ;; Sweep every compact op over integer edges, wrong tags, both meters, arena capacity and depth,
-  ;; and check that the generated code keeps the host's callee-saved registers on every exit.
-  (def compact-native-tests () -> str
-    "/* Codec validators for native effects and props, which no op here can reach: fail if one does. */
-int am_eff_native_validate_payload(const uint8_t *s, uint32_t n) { (void)s; (void)n; return AM_ERR_INVALID; }
-bool am_ascii_id_valid(const uint8_t *s, uint32_t n, uint32_t m) { (void)s; (void)n; (void)m; return false; }
-bool am_bytes_have_nul(const uint8_t *s, uint32_t n) { (void)s; (void)n; return true; }
-/* The host owns x19..x28 and x29: call an entry with known values in them and fold any change. */
-int64_t r80_probe_saved(uintptr_t f, AmExecCtx *c, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
-__asm__(\".text\\n.global r80_probe_saved\\nr80_probe_saved:\\n\"
-        \"stp x29, x30, [sp, #-96]!\\nstp x19, x20, [sp, #16]\\nstp x21, x22, [sp, #32]\\n\"
-        \"stp x23, x24, [sp, #48]\\nstp x25, x26, [sp, #64]\\nstp x27, x28, [sp, #80]\\n\"
-        \"mov x16, x0\\nmov x0, x1\\nmov x1, x2\\nmov x2, x3\\nmov x3, x4\\nmov x4, x5\\n\"
-        \"mov x19, #19\\nmov x20, #20\\nmov x21, #21\\nmov x22, #22\\nmov x23, #23\\nmov x24, #24\\n\"
-        \"mov x25, #25\\nmov x26, #26\\nmov x27, #27\\nmov x28, #28\\nmov x29, sp\\nblr x16\\n\"
-        \"sub x0, x19, #19\\nsub x9, x20, #20\\norr x0, x0, x9\\nsub x9, x21, #21\\norr x0, x0, x9\\n\"
-        \"sub x9, x22, #22\\norr x0, x0, x9\\nsub x9, x23, #23\\norr x0, x0, x9\\nsub x9, x24, #24\\norr x0, x0, x9\\n\"
-        \"sub x9, x25, #25\\norr x0, x0, x9\\nsub x9, x26, #26\\norr x0, x0, x9\\nsub x9, x27, #27\\norr x0, x0, x9\\n\"
-        \"sub x9, x28, #28\\norr x0, x0, x9\\nmov x9, sp\\nsub x9, x29, x9\\norr x0, x0, x9\\n\"
-        \"ldp x19, x20, [sp, #16]\\nldp x21, x22, [sp, #32]\\nldp x23, x24, [sp, #48]\\nldp x25, x26, [sp, #64]\\n\"
-        \"ldp x27, x28, [sp, #80]\\nldp x29, x30, [sp], #96\\nret\\n\");
-static int saved_regs(void) {
-    const AmAotVTable *vt = r80_arm_get_vtable();
-    for (int64_t fuel = 0; fuel <= 20; fuel += fuel < 4 ? 1 : 16) {
-        for (int bad = 0; bad < 2; ++bad) {
-            const AmVal v = bad ? AM_FALSE : am_val_from_i59(3);
-            AmVal out = AM_NIL;
-            const uint64_t po = (uintptr_t)&out;
-            for (int op = 0; op < 71 + COMPACT_OPS; ++op) {
-                AmExecCtx c = reset(1400, 200, 0, 0, fuel);
-                if (r80_probe_saved((uintptr_t)vt->fn_update, &c, am_val_from_i59(op), v, po, 0)) return 251;
-            }
-            for (uint64_t row = 0; row < 3; ++row) {
-                AmExecCtx c = reset(1400, 200, 0, 0, fuel);
-                if (r80_probe_saved((uintptr_t)vt->fn_render_row, &c, v, 7, row, po)) return 252;
-            }
-            AmExecCtx c = reset(1400, 200, 0, 0, fuel);
-            if (r80_probe_saved((uintptr_t)vt->fn_view, &c, v, po, 0, 0)) return 253;
-            c = reset(1400, 200, 0, 0, fuel);
-            if (r80_probe_saved((uintptr_t)vt->fn_init, &c, po, 0, 0, 0)) return 254;
-        }
-    }
-    return 0;
-}
-/* The row renderer against C11, over both meters, the arena and a zero divisor. */
-static int render_case(AmVal v, int64_t lid, int64_t row, size_t cap, int64_t work, int64_t fuel) {
-    AmVal wr = AM_TRUE, gr = AM_TRUE;
-    AmExecCtx want = reset(cap, work, 0, 0, fuel);
-    const int rc = r80_c11_get_vtable()->fn_render_row(&want, v, lid, row, &wr);
-    const size_t used = alloc.used;
-    for (size_t j = 0; j < cap + 64; ++j) expected[j] = memory[j];
-    AmExecCtx got = reset(cap, work, 0, 0, fuel);
-    const int gc = r80_arm_get_vtable()->fn_render_row(&got, v, lid, row, &gr);
-    if (gc != rc || got.trap != want.trap || got.work != want.work || got.fuel != want.fuel ||
-        got.depth != want.depth || gr != wr || alloc.used != used) return 1;
-    for (size_t j = 0; j < cap + 64; ++j) if (memory[j] != expected[j]) return 1;
-    return 0;
-}
-static int render_tests(void) {
-    for (int64_t row = -1; row < 3; ++row) {
-        if (render_case(am_val_from_i59(9), 40, row, 1400, 200, 20) || render_case(AM_FALSE, 40, row, 1400, 200, 20)) return 250;
-        for (int64_t n = 0; n < 160; n += 3) {
-            if (render_case(am_val_from_i59(9), -40, row, 1400, n, 20)) return 250;
-            if (render_case(am_val_from_i59(9), 40, row, (size_t)n * 8U, 200, 20)) return 250;
-            if (render_case(am_val_from_i59(9), 40, row, 1400, 200, n / 3)) return 250;
-        }
-    }
-    return 0;
-}
-_Static_assert(COMPACT_OPS <= 147, \"an exit code past 247 would collide or wrap to success\");
-static int compact_tests(void) {
-    const int64_t lo = -(INT64_C(1) << 58), hi = (INT64_C(1) << 58) - 1;
-    const int64_t ints[] = {lo, lo + 1, lo / 2, -(INT64_C(1) << 53), -4096, -100, -7, -3, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9,
-                            10, 11, 31, 32, 99, 100, 101, 1000, 4096, 100000, 99999999, 100000000, INT64_C(1) << 53,
-                            hi / 2, hi / 2 + 1, hi - 1, hi};
-    const AmVal others[] = {AM_NIL, AM_FALSE, AM_TRUE, (AmVal)(uintptr_t)input | AM_TAG_STRUCT, (AmVal)(uintptr_t)input | AM_TAG_VEC};
-    for (int op = 71; op < 71 + COMPACT_OPS; ++op) {
-        for (unsigned i = 0; i < sizeof(ints) / sizeof(ints[0]) + sizeof(others) / sizeof(others[0]); ++i) {
-            AmVal v = i < sizeof(ints) / sizeof(ints[0]) ? am_val_from_i59(ints[i]) : others[i - sizeof(ints) / sizeof(ints[0])];
-            if (compare(op, v, 1400, 200, 0, 0, 20)) return 100 + op - 71;
-            if (op < 70 + COMPACT_OPS && compare(op, v, 1400, 200, AM_ERR_UTF8, 0, 20)) return 100 + op - 71;
-        }
-        const AmVal probe[] = {am_val_from_i59(0), am_val_from_i59(2), am_val_from_i59(5), am_val_from_i59(9), AM_FALSE};
-        for (unsigned i = 0; i < sizeof(probe) / sizeof(probe[0]); ++i) {
-            for (int work = 0; work < 16; ++work) if (compare(op, probe[i], 512, work, 0, 0, 20)) return 100 + op - 71;
-            for (size_t cap = 0; cap < 160; cap += 8) if (compare(op, probe[i], cap, 64, 0, 0, 20)) return 100 + op - 71;
-            for (int64_t fuel = 0; fuel < 7; ++fuel) if (compare(op, probe[i], 512, 64, 0, 0, fuel)) return 100 + op - 71;
-            for (unsigned depth = 253; depth < 258; ++depth) if (compare(op, probe[i], 512, 64, 0, depth, 20)) return 100 + op - 71;
-        }
-    }
-    return 0;
-}
-"))
+;; The case memory with its snapshot, the object bytes, five arenas, two contexts, and words: output, the C11 results
+;; (output, status), the odd arena that replaces the allocation arena (0 is none, 1 a null arena), the random seed and the
+;; status of a call. `probe` is the page that every call goes through.
+(struct rig (probe int) (mem int) (snap int) (input int) (ar int) (obj int) (shadow int) (unrelated int) (no-base int) (odd int)
+  (c0 int) (c1 int) (w int))
+(def- mem-size () -> i64 33000)
+
+;; Whether f holds for lo, lo + step, ... below hi, and for each of xs. Both stop at the first failure.
+(def- (holds-in !e) ((lo i64) (hi i64) (step i64) (f (fn (i64) bool !e))) -> bool !e
+  (or (fx>= lo hi) (and (funcall f lo) (holds-in (fx+ lo step) hi step f))))
+(def- (holds-for a !e) ((xs (list a)) (f (fn (a) bool !e))) -> bool !e
+  (or (null xs) (and (funcall f (car xs)) (holds-for (cdr xs) f))))
+
+;; An empty arena over [base, base + cap) via am_arena_init, and any arena with an explicit used offset.
+(def- arena! ((a int) (base int) (cap int) (used int) (id i64)) -> i64 !ffi
+  (c-arena-init a base cap id) (if (= used 0) 0 (used! a used)))
+(def- used ((a int)) -> int !ffi (ffi-read-u64 a (abi-off "AmArena" "used")))
+(def- used! ((a int) (n int)) -> i64 !ffi (progn (abi-set "AmArena" "used" a n) 0))
+;; Replace the allocation arena from the next run on, or stop doing so.
+(def- odd! ((r rig) (base int) (cap int) (used int)) -> i64 !ffi
+  (progn (arena! (rig-odd r) base cap used 213) (ffi-write-i64 (rig-w r) 24 (rig-odd r)) 0))
+(def- no-odd! ((r rig)) -> i64 !ffi (progn (ffi-write-i64 (rig-w r) 24 0) 0))
+
+;; Space i of a context.
+(def- space! ((c int) (i i64) (a int)) -> i64 !ffi
+  (progn (ffi-write-ptr c (fx+ (abi-off "AmExecCtx" "spaces[0]") (fx* i 8)) a) 0))
+
+;; Bytes of the case memory that a run with this capacity can touch.
+(def- extent ((cap i64)) -> i64 (if (fx< cap (fx- (mem-size) 64)) (fx+ cap 64) (mem-size)))
+
+;; Prepare the memory, the allocation arena and a context.
+(def- reset ((r rig) (c int) (cap i64) (work int) (trap i64) (depth i64) (fuel i64)) -> i64 !ffi
+  (let ((odd (ffi-read-i64-fx (rig-w r) 24)))
+    (arena! (rig-ar r) (rig-mem r) cap 0 213) (ffi-memset (rig-mem r) 165 (extent cap))
+    (if (fx> odd 1) (ffi-memcpy (rig-ar r) odd (abi-size "AmArena")) nil)
+    (ffi-memset c 0 (abi-size "AmExecCtx"))
+    (abi-set "AmExecCtx" "arena" c (if (fx= odd 1) 0 (rig-ar r)))
+    (space! c 1 (rig-no-base r)) (space! c 2 (rig-unrelated r)) (space! c 3 (rig-ar r))
+    (space! c 6 (rig-shadow r)) (space! c 7 (rig-obj r))
+    (abi-set "AmExecCtx" "nspaces" c 8) (abi-set "AmExecCtx" "depth" c depth) (abi-set "AmExecCtx" "fuel" c fuel)
+    (abi-set "AmExecCtx" "work" c work) (abi-set "AmExecCtx" "trap" c trap) (abi-set "AmExecCtx" "cap_mask" c 7)
+    0))
+
+;; Run call under both lowerings after prepare. The C11 output and status stay in words 1 and 2.
+(def- same-run ((r rig) (cap i64) (prepare (fn (int) i64 !ffi)) (call (fn (int int int) i64 !ffi))) -> bool !ffi
+  (let* ((w (rig-w r)) (c0 (rig-c0 r)) (c1 (rig-c1 r)) (n (extent cap)) (meters (abi-off "AmExecCtx" "nspaces"))
+         (_ (funcall prepare c0)) (_ (ffi-write-u64 w 8 (k-true)))
+         (rc (funcall call (c11-vtable) c0 (ffi-ptr-add w 8))) (filled (used (rig-ar r))))
+    (ffi-write-i64 w 16 rc) (ffi-memcpy (rig-snap r) (rig-mem r) n)
+    (funcall prepare c1) (ffi-write-u64 w 0 (k-true))
+    (and (fx= (funcall call (arm-vtable) c1 w) rc) (ffi-memeq w 0 w 8 8) (= (used (rig-ar r)) filled)
+         ;; nspaces, depth, fuel, work, cap_mask and trap.
+         (ffi-memeq c0 meters c1 meters (fx- (abi-off "AmExecCtx" "code_slot") meters))
+         (ffi-memeq (rig-snap r) 0 (rig-mem r) 0 n))))
+
+;; Whether each of the n bytes at p is v.
+(def- filled? ((p int) (n i64) (v i64)) -> bool !ffi
+  (or (fx= n 0) (and (fx= (ffi-read-u8 p 0) v) (ffi-memeq p 0 p 1 (fx- n 1)))))
+;; Name the case that differs.
+(def- report ((ok bool) (what str) (xs (list int))) -> bool !io
+  (or ok (progn (print (cat "[FAIL] " what " " (str xs))) nil)))
+
+;; probe(f, c, a1 .. a4, status) stores the low half of f(c, a1 .. a4) at status and returns 0, unless f changes x19 .. x29,
+;; sp or the 512 bytes above its frame. f finds junk in the other registers, so reading a stale one shows.
+(def- each ((lo i64) (hi i64) (f (fn (i64) (list i64))) (acc (list i64))) -> (list i64)
+  (if (fx< hi lo) acc (each lo (fx- hi 1) f (append (funcall f hi) acc))))
+(def- probe-code () -> (list i64)
+  (append
+    (list (enc/ins-stp-pre 29 30 31 -14) (enc/ins-str-x 6 31 12))
+    (each 0 4 (lambda ((k i64)) (list (enc/ins-stp (fx+ 19 (fx* 2 k)) (fx+ 20 (fx* 2 k)) 31 (fx+ 2 (fx* 2 k))))) nil)
+    (list (enc/ins-mov 16 0) (enc/ins-mov 0 1) (enc/ins-mov 1 2) (enc/ins-mov 2 3) (enc/ins-mov 3 4) (enc/ins-mov 4 5))
+    (each 5 15 (lambda ((n i64)) (list (enc/ins-movn n n 0))) (list (enc/ins-movn 17 17 0)))
+    (each 19 28 (lambda ((n i64)) (list (enc/ins-movz n n 0))) nil)
+    (each 1 32 (lambda ((k i64)) (list (enc/ins-stp-pre 19 20 31 -2))) nil)
+    (list (enc/ins-add-imm 29 31 0) 3594453504 (enc/ins-add-imm 9 31 0) (enc/ins-sub-reg 11 29 9))    ; mov x29, sp and blr x16
+    (each 19 28 (lambda ((n i64)) (list (enc/ins-sub-imm 9 n n) (enc/ins-orr-reg 11 11 9))) nil)
+    (each 1 32 (lambda ((k i64)) (list (enc/ins-ldp-post 9 10 31 2) (enc/ins-sub-imm 9 9 19) (enc/ins-orr-reg 11 11 9)
+                                       (enc/ins-sub-imm 10 10 20) (enc/ins-orr-reg 11 11 10))) nil)
+    (each 0 4 (lambda ((k i64)) (list (enc/ins-ldp (fx+ 19 (fx* 2 k)) (fx+ 20 (fx* 2 k)) 31 (fx+ 2 (fx* 2 k))))) nil)
+    (list (enc/ins-ldr-x 9 31 12) (enc/ins-str-w 0 9 0) (enc/ins-mov 0 11) (enc/ins-ldp-post 29 30 31 14) (enc/ins-ret 30))))
+(def- write-code ((p int) (i i64) (ws (list i64))) -> i64 !ffi
+  (if (null ws) i
+    (progn (ffi-write-u16 p i (fxand (car ws) 65535)) (ffi-write-u16 p (fx+ i 2) (fxshr (car ws) 16)) (write-code p (fx+ i 4) (cdr ws)))))
+
+;; Status of the entry at byte `off` of a vtable, or 1 if it broke the calling convention.
+(def- enter ((r rig) (vt int) (off i64) (c int) (a1 int) (a2 int) (a3 int) (a4 int)) -> i64 !ffi
+  (if (= (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64 u64 c-ptr) -> i64) (rig-probe r) (ffi-read-ptr vt off) c a1 a2 a3 a4 (ffi-ptr-add (rig-w r) 40)) 0)
+    (ffi-read-i32 (rig-w r) 40)
+    1))
+(def- call-update ((r rig) (vt int) (c int) (op i64) (v int) (out int)) -> i64 !ffi
+  (enter r vt (abi-off "AmAotVTable" "fn_update") c (fix op) v out (junk)))
+
+;; Compare one update.
+(def- same? ((r rig) (op i64) (v int) (cap i64) (work int) (trap i64) (depth i64) (fuel i64)) -> bool (!ffi !io)
+  (report (same-run r cap (lambda ((c int)) -> i64 (reset r c cap work trap depth fuel))
+            (lambda ((vt int) (c int) (out int)) -> i64 (call-update r vt c op v out)))
+          "op, value, cap, work, trap, depth, fuel" (list op v cap work trap depth fuel)))
+
+;; Constructors with one unit of work or one byte too few, enough and one more. Rows are the op, its bytes and its units.
+(def- allocations ((r rig)) -> bool (!ffi !io)
+  (holds-for (list (vec 0 24 1) (vec 1 8 1) (vec 2 32768 4096) (vec 3 32776 4097) (vec 12 24 1))
+    (lambda ((c (vec i64)))
+      (holds-in -1 2 1
+        (lambda ((d i64))
+          (and (same? r (at c 0) (k-false) (at c 1) (+ (at c 2) d) 0 0 10)
+               (same? r (at c 0) (k-false) (+ (at c 1) d) (at c 2) (err-utf8) 0 10)))))))
+
+;; One of the two allocators.
+(def- reserve ((a int) (zero bool) (n i64)) -> int !ffi (if zero (c-alloc-obj a (tag-str) n) (c-alloc-obj-uninit a (tag-str) n)))
+;; An object of n payload bytes fits exactly, and only the padding, or all of it for the zeroing allocator, is cleared.
+(def- arena-padding ((r rig)) -> bool (!ffi !io)
+  (let ((m (rig-mem r)) (a (rig-ar r)))
+    (holds-in 0 36 1
+      (lambda ((k i64))
+        (let* ((n (fxshr k 1)) (full (fx= (fxand k 1) 1)) (total (fx+ 8 (fxand (fx+ n 7) -8))) (kept (if full 0 n)))
+          (arena! a m (fx- total 1) 0 240) (ffi-memset m 165 (fx+ total 1))
+          (report
+            (and (= (reserve a full n) 0) (= (used a) 0) (fx= (ffi-read-u8 m 0) 165)
+                 (progn (abi-set "AmArena" "cap" a total) t) (= (reserve a full n) m) (= (used a) total)
+                 (fx= (ffi-read-u32 m 0) (fxor (tag-str) (fxshl 240 8))) (fx= (ffi-read-u32 m 4) n)
+                 (filled? (ffi-ptr-add m 8) kept 165)
+                 (filled? (ffi-ptr-add m (fx+ 8 kept)) (fx- (fx- total 8) kept) 0)
+                 (fx= (ffi-read-u8 m total) 165))
+            "arena allocator, bytes, zeroing" (list n (if full 1 0))))))))
+
+;; Write an object header and move the end of its arena past it.
+(def- object! ((a int) (tag i64) (n i64)) -> int !ffi
+  (let ((h (ffi-read-ptr a 0)))
+    (ffi-write-u8 h 0 tag) (ffi-write-u8 h 1 (ffi-read-u8 a (abi-off "AmArena" "arena_id"))) (ffi-write-u16 h 2 0)
+    (ffi-write-i32 h 4 n) (ffi-memset (ffi-ptr-add h 8) 0 n) (used! a (fx+ 8 n))
+    h))
+
+;; Damage the object at h, its arena, or the shadow arena that the scan meets first. Returns the value to pass.
+(def- damage ((r rig) (variant i64) (tag i64) (h int) (n i64)) -> int !ffi
+  (let* ((obj (rig-obj r)) (sh (rig-shadow r)) (full (fx+ 8 n)) (flip (fxxor (ffi-read-u8 h 1) 1)))
+    (cond
+      ((fx= variant 3) (used! obj 0)) ((fx= variant 4) (used! obj 7)) ((fx= variant 5) (used! obj (fx- full 1)))
+      ((fx= variant 6) (ffi-write-u8 h 0 (tag-str)))
+      ((fx= variant 7) (ffi-write-i32 h 4 (fx- n 1))) ((fx= variant 8) (ffi-write-i32 h 4 -1))
+      ((fx= variant 9) (ffi-write-u8 h 1 flip))
+      ((fx= variant 10) (used! sh 7))                ; too short even for a header: go on
+      ((fx= variant 11) (used! sh 8))                ; the header is there: do not try a later space
+      ((fx= variant 12) (used! sh full) (ffi-write-u8 sh (abi-off "AmArena" "arena_id") flip))
+      ((and (fx= variant 14) (fx= tag (tag-vec))) (ffi-write-i32 h 4 0) (used! obj 8))
+      ;; A mistagged pointer whose bytes read as a vector header one byte further on.
+      ((fx= variant 18) (ffi-write-u16 h 2 (tag-vec)) (ffi-write-u64 h 8 0))
+      ((and (fx= variant 19) (fx= tag (abi-const "AM_TAG_STRUCT")))
+       (abi-set "AmStructObj" "field_count" h 0) (abi-set "AmStructObj" "hdr.payload_len" h 8))
+      (t nil))
+    ;; Variant 2 points below the arena.
+    (cond ((fx= variant 2) (+ (rig-input r) tag)) ((fx= variant 13) (k-false)) ((fx= variant 18) (+ h (tag-str))) (t (+ h tag)))))
+
+;; Every accessor against damaged objects, headers and spaces.
+(def- accessors ((r rig)) -> bool (!ffi !io)
+  (let ((pair (abi-const "AM_TAG_PAIR")) (st (abi-const "AM_TAG_STRUCT")) (in (rig-input r)) (obj (rig-obj r)))
+    (holds-for (list (cons 4 pair) (cons 5 pair) (cons 6 (tag-vec)) (cons 7 (tag-vec)) (cons 8 (tag-vec)) (cons 9 (tag-vec))
+                     (cons 10 st) (cons 13 (tag-vec)))
+      (lambda ((c (pair i64 i64)))
+        (holds-in 0 21 1
+          (lambda ((variant i64))
+            (let* ((op (car c)) (tag (cdr c)) (pos (if (fx= variant 1) 0 8)) (n (if (and (fx= tag (tag-vec)) (not (fx= variant 15))) 8 16))
+                   (id (if (fx= variant 18) (tag-vec) 241)) (nil? (fx= variant 16)) (last (if nil? (k-nil) (fix 11))))
+              ;; A space without a base holds nothing.
+              (abi-set "AmArena" "used" (rig-no-base r) (if (fx= variant 20) (- (size-max) 7) 0))
+              (arena! obj (ffi-ptr-add in pos) (fx- 64 pos) 0 id)
+              (ffi-memcpy (rig-shadow r) obj (abi-size "AmArena"))
+              (let ((h (object! obj tag n)))
+                (if (fx= tag st)
+                  (progn (abi-set "AmStructObj" "type_tag" h 3) (abi-set "AmStructObj" "field_count" h (if (fx= variant 17) 2 1)))
+                  (ffi-write-u64 h 8 (if nil? (k-nil) (fix -9))))
+                (if (fx= n 16) (ffi-write-u64 h 16 last) nil)
+                (let ((v (damage r variant tag h n)))
+                  (report (and (same? r op v 0 0 0 0 10) (same? r op v 0 0 (err-utf8) 0 10)) "accessor op, variant" (list op variant)))))))))))
+
+;; Single cases around the division by zero, the long function and a trap op.
+(def- singles ((r rig)) -> bool (!ffi !io)
+  (abi-set "AmArena" "used" (rig-no-base r) 0)
+  (and (same? r 11 (fix 3) 0 0 0 0 10) (same? r 11 (fix 3) 0 0 (err-utf8) 0 10) (same? r 12 (k-false) 24 1 0 0 2)
+       (same? r 12 (k-false) 24 1 0 255 10) (same? r 14 (k-false) 0 0 0 0 10) (same? r 14 (k-false) 0 0 (err-utf8) 0 10)))
+
+;; Depth and fuel around the entry boundaries of the leaves.
+(def- leaves ((r rig)) -> bool (!ffi !io)
+  (holds-in 253 257 1
+    (lambda ((depth i64))
+      (and (holds-in 15 19 1
+             (lambda ((op i64))
+               (holds-in 0 6 1
+                 (lambda ((fuel i64))
+                   (and (same? r op (fix 13) 128 3 0 depth fuel) (same? r op (fix 13) 128 3 (err-utf8) depth fuel)
+                        (same? r op (k-false) 128 3 0 depth fuel) (same? r op (fix 13) 16 0 0 depth fuel))))))
+           (holds-in 0 10 1
+             (lambda ((fuel i64))
+               (and (same? r 53 (fix 2) 0 0 0 depth fuel) (same? r 54 (fix 1) 0 0 0 depth fuel) (same? r 54 (k-false) 0 0 0 depth fuel)
+                    (same? r 55 (fix 1) 0 0 0 depth fuel) (same? r 55 (k-false) 0 0 0 depth fuel))))))))
+
+;; The quotient op and the remainder op after it on dividend n.
+(def- both? ((r rig) (op i64) (n i64)) -> bool (!ffi !io) (and (same? r op (fix n) 0 0 0 0 2) (same? r (fx+ op 1) (fix n) 0 0 0 0 2)))
+(def- multiple ((n i64) (d i64)) -> i64 (if (fx< n 0) (fx- 0 (multiple (fx- 0 n) d)) (fx* (fx/ n d) d)))
+;; Both signs of each divisor, near multiples, the ends of the range and random dividends with their multiples.
+(def- divmod ((r rig)) -> bool (!ffi !io)
+  (holds-for (list (cons 19 3) (cons 21 5) (cons 23 7) (cons 25 10) (cons 27 100) (cons 29 999) (cons 31 9999) (cons 33 10000))
+    (lambda ((c (pair i64 i64)))
+      (let* ((op (car c)) (d (cdr c)) (seed (ffi-ptr-add (rig-w r) 32)))
+        (and (holds-in -2 3 1 (lambda ((k i64)) (and (both? r op (fx+ d k)) (both? r op (fx- k d)) (both? r op k))))
+             (holds-in 0 (fx+ d 2) (if (fx> d 7) (fx- d 1) 1)
+               (lambda ((k i64)) (and (both? r op (fx- (hi59) k)) (both? r op (fx+ (lo59) k)))))
+             (both? r op (multiple (hi59) d)) (both? r op (multiple (lo59) d))
+             (holds-in 0 256 1
+               (lambda ((k i64)) (let ((n (c-random seed 8))) (and (both? r op n) (both? r op (multiple n d))))))
+             (same? r op (k-false) 0 0 0 0 2) (same? r (fx+ op 1) (k-true) 0 0 0 0 2))))))
+
+;; Copies of 0 to 17 elements, with one unit of work or one byte too few, enough and one more.
+(def- copies ((r rig)) -> bool (!ffi !io)
+  (holds-in 0 18 1
+    (lambda ((n i64))
+      (let ((units (fx+ (fx* 2 n) 3)))
+        (holds-in -1 2 1
+          (lambda ((d i64))
+            (and (same? r (fx+ 35 n) (k-false) (fx* 8 units) (fx+ units d) 0 0 2)
+                 (same? r (fx+ 35 n) (k-true) (fx+ (fx* 8 units) d) units 0 0 2))))))))
+
+;; The only string of a code slot: its bytes in the arena at mem + at, and its value in the table at mem + at + 128.
+(def- slot-string ((a int) (mem int) (at i64) (s str)) -> int !ffi
+  (let* ((_ (arena! a (ffi-ptr-add mem at) 64 0 5)) (h (object! a (tag-str) (len s))) (v (+ h (tag-str))))
+    (ffi-write-bytes (ffi-ptr-add h 8) (len s) s) (ffi-write-u16 h 2 1)       ; AM_OBJ_FLAG_FROZEN
+    (used! a 16) (ffi-write-u64 mem (fx+ at 128) v)
+    v))
+;; The number of spaces, three of them, the status owed and the value: 0 is a new string, and -1 nothing.
+(struct string-case (spaces i64) (one int) (three int) (four int) (status i64) (want int))
+;; A constant string comes from the slot whose string arena is space 3 of four, and is made anew otherwise.
+(def- const-strings ((r rig)) -> bool (!ffi !io)
+  (let* ((app (alloc (abi-size "AmApp"))) (mem (alloc 256)) (free (rig-unrelated r))
+         (a0 (ffi-ptr-add app (abi-off "AmApp" "code[0].str_arena"))) (a1 (ffi-ptr-add app (abi-off "AmApp" "code[1].str_arena")))
+         (s0 (slot-string a0 mem 0 "STALE0")) (s1 (slot-string a1 mem 64 "SLOT1")))
+    (abi-set "AmApp" "cfg.bc_max_strs" app 4)
+    (abi-set "AmApp" "code[0].loaded" app 1) (abi-set "AmApp" "code[0].is_aot" app 1)
+    (abi-set "AmApp" "code[1].loaded" app 1) (abi-set "AmApp" "code[1].is_aot" app 1)
+    (abi-set "AmApp" "code[0].strs" app (ffi-ptr-add mem 128)) (abi-set "AmApp" "code[1].strs" app (ffi-ptr-add mem 192))
+    (holds-for
+      (list (make-string-case 4 free a0 0 0 s0) (make-string-case 3 free a0 0 0 0) (make-string-case 4 free a1 0 0 s1)
+            (make-string-case 4 free free 0 0 0) (make-string-case 4 a0 a1 0 -1 -1) (make-string-case 5 free a0 a0 -1 -1)
+            (make-string-case 5 free a0 a1 -1 -1) (make-string-case 4 free free a0 0 0))
+      (lambda ((c string-case))
+        (report
+          (and (same-run r 128
+                 (lambda ((ctx int)) -> i64
+                   (reset r ctx 128 10 0 0 10)
+                   (abi-set "AmExecCtx" "app" ctx app)
+                   (abi-set "AmExecCtx" "code_slot" ctx (ffi-ptr-add app (abi-off "AmApp" "code[0]")))
+                   (abi-set "AmExecCtx" "nspaces" ctx (string-case-spaces c))
+                   (abi-set "AmExecCtx" "cap_mask" ctx 0)
+                   (space! ctx 0 (rig-ar r)) (space! ctx 1 (string-case-one c)) (space! ctx 2 (rig-obj r))
+                   (space! ctx 3 (string-case-three c)) (space! ctx 4 (string-case-four c))
+                   (space! ctx 6 0) (space! ctx 7 0))
+                 (lambda ((vt int) (ctx int) (out int)) -> i64 (call-update r vt ctx 56 (k-nil) out)))
+               (fx= (ffi-read-i64-fx (rig-w r) 16) (string-case-status c))
+               (or (<= (string-case-want c) 0) (= (ffi-read-u64 (rig-w r) 8) (string-case-want c)))
+               (if (= (string-case-want c) 0) (> (used (rig-ar r)) 0) (= (used (rig-ar r)) 0)))
+          "constant string: spaces, 3, status, value" (list (string-case-spaces c) (string-case-three c) (string-case-status c) (string-case-want c)))))))
+
+;; Five and six field structs, and comparisons with negative literals (ops 59 to 70).
+(def- small-structs ((r rig)) -> bool (!ffi !io)
+  (and
+    (holds-for (list (vec 57 -99 56 6) (vec 58 777 64 7))
+      (lambda ((c (vec i64)))
+        (let ((op (at c 0)) (v (fix (at c 1))) (bytes (at c 2)) (units (at c 3)))
+          (and (same? r op v bytes units (err-utf8) 0 10)
+               (holds-in -1 2 1
+                 (lambda ((d i64)) (and (same? r op v bytes (+ units d) 0 0 10) (same? r op v (+ bytes d) units 0 0 10))))))))
+    (holds-in 59 71 1
+      (lambda ((op i64))
+        (and (holds-for (list (lo59) (fx+ (lo59) 1) (fx+ (lo59) 510) (fx+ (lo59) 511) -512 -511 -510 -2 -1 0 1 511 512
+                              (fx- (hi59) 511) (fx- (hi59) 510) (fx- (hi59) 1) (hi59))
+               (lambda ((v i64)) (same? r op (fix v) 0 4 0 0 10)))
+             (same? r op (k-false) 0 4 0 0 10) (same? r op (k-nil) 0 4 0 0 10) (same? r op (k-false) 0 0 0 0 10)
+             (same? r op (k-nil) 0 0 0 0 10) (same? r op (fix -1) 0 0 0 0 10) (same? r op (fix -511) 0 1 0 0 10))))))
+
+;; am_rt_mk_vnode compares its size with cap - used without checking used <= cap, so C11 can write past such an arena.
+;; The direct fast path refuses it like every other allocation: check that verdict alone.
+(def- vnode-refused ((r rig) (v int) (work i64)) -> bool (!ffi !io)
+  (let* ((c (rig-c0 r)) (w (rig-w r)) (_ (reset r c 1400 work 0 0 20)) (before (used (rig-ar r))) (_ (ffi-write-u64 w 0 (k-nil)))
+         (rc (call-update r (arm-vtable) c (vnode-op) v w)))
+    (report (and (fx= rc (if (fx< work 1) (abi-const "AM_ERR_FUEL") (abi-const "AM_ERR_OOM"))) (fx= (abi-field "AmExecCtx" "trap" c) rc)
+                 (fx= (abi-field "AmExecCtx" "work" c) (if (fx< work 1) 0 (fx- work 1))) (= (used (rig-ar r)) before)
+                 (= (ffi-read-u64 w 0) (k-nil)) (filled? (rig-mem r) (extent 1400) 165))
+            "vnode in a full arena: value, work" (list v work))))
+
+;; Arenas that am_arena_alloc_raw refuses: none at all, no base, used past cap, and sizes that would wrap. Every op has to
+;; report AM_ERR_OOM (or AM_ERR_FUEL first) like C11 with the same work charged, and write nothing.
+(def- arena-faults ((r rig)) -> bool (!ffi !io)
+  (let* ((m (rig-mem r)) (top (size-max)) (end (- top 7)) (vnode (vnode-op)) (last (ops-end))
+         (ok (holds-for (list (vec 0 24 0) (vec 0 top 64) (vec m 64 72) (vec m 1400 end) (vec m top end) (vec))
+               (lambda ((a (vec int)))
+                 (if (= (len a) 0) (ffi-write-i64 (rig-w r) 24 1) (odd! r (at a 0) (at a 1) (at a 2)))
+                 (holds-in 0 last 1
+                   (lambda ((op i64))
+                     ;; The 4096-element ops 2, 3 and 12 only repeat the array constructor.
+                     (or (fx= op 2) (fx= op 3) (fx= op 12)
+                         (holds-for (list (fix 0) (fix 2) (fix 11) (k-false))
+                           (lambda ((v int))
+                             (holds-for (list 0 1 2 3 4 5 6 7 200)
+                               (lambda ((work i64))
+                                 (if (and (fx= op vnode) (> (len a) 0) (> (at a 2) (at a 1)) (= (mod v 8) 0))
+                                   (vnode-refused r v work)
+                                   (same? r op v 1400 work 0 0 20)))))))))))))
+    (no-odd! r)
+    ok))
+
+;; Objects whose headers claim almost 4 GiB, in an arena that claims every byte there is. Only the 0xFFFFFFF0-byte payload
+;; limit can refuse the copies, and it has to do so with the work charged and `used` unchanged. Budgets around the exact
+;; charge: a short one still reports AM_ERR_FUEL first.
+(def- huge-case ((r rig) (op i64) (tag i64) (n i64) (units i64)) -> bool (!ffi !io)
+  (let* ((obj (rig-obj r)) (_ (arena! obj (rig-input r) 64 0 241)) (h (object! obj tag 8)) (v (+ h tag)) (m (rig-mem r)))
+    (ffi-write-i32 h 4 (fx- n 4294967296))
+    (abi-set "AmArena" "used" obj 8589934592)
+    (let ((ok (holds-for (list (vec m (size-max) 0) (vec m (size-max) 64) (vec m 1099511627776 0))
+                (lambda ((a (vec int)))
+                  (odd! r (at a 0) (at a 1) (at a 2))
+                  (and (same? r op v 1400 9223372036854775807 0 0 20)
+                       (holds-in (fx- units 2) (fx+ units 3) 1 (lambda ((work i64)) (same? r op v 1400 work 0 0 20))))))))
+      (no-odd! r)
+      (arena! obj (rig-input r) 64 0 241)
+      ok)))
+
+;; The sums run from 0xFFFFFFF1, one byte past the limit, to 0x1FFFFFFFE, whose bit 32 is clear once aligned.
+(def- payload-limit ((r rig)) -> bool (!ffi !io)
+  (let ((last (ops-end)))
+    (and (holds-for (list 4294967280 4294967288 4294967295)
+           (lambda ((n i64))
+             (holds-in 73 last 1
+               (lambda ((op i64)) (and (huge-case r op (tag-str) n 268435456) (huge-case r op (tag-str) n (fx+ 1 (fxshr n 3))))))))
+         (huge-case r (push-op) (tag-vec) 4294967280 536870912) (huge-case r (push-op) (tag-vec) 4294967288 536870913)
+         (huge-case r (set-op) (tag-vec) 4294967288 536870912))))
+
+;; The row renderer over both meters, the arena and a zero divisor.
+(def- render? ((r rig) (v int) (lid i64) (row i64) (cap i64) (work i64) (fuel i64)) -> bool (!ffi !io)
+  (report (same-run r cap (lambda ((c int)) -> i64 (reset r c cap work 0 0 fuel))
+            (lambda ((vt int) (c int) (out int)) -> i64
+              (enter r vt (abi-off "AmAotVTable" "fn_render_row") c v (word64 lid) (word64 row) out)))
+          "row value, list, row, cap, work, fuel" (list v lid row cap work fuel)))
+(def- render ((r rig)) -> bool (!ffi !io)
+  (holds-in -1 3 1
+    (lambda ((row i64))
+      (and (render? r (fix 9) 40 row 1400 200 20) (render? r (k-false) 40 row 1400 200 20)
+           (holds-in 0 160 3
+             (lambda ((n i64))
+               (and (render? r (fix 9) -40 row 1400 n 20) (render? r (fix 9) 40 row (fx* n 8) 200 20)
+                    (render? r (fix 9) 40 row 1400 200 (fx/ n 3)))))))))
+
+;; Whether the entry at byte `off` of the direct vtable keeps the calling convention.
+(def- kept? ((r rig) (what str) (off i64) (fuel i64) (a1 int) (a2 int) (a3 int) (a4 int)) -> bool (!ffi !io)
+  (reset r (rig-c0 r) 1400 200 0 0 fuel)
+  (report (fx<= (enter r (arm-vtable) off (rig-c0 r) a1 a2 a3 a4) 0) (cat "calling convention of " what) (list fuel a1 a2 a3)))
+;; The host owns x19 .. x28 and x29: every entry has to give them back on every exit.
+(def- saved-regs ((r rig)) -> bool (!ffi !io)
+  (let ((out (rig-w r)) (last (ops-end)))
+    (holds-for (list 0 1 2 3 4 20)
+      (lambda ((fuel i64))
+        (holds-for (list (fix 3) (k-false))
+          (lambda ((v int))
+            (and (holds-in 0 last 1 (lambda ((op i64)) (kept? r "update" (abi-off "AmAotVTable" "fn_update") fuel (fix op) v out (junk))))
+                 (holds-in 0 3 1 (lambda ((row i64)) (kept? r "render_row" (abi-off "AmAotVTable" "fn_render_row") fuel v 7 row out)))
+                 (kept? r "view" (abi-off "AmAotVTable" "fn_view") fuel v out (junk) (junk))
+                 (kept? r "init" (abi-off "AmAotVTable" "fn_init") fuel out (junk) (junk) (junk)))))))))
+
+;; One value for a compact op, without and with an older trap. C11 AOT returns that trap for the last op, so it runs without.
+(def- edge? ((r rig) (op i64) (last i64) (v int)) -> bool (!ffi !io)
+  (and (same? r op v 1400 200 0 0 20) (or (fx= op (fx- last 1)) (same? r op v 1400 200 (err-utf8) 0 20))))
+;; Every compact op over integer edges, wrong tags, both meters, the arena capacity and the depth.
+(def- compact ((r rig)) -> bool (!ffi !io)
+  (let* ((lo (lo59)) (hi (hi59)) (last (ops-end)) (in (rig-input r))
+         (ints (list lo (fx+ lo 1) (fx/ lo 2) -9007199254740992 -4096 -100 -7 -3 -1 0 1 2 3 4 5 6 7 9 10 11 31 32 99 100 101 1000 4096
+                     100000 99999999 100000000 9007199254740992 (fx/ hi 2) (fx+ (fx/ hi 2) 1) (fx- hi 1) hi))
+         (others (list (k-nil) (k-false) (k-true) (+ in (abi-const "AM_TAG_STRUCT")) (+ in (tag-vec)))))
+    (holds-in 71 last 1
+      (lambda ((op i64))
+        (and (holds-for ints (lambda ((n i64)) (edge? r op last (fix n)))) (holds-for others (lambda ((v int)) (edge? r op last v)))
+             (holds-for (list (fix 0) (fix 2) (fix 5) (fix 9) (k-false))
+                 (lambda ((v int))
+                   (and (holds-in 0 16 1 (lambda ((work i64)) (same? r op v 512 work 0 0 20)))
+                        (holds-in 0 160 8 (lambda ((cap i64)) (same? r op v cap 64 0 0 20)))
+                        (holds-in 0 7 1 (lambda ((fuel i64)) (same? r op v 512 64 0 0 fuel)))
+                        (holds-in 253 258 1 (lambda ((depth i64)) (same? r op v 512 64 0 depth 20)))))))))))
+
+;; Fresh case memory with the probe, a foreign arena and the seed 0x6f2e53bc891a457d in place.
+(def- make-bench () -> rig !ffi
+  (let* ((page (alloc 4096)) (ar (alloc 192)) (other (alloc 32)) (words (alloc 64))
+         (r (make-rig page (alloc (mem-size)) (alloc (mem-size)) (alloc 64) ar (+ ar 32) (+ ar 64) (+ ar 96) (+ ar 128) (+ ar 160)
+                      (alloc 120) (alloc 120) words)))
+    (write-code page 0 (probe-code)) (c-seal-code page 4096)
+    (arena! (rig-unrelated r) other 32 32 1)
+    (ffi-write-i32 words 36 1865307068) (ffi-write-i32 words 32 -1994766979)
+    r))
+
+;; 0, or 1 after the first case that differs.
+(def main () -> i64 (!ffi !io)
+  (let ((r (make-bench)))
+    (quit (if (and (allocations r) (arena-padding r) (accessors r) (singles r) (leaves r) (divmod r) (copies r) (const-strings r)
+                   (small-structs r) (arena-faults r) (payload-limit r) (render r) (saved-regs r) (compact r))
+            0 1))))
