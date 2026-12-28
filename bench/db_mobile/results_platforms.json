@@ -1,6 +1,6 @@
 {
   "suite": "alien-db-mobile-platform-qualification",
-  "design_ref": "docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md#section-12",
+  "design_ref": "docs/designs/db/alien-db-mobile-storage-design.md#section-12",
   "tested_commit": "7ab7cf544d",
   "apple_archived_commit": "a74e77050",
   "seal_profile_included": true,

@@ -1,6 +1,6 @@
 ;;; Storage-adapter binary record codecs (ADMK/ADMT/ADMD/ADMF), edition classifier, destruction gate, quarantine
 ;;; registries, bounded handle/early-flush cache, and deterministic edition-scoped two-layer crash/fault simulator
-;;; for AlienDB Mobile (docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md sections 3.2, 3.3, 3.4, 5.1, 5.2, 5.3, 6.4).
+;;; AlienDB Mobile (docs/designs/db/alien-db-mobile-storage-design.md 3.2, 3.3, 3.4, 5.1-5.3, 6.4).
 ;;; Pure (--caps none --strict-types); zero generic (str x) calls; 100% tail-recursive.
 (module db_mobile.store
   (export STORE-REC-VERSION STORE-MAX-ENC-NAME-BYTES STORE-MAX-BOOT-BYTES STORE-QUAR-CAP STORE-HANDLE-CACHE-CAP

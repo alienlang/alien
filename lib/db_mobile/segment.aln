@@ -1,5 +1,5 @@
 ;;; ADMN v1 (64 KiB fixed manifest slot) and ADMS v1 (immutable segment envelope) binary codecs for AlienDB Mobile
-;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 6.5, 6.7, 6.8 and docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md sections 3.2,
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md 6.5/6.7/6.8; docs/designs/db/alien-db-mobile-storage-design.md 3.2,
 ;;; 5.2, 5.3, 12). Pure (--caps none --strict-types). Zero float parsing or printing; 100% tail-recursive.
 (module db_mobile.segment
   (export ADMN-VERSION ADMN-SLOT-BYTES ADMN-MAX-STRUCTS ADMN-MAX-SEGS
