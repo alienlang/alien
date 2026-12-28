@@ -1139,6 +1139,39 @@
       (ck-cost "$[?1 == @.a || count(@.*) == 1]" arr 37 "[{'a':1,'b':{'a':0}},{'b':2},[1]]" "$[0] $[1] $[4]")
       (ck-cost "$..[?(@.a || @.b) && !(@.a < 1)]" obj 49 "[{'b':{'a':2}},{'a':1},{'a':2}]" "$['i'] $['k'] $['i']['b']"))))
 
+;; Filter logic on and past the call-stack bound: Nothing under every operator, array operands, functions, sub-queries and several selectors at their exact costs, then nested 12 to 18 levels deep.
+(def- t-nested-logic ((tl Tally)) -> Tally
+  (let ((arr (pj "[{'a':1,'b':[1,2],'c':'xy'},{'a':2,'b':{'a':2}},{'b':[1,2],'c':[]},'xy',[1,[2,3]]]")) (deep (pj (cat (th/rep "[" 21) "1" (th/rep "]" 20) ",1]"))))
+    (->> tl
+      (ck-cap "$[?count(@.b[*]) == 2]" arr 64 1 "max-nodes (1)") (ck-cap "$[?@.b[?@ > 1]]" arr 2 9 "max-depth (2)")
+      (ck-cap "$[?count(@.b.*) == 3]" arr 2 9 "max-depth (2)")
+      (ck-cost "$[?@.a != @.zz]" arr 23 "[{'a':1,'b':[1,2],'c':'xy'},{'a':2,'b':{'a':2}}]" "$[0] $[1]")
+      (ck-cost "$[?@.a == @.zz]" arr 24 "[{'b':[1,2],'c':[]},'xy',[1,[2,3]]]" "$[2] $[3] $[4]")
+      (ck-cost "$[?@.zz <= @.yy]" arr 26 "[{'a':1,'b':[1,2],'c':'xy'},{'a':2,'b':{'a':2}},{'b':[1,2],'c':[]},'xy',[1,[2,3]]]" "$[0] $[1] $[2] $[3] $[4]")
+      (ck-cost "$[?@.zz < @.yy]" arr 21 "[]" "")
+      (ck-cost "$[?@.b == $[0].b]" arr 35 "[{'a':1,'b':[1,2],'c':'xy'},{'b':[1,2],'c':[]}]" "$[0] $[2]")
+      (ck-cost "$[?@.b != $[0].b]" arr 36 "[{'a':2,'b':{'a':2}},'xy',[1,[2,3]]]" "$[1] $[3] $[4]")
+      (ck-cost "$[?@.b >= $[0].b]" arr 35 "[{'a':1,'b':[1,2],'c':'xy'},{'b':[1,2],'c':[]}]" "$[0] $[2]")
+      (ck-cost "$[?length(@.b) > 1 && !(@.a == 1)]" arr 22 "[{'b':[1,2],'c':[]}]" "$[2]")
+      (ck-cost "$[?length(@) == 2]" arr 20 "[{'a':2,'b':{'a':2}},{'b':[1,2],'c':[]},'xy',[1,[2,3]]]" "$[1] $[2] $[3] $[4]")
+      (ck-cost "$[?length(value(@.b)) == length(@.c)]" arr 29 "[{'a':1,'b':[1,2],'c':'xy'},'xy',[1,[2,3]]]" "$[0] $[3] $[4]")
+      (ck-cost "$[?count(@.b[*]) == 2 && value(@.b[?@ > 1]) == 2]" arr 54 "[{'a':1,'b':[1,2],'c':'xy'},{'b':[1,2],'c':[]}]" "$[0] $[2]")
+      (ck-cost "$[?@.b[?@ == 2 || @ == 3]]" arr 47 "[{'a':1,'b':[1,2],'c':'xy'},{'a':2,'b':{'a':2}},{'b':[1,2],'c':[]}]" "$[0] $[1] $[2]")
+      (ck-cost "$[?count($[?@.a > 1]) == @.a]" arr 104 "[{'a':1,'b':[1,2],'c':'xy'}]" "$[0]")
+      (ck-cost "$[?@.a, 0, ?length(@.c) >= 0]" arr 39 "[{'a':1,'b':[1,2],'c':'xy'},{'a':2,'b':{'a':2}},{'a':1,'b':[1,2],'c':'xy'},{'a':1,'b':[1,2],'c':'xy'},{'b':[1,2],'c':[]}]" "$[0] $[1] $[0] $[0] $[2]")
+      (ck-cost "$..[?@.a > 1 || @ == 3, -1]" arr 175 "[{'a':2,'b':{'a':2}},[1,[2,3]],2,{'a':2},2,[2,3],3,3]" "$[1] $[4] $[0]['b'][1] $[1]['b'] $[2]['b'][1] $[4][1] $[4][1][1] $[4][1][1]")
+      (ck-cost "$[*]['b', ?@ == 'xy']" arr 46 "[[1,2],'xy',{'a':2},[1,2]]" "$[0]['b'] $[0]['c'] $[1]['b'] $[2]['b']")
+      (ck-cost "$[?!@[:1]]" arr 21 "[{'a':1,'b':[1,2],'c':'xy'},{'a':2,'b':{'a':2}},{'b':[1,2],'c':[]},'xy']" "$[0] $[1] $[2] $[3]")
+      (ck-cost (cat "$[?" (th/rep "!(" 16) "@.*.a" (th/rep ")" 16) "]") arr 36 "[{'a':2,'b':{'a':2}}]" "$[1]")
+      (ck-cost "$[*][-1:]" arr 12 "[[2,3]]" "$[4][1]")
+      (ck-cost (cat "$[?" (th/rep "!(" 17) "@.a" (th/rep ")" 17) "]") arr 19 "[{'b':[1,2],'c':[]},'xy',[1,[2,3]]]" "$[2] $[3] $[4]")
+      (ck-cost (cat "$[?" (th/rep "!(" 18) "@.b == 2 || @[1]" (th/rep ")" 18) "]") arr 30 "[[1,[2,3]]]" "$[4]")
+      (ck-cost (cat "$[?" (th/rep "length(" 18) "@.b" (th/rep ")" 18) " != @.a]") arr 23 "[{'a':1,'b':[1,2],'c':'xy'},{'a':2,'b':{'a':2}}]" "$[0] $[1]")
+      (ck-cost (cat "$[?" (th/rep "!(" 16) "length(length(count(@.b[*]))) == @.a" (th/rep ")" 16) "]") arr 35 "[{'b':[1,2],'c':[]},'xy',[1,[2,3]]]" "$[2] $[3] $[4]")
+      (ck-cost (cat "$[?@" (th/rep "[?@" 17) "[0]" (th/rep "]" 18)) deep 76 (cat "[" (th/rep "[" 20) "1" (th/rep "]" 21)) "$[0]")
+      (ck-cost (cat "$[?@" (th/rep "[?!(@" 12) "[0] == 1" (th/rep ")]" 12) "]") deep 50 "[]" "")
+      (ck-cost (cat "$[?" (th/rep "!(" 14) "@[?@[?@[?length(@) == 1]]]" (th/rep ")" 14) "]") deep 20 (cat "[" (th/rep "[" 20) "1" (th/rep "]" 21)) "$[0]"))))
+
 ;; Caps with one budget tight: 0 limits steps, 1 inserted nodes and 2 nesting.
 (def- tight ((which i64) (cap i64)) -> jp/JPatchOpts
   (res/result-unwrap-or (jpt/patch-opts (if (fx= which 1) cap 1000) (if (fx= which 2) cap 64) (if (fx= which 0) cap 100000)) (jpt/default-patch-opts)))
@@ -1431,6 +1464,7 @@
               (t-swar-bounds)
               (t-direct-filters)
               (t-logic-filters)
+              (t-nested-logic)
               (t-direct-patch)
               (t-root-object)
               (t-limit-steps)

@@ -238,10 +238,32 @@
                    ((r/Ok (jp/JArr xs)) (fx= (len xs) 6)) (_ nil))))
     (and ok-utf8 ok-m4 ok-j8 ok-j1 ok-mf ok-step67 ok-emp)))
 
+;; Repeats s n times.
+(def- rep ((s str) (n i64)) -> str
+  (if (fx<= n 0) "" (cat s (rep s (fx- n 1)))))
+
+;; True when q selects n nodes from d.
+(def- selects? ((q str) (d jp/JVal) (n i64)) -> bool
+  (match (jp/jpath-query q d) ((r/Ok xs) (fx= (length xs) n)) ((r/Err _) nil)))
+
+;; Tests filter logic, functions and sub-queries nested 3 and 200 levels deep, on both sides of the call-stack bound.
+(def- test-nested-logic () -> bool
+  (match (jp/jval-parse "[{\"a\":1,\"b\":[1,2]},{\"b\":[3]},{\"a\":2}]")
+    ((r/Err _) nil)
+    ((r/Ok d)
+     (and (selects? (cat "$[?" (rep "!(" 3) "@.a > 1" (rep ")" 3) "]") d 2)
+          (selects? (cat "$[?" (rep "!(" 200) "@.a > 1" (rep ")" 200) "]") d 1)
+          (selects? (cat "$[?" (rep "!(" 201) "count(@.b[?@ < 3]) == 2" (rep ")" 201) "]") d 2)
+          (selects? (cat "$[?" (rep "length(" 200) "@.b" (rep ")" 200) " == @.a]") d 1)
+          (selects? (cat "$[?" (rep "(@.a && !(" 60) "@.b" (rep "))" 60) "]") d 1)
+          (selects? (cat "$[?@" (rep "[?@" 200) "]" (rep "]" 200)) (mk-deep-jarr 210 (jp/JInt 1)) 1)
+          (selects? (cat "$[?@" (rep "[?@" 200) "]" (rep "]" 200)) (mk-deep-jarr 200 (jp/JInt 1)) 0)))))
+
 ;; Runs all JSONPath Wasm32 & fast-path regression checks, returning ALL_TESTS_PASSED on success.
 (def main () -> str
   (cond
     ((not (test-kcache-and-parse)) "FAIL: sibling key cache and parse edge cases")
     ((not (test-desc-and-filters)) "FAIL: descendant single-pass, fast-filt, deep stack, and caps")
     ((not (test-mutant-killers)) "FAIL: mutant-killing utf8/kcache/deep-preorder/multifilt regressions")
+    ((not (test-nested-logic)) "FAIL: filter logic nested past the call-stack bound")
     (t "ALL_TESTS_PASSED")))
