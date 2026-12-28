@@ -824,6 +824,21 @@
           ((r/Ok gi) (g/gitignore-ignored? gi (cat path ch) nil))
           ((r/Err _) nil))))))
 
+;; With literal separators disabled, these pairs use the shared packed matcher.
+(def- test-suffix-pairs ((fails (list str))) -> (list str)
+  (let ((opts (g/make-globopts 64 64 0 16 nil nil)))
+    (->> fails
+      (ck "three-byte suffix pair matches both branches and rejects a miss"
+        (match (g/glob-compile-opts "*{abc,xyz}" opts)
+          ((r/Ok gl) (and (g/glob-matches? gl "dir/abc") (g/glob-matches? gl "xyz")
+                          (not (g/glob-matches? gl "dir/xyx"))))
+          ((r/Err _) nil)))
+      (ck "four-byte suffix pair matches both branches and rejects short paths and misses"
+        (match (g/glob-compile-opts "*{.txt,.aln}" opts)
+          ((r/Ok gl) (and (g/glob-matches? gl "dir/.txt") (g/glob-matches? gl "dir/.aln")
+                          (not (g/glob-matches? gl "aln")) (not (g/glob-matches? gl "dir/.alx"))))
+          ((r/Err _) nil))))))
+
 ;; Pins direct dispatch, bounded globstar tails, and gitignore frontier semantics.
 (def- test-packed-fastpaths ((fails (list str))) -> (list str)
   (->> fails
@@ -836,6 +851,11 @@
     (ck-glob-direct "two globstars after a prefix with empty tail" "a/**/b/**/" "a/x/b/" t)
     (ck-glob-direct "two globstars cannot overlap the separator" "**//**//" "b//" nil)
     (ck-glob-direct "brace suffix mask matches second branch" "*{ab,cd}" "xxcd" t)
+    (ck-glob-direct "three-byte suffix pair matches a bare second suffix" "*{abc,xyz}" "xyz" t)
+    (ck-glob-direct "three-byte suffix pair rejects an adjacent word" "**{abc,xyz}" "a/b/xyx" nil)
+    (ck-glob-direct "four-byte suffix pair matches the second suffix" "*{.txt,.aln}" "name.aln" t)
+    (ck-glob-direct "four-byte suffix pair rejects a NUL prefix" "*{.txt,.aln}" (cat (bytes-byte 0) ".aln") nil)
+    (test-suffix-pairs)
     (ck-glob-direct "packed class with question mark" "abcd[?_]*.txt" "abcd?more.txt" t)
     (ck-glob-direct "packed class with underscore" "abcd[?_]*.txt" "abcd_more.txt" t)
     (ck-glob-direct "packed class rejects a byte outside the mask" "abcd[?_]*.txt" "abcd~more.txt" nil)
@@ -856,6 +876,55 @@
                      (_ nil)))
         ((r/Err _) nil)))))
 
+;; Checks the direct literal path at lengths 0..16, including the gap between disjoint words.
+(def- ck-literal-lengths ((n i64) (fails (list str))) -> (list str)
+  (if (fx> n 16) fails
+    (let* ((lit (sub "abcdefghijklmnop" 0 n))
+           (label (cat "direct literal length " (str n)))
+           (fs (->> fails
+                 (ck-glob-direct (cat label " hit") lit lit t)
+                 (ck-glob-direct (cat label " longer") lit (cat lit "q") nil))))
+      (ck-literal-lengths (fx+ n 1)
+        (if (fx= n 0) fs
+          (let ((mid (fxshr n 1)) (last (fx- n 1)))
+            (->> fs
+              (ck-glob-direct (cat label " shorter") lit (sub lit 0 last) nil)
+              (ck-glob-direct (cat label " first byte") lit (cat "X" (sub lit 1 n)) nil)
+              (ck-glob-direct (cat label " middle byte") lit (cat (sub lit 0 mid) "X" (sub lit (fx+ mid 1) n)) nil)
+              (ck-glob-direct (cat label " last byte") lit (cat (sub lit 0 last) "X") nil))))))))
+
+;; Exercises short packed bytes and the prefix and suffix of the eight-byte literal.
+(def- test-literal-prefilters ((fails (list str))) -> (list str)
+  (let ((hi (bytes-byte 255)) (cap (g/make-globopts 16 0 0 0 nil t)))
+    (->> fails
+      (ck-literal-lengths 0)
+      (ck-glob-direct "short literal last byte" "abc" "abd" nil)
+      (ck-glob-direct "Makefile matches" "Makefile" "Makefile" t)
+      (ck-glob-direct "Makefile suffix miss" "Makefile" "Makefilx" nil)
+      (ck-glob-direct "Makefile prefix miss" "Makefile" "Xakefile" nil)
+      (ck-glob-direct "three-byte literal with high byte" (cat "ab" hi) (cat "ab" hi) t)
+      (ck-glob-direct "high literal byte differs in the top bit" (cat "ab" hi) (cat "ab" (bytes-byte 127)) nil)
+      (ck-glob-direct "overlapping UTF-8 literal words" "\u00e9\u00e9x" "\u00e9\u00e9x" t)
+      (ck-glob-direct "escaped literal uses decoded length" "a\\?c" "a?c" t)
+      (ck "zero path cap still allows the empty literal"
+        (match (g/glob-compile-opts "" cap)
+          ((r/Ok gl) (and (g/glob-matches? gl "") (not (g/glob-matches? gl "x"))))
+          ((r/Err _) nil)))
+      (ck "non-empty literal matches at the path limit"
+        (match (g/glob-compile-opts "Makefile" (g/make-globopts 16 8 0 0 nil t))
+          ((r/Ok gl) (g/glob-matches? gl "Makefile"))
+          ((r/Err _) nil)))
+      (ck "non-empty literal matches one byte below the path limit"
+        (match (g/glob-compile-opts "Makefil" (g/make-globopts 16 8 0 0 nil t))
+          ((r/Ok gl) (g/glob-matches? gl "Makefil"))
+          ((r/Err _) nil)))
+      (ck "literal upper cap rejects an exact hit above the limit"
+        (match (g/glob-compile-opts "Makefile" cap)
+          ((r/Ok gl) (not (g/glob-matches? gl "Makefile")))
+          ((r/Err _) nil)))
+      (ck-err "checked literal upper cap retains its diagnostic"
+        (g/glob-match-str-opts? "Makefile" "Makefile" cap) "path exceeds max-path-bytes"))))
+
 ;; Runs all pure glob and .gitignore test suites and returns ALL_TESTS_PASSED or raises on failure.
 (def main () -> str
   (let ((fails (->> nil
@@ -872,7 +941,8 @@
                  (test-p24-fastpaths)
                  (test-prefilters-and-restarts)
                  (test-class-masks)
-                 (test-packed-fastpaths))))
+                 (test-packed-fastpaths)
+                 (test-literal-prefilters))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "glob_test failed:\n" (join-fails (reverse fails)))))))
