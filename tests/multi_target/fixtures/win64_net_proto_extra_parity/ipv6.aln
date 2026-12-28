@@ -1,0 +1,137 @@
+;;; Offline IPv6 normalization and effective-zone routing. Python ipaddress
+;;; supplies the raw vectors and verifies membership independently of the fold.
+(import os.net_ipv6_access :as v6a)
+(import os.net_ipv6_route :as v)
+(import str :as s)
+(import net_check :as w)
+
+;; These targets are never sent to a socket; they are byte strings only.
+(def- peer () -> str (w/raw "fd7334d97a8226bfc631ef2749abd6e3"))
+
+;; Peer and assigned address differ in the low bit, yet the peer is not anycast.
+(def- own-address () -> str (w/raw "fd7334d97a8226bfc631ef2749abd6e2"))
+
+;; Well-formed gateway for the matching row on all tests except the multicast edit.
+(def- gateway () -> str (w/raw "fe800029bd306e187fa2ec416a87b932"))
+
+;; An earlier valid off-link row and an ignored no-v6 row precede the matching row.
+(def- rows ((up bool) (own str) (bits i64) (gw str)) -> (list v/V6IfcRow)
+  (list (v/make-v6ifcrow 17 t t (w/raw "fd81197b58439dab63c7be214bf6791d")
+          (w/raw "fe80004e153f71ad3b88592cd034abc7") 73 (w/raw "fe80006321fb8c16394e825cb720af93"))
+        (v/make-v6ifcrow 24 nil nil "" "" 59 "")
+        (v/make-v6ifcrow 39 up t own (w/raw "fe80001927db609e3871a56241e99c74") bits gw)))
+
+;; Emit the observed variant plus the entire address or denial string.
+(def- norm ((raw str)) -> str
+  (match (v/v6-route-norm-s0 raw)
+    ((v/V6NormV4 a) (cat "v4:" (s/bytes-to-hex a)))
+    ((v/V6NormV6 a) (cat "v6:" (s/bytes-to-hex a)))
+    ((v/V6NormDeny why) (cat "deny:" why))))
+
+;; Report both the effective zone and the number of rows visited by the fold.
+(def- scan-from ((target str) (zone i64) (rs (list v/V6IfcRow))) -> str
+  (let ((z (v/v6-route-scan-ifcs-counted target zone rs)))
+    (cat (str (car z)) "/" (str (cdr z)))))
+
+;; Scan for the usual private peer.
+(def- scan ((rs (list v/V6IfcRow))) -> str (scan-from (peer) 2 rs))
+
+;; Report normalized family, decision, and number of processed native rows.
+(def- route ((target str) (native bool) (rs (list v/V6IfcRow))) -> str
+  (let ((out (v/v6-route-classify target native rs)))
+    (cat (str (car out)) "/" (str (car (cdr out))) "/" (str (cdr (cdr out))))))
+
+;; An address that shares only part of a special prefix stays IPv6, unchanged.
+(def- kept ((name str) (hex str)) -> str (w/check name (norm (w/raw hex)) (cat "v6:" hex)))
+
+;; Byte width and NAT64 policy are checked separately from the mapped-address path.
+(def- normalization () -> str
+  (cat (w/check "ipv6 normalize N=16" (norm (peer)) "v6:fd7334d97a8226bfc631ef2749abd6e3")
+       (w/check "ipv6 normalize N+1=17" (norm (cat (peer) "B")) "deny:v6_bad_len")
+       (w/check "ipv6 normalize mapped" (norm (w/raw "00000000000000000000ffffac1d93d5")) "v4:ac1d93d5")
+       (w/check "ipv6 normalize NAT64" (norm (w/raw "0064ff9b0000000000000000ac1d93d5")) "deny:v6_nat64_or_invalid")
+       (kept "ipv6 normalize local NAT64 prefix" "0064ff9b0001000000000000ac1d93d5")
+       (kept "ipv6 normalize NAT64 bits in hextet 3" "0064ff9b0000000100000000ac1d93d5")
+       (kept "ipv6 normalize NAT64 bits in hextet 4" "0064ff9b0000000000010000ac1d93d5")
+       (kept "ipv6 normalize NAT64 bits in hextet 5" "0064ff9b0000000000000001ac1d93d5")
+       (kept "ipv6 normalize ffff after hextet 0" "00010000000000000000ffffac1d93d5")
+       (kept "ipv6 normalize ffff after hextet 1" "00000001000000000000ffffac1d93d5")
+       (kept "ipv6 normalize ffff after hextet 2" "00000000000100000000ffffac1d93d5")
+       (kept "ipv6 normalize ffff after hextet 3" "00000000000000010000ffffac1d93d5")
+       (kept "ipv6 normalize ffff after hextet 4" "00000000000000000001ffffac1d93d5")))
+
+;; Illegal prefix lengths would still match the peer were either bound relaxed.
+(def- scan-tests () -> str
+  (cat (w/check "ipv6 on-link prefix N=126" (scan (rows t (own-address) 126 (gateway))) "2/2")
+       (w/check "ipv6 bad prefix N+1=127" (scan (rows t (own-address) 127 (gateway))) "0/2")
+       (w/check "ipv6 on-link prefix min=8" (scan (rows t (own-address) 8 (gateway))) "2/2")
+       (w/check "ipv6 bad prefix min-1=7" (scan (rows t (own-address) 7 (gateway))) "0/2")
+       (w/check "ipv6 down on-link row" (scan (rows nil (own-address) 126 (gateway))) "0/2")
+       (w/check "ipv6 own address" (scan (rows t (peer) 126 (gateway))) "0/2")))
+
+;; Scan for one private address against the assigned address with the given prefix length.
+(def- prefix ((name str) (bits i64) (hex str) (want str)) -> str
+  (w/check (cat "ipv6 /" (str bits) " " name) (scan-from (w/raw hex) 2 (rows t (own-address) bits (gateway))) want))
+
+;; Prefixes that end inside a byte: the nearest usable addresses inside, the addresses just outside, and the anycast address.
+(def- prefix-tests () -> str
+  (cat (prefix "just inside low" 61 "fd7334d97a8226b80000000000000001" "2/2")
+       (prefix "just inside high" 61 "fd7334d97a8226bfffffffffffffffff" "2/2")
+       (prefix "just outside low" 61 "fd7334d97a8226b7ffffffffffffffff" "0/2")
+       (prefix "just outside high" 61 "fd7334d97a8226c00000000000000001" "0/2")
+       (prefix "subnet anycast" 61 "fd7334d97a8226b80000000000000000" "0/2")
+       (prefix "just inside" 125 "fd7334d97a8226bfc631ef2749abd6e7" "2/2")
+       (prefix "just outside" 125 "fd7334d97a8226bfc631ef2749abd6e9" "0/2")
+       (prefix "subnet anycast" 125 "fd7334d97a8226bfc631ef2749abd6e0" "0/2")
+       (prefix "just inside" 10 "fd7fffffffffffffffffffffffffffff" "2/2")
+       (prefix "just outside" 10 "fd800000000000000000000000000001" "0/2")))
+
+;; From the public zone with working gateways, only the refusal of the own address can change 3 to 0.
+(def- own-link-local-tests () -> str
+  (let ((good (rows t (own-address) 126 (gateway))))
+    (cat (w/check "ipv6 other link-local target" (scan-from (w/raw "fe80001927db609e3871a56241e99c75") 3 good) "3/2")
+         (w/check "ipv6 own link-local target" (scan-from (w/raw "fe80001927db609e3871a56241e99c74") 3 good) "0/2"))))
+
+;; A public target needs a unicast gateway on the native path, not on the hosted path.
+(def- route-tests () -> str
+  (let ((outside (w/raw "2a67b93417dc250a9d3b5e72418fd269"))
+        (good (rows t (own-address) 126 (gateway)))
+        (bad (rows t (own-address) 126 (w/raw "ff050029bd306e187fa2ec416a87b932"))))
+    (cat (w/check "ipv6 hosted public" (route outside nil good) "6/3/0")
+         (w/check "ipv6 native public with gateways" (route outside t good) "6/3/2")
+         (w/check "ipv6 native public multicast gateway" (route outside t bad) "6/0/2")
+         (w/check "ipv6 native on-link" (route (peer) t good) "6/2/2"))))
+
+;; Classify the first and last address of a range and the neighbors just outside, in address order, without interfaces.
+(def- range ((name str) (below str) (first str) (last str) (above str) (outside str) (inside str)) -> str
+  (let ((one (lambda ((edge str) (hex str) (want str)) -> str
+               (w/check (cat "ipv6 " name " " edge) (route (w/raw hex) nil nil) want))))
+    (cat (one "below" below outside) (one "first" first inside) (one "last" last inside) (one "above" above outside))))
+
+;; Report whether the first hextet of an address is link-local. Routing refuses its neighbors too, so it cannot show this edge.
+(def- link-local ((name str) (hex str) (want str)) -> str
+  (w/check (cat "ipv6 link-local predicate " name) (if (v6a/os-net-v6-link-local-p (bytes-u16be-at (w/raw hex) 0)) "yes" "no") want))
+
+;; Edges of the special ranges, and loopback as a target and as a gateway.
+(def- range-tests () -> str
+  (let ((loopback (w/raw "00000000000000000000000000000001")))
+    (cat (range "private" "fbffffffffffffffffffffffffffffff" "fc000000000000000000000000000000"
+           "fdffffffffffffffffffffffffffffff" "fe000000000000000000000000000000" "6/0/0" "6/2/0")
+         (range "link-local" "fe7fffffffffffffffffffffffffffff" "fe800000000000000000000000000000"
+           "febfffffffffffffffffffffffffffff" "fec00000000000000000000000000000" "6/0/0" "6/0/0")
+         (link-local "below" "fe7fffffffffffffffffffffffffffff" "no")
+         (link-local "first" "fe800000000000000000000000000000" "yes")
+         (link-local "last" "febfffffffffffffffffffffffffffff" "yes")
+         (link-local "above" "fec00000000000000000000000000000" "no")
+         (range "documentation" "20010db7ffffffffffffffffffffffff" "20010db8000000000000000000000000"
+           "20010db8ffffffffffffffffffffffff" "20010db9000000000000000000000000" "6/3/0" "6/0/0")
+         (range "documentation /20" "3ffeffffffffffffffffffffffffffff" "3fff0000000000000000000000000000"
+           "3fff0fffffffffffffffffffffffffff" "3fff1000000000000000000000000000" "6/3/0" "6/0/0")
+         (w/check "ipv6 hosted loopback target" (route loopback nil nil) "6/1/0")
+         (w/check "ipv6 native loopback target" (route loopback t (rows t (own-address) 126 (gateway))) "6/1/2")
+         (w/check "ipv6 native public loopback gateway"
+           (route (w/raw "2a67b93417dc250a9d3b5e72418fd269") t (rows t (own-address) 126 loopback)) "6/0/2"))))
+
+;; Pure fixture computations; stdout is the only effect.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (normalization) (scan-tests) (prefix-tests) (own-link-local-tests) (route-tests) (range-tests))))

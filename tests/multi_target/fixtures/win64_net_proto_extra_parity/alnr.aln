@@ -1,0 +1,152 @@
+;;; Offline ALNR envelope and stream vectors. Python struct <4sBBHII supplies
+;;; the independent wire bytes; zlib.adler32 summarizes all large payload bytes.
+(import os.net_alnr_codec :as al)
+(import result :as r)
+(import str :as s)
+(import net_check :as w)
+
+;; The decoder gets fixed external wire vectors, never the encoder's output.
+(def- frame-a () -> str (w/raw "414c4e5201030000a6578bd306000000198a4321e771"))
+
+;; Different kind, RPC ID, size, and embedded zero distinguish the second frame.
+(def- frame-b () -> str (w/raw "414c4e5201020000c12f6e950500000042d425007e"))
+
+;; A third distinct frame stays buffered after two frames are emitted together.
+(def- frame-c () -> str (w/raw "414c4e5201010000b9647cf10700000026917a3ff25207"))
+
+;; Print every header field and all bytes of a small decoded payload.
+(def- fields ((f al/AlnrFrame)) -> str
+  (cat (str (al/alnrframe-ver f)) "/" (str (al/alnrframe-kind f)) "/"
+       (str (al/alnrframe-flags f)) "/" (str (al/alnrframe-rpc-id f)) "/"))
+
+;; Summarize the complete decoded frame list in delivery order.
+(def- frames ((xs (list al/AlnrFrame))) -> str
+  (if (null xs) ""
+    (let ((f (car xs)))
+      (cat (fields f) (s/bytes-to-hex (al/alnrframe-payload f)) ";" (frames (cdr xs))))))
+
+;; Record both delivered frames and the actual unconsumed byte tail.
+(def- stream-shape ((step al/AlnrDecodeStep)) -> str
+  (cat (frames (al/alnrdecodestep-frames step)) "|" (s/bytes-to-hex (al/alnrdecoder-buf (al/alnrdecodestep-decoder step)))))
+
+;; Change one byte without altering the other fields or the overall length.
+(def- replace-byte ((raw str) (i i64) (v i64)) -> str
+  (cat (sub raw 0 i) (bytes-byte v) (sub raw (fx+ i 1) (len raw))))
+
+;; One valid frame is the control for each isolated decoder refusal.
+(def- wire-tests () -> str
+  (let* ((a (frame-a)) (payload (w/raw "198a4321e771"))
+         (enc (al/os-net-alnr-encode 3 3549124518 payload))
+         (d (w/accepted "decode independent wire" (al/os-net-alnr-decode-one a))))
+    (cat (w/check "encode mixed wire" (s/bytes-to-hex (w/accepted "encode mixed wire" enc)) "414c4e5201030000a6578bd306000000198a4321e771")
+         (w/check "decode independent wire" (cat (fields d) (s/bytes-to-hex (al/alnrframe-payload d))) "1/3/0/3549124518/198a4321e771")
+         (w/refused "decode bad magic" (al/os-net-alnr-decode-one (replace-byte a 2 81)) "ERR_NET_PROTO")
+         (w/refused "decode bad version" (al/os-net-alnr-decode-one (replace-byte a 4 7)) "ERR_NET_PROTO")
+         (w/refused "decode flag in byte 6" (al/os-net-alnr-decode-one (replace-byte a 6 91)) "ERR_NET_PROTO")
+         (w/refused "decode flag in byte 7" (al/os-net-alnr-decode-one (replace-byte a 7 91)) "ERR_NET_PROTO")
+         (w/refused "decode trailing byte" (al/os-net-alnr-decode-one (cat a "V")) "ERR_NET_PROTO")
+         (w/refused "decode short body" (al/os-net-alnr-decode-one (sub a 0 21)) "ERR_NET_PROTO")
+         (w/check "encode rpc max" (s/bytes-to-hex (w/accepted "encode rpc max" (al/os-net-alnr-encode 3 4294967295 payload)))
+           "414c4e5201030000ffffffff06000000198a4321e771")
+         (w/refused "encode rpc max+1" (al/os-net-alnr-encode 3 4294967296 payload) "ERR_ARG")
+         (w/refused "encode rpc min-1=-1" (al/os-net-alnr-encode 3 -1 payload) "ERR_ARG"))))
+
+;; Frame A with another kind in byte 5; every other byte is the external vector.
+(def- kind-hex ((kind i64)) -> str (cat "414c4e52010" (str kind) "0000a6578bd306000000198a4321e771"))
+
+;; The encoder, the single-frame decoder, and the stream decoder each accept these kinds.
+(def- accept-kinds ((kinds (list i64))) -> str
+  (if (null kinds) ""
+    (let* ((k (car kinds)) (wire (w/raw (kind-hex k))) (tag (cat " kind " (str k)))
+           (row (cat "1/" (str k) "/0/3549124518/198a4321e771")) (enc (cat "encode" tag)) (one (cat "decode" tag)) (many (cat "stream" tag))
+           (f (w/accepted one (al/os-net-alnr-decode-one wire))))
+      (cat (w/check enc (s/bytes-to-hex (w/accepted enc (al/os-net-alnr-encode k 3549124518 (w/raw "198a4321e771")))) (kind-hex k))
+           (w/check one (cat (fields f) (s/bytes-to-hex (al/alnrframe-payload f))) row)
+           (w/check many (stream-shape (w/accepted many (al/os-net-alnr-decoder-feed (al/os-net-alnr-decoder-new) wire))) (cat row ";|"))
+           (accept-kinds (cdr kinds))))))
+
+;; The same three paths each refuse a kind next to the valid range.
+(def- refuse-kinds ((kinds (list i64))) -> str
+  (if (null kinds) ""
+    (let* ((k (car kinds)) (wire (w/raw (kind-hex k))) (tag (cat " kind " (str k))))
+      (cat (w/refused (cat "encode" tag) (al/os-net-alnr-encode k 3549124518 (w/raw "198a4321e771")) "ERR_ARG")
+           (w/refused (cat "decode" tag) (al/os-net-alnr-decode-one wire) "ERR_NET_PROTO")
+           (w/refused (cat "stream" tag) (al/os-net-alnr-decoder-feed (al/os-net-alnr-decoder-new) wire) "ERR_NET_PROTO")
+           (refuse-kinds (cdr kinds))))))
+
+;; Print a predicate result as a word.
+(def- yes-no ((v bool)) -> str (if v "yes" "no"))
+
+;; Ask the zero-body control predicate about one kind, without and then with a body.
+(def- control ((kind i64) (want str)) -> str
+  (let ((ask (lambda ((body str)) -> str (yes-no (al/os-net-alnr-ctrl-zero-body-p (al/make-alnrframe 1 kind 0 3549124518 body))))))
+    (cat (w/check (cat "control kind " (str kind) " without body") (ask "") want)
+         (w/check (cat "control kind " (str kind) " with body") (ask "V") "no"))))
+
+;; Only the plain scheme is canonical, alone or before an authority.
+(def- predicate-tests () -> str
+  (cat (control 3 "no") (control 4 "yes") (control 5 "yes") (control 6 "yes")
+       (w/check "scheme alnr URI" (yes-no (al/os-net-alnr-scheme-canonical-p "alnr://node-7:4417")) "yes")
+       (w/check "scheme alnr-tls URI" (yes-no (al/os-net-alnr-scheme-canonical-p "alnr-tls://node-7:4417")) "no")
+       (w/check "scheme alnr" (yes-no (al/os-net-alnr-scheme-canonical-p "alnr")) "yes")
+       (w/check "scheme alnr-tls" (yes-no (al/os-net-alnr-scheme-canonical-p "alnr-tls")) "no")))
+
+;; The over-limit decode has a matching length field and body; only the payload cap is violated.
+(def- limit-tests () -> str
+  (let* ((payload (cat (s/repeat "J7m?Uv2" 9359) "cZ!4sR9"))
+         (extra (cat payload "D"))
+         (wire (w/accepted "encode payload N=65520" (al/os-net-alnr-encode 3 3549124518 payload)))
+         (d (w/accepted "decode payload N=65520"
+              (al/os-net-alnr-decode-one (cat (w/raw "414c4e5201030000a6578bd3f0ff0000") payload))))
+         (body (al/alnrframe-payload d)))
+    (cat (w/check "encode payload N=65520"
+           (cat (str (len wire)) "/" (s/bytes-to-hex (sub wire 0 16)) "/" (w/adler32 (sub wire 16 (len wire))))
+           "65536/414c4e5201030000a6578bd3f0ff0000/3066438696")
+         (w/refused "encode payload N+1=65521" (al/os-net-alnr-encode 3 3549124518 extra) "ERR_NET_PROTO")
+         (w/check "decode payload N=65520" (cat (fields d) (str (len body)) "/" (w/adler32 body)) "1/3/0/3549124518/65520/3066438696")
+         (w/refused "decode payload N+1=65521"
+           (al/os-net-alnr-decode-one (cat (w/raw "414c4e5201030000a6578bd3f1ff0000") extra)) "ERR_NET_PROTO"))))
+
+;; Split a header, then its payload, then deliver two frames and a partial third.
+(def- stream-tests () -> str
+  (let* ((a (frame-a)) (b (frame-b)) (c (frame-c)) (start (al/os-net-alnr-decoder-new))
+         (r1 (w/accepted "stream split header" (al/os-net-alnr-decoder-feed start (sub a 0 7))))
+         (r2 (w/accepted "stream split payload" (al/os-net-alnr-decoder-feed (al/alnrdecodestep-decoder r1) (sub a 7 19))))
+         (r3 (w/accepted "stream two frames and tail"
+               (al/os-net-alnr-decoder-feed (al/alnrdecodestep-decoder r2) (cat (sub a 19 (len a)) b (sub c 0 9)))))
+         (r4 (w/accepted "stream finish third frame" (al/os-net-alnr-decoder-feed (al/alnrdecodestep-decoder r3) (sub c 9 (len c))))))
+    (cat (w/check "stream split header" (stream-shape r1) "|414c4e52010300")
+         (w/check "stream split payload" (stream-shape r2) "|414c4e5201030000a6578bd306000000198a43")
+         (w/check "stream two frames and tail" (stream-shape r3)
+           "1/3/0/3549124518/198a4321e771;1/2/0/2507026369/42d425007e;|414c4e5201010000b9")
+         (w/check "stream finish third frame" (stream-shape r4) "1/1/0/4051461305/26917a3ff25207;|")
+         (w/refused "stream bad second version"
+           (al/os-net-alnr-decoder-feed (al/alnrdecodestep-decoder r2)
+             (cat (sub a 19 (len a)) (replace-byte b 4 7) (sub c 0 9))) "ERR_NET_PROTO"))))
+
+;; Feed one complete buffer to a fresh stream decoder.
+(def- feed ((wire str)) -> (r/Result al/AlnrDecodeStep str) (al/os-net-alnr-decoder-feed (al/os-net-alnr-decoder-new) wire))
+
+;; Summarize the single large frame that a buffer must yield, with nothing left over.
+(def- large ((name str) (wire str) (want str)) -> str
+  (let* ((step (w/accepted name (feed wire))) (xs (al/alnrdecodestep-frames step)))
+    (w/check name
+      (if (null xs) "no frame"
+        (let ((body (al/alnrframe-payload (car xs))))
+          (cat (str (len xs)) "/" (fields (car xs)) (str (len body)) "/" (w/adler32 body) "|" (str (len (al/alnrdecoder-buf (al/alnrdecodestep-decoder step)))))))
+      want)))
+
+;; The stream decoder repeats the header checks and needs its own vectors for each.
+(def- stream-edge-tests () -> str
+  (let* ((a (frame-a)) (payload (cat (s/repeat "J7m?Uv2" 9359) "cZ!4sR9")))
+    (cat (w/refused "stream bad magic" (feed (replace-byte a 2 81)) "ERR_NET_PROTO")
+         (w/refused "stream flag in byte 6" (feed (replace-byte a 6 91)) "ERR_NET_PROTO")
+         (w/refused "stream flag in byte 7" (feed (replace-byte a 7 91)) "ERR_NET_PROTO")
+         (w/check "stream empty body" (stream-shape (w/accepted "stream empty body" (feed (w/raw "414c4e5201050000a6578bd300000000")))) "1/5/0/3549124518/;|")
+         (large "stream body of 301 bytes" (cat (w/raw "414c4e5201030000a6578bd32d010000") (s/repeat "J7m?Uv2" 43)) "1/1/3/0/3549124518/301/3801046287|0")
+         (large "stream payload N=65520" (cat (w/raw "414c4e5201030000a6578bd3f0ff0000") payload) "1/1/3/0/3549124518/65520/3066438696|0")
+         (w/refused "stream payload N+1=65521" (feed (cat (w/raw "414c4e5201030000a6578bd3f1ff0000") payload "D")) "ERR_NET_PROTO"))))
+
+;; Pure fixture computations; stdout is the only effect.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (wire-tests) (accept-kinds (list 4 5 6)) (refuse-kinds (list 0 7)) (predicate-tests) (limit-tests) (stream-tests) (stream-edge-tests))))

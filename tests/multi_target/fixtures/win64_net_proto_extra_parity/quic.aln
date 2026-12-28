@@ -1,0 +1,130 @@
+;;; Offline QUIC vectors for reassembly, PTO, ACK updates and credit, dropping the
+;;; oldest packets, and constant-time compare. A Python byte-index map models
+;;; reassembly; integer arithmetic and packet lists model the rest.
+;;; Not called here: header building (os-net-quic-build-short-hdr, -build-long-hdr,
+;;; -pad-initial-hdr-pt, -make-zeros), header parsing (-extract-hdr-scid, its -opt
+;;; form, -count-padding), the header mask (-xor-hp-mask), packet counters
+;;; (-record-tx-pkt, -sum-pkts, -replay-mark-fields), the single-range
+;;; -ack-credit-pkts, and the receive buffers (-rx-acc-push, -rx-acc-join).
+(import os.net_quic_reasm :as q)
+(import net_check :as w)
+
+;; Three different out-of-order payloads, with adjacency and a later gap.
+(def- queue () -> (list (pair i64 str))
+  (list (cons 17 "GHijk") (cons 22 "LMnPQ") (cons 30 "stu")))
+
+;; Print every saved offset and payload, preserving order.
+(def- segments ((rows (list (pair i64 str)))) -> str
+  (if (null rows) ""
+    (let ((r (car rows))) (cat (str (car r)) ":" (cdr r) ";" (segments (cdr rows))))))
+
+;; Record both output offsets and the complete delivered bytes.
+(def- prefix ((out q/QuicReasmStep)) -> str
+  (cat (str (q/quicreasmstep-next-off out)) "/" (str (q/quicreasmstep-highest-off out)) "/" (q/quicreasmstep-fresh out) "|"))
+
+;; Clip bytes before cur, match an overlap at the left edge of a saved segment, and drain several segments.
+(def- overlaps () -> str
+  (let* ((a (w/accepted "quic trim overlap and drain" (q/os-net-quic-reasm-step 11 33 (queue) 9 "uvAbcdEFGHi" 45)))
+         (b (w/accepted "quic bridge remaining gap"
+              (q/os-net-quic-reasm-step (q/quicreasmstep-next-off a) (q/quicreasmstep-highest-off a)
+                (q/quicreasmstep-ooo a) 26 "QxYzst" 45))))
+    (cat (w/check "quic trim overlap and drain" (cat (prefix a) (segments (q/quicreasmstep-ooo a))) "27/33/AbcdEFGHijkLMnPQ|30:stu;")
+         (w/check "quic bridge remaining gap" (cat (prefix b) (segments (q/quicreasmstep-ooo b))) "33/33/xYzstu|")
+         (w/refused "quic conflicting overlap" (q/os-net-quic-reasm-step 11 33 (queue) 9 "uvAbcdEFGZi" 45) "ERR_PROTO"))))
+
+;; Insert one frame into the fixed queue, whose next expected offset stays 11 unless the frame is in order.
+(def- insert ((name str) (off i64) (data str) (want str)) -> str
+  (let ((out (w/accepted name (q/os-net-quic-reasm-step 11 33 (queue) off data 45))))
+    (w/check name (cat (prefix out) (segments (q/quicreasmstep-ooo out))) want)))
+
+;; The same insertion with one byte that contradicts the saved data.
+(def- conflict ((name str) (off i64) (data str)) -> str
+  (w/refused name (q/os-net-quic-reasm-step 11 33 (queue) off data 45) "ERR_PROTO"))
+
+;; Each way to overlap a saved segment, with equal and with conflicting bytes, then frames that add no overlap.
+(def- branches () -> str
+  (cat (insert "quic overlap past the right edge" 25 "PQxY" "11/33/|17:GHijk;22:LMnPQ;27:xY;30:stu;")
+       (conflict "quic conflict past the right edge" 25 "PZxY")
+       (insert "quic overlap fully inside" 18 "Hij" "11/33/|17:GHijk;22:LMnPQ;30:stu;")
+       (conflict "quic conflict fully inside" 18 "HZj")
+       (insert "quic overlap covering a segment" 29 "zstuV" "11/34/|17:GHijk;22:LMnPQ;29:zstuV;")
+       (conflict "quic conflict covering a segment" 29 "zsTuV")
+       (insert "quic overlap past the left edge" 15 "EFGHi" "11/33/|15:EF;17:GHijk;22:LMnPQ;30:stu;")
+       (conflict "quic conflict past the left edge" 15 "EFGZi")
+       (insert "quic late duplicate" 5 "late!!" "11/33/|17:GHijk;22:LMnPQ;30:stu;")
+       (insert "quic equal duplicate" 22 "LMnPQ" "11/33/|17:GHijk;22:LMnPQ;30:stu;")
+       (insert "quic empty frame" 28 "" "11/33/|17:GHijk;22:LMnPQ;30:stu;")
+       (insert "quic in-order frame" 11 "AbcdE" "16/33/AbcdE|17:GHijk;22:LMnPQ;30:stu;")))
+
+;; Ordered disjoint spans of varied bytes, not a repeated singleton.
+(def- many ((i i64) (tail (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx< i 0) tail
+    (many (fx- i 1) (cons (cons (fx+ 19 (fx* 5 i))
+                             (cat (bytes-byte (fx+ 65 (fxmod i 26)))
+                                  (bytes-byte (fx+ 97 (fxmod (fx* 7 i) 26)))
+                                  (bytes-byte (fx+ 48 (fxmod (fx* 3 i) 10))))) tail))))
+
+;; Match the inclusive end offset and fragment cap, then change only that constraint.
+(def- limits () -> str
+  (let* ((edge (w/accepted "quic offset N=37" (q/os-net-quic-reasm-step 11 33 (queue) 33 "W9-x" 37)))
+         (full (w/accepted "quic segments N=64" (q/os-net-quic-reasm-step 11 332 (many 62 nil) 22 "rZ" 400)))
+         (pending (q/quicreasmstep-ooo full))
+         (filled (w/accepted "quic 65th frame fills the gap" (q/os-net-quic-reasm-step 11 332 pending 11 "fill-Gap" 400)))
+         (rest (q/quicreasmstep-ooo filled)))
+    (cat (w/check "quic offset N=37" (cat (prefix edge) (segments (q/quicreasmstep-ooo edge))) "11/37/|17:GHijk;22:LMnPQ;30:stu;33:W9-x;")
+         (w/refused "quic offset N+1=38" (q/os-net-quic-reasm-step 11 33 (queue) 33 "W9-xD" 37) "ERR_PROTO")
+         (w/check "quic segments N=64" (cat (prefix full) (str (len pending)) "/" (w/adler32 (segments pending))) "11/332/|64/1788509243")
+         (w/refused "quic segments N+1=65"
+           (q/os-net-quic-reasm-step (q/quicreasmstep-next-off full) (q/quicreasmstep-highest-off full) pending 351 "k9_Z!" 400) "ERR_PROTO")
+         (w/check "quic 65th frame fills the gap" (cat (prefix filled) (str (len rest)) "/" (w/adler32 (segments rest)))
+           "27/332/fill-GapAa0rZBh3|61/3742725933"))))
+
+;; Print packet number and size for the precise retained set after credit.
+(def- packets ((rows (list (pair i64 i64)))) -> str
+  (if (null rows) ""
+    (let ((r (car rows))) (cat (str (car r)) ":" (str (cdr r)) ";" (packets (cdr rows))))))
+
+;; Unacknowledged packets as (number . bytes), newest first.
+(def- inflight () -> (list (pair i64 i64))
+  (list (cons 53 989) (cons 49 832) (cons 46 617) (cons 42 1583) (cons 38 271) (cons 27 756) (cons 19 1369)))
+
+;; Print every field of an ACK update: window, bytes in flight, smoothed RTT, variance, minimum RTT, and PTO.
+(def- ack-fields ((cwnd i64) (ssthresh i64)) -> str
+  (let ((v (q/os-net-quic-cc-ack-fields cwnd ssthresh 9107 83 14 41 2411 101 2000)))
+    (cat (str (at v 0)) "/" (str (at v 1)) "/" (str (at v 2)) "/" (str (at v 3)) "/" (str (at v 4)) "/" (str (at v 5)))))
+
+;; Print the dropped bytes and the retained packets for one byte budget.
+(def- dropped ((budget i64)) -> str
+  (let ((out (q/os-net-quic-drop-oldest-pkts (inflight) budget))) (cat (str (car out)) "|" (packets (cdr out)))))
+
+;; Print whether two strings compare equal in constant time.
+(def- same ((a str) (b str)) -> str (if (q/os-net-quic-ct-eq-str a b) "equal" "different"))
+
+;; Differences sit at the ends, where a loop with a wrong bound would miss them. The longer string extends the shorter one.
+(def- compare-tests () -> str
+  (cat (w/check "quic compare equal" (same "r7Kq-Zt3w" "r7Kq-Zt3w") "equal")
+       (w/check "quic compare first byte" (same "r7Kq-Zt3w" "s7Kq-Zt3w") "different")
+       (w/check "quic compare last byte" (same "r7Kq-Zt3w" "r7Kq-Zt3v") "different")
+       (w/check "quic compare length" (same "r7Kq-Zt3w" "r7Kq-Zt3w5") "different")))
+
+;; The two oldest packets hold 1369 + 756 = 2125 bytes.
+(def- drop-tests () -> str
+  (cat (w/check "quic drop oldest exact budget" (dropped 2125) "2125|53:989;49:832;46:617;42:1583;38:271;")
+       (w/check "quic drop oldest budget-1" (dropped 2124) "1369|53:989;49:832;46:617;42:1583;38:271;27:756;")
+       (w/check "quic drop oldest budget 0" (dropped 0) "0|53:989;49:832;46:617;42:1583;38:271;27:756;19:1369;")))
+
+;; Sparse ranges cross packet boundaries; PTO has a variance floor, ACK delay, capped backoff, and a non-round maximum.
+(def- loss-tests () -> str
+  (let* ((ack (q/os-net-quic-ack-credit-ranges (inflight) (list (cons 27 38) (cons 46 49)) 29)))
+    (cat (w/check "quic PTO backoff" (str (q/os-net-quic-compute-pto-from-rtt 73 19 3 2000)) "1392")
+         (w/check "quic PTO variance 0" (str (q/os-net-quic-compute-pto-from-rtt 73 0 0 2000)) "99")
+         (w/check "quic PTO 6 probes" (str (q/os-net-quic-compute-pto-from-rtt 73 0 6 20000)) "6336")
+         (w/check "quic PTO 7 probes" (str (q/os-net-quic-compute-pto-from-rtt 73 0 7 20000)) "6336")
+         (w/check "quic PTO clamp" (str (q/os-net-quic-compute-pto-from-rtt 87 23 4 1409)) "1409")
+         (w/check "quic ACK in slow start" (ack-fields 13201 48000) "15612/6696/85/14/41/166")
+         (w/check "quic ACK beyond slow start" (ack-fields 48000 24000) "48060/6696/85/14/41/166")
+         (w/check "quic sparse ACK ranges" (cat (str (car ack)) "|" (packets (cdr ack))) "2505|53:989;42:1583;19:1369;"))))
+
+;; Pure fixture computations; stdout is the only effect.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (overlaps) (branches) (limits) (loss-tests) (compare-tests) (drop-tests))))

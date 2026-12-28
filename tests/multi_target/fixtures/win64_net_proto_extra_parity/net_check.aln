@@ -1,0 +1,39 @@
+;;; Exact checks and stable byte summaries for offline network parity.
+(module net_check
+  (import result :as r)
+  (import str :as s)
+  (export check accepted refused raw adler32 finish)
+
+  ;; Print the observed representation, or fail at the named vector.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name " = " got "\n")
+      (error (cat "wrong " name ": " got ", expected " want))))
+
+  ;; Require success before observing any of the returned fields.
+  (def (accepted a) ((name str) (value (r/Result a str))) -> a
+    (match value
+      ((r/Ok v) v)
+      ((r/Err e) (error (cat "wrong " name ": err:" e ", expected a value")))))
+
+  ;; Require the specific observed refusal, not just any error.
+  (def (refused a) ((name str) (value (r/Result a str)) (code str)) -> str
+    (match value
+      ((r/Err e) (check name (cat "err:" e) (cat "err:" code)))
+      ((r/Ok _) (error (cat "wrong " name ": accepted, expected err:" code)))))
+
+  ;; Decode source literals without depending on a network parser.
+  (def raw ((hex str)) -> str
+    (or (s/hex-to-bytes hex) (error (cat "invalid fixture hex: " hex))))
+
+  ;; RFC 1950 Adler-32; zlib computes the independent large-vector expectations.
+  (def- adler-loop ((data str) (i i64) (a i64) (b i64)) -> i64
+    (if (fx= i (len data)) (fx+ (fxshl b 16) a)
+      (let ((x (fxmod (fx+ a (byte data i)) 65521)))
+        (adler-loop data (fx+ i 1) x (fxmod (fx+ b x) 65521)))))
+
+  ;; Include all bytes of large outputs in the printed transcript.
+  (def adler32 ((data str)) -> str (str (adler-loop data 0 1 0)))
+
+  ;; Print a complete transcript only after all exact checks succeed.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (write-stdout text) (write-stdout "complete\n") 0))
