@@ -44,32 +44,43 @@ object AlienMedia {
     private fun toImage(pixels: ByteArray, m: IntArray) =
         DecodedImage(pixels, m[0], m[1], m[2], m[3], m[4], m[5] != 0)
 
-    fun abiVersion(): Int = nativeAbiVersion()
-    fun exifOrientation(data: ByteArray): Int = nativeExifOrientation(data)
+    /** A native call gives null or 0 and no exception when the runtime could not run it (out of memory or stack). */
+    private fun <T : Any> attached(result: T?): T =
+        checkNotNull(result) { "amm_error=8: amm: the runtime could not run this call (out of memory or stack)" }
+
+    fun abiVersion(): Int = attached(nativeAbiVersion().takeIf { it != 0 })
+    fun exifOrientation(data: ByteArray): Int = attached(nativeExifOrientation(data).takeIf { it != 0 })
+
+    /**
+     * Stops the decoder for the rest of the process and returns 0. Loading the library again with dlclose
+     * and dlopen does not restart it. When the runtime could not run this call (out of memory or stack), it stops
+     * nothing and returns 8 here, not an exception.
+     */
     fun shutdown(): Int = nativeShutdown()
 
     fun decode(data: ByteArray, autoOrient: Boolean = true): DecodedImage {
         val m = IntArray(6)
-        return toImage(nativeDecode(data, autoOrient, m), m)
+        return toImage(attached(nativeDecode(data, autoOrient, m)), m)
     }
 
     fun encode(pixels: ByteArray, width: Int, height: Int, pixelFormat: Int, format: Int, quality: Int = 75): ByteArray =
-        nativeEncode(pixels, width, height, pixelFormat, format, quality)
+        attached(nativeEncode(pixels, width, height, pixelFormat, format, quality))
 
     fun probe(data: ByteArray): ProbeInfo {
         val info = IntArray(8)
         nativeProbe(data, info)
+        attached(info[0].takeIf { it != 0 })
         return ProbeInfo(info[0], info[1], info[2], info[3], info[4],
                          info[5] != 0, info[6] != 0, info[7])
     }
 
     fun decodeRegion(data: ByteArray, x: Int, y: Int, width: Int, height: Int): DecodedImage {
         val m = IntArray(6)
-        return toImage(nativeDecodeRegion(data, x, y, width, height, m), m)
+        return toImage(attached(nativeDecodeRegion(data, x, y, width, height, m)), m)
     }
 
     fun extractMeta(data: ByteArray): MediaMeta {
-        val slots = nativeExtractMeta(data)
+        val slots = attached(nativeExtractMeta(data))
         return MediaMeta(icc = slots[0], exif = slots[1], xmp = slots[2])
     }
 
@@ -80,7 +91,7 @@ object AlienMedia {
         autoOrient: Boolean = true,
     ): DecodedImage {
         val m = IntArray(6)
-        return toImage(nativeDecodeThumbnail(data, maxWidth, maxHeight, autoOrient, m), m)
+        return toImage(attached(nativeDecodeThumbnail(data, maxWidth, maxHeight, autoOrient, m)), m)
     }
 
     /** The embedded preview can show different content from the main image. */
@@ -89,19 +100,19 @@ object AlienMedia {
     ): Thumbnail {
         val metadata = IntArray(7)
         val pixels = nativeDecodeThumbnailEx(data, maxWidth, maxHeight, autoOrient, preferEmbeddedPreview, metadata)
-        return Thumbnail(toImage(pixels, metadata), ThumbnailSource.entries[metadata[6]])
+        return Thumbnail(toImage(attached(pixels), metadata), ThumbnailSource.entries[metadata[6]])
     }
 
     @JvmStatic private external fun nativeAbiVersion(): Int
     @JvmStatic private external fun nativeExifOrientation(data: ByteArray): Int
-    @JvmStatic private external fun nativeDecode(data: ByteArray, autoOrient: Boolean, outMeta6: IntArray): ByteArray
-    @JvmStatic private external fun nativeEncode(pixels: ByteArray, w: Int, h: Int, pixFmt: Int, dstFmt: Int, quality: Int): ByteArray
+    @JvmStatic private external fun nativeDecode(data: ByteArray, autoOrient: Boolean, outMeta6: IntArray): ByteArray?
+    @JvmStatic private external fun nativeEncode(pixels: ByteArray, w: Int, h: Int, pixFmt: Int, dstFmt: Int, quality: Int): ByteArray?
     @JvmStatic private external fun nativeProbe(data: ByteArray, outProbe8: IntArray)
-    @JvmStatic private external fun nativeDecodeRegion(data: ByteArray, x: Int, y: Int, w: Int, h: Int, outMeta6: IntArray): ByteArray
-    @JvmStatic private external fun nativeExtractMeta(data: ByteArray): Array<ByteArray?>
-    @JvmStatic private external fun nativeDecodeThumbnail(data: ByteArray, maxW: Int, maxH: Int, autoOrient: Boolean, outMeta6: IntArray): ByteArray
+    @JvmStatic private external fun nativeDecodeRegion(data: ByteArray, x: Int, y: Int, w: Int, h: Int, outMeta6: IntArray): ByteArray?
+    @JvmStatic private external fun nativeExtractMeta(data: ByteArray): Array<ByteArray?>?
+    @JvmStatic private external fun nativeDecodeThumbnail(data: ByteArray, maxW: Int, maxH: Int, autoOrient: Boolean, outMeta6: IntArray): ByteArray?
     @JvmStatic private external fun nativeDecodeThumbnailEx(
         data: ByteArray, maxW: Int, maxH: Int, autoOrient: Boolean, preferPreview: Boolean, outMeta7: IntArray,
-    ): ByteArray
+    ): ByteArray?
     @JvmStatic private external fun nativeShutdown(): Int
 }

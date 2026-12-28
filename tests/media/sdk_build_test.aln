@@ -8,7 +8,7 @@
 ;;;   the directories that ship, and build_aar.aln must refuse a linked library that exports a name of another package. The
 ;;;   Android link options also run through the real clang and ld.lld on a stub source. This does not replace a build with
 ;;;   the real Android NDK or Xcode.
-;;; - Byte order: amm_core.c and amm_jni.c must refuse to compile for a big-endian target.
+;;; - Byte order: amm_core.c must refuse to compile for a big-endian target.
 ;;; - Web records: index.mjs must decode the same results when the page has replaced array methods and iterators.
 ;;; - Skips: a [SKIP] line from a build that succeeds is passed on, so the media runner counts it.
 ;;; The stand-ins are copies of fake_sdk_tool.aln, which checks C sources against the generated headers.
@@ -16,7 +16,6 @@
 
 (import android_so_image :as asi)
 (import android_so_link :as asl)
-(import mock_jni :as mj)
 (import linker_args :as la)
 (import sh :as sh)
 (import str :as s)
@@ -48,7 +47,7 @@
 
 ;; Environment in which the tree's stand-ins hide the real tools.
 (def- fake-env ((d str) (cc str)) -> (list (pair str str)) !exec
-  (list (cons "PATH" (cat d "/bin:" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "FAKE_CC" cc) (cons "FAKE_INC" d)
+  (list (cons "PATH" (cat d "/bin:" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "FAKE_CC" cc)
         (cons "FAKE_LOG" (cat d "/tools.log")) (cons "FAKE_SO" (cat d "/linked.so"))))
 
 ;; Makes a tree with the repository layout whose outputs stay private, and returns its path. The compiler refuses a
@@ -59,7 +58,6 @@
     (must (list "ln" "-s" (cat root "/build/alien") (cat d "/build/alien")))
     (must (list "cp" "-R" (cat root "/lib") (cat d "/lib")))
     (must (list "ln" "-s" (cat mm "core") (cat dm "core")))
-    (must (list "ln" "-s" (cat mm "android/jni") (cat dm "android/jni")))
     (must (list "cp" (cat mm "android/consumer-rules.pro") (cat dm "android/consumer-rules.pro")))
     (install-tools (cat tmp "/fake_sdk_tool") (cat d "/bin/") tools)
     d))
@@ -143,7 +141,6 @@
     (must (list "mkdir" "-p" ndk stale))
     (must (list "ln" "-s" bin (cat ndk "/bin")))
     (write-file (cat stale "/amm_leaf_s.h") "stale\n")
-    (write-file (cat d "/jni.h") (mj/mock-jni-header))
     (write-file (cat d "/linked.so") (asi/so-with (cons "Java_dev_alien_media_AlienMedia_nativeDecode"
                                                         (if (member prof (list "refused" "blocked")) (list "Java_dev_alien_medias_x") nil))))
     (if (equal prof "blocked") (must (list "mkdir" "-p" (cat d "/ext/media_mobile/android/build/obj/arm64-v8a/libalien_media_jni.so.refused"))) nil)
@@ -164,7 +161,7 @@
 ;; Expected result of shipped-ok.
 (def- shipped-want ((kind str)) -> str
   (if (equal kind "android")
-    "libalien_media_jni.so | alien_media_jni.map amm_alien.o amm_core_leaf_s.o amm_leaf_s.h amm_native.h"
+    "libalien_media_jni.so | alien_media_jni.map amm_alien.o amm_android.aln amm_core_leaf_s.o amm_leaf_s.h amm_native.h"
     "amm_core.h module.modulemap | amm_alien.o amm_core.o amm_core_combined.o amm_core_leaf_s.o amm_leaf_s.h amm_native.h libAlienMediaCore.a"))
 
 ;; The [SKIP] lines of a child's output, each labeled with the job name.
@@ -225,12 +222,12 @@
                              (cat "-I" d "/ext/media_mobile/android/build/obj/arm64-v8a"))
                        (append extra (list (cat root "/ext/media_mobile/" src)))) ""))
 
-;; A source must compile as is and must stop at the byte-order #error when the compiler reports big-endian.
+;; A source must compile as is, also under -Wundef for projects that use it, and must stop at the byte-order #error when the compiler reports big-endian.
 (def- check-order ((cc str) (root str) (d str) (src str)) -> i64 (!io !exec)
-  (let ((le (order-cc cc root d src nil))
+  (let ((le (order-cc cc root d src (list "-Wundef" "-Werror")))
         (be (order-cc cc root d src (list "-U__BYTE_ORDER__" "-D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__"))))
     (report (and (fx= (at le 0) 0) (not (fx= (at be 0) 0)) (s/contains (at be 2) "requires a little-endian target"))
-            (cat "big-endian build of " src " is rejected") (cat (at le 2) (at be 2)))))
+            (cat src " compiles under -Wundef and its big-endian build is rejected") (cat (at le 2) (at be 2)))))
 
 ;; Compiles the public header alone for a bare-metal clang target.
 (def- header-cc ((clang str) (root str) (target str)) -> (tuple i64 str str) !exec
@@ -297,29 +294,45 @@
 (def- media-link-ok ((args (list str))) -> bool
   (and (la/sections-ok args)
        (la/link-ok args "ext/media_mobile/android/build/obj/arm64-v8a/alien_media_jni.map"
-                   (list "-shared" "L:--build-id=sha1" "L:--as-needed" "L:--soname=libalien_media_jni.so")
-                   (list "max-page-size=16384" "noexecstack" "relro" "now"))))
+                   (list "-shared" "L:--build-id=sha1" "L:--as-needed" "L:--soname=libalien_media_jni.so" "-DAMM_KEEP_RUNTIME=1")
+                   (list "max-page-size=16384" "noexecstack" "relro" "now" "nodelete"))))
+
+;; Sorted names of the symbols starting with Java_ that a readelf listing defines with global binding and default
+;; visibility. The prefix that every AlienMedia method has is dropped.
+(def- jni-exports ((lines (list str)) (acc (map str bool))) -> (list str)
+  (if (null lines) (map-keys acc)
+    (let* ((w (s/split-ws (car lines))) (name (if (fx= (len w) 8) (nth 7 w) "")))
+      (jni-exports (cdr lines)
+                   (if (and (s/starts-with name "Java_") (equal (nth 4 w) "GLOBAL") (equal (nth 5 w) "DEFAULT") (not (equal (nth 6 w) "UND")))
+                     (put acc (s/replace-all name "Java_dev_alien_media_AlienMedia_native" "") t)
+                     acc)))))
+
+;; The native methods that AlienMedia.kt declares, sorted.
+(def- jni-want () -> str "AbiVersion Decode DecodeRegion DecodeThumbnail DecodeThumbnailEx Encode ExifOrientation ExtractMeta Probe Shutdown")
 
 ;; The Android packager must export only JNI names and give the engine per-function sections. Nothing really
 ;; links here, so the map beside the objects proves little on its own: the stand-in compiler records each
 ;; argument it was given on its own line and refuses a version script that doesn't exist, and this compares
 ;; that call's arguments whole. A typo like --gc-sections-typo, or a later --no-gc-sections, fails. The real
-;; aarch64 engine object the job compiled must also name .text.<fn> sections.
-(def- check-android-exports ((d str)) -> i64 (!io !fs-ro)
+;; aarch64 engine object the job compiled must also name .text.<fn> sections, and define exactly the 10 JNI functions of
+;; AlienMedia.kt with default visibility, because the version script cannot export a hidden, missing or renamed one.
+(def- check-android-exports ((d str)) -> i64 (!io !fs-ro !exec)
   (let* ((obj (cat d "/ext/media_mobile/android/build/obj/arm64-v8a"))
          (mp (cat obj "/alien_media_jni.map")) (eng (cat obj "/amm_alien.o"))
          (log-p (cat d "/tools.log"))
          (map-t (if (sh/file-p mp) (read-file mp) ""))
          (eng-t (if (sh/file-p eng) (read-file eng) ""))
          (log-t (if (sh/file-p log-p) (read-file log-p) ""))
+         (jni (string-join (jni-exports (s/split-lines (at (sh/exec-cmd (list "readelf" "-sW" eng) "") 1)) (make-map)) " "))
          (args (la/call-with (la/arg-calls (s/split-lines log-t) nil nil)
                           "ext/media_mobile/android/build/jniLibs/arm64-v8a/libalien_media_jni.so")))
     (report (and (equal map-t "{\n  global:\n    Java_dev_alien_media_*;\n  local:\n    *;\n};\n")
                  (s/contains eng-t ".text.")
+                 (equal jni (jni-want))
                  (not (null args)) (media-link-ok args)
                  (la/selfcheck) (asl/options-selfcheck))
-            "android packager links JNI names only, with section collection, and splits the engine"
-            (cat "map=" map-t " log=" log-t " engine bytes=" (str (len eng-t))))))
+            "android packager links the 10 JNI names only, with section collection, and splits the engine"
+            (cat "map=" map-t " log=" log-t " engine bytes=" (str (len eng-t)) " JNI exports=" jni))))
 
 ;; The recorded link options, run by the real clang and ld.lld on a stub, must make a library that the packager's check
 ;; accepts, and must stop doing so when one of the settings is undone.
@@ -354,7 +367,7 @@
       (fx+ (fx+ jobs (fx+ (check-tamper root tmp) (fx+ (check-skips tmp) (check-tool tmp cc))))
            (fx+ (fx+ (check-guide root) (check-be-target root))
                 (fx+ (fx+ (check-android-exports d) (check-android-link tmp d))
-                     (fx+ (check-order cc root d "core/amm_core.c") (check-order cc root d "android/jni/amm_jni.c"))))))))
+                     (check-order cc root d "core/amm_core.c")))))))
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)

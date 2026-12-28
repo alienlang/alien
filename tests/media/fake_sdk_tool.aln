@@ -7,8 +7,7 @@
 ;;; - creates the output named after -o, -output or the ar mode `rcs`: a copy of the library FAKE_SO for a .so, because
 ;;;   the packager reads what the linker wrote, and an empty file for anything else.
 ;;; It never links or emits code, so it cannot show that a real toolchain accepts the result.
-;;; Environment: FAKE_CC is the host compiler, FAKE_INC is one more include directory, for jni.h, FAKE_SO is a library, and
-;;; FAKE_MODE, when it is set, is the mode of its copy.
+;;; Environment: FAKE_CC is the host compiler, FAKE_SO is a library, and FAKE_MODE, when it is set, is the mode of its copy.
 
 (import sh :as sh)
 (import str :as s)
@@ -40,7 +39,7 @@
 ;; Diagnostics from checking the C sources with the host compiler, or "" when they compile or there are none.
 (def- check-sources ((j Job)) -> str !exec
   (if (null (Job-sources j)) ""
-    (let ((r (sh/exec-cmd (append (list (or (sh/getenv "FAKE_CC") "gcc") "-fsyntax-only" (cat "-I" (or (sh/getenv "FAKE_INC") ".")))
+    (let ((r (sh/exec-cmd (append (list (or (sh/getenv "FAKE_CC") "gcc") "-fsyntax-only")
                                   (append (reverse (Job-flags j)) (reverse (Job-sources j)))) "")))
       (if (fx= (at r 0) 0) "" (cat "fake_sdk_tool: host compiler failed\n" (at r 1) (at r 2))))))
 

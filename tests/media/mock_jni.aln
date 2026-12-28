@@ -1,52 +1,20 @@
-;;; Shared host stand-in for the 11 JNI functions that ext/media_mobile/android/jni/amm_jni.c calls.
+;;; Function table slots of the 11 JNI functions that lib/media_mods/media_jni.aln calls, from the JNI specification.
 
 (module mock_jni
-  (export jni-slot-count jni-slot mock-jni-header)
-
-  ;; Number of function pointers in the Java 8 JNINativeInterface_ table.
-  (def jni-slot-count () -> i64 229)
-
-  ;; One JNI function: specification index, name, C return type, and C parameters after JNIEnv*.
-  (defstruct Slot (idx i64) (name str) (ret str) (params str))
+  (export jni-slot)
 
   ;; Every JNI function the bridge calls, in table order.
-  (def- jni-slots () -> (list Slot)
-    (list (make-Slot 6 "FindClass" "jclass" "const char *")
-          (make-Slot 14 "ThrowNew" "jint" "jclass, const char *")
-          (make-Slot 23 "DeleteLocalRef" "void" "jobject")
-          (make-Slot 171 "GetArrayLength" "jsize" "jarray")
-          (make-Slot 172 "NewObjectArray" "jobjectArray" "jsize, jclass, jobject")
-          (make-Slot 174 "SetObjectArrayElement" "void" "jobjectArray, jsize, jobject")
-          (make-Slot 176 "NewByteArray" "jbyteArray" "jsize")
-          (make-Slot 200 "GetByteArrayRegion" "void" "jbyteArray, jsize, jsize, jbyte *")
-          (make-Slot 208 "SetByteArrayRegion" "void" "jbyteArray, jsize, jsize, const jbyte *")
-          (make-Slot 211 "SetIntArrayRegion" "void" "jintArray, jsize, jsize, const jint *")
-          (make-Slot 228 "ExceptionCheck" "jboolean" "")))
+  (def- jni-slots () -> (list (pair i64 str))
+    (list (cons 6 "FindClass") (cons 14 "ThrowNew") (cons 23 "DeleteLocalRef") (cons 171 "GetArrayLength")
+          (cons 172 "NewObjectArray") (cons 174 "SetObjectArrayElement") (cons 176 "NewByteArray")
+          (cons 200 "GetByteArrayRegion") (cons 208 "SetByteArrayRegion") (cons 211 "SetIntArrayRegion")
+          (cons 228 "ExceptionCheck")))
 
   ;; Index of the named function in rows, or an error for a name the bridge does not use.
-  (def- slot-of ((rows (list Slot)) (name str)) -> i64
+  (def- slot-of ((rows (list (pair i64 str))) (name str)) -> i64
     (cond ((null rows) (error (cat "mock_jni: unknown JNI function " name)))
-          ((equal (Slot-name (car rows)) name) (Slot-idx (car rows)))
+          ((equal (cdr (car rows)) name) (car (car rows)))
           (t (slot-of (cdr rows) name))))
 
   ;; Specification index of one JNI function.
-  (def jni-slot ((name str)) -> i64 (slot-of (jni-slots) name))
-
-  ;; Struct members from slot `at-i` on, with reserved pointers filling the unused specification slots.
-  (def- members ((rows (list Slot)) (at-i i64) (acc str)) -> str
-    (if (null rows)
-      acc
-      (let* ((r (car rows)) (i (Slot-idx r)) (ps (Slot-params r))
-             (gap (if (fx> i at-i) (cat "  void *reserved" (str at-i) "[" (str (fx- i at-i)) "];\n") "")))
-        (members (cdr rows) (fx+ i 1)
-                 (cat acc gap "  " (Slot-ret r) " (*" (Slot-name r) ")(JNIEnv *" (if (equal ps "") "" ", ") ps ");\n")))))
-
-  ;; Minimal jni.h with the real table layout, so host tests compile amm_jni.c without an Android or Java SDK.
-  (def mock-jni-header () -> str
-    (cat "#ifndef MOCK_JNI_H\n#define MOCK_JNI_H\n#include <stdint.h>\n"
-         "#define JNIEXPORT\n#define JNICALL\n#define JNI_FALSE 0\n"
-         "typedef uint8_t jboolean; typedef int8_t jbyte; typedef int32_t jint; typedef int32_t jsize;\n"
-         "typedef void *jobject; typedef jobject jclass; typedef jobject jarray;\n"
-         "typedef jarray jbyteArray; typedef jarray jintArray; typedef jarray jobjectArray;\n"
-         "struct JNINativeInterface_;\ntypedef const struct JNINativeInterface_ *JNIEnv;\n"
-         "struct JNINativeInterface_ {\n" (members (jni-slots) 0 "") "};\n#endif\n")))
+  (def jni-slot ((name str)) -> i64 (slot-of (jni-slots) name)))
