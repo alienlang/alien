@@ -1,0 +1,109 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/verify_crypto_cli_test.aln -- Command line of tests/crypto/run_verify_crypto.aln
+;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/verify_crypto_cli_test.aln
+;;; Help must exit 0 with the usage on stdout only. An argument that the gate does not have must exit 2 with an error and
+;;; the usage on stderr only. Neither may run any part of the gate. The supported flags must still be accepted.
+;;;
+;;; The gate itself runs this test, so a gate that ignored a bad argument would start itself again without end. Every
+;;; command therefore runs in an empty folder, where the gate stops with "run from the repository root" before its first
+;;; step. That message on stdout is what gives such a fault away, and it also shows that a supported flag was accepted.
+;;; Prints "PASS verify_crypto_cli_test: <n> commands", or one FAIL line per wrong command and exits 1.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Arguments that ask for help.
+(def- help-cases () -> (list (list str))
+  (list (list "--help") (list "-h") (list "--strict" "--help") (list "--strict" "--lean-only" "-h")))
+
+;; Arguments that must be rejected, each with the argument that the error must name: the first unknown one.
+(def- bad-cases () -> (list (pair (list str) str))
+  (list (cons (list "--check-only") "--check-only")
+        (cons (list "--bogus-flag") "--bogus-flag")
+        (cons (list "--strict" "--check-only") "--check-only")
+        (cons (list "--help" "--bogus-flag") "--bogus-flag")
+        (cons (list "--") "--")
+        (cons (list "--" "--strict") "--")
+        (cons (list "--strict=1") "--strict=1")
+        (cons (list "--lean") "--lean")
+        (cons (list "-") "-")
+        (cons (list "--help=x") "--help=x")
+        (cons (list "") "")
+        (cons (list "extra") "extra")))
+
+;; Arguments that the gate must accept.
+(def- good-cases () -> (list (list str))
+  (list nil (list "--strict") (list "--lean-only") (list "--strict" "--lean-only")))
+
+;; True when a line shows that the gate ran: a step header, a verdict or a final result.
+(def- gate-line-p ((ln str)) -> bool
+  (or (s/starts-with ln "[verify-crypto]") (s/contains ln "[PASS]") (s/contains ln "[FAIL]")
+      (s/contains ln "VERIFY_CRYPTO_OK") (s/contains ln "VERIFY_CRYPTO_FAILED")))
+
+;; Number of gate lines in lines.
+(def- gate-lines ((lines (list str)) (n i64)) -> i64
+  (if (null lines) n (gate-lines (cdr lines) (if (gate-line-p (car lines)) (fx+ n 1) n))))
+
+;; Run the gate script of the checkout at root with args in the empty folder td, for at most 60 s.
+(def- run-gate-cli ((root str) (td str) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-in-dir td nil
+    (append (list "/usr/bin/timeout" "-k" "2" "60" (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                  (cat root "/tests/crypto/run_verify_crypto.aln"))
+            args)
+    ""))
+
+;; Compare one run with the wanted exit code and exact output, and return 1 after printing what differs, else 0.
+(def- check ((root str) (td str) (args (list str)) (rc i64) (out str) (err str)) -> i64 (!io !exec)
+  (let* ((r (run-gate-cli root td args))
+         (n (gate-lines (append (s/split-lines (at r 1)) (s/split-lines (at r 2))) 0)))
+    (if (and (fx= (at r 0) rc) (equal (at r 1) out) (equal (at r 2) err) (fx= n 0))
+      0
+      (progn
+        (print (cat "FAIL " (format-sexp args) ": want exit " (str rc) ", got " (str (at r 0)) " with " (str n)
+                    " gate line(s)\n  stdout: " (format-sexp (at r 1)) "\n  stderr: " (format-sexp (at r 2))))
+        1))))
+
+;; Check every case that must print help, and return the number of failures.
+(def- check-help ((root str) (td str) (usage str) (cases (list (list str))) (bad i64)) -> i64 (!io !exec)
+  (if (null cases)
+    bad
+    (check-help root td usage (cdr cases) (fx+ bad (check root td (car cases) 0 usage "")))))
+
+;; Check every case that must be rejected, and return the number of failures.
+(def- check-bad ((root str) (td str) (usage str) (cases (list (pair (list str) str))) (bad i64)) -> i64 (!io !exec)
+  (if (null cases)
+    bad
+    (let ((err (cat "verify-crypto: unknown argument " (format-sexp (cdr (car cases))) "; no tests were run\n" usage)))
+      (check-bad root td usage (cdr cases) (fx+ bad (check root td (car (car cases)) 2 "" err))))))
+
+;; Check every case that must be accepted, and return the number of failures.
+(def- check-good ((root str) (td str) (cases (list (list str))) (bad i64)) -> i64 (!io !exec)
+  (if (null cases)
+    bad
+    (check-good root td (cdr cases)
+      (fx+ bad (check root td (car cases) 2
+                 "verify-crypto: run from the repository root after `make` (build/alien, build/alien-run)\n" "")))))
+
+;; True when text is a usage text that names every flag, with nothing after it.
+(def- usage-p ((text str)) -> bool
+  (and (s/starts-with text "Usage: ") (s/contains text "run_verify_crypto.aln [--strict] [--lean-only]\n")
+       (s/contains text "\n  --strict ") (s/contains text "\n  --lean-only ") (s/contains text "\n  -h, --help ")
+       (s/ends-with text "Anything else is an error, and no test runs.\n")))
+
+;; Entry point: take the usage text from --help, then hold every case to it.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((root (or (sh/cwd) "")))
+    (if (not (and (sh/exec-p (cat root "/build/alien-run")) (sh/file-p (cat root "/tests/crypto/run_verify_crypto.aln"))))
+      (progn (print "FAIL verify_crypto_cli_test: run from the repository root after `make`") 1)
+      (sh/with-temp-dir "verify-crypto-cli"
+        (lambda (td)
+          (let* ((usage (at (run-gate-cli root td (list "--help")) 1))
+                 (bad (->> (if (usage-p usage) 0 (progn (print (cat "FAIL usage text: " (format-sexp usage))) 1))
+                        (check-help root td usage (help-cases))
+                        (check-bad root td usage (bad-cases))
+                        (check-good root td (good-cases))))
+                 (n (fx+ (len (help-cases)) (fx+ (len (bad-cases)) (len (good-cases))))))
+            (if (fx= bad 0)
+              (progn (print (cat "PASS verify_crypto_cli_test: " (str n) " commands")) 0)
+              (progn (print (cat "FAIL verify_crypto_cli_test: " (str bad) " failure(s)")) 1))))))))

@@ -1,6 +1,6 @@
 # Alien Cryptography: Architecture, Assurance & Security Disclaimers
 
-Alien ships a self-contained, zero-dependency cryptography stack written directly in Alien, paired with hardware-dispatched runtime leaves for AEAD, hashing, Keccak, NTT/PQMul, ECC, and non-moving `SecretSlot` key storage. Code that handles secrets is designed to avoid secret-dependent branches, memory addresses and divides. The checks behind that design have limits, listed in [Known Side-Channel Gaps](#3-known-side-channel-gaps-explicitly-tracked--actively-being-closed). This page explains the architecture, misuse-resistant APIs, formal and constant-time checks, **explicit security disclaimers and limitations**, the `make verify-crypto` gate, and pinned benchmark results.
+Alien ships a self-contained, zero-dependency cryptography stack written directly in Alien, paired with hardware-dispatched runtime leaves for AEAD, hashing, Keccak, NTT/PQMul, ECC, and non-moving `SecretSlot` key storage. Code that handles secrets is designed to avoid secret-dependent branches, memory addresses and divides. With AVX2 on x86-64, the NTT and PQMul builtins branch on whether an input is outside [exact ranges](#3-known-side-channel-gaps-explicitly-tracked--actively-being-closed); for generated or checked keys, ML-KEM and ML-DSA inputs are inside. The checks behind that design have limits, listed in [Known Side-Channel Gaps](#3-known-side-channel-gaps-explicitly-tracked--actively-being-closed). This page explains the architecture, misuse-resistant APIs, formal and constant-time checks, **explicit security disclaimers and limitations**, the `make verify-crypto` gate, and pinned benchmark results.
 
 > **Related docs:** [README](../README.md) · [Security Showcase](security-showcase.md) · [External Audit Scope](designs/crypto/crypto-audit-scope.md) · [Dual-Body Verified Hardware Leaves](verified-hardware-leaves.md) · [Verification & Security](verification-and-security.md) · [Multi-Target & FFI v2](multi-target.md) · [ACR Runtime](acr.md) · [API Reference](api-reference.md) · [Opt-in `lib/` Catalog](../lib/README.md)
 
@@ -468,7 +468,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
     `lib/crypto_p256.aln` including SafeGCD `divsteps_26_invariants`).
 - **ML-KEM-512/768/1024 (FIPS 203) & ML-DSA-44/65/87 (FIPS 204):**
   - **Modules:** [`lib/crypto_mlkem*.aln`](../lib/crypto_mlkem.aln), [`lib/crypto_mldsa*.aln`](../lib/crypto_mldsa.aln)
-  - **CT & Verification:** NTT/PQMul (`k = 1..4` via AVX2/NEON `i64-vec-pqmul`; the AVX2 leaves branch on an [input range test](#3-known-side-channel-gaps-explicitly-tracked--actively-being-closed)), Barrett `Compress_d`, FO implicit rejection, oblivious `ExpandS`/`SampleInBall`, combined reject mask (`--ct-check` + `--ct-leaf` audited across `k = 2, 3`); Lean 4 extracted NTT round-trips + 42,608-check SHA-3 / ML-KEM-512/768/1024 / hybrids driver (`diff_pqc_openssl.aln`) + 1,080 ML-DSA checks (945 OpenSSL).
+  - **CT & Verification:** NTT/PQMul (`k = 1..4` via AVX2/NEON `i64-vec-pqmul`; the AVX2 leaves branch on an [input range test](#3-known-side-channel-gaps-explicitly-tracked--actively-being-closed), which ML-KEM and ML-DSA inputs pass for generated or checked keys), Barrett `Compress_d`, FO implicit rejection, oblivious `ExpandS`/`SampleInBall`, combined reject mask (`--ct-check` + `--ct-leaf` audited across `k = 2, 3`); Lean 4 extracted NTT round-trips + 42,608-check SHA-3 / ML-KEM-512/768/1024 / hybrids driver (`diff_pqc_openssl.aln`) + 1,080 ML-DSA checks (945 OpenSSL).
 - **SLH-DSA (FIPS 205, all 12 SHA2/SHAKE `{128,192,256}{s,f}` sets):**
   - **Modules:** [`lib/crypto_slhdsa.aln`](../lib/crypto_slhdsa.aln), [`lib/crypto_slhdsa_hash.aln`](../lib/crypto_slhdsa_hash.aln), [`lib/crypto_slhdsa_internal.aln`](../lib/crypto_slhdsa_internal.aln), opt-in [`lib/crypto_slhdsa_secret.aln`](../lib/crypto_slhdsa_secret.aln)
   - **CT & Verification:** Pure + Pre-Hash `HashSLH-DSA`, 4-lane AVX2 Keccak (`PRF4`/`F4`/`H4`), 344/344 bit-exact OpenSSL 3.5.9 diff checks, 18 offline KATs, 20/20 CT-taint checks across x86-64 & AArch64, and 11 live-mutant-bound extracted Lean 4 proofs ([`SlhDsaExtractedProof.lean`](../bench/verify/crypto/SlhDsaExtractedProof.lean)).
@@ -539,12 +539,18 @@ Alien's built-in primitives are **not** FIPS 140-3, FIPS 140-2, or Common Criter
     `-2^29 <= x < 2^29` in mode `1`, `-2^15 <= x < 2^15` in mode `2` and `-2^13 <= x < 2^13` in mode `3`.
   - `i64-vec-pqmul` tests only the polynomials that `spec` selects: `-2^29 <= x < 2^29` for ML-DSA (in mode `1` also for
     the old contents of the destination polynomial) and `-2^15 <= x < 2^15` for ML-KEM.
+  - `crypto_mldsa_ntt/product-at` runs in `i64-vec-pqmul` when `count = 256` and each of its three offsets is a multiple
+    of 256 in `[0, 65536)`. `crypto_mlkem_ntt/basemul-acc-at` does when `1 <= k <= 4` and each of its three offsets and
+    the stride `as` is a multiple of 256 in `[0, 65536)`. Other calls run coefficient loops, which do not test the range.
   - When a lane is out of range, the AVX2 code returns without writing and portable code computes the same result. Control
     flow, and so timing, can then depend on the input.
   - `--ct-check` does not check input ranges, and an out-of-range input does not by itself make it fail. An x86-64 check
     that passes with secret lanes prints a note about the range. A check that fails for another reason, such as a
     secret offset, does not print it.
-  - The bounds for `crypto_mlkem` and `crypto_mldsa` inputs were derived by hand.
+  - For generated or checked keys, `crypto_mldsa` and `crypto_mlkem` inputs are inside every range. In absolute value they
+    are at most `8380416` (`q - 1`) for ML-DSA. For ML-KEM they are at most `3327` for the forward transform, `2340` for
+    the inverse and `3328` for the products. Other callers with secret lanes must keep them in range themselves.
+  - These bounds for `crypto_mlkem` and `crypto_mldsa` inputs were derived by hand.
     [`pq_range_gate_test.aln`](../tests/crypto/constant_time/pq_range_gate_test.aln) (`35` checks) runs both libraries with
     the out-of-range exits turned into traps.
 - **Heap-metadata integrity boundary:** Level B MIR CT-taint assumes runtime heap-metadata integrity: object
