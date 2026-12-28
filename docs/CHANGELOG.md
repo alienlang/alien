@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The AlienTouch UIKit host uses Typed Alien-S to compose VoiceOver traits and decide when a tapped container
+  can inherit a child label. The UIKit leaf suite compares those decisions with the former host logic.
+
 - Moved six ML benchmark scorecards into result subdirectories and updated their readers and documentation links.
   The scorecards retain their original bytes.
 

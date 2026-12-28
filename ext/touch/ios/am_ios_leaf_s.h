@@ -82,6 +82,9 @@ int64_t am_uikit_s_element(int64_t kind, int64_t mask, int64_t children, int64_t
                            int64_t semantic, int64_t bindings);
 int64_t am_uikit_s_host_label(int64_t hosted, int64_t labelled, int64_t renamed);
 int64_t am_uikit_s_a11y_traits(int64_t cur, int64_t mask, int64_t hdr, int64_t sel, int64_t mode);
+int64_t am_uikit_s_a11y_project(int64_t base, int64_t role_row, int64_t bindings, int64_t mask, const int64_t *ui,
+                            int64_t disabled);
+int64_t am_uikit_s_a11y_caption(int64_t children, int64_t nested, int64_t bindings);
 int64_t am_uikit_s_deep_link(const uint8_t *r_base, int64_t r_len);
 int64_t am_uikit_s_deep_route(const uint8_t *r_base, int64_t r_len, const uint8_t *h_base, int64_t h_len);
 int64_t am_uikit_s_pres_layout(int64_t kind, double *io);

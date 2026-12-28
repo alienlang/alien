@@ -126,7 +126,8 @@ static UIFontWeight weight(int32_t w) {
   CGFloat _pinchStartScale;
   uint64_t _appTransformGen;
   BOOL _appTransformAnimating, _hostBase, _clips; /* own clipping, which some chrome roles turn off */
-  UIAccessibilityTraits _intrinsic, _role;
+  UIAccessibilityTraits _intrinsic;
+  uint8_t _role; /* row from am_uikit_s_a11y_role */
   NSString *_label, *_hostLabel, *_appliedLabel, *_source; /* node's, hosted view's own, last applied, image source */
   uint32_t _bindings;
   uint16_t _sourceProp; /* AM_PROP_* that set _source */
@@ -464,21 +465,19 @@ static void resetPooledView(UIView *v, int64_t pool) {
 }
 /* Update ancestors only when subtree activity changes. Never rescan siblings on insert or rebind. */
 static void syncAccessibility(AMUIKitNode *n) {
+  const int64_t traits[] = {UIAccessibilityTraitNone, UIAccessibilityTraitButton, UIAccessibilityTraitImage,
+      UIAccessibilityTraitHeader, UIAccessibilityTraitLink, UIAccessibilityTraitStaticText,
+      UIAccessibilityTraitUpdatesFrequently, UIAccessibilityTraitSearchField,
+      UIAccessibilityTraitNotEnabled, UIAccessibilityTraitSelected};
   for (; n; n = n.parent) {
     UIView *v = n.view;
     int32_t mask = PS_VAL(n, AM_PROP_A11Y_TRAITS);
-    BOOL tap = (n->_bindings & (1U << AM_EV_TAP)) != 0;
-    UIAccessibilityTraits role = n->_role ?: (tap ? UIAccessibilityTraitButton : 0), base = n->_intrinsic;
-    if (role) base &= ~(UIAccessibilityTraitStaticText | UIAccessibilityTraitButton | UIAccessibilityTraitLink |
-                        UIAccessibilityTraitImage | UIAccessibilityTraitHeader | UIAccessibilityTraitSearchField);
-    base |= role;
-    if ((PS_HAS(n, AM_PROP_ENABLED) && !PS_VAL(n, AM_PROP_ENABLED)) ||
-        ([v isKindOfClass:UIControl.class] && !((UIControl *)v).enabled)) base |= UIAccessibilityTraitNotEnabled;
-    v.accessibilityTraits = am_uikit_s_a11y_traits(base, mask, UIAccessibilityTraitHeader,
-                                                  UIAccessibilityTraitSelected, 0);
+    v.accessibilityTraits = am_uikit_s_a11y_project(n->_intrinsic, n->_role, n->_bindings, mask, traits,
+        (PS_HAS(n, AM_PROP_ENABLED) && !PS_VAL(n, AM_PROP_ENABLED)) ||
+        ([v isKindOfClass:UIControl.class] && !((UIControl *)v).enabled));
     v.accessibilityElementsHidden = (mask & 4) != 0;
     NSString *name = n->_label;
-    if (tap && !name && !(uint32_t)n->_nested && n.children.count == 1) {
+    if (!name && am_uikit_s_a11y_caption(n.children.count, n->_nested, n->_bindings)) {
       AMUIKitNode *child = n.children.firstObject;
       if (child.kind == AM_VIEW_TEXT && !child.view.accessibilityElementsHidden) name = ((UILabel *)child.view).text;
     }
@@ -940,11 +939,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t z
       applyChromeRole(vc, n, x, b, bl);
     } else {
       clearChromeRole(vc, n);
-      const UIAccessibilityTraits rt[] = {UIAccessibilityTraitNone, UIAccessibilityTraitButton,
-          UIAccessibilityTraitImage, UIAccessibilityTraitHeader, UIAccessibilityTraitLink,
-          UIAccessibilityTraitStaticText, UIAccessibilityTraitUpdatesFrequently, UIAccessibilityTraitSearchField};
-      int64_t row = am_uikit_s_a11y_role(b, bl); /* ASCII 4..11 B roles only */
-      n->_role = rt[row];
+      n->_role = (uint8_t)am_uikit_s_a11y_role(b, bl);
     }
     syncAccessibility(n);
   } else if (p == AM_PROP_TEST_ID)
