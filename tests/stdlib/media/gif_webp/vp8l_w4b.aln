@@ -1,0 +1,306 @@
+;;; VP8L match, color-cache, predictor, budget, allocation-fixture, and stack-safety regressions.
+
+(module gif_webp.vp8l_w4b
+  (export find-fib-colliding argb->rgba-u32 fill-photo-rgba! alloc-case collide-512 photo-256 seq1-batch
+            seq1-err-ok? vp8l-w4b-d-regressions)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_huffman :as wh)
+  (import webp_pixels :as wp)
+  (import webp_lossless :as webp)
+  (import webp_encode :as we)
+  (import webp_encode_huff :as weh)
+  (import webp :as wa)
+  (import gif_webp.common :only (argb32 bits! budget-err? clone-u8 first-fail hex i32s-ok? mk-img ok put-bits
+            put-vp8l-hdr! rgb32 rgba32 samples-ok? vp8l-raw-subimage vp8l-wrap when-ok))
+
+  ;; Writes a normal VP8L Huffman tree of size n using 2-bit code lengths (0..3) from lookup list pairs.
+  (def- w4b-sym-len ((s i64) (pairs (list (pair i64 i64)))) -> i64
+    (cond
+      ((null pairs) 0)
+      ((fx= s (car (car pairs))) (cdr (car pairs)))
+      (t (w4b-sym-len s (cdr pairs)))))
+
+  ;; Emits n 2-bit code lengths into out starting at bit p using cl code map (0->0, 1->2, 2->1, 3->3).
+  (def- w4b-emit-lens ((out !u8-vec) (p i64) (i i64) (n i64) (pairs (list (pair i64 i64)))) -> (pair u8-vec i64)
+    (if (fx>= i n)
+      (cons out p)
+      (let* ((l (w4b-sym-len i pairs))
+             (c (cond ((fx= l 0) 0) ((fx= l 1) 2) ((fx= l 2) 1) (t 3))))
+        (w4b-emit-lens (put-bits out p c 2) (fx+ p 2) (fx+ i 1) n pairs))))
+
+  ;; Emits a normal VP8L Huffman tree header (cl[0..3]=2, use_max=0) + n symbol code lengths.
+  (def- w4b-emit-norm-tree ((out !u8-vec) (p i64) (n i64) (pairs (list (pair i64 i64)))) -> (pair u8-vec i64)
+    ;; is_simple=0(1b), k=2(4b -> 6 cl entries: 17=0,18=0,0=2,1=2,2=2,3=2), use_max=0(1b) = 24 bits total!
+    (w4b-emit-lens (bits! out p (4 5) ((fxor (fxshl 2 6) (fxor (fxshl 2 9) (fxor (fxshl 2 12) (fxshl 2 15)))) 19))
+                   (fx+ p 24) 0 n pairs))
+
+  ;; Returns (lp . (eb . extra)) for VP8L match length mlen in 1..17.
+  (def- w4b-len-enc ((mlen i64)) -> (pair i64 (pair i64 i64))
+    (cond
+      ((fx<= mlen 4) (cons (fx- mlen 1) (cons 0 0)))
+      ((fx<= mlen 6) (cons 4 (cons 1 (fx- mlen 5))))
+      ((fx<= mlen 8) (cons 5 (cons 1 (fx- mlen 7))))
+      ((fx<= mlen 12) (cons 6 (cons 2 (fx- mlen 9))))
+      ((fx<= mlen 16) (cons 7 (cons 2 (fx- mlen 13))))
+      (t (cons 8 (cons 3 0)))))
+
+  ;; Emits k copies of 2-bit literal code 0 (sym 11) into out starting at bit p.
+  (def- w4b-emit-lit11 ((out !u8-vec) (p i64) (k i64)) -> (pair u8-vec i64)
+    (if (fx<= k 0) (cons out p) (w4b-emit-lit11 (put-bits out p 0 2) (fx+ p 2) (fx- k 1))))
+
+  ;; Verifies decoded 24-pixel output for 5 seed lits (11,22,33,44,55) + match(dist, mlen) + trailing 11s.
+  (def- w4b-check-match-px ((o i32-vec) (i i64) (dist i64) (mlen i64)) -> bool
+    (if (fx>= i 24) t
+      (let* ((got (i32-vec-ref o i))
+             (want (cond
+                     ((fx< i 5) (wp/signed32-pixel (wp/pack-argb 255 1 (fx* (fx+ i 1) 11) 2)))
+                     ((fx< i (fx+ 5 mlen)) (i32-vec-ref o (fx- i dist)))
+                     (t (wp/signed32-pixel (wp/pack-argb 255 1 11 2))))))
+        (and (fx= got want) (w4b-check-match-px o (fx+ i 1) dist mlen)))))
+
+  ;; Tests one (dist in 1..5, mlen in 1..17, use-cache in nil/t) through W4B-D 4x unrolled match copy loops.
+  (def- check-w4b-match-one ((dist i64) (mlen i64) (use-cache bool)) -> bool
+    (let* ((le (w4b-len-enc mlen)) (lp (car le)) (eb (car (cdr le))) (ex (cdr (cdr le)))
+           (g-pairs (list (cons 11 2) (cons 22 2) (cons 33 3) (cons 44 3) (cons 55 3) (cons (fx+ 256 lp) 3)))
+           ;; Header: use_cache (1b) + [cb=4 (4b)] + use_meta=0 (1b)
+           ((b1 !u8-vec) (if use-cache (put-bits (u8-vec-make 512 0) 0 9 6) (u8-vec-make 512 0)))
+           (gt (w4b-emit-norm-tree b1 (if use-cache 6 2) (if use-cache 296 280) g-pairs))
+           (p2 (cdr gt))
+           ;; R=1, B=2, A=255, D=13 (44b) + 5 seed lits (13b) + match(3b+eb+5b)
+           ((b5 !u8-vec) (bits! (clone-u8 (car gt) 512) p2
+                           (:sing 1) (:sing 2) (:sing 255) (:sing 13)
+                           (0 2) (2 2) (1 3) (5 3) (3 3)
+                           (7 3) (ex eb) ((fx+ 23 dist) 5)))
+           (done (w4b-emit-lit11 b5 (fx+ (fx+ p2 65) eb) (fx- 19 mlen)))
+           (o (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec (car done) 0 512) 4096) 0 24 1 t 512 4096 8388608))
+           (tb (if use-cache 40 24)))
+      (and (i32s-ok? o (tb 0) ((fx+ tb 1) (cdr done)))
+           (w4b-check-match-px o 0 dist mlen))))
+
+  ;; Sweeps mlen 1..17 for a given (dist, use-cache).
+  (def- check-w4b-match-lens ((dist i64) (mlen i64) (use-cache bool)) -> bool
+    (if (fx> mlen 17) t
+      (and (check-w4b-match-one dist mlen use-cache) (check-w4b-match-lens dist (fx+ mlen 1) use-cache))))
+
+  ;; Sweeps dist 1..5 across both use-cache=nil and use-cache=t.
+  (def- check-w4b-match-all ((dist i64)) -> bool
+    (if (fx> dist 5) t
+      (and (check-w4b-match-lens dist 1 nil) (check-w4b-match-lens dist 1 t) (check-w4b-match-all (fx+ dist 1)))))
+
+  ;; Tests cache-hit 2-token chaining at exact tile boundary i1==i-end across kind in (0=lit, 1=match, 2=cache-hit)
+  ;; AND out[tb+2] bit-30 tag clearing across match-exit -> tile-end -> finish-owned.
+  (def- check-w4b-cache-tile-tag ((kind i64)) -> bool
+    (let* ((px11 (wp/pack-argb 255 1 11 2))
+           (p11 (wp/signed32-pixel px11))
+           (p22 (wp/signed32-pixel (wp/pack-argb 255 1 22 2)))
+           (slot11 (fxshr (fxand (fx* px11 506832829) 4294967295) 28))
+           ;; Header (10b) + 2x1 entropy image (30b) -> p=40; Group 0 G (296 syms) + R/B/A/D singletons
+           ((b2 !u8-vec) (bits! (u8-vec-make 512 0) 0 ((fxor 1 (fxor (fxshl 4 1) (fxshl 1 5))) 10)
+                                (19 12) ((fxor 4369 (fxshl 2 16)) 18)))
+           (g0 (w4b-emit-norm-tree b2 40 296 (list (cons 11 1) (cons (fx+ 280 slot11) 1))))
+           (p0 (cdr g0))
+           ((b4 !u8-vec) (bits! (clone-u8 (car g0) 512) p0 (:sing 1) (:sing 2) (:sing 255) (:sing 1)))
+           ;; Group 1 G (296 syms): sym 22 (len 2->0), sym 257 (len=2->2), sym 259 (len=4->1), sym 280+slot11 (->3)
+           (g1 (w4b-emit-norm-tree b4 (fx+ p0 44) 296 (list (cons 22 2) (cons 257 2) (cons 259 2) (cons (fx+ 280 slot11) 2))))
+           (p1 (cdr g1))
+           (kbits (cond ((fx= kind 0) 8) ((fx= kind 1) 2) (t 6)))
+           (kword (cond ((fx= kind 0) 0) ((fx= kind 1) 1) (t (fxor 3 (fxshl 2 2)))))
+           ;; Group 1 R/B/A/D (44b) + Row 0 tile 0 (4b) + Row 0 tile 1 (kbits) + Row 1 tiles 0 & 1 (4b + 2b)
+           ((b9 !u8-vec) (bits! (clone-u8 (car g1) 512) p1
+                           (:sing 1) (:sing 2) (:sing 255) (:sing 1) (14 4) (kword kbits) (15 4) (1 2)))
+           (pend (fx+ (fx+ p1 54) kbits))
+           (o (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec b9 0 512) 4096) 0 8 2 t 512 4096 8388608)))
+      (and (fx= (fxand (i32-vec-ref o 34) 1073741824) 0)
+           (fx<= (i32-vec-ref o 34) 8388608)
+           (i32s-ok? o (32 0) (33 pend) (0 p11) (3 p11)
+                     (4 (if (fx= kind 0) p22 p11)) (7 (if (fx= kind 1) p11 p22)) (8 p11) (15 p11)))))
+
+  ;; Builds residual pixel list for a w x 3 predictor width sweep (row 0 = base, rows 1..2 = constant delta (1,2,3,0)).
+  (def- w4b-pred-pxs ((w i64) (i i64) (tot i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i tot) (reverse acc)
+      (let ((px (if (fx< i w)
+                  (wp/pack-argb 255 (fxand (fx+ 10 (fx* i 5)) 255) (fxand (fx+ 20 (fx* i 3)) 255) (fxand (fx+ 30 (fx* i 7)) 255))
+                  (wp/pack-argb 0 1 2 3))))
+        (w4b-pred-pxs w (fx+ i 1) tot (cons px acc)))))
+
+  ;; Verifies predictor width w (1..17) for mode m (1=L 2x-unrolled, 2=T 2x-unrolled) on row 1 across all x in 0..w-1.
+  (def- check-w4b-pred-row1 ((im img/Image) (w i64) (x i64) (m i64)) -> bool
+    (if (fx>= x w) t
+      (let* ((r0 (img/image-sample-at im x 0 0)) (g0 (img/image-sample-at im x 0 1)) (b0 (img/image-sample-at im x 0 2))
+             (r-prev (if (fx= x 0) r0 (img/image-sample-at im (fx- x 1) 1 0)))
+             (g-prev (if (fx= x 0) g0 (img/image-sample-at im (fx- x 1) 1 1)))
+             (b-prev (if (fx= x 0) b0 (img/image-sample-at im (fx- x 1) 1 2)))
+             (wr (fxand (fx+ (if (fx= m 1) r-prev r0) 1) 255))
+             (wg (fxand (fx+ (if (fx= m 1) g-prev g0) 2) 255))
+             (wb (fxand (fx+ (if (fx= m 1) b-prev b0) 3) 255)))
+        (and (samples-ok? (im x 1 0 wr) (im x 1 1 wg) (im x 1 2 wb))
+             (check-w4b-pred-row1 im w (fx+ x 1) m)))))
+
+  ;; Tests one width w (1..17) and mode m (1 or 2) through VP8L predictor transform decode.
+  (def- check-w4b-pred-one ((w i64) (m i64)) -> bool
+    (let* (;; Transform: has=1, kind=0 (predictor), size_bits=3 (32x32 tile -> 1x1 subimage)
+           (sub1 (vp8l-raw-subimage (put-bits (put-vp8l-hdr! 1024 w 3 1) 40 (fxor 1 (fxshl 3 3)) 6)
+                                    46 nil (list (argb32 255 0 m 0))))
+           (done (vp8l-raw-subimage (clone-u8 (car sub1) 1024) (fx+ (cdr sub1) 1) t (w4b-pred-pxs w 0 (fx* w 3) nil))))
+      (when-ok (im (webp/webp-lossless-decode (vp8l-wrap (car done) (cdr done))))
+        (check-w4b-pred-row1 im w 0 m))))
+
+  ;; Sweeps predictor widths 1..17 for both 2x-unrolled pred-m1! (mode 1) and pred-m2! (mode 2).
+  (def- check-w4b-pred-widths ((w i64)) -> bool
+    (if (fx> w 17) t
+      (and (check-w4b-pred-one w 1) (check-w4b-pred-one w 2) (check-w4b-pred-widths (fx+ w 1)))))
+
+  ;; Fills a 64x64 literal token stream with 4 distinct quadrant colors so Meta-Huffman streaming opens 4 clusters.
+  (def- fill-meta-quad-toks! ((ta !i32-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) ta
+      (let* ((q (fxor (if (fx>= (fxand i 63) 32) 1 0) (if (fx>= (fxshr i 6) 32) 2 0)))
+             (px (cond ((fx= q 0) (wp/pack-argb 127 10 20 30)) ((fx= q 1) (wp/pack-argb 127 200 40 50))
+                       ((fx= q 2) (wp/pack-argb 127 30 210 60)) (t (wp/pack-argb 127 40 50 220)))))
+        (fill-meta-quad-toks! (i32-vec-set ta i px) (fx+ i 1) n))))
+
+  ;; Finds k ARGB colors hashing to the same Fibonacci palette bucket b for collision budget regressions.
+  (def find-fib-colliding ((b i64) (x i64) (need i64) (acc (list i64))) -> (list i64)
+    (if (fx<= need 0) (reverse acc)
+      (let ((argb (fxor -16777216 x)))
+        (if (fx= (we/fib-hash-bucket argb) b)
+          (find-fib-colliding b (fx+ x 1) (fx- need 1) (cons argb acc))
+          (find-fib-colliding b (fx+ x 1) need acc)))))
+
+  ;; Converts packed ARGB word to little-endian RGBA u32 for u8-vec-set-u32.
+  (def argb->rgba-u32 ((argb i64)) -> i64
+    (rgb32 (fxand (fxshr argb 16) 255) (fxand (fxshr argb 8) 255) (fxand argb 255)))
+
+  ;; Fills an n-pixel RGBA8 image with 3 colliding palette colors (optional 254 unique tail colors to force Branch B abort).
+  (def- fill-collide-rgba! ((c0 i64) (c1 i64) (c2 i64) (abort? bool) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let ((px (cond ((fx= i 0) c0) ((fx= i 1) c1)
+                      ((or (not abort?) (fx< i (fx- n 254))) c2)
+                      (t (argb->rgba-u32 (fxor -16777216 (fx+ 1000000 (fx- i (fx- n 254)))))))))
+        (fill-collide-rgba! c0 c1 c2 abort? (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+  ;; Verifies consolidate-clusters! and meta-flush-tx! fail closed before work on tight budgets,
+  ;; sim-cc-loop! debits full match pixel span, and palette/Branch-B/pred-tiles fail closed before post-exhaustion allocs.
+  (def- check-w4b-budget-regressions () -> bool
+    (let* ((lut (weh/log2-mant-lut))
+           (ta (fill-meta-quad-toks! (i32-vec-make 4096 0) 0 4096))
+           (tb (i32-vec-make 4096 0))
+           ;; Tight budget 19380 leaves 500 after streaming -> consolidate-clusters! must fail closed (< 1344).
+           (mr-tight (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 19380))
+           ;; Budget 6081 exhausts inside meta-flush-tx! on band 0 tile 1 (rem1 = -1343); empty LUT traps any best-cluster! call.
+           (mr-flush (weh/build-meta-huff-opts "" ta tb 4096 64 64 0 5 1 6081))
+           (mr-full (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 10000000))
+           ;; 4096x1 flat image: budget 37000 passes preflight & LZ77, then exhausts during sim-cc-loop! match span!
+           (flat-lim (c/codec-limits 16384 16384 16777216 67108864 67108864 2048 524288))
+           (flat-im (mk-img 4096 1 (u8-vec-make 16384 77)))
+           ;; Colliding-palette 64x64 tight budgets exercising encode-palette, run-validated/Branch-B, and pred-tiles!.
+           (cols (apply vec (find-fib-colliding 0 1 3 nil)))
+           (c0 (argb->rgba-u32 (at cols 0))) (c1 (argb->rgba-u32 (at cols 1))) (c2 (argb->rgba-u32 (at cols 2)))
+           (im-pal3 (mk-img 64 64 (fill-collide-rgba! c0 c1 c2 nil 0 4096 (u8-vec-make 16384 0))))
+           (im-abort (mk-img 64 64 (fill-collide-rgba! c0 c1 c2 t 0 4096 (u8-vec-make 16384 0)))))
+      (and (fx= (weh/metares-k mr-tight) -1) (fx<= (weh/metares-rem mr-tight) 0)
+           (fx= (weh/metares-k mr-flush) -1) (fx= (weh/metares-rem mr-flush) -1343)
+           (fx>= (weh/metares-k mr-full) 1) (fx< (weh/metares-rem mr-full) (fx- 10000000 18880))
+           (budget-err? (webp/webp-lossless-encode-with-opts flat-im (webp/webp-encode-opts 1 nil t 0 37000) flat-lim))
+           (budget-err? (webp/webp-lossless-encode-with-opts im-pal3 (webp/webp-encode-opts 2 t t 0 20480) flat-lim))
+           (budget-err? (webp/webp-lossless-encode-with-opts im-abort (webp/webp-encode-opts 1 t t 0 20480) flat-lim))
+           (budget-err? (webp/webp-lossless-encode-with-opts im-abort (webp/webp-encode-opts 3 nil t 0 77824) flat-lim)))))
+
+  ;; Fills an n-pixel RGBA8 photo-like image: gradient plus LCG noise and repeated blocks (predictor, LZ77, color cache).
+  (def fill-photo-rgba! ((i i64) (w i64) (n i64) (s i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let* ((s1 (fxand (fx+ (fx* s 69069) 1) 4294967295))
+             (x (fxmod i w)) (y (fx/ i w)) (nz (fxand (fxshr s1 13) 7))
+             (blk (fx= (fxand (fxshr x 4) 3) (fxand (fxshr y 4) 3)))
+             (r (fxand (fx+ (fx* x 2) (if blk 0 nz)) 255))
+             (g (fxand (fx+ (fx* y 3) (if blk 0 (fxand nz 3))) 255))
+             (b (fxand (fx+ x y) 255)))
+        (fill-photo-rgba! (fx+ i 1) w n s1 (u8-vec-set-u32 out (fxshl i 2) (rgb32 r g b))))))
+
+  ;; Runs one encode that must fail closed with the work-budget error (allocation probes for tests/run_pkg_test.aln).
+  (def alloc-case ((im img/Image) (preset i64) (pal bool) (mw i64)) -> str
+    (match (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts preset pal t 0 mw)
+                                                (c/codec-limits 16384 16384 16777216 67108864 67108864 2048 524288))
+      ((res/Err e) (if (equal e "webp: encode work budget exceeded") "WEBP_ALLOC_CASE_OK" e))
+      ((res/Ok _) "WEBP_ALLOC_CASE_UNEXPECTED_OK")))
+
+  ;; 512x512 colliding-palette image, optionally with the 254-color unique tail that aborts the palette scan.
+  (def collide-512 ((abort? bool)) -> img/Image
+    (let ((cols (apply vec (find-fib-colliding 0 1 3 nil))))
+      (mk-img 512 512 (fill-collide-rgba! (argb->rgba-u32 (at cols 0)) (argb->rgba-u32 (at cols 1))
+                                          (argb->rgba-u32 (at cols 2)) abort? 0 262144 (u8-vec-make 1048576 0)))))
+
+  ;; 256x256 photo-like image.
+  (def photo-256 () -> img/Image
+    (mk-img 256 256 (fill-photo-rgba! 0 256 65536 99 (u8-vec-make 262144 0))))
+
+  ;; Appends k copies of chunk s to affine !strbuf sb (tail-recursive).
+  (def- rep-chunk! ((sb !strbuf) (s str) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (rep-chunk! (strbuf-push-str! sb s) s (fx- k 1))))
+
+  ;; Builds a 64-item batch: one truncated VP8L followed by 63 references to a 2,048-frame WebP animation.
+  (def seq1-batch () -> (vec str)
+    (let* ((bad (cat "RIFF" (hex "12000000") "WEBPVP8L" (hex "050000002f0000000000")))
+           (anmf (cat "ANMF" (hex "1800000000000000000000000000000000000000") "VP8L" (hex "00000000")))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-new 66000)
+                                           (cat "RIFF" (hex "24000100")
+                                                "WEBPVP8X" (hex "0a00000002000000000000000000")
+                                                "ANIM" (hex "06000000000000000000"))))
+           (anim (strbuf-to-str (rep-chunk! sb anmf 2048)))
+           (v (vec-make 64 anim)))
+      (vec-set v 0 bad)))
+
+  ;; Checks that single-thread batch decode returns the exact error on input 0 without parsing later headers.
+  (def seq1-err-ok? ((xs (vec str)) (th i64)) -> bool
+    (match (wa/webp-decode-batch-par xs th)
+      ((res/Err e) (equal e "webp: truncated transform list"))
+      ((res/Ok _) nil)))
+
+  ;; Fills 143x1 opaque grayscale row (0..126 then 16 copies of 126) for tight max-out-bytes match-tail check.
+  (def- fill-tight-cap-143! ((i i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx>= i 143) buf
+      (let ((v (if (fx< i 127) i 126)))
+        (fill-tight-cap-143! (fx+ i 1) (u8-vec-set-u32 buf (fxshl i 2) (rgb32 v v v))))))
+
+  ;; Verifies constant-alpha VP8L match tail succeeds at exact tight max-out-bytes=169 (payload 138 B, RIFF 158 B).
+  (def- check-vp8l-tight-match-cap () -> bool
+    (let ((im (mk-img 143 1 (fill-tight-cap-143! 0 (u8-vec-make (fx* 143 4) 0)))))
+      (when-ok (s (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 0 nil t 169 0) (c/codec-default-limits)))
+        (and (fx<= (len s) 169) (img/image-equal? im (ok (webp/webp-lossless-decode s)))))))
+
+  ;; Fills a 16-color palette-eligible RGBA buffer of n pixels for O(1)-stack pal-scan! verification.
+  (def- fill-pal-big! ((i i64) (n i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx>= i n) buf
+      (let ((v (fxand (fx* (fxand i 15) 17) 255)))
+        (fill-pal-big! (fx+ i 1) n (u8-vec-set-u32 buf (fxshl i 2) (rgb32 v (fxand (fx+ v 31) 255) (fxand (fx+ v 67) 255)))))))
+
+  ;; Fills a high-entropy varying-alpha RGBA buffer of n pixels for O(1)-stack emit-tok-s1 verification.
+  (def- fill-alpha-big! ((i i64) (n i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx>= i n) buf
+      (let* ((x (fxand (fx+ (fx* i 1103515245) 12345) 2147483647))
+             (px (rgba32 (fxand (fxshr x 16) 255) (fxand (fxshr x 8) 255) (fxand x 255) (fxand (fxshr x 20) 255))))
+        (fill-alpha-big! (fx+ i 1) n (u8-vec-set-u32 buf (fxshl i 2) px)))))
+
+  ;; Verifies large palette-eligible & varying-alpha VP8L preset-0 round-trips stay O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def- check-vp8l-large-stack-safe () -> bool
+    (let* ((lim (c/codec-default-limits)) (w 193) (h 113) (n (fx* w h))
+           (im-pal (mk-img w h (fill-pal-big! 0 n (u8-vec-make (fxshl n 2) 0))))
+           (im-alp (mk-img w h (fill-alpha-big! 0 n (u8-vec-make (fxshl n 2) 0))))
+           (rt? (lambda ((im img/Image) (pal bool)) -> bool
+                  (when-ok (s (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 0 pal t 16777216 100000000) lim))
+                    (img/image-equal? im (ok (webp/webp-lossless-decode s)))))))
+      (and (funcall rt? im-pal t) (funcall rt? im-alp nil))))
+
+  ;; Runs all W4B-D targeted regressions: 4x match copy (dist 1..5 x len 1..17 x cache), cache-hit 2-token tile boundary
+  ;; (kind 0/1/2) + bit-30 tag clearing, predictor width sweep 1..17, and consolidation/sim-cc budget regressions.
+  (def vp8l-w4b-d-regressions () -> str
+    (first-fail "OK"
+      ("match-all" (check-w4b-match-all 1))
+      ("cache-tile-0" (check-w4b-cache-tile-tag 0))
+      ("cache-tile-1" (check-w4b-cache-tile-tag 1))
+      ("cache-tile-2" (check-w4b-cache-tile-tag 2))
+      ("pred-widths" (check-w4b-pred-widths 1))
+      ("budget-regressions" (check-w4b-budget-regressions))
+      ("tight-match-cap" (check-vp8l-tight-match-cap))
+      ("large-stack-safe" (check-vp8l-large-stack-safe)))))

@@ -1,0 +1,357 @@
+;;; Reference unfilter, encoder filter oracle, wide-row filters, and the Wave 9A filter matrix.
+
+(module png.filters
+  (export check-unfilt-all mk-pat-u8 test-enc-filter-oracle test-wide-enc-filter-oracle test-w9a-filter-matrix)
+  (import result :as res)
+  (import deflate :as z)
+  (import png_geom :as pg)
+  (import png_unfilter :as pu)
+  (import png_enc :as penc)
+  (import image :as img)
+  (import png :as png)
+
+  ;; Reference scalar unfilter for differential checks across widths 1..17, bpp 1..8, filters 0..4.
+  (def- ref-unfilt-row ((raw str) (prev str) (hp bool) (rb i64) (bpp i64) (ft i64) (i i64) (out !u8-vec)) -> str
+    (if (fx>= i rb)
+      (bytes-from-tvec out 0 rb)
+      (let* ((a (if (fx>= i bpp) (u8-vec-ref out (fx- i bpp)) 0))
+             (b (if hp (byte prev i) 0))
+             (c (if (and hp (fx>= i bpp)) (byte prev (fx- i bpp)) 0))
+             (pred (cond ((fx= ft 0) 0) ((fx= ft 1) a) ((fx= ft 2) b) ((fx= ft 3) (fxshr (fx+ a b) 1)) (t (pg/paeth a b c))))
+             (v (fxand (fx+ (byte raw (fx+ i 1)) pred) 255)))
+        (ref-unfilt-row raw prev hp rb bpp ft (fx+ i 1) (u8-vec-set out i v)))))
+
+  ;; Deterministic byte string of length n seeded by seed.
+  (def- det-bytes ((n i64) (seed i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (det-bytes n seed (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* (fx+ i seed) 73) 19) 255)))))
+
+  ;; Verifies pu/unfilter-str-row matches scalar reference for width w, bpp, filter ft, and row0/row1.
+  (def- check-unfilt-case ((w i64) (bpp i64) (ft i64)) -> bool
+    (let* ((rb (fx* w bpp))
+           (raw (cat (bytes-byte ft) (det-bytes rb (fx+ (fx* w 31) (fx+ (fx* bpp 17) ft)) 0 (strbuf-new rb))))
+           (prev (det-bytes rb (fx+ (fx* w 53) (fx+ (fx* bpp 11) ft)) 0 (strbuf-new rb)))
+           (e0 (ref-unfilt-row raw prev nil rb bpp ft 0 (u8-vec-make rb 0)))
+           (e1 (ref-unfilt-row raw prev t rb bpp ft 0 (u8-vec-make rb 0)))
+           (ok0 (match (pu/unfilter-str-row raw 0 prev nil rb bpp) ((res/Ok g) (equal g e0)) ((res/Err _) nil)))
+           (ok1 (match (pu/unfilter-str-row raw 0 prev t rb bpp) ((res/Ok g) (equal g e1)) ((res/Err _) nil))))
+      (and ok0 ok1)))
+
+  ;; Loops filters 0..4 for a given (w, bpp).
+  (def- check-unfilt-fts ((w i64) (bpp i64) (ft i64)) -> bool
+    (cond ((fx> ft 4) t) ((not (check-unfilt-case w bpp ft)) nil) (t (check-unfilt-fts w bpp (fx+ ft 1)))))
+
+  ;; Loops widths 1..17 for a given bpp.
+  (def- check-unfilt-widths ((w i64) (bpp i64)) -> bool
+    (cond ((fx> w 17) t) ((not (check-unfilt-fts w bpp 0)) nil) (t (check-unfilt-widths (fx+ w 1) bpp))))
+
+  ;; Checks all bpp in (1, 2, 3, 4, 6, 8) across widths 1..17 and filters 0..4 (row 0 and row > 0).
+  (def check-unfilt-all ((bpps (list i64))) -> bool
+    (cond ((null bpps) t) ((not (check-unfilt-widths 1 (car bpps))) nil) (t (check-unfilt-all (cdr bpps)))))
+
+  ;; Independent scalar PNG encoder filter predictor for bit-exact residual oracle.
+  (def- ref-enc-byte ((ft i64) (buf u8-vec) (rb i64) (y i64) (i i64) (bpp i64)) -> i64
+    (let* ((x (u8-vec-ref buf (fx+ (fx* y rb) i)))
+           (a (if (fx>= i bpp) (u8-vec-ref buf (fx+ (fx* y rb) (fx- i bpp))) 0))
+           (b (if (fx> y 0) (u8-vec-ref buf (fx+ (fx* (fx- y 1) rb) i)) 0))
+           (c (if (and (fx> y 0) (fx>= i bpp)) (u8-vec-ref buf (fx+ (fx* (fx- y 1) rb) (fx- i bpp))) 0))
+           (pred (cond ((fx= ft 0) 0) ((fx= ft 1) a) ((fx= ft 2) b) ((fx= ft 3) (fxshr (fx+ a b) 1)) (t (pg/paeth a b c)))))
+      (fxand (fx- x pred) 255)))
+
+  ;; Independent scalar sum-of-abs score for filter ft on row y.
+  (def- ref-enc-score ((ft i64) (buf u8-vec) (rb i64) (y i64) (i i64) (bpp i64) (acc i64)) -> i64
+    (if (fx>= i rb)
+      acc
+      (let ((d (ref-enc-byte ft buf rb y i bpp)))
+        (ref-enc-score ft buf rb y (fx+ i 1) bpp (fx+ acc (if (fx< d 128) d (fx- 256 d)))))))
+
+  ;; Picks adaptive filter type via independent scalar oracle (strict < preserves tie-break order 0..4).
+  (def- ref-enc-pick ((buf u8-vec) (rb i64) (y i64) (bpp i64) (ft i64) (best-ft i64) (best-c i64)) -> i64
+    (if (fx>= ft 5)
+      best-ft
+      (let ((c (ref-enc-score ft buf rb y 0 bpp 0)))
+        (if (fx< c best-c)
+          (ref-enc-pick buf rb y bpp (fx+ ft 1) ft c)
+          (ref-enc-pick buf rb y bpp (fx+ ft 1) best-ft best-c)))))
+
+  ;; Emits reference filtered row bytes (tag + rb residuals) into affine strbuf.
+  (def- ref-enc-row ((sb !strbuf) (ft i64) (buf u8-vec) (rb i64) (y i64) (i i64) (bpp i64)) -> !strbuf
+    (if (fx>= i rb)
+      sb
+      (ref-enc-row (strbuf-push-byte! sb (ref-enc-byte ft buf rb y i bpp)) ft buf rb y (fx+ i 1) bpp)))
+
+  ;; Builds complete reference filtered scanlines for all h rows.
+  (def- ref-enc-all ((sb !strbuf) (buf u8-vec) (rb i64) (h i64) (bpp i64) (fmode i64) (y i64)) -> str
+    (if (fx>= y h)
+      (strbuf-to-str sb)
+      (let* ((ft (if (fx< fmode 0) (ref-enc-pick buf rb y bpp 0 0 922337203685477580) fmode))
+             ((s1 !strbuf) (strbuf-push-byte! sb ft))
+             ((s2 !strbuf) (ref-enc-row s1 ft buf rb y 0 bpp)))
+        (ref-enc-all s2 buf rb h bpp fmode (fx+ y 1)))))
+
+  ;; Extracts the IDAT payload from a single-IDAT encoded PNG (offset 8 + 25 IHDR = 33).
+  (def- extract-idat-zlib ((raw str)) -> str
+    (let* ((clen (fxor (fxor (fxshl (byte raw 33) 24) (fxshl (byte raw 34) 16))
+                       (fxor (fxshl (byte raw 35) 8) (byte raw 36)))))
+      (sub raw 41 (fx+ 41 clen))))
+
+  ;; Checks that png-encode-opts emits bit-exact filter tags and residuals vs scalar oracle for one image + mode.
+  (def- check-enc-oracle-one ((w i64) (h i64) (ch i64) (cs sym) (buf u8-vec) (fm sym) (fmode i64)) -> bool
+    (match (img/image-make-cs w h ch 8 cs buf)
+      ((res/Err _) nil)
+      ((res/Ok im)
+       (match (png/png-encode-opts im 1 fm)
+         ((res/Err _) nil)
+         ((res/Ok raw)
+          (match (z/zlib-decompress (extract-idat-zlib raw))
+            ((res/Err _) nil)
+            ((res/Ok got)
+             (equal got (ref-enc-all (strbuf-new (fx* h (fx+ 1 (fx* w ch)))) buf (fx* w ch) h ch fmode 0)))))))))
+
+  ;; Fills n bytes with deterministic pattern seed + i * step mod 256.
+  (def mk-pat-u8 ((v !u8-vec) (i i64) (n i64) (seed i64) (step i64)) -> u8-vec
+    (if (fx>= i n) v (mk-pat-u8 (u8-vec-set v i (fxand (fx+ seed (fx* i step)) 255)) (fx+ i 1) n seed step)))
+
+  ;; Verifies bit-exact PNG encoder filter tags & residuals across all 6 modes, rb < 4, rb % 4 != 0, ties, and batch-mid threshold crossings.
+  (def test-enc-filter-oracle () -> bool
+    (let* (;; Row lengths < 4 (w=1,3 gray), not % 4 (w=5,7 gray; w=3 rgb), >= 8 (w=9 gray), plus ties & batch-mid threshold crossing
+           (b1 (mk-pat-u8 (u8-vec-make 3 0) 0 3 17 53))
+           (b3 (mk-pat-u8 (u8-vec-make 9 0) 0 9 7 41))
+           (b5 (mk-pat-u8 (u8-vec-make 15 0) 0 15 11 37))
+           (b7 (mk-pat-u8 (u8-vec-make 21 0) 0 21 29 67))
+           ;; Tie + mid-batch threshold crossing: row 0 = [5,5,5,5,5,5,5,5,5], row 1 = [5,6,7,200,5,5,5,5,5] (Up beats None at byte 0..2, crosses at byte 3 inside batch)
+           (bt0 (u8-vec-make 18 5))
+           (bt1 (u8-vec-set (u8-vec-set (u8-vec-set bt0 10 6) 11 7) 12 200))
+           (brgb (mk-pat-u8 (u8-vec-make 27 0) 0 27 19 83)))
+      (and (check-enc-oracle-one 1 3 1 'gray b1 'adaptive -1)
+           (check-enc-oracle-one 1 3 1 'gray b1 'up 2)
+           (check-enc-oracle-one 3 3 1 'gray b3 'adaptive -1)
+           (check-enc-oracle-one 3 3 1 'gray b3 'none 0)
+           (check-enc-oracle-one 3 3 1 'gray b3 'sub 1)
+           (check-enc-oracle-one 3 3 1 'gray b3 'up 2)
+           (check-enc-oracle-one 3 3 1 'gray b3 'avg 3)
+           (check-enc-oracle-one 3 3 1 'gray b3 'paeth 4)
+           (check-enc-oracle-one 5 3 1 'gray b5 'adaptive -1)
+           (check-enc-oracle-one 5 3 1 'gray b5 'up 2)
+           (check-enc-oracle-one 7 3 1 'gray b7 'adaptive -1)
+           (check-enc-oracle-one 9 2 1 'gray bt1 'adaptive -1)
+           (check-enc-oracle-one 9 2 1 'gray bt1 'up 2)
+           (check-enc-oracle-one 3 3 3 'rgb brgb 'adaptive -1)
+           (check-enc-oracle-one 3 3 3 'rgb brgb 'up 2))))
+
+  ;; Splits flat pixel buffer buf into chunks of at most crows rows each for chunked-storage testing.
+  (def- split-chunks ((buf u8-vec) (rb i64) (h i64) (crows i64) (y i64) (ci i64) (out (vec u8-vec))) -> (vec u8-vec)
+    (if (fx>= y h)
+      out
+      (let* ((rem (fx- h y))
+             (rows (if (fx< rem crows) rem crows))
+             (nb (fx* rows rb))
+             (off (fx* y rb))
+             (filled (copy-u8-span buf off (u8-vec-make nb 0) 0 nb)))
+        (split-chunks buf rb h crows (fx+ y rows) (fx+ ci 1) (vec-set out ci filled)))))
+
+  ;; Copies nb bytes from src[soff..soff+nb) into affine dst[0..nb).
+  (def- copy-u8-span ((src u8-vec) (soff i64) (dst !u8-vec) (i i64) (nb i64)) -> u8-vec
+    (if (fx>= i nb) dst (copy-u8-span src soff (u8-vec-set dst i (u8-vec-ref src (fx+ soff i))) (fx+ i 1) nb)))
+
+  ;; Checks bit-exact filtered scanline equivalence vs scalar oracle for any (w, h, ch, depth, cs, crows, fm).
+  (def- check-enc-oracle-full ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (buf u8-vec)
+                               (crows i64) (fm sym) (fmode i64)) -> bool
+    (let* ((bpp (fx* ch (fxshr depth 3)))
+           (rb (fx* w bpp))
+           (empty (vec-make 0 buf))
+           (nch (if (fx> crows 0) (fx+ 1 (fx/ (fx- h 1) crows)) 0))
+           (chunks (if (fx> crows 0) (split-chunks buf rb h crows 0 0 (vec-make nch buf)) empty))
+           (raw-in (if (fx> crows 0) (u8-vec-make 0 0) buf)))
+      (match (penc/png-encode-raw w h ch depth cs raw-in chunks crows 0 fm)
+        ((res/Err _) nil)
+        ((res/Ok raw)
+         (match (z/zlib-decompress (extract-idat-zlib raw))
+           ((res/Err _) nil)
+           ((res/Ok got)
+            (equal got (ref-enc-all (strbuf-new (fx* h (fx+ 1 rb))) buf rb h bpp fmode 0))))))))
+
+  ;; Checks all 6 filter modes for one geometry and storage layout.
+  (def- check-all-6-modes ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (buf u8-vec) (crows i64)) -> bool
+    (and (check-enc-oracle-full w h ch depth cs buf crows 'adaptive -1)
+         (check-enc-oracle-full w h ch depth cs buf crows 'none 0)
+         (check-enc-oracle-full w h ch depth cs buf crows 'sub 1)
+         (check-enc-oracle-full w h ch depth cs buf crows 'up 2)
+         (check-enc-oracle-full w h ch depth cs buf crows 'avg 3)
+         (check-enc-oracle-full w h ch depth cs buf crows 'paeth 4)))
+
+  ;; Checks adaptive + fixed filter oracle across a list of widths for one (h, ch, depth, cs, crows).
+  (def- check-widths ((ws (list i64)) (h i64) (ch i64) (depth i64) (cs sym) (crows i64)) -> bool
+    (if (null ws)
+      t
+      (let* ((w (car ws))
+             (nb (fx* h (fx* w (fx* ch (fxshr depth 3)))))
+             (buf (mk-pat-u8 (u8-vec-make nb 0) 0 nb (fx+ w 13) 73)))
+        (and (check-all-6-modes w h ch depth cs buf crows)
+             (check-widths (cdr ws) h ch depth cs crows)))))
+
+  ;; Exhaustive 256-value equivalence check for branchless byte-cost.
+  (def- check-byte-cost-256 ((b i64)) -> bool
+    (if (fx>= b 256)
+      t
+      (let* ((s (fx- (fxxor b 128) 128))
+             (m (fxshr s 60))
+             (fast (fx- (fxxor s m) m))
+             (ref (if (fx< b 128) b (fx- 256 b))))
+        (and (fx= fast ref) (check-byte-cost-256 (fx+ b 1))))))
+
+  ;; RFC 2083 reference Paeth predictor for tie-breaking equivalence verification.
+  (def- rfc-paeth ((a i64) (b i64) (c i64)) -> i64
+    (let* ((p (fx- (fx+ a b) c))
+           (pa (let ((d (fx- p a))) (if (fx< d 0) (fx- 0 d) d)))
+           (pb (let ((d (fx- p b))) (if (fx< d 0) (fx- 0 d) d)))
+           (pc (let ((d (fx- p c))) (if (fx< d 0) (fx- 0 d) d))))
+      (cond ((and (fx<= pa pb) (fx<= pa pc)) a)
+            ((fx<= pb pc) b)
+            (t c))))
+
+  ;; Fast t3 Paeth formula matching lib/image_mods/png_enc.aln.
+  (def- fast-paeth ((a i64) (b i64) (c i64)) -> i64
+    (let* ((a-lo (fx<= a b)) (lo (if a-lo a b)) (hi (if a-lo b a))
+           (t3 (fx- (fx* c 3) (fx+ a b))))
+      (cond ((fx<= t3 lo) hi) ((fx>= t3 hi) lo) (t c))))
+
+  ;; Checks fast-paeth == rfc-paeth over a 17-point grid covering boundaries and all tie surfaces.
+  (def- check-paeth-grid ((ai i64) (bi i64) (ci i64)) -> bool
+    (let ((vals #(0 1 2 15 16 63 64 127 128 129 191 192 240 252 253 254 255)))
+      (cond
+        ((fx>= ai 17) t)
+        ((fx>= bi 17) (check-paeth-grid (fx+ ai 1) 0 0))
+        ((fx>= ci 17) (check-paeth-grid ai (fx+ bi 1) 0))
+        (t (let ((a (vec-ref vals ai)) (b (vec-ref vals bi)) (c (vec-ref vals ci)))
+             (and (fx= (fast-paeth a b c) (rfc-paeth a b c))
+                  (check-paeth-grid ai bi (fx+ ci 1))))))))
+
+  ;; Fills v[i..n) with constant byte val.
+  (def- mk-const-u8 ((v !u8-vec) (i i64) (n i64) (val i64)) -> u8-vec
+    (if (fx>= i n) v (mk-const-u8 (u8-vec-set v i val) (fx+ i 1) n val)))
+
+  ;; Fills v[i..n) with alternating 0 and 255 bytes.
+  (def- mk-alt-u8 ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n) v (mk-alt-u8 (u8-vec-set v i (if (fx= (fxand i 1) 0) 0 255)) (fx+ i 1) n)))
+
+  ;; Fills v[i..n) with deterministic LCG pseudorandom bytes (independent consecutive rows).
+  (def- mk-lcg-u8 ((v !u8-vec) (i i64) (n i64) (st i64)) -> u8-vec
+    (if (fx>= i n)
+      v
+      (let ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+        (mk-lcg-u8 (u8-vec-set v i (fxand (fxshr ns 16) 255)) (fx+ i 1) n ns))))
+
+  ;; Fills wide rows with a random first row and low-cost, nonzero Paeth residuals thereafter.
+  (def- mk-wide-paeth-u8 ((v !u8-vec) (rb i64) (bpp i64) (i i64) (n i64) (st i64)) -> u8-vec
+    (if (fx>= i n)
+      v
+      (let* ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+             (x (if (fx< i rb)
+                  (fxand (fxshr ns 16) 255)
+                  (let* ((left? (fx>= (fxmod i rb) bpp))
+                         (up (fx- i rb))
+                         (a (if left? (u8-vec-ref v (fx- i bpp)) 0))
+                         (b (u8-vec-ref v up))
+                         (c (if left? (u8-vec-ref v (fx- up bpp)) 0)))
+                    (fxand (fx+ (rfc-paeth a b c) (fx+ 1 (fxand (fxshr ns 16) 3))) 255)))))
+        (mk-wide-paeth-u8 (u8-vec-set v i x) rb bpp (fx+ i 1) n ns))))
+
+  ;; Checks the adaptive winner and both encoders against the scalar oracle on three wide scanlines.
+  (def- check-wide-enc-oracle ((w i64) (bpp i64) (cs sym)) -> bool
+    (let* ((rb (fx* w bpp))
+           (n (fx* rb 3))
+           (buf (mk-wide-paeth-u8 (u8-vec-make n 0) rb bpp 0 n 7243)))
+      (and (fx= (ref-enc-pick buf rb 1 bpp 0 0 922337203685477580) 4)
+           (check-enc-oracle-one w 3 bpp cs buf 'adaptive -1)
+           (check-enc-oracle-one w 3 bpp cs buf 'paeth 4))))
+
+  ;; Fills h rows of rb bytes where each row copies row 0 with tiny noise so Up beats Paeth on wide rows.
+  (def- mk-wide-up-u8 ((v !u8-vec) (rb i64) (i i64) (n i64) (st i64)) -> u8-vec
+    (if (fx>= i n)
+      v
+      (let* ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+             (x (if (fx< i rb)
+                  (fxand (fxshr ns 16) 255)
+                  (fxand (fx+ (u8-vec-ref v (fx- i rb)) (fxand (fxshr ns 20) 1)) 255))))
+        (mk-wide-up-u8 (u8-vec-set v i x) rb (fx+ i 1) n ns))))
+
+  ;; Checks a multi-chunk wide image where Up beats Paeth so later predictors cannot overwrite the saved best row.
+  (def- check-wide-up-oracle ((w i64) (bpp i64) (cs sym)) -> bool
+    (let* ((rb (fx* w bpp))
+           (n (fx* rb 3))
+           (buf (mk-wide-up-u8 (u8-vec-make n 0) rb 0 n 9187)))
+      (and (fx= (ref-enc-pick buf rb 1 bpp 0 0 922337203685477580) 2)
+           (check-enc-oracle-one w 3 bpp cs buf 'adaptive -1)
+           (check-enc-oracle-one w 3 bpp cs buf 'paeth 4))))
+
+  ;; Covers a single chunk, a SIMD chunk plus scalar tails, two full chunks, and an Up-winning wide image.
+  (def test-wide-enc-filter-oracle () -> bool
+    (and (check-wide-enc-oracle 65537 1 'gray)
+         (check-wide-enc-oracle 65560 1 'gray)
+         (check-wide-enc-oracle 65563 1 'gray)
+         (check-wide-enc-oracle 16389 4 'rgba)
+         (check-wide-enc-oracle 32769 4 'rgba)
+         (check-wide-up-oracle 65560 1 'gray)))
+
+  ;; Fills h rows of rb bytes with targeted tie-breaking and early-abandon filter patterns.
+  (def- mk-tie-abandon-u8 ((v !u8-vec) (y i64) (h i64) (x i64) (rb i64)) -> u8-vec
+    (cond
+      ((fx>= y h) v)
+      ((fx>= x rb) (mk-tie-abandon-u8 v (fx+ y 1) h 0 rb))
+      (t (let* ((m (fxand y 3))
+                (b (cond
+                     ((fx= m 0) 0)
+                     ((fx= m 1) (fxand x 7))
+                     ((fx= m 2) (fxand x 7))
+                     (t (if (fx= (fxand x 1) 0) 128 0)))))
+           (mk-tie-abandon-u8 (u8-vec-set v (fx+ (fx* y rb) x) b) y h (fx+ x 1) rb)))))
+
+  ;; Checks all 5 byte patterns (zero, const, alt 0/255, LCG, tie+early-abandon) across all 6 filter modes.
+  (def- check-patterns-6 ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (crows i64) (seed i64)) -> bool
+    (let* ((rb (fx* w (fx* ch (fxshr depth 3))))
+           (nb (fx* h rb)))
+      (and (check-all-6-modes w h ch depth cs (u8-vec-make nb 0) crows)
+           (check-all-6-modes w h ch depth cs (mk-const-u8 (u8-vec-make nb 0) 0 nb 137) crows)
+           (check-all-6-modes w h ch depth cs (mk-alt-u8 (u8-vec-make nb 0) 0 nb) crows)
+           (check-all-6-modes w h ch depth cs (mk-lcg-u8 (u8-vec-make nb 0) 0 nb seed) crows)
+           (check-all-6-modes w h ch depth cs (mk-tie-abandon-u8 (u8-vec-make nb 0) 0 h 0 rb) crows))))
+
+  ;; Parameterized W9-A matrix check for one (ch, depth, cs) across widths, heights 1/2/16, flat/chunked, and patterns.
+  (def- check-format-matrix ((ws (list i64)) (ch i64) (depth i64) (cs sym) (seed i64)) -> bool
+    (let* ((rb16 (fx* 7 (fx* ch (fxshr depth 3))))
+           (b16 (mk-lcg-u8 (u8-vec-make (fx* 16 rb16) 0) 0 (fx* 16 rb16) seed)))
+      (and (check-widths ws 1 ch depth cs 0)
+           (check-widths ws 2 ch depth cs 0)
+           (check-all-6-modes 7 16 ch depth cs b16 0)
+           (check-all-6-modes 7 16 ch depth cs b16 1)
+           (check-all-6-modes 7 16 ch depth cs b16 3)
+           (check-patterns-6 17 4 ch depth cs 0 (fx+ seed 17))
+           (check-patterns-6 17 4 ch depth cs 3 (fx+ seed 31)))))
+
+  ;; Verifies W9-A exhaustive filter equivalence across all 8 color/depth formats, widths 1..1920, heights 1/2/16,
+  ;; contiguous & chunked (crows=1,3) layouts, and diverse byte patterns (zero, const, alt, LCG, tie/early-abandon).
+  (def test-w9a-filter-matrix () -> bool
+    (let* ((ws (list 1 2 3 4 5 6 7 15 16 17 63 64))
+           (b1920-g (mk-lcg-u8 (u8-vec-make 3840 0) 0 3840 1901))
+           (b1920-rgb (mk-lcg-u8 (u8-vec-make 11520 0) 0 11520 2303))
+           (b1920-rgba (mk-lcg-u8 (u8-vec-make 15360 0) 0 15360 3107)))
+      (and (check-byte-cost-256 0)
+           (check-paeth-grid 0 0 0)
+           ;; All 8 color/depth combinations (bpp in {1, 2, 3, 4, 6, 8})
+           (check-format-matrix ws 1 8 'gray 101)
+           (check-format-matrix ws 2 8 'gray-alpha 202)
+           (check-format-matrix ws 1 16 'gray 303)
+           (check-format-matrix ws 3 8 'rgb 404)
+           (check-format-matrix ws 4 8 'rgba 505)
+           (check-format-matrix ws 2 16 'gray-alpha 606)
+           (check-format-matrix ws 3 16 'rgb 707)
+           (check-format-matrix ws 4 16 'rgba 808)
+           ;; Explicit targeted chunked geometries: 1x16 16-bit RGBA (crows=1) & 6x16 8-bit RGBA (crows=3)
+           (check-patterns-6 1 16 4 16 'rgba 1 909)
+           (check-patterns-6 6 16 4 8 'rgba 3 1011)
+           ;; Width 1920 on 8-bit gray, RGB, RGBA
+           (check-all-6-modes 1920 2 1 8 'gray b1920-g 0)
+           (check-all-6-modes 1920 2 3 8 'rgb b1920-rgb 0)
+           (check-all-6-modes 1920 2 4 8 'rgba b1920-rgba 0)))))
