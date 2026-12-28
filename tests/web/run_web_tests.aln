@@ -67,7 +67,7 @@
   (list "server/w8_compress_acr_test.aln" "server/w8_compress_acr_test.aln -O1"))
 
 ;; Number of suites of each mode. Change it together with the lists below: a suite that disappears by mistake stops the run.
-(def- suite-count ((full bool)) -> i64 (if full 115 107))
+(def- suite-count ((full bool)) -> i64 (if full 116 108))
 
 ;; Files that run in more than one variant: what a variant adds to the name of its suite, and the files that have it. The
 ;; number of suites stays the same when one variant takes the place of another, so the variants are listed here by name.
@@ -202,10 +202,15 @@
         ;; --ct-check of the shipped forms and their planted-leak controls on x86-64 and AArch64. The test alone
         ;; decides whether build/alien-ir-verify is usable (sh/safe-exe-p), so this runner can't disagree with it
         ;; through a weaker probe; an unusable verifier makes the test declare a whole-suite skip, which
-        ;; report-result counts under skipped suites rather than as a pass. This is the one job in the runner whose
-        ;; case names a skip allowance, and that allowance covers only its own exact suite name.
+        ;; report-result counts under skipped suites rather than as a pass. Only this job and the next one name a skip
+        ;; allowance, and each allowance covers only its own exact suite name.
         (make-Suite "gates/web_oidc_token_ct_test.aln" "PASS web_oidc_token_ct_test" "web_oidc_token_ct_test" 'pool nil
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/gates/web_oidc_token_ct_test.aln")
+             nil 600)
+        ;; Secret comparisons of web.auth and web.oidc: --ct-check, results and callers on x86-64 and AArch64; prints
+        ;; [SKIP] for the runs on AArch64 without qemu-aarch64.
+        (make-Suite "gates/web_auth_ct_eq_test.aln" "PASS web_auth_ct_eq_test" "web_auth_ct_eq_test" 'pool nil
+             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/gates/web_auth_ct_eq_test.aln")
              nil 600)
         (aln-job root "gates/w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 600)
         (aln-job-opt root "gates/w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 300)
@@ -341,7 +346,7 @@
   (list (vec "module_copy_test.aln" 240 0) (vec "gates/w7_static_gates_test.aln" 160 0)
         (vec "gates/w7_static_gates_test.aln -O1" 53 0) (vec "bench_w7_wasm_test.aln" 107 0)
         (vec "profile_web_test.aln" 81 0) (vec "bench_playground_runner_test.aln" 50 0)
-        (vec "gates/web_oidc_token_ct_test.aln" 52 0) (vec "gates/deploy_oss_playground_test.aln" 13 0)
+        (vec "gates/web_oidc_token_ct_test.aln" 52 0) (vec "gates/web_auth_ct_eq_test.aln" 48 0) (vec "gates/deploy_oss_playground_test.aln" 13 0)
         (vec "run_web_bench_runners_test.aln" 9 0) (vec "slice_w_host_test.aln" 12 0) (vec "browser_e2e_test.aln" 11 0)
         (vec "fuzz/fuzz_w8_hostile_test.aln" 16 0) (vec "fuzz/fuzz_w8_hostile_test.aln gc64k" 16 0)
         (vec "fuzz/fuzz_w8_hostile_test.aln -O1" 10 0) (vec "fuzz/fuzz_w7_hostile_test.aln" 8 0)
