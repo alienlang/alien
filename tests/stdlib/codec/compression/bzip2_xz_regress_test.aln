@@ -912,9 +912,70 @@
          (equal (bwt/inverse (bwt/bwt-data a) (bwt/bwt-orig a)) full)
          (equal (bwt/inverse (bwt/bwt-data b) (bwt/bwt-orig b)) over))))
 
+;; Writes 12 bytes of x or y picked by the bits of v, with eight distinct bytes after them so the word loop sees every one.
+(def- rle1-word ((v i64) (x i64) (y i64) (i i64) (sb !strbuf)) -> str
+  (if (fx= i 12) (strbuf-to-str (strbuf-push-str! sb "qrstuvwx"))
+    (rle1-word v x y (fx+ i 1) (strbuf-push-byte! sb (if (fx= (fxand (fxshr v i) 1) 0) x y)))))
+
+;; Expands raw at offset off of a dirty buffer into dst at base under cap, as the paged decoder does.
+(def- rle1-wide ((raw str) (off i64) (base i64) (cap i64)) -> (res/Result str str)
+  (let* ((n (len raw)) (u (u8-vec-copy-str (u8-vec-make (fx+ (fx+ n off) 8) 120) off raw))
+         ((d !u8-vec) (bwt/rle1-expand-at0 u off (fx+ off n) base (fx+ base cap) 8192 (u8-vec-make 0 0)))
+         (hdr (u8-vec-u56-at d (fx- (u8-vec-len d) 48))))
+    (cond ((fx= hdr 0) (res/Err "bzip2: output exceeds limit"))
+          ((fx= hdr 1) (res/Err "bzip2: truncated RLE count"))
+          (t (res/Ok (bytes-from-tvec d base (fx- (fx- hdr 2) base)))))))
+
+;; Every 12-byte word over x and y must expand like the byte-at-a-time decoder, whole and cut inside its last run.
+(def- rle1-words-ok? ((v i64) (x i64) (y i64)) -> bool
+  (if (fx= v 4096) t
+    (let* ((raw (rle1-word v x y 0 (strbuf-new 20))) (cut (sub raw 0 (fx+ 4 (fxand v 7)))))
+      (and (equal (rle1-wide raw (fxand v 7) (fxand v 3) 4096) (bzr/decode raw nil 4096))
+           (equal (rle1-wide cut 1 0 4096) (bzr/decode cut nil 4096))
+           (rle1-words-ok? (fx+ v 1) x y)))))
+
+;; A run of n bytes after lead literals expands under its exact cap and is refused one byte below it.
+(def- rle1-runs-ok? ((n i64) (lead i64)) -> bool
+  (if (fx> n 524) t
+    (let* ((plain (cat (sub "abcdefgh" 0 lead) (b/repeat-byte 65 n) "tail-bytes")) (raw (bzr/encode plain 0 (len plain))))
+      (and (equal (rle1-wide raw 0 0 (len plain)) (res/Ok plain))
+           (equal (rle1-wide raw 0 0 (fx- (len plain) 1)) (res/Err "bzip2: output exceeds limit"))
+           (rle1-runs-ok? (fx+ n 1) (fxand (fx+ lead 1) 7))))))
+
+;; Count bytes 0/1, 8/9, 16/17 and 4/255 sit on both sides of every width the word loop treats differently.
+(def- check-rle1-words () -> bool
+  (and (rle1-words-ok? 0 0 1) (rle1-words-ok? 0 8 9) (rle1-words-ok? 0 16 17) (rle1-words-ok? 0 4 255) (rle1-runs-ok? 0 0)))
+
+;; Every proper prefix of a stream, which includes each cut inside its Huffman tables, is refused.
+(def- prefixes-refused? ((w str) (n i64)) -> bool
+  (or (fx= n (len w)) (and (res/err-p (bz/bzip2-decode (sub w 0 n))) (prefixes-refused? w (fx+ n 1)))))
+
+;; Round-trips s at levels lv..9, where the parallel codec must agree with the sequential one.
+(def- levels-ok? ((s str) (lv i64)) -> bool
+  (if (fx> lv 9) t
+    (match (bz/bzip2-encode-opts s lv (lim/default-limits))
+      ((res/Err _) nil)
+      ((res/Ok w)
+       (and (fx= (byte w 3) (fx+ 48 lv)) (equal (bz/bzip2-decode w) (res/Ok s))
+            (equal (bz/bzip2-encode-opts-par s lv (lim/default-limits) 4) (res/Ok w))
+            (equal (bz/bzip2-decode-par w 4) (res/Ok s)) (levels-ok? s (fx+ lv 1)))))))
+
+;; Empty, one-byte, longest-run and multi-block streams at every level, then checksum and truncation damage.
+(def- check-bzip2-boundaries () -> bool
+  (let* ((mixed (cat (lcg-bytes 0 90000 97531 (strbuf-new 90000)) (b/repeat-byte 66 30000) (b/repeat-pattern "aaaab" 20000)))
+         (w (match (bz/bzip2-encode-opts mixed 1 (lim/default-limits)) ((res/Ok x) x) ((res/Err _) "")))
+         (small (match (bz/bzip2-encode "hello, block") ((res/Ok x) x) ((res/Err _) ""))))
+    (and (levels-ok? "" 1) (levels-ok? "x" 1) (levels-ok? (b/repeat-byte 0 259) 1) (levels-ok? (b/repeat-byte 255 260) 1)
+         (levels-ok? (b/repeat-byte 65 200000) 1) (levels-ok? mixed 1)
+         (fx> (len w) 14) (fx> (len small) 14) (prefixes-refused? small 0)
+         (equal (bz/bzip2-decode (xor-byte-at w 10 1)) (res/Err "bzip2: block CRC mismatch"))
+         (equal (bz/bzip2-decode (xor-byte-at small 13 128)) (res/Err "bzip2: block CRC mismatch")))))
+
 ;; Returns a stable marker when every regression and mutant-killer check passes.
 (def main () -> str
   (if (and (check-bzip2-eob-and-limits)
+           (check-rle1-words)
+           (check-bzip2-boundaries)
            (check-lzma-fast-and-props)
            (check-golden-and-mutants)
            (check-o1-stack-wraps)
