@@ -1,0 +1,805 @@
+;;; CUDA context, memory and launch infrastructure. No wire registration.
+;;; Thread the newest outcome, including errors, into the next request with
+;;; next-request. Use one serialized owner per context/thread. Before external
+;;; work can touch pool storage, register every participating stream here; keep
+;;; the context current and serialize graph/capture transitions with this owner.
+
+(module cuda_kernels_pool
+  (export CudaKernelsPoolDriver pool-driver-call!
+          DriverRequest DriverRequest-op DriverRequest-a DriverRequest-b DriverRequest-c
+          DriverRequest-text DriverRequest-packet DriverReply make-DriverReply DriverReply-rc DriverReply-value
+          Packet Packet-fn Packet-stream Packet-grid Packet-block Packet-smem Packet-words
+          Dim make-Dim Dim-x Dim-y Dim-z
+          Limits Limits-cc-major Limits-cc-minor Limits-sms Limits-warp Limits-threads-sm
+          Limits-smem-sm Limits-smem-default Limits-smem-optin Limits-grid Limits-block Limits-threads
+          PoolStats PoolStats-live-bytes PoolStats-high-water PoolStats-idle-bytes PoolStats-entries
+          PoolStats-cap PoolStats-allocs PoolStats-reuses PoolStats-trimmed-bytes PoolStats-evictions
+          PoolStats-oom-flushes PoolStats-launches
+          Session Session-session-id Session-context Session-main-stream Session-limits Session-poisoned
+          Session-poison-cu Session-capture-stuck Session-capture-stream Session-graph-hold
+          Outcome Outcome-session Outcome-driver Outcome-code Outcome-cu Outcome-value Outcome-submitted
+          Buffer Buffer-ptr Buffer-bytes Buffer-class Span Span-addr Span-bytes
+          KernelArg scalar-arg buffer-arg readonly-span session-pool-stats live-buffer stream-uses-p
+          pool-session next-request pool-next-session-id! cuda-fatal-error-p cuda-address-range-p cuda-size-class
+          open! close! watch-stream! unwatch-stream! capture-begin capture-end capture-stuck
+          release-graph-hold set-grid-budget alloc-dev! free-dev! trim-pool! flush-pool! set-pool-cap!
+          arena-open! arena-take arena-reset! arena-close! arena-used-bytes buffer-span
+          kernel-load! module-for-function module-for-ptx prepare-smem! module-unload! launch!)
+
+  ;; Each request is exactly one driver boundary. Unused fields are zero/empty.
+  ;; init, device-count, context-current and stream-create take no operands (the
+  ;; latter creates a blocking stream). device-get takes an ordinal; CUdevice
+  ;; itself is an integer ID and CAN be zero. primary-retain/release take that
+  ;; ID; context-set takes a CUcontext (zero only to restore the null binding).
+  ;; device-attr takes (device, enum); function-attr and function-set take
+  ;; (function, enum [,value]). function-param takes (function,index); its
+  ;; trusted adapter returns the JIT parameter's byte width, or success with
+  ;; value=0 iff the index is past the last parameter (cuFuncGetParamInfo or
+  ;; equivalent authoritative metadata for older CUDA). No guesses from callers.
+  ;; capture-state takes a stream and returns CUDA's NONE/ACTIVE/INVALIDATED as
+  ;; 0/1/2. module-load uses text as the exact PTX, function-get takes (module,
+  ;; text name), zero-flag takes (ptr,stream) to enqueue one zero u32, and
+  ;; read-flag takes ptr after sync and returns its u32 value. launch consumes
+  ;; packet.words as an array of 8-byte little-endian host slots (one per arg).
+  ;; session-id takes no operands and makes no CUDA call. The trusted adapter
+  ;; must mint a positive ID from one process-wide, strictly increasing source
+  ;; shared across all driver instances and devices (atomic or serialized, never
+  ;; reset or wrapped). Use pool-next-session-id! with a process-owned counter,
+  ;; or an equivalent source. Failure is reported before any resources are bound.
+  ;; The adapter must not release resources on errors or issue hidden CUDA calls.
+  (struct DriverReply (rc int) (value int))
+  (struct Dim (x int) (y int) (z int))
+  (struct Packet (fn int) (stream int) (grid Dim) (block Dim) (smem int) (words (list int)))
+  (struct DriverRequest (op sym) (a int) (b int) (c int) (text str) (packet (? Packet)))
+  (trait (CudaKernelsPoolDriver d !e)
+    (pool-driver-call! ((driver d) (request DriverRequest)) -> (pair d DriverReply) !e))
+
+  ;; Exact CUDA limits queried before committing the primary context.
+  (struct Limits (cc-major int) (cc-minor int) (sms int) (warp int) (threads-sm int)
+    (smem-sm int) (smem-default int) (smem-optin int) (grid Dim) (block Dim) (threads int))
+  ;; Aligned bytes, not requested bytes. High-water counts live allocations,
+  ;; including arena slabs and checked-launch flags, but not idle size classes.
+  (struct PoolStats (live-bytes int) (high-water int) (idle-bytes int) (entries int)
+    (cap int) (allocs int) (reuses int) (trimmed-bytes int) (evictions int) (oom-flushes int) (launches int))
+  ;; Session IDs disambiguate independent allocators; generations disambiguate reuse.
+  (struct Buffer (ptr int) (bytes int) (class int) (generation int) (session-id int))
+  (struct Span (base int) (addr int) (bytes int) (generation int) (session-id int) (readonly bool))
+  (struct KernelArg (span (? Span)) (word int) (write bool))
+  (struct Arena (buffer Buffer) (used int))
+  ;; An idle node participates in a global FIFO and one exact-size bucket.
+  ;; Both age chains run oldest to newest; buckets take their newest block.
+  (struct Idle (bytes int) (prev int) (next int) (bprev int) (bnext int))
+  (struct Pool (live (map int Buffer)) (idle (map int Idle)) (buckets (map int int))
+    (oldest int) (newest int) (stats PoolStats))
+  (struct Image (ptx str) (names (map str int)))
+  (struct Kernel (module int) (static int) (threads int) (widths (list int)) (dynamic int))
+  ;; The capture coordinator owns actual CUDA graphs. Ending our capture with
+  ;; a retained graph creates a conservative session-wide lifetime hold. The
+  ;; coordinator may release it only after destroying the last owning graph.
+  (struct Session (session-id int) (device int) (context int) (saved-context int) (main-stream int) (limits (? Limits))
+    (streams (list int)) (uses (map int (map int bool))) (capture-stream int) (graph-hold bool)
+    (capture-stuck bool) (poisoned bool) (poison-cu int) (closed bool) (grid-budget int)
+    (pool Pool) (serial int) (arenas (map int Arena)) (arena-bases (map int int))
+    (images (map str int)) (modules (map int Image)) (functions (map int Kernel)))
+  (struct (Outcome d) (session Session) (driver d) (code str) (cu int) (value int)
+    (submitted bool) (reply int))
+
+  ;; Exclusive end for unsigned 64-bit addresses. Alien int does not truncate at bit 63.
+  (def- u64-end () -> int 18446744073709551616)
+  ;; Raw pointers and opaque driver handles are never null.
+  (def- handle-p ((x int)) -> bool (and (> x 0) (< x (u64-end))))
+  ;; Validate a non-empty half-open interval; the exclusive end may be 2^64.
+  (def cuda-address-range-p ((p int) (n int)) -> bool
+    (and (handle-p p) (> n 0) (<= (+ p n) (u64-end))))
+  ;; Align a nonzero byte count to 256B without overflowing size_t.
+  (def- align-256 ((n int)) -> int (* 256 (/ (+ n 255) 256)))
+  ;; Small classes double up to 1 MiB. Larger allocations avoid that padding.
+  (def- small-class ((n int) (bucket int)) -> int
+    (if (<= n bucket) bucket (small-class n (* bucket 2))))
+  ;; Match the C minimum bucket, even when the requested view has zero bytes.
+  (def cuda-size-class ((n int)) -> int
+    (cond
+      ((or (< n 0) (> n (- (u64-end) 256))) 0)
+      ;; Outside the last power-of-two bucket, align to 256 bytes instead.
+      ((>= (- n 1) 1048576) (align-256 n))
+      (t (small-class n 256))))
+  ;; The central CUDA fatal list. Peer-already-enabled (704) and unregistered-host (713) are recoverable.
+  (def cuda-fatal-error-p ((rc int)) -> bool
+    (or (= rc 3) (= rc 4) (= rc 46) (= rc 201) (= rc 214) (= rc 700) (= rc 702)
+        (= rc 709) (= rc 710) (= rc 714) (= rc 715) (= rc 716) (= rc 717) (= rc 718)
+        (= rc 719) (= rc 803) (= rc 810) (= rc 911)))
+  ;; Optional native adapter helper. The process owner supplies one aligned,
+  ;; zero-initialized i64 word with process lifetime. Saturate rather than reuse IDs.
+  (def pool-next-session-id! ((counter int)) -> int !ffi
+    (let ((old (ffi-atomic-load-acq-i64 counter 0)))
+      (if (or (< old 0) (>= old 9223372036854775807)) 0
+        (let ((id (+ old 1)))
+          (if (= (ffi-atomic-cas-i64! counter 0 old id) old) id
+            (pool-next-session-id! counter))))))
+  ;; Fresh bookkeeping has no driver resources, and cannot submit until open succeeds.
+  (def pool-session () -> Session
+    (make-Session 0 0 0 0 0 nil nil (map) 0 nil nil nil 0 nil (- (u64-end) 1)
+      (make-Pool (map) (map) (map) 0 0 (make-PoolStats 0 0 0 0 0 0 0 0 0 0 0))
+      0 (map) (map) (map) (map) (map)))
+  ;; Drop a previous request's result without losing driver state or first poison.
+  (def (next-request d) ((s Session) (driver d)) -> (Outcome d)
+    (make-Outcome s driver "" 0 0 nil 0))
+  ;; Reader helpers expose state without allowing callers to forge resources.
+  (def session-pool-stats ((s Session)) -> PoolStats (Pool-stats (Session-pool s)))
+  ;; Internal helper for requests which already passed ready.
+  (def- active-limits ((s Session)) -> Limits
+    (let ((l (Session-limits s))) (if l l (error "CUDA context is not open"))))
+  ;; A checkout exists only while its block is live, never while pooled.
+  (def live-buffer ((s Session) (ptr int)) -> (? Buffer) (get-or (Pool-live (Session-pool s)) ptr nil))
+  ;; True if queued work tracked on this stream may still refer to the block.
+  (def stream-uses-p ((s Session) (stream int) (ptr int)) -> bool
+    (map-has (get-or (Session-uses s) stream (map)) ptr))
+  ;; First poison wins even when reporting a later failure.
+  (def- (poison d) ((o (Outcome d)) (rc int)) -> (Outcome d)
+    (let ((s (Outcome-session o)))
+      (if (Session-poisoned s) o
+        (Outcome-with-session o (Session-with-poison-cu (Session-with-poisoned s t) rc)))))
+  ;; Local refusals do not misreport the preceding CUDA status.
+  (def- (fail d) ((o (Outcome d)) (code str) (cu int)) -> (Outcome d)
+    (Outcome-with-value (Outcome-with-cu (Outcome-with-code o code) cu) 0))
+  ;; Every step stops at an error, with explicit exceptions for permitted cleanup/fallback.
+  (defmacro then (name expr body)
+    `(let ((,name ,expr)) (if (ok-p ,name) ,body ,name)))
+  ;; A code is present even for validation failures with no CUresult.
+  (def- (ok-p d) ((o (Outcome d))) -> bool (equal (Outcome-code o) ""))
+  ;; No driver calls, not even probes, after poison, stuck capture or teardown.
+  (def- (usable d) ((o (Outcome d))) -> (Outcome d)
+    (let ((s (Outcome-session o)))
+      (cond
+        ((or (Session-poisoned s) (Session-capture-stuck s)) (fail o "ERR_SESSION_POISONED" (Session-poison-cu s)))
+        ((Session-closed s) (fail o "ERR_NO_CUDA" 0))
+        (t o))))
+  ;; Callers other than initialization also require a bound context.
+  (def- (ready d) ((o (Outcome d))) -> (Outcome d)
+    (then o (usable o)
+      (if (Session-limits (Outcome-session o)) o (fail o "ERR_NO_CUDA" 0))))
+  ;; Clear a request error for a permitted recovery step, retaining submission state.
+  (def- (resume d) ((o (Outcome d))) -> (Outcome d) (fail o "" 0))
+  ;; Cleanup may change state (including poison), but cannot mask the first failure.
+  (def- (first-error d) ((first (Outcome d)) (after (Outcome d))) -> (Outcome d)
+    (fail after (Outcome-code first) (Outcome-cu first)))
+  ;; Untrusted successes cannot authorize cleanup of invalid or aliased objects.
+  (def- (bad-driver d) ((o (Outcome d))) -> (Outcome d) (fail (poison o 0) "ERR_CUDA" 0))
+  ;; Every driver reply crosses this one choke point before any further call.
+  (def- (call-request! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (req DriverRequest) (strict bool)) -> (Outcome d) !e
+    (then o (usable o)
+      (let* ((p (pool-driver-call! (Outcome-driver o) req)) (r (cdr p)) (rc (DriverReply-rc r))
+             (n (Outcome-with-reply (Outcome-with-driver o (car p)) (DriverReply-value r))))
+        (cond
+          ((= rc 0) n)
+          ((or strict (cuda-fatal-error-p rc)) (fail (poison n rc) "ERR_SESSION_POISONED" rc))
+          ((= rc 100) (fail n "ERR_NO_CUDA" rc))
+          ((= rc 801) (fail n "ERR_UNSUPPORTED" rc))
+          ((and (= rc 2) (eq (DriverRequest-op req) 'mem-alloc)) (fail n "ERR_OOM" rc))
+          (t (fail n "ERR_CUDA" rc))))))
+  ;; Numerical form used by CUDA operations with no payload or parameter vector.
+  (def- (call! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (op sym) (a int) (b int) (c int) (strict bool)) -> (Outcome d) !e
+    (call-request! o (make-DriverRequest op a b c "" nil) strict))
+  ;; Text requests never parse or generate PTX on the driver side of the boundary.
+  (def- (text! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (op sym) (a int) (text str)) -> (Outcome d) !e
+    (call-request! o (make-DriverRequest op a 0 0 text nil) nil))
+
+  ;; CUDA geometry is bounded by signed device-attribute values before multiplication.
+  (def- positive-i32-p ((n int)) -> bool (and (> n 0) (<= n 2147483647)))
+  ;; Ordered attributes: CC major/minor, SM count, warp, threads/block, block XYZ,
+  ;; grid XYZ, shared/block, opt-in shared/block, shared/SM, threads/SM.
+  (def- attr-ids () -> (list int) '(75 76 16 10 1 2 3 4 5 6 7 8 97 81 39))
+  ;; Collect limits in attribute order. Old drivers may lack only the opt-in limit.
+  (def- (probe! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (dev int) (ids (list int)) (vs (list int))) -> (pair (Outcome d) (list int)) !e
+    (if (null ids) (cons o (reverse vs))
+      (let* ((id (car ids)) (r (call! o 'device-attr dev id 0 nil)))
+        (cond
+          ((ok-p r) (probe! r dev (cdr ids) (cons (Outcome-reply r) vs)))
+          ((and (= id 97) (or (= (Outcome-cu r) 1) (= (Outcome-cu r) 801)))
+           (probe! (resume r) dev (cdr ids) (cons (car vs) vs)))
+          (t (cons r nil))))))
+  ;; Do not turn malformed device limits into unchecked launch defaults.
+  (def- decode-limits ((v (list int))) -> (? Limits)
+    (let ((opts (nth 12 v)) (standard (nth 11 v)))
+      (if (and (positive-i32-p (car v)) (<= 0 (nth 1 v)) (< (nth 1 v) 10)
+               (all-positive-i32-p (cdr (cdr v))) (>= opts standard) (>= (nth 13 v) opts)
+               (<= (nth 3 v) (nth 4 v)) (<= (nth 4 v) (nth 14 v)))
+        (make-Limits (car v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 14 v) (nth 13 v) standard opts
+          (make-Dim (nth 8 v) (nth 9 v) (nth 10 v)) (make-Dim (nth 5 v) (nth 6 v) (nth 7 v)) (nth 4 v))
+        nil)))
+  ;; Every limit other than CC minor is positive and representable in a CUDA int.
+  (def- all-positive-i32-p ((xs (list int))) -> bool
+    (or (null xs) (and (positive-i32-p (car xs)) (all-positive-i32-p (cdr xs)))))
+  ;; Roll back retain/binding in reverse order. A failed restore makes release unsafe.
+  (def- (rollback-open! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (dev int) (saved int) (bound bool)) -> (Outcome d) !e
+    (if (Session-poisoned (Outcome-session o)) o
+      (let* ((n (resume o)) (r (if bound (call! n 'context-set saved 0 0 t) n)))
+        (first-error o (then r r (call! r 'primary-release dev 0 0 t))))))
+  ;; Save the caller binding before retaining the context; commit only once the stream exists.
+  (def- (bind-primary! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (dev int) (limits Limits)) -> (Outcome d) !e
+    (then a (call! o 'context-current 0 0 0 nil)
+      (let ((saved (Outcome-reply a)))
+        (if (not (or (= saved 0) (handle-p saved))) (bad-driver a)
+          (then b (call! a 'primary-retain dev 0 0 nil)
+            (let ((ctx (Outcome-reply b)))
+              (if (not (handle-p ctx)) (bad-driver b)
+                (let ((c (call! b 'context-set ctx 0 0 nil)))
+                  (if (not (ok-p c)) (rollback-open! c dev saved nil)
+                    (let* ((r (call! c 'stream-create 0 0 0 nil)) (p (Outcome-reply r)))
+                      (cond
+                        ((not (ok-p r)) (rollback-open! r dev saved t))
+                        ((not (handle-p p)) (bad-driver r))
+                        (t (commit-open r dev ctx saved p limits)))))))))))))
+  ;; The owned default stream is a real, nonzero handle.
+  (def- (commit-open d) ((o (Outcome d)) (dev int) (ctx int) (saved int) (p int) (limits Limits)) -> (Outcome d)
+    (let* ((s (Outcome-session o)) (s (Session-with-device s dev)) (s (Session-with-context s ctx))
+           (s (Session-with-saved-context s saved)) (s (Session-with-main-stream s p))
+           (s (Session-with-limits s limits)))
+      (Outcome-with-session o (Session-with-streams s (list p)))))
+  ;; Reserve an identity before acquiring any CUDA context or stream resources.
+  (def- (reserve-session-id! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (then o (call! o 'session-id 0 0 0 nil)
+      (let ((id (Outcome-reply o)))
+        (if (> id 0) (Outcome-with-session o (Session-with-session-id (Outcome-session o) id))
+          (bad-driver o)))))
+  ;; Initialize a primary context for a validated CUDA device ordinal.
+  (def (open! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (ordinal int)) -> (Outcome d) !e
+    (then o (usable o)
+      (if (or (Session-limits (Outcome-session o)) (< ordinal 0) (> ordinal 2147483647))
+        (fail o "ERR_INVALID_ARG" 0)
+        (then o (call! o 'init 0 0 0 nil)
+          (then o (call! o 'device-count 0 0 0 nil)
+            (let ((n (Outcome-reply o)))
+              (cond
+                ((= n 0) (fail o "ERR_NO_CUDA" 0))
+                ((not (positive-i32-p n)) (bad-driver o))
+                ((>= ordinal n) (fail o "ERR_INVALID_ARG" 0))
+                (t (then o (call! o 'device-get ordinal 0 0 nil)
+                     (let ((dev (Outcome-reply o)))
+                       (if (or (< dev 0) (> dev 2147483647)) (bad-driver o)
+                         (let ((p (probe! o dev (attr-ids) nil)))
+                           (then o (car p)
+                             (let ((limits (decode-limits (cdr p))))
+                               (if limits (then o (reserve-session-id! o) (bind-primary! o dev limits))
+                                 (bad-driver o))))))))))))))))
+
+  ;; CUDA_ERROR_STREAM_CAPTURE_IMPLICIT signals capture even without a status value.
+  (def- (capture-state! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (stream int)) -> (Outcome d) !e
+    (let ((r (call! o 'capture-state stream 0 0 nil)))
+      (if (= (Outcome-cu r) 906) (fail r "ERR_CAPTURE" 0) r)))
+  ;; Probe every stream before synchronizing any. External capture is retryable.
+  (def- (probe-idle! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (streams (list int))) -> (Outcome d) !e
+    (if (null streams) o
+      (then o (capture-state! o (car streams))
+        (if (= (Outcome-reply o) 0) (probe-idle! o (cdr streams)) (fail o "ERR_CAPTURE" 0)))))
+  ;; Local capture knowledge and live driver state are independent checks.
+  (def- (outside! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (then o (ready o)
+      (let ((s (Outcome-session o)))
+        (if (> (Session-capture-stream s) 0) (fail o "ERR_CAPTURE" 0)
+          (probe-idle! o (Session-streams s))))))
+  ;; Lifetime holds govern reclamation even after the driver reports idle.
+  (def- (reclaimable! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (then o (outside! o)
+      (if (Session-graph-hold (Outcome-session o)) (fail o "ERR_CAPTURE" 0) o)))
+  ;; A failed drain of any stream is poison, even when its result isn't normally fatal.
+  (def- (sync-many! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (streams (list int))) -> (Outcome d) !e
+    (if (null streams) o
+      (then o (call! o 'stream-sync (car streams) 0 0 t)
+        (sync-many! o (cdr streams)))))
+  ;; Only drop pending-use records after every fence succeeds.
+  (def- (drain! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (then o (reclaimable! o)
+      (then o (sync-many! o (Session-streams (Outcome-session o)))
+        (Outcome-with-session o (Session-with-uses (Outcome-session o) (map))))))
+  ;; Watch adopted/auxiliary streams before they can access the resources. Never destroy them.
+  (def (watch-stream! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (p int)) -> (Outcome d) !e
+    (then o (ready o)
+      (let ((s (Outcome-session o)))
+        (cond
+          ((not (handle-p p)) (fail o "ERR_INVALID_ARG" 0))
+          ((member p (Session-streams s)) o)
+          (t (then o (outside! o)
+               (then o (probe-idle! o (list p))
+                 (Outcome-with-session o (Session-with-streams s (append (Session-streams s) (list p)))))))))))
+  ;; Detach a borrowed stream only after a full drain: the caller can destroy it immediately.
+  (def (unwatch-stream! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (p int)) -> (Outcome d) !e
+    (then o (ready o)
+      (let ((s (Outcome-session o)))
+        (if (or (= p (Session-main-stream s)) (not (member p (Session-streams s)))) (fail o "ERR_INVALID_ARG" 0)
+          (then o (drain! o)
+            (let ((s (Outcome-session o)))
+              (Outcome-with-session o (Session-with-streams s (without-stream (Session-streams s) p nil)))))))))
+  ;; Remove one exact handle while retaining deterministic probe and fence order.
+  (def- without-stream ((xs (list int)) (p int) (acc (list int))) -> (list int)
+    (if (null xs) (reverse acc)
+      (without-stream (cdr xs) p (if (= p (car xs)) acc (cons (car xs) acc)))))
+  ;; Register a coordinator-owned capture on the already watched origin stream.
+  (def (capture-begin d) ((o (Outcome d)) (stream int)) -> (Outcome d)
+    (then o (ready o)
+      (let ((s (Outcome-session o)))
+        (if (and (= (Session-capture-stream s) 0) (member stream (Session-streams s)))
+          (Outcome-with-session o (Session-with-capture-stream s stream))
+          (fail o "ERR_CAPTURE" 0)))))
+  ;; Only report end after CUDA confirmed it. When unconfirmed, call capture-stuck instead.
+  (def (capture-end d) ((o (Outcome d)) (graph-retained bool)) -> (Outcome d)
+    (then o (ready o)
+      (let ((s (Outcome-session o)))
+        (if (= (Session-capture-stream s) 0) (fail o "ERR_CAPTURE" 0)
+          (Outcome-with-session o (Session-with-capture-stream
+            (Session-with-graph-hold s (or graph-retained (Session-graph-hold s))) 0))))))
+  ;; Quarantine is permanent. No free, unload, sync, context release or probe is allowed.
+  (def (capture-stuck d) ((o (Outcome d)) (rc int)) -> (Outcome d)
+    (let* ((p (if (and (not (Session-capture-stuck (Outcome-session o))) (cuda-fatal-error-p rc)) (poison o rc) o))
+           (s (Outcome-session p))
+           (s (if (or (Session-poisoned s) (Session-capture-stuck s)) s (Session-with-poison-cu s rc))))
+      (fail (Outcome-with-session p (Session-with-capture-stuck s t)) "ERR_SESSION_POISONED" (Session-poison-cu s))))
+  ;; The external graph owner certifies that no live graph can reference our pointers or modules.
+  (def (release-graph-hold d) ((o (Outcome d))) -> (Outcome d)
+    (then o (ready o)
+      (let ((s (Outcome-session o)))
+        (if (> (Session-capture-stream s) 0) (fail o "ERR_CAPTURE" 0)
+          (Outcome-with-session o (Session-with-graph-hold s nil))))))
+
+  ;; Store pool updates separately from session and launch metadata.
+  (def- (with-pool d) ((o (Outcome d)) (p Pool)) -> (Outcome d)
+    (Outcome-with-session o (Session-with-pool (Outcome-session o) p)))
+  ;; Update the global links for a neighbor, with 0 as a private null sentinel.
+  (def- global-link ((m (map int Idle)) (at int) (p int) (forward bool)) -> (map int Idle)
+    (if (= at 0) m
+      (let ((e (get m at))) (put m at (if forward (Idle-with-next e p) (Idle-with-prev e p))))))
+  ;; Update the same-class links for a neighbor.
+  (def- bucket-link ((m (map int Idle)) (at int) (p int) (forward bool)) -> (map int Idle)
+    (if (= at 0) m
+      (let ((e (get m at))) (put m at (if forward (Idle-with-bnext e p) (Idle-with-bprev e p))))))
+  ;; Insert a block in both indexes, after a successful all-stream drain.
+  (def- idle-add ((p Pool) (ptr int) (bytes int)) -> Pool
+    (let* ((tail (Pool-newest p)) (b (get-or (Pool-buckets p) bytes 0))
+           (m (global-link (Pool-idle p) tail ptr t)) (m (bucket-link m b ptr t))
+           (p (Pool-with-idle p (put m ptr (make-Idle bytes tail 0 b 0))))
+           (p (Pool-with-buckets p (put (Pool-buckets p) bytes ptr)))
+           (p (Pool-with-oldest p (if (= tail 0) ptr (Pool-oldest p)))) (st (Pool-stats p)))
+      (Pool-with-stats (Pool-with-newest p ptr)
+        (PoolStats-with-idle-bytes (PoolStats-with-entries st (+ (PoolStats-entries st) 1))
+          (+ (PoolStats-idle-bytes st) bytes)))))
+  ;; Remove a reused or successfully freed block without a linear scan.
+  (def- idle-remove ((p Pool) (ptr int) (e Idle)) -> Pool
+    (let* ((a (Idle-prev e)) (b (Idle-next e)) (c (Idle-bprev e)) (d (Idle-bnext e)) (bytes (Idle-bytes e))
+           (m (global-link (global-link (Pool-idle p) a b t) b a nil))
+           (m (bucket-link (bucket-link m c d t) d c nil)) (p (Pool-with-idle p (map-del m ptr)))
+           (p (if (= a 0) (Pool-with-oldest p b) p)) (p (if (= b 0) (Pool-with-newest p a) p))
+           (buckets (Pool-buckets p)) (st (Pool-stats p))
+           (p (if (= d 0) (Pool-with-buckets p (if (= c 0) (map-del buckets bytes) (put buckets bytes c))) p)))
+      (Pool-with-stats p
+        (PoolStats-with-idle-bytes (PoolStats-with-entries st (- (PoolStats-entries st) 1))
+          (- (PoolStats-idle-bytes st) bytes)))))
+  ;; Commit checkout and aligned live telemetry only after validating the pointer.
+  (def- (checkout d) ((o (Outcome d)) (p Pool) (ptr int) (bytes int) (class int) (reuse bool)) -> (Outcome d)
+    (let* ((s (Outcome-session o)) (gen (+ (Session-serial s) 1)) (st (Pool-stats p))
+           (live (+ (PoolStats-live-bytes st) class))
+           (st (PoolStats-with-high-water (PoolStats-with-live-bytes st live) (if (> live (PoolStats-high-water st)) live (PoolStats-high-water st))))
+           (st (if reuse (PoolStats-with-reuses st (+ (PoolStats-reuses st) 1))
+                 (PoolStats-with-allocs st (+ (PoolStats-allocs st) 1))))
+           (b (make-Buffer ptr bytes class gen (Session-session-id s)))
+           (p (Pool-with-stats (Pool-with-live p (put (Pool-live p) ptr b)) st)))
+      (Outcome-with-value (Outcome-with-session o (Session-with-serial (Session-with-pool s p) gen)) ptr)))
+  ;; Allocation failure never updates pool accounting, even on retry.
+  (def- (commit-alloc d) ((o (Outcome d)) (bytes int) (class int)) -> (Outcome d)
+    (let* ((p (Session-pool (Outcome-session o))) (ptr (Outcome-reply o)))
+      (if (and (cuda-address-range-p ptr class) (= (mod ptr 256) 0)
+               (not (map-has (Pool-live p) ptr)) (not (map-has (Pool-idle p) ptr)))
+        (checkout o p ptr bytes class nil)
+        (bad-driver o))))
+  ;; Count actual frees only. Failed frees leave the resource tracked, not reusable.
+  (def- note-eviction ((p Pool) (bytes int)) -> Pool
+    (let ((s (Pool-stats p)))
+      (Pool-with-stats p (PoolStats-with-trimmed-bytes (PoolStats-with-evictions s (+ (PoolStats-evictions s) 1))
+        (+ (PoolStats-trimmed-bytes s) bytes)))))
+  ;; Free globally oldest idle blocks until the target is reached. Requires a completed drain.
+  (def- (evict! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (target int) (freed int)) -> (Outcome d) !e
+    (let* ((p (Session-pool (Outcome-session o))) (ptr (Pool-oldest p)))
+      (if (<= (PoolStats-idle-bytes (Pool-stats p)) target) (Outcome-with-value o freed)
+        (let* ((e (get (Pool-idle p) ptr)) (bytes (Idle-bytes e)))
+          (then o (call! o 'mem-free ptr 0 0 nil)
+            (evict! (with-pool o (note-eviction (idle-remove p ptr e) bytes)) target (+ freed bytes)))))))
+  ;; The OOM request keeps its identity even if reclaim fails; poison still propagates.
+  ;; Recheck live capture state after the failed allocation, before attempting any fence.
+  (def- (retry-oom! d !e :where (CudaKernelsPoolDriver d !e))
+    ((oom (Outcome d)) (bytes int) (class int)) -> (Outcome d) !e
+    (let ((stats (session-pool-stats (Outcome-session oom))))
+      (if (= (PoolStats-entries stats) 0) oom
+        (let* ((r (drain! (resume oom))) (r (if (ok-p r) (evict! r 0 0) r))
+               (s (Outcome-session r)) (p (Session-pool s)) (st (Pool-stats p))
+               (freed (> (PoolStats-evictions st) (PoolStats-evictions stats)))
+               (r (if freed (with-pool r (Pool-with-stats p (PoolStats-with-oom-flushes st (+ (PoolStats-oom-flushes st) 1)))) r)))
+          (if (and (ok-p r) freed)
+            (then r (call! (resume r) 'mem-alloc class 0 0 nil) (commit-alloc r bytes class))
+            (first-error oom r))))))
+  ;; No pool hit, miss or OOM recovery is allowed inside known or external capture.
+  (def (alloc-dev! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (bytes int)) -> (Outcome d) !e
+    (then o (ready o)
+      (let ((class (cuda-size-class bytes)))
+        (if (= class 0) (fail o "ERR_INVALID_ARG" 0)
+          (then o (outside! o)
+            (let* ((p (Session-pool (Outcome-session o))) (ptr (get-or (Pool-buckets p) class 0)))
+              (if (> ptr 0)
+                (checkout o (idle-remove p ptr (get (Pool-idle p) ptr)) ptr bytes class t)
+                (let ((r (call! o 'mem-alloc class 0 0 nil)))
+                  (cond ((ok-p r) (commit-alloc r bytes class))
+                        ((equal (Outcome-code r) "ERR_OOM") (retry-oom! r bytes class))
+                        (t r))))))))))
+  ;; Update live bytes only when a checkout has actually been retired.
+  (def- live-remove ((p Pool) (b Buffer)) -> Pool
+    (let ((st (Pool-stats p)))
+      (Pool-with-stats (Pool-with-live p (map-del (Pool-live p) (Buffer-ptr b)))
+        (PoolStats-with-live-bytes st (- (PoolStats-live-bytes st) (Buffer-class b))))))
+  ;; Resolve the token to authoritative live metadata, never caller-supplied sizes.
+  (def- current-buffer ((s Session) (b Buffer)) -> (? Buffer)
+    (let ((current (live-buffer s (Buffer-ptr b))))
+      (if (and current (= (Session-session-id s) (Buffer-session-id b))
+               (= (Buffer-generation current) (Buffer-generation b))) current nil)))
+  ;; The caller has fenced all streams. Cap hysteresis avoids repeated trims at the boundary.
+  (def- (return-buffer! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (b Buffer)) -> (Outcome d) !e
+    (let* ((p (Session-pool (Outcome-session o))) (st (Pool-stats p)) (cap (PoolStats-cap st))
+           (size (Buffer-class b)) (ptr (Buffer-ptr b)))
+      (if (or (>= (PoolStats-entries st) 20480) (and (> cap 0) (> size cap)))
+        (then o (call! o 'mem-free ptr 0 0 nil) (with-pool o (note-eviction (live-remove p b) size)))
+        (let* ((p (idle-add (live-remove p b) ptr size)) (o (with-pool o p)))
+          (if (and (> cap 0) (> (PoolStats-idle-bytes (Pool-stats p)) cap))
+            (evict! o (/ (* 3 cap) 4) 0) o)))))
+  ;; Unlike C, this pool has no event/epoch ordering for cross-stream cache hits.
+  ;; Drain before parking or freeing; a failed drain leaves the checkout live.
+  (def (free-dev! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (b Buffer)) -> (Outcome d) !e
+    (then o (ready o)
+      (let* ((s (Outcome-session o)) (live (current-buffer s b)))
+        (if (or (null live) (map-has (Session-arena-bases s) (Buffer-ptr b)))
+          (fail o "ERR_INVALID_ARG" 0)
+          (then o (drain! o) (return-buffer! o live))))))
+  ;; Avoid a driver probe or fence if no idle block needs to be reclaimed.
+  (def- needs-trim-p ((s Session) (target int)) -> bool
+    (> (PoolStats-idle-bytes (session-pool-stats s)) target))
+  ;; Trim only idle blocks; no partial release if a stream cannot be fenced.
+  (def (trim-pool! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (target int)) -> (Outcome d) !e
+    (then o (ready o)
+      (cond
+        ((not (or (= target 0) (handle-p target))) (fail o "ERR_INVALID_ARG" 0))
+        ((not (needs-trim-p (Outcome-session o) target)) (Outcome-with-value o 0))
+        (t (then o (drain! o) (evict! o target 0))))))
+  ;; Empty idle buckets, without freeing checked-out blocks.
+  (def (flush-pool! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (trim-pool! o 0))
+  ;; Set idle byte cap (zero means unbounded), optionally returning trimmed bytes.
+  (def (set-pool-cap! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (cap int)) -> (Outcome d) !e
+    (then o (ready o)
+      (if (not (or (= cap 0) (handle-p cap))) (fail o "ERR_INVALID_ARG" 0)
+        (let ((trim (and (> cap 0) (needs-trim-p (Outcome-session o) cap))))
+          (then o (if trim (drain! o) o)
+            (let* ((p (Session-pool (Outcome-session o))) (st (PoolStats-with-cap (Pool-stats p) cap))
+                   (o (with-pool o (Pool-with-stats p st))))
+              (if trim (evict! o cap 0) (Outcome-with-value o 0))))))))
+
+  ;; Slice a plain allocation within its requested size, not its rounded size.
+  (def- make-view ((b Buffer) (offset int) (n int)) -> (? Span)
+    (let ((addr (+ (Buffer-ptr b) offset)))
+      (if (and (>= offset 0) (cuda-address-range-p addr n) (<= (+ offset n) (Buffer-bytes b)))
+        (make-Span (Buffer-ptr b) addr n (Buffer-generation b) (Buffer-session-id b) nil) nil)))
+  ;; Arena slabs must use arena-take, not raw views that can overlap the bump cursor.
+  (def buffer-span ((s Session) (b Buffer) (offset int) (n int)) -> (? Span)
+    (let ((live (current-buffer s b)))
+      (if (and live (not (map-has (Session-arena-bases s) (Buffer-ptr b))))
+        (make-view live offset n) nil)))
+  ;; Pair session and generation injectively with no fixed-width truncation.
+  (def- arena-id ((b Buffer)) -> int
+    (let ((n (+ (Buffer-session-id b) (Buffer-generation b))))
+      (+ (/ (* n (+ n 1)) 2) (Buffer-generation b))))
+  ;; Start one aligned slab and return a session-scoped arena ID.
+  (def (arena-open! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (n int)) -> (Outcome d) !e
+    (then o (alloc-dev! o n)
+      (let* ((s (Outcome-session o)) (ptr (Outcome-value o)) (b (get (Pool-live (Session-pool s)) ptr)) (id (arena-id b))
+             (s (Session-with-arena-bases s (put (Session-arena-bases s) ptr id))))
+        (Outcome-with-value (Outcome-with-session o (Session-with-arenas s (put (Session-arenas s) id (make-Arena b 0)))) id))))
+  ;; Capture may take pre-reserved space in a live slab without calling CUDA.
+  (def (arena-take d) ((o (Outcome d)) (id int) (n int)) -> (pair (Outcome d) (? Span))
+    (let* ((o (ready o)) (s (Outcome-session o)) (a (get-or (Session-arenas s) id nil)))
+      (cond
+        ((not (ok-p o)) (cons o nil))
+        ((or (null a) (<= n 0)) (cons (fail o "ERR_INVALID_ARG" 0) nil))
+        (t (let* ((off (align-256 (Arena-used a))) (view (make-view (Arena-buffer a) off n)))
+             (if (null view) (cons (fail o "ERR_OOM" 0) nil)
+               (cons (Outcome-with-session o (Session-with-arenas s
+                        (put (Session-arenas s) id (Arena-with-used a (+ off n))))) view)))))))
+  ;; Diagnostic used-byte count excludes trailing alignment padding.
+  (def arena-used-bytes ((s Session) (id int)) -> int
+    (let ((a (get-or (Session-arenas s) id nil))) (if a (Arena-used a) 0)))
+  ;; Reset fences all streams and invalidates previously handed-out slices.
+  (def (arena-reset! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (id int)) -> (Outcome d) !e
+    (then o (ready o)
+      (let ((a (get-or (Session-arenas (Outcome-session o)) id nil)))
+        (if (null a) (fail o "ERR_INVALID_ARG" 0)
+          (then o (drain! o)
+            (let* ((s (Outcome-session o)) (g (+ (Session-serial s) 1)) (b (Buffer-with-generation (Arena-buffer a) g))
+                   (p (Session-pool s)) (p (Pool-with-live p (put (Pool-live p) (Buffer-ptr b) b)))
+                   (s (Session-with-serial (Session-with-pool s p) g)))
+              (Outcome-with-session o (Session-with-arenas s (put (Session-arenas s) id (make-Arena b 0))))))))))
+  ;; Close the slab after the drain. If a subsequent cap trim fails the slab is already retired.
+  (def (arena-close! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (id int)) -> (Outcome d) !e
+    (then o (ready o)
+      (let ((a (get-or (Session-arenas (Outcome-session o)) id nil)))
+        (if (null a) (fail o "ERR_INVALID_ARG" 0)
+          (then o (drain! o)
+            (let* ((b (Arena-buffer a)) (r (return-buffer! o b)) (s (Outcome-session r)))
+              (if (current-buffer s b) r
+                (Outcome-with-session r (Session-with-arena-bases
+                  (Session-with-arenas s (map-del (Session-arenas s) id))
+                  (map-del (Session-arena-bases s) (Buffer-ptr b)))))))))))
+
+  ;; Fetch a module's raw driver handle from a cached function handle.
+  (def module-for-function ((s Session) (fn int)) -> int
+    (let ((k (get-or (Session-functions s) fn nil))) (if k (Kernel-module k) 0)))
+  ;; Resolve a tracked image even if its first function failed to load under a hold.
+  (def module-for-ptx ((s Session) (ptx str)) -> int
+    (get-or (Session-images s) ptx 0))
+  ;; Driver-facing strings must have no early terminator. PTX is data, never embedded here.
+  (def- cstr-p ((text str)) -> bool (and (> (len text) 0) (nonzero-bytes-p text 0 (len text))))
+  ;; Never let the CUDA C-string boundary truncate the exact cache key.
+  (def- nonzero-bytes-p ((text str) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (not (fx= (byte text i) 0)) (nonzero-bytes-p text (fx+ i 1) n))))
+  ;; Remember a module before resolving its functions, so failed cleanup cannot lose ownership.
+  (def- (track-module d) ((o (Outcome d)) (ptx str) (mod int)) -> (Outcome d)
+    (let ((s (Outcome-session o)))
+      (Outcome-with-session o (Session-with-modules (Session-with-images s (put (Session-images s) ptx mod))
+        (put (Session-modules s) mod (make-Image ptx (map)))))))
+  ;; Use the driver metadata to prevent under-sized host argument arrays. 129 is
+  ;; the native maximum of 64 pointer/length pairs plus the optional check flag.
+  (def- (param-widths! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (fn int) (i int) (acc (list int))) -> (pair (Outcome d) (list int)) !e
+    (let ((r (call! o 'function-param fn i 0 nil)))
+      (if (not (ok-p r)) (cons r nil)
+        (let ((w (Outcome-reply r)))
+          (cond
+            ((= w 0) (cons r (reverse acc)))
+            ((or (> w 8) (< w 0) (>= i 129)) (cons (fail r "ERR_UNSUPPORTED" 0) nil))
+            (t (param-widths! r fn (+ i 1) (cons w acc))))))))
+  ;; Carveout (attribute 9) is an advisory hint; never ignore its fatal errors.
+  (def- (carveout! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (fn int)) -> (Outcome d) !e
+    (let ((r (call! o 'function-set fn 9 100 nil)))
+      (if (Session-poisoned (Outcome-session r)) r (resume r))))
+  ;; A function commits atomically once all mandatory metadata has validated.
+  (def- (resolve-kernel! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (mod int) (name str)) -> (Outcome d) !e
+    (then o (text! o 'function-get mod name)
+      (let* ((fn (Outcome-reply o)) (s (Outcome-session o)) (l (active-limits s)))
+        (if (or (not (handle-p fn)) (map-has (Session-functions s) fn)) (bad-driver o)
+          (then o (call! o 'function-attr fn 1 0 nil)
+            (let ((static (Outcome-reply o)))
+              (then o (call! o 'function-attr fn 0 0 nil)
+                (let ((threads (Outcome-reply o)))
+                  (if (or (< static 0) (> static (Limits-smem-optin l)) (not (positive-i32-p threads)))
+                    (bad-driver o)
+                    (let ((p (param-widths! o fn 0 nil)))
+                      (then o (car p)
+                        (then o (if (>= static 48640) (carveout! o fn) o)
+                          (commit-kernel o mod name fn (make-Kernel mod static threads (cdr p) 0))))))))))))))
+  ;; Cache both name-to-function and function-to-metadata after successful resolution.
+  (def- (commit-kernel d) ((o (Outcome d)) (mod int) (name str) (fn int) (k Kernel)) -> (Outcome d)
+    (let* ((s (Outcome-session o)) (ms (Session-modules s)) (m (get ms mod))
+           (m (Image-with-names m (put (Image-names m) name fn))))
+      (Outcome-with-value (Outcome-with-session o (Session-with-functions
+        (Session-with-modules s (put ms mod m)) (put (Session-functions s) fn k))) fn)))
+  ;; On poison or a hold, keep the image tracked; a rollback unload cannot drain.
+  (def- (load-new! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (ptx str) (name str)) -> (Outcome d) !e
+    (then o (text! o 'module-load 0 ptx)
+      (let ((mod (Outcome-reply o)))
+        (if (or (not (handle-p mod)) (map-has (Session-modules (Outcome-session o)) mod)) (bad-driver o)
+          (let* ((r (resolve-kernel! (track-module o ptx mod) mod name)) (s (Outcome-session r)))
+            (if (or (ok-p r) (Session-poisoned s) (Session-graph-hold s)) r
+              (first-error r (module-unload! (resume r) mod))))))))
+  ;; Exact-content module deduplication, then name-level deduplication in each module.
+  (def (kernel-load! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (ptx str) (name str)) -> (Outcome d) !e
+    (then o (ready o)
+      (if (not (and (cstr-p ptx) (cstr-p name) (<= (len name) 128))) (fail o "ERR_INVALID_ARG" 0)
+        (then o (outside! o)
+          (let* ((s (Outcome-session o)) (mod (module-for-ptx s ptx)))
+            (if (= mod 0) (load-new! o ptx name)
+              (let ((fn (get-or (Image-names (get (Session-modules s) mod)) name 0)))
+                (if (= fn 0) (resolve-kernel! o mod name) (Outcome-with-value o fn)))))))))
+  ;; Removing a driver module invalidates all of its function handles.
+  (def- forget-functions ((fns (map int Kernel)) (names (map str int)) (keys (list str))) -> (map int Kernel)
+    (if (null keys) fns (forget-functions (map-del fns (get names (car keys))) names (cdr keys))))
+  ;; Low-level unload is only reached after a drain, including during rollback and close.
+  (def- (unload-drained! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (mod int)) -> (Outcome d) !e
+    (then o (call! o 'module-unload mod 0 0 nil)
+      (let* ((s (Outcome-session o)) (m (get (Session-modules s) mod)) (names (Image-names m))
+             (s (Session-with-images s (map-del (Session-images s) (Image-ptx m))))
+             (s (Session-with-modules s (map-del (Session-modules s) mod))))
+        (Outcome-with-session o (Session-with-functions s (forget-functions (Session-functions s) names (map-keys names)))))))
+  ;; Failed unloads retain the cache entry. Success invalidates it, making reload possible.
+  (def (module-unload! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (mod int)) -> (Outcome d) !e
+    (then o (ready o)
+      (if (not (map-has (Session-modules (Outcome-session o)) mod)) (fail o "ERR_INVALID_ARG" 0)
+        (then o (drain! o) (unload-drained! o mod)))))
+
+  ;; CUDA charges static plus dynamic shared memory to one device ceiling.
+  (def- smem-fits-p ((l Limits) (k Kernel) (n int)) -> bool
+    (and (>= n 0) (<= (+ (Kernel-static k) n) (Limits-smem-optin l))))
+  ;; Attribute 8 is only required above the standard total; the cache never lowers it.
+  (def- needs-optin-p ((l Limits) (k Kernel) (n int)) -> bool
+    (and (> (+ n (Kernel-static k)) (Limits-smem-default l)) (> n (Kernel-dynamic k))))
+  ;; Explicitly warm dynamic shared memory before a capture or an ordinary launch.
+  (def (prepare-smem! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (fn int) (n int)) -> (Outcome d) !e
+    (then o (ready o)
+      (let* ((s (Outcome-session o)) (l (active-limits s)) (k (get-or (Session-functions s) fn nil)))
+        (cond
+          ((or (null k) (not (smem-fits-p l k n))) (fail o "ERR_INVALID_ARG" 0))
+          ((not (needs-optin-p l k n)) o)
+          (t (then o (outside! o)
+               (then o (call! o 'function-set fn 8 n nil)
+                 (let ((o (Outcome-with-session o (Session-with-functions s
+                            (put (Session-functions s) fn (Kernel-with-dynamic k n))))))
+                   (carveout! o fn)))))))))
+  ;; Set a software grid-block budget in addition to CUDA's per-axis limits.
+  (def (set-grid-budget d) ((o (Outcome d)) (n int)) -> (Outcome d)
+    (then o (ready o)
+      (if (handle-p n) (Outcome-with-session o (Session-with-grid-budget (Outcome-session o) n))
+        (fail o "ERR_INVALID_ARG" 0))))
+  ;; Compare axes before computing any product.
+  (def- dim-fits-p ((d Dim) (cap Dim)) -> bool
+    (and (<= 1 (Dim-x d)) (<= (Dim-x d) (Dim-x cap)) (<= 1 (Dim-y d)) (<= (Dim-y d) (Dim-y cap))
+         (<= 1 (Dim-z d)) (<= (Dim-z d) (Dim-z cap))))
+  ;; Exact even for a grid whose three factors would overflow a u64 product.
+  (def- volume ((d Dim)) -> int (* (* (Dim-x d) (Dim-y d)) (Dim-z d)))
+  ;; Scalar argument is a raw unsigned 64-bit bit pattern, not a device pointer.
+  (def scalar-arg ((bits int)) -> KernelArg (make-KernelArg nil bits nil))
+  ;; Mark a span as read-only before passing it to a kernel family.
+  (def readonly-span ((s Span)) -> Span (Span-with-readonly s t))
+  ;; Pointer arguments must carry a checked span in a live allocation.
+  (def buffer-arg ((s Span) (write bool)) -> KernelArg (make-KernelArg s 0 write))
+  ;; A valid span must belong to the current checkout and fit its half-open interval.
+  (def- span-live-p ((s Session) (p Span)) -> bool
+    (let ((b (live-buffer s (Span-base p))) (addr (Span-addr p)) (n (Span-bytes p)))
+      (and b (= (Session-session-id s) (Span-session-id p))
+           (= (Buffer-generation b) (Span-generation p)) (cuda-address-range-p addr n)
+           (>= addr (Buffer-ptr b)) (<= (+ addr n) (+ (Buffer-ptr b) (Buffer-bytes b))))))
+  ;; A pair of read-only uses may overlap, but implicit writable aliasing is unsafe.
+  (def- no-write-overlap-p ((p Span) (write bool) (prior (list KernelArg))) -> bool
+    (if (null prior) t
+      (let* ((a (car prior)) (q (KernelArg-span a)))
+        (and (not (and q (or write (KernelArg-write a))
+                    (< (Span-addr p) (+ (Span-addr q) (Span-bytes q)))
+                    (< (Span-addr q) (+ (Span-addr p) (Span-bytes p)))))
+             (no-write-overlap-p p write (cdr prior))))))
+  ;; Scalar storage uses the declared width; never silently discard high bits.
+  (def- scalar-fits-p ((word int) (width int)) -> bool
+    (and (>= word 0) (< word (case width
+      ((1) 256) ((2) 65536) ((3) 16777216) ((4) 4294967296) ((5) 1099511627776)
+      ((6) 281474976710656) ((7) 72057594037927936) ((8) (u64-end)) (else 0)))))
+  ;; Validate ABI widths and arity before any driver call. Scratch flag must be last and pointer-sized.
+  (def- args-fit-p ((s Session) (args (list KernelArg)) (ws (list int)) (checked bool) (prior (list KernelArg))) -> bool
+    (cond
+      ((null args) (if checked (and ws (= (car ws) 8) (null (cdr ws))) (null ws)))
+      ((null ws) nil)
+      (t (let* ((a (car args)) (p (KernelArg-span a)) (word (KernelArg-word a)) (write (KernelArg-write a)))
+           (and (if p
+                  (and (= (car ws) 8) (span-live-p s p) (not (and write (Span-readonly p)))
+                       (no-write-overlap-p p write prior))
+                  (scalar-fits-p word (car ws)))
+                (args-fit-p s (cdr args) (cdr ws) checked (cons a prior)))))))
+  ;; Canonical packet words in ABI order, including the optional scratch flag.
+  (def- arg-words ((args (list KernelArg)) (acc (list int)) (flag int)) -> (list int)
+    (if (null args) (reverse (if (> flag 0) (cons flag acc) acc))
+      (let* ((a (car args)) (p (KernelArg-span a)))
+        (arg-words (cdr args) (cons (if p (Span-addr p) (KernelArg-word a)) acc) flag))))
+  ;; Track used block bases, not slice addresses, under the exact stream handle.
+  (def- used-bases ((args (list KernelArg)) (m (map int bool))) -> (map int bool)
+    (if (null args) m
+      (let ((p (KernelArg-span (car args))))
+        (used-bases (cdr args) (if p (put m (Span-base p) t) m)))))
+  ;; Launches in local capture use only its registered stream and preconfigured state.
+  (def- (launch-capture! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (p int) (blocking bool)) -> (Outcome d) !e
+    (let ((origin (Session-capture-stream (Outcome-session o))))
+      (cond
+        ((and (> origin 0) (or blocking (not (= origin p)))) (fail o "ERR_CAPTURE" 0))
+        (blocking (outside! o))
+        (t (then o (capture-state! o p)
+             (let ((status (Outcome-reply o)))
+               (if (= status (if (= origin 0) 0 1)) o (fail o "ERR_CAPTURE" 0))))))))
+  ;; Submitted stays true even if a subsequent synchronization or check read fails.
+  (def- (submit! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (packet Packet) (args (list KernelArg)) (flag int)) -> (Outcome d) !e
+    (then o (call-request! o (make-DriverRequest 'launch 0 0 0 "" packet) nil)
+      (let* ((s (Outcome-session o)) (p (Session-pool s)) (st (Pool-stats p))
+             (p (Pool-with-stats p (PoolStats-with-launches st (+ (PoolStats-launches st) 1))))
+             (stream (Packet-stream packet)) (uses (Session-uses s)) (m (get-or uses stream (map)))
+             (m (used-bases args (if (> flag 0) (put m flag t) m))))
+        (Outcome-with-submitted (Outcome-with-session o (Session-with-uses (Session-with-pool s p)
+          (put uses stream m))) t))))
+  ;; Fence just the launch stream for a synchronous result; reclaim still fences all.
+  (def- (sync-one! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (stream int)) -> (Outcome d) !e
+    (then o (call! o 'stream-sync stream 0 0 t)
+      (let ((s (Outcome-session o)))
+        (Outcome-with-session o (Session-with-uses s (map-del (Session-uses s) stream))))))
+  ;; The checked flag is a real pooled buffer, never disposed after poison or an unsafe drain.
+  (def- (finish-checked! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (b Buffer)) -> (Outcome d) !e
+    (let* ((code (Outcome-reply o)) (o (if (and (ok-p o) (or (< code 0) (> code 4294967295))) (bad-driver o) o))
+           (r (free-dev! (resume o) b)))
+      (cond
+        ((not (ok-p o)) (first-error o r))
+        ((ok-p r) (Outcome-with-value r code))
+        (t r))))
+  ;; The zero itself queues work on the flag, even if kernel submission fails.
+  (def- (track-zero d) ((o (Outcome d)) (stream int) (flag int)) -> (Outcome d)
+    (let* ((s (Outcome-session o)) (uses (Session-uses s)) (m (get-or uses stream (map))))
+      (Outcome-with-session o (Session-with-uses s (put uses stream (put m flag t))))))
+  ;; Allocate and zero before submission. Report the first failure, even if returning scratch fails.
+  (def- (checked! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (fn int) (stream int) (grid Dim) (block Dim) (n int) (args (list KernelArg))) -> (Outcome d) !e
+    (then o (alloc-dev! o 4)
+      (let* ((flag (Outcome-value o)) (b (get (Pool-live (Session-pool (Outcome-session o))) flag))
+             (o (call! (resume o) 'zero-flag flag stream 0 nil))
+             (r (then o o (submit! (track-zero o stream flag)
+                            (make-Packet fn stream grid block n (arg-words args nil flag)) args flag)))
+             (r (then r (sync-one! r stream) (call! r 'read-flag flag 0 0 nil))))
+        (finish-checked! r b))))
+  ;; Launch only cached functions on a watched stream, with validated geometry, ABI and pointers.
+  (def (launch! d !e :where (CudaKernelsPoolDriver d !e))
+    ((o (Outcome d)) (fn int) (stream int) (grid Dim) (block Dim) (n int)
+     (args (list KernelArg)) (checked bool) (sync-after bool)) -> (Outcome d) !e
+    (then o (ready o)
+      (let* ((s (Outcome-session o)) (l (active-limits s)) (k (get-or (Session-functions s) fn nil)))
+        (if (not (and k (member stream (Session-streams s))
+                      (dim-fits-p grid (Limits-grid l)) (dim-fits-p block (Limits-block l))
+                      (<= (volume grid) (Session-grid-budget s))
+                      (<= (volume block) (Kernel-threads k)) (<= (volume block) (Limits-threads l))
+                      (smem-fits-p l k n) (args-fit-p s args (Kernel-widths k) checked nil)))
+          (fail o "ERR_INVALID_ARG" 0)
+          (then o (if checked (reclaimable! o) (launch-capture! o stream sync-after))
+            (then o (prepare-smem! o fn n)
+              (if checked (checked! o fn stream grid block n args)
+                (then o (submit! o (make-Packet fn stream grid block n (arg-words args nil 0)) args 0)
+                  (if sync-after (sync-one! o stream) o)))))))))
+
+  ;; All bulk teardown steps run behind the same successful all-stream barrier.
+  (def- (unload-many! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (ms (list int))) -> (Outcome d) !e
+    (if (null ms) o (then o (unload-drained! o (car ms)) (unload-many! o (cdr ms)))))
+  ;; Commit each successful driver free before attempting the next one.
+  (def- (free-many! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d)) (ptrs (list int))) -> (Outcome d) !e
+    (if (null ptrs) o
+      (let* ((ptr (car ptrs)) (s (Outcome-session o)) (p (Session-pool s)) (b (get (Pool-live p) ptr)))
+        (then o (call! o 'mem-free ptr 0 0 nil)
+          (let* ((id (get-or (Session-arena-bases s) ptr 0))
+                 (s (Session-with-pool s (live-remove p b)))
+                 (s (if (= id 0) s (Session-with-arenas
+                      (Session-with-arena-bases s (map-del (Session-arena-bases s) ptr))
+                      (map-del (Session-arenas s) id)))))
+            (free-many! (Outcome-with-session o s) (cdr ptrs)))))))
+  ;; Restore the caller context and release only the primary reference we retained.
+  (def- (close-driver! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (let ((s (Outcome-session o)))
+      (then o (call! o 'stream-destroy (Session-main-stream s) 0 0 t)
+        (then o (call! o 'context-set (Session-saved-context s) 0 0 t)
+          (then o (call! o 'primary-release (Session-device s) 0 0 t)
+            (Outcome-with-session (resume o)
+              (Session-with-closed (Session-with-pool (pool-session) (Session-pool (Outcome-session o))) t)))))))
+  ;; For a retryable teardown error, only already successful releases are committed.
+  (def (close! d !e :where (CudaKernelsPoolDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (then o (drain! o)
+      (then o (unload-many! o (map-keys (Session-modules (Outcome-session o))))
+        (then o (evict! o 0 0)
+          (then o (free-many! o (map-keys (Pool-live (Session-pool (Outcome-session o)))))
+            (close-driver! o)))))))
