@@ -1,0 +1,164 @@
+;;; bench/ml/moe/test_zero_alloc_pos_ctrl.aln -- Indirect DSO positive controls for the zero-allocation gate.
+;;;
+;;; ext/ml/moe/Makefile builds this as a --lib shared library, because the concurrent control
+;;; needs callbacks that attach to foreign pthreads. test_zero_alloc.c dlopen()s the library and
+;;; arms its ELF interposer around each control, so every call below crosses the same dynamic
+;;; boundary a CUDA program would: host malloc, the CUDA runtime, the driver directly, and the
+;;; driver again through cuGetProcAddress_v2 trampolines. Scratch comes from ffi-alloc-buf, whose
+;;; slab and mmap backing never touches malloc, so the harness counts only the allocation each
+;;; control means to make. The concurrent control is the measured exception to that sentence:
+;;; attaching four foreign worker threads adds host allocations (16 host hits, up from 4 before),
+;;; and the harness checks only the indirect counter for that control, so those host hits beside
+;;; it do not fail it. The library links with -z nodelete, like libalien_moe.so itself,
+;;; because threads that attached to its runtime still hold thread-specific data when the
+;;; harness dlclose()s it.
+;;; Return codes match the controls this replaced, and a caught Alien trap returns 99 rather
+;;; than a success the harness would count.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+(extern-c cuda-set-device "cudaSetDevice" ((dev i32)) -> i32)
+(extern-c cuda-malloc "cudaMalloc" ((p c-ptr) (sz u64)) -> i32)
+(extern-c cuda-free "cudaFree" ((p c-ptr)) -> i32)
+(extern-c cu-mem-alloc "cuMemAlloc_v2" ((p c-ptr) (sz u64)) -> i32)
+(extern-c cu-mem-free "cuMemFree_v2" ((p u64)) -> i32)
+(extern-c cu-get-proc "cuGetProcAddress_v2"
+  ((sym c-str) (pfn c-ptr) (ver i32) (flags u64) (status c-ptr)) -> i32)
+
+;; One control's cells: four looked-up addresses, the lookup status, and the device pointer
+;; the trampoline call hands back. A worker slot adds its result word in front.
+(defmacro cells-bytes () 48)
+
+;; Host layer: one libc malloc inside this library, touched so nothing can drop the call.
+(def ctrl-host () -> i64 !ffi
+  (let ((h (c-malloc 64)))
+    (if (= h 0)
+      1
+      (progn (ffi-write-u8 h 0 1) (c-free h) 0))))
+
+;; Runtime layer: one cudaMalloc, freed again before the control returns.
+(def ctrl-cudart () -> i64 !ffi
+  (let* ((cell (ffi-alloc-buf 8))
+         (rc (if (fx= (cuda-malloc cell 64) 0)
+               (progn (cuda-free (ffi-read-ptr cell 0)) 0)
+               1)))
+    (ffi-free-buf cell 8)
+    rc))
+
+;; Driver layer: one direct cuMemAlloc_v2, freed again before the control returns.
+(def ctrl-driver () -> i64 !ffi
+  (let* ((cell (ffi-alloc-buf 8))
+         (rc (if (fx= (cu-mem-alloc cell 64) 0)
+               (progn (cu-mem-free (ffi-read-u64 cell 0)) 0)
+               1)))
+    (ffi-free-buf cell 8)
+    rc))
+
+;; Look one driver symbol up into a cell. The control accepts only a success that also
+;; wrote an address, because a null address would leave the trampoline untested. The cell is
+;; zeroed before every lookup so an unwritten output pointer reads as nothing, never as the
+;; previous round's address.
+(def- lookup ((cells int) (off i64) (sym str) (ver i64) (flags i64)) -> bool !ffi
+  (progn
+    (ffi-write-ptr cells off 0)
+    (and (fx= (cu-get-proc sym (ffi-ptr-add cells off) ver flags (ffi-ptr-add cells 32)) 0)
+         (not (= (ffi-read-ptr cells off) 0)))))
+
+;; Indirect layer: distinct ABI and stream variants must stay distinct wrapped pointers,
+;; and calling through the modern trampoline must really allocate. Distinctness is the
+;; point here, since a wrapper that folded variants together would still count calls
+;; while handing a program the wrong function.
+(def- getproc-round ((cells int)) -> i64 !ffi
+  (cond
+    ((not (lookup cells 0 "cuMemAlloc" 3010 0)) 1)
+    ((not (lookup cells 8 "cuMemAlloc" 3020 0)) 2)
+    ((= (ffi-read-ptr cells 0) (ffi-read-ptr cells 8)) 3)
+    ((not (lookup cells 16 "cuMemAllocAsync" 11020 1)) 4)
+    ((not (lookup cells 24 "cuMemAllocAsync" 11020 2)) 5)
+    ((= (ffi-read-ptr cells 16) (ffi-read-ptr cells 24)) 6)
+    ((not (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (ffi-read-ptr cells 8)
+                          (ffi-ptr-add cells 40) 64) 0)) 7)
+    (t (progn (cu-mem-free (ffi-read-u64 cells 40)) 0))))
+
+;; Run the indirect control once on the calling thread.
+(def ctrl-getproc () -> i64 !ffi
+  (let* ((cells (ffi-alloc-buf (cells-bytes)))
+         (rc (getproc-round cells)))
+    (ffi-free-buf cells (cells-bytes))
+    rc))
+
+;; Repeat the indirect control, stopping at the first failure. Four rounds per worker give
+;; the harness sixteen trampoline allocations to count when all four workers run clean.
+(def- worker-rounds ((cells int) (left i64)) -> i64 !ffi
+  (if (fx= left 0)
+    0
+    (let ((rc (getproc-round cells)))
+      (if (fx= rc 0) (worker-rounds cells (fx- left 1)) rc))))
+
+;; Thread entry. The slot's first word holds this worker's result, seeded with 12 before
+;; the thread starts and cleared here, so a callback that never ran can't read as success.
+;; The runtime needs its device set on this thread before the driver lookups begin.
+(def- worker ((slot int)) -> int !ffi
+  (ffi-write-i64 slot 0 0)
+  (ffi-write-i64 slot 0
+                 (if (fx= (cuda-set-device 0) 0)
+                   (worker-rounds (ffi-ptr-add slot 8) 4)
+                   10))
+  0)
+
+;; Four thread handles sit in front of the worker slots.
+(defmacro handles-bytes () 32)
+
+;; Start each worker in turn and stop starting new ones after a failure, as the harness
+;; would rather join what exists than leave threads running into the next control.
+(def- start-workers ((mem int) (fn int) (t i64)) -> i64 !ffi
+  (cond
+    ((fx= t 4) 4)
+    ((fx= (c-create (ffi-ptr-add mem (fx* t 8)) 0 fn
+                    (ffi-ptr-add mem (fx+ (handles-bytes) (fx* t 56)))) 0)
+     (start-workers mem fn (fx+ t 1)))
+    (t t)))
+
+;; Join the started workers. The result words judge what they did, so a join only needs
+;; to wait, and it runs even when a later start failed.
+(def- join-workers ((mem int) (started i64) (t i64)) -> i64 !ffi
+  (if (fx= t started)
+    0
+    (progn
+      (c-join (ffi-read-u64 mem (fx* t 8)) 0)
+      (join-workers mem started (fx+ t 1)))))
+
+;; The first worker failure, in worker order.
+(def- first-failure ((mem int) (t i64)) -> i64 !ffi
+  (if (fx= t 4)
+    0
+    (let ((rc (ffi-read-i64 mem (fx+ (handles-bytes) (fx* t 56)))))
+      (if (= rc 0) (first-failure mem (fx+ t 1)) rc))))
+
+;; Seed every worker's result word before any thread starts.
+(def- seed-workers ((mem int) (t i64)) -> i64 !ffi
+  (if (fx= t 4)
+    0
+    (progn
+      (ffi-write-i64 mem (fx+ (handles-bytes) (fx* t 56)) 12)
+      (seed-workers mem (fx+ t 1)))))
+
+;; Four workers race the same cold cuGetProcAddress_v2 lookups the harness arms first,
+;; which is what exercises its atomic publication. A start failure returns 11 after the
+;; workers that did start have been joined.
+(def ctrl-concurrent () -> i64 !ffi
+  (let* ((mem (ffi-alloc-buf 256))
+         (_ (seed-workers mem 0))
+         (started (start-workers mem (ffi-callback worker ((p c-ptr)) -> c-ptr) 0))
+         (_j (join-workers mem started 0))
+         (rc (if (fx= started 4) (first-failure mem 0) 11)))
+    (ffi-free-buf mem 256)
+    rc))
+
+(export-c "amoe_dso_ctrl_host" ctrl-host () -> i32 :on-error 99)
+(export-c "amoe_dso_ctrl_cudart" ctrl-cudart () -> i32 :on-error 99)
+(export-c "amoe_dso_ctrl_driver" ctrl-driver () -> i32 :on-error 99)
+(export-c "amoe_dso_ctrl_getproc" ctrl-getproc () -> i32 :on-error 99)
+(export-c "amoe_dso_ctrl_concurrent" ctrl-concurrent () -> i32 :on-error 99)

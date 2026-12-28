@@ -227,14 +227,19 @@ if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; t
 endef
 
 # Shell fragment: builds the live-GPU certification binaries in $$td against the SHIPPED libalien_moe.a and sets cc_maj
-# to logical device 0's compute major. The pure-C interop/zero-alloc tests link only the public C11 ABI.
+# to logical device 0's compute major. The Alien primary-context driver and zero-alloc positive controls cross only the
+# public C11 ABI and the CUDA symbols, while test_zero_alloc.c stays C because it defines the ELF interposers itself.
 define gpu-build-bins
 td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-gpu.XXXXXX"); trap 'rm -rf "$$td"' EXIT; \
 "$(NVCC)" $(NVCC_FLAGS) $(BENCH_DIR)/test_alien_moe_cert.cu libalien_moe.a -o "$$td/test_alien_moe_cert" $(GPU_LDLIBS); \
-$(CC) -std=c11 -O2 -Wall -Wextra -I. -I"$(CUDA_INC)" $(BENCH_DIR)/test_primary_ctx_interop.c libalien_moe.a \
+"$(ALIEN)" --no-macro-cache -O2 --strict-types --verify-ir --caps ffi,io \
+  --file $(BENCH_DIR)/test_primary_ctx_interop.aln --out-obj "$$td/test_primary_ctx_interop.o"; \
+$(CC) "$$td/test_primary_ctx_interop.o" libalien_moe.a \
   -o "$$td/test_primary_ctx_interop" $(GPU_LDLIBS) $(CUDART_LDLIBS); \
-$(CC) -std=c11 -O2 -shared -fPIC -pthread -I"$(CUDA_INC)" $(BENCH_DIR)/test_zero_alloc_pos_ctrl.c \
-  -o "$$td/libamoe_pos_ctrl.so" -L"$(CUDA_LIB)" -L"$(CUDA_STUBS)" $(CUDA_LIBS) $(CUDART_LDLIBS) -lpthread; \
+"$(ALIEN)" --no-macro-cache -O2 --lib --lib-prefix amoepos_ --strict-types --verify-ir --caps ffi \
+  --file $(BENCH_DIR)/test_zero_alloc_pos_ctrl.aln --out-obj "$$td/test_zero_alloc_pos_ctrl.o"; \
+$(CC) -shared -Wl,-z,nodelete "$$td/test_zero_alloc_pos_ctrl.o" \
+  -o "$$td/libamoe_pos_ctrl.so" -L"$(CUDA_LIB)" -L"$(CUDA_STUBS)" $(CUDA_LIBS) $(CUDART_LDLIBS) -lpthread -lm; \
 $(CC) -std=c11 -O2 -Wall -Wextra -pthread -rdynamic -I. -I"$(CUDA_INC)" $(BENCH_DIR)/test_zero_alloc.c \
   -L. -Wl,-rpath,"$$(pwd)" -lalien_moe_$(ARCH) -o "$$td/test_zero_alloc" $(ZERO_ALLOC_LDLIBS); \
 printf '#include <stdio.h>\n#include <cuda_runtime.h>\nint main(void){int n=0;struct cudaDeviceProp p;if(cudaGetDeviceCount(&n)!=cudaSuccess||n<=0||cudaGetDeviceProperties(&p,0)!=cudaSuccess)return 1;printf("%%d\\n",p.major);return 0;}\n' > "$$td/dev0_cc.c"; \

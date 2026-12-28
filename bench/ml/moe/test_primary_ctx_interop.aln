@@ -1,0 +1,90 @@
+;;; bench/ml/moe/test_primary_ctx_interop.aln -- Primary-context interop on a live GPU.
+;;;
+;;; The engine binds to its device's primary CUDA context, and this checks the promise that
+;;; follows from that: a foreign non-primary context on the same device gets
+;;; AMOE_ERR_DEVICE_MISMATCH, while the primary context answers cleanly again afterwards.
+;;; That matters because a caller mixing the runtime and the driver would otherwise launch
+;;; work into a context the engine never retained.
+;;;
+;;; Driver symbols carry their _v2 names, which is what the C header macros renamed them to
+;;; anyway. The config layout below comes from ext/ml/moe/alien_moe_cuda.h, and Alien can't
+;;; include a header, so tests/ml/llm/m39_moe_cuda_pure_aln_test.aln pins that struct and the
+;;; prototypes used here verbatim. A layout change therefore stops the GPU-free suite until
+;;; this driver catches up, which is the job a C caller did by failing to compile. The header
+;;; still gets C callers of its own, in test_zero_alloc.c here and in the m39 ABI suite, so
+;;; nothing about C11 conformance rested on this file. Exit codes match the test it replaced.
+
+(extern-c cu-init "cuInit" ((flags u32)) -> i32)
+(extern-c cu-device-get "cuDeviceGet" ((out c-ptr) (ordinal i32)) -> i32)
+(extern-c cu-primary-retain "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+(extern-c cu-primary-release "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+(extern-c cu-ctx-set "cuCtxSetCurrent" ((ctx c-ptr)) -> i32)
+(extern-c cu-ctx-create "cuCtxCreate_v2" ((out c-ptr) (flags u32) (dev i32)) -> i32)
+(extern-c cu-ctx-destroy "cuCtxDestroy_v2" ((ctx c-ptr)) -> i32)
+(extern-c amoe-create "alien_moe_create"
+  ((cfg c-ptr) (workspace c-ptr) (workspace-bytes u64) (out-engine c-ptr)) -> i32)
+(extern-c amoe-query-fault "alien_moe_query_fault"
+  ((eng c-ptr) (out-flag c-ptr) (stream c-ptr)) -> i32)
+(extern-c amoe-destroy "alien_moe_destroy" ((eng c-ptr)) -> void)
+
+;; AlienMoeConfig, 72 bytes: sixteen 32-bit fields, then the two floats. Only the fields
+;; this test sets need a write, since the buffer starts zeroed and the header's enums put
+;; BF16 and softmax routing at zero.
+(def- write-config ((cfg int)) -> i64 !ffi
+  (ffi-write-i32 cfg 0 72)
+  (ffi-write-i32 cfg 4 1)
+  (ffi-write-i32 cfg 12 32)
+  (ffi-write-i32 cfg 16 8)
+  (ffi-write-i32 cfg 20 2)
+  (ffi-write-i32 cfg 24 128)
+  (ffi-write-i32 cfg 28 128)
+  (ffi-write-i32 cfg 48 1)
+  (ffi-write-f32 cfg 64 1.0)
+  (ffi-write-f32 cfg 68 0.000001)
+  0)
+
+;; Ask the engine for its fault flag on the foreign context at mem, then destroy that
+;; context and put the primary one back whatever the answer was. The flag cell sits at 8.
+(def- foreign-status ((mem int) (eng int) (pctx int)) -> i64 !ffi
+  (let* ((foreign (ffi-read-ptr mem 0))
+         (st (amoe-query-fault eng (ffi-ptr-add mem 8) 0)))
+    (cu-ctx-destroy foreign)
+    (cu-ctx-set pctx)
+    st))
+
+;; Everything after the engine exists: the foreign rejection, then the clean answer back
+;; on the primary context, then teardown in the order the header asks for.
+(def- check-engine ((mem int) (eng int) (dev i64) (pctx int)) -> i64 (!io !ffi)
+  (if (not (fx= (cu-ctx-create mem 0 dev) 0))
+    6
+    (let ((st (foreign-status mem eng pctx)))
+      (cond
+        ((not (fx= st 7))
+         (progn
+           (print-err (cat "FAIL: expected AMOE_ERR_DEVICE_MISMATCH on foreign ctx, got " (str st)))
+           7))
+        ((not (and (fx= (amoe-query-fault eng (ffi-ptr-add mem 8) 0) 0)
+                   (fx= (ffi-read-i32 mem 8) 0))) 8)
+        (t (progn
+             (amoe-destroy eng)
+             (cu-primary-release dev)
+             (print "PASS: Pure Alien Primary-Context Interop & Foreign-Context Rejection")
+             0))))))
+
+;; Retain the primary context the way a runtime caller would, then create the engine on it.
+;; Cells: the device ordinal, the primary context, the config, and the engine word.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((mem (ffi-alloc-buf 256))
+         (rc (cond
+               ((not (fx= (cu-init 0) 0)) 1)
+               ((not (fx= (cu-device-get mem 0) 0)) 2)
+               ((not (fx= (cu-primary-retain (ffi-ptr-add mem 8) (ffi-read-i32 mem 0)) 0)) 3)
+               ((not (fx= (cu-ctx-set (ffi-read-ptr mem 8)) 0)) 4)
+               (t (progn
+                    (write-config (ffi-ptr-add mem 16))
+                    (if (not (fx= (amoe-create (ffi-ptr-add mem 16) 0 0 (ffi-ptr-add mem 96)) 0))
+                      5
+                      (check-engine (ffi-ptr-add mem 128) (ffi-read-ptr mem 96)
+                                    (ffi-read-i32 mem 0) (ffi-read-ptr mem 8))))))))
+    (ffi-free-buf mem 256)
+    rc))
