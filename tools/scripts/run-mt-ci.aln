@@ -168,6 +168,7 @@
     "win64_boot_blob_ambp_meta_orient_num_cast_parity_test.aln"
     "win64_db_query_plan_parity_test.aln"
     "win64_net_proto_mods_parity_test.aln"
+             "win64_media_tile_geom_apk_check_acr_observer_http_agdl_frame_parity_test.aln"
     "win64_geom_ui_render_parity_test.aln"
     "win64_pdf_afm_flac_lut_vp8_parity_test.aln"))
 

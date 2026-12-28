@@ -1,0 +1,118 @@
+;;; touch.apk_check: apk-error on archives packed field by field outside Alien. The base archive holds a deflated entry with a
+;;; data descriptor, a folder, aligned stored entries and two libraries. Each refused archive breaks one rule of it.
+(import str :as s)
+(import touch.apk_check :as ac)
+(import w :as w)
+
+;; The accepted archive: 49928 bytes, zero except for these runs.
+(def- base () -> str
+  (w/patch (s/repeat (w/raw "00") 49928)
+    (list (cons 0 "504b03041400080008000000215c")
+          (cons 26 "0b000000636c61737365732e6465784b49ade03230b66448ccc94ccdd34dce492c2e56a0351b00504b0708e2fa431a1800000074000000504b03041400000000000000215c")
+          (cons 107 "040000007265732f504b03041400000000000000215c3d4b89eb0c0000000c0000000e0001007265736f75726365732e6172736300617273632d7461626c652d37")
+          (cons 256 "504b03041400000000000000215c42e398d90b0000000b0000000d0001006173736574732f61612e62696e006669727374206173736574504b03041400000000000000215ce6126f900b0000000b0000000d0002006173736574732f62622e62696e00006f74686572206173736574")
+          (cons 16320 "504b03041400000000000000215c6fb499290b0000000b0000000e0014006173736574732f706c75672e736f")
+          (cons 16384 "706c7567696e20626f6479")
+          (cons 32704 "504b03041400000000000000215c2eac8145100100001001000018000a006c69622f61726d36342d7638612f6c696267616d652e736f000000000000000000007f454c460201010000000000000000000300b70001000000000000000000000040")
+          (cons 32820 "4000380003000000000000000400000004000000c800000000000000c800010000000000c8000100000000001800000000000000180000000000000004000000000000000100000005")
+          (cons 32906 "0100000000000000010000000000e800000000000000e80000000000000000400000000000000100000006000000e800000000000000e800020000000000e8000200000000002800000000000000281000000000000000000100000000004f6c89a6c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dba")
+          (cons 49088 "504b03041400000000000000215c8c9d1d52100100001001000015000d006c69622f7838365f36342f6c696267616d652e736f")
+          (cons 49152 "7f454c4602010100000000000000000003003e0001000000000000000000000040")
+          (cons 49204 "4000380003000000000000000400000004000000c800000000000000c800010000000000c8000100000000001800000000000000180000000000000004000000000000000100000005")
+          (cons 49290 "0100000000000000010000000000e800000000000000e80000000000000000400000000000000100000006000000e800000000000000e800020000000000e8000200000000002800000000000000281000000000000000000100000000004f6c89a6c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dba504b010214001400080008000000215ce2fa431a18000000740000000b")
+          (cons 49470 "636c61737365732e646578504b010214001400000000000000215c")
+          (cons 49509 "04")
+          (cons 49523 "510000007265732f504b010214001400000000000000215c3d4b89eb0c0000000c0000000e")
+          (cons 49573 "730000007265736f75726365732e61727363504b010214001400000000000000215c42e398d90b0000000b0000000d")
+          (cons 49634 "0100006173736574732f61612e62696e504b010214001400000000000000215ce6126f900b0000000b0000000d")
+          (cons 49692 "370100006173736574732f62622e62696e504b010214001400000000000000215c6fb499290b0000000b0000000e")
+          (cons 49751 "c03f00006173736574732f706c75672e736f504b010214001400000000000000215c2eac8145100100001001000018")
+          (cons 49811 "c07f00006c69622f61726d36342d7638612f6c696267616d652e736f504b010214001400000000000000215c8c9d1d52100100001001000015")
+          (cons 49881 "c0bf00006c69622f7838365f36342f6c696267616d652e736f504b05060000000008000800e201000010c1"))))
+
+;; The base archive with edits.
+(def- archive ((edits (list (pair i64 str)))) -> str (w/patch (base) edits))
+
+;; What apk-error says of an archive, or "nil" when it accepts it. crc is the CRC-32C of the independently packed archive,
+;; so an error of the fixture itself cannot pass for a verdict.
+(def- verdict ((crc i64) (apk str)) -> str
+  (if (not (fx= (crc32c-str 0 apk 0 (len apk)) crc)) (error (cat "the fixture built another archive than " (str crc)))
+    (str (ac/apk-error apk))))
+
+(def- accepted () -> str
+  (cat
+    (w/check "base" (verdict 3064378861 (archive nil)) "nil")
+    (w/check "central-extra-5" (verdict 2940498399 (let ((apk (archive (list (cons 49869 "05") (cons 49918 "e7"))))) (cat (sub apk 0 49906) (w/raw "0000010041") (sub apk 49906 (len apk))))) "nil")
+    (w/check "central-comment-5" (verdict 1424301491 (let ((apk (archive (list (cons 49871 "05") (cons 49918 "e7"))))) (cat (sub apk 0 49906) "12345" (sub apk 49906 (len apk))))) "nil")
+    (w/check "comment-9" (verdict 3381341596 (cat (w/patch (archive (list (cons 49926 "09"))) (list (cons 49926 "09"))) "signed ok")) "nil")
+    (w/check "comment-65535" (verdict 4269078630 (cat (w/patch (archive (list (cons 49926 "ffff"))) (list (cons 49926 "ffff"))) (s/repeat "alien" 13107))) "nil")
+    (w/check "table-ends-at-272" (verdict 3258962806 (archive (list (cons 32718 "85c07456") (cons 32800 "68") (cons 32832 "4764819ebbd8f5122f4c6986a3c0ddfa1734516e8ba8c5e2ff1c39567390adcae704213e5b7895b20400000004000000c8") (cons 32888 "c800010000000000c8000100000000001800000000000000180000000000000004") (cons 32928 "01000000050000000000") (cons 32944 "0000010000000000000001") (cons 32962 "00") (cons 32970 "0000000000000040") (cons 32984 "0100000006000000e800000000000000e800020000000000e800020000000000280000000000000028100000000000000000010000000000") (cons 49785 "85c07456")))) "nil")
+    (w/check "segment-memory-equals-file" (verdict 2133241124 (archive (list (cons 32718 "ed972908") (cons 32985 "00") (cons 49785 "ed972908")))) "nil")
+    (w/check "segment-align-16384-both" (verdict 627612034 (archive (list (cons 32718 "e993debe") (cons 32993 "4000") (cons 49785 "e993debe")))) "nil")
+    (w/check "other-abi-any-machine" (verdict 2849337699 (archive (list (cons 49102 "9c3da6e9") (cons 49170 "28") (cons 49855 "9c3da6e9")))) "nil")))
+
+(def- directory () -> str
+  (cat
+    (w/check "cut-last-byte" (verdict 4073449015 (sub (archive nil) 0 49927)) "APK: not a ZIP archive")
+    (w/check "one-trailing-byte" (verdict 3691322608 (cat (archive nil) "!")) "APK: not a ZIP archive")
+    (w/check "disk-1" (verdict 3117397958 (archive (list (cons 49910 "01")))) "APK: damaged central directory")
+    (w/check "directory-disk-1" (verdict 1152038931 (archive (list (cons 49912 "01")))) "APK: damaged central directory")
+    (w/check "disk-count-7" (verdict 3032231452 (archive (list (cons 49914 "07")))) "APK: damaged central directory")
+    (w/check "directory-size-over" (verdict 2112933448 (archive (list (cons 49918 "e3")))) "APK: damaged central directory")
+    (w/check "directory-size-under" (verdict 4004532211 (archive (list (cons 49918 "e1")))) "APK: damaged central directory")
+    (w/check "count-7-of-8" (verdict 2894845437 (archive (list (cons 49914 "070007")))) "APK: damaged central directory")
+    (w/check "central-signature" (verdict 169608817 (archive (list (cons 49650 "51")))) "APK: damaged central directory")
+    (w/check "no-arm64-library" (verdict 2152937693 (archive (list (cons 32745 "3778") (cons 49826 "3778")))) "APK: no library under lib/arm64-v8a/")
+    (w/check "arm64-not-so" (verdict 2182679421 (archive (list (cons 32757 "78") (cons 49838 "78")))) "APK: no library under lib/arm64-v8a/")
+    (w/check "name-twice" (verdict 3210341202 (archive (list (cons 348 "6161") (cons 49703 "6161")))) "assets/aa.bin is in the archive twice")))
+
+(def- entries () -> str
+  (cat
+    (w/check "local-signature" (verdict 935805828 (archive (list (cons 311 "51")))) "assets/bb.bin has a damaged local header")
+    (w/check "local-flags" (verdict 2344978090 (archive (list (cons 318 "08")))) "assets/bb.bin has a damaged local header")
+    (w/check "local-method" (verdict 199383392 (archive (list (cons 319 "08")))) "assets/bb.bin has a damaged local header")
+    (w/check "local-name-length" (verdict 1277389519 (archive (list (cons 337 "0e")))) "assets/bb.bin has a damaged local header")
+    (w/check "local-name" (verdict 3533619992 (archive (list (cons 349 "63")))) "assets/bb.bin has a damaged local header")
+    (w/check "local-crc" (verdict 3938641017 (archive (list (cons 325 "a6")))) "assets/bb.bin has a damaged local header")
+    (w/check "local-packed" (verdict 3755399145 (archive (list (cons 329 "0c")))) "assets/bb.bin has a damaged local header")
+    (w/check "local-size" (verdict 3887305688 (archive (list (cons 333 "0c")))) "assets/bb.bin has a damaged local header")
+    (w/check "data-one-byte-past" (verdict 3740375220 (archive (list (cons 49102 "ef6c355d1101000011") (cons 49855 "ef6c355d1101000011")))) "lib/x86_64/libgame.so has a damaged local header")
+    (w/check "encrypted-bit-0" (verdict 2616674153 (archive (list (cons 6 "09") (cons 49432 "09")))) "classes.dex is encrypted")
+    (w/check "encrypted-bit-6" (verdict 3280812150 (archive (list (cons 6 "48") (cons 49432 "48")))) "classes.dex is encrypted")
+    (w/check "encrypted-bit-13" (verdict 3834811191 (archive (list (cons 7 "20") (cons 49433 "20")))) "classes.dex is encrypted")
+    (w/check "arm64-subfolder" (verdict 1158642570 (archive (list (cons 32751 "2f") (cons 49832 "2f")))) "lib/arm64-v8a/lib/ame.so is in a subfolder, where Android does not look for libraries")
+    (w/check "x86-subfolder" (verdict 3486481889 (archive (list (cons 49132 "2f") (cons 49899 "2f")))) "lib/x86_64/lib/ame.so is in a subfolder, where Android does not look for libraries")
+    (w/check "compressed-library" (verdict 679706571 (archive (list (cons 32712 "08") (cons 32722 "7600") (cons 32768 "ab77f5716362646480016686ed0c081e03830303267060b000aa830016283e01e59f80ea86d11250710924f52000926545319511857e01e5bd40730848960d459e0985d6808a6b08a09aeb9fd3b9ecf083bf52e621857dab4f3c6592b7892c9bbce1ec2b7615c7b8ea195b2fbde7d1744b6e98bb0b0000000000000000") (cons 32906 "00") (cons 32914 "00000000000000") (cons 32928 "00") (cons 32937 "00") (cons 32944 "000000000000000000") (cons 32960 "0000000000000000000000000000000000") (cons 32984 "0000") (cons 32994 "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000") (cons 49779 "08") (cons 49789 "7600")))) "lib/arm64-v8a/libgame.so is compressed, so Android cannot load it from the APK")
+    (w/check "stored-sizes-differ" (verdict 354431762 (archive (list (cons 333 "0c") (cons 49674 "0c")))) "assets/bb.bin is stored with two different sizes")
+    (w/check "library-off-by-1" (verdict 2464488964 (archive (list (cons 32732 "0b") (cons 32768 "007f454c46020101") (cons 32784 "000300b70001") (cons 32800 "0040") (cons 32820 "004000380003") (cons 32832 "000400000004000000c8") (cons 32848 "00c800010000000000c80001000000000018") (cons 32872 "0018") (cons 32880 "0004") (cons 32888 "000100000005") (cons 32906 "0001") (cons 32914 "00010000000000e8") (cons 32928 "00e8") (cons 32937 "00400000000000000100000006000000e8") (cons 32960 "00e800020000000000e80002000000000028") (cons 32984 "002810") (cons 32994 "000100000000004f6c89a6c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dba")))) "lib/arm64-v8a/libgame.so starts at offset 32769, which is not a multiple of 16384")
+    (w/check "library-at-8-kib" (verdict 2180085756 (archive (list (cons 32733 "20") (cons 32768 "00000000000000") (cons 32784 "0000000000") (cons 32800 "00") (cons 32820 "0000000000") (cons 32832 "000000000000000000") (cons 32848 "0000000000000000000000000000000000") (cons 32872 "00") (cons 32880 "00") (cons 32888 "0000000000") (cons 32906 "00") (cons 32914 "00000000000000") (cons 32928 "00") (cons 32937 "00") (cons 32944 "000000000000000000") (cons 32960 "0000000000000000000000000000000000") (cons 32984 "0000") (cons 32994 "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000") (cons 40960 "7f454c46020101") (cons 40976 "0300b70001") (cons 40992 "40") (cons 41012 "4000380003") (cons 41024 "0400000004000000c8") (cons 41040 "c800010000000000c80001000000000018") (cons 41064 "18") (cons 41072 "04") (cons 41080 "0100000005") (cons 41098 "01") (cons 41106 "010000000000e8") (cons 41120 "e8") (cons 41129 "40") (cons 41136 "0100000006000000e8") (cons 41152 "e800020000000000e80002000000000028") (cons 41176 "2810") (cons 41186 "0100000000004f6c89a6c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dba")))) "lib/arm64-v8a/libgame.so starts at offset 40960, which is not a multiple of 16384")
+    (w/check "plugin-at-4-bytes" (verdict 2573478874 (archive (list (cons 16348 "18") (cons 16384 "00000000706c7567696e20626f6479")))) "assets/plug.so starts at offset 16388, which is not aligned")
+    (w/check "table-at-2-bytes" (verdict 2022023338 (archive (list (cons 143 "03") (cons 160 "0000617273632d7461626c652d37")))) "resources.arsc starts at offset 162, which is not aligned")))
+
+(def- libraries () -> str
+  (cat
+    (w/check "no-program-headers" (verdict 3122712775 (archive (list (cons 32824 "00")))) "lib/arm64-v8a/libgame.so has a damaged program header table")
+    (w/check "library-63-bytes" (verdict 1270738088 (archive (list (cons 32722 "3f000000") (cons 32726 "3f000000") (cons 49789 "3f000000") (cons 49793 "3f000000")))) "lib/arm64-v8a/libgame.so is not a 64-bit little-endian ELF shared library")
+    (w/check "segment-offset-4-gib" (verdict 734559735 (archive (list (cons 32900 "01") (cons 32904 "ff3f0000")))) "lib/arm64-v8a/libgame.so has an ELF segment that a 16 KiB page cannot hold")
+    (w/check "segment-size-4-gib" (verdict 3033399116 (archive (list (cons 32980 "01") (cons 32988 "01")))) "lib/arm64-v8a/libgame.so has an ELF segment that a 16 KiB page cannot hold")
+    (w/check "elf-magic" (verdict 4154479432 (archive (list (cons 32718 "a579bed7") (cons 32771 "47") (cons 49785 "a579bed7")))) "lib/arm64-v8a/libgame.so is not a 64-bit little-endian ELF shared library")
+    (w/check "elf-32-bit" (verdict 817369347 (archive (list (cons 32718 "3b9b1da9") (cons 32772 "01") (cons 49785 "3b9b1da9")))) "lib/arm64-v8a/libgame.so is not a 64-bit little-endian ELF shared library")
+    (w/check "elf-big-endian" (verdict 1310314113 (archive (list (cons 32718 "ef9f44ba") (cons 32773 "02") (cons 49785 "ef9f44ba")))) "lib/arm64-v8a/libgame.so is not a 64-bit little-endian ELF shared library")
+    (w/check "elf-executable" (verdict 1060989116 (archive (list (cons 32718 "e5ddb28b") (cons 32784 "02") (cons 49785 "e5ddb28b")))) "lib/arm64-v8a/libgame.so is not a 64-bit little-endian ELF shared library")
+    (w/check "elf-version-2" (verdict 1869266374 (archive (list (cons 32718 "8ba48b41") (cons 32788 "02") (cons 49785 "8ba48b41")))) "lib/arm64-v8a/libgame.so has an unknown ELF version")
+    (w/check "elf-x86-64" (verdict 4024951616 (archive (list (cons 32718 "8c9d1d52") (cons 32786 "3e") (cons 49785 "8c9d1d52")))) "lib/arm64-v8a/libgame.so is not built for arm64")
+    (w/check "table-in-header" (verdict 742730597 (archive (list (cons 32718 "762e4352") (cons 32800 "38") (cons 49785 "762e4352")))) "lib/arm64-v8a/libgame.so has a damaged program header table")
+    (w/check "table-entry-55" (verdict 1836092867 (archive (list (cons 32718 "6513967c") (cons 32822 "37") (cons 49785 "6513967c")))) "lib/arm64-v8a/libgame.so has a damaged program header table")
+    (w/check "table-entry-57" (verdict 3945549029 (archive (list (cons 32718 "ef2a3dd3") (cons 32822 "39") (cons 49785 "ef2a3dd3")))) "lib/arm64-v8a/libgame.so has a damaged program header table")
+    (w/check "table-ends-at-273" (verdict 722381639 (archive (list (cons 32718 "0b9fb481") (cons 32800 "69") (cons 32832 "4764819ebbd8f5122f4c6986a3c0ddfa1734516e8ba8c5e2ff1c39567390adcae704213e5b7895b2cf0400000004000000c8") (cons 32888 "00c800010000000000c8000100000000001800") (cons 32913 "180000000000000004") (cons 32928 "00010000000500000000") (cons 32944 "0000000100000000000000010000000000e800000000000000e80000000000000000400000000000000400000006000000e800000000000000e800020000000000e8000200000000002800000000000000281000000000000000000100000000") (cons 49785 "0b9fb481")))) "lib/arm64-v8a/libgame.so has a damaged program header table")
+    (w/check "no-loadable-segment" (verdict 1550059202 (archive (list (cons 32718 "bb44e194") (cons 32888 "02") (cons 32944 "02") (cons 49785 "bb44e194")))) "lib/arm64-v8a/libgame.so has no loadable ELF segment")
+    (w/check "segment-align-8192" (verdict 2234716412 (archive (list (cons 32718 "0c6becde") (cons 32937 "20") (cons 49785 "0c6becde")))) "lib/arm64-v8a/libgame.so has an ELF segment that a 16 KiB page cannot hold")
+    (w/check "segment-align-49152" (verdict 1576596959 (archive (list (cons 32718 "00dd826c") (cons 32993 "c000") (cons 49785 "00dd826c")))) "lib/arm64-v8a/libgame.so has an ELF segment that a 16 KiB page cannot hold")
+    (w/check "segment-address-4096-off" (verdict 3447407635 (archive (list (cons 32718 "b21cc7ef") (cons 32961 "10") (cons 32969 "10") (cons 49785 "b21cc7ef")))) "lib/arm64-v8a/libgame.so has an ELF segment that a 16 KiB page cannot hold")
+    (w/check "segment-ends-at-273" (verdict 3307887682 (archive (list (cons 32718 "bb81b4ca") (cons 32976 "29") (cons 49785 "bb81b4ca")))) "lib/arm64-v8a/libgame.so has an ELF segment that a 16 KiB page cannot hold")
+    (w/check "segment-memory-231" (verdict 128980460 (archive (list (cons 32718 "2abbd984") (cons 32928 "e7") (cons 49785 "2abbd984")))) "lib/arm64-v8a/libgame.so has an ELF segment that a 16 KiB page cannot hold")
+    (w/check "segment-address-4-gib" (verdict 2560296596 (archive (list (cons 32722 "10400000") (cons 32726 "10400000") (cons 32896 "ff3f000000000000ff3f000001000000") (cons 32920 "0100000000000000") (cons 49789 "10400000") (cons 49793 "10400000")))) "lib/arm64-v8a/libgame.so has an ELF segment that a 16 KiB page cannot hold")
+    (w/check "segment-memory-4-gib" (verdict 2828474784 (archive (list (cons 32718 "23504d2c") (cons 32988 "01") (cons 49785 "23504d2c")))) "lib/arm64-v8a/libgame.so has an ELF segment that a 16 KiB page cannot hold")))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (accepted) (directory) (entries) (libraries))))

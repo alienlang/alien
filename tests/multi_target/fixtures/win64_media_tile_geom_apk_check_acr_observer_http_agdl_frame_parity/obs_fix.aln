@@ -1,0 +1,132 @@
+;;; acr_observer_http: all fifteen exports of the observer request checks and escapers. Raw bytes are given in hexadecimal, and
+;;; words of four bytes hold each special byte, because the escapers skip clean text one word at a time.
+(import acr_observer_http :as oh)
+(import str :as s)
+(import w :as w)
+
+;; What the query string q holds for a key.
+(def- param ((q str) (key str)) -> str
+  (match (oh/parse-unique-query-param q key)
+    ((oh/QpFound v) (cat "found " v))
+    ((oh/QpMissing) "missing")
+    ((oh/QpDuplicate) "duplicate")))
+
+(def- numbers () -> str
+  (cat
+    (w/check "decimal-2^60-1" (str (oh/parse-nonneg-i64 "1152921504606846975")) "1152921504606846975")
+    (w/check "decimal-2^60" (str (oh/parse-nonneg-i64 "1152921504606846976")) "-1")
+    (w/check "decimal-2^60+4" (str (oh/parse-nonneg-i64 "1152921504606846980")) "-1")
+    (w/check "decimal-00370" (str (oh/parse-nonneg-i64 "00370")) "370")
+    (w/check "decimal-9079" (str (oh/parse-nonneg-i64 "9079")) "9079")
+    (w/check "decimal-slash" (str (oh/parse-nonneg-i64 "4/7")) "-1")
+    (w/check "decimal-colon" (str (oh/parse-nonneg-i64 "4:7")) "-1")
+    (w/check "decimal-empty" (str (oh/parse-nonneg-i64 "")) "-1")
+    (w/check "positive-1" (str (oh/parse-pos-i64 "1")) "1")
+    (w/check "positive-0" (str (oh/parse-pos-i64 "0")) "-1")
+    (w/check "token-equal" (str (oh/const-time-eq-p "9f2c51d07be84a3694c1" "9f2c51d07be84a3694c1")) "t")
+    (w/check "token-last-byte" (str (oh/const-time-eq-p "9f2c51d07be84a3694c1" "9f2c51d07be84a3694c0")) "nil")
+    (w/check "token-longer" (str (oh/const-time-eq-p "9f2c51d07be84a3694c1" "9f2c51d07be84a3694c17")) "nil")
+    (w/check "token-both-empty" (str (oh/const-time-eq-p "" "")) "nil")))
+
+(def- origins () -> str
+  (cat
+    (w/check "origin-port-65535" (str (oh/origin-loopback-syntax-p "http://127.0.0.1:65535")) "t")
+    (w/check "origin-port-65536" (str (oh/origin-loopback-syntax-p "http://127.0.0.1:65536")) "nil")
+    (w/check "origin-port-1" (str (oh/origin-loopback-syntax-p "http://127.0.0.1:1")) "t")
+    (w/check "origin-port-0" (str (oh/origin-loopback-syntax-p "http://127.0.0.1:0")) "nil")
+    (w/check "origin-ip-8137" (str (oh/origin-loopback-syntax-p "http://127.0.0.1:8137")) "t")
+    (w/check "origin-name-8137" (str (oh/origin-loopback-syntax-p "http://localhost:8137")) "t")
+    (w/check "origin-ipv6-8137" (str (oh/origin-loopback-syntax-p "http://[::1]:8137")) "t")
+    (w/check "origin-ip-bare" (str (oh/origin-loopback-syntax-p "http://127.0.0.1")) "t")
+    (w/check "origin-name-bare" (str (oh/origin-loopback-syntax-p "http://localhost")) "t")
+    (w/check "origin-ipv6-bare" (str (oh/origin-loopback-syntax-p "http://[::1]")) "t")
+    (w/check "origin-absent" (str (oh/origin-loopback-syntax-p "")) "t")
+    (w/check "origin-https" (str (oh/origin-loopback-syntax-p "https://127.0.0.1:8137")) "nil")
+    (w/check "origin-other-loopback" (str (oh/origin-loopback-syntax-p "http://127.0.0.2:8137")) "nil")
+    (w/check "origin-no-port-digits" (str (oh/origin-loopback-syntax-p "http://127.0.0.1:")) "nil")
+    (w/check "origin-trailing-slash" (str (oh/origin-loopback-syntax-p "http://localhost:443/")) "nil")))
+
+(def- allowed () -> str
+  (cat
+    (w/check "allowed-ip" (str (oh/allowed-origin-p "http://127.0.0.1:4173" 4173)) "t")
+    (w/check "allowed-name" (str (oh/allowed-origin-p "http://localhost:4173" 4173)) "t")
+    (w/check "allowed-ipv6" (str (oh/allowed-origin-p "http://[::1]:4173" 4173)) "t")
+    (w/check "allowed-absent" (str (oh/allowed-origin-p "" 4173)) "t")
+    (w/check "allowed-port-65535" (str (oh/allowed-origin-p "http://localhost:65535" 65535)) "t")
+    (w/check "allowed-port-65536" (str (oh/allowed-origin-p "http://localhost:65536" 65536)) "nil")
+    (w/check "allowed-port-1" (str (oh/allowed-origin-p "http://localhost:1" 1)) "t")
+    (w/check "allowed-port-0" (str (oh/allowed-origin-p "http://localhost:0" 0)) "nil")
+    (w/check "allowed-ip-bare-80" (str (oh/allowed-origin-p "http://127.0.0.1" 80)) "t")
+    (w/check "allowed-name-bare-80" (str (oh/allowed-origin-p "http://localhost" 80)) "t")
+    (w/check "allowed-ipv6-bare-80" (str (oh/allowed-origin-p "http://[::1]" 80)) "t")
+    (w/check "allowed-foreign-80" (str (oh/allowed-origin-p "http://evil.example" 80)) "nil")
+    (w/check "allowed-bare-81" (str (oh/allowed-origin-p "http://localhost" 81)) "nil")
+    (w/check "allowed-other-port" (str (oh/allowed-origin-p "http://localhost:4174" 4173)) "nil")
+    (w/check "allowed-port-04173" (str (oh/allowed-origin-p "http://localhost:04173" 4173)) "nil")))
+
+(def- hosts () -> str
+  (cat
+    (w/check "host-port-65535" (str (oh/host-header-ok-p t "localhost:65535")) "t")
+    (w/check "host-port-65536" (str (oh/host-header-ok-p t "localhost:65536")) "nil")
+    (w/check "host-port-1" (str (oh/host-header-ok-p t "localhost:1")) "t")
+    (w/check "host-port-0" (str (oh/host-header-ok-p t "localhost:0")) "nil")
+    (w/check "host-ip-9229" (str (oh/host-header-ok-p t "127.0.0.1:9229")) "t")
+    (w/check "host-ipv6-9229" (str (oh/host-header-ok-p t "[::1]:9229")) "t")
+    (w/check "host-upper-case" (str (oh/host-header-ok-p t "LOCALHOST:9229")) "t")
+    (w/check "host-name-bare" (str (oh/host-header-ok-p t "localhost")) "t")
+    (w/check "host-dot-80" (str (oh/host-header-ok-p t "localhost.80")) "nil")
+    (w/check "host-foreign" (str (oh/host-header-ok-p t "attacker.example")) "nil")
+    (w/check "host-empty" (str (oh/host-header-ok-p t "")) "nil")
+    (w/check "host-absent" (str (oh/host-header-ok-p nil "")) "t")))
+
+(def- params () -> str
+  (cat
+    (w/check "param-after-bare-other" (param "abc&pid=42" "pid") "found 42")
+    (w/check "param-middle" (param "tab=7&pid=42&view=a=b" "pid") "found 42")
+    (w/check "param-last-with-equals" (param "tab=7&pid=42&view=a=b" "view") "found a=b")
+    (w/check "param-bare" (param "tab=7&live&pid=42" "live") "found ")
+    (w/check "param-suffix-of-name" (param "tab=7&pid=42&view=a=b" "id") "missing")
+    (w/check "param-prefix-of-name" (param "tab=7&pid=42&view=a=b" "pi") "missing")
+    (w/check "param-twice" (param "pid=42&tab=7&pid=43" "pid") "duplicate")
+    (w/check "param-twice-bare" (param "pid=42&tab=7&pid" "pid") "duplicate")))
+
+(def- json () -> str
+  (cat
+    (w/check "json-backspace" (oh/json-escape-str (w/raw "6162086364")) "ab\\bcd")
+    (w/check "json-form-feed" (oh/json-escape-str (w/raw "61620c6364")) "ab\\fcd")
+    (w/check "json-line-feed" (oh/json-escape-str (w/raw "61620a6364")) "ab\\ncd")
+    (w/check "json-return" (oh/json-escape-str (w/raw "61620d6364")) "ab\\rcd")
+    (w/check "json-tab" (oh/json-escape-str (w/raw "6162096364")) "ab\\tcd")
+    (w/check "json-quote-in-word" (oh/json-escape-str (w/raw "73616964202279657322207477696365")) "said \\\"yes\\\" twice")
+    (w/check "json-backslash-in-word" (oh/json-escape-str (w/raw "433a5c6c6f67735c72756e37")) "C:\\\\logs\\\\run7")
+    (w/check "json-control-in-word" (oh/json-escape-str (w/raw "616263641f6566676801696a")) "abcd\\u001fefgh\\u0001ij")
+    (w/check "json-31-escaped" (s/bytes-to-hex (oh/json-escape-str (w/raw "6b1f"))) "6b5c7530303166")
+    (w/check "json-32-plain" (oh/json-escape-str (w/raw "6b20")) "k ")
+    (w/check "json-127-plain" (s/bytes-to-hex (oh/json-escape-str (w/raw "6b7f"))) "6b7f")
+    (w/check "json-cent-sign" (s/bytes-to-hex (oh/json-escape-str (w/raw "6bc2a2"))) "6bc2a2")
+    (w/check "json-long-runs" (oh/json-escape-str (w/raw "3031323334353637383961626322303132333435363738396162636465665c7461696c206f662074657874")) "0123456789abc\\\"0123456789abcdef\\\\tail of text")
+    (w/check "json-quoted" (oh/json-str "pid \"42\"") "\"pid \\\"42\\\"\"")))
+
+(def- html () -> str
+  (cat
+    (w/check "html-amp-second" (oh/html-escape-str "a&bcd") "a&amp;bcd")
+    (w/check "html-lt-second" (oh/html-escape-str "a<bcd") "a&lt;bcd")
+    (w/check "html-gt-second" (oh/html-escape-str "a>bcd") "a&gt;bcd")
+    (w/check "html-quote-second" (oh/html-escape-str "a\"bcd") "a&quot;bcd")
+    (w/check "html-apostrophe-second" (oh/html-escape-str "a'bcd") "a&#39;bcd")
+    (w/check "html-amp" (oh/html-escape-str "ab&cd") "ab&amp;cd")
+    (w/check "html-lt" (oh/html-escape-str "ab<cd") "ab&lt;cd")
+    (w/check "html-gt" (oh/html-escape-str "ab>cd") "ab&gt;cd")
+    (w/check "html-quote" (oh/html-escape-str "ab\"cd") "ab&quot;cd")
+    (w/check "html-apostrophe" (oh/html-escape-str "ab'cd") "ab&#39;cd")
+    (w/check "html-quotes-in-words" (oh/html-escape-str "id=\"p7\" x=\"42\"") "id=&quot;p7&quot; x=&quot;42&quot;")
+    (w/check "html-apostrophe-in-word" (oh/html-escape-str "it's & that's") "it&#39;s &amp; that&#39;s")
+    (w/check "html-gt-in-word" (oh/html-escape-str "if a>b then a<c") "if a&gt;b then a&lt;c")
+    (w/check "html-neighbors-plain" (oh/html-escape-str "#%(=?;ab") "#%(=?;ab")
+    (w/check "html-long-runs" (oh/html-escape-str "0123456789abc<0123456789abcdef>tail of text") "0123456789abc&lt;0123456789abcdef&gt;tail of text")
+    (w/check "hex-9-and-a" (oh/bytes-to-hex (w/raw "09909aa90aa0")) "09909aa90aa0")
+    (w/check "hex-letters" (oh/bytes-to-hex (w/raw "dead7f80fb")) "dead7f80fb")
+    (w/check "hex-nibble-order" (oh/bytes-to-hex (w/raw "12345768")) "12345768")))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (numbers) (origins) (allowed) (hosts) (params) (json) (html))))
