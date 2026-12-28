@@ -241,8 +241,9 @@
   (let* ((rt-bin (sh/path-join tmpdir "alien-ml-rt"))
          (rt-asan-bin (sh/path-join tmpdir "alien-ml-rt-asan"))
          (mock-so (sh/path-join tmpdir "mock_libcuda.so"))
-         (_b1 (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil)))
+         (rt-bin (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil)))
          (b2 (rt/rt-build-daemon rt-asan-bin t))
+         (rt-asan-bin (if (eq (car b2) 'ok) (cdr b2) rt-asan-bin))
          (asan-ok (if (eq (car b2) 'no-sanitizer)
                     (progn
                       (print (cat "[SKIP] M2a-6 ASan/UBSan gate: " (cdr b2)))

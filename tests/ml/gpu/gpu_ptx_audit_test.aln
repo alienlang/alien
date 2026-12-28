@@ -736,8 +736,7 @@
                (let* ((rt-bin (if (sh/exec-p "build/alien-ml-rt")
                                 "build/alien-ml-rt"
                                 (let ((b (sh/path-join tmpdir "alien-ml-rt")))
-                                  (assert-ok "build alien-ml-rt" (rt/rt-build-daemon b nil))
-                                  b)))
+                                  (assert-ok "build alien-ml-rt" (rt/rt-build-daemon b nil)))))
                       (gpu-try (rt/rt-start-device rt-bin "cuda" 0)))
                  (if (not (eq (car gpu-try) 'ok))
                    (if require-gpu-p

@@ -934,7 +934,7 @@
 
   ;; Compiles ext/ml/alien_ml_rt.c (a repo build to alien-ml-rt-native, never over make's packed alien-ml-rt), reusing a binary
   ;; whose source hash and SHA-256 match the sidecar. Returns `(ok . path)`, `(no-cc|no-sanitizer . reason)`, or `(err . msg)`.
-  (def build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
+  (def- legacy-build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((is-repo (and (sh/dir-p out-or-repo) (rt-repo-root-p out-or-repo)))
            (repo-root (if is-repo out-or-repo "."))
            (src-dir (if is-repo (sh/path-join out-or-repo "ext/ml") "ext/ml"))
@@ -962,4 +962,60 @@
                 sel
                 (let ((_mk (if is-repo (sh/mkdir-p bdir) nil)))
                   (build-and-publish (cdr sel) repo-root src-dir src-path out-path
-                                     sidecar-path src-hash asan-p gen-ptx-p))))))))))
+                                     sidecar-path src-hash asan-p gen-ptx-p)))))))))
+
+  ;; Invoke the existing builder without changing cwd: local build/ and relative overrides still
+  ;; belong to the caller, and bare ALIEN_CC names still use the builder's PATH lookup.
+  (def- run-pure-builder ((root str) (cli str) (out str) (ar str) (mode str)) -> (pair sym any) (!fs-ro !exec)
+    (let* ((r (sh/exec-cmd (list ar "--lib-dir" (sh/path-join root "lib")
+                                "--lib-dir" (sh/path-join root "ext/ml/rt_aln")
+                                cli "--repo" root "--out" out "--kind" "daemon") ""))
+           (prefix (cat "rt-build-daemon: ALIEN_ML_PURE_RT=" mode ": Pure-Alien builder ")))
+      (cond
+        ((not (fx= (at r 0) 0))
+         (cons 'err (cat prefix "failed (rc " (str (at r 0)) "): " (s/trim (cat (at r 2) (at r 1))))))
+        ((not (equal (at r 1) (cat "[PASS] runtime build: " out "\n")))
+         (cons 'err (cat prefix "returned unexpected output: " (at r 1))))
+        ((not (user-exec-p out)) (cons 'err (cat prefix "did not publish an executable at " out)))
+        (t (cons 'ok out)))))
+
+  ;; A directory is a checkout argument only when it carries the legacy source or Pure-Alien builder.
+  (def- pure-checkout-p ((path str)) -> bool !fs-ro
+    (and (sh/dir-p path)
+         (or (rt-repo-root-p path) (sh/file-p (sh/path-join path "ext/ml/rt_aln/builder/runtime_build_pure.aln")))))
+
+  ;; Canonicalize checkout directories physically, but preserve the explicit output's directory
+  ;; chain so the builder can reject symlinks there. Every explicit Pure-Alien name gets its own suffix.
+  (def- pure-build-daemon ((arg str) (mode str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let* ((checkout (pure-checkout-p arg)) (repo (if checkout arg "."))
+           (root (or (sh/realpath-existing repo) (resolve-physical-dir repo)))
+           (entry (sh/path-join root "ext/ml/rt_aln/wire/cli_entry.aln"))
+           (cli (sh/path-join root "ext/ml/rt_aln/builder/runtime_build.aln"))
+           (available (and (stringp root) (sh/file-p entry) (sh/file-p cli)
+                           (sh/file-p (sh/path-join root "ext/ml/rt_aln/builder/runtime_build_pure.aln"))))
+           (ar (if available (find-alien-run root) nil)))
+      (cond
+        ((and (equal mode "auto") (null ar)) (legacy-build-daemon arg nil))
+        ((not available) (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=1: missing Pure-Alien entry point or builder: " entry "; refusing silent C fallback")))
+        ((null ar) (cons 'err "rt-build-daemon: ALIEN_ML_PURE_RT=1: alien-run not found; refusing silent C fallback"))
+        ((and (not checkout) (or (equal arg "") (s/ends-with arg "/") (sh/dir-p arg)))
+         (cons 'err (cat "rt-build-daemon: invalid Pure-Alien daemon output path: " arg)))
+        (t (let ((out (if checkout (sh/path-join root "ext/ml/build/alien-ml-rt-pure")
+                         (sh/path-join root (cat arg "-pure")))))
+             (run-pure-builder root cli out ar mode))))))
+
+  ;; Unset, empty and "0" keep the C daemon. "auto" uses Pure-Alien only when available,
+  ;; and a started Pure-Alien build never falls back to C, even on failure. The C build refuses an explicit
+  ;; "-pure" output so it can never overwrite a Pure-Alien binary.
+  (def build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((mode (sh/getenv-or "ALIEN_ML_PURE_RT" "")))
+      (cond
+        ((and (or (equal mode "") (equal mode "0"))
+              (s/ends-with out-or-repo "-pure") (not (pure-checkout-p out-or-repo)))
+         (cons 'err (cat "rt-build-daemon: ALIEN_ML_PURE_RT=0 refuses explicit Pure-Alien output path: " out-or-repo)))
+        ((or (equal mode "") (equal mode "0") (and asan-p (equal mode "auto")))
+         (legacy-build-daemon out-or-repo asan-p))
+        ((and asan-p (equal mode "1"))
+         (cons 'no-sanitizer "rt-build-daemon: ALIEN_ML_PURE_RT=1 selects the C-sanitizer-free Pure-Alien daemon; refusing the legacy C build"))
+        ((or (equal mode "1") (equal mode "auto")) (pure-build-daemon out-or-repo mode))
+        (t (cons 'err (cat "ALIEN_ML_PURE_RT must be unset, empty, \"0\", \"1\", or \"auto\", got \"" mode "\"")))))))

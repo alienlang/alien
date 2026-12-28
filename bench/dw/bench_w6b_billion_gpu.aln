@@ -121,7 +121,8 @@
          (off (int (f64 (req-env "DW_ROW_OFF"))))
          (nr (int (f64 (req-env "DW_ROW_N"))))
          (spath (req-env "DW_SOCK"))
-         (rt-bin "/tmp/alien-dw-w6b-ml-rt")
+         (env-rt (sh/getenv "DW_W6B_RT_BIN"))
+         (rt-bin (if (and (stringp env-rt) (fx> (len env-rt) 0)) env-rt "/tmp/alien-dw-w6b-ml-rt"))
          (ctx (match (ge/dw-gpu-open rt-bin "cuda" g 512)
                 ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
          (sh (match (gm/dw-mgpu-synth-one-shard ctx off nr)
@@ -214,7 +215,7 @@
         (run-radix-topn-lp fds ng (fx- shf 8) nlo nhi2 (fx- rem-k ab) (fx+ ab-tot ab) k-tot)))))
 
 ;; Spawn `ng` GPU worker processes starting at device `gbase` in parallel via `env` + self binary.
-(def- spawn-all-lp ((bin str) (tag str) (gbase i64) (ng i64) (base i64) (rem i64) (g i64)
+(def- spawn-all-lp ((bin str) (rt-bin str) (tag str) (gbase i64) (ng i64) (base i64) (rem i64) (g i64)
                     (pids (pvec i64)) (paths (pvec str)))
                    -> (pair (pvec i64) (pvec str)) (!io !fs !exec !try)
   (if (fx>= g ng)
@@ -223,10 +224,10 @@
            (sp (cat "/tmp/alien-dw-w6b-" tag "-g" (str did) ".sock"))
            (off (fx+ (fx* g base) (if (fx< g rem) g rem)))
            (nr (fx+ base (if (fx< g rem) 1 0)))
-           (pr (proc-spawn (list "/usr/bin/env" (cat "DW_GPU_ID=" (str did))
+           (pr (proc-spawn (list "/usr/bin/env" (cat "DW_W6B_RT_BIN=" rt-bin) (cat "DW_GPU_ID=" (str did))
                                  (cat "DW_ROW_OFF=" (str off)) (cat "DW_ROW_N=" (str nr))
                                  (cat "DW_SOCK=" sp) bin "--call" "worker"))))
-      (spawn-all-lp bin tag gbase ng base rem (fx+ g 1) (pvec-push pids pr) (pvec-push paths sp)))))
+      (spawn-all-lp bin rt-bin tag gbase ng base rem (fx+ g 1) (pvec-push pids pr) (pvec-push paths sp)))))
 
 ;; Wait for worker READY line on stdout, then connect immediately to its AF_UNIX socket.
 (def- connect-all-lp ((pids (pvec i64)) (paths (pvec str)) (i i64) (n i64) (acc (pvec i64)))
@@ -283,8 +284,7 @@
 
 ;; Run Wave 6B live 1,000,000,000-row TRUE-PARALLEL Multi-GPU A100 benchmark!
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((rt-bin "/tmp/alien-dw-w6b-ml-rt")
-         (_bld (match (ge/dw-gpu-build-daemon rt-bin)
+  (let* ((rt-bin (match (ge/dw-gpu-build-daemon "/tmp/alien-dw-w6b-ml-rt")
                  ((res/Ok p) p) ((res/Err e) (error (s/dw-err-msg e)))))
          (bin (req-env "DW_W6B_BIN"))
          (gbase (opt-env-i64 "DW_GPU_BASE" 0))
@@ -299,7 +299,7 @@
          (s-load (match (ge/dw-gpu-ht-build (i32-vec-make 10 1) (f64-vec-make 10 1.0) 16)
                    ((res/Err _) t) ((res/Ok _) nil)))
          (t-boot0 (sys-time-ns))
-         (sp (spawn-all-lp bin tag gbase ng base rem 0 (pvec-empty) (pvec-empty)))
+         (sp (spawn-all-lp bin rt-bin tag gbase ng base rem 0 (pvec-empty) (pvec-empty)))
          (pids (car sp))
          (paths (cdr sp))
          (fds (connect-all-lp pids paths 0 ng (pvec-empty)))

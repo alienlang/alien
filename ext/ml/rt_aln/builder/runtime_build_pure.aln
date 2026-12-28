@@ -482,18 +482,26 @@
   (def- usage () -> str
     (cat "usage: runtime_build.aln --verify --daemon PATH --lib PATH\n"
          "       runtime_build.aln --build REPO_ROOT OUT_DIR\n"
-         "Build publishes the verified pair in OUT_DIR/current."))
+         "       runtime_build.aln --repo ROOT --out PATH --kind daemon|shared\n"
+         "--build publishes the verified pair in OUT_DIR/current."))
 
   ;; Use the same result and process exit convention for read-only verification and atomic publication.
   (def- show-result ((result BuildResult)) -> i64 !io
     (if (eq (car result) 'ok) (progn (print (cat "[PASS] runtime build: " (cdr result))) 0)
       (progn (print-err (cat "[FAIL] " (cdr result))) 1)))
 
-  ;; Dispatch the standalone command using the same exported build and verify functions.
+  ;; Reject missing and option-like values before any single-artifact build starts.
+  (def- cli-path-p ((path str)) -> bool
+    (and (not (equal path "")) (not (s/starts-with path "--"))))
+
+  ;; Dispatch the standalone command using the same build and verify functions.
   (def run-cli ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
     (let ((mode (car args)))
       (cond ((equal args '("--help")) (print (usage)) 0)
             ((and (equal mode "--verify") (fx= (len args) 5) (equal (nth 1 args) "--daemon") (equal (nth 3 args) "--lib"))
              (show-result (verify-pair (nth 2 args) (nth 4 args))))
             ((and (equal mode "--build") (fx= (len args) 3)) (show-result (build-pair (nth 1 args) (nth 2 args))))
+            ((and (equal mode "--repo") (fx= (len args) 6) (equal (nth 2 args) "--out") (equal (nth 4 args) "--kind")
+                  (cli-path-p (nth 1 args)) (cli-path-p (nth 3 args)) (member (nth 5 args) '("daemon" "shared")))
+             (show-result (build (nth 1 args) (nth 3 args) (equal (nth 5 args) "shared"))))
             (t (print-err (usage)) 2)))))

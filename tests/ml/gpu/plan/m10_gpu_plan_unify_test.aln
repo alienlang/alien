@@ -804,7 +804,7 @@
       ((not (eq (car b) 'ok))
        (check (cat "ASan daemon build: " (str (cdr b))) nil))
       (t
-       (let* ((launcher (build-mock-launcher! tmpdir asan-bin mock-so "1" "m10_mock_cuda_asan"))
+       (let* ((launcher (build-mock-launcher! tmpdir (str (cdr b)) mock-so "1" "m10_mock_cuda_asan"))
               (sess (expect-ok "asan cuda session" (rt/rt-start launcher "cuda")))
               (_eg (cuda-emb-eager! sess))
               (_pc (cuda-plan-capture! sess))

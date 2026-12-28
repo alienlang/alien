@@ -206,7 +206,10 @@
           (let (((out1 !i64-vec) (put out i (cdr opt)))) (unpack-i64-loop raw out1 (fx+ i 1) n))))))
   ;; Builds or validates the cached daemon at a binary path or under a repository root: `(ok . path)`, `(err . msg)`
   ;; for a real build failure, or `(no-cc . msg)` / `(no-sanitizer . reason)` (asan-p) when the host lacks a C11
-  ;; compiler or sanitizer runtimes, which a test reports as [SKIP], never as a pass.
+  ;; compiler or sanitizer runtimes, which a test reports as [SKIP], never as a pass. ALIEN_ML_PURE_RT selects the
+  ;; builder: unset, empty and "0" keep the C daemon, "1" selects the Pure-Alien daemon, and "auto" uses Pure-Alien
+  ;; when available (an ASan Pure build is refused). A Pure-Alien explicit output is published at "<arg>-pure" and a
+  ;; checkout at "ext/ml/build/alien-ml-rt-pure", so callers must launch the returned path, not the requested arg.
   (def rt-build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (builder/build-daemon out-or-repo asan-p))
   ;; Closes child stdin and reaps a failed daemon process without deadlocking.

@@ -1811,8 +1811,8 @@
            (xa-try
              (lambda ()
                (test-gate-m6-1-catalog! tmpdir)
-               (let ((rt-bin (sh/path-join tmpdir "alien-ml-rt")))
-                 (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil))
+               (let* ((rt-bin (sh/path-join tmpdir "alien-ml-rt"))
+                      (rt-bin (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil))))
                  (test-gate-m6-2-mock-cuda-cublas! tmpdir rt-bin)
                  (test-gate-m6-3-guides! tmpdir)
                  (test-gate-m6-4-live-silicon! rt-bin require-gpu-p)
