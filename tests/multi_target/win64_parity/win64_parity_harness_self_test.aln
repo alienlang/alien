@@ -55,6 +55,10 @@
   (patch (patch (patch (patch (patch (tiny-exe) 208 (cat (bytes-u32 4352) (bytes-u32 40))) 768 (cat (bytes-u32 4416) (zero-bytes 8) (bytes-u32 4448) (bytes-u32 4416)))
            832 (u64 4512)) 864 dll) 930 "Sleep"))
 
+;; `importing` for kernel32 and after it another DLL with the same function: its descriptor is at 788, its name at 896.
+(def- beside-kernel32 ((dll str)) -> str
+  (patch (patch (patch (importing "kernel32.dll") 212 (bytes-u32 60)) 788 (cat (bytes-u32 4416) (zero-bytes 8) (bytes-u32 4480) (bytes-u32 4416))) 896 dll))
+
 ;; Offset of the first section header from i on that has relocations.
 (def- reloc-header ((obj str) (i i64)) -> i64 (if (fx> (rd-u16 obj (fx+ i 32)) 0) i (reloc-header obj (fx+ i 40))))
 
@@ -89,14 +93,17 @@
        (all? h/amd64-coff? nil (list (tiny-coff "malloc") (tiny-coff "printf") (tiny-coff "__imp_fo") (tiny-coff "_exit") (tiny-coff "?new@@") (tiny-coff "")))))
 
 ;; The program check must accept a program, also when the names of its DLLs are in another case. It must reject an empty file, a cut
-;; one, an object, another machine, a DLL, a C runtime in any case, and bad entry points (104), section flags (364), alignments
-;; (120, 124), image and header sizes (144, 148) and places of the section (340, 344, 348). It must reject import tables that are
-;; absent (208, 212), outside the file, zeroed (768) or without functions (832), and anything in the directory of delayed imports
-;; (304, 308), whether that leads to a table or not.
+;; one, an object, another machine, a DLL, a C runtime in any case, alone or after kernel32, and bad entry points (104), section
+;; flags (364), alignments (120, 124), image and header sizes (144, 148) and places of the section (340, 344, 348). It must reject
+;; import tables that are absent (208, 212), outside the file, zeroed (768) or without functions (832), and anything in the
+;; directory of delayed imports (304, 308), whether that leads to a table or not.
 (def- exe-check-ok () -> bool
   (let ((good (importing "KERNEL32.dll")))
     (and (all? h/amd64-exe? t (list good (importing "WS2_32.dll") (importing "kernel32.dll") (importing "KERNEL32.DLL") (importing "Bcrypt.DLL") (importing "API-MS-Win-Core-Synch-L1-2-0")))
          (all? h/amd64-exe? nil (list (importing "msvcrt.dll") (importing "MSVCRT.DLL") (importing "ucrtbase.dll") (importing "VCRUNTIME140.dll") (importing "kernel32.dll.x")))
+         (h/amd64-exe? (beside-kernel32 "WS2_32.dll"))
+         (all? (lambda ((dll str)) -> bool (or (h/amd64-exe? (importing dll)) (h/amd64-exe? (beside-kernel32 dll)))) nil
+           (list "msvcr120.dll" "msvcp140.dll" "api-ms-win-crt-stdio-l1-1-0.dll" "libgcc_s_seh-1.dll" "libc++.dll" "libunwind.dll" "libwinpthread-1.dll"))
          (all? h/amd64-exe? nil (list "" (sub good 0 (fx- (len good) 1)) (tiny-coff "Sleep") (patch good 68 (enc-u16 43620)) (patch good 86 (enc-u16 8227)) (patch good 88 (enc-u16 267))))
          (all? h/amd64-exe? nil (list (tiny-exe) (patch good 768 (zero-bytes 20)) (patch good 832 (zero-bytes 8)) (patch good 208 (zero-bytes 8))))
          (all? h/amd64-exe? nil
@@ -117,9 +124,12 @@
 ;; Each of these programs has one fault that only one test can see. Below a page, a section must have the same place in the file as
 ;; in memory, and the alignment in memory must be that in the file. With headers of 1024 bytes, data at 512 lies in them. A
 ;; program needs the flag of an executable file (2 in 86), and its entry section that of executable memory (536870912 in 364).
+;; With a section of three bytes in memory (336), its last byte may be the entry point (104), but not the next one, which is
+;; still in the file.
 (def- image-check-ok () -> bool
-  (let ((good (importing "KERNEL32.dll")))
-    (and (all? h/amd64-exe? t (list (low 512 512) (patch good 86 (enc-u16 34)) (patch good 364 (bytes-u32 536870912))))
+  (let* ((good (importing "KERNEL32.dll")) (short (patch good 336 (bytes-u32 3))))
+    (and (all? h/amd64-exe? t (patches short (list (cons 104 4096) (cons 104 4098)))) (not (h/amd64-exe? (patch short 104 (bytes-u32 4099))))
+         (all? h/amd64-exe? t (list (low 512 512) (patch good 86 (enc-u16 34)) (patch good 364 (bytes-u32 536870912))))
          (all? h/amd64-exe? nil (list (low 512 1024) (low 1024 1024) (low 2048 2048) (patch good 86 (enc-u16 33)) (patch good 148 (bytes-u32 1024))))
          (all? h/amd64-exe? nil (patches good (list (cons 364 1073741856) (cons 364 3221225472) (cons 364 32) (cons 344 1024) (cons 348 1024) (cons 348 0)))))))
 
@@ -145,10 +155,12 @@
   (or (null rows)
       (let ((r (car rows))) (and (eq (h/skips-fatal? (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)) (nth 4 r)) (policy-ok (cdr rows))))))
 
-;; Rows for policy-ok. Only CI=true exempts a missing tool from ALIEN_NO_SKIP, and it never overrides an explicit request.
+;; Rows for policy-ok. Only CI=true exempts a missing tool from ALIEN_NO_SKIP, and it never overrides an explicit request. CI=TRUE is
+;; another value, and ALIEN_NO_SKIP=yes means yes.
 (def- policy-rows () -> (list (list any))
   (list (list nil "" "" "" nil) (list t "" "" "true" t) (list t "0" "0" "" t) (list nil "1" "" "true" t) (list nil "0" "1" "true" nil) (list nil "" "1" "" t)
-    (list nil "" "1" "1" t) (list nil "" "" "1" t) (list nil "" "0" "true" nil) (list nil "" "1" "false" t) (list nil "false" "false" "false" nil)))
+    (list nil "" "1" "1" t) (list nil "" "" "1" t) (list nil "" "0" "true" nil) (list nil "" "1" "false" t) (list nil "false" "false" "false" nil)
+    (list nil "" "yes" "" t) (list nil "" "1" "TRUE" t)))
 
 ;; True when each row (value of ALIEN_MT_JOBS, processors, expected) agrees with the number of compilers.
 (def- jobs-ok ((rows (list (list any)))) -> bool

@@ -1,302 +1,54 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/platforms/win64_raft_graphql_query_parity_test.aln -- Raft, GraphQL, JMESPath and data formats print
+;;; tests/multi_target/win64_parity/win64_raft_graphql_query_parity_test.aln -- Raft, GraphQL, JMESPath and data formats print
 ;;; the same bytes on Linux and Windows x64
 ;;; The programs in fixtures/win64_raft_graphql_query_parity print whole transcripts of pure libraries: seeded Raft clusters
 ;;; tick by tick with partitions, crashes and lost messages, wire frames, parsed and executed GraphQL, JMESPath results, CBOR,
 ;;; MessagePack, Protocol Buffers and TOML, and the errors of each for malformed input. Answers that are known independently
 ;;; are checked inside the programs. Here the output on Linux at -O1 is compared byte for byte with Linux at -O2 and with
 ;;; stock Windows programs at -O1 and -O2.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_raft_graphql_query_parity_test.aln [--no-skip]
-;;; Every program is always compiled for both targets, and the Linux programs always run. Without a linker or a runner for
-;;; Windows programs, only linking or running those is skipped. --no-skip, or ALIEN_NO_SKIP=1 outside CI, makes that a
-;;; failure. Hosted CI sets CI=true and ALIEN_NO_SKIP=1 but has no Wine, so there it stays a skip.
-;;; Env: WIN64_RUN, ALIEN_WINE or WINE (runner, else wine on PATH), WINESERVER (else the one beside the runner or on PATH),
-;;; WIN64_LINK (run as `$WIN64_LINK <obj> <exe>`), or LLD_LINK (else lld-link on PATH) with WIN64_IMPORT_LIBS (space-separated
-;;; files, else the MinGW import libraries). A variable that is set but names nothing usable is an error, never a skip.
-;;; Wine always runs in a new prefix inside the scratch directory, so the prefix of the caller is never touched. Its server is
-;;; stopped and awaited before both are removed.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_raft_graphql_query_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
+;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
+;;; objects are always compiled and checked.
 
-(import mt_test_helpers :only (first-exe mingw-import-libs tally3-check tally3-skip-reason which-or-empty))
-(import pe :as pe)
-(import result :as res)
+(import mt_test_helpers :only (tally3-check))
 (import sh :as sh)
-(import str :as s)
+(import win64_parity_harness :as h)
 
-;; A program for sh/run-parallel: name, command, environment, input and time limit in seconds.
-(type Job (tuple str (list str) (? (list (pair str (? str)))) (? str) i64))
-
-;; What sh/run-parallel returns: name, exit code, output, errors and duration.
-(type Done (tuple str i64 str str i64))
-
-;; Runner, its Wine server, linker command and import libraries (none for a wrapper), and what is missing or "".
-(struct Tools (runner str) (server str) (linker (list str)) (libs (list str)) (no-linker str) (no-runner str))
-
-;; One build of a program.
-(struct Build (name str) (opt str) (win bool))
-
-;; Programs in the fixture directory, slowest compile first.
+;; Programs of this suite, slowest compile first.
 (def- programs () -> (list str) (list "formats" "graphql" "jmespath" "raft" "replica"))
 
 ;; Directory of the programs.
 (def- fixtures () -> str "tests/multi_target/fixtures/win64_raft_graphql_query_parity")
 
-;; ---- Tools ----
+;; Damaged copies of an output that `h/tampered-ok` does not have: one changed bit before the last line, a lost carriage return if there is
+;; one, a lost first line, one more byte, and nothing.
+(def- damaged ((out str)) -> (list str)
+  (let* ((n (len out)) (i (fx- n 12)) (nl (string-find out "\n" 0)) (crlf (string-find out "\r\n" 0)))
+    (append (if (fx< crlf 0) nil (list (cat (sub out 0 crlf) (sub out (fx+ crlf 1) n))))
+      (list (cat (sub out 0 i) (bytes-byte (fxxor (byte out i) 1)) (sub out (fx+ i 1) n)) (sub out (fx+ nl 1) n) (cat out "\n") ""))))
 
-;; Absolute path of a tool given as a path or as a name on PATH, or "". Links are kept, because lld acts on its own name.
-(def- tool ((name str)) -> str (!fs-ro !exec)
-  (cond ((equal name "") "") ((s/contains name "/") (first-exe (list (sh/path-join (sh/cwd) name)))) (t (which-or-empty name))))
+;; True when the comparison refuses each of the texts.
+(def- refused? ((out str) (texts (list str))) -> bool
+  (or (null texts) (and (not (h/same-bytes? out (car texts))) (refused? out (cdr texts)))))
 
-;; Value of the first variable that is set, or "".
-(def- first-set ((vars (list str))) -> str !exec
-  (if (null vars) "" (let ((v (sh/getenv-or (car vars) ""))) (if (equal v "") (first-set (cdr vars)) v))))
-
-;; First variable that is set but names no program, or "".
-(def- bad-tool ((vars (list str))) -> str (!fs-ro !exec)
-  (if (null vars) ""
-    (let ((v (sh/getenv-or (car vars) "")))
-      (if (or (equal v "") (not (equal (tool v) ""))) (bad-tool (cdr vars)) (cat (car vars) " names no program: " v)))))
-
-;; First of the import libraries that is not a file, or "".
-(def- bad-lib ((files (list str))) -> str !fs-ro
-  (cond ((null files) "") ((sh/file-p (car files)) (bad-lib (cdr files))) (t (cat "WIN64_IMPORT_LIBS names no file: " (car files)))))
-
-;; Find the Windows tools. The variables have been checked before.
-(def- find-tools () -> Tools (!fs-ro !exec)
-  (let* ((given (first-set (list "WIN64_RUN" "ALIEN_WINE" "WINE"))) (runner (tool (if (equal given "") "wine" given)))
-         (near (cat (sh/dirname runner) "/wineserver")) (real (cat (sh/dirname (or (sh/realpath runner) runner)) "/wineserver"))
-         (server (if (equal runner "") "" (first-exe (list (tool (sh/getenv-or "WINESERVER" "")) near real "wineserver"))))
-         (wrapper (tool (sh/getenv-or "WIN64_LINK" ""))) (named (sh/getenv-or "LLD_LINK" ""))
-         (lld (if (equal wrapper "") (tool (if (equal named "") "lld-link" named)) ""))
-         (own (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" "")))
-         (libs (cond ((equal lld "") nil) ((pairp own) own)
-                 (t (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc") (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil)))))
-    (make-tools runner server (cond ((not (equal wrapper "")) (list wrapper)) ((equal lld "") nil) (t (lld-command lld))) libs
-      (cond ((not (equal wrapper "")) "") ((equal lld "") "WIN64_LINK or lld-link") ((null libs) "WIN64_IMPORT_LIBS or MinGW import libraries") (t ""))
-      (cond ((equal runner "") "wine") ((equal server "") "wineserver") (t "")))))
-
-;; Command of lld, which needs its flavor when its name does not tell it.
-(def- lld-command ((lld str)) -> (list str)
-  (append (list lld) (if (s/starts-with (sh/basename lld) "lld-link") nil (list "-flavor" "link"))
-    (list "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608")))
-
-;; ---- Builds ----
-
-;; Label of a build.
-(def- label ((b Build)) -> str (cat (if (build-win b) "Win64 " "Linux ") (build-opt b) " " (build-name b)))
-
-;; File of a build with the given suffix.
-(def- file-of ((dir str) (b Build) (suffix str)) -> str (cat dir "/" (build-name b) (build-opt b) (if (build-win b) "-win" "-linux") suffix))
-
-;; Builds of all programs for one target at one level.
-(def- builds ((names (list str)) (opt str) (win bool)) -> (list Build)
-  (if (null names) nil (cons (make-build (car names) opt win) (builds (cdr names) opt win))))
-
-;; Command with no input, a time limit, and files for its output and errors. A pipe would stay open for as long as the Wine
-;; server lives, which outlasts the program that started it.
-(def- bounded ((secs i64) (base str) (cmd (list str))) -> (list str)
-  (append (list "/bin/sh" "-c" "secs=$1 base=$2; shift 2; exec timeout -k 5 \"$secs\" \"$@\" </dev/null >\"$base.out\" 2>\"$base.err\"" "sh" (str secs) base) cmd))
-
-;; Compile one build with a single pool worker, because several compilers run at once.
-(def- compile-job ((dir str) (b Build)) -> Job
-  (vec (label b)
-    (bounded 240 (file-of dir b ".cc")
-      (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" (fixtures) (build-opt b) "--file" (cat (fixtures) "/" (build-name b) ".aln"))
-        (if (build-win b) (list "--target" "win64" "--out-obj" (file-of dir b ".obj")) (list "--bin" (file-of dir b ".exe")))))
-    (list (cons "TMPDIR" dir) (cons "ALIEN_POOL_MAX_WORKERS" "1")) nil 260))
-
-;; compile-job for every build.
-(def- compile-jobs ((dir str) (bs (list Build))) -> (list Job) (if (null bs) nil (cons (compile-job dir (car bs)) (compile-jobs dir (cdr bs)))))
-
-;; "" for exit code 0, else the code with what the command wrote.
-(def- exit-fault ((rc i64) (base str)) -> str (!fs-ro !try)
-  (if (fx= rc 0) ""
-    (cat "exit code " (str rc) (if (fx= rc 124) " (time limit)" "") " " (excerpt (sh/read-file-or (cat base ".out") ""))
-         (excerpt (sh/read-file-or (cat base ".err") "")))))
-
-;; The last 1500 bytes of a text.
-(def- excerpt ((text str)) -> str (let ((n (len text))) (if (fx> n 1500) (sub text (fx- n 1500) n) text)))
-
-;; Tally one check and print what is wrong.
-(def- check ((st (list i64)) (name str) (fault str)) -> (list i64) !io
-  (progn (if (equal fault "") nil (print (cat "    " fault))) (tally3-check st name (equal fault ""))))
-
-;; ---- Objects and programs ----
-
-;; True when one of the symbols from i on is `main`, defined in a section.
-(def- has-main? ((syms (vec pe/PeCoffSym)) (i i64)) -> bool
-  (and (fx< i (len syms))
-       (or (and (equal (pe/pecoffsym-name (at syms i)) "main") (fx> (pe/pecoffsym-section-number (at syms i)) 0))
-           (has-main? syms (fx+ i 1)))))
-
-;; "" for an AMD64 (0x8664) COFF object that defines `main`.
-(def- object-fault ((b str)) -> str
-  (match (pe/pe-parse-coff-obj b)
-    ((res/Err e) e)
-    ((res/Ok f)
-     (cond ((not (fx= (pe/pecoffheader-machine (pe/pefile-coff f)) 34404)) "the object is not for AMD64")
-           ((has-main? (pe/pefile-coff-syms f) 0) "")
-           (t "the object has no main")))))
-
-;; "" for an AMD64 PE32+ program with an entry point.
-(def- program-fault ((b str)) -> str
-  (match (pe/pe-parse b)
-    ((res/Err e) e)
-    ((res/Ok f)
-     (match (pe/pefile-opt f)
-       ((res/None) "the program has no optional header")
-       ((res/Some o)
-        (if (and (fx= (pe/pecoffheader-machine (pe/pefile-coff f)) 34404) (pe/peoptheader-is-pe32-plus o)
-                 (fx> (pe/peoptheader-entry-rva o) 0))
-          "" "the program is not PE32+ for AMD64"))))))
-
-;; ---- Outputs ----
-
-;; Offset of the first byte in which a and b differ; the length of the shorter one when it is the start of the other.
-(def- first-diff ((a str) (b str) (i i64)) -> i64
-  (if (or (fx>= i (len a)) (fx>= i (len b)) (not (fx= (byte a i) (byte b i)))) i (first-diff a b (fx+ i 1))))
-
-;; Up to 80 bytes around offset i, as a quoted string.
-(def- around ((b str) (i i64)) -> str
-  (let ((lo (if (fx< i 40) 0 (fx- i 40))) (hi (if (fx> (fx+ i 40) (len b)) (len b) (fx+ i 40)))) (format-sexp (sub b lo hi))))
-
-;; "" when got is a complete transcript with exactly the bytes of want. Nothing is trimmed or translated.
-(def- output-fault ((want str) (got str)) -> str
-  (cond ((not (s/ends-with want "\ncomplete\n")) "there is no complete transcript to compare with")
-        ((equal want got) "")
-        (t
-         (let ((i (first-diff want got 0)))
-           (cat "byte " (str i) " differs (" (str (len want)) " and " (str (len got)) " bytes)\n    want " (around want i)
-                "\n    got  " (around got i))))))
-
-;; Transcript file of a build.
-(def- transcript ((dir str) (b Build)) -> str (!fs-ro !try) (sh/read-file-or (file-of dir b ".run.out") ""))
-
-;; Transcript that all builds of a program must repeat.
-(def- wanted ((dir str) (name str)) -> str (!fs-ro !try) (transcript dir (make-build name "-O1" nil)))
-
-;; Run one build. A Linux program may write nothing to its standard error. Under Wine that is allowed, because Wine itself may
-;; report there, for instance while it fills a new prefix.
-(def- run-fault ((dir str) (b Build) (vars (list (pair str (? str)))) (runner (list str))) -> str (!fs-ro !exec !try)
-  (let* ((exe (file-of dir b ".exe")) (base (file-of dir b ".run")))
-    (if (not (sh/file-p exe)) "there is no program"
-      (let* ((r (sh/exec-env vars (bounded 120 base (append runner (list exe))) "")) (fault (exit-fault (at r 0) base))
-             (err (sh/read-file-or (cat base ".err") "")))
-        (cond ((not (equal fault "")) fault)
-              ((and (not (build-win b)) (not (equal err ""))) (cat "standard error: " (excerpt err)))
-              (t (output-fault (wanted dir (build-name b)) (transcript dir b))))))))
-
-;; Label of the check that compares a transcript. The first one is compared with itself, so it shows only that the program
-;; found its own answers right and ran to the end.
-(def- run-label ((b Build)) -> str
-  (cat (label b) (if (and (equal (build-opt b) "-O1") (not (build-win b))) " gives the known answers" " prints the same bytes")))
-
-;; Run the builds one after another and compare each transcript.
-(def- check-runs ((st (list i64)) (dir str) (bs (list Build)) (vars (list (pair str (? str)))) (runner (list str)))
-    -> (list i64) (!io !fs-ro !exec !try)
+;; Negative control: the comparison must refuse damaged copies of the output of each build.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
   (if (null bs) st
-    (check-runs (check st (run-label (car bs)) (run-fault dir (car bs) vars runner)) dir (cdr bs) vars runner)))
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") (and (h/tampered-ok out) (refused? out (damaged out)))) env (cdr bs)))))
 
-;; b with new in place of the bytes at offset i.
-(def- patch ((b str) (i i64) (new str)) -> str (cat (sub b 0 i) new (sub b (fx+ i (len new)) (len b))))
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map))) (st2 (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
 
-;; Damaged copies of a transcript: one changed bit at the start, in the middle and before the end, a CRLF line end, a lost
-;; carriage return if there is one, a lost last byte, a lost first line, an extra byte, and nothing.
-(def- damaged ((b str)) -> (list str)
-  (let* ((n (len b)) (mid (fx/ n 2)) (nl (string-find b "\n" 0)) (crlf (string-find b "\r\n" 0))
-         (flipped (lambda ((i i64)) -> str (patch b i (bytes-byte (fxxor (byte b i) 1))))))
-    (append (if (fx< crlf 0) nil (list (cat (sub b 0 crlf) (sub b (fx+ crlf 1) n))))
-      (list (flipped 0) (flipped mid) (flipped (fx- n 12)) (cat (sub b 0 nl) "\r" (sub b nl n)) (sub b 0 (fx- n 1))
-        (sub b (fx+ nl 1) n) (cat b "\n") ""))))
-
-;; Number of texts that a check with the message fault-of lets pass.
-(def- accepted ((fault-of (fn (str) str)) (bs (list str)) (n i64)) -> i64
-  (if (null bs) n (accepted fault-of (cdr bs) (if (equal (funcall fault-of (car bs)) "") (fx+ n 1) n))))
-
-;; "" when a check accepts b and rejects every damaged copy, or it would prove nothing.
-(def- control-fault ((fault-of (fn (str) str)) (b str) (bad (list str))) -> str
-  (let ((fault (funcall fault-of b)) (n (accepted fault-of bad 0)))
-    (cond ((not (equal fault "")) (cat "the undamaged copy is refused: " fault)) ((fx> n 0) (cat (str n) " damaged copies are accepted")) (t ""))))
-
-;; Negative control: a damaged transcript of each build must fail the same comparison that the real one passes.
-(def- check-damage ((st (list i64)) (dir str) (bs (list Build))) -> (list i64) (!io !fs-ro !try)
-  (if (null bs) st
-    (let* ((b (car bs)) (want (wanted dir (build-name b))) (got (transcript dir b)))
-      (check-damage
-        (check st (cat (label b) " fails when its output is changed")
-          (if (fx< (len got) 40) "there is no transcript" (control-fault (lambda ((x str)) -> str (output-fault want x)) got (damaged got))))
-        dir (cdr bs)))))
-
-;; ---- Suite ----
-
-;; Tally the compiler results and check the Windows objects.
-(def- check-compiled ((st (list i64)) (dir str) (bs (list Build)) (rs (list Done))) -> (list i64) (!io !fs-ro !try)
-  (if (or (null bs) (null rs)) st
-    (let* ((b (car bs)) (fault (exit-fault (at (car rs) 1) (file-of dir b ".cc")))
-           (obj (if (build-win b) (sh/read-file-or (file-of dir b ".obj") "") "")))
-      (check-compiled (check st (cat (label b) " compiles") (if (and (equal fault "") (build-win b)) (object-fault obj) fault))
-        dir (cdr bs) (cdr rs)))))
-
-;; The object check must reject another machine, a cut file and a text without `main`.
-(def- check-object-control ((st (list i64)) (dir str)) -> (list i64) (!io !fs-ro !try)
-  (let ((obj (sh/read-file-or (file-of dir (make-build "replica" "-O1" t) ".obj") "")))
-    (check st "the object check refuses damaged objects"
-      (if (fx< (len obj) 20) "there is no object"
-        (control-fault object-fault obj
-          (list "" (sub obj 0 20) (patch obj 0 (cat (bytes-byte 100) (bytes-byte 170))) (s/replace-all obj "main" "niam")))))))
-
-;; Link every Windows object into a program.
-(def- link-all ((st (list i64)) (dir str) (bs (list Build)) (tools Tools)) -> (list i64) (!io !fs-ro !exec !try)
-  (if (null bs) st
-    (let* ((b (car bs)) (obj (file-of dir b ".obj")) (exe (file-of dir b ".exe")) (base (file-of dir b ".ld"))
-           (files (if (null (tools-libs tools)) (list obj exe) (append (list (cat "/out:" exe) obj) (tools-libs tools))))
-           (fault (exit-fault (at (sh/exec-cmd (bounded 60 base (append (tools-linker tools) files)) "") 0) base)))
-      (link-all (check st (cat (label b) " links") (if (equal fault "") (program-fault (sh/read-file-or exe "")) fault)) dir (cdr bs) tools))))
-
-;; Stop the Wine server of the prefix and wait until it has gone. -k gives 1 when none was running.
-(def- stop-fault ((server str) (vars (list (pair str (? str)))) (dir str)) -> str (!fs-ro !exec !try)
-  (let* ((k (at (sh/exec-env vars (bounded 30 (cat dir "/server-k") (list server "-k")) "") 0))
-         (w (at (sh/exec-env vars (bounded 60 (cat dir "/server-w") (list server "-w")) "") 0)))
-    (if (and (or (fx= k 0) (fx= k 1)) (fx= w 0)) "" (cat "wineserver -k gives " (str k) " and -w gives " (str w)))))
-
-;; Run the Windows programs in a prefix of their own. An error in between must not leave the server behind.
-(def- check-windows ((st (list i64)) (dir str) (bs (list Build)) (tools Tools)) -> (list i64) (!io !fs-ro !exec !try)
-  (let* ((vars (list (cons "WINEPREFIX" (cat dir "/prefix")) (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")))
-         (r (xa-try (lambda () -> (list i64) (check-damage (check-runs st dir bs vars (list (tools-runner tools))) dir bs))))
-         (fault (stop-fault (tools-server tools) vars dir))
-         (st1 (if (eq (at r 0) 'ok) (at r 1) (check st "the Windows programs run" (cat "error: " (str (at r 1)))))))
-    (check st1 "the Wine server stops" fault)))
-
-;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow.
-(def- suite ((dir str) (tools Tools)) -> (list i64) (!io !fs-ro !exec !actors !try)
-  (let* ((names (programs)) (linux (append (builds names "-O1" nil) (builds names "-O2" nil)))
-         (wins (append (builds names "-O1" t) (builds names "-O2" t)))
-         (all (append (reverse wins) linux)) (cores (sh/nproc))
-         (st1 (check-compiled (list 0 0 0) dir all (sh/run-parallel (if (fx> cores 4) 4 cores) (compile-jobs dir all))))
-         (st2 (check-damage (check-runs (check-object-control st1 dir) dir linux (list (cons "ALIEN_POOL_MAX_WORKERS" nil)) nil)
-                dir linux)))
-    (if (not (equal (tools-no-linker tools) ""))
-      (tally3-skip-reason st2 "linking and running the Windows programs" (cat (tools-no-linker tools) " not found"))
-      (let ((st3 (link-all st2 dir wins tools)))
-        (if (equal (tools-no-runner tools) "") (check-windows st3 dir wins tools)
-          (tally3-skip-reason st3 "running the Windows programs" (cat (tools-no-runner tools) " not found")))))))
-
-;; True for a switch that is set to anything but 0 or false.
-(def- on? ((value str)) -> bool (not (member value (list "" "0" "false"))))
-
-;; Exit 0 when nothing failed, also with skips outside the strict mode; 1 after a failure or a forbidden skip; 2 for bad usage.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
-  (let* ((args (cdr (sys-argv))) (flag (equal args (list "--no-skip")))
-         (strict (or flag (and (on? (sh/getenv-or "ALIEN_NO_SKIP" "")) (not (on? (sh/getenv-or "CI" ""))))))
-         (bad1 (bad-tool (list "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER" "WIN64_LINK" "LLD_LINK")))
-         (bad (if (equal bad1 "") (bad-lib (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" ""))) bad1)))
-    (cond
-      ((not (or (null args) flag)) (print-err "usage: win64_raft_graphql_query_parity_test.aln [--no-skip]") 2)
-      ((not (equal bad "")) (print-err (cat "[FAIL] win64_raft_graphql_query_parity: " bad)) 1)
-      (t
-       (let* ((tools (find-tools))
-              (st (sh/with-temp-dir "alien-win64-raft-graphql"
-                    (lambda ((tmp str)) -> (list i64) (suite (sh/path-join (sh/cwd) tmp) tools))))
-              (failed (fx> (nth 1 st) 0)) (skipped (fx> (nth 2 st) 0)))
-         (print (cat "=== win64_raft_graphql_query_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " ==="))
-         (cond (failed (print "FAILED") 1) ((and strict skipped) (print-err "[FAIL] a skip is not allowed here (--no-skip, or ALIEN_NO_SKIP=1 outside CI)") 1)
-               (skipped (print "PASSED-WITH-SKIPS") 0) (t (print "PASSED") 0)))))))
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_raft_graphql_query_parity" (cdr (sys-argv)) 520 suite))
