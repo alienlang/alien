@@ -1467,7 +1467,10 @@
       (xa-air-sbce-tag-wc-mod-fns (cdr fns) (cons f1 acc)))))
 
 ;; AIR-L module optimizer with explicit optimization profile `o2-opt` (`'o1`/`'os` skip `-O2`-only PTW).
-(def xa-air-opt-l-mod-prof (lmod o2-opt)
+(def xa-air-opt-l-mod-prof (lmod o2-opt) (xa-air-opt-l-mod-prof-pgo lmod o2-opt nil))
+;; AIR-L module optimizer with PGO sidecar `pgo`; dead-twin pruning uses the single
+;; `xa-pgo-prune-skip-p` rule (via `xa-pgo-active-p`) like every other whole-module pipeline.
+(def xa-air-opt-l-mod-prof-pgo (lmod o2-opt pgo)
   (if (not (eq (xa-air-v-op-tag lmod) 'air-mod))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
     (let* ((fs-p (equal (str (xa-air-mod-name lmod)) "freestanding"))
@@ -1479,7 +1482,10 @@
            (fns0a (if fs-p fns0p (xa-air-opt-r8-constprop-mod fns0p cp-idx)))
            (fns0m (if wc-mod-p (xa-air-ptw-wc-mask-f16 fns0a nil) fns0a))
            (fns0b (if (or (eq o2-opt 'o1) (eq o2-opt 'os)) fns0m (xa-air-ptw-mod-pass-safe fns0m (xa-air-mod-data lmod))))
-           (fns1 (xa-air-ptw-post-fns-data fns0b (xa-air-mod-data lmod)))
+           (post-fns (xa-air-ptw-post-fns-data fns0b (xa-air-mod-data lmod)))
+           (fns1 (if (xa-pgo-prune-skip-p pgo post-fns) post-fns
+                   (xa-air-prune-dead-twins post-fns (xa-air-mod-data lmod)
+                   (not (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "no-shake")))))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-shake-mod-data (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) fns (xa-air-mod-attrs lmod)))))))

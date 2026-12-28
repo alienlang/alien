@@ -1,0 +1,212 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
+;;; tests/compiler/binary_size/dead_twin_prune_test.aln -- Dead integer-specialized twin pruning.
+;;; The fixnum IPA passes clone a callee only when a provably-fix site needs it, and the inliners that run
+;;; afterwards can splice every such site away. These checks pin both halves of the contract in real builds:
+;;; 1. A twin no root can reach leaves the AIR-L module, while its public original stays.
+;;; 2. A twin with live direct and tail callers stays, and the program answers the same at every tier.
+;;; 3. Closure-captured, first-class, `apply` and spawned originals keep working at `-O1`, `-O2` and `-Os`
+;;;    under `--verify-ir`, and an `export-c` entry still links and answers from C when a compiler is present.
+;;;    A twin whose sole caller lives inside an escaping closure also survives, with no direct call in `main`.
+;;; 4. A cross-unit caller through `alien-link` and through `--xao-cache` still resolves the exported
+;;;    original, because a clone name is fresh in its own unit and never enters an interface.
+;;; The reachability cases that need exact AIR shapes (dead cycles, module data, witness and entry pins,
+;;; orphaned `mod-local` originals) live in `xa-air-twin-st-dead-twins` in `xa_air_opt_selftest_d.aln`.
+;;; Usage: [ALIEN=...] ./tests/compiler/binary_size/dead_twin_prune_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import compiler_test_io :only (env-or))
+(import compiler_test_check :only (ck))
+
+;; Small fixnum loop whose only twin call site the inliners splice into `main`, orphaning the twin.
+(def- fixture-dead-twin () -> str
+  (cat "(def lp-pos ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64\n"
+       "  (if (>= i n) acc\n"
+       "    (let* ((i0 (fxand i 15)) (i1 (fxand (fx+ i 1) 15))\n"
+       "           (x (i32-vec-ref v i0)) (y (i32-vec-ref v i1)))\n"
+       "      (lp-pos v n (fx+ i 1) (fx+ acc (fx+ x y))))))\n"
+       "(def main () -> i64 (!io)\n"
+       "  (let ((v (i32-vec-make (fx+ 64 (len (sys-argv))) 3))) (lp-pos v 40 0 0)))\n"))
+
+;; Accumulator expression wide enough that the loop below is worth a twin and too big to splice everywhere.
+(def- wide-acc ((k i64) (acc str)) -> str
+  (if (fx> k 29) acc (wide-acc (fx+ k 1) (cat "(fx+ " acc " (fxand (fx* i " (str k) ") 31))"))))
+
+;; Loop with four live callers, so its twin keeps direct and tail references through every later pass.
+(def- fixture-live-twin () -> str
+  (cat "(def lp ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64\n"
+       "  (if (>= i n) acc\n"
+       "    (let* ((i0 (fxand i 15)) (x (i32-vec-ref v i0)))\n"
+       "      (lp v n (fx+ i 1) (fx+ x " (wide-acc 3 "acc") ")))))\n"
+       "(def u1 ((v i32-vec) (n i64)) -> i64 (lp v n 0 0))\n"
+       "(def u2 ((v i32-vec) (n i64)) -> i64 (lp v (fx+ n 1) 0 1))\n"
+       "(def u3 ((v i32-vec) (n i64)) -> i64 (lp v (fx+ n 2) 0 2))\n"
+       "(def u4 ((v i32-vec) (n i64)) -> i64 (lp v (fx+ n 3) 0 3))\n"
+       "(def main () -> i64 (!io)\n"
+       "  (let* ((v (i32-vec-make 64 3)) (n (fx+ 40 (len (sys-argv)))))\n"
+       "    (fx+ (u1 v n) (fx+ (u2 v n) (fx+ (u3 v n) (u4 v n))))))\n"))
+
+;; Original reached through a closure, as a first-class value, through `apply`, and from a spawned actor.
+(def- fixture-escaping () -> str
+  (cat "(def lp-esc ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64\n"
+       "  (if (>= i n) acc\n"
+       "    (let* ((i0 (fxand i 15)) (i1 (fxand (fx+ i 1) 15))\n"
+       "           (x (i32-vec-ref v i0)) (y (i32-vec-ref v i1)))\n"
+       "      (lp-esc v n (fx+ i 1) (fx+ acc (fx+ x y))))))\n"
+       "(def calib ((a i64) (b i64)) -> i64 (+ (* a 3) b))\n"
+       "(def worker (parent n) (!actors) (progn (send parent (calib n 2)) 'sent))\n"
+       "(def main () -> (list any) (!io !actors !try)\n"
+       "  (let* ((f (lambda ((x i64)) -> i64 (calib x 5))) (g calib)\n"
+       "         (p (spawn worker (list (self) 40)))\n"
+       "         (v (i32-vec-make (fx+ 64 (len (sys-argv))) 3))\n"
+       "         (h (lambda ((nn i64)) -> i64 (lp-esc v nn 0 0)))\n"
+       "         (k lp-esc))\n"
+       "    (list (f 10) (g 10 1) (apply calib (list 10 2)) (recv) (h 10) (apply k (list v 10 0 0)))))\n"))
+
+;; Same wide loop as `fixture-live-twin`, but the twin's only caller is a closure `main` built and immediately
+;; invoked: `main` makes no direct call, so the twin is kept only because the escaping closure references it.
+(def- fixture-escaping-twin () -> str
+  (cat "(def lp ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64\n"
+       "  (if (>= i n) acc\n"
+       "    (let* ((i0 (fxand i 15)) (x (i32-vec-ref v i0)))\n"
+       "      (lp v n (fx+ i 1) (fx+ x " (wide-acc 3 "acc") ")))))\n"
+       "(def main () -> i64 (!io)\n"
+       "  (let* ((v (i32-vec-make (fx+ 64 (len (sys-argv))) 3))\n"
+       "         (g (lambda () (lp v 40 0 0))))\n"
+       "    (g)))\n"))
+
+;; Compile `src` with `flags` to `out`, run `main`, and check the exact printed answer.
+(def- build-run-check ((alien str) (flags (list str)) (src str) (out str) (want str) (label str))
+    -> i64 (!io !exec)
+  (let ((c (sh/exec-cmd (append (list alien) (append flags (list "--verify-ir" "--file" src "--bin" out))) "")))
+    (if (not (fx= (at c 0) 0))
+      (ck nil label (cat (at c 1) (at c 2)))
+      (let ((r (sh/exec-cmd (list out "--call" "main") "")))
+        (ck (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) want)) label
+            (cat (at r 1) (at r 2)))))))
+
+;; Run one fixture at `-O1`, `-O2` and `-Os`, each under `--verify-ir`.
+(def- check-tiers ((alien str) (wd str) (tag str) (want str)) -> i64 (!io !exec)
+  (let ((src (cat wd "/" tag ".aln")))
+    (+ (build-run-check alien (list "-O1") src (cat wd "/" tag "_o1") want (cat tag " -O1 --verify-ir"))
+       (build-run-check alien (list "-O2") src (cat wd "/" tag "_o2") want (cat tag " -O2 --verify-ir"))
+       (build-run-check alien (list "-Os") src (cat wd "/" tag "_os") want (cat tag " -Os --verify-ir")))))
+
+;; AIR-L evidence: the orphaned twin is gone with its public original kept, and the live twin remains.
+(def- check-air ((alien str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((dair (cat wd "/dead.air")) (lair (cat wd "/live.air")) (eair (cat wd "/esct.air"))
+         (d (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" (cat wd "/dead.aln") "--out" dair) ""))
+         (l (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" (cat wd "/live.aln") "--out" lair) ""))
+         (e (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" (cat wd "/esct.aln") "--out" eair) ""))
+         (dt (if (fx= (at d 0) 0) (read-file dair) ""))
+         (lt (if (fx= (at l 0) 0) (read-file lair) ""))
+         (et (if (fx= (at e 0) 0) (read-file eair) "")))
+    (+ (ck (and (fx= (at d 0) 0) (not (s/contains dt "(func lp-pos__fx")) (s/contains dt "(func lp-pos "))
+           "dead twin leaves AIR-L, public original stays" (cat (at d 1) (at d 2)))
+       (ck (and (fx= (at l 0) 0) (s/contains lt "(func lp__fx") (s/contains lt "(sym lp__fx)")
+                (s/contains lt "(func lp "))
+           "live twin and its original stay in AIR-L" (cat (at l 1) (at l 2)))
+       (ck (and (fx= (at e 0) 0) (s/contains et "(func lp__fx") (s/contains et "(sym lp__fx)")
+                (s/contains et "(func __air_lam") (s/contains et "(func lp "))
+           "escaping-closure twin stays in AIR-L, no direct call in main" (cat (at e 1) (at e 2))))))
+
+;; Library fixture whose `export-c` entry reaches the same loop a twin would specialize.
+(def- fixture-lib () -> str
+  (cat "(def lp ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64\n"
+       "  (if (>= i n) acc\n"
+       "    (let* ((i0 (fxand i 15)) (i1 (fxand (fx+ i 1) 15))\n"
+       "           (x (i32-vec-ref v i0)) (y (i32-vec-ref v i1)))\n"
+       "      (lp v n (fx+ i 1) (fx+ acc (fx+ x y))))))\n"
+       "(def calc ((n i64)) -> i64 (lp (i32-vec-make 64 3) n 0 0))\n"
+       "(export-c \"dtw_calc\" calc ((n i64)) -> i64)\n"))
+
+;; The exported symbol survives pruning under `--verify-ir`, and C still gets the exact answer.
+(def- check-lib ((alien str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat wd "/lib.aln")) (obj (cat wd "/lib.o"))
+         (_w (write-file src (fixture-lib)))
+         (c (sh/exec-cmd (list alien "-O2" "--verify-ir" "--lib" "--file" src "--out-obj" obj) ""))
+         (f0 (ck (and (fx= (at c 0) 0) (s/contains (read-file obj) "dtw_calc"))
+                 "export-c symbol survives --lib pruning" (cat (at c 1) (at c 2))))
+         (cc (or (sh/which "cc") (sh/which "gcc"))))
+    (cond
+      ((fx> f0 0) f0)
+      ((null cc) (progn (print "[SKIP] export-c C call: cc not found") 0))
+      (t (let* ((csrc (cat wd "/lib.c")) (bin (cat wd "/lib_bin"))
+                (_c (write-file csrc
+                      (cat "#include <stdio.h>\n#include <stdint.h>\nint64_t dtw_calc(int64_t);\n"
+                           "int main(void){printf(\"%lld\\n\",(long long)dtw_calc(10));return 0;}\n")))
+                (l (sh/exec-cmd (list cc csrc obj "-o" bin "-pthread" "-lm") "")))
+           (if (not (fx= (at l 0) 0))
+             (ck nil "export-c C link" (cat (at l 1) (at l 2)))
+             (let ((r (sh/exec-cmd (list bin) "")))
+               (ck (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "60"))
+                   "export-c C call answers 60" (cat (at r 1) (at r 2))))))))))
+
+;; Two units where the caller names both exported functions of the callee unit.
+(def- write-xao ((dir str)) -> str !fs
+  (let* ((m (cat dir "/m_calc.aln")) (main (cat dir "/main.aln")) (man (cat dir "/man.txt")))
+    (write-file m
+      (cat "(module m_calc\n  (export lp calc)\n"
+           "  (def lp ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64\n"
+           "    (if (>= i n) acc\n"
+           "      (let* ((i0 (fxand i 15)) (i1 (fxand (fx+ i 1) 15))\n"
+           "             (x (i32-vec-ref v i0)) (y (i32-vec-ref v i1)))\n"
+           "        (lp v n (fx+ i 1) (fx+ acc (fx+ x y))))))\n"
+           "  (def calc ((n i64)) -> i64 (lp (i32-vec-make 64 3) n 0 0)))\n"))
+    (write-file main
+      (cat "(import m_calc :as mc)\n"
+           "(def main () -> (list any) (!io)\n"
+           "  (let ((n (fx+ 40 (len (sys-argv)))))\n"
+           "    (list (mc/calc n) (mc/lp (i32-vec-make 64 2) n 0 0))))\n"))
+    (write-file man (cat m "\n" main "\n"))
+    man))
+
+;; Run a linked multi-unit binary and check the exact cross-unit answer.
+(def- check-xao-run ((bin str) (label str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list bin "--call" "main") "")))
+    (ck (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "(258 172)")) label (cat (at r 1) (at r 2)))))
+
+;; Cross-unit callers through `alien-link` (cold and warm) and through `--xao-cache` never lose a symbol.
+(def- check-xao ((alien str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((dir (cat wd "/xao")) (cache (cat wd "/xao_cache")) (cache2 (cat wd "/xao_cache2"))
+         (_m (progn (sh/mkdir-p dir) (sys-exec (list "/bin/mkdir" "-m" "700" "-p" cache cache2) "")))
+         (man (write-xao dir)) (app (cat dir "/app")) (app2 (cat dir "/app2"))
+         (link-exe (env-or "ALIEN_LINK" "./build/alien-link"))
+         (comp-exe (env-or "ALIEN_COMPILER" "./build/alien-compiler"))
+         (link (list link-exe "--target" "x86_64-linux" "-O2" "--verify-ir" "--manifest" man
+                     "--out-elf" app "--compiler" comp-exe "--cache-dir" cache
+                     "--workers" "4" "--json"))
+         (r1 (sh/exec-cmd link ""))
+         (f1 (ck (fx= (at r1 0) 0) "alien-link -O2 --verify-ir cross-unit build" (cat (at r1 1) (at r1 2)))))
+    (if (fx> f1 0)
+      f1
+      (let* ((r2 (sh/exec-cmd link ""))
+             (r3 (sh/exec-cmd (list alien "--file" (cat dir "/main.aln") "-O2" "--xao-cache" cache2
+                                    "--bin" app2) "")))
+        (+ (check-xao-run app "alien-link cross-unit answer")
+           (ck (fx= (at r2 0) 0) "alien-link warm cache rebuild" (cat (at r2 1) (at r2 2)))
+           (if (fx= (at r3 0) 0)
+             (check-xao-run app2 "--xao-cache cross-unit answer")
+             (ck nil "--xao-cache cross-unit build" (cat (at r3 1) (at r3 2)))))))))
+
+;; Entrypoint: AIR-L evidence, every tier, the C export, and both multi-unit routes.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((argv (cdr (sys-argv)))
+         (alien (env-or "ALIEN" "./build/alien"))
+         (custom (and (pairp argv) (stringp (car argv)) (fx> (len (car argv)) 0)))
+         (wd (if custom (car argv) (sh/mktemp-dir "dead-twin-prune")))
+         (_mk (sh/mkdir-p wd))
+         (_w (progn (write-file (cat wd "/dead.aln") (fixture-dead-twin))
+                    (write-file (cat wd "/live.aln") (fixture-live-twin))
+                    (write-file (cat wd "/esc.aln") (fixture-escaping))
+                    (write-file (cat wd "/esct.aln") (fixture-escaping-twin))))
+         (fails (+ (check-air alien wd)
+                   (check-tiers alien wd "dead" "240")
+                   (check-tiers alien wd "live" "70044")
+                   (check-tiers alien wd "esc" "(35 31 32 122 60 60)")
+                   (check-tiers alien wd "esct" "15704")
+                   (check-lib alien wd)
+                   (check-xao alien wd))))
+    (if custom nil (sh/rm-rf wd))
+    (print (if (fx= fails 0) "dead_twin_prune_test: PASS" (cat "dead_twin_prune_test: FAIL (" (cat (str fails) ")"))))
+    (if (fx= fails 0) 0 1)))

@@ -2227,9 +2227,12 @@
               (dk0 (xa-f64v-apply-flag (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)) f64v-fl))
               (data-kinds (if (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "wasm-compact") (put dk0 'wasm-compact t) dk0))
               (no-l-inl-p (and (not (null no-inline-p)) (not (eq no-inline-p 'h-done))))
+              (shk-p (not (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "no-shake")))
               (rhl (xa-air-opt-hl-fns-opts-on-sb-ipa (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 2000 on-p
                      (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "freestanding") no-l-inl-p no-ipa-p o2-opt))
-              (lfns (xa-air-l-fix-effects-opts (xa-on-v rhl on-p) (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))))
+              (lfns0 (if (xa-pgo-prune-skip-p pgo (xa-on-v rhl on-p)) (xa-on-v rhl on-p)
+                       (xa-air-prune-dead-twins (xa-on-v rhl on-p) (xa-air-mod-data hmod1) shk-p)))
+              (lfns (xa-air-l-fix-effects-opts lfns0 (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))))
          (xa-on-ret (xa-air-shake-mod-data (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1)))
            (xa-on-cat (xa-on-e rh1 on-p) (xa-on-e rhl on-p)) on-p)))))
 ;; Single implementation of `xa-air-opt-compile-hmod-cw` with opt-notes (`on-p`), PGO (`pgo`), and profile `o2-opt`.

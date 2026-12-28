@@ -2580,10 +2580,10 @@
                   (skip-tool "vlin rt_fbip_vec_set codegen check" "objdump")
                   (let* ((od (sh/exec-cmd (list objd "-d" b2) ""))
                          (dis (if (= (at od 0) 0) (at od 1) ""))
-                         (sw-pos (string-find dis "<vswap" 0))
+                         (sw-pos (string-find dis "<vswap.lambda2>:" 0))
                          (sw-end (if (fx>= sw-pos 0) (string-find dis "\n\n" sw-pos) -1))
                          (sw-body (if (and (fx>= sw-pos 0) (fx> sw-end sw-pos)) (sub dis sw-pos sw-end) "")))
-                    (check-ok "vlin vswap emits rt_fbip_vec_set without rt_b_vec_set"
+                    (check-ok "vlin vswap.lambda2 emits rt_fbip_vec_set without rt_b_vec_set"
                       (and (fx>= (string-find sw-body "<rt_fbip_vec_set>" 0) 0)
                            (fx< (string-find sw-body "<rt_b_vec_set>" 0) 0))))))
          (ok-a64 (if (null q)

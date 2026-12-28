@@ -5,6 +5,25 @@
 (def- xa-pgo-mk (fn-m edge-m blk-m br-m mfn medge mblk mbr anchor ufuns cap) (vec (or (not (null cap)) (fx> mfn 0) (fx> medge 0) (fx> mblk 0) (fx> mbr 0)) fn-m edge-m blk-m br-m mfn medge mblk mbr anchor ufuns cap nil))
 ;; True when `pgo` activates the materialized route (positive replay heat OR mark-capture mode).
 (def xa-pgo-active-p (pgo) (and (vecp pgo) (not (null (at pgo 0)))))
+;; True when name `nm` appears in heat map `m`. Heat maps key on the `str` form of a name, so one lookup suffices.
+(def- xa-pgo-name-in-p (m nm) (and (mapp m) (has m (str nm))))
+;; Walk `fns` returning true when any function name appears in heat maps `fm`/`em`/`bm`/`brm`.
+(def- xa-pgo-touch-walk-p (fns fm em bm brm)
+  (if (null fns) nil
+    (let* ((x (car fns)) (fn (if (and (pairp x) (eq (car x) 'ptw-l)) (cdr x) x))
+           (nm (str (xa-air-fn-name fn))))
+      (or (xa-pgo-name-in-p fm nm) (xa-pgo-name-in-p em nm) (xa-pgo-name-in-p bm nm) (xa-pgo-name-in-p brm nm)
+          (xa-pgo-touch-walk-p (cdr fns) fm em bm brm)))))
+;; True when `pgo` mentions at least one function of `fns` (capture touches every module).
+;; A profile that matches no function is inert for dead-twin pruning and must not change its decision.
+(def xa-pgo-touches-fns-p (pgo fns)
+  (and (vecp pgo)
+       (or (and (not (null (at pgo 11))))
+           (let* ((fm (at pgo 1)) (em (at pgo 2)) (bm (at pgo 3)) (brm (at pgo 4)))
+             (xa-pgo-touch-walk-p fns fm em bm brm)))))
+;; Single pruning gate for every whole-module dead-twin site: skip pruning only when PGO is active
+;; (via `xa-pgo-active-p`) and it actually touches this module. All five prune call sites use it.
+(def xa-pgo-prune-skip-p (pgo fns) (and (xa-pgo-active-p pgo) (xa-pgo-touches-fns-p pgo fns)))
 ;; True when `pgo` carries positive replay profile heat (distinct from capture-only sidecars).
 (def xa-pgo-replay-p (pgo) (and (vecp pgo) (or (fx> (at pgo 5) 0) (fx> (at pgo 6) 0) (fx> (at pgo 7) 0) (fx> (at pgo 8) 0))))
 ;; Return function heat bucket map (slot 1) from `pgo` sidecar.
