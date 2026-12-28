@@ -1502,7 +1502,7 @@
              (exp-ir (if nogc-lib-p (xa-lrt-nogc-exps "aarch64" exps lmod1 fn-lbl-map (nth 0 exp-pr) tgt-desc (xa-be-a64-use-lse-p cmod0) (and lib-p (xa-cmod-o2-strict-p cmod0))) (nth 0 exp-pr)))
              (u-irs (if (and lib-p (xa-cmod-o2-strict-p cmod0))
                       (xa-obj-align-uirs-lib-o2 (xa-air-mod-funcs lmod1) u-irs t nil) u-irs))
-         (cb-ir (xa-be-a64-emit-callback-tramps-lse cbs lib-p (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map (xa-be-a64-use-lse-p cmod0)))
+         (td-otel (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)))
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (main-ir0 (cond
                      (lib-p nil)
@@ -1511,7 +1511,7 @@
          (u-refs0 (xa-air-rt-shake-scan-mod-fns-nofpx (xa-air-mod-funcs lmod1) nil))
          (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
          (exp-ir (xa-obj-a64-use-err-h htake-p exp-ir))
-         (cb-ir (xa-obj-a64-use-err-h htake-p cb-ir))
+         (cb-ir (xa-obj-a64-cb-ir cbs lib-p td-otel fn-lbl-map (xa-be-a64-use-lse-p cmod0) (xa-obj-lmod-opt-size-p lmod1) exp-ir htake-p))
          (eb-p (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)
                     (or (not (xa-obj-lmod-opt-size-p lmod1)) (xa-obj-refs-use-eb-p u-refs0))))
          (lrt-ir (xa-lrt-maybe-a64-ir lib-p uses-jit-p cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p)))

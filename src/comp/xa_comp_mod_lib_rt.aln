@@ -1127,6 +1127,10 @@
 ;; Mark every shared-rt export trampoline in structured `exp-ir` with a live OTel ABI relocation and `__xa_exp_eh_<n>` marker.
 (def- xa-lrt-mark-tramp-ir (exp-ir a64-p otel-sym)
   (xa-lrt-mark-tramp-loop exp-ir a64-p otel-sym nil 0 nil))
+;; As `xa-lrt-mark-tramp-ir`, but marker numbering starts at `start-idx` so a second
+;; trampoline stream (ffi-callbacks) cannot duplicate `__xa_exp_eh_<n>` labels.
+(def- xa-lrt-mark-tramp-ir-from (exp-ir a64-p otel-sym start-idx)
+  (xa-lrt-mark-tramp-loop exp-ir a64-p otel-sym nil start-idx nil))
 
 ;; Collect all label definitions across a list of IR lists (normalizing on demand) into `m`.
 (def- xa-lrt-x64-irs-defs (irs m)
@@ -1299,9 +1303,7 @@
 
 ;; Emit an x86-64 `--lib-shared-rt` module `.o` (ZERO `rt_*` definitions; all `rt_*` references remain undefined).
 (def- xa-lrt-emit-x64-shared-mod (cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p) (!fs-ro !try)
-  (if (pairp cbs)
-    (error "Target error: --lib-shared-rt does not yet support ffi-callback")
-    (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
+  (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
            (stream-u (not tc-r15-p))
            (otel-sym (xa-lrt-otel-abi-sym (xa-cmod-otel-p cmod0)))
            (ipr (xa-obj-x64-init-program-ir-opts cmod2 top-fn tc-r15-p))
@@ -1309,11 +1311,12 @@
            (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) nil nil))
            (entry-ir (xa-lrt-x64-shared-mod-entry lib-pfx eb-p tgt-desc otel-sym))
            (exp-mk (xa-lrt-mark-tramp-ir exp-ir nil otel-sym))
+           (cb-mk (xa-lrt-mark-tramp-ir-from cb-ir nil otel-sym (cdr exp-mk)))
            (exp-sp (if stream-u (xa-obj-x64-split-cz-exp (car exp-mk)) (cons (car exp-mk) nil)))
            (exp-nc (car exp-sp))
            (cz-irs (cdr exp-sp))
            (u-raw (if stream-u (xa-append-fast u-irs cz-irs) u-irs))
-           (pre-nc0 (xa-norm-insts (xa-obj-flatten-irs-rev (list entry-ir exp-nc cb-ir) nil)))
+           (pre-nc0 (xa-norm-insts (xa-obj-flatten-irs-rev (list entry-ir exp-nc (car cb-mk)) nil)))
            (init-nc0 (xa-norm-insts init-ir))
            (code-def0 (xa-lrt-x64-irs-defs u-raw
                         (xa-obj-x64-collect-defs init-nc0 (xa-obj-x64-collect-defs pre-nc0 (map)))))
@@ -1351,7 +1354,7 @@
            (ext-syms0 (xa-append-fast ext-syms0a
                         (xa-obj-x64-cacc-collect-exts (reverse u-cacc) def-m
                           (xa-obj-x64-str-set ext-syms0a (map)) nil)))
-           (ext-syms (if (and (fx> (cdr exp-mk) 0) (not (has def-m "rt_lib_export_eh_personality")))
+           (ext-syms (if (and (or (fx> (cdr exp-mk) 0) (fx> (cdr cb-mk) 0)) (not (has def-m "rt_lib_export_eh_personality")))
                        (cons "rt_lib_export_eh_personality" ext-syms0) ext-syms0))
            (allowed (xa-lrt-add-known-rt-syms tgt-desc (xa-obj-allowed-exts-td exts tgt-desc)))
            (_xchk (xa-obj-check-exts ext-syms allowed))
@@ -1363,7 +1366,7 @@
                       u-pos u-align u-sdefs u-cacc 0 nil nil)
                     (xa-emit-x64-obj-bundle-opts ncode ndata 0 gdefs ext-syms bopts)))
            (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach raw-b ncode "x86-64" exp-csyms))))
-      (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))
+      (xa-obj-emit-elf-with-dbg bundle modf tgt-desc)))
 
 ;; Emit AArch64 80-byte local `xa_lib_mod_desc` descriptor in `.data`.
 (def- xa-lrt-a64-mod-desc-data ()
@@ -1430,12 +1433,12 @@
 ;; shared-rt shutdown resets const globals to nil and unmaps perm slabs (leaving `xa_qs_state = 1` stale across re-init),
 ;; and top-level init runs before `rt_lib_freeze_mod_range` (so lazy `xa_qs_cells` could retain un-frozen init-TC BigInts).
 (def- xa-lrt-build-a64-shared-mod-ir (cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p)
-  (if (pairp cbs) (error "Target error: --lib-shared-rt does not yet support ffi-callback")
-    (let* ((otel-sym (xa-lrt-otel-abi-sym (xa-cmod-otel-p cmod0)))
+  (let* ((otel-sym (xa-lrt-otel-abi-sym (xa-cmod-otel-p cmod0)))
          (ipr (xa-be-a64-init-program-ir-as "xa_init_program" t cmod2 top-fn fn-lbl-map)) (modf (car ipr))
          (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) t nil)) (entry-ir (xa-lrt-a64-shared-mod-entry lib-pfx eb-p tgt-desc otel-sym))
-         (exp-mk (xa-lrt-mark-tramp-ir exp-ir t otel-sym)) (code-all0 (xa-obj-flatten-irs-rev
-                      (list entry-ir (car exp-mk) cb-ir (xa-obj-flatten-irs-rev u-irs nil) init-ir) nil))
+         (exp-mk (xa-lrt-mark-tramp-ir exp-ir t otel-sym)) (cb-mk (xa-lrt-mark-tramp-ir-from cb-ir t otel-sym (cdr exp-mk)))
+         (code-all0 (xa-obj-flatten-irs-rev
+                      (list entry-ir (car exp-mk) (car cb-mk) (xa-obj-flatten-irs-rev u-irs nil) init-ir) nil))
          (code-all (xa-lrt-a64-fix-ext-br code-all0 (xa-obj-a64-label-set code-all0 (map)) 0 nil))
          (code-refs (xa-obj-a64-collect-ref-lbls code-all (map))) (udata0 (xa-be-a64-x86data-to-a64-loop
                    (xa-build-user-data-shaken-fns-opts modf code-refs kept-fns kept-flbls
@@ -1447,7 +1450,7 @@
          (def-m (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (put (map) "xa_bss_base" t))))
          (_xcol (xa-obj-check-extern-collisions exts def-m)) (ext-syms (xa-lrt-a64-collect-exts code-all data-all def-m))
          (allowed (xa-lrt-add-known-rt-syms tgt-desc (xa-obj-allowed-exts-td exts tgt-desc)))
-         (_xchk (xa-obj-check-exts ext-syms allowed))) (list code-all data-all 0 gdefs nil (xa-cmod-xcmdbg modf) ext-syms allowed))))
+         (_xchk (xa-obj-check-exts ext-syms allowed))) (list code-all data-all 0 gdefs nil (xa-cmod-xcmdbg modf) ext-syms allowed)))
 
 ;;; 5. Pillar B: Shared Runtime Object Emission (`--emit-lib-rt` / `--rt-from`)
 

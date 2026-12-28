@@ -223,6 +223,7 @@
     (list
       "tests/multi_target/wasm32/wasm32_rt_diet_test.aln"
       "tests/multi_target/wasm32/wasm32_simd_2x128_test.aln"
+      "tests/multi_target/ffi/ffi_callback_shared_rt_test.aln"
       "tests/multi_target/lib_objects/native_elf_diet_test.aln"
       "tests/multi_target/wasm32/wasm32_serial_par_r6_test.aln"
       "tests/multi_target/runtime/r2_r3_crc32_adler32_test.aln"

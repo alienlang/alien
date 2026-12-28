@@ -136,16 +136,20 @@
          (on-err (xa-ffi-exp-on-error export-decl)))
     (xa-be-a64-emit-c-tramp-core-lse-err-opt c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err out-p)))
 ;; Tail-recursively emit AArch64 internal-linkage C-ABI trampolines for static ffi-callback descriptors.
-(def xa-be-a64-emit-callback-tramps-loop (cbs lib-p tgt-desc fn-lbl-map lse-p acc)
+;; Threads `out-p` so hosted callbacks share once-per-object TC helpers like export-c does.
+(def xa-be-a64-emit-callback-tramps-loop (cbs lib-p tgt-desc fn-lbl-map lse-p out-p acc)
   (if (null cbs) (reverse acc)
     (let* ((cb (car cbs)) (k (string-downcase (str (nth 1 cb))))
            (hit (if (null fn-lbl-map) nil (xa-sb-get k fn-lbl-map)))
            (flbl (if (null hit) (xa-be-a64-fn-lbl k fn-lbl-map) (car (cdr hit))))
-           (tir (xa-be-a64-emit-c-tramp-core-lse (nth 0 cb) flbl (nth 2 cb) (nth 3 cb) lib-p tgt-desc lse-p)))
-      (xa-be-a64-emit-callback-tramps-loop (cdr cbs) lib-p tgt-desc fn-lbl-map lse-p (xa-rev-prepend tir acc)))))
+           (tir (xa-be-a64-emit-c-tramp-core-lse-err-opt (nth 0 cb) flbl (nth 2 cb) (nth 3 cb) lib-p tgt-desc lse-p 0 out-p)))
+      (xa-be-a64-emit-callback-tramps-loop (cdr cbs) lib-p tgt-desc fn-lbl-map lse-p out-p (xa-rev-prepend tir acc)))))
 ;; Emit AArch64 static internal-linkage C-ABI callback trampolines with explicit LSE toggle.
 (def xa-be-a64-emit-callback-tramps-lse (cbs lib-p tgt-desc fn-lbl-map lse-p)
-  (xa-be-a64-emit-callback-tramps-loop cbs lib-p tgt-desc fn-lbl-map lse-p nil))
+  (xa-be-a64-emit-callback-tramps-loop cbs lib-p tgt-desc fn-lbl-map lse-p nil nil))
+;; Emit callback trampolines sharing TC helpers (`out-p` mirrors export-c: `'size` under `-Os`, else `t`).
+(def xa-be-a64-emit-callback-tramps-opts (cbs lib-p tgt-desc fn-lbl-map lse-p out-p)
+  (xa-be-a64-emit-callback-tramps-loop cbs lib-p tgt-desc fn-lbl-map lse-p out-p nil))
 ;; Emit an AArch64 C-ABI export trampoline using the export-decl's alien-fn name directly.
 (def xa-be-a64-emit-export-c-tramp (export-decl lib-pfx tgt-desc)
   (let ((lse-p (and (not (null tgt-desc)) (or (equal (xa-tgt-os tgt-desc) "darwin") (equal (xa-tgt-os tgt-desc) "ios-sim")))))
