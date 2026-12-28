@@ -930,6 +930,7 @@
       "tests/touch/c11/touch_anim_ffi.aln"
       "tests/touch/c11/touch_ios_ffi.aln"
       "tests/touch/c11/test_alienpic_ios_host.aln"
+      "tests/touch/c11/wave1c/test_amdp_tape_c.aln"
       "tests/touch/c11/test_ambp_stream_c.aln"
       "tests/touch/c11/app_symbols.als"
       "tests/touch/c11/test_counter_ios_mock.aln"

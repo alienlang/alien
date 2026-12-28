@@ -1,0 +1,245 @@
+;;; tests/touch/c11/test_amdp_tape_c.aln -- Pure-Alien C11-FFI differential oracle for
+;;; am_bc_apply_delta (amdpHeaderValid) and am_dev_tape_record (devTapeRecord).
+
+(import touch_ffi_core :as fc)
+(import touch_abi :only (abi-const abi-off abi-size))
+
+(extern-c c-apply-delta "am_bc_apply_delta"
+  ((base c-ptr) (blen u64) (patch c-ptr) (plen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
+(extern-c c-tape-init "am_dev_tape_init" ((tp c-ptr)) -> void)
+(extern-c c-tape-record "am_dev_tape_record" ((tp c-ptr) (ev c-ptr) (n u64)) -> i32)
+
+;; Frozen AMDP/AMBC/DevTape constants checked against the C11 core headers.
+(def- am-ok () -> i64 0)
+(def- am-err-invalid () -> i64 (abi-const "AM_ERR_INVALID"))
+(def- am-err-state-too-large () -> i64 -9)
+(def- am-amdp-magic () -> i64 1346653505)
+(def- am-amdp-version () -> i64 1)
+(def- am-amdp-hdr-size () -> i64 84)
+(def- am-bc-max-bytes () -> i64 (abi-const "AM_BC_MAX_BYTES"))
+(def- am-bc-max-consts () -> i64 (abi-const "AM_BC_MAX_CONSTS"))
+(def- am-bc-max-strs () -> i64 (abi-const "AM_BC_MAX_STRS"))
+(def- am-bc-const-wire-size () -> i64 12)
+(def- am-const-i59 () -> i64 1)
+(def- am-dev-tape-max-turns () -> i64 64)
+(def- am-dev-tape-buf-bytes () -> i64 65536)
+(def- out-extra-bytes () -> i64 262144)
+
+;; Copy a regular binary file into an exact-size C heap allocation so ASan/Valgrind catch 1-byte overreads.
+(def- slurp-exact ((path str)) -> (pair int i64) (!io !ffi)
+  (let* ((raw (fc/slurp-file-bytes path))
+         (rp (car raw))
+         (n (cdr raw)))
+    (if (or (= rp 0) (fx<= n 0))
+      (progn (fc/xfree rp) (cons 0 0))
+      (let ((exact (fc/c-malloc n)))
+        (if (= exact 0)
+          (progn (fc/xfree rp) (cons 0 0))
+          (progn (fc/c-memcpy exact rp n) (fc/xfree rp) (cons exact n)))))))
+
+;; Mark 60,000 AM_CONST_I59 constant entries at 12-byte stride starting right after the AMDP header.
+(def- fill-const-tags! ((buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((off (fx+ (am-amdp-hdr-size) (fx* (am-bc-const-wire-size) i))))
+      (fc/wr-u8! buf off (am-const-i59))
+      (fill-const-tags! buf (fx+ i 1) n))))
+
+;; Write 23 UTF-8 'a' strings (22 * 65000 B + 44117 B) and return the ending byte offset.
+(def- fill-over-strs! ((buf int) (pos i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    pos
+    (let ((slen (if (fx< i 22) 65000 44117)))
+      (fc/wr-u32! buf pos slen)
+      (fc/c-memset (fc/ptr-add buf (fx+ pos 4)) 97 slen)
+      (fill-over-strs! buf (fx+ pos (fx+ 4 slen)) (fx+ i 1) n))))
+
+;; Build a fully backed, structurally valid AM_BC_MAX_BYTES + 1 AMDP fixture so only the max-bytes guard rejects it.
+(def- build-over-max-amdp ((ref-amdp int)) -> (pair int i64) !ffi
+  (let* ((total (fx+ (am-bc-max-bytes) 1))
+         (buf (fc/c-calloc 1 total)))
+    (if (= buf 0)
+      (cons 0 0)
+      (progn
+        (fc/wr-u32! buf 0 (am-amdp-magic))
+        (fc/wr-u16! buf 4 (am-amdp-version))
+        (fc/c-memcpy (fc/ptr-add buf 8) (fc/ptr-add ref-amdp 8) 32)
+        (fc/wr-u32! buf 72 60000)
+        (fc/wr-u32! buf 76 23)
+        (fc/wr-u16! buf 80 1)
+        (fill-const-tags! buf 0 60000)
+        (let* ((pos0 (fx+ (am-amdp-hdr-size) (fx* 60000 (am-bc-const-wire-size))))
+               (pos1 (fill-over-strs! buf pos0 0 23))
+               (end (fx+ pos1 (fx+ 12 (fx* 500000 4)))))
+          (fc/wr-u16! buf pos1 0)
+          (fc/wr-u16! buf (fx+ pos1 2) 0)
+          (fc/wr-u16! buf (fx+ pos1 4) 0)
+          (fc/wr-u16! buf (fx+ pos1 6) 0)
+          (fc/wr-u32! buf (fx+ pos1 8) 500000)
+          (if (fx= end total)
+            (cons buf total)
+            (progn (fc/xfree buf) (cons 0 0))))))))
+
+;; Verify one mutated AMDP header copy fails with AM_ERR_INVALID.
+(def- check-bad-hdr ((base int) (bl i64) (amdp int) (dl i64) (bad int) (out int) (ol int)
+                     (off i64) (width i64) (val i64) (rc-fail i64)) -> i64 !ffi
+  (fc/c-memcpy bad amdp dl)
+  (cond
+    ((fx= width 2) (fc/wr-u16! bad off val))
+    (t (fc/wr-u32! bad off val)))
+  (ffi-write-u64 ol 0 (fx+ (am-bc-max-bytes) 1))
+  (if (fx= (c-apply-delta base bl bad dl out (am-bc-max-bytes) ol) (am-err-invalid)) 0 rc-fail))
+
+;; Verify corrupted AMDP headers (magic, version, flags, reserved) and 83-byte truncation.
+(def- check-hdr-cases ((base int) (bl i64) (amdp int) (dl i64) (bad int) (trunc int)
+                       (trunc-len i64) (out int) (ol int)) -> i64 !ffi
+  (fc/c-memcpy trunc amdp trunc-len)
+  (let ((e13 (check-bad-hdr base bl amdp dl bad out ol 0 4 (fxxor (am-amdp-magic) 1) 13))
+        (e14 (check-bad-hdr base bl amdp dl bad out ol 4 2 2 14))
+        (e15 (check-bad-hdr base bl amdp dl bad out ol 6 2 1 15))
+        (e16 (check-bad-hdr base bl amdp dl bad out ol 82 2 1 16)))
+    (cond
+      ((not (fx= e13 0)) e13)
+      ((not (fx= e14 0)) e14)
+      ((not (fx= e15 0)) e15)
+      ((not (fx= e16 0)) e16)
+      (t
+       (ffi-write-u64 ol 0 (fx+ (am-bc-max-bytes) 1))
+       (if (fx= (c-apply-delta base bl trunc trunc-len out (am-bc-max-bytes) ol) (am-err-invalid))
+         0 17)))))
+
+;; Verify AM_BC_MAX_BYTES + 1, AM_BC_MAX_CONSTS + 1 and AM_BC_MAX_STRS + 1 guards.
+(def- check-limit-cases ((base int) (bl i64) (amdp int) (dl i64) (bad int)
+                         (out int) (out-cap i64) (ol int)) -> i64 !ffi
+  (let* ((ov (build-over-max-amdp amdp))
+         (over (car ov))
+         (over-len (cdr ov))
+         (rc (cond
+               ((= over 0) 31)
+               ((not (fx= (c-apply-delta base bl over over-len out out-cap ol) (am-err-invalid))) 18)
+               (t
+                (fc/c-memcpy bad amdp dl)
+                (fc/wr-u32! bad 72 (fx+ (am-bc-max-consts) 1))
+                (if (fx>= (c-apply-delta base bl bad dl out (am-bc-max-bytes) ol) 0)
+                  19
+                  (progn
+                    (fc/c-memcpy bad amdp dl)
+                    (fc/wr-u32! bad 76 (fx+ (am-bc-max-strs) 1))
+                    (if (fx>= (c-apply-delta base bl bad dl out (am-bc-max-bytes) ol) 0)
+                      20 0)))))))
+    (fc/xfree over)
+    rc))
+
+;; Verify AMDP positive apply, poisoned output parity, corrupted headers, truncation, max-bytes and pool limits.
+(def- check-amdp-cases ((base int) (bl i64) (tgt int) (tl i64) (amdp int) (dl i64)
+                        (out int) (out-cap i64) (ol int)) -> i64 !ffi
+  (let ((poison (fxxor (fc/rd-u8 tgt 0) 255)))
+    (fc/c-memset out poison out-cap)
+    (ffi-write-u64 ol 0 (fxxor tl 1))
+    (cond
+      ((not (fx= (c-apply-delta base bl amdp dl out (am-bc-max-bytes) ol) (am-ok))) 10)
+      ((or (not (= (ffi-read-u64 ol 0) tl)) (not (fx= (fc/c-memcmp out tgt tl) 0))) 11)
+      (t
+       (let* ((trunc-len (fx- (am-amdp-hdr-size) 1))
+              (bad (fc/c-malloc dl))
+              (trunc (fc/c-malloc trunc-len))
+              (rc (if (or (= bad 0) (= trunc 0))
+                    12
+                    (let ((r-hdr (check-hdr-cases base bl amdp dl bad trunc trunc-len out ol)))
+                      (if (not (fx= r-hdr 0))
+                        r-hdr
+                        (check-limit-cases base bl amdp dl bad out out-cap ol))))))
+         (fc/xfree trunc)
+         (fc/xfree bad)
+         rc)))))
+
+;; Record 64 four-byte turns into tp and verify monotone offsets, lengths, turn_count and ev_used.
+(def- fill-tape-64 ((tp int) (ev4 int) (i i64) (off-ev-off i64) (off-ev-len i64)
+                     (off-cnt i64) (off-used i64)) -> i64 !ffi
+  (if (fx>= i (am-dev-tape-max-turns))
+    0
+    (let ((rc (c-tape-record tp ev4 4)))
+      (cond
+        ((not (fx= rc (am-ok))) 23)
+        ((or (not (fx= (fc/rd-u32 tp off-cnt) (fx+ i 1)))
+             (not (fx= (fc/rd-u32 tp (fx+ off-ev-off (fx* i 4))) (fx* i 4)))
+             (not (fx= (fc/rd-u32 tp (fx+ off-ev-len (fx* i 4))) 4))
+             (not (fx= (fc/rd-u32 tp off-used) (fx* (fx+ i 1) 4)))) 24)
+        (t (fill-tape-64 tp ev4 (fx+ i 1) off-ev-off off-ev-len off-cnt off-used))))))
+
+;; Verify AmDevTape bounds with disjoint exact-size 4-byte, 1-byte and 65537-byte buffers.
+(def- check-tape-cases () -> i64 !ffi
+  (let* ((tp (fc/c-calloc 1 (abi-size "AmDevTape")))
+         (ev4 (fc/c-malloc 4))
+         (ev1 (fc/c-malloc 1))
+         (off-ev-off (abi-off "AmDevTape" "ev_off[0]"))
+         (off-ev-len (abi-off "AmDevTape" "ev_len[0]"))
+         (off-cnt (abi-off "AmDevTape" "turn_count"))
+         (off-used (fx+ off-cnt 4))
+         (rc
+           (if (or (= tp 0) (= ev4 0) (= ev1 0))
+             21
+             (progn
+               (fc/wr-u8! ev4 0 1)
+               (fc/wr-u8! ev4 1 2)
+               (fc/wr-u8! ev4 2 3)
+               (fc/wr-u8! ev4 3 4)
+               (fc/wr-u8! ev1 0 1)
+               (c-tape-init tp)
+               (cond
+                 ((or (not (fx= (c-tape-record tp ev4 0) (am-err-invalid)))
+                      (not (fx= (fc/rd-u32 tp off-cnt) 0))
+                      (not (fx= (fc/rd-u32 tp off-used) 0))) 22)
+                 (t
+                  (let ((f64 (fill-tape-64 tp ev4 0 off-ev-off off-ev-len off-cnt off-used)))
+                    (cond
+                      ((not (fx= f64 0)) f64)
+                      ((not (fx= (c-tape-record tp ev4 4) (am-err-state-too-large))) 25)
+                      ((or (not (fx= (fc/rd-u32 tp off-cnt) (am-dev-tape-max-turns)))
+                           (not (fx= (fc/rd-u32 tp off-used) (fx* (am-dev-tape-max-turns) 4)))) 26)
+                      (t
+                       (progn
+                         (c-tape-init tp)
+                         (let* ((big (fc/c-calloc 1 (fx+ (am-dev-tape-buf-bytes) 1)))
+                                (rbig (cond
+                                        ((= big 0) 27)
+                                        ((or (not (fx= (c-tape-record tp big (fx+ (am-dev-tape-buf-bytes) 1))
+                                                       (am-err-invalid)))
+                                             (not (fx= (fc/rd-u32 tp off-cnt) 0))) 28)
+                                        ((or (not (fx= (c-tape-record tp big (am-dev-tape-buf-bytes)) (am-ok)))
+                                             (not (fx= (fc/rd-u32 tp off-used) (am-dev-tape-buf-bytes)))) 29)
+                                        ((or (not (fx= (c-tape-record tp ev1 1) (am-err-state-too-large)))
+                                             (not (fx= (fc/rd-u32 tp off-cnt) 1))
+                                             (not (fx= (fc/rd-u32 tp off-used) (am-dev-tape-buf-bytes)))) 30)
+                                        (t 0))))
+                           (fc/xfree big)
+                           rbig)))))))))))
+    (fc/xfree ev1)
+    (fc/xfree ev4)
+    (fc/xfree tp)
+    rc))
+
+;; Entrypoint: argv = (prog base.ambc tgt.ambc delta.amdp). Returns 0 on success or exact check code on failure.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((args (sys-argv)))
+    (if (not (= (len args) 4))
+      2
+      (let* ((bs (slurp-exact (nth 1 args)))
+             (ts (slurp-exact (nth 2 args)))
+             (ds (slurp-exact (nth 3 args)))
+             (base (car bs)) (bl (cdr bs))
+             (tgt (car ts)) (tl (cdr ts))
+             (amdp (car ds)) (dl (cdr ds))
+             (out-cap (fx+ (am-bc-max-bytes) (out-extra-bytes)))
+             (out (fc/c-malloc out-cap))
+             (ol (fc/c-malloc 8))
+             (rc (if (or (= base 0) (= tgt 0) (= amdp 0) (= out 0) (= ol 0) (fx< dl (am-amdp-hdr-size)))
+                   3
+                   (let ((r1 (check-amdp-cases base bl tgt tl amdp dl out out-cap ol)))
+                     (if (fx= r1 0) (check-tape-cases) r1)))))
+        (fc/xfree ol)
+        (fc/xfree out)
+        (fc/xfree amdp)
+        (fc/xfree tgt)
+        (fc/xfree base)
+        rc))))
