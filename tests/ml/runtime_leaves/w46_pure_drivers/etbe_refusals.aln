@@ -1,0 +1,102 @@
+;;; Requests that the embedding table and the optimizer refuse: which error comes first, and what NCCL is asked when a
+;;; send or its group fails.
+
+(module w46_pure_drivers.etbe_refusals
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w46_pure_drivers.fake_cuda :as cuda)
+  (export check-refusals open-group! close-group!)
+
+  ;; Process group 0 of two ranks on communicator 1, and a pool of streams whose lane 0 is the session's stream.
+  (def open-group! ((st int)) -> int !ffi
+    (let* ((g (c/item (c/address "g_dist_groups") "RtDistGroup" 0)) (_z (ffi-memset g 0 (c/size "RtDistGroup")))
+           (pool (nth 0 (c/with-reply (lambda ((_reply int) (code int) (msg int)) -> any
+                                        (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> c-ptr)
+                                                   (c/address "rt_streams_ensure") st code msg 256))))))
+      (k/chk! "a pool of streams" (not (= pool 0)))
+      (c/put! (c/item pool "RtCudaStreamsState.lanes" 0) "RtCommLane" (list "stream" (cuda/handle "2")))
+      (c/put! g "RtDistGroup"
+        (list "active" 1 "is_nccl" 1 "world_size" 2 "rank" 0 "send_fd" -1 "recv_fd" -1 "nccl_comm" (cuda/handle "1")))))
+  ;; Closes the group and frees the pool.
+  (def close-group! ((st int) (g int)) -> int !ffi
+    (c/put! g "RtDistGroup" '("active" 0))
+    (k/take-back! (c/get st "RtState.streams_state"))
+    (c/put! st "RtState" '("streams_state" 0)))
+  ;; An abort takes the communicator away. Gives it back.
+  (def- revive! ((g int)) -> int !ffi
+    (a/same! "aborted group" (list (c/get g "RtDistGroup.aborted") (c/get g "RtDistGroup.nccl_comm")) '(1 0))
+    (c/put! g "RtDistGroup" (list "aborted" 0 "nccl_comm" (cuda/handle "1"))))
+
+  ;; During a capture an all-to-all is refused before its lists are read, but a snapshot only after its numbers.
+  (def- check-capture ((st int)) -> int !ffi
+    (c/put! st "RtState" '("cu.is_capturing" 1))
+    (c/refused! "rt_etbe_h_alltoallv" st '("ETBE_ALLTOALLV" "0" "1" "2" "0" "0" "2" "bad" "0,0" "0,0" "0,0")
+                "ERR_INVALID_ARG" "capture")
+    (c/refused! "rt_etbe_h_dckpt_snap" st
+                '("ETBE_DELTA_CKPT_SNAP" "/tmp/x" "1" "3" "2" "0" "1" "2" "3" "4" "1" "64" "0") "ERR_PARSE" "")
+    (c/put! st "RtState" '("cu.is_capturing" 0)))
+
+  ;; A group that has started ends even when a send fails, and one that hasn't started doesn't end. Either way the
+  ;; communicator is aborted. h1 and h2 are tensors of 16 floats at p1 and p2.
+  (def- check-failed-sends ((st int) (h1 str) (h2 str) (p1 int) (p2 int)) -> int !ffi
+    (let* ((g (open-group! st)) (migrate (list "ETBE_TABLE_MIGRATE_P2P" "0" "1" "0" "1" h1 "0" "4")))
+      (cuda/calls!)
+      (cuda/fail! 'send 3)
+      (c/refused! "rt_etbe_h_alltoallv" st (list "ETBE_ALLTOALLV" "0" h1 h2 "0" "0" "2" "4,4" "0,4" "4,4" "0,4")
+                  "ERR_DIST_NCCL" "")
+      (a/same! "failed all-to-all" (cuda/calls!)
+               `((copy ,p2 ,p1 16 ,(cuda/handle "2")) (start) (send ,(+ p1 16) 4 1) (end) (abort)))
+      (revive! g)
+      (c/refused! "rt_etbe_h_migrate" st migrate "ERR_DIST_NCCL" "")
+      (a/same! "failed migration" (cuda/calls!) `((start) (send ,p1 4 1) (end) (abort)))
+      (revive! g)
+      (cuda/fail! 'start 3)
+      (c/refused! "rt_etbe_h_migrate" st migrate "ERR_DIST_NCCL" "")
+      (a/same! "group that didn't start" (cuda/calls!) '((start) (abort)))
+      (revive! g)
+      (cuda/fail! 'start 0)
+      (cuda/fail! 'send 0)
+      (c/refused! "rt_etbe_h_migrate" st
+                  (list "ETBE_TABLE_MIGRATE_P2P" "0" "2" "0" "1" "999999" "0" "4" "bad" "1" h1 "0" "4")
+                  "ERR_INVALID_ARG" "bad op")
+      (a/same! "no call for a bad operation" (cuda/calls!) nil)
+      (close-group! st g)))
+
+  ;; The optimizer reads sizes before it looks up handles, and names the tensor and member that isn't there.
+  (def- check-optimizer ((st int) (h1 str) (h2 str)) -> int !ffi
+    (let* ((none "999999") (list-of (c/new "RtOptimList")) (a (string-to-number h1)) (b (string-to-number h2))
+           (h (k/i64s (list a b a b 999999 b a b))))
+      (ffi-write-bytes (c/item st "RtState.sm_arch" 0) 5 "sm_80")
+      (c/put! st "RtState" '("cu.cuModuleLoadDataEx" 1 "cu.cuModuleGetFunction" 1))
+      (c/refused! "rt_cuda_optim_try_dispatch" st (list "OPTIM_TRAIN_EMBED_BWD" none none none none none "4" "3" "8")
+                  "ERR_PARSE" "")
+      (c/refused! "rt_cuda_optim_try_dispatch" st (list "OPTIM_TRAIN_EMBED_SUMSQ" none none "4" "3" "8" none)
+                  "ERR_PARSE" "")
+      (c/put! list-of "RtOptimList" (list "in_use" 1 "kind" 2 "arity" 4 "n_tensors" 2 "n_added" 2 "handles" h))
+      (let ((r (c/with-reply (lambda ((reply int) (code int) (msg int)) -> any
+                               (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64 c-ptr c-ptr u64) -> bool)
+                                          (c/address "rt_optim_pack") st list-of 0 reply 512 code msg 256)))))
+        (a/same! "list with a missing tensor" r
+                 '(nil "" "ERR_INVALID_ARG" "optim list tensor 1 member 0 is not a live CUDA slot")))
+      st))
+
+  ;; Verbs of the embedding table with a bad argument, without a device, and one that belongs to somebody else.
+  (def- check-verbs ((st int) (h1 str)) -> bool !ffi
+    (c/refused! (c/etbe) st '("ETBE_PREPARE" "not_a_num") "ERR_PARSE" "")
+    (c/put! st "RtState" '("is_cuda" 0))
+    (c/refused! (c/etbe) st '("ETBE_PREPARE" "18446744073709551615") "ERR_UNSUPPORTED" "")
+    (c/put! st "RtState" '("is_cuda" 1))
+    (a/same! "nothing to wait for" (c/served! (c/etbe) st '("ETBE_DELTA_CKPT_WAIT")) "done 0.000 0.000")
+    (c/refused! (c/etbe) st '("ETBE_INIT_TABLES" "1" "0" "4" "0" "7" "0.1") "ERR_PARSE" "")
+    (c/refused! (c/etbe) st (list "ETBE_SCALE_INPLACE" h1 "nan") "ERR_PARSE" "")
+    (c/refused! (c/etbe) st '("ETBE_DELTA_CKPT_INIT" "2147483649") "ERR_INVALID_ARG" "")
+    (a/same! "verb of another family" (c/ask (c/etbe) st '("NOT_ETBE")) '(0 "" "" ""))
+    (a/same! "no calls" (cuda/calls!) nil))
+
+  ;; Every refusal, on a session with tensors h1 and h2 at p1 and p2.
+  (def check-refusals ((st int) (h1 str) (h2 str) (p1 int) (p2 int)) -> bool !ffi
+    (k/scope (check-capture st))
+    (k/scope (check-failed-sends st h1 h2 p1 p2))
+    (k/scope (check-optimizer st h1 h2))
+    (k/scope (check-verbs st h1))))

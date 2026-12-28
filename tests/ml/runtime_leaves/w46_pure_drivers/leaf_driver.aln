@@ -1,0 +1,82 @@
+;;; Checks the 64 exports of rt_w7_etbe_leaves.aln, rt_w7_optim_leaves.aln and rt_w7_planops_leaves.aln through the C
+;;; ABI. Each case with a device address runs at a low address and at one with top byte 0xb4. With --vg there are fewer
+;;; random cases. m18_w7_postptx_cuda_fs_test.aln runs both, the second one under Valgrind.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w46_pure_drivers.leaf_abi :as a)
+(import w46_pure_drivers.etbe_launch :as launch)
+(import w46_pure_drivers.etbe_backward :as backward)
+(import w46_pure_drivers.etbe_delta :as delta)
+(import w46_pure_drivers.etbe_fuzz :as frames)
+(import w46_pure_drivers.etbe_wire :as wire)
+(import w46_pure_drivers.optim_leaves :as optim)
+(import w46_pure_drivers.optim_disjoint :as disjoint)
+(import w46_pure_drivers.planops_leaves :as planner)
+
+(extern-c seed! "w46_seed" ((v u64)) -> i64)
+(extern-c fill-bytes! "w46_fill_bytes" ((p c-ptr) (n i64)) -> i64)
+
+;; r is an input and w an output, and the other arguments are integers.
+(a/hostile optimizer-calls (r w) (a b c d) "w7_opt_"
+  (scale-ok a) (decode-step a) (parse-kind r) (kind-info a) (parse-hex r a w) (classify-verb r) (validate-gnorm a b)
+  (validate-adamw a b c d a b) (validate-sgd a b c d a) (state-init w a b c d a) (state-restore-check w a b c d a)
+  (state-dump-fmt r a w) (find-state r a) (note-opt w a) (validate-list a b c r w w) (plan-desc a b c r w)
+  (fill-desc a b c r r r w) (check-round r a) (cgraph-slot w a b) (cgraph-opt-step r w a b c)
+  (cgraph-norm-pending w w a b) (note-gnorm w w a b) (cgraph-replay-entry w r a b c) (train-validate-span r a b c w)
+  (train-state-disjoint r a b c) (train-pack-table r a w) (train-disjoint r a b c w)
+  (train-validate-adamw a b c d a b c d a) (train-plan-splitk a b c d a b c d a b c) (train-plan-embed a b c d r))
+(a/hostile planner-calls (r w) (a b c d) "w7_po_"
+  (plan-emb-bag r a b c d a w) (plan-rwad r a b c w) (plan-j2p r a b c d w) (plan-p2j r a b c d w)
+  (plan-argsort r a b c w) (plan-tbe-fwd r a b c d w) (plan-tbe-qfwd r a b c d a w) (plan-tbe-qpack r a b c w)
+  (plan-tbe-bwd r r w) (plan-interact r a b c d w) (plan-gemm-epi r a b c d w) (plan-lt-gemm r a b c d a w)
+  (plan-bmm-ex r a b c d a b w) (hstu-check r r w) (hstu-bwd-plan r a w) (topk-check r a b c d w)
+  (topk-row r a b w w w) (rwad-multi-build-blk r a w w) (bcopy-step r a b w w))
+
+;; Lengths of the first nine rounds, which have no buffers. Later ones leave out every fifth input and seventh output.
+(def- lengths () -> (list int) (list -1 (k/imin) 0 1 7 15 31 63 255))
+
+;; A block of exactly n bytes with those at data, or a null pointer when it is left out.
+(def- block ((left-out bool) (n int) (data int)) -> int !ffi
+  (if left-out 0 (k/copy! (k/buf (k/size-of n)) data (k/size-of n))))
+;; The value v in round at, and a random word in every other round i.
+(def- fixed! ((i i64) (at i64) (v int)) -> int !ffi (if (fx= i at) v (u64->i64 (a/next!))))
+
+;; Round i. Each call gets blocks of exactly the length it is told. out keeps what the leaves stored for the next one.
+(def- random-round ((in int) (out int) (i i64)) -> any !ffi
+  (let* ((early (fx< i 9)) (nr (if early (nth i (lengths)) (a/below! 512)))
+         (nw (if early (nth (fxmod (fx+ i 3) 9) (lengths)) (a/below! 512))) (_f (if early 0 (fill-bytes! in 512)))
+         (a (if (fx= i 0) (k/imin) (fixed! i 1 (k/imax)))) (b (if (fx= i 2) -1 (fixed! i 3 0)))
+         (c (fixed! i 4 (k/imin))) (d (fixed! i 5 (k/imax))) (r (block (or early (fx= (fxmod i 5) 0)) nr in))
+         (w (block (or early (fx= (fxmod i 7) 0)) nw out)))
+    (optimizer-calls r nr w nw a b c d)
+    (planner-calls r nr w nw a b c d)
+    (if (= w 0) 0 (k/copy! out w (k/size-of nw)))))
+
+;; 96 rounds.
+(def- check-random-calls () -> bool !ffi
+  (k/scope
+    (let ((in (k/zbuf 4096)) (out (k/zbuf 4096)))
+      (k/times (i 0 96) (k/scope (random-round in out i))))))
+
+;; Runs f with device memory at a low address, and with a tagged one.
+(def- at-both ((f (fn (int) bool !ffi))) -> bool !ffi (progn (k/scope (f 0)) (k/scope (f (a/tag)))))
+
+;; Every group in turn.
+(def main () -> i64 (!io !ffi)
+  (let ((few (equal (nth 1 (append (sys-argv) '(""))) "--vg")))
+    (seed! (a/hx "5eed77c0da123456"))
+    (at-both launch/check-launches)
+    (at-both backward/check-backward)
+    (at-both delta/check-deltas)
+    (frames/check-hostile-frames)
+    (wire/check-requests)
+    (at-both wire/check-all-to-all)
+    (optim/check-optimizer)
+    (disjoint/check-disjoint (if few 1024 20480) (if few 64 256))
+    (at-both optim/check-lists)
+    (at-both planner/check-planner)
+    (check-random-calls)
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat (str (k/checks)) " checks"))
+    (print "W7_LEAVES_OK")
+    0))

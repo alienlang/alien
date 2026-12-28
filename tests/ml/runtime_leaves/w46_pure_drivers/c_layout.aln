@@ -1,0 +1,79 @@
+;;; Offsets and sizes of members of C structs, from what `readelf --debug-dump=info` prints about an object. A type or
+;;; member that is missing is an error.
+
+(module w46_pure_drivers.c_layout
+  (import sh :as sh)
+  (import str :as s)
+  (export debug-info! layout hex)
+
+  ;; The debug information of an object as text, down to the members of file-level types.
+  (def debug-info! ((readelf str) (obj str)) -> str !exec
+    (let ((r (sh/exec-cmd (list readelf "--debug-dump=info" "--dwarf-depth=3" "-W" obj) "")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "(DW_TAG_compile_unit)")) (at r 1)
+        (error (cat "readelf shows no debug information of " obj ": " (at r 2))))))
+
+  ;; An entry is the position of its line " <LEVEL><OFFSET>: ... (DW_TAG_x)". Its attributes are indented more.
+  (def- next-entry ((x str) (e i64)) -> i64 (let ((n (string-find x "\n <" e))) (if (fx< n 0) (len x) (fx+ n 1))))
+  (def- level ((x str) (e i64)) -> i64 (if (fx>= e (len x)) 0 (fx- (byte x (fx+ e 2)) 48)))
+  (def- tagged? ((x str) (e i64) (tag str)) -> bool
+    (s/contains (sub x e (string-find x "\n" e)) (cat "(DW_TAG_" tag ")")))
+  ;; The last word of the line of attribute DW_AT_name, or "".
+  (def- attr ((x str) (e i64) (name str)) -> str
+    (let ((k (string-find x (cat "DW_AT_" name) e)))
+      (if (or (fx< k 0) (fx>= k (next-entry x e))) ""
+        (str (car (reverse (s/split-ws (sub x k (string-find x "\n" k)))))))))
+  (def- number ((x str) (e i64) (name str)) -> i64
+    (let* ((v (attr x e name)) (n (if (s/starts-with v "0x") (hex (sub v 2 (len v)) 0 0) (s/parse-uint v))))
+      (if (null n) (error (cat "debug information has no " name " for " (attr x e "name"))) n)))
+
+  ;; The number that the lowercase hexadecimal digits of v from i on spell, after acc.
+  (def hex ((v str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len v)) acc
+      (let ((c (byte v i))) (hex v (fx+ i 1) (fx+ (fx* acc 16) (fx- c (if (fx< c 58) 48 87)))))))
+
+  ;; The entry that the type of e refers to as <0xOFFSET>. Only void has none.
+  (def- type-of ((x str) (e i64)) -> i64
+    (let ((k (string-find x "DW_AT_type " e)))
+      (if (or (fx< k 0) (fx>= k (next-entry x e))) (error (cat "no type for " (attr x e "name")))
+        (let* ((at (fx+ (string-find x "<0x" k) 3))
+               (hit (string-find x (cat "><" (sub x at (string-find x ">" at)) ">: ") 0)))
+          (if (fx< hit 3) (error (cat "no entry for the type of " (attr x e "name"))) (fx- hit 3))))))
+  ;; The structure behind e, through names, qualifiers and array types.
+  (def- structure ((x str) (e i64)) -> i64 (if (tagged? x e "structure_type") e (structure x (type-of x e))))
+  ;; Bytes of a value of e, or of one element when it is an array.
+  (def- size-of ((x str) (e i64)) -> i64
+    (cond
+      ((tagged? x e "pointer_type") 8)
+      ((or (tagged? x e "array_type") (equal (attr x e "byte_size") "")) (size-of x (type-of x e)))
+      (t (number x e "byte_size"))))
+
+  ;; The file-level type with this name, from position k on.
+  (def- named ((x str) (name str) (k i64)) -> i64
+    (let ((hit (string-find x (cat ": " name) k)))
+      (if (fx< hit 0) (error (cat "debug information has no type " name))
+        (let ((e (entry-of x hit)))
+          (if (and (fx= (level x e) 1) (tagged? x e "typedef") (equal (attr x e "name") name)) e
+            (named x name (fx+ hit 1)))))))
+  (def- entry-of ((x str) (k i64)) -> i64
+    (if (and (fx= (byte x k) 32) (fx= (byte x (fx+ k 1)) 60) (fx= (byte x (fx- k 1)) 10)) k (entry-of x (fx- k 1))))
+  ;; The member with this name, from entry e on, of a structure at level d.
+  (def- member-of ((x str) (d i64) (e i64) (name str)) -> i64
+    (cond
+      ((fx<= (level x e) d) (error (cat "debug information has no member " name)))
+      ((and (fx= (level x e) (fx+ d 1)) (tagged? x e "member") (equal (attr x e "name") name)) e)
+      (t (member-of x d (next-entry x e) name))))
+
+  ;; "NAME OFFSET SIZE" of the member that path leads to from entry e, which is at offset off.
+  (def- fact ((x str) (name str) (e i64) (path (list str)) (off i64)) -> str
+    (if (null path) (cat name " " (str off) " " (str (size-of x e)))
+      (let* ((r (structure x e)) (m (member-of x (level x r) (next-entry x r) (car path))))
+        (fact x name m (cdr path) (fx+ off (number x m "data_member_location"))))))
+
+  ;; The facts for each row (type member ...) and for the types themselves. A member may be a path such as cu.stream.
+  (def layout ((x str) (rows (list (list str)))) -> (list str)
+    (if (null rows) nil
+      (append (type-facts x (car (car rows)) (named x (car (car rows)) 0) (cdr (car rows))) (layout x (cdr rows)))))
+  (def- type-facts ((x str) (type str) (e i64) (members (list str))) -> (list str)
+    (if (null members) (list (fact x type e nil 0))
+      (cons (fact x (cat type "." (car members)) e (s/split-ws (s/replace-all (car members) "." " ")) 0)
+            (type-facts x type e (cdr members))))))

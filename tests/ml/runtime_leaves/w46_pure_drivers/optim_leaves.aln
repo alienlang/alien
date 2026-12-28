@@ -1,0 +1,102 @@
+;;; The optimizer leaves: hexadecimal state words, state images, captured graphs, and lists that repeat a buffer or
+;;; overflow.
+
+(module w46_pure_drivers.optim_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (export check-optimizer check-lists)
+
+  (a/leaves "w7_opt_" (scale-ok i) (decode-step i) (parse-kind b) (kind-info i) (parse-hex bib) (classify-verb b)
+            (state-init biiiii) (state-dump-fmt bib) (state-restore-check biiiii) (cgraph-norm-pending bpiii)
+            (note-gnorm bpiii) (cgraph-opt-step bpiiii) (cgraph-replay-entry bbiii) (validate-list iiibbb))
+
+  ;; The code for text as a state word of 32 or 64 bits, and the word itself when it is one.
+  (def- hex-word ((text str) (is32 i64)) -> (list int) !ffi
+    (let* ((out (k/zbuf 8)) (rc (parse-hex (k/bytes-of text) is32 out)))
+      (cons rc (if (= rc 1) (list (a/word out 0)) nil))))
+
+  ;; Scales that are finite and normal as floats, step counts that a float holds, and names.
+  (def- check-scalars () -> bool !ffi
+    (k/each ((r (list any)) '(("0" 1 (1 0)) ("0x00000000" 1 (1 0)) ("0x3f800000" 1 (1 1065353216)) ("0X100000000" 1 (0))
+                              ("+1" 0 (0))))
+      (a/same! (cat "state word " (nth 0 r)) (hex-word (nth 0 r) (nth 1 r)) (nth 2 r)))
+    (k/each (r (list (cons 1.0 1) (cons 0.0 0) (cons -1.0 0) (cons (k/nan) 0) (cons (k/inf) 0)
+                     (cons (bits->f64 (a/hx "47efffffe0000000")) 1) ; largest float, smallest normal one, and a quarter
+                     (cons (bits->f64 (a/hx "3810000000000000")) 1) (cons (bits->f64 (a/hx "37f0000000000000")) 0)))
+      (a/same! (cat "scale " (str (car r))) (scale-ok (f64->bits (car r))) (cdr r)))
+    (k/each (r '((0.0 . 0) (16777215.0 . 16777215) (16777216.0 . 16777216) (-1.0 . 16777216)))
+      (a/same! (cat "step " (str (car r))) (decode-step (f64->f32-bits (car r))) (cdr r)))
+    (a/same! "kind" (list (parse-kind (k/bytes-of "ADAM")) (kind-info 2)) '(2 516))
+    (a/same! "verb" (classify-verb (k/bytes-of "OPTIM_STATE_RESTORE")) 18))
+
+  ;; A new state image can be dumped as text and restored, which makes it generation 2.
+  (def- check-image () -> bool !ffi
+    (let ((image (k/buf 256)) (scale (f64->bits 65536.0)))
+      (a/same! "new state" (state-init image scale (f64->f32-bits 65536.0) (f64->bits 2.0) (f64->bits 0.5) 2000) 1)
+      (k/chk! "dumped state" (> (state-dump-fmt image 2 (k/buf 300)) 100))
+      (a/same! "restored state" (list (state-restore-check image scale 0 0 2 1) (ffi-read-u8 image 96)) '(1 2))))
+
+  ;; The words vs in a zeroed block of n bytes, and v in one of its bytes.
+  (def- record ((n i64) (vs (list int))) -> int !ffi
+    (let ((p (k/zbuf n))) (k/times (i 0 (len vs)) (a/word! p i (nth i vs))) p))
+  (def- byte! ((p int) (i i64) (v i64)) -> int !ffi (progn (ffi-write-u8 p i v) p))
+
+  ;; A capture that nobody tracks leaves the state in host memory alone.
+  (def- check-untracked () -> bool !ffi
+    (let* ((reg (byte! (byte! (record 40 '(42 5 4 10)) 32 1) 33 1)) (before (k/copy! (k/buf 40) reg 40)))
+      (unchanged! reg before (cgraph-norm-pending reg 0 0 2 1))
+      (unchanged! reg before (note-gnorm reg 0 0 2 0))
+      (unchanged! reg before (cgraph-opt-step reg 0 0 2 1 1))))
+  (def- unchanged! ((reg int) (before int) (code int)) -> bool !ffi
+    (k/chk! "untracked capture" (and (= code 0) (k/same-bytes? reg before 40))))
+
+  ;; A captured graph of state 77 that advances the step by adv and needs req more unscaled steps. Repeat counts whose
+  ;; product wraps are refused, and counters stop at their largest value.
+  (def- check-graphs () -> bool !ffi
+    (let* ((reg (byte! (record 40 '(77 0 0 1)) 33 1)) (graph (byte! (record 73 '(77)) 72 1)) (big (a/bit 62))
+           (needs! (lambda ((adv i64) (req i64)) -> any (k/w32! graph 8 adv) (k/w32! graph 12 req)))
+           (refused! (lambda ((repeat int) (mode i64)) -> any
+                       (a/same! (cat "replays " (str repeat)) (cgraph-replay-entry reg graph 0 repeat mode) -5))))
+      (needs! 4 4)
+      (refused! big 0)
+      (refused! (+ big 1) 0)
+      (needs! 4 1)
+      (refused! (+ big 1) 0)
+      (refused! big 1)
+      (refused! (+ big 1) 1)
+      (a/same! "unscaled steps kept" (a/word reg 3) 1)
+      (needs! 4294967295 4294967294)
+      (a/same! "step in a graph" (cgraph-opt-step reg graph 73 1 0 1) 0)
+      (a/same! "saturated counters" (list (k/w32 graph 8) (k/w32 graph 12)) '(4294967295 4294967295))))
+
+  ;; Validates a list of gradients given as tensor descriptions of four words. Returns the code and the total length.
+  (def- validate ((metas int) (n i64)) -> (list int) !ffi
+    (let ((info (k/zbuf 32))) (list (validate-list 1 1 n metas (k/buf (fx+ (fx* 16 n) 1024)) info) (a/word info 1))))
+
+  ;; Three tensors whose lengths add up to exactly UINT64_MAX, and to one more. Then the first and last at one address,
+  ;; with another between them that differs only in the top byte. Then 2048 addresses that differ in every byte, and one
+  ;; of them twice. device is added to the small addresses.
+  (def check-lists ((device int)) -> bool !ffi
+    (let* ((huge (k/imax)) (n 2048) (many (k/buf (fx* 32 n)))
+           (ms (k/i64s (list 3 0 huge (+ device 4096) 3 0 huge (+ device 8192) 3 0 1 (+ device 12288)))))
+      (a/same! "largest total" (validate ms 3) (list 0 (k/u64max)))
+      (a/word! ms 10 2)
+      (a/same! "total past 64 bits" (car (validate ms 3)) -8)
+      (k/each (r (list (list 2 16) (list 6 16) (list 7 (+ device 4096 (a/bit 58))))) (a/word! ms (car r) (nth 1 r)))
+      (a/same! "addresses that differ in the top byte" (car (validate ms 3)) 0)
+      (a/word! ms 11 (+ device 4096))
+      (a/same! "a buffer twice around another one" (car (validate ms 3)) -7)
+      (k/times (i 0 n)
+        (let* ((base (if (fx= (fxand i 1) 1) (a/bit 63) (+ device (a/hx "7f0000000000"))))
+               (row (list 3 0 16 (+ base (fx* 256 (fx+ (fx* i 131) 1))))))
+          (k/times (j 0 4) (a/word! many (fx+ (fx* 4 i) j) (nth j row)))))
+      (a/same! "distinct buffers" (car (validate many n)) 0)
+      (a/word! many (fx+ (fx* 4 (fx- n 1)) 3) (a/word many 71))
+      (a/same! "a buffer twice" (car (validate many n)) -7)))
+
+  ;; Everything but the lists.
+  (def check-optimizer () -> bool !ffi
+    (k/scope (check-scalars))
+    (k/scope (check-image))
+    (k/scope (check-untracked))
+    (k/scope (check-graphs))))

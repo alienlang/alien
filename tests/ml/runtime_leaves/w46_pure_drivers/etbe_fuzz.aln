@@ -1,0 +1,86 @@
+;;; Every elastic embedding table leaf with each buffer missing on its own, hostile lengths with exactly that much
+;;; memory behind them, and frames of hostile words in every size a verb uses. A buffer ends at an unreadable page, so
+;;; an access past it ends the driver even without Valgrind.
+
+(module w46_pure_drivers.etbe_fuzz
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (export check-hostile-frames)
+
+  (extern-c c-getpagesize "getpagesize" () -> i32)
+  (extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (n u64)) -> i32)
+  (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c fill-operand! "w46_fill_operand" ((p c-ptr) (n i64)) -> i64)
+  (extern-c fill-frame! "w46_fill_frame" ((p c-ptr) (n i64)) -> i64)
+
+  (a/leaves "w7_etbe_" (run ipi) (apply-body pipipipi))
+  (a/hostile call-all (f p0 p1 o0 o1) (vid a b c) "w7_etbe_"
+    (plan-snap f p0) (snap-xfer f a p0 o0) (snap-begin f p0 o0 o1) (apply-check f p0) (apply-hdr f p1 a)
+    (apply-xfer f a p0 o0) (plan-write o0 p0 p1 b o1) (verb-id p0) (parse-csv p0 c (u64-and b 1) o0)
+    (parse-wire vid (+ c 3) p0 p1 o0 o1) (plan-a2a c b (u64-and a 1) p0 p1 o0 o1) (plan-migrate c b a p0 o0 o1))
+
+  (def- lengths () -> (list int) (list -1 (k/imin) 0 1 8 24 48 80 512 1152 1640 3072 4096))
+  (def- any-length! () -> int !ffi (nth (a/below! 13) (lengths)))
+  (def- frames () -> (list int) (list 192 368 400 432 472 1152 392 328 1640))
+
+  ;; The address of an unreadable page with room bytes in front of it.
+  (def- guarded ((room i64) (page i64)) -> int !ffi
+    (let ((out (k/zbuf 8)))
+      (a/same! "guarded block" (c-memalign out page (fx+ room page)) 0)
+      (let ((end (+ (a/word out 0) room)))
+        (a/same! "unreadable page" (c-mprotect end page 0) 0)
+        end)))
+
+  ;; The n bytes at data in front of the page at end. A length below 1 gets the page itself.
+  (def- tail ((end int) (n int) (data int)) -> int !ffi
+    (if (> n 0) (k/copy! (- end n) data (k/size-of n)) end))
+  ;; The same, or a null pointer once in odds times.
+  (def- maybe ((odds i64) (end int) (n int) (data int)) -> int !ffi (if (fx= (a/below! odds) 0) 0 (tail end n data)))
+
+  ;; A body whose sections fit, or miss by a little or a lot, behind a header that names the same dense bytes. The
+  ;; frame, the data and the dense tensors p of n bytes are as hostile as before.
+  (def- hostile-body ((ends (vec any)) (fr int) (nf int) (data int) (n2 int) (a int) (p int) (n int)) -> any !ffi
+    (let* ((nd (a/below! 4)) (dense (u64-and (a/next!) 24)) (rows (a/below! 16)) (gap (u64-and (a/next!) 248))
+           (h (k/zbuf 80)) (end (+ (fx* 8 nd) (fx* 8 rows) gap)) (size (+ end dense)))
+      (k/each (r (list (cons 27 rows) (cons 34 gap) (cons 35 end))) (a/word! fr (car r) (cdr r)))
+      (let* ((add (if (fx= (a/below! 2) 1) a 0)) (w (nth (a/below! 3) '(27 34 35))))
+        (a/word! fr w (+ (a/word fr w) add)))
+      (ffi-memset data 0 32)
+      (a/word! data 0 (if (fx= nd 0) 0 dense))
+      (a/word! h 6 nd)
+      (a/word! h 7 dense)
+      (let ((f (maybe 9 (at ends 6) nf fr)) (hdr (tail (at ends 3) 80 h)))
+        (apply-body f nf hdr 80 (tail (at ends 2) size data) size p n)
+        (apply-body f nf hdr 80 (tail (at ends 2) n2 data) n2 p n)
+        (apply-body f nf hdr 80 0 size p n))))
+
+  ;; A buffer of hostile length with the words at data, in front of the page at end or missing, and that length.
+  (def- hostile-buffer ((end int) (data int)) -> (pair int int) !ffi
+    (let ((n (any-length!))) (cons (maybe 5 end n data) n)))
+
+  ;; One round over all leaves. in has four blocks of random words, and fr a random frame.
+  (def- hostile-round ((ends (vec any)) (in (vec any)) (fr int) (round i64)) -> any !ffi
+    (let* ((any-size (a/next!)) (a (u64->i64 (u64-shr any-size (a/below! 64)))) (b (a/below! 8)) (c (a/below! 16))
+           (inputs (k/listing (lambda ((i i64)) -> any
+                                (let ((n (any-length!)))
+                                  (fill-operand! (at in i) 4096)
+                                  (cons (maybe 5 (at ends i) n (at in i)) n))) 4))
+           (o0 (hostile-buffer (at ends 4) (at in 0))) (o1 (hostile-buffer (at ends 5) (at in 1)))
+           (vid (fx- (a/below! 19) 1)) (nf (if (fx= (a/below! 5) 0) (any-length!) (nth (fxmod round 9) (frames))))
+             (_f (fill-frame! fr 4096))
+           (f (maybe 9 (at ends 6) nf fr)) (p0 (nth 0 inputs)) (p1 (nth 1 inputs)))
+      (k/chk! "a verb never returns more than 0" (<= (run vid f nf) 0))
+      (call-all f nf (car p0) (cdr p0) (car p1) (cdr p1) (car o0) (cdr o0) (car o1) (cdr o1) vid a b c)
+      (hostile-body ends fr nf (at in 2) (cdr (nth 2 inputs)) a (car p0) (cdr p0))))
+
+  ;; 6000 rounds on seven guarded blocks.
+  (def check-hostile-frames () -> bool !ffi
+    (k/scope
+      (let* ((page (c-getpagesize)) (room (if (fx< page 4096) 4096 page))
+             (in (apply vec (k/listing (lambda ((_i i64)) -> any (k/zbuf 4096)) 4)))
+             (ends (apply vec (k/listing (lambda ((_i i64)) -> any (guarded room page)) 7))) (fr (k/zbuf 4096)))
+        (k/times (round 0 6000) (k/scope (hostile-round ends in fr round)))
+        (k/times (i 0 7)
+          (a/same! "readable page" (c-mprotect (at ends i) page 3) 0)
+          (c-free (- (at ends i) room)))))))

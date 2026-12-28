@@ -1,0 +1,115 @@
+;;; Builds and runs the two Alien programs in this directory: leaf_driver.aln, which calls the leaves, and
+;;; runtime_driver.aln, which calls static functions of the C runtime around them.
+
+(module w46_pure_drivers.run_driver
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (import w46_pure_drivers.c_layout :as cl)
+  (export leaf-program! runtime-program! run-program! memcheck-program!)
+
+  (def- root () -> str "tests/ml/runtime_leaves")
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def- must-run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (str (at r 1)) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; The compiler's name for the host.
+  (def- host-target () -> str !exec
+    (let ((host (s/trim (must-run! "uname" (list "uname" "-sm")))))
+      (cond
+        ((equal host "Linux x86_64") "x86-64-linux")
+        ((equal host "Linux aarch64") "aarch64-linux")
+        ((equal host "Darwin arm64") "aarch64-apple-darwin")
+        (t (error (cat "[REFUSED] no Alien object target for " host))))))
+  (def- darwin? () -> bool !exec (s/ends-with (host-target) "-darwin"))
+
+  ;; Compiles source src, relative to the root, to obj for the host. Returns obj.
+  (def- object! ((src str) (obj str) (flags (list str))) -> str (!fs-ro !exec)
+    (let* ((built (if (sh/file-p "build/alien") "build/alien" (sh/which "alien")))
+           (alien (or (sh/getenv "ALIEN_BIN") built "alien")))
+      (must-run! (cat "compile " src)
+        (append (list (str alien) "--target" (host-target) "-O2") flags
+                (list "--file" (sh/path-join (root) src) "--out-obj" obj)))
+      obj))
+
+  ;; Links driver name with link, which are objects and linker flags, to dir/name-tag. Returns its path. The program
+  ;; exports its symbols, so that it can find its own address.
+  (def- program! ((cc str) (dir str) (name str) (tag str) (link (list str))) -> str (!fs-ro !exec)
+    (let* ((exe (sh/path-join dir (cat name "-" tag))) (als (list "--allow-static-mut" "--verify-ir"))
+           (main (object! (cat "w46_pure_drivers/" name ".aln") (cat exe ".o")
+                          (list "--lib-dir" "lib" "--lib-dir" (root))))
+           (fuzz (object! "w46_pure_drivers/fuzz_state.als" (cat exe ".fuzz.o") als))
+           (state (object! "w18_pure_drivers/driver_state.als" (cat exe ".state.o") als)))
+      (must-run! (cat "link " name)
+        (append (list cc main fuzz state) link (if (darwin?) nil (list "-Wl,--export-dynamic"))
+                (list "-o" exe "-pthread" "-ldl" "-lm")))
+      exe))
+
+  ;; The driver of the leaves in objs.
+  (def leaf-program! ((cc str) (dir str) (objs (list str))) -> str (!fs-ro !exec)
+    (program! cc dir "leaf_driver" "abi" objs))
+
+  ;; Types and members that the drivers use, and static functions and variables whose address they need.
+  (def- type-rows () -> (list (list str))
+    '(("RtState" "is_cuda" "slots" "streams_state" "sm_arch" "cu.loaded" "cu.is_mock" "cu.is_capturing"
+       "cu.capture_stuck" "cu.ctx" "cu.stream" "cu.optim_ctx" "cu.cuLaunchKernel" "cu.cuMemAlloc_v2" "cu.cuMemFree_v2"
+       "cu.cuMemsetD32Async" "cu.cuMemcpyDtoDAsync_v2" "cu.cuMemcpyDtoHAsync_v2" "cu.cuMemcpyHtoD_v2"
+       "cu.cuStreamSynchronize" "cu.cuEventRecord" "cu.cuStreamWaitEvent" "cu.cuEventSynchronize"
+       "cu.cuEventDestroy_v2" "cu.cuStreamDestroy_v2" "cu.cuModuleUnload" "cu.cuModuleLoadDataEx"
+       "cu.cuModuleGetFunction")
+      ("RtSlot" "in_use" "is_cuda" "dtype" "numel" "nbytes" "dev_ptr" "host_ptr" "gen")
+      ("RtNcclApi" "loaded" "dl_handle")
+      ("RtNcclP2pApi" "tried" "ncclGroupStart" "ncclGroupEnd" "ncclSend" "ncclRecv" "ncclCommAbort")
+      ("RtDistGroup" "active" "aborted" "is_nccl" "world_size" "rank" "send_fd" "recv_fd" "nccl_comm")
+      ("RtCudaStreamsState" "lanes") ("RtCommLane" "stream")
+      ("RtOptimList" "in_use" "kind" "arity" "n_tensors" "n_added" "handles")
+      ("RtEtbeState" "loaded" "mod" "ctx" "fn" "scratch_ptr" "gather_ptr" "copy_stream" "ev_compute" "cuMemFreeHost"
+       "dslots" "writer_tid" "mu" "cv_work" "cv_done" "mu_init" "dckpt_init" "thread_started")
+      ("RtEtbeDeltaSlot" "ev_d2h" "pinned_buf" "pinned_cap" "pinned_is_cu")))
+  (def- symbols () -> (list str)
+    '("w46_event_sync" "g_nccl" "g_nccl_p2p" "g_dist_groups" "rt_make_handle" "rt_streams_ensure" "rt_optim_pack"
+      "rt_cuda_optim_try_dispatch" "rt_cuda_etbe_try_dispatch" "rt_etbe_h_alltoallv" "rt_etbe_h_migrate"
+      "rt_etbe_h_dckpt_snap" "rt_etbe_parse_wire_args" "rt_etbe_state" "rt_etbe_delta_writer_main" "rt_etbe_shutdown"
+      "rt_alloc_slot_ex" "rt_topk_check" "rt_op_topk_f32"))
+
+  ;; "NAME ADDRESS" of each of names, from the lines "ADDRESS TYPE NAME" that nm prints.
+  (def- addresses ((listing str) (names (list str)) (us str)) -> (list str)
+    (if (null names) nil
+      (let ((k (string-find listing (cat " " us (car names) "\n") 0)))
+        (if (fx< k 18) (error (cat "the program has no symbol " (car names)))
+          (cons (cat (car names) " " (str (cl/hex (sub listing (fx- k 18) (fx- k 2)) 0 0)))
+                (addresses listing (cdr names) us))))))
+
+  ;; Compiles the C runtime with flags, keeping every static function with the calling convention of the C ABI, and
+  ;; links it with objs to the runtime driver. Returns the program and the file of layouts and addresses that it reads.
+  (def runtime-program! ((cc str) (dir str) (tag str) (readelf str) (flags (list str)) (objs (list str)))
+      -> (list str) (!fs !fs-ro !exec)
+    (let* ((rt (sh/path-join dir (cat "runtime-" tag ".o")))
+           (keep (if (s/contains (must-run! "compiler version" (list cc "--version")) "clang")
+                   (list "-O0" "-femit-all-decls")
+                   (list "-O1" "-fkeep-static-functions" "-fkeep-inline-functions")))
+           (_c (must-run! "standalone build of alien_ml_rt.c"
+                 (append (list cc "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                               "-Dmain=alien_ml_rt_main" "-I." "-Iext/ml")
+                         keep flags (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt))))
+           (exe (program! cc dir "runtime_driver" tag (cons rt objs))) (facts (cat exe ".facts"))
+           (places (addresses (must-run! "nm" (list "nm" exe)) (symbols) (if (darwin?) "_" ""))))
+      (write-file facts
+        (cat (string-join (append (cl/layout (cl/debug-info! readelf rt) (type-rows)) places) "\n") "\n"))
+      (list exe facts)))
+
+  ;; Runs argv. Its last line must be want. Returns the line before it, which counts the checks.
+  (def run-program! ((argv (list str)) (want str)) -> str !exec
+    (let ((lines (reverse (s/split-lines (s/trim (must-run! (car argv) argv))))))
+      (if (and (fx> (len lines) 1) (equal (car lines) want)) (str (nth 1 lines))
+        (error (cat (string-join argv " ") " did not end with " want)))))
+
+  ;; The same under the Valgrind binary vg: no error, and no block of any kind left.
+  (def memcheck-program! ((vg str) (dir str) (argv (list str)) (want str)) -> str (!fs-ro !exec)
+    (run-program!
+      (vgs/valgrind-argv vg dir
+        (append (list "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all"
+                      "--quiet") argv))
+      want)))

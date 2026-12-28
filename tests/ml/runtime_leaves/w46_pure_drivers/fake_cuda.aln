@@ -1,0 +1,109 @@
+;;; Records of a stand-in for the CUDA and NCCL drivers: device memory, kernels and a list of all calls in order. Every
+;;; handle and device address has the top byte 0xb4, so none can be used as a host address. A range outside the memory
+;;; that was given out or a kernel parameter that isn't there ends the driver. fake_driver.aln has the entry points.
+
+(module w46_pure_drivers.fake_cuda
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (export handle dev reset! memory! allocate! release! owned! one-of! call! calls! fail! failure reads! pattern kernel
+          launch!)
+
+  ;; The block of tally 50: word 0 counts the calls, 1 the memory ranges, 2 is the next free address, 3 counts reads
+  ;; and 4 launches. Words 5 to 7 are the failures that fail! sets. Ranges of two words start at word 16, and calls of
+  ;; 20 words at word 128.
+  (def- state ((i i64)) -> int !ffi (a/word (k/tally 50) i))
+  (def- state! ((i i64) (v int)) -> i64 !ffi (a/word! (k/tally 50) i v))
+  (def- count! ((i i64)) -> i64 !ffi (let ((n (a/small (k/tally 50) i))) (state! i (fx+ n 1)) n))
+  (def reset! () -> i64 !ffi (k/tally! 50 (k/zbuf 11264)) (state! 2 (handle "600000")))
+
+  ;; The handle or address with these hexadecimal digits below the top byte, and device address n.
+  (defmacro handle (digits) `(+ (a/tag) (a/hx ,digits)))
+  (def dev ((n int)) -> int (+ (a/tag) n))
+  ;; A handle must be one of those that were given out.
+  (def one-of! ((what str) (h int) (known (list int))) -> bool !ffi
+    (k/hook-chk! (cat what " " (str h)) (not (null (member h known)))))
+
+  ;; Gives out n bytes at the device address p.
+  (def memory! ((p int) (n int)) -> int !ffi
+    (let ((i (count! 1)))
+      (k/hook-chk! "room for ranges" (fx< i 48))
+      (state! (fx+ 16 (fx* 2 i)) p)
+      (state! (fx+ 17 (fx* 2 i)) n)
+      p))
+  ;; Gives out n bytes at a new address. Addresses are 1 MiB apart.
+  (def allocate! ((n int)) -> int !ffi (let ((p (state 2))) (state! 2 (+ p (a/hx "100000"))) (memory! p n)))
+  ;; Takes back the range that starts at p, which then has 0 bytes.
+  (def release! ((p int)) -> i64 !ffi
+    (let ((i (range-of p 1 0)))
+      (k/hook-chk! "freed address" (and (fx>= i 0) (= (state (fx+ 16 (fx* 2 i))) p)))
+      (state! (fx+ 17 (fx* 2 i)) 0)))
+  ;; The range from i on that has all n bytes at p, or -1.
+  (def- range-of ((p int) (n int) (i i64)) -> i64 !ffi
+    (let ((lo (state (fx+ 16 (fx* 2 i)))) (size (state (fx+ 17 (fx* 2 i)))))
+      (cond
+        ((not (< i (state 1))) -1)
+        ((and (> size 0) (not (< p lo)) (<= (+ p n) (+ lo size))) i)
+        (t (range-of p n (fx+ i 1))))))
+  (def owned! ((what str) (p int) (n int)) -> bool !ffi
+    (k/hook-chk! (cat what " at " (str p) " of " (str n) " bytes") (fx>= (range-of p n 0) 0)))
+
+  ;; Names of the calls. The list keeps the number of a name.
+  (def- kinds () -> (list sym)
+    '(launch fill copy read write alloc free free-host unload record wait sync destroy-event destroy-stream
+      start end send recv abort))
+  (def- place ((x sym) (xs (list sym)) (i i64)) -> i64 (if (eq x (car xs)) i (place x (cdr xs) (fx+ i 1))))
+  ;; Adds a call with up to 18 values to the list. Returns 0, the status of a call that worked.
+  (def call! ((kind sym) (vs (list int))) -> i64 !ffi
+    (let* ((i (count! 0)) (w (fx+ 128 (fx* 20 i))))
+      (k/hook-chk! "room for calls" (and (fx< i 64) (fx<= (len vs) 18)))
+      (state! w (place kind (kinds) 0))
+      (state! (fx+ w 1) (len vs))
+      (k/times (j 0 (len vs)) (state! (fx+ (fx+ w 2) j) (nth j vs)))
+      0))
+  ;; All calls since the last question, each as (name value ...). The counts start again.
+  (def calls! () -> (list any) !ffi
+    (let ((rows (k/listing (lambda ((i i64)) -> any (call-at (+ (k/tally 50) (fx+ 1024 (fx* 160 i)))))
+                           (a/small (k/tally 50) 0))))
+      (k/each (i '(0 3 4)) (state! i 0))
+      rows))
+  (def- call-at ((p int)) -> (list any) !ffi
+    (let ((kind (nth (a/small p 0) (kinds))) (vs (a/words p 2 (a/small p 1))))
+      (if (eq kind 'launch) (cons kind (cons (car (nth (k/low32 (car vs)) (kernels))) (cdr vs))) (cons kind vs))))
+
+  ;; Makes a call fail: launch number n, or ncclGroupStart or ncclSend with status n. 0 makes it work again.
+  (def- failing ((what sym)) -> i64 (case what ((launch) 5) ((start) 6) (else 7)))
+  (def fail! ((what sym) (n i64)) -> i64 !ffi (state! (failing what) n))
+  (def failure ((what sym)) -> i64 !ffi (a/small (k/tally 50) (failing what)))
+
+  ;; Counts a read. Byte j of what read number i gives is a pattern.
+  (def reads! () -> i64 !ffi (count! 3))
+  (def pattern ((i i64) (j i64)) -> i64 (fxand (fx+ (fx+ (fx* i 37) j) 5) 255))
+
+  ;; Kernels in the order of the runtime, with their parameters: q has 64 bits and d 32. The backward norm kernels
+  ;; ignore the last one. No test launches the four shard copies.
+  (def- kernels () -> (list (list any))
+    '((init-bf16 "qqqdqd") (init-f32 "qqqdqd") (fwd-bf16 "qqqqqqddddddqdd") (fwd-f32 "qqqqqqddddddqdd")
+      (emit-pairs "qqqqqqdddddqd") (rs-hist "qqdd") (rs-scan "qd") (rs-scatter "qqqqqdd") (find-runs "qqqqdd")
+      (update-bf16 "qqqqqqqddddddd") (update-f32 "qqqqqqqddddddd") (unpack-bf16 "") (unpack-f32 "") (pack-bf16 "")
+      (pack-f32 "") (scale-f32 "qqd") (scale-bf16 "qqd") (ln-fwd-bf16 "qqqqqqqqddd") (ln-fwd-f32 "qqqqqqqqddd")
+      (ln-bwd-bf16 "qqqqqqqqddd") (ln-bwd-f32 "qqqqqqqqddd") (gather-bf16 "qqqqqqqddq") (gather-f32 "qqqqqqqddq")
+      (scatter-bf16 "qqqqqddqqqq") (scatter-f32 "qqqqqddqqqq")))
+  ;; Handle of kernel i.
+  (def kernel ((i i64)) -> int (dev (fx+ 4096 i)))
+
+  ;; Parameter i. args is an array of the host addresses of the parameters. A device address among them must be in a
+  ;; range.
+  (def- parameter ((args int) (sig str) (i i64)) -> int !ffi
+    (let ((p (ffi-read-ptr args (fx* 8 i))))
+      (k/hook-chk! (cat "host address of parameter " (str i)) (and (> p 4095) (< p (a/bit 47))))
+      (if (fx= (byte sig i) 100) (ffi-read-u32 p 0)
+        (let ((v (ffi-read-u64 p 0))) (if (= (u64-shr v 56) 180) (owned! "parameter" v 1) nil) v))))
+  ;; A launch of kernel f with this grid and block size. A launch step has room for 16 parameters, so no kernel may have
+  ;; more. Returns 1 when this launch must fail.
+  (def launch! ((f int) (grid int) (block int) (args int)) -> i64 !ffi
+    (let* ((i (k/low32 (- f (kernel 0)))) (sig (if (fx< i 25) (str (nth 1 (nth i (kernels)))) ""))
+           (n (fx+ (count! 4) 1)))
+      (k/hook-chk! (cat "launch of " (str f)) (and (fx> (len sig) 0) (fx<= (len sig) 16) (= (kernel i) f)))
+      (call! 'launch
+        (append (list i grid block) (k/listing (lambda ((j i64)) -> any (parameter args sig j)) (len sig))))
+      (if (fx= n (failure 'launch)) 1 0))))

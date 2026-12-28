@@ -1,0 +1,112 @@
+;;; What the elastic embedding table's launch verbs queue: error codes, kernels, grids, parameter words and derived
+;;; words. The backward pass is in etbe_backward.aln.
+
+(module w46_pure_drivers.etbe_launch
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.etbe_frame :as f)
+  (export check-launches)
+
+  ;; INIT_TABLES of 100 rows of 64 features, SCALE_INPLACE on the same frame, and verbs and frames that don't exist.
+  (def- check-init ((base int)) -> bool !ffi
+    (let ((fr (f/new-frame base (list (list 'bf16 6400 (a/hx "a000"))))))
+      (f/run! fr 'init 0 '(a2 100 i0 64))
+      (f/queued! fr 0 1 0 0 12 0)
+      (f/launch! fr 12 0 256 '(25 1 1) '(p0 a1 a2 i0 a3 f0))
+      (f/run! fr 'init -3 '(a2 101))
+      (f/idle! fr)
+      (f/run! fr 'init -3 (list 'a2 (a/bit 63)))
+      (f/run! fr 'init 0 '(a2 0))
+      (f/idle! fr)
+      (f/run! fr 'init -2 '(m0 i32))
+      (f/run! fr 'init -2 '(m0 1))
+      (f/run! fr 'init -1 '(i0 0))
+      (f/short! fr 'init)
+      (a/same! "no frame, and verbs that launch nothing" (list (f/call-verb 2 0 192) (f/call-verb 5 fr 1152)
+                                                               (f/call-verb 16 fr 1152))
+               '(-1 -1 -1))
+      (f/run! (f/operand! fr 0 'bf16 1000 (+ base (a/hx "a008"))) 'scale -2 nil)
+      (f/run! fr 'scale 0 '(m0 f32))
+      (f/launch! fr 12 15 256 '(4 1 1) '(p0 n0 f0))
+      (f/run! fr 'scale 0 (list 'n0 (a/bit 40)))
+      (f/launch! fr 12 15 256 '(65535 1 1) '(p0 n0 f0))))
+
+  ;; Residual and layer norm of 12 rows of 64, where every operand has a size of its own. The backward pass clears its
+  ;; gradients unless it adds to them.
+  (def- check-norm ((base int)) -> bool !ffi
+    (let* ((p (a/hx "7000")) (params '(p0 p1 p2 p3 p4 p5 p6 p7 i0 i1 f0))
+           (fr (f/new-frame base `((bf16 768 ,p) (bf16 769 ,p) (f32 64 ,p) (f32 65 ,p) (bf16 770 ,p) (bf16 771 ,p)
+                                   (f32 12 ,p) (f32 13 ,p)))))
+      (f/run! fr 'ln-fwd -1 '(i0 12 i1 64 a1 1 a4 1))
+      (f/run! fr 'ln-fwd 0 '(f0 1e-5))
+      (f/queued! fr 0 1 0 45 45 0)
+      (f/launch! fr 45 17 256 '(12 1 1) params)
+      (f/short! fr 'ln-fwd)
+      (f/run! fr 'ln-fwd -2 '(m0 i32 m1 i32 m2 f32 m3 f32 m4 i32 m5 i32 m6 f32 m7 f32))
+      (f/run! fr 'ln-fwd -2 '(m0 bf16 m1 bf16 m4 bf16 m5 bf16 n0 767))
+      (f/run! fr 'ln-fwd -2 '(n0 768 n5 767))
+      (f/run! fr 'ln-fwd -2 '(n5 771 n2 63))
+      (f/run! fr 'ln-fwd -2 (list 'n2 64 'n4 767 'p4 (+ base 1)))
+      (f/run! fr 'ln-fwd 0 '(a4 0))
+      (f/operands! fr base `((bf16 768 ,p) (bf16 769 ,p) (f32 64 ,p) (f32 12 ,p) (f32 13 ,p) (bf16 770 ,p) (f32 65 ,p)
+                             (f32 66 ,p)))
+      (f/run! fr 'ln-bwd 0 '(a1 0 a6 1 a7 1))
+      (f/queued! fr 2 1 0 45 49 0)
+      (f/at-words! fr 45 '(41 64 44 64))
+      (f/at-words! fr 18 '(0))
+      (f/launch! fr 49 19 256 '(12 1 1) params)
+      (f/short! fr 'ln-bwd)
+      (f/run! fr 'ln-bwd 0 '(a6 0))
+      (f/queued! fr 1 1 0 45 49 0)
+      (f/at-words! fr 45 '(44))
+      (f/run! fr 'ln-bwd -2 '(n7 63))))
+
+  ;; Forward pass of 40 by 3 bags of 64. The output is in front of the weights here but behind them in the launch.
+  (def- check-forward ((base int)) -> bool !ffi
+    (let ((fr (f/new-frame base `((bf16 1030 ,(a/hx "1010")) (i64 3 ,(a/hx "2020")) (i32 77 ,(a/hx "3030"))
+                                  (i32 121 ,(a/hx "4040")) (bf16 10240 ,(a/hx "5050")) (f32 78 ,(a/hx "6060"))))))
+      (f/run! fr 'fwd 0 '(i0 40 i1 3 i2 64 i3 4 i4 1 i5 1 a5 9))
+      (f/at-words! fr 39 '(16 3))
+      (f/queued! fr 0 1 0 0 41 0)
+      (f/launch! fr 41 2 256 '(4 1 1) '(p0 p1 p2 p3 p5 p4 i0 i1 i2 i3 i4 i5 39 n2 40))
+      (f/run! fr 'fwd -1 (list 'i4 (k/imax)))
+      (f/run! fr 'fwd -2 '(i4 1 n5 76))
+      (f/run! fr 'fwd -3 (list 'n5 78 'p4 (+ base (a/hx "5058"))))
+      (f/run! fr 'fwd -4 (list 'p4 (+ base (a/hx "5050")) 'n4 10239))
+      (f/run! fr 'fwd -4 '(n4 10240 n3 120))
+      (f/short! fr 'fwd)))
+
+  ;; Shard copies of 3 rows of 2000 features in both directions, and each refusal of the map alone. The map has row
+  ;; counts from word 27 on, offsets from 35 on, and the offsets of the peers from 43 on.
+  (def- check-shards ((base int)) -> bool !ffi
+    (let* ((p0 (+ base (a/hx "1000"))) (p1 (+ base (a/hx "2000"))) (params '(p0 p1 27 i0 i1 i2 i3 f0))
+           (fr (f/new-frame 0 `((bf16 42000 ,p0) (bf16 36001 ,p1)))))
+      (f/set-words! fr (list 27 (+ 2 (* 4 (a/bit 32))) 35 (* 2 (a/bit 32)) 44 12000))
+      (f/run! fr 'pack 0 '(i0 3 i1 2000 i2 7 i3 1 i4 2))
+      (f/queued! fr 0 1 0 0 4 0)
+      (f/launch! fr 4 13 256 '(4 3 2) params)
+      (f/run! fr 'pack -4 '(44 12001)) ; in bounds, but not on a vector of 8
+      (f/run! fr 'pack 0 '(m0 f32 m1 f32))
+      (f/launch! fr 4 14 256 '(32 3 2) params)
+      (f/run! fr 'pack -4 '(44 12002))
+      (f/run! fr 'pack -4 (list 44 (- (k/u64max) 7)))
+      (f/run! fr 'pack -4 '(44 12000 i3 2))
+      (f/run! fr 'pack -4 (list 'i3 (- (k/imax) 1)))
+      (f/run! fr 'pack -3 '(i3 1 n0 41999))
+      (f/run! (f/operands! fr 0 `((bf16 36000 ,p0) (bf16 42000 ,p1))) 'pack -3 nil)
+      (f/run! fr 'unpack 0 nil)
+      (f/launch! fr 4 11 256 '(4 3 2) '(p0 p1 27 i0 i1 i2 i3))
+      (f/short! fr 'unpack)
+      (f/run! fr 'unpack -3 (list 'i1 4 'i2 (a/bit 62))) ; 3 * 2^62 * 4 wraps to 0
+      (f/run! fr 'unpack -2 (list 'i1 2000 'i2 7 'p0 (+ p0 8)))
+      (f/run! fr 'unpack -2 (list 'p0 p0 'p1 (+ p1 8)))
+      (f/run! fr 'unpack -1 (list 'p1 p1 'i4 17))
+      (f/run! fr 'unpack 0 '(i4 2 27 0))
+      (f/idle! fr)))
+
+  ;; Every verb but the backward pass, with its device memory at base.
+  (def check-launches ((base int)) -> bool !ffi
+    (k/scope (check-init base))
+    (k/scope (check-norm base))
+    (k/scope (check-forward base))
+    (k/scope (check-shards base))))

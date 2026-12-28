@@ -1,0 +1,110 @@
+;;; Delta checkpoints through the real runtime: what a snapshot asks of the driver and in which order, the file that
+;;; the writer thread leaves, what applying it copies back, and which objects a session gives up when it ends.
+
+(module w46_pure_drivers.etbe_checkpoints
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w46_pure_drivers.fake_cuda :as cuda)
+  (import w46_pure_drivers.etbe_kernels :as kernels)
+  (export check-checkpoints)
+
+  (extern-c mutex-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+  (extern-c cond-init "pthread_cond_init" ((cv c-ptr) (attr c-ptr)) -> i32)
+  (extern-c thread-create "pthread_create" ((out c-ptr) (attr c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+  (extern-c c-unlink "unlink" ((path c-str)) -> i32)
+  (extern-c know-events! "w46_know_events" ((a u64) (b u64)) -> i64)
+  (extern-c events-synced "w46_events_synced" () -> i64)
+
+  ;; Snapshot slot i.
+  (def- slot ((es int) (i i64)) -> int !ffi (c/item es "RtEtbeState.dslots" i))
+
+  ;; Gives snapshot slot i an event and a staging buffer of n bytes. pinned is 1 when cuMemFreeHost must free the
+  ;; buffer.
+  (def- staging! ((es int) (i i64) (event int) (n i64) (pinned i64)) -> int !ffi
+    (c/put! (slot es i) "RtEtbeDeltaSlot"
+      (list "ev_d2h" event "pinned_buf" (k/given n) "pinned_cap" n "pinned_is_cu" pinned)))
+
+  ;; Gives the table state es a copy stream, three events, two staging buffers of 64 KiB and a running writer thread.
+  (def- start-writer! ((es int)) -> bool !ffi
+    (know-events! (cuda/handle "91") (cuda/handle "92"))
+    (k/each (cv '("RtEtbeState.cv_work" "RtEtbeState.cv_done"))
+      (a/same! "condition variable" (cond-init (c/item es cv 0) 0) 0))
+    (a/same! "mutex" (mutex-init (c/item es "RtEtbeState.mu" 0) 0) 0)
+    (c/put! es "RtEtbeState"
+      (list "mu_init" 1 "dckpt_init" 1 "copy_stream" (cuda/handle "77") "ev_compute" (cuda/handle "88")))
+    (staging! es 0 (cuda/handle "91") 65536 0)
+    (staging! es 1 (cuda/handle "92") 65536 0)
+    (a/same! "writer thread"
+             (thread-create (c/item es "RtEtbeState.writer_tid" 0) 0 (c/address "rt_etbe_delta_writer_main") es) 0)
+    (c/put! es "RtEtbeState" '("thread_started" 1))
+    t)
+
+  ;; The calls of a snapshot with event ev and staging room for 2 rows at g: gather, then five reads on the copy stream
+  ;; between two events. It has read the number of rows, the ids, the row states, the rows and the dense tensor.
+  (def- snapshot-calls ((g int) (ev int) (dense int) (ps (list int))) -> (list any)
+    (let ((main (cuda/handle "2")) (copy (cuda/handle "77")) (compute (cuda/handle "88")))
+      `((launch gather-bf16 2 256 ,@(c/pick ps '(0 1 7 8)) ,(+ g 512) ,g ,(+ g 256) 2 64 300)
+        (record ,compute ,main) (wait ,copy ,compute) (read ,(nth 8 ps) 4 ,copy) (read ,(+ g 256) 8 ,copy)
+        (read ,g 8 ,copy) (read ,(+ g 512) 256 ,copy) (read ,dense 16 ,copy) (record ,ev ,copy))))
+
+  ;; Bytes j to j + 7 of what read number i gave.
+  (def- pattern-word ((i i64) (j i64)) -> int (bytes-word i j 7 0))
+  (def- bytes-word ((i i64) (j i64) (left i64) (acc int)) -> int
+    (if (fx< left 0) acc (bytes-word i j (fx- left 1) (+ (* 256 acc) (cuda/pattern i (fx+ j left))))))
+
+  ;; Two snapshots and a wait. The second gather waits for the reads of the first one, because both use one buffer.
+  ;; Then the file goes back: three writes for the rows, their scatter, and one for the dense tensor.
+  (def- check-files ((st int) (es int) (hs (list str)) (ps (list int)) (dir str)) -> bool !ffi
+    (let* ((dense (cuda/memory! (cuda/handle "220000") 16)) (hd (c/tensor! st 12 0 4 4 dense))
+           (path (cat dir "/etbe_delta.bin")) (main (cuda/handle "2")) (copy (cuda/handle "77"))
+           (snap (append (list "ETBE_DELTA_CKPT_SNAP" path "7" "0" "1" "1000") (c/pick hs '(0 1 7 8))
+                         (list "2" "64" "1" hd))))
+      (c/served! (c/etbe) st snap)
+      (let* ((first (cuda/calls!)) (g (c/get es "RtEtbeState.gather_ptr")))
+        (a/same! "first snapshot" first (cons (list 'alloc g 768) (snapshot-calls g (cuda/handle "91") dense ps)))
+        (c/served! (c/etbe) st snap)
+        (a/same! "second snapshot" (cuda/calls!)
+                 (cons (list 'wait main (cuda/handle "91")) (snapshot-calls g (cuda/handle "92") dense ps)))
+        (c/served! (c/etbe) st '("ETBE_DELTA_CKPT_WAIT"))
+        (a/same! "files written after their event" (events-synced) 2)
+        (c/served! (c/etbe) st
+          (list "ETBE_DELTA_CKPT_APPLY" path (nth 0 hs) (nth 1 hs) "1000" "16" "0" "64" "1" "1" hd))
+        (a/same! "apply" (cuda/calls!)
+                 `((sync ,copy) (sync ,main) (write ,g 8 ,(pattern-word 1 0) ,(pattern-word 1 0))
+                   (write ,(+ g 256) 8 ,(pattern-word 2 0) ,(pattern-word 2 0))
+                   (write ,(+ g 512) 256 ,(pattern-word 3 248) ,(pattern-word 3 0))
+                   (launch scatter-bf16 2 256 ,(nth 0 ps) ,(nth 1 ps) ,g ,(+ g 512) ,(+ g 256) 2 64 1000 1000 16 0)
+                   (sync ,main) (write ,dense 16 ,(pattern-word 4 8) ,(pattern-word 4 0)) (sync ,main)))
+        (a/same! "file removed" (c-unlink path) 0))))
+
+  ;; Ends the table state of session st.
+  (def- shut-down! ((st int)) -> any !ffi (call-c-fn (c-fn (c-ptr) -> void) (c/address "rt_etbe_shutdown") st))
+
+  ;; A session whose capture is stuck gives nothing back to the driver, not even pinned memory. Another one gives back
+  ;; both buffers, the pinned memory, two events, the copy stream and the module.
+  (def- check-teardown ((st int) (es int) (free-host int)) -> bool !ffi
+    (let ((pinned (c/get (slot es 0) "RtEtbeDeltaSlot.pinned_buf")))
+      (c/put! es "RtEtbeState" (list "cuMemFreeHost" free-host))
+      (c/put! (slot es 0) "RtEtbeDeltaSlot" '("pinned_is_cu" 1))
+      (c/put! st "RtState" '("cu.capture_stuck" 1))
+      (shut-down! st)
+      (a/same! "nothing given back" (cuda/calls!) nil)
+      (k/take-back! pinned)
+      (c/put! st "RtState" '("cu.capture_stuck" 0)))
+    (let ((es (kernels/load-tables! st (cuda/handle "34"))) (scratch (cuda/memory! (cuda/handle "777000") 256))
+          (gather (cuda/memory! (cuda/handle "888000") 256)))
+      (c/put! es "RtEtbeState"
+        (list "scratch_ptr" scratch "gather_ptr" gather "copy_stream" (cuda/handle "77") "ev_compute" (cuda/handle "88")
+              "cuMemFreeHost" free-host))
+      (staging! es 0 (cuda/handle "91") 64 1)
+      (shut-down! st)
+      (a/same! "everything given back" (cuda/calls!)
+               `((free-host) (destroy-event ,(cuda/handle "91")) (destroy-event ,(cuda/handle "88"))
+                 (destroy-stream ,(cuda/handle "77")) (free ,scratch) (free ,gather) (unload ,(cuda/handle "34"))))))
+
+  ;; Snapshots of the operands hs at ps into a file in dir, then both ways to end.
+  (def check-checkpoints ((st int) (es int) (free-host int) (hs (list str)) (ps (list int)) (dir str)) -> bool !ffi
+    (start-writer! es)
+    (k/scope (check-files st es hs ps dir))
+    (k/scope (check-teardown st es free-host))))
