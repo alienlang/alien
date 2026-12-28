@@ -12,9 +12,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
-#include <string.h>
-#endif
 
 #include "../adsp_abi.h"
 #include "../native/adsp_fifo.h"
@@ -150,10 +147,7 @@ int32_t adsp_wasapi_pump_once(struct adsp_wasapi_shim *sh);
 
 #if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
 /* C copies of the adsp_wasapi_leaf_s.als leaves; see adsp_gate.h for why Windows needs them. */
-#define ADSP_W32_CTX struct adsp_wasapi_active_ctx *x = (struct adsp_wasapi_active_ctx *)(uintptr_t)c; (void)cl
-#define ADSP_W32_SHIM struct adsp_wasapi_shim *sh = (struct adsp_wasapi_shim *)(uintptr_t)s; (void)sl
-static inline int64_t adsp_s_wasapi_init_ok(const uint8_t *s, int64_t sl, int64_t ci, int64_t co) {
-  ADSP_W32_SHIM;
+static inline int64_t adsp_s_wasapi_init_ok(const struct adsp_wasapi_shim *sh, int64_t ci, int64_t co) {
   const struct adsp_wasapi_audio_client *rc = sh->render_client_ctl, *cc = sh->capture_client_ctl;
   const struct adsp_wasapi_render_client *rr = sh->render_client;
   const struct adsp_wasapi_capture_client *cr = sh->capture_client;
@@ -163,19 +157,20 @@ static inline int64_t adsp_s_wasapi_init_ok(const uint8_t *s, int64_t sl, int64_
       !cr->lpVtbl->release_buffer))) return 0;
   return ci >= 0 && ci <= 32 && co > 0 && co <= 32 && (!sh->has_validity_ch || ci > 0);
 }
-static inline int64_t adsp_s_wasapi_fifo_cap(int64_t bf) {
-  int64_t cap = 256;
-  if (bf <= 0 || bf > 16384) return 0;
-  while (cap < bf * 4) cap *= 2;
-  return cap;
+static inline int64_t adsp_s_wasapi_buffers(struct adsp_wasapi_active_ctx *x) {
+  uint32_t ci = x->channels_in, co = x->channels_out, mf = x->max_frames, cap = 256u;
+  if (x->buffer_frames - 1u > 16383u || mf - 1u > 4095u || co - 1u > 31u || ci > 32u) return 0;
+  while (cap < x->buffer_frames * 4u) cap *= 2u;
+  uint32_t out = (mf * co + 31u) & ~31u, in = (mf * ci + 31u) & ~31u;
+  if (x->out_chunk_buf && ci) {
+    x->in_chunk_buf = x->out_chunk_buf + out;
+    x->cap_pack_buf = x->in_chunk_buf + in;
+    x->cap_fifo_mem = x->cap_fifo.buf = x->cap_pack_buf + in;
+    x->cap_fifo.cap_frames = cap; x->cap_fifo.chans = ci; x->cap_fifo.mask = cap - 1u;
+  }
+  return (out + 2ll * in + cap * ci) * 4;
 }
-static inline void adsp_w32_wasapi_lose(struct adsp_wasapi_shim *sh, struct adsp_wasapi_active_ctx *x, int64_t n) {
-  adsp_stat_inc(&sh->stats.ts_discontinuities);
-  adsp_stat_add(&sh->stats.gap_frames_marked, (uint64_t)n);
-  x->last_discontinuity_frames += (uint32_t)n;
-}
-static inline int64_t adsp_s_wasapi_admit(uint8_t *s, int64_t sl, uint8_t *c, int64_t cl) {
-  ADSP_W32_SHIM; ADSP_W32_CTX;
+static inline int64_t adsp_s_wasapi_admit(struct adsp_wasapi_shim *sh, struct adsp_wasapi_active_ctx *x) {
   int gap = 0;
   if (!x || !adsp_gate_is_ready(&x->gate)) { adsp_stat_inc(&sh->stats.callbacks_rejected_unready); return -1; }
   enum adsp_gate_decision d = adsp_gate_try_enter(&x->gate, &gap);
@@ -185,20 +180,20 @@ static inline int64_t adsp_s_wasapi_admit(uint8_t *s, int64_t sl, uint8_t *c, in
   x->last_discontinuity_frames = x->last_clean_frames = 0u;
   return gap;
 }
-static inline int64_t adsp_s_wasapi_packet(uint8_t *s, int64_t sl, uint8_t *c, int64_t cl, int64_t got, int64_t flags) {
-  ADSP_W32_SHIM; ADSP_W32_CTX;
-  if (flags & 7) adsp_w32_wasapi_lose(sh, x, got);
-  else x->last_clean_frames += (uint32_t)got;
+static inline int64_t adsp_s_wasapi_tally(struct adsp_wasapi_shim *sh, struct adsp_wasapi_active_ctx *x, int64_t n, int64_t flags) {
+  if (flags == 0) { x->last_clean_frames += (uint32_t)n; return 0; }
+  if (flags == 8) adsp_gate_mark_gap(&x->gate);
+  adsp_stat_inc(&sh->stats.ts_discontinuities);
+  adsp_stat_add(&sh->stats.gap_frames_marked, (uint64_t)n);
+  x->last_discontinuity_frames += (uint32_t)n;
   return 0;
 }
-static inline int64_t adsp_s_wasapi_pack(const uint8_t *c, int64_t cl, uint8_t *dst, int64_t dl, const uint8_t *raw, int64_t rl, int64_t flags, int64_t span) {
-  ADSP_W32_CTX;
+static inline int64_t adsp_s_wasapi_pack(const struct adsp_wasapi_active_ctx *x, uint8_t *dst, int64_t dl, const uint8_t *raw, int64_t rl, int64_t flags, int64_t span) {
   size_t row = x->channels_in * 4u, audio = row - (x->has_validity_ch ? 4u : 0u);
   int64_t off = span & 0xFFFFFFFFll, n = (int64_t)((uint64_t)span >> 32);
-  float valid = (flags & 7) ? 0.0f : 1.0f;
   if (row == 0u || row > 128u || n <= 0 || n > 16384 || off > 1073741823 || dl < n * (int64_t)row) return 0;
   int silent = (flags & 2) != 0 || rl < (off + n) * (int64_t)audio;
-  if (silent) valid = 0.0f;
+  float valid = silent || (flags & 7) ? 0.0f : 1.0f;
   for (int64_t f = 0; f < n; ++f, dst += row) {
     if (silent) memset(dst, 0, audio);
     else memcpy(dst, raw + (size_t)(off + f) * audio, audio);
@@ -206,13 +201,7 @@ static inline int64_t adsp_s_wasapi_pack(const uint8_t *c, int64_t cl, uint8_t *
   }
   return n;
 }
-static inline int64_t adsp_s_wasapi_pushed(uint8_t *s, int64_t sl, uint8_t *c, int64_t cl, int64_t asked, int64_t pushed) {
-  ADSP_W32_SHIM; ADSP_W32_CTX;
-  if (pushed < asked) { adsp_gate_mark_gap(&x->gate); adsp_w32_wasapi_lose(sh, x, asked - pushed); }
-  return 0;
-}
-static inline int64_t adsp_s_wasapi_fixup(uint8_t *s, int64_t sl, const uint8_t *c, int64_t cl, uint8_t *in, int64_t il, int64_t popped, int64_t chunk, int64_t gap) {
-  ADSP_W32_SHIM; ADSP_W32_CTX;
+static inline int64_t adsp_s_wasapi_fixup(struct adsp_wasapi_shim *sh, const struct adsp_wasapi_active_ctx *x, uint8_t *in, int64_t il, int64_t popped, int64_t chunk, int64_t gap) {
   int64_t row = x->channels_in * 4ll, marked = chunk - popped;
   if (row <= 0 || row > 128 || popped < 0 || marked < 0 || chunk > 16384 || il < chunk * row) return 0;
   memset(in + popped * row, 0, (size_t)(marked * row));
@@ -221,8 +210,7 @@ static inline int64_t adsp_s_wasapi_fixup(uint8_t *s, int64_t sl, const uint8_t 
   if (marked) adsp_stat_add(&sh->stats.gap_frames_marked, (uint64_t)marked);
   return marked;
 }
-static inline int64_t adsp_s_wasapi_finish(uint8_t *s, int64_t sl, uint8_t *c, int64_t cl, int64_t status, int64_t frames, int64_t gap) {
-  ADSP_W32_SHIM; ADSP_W32_CTX;
+static inline int64_t adsp_s_wasapi_finish(struct adsp_wasapi_shim *sh, struct adsp_wasapi_active_ctx *x, int64_t status, int64_t frames, int64_t gap) {
   if (status == 0) adsp_stat_add(&sh->stats.frames_rendered, (uint64_t)frames);
   if (status < 0 || (status > 0 && gap)) adsp_gate_mark_gap(&x->gate);
   adsp_gate_exit(&x->gate);
