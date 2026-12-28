@@ -1,0 +1,77 @@
+;;; examples/alienpic/ios/AlienPicApp/alienpic_launch.aln -- AlienPic iOS app delegate and launch logic.
+;;;
+;;; - Creates AlienPicAppDelegate at launch through the Objective-C runtime and hands control to UIApplicationMain.
+;;; - Uses AM_PROFILE_UI_V1 (2), AM_CAP_TIMER | AM_CAP_HAPTIC | AM_CAP_NATIVE (37) and AM_SLAB_FEED (index 0).
+;;; - Registers AlienPicNativeBridge (exposed via @objc(AlienPicNativeBridge)) before loading bundled alienpic.ambc
+;;;   or registering an embedded AmAotVTable.
+
+(module alienpic_launch
+  (import objc_rt :as o)
+  (export run-app launch)
+
+  (extern-c s-slab "am_sdk_s_slab" ((i i64)) -> i64)
+  (extern-c c-register-aot "am_ios_host_register_aot" ((host c-ptr) (vtable c-ptr)) -> i32)
+  (extern-c c-app-main "UIApplicationMain" ((argc i32) (argv c-ptr) (principal c-ptr) (delegate c-ptr)) -> i32)
+
+  ;; Allocates a UIWindow sized to UIScreen.mainScreen.bounds.
+  (def- bounds-window () -> int !ffi
+    (let* ((screen (o/msg (o/cls "UIScreen") "mainScreen" 0))
+           (b (ffi-alloc-buf 32)))
+      (ffi-write-f64 b 0 0.0)
+      (ffi-write-f64 b 8 0.0)
+      (ffi-write-f64 b 16 0.0)
+      (ffi-write-f64 b 24 0.0)
+      (o/fetch (o/getter screen "bounds") screen b)
+      (let ((x (ffi-read-f64 b 0)) (y (ffi-read-f64 b 8)) (w (ffi-read-f64 b 16)) (h (ffi-read-f64 b 24)))
+        (ffi-free-buf b 32)
+        (o/send-fp (o/alloc "UIWindow") (o/sel "initWithFrame:") x y w h 0))))
+
+  ;; Loads alienpic.ambc from the main bundle into controller; -1 (AM_ERR_INVALID) if missing or unreadable.
+  (def- load-bytecode ((controller int)) -> int !ffi
+    (let* ((path (o/msg-2 (o/msg (o/cls "NSBundle") "mainBundle" 0)
+                          "pathForResource:ofType:" (o/nsstr "alienpic") (o/nsstr "ambc")))
+           (data (if (= path 0) 0 (o/msg (o/cls "NSData") "dataWithContentsOfFile:" path))))
+      (if (= data 0) -1 (o/i32-of (o/msg controller "loadBytecodeData:" data)))))
+
+  ;; Builds the window and host controller, registers SwiftUI/DB bridges, loads the module and shows the window.
+  (def- launch-inner ((self int) (use-aot bool) (aot int)) -> i64 !ffi
+    (let* ((bridge (o/linked-cls "AlienPicNativeBridge"))
+           (window (bounds-window))
+           (controller (o/msg-4 (o/alloc "AMUIKitViewController")
+                         "initWithProfile:policyMask:slabConfig:" 2 37 (s-slab 0) 0)))
+      (o/set-ref! self "window" window)
+      (o/set-ref! self "hostController" controller)
+      (o/release window)
+      (o/release controller)
+      (o/msg bridge "registerOn:" controller)
+      (let ((rc (if use-aot
+                  (c-register-aot (o/msg controller "alienHost" 0) aot)
+                  (load-bytecode controller))))
+        (if (= rc 0) 0 (o/log (cat "AlienPic: module load failed with status " (str rc))))
+        (o/msg window "setRootViewController:" controller)
+        (o/msg window "makeKeyAndVisible" 0)
+        1)))
+
+  ;; Guarded entry point for application:didFinishLaunchingWithOptions:. Returns 1 (YES) on normal launch.
+  (def launch ((self int) (use-aot bool) (aot int)) -> i64 (!ffi !try)
+    (o/guarded "launch" (lambda () -> i64 (launch-inner self use-aot aot))))
+
+  ;; Stored strong properties matching the original AlienPicAppDelegate interface.
+  (def- get-window ((self int) (cmd int)) -> int !ffi (o/ref self "window"))
+  (def- set-window ((self int) (cmd int) (w int)) -> bool !ffi (o/set-ref! self "window" w))
+  (def- get-host ((self int) (cmd int)) -> int !ffi (o/ref self "hostController"))
+  (def- set-host ((self int) (cmd int) (c int)) -> bool !ffi (o/set-ref! self "hostController" c))
+
+  ;; Registers AlienPicAppDelegate and transfers control to UIApplicationMain inside an autorelease pool.
+  (def run-app ((argc i64) (argv int) (on-launch int)) -> i64 !ffi
+    (let* ((pool (o/pool-push))
+           (app (o/new-class "UIResponder" "AlienPicAppDelegate" "UIApplicationDelegate")))
+      (o/add-method app "application:didFinishLaunchingWithOptions:" on-launch "B@:@@")
+      (o/add-method app "window" (ffi-callback get-window ((self c-ptr) (cmd c-ptr)) -> c-ptr) "@@:")
+      (o/add-method app "setWindow:" (ffi-callback set-window ((self c-ptr) (cmd c-ptr) (w c-ptr)) -> void) "v@:@")
+      (o/add-method app "hostController" (ffi-callback get-host ((self c-ptr) (cmd c-ptr)) -> c-ptr) "@@:")
+      (o/add-method app "setHostController:" (ffi-callback set-host ((self c-ptr) (cmd c-ptr) (c c-ptr)) -> void) "v@:@")
+      (o/register-class app)
+      (let ((rc (c-app-main argc argv 0 (o/nsstr "AlienPicAppDelegate"))))
+        (o/pool-pop pool)
+        rc))))

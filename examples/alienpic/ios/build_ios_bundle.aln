@@ -35,6 +35,38 @@
         (ic/run-cmd (cat "emit " label)
           (append (if fp-simd (append base (list "--allow-fp-simd")) base) tail))))))
 
+;; Emit the app-specific vtable for the native host's UI_V1 surface profile.
+(def- emit-ios-aot ((root str) (src str) (out str) (target str)) -> i64 (!io !exec)
+  (ic/run-cmd (cat "emit AlienPic AOT module (" target ")")
+    (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+          (sh/path-join root "examples/touch/emit_arm64.aln") src out "alien_touch_aot" target "ui-v1")))
+
+;; Emit one Typed Alien-S symbol-address companion (uses --allow-extern-c instead of --verify-ir).
+(def- emit-ios-symbols ((alien-bin str) (root str) (leaf-dir str)
+                        (out-name str) (target str)) -> i64 (!io !exec !fs-ro)
+  (let ((out (sh/path-join leaf-dir out-name)))
+    (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out))
+      (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
+      (ic/run-cmd (cat "emit sdk_symbols (" target ")")
+        (list alien-bin "--alien-s" "--hidden" "--allow-extern-c"
+              "--target" target "--minos" "17.0" "-O2"
+              "--file" (sh/path-join root "ext/touch/ios/sdk/sdk_symbols.als")
+              "--out-obj" out)))))
+
+;; Emit the Pure Alien AlienPic iOS entry object (bundled bytecode or embedded AOT).
+(def- emit-ios-app ((alien-bin str) (root str) (leaf-dir str)
+                    (entry-src str) (out-name str) (target str)) -> i64 (!io !exec !fs-ro)
+  (let ((out (sh/path-join leaf-dir out-name)))
+    (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out))
+      (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
+      (ic/run-cmd (cat "emit " out-name " (" target ")")
+        (list alien-bin "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try"
+              "--lib-dir" (sh/path-join root "lib")
+              "--lib-dir" (sh/path-join root "ext/touch/ios/sdk")
+              "--lib-dir" (sh/path-join root "examples/alienpic/ios/AlienPicApp")
+              "--target" target "--minos" "17.0" "-O2"
+              "--file" entry-src "--out-obj" out)))))
+
 ;; Emit a table of (label src-rel out-name target fp-simd) Typed Alien-S leaves in sequence.
 (def- emit-ios-leaves ((alien-bin str) (root str) (leaf-dir str)
                        (specs (list (vec any)))) -> i64 (!io !exec !fs-ro)
@@ -117,6 +149,11 @@
          (assets-src (sh/path-join root "examples/alienpic/assets"))
          (app-src (let ((e (sh/getenv "ALIENPIC_SRC")))
                     (if (stringp e) (str e) (sh/path-join root "examples/alienpic/alienpic.aln"))))
+         (embed-aot (let ((e (sh/getenv "ALIEN_TOUCH_EMBED_AOT")))
+                      (and (stringp e) (fx> (len e) 0) (not (equal (str e) "0")))))
+         (entry-src (sh/path-join root
+                      (if embed-aot "examples/alienpic/ios/AlienPicApp/alienpic_aot.aln"
+                                    "examples/alienpic/ios/AlienPicApp/alienpic_main.aln")))
          (photos (if (or (opts-err opts) (opts-help opts) (not (sh/file-p app-src))) nil (photo-files root assets-src))))
     (cond
       ((opts-err opts)
@@ -178,28 +215,41 @@
                          "am_codec_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
                     (vec "codec (iphonesimulator)" "ext/touch/core/am_codec_leaf_s.als"
                          "am_codec_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)))
-                (rc1k (if (not (fx= rc1 0)) rc1 (emit-ios-leaves alien-bin root leaf-dir leaf-specs))))
-           (if (not (fx= rc1k 0)) rc1k
-             (let ((rc2 (if (opts-direct opts)
-                          (progn
-                            (print (cat "==> Emitting zero-clang Direct ARM64 Mach-O -> "
-                                        (sh/path-join out-dir "alienpic_ios_arm64.o")))
-                            (ic/run-cmd "emit Direct ARM64 Mach-O"
-                              (list (sh/path-join root "build/alien-run")
-                                    "--lib-dir" (sh/path-join root "lib")
-                                    (sh/path-join root "examples/touch/emit_arm64.aln")
-                                    app-src (sh/path-join out-dir "alienpic_ios_arm64.o")
-                                    "am_aot" "ios" "wave3")))
-                          0)))
-               (if (not (fx= rc2 0)) rc2
-                 (progn
-                   (print "==> Packaging AlienPic photo_0..239.jpg, avatar_0..11.jpg & 1024x1024 AppIcon")
-                   (sh/mkdir-p icon-set)
-                   (write-file (sh/path-join xc-dir "Contents.json") (root-contents-json))
-                   (let ((rc3 (stage-photo-list (sh/path-join assets-src "photos") xc-dir photos)))
-                     (if (not (fx= rc3 0)) rc3
-                       (let ((rc4 (stage-imageset-range (sh/path-join assets-src "avatars") xc-dir "avatar" 0 11)))
-                         (if (not (fx= rc4 0)) rc4
-                           (let ((rc5 (stage-appicon root icon-set)))
-                             (if (not (fx= rc5 0)) rc5
-                               (progn (print (cat "==> Done: " out-dir)) 0)))))))))))))))))
+                (rc1k (if (not (fx= rc1 0)) rc1 (emit-ios-leaves alien-bin root leaf-dir leaf-specs)))
+                (rc1s (if (not (fx= rc1k 0)) rc1k
+                        (let ((r (emit-ios-symbols alien-bin root leaf-dir "am_sdk_symbols_ios_arm64.o" "aarch64-apple-ios")))
+                          (if (not (fx= r 0)) r
+                            (emit-ios-symbols alien-bin root leaf-dir "am_sdk_symbols_sim_arm64.o" "aarch64-apple-ios-sim")))))
+                (rc1a (if (not (fx= rc1s 0)) rc1s
+                        (let ((r (emit-ios-app alien-bin root leaf-dir entry-src "alienpic_app_ios_arm64.o" "aarch64-apple-ios")))
+                          (if (not (fx= r 0)) r
+                            (emit-ios-app alien-bin root leaf-dir entry-src "alienpic_app_sim_arm64.o" "aarch64-apple-ios-sim")))))
+                (rc1m (if (and (fx= rc1a 0) embed-aot)
+                        (let ((r (emit-ios-aot root app-src (sh/path-join leaf-dir "alienpic_module_ios_arm64.o") "ios")))
+                          (if (not (fx= r 0)) r
+                            (emit-ios-aot root app-src (sh/path-join leaf-dir "alienpic_module_sim_arm64.o") "ios-sim")))
+                        rc1a)))
+           (if (not (fx= rc1m 0)) rc1m
+           (let ((rc2 (if (opts-direct opts)
+                        (progn
+                          (print (cat "==> Emitting zero-clang Direct ARM64 Mach-O -> "
+                                      (sh/path-join out-dir "alienpic_ios_arm64.o")))
+                          (ic/run-cmd "emit Direct ARM64 Mach-O"
+                            (list (sh/path-join root "build/alien-run")
+                                  "--lib-dir" (sh/path-join root "lib")
+                                  (sh/path-join root "examples/touch/emit_arm64.aln")
+                                  app-src (sh/path-join out-dir "alienpic_ios_arm64.o")
+                                  "am_aot" "ios" "wave3")))
+                        0)))
+             (if (not (fx= rc2 0)) rc2
+               (progn
+                 (print "==> Packaging AlienPic photo_0..239.jpg, avatar_0..11.jpg & 1024x1024 AppIcon")
+                 (sh/mkdir-p icon-set)
+                 (write-file (sh/path-join xc-dir "Contents.json") (root-contents-json))
+                 (let ((rc3 (stage-photo-list (sh/path-join assets-src "photos") xc-dir photos)))
+                   (if (not (fx= rc3 0)) rc3
+                     (let ((rc4 (stage-imageset-range (sh/path-join assets-src "avatars") xc-dir "avatar" 0 11)))
+                       (if (not (fx= rc4 0)) rc4
+                         (let ((rc5 (stage-appicon root icon-set)))
+                           (if (not (fx= rc5 0)) rc5
+                             (progn (print (cat "==> Done: " out-dir)) 0)))))))))))))))))

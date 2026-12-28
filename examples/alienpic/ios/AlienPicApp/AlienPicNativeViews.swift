@@ -354,7 +354,7 @@ struct AlienPicDbBridgeView: View {
 /// Registers AlienPic's SwiftUI native views and standard/DB native effects on an AMUIKitViewController.
 @objc(AlienPicNativeBridge)
 public final class AlienPicNativeBridge: NSObject {
-    @objc public static func register(on hostController: AMUIKitViewController) {
+    @MainActor @objc public static func register(on hostController: AMUIKitViewController) {
         hostController.registerStandardNativeEffects()
         let dbStore = MainActor.assumeIsolated { AlienPicLocalDbStore() }
         AMSwiftUIBridge.register(on: hostController, kind: "alienpic.world_card") { box in

@@ -1,0 +1,16 @@
+;;; examples/alienpic/ios/AlienPicApp/alienpic_main.aln -- AlienPic iOS entry point for bundled alienpic.ambc.
+;;; Link with `-Wl,-e,_alienpic_ios_main`: an Alien library can't export `main`.
+;;; For an embedded AOT module (ALIEN_TOUCH_EMBED_AOT), compile alienpic_aot.aln instead.
+
+(import alienpic_launch :as a)
+
+;; application:didFinishLaunchingWithOptions: callback for bundled bytecode mode.
+(def- on-launch ((self int) (cmd int) (app int) (options int)) -> bool (!ffi !try)
+  (not (= (a/launch self nil 0) 0)))
+
+;; Entry point invoked by the iOS dynamic linker.
+(def- app-main ((argc i64) (argv int)) -> i64 !ffi
+  (a/run-app argc argv
+    (ffi-callback on-launch ((self c-ptr) (cmd c-ptr) (app c-ptr) (options c-ptr)) -> bool)))
+
+(export-c "alienpic_ios_main" app-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
