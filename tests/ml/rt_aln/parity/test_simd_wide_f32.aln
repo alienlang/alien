@@ -1,0 +1,844 @@
+;;; tests/ml/rt_aln/parity/test_simd_wide_f32.aln -- Accuracy and speed of cpu/simd_wide_f32.als
+;;;
+;;; Compiles the Typed Alien-S kernels with --verify-ir, links them into a shared library with no undefined symbols,
+;;; loads it and checks every entry point against scalar f64 references:
+;;;   - GEMM (f32 and BF16): 270 small shapes around the 4 x 8 tile plus shapes that cross the 96, 256 and 2,048 block
+;;;     edges, with padded strides, unaligned operands, alpha and beta variants, empty dimensions and rejected calls
+;;;   - RMSNorm, softmax, SiLU and add (of two different inputs): every length from 1 to 67 plus block edges, unaligned
+;;;     and in place, NaN, infinities, overflow and underflow
+;;;   - RMSNorm with input, weight and epsilon scales from 1e-38 to 1e100, and dst overlapping the weights
+;;;   - Every kernel with negative, short and oversized lengths, also when a dimension is 0
+;;; It also cross-compiles the kernels for AArch64. Every operand is a malloc block of the exact size, so Valgrind sees
+;;; any access outside it.
+;;;
+;;; The benchmark then times one thread against the scalar f64 loops of the portable -O2 kernels, reproduced below, and
+;;; prints the best of ten runs. The arm that goes first changes every round. Speed never fails the test.
+;;; ALIEN_SWF32_BENCH=0 skips the timing, for example under Valgrind.
+
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+
+;; ---- Kernel library ----
+
+;; Entry points of the loaded library.
+(struct Api (ws-len i64) (gemm i64) (bf16 i64) (add i64) (rms i64) (softmax i64) (silu i64))
+
+;; Stops the suite with a message unless ok holds.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_wide_f32: " what))))
+
+;; Path of the kernel source from the repository root.
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd_wide_f32.als")
+
+;; Runs a build step and stops with its output if it fails.
+(def- step! ((label str) (argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (must! (fx= (at r 0) 0) (cat label " failed: " (at r 1) (at r 2)))))
+
+;; Compiles the kernels for one target with the IR verifier on.
+(def- compile! ((alien str) (target str) (out str)) -> i64 !exec
+  (step! (cat "compile for " target)
+         (list alien "--file" (src-path) "--target" target "-O2" "--allow-fp-simd" "--verify-ir" "--out-obj" out)))
+
+;; Resolves one exported kernel.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name)))
+    (must! (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; Resolves every exported kernel.
+(def- load-api ((lib i64)) -> Api !ffi
+  (make-api (entry lib "swf32_gemm_ws_len") (entry lib "swf32_gemm") (entry lib "swf32_gemm_bf16")
+            (entry lib "swf32_add") (entry lib "swf32_rmsnorm") (entry lib "swf32_softmax") (entry lib "swf32_silu")))
+
+;; C = alpha * A * B + beta * C through the f32 or BF16 kernel at f. Lengths are in slice elements.
+(def- gemm! ((f i64) (m i64) (n i64) (k i64) (alpha f64) (a i64) (al i64) (lda i64) (b i64) (bl i64) (ldb i64)
+             (beta f64) (c i64) (cl i64) (ldc i64) (ws i64) (wl i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 f32 c-ptr i64 i64 c-ptr i64 i64 f32 c-ptr i64 i64 c-ptr i64) -> i64)
+             f m n k alpha a al lda b bl ldb beta c cl ldc ws wl))
+
+;; Workspace elements for an m x n x k product.
+(def- ws-len ((api Api) (m i64) (n i64) (k i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64) -> i64) (api-ws-len api) m n k))
+
+;; dst = a + b.
+(def- add! ((api Api) (n i64) (dst i64) (a i64) (b i64)) -> i64 !ffi
+  (add-raw api n dst n a n b n))
+
+;; RMSNorm of contiguous rows; w = 0 passes an empty weight slice.
+(def- rms! ((api Api) (rows i64) (n i64) (dst i64) (x i64) (w i64) (eps f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr i64 c-ptr i64 f64) -> i64)
+             (api-rms api) rows n dst (fx* rows n) x (fx* rows n) w (if (= w 0) 0 n) eps))
+
+;; Add with explicit slice lengths.
+(def- add-raw ((api Api) (n i64) (dst i64) (dl i64) (a i64) (al i64) (b i64) (bl i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64) (api-add api) n dst dl a al b bl))
+
+;; RMSNorm with explicit slice lengths.
+(def- rms-raw ((api Api) (rows i64) (n i64) (dst i64) (dl i64) (x i64) (xl i64) (w i64) (wl i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr i64 c-ptr i64 f64) -> i64) (api-rms api) rows n dst dl x xl w wl 0.0))
+
+;; Softmax with explicit slice lengths.
+(def- softmax-raw ((api Api) (rows i64) (n i64) (dst i64) (dl i64) (x i64) (xl i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr i64) -> i64) (api-softmax api) rows n dst dl x xl))
+
+;; SiLU with explicit slice lengths.
+(def- silu-raw ((api Api) (n i64) (dst i64) (dl i64) (x i64) (xl i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr i64 c-ptr i64) -> i64) (api-silu api) n dst dl x xl))
+
+;; Softmax of contiguous rows.
+(def- softmax! ((api Api) (rows i64) (n i64) (dst i64) (x i64)) -> i64 !ffi
+  (softmax-raw api rows n dst (fx* rows n) x (fx* rows n)))
+
+;; Elementwise SiLU.
+(def- silu! ((api Api) (n i64) (dst i64) (x i64)) -> i64 !ffi
+  (silu-raw api n dst n x n))
+
+;; ---- Buffers and fixtures ----
+
+;; Reads f32 element i.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes f32 element i.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Reads f64 element i.
+(def- f64@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f64 p (fx* i 8)))
+;; Writes f64 element i.
+(def- f64! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 p (fx* i 8) v) 0))
+
+;; Allocates exactly n bytes, or one byte for an empty buffer.
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx< n 1) 1 n))))
+    (must! (not (= p 0)) "out of memory")
+    p))
+
+;; Frees every buffer in ps.
+(def- free-all! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Hashes a 32-bit coordinate.
+(def- mix32 ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Fills f32 elements [i, n) with multiples of scale / 2^19 in [lo, lo + 2 * scale).
+(def- fill! ((p i64) (i i64) (n i64) (seed i64) (lo f64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (f64+ lo (f64* scale (f64/ (f64 (fxand (mix32 (fx+ i seed)) 1048575)) 524288.0))))
+      (fill! p (fx+ i 1) n seed lo scale))))
+
+;; Sets f32 elements [i, n) to v.
+(def- set-all! ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! p i v) (set-all! p (fx+ i 1) n v))))
+
+;; Truncates f32 elements [i, n) of p to BF16 precision in place and stores the BF16 halfwords in h.
+(def- to-bf16! ((h i64) (p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-u16 h (fx* i 2) (ffi-read-u16 p (fx+ (fx* i 4) 2)))
+      (ffi-write-u16 p (fx* i 4) 0)
+      (to-bf16! h p (fx+ i 1) n))))
+
+;; Absolute value.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Larger of two values; NaN in either one gives infinity, so a NaN error never passes a threshold.
+(def- worse ((a f64) (b f64)) -> f64
+  (cond ((not (and (f64= a a) (f64= b b))) (f64/ 1.0 0.0))
+        ((f64> a b) a)
+        (t b)))
+
+;; ---- GEMM accuracy ----
+
+;; Dot product of row i of a and column j of b in f64. With mag it sums absolute products.
+(def- dot-ref ((a i64) (b i64) (ldb i64) (p i64) (k i64) (mag bool) (acc f64)) -> f64 !ffi
+  (if (fx>= p k) acc
+    (let ((v (f64* (f32@ a p) (f32@ b (fx* p ldb)))))
+      (dot-ref a b ldb (fx+ p 1) k mag (f64+ acc (if mag (absf v) v))))))
+
+;; Worst error of C over elements [ix, m * ldc), relative to |alpha| * |A| * |B| + |beta * C0|. Padding between rows
+;; must still hold its old value.
+(def- gemm-err ((m i64) (n i64) (k i64) (alpha f64) (a i64) (lda i64) (b i64) (ldb i64) (beta f64) (c i64) (c0 i64)
+                (ldc i64) (ix i64) (end i64) (err f64)) -> f64 !ffi
+  (if (fx>= ix end) err
+    (let* ((i (fx/ ix ldc)) (j (fxmod ix ldc)) (got (f32@ c ix)) (old (f32@ c0 ix))
+           (e (if (fx>= j n)
+                (if (f64= got old) 0.0 (f64/ 1.0 0.0))
+                (let* ((ap (ffi-ptr-add a (fx* (fx* i lda) 4))) (bp (ffi-ptr-add b (fx* j 4)))
+                       (base (if (f64= beta 0.0) 0.0 (f64* beta old)))
+                       (want (f64+ (f64* alpha (dot-ref ap bp ldb 0 k nil 0.0)) base))
+                       (mag (f64+ (f64* (absf alpha) (dot-ref ap bp ldb 0 k t 0.0)) (absf base)))
+                       (d (absf (f64- got want))))
+                  (if (f64= d 0.0) 0.0 (f64/ d mag))))))
+      (gemm-err m n k alpha a lda b ldb beta c c0 ldc (fx+ ix 1) end (worse err e)))))
+
+;; Runs one GEMM shape on exact-size buffers whose operands start one element past the allocation, and returns its worst
+;; error. pad widens every leading dimension. lo = 0 makes all products positive, so the error is relative to C.
+(def- gemm-case ((api Api) (bf bool) (m i64) (n i64) (k i64) (pad i64) (alpha f64) (beta f64) (lo f64)) -> f64 !ffi
+  (let* ((lda (fx+ k pad)) (ldb (fx+ n pad)) (ldc (fx+ n (fx* 2 pad)))
+         (al (fx- (fx* m lda) pad)) (bl (fx- (fx* k ldb) pad)) (cl (fx- (fx* m ldc) (fx* 2 pad)))
+         (wl (ws-len api m n k))
+         (a0 (buf (fx+ 4 (fx* al 4)))) (b0 (buf (fx+ 4 (fx* bl 4)))) (c0 (buf (fx+ 4 (fx* cl 4))))
+         (r0 (buf (fx* cl 4))) (w0 (buf (fx* wl 4)))
+         (ha (buf (fx+ 2 (fx* al 2)))) (hb (buf (fx+ 2 (fx* bl 2))))
+         (a (ffi-ptr-add a0 4)) (b (ffi-ptr-add b0 4)) (c (ffi-ptr-add c0 4)))
+    (fill! a 0 al (fx+ m 11) lo 1.0)
+    (fill! b 0 bl (fx+ n 7001) lo 1.0)
+    (fill! c 0 cl (fx+ k 90001) -2.0 2.0)
+    (ffi-memcpy r0 c (fx* cl 4))
+    (if bf (progn (to-bf16! (ffi-ptr-add ha 2) a 0 al) (to-bf16! (ffi-ptr-add hb 2) b 0 bl)) 0)
+    (must! (fx= 0 (if bf
+                    (gemm! (api-bf16 api) m n k alpha (ffi-ptr-add ha 2) (fx* al 2) lda (ffi-ptr-add hb 2) (fx* bl 2)
+                           ldb beta c cl ldc w0 wl)
+                    (gemm! (api-gemm api) m n k alpha a al lda b bl ldb beta c cl ldc w0 wl)))
+           "GEMM rejected a valid call")
+    (let ((err (gemm-err m n k alpha a lda b ldb beta c r0 ldc 0 cl 0.0)))
+      (free-all! (list a0 b0 c0 r0 w0 ha hb))
+      err)))
+
+;; Alpha by case number.
+(def- alpha-of ((i i64)) -> f64 (cond ((fx= (fxmod i 3) 0) 1.0) ((fx= (fxmod i 3) 1) -0.75) (t 2.5)))
+;; Beta by case number.
+(def- beta-of ((i i64)) -> f64
+  (cond ((fx= (fxmod i 4) 0) 0.0) ((fx= (fxmod i 4) 1) 1.0) ((fx= (fxmod i 4) 2) -0.5) (t 3.0)))
+
+;; Worst error over every m in ms, n in ns and k in ks for both input types. i numbers the case and picks its variants.
+(def- gemm-sweep ((api Api) (m0 (list i64)) (n0 (list i64)) (ms (list i64)) (ns (list i64)) (ks (list i64)) (i i64)
+                  (err f64)) -> (pair i64 f64) !ffi
+  (cond
+    ((null ks) (cons i err))
+    ((null ns) (gemm-sweep api m0 n0 m0 n0 (cdr ks) i err))
+    ((null ms) (gemm-sweep api m0 n0 m0 (cdr ns) ks i err))
+    (t
+     (let* ((pad (fxmod i 3)) (lo (if (fx= (fxand i 1) 0) -1.0 0.0)) (al (alpha-of i)) (be (beta-of i))
+            (e (gemm-case api nil (car ms) (car ns) (car ks) pad al be lo))
+            (h (gemm-case api t (car ms) (car ns) (car ks) pad al be lo)))
+       (gemm-sweep api m0 n0 (cdr ms) ns ks (fx+ i 1) (worse err (worse e h)))))))
+
+;; Worst error over explicit (m n k) shapes.
+(def- gemm-shapes ((api Api) (shapes (list (list i64))) (i i64) (err f64)) -> f64 !ffi
+  (if (null shapes) err
+    (let* ((sh (car shapes)) (m (nth 0 sh)) (n (nth 1 sh)) (k (nth 2 sh)) (lo (if (fx= (fxand i 1) 0) -1.0 0.0)))
+      (gemm-shapes api (cdr shapes) (fx+ i 1)
+                   (worse err (worse (gemm-case api nil m n k (fxmod i 2) (alpha-of i) (beta-of i) lo)
+                                     (gemm-case api t m n k (fxmod i 2) (alpha-of i) (beta-of i) lo)))))))
+
+;; True when f32 elements [i, n) all equal v.
+(def- all= ((p i64) (i i64) (n i64) (v f64)) -> bool !ffi
+  (cond ((fx>= i n) t) ((f64= (f32@ p i) v) (all= p (fx+ i 1) n v)) (t nil)))
+
+;; Checks empty dimensions, alpha = 0, beta = 0 over NaN, and that every bad call returns -1 without writing.
+(def- gemm-edges! ((api Api) (f i64) (esz i64)) -> i64 !ffi
+  (let* ((nan (f64/ 0.0 0.0)) (a (buf (fx* 20 4))) (c (buf (fx* 20 4))) (wl (ws-len api 4 5 4)) (w (buf (fx* wl 4)))
+         (u (fx* 20 esz))
+         (run (lambda ((m i64) (n i64) (k i64) (alpha f64) (al i64) (lda i64) (bl i64) (ldb i64) (beta f64) (cl i64)
+                       (ldc i64) (wn i64)) -> i64
+                (gemm! f m n k alpha a al lda a bl ldb beta c cl ldc w wn))))
+    (set-all! a 0 20 nan)
+    (set-all! c 0 20 3.0)
+    (must! (and (fx= (run 0 5 4 1.0 u 4 u 5 0.0 20 5 wl) 0) (fx= (run 4 0 4 1.0 u 4 u 5 0.0 20 5 wl) 0)
+                (all= c 0 20 3.0))
+           "empty C must stay untouched")
+    (must! (and (fx= (run 4 5 0 1.0 u 4 u 5 2.0 20 5 wl) 0) (all= c 0 20 6.0)) "k = 0 must apply beta")
+    (must! (and (fx= (run 4 5 4 0.0 u 4 u 5 0.5 20 5 wl) 0) (all= c 0 20 3.0)) "alpha = 0 must ignore A and B")
+    (must! (and (fx= (run -1 5 4 1.0 u 4 u 5 0.0 20 5 wl) -1) (fx= (run 4 -1 4 1.0 u 4 u 5 0.0 20 5 wl) -1)
+                (fx= (run 4 5 -1 1.0 u 4 u 5 0.0 20 5 wl) -1) (fx= (run 4 5 4 1.0 u 3 u 5 0.0 20 5 wl) -1)
+                (fx= (run 4 5 4 1.0 u 4 u 4 0.0 20 5 wl) -1) (fx= (run 4 5 4 1.0 u 4 u 5 0.0 20 4 wl) -1)
+                (fx= (run 4 5 4 1.0 (fx* 15 esz) 4 u 5 0.0 20 5 wl) -1)
+                (fx= (run 4 5 4 1.0 u 4 (fx* 19 esz) 5 0.0 20 5 wl) -1)
+                (fx= (run 4 5 4 1.0 u 4 u 5 0.0 19 5 wl) -1) (fx= (run 4 5 4 1.0 u 4 u 5 0.0 20 5 (fx- wl 1)) -1)
+                (fx= (run 4 5 4 1.0 u 4294967296 u 5 0.0 20 5 wl) -1) (all= c 0 20 3.0))
+           "bad GEMM calls must return -1 and leave C alone")
+    (set-all! c 0 20 nan)
+    (must! (and (fx= (run 4 5 0 1.0 u 4 u 5 0.0 20 5 wl) 0) (all= c 0 20 0.0)) "beta = 0 must not read C")
+    (free-all! (list a c w))))
+
+;; Largest dimension that the kernels accept.
+(def- dim-max () -> i64 1073741824)
+
+;; Largest i64 of hosted code, 2^60 - 1. As a slice length it claims to hold any operand.
+(def- len-max () -> i64 1152921504606846975)
+
+;; Checks the workspace size: exact values, 0 for empty work, and -1 below 0 or above 2^30 in each position.
+(def- ws-len-edges! ((api Api)) -> i64 !ffi
+  (let ((top (dim-max)) (over (fx+ (dim-max) 1)) (two31 2147483648) (huge (len-max)))
+    (must! (and (fx= (ws-len api 4 4 4) 96) (fx= (ws-len api 5 9 3) 144) (fx= (ws-len api top top top) 622592)
+                (fx= (ws-len api 0 4 4) 0) (fx= (ws-len api 4 0 4) 0) (fx= (ws-len api 4 4 0) 0)
+                (fx= (ws-len api 0 0 0) 0))
+           "wrong GEMM workspace size")
+    (must! (and (fx= (ws-len api two31 4 4) -1) (fx= (ws-len api 4 two31 4) -1) (fx= (ws-len api 4 4 two31) -1)
+                (fx= (ws-len api over 4 4) -1) (fx= (ws-len api 4 over 4) -1) (fx= (ws-len api 4 4 over) -1)
+                (fx= (ws-len api huge 4 4) -1) (fx= (ws-len api 4 huge 0) -1) (fx= (ws-len api over 0 4) -1)
+                (fx= (ws-len api -1 0 4) -1) (fx= (ws-len api 0 -1 4) -1) (fx= (ws-len api 0 4 -1) -1))
+           "bad GEMM dimensions must have no workspace size")))
+
+;; True when one GEMM shape rejects each bad argument: a negative or one-short length for C, A, B and the workspace, and
+;; a short or oversized stride. Lengths are in slice elements, so esz is 2 for the BF16 byte slices.
+(def- gemm-rejects? ((api Api) (f i64) (esz i64) (m i64) (n i64) (k i64) (p i64) (c i64) (w i64)) -> bool !ffi
+  (let* ((al (fx* (fx* m k) esz)) (bl (fx* (fx* k n) esz)) (cl (fx* m n)) (wl (ws-len api m n k))
+         (over (fx+ (dim-max) 1)) (huge (len-max))
+         (bad? (lambda ((a i64) (lda i64) (b i64) (ldb i64) (cn i64) (ldc i64) (wn i64)) -> bool
+                 (fx= (gemm! f m n k 1.0 p a lda p b ldb 2.0 c cn ldc w wn) -1))))
+    (and (fx= (gemm! f m n k 1.0 p al k p bl n 1.0 c cl n w wl) 0)
+         (bad? -1 k bl n cl n wl) (bad? al k -1 n cl n wl) (bad? al k bl n -1 n wl) (bad? al k bl n cl n -1)
+         (bad? (fx- al 1) k bl n cl n wl) (bad? al k (fx- bl 1) n cl n wl) (bad? al k bl n (fx- cl 1) n wl)
+         (bad? al k bl n cl n (fx- wl 1))
+         (bad? al (fx- k 1) bl n cl n wl) (bad? al k bl (fx- n 1) cl n wl) (bad? al k bl n cl (fx- n 1) wl)
+         (bad? huge over bl n cl n wl) (bad? al k huge over cl n wl) (bad? al k bl n huge over wl))))
+
+;; Checks that every argument is validated for full and empty shapes, and that an oversized dimension fails even when
+;; the lengths claim to hold it. Nothing may be written.
+(def- gemm-args! ((api Api) (f i64) (esz i64)) -> i64 !ffi
+  (let* ((p (buf 80)) (c (buf 80)) (w (buf (fx* 4 (ws-len api 4 5 4)))) (over (fx+ (dim-max) 1))
+         (huge (len-max))
+         (big (lambda ((m i64) (n i64) (k i64)) -> i64 (gemm! f m n k 1.0 p huge k p huge n 2.0 c huge n w huge))))
+    (set-all! p 0 20 0.0)
+    (set-all! c 0 20 3.0)
+    (must! (and (gemm-rejects? api f esz 4 5 4 p c w) (gemm-rejects? api f esz 0 5 4 p c w)
+                (gemm-rejects? api f esz 4 0 4 p c w) (gemm-rejects? api f esz 4 5 0 p c w)
+                (gemm-rejects? api f esz 0 0 0 p c w) (all= c 0 20 3.0))
+           "GEMM must check every argument for every shape before it writes")
+    (must! (and (fx= (big over 1 1) -1) (fx= (big 1 over 1) -1) (fx= (big 1 1 over) -1) (fx= (big over 0 1) -1)
+                (fx= (big 0 over 1) -1) (fx= (big huge 1 0) -1) (all= c 0 20 3.0))
+           "GEMM must reject dimensions above 2^30")
+    (must! (and (fx= (gemm! f 1 1 1 1.0 p huge (dim-max) p huge (dim-max) 1.0 c huge (dim-max) w huge) 0)
+                (all= c 0 20 3.0))
+           "GEMM must accept a stride of 2^30")
+    (free-all! (list p c w))))
+
+;; ---- Scalar f64 references, also the benchmark baseline ----
+
+;; The loops below reproduce the portable -O2 kernels: f32 loads widen to f64, steps are fused, and each result rounds
+;; to f32 once.
+
+;; Sum of squares over eight interleaved f64 accumulators, for n a multiple of 8 past i.
+(def- sq8 ((x i64) (i i64) (e i64) (a f64) (b f64) (c f64) (d f64) (f f64) (g f64) (h f64) (k f64)) -> f64 !ffi
+  (if (fx>= i e)
+    (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ f g) (f64+ h k)))
+    (let ((v0 (ffi-read-f32 x (fx* i 4))) (v1 (ffi-read-f32 x (fx+ (fx* i 4) 4)))
+          (v2 (ffi-read-f32 x (fx+ (fx* i 4) 8))) (v3 (ffi-read-f32 x (fx+ (fx* i 4) 12)))
+          (v4 (ffi-read-f32 x (fx+ (fx* i 4) 16))) (v5 (ffi-read-f32 x (fx+ (fx* i 4) 20)))
+          (v6 (ffi-read-f32 x (fx+ (fx* i 4) 24))) (v7 (ffi-read-f32 x (fx+ (fx* i 4) 28))))
+      (sq8 x (fx+ i 8) e (f64-fma v0 v0 a) (f64-fma v1 v1 b) (f64-fma v2 v2 c) (f64-fma v3 v3 d)
+           (f64-fma v4 v4 f) (f64-fma v5 v5 g) (f64-fma v6 v6 h) (f64-fma v7 v7 k)))))
+
+;; Adds the squares of elements [i, n) to s.
+(def- sq-tail ((x i64) (i i64) (n i64) (s f64)) -> f64 !ffi
+  (if (fx>= i n) s (let ((v (f32@ x i))) (sq-tail x (fx+ i 1) n (f64-fma v v s)))))
+
+;; dst = x * r * w for elements [i, e), four per iteration.
+(def- scale4-ref ((dst i64) (x i64) (r f64) (w i64) (i i64) (e i64)) -> i64 !ffi
+  (if (fx>= i e) 0
+    (progn
+      (ffi-write-f32 dst (fx+ (fx* i 4) 0)
+                     (f64* (f64* (ffi-read-f32 x (fx+ (fx* i 4) 0)) r) (ffi-read-f32 w (fx+ (fx* i 4) 0))))
+      (ffi-write-f32 dst (fx+ (fx* i 4) 4)
+                     (f64* (f64* (ffi-read-f32 x (fx+ (fx* i 4) 4)) r) (ffi-read-f32 w (fx+ (fx* i 4) 4))))
+      (ffi-write-f32 dst (fx+ (fx* i 4) 8)
+                     (f64* (f64* (ffi-read-f32 x (fx+ (fx* i 4) 8)) r) (ffi-read-f32 w (fx+ (fx* i 4) 8))))
+      (ffi-write-f32 dst (fx+ (fx* i 4) 12)
+                     (f64* (f64* (ffi-read-f32 x (fx+ (fx* i 4) 12)) r) (ffi-read-f32 w (fx+ (fx* i 4) 12))))
+      (scale4-ref dst x r w (fx+ i 4) e))))
+
+;; dst = x * r * w for elements [i, n), one per iteration.
+(def- scale-ref ((dst i64) (x i64) (r f64) (w i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! dst i (f64* (f64* (f32@ x i) r) (f32@ w i)))
+      (scale-ref dst x r w (fx+ i 1) n))))
+
+;; dst = x * r for elements [i, n).
+(def- scale1-ref ((dst i64) (x i64) (r f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! dst i (f64* (f32@ x i) r)) (scale1-ref dst x r (fx+ i 1) n))))
+
+;; One scalar RMSNorm row.
+(def- rms-ref ((dst i64) (x i64) (w i64) (n i64) (eps f64)) -> i64 !ffi
+  (let* ((e (fxand n -8)) (sum (sq-tail x e n (sq8 x 0 e 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (r (f64/ 1.0 (f64sqrt (f64+ (f64/ sum (f64 n)) eps)))))
+    (if (= w 0) (scale1-ref dst x r 0 n)
+      (progn (scale4-ref dst x r w 0 (fxand n -4)) (scale-ref dst x r w (fxand n -4) n)))))
+
+;; e^x for x in [-708, 709] to about 2^-46 relative error; the degree-11 polynomial of the portable kernels.
+(defmacro exp-ref (x)
+  `(let* ((x# ,x) (t# (f64+ (f64* x# 1.4426950408889634) 6755399441055744.0)) (k# (f64- t# 6755399441055744.0))
+          (r# (f64- (f64- x# (f64* k# 0.6931471803691238)) (f64* k# 1.9082149292705877e-10)))
+          (q# (f64* r# r#)) (h# (f64* q# q#)) (o# (f64* h# h#))
+          (p0# (f64-fma q# (f64-fma r# 0.16666666666666666 0.5) (f64+ 1.0 r#)))
+          (p1# (f64-fma q# (f64-fma r# 0.0001984126984126984 0.001388888888888889)
+                        (f64-fma r# 0.008333333333333333 0.041666666666666664)))
+          (p2# (f64-fma q# (f64-fma r# 2.505210838544172e-8 2.755731922398589e-7)
+                        (f64-fma r# 2.7557319223985893e-6 2.48015873015873e-5))))
+     (f64* (bits->f64 (u64-shl (u64+ (f64->bits t#) 1023) 52)) (f64-fma o# p2# (f64-fma h# p1# p0#)))))
+
+;; Raises x to at least -708; NaN passes through.
+(defmacro floor-ref (x) `(let ((v# ,x)) (if (f64< v# -708.0) -708.0 v#)))
+
+;; Largest of m and elements [i, n), ignoring NaN.
+(def- max-ref ((x i64) (i i64) (n i64) (m f64)) -> f64 !ffi
+  (if (fx>= i n) m (let ((v (f32@ x i))) (max-ref x (fx+ i 1) n (if (f64> v m) v m)))))
+
+;; Stores e^(x - top) and returns the f64 sum.
+(def- softmax-exp-ref ((dst i64) (x i64) (top f64) (i i64) (n i64) (sum f64)) -> f64 !ffi
+  (if (fx>= i n) sum
+    (let ((e (exp-ref (floor-ref (f64- (f32@ x i) top)))))
+      (f32! dst i e)
+      (softmax-exp-ref dst x top (fx+ i 1) n (f64+ sum e)))))
+
+;; One scalar softmax row.
+(def- softmax-ref ((dst i64) (x i64) (n i64)) -> i64 !ffi
+  (scale1-ref dst dst (f64/ 1.0 (softmax-exp-ref dst x (max-ref x 0 n (f64/ -1.0 0.0)) 0 n 0.0)) 0 n))
+
+;; Scalar SiLU over [i, n).
+(def- silu-ref ((dst i64) (x i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (floor-ref (f32@ x i))))
+      (f32! dst i (f64/ v (f64+ 1.0 (exp-ref (floor-ref (f64- 0.0 v))))))
+      (silu-ref dst x (fx+ i 1) n))))
+
+;; Scalar f64-widened add over [i, n).
+(def- add-ref ((dst i64) (a i64) (b i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! dst i (f64+ (f32@ a i) (f32@ b i))) (add-ref dst a b (fx+ i 1) n))))
+
+;; ---- Row and elementwise accuracy ----
+
+;; Relative error of elements [i, n) against f32 references. Equal values (including matching NaN and infinities) and
+;; differences below tiny count as exact.
+(def- rel-err ((got i64) (want i64) (tiny f64) (i i64) (n i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err
+    (let* ((g (f32@ got i)) (w (f32@ want i)) (d (absf (f64- g w)))
+           (e (cond ((or (f64= g w) (and (not (f64= g g)) (not (f64= w w)))) 0.0)
+                    ((f64< d tiny) 0.0)
+                    (t (f64/ d (absf w))))))
+      (rel-err got want tiny (fx+ i 1) n (worse err e)))))
+
+;; Fills one row-kernel input. Each kind stresses one range; the last three put one special value in the middle row.
+(def- fill-kind! ((x i64) (total i64) (n i64) (kind i64)) -> i64 !ffi
+  (let ((inf (f64/ 1.0 0.0)) (mid (fx+ n (fx/ n 2))))
+    (cond
+      ((fx= kind 0) (fill! x 0 total 5 -8.0 8.0))
+      ((fx= kind 1) (fill! x 0 total 6 -200.0 200.0))
+      ((fx= kind 2) (fill! x 0 total 7 -1.0e25 1.0e25))
+      ((fx= kind 3) (fill! x 0 total 8 -1.0e-25 1.0e-25))
+      ((fx= kind 4) (set-all! x 0 total 0.0))
+      ((fx= kind 5) (set-all! x 0 total (f64- 0.0 inf)))
+      (t (fill! x 0 total 9 -8.0 8.0)
+         (f32! x mid (cond ((fx= kind 6) (f64/ 0.0 0.0)) ((fx= kind 7) inf) (t (f64- 0.0 inf))))))))
+
+;; Runs row kernel op on dst: 0 RMSNorm without weight, 1 with weight, 2 softmax, 3 SiLU, 4 add of x and w.
+;; For add, w has rows * n elements.
+(def- run-op! ((api Api) (op i64) (rows i64) (n i64) (dst i64) (x i64) (w i64)) -> i64 !ffi
+  (cond ((fx= op 0) (rms! api rows n dst x 0 1.0e-6))
+        ((fx= op 1) (rms! api rows n dst x w 1.0e-6))
+        ((fx= op 2) (softmax! api rows n dst x))
+        ((fx= op 3) (silu! api (fx* rows n) dst x))
+        (t (add! api (fx* rows n) dst x w))))
+
+;; Runs the matching reference on rows [r, rows).
+(def- run-ref! ((op i64) (r i64) (rows i64) (n i64) (dst i64) (x i64) (w i64)) -> i64 !ffi
+  (if (fx>= r rows) 0
+    (let* ((o (fx* (fx* r n) 4)) (d (ffi-ptr-add dst o)) (s (ffi-ptr-add x o)))
+      (cond ((fx= op 0) (rms-ref d s 0 n 1.0e-6))
+            ((fx= op 1) (rms-ref d s w n 1.0e-6))
+            ((fx= op 2) (softmax-ref d s n))
+            ((fx= op 3) (silu-ref d s 0 n))
+            (t (add-ref d s (ffi-ptr-add w o) 0 n)))
+      (run-ref! op (fx+ r 1) rows n dst x w))))
+
+;; Absolute error that a kernel may make on a vanishing result: both exponential kernels return zero once e^z drops
+;; below the normal f32 range, and SiLU then multiplies by |x| < 104.
+(def- op-tiny ((op i64)) -> f64
+  (cond ((fx= op 2) 2.0e-38) ((fx= op 3) 8.0e-37) (t 0.0)))
+
+;; Checks one kernel on three rows of n elements for input kinds [kind, 9). Buffers have the exact size and start four
+;; bytes past the allocation; the in-place call must give the same bytes. Add gets a different second input as long as
+;; the first, and also runs with dst equal to that one.
+(def- row-case ((api Api) (op i64) (n i64) (kind i64) (err f64)) -> f64 !ffi
+  (if (fx= kind 9) err
+    (let* ((total (fx* 3 n)) (bytes (fx* total 4)) (x0 (buf (fx+ 4 bytes))) (y0 (buf (fx+ 4 bytes))) (z (buf bytes))
+           (wn (if (fx= op 4) total n)) (w (buf (fx* wn 4))) (x (ffi-ptr-add x0 4)) (y (ffi-ptr-add y0 4)))
+      (fill-kind! x total n kind)
+      (fill! w 0 wn 77 0.5 1.0)
+      (must! (fx= (run-op! api op 3 n y x w) 0) "row kernel rejected a valid call")
+      (run-ref! op 0 3 n z x w)
+      (let ((e (rel-err y z (op-tiny op) 0 total 0.0)))
+        (must! (fx= (run-op! api op 3 n x x w) 0) "row kernel rejected an in-place call")
+        (must! (ffi-memeq x 0 y 0 bytes) "in-place result differs")
+        (if (fx= op 4)
+          (progn
+            (fill-kind! x total n kind)
+            (must! (fx= (add! api total w x w) 0) "add rejected dst = b")
+            (must! (ffi-memeq w 0 y 0 bytes) "add with dst = b differs"))
+          0)
+        (free-all! (list x0 y0 z w))
+        (row-case api op n (fx+ kind 1) (worse err e))))))
+
+;; Worst error of one kernel over lengths [n, 67] and then the block-edge lengths.
+(def- row-sweep ((api Api) (op i64) (n i64) (more (list i64)) (err f64)) -> f64 !ffi
+  (cond ((fx<= n 67) (row-sweep api op (fx+ n 1) more (worse err (row-case api op n 0 0.0))))
+        ((null more) err)
+        (t (row-sweep api op n (cdr more) (worse err (row-case api op (car more) 0 0.0))))))
+
+;; True when add, RMSNorm, softmax and SiLU over rows x n elements each reject a negative length and one that is one
+;; short, in every slice. For empty work these are the same length, -1.
+(def- rows-reject? ((api Api) (rows i64) (n i64) (x i64) (y i64)) -> bool !ffi
+  (let* ((l (fx* rows n))
+         (bad? (lambda ((s i64)) -> bool
+                 (and (fx= (add-raw api l x s y l y l) -1) (fx= (add-raw api l x l y s y l) -1)
+                      (fx= (add-raw api l x l y l y s) -1) (fx= (silu-raw api l x s y l) -1)
+                      (fx= (silu-raw api l x l y s) -1) (fx= (softmax-raw api rows n x s y l) -1)
+                      (fx= (softmax-raw api rows n x l y s) -1) (fx= (rms-raw api rows n x s y l y n) -1)
+                      (fx= (rms-raw api rows n x l y s y n) -1)))))
+    (and (bad? -1) (bad? (fx- l 1)) (fx= (rms-raw api rows n x l y l y -1) -1)
+         (or (fx< n 2) (fx= (rms-raw api rows n x l y l y (fx- n 1)) -1)))))
+
+;; True when every row kernel rejects this negative or oversized shape although all lengths claim to hold it.
+(def- shape-rejects? ((api Api) (rows i64) (n i64) (x i64) (y i64)) -> bool !ffi
+  (let ((huge (len-max)))
+    (and (fx= (rms-raw api rows n x huge y huge 0 0) -1) (fx= (rms-raw api rows n x huge y huge y huge) -1)
+         (fx= (softmax-raw api rows n x huge y huge) -1))))
+
+;; Checks empty and rejected row-kernel calls; none of them may write.
+(def- row-edges! ((api Api)) -> i64 !ffi
+  (let ((x (buf 32)) (y (buf 32)) (over (fx+ (dim-max) 1)) (huge (len-max)))
+    (set-all! x 0 8 3.0)
+    (set-all! y 0 8 5.0)
+    (must! (and (fx= (rms! api 0 8 x y 0 0.0) 0) (fx= (rms! api 8 0 x y 0 0.0) 0) (fx= (rms! api 0 8 x x x 0.0) 0)
+                (fx= (softmax! api 0 8 x y) 0) (fx= (softmax! api 8 0 x y) 0) (fx= (silu! api 0 x y) 0)
+                (fx= (add! api 0 x y y) 0))
+           "empty row work must return 0")
+    (must! (and (rows-reject? api 2 4 x y) (rows-reject? api 1 8 x y) (rows-reject? api 0 8 x y)
+                (rows-reject? api 8 0 x y) (rows-reject? api 0 0 x y))
+           "row kernels must check every length for every shape")
+    (must! (and (shape-rejects? api -1 8 x y) (shape-rejects? api 1 -8 x y) (shape-rejects? api -1 -8 x y)
+                (shape-rejects? api -1 0 x y) (shape-rejects? api 0 -1 x y) (shape-rejects? api over 1 x y)
+                (shape-rejects? api 1 over x y) (shape-rejects? api over 0 x y) (shape-rejects? api 0 over x y)
+                (shape-rejects? api 4 huge x y))
+           "row kernels must reject negative dimensions and dimensions above 2^30")
+    (must! (and (fx= (silu-raw api -1 x 8 y 8) -1) (fx= (add-raw api -1 x 8 y 8 y 8) -1)
+                (fx= (silu-raw api over x huge y huge) -1) (fx= (add-raw api over x huge y huge y huge) -1)
+                (fx= (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr i64) -> i64)
+                                (api-softmax api) 4 4611686018427387904 x 8 y 8)
+                     -1)
+                (fx= (silu-raw api huge x huge y huge) -1) (fx= (add-raw api huge x huge y huge y huge) -1))
+           "row kernels must reject negative counts and counts above 2^30")
+    (must! (and (all= x 0 8 3.0) (all= y 0 8 5.0)) "empty and rejected row calls must not write")
+    (free-all! (list x y))))
+
+;; Checks that SiLU returns +0 for -0, for inputs below its range and for -inf.
+(def- silu-zeros! ((api Api)) -> i64 !ffi
+  (let ((x (buf 16)) (y (buf 16)))
+    (f32! x 0 -0.0)
+    (f32! x 1 -87.69)
+    (f32! x 2 -200.0)
+    (f32! x 3 (f64/ -1.0 0.0))
+    (must! (and (fx= (silu! api 4 y x) 0) (= (ffi-read-u32 y 0) 0) (= (ffi-read-u32 y 4) 0) (= (ffi-read-u32 y 8) 0)
+                (= (ffi-read-u32 y 12) 0))
+           "SiLU must return +0")
+    (free-all! (list x y))))
+
+;; ---- RMSNorm scales and overlap ----
+
+;; Runs the scalar RMSNorm on rows [r, rows) of n values.
+(def- rms-rows-ref ((dst i64) (x i64) (w i64) (r i64) (rows i64) (n i64) (eps f64)) -> i64 !ffi
+  (if (fx>= r rows) 0
+    (let ((o (fx* (fx* r n) 4)))
+      (rms-ref (ffi-ptr-add dst o) (ffi-ptr-add x o) w n eps)
+      (rms-rows-ref dst x w (fx+ r 1) rows n eps))))
+
+;; Relative error of RMSNorm on three rows of n values. Rows hold x, except that element 3 of each row is `odd`. The
+;; weights hold w; w = 0 means no weight. If nan is not 0, only weight `big` holds w, weight `nan` is NaN and the others
+;; are 1. Errors of two units in the last place of the smallest subnormal count as exact.
+(def- rms-scale-case ((api Api) (n i64) (x f64) (odd f64) (w f64) (big i64) (nan i64) (eps f64)) -> f64 !ffi
+  (let* ((total (fx* 3 n)) (xs (buf (fx* total 4))) (got (buf (fx* total 4))) (want (buf (fx* total 4)))
+         (ws (buf (fx* n 4))) (wp (if (f64= w 0.0) 0 ws)))
+    (fill! xs 0 total 21 (f64* 0.5 x) (f64* 0.5 x))
+    (fill! ws 0 n 22 (f64* 0.5 w) (f64* 0.5 w))
+    (f32! xs 3 odd)
+    (f32! xs (fx+ n 3) odd)
+    (f32! xs (fx+ (fx* 2 n) 3) odd)
+    (if (fx= nan 0) 0
+      (progn
+        (set-all! ws 0 n 1.0)
+        (f32! ws big w)
+        (f32! ws nan (f64/ 0.0 0.0))))
+    (must! (fx= (rms! api 3 n got xs wp eps) 0) "RMSNorm rejected a valid call")
+    (rms-rows-ref want xs wp 0 3 n eps)
+    (let ((err (rel-err got want 3.0e-45 0 total 0.0)))
+      (free-all! (list xs got want ws))
+      err)))
+
+;; Worst error over every combination of input, weight and epsilon scales. Each one runs with an ordinary and a tiny
+;; element 3, and with a NaN weight between the only large one and a small one, in a vector lane or in the scalar tail.
+(def- rms-scales ((api Api) (xs (list f64)) (w0 (list f64)) (ws (list f64)) (e0 (list f64)) (es (list f64)) (err f64))
+    -> f64 !ffi
+  (cond
+    ((null xs) err)
+    ((null ws) (rms-scales api (cdr xs) w0 w0 e0 e0 err))
+    ((null es) (rms-scales api xs w0 (cdr ws) e0 e0 err))
+    (t
+     (let* ((x (car xs)) (w (car ws)) (e (car es)) (a (rms-scale-case api 23 x x w 0 0 e))
+            (b (rms-scale-case api 23 x 1.0e-30 w 0 0 e)) (c (rms-scale-case api 23 x 1.0e-42 w 1 5 e))
+            (d (rms-scale-case api 23 x x w 20 21 e)))
+       (rms-scales api xs w0 ws e0 (cdr es) (worse err (worse (worse a b) (worse c d))))))))
+
+;; Checks RMSNorm of eleven values x with weights w (0 for none) and epsilon eps against the exact answer want.
+(def- rms-exact! ((api Api) (x f64) (w f64) (eps f64) (want f64)) -> i64 !ffi
+  (let ((xs (buf 44)) (ws (buf 44)) (y (buf 44)) (z (buf 44)))
+    (set-all! xs 0 11 x)
+    (set-all! ws 0 11 w)
+    (set-all! z 0 11 want)
+    (must! (and (fx= (rms! api 1 11 y xs (if (f64= w 0.0) 0 ws) eps) 0) (f64< (rel-err y z 0.0 0 11 0.0) 1.0e-6))
+           (cat "RMSNorm of " (str x) " with weight " (str w) " and epsilon " (str eps) " gave " (str (f32@ y 0))))
+    (free-all! (list xs ws y z))))
+
+;; RMSNorm of rows x 8 values from x, with dst and the weights at elements d and w of m.
+(def- rms-in! ((api Api) (rows i64) (m i64) (d i64) (w i64) (x i64)) -> i64 !ffi
+  (rms! api rows 8 (ffi-ptr-add m (fx* d 4)) x (ffi-ptr-add m (fx* w 4)) 1.0e-6))
+
+;; True when rms-in! accepts the call on a copy of the 32 elements at m0 and the result is right.
+(def- rms-in-ok? ((api Api) (rows i64) (m i64) (m0 i64) (d i64) (w i64) (x i64)) -> bool !ffi
+  (let ((want (buf 64)))
+    (ffi-memcpy m m0 128)
+    (rms-rows-ref want x (ffi-ptr-add m0 (fx* w 4)) 0 rows 8 1.0e-6)
+    (let ((ok (and (fx= (rms-in! api rows m d w x) 0)
+                   (f64< (rel-err (ffi-ptr-add m (fx* d 4)) want 0.0 0 (fx* rows 8) 0.0) 1.0e-6))))
+      (c-free want)
+      ok)))
+
+;; Checks dst against the weights of 2 x 8 and 1 x 8 calls in one buffer. Rejected calls must not write.
+(def- rms-overlap! ((api Api)) -> i64 !ffi
+  (let* ((m (buf 128)) (m0 (buf 128)) (x (buf 64))
+         (bad? (lambda ((rows i64) (w i64)) -> bool (fx= (rms-in! api rows m 8 w x) -1)))
+         (good? (lambda ((rows i64) (w i64)) -> bool (rms-in-ok? api rows m m0 8 w x))))
+    (fill! m0 0 32 31 0.5 1.0)
+    (fill! x 0 16 32 -8.0 8.0)
+    (ffi-memcpy m m0 128)
+    (must! (and (bad? 2 8) (bad? 2 1) (bad? 2 9) (bad? 2 16) (bad? 2 23) (bad? 1 1) (bad? 1 7) (bad? 1 9) (bad? 1 15)
+                (ffi-memeq m 0 m0 0 128))
+           "RMSNorm must reject dst that overlaps the weights before it writes")
+    (must! (and (good? 2 0) (good? 2 24) (good? 1 0) (good? 1 16) (good? 1 8))
+           "RMSNorm must accept adjacent weights, and dst = weights for one row")
+    (free-all! (list m m0 x))))
+
+;; ---- Scalar GEMM baseline ----
+
+;; Packs four lanes of 128 f32 values each, ls elements apart with depth stride ss, into an f64 panel.
+(def- pack4-ref ((d i64) (s i64) (ls i64) (ss i64) (p i64)) -> i64 !ffi
+  (if (fx= p 128) 0
+    (let ((q (fx* p ss)))
+      (f64! d (fx* p 4) (f32@ s q))
+      (f64! d (fx+ (fx* p 4) 1) (f32@ s (fx+ q ls)))
+      (f64! d (fx+ (fx* p 4) 2) (f32@ s (fx+ q (fx* 2 ls))))
+      (f64! d (fx+ (fx* p 4) 3) (f32@ s (fx+ q (fx* 3 ls))))
+      (pack4-ref d s ls ss (fx+ p 1)))))
+
+;; Packs 128 lanes into 32 panels.
+(def- pack-ref ((d i64) (s i64) (ls i64) (ss i64) (j i64)) -> i64 !ffi
+  (if (fx= j 128) 0
+    (progn
+      (pack4-ref (ffi-ptr-add d (fx* j 1024)) (ffi-ptr-add s (fx* (fx* j ls) 4)) ls ss 0)
+      (pack-ref d s ls ss (fx+ j 4)))))
+
+;; Half of the scalar 4 x 4 register tile: eight fused f64 accumulators over 128 depth steps.
+;; @opt-hot
+(def- micro-ref ((a i64) (b i64) (c i64) (o i64) (c00 f64) (c01 f64) (c10 f64) (c11 f64) (c20 f64) (c21 f64) (c30 f64)
+                 (c31 f64)) -> i64 !ffi
+  (if (fx>= o 4096)
+    (progn
+      (f64! c 0 c00) (f64! c 1 c01) (f64! c 4 c10) (f64! c 5 c11)
+      (f64! c 8 c20) (f64! c 9 c21) (f64! c 12 c30) (f64! c 13 c31))
+    (let* ((b0 (ffi-read-f64 b o)) (b1 (ffi-read-f64 b (fx+ o 8)))
+           (a0 (ffi-read-f64 a o)) (a1 (ffi-read-f64 a (fx+ o 8)))
+           (a2 (ffi-read-f64 a (fx+ o 16))) (a3 (ffi-read-f64 a (fx+ o 24))))
+      (micro-ref a b c (fx+ o 32) (f64-fma a0 b0 c00) (f64-fma a0 b1 c01) (f64-fma a1 b0 c10) (f64-fma a1 b1 c11)
+                 (f64-fma a2 b0 c20) (f64-fma a2 b1 c21) (f64-fma a3 b0 c30) (f64-fma a3 b1 c31)))))
+
+;; Starts a half tile from the accumulators at c.
+(def- half-ref ((a i64) (b i64) (c i64)) -> i64 !ffi
+  (micro-ref a b c 0 (f64@ c 0) (f64@ c 1) (f64@ c 4) (f64@ c 5) (f64@ c 8) (f64@ c 9) (f64@ c 12) (f64@ c 13)))
+
+;; Runs tiles [q, 1024) of one packed 128-cube; tile q covers row panel q mod 32 and column panel q / 32.
+(def- tiles-ref ((ap i64) (bp i64) (tp i64) (q i64)) -> i64 !ffi
+  (if (fx= q 1024) 0
+    (let ((a (ffi-ptr-add ap (fx* (fxand q 31) 4096))) (b (ffi-ptr-add bp (fx* (fxshr q 5) 4096)))
+          (c (ffi-ptr-add tp (fx* q 128))))
+      (half-ref a b c)
+      (half-ref a (ffi-ptr-add b 16) (ffi-ptr-add c 16))
+      (tiles-ref ap bp tp (fx+ q 1)))))
+
+;; Rounds the 128 x 128 accumulator block to f32 output elements [ix, 16384).
+(def- store-ref ((c i64) (n i64) (tp i64) (ix i64)) -> i64 !ffi
+  (if (fx= ix 16384) 0
+    (let* ((i (fxshr ix 7)) (j (fxand ix 127)) (q (fx+ (fx* (fxshr j 2) 32) (fxshr i 2))))
+      (f32! c (fx+ (fx* i n) j) (f64@ tp (fx+ (fx* q 16) (fx+ (fx* (fxand i 3) 4) (fxand j 3)))))
+      (store-ref c n tp (fx+ ix 1)))))
+
+;; Accumulates depth blocks [pc, n) for the output block at (ic, jc).
+(def- depth-ref ((a i64) (b i64) (n i64) (ws i64) (ic i64) (jc i64) (pc i64)) -> i64 !ffi
+  (if (fx>= pc n) 0
+    (progn
+      (pack-ref ws (ffi-ptr-add a (fx* (fx+ (fx* ic n) pc) 4)) n 1 0)
+      (pack-ref (ffi-ptr-add ws 131072) (ffi-ptr-add b (fx* (fx+ (fx* pc n) jc) 4)) 1 n 0)
+      (tiles-ref ws (ffi-ptr-add ws 131072) (ffi-ptr-add ws 262144) 0)
+      (depth-ref a b n ws ic jc (fx+ pc 128)))))
+
+;; C = A * B for n x n f32 matrices, n a multiple of 128, in f64 with one rounding per output. ws holds 384 KiB.
+(def- gemm-ref ((a i64) (b i64) (c i64) (n i64) (ws i64) (ic i64) (jc i64)) -> i64 !ffi
+  (cond
+    ((fx>= ic n) 0)
+    ((fx>= jc n) (gemm-ref a b c n ws (fx+ ic 128) 0))
+    (t
+     (ffi-memset (ffi-ptr-add ws 262144) 0 131072)
+     (depth-ref a b n ws ic jc 0)
+     (store-ref (ffi-ptr-add c (fx* (fx+ (fx* ic n) jc) 4)) n (ffi-ptr-add ws 262144) 0)
+     (gemm-ref a b c n ws ic (fx+ jc 128)))))
+
+;; Widens BF16 elements [i, n) of h to f32.
+(def- widen-ref ((d i64) (h i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-u16 d (fx* i 4) 0)
+      (ffi-write-u16 d (fx+ (fx* i 4) 2) (ffi-read-u16 h (fx* i 2)))
+      (widen-ref d h (fx+ i 1) n))))
+
+;; ---- Benchmark ----
+
+;; Times one call in nanoseconds.
+(def- time! ((f (fn () i64 !ffi))) -> i64 (!io !ffi)
+  (let ((t0 (sys-time-ns)))
+    (f)
+    (fx- (sys-time-ns) t0)))
+
+;; Best time of each arm over rounds [i, 10). a goes first in even rounds and b in odd ones.
+(def- best2 ((a (fn () i64 !ffi)) (b (fn () i64 !ffi)) (i i64) (x i64) (y i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx= i 10) (cons x y)
+    (let* ((odd (fx= (fxand i 1) 1)) (early (if odd (time! b) 0)) (p (time! a)) (q (if odd early (time! b))))
+      (best2 a b (fx+ i 1) (if (fx< p x) p x) (if (fx< q y) q y)))))
+
+;; Formats x with two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Prints one row: work is flops or bytes per call, so work per nanosecond is GFLOP/s or GB/s.
+(def- report! ((label str) (unit str) (work i64) (wide (fn () i64 !ffi)) (scalar (fn () i64 !ffi))) -> i64 (!io !ffi)
+  (let* ((huge 1000000000000) (r (best2 wide scalar 0 huge huge)) (w (f64 (car r))) (c (f64 (cdr r))))
+    (print (cat "[BENCH] " label ": " (dec2 (f64/ (f64 work) w)) " " unit " vs scalar " (dec2 (f64/ (f64 work) c)) " "
+                unit ", " (dec2 (f64/ c w)) "x"))
+    0))
+
+;; Times both GEMM input types on 512 x 512 x 512 and compares the last outputs. Operands are positive.
+(def- bench-gemm! ((api Api)) -> i64 (!io !ffi)
+  (let* ((n 512) (sq (fx* n n)) (bytes (fx* sq 4)) (flops (fx* 2 (fx* sq n))) (wl (ws-len api n n n))
+         (a (buf bytes)) (b (buf bytes)) (c (buf bytes)) (r (buf bytes)) (ha (buf (fx* sq 2))) (hb (buf (fx* sq 2)))
+         (fa (buf bytes)) (fb (buf bytes)) (ws (buf (fx* wl 4))) (rs (buf 393216)))
+    (fill! a 0 sq 1 0.0 1.0)
+    (fill! b 0 sq 2 0.0 1.0)
+    (report! "GEMM f32 512x512x512" "GFLOP/s" flops
+             (lambda () (gemm! (api-gemm api) n n n 1.0 a sq n b sq n 0.0 c sq n ws wl))
+             (lambda () (gemm-ref a b r n rs 0 0)))
+    (must! (f64< (rel-err c r 0.0 0 sq 0.0) 1.0e-6) "benchmark GEMM differs from the scalar baseline")
+    (to-bf16! ha a 0 sq)
+    (to-bf16! hb b 0 sq)
+    (report! "GEMM bf16 512x512x512" "GFLOP/s" flops
+             (lambda () (gemm! (api-bf16 api) n n n 1.0 ha (fx* sq 2) n hb (fx* sq 2) n 0.0 c sq n ws wl))
+             (lambda () (widen-ref fa ha 0 sq) (widen-ref fb hb 0 sq) (gemm-ref fa fb r n rs 0 0)))
+    (must! (f64< (rel-err c r 0.0 0 sq 0.0) 1.0e-6) "benchmark BF16 GEMM differs from the scalar baseline")
+    (free-all! (list a b c r ha hb fa fb ws rs))))
+
+;; Times the row kernels on 1024 x 2048. Bytes count every element read or written once.
+(def- bench-rows! ((api Api)) -> i64 (!io !ffi)
+  (let* ((rows 1024) (n 2048) (total (fx* rows n)) (bytes (fx* total 4))
+         (x (buf bytes)) (b (buf bytes)) (y (buf bytes)) (z (buf bytes)) (w0 (buf (fx* n 4)))
+         (arm! (lambda ((label str) (op i64) (w i64) (work i64)) -> i64
+                 (report! label "GB/s" work
+                          (lambda () (run-op! api op rows n y x w))
+                          (lambda () (run-ref! op 0 rows n z x w))))))
+    (fill! x 0 total 3 -8.0 8.0)
+    (fill! y 0 total 3 0.0 1.0)
+    (fill! z 0 total 3 0.0 1.0)
+    (fill! b 0 total 5 -8.0 8.0)
+    (fill! w0 0 n 4 0.5 1.0)
+    (arm! "RMSNorm 1024x2048 weighted" 1 w0 (fx* 2 bytes))
+    (arm! "Softmax 1024x2048" 2 w0 (fx* 2 bytes))
+    (arm! "SiLU 1024x2048" 3 w0 (fx* 2 bytes))
+    (arm! "Add 1024x2048" 4 b (fx* 3 bytes))
+    (free-all! (list x b y z w0))))
+
+;; ---- Suite ----
+
+;; Prints a PASS line with the measured error, or stops if it is above the limit.
+(def- pass! ((label str) (err f64) (limit f64)) -> i64 !io
+  (must! (not (f64> err limit)) (cat label " error " (str err) " is above " (str limit)))
+  (print (cat "[PASS] " label ": worst error " (str err) " (limit " (str limit) ")"))
+  0)
+
+;; Runs every accuracy check.
+(def- check-all! ((api Api)) -> i64 (!io !ffi)
+  (let* ((ms (list 1 3 4 5 9)) (ns (list 1 3 4 5 7 8 9 12 17))
+         (small (gemm-sweep api ms ns ms ns (list 1 2 3 4 5 18) 0 0.0))
+         (large (gemm-shapes api (list (list 97 33 257) (list 193 70 300) (list 128 128 128) (list 5 2049 257)
+                                       (list 100 2057 9) (list 96 64 512) (list 2 9 1025)) 0 0.0))
+         (edge (list 255 1023 1024 1025 2047 2048 2049 4099)))
+    (must! (fx= (car small) 270) "GEMM sweep size")
+    (pass! "GEMM f32 and BF16, 270 small shapes" (cdr small) 2.0e-6)
+    (pass! "GEMM f32 and BF16, 7 block-edge shapes" large 2.0e-6)
+    (gemm-edges! api (api-gemm api) 1)
+    (gemm-edges! api (api-bf16 api) 2)
+    (ws-len-edges! api)
+    (gemm-args! api (api-gemm api) 1)
+    (gemm-args! api (api-bf16 api) 2)
+    (row-edges! api)
+    (silu-zeros! api)
+    (rms-overlap! api)
+    (print "[PASS] empty, special and rejected calls")
+    (rms-exact! api 1.0e17 0.0 1.0e92 1.0e-29)
+    (rms-exact! api 1.0e17 1.0 1.0e92 1.0e-29)
+    (rms-exact! api 1.0 1.0e38 1.0e100 1.0e-12)
+    ;; mean(x^2) + epsilon cancels to 2^66 here, so x * scale is far above sqrt(n).
+    (rms-exact! api 5.764607523034235e+17 1.0e12 -3.323069989462289e+35 6.7108864e+19)
+    (pass! "RMSNorm scales"
+           (let ((ws (list 0.0 1.0e-38 1.0e-20 1.0 1.0e9 1.0e13 1.0e38))
+                 (es (list 0.0 1.0e-6 1.0e10 1.0e40 1.0e58 1.0e76 1.0e92 1.0e100)))
+             (rms-scales api (list 1.0e-10 1.0 1.0e10 1.0e17 1.0e30) ws ws es es 0.0))
+           1.0e-6)
+    (pass! "RMSNorm" (row-sweep api 0 1 edge 0.0) 1.0e-6)
+    (pass! "RMSNorm weighted" (row-sweep api 1 1 edge 0.0) 1.0e-6)
+    (pass! "Softmax" (row-sweep api 2 1 edge 0.0) 2.0e-6)
+    (pass! "SiLU" (row-sweep api 3 1 edge 0.0) 1.0e-6)
+    (pass! "Add" (row-sweep api 4 1 edge 0.0) 0.0)))
+
+;; Builds, loads and checks the kernels in a scratch directory.
+(def- run-suite ((alien str) (cc (list str)) (dir str)) -> i64 (!io !exec !ffi !fs-ro !try)
+  (let* ((obj (cat dir "/swf32.o")) (so (cat dir "/libswf32.so")) (arm (cat dir "/swf32_a64.o")))
+    (compile! alien "aarch64-linux" arm)
+    (must! (fx= (byte (read-file arm) 18) 183) "AArch64 object has the wrong machine type")
+    (print "[PASS] AArch64 cross-compile")
+    (compile! alien (ch/host-target) obj)
+    (step! "link" (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))
+    (let ((lib (c-dlopen so 2)))
+      (must! (not (= lib 0)) (cat "cannot load " so))
+      (let ((api (load-api lib)))
+        (check-all! api)
+        (if (equal (sh/getenv "ALIEN_SWF32_BENCH") "0")
+          (print "benchmark off (ALIEN_SWF32_BENCH=0)")
+          (progn (bench-gemm! api) (bench-rows! api))))
+      (c-dlclose lib)
+      (print "[PASS] simd_wide_f32")
+      0)))
+
+;; Entry point.
+(def main () -> i64 (!io !exec !ffi !fs-ro !try)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (cc (ch/cc-command)))
+    (cond
+      ((not (sh/exec-p alien)) (print (cat "[SKIP-SUITE] simd_wide_f32: " alien " not found")) 0)
+      ((null cc) (print "[SKIP-SUITE] simd_wide_f32: C linker not found") 0)
+      (t (sh/with-temp-dir "swf32" (lambda ((dir str)) -> i64 (run-suite alien cc dir)))))))
