@@ -1,0 +1,276 @@
+;;; tests/db_mobile/native_policy_hosts/vector_host.aln -- Vector metadata, binding and receipt policy of adm_core.c.
+;;;
+;;; The runner compiles the unmodified core at -O0, makes the static functions and the pending binding below
+;;; global with objcopy, and redirects the core's read and ext-bytes calls to the exports here. The mapping, the
+;;; callback lifetime and both backing tables are the real ones, and each check keeps the number the runner pins. 85 to
+;;; 89 are guard bytes that a call has overwritten: behind the metadata of the first checks and of the file checks, the
+;;; receipt words, the rows of a commit and the read buffer.
+;;;
+;;; State (32 bytes): 0 last mapping the core registered, 8 a reply callback saw the wrong binding, 16 the next
+;;; read of the core is interrupted, 24 the 96-byte import name.
+
+(import adm_test_ffi :as tf)
+(import adm_abi :only (abi-callback abi-const abi-export abi-extern abi-off abi-size))
+(import policy_common :as pc)
+
+(abi-extern c-encode "adm_hc_encode_vec_meta")
+(abi-extern c-consume "adm_host_vec_consume_pending_bind")
+(abi-extern c-vec-mmap "ext_cb_vec_mmap")
+(abi-extern c-vec-commit "vec_commit_locked")
+(abi-extern c-cstr-len "adm_s_vec_cstr_len")
+(abi-extern c-bind-check "adm_s_vec_bind_check")
+(abi-extern c-parse-commit "adm_s_vec_parse_commit")
+(abi-extern c-export-cap "adm_s_vec_export_cap")
+
+;; No ABI row for these, whose plain int and off_t the table check cannot change into another type of the same size.
+(extern-c c-read-retry "read_retry" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-read-exact "read_exact_fd" ((fd i32) (p c-ptr) (n u64) (off i64)) -> bool)
+(extern-c c-read "read" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-tmpfile "tmpfile" () -> c-ptr)
+(extern-c c-fileno "fileno" ((f c-ptr)) -> i32)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+
+;; The 96-byte import name every binding check borrows.
+(def- nm () -> int !ffi (pc/st-ptr 24))
+
+;; The ext-bytes reservation as the core sees it: the reservation id is the length.
+(def- on-reserve ((n int) (oid int)) -> i64 (!ffi !try)
+  (pc/guard-hook "on-reserve" (tf/will-write oid 8 8) (ffi-write-u64 oid 0 n) 0))
+
+;; Registration keeps the mapping for the caller to unmap, and gives a token only for this database and mode.
+(def- on-register ((p int) (n int) (tag int) (mode int) (oid int)) -> i64 (!ffi !try)
+  (pc/guard-hook "on-register" (pc/st-ptr! 0 p) (if (and (= n 8) (= tag 7) (= mode 1) (= oid n)) 17 -1)))
+
+;; read of the core, which a check can interrupt once like a signal would.
+(def- on-read ((fd i64) (p int) (n int)) -> i64 (!ffi !try)
+  (pc/guard-hook "on-read"
+    (if (and (not (= (pc/st) 0)) (not (fx= (pc/st-get 16) 0)))
+      (progn (pc/st-put 16 0) (tf/set-errno! (abi-const "EINTR")) -1)
+      (c-read fd p n))))
+
+(abi-export "adm_np_va_reserve" on-reserve "alien_ext_bytes_va_reserve")
+(abi-export "adm_np_register" on-register "alien_ext_bytes_register")
+(export-c "adm_np_read" on-read ((fd i32) (p c-ptr) (n u64)) -> i64 :on-error -1)
+
+;; A committed 21-byte engine reply at p.
+(def- committed ((p int)) -> int !ffi
+  (tf/will-write p 21 1)
+  (pc/write-bytes p 0 (tf/bytes-of (list 65 68 77 82 1 0 0 0 21 0 0 0 0 0 0 0 0)))
+  (pc/put-le32 p 17 (tf/adm-crc32c p 17))
+  21)
+
+;; The engine's reopen: the pending binding is there once, for this token and metadata, and never again.
+(def- on-reply ((eh int) (meta int) (ml int) (tok int) (dst int) (cap int)) -> int (!ffi !try)
+  (pc/guard-hook "on-reply"
+    (if (or (not (= eh 1)) (not (= tok 17)) (< cap 21) (fx= (c-consume tok 7 meta ml) 0)
+            (not (fx= (c-consume tok 7 meta ml) 0)))
+      (pc/st-put 8 1)
+      0)
+    (committed dst)))
+
+;; A reopen that never consumes the binding, which the core must still clear.
+(def- on-no-consume ((_eh int) (_meta int) (_ml int) (_tok int) (dst int) (_cap int)) -> int (!ffi !try)
+  (pc/guard-hook "on-no-consume" (committed dst)))
+
+;; Metadata encoding at each capacity edge, as checks 24 to 29. The output starts dirty, as a stack buffer would.
+(def- check-metadata () -> i64 !ffi
+  (let* ((b (pc/out-new 39)) (saved (tf/xalloc-dirty 39)) (empty (tf/xalloc-cstr ""))
+         (rc (cond
+               ((not (and (= (c-encode b 39 7 42 9 400 3 (nm)) 39)
+                          (equal (ffi-read-str (ffi-ptr-add b 36) 3) "old")
+                          (= (pc/get-le64 b 0) 7) (fx= (pc/get-le32 b 32) 3))) 24)
+               ((progn (tf/mem-copy saved b 39)
+                       (or (not (fx= (c-cstr-len b 38 (nm)) -1)) (not (= (c-encode b 38 7 1 2 3 0 (nm)) 0))
+                           (not (tf/mem-eq saved b 39)))) 25)
+               ((not (= (c-encode b 36 7 1 2 3 0 empty) 36)) 26)
+               ((not (fx= (c-cstr-len b 35 empty) -1)) 27)
+               ((or (not (fx= (c-cstr-len b 65536 empty) 0)) (not (fx= (c-cstr-len b 65537 empty) -1))
+                    (not (= (c-encode b 18446744073709551615 7 1 2 3 0 empty) 0))) 28)
+               ((or (not (fx= (c-cstr-len 0 39 (nm)) -1)) (not (fx= (c-cstr-len b 39 0) -1))) 29)
+               (t (pc/guarded b 39 85)))))
+    (tf/xfree b) (tf/xfree saved) (tf/xfree empty)
+    rc))
+
+;; A database and an argument for one mmap import of the eight bytes of fd, under shell sh.
+(def- vec-arg ((sh int) (b int) (fd i64)) -> int !ffi
+  (let ((db (pc/db-new sh)) (a (tf/xalloc (abi-size "ExtVecArg"))))
+    (ffi-write-i64 db (tf/host-pick (abi-off "AdmDbHandle" "engine_handle")) 1)
+    (ffi-write-u64 db (tf/host-pick (abi-off "AdmDbHandle" "db_incarnation_tag")) 7)
+    (ffi-write-ptr a (abi-off "ExtVecArg" "db") db)
+    (ffi-write-i32 a (abi-off "ExtVecArg" "fd") fd)
+    (ffi-write-u64 a (abi-off "ExtVecArg" "file_size") 8)
+    (ffi-write-ptr a (abi-off "ExtVecArg" "meta") b)
+    (ffi-write-u64 a (abi-off "ExtVecArg" "meta_len") 39)
+    (ffi-write-ptr a (abi-off "ExtVecArg" "imp_id") (nm))
+    a))
+
+;; Plants the binding the core would plant before its callback. It is this thread's copy, which is why the
+;; runner keeps the globalized symbol dynamic instead of the host guessing at a thread-local address.
+(def- plant-bind! () -> i64 !ffi
+  (let ((g (tf/c-symbol "g_vec_pending_bind")))
+    (if (= g 0)
+      (error "vector host: g_vec_pending_bind is not a dynamic symbol")
+      (progn (tf/will-write g (abi-size "AdmVecPendingBind") 8)
+             (ffi-write-i64 g (abi-off "AdmVecPendingBind" "ids") 17)
+             (ffi-write-i64 g (fx+ (abi-off "AdmVecPendingBind" "ids") 8) 7)
+             (ffi-write-ptr g (abi-off "AdmVecPendingBind" "name") (nm))
+             0))))
+
+;; The binding checks on the metadata at b, then the real mmap callback twice, as checks 30 to 38.
+(def- check-binding ((b int) (fd i64)) -> i64 !ffi
+  (let* ((ids (tf/xalloc 16)) (sh (pc/shell-new)) (a (vec-arg sh b fd)))
+    (ffi-write-i64 ids 0 17) (ffi-write-i64 ids 8 7)
+    (ffi-write-ptr sh (tf/host-pick (abi-off "AdmShell" "r1_vec_reopen_ext"))
+                   (abi-callback "AdmShell.r1_vec_reopen_ext" on-reply))
+    (let ((rc (cond
+                ((not (fx= (c-bind-check ids (nm) 96 16 7 b 39) 0)) 30)
+                ((not (fx= (c-bind-check ids (nm) 96 17 8 b 39) 0)) 31)
+                ((or (not (fx= (c-bind-check ids (nm) 96 17 7 b 36) 0))
+                     (not (fx= (c-bind-check ids (nm) 3 17 7 b 39) 0))) 32)
+                ((or (not (fx= (c-bind-check ids (nm) 96 17 7 0 39) 0))
+                     (not (fx= (c-bind-check 0 (nm) 96 17 7 b 39) 0))
+                     (not (fx= (c-bind-check ids 0 96 17 7 b 39) 0))) 33)
+                ((not (fx= (c-bind-check ids (nm) 96 17 7 b 38) 0)) 34)
+                ((progn (ffi-write-u8 b 37 88) (not (fx= (c-bind-check ids (nm) 96 17 7 b 39) 0))) 35)
+                ((progn (ffi-write-u8 b 37 108) (plant-bind!)
+                        (or (not (fx= (c-consume 16 7 b 39) 0)) (not (fx= (c-consume 17 7 b 39) 0)))) 36)
+                ((not (and (fx= (c-vec-mmap sh a) 0) (fx= (pc/st-get 8) 0) (fx= (c-munmap (pc/st-ptr 0) 8) 0))) 37)
+                ((progn (ffi-write-ptr sh (tf/host-pick (abi-off "AdmShell" "r1_vec_reopen_ext"))
+                                       (abi-callback "AdmShell.r1_vec_reopen_ext" on-no-consume))
+                        (ffi-write-ptr sh (tf/host-pick (abi-off "AdmShell" "ops.last_error")) 0)
+                        (c-vec-mmap sh a)
+                        (or (not (fx= (c-munmap (pc/st-ptr 0) 8) 0)) (not (fx= (c-consume 17 7 b 39) 0)))) 38)
+                (t 0))))
+      (tf/xfree (ffi-read-ptr a (abi-off "ExtVecArg" "db")))
+      (tf/xfree ids) (tf/xfree sh) (tf/xfree a)
+      rc)))
+
+;; A receipt body of 31 bytes naming old or oth, in its own allocation.
+(def- receipt ((s str)) -> int !ffi
+  (let ((b (tf/xalloc 31)))
+    (pc/write-bytes b 0 (tf/bytes-of (list 7 3 0 0 0 3 4 0 0 0 0 0 0 0 3 1 0 0 0 0 0 0 0 5 3 0 0 0)))
+    (pc/write-bytes b 28 s)
+    b))
+
+;; Word i of an output block, with all its 64 bits. Compare it with =, not with fx=.
+(def- word-at ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (fx* i 8)))
+
+;; Retirement and export against the same two backing tables, as checks 39 to 48.
+(def- check-tables () -> i64 !ffi
+  (let* ((rows (tf/xalloc (fx* 2 (abi-size "AdmMappedSegEntry")))) (body (receipt "old"))
+         (rv (pc/out-new 32)) (heap (tf/xalloc (abi-size "AdmVecHeapEntry"))))
+    (pc/mapped-entry rows 0 2 "old" 42 4096)
+    (pc/mapped-entry rows 1 2 "wrong" 42 8192)
+    (ffi-write-i64 heap (abi-off "AdmVecHeapEntry" "sid") 42)
+    (ffi-write-u64 heap (abi-off "AdmVecHeapEntry" "retained_bytes") 1234)
+    (let ((rc (cond
+                ((not (and (not (fx= (c-parse-commit rows 448 42 body 31 0 rv) 0))
+                           (= (word-at rv 0) 4) (= (word-at rv 1) 1) (= (word-at rv 2) 28)
+                           (= (word-at rv 3) 3))) 39)
+                ((or (not (fx= (c-parse-commit 0 224 42 body 31 0 rv) 0))
+                     (not (fx= (c-parse-commit rows 100576 42 body 31 0 rv) 0))) 40)
+                ((not (fx= (c-parse-commit rows 448 42 body 30 0 rv) 0)) 41)
+                ((not (fx= (c-parse-commit rows 448 13 body 31 0 rv) 0)) 42)
+                ((progn (ffi-write-u8 body 24 0)
+                        (or (fx= (c-parse-commit 0 0 42 body 28 0 rv) 0)
+                            (not (fx= (c-parse-commit rows 448 42 body 28 0 rv) 0)))) 43)
+                ((progn (tf/write-cstr-at rows (abi-off "AdmMappedSegEntry" "name") "old-longer")
+                        (ffi-write-u8 body 24 3)
+                        (not (fx= (c-parse-commit rows 448 42 body 31 0 rv) 0))) 44)
+                ((not (fx= (c-export-cap rows 448 heap 16 42) 4096)) 45)
+                ((progn (ffi-write-u64 rows (abi-off "AdmMappedSegEntry" "byte_len") 0)
+                        (or (not (fx= (c-export-cap rows 448 heap 16 42) 8192))
+                            (not (fx= (c-export-cap rows 224 heap 16 42) 1234)))) 46)
+                ((or (not (fx= (c-export-cap 0 224 heap 16 42) 1234))
+                     (not (fx= (c-export-cap rows 224 0 16 42) 4194304))
+                     (not (fx= (c-export-cap rows 448 heap 16 13) 4194304))) 47)
+                ((progn (ffi-write-u64 rows (abi-off "AdmMappedSegEntry" "byte_len") 18446744073709551615)
+                        (not (fx= (c-export-cap rows 448 heap 16 42) 67108864))) 48)
+                (t (pc/guarded rv 32 87)))))
+      (tf/xfree rows) (tf/xfree body) (tf/xfree rv) (tf/xfree heap)
+      rc)))
+
+;; A database whose table is rows, at its capacity and its count.
+(def- db-with-rows ((rows int) (n i64)) -> int !ffi
+  (let ((db (pc/db-new 0)))
+    (ffi-write-ptr db (tf/host-pick (abi-off "AdmDbHandle" "mapped_segs")) rows)
+    (ffi-write-i32 db (tf/host-pick (abi-off "AdmDbHandle" "mapped_seg_cap")) n)
+    (pc/seg-count! db n)
+    db))
+
+;; An argument for committing body as a rebuild of sid.
+(def- commit-arg ((db int) (sid i64) (body int)) -> int !ffi
+  (let ((a (tf/xalloc (abi-size "ExtVecArg"))))
+    (ffi-write-ptr a (abi-off "ExtVecArg" "db") db)
+    (ffi-write-i64 a (abi-off "ExtVecArg" "sid") sid)
+    (ffi-write-i64 a (abi-off "ExtVecArg" "mode") 1)
+    (ffi-write-ptr a (abi-off "ExtVecArg" "body.p") body)
+    (ffi-write-u64 a (abi-off "ExtVecArg" "body.len") 31)
+    a))
+
+;; A zeroed table of n rows, which the core may rewrite, with guard bytes behind it.
+(def- rows-new ((n i64)) -> int !ffi
+  (let* ((size (fx* n (abi-size "AdmMappedSegEntry"))) (p (pc/out-new size))) (tf/mem-set p 0 size) p))
+
+;; A receipt for the wrong database and one for the other row, as checks 52 and 53.
+(def- check-commit () -> i64 !ffi
+  (let* ((row (rows-new 1)) (pair (rows-new 2))
+         (body (receipt "old")) (other (receipt "oth")))
+    (pc/mapped-entry row 0 2 "old" 42 0)
+    (pc/mapped-entry pair 0 2 "old" 42 0)
+    (pc/mapped-entry pair 1 2 "oth" 43 0)
+    (let* ((db (db-with-rows row 1)) (two (db-with-rows pair 2))
+           (a (commit-arg db 41 body)) (w (commit-arg two 42 other))
+           (rc (cond
+                 ((not (and (fx= (c-vec-commit a 0 0) (abi-const "ADM_ERR_UNKNOWN_OUTCOME"))
+                            (fx= (pc/seg-count db) 1))) 52)
+                 ((not (and (fx= (c-vec-commit w 0 0) (abi-const "ADM_ERR_UNKNOWN_OUTCOME"))
+                            (fx= (pc/seg-count two) 2)
+                            (equal (tf/read-cstr (ffi-ptr-add pair (abi-off "AdmMappedSegEntry" "name")) 96) "old")
+                            (equal (tf/read-cstr (ffi-ptr-add (pc/seg-row pair 1) (abi-off "AdmMappedSegEntry" "name")) 96)
+                                   "oth"))) 53)
+                 (t (pc/first-failure (pc/guarded row (abi-size "AdmMappedSegEntry") 88)
+                                      (pc/guarded pair (fx* 2 (abi-size "AdmMappedSegEntry")) 88))))))
+      (tf/xfree row) (tf/xfree pair) (tf/xfree body) (tf/xfree other)
+      (tf/xfree db) (tf/xfree two) (tf/xfree a) (tf/xfree w)
+      rc)))
+
+;; Reads by explicit offset, an interrupted sequential read and a short one, as checks 49 to 51.
+(def- check-reads ((fd i64)) -> i64 !ffi
+  (let* ((b (pc/out-new 8))
+         (rc (cond
+               ((not (and (c-read-exact fd b 4 4) (equal (ffi-read-str b 4) "efgh"))) 49)
+               ((progn (pc/st-put 16 1)
+                       (not (and (c-read-exact fd b 8 -1) (equal (ffi-read-str b 8) "abcdefgh")
+                                 (fx= (c-read-retry fd b 1 -1) 0)))) 50)
+               ((c-read-exact fd b 2 7) 51)
+               (t (pc/guarded b 8 89)))))
+    (tf/xfree b)
+    rc))
+
+;; The file the binding and read checks share, with eight bytes and its position back at the start.
+(def- check-file () -> i64 !ffi
+  (let ((f (c-tmpfile)))
+    (if (= f 0)
+      2
+      (let* ((fd (c-fileno f)) (data (tf/xalloc-bytes "abcdefgh")) (b (pc/out-new 39))
+             (rc (cond
+                   ((or (not (fx= (c-write fd data 8) 8)) (not (fx= (c-lseek fd 0 0) 0))) 3)
+                   ((not (= (c-encode b 39 7 42 9 400 3 (nm)) 39)) 4)
+                   (t (pc/first-failure (check-binding b fd) (check-reads fd) (pc/guarded b 39 86))))))
+        (c-fclose f)
+        (tf/xfree data) (tf/xfree b)
+        rc))))
+
+;; Every check in order, over an import name of its full 96 bytes.
+(def- check () -> i64 !ffi
+  (pc/st-new 32)
+  (pc/st-ptr! 24 (tf/xalloc 96))
+  (tf/write-cstr-at (nm) 0 "old")
+  (pc/first-failure (check-metadata) (check-file) (check-tables) (check-commit)))
+
+;; Runs the checks and prints the line the runner pins.
+(def main () -> i64 (!io !ffi) (pc/verdict "vector" (check)))

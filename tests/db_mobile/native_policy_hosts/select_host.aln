@@ -1,0 +1,280 @@
+;;; tests/db_mobile/native_policy_hosts/select_host.aln -- Open-select plan, index and reply policy of adm_core.c.
+;;;
+;;; The runner compiles the unmodified core at -O0, makes the static functions below global with objcopy, and
+;;; redirects the core's malloc to the export here. The RPC, the allocation, the parser and admission are the real
+;;; ones, and each check keeps the number the runner pins. 85 to 91 are guard bytes that a call has overwritten: behind
+;;; the plan, the index result, the lookup words, the rows, the hash table, the core's own index and its select words.
+;;;
+;;; State (56 bytes): 0 allocation size to fail, 8 segments in the next reply, 16 and 24 a bad header or segment in
+;;; it, 32 and 40 the tail and last segment of the last fixture, 48 its length.
+
+(import adm_test_ffi :as tf)
+(import adm_abi :only (abi-callback abi-const abi-export abi-extern abi-off abi-size abi-width))
+(import policy_common :as pc)
+
+(abi-extern c-malloc "malloc")
+(abi-extern c-open-select "open_phase_select")
+(abi-extern c-drop-reply "open_drop_reply")
+(abi-extern c-plan "adm_s_open_select_plan")
+(abi-extern c-index "adm_s_open_select_index")
+(abi-extern c-lookup "adm_s_seal_lookup_seg_meta")
+(abi-extern c-skip "adm_s_mv_skip_one")
+(abi-extern c-bind-reply "adm_s_open_bind_reply")
+
+;; malloc of the core: fail the configured size and guard only the fixture's 144-byte segment index.
+(def- on-malloc ((n int)) -> int (!ffi !try)
+  (pc/guard-hook "on-malloc"
+    (cond ((and (not (= (pc/st) 0)) (= n (pc/st-get 0))) 0)
+          ((= n 144) (let ((p (c-malloc (+ n (pc/guard-size))))) (if (= p 0) 0 (pc/guard! p (tf/i64-of n)))))
+          (t (c-malloc n)))))
+
+(abi-export "adm_np_malloc" on-malloc "malloc")
+
+;; One tagged 32-bit value at p; the address after it.
+(def- tag32 ((p int) (tag i64) (v int)) -> int !ffi
+  (ffi-write-u8 p 0 tag) (pc/put-le32 p 1 v) (ffi-ptr-add p 5))
+
+;; One tagged 64-bit integer at p; the address after it.
+(def- tag64 ((p int) (v int)) -> int !ffi
+  (ffi-write-u8 p 0 3) (pc/put-le64 p 1 v) (ffi-ptr-add p 9))
+
+;; One byte at p; the address after it.
+(def- byte-at ((p int) (v i64)) -> int !ffi (ffi-write-u8 p 0 v) (ffi-ptr-add p 1))
+
+;; The tagged integers xs at p, in order.
+(def- tag64s ((p int) (xs (list i64))) -> int !ffi
+  (if (null xs) p (tag64s (tag64 p (car xs)) (cdr xs))))
+
+;; Segment name seg-000 and on, as the engine spells it.
+(def- seg-name ((k i64)) -> str
+  (let ((n (mod k 1000)))
+    (cat "seg-" (cond ((fx< n 10) "00") ((fx< n 100) "0") (t "")) (str n))))
+
+;; Segments k to n - 1 of a fixture at p.
+(def- fixture-segments ((p int) (k i64) (n i64)) -> int !ffi
+  (if (fx>= k n)
+    p
+    (progn
+      (pc/st-ptr! 40 p)
+      (let ((q (tag32 (tag64 (tag32 p 7 7) 2) 5 7)))
+        (pc/write-bytes q 0 (seg-name k))
+        (let ((r (tag64 (ffi-ptr-add q 7) (fx+ 4096 k))))
+          (tf/mem-set r 0 4)
+          (fixture-segments (ffi-ptr-add r 4) (fx+ k 1) n))))))
+
+;; The engine reply body a select check parses: n segments at a generation, a schema and a first log sequence.
+(def- fixture ((b int) (n i64) (gen i64) (schema i64) (first i64)) -> i64 !ffi
+  (let* ((p (tag32 (byte-at (tag64 (byte-at (tag64s (tag32 (tag32 b 7 6) 7 8)
+                                                     (list 1 gen 0 0 256 schema 7 6)) 0) 3) 0) 7 n))
+         (q (fixture-segments p 0 n)))
+    (pc/st-ptr! 32 q)
+    (tf/i64-of (- (byte-at (tag64 (byte-at (byte-at (tag64 (tag32 (tag32 q 7 1) 7 5) 3) 0) 0) first) 0) b))))
+
+;; Word i of an output block, with all its 64 bits. Compare it with =, not with fx=.
+(def- word-at ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (fx* i 8)))
+
+;; Stores v in word i of an output block.
+(def- word! ((p int) (i i64) (v i64)) -> i64 !ffi (ffi-write-i64 p (fx* i 8) v) 0)
+
+;; Every one of the 448 indexed segments, found by its name at its own length.
+(def- lookups-p ((rows int) (ht int) (io int) (k i64)) -> bool !ffi
+  (if (fx>= k 448)
+    t
+    (let ((key (tf/xalloc-dirty 8)))
+      (pc/write-bytes key 0 (seg-name k)) (ffi-write-u8 key 7 0)
+      (word! io 0 448) (word! io 1 1024)
+      (let ((ok (and (not (fx= (c-lookup rows 35840 ht key 7 io) 0)) (= (word-at io 0) 2)
+                     (= (word-at io 1) (fx+ 4096 k)))))
+        (tf/xfree key)
+        (and ok (lookups-p rows ht io (fx+ k 1)))))))
+
+;; The byte count, the power-of-two transition, the capped write span and validation after the cap, as 55 to 67.
+;; Each block a leaf writes is as long as the leaf may use, with guard bytes behind it: 448 rows, then the hash table,
+;; the plan and both word blocks, dirty where a stack buffer would have been.
+(def- check-index () -> i64 !ffi
+  (let* ((b (tf/xalloc-dirty 20000)) (rows (pc/out-new 35840)) (ht (pc/out-new 4096)) (p (pc/out-new 112))
+         (m (pc/out-new 48)) (io (pc/out-new 16)))
+    (tf/mem-set m 0 48) (word! m 5 71)
+    (let ((rc (cond
+                ((progn (pc/st-put 48 (fixture b 0 0 0 -2))
+                        (or (not (fx= (c-plan b (pc/st-get 48) 99 p) 0))
+                            (not (= (word-at p 11) 0)) (not (= (word-at p 12) 0)))) 55)
+                ((or (not (= (word-at p 1) 99)) (not (= (word-at p 5) 1))) 56)
+                ((not (and (not (fx= (c-index b (pc/st-get 48) 0 0 0 (ffi-ptr-add p 72) m) 0))
+                           (= (word-at m 0) 0) (= (word-at m 1) 1) (= (word-at m 2) -1))) 57)
+                ((not (fx= (c-plan b 97 99 p) -1)) 58)
+                ((progn (pc/st-put 48 (fixture b 9 4 2 77)) (word! p 13 81)
+                        (not (and (fx= (c-plan b (pc/st-get 48) 99 p) 848) (= (word-at p 0) 1)
+                                  (= (word-at p 1) 4) (= (word-at p 4) 256) (= (word-at p 5) 2)
+                                  (= (word-at p 6) 7) (= (word-at p 7) 6) (= (word-at p 8) 3)
+                                  (= (word-at p 9) 98) (= (word-at p 10) 9) (= (word-at p 11) 720)
+                                  (= (word-at p 12) 32) (= (word-at p 13) 81)))) 59)
+                ((progn (pc/st-put 48 (fixture b 449 4 2 77))
+                        (or (not (fx= (c-plan b (pc/st-get 48) 99 p) 39936)) (not (= (word-at p 10) 449))
+                            (not (= (word-at p 11) 35840)) (not (= (word-at p 12) 1024)))) 60)
+                ((progn (tf/mem-set rows 204 35840) (tf/mem-set ht 170 4096)
+                        (not (and (not (fx= (c-index b (pc/st-get 48) rows 35840 ht (ffi-ptr-add p 72) m) 0))
+                                  (= (word-at m 0) 448) (= (word-at m 1) 1) (= (word-at m 2) 77)
+                                  (= (word-at m 3) 35840) (= (word-at m 4) 1024) (= (word-at m 5) 71)
+                                  (fx= (ffi-read-u8 rows 35840) 204)))) 61)
+                ((not (lookups-p rows ht io 0)) 62)
+                ((not (fx= (c-index b (pc/st-get 48) rows 35839 ht (ffi-ptr-add p 72) m) 0)) 63)
+                ((progn (word! m 0 71)
+                        (or (not (fx= (c-index b (pc/st-get 48) rows 35840 0 (ffi-ptr-add p 72) m) 0))
+                            (not (= (word-at m 0) 71)))) 64)
+                ((progn (word! p 12 1023)
+                        (not (fx= (c-index b (pc/st-get 48) rows 35840 ht (ffi-ptr-add p 72) m) 0))) 65)
+                ((progn (word! p 12 1024) (ffi-write-u8 (pc/st-ptr 40) 0 0)
+                        (not (fx= (c-index b (pc/st-get 48) rows 35840 ht (ffi-ptr-add p 72) m) 0))) 66)
+                ((progn (ffi-write-u8 (pc/st-ptr 40) 0 7) (ffi-write-u8 (pc/st-ptr 32) 0 0)
+                        (not (and (not (fx= (c-index b (pc/st-get 48) rows 35840 ht (ffi-ptr-add p 72) m) 0))
+                                  (= (word-at m 1) 0) (= (word-at m 2) -1)))) 67)
+                (t (pc/first-failure (pc/guarded p 112 85) (pc/guarded m 48 86) (pc/guarded io 16 87)
+                                     (pc/guarded rows 35840 88) (pc/guarded ht 4096 89))))))
+      (tf/xfree b) (tf/xfree rows) (tf/xfree ht) (tf/xfree p) (tf/xfree m) (tf/xfree io)
+      rc)))
+
+;; Lists k to depth - 1 of a nested value, each with its own sibling count.
+(def- nested-open ((p int) (k i64) (depth i64)) -> int !ffi
+  (if (fx>= k depth) p (nested-open (tag32 p 7 (fx+ (mod k 2) 2)) (fx+ k 1) depth)))
+
+;; The siblings that close lists depth down to the first, so both packed lanes and every shifted word matter.
+(def- nested-close ((p int) (k i64)) -> int !ffi
+  (if (fx<= k 0)
+    p
+    (let ((q (tag64 p 42)))
+      (nested-close (if (fx= (mod (fx- k 1) 2) 0) q (byte-at (tag32 q 6 1) 0)) (fx- k 1)))))
+
+;; A value nested depth lists deep, around an empty list or a null.
+(def- nested ((b int) (depth i64) (empty bool)) -> i64 !ffi
+  (let ((p (nested-open b 0 depth)))
+    (tf/i64-of (- (nested-close (if empty (tag32 p 7 0) (byte-at p 0)) depth) b))))
+
+;; One-character and empty lists at each depth edge, as checks 68 to 73 and 84.
+(def- check-skip () -> i64 !ffi
+  (let ((b (tf/xalloc 384)))
+    (ffi-write-u8 b 0 4)
+    (let ((rc (cond
+                ((or (not (fx= (c-skip b 9 0) 9)) (not (fx= (c-skip b 8 0) -1))) 72)
+                ((progn (pc/st-put 48 (nested b 16 t))
+                        (not (fx= (c-skip b (pc/st-get 48) 0) (pc/st-get 48)))) 68)
+                ((not (fx= (c-skip b (fx- (pc/st-get 48) 1) 0) -1)) 69)
+                ((progn (skip-lists b 0) (ffi-write-u8 b 85 0) (pc/st-put 48 86)
+                        (not (fx= (c-skip b (pc/st-get 48) 0) -1))) 70)
+                ((progn (ffi-write-u8 b 0 8) (not (fx= (c-skip b (pc/st-get 48) 0) -1))) 71)
+                ((progn (ffi-write-u8 b 0 4)
+                        (or (not (fx= (c-skip b 16777217 0) -1))
+                            (not (fx= (c-skip b (pc/st-get 48) -1) -1)))) 73)
+                ((progn (ffi-write-u8 (tag32 b 5 1) 0 120)
+                        (or (not (fx= (c-skip b 6 0) 6)) (not (fx= (c-skip b 5 0) -1)))) 84)
+                (t 0))))
+      (tf/xfree b)
+      rc)))
+
+;; Seventeen one-element lists at five bytes each.
+(def- skip-lists ((b int) (k i64)) -> i64 !ffi
+  (if (fx>= k 17) 0 (progn (tag32 (ffi-ptr-add b (fx* 5 k)) 7 1) (skip-lists b (fx+ k 1)))))
+
+;; The engine's select reply, with the segment count and the planted damage the check asked for.
+(def- on-reply ((h int) (req int) (nr int) (dst int) (cap int)) -> int (!ffi !try)
+  (pc/guard-hook "on-reply"
+    (if (or (not (= h 1)) (= req 0) (< nr 21) (< cap 128))
+      -4
+      (progn
+        (tf/will-write dst (tf/i64-of cap) 1)
+        (let ((n (fixture (ffi-ptr-add dst 16) (pc/st-get 8) 0 0 77)))
+          (if (fx= (pc/st-get 16) 0) 0 (ffi-write-u8 dst 16 0))
+          (if (fx= (pc/st-get 24) 0) 0 (ffi-write-u8 (pc/st-ptr 40) 0 0))
+          (pc/write-bytes dst 0 (tf/bytes-of (list 65 68 77 82 1 0 0 0)))
+          (pc/put-le32 dst 8 (fx+ n 20))
+          (tf/mem-set (ffi-ptr-add dst 12) 0 4)
+          (pc/put-le32 dst (fx+ 16 n) (tf/adm-crc32c dst (fx+ n 16)))
+          (fx+ n 20))))))
+
+;; Status the open must give for case k: no segments, one, no room for its index, a bad header, a bad segment.
+(def- expected ((k i64)) -> i64
+  (cond ((fx< k 2) (abi-const "ADM_OK"))
+        ((fx= k 2) (abi-const "ADM_ERR_CAPACITY_EXCEEDED"))
+        (t (abi-const "ADM_ERR_BAD_RECORD"))))
+
+;; Whether a successful open published exactly the index of case k.
+(def- published-p ((db int) (oc int) (k i64)) -> bool !ffi
+  (let ((sel (ffi-ptr-add oc (abi-off "AdmOpenCtx" "selected")))
+        (segs (ffi-read-ptr oc (abi-off "AdmOpenCtx" "segments")))
+        (ht (ffi-read-ptr oc (abi-off "AdmOpenCtx" "seal_ht"))))
+    (and (= (ffi-read-u64 db (tf/host-pick (abi-off "AdmDbHandle" "manifest_gen"))) 99)
+         (= (ffi-read-i64 oc (abi-off "AdmOpenCtx" "sel_sv")) 1)
+         (= (word-at sel 0) k) (= (word-at sel 1) 1) (= (word-at sel 2) 77)
+         (if (fx= k 0) (and (= ht 0) (= segs 0)) (= ht (ffi-ptr-add segs 80))))))
+
+;; Offset of what follows the select words of an open context, and its size. An open that stops after the select phase
+;; never uses it, so check-open-case fills it like a guard.
+(def- after-selected () -> i64 (fx+ (abi-off "AdmOpenCtx" "selected") (abi-width "AdmOpenCtx" "selected")))
+(def- after-size () -> i64 (fx- (abi-size "AdmOpenCtx") (after-selected)))
+
+;; The guards of one open: behind the index that the core allocated for its one segment, 80 bytes of row and 64 of hash
+;; table, and behind the select words.
+(def- open-guards ((oc int)) -> i64 !ffi
+  (let ((segs (ffi-read-ptr oc (abi-off "AdmOpenCtx" "segments"))))
+    (pc/first-failure (if (= segs 0) 0 (pc/guarded segs 144 90))
+                      (if (pc/filled-p (ffi-ptr-add oc (after-selected)) (after-size)) 0 91))))
+
+;; One open of db under shell sh, as check 74 + k.
+(def- check-open-case ((sh int) (db int) (k i64)) -> i64 !ffi
+  (let ((oc (tf/xalloc (abi-size "AdmOpenCtx"))))
+    (tf/mem-set (ffi-ptr-add oc (after-selected)) 204 (after-size))
+    (ffi-write-ptr oc (abi-off "AdmOpenCtx" "shell") sh)
+    (ffi-write-ptr oc (abi-off "AdmOpenCtx" "db") db)
+    (ffi-write-ptr oc (abi-off "AdmOpenCtx" "h") (pc/store-handle db))
+    (ffi-write-i64 oc (abi-off "AdmOpenCtx" "eh") 1)
+    (pc/st-put 8 (if (fx= k 0) 0 1))
+    (pc/st-put 0 (if (fx= k 2) 144 0))
+    (pc/st-put 16 (if (fx= k 3) 1 0))
+    (pc/st-put 24 (if (fx= k 4) 1 0))
+    (let* ((st (c-open-select oc 0)) (_d (c-drop-reply oc))
+           (ok (and (fx= st (expected k)) (or (fx>= k 2) (published-p db oc k))))
+           (rc (if ok (open-guards oc) (fx+ 74 k))))
+      (tf/xfree (ffi-read-ptr oc (abi-off "AdmOpenCtx" "segments")))
+      (tf/xfree oc)
+      rc)))
+
+;; The cases k and on, in order.
+(def- check-open-cases ((sh int) (db int) (k i64)) -> i64 !ffi
+  (if (fx>= k 5)
+    0
+    (let ((rc (check-open-case sh db k))) (if (fx= rc 0) (check-open-cases sh db (fx+ k 1)) rc))))
+
+;; OP-OPEN-SELECT with the actual RPC, allocation, parser and admission code, as checks 74 to 78.
+(def- check-open () -> i64 !ffi
+  (let* ((sh (pc/shell-new)) (db (pc/db-new 0)) (h (pc/store-handle db)))
+    (ffi-write-u64 sh (tf/host-pick (abi-off "AdmShell" "process_mem_budget")) 4096)
+    (pc/shell-owned! sh)
+    (ffi-write-ptr sh (tf/host-pick (abi-off "AdmShell" "r1_exec_into"))
+                   (abi-callback "AdmShell.r1_exec_into" on-reply))
+    (ffi-write-u64 db (tf/host-pick (abi-off "AdmDbHandle" "manifest_gen")) 99)
+    (ffi-write-i32 h (abi-off "AdmStoreHandle" "ed_fd") -1)
+    (ffi-write-u64 h (abi-off "AdmStoreHandle" "heap_budget") 256)
+    (let ((rc (if (fx= (pc/mu-init (ffi-ptr-add sh (tf/host-pick (abi-off "AdmShell" "adm_mu")))) 0)
+                (let ((r (check-open-cases sh db 0)))
+                  (pc/mu-destroy (ffi-ptr-add sh (tf/host-pick (abi-off "AdmShell" "adm_mu"))))
+                  r)
+                2)))
+      (tf/xfree sh) (tf/xfree db)
+      rc)))
+
+;; Every check in order, then the separate RPC errors of both transports as checks 79 to 83.
+(def- check () -> i64 !ffi
+  (pc/st-new 56)
+  (pc/first-failure (check-index)
+                    (check-skip)
+                    (check-open)
+                    (cond
+                      ((or (not (fx= (c-bind-reply 1 -7 0) -7)) (not (fx= (c-bind-reply 0 -7 -4) -7))) 79)
+                      ((or (not (fx= (c-bind-reply 1 0 0) 1)) (not (fx= (c-bind-reply 0 0 0) 1))) 80)
+                      ((or (not (fx= (c-bind-reply 1 0 -15) 0)) (not (fx= (c-bind-reply 1 0 -4) -1))) 81)
+                      ((or (not (fx= (c-bind-reply 0 0 -4) 0)) (not (fx= (c-bind-reply 0 0 -15) -16))) 82)
+                      ((not (fx= (c-bind-reply 1 0 -9) -11)) 83)
+                      (t 0))))
+
+;; Runs the checks and prints the line the runner pins.
+(def main () -> i64 (!io !ffi) (pc/verdict "select" (check)))

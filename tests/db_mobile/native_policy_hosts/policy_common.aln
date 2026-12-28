@@ -1,0 +1,166 @@
+;;; tests/db_mobile/native_policy_hosts/policy_common.aln -- State and exact-size buffers for the native policy hosts.
+;;;
+;;; Each host is its own program, so word 1 of the suites keeps that host's scalars and the addresses of its buffers.
+;;; The buffers themselves are never packed into the state block: each one is an allocation of its own, and memory that
+;;; C would have left uninitialized comes from xalloc-dirty, not from zeros. An input has exactly its C size.
+;;;
+;;; An output block that a check passes in has guard bytes behind it, which the check reads back. An Alien-S leaf carries
+;;; no sanitizer instrumentation, so ASan alone misses its store past the end of a block. Shells and databases have none.
+;;;
+;;; The trampoline of an export or a callback turns an Alien error into 0 or -1, which the core would take for an
+;;; answer. Every hook therefore runs in guard-hook, which ends the process instead.
+
+(module policy_common
+  (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-off abi-size))
+  (export st-new st st-get st-put st-bump st-ptr st-ptr! put-le32 put-le64 get-le32 get-le64 write-bytes
+          guard-hook hook-died guard-size guard! out-new filled-p guarded
+          mu-init mu-destroy shell-new shell-owned! shell-flag! db-new store-handle
+          seg-count seg-count! seg-row mapped-entry verdict first-failure)
+
+  (extern-c c-self "pthread_self" () -> u64)
+  (extern-c c-mu-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-mu-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+  (extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+  (extern-c c-exit "_exit" ((rc i32)) -> void)
+
+  ;; Reports the error msg of hook nm on stderr. Hooks have no !io, so this writes to the descriptor itself.
+  (def- say-hook-error ((nm str) (msg str)) -> i64 !ffi
+    (let* ((s (cat "[FAIL] hook " nm ": " msg "\n")) (b (tf/xalloc-bytes s))) (c-write 2 b (len s))))
+
+  ;; Ends the process with status 97 because hook nm raised msg, even if the report of that fails too. Never returns.
+  (def hook-died ((nm str) (msg str)) -> i64 (!ffi !try)
+    (xa-try (lambda () -> i64 (say-hook-error nm msg)))
+    (c-exit 97)
+    -1)
+
+  ;; (guard-hook "name" body ...): the body of a hook that C calls, which never hands an Alien error back to C.
+  (defmacro guard-hook (nm &rest body)
+    `(let ((r# (xa-try (lambda () ,@body)))) (if (eq (at r# 0) 'ok) (at r# 1) (hook-died ,nm (str (at r# 1))))))
+
+  ;; Gives this host a zeroed state block of n bytes and returns it. A redirected core call that arrives before
+  ;; this runs finds no state, so such a hook answers like the C library.
+  (def st-new ((n i64)) -> int !ffi (tf/set-word! 1 (tf/xalloc n)))
+
+  ;; State block of this host, or 0 before st-new.
+  (def st () -> int !ffi (tf/word 1))
+
+  ;; The number at off of the state.
+  (def st-get ((off i64)) -> i64 !ffi (tf/i64-of (ffi-read-i64 (st) off)))
+
+  ;; Stores the number v at off of the state.
+  (def st-put ((off i64) (v int)) -> i64 !ffi (ffi-write-i64 (st) off v) 0)
+
+  ;; Adds one to the number at off of the state.
+  (def st-bump ((off i64)) -> i64 !ffi (st-put off (fx+ (st-get off) 1)))
+
+  ;; The address at off of the state.
+  (def st-ptr ((off i64)) -> int !ffi (ffi-read-ptr (st) off))
+
+  ;; Stores the address p at off of the state.
+  (def st-ptr! ((off i64) (p int)) -> i64 !ffi (ffi-write-ptr (st) off p) 0)
+
+  ;; Writes v as four little-endian bytes at off of p.
+  (def put-le32 ((p int) (off i64) (v int)) -> i64 !ffi
+    (ffi-write-u8 p off (fxand (tf/i64-of v) 255))
+    (ffi-write-u8 p (fx+ off 1) (fxand (fxshr (tf/i64-of v) 8) 255))
+    (ffi-write-u8 p (fx+ off 2) (fxand (fxshr (tf/i64-of v) 16) 255))
+    (ffi-write-u8 p (fx+ off 3) (fxand (fxshr (tf/i64-of v) 24) 255))
+    0)
+
+  ;; Writes all 64 bits of v, signed or unsigned, at off of p. The suites link x86-64 only, so memory is little-endian.
+  (def put-le64 ((p int) (off i64) (v int)) -> i64 !ffi
+    (ffi-write-u64 p off (if (< v 0) (+ v 18446744073709551616) v))
+    0)
+
+  ;; The four little-endian bytes at off of p.
+  (def get-le32 ((p int) (off i64)) -> i64 !ffi
+    (fxor (ffi-read-u8 p off)
+          (fxor (fxshl (ffi-read-u8 p (fx+ off 1)) 8)
+                (fxor (fxshl (ffi-read-u8 p (fx+ off 2)) 16) (fxshl (ffi-read-u8 p (fx+ off 3)) 24)))))
+
+  ;; The unsigned number in the eight bytes at off of p, with all its bits. Compare it with =, not with fx=.
+  (def get-le64 ((p int) (off i64)) -> int !ffi (ffi-read-u64 p off))
+
+  ;; Copies the bytes of s to off of p without a terminator.
+  (def write-bytes ((p int) (off i64) (s str)) -> i64 !ffi
+    (if (fx> (len s) 0) (ffi-write-bytes (ffi-ptr-add p off) (len s) s) nil)
+    (len s))
+
+  ;; Guard bytes behind a block: more than one 224-byte row, so an extra row of a table lands in them.
+  (def guard-size () -> i64 256)
+
+  ;; Fills the guard bytes behind the first n bytes of p, whose allocation includes them, and returns p.
+  (def guard! ((p int) (n i64)) -> int !ffi (tf/mem-set (ffi-ptr-add p n) 204 (guard-size)) p)
+
+  ;; A block of n dirty bytes for the core or a leaf to write, with guard bytes behind it.
+  (def out-new ((n i64)) -> int !ffi (guard! (tf/xalloc-dirty (fx+ n (guard-size))) n))
+
+  ;; True iff all n bytes at p are still CCh, the fill of a guard. xalloc-dirty fills with another value.
+  (def filled-p ((p int) (n i64)) -> bool !ffi
+    (and (fx= (ffi-read-u8 p 0) 204) (tf/mem-eq p (ffi-ptr-add p 1) (fx- n 1))))
+
+  ;; 0 while the guard bytes behind the first n bytes of p are untouched, and code once a call has written there.
+  (def guarded ((p int) (n i64) (code i64)) -> i64 !ffi
+    (if (filled-p (ffi-ptr-add p n) (guard-size)) 0 code))
+
+  ;; Initializes the mutex at p; returns the pthread status.
+  (def mu-init ((p int)) -> i64 !ffi (c-mu-init p 0))
+
+  ;; Destroys the mutex at p.
+  (def mu-destroy ((p int)) -> i64 !ffi (c-mu-destroy p))
+
+  ;; A zeroed shell of exactly its C size, as a designated initializer would leave one.
+  (def shell-new () -> int !ffi (tf/xalloc (tf/host-pick (abi-size "AdmShell"))))
+
+  ;; Sets the one-byte flag at off of shell sh.
+  (def shell-flag! ((sh int) (off i64) (on bool)) -> i64 !ffi (ffi-write-u8 sh off (if on 1 0)) 0)
+
+  ;; Makes this thread the direct caller that runs shell sh, which is how the hooks below the RPC are called.
+  (def shell-owned! ((sh int)) -> i64 !ffi
+    (ffi-write-u64 sh (tf/host-pick (abi-off "AdmShell" "owner_tid")) (c-self))
+    (shell-flag! sh (tf/host-pick (abi-off "AdmShell" "use_r1_direct")) t)
+    (shell-flag! sh (tf/host-pick (abi-off "AdmShell" "direct_caller_mode")) t)
+    (shell-flag! sh (tf/host-pick (abi-off "AdmShell" "thread_running")) t))
+
+  ;; A zeroed database of exactly its C size, whose shell is sh (0: none).
+  (def db-new ((sh int)) -> int !ffi
+    (let ((db (tf/xalloc (tf/host-pick (abi-size "AdmDbHandle")))))
+      (ffi-write-ptr db (tf/host-pick (abi-off "AdmDbHandle" "shell")) sh)
+      db))
+
+  ;; Address of the store handle inside database db.
+  (def store-handle ((db int)) -> int !ffi
+    (ffi-ptr-add db (tf/host-pick (abi-off "AdmDbHandle" "store_h"))))
+
+  ;; Mapped segments of db. The core keeps the count atomic, and this program is its only thread.
+  (def seg-count ((db int)) -> i64 !ffi
+    (ffi-read-i32 db (tf/host-pick (abi-off "AdmDbHandle" "mapped_seg_count"))))
+
+  ;; Stores n as the mapped segment count of db.
+  (def seg-count! ((db int) (n i64)) -> i64 !ffi
+    (ffi-write-i32 db (tf/host-pick (abi-off "AdmDbHandle" "mapped_seg_count")) n) 0)
+
+  ;; Address of row i of a mapped segment table.
+  (def seg-row ((rows int) (i i64)) -> int !ffi (ffi-ptr-add rows (fx* i (abi-size "AdmMappedSegEntry"))))
+
+  ;; Row i of a mapped segment table: its kind, name, sid and length, with the rest as the table was allocated.
+  (def mapped-entry ((rows int) (i i64) (kind i64) (name str) (sid i64) (n int)) -> int !ffi
+    (let ((r (seg-row rows i)))
+      (ffi-write-u8 r (abi-off "AdmMappedSegEntry" "map_kind") kind)
+      (tf/write-cstr-at r (abi-off "AdmMappedSegEntry" "name") name)
+      (ffi-write-i64 r (abi-off "AdmMappedSegEntry" "sid") sid)
+      (ffi-write-u64 r (abi-off "AdmMappedSegEntry" "byte_len") n)
+      r))
+
+  ;; Prints the one line the runner pins for host tag and returns the exit status of check rc.
+  (def verdict ((tag str) (rc i64)) -> i64 !io
+    (print (cat tag " " (str rc)))
+    (if (fx= rc 0) 0 1))
+
+  ;; Runs checks in order and gives the first number one of them returns, so a mutant dies on the check it changes
+  ;; and no later check runs on the state it left behind.
+  (defmacro first-failure (&rest checks)
+    (cond ((null checks) 0)
+          ((null (cdr checks)) (car checks))
+          (t `(let ((rc# ,(car checks))) (if (fx= rc# 0) (first-failure ,@(cdr checks)) rc#))))))
