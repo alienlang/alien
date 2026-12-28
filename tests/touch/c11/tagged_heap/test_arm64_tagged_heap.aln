@@ -1,0 +1,196 @@
+#!/usr/bin/env alien-run
+;;; Android 11 and later give every heap address on arm64 the top byte 0xb4, so an address is negative as a signed number. A
+;;; leaf that takes a negative address or value for an error, or an address parameter that must fit a checked i64, breaks
+;;; only there. This test links tagged_driver.aln with every leaf and C file of ext/touch/core on such a heap and runs it:
+;;; - on the host, always. x86-64 has no Top Byte Ignore for these addresses, so tests/game/android_tbi_s.aln emulates it.
+;;; - as a static AArch64 program at -O2 and -Os under qemu-aarch64, which ignores the top byte as the hardware does. A
+;;;   missing qemu-aarch64, clang or ld.lld is a named skip.
+;;; Each planted fault adds a sign check to a copy of one leaf. The case that reaches the leaf must then pass on plain
+;;; addresses and fail on tagged ones.
+(import ml.cabi_harness :as ch)
+(import sh)
+(import str :as s)
+
+(def- here () -> str "tests/touch/c11/tagged_heap/")
+
+;; One way to build and run the driver: a label, the architecture, the optimization of the engine, the C compiler with its
+;; flags, the linker, what starts the program, and the objects that only this way needs.
+(type leg (tuple str str str (list str) (list str) (list str) (list str)))
+
+;; Run argv, which must succeed, and give its output.
+(def- checked ((argv (list str))) -> str (!exec !try)
+  (let ((r (sh/exec-timeout 120 nil argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (s/join-nonempty argv " ") "\nexited " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Compile a Typed Alien-S file for arch.
+(def- leaf ((src str) (obj str) (arch str) (opt str) (flags (list str))) -> str (!exec !try)
+  (progn
+    (checked (append (list "build/alien" "--alien-s" "--target" (cat arch "-linux") opt "--file" src "--out-obj" obj) flags))
+    obj))
+
+;; The files of dir that `keep?` admits, in order of their names.
+(def- files ((dir str) (keep? (fn (str) bool))) -> (list str) !fs-ro
+  (map-paths dir keep? (s/sort-strings (sys-readdir dir))))
+(def- map-paths ((dir str) (keep? (fn (str) bool)) (names (list str))) -> (list str)
+  (cond ((null names) nil)
+        ((keep? (car names)) (cons (cat dir (car names)) (map-paths dir keep? (cdr names))))
+        (t (map-paths dir keep? (cdr names)))))
+
+;; Every leaf that the core links. A new one joins without an edit here.
+(def- leaves () -> (list str) !fs-ro
+  (append (files "ext/touch/core/" (lambda ((n str)) -> bool (or (s/ends-with n ".als") (s/ends-with n "_leaf_s.aln"))))
+          (files "lib/touch/" (lambda ((n str)) -> bool (and (s/starts-with n "am_core_") (s/ends-with n "_leaf_s.aln"))))))
+
+;; Every C file of the core.
+(def- c-files () -> (list str) !fs-ro
+  (files "ext/touch/core/" (lambda ((n str)) -> bool (s/ends-with n ".c"))))
+
+;; The object of a leaf source in dir. --emit-leaf-sigs lets tagged_sha256.als name the codec leaf.
+(def- leaf-obj ((dir str) (src str)) -> str (cat dir "/leaf-" (sh/basename src) ".o"))
+(def- build-leaf ((src str) (obj str) (l leg)) -> str (!exec !try)
+  (leaf src obj (at l 1) (at l 2) (list "--hidden" "--allow-fp-simd" "--verify-ir" "--emit-leaf-sigs")))
+(def- build-leaves ((dir str) (l leg) (srcs (list str))) -> (list str) (!exec !try)
+  (if (null srcs) nil
+    (cons (build-leaf (car srcs) (leaf-obj dir (car srcs)) l) (build-leaves dir l (cdr srcs)))))
+
+;; Compile C files as this leg does.
+(def- build-c ((dir str) (l leg) (srcs (list str))) -> (list str) (!exec !try)
+  (if (null srcs) nil
+    (let ((obj (cat dir "/" (sh/basename (car srcs)) ".o")))
+      (checked (append (at l 3) (list (at l 2) "-c" (car srcs) "-o" obj)))
+      (cons obj (build-c dir l (cdr srcs))))))
+
+;; The driver, the tagged heap and the hash. The IR verifier has no rule for stack buffers in the stack arguments of an
+;; external leaf, so tagged_sha256.als goes without it.
+(def- build-driver ((dir str) (arch str)) -> (list str) (!exec !try)
+  (let ((obj (cat dir "/driver.o")))
+    (checked (list "build/alien" "--target" (cat arch "-linux") "--lib-dir" "lib" "--lib-dir" "tests/touch/c11" "--lib-dir" (here)
+                   "--strict-types" "--caps" "ffi,io,fs-ro" "-O2" "--verify-ir" "--file" (cat (here) "tagged_driver.aln")
+                   "--out-obj" obj))
+    (list obj
+          (leaf (cat (here) "tagged_heap.als") (cat dir "/heap.o") arch "-O2" (list "--allow-static-mut" "--verify-ir"))
+          (leaf (cat (here) "tagged_sha256.als") (cat dir "/sha256.o") arch "-O2" nil))))
+
+;; Send the heap calls of the driver and of the engine to the tagged heap.
+(def- wraps ((pre str)) -> (list str)
+  (list (cat pre "--wrap=malloc") (cat pre "--wrap=calloc") (cat pre "--wrap=realloc") (cat pre "--wrap=free")
+        (cat pre "--defsym=__wrap_malloc=tagged_malloc") (cat pre "--defsym=__wrap_calloc=tagged_calloc")
+        (cat pre "--defsym=__wrap_realloc=tagged_realloc") (cat pre "--defsym=__wrap_free=tagged_free")))
+
+;; Link objs and run these cases of the program in dir, where the app module is.
+(def- run-linked ((dir str) (name str) (l leg) (objs (list str)) (cases (list str))) -> (tuple i64 str str) (!fs !exec !try)
+  (let ((bin (cat dir "/" name)))
+    (write-file (cat dir "/cases") (cat (s/join-nonempty cases "\n") "\n"))
+    (checked (append (at l 4) (append objs (list "-o" bin))))
+    (sh/exec-timeout 120 nil (append (list "env" "-C" dir) (append (at l 5) (list bin))) "")))
+
+;; Every case of tagged_driver.aln.
+(def- cases () -> (list str)
+  (list "values" "turns" "app" "reload" "migrate" "codec" "layout" "varlist" "gestures" "native" "anim"))
+
+;; Planted faults: a leaf, its text, the text with a sign check, and the case that must fail on tagged addresses. The first
+;; one is the check of a value; the others take a negative address of a record for an error.
+(def- faults () -> (list (tuple str str str str))
+  (list (vec "lib/touch/am_core_reload_leaf_s.aln" "(if (< (len h) 8) (return -1))\n  (let ((p i64 (- (- v base) tag))"
+             "(if (or (< v 0) (< (len h) 8)) (return -1))\n  (let ((p i64 (- (- v base) tag))" "migrate")
+        (vec "ext/touch/core/am_codec_leaf_s.als" "(let ((n i64 (len d)) (p i64 2))"
+             "(if (< (ptr-addr types) 0) (return -22))\n  (let ((n i64 (len d)) (p i64 2))" "app")
+        (vec "ext/touch/core/am_reload_leaf_s.als" "(if (or (slice-null? dst) (slice-null? ev) (<= (len ev) 0)"
+             "(if (or (< (ptr-addr off) 0) (slice-null? dst) (slice-null? ev) (<= (len ev) 0)" "reload")
+        (vec "ext/touch/core/am_layout_leaf_s.aln" "(if (or (ptr-null? vl) (<= y 0)) (return 0))"
+             "(if (or (< (ptr-addr vl) 0) (<= y 0)) (return 0))" "varlist")
+        (vec "ext/touch/core/am_anim_abi.als" "(if (not (ptr-null? vel)) (ptr-put-f64! vel 0 (load-f64 s 8)))"
+             "(if (> (ptr-addr vel) 0) (ptr-put-f64! vel 0 (load-f64 s 8)))" "anim")))
+
+;; src with its only occurrence of old replaced.
+(def- edited ((src str) (old str) (new str)) -> str
+  (let ((p (string-find src old 0)))
+    (if (or (< p 0) (>= (string-find src old (+ p 1)) 0)) (error (cat "a planted fault needs one place: " old))
+      (cat (sub src 0 p) new (sub src (+ p (len old)) (len src))))))
+
+;; xs with old replaced by new.
+(def- swap ((xs (list str)) (old str) (new str)) -> (list str)
+  (if (null xs) nil (cons (if (equal (car xs) old) new (car xs)) (swap (cdr xs) old new))))
+
+;; Link each fault into the driver and run its case. A compile error or a failure on plain addresses is not a catch.
+(def- check-faults ((dir str) (l leg) (objs (list str)) (xs (list (tuple str str str str)))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null xs) 0
+    (let* ((f (car xs)) (src (cat dir "/fault-" (sh/basename (at f 0)))) (obj (cat src ".o")))
+      (write-file src (edited (read-file (at f 0)) (at f 1) (at f 2)))
+      (build-leaf src obj l)
+      (let ((r (run-linked dir "fault" l (swap objs (leaf-obj dir (at f 0)) obj) (list (at f 3)))))
+        (if (and (not (fx= (at r 0) 0)) (s/ends-with (s/trim (at r 1)) (cat "\ntagged " (at f 3))))
+          (print (cat "[PASS] test_arm64_tagged_heap " (at l 0) ": caught a sign check in " (sh/basename (at f 0)) ": "
+                      (car (s/split-lines (cat (s/trim (at r 2)) "\n")))))
+          (error (cat (at l 0) ": sign check in " (at f 0) " not caught in case " (at f 3) ", exit " (str (at r 0)) "\n"
+                      (at r 1) (at r 2)))))
+      (check-faults dir l objs (cdr xs)))))
+
+;; Build and run the driver one way, then plant the faults.
+(def- run-leg ((root str) (l leg)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((dir (cat root "/" (at l 1) (at l 2))))
+    (if (not (sh/mkdir-p dir)) (error (cat "cannot create " dir)) nil)
+    (write-file (cat dir "/tagged_app.ambc") (read-file (cat root "/tagged_app.ambc")))
+    (let* ((srcs (leaves))
+           (objs (append (build-driver dir (at l 1)) (append (at l 6) (append (build-leaves dir l srcs) (build-c dir l (c-files))))))
+           (r (run-linked dir "driver" l objs (cases))))
+      (if (not (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] tagged_driver:")))
+        (error (cat (at l 0) " exited " (str (at r 0)) "\n" (at r 1) (at r 2))) nil)
+      (print (cat "[PASS] test_arm64_tagged_heap " (at l 0) ": " (str (len srcs)) " leaves, "
+                  (s/replace-all (car (reverse (s/split-lines (s/trim (at r 1))))) "[PASS] tagged_driver: " "")))
+      (check-faults dir l objs (faults)))))
+
+;; The host leg with its C library. An arm64 host ignores the top byte itself.
+(def- host-leg ((root str) (arch str) (cc (list str))) -> leg (!exec !try)
+  (vec (cat arch " host") arch "-O2" (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"))
+       (append cc (cons "-rdynamic" (append (wraps "-Wl,") (list "-pthread" "-ldl" "-lm")))) nil
+       (if (equal arch "aarch64") nil
+         (list (leaf "tests/game/android_tbi_s.aln" (cat root "/tbi.o") arch "-O2"
+                     (list "--allow-static-mut" "--allow-syscall" "--trap-mode" "inline" "--verify-ir"))))))
+
+;; The AArch64 leg without a C library. am_runtime.c includes stdlib.h for calloc and free only, so an empty file and the
+;; compiler's own declarations replace it. The driver looks up the x86-64 signal handlers with dlsym, and getenv of
+;; a64_process.als, which gives null, says that there are none.
+(def- a64-leg ((root str) (opt str) (clang (list str)) (ld str) (qemu str)) -> leg (!fs !exec !try)
+  (let ((inc (cat root "/include")))
+    (if (not (sh/mkdir-p inc)) (error (cat "cannot create " inc)) nil)
+    (write-file (cat inc "/stdlib.h") "")
+    (vec (cat "aarch64 qemu-aarch64 " opt) "aarch64" opt
+         (append clang (list "--target=aarch64-linux-gnu" "-std=c11" "-ffreestanding" "-fno-builtin" "-mno-outline-atomics"
+                             "-ffunction-sections" "-Wall" "-Wextra" "-Werror" "-isystem" inc "-DAM_HOST_ALLOC"
+                             "-Dcalloc=__builtin_calloc" "-Dfree=__builtin_free" "-Iext/touch/core"))
+         (append (list ld "-static" "--gc-sections" "-e" "main" "--defsym=memset=hx_fill" "--defsym=memcmp=hx_compare"
+                       "--defsym=dlsym=getenv" "--defsym=sigaction=getenv") (wraps ""))
+         (list qemu)
+         (list (leaf "tests/touch/leaf_s/pure_drivers/native/a64_process.als" (cat root "/process.o") "aarch64" "-O2"
+                     (list "--allow-syscall" "--verify-ir"))
+               (leaf "tests/ml_mobile/harness/rt_freestanding_mem.aln" (cat root "/mem.o") "aarch64" "-O2" (list "--verify-ir"))))))
+
+;; The ld.lld that the shell finds, as leaf_obj_audit.aln looks up its tools, or nil.
+(def- find-lld () -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v ld.lld") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) nil)))
+
+;; Run the AArch64 program, or name the tool that is missing. Returns the number of skips.
+(def- run-a64 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((qemu (sh/find-qemu-aarch64)) (clang (ch/compiler-command "" (list "clang"))) (ld (find-lld)))
+    (cond ((null qemu) (print "[SKIP] test_arm64_tagged_heap: qemu-aarch64 not found") 1)
+          ((null clang) (print "[SKIP] test_arm64_tagged_heap: clang not found") 1)
+          ((null ld) (print "[SKIP] test_arm64_tagged_heap: ld.lld not found") 1)
+          (t (run-leg root (a64-leg root "-O2" clang ld qemu)) (run-leg root (a64-leg root "-Os" clang ld qemu)) 0))))
+
+;; Both kinds of leg need the compiled app. The host leg needs Linux on x86-64 or arm64 and a C compiler.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "am-tagged-heap"
+    (lambda ((root str)) -> i64
+      (let* ((os (s/trim (checked (list "uname" "-s")))) (machine (s/trim (checked (list "uname" "-m"))))
+             (arch (cond ((equal machine "x86_64") "x86-64") ((equal machine "aarch64") "aarch64") (t "")))
+             (cc (ch/cc-command)) (host (and (equal os "Linux") (not (equal arch "")) (not (null cc))))
+             (_ (checked (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln"
+                               (cat (here) "tagged_app.aln") (cat root "/tagged_app.ambc"))))
+             (_ (if host (run-leg root (host-leg root arch cc))
+                  (print "[SKIP] test_arm64_tagged_heap host: Linux on x86-64 or arm64 and a C compiler required")))
+             (skips (fx+ (if host 0 1) (run-a64 root))))
+        (print (if (fx= skips 0) "[PASS] test_arm64_tagged_heap" "[PASS-WITH-SKIPS] test_arm64_tagged_heap"))
+        0))))

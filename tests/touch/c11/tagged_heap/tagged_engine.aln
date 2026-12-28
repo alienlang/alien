@@ -1,0 +1,208 @@
+;;; Cases that run the engine: the value runtime, turns of an app, and the reload path of a development build.
+(module tagged_engine
+  (import touch_ffi_core :as fc)
+  (import diff_reload_common :as dr)
+  (import diff_reload_mods :as dm)
+  (import tagged_common :only (top-byte eq! digest words! small-app app-with finish turn mount tap state))
+  (import touch_abi :only (abi-field abi-set abi-size extern-abi))
+  (export case-values case-turns case-app case-reload case-migrate)
+
+  ;; Reload and tape entry points.
+  (extern-c c-reload-live "am_app_hot_reload_live"
+    ((app c-ptr) (bc c-ptr) (bl u64) (vp c-ptr) (vl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
+  (extern-c c-tape-init "am_dev_tape_init" ((t c-ptr)) -> void)
+  (extern-c c-tape-ckpt "am_dev_tape_checkpoint" ((t c-ptr) (app c-ptr)) -> i32)
+  (extern-c c-tape-rec "am_dev_tape_record" ((t c-ptr) (ev c-ptr) (n u64)) -> i32)
+  (extern-c c-tape-replay "am_dev_tape_replay_reload"
+    ((app c-ptr) (t c-ptr) (bc c-ptr) (bl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
+  (extern-abi c-apply-delta "am_bc_apply_delta")
+  (extern-abi c-auth-init "am_reload_auth_init")
+  (extern-abi c-challenge "am_reload_challenge")
+  (extern-abi c-client-mac "am_reload_client_mac")
+  (extern-abi c-reload-auth "am_app_hot_reload_authenticated")
+
+  ;; A value of the runtime must have tag kind and an address with the top byte of the heap.
+  (def- object! ((v int) (kind i64) (ep int) (top i64) (what str)) -> int (!io !ffi)
+    (progn
+      (eq! (fc/rd-i32 ep 0) 0 (cat what " error"))
+      (eq! (fc/val-tag v) kind (cat what " tag"))
+      (eq! (top-byte v) top (cat what " top byte"))
+      v))
+
+  ;; Value runtime in the slab that am_app_create allocates: a string, a box VNode, an AOT literal and a timer effect, then
+  ;; the constructors and readers that generated code calls.
+  (def case-values ((top i64)) -> str (!io !ffi)
+    (let* ((app (fc/c-am-create 1)) (_ (fc/require! (not (= app 0)) "default app"))
+           (ctx (fc/c-app-ptr app 3)) (slot (fc/c-app-ptr app 9))
+           (ep (fc/xalloc 4)) (a (fc/xalloc 32)) (text (fc/alloc-bytes-from-str "10")))
+      (abi-set "AmCodeSlot" "loaded" slot 1) (abi-set "AmCodeSlot" "is_aot" slot 1)
+      (fc/c-am-ctx-setup app ctx slot)
+      (fc/c-ctx-set-budgets ctx 100000 100000)
+      (abi-set "AmExecCtx" "cap_mask" ctx 1)
+      (eq! (top-byte app) top "app top byte")
+      (eq! (top-byte (abi-field "AmArena" "base" (fc/c-app-ptr app 4))) top "arena top byte")
+      (let* ((s (object! (fc/c-rt-mk-str ctx text 2 ep) 2 ep top "string"))
+             (_ (ffi-write-u64 a 0 (fc/val-from-i59 0))) (_ (ffi-write-u64 a 8 (fc/val-from-i59 1)))
+             (box (object! (fc/c-rt-mk-vnode ctx a 2 ep) 5 ep top "box VNode"))
+             (lit (object! (fc/c-rt-const-str ctx 0 text 2 ep) 2 ep top "AOT literal"))
+             (again (object! (fc/c-rt-const-str ctx 0 text 2 ep) 2 ep top "AOT literal again"))
+             (timer (object! (fc/c-rt-mk-effect ctx 1 s ep) 4 ep top "timer effect"))
+             (_ (ffi-write-u64 a 0 s)) (_ (ffi-write-u64 a 8 lit)) (_ (ffi-write-u64 a 16 box)) (_ (ffi-write-u64 a 24 timer))
+             (v (object! (fc/c-rt-mk-vec ctx a 4 ep) 3 ep top "vector"))
+             (v5 (object! (fc/c-rt-vec-push ctx v s ep) 3 ep top "pushed vector"))
+             (v2 (object! (fc/c-rt-vec-slice ctx (fc/c-rt-vec-set ctx v5 1 again ep) 0 2 ep) 3 ep top "vector slice"))
+             (p (object! (fc/c-rt-mk-pair ctx s v2 ep) 6 ep top "pair"))
+             (st (object! (fc/c-rt-mk-struct ctx (fc/struct-tag 7 0) a 2 ep) 4 ep top "struct"))
+             (long (object! (fc/c-rt-str-cat ctx s (fc/c-rt-str-from-int ctx -42 ep) ep) 2 ep top "joined string"))
+             (cut (object! (fc/c-rt-str-slice ctx long 0 2 ep) 2 ep top "string slice"))
+             (frozen (object! (fc/c-rt-freeze ctx p ep) 6 ep top "frozen pair")))
+        (eq! again lit "literal is interned")
+        (eq! (fc/c-rt-car ctx frozen ep) s "car")
+        (eq! (fc/c-rt-vec-get ctx (fc/c-rt-cdr ctx p ep) 1 ep) lit "cdr and element")
+        (eq! (fc/c-rt-struct-get ctx st 1 ep) lit "field")
+        (eq! (fc/c-rt-vec-len ctx v5 ep) 5 "vector length")
+        (eq! (fc/c-rt-str-byte-len ctx long ep) 5 "string length")
+        (eq! (fc/c-rt-str-eq ctx cut lit ep) 1 "equal strings")
+        (eq! (fc/c-rt-val-eq ctx p (fc/c-rt-mk-pair ctx cut v2 ep) ep) 1 "equal values")
+        (eq! (fc/c-rt-val-eq ctx v v5 ep) 0 "different values")
+        (eq! (fc/c-rt-i59-op ctx 0 (fc/val-from-i59 40) (fc/val-from-i59 2) ep) (fc/val-from-i59 42) "sum")
+        (eq! (fc/c-rt-i59-clamp ctx (fc/val-from-i59 9) (fc/val-from-i59 1) (fc/val-from-i59 5) ep) (fc/val-from-i59 5) "clamp")
+        (eq! (fc/rd-i32 ep 0) 0 "readers")
+        (let ((out (cat (str (abi-field "AmApp" "frame.used" app)) "/" (str (abi-field "AmExecCtx" "work" ctx)))))
+          (fc/c-am-destroy app) (fc/xfree text) (fc/xfree a) (fc/xfree ep)
+          out))))
+
+  ;; Text that is measured, taps, a timer effect and its answer.
+  (def case-turns () -> str (!io !ffi)
+    (let* ((app (app-with 0 (dr/build-v1-theme 1 2 3 4 "Theme" nil 0))) (d1 (mount app)) (d2 (tap app 103)) (d3 (tap app 103)))
+      (eq! (state app) 2 "two taps")
+      (fc/c-am-destroy app)
+      (let* ((timed (app-with 1 (dm/build-timer-mod (dr/desc-v1-i59) 1))) (e1 (mount timed)) (e2 (tap timed 103))
+             (bp (fc/xalloc 8)) (np (fc/xalloc 4)) (e (fc/ev-new 256)))
+        (eq! (fc/c-am-read-effects timed bp np) 0 "effects")
+        (let ((fx (digest (ffi-read-ptr bp 0) (fc/rd-u32 np 0))))
+          (eq! (fc/c-am-ack-effects timed) 0 "effects taken")
+          (fc/ev-sync! e timed 0) (fc/ev-async! e 8 1 (fc/c-am-ce timed))
+          (let ((e3 (turn timed e)))
+            (eq! (state timed) 1001 "timer answer")
+            (fc/xfree np) (fc/xfree bp) (fc/c-am-destroy timed)
+            (cat d1 " " d2 " " d3 " " e1 " " e2 " " fx " " e3))))))
+
+  ;; Scroll the list of the app to y with sample number seq.
+  (def- scroll ((app int) (y i64) (seq i64)) -> str (!io !ffi)
+    (let ((e (fc/ev-new 256)) (n (fc/find-node app 9 110)))
+      (fc/require! (not (= n 0)) "list")
+      (fc/ev-sync! e app 0)
+      (fc/ev-scroll-lazy-h! e (fc/rd-u32 n 8) 0 y (fc/c-am-ve app) (abi-field "AmTNode" "scroll_gen" n) seq)
+      (turn app e)))
+
+  ;; Tap n times, which moves the State between the nurseries and into the old generation.
+  (def- taps ((app int) (n i64) (acc str)) -> str (!io !ffi)
+    (if (fx= n 0) acc (taps app (fx- n 1) (cat acc " " (tap app 103)))))
+
+  ;; A turn that the host gives up, then the patch that rebuilds its view.
+  (def- given-up ((app int)) -> str (!io !ffi)
+    (let ((e (fc/ev-new 256)) (pe (fc/xalloc 72)) (me (fc/xalloc 32)))
+      (fc/ev-sync! e app 0)
+      (fc/ev-ui! e 2 (fc/rd-u32 (fc/find-node app 5 103) 8) 1 0 0 (fc/c-am-ve app))
+      (eq! (dr/drive-measures app (fc/c-am-step app (fc/ev-buf e) (fc/ev-len e) pe me) pe me) 2 "turn to give up")
+      (eq! (fc/c-am-abort app (fc/rd-u64 pe 0) 1) 0 "abort")
+      (let ((d (finish app (fc/c-am-recovery-reset app pe) pe me)))
+        (fc/xfree me) (fc/xfree pe) (fc/ev-free e)
+        d)))
+
+  ;; The compiled app of tagged_app.aln: text measurement, a scroll view over wrapped lines, windows of rows, a State on the
+  ;; heap, and the reconciler.
+  (def case-app ((module str)) -> str (!io !ffi)
+    (let* ((m (cons (fc/alloc-bytes-from-str module) (len module))) (app (app-with 0 m))
+           (d0 (mount app)) (d1 (scroll app 700 1)) (d2 (taps app 6 "")) (d3 (scroll app 64000 2)) (d4 (given-up app))
+           (d5 (scroll app 0 3)))
+      (fc/require! (fx> (fc/c-arena-used (fc/c-app-ptr app (fx+ 7 (fc/c-app-get app 9)))) 0) "State in the old generation")
+      (fc/c-am-destroy app)
+      (cat d0 " " d1 d2 " " d3 " " d4 " " d5)))
+
+  ;; Commit a reload that answered rc, whose report is at rep.
+  (def- reloaded ((app int) (rc i64) (pe int) (me int) (rep int)) -> str (!io !ffi)
+    (cat (finish app rc pe me) ":" (str (fc/rd-u32 rep 0)) (str (fc/rd-u32 rep 4)) (str (fc/rd-u32 rep 8))))
+
+  ;; A one-function delta, its live reload, an authenticated reload, a State migration and a replayed tape.
+  (def case-reload () -> str (!io !ffi)
+    (let* ((base (dm/build-counter-mod 1 0)) (next (dm/build-counter-mod 2 0)) (bl (cdr base)) (nl (cdr next))
+           (patch (fc/xalloc 2144)) (out (fc/xalloc 65536)) (np (fc/xalloc 8)) (app (small-app 0))
+           (pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 64)))
+      (eq! (fc/c-am-load-bc app (car base) bl) 0 "load base")
+      (dm/amdp-hdr-init! patch (car base) bl (car next) nl 1)
+      (eq! (c-apply-delta (car base) bl patch
+             (fx+ 84 (dm/amdp-append-fn (fc/ptr-add patch 84) (car next) (fc/rd-u16 (car base) 36))) out 65536 np) 0 "delta")
+      (eq! (fc/rd-u64 np 0) nl "delta size")
+      (eq! (fc/c-memcmp out (car next) nl) 0 "delta target")
+      (let* ((d0 (mount app)) (d1 (tap app 103)) (d2 (reloaded app (c-reload-live app out nl 0 0 1 pe me rep) pe me rep))
+             (d3 (tap app 103)) (d4 (authenticated app base pe me)) (d5 (replayed base next pe me rep)))
+        (eq! (state app) 13 "state across both reloads")
+        (fc/c-am-destroy app)
+        (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/xfree np) (fc/xfree out) (fc/xfree patch)
+        (fc/xfree (car next)) (fc/xfree (car base))
+        (cat d0 " " d1 " " d2 " " d3 " " d4 " " d5))))
+
+  ;; Reload m through the HMAC handshake and tap once.
+  (def- authenticated ((app int) (m (pair int i64)) (pe int) (me int)) -> str (!io !ffi)
+    (let* ((n (fx+ 60 (cdr m))) (auth (fc/xalloc (abi-size "AmReloadAuth"))) (key (fc/xalloc 32)) (nonce (fc/xalloc 16))
+           (mac (fc/xalloc 32)) (req (fc/xalloc n)))
+      (ffi-memset key 7 32) (ffi-memset nonce 3 16) (ffi-memset req 5 16)
+      (ffi-write-u64 req 16 1) (fc/wr-u32! req 24 (cdr m))
+      (fc/c-memcpy (fc/ptr-add req 60) (car m) (cdr m))
+      (c-auth-init auth key) (c-challenge auth nonce)
+      (c-client-mac key nonce req 1 (car m) (cdr m) (fc/ptr-add req 28))
+      (let* ((d (finish app (c-reload-auth app auth req n 0 0 pe me mac) pe me)) (tag (fc/bytes-to-hex mac 8)) (d2 (tap app 103)))
+        (fc/xfree req) (fc/xfree mac) (fc/xfree nonce) (fc/xfree key) (fc/xfree auth)
+        (cat d "+" tag "+" d2))))
+
+  ;; The hash that finds a State field by name.
+  (extern-c c-field-hash "am_reload_s_hash" ((s c-ptr) (n i64)) -> i64)
+
+  ;; Reload from into to with flags, which must report mode, keep `kept` values and leave `want` in a field of the State,
+  ;; or as its constructor if field is -1.
+  (def- migrated ((from (pair int i64)) (to (pair int i64)) (flags i64) (mode i64) (kept i64) (field i64) (want i64)) -> str
+    (!io !ffi)
+    (let* ((app (app-with 0 from)) (_ (mount app)) (pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 16)) (ep (fc/xalloc 4))
+           (d (reloaded app (c-reload-live app (car to) (cdr to) 0 0 flags pe me rep) pe me rep)))
+      (eq! (fc/rd-u32 rep 0) mode "migration mode")
+      (eq! (fc/rd-u32 rep 4) kept "values kept")
+      (if (fx< field 0)
+        (eq! (fxand (fc/c-rt-struct-tag-of (fc/c-app-ptr app 3) (fc/c-app-u64 app 0) ep) 65535) want "migrated constructor")
+        (eq! (fc/val-to-i59 (fc/c-rt-struct-get (fc/c-app-ptr app 3) (fc/c-app-u64 app 0) field ep)) want "migrated field"))
+      (fc/xfree ep) (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/xfree (car to)) (fc/c-am-destroy app)
+      d))
+
+  ;; State that survives a reload: a struct with one more field, a constructor that both schemas have, the same schema, and a
+  ;; State that the new module converts itself.
+  (def case-migrate () -> str (!io !ffi)
+    (let ((a (fc/alloc-bytes-from-str "a")))
+      (eq! (c-field-hash a 1) 3826002220 "FNV-1a")
+      (fc/xfree a))
+    (cat (migrated (dm/build-theme-mod (dm/desc-theme2) 2 (vec 100 200 0) nil "")
+                   (dm/build-theme-mod (dm/desc-theme3) 3 (vec 1 2 3) nil "") 3 1 2 0 100) " "
+         (migrated (dm/build-adt-mod (dm/desc-adt-st-a) 1) (dm/build-adt-mod (dm/desc-adt-st-b) 0) 3 1 0 -1 1) " "
+         (migrated (dm/build-adt-mod (dm/desc-adt-st-a) 2) (dm/build-adt-mod (dm/desc-adt-st-a) 0) 3 0 0 -1 2) " "
+         (migrated (dm/build-v2-schema 7 "seven" 5 "V2" 0) (dm/build-v3-migrating 0) 3 2 0 0 70)))
+
+  ;; Record two taps on base after a checkpoint, then replay them on next.
+  (def- replayed ((base (pair int i64)) (next (pair int i64)) (pe int) (me int) (rep int)) -> str (!io !ffi)
+    (let ((app (small-app 0)) (tape (fc/xalloc (abi-size "AmDevTape"))))
+      (eq! (fc/c-am-load-bc app (car base) (cdr base)) 0 "load for the tape")
+      (mount app)
+      (c-tape-init tape)
+      (eq! (c-tape-ckpt tape app) 0 "checkpoint")
+      (record-tap app tape 0) (record-tap app tape 1)
+      (let ((d (finish app (c-tape-replay app tape (car next) (cdr next) 1 pe me rep) pe me)))
+        (eq! (fc/rd-u32 rep 0) 2 "turns replayed")
+        (eq! (state app) 30 "replayed state")
+        (fc/xfree tape) (fc/c-am-destroy app)
+        d)))
+
+  ;; Append a tap that follows i earlier ones.
+  (def- record-tap ((app int) (tape int) (i i64)) -> i64 (!io !ffi)
+    (let ((e (fc/ev-new 256)) (ve (fc/c-am-ve app)))
+      (fc/ev-begin! e 0 ve (fx+ (fc/c-am-fseq app) i)) (fc/ev-ui! e 2 1 1 0 0 ve)
+      (eq! (c-tape-rec tape (fc/ev-buf e) (fc/ev-len e)) 0 "record")
+      (fc/ev-free e))))

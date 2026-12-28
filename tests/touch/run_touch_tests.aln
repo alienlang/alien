@@ -933,6 +933,14 @@
       "tests/touch/c11/errpaths/test_errpaths_state.aln"
       "tests/touch/c11/errpaths/test_errpaths_runtime.aln"
       "tests/touch/c11/errpaths/test_errpaths_limits.aln"
+      "tests/touch/c11/tagged_heap/tagged_app.aln"
+      "tests/touch/c11/tagged_heap/tagged_common.aln"
+      "tests/touch/c11/tagged_heap/tagged_driver.aln"
+      "tests/touch/c11/tagged_heap/tagged_engine.aln"
+      "tests/touch/c11/tagged_heap/tagged_heap.als"
+      "tests/touch/c11/tagged_heap/tagged_leaves.aln"
+      "tests/touch/c11/tagged_heap/tagged_sha256.als"
+      "tests/touch/c11/tagged_heap/test_arm64_tagged_heap.aln"
       "tests/touch/allocfail/app.aln"
       "tests/touch/allocfail/emit.aln"
       "tests/touch/allocfail/no_asan.als"
@@ -2104,7 +2112,7 @@
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
     (+ f4 f5 f7c fruntime fcodec f9 f10 f11 f14 f24 f26 f28)))
 
-;; Shard 8 (private scratch): Wasm bridge, layout, reload, reconcile and VM leaves with their mutants.
+;; Shard 8 (private scratch): Wasm bridge, layout, reload, reconcile and VM leaves with their mutants, and the tagged heap.
 (def- run-shard-8 () -> i64 (!io !exec)
   (let* ((fw (run "Wasm bridge differential parity, object audits and mutations"
                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/web" "tests/touch/leaf_s/test_wasm_bridge.aln")))
@@ -2118,8 +2126,10 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/leaf_s"
                       "tests/touch/leaf_s/test_reconcile_leaf_s.aln")))
          (f7h (run "am_vm AMBC verifier Typed Alien-S leaf suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_vm_leaf_s.aln"))))
-    (+ fw f7e f7i f7f f7g f7h)))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_vm_leaf_s.aln")))
+         (ftag (run "Core leaves and engine on the 0xb4-tagged heap of Android 11 on arm64, with planted sign checks"
+                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/c11/tagged_heap/test_arm64_tagged_heap.aln"))))
+    (+ fw f7e f7i f7f f7g f7h ftag)))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;

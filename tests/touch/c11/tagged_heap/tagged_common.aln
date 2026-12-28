@@ -1,0 +1,70 @@
+;;; What the cases of the tagged heap driver share: exact checks, digests, and turns of a small app.
+(module tagged_common
+  (import touch_ffi_core :as fc)
+  (import diff_reload_common :as dr)
+  (import touch_abi :only (abi-size))
+  (export top-byte eq! digest words! small-app app-with finish turn mount tap state)
+
+  ;; Bits 56..63 of an address or value.
+  (def top-byte ((v int)) -> int (/ v 72057594037927936))
+
+  ;; Fail unless got is want, naming both.
+  (def eq! ((got int) (want int) (what str)) -> bool (!io !ffi)
+    (fc/require! (= got want) (cat what " (got " (str got) ", want " (str want) ")")))
+
+  ;; First 16 hex digits of the SHA-256 of n bytes at p, computed by the codec leaf.
+  (def digest ((p int) (n i64)) -> str (!io !ffi) (sub (fc/sha256-hex-buf p n) 0 16))
+
+  ;; Store u32 words from p + o on.
+  (def words! ((p int) (o i64) (xs (list i64))) -> i64 !ffi
+    (if (null xs) 0 (progn (fc/wr-u32! p o (car xs)) (words! p (fx+ o 4) (cdr xs)))))
+
+  ;; An app on a slab that fits every module here. The fields are those of AmSlabConfig in order.
+  (def small-app ((mask i64)) -> int (!io !ffi)
+    (let ((cfg (fc/xalloc (abi-size "AmSlabConfig"))))
+      (words! cfg 0 (list 131072 65536 131072 131072 65536 16384 98304 65536 512 256 65536 131072 131072 2048 2048 262144 32768))
+      (let ((app (fc/c-am-create-cfg mask cfg)))
+        (fc/require! (not (= app 0)) "app")
+        (fc/xfree cfg)
+        app)))
+
+  ;; The same with module m loaded, which this frees.
+  (def app-with ((mask i64) (m (pair int i64))) -> int (!io !ffi)
+    (let ((app (small-app mask)))
+      (eq! (fc/c-am-load-bc app (car m) (cdr m)) 0 "load")
+      (fc/xfree (car m))
+      app))
+
+  ;; Answer the measure rounds of a turn that began with rc, walk its patch, commit it and give the digest of the patch.
+  (def finish ((app int) (rc i64) (pe int) (me int)) -> str (!io !ffi)
+    (let ((sum (fc/xalloc 28)))
+      (eq! (dr/drive-measures app rc pe me) 2 "patch pending")
+      (dr/inspect-patch pe sum)
+      (let ((d (cat (str (fc/rd-u32 sum 12)) "/" (digest (ffi-read-ptr pe 16) (fc/rd-u32 pe 24)))))
+        (eq! (fc/c-am-commit app (fc/rd-u64 pe 0)) 0 "commit")
+        (fc/xfree sum)
+        d)))
+
+  ;; Step app with the events in e, which this frees, to a committed patch.
+  (def turn ((app int) (e int)) -> str (!io !ffi)
+    (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rc (fc/c-am-step app (fc/ev-buf e) (fc/ev-len e) pe me))
+           (d (finish app rc pe me)))
+      (fc/xfree me) (fc/xfree pe) (fc/ev-free e)
+      d))
+
+  ;; Mount the first viewport.
+  (def mount ((app int)) -> str (!io !ffi)
+    (let ((e (fc/ev-new 256)))
+      (fc/ev-begin! e 0 0 0) (fc/ev-viewport! e 48 6240 13440 1)
+      (turn app e)))
+
+  ;; Tap the button with this key.
+  (def tap ((app int) (key i64)) -> str (!io !ffi)
+    (let ((e (fc/ev-new 256)) (b (fc/find-node app 5 key)))
+      (fc/require! (not (= b 0)) "button")
+      (fc/ev-sync! e app 0)
+      (fc/ev-ui! e 2 (fc/rd-u32 b 8) 1 0 0 (fc/c-am-ve app))
+      (turn app e)))
+
+  ;; The i59 state of app.
+  (def state ((app int)) -> int !ffi (fc/val-to-i59 (fc/c-app-u64 app 0))))
