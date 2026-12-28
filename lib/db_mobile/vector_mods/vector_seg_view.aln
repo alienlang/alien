@@ -33,7 +33,8 @@
     vseg-base-tomb-p vseg-ov-tomb-p vseg-ord-deleted-p vseg-ov-set
     vseg-read-node-pk vseg-read-token vseg-find-pk
     vseg-read-row-checked vseg-rewrite-ids
-    vseg-scalar-dist vseg-score-node vseg-search vseg-collect-live-rows
+    write-f32-lanes! write-vector-node! large-snapshot-to-str
+    vseg-scalar-dist vseg-score-node vseg-search vseg-collect-live-rows vseg-collect-live-rows-by-pk
     f64-finite-p f64-abs neg-zero-p cosine-unit-p)
 
   (import result :as res)
@@ -45,6 +46,32 @@
 
   ;; Persistent HNSW snapshot magic bytes (`ADMH` v1).
   (def ADMH-MAGIC () -> str "ADMH")
+  ;; Write the unpadded binary32 row in pairs, leaving at most one trailing lane.
+  (def write-f32-lanes! ((slab f32-vec) (i i64) (end i64) (off i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx< (fx+ i 1) end)
+       (let ((lo (f64->f32-bits (f32-vec-ref slab i)))
+             (hi (f64->f32-bits (f32-vec-ref slab (fx+ i 1)))))
+         (write-f32-lanes! slab (fx+ i 2) end (fx+ off 8)
+           (u8-vec-set-u64 out off (u64-or (u64 lo) (u64-shl (u64 hi) 32))))))
+      ((fx< i end) (u8-vec-set-u32 out off (f64->f32-bits (f32-vec-ref slab i))))
+      (t out)))
+
+  ;; Write a fixed 24-byte vector record prefix shared by ADMV and ADMH.
+  (def write-vector-node! ((out !u8-vec) (off i64) (pk i64) (ta i64) (tb i64)) -> !u8-vec
+    (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 out off pk) (fx+ off 8) ta) (fx+ off 16) tb))
+
+  ;; Copy bounded spans into a string builder when the byte-vector freeze limit is exceeded.
+  (def- append-snapshot-chunks! ((out !strbuf) (bytes u8-vec) (off i64) (n i64)) -> str
+    (if (fx>= off n) (strbuf-to-str out)
+      (let ((size (imin 1048576 (fx- n off))))
+        (append-snapshot-chunks! (strbuf-push-str! out (bytes-from-tvec bytes off size))
+          bytes (fx+ off size) n))))
+
+  ;; Preserve the string builder's 256 MiB capacity for standalone exports.
+  (def large-snapshot-to-str ((bytes u8-vec) (n i64)) -> str
+    (append-snapshot-chunks! (strbuf-new n) bytes 0 n))
+
   ;; Persistent HNSW snapshot format version (`ADMH` v1).
   (def ADMH-VERSION () -> i64 1)
   ;; Fixed 80-byte aligned header size (20 x 4-byte LE words).
@@ -1552,20 +1579,30 @@
                       ((fx= plan 1) (run-exact-topk view ov-bm mbm nil nil qv n k))
                       (t (run-filtered-graph view ov-bm mbm nil nil qv n n-live-eff matched k ef plan t ov-count)))))))))))
 
-  ;; Collect all live validated `(pk . ((tok-a . tok-b) . f32-vec))` rows from `view` skipping base+overlay tombstones.
-  (def- collect-live-loop ((view VectorSegView) (ov-bm u8-vec) (u i64) (n i64)
+  ;; Scan backward so cons yields ordinal or primary-key order without a second traversal.
+  (def- collect-live-loop ((view VectorSegView) (ov-bm u8-vec) (i i64) (sorted-off i64)
                            (acc (list (pair i64 (pair (pair i64 i64) f32-vec)))))
       -> (res/Result (list (pair i64 (pair (pair i64 i64) f32-vec))) i64)
-    (cond
-      ((fx>= u n) (res/Ok (reverse acc)))
-      ((ord-deleted-unchecked view ov-bm u) (collect-live-loop view ov-bm (fx+ u 1) n acc))
-      (t
-       (let-result ((fv (read-row-checked-unchecked view u)))
-         (let ((pk (read-node-pk-unchecked view u))
-               (tok (read-token-unchecked view u)))
-           (collect-live-loop view ov-bm (fx+ u 1) n (cons (cons pk (cons tok fv)) acc)))))))
+    (if (fx< i 0)
+      (res/Ok acc)
+      (let ((u (if (fx= sorted-off 0) i
+                 (ext-bytes-u32-at (vectorsegview-raw view) (fx+ sorted-off (fx+ 8 (fx* i 12)))))))
+        (if (ord-deleted-unchecked view ov-bm u)
+          (collect-live-loop view ov-bm (fx- i 1) sorted-off acc)
+          (match (read-row-checked-unchecked view u)
+            ((res/Err e) (res/Err e))
+            ((res/Ok fv)
+             (let ((pk (read-node-pk-unchecked view u))
+                   (tok (read-token-unchecked view u)))
+               (collect-live-loop view ov-bm (fx- i 1) sorted-off (cons (cons pk (cons tok fv)) acc)))))))))
 
-  ;; Extract all live validated entries from `view` for heap materialization, rebuild, or dirty export.
+  ;; Extract live validated entries in graph ordinal order for heap materialization or rebuild.
   (def vseg-collect-live-rows ((view VectorSegView) (ov-bm u8-vec))
       -> (res/Result (list (pair i64 (pair (pair i64 i64) f32-vec))) i64)
-    (collect-live-loop view ov-bm 0 (vsegheader-n-nodes (vectorsegview-hdr view)) nil)))
+    (collect-live-loop view ov-bm (fx- (vsegheader-n-nodes (vectorsegview-hdr view)) 1) 0 nil))
+
+  ;; Extract live validated entries in primary-key order using ADMH's checked ordinal table.
+  (def vseg-collect-live-rows-by-pk ((view VectorSegView) (ov-bm u8-vec))
+      -> (res/Result (list (pair i64 (pair (pair i64 i64) f32-vec))) i64)
+    (collect-live-loop view ov-bm (fx- (vsegheader-n-nodes (vectorsegview-hdr view)) 1)
+                       (vectorsegview-sorted-pk-off view) nil)))

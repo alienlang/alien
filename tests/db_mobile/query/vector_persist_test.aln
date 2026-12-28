@@ -108,6 +108,12 @@
           (check-ok ((idx (vs/admv-index-build 7 2 (car row) dim 16 64 pks vecs toks)))
             (roundtrip-p idx q dim n (cdr row))))))))
 
+;; Round-trip n L2 rows of one dimension in the chosen lane width.
+(def- dim-roundtrip-p ((dim i64) (n i64) (wide bool)) -> bool
+  (bind (pks vecs toks seed) (dataset n dim -50 3 1337)
+    (check-ok ((idx (vs/admv-index-build 7 2 (vc/MetricL2) dim 16 64 pks vecs toks)))
+      (roundtrip-p idx (car (random-vector dim seed)) dim n wide))))
+
 ;; Populate the sidecar and its independent shard-encoder token map from the same fixture.
 (def- fill-sidecar ((i i64) (vs vc/VecSidecar) (vecs (vec (vec f64))) (toks (map i64 vc/VecToken)))
     -> (res/Result (pair vc/VecSidecar (map i64 vc/VecToken)) vc/VecErr)
@@ -119,6 +125,8 @@
 ;; Group 1: Metric, lane width, empty snapshot and zero-rebuild shard round-trips.
 (def- g1-roundtrip-parity () -> bool
   (and (check-metrics 4 64 nil) (check-metrics 32 80 t) (check-metrics 128 60 nil)
+       ;; Partial lane groups in the f64 and f32 row writers, then a full, a partial and a single-row f32 batch.
+       (dim-roundtrip-p 7 12 t) (dim-roundtrip-p 7 12 nil) (dim-roundtrip-p 3 12 nil) (dim-roundtrip-p 33 200 nil)
        (check-ok ((emp (vs/admv-index-new 3 1 (vc/MetricL2) 16 16 64)))
          (let ((raw (vs/admv-encode emp)))
            (check-ok ((emp2 (vs/admv-decode raw)))

@@ -932,6 +932,18 @@
        (rrf-ok-p 0 0 5 3 60.0) (rrf-ok-p 0 9 5 3 60.0) (rrf-ok-p 9 0 5 1 60.0)
        (rrf-ok-p 30 30 20 5 1.7976931348623157e308)))
 
+;; Group 12: Tagged queries accept lanes up to 2^30 and reject the next binary64 value and norms below the cosine floor.
+(def- g-tagged-query-boundaries () -> bool
+  (with-ok ((empty (sidecar (vc/MetricCosine) 4))
+            (vs (put-initial empty 12 (vec 1.0 -1.0 0.0 0.0))))
+    (let ((limit (vec 1073741824.0 -1073741824.0 0.0 0.0))
+          (tagged (lambda ((q (vec f64))) -> (res/Result (list vc/VecHit) vc/VecErr)
+                    (vc/vec-search-mv-reals vs (mv-query q) 0 4 1 8 t))))
+      (and (with-ok ((got (tagged limit))) (fx= (len got) 1))
+           (same-hits-p (vc/vec-search vs limit 1 8 t nil) (tagged limit))
+           (code-is-p (tagged (vec 1073741824.0000002 0.0 0.0 0.0)) 3)
+           (code-is-p (tagged (vec 8.88e-16 0.0 0.0 0.0)) 4)))))
+
 ;; Return 0, the failing group, or an exact-filter diagnostic from group 9.
 (def main () -> i64
   (cond
@@ -947,4 +959,5 @@
          (cond ((not (fx= rank 0)) rank)
                ((not (g-lane-canonicalization)) 10)
                ((not (g-rrf-reference)) 11)
+               ((not (g-tagged-query-boundaries)) 12)
                (t 0))))))

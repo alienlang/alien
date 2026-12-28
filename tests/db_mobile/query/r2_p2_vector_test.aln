@@ -460,6 +460,21 @@
            (lambda ((count i64)) -> bool (int-error-p (vsv/vseg-search view bm count good 5 8 nil nil) err)))
          (int-error-p (vsv/vseg-search view short 0 good 5 8 nil nil) err))))
 
+;; Require the complete expected PK sequence of decoded ADMV entries.
+(def- entry-pks-p ((entries (list (pair i64 (pair vc/VecToken f32-vec)))) (pks (list i64))) -> bool
+  (cond ((null pks) (null entries)) ((null entries) nil)
+        (t (and (fx= (car (car entries)) (car pks)) (entry-pks-p (cdr entries) (cdr pks))))))
+
+;; Mapped ordinal order and heap insertion order both differ from the signed ADMV key order.
+(def- mapped-export-signed-order-p () -> bool
+  (let* ((idx (review-index (vec 9 -8 3) (vec-make 3 (vec 1.0 0.0 0.0 0.0)) 4 16 "signed-index"))
+         (vw (review-view idx "signed-export" "signed-view")))
+    (with-ok ((mapped (vc/vec-sidecar-from-mapped-view vw 4194304))
+              (mixed (vc/vec-put mapped -2 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken -2 0)))
+              (raw (vc/vec-seg-encode-checked mixed))
+              (dec (vc/vec-seg-decode raw)))
+      (entry-pks-p (cdr (cdr dec)) (list -8 -2 3 9)))))
+
 ;; Check mapped reads, bound IDs, certification, preflight, serializers, ties and Plan 2.
 (def- test-review-regressions () -> i64
   (let* ((st0 (mk-ready-full))
@@ -529,7 +544,8 @@
          (bridge (with-ok ((hits (vc/vec-search pvs (vec 0.1 0.0 0.0 0.0) 5 6 nil (mk-range-map 1 40 (map)))))
                    (and (fx= (len hits) 5) (fx= (vc/vechit-pk (car hits)) 1)))))
     (first-failure (list ok-oob ok-tid-rw ok-big-tid ok-dup-imp ok-preflight
-                         ok-ser ok-corrupt-get ties bridge (view-bounds-p pvw)) 1)))
+                         ok-ser ok-corrupt-get ties bridge (view-bounds-p pvw)
+                         (mapped-export-signed-order-p)) 1)))
 
 ;; Write word lists in wire order. These fixtures build raw snapshots independently of the production encoder.
 (def- push-u32-list ((sb !strbuf) (xs (list i64))) -> !strbuf

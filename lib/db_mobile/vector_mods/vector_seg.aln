@@ -40,7 +40,7 @@
 
   (import result :as res)
   (import macros :only (let-result))
-  (import common_util :only (imax))
+  (import common_util :only (imax imin))
   (import db.types :as dbt)
   (import db.vector :as dv)
   (import db_mobile.codec :as cd)
@@ -696,69 +696,11 @@
   (def- pks-to-po ((pks (vec i64)) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (fx>= i n) (reverse acc) (pks-to-po pks (fx+ i 1) n (cons (cons (vec-ref pks i) i) acc))))
 
-  ;; True iff `pks[i..n)` is already strictly ascending (O(n) zero-alloc check skipping list+merge-sort on encode).
-  (def- pks-strictly-asc-p ((pks (vec i64)) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fx<= (vec-ref pks i) (vec-ref pks (fx- i 1))) nil)
-      (t (pks-strictly-asc-p pks (fx+ i 1) n))))
-
-  ;; Push strictly-ascending `(pk:i64, ord:u32)` entries directly from `pks[u..n)` with zero list/pair allocation.
-  (def- push-sorted-po-asc! ((pks (vec i64)) (u i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= u n)
-      sb
-      (push-sorted-po-asc! pks (fx+ u 1) n (strbuf-push-u32! (strbuf-push-u64! sb (vec-ref pks u)) u))))
-
-  ;; Push one vector row as contiguous IEEE-754 f64 lanes (tail-rec).
-  (def- push-row-f64! ((slab f32-vec) (base i64) (j i64) (dim i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= j dim)
-      sb
-      (push-row-f64! slab base (fx+ j 1) dim (strbuf-push-f64! sb (f32-vec-ref slab (fx+ base j))))))
-
-  ;; Push contiguous f64 vector rows `u..n-1` from HNSW slab (tail-rec).
-  (def- push-vecs-f64! ((slab f32-vec) (u i64) (n i64) (dim i64) (rw i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= u n)
-      sb
-      (push-vecs-f64! slab (fx+ u 1) n dim rw (push-row-f64! slab (fx* u rw) 0 dim sb))))
-
   ;; Count total edges across fixed-stride layer-0 or upper blocks.
   (def- count-edges ((g i32-vec) (pos i64) (stride i64) (rem i64) (acc i64)) -> i64
     (if (fx<= rem 0)
       acc
       (count-edges g (fx+ pos stride) stride (fx- rem 1) (fx+ acc (i32-vec-ref g pos)))))
-
-  ;; Push node levels `u..n-1` as u8 bytes (tail-rec).
-  (def- push-levels! ((lvls i32-vec) (u i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= u n) sb (push-levels! lvls (fx+ u 1) n (strbuf-push-byte! sb (i32-vec-ref lvls u)))))
-
-  ;; Push CSR offsets `0..cnt` for `cnt` blocks starting at `base` with `stride` (u32 LE, tail-rec).
-  (def- push-csr-offs! ((g i32-vec) (base i64) (stride i64) (i i64) (cnt i64) (off i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i cnt) sb
-      (let ((off1 (fx+ off (i32-vec-ref g (fx+ base (fx* i stride))))))
-        (push-csr-offs! g base stride (fx+ i 1) cnt off1 (strbuf-push-u32! sb off1)))))
-
-  ;; Push CSR neighbor u32 arrays for `cnt` blocks starting at `base` with `stride` directly without temp strings (tail-rec).
-  (def- push-csr-nbrs! ((g i32-vec) (base i64) (stride i64) (i i64) (cnt i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i cnt) sb
-      (let* ((pos (fx+ base (fx* i stride))) (deg (i32-vec-ref g pos))
-             ((sb1 !strbuf) (if (fx> deg 0) (push-i32-slice! g (fx+ pos 1) (fx+ (fx+ pos 1) deg) sb) sb)))
-        (push-csr-nbrs! g base stride (fx+ i 1) cnt sb1))))
-
-  ;; Push `node_pks` table `(pk:i64, tok_a:i64, tok_b:i64)` for ordinals `u..n-1` (tail-rec).
-  (def- push-node-pks! ((pks (vec i64)) (toks (vec vc/VecToken)) (u i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= u n)
-      sb
-      (let* ((tk (vec-ref toks u))
-             ((sb1 !strbuf) (strbuf-push-u64! sb (vec-ref pks u)))
-             ((sb2 !strbuf) (strbuf-push-u64! sb1 (vc/vectoken-a tk)))
-             ((sb3 !strbuf) (strbuf-push-u64! sb2 (vc/vectoken-b tk))))
-        (push-node-pks! pks toks (fx+ u 1) n sb3))))
-
-  ;; Push sorted `(pk:i64, ord:u32)` pairs (tail-rec).
-  (def- push-sorted-po! ((ps (list (pair i64 i64))) (sb !strbuf)) -> !strbuf
-    (if (null ps) sb
-      (let ((p (car ps)))
-        (push-sorted-po! (cdr ps) (strbuf-push-u32! (strbuf-push-u64! sb (car p)) (cdr p))))))
 
   ;; Pack one byte of tombstone bitmap at base ordinal `u0` (tail-rec).
   (def- pack-tomb-byte ((tomb (map i64 bool)) (u0 i64) (n i64) (bit i64) (acc i64)) -> i64
@@ -767,26 +709,174 @@
         (pack-tomb-byte tomb u0 n (fx+ bit 1)
                         (if (and (fx< u n) (has tomb u)) (fxor acc (fxshl 1 bit)) acc)))))
 
-  ;; Push tombstone bitmap bytes `bi..nbytes-1` (tail-rec).
-  (def- push-tomb-bytes! ((tomb (map i64 bool)) (bi i64) (nbytes i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= bi nbytes) sb
-      (push-tomb-bytes! tomb (fx+ bi 1) nbytes n
-                        (strbuf-push-byte! sb (pack-tomb-byte tomb (fxshl bi 3) n 0 0)))))
+  ;; Write a header pair whose high word can use all 32 bits.
+  (def- write-admh-wide! ((out !u8-vec) (off i64) (lo i64) (hi i64)) -> !u8-vec
+    (u8-vec-set-u64 out off (u64-or (u64 lo) (u64-shl (u64 hi) 32))))
 
-  ;; Push the 80-byte `ADMH` v1 snapshot header into sb.
-  (def- push-admv-header! ((sb !strbuf) (tid i64) (cid i64) (dim i64) (mcode i64) (m i64) (ef i64)
-                           (ml i64) (ep i64) (n i64) (nlive i64) (voff i64) (goff i64)
-                           (poff i64) (toff i64) (flags i64) (prng i64) (utot i64)) -> !strbuf
-    (let* (((s1 !strbuf) (strbuf-push-u32! (strbuf-push-str! sb (ADMH-MAGIC)) (ADMV-SNAP-VERSION)))
-           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 tid) cid))
-           ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 dim) mcode))
-           ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 m) ef))
-           ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s4 (i32->u32 ml)) (i32->u32 ep)))
-           ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 n) nlive))
-           ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s6 voff) goff))
-           ((s8 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s7 poff) toff))
-           ((s9 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s8 flags) (i32->u32 prng))))
-      (strbuf-push-u32! (strbuf-push-u32! s9 utot) 0)))
+  ;; Write the fixed header words in little-endian order.
+  (def- write-admh-header! ((out !u8-vec) (tid i64) (cid i64) (dim i64) (mcode i64) (m i64) (ef i64)
+                            (ml i64) (ep i64) (n i64) (nlive i64) (voff i64) (goff i64)
+                            (poff i64) (toff i64) (flags i64) (prng i64) (utot i64)) -> !u8-vec
+    (let* (((out0 !u8-vec) (u8-vec-set-u32 out 72 utot))
+           ((out1 !u8-vec) (write-admh-wide! out0 64 flags prng))
+           ((out2 !u8-vec) (u8-vec-set-u64 out1 56 (fxor poff (fxshl toff 32))))
+           ((out3 !u8-vec) (u8-vec-set-u64 out2 48 (fxor voff (fxshl goff 32))))
+           ((out4 !u8-vec) (u8-vec-set-u64 out3 40 (fxor n (fxshl nlive 32))))
+           ((out5 !u8-vec) (write-admh-wide! out4 32 (i32->u32 ml) (i32->u32 ep)))
+           ((out6 !u8-vec) (u8-vec-set-u64 out5 24 (fxor m (fxshl ef 32))))
+           ((out7 !u8-vec) (u8-vec-set-u64 out6 16 (fxor dim (fxshl mcode 32))))
+           ((out8 !u8-vec) (write-admh-wide! out7 8 tid cid)))
+      (u8-vec-set-u64 out8 0 (fxor 1213023297 (fxshl (ADMV-SNAP-VERSION) 32)))))
+
+  ;; Consume the affine byte vector once the snapshot and checksum are final.
+  (def- freeze-admh! ((out !u8-vec) (n i64)) -> str
+    (bytes-from-tvec out 0 n))
+
+  ;; Widen the binary32 lanes into the unpadded binary64 row, four at a time.
+  ;; Grouped stores share the index and bounds work that a one-lane loop repeats.
+  (def- write-admh-f64-row! ((slab f32-vec) (i i64) (end i64) (off i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx< (fx+ i 3) end)
+       (let* (((o0 !u8-vec) (u8-vec-set-u64 out off (f64->bits (f32-vec-ref slab i))))
+              ((o1 !u8-vec) (u8-vec-set-u64 o0 (fx+ off 8) (f64->bits (f32-vec-ref slab (fx+ i 1)))))
+              ((o2 !u8-vec) (u8-vec-set-u64 o1 (fx+ off 16) (f64->bits (f32-vec-ref slab (fx+ i 2))))))
+         (write-admh-f64-row! slab (fx+ i 4) end (fx+ off 32)
+           (u8-vec-set-u64 o2 (fx+ off 24) (f64->bits (f32-vec-ref slab (fx+ i 3)))))))
+      ((fx< i end)
+       (write-admh-f64-row! slab (fx+ i 1) end (fx+ off 8)
+         (u8-vec-set-u64 out off (f64->bits (f32-vec-ref slab i)))))
+      (t out)))
+
+  ;; Read two adjacent binary32 lanes as one little-endian word.
+  (defmacro f32-lane-pair (slab i j)
+    `(u64-or (u64 (f64->f32-bits (f32-vec-ref ,slab ,i)))
+             (u64-shl (u64 (f64->f32-bits (f32-vec-ref ,slab ,j))) 32)))
+
+  ;; Store narrow rows four lanes at a time without temporary strings. One loop crosses both lanes and rows: `stop`
+  ;; ends the current source row, and `gap` skips its padding.
+  (def- write-admh-f32-lanes! ((slab f32-vec) (i i64) (stop i64) (off i64) (end i64) (gap i64)
+                               (rw i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx< (fx+ i 3) stop)
+       (let (((o1 !u8-vec) (u8-vec-set-u64 out off (f32-lane-pair slab i (fx+ i 1)))))
+         (write-admh-f32-lanes! slab (fx+ i 4) stop (fx+ off 16) end gap rw
+           (u8-vec-set-u64 o1 (fx+ off 8) (f32-lane-pair slab (fx+ i 2) (fx+ i 3))))))
+      ((fx< (fx+ i 1) stop)
+       (write-admh-f32-lanes! slab (fx+ i 2) stop (fx+ off 8) end gap rw
+         (u8-vec-set-u64 out off (f32-lane-pair slab i (fx+ i 1)))))
+      ((fx< i stop)
+       (write-admh-f32-lanes! slab (fx+ i 1) stop (fx+ off 4) end gap rw
+         (u8-vec-set-u32 out off (f64->f32-bits (f32-vec-ref slab i)))))
+      ((fx>= off end) out)
+      (t (write-admh-f32-lanes! slab (fx+ i gap) (fx+ stop rw) off end gap rw out))))
+
+  ;; Copy each wide row through its own string.
+  (def- write-admh-f32-rows! ((slab f32-vec) (base i64) (off i64) (end i64) (dim i64)
+                              (rw i64) (width i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= off end) out
+      (write-admh-f32-rows! slab (fx+ base rw) (fx+ off width) end dim rw width
+        (u8-vec-copy-str out off (bytes-from-tvec slab base dim)))))
+
+  ;; Copy up to 24 padded rows at once into the part of the section after their destination, then close the gaps with
+  ;; one blit. Later rows overwrite the staged bytes. The last few rows have no room to stage, so copy them singly.
+  (def- write-admh-f32-batches! ((slab f32-vec) (base i64) (off i64) (end i64) (dim i64)
+                                 (rw i64) (width i64) (out !u8-vec)) -> !u8-vec
+    (let* ((pitch (fxshl rw 2))
+           (rows (imin 24 (fx/ (fx- end off) (fx+ width pitch)))))
+      (if (fx< rows 3)
+        (write-admh-f32-rows! slab base off end dim rw width out)
+        (let* ((next (fx+ off (fx* rows width)))
+               (span (fx* rows rw))
+               ((staged !u8-vec) (u8-vec-copy-str out next (bytes-from-tvec slab base span))))
+          (write-admh-f32-batches! slab (fx+ base span) next end dim rw width
+            (u8-vec-blit-2d staged off width staged next pitch width rows))))))
+
+  ;; Write the packed binary32 section with the fastest writer measured for the row width.
+  (def- write-admh-f32! ((slab f32-vec) (off i64) (end i64) (dim i64) (rw i64) (width i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= off end) out)
+      ((fx<= dim 20) (write-admh-f32-lanes! slab 0 dim off end (fx- rw dim) rw out))
+      ((fx<= dim 100) (write-admh-f32-batches! slab 0 off end dim rw width out))
+      (t (write-admh-f32-rows! slab 0 off end dim rw width out))))
+
+  ;; Write the packed binary64 section, skipping the padded lanes in the source.
+  (def- write-admh-f64! ((slab f32-vec) (base i64) (off i64) (end i64) (dim i64)
+                        (rw i64) (width i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= off end) out
+      (write-admh-f64! slab (fx+ base rw) (fx+ off width) end dim rw width
+        (write-admh-f64-row! slab base (fx+ base dim) off out))))
+
+  ;; Write nonzero node levels before the CSR graph.
+  (def- write-admh-levels! ((lvls i32-vec) (i i64) (n i64) (off i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i n) out
+      (let ((lvl (i32-vec-ref lvls i)))
+        (write-admh-levels! lvls (fx+ i 1) n off
+          (if (fx= lvl 0) out (u8-vec-set out (fx+ off i) lvl))))))
+
+  ;; Interleave cumulative offsets and edge runs in one affine traversal of a CSR layer.
+  (def- write-admh-csr! ((g i32-vec) (base i64) (stride i64) (rem i64) (off i64)
+                         (nbr i64) (start i64) (edge i64) (end i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx< (fx+ edge 1) end)
+       (let ((pair (fxor (i32-vec-ref g edge) (fxshl (i32-vec-ref g (fx+ edge 1)) 32))))
+         (write-admh-csr! g base stride rem off (fx+ nbr 8) start (fx+ edge 2) end
+           (u8-vec-set-u64 out nbr pair))))
+      ((fx< edge end)
+       (write-admh-csr! g base stride rem off (fx+ nbr 4) start (fx+ edge 1) end
+         (u8-vec-set-u32 out nbr (i32-vec-ref g edge))))
+      ((fx<= rem 0) out)
+      (t
+       (let* ((first (fx+ base 1))
+              (degree (i32-vec-ref g base))
+              (count (fx+ (fxshr (fx- nbr start) 2) degree)))
+         (write-admh-csr! g (fx+ base stride) stride (fx- rem 1) (fx+ off 4) nbr start first (fx+ first degree)
+           (u8-vec-set-u32 out off count))))))
+
+  ;; Write the sorted PK index for nodes whose ordinal order differs.
+  (def- write-admh-pks! ((ps (list (pair i64 i64))) (off i64) (out !u8-vec)) -> !u8-vec
+    (if (null ps) out
+      (let ((p (car ps)))
+        (write-admh-pks! (cdr ps) (fx+ off 12)
+          (u8-vec-set-u32 (u8-vec-set-u64 out off (car p)) (fx+ off 8) (cdr p))))))
+
+  ;; Write node records and the PK index, sorting the index only when ordinal order differs.
+  (def- write-admh-nodes! ((pks (vec i64)) (toks (vec vc/VecToken)) (i i64) (n i64)
+                           (off i64) (sorted i64) (prev i64) (asc bool) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i n)
+      (if asc out (write-admh-pks! (su/merge-sort-by (pks-to-po pks 0 n nil) cmp-po) sorted out))
+      (let* ((tok (vec-ref toks i))
+             (pk (vec-ref pks i))
+             (ordered (and asc (or (fx= i 0) (fx> pk prev))))
+             ((out1 !u8-vec) (vsv/write-vector-node! out off pk (vc/vectoken-a tok) (vc/vectoken-b tok))))
+        (write-admh-nodes! pks toks (fx+ i 1) n (fx+ off 24) sorted pk ordered
+          (if ordered
+            (let ((at (fx+ sorted (fx* i 12))))
+              (u8-vec-set-u32 (u8-vec-set-u64 out1 at pk) (fx+ at 8) i))
+            out1)))))
+
+  ;; Write the tombstone bitmap for an index with deletions.
+  (def- write-admh-tombs! ((tomb (map i64 bool)) (bi i64) (end i64) (n i64)
+                           (off i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= bi end) out
+      (write-admh-tombs! tomb (fx+ bi 1) end n off
+        (u8-vec-set out (fx+ off bi) (pack-tomb-byte tomb (fxshl bi 3) n 0 0)))))
+
+  ;; Write the graph, PK tables and tombstones, leaving all section padding zero.
+  (def- write-admh-tail! ((idx AdmvIndex) (g i32-vec) (n i64) (b0 i64) (up-base i64) (up-stride i64)
+                          (utot i64) (goff i64) (lvl-pad i64) (e0 i64) (poff i64) (toff i64) (tbytes i64)
+                          (out !u8-vec)) -> !u8-vec
+    (let* ((pks (admvindex-pks idx))
+           (csr (fx+ goff lvl-pad))
+           (nbr (fx+ csr (fxshl (fx+ n 1) 2)))
+           (up-off (fx+ nbr (fxshl e0 2)))
+           ((out1 !u8-vec) (write-admh-levels! (admvindex-levels idx) 0 n goff out))
+           (up-nbr (fx+ up-off (fxshl (fx+ utot 1) 2)))
+           ((out2 !u8-vec) (write-admh-csr! g 0 b0 n (fx+ csr 4) nbr nbr 0 0 out1))
+           ((out3 !u8-vec) (write-admh-csr! g up-base up-stride utot (fx+ up-off 4) up-nbr up-nbr 0 0 out2))
+           (sorted (fx+ poff (fx* n 24)))
+           ((out4 !u8-vec) (write-admh-nodes! pks (admvindex-tokens idx) 0 n poff sorted 0 t out3)))
+      (if (fx= (map-len (admvindex-tombstones idx)) 0) out4
+        (write-admh-tombs! (admvindex-tombstones idx) 0 tbytes n toff out4))))
 
   ;; Serialize ADMH v1 directly into a pre-sized buffer with an f32 or f64 vector payload.
   (def- admv-encode-impl ((idx0 AdmvIndex) (flags i64)) -> str
@@ -811,7 +901,8 @@
                (e0 (count-edges g 0 b0 n 0))
                (eu (count-edges g up-base up-stride utot 0))
                (voff (ADMV-HDR-BYTES))
-               (vbytes (fx* n (fx* dim (if (fx= flags (ADMV-FLAG-F64)) 8 4))))
+               (stride (fx* dim (if (fx= flags (ADMV-FLAG-F64)) 8 4)))
+               (vbytes (fx* n stride))
                (goff (align8 (fx+ voff vbytes)))
                (lvl-pad (align4 n))
                (gbytes (fx+ lvl-pad (fx* 4 (fx+ (fx+ n 1) (fx+ e0 (fx+ (fx+ utot 1) eu))))))
@@ -820,21 +911,25 @@
                (toff (align8 (fx+ poff pbytes)))
                (tbytes (fxshr (fx+ n 7) 3))
                (body-len (fx+ toff tbytes))
-               ((sb0 !strbuf)
-                (push-admv-header! (strbuf-new (fx+ body-len 4))
+               (size (fx+ body-len 4))
+               (small (fx< size 67108864))
+               ((out !u8-vec)
+                (write-admh-header! (u8-vec-make (if small (fx+ body-len 8) size) 0)
                   (admvindex-tid idx) (admvindex-col-id idx) dim
                   (metric->code (admvindex-metric idx)) m ef ml ep n
                   (admvindex-base-live idx) voff goff poff toff flags
-                  (admvindex-prng-state idx) utot))
+                  (i32->u32 (admvindex-prng-state idx)) utot))
                (slab (dv/hnsw-flat h))
+               (end (fx+ voff vbytes))
                (rw (padded-rw dim))
-               ((sb1 !strbuf) (if (fx= flags (ADMV-FLAG-F32))
-                                (push-vecs-f32! slab 0 n dim rw sb0)
-                                (push-vecs-f64! slab 0 n dim rw sb0)))
-               ((body !strbuf) (push-admv-tail! idx g n b0 up-base up-stride utot
-                                   (fx+ voff vbytes) goff lvl-pad gbytes poff pbytes toff tbytes sb1))
-               (crc (let ((unsealed (strbuf-to-str body))) (bytes-crc32c unsealed 0 body-len))))
-          (strbuf-to-str (strbuf-push-u32! body crc))))))
+               ((vecs !u8-vec) (if (fx= flags (ADMV-FLAG-F32))
+                                 (write-admh-f32! slab voff end dim rw stride out)
+                                 (write-admh-f64! slab 0 voff end dim rw stride out)))
+               ((body !u8-vec) (write-admh-tail! idx g n b0 up-base up-stride utot goff lvl-pad e0 poff toff tbytes vecs))
+               (crc (crc32c-u8-vec 0 body 0 body-len))
+               ((sealed !u8-vec) (u8-vec-set-u32 body body-len crc)))
+          (if small (freeze-admh! sealed size)
+            (vsv/large-snapshot-to-str sealed size))))))
 
   ;; Encode base HNSW shard + tombstones ONLY (without compacting live delta) into `ADMH` v1 snapshot bytes.
   (def admv-encode-base-only ((idx AdmvIndex)) -> str (admv-encode-impl idx (ADMV-FLAG-F32)))
@@ -1319,49 +1414,6 @@
       ((fx>= i n) acc)
       ((has tomb i) (build-tok-map pks toks tomb (fx+ i 1) n acc))
       (t (build-tok-map pks toks tomb (fx+ i 1) n (put acc (vec-ref pks i) (vec-ref toks i))))))
-
-  ;; Push `rem` f32 rows of `dim-b` bytes strided by `rw-b` from chunk `ch` into `sb` via zero-alloc `strbuf-push-slice!`.
-  (def- push-f32-chunk! ((ch str) (off i64) (rem i64) (rw-b i64) (dim-b i64) (sb !strbuf)) -> !strbuf
-    (if (fx<= rem 0)
-      sb
-      (push-f32-chunk! ch (fx+ off rw-b) (fx- rem 1) rw-b dim-b
-                       (strbuf-push-slice! sb ch off (fx+ off dim-b)))))
-
-  ;; Push `g[p..end)` i32 neighbor ordinals directly into `sb` as LE u32 (zero temp string allocations).
-  (def- push-i32-slice! ((g i32-vec) (p i64) (end i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= p end)
-      sb
-      (push-i32-slice! g (fx+ p 1) end (strbuf-push-u32! sb (i32-vec-ref g p)))))
-
-  ;; Copy batches of f32 rows, skipping the padding in each slab row.
-  (def- push-vecs-f32! ((slab f32-vec) (u i64) (n i64) (dim i64) (rw i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= u n)
-      sb
-      (let* ((rem (fx- n u))
-             (batch (if (fx< rem 64) rem 64))
-             (span (fx+ (fx* (fx- batch 1) rw) dim))
-             (chunk (bytes-from-tvec slab (fx* u rw) span)))
-        (push-vecs-f32! slab (fx+ u batch) n dim rw
-          (push-f32-chunk! chunk 0 batch (fxshl rw 2) (fxshl dim 2) sb)))))
-
-  ;; Append the padding, graph CSR, PK tables and tombstones to the output buffer.
-  (def- push-admv-tail! ((idx AdmvIndex) (g i32-vec) (n i64) (b0 i64) (up-base i64) (up-stride i64)
-                          (utot i64) (v-end i64) (goff i64) (lvl-pad i64) (gbytes i64)
-                          (poff i64) (pbytes i64) (toff i64) (tbytes i64) (sb !strbuf)) -> !strbuf
-    (let* ((pks (admvindex-pks idx))
-           ((tb0 !strbuf) (su/push-zeros! sb (fx- goff v-end)))
-           ((tb1 !strbuf) (su/push-zeros! (push-levels! (admvindex-levels idx) 0 n tb0) (fx- lvl-pad n)))
-           ((tb2 !strbuf) (push-csr-offs! g 0 b0 0 n 0 (strbuf-push-u32! tb1 0)))
-           ((tb3 !strbuf) (push-csr-nbrs! g 0 b0 0 n tb2))
-           ((tb4 !strbuf) (push-csr-offs! g up-base up-stride 0 utot 0 (strbuf-push-u32! tb3 0)))
-           ((tb5 !strbuf) (push-csr-nbrs! g up-base up-stride 0 utot tb4))
-           ((tb6 !strbuf) (su/push-zeros! tb5 (fx- poff (fx+ goff gbytes))))
-           ((tb7 !strbuf) (push-node-pks! pks (admvindex-tokens idx) 0 n tb6))
-           ((tb8 !strbuf) (if (or (fx<= n 1) (pks-strictly-asc-p pks 1 n))
-                            (push-sorted-po-asc! pks 0 n tb7)
-                            (push-sorted-po! (su/merge-sort-by (pks-to-po pks 0 n nil) cmp-po) tb7)))
-           ((tb9 !strbuf) (su/push-zeros! tb8 (fx- toff (fx+ poff pbytes)))))
-      (push-tomb-bytes! (admvindex-tombstones idx) 0 tbytes n tb9)))
 
   ;; Reopen an `ADMH` snapshot through the legacy `admv-decode` name.
   (def admv-decode ((raw str)) -> (res/Result AdmvIndex vc/VecErr)
