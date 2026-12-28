@@ -871,7 +871,7 @@
                  (list (linux-full-link clang work-dir d c-file bin release nil))))))
 
 ;; Compile the Alien host that every configuration is checked with.
-(def- build-app-host ((work-dir str) (clang str)) -> i64 (!exec !io)
+(def- build-app-host ((work-dir str) (clang str)) -> i64 (!exec !io !fs-ro)
   (if (and (abi/check-app clang nil) (abi/check-app clang t)) nil (error "app host ABI check failed"))
   (must-exec (abi/slab-argv "build/alien" (linux-host-target) (cat work-dir "/app_abi.o")) "alien app slab ABI")
   (must-exec (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" (linux-host-target) "-O2"
@@ -893,7 +893,7 @@
   (run-measured-apps id (link-c11-hosts id clang work-dir d c-file)))
 
 ;; Assemble each configuration from the same sources as the full link trials.
-(def- build-linux-c11-libs ((work-dir str) (clang str)) -> i64 (!exec !fs !io)
+(def- build-linux-c11-libs ((work-dir str) (clang str)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((d0 (cat work-dir "/rt_o0"))
          (d2 (cat work-dir "/rt_o2"))
          (_ (must-exec (list "mkdir" "-p" d0 d2) "mkdir rt libs"))

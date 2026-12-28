@@ -1,0 +1,777 @@
+;;; Live header inspection without generating a C translation unit or assertion.
+(module abi.header_check
+  (import sh :as sh)
+  (export check-app check-engine check-anim check-edit
+          compiler resolve-clang-with record-ok macros-ok enum-ok fns-ok
+          clock-monotonic-ok timespec-ok clockid-ok host-prototypes
+          anim-slots edit-slots anim-leaves edit-leaves)
+
+  ;; True iff `needle` occurs anywhere inside `hay`.
+  (def- has-sub ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; Split `src` on LF bytes into a list of line strings.
+  (def- split-lines-loop ((src str) (pos i64) (acc (list str))) -> (list str)
+    (let ((nl (string-find src "\n" pos)))
+      (if (fx< nl 0)
+        (reverse (cons (sub src pos (len src)) acc))
+        (split-lines-loop src (fx+ nl 1) (cons (sub src pos nl) acc)))))
+
+  ;; Split `src` on LF bytes; empty input yields nil.
+  (def- split-lines ((src str)) -> (list str)
+    (if (fx= (len src) 0) nil (split-lines-loop src 0 nil)))
+
+  ;; True iff byte `c` is ASCII whitespace (space, tab, LF, CR).
+  (def- ws-byte? ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+  ;; Split `src` on runs of ASCII whitespace into non-empty tokens.
+  (def- split-ws-loop ((src str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (if (fx>= start 0) (cons (sub src start n) acc) acc)))
+      ((ws-byte? (byte src i))
+       (split-ws-loop src (fx+ i 1) n -1 (if (fx>= start 0) (cons (sub src start i) acc) acc)))
+      (t (split-ws-loop src (fx+ i 1) n (if (fx>= start 0) start i) acc))))
+
+  ;; Tokenize `src` by ASCII whitespace without importing lib/str.
+  (def- split-ws ((src str)) -> (list str)
+    (split-ws-loop src 0 (len src) -1 nil))
+
+  ;; Trim leading ASCII whitespace index.
+  (def- trim-l ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte? (byte s i))) (trim-l s (fx+ i 1) n) i))
+
+  ;; Trim trailing ASCII whitespace index.
+  (def- trim-r ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-byte? (byte s (fx- hi 1)))) (trim-r s lo (fx- hi 1)) hi))
+
+  ;; Strip leading and trailing ASCII whitespace.
+  (def- trim ((s str)) -> str
+    (let* ((n (len s)) (lo (trim-l s 0 n)) (hi (trim-r s lo n)))
+      (sub s lo hi)))
+
+  ;; True iff `s` starts with prefix `pfx`.
+  (def- starts-with? ((s str) (pfx str)) -> bool
+    (let ((np (len pfx)))
+      (and (fx<= np (len s)) (equal (sub s 0 np) pfx))))
+
+  ;; True iff `s` ends with suffix `sfx`.
+  (def- ends-with? ((s str) (sfx str)) -> bool
+    (let ((ns (len s)) (np (len sfx)))
+      (and (fx<= np ns) (equal (sub s (fx- ns np) ns) sfx))))
+
+  ;; Emit an optional failure diagnostic and always return nil.
+  (def- fail-msg ((diag bool) (msg str)) -> bool !io
+    (if diag (print-err (cat "[FAIL] header_check: " msg)) nil)
+    nil)
+
+  ;; Strip matching outer parentheses and whitespace around a macro value.
+  (def- strip-parens ((s str)) -> str
+    (let ((t1 (trim s)))
+      (if (and (fx>= (len t1) 2) (fx= (byte t1 0) 40) (fx= (byte t1 (fx- (len t1) 1)) 41))
+        (strip-parens (sub t1 1 (fx- (len t1) 1)))
+        t1)))
+
+  ;; Strip trailing C integer literal suffix characters (u, U, l, L).
+  (def- strip-int-suffix ((s str) (hi i64)) -> str
+    (if (fx<= hi 0)
+      ""
+      (let ((c (byte s (fx- hi 1))))
+        (if (or (fx= c 85) (fx= c 117) (fx= c 76) (fx= c 108))
+          (strip-int-suffix s (fx- hi 1))
+          (sub s 0 hi)))))
+
+  ;; Return digit value in `base` (2, 8, 10, or 16), or -1 if invalid for `base`.
+  (def- digit-val ((c i64) (base i64)) -> i64
+    (let ((d (cond
+               ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+               ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+               ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+               (t -1))))
+      (if (and (fx>= d 0) (fx< d base)) d -1)))
+
+  ;; Parse unsigned digits in `s[i..n)` in `base`, failing closed on invalid digit or 61-bit fixnum overflow.
+  (def- parse-base-loop ((s str) (i i64) (n i64) (base i64) (max-div i64) (max-rem i64) (acc i64))
+    -> (? i64)
+    (if (fx>= i n)
+      acc
+      (let ((d (digit-val (byte s i) base)))
+        (cond
+          ((fx< d 0) nil)
+          ((or (fx> acc max-div) (and (fx= acc max-div) (fx> d max-rem))) nil)
+          (t (parse-base-loop s (fx+ i 1) n base max-div max-rem (fx+ (fx* acc base) d)))))))
+
+  ;; Parse a C integer literal (0x hex, 0b bin, leading-0 octal, decimal; optional sign and u/l suffixes)
+  ;; with strict digit validation and overflow rejection at Alien's 61-bit signed fixnum max (1152921504606846975).
+  (def- parse-c-int ((raw str)) -> (? i64)
+    (let* ((s0 (strip-parens raw))
+           (neg (and (fx> (len s0) 0) (fx= (byte s0 0) 45)))
+           (s1 (if neg (trim (sub s0 1 (len s0))) s0))
+           (s2 (strip-int-suffix s1 (len s1)))
+           (n (len s2)))
+      (if (fx= n 0)
+        nil
+        (let* ((c0 (byte s2 0))
+               (c1 (if (fx> n 1) (byte s2 1) 0))
+               (v (cond
+                    ((and (fx> n 2) (fx= c0 48) (or (fx= c1 120) (fx= c1 88)))
+                     (parse-base-loop s2 2 n 16 72057594037927935 15 0))
+                    ((and (fx> n 2) (fx= c0 48) (or (fx= c1 98) (fx= c1 66)))
+                     (parse-base-loop s2 2 n 2 576460752303423487 1 0))
+                    ((and (fx>= n 2) (fx= c0 48))
+                     (parse-base-loop s2 1 n 8 144115188075855871 7 0))
+                    (t (parse-base-loop s2 0 n 10 115292150460684697 5 0)))))
+          (cond
+            ((null v) nil)
+            (neg (fx- 0 v))
+            (t v))))))
+
+  ;; True iff byte `c` is uppercase ASCII A-Z; returns lowercase code.
+  (def- ascii-lower-byte ((c i64)) -> i64
+    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+  ;; Check whether `hay` contains lowercase `needle` case-insensitively.
+  (def- has-sub-ci-at? ((hay str) (needle str) (i i64) (j i64) (nn i64)) -> bool
+    (cond
+      ((fx>= j nn) t)
+      ((fx= (ascii-lower-byte (byte hay (fx+ i j))) (byte needle j))
+       (has-sub-ci-at? hay needle i (fx+ j 1) nn))
+      (t nil)))
+
+  ;; Scan `hay` for case-insensitive occurrence of lowercase `needle`.
+  (def- has-sub-ci-loop ((hay str) (needle str) (i i64) (limit i64) (nn i64)) -> bool
+    (cond
+      ((fx> i limit) nil)
+      ((has-sub-ci-at? hay needle i 0 nn) t)
+      (t (has-sub-ci-loop hay needle (fx+ i 1) limit nn))))
+
+  ;; True iff lowercase `needle` appears in `hay` ignoring ASCII case.
+  (def- has-sub-ci? ((hay str) (needle str)) -> bool
+    (let ((nh (len hay)) (nn (len needle)))
+      (if (fx< nh nn) nil (has-sub-ci-loop hay needle 0 (fx- nh nn) nn))))
+
+  ;; True iff running `cc --version` succeeds and identifies the compiler as Clang.
+  (def- is-clang? ((cc str)) -> bool (!exec)
+    (if (equal cc "")
+      nil
+      (let ((r (sh/exec-cmd (list cc "--version") "")))
+        (and (fx= (at r 0) 0)
+             (or (has-sub-ci? (at r 1) "clang") (has-sub-ci? (at r 2) "clang"))))))
+
+  ;; Resolve a Clang compiler from `cc`, `clang-env`, or `path-clang`, failing clearly otherwise.
+  (def resolve-clang-with ((cc str) (clang-env (? str)) (path-clang (? str)) (diag bool)) -> str (!io !exec)
+    (cond
+      ((is-clang? cc) cc)
+      ((and (not (null clang-env)) (not (equal clang-env "")) (is-clang? clang-env)) clang-env)
+      ((and (not (null path-clang)) (not (equal path-clang "")) (is-clang? path-clang)) path-clang)
+      (t (if diag
+           (print-err (cat "[FAIL] header_check requires clang; found " (if (equal cc "") "<none>" cc)))
+           nil)
+         "")))
+
+  ;; Use Clang inspection when the caller is cc/gcc, with an explicit fail-closed diagnostic.
+  (def compiler ((cc str)) -> str (!fs-ro !exec !io)
+    (if (is-clang? cc)
+      cc
+      (resolve-clang-with cc (sh/getenv "CLANG") (sh/which "clang") t)))
+
+  ;; Find the last typedef beginning before the named record's closing declaration.
+  (def- last-typedef ((src str) (pos i64) (end i64) (last i64)) -> i64
+    (let ((n (string-find src "typedef struct" pos)))
+      (if (or (fx< n 0) (fx> n end)) last (last-typedef src (fx+ n 1) end n))))
+
+  ;; Resolve Clang's anonymous-record location from the live header, not a copied layout.
+  (def- record-key ((path str) (name str)) -> str !fs-ro
+    (let* ((src (read-file path)) (end (string-find src (cat "} " name ";") 0))
+           (start (if (fx< end 0) -1 (last-typedef src 0 end -1))))
+      (if (fx< start 0) "missing-record"
+        (cat "struct (unnamed at " path ":" (str (len (split-lines (cat (sub src 0 start) "x")))) ":"))))
+
+  ;; Extract exactly the record beginning with key from the compiler's layout dump.
+  (def- block ((dump str) (key str)) -> str
+    (let ((start (string-find dump key 0)))
+      (if (fx< start 0) ""
+        (let ((end (string-find dump "*** Dumping AST Record Layout" start)))
+          (sub dump start (if (fx< end 0) (len dump) end))))))
+
+  ;; Normalize whitespace in each dump line, retaining offsets and declared field types.
+  (def- normalize ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (normalize (cdr lines) (cons (string-join (split-ws (car lines)) " ") acc))))
+
+  ;; Compare finite expected field facts against normalized output, naming any mismatch.
+  (def- all-present-diag ((lines (list str)) (want (list str)) (kind str) (diag bool)) -> bool !io
+    (if (null want)
+      t
+      (let ((fact (car want)))
+        (if (null (member fact lines))
+          (fail-msg diag (cat kind " mismatch: missing '" fact "'"))
+          (all-present-diag lines (cdr want) kind diag)))))
+
+  ;; Require every field fact and the total record size in the live compiler dump.
+  (def record-ok ((dump str) (key str) (size i64) (fields (list str)) (label str) (diag bool)) -> bool !io
+    (let* ((b (block dump key)) (ls (normalize (split-lines b) nil)))
+      (cond
+        ((equal b "") (fail-msg diag (cat "missing record layout for " label " (" key ")")))
+        ((not (has-sub b (cat "[sizeof=" (str size) ",")))
+         (fail-msg diag (cat "record size mismatch for " label ": expected sizeof=" (str size))))
+        (t (all-present-diag ls fields (cat "record field " label) diag)))))
+
+  ;; Run Clang on the existing checked-in ABI adapter, never on synthesized C.
+  (def- dump ((cc str) (flags (list str)) (options (list str))) -> str (!exec !io)
+    (if (equal cc "")
+      ""
+      (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-Iext/touch/core" "-Iext/touch/ios")
+                                    flags options (list "tests/touch/touch_test_abi.c")) "")))
+        (if (fx= (at r 0) 0)
+          (at r 1)
+          (progn (print-err (cat "[FAIL] live ABI header inspection: " (at r 2))) "")))))
+
+  ;; Verify the envelope offsets and widths shared by the hosted drivers.
+  (def- envelopes ((d str)) -> bool (!fs-ro !io)
+    (and
+      (record-ok d (record-key "ext/touch/core/am_aot_rt.h" "AmPatchEnvelope") 72
+        (list "0 | uint64_t pending_token" "16 | const uint8_t * patch_bytes" "24 | uint32_t patch_len")
+        "AmPatchEnvelope" t)
+      (record-ok d (record-key "ext/touch/core/am_aot_rt.h" "AmMeasureEnvelope") 32
+        (list "0 | uint64_t pending_token" "8 | uint32_t measure_env_gen" "12 | uint16_t round"
+              "16 | const uint8_t * ammq_bytes" "24 | uint32_t ammq_len")
+        "AmMeasureEnvelope" t)
+      (record-ok d (record-key "ext/touch/core/am_runtime.h" "AmEvRec") 64
+        (list "0 | uint8_t kind" "4 | uint32_t target_node_id" "8 | uint32_t handler_id"
+              "12 | uint32_t timestamp_ms" "16 | int64_t arg0" "24 | int32_t arg1"
+              "28 | int32_t arg2" "32 | int32_t arg3" "36 | int32_t arg4" "52 | uint32_t aux_seq")
+        "AmEvRec" t)))
+
+  ;; Compare a single normalized `#define NAME RHS` fact, parsing integer literals numerically.
+  (def- macro-fact-ok? ((lines (list str)) (fact str)) -> bool
+    (if (not (starts-with? fact "#define "))
+      (not (null (member fact lines)))
+      (let* ((rest (sub fact 8 (len fact)))
+             (sp (string-find rest " " 0)))
+        (if (fx< sp 0)
+          (not (null (member fact lines)))
+          (let* ((name (sub rest 0 sp))
+                 (want-rhs (trim (sub rest (fx+ sp 1) (len rest))))
+                 (want-int (parse-c-int want-rhs)))
+            (if (null want-int)
+              (not (null (member fact lines)))
+              (let* ((got-rhs (macro-rhs-lines lines (cat "#define " name " ")))
+                     (got-int (if (null got-rhs) nil (parse-c-int got-rhs))))
+                (and (not (null got-int)) (fx= got-int want-int)))))))))
+
+  ;; Walk expected macro facts against normalized `-dM -E` lines, naming any mismatch.
+  (def- all-macros-diag ((lines (list str)) (want (list str)) (diag bool)) -> bool !io
+    (if (null want)
+      t
+      (let ((fact (car want)))
+        (if (not (macro-fact-ok? lines fact))
+          (fail-msg diag (cat "macro mismatch: missing '" fact "'"))
+          (all-macros-diag lines (cdr want) diag)))))
+
+  ;; Compiler macros retain independent header constants, including floating configuration.
+  (def macros-ok ((d str) (facts (list str)) (diag bool)) -> bool !io
+    (all-macros-diag (normalize (split-lines d) nil) facts diag))
+
+  ;; Check frozen wire sizes against independently preprocessed C headers.
+  (def- wire ((d str)) -> bool !io
+    (macros-ok d (list "#define AM_AMEV_HDR_SIZE 20U" "#define AM_AMEV_REC_HDR_SIZE 44U"
+      "#define AM_AMBP_HDR_SIZE 20U" "#define AM_AMMQ_HDR_SIZE 24U" "#define AM_AMMR_HDR_SIZE 24U"
+      "#define AM_MAX_MEASURE_BATCH 512U" "#define AM_MAGIC_AMMQ 0x514D4D41U") t))
+
+  ;; Return the normalized RHS of `#define <name> <rhs>` from `-dM -E` output, or nil.
+  (def- macro-rhs-lines ((lines (list str)) (pfx str)) -> (? str)
+    (cond
+      ((null lines) nil)
+      ((starts-with? (car lines) pfx) (trim (sub (car lines) (len pfx) (len (car lines)))))
+      (t (macro-rhs-lines (cdr lines) pfx))))
+
+  ;; Look up `#define <name>` RHS string in preprocessed macro output.
+  (def- macro-rhs ((d str) (name str)) -> (? str)
+    (macro-rhs-lines (normalize (split-lines d) nil) (cat "#define " name " ")))
+
+  ;; Parse integer value of `#define <name>` from preprocessed macro output.
+  (def- macro-int ((d str) (name str)) -> (? i64)
+    (let ((rhs (macro-rhs d name)))
+      (if (null rhs) nil (parse-c-int rhs))))
+
+  ;; Extract the `Dumping <name>:` AST block, or empty string if absent.
+  (def- dump-section ((d str) (name str)) -> str
+    (let ((start (string-find d (cat "Dumping " name ":") 0)))
+      (if (fx< start 0)
+        ""
+        (let ((end (string-find d "\nDumping " (fx+ start 1))))
+          (sub d start (if (fx< end 0) (len d) end))))))
+
+  ;; Extract the evaluated integer value of an EnumConstantDecl from Clang's AST dump.
+  (def- enum-value ((d str) (name str)) -> (? i64)
+    (let* ((sec (dump-section d name))
+           (idx (string-find sec "value: Int " 0)))
+      (if (fx< idx 0)
+        nil
+        (let* ((vstart (fx+ idx 11))
+               (eol (string-find sec "\n" vstart))
+               (tok (sub sec vstart (if (fx< eol 0) (len sec) eol))))
+          (parse-c-int tok)))))
+
+  ;; Inspect named enum constants emitted by Clang, naming any mismatch.
+  (def enum-ok ((d str) (name str) (value i64) (diag bool)) -> bool !io
+    (let ((got (enum-value d name)))
+      (cond
+        ((null got) (fail-msg diag (cat "enum missing: " name " (expected " (str value) ")")))
+        ((fx= got value) t)
+        (t (fail-msg diag (cat "enum mismatch: " name " expected " (str value) ", got " (str got)))))))
+
+  ;; All app/engine enum constants originally frozen in the C boundary.
+  (def- app-enums ((d str)) -> bool !io
+    (and (enum-ok d "AM_OK" 0 t) (enum-ok d "AM_STATUS_MEASURE_PENDING" 1 t)
+         (enum-ok d "AM_STATUS_PATCH_PENDING" 2 t) (enum-ok d "AM_EV_VIEWPORT" 1 t)
+         (enum-ok d "AM_EV_INSETS" 13 t) (enum-ok d "AM_PROFILE_UI_V1" 2 t)
+         (enum-ok d "AM_ERR_INVALID" -1 t)))
+
+  ;; Verify CLOCK_MONOTONIC equals `want`, handling both literal macros and Darwin enum aliases.
+  (def clock-monotonic-ok ((m str) (ast-clk str) (want i64) (diag bool)) -> bool !io
+    (let ((rhs (macro-rhs m "CLOCK_MONOTONIC")))
+      (if (null rhs)
+        (let ((ev (enum-value ast-clk "CLOCK_MONOTONIC")))
+          (cond
+            ((null ev) (fail-msg diag (cat "CLOCK_MONOTONIC missing (expected " (str want) ")")))
+            ((fx= ev want) t)
+            (t (fail-msg diag (cat "CLOCK_MONOTONIC mismatch: expected " (str want) ", got " (str ev))))))
+        (let ((iv (parse-c-int rhs)))
+          (if (not (null iv))
+            (if (fx= iv want)
+              t
+              (fail-msg diag (cat "CLOCK_MONOTONIC mismatch: expected " (str want) ", got " (str iv))))
+            (let* ((sym (strip-parens rhs))
+                   (ev (enum-value ast-clk sym)))
+              (cond
+                ((null ev)
+                 (fail-msg diag (cat "CLOCK_MONOTONIC macro '" sym "' could not be resolved (expected "
+                                      (str want) ")")))
+                ((fx= ev want) t)
+                (t (fail-msg diag (cat "CLOCK_MONOTONIC (" sym ") mismatch: expected "
+                                       (str want) ", got " (str ev)))))))))))
+
+  ;; Fetch AST dump for a non-literal CLOCK_MONOTONIC alias (e.g. Darwin _CLOCK_MONOTONIC).
+  (def- fetch-clock-ast ((c str) (flags (list str)) (m str)) -> str (!exec !io)
+    (let ((rhs (macro-rhs m "CLOCK_MONOTONIC")))
+      (cond
+        ((null rhs) (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=CLOCK_MONOTONIC" "-fsyntax-only")))
+        ((not (null (parse-c-int rhs))) "")
+        (t (let ((sym (strip-parens rhs)))
+             (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" (cat "-ast-dump-filter=" sym) "-fsyntax-only")))))))
+
+  ;; Extract canonical C type string from a FieldDecl AST line (prefers `:'canon'` when present).
+  (def- field-line-canon ((line str)) -> (? str)
+    (let ((cpos (string-find line "':'" 0)))
+      (if (fx>= cpos 0)
+        (let* ((s (fx+ cpos 3)) (e (string-find line "'" s)))
+          (if (fx>= e s) (sub line s e) nil))
+        (let ((q1 (string-find line "'" 0)))
+          (if (fx< q1 0) nil
+            (let ((q2 (string-find line "'" (fx+ q1 1))))
+              (if (fx>= q2 (fx+ q1 1)) (sub line (fx+ q1 1) q2) nil)))))))
+
+  ;; Find the FieldDecl line for `field` inside `lines` and return its canonical C type.
+  (def- ast-field-canon-lines ((lines (list str)) (needle str)) -> (? str)
+    (cond
+      ((null lines) nil)
+      ((and (has-sub (car lines) "FieldDecl ") (has-sub (car lines) needle))
+       (field-line-canon (car lines)))
+      (t (ast-field-canon-lines (cdr lines) needle))))
+
+  ;; Return the canonical C type of `struct timespec`'s named field from Clang's AST dump.
+  (def- ast-timespec-field-type ((ast-ts str) (field str)) -> (? str)
+    (let ((sec (dump-section ast-ts "timespec")))
+      (if (equal sec "") nil
+        (ast-field-canon-lines (split-lines sec) (cat " " field " '")))))
+
+  ;; True iff canonical C type `ty` is a signed 8-byte integer on the current target ABI.
+  (def- signed-i64-type? ((ty str) (long-sz (? i64)) (llong-sz (? i64))) -> bool
+    (or (equal ty "int64_t") (equal ty "__int64_t")
+        (and (not (null long-sz)) (fx= long-sz 8)
+             (or (equal ty "long") (equal ty "signed long")))
+        (and (not (null llong-sz)) (fx= llong-sz 8)
+             (or (equal ty "long long") (equal ty "signed long long")))))
+
+  ;; True iff a normalized layout line places `field` at exact byte offset `off`.
+  (def- layout-field-at? ((lines (list str)) (off i64) (field str)) -> bool
+    (if (null lines)
+      nil
+      (let ((ln (car lines)))
+        (if (and (starts-with? ln (cat (str off) " | ")) (ends-with? ln (cat " " field)))
+          t
+          (layout-field-at? (cdr lines) off field)))))
+
+  ;; Verify struct timespec size (16), offsets (0/8), width (8/8), and signedness across glibc/musl/Darwin.
+  (def timespec-ok ((layout str) (ast-ts str) (macros str) (diag bool)) -> bool !io
+    (let* ((b (block layout "struct timespec\n"))
+           (ls (normalize (split-lines b) nil))
+           (long-sz (macro-int macros "__SIZEOF_LONG__"))
+           (llong-sz (macro-int macros "__SIZEOF_LONG_LONG__"))
+           (sec-ty (ast-timespec-field-type ast-ts "tv_sec"))
+           (nsec-ty (ast-timespec-field-type ast-ts "tv_nsec")))
+      (cond
+        ((equal b "") (fail-msg diag "missing record layout for struct timespec"))
+        ((not (has-sub b "[sizeof=16,"))
+         (fail-msg diag "record size mismatch for struct timespec: expected sizeof=16"))
+        ((not (layout-field-at? ls 0 "tv_sec"))
+         (fail-msg diag "struct timespec.tv_sec missing or not at offset 0"))
+        ((not (layout-field-at? ls 8 "tv_nsec"))
+         (fail-msg diag "struct timespec.tv_nsec missing or not at offset 8"))
+        ((or (null sec-ty) (not (signed-i64-type? sec-ty long-sz llong-sz)))
+         (fail-msg diag (cat "struct timespec.tv_sec must be signed 8-byte int; got '"
+                             (if (null sec-ty) "<missing>" sec-ty) "'")))
+        ((or (null nsec-ty) (not (signed-i64-type? nsec-ty long-sz llong-sz)))
+         (fail-msg diag (cat "struct timespec.tv_nsec must be signed 8-byte int; got '"
+                             (if (null nsec-ty) "<missing>" nsec-ty) "'")))
+        (t t))))
+
+  ;; Check that every EnumConstantDecl line in `lines` has type `'int'` (4-byte enum constant).
+  (def- enum-consts-int? ((lines (list str)) (saw bool)) -> bool
+    (if (null lines)
+      saw
+      (let ((ln (car lines)))
+        (if (has-sub ln "EnumConstantDecl ")
+          (if (has-sub ln " 'int'")
+            (enum-consts-int? (cdr lines) t)
+            nil)
+          (enum-consts-int? (cdr lines) saw)))))
+
+  ;; Find TypedefDecl line for `clockid_t` inside its AST dump section.
+  (def- typedef-line ((lines (list str)) (name str)) -> (? str)
+    (cond
+      ((null lines) nil)
+      ((and (has-sub (car lines) "TypedefDecl ") (has-sub (car lines) (cat " " name " '")))
+       (car lines))
+      (t (typedef-line (cdr lines) name))))
+
+  ;; Collect all `Dumping <name>:` blocks concatenated (e.g. Darwin emits EnumDecl then TypedefDecl).
+  (def- dump-sections-loop ((d str) (hdr str) (pos i64) (acc (list str))) -> str
+    (let ((start (string-find d hdr pos)))
+      (if (fx< start 0)
+        (string-join (reverse acc) "\n")
+        (let* ((end (string-find d "\nDumping " (fx+ start 1)))
+               (next (if (fx< end 0) (len d) end)))
+          (dump-sections-loop d hdr next (cons (sub d start next) acc))))))
+
+  ;; Extract all `Dumping <name>:` AST blocks concatenated, or empty string if absent.
+  (def- dump-all-sections ((d str) (name str)) -> str
+    (dump-sections-loop d (cat "Dumping " name ":") 0 nil))
+
+  ;; Verify `clockid_t` is either `int` (Linux/glibc/musl) or a 32-bit `enum` (Darwin).
+  (def clockid-ok ((ast-clk str) (macros str) (diag bool)) -> bool !io
+    (let* ((int-sz (macro-int macros "__SIZEOF_INT__"))
+           (sec (dump-all-sections ast-clk "clockid_t"))
+           (ls (split-lines sec))
+           (td (typedef-line ls "clockid_t")))
+      (cond
+        ((or (null int-sz) (not (fx= int-sz 4)))
+         (fail-msg diag "clockid_t check requires __SIZEOF_INT__ == 4"))
+        ((null td) (fail-msg diag "clockid_t typedef missing from AST dump"))
+        ((or (has-sub td ":'int'") (has-sub td " clockid_t 'int'")) t)
+        ((and (has-sub td "'enum ") (has-sub sec "EnumType ") (enum-consts-int? ls nil)) t)
+        (t (fail-msg diag (cat "clockid_t must be int or 32-bit enum; got: " (trim td)))))))
+
+  ;; Return true iff `line` matches a canonical 8-byte unsigned size parameter spelling for `malloc`.
+  (def- malloc-sig-present? ((line str) (m str)) -> bool
+    (let ((ssz (macro-int m "__SIZEOF_SIZE_T__"))
+          (lsz (macro-int m "__SIZEOF_LONG__"))
+          (llsz (macro-int m "__SIZEOF_LONG_LONG__")))
+      (and (not (null ssz)) (fx= ssz 8)
+           (or (has-sub line " malloc 'void *(size_t)'")
+               (has-sub line " malloc 'void *(__size_t)'")
+               (and (not (null lsz)) (fx= lsz 8)
+                    (has-sub line " malloc 'void *(unsigned long)'"))
+               (and (not (null llsz)) (fx= llsz 8)
+                    (has-sub line " malloc 'void *(unsigned long long)'"))))))
+
+  ;; Scan AST dump lines, skipping `implicit` FunctionDecls; require >=1 matching and 0 disagreeing.
+  (def- fn-sig-lines-ok? ((lines (list str)) (name str) (sig str) (macros str)
+                          (needle str) (needle-sig str) (saw bool)) -> bool
+    (if (null lines)
+      saw
+      (let ((ln (car lines)))
+        (if (and (has-sub ln "FunctionDecl ") (not (has-sub ln " implicit "))
+                 (has-sub ln needle))
+          (let ((ok (if (and (equal name "malloc") (equal sig "void *(size_t)"))
+                      (malloc-sig-present? ln macros)
+                      (has-sub ln needle-sig))))
+            (if ok
+              (fn-sig-lines-ok? (cdr lines) name sig macros needle needle-sig t)
+              nil))
+          (fn-sig-lines-ok? (cdr lines) name sig macros needle needle-sig saw)))))
+
+  ;; Return true iff non-implicit FunctionDecl lines for `name` match `sig` with no disagreement.
+  (def- fn-sig-present? ((lines (list str)) (name str) (sig str) (macros str)) -> bool
+    (fn-sig-lines-ok? lines name sig macros
+      (cat " " name " '") (cat " " name " '" sig "'") nil))
+
+  ;; Check each `(symbol . c-sig)` pair against pre-split AST dump lines.
+  (def- fns-lines-ok ((lines (list str)) (want (list (pair str str))) (macros str) (diag bool)) -> bool !io
+    (if (null want)
+      t
+      (let ((name (car (car want))) (sig (cdr (car want))))
+        (if (fn-sig-present? lines name sig macros)
+          (fns-lines-ok lines (cdr want) macros diag)
+          (fail-msg diag (cat "fn signature mismatch: " name " expected '" sig "'"))))))
+
+  ;; Require every `(symbol . c-sig)` pair to match non-implicit FunctionDecl(s) in Clang's AST dump.
+  (def fns-ok ((ast str) (want (list (pair str str))) (macros str) (diag bool)) -> bool !io
+    (fns-lines-ok (split-lines ast) want macros diag))
+
+  ;; Expected C prototypes for edit_reload_host.aln.
+  (def edit-slots () -> (list (list str))
+    '(("am_app_create_with_config_profile" "AmApp *" "uint32_t" "uint32_t" "const AmSlabConfig *")
+      ("am_app_load_bytecode" "int" "AmApp *" "const uint8_t *" "size_t")
+      ("am_app_destroy" "void" "AmApp *")
+      ("am_app_step" "int" "AmApp *" "const uint8_t *" "size_t" "AmPatchEnvelope *" "AmMeasureEnvelope *")
+      ("am_app_provide_measures" "int" "AmApp *" "uint64_t" "const uint8_t *" "size_t" "AmPatchEnvelope *" "AmMeasureEnvelope *")
+      ("am_app_commit" "int" "AmApp *" "uint64_t")
+      ("am_app_hot_reload_live" "int" "AmApp *" "const uint8_t *" "size_t" "const uint8_t *" "size_t" "uint32_t"
+        "AmPatchEnvelope *" "AmMeasureEnvelope *" "AmLiveReloadReport *")
+      ("am_bc_apply_delta" "int" "const uint8_t *" "size_t" "const uint8_t *" "size_t" "uint8_t *" "size_t" "size_t *")
+      ("am_bc_apply_delta_unverified" "int" "const uint8_t *" "size_t" "const uint8_t *" "size_t" "uint8_t *" "size_t" "size_t *")
+      ("am_amev_write_header" "int" "uint8_t *" "size_t" "uint16_t" "uint32_t" "uint32_t" "uint32_t")
+      ("am_amev_write_record" "int" "uint8_t *" "size_t" "const AmEvRec *")
+      ("am_ammr_write_header" "int" "uint8_t *" "size_t" "uint16_t" "uint64_t" "uint32_t" "uint32_t")
+      ("clock_gettime" "int" "clockid_t" "struct timespec *")))
+
+  ;; Expected C prototypes for anim_bench.aln.
+  (def anim-slots () -> (list (list str))
+    '(("malloc" "void *" "size_t") ("free" "void" "void *") ("clock_gettime" "int" "clockid_t" "struct timespec *")
+      ("am_anim_s_init" "int64_t" "AmAnimEngine *" "int64_t")
+      ("am_anim_s_tick" "int64_t" "AmAnimEngine *" "int64_t" "int64_t" "AmAnimOut *" "int64_t")
+      ("am_anim_s_spring_preset" "int64_t" "int64_t" "AmSpringConfig *" "int64_t")
+      ("am_anim_s_decay_default" "int64_t" "double" "AmDecayConfig *" "int64_t")
+      ("am_anim_s_spring_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
+        "double" "double" "double" "const AmSpringConfig *" "int64_t")
+      ("am_anim_s_decay_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
+        "double" "double" "const AmDecayConfig *" "int64_t")
+      ("am_anim_s_snap_detent" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
+        "double" "double" "double" "const double *" "int64_t" "const AmSpringConfig *" "int64_t" "uint32_t *")
+      ("am_anim_s_hero_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "const AmHeroRect *" "int64_t"
+        "const AmHeroRect *" "int64_t" "double" "double" "double" "const AmSpringConfig *" "int64_t")))
+
+  ;; Alien-owned link leaves referenced by anim_bench.aln.
+  (def anim-leaves () -> (list str) '("bench_abi_clock_id"))
+
+  ;; Alien-owned link leaves referenced by edit_reload_host.aln.
+  (def edit-leaves () -> (list str)
+    '("app_abi_slab_feed" "bench_abi_clock_id" "app_abi_amev_header" "app_abi_ammr_header"))
+
+  ;; Look up a host extern row by symbol name.
+  (def- find-slot ((name str) (rows (list (list str)))) -> (? (list str))
+    (cond
+      ((null rows) nil)
+      ((equal name (car (car rows))) (car rows))
+      (t (find-slot name (cdr rows)))))
+
+  ;; Check Alien register type compatibility with the declared C header type.
+  (def- c-type-match? ((ty str) (header str)) -> bool
+    (cond
+      ((equal ty "c-ptr") (fx>= (string-find header "*" 0) 0))
+      ((equal ty "u16") (equal header "uint16_t"))
+      ((equal ty "u32") (not (null (member header '("uint32_t" "AmAnimHandle")))))
+      ((equal ty "u64") (not (null (member header '("uint64_t" "size_t")))))
+      ((equal ty "i32") (not (null (member header '("int32_t" "int" "clockid_t")))))
+      ((equal ty "i64") (equal header "int64_t"))
+      ((equal ty "f64") (equal header "double"))
+      ((equal ty "void") (equal header "void"))
+      (t nil)))
+
+  ;; Collect normalized strings in linear time from constant-time indexed reads.
+  (def- collect-source ((n i64) (read-at (fn (i64) str)) (acc (list str))) -> (list str)
+    (if (fx= n 0) acc (collect-source (fx- n 1) read-at (cons (funcall read-at (fx- n 1)) acc))))
+
+  ;; Normalize parsed argument syntax once; the signature checker consumes only concrete strings.
+  (def- source-args ((text str)) -> (list str)
+    (let ((v (apply vec (car (parse-lisp text)))))
+      (collect-source (len v)
+        (lambda ((i i64)) -> str (let ((arg (at v i))) (str (if (pairp arg) (cadr arg) arg)))) nil)))
+
+  ;; Keep heterogeneous parser values at the read boundary, not in typed helper parameters.
+  (def- source-forms ((path str)) -> (list str) !fs-ro
+    (let ((v (apply vec (parse-lisp (read-file path)))))
+      (collect-source (len v) (lambda ((i i64)) -> str (str (at v i))) nil)))
+
+  ;; Pair every source argument type with its header slot; returns nil on arity/width drift.
+  (def- check-c-args ((name str) (args (list str)) (slots (list str)) (acc (list str)) (diag bool))
+    -> (? str) !io
+    (cond
+      ((and (null args) (null slots))
+       (if (null acc) "void" (string-join (reverse acc) ", ")))
+      ((or (null args) (null slots))
+       (fail-msg diag (cat "host extern argument count changed: " name)) nil)
+      ((not (c-type-match? (car args) (car slots)))
+       (fail-msg diag (cat "host ABI type mismatch on " name ": " (car args) " / " (car slots))) nil)
+      (t (check-c-args name (cdr args) (cdr slots) (cons (car slots) acc) diag))))
+
+  ;; Derive `(symbol . c-sig)` pairs live from driver `.aln` forms, rejecting drift.
+  (def- collect-host-protos ((forms (list str)) (slots (list (list str))) (leaves (list str))
+                              (count i64) (seen (list str)) (acc (list (pair str str))) (diag bool))
+    -> (? (list (pair str str))) !io
+    (if (null forms)
+      (if (fx= (len seen) count)
+        (reverse acc)
+        (progn (fail-msg diag (cat "host extern coverage changed: expected " (str count)
+                                   ", got " (str (len seen)))) nil))
+      (let ((f (car (parse-lisp (car forms)))))
+        (cond
+          ((and (pairp f) (equal (car f) 'def-) (not (null (member (cadr f) '(amev-header ammr-header)))))
+           (let* ((body (nth (fx- (len f) 1) f))
+                  (cf (if (and (pairp body) (fx>= (len body) 2)) (nth 1 body) nil))
+                  (name (if (equal (cadr f) 'amev-header) "am_amev_write_header" "am_ammr_write_header")))
+             (if (and (pairp body) (equal (car body) 'call-c-fn) (pairp cf)
+                      (fx>= (len cf) 4) (equal (car cf) 'c-fn) (equal (nth 2 cf) '->))
+               (let ((decl (list 'extern-c (cadr f) name (nth 1 cf) '-> (nth 3 cf))))
+                 (collect-host-protos (cons (str decl) (cdr forms)) slots leaves count seen acc diag))
+               (progn (fail-msg diag (cat "edit codec call shape changed: " (str (cadr f)))) nil))))
+          ((not (and (pairp f) (equal (car f) 'extern-c) (fx>= (len f) 6)))
+           (collect-host-protos (cdr forms) slots leaves count seen acc diag))
+          (t
+           (let ((name (nth 2 f)) (args (nth 3 f)) (ret (nth 5 f)))
+             (cond
+               ((not (null (member name seen)))
+                (fail-msg diag (cat "duplicate host extern: " name)) nil)
+               ((not (null (member name leaves)))
+                (if (and (null args) (equal ret (if (equal name "bench_abi_clock_id") 'i64 'c-ptr)))
+                  (collect-host-protos (cdr forms) slots leaves count (cons name seen) acc diag)
+                  (progn (fail-msg diag (cat "Alien link leaf prototype changed: " name)) nil)))
+               (t
+                (let ((row (find-slot name slots)))
+                  (if (null row)
+                    (progn (fail-msg diag (cat "unchecked host extern: " name)) nil)
+                    (let* ((ret-s (str ret)) (ret-c (cadr row)))
+                      (if (not (c-type-match? ret-s ret-c))
+                        (progn (fail-msg diag (cat "host ABI return mismatch on " name ": " ret-s " / " ret-c)) nil)
+                        (let ((arg-str (check-c-args name (source-args (str args)) (cddr row) nil diag)))
+                          (if (null arg-str)
+                            nil
+                            (collect-host-protos (cdr forms) slots leaves count (cons name seen)
+                              (cons (cons name (cat ret-c (if (ends-with? ret-c "*") "" " ") "(" arg-str ")")) acc)
+                              diag)))))))))))))))
+
+  ;; Parse live `extern-c` (and codec `call-c-fn`) declarations from driver `.aln` file `path`.
+  (def host-prototypes ((path str) (slots (list (list str))) (leaves (list str)) (count i64) (diag bool))
+    -> (? (list (pair str str))) (!io !fs-ro)
+    (if (not (sh/file-p path))
+      (progn (fail-msg diag (cat "missing host driver source: " path)) nil)
+      (collect-host-protos (source-forms path) slots leaves count nil nil diag)))
+
+  ;; Inspect the same existing adapter in dev or release mode without emitting C source.
+  (def check-app ((cc str) (release bool)) -> bool (!io !exec !fs-ro)
+    (let ((c (compiler cc)))
+      (if (equal c "")
+        nil
+        (let* ((flags (if release (list "-DALIEN_TOUCH_RELEASE") nil))
+               (d (dump c flags (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only")))
+               (m (dump c flags (list "-dM" "-E")))
+               (e (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only"))))
+          (and (not (equal d "")) (not (equal m "")) (not (equal e ""))
+               (envelopes d) (wire m) (app-enums e))))))
+
+  ;; Check all engine workspace fields, clock layout/value, and reload/engine constants.
+  (def check-engine ((cc str) (want-clock i64) (release bool)) -> bool (!io !exec !fs-ro)
+    (let ((c (compiler cc)))
+      (if (equal c "")
+        nil
+        (let* ((flags (append (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_POSIX")
+                              (if release (list "-DALIEN_TOUCH_RELEASE") nil)))
+               (d (dump c flags (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only")))
+               (m (dump c flags (list "-dM" "-E")))
+               (e (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only")))
+               (ts-ast (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=timespec" "-fsyntax-only")))
+               (clk-ast (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=clockid_t" "-fsyntax-only")))
+               (cm-ast (fetch-clock-ast c flags m)))
+          (and (not (equal d "")) (not (equal m "")) (not (equal e ""))
+               (not (equal ts-ast "")) (not (equal clk-ast ""))
+               (envelopes d) (wire m) (app-enums e)
+               (clock-monotonic-ok m cm-ast want-clock t)
+               (timespec-ok d ts-ast m t)
+               (clockid-ok clk-ast m t)
+               (record-ok d (record-key "ext/touch/core/am_runtime.h" "AmBpOp") 136
+                 (list "0 | uint8_t op" "4 | uint32_t node_id" "8 | uint32_t a" "12 | uint32_t b"
+                       "60 | uint32_t list_id" "64 | uint32_t total" "68 | uint32_t first" "72 | uint32_t end"
+                       "76 | uint32_t scroll_gen" "84 | int32_t item_h") "AmBpOp" t)
+               (record-ok d (record-key "ext/touch/core/am_aot_rt.h" "AmAppStats") 32
+                 (list "0 | uint32_t state_bytes_copied" "4 | uint32_t tree_bytes_copied"
+                       "8 | uint32_t frame_arena_peak") "AmAppStats" t)
+               (record-ok d (record-key "ext/touch/ios/am_ios_reconciler.h" "AMUIKitOps") 136 nil
+                 "AMUIKitOps" t)
+               (enum-ok e "AM_EV_TAP" 2 t) (enum-ok e "AM_EV_SCROLL" 6 t)
+               (enum-ok e "AM_BP_BIND_EVENT" 11 t) (enum-ok e "AM_BP_LIST_WINDOW" 13 t)
+               (or release (macros-ok m (list "#define AM_RELOAD_KEY_BYTES 32U" "#define AM_RELOAD_NONCE_BYTES 16U"
+                                              "#define AM_RELOAD_REQ_HDR (16U + 8U + 4U + 32U)") t)))))))
+
+  ;; Check live animation record fields, timespec, CLOCK_MONOTONIC, and live host extern declarations.
+  (def check-anim ((cc str) (want-clock i64)) -> bool (!io !exec !fs-ro)
+    (let ((c (compiler cc)))
+      (if (equal c "")
+        nil
+        (let ((protos (host-prototypes "bench/touch/anim_bench.aln" (anim-slots) (anim-leaves) 12 t)))
+          (if (null protos)
+            nil
+            (let* ((flags (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM"
+                                "-D_POSIX_C_SOURCE=200809L" "-include" "stdlib.h" "-include" "time.h"))
+                   (d (dump c flags (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only")))
+                   (m (dump c flags (list "-dM" "-E")))
+                   (e (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only")))
+                   (ts-ast (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=timespec" "-fsyntax-only")))
+                   (clk-ast (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=clockid_t" "-fsyntax-only")))
+                   (cm-ast (fetch-clock-ast c flags m))
+                   (ast (dump c flags (list "-Xclang" "-ast-dump" "-fsyntax-only"))))
+              (and (not (equal d "")) (not (equal m "")) (not (equal e ""))
+                   (not (equal ts-ast "")) (not (equal clk-ast "")) (not (equal ast ""))
+                   (clock-monotonic-ok m cm-ast want-clock t)
+                   (timespec-ok d ts-ast m t)
+                   (clockid-ok clk-ast m t)
+                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmAnimEngine") 7192 nil "AmAnimEngine" t)
+                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmAnimHandle") 4
+                     (list "0 | uint16_t slot" "2 | uint16_t generation") "AmAnimHandle" t)
+                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmSpringConfig") 40
+                     (list "24 | double pos_eps" "32 | double vel_eps") "AmSpringConfig" t)
+                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmDecayConfig") 56
+                     (list "16 | double min_bound" "24 | double max_bound"
+                           "48 | _Bool has_bounds" "49 | _Bool bounce_back") "AmDecayConfig" t)
+                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmHeroRect") 24
+                     (list "0 | float x" "4 | float y" "8 | float w" "12 | float h"
+                           "16 | float radius" "20 | float opacity") "AmHeroRect" t)
+                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmAnimOut") 12
+                     (list "8 | int32_t value") "AmAnimOut" t)
+                   (enum-ok e "AM_SPRING_SNAPPY" 0 t) (enum-ok e "AM_ANIM_FMT_Q4" 0 t)
+                   (enum-ok e "AM_ANIM_PROP_TRANSLATE_Y_Q4" 25 t) (enum-ok e "AM_ANIM_PROP_SCROLL_Y_Q4" 31 t)
+                   (macros-ok m (list "#define AM_ANIM_MAX_SLOTS 64U" "#define AM_ANIM_DECEL_FAST 0.990"
+                     "#define AM_ANIM_DECEL_NORMAL 0.998" "#define AM_ANIM_HERO_POS_EPS 0.001"
+                     "#define AM_ANIM_HERO_VEL_EPS 0.001") t)
+                   (fns-ok ast protos m t))))))))
+
+  ;; Check live-edit report layout, clock/wire constants, and live host extern declarations.
+  (def check-edit ((cc str) (want-clock i64)) -> bool (!io !exec !fs-ro)
+    (let ((c (compiler cc)))
+      (if (equal c "")
+        nil
+        (let ((protos (host-prototypes "bench/touch/edit_reload_host.aln" (edit-slots) (edit-leaves) 17 t)))
+          (if (null protos)
+            nil
+            (let* ((flags (list "-DAM_TEST_WITH_POSIX"))
+                   (d (dump c flags (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only")))
+                   (m (dump c flags (list "-dM" "-E")))
+                   (e (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only")))
+                   (ts-ast (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=timespec" "-fsyntax-only")))
+                   (clk-ast (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=clockid_t" "-fsyntax-only")))
+                   (cm-ast (fetch-clock-ast c flags m))
+                   (ast (dump c flags (list "-Xclang" "-ast-dump" "-fsyntax-only"))))
+              (and (not (equal d "")) (not (equal m "")) (not (equal e ""))
+                   (not (equal ts-ast "")) (not (equal clk-ast "")) (not (equal ast ""))
+                   (envelopes d) (wire m) (app-enums e)
+                   (clock-monotonic-ok m cm-ast want-clock t)
+                   (timespec-ok d ts-ast m t)
+                   (clockid-ok clk-ast m t)
+                   (record-ok d "struct AmLiveReloadReport\n" 16
+                     (list "0 | uint32_t mode" "12 | uint32_t was_full_reset") "AmLiveReloadReport" t)
+                   (macros-ok m (list "#define __SIZEOF_SIZE_T__ 8" "#define __SIZEOF_INT__ 4"
+                                      "#define AM_RELOAD_FLAG_DIFF (1U << 0)" "#define AM_RELOAD_MODE_SAME_SCHEMA 0U"
+                                      "#define AM_Q4_UNIT 16" "#define AM_BC_MAX_BYTES (4U * 1024U * 1024U)") t)
+                   (fns-ok ast protos m t)))))))))

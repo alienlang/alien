@@ -130,7 +130,8 @@
       "bench/textidx/alien_arm.aln" "bench/textidx/run.aln"
       "bench/touch/bench_clean_aot_edit.aln"
       "bench/touch/bench_abi.aln"
-      "bench/touch/bench_abi_s.als"
+      "bench/touch/abi/bench_abi_s.als"
+      "bench/touch/abi/header_check.aln"
       "bench/touch/edit_reload_host.aln"))
 
   ;; Test source formatter manifest, part 1 (plain repository-relative paths only).

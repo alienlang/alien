@@ -195,7 +195,9 @@
              (bin (cat dir "/frame_test"))
              (host (cat dir "/app_first_frame.o"))
              (abi (cat dir "/app_abi.o"))
-             (h (+ (build-boundary dir abi tgt)
+             (h (+ (ok! (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/touch"
+                              "bench/touch/bench_abi.aln" "--fast") "pure ABI fast checks")
+                   (build-boundary dir abi tgt)
                    (ok! (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" tgt "-O2"
                               "--verify-ir" "--file" "bench/touch/app_first_frame.aln" "--out-obj" host)
                         "compile app_first_frame.aln")))

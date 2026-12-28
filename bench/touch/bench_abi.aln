@@ -1,219 +1,847 @@
-;;; Build helpers for the Alien drivers. The C frontend only checks declarations against the live headers;
-;;; no driver code is sent to it. The aggregate calls use the shared, checked-in C ABI adapter.
+#!/usr/bin/env alien-run
+;;; bench/touch/bench_abi.aln -- Pure-Alien ABI boundary builders and checks for AlienTouch benchmark drivers.
+;;;
+;;; Verifies driver wire constants and record layouts against touch.proto_ids, tests/touch/c11/touch_abi.aln,
+;;; and the checked-in tests/touch/touch_test_abi.c oracle without generating any C source strings.
+;;; Builds Typed Alien-S (.als) objects for host slab addresses, OS monotonic clock IDs, and VM-only AOT fallbacks.
+
+(import abi.header_check :as hdr)
+(import result :as res)
+(import sh :as sh)
+(import touch.fe_sexpr :as sx)
+(import touch.proto_ids :as p)
+
+;; True iff `needle` occurs anywhere inside `hay`.
+(def- babi-has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; True iff byte `c` is ASCII whitespace (space, tab, LF, CR).
+(def- babi-ws-byte? ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Advance left index past leading ASCII whitespace.
+(def- babi-trim-left ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (babi-ws-byte? (byte s i))) (babi-trim-left s (fx+ i 1) n) i))
+
+;; Retreat right index past trailing ASCII whitespace.
+(def- babi-trim-right ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (babi-ws-byte? (byte s (fx- hi 1)))) (babi-trim-right s lo (fx- hi 1)) hi))
+
+;; Strip leading and trailing ASCII whitespace without importing lib/str.
+(def- babi-trim ((s str)) -> str
+  (let* ((n (len s)) (lo (babi-trim-left s 0 n)) (hi (babi-trim-right s lo n)))
+    (sub s lo hi)))
+
+;; Parsed struct sizes/offsets and scalar constants extracted from tests/touch/c11/touch_abi.aln.
+(struct BabiTable
+  (structs (map str (pair i64 (map str i64))))
+  (consts (map str i64)))
+
+;; Resolve POSIX CLOCK_MONOTONIC id for target, or -1 for unsupported targets.
+(def- babi-clock-id ((target str)) -> i64
+  (cond
+    ((or (equal target "x86-64-linux") (equal target "aarch64-linux")
+         (equal target "aarch64-linux-android") (equal target "x86-64-linux-android"))
+     1)
+    ((or (equal target "aarch64-apple-darwin") (equal target "aarch64-apple-ios")
+         (equal target "aarch64-apple-ios-sim"))
+     6)
+    (t -1)))
+
+;; True iff byte c is an ASCII identifier character (leading digit disallowed at i = 0).
+(def- babi-ident-byte? ((c i64) (i i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (fx= c 95)
+      (and (fx> i 0) (fx>= c 48) (fx<= c 57))))
+
+;; Tail loop checking that every byte in s[i..n) is a valid identifier character.
+(def- babi-valid-sym-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((babi-ident-byte? (byte s i) i) (babi-valid-sym-loop s (fx+ i 1) n))
+    (t nil)))
+
+;; Validate a non-empty C/Typed-Alien-S symbol name of at most 128 ASCII identifier bytes.
+(def- babi-valid-sym? ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx>= n 1) (fx<= n 128) (babi-valid-sym-loop s 0 n))))
+
+;; Command argv compiling bench/touch/abi/bench_abi_s.als into relocatable object obj.
+(def- babi-slab-argv ((alien str) (target str) (obj str)) -> (list str)
+  (list alien "--alien-s" "--allow-extern-c" "--hidden" "--target" target "-O2"
+        "--file" "bench/touch/abi/bench_abi_s.als" "--out-obj" obj))
+
+;; Compile a verified single-leaf Typed Alien-S (.als) object returning a constant value.
+(def- babi-scalar-obj ((alien str) (target str) (obj str) (symbol str) (ty str) (value i64)) -> bool (!fs !exec !io)
+  (if (or (fx< (babi-clock-id target) 0) (not (babi-valid-sym? symbol)))
+    nil
+    (let* ((src (cat obj ".als"))
+           (_ (write-file src (cat "(def " symbol " () -> " ty " (return " (str value) "))\n")))
+           (r (sh/exec-cmd (list alien "--alien-s" "--target" target "--hidden" "-O2" "--verify-ir"
+                                 "--file" src "--out-obj" obj) "")))
+      (if (fx= (at r 0) 0)
+        t
+        (progn (print-err (cat "[FAIL] Touch bench ABI leaf: " (at r 1) (at r 2))) nil)))))
+
+;; Emit a verified Typed Alien-S object providing bench_abi_clock_id for target.
+(def- babi-clock-obj ((alien str) (target str) (obj str)) -> bool (!fs !exec !io)
+  (let ((cid (babi-clock-id target)))
+    (if (fx< cid 0)
+      (progn (print-err (cat "[FAIL] Touch bench ABI: unsupported clock target " target)) nil)
+      (babi-scalar-obj alien target obj "bench_abi_clock_id" "i64" cid))))
+
+;; Emit a verified Typed Alien-S fallback returning null (0) for VM-only links without an AOT module.
+(def- babi-no-aot-obj ((alien str) (target str) (obj str) (symbol str)) -> bool (!fs !exec !io)
+  (if (not (babi-valid-sym? symbol))
+    (progn (print-err (cat "[FAIL] Touch bench ABI: invalid symbol " symbol)) nil)
+    (babi-scalar-obj alien target obj symbol "c-ptr" 0)))
+
+;; Unwrap a quoted S-expression `(quote (row ...))` into its list of row expressions, or nil.
+(def- babi-quoted-rows ((e sx/SExpr)) -> (list sx/SExpr)
+  (match e
+    ((sx/SList xs)
+     (if (and (fx= (len xs) 2)
+              (match (car xs) ((sx/SSym q) (equal q "quote")) (_ nil)))
+       (match (cadr xs) ((sx/SList rs) rs) (_ nil))
+       nil))
+    (_ nil)))
+
+;; Collect `(member-name offset type)` entries of one struct row into a field->offset map.
+(def- babi-parse-fields ((xs (list sx/SExpr)) (acc (map str i64))) -> (map str i64)
+  (if (null xs)
+    acc
+    (let ((acc1 (match (car xs)
+                  ((sx/SList ms)
+                   (if (fx>= (len ms) 2)
+                     (match (car ms)
+                       ((sx/SStr fnm)
+                        (match (cadr ms) ((sx/SInt off) (put acc fnm off)) (_ acc)))
+                       (_ acc))
+                     acc))
+                  (_ acc))))
+      (babi-parse-fields (cdr xs) acc1))))
+
+;; Parse `(struct-name cond size member...)` rows into `structs` map.
+(def- babi-parse-structs ((rs (list sx/SExpr)) (acc (map str (pair i64 (map str i64)))))
+  -> (map str (pair i64 (map str i64)))
+  (if (null rs)
+    acc
+    (let ((acc1 (match (car rs)
+                  ((sx/SList items)
+                   (if (fx>= (len items) 3)
+                     (match (car items)
+                       ((sx/SStr snm)
+                        (match (nth 2 items)
+                          ((sx/SInt sz)
+                           (put acc snm (cons sz (babi-parse-fields (cddr (cdr items)) (map)))))
+                          (_ acc)))
+                       (_ acc))
+                     acc))
+                  (_ acc))))
+      (babi-parse-structs (cdr rs) acc1))))
+
+;; Parse `(const-name cond int-val)` rows into `consts` map.
+(def- babi-parse-consts ((rs (list sx/SExpr)) (acc (map str i64))) -> (map str i64)
+  (if (null rs)
+    acc
+    (let ((acc1 (match (car rs)
+                  ((sx/SList items)
+                   (if (fx= (len items) 3)
+                     (match (car items)
+                       ((sx/SStr cnm)
+                        (match (nth 2 items) ((sx/SInt v) (put acc cnm v)) (_ acc)))
+                       (_ acc))
+                     acc))
+                  (_ acc))))
+      (babi-parse-consts (cdr rs) acc1))))
+
+;; Fold module body definitions of touch_abi.aln into a typed BabiTable.
+(def- babi-collect-defs ((defs (list sx/SExpr)) (st (map str (pair i64 (map str i64)))) (cs (map str i64)))
+  -> BabiTable
+  (if (null defs)
+    (make-BabiTable st cs)
+    (match (car defs)
+      ((sx/SList xs)
+       (if (and (fx>= (len xs) 6)
+                (match (car xs) ((sx/SSym d) (equal d "def-")) (_ nil)))
+         (let ((body (nth (fx- (len xs) 1) xs)))
+           (match (cadr xs)
+             ((sx/SSym nm)
+              (cond
+                ((or (equal nm "engine-struct-rows") (equal nm "host-and-animation-struct-rows"))
+                 (babi-collect-defs (cdr defs) (babi-parse-structs (babi-quoted-rows body) st) cs))
+                ((equal nm "const-rows")
+                 (babi-collect-defs (cdr defs) st (babi-parse-consts (babi-quoted-rows body) cs)))
+                (t (babi-collect-defs (cdr defs) st cs))))
+             (_ (babi-collect-defs (cdr defs) st cs))))
+         (babi-collect-defs (cdr defs) st cs)))
+      (_ (babi-collect-defs (cdr defs) st cs)))))
+
+;; Load and parse tests/touch/c11/touch_abi.aln into a typed BabiTable, or nil on parse failure.
+(def- babi-load-abi ((path str)) -> (? BabiTable) !fs-ro
+  (if (not (sh/file-p path))
+    nil
+    (match (sx/parse-source-forms (read-file path))
+      ((res/Ok forms)
+       (if (null forms)
+         nil
+         (match (car forms)
+           ((sx/SList m)
+            (if (and (fx>= (len m) 3) (match (car m) ((sx/SSym hd) (equal hd "module")) (_ nil)))
+              (babi-collect-defs (cddr m) (map) (map))
+              nil))
+           (_ nil))))
+      ((res/Err _) nil))))
+
+;; True iff struct `snm` exists in `tb` with exact size `want-sz` and `<= max-sz`.
+(def- babi-struct-sz? ((tb BabiTable) (snm str) (want-sz i64) (max-sz i64)) -> bool
+  (let ((st (BabiTable-structs tb)))
+    (and (has st snm)
+         (let ((sz (car (get st snm))))
+           (and (fx= sz want-sz) (fx<= sz max-sz))))))
+
+;; True iff struct `snm` in `tb` has member `fnm` at exact byte offset `want-off`.
+(def- babi-field-off? ((tb BabiTable) (snm str) (fnm str) (want-off i64)) -> bool
+  (let ((st (BabiTable-structs tb)))
+    (and (has st snm)
+         (let ((fs (cdr (get st snm))))
+           (and (has fs fnm) (fx= (get fs fnm) want-off))))))
+
+;; True iff every `(field . offset)` pair in `pairs` matches struct `snm` in `tb`.
+(def- babi-fields-ok? ((tb BabiTable) (snm str) (pairs (list (pair str i64)))) -> bool
+  (cond
+    ((null pairs) t)
+    ((babi-field-off? tb snm (car (car pairs)) (cdr (car pairs)))
+     (babi-fields-ok? tb snm (cdr pairs)))
+    (t nil)))
+
+;; Verify frozen protocol constants shared by app_host.aln, app_first_frame.aln, and app_turns.aln.
+(def- babi-proto-app-ok? () -> bool
+  (and (fx= (p/AM-OK) 0)
+       (fx= (p/AM-STATUS-MEASURE-PENDING) 1)
+       (fx= (p/AM-STATUS-PATCH-PENDING) 2)
+       (fx= (p/AM-ERR-INVALID) -1)
+       (fx= (p/AM-PROFILE-UI-V1) 2)
+       (fx= (p/AM-AMEV-HDR-SIZE) 20)
+       (fx= (p/AM-AMEV-REC-HDR-SIZE) 44)
+       (fx= (p/AM-AMBP-HDR-SIZE) 20)
+       (fx= (p/AM-AMMQ-HDR-SIZE) 24)
+       (fx= (p/AM-AMMR-HDR-SIZE) 24)
+       (fx= (p/AM-MAX-MEASURE-BATCH) 512)
+       (fx= (p/AM-MAGIC-AMMQ) 1364020545)
+       (fx= (p/AM-EV-VIEWPORT) 1)
+       (fx= (p/AM-EV-INSETS) 13)
+       (fx= (p/am-profile-cap-mask 2) 63)))
+
+;; Verify frozen protocol constants used by engine_ffi.aln and bench_engine.aln.
+(def- babi-proto-engine-ok? () -> bool
+  (and (babi-proto-app-ok?)
+       (fx= (p/AM-EV-TAP) 2)
+       (fx= (p/AM-EV-SCROLL) 6)
+       (fx= (p/AM-BP-BIND-EVENT) 11)
+       (fx= (p/AM-BP-LIST-WINDOW) 13)))
+
+;; Verify app_host.aln envelope and slab record layouts in BabiTable.
+(def- babi-app-table-ok? ((tb BabiTable)) -> bool
+  (and (babi-proto-app-ok?)
+       (babi-struct-sz? tb "AmPatchEnvelope" 72 128)
+       (babi-fields-ok? tb "AmPatchEnvelope"
+         (list (cons "pending_token" 0) (cons "measure_env_gen" 12) (cons "patch_bytes" 16) (cons "patch_len" 24)))
+       (babi-struct-sz? tb "AmMeasureEnvelope" 32 32)
+       (babi-fields-ok? tb "AmMeasureEnvelope"
+         (list (cons "pending_token" 0) (cons "ammq_bytes" 16) (cons "ammq_len" 24)))
+       (babi-struct-sz? tb "AmEvRec" 64 64)
+       (babi-fields-ok? tb "AmEvRec"
+         (list (cons "kind" 0) (cons "arg0" 16) (cons "aux_seq" 52) (cons "str" 56)))
+       (babi-struct-sz? tb "AmSlabConfig" 68 68)))
+
+;; Verify engine_ffi.aln and bench_reload_iter.aln workspace slots and constants in BabiTable.
+(def- babi-engine-table-ok? ((tb BabiTable) (release bool)) -> bool
+  (let ((cs (BabiTable-consts tb)))
+    (and (babi-proto-engine-ok?)
+         (babi-app-table-ok? tb)
+         (babi-struct-sz? tb "AmBpOp" 136 192)
+         (babi-struct-sz? tb "AmAppStats" 32 32)
+         (babi-field-off? tb "AmAppStats" "frame_arena_peak" 8)
+         (babi-struct-sz? tb "AMUIKitOps" 136 136)
+         (has cs "AM_BC_MAX_BYTES")
+         (fx= (get cs "AM_BC_MAX_BYTES") 4194304)
+         (or release (babi-struct-sz? tb "AmReloadAuth" 64 64)))))
+
+;; Verify anim_bench.aln record sizes and field offsets in BabiTable.
+(def- babi-anim-table-ok? ((tb BabiTable)) -> bool
+  (and (babi-struct-sz? tb "AmAnimEngine" 7192 7192)
+       (babi-fields-ok? tb "AmAnimEngine"
+         (list (cons "active_mask" 0) (cons "slots[0][0]" 24) (cons "slots[63][13]" 7184)))
+       (babi-struct-sz? tb "AmAnimOut" 12 12)
+       (babi-fields-ok? tb "AmAnimOut" (list (cons "node_id" 0) (cons "value" 8)))
+       (babi-struct-sz? tb "AmAnimHandle" 4 4)
+       (babi-fields-ok? tb "AmAnimHandle" (list (cons "slot" 0) (cons "generation" 2)))
+       (babi-struct-sz? tb "AmSpringConfig" 40 40)
+       (babi-fields-ok? tb "AmSpringConfig" (list (cons "pos_eps" 24) (cons "vel_eps" 32)))
+       (babi-struct-sz? tb "AmDecayConfig" 56 56)
+       (babi-fields-ok? tb "AmDecayConfig"
+         (list (cons "min_bound" 16) (cons "max_bound" 24) (cons "has_bounds" 48) (cons "bounce_back" 49)))
+       (babi-struct-sz? tb "AmHeroRect" 24 24)
+       (babi-fields-ok? tb "AmHeroRect"
+         (list (cons "x" 0) (cons "y" 4) (cons "w" 8) (cons "h" 12) (cons "radius" 16) (cons "opacity" 20)))))
+
+;; Syntax-check the checked-in tests/touch/touch_test_abi.c oracle under flags with empty stdin.
+(def- babi-cc-oracle-ok? ((cc str) (flags (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd
+             (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only")
+                     flags
+                     (list "tests/touch/touch_test_abi.c"))
+             "")))
+    (if (fx= (at r 0) 0)
+      t
+      (progn (print-err (cat "[FAIL] Touch bench ABI oracle: " (at r 2))) nil))))
+
+;; Check app_host.aln ABI layouts in Pure Alien plus the checked-in touch_test_abi.c oracle.
+(def- babi-check-app ((cc str) (release bool)) -> bool (!io !exec !fs-ro)
+  (let ((tb (babi-load-abi "tests/touch/c11/touch_abi.aln")))
+    (cond
+      ((or (null tb) (not (babi-app-table-ok? tb)))
+       (print-err "[FAIL] Touch bench ABI: app table check failed")
+       nil)
+      ((equal cc "") nil)
+      (t (and (hdr/check-app cc release)
+              (babi-cc-oracle-ok? cc (append (list "-Iext/touch/core") (if release (list "-DALIEN_TOUCH_RELEASE") nil))))))))
+
+;; Check engine_ffi.aln ABI layouts, clock target, and the checked-in touch_test_abi.c oracle.
+(def- babi-check-engine ((cc str) (target str) (release bool)) -> bool (!io !exec !fs-ro)
+  (let ((tb (babi-load-abi "tests/touch/c11/touch_abi.aln")))
+    (cond
+      ((fx< (babi-clock-id target) 0)
+       (print-err (cat "[FAIL] Touch bench ABI: unsupported engine target " target))
+       nil)
+      ((or (null tb) (not (babi-engine-table-ok? tb release)))
+       (print-err "[FAIL] Touch bench ABI: engine table check failed")
+       nil)
+      ((equal cc "") nil)
+      (t (and (hdr/check-engine cc (babi-clock-id target) release)
+              (babi-cc-oracle-ok? cc
+                (append (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_POSIX" "-Iext/touch/core" "-Iext/touch/ios")
+                        (if release (list "-DALIEN_TOUCH_RELEASE") nil))))))))
+
+;; Verify edit_reload_host.aln report layout and bytecode cap in BabiTable.
+(def- babi-edit-table-ok? ((tb BabiTable)) -> bool
+  (let ((cs (BabiTable-consts tb)))
+    (and (babi-app-table-ok? tb)
+         (babi-struct-sz? tb "AmLiveReloadReport" 16 16)
+         (has cs "AM_BC_MAX_BYTES")
+         (fx= (get cs "AM_BC_MAX_BYTES") 4194304))))
+
+;; Check anim_bench.aln ABI layouts, clock target, and the checked-in touch_test_abi.c animation oracle.
+(def- babi-check-anim ((cc str) (target str)) -> bool (!io !exec !fs-ro)
+  (let ((tb (babi-load-abi "tests/touch/c11/touch_abi.aln")))
+    (cond
+      ((fx< (babi-clock-id target) 0)
+       (print-err (cat "[FAIL] Touch bench ABI: unsupported anim target " target))
+       nil)
+      ((or (null tb) (not (babi-anim-table-ok? tb)))
+       (print-err "[FAIL] Touch bench ABI: anim table check failed")
+       nil)
+      ((equal cc "") nil)
+      (t (and (hdr/check-anim cc (babi-clock-id target))
+              (babi-cc-oracle-ok? cc (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM" "-Iext/touch/core")))))))
+
+;; Check edit_reload_host.aln ABI layouts, clock target, and the checked-in touch_test_abi.c oracle.
+(def- babi-check-edit ((cc str) (target str)) -> bool (!io !exec !fs-ro)
+  (let ((tb (babi-load-abi "tests/touch/c11/touch_abi.aln")))
+    (cond
+      ((fx< (babi-clock-id target) 0)
+       (print-err (cat "[FAIL] Touch bench ABI: unsupported edit target " target))
+       nil)
+      ((or (null tb) (not (babi-edit-table-ok? tb)))
+       (print-err "[FAIL] Touch bench ABI: edit table check failed")
+       nil)
+      ((equal cc "") nil)
+      (t (and (hdr/check-edit cc (babi-clock-id target))
+              (babi-cc-oracle-ok? cc (list "-DAM_TEST_WITH_POSIX" "-Iext/touch/core")))))))
 
 (module bench_abi
-  (import sh :as sh)
-  (export check-app check-engine check-anim check-edit slab-argv clock-obj no-aot-obj)
+  (export check-app check-engine check-anim check-edit slab-argv clock-id clock-obj no-aot-obj)
 
-  ;; Compiler predicates for the envelope slots shared by the hosted drivers.
-  (def- envelopes () -> (list (list str))
-    '(("AmPatchEnvelope" "pending_token" "0" "8") ("AmPatchEnvelope" "patch_bytes" "16" "8")
-      ("AmPatchEnvelope" "patch_len" "24" "4") ("AmMeasureEnvelope" "pending_token" "0" "8")
-      ("AmMeasureEnvelope" "measure_env_gen" "8" "4") ("AmMeasureEnvelope" "round" "12" "2")
-      ("AmMeasureEnvelope" "ammq_bytes" "16" "8") ("AmMeasureEnvelope" "ammq_len" "24" "4")
-      ("AmEvRec" "kind" "0" "1") ("AmEvRec" "target_node_id" "4" "4") ("AmEvRec" "handler_id" "8" "4")
-      ("AmEvRec" "timestamp_ms" "12" "4") ("AmEvRec" "arg0" "16" "8") ("AmEvRec" "arg1" "24" "4")
-      ("AmEvRec" "arg2" "28" "4") ("AmEvRec" "arg3" "32" "4") ("AmEvRec" "arg4" "36" "4")
-      ("AmEvRec" "aux_seq" "52" "4")))
+  ;; Resolve POSIX CLOCK_MONOTONIC id for target, or -1 for unsupported targets.
+  (def clock-id ((target str)) -> i64
+    (babi-clock-id target))
 
-  ;; The wire sizes and statuses that the driver buffers and loops use.
-  (def- wire () -> (list (list str))
-    '(("sizeof(AmPatchEnvelope)" "<= 128") ("sizeof(AmMeasureEnvelope)" "<= 32") ("sizeof(AmEvRec)" "<= 64")
-      ("sizeof(bool)" "== 1") ("AM_OK" "== 0") ("AM_STATUS_MEASURE_PENDING" "== 1") ("AM_STATUS_PATCH_PENDING" "== 2")
-      ("AM_AMEV_HDR_SIZE" "== 20") ("AM_AMEV_REC_HDR_SIZE" "== 44") ("AM_AMBP_HDR_SIZE" "== 20")
-      ("AM_AMMQ_HDR_SIZE" "== 24") ("AM_AMMR_HDR_SIZE" "== 24") ("AM_MAX_MEASURE_BATCH" "== 512")
-      ("AM_MAGIC_AMMQ" "== 1364020545") ("AM_EV_VIEWPORT" "== 1")))
-
-  ;; POSIX reads use the two native 64-bit fields; the clock number is OS-specific.
-  (def- clock-id ((target str)) -> i64 (if (equal target "aarch64-apple-darwin") 6 1))
-
-  ;; Render a single declarative ABI check, with a diagnostic naming the offending member or constant.
-  (def- assertion ((row (list str))) -> str
-    (let ((name (car row)) (arg (cadr row)))
-      (if (= (len row) 2)
-        (cat "_Static_assert(" name " " arg ", \"" name "\");\n")
-        (cat "_Static_assert(offsetof(" name ", " arg ") == " (nth 2 row)
-             " && sizeof(((" name " *)0)->" arg ") == " (nth 3 row) ", \"" name "." arg "\");\n"))))
-
-  ;; Render all assertions independently so the compiler diagnoses each failed row.
-  (def- assertions ((rows (list (list str))) (acc (list str))) -> str
-    (if (null rows) (string-join (reverse acc) "")
-      (assertions (cdr rows) (cons (assertion (car rows)) acc))))
-
-  ;; Read the live C declarations in the selected configuration, without compiling a C translation unit to an object.
-  (def- check ((cc str) (header str) (rows (list (list str))) (release bool)) -> bool (!exec !io)
-    (let ((r (sh/exec-cmd
-               (append (list cc "-std=c11" "-fsyntax-only" "-D_POSIX_C_SOURCE=200809L" "-Iext/touch/core" "-Iext/touch/ios"
-                             "-include" "stddef.h" "-include" "stdlib.h" "-include" "time.h" "-include" header)
-                       (if release (list "-DALIEN_TOUCH_RELEASE") nil) (list "-x" "c" "-"))
-               (assertions rows nil))))
-      (if (= (at r 0) 0) t
-        (progn (print-err (cat "[FAIL] Touch bench ABI: " (at r 2))) nil))))
-
-  ;; Verify the fixed layout and clock ID together so the actual clock cannot drift from the driver.
-  (def- clock-facts ((target str)) -> (list (list str))
-    (cons (list "CLOCK_MONOTONIC" (cat "== " (str (clock-id target))))
-      '(("struct timespec" "tv_sec" "0" "8") ("struct timespec" "tv_nsec" "8" "8"))))
-
-  ;; Check both the release and development engine layouts as they are built.
-  (def check-engine ((cc str) (target str) (release bool)) -> bool (!exec !io)
-    (check cc "am_ios_reconciler.h"
-      (append (envelopes) (wire) (clock-facts target)
-        '(("AmBpOp" "op" "0" "1") ("AmBpOp" "node_id" "4" "4") ("AmBpOp" "a" "8" "4") ("AmBpOp" "b" "12" "4")
-          ("AmBpOp" "list_id" "60" "4") ("AmBpOp" "total" "64" "4") ("AmBpOp" "first" "68" "4") ("AmBpOp" "end" "72" "4")
-          ("AmBpOp" "scroll_gen" "76" "4") ("AmBpOp" "item_h" "84" "4") ("sizeof(AmBpOp)" "<= 192")
-          ("AmAppStats" "state_bytes_copied" "0" "4") ("AmAppStats" "tree_bytes_copied" "4" "4")
-          ("AmAppStats" "frame_arena_peak" "8" "4") ("sizeof(AmAppStats)" "== 32") ("sizeof(AMUIKitOps)" "== 136")
-          ("AM_EV_TAP" "== 2") ("AM_EV_SCROLL" "== 6") ("AM_BP_BIND_EVENT" "== 11") ("AM_BP_LIST_WINDOW" "== 13")
-          ("AM_BC_MAX_BYTES" "== 4194304"))
-        (if release nil '(("sizeof(AmReloadAuth)" "<= 64") ("AM_RELOAD_KEY_BYTES" "== 32")
-                          ("AM_RELOAD_NONCE_BYTES" "== 16") ("AM_RELOAD_REQ_HDR" "== 60")))) release))
-
-  ;; Confirm the animation storage, seed values and command constants against C before any link.
-  (def check-anim ((cc str) (target str)) -> bool (!exec !io !fs-ro)
-    (check cc "am_anim.h"
-      (append (clock-facts target)
-        (host-prototypes (source-forms "bench/touch/anim_bench.aln") (anim-slots) 12 nil nil)
-        '(("AmSpringConfig" "pos_eps" "24" "8") ("AmSpringConfig" "vel_eps" "32" "8")
-          ("AmDecayConfig" "min_bound" "16" "8") ("AmDecayConfig" "max_bound" "24" "8")
-          ("AmDecayConfig" "has_bounds" "48" "1") ("AmDecayConfig" "bounce_back" "49" "1")
-          ("AmHeroRect" "x" "0" "4") ("AmHeroRect" "y" "4" "4") ("AmHeroRect" "w" "8" "4") ("AmHeroRect" "h" "12" "4")
-          ("AmHeroRect" "radius" "16" "4") ("AmHeroRect" "opacity" "20" "4") ("AmAnimOut" "value" "8" "4")
-          ("sizeof(AmAnimEngine)" "== 7192") ("sizeof(AmAnimOut)" "== 12") ("AM_ANIM_MAX_SLOTS" "== 64")
-          ("sizeof(AmAnimHandle)" "== 4") ("AmAnimHandle" "slot" "0" "2") ("AmAnimHandle" "generation" "2" "2")
-          ("sizeof(AmSpringConfig)" "== 40") ("sizeof(AmDecayConfig)" "== 56") ("sizeof(AmHeroRect)" "== 24")
-          ("AM_SPRING_SNAPPY" "== 0") ("AM_ANIM_FMT_Q4" "== 0") ("AM_ANIM_PROP_TRANSLATE_Y_Q4" "== 25")
-          ("AM_ANIM_PROP_SCROLL_Y_Q4" "== 31") ("AM_ANIM_DECEL_FAST" "== 0.990") ("AM_ANIM_DECEL_NORMAL" "== 0.998")
-          ("AM_ANIM_HERO_POS_EPS" "== 0.001") ("AM_ANIM_HERO_VEL_EPS" "== 0.001"))) nil))
-
-  ;; The frame and turn hosts share the same wire assumptions in debug and release.
-  (def check-app ((cc str) (release bool)) -> bool (!exec !io)
-    (check cc "am_runtime.h"
-      (append (envelopes) (wire) '(("AM_EV_INSETS" "== 13") ("AM_PROFILE_UI_V1" "== 2") ("AM_ERR_INVALID" "== -1"))) release))
-
-  ;; Each slot names its C header type, including size_t and Darwin's enum clockid_t.
-  (def- edit-slots () -> (list (list str))
-    '(("am_app_create_with_config_profile" "AmApp *" "uint32_t" "uint32_t" "const AmSlabConfig *")
-      ("am_app_load_bytecode" "int" "AmApp *" "const uint8_t *" "size_t")
-      ("am_app_destroy" "void" "AmApp *")
-      ("am_app_step" "int" "AmApp *" "const uint8_t *" "size_t" "AmPatchEnvelope *" "AmMeasureEnvelope *")
-      ("am_app_provide_measures" "int" "AmApp *" "uint64_t" "const uint8_t *" "size_t" "AmPatchEnvelope *" "AmMeasureEnvelope *")
-      ("am_app_commit" "int" "AmApp *" "uint64_t")
-      ("am_app_hot_reload_live" "int" "AmApp *" "const uint8_t *" "size_t" "const uint8_t *" "size_t" "uint32_t"
-        "AmPatchEnvelope *" "AmMeasureEnvelope *" "AmLiveReloadReport *")
-      ("am_bc_apply_delta" "int" "const uint8_t *" "size_t" "const uint8_t *" "size_t" "uint8_t *" "size_t" "size_t *")
-      ("am_bc_apply_delta_unverified" "int" "const uint8_t *" "size_t" "const uint8_t *" "size_t" "uint8_t *" "size_t" "size_t *")
-      ("am_amev_write_header" "int" "uint8_t *" "size_t" "uint16_t" "uint32_t" "uint32_t" "uint32_t")
-      ("am_amev_write_record" "int" "uint8_t *" "size_t" "const AmEvRec *")
-      ("am_ammr_write_header" "int" "uint8_t *" "size_t" "uint16_t" "uint64_t" "uint32_t" "uint32_t")
-      ("clock_gettime" "int" "clockid_t" "struct timespec *")))
-
-  ;; The animation driver calls the length-checked Alien engine entry points directly.
-  (def- anim-slots () -> (list (list str))
-    '(("malloc" "void *" "size_t") ("free" "void" "void *") ("clock_gettime" "int" "clockid_t" "struct timespec *")
-      ("am_anim_s_init" "int64_t" "AmAnimEngine *" "int64_t")
-      ("am_anim_s_tick" "int64_t" "AmAnimEngine *" "int64_t" "int64_t" "AmAnimOut *" "int64_t")
-      ("am_anim_s_spring_preset" "int64_t" "int64_t" "AmSpringConfig *" "int64_t")
-      ("am_anim_s_decay_default" "int64_t" "double" "AmDecayConfig *" "int64_t")
-      ("am_anim_s_spring_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
-        "double" "double" "double" "const AmSpringConfig *" "int64_t")
-      ("am_anim_s_decay_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
-        "double" "double" "const AmDecayConfig *" "int64_t")
-      ("am_anim_s_snap_detent" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
-        "double" "double" "double" "const double *" "int64_t" "const AmSpringConfig *" "int64_t" "uint32_t *")
-      ("am_anim_s_hero_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "const AmHeroRect *" "int64_t"
-        "const AmHeroRect *" "int64_t" "double" "double" "double" "const AmSpringConfig *" "int64_t")))
-
-  ;; An unknown symbol cannot silently escape the declaration gate.
-  (def- pointer-row ((name str) (rows (list (list str)))) -> (list str)
-    (cond ((null rows) (error (cat "unchecked host extern: " name)))
-          ((equal name (car (car rows))) (car rows))
-          (t (pointer-row name (cdr rows)))))
-
-  ;; Check the Alien register representation while retaining the exact C typedef in the assertion.
-  (def- c-type ((ty str) (header str)) -> str
-    (if (cond ((equal ty "c-ptr") (>= (string-find header "*" 0) 0))
-              ((equal ty "u16") (equal header "uint16_t"))
-              ((equal ty "u32") (member header '("uint32_t" "AmAnimHandle")))
-              ((equal ty "u64") (member header '("uint64_t" "size_t")))
-              ((equal ty "i32") (member header '("int32_t" "int" "clockid_t")))
-              ((equal ty "i64") (equal header "int64_t"))
-              ((equal ty "f64") (equal header "double"))
-              ((equal ty "void") (equal header "void")) (t nil))
-      header (error (cat "host ABI type mismatch: " ty " / " header))))
-
-  ;; Collect normalized strings in linear time from constant-time indexed reads.
-  (def- collect-source ((n i64) (read-at (fn (i64) str)) (acc (list str))) -> (list str)
-    (if (= n 0) acc (collect-source (- n 1) read-at (cons (funcall read-at (- n 1)) acc))))
-
-  ;; Normalize parsed argument syntax once; the ABI renderer consumes only concrete strings.
-  (def- source-args ((text str)) -> (list str)
-    (let ((v (apply vec (car (parse-lisp text)))))
-      (collect-source (len v)
-        (lambda ((i i64)) -> str (let ((arg (at v i))) (str (if (pairp arg) (cadr arg) arg)))) nil)))
-
-  ;; Keep heterogeneous parser values at the read boundary, not in typed helper parameters.
-  (def- source-forms ((path str)) -> (list str) !fs-ro
-    (let ((v (apply vec (parse-lisp (read-file path)))))
-      (collect-source (len v) (lambda ((i i64)) -> str (str (at v i))) nil)))
-
-  ;; Pair every source argument with exactly one header slot; reject arity drift before invoking C.
-  (def- c-args ((args (list str)) (slots (list str)) (acc (list str))) -> str
-    (cond ((and (null args) (null slots)) (if (null acc) "void" (string-join (reverse acc) ", ")))
-          ((or (null args) (null slots)) (error "host extern argument count changed"))
-          (t (c-args (cdr args) (cdr slots) (cons (c-type (car args) (car slots)) acc)))))
-
-  ;; Derive function-pointer assertions from the actual host, including the two Alien-owned link leaves.
-  (def- host-prototypes ((forms (list str)) (slots (list (list str))) (count i64)
-                        (seen (list str)) (acc (list (list str)))) -> (list (list str))
-    (if (null forms)
-      (if (= (len seen) count) (reverse acc) (error "host extern coverage changed"))
-      (let ((f (car (parse-lisp (car forms)))))
-        (cond
-          ((and (pairp f) (equal (car f) 'def-) (member (cadr f) '(amev-header ammr-header)))
-           (let* ((body (nth (- (len f) 1) f)) (cf (nth 1 body))
-                  (name (if (equal (cadr f) 'amev-header) "am_amev_write_header" "am_ammr_write_header"))
-                  (decl (list 'extern-c (cadr f) name (nth 1 cf) '-> (nth 3 cf))))
-             (if (and (equal (car body) 'call-c-fn) (equal (car cf) 'c-fn))
-               (host-prototypes (cons (str decl) (cdr forms)) slots count seen acc) (error "edit codec call shape changed"))))
-          ((not (and (pairp f) (equal (car f) 'extern-c))) (host-prototypes (cdr forms) slots count seen acc))
-          (t (let ((name (nth 2 f)) (args (nth 3 f)) (ret (nth 5 f)))
-               (if (member name seen) (error (cat "duplicate host extern: " name)) nil)
-               (if (member name '("app_abi_slab_feed" "bench_abi_clock_id" "app_abi_amev_header" "app_abi_ammr_header"))
-                 (if (and (null args) (equal ret (if (equal name "bench_abi_clock_id") 'i64 'c-ptr)))
-                   (host-prototypes (cdr forms) slots count (cons name seen) acc)
-                   (error (cat "Alien link leaf prototype changed: " name)))
-                 (let* ((row (pointer-row name slots))
-                        (sig (cat (c-type (str ret) (cadr row)) " (*)(" (c-args (source-args (str args)) (cddr row) nil) ")")))
-                   (host-prototypes (cdr forms) slots count (cons name seen)
-                     (cons (list (cat "_Generic(&" name ", " sig ": 1, default: 0)") "== 1") acc))))))))))
-
-  ;; Check every host declaration and the report fields before linking the live-edit verifier.
-  (def check-edit ((cc str) (target str)) -> bool (!exec !io !fs-ro)
-    (check cc "am_runtime.h"
-      (append (envelopes) (wire) (clock-facts target)
-        (host-prototypes (source-forms "bench/touch/edit_reload_host.aln") (edit-slots) 17 nil nil)
-        '(("AmLiveReloadReport" "mode" "0" "4") ("AmLiveReloadReport" "was_full_reset" "12" "4")
-          ("sizeof(AmLiveReloadReport)" "== 16") ("sizeof(size_t)" "== 8") ("sizeof(clockid_t)" "== 4")
-          ("AM_RELOAD_FLAG_DIFF" "== 1") ("AM_RELOAD_MODE_SAME_SCHEMA" "== 0")
-          ("AM_PROFILE_UI_V1" "== 2") ("AM_Q4_UNIT" "== 16") ("AM_BC_MAX_BYTES" "== 4194304"))) nil))
-
-  ;; Compile the data-address leaf (C data imports deliberately do not claim IR verification).
+  ;; Command argv compiling bench/touch/abi/bench_abi_s.als into relocatable object obj.
   (def slab-argv ((alien str) (target str) (obj str)) -> (list str)
-    (list alien "--allow-extern-c" "--hidden" "--target" target "-O2" "--file" "bench/touch/bench_abi_s.als" "--out-obj" obj))
+    (babi-slab-argv alien target obj))
 
-  ;; Compile a tiny Typed Alien-S leaf with a build-selected constant or symbol.
-  (def- scalar-obj ((alien str) (target str) (obj str) (symbol str) (ty str) (value i64)) -> bool (!fs !exec !io)
-    (let ((src (cat obj ".als")))
-      (write-file src (cat "(def " symbol " () -> " ty " (return " (str value) "))\n"))
-      (let ((r (sh/exec-cmd (list alien "--target" target "--hidden" "-O2" "--verify-ir" "--file" src "--out-obj" obj) "")))
-        (if (= (at r 0) 0) t
-          (progn (print-err (cat "[FAIL] Touch bench ABI leaf: " (at r 1) (at r 2))) nil)))))
-
-  ;; Keep clock selection out of the timed calls and use the same ID that the declaration gate checked.
+  ;; Emit a verified Typed Alien-S object providing bench_abi_clock_id for target.
   (def clock-obj ((alien str) (target str) (obj str)) -> bool (!fs !exec !io)
-    (scalar-obj alien target obj "bench_abi_clock_id" "i64" (clock-id target)))
+    (babi-clock-obj alien target obj))
 
-  ;; VM-only binaries link this explicit fallback; AOT links must supply the real emitted getter.
+  ;; Emit a verified Typed Alien-S fallback returning null (0) for VM-only links without an AOT module.
   (def no-aot-obj ((alien str) (target str) (obj str) (symbol str)) -> bool (!fs !exec !io)
-    (scalar-obj alien target obj symbol "c-ptr" 0)))
+    (babi-no-aot-obj alien target obj symbol))
+
+  ;; Check app_host.aln ABI layouts against touch.proto_ids, touch_abi.aln, and touch_test_abi.c.
+  (def check-app ((cc str) (release bool)) -> bool (!io !exec !fs-ro)
+    (babi-check-app cc release))
+
+  ;; Check engine_ffi.aln ABI layouts against touch.proto_ids, touch_abi.aln, and touch_test_abi.c.
+  (def check-engine ((cc str) (target str) (release bool)) -> bool (!io !exec !fs-ro)
+    (babi-check-engine cc target release))
+
+  ;; Check anim_bench.aln ABI layouts against touch_abi.aln and touch_test_abi.c.
+  (def check-anim ((cc str) (target str)) -> bool (!io !exec !fs-ro)
+    (babi-check-anim cc target))
+
+  ;; Check edit_reload_host.aln ABI layouts against touch_abi.aln and touch_test_abi.c.
+  (def check-edit ((cc str) (target str)) -> bool (!io !exec !fs-ro)
+    (babi-check-edit cc target)))
+
+;; ---- End-to-End Verification Suite (`alien-run bench/touch/bench_abi.aln`) ----
+
+;; Record one check verdict, printing a diagnostic on failure and returning failure count (0 or 1).
+(def- babi-expect ((ok bool) (what str)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [OK] " what)) 0)
+    (progn (print-err (cat "  [FAIL] " what)) 1)))
+
+;; Run command argv and fail with stderr if exit status is non-zero.
+(def- babi-run-ok? ((argv (list str)) (what str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      t
+      (progn (print-err (cat "  [FAIL] " what ": " (at r 1) (at r 2))) nil))))
+
+;; Resolve host target triple for live end-to-end compilation and execution.
+(def- babi-host-target () -> str !exec
+  (let ((os (babi-trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (babi-trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((and (equal os "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
+      ((and (equal os "Linux") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-linux")
+      ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+      (t ""))))
+
+;; Locate host C compiler (`clang` or `cc`) for linking engine C sources.
+(def- babi-find-cc () -> (? str) (!fs-ro !exec)
+  (let ((c1 (sh/which "clang")))
+    (if (not (null c1)) c1 (sh/which "cc"))))
+
+;; Mutate one struct size in `tb` for negative fail-closed self-checks.
+(def- babi-tamper-sz ((tb BabiTable) (snm str) (bad-sz i64)) -> BabiTable
+  (let* ((st (BabiTable-structs tb))
+         (old (get st snm)))
+    (make-BabiTable (put st snm (cons bad-sz (cdr old))) (BabiTable-consts tb))))
+
+;; Mutate one struct member offset in `tb` for negative fail-closed self-checks.
+(def- babi-tamper-off ((tb BabiTable) (snm str) (fnm str) (bad-off i64)) -> BabiTable
+  (let* ((st (BabiTable-structs tb))
+         (old (get st snm)))
+    (make-BabiTable (put st snm (cons (car old) (put (cdr old) fnm bad-off))) (BabiTable-consts tb))))
+
+;; Verify negative mutations on BabiTable, target triples, and symbol validation fail closed.
+(def- babi-test-negatives ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((tb (babi-load-abi "tests/touch/c11/touch_abi.aln")))
+    (if (null tb)
+      (babi-expect nil "load touch_abi.aln for negative checks")
+      (let ((tb-no-rl (make-BabiTable (del (BabiTable-structs tb) "AmReloadAuth") (BabiTable-consts tb))))
+        (+ (babi-expect (not (babi-app-table-ok? (babi-tamper-sz tb "AmPatchEnvelope" 80)))
+             "tampered AmPatchEnvelope size rejected")
+           (babi-expect (not (babi-app-table-ok? (babi-tamper-off tb "AmEvRec" "aux_seq" 48)))
+             "tampered AmEvRec.aux_seq offset rejected")
+           (babi-expect (not (babi-engine-table-ok? (babi-tamper-sz tb "AMUIKitOps" 128) nil))
+             "tampered AMUIKitOps size rejected")
+           (babi-expect (and (not (babi-engine-table-ok? tb-no-rl nil)) (babi-engine-table-ok? tb-no-rl t))
+             "dev engine requires AmReloadAuth while release omits it")
+           (babi-expect (not (babi-anim-table-ok? (babi-tamper-off tb "AmHeroRect" "opacity" 16)))
+             "tampered AmHeroRect.opacity offset rejected")
+           (babi-expect (not (babi-edit-table-ok? (babi-tamper-sz tb "AmLiveReloadReport" 12)))
+             "tampered AmLiveReloadReport size rejected")
+           (babi-expect (and (fx= (babi-clock-id "x86-64-linux") 1)
+                             (fx= (babi-clock-id "aarch64-apple-darwin") 6)
+                             (fx< (babi-clock-id "wasm32-wasi") 0))
+             "clock-id resolves Linux/Darwin and rejects unsupported target")
+           (babi-expect (and (not (babi-valid-sym? ""))
+                             (not (babi-valid-sym? "9bad"))
+                             (not (babi-valid-sym? "bad;sym"))
+                             (not (babi-valid-sym? "bad-sym")))
+             "symbol validator rejects malformed identifiers"))))))
+
+;; Compile cross-target slab-argv objects for Linux x86-64, Linux AArch64, and macOS AArch64.
+(def- babi-test-cross-objs ((dir str)) -> i64 (!io !fs !exec)
+  (+ (babi-expect (babi-run-ok? (babi-slab-argv "build/alien" "x86-64-linux" (cat dir "/slab_x64.o")) "slab x86-64")
+       "slab-argv compiles x86-64-linux object")
+     (babi-expect (babi-run-ok? (babi-slab-argv "build/alien" "aarch64-linux" (cat dir "/slab_a64.o")) "slab aarch64")
+       "slab-argv compiles aarch64-linux object")
+     (babi-expect (babi-run-ok? (babi-slab-argv "build/alien" "aarch64-apple-darwin" (cat dir "/slab_mac.o")) "slab macos")
+       "slab-argv compiles aarch64-apple-darwin object")
+     (babi-expect (and (babi-clock-obj "build/alien" "x86-64-linux" (cat dir "/clk_x64.o"))
+                       (babi-clock-obj "build/alien" "aarch64-apple-darwin" (cat dir "/clk_mac.o")))
+       "clock-obj compiles Linux and Darwin objects")))
+
+;; Runtime leaf specs `(stem path opt)` required to link the Touch C engine.
+(def- babi-leaf-specs () -> (list (vec str))
+  (list (vec "am_core_leaf_s" "lib/touch/am_core_leaf_s.aln" "-O2")
+        (vec "am_core_aot_leaf_s" "lib/touch/am_core_aot_leaf_s.aln" "-O2")
+        (vec "am_core_reload_leaf_s" "lib/touch/am_core_reload_leaf_s.aln" "-O2")
+        (vec "am_layout_leaf_s" "ext/touch/core/am_layout_leaf_s.aln" "-O2")
+        (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.aln" "-O2")
+        (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
+        (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
+        (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")
+        (vec "am_ios_leaf_s" "lib/touch/am_ios_leaf_s.aln" "-O2")
+        (vec "am_native_service" "ext/touch/core/am_native_service.als" "-O2")))
+
+;; Compile each Typed Alien-S runtime leaf in `specs`, returning object list or nil on failure.
+(def- babi-build-leaves ((dir str) (tgt str) (specs (list (vec str))) (acc (list str))) -> (list str) (!io !exec)
+  (if (null specs)
+    (reverse acc)
+    (let* ((sp (car specs))
+           (out (cat dir "/" (at sp 0) ".o"))
+           (ok (babi-run-ok?
+                 (list "build/alien" "--alien-s" "--hidden" "--target" tgt (at sp 2) "--verify-ir"
+                       "--file" (at sp 1) "--out-obj" out)
+                 (at sp 0))))
+      (if ok (babi-build-leaves dir tgt (cdr specs) (cons out acc)) nil))))
+
+;; Run live header_check.aln negative tests against real Clang dumps and synthetic bad inputs.
+(def- babi-test-hdr-negatives ((dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((c (hdr/compiler cc)))
+    (if (equal c "")
+      (babi-expect nil "clang available for live header_check negative tests")
+      (let* ((flags (list "-std=c11" "-Iext/touch/core" "-Iext/touch/ios" "-DAM_TEST_WITH_POSIX"))
+             (d (at (sh/exec-cmd (append (list c) flags
+                      (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only"
+                            "tests/touch/touch_test_abi.c")) "") 1))
+             (m (at (sh/exec-cmd (append (list c) flags
+                      (list "-dM" "-E" "tests/touch/touch_test_abi.c")) "") 1))
+             (e (at (sh/exec-cmd (append (list c) flags
+                      (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only"
+                            "tests/touch/touch_test_abi.c")) "") 1))
+             (ast (at (sh/exec-cmd (append (list c) flags
+                        (list "-Xclang" "-ast-dump" "-fsyntax-only"
+                              "tests/touch/touch_test_abi.c")) "") 1))
+             (bad-edit-ty (cat dir "/bad_edit_ty.aln"))
+             (bad-edit-dup (cat dir "/bad_edit_dup.aln"))
+             (bad-edit-codec (cat dir "/bad_edit_codec.aln"))
+             (bad-anim-arg (cat dir "/bad_anim_arg.aln"))
+             (edit-src (read-file "bench/touch/edit_reload_host.aln"))
+             (anim-src (read-file "bench/touch/anim_bench.aln"))
+             (p-ty (string-find edit-src "(flags u32)" 0))
+             (p-c (string-find edit-src "(c-fn (c-ptr u64 u16 u64 u32 u32) -> i32)" 0))
+             (p-a (string-find anim-src "(dt i64) " 0))
+             (_ (write-file bad-edit-ty
+                  (if (fx< p-ty 0) "" (cat (sub edit-src 0 p-ty) "(flags u64)" (sub edit-src (fx+ p-ty 11) (len edit-src))))))
+             (_ (write-file bad-edit-dup
+                  (cat edit-src "\n(extern-c dup-d \"am_app_destroy\" ((app c-ptr)) -> i32)\n")))
+             (_ (write-file bad-edit-codec
+                  (if (fx< p-c 0) "" (cat (sub edit-src 0 p-c) "(c-fn (c-ptr u64 u32 u64 u32 u32) -> i32)" (sub edit-src (fx+ p-c 41) (len edit-src))))))
+             (_ (write-file bad-anim-arg
+                  (if (fx< p-a 0) "" (cat (sub anim-src 0 p-a) (sub anim-src (fx+ p-a 9) (len anim-src))))))
+             (cid (babi-clock-id tgt))
+             (wrong-cid (if (fx= cid 1) 2 1))
+             (bad-ts-layout "struct timespec\n  0 | long tv_sec\n  4 | long tv_nsec\n  | [sizeof=16, align=8]\n")
+             (bad-ts-ast "Dumping timespec:\nRecordDecl struct timespec definition\n|-FieldDecl tv_sec 'unsigned long'\n`-FieldDecl tv_nsec 'long'\n")
+             (bad-clk-ast "Dumping clockid_t:\nTypedefDecl clockid_t 'long'\n")
+             (bad-macros "#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n#define __SIZEOF_INT__ 4\n")
+             (fake-cc (cat dir "/fake_gcc.sh"))
+             (_ (write-file fake-cc "#!/bin/sh\necho 'gcc (fake) 13.0'\n"))
+             (_ (sh/chmod "755" fake-cc)))
+        (+ (babi-expect (not (hdr/record-ok d "struct AmLiveReloadReport\n" 16
+                               (list "4 | uint32_t mode") "AmLiveReloadReport" nil))
+             "header_check record-ok rejects wrong field offset")
+           (babi-expect (not (hdr/record-ok d "struct AmLiveReloadReport\n" 20
+                               (list "0 | uint32_t mode") "AmLiveReloadReport" nil))
+             "header_check record-ok rejects wrong struct size")
+           (babi-expect (not (hdr/macros-ok m (list "#define AM_AMEV_HDR_SIZE 21U") nil))
+             "header_check macros-ok rejects wrong macro value")
+           (babi-expect (not (hdr/enum-ok e "AM_STATUS_PATCH_PENDING" 99 nil))
+             "header_check enum-ok rejects wrong enum value")
+           (babi-expect (not (hdr/fns-ok ast (list (cons "am_app_destroy" "int (AmApp *)")) m nil))
+             "header_check fns-ok rejects wrong function signature")
+           (babi-expect (and (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'void *(__size_t)' extern\n"
+                               (list (cons "malloc" "void *(size_t)"))
+                               "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n" nil)
+                             (not (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'void *(int)' extern\n"
+                                    (list (cons "malloc" "void *(size_t)"))
+                                    "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n" nil))
+                             (not (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'int *(__size_t)' extern\n"
+                                    (list (cons "malloc" "void *(size_t)"))
+                                    "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n" nil))
+                             (not (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'void *(__size_t)' extern\n"
+                                    (list (cons "malloc" "int *(__size_t)"))
+                                    "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n" nil)))
+             "header_check fns-ok accepts Clang 23 malloc __size_t and rejects bad width/return")
+           (babi-expect (and (hdr/macros-ok "#define A 60U\n#define B (24U)\n"
+                               (list "#define A 60" "#define B 24") nil)
+                             (not (hdr/macros-ok "#define A 61U\n" (list "#define A 60") nil))
+                             (not (hdr/macros-ok "#define A 020U\n" (list "#define A 20") nil))
+                             (hdr/macros-ok "#define A 030U\n" (list "#define A 24") nil)
+                             (hdr/macros-ok "#define A 0b11000\n" (list "#define A 24") nil)
+                             (not (hdr/macros-ok "#define A 18446744073709551640U\n" (list "#define A 24") nil)))
+             "header_check macros-ok compares integer literals numerically with strict base and overflow checks")
+           (babi-expect (let ((m8 "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n"))
+                          (and (not (hdr/fns-ok
+                                      (cat "|-FunctionDecl 0x1 <stdlib.h:1:1> col:1 implicit malloc 'void *(unsigned long)' extern\n"
+                                           "|-FunctionDecl 0x2 prev 0x1 <stdlib.h:2:1> col:1 malloc 'void *(int)' extern\n")
+                                      (list (cons "malloc" "void *(size_t)")) m8 nil))
+                               (not (hdr/fns-ok
+                                      (cat "|-FunctionDecl 0x1 <stdlib.h:1:1> col:1 implicit free 'void (void *)' extern\n"
+                                           "|-FunctionDecl 0x2 prev 0x1 <stdlib.h:2:1> col:1 free 'int (void *)' extern\n")
+                                      (list (cons "free" "void (void *)")) m8 nil))
+                               (not (hdr/fns-ok
+                                      "|-FunctionDecl 0x1 <stdlib.h:1:1> col:1 implicit malloc 'void *(unsigned long)' extern\n"
+                                      (list (cons "malloc" "void *(size_t)")) m8 nil))))
+             "header_check fns-ok ignores implicit FunctionDecls and rejects drifted header decls")
+           (babi-expect (not (hdr/clock-monotonic-ok m "" wrong-cid nil))
+             "header_check clock-monotonic-ok rejects wrong clock id")
+           (babi-expect (and (not (hdr/timespec-ok bad-ts-layout bad-ts-ast bad-macros nil))
+                             (not (hdr/timespec-ok "struct timespec\n  0 | long tv_sec\n  8 | long tv_nsec\n  | [sizeof=16, align=8]\n"
+                                    bad-ts-ast bad-macros nil)))
+             "header_check timespec-ok rejects bad offset and unsigned tv_sec")
+           (babi-expect (not (hdr/clockid-ok bad-clk-ast bad-macros nil))
+             "header_check clockid-ok rejects non-int/non-enum clockid_t")
+           (babi-expect (and (fx>= p-ty 0) (null (hdr/host-prototypes bad-edit-ty (hdr/edit-slots) (hdr/edit-leaves) 17 nil)))
+             "host-prototypes rejects edit flags u32->u64 drift")
+           (babi-expect (null (hdr/host-prototypes bad-edit-dup (hdr/edit-slots) (hdr/edit-leaves) 17 nil))
+             "host-prototypes rejects duplicate am_app_destroy drift")
+           (babi-expect (and (fx>= p-c 0) (null (hdr/host-prototypes bad-edit-codec (hdr/edit-slots) (hdr/edit-leaves) 17 nil)))
+             "host-prototypes rejects AMMR round u16->u32 codec drift")
+           (babi-expect (and (fx>= p-a 0) (null (hdr/host-prototypes bad-anim-arg (hdr/anim-slots) (hdr/anim-leaves) 12 nil)))
+             "host-prototypes rejects dropped dt arg in anim_bench.aln")
+           (babi-expect (equal (hdr/resolve-clang-with fake-cc nil nil nil) "")
+             "resolve-clang-with fails closed when no clang exists"))))))
+
+;; Run `argv` under Valgrind Memcheck with `0xb4` malloc poison and strict zero-leak enforcement.
+(def- babi-vg-check ((vg (? str)) (argv (list str)) (what str)) -> i64 (!io !exec)
+  (if (null vg)
+    (progn (print (cat "  [SKIP] Valgrind 0xb4 " what ": valgrind not found")) 0)
+    (babi-expect
+      (babi-run-ok?
+        (append (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all"
+                      "--malloc-fill=0xb4" "--free-fill=0xde" "-q")
+                argv)
+        (cat "Valgrind 0xb4 " what))
+      (cat "Valgrind 0xb4 + 0 leaks: " what))))
+
+;; Build and verify the pure-Alien 120 Hz animation driver linked without any C translation unit.
+(def- babi-test-anim-e2e ((cc str) (tgt str) (dir str) (vg (? str))) -> i64 (!io !fs !exec)
+  (let* ((leaf (cat dir "/am_anim_abi.o"))
+         (clk (cat dir "/anim_clock.o"))
+         (drv (cat dir "/anim_bench.o"))
+         (bin (cat dir "/bench-anim-120hz"))
+         (ok (and (babi-clock-obj "build/alien" tgt clk)
+                  (babi-run-ok? (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt
+                                      "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" leaf)
+                                "am_anim_abi.als")
+                  (babi-run-ok? (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/touch" "--strict-types"
+                                      "--caps" "ffi,io" "--target" tgt "-O2" "--verify-ir"
+                                      "--file" "bench/touch/anim_bench.aln" "--out-obj" drv)
+                                "anim_bench.aln")
+                  (babi-run-ok? (list cc "-O2" leaf clk drv "-o" bin) "link bench-anim-120hz"))))
+    (if (not ok)
+      (babi-expect nil "build bench-anim-120hz without C shims")
+      (let ((r (sh/exec-cmd (list bin "2" "3") "")))
+        (+ (babi-expect (and (fx= (at r 0) 0) (babi-has-sub (at r 1) "\"engine\": \"am_anim\"")
+                             (babi-has-sub (at r 1) "\"active_slots\": 64")
+                             (babi-has-sub (at r 1) "257698024013")
+                             (babi-has-sub (at r 1) "1236952456470")
+                             (babi-has-sub (at r 1) "4947809810322"))
+             "bench-anim-120hz 2 3 runs end-to-end with Pure-Alien clock leaf")
+           (babi-vg-check vg (list bin "1" "2") "bench-anim-120hz"))))))
+
+;; Encode little-endian u32 for compact ATSC script construction.
+(def- babi-le32 ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255))
+       (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 24) 255))))
+
+;; Encode one 44-byte AMEV record for the mount+tap ATSC fixture.
+(def- babi-amev-rec ((kind i64) (tid i64) (hid i64) (ts i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (aux i64)) -> str
+  (cat (bytes-byte kind) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+       (babi-le32 tid) (babi-le32 hid) (babi-le32 ts)
+       (babi-le32 a0) (babi-le32 0)
+       (babi-le32 a1) (babi-le32 a2) (babi-le32 a3) (babi-le32 a4) (babi-le32 aux)))
+
+;; Build a valid 2-turn ATSC script (mount + tap on node 2).
+(def- babi-good-atsc () -> str
+  (let ((m (cat "AMEV" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                (babi-le32 0) (babi-le32 0) (babi-le32 2)
+                (babi-amev-rec 1 0 0 1 32 6240 13504 944 544 1)
+                (babi-amev-rec 13 0 0 1 0 0 0 0 0 1)))
+        (tap (cat "AMEV" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                  (babi-le32 1) (babi-le32 1) (babi-le32 1)
+                  (babi-amev-rec 2 2 1 2 0 0 0 1 0 0))))
+    (cat "ATSC" (babi-le32 2)
+         (bytes-byte 1) (babi-le32 (len m)) m (babi-le32 0)
+         (bytes-byte 1) (babi-le32 (len tap)) tap (babi-le32 0))))
+
+;; Core C sources for linking app hosts and engine drivers.
+(def- babi-core-c () -> (list str)
+  (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
+        "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+        "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_vm.c"))
+
+;; Build and verify app_first_frame and app_turns (AOT + VM fallback) end-to-end plus Valgrind 0xb4.
+(def- babi-test-app-e2e ((cc str) (tgt str) (dir str) (core-leaves (list str)) (w5-c str) (w5-ambc str) (vg (? str)))
+  -> i64 (!io !fs !exec)
+  (let* ((slab-o (cat dir "/app_abi.o"))
+         (no-aot (cat dir "/app_no_aot.o"))
+         (ff-o (cat dir "/app_first_frame.o"))
+         (turns-o (cat dir "/app_turns.o"))
+         (ff-bin (cat dir "/app-first-frame"))
+         (turns-aot (cat dir "/app-turns-aot"))
+         (turns-vm (cat dir "/app-turns-vm"))
+         (atsc (cat dir "/good.atsc"))
+         (bad-atsc (cat dir "/bad.atsc"))
+         (good (babi-good-atsc))
+         (_ (write-file atsc good))
+         (_ (write-file bad-atsc (sub good 0 (fx- (len good) 3))))
+         (cflags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"))
+         (ok (and (babi-run-ok? (babi-slab-argv "build/alien" tgt slab-o) "app_abi.o")
+                  (babi-no-aot-obj "build/alien" tgt no-aot "app_get_vtable")
+                  (babi-run-ok? (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/touch" "--strict-types"
+                                      "--caps" "ffi,io" "--target" tgt "-O2" "--verify-ir"
+                                      "--file" "bench/touch/app_first_frame.aln" "--out-obj" ff-o)
+                                "app_first_frame.aln")
+                  (babi-run-ok? (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/touch" "--strict-types"
+                                      "--caps" "ffi,io,fs-ro" "--target" tgt "-O2" "--verify-ir"
+                                      "--file" "bench/touch/app_turns.aln" "--out-obj" turns-o)
+                                "app_turns.aln")
+                  (babi-run-ok? (append cflags (list ff-o slab-o w5-c) (babi-core-c) core-leaves (list "-o" ff-bin))
+                                "link app-first-frame")
+                  (babi-run-ok? (append cflags (list turns-o slab-o w5-c) (babi-core-c) core-leaves (list "-o" turns-aot))
+                                "link app-turns-aot")
+                  (babi-run-ok? (append cflags (list turns-o slab-o no-aot) (babi-core-c) core-leaves (list "-o" turns-vm))
+                                "link app-turns-vm"))))
+    (if (not ok)
+      (babi-expect nil "build app-first-frame and app-turns")
+      (let ((r-ff (sh/exec-cmd (list ff-bin "--check") ""))
+            (r-aot (sh/exec-cmd (list turns-aot atsc) ""))
+            (r-vm (sh/exec-cmd (list turns-vm atsc w5-ambc) ""))
+            (r-vm-no-bc (sh/exec-cmd (list turns-vm atsc) ""))
+            (r-bad (sh/exec-cmd (list turns-aot bad-atsc) "")))
+        (+ (babi-expect (and (fx= (at r-ff 0) 0) (babi-has-sub (at r-ff 1) "first frame 225 patch bytes, identical"))
+             "app-first-frame --check matches independent reference")
+           (babi-expect (and (fx= (at r-aot 0) 0) (fx= (at r-vm 0) 0)
+                             (fx= (at r-vm-no-bc 0) 1) (fx= (at r-bad 0) 1))
+             "app-turns AOT + VM-fallback pass good ATSC and reject missing AMBC / truncated ATSC")
+           (babi-vg-check vg (list ff-bin "--check") "app-first-frame")
+           (babi-vg-check vg (list turns-vm atsc w5-ambc) "app-turns-vm"))))))
+
+;; Build and verify bench_engine (--end-to-end) and bench_reload_iter with Pure-Alien ABI leaves + Valgrind 0xb4.
+(def- babi-test-engine-e2e ((cc str) (tgt str) (dir str) (all-leaves (list str)) (w1-ambc str) (vg (? str)))
+  -> i64 (!io !fs !exec)
+  (let* ((clk (cat dir "/eng_clock.o"))
+         (no-aot (cat dir "/eng_no_aot.o"))
+         (eng-leaf (cat dir "/engine_leaf_s.o"))
+         (eng-o (cat dir "/bench_engine.o"))
+         (rel-o (cat dir "/bench_reload_iter.o"))
+         (eng-bin (cat dir "/bench-engine"))
+         (rel-bin (cat dir "/bench-reload-iter"))
+         (cflags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DAM_TEST_WITH_IOS"
+                       "-Iext/touch/core" "-Iext/touch/ios"))
+         (csrcs (append (list "tests/touch/touch_test_abi.c"
+                              "ext/touch/ios/am_ios_reconciler.c")
+                        (babi-core-c)))
+         (ok (and (babi-clock-obj "build/alien" tgt clk)
+                  (babi-no-aot-obj "build/alien" tgt no-aot "am_bench_aot_get_vtable")
+                  (babi-run-ok? (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                      "--file" "bench/touch/engine_leaf_s.als" "--out-obj" eng-leaf)
+                                "engine_leaf_s.als")
+                  (babi-run-ok? (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/touch" "--strict-types"
+                                      "--caps" "ffi,io,fs-ro,try" "--target" tgt "-O2" "--verify-ir"
+                                      "--file" "bench/touch/bench_engine.aln" "--out-obj" eng-o)
+                                "bench_engine.aln")
+                  (babi-run-ok? (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/touch" "--strict-types"
+                                      "--caps" "ffi,io,fs-ro,try" "--target" tgt "-O2" "--verify-ir"
+                                      "--file" "bench/touch/bench_reload_iter.aln" "--out-obj" rel-o)
+                                "bench_reload_iter.aln")
+                  (babi-run-ok? (append cflags (list eng-o eng-leaf clk no-aot) csrcs all-leaves (list "-o" eng-bin))
+                                "link bench-engine")
+                  (babi-run-ok? (append cflags (list rel-o eng-leaf clk no-aot) csrcs all-leaves (list "-o" rel-bin))
+                                "link bench-reload-iter"))))
+    (if (not ok)
+      (babi-expect nil "build bench-engine and bench-reload-iter")
+      (let ((r-eng (sh/exec-cmd (list eng-bin "w1" w1-ambc "abi" "1" "2" "1" "vm" "--end-to-end") ""))
+            (r-rel (sh/exec-cmd (list rel-bin w1-ambc "--trials" "2") "")))
+        (+ (babi-expect (and (fx= (at r-eng 0) 0) (babi-has-sub (at r-eng 1) "\"workload\":\"flex-layout-500\"")
+                             (babi-has-sub (at r-eng 1) "\"end_to_end\":true"))
+             "bench-engine w1 --end-to-end runs with Pure-Alien clock + no-aot leaves")
+           (babi-expect (and (fx= (at r-rel 0) 0) (babi-has-sub (at r-rel 1) "trial_ns="))
+             "bench-reload-iter w1 --trials 2 runs with Pure-Alien ABI leaves")
+           (babi-vg-check vg (list eng-bin "w1" w1-ambc "abi" "1" "1" "1" "vm" "--end-to-end") "bench-engine")
+           (babi-vg-check vg (list rel-bin w1-ambc "--trials" "1") "bench-reload-iter"))))))
+
+;; Take the first `n` elements of `xs` in order.
+(def- babi-take ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (babi-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Run the Pure-Alien ABI verification suite inside a fresh temporary directory.
+;; When `fast` is true, skip the slow leaf recompilation/link/Valgrind legs covered by standalone runs.
+(def- babi-run-suite ((dir str) (fast bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((f-neg (babi-test-negatives dir))
+         (f-cross (babi-test-cross-objs dir))
+         (tgt (babi-host-target))
+         (cc (babi-find-cc))
+         (vg (sh/which "valgrind")))
+    (if (and (not fast) (null vg)) (print "[SKIP] bench_abi Valgrind: valgrind not found") nil)
+    (cond
+      ((equal tgt "")
+       (print "[SKIP] bench_abi live link checks: unsupported host target")
+       (+ f-neg f-cross 1))
+      ((null cc)
+       (print "[SKIP] bench_abi live C-engine link checks: clang/cc not found")
+       (+ f-neg f-cross 1))
+      (t
+       (let* ((f-hdr-neg (babi-test-hdr-negatives dir cc tgt))
+              (f-chk (+ (babi-expect (and (babi-check-app cc nil) (babi-check-app cc t))
+                          "check-app (dev + release)")
+                        (babi-expect (and (babi-check-engine cc tgt nil) (babi-check-engine cc tgt t))
+                          "check-engine (dev + release)")
+                        (babi-expect (babi-check-anim cc tgt) "check-anim")
+                        (babi-expect (babi-check-edit cc tgt) "check-edit"))))
+         (if fast
+           (+ f-neg f-cross f-hdr-neg f-chk)
+           (let* ((f-anim (babi-test-anim-e2e cc tgt dir vg))
+                  (all-leaves (babi-build-leaves dir tgt (babi-leaf-specs) nil))
+                  (core-leaves (babi-take all-leaves 8 nil))
+                  (w5-c (cat dir "/w5.c"))
+                  (w5-ambc (cat dir "/w5.ambc"))
+                  (w1-ambc (cat dir "/w1.ambc"))
+                  (w-ok (and (fx= (len all-leaves) 10)
+                             (babi-run-ok? (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                                                 "examples/touch/emit_aot.aln"
+                                                 "bench/touch/workloads/w5_chat60.aln" w5-c "app")
+                                           "emit w5.c")
+                             (babi-run-ok? (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                                                 "examples/touch/emit_bytecode.aln"
+                                                 "bench/touch/workloads/w5_chat60.aln" w5-ambc)
+                                           "emit w5.ambc")
+                             (babi-run-ok? (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                                                 "examples/touch/emit_bytecode.aln"
+                                                 "bench/touch/workloads/w1_flex500.aln" w1-ambc)
+                                           "emit w1.ambc"))))
+             (if (not w-ok)
+               (+ f-neg f-cross f-hdr-neg f-chk f-anim (babi-expect nil "compile runtime leaves and workload fixtures"))
+               (+ f-neg f-cross f-hdr-neg f-chk f-anim
+                  (babi-test-app-e2e cc tgt dir core-leaves w5-c w5-ambc vg)
+                  (babi-test-engine-e2e cc tgt dir all-leaves w1-ambc vg))))))))))
+
+;; CLI entry point: run Pure-Alien ABI table, negative, cross-target, and (unless --fast) Valgrind 0xb4 end-to-end checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fast (not (null (member "--fast" (cdr (sys-argv)))))))
+    (print (if fast
+             "=== Touch Bench Pure-Alien ABI Verification (fast) ==="
+             "=== Touch Bench Pure-Alien ABI Verification ==="))
+    (let ((fails (sh/with-temp-dir "bench-abi" (lambda ((dir str)) -> i64 (babi-run-suite dir fast)))))
+      (if (fx= fails 0)
+        (progn
+          (print (if fast
+                   "[PASS] bench_abi (fast): Pure-Alien ABI checks passed (driver links and Valgrind legs omitted)"
+                   "[PASS] bench_abi: all Pure-Alien ABI checks and driver links passed"))
+          0)
+        (progn (print-err (cat "[FAIL] bench_abi: " (str fails) " check(s) failed")) 1)))))
