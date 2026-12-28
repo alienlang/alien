@@ -1,0 +1,41 @@
+;;; tests/media/jpeg_thumb/regressions_mods/scan_budgets_cb.aln -- Retained Cb AC work-budget and marker-truncation regressions.
+
+(module jpeg_thumb.regressions_mods.scan_budgets_cb
+  (export test-m1c-r5-cb-budget)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers
+          :only (check unwrap-ok rep-byte rep-str bytes-of jpg-seg jpg-dqt16 jpg-dht jpg-dht-1 jpg-sof jpg-sos))
+  (import jpeg_thumb.fixtures :only (check-work-errs! jpg-stream check-err-sub-no-work))
+
+  ;; Builds a 64x64 progressive 4:2:0 JPEG (16 Cb blocks) with caller-supplied Cb AC entropy and trailing segments.
+  (def- build-r5-big-cb-ac ((cb-ent str) (tail str)) -> str
+    ;; AC table 0: 1-bit 0->EOB, 2-bit 10->(0,1) (3 bits/coeff: 0x92 0x49 0x24 = 8 coeffs / 3 bytes).
+    (jpg-stream (jpg-dqt16) (jpg-dht-1 0) (jpg-dht 16 '(1 1) '(0 1))
+                (jpg-sof 194 64 64 '(3 1 34 0 2 17 0 3 17 0))
+                (jpg-sos '(3 1 0 2 0 3 0 0 0 0)) (rep-byte 16 0)
+                (jpg-sos '(1 2 0 1 63 0)) cb-ent tail))
+
+  ;; Round-5 M1 regressions: retained Cb AC work-budget exhaustion (loose + tight memory) vs real marker truncation.
+  (def test-m1c-r5-cb-budget () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (lim-tight (img/image-limits-i64 16384 16384 268435456 524288))
+           (pat3 (bytes-of '(146 73 36)))
+           (j-full (build-r5-big-cb-ac (rep-str pat3 130 (strbuf-new 400)) ""))
+           (pr-r5 (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 j-full 8 lim 1000000) "r5 big-cb full direct"))
+           (pr-sc (unwrap-ok (jth/jpeg-decode-scaled-work j-full 8 lim 1000000) "r5 big-cb full scaled"))
+           ;; Real marker truncation inside Cb AC (21 bytes ending at real COM + EOI) must not misclassify as work budget.
+           (j-trunc (build-r5-big-cb-ac (rep-str pat3 7 (strbuf-new 24)) (jpg-seg 254 (rep-byte 20000 67)))))
+      (check (img/image-equal? (car pr-r5) (car pr-sc)) "r5 big-cb full direct==scaled")
+      ;; At max-work=12250, budget cuts mid-Cb-AC entropy: both direct r5 and scaled-work must report work budget exceeded.
+      (check-work-errs!
+        ((jpg/jpeg-decode-prog-scaled-r5 j-full 8 lim 12250) "r5 cb-ac direct loose 12250")
+        ((jth/jpeg-decode-scaled-work j-full 8 lim 12250) "r5 cb-ac scaled loose 12250")
+        ((jpg/jpeg-decode-prog-scaled-r5 j-full 8 lim-tight 12250) "r5 cb-ac direct tight-mem 12250")
+        ((jth/jpeg-decode-scaled-work j-full 8 lim-tight 12250) "r5 cb-ac scaled tight-mem 12250"))
+      ;; Real marker truncation must report truncation when the budget covers the walk to EOI and the scalar second pass.
+      (check-err-sub-no-work (jth/jpeg-decode-scaled-work j-trunc 8 lim 45000)
+                             "truncated" "r5 real-marker Cb AC truncation preserves err"))
+    0)
+)

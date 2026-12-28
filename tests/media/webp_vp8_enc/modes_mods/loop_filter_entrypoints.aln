@@ -1,0 +1,73 @@
+;;; tests/media/webp_vp8_enc/modes_mods/loop_filter_entrypoints.aln -- Loop-filter header levels, u8-vec entrypoints, and negative guards.
+
+(module webp_vp8_enc.modes_mods.loop_filter_entrypoints
+  (export test-lpf-and-u8-entrypoints)
+  (import result :as res)
+  (import image :as img)
+  (import webp :as webp)
+  (import webp_vp8_enc :as enc)
+  (import webp_vp8_enc.images :only (chk make-synth-rgb make-gray-ramp))
+  (import webp_vp8_enc.modes_mods.i4 :only (make-i4-stress-loop! webp-hdr-lf-level))
+
+  ;; Expands an RGB8 u8-vec into RGBA8 with varying non-255 alpha bytes to test alpha-drop parity in webp-encode-vp8-u8.
+  (def- rgb-to-rgba-var! ((rgb u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((o3 (fx* i 3)) (o4 (fxshl i 2))
+             ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set out o4 (u8-vec-ref rgb o3))
+                                                   (fx+ o4 1) (u8-vec-ref rgb (fx+ o3 1)))
+                                       (fx+ o4 2) (u8-vec-ref rgb (fx+ o3 2)))))
+        (rgb-to-rgba-var! rgb (fx+ i 1) n (u8-vec-set o1 (fx+ o4 3) (fxand (fx* i 37) 255))))))
+
+  ;; Verifies adaptive/explicit loop-filter header levels, u8-vec ch=1/3/4 entrypoints, wide-strip cdst>65535, and negative guards.
+  (def test-lpf-and-u8-entrypoints () -> i64
+    (let* ((im (make-synth-rgb 65 49))
+           (gim (make-gray-ramp 65 49))
+           ;; Adaptive loop-filter header levels: q=100/95 -> 0, q=50 > q=75 > 0; explicit 0 -> 0, 37 -> 37.
+           (f-lf
+             (fx+ (match (enc/webp-encode-vp8 im 100) ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 0))) ((res/Err _) 1))
+                  (fx+ (match (enc/webp-encode-vp8 im 95) ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 0))) ((res/Err _) 1))
+                       (fx+ (match (enc/webp-encode-vp8 im 75)
+                              ((res/Err _) 1)
+                              ((res/Ok bs75)
+                               (match (enc/webp-encode-vp8 im 50)
+                                 ((res/Err _) 1)
+                                 ((res/Ok bs50)
+                                  (let ((l75 (webp-hdr-lf-level bs75)) (l50 (webp-hdr-lf-level bs50)))
+                                    (chk (and (fx> l75 0) (fx<= l75 63) (fx> l50 l75) (fx<= l50 63))))))))
+                            (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength (enc/vp8-enc-default-opts) 0))
+                                   ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 0))) ((res/Err _) 1))
+                                 (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength (enc/vp8-enc-default-opts) 37))
+                                   ((res/Ok bs) (chk (fx= (webp-hdr-lf-level bs) 37))) ((res/Err _) 1)))))))
+           ;; u8-vec ch=1, ch=3, ch=4 bit-exact parity with Image entrypoints (odd width 65x49).
+           (rgb (img/image-bytes im))
+           (rgba (rgb-to-rgba-var! rgb 0 (fx* 65 49) (u8-vec-make (fx* (fx* 65 49) 4) 0)))
+           (f-u8-eq
+             (match (enc/webp-encode-vp8 im 75)
+               ((res/Err _) 1)
+               ((res/Ok b-im)
+                (fx+ (match (enc/webp-encode-vp8-u8 rgb 65 49 3 75) ((res/Ok b3) (chk (equal b-im b3))) ((res/Err _) 1))
+                     (fx+ (match (enc/webp-encode-vp8-u8 rgba 65 49 4 75) ((res/Ok b4) (chk (equal b-im b4))) ((res/Err _) 1))
+                          (match (enc/webp-encode-vp8 gim 75)
+                            ((res/Err _) 1)
+                            ((res/Ok bg)
+                             (match (enc/webp-encode-vp8-u8 (img/image-bytes gim) 65 49 1 75)
+                               ((res/Ok bg2) (chk (equal bg bg2))) ((res/Err _) 1)))))))))
+           ;; Wide strip 4096x16 (mb_w=256 -> ry-off=108032 > 65535) exercises 24-bit cdst offsets used by 24-48 MP.
+           (wbuf (make-i4-stress-loop! 4096 16 0 0 (u8-vec-make (fx* (fx* 4096 16) 3) 0)))
+           (f-wide
+             (match (enc/webp-encode-vp8-u8 wbuf 4096 16 3 75)
+               ((res/Err _) 1)
+               ((res/Ok wbs)
+                (match (webp/webp-decode wbs)
+                  ((res/Err _) 1)
+                  ((res/Ok wdec) (chk (and (fx= (img/image-width wdec) 4096) (fx= (img/image-height wdec) 16))))))))
+           ;; Negative guards on webp-encode-vp8-u8-opts.
+           (f-neg
+             (fx+ (match (enc/webp-encode-vp8-u8 rgb 65 49 2 75) ((res/Err _) 0) ((res/Ok _) 1))
+                  (fx+ (match (enc/webp-encode-vp8-u8 rgb 65 49 5 75) ((res/Err _) 0) ((res/Ok _) 1))
+                       (fx+ (match (enc/webp-encode-vp8-u8 rgb 65 49 4 75) ((res/Err _) 0) ((res/Ok _) 1))
+                            (fx+ (match (enc/webp-encode-vp8-u8 rgb 0 49 3 75) ((res/Err _) 0) ((res/Ok _) 1))
+                                 (match (enc/webp-encode-vp8-u8 rgb 16384 1 3 75) ((res/Err _) 0) ((res/Ok _) 1))))))))
+      (fx+ (fx+ f-lf f-u8-eq) (fx+ f-wide f-neg))))
+)

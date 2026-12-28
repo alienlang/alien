@@ -1,0 +1,43 @@
+;;; tests/media/jpeg_thumb/regressions_mods/scan_budgets_ac_helpers.aln -- ScanCtx builder and footer-clearing helpers for AC-u8 guard tests.
+
+(module jpeg_thumb.regressions_mods.scan_budgets_ac_helpers
+  (export mk-ac-u8-ctx check-ac-u8-reject check-ac-u8-scalar-reject)
+  (import jpeg_scan :as jscan)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check))
+
+  ;; Constructs a parameterized ScanCtx for direct jscan/decode-prog-ac-u8 guard tests.
+  (def mk-ac-u8-ctx ((data str) (end i64) (ncomp i64) (ns i64) (idx i64-vec) (ta i64-vec)
+                      (bw i64-vec) (cbw i64-vec) (cbh i64-vec) (dri i64)
+                      (ss i64) (se i64) (ah i64) (al i64) (ac-tabs (vec i64-vec))) -> jscan/ScanCtx
+    (let* ((z (i64-vec-make 4 1))
+           (eq (vec (i64-vec-make 64 1) (i64-vec-make 64 1) (i64-vec-make 64 1) (i64-vec-make 64 1)))
+           (et (vec (i64-vec-make 2336 0) (i64-vec-make 2336 0) (i64-vec-make 2336 0) (i64-vec-make 2336 0))))
+      (jscan/make-scanctx data end ncomp ns idx (i64-vec-make 1 0) ta z z (i64-vec-make 4 0)
+                          bw cbw cbh 1 1 dri ss se ah al eq et ac-tabs)))
+
+  ;; Allocates an AC coef buffer of length clen with stale footer (status=1, pos=77) when clen >= 64.
+  (def- seed-ac-coef! ((clen i64)) -> !u8-vec
+    (let (((c0 !u8-vec) (u8-vec-make clen 0)))
+      (if (fx>= clen 64)
+        (u8-vec-set-u32 (u8-vec-set-u32 c0 (fx- clen 8) 1) (fx- clen 4) 77)
+        c0)))
+
+  ;; Verifies AC-u8 output preserved length clen and cleared any stale footer back to (0, 0).
+  (def- check-ac-footer ((out u8-vec) (clen i64) (msg str)) -> i64 (!io)
+    (check (fx= (u8-vec-len out) clen) (cat msg " len"))
+    (if (fx>= clen 64)
+      (check (and (fx= (u8-vec-u32-at out (fx- clen 8)) 0) (fx= (u8-vec-u32-at out (fx- clen 4)) 0))
+             (cat msg " footer cleared 1->0"))
+      0)
+    0)
+
+  ;; Asserts malformed ScanCtx/coef is safely rejected by jscan/decode-prog-ac-u8 for both bounded=t and bounded=nil.
+  (def check-ac-u8-reject ((ctx jscan/ScanCtx) (pos i64) (clen i64) (msg str)) -> i64 (!io)
+    (check-ac-footer (jscan/decode-prog-ac-u8 ctx pos (seed-ac-coef! clen) t) clen (cat msg " bounded=t"))
+    (check-ac-footer (jscan/decode-prog-ac-u8 ctx pos (seed-ac-coef! clen) nil) clen (cat msg " bounded=nil")))
+
+  ;; Pins the internal scalar bridge's allocation/alignment rejection and clears a stale footer without indexing ctx.
+  (def check-ac-u8-scalar-reject ((ctx jscan/ScanCtx) (clen i64)) -> i64 (!io)
+    (check-ac-footer (jscan/decode-prog-ac-u8-scalar ctx 0 (seed-ac-coef! clen)) clen
+                     (cat "scalar AC rejected coef=" (str clen))))
+)

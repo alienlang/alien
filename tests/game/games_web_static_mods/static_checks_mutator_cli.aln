@@ -1,0 +1,24 @@
+;;; tests/game/games_web_static_mods/static_checks_mutator_cli.aln -- Signed AGMP1 mutator CLI verification.
+
+(module games_web_static_mods.static_checks_mutator_cli
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import games_web_static_mods.support :only (chk))
+  (export check-signed-mutator-cli)
+
+  ;; Verify signed AGMP1 mutator CLI signs a valid Ed25519 envelope from ALIEN_GAMES_ED25519_SEED.
+  (def check-signed-mutator-cli () -> bool !exec
+    (let* ((rr (sh/exec-env (list (cons "ALIEN_GAMES_ED25519_SEED" "0123456789abcdef0123456789abcdef"))
+                            (list "./build/alien-run" "tools/scripts/games/alien-games-mutator-srv.aln"
+                                  "--" "titan_defense" "987654321" "7") ""))
+           (_ (chk (fx= (at rr 0) 0) (cat "mutator-srv failed: " (at rr 2))))
+           (dec (j/decode (s/trim (at rr 1)))))
+      (chk (eq (car dec) 'ok) "mutator-srv output must be valid JSON")
+      (let ((env (cdr dec)))
+        (chk (equal (j/jget-str env "protocol" "") "AGMP1") "AGMP1 protocol")
+        (chk (equal (j/jget-str env "game_id" "") "titan_defense") "AGMP1 game_id")
+        (chk (equal (j/jget-str env "session_id" "") "987654321") "AGMP1 session_id")
+        (chk (fx= (j/jget-int env "seq" -1) 7) "AGMP1 seq=7")
+        (chk (fx= (len (j/jget-str env "sig_hex" "")) 128) "AGMP1 sig_hex 128 hex chars"))))
+)
