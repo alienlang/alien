@@ -1,16 +1,65 @@
-;;; tests/audio_rt/dsp/driver_helpers.aln -- Shared build step for the Alien host drivers of the comparator suites (not a suite itself).
-
+;;; Shared staging, emission and build steps for the upstream comparator suites in tests/audio_rt/dsp (not a suite itself).
 (module dsp.driver_helpers
-  (export compile-driver)
-
+  (export compile-driver find-upstream emit-c11-kernel emit-kernel-specs emit-rate-kernels
+          write-absl-shims compile-c-list under compiled-run)
+  (import result :as res)
   (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.emit_c11 :as c11)
   (import audio_rt_host_helpers :only (repo-root))
-
   ;; Compile the host driver `<name>.aln` of tests/audio_rt/dsp to an object in `work`, or stop with the diagnostic.
   (def compile-driver ((work str) (name str)) -> str (!fs-ro !exec)
-    (let* ((root (repo-root))
-           (lib (sh/path-join root "lib"))
-           (obj (sh/path-join work (cat name ".o")))
+    (let* ((root (repo-root)) (obj (sh/path-join work (cat name ".o")))
            (r (sh/exec-cmd (list (sh/path-join root "build/alien") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io,fs,fs-ro"
-                                 "--lib-dir" lib "--file" (sh/path-join root (cat "tests/audio_rt/dsp/" name ".aln")) "--out-obj" obj) "")))
-      (if (fx= (at r 0) 0) obj (error (cat "[FAIL] compile " name ": " (at r 1) (at r 2)))))))
+                                 "--lib-dir" (sh/path-join root "lib") "--file" (sh/path-join root (cat "tests/audio_rt/dsp/" name ".aln")) "--out-obj" obj) "")))
+      (if (fx= (at r 0) 0) obj (error (cat "[FAIL] compile " name ": " (at r 1) (at r 2))))))
+  ;; Staged upstream tree: the environment variable `env` first, then `fallback`, each accepted only when it holds `probe`.
+  (def find-upstream ((env str) (fallback str) (probe str)) -> (? str) (!fs-ro !exec)
+    (let ((d (or (sh/getenv env) "")))
+      (cond ((and (not (equal d "")) (sh/file-p (sh/path-join d probe))) d)
+            ((sh/file-p (sh/path-join fallback probe)) fallback) (t nil))))
+  ;; Paths of the space-separated relative names in `names` under `root`, in order.
+  (def- under-loop ((root str) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons (sh/path-join root (car xs)) (under-loop root (cdr xs)))))
+  (def under ((root str) (names str)) -> (list str) (under-loop root (s/split-ws names)))
+  ;; Emit C11 for `p` to `path`, renaming its symbol prefix from `old` to `new` when they differ; `label` prefixes a failure.
+  (def emit-c11-kernel ((p sc/Program) (path str) (old str) (new str) (label str)) -> i64 !fs
+    (match (c11/emit-c11 p)
+      ((res/Ok src) (progn (write-file path (if (equal old new) src (s/replace-all src old new))) 0))
+      ((res/Err m) (error (cat label m)))))
+  ;; Emit each `(program stem old-prefix new-prefix)` spec into `dir`, returning `(sources . objects)` in spec order.
+  (def- emit-specs ((dir str) (specs (list any)) (srcs (list str)) (objs (list str))) -> (pair (list str) (list str)) !fs
+    (if (null specs) (cons (reverse srcs) (reverse objs))
+      (let* ((sp (car specs)) (cp (sh/path-join dir (cat (nth 1 sp) ".c"))) (op (sh/path-join dir (cat (nth 1 sp) ".o"))))
+        (emit-c11-kernel (nth 0 sp) cp (nth 2 sp) (nth 3 sp) "emit-c11: ")
+        (emit-specs dir (cdr specs) (cons cp srcs) (cons op objs)))))
+  (def emit-kernel-specs ((dir str) (specs (list any))) -> (pair (list str) (list str)) !fs (emit-specs dir specs nil nil))
+  ;; Emit the program `make` builds for each rate to the matching path, returning the paths.
+  (def emit-rate-kernels ((make (fn (i64) sc/Program)) (rates (list i64)) (paths (list str)) (label str)) -> (list str) !fs
+    (if (null rates) nil
+      (progn (emit-c11-kernel (funcall make (car rates)) (car paths) "" "" label)
+             (cons (car paths) (emit-rate-kernels make (cdr rates) (cdr paths) label)))))
+  ;; Write one `(relative path . contents)` shim below `inc`, then the rest.
+  (def- write-shims ((inc str) (xs (list (pair str str)))) -> i64 !fs
+    (if (null xs) 0 (progn (write-file (sh/path-join inc (car (car xs))) (cdr (car xs))) (write-shims inc (cdr xs)))))
+  ;; Minimal C++17 standard-library `absl` shims for the upstream sources, so no external Abseil is needed.
+  (def write-absl-shims ((inc str)) -> i64 (!fs !exec)
+    (sh/exec-cmd (cons "mkdir" (cons "-p" (under inc "absl/types absl/strings absl/meta absl/base"))) "")
+    (write-shims inc (list
+      (cons "absl/types/optional.h" "#pragma once\n#include <optional>\nnamespace absl{using std::optional;using std::nullopt;using std::nullopt_t;}\n")
+      (cons "absl/strings/string_view.h" "#pragma once\n#include <string_view>\nnamespace absl{using std::string_view;}\n")
+      (cons "absl/meta/type_traits.h" "#pragma once\n#include <type_traits>\nnamespace absl{using std::is_trivially_copyable;using std::is_trivially_copy_constructible;using std::is_trivially_copy_assignable;using std::is_trivially_destructible;using std::enable_if_t;using std::underlying_type_t;using std::decay_t;}\n")
+      (cons "absl/base/attributes.h" "#pragma once\n#define ABSL_MUST_USE_RESULT [[nodiscard]]\n#define ABSL_ATTRIBUTE_UNUSED [[maybe_unused]]\n")
+      (cons "absl/base/const_init.h" "#pragma once\nnamespace absl{enum ConstInitType{kConstInit};}\n"))))
+  ;; Compile each source with the compiler and flags in `cmd`, stopping at the first failure.
+  (def compile-c-list ((cmd (list str)) (srcs (list str)) (objs (list str))) -> i64 (!io !fs-ro !exec)
+    (if (null srcs) 0
+      (let ((r (sh/exec-cmd (append cmd (list "-c" (car srcs) "-o" (car objs))) "")))
+        (if (fx= (at r 0) 0) (compile-c-list cmd (cdr srcs) (cdr objs))
+          (progn (print-err (cat "[FAIL] compile " (car srcs) ":\n" (at r 2))) 1)))))
+  ;; Run a build command and then the binary it made, or report the build failure under `label` and return nil.
+  (def compiled-run ((cmd (list str)) (bin str) (label str)) -> (? (vec any)) (!io !exec)
+    (let ((r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0) (sh/exec-cmd (list bin) "")
+        (progn (print-err (cat "[FAIL] compile " label ":\n" (at r 2))) nil)))))

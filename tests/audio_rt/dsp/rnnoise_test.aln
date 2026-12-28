@@ -1,14 +1,4 @@
-;;; tests/audio_rt/dsp/rnnoise_test.aln -- Wave P3-1 RNNoise unit, state-trace, 4-backend audit, & 0-ULP parity suite:
-;;;   1. `fft960-roundtrip-program` (`fused` + `unfused`) unwindowed round-trip identity `<= 1e-6 * max(|x|)`.
-;;;   2. Known-sinusoid `Ex` scale (1 kHz sinusoid peak in Opus/ERB band 5 + analytic energy check).
-;;;   3. Silence (`E < 0.04f`) & silence->voiced->silence state-trace (`memid`, `vad_prob`, `features` frozen on silence).
-;;;   4. Sharp spectral drop (`follow - 1.5`), NaN/`+/-Inf` resilience, and `_init` reset 0-ULP repeatability.
-;;;   5. Full IR + 4-backend audits (`check`, `bounds`, `guards`, `work`, `program-violations`, `emit_c11`,
-;;;      `emit_wasm` + `wasm_audit`, `emit_a64` + `a64_audit` ELF/Mach-O, `emit_x64` + `x64_audit` ELF)
-;;;      for `w8b-neural-ns-program` and `w10c-neural-voice-program` (`fused` + `unfused`), plus exact
-;;;      `w8b_neural_ns.wasm` raw (`<= 145 KB`) & gzip (`<= 105 KB`) sizes.
-;;;   6. Bit-exact scheduler parity against fused x86-64 AVX2/FMA and AArch64 NEON and unfused
-;;;      Wasm32 SIMD128 on Node and Bun.
+;;; RNNoise unit, state-trace, backend audit and 0-ULP parity.
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -31,8 +21,7 @@
 (import audio_rt.x64_audit :as xa)
 (import audio_rt_test_helpers :only (rep-f fabs))
 (import dsp.spectral_oracle_test :as host)
-(import audio_rt_host_helpers :only (find-qemu))
-
+(import dsp.sample_helpers :only (sample-list lists-max-err max-abs))
 ;; Compute FNV-1a 32-bit hash over IEEE-754 f32 bits of list `xs`.
 (def- fnv-f32-list ((xs (list f64)) (h i64)) -> i64
   (if (null xs) h
@@ -42,25 +31,20 @@
            (h3 (fxand (fx* (fxxor h2 (fxand (fxshr b 16) 255)) 16777619) 4294967295))
            (h4 (fxand (fx* (fxxor h3 (fxand (fxshr b 24) 255)) 16777619) 4294967295)))
       (fnv-f32-list (cdr xs) h4))))
-
 ;; Build deterministic 960-sample signal for FFT round-trip test.
-(def- fft960-sig ((i i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i 960) (reverse acc)
-    (let* ((fi (f64 i))
-           (v (f64+ (f64* 4500.0 (mp/sin (f64* 0.137 fi)))
-                    (f64+ (f64* 3100.0 (mp/cos (f64* 0.619 fi)))
-                          (f64* 1800.0 (mp/sin (f64* 1.93 fi)))))))
-      (fft960-sig (fx+ i 1) (cons v acc)))))
-
-;; Compute max abs error and max abs ref between two equal-length lists.
+(def fft960-samples () -> (list f64)
+  (sample-list 0 960
+    (lambda ((i i64)) -> f64
+      (let ((fi (f64 i)))
+        (f64+ (f64* 4500.0 (mp/sin (f64* 0.137 fi)))
+              (f64+ (f64* 3100.0 (mp/cos (f64* 0.619 fi)))
+                    (f64* 1800.0 (mp/sin (f64* 1.93 fi)))))))))
+;; Maximum absolute error and reference energy between equal-length lists.
 (def- max-err-ref ((a (list f64)) (b (list f64)) (me f64) (mr f64)) -> (pair f64 f64)
-  (if (or (null a) (null b)) (cons me mr)
-    (let ((e (fabs (f64- (car a) (car b)))) (r (fabs (car b))))
-      (max-err-ref (cdr a) (cdr b) (if (f64> e me) e me) (if (f64> r mr) r mr)))))
-
+  (cons (lists-max-err a b me) (max-abs b mr)))
 ;; 1. Verify `fft960-roundtrip-program` (`fused` + `unfused`) has rel max error `<= 1e-6`.
 (def- test-fft960-roundtrip () -> i64 !io
-  (let* ((sig (fft960-sig 0 nil))
+  (let* ((sig (fft960-samples))
          (z (rep-f 960 0.0 nil))
          (chk (lambda ((fused bool))
                 (let* ((p (rvfft/fft960-roundtrip-program fused))
@@ -75,23 +59,19 @@
     (if (and (funcall chk t) (funcall chk nil))
       (progn (print "[OK] fft960-roundtrip-program (fused + unfused): rel max err <= 1e-6") 0)
       (progn (print-err "[FAIL] fft960-roundtrip-program failed") 1))))
-
 ;; Build 480-sample pure `freq`-Hz sinusoid at amplitude `amp` (at 48 kHz) starting at sample offset `off`.
-(def- sine-frame ((freq f64) (amp f64) (off i64) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i 480) (reverse acc)
-    (let ((v (f64* amp (mp/sin (f64/ (f64* 6.2831853071795864769 (f64* freq (f64 (fx+ off i)))) 48000.0)))))
-      (sine-frame freq amp off (fx+ i 1) (cons v acc)))))
-
+(def- sine-frame-samples ((freq f64) (amp f64) (off i64)) -> (list f64)
+  (sample-list 0 480
+    (lambda ((i i64)) -> f64
+      (f64* amp (mp/sin (f64/ (f64* 6.2831853071795864769 (f64* freq (f64 (fx+ off i)))) 48000.0))))))
 ;; Get `k`-th element of list `xs`.
-(def- nth-f ((xs (list f64)) (k i64)) -> f64
-  (if (or (null xs) (fx<= k 0)) (if (null xs) 0.0 (car xs)) (nth-f (cdr xs) (fx- k 1))))
-
+(def- nth-f-sample ((xs (list f64)) (k i64)) -> f64
+  (if (null xs) 0.0 (nth k xs)))
 ;; True when every element in `xs[0..n-1]` is finite and `|x| <= lim`.
 (def- all-bounded-p ((xs (list f64)) (n i64) (lim f64)) -> bool
   (if (or (null xs) (fx<= n 0)) t
     (let ((x (car xs)))
       (and (f64= x x) (f64< (fabs x) lim) (all-bounded-p (cdr xs) (fx- n 1) lim)))))
-
 ;; True when every element in `xs[off..off+n-1]` is exact `0.0`.
 (def- slice-zero-p ((xs (list f64)) (off i64) (n i64)) -> bool
   (cond
@@ -99,7 +79,6 @@
     ((fx<= n 0) t)
     ((null xs) nil)
     (t (and (f64= (car xs) 0.0) (slice-zero-p (cdr xs) 0 (fx- n 1))))))
-
 ;; Run `n` silent frames on `pt`, returning `(prev-tr . last-tr)`.
 (def- run-sil-frames ((pt sc/Program) (st sc/SchedState) (z480 (list f64)) (n i64)
                       (prev-tr (list f64))) -> (pair (list f64) (list f64))
@@ -108,7 +87,6 @@
            (tr (car (cdr (sc/schedout-outs o)))))
       (if (fx= n 1) (cons prev-tr tr)
         (run-sil-frames pt (sc/schedout-state o) z480 (fx- n 1) tr)))))
-
 ;; 2+3+4. Verify known-sinusoid `Ex` scale, silence/voiced/silence state trace, sharp spectral drop,
 ;; NaN/`+/-Inf` resilience, and `_init` reset repeatability via `sched`.
 (def- test-semantics-and-trace () -> i64 !io
@@ -119,34 +97,32 @@
          (s0 (sc/sched-process pt st0 (list z480) 480))
          (s1 (sc/sched-process pt (sc/schedout-state s0) (list z480) 480))
          (tr1 (car (cdr (sc/schedout-outs s1))))
-         (ok-sil1 (and (f64= (nth-f tr1 87) 1.0)
-                       (f64= (nth-f tr1 86) 0.0)
-                       (f64= (nth-f tr1 88) 0.0)
+         (ok-sil1 (and (f64= (nth-f-sample tr1 87) 1.0)
+                       (f64= (nth-f-sample tr1 86) 0.0)
+                       (f64= (nth-f-sample tr1 88) 0.0)
                        (slice-zero-p tr1 22 42)))
          ;; Frame 2 & 3: 1000 Hz sinusoid (`amp = 0.25`, sharp spectral drop exercises `follow - 1.5`)
-         ;; Band 5 is centered at bin 20 = 1000 Hz (`eband48k[5] = 20`), so `Ex[5]` dominates!
-         (sin0 (sine-frame 1000.0 0.25 0 0 nil))
-         (sin1 (sine-frame 1000.0 0.25 480 0 nil))
+         (sin0 (sine-frame-samples 1000.0 0.25 0))
+         (sin1 (sine-frame-samples 1000.0 0.25 480))
          (s2 (sc/sched-process pt (sc/schedout-state s1) (list sin0) 480))
          (s3 (sc/sched-process pt (sc/schedout-state s2) (list sin1) 480))
          (tr3 (car (cdr (sc/schedout-outs s3))))
-         (ex5 (nth-f tr3 5))
-         (ex0 (nth-f tr3 0))
-         (ex15 (nth-f tr3 15))
+         (ex5 (nth-f-sample tr3 5))
+         (ex0 (nth-f-sample tr3 0))
+         (ex15 (nth-f-sample tr3 15))
          ;; Analytic `Ex[5]` for 1 kHz sinusoid of FloatS16 amp `A = 0.25 * 32768 = 8192`:
-         ;; `|X[20]|^2 = (A * 0.25)^2 = 4.19e6` (half-Vorbis window coherent gain = 0.5 -> `0.5 * A / 2 = 2048`).
-         (ok-sin (and (f64= (nth-f tr3 87) 0.0)
+         (ok-sin (and (f64= (nth-f-sample tr3 87) 0.0)
                       (f64> ex5 1.0e6) (f64< ex5 8.0e6)
                       (f64> ex5 (f64* 100.0 (f64+ ex0 1.0)))
                       (f64> ex5 (f64* 100.0 (f64+ ex15 1.0)))
-                      (f64= (nth-f tr3 88) 1.0)))
+                      (f64= (nth-f-sample tr3 88) 1.0)))
          ;; Run 20 silent frames so the 60 Hz HPF tail decays below `E < 0.04` -> `memid` freezes!
          (sf (run-sil-frames pt (sc/schedout-state s3) z480 20 tr3))
          (tr-prev (car sf))
          (tr-last (cdr sf))
-         (ok-freeze (and (f64= (nth-f tr-last 87) 1.0)
-                         (f64= (nth-f tr-last 86) 0.0)
-                         (f64= (nth-f tr-last 88) (nth-f tr-prev 88))
+         (ok-freeze (and (f64= (nth-f-sample tr-last 87) 1.0)
+                         (f64= (nth-f-sample tr-last 86) 0.0)
+                         (f64= (nth-f-sample tr-last 88) (nth-f-sample tr-prev 88))
                          (slice-zero-p tr-last 22 42)))
          ;; NaN/`+/-Inf` resilience on `w8b`
          (pw (rnn/w8b-neural-ns-program t))
@@ -175,7 +151,9 @@
       ((not ok-nan) (progn (print-err "[FAIL] NaN/Inf resilience failed") 1))
       ((not ok-rst) (progn (print-err "[FAIL] _init reset repeatability failed") 1))
       (t (progn (print (cat "[OK] semantics & trace: Ex[5]=" (str ex5) " (1kHz peak), silence freeze, NaN/Inf, _init reset PASS")) 0)))))
-
+;; An emitter's bytes, or its diagnostic as the stopping error.
+(def- emitted ((r (res/Result str str)) (what str)) -> str
+  (match r ((res/Ok b) b) ((res/Err m) (error (cat what ": " m)))))
 ;; Audit one `(pf, pu)` pair across IR verifiers, C11, Wasm32, AArch64 ELF+Mach-O, and x86-64 ELF.
 (def- audit-4be ((name str) (pf sc/Program) (pu sc/Program) (tdir str) (check-wasm-sz bool)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((kf (sc/program-kernel pf)) (ku (sc/program-kernel pu))
@@ -187,12 +165,12 @@
                      (null (sc/program-violations pu))))
          (c-ok (and (match (c11/emit-c11 pf) ((res/Ok _) t) (_ nil))
                     (match (c11/emit-c11 pu) ((res/Ok _) t) (_ nil))))
-         (wb (match (ew/emit-wasm pu nil) ((res/Ok b) b) ((res/Err m) (error (cat "emit-wasm " name ": " m)))))
+         (wb (emitted (ew/emit-wasm pu nil) (cat "emit-wasm " name)))
          (w-ok (null (wa/audit-wasm pu nil wb)))
-         (a64e (match (ea/emit-a64-elf pf) ((res/Ok b) b) ((res/Err m) (error (cat "emit-a64-elf " name ": " m)))))
-         (a64m (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok b) b) ((res/Err m) (error (cat "emit-a64-macho " name ": " m)))))
+         (a64e (emitted (ea/emit-a64-elf pf) (cat "emit-a64-elf " name)))
+         (a64m (emitted (ea/emit-a64-macho pf (om/PLAT-MACOS)) (cat "emit-a64-macho " name)))
          (a-ok (and (null (aa/audit-a64-elf pf a64e)) (null (aa/audit-a64-macho pf (om/PLAT-MACOS) a64m))))
-         (x64e (match (ex/emit-x64-elf pf) ((res/Ok b) b) ((res/Err m) (error (cat "emit-x64-elf " name ": " m)))))
+         (x64e (emitted (ex/emit-x64-elf pf) (cat "emit-x64-elf " name)))
          (x-ok (null (xa/audit-x64-elf pf x64e))))
     (cond
       ((not ir-ok) (progn (print-err (cat "[FAIL] " name ": IR verifier failed")) 1))
@@ -210,7 +188,6 @@
           (if (and check-wasm-sz (or (fx> raw-b 148480) (and (fx> gz-b 0) (fx> gz-b 107520))))
             (progn (print-err (cat "[FAIL] " name ".wasm exceeds size ratchet (<=145KB raw, <=105KB gzip)")) 1)
             0))))))
-
 ;; Generate six frames with silence, seeded noise, NaN and both infinities.
 (def- drv-frame ((f i64) (i i64) (s i64) (acc (list f64))) -> (list f64)
   (cond
@@ -223,7 +200,6 @@
               (iv (fx- (fxand s1 65535) 32768))
               (v (fe/f32-mul (fe/f32-round (f64 iv)) (fe/f32-div 0.25 32768.0))))
          (drv-frame f (fx+ i 1) s1 (cons v acc))))))
-
 ;; Run the exact same six frames on the scheduler and emitted objects, comparing every output word.
 (def- parity-data ((p sc/Program) (st sc/SchedState) (f i64) (input !strbuf) (output !strbuf)) -> (pair str str)
   (if (fx= f 6) (cons (strbuf-to-str input) (strbuf-to-str output))
@@ -232,35 +208,21 @@
            (o (host/sched-block p st (list fr) 480)))
       (parity-data p (sc/schedout-state o) (fx+ f 1)
                    (host/pack-frame input fr) (host/pack-block output (sc/schedout-outs o))))))
-
-;; Compare C11 for both profiles, plus fused native ELF and unfused Wasm.
-(def- parity-case ((dir str) (name str) (p sc/Program) (native bool) (cc (? str)) (qemu (? str))
-                   (node (? str)) (bun (? str))) -> i64 (!io !fs !fs-ro !exec)
+;; Compare the legs of `legs` against every scheduler output word.
+(def- parity-case ((h host/Hosts) (dir str) (name str) (p sc/Program) (legs str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((data (parity-data p (host/sched-start p 48000 nil) 0 (strbuf-new 8192) (strbuf-new 8192)))
-         (inp (car data)) (ref (cdr data))
-         (c (or (null cc) (equal (host/run-c11 dir cc p 48000 480 6 inp nil 524288) ref)))
-         (x (or (not native) (equal (host/run-native dir nil p 48000 480 6 inp nil 524288) ref)))
-         (a (or (null qemu) (equal (host/run-native dir qemu p 48000 480 6 inp nil 524288) ref)))
-         (n (or (null node) (equal (car (host/run-wasm dir node p 48000 480 6 inp nil "")) ref)))
-         (b (or (null bun) (equal (car (host/run-wasm dir bun p 48000 480 6 inp nil "")) ref))))
-    (if (and c x a n b)
-      (progn (print (cat "[OK] " name " 0-ULP vs sched" (if (null cc) "" " (including C11)"))) 0)
-      (progn (print-err (cat "[FAIL] " name " parity (C11/x64/a64/node/bun): " (format-sexp (list c x a n b)))) 1))))
-
-;; Run both kernels on each available target.
+         (bs (host/backend-verdicts h dir p 48000 480 6 (car data) nil 524288 legs ""
+               (lambda ((got str)) -> bool (equal got (cdr data))))))
+    (if (host/all-verdicts bs)
+      (progn (print (cat "[OK] " name " 0-ULP vs sched" (if (host/hosts-cc h) " (including C11)" ""))) 0)
+      (progn (print-err (cat "[FAIL] " name " parity (C11/x64/a64/node/bun): " (format-sexp bs))) 1))))
+;; Fused kernels run native; unfused kernels run Wasm, and C11 covers both profiles.
 (def- test-0ulp-backends ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((x64 (host/native-host)) (cc (if x64 (sh/which "clang") nil))
-         (qemu (find-qemu)) (node (sh/which "node")) (bun (sh/which "bun")))
-    (if (not x64) (print "[SKIP] rnnoise_test (x64): Linux AVX2/FMA or ld unavailable") nil)
-    (if (null cc) (print "[SKIP] rnnoise_test (C11): clang or Linux x86-64 AVX2/FMA and ld unavailable") nil)
-    (if (null qemu) (print "[SKIP] rnnoise_test (a64): qemu-aarch64 not found") nil)
-    (if (null node) (print "[SKIP] rnnoise_test (wasm32/node): node not found") nil)
-    (if (null bun) (print "[SKIP] rnnoise_test (wasm32/bun): bun not found") nil)
-    (fx+ (fx+ (parity-case dir "W8b fused" (rnn/w8b-neural-ns-program t) x64 cc qemu nil nil)
-              (parity-case dir "W10c fused" (rnn/w10c-neural-voice-program t) x64 cc qemu nil nil))
-         (fx+ (parity-case dir "W8b unfused" (rnn/w8b-neural-ns-program nil) nil cc nil node bun)
-              (parity-case dir "W10c unfused" (rnn/w10c-neural-voice-program nil) nil cc nil node bun)))))
-
+  (let ((h (host/hosts "rnnoise_test" "bun")))
+    (fx+ (fx+ (parity-case h dir "W8b fused" (rnn/w8b-neural-ns-program t) "cxa")
+              (parity-case h dir "W10c fused" (rnn/w10c-neural-voice-program t) "cxa"))
+         (fx+ (parity-case h dir "W8b unfused" (rnn/w8b-neural-ns-program nil) "cnb")
+              (parity-case h dir "W10c unfused" (rnn/w10c-neural-voice-program nil) "cnb")))))
 ;; Entry point: returns 0 on full pass.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "adsp_rnnoise_t"

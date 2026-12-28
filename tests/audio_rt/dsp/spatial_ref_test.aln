@@ -1,15 +1,4 @@
-;;; tests/audio_rt/dsp/spatial_ref_test.aln -- Binaural filter, phase vocoder and multiband compressor against scalar f64 references
-;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/spatial_ref_test.aln --run main -O2 --caps none --strict-types
-;;; 1. The binaural filter with 1, 2 and 4 partitions and four directions of random impulse responses: plain convolution with the response
-;;;    of the direction asked for, and the linear blend during the block in which the direction changes.
-;;; 2. The phase vocoder at ratio 1: the overlap-add gives the input back 1024 frames later, a click in the middle of the window has a real
-;;;    spectrum, and the move between dry and shifted sound takes 1024 frames in either direction, sample by sample.
-;;; 3. The spectral core on spectra made for it: frequency of every bin from its phase advance, the peak nearest to each bin, and the peak
-;;;    that wins a target, with equal distances and equal energies going to the lower bin. The bins around a peak move with it, the mirror half
-;;;    is the conjugate, and peaks more than 120 dB below the loudest bin do not count.
-;;; 4. The three bands of the compressor are as late as the program says.
-;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
-
+;;; Scalar-reference test suite. Each group runs fused and unfused profiles and reports the first failing group.
 (import result :as res)
 (import dsp.sample_helpers :only (vec-samples vector-power fir-at))
 (import ml.math_pure :as mp)
@@ -21,10 +10,7 @@
 (import audio_rt.nodes_studio :as nst)
 (import audio_rt_ref_helpers :only (lcg noise-list f64v region start run-block out-chan near-abs memory-safe setp))
 (import audio_rt_test_helpers :only (first-fail rep-f))
-
 ;; ---- 1. Binaural filter ----
-
-;; Four directions of random responses of n taps: (left . right) for each.
 (def- responses ((k i64) (n i64) (s i64)) -> (list (pair f64-vec f64-vec))
   (if (fx= k 0) nil (let* ((l (noise-list n 0.1 s nil)) (r (noise-list n 0.1 (cdr l) nil))) (cons (cons (f64v (car l)) (f64v (car r))) (responses (fx- k 1) n (cdr r))))))
 ;; Frame i of block k is the old direction's sound plus i/128 of the way to the new one's.
@@ -44,10 +30,7 @@
     (match (hs/pack-hrtf-atlas-pairs hs 48000 48000 parts)
       ((res/Err e) (error e))
       ((res/Ok atlas) (and (memory-safe p) (hrtf-run p (cdr (sc/sched-table-set p (start p 48000) 0 atlas)) hs (f64v (car (noise-list 1280 0.5 3 nil))) (list 0 0 3 3 1 2 2 3 0 0) 0))))))
-
 ;; ---- 2. Dry and shifted sound ----
-
-;; Every number of v from i up is within tol of c.
 (def- flat ((v f64-vec) (i i64) (n i64) (c f64) (tol f64)) -> bool (or (fx>= i n) (and (near-abs (f64-vec-ref v i) c tol) (flat v (fx+ i 1) n c tol))))
 (def- same ((v f64-vec) (w f64-vec) (n i64) (tol f64)) -> bool (or (fx= n 0) (and (near-abs (f64-vec-ref v (fx- n 1)) (f64-vec-ref w (fx- n 1)) tol) (same v w (fx- n 1) tol))))
 ;; The output moves one step of 1/1024 per frame from pos towards 1024 or 0, and is exact at both ends.
@@ -78,10 +61,7 @@
 (def- t-hops () -> bool
   (let ((m (nsp/pitch-shift-program 48000 1 t)) (s (nsp/pitch-shift-program 48000 2 nil)) (ups (list 0 0 1 1 1 1 1 1 0 0 1 0 0 0 0)))
     (and (click-ok m) (hops m (start m 48000) 1 0 ups 0 0 5) (hops s (start s 48000) 2 1 ups 0 0 7) (hops s (start s 48000) 2 0 (list 1 1 1 1 1) 1024 0 8))))
-
 ;; ---- 3. Spectral core ----
-
-;; A program that takes a spectrum of 513 bins, real parts on input 0 and imaginary parts on input 1, and runs the shipped core on it.
 (def- core-program ((ratio f64)) -> sc/Program
   (let* ((f32 (ir/TF32)) (k (ir/IVar "i"))
          (body (append (list (ir/SLet "pv_rat" f32 (fc/kf32 ratio)) (ir/SLet "pv_rm1" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "pv_rat") (fc/kf32 1.0)))
@@ -157,9 +137,7 @@
     (and (f64= (f64-vec-ref pk 10) 1.0) (f64= (f64-vec-ref pk 100) 1.0) (f64= (f64-vec-ref pk 200) 0.0))))
 (def- t-core () -> bool
   (and (floor-ok) (core-noise 1.5 21) (core-noise 0.5 33) (core-noise 0.75 34) (core-noise 2.0 90) (f64= (duel 1.0 1.0) 10.0) (f64= (duel 1.0 0.9) 10.0) (f64= (duel 0.9 1.0) 12.0)))
-
 ;; ---- 4. Latency ----
-
 (def- first-sound ((v f64-vec) (i i64)) -> i64 (cond ((fx>= i (f64-vec-len v)) -1) ((near-abs (f64-vec-ref v i) 0.0 1.0e-7) (first-sound v (fx+ i 1))) (t i)))
 ;; Band b at full gain and the other two at 0.1: nothing comes out before frame 32. A quiet click is below every threshold.
 (def- bands ((sr i64) (b i64)) -> bool
@@ -172,14 +150,12 @@
   (if (fx> i 2) st
     (let ((base (fx* 5 i)) (gain (if (or (fx= i b) (fx= b 3)) 1.0 0.1)))
       (sets p (setp p st (list (cons (fx+ base 1) 1.0) (cons (fx+ base 4) gain))) b (fx+ i 1)))))
-
 ;; A steady 250 Hz tone sits half in the low band and half in the middle one. It keeps its level only when both are equally late.
 (def- tone ((i i64) (n i64)) -> (list f64) (if (fx= n 0) nil (cons (f64* 0.2 (mp/sin (f64* 0.032724923474893676 (f64 i)))) (tone (fx+ i 1) (fx- n 1)))))
 ;; Blocks of 96 frames, half a period. The sum of squares over the last four is 0.2^2 / 2 * 384.
 (def- level ((p sc/Program) (st sc/SchedState) (k i64) (acc f64)) -> f64
   (if (fx= k 90) acc (let* ((x (tone (fx* 96 k) 96)) (o (run-block p st (list x x) 96))) (level p (sc/schedout-state o) (fx+ k 1) (if (fx>= k 86) (vector-power (out-chan o 1) 0 acc) acc)))))
 (def- t-tone () -> bool (let ((p (nst/multiband-comp3-program 48000 t))) (near-abs (level p (sets p (start p 48000) 3 0) 0 0.0) 7.68 0.002)))
-
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (and (hrtf 1 t) (hrtf 2 nil) (hrtf 4 t)) (t-hops) (t-core) (and (bands 48000 0) (bands 44100 0) (t-tone))) 1))

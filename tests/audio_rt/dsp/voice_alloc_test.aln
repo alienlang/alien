@@ -1,44 +1,35 @@
 ;;; tests/audio_rt/dsp/voice_alloc_test.aln -- pure tests for audio_rt.voice_alloc
-;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md section 6.4). Pure (--caps none --strict-types).
-
 (import audio_rt.voice_alloc :as va)
-
 ;; Fail with a message when ok is false.
 (def- assert-true ((ok bool) (msg str)) -> i64
   (if ok 0 (error (cat "[FAIL] voice_alloc_test: " msg))))
-
 ;; Return the k-th element of xs, or -999 when out of range.
 (def- nth-int ((xs (list int)) (k int)) -> int
   (cond
     ((null xs) -999)
     ((= k 0) (car xs))
     (t (nth-int (cdr xs) (- k 1)))))
-
 ;; Build a list of n copies of v.
 (def- repeat-int ((n i64) (v int) (acc (list int))) -> (list int)
   (if (fx<= n 0) acc (repeat-int (fx- n 1) v (cons v acc))))
-
 ;; Check whether active note `x` (`>= 0`) appears in `xs`.
 (def- contains-int ((xs (list int)) (x int)) -> bool
   (cond
     ((null xs) nil)
     ((= (car xs) x) t)
     (t (contains-int (cdr xs) x))))
-
 ;; True iff no active note (`>= 0`) appears twice in `xs`.
 (def- unique-active-p ((xs (list int))) -> bool
   (cond
     ((null xs) t)
     ((and (>= (car xs) 0) (contains-int (cdr xs) (car xs))) nil)
     (t (unique-active-p (cdr xs)))))
-
 ;; Return the maximum modular elapsed age `va-age-elapsed(clock, a)` across `ages`.
 (def- max-elapsed ((ages (list int)) (clock int) (best int)) -> int
   (if (null ages)
     best
     (let ((el (va/va-age-elapsed clock (car ages))))
       (max-elapsed (cdr ages) clock (if (> el best) el best)))))
-
 ;; Verify 32-bit word wraparound arithmetic and elapsed-age calculation.
 (def- t-word32 () -> i64
   (let ((u32 4294967296))
@@ -52,7 +43,6 @@
       (assert-true (= (va/va-age-next 7) 8) "age-next 7->8")
       (assert-true (= (va/va-age-elapsed 2 (- u32 2)) 4) "elapsed across wrap")
       0)))
-
 ;; Verify existing-note reuse, free-slot allocation, oldest-voice steal, wraparound steal, and degenerate inputs.
 (def- t-pick-paths () -> i64
   (let* ((notes (list 60 -1 64 67))
@@ -84,7 +74,6 @@
       (assert-true (= (va/va-alloc-steps full-notes full-ages 75 4) 11) "exact worst-case steps 4+4+3=11")
       (assert-true (= (va/va-alloc-steps full-notes (list 10) 75 4) 8) "short ages list exact steps 4+4+0=8")
       0)))
-
 ;; Deterministic 256-event polyphonic trace across 2^32 wraparound checking uniqueness, bounds, steps, and
 ;; exact oldest-victim selection whenever stealing occurs.
 (def- run-trace ((step i64) (n-voices int) (notes (list int)) (ages (list int)) (clock int)) -> i64
@@ -111,7 +100,6 @@
         (assert-true (unique-active-p notes1) "trace uniqueness after assign")
         (assert-true (unique-active-p notes2) "trace uniqueness after release")
         (run-trace (fx+ step 1) n-voices notes2 ages1 clock1)))))
-
 ;; Suite entry point: returns 0 when every voice allocator test passes.
 (def main () -> i64
   (let ((init-notes (repeat-int 8 -1 nil))

@@ -1,7 +1,4 @@
 ;;; tests/audio_rt/dsp/vad_test.aln -- Wave 4 Slice 2 pure unit & 3-backend audit suite for WebRTC VAD (W7).
-;;; Verifies all four sample rates (8, 16, 32, 48 kHz) across all three backends (`emit-c11`, `emit-wasm` +
-;;; `wasm_audit`, `emit-a64-elf`/`macho` + `a64_audit`), silence rejection, voiced speech detection, mode 0..3
-;;; parameter clamping, and adversarial NaN/Inf/subnormal safety. Pure (`--strict-types --caps none -O2`).
 (import ml.math_pure :as mp)
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_vad :as nvad)
@@ -9,7 +6,6 @@
 (import compiler.backend_helpers :only (check-backends))
 (import audio_rt_ref_helpers :only (start mono first-sample profile-cases))
 (import dsp.sample_helpers :only (hostile-samples sample-list))
-
 ;; Speech-like burst with 300, 900 and 2100 Hz formants.
 (def- speech-block ((sr i64) (blk i64) (n i64)) -> (list f64)
   (sample-list 0 n (lambda ((i i64)) -> f64
@@ -17,7 +13,6 @@
       (f64+ (f64* 0.25 (mp/sin (f64* tp (f64* 300.0 t0))))
             (f64+ (f64* 0.15 (mp/sin (f64* tp (f64* 900.0 t0))))
                   (f64* 0.10 (mp/sin (f64* tp (f64* 2100.0 t0))))))))))
-
 ;; Run `n-blks` silence blocks then `n-sp` speech blocks through W7 VAD at `sr`, returning `(sil-dec . sp-dec)`.
 (def- run-sil-speech ((p sc/Program) (sr i64) (blk i64) (st sc/SchedState) (i i64) (n-sil i64) (n-sp i64)
                       (sil-last f64)) -> (pair f64 f64)
@@ -31,13 +26,11 @@
           (cons sil-last y0)
           (run-sil-speech p sr blk (sc/schedout-state o) (fx+ i 1) n-sil n-sp
                           (if (fx= (fx+ i 1) n-sil) y0 sil-last)))))))
-
 ;; 1. All 4 rates (8, 16, 32, 48 kHz) compile and pass all 3 backends & decoded audits.
 (def- t-vad-backends () -> bool
   (profile-cases (list 8000 16000 32000 48000)
     (lambda ((sr i64) (fused bool)) -> sc/Program (nvad/w7-vad-program sr 0 fused))
     check-backends))
-
 ;; 2. Functional behavior: silence -> 0.0, voiced formant burst -> 1.0, adversarial NaN/Inf stays 0.0/1.0.
 (def- t-vad-functional () -> bool
   (let* ((p8 (nvad/w7-vad-program 8000 1 t))
@@ -52,7 +45,6 @@
     (and (f64= (car r8) 0.0) (f64= (cdr r8) 1.0)
          (f64= (car r16) 0.0) (f64= (cdr r16) 1.0)
          (or (f64= yb 0.0) (f64= yb 1.0)))))
-
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-vad-backends) (t-vad-functional)) 1))

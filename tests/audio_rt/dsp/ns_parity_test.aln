@@ -1,12 +1,4 @@
-;;; tests/audio_rt/dsp/ns_parity_test.aln -- Live upstream WebRTC NoiseSuppressor (W8) >= 60 dB SNR parity test
-;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9, 10.3, 10.4, and 11).
-;;; Compiles REAL upstream `webrtc-audio-processing` 1.3 C++ `NoiseSuppressor`, `SplittingFilter`,
-;;; `ThreeBandFilterBank`, `AudioBuffer`, and `ooura/fft4g.cc` directly with `clang++ -std=c++17` (when staged)
-;;; alongside Alien W8 C11 kernels and verifies >= 60 dB difference SNR across ALL 12 configurations:
-;;;   3 sample rates (16, 32, 48 kHz) x 4 suppression levels (6, 12, 18, 21 dB) x 300 10 ms frames
-;;;   (crossing both the 50-frame short startup phase and 200-frame long startup phase!).
-;;; Also checks compiled C11, x86-64 and AArch64 output words against the scheduler on all three rates.
-(import result :as res)
+;;; Live upstream WebRTC NoiseSuppressor (W8) parity (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9, 10.3, 10.4, 11).
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.sched :as sc)
@@ -14,43 +6,10 @@
 (import audio_rt_test_helpers :only (take-n))
 (import dsp.spectral_oracle_test :as host)
 (import audio_rt.nodes_ns :as nns)
-(import audio_rt.emit_c11 :as c11)
-(import audio_rt_host_helpers :only (find-qemu))
-
-;; Locate staged upstream `webrtc-audio-processing-1.3` directory, or nil if absent.
+(import dsp.driver_helpers :as dh)
+;; Staged upstream tree, or nil when the comparator cannot run.
 (def- find-webrtc () -> (? str) (!fs-ro !exec)
-  (let* ((env (or (sh/getenv "WEBRTC_SRC_DIR") ""))
-         (d1 (if (equal env "") "" env))
-         (d2 "/tmp/adsp_webrtc/webrtc-audio-processing-1.3"))
-    (cond
-      ((and (not (equal d1 "")) (sh/file-p (sh/path-join d1 "webrtc/modules/audio_processing/ns/noise_suppressor.cc"))) d1)
-      ((sh/file-p (sh/path-join d2 "webrtc/modules/audio_processing/ns/noise_suppressor.cc")) d2)
-      (t nil))))
-
-;; Emit C11 kernel source for `sr` to `path`.
-(def- emit-ns-c11 ((sr i64) (path str)) -> i64 !fs
-  (match (c11/emit-c11 (nns/w8-ns-program sr 2 t))
-    ((res/Ok src) (progn (write-file path src) 0))
-    ((res/Err m) (error (cat "emit-c11 ns: " m)))))
-
-;; Write minimal C++17 standard-library `absl` compatibility shims into `inc-dir` (zero external Abseil needed).
-(def- write-absl-shims ((inc-dir str)) -> i64 (!fs !exec)
-  (let* ((_ (sh/exec-cmd (list "mkdir" "-p" (sh/path-join inc-dir "absl/types")
-                               (sh/path-join inc-dir "absl/strings")
-                               (sh/path-join inc-dir "absl/meta")
-                               (sh/path-join inc-dir "absl/base")) ""))
-         (_ (write-file (sh/path-join inc-dir "absl/types/optional.h")
-                        "#pragma once\n#include <optional>\nnamespace absl{using std::optional;using std::nullopt;using std::nullopt_t;}\n"))
-         (_ (write-file (sh/path-join inc-dir "absl/strings/string_view.h")
-                        "#pragma once\n#include <string_view>\nnamespace absl{using std::string_view;}\n"))
-         (_ (write-file (sh/path-join inc-dir "absl/meta/type_traits.h")
-                        "#pragma once\n#include <type_traits>\nnamespace absl{using std::is_trivially_copyable;using std::enable_if_t;using std::underlying_type_t;using std::decay_t;}\n"))
-         (_ (write-file (sh/path-join inc-dir "absl/base/attributes.h")
-                        "#pragma once\n#define ABSL_MUST_USE_RESULT [[nodiscard]]\n#define ABSL_ATTRIBUTE_UNUSED [[maybe_unused]]\n"))
-         (_ (write-file (sh/path-join inc-dir "absl/base/const_init.h")
-                        "#pragma once\nnamespace absl{enum ConstInitType{kConstInit};}\n")))
-    0))
-
+  (dh/find-upstream "WEBRTC_SRC_DIR" "/tmp/adsp_webrtc/webrtc-audio-processing-1.3" "webrtc/modules/audio_processing/ns/noise_suppressor.cc"))
 ;; Upstream WebRTC C++ NoiseSuppressor + SplittingFilter parity driver (12 configs x 300 frames, >= 60 dB SNR).
 (def- parity-cc-src () -> str
   (cat
@@ -64,6 +23,12 @@
     "DECL(adsp_w8_ns_16k) DECL(adsp_w8_ns_32k) DECL(adsp_w8_ns_48k)\n}\n"
     "static uint8_t SLAB[131072] __attribute__((aligned(128)));\n"
     "static uint32_t rng_n(uint32_t *s){uint32_t x=*s;x^=x<<13;x^=x>>17;x^=x<<5;*s=x;return x;}\n"
+    "static void run_ns(webrtc::NoiseSuppressor&ns,webrtc::AudioBuffer&ab,const webrtc::StreamConfig&sc,int sr,float*x,float*out){\n"
+    "  const float *in_p[1]={x};float *out_p[1]={out};ab.CopyFrom(in_p,sc);\n"
+    "  if(sr>16000)ab.SplitIntoFrequencyBands();\n"
+    "  ns.Analyze(ab);ns.Process(&ab);\n"
+    "  if(sr>16000)ab.MergeFrequencyBands();\n"
+    "  ab.CopyTo(sc,out_p);}\n"
     "static int run_one(int sr,int lvl){\n"
     "  int n=sr/100;float x[480],y[480],ref_prev[480];\n"
     "  const float *ins[1]={x};float *outs[1]={y};\n"
@@ -91,12 +56,7 @@
     "      else if(sr==48000 && lvl==0 && fr==10 && (i==0||i==1||i==2||i==479)) x[i]=0.5f;\n"
     "      else x[i]=(float)(0.04*u+sp);\n"
     "    }\n"
-    "    float ref_out[480];const float *in_p[1]={x};float *out_p[1]={ref_out};\n"
-    "    ab.CopyFrom(in_p,sc);\n"
-    "    if(sr>16000)ab.SplitIntoFrequencyBands();\n"
-    "    ns.Analyze(ab);ns.Process(&ab);\n"
-    "    if(sr>16000)ab.MergeFrequencyBands();\n"
-    "    ab.CopyTo(sc,out_p);\n"
+    "    float ref_out[480];run_ns(ns,ab,sc,sr,x,ref_out);\n"
     "    if(fn_proc(SLAB,ins,outs,(uint32_t)n)!=0)return 2;\n"
     "    if(fr>0){\n"
     "      for(int i=0;i<n;i++){double r=ref_prev[i],d=(double)y[i]-r;sig_e+=r*r;err_e+=d*d;}\n"
@@ -116,10 +76,9 @@
     "  if(adsp_w8_ns_16k_init(SLAB,16000)!=0||adsp_w8_ns_16k_param_set(SLAB,0,2.0)!=0)return 1;\n"
     "  uint32_t tb=0x10000000u;float tiny;memcpy(&tiny,&tb,4);\n"
     "  for(int i=0;i<160;i++)x[i]=tiny;\n"
-    "  const float *in_p[1]={x};float *r0p[1]={ref0};float *r1p[1]={ref1};\n"
-    "  ab.CopyFrom(in_p,sc);ns.Analyze(ab);ns.Process(&ab);ab.CopyTo(sc,r0p);\n"
+    "  run_ns(ns,ab,sc,16000,x,ref0);\n"
     "  if(adsp_w8_ns_16k_process(SLAB,ins,outs,160)!=0)return 2;\n"
-    "  ab.CopyFrom(in_p,sc);ns.Analyze(ab);ns.Process(&ab);ab.CopyTo(sc,r1p);\n"
+    "  run_ns(ns,ab,sc,16000,x,ref1);\n"
     "  if(adsp_w8_ns_16k_process(SLAB,ins,outs,160)!=0)return 3;\n"
     "  double r_max=0.0,y_max=0.0,d_max=0.0;\n"
     "  for(int i=0;i<160;i++){double r=fabs((double)ref0[i]),v=fabs((double)y[i]),d=fabs((double)y[i]-(double)ref0[i]);"
@@ -131,79 +90,41 @@
     "  for(int r=0;r<3;r++)for(int l=0;l<4;l++){if(run_one(rates[r],l)!=0)bad++;}\n"
     "  if(run_tiny_underflow()!=0)bad++;\n"
     "  return bad;\n}\n"))
-
-;; Compile and run real upstream WebRTC NS C++ parity check across 12 rate/level configs.
+;; Compile and run the real upstream suppressor across all twelve rate and level configurations.
 (def- run-webrtc-ns-parity ((cxx str) (cc str) (wdir (? str)) (tdir str) (c-files (list str))) -> i64 (!io !fs !fs-ro !exec)
   (if (null wdir)
     (progn (print "[SKIP] ns_parity_test (upstream WebRTC): webrtc-audio-processing-1.3 not staged") 0)
-    (let* ((wroot (sh/path-join wdir "webrtc"))
-           (inc (sh/path-join tdir "compat_inc"))
-           (_ (write-absl-shims inc))
-           (drv (sh/path-join tdir "ns_parity.cc"))
-           (_ (write-file drv (parity-cc-src)))
-           (bin (sh/path-join tdir "ns_parity"))
-           ;; Compile C files (`splitting_filter.c`, Alien C11 kernels) and C++ WebRTC NS files cleanly.
-           (c-objs
-             (list (sh/path-join tdir "o_spl.o") (sh/path-join tdir "o_n16.o")
-                   (sh/path-join tdir "o_n32.o") (sh/path-join tdir "o_n48.o")))
-           (c-srcs (cons (sh/path-join wroot "common_audio/signal_processing/splitting_filter.c") c-files))
-           (c-ok (compile-c-list cc wroot c-srcs c-objs))
-           (cc-srcs
-             (list
-               drv
-               (sh/path-join wroot "modules/audio_processing/ns/fast_math.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/histograms.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/noise_estimator.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/noise_suppressor.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/ns_fft.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/prior_signal_model.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/prior_signal_model_estimator.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/quantile_noise_estimator.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/signal_model.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/signal_model_estimator.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/speech_probability_estimator.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/suppression_params.cc")
-               (sh/path-join wroot "modules/audio_processing/ns/wiener_filter.cc")
-               (sh/path-join wroot "modules/audio_processing/splitting_filter.cc")
-               (sh/path-join wroot "modules/audio_processing/three_band_filter_bank.cc")
-               (sh/path-join wroot "modules/audio_processing/audio_buffer.cc")
-               (sh/path-join wroot "modules/audio_processing/include/audio_processing.cc")
-               (sh/path-join wroot "common_audio/channel_buffer.cc")
-               (sh/path-join wroot "common_audio/audio_util.cc")
-               (sh/path-join wroot "common_audio/resampler/push_sinc_resampler.cc")
-               (sh/path-join wroot "common_audio/resampler/sinc_resampler.cc")
-               (sh/path-join wroot "common_audio/resampler/sinc_resampler_sse.cc")
-               (sh/path-join wroot "common_audio/resampler/sinc_resampler_avx2.cc")
-               (sh/path-join wroot "system_wrappers/source/cpu_features.cc")
-               (sh/path-join wroot "common_audio/third_party/ooura/fft_size_256/fft4g.cc")
-               (sh/path-join wroot "rtc_base/checks.cc")
-               (sh/path-join wroot "rtc_base/memory/aligned_malloc.cc")
-               (sh/path-join wroot "rtc_base/string_utils.cc")
-               (sh/path-join wroot "rtc_base/strings/string_builder.cc"))))
-      (if (not (fx= c-ok 0))
-        1
-        (let* ((cmd (append (list cxx "-std=c++17" "-O2" "-mavx2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
-                                  "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG" "-DRTC_DISABLE_LOGGING"
-                                  (cat "-I" inc) (cat "-I" wroot))
-                            (append cc-srcs (append c-objs (list "-lm" "-lpthread" "-o" bin)))))
-               (cr (sh/exec-cmd cmd "")))
-          (if (not (fx= (at cr 0) 0))
-            (progn (print-err (cat "[FAIL] compile upstream WebRTC NS parity:\n" (at cr 2))) 1)
-            (let ((rr (sh/exec-cmd (list bin) "")))
-              (if (not (fx= (at rr 0) 0))
-                (progn (print-err (cat "[FAIL] WebRTC NS parity < 60 dB SNR (rc=" (str (at rr 0)) "):\n" (at rr 1) "\n" (at rr 2))) 1)
-                (progn (print (cat "[OK] ns_parity (upstream webrtc-audio-processing 1.3): >= 60 dB SNR across all 12 configs (16/32/48 kHz x 6/12/18/21 dB)\n" (s/trim (at rr 1)))) 0)))))))))
-
-;; Compile list of C sources into `.o` files.
-(def- compile-c-list ((cc str) (wroot str) (srcs (list str)) (objs (list str))) -> i64 (!io !fs-ro !exec)
-  (if (null srcs) 0
-    (let ((cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
-                                 "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG" (cat "-I" wroot)
-                                 "-c" (car srcs) "-o" (car objs)) "")))
-      (if (not (fx= (at cr 0) 0))
-        (progn (print-err (cat "[FAIL] compile " (car srcs) ":\n" (at cr 2))) 1)
-        (compile-c-list cc wroot (cdr srcs) (cdr objs))))))
-
+    (let* ((wroot (sh/path-join wdir "webrtc")) (inc (sh/path-join tdir "compat_inc"))
+           (_ (dh/write-absl-shims inc)) (drv (sh/path-join tdir "ns_parity.cc"))
+           (_ (write-file drv (parity-cc-src))) (bin (sh/path-join tdir "ns_parity"))
+           (c-objs (dh/under tdir "o_spl.o o_n16.o o_n32.o o_n48.o"))
+           (c-ok (dh/compile-c-list (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
+                                          "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG" (cat "-I" wroot))
+                     (cons (sh/path-join wroot "common_audio/signal_processing/splitting_filter.c") c-files) c-objs))
+           (cc-srcs (cons drv (dh/under wroot (cat
+             "modules/audio_processing/ns/fast_math.cc modules/audio_processing/ns/histograms.cc "
+             "modules/audio_processing/ns/noise_estimator.cc modules/audio_processing/ns/noise_suppressor.cc "
+             "modules/audio_processing/ns/ns_fft.cc modules/audio_processing/ns/prior_signal_model.cc "
+             "modules/audio_processing/ns/prior_signal_model_estimator.cc modules/audio_processing/ns/quantile_noise_estimator.cc "
+             "modules/audio_processing/ns/signal_model.cc modules/audio_processing/ns/signal_model_estimator.cc "
+             "modules/audio_processing/ns/speech_probability_estimator.cc modules/audio_processing/ns/suppression_params.cc "
+             "modules/audio_processing/ns/wiener_filter.cc modules/audio_processing/splitting_filter.cc "
+             "modules/audio_processing/three_band_filter_bank.cc modules/audio_processing/audio_buffer.cc "
+             "modules/audio_processing/include/audio_processing.cc common_audio/channel_buffer.cc common_audio/audio_util.cc "
+             "common_audio/resampler/push_sinc_resampler.cc common_audio/resampler/sinc_resampler.cc "
+             "common_audio/resampler/sinc_resampler_sse.cc common_audio/resampler/sinc_resampler_avx2.cc "
+             "system_wrappers/source/cpu_features.cc common_audio/third_party/ooura/fft_size_256/fft4g.cc "
+             "rtc_base/checks.cc rtc_base/memory/aligned_malloc.cc rtc_base/string_utils.cc rtc_base/strings/string_builder.cc")))))
+      (if (not (fx= c-ok 0)) 1
+        (let ((rr (dh/compiled-run (append (list cxx "-std=c++17" "-O2" "-mavx2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
+                                                 "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG" "-DRTC_DISABLE_LOGGING"
+                                                 (cat "-I" inc) (cat "-I" wroot))
+                                           (append cc-srcs (append c-objs (list "-lm" "-lpthread" "-o" bin))))
+                                   bin "upstream WebRTC NS parity")))
+          (cond ((null rr) 1)
+                ((not (fx= (at rr 0) 0))
+                 (progn (print-err (cat "[FAIL] WebRTC NS parity < 60 dB SNR (rc=" (str (at rr 0)) "):\n" (at rr 1) "\n" (at rr 2))) 1))
+                (t (progn (print (cat "[OK] ns_parity (upstream webrtc-audio-processing 1.3): >= 60 dB SNR across all 12 configs (16/32/48 kHz x 6/12/18/21 dB)\n" (s/trim (at rr 1)))) 0))))))))
 ;; Keep the eight-block fixture and final 16-sample binary32 probe for each sample rate.
 (def- ns-data ((p sc/Program) (st sc/SchedState) (n i64) (b i64) (seed i64)
                (sb !strbuf)) -> (pair str str)
@@ -214,52 +135,33 @@
       (cons (strbuf-to-str input)
             (strbuf-to-str (host/pack-frame (strbuf-new 64) (take-n (car (sc/schedout-outs o)) 16 nil))))
       (ns-data p (sc/schedout-state o) n (fx+ b 1) (cdr noise) input))))
-
-;; Compare the final block's prefix with the exact scheduler words.
-(def- ns-match ((bs str) (n i64) (want str)) -> bool
-  (let ((start (fx* 28 n)))
-    (equal (sub bs start (fx+ start 64)) want)))
-
 ;; Compare compiled C11 and both direct native targets using a per-rate fused reference.
-(def- check-rates ((dir str) (rates (list i64)) (native bool) (cc (? str)) (qemu (? str))) -> i64 (!io !fs !fs-ro !exec)
+(def- check-rates ((h host/Hosts) (dir str) (rates (list i64))) -> i64 (!io !fs !fs-ro !exec)
   (if (null rates)
-    (progn (if cc (print "[OK] NS compiled C11 0-ULP vs sched at 16000/32000/48000 Hz") nil) 0)
+    (progn (if (host/hosts-cc h) (print "[OK] NS compiled C11 0-ULP vs sched at 16000/32000/48000 Hz") nil) 0)
     (let* ((sr (car rates)) (n (fx/ sr 100)) (p (nns/w8-ns-program sr 2 t))
            (data (ns-data p (host/sched-start p sr nil) n 0 (fx+ 987654321 sr) (strbuf-new 16384)))
-           (c (or (null cc) (ns-match (host/run-c11 dir cc p sr n 8 (car data) nil 131072) n (cdr data))))
-           (x (or (not native) (ns-match (host/run-native dir nil p sr n 8 (car data) nil 131072) n (cdr data))))
-           (a (or (null qemu) (ns-match (host/run-native dir qemu p sr n 8 (car data) nil 131072) n (cdr data)))))
-      (if (and c x a)
-        (check-rates dir (cdr rates) native cc qemu)
-        (progn (print-err (cat "[FAIL] NS 0-ULP parity at " (str sr) " Hz (C11/x64/a64): " (format-sexp (list c x a)))) 1)))))
-
-;; The external comparator still compiles the original upstream sources and Alien C11 kernels.
+           (bs (host/backend-verdicts h dir p sr n 8 (car data) nil 131072 "cxa" ""
+                 (lambda ((got str)) -> bool (equal (sub got (fx* 28 n) (fx+ (fx* 28 n) 64)) (cdr data))))))
+      (if (host/all-verdicts bs) (check-rates h dir (cdr rates))
+        (progn (print-err (cat "[FAIL] NS 0-ULP parity at " (str sr) " Hz (C11/x64/a64/node/bun): " (format-sexp bs))) 1)))))
+;; Stage the Alien C11 kernels only when the genuine comparator can run.
 (def- check-upstream ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")) (web (find-webrtc)))
-    (cond
-      ((or (null cc) (null cxx)) (progn (print "[SKIP] ns_parity_test (upstream WebRTC): clang/clang++ not found") 0))
-      ((null web) (run-webrtc-ns-parity cxx cc nil dir nil))
-      (t
-       (let ((c16 (sh/path-join dir "n16.c")) (c32 (sh/path-join dir "n32.c")) (c48 (sh/path-join dir "n48.c")))
-         (emit-ns-c11 16000 c16) (emit-ns-c11 32000 c32) (emit-ns-c11 48000 c48)
-         (run-webrtc-ns-parity cxx cc web dir (list c16 c32 c48)))))))
-
-;; Verify out-of-range `level-def` values are rejected by `w8-ns-program` rather than building invalid programs.
+    (cond ((or (null cc) (null cxx)) (progn (print "[SKIP] ns_parity_test (upstream WebRTC): clang/clang++ not found") 0))
+          ((null web) (run-webrtc-ns-parity cxx cc nil dir nil))
+          (t (run-webrtc-ns-parity cxx cc web dir
+               (dh/emit-rate-kernels (lambda ((sr i64)) -> sc/Program (nns/w8-ns-program sr 2 t))
+                 (list 16000 32000 48000) (dh/under dir "n16.c n32.c n48.c") "emit-c11 ns: "))))))
+;; Outcome tag of building the program at one default level.
+(def- level-result ((lvl i64)) -> sym !try (at (xa-try (lambda () (nns/w8-ns-program 16000 lvl t))) 0))
+;; Accept levels 0..3 and reject the values on either side.
 (def- check-invalid-level-def () -> i64 (!io !try)
-  (let* ((r-lo (xa-try (lambda () (nns/w8-ns-program 16000 -1 t))))
-         (r-hi (xa-try (lambda () (nns/w8-ns-program 16000 4 t))))
-         (r-0 (xa-try (lambda () (nns/w8-ns-program 16000 0 t))))
-         (r-3 (xa-try (lambda () (nns/w8-ns-program 16000 3 t)))))
-    (if (and (eq (at r-lo 0) 'err) (eq (at r-hi 0) 'err) (not (eq (at r-0 0) 'err)) (not (eq (at r-3 0) 'err)))
-      0
-      (progn (print-err "[FAIL] ns_parity_test: w8-ns-program level-def range is not exactly 0..3") 1))))
-
+  (if (and (eq (level-result -1) 'err) (eq (level-result 4) 'err) (not (eq (level-result 0) 'err)) (not (eq (level-result 3) 'err))) 0
+    (progn (print-err "[FAIL] ns_parity_test: w8-ns-program level-def range is not exactly 0..3") 1)))
 ;; Check the parameter bounds and run both parity paths independently.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (fx+ (check-invalid-level-def)
        (sh/with-temp-dir "adsp_ns_par"
-         (lambda ((dir str))
-           (let* ((native (host/native-host)) (cc (host/find-c11 "ns_parity_test" native)) (qemu (find-qemu)))
-             (if (not native) (print "[SKIP] ns_parity_test (x64): Linux AVX2/FMA or ld unavailable") nil)
-             (if (null qemu) (print "[SKIP] ns_parity_test (a64): qemu-aarch64 not found") nil)
-             (fx+ (check-rates dir (list 16000 32000 48000) native cc qemu) (check-upstream dir)))))))
+         (lambda ((dir str)) (fx+ (check-rates (host/hosts "ns_parity_test" "") dir (list 16000 32000 48000))
+                                   (check-upstream dir))))))

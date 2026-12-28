@@ -1,12 +1,4 @@
-;;; tests/audio_rt/dsp/voice2_parity_test.aln -- Live Wave 5 Voice II parity & quality verification:
-;;;   1. WebRTC AGC2 components: compiles REAL upstream `webrtc-audio-processing` 1.3 C++ AGC2 components
-;;;      (`AdaptiveModeLevelEstimator`, `NoiseLevelEstimator`, `AdaptiveDigitalGainApplier`, `Limiter`) and
-;;;      verifies >= 60 dB difference SNR across 16, 32, and 48 kHz over 300 frames with a pinned speech
-;;;      probability stream (docs/ALIEN-AUDIO-DSP-DESIGN.md section 10.4).
-;;;   2. W9 PFDAF echo-canceller quality, with ERLE and SI-SDR for room echo, colored speech, echo-path
-;;;      changes, double-talk, and capture-validity regressions.
-;;;   3. Compiled C11, x86-64 and AArch64 binary32 parity with the scheduler on AGC2, W9 AEC and W10b.
-(import result :as res)
+;;; Live Voice II parity and quality (docs/ALIEN-AUDIO-DSP-DESIGN.md section 10.4).
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.sched :as sc)
@@ -15,41 +7,10 @@
 (import audio_rt_test_helpers :only (fabs rep-f take-n))
 (import dsp.spectral_oracle_test :as host)
 (import audio_rt.kernels_w5 :as kw5)
-(import audio_rt.emit_c11 :as c11)
-(import audio_rt_host_helpers :only (find-qemu))
-
-;; Locate staged upstream `webrtc-audio-processing-1.3` directory, or nil if absent.
+(import dsp.driver_helpers :as dh)
+;; Staged upstream tree, or nil when the comparator cannot run.
 (def- find-webrtc () -> (? str) (!fs-ro !exec)
-  (let* ((env (or (sh/getenv "WEBRTC_SRC_DIR") ""))
-         (d1 (if (equal env "") "" env))
-         (d2 "/tmp/adsp_webrtc/webrtc-audio-processing-1.3"))
-    (cond
-      ((and (not (equal d1 "")) (sh/file-p (sh/path-join d1 "webrtc/modules/audio_processing/agc2/limiter.cc"))) d1)
-      ((sh/file-p (sh/path-join d2 "webrtc/modules/audio_processing/agc2/limiter.cc")) d2)
-      (t nil))))
-
-;; Emit C11 source for `p` to `path`.
-(def- emit-c ((p sc/Program) (path str)) -> i64 !fs
-  (match (c11/emit-c11 p) ((res/Ok src) (progn (write-file path src) 0)) ((res/Err m) (error m))))
-
-;; Write minimal C++17 `absl` shims into `inc-dir`.
-(def- write-absl-shims ((inc-dir str)) -> i64 (!fs !exec)
-  (let* ((_ (sh/exec-cmd (list "mkdir" "-p" (sh/path-join inc-dir "absl/types")
-                               (sh/path-join inc-dir "absl/strings")
-                               (sh/path-join inc-dir "absl/meta")
-                               (sh/path-join inc-dir "absl/base")) ""))
-         (_ (write-file (sh/path-join inc-dir "absl/types/optional.h")
-                        "#pragma once\n#include <optional>\nnamespace absl{using std::optional;using std::nullopt;using std::nullopt_t;}\n"))
-         (_ (write-file (sh/path-join inc-dir "absl/strings/string_view.h")
-                        "#pragma once\n#include <string_view>\nnamespace absl{using std::string_view;}\n"))
-         (_ (write-file (sh/path-join inc-dir "absl/meta/type_traits.h")
-                        "#pragma once\n#include <type_traits>\nnamespace absl{using std::is_trivially_copyable;using std::is_trivially_copy_constructible;using std::is_trivially_copy_assignable;using std::is_trivially_destructible;using std::enable_if_t;using std::underlying_type_t;using std::decay_t;}\n"))
-         (_ (write-file (sh/path-join inc-dir "absl/base/attributes.h")
-                        "#pragma once\n#define ABSL_MUST_USE_RESULT [[nodiscard]]\n#define ABSL_ATTRIBUTE_UNUSED [[maybe_unused]]\n"))
-         (_ (write-file (sh/path-join inc-dir "absl/base/const_init.h")
-                        "#pragma once\nnamespace absl{enum ConstInitType{kConstInit};}\n")))
-    0))
-
+  (dh/find-upstream "WEBRTC_SRC_DIR" "/tmp/adsp_webrtc/webrtc-audio-processing-1.3" "webrtc/modules/audio_processing/agc2/limiter.cc"))
 ;; Compare the three AGC2 programs to the upstream WebRTC AGC2 components.
 (def- voice2-cc-src () -> str
   (cat
@@ -111,67 +72,36 @@
     "  if(run_agc2_sr(32000)!=0)bad++;\n"
     "  if(run_agc2_sr(48000)!=0)bad++;\n"
     "  return bad;\n}\n"))
-
-;; Compile list of C files to `.o`.
-(def- compile-cs ((cc str) (srcs (list str)) (objs (list str))) -> i64 (!io !fs-ro !exec)
-  (if (null srcs) 0
-    (let ((cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
-                                 "-c" (car srcs) "-o" (car objs)) "")))
-      (if (not (fx= (at cr 0) 0))
-        (progn (print-err (cat "[FAIL] compile " (car srcs) ":\n" (at cr 2))) 1)
-        (compile-cs cc (cdr srcs) (cdr objs))))))
-
 ;; Compile and run the real upstream WebRTC AGC2 comparator.
 (def- run-agc2 ((cxx str) (cc str) (wdir (? str)) (tdir str) (c-files (list str))) -> i64 (!io !fs !fs-ro !exec)
   (if (null wdir)
     (progn (print "[SKIP] voice2_parity_test (upstream AGC2): webrtc-audio-processing-1.3 not staged") 0)
-    (let* ((wroot (sh/path-join wdir "webrtc"))
-           (inc (sh/path-join tdir "inc"))
-           (_ (write-absl-shims inc))
-           (drv (sh/path-join tdir "v2_par.cc"))
-           (_ (write-file drv (voice2-cc-src)))
-           (bin (sh/path-join tdir "v2_par"))
-           (c-objs (list (sh/path-join tdir "a16.o") (sh/path-join tdir "a32.o")
-                         (sh/path-join tdir "a48.o")))
-           (c-ok (compile-cs cc c-files c-objs))
-           (cc-srcs
-             (list
-               drv
-               (sh/path-join wroot "modules/audio_processing/agc2/adaptive_digital_gain_applier.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/adaptive_mode_level_estimator.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/biquad_filter.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/down_sampler.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/fixed_digital_level_estimator.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/gain_applier.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/interpolated_gain_curve.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/limiter.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/noise_level_estimator.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/noise_spectrum_estimator.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/saturation_protector.cc")
-               (sh/path-join wroot "modules/audio_processing/agc2/signal_classifier.cc")
-               (sh/path-join wroot "modules/audio_processing/logging/apm_data_dumper.cc")
-               (sh/path-join wroot "common_audio/third_party/ooura/fft_size_128/ooura_fft.cc")
-               (sh/path-join wroot "common_audio/third_party/ooura/fft_size_128/ooura_fft_sse2.cc")
-               (sh/path-join wroot "common_audio/audio_util.cc")
-               (sh/path-join wroot "system_wrappers/source/cpu_features.cc")
-               (sh/path-join wroot "system_wrappers/source/metrics.cc")
-               (sh/path-join wroot "rtc_base/checks.cc")
-               (sh/path-join wroot "rtc_base/string_utils.cc")
-               (sh/path-join wroot "rtc_base/strings/string_builder.cc"))))
+    (let* ((wroot (sh/path-join wdir "webrtc")) (inc (sh/path-join tdir "inc"))
+           (_ (dh/write-absl-shims inc)) (drv (sh/path-join tdir "v2_par.cc"))
+           (_ (write-file drv (voice2-cc-src))) (bin (sh/path-join tdir "v2_par"))
+           (c-objs (dh/under tdir "a16.o a32.o a48.o"))
+           (c-ok (dh/compile-c-list (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off") c-files c-objs))
+           (cc-srcs (cons drv (dh/under wroot (cat
+             "modules/audio_processing/agc2/adaptive_digital_gain_applier.cc modules/audio_processing/agc2/adaptive_mode_level_estimator.cc "
+             "modules/audio_processing/agc2/biquad_filter.cc modules/audio_processing/agc2/down_sampler.cc "
+             "modules/audio_processing/agc2/fixed_digital_level_estimator.cc modules/audio_processing/agc2/gain_applier.cc "
+             "modules/audio_processing/agc2/interpolated_gain_curve.cc modules/audio_processing/agc2/limiter.cc "
+             "modules/audio_processing/agc2/noise_level_estimator.cc modules/audio_processing/agc2/noise_spectrum_estimator.cc "
+             "modules/audio_processing/agc2/saturation_protector.cc modules/audio_processing/agc2/signal_classifier.cc "
+             "modules/audio_processing/logging/apm_data_dumper.cc common_audio/third_party/ooura/fft_size_128/ooura_fft.cc "
+             "common_audio/third_party/ooura/fft_size_128/ooura_fft_sse2.cc common_audio/audio_util.cc "
+             "system_wrappers/source/cpu_features.cc system_wrappers/source/metrics.cc rtc_base/checks.cc "
+             "rtc_base/string_utils.cc rtc_base/strings/string_builder.cc")))))
       (if (not (fx= c-ok 0)) 1
-        (let* ((cmd (append (list cxx "-std=c++17" "-O2" "-msse2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
-                                  "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG" "-DRTC_DISABLE_LOGGING"
-                                  "-DWEBRTC_APM_DEBUG_DUMP=0"
-                                  (cat "-I" inc) (cat "-I" wroot))
-                            (append cc-srcs (append c-objs (list "-lm" "-lpthread" "-o" bin)))))
-               (cr (sh/exec-cmd cmd "")))
-          (if (not (fx= (at cr 0) 0))
-            (progn (print-err (cat "[FAIL] compile upstream AGC2 parity:\n" (at cr 2))) 1)
-            (let ((rr (sh/exec-cmd (list bin) "")))
-              (if (not (fx= (at rr 0) 0))
-                (progn (print-err (cat "[FAIL] AGC2 parity (rc=" (str (at rr 0)) "):\n" (at rr 1) "\n" (at rr 2))) 1)
-                (progn (print (cat "[OK] voice2_parity:\n" (s/trim (at rr 1)))) 0)))))))))
-
+        (let ((rr (dh/compiled-run (append (list cxx "-std=c++17" "-O2" "-msse2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
+                                                 "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG" "-DRTC_DISABLE_LOGGING"
+                                                 "-DWEBRTC_APM_DEBUG_DUMP=0" (cat "-I" inc) (cat "-I" wroot))
+                                           (append cc-srcs (append c-objs (list "-lm" "-lpthread" "-o" bin))))
+                                   bin "upstream AGC2 parity")))
+          (cond ((null rr) 1)
+                ((not (fx= (at rr 0) 0))
+                 (progn (print-err (cat "[FAIL] AGC2 parity (rc=" (str (at rr 0)) "):\n" (at rr 1) "\n" (at rr 2))) 1))
+                (t (progn (print (cat "[OK] voice2_parity:\n" (s/trim (at rr 1)))) 0))))))))
 ;; Generate the same seeded signals for room echo, echo-path changes, and colored speech.
 (def- aec-signal ((kind sym) (sr i64) (i i64) (seed i64) (lp1 f64) (lp2 f64)
                   (far !f64-vec) (near !f64-vec)) -> (pair f64-vec f64-vec)
@@ -208,43 +138,33 @@
                 (t 0.0))))
       (aec-signal kind sr (fx+ i 1) (if (or (eq kind 'room) (eq kind 'epc)) s2 s1) p q
                   (f64-vec-set far i (fe/f32-round x)) (f64-vec-set near i (fe/f32-round y))))))
-
 ;; Generate normalized noise from the low 16 bits of the corpus RNG.
 (def- noise-unit ((seed i64)) -> f64
   (f64- (f64/ (f64 (fxand seed 65535)) 32768.0) 1.0))
-
 ;; Track the peak of the finite test samples.
 (def- larger ((x f64) (y f64)) -> f64 (if (f64> y x) y x))
-
 ;; Fail the threshold comparison on NaN as well as values above the bound.
 (def- at-most ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
-
 ;; Use half-open measurement and stimulus intervals.
 (def- in-range ((i i64) (lo i64) (hi i64)) -> bool (and (fx>= i lo) (fx< i hi)))
-
 ;; Evaluate a tone in the same operation order as the original stimulus.
 (def- tone ((tau f64) (hz f64) (sec f64)) -> f64 (mp/sin (f64* (f64* tau hz) sec)))
-
 ;; Keep the original f32 arithmetic in the 16 kHz guard and quiet-talk sinusoids.
 (def- tone32 ((amp f64) (hz f64) (i i64)) -> f64
   (fe/f32-mul (fe/f32-round amp) (fe/f32-round
     (mp/sin (fe/f32-div (fe/f32-mul (fe/f32-mul (fe/f32-round 6.2831853) hz) (f64 i)) 16000.0)))))
-
 ;; Construct one pair of sample-indexed far and near signals.
 (def- signals ((kind sym) (sr i64) (n i64) (seed i64)) -> (pair f64-vec f64-vec)
   (aec-signal kind sr 0 seed 0.0 0.0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
-
 ;; Sum delayed f32 far-end taps with f32 rounding after each operation.
 (def- echo ((far f64-vec) (i i64) (taps (list (pair i64 f64))) (sum f64)) -> f64
   (if (null taps) sum
     (let* ((tap (car taps)) (j (fx- i (car tap))))
       (echo far i (cdr taps)
             (if (fx< j 0) sum (fe/f32-add sum (fe/f32-mul (fe/f32-round (cdr tap)) (f64-vec-ref far j))))))))
-
 ;; Pack a planar 128-sample AEC block per channel in sample order.
 (def- aec-frame ((sig (fn (i64) f64 !pure)) (base i64) (j i64) (acc (list f64))) -> (list f64)
   (if (fx< j 0) acc (aec-frame sig base (fx- j 1) (cons (funcall sig (fx+ base j)) acc))))
-
 ;; Pack the fixture once so the score compares the precise f32 inputs passed to the kernel.
 (def- aec-input ((mic (fn (i64) f64 !pure)) (far (fn (i64) f64 !pure)) (valid (fn (i64) f64 !pure))
                  (b i64) (blocks i64) (sb !strbuf)) -> str
@@ -253,10 +173,8 @@
       (aec-input mic far valid (fx+ b 1) blocks
                  (host/pack-block sb (list (aec-frame mic i 127 nil) (aec-frame far i 127 nil)
                                            (aec-frame valid i 127 nil)))))))
-
 ;; Tools and workspace for running the W9 quality fixtures.
-(struct AecBackend (dir str) (qemu (? str)) (cc (? str)))
-
+(struct AecBackend (dir str) (hosts host/Hosts) (c11 bool))
 ;; Run the declared AEC program with fresh state for each scenario.
 (def- aec-run ((backend AecBackend) (sr i64) (blocks i64) (far f64-vec)
                (mic (fn (i64) f64 !pure)) (valid (fn (i64) f64 !pure)))
@@ -265,57 +183,48 @@
                           0 blocks (strbuf-new (fx* blocks 1536))))
          (p (kw5/w9-aec sr t))
          (dir (aecbackend-dir backend))
-         (y (if-some (cc (aecbackend-cc backend))
+         (h (aecbackend-hosts backend)) (cc (host/hosts-cc h))
+         (y (if (and (aecbackend-c11 backend) cc)
               (host/run-c11 dir cc p sr 128 blocks input nil 131072)
-              (host/run-native dir (aecbackend-qemu backend) p sr 128 blocks input nil 131072))))
+              (host/run-native dir (if (host/hosts-native h) nil (host/hosts-qemu h)) p sr 128 blocks input nil 131072))))
     (cons input y)))
-
 ;; Read the processed send channel or the microphone channel at a sample index.
 (def- aec-sample ((bs str) (i i64) (cout i64) (ch i64)) -> f64
   (host/f32-sample bs (fx+ (fx* 128 (fx+ (fx* (fx/ i 128) cout) ch)) (fxmod i 128))))
-
 ;; Accumulate microphone energy, send energy, and the send peak over a window.
 (def- powers ((d (pair str str)) (i i64) (end i64) (m f64) (y f64) (peak f64)) -> (vec f64)
   (if (fx>= i end) (vec m y peak)
     (let ((x (aec-sample (car d) i 3 0)) (s (aec-sample (cdr d) i 2 1)))
       (powers d (fx+ i 1) end (f64+ m (f64* x x)) (f64+ y (f64* s s)) (larger peak (fabs s))))))
-
 ;; Convert a power ratio to dB using the same numerical floor.
 (def- db-ratio ((s f64) (n f64)) -> f64
   (f64* 4.342944819032518 (mp/log (f64/ s (f64+ n 1e-12)))))
-
 ;; Measure echo-return loss enhancement from input and send powers.
 (def- erle ((d (pair str str)) (lo i64) (hi i64)) -> f64
   (let ((p (powers d lo hi 0.0 0.0 0.0)))
     (db-ratio (at p 0) (at p 1))))
-
 ;; Project the send output onto the near signal delayed by one processing block.
 (def- projection ((out str) (near (fn (i64) f64 !pure)) (i i64) (end i64)
                   (dot f64) (power f64)) -> (pair f64 f64)
   (if (fx>= i end) (cons dot power)
     (let ((s (funcall near (fx- i 128))) (y (aec-sample out i 2 1)))
       (projection out near (fx+ i 1) end (f64+ dot (f64* s y)) (f64+ power (f64* s s))))))
-
 ;; Accumulate the exact squared residual with the fitted near-end scale.
 (def- residual ((out str) (near (fn (i64) f64 !pure)) (i i64) (end i64) (a f64) (sum f64)) -> f64
   (if (fx>= i end) sum
     (let ((e (f64- (aec-sample out i 2 1) (f64* a (funcall near (fx- i 128))))))
       (residual out near (fx+ i 1) end a (f64+ sum (f64* e e))))))
-
 ;; Compute windowed double-talk SI-SDR without reprocessing the same fixture.
 (def- sisdr ((out str) (near (fn (i64) f64 !pure)) (lo i64) (hi i64)) -> f64
   (let* ((p (projection out near lo hi 0.0 0.0))
          (a (f64/ (car p) (f64+ (cdr p) 1e-12))))
     (db-ratio (f64* (f64* a a) (cdr p)) (residual out near lo hi a 0.0))))
-
 ;; Report metric values before applying the original thresholds.
 (def- report-quality ((name str) (values (list f64)) (ok bool)) -> i64 !io
   (if ok (progn (print (cat "[OK] AEC " name " " (format-sexp values))) 0)
     (progn (print-err (cat "[FAIL] AEC " name " " (format-sexp values))) 1)))
-
 ;; Enable the microphone throughout a fixture unless it explicitly tests validity.
 (def- valid-all ((i i64)) -> f64 1.0)
-
 ;; Check room echo, double-talk and a one-sample capture discontinuity.
 (def- room-quality ((backend AecBackend)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((sig (signals 'room 16000 (fx* 260 128) 42424242))
@@ -327,7 +236,6 @@
          (e (erle d (fx* 90 128) (fx* 140 128)))
          (sd (sisdr (cdr d) (lambda ((i i64)) -> f64 (f64-vec-ref near i)) (fx* 185 128) (fx* 235 128))))
     (report-quality "room ERLE / double-talk SI-SDR" (list e sd) (and (at-most 20.0 e) (at-most 10.0 sd)))))
-
 ;; Check colored speech at 16 and 48 kHz across a 160-to-320-sample delay jump.
 (def- colored-quality ((backend AecBackend) (sr i64)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((sig (signals 'colored sr (fx* sr 6) 123456789))
@@ -347,13 +255,11 @@
                     (list pre dt post rec rms peak)
                     (and (at-most 35.0 pre) (at-most 8.0 dt) (at-most 5.0 post) (at-most 25.0 rec)
                          (at-most rms 0.15) (at-most peak 1.5)))))
-
 ;; Check divergence fallback against the previous raw-mic block.
 (def- fallback-error ((d (pair str str)) (j i64) (err f64) (peak f64)) -> (pair f64 f64)
   (if (fx= j 128) (cons err peak)
     (let ((x (aec-sample (car d) (fx+ 12800 j) 3 0)) (y (aec-sample (cdr d) (fx+ 12928 j) 2 1)))
       (fallback-error d (fx+ j 1) (larger err (fabs (f64- y x))) (larger peak (fabs y))))))
-
 ;; Exercise raw-mic fallback (H3) and preservation of converged weights through mute (M5).
 (def- guard-quality ((backend AecBackend)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((far (car (signals 'white 16000 (fx* 145 128) 314159265)))
@@ -369,7 +275,6 @@
          (m (erle m5 (fx* 132 128) (fx* 142 128))))
     (report-quality "H3 error/peak, M5 mute ERLE" (list (car h) (cdr h) m)
                     (and (at-most (car h) 1e-3) (at-most (cdr h) 0.05) (at-most 20.0 m)))))
-
 ;; Exercise the four delay jumps at each of two echo gains (M6).
 (def- jump-cases ((backend AecBackend) (far f64-vec) (g f64) (jumps (list i64)))
     -> i64 (!io !fs !fs-ro !exec)
@@ -384,11 +289,9 @@
            (r (report-quality (cat "M6 gain=" (str g) " jump=" (str jump) " peak/recovery")
                               (list peak rec) (and (at-most peak 2.0) (at-most 15.0 rec)))))
       (fx+ r (jump-cases backend far g (cdr jumps))))))
-
 ;; Quiet double-talk begins before its measurement window.
 (def- quiet-sample ((i i64)) -> f64
   (if (in-range i 32000 39680) (tone32 0.33 610.0 i) 0.0))
-
 ;; Compare recovery after full, louder, partial, and noisy partial path changes.
 (def- path-quality ((backend AecBackend)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((sig (signals 'epc 16000 (fx* 340 128) 987654321))
@@ -419,16 +322,14 @@
     (report-quality "path change pre/post/double-talk/+10dB/quiet/partial/noisy" (list pre post dt l qd p n)
                     (and (at-most 25.0 pre) (at-most 20.0 post) (at-most 15.0 dt) (at-most 20.0 l)
                          (at-most 15.0 qd) (at-most 25.0 p) (at-most 7.5 n)))))
-
 ;; Generate the separate deterministic low-level background for noisy path change.
 (def- background ((i i64) (seed i64) (out !f64-vec)) -> f64-vec
   (if (fx= i (f64-vec-len out)) out
     (let ((next (host/xorshift32 seed)))
       (background (fx+ i 1) next (f64-vec-set out i (fe/f32-round (f64* 0.055 (noise-unit next))))))))
-
 ;; Apply the same quality thresholds to the selected compiled backend.
-(def- run-quality ((dir str) (qemu (? str)) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((backend (make-aecbackend dir qemu cc))
+(def- run-quality ((h host/Hosts) (dir str) (c11 bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((backend (make-aecbackend dir h c11))
          (r (room-quality backend)) (p (path-quality backend))
          (c16 (colored-quality backend 16000)) (c48 (colored-quality backend 48000))
          (h (guard-quality backend))
@@ -437,9 +338,8 @@
          (j50 (jump-cases backend far 0.5 jumps))
          (j85 (jump-cases backend far 0.85 jumps))
          (failures (fx+ (fx+ (fx+ r p) (fx+ c16 c48)) (fx+ h (fx+ j50 j85)))))
-    (if (and cc (fx= failures 0)) (print "[OK] AEC quality on compiled C11") nil)
+    (if (and c11 (fx= failures 0)) (print "[OK] AEC quality on compiled C11") nil)
     failures))
-
 ;; Generate the six-block native parity fixtures with the original stream of RNG states.
 (def- v2-data ((p sc/Program) (st sc/SchedState) (kind sym) (n i64) (b i64) (seed i64)
                 (in !strbuf)) -> (tuple str str i64)
@@ -456,65 +356,41 @@
         (vec (strbuf-to-str input) (strbuf-to-str (host/pack-frame (strbuf-new 64) (take-n probe 16 nil)))
              (cdr noise)))
       (v2-data p (sc/schedout-state o) kind n (fx+ b 1) (cdr noise) input))))
-
 ;; The AEC parity fixture feeds a scaled copy of the reference signal into the mic.
 (def- v2-mic ((far (list f64)) (acc (list f64))) -> (list f64)
   (if (null far) (reverse acc) (v2-mic (cdr far) (cons (fe/f32-mul (fe/f32-round 0.4) (car far)) acc))))
-
 ;; Compare the original 16-sample probe on each available compiled backend.
-(def- check-v2-case ((dir str) (p sc/Program) (kind sym) (n i64) (seed i64)
-                     (native bool) (cc (? str)) (qemu (? str))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def- check-v2-case ((h host/Hosts) (dir str) (p sc/Program) (kind sym) (n i64) (seed i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((d (v2-data p (host/sched-start p 16000 nil) kind n 0 seed (strbuf-new 16384)))
-         (start
-           (fx*
-             (cond
-               ((eq kind 'agc) 20)
-               ((eq kind 'aec) 44)
-               (t 40))
-             n))
-         (end (fx+ start 64))
-         (c (or (null cc)
-                (equal (sub (host/run-c11 dir cc p 16000 n 6 (at d 0) nil 131072) start end) (at d 1))))
-         (x (or (not native)
-                (equal (sub (host/run-native dir nil p 16000 n 6 (at d 0) nil 131072) start end) (at d 1))))
-         (a (or (null qemu)
-                (equal (sub (host/run-native dir qemu p 16000 n 6 (at d 0) nil 131072) start end) (at d 1)))))
-    (if (and c x a) (cons 0 (at d 2))
-      (progn (print-err (cat "[FAIL] Voice II " (str kind) " parity (C11/x64/a64): " (format-sexp (list c x a))))
+         (start (fx* (cond ((eq kind 'agc) 20) ((eq kind 'aec) 44) (t 40)) n))
+         (bs (host/backend-verdicts h dir p 16000 n 6 (at d 0) nil 131072 "cxa" ""
+               (lambda ((got str)) -> bool (equal (sub got start (fx+ start 64)) (at d 1))))))
+    (if (host/all-verdicts bs) (cons 0 (at d 2))
+      (progn (print-err (cat "[FAIL] Voice II " (str kind) " parity (C11/x64/a64/node/bun): " (format-sexp bs)))
              (cons 1 (at d 2))))))
-
 ;; Carry the same RNG across the AGC2, AEC, and Voice II pipeline fixtures.
-(def- check-v2-parity ((dir str) (native bool) (cc (? str)) (qemu (? str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((agc (check-v2-case dir (kw5/agc2-standalone 16000 t) 'agc 160 777777 native cc qemu))
-         (aec (check-v2-case dir (kw5/w9-aec 16000 t) 'aec 128 (cdr agc) native cc qemu))
-         (voice (check-v2-case dir (kw5/w10b-voice-chain 16000 t) 'voice 160 (cdr aec) native cc qemu))
+(def- check-v2-parity ((h host/Hosts) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((agc (check-v2-case h dir (kw5/agc2-standalone 16000 t) 'agc 160 777777))
+         (aec (check-v2-case h dir (kw5/w9-aec 16000 t) 'aec 128 (cdr agc)))
+         (voice (check-v2-case h dir (kw5/w10b-voice-chain 16000 t) 'voice 160 (cdr aec)))
          (failures (fx+ (car agc) (fx+ (car aec) (car voice)))))
-    (if (and cc (fx= failures 0)) (print "[OK] Voice II compiled C11 0-ULP vs sched (AGC2/W9/W10b)") nil)
+    (if (and (host/hosts-cc h) (fx= failures 0)) (print "[OK] Voice II compiled C11 0-ULP vs sched (AGC2/W9/W10b)") nil)
     failures))
-
 ;; Stage Alien C11 inputs only when the genuine AGC2 comparator can run.
 (def- check-upstream ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")) (web (find-webrtc)))
-    (cond
-      ((or (null cc) (null cxx)) (progn (print "[SKIP] voice2_parity_test (upstream AGC2): clang/clang++ not found") 0))
-      ((null web) (run-agc2 cxx cc nil dir nil))
-      (t
-       (let ((c16 (sh/path-join dir "a16.c")) (c32 (sh/path-join dir "a32.c")) (c48 (sh/path-join dir "a48.c")))
-         (emit-c (kw5/agc2-standalone 16000 t) c16)
-         (emit-c (kw5/agc2-standalone 32000 t) c32)
-         (emit-c (kw5/agc2-standalone 48000 t) c48)
-         (run-agc2 cxx cc web dir (list c16 c32 c48)))))))
-
+    (cond ((or (null cc) (null cxx)) (progn (print "[SKIP] voice2_parity_test (upstream AGC2): clang/clang++ not found") 0))
+          ((null web) (run-agc2 cxx cc nil dir nil))
+          (t (run-agc2 cxx cc web dir
+               (dh/emit-rate-kernels (lambda ((sr i64)) -> sc/Program (kw5/agc2-standalone sr t))
+                 (list 16000 32000 48000) (dh/under dir "a16.c a32.c a48.c") ""))))))
 ;; The upstream compiler and checkout gate only the real AGC2 comparison.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "adsp_v2_par"
     (lambda ((dir str))
-      (let* ((native (host/native-host)) (cc (host/find-c11 "voice2_parity_test" native)) (qemu (find-qemu)))
-        (if (not native) (print "[SKIP] voice2_parity_test (x64): Linux AVX2/FMA or ld unavailable") nil)
-        (if (null qemu) (print "[SKIP] voice2_parity_test (a64): qemu-aarch64 not found") nil)
-        (let ((parity (check-v2-parity dir native cc qemu))
-              (c-quality (if cc (run-quality dir nil cc) 0))
-              (quality (cond (native (run-quality dir nil nil)) (qemu (run-quality dir qemu nil))
-                             (t (progn (print "[SKIP] voice2_parity_test (AEC quality): native host unavailable") 0))))
-              (upstream (check-upstream dir)))
-          (fx+ (fx+ upstream parity) (fx+ c-quality quality)))))))
+      (let* ((h (host/hosts "voice2_parity_test" ""))
+             (native (or (host/hosts-native h) (not (null (host/hosts-qemu h))))))
+        (fx+ (fx+ (check-upstream dir) (check-v2-parity h dir))
+             (fx+ (if (host/hosts-cc h) (run-quality h dir t) 0)
+                  (if native (run-quality h dir nil)
+                    (progn (print "[SKIP] voice2_parity_test (AEC quality): native host unavailable") 0))))))))

@@ -1,70 +1,37 @@
-;;; tests/audio_rt/dsp/rnnoise_parity_test.aln -- Live Wave P3-1 parity & head-to-head benchmark suite against
-;;; pinned upstream C `xiph/rnnoise` v0.1.1 (commit `1cbdbcf1283499bbb2230a6b0f126eb9b236defd`, BSD-3-Clause):
-;;;   1. Compiles upstream C `rnnoise` from `RNNOISE_SRC_DIR` (`[SKIP]` if absent) with `-O3 -fno-fast-math`.
-;;;   2. Runs a 600-frame (6.0 s, 48 kHz) multi-SNR corpus (clean speech, sharp 1 kHz spectral drop exercising
-;;;      `follow - 1.5`, +10 dB white/pink/babble noise, 0 dB noisy speech, silent frames -> voiced speech):
-;;;      - `Ex[0..21]` rel err `<= 1e-4`
-;;;      - `feature[0..41]` `max_abs_err <= 2e-3`
-;;;      - Band gain `g[0..21]` `max_abs_err <= 5e-3`
-;;;      - Output waveform parity `SNR >= 45 dB` (`fused` and `unfused`)
-;;;      - Silence-to-voiced state-trace parity (`silence`, `memid`, `last_period`)
-;;;      - VAD agreement `F1 >= 0.99` at threshold `0.5`
-;;;      - SI-SDR improvement on 0 dB noisy speech within `0.15 dB` of upstream `rnnoise`
-;;;   3. Compiles and runs `bench/audio_rt/bench_rnnoise.cc` head-to-head against upstream C `rnnoise`
-;;;      (`-O3 -march=native`) for both direct x86-64 AVX2/FMA ELF64 and C11 `-O3 -march=native`.
+;;; Live parity and benchmark against pinned upstream C xiph/rnnoise v0.1.1 (1cbdbcf, BSD-3-Clause).
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_rnnoise :as rnn)
 (import audio_rt.nodes_rnn_vad_weights :as rvw)
-(import audio_rt.emit_c11 :as c11)
 (import audio_rt.emit_x64 :as ex)
-(import dsp.driver_helpers :only (compile-driver))
-
-;; Locate staged upstream `xiph/rnnoise` source directory, or nil if absent.
+(import dsp.driver_helpers :as dh)
+;; Staged upstream tree, or nil when absent.
 (def- find-rnnoise-src () -> (? str) (!fs-ro !exec)
-  (let* ((env (or (sh/getenv "RNNOISE_SRC_DIR") ""))
-         (d2 "/tmp/adsp_rnnoise_p3_a5ea/rnnoise-1cbdbcf1283499bbb2230a6b0f126eb9b236defd")
-         (probe "src/denoise.c"))
-    (cond
-      ((and (not (equal env "")) (sh/file-p (sh/path-join env probe))) env)
-      ((sh/file-p (sh/path-join d2 probe)) d2)
-      (t nil))))
-
-;; Emit C11 source for `p` to `path`, renaming its prefix from `old-p` to `new-p` when different.
-(def- emit-c ((p sc/Program) (path str) (old-p str) (new-p str)) -> i64 !fs
-  (match (c11/emit-c11 p)
-    ((res/Ok src)
-     (let ((s1 (if (equal old-p new-p) src (s/replace-all src old-p new-p))))
-       (write-file path s1) 0))
-    ((res/Err m) (error (cat "emit-c11: " m)))))
-
+  (dh/find-upstream "RNNOISE_SRC_DIR" "/tmp/adsp_rnnoise_p3_a5ea/rnnoise-1cbdbcf1283499bbb2230a6b0f126eb9b236defd" "src/denoise.c"))
+;; Emit one kernel, renaming its prefix when `old` and the new name differ.
+(def- emit-c ((p sc/Program) (path str) (old str) (new str)) -> i64 !fs (dh/emit-c11-kernel p path old new "emit-c11: "))
 ;; Object paths in `tdir` for the upstream unit names `ns`.
 (def- obj-paths ((tdir str) (ns (list str)) (acc (list str))) -> (list str)
   (if (null ns) (reverse acc) (obj-paths tdir (cdr ns) (cons (sh/path-join tdir (cat (car ns) ".o")) acc))))
-
 ;; Compile each upstream C unit in `ns` for the benchmark, stopping at the first failure.
 (def- compile-upstream ((cc str) (inc str) (ssrc str) (tdir str) (ns (list str))) -> bool !exec
   (or (null ns)
       (and (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc (cat (car ns) ".c"))
                                        "-o" (sh/path-join tdir (cat (car ns) ".o"))) "") 0) 0)
            (compile-upstream cc inc ssrc tdir (cdr ns)))))
-
 ;; Planted fault: with a NaN in both VAD values of every frame, the driver must fail the F1 limit and no other.
 (def- check-nan-vad ((pb str)) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (list pb "nan-vad") "")))
     (if (and (fx= (at r 0) 1) (s/contains (at r 1) " f1=0.0 ") (equal (s/trim (at r 2)) "[FAIL] VAD F1 0.0, want >= 0.99"))
       (progn (print "[PLANTED FAULT CAUGHT] NaN VAD on every frame: F1 = 0") 0)
       (progn (print-err (cat "[FAIL] planted NaN VAD: exit " (str (at r 0)) "\n" (at r 1) (at r 2))) 1))))
-
 ;; Build & run the parity driver and head-to-head `bench_rnnoise.cc` against pinned upstream C `rnnoise`.
 (def- run-parity-and-bench ((cc str) (cxx str) (rsrc str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (sh/path-join rsrc "include"))
          (ssrc (sh/path-join rsrc "src"))
-         (rn-c (list (sh/path-join ssrc "rnn.c") (sh/path-join ssrc "rnn_data.c")
-                     (sh/path-join ssrc "pitch.c") (sh/path-join ssrc "celt_lpc.c")
-                     (sh/path-join ssrc "kiss_fft.c")))
+         (rn-c (dh/under ssrc "rnn.c rnn_data.c pitch.c celt_lpc.c kiss_fft.c"))
          ;; Emit Alien trace (fused), W8b (unfused), W8b (fused C11 + direct x64 ELF64)
          (c-tr (sh/path-join tdir "rn_trace.c"))
          (c-wu (sh/path-join tdir "w8b_u.c"))
@@ -83,7 +50,7 @@
          ;; An empty `static` exports each stage of `denoise.c`. GNU89 inlining keeps the header helpers defined there.
          (rdn (sh/exec-cmd (append opts (list "-Dstatic=" "-fgnu89-inline" "-c" (sh/path-join ssrc "denoise.c") "-o" dn)) ""))
          (rpc (if (fx= (at rdn 0) 0)
-                (sh/exec-cmd (append opts (append (list (compile-driver tdir "rnnoise_ref_driver") dn c-tr c-wu)
+                (sh/exec-cmd (append opts (append (list (dh/compile-driver tdir "rnnoise_ref_driver") dn c-tr c-wu)
                                                   (append rn-c (list "-lm" "-o" pb)))) "")
                 rdn)))
     (if (not (fx= (at rpc 0) 0))
@@ -114,18 +81,15 @@
             (print (cat "[BENCH direct-x64] " (s/trim (at rx 1))))
             (print (cat "[BENCH c11-native] " (s/trim (at rc 1))))
             (if (and (fx= (at rx 0) 0) (fx= (at rc 0) 0)) f-par 1)))))))
-
 ;; Verify b85-words rejects overflow, bad digits, truncated groups, and OOB indices, and accepts CRLF lines.
 (def- b85-err? ((s str) (i i64)) -> bool !try
   (not (eq (at (xa-try (lambda () -> i64 (len (rvw/b85-words s i nil)))) 0) 'ok)))
-
 (def- check-b85-words () -> bool !try
   (let ((crlf (cat "*****" (bytes-byte 13) (bytes-byte 10) "*****"))
         (lf (cat "*****" (bytes-byte 10) "*****")))
     (and (b85-err? "~~~~~" 5) (b85-err? "     " 5) (b85-err? "abc" 3) (b85-err? "*****" 6)
          (b85-err? ";****" 5) (b85-err? "\\****" 5)
          (equal (rvw/b85-words crlf (len crlf) nil) (rvw/b85-words lf (len lf) nil)))))
-
 ;; Entry point: returns 0 on pass (or `[SKIP]` if upstream `RNNOISE_SRC_DIR` or `clang`/`clang++` is absent).
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (if (not (check-b85-words))
