@@ -1,0 +1,129 @@
+;;; Recording drivers report only native calls and injected failures. No GPU math.
+(module gpu_dispatch_tape
+  (import gpu_dispatch_vk :as vk)
+  (import gpu_dispatch_metal :as m)
+  (import emit_vulkan_spirv :as spv)
+  (import emit_metal_msl :as msl)
+  (import str :as s)
+  (export Tape make-tape tape-path reset-tape event-line)
+
+  ;; Each test owns its files. Loader is the first successful candidate (empty means none).
+  (struct Tape (path str) (loader str) (fault sym) (ids str))
+
+  ;; Stable serialization for actual calls and independent expected event arguments.
+  (def event-line ((event sym) (args (list any))) -> str (cat (str event) " " (str args) "\n"))
+
+  ;; Keep the ID allocator independent of tape resets between commands.
+  (def reset-tape ((path str)) -> bool !fs
+    (progn (write-file path "") (write-file (cat path ".next") (bytes-u32 100)) t))
+
+  ;; Log the invocation before returning the requested native failure or value.
+  (def- log-call ((d Tape) (event sym) (args (list any))) -> bool (!fs !fs-ro)
+    (let ((path (tape-path d)))
+      (write-file path (cat (read-file path) (event-line event args)))
+      (let ((fault (tape-fault d)))
+        (or (eq event fault)
+          (case fault
+            ((vk-bind-abort) (or (eq event 'vk-bind) (eq event 'vk-abort)))
+            ((vk-submit-abort) (or (eq event 'vk-submit) (eq event 'vk-abort)))
+            ((mtl-bind-abort) (or (eq event 'mtl-bind) (eq event 'mtl-abort)))
+            (else nil))))))
+
+  ;; Native core failures use raw status values or native token IDs.
+  (def- call ((d Tape) (event sym) (args (list any)) (yes i64) (no i64)) -> i64 (!fs !fs-ro)
+    (if (log-call d event args) no yes))
+
+  ;; Exercise the top bit and bit patterns identical to native error codes.
+  (def- native-token ((d Tape) (id i64)) -> int
+    (if (eq (tape-fault d) 'wide-vk)
+      (cond ((= id 101) -3) ((= id 102) -8) (t (+ -9223372036854775808 (- id 100)))) id))
+
+  ;; Return a unique native buffer token even when logical sizes repeat.
+  (def- alloc ((d Tape) (event sym) (dev i64) (logical i64) (physical i64)) -> (pair i64 int) (!fs !fs-ro)
+    (let* ((path (cat (tape-path d) ".next")) (id (bytes-u32-at (read-file path) 0))
+           (token (native-token d id)) (failure (log-call d event (list dev logical physical token))))
+      (cond ((eq (tape-fault d) 'alloc-lost) (cons -8 0))
+        ((or failure (= logical 7777)) (cons -3 0))
+        ((eq (tape-fault d) 'alloc-null) (cons 0 0))
+        (t (progn (write-file path (bytes-u32 (+ id 1))) (cons 0 token))))))
+
+  ;; Mapped token-vector reads are fixtures, not a processor or device simulator.
+  (def- read-ids ((d Tape) (event sym) (dev i64) (buf int) (n i64)) -> (? str) (!fs !fs-ro)
+    (cond ((or (log-call d event (list dev buf n)) (> n (len (tape-ids d)))) nil)
+      ((eq (tape-fault d) 'read-short) (sub (tape-ids d) 0 (- n 1)))
+      (t (sub (tape-ids d) 0 n))))
+
+  ;; Driver tags, payloads, layout widths, and completion primaries are all visible on tape.
+  (impl (vk/VulkanDriver Tape (!fs !fs-ro))
+    (def vk-loader-platform ((d Tape)) -> sym (!fs !fs-ro)
+      (case (tape-fault d) ((android) 'android) ((apple) 'apple) (else 'linux)))
+    (def vk-open-loader ((d Tape) (path str)) -> i64 (!fs !fs-ro)
+      (call d 'vk-loader (list path) (if (equal path (tape-loader d)) 11 -1) -3))
+    (def vk-close-loader ((d Tape) (h i64)) -> bool (!fs !fs-ro) (not (log-call d 'vk-close-loader (list h))))
+    (def vk-create-device ((d Tape) (h i64)) -> i64 (!fs !fs-ro)
+      (call d 'vk-create (list h) (if (eq (tape-fault d) 'vk-create-oom) -3 21) -1))
+    (def vk-limits ((d Tape) (dev i64)) -> vk/VkLimits (!fs !fs-ro)
+      (let ((bad (log-call d 'vk-limits (list dev))))
+        (cond (bad (vk/make-vklimits -1 12 4096))
+          ((eq (tape-fault d) 'caps) (vk/make-vklimits 0 65536 2))
+          (t (vk/make-vklimits 256 12 4096)))))
+    (def vk-alloc-buf ((d Tape) (dev i64) (n i64) (physical i64)) -> (pair i64 int) (!fs !fs-ro) (alloc d 'vk-alloc dev n physical))
+    (def vk-free-buf ((d Tape) (dev i64) (buf int)) -> bool (!fs !fs-ro) (not (log-call d 'vk-free (list dev buf))))
+    (def vk-read-buf ((d Tape) (dev i64) (buf int) (n i64)) -> (? str) (!fs !fs-ro) (read-ids d 'vk-read dev buf n))
+    (def vk-write-buf ((d Tape) (dev i64) (buf int) (bytes str)) -> i64 (!fs !fs-ro)
+      (call d 'vk-write (list dev buf (s/bytes-to-hex bytes)) 0 -5))
+    (def vk-zero-buf ((d Tape) (dev i64) (buf int) (n i64)) -> i64 (!fs !fs-ro) (call d 'vk-zero (list dev buf n) 0 -5))
+    (def vk-compile-spirv-pipeline ((d Tape) (dev i64) (k i64) (words (list i64)) (nb i64) (size i64)) -> i64 (!fs !fs-ro)
+      (let ((rc (call d 'vk-compile (list dev k nb size (equal words (spv/emit-spv-kernel k))) (+ 200 k) -4)))
+        (if (and (= k 3) (eq (tape-fault d) 'vk-compile-third)) -4 rc)))
+    (def vk-begin-cmd ((d Tape) (dev i64) (pipe i64)) -> i64 (!fs !fs-ro) (call d 'vk-begin (list dev pipe) 41 -5))
+    (def vk-push-constants ((d Tape) (cmd i64) (bytes str)) -> i64 (!fs !fs-ro)
+      (call d 'vk-push (list cmd (s/bytes-to-hex bytes)) 0 -4))
+    (def vk-bind-buffers ((d Tape) (cmd i64) (buffers (list int))) -> i64 (!fs !fs-ro)
+      (call d 'vk-bind (cons cmd buffers) 0 -3))
+    (def vk-dispatch ((d Tape) (cmd i64) (gx i64) (gy i64) (gz i64)) -> i64 (!fs !fs-ro)
+      (call d 'vk-dispatch (list cmd gx gy gz) 0 -5))
+    (def vk-barrier ((d Tape) (cmd i64) (ss i64) (ds i64) (sa i64) (da i64)) -> i64 (!fs !fs-ro)
+      (call d 'vk-barrier (list cmd ss ds sa da) 0 -5))
+    (def vk-submit-fence ((d Tape) (cmd i64)) -> i64 (!fs !fs-ro) (call d 'vk-submit (list cmd) 51 -4))
+    (def vk-wait-fence ((d Tape) (dev i64) (fence i64) (ns i64)) -> i64 (!fs !fs-ro)
+      (call d 'vk-wait (list dev fence ns) 0 -5))
+    (def vk-abort-cmd ((d Tape) (cmd i64)) -> bool (!fs !fs-ro) (not (log-call d 'vk-abort (list cmd))))
+    (def vk-quiesce ((d Tape) (dev i64)) -> bool (!fs !fs-ro) (not (log-call d 'vk-quiesce (list dev))))
+    (def vk-destroy-pipeline ((d Tape) (dev i64) (pipe i64)) -> bool (!fs !fs-ro) (not (log-call d 'vk-destroy-pipe (list dev pipe))))
+    (def vk-destroy-device ((d Tape) (dev i64)) -> bool (!fs !fs-ro) (not (log-call d 'vk-destroy (list dev)))))
+
+  ;; Simdgroup-enabled Metal driver records the full six-dimensional dispatch argument.
+  (impl (m/MetalDriver Tape (!fs !fs-ro))
+    (def mtl-create-device ((d Tape) (ord i64)) -> i64 (!fs !fs-ro)
+      (call d 'mtl-create (list ord) (if (eq (tape-fault d) 'mtl-create-oom) -3 22) -1))
+    (def mtl-release-device ((d Tape) (dev i64)) -> bool (!fs !fs-ro) (not (log-call d 'mtl-release (list dev))))
+    (def mtl-new-buffer ((d Tape) (dev i64) (n i64) (phys i64)) -> (pair i64 int) (!fs !fs-ro) (alloc d 'mtl-alloc dev n phys))
+    (def mtl-release-buffer ((d Tape) (dev i64) (buf int)) -> bool (!fs !fs-ro) (not (log-call d 'mtl-free (list dev buf))))
+    (def mtl-read-buffer ((d Tape) (dev i64) (buf int) (n i64)) -> (? str) (!fs !fs-ro) (read-ids d 'mtl-read dev buf n))
+    (def mtl-write-buffer ((d Tape) (dev i64) (buf int) (bytes str)) -> i64 (!fs !fs-ro)
+      (call d 'mtl-write (list dev buf (s/bytes-to-hex bytes)) 0 -5))
+    (def mtl-zero-buffer ((d Tape) (dev i64) (buf int) (n i64)) -> i64 (!fs !fs-ro) (call d 'mtl-zero (list dev buf n) 0 -5))
+    (def mtl-prepare-msl ((d Tape) (dev i64) (source str)) -> i64 (!fs !fs-ro)
+      (let ((compile (log-call d 'mtl-library (list dev (equal source (msl/emit-metal-msl-source))))))
+        (if compile -4 (case (tape-fault d) ((scalar) 1) ((mtl-unavailable) -1) ((mtl-lib-oom) -3)
+                         ((mtl-exec) -5) ((mtl-lost) -8) (else 2)))))
+    (def mtl-simdgroup-default? ((d Tape)) -> bool (!fs !fs-ro) (not (eq (tape-fault d) 'sg-disabled)))
+    (def mtl-compile-msl-pipeline ((d Tape) (dev i64) (k i64) (name str)) -> i64 (!fs !fs-ro)
+      (let ((rc (call d 'mtl-compile (list dev k name) (+ 300 k) -4)))
+        (cond ((and (= k 0) (eq (tape-fault d) 'pipe-unsupported)) -1)
+          ((and (= k 16) (eq (tape-fault d) 'sg-first)) -4)
+          ((and (= k 17) (eq (tape-fault d) 'sg-second)) -4)
+          (t rc))))
+    (def mtl-release-pipeline ((d Tape) (dev i64) (pipe i64)) -> bool (!fs !fs-ro)
+      (not (log-call d 'mtl-release-pipe (list dev pipe))))
+    (def mtl-begin-cmdbuf ((d Tape) (dev i64) (pipe i64)) -> i64 (!fs !fs-ro) (call d 'mtl-begin (list dev pipe) 42 -5))
+    (def mtl-set-bytes ((d Tape) (cmd i64) (i i64) (bytes str)) -> i64 (!fs !fs-ro)
+      (call d 'mtl-bytes (list cmd i (s/bytes-to-hex bytes)) 0 -4))
+    (def mtl-set-buffer ((d Tape) (cmd i64) (i i64) (buf int) (off i64)) -> i64 (!fs !fs-ro)
+      (call d 'mtl-bind (list cmd i buf off) 0 -3))
+    (def mtl-dispatch-threadgroups ((d Tape) (cmd i64) (gx i64) (gy i64) (gz i64) (tx i64) (ty i64) (tz i64)) -> i64 (!fs !fs-ro)
+      (call d 'mtl-dispatch (list cmd gx gy gz tx ty tz) 0 -5))
+    (def mtl-commit-wait ((d Tape) (cmd i64)) -> i64 (!fs !fs-ro)
+      (call d 'mtl-wait (list cmd) (if (eq (tape-fault d) 'mtl-wait-recoverable) -5 0) -8))
+    (def mtl-abort-cmdbuf ((d Tape) (cmd i64)) -> bool (!fs !fs-ro) (not (log-call d 'mtl-abort (list cmd))))))

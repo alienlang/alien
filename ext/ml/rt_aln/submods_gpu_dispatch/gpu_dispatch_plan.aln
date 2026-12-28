@@ -1,0 +1,285 @@
+;;; Pure-Alien Metal and Vulkan dispatch planning. The bounds below describe GPU accesses,
+;;; not a CPU implementation. Parameter lists use native C order (f32 scalars as IEEE bits).
+;;; RoPE takes rows/S/D/position/backward; Vulkan's current shader requires position zero.
+
+(module gpu_dispatch_plan
+  (import gpu_dispatch_core :as c)
+  (export Plan plan-op plan-code plan-pipeline plan-buffers plan-bytes plan-gx plan-gy plan-gz
+    plan-tx plan-ty plan-tz plan-zero embed-ids-ok?)
+
+  ;; Spell the negative comparison used by the validation clauses.
+  (defmacro != (a b) `(not (= ,a ,b)))
+
+  ;; Select the lower group or ID limit without widening the operands.
+  (def- min ((a i64) (b i64)) -> i64 (if (< a b) a b))
+
+  ;; One native command, with explicit grid, local size, and exact parameter payload.
+  (struct Plan (code i64) (pipeline i64) (buffers (list c/Slot)) (bytes str)
+    (gx i64) (gy i64) (gz i64) (tx i64) (ty i64) (tz i64) (zero i64))
+
+  ;; Each row holds vk ID, Metal ID, number of handles, and number of caller parameters.
+  (def- schema ((op sym)) -> (list i64)
+    (case op
+      ((add) '(0 11 3 1)) ((swiglu) '(1 10 3 1)) ((rmsnorm) '(2 6 3 3))
+      ((softmax) '(3 8 2 2)) ((rope) '(4 7 4 5)) ((gemm) '(5 0 3 5))
+      ((gemm-f16) '(-1 1 3 5)) ((gemv) '(6 2 3 3)) ((gemv-f16) '(-1 3 3 3))
+      ((q8-gemv) '(7 4 4 2)) ((embed) '(8 12 3 4)) ((q4-gemv) '(9 5 4 3))
+      ((sdpa) '(10 9 4 9)) ((f32-f16) '(11 13 2 1)) ((f16-f32) '(12 14 2 1))
+      ((copy) '(13 15 2 9)) ((q4-gemm) '(14 -1 4 4)) (else nil)))
+
+  ;; The no-command statuses are negative errors, 1 for no work, and 2 for native zero-fill.
+  (def- stopped ((code i64) (zero i64)) -> Plan
+    (make-plan code -1 nil "" 0 0 0 0 0 0 zero))
+
+  ;; A native clear needs only the resolved destination and its checked byte extent.
+  (def- zero-fill ((bs (list c/Slot)) (n i64)) -> Plan
+    (make-plan 2 -1 bs "" 0 0 0 0 0 0 n))
+
+  ;; Resolve before checking for zero work. Only literal handle zero means no RMS weight.
+  (def- resolve-all ((s c/Session) (op sym) (hs (list int)) (i i64) (acc (list c/Slot)))
+    -> (pair i64 (list c/Slot))
+    (if (null hs)
+      (cons 0 (reverse acc))
+      (let* ((weight (and (eq op 'rmsnorm) (= i 1)))
+             (slot (if (and weight (= (car hs) 0))
+                     (c/resolve-dummy s)
+                     (c/resolve-slot s (car hs)))))
+        (if slot (resolve-all s op (cdr hs) (+ i 1) (cons slot acc))
+          (cons -6 nil)))))
+
+  ;; Check aliases by public handle, not native token identity.
+  (def- aliases? ((hs (list int)) (out int)) -> bool
+    (cond ((null (cdr hs)) nil) ((= (car hs) out) t) (t (aliases? (cdr hs) out))))
+
+  ;; Early alias gates follow the native planners. Embed and Metal casts check later.
+  (def- early-alias? ((metal bool) (op sym) (hs (list int))) -> bool
+    (case op
+      ((add swiglu softmax embed) nil)
+      ((rmsnorm) (and (not metal) (= (nth 1 hs) (nth 2 hs))))
+      ((rope) (and (not metal) (or (= (nth 1 hs) (nth 3 hs)) (= (nth 2 hs) (nth 3 hs)))))
+      ((copy) (= (car hs) (nth 1 hs)))
+      (else (and (not metal) (aliases? hs (nth (- (len hs) 1) hs))))))
+
+  ;; Non-copy scalar inputs have been checked to fit u32 before extraction.
+  (def- scalar ((ps (list int)) (i i64)) -> i64 (c/narrow (nth i ps)))
+
+  ;; Shader flags are always encoded as one bit, independent of caller spelling.
+  (def- flag ((n int)) -> i64 (if (= n 0) 0 1))
+
+  ;; Copy permits unsigned 64-bit offsets and strides; all other fields are u32.
+  (def- params-ok? ((ps (list int)) (copy bool) (i i64)) -> bool
+    (or (null ps)
+        (and (>= (car ps) 0)
+             (<= (car ps) (if (and copy (>= i 3)) 18446744073709551615 4294967295))
+             (params-ok? (cdr ps) copy (+ i 1)))))
+
+  ;; Metal allows a wider byte extent, with a separate cap for looped dimensions.
+  (def- dim? ((s c/Session) (n int)) -> bool
+    (<= n (if (c/session-metal s) 4294966783 2147483647)))
+
+  ;; Check all products before comparing logical lengths. Wide Alien integers cannot wrap.
+  (def- needs-ok? ((slots (list c/Slot)) (needs (list int))) -> bool
+    (or (null needs)
+        (and (>= (c/slot-bytes (car slots)) (car needs)) (needs-ok? (cdr slots) (cdr needs)))))
+
+  ;; Vulkan caps indexed element counts before byte scaling, unlike Metal's u64 size_t.
+  (def- counts-ok? ((s c/Session) (counts (list int)) (sizes (list int))) -> bool
+    (or (null counts)
+        (and (if (c/session-metal s) (<= (* (car counts) (car sizes)) 18446744073709551615)
+               (<= (car counts) 2147483647))
+             (counts-ok? s (cdr counts) (cdr sizes)))))
+
+  ;; Convert checked element counts to buffer sizes without changing their order.
+  (def- byte-needs ((counts (list int)) (sizes (list int))) -> (list int)
+    (if (null counts) nil (cons (* (car counts) (car sizes)) (byte-needs (cdr counts) (cdr sizes)))))
+
+  ;; Check arithmetic before bounds, except for an intentionally absent RMS weight.
+  (def- fit ((s c/Session) (slots (list c/Slot)) (counts (list int)) (sizes (list int))) -> i64
+    (cond ((not (counts-ok? s counts sizes)) -7)
+      ((not (needs-ok? slots (byte-needs counts sizes))) -2) (t 0)))
+
+  ;; The backend sees the already-clamped Vulkan grid and the exact local size.
+  (def- launch ((s c/Session) (k i64) (bs (list c/Slot)) (bytes str)
+                (x i64) (y i64) (z i64) (tx i64) (ty i64)) -> Plan
+    (make-plan 0 k bs bytes
+      (if (c/session-metal s) x (min x (c/session-gx s)))
+      (if (c/session-metal s) y (min y (c/session-gy s))) z tx ty 1 0))
+
+  ;; Launch layout for row-wise and flattened kernels; grid is in groups, not threads.
+  (def- linear ((s c/Session) (k i64) (bs (list c/Slot)) (words (list int))
+                (work i64) (per-group i64) (metal-tx i64)) -> Plan
+    (launch s k bs (c/encode-u32 words) (c/ceil-div work per-group) 1 1
+      (if (c/session-metal s) metal-tx 64) 1))
+
+  ;; Elementwise kernels and casts use logical sizes even when the native allocation pads.
+  (def- elementwise ((s c/Session) (op sym) (k i64) (bs (list c/Slot)) (n i64)) -> Plan
+    (let* ((metal (c/session-metal s)) (down (eq op 'f32-f16)) (up (eq op 'f16-f32))
+           (pairs (c/ceil-div n 2))
+           (rc (cond ((= n 0) 1) ((not (dim? s n)) -7)
+                 (down (fit s bs (list n n) '(4 2))) (up (fit s bs (list n n) '(2 4)))
+                 (t (fit s bs (list n n n) '(4 4 4))))))
+      (cond ((!= rc 0) (stopped rc 0))
+        ((and (not metal) (or down up))
+         ;; The final odd half still occupies a full word in the Vulkan storage view.
+         (if (< (c/slot-physical (nth (if up 0 1) bs)) (* pairs 4)) (stopped -2 0)
+           (linear s k bs (list n) pairs 64 256)))
+        (t (linear s k bs (list n) n (if metal 256 64) 256)))))
+
+  ;; RMS weight, when present, is one row. Softmax only binds input and output.
+  (def- norm ((s c/Session) (rms bool) (weight bool) (k i64) (bs (list c/Slot)) (ps (list int))) -> Plan
+    (let* ((r (scalar ps 0)) (d (scalar ps 1)) (rd (* r d))
+           (rc (cond ((or (= r 0) (= d 0)) 1)
+                 ((and (c/session-metal s) (not (and (dim? s r) (dim? s d)))) -7)
+                 (rms (fit s bs (list rd (if weight d 0) rd) '(4 4 4)))
+                 (t (fit s bs (list rd rd) '(4 4))))))
+      (if (!= rc 0) (stopped rc 0)
+        (linear s k bs (if rms (list r d (nth 2 ps) (flag (if weight 1 0))) (list r d)) r 1 256))))
+
+  ;; RoPE reads the position window from both half-width trigonometry tables.
+  (def- rope ((s c/Session) (k i64) (bs (list c/Slot)) (ps (list int))) -> Plan
+    (let* ((metal (c/session-metal s)) (r (scalar ps 0)) (seq (scalar ps 1)) (d (scalar ps 2))
+           (pos (nth 3 ps)) (back (flag (nth 4 ps))) (rd (* r d)) (half (fx/ d 2))
+           (window (+ pos seq)) (pairs (* r half)) (trig (* window half))
+           (rc (cond ((and (not metal) (!= pos 0)) -2)
+                 ((or (= r 0) (< d (if metal 2 1))) 1)
+                 ((or (= seq 0) (!= (mod d 2) 0)) -2)
+                 ((and metal (not (and (dim? s r) (dim? s d) (dim? s window) (dim? s pairs)))) -7)
+                 (t (fit s bs (list rd trig trig rd) '(4 4 4 4))))))
+      (if (!= rc 0) (stopped rc 0)
+        (linear s k bs (if metal (list r seq d back pos) (list r seq d back)) (c/narrow pairs) (if metal 256 64) 256))))
+
+  ;; GEMM parameter order is M/N/K/transpose-A/transpose-B; grid order is N/M.
+  (def- gemm ((s c/Session) (k i64) (bs (list c/Slot)) (ps (list int))) -> Plan
+    (let* ((metal (c/session-metal s)) (m (scalar ps 0)) (n (scalar ps 1)) (d (scalar ps 2))
+           (es (if (and metal (= k 1)) 2 4)) (out (* m n))
+           (rc (cond ((or (= m 0) (= n 0)) 1)
+                 ((and metal (not (and (dim? s m) (dim? s n) (dim? s d)))) -7)
+                 (t (fit s bs (list (* m d) (* d n) out) (list es es es)))))
+           (sg (and metal (c/session-sg s) (>= m 16) (>= n 16) (>= d 16)))
+           (tile (if sg 64 16)))
+      (cond ((!= rc 0) (stopped rc 0))
+        ((and metal (= d 0)) (zero-fill bs (c/narrow (* out es))))
+        (t (launch s (if sg (+ k 16) k) bs
+             (c/encode-u32 (list m n d (flag (nth 3 ps)) (flag (nth 4 ps))))
+             (c/ceil-div n tile) (c/ceil-div m tile) 1 (if sg 128 16) (if sg 1 16))))))
+
+  ;; GEMV and packed-weight variants share the independent matrix and output bounds.
+  (def- gemv ((s c/Session) (op sym) (k i64) (bs (list c/Slot)) (ps (list int))) -> Plan
+    (let* ((metal (c/session-metal s)) (n (scalar ps 0)) (d (scalar ps 1))
+           (q4 (eq op 'q4-gemv)) (q8 (eq op 'q8-gemv)) (quant (or q4 q8))
+           (g (if q4 (scalar ps 2) 1)) (es (if (eq op 'gemv-f16) 2 4))
+           (rc (cond ((= n 0) 1)
+                 ((and q4 (or (= g 0) (!= (mod g 2) 0) (!= (mod d g) 0))) -2)
+                 ((or (not (dim? s n)) (and (or metal q4) (not (dim? s d)))
+                      (and metal (not (dim? s g)))) -7)
+                 (q4 (fit s bs (list d (* n (fx/ d 2)) (* n (fx/ d g)) n) '(4 1 4 4)))
+                 (q8 (fit s bs (list d (* n d) n n) '(4 1 4 4)))
+                 (t (fit s bs (list d (* n d) n) (list es es es)))))
+           (words (cond ((and metal quant) (list n d 1 (if q4 g 0)))
+                    (metal (list n d (flag (nth 2 ps)) 0))
+                    (q8 (list n d)) (q4 (list n d g)) (t (list n d (flag (nth 2 ps)))))))
+      (cond ((!= rc 0) (stopped rc 0))
+        ((and metal (= d 0)) (zero-fill bs (* n es)))
+        (t (linear s k bs words n (if metal (if quant 8 4) 1) 128)))))
+
+  ;; Vulkan Q4 GEMM uses one group per output cell, not the dense GEMM tile.
+  (def- q4-gemm ((s c/Session) (k i64) (bs (list c/Slot)) (ps (list int))) -> Plan
+    (let* ((m (scalar ps 0)) (n (scalar ps 1)) (d (scalar ps 2)) (g (scalar ps 3)) (out (* m n))
+           (rc (cond ((or (= m 0) (= n 0)) 1)
+                 ((or (= g 0) (!= (mod g 2) 0) (!= (mod d g) 0)) -2)
+                 ((not (and (dim? s m) (dim? s n) (dim? s d))) -7)
+                 (t (fit s bs (list (* m d) (* n (fx/ d 2)) (* n (fx/ d g)) out) '(4 1 4 4))))))
+      (if (!= rc 0) (stopped rc 0) (linear s k bs ps (c/narrow out) 1 64))))
+
+  ;; Embed validates the complete ID byte span before reading or dispatching.
+  (def- embed ((s c/Session) (k i64) (bs (list c/Slot)) (ps (list int)) (alias bool)) -> Plan
+    (let* ((metal (c/session-metal s)) (tokens (nth 0 ps)) (d (nth 1 ps)) (v (nth 2 ps))
+           (kind (nth 3 ps)) (work (* tokens d)) (wide (= kind 2))
+           (rc (cond ((> kind 2) -2) ((or (= tokens 0) (= d 0)) 1)
+                 ((and (not metal) alias) -2)
+                 ((and metal (not (and (dim? s tokens) (dim? s d) (dim? s v) (dim? s work)))) -7)
+                 (t (fit s bs (list (* v d) (if (and wide (not metal)) (* tokens 2) tokens) work)
+                      (list 4 (if (and wide metal) 8 4) 4))))))
+      (cond ((!= rc 0) (stopped rc 0)) (alias (stopped -2 0))
+        (t (linear s k bs ps (c/narrow work) (if metal 256 64) 256)))))
+
+  ;; Check signed and 64-bit token encodings without coercing an unsigned ID to a fixnum.
+  (def embed-ids-ok? ((raw str) (n i64) (v i64) (kind i64) (offset i64)) -> bool
+    (or (= n 0)
+        (let* ((step (if (= kind 2) 8 4)) (end (+ offset step)))
+          (and (<= end (len raw))
+               (< (bytes-u32-at raw offset) (if (= kind 1) (min v 2147483648) v))
+               (or (!= kind 2) (= (bytes-u32-at raw (+ offset 4)) 0))
+               (embed-ids-ok? raw (- n 1) v kind end)))))
+
+  ;; Split small Metal attention grids across multiple simdgroups per query row.
+  (def- auto-split ((rows i64) (heads i64)) -> i64
+    (cond ((>= (* (c/ceil-div rows 4) heads) 160) 1)
+      ((>= (* (c/ceil-div rows 2) heads) 160) 2) (t 4)))
+
+  ;; SDPA validates K and V against the cache capacity, not the attended prefix.
+  (def- sdpa ((s c/Session) (k i64) (bs (list c/Slot)) (ps (list int))) -> Plan
+    (let* ((metal (c/session-metal s)) (b (scalar ps 0)) (h (scalar ps 1)) (hk (scalar ps 2))
+           (sq (nth 3 ps)) (sk (nth 4 ps)) (cap (nth 5 ps)) (d (nth 6 ps))
+           (scale (nth 7 ps)) (causal (flag (nth 8 ps)))
+           (ratio (if (= hk 0) 0 (fx/ h hk))) (bh (* b h)) (bkv (* b hk))
+           (rows (* bh sq)) (local (* ratio sq)) (q (* rows d)) (kv (* bkv cap d))
+           (rc (cond ((or (= b 0) (= h 0) (= sq 0) (= d 0)) 1)
+                 ((or (= hk 0) (!= (mod h hk) 0) (> sk cap)) -2)
+                 ((if metal (not (and (dim? s bh) (dim? s sq) (dim? s sk) (dim? s cap) (dim? s d) (dim? s local)))
+                    (not (and (dim? s rows) (dim? s bkv) (dim? s (* bkv cap))))) -7)
+                 (t (fit s bs (list q kv kv q) '(4 4 4 4))))))
+      (cond ((!= rc 0) (stopped rc 0))
+        ((and metal (= sk 0)) (zero-fill bs (c/narrow (* q 4))))
+        (metal (let ((split (if (= (c/session-split s) 0) (auto-split (c/narrow local) (c/narrow bkv)) (c/session-split s))))
+                 (launch s k bs (c/encode-u32 (list b h hk sq sk d scale causal cap split))
+                   (c/ceil-div (c/narrow local) (fx/ 4 split)) (c/narrow bkv) 1 128 1)))
+        (t (linear s k bs (list rows h hk ratio sq sk cap d scale causal) (c/narrow rows) 1 64)))))
+
+  ;; Exclusive end is off + (n0-1)*stride0 + (n1-1)*stride1 + n2.
+  (def- copy-end ((n0 int) (n1 int) (n2 int) (off int) (s0 int) (s1 int)) -> int
+    (+ off (* (- n0 1) s0) (* (- n1 1) s1) n2))
+
+  ;; The two ABIs differ in stride width and treatment of unused axes.
+  (def- copy-bytes ((metal bool) (ps (list int)) (n0 i64) (n1 i64) (n2 i64)) -> str
+    (if metal
+      (cat (c/encode-u32 (list n0 n1 n2 0)) (bytes-u64 (nth 3 ps)) (bytes-u64 (nth 4 ps))
+        (bytes-u64 (nth 5 ps)) (bytes-u64 (nth 6 ps)) (bytes-u64 (nth 7 ps)) (bytes-u64 (nth 8 ps)))
+      (c/encode-u32 (list n0 n1 n2 (nth 3 ps) (if (> n0 1) (nth 4 ps) 0) (if (> n1 1) (nth 5 ps) 0)
+        (nth 6 ps) (if (> n0 1) (nth 7 ps) 0) (if (> n1 1) (nth 8 ps) 0)))))
+
+  ;; Validate each copy view separately, including distinct destination rows and planes.
+  (def- copy3d ((s c/Session) (k i64) (bs (list c/Slot)) (ps (list int))) -> Plan
+    (let* ((metal (c/session-metal s)) (n0 (scalar ps 0)) (n1 (scalar ps 1)) (n2 (scalar ps 2))
+           (so (nth 3 ps)) (s0 (nth 4 ps)) (s1 (nth 5 ps)) (doff (nth 6 ps)) (d0 (nth 7 ps)) (d1 (nth 8 ps))
+           (se (copy-end n0 n1 n2 so s0 s1)) (de (copy-end n0 n1 n2 doff d0 d1))
+           (lim (if metal 18446744073709551615 2147483647)) (total (* n0 n1 n2))
+           (rc (cond ((or (= n0 0) (= n1 0) (= n2 0)) 1)
+                 ((or (not (and (dim? s n0) (dim? s n1) (dim? s n2))) (and (not metal) (> total lim))) -7)
+                 ((> (- se 1) lim) -7) ((> (* se 4) (c/slot-bytes (car bs))) -2)
+                 ((> (- de 1) lim) -7) ((> (* de 4) (c/slot-bytes (nth 1 bs))) -2)
+                 ((or (and (> n1 1) (< d1 n2)) (and (> n0 1) (< d0 (+ (* (- n1 1) d1) n2)))) -2)
+                 (t 0))))
+      (cond ((!= rc 0) (stopped rc 0))
+        (metal (launch s k bs (copy-bytes t ps n0 n1 n2) (c/ceil-div n2 32) (c/ceil-div n1 4) n0 32 4))
+        (t (launch s k bs (copy-bytes nil ps n0 n1 n2) (c/ceil-div (c/narrow total) 64) 1 1 64 1)))))
+
+  ;; Resolve live handles before the native operation's shape, alias and size checks.
+  (def plan-op ((s c/Session) (op sym) (hs (list int)) (ps (list int))) -> Plan
+    (let* ((row (schema op)) (metal (c/session-metal s)) (k (if row (nth (if metal 1 0) row) -1)))
+      (cond
+        ((< (c/session-state s) 0) (stopped (c/session-state s) 0))
+        ((or (< k 0) (!= (len hs) (nth 2 row))) (stopped -2 0))
+        (t (let* ((r (resolve-all s op hs 0 nil)) (bs (cdr r)))
+             (cond
+               ((!= (car r) 0) (stopped (car r) 0))
+               ((or (!= (len ps) (nth 3 row)) (not (params-ok? ps (eq op 'copy) 0))
+                    (early-alias? metal op hs)) (stopped -2 0))
+               (t (case op
+                    ((rmsnorm) (norm s t (!= (nth 1 hs) 0) k bs ps)) ((softmax) (norm s nil nil k bs ps)) ((rope) (rope s k bs ps))
+                    ((gemm gemm-f16) (gemm s k bs ps)) ((gemv gemv-f16 q4-gemv q8-gemv) (gemv s op k bs ps))
+                    ((q4-gemm) (q4-gemm s k bs ps)) ((embed) (embed s k bs ps (aliases? hs (nth 2 hs)))) ((sdpa) (sdpa s k bs ps))
+                    ((copy) (copy3d s k bs ps))
+                    (else (let ((plan (elementwise s op k bs (scalar ps 0))))
+                            (if (and metal (= (plan-code plan) 0) (or (eq op 'f32-f16) (eq op 'f16-f32))
+                                     (= (car hs) (nth 1 hs))) (stopped -2 0) plan))))))))))))
