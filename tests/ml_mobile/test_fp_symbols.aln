@@ -59,10 +59,37 @@
   (def- relocs-ok-loop ((lines (list str)) (kind str)) -> bool
     (or (null lines) (and (reloc-line-ok (car lines) kind) (relocs-ok-loop (cdr lines) kind))))
 
+  ;; The scalar dispatch table occupies 22 eight-byte slots, including four null entries.
+  (def- scalar-table-slots () -> (list str)
+    (s/split-ws "00 08 10 18 28 30 38 40 48 50 60 68 70 78 80 88 90 a8"))
+
+  ;; Allow absolute references only in the scalar object's .data.rel.ro table, in slot order.
+  (def- scalar-table-relocs-ok ((lines (list str)) (kind str) (slots (list str)) (in-table bool)) -> bool
+    (if (null lines) (null slots)
+      (let ((line (s/trim (car lines))))
+        (cond
+          ((s/starts-with line "RELOCATION RECORDS")
+           (scalar-table-relocs-ok (cdr lines) kind slots (equal line "RELOCATION RECORDS FOR [.data.rel.ro]:")))
+          ((or (not in-table) (equal line "") (s/starts-with line "OFFSET"))
+           (and (reloc-line-ok line kind) (scalar-table-relocs-ok (cdr lines) kind slots in-table)))
+          (t
+           (let ((ws (s/split-ws line)))
+             (and (pairp slots) (fx= (len ws) 3)
+                  (equal (car ws) (cat "00000000000000" (car slots)))
+                  (equal (cadr ws) (if (equal kind "elf-x64") "R_X86_64_64" "R_AARCH64_ABS64"))
+                  (if (equal (car slots) "00")
+                      (equal (nth 2 ws) ".rodata")
+                      (s/starts-with (nth 2 ws) ".text+0x"))
+                  (scalar-table-relocs-ok (cdr lines) kind (cdr slots) in-table))))))))
+
   ;; Audit relocations of one FP leaf object for target kind ("elf-x64", "elf-a64", "macho", "wasm").
   (def- check-relocs ((od str) (path str) (kind str)) -> bool (!io !exec)
     (let* ((r (sh/exec-cmd (list od "-r" path) ""))
-           (ok (and (fx= (at r 0) 0) (relocs-ok-loop (s/split-lines (at r 1)) kind))))
+           (lines (s/split-lines (at r 1)))
+           (scalar-elf (and (s/starts-with kind "elf-") (s/ends-with path "ampk_scalar_s.o")))
+           (ok (and (fx= (at r 0) 0)
+                    (if scalar-elf (scalar-table-relocs-ok lines kind (scalar-table-slots) nil)
+                        (relocs-ok-loop lines kind)))))
       (if (not ok) (print-err (cat "[FAIL] disallowed relocation in FP leaf (" kind "): " path "\n" (at r 1) (at r 2))))
       ok))
 
@@ -104,7 +131,7 @@
                       (or (not wasm) (fx= (tc/wasm-mem-grow-count (read-file p)) 0)))))
         (and ok (audit-fp-objs nm od (cdr objs) kind)))))
 
-  ;; Build and audit all six FP leaves for one non-Apple target (ELF x86-64, ELF AArch64, Wasm32).
+  ;; Build and audit all five FP leaves for one non-Apple target (ELF x86-64, ELF AArch64, Wasm32).
   (def- target-check ((dir str) (nm str) (od str) (tgt str) (pfx str) (kind str)) -> bool (!io !fs-ro !exec)
     (let* ((r (tc/build-e10-leaves-pfx tgt "all" dir pfx)) (objs (cdr r)))
       (and (fx= (at (car r) 0) 0) (audit-fp-objs nm od objs kind))))
@@ -161,6 +188,6 @@
          (print-err "[FAIL] FP freestanding audit on ELF x86-64, ELF AArch64, or Wasm32") 1)
         ((or (null ar) (null ld)) (tc/skip "Metal math link: llvm-ar or ld64.lld not found"))
         ((and (apple-check dir nm od ar ld "macos" "14.0") (apple-check dir nm od ar ld "ios" "15.0"))
-         (print (cat "[PASS] freestanding FP audit (5 targets x6 objs + libampk.a): 0 UND, allowlisted relocs,"
+         (print (cat "[PASS] freestanding FP audit (5 targets x5 objs + libampk.a): 0 UND, allowlisted relocs,"
                      " hidden ampk_ globals, Mach-O minos & Metal text/full links")) 0)
         (t (print-err "[FAIL] Metal FP object tags, bindings, relocs, or text/full math link") 1)))))

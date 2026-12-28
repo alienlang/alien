@@ -3,7 +3,7 @@
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.2 to 7.7 and 10.2).
 ;;;
 ;;; Exercises:
-;;;   1. Sampler oracle: ampk_sample.c vs pure Alien lib/ml_mobile/ref_sample.aln (ml.philox).
+;;;   1. Sampler oracle: ampk_sample_s.als vs pure Alien lib/ml_mobile/ref_sample.aln (ml.philox).
 ;;;   2. Layout-1 Q4_0 (XOR 0x88) and Q8_0 kernel bit-exact parity vs Layout-0 across scalar/NEON/DotProd.
 ;;;   3. Full synthetic text models (Llama-style F16 KV + layout-1 Q4_0/Q8_0 + fused RoPE + GQA ATTN crossing
 ;;;      pos 63/64/65 + SWIGLU+A8; Qwen/SmolLM-style Q8_0 KV + half-split RoPE + biased F16 MATMUL + LAYERNORM

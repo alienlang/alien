@@ -136,27 +136,23 @@
          (progn (print "[SKIP] AlienPic Studio v9 ml_mobile Wasm32 parity: wasm-ld not found") 0)
          (let* ((odir (cat dir "/mlw_objs"))
                 (_ (sh/mkdir-p odir))
-                (hot (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_wasm.c"
+                (hot (list "ext/ml_mobile/ampk_tier_wasm.c"
                            "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
                            "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_fenv.c"))
                 (cold (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
                             "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_run.c"
-                            "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
+                            "ext/ml_mobile/ampk_tok.c"
                             "ext/ml_mobile/ampk_wasm.c"))
                 (r1 (compile-ml-wasm-objs clang "-O2" hot odir nil))
                 (r2 (if (= (car r1) 0) (compile-ml-wasm-objs clang "-Os" cold odir nil) (cons 1 nil)))
-                (e10w-objs (list (cat odir "/e10_scalar_w32.o") (cat odir "/e10_math_w32.o")
-                                 (cat odir "/e10_sample_w32.o") (cat odir "/ampk_scalar_s.o")))
+                (e10w-objs (list (cat odir "/ampk_scalar_s.o") (cat odir "/e10_math_w32.o")
+                                 (cat odir "/e10_sample_w32.o")))
                 (r3 (if (= (+ (car r1) (car r2)) 0)
                       (build-mlm-e10-leaves "wasm32-none"
-                        (list (list "scalar.o" "lib/ml_mobile_mods/ml_mobile_scalar_native.aln"
-                                    "xa-mlm-scalar-e10-src" (nth 0 e10w-objs))
+                        (list (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.als" "" (nth 0 e10w-objs))
                               (list "math.o" "lib/ml_mobile_mods/ml_mobile_math_native.aln"
                                     "xa-mlm-math-e10-src" (nth 1 e10w-objs))
-                              (list "sample.o" "lib/ml_mobile_mods/ml_mobile_sample_native.aln"
-                                    "xa-mlm-sample-e10-src" (nth 2 e10w-objs))
-                              (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.aln"
-                                    "xa-mlm-scalar-src" (nth 3 e10w-objs))))
+                              (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" (nth 2 e10w-objs))))
                       1))
                 (out-w (cat dir "/ampk_text_simd128.wasm"))
                 (view (cat odir "/ampk_view_s.o"))
@@ -360,11 +356,14 @@
 (def- build-mlm-e10-leaves ((tgt str) (specs (list (list str)))) -> i64 (!io !exec !fs-ro)
   (if (null specs)
     0
-    (let* ((s (car specs))
-           (rc (run (cat "Build ml_mobile E10 " (nth 0 s))
-                 (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
-                               "--verify-ir" "--file" (nth 1 s) "--quoted-def" (nth 2 s) "--out-obj" (nth 3 s))
-                         (if (equal tgt "aarch64-apple-darwin") (list "--minos" "14.0") nil)))))
+    (let* ((s (car specs)) (src (nth 1 s)) (qdef (nth 2 s)) (out (nth 3 s))
+           (args (if (equal src "ext/ml_mobile/ampk_scalar_s.als")
+                   (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" tgt out)
+                   (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
+                                 "--verify-ir" "--file" src "--out-obj" out)
+                           (if (equal qdef "") nil (list "--quoted-def" qdef)))))
+           (rc (run (cat "Build ml_mobile " (nth 0 s))
+                 (append args (if (equal tgt "aarch64-apple-darwin") (list "--minos" "14.0") nil)))))
       (if (= rc 0) (build-mlm-e10-leaves tgt (cdr specs)) rc))))
 
 ;; Detect host Wave E10 Alien-S target string.
@@ -379,8 +378,7 @@
   (if (null specs)
     0
     (let* ((s (car specs))
-           (size-opt (cond ((equal (nth 2 s) "xa-mlm-scalar-src") (list "--optimize-size" "--allow-fp-simd"))
-                           ((or (equal (nth 2 s) "xa-mlm-view-src") (equal (nth 2 s) "xa-mlm-ops-src"))
+           (size-opt (cond ((or (equal (nth 2 s) "xa-mlm-view-src") (equal (nth 2 s) "xa-mlm-ops-src"))
                             (list "--optimize-size")) (t nil)))
            (rc (run (cat "Build ml_mobile " (nth 0 s))
                  (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
@@ -508,7 +506,7 @@
              (op-m (cat dir "/mlm_metal_meta_native.o")) (op-m3 (cat dir "/mlm_metal_e3_native.o"))
              (op-h3 (cat dir "/mlm_host_e3_native.o")) (view (cat dir "/ampk_view_s.o"))
              (ops (cat dir "/ampk_plan_s.o")) (packed (cat dir "/ampk_scalar_s.o"))
-             (e10-sc (cat dir "/mlm_e10_scalar.o")) (e10-ma (cat dir "/mlm_e10_math.o"))
+             (e10-ma (cat dir "/mlm_e10_math.o"))
              (e10-sm (cat dir "/mlm_e10_sample.o")) (tok (cat dir "/tok_native.o"))
              (xxh (cat dir "/xxh64_native.o"))
              (emit (run "Emit AlienPic Studio app AMBC"
@@ -523,26 +521,25 @@
                                   (list "host_e3.o" "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" op-h3)
                                   (list "ampk_view_s.o" "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" view)
                                   (list "ampk_plan_s.o" "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" ops)
-                                  (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.aln" "xa-mlm-scalar-src" packed)
                                   (list "tok_native.o" "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src" tok)
                                   (list "xxh64_native.o" "lib/ml_mobile_mods/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src" xxh))
                             (darwin-minos-flags))
                           (build-mlm-e10-leaves (host-e10-target)
-                            (list (list "scalar.o" "lib/ml_mobile_mods/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" e10-sc)
+                            (list (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.als" "" packed)
                                   (list "math.o" "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" e10-ma)
-                                  (list "sample.o" "lib/ml_mobile_mods/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" e10-sm))))
+                                  (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" e10-sm))))
                        (build-studio-ml-host-objs (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o"))))
              (srcs (append (touch-core-srcs)
                            (append (ios-adapter dir)
                                    (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
                                          "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_fenv.c"
-                                         "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
+                                         "ext/ml_mobile/ampk_tiers.c"
                                          "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_open.c"
                                          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
-                                         "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
+                                         "ext/ml_mobile/ampk_tok.c"
                                          "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_ffi.c"
                                          "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3 view ops tok xxh
-                                         e10-sc e10-ma e10-sm packed
+                                         packed e10-ma e10-sm
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o")))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"

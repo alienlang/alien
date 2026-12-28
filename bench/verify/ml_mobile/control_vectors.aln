@@ -217,8 +217,9 @@
           (vec "emit capacity" "(>= cnt cap)" "(> cnt cap)" 36)
           (vec "ignore top-k" "(if (> top_k 0) top_k vocab)" "vocab" 47)
           (vec "zero top-k" "(if (> top_k 0) top_k vocab)" "(if (> top_k 0) top_k 1)" 57)
-          (vec "negative top-k" "(< top_k 0)" "(< top_k -1)" 58)
-          (vec "top-k at vocab" "(> top_k vocab)" "(>= top_k vocab)" 64)
+          (vec "negative top-k" "(top_k i64 (load-u32 params 8))"
+               "(top_k i64 (if (= (load-u32 params 8) 4294967295) 0 (load-u32 params 8)))" 58)
+          (vec "top-k at vocab" "(u> top_k vocab)" "(u>= top_k vocab)" 64)
           (vec "right child tie" "(< iw ic1)" "(> iw ic1)" 65)
           (vec "ignore top-p" "(f64-lt top_p 1.0)" "(f64-lt top_p 0.0)" 49)
           (vec "exclusive crossing" "(f64-ge csum top_p)" "(f64-gt csum top_p)" 50)
@@ -278,7 +279,7 @@
   ;; Recompute the source closure in a fixed order with unambiguous fixed-width digest boundaries.
   (def run ((pin str) (host (pair str str)) (self bool)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
     (let* ((w (source "lib/ml_mobile_mods/ml_mobile_whisper_native.aln")) (b (source "lib/ml_mobile_mods/ml_mobile_tok_native.aln"))
-           (samp (source "lib/ml_mobile_mods/ml_mobile_sample_native.aln")) (pure (source "bench/verify/ml_mobile/verify_control.aln"))
+           (samp (source "ext/ml_mobile/ampk_sample_s.als")) (pure (source "bench/verify/ml_mobile/verify_control.aln"))
            (digest (crypto/sha256-hex (cat (crypto/sha256-hex w) (crypto/sha256-hex b)
                                            (crypto/sha256-hex samp) (crypto/sha256-hex pure))))
            (table (transitions 153 nil)) (lean (sh/find-lean)))
@@ -292,4 +293,5 @@
                  (if (not (car res)) res
                    (progn (print (cat "[PASS] control Pure/Lean: 154 transitions, 3 traces, "
                                       (str (+ (len (vectors)) (len (extremes)))) " boundaries"))
-                          (native-check dir (cat w "\n" b "\n" samp) table host self lean pure (cdr res))))))))))))
+                          (native-check dir (cat w "\n" b "\n(def- xa-mlm-sample-e10-src () '(\n" samp "\n))\n")
+                                        table host self lean pure (cdr res))))))))))))

@@ -35,9 +35,9 @@
   (def x-quant ((tr int) (is256 i64) (x int) (k i64) (out int)) -> i64 !ffi
     (let ((c (callable tr (if (fx= is256 0) 1 2))))
       (cond
-        ((fx= (car c) 4) (call-c-fn (c-fn (c-ptr u32 c-ptr) -> i32) (cdr c) x k out))
+        ((fx= (car c) 4) (call-c-fn (c-fn (c-ptr u32 c-ptr) -> u32) (cdr c) x k out))
         ((fx= (typed-calls) 1) (invoke-quant (cdr c) x k out))
-        (t (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (cdr c) x k out)))))
+        (t (call-c-fn (c-fn (c-ptr u64 c-ptr) -> u64) (cdr c) x k out)))))
 
   ;; Dispatch order: f32, Q8_0, Q4_0, Q4_K, Q6_K. Preserve NaN payloads as words.
   (def x-dot1 ((tr int) (op i64) (a int) (b int) (n i64)) -> i64 !ffi
@@ -53,9 +53,9 @@
   (def x-dot-l1 ((tr int) (q4 i64) (q int) (s int) (a int) (nb i64) (out int)) -> i64 !ffi
     (let ((c (callable tr (if (fx= q4 0) 6 8))))
       (cond
-        ((fx= (car c) 4) (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32 c-ptr) -> void) (cdr c) q s a nb out))
+        ((fx= (car c) 4) (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32 c-ptr) -> u32) (cdr c) q s a nb out))
         ((fx= (typed-calls) 1) (invoke-l1 (cdr c) q s a nb out))
-        (t (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 c-ptr) -> void) (cdr c) q s a nb out)))
+        (t (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 c-ptr) -> u64) (cdr c) q s a nb out)))
       0))
 
   ;; Multi-token ops: layout 1 then 2, Q8 then Q4 in each layout.
@@ -63,9 +63,9 @@
     (let ((c (callable tr (cond ((fx= op 0) 7) ((fx= op 1) 9) ((fx= op 2) 10) ((fx= op 3) 12)
                                 (t (error "invalid mt op"))))))
       (cond
-        ((fx= (car c) 4) (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32 u32 c-ptr) -> void) (cdr c) q s ap m nb out))
+        ((fx= (car c) 4) (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32 u32 c-ptr) -> u32) (cdr c) q s ap m nb out))
         ((fx= (typed-calls) 1) (invoke-mt (cdr c) q s ap m nb out))
-        (t (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 u64 c-ptr) -> void) (cdr c) q s ap m nb out)))
+        (t (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 u64 c-ptr) -> u64) (cdr c) q s ap m nb out)))
       0))
 
   ;; Four-row Q8_0 dot over one activation.
@@ -92,8 +92,8 @@
                     (out int)) -> i64 !ffi
     (let ((c (callable tr (if (fx= q6 0) 15 18))))
       (if (fx= (car c) 4)
-        (call-c-fn (c-fn (c-ptr u32 c-ptr u32 c-ptr u32 u32 c-ptr) -> void) (cdr c) h hs q qs ap m nb out)
-        (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr u64 u64 c-ptr) -> void) (cdr c) h hs q qs ap m nb out))
+        (call-c-fn (c-fn (c-ptr u32 c-ptr u32 c-ptr u32 u32 c-ptr) -> u32) (cdr c) h hs q qs ap m nb out)
+        (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr u64 u64 c-ptr) -> u64) (cdr c) h hs q qs ap m nb out))
       0))
 
   ;; Batched four-row Q4_K or Q6_K row groups.

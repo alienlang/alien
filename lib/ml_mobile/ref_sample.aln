@@ -1,7 +1,7 @@
 ;;; lib/ml_mobile/ref_sample.aln -- Normative pure-Alien reference for the AMPK binary64 sampler
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.7).
 ;;; Imports `ml.philox` for exact Salmon et al. SC11 Philox-4x32-10 counter draws and mirrors
-;;; `ext/ml_mobile/ampk_sample.c` and `ampk_exp_f64` bit for bit.
+;;; `ext/ml_mobile/ampk_sample_s.als` and `ampk_exp_f64` bit for bit.
 ;;; Compiles cleanly with `--lib-dir lib --strict-types --caps none`.
 
 (module ml_mobile.ref_sample

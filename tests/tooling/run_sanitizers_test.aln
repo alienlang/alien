@@ -51,7 +51,7 @@
 ;; The ml_mobile executor units plus the FP-environment bridge (docs/ALIEN-ML-MOBILE-DESIGN.md); the
 ;; FP wrapper ampk_fenv.c is compiled on its own with -frounding-math, as in production.
 (def- mlm-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
+  (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
         "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/harness/fenv_hostile.c"))
 
 ;; An ml_mobile unit's architecture flags on this host, matching Makefile's MLM_ISA / MLM_ISA_DOTPROD / MLM_ISA_I8MM.
@@ -121,12 +121,11 @@
 ;; (Section 10.2).
 (def- mlm-rt-common-srcs ((wd str)) -> (list str)
   (append (mlm-validator-srcs wd)
-    (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+    (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
           "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
-          "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
           "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c")))
 
 ;; The ml_mobile rt_runtime_state C sources (includes the pool-audit callback table and its Typed Alien-S leaves).
@@ -187,8 +186,7 @@
   (vec label
        (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                      "--src" src "--quoted-def" qdef "--visibility" "hidden" "--out" (sh/path-join wd out-name))
-               (cond ((equal qdef "xa-mlm-scalar-src") (list "--optimize-size" "--allow-fp-simd"))
-                     ((or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
+               (cond ((or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
                           (equal qdef "xa-mlm-xxh64-e11-src")) (list "--optimize-size")) (t nil)))
        nil nil 300))
 
@@ -199,24 +197,26 @@
            (qdef (cat "xa-mlm-" name "-e10-src"))
            (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
                          ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))
-           (job (vec (cat "ml_mobile " name " FP/SIMD build")
-                     (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
-                                   "--file" src "--quoted-def" qdef "--out-obj"
-                                   (sh/path-join wd (cat "mlm_fp_" name ".o")) "--target") target)
-                     nil nil 300)))
-      (cons (if (equal name "packed")
-              (mlm-fs-leaf-spec wd "ml_mobile scalar kernels" "ext/ml_mobile/ampk_scalar_s.aln"
-                                "xa-mlm-scalar-src" "mlm_fp_packed.o") job)
-            (mlm-fp-jobs wd host (cdr names))))))
+           (out (sh/path-join wd (cat "mlm_fp_" name ".o")))
+           (args (cond
+                   ((equal name "scalar")
+                    (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln"
+                                  (car target) out) (cdr target)))
+                   (t (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
+                                    "--file" (if (equal name "sample") "ext/ml_mobile/ampk_sample_s.als" src)
+                                    "--out-obj" out "--target") target
+                              (if (equal name "sample") nil (list "--quoted-def" qdef))))))
+           (job (vec (cat "ml_mobile " name " FP/SIMD build") args nil nil 300)))
+      (cons job (mlm-fp-jobs wd host (cdr names))))))
 
 ;; Include only the FP leaves required by each harness.
 (def- mlm-fp-objs ((wd str) (names (list str))) -> (list str)
   (if (null names) nil
     (cons (sh/path-join wd (cat "mlm_fp_" (car names) ".o")) (mlm-fp-objs wd (cdr names)))))
 
-;; Runtime harnesses include all six FP/SIMD leaves.
+;; Runtime harnesses include all five FP/SIMD leaves.
 (def- mlm-fp-names () -> (list str)
-  (list "scalar" "math" "sample" "vision" "speech" "packed"))
+  (list "scalar" "math" "sample" "vision" "speech"))
 
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
 (def- mlm-rt-rows () -> (list (list any))
@@ -886,9 +886,8 @@
                        "-DAMPK_VISION_STRONG=1") (mlm-rt-common-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile rt_kernel_unit build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "")
-                                      (mlm-fp-objs wd (list "scalar" "packed" "math" "sample"))
-                                      (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_sample.c"
-                                            (sh/path-join wd "mlm_rt_kernel_unit.o") (art wd t0 "ampk_fenv.o")
+                                      (mlm-fp-objs wd (list "scalar" "math" "sample"))
+                                      (list (sh/path-join wd "mlm_rt_kernel_unit.o") (art wd t0 "ampk_fenv.o")
                                             "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_kernel_unit")))))
                               nil nil 300)
                    (cons (mlm-native-link-job wd t0 "rt_runtime_alien" (list "-DAMPK_SPEECH_STRONG=1")
@@ -900,7 +899,7 @@
                        "-DAMPK_VISION_STRONG=1") (mlm-vision-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs)
-                                  (mlm-fp-objs wd (list "scalar" "packed" "math"))
+                                  (mlm-fp-objs wd (list "scalar" "math"))
                                         (list (sh/path-join wd "mlm_rt_fenv_test.o")
                                   (art wd t0 "ampk_fenv.o")
                                   (art wd t0 "ampk_tier_dotprod.o")

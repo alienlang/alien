@@ -198,7 +198,12 @@ static inline int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t
     if (!ampk_f64_is_finite(s->repetition_penalty) || !(s->repetition_penalty >= 1.0 && s->repetition_penalty <= 10.0)) return 0;
     return 1;
 }
-int ampk_sample_core(const float *logits, uint32_t vocab, const uint8_t *mask, const int32_t *hist, uint32_t hist_len, uint64_t philox_pos, uint8_t *scratch, uint64_t scratch_size, const ampk_sampling *s, int32_t *out_token, ampk_err *e);
+/* Typed Alien-S sampler ABI: logits (count), mask, history, scratch, sampling, then error message storage. */
+#define AMPK_SAMPLE_TEXTS "invalid sampling arguments\0sampler scratch too small\0non-finite logit in sampler\0all tokens masked"
+#ifdef __cplusplus
+extern "C"
+#endif
+size_t ampk_sample_core(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RO, uint64_t philox_pos, int32_t *out_token, ampk_err *e, const char *texts);
 size_t ampk_pool_struct_bytes(uint32_t eff_threads);
 int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disable_pinning, uint32_t *out_stack_used);
 int ampk_pool_run(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx);

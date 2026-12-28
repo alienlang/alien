@@ -659,13 +659,13 @@
 
 ;; Hosted runtime C sources (text + speech + vision).
 (def- hosted-c-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
+  (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
       "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c"
             "ext/ml_mobile/ampk_ops_vision.c"
         "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
             "ext/ml_mobile/ampk_run.c"
-        "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
+        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
         "ext/ml_mobile/ampk_ffi.c" "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
 
 ;; Linux --wrap flags of the zero-allocation hot-interval interposer.
@@ -1157,12 +1157,12 @@
                                           "--caps" "ffi,io,fs" "--target" "aarch64-linux"
                                           "--file" (input-of "a64-aln") "--out-obj" alno) "")
                        c2))
-                (srcs (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+                (srcs (list "ext/ml_mobile/ampk_tier_neon.c"
                             "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
                             "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
                             "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
                             "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-                            "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
+                            "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
                             "ext/ml_mobile/ampk_whisper.c" (input-of "a64-bridge") (input-of "nolibc")))
                 (e10r (if (fx= (at c2b 0) 0)
                         (tc/build-e10-leaves-pfx "aarch64-none" "shipping" dir "via64_") (cons c2b nil)))
@@ -1206,13 +1206,12 @@
 
 ;; C units shared by the Wasm text, vision and full profiles.
 (def- wasm-text-units ((defs (list str))) -> (list (pair str (list str)))
-  (list (cons "ext/ml_mobile/ampk_tier_scalar.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os"))
+  (list (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os"))
         (cons "ext/ml_mobile/ampk_tiers.c" (cons "-Oz" defs)) (cons "ext/ml_mobile/ampk_cpu.c" (cons "-Oz" defs))
         (cons "ext/ml_mobile/ampk_ops_text.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_validate.c" (list "-Oz"))
         (cons "ext/ml_mobile/ampk_plan.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_plan_ops.c" (list "-Oz"))
         (cons "ext/ml_mobile/ampk_run.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_wasm.c" (list "-Oz"))
-        (cons "ext/ml_mobile/ampk_fenv.c" (list "-O2")) (cons "ext/ml_mobile/ampk_sample.c" (list "-Oz"))
-        (cons "ext/ml_mobile/ampk_tok.c" (list "-Oz"))))
+        (cons "ext/ml_mobile/ampk_fenv.c" (list "-O2")) (cons "ext/ml_mobile/ampk_tok.c" (list "-Oz"))))
 
 ;; Exports of a wasm module: the text set, plus the speech entry points when speech is linked and image embedding
 ;; when vision is.

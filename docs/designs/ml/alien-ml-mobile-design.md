@@ -98,11 +98,12 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
         thin C11 `ext/ml_mobile/ampk_tok.c`).
       - `whisper_native.o` from `lib/ml_mobile_mods/ml_mobile_whisper_native.aln` (Whisper META tail validation, prompt grammar
         DFA, and integer `LOGIT_RULES` prep; wrapped by thin C11 `ext/ml_mobile/ampk_whisper.c`).
-  - 6 hidden freestanding FP/SIMD objects (`--allow-fp-simd`, `-Os`, `--verify-ir`):
-    - `ampk_scalar_s.o` from `ext/ml_mobile/ampk_scalar_s.aln` quantizes A8 blocks and computes Q8_0, Q4_0,
-      Q4_K and Q6_K dots. The C vtable adapter unwraps the activation pointer array one token at a time.
-      Native builds use `build_fs_leaf_obj.aln` to verify a code-only object. Wasm checks the relocatable object.
-    - `scalar_e10_native.o`, `math_e10_native.o`, `sample_e10_native.o`, `vision_e10_native.o`, and
+  - Hidden freestanding FP/SIMD objects (`--allow-fp-simd`, `-Os`, `--verify-ir`):
+    - `ampk_scalar_s.o` from `ext/ml_mobile/ampk_scalar_s.als` quantizes A8 blocks and computes Q8_0, Q4_0,
+      Q4_K and Q6_K dots. ELF64 builds include the `const-ptr-table` in `ampk_tier_scalar_s.als`.
+      Mach-O and Wasm32 define the table in `ampk_tiers.c`.
+    - `sample_e10_native.o` from `ext/ml_mobile/ampk_sample_s.als` implements greedy and top-k sampling.
+    - `math_e10_native.o`, `vision_e10_native.o`, and
       `speech_e10_native.o` (`lib/ml_mobile_mods/ml_mobile_speech_native.aln`: finite scan, fused v128 RELU/SIGMOID,
       REFLECT_PAD, inline-sqrt MAGNITUDE, 400-pt 5*5*4*4 Stockham STFT_POWER + default twiddles, v128
       MEL_LOG max/scale, and batched v128 LSTM gates; wrapped by thin C11 `ext/ml_mobile/ampk_ops_speech.c`
@@ -114,7 +115,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 - **Open & admission:** steps 1-4 open a single `fd`, stack-read the `1,152 B` prefix, compute `B_cpu`/`B_metal`, and under a process lock verify `available` and cgroup `memory.max - memory.current` against `reserved + B + margin(B)` (`margin = max(32 MiB, B/20, host_margin)`), selecting Metal or CPU without credit double-counting.
   - Steps 5-10 reserve the 64 KiB-aligned slab, single-cursor read + full validation (canonical views, tight buffers/region, kind sets) + zero-fill regions 2-4, copy or `mmap` `WEIGHTS`, spawn `eff_threads` OS-guarded stacks, init Metal if admitted, and retain `B` in the ledger until `ampk_close`.
 - **Hot-interval zero-alloc & threads:** zero `malloc`/`mmap`/thread/`memory.grow` between `ampk_open` and `ampk_close` (audited via interposition, `strace`, and single-`memory.grow` Wasm decode); sense-reversing spin+futex/condvar pool with `cpufreq` big-core pinning (Android) or user-interactive QoS (Apple).
-- **Sampler (`ampk_sample.c`, oracle `ref_sample.aln`):** deterministic binary64 pipeline (repetition penalty -> greedy if `temp == 0` -> descending sort + `top_k` -> max-shifted `exp` softmax -> `top_p` -> `min_p` -> Philox-4x32-10 draw) entirely inside `SAMPLER_SCRATCH`.
+- **Sampler (`ampk_sample_s.als`, oracle `ref_sample.aln`):** deterministic binary64 pipeline (repetition penalty -> greedy if `temp == 0` -> descending sort + `top_k` -> max-shifted `exp` softmax -> `top_p` -> `min_p` -> Philox-4x32-10 draw) entirely inside `SAMPLER_SCRATCH`.
 - **Tokenizer (`ampk_view_piece`, `tok_native.o`, `ampk_tok.c`):** Lean-verified `ampk_view_piece` in
   `ampk_view_s.o` selects piece boundaries for Llama 3, Qwen2/3, and SmolLM2 over package-embedded Unicode ranges;
   `tok_native.o` (`lib/ml_mobile_mods/ml_mobile_tok_native.aln`) handles validation, the special-token trie (`<= 1,024` specials),

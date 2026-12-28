@@ -30,8 +30,8 @@
 ;; Freestanding C11 runtime sources needed to link the MSL dump binary.
 (def- audit-c-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
-        "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_sample.c"
-        "ext/ml_mobile/ampk_fenv.c" "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_tier_scalar.c"
+        "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_tok.c"
+        "ext/ml_mobile/ampk_fenv.c" "ext/ml_mobile/ampk_ops_text.c"
         "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
         "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_tier_wasm.c"
         "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
@@ -283,12 +283,8 @@
 ;; build result #(rc out err).
 (def- build-msl-bin ((cxx str) (cc str) (aln-o str) (extra (list str)) (kpath str) (dir str) (tag str))
   -> (vec any) (!io !fs-ro !exec)
-  (let* ((sc-obj (cat dir (cat "/scalar_" (cat tag ".o"))))
-         (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
-                                "-c" "ext/ml_mobile/ampk_tier_scalar.c" "-o" sc-obj) ""))
-         (ap-obj (cat dir "/metal_apple_e3_native.o"))
-         (c2 (if (fx= (at c1 0) 0) (tc/build-metal-apple-e3-obj (tc/host-alien-target) ap-obj) c1))
+  (let* ((ap-obj (cat dir "/metal_apple_e3_native.o"))
+         (c2 (tc/build-metal-apple-e3-obj (tc/host-alien-target) ap-obj))
          (e10r (if (fx= (at c2 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir) (cons c2 nil)))
          (barrier (cat dir "/msl_barrier_native.o"))
          (ftz (cat dir "/msl_ftz_native.o"))
@@ -302,7 +298,7 @@
                leaves))
          (bin (cat dir (cat "/bin_" tag)))
          (def-k (cat "-DMSL_FILE=\"" kpath "\""))
-         (tail (append (list (input-of "emu") sc-obj aln-o ap-obj barrier ftz)
+         (tail (append (list (input-of "emu") aln-o ap-obj barrier ftz)
                        (if need-ftz (list "-DMSL_SOFTWARE_FTZ") nil) (if need-fenv (list fenv) nil) (cdr e10r)
                        (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
     (if (fx= (at b3 0) 0)

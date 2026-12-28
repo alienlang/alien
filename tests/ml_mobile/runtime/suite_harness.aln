@@ -37,21 +37,20 @@
 
   ;; Runtime C sources for native builds.
   (def- runtime-c-units () -> (list str)
-    (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+    (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
           "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
-          "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
           "ext/ml_mobile/ampk_ffi.c" "ext/ml_mobile/ampk_metal_meta.c"))
 
   ;; Freestanding C units for AArch64 static E2E build.
   (def- a64-c-units () -> (list str)
-    (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
+    (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
           "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
           "ext/ml_mobile/ampk_metal_meta.c"))
 
   ;; Compile one pure-Alien harness file to a host target object file; returns path or "".

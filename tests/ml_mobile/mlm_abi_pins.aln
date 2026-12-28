@@ -170,18 +170,18 @@
   (def- type-rows () -> (list Row)
     (list (FieldTypes "ampk_fenv_saved" (list "control" "status") "uint64_t")
           (FieldTypes "ampk_tier" (list "quant_a8_32" "quant_a8_256")
-                      "int (*)(const float *, size_t, uint8_t *)")
+                      "size_t (*)(const float *, size_t, uint8_t *)")
           (FieldTypes "ampk_tier" (list "dot_q8_0_l1" "dot_q4_0_l1")
-                      "void (*)(const uint8_t *, const uint8_t *, const uint8_t *, size_t, float *)")
+                      "size_t (*)(const uint8_t *, const uint8_t *, const uint8_t *, size_t, float *)")
           (FieldTypes "ampk_tier" (list "dot_q8_0_l1_mt" "dot_q4_0_l1_mt" "dot_q8_0_l2" "dot_q4_0_l2")
-                      "void (*)(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *)")
+                      "size_t (*)(const uint8_t *, const uint8_t *, const uint8_t *const *, size_t, size_t, float *)")
           (FieldTypes "ampk_tier" (list "dot_q8_0_4r")
                       "void (*)(const uint8_t *, size_t, const uint8_t *, size_t, float *)")
           (FieldTypes "ampk_tier" (list "dot_q8_0_l2_rg")
                       (cat "void (*)(const uint8_t *, const uint8_t *, size_t, size_t, size_t, "
                            "const uint8_t *const *, size_t, size_t, float *)"))
           (FieldTypes "ampk_tier" (list "dot_q4_k_mt" "dot_q6_k_mt")
-                      (cat "void (*)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *const *, "
+                      (cat "size_t (*)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *const *, "
                            "size_t, size_t, float *)"))
           (FieldTypes "ampk_tier" (list "dot_q4_k_4r" "dot_q6_k_4r")
                       (cat "void (*)(const uint8_t *, size_t, size_t, const uint8_t *, size_t, size_t, size_t, "
