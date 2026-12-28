@@ -138,7 +138,8 @@
   ;; and that some claim reaches: GateEdited holds the edited extraction under that name, next to the committed one.
   ;; A bridge is a theorem `f (c1 x1) .. (cn xn) = c (AlienNative.f x1 .. xn)` over distinct variables, where each c is
   ;; built from the representation functions `aOf..` of the prelude and the extraction, and whose hypotheses
-  ;; only say that a variable is a fixnum, is not zero, or has a size below a positive number.
+  ;; only say that a variable is a fixnum, is not zero, or has a size below a number that is written out and at least 2^30.
+  ;; A smaller number would let a bridge hold for short arrays only, or just for the empty one.
   ;; Only a definition of the extraction itself needs no bridge for its fuel, and only when `fuel : Nat` is its first
   ;; parameter after the value model. The compiled extraction decides this: some proof files hold a copy of its text.
   ;; Every type class instance in a bridge, in a claim and in the definitions of the proof file that a claim reaches has to be
@@ -231,7 +232,7 @@
       "    a.isAppOfArity ``Eq 3 && a.appArg!.int?.isEqSome 0 && a.appFn!.appArg!.isAppOfArity ``Int64.toInt 1 && isVar a.appFn!.appArg!.appArg!"
       "  | _ =>"
       "    (t.isAppOfArity `AlienTypedPrelude.alienInFix61I64 1 && isVar t.appArg!) ||"
-      "    (t.isAppOfArity ``LT.lt 4 && (t.appArg!.nat?.any (fun k => 0 < k)) && t.appFn!.appArg!.isAppOfArity ``Array.size 2 && isVar t.appFn!.appArg!.appArg!)"
+      "    (t.isAppOfArity ``LT.lt 4 && (t.appArg!.nat?.any (1073741824 <= .)) && t.appFn!.appArg!.isAppOfArity ``Array.size 2 && isVar t.appFn!.appArg!.appArg!)"
       "def isEmbedding (env : Environment) (ext : String) (e : Expr) : Bool :="
       "  let embeds (n : Name) : Bool := match n with"
       "    | .str _ x => (homeOf env n == \"AlienTypedPrelude\" && x.startsWith \"aOf\") || (homeOf env n == ext && x.startsWith \"aOf_\")"

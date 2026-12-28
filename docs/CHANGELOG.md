@@ -153,6 +153,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   A final pass over each body keeps unsigned 32-bit values and pointers in `i32` locals instead of widening them at entry,
   splits locals that hold unrelated values, merges copies and reuses parameter slots. Results, traps and the
   stack-pointer checks of `alien-ir-verify` don't change, and `-O1` and `-O2` emit the same bytes as before.
+- Bound-proof gates now check what the operators and numbers in a statement mean. They used to accept a claim or a
+  representation bridge that brought its own type class instance, such as a `<` that is always false or a numeral that reads as
+  999 and means 261, and a bridge that held for empty arrays only, because any positive size limit would do. Now every
+  instance has to be in a reviewed list of 55 forms, and a size limit has to be at least `2^30`. No proof on `main` used
+  either gap: the bound suites use exactly the listed forms, and both of their size limits are `2^30`.
 - **AVX-512 BF16 in Typed Alien-S:** x86-64 ELF leaves can convert `f32` vectors to BF16 pairs and run the BF16 dot
   product (`v512-cvtneps2bf16`, `v512-cvtne2ps2bf16` and `v512-dpbf16ps`), which is what a BF16 matrix multiply needs.
   `(cpu-has-avx512-bf16)` picks the kernel at run time from the same cached probe, and `(attrs avx512-bf16)` contracts
