@@ -9,11 +9,8 @@
   (import db_mobile.step_state :as ss)
   (import db_mobile.step_local :as loc)
   (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
   (export test-live-visible-change)
-
-  ;; Upsert one row of notes table 1.
-  (def- note-up ((pk i64) (title str) (score i64)) -> pr/Mv
-    (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (fx/note-row-mv pk title score))))
 
   ;; Row query over notes table 1: a full scan with the given sort, projection and page.
   (def- lq-rows ((sorts pr/Mv) (proj pr/Mv) (page pr/Mv)) -> pr/Mv
@@ -31,16 +28,16 @@
   (def- lq-commit ((st loc/LocalState) (batches (list (vec pr/Mv)))) -> loc/LocalState
     (if (null batches)
       st
-      (let* ((w (fx/l-call st (pr/OP-WRITE) (pr/MvList (vec (pr/MvList (car batches)) (pr/MvInt 67108864)))))
+      (let* ((w (fx/l-call st (pr/OP-WRITE) (wire/write-body (pr/MvList (car batches)))))
              (p (fx/l-call (car w) (pr/OP-PERSISTED) (sc/i64-list-to-mv (list (fx/list-int (cdr w) 0))))))
-        (if (fx/chk "live publish" (fx= (pr/msg-code (cdr p)) (sc/STATUS-OK))) (lq-commit (car p) (cdr batches)) st))))
+        (if (fx/chk "live publish" (wire/ok (cdr p))) (lq-commit (car p) (cdr batches)) st))))
 
   ;; Create a local database holding the seed rows and subscribe to spec as subscription 1.
   (def- lq-open ((spec pr/Mv) (seed (vec pr/Mv))) -> loc/LocalState
     (let* ((cr (fx/l-call (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
                        (fx/create-body 0 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 1 "saltLQ01" 7)))
            (s (fx/l-call (lq-commit (car cr) (list seed)) (pr/OP-SUBSCRIBE)
-                      (pr/MvList (vec (sc/i64-list-to-mv (list 1)) (sc/mv-list-0) spec)))))
+                      (pr/MvList (vec (wire/one-int 1) (sc/mv-list-0) spec)))))
       (if (fx/chk "live subscribe" (fx= (fx/list-int (cdr s) 0) 1)) (car s) (car cr))))
 
   ;; Response body of spec run as a plain OP-QUERY. Row queries take the encoder that writes rows directly.
@@ -53,7 +50,7 @@
       (reverse acc)
       (let* ((st1 (lq-commit st (car steps))) (eng (ss/corestate-eng st1))
              (lsn (if (null eng) -1 (en/engine-published-lsn eng)))
-             (r (fx/l-call st1 (pr/OP-SUBSCRIPTION-RESULT) (sc/i64-list-to-mv (list 1))))
+             (r (fx/l-call st1 (pr/OP-SUBSCRIPTION-RESULT) (wire/one-int 1)))
              (s1 (get (lv/liveregistry-subs (ss/corestate-live (car r))) 1))
              (xs (sc/mv-as-list (pr/msg-body (cdr r)))))
         (if (and (fx/chk "live body" (and (not (null xs)) (equal (vec-ref xs 2) (lq-query st1 spec))))
@@ -65,9 +62,9 @@
   ;; True when the stored hash covers the n visible items of the plain query's body (rows, has-more and next key, or
   ;; one list of values or groups) and nothing else, both after subscribing and after a delivered change.
   (def- lq-hash-ok ((spec pr/Mv) (n i64)) -> bool
-    (let* ((st0 (lq-open spec (vec (note-up 1 "a" 10) (note-up 2 "b" 20))))
-           (st1 (lq-commit st0 (list (vec (note-up 1 "c" 11)))))
-           (st2 (car (fx/l-call st1 (pr/OP-SUBSCRIPTION-RESULT) (sc/i64-list-to-mv (list 1)))))
+    (let* ((st0 (lq-open spec (vec (wire/note-upsert 1 "a" 10) (wire/note-upsert 2 "b" 20))))
+           (st1 (lq-commit st0 (list (vec (wire/note-upsert 1 "c" 11)))))
+           (st2 (car (fx/l-call st1 (pr/OP-SUBSCRIPTION-RESULT) (wire/one-int 1))))
            (ok (lambda ((st loc/LocalState)) -> bool
                  (let ((xs (sc/mv-as-list (lq-query st spec))))
                    (and (not (null xs))
@@ -75,61 +72,62 @@
                                (sha256 (sc/mv-ok-resp (pr/MvList (vec-sub xs 2 (fx+ 2 n)))))))))))
       (and (ok st0) (ok st2))))
 
+  ;; Check full-scan changes from the common one-row starting point.
+  (def- lq-full-scan ((steps (list (list (vec pr/Mv))))) -> (list i64)
+    (let ((q (lq-rows (pr/MvNull) (pr/MvNull) (pr/MvNull))))
+      (lq-flags (lq-open q (vec (wire/note-upsert 1 "a" 42))) q steps nil)))
+
   ;; Rows: the same values, new values, then the same values again.
   (def- lq-case-rows () -> (list i64)
-    (let ((q (lq-rows (pr/MvNull) (pr/MvNull) (pr/MvNull))))
-      (lq-flags (lq-open q (vec (note-up 1 "a" 42))) q
-                (list (list (vec (note-up 1 "a" 42))) (list (vec (note-up 1 "a" 43)))
-                      (list (vec (note-up 1 "a" 43)))) nil)))
+    (lq-full-scan (list (list (vec (wire/note-upsert 1 "a" 42))) (list (vec (wire/note-upsert 1 "a" 43)))
+                        (list (vec (wire/note-upsert 1 "a" 43))))))
 
   ;; A change that is undone before the next check.
   (def- lq-case-undone () -> (list i64)
-    (let ((q (lq-rows (pr/MvNull) (pr/MvNull) (pr/MvNull))))
-      (lq-flags (lq-open q (vec (note-up 1 "a" 42))) q
-                (list (list (vec (note-up 1 "a" 43)) (vec (note-up 1 "a" 42)))) nil)))
+    (lq-full-scan (list (list (vec (wire/note-upsert 1 "a" 43)) (vec (wire/note-upsert 1 "a" 42))))))
 
   ;; A one-row page. Row 2 appears (only has-more changes), is rewritten, changes off the page, then goes away.
   (def- lq-case-has-more () -> (list i64)
     (let* ((q (lq-rows (pr/MvNull) (pr/MvNull) (sc/i64-list-to-mv (list 0 1))))
-           (st (lq-open q (vec (note-up 1 "a" 42))))
+           (st (lq-open q (vec (wire/note-upsert 1 "a" 42))))
            (a (sc/mv-as-list (lq-query st q)))
-           (b (sc/mv-as-list (lq-query (lq-commit st (list (vec (note-up 2 "b" 1)))) q))))
+           (b (sc/mv-as-list (lq-query (lq-commit st (list (vec (wire/note-upsert 2 "b" 1)))) q))))
       (if (fx/chk "only has-more changes"
                (and (not (null a)) (not (null b)) (equal (vec-ref a 2) (vec-ref b 2))
                     (not (equal (vec-ref a 3) (vec-ref b 3))) (equal (vec-ref a 4) (vec-ref b 4))))
-        (lq-flags st q (list (list (vec (note-up 2 "b" 1))) (list (vec (note-up 2 "b" 1))) (list (vec (note-up 2 "c" 2)))
+        (lq-flags st q (list (list (vec (wire/note-upsert 2 "b" 1))) (list (vec (wire/note-upsert 2 "b" 1))) (list (vec (wire/note-upsert 2 "c" 2)))
                              (list (vec (sc/i64-list-to-mv (list 4 1 2))))) nil)
         nil)))
 
   ;; Titles sorted by a score that is not returned. The two rows swap, move without swapping, then swap back.
   (def- lq-case-order () -> (list i64)
     (let ((q (lq-rows (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) (pr/MvBool nil) (pr/MvBool nil)))))
-                      (sc/i64-list-to-mv (list 1)) (pr/MvNull))))
-      (lq-flags (lq-open q (vec (note-up 1 "a" 10) (note-up 2 "b" 20))) q
-                (list (list (vec (note-up 1 "a" 20) (note-up 2 "b" 10)))
-                      (list (vec (note-up 1 "a" 21) (note-up 2 "b" 11)))
-                      (list (vec (note-up 1 "a" 10) (note-up 2 "b" 20)))) nil)))
+                      (wire/one-int 1) (pr/MvNull))))
+      (lq-flags (lq-open q (vec (wire/note-upsert 1 "a" 10) (wire/note-upsert 2 "b" 20))) q
+                (list (list (vec (wire/note-upsert 1 "a" 20) (wire/note-upsert 2 "b" 10)))
+                      (list (vec (wire/note-upsert 1 "a" 21) (wire/note-upsert 2 "b" 11)))
+                      (list (vec (wire/note-upsert 1 "a" 10) (wire/note-upsert 2 "b" 20)))) nil)))
 
   ;; Aggregates or groups: the same rows, a new sum, the same rows again, then two scores that keep every sum.
   (def- lq-case-aggs ((gcol i64)) -> (list i64)
     (let ((q (lq-aggs gcol)))
-      (lq-flags (lq-open q (vec (note-up 1 "a" 10) (note-up 2 "a" 20) (note-up 3 "b" 5))) q
-                (list (list (vec (note-up 3 "b" 5))) (list (vec (note-up 3 "b" 6))) (list (vec (note-up 3 "b" 6)))
-                      (list (vec (note-up 1 "a" 20) (note-up 2 "a" 10)))) nil)))
+      (lq-flags (lq-open q (vec (wire/note-upsert 1 "a" 10) (wire/note-upsert 2 "a" 20) (wire/note-upsert 3 "b" 5))) q
+                (list (list (vec (wire/note-upsert 3 "b" 5))) (list (vec (wire/note-upsert 3 "b" 6))) (list (vec (wire/note-upsert 3 "b" 6)))
+                      (list (vec (wire/note-upsert 1 "a" 20) (wire/note-upsert 2 "a" 10)))) nil)))
 
   ;; A check that fails, then the result it had before: the check answers with an error status, and the next one says
   ;; "unchanged" with the full result, because the last delivered result still matches. An app clears a shown error on
   ;; the successful status, not on the change flag.
   (def- lq-error-then-same () -> bool
-    (let* ((q (lq-aggs -1)) (check (sc/i64-list-to-mv (list 1)))
-           (st0 (lq-open q (vec (note-up 1 "a" 10) (note-up 2 "b" 20))))
-           (bad (fx/l-call (lq-commit st0 (list (vec (note-up 1 "a" 1152921504606846975)))) (pr/OP-SUBSCRIPTION-RESULT) check))
-           (st2 (lq-commit (car bad) (list (vec (note-up 1 "a" 10)))))
+    (let* ((q (lq-aggs -1)) (check (wire/one-int 1))
+           (st0 (lq-open q (vec (wire/note-upsert 1 "a" 10) (wire/note-upsert 2 "b" 20))))
+           (bad (fx/l-call (lq-commit st0 (list (vec (wire/note-upsert 1 "a" 1152921504606846975)))) (pr/OP-SUBSCRIPTION-RESULT) check))
+           (st2 (lq-commit (car bad) (list (vec (wire/note-upsert 1 "a" 10)))))
            (good (fx/l-call st2 (pr/OP-SUBSCRIPTION-RESULT) check))
            (xs (sc/mv-as-list (pr/msg-body (cdr good)))))
-      (and (fx/chk "live failing check: SUM out of range" (fx= (pr/msg-code (cdr bad)) 204))
+      (and (fx/chk "live failing check: SUM out of range" (wire/status-is (cdr bad) 204))
            (fx/chk "live unchanged after an error"
-                (and (fx= (pr/msg-code (cdr good)) (sc/STATUS-OK)) (not (null xs)) (fx= (vec-len xs) 3)
+                (and (wire/ok (cdr good)) (not (null xs)) (fx= (vec-len xs) 3)
                      (equal (vec-ref xs 0) (pr/MvBool nil)) (equal (vec-ref xs 2) (lq-query st2 q)))))))
 
   ;; Verify change flags for every result form, and that the stored hash holds the visible part alone.
