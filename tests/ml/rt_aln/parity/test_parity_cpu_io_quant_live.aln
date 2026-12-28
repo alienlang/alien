@@ -1,0 +1,1380 @@
+;;; Cross-module parity of the Pure-Alien CPU and IO runtimes at every quantization, dtype and interop boundary.
+;;; Standalone compiled suite: link with --lib-dir lib --lib-dir ext/ml/rt_aln and --link-lib dl, pthread and m.
+;;;
+;;; Unit suites test one module at a time. Here a value crosses at least two of them, and the far side must give the
+;;; same bits. All verbs run through one registry that holds every landed CPU and IO verb.
+;;;   1. GGUF: 12 quantized types, encoded below from integer lane codes, load into F32 and into packed bytes. The
+;;;      F32, bf16, W8A8, INT4 and FP4 products of the weights are checked, then again after a safetensors, NPY, NPZ
+;;;      or GGUF round trip into a second session.
+;;;   2. W4: safetensors weights quantized while they load feed the INT4, W8A8, FP8 and bf16 products.
+;;;   3. bf16 and FP8: every code survives safetensors, DLPack, shared memory, checkpoints and bulk files (FP8 also
+;;;      NPY and wire frames), and the CPU_MT verbs give the single-threaded bytes at widths 1, 4 and 8.
+;;;   4. TBE: a training run resumed from a checkpoint or from bulk files continues with the same bits.
+;;;   5. Poison and teardown: every verb of a poisoned session is refused, and no descriptor or handle survives.
+;;;
+;;; GGUF and W4 weights are integers times powers of two, so their products are exact and one integer oracle fits
+;;; all kernels. Lossy re-encodings (bf16, FP4) are compared with the generic product of the decoded weights. Weights
+;;; that FP4 holds exactly have their own integer oracle for packed bytes, scales, decoded values and products.
+;;; cpu.ops has no GEMM verb. Its product is composed from RESHAPE, MUL and SUM.
+;;;
+;;; The last line counts two kinds of assertions: `values` are elements compared with an oracle or another kernel,
+;;; and `checks` are outcomes, shapes and whole byte images.
+;;;
+;;; Files go to a private directory under $TMPDIR, or /tmp when it is unset, which is removed at the end.
+(import cpu.rt_iface :as rt)
+(import cpu.ops :as ops)
+(import cpu.tbe :as tbe)
+(import cpu.bf16 :as bf)
+(import cpu.fp8 :as fp8)
+(import cpu.quant_extra :as qx)
+(import cpu.fast_lowbit_gemm :as fast)
+(import cpu.thread_pool :as tp)
+(import cpu.simd_kernels :as sk)
+(import cpu.mt_accel :as mt)
+(import io.register :as io)
+(import io.bulk_io :as bulk)
+(import io.checkpoint :as ckpt)
+(import io.wire_codec :as wire)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c t-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c t-setenv "setenv" ((key c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c t-chdir "chdir" ((path c-str)) -> i32)
+(extern-c t-usleep "usleep" ((us u32)) -> i32)
+(extern-c t-free "free" ((p c-ptr)) -> void)
+
+;; The full registry, a unique name suffix, and the address of the two assertion counters.
+(struct Env (reg rt/VerbRegistry) (tag str) (tally i64))
+
+;; ---- Assertions ----
+
+;; Adds n assertions to counter 0 (values) or 1 (checks).
+(def- tick! ((e Env) (which i64) (n i64)) -> bool !ffi
+  (let ((p (fx+ (env-tally e) (fx* which 8))))
+    (ffi-write-i64 p 0 (fx+ (ffi-read-i64-fx p 0) n))
+    t))
+
+;; Counts one check, or stops the suite.
+(def- check! ((e Env) (yes bool) (label str)) -> bool !ffi
+  (if yes (tick! e 1 1) (error (cat "FAIL " label))))
+
+;; Counts one equality check, or stops the suite with both values.
+(def- equal! ((e Env) (label str) (want any) (got any)) -> bool !ffi
+  (check! e (equal want got) (cat label ": want " (format-sexp want) ", got " (format-sexp got))))
+
+;; Unwraps a success, or stops the suite with the runtime error.
+(def- need ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat "FAIL " label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Requires this error code.
+(def- refused! ((e Env) (label str) (code str) (r (pair sym any))) -> bool !ffi
+  (equal! e label code (if (eq (car r) 'ok) "ok" (rt/rterr-code (cdr r)))))
+
+;; Calls f on lo..hi in order.
+(def- (each-i !e) ((f (fn (i64) any !e)) (lo i64) (hi i64)) -> bool (!dyn !e)
+  (if (fx>= lo hi) t (progn (f lo) (each-i f (fx+ lo 1) hi))))
+
+;; Calls f on every element in order.
+(def- (each !e) ((f (fn (any) any !e)) (xs (list any))) -> bool (!dyn !e)
+  (if (null xs) t (progn (f (car xs)) (each f (cdr xs)))))
+
+;; ---- Dispatch and tensors ----
+
+;; Dispatches a verb that must succeed.
+(def- run! ((e Env) (st rt/RtState) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (need (rt/verb-dispatch (env-reg e) st verb args) verb))
+
+;; Dispatches a verb whose result is a tensor handle.
+(def- make! ((e Env) (st rt/RtState) (verb str) (args (list str))) -> str (!ffi !dyn)
+  (str (run! e st verb args)))
+
+;; Plans a bulk or checkpoint verb through the registry and executes the plan.
+(def- plan! ((e Env) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn !fs !fs-ro !io !try)
+  (let ((cmd (run! e st verb args)))
+    (if (s/starts-with verb "BULK_") (bulk/run-bulk-io! st cmd) (ckpt/run-checkpoint! st cmd))))
+
+;; Looks a handle up.
+(def- slot ((st rt/RtState) (h str)) -> rt/TensorSlot !ffi (need (rt/rt-tensor-get st (int h)) "handle"))
+
+;; Host address of a tensor.
+(def- ptr ((st rt/RtState) (h str)) -> i64 !ffi (rt/tensorslot-host-ptr (slot st h)))
+
+;; The bytes of a tensor.
+(def- bytes-of ((st rt/RtState) (h str)) -> str !ffi
+  (let ((x (slot st h))) (ffi-read-str (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x))))
+
+;; A zeroed tensor.
+(def- blank! ((st rt/RtState) (dt i64) (shape (list i64))) -> str !ffi
+  (str (rt/tensorslot-handle (need (rt/rt-tensor-alloc! st dt shape nil) "allocate"))))
+
+;; Stores one number as element i of the given dtype. BF16 and U8 take raw codes.
+(def- poke! ((p i64) (dt i64) (i i64) (v any)) -> any !ffi
+  (cond
+    ((fx= dt (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) v))
+    ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p (fx* i 2) v))
+    ((fx= dt (rt/DT-I64)) (ffi-write-i64 p (fx* i 8) v))
+    (t (ffi-write-u8 p i (fxand v 255)))))
+
+;; A tensor whose element i is (f i).
+(def- fill! ((st rt/RtState) (dt i64) (shape (list i64)) (f any)) -> str (!ffi !dyn)
+  (let* ((h (blank! st dt shape)) (p (ptr st h)))
+    (each-i (lambda ((i i64)) (poke! p dt i (f i))) 0 (rt/shape-numel shape))
+    h))
+
+;; Requires equal dtype, shape and bytes, possibly across sessions.
+(def- same! ((e Env) (label str) (sa rt/RtState) (a str) (sb rt/RtState) (b str)) -> bool !ffi
+  (let ((x (slot sa a)) (y (slot sb b)))
+    (equal! e (cat label " dtype") (rt/tensorslot-dtype x) (rt/tensorslot-dtype y))
+    (equal! e (cat label " shape") (rt/tensorslot-shape x) (rt/tensorslot-shape y))
+    (equal! e (cat label " bytes") 0
+            (t-memcmp (rt/tensorslot-host-ptr x) (rt/tensorslot-host-ptr y) (rt/tensorslot-nbytes x)))))
+
+;; Compares elements i.. of an F32 buffer with an oracle by value, so either zero matches either zero.
+(def- vals-from! ((label str) (p i64) (want any) (i i64) (n i64)) -> bool (!ffi !dyn)
+  (if (fx>= i n) t
+    (let (((g f64) (ffi-read-f32 p (fx* i 4))) ((w f64) (want i)))
+      (if (f64= g w) (vals-from! label p want (fx+ i 1) n)
+        (error (cat "FAIL " label " [" (str i) "]: want " (str w) ", got " (str g)))))))
+
+;; Compares a whole F32 tensor with an oracle.
+(def- vals! ((e Env) (label str) (st rt/RtState) (h str) (want any)) -> bool (!ffi !dyn)
+  (let ((x (slot st h)))
+    (equal! e (cat label " dtype") (rt/DT-F32) (rt/tensorslot-dtype x))
+    (vals-from! label (rt/tensorslot-host-ptr x) want 0 (rt/tensorslot-numel x))
+    (tick! e 0 (rt/tensorslot-numel x))))
+
+;; Compares integer elements with an oracle. read maps an index to the stored integer.
+(def- ints! ((e Env) (label str) (n i64) (read any) (want any)) -> bool (!ffi !dyn)
+  (each-i (lambda ((i i64))
+            (if (fx= (read i) (want i)) 0
+              (error (cat "FAIL " label " [" (str i) "]: want " (str (want i)) ", got " (str (read i))))))
+          0 n)
+  (tick! e 0 n))
+
+;; A comma separated shape argument.
+(def- dims ((xs (list i64))) -> str (string-join (map-str xs nil) ","))
+
+;; Decimal text of each integer.
+(def- map-str ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str (car xs)) acc))))
+
+;; Number of live tensors, from the RtState header.
+(def- live-count ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
+;; ---- Integer oracles ----
+
+;; 2^k as a float, for small k of either sign.
+(def- two^ ((k i64)) -> f64 (if (fx>= k 0) (f64 (fxshl 1 k)) (f64/ 1.0 (f64 (fxshl 1 (fx- 0 k))))))
+
+;; A byte read as signed.
+(def- s8 ((b i64)) -> i64 (if (fx< b 128) b (fx- b 256)))
+
+;; Activations are 0 or a power of two, so x * w never rounds, whatever w is.
+(def- x-int ((r i64) (k i64)) -> i64
+  (nth (fxand (fx+ (fx* r 5) (fx+ (fx* k 3) (fx/ k 11))) 7) '(0 1 -1 2 -2 4 -4 1)))
+
+;; Activation scale of row r: 1/2, 1 or 2.
+(def- x-scale ((r i64)) -> f64 (two^ (fx- r 1)))
+
+;; Rows of every activation matrix.
+(def- M () -> i64 3)
+;; Rows of every weight matrix.
+(def- N () -> i64 4)
+
+;; The F32 activations [M, k].
+(def- x-f32! ((st rt/RtState) (k i64)) -> str (!ffi !dyn)
+  (fill! st (rt/DT-F32) (list (M) k)
+         (lambda ((i i64)) (f64* (x-scale (fx/ i k)) (f64 (x-int (fx/ i k) (fxmod i k)))))))
+
+;; sum over k of x-int(r, k) * w(n, k).
+(def- dot-int ((w any) (r i64) (n i64) (k i64) (acc i64)) -> i64 !dyn
+  (if (fx= k 0) acc
+    (dot-int w r n (fx- k 1) (fx+ acc (fx* (x-int r (fx- k 1)) (w n (fx- k 1)))))))
+
+;; The exact product [M, N]: w gives integers and unit the value of 1 in weight row n.
+(def- product! ((st rt/RtState) (k i64) (w any) (unit any)) -> str (!ffi !dyn)
+  (fill! st (rt/DT-F32) (list (M) (N))
+         (lambda ((i i64))
+           (let ((r (fx/ i (N))) (n (fxmod i (N))))
+             (f64* (f64* (x-scale r) (unit n)) (f64 (dot-int w r n k 0)))))))
+
+;; Requires a product to equal the wanted one, element by element.
+(def- product=! ((e Env) (label str) (st rt/RtState) (want str) (got str)) -> bool (!ffi !dyn)
+  (let ((p (ptr st want)))
+    (equal! e (cat label " shape") (rt/tensorslot-shape (slot st want)) (rt/tensorslot-shape (slot st got)))
+    (vals! e label st got (lambda ((i i64)) (ffi-read-f32 p (fx* i 4))))))
+
+;; x[m, k] * w[n, k]^T from generic tensor verbs alone. SUM accumulates in f64 and rounds once.
+(def- ops-gemm! ((e Env) (st rt/RtState) (x str) (w str) (m i64) (n i64) (k i64)) -> str (!ffi !dyn)
+  (make! e st "SUM"
+         (list (make! e st "MUL" (list (make! e st "RESHAPE" (list x (dims (list m 1 k))))
+                                       (make! e st "RESHAPE" (list w (dims (list 1 n k))))))
+               "2")))
+
+;; Runs both W8A8 verbs on signed-byte operands. They must agree byte for byte.
+(def- w8a8! ((e Env) (label str) (st rt/RtState) (x str) (w str) (sx str) (sw str) (k i64)) -> str (!ffi !dyn)
+  (let ((ref (blank! st (rt/DT-F32) (list (M) (N)))) (out (blank! st (rt/DT-F32) (list (M) (N))))
+        (tail (list (str (M)) (str (N)) (str k))))
+    (run! e st "QUANT_W8A8_GEMM" (append (list x w sx sw ref) tail))
+    (run! e st "QUANT_W8A8_GEMM_FAST" (append (list x w sx sw out) tail))
+    (same! e (cat label " W8A8 fast and reference") st ref st out)
+    out))
+
+;; The signed-byte activations and their row scales.
+(def- x-i8! ((st rt/RtState) (k i64)) -> (pair str str) (!ffi !dyn)
+  (cons (fill! st (rt/DT-U8) (list (M) k) (lambda ((i i64)) (x-int (fx/ i k) (fxmod i k))))
+        (fill! st (rt/DT-F32) (list (M)) (lambda ((i i64)) (x-scale i)))))
+
+;; ---- 1. GGUF ----
+
+;; One quantized type: wire tag, name, lanes per block and weight columns.
+(struct Quant (tag i64) (name str) (lanes i64) (k i64))
+
+;; Every quantized type that io.gguf reads.
+(def- quants () -> (list Quant)
+  (list (make-quant 2 "q4_0" 32 64) (make-quant 3 "q4_1" 32 64) (make-quant 6 "q5_0" 32 64)
+        (make-quant 7 "q5_1" 32 64) (make-quant 8 "q8_0" 32 64) (make-quant 9 "q8_1" 32 64)
+        (make-quant 10 "q2_k" 256 256) (make-quant 11 "q3_k" 256 256) (make-quant 12 "q4_k" 256 256)
+        (make-quant 13 "q5_k" 256 256) (make-quant 14 "q6_k" 256 256) (make-quant 15 "q8_k" 256 256)))
+
+;; Unsigned code of lane i in block b. The first lanes hold the smallest, largest and middle code.
+(def- code ((b i64) (i i64) (radix i64)) -> i64
+  (cond
+    ((fx= i 0) 0)
+    ((fx= i 1) (fx- radix 1))
+    ((fx= i 2) (fx/ radix 2))
+    (t (fxmod (fx/ (fx+ (fx* (fx* i i) 7) (fx+ (fx* 131 i) (fx* 977 (fx+ b 3)))) 5) radix))))
+
+;; Scale or minimum code of group g. Group 0 holds the largest scale.
+(def- sub-code ((b i64) (g i64) (radix i64)) -> i64
+  (if (fx= g 0) (fx- radix 1) (fxmod (fx+ (fx* 29 g) (fx+ 11 (fx* 17 b))) radix)))
+
+;; Zero point of block b in the types that store a minimum per block.
+(def- zero-point ((b i64) (radix i64)) -> i64 (fxmod (fx+ 3 (fx* 5 b)) radix))
+
+;; Lane i of block b as an integer multiple of the block scale. K types store the minimum in units of twice that scale.
+(def- lane ((tag i64) (b i64) (i i64)) -> i64
+  (cond
+    ((fx= tag 2) (fx- (code b i 16) 8))
+    ((fx= tag 3) (fx- (code b i 16) (zero-point b 16)))
+    ((fx= tag 6) (fx- (code b i 32) 16))
+    ((fx= tag 7) (fx- (code b i 32) (zero-point b 32)))
+    ((fx= tag 10) (let ((g (fx/ i 16))) (fx- (fx* (sub-code b g 16) (code b i 4)) (fx* 2 (sub-code b (fx+ g 21) 16)))))
+    ((fx= tag 11) (fx* (fx- (sub-code b (fx/ i 16) 64) 32) (fx- (code b i 8) 4)))
+    ((or (fx= tag 12) (fx= tag 13))
+     (let ((g (fx/ i 32)))
+       (fx- (fx* (sub-code b g 64) (code b i (if (fx= tag 12) 16 32))) (fx* 2 (sub-code b (fx+ g 21) 64)))))
+    ((fx= tag 14) (fx* (s8 (sub-code b (fx/ i 16) 256)) (fx- (code b i 64) 32)))
+    (t (s8 (code b i 256)))))
+
+;; Blocks alternate between one and two times the scale of their row.
+(def- block-ratio ((q Quant) (k i64)) -> i64 (fx+ 1 (fxand (fx/ k (quant-lanes q)) 1)))
+
+;; Block that holds weight (n, k).
+(def- block-of ((q Quant) (n i64) (k i64)) -> i64
+  (fx+ (fx* n (fx/ (quant-k q) (quant-lanes q))) (fx/ k (quant-lanes q))))
+
+;; Weight (n, k) as an integer multiple of the scale of row n.
+(def- weight ((q Quant) (n i64) (k i64)) -> i64
+  (fx* (block-ratio q k) (lane (quant-tag q) (block-of q n k) (fxmod k (quant-lanes q)))))
+
+;; Scale of weight row n: 1/4, 1/2, 1 or 2.
+(def- row-unit ((n i64)) -> f64 (two^ (fx- n 2)))
+
+;; Byte j of a bit plane: cnt lanes, step apart from lane start + j * adv, each giving (code / drop) mod width.
+(def- plane-byte ((b i64) (at i64) (step i64) (cnt i64) (radix i64) (drop i64) (width i64) (place i64) (acc i64)) -> i64
+  (if (fx= cnt 0) acc
+    (plane-byte b (fx+ at step) step (fx- cnt 1) radix drop width (fx* place width)
+                (fx+ acc (fx* place (fxmod (fx/ (code b at radix) drop) width))))))
+
+;; n bytes from a byte generator.
+(def- gen-bytes ((f any) (i i64) (n i64) (out !strbuf)) -> str !dyn
+  (if (fx= i n) (strbuf-to-str out) (gen-bytes f (fx+ i 1) n (strbuf-push-byte! out (fxand (f i) 255)))))
+
+;; A bit plane of n bytes with one lane per byte step.
+(def- plane ((b i64) (start i64) (n i64) (step i64) (cnt i64) (radix i64) (drop i64) (width i64)) -> str !dyn
+  (gen-bytes (lambda ((j i64)) (plane-byte b (fx+ start j) step cnt radix drop width 1 0)) 0 n (strbuf-new n)))
+
+;; A binary16 word.
+(def- half ((x f64)) -> str (sub (bytes-u32 (f32->f16-bits x)) 0 2))
+
+;; The 12 bytes of eight 6-bit scales and eight 6-bit minima in Q4_K and Q5_K.
+(def- k45-scales ((b i64)) -> str !dyn
+  (gen-bytes
+    (lambda ((j i64))
+      (let* ((g (fxand j 3)) (lo (sub-code b g 64)) (hi (sub-code b (fx+ g 4) 64))
+             (mlo (sub-code b (fx+ g 21) 64)) (mhi (sub-code b (fx+ g 25) 64)))
+        (cond
+          ((fx< j 4) (fx+ lo (fx* 64 (fx/ hi 16))))
+          ((fx< j 8) (fx+ mlo (fx* 64 (fx/ mhi 16))))
+          (t (fx+ (fxmod hi 16) (fx* 16 (fxmod mhi 16)))))))
+    0 12 (strbuf-new 12)))
+
+;; The 12 bytes of sixteen 6-bit scales in Q3_K.
+(def- k3-scales ((b i64)) -> str !dyn
+  (gen-bytes
+    (lambda ((j i64))
+      (if (fx< j 8) (fx+ (fxmod (sub-code b j 64) 16) (fx* 16 (fxmod (sub-code b (fx+ j 8) 64) 16)))
+        (let ((g (fx- j 8)))
+          (fx+ (fx+ (fx/ (sub-code b g 64) 16) (fx* 4 (fx/ (sub-code b (fx+ g 4) 64) 16)))
+               (fx+ (fx* 16 (fx/ (sub-code b (fx+ g 8) 64) 16)) (fx* 64 (fx/ (sub-code b (fx+ g 12) 64) 16)))))))
+    0 12 (strbuf-new 12)))
+
+;; Sum of lanes [i, end) of a Q8_K block.
+(def- lane-sum ((b i64) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx= i end) acc (lane-sum b (fx+ i 1) end (fx+ acc (s8 (code b i 256))))))
+
+;; Little-endian 16-bit group sums of a Q8_K block.
+(def- k8-sums ((b i64)) -> str !dyn
+  (gen-bytes
+    (lambda ((j i64))
+      (let* ((g (fx/ j 2)) (v (fxand (lane-sum b (fx* g 16) (fx* (fx+ g 1) 16) 0) 65535)))
+        (if (fx= (fxand j 1) 0) v (fxshr v 8))))
+    0 32 (strbuf-new 32)))
+
+;; One block with scale d, in the GGML wire layout.
+(def- encode-block ((tag i64) (b i64) (d f64)) -> str !dyn
+  (let ((hd (half d)) (hm (half (f64* d 2.0))))
+    (cond
+      ((fx= tag 2) (cat hd (plane b 0 16 16 2 16 1 16)))
+      ((fx= tag 3) (cat hd (half (f64* d (f64 (fx- 0 (zero-point b 16))))) (plane b 0 16 16 2 16 1 16)))
+      ((or (fx= tag 6) (fx= tag 7))
+       (cat hd (if (fx= tag 6) "" (half (f64* d (f64 (fx- 0 (zero-point b 32))))))
+            (gen-bytes (lambda ((j i64)) (plane-byte b (fx* j 8) 1 8 32 16 2 1 0)) 0 4 (strbuf-new 4))
+            (plane b 0 16 16 2 32 1 16)))
+      ((fx= tag 8) (cat hd (plane b 0 32 0 1 256 1 256)))
+      ((fx= tag 9) (cat hd (half (f64* d (f64 (lane-sum b 0 32 0)))) (plane b 0 32 0 1 256 1 256)))
+      ((fx= tag 10)
+       (cat (gen-bytes (lambda ((g i64)) (fx+ (sub-code b g 16) (fx* 16 (sub-code b (fx+ g 21) 16))))
+                       0 16 (strbuf-new 16))
+            (plane b 0 32 32 4 4 1 4) (plane b 128 32 32 4 4 1 4) hd hm))
+      ((fx= tag 11)
+       (cat (plane b 0 32 32 8 8 4 2) (plane b 0 32 32 4 8 1 4) (plane b 128 32 32 4 8 1 4) (k3-scales b) hd))
+      ((or (fx= tag 12) (fx= tag 13))
+       (let ((radix (if (fx= tag 12) 16 32)))
+         (cat hd hm (k45-scales b) (if (fx= tag 12) "" (plane b 0 32 32 8 32 16 2))
+              (plane b 0 32 32 2 radix 1 16) (plane b 64 32 32 2 radix 1 16)
+              (plane b 128 32 32 2 radix 1 16) (plane b 192 32 32 2 radix 1 16))))
+      ((fx= tag 14)
+       (cat (plane b 0 64 64 2 64 1 16) (plane b 128 64 64 2 64 1 16) (plane b 0 32 32 4 64 16 4)
+            (plane b 128 32 32 4 64 16 4)
+            (gen-bytes (lambda ((g i64)) (sub-code b g 256)) 0 16 (strbuf-new 16)) hd))
+      (t (cat (bytes-u32 (f64->f32-bits d)) (plane b 0 256 0 1 256 1 256) (k8-sums b))))))
+
+;; The packed bytes of weight blocks b.. of one type.
+(def- encode-quant ((q Quant) (b i64) (acc (list str))) -> str !dyn
+  (let ((per-row (fx/ (quant-k q) (quant-lanes q))))
+    (if (fx= b (fx* (N) per-row)) (bytes-concat (reverse acc))
+      (let ((d (f64* (row-unit (fx/ b per-row)) (f64 (fx+ 1 (fxand (fxmod b per-row) 1))))))
+        (encode-quant q (fx+ b 1) (cons (encode-block (quant-tag q) b d) acc))))))
+
+;; Zero bytes that extend n to a multiple of 32.
+(def- pad32 ((n i64)) -> str !dyn
+  (let ((k (fxmod (fx- 32 (fxmod n 32)) 32))) (gen-bytes (lambda ((_i i64)) 0) 0 k (strbuf-new 32))))
+
+;; A complete GGUF v3 file with one [k, N] tensor per type, written without the module's own writer.
+(def- gguf-image ((qs (list Quant)) (off i64) (dir (list str)) (data (list str))) -> str !dyn
+  (if (null qs)
+    (let ((head (cat "GGUF" (bytes-u32 3) (bytes-u64 (length dir)) (bytes-u64 0) (bytes-concat (reverse dir)))))
+      (cat head (pad32 (len head)) (bytes-concat (reverse data))))
+    (let* ((q (car qs)) (name (quant-name q)) (body (encode-quant q 0 nil)) (full (cat body (pad32 (len body)))))
+      (gguf-image (cdr qs) (fx+ off (len full))
+                  (cons (cat (bytes-u64 (len name)) name (bytes-u32 2) (bytes-u64 (quant-k q)) (bytes-u64 (N))
+                             (bytes-u32 (quant-tag q)) (bytes-u64 off)) dir)
+                  (cons full data)))))
+
+;; A loaded type: its packed bytes, its F32 weights [N, k] and the exact product.
+(struct Loaded (q Quant) (raw str) (w str) (y str))
+
+;; Splits integer weights into v = 128 * hi + lo and adds the two W8A8 products.
+(def- w8a8-planes! ((e Env) (st rt/RtState) (q Quant) (y str)) -> bool (!ffi !dyn)
+  (let* ((k (quant-k q)) (x (x-i8! st k)) (name (quant-name q))
+         (lo (lambda ((i i64)) (fx- (fxmod (fx+ (weight q (fx/ i k) (fxmod i k)) 8256) 128) 64)))
+         (part (lambda ((f any) (mul f64))
+                 (w8a8! e name st (car x) (fill! st (rt/DT-U8) (list (N) k) f) (cdr x)
+                        (fill! st (rt/DT-F32) (list (N)) (lambda ((n i64)) (f64* mul (row-unit n)))) k)))
+         (hi (part (lambda ((i i64)) (fx/ (fx- (weight q (fx/ i k) (fxmod i k)) (lo i)) 128)) 128.0)))
+    (product=! e (cat name " W8A8 planes") st y (make! e st "ADD" (list (part lo 1.0) hi)))))
+
+;; The lanes of a Q8 type are signed bytes, so the loaded blocks feed W8A8 unchanged, -128 included. Each step takes
+;; block j of every row with its own scale.
+(def- q8-direct! ((e Env) (st rt/RtState) (q Quant) (raw str) (x (pair str str)) (y str) (j i64) (acc str)) -> bool
+    (!ffi !dyn)
+  (let* ((width (quant-lanes q)) (per (fx/ (quant-k q) width)) (head (if (fx= (quant-tag q) 8) 2 4))
+         (size (fx/ (rt/tensorslot-nbytes (slot st raw)) (fx* (N) per))) (p (ptr st raw)))
+    (if (fx= j per) (product=! e (cat (quant-name q) " bytes in W8A8") st y acc)
+      (let* ((cut (make! e st "SLICE" (list (car x) "1" (str (fx* j width)) (str (fx* (fx+ j 1) width)))))
+             (w (fill! st (rt/DT-U8) (list (N) width)
+                       (lambda ((i i64))
+                         (ffi-read-u8 p (fx+ (fx* size (fx+ (fx* (fx/ i width) per) j)) (fx+ head (fxmod i width)))))))
+             (sw (fill! st (rt/DT-F32) (list (N))
+                        (lambda ((r i64)) (f64* (row-unit r) (f64 (block-ratio q (fx* j width)))))))
+             (part (w8a8! e (quant-name q) st cut w (cdr x) sw width)))
+        (q8-direct! e st q raw x y (fx+ j 1)
+                    (if (equal acc "") part (make! e st "ADD" (list acc part))))))))
+
+;; bf16 weights: both casts agree, and three products agree on the rounded weights.
+(def- bf16-weights! ((e Env) (st rt/RtState) (name str) (x str) (w str) (k i64)) -> str (!ffi !dyn)
+  (let* ((xb (make! e st "CPU_BF16_CAST_FROM_F32" (list x))) (wb (make! e st "CPU_BF16_CAST_FROM_F32" (list w)))
+         (want (ops-gemm! e st x (make! e st "CPU_BF16_CAST_TO_F32" (list wb)) (M) (N) k))
+         (got (make! e st "CPU_BF16_GEMM_FAST" (list xb wb "0" "1"))))
+    (same! e (cat name " bf16 cast") st wb st (make! e st "CAST" (list "bf16" w)))
+    (product=! e (cat name " bf16 fast") st want got)
+    (product=! e (cat name " bf16 packed") st want
+               (make! e st "CPU_BF16_GEMM_PACKED" (list xb (make! e st "CPU_BF16_WPACK" (list wb)))))
+    (product=! e (cat name " bf16 fast GEMV") st (make! e st "SLICE" (list want "0" "0" "1"))
+               (make! e st "CPU_BF16_GEMM_FAST" (list (make! e st "SLICE" (list xb "0" "0" "1")) wb "0" "1")))
+    got))
+
+;; Encodes, decodes and multiplies F32 weights in one FP4 format. Returns the tensors: codes, block scales, decoded
+;; weights, product and, for NVFP4, the macro-scale.
+(def- fp4-run! ((e Env) (st rt/RtState) (fmt str) (block i64) (x str) (w str) (k i64)) -> (list str) (!ffi !dyn)
+  (let* ((q (blank! st (rt/DT-U8) (list (N) (fx/ k 2)))) (sc (blank! st (rt/DT-U8) (list (N) (fx/ k block))))
+         (macro (if (fx= block 16) (list (blank! st (rt/DT-F32) (list 1))) nil)) (packed (cons q (cons sc macro)))
+         (back (blank! st (rt/DT-F32) (list (N) k))) (y (blank! st (rt/DT-F32) (list (M) (N))))
+         (nk (list (str (N)) (str k))) (verb (lambda ((op str)) (cat "QUANT_" fmt op))))
+    (run! e st (verb "_ENCODE") (cons w (append packed nk)))
+    (run! e st (verb "_DECODE") (append packed (cons back nk)))
+    (run! e st (verb "_GEMM") (cons x (append packed (cons y (cons (str (M)) nk)))))
+    (cons q (cons sc (cons back (cons y macro))))))
+
+;; Re-encodes the F32 weights as an FP4 format. Its product must equal the generic one on the decoded weights.
+(def- fp4! ((e Env) (st rt/RtState) (fmt str) (block i64) (x str) (w str) (k i64)) -> bool (!ffi !dyn)
+  (let ((r (fp4-run! e st fmt block x w k)))
+    (product=! e (cat fmt " product") st (ops-gemm! e st x (nth 2 r) (M) (N) k) (nth 3 r))))
+
+;; Columns of the exact FP4 weights: 8 MXFP4 blocks or 16 NVFP4 blocks in all.
+(def- FP4-K () -> i64 64)
+
+;; E2M1 code of lane i in block b. Any 16 lanes in a row hold all 16 codes, so every block reaches 6 and holds -0.
+(def- fp4-code ((b i64) (i i64)) -> i64 (fxand (fx+ (fx* 5 i) (fx* 3 b)) 15))
+
+;; Scale byte of block b, different in every block. NVFP4 block 0 holds 126, the largest one, which fixes the
+;; macro-scale at 3/16. That is no power of two, so an encoder that rounds the macro-scale to one fails.
+(def- fp4-scale-byte ((block i64) (b i64)) -> i64
+  (cond ((fx= block 32) (fx+ 124 b)) ((fx= b 0) 126) (t (fx+ 80 (fxmod (fx* 11 b) 46)))))
+
+;; Scale of block b in sixteenths: 2^(byte - 127) for MXFP4, or the E4M3 value of the byte times 3/16 for NVFP4.
+(def- fp4-scale-int ((block i64) (b i64)) -> i64
+  (let ((c (fp4-scale-byte block b)))
+    (if (fx= block 32) (fxshl 1 (fx- c 123)) (fx* 3 (fxshl (fx+ 8 (fxand c 7)) (fx- (fxshr c 3) 10))))))
+
+;; Weights [N, FP4-K]: the magnitude that mags lists for the code of each lane, times its block scale and unit.
+(def- fp4-weights! ((st rt/RtState) (block i64) (mags (list i64)) (unit f64)) -> str (!ffi !dyn)
+  (fill! st (rt/DT-F32) (list (N) (FP4-K))
+         (lambda ((i i64))
+           (let* ((b (fx/ i block)) (c (fp4-code b (fxmod i block))))
+             (f64* (if (fx< c 8) unit (f64- 0.0 unit)) (f64 (fx* (nth (fxand c 7) mags) (fp4-scale-int block b))))))))
+
+;; Requires the packed codes and scale bytes that the format defines. codes maps a lane magnitude to its code.
+(def- fp4-bytes! ((e Env) (label str) (st rt/RtState) (block i64) (codes (list i64)) (q str) (sc str)) -> bool
+    (!ffi !dyn)
+  (let ((qp (ptr st q)) (sp (ptr st sc))
+        (nib (lambda ((i i64))
+               (let ((c (fp4-code (fx/ i block) (fxmod i block)))) (fx+ (fxand c 8) (nth (fxand c 7) codes))))))
+    (ints! e (cat label " packed bytes") (fx/ (fx* (N) (FP4-K)) 2) (lambda ((j i64)) (ffi-read-u8 qp j))
+           (lambda ((j i64)) (fx+ (nib (fx* j 2)) (fx* 16 (nib (fx+ (fx* j 2) 1))))))
+    (ints! e (cat label " scale bytes") (fx/ (fx* (N) (FP4-K)) block) (lambda ((b i64)) (ffi-read-u8 sp b))
+           (lambda ((b i64)) (fp4-scale-byte block b)))))
+
+;; Weights that the format holds exactly must give the bytes, decoded weights and f64 product of the integer oracle.
+;; Weights halfway between two codes must take the even one.
+(def- fp4-exact! ((e Env) (st rt/RtState) (fmt str) (block i64)) -> bool (!ffi !dyn)
+  (let* ((k (FP4-K)) (x (x-f32! st k)) (halves '(0 1 2 3 4 6 8 12))
+         (w (fp4-weights! st block halves 0.03125)) (r (fp4-run! e st fmt block x w k))
+         (ties (fp4-run! e st fmt block x (fp4-weights! st block '(1 3 5 7 10 14 20 24) 0.015625) k))
+         (wi (lambda ((n i64) (j i64))
+               (let* ((i (fx+ (fx* n k) j)) (b (fx/ i block)) (c (fp4-code b (fxmod i block))))
+                 (fx* (if (fx< c 8) 1 -1) (fx* (nth (fxand c 7) halves) (fp4-scale-int block b)))))))
+    (fp4-bytes! e (cat fmt " exact") st block '(0 1 2 3 4 5 6 7) (nth 0 r) (nth 1 r))
+    (fp4-bytes! e (cat fmt " ties") st block '(0 2 2 4 4 6 6 7) (nth 0 ties) (nth 1 ties))
+    (same! e (cat fmt " exact decoded weights") st w st (nth 2 r))
+    (vals! e (cat fmt " exact product") st (nth 3 r)
+           (lambda ((i i64))
+             (let ((m (fx/ i (N)))) (f64* (f64* (x-scale m) 0.03125) (f64 (dot-int wi m (fxmod i (N)) k 0))))))
+    (if (fx= block 16) (vals! e (cat fmt " macro-scale") st (nth 4 r) (lambda ((_i i64)) 0.1875)) t)))
+
+;; Q4_0 and Q4_1 carry over to INT4 groups of 32: same codes, zero point per block, same scale.
+(def- int4! ((e Env) (st rt/RtState) (q Quant) (x str) (y str)) -> bool (!ffi !dyn)
+  (let* ((k (quant-k q)) (g (fx/ k 32)) (nib (fx= (quant-tag q) 2))
+         (codes (fill! st (rt/DT-U8) (list (N) k)
+                       (lambda ((i i64)) (code (block-of q (fx/ i k) (fxmod i k)) (fxmod i 32) 16))))
+         (packed (blank! st (rt/DT-U8) (list (N) (fx/ k 2)))) (back (blank! st (rt/DT-U8) (list (N) k)))
+         (z (fill! st (rt/DT-U8) (list (N) g) (lambda ((b i64)) (if nib 8 (zero-point b 16)))))
+         (sc (fill! st (rt/DT-F32) (list (N) g)
+                    (lambda ((b i64)) (f64* (row-unit (fx/ b g)) (f64 (block-ratio q (fx* 32 (fxmod b g))))))))
+         (out (blank! st (rt/DT-F32) (list (M) (N)))))
+    (run! e st "QUANT_INT4_PACK" (list codes packed (str (N)) (str k) "32"))
+    (run! e st "QUANT_INT4_UNPACK" (list packed back (str (N)) (str k) "32"))
+    (same! e (cat (quant-name q) " INT4 repack") st codes st back)
+    (run! e st "QUANT_INT4_GEMM" (list x packed z sc out (str (M)) (str (N)) (str k) "32"))
+    (product=! e (cat (quant-name q) " INT4 product") st y out)))
+
+;; Loads one type both ways, checks every element, and runs the weights through every kernel family.
+(def- gguf-type! ((e Env) (st rt/RtState) (file str) (q Quant)) -> Loaded (!ffi !dyn)
+  (let* ((name (quant-name q)) (k (quant-k q))
+         (raw (make! e st "GGUF_LOAD" (list file name)))
+         (wire (make! e st "GGUF_LOAD_DEQUANT_F32" (list file name)))
+         (w (make! e st "RESHAPE" (list wire (dims (list (N) k)))))
+         (x (x-f32! st k))
+         (y (product! st k (lambda ((n i64) (j i64)) (weight q n j)) row-unit)))
+    (equal! e (cat name " packed bytes") t (equal (encode-quant q 0 nil) (bytes-of st raw)))
+    (equal! e (cat name " file order shape") (list k (N)) (rt/tensorslot-shape (slot st wire)))
+    (vals! e (cat name " dequantized") st w
+           (lambda ((i i64)) (f64* (row-unit (fx/ i k)) (f64 (weight q (fx/ i k) (fxmod i k))))))
+    (product=! e (cat name " ops product") st y (ops-gemm! e st x w (M) (N) k))
+    (product=! e (cat name " F32 GEMM") st y (make! e st "CPU_MT_GEMM_F32" (list x w "0" "1")))
+    (product=! e (cat name " F32 GEMV") st (make! e st "SLICE" (list y "0" "0" "1"))
+               (make! e st "CPU_MT_GEMM_F32" (list (make! e st "SLICE" (list x "0" "0" "1")) w "0" "1")))
+    (w8a8-planes! e st q y)
+    (bf16-weights! e st name x w k)
+    (fp4! e st "MXFP4" 32 x w k)
+    (fp4! e st "NVFP4" 16 x w k)
+    (if (fx<= (quant-tag q) 3) (int4! e st q x y) t)
+    (if (member (quant-tag q) '(8 9 15)) (q8-direct! e st q raw (x-i8! st k) y 0 "") t)
+    (make-loaded q raw w y)))
+
+;; Saves (name . handle) rows as one safetensors file and returns its byte count.
+(def- st-save! ((e Env) (st rt/RtState) (path str) (rows (list (pair str str)))) -> any (!ffi !dyn)
+  (let ((id (run! e st "ST_SAVE_BEGIN" (list path))))
+    (each (lambda ((r any)) (run! e st "ST_SAVE_ADD" (list id (car r) (cdr r)))) rows)
+    (run! e st "ST_SAVE_COMMIT" (list id))))
+
+;; Opens a safetensors file and returns its id.
+(def- st-open! ((e Env) (st rt/RtState) (path str)) -> str (!ffi !dyn)
+  (car (s/split-ws (run! e st "ST_OPEN" (list path)))))
+
+;; Reloads one type from safetensors, NPY, NPZ and GGUF into another session and multiplies there.
+(def- gguf-reload! ((e Env) (st rt/RtState) (to rt/RtState) (fid str) (gid str) (x Loaded)) -> bool (!ffi !dyn)
+  (let* ((q (loaded-q x)) (name (quant-name q)) (k (quant-k q)) (w (loaded-w x)) (raw (loaded-raw x))
+         (npy (cat name ".npy"))
+         (st-w (make! e to "ST_LOAD" (list fid (cat name ".f32") "f32")))
+         (npz-w (make! e to "NPZ_LOAD" (list "quants.npz" name))))
+    (run! e st "NPY_SAVE" (list npy raw))
+    (same! e (cat name " packed via NPY") st raw to (make! e to "NPY_LOAD" (list npy)))
+    (run! e st "NPY_SAVE" (list npy w))
+    (same! e (cat name " F32 via NPY") st w to (make! e to "NPY_LOAD" (list npy)))
+    (same! e (cat name " packed via safetensors") st raw to (make! e to "ST_LOAD" (list fid (cat name ".raw") "raw")))
+    (same! e (cat name " F32 via safetensors") st w to st-w)
+    (same! e (cat name " F32 via NPZ") st w to npz-w)
+    (same! e (cat name " F32 via GGUF") st w to (make! e to "GGUF_LOAD_DEQUANT_F32" (list gid name)))
+    (same! e (cat name " product after safetensors") st (loaded-y x)
+           to (make! e to "CPU_MT_GEMM_F32" (list (x-f32! to k) st-w "0" "1")))
+    (same! e (cat name " product after NPZ") st (loaded-y x) to (ops-gemm! e to (x-f32! to k) npz-w (M) (N) k))
+    (if (or (fx= (quant-tag q) 2) (fx= (quant-tag q) 8))
+      (let ((again (cat name ".again")))
+        (same! e (cat name " packed via GGUF") st raw to (make! e to "GGUF_LOAD" (list gid again)))
+        (same! e (cat name " requantized file") st (make! e st "RESHAPE" (list w (dims (list k (N)))))
+               to (make! e to "GGUF_LOAD_DEQUANT_F32" (list gid again))))
+      (refused! e (cat name " has no GGUF writer") "ERR_INVALID_ARG"
+                (rt/verb-dispatch (env-reg e) st "GGUF_SAVE"
+                                  (list "refused.gguf" "--quant" "w" raw name (dims (list k (N)))))))))
+
+;; Pushes the elements of xs onto acc, the last one on top.
+(def- push-all ((xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) acc (push-all (cdr xs) (cons (car xs) acc))))
+
+;; Joins the lists (f x) of every x in order. acc holds the elements so far in reverse and starts as nil.
+(def- gather-rows ((f any) (xs (list any)) (acc (list any))) -> (list any) !dyn
+  (if (null xs) (reverse acc) (gather-rows f (cdr xs) (push-all (f (car xs)) acc))))
+
+;; All of section 1. Two sessions share only files.
+(def- gguf-suite! ((e Env)) -> bool (!ffi !dyn !fs)
+  (let* ((st (rt/rt-state-new 4)) (to (rt/rt-state-new 1)) (qs (quants)))
+    (fp4-exact! e st "MXFP4" 32)
+    (fp4-exact! e st "NVFP4" 16)
+    (bytes-write-file (gguf-image qs 0 nil nil) "quants.gguf" 384)
+    (let* ((file (make! e st "GGUF_OPEN" (list "quants.gguf")))
+           (xs (gather-rows (lambda ((q any)) (list (gguf-type! e st file q))) qs nil)))
+      (equal! e "GGUF type inventory" (gather-rows (lambda ((q any)) (list (quant-name q))) qs nil)
+              (run! e st "GGUF_LIST" (list file)))
+      (st-save! e st "quants.safetensors"
+                (gather-rows (lambda ((x any))
+                               (let ((name (quant-name (loaded-q x))))
+                                 (list (cons (cat name ".raw") (loaded-raw x)) (cons (cat name ".f32") (loaded-w x)))))
+                             xs nil))
+      (run! e st "NPZ_SAVE"
+            (cons "quants.npz" (gather-rows (lambda ((x any)) (list (quant-name (loaded-q x)) (loaded-w x))) xs nil)))
+      (run! e st "GGUF_SAVE"
+            (append (cons "again.gguf"
+                          (gather-rows (lambda ((x any)) (list (quant-name (loaded-q x)) (loaded-w x))) xs nil))
+                    (list "--quant" "q4_0.again" (loaded-raw (nth 0 xs)) "q4_0" (dims (list 64 (N)))
+                          "--quant" "q8_0.again" (loaded-raw (nth 4 xs)) "q8_0" (dims (list 64 (N))))))
+      (let ((fid (st-open! e to "quants.safetensors")) (gid (make! e to "GGUF_OPEN" (list "again.gguf"))))
+        (each (lambda ((x any)) (gguf-reload! e st to fid gid x)) xs)))
+    (close! e st)
+    (close! e to)))
+
+;; Tears a session down.
+(def- close! ((e Env) (st rt/RtState)) -> bool !ffi
+  (need (io/io-teardown-all! st) "teardown")
+  (equal! e "destroy session" 0 (rt/rt-state-destroy! st)))
+
+;; ---- 2. Safetensors W4 ----
+
+;; Columns of the W4 weights.
+(def- W4-K () -> i64 256)
+
+;; Quarter-step weight (n, k) in segments of 32. Each segment reaches +-28 quarters, so its scale is exact.
+(def- w4-raw ((n i64) (k i64)) -> i64
+  (let ((i (fxmod k 32)))
+    (fx* (fxshl 1 (w4-exp n (fx/ k 32)))
+         (cond ((fx= i 0) 28) ((fx= i 1) -28)
+               (t (fx- (fxmod (fx+ (fx* (fx* i i) 5) (fx+ (fx* 13 k) (fx* 7 n))) 57) 28))))))
+
+;; Exponent of one segment. The largest one in 128 columns is 2 + n + 4 * block, so all eight (row, block) scales
+;; differ, while the scales of smaller groups also change inside a block.
+(def- w4-exp ((n i64) (seg i64)) -> i64
+  (fx+ 2 (fx- (fx+ n (fx* 4 (fx/ seg 4))) (fxmod (fx+ n seg) 3))))
+
+;; Largest exponent among segments [seg, end) of row n, which decides the scale of a group.
+(def- w4-max ((n i64) (seg i64) (end i64) (best i64)) -> i64
+  (if (fx= seg end) best
+    (let ((x (w4-exp n seg))) (w4-max n (fx+ seg 1) end (if (fx> x best) x best)))))
+
+;; Scale exponent of the group of g columns that holds (n, k).
+(def- w4-group-exp ((n i64) (k i64) (g i64)) -> i64
+  (let ((seg (fx* (fx/ k g) (fx/ g 32)))) (w4-max n seg (fx+ seg (fx/ g 32)) 0)))
+
+;; a / b rounded to nearest, ties to even, for b > 0.
+(def- div-rne ((a i64) (b i64)) -> i64
+  (let* ((off (fx* b 1024)) (q (fx- (fx/ (fx+ a off) b) 1024)) (r (fx- a (fx* q b))) (two (fx* r 2)))
+    (if (or (fx> two b) (and (fx= two b) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
+
+;; The signed code that quantizing (n, k) in groups of g must produce.
+(def- w4-code ((g i64) (n i64) (k i64)) -> i64 (div-rne (w4-raw n k) (fx* 4 (fxshl 1 (w4-group-exp n k g)))))
+
+;; Nibble i of packed bytes, even element low.
+(def- nibble ((p i64) (i i64)) -> i64 !ffi (fxand 15 (fxshr (ffi-read-u8 p (fx/ i 2)) (fx* 4 (fxand i 1)))))
+
+;; The nibble that the tiled W4T layout stores for (r, c) in a matrix of one tile row and two tile columns.
+(def- tiled-nibble ((p i64) (r i64) (c i64)) -> i64 !ffi
+  (let* ((local (fxmod c 128)) (tile (fx+ (fx* (fx/ r 8) 2) (fx/ c 128)))
+         (word (fx+ (fx* tile 128) (fx+ (fx* 4 (fx+ (fx* (fxmod r 8) 4) (fx/ (fxmod local 8) 2))) (fx/ local 32)))))
+    (fxand 15 (fxshr (ffi-read-u32 p (fx* word 4)) (fx+ (fx* 16 (fxand c 1)) (fx* 4 (fx/ (fxmod c 32) 8)))))))
+
+;; Expands packed codes to F32 with generic verbs: (code - 8) * scale.
+(def- w4-dequant! ((e Env) (st rt/RtState) (codes str) (scales str) (g i64)) -> str (!ffi !dyn)
+  (let ((u (blank! st (rt/DT-U8) (list (N) (W4-K)))) (groups (fx/ (W4-K) g)))
+    (run! e st "QUANT_INT4_UNPACK" (list codes u (str (N)) (str (W4-K)) (str g)))
+    (make! e st "RESHAPE"
+           (list (make! e st "MUL"
+                        (list (make! e st "RESHAPE"
+                                     (list (make! e st "SUB_SCALAR" (list (make! e st "CAST" (list "f32" u)) "8"))
+                                           (dims (list (N) groups g))))
+                              (make! e st "RESHAPE" (list scales (dims (list (N) groups 1))))))
+                 (dims (list (N) (W4-K)))))))
+
+;; Signed codes as bytes: two's complement, or their E4M3 encoding.
+(def- w4-bytes! ((st rt/RtState) (codes str) (e4m3 bool)) -> str (!ffi !dyn)
+  (let ((p (ptr st codes)))
+    (fill! st (rt/DT-U8) (list (N) (W4-K))
+           (lambda ((i i64)) (let ((v (fx- (nibble p i) 8))) (if e4m3 (fp8/encode-e4m3 (f64 v)) v))))))
+
+;; Sums W8A8 products over the groups, since W8A8 takes one scale per weight row.
+(def- w4-w8a8! ((e Env) (st rt/RtState) (x (pair str str)) (w str) (scales str) (g i64) (j i64) (acc str)) -> str
+    (!ffi !dyn)
+  (if (fx= (fx* j g) (W4-K)) acc
+    (let* ((lo (str (fx* j g))) (hi (str (fx* (fx+ j 1) g)))
+           (cut (lambda ((h str)) (make! e st "SLICE" (list h "1" lo hi))))
+           (sw (make! e st "RESHAPE" (list (make! e st "SLICE" (list scales "1" (str j) (str (fx+ j 1)))) (str (N)))))
+           (y (w8a8! e "W4 group" st (cut (car x)) (cut w) (cdr x) sw g)))
+      (w4-w8a8! e st x w scales g (fx+ j 1) (if (equal acc "") y (make! e st "ADD" (list acc y)))))))
+
+;; FP8 block scales cover 128 columns, so groups of 128 map one to one. Block 1 of the activations holds x / 8 at 8
+;; times the scale of block 0, so all six activation scales differ too and the product stays the same.
+(def- w4-fp8! ((e Env) (st rt/RtState) (x (pair str str)) (codes str) (scales str) (y str)) -> bool (!ffi !dyn)
+  (let* ((xp (ptr st (car x)))
+         (a (fill! st (rt/DT-U8) (list (M) (W4-K))
+                   (lambda ((i i64))
+                     (let ((shrink (two^ (fx* -3 (fx/ (fxmod i (W4-K)) 128)))))
+                       (fp8/encode-e4m3 (f64* shrink (f64 (s8 (ffi-read-u8 xp i)))))))))
+         (sa (fill! st (rt/DT-F32) (list (M) 2)
+                    (lambda ((i i64)) (f64* (x-scale (fx/ i 2)) (two^ (fx* 3 (fxand i 1)))))))
+         (args (list a (w4-bytes! st codes t) sa scales (str (M)) (str (N)) (str (W4-K)) "NT")))
+    (product=! e "W4 as FP8 blocks, fast" st y (make! e st "FP8_GEMM_CPU_FAST" args))
+    (product=! e "W4 as FP8 blocks, reference" st y (make! e st "FP8_GEMM_CPU" args))))
+
+;; Rows 1..3 of one half of the columns, quantized alone, equal that window of the full load.
+(def- w4-slice! ((e Env) (st rt/RtState) (fid str) (name str) (codes str) (scales str) (g i64)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/tensorslot-dtype (slot st scales))) (per (fx/ 128 g))
+         (c (blank! st (rt/DT-U8) (list 2 64))) (sc (blank! st dt (list 2 per)))
+         (cut (lambda ((h str) (lo i64) (hi i64))
+                (make! e st "SLICE" (list (make! e st "SLICE" (list h "0" "1" "3")) "1" (str lo) (str hi))))))
+    (run! e st "ST_LOAD_QUANT_W4_SLICE" (list fid c sc (str g) "1" "2" "128" "128" name))
+    (same! e "W4 slice codes" st (cut codes 64 128) st c)
+    (same! e "W4 slice scales" st (cut scales per (fx* per 2)) st sc)))
+
+;; Loads one source tensor in groups of g and compares codes, scales, tiling and every product.
+(def- w4-case! ((e Env) (st rt/RtState) (fid str) (name str) (g i64) (scale-dt i64)) -> bool (!ffi !dyn)
+  (let* ((k (W4-K)) (groups (fx/ k g)) (label (cat "W4 " name " G" (str g)))
+         (pk (blank! st (rt/DT-U32) (list 512))) (codes (blank! st (rt/DT-U8) (list (N) (fx/ k 2))))
+         (sc (blank! st scale-dt (list (N) groups))) (z (fill! st (rt/DT-U8) (list (N) groups) (lambda ((_i i64)) 8)))
+         (want (lambda ((i i64)) (fx+ 8 (w4-code g (fx/ i k) (fxmod i k)))))
+         (y (product! st k
+                      (lambda ((n i64) (j i64)) (fx* (fxshl 1 (w4-group-exp n j g)) (w4-code g n j)))
+                      (lambda ((_n i64)) 1.0)))
+         (x (x-f32! st k)) (xi (x-i8! st k)) (out (blank! st (rt/DT-F32) (list (M) (N)))))
+    (run! e st "ST_LOAD_QUANT_W4" (list fid pk sc codes (str g) name))
+    (let* ((scales (make! e st "CAST" (list "f32" sc))) (w (w4-dequant! e st codes scales g))
+           (cp (ptr st codes)) (pp (ptr st pk)))
+      (ints! e (cat label " codes") (fx* (N) k) (lambda ((i i64)) (nibble cp i)) want)
+      (ints! e (cat label " tiled codes") (fx* 16 k) (lambda ((i i64)) (tiled-nibble pp (fx/ i k) (fxmod i k)))
+             (lambda ((i i64)) (if (fx< i (fx* (N) k)) (want i) 0)))
+      (vals! e (cat label " scales") st scales
+             (lambda ((i i64)) (two^ (w4-group-exp (fx/ i groups) (fx* g (fxmod i groups)) g))))
+      (product=! e (cat label " ops product") st y (ops-gemm! e st x w (M) (N) k))
+      (product=! e (cat label " F32 GEMM") st y (make! e st "CPU_MT_GEMM_F32" (list x w "0" "1")))
+      (product=! e (cat label " bf16") st y (bf16-weights! e st label x w k))
+      (run! e st "QUANT_INT4_GEMM" (list x codes z scales out (str (M)) (str (N)) (str k) (str g)))
+      (product=! e (cat label " INT4") st y out)
+      (product=! e (cat label " W8A8 groups") st y (w4-w8a8! e st xi (w4-bytes! st codes nil) scales g 0 ""))
+      (if (fx= g 128) (w4-fp8! e st xi codes scales y) t)
+      (w4-slice! e st fid name codes sc g)
+      (w4-reload! e st label (list pk codes sc)))))
+
+;; Packed codes, row-major codes and scales survive their own safetensors file.
+(def- w4-reload! ((e Env) (st rt/RtState) (label str) (hs (list str))) -> bool (!ffi !dyn)
+  (st-save! e st "w4.safetensors" (list (cons "pk" (nth 0 hs)) (cons "codes" (nth 1 hs)) (cons "scales" (nth 2 hs))))
+  (let ((fid (st-open! e st "w4.safetensors")))
+    (each-i (lambda ((i i64))
+              (same! e (cat label " saved") st (nth i hs) st (make! e st "ST_LOAD" (list fid (cat "#" (str i)) "raw"))))
+            0 3)
+    (run! e st "ST_CLOSE" (list fid))
+    t))
+
+;; All of section 2: three source dtypes, three group sizes and both scale dtypes.
+(def- w4-suite! ((e Env)) -> bool (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 4)) (k (W4-K))
+         (f (fill! st (rt/DT-F32) (list (N) k) (lambda ((i i64)) (f64/ (f64 (w4-raw (fx/ i k) (fxmod i k))) 4.0)))))
+    (st-save! e st "weights.safetensors"
+              (list (cons "f32" f) (cons "bf16" (make! e st "CPU_BF16_CAST_FROM_F32" (list f)))
+                    (cons "f16" (make! e st "CAST" (list "f16" f)))))
+    (let ((fid (st-open! e st "weights.safetensors")))
+      (each (lambda ((name any))
+              (each (lambda ((g any))
+                      (w4-case! e st fid name g (rt/DT-F32))
+                      (w4-case! e st fid name g (rt/DT-F16)))
+                    '(32 64 128)))
+            '("f32" "bf16" "f16")))
+    (close! e st)))
+
+;; ---- 3. bf16 and FP8 ----
+
+;; Views a tensor through DLPack. The view is borrowed, shares the address and shows the same bytes.
+(def- dlpack! ((e Env) (st rt/RtState) (label str) (h str) (version str)) -> bool (!ffi !dyn)
+  (let* ((id (make! e st "DLPACK_EXPORT" (list h version))) (view (run! e st "DLPACK_IMPORT" (list id)))
+         (v (str (rt/tensorslot-handle view))))
+    (same! e (cat label " via DLPack " version) st h st v)
+    (check! e (and (rt/tensorslot-borrowed view) (fx= (rt/tensorslot-host-ptr view) (ptr st h)))
+            (cat label " DLPack view shares storage"))
+    (run! e st "DLPACK_RELEASE" (list v))
+    (run! e st "DLPACK_RELEASE" (list id))
+    t))
+
+;; Copies a tensor into another session through a named segment and returns its handle there.
+(def- shm! ((e Env) (st rt/RtState) (to rt/RtState) (label str) (h str)) -> str (!ffi !dyn)
+  (let* ((name (cat "/alien_ml_qpar_" (env-tag e)))
+         (a (make! e st "SHM_CREATE" (list name (str (rt/tensorslot-nbytes (slot st h)))))))
+    (unwind-protect
+      (progn
+        (run! e st "SHM_EXPORT" (list a h))
+        (let* ((b (make! e to "SHM_ATTACH" (list name)))
+               (got (str (rt/tensorslot-handle (run! e to "SHM_IMPORT" (list b))))))
+          (same! e (cat label " via SHM") st h to got)
+          (run! e st "SHM_CLOSE" (list a))
+          (run! e to "SHM_CLOSE" (list b))
+          got))
+      (run! e st "SHM_UNLINK" (list name)))))
+
+;; Sends one tensor through every transport and returns the shared-memory copy in the second session.
+(def- routes! ((e Env) (st rt/RtState) (to rt/RtState) (label str) (h str)) -> str (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((x (slot st h)) (dt (rt/tensorslot-dtype x)) (live (live-count st)))
+    (st-save! e st "route.safetensors" (list (cons "x" h)))
+    (let ((fid (st-open! e to "route.safetensors")))
+      (same! e (cat label " via safetensors raw") st h to (make! e to "ST_LOAD" (list fid "x" "raw")))
+      (same! e (cat label " via safetensors dtype") st h to (make! e to "ST_LOAD" (list fid "x" (rt/dtype-to-str dt))))
+      (run! e to "ST_CLOSE" (list fid)))
+    (dlpack! e st label h "0.8")
+    (dlpack! e st label h "1.0")
+    (need (plan! e st "CKPT_SAVE" (list "route.ckpt" "1" "0" "" h)) "checkpoint")
+    (same! e (cat label " via checkpoint") st h
+           to (str (car (get (need (plan! e to "CKPT_LOAD" (list "route.ckpt")) "restore") "handles"))))
+    (need (plan! e st "BULK_FILE_WRITE" (list h "route.bin" "0")) "bulk write")
+    (let ((b (blank! to dt (rt/tensorslot-shape x))))
+      (need (plan! e to "BULK_FILE_READ" (list b "route.bin" "0")) "bulk read")
+      (same! e (cat label " via bulk file") st h to b))
+    (if (fx= dt (rt/DT-BF16))
+      (refused! e (cat label " has no NPY descriptor") "ERR_DTYPE"
+                (rt/verb-dispatch (env-reg e) st "NPY_SAVE" (list "route.npy" h)))
+      (progn (run! e st "NPY_SAVE" (list "route.npy" h))
+             (same! e (cat label " via NPY") st h to (make! e to "NPY_LOAD" (list "route.npy")))))
+    (equal! e (cat label " routes leave no tensor behind") live (live-count st))
+    (shm! e st to label h)))
+
+;; Value of an FP8 code from the format definition, or nil for NaN and infinity.
+(def- fp8-value ((c i64) (e5 bool)) -> (? f64)
+  (let* ((bits (if e5 2 3)) (mag (fxand c 127)) (ex (fxshr mag bits)) (m (fxand mag (fx- (fxshl 1 bits) 1)))
+         (bias (if e5 15 7)) (one (fxshl 1 bits)))
+    (if (if e5 (fx= ex 31) (fx= mag 127)) nil
+      (f64* (if (fx< c 128) 1.0 -1.0)
+            (f64* (f64 (if (fx= ex 0) m (fx+ one m)))
+                  (two^ (fx- (fx- (if (fx= ex 0) 1 ex) bias) bits)))))))
+
+;; All 256 codes of one format decode as defined, match bf16, and encode back to the same byte.
+(def- fp8-codes! ((e Env) (st rt/RtState) (to rt/RtState) (fmt str)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((e5 (equal fmt "E5M2")) (codes (fill! st (rt/DT-U8) (list 2 128) (lambda ((i i64)) i)))
+         (x (make! e st (cat "FP8_DEQUANTIZE_" fmt) (list codes))) (p (ptr st x))
+         (q (cat "FP8_QUANTIZE_" fmt)) (b (make! e st "CPU_BF16_CAST_FROM_F32" (list x)))
+         ;; E5M2 has three NaN payloads per sign and the encoder writes the middle one. Infinity stays infinity.
+         (canon (fill! st (rt/DT-U8) (list 2 128)
+                       (lambda ((i i64)) (if (and e5 (fx> (fxand i 127) 124)) (fx+ (fxand i 128) 126) i)))))
+    (each-i (lambda ((i i64))
+              (let ((want (fp8-value i e5)) ((got f64) (ffi-read-f32 p (fx* i 4))))
+                (if (if (null want) (not (f64= (f64- got got) 0.0)) (f64= got want)) 0
+                  (error (cat "FAIL " fmt " code " (str i) ": got " (str got))))))
+            0 256)
+    (tick! e 0 256)
+    (same! e (cat fmt " bf16 holds every code") st x st (make! e st "CPU_BF16_CAST_TO_F32" (list b)))
+    (same! e (cat fmt " encode from F32") st canon st (make! e st q (list x)))
+    (same! e (cat fmt " encode from bf16") st canon st (make! e st q (list b)))
+    (let* ((far (routes! e st to fmt codes)) (raw (bytes-of st codes))
+           (frame (run! e to "WIRE_FRAME_DECODE" (list (run! e st "WIRE_FRAME_ENCODE" (list "7" "9" q raw))))))
+      (check! e (and (equal (wire/wireframe-payload frame) raw) (equal (wire/wireframe-verb frame) q))
+              (cat fmt " codes in a wire frame"))
+      (same! e (cat fmt " decoded in the second session") st x
+             to (make! e to (cat "FP8_DEQUANTIZE_" fmt) (list far))))))
+
+;; Every bf16 bit pattern, NaN payloads included, crosses every transport, and both casts keep it.
+(def- bf16-codes! ((e Env) (st rt/RtState) (to rt/RtState)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((all (fill! st (rt/DT-BF16) (list 256 256) (lambda ((i i64)) i))) (far (routes! e st to "bf16" all))
+         (wide (make! e to "CPU_BF16_CAST_TO_F32" (list far))) (p (ptr to wide)))
+    (run! e st "GGUF_SAVE" (list "bf16.gguf" "x" all))
+    (let ((id (make! e to "GGUF_OPEN" (list "bf16.gguf"))))
+      (same! e "bf16 via GGUF" st all to (make! e to "GGUF_LOAD" (list id "x")))
+      (same! e "bf16 widened by GGUF" to wide to (make! e to "GGUF_LOAD_DEQUANT_F32" (list id "x")))
+      (run! e to "GGUF_CLOSE" (list id)))
+    (ints! e "bf16 widening" 65536 (lambda ((i i64)) (ffi-read-u32 p (fx* i 4))) (lambda ((i i64)) (fx* i 65536)))
+    (let ((back (ptr to (make! e to "CPU_BF16_CAST_FROM_F32" (list wide)))))
+      ;; Narrowing sets the quiet bit of a NaN and changes nothing else.
+      (ints! e "bf16 narrowing" 65536 (lambda ((i i64)) (ffi-read-u16 back (fx* i 2)))
+             (lambda ((i i64)) (if (fx> (fxand i 32767) 32640) (fxor i 64) i))))))
+
+;; Small values that both FP8 formats hold exactly.
+(def- fp8-small ((i i64)) -> f64
+  (nth (fxmod (fx+ (fx* i 5) (fx/ i 9)) 11) '(0.0 1.0 -1.0 2.0 -2.0 0.5 -0.5 1.5 -1.5 3.0 -3.0)))
+
+;; One product in both formats: quantized weights cross sessions, and every kernel gives the F32 product.
+(def- fp8-gemm! ((e Env) (st rt/RtState) (to rt/RtState)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((k 300) (w (fill! st (rt/DT-F32) (list (N) k) fp8-small)) (x (x-f32! st k)) (xt (x-f32! to k))
+         (want (ops-gemm! e st x w (M) (N) k)) (one (fill! to (rt/DT-F32) (list 1) (lambda ((_i i64)) 1.0)))
+         (e4 (shm! e st to "E4M3 weights" (make! e st "FP8_QUANTIZE_E4M3" (list w))))
+         (e5 (shm! e st to "E5M2 weights" (make! e st "FP8_QUANTIZE_E5M2" (list w))))
+         (w4 (make! e to "FP8_DEQUANTIZE_E4M3" (list e4))) (w5 (make! e to "FP8_DEQUANTIZE_E5M2" (list e5)))
+         (args (list (make! e to "FP8_QUANTIZE_E4M3" (list xt)) e4 one one (str (M)) (str (N)) (str k) "NT"))
+         (wb (make! e to "CPU_BF16_CAST_FROM_F32" (list w5)))
+         (far (shm! e st to "FP8 product" want)))
+    (same! e "E4M3 weights survive" st w to w4)
+    (same! e "E5M2 weights survive" st w to w5)
+    (product=! e "FP8 fast product" to far (make! e to "FP8_GEMM_CPU_FAST" args))
+    (product=! e "FP8 reference product" to far (make! e to "FP8_GEMM_CPU" args))
+    (product=! e "E5M2 product through F32" to far (make! e to "CPU_MT_GEMM_F32" (list xt w5 "0" "1")))
+    (product=! e "E5M2 product through bf16" to far
+               (make! e to "CPU_BF16_GEMM_FAST" (list (make! e to "CPU_BF16_CAST_FROM_F32" (list xt)) wb "0" "1")))))
+
+;; The MT sizes give every CPU_MT kernel enough work for eight chunks.
+;; Rows of the left GEMM operand and of the product.
+(def- MT-M () -> i64 128)
+;; Columns of the GEMM product.
+(def- MT-N () -> i64 64)
+;; Depth of the GEMM sums.
+(def- MT-K () -> i64 128)
+;; Elements of the ADD and SiLU operands.
+(def- MT-LEN () -> i64 360000)
+;; Bags of the pooling call.
+(def- MT-BAGS () -> i64 1024)
+;; Columns of the pooled table.
+(def- MT-DIM () -> i64 64)
+
+;; Offset of bag b. Bag lengths run from 0 to 16 and average 8.
+(def- bag-offset ((b i64)) -> i64
+  (let ((r (fxmod b 17))) (fx+ (fx* (fx/ b 17) 136) (fx/ (fx* r (fx- r 1)) 2))))
+
+;; One CPU_MT workload: verb, operands, single-threaded result, and a direct kernel call that writes its result to
+;; the address out and returns its chunk count.
+(struct MtCase (verb str) (args (list str)) (want str) (out i64) (chunks any))
+
+;; A case per kernel. FP8 weights, bf16 matrices and embeddings arrive through shared memory.
+(def- mt-cases! ((e Env) (st rt/RtState) (from rt/RtState)) -> (list MtCase) (!ffi !dyn !actors !try)
+  (let* ((m (MT-M)) (n (MT-N)) (k (MT-K)) (len (MT-LEN)) (bags (MT-BAGS)) (dim (MT-DIM)) (dt (rt/DT-F32))
+         (codes (lambda ((rows i64) (salt i64))
+                  (shm! e from st "MT E4M3 operand"
+                        (fill! from (rt/DT-U8) (list rows k)
+                               (lambda ((i i64)) (let ((c (code salt (fx+ i 3) 254))) (if (fx< c 127) c (fx+ c 1))))))))
+         (bits (lambda ((rows i64) (salt i64))
+                 (shm! e from st "MT bf16 operand"
+                       (fill! from (rt/DT-BF16) (list rows k)
+                              (lambda ((i i64))
+                                (let ((c (code salt (fx+ i 3) 2048)))
+                                  (fx+ 15744 (fx+ (fxand c 1023) (fx* 32 (fxand c 1024))))))))))
+         (a (make! e st "FP8_DEQUANTIZE_E4M3" (list (codes m 1))))
+         (b (make! e st "FP8_DEQUANTIZE_E4M3" (list (codes n 2))))
+         (ab (bits m 3)) (bb (bits n 4))
+         (u (make! e st "RANDN" (list "f32" (str len) "11"))) (v (make! e st "RANDN" (list "f32" (str len) "12")))
+         (table (shm! e from st "MT table" (make! e from "RANDN" (list "f32" (dims (list 96 dim)) "13"))))
+         (off (fill! st (rt/DT-I64) (list (fx+ bags 1)) bag-offset))
+         (idx (fill! st (rt/DT-I64) (list (bag-offset bags)) (lambda ((i i64)) (code 5 (fx+ i 3) 96))))
+         (rows (fill! st (rt/DT-I64) (list 2) (lambda ((i i64)) (fx* i 96))))
+         (gemm (blank! st dt (list m n))) (silu (blank! st dt (list len)))
+         (out (ptr st (blank! st dt (list len)))) (p (lambda ((h str)) (ptr st h)))
+         (fwd (make! e st "TBE_FWD" (list table rows idx off "none" (str bags) "1" (str dim) "1"))))
+    (equal! e "single-threaded GEMM" 0 (sk/simd-gemm-f32 nil t m n k 1.0 (p a) k (p b) k 0.0 (p gemm) n))
+    (equal! e "single-threaded SiLU" 0 (sk/simd-silu-f32 (p silu) (p u) len))
+    (list
+      (make-mtcase "CPU_MT_GEMM_F32" (list a b "0" "1") gemm out
+        (lambda ((pool any)) (mt/mt-gemm-f32 pool nil t m n k 1.0 (p a) k (p b) k 0.0 out n)))
+      (make-mtcase "CPU_MT_BF16_GEMM" (list ab bb "0" "1") (make! e st "CPU_BF16_GEMM" (list ab bb "0" "1")) out
+        (lambda ((pool any)) (mt/mt-bf16-gemm-f32 pool nil t m n k (p ab) (p bb) out)))
+      (make-mtcase "CPU_MT_ADD_F32" (list u v) (make! e st "ADD" (list u v)) out
+        (lambda ((pool any)) (mt/mt-ew-add-f32 pool out (p u) (p v) len)))
+      (make-mtcase "CPU_MT_SILU_F32" (list u) silu out
+        (lambda ((pool any)) (mt/mt-ew-silu-f32 pool out (p u) len)))
+      (make-mtcase "CPU_MT_TBE_FWD" (list table off idx "none" "1")
+                   (make! e st "RESHAPE" (list fwd (dims (list bags dim)))) out
+        (lambda ((pool any)) (mt/mt-tbe-fwd-f32 pool (p table) (p off) (p idx) 0 out bags dim t))))))
+
+;; Threads of this process.
+(def- thread-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/task")))
+
+;; Waits up to left milliseconds for the process to shrink to want threads.
+(def- await-threads ((want i64) (left i64)) -> i64 (!ffi !fs-ro)
+  (let ((n (thread-count)))
+    (if (or (fx<= n want) (fx= left 0)) n
+      (progn (t-usleep 1000) (await-threads want (fx- left 1))))))
+
+;; Requires every worker to have exited and joins them. The runtime joins exited threads when the next spawn begins,
+;; so this spawn carries an argument that cannot be sent: it joins the old workers and then starts no thread.
+(def- join-workers! ((e Env) (want i64)) -> bool (!ffi !fs-ro !actors !try !dyn)
+  (equal! e "workers exit" want (await-threads want 10000))
+  (let ((r (xa-try (lambda () (spawn (lambda ((_x any)) 0) (list (lambda () 0)))))))
+    (equal! e "a closure argument stops the spawn" 'err (at r 0))
+    (equal! e "no thread left" want (thread-count))))
+
+;; Stands in for one parked worker. It passes each job on, waits for the reply, and adds 1 to the i64 at runs only
+;; when the worker finished its chunk without an error. The caller gets its reply after that, so a dispatch that
+;; returned has counted all its finished workers. A stop request ends the worker first.
+(def- relay ((worker pid) (runs i64)) -> any (!actors !ffi)
+  (recv-match
+    ((list 'cpu-pool-job parent job kernel ctx lo hi)
+     (progn
+       (send worker (list 'cpu-pool-job (self) job kernel ctx lo hi))
+       (let ((status (recv-match ((list 'cpu-pool-done j p s) :when (and (equal j job) (equal p worker)) s))))
+         (if (null status) (ffi-atomic-xadd-i64! runs 0 1) 0)
+         (send parent (list 'cpu-pool-done job (self) status))
+         (relay worker runs))))
+    ('cpu-pool-stop
+     (progn
+       (monitor worker)
+       (send worker 'cpu-pool-stop)
+       (recv-match ((list 'down p _why) :when (equal p worker) 'stopped))))))
+
+;; Starts a relay for each worker.
+(def- relays ((ws (list pid)) (runs i64) (acc (list pid))) -> (list pid) (!actors !ffi)
+  (if (null ws) (reverse acc) (relays (cdr ws) runs (cons (spawn relay (list (car ws) runs)) acc))))
+
+;; The same pool with a relay in front of each worker. CpuPool is opaque, so its worker list goes by position: slot 1
+;; is the width, 2 the workers and 3 the address of the state words. Another layout stops the suite here.
+(def- relayed ((pool any) (runs i64)) -> any (!actors !ffi)
+  (put pool 2 (relays (at pool 2) runs nil)))
+
+;; Frees the state words of a pool that is closed and joined. The pool itself keeps them for late callers.
+(def- free-state! ((pool any)) -> bool !ffi (progn (t-free (at pool 3)) t))
+
+;; Worker runs that have finished.
+(def- finished ((runs i64)) -> int !ffi (ffi-atomic-load-acq-i64 runs 0))
+
+;; Waits up to left milliseconds for the flag at p. Returns 1 once it is set, or 0.
+(def- await-flag ((p int) (left i64)) -> i64 !ffi
+  (cond ((= (ffi-atomic-load-acq-i64 p 0) 1) 1) ((fx= left 0) 0)
+        (t (progn (t-usleep 1000) (await-flag p (fx- left 1))))))
+
+;; Chunk 1 runs on a worker: it sets flag 0 and cannot finish before flag 1 is set. Chunk 0 runs on the caller: it
+;; stores the count at word 3 while that worker is held, and then lets it go. Word 2 is the address of the count.
+(def- held-kernel ((lo i64) (_hi i64) (ctx int)) -> i64 !ffi
+  (if (fx> lo 0)
+    (progn (ffi-atomic-store-rel-i64! ctx 0 1) (await-flag (ffi-ptr-add ctx 8) 10000))
+    (let ((started (await-flag ctx 10000)))
+      (ffi-write-i64 ctx 24 (finished (ffi-read-i64-fx ctx 16)))
+      (ffi-atomic-store-rel-i64! ctx 8 1)
+      started)))
+
+;; Fails on the worker and succeeds on the caller.
+(def- failing-kernel ((lo i64) (_hi i64) (_ctx int)) -> i64 (if (fx> lo 0) 0 1))
+
+;; A worker that has started but not finished does not count, and neither does one whose chunk failed.
+(def- count-check! ((e Env) (pool tp/CpuPool) (runs i64)) -> bool (!ffi !dyn !actors !try)
+  (let ((ctx (ffi-alloc-buf 32)) (before (finished runs)))
+    (ffi-memset ctx 0 32)
+    (ffi-write-i64 ctx 16 runs)
+    (ffi-write-i64 ctx 24 -1)
+    (equal! e "held dispatch" 2
+            (need (tp/cpu-parallel-for-c! pool 2 1
+                    (ffi-callback held-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) ctx) "held dispatch"))
+    (equal! e "an unfinished worker does not count" before (ffi-read-i64-fx ctx 24))
+    (equal! e "the same worker counts once it finished" (+ before 1) (finished runs))
+    (ffi-free-buf ctx 32)
+    (refused! e "failed worker" "ERR_WORKER"
+              (tp/cpu-parallel-for-c! pool 2 1
+                (ffi-callback failing-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) 0))
+    (equal! e "a failed worker does not count" (+ before 1) (finished runs))))
+
+;; Runs one case at w threads. The call on the full registry only compares results: it asks for w threads, but a failed
+;; thread start falls back to the caller without a sign. The call after it, on the counted pool of ce, is the one that
+;; proves threaded execution: w - 1 workers must finish a chunk besides the caller. A direct kernel call gives the same
+;; bytes in w chunks.
+(def- mt-case! ((e Env) (ce Env) (runs i64) (st rt/RtState) (pool tp/CpuPool) (w i64) (c MtCase)) -> bool
+    (!ffi !dyn !actors !try)
+  (let* ((label (cat (mtcase-verb c) " at " (str w) " threads")) (got (make! e st (mtcase-verb c) (mtcase-args c)))
+         (before (finished runs)) (counted (make! ce st (mtcase-verb c) (mtcase-args c))) (after (finished runs))
+         (x (slot st got)) (out (mtcase-out c)))
+    (same! e (cat label " requested, result parity only") st (mtcase-want c) st got)
+    (same! e (cat label " on parked workers") st (mtcase-want c) st counted)
+    (equal! e (cat label " finished workers") (fx- w 1) (- after before))
+    (ffi-memset out 0 (rt/tensorslot-nbytes x))
+    (equal! e (cat label " chunks") w (need ((mtcase-chunks c) pool) label))
+    (equal! e (cat label " direct bytes") 0 (t-memcmp out (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x)))
+    (need (rt/rt-tensor-free! st (int got)) "free")
+    (need (rt/rt-tensor-free! st (int counted)) "free")
+    t))
+
+;; Runs every case at 1, 4 and 8 threads. The counted pool is a real pool of 8 with a relay before each worker.
+(def- mt-suite! ((e Env) (st rt/RtState) (from rt/RtState)) -> bool (!ffi !fs-ro !dyn !actors !try)
+  (let* ((threads (thread-count)) (cases (mt-cases! e st from)) (runs (ffi-alloc-buf 8)) (real (tp/cpu-pool-create 8)))
+    (ffi-memset runs 0 8)
+    (equal! e "parked pool width" 8 (tp/cpu-pool-threads real))
+    (let* ((counted (relayed real runs))
+           (ce (make-env (mt/register-mt-accel-verbs-on! (rt/verb-registry-new) counted) (env-tag e) (env-tally e))))
+      (count-check! e counted runs)
+      (each (lambda ((w any))
+              (run! e st "CPU_SET_THREADS" (list (str w)))
+              (equal! e "thread count" w (run! e st "CPU_GET_THREADS" nil))
+              (let ((pool (tp/cpu-pool-for-state st)))
+                (each (lambda ((c any)) (mt-case! e ce runs st pool w c)) cases)))
+            '(1 4 8))
+      (equal! e "relays stopped" 7 (tp/cpu-pool-destroy! counted)))
+    (join-workers! e threads)
+    (free-state! real)
+    (ffi-free-buf runs 8)
+    t))
+
+;; All of section 3.
+(def- codec-suite! ((e Env)) -> bool (!ffi !dyn !fs !fs-ro !io !try !actors)
+  (let ((st (rt/rt-state-new 1)) (to (rt/rt-state-new 1)))
+    (fp8-codes! e st to "E4M3")
+    (fp8-codes! e st to "E5M2")
+    (bf16-codes! e st to)
+    (fp8-gemm! e st to)
+    (mt-suite! e to st)
+    (close! e st)
+    (close! e to)))
+
+;; ---- 4. Table-batched embeddings ----
+
+;; Bags per table in one training batch.
+(def- TB-B () -> i64 6)
+;; Tables that share the weight tensor.
+(def- TB-T () -> i64 2)
+;; Columns of every table.
+(def- TB-D () -> i64 16)
+;; Rows of all tables together.
+(def- TB-R () -> i64 24)
+
+;; The training state in handle order: weights, row accumulator, gradient, row offsets, indices, bag offsets, psw.
+(def- tbe-state! ((e Env) (st rt/RtState) (dt str)) -> (list str) (!ffi !dyn)
+  (let* ((nnz 66) (i64s (lambda ((n i64) (f any)) (fill! st (rt/DT-I64) (list n) f)))
+         (rand (lambda ((shape (list i64)) (seed str)) (make! e st "RANDN" (list "f32" (dims shape) seed)))))
+    (list (make! e st "CAST" (list dt (rand (list (TB-R) (TB-D)) "21")))
+          (make! e st "ABS" (list (rand (list (TB-R)) "22")))
+          (rand (list (TB-B) (TB-T) (TB-D)) "23")
+          (i64s 3 (lambda ((i i64)) (nth i '(0 13 24))))
+          (i64s nnz (lambda ((i i64)) (code 6 (fx+ i 3) (if (fx< i 15) 13 11))))
+          ;; Bags of 0..11 indices: table 0 owns the first six, which hold 15 indices.
+          (i64s 13 (lambda ((b i64)) (fx/ (fx* b (fx- b 1)) 2)))
+          (rand (list nnz) "24"))))
+
+;; CSR arguments of a training state.
+(def- csr-args ((hs (list str))) -> (list str)
+  (list (nth 3 hs) (nth 4 hs) (nth 5 hs) (nth 6 hs) (str (TB-B)) (str (TB-T))))
+
+;; Runs one optimizer step on copies and returns the state with new weights and accumulator.
+(def- tbe-step! ((e Env) (st rt/RtState) (hs (list str)) (mode str) (step str)) -> (list str) (!ffi !dyn)
+  (let ((r (run! e st "TBE_BWD_ADAGRAD_SR"
+                 (append (list (nth 0 hs) (nth 1 hs) (nth 2 hs))
+                         (append (csr-args hs) (list (str (TB-D)) "0.05" "1e-6" "0.01" mode "0" "1" "77" step))))))
+    (cons (str (car r)) (cons (str (cdr r)) (cdr (cdr hs))))))
+
+;; Stochastic rounding changes 16-bit weights and leaves f32 weights alone, so resuming it is a real test.
+(def- tbe-noise! ((e Env) (st rt/RtState) (dt str) (hs (list str))) -> bool (!ffi !dyn)
+  (let* ((r (run! e st "TBE_BWD_ADAGRAD"
+                  (append (list (nth 0 hs) (nth 1 hs) (nth 2 hs))
+                          (append (csr-args hs) (list (str (TB-D)) "0.05" "1e-6" "0.01" "0" "0")))))
+         (noisy (car (tbe-step! e st hs "0" "1"))))
+    (equal! e (cat dt " stochastic step equals the nearest one") (equal dt "f32")
+            (equal (bytes-of st (str (car r))) (bytes-of st noisy)))))
+
+;; Writes every tensor of the state into one bulk file, back to back, and reads it into fresh tensors.
+(def- bulk-copy! ((e Env) (st rt/RtState) (to rt/RtState) (hs (list str)) (off i64) (acc (list str))) -> (list str)
+    (!ffi !dyn !fs !fs-ro !io !try)
+  (if (null hs) (reverse acc)
+    (let* ((x (slot st (car hs))) (b (blank! to (rt/tensorslot-dtype x) (rt/tensorslot-shape x))) (at (str off)))
+      (need (plan! e st "BULK_FILE_WRITE" (list (car hs) "tbe.bin" at)) "bulk write")
+      (need (plan! e to "BULK_FILE_READ" (list b "tbe.bin" at)) "bulk read")
+      (bulk-copy! e st to (cdr hs) (fx+ off (rt/tensorslot-nbytes x)) (cons b acc)))))
+
+;; Saves a state as a checkpoint and loads it into the second session.
+(def- ckpt-copy! ((e Env) (st rt/RtState) (to rt/RtState) (hs (list str))) -> (list str) (!ffi !dyn !fs !fs-ro !io !try)
+  (need (plan! e st "CKPT_SAVE" (append (list "tbe.ckpt" "41" "3" "adagrad") hs)) "checkpoint")
+  (need (plan! e to "CKPT_VERIFY" (list "tbe.ckpt")) "verify checkpoint")
+  (let ((r (need (plan! e to "CKPT_LOAD" (list "tbe.ckpt")) "restore checkpoint")))
+    (equal! e "checkpoint manifest" (list 41 3 "adagrad") (list (get r "step") (get r "epoch") (get r "optimizer")))
+    (map-str (get r "handles") nil)))
+
+;; Requires two lists of handles to match pairwise.
+(def- all-same! ((e Env) (label str) (sa rt/RtState) (xs (list str)) (sb rt/RtState) (ys (list str))) -> bool !ffi
+  (if (null xs) (equal! e (cat label " count") nil ys)
+    (progn (same! e label sa (car xs) sb (car ys)) (all-same! e label sa (cdr xs) sb (cdr ys)))))
+
+;; Pools both modes and takes two more steps in both sessions, which must stay bit-identical.
+(def- tbe-resume! ((e Env) (label str) (st rt/RtState) (xs (list str)) (to rt/RtState) (ys (list str))) -> bool
+    (!ffi !dyn)
+  (all-same! e (cat label " state") st xs to ys)
+  (each (lambda ((mode any))
+          (let ((fwd (lambda ((s rt/RtState) (hs (list str)))
+                       (make! e s "TBE_FWD" (cons (car hs) (append (csr-args hs) (list (str (TB-D)) mode))))))
+                (steps (lambda ((s rt/RtState) (hs (list str))) (tbe-step! e s (tbe-step! e s hs mode "2") mode "3"))))
+            (same! e (cat label " forward") st (fwd st xs) to (fwd to ys))
+            (let ((x2 (steps st xs)) (y2 (steps to ys)))
+              (all-same! e (cat label " after two steps") st x2 to y2)
+              (same! e (cat label " forward after two steps") st (fwd st x2) to (fwd to y2)))))
+        '("0" "1")))
+
+;; Bag that owns index position i when bag b starts at b * (b - 1) / 2.
+(def- bag-of ((i i64) (b i64)) -> i64 (if (fx< i (fx/ (fx* (fx+ b 1) b) 2)) b (bag-of i (fx+ b 1))))
+
+;; Weight (r, d) of a table that format fmt stores without loss: each row reaches the smallest and the largest code,
+;; which fixes its scale and bias, or for fp8 the largest magnitude 448.
+(def- exact-weight ((fmt str) (r i64) (d i64)) -> f64
+  (f64* (row-unit (fxand r 3))
+        (f64 (if (equal fmt "fp8")
+               (let ((c (fx+ 80 (code r d 47))))
+                 (fx* (if (fx= (fxand (fx+ r d) 1) 0) 1 -1) (fxshl (fx+ 8 (fxand c 7)) (fx- (fxshr c 3) 10))))
+               (let ((radix (if (equal fmt "8") 256 16))) (fx- (code r d radix) (zero-point r radix)))))))
+
+;; Pools an F32 table without any TBE verb: EMBEDDING, MUL by the sample weights and SCATTER_ADD, then for the mean a
+;; MUL by the f32 value of 1 / bag length. csr is (row offsets, indices, bag offsets, psw, B, T) and bag p, for table
+;; p / B, holds p indices. Returns [B, T, D].
+(def- pooled! ((e Env) (st rt/RtState) (w str) (csr (list str)) (mean bool)) -> str (!ffi !dyn)
+  (let* ((b (int (nth 4 csr))) (tables (int (nth 5 csr))) (d (nth 1 (rt/tensorslot-shape (slot st w))))
+         (ro (ptr st (nth 0 csr))) (ix (ptr st (nth 1 csr))) (nnz (rt/tensorslot-numel (slot st (nth 1 csr))))
+         (idx (fill! st (rt/DT-I64) (list nnz)
+                     (lambda ((i i64))
+                       (fx+ (ffi-read-i64-fx ix (fx* i 8)) (ffi-read-i64-fx ro (fx* 8 (fx/ (bag-of i 1) b)))))))
+         (to (fill! st (rt/DT-I64) (list nnz)
+                    (lambda ((i i64)) (let ((p (bag-of i 1))) (fx+ (fx* (fxmod p b) tables) (fx/ p b))))))
+         (rows (make! e st "EMBEDDING" (list w idx)))
+         (rows (if (equal (nth 3 csr) "none") rows
+                 (make! e st "MUL" (list rows (make! e st "RESHAPE" (list (nth 3 csr) (dims (list nnz 1))))))))
+         (sum (make! e st "SCATTER_ADD" (list (str (fx* b tables)) (str d) to rows)))
+         (inverse (lambda ((row i64))
+                    (let ((p (fx+ (fx* (fxmod row tables) b) (fx/ row tables)))) (f64/ 1.0 (f64 (if (fx= p 0) 1 p))))))
+         (y (if mean (make! e st "MUL" (list sum (fill! st (rt/DT-F32) (list (fx* b tables) 1) inverse))) sum)))
+    (make! e st "RESHAPE" (list y (dims (list b tables d))))))
+
+;; TBE_QUANT_FWD equals EMBEDDING + SCATTER_ADD on the unpacked table for sum and mean, also after both kinds of
+;; storage. Table and sample weights are dyadic, so the sums are exact.
+(def- tbe-quant! ((e Env) (st rt/RtState) (to rt/RtState) (hs (list str)) (fmt str)) -> bool
+    (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((d (TB-D)) (nnz (rt/tensorslot-numel (slot st (nth 4 hs))))
+         (w (fill! st (rt/DT-F32) (list (TB-R) d) (lambda ((i i64)) (exact-weight fmt (fx/ i d) (fxmod i d)))))
+         (psw (fill! st (rt/DT-F32) (list nnz)
+                     (lambda ((i i64)) (f64* (if (fx= (fxmod i 5) 0) -1.0 1.0) (two^ (fx- (fxmod i 3) 1))))))
+         (r (run! e st "TBE_QUANT_PACK" (list w (str (TB-R)) (str d) fmt)))
+         (all (list (str (car r)) (str (cdr r)) (nth 3 hs) (nth 4 hs) (nth 5 hs) psw))
+         (saved (ckpt-copy! e st to all)) (copied (bulk-copy! e st to all 0 nil)))
+    (each (lambda ((mode any))
+            (let ((fwd (lambda ((s rt/RtState) (xs (list str)))
+                         (make! e s "TBE_QUANT_FWD"
+                                (append (list (nth 0 xs) (nth 1 xs))
+                                        (append (csr-args (cons "0" xs)) (list (str d) fmt mode))))))
+                  (want (pooled! e st w (csr-args (cons "0" all)) (equal mode "1")))
+                  (label (cat "TBE format " fmt " mode " mode)))
+              (same! e (cat label " and EMBEDDING + SCATTER_ADD") st want st (fwd st all))
+              (same! e (cat label " via checkpoint") st want to (fwd to saved))
+              (same! e (cat label " via bulk file") st want to (fwd to copied))))
+          '("0" "1"))))
+
+;; Sum and mean pooling of a dyadic F32 table equal EMBEDDING + SCATTER_ADD in both the plain and the threaded verb.
+(def- tbe-oracle! ((e Env) (st rt/RtState) (to rt/RtState)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((nnz 66) (bags 12) (d (TB-D))
+         (w (fill! st (rt/DT-F32) (list (TB-R) d)
+                  (lambda ((i i64)) (f64* 0.125 (f64 (fx- (code 8 (fx+ i 3) 255) 127))))))
+         (idx (fill! st (rt/DT-I64) (list nnz) (lambda ((i i64)) (code 9 (fx+ i 3) (TB-R)))))
+         (off (fill! st (rt/DT-I64) (list (fx+ bags 1)) (lambda ((b i64)) (fx/ (fx* b (fx- b 1)) 2))))
+         (rows (fill! st (rt/DT-I64) (list 2) (lambda ((i i64)) (fx* i (TB-R)))))
+         (far (ckpt-copy! e st to (list w rows idx off))) (at (lambda ((i i64)) (nth i far)))
+         (csr (lambda ((ro str) (ix str) (bo str)) (list ro ix bo "none" (str bags) "1"))))
+    (each (lambda ((mode any))
+            (let ((want (pooled! e st w (csr rows idx off) (equal mode "1")))
+                  (mt (make! e to "CPU_MT_TBE_FWD" (list (at 0) (at 3) (at 2) "none" mode))))
+              (same! e (cat "TBE_FWD mode " mode " and EMBEDDING + SCATTER_ADD") st want
+                     to (make! e to "TBE_FWD" (cons (at 0) (append (csr (at 1) (at 2) (at 3)) (list (str d) mode)))))
+              (same! e (cat "CPU_MT_TBE_FWD mode " mode " and EMBEDDING + SCATTER_ADD") st want
+                     to (make! e to "RESHAPE" (list mt (dims (list bags 1 d)))))))
+          '("0" "1"))))
+
+;; One flipped payload byte fails the load, and no partly loaded tensor stays behind.
+(def- tbe-damage! ((e Env) (st rt/RtState) (hs (list str))) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (need (plan! e st "CKPT_SAVE" (append (list "bad.ckpt" "1" "0" "") hs)) "checkpoint")
+  (let* ((raw (read-file "bad.ckpt")) (at (fx- (len raw) 5)) (live (live-count st)))
+    (bytes-write-file (cat (sub raw 0 at) (bytes-byte (fxxor (byte raw at) 1)) (sub raw (fx+ at 1) (len raw)))
+                      "bad.ckpt" 384)
+    (refused! e "damaged checkpoint verify" "ERR_CHECKSUM" (plan! e st "CKPT_VERIFY" (list "bad.ckpt")))
+    (refused! e "damaged checkpoint load" "ERR_CHECKSUM" (plan! e st "CKPT_LOAD" (list "bad.ckpt")))
+    (equal! e "damaged checkpoint leaves no tensor" live (live-count st))))
+
+;; All of section 4.
+(def- tbe-suite! ((e Env)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (let ((st (rt/rt-state-new 1)) (to (rt/rt-state-new 4)))
+    (each (lambda ((dt any))
+            (let ((hs (tbe-step! e st (tbe-state! e st dt) "0" "1")))
+              (tbe-resume! e (cat "TBE " dt " checkpoint") st hs to (ckpt-copy! e st to hs))
+              (tbe-resume! e (cat "TBE " dt " bulk file") st hs to (bulk-copy! e st to hs 0 nil))
+              (tbe-noise! e st dt hs)
+              (tbe-damage! e st hs)))
+          '("f32" "bf16" "f16"))
+    (let ((hs (tbe-state! e st "f32")))
+      (each (lambda ((fmt any)) (tbe-quant! e st to hs fmt)) '("8" "4" "fp8")))
+    (tbe-oracle! e st to)
+    (close! e st)
+    (close! e to)))
+
+;; ---- 5. Poison and teardown ----
+
+;; Descriptors of this process, counting the one that lists them.
+(def- fd-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; Takes FFI handles until none are left.
+(def- take-handles ((acc (list i64))) -> (list i64) !ffi
+  (let ((h (ffi-handle-new 1))) (if (fx= h 0) acc (take-handles (cons h acc)))))
+
+;; Number of FFI handles that are still available.
+(def- spare-handles () -> i64 (!ffi !dyn)
+  (let ((ids (take-handles nil)))
+    (each (lambda ((h any)) (ffi-handle-free h)) ids)
+    (length ids)))
+
+;; Leaves files, a writer, a GGUF file, segments and DLPack loans open. Returns the number of open descriptors.
+(def- hold-everything! ((e Env) (st rt/RtState) (name str)) -> i64 (!ffi !dyn)
+  (let* ((h (blank! st (rt/DT-F32) (list 4 8))) (dl (lambda ((v str)) (make! e st "DLPACK_EXPORT" (list h v)))))
+    (st-open! e st "quants.safetensors")
+    (run! e st "SAFETENSORS_OPEN" (list "weights.safetensors"))
+    (run! e st "ST_SAVE_ADD" (list (run! e st "ST_SAVE_BEGIN" (list "never.safetensors")) "x" h))
+    (run! e st "GGUF_OPEN" (list "quants.gguf"))
+    (run! e st "GGUF_OPEN" (list "bf16.gguf"))
+    (run! e st "SHM_CREATE" (list name "128"))
+    (unwind-protect (run! e st "SHM_ATTACH" (list name)) (run! e st "SHM_UNLINK" (list name)))
+    (run! e st "DLPACK_IMPORT" (list (dl "0.8")))
+    (run! e st "DLPACK_IMPORT" (list (dl "1.0")))
+    6))
+
+;; Every verb name, with no arguments and with plausible ones, must report the poison and change nothing.
+(def- poison-all! ((e Env) (reg rt/VerbRegistry) (st rt/RtState) (names (list str)) (args (list str))) -> bool
+    (!ffi !dyn)
+  (each (lambda ((verb any))
+          (each (lambda ((a any))
+                  (refused! e (cat "poisoned " verb) "ERR_SESSION_POISONED" (rt/verb-dispatch reg st verb a)))
+                (list nil args)))
+        names))
+
+;; Poisons a session that holds every kind of resource, then tears it down.
+(def- poison-suite! ((e Env)) -> bool (!ffi !dyn !fs-ro)
+  (let* ((reg (env-reg e)) (names (rt/verb-names reg)) (st (rt/rt-state-new 2)) (peer (rt/rt-state-new 1))
+         (spare (spare-handles)) (fds (fd-count)) (held (hold-everything! e st (cat "/alien_ml_qpar_" (env-tag e))))
+         (h (blank! st (rt/DT-F32) (list 2 2))) (live (live-count st))
+         (stopped (rt/verb-register! reg "SHUTDOWN"
+                    (lambda ((_st rt/RtState) (args (list str))) -> (pair sym any) (rt/ok-val (cons 'stopped args))))))
+    (equal! e "descriptors held" (fx+ fds held) (fd-count))
+    (rt/rt-set-poisoned! st)
+    (poison-all! e reg st names (list h h))
+    (poison-all! e stopped st (list "shutdown" "SHUTDOWN " " SHUTDOWN" "SHUTDOWN_NOW" "SHUTDOW" "" "NO_SUCH_VERB") nil)
+    ;; No landed module owns SHUTDOWN, so the bare registry lets it through and then does not know it.
+    (refused! e "SHUTDOWN without a handler" "ERR_UNKNOWN_VERB" (rt/verb-dispatch reg st "SHUTDOWN" nil))
+    (equal! e "SHUTDOWN runs its handler" (cons 'stopped '("now"))
+            (need (rt/verb-dispatch stopped st "SHUTDOWN" '("now")) "SHUTDOWN"))
+    (check! e (rt/rt-poisoned? st) "SHUTDOWN does not lift the poison")
+    (equal! e "refused verbs change no tensor" live (live-count st))
+    (equal! e "refused verbs change no descriptor" (fx+ fds held) (fd-count))
+    ;; Poison belongs to one session, not to the shared registry.
+    (equal! e "peer session still works" 4 (rt/tensorslot-numel (slot peer (make! e peer "ZEROS" (list "f32" "2,2")))))
+    (need (io/io-teardown-all! st) "teardown of a poisoned session")
+    (equal! e "teardown closes every descriptor" fds (fd-count))
+    (equal! e "teardown frees every handle" spare (spare-handles))
+    (need (io/io-teardown-all! st) "repeated teardown")
+    (equal! e "destroy poisoned session" 0 (rt/rt-state-destroy! st))
+    (close! e peer)
+    (equal! e "nothing left open" (cons fds spare) (cons (fd-count) (spare-handles)))))
+
+;; ---- Runner ----
+
+;; Every CPU module on top of the unified IO registry. CPU_MT verbs start threads per call, so no pool outlives them.
+(def- full-registry! ((pool tp/CpuPool)) -> rt/VerbRegistry (!ffi !dyn !try !actors)
+  (let* ((r (io/register-io-verbs! (rt/verb-registry-new)))
+         (r (tbe/register-tbe-verbs! (ops/register-ops-verbs! r)))
+         (r (fp8/register-fp8-verbs! (bf/register-bf16-verbs! r)))
+         (r (fast/register-fast-lowbit-gemm-verbs! (qx/register-quant-extra-verbs! r))))
+    (mt/register-mt-accel-verbs-on! (tp/register-thread-pool-verbs! r) pool)))
+
+;; Prints the assertions that a section added.
+(def- report! ((e Env) (label str)) -> bool (!ffi !io)
+  (let ((p (env-tally e)))
+    (print (cat "[PASS] " label " (running total: " (str (ffi-read-i64-fx p 0)) " values, "
+                (str (ffi-read-i64-fx p 8)) " checks)"))
+    t))
+
+;; Runs all sections inside a private directory, which is also the IO root.
+(def- suite! ((root str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try !actors)
+  (let* ((wide (rt/rt-state-new 8)) (pool (tp/cpu-pool-for-state wide)) (reg (full-registry! pool))
+         (tally (ffi-alloc-buf 16)) (e (make-env reg (sub root (fx- (len root) 6) (len root)) tally))
+         (fds (fd-count)) (cwd (sys-getcwd)))
+    (rt/rt-state-destroy! wide)
+    (ffi-memset tally 0 16)
+    (unwind-protect
+      (progn
+        ;; The IO root must be absolute and free of symlinks, which $TMPDIR may not be.
+        (check! e (and (fx= (t-chdir root) 0) (fx= (t-setenv "ALIEN_ML_IO_ROOT" (sys-getcwd) 1) 0))
+                "enter the private directory")
+        ;; 72 IO verbs, then 82 ops, 6 TBE, 8 bf16, 6 FP8, 13 quantization, 3 fast low-bit, 3 thread and 5 CPU_MT verbs.
+        (equal! e "landed CPU and IO verbs" 198 (length (rt/verb-names reg)))
+        (gguf-suite! e)
+        (report! e "GGUF: 12 quantized types through F32, bf16, W8A8, INT4 and FP4 products and four file formats")
+        (w4-suite! e)
+        (report! e "W4: F32, BF16 and F16 sources, groups of 32, 64 and 128, five products, slices and reload")
+        (codec-suite! e)
+        (report! e "bf16 and FP8: all codes across every transport, and CPU_MT verbs on 0, 3 and 7 counted workers")
+        (tbe-suite! e)
+        (report! e "TBE: training resumed from checkpoint and bulk files, quantized tables, damaged files")
+        (poison-suite! e)
+        (report! e "poison and teardown: every verb refused, every descriptor and handle released")
+        (equal! e "descriptors at exit" fds (fd-count)))
+      (t-chdir cwd))
+    (let ((values (ffi-read-i64-fx tally 0)) (checks (ffi-read-i64-fx tally 8)))
+      (ffi-free-buf tally 16)
+      (print (cat "[PASS] test_parity_cpu_io_quant_live: " (str (fx+ values checks)) " assertions passed ("
+                  (str values) " values, " (str checks) " checks)"))
+      0)))
+
+;; The temporary directory is removed even when an assertion stops the suite.
+(def main () -> i64 (!ffi !dyn !fs !fs-ro !io !try !exec !actors)
+  (sh/with-temp-dir "alien_ml_quant_parity" suite!))
