@@ -1,0 +1,287 @@
+;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/fake_driver.aln -- A CUDA driver and cuBLASLt that record every call in the
+;;; trace. The driver takes kernel arity and parameter widths from the PTX that the runtime embeds, and call number `fail`
+;;; of a request fails. Host allocations of the runtime go through trace_malloc and its siblings, which can fail too.
+
+(module gpu_launch_trace.fake_driver
+  (import gpu_launch_trace.runtime :as t)
+  (import str :as s)
+  (export open-session!)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-strstr "strstr" ((text c-ptr) (part c-str)) -> c-ptr)
+
+  ;;; Host allocations.
+
+  ;; True when this host allocation must fail.
+  (def- host-fault? () -> bool !ffi
+    (and (not (fx= (t/g hfail) 0))
+         (progn (t/bump! hcalls) (fx= (t/g hcalls) (t/g hfail)))
+         (t/g! hit 1)))
+
+  ;; What the runtime calls instead of malloc, calloc and realloc.
+  (def host-malloc ((n int)) -> int !ffi (if (host-fault?) 0 (t/alloc n)))
+  (def host-calloc ((n int) (size int)) -> int !ffi (if (host-fault?) 0 (c-calloc n size)))
+  (def host-realloc ((p int) (n int)) -> int !ffi (if (host-fault?) 0 (c-realloc p n)))
+  (export-c "trace_malloc" host-malloc ((n u64)) -> c-ptr)
+  (export-c "trace_calloc" host-calloc ((n u64) (size u64)) -> c-ptr)
+  (export-c "trace_realloc" host-realloc ((p c-ptr) (n u64)) -> c-ptr)
+
+  ;;; Driver.
+
+  ;; Counts a driver call; true, and traced, when it is the one that must fail.
+  (def- fault? ((what str)) -> bool !ffi
+    (t/bump! calls)
+    (and (fx= (t/g calls) (t/g fail)) (t/say " fault " what "\n")))
+
+  ;; rc if this call must fail, else 0.
+  (def- outcome ((what str) (rc i64)) -> i64 !ffi (if (fault? what) rc 0))
+
+  ;; Module i is its image address and its name, the first kernel, so load and unload order show in the trace.
+  (def- module-at ((i i64)) -> int !ffi (t/elem (t/at-cell mods) 104 i))
+
+  ;; Index of the module with this image, added if it is new.
+  (def- module-of ((image int) (i i64)) -> i64 (!io !ffi)
+    (cond ((and (fx< i (t/g nmod)) (= (ffi-read-ptr (module-at i) 0) image)) i)
+          ((fx< i (t/g nmod)) (module-of image (fx+ i 1)))
+          (t (let ((entry (c-strstr image ".entry ")))
+               (if (or (= entry 0) (fx= i 64)) (t/die! "unexpected module"))
+               (ffi-write-ptr (module-at i) 0 image)
+               (t/text! (+ (module-at i) 8) 96 (ffi-read-str (+ entry 7) (name-length (+ entry 7) 0)))
+               (t/g! nmod (fx+ i 1))
+               i))))
+
+  ;; Length of the kernel name at p.
+  (def- name-length ((p int) (i i64)) -> i64 !ffi (if (member (ffi-read-u8 p i) '(40 32 10 0)) i (name-length p (fx+ i 1))))
+
+  ;; Loads a module, whose handle is its table entry.
+  (t/handler cu-load ((out int) (image int) (n i64) (opts int) (vals int))
+    (ffi-write-ptr out 0 0)
+    (if (fault? "load")
+      3
+      (let ((m (module-at (module-of image 0))))
+        (ffi-write-ptr out 0 m)
+        (t/say " load " (t/cstr (+ m 8)) " " n "\n")
+        0)))
+  ;; Traces that a module is unloaded.
+  (t/handler cu-unload ((m int)) (t/say " unload " (t/cstr (+ m 8)) "\n") 0)
+
+  ;; Kernel i is its arity, 32 parameter widths in bytes, and its name.
+  (def- kernel-at ((i i64)) -> int !ffi (t/elem (t/at-cell fns) 136 i))
+  ;; Name of kernel k.
+  (def- kernel-name ((k int)) -> str !ffi (t/cstr (+ k 40)))
+
+  ;; PTX of the entry name at or after p: its text from the parameter list on.
+  (def- find-entry ((p int) (name str)) -> int (!io !ffi)
+    (let* ((pattern (cat ".entry " name)) (hit (c-strstr p pattern)) (end (+ hit (len pattern))))
+      (cond ((= hit 0) (t/die! (cat "no PTX entry " name)) 0)
+            ((member (ffi-read-u8 end 0) '(40 32 10)) end)
+            (t (find-entry end name)))))
+
+  ;; Stores the width of every ".param .TYPE" of the list and returns their number.
+  (def- store-widths! ((k int) (name str) (params (list str)) (n i64)) -> i64 (!io !ffi)
+    (if (null params)
+      n
+      (let* ((ty (s/trim-left (car params))) (bits (s/parse-uint (car (s/split-ws (sub ty 2 (len ty)))))))
+        (if (or (fx= n 32) (not (member (sub ty 0 2) '(".u" ".s" ".b" ".f"))) (null bits))
+          (t/die! (cat "unexpected parameter of " name)))
+        (ffi-write-u8 k (fx+ 8 n) (/ bits 8))
+        (store-widths! k name (cdr params) (fx+ n 1)))))
+
+  ;; Looks a kernel up by name; its handle is its table entry.
+  (t/handler cu-getfn ((out int) (m int) (name-p int))
+    (if (fault? "getfn")
+      4
+      (let ((name (t/cstr name-p)))
+        (t/say " getfn " name "\n")
+        (ffi-write-ptr out 0 (kernel-at (kernel-of m name 0)))
+        0)))
+
+  ;; Index of the kernel with this name, parsed from the module's PTX the first time.
+  (def- kernel-of ((m int) (name str) (i i64)) -> i64 (!io !ffi)
+    (cond ((and (fx< i (t/g nfn)) (equal (kernel-name (kernel-at i)) name)) i)
+          ((fx< i (t/g nfn)) (kernel-of m name (fx+ i 1)))
+          (t (let* ((k (kernel-at i)) (p (find-entry (ffi-read-ptr m 0) name)))
+               (if (fx= i 128) (t/die! "too many kernels"))
+               (t/text! (+ k 40) 96 name)
+               (ffi-write-i64 k 0 (store-widths! k name
+                                                 (cdr (s/split-str (ffi-read-str p (ffi-find-byte p 0 65536 41)) ".param")) 0))
+               (t/g! nfn (fx+ i 1))
+               i))))
+
+  ;; Parameter i of a launch, read with the width that the PTX declares.
+  (def- param ((k int) (params int) (i i64)) -> int !ffi
+    (t/rd (ffi-read-ptr params (fx* 8 i)) 0 (t/small (* 8 (ffi-read-u8 k (fx+ 8 i))))))
+  ;; Parameters i and up of a launch as text.
+  (def- param-text ((k int) (params int) (i i64)) -> str !ffi
+    (if (fx= i (ffi-read-i64 k 0)) "" (cat " " (t/hex (param k params i)) (param-text k params (fx+ i 1)))))
+
+  ;; Records a launch with its grid, block, stream and all parameter values.
+  (t/handler cu-launch ((k int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream int) (params int)
+                  (extra int))
+    (if (= k 0) (t/die! "NULL kernel launched"))
+    (let ((i (t/small (/ (- k (kernel-at 0)) 136))))
+      (if (fx= (t/g ran i) 0) (progn (t/g! (ran i) 1) (t/bump! kernels))))
+    (t/say " launch " (kernel-name k) " " gx "," gy "," gz " " bx "," by "," bz " " shared " @" (t/hex stream)
+           (param-text k params 0) "\n")
+    (outcome "launch" 7))
+
+  ;; Hands out device addresses, which only grow, in steps of 1 MiB.
+  (t/handler cu-alloc ((out int) (n int))
+    (ffi-write-u64 out 0 0)
+    (if (fault? "alloc")
+      2
+      (let ((p (t/w next-mem)))
+        (ffi-write-u64 out 0 p)
+        (t/w! next-mem (+ p (* 1048576 (/ (+ n 1048575) 1048576))))
+        (t/say " alloc " n "\n")
+        0)))
+  ;; Traces a free; the address is not reused.
+  (t/handler cu-free ((p int)) (t/say " free " (t/hex p) "\n") (outcome "free" 5))
+
+  ;; Number of an event.
+  (def- event ((e int)) -> i64 (!io !ffi) (t/event-index e 4096))
+  ;; Hands out the next event handle, after 4096 the first one again.
+  (t/handler cu-event-new ((out int) (flags i64))
+    (ffi-write-ptr out 0 0)
+    (if (fault? "evnew")
+      9
+      (let ((i (fxmod (t/g nev) 4096)))
+        (t/g! nev (fx+ i 1))
+        (ffi-write-ptr out 0 (t/event-handle i))
+        (t/say " evnew " flags "\n")
+        0)))
+  ;; Traces that an event is destroyed.
+  (t/handler cu-event-delete ((e int)) (t/say " evdel " (event e) "\n") 0)
+  ;; Traces that a stream records an event.
+  (t/handler cu-event-record ((e int) (stream int))
+    (t/say " evrec " (event e) " " (t/hex stream) "\n")
+    (outcome "evrec" 10))
+  ;; Traces that a stream waits for an event.
+  (t/handler cu-event-wait ((stream int) (e int) (flags i64))
+    (t/say " evwait " (t/hex stream) " " (event e) " " flags "\n")
+    (outcome "evwait" 11))
+  ;; Every third query finds its event still busy.
+  (t/handler cu-event-query ((e int))
+    (t/bump! evq)
+    (let ((busy (fx= (fxmod (t/g evq) 3) 0)))
+      (t/say " evq " (event e) " " (if busy 1 0) "\n")
+      (if busy 600 0)))
+  ;; Traces a sync or a query of a stream, which is always idle.
+  (t/handler cu-sync ((stream int)) (t/say " sync " (t/hex stream) "\n") (outcome "sync" 6))
+
+  ;; SM count, compute capability major and minor, and 65536 for any limit.
+  (t/handler cu-attribute ((out int) (which i64) (dev i64))
+    (if (fault? "attr")
+      8
+      (progn (ffi-write-i32 out 0 (cond ((fx= which 16) (t/g sms)) ((fx= which 75) (t/g cc)) ((fx= which 76) 0) (t 65536))) 0)))
+
+  ;;; cuBLASLt: objects are numbered, and every attribute, layout and product is traced.
+
+  ;; Version that the runtime reads through dlsym.
+  (def lt-version () -> int !ffi (t/g ltver))
+  (export-c "cublasLtGetVersion" lt-version () -> u64)
+
+  ;; Stores the next object number at out, or fails.
+  (def- lt-new ((out int) (what str)) -> i64 !ffi
+    (if (fault? what)
+      7
+      (progn (t/bump! obj) (ffi-write-ptr out 0 (t/g obj)) 0)))
+  ;; Traces attribute which of object p, of 4 or 8 bytes.
+  (def- lt-attribute ((what str) (p int) (which i64) (value int) (n int)) -> i64 (!io !ffi)
+    (if (not (member n '(4 8))) (t/die! (cat what ": attribute of " (str n) " bytes")))
+    (t/say " " what " " p " " which " " (t/hex (t/rd value 0 (t/small (* 8 n)))) "/" n "\n")
+    (outcome what 7))
+
+  ;; Operation descriptors.
+  (t/handler lt-op-new ((out int) (compute i64) (scale i64)) (t/say " op " compute " " scale "\n") (lt-new out "op_new"))
+  (t/handler lt-op-delete ((p int)) (t/say " op_del " p "\n") 0)
+  (t/handler lt-op-set ((p int) (which i64) (value int) (n int)) (lt-attribute "op_set" p which value n))
+  ;; Matrix layouts.
+  (t/handler lt-layout-new ((out int) (ty i64) (rows int) (cols int) (ld int))
+    (t/say " lay " ty " " rows " " cols " " ld "\n")
+    (lt-new out "lay_new"))
+  (t/handler lt-layout-delete ((p int)) (t/say " lay_del " p "\n") 0)
+  ;; Preferences.
+  (t/handler lt-pref-new ((out int)) (lt-new out "pref_new"))
+  (t/handler lt-pref-delete ((p int)) (t/say " pref_del " p "\n") 0)
+  (t/handler lt-pref-set ((p int) (which i64) (value int) (n int)) (lt-attribute "pref_set" p which value n))
+
+  ;; Offers up to four algorithms with mixed workspace sizes, or none.
+  (t/handler lt-heuristic ((h int) (op int) (a int) (b int) (c int) (d int) (pref int) (cap i64) (out int) (count int))
+    (ffi-write-i32 count 0 0)
+    (t/say " heur " h " " op " " a " " b " " c " " d " " pref " " cap "\n")
+    (if (fault? "heur")
+      7
+      (let* ((id (fx+ (t/g obj) 1)) (n (if (fx> (fxmod id 5) cap) cap (fxmod id 5))))
+        (t/g! obj id)
+        (ffi-write-i32 count 0 n)
+        (t/each (i 0 n)
+          (let ((r (t/elem out (t/const RtLtHeuristic.size) i)))
+            (ffi-memset r 0 (t/const RtLtHeuristic.size))
+            (ffi-write-u64 (t/at-field r RtLtHeuristic.algo.data) 0 (fx+ (fx* 16 id) i))
+            (t/f! r RtLtHeuristic.workspace_size (nth (fxmod (fx+ id (fx* 3 i)) 5) '(0 4096 33554432 67108864 1073741824))
+                    RtLtHeuristic.state (if (fx= (fxmod (fx+ id i) 7) 0) 1 0))
+            (ffi-write-f32 (t/at-field r RtLtHeuristic.waves_count) 0 (f64 (fx+ i 1)))))
+        0)))
+
+  ;; C "%a" of a float with these bits.
+  (def- hex-float ((bits i64)) -> str
+    (let ((e (fxand (fxshr bits 23) 255)) (m (fxand bits 8388607)) (sign (if (fx>= bits 2147483648) "-" "")))
+      (cond ((fx= e 255) (cat sign (if (fx= m 0) "inf" "nan")))
+            ((not (fx= e 0)) (cat sign (hex-normal m (fx- e 127))))
+            ((fx= m 0) (cat sign "0x0p+0"))
+            (t (cat sign (hex-subnormal m -126))))))
+
+  ;; The number (1 + m / 2^23) * 2^e, and the subnormal m / 2^23 * 2^e, whose first bit C moves before the point.
+  (def- hex-normal ((m i64) (e i64)) -> str
+    (let ((digits (trim-zeros (s/pad-left (t/hex (fx* 2 m)) 6 "0"))))
+      (cat "0x1" (if (equal digits "") "" ".") digits "p" (if (fx< e 0) "" "+") (str e))))
+  (def- hex-subnormal ((m i64) (e i64)) -> str
+    (if (fx>= m 8388608) (hex-normal (fx- m 8388608) e) (hex-subnormal (fx* 2 m) (fx- e 1))))
+
+  ;; x without the zeros at its end, and the float at p as text.
+  (def- trim-zeros ((x str)) -> str (if (s/ends-with x "0") (trim-zeros (sub x 0 (fx- (len x) 1))) x))
+  (def- factor ((p int)) -> str !ffi (hex-float (t/small (ffi-read-u32 p 0))))
+
+  ;; Records a product with every operand, layout and factor.
+  (t/handler lt-matmul ((h int) (op int) (alpha int) (a int) (la int) (b int) (lb int) (beta int)
+                  (c int) (lc int) (d int) (ld int) (algo int) (ws int) (n int) (stream int))
+    (t/say " mul " h " " op " " (factor alpha) " " (t/hex a) " " la " " (t/hex b) " " lb " " (factor beta) " "
+           (t/hex c) " " lc " " (t/hex d) " " ld " " (t/hex (ffi-read-u64 algo 0)) " " (t/hex ws) " " n " @" (t/hex stream) "\n")
+    (outcome "mul" 7))
+
+  ;; Points the session, the peer-to-peer table and a new cuBLASLt context at the functions above.
+  (def- attach! () -> bool !ffi
+    (let ((st (t/w st)) (p2p (t/fn-ref "&g_nccl_p2p")) (lt (t/new-block (t/const RtCublasLt.size))))
+      (t/w! next-mem 17592186044416)
+      (t/g! sms 108 cc 8 ltver 130000)
+      (t/hook! st (RtState.cu.cuModuleLoadDataEx cu-load) (RtState.cu.cuModuleUnload cu-unload)
+                  (RtState.cu.cuModuleGetFunction cu-getfn) (RtState.cu.cuLaunchKernel cu-launch)
+                  (RtState.cu.cuMemAlloc_v2 cu-alloc) (RtState.cu.cuMemFree_v2 cu-free)
+                  (RtState.cu.cuStreamSynchronize cu-sync) (RtState.cu.cuDeviceGetAttribute cu-attribute)
+                  (RtState.cu.cuEventCreate cu-event-new) (RtState.cu.cuEventDestroy_v2 cu-event-delete)
+                  (RtState.cu.cuEventRecord cu-event-record) (RtState.cu.cuStreamWaitEvent cu-event-wait))
+      (t/hook! p2p (RtNcclP2pApi.cuEventQuery cu-event-query) (RtNcclP2pApi.cuStreamQuery cu-sync))
+      (t/f! st RtState.cublaslt lt)
+      (t/f! lt RtCublasLt.handle 1)
+      (t/hook! lt (RtCublasLt.op_create lt-op-new) (RtCublasLt.op_destroy lt-op-delete)
+                  (RtCublasLt.op_set lt-op-set) (RtCublasLt.layout_create lt-layout-new)
+                  (RtCublasLt.layout_destroy lt-layout-delete) (RtCublasLt.pref_create lt-pref-new)
+                  (RtCublasLt.pref_destroy lt-pref-delete) (RtCublasLt.pref_set lt-pref-set)
+                  (RtCublasLt.heuristic lt-heuristic) (RtCublasLt.matmul lt-matmul))))
+
+  ;; Opens a CUDA session with 5 streams, of which the pool has 4 and uses 3, and 5 graphs. The generator starts from seed.
+  (def open-session! ((seed int)) -> bool !ffi
+    (let ((st (t/new-block (t/const RtState.size))) (pool (t/new-block (t/const RtCudaStreamsState.size))))
+      (t/w! st st rng (u64-xor 88172645463325252 (u64* seed 11400714819323198485)) digest (t/fnv-start))
+      (t/f! st RtState.streams_state pool RtState.is_cuda 1 RtState.cu.loaded 1)
+      (t/text! (t/at-field st RtState.sm_arch) (t/const RtState.sm_arch.len) "sm_80")
+      (t/each (i 0 5) (t/w! (streams i) (fx+ 20480 (fx* 16 i))))
+      (t/each (i 1 5)
+        (ffi-write-ptr (t/at-field pool RtCudaStreamsState.streams) (fx* 8 i) (t/w streams i))
+        (ffi-write-u8 (t/at-field pool RtCudaStreamsState.stream_used) i (if (fx< i 4) 1 0)))
+      (t/f! st RtState.cu.stream (t/w streams 0))
+      (t/f! pool RtCudaStreamsState.default_stream (t/w streams 0))
+      (t/each (g 1 6) (t/f! (t/graph g) RtCudaGraph.in_use 1 RtCudaGraph.cap_seq g))
+      (attach!))))

@@ -1,0 +1,271 @@
+;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/runtime.aln -- What the launch trace drivers share: their state, access to
+;;; runtime structs and functions, the random generator, the trace digest, and requests as the daemon would parse them.
+;;;
+;;; The runner generates trace_layout from the DWARF of the runtime object. Unknown cell, field and function names fail to
+;;; compile. Pointers, handles and other 64-bit words are unsigned; only counters are i64.
+
+(module gpu_launch_trace.runtime
+  (import gpu_launch_trace.runtime_fns :as fns)
+  (import trace_layout :as tl)
+  (export g g! w w! bump! at-cell f f! handler enter! leave! check-handlers! hook! call at-field const fn-ref try-call get-i64
+          set-i64! get-u64 set-u64! rd wr! small
+          fn-at cells alloc release cstr text! die! each each! each-of! any-i? new-block slot graph elem say say! hex fnv
+          fnv-start rn rr pc pick dt-f32 dt-i32 dt-u32 dt-i64 dt-u64 dt-f16 dt-bf16 dt-u8 req! args! req-verb tokens slot! top-p!
+          Reply make-reply reply-rc reply-ec reply-eb reply-pay with-reply dispatch send! sampling! failure
+          select-stream! teardown-sampling! event-handle event-index)
+
+  (extern-c c-fn-at "trace_fn" ((i i64)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-exit "exit" ((rc i32)) -> void)
+  (extern-c c-fputs "fputs" ((s c-str) (out c-ptr)) -> i32)
+
+  ;;; Driver state, runtime structs and functions.
+
+  ;; Driver state as (name words), zeroed at start.
+  (def- cell-table () -> list
+    '((rng 1) (digest 1) (out 1) (st 1) (streams 5) (verb 8) (tok 192) (tk 24) (nt 1)
+      ;; Host allocation hfail and driver call fail of a request fail; hit tells whether an allocation did.
+      (hfail 1) (hcalls 1) (hit 1) (fail 1) (calls 1) (busy 1)
+      ;; Fake driver: modules (image, name), kernels (arity, widths, name), numbered objects and the reply counts.
+      (nmod 1) (mods 832) (nfn 1) (fns 2176) (ran 128) (kernels 1) (next-mem 1) (nev 1) (evq 1) (sms 1) (cc 1) (obj 1) (ltver 1)
+      (seq 1) (ok 1) (err 1) (unknown 1) (errno 1) (fe 1)
+      ;; Stream-order model: queues with vector clocks, blocks and their uses, events, captured graphs and destroyed streams.
+      (nq 1) (q 128) (tick 128) (host 128) (see 16384) (nblk 1) (blk-p 512) (blk-n 512) (last 65536)
+      (nevt 1) (evt 262144) (evt-q 2048) (nnode 1) (node 512) (graph-n 5) (graph-b 2560) (ngone 1) (gone 128)
+      (race 1) (early 1) (waits 1) (queued 1) (joins 1) (failed 1) (nstream 1) (thread 1) (theirs 3)
+      ;; Its faults: 1 in nofail event calls and 1 in nodev allocations and launches of a sampling request fail, events are
+      ;; busy slow percent of the time, nowait never completes, and once counts down the calls that fail.
+      (smp 1) (nofail 1) (nodev 1) (slow 1) (nowait 1) (once 1)
+      ;; Driver on which cuBLAS refuses one stream.
+      (refuse 1) (refused 1) (ops 1) (after 1) (load-rc 1) (cap-rc 1) (op-rc 1)))
+
+  ;; Offset of a cell, layout row of a field and position of a runtime function.
+  (def- cell-off (name rows off)
+    (cond ((null rows) (error (cat "no cell " (str name))))
+          ((eq (car (car rows)) name) off)
+          (t (cell-off name (cdr rows) (+ off (* 8 (nth 1 (car rows))))))))
+  (def- row (name rows)
+    (cond ((null rows) (error (cat "no field " (str name)))) ((eq (car (car rows)) name) (cdr (car rows)))
+          (t (row name (cdr rows)))))
+  (def- fn-pos (name xs i)
+    (cond ((null xs) (error (cat "no runtime function " name))) ((equal (car xs) name) i) (t (fn-pos name (cdr xs) (+ i 1)))))
+
+  ;; An integer that must fit a counter.
+  (def small ((v int)) -> i64 (if (fixnump v) v (error (cat "not a counter: " (str v)))))
+
+  ;; Address of runtime function or object i, and of the driver state.
+  (def fn-at ((i i64)) -> int !ffi (c-fn-at i))
+  (def cells () -> int !ffi (c-fn-at 0))
+  ;; Loads and stores of word i of the cell at off, as a counter or as an unsigned word.
+  (def get-i64 ((off i64) (i i64)) -> i64 !ffi (small (ffi-read-i64 (cells) (fx+ off (fx* 8 i)))))
+  (def set-i64! ((off i64) (i i64) (v i64)) -> bool !ffi (ffi-write-i64 (cells) (fx+ off (fx* 8 i)) v) t)
+  (def get-u64 ((off i64) (i i64)) -> int !ffi (ffi-read-u64 (cells) (fx+ off (fx* 8 i))))
+  (def set-u64! ((off i64) (i i64) (v int)) -> bool !ffi (ffi-write-u64 (cells) (fx+ off (fx* 8 i)) v) t)
+
+  ;; (g name [i]) reads a counter cell and (w name [i]) a word cell. (g! place v ...) and (w! place v ...) store, where a place
+  ;; is a name or (name i), and (bump! name) adds one.
+  (defmacro g (name &rest i) `(get-i64 ,(cell-off name (cell-table) 0) ,(if i (car i) 0)))
+  (defmacro w (name &rest i) `(get-u64 ,(cell-off name (cell-table) 0) ,(if i (car i) 0)))
+  (def- place (p) (if (pairp p) (list (cell-off (car p) (cell-table) 0) (nth 1 p)) (list (cell-off p (cell-table) 0) 0)))
+  (defmacro g! (p v &rest more) `(progn (set-i64! ,@(place p) ,v) ,@(if more `((g! ,@more)) nil)))
+  (defmacro w! (p v &rest more) `(progn (set-u64! ,@(place p) ,v) ,@(if more `((w! ,@more)) nil)))
+  (defmacro bump! (name) `(set-i64! ,(cell-off name (cell-table) 0) 0 (fx+ (get-i64 ,(cell-off name (cell-table) 0) 0) 1)))
+  (defmacro at-cell (name) `(+ (cells) ,(cell-off name (cell-table) 0)))
+
+  ;; Loads and stores a scalar of the layout's access type: its bits, negative if signed.
+  (def rd ((p int) (off i64) (ty i64)) -> int !ffi
+    (cond ((fx= ty 64) (ffi-read-u64 p off)) ((fx= ty 8) (ffi-read-u8 p off)) ((fx= ty 32) (ffi-read-u32 p off))
+          ((fx= ty -64) (ffi-read-i64 p off)) (t (ffi-read-i32 p off))))
+  (def wr! ((p int) (off i64) (ty i64) (v int)) -> bool !ffi
+    (cond ((fx= ty 64) (ffi-write-u64 p off v)) ((fx= ty 8) (ffi-write-u8 p off v))
+          ((fx= ty 32) (ffi-write-i32 p off (u64->i64 v)))
+          ((fx= ty -64) (ffi-write-i64 p off v)) (t (ffi-write-i32 p off v)))
+    t)
+  (def- access (r)
+    (let ((ty (nth 1 r)))
+      (cond ((eq ty 'u8) 8) ((eq ty 'u32) 32) ((eq ty 'i32) -32) ((eq ty 'u64) 64) ((eq ty 'i64) -64)
+            (t (error (cat "not a scalar field: " (str r)))))))
+
+  ;; (f p Struct.field) reads a field of the struct at p, (f! p Struct.field v ...) stores fields, at-field is the address of
+  ;; one, const a size or length, and fn-ref a runtime function or object. (handler name params body ...) defines a driver
+  ;; function that returns int, and (hook! p (Struct.field handler) ...) stores callbacks of the C type of each field.
+  (defmacro f (p name)
+    (let* ((r (row name (tl/fields))) (ty (access r)))
+      (if (or (= ty 64) (= ty -64)) `(rd ,p ,(car r) ,ty) `(small (rd ,p ,(car r) ,ty)))))
+  (defmacro f! (p name v &rest more)
+    (let ((r (row name (tl/fields)))) `(progn (wr! ,p ,(car r) ,(access r) ,v) ,@(if more `((f! ,p ,@more)) nil))))
+  (defmacro at-field (p name) `(+ ,p ,(car (row name (tl/fields)))))
+  (defmacro const (name) (car (row name (tl/fields))))
+  (defmacro handler (name ps &rest body)
+    `(def ,name ,ps -> i64 (!io !ffi) (enter!) (leave! (progn ,@body))))
+  (def- params (tys names)
+    (if (null tys) nil (cons (list (car names) (fns/abi-type (car tys))) (params (cdr tys) (cdr names)))))
+  (defmacro hook! (p h &rest more)
+    (let* ((sig (fns/signature-of (car h))) (ps (params (cdr sig) '(a b c d e f g h i j k l m n o p))))
+      `(progn (f! ,p ,(car h) (ffi-callback ,(nth 1 h) ,ps -> ,(fns/abi-type (car sig)))) ,@(if more `((hook! ,p ,@more)) nil))))
+  (defmacro fn-ref (name) `(fn-at ,(fn-pos name (append (fns/runtime-fns) (fns/library-fns)) 0)))
+
+  ;; (call "name" arg ...) calls a runtime function with the types of its C signature. An argument for a const char * is an
+  ;; address, or (c-str text).
+  (defmacro call (name &rest args)
+    (let ((sig (fns/signature-of name)))
+      `(call-c-fn (c-fn ,(arg-types name (cdr sig) args) -> ,(fns/abi-type (car sig))) (fn-ref ,name) ,@(arg-values args))))
+  (def- text-arg? (arg) (and (pairp arg) (eq (car arg) 'c-str)))
+  (def- arg-types (name tys args)
+    (cond ((and (null tys) (null args)) nil)
+          ((or (null tys) (null args)) (error (cat "wrong number of arguments for " name)))
+          (t (cons (if (and (text-arg? (car args)) (equal (car tys) "const char *")) 'c-str (fns/abi-type (car tys)))
+                   (arg-types name (cdr tys) (cdr args))))))
+  (def- arg-values (args)
+    (if (null args) nil (cons (if (text-arg? (car args)) (nth 1 (car args)) (car args)) (arg-values (cdr args)))))
+
+  ;; Bracket a driver function. A trap in a callback only makes it return 0, so the next one, or the end of the program, finds
+  ;; it still open. Driver functions never call each other.
+  (def enter! () -> bool (!io !ffi) (check-handlers!) (g! busy 1))
+  (def leave! ((rc i64)) -> i64 !ffi (g! busy 0) rc)
+  (def check-handlers! () -> bool (!io !ffi) (or (fx= (g busy) 0) (die! "a driver function trapped")))
+
+  ;;; Memory, text and loops.
+
+  ;; Uninitialized block of exactly n bytes, its release, and a zeroed block.
+  (def alloc ((n int)) -> int !ffi (c-malloc n))
+  (def release ((p int)) -> bool !ffi (c-free p) t)
+  (def new-block ((n i64)) -> int !ffi (let ((p (alloc n))) (ffi-memset p 0 n) p))
+
+  ;; C string at p, and a store of s into the n bytes at p, padded with NULs.
+  (def cstr ((p int)) -> str !ffi (or (ffi-read-cstr p 65536) "NULL"))
+  (def text! ((p int) (n i64) (s str)) -> bool !ffi
+    (ffi-memset p 0 n)
+    (ffi-write-bytes p (fx- n 1) s)
+    t)
+
+  ;; Prints msg and ends the process; an error raised in a callback would not stop the runtime.
+  (def die! ((msg str)) -> bool (!io !ffi) (print msg) (c-exit 3) nil)
+
+  ;; Calls fn for every element of xs; (each (i lo n) body ...) runs body for i up to n - 1, and any-i? tells whether fn holds
+  ;; for some i.
+  (def (each-of! a !e) ((xs (list a)) (fn (fn (a) any !e))) -> bool !e
+    (or (null xs) (progn (funcall fn (car xs)) (each-of! (cdr xs) fn))))
+  (defmacro each (range &rest body) `(each! ,(nth 1 range) ,(nth 2 range) (lambda ((,(car range) i64)) -> any ,@body)))
+  (def (each! !e) ((i i64) (n i64) (fn (fn (i64) any !e))) -> bool !e
+    (if (fx>= i n) t (progn (funcall fn i) (each! (fx+ i 1) n fn))))
+  (def (any-i? !e) ((i i64) (n i64) (fn (fn (i64) bool !e))) -> bool !e
+    (and (fx< i n) (or (funcall fn i) (any-i? (fx+ i 1) n fn))))
+
+  ;; Lowercase hexadecimal of an unsigned word.
+  (def hex ((v int)) -> str (hex-tail v ""))
+  (def- hex-tail ((v int) (acc str)) -> str
+    (let* ((d (small (u64-and v 15))) (acc (cat (sub "0123456789abcdef" d (fx+ d 1)) acc)) (rest (u64-shr v 4)))
+      (if (= rest 0) acc (hex-tail rest acc))))
+
+  ;; FNV-1a over the bytes of s from i on.
+  (def fnv-start () -> int 1469598103934665603)
+  (def fnv ((h int) (s str) (i i64) (n i64)) -> int
+    (if (fx= i n) h (fnv (u64* (u64-xor h (byte s i)) 1099511628211) s (fx+ i 1) n)))
+
+  ;; Appends text to the trace: to its digest, and to the trace file when there is one.
+  (def say! ((s str)) -> bool !ffi
+    (w! digest (fnv (w digest) s 0 (len s)))
+    (or (= (w out) 0) (fx>= (c-fputs s (w out)) 0)))
+  (defmacro say (&rest parts) `(say! (string-join (list ,@(say-parts parts)) "")))
+  (def- say-parts (parts)
+    (if (null parts) nil (cons (if (stringp (car parts)) (car parts) (list 'str (car parts))) (say-parts (cdr parts)))))
+
+  ;; Event i as a handle that no one may dereference, and the number of handle e, which must be below n.
+  (def event-handle ((i i64)) -> int (fx+ 9437184 (fx* 16 i)))
+  (def event-index ((e int) (n i64)) -> i64 (!io !ffi)
+    (let ((i (small (/ (- e (event-handle 0)) 16)))) (if (and (fx>= i 0) (fx< i n)) i (progn (die! "unknown event") 0))))
+
+  ;;; Random numbers (xorshift64*).
+
+  ;; Next word, a number in [a, b], true p percent of the time, and an element of xs.
+  (def rn () -> int !ffi
+    (let* ((a (w rng)) (b (u64-xor a (u64-shl a 13))) (c (u64-xor b (u64-shr b 7))) (d (u64-xor c (u64-shl c 17))))
+      (w! rng d)
+      (u64* d 2685821657736338717)))
+  (def rr ((a i64) (b i64)) -> i64 !ffi (fx+ a (small (u64-rem (rn) (fx+ (fx- b a) 1)))))
+  (def pc ((p i64)) -> bool !ffi (< (u64-rem (rn) 100) p))
+  (def (pick a) ((xs (list a))) -> a !ffi (nth (small (u64-rem (rn) (length xs))) xs))
+
+  ;;; Session and requests.
+
+  ;; RtDtype codes, which alien_ml_rt_lib.c pins.
+  (def dt-f32 () -> i64 0)
+  (def dt-i32 () -> i64 2)
+  (def dt-u32 () -> i64 3)
+  (def dt-i64 () -> i64 4)
+  (def dt-u64 () -> i64 5)
+  (def dt-f16 () -> i64 7)
+  (def dt-bf16 () -> i64 8)
+  (def dt-u8 () -> i64 9)
+
+  ;; The session, element i of a struct array at p, and slot i and graph i of the session.
+  (def elem ((p int) (size i64) (i i64)) -> int (+ p (fx* size i)))
+  (def slot ((i i64)) -> int !ffi (elem (at-field (w st) RtState.slots) (const RtSlot.size) i))
+  (def graph ((i i64)) -> int !ffi (elem (at-field (w st) RtState.cgraphs) (const RtCudaGraph.size) i))
+
+  ;; (req! verb arg ...) starts a request, and (args! arg ...) appends to it; an argument is a number or text.
+  (def req! ((verb str) &rest args) -> bool !ffi
+    (text! (at-cell verb) 64 verb)
+    (g! nt 0)
+    (each-of! (append (list "REQ" "1" verb) args) tok!))
+  (def args! (&rest args) -> bool !ffi (each-of! args tok!))
+  (def- tok! ((arg any)) -> bool !ffi
+    (let* ((i (g nt)) (p (+ (at-cell tok) (fx* 64 i))))
+      (text! p 64 (str arg))
+      (w! (tk i) p)
+      (g! nt (fx+ i 1))))
+
+  ;; Verb of the request, and its arguments from token i on.
+  (def req-verb () -> str !ffi (cstr (at-cell verb)))
+  (def tokens ((i i64)) -> str !ffi (if (fx>= i (g nt)) "" (cat " " (cstr (w tk i)) (tokens (fx+ i 1)))))
+
+  ;; Makes slot i a live CUDA slot of n elements in its own address range, and returns its handle.
+  (def slot! ((i i64) (dt i64) (n i64)) -> int !ffi
+    (let* ((s (slot i)) (bytes (fx* n (small (call "rt_dtype_size" dt)))))
+      (ffi-memset s 0 (const RtSlot.size))
+      (f! s RtSlot.in_use 1 RtSlot.gen 1 RtSlot.is_cuda 1 RtSlot.dtype dt RtSlot.numel n RtSlot.nbytes bytes
+            RtSlot.alloc_bytes bytes RtSlot.dev_ptr (fx+ (fxshl i 40) (fx* 256 (rr 0 15))))
+      (call "rt_make_handle" i 1)))
+
+  ;; A SAMPLE_TOPK_TOPP request for n rows of 32000 logits.
+  (def top-p! ((n i64) (seed i64)) -> bool !ffi
+    (req! "SAMPLE_TOPK_TOPP" (slot! 1 (dt-f32) (fx* 32000 n)) (slot! 2 (dt-i32) n) (slot! 3 (dt-i64) 1) n 32000 0 "0.9" "0.7"
+          seed 1))
+
+  ;; Result of a dispatcher and its error code, error text and payload.
+  (struct Reply (rc i64) (ec str) (eb str) (pay str))
+
+  ;; Calls fn with exact-size payload, code and text buffers. pay is the initial payload, or nil to leave it uninitialized.
+  (def with-reply ((pay-n i64) (pay (? str)) (fn (fn (int int int) i64 !ffi))) -> Reply !ffi
+    (let ((p (alloc pay-n)) (c (alloc 64)) (e (alloc 256)))
+      (if pay (text! p pay-n pay))
+      (text! c 64 "-")
+      (text! e 256 "-")
+      (let* ((rc (funcall fn p c e)) (r (make-reply rc (cstr c) (cstr e) (if pay (cstr p) ""))))
+        (release p)
+        (release c)
+        (release e)
+        r)))
+
+  ;; (dispatch "name" buffer ...) sends the current request to a dispatcher with these reply buffers and sizes, and
+  ;; (send! "name") to one that also returns a payload.
+  (defmacro dispatch (name &rest buffers) `(call ,name (w st) (at-cell verb) (at-cell tk) (g nt) ,@buffers))
+  (defmacro send! (name)
+    `(with-reply 64 nil (lambda ((p# int) (c# int) (e# int)) -> i64 (dispatch ,name p# 64 c# e# 256))))
+  (def sampling! () -> Reply !ffi (send! "rt_cuda_sampling_try_dispatch"))
+
+  ;; (try-call "name" arg ...) calls bool name(st, arg ..., code, text, 256) with uninitialized buffers: nil on success, else
+  ;; "code text".
+  (defmacro try-call (name &rest args)
+    `(failure (lambda ((c# int) (e# int)) -> bool (call ,name (w st) ,@args c# e# 256))))
+  (def failure ((fn (fn (int int) bool !ffi))) -> (? str) !ffi
+    (let* ((c (alloc 64)) (e (alloc 256)) (r (if (funcall fn c e) nil (cat (cstr c) " " (cstr e)))))
+      (release c)
+      (release e)
+      r))
+
+  ;; void rt_select_stream(st, s) and void rt_cuda_sampling_teardown(st).
+  (def select-stream! ((s int)) -> bool !ffi (call "rt_select_stream" (w st) s) t)
+  (def teardown-sampling! () -> bool !ffi (call "rt_cuda_sampling_teardown" (w st)) t))

@@ -1,0 +1,48 @@
+;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/dwarf_layout_selftest.aln -- Checks that dwarf_layout.aln reads a plain struct, and
+;;; raises with a clear sentence on what it does not know: bit fields, offsets given as expressions, names that two types share,
+;;; split units and unknown encodings.
+
+(module gpu_launch_trace.dwarf_layout_selftest
+  (import sh :as sh)
+  (import str :as s)
+  (import gpu_launch_trace.dwarf_layout :as dwarf)
+  (export check-layout-reader!)
+
+  ;; Each case is its name, the debug option, C lines that define T, and text that the layout or the error must contain.
+  (def- cases () -> list
+    '(("plain struct" "-gdwarf-4" ("struct T {" "    long a[4];" "    int x;" "} t;") "(T.x 32 i32)")
+      ("bit field" "-gdwarf-4" ("struct T {" "    long a[4];" "    int x : 3;" "} t;") "dwarf_layout: T.x is a bit field")
+      ("offset as an expression" "-gdwarf-2" ("struct T {" "    int x;" "} t;")
+       "dwarf_layout: the offset of T.x is a DWARF expression")
+      ("two types with one name" "-gdwarf-4" ("struct T {" "    int x;" "} t;" "typedef long T;" "T u;")
+       "dwarf_layout: different file-level types are called T")
+      ("split unit" "-gsplit-dwarf" ("struct T {" "    int x;" "} t;") "dwarf_layout: a split unit, whose types are in the file ")
+      ("unknown encoding" "-gdwarf-4" ("struct T {" "    float _Complex x;" "} t;") "dwarf_layout: T.x has unknown encoding 3")))
+
+  ;; Unit header from the version on, with abbreviation offset 0, address size 8 and the code of the first entry.
+  (def- header ((version i64)) -> str
+    (cat (bytes-byte version) (string-join (list (bytes-u32 0) (bytes-byte 0) (bytes-byte 8) (bytes-byte 1)) "")))
+
+  ;; Object b with the version of its DWARF 2 unit set to 4. Compilers write offsets as expressions only in version 2.
+  (def- as-version-4 ((b str)) -> str
+    (let ((at (string-find b (header 2) 0)))
+      (if (fx< at 0) (error "dwarf_layout_selftest: no DWARF 2 unit") (cat (sub b 0 at) (header 4) (sub b (fx+ at 8) (len b))))))
+
+  ;; Layout of T in object b, or the error.
+  (def- layout-text ((b str)) -> str !try
+    (let ((r (xa-try (lambda () -> str (string-join (dwarf/layout b '("T")) " "))))) (str (at r 1))))
+
+  ;; Compiles one case with cc in dir and requires its text.
+  (def- check-case! ((cc str) (dir str) (row list)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((src (sh/path-join dir "layout.c")) (obj (sh/path-join dir "layout.o")) (what (cat "layout reader, " (nth 0 row) ": ")))
+      (write-file src (cat (string-join (nth 2 row) "\n") "\n"))
+      (let ((r (sh/exec-cmd (list cc "-gdwarf-4" (nth 1 row) "-c" src "-o" obj) "")))
+        (if (not (fx= (at r 0) 0)) (error (cat what (at r 2)))))
+      (let* ((b (read-file obj)) (got (layout-text (if (equal (nth 1 row) "-gdwarf-2") (as-version-4 b) b))))
+        (if (s/contains got (nth 3 row)) (progn (print (cat "[PASS] " what got)) t)
+            (error (cat "m18_gpu_launch_trace_fs_test FAIL: " what "got " got))))))
+
+  ;; Checks every case with cc.
+  (def check-layout-reader! ((cc str) (dir str)) -> bool (!io !fs !fs-ro !exec !try) (check-cases! cc dir (cases)))
+  (def- check-cases! ((cc str) (dir str) (rows list)) -> bool (!io !fs !fs-ro !exec !try)
+    (or (null rows) (progn (check-case! cc dir (car rows)) (check-cases! cc dir (cdr rows))))))

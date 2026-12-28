@@ -1,0 +1,157 @@
+;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/return.aln -- DLPack plans through the public call while cuBLAS refuses the stream
+;;; that the session must return to: from a capture that falls back to an eager run, from an aborted capture and from an eager
+;;; run, also after an op error. The session must be back on its own stream and poisoned, say so, and start no further work.
+
+(module gpu_launch_trace.return
+  (import gpu_launch_trace.runtime :as t)
+  (import str :as s)
+  (export run-return!)
+
+  (extern-c c-unlink "unlink" ((path c-str)) -> i32)
+  (extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+
+  ;; The session's own stream, the caller's, and RT_FFI_E_POISONED.
+  (def- own-stream () -> int 20480)
+  (def- caller-stream () -> int 24576)
+  (def- poisoned () -> i64 -10)
+
+  ;; Counts work on the device, and work that starts after cuBLAS refused the stream.
+  (def- work! () -> bool !ffi (t/bump! ops) (if (fx= (t/g refused) 1) (t/bump! after) t))
+
+  ;; Refuses the stream that the case names, and notes that it did.
+  (t/handler blas-stream ((h int) (s int)) (if (and (not (= s 0)) (= s (t/w refuse))) (progn (t/g! refused 1) 7) 0))
+  ;; A product counts as work and returns the result of the case.
+  (t/handler blas-sgemm ((h int) (ta i64) (tb i64) (m i64) (n i64) (k i64) (alpha int) (a int) (lda i64) (b int) (ldb i64)
+                   (beta int) (c int) (ldc i64)) (work!) (t/g op-rc))
+  ;; So does a launch.
+  (t/handler d-launch ((k int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (s int) (params int)
+                 (extra int))
+    (work!)
+    (t/g op-rc))
+  ;; Hands out new device addresses, in steps of 4 KiB.
+  (t/handler d-alloc ((out int) (n int))
+    (ffi-write-u64 out 0 (t/w next-mem))
+    (t/w! next-mem (+ (t/w next-mem) (* 4096 (/ (+ n 4095) 4096))))
+    0)
+  ;; Loads a module, or fails as the case asks.
+  (t/handler d-load ((out int) (image int) (n i64) (opts int) (vals int))
+    (ffi-write-ptr out 0 (if (fx= (t/g load-rc) 0) 8 0))
+    (t/g load-rc))
+  ;; Every kernel has handle 8.
+  (t/handler d-getfn ((out int) (m int) (name int)) (ffi-write-ptr out 0 8) 0)
+  ;; Compute capability 8, and 108 for all else.
+  (t/handler d-attribute ((out int) (which i64) (dev i64)) (ffi-write-i32 out 0 (if (fx= which 75) 8 108)) 0)
+  ;; Copies and handle releases do nothing.
+  (t/handler d-copy ((to int) (from int) (n int) (s int)) 0)
+  (t/handler d-ignore ((h int)) 0)
+
+  ;; Capture begins with cap-rc, and never yields a graph.
+  (t/handler d-capture ((s int) (mode i64)) (t/g cap-rc))
+  (t/handler d-capture-end ((s int) (out int)) (ffi-write-ptr out 0 0) 1)
+  ;; No graph becomes executable.
+  (t/handler d-instantiate ((out int) (graph int) (flags int)) (ffi-write-ptr out 0 0) 1)
+  ;; A replay counts as work.
+  (t/handler d-run ((g int) (s int)) (work!) 0)
+  ;; Reports that no capture is active, in the outputs that are not NULL.
+  (t/handler d-capture-info ((s int) (status int) (id int) (graph int) (deps int) (n int))
+    (if (not (= status 0)) (ffi-write-i32 status 0 0))
+    (t/each-of! (list id graph deps n) (lambda ((p int)) -> any (if (not (= p 0)) (ffi-write-u64 p 0 0))))
+    0)
+
+  ;; Points the session at this driver.
+  (def- attach! ((st int)) -> bool !ffi
+    (t/w! next-mem 1099511627776)
+    (t/hook! st (RtState.cublas.cublasSetStream_v2 blas-stream) (RtState.cublas.cublasSgemm_v2 blas-sgemm)
+                (RtState.cu.cuLaunchKernel d-launch) (RtState.cu.cuMemAlloc_v2 d-alloc)
+                (RtState.cu.cuMemFree_v2 d-ignore) (RtState.cu.cuStreamSynchronize d-ignore)
+                (RtState.cu.cuModuleLoadDataEx d-load) (RtState.cu.cuModuleGetFunction d-getfn)
+                (RtState.cu.cuDeviceGetAttribute d-attribute) (RtState.cu.cuMemcpyDtoDAsync_v2 d-copy)
+                (RtState.cu.cuStreamBeginCapture_v2 d-capture) (RtState.cu.cuStreamEndCapture d-capture-end)
+                (RtState.cu.cuGraphInstantiateWithFlags d-instantiate) (RtState.cu.cuGraphLaunch d-run)
+                (RtState.cu.cuGraphExecDestroy d-ignore) (RtState.cu.cuGraphDestroy d-ignore)
+                (RtState.cu.cuStreamGetCaptureInfo_v2 d-capture-info)))
+
+  ;; Text of the last FFI error.
+  (def- last-error () -> str !ffi (t/cstr (t/call "alien_ml_ffi_last_error")))
+
+  ;; Creates a CPU session, keeps its RtState and returns its handle.
+  (def- create! () -> int (!io !ffi)
+    (let ((hd (t/call "alien_ml_ffi_create" (c-str "cpu") 1)) (out (t/alloc 8)))
+      (if (or (= hd 0) (not (= (t/call "ffi_enter" hd nil out) 0))) (t/die! "no session"))
+      (t/call "ffi_leave" 0)
+      (t/w! st (ffi-read-ptr out 0))
+      (t/release out)
+      hd))
+
+  ;; Creates a plan of a GEMM, then BUCKETIZE, whose module the capture loads first, or SiLU. Returns its id.
+  (def- plan! ((hd int) (bucketize bool)) -> int (!io !ffi)
+    (let* ((cmd (cat "PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 " (if bucketize "0" "1") ";NOPS 2;GEMM p:0 p:1 32 32 64 0 0;"
+                     (if bucketize "BUCKETIZE r:0 p:0 0" "EW_UNARY silu r:0")))
+           (reply (t/new-block 256))
+           (n (t/call "alien_ml_ffi_exec_cmd" hd (c-str cmd) (len cmd) reply 256))
+           (text (t/cstr reply)) (at (s/index-of text "OK")) (words (if (fx< at 0) nil (s/split-ws (sub text at (len text)))))
+           (id (if (fx>= (length words) 3) (s/parse-uint (nth 2 words)) nil)))
+      (t/release reply)
+      (if (or (< n 0) (null id)) (t/die! (cat "plan: " text " " (last-error))))
+      id))
+
+  ;; Stores one F32 operand of n elements at p.
+  (def- operand! ((p int) (dev int) (n i64)) -> bool !ffi
+    (t/f! p RtDlPtrArg.dev_ptr dev RtDlPtrArg.numel n RtDlPtrArg.dtype (t/dt-f32)))
+
+  ;; Runs plan id on the caller stream.
+  (def- run! ((hd int) (id int) (flags i64)) -> i64 !ffi
+    (let* ((in (t/new-block (fx* 2 (t/const RtDlPtrArg.size)))) (out (t/new-block (t/const RtDlPtrArg.size))))
+      (operand! in 268435456 2048)
+      (operand! (+ in (t/const RtDlPtrArg.size)) 536870912 2048)
+      (operand! out 805306368 1024)
+      (let ((rc (t/call "alien_ml_dlpack_plan_run_ptrs" hd id (caller-stream) 2 in 1 out flags)))
+        (t/release in)
+        (t/release out)
+        (t/small rc))))
+
+  ;; Prints a result with its verdict, and returns the exit status.
+  (def- verdict ((text str) (ok bool)) -> i64 !io (print (cat "RETURN " text (if ok "" " WRONG"))) (if ok 0 1))
+
+  ;; Runs a plan whose return to the session stream fails. A capture runs on the private stream while a caller stream is
+  ;; adopted, an eager plan (RT_DLPACK_RUN_NO_CGRAPH) on the caller stream.
+  (def- refused-return! ((name str) (message str) (capture bool)) -> i64 (!io !ffi)
+    (let* ((hd (create!)) (st (t/w st)) (home (if capture (caller-stream) (own-stream))))
+      (t/f! st RtState.is_cuda 1 RtState.cu.loaded 1 RtState.cublas.loaded 1 RtState.cublas.handle 8
+               RtState.cu.stream (own-stream))
+      (t/text! (t/at-field st RtState.sm_arch) (t/const RtState.sm_arch.len) "sm_80")
+      (attach! st)
+      (let ((id (plan! hd (equal name "capture with fallback"))))
+        (if (and capture (not (= (t/call "alien_ml_dlpack_set_stream" hd (caller-stream)) 0)))
+          (t/die! (cat "set_stream: " (last-error))))
+        (t/g! load-rc (if (equal name "capture with fallback") 200 0) cap-rc (if (equal name "capture abort") 1 0)
+              op-rc (if (equal name "eager after an op error") 3 0))
+        (t/w! refuse home)
+        (let* ((rc (run! hd id (if capture 0 2))) (text (last-error)) (before (t/g ops)) (tried (fx= (t/g refused) 1))
+               (again (run! hd id 0)) (at-home (= (t/f st RtState.cu.stream) home)) (dead (= (t/f st RtState.poisoned) 1)))
+          (verdict (cat name ": rc=" (str rc) " again=" (str again) " ops=" (str before) " after=" (str (t/g after))
+                        " home=" (str at-home) " poisoned=" (str dead) " " text)
+                   (and tried (fx= rc (poisoned)) (s/contains text message) (fx= (t/g after) 0) at-home dead
+                        (fx= again (poisoned)) (fx= (t/g ops) before) (or capture (fx> before 0))))))))
+
+  ;; A plan never runs on a poisoned session, whoever asks.
+  (def- guard! () -> i64 (!io !ffi)
+    (let ((hd (create!)) (plan (t/new-block (t/const RtCompiledPlan.size))))
+      (plan! hd nil)
+      (t/f! (t/w st) RtState.poisoned 1)
+      (let ((rc (t/call "dlp_exec_eager" (t/w st) plan 0 0 0 0 0 0 nil)))
+        (t/release plan)
+        (verdict (cat "guard: rc=" (str rc)) (and (= rc (poisoned)) (s/contains (last-error) "eager plan refused"))))))
+
+  ;; Removes the directory of the session, which holds only its lock, because no case destroys its session.
+  (def- remove-session-dir! () -> bool (!io !ffi)
+    (let ((dir (t/cstr (t/at-field (t/w st) RtState.session_dir))))
+      (or (and (= (c-unlink (cat dir "/.lock")) 0) (= (c-rmdir dir) 0)) (t/die! (cat "cannot remove " dir)))))
+
+  ;; Runs one case; each needs its own process, because it ends with a poisoned session.
+  (def run-return! ((case str)) -> i64 (!io !ffi)
+    (let ((rc (cond ((equal case "guard") (guard!))
+                    ((equal case "capture abort") (refused-return! case "capture begin failed" t))
+                    (t (refused-return! case "cublasSetStream failed" (equal case "capture with fallback"))))))
+      (remove-session-dir!)
+      rc)))

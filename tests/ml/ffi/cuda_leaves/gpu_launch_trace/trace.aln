@@ -1,0 +1,327 @@
+;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/trace.aln -- Random sampling, KV-quant and FP4 requests against the fake driver.
+;;; Most are valid; others have broken slots and tokens, and captures, stream switches, teardowns and faults come in between.
+
+(module gpu_launch_trace.trace
+  (import gpu_launch_trace.runtime :as t)
+  (import str :as s)
+  (export run-trace!)
+
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+  (extern-c c-clear-fe "feclearexcept" ((mask i32)) -> i32)
+  (extern-c c-test-fe "fetestexcept" ((mask i32)) -> i32)
+
+  ;;; Request generators.
+
+  ;; F32 or BF16, and a or b, with even odds.
+  (def- float-type () -> i64 !ffi (if (t/pc 50) (t/dt-bf16) (t/dt-f32)))
+  (def- either ((a i64) (b i64)) -> i64 !ffi (if (t/pc 50) a b))
+
+  ;; Handle h, after slot a has got the address of slot b in p percent of the cases.
+  (def- maybe-alias! ((p i64) (a i64) (b i64) (h any)) -> any !ffi
+    (if (t/pc p) (t/f! (t/slot a) RtSlot.dev_ptr (t/f (t/slot b) RtSlot.dev_ptr)))
+    h)
+
+  ;; SAMPLE_TOPK_TOPP over b rows of v logits, in one case out of three with probability and id outputs.
+  (def- gen-top-k! ((dt i64) (b i64) (v i64)) -> bool !ffi
+    (let* ((logits (t/slot! 1 dt (fx* b v))) (out (t/slot! 2 (t/dt-i32) b)) (step (t/slot! 3 (either (t/dt-i64) (t/dt-u64)) 1))
+           (k (t/pick '(0 0 0 -1 1 2 50 64 100 128 129 1000))) (width (if (and (fx> k 0) (fx< k v)) k 128)))
+      (t/req! "SAMPLE_TOPK_TOPP" logits out step b v k
+              (t/pick '("1.0" "0.9" "0.9" "0.95" "1.5" "0" "-0.1" "nan" "inf" "1e-9"))
+              (t/pick '("1.0" "0.7" "1.3" "0.7" "1.0" "0" "-1" "nan" "inf" "1e-39" "4e-39" "1e-45" "1e300" "1e99999"))
+              (if (t/pc 20) (u64->i64 (t/rn)) (u64-shr (t/rn) 1)) (t/rr -1 2))
+      (if (t/pc 35) (t/args! (t/slot! 4 (t/dt-f32) (fx* b width)) (t/slot! 5 (either (t/dt-i32) (t/dt-u32)) (fx* b width))) t)))
+
+  ;; SAMPLE_REP_PENALTY; a history past the index range gets a slot that is large enough for it.
+  (def- gen-penalty! ((dt i64) (b i64) (v i64)) -> bool !ffi
+    (let ((h (t/pick '(0 1 5 128 2147483392 2147483393))))
+      (t/req! "SAMPLE_REP_PENALTY" (t/slot! 1 dt (fx* b v)) (t/slot! 2 (t/dt-i32) (if (fx> h 1000) (fxshl 1 50) (fx* b h)))
+              b v h
+              (t/pick '("1.1" "1.0" "0" "inf" "1.3")) (t/pick '("0.5" "-1" "nan" "0")) (t/pick '("0.25" "0" "inf" "-2")))))
+
+  ;; One sampling or SWIGLU request of random shape.
+  (def- gen-sampling! () -> bool !ffi
+    (let* ((b (t/pick '(1 1 2 7 15 16 31 32 64 65 300 2048 2049 65535 65536)))
+           (v (t/pick '(1 2 100 128 129 1000 2999 3000 4095 4096 8191 8192 32000 128256 300000 16777215 16777216 1073741824)))
+           (m (t/pick '(1 2 100 65535 65536 100000))) (h (t/pick '(1 3 4 8 12 1024 4096))) (mh (fx* m h)) (dt (float-type)))
+      (case (t/rr 0 5)
+        (0 (t/req! "SAMPLE_ARGMAX" (t/slot! 1 dt (fx* b v)) (t/slot! 2 (either (t/dt-i32) (t/dt-u32)) b) b v))
+        ((1 2) (gen-top-k! dt b v))
+        (3 (gen-penalty! dt b v))
+        (4 (t/req! "SWIGLU_SPLIT_FWD" (t/slot! 1 dt (fx* 2 mh)) (t/slot! 2 dt mh) m h (t/rr 0 1)))
+        (t (t/req! "SWIGLU_SPLIT_BWD" (t/slot! 1 dt (fx* 2 mh)) (t/slot! 2 dt mh)
+                   (maybe-alias! 30 3 1 (t/slot! 3 dt (fx* 2 mh))) m h (t/rr 0 1))))))
+
+  ;; PAGED_KV_WRITE_*, PAGED_ATTN_DECODE_* of g query groups per hkv heads, and PAGED_KV_QUANT_PLAN.
+  (def- gen-kv! () -> bool !ffi
+    (let* ((fp8 (t/pc 50)) (dt (float-type)) (scale (either (t/dt-f16) (t/dt-f32))) (op (t/rr 0 4))
+           (write (fx< op 2)) (d (either 64 128)) (hkv (t/pick '(1 2 3 4 4 8 16 65536))) (g (t/pick '(1 2 3 4 7 8 16)))
+           (blocks (t/pick '(1 4 64 1000)))
+           (rows (t/pick '(0 1 4 17 5000))) (bs (if write (t/pick '(16 16 8 32)) 16)) (b (t/pick '(1 2 8 64 500)))
+           (mb (t/pick '(1 8 9 64 128 200 1024 8192))) (n (fx* (fx* hkv d) (if write rows (fx* b g))))
+           (heads (fx* (fx* blocks hkv) bs)))
+      (if (fx= op 4)
+        (progn
+          (t/req! "PAGED_KV_QUANT_PLAN" (cond (fp8 "fp8") ((t/pc 90) "int8") (t "int4"))
+                  (cond ((fx= dt (t/dt-bf16)) "bf16") ((t/pc 90) "f32") (t "f64")) b (fx* hkv g) hkv d mb)
+          (if (t/pc 50) (t/args! (t/pick '(0 4 64 -1))) t))
+        (progn
+          (t/req! (cat (if write "PAGED_KV_WRITE_" "PAGED_ATTN_DECODE_") (if fp8 "FP8" "INT8"))
+                  (t/slot! 1 dt n) (t/slot! 2 dt n) (t/slot! 3 (t/dt-u8) (fx* heads d)) (t/slot! 4 (t/dt-u8) (fx* heads d))
+                  (t/slot! 5 scale heads) (t/slot! 6 scale heads))
+          (if write
+            (t/args! (t/slot! 7 (t/dt-i32) (fx+ rows (t/rr 0 2))) hkv d bs)
+            (progn
+              (t/args! (t/slot! 7 (t/dt-i32) (fx* b mb)) (t/slot! 8 (t/dt-i32) b) b (fx* hkv g) hkv d 16 mb
+                       (if (t/pc 80) (t/pick '("0.125" "0.0883883476")) (t/pick '("3e38" "nan" "1e-3" "1e99999" "1x"))))
+              (if (t/pc 50)
+                (progn (t/args! (t/pick '(0 1 4 8 100 -1))) (if (t/pc 60) (t/args! (t/pick '(0 1 16 100 4096 -1))) t))
+                t)))))))
+
+  ;; BF16 slot i, or no operand.
+  (def- optional! ((i i64) (n i64)) -> int !ffi (if (t/pc 50) (t/slot! i (t/dt-bf16) n) 0))
+
+  ;; One FP4 swizzle or quantization request.
+  (def- gen-fp4! () -> bool !ffi
+    (let* ((m (t/pick '(1 7 16 31 32 33 64 127 128 129 1000 2147483392 2147483647))) (k (t/pick '(32 64 96 128 4096 48 16)))
+           (mk (fx* m k)) (half (/ mk 2)) (scales (fx* (fxand (fx+ m 127) -128) (fxand (fx+ (/ k 16) 3) -4))) (nv (t/pc 50)))
+      (case (t/rr 0 4)
+        ((0 1)
+         (t/req! "FP4_SWIZZLE_SF" (cond (nv "nvfp4") ((t/pc 90) "mxfp4") (t "fp4"))
+                 (t/slot! 1 (t/dt-u8) (fx* m (/ k (if nv 16 32))))
+                 (t/slot! 2 (t/dt-u8) scales) m k)
+         (if (t/pc 50) (t/args! (t/rr -128 128)) t))
+        (2 (t/req! "FP4_QUANT_NVFP4" (t/slot! 1 (t/dt-bf16) mk) (t/slot! 2 (t/dt-u8) half) (t/slot! 3 (t/dt-u8) scales)
+                   (if nv (t/slot! 4 (t/dt-f32) 1) 0) m k))
+        (3 (t/req! "FP4_SWIGLU_QUANT_NVFP4" (t/slot! 1 (t/dt-bf16) (fx* 2 mk)) (t/slot! 2 (t/dt-u8) half)
+                   (t/slot! 3 (t/dt-u8) scales) m k))
+        (t (t/req! "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4" (t/slot! 1 (t/dt-bf16) mk) (optional! 2 mk) (optional! 3 k)
+                   (maybe-alias! 20 4 1 (optional! 4 mk)) (t/slot! 5 (t/dt-u8) half) (t/slot! 6 (t/dt-u8) scales) m k
+                   (if (t/pc 70) (t/pick '("1e-5" "1e-6")) (t/pick '("0" "-1" "nan" "1e39" "x" "1e99999"))))))))
+
+  ;; One FP4 product, or rarely its warm-up.
+  (def- gen-gemm! () -> bool !ffi
+    (let* ((m (t/pick '(1 1 7 16 17 32 128 129 2147483632 2147483647))) (n (t/pick '(16 32 128 144 4096 24)))
+           (k (t/pick '(32 64 96 4096 48))) (rows (fxand (fx+ m 15) -16)) (kp (fxand (fx+ (/ k 16) 3) -4))
+           (dt (float-type)) (c (t/rr 0 3)))
+      (if (t/pc 5)
+        (t/req! "FP4_LT_PREPARE")
+        (t/req! "FP4_LT_GEMM" (cond ((t/pc 47) "nvfp4") ((t/pc 90) "mxfp4") (t "fp4"))
+                (t/slot! 1 (t/dt-u8) (/ (fx* rows k) 2)) (t/slot! 2 (t/dt-u8) (/ (fx* n k) 2))
+                (t/slot! 3 (t/dt-u8) (fx* kp (fxand (fx+ rows 127) -128)))
+                (t/slot! 4 (t/dt-u8) (fx* kp (fxand (fx+ n 127) -128)))
+                (if (fx= c 0) 0 (t/slot! (if (fx= c 1) 5 6) dt (fx* rows n))) (t/slot! 6 dt (fx* rows n)) m n k
+                (t/pick '("1" "1.0" "0.5" "-2" "1" "nan" "1e39"))
+                (if (and (fx= c 0) (t/pc 80)) "0" (t/pick '("0" "1" "0.25" "-0" "inf" "x")))))))
+
+  ;;; Mutations and session events.
+
+  ;; Breaks one slot, one token, the token count or the verb.
+  (def- mutate! () -> bool !ffi
+    (if (fx< (t/g nt) 4)
+      t
+      (let* ((i (t/rr 3 (fx- (t/g nt) 1))) (s (t/slot (t/rr 1 6))) (other (t/f (t/slot (t/rr 1 6)) RtSlot.dev_ptr))
+             (verb (t/req-verb)))
+        (case (t/rr 0 11)
+          (0 (t/f! s RtSlot.dtype (t/rr 0 10)))
+          (1 (t/f! s RtSlot.numel (- (t/f s RtSlot.numel) 1)))
+          (2 (t/f! s RtSlot.dev_ptr other))
+          (3 (t/f! s RtSlot.is_cuda 0))
+          (4 (t/f! s RtSlot.in_use 0))
+          (5 (t/f! s RtSlot.dev_ptr (+ (t/f s RtSlot.dev_ptr) (t/rr 1 15))))
+          (6 (t/f! s RtSlot.dev_ptr (+ other (t/rr 1 4096))))
+          (7 (t/text! (t/w tk i) 64
+                      (t/pick '("abc" "" "-" "-1" "0" "-0" "0064" "-0007" "99999999999" "+5" " 7" "1e3"
+                                "2147483647" "-2147483648" "2147483648" "18446744073709551615" "18446744073709551616" "0x10" "3 "
+                                "000000000000000000000000000000000000000096"))))
+          (8 (t/g! nt (fx- (t/g nt) 1)))
+          (9 (t/args! (t/rr -3 5)))
+          (10 (t/f! s RtSlot.dev_ptr 0))
+          (t (t/text! (t/at-cell verb) 64 (if (t/pc 50) (cat (sub verb 0 (fx- (len verb) 1)) "Z") (cat verb "X"))))))))
+
+  ;; Starts or ends a capture into graph gid; -1 and 0 are captures without a graph.
+  (def- capture! ((on bool) (gid i64)) -> bool !ffi
+    (t/f! (t/w st) RtState.cu.is_capturing (if on 1 0) RtState.cu.capturing_gid gid))
+
+  ;; Tears down each verb family with even odds, sometimes on a poisoned session or with a capture stuck.
+  (def- random-teardown! () -> bool !ffi
+    (let ((st (t/w st)))
+      (t/say "teardown\n")
+      (t/g! calls 0 fail 0)
+      (t/f! st RtState.poisoned (if (t/pc 30) 1 0) RtState.cu.capture_stuck (if (t/pc 10) 1 0))
+      (if (t/pc 50) (t/teardown-sampling!))
+      (if (t/pc 50) (t/call "rt_cuda_kv_quant_teardown" st))
+      (if (t/pc 50) (t/call "rt_fp4_lt_shutdown" st))
+      (t/f! st RtState.cu.capture_stuck 0)))
+
+  ;; Frees one of the streams, sometimes with a driver fault.
+  (def- free-stream! () -> bool !ffi
+    (let ((s (t/w streams (t/rr 0 4))))
+      (t/g! calls 0 fail (if (t/pc 20) 1 0))
+      (t/say "stream_free " (t/call "rt_cuda_kv_quant_on_stream_free" (t/w st) s) "\n")))
+
+  ;; (check "name" verb): 1 or 0 for bool name(st, verb, tokens, count), a check that the daemon makes before it runs a graph
+  ;; or frees a stream.
+  (defmacro check (name verb) `(if (t/call ,name (t/w st) (c-str ,verb) (t/at-cell tk) (t/g nt)) 1 0))
+
+  ;; Moves the session between streams, captures, graphs, devices and teardown.
+  (def- events! () -> bool !ffi
+    (let* ((st (t/w st)) (cg (t/graph (t/rr 1 5))))
+      (if (t/pc 6) (t/f! st RtState.cu.stream (t/w streams (t/rr 0 4))))
+      (if (t/pc 4) (let ((m (t/rr 0 4))) (capture! (not (fx= m 0)) (cond ((fx= m 4) -1) ((fx< m 2) 0) (t (t/rr 1 5))))))
+      (if (and (fx= (t/f st RtState.cu.is_capturing) 1) (t/pc 15)) (capture! nil 0))
+      (if (t/pc 3) (t/f! cg RtCudaGraph.in_use (fx- 1 (t/f cg RtCudaGraph.in_use))))
+      (if (t/pc 2)
+        (progn
+          (t/f! cg RtCudaGraph.cap_seq (if (t/pc 90) (progn (t/bump! seq) (fx+ 10 (t/g seq))) 0))
+          (if (t/pc 50) (t/f! cg RtCudaGraph.sampling_stream 0))))
+      (if (t/pc 2)
+        (let ((used (+ (t/at-field (t/f st RtState.streams_state) RtCudaStreamsState.stream_used) (t/rr 1 3))))
+          (ffi-write-u8 used 0 (fx- 1 (ffi-read-u8 used 0)))))
+      (if (t/pc 1) (free-stream!))
+      (if (t/pc 2) (t/g! sms (t/pick '(108 132 0 1 5000 72))))
+      (if (t/pc 1) (t/g! cc (t/pick '(8 9 10 10 7))))
+      (if (t/pc 1)
+        (progn (t/g! ltver (t/pick '(130000 130000 120800 120799))) (t/f! st RtState.deterministic (if (t/pc 30) 1 0))))
+      (t/f! st RtState.is_cuda (if (t/pc 1) 0 1))
+      (if (t/pc 1) (random-teardown!))
+      (if (and (fx= (t/f st RtState.poisoned) 1) (t/pc 20)) (t/f! st RtState.poisoned 0))
+      (if (t/pc 3)
+        (progn
+          (t/req! "CGRAPH_RUN" (t/rr -1 6))
+          (t/say "graph " (check "rt_smp_replay_wrong_stream" (if (t/pc 50) "CGRAPH_RUN" "CGRAPH_RUN_MANY")))
+          (t/say " " (check "rt_smp_stream_has_graph" "STREAM_FREE") "\n"))
+        t)))
+
+  ;;; Session state in the trace.
+
+  ;; FNV-1a over the eight bytes of v.
+  (def- fnv-word ((h int) (v int) (i i64)) -> int
+    (if (fx= i 8) h (fnv-word (u64* (u64-xor h (u64-and (u64-shr v (fx* 8 i)) 255)) 1099511628211) v (fx+ i 1))))
+  ;; The same over a list of words.
+  (def- fnv-words ((h int) (vs (list int))) -> int (if (null vs) h (fnv-words (fnv-word h (car vs) 0) (cdr vs))))
+
+  ;; Digest of the fields that the verbs read or could change, over slots i to 9.
+  (def- slot-digest ((h int) (i i64)) -> int !ffi
+    (if (fx= i 10)
+      h
+      (let ((s (t/slot i)))
+        (slot-digest (fnv-words h (list (t/f s RtSlot.in_use) (t/f s RtSlot.gen) (t/f s RtSlot.is_cuda) (t/f s RtSlot.dtype)
+                                        (t/f s RtSlot.numel) (t/f s RtSlot.nbytes) (t/f s RtSlot.alloc_bytes)
+                                        (t/f s RtSlot.dev_ptr) (t/f s RtSlot.last_use_epoch)))
+                     (fx+ i 1)))))
+
+  ;; One sampling workspace that is in use or still holds scratch.
+  (def- say-workspace! ((w int) (i i64)) -> bool !ffi
+    (if (and (fx= (t/f w RtSmpWorkspace.used) 0) (= (t/f w RtSmpWorkspace.ws) 0))
+      t
+      (t/say " [" i " " (t/f w RtSmpWorkspace.used) (t/f w RtSmpWorkspace.captured) " " (t/f w RtSmpWorkspace.uses.first) "-"
+             (t/f w RtSmpWorkspace.uses.last) " " (t/hex (t/f w RtSmpWorkspace.stream)) " "
+             (t/hex (t/f w RtSmpWorkspace.ws)) " " (t/f w RtSmpWorkspace.ws_bytes) " " (t/hex (t/f w RtSmpWorkspace.tpz)) " "
+             (t/f w RtSmpWorkspace.tpz_bytes) " " (t/f w RtSmpWorkspace.tpz_rows) "]")))
+
+  ;; Workspace i of the array at base.
+  (def- workspace ((base int) (i i64)) -> int (t/elem base (t/const RtSmpWorkspace.size) i))
+
+  ;; Traces the session after a request: its counters, slots, workspaces, retired blocks and graph streams.
+  (def- say-state! () -> bool !ffi
+    (let* ((st (t/w st)) (cx (t/f st RtState.cu.sampling)) (kv (t/f st RtState.cu.kv_quant)))
+      (t/say " state " (t/f st RtState.cuda_launches) " " (t/f st RtState.poisoned) " " (t/hex (slot-digest (t/fnv-start) 0)))
+      (if (not (= cx 0))
+        (progn
+          (t/each (i 0 (t/const RtCudaSamplingCtx.wss.len))
+            (say-workspace! (workspace (t/at-field cx RtCudaSamplingCtx.wss) i) i))
+          (t/each (i 0 (t/f cx RtCudaSamplingCtx.n_grave))
+            (let ((w (workspace (t/f cx RtCudaSamplingCtx.grave) i)))
+              (t/say " g" (t/hex (t/f w RtSmpWorkspace.ws)) ":" (t/f w RtSmpWorkspace.uses.last))))))
+      (if (not (= kv 0))
+        (t/each (i 0 (t/f kv RtKvQuantState.n_sws))
+          (let ((w (t/elem (t/at-field kv RtKvQuantState.sws) (t/const RtKvqStreamWs.size) i)))
+            (t/say " (" (t/hex (t/f w RtKvqStreamWs.stream)) " " (t/hex (t/f w RtKvqStreamWs.ws)) " "
+                   (t/f w RtKvqStreamWs.ws_bytes) ")"))))
+      (t/each (i 1 6) (t/say " " (t/hex (t/f (t/graph i) RtCudaGraph.sampling_stream))))
+      (t/say "\n")))
+
+  ;; Offers the request to the three dispatchers in the daemon's order, and keeps errno and the exception flags.
+  (def- dispatch-all! ((p int) (c int) (e int) (ez i64)) -> i64 !ffi
+    (c-clear-fe (ffi-read-i32 (t/fn-ref "trace_fe") 0))
+    (ffi-write-i32 (c-errno) 0 0)
+    (let* ((a (t/dispatch "rt_cuda_sampling_try_dispatch" p 256 c e ez))
+           (b (if (fx= a 0) (t/dispatch "rt_cuda_kv_quant_try_dispatch" p 256 c e ez) a))
+           (r (if (fx= b 0) (t/dispatch "rt_fp4_lt_try_dispatch" c e ez) b)))
+      (t/g! errno (ffi-read-i32 (c-errno) 0) fe (c-test-fe (ffi-read-i32 (t/fn-ref "trace_fe") 4)))
+      r))
+
+  ;; Sends the current request with an error buffer of ez bytes, and traces the reply and the state after it.
+  (def- request! ((ez i64)) -> bool !ffi
+    (t/say (t/req-verb) (t/tokens 3) "\n")
+    (t/g! calls 0 hcalls 0)
+    (let* ((r (t/with-reply 256 "unset" (lambda ((p int) (c int) (e int)) -> i64 (dispatch-all! p c e ez))))
+           (rc (t/reply-rc r)))
+      (t/g! hfail 0 fail 0)
+      (t/say " = " rc " " (t/reply-ec r) "|" (t/reply-eb r) "|" (t/reply-pay r) " errno=" (t/g errno) " fe=" (t/hex (t/g fe))
+             "\n")
+      (say-state!)
+      (cond ((fx> rc 0) (t/bump! ok))
+            ((fx< rc 0) (t/bump! err))
+            (t (t/bump! unknown)))))
+
+  ;;; Retired workspaces and the main loop.
+
+  ;; An eager sample on a new stream, then a captured one. Returns the size of the graveyard after them.
+  (def- retire-one! ((i i64) (fail i64)) -> i64 !ffi
+    (t/f! (t/w st) RtState.cu.stream (fx+ 24576 (fx* 16 i)))
+    (t/top-p! 4 i)
+    (capture! nil 0)
+    (if (fx>= i (t/const RtCudaSamplingCtx.wss.len)) (t/g! fail fail))
+    (request! 256)
+    (t/top-p! 4 i)
+    (capture! t (fx+ 1 (fxmod i 5)))
+    (request! 256)
+    (capture! nil 0)
+    (let ((cx (t/f (t/w st) RtState.cu.sampling))) (if (= cx 0) 0 (t/f cx RtCudaSamplingCtx.n_grave))))
+
+  ;; Fills every workspace slot with a captured stream, so that later streams must retire pinned blocks, then drops the
+  ;; graphs one by one, so that each eager call frees some retired blocks and must keep the rest. Returns the largest graveyard.
+  (def- retire-round! ((fail i64)) -> i64 !ffi
+    (let ((st (t/w st)))
+      (t/f! st RtState.is_cuda 1 RtState.poisoned 0)
+      (capture! nil 0)
+      (t/g! cc 8)
+      (t/teardown-sampling!)
+      (t/each (g 1 6)
+        (ffi-memset (t/graph g) 0 (t/const RtCudaGraph.size))
+        (t/f! (t/graph g) RtCudaGraph.cap_seq g RtCudaGraph.in_use 1))
+      (let ((most (retire-streams! 0 fail 0)))
+        (t/f! st RtState.cu.stream (t/w streams 0))
+        (t/each (g 1 6) (t/f! (t/graph (fx+ 1 (fxmod (fx* 2 g) 5))) RtCudaGraph.in_use 0) (request! 256))
+        (t/each (g 1 6) (t/f! (t/graph g) RtCudaGraph.in_use 1))
+        most)))
+  ;; Repeats retire-one! for four streams more than there are workspaces, and returns the largest graveyard.
+  (def- retire-streams! ((i i64) (fail i64) (most i64)) -> i64 !ffi
+    (if (fx= i (fx+ (t/const RtCudaSamplingCtx.wss.len) 4))
+      most
+      (let ((n (retire-one! i fail))) (retire-streams! (fx+ i 1) fail (if (fx> n most) n most)))))
+
+  ;; Case i of the trace. Returns the largest graveyard so far.
+  (def- trace-case! ((i i64) (retired i64)) -> i64 !ffi
+    (let* ((ez (if (t/pc 90) 256 (t/rr 0 40))) (most (if (fx= (fxmod i 1000) 500) (retire-round! (fxmod (/ i 1000) 4)) 0)))
+      (events!)
+      (let ((family (t/rr 0 5)))
+        (cond ((fx< family 2) (gen-sampling!)) ((fx< family 4) (gen-kv!)) ((fx= family 4) (gen-fp4!)) (t (gen-gemm!))))
+      (if (t/pc 35) (mutate!))
+      (if (t/pc 5) (mutate!))
+      (t/g! fail (if (t/pc 6) (t/rr 1 8) 0) hfail (if (t/pc 2) (t/rr 1 3) 0))
+      (t/say i " ")
+      (request! ez)
+      (if (fx> most retired) most retired)))
+  ;; Cases i to n - 1.
+  (def- trace-cases! ((i i64) (n i64) (retired i64)) -> i64 !ffi
+    (if (fx= i n) retired (trace-cases! (fx+ i 1) n (trace-case! i retired))))
+
+  ;; Runs n cases on the open session and prints the summary that the runner checks.
+  (def run-trace! ((n i64)) -> i64 (!io !ffi)
+    (let ((retired (trace-cases! 0 n 0)))
+      (print (cat "TRACE cases=" (str n) " ok=" (str (t/g ok)) " err=" (str (t/g err)) " unknown=" (str (t/g unknown))
+                  " retired=" (str retired) " kernels=" (str (t/g kernels)) " compiler=" (t/cstr (t/fn-ref "trace_compiler"))
+                  " digest=" (s/pad-left (t/hex (t/w digest)) 16 "0")))
+      0)))
