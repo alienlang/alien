@@ -27,6 +27,33 @@
          ((res/Err e) (error e))
          ((res/Ok s) s))))))
 
+;; Pins compiler precedence and ordered escaped error paths across the keyword scan and type filtering.
+(def- check-schema-order () -> i64
+  (let* ((src (cat "{\"$defs\":{\"limit\":{\"minimum\":4,\"minLength\":2,\"type\":[\"integer\",\"string\"]}},"
+                   "\"properties\":{\"z\":{\"type\":\"boolean\"},\"a/~\":{\"$ref\":\"#/$defs/limit\"}}}"))
+         (s (compile-fmt src))
+         (_ (chk (match (js/js-compile-text "{\"minimum\":null,\"type\":0}")
+                   ((res/Err e) (equal e "jsonschema: /type: must be a type name or an array of type names"))
+                   (_ nil)) "keyword precedence"))
+         (_ (chk (match (js/js-compile-text "{\"minimum\":null}")
+                   ((res/Err e) (equal e "jsonschema: /minimum: must be a number"))
+                   (_ nil)) "JSON null is not an absent keyword")))
+    (chk (match (js/js-validate-text s "{\"z\":1,\"a/~\":\"x\"}")
+           ((res/Err (cons a (cons b nil)))
+            (and (equal (js/js-error-text a) "/a~1~0: string is shorter than 2 characters (/$defs/limit/minLength)")
+                 (equal (js/js-error-text b) "/z: expected boolean, got number (/properties/z/type)")))
+           (_ nil)) "canonical property order and escaped error paths")))
+
+;; Checks the first malformed bound and both validation errors in keyword order.
+(def- check-bound-order ((malformed str) (compile-error str) (src str) (inst str) (first str) (second str)) -> i64
+  (let ((_ (chk (match (js/js-compile-text malformed)
+                  ((res/Err e) (equal e compile-error))
+                  (_ nil)) (cat "bound compile precedence: " compile-error))))
+    (chk (match (js/js-validate-text (compile-fmt src) inst)
+           ((res/Err (cons a (cons b nil)))
+            (and (equal (js/js-error-text a) first) (equal (js/js-error-text b) second)))
+           (_ nil)) (cat "bound validation order: " src))))
+
 ;; Runs all shadow-safety checks and returns ALL_TESTS_PASSED.
 (def main () -> str
   (let* ((_0 (chk (fx= (i64-ctz 1) 80) "ambient i64-ctz shadow active"))
@@ -52,5 +79,14 @@
          (_17 (chk (js/js-valid? s ok-doc) "schema format-assert valid under i64-ctz shadow"))
          (_18 (chk (match (js/js-validate s ok-doc) ((res/Ok _) t) ((res/Err _) nil)) "js-validate Ok under shadow"))
          (_19 (chk (not (js/js-valid? s bad-doc)) "schema format-assert invalid under i64-ctz shadow"))
-         (_20 (chk (match (js/js-validate s bad-doc) ((res/Err es) (fx= (length es) 2)) ((res/Ok _) nil)) "js-validate 2 Errs under shadow")))
+         (_20 (chk (match (js/js-validate s bad-doc) ((res/Err es) (fx= (length es) 2)) ((res/Ok _) nil)) "js-validate 2 Errs under shadow"))
+         (_21 (check-schema-order))
+         (_22 (check-bound-order "{\"maximum\":null,\"minimum\":null}" "jsonschema: /minimum: must be a number"
+                                 "{\"minimum\":10,\"maximum\":5}" "7"
+                                 "(root): 7 is less than the minimum of 10 (/minimum)"
+                                 "(root): 7 is greater than the maximum of 5 (/maximum)"))
+         (_23 (check-bound-order "{\"maxLength\":null,\"minLength\":null}" "jsonschema: /minLength: must be a non-negative integer"
+                                 "{\"minLength\":10,\"maxLength\":5}" "\"abcdefg\""
+                                 "(root): string is shorter than 10 characters (/minLength)"
+                                 "(root): string is longer than 5 characters (/maxLength)")))
     "ALL_TESTS_PASSED"))
