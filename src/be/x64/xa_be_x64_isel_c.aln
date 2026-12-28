@@ -969,7 +969,7 @@
 ;; `v` dispatch arm extracted from `xa-be-x64-lower-inst-op` to keep the main dispatcher under the 150-LOC fn cap.
 (def- xa-be-x64-lower-inst-op-v (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   ;; 'v': SIMD (register-resident fast path first; memory-staged 128-bit lowering otherwise)
-  (let ((fast (xa-be-x64-emit-v-fast opstr args d0-xloc d0-ty valtbl loc-map vmap fr data-map (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size") st)))
+  (let ((fast (or (xa-s3-v256-x64-vex-mem ins opstr args d0-xloc loc-map vmap fr st) (xa-be-x64-emit-v-fast opstr args d0-xloc d0-ty valtbl loc-map vmap fr data-map (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size") st))))
     (cond
       ((not (null fast)) fast)
       ;; 256-bit `v.pack` of two 128-bit `(vec f64 2)` XMM regs -> 32-byte `(vec f64 4)` via `vinserti128` (op 257).
@@ -999,6 +999,8 @@
                (xa-be-x64-emit (list 112 tx sx 1))
                (xa-be-x64-store-xmm d0-xloc tx fr)
                (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp0))))))
+      ((and (xa-s3-v256-x64-op-p opstr d0-ty) (xa-be-x64-v-wide-inst-p opstr args d0-ty valtbl))
+       (xa-s3-v256-x64-emit opstr args d0-xloc d0-ty valtbl loc-map vmap fr data-map st))
       ((xa-be-x64-v-wide-inst-p opstr args d0-ty valtbl)
        (error (cat "x64 SIMD: wide " (cat opstr (cat " has no lowering for these operands (it needs register-resident vectors and a supported op and lane type): dst "
                 (cat (format-sexp d0-xloc) (cat " args " (format-sexp args))))))))

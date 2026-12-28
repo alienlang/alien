@@ -856,6 +856,7 @@
                 ""))
          (dg (xa-be-x64-op-gpr-id d0-xloc)))
     (cond
+      ((equal raw "avx2-fma-fs") (xa-s3-v256-x64-cpu-has d0-xloc st))
       ((equal raw "crc32c")
        (if (fx>= dg 0)
          (->> st (xa-be-x64-emit (list 16 dg "rt_has_sse42")) (xa-be-x64-emit (list 31 dg 1)))

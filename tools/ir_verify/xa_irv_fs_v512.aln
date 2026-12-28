@@ -23,11 +23,11 @@
 ;; True when static table `rows` holds nothing but cpu-profile words.
 (def xav-v5-only-rows-p ((rows map)) -> bool (map-fold (lambda (a _k v) (and a (has (at v 4) "cpu-profile"))) t rows))
 
-;; Error of the cpu-profile rows in static table `rows`, or "". Only the known probe in the same `x64-alien-s` dump may write
+;; Error of the AVX-512 cpu-profile rows in static table `rows`, or "". Only the known probe in the same `x64-alien-s` dump may write
 ;; the flag words, so without it a flag could hold anything. `xav-v5-prelude` has already compared a present probe with its
 ;; exact sequence.
 (def xav-v5-rows-err ((rows map) (mode any) (fents any)) -> str
-  (let ((lbl (map-fold (lambda (a k v) (if (has (at v 4) "cpu-profile") k a)) nil rows)))
+  (let ((lbl (map-fold (lambda (a k v) (if (and (has (at v 4) "cpu-profile") (xav-v5-lbl-p k)) k a)) nil rows)))
     (if (or (null lbl) (and (equal mode "x64-alien-s") (has (xav-v5-names fents (map)) (xav-v5-probe-nm)))) ""
       (cat "cpu-profile static " (str lbl) " without the verified CPU probe " (xav-v5-probe-nm) " in the same dump"))))
 

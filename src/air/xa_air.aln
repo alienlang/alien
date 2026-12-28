@@ -857,6 +857,7 @@
       (114 (if (equal op "v.reduce") '("l" "op" 1 3 0 0) nil))
       (119 (if (equal op "v.widen") '("l" "op" 1 2 0 0) nil))
       (120 (if (equal op "v.xor") '("l" "op" 2 2 0 0) nil))
+      (121 (xa-s3-v256-op-info op))
       (122 (if (equal op "v.zeroupper") '("l" "op" 0 0 128 0) nil))
       (else nil))))
 ;; Operation metadata table for direct, unboxed, closure, runtime, and external C call instructions.

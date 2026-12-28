@@ -131,7 +131,9 @@
       "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (1 0 7) (31 0 7) (28 6 2) (6 \"e\" 1) (56 0 7) (0 1) (10 0 0) (5 \"ne\" \"rt_prim_oob\") (2 0 0 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
     (vec "low-bits-or-pointer" "x86-64-none" nil "xfn:f@7: A1/A3 memory access through untracked/corrupted pointer derivation (pointer-arith)"
       "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (1 0 7) (31 0 7) (56 1 7) (25 0 1) (10 0 0) (5 \"ne\" \"rt_prim_oob\") (2 0 0 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
-    (vec "escaped-frame-indexed-avx" "x86-64-none" (list "--allow-fp-simd") "xfn:f@6: A1/A3 unsupported memory op 419 on tracked pointer"
+    (vec "escaped-frame-indexed-avx" "x86-64-none" (list "--allow-fp-simd") "xfn:f@7: A1/A3 unsupported memory op 419 on tracked pointer"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 40) (3 4 8 7) (14 0 4 0) (3 2 0 0) (163 0 0) (113 0 0 0) (419 0 0 2 6 0 0 8) (105) (11 4 40) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (cpu-pre \"xfn:f\"))")
+    (vec "escaped-frame-indexed-avx-unguarded" "x86-64-none" (list "--allow-fp-simd") "[x64-alien-s MIR] xfn:f@6: numeric SIMD opcode 419 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
       "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 40) (3 4 8 7) (14 0 4 0) (3 2 0 0) (163 0 0) (419 0 0 2 6 0 0 8) (11 4 40) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")))
 ;; A tracked pointer that reaches a helper outside its argument registers, or in a copy of an entry register.
 (def- fl-mutants-regs () -> (list (vec any))

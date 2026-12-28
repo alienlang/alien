@@ -913,7 +913,8 @@
 (def xa-air-rt-s-expr (x want env fs)
   (let* ((typed (xa-air-rt-s-expr-type-want x want env fs)) (actual (car typed)))
     (if (eq actual want) (cdr typed)
-      (error (cat "Alien-S: expected " (symbol-to-string want) ", got " (symbol-to-string actual))))))
+      (or (xa-s3-v256-coerce want actual (cdr typed))
+          (error (cat "Alien-S: expected " (symbol-to-string want) ", got " (symbol-to-string actual)))))))
 ;; Public bridge to `xa-air-rt-s-expr-type-want` for Typed Alien-S Wave B3 FP/SIMD helpers (`src/obj/xa_obj_macho.aln`).
 (def xa-air-rt-s-expr-type-pub (x env fs) (xa-air-rt-s-expr-type-want x nil env fs))
 ;; Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false).
@@ -2666,6 +2667,7 @@
            (_sret (if (and sret-p (or (null sctx) (eq (car form) 'def-)))
                     (error "Alien-S: c-struct result requires a public native C-ABI leaf") t))
            (p (xa-air-rt-s-params (nth 2 form) stbl (map) nil nil))
+           (_src (xa-s3-v256-check-src (cdr (cdr (cdr (cdr (cdr form)))))))
            (ap (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr form)))))))
            (isr-p (nth 0 ap))
            (md (nth 1 ap))

@@ -254,6 +254,8 @@
            (xa-be-x64-store-gpr d3 11))))
       ((equal kind "x64-hlt") (xa-be-x64-emit '(237) st))
       ((xa-s3-v512-isa-p kind) (xa-s3-v512-x64-isa kind dsts args loc-map vmap fr data-map st))
+      ((xa-s3-v256-isa-p kind)
+       (xa-s3-v256-x64-isa kind (if (pairp dsts) (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr) nil) args loc-map vmap fr data-map st))
       (t (xa-be-x64-lower-isa-s3 kind dsts args loc-map vmap fr data-map st)))))
 
 ;; Scan AIR-L blocks `blks[i..n)` for `x64-cpuid` (bit 1) or Ring-3 transition `x64-iretq-enter`/`x64-sysretq-enter` (bit 2).
@@ -265,7 +267,7 @@
                      (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) ""))
                    ""))
            (acc1 (cond
-                   ((equal kind "x64-cpuid") (fxor acc 1))
+                   ((or (equal kind "x64-cpuid") (xa-s3-v256-isa-p kind)) (fxor acc 1))
                    ((or (equal kind "x64-iretq-enter") (equal kind "x64-sysretq-enter")) (fxor acc 2))
                    (t acc))))
       (xa-be-x64-insts-isa-cs-mask insts (fx+ j 1) m acc1))))

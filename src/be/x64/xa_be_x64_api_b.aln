@@ -648,10 +648,10 @@
          (a512 (not (fx= (fxand dmask 1) 0)))
          (a256 (not (fx= (fxand dmask 2) 0)))
          (dual (not (fx= dmask 0)))
-         (r0c (if (and dual fast-ra-p) nil
-                (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)))
-         (r0a (if (or (null r0c) (not (xa-s3-v512-fn-p air-fn00))) r0c
-                (xa-s3-v512-ra r0c (lambda (f) (xa-be-x64-ra-remat-core f fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)) 0)))
+         (ra-run (lambda (f) (xa-be-x64-ra-remat-core f fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)))
+         (r0a (cond ((and dual fast-ra-p) nil)
+                    ((xa-s3-v512-fn-p air-fn00) (let ((r0c (funcall ra-run air-fn00))) (if (null r0c) nil (xa-s3-v512-ra r0c ra-run 0))))
+                    (t (xa-s3-v256-ra-loop air-fn00 ra-run))))
          (wc-bid0 (if (or dual (null r0a) (not (xa-air-opt-loop-enabled-p air-fn00))
                           (and (mapp fn-lbl-map) (has fn-lbl-map 'xa-no-wc)))
                     nil (xa-be-x64-wc-guard-ent-bid air-fn00 (nth 0 r0a))))

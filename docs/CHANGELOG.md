@@ -177,6 +177,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   that no CPU check covers, also across modules, and `(attrs isr)` leaves cannot use the types.
   `als_v512_simd_test.aln` compares every operation and two `ext/ml` kernel tiles with scalar C, and the verifier
   self-test gains 85 AVX-512 cases. See [the guide](alien-s.md#x86-64-v512-simd-avx-512-vnni-and-bf16).
+- **256-bit SIMD and half precision in Typed Alien-S:** x86-64 ELF leaves can now use AVX2, FMA3 and F16C through
+  `f32x8`, `f64x4`, `i32x8`, `i64x4`, `i16x16` and `i8x32` locals and 77 `v256-*` operators named after the
+  `_mm256_*` intrinsics. AVX2 code must sit under `(if (cpu-has-avx2-fma) ...)` or in an `(attrs avx2-fma)` leaf, so one
+  binary carries the AVX2 and scalar paths; `(cpu-features-init! off)` probes the CPU at startup and keeps
+  `ALIEN_NO_AVX2=1` working. The compiler places `vzeroupper` and spills full 32-byte vectors, and `alien-ir-verify`
+  proves the guards, the flag word, the clean upper halves and that no live vector loses its upper half again from the
+  final instructions. A module may hold leaves of both widths: a leaf without wide vectors picks one with `(cpu-has-avx512)`
+  and `(cpu-has-avx2-fma)`. `f16` and `bf16` convert to and from `f32` as vectors on x86-64 and as scalars on every target, with
+  round to nearest even. All 2^32 `f32` inputs give the same bits as `vcvtps2ph` and as the C `bf16` reference.
+  See [Typed Alien-S](alien-s.md#freestanding-bare-metal-targets--direct-lean-4-extraction).
 - **Vector and scalar spill slots on one loop edge:** a loop that carried a 128-bit vector and a scalar across a call could
   overwrite one with the other when both moved between the same stack slots, at every optimization level. Edge copies now
   treat the 8-byte and 16-byte views of a slot as one location.

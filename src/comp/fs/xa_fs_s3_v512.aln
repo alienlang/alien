@@ -13,7 +13,7 @@
 (def xa-s3-v512-ty-p (ty) (or (eq ty 'v512-f32) (eq ty 'v512-f64) (eq ty 'v512-int)))
 
 ;; True when `ty` is any internal Typed Alien-S SIMD vector type.
-(def xa-s3-vec-ty-p (ty) (or (xa-s3-v128-ty-p ty) (xa-s3-v512-ty-p ty)))
+(def xa-s3-vec-ty-p (ty) (or (xa-s3-v128-ty-p ty) (xa-s3-v256-ty-p ty) (xa-s3-v512-ty-p ty)))
 
 ;; Map a `let`/`let*` annotation to its internal 512-bit type (`v512` itself infers from the initializer), or nil. Like
 ;; `__m512i`, all integer lane annotations name one type.
@@ -201,20 +201,17 @@
 (def xa-s3-v512-gate-forms (forms isa td allow-fp)
   (xa-v5-gate forms (and (equal isa "x86-64") (not (xa-tgt-apple-p td)) (not (xa-tgt-coff-p td))) allow-fp forms))
 
-;; True when any symbol in worklist `stk` satisfies the `v512` surface: an operator, a type annotation or a CPU check.
-(def- xa-v5-mentions-p (stk)
-  (if (null stk) nil
-    (let ((x (car stk)))
-      (cond ((pairp x) (xa-v5-mentions-p (cons (car x) (cons (cdr x) (cdr stk)))))
-            ((and (symbolp x) (not (null x)) (or (fx>= (xa-v5-id x) 0) (xa-s3-v512-let-ty-p x))) t)
-            (t (xa-v5-mentions-p (cdr stk)))))))
+;; True when definition tail `tail`, apart from its contract, uses a `v512` operator or CPU check. Every 512-bit value comes from
+;; an operator, so names don't count: a variable may be called `v512`.
+(def- xa-v5-mentions-p (tail)
+  (let ((body (if (and (pairp tail) (pairp (car tail)) (eq (car (car tail)) 'attrs)) (cdr tail) tail))) (not (fx= (fxand (xa-y-family (list body) 0) 12) 0))))
 
 ;; Routine attributes of the leaf with definition tail `tail`: `v512` when it mentions the surface, plus its contract, which
 ;; only a freestanding x86-64 ELF compile (static context `sctx`) accepts.
 (def xa-s3-v512-leaf-attrs (tail sctx)
   (let* ((bits (xa-s3-v512-tail-bits tail))
          (_t (if (or (fx= bits 0) (xa-v5-elf-p sctx)) t (error (cat "Alien-S: (attrs " (xa-v5-bits-nm bits) ") requires a freestanding x86-64 ELF target")))))
-    (append (if (xa-v5-mentions-p (list tail)) '(v512) nil)
+    (append (if (xa-v5-mentions-p tail) '(v512) nil)
             (case bits (0 nil) (1 '(avx512)) (3 '(avx512 avx512-vnni)) (5 '(avx512 avx512-bf16)) (else '(avx512 avx512-vnni avx512-bf16))))))
 
 ;;; ============================================================================
@@ -712,14 +709,15 @@
   (cond ((null as) nil) ((xa-v5-wide-p (if (eq (xa-air-v-op-tag (car as)) 'imm-type) (nth 1 (car as)) (xa-air-v-op-type (car as) valtbl))) t)
         (t (xa-v5-any-wide-arg-p (cdr as) valtbl))))
 
-;; Feature bits instruction `ins` needs; `cm` maps contract leaves to theirs.
+;; Feature bits instruction `ins` needs; `cm` maps contract leaves to theirs. `valtbl` is nil in a function without the `v512`
+;; surface: its wide vectors are 256-bit ones, whose guards and cleanup `xa-s3-v256-post-mod` handled.
 (def- xa-v5-need (ins valtbl cm)
   (let ((op (str (xa-air-inst-op ins))))
     (cond
       ((equal op "v.dpbusd") 3)
       ((or (equal op "v.dpbf16") (equal op "v.cvtbf16") (equal op "v.cvt2bf16")) 5)
       ((equal op "call.rt") (let ((c (xa-air-v-callee-name (xa-air-inst-args ins)))) (if (and (stringp c) (has cm c)) (get cm c) 0)))
-      ((xa-v5-ins-wide-p ins valtbl) 1)
+      ((and (not (null valtbl)) (xa-v5-ins-wide-p ins valtbl)) 1)
       (t 0))))
 
 ;; Feature name for bits `need`, for the audit diagnostic.
@@ -794,7 +792,7 @@
 ;; Audit one function and insert its upper-state cleanup.
 (def- xa-v5-audit-fn (fn cm)
   (if (and (not (xa-s3-v512-fn-p fn)) (fx= (map-len cm) 0)) fn
-    (let* ((bs (xa-air-fn-blocks fn)) (nb (vec-len bs)) (bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)) (nm (xa-air-fn-name fn))
+    (let* ((bs (xa-air-fn-blocks fn)) (nb (vec-len bs)) (bi (xa-air-fn-blkidx fn)) (vt (if (xa-s3-v512-fn-p fn) (xa-air-fn-valtbl fn) nil)) (nm (xa-air-fn-name fn))
            (av (xa-v5-flow bs 0 nb bi (xa-v5-chks bs 0 nb nil 0 (map)) (xa-v5-seed nb 7 (xa-v5-fn-bits (xa-air-fn-attrs fn)))))
            (dv (xa-v5-dirty bs 0 nb bi av cm vt nm (xa-v5-seed nb 0 0))))
       (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-v5-clean-blks bs 0 nb bi av dv cm vt nm nil))))))

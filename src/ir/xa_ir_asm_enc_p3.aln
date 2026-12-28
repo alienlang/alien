@@ -230,6 +230,98 @@
     n
     (error (cat "Invalid 0..1 lane immediate in " what ": " (str n)))))
 
+;;; Op 276 `(276 d a b imm)` is the VEX.256 three-operand form with an immediate: `imm` in `0..255` is `vpblendd`, and
+;;; `256 + k` selects one of the 11 table forms below. Unary forms repeat their source as `b`, so every register table
+;;; that already knows op 276 (reads `a` and `b`, writes `d`, keeps `imm`) stays exact for all of them.
+
+;; Row `(name map w opcode form)` of extended op 276 immediate `256 + k` (`form`: `rrr`, `rr` = `d, src`, `ri` =
+;; `d, src, imm8 0x08`, `mi` = `vcvtps2ph` with the source in ModRM.reg and imm8 0, round to nearest even), or nil.
+(def xa-vex276-row (k)
+  (case k
+    (1 '("vpmaddwd" 1 0 245 rrr)) (2 '("vpmaddubsw" 2 0 4 rrr)) (3 '("vpackusdw" 2 0 43 rrr))
+    (4 '("vpandn" 1 0 223 rrr)) (5 '("vpcmpgtw" 1 0 101 rrr)) (6 '("vpmaxsw" 1 0 238 rrr)) (7 '("vpminsw" 1 0 234 rrr))
+    (8 '("vpmovzxwd" 2 0 51 rr)) (9 '("vcvtph2ps" 2 0 19 rr)) (10 '("vcvtps2ph" 3 0 29 mi)) (11 '("vpermq" 3 1 0 ri))
+    (else nil)))
+
+;; Table row of a checked extended op 276 instruction, or nil for a plain `vpblendd` (`imm` in `0..255`).
+(def- xa-vex276-ext (ins)
+  (let ((ib (nth 4 ins)))
+    (cond
+      ((not (and (numberp ib) (not (f64p ib)))) (error (cat "op 276: invalid immediate: " (str ib))))
+      ((and (>= ib 0) (<= ib 255)) nil)
+      (t (let ((r (if (and (> ib 256) (< ib 512)) (xa-vex276-row (- ib 256)) nil)))
+           (cond
+             ((null r) (error (cat "op 276: unknown VEX.256 form: " (str ib))))
+             ((and (not (eq (nth 4 r) 'rrr)) (not (fx= (nth 2 ins) (nth 3 ins))))
+              (error (cat "op 276: unary " (nth 0 r) " must repeat its source register")))
+             (t r)))))))
+
+;; True when op 276 instruction `ins` has a known immediate, and a unary form repeats its source register.
+(def xa-vex276-ok-p (ins)
+  (let ((ib (nth 4 ins)))
+    (and (numberp ib) (not (f64p ib)) (>= ib 0)
+         (or (<= ib 255)
+             (let ((r (if (and (> ib 256) (< ib 512)) (xa-vex276-row (- ib 256)) nil)))
+               (and (not (null r)) (or (eq (nth 4 r) 'rrr) (equal (nth 2 ins) (nth 3 ins)))))))))
+
+;; Exact byte size of op 276 (6 with an imm8, else 5).
+(def xa-vex276-size (ins) -> i64
+  (let ((r (xa-vex276-ext ins)))
+    (if (or (null r) (eq (nth 4 r) 'ri) (eq (nth 4 r) 'mi)) 6 5)))
+
+;; Encode op 276 (`vpblendd` or an extended VEX.256 form) with checked registers `d` and `s`.
+(def- xa-enc-vex276-raw (ins d s acc)
+  (let ((r (xa-vex276-ext ins)) (s2 (xa-chk-reg16 (nth 3 ins) "op 276")))
+    (if (null r)
+      (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) 2 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) (nth 4 ins)) acc)
+      (let ((m (nth 1 r)) (w (nth 2 r)) (opc (nth 3 r)))
+        (case (nth 4 r)
+          (rrr (xa-enc-vex-yyy-pp-raw m 1 w opc d s s2 acc))
+          (rr (xa-enc-vex-yy-pp-raw m 1 opc d s acc))
+          (ri (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s) m) (xa-vex-b2-pp w 0 1 1) opc (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s)) 8) acc))
+          (else (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi s) (xa-reg-hi d) m) (xa-vex-b2-pp w 0 1 1) opc (xa-modrm 3 (xa-reg-lo s) (xa-reg-lo d)) 0) acc)))))))
+
+;; Render op 276 in Intel syntax (128-bit operands where the form reads or writes only the low half).
+(def xa-gas-vex276 (ins d s) -> str
+  (let ((r (xa-vex276-ext ins)) (s2 (xa-chk-reg16 (nth 3 ins) "op 276")))
+    (if (null r)
+      (xa-cat5 "  vpblendd " (xa-ymm-name d) ", " (xa-ymm-name s) (xa-cat5 ", " (xa-ymm-name s2) ", " (str (nth 4 ins)) "\n"))
+      (let ((nm (cat "  " (nth 0 r) " ")))
+        (case (nth 4 r)
+          (rrr (xa-cat5 nm (xa-ymm-name d) ", " (xa-ymm-name s) (xa-cat3 ", " (xa-ymm-name s2) "\n")))
+          (rr (xa-cat5 nm (xa-ymm-name d) ", " (xa-xmm-name s) "\n"))
+          (ri (xa-cat5 nm (xa-ymm-name d) ", " (xa-ymm-name s) ", 8\n"))
+          (else (xa-cat5 nm (xa-xmm-name d) ", " (xa-ymm-name s) ", 0\n")))))))
+
+;;; Op 103 with an operand, `(103 1)`, is the AVX2 + FMA + F16C startup probe: `rcx` in is a "force off" flag, `rcx` out is
+;;; 1 only when `rcx` was 0, CPUID reports OSXSAVE, AVX, FMA, F16C and AVX2, and XCR0 enables XMM and YMM state, else 0.
+;;; It is one opcode so that no pass can separate the checks; it clobbers `rax`, `rbx`, `rcx`, `rdx` as `cpuid` does.
+
+;; Reject any probe spelling other than `(103 1)`.
+(def- xa-chk-avx2-probe (ins)
+  (if (equal ins '(103 1)) t (error (cat "op 103: malformed AVX2 probe: " (format-sexp ins)))))
+
+;; Encode the 67-byte AVX2 + FMA + F16C probe.
+(def xa-enc-avx2-probe-raw (ins acc)
+  (let ((_ok (xa-chk-avx2-probe ins)))
+    ;; test rcx,rcx; jne off; xor eax,eax; cpuid; cmp eax,7; jb off; mov eax,1; cpuid; and ecx,M; cmp ecx,M; jne off
+    ;; xor ecx,ecx; xgetbv; and al,6; cmp al,6; jne off; mov eax,7; xor ecx,ecx; cpuid
+    ;; mov ecx,ebx; shr ecx,5; and ecx,1; jmp done; off: xor ecx,ecx; done:
+    (xa-pk-bytes-onto
+      '(72 133 201 117 60 49 192 15 162 131 248 7 114 51 184 1 0 0 0 15 162 129 225 0 16 0 56 129 249 0 16 0 56 117 30
+        49 201 15 1 208 36 6 60 6 117 19 184 7 0 0 0 49 201 15 162 137 217 193 233 5 131 225 1 235 2 49 201) acc)))
+
+;; Push byte list `bs` onto encoder chunk list `acc`.
+(def- xa-pk-bytes-onto (bs acc) (if (null bs) acc (xa-pk-bytes-onto (cdr bs) (cons (xa-pk1 (car bs)) acc))))
+
+;; Render the AVX2 + FMA + F16C probe in Intel syntax with numeric local labels.
+(def xa-gas-avx2-probe (ins) -> str
+  (let ((_ok (xa-chk-avx2-probe ins)))
+    (cat "  test rcx, rcx\n  jne 77f\n  xor eax, eax\n  cpuid\n  cmp eax, 7\n  jb 77f\n  mov eax, 1\n  cpuid\n"
+         "  and ecx, 939528192\n  cmp ecx, 939528192\n  jne 77f\n  xor ecx, ecx\n  xgetbv\n  and al, 6\n  cmp al, 6\n"
+         "  jne 77f\n  mov eax, 7\n  xor ecx, ecx\n  cpuid\n  mov ecx, ebx\n  shr ecx, 5\n  and ecx, 1\n  jmp 78f\n"
+         "77:\n  xor ecx, ecx\n78:\n")))
+
 ;; Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ, VEX.128 vmovq, and SSE/AVX-512 cmp/blend/movemask opcodes.
 (def xa-enc-avx2-int-raw (op ins acc)
   (let ((d (xa-chk-reg16 (nth 1 ins) "avx2-int"))
@@ -264,8 +356,7 @@
                (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 1) (xa-vex-b2-pp 0 s 1 1) 194 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc)
                (error (cat "vcmppd: predicate imm8 out of range 0..31: " (str ib))))))
       ((271 272) (xa-enc-vex-yy-pp-raw 1 (if (fx= op 271) 0 1) 80 d s acc))
-      (276 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vpblendd")) (ib (xa-chk-u8 (nth 4 ins) "vpblendd")))
-             (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) 2 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc)))
+      (276 (xa-enc-vex276-raw ins d s acc))
       (277 (xa-enc-vex-yyy-pp-raw 2 1 0 55 d s (xa-chk-reg16 (nth 3 ins) "vpcmpgtq") acc))
       (387 (xa-enc-vex-yyy-pp-raw 2 1 0 0 d s (xa-chk-reg16 (nth 3 ins) "vpshufb") acc))
       (278 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vpblendvb")) (m (xa-chk-reg16 (nth 4 ins) "vpblendvb")))

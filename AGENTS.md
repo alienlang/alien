@@ -21,7 +21,7 @@ Read the relevant briefs and [playbooks](docs/agents/README.md) before work. Syn
 
 - Compiler/programs depend only on the Linux kernel. All 18 native tools in `Makefile` `tools:` build, run and test without gcc, as, ld, libc or Python. Dev tools assume POSIX shell and coreutils/findutils. Only cold `make bootstrap` needs C11/libm. `make verify` needs only Lean and fails closed without it.
 - Other tools (incl. make) are optional. On fresh hosts run `./tools/scripts/setup-deps.sh --check` (`--check --strict`: all tools), then the pinned idempotent installer or `make setup-deps`. Preflight every gate and `sys-exec`. Missing optional tool: `[SKIP] <check>: <tool> not found`, never PASS. Cap stress/fuzz/sanitizer/parallel RAM (`systemd-run --user --scope -p MemoryMax=...`).
-- All 277 compiler modules (257 core + 20 opt-in ACR) must cold-boot via `tools/bootstrap/stage0_vm.c`. Stage-0: `def`, `let`/`let*`, `->>`, `cond`, unique `xa-` names, no non-tail direct self-recursion. After any `src/` edit, run `make assemble` or ordered concat; verify byte-identical Stage-2 == Stage-3.
+- All 278 compiler modules (258 core + 20 opt-in ACR) must cold-boot via `tools/bootstrap/stage0_vm.c`. Stage-0: `def`, `let`/`let*`, `->>`, `cond`, unique `xa-` names, no non-tail direct self-recursion. After any `src/` edit, run `make assemble` or ordered concat; verify byte-identical Stage-2 == Stage-3.
 - Preserve semantics across transforms: `-O1 == -O2 == GC64K` values/errors, immutable defaults, static `--caps` isolation. Readers, scanners and printers must match `parse-lisp` on quoted symbols, bare dot, `f64` and `->>`. Require `0 sorry` (no skipped Lean steps) and `0 sorryAx`. Never shadow production logic. Prefer fast pure tests.
 
 ## Write Alien First

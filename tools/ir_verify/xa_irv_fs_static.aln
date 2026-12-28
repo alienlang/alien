@@ -149,9 +149,10 @@
              ((and (has fs "fpu-profile") (not (and (fx>= (vec-len cap) 5) (at cap 4))))
               (cat "fpu-profile static " lbl " requires --strict-unpriv --allow-priv-isa"))
              ((and (xav-v5-lbl-p lbl) (not (has fs "cpu-profile"))) (cat "static " lbl " uses a name reserved for the CPU probe without its cpu-profile contract"))
+             ((and (equal lbl (xav-y-lbl)) (not (has fs "cpu-profile"))) (cat "sdata-table row " lbl " must carry the cpu-profile flag"))
              ((and (has fs "cpu-profile")
-                   (not (and (xav-v5-row-lbl-p lbl) (equal sec ".bss") (fx= sz 8) (fx= al 8) (has fs "i64") zero
-                             (not tls) (not (has fs "atomic")) (not (has fs "export")))))
+                   (not (and (or (equal lbl (xav-y-lbl)) (xav-v5-row-lbl-p lbl)) (equal sec ".bss") (fx= sz 8) (fx= al 8) (has fs "i64") zero
+                             (not tls) (not (has fs "atomic")) (not (has fs "export")) (not (has fs "fpu-profile")))))
               (cat "sdata-table row " lbl " violates compiler-owned private cpu-profile static contract"))
              ((and (not ro) (not (has fs "fpu-profile")) (not (has fs "cpu-profile")) (not (at cap 0))) (cat "static " lbl " requires --strict-unpriv --allow-static-mut"))
              ((and tls (not (and (at cap 1) (at cap 2))))
@@ -991,6 +992,8 @@
                  (not (and (= olo 0) (= ohi 0) (= w 8)
                            (or (fx= kind 0) (and (fx= kind 1) (fx> (vec-len ctx) 3) (equal (at ctx 3) (at row 0)))))))
             (cat where "fpu-profile word requires an exact word load or a direct probe store"))
+           ((and (has fs "cpu-profile") (not (and (= olo 0) (= ohi 0) (= w 8) (or (fx= kind 0) (fx= kind 1)))))
+            (cat where "CPU flag word requires an exact word load or store"))
            ((and (has fs "atomic") (not aok)) (cat where "plain access to :atomic static " (at row 0) " (use static-atomic-*)"))
            ((and (has fs "atomic") (not (and (= olo 0) (= ohi 0) (= w size))))
             (cat where "access to :atomic static " (at row 0) " is not a full-width offset-0 word access"))
@@ -2711,8 +2714,9 @@
              (order (if (fx= (map-len fm) (xav-list-len names)) (xav-sd-kahn (at ed 2) (at ed 0) (at ed 1) nil 0 (xav-list-len names)) nil)))
         (cond
           ((not (fx= (map-len fm) (xav-list-len names))) (vec nil "duplicate MIR function name" (at b 2) (at b 3) (at b 4) (at b 5)))
-          ;; Bounded recursion: the CPU-probe words need no provenance dataflow, since `xav-v5-prelude` admits them only in
-          ;; adjacent `lea r, word; mov r, [r]` pairs. The recursion passes check the cycle itself.
+          ;; Bounded recursion: the CPU words need no provenance dataflow. `xav-v5-prelude` admits the AVX-512 ones only in adjacent
+          ;; `lea r, word; mov r, [r]` pairs, and rule V2 of xa_irv_fs_v256.aln already proved every use of the AVX2 one. The
+          ;; recursion passes check the cycle itself.
           ((and (null order) (xav-v5-only-rows-p rows)) b)
           ((null order) (vec nil "MIR call graph is cyclic (Typed Alien-S call-leaf graphs are acyclic)" (at b 2) (at b 3) (at b 4) (at b 5)))
           (t (let ((sr (xav-sd-summarize order fm x64 rows (xav-sd-ext-sums ext-m fm x64) (map) ext-m)))
@@ -2801,8 +2805,8 @@
 (def xav-sd-verify-form (form (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64)
   (if (or (xaw-form-p form) (xaw-target-p (at sdf 3)))
     (xav-sd-verify-w64 form rt-tbls req-arch sdf)
-    (let* ((v5 (xav-v5-prelude form (at sdf 3) (xav-v5-init rt-tbls) (xav-rt-ext-leaves rt-tbls)))
-           (a (if (equal (at v5 1) "") (xav-sd-audit-ext (at v5 0) sdf (xav-rt-allow-priv-isa-p rt-tbls)) (vec nil (cat "[x64-alien-s MIR] " (at v5 1)) nil nil))))
+    (let* ((v5 (xav-simd-prelude form (at sdf 3) rt-tbls (at sdf 0)))
+           (a (if (equal (at v5 1) "") (xav-sd-audit-ext (at v5 0) sdf (xav-rt-allow-priv-isa-p rt-tbls)) (vec nil (at v5 1) nil nil))))
       (if (null (at a 0))
         (values nil (at a 1) 0 0 0)
         (let ((rt1 (append (append rt-tbls (at v5 2)) (append (if (null (at a 2)) nil (list (cons 's38d-prof (at a 2)))) (if (null (at a 3)) nil (list (cons 's38d-src (at a 3))))))))

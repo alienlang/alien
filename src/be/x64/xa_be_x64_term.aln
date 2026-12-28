@@ -56,7 +56,9 @@
             (if (null (cdr pairs))
               (let ((d (car (car pairs))) (s (cdr (car pairs)))) (if (equal d s) nil (list (list 'mov d s))))
               (let ((movs (xa-be-x64-resolve-parcopy-fr pairs fr)))
-                (if (and (pairp movs) (eq (car movs) 'err)) (error (cat "Edge parcopy error: " (nth 1 movs))) movs)))))))))
+                (cond ((and (pairp movs) (eq (car movs) 'err)) (error (cat "Edge parcopy error: " (nth 1 movs))))
+                      ((and (fx= wb 32) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "v256")) (xa-s3-v256-narrow-tmp movs pairs0 nil nil))
+                      (t movs))))))))))
 ;; Materialize constant block arguments into their target block-parameter locations on an outgoing edge.
 (def- xa-be-x64-const-edge-args (bparams arg-ops loc-map vmap fr data-map st)
   (if (or (null bparams) (null arg-ops)) st
