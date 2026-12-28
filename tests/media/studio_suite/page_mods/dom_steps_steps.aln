@@ -1,0 +1,33 @@
+;;; tests/media/studio_suite/page_mods/dom_steps_steps.aln -- Readout and event steps for the studio page suite.
+
+(module studio_suite.page_mods.dom_steps_steps
+  (export readout-steps fire click texts-out)
+  (import web_bridge :as b)
+  (import studio_suite.support :only (io el ref))
+  (import studio_suite.page_mods.dom_steps_ids :only (readout-ids))
+
+  ;; Steps of a trap in the frame readout: the sticker is drawn once and encoded, no text of the portrait before it stays, and
+  ;; the error outlives both the automatic and a later encode, until the next frame draws.
+  (def readout-steps () -> (list any)
+    (list (click "sampleexif6") (b/s-set (list "io") "trap" 2) (b/s-let "drawn" (io "puts"))
+          (click "samplesticker")
+          (texts-out "ui-readout" (cons "error-banner" (readout-ids)))
+          (fire (list "els" "encode-btn") "click" (b/jmap nil))
+          (b/s-out "ui-readout-page" (b/jlist (list (io "img") (el "error-banner" "textContent") (el "error-banner" "hidden")
+                                                    (el "download-btn" "disabled")
+                                                    (b/jne (el "enc-bytes" "textContent") "reset enc-bytes")
+                                                    (b/jsub (io "puts") (b/r "drawn")))))
+          (click "samplesticker") (texts-out "ui-readout-next" (list "meta-source" "probe-badge" "error-banner"))))
+
+  ;; Step awaiting event type on fake element path p with extra event fields.
+  (def fire ((p (list any)) (type str) (ev any)) -> any
+    (b/s-call0 (append p (list "dispatchAsync")) (list type ev)))
+
+  ;; Step: click button key k.
+  (def click ((k str)) -> any
+    (fire (list "btn" k) "click" (b/jmap nil)))
+
+  ;; Step emitting under k the texts of elements ids.
+  (def texts-out ((k str) (ids (list str))) -> any
+    (b/s-out k (b/jmap-arr (b/jlist ids) "x" (ref (list "els" (b/r "x") "textContent")))))
+)

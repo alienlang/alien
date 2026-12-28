@@ -1,0 +1,64 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/entropy_ac.aln -- Progressive JPEG AC coding for jpeg_prog_rows_test.aln.
+
+(module jpeg_thumb.prog_rows_mods.entropy_ac
+  (export Toks RefSt make-refst refst-eob refst-be refst-acc push-val push-eobrun ac-first ac-refine last-new)
+  (import jpeg_thumb.prog_rows_mods.frame_fixture :only (RowFx row-coef))
+
+  ;; One entropy token per value: (bits . count). Count -1 ends a restart interval.
+  (type Toks (list (pair i64 i64)))
+
+  ;; Number of bits in the magnitude |v|.
+  (def- mag-bits ((v i64) (n i64)) -> i64 (if (fx= v 0) n (mag-bits (fxshr v 1) (fx+ n 1))))
+
+  ;; Absolute value.
+  (def- iabs ((v i64)) -> i64 (if (fx< v 0) (fx- 0 v) v))
+
+  ;; Pushes symbol sym as its 8-bit code (AC symbols follow all-sizes order: run * 16 + size, sizes 0..11) then n raw bits.
+  (def- push-sym ((sym i64) (bits i64) (n i64) (acc Toks)) -> Toks
+    (let ((a1 (cons (cons (fx+ (fx* (fxshr sym 4) 12) (fxand sym 15)) 8) acc)))
+      (if (fx= n 0) a1 (cons (cons bits n) a1))))
+
+  ;; Pushes symbol (run, size of v) and the sign-coded bits of v.
+  (def push-val ((run i64) (v i64) (acc Toks)) -> Toks
+    (let ((n (mag-bits (iabs v) 0)))
+      (push-sym (fx+ (fxshl run 4) n) (if (fx< v 0) (fx+ v (fx- (fxshl 1 n) 1)) v) n acc)))
+
+  ;; Pushes a pending end-of-band run and the correction bits it carries.
+  (def push-eobrun ((eob i64) (be Toks) (acc Toks)) -> Toks
+    (if (fx= eob 0) acc
+      (let ((n (fx- (mag-bits eob 0) 1)))
+        (append be (push-sym (fxshl n 4) (fx- eob (fxshl 1 n)) n acc)))))
+
+  ;; Codes AC k..se of one block as a first pass (or baseline when eob<0): returns tokens and the pending end-of-band run.
+  (def ac-first ((fx RowFx) (ci i64) (bx i64) (by i64) (k i64) (se i64) (al i64) (run i64) (eob i64) (acc Toks)) -> (pair i64 Toks)
+    (if (fx> k se)
+      (cond ((fx= run 0) (cons eob acc)) ((fx< eob 0) (cons -1 (push-sym 0 0 0 acc))) (t (cons (fx+ eob 1) acc)))
+      (let* ((c (row-coef fx ci bx by k)) (m (fxshr (iabs c) al)))
+        (cond
+          ((fx= m 0) (ac-first fx ci bx by (fx+ k 1) se al (fx+ run 1) eob acc))
+          ((fx> eob 0) (ac-first fx ci bx by k se al run 0 (push-eobrun eob nil acc)))
+          ((fx> run 15) (ac-first fx ci bx by k se al (fx- run 16) eob (push-sym 240 0 0 acc)))
+          (t (ac-first fx ci bx by (fx+ k 1) se al 0 eob (push-val run (if (fx< c 0) (fx- 0 m) m) acc)))))))
+
+  ;; Highest k in ss..k whose magnitude first shows at bit plane al, or 0.
+  (def last-new ((fx RowFx) (ci i64) (bx i64) (by i64) (k i64) (ss i64) (al i64)) -> i64
+    (cond ((fx< k ss) 0) ((fx= (fxshr (iabs (row-coef fx ci bx by k)) al) 1) k) (t (last-new fx ci bx by (fx- k 1) ss al))))
+
+  ;; Refinement coder state: pending end-of-band run, correction bits it carries, and tokens so far.
+  (struct RefSt (eob i64) (be Toks) (acc Toks))
+
+  ;; Codes AC k..se of one block as a refinement pass; br holds correction bits since the last symbol and ln the last new coefficient.
+  (def ac-refine ((fx RowFx) (ci i64) (bx i64) (by i64) (k i64) (se i64) (al i64) (ln i64) (run i64) (br Toks) (st RefSt)) -> RefSt
+    (let ((eob (refst-eob st)) (be (refst-be st)) (acc (refst-acc st)))
+      (if (fx> k se)
+        (if (or (fx> run 0) (not (null br))) (make-refst (fx+ eob 1) (append br be) acc) st)
+        (let* ((c (row-coef fx ci bx by k)) (m (fxshr (iabs c) al)))
+          (cond
+            ((fx= m 0) (ac-refine fx ci bx by (fx+ k 1) se al ln (fx+ run 1) br st))
+            ((and (fx> run 15) (fx<= k ln))
+             (ac-refine fx ci bx by k se al ln (fx- run 16) nil
+                        (make-refst 0 nil (append br (push-sym 240 0 0 (push-eobrun eob be acc))))))
+            ((fx> m 1) (ac-refine fx ci bx by (fx+ k 1) se al ln run (cons (cons (fxand m 1) 1) br) st))
+            (t (ac-refine fx ci bx by (fx+ k 1) se al ln 0 nil
+                          (make-refst 0 nil (append br (push-sym (fx+ (fxshl run 4) 1) (if (fx< c 0) 0 1) 1 (push-eobrun eob be acc)))))))))))
+)

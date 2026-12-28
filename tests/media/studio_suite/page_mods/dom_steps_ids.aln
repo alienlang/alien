@@ -1,0 +1,19 @@
+;;; tests/media/studio_suite/page_mods/dom_steps_ids.aln -- Element ids for the studio page suite.
+
+(module studio_suite.page_mods.dom_steps_ids
+  (export page-ids readout-ids)
+
+  ;; Element ids that studio.mjs reads or writes.
+  (def page-ids () -> (list str)
+    (list "wasm-status" "probe-badge" "latency-badge" "file-input" "drop-zone" "preview-canvas" "meta-source" "meta-probe"
+          "meta-dims" "meta-exif" "meta-mode" "meta-grade" "thumb-detail" "crop-detail" "auto-orient-toggle" "exif-detail"
+          "meta-summary-badge" "meta-exif-bytes" "meta-icc-bytes" "meta-xmp-bytes" "meta-xmp-preview" "encode-format"
+          "quality-row" "quality-slider" "quality-value" "encode-btn" "download-btn" "enc-bytes" "enc-ratio" "enc-time"
+          "error-banner"))
+
+  ;; Element ids that the frame readout fills.
+  (def readout-ids () -> (list str)
+    (list "probe-badge" "latency-badge" "meta-source" "meta-probe" "meta-dims" "meta-exif" "meta-mode" "meta-grade"
+          "thumb-detail" "crop-detail" "exif-detail" "meta-summary-badge" "meta-exif-bytes" "meta-icc-bytes"
+          "meta-xmp-bytes" "meta-xmp-preview"))
+)

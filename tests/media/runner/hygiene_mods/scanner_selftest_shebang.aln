@@ -1,0 +1,28 @@
+;;; tests/media/runner/hygiene_mods/scanner_selftest_shebang.aln -- Shebang and adjacent-form fixtures for longest-def-src.
+
+(module runner.hygiene_mods.scanner_selftest_shebang
+  (export scanner-selftest-shebang)
+  (import runner.hygiene_mods.scanner_edges :only (longest-def-src))
+
+  ;; Shebang and adjacent-form fixtures for longest-def-src.
+  (def scanner-selftest-shebang ((pad str) (pad148 str)) -> str
+    (let* (
+           (s-shq (cat "#!\"\n(def big ()\n" pad "\n)")) (s-shb (cat "#!|\n(def big ()\n" pad "\n)"))
+           (s-sh150 (cat "#!\n(def ok150 ()" pad148 "\n)")) (s-sh151 (cat "#!\n(def bad151 ()\n  ; c" pad148 "\n)"))
+           (s-shx1 (cat "#x (def big ()\n" pad "\n)")) (s-shx2 (cat "x! (def big ()\n" pad "\n)"))
+           (s-b0 (cat "|;| (def big ()\n" pad "\n) x"))
+           (s-adjdef (cat "(def ok () 1)(def big ()\n" pad "\n)"))
+           (s-cmtpar (cat "(; ))\n def big ()\n" pad "\n)"))
+           )
+      (cond
+        ((or (fx= (len (longest-def-src s-shq)) 0) (fx= (len (longest-def-src s-shb)) 0)
+             (fx= (len (longest-def-src s-sh151)) 0) (fx= (len (longest-def-src s-shx1)) 0)
+             (fx= (len (longest-def-src s-shx2)) 0) (fx= (len (longest-def-src s-b0)) 0)
+             (fx= (len (longest-def-src s-adjdef)) 0) (fx= (len (longest-def-src s-cmtpar)) 0))
+         "scanner self-test failed: shebang, adjacent )(def, or comment-after-paren hid >150-line def")
+        ((or (fx> (len (longest-def-src s-sh150)) 0) (fx> (len (longest-def-src "")) 0)
+             (fx> (len (longest-def-src "#")) 0) (fx> (len (longest-def-src "#!")) 0)
+             (fx> (len (longest-def-src ". ")) 0) (fx> (len (longest-def-src " .")) 0))
+         "scanner self-test failed: false positive on #! shebang or short input")
+        (t ""))))
+)

@@ -1,0 +1,41 @@
+;;; tests/media/sdk_build_test.aln sdk_build_mods.checks_compile -- topic module for sdk_build_test.aln.
+
+(module sdk_build_mods.checks_compile
+  (export order-cc check-order header-cc check-be-target check-guide)
+  (import sh :as sh)
+  (import str :as s)
+  (import sdk_build_mods.support :only (report))
+
+  ;; Compiles src for the given byte order without linking; headers come from the android-full tree.
+  (def order-cc ((cc str) (root str) (d str) (src str) (extra (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-DAMM_PROFILE=1" (cat "-I" d) (cat "-I" root "/ext/media_mobile/core")
+                               (cat "-I" d "/ext/media_mobile/android/build/obj/arm64-v8a"))
+                         (append extra (list (cat root "/ext/media_mobile/" src)))) ""))
+
+  ;; A source must compile as is, also under -Wundef for projects that use it, and must stop at the byte-order #error when the compiler reports big-endian.
+  (def check-order ((cc str) (root str) (d str) (src str)) -> i64 (!io !exec)
+    (let ((le (order-cc cc root d src (list "-Wundef" "-Werror")))
+          (be (order-cc cc root d src (list "-U__BYTE_ORDER__" "-D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__"))))
+      (report (and (fx= (at le 0) 0) (not (fx= (at be 0) 0)) (s/contains (at be 2) "requires a little-endian target"))
+              (cat src " compiles under -Wundef and its big-endian build is rejected") (cat (at le 2) (at be 2)))))
+
+  ;; Compiles the public header alone for a bare-metal clang target.
+  (def header-cc ((clang str) (root str) (target str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list clang (cat "--target=" target) "-ffreestanding" "-std=c11" "-fsyntax-only" "-x" "c"
+                       (cat root "/ext/media_mobile/core/amm_core.h")) ""))
+
+  ;; The same check on a real big-endian target, for a public-header consumer. Needs a clang with that target.
+  (def check-be-target ((root str)) -> i64 (!io !fs-ro !exec)
+    (let ((clang (or (sh/which "clang") "")))
+      (if (or (equal clang "") (not (fx= (at (header-cc clang root "aarch64-none-elf") 0) 0)))
+        (progn (print "[SKIP] sdk_build_test aarch64_be target: no clang with AArch64 support") 0)
+        (let ((r (header-cc clang root "aarch64_be-none-elf")))
+          (report (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "requires a little-endian target"))
+                  "amm_core.h is rejected for aarch64_be" (at r 2))))))
+
+  ;; docs/media.md must send readers to the tested commands instead of carrying its own copy.
+  (def check-guide ((root str)) -> i64 (!io !fs-ro)
+    (let ((md (read-file (cat root "/docs/media.md"))))
+      (report (and (s/contains md "../ext/media_mobile/README.md#building") (not (s/contains md "--alien-s")))
+              "docs/media.md links to the tested build commands" "expected the README link and no separate --alien-s command")))
+)
