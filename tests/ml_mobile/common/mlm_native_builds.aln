@@ -6,7 +6,7 @@
   (import common.mlm_toolchain :as tc)
   (export build-direct-leaf build-whisper build-open-leaf-one view-obj validators-obj compile-validators ship-validators
           validator-parts validator-defs nolibc-objs leaf-obj counters-obj counters-path
-          audit-gap wasm-mem-objs fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
+          audit-gap wasm-mem-objs wasm-fp-obj fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
           text-native-objs open-native-objs build-metal-native-obj build-metal-e3-obj
           build-metal-apple-e3-obj build-fs-core-pair build-open-native-pair)
@@ -152,6 +152,13 @@
   ;; width, memset and memcmp.
   (def wasm-mem-objs ((mem str) (region str) (dir str)) -> (list str) !exec
     (list (harness-obj mem "wasm32-none" dir nil) (harness-obj region "wasm32-none" dir nil)))
+
+  ;; Every link of a SIMD128 or Relaxed-SIMD unit needs the binary32 kernels.
+  (def wasm-fp-obj ((dir str)) -> str !exec
+    (let* ((src "ext/ml_mobile/wasm/ampk_wasm_fp_s.als") (obj (cat dir "/ampk_wasm_fp_s.o"))
+           (r (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
+                                 "--target" "wasm32-none" "--file" src "--out-obj" obj) "")))
+      (if (fx= (at r 0) 0) obj (error (cat src ": " (at r 1) (at r 2))))))
 
   ;; Standalone runtime links without open_native_fits.o need its portable layout leaf.
   (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec

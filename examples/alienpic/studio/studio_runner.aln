@@ -155,14 +155,15 @@
                 (r1 (compile-ml-wasm-objs clang "-O2" hot odir nil))
                 (r2 (if (= (car r1) 0) (compile-ml-wasm-objs clang "-Os" cold odir nil) (cons 1 nil)))
                 (e10w-objs (list (cat odir "/ampk_scalar_s.o") (cat odir "/e10_math_w32.o")
-                                 (cat odir "/e10_sample_w32.o") (cat odir "/cpu-tiers.o")))
+                                 (cat odir "/e10_sample_w32.o") (cat odir "/cpu-tiers.o") (cat odir "/ampk_wasm_fp_s.o")))
                 (r3 (if (= (+ (car r1) (car r2)) 0)
                       (build-mlm-e10-leaves "wasm32-none"
                         (list (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.als" "" (nth 0 e10w-objs))
                               (list "math.o" "ext/ml_mobile/ampk_math_e10_s.als" "" (nth 1 e10w-objs))
                               (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" (nth 2 e10w-objs))
                               (list "cpu-tiers.o" "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als"
-                                    "xa-mlm-cpu-tiers-src" (nth 3 e10w-objs))))
+                                    "xa-mlm-cpu-tiers-src" (nth 3 e10w-objs))
+                              (list "ampk_wasm_fp_s.o" "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "" (nth 4 e10w-objs))))
                       1))
                 (out-w (cat dir "/ampk_text_simd128.wasm"))
                 (view (cat odir "/ampk_validate_plan_s.o"))

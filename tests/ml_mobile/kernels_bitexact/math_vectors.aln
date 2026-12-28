@@ -258,6 +258,16 @@
              (r (qv/rand-bits n s 106 141)))
         (f2h4-tail-loop (cdr ns) (qv/xs32 (cdr r)) (fx+ idx 1) (cons (f2h4-line (fxand idx 3) (car r)) acc)))))
 
+  ;; Put u at each position from i on of a row of 17 ones, which covers every lane of a full and an overlapping group.
+  (def- f2h4-lane-rows ((u i64) (i i64)) -> (list str)
+    (if (fx>= i 17)
+      nil
+      (cons (f2h4-line (fxand i 3) (append (repeat-bits 1065353216 i) (cons u (repeat-bits 1065353216 (fx- 16 i)))))
+            (f2h4-lane-rows u (fx+ i 1)))))
+
+  ;; n copies of one bit pattern.
+  (def- repeat-bits ((u i64) (n i64)) -> (list i64) (if (fx<= n 0) nil (cons u (repeat-bits u (fx- n 1)))))
+
   ;; All F2H4 records: RNE ties, subnormals, -0.0, 65504 vs 65520 overflow, NaN/Inf at every lane, and alignment/tail
   ;; sweep.
   (def- f2h4-all-lines () -> (list str)
@@ -278,6 +288,9 @@
                     (f2h4-line 0 fast-norm-ties) (f2h4-line 1 fast-norm-ties)
                     (f2h4-line 0 ov-l0) (f2h4-line 1 ov-l2) (f2h4-line 2 ov-tail)
                     (f2h4-line 3 inf-l1) (f2h4-line 0 nan-l3))
+              ;; The last finite magnitude, the first that is not, -65520, -infinity and a negative NaN.
+              (f2h4-lane-rows 1199566847 0) (f2h4-lane-rows 1199566848 0) (f2h4-lane-rows 3347050496 0)
+              (f2h4-lane-rows 4286578688 0) (f2h4-lane-rows 4290772993 0)
               (f2h4-tail-loop (list 0 1 2 3 4 5 6 7 8 9 13 16 17 32 64) 246801357 0 nil))))
 
   ;; One unary math record (LOGF, LOG10, SQRT, or EXPF) for binary32 input bits u and expected bits w.

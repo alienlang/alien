@@ -1261,7 +1261,7 @@
     (if (or (null os) (not (fx= (at (car e10r) 0) 0)))
       (progn (print-err "[FAIL] vision wasm32 compile") (cons nil 1))
       (let* ((e10 (cdr e10r))
-             (leaves (cons protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))
+             (leaves (cons (tc/wasm-fp-obj dir) (cons protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
              (e-t (tc/e10-prof-objs e10 "text"))
              (bo (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
              (run-f (car (at-l os 2))) (run-v (car (at-l os 3)))

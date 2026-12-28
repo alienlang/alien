@@ -153,6 +153,7 @@
                                     (cons "ext/ml_mobile/ampk_cpu.c" ""))))
                (mem (tc/wasm-mem-objs mem-src region-src dir))
                (typed (cp/probe "typed" dir))
+               (fp (tc/wasm-fp-obj dir))
                (s-ob (wasm-objs-tag s-us dir "ts")) (r-ob (wasm-objs-tag r-us dir "tr"))
                (c1 (wasm-compile-var cl base (list "-msimd128") nil s-us s-ob))
                (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl base (list "-msimd128") t r-us r-ob) c1))
@@ -175,9 +176,9 @@
                                  " hx_ptr_width hx_dot_f32 hx_dot_qa hx_dot_l3 hx_typed_calls hx_quant hx_dot_l1 hx_dot_mt")))))))
                (dw-s (cat dir "/dispatch-simd.wasm")) (dw-r (cat dir "/dispatch-rel.wasm"))
                (l1 (if (fx= (at ca 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s typed-o) mem sc-w32 s-ob))) "") ca))
+                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s typed-o fp) mem sc-w32 s-ob))) "") ca))
                (l2 (if (fx= (at l1 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r typed-o) mem sc-w32 r-ob))) "") l1))
+                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r typed-o fp) mem sc-w32 r-ob))) "") l1))
                (mut-src (cat dir "/dispatch-cpu-mutant.als")) (mut-obj (cat dir "/dispatch-cpu-mutant.o"))
                (mut-text (tc/mutate-source (read-file "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als")
                                            "(return (- count 1))"
@@ -189,7 +190,7 @@
                                         "--out-obj" mut-obj) "") l2))
                (dw-m (cat dir "/dispatch-rel-mutant.wasm"))
                (l3 (if (fx= (at cm 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-m typed-o) mem
+                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-m typed-o fp) mem
                                                                 (replace-cpu sc-w32 mut-obj) r-ob))) "") cm)))
           (fx+ (if (null nd) 0 (run-wasm-disp-eng nd driver aw l1 dw-s l2 dw-r l3 dw-m))
                (if (null bn) 0 (run-wasm-disp-eng bn driver aw l1 dw-s l2 dw-r l3 dw-m)))))))
@@ -237,10 +238,11 @@
           (if (not (fx= (at c5 0) 0))
             (progn (print-err (cat "[FAIL] wasm32 compile: " (at c5 2))) 1)
             (progn (print "[PASS] wasm32 freestanding compile of every unit (scalar, SIMD128, Relaxed-SIMD)")
-                   (wasm-link-run cl dir (append leaves (wasm-speech-objs objs dir ""))
-                                  (append leaves (wasm-speech-objs sobjs dir "s"))
-                                  (append leaves (wasm-speech-objs robjs dir "r"))
-                                  region-src mem-src dispatch-src driver)))))))
+                   (let ((simd (cons (tc/wasm-fp-obj dir) leaves)))
+                     (wasm-link-run cl dir (append leaves (wasm-speech-objs objs dir ""))
+                                    (append simd (wasm-speech-objs sobjs dir "s"))
+                                    (append simd (wasm-speech-objs robjs dir "r"))
+                                    region-src mem-src dispatch-src driver))))))))
 
   ;; The wasm-ld exports of the text kernels' entry points: scalar + dispatch + text ops (+ SIMD/relaxed when present).
   (def wasm-kernel-exports () -> (list str)

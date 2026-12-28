@@ -17,7 +17,7 @@
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj
           validators-obj compile-validators ship-validators validator-parts validator-defs layout-obj build-whisper
           wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj counters-obj
-          counters-path wasm-mem-objs fenv-obj audit-gap strip-index first-diff at-list compare-verdicts canary-run
+          counters-path wasm-mem-objs wasm-fp-obj fenv-obj audit-gap strip-index first-diff at-list compare-verdicts canary-run
           mutate-source mutant-outcome memory-cap check-header-constants wasm-mem-grow-count
           wasm-opcode-counts skip-u32s rd-valtype2 skip-locals skip-memarg skip-fc-imm skip-fd-imm
           skip-core-imm)
@@ -221,6 +221,9 @@
 
   (def audit-gap () -> (? str) (!io !fs-ro !exec)
     (native/audit-gap))
+
+  (def wasm-fp-obj ((dir str)) -> str !exec
+    (native/wasm-fp-obj dir))
 
   (def strip-index ((ls (list str)) (acc (list str))) -> (list str)
     (harness/strip-index ls acc))

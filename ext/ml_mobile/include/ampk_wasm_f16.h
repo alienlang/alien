@@ -13,78 +13,40 @@
 #define AMPK_WASM_F16_COLD __attribute__((noinline, unused))
 #endif
 
-/* Finish one 4-lane slow path given pre-extended (h with sign in bit 31, ax, non_norm, is_sub). */
-static inline __attribute__((always_inline)) v128_t ampk_wasm_f16x4_slow_half(v128_t h, v128_t ax, v128_t nn, v128_t sub_m) {
-    const v128_t bias = wasm_i32x4_splat(0x38000000), smask = wasm_i32x4_splat((int32_t)0x80000000u);
-    v128_t norm = wasm_i32x4_add(wasm_i32x4_shl(ax, 13), wasm_i32x4_add(bias, wasm_v128_and(nn, bias)));
-    v128_t sub = wasm_f32x4_mul(wasm_f32x4_convert_i32x4(ax), wasm_f32x4_splat(0x1.0p-24f));
-    return wasm_v128_or(wasm_v128_and(h, smask), wasm_v128_bitselect(sub, norm, sub_m));
+/* Finish four lanes whose sign is bit 31 and whose other 15 bits are bits 13-27. Scaling by 2^112 is exact for every
+ * finite value. It leaves only infinities and NaNs with every bit of 65536 set, and there or-ing in the normal bias
+ * makes the exponent field 0xFF. Comparing before the scaling lets LLVM narrow the test to a slower i16x8 one. */
+static inline __attribute__((always_inline)) v128_t ampk_wasm_f16x4_scale(v128_t t) {
+    const v128_t top = wasm_f32x4_splat(65536.0f); v128_t r = wasm_f32x4_mul(t, wasm_f32x4_splat(0x1p112f));
+    return wasm_v128_or(r, wasm_v128_and(wasm_i32x4_eq(wasm_v128_and(r, top), top), wasm_i32x4_splat(0x38000000)));
 }
-/* Shared cold branchless SIMD128 fallback for +-0.0/subnormal/Inf/NaN lanes. */
-AMPK_WASM_F16_COLD static v128_t ampk_wasm_f16x4_slow_u32(v128_t h4) {
-    v128_t ax = wasm_v128_and(h4, wasm_i32x4_splat(0x7FFF)), t = wasm_i32x4_sub(ax, wasm_i32x4_splat(0x0400));
-    return ampk_wasm_f16x4_slow_half(wasm_i32x4_shl(h4, 16), ax, wasm_u32x4_ge(t, wasm_i32x4_splat(0x7800)), wasm_i32x4_shr(t, 31));
+/* Branch-free f16x4 -> f32x4 from u32x4 lanes ([0, 0xFFFF]), inline or as one shared copy per unit. */
+static inline __attribute__((always_inline)) v128_t ampk_wasm_f16x4_inline(v128_t h4) {
+    return ampk_wasm_f16x4_scale(wasm_v128_and(wasm_i32x4_shr(wasm_i32x4_shl(h4, 16), 3), wasm_i32x4_splat((int32_t)0x8FFFFFFFu)));
 }
-/* Slim SIMD128 f16x4 -> f32x4 from u32x4 lanes ([0, 0xFFFF]): 4-op normal hot path + cold fallback. */
-static inline v128_t ampk_wasm_f16x4_from_u32x4(v128_t h4) {
-    v128_t ax = wasm_v128_and(h4, wasm_i32x4_splat(0x7FFF));
-    v128_t nn = wasm_u32x4_ge(wasm_i32x4_sub(ax, wasm_i32x4_splat(0x0400)), wasm_i32x4_splat(0x7800));
-    if (__builtin_expect(wasm_v128_any_true(nn), 0)) return ampk_wasm_f16x4_slow_u32(h4);
-    return wasm_v128_or(wasm_i32x4_shl(wasm_v128_xor(h4, ax), 16), wasm_i32x4_add(wasm_i32x4_shl(ax, 13), wasm_i32x4_splat(0x38000000)));
+AMPK_WASM_F16_COLD static v128_t ampk_wasm_f16x4_from_u32x4(v128_t h4) { return ampk_wasm_f16x4_inline(h4); }
+/* Move eight halves to the sign and bits 13-27 of two vectors. */
+static inline __attribute__((always_inline)) void ampk_wasm_f16x8_shift(v128_t h8, v128_t *t0, v128_t *t1) {
+    const v128_t mask = wasm_i32x4_splat((int32_t)0x8FFFFFFFu);
+    *t0 = wasm_v128_and(wasm_i32x4_shl(wasm_i32x4_extend_low_i16x8(h8), 13), mask);
+    *t1 = wasm_v128_and(wasm_i32x4_shl(wasm_i32x4_extend_high_i16x8(h8), 13), mask);
 }
-static inline v128_t ampk_wasm_f16x4_to_f32x4(const uint8_t *p) { return ampk_wasm_f16x4_from_u32x4(wasm_u32x4_extend_low_u16x8(wasm_v128_load64_zero(p))); }
-static inline __attribute__((always_inline)) void ampk_wasm_f16x8_fast_norm(v128_t h8, v128_t *o0, v128_t *o1) {
-    const v128_t bias = wasm_i32x4_splat(0x38000000), mask = wasm_i32x4_splat((int32_t)0x8FFFFFFFu);
-    *o0 = wasm_i32x4_add(wasm_v128_and(wasm_i32x4_shl(wasm_i32x4_extend_low_i16x8(h8), 13), mask), bias);
-    *o1 = wasm_i32x4_add(wasm_v128_and(wasm_i32x4_shl(wasm_i32x4_extend_high_i16x8(h8), 13), mask), bias);
-}
-/* 100% leaf SIMD128 f16x8 -> two f32x4 (zero calls/spills in -Oz F16 GEMM). */
+/* f16x8 -> two f32x4 for hot loops. Normal lanes only need a new exponent bias. The other path must stay inline: V8 keeps
+ * no vector register across a call, so a call here costs every loop that widens. */
 static inline __attribute__((always_inline)) void ampk_wasm_f16x8_from_v128(v128_t h8, v128_t *o0, v128_t *o1) {
-    v128_t ax8 = wasm_v128_and(h8, wasm_i16x8_splat(0x7FFF)), t8 = wasm_i16x8_sub(ax8, wasm_i16x8_splat(0x0400));
-    v128_t nn = wasm_u16x8_ge(t8, wasm_i16x8_splat(0x7800));
-    if (__builtin_expect(wasm_v128_any_true(nn), 0)) {
-        v128_t s8 = wasm_i16x8_shr(t8, 15);
-        *o0 = ampk_wasm_f16x4_slow_half(wasm_i32x4_extend_low_i16x8(h8), wasm_u32x4_extend_low_u16x8(ax8), wasm_i32x4_extend_low_i16x8(nn), wasm_i32x4_extend_low_i16x8(s8));
-        *o1 = ampk_wasm_f16x4_slow_half(wasm_i32x4_extend_high_i16x8(h8), wasm_u32x4_extend_high_u16x8(ax8), wasm_i32x4_extend_high_i16x8(nn), wasm_i32x4_extend_high_i16x8(s8));
+    const v128_t bias = wasm_i32x4_splat(0x38000000);
+    v128_t normal = wasm_v128_and(wasm_i16x8_add(h8, wasm_i16x8_splat(0x0400)), wasm_i16x8_splat(0x7800)), t0, t1;
+    ampk_wasm_f16x8_shift(h8, &t0, &t1);
+    if (__builtin_expect(!wasm_i16x8_all_true(normal), 0)) {
+        *o0 = ampk_wasm_f16x4_scale(t0); *o1 = ampk_wasm_f16x4_scale(t1);
         return;
     }
-    ampk_wasm_f16x8_fast_norm(h8, o0, o1);
+    *o0 = wasm_i32x4_add(t0, bias); *o1 = wasm_i32x4_add(t1, bias);
 }
-/* Compact SIMD128 f16x8 -> two f32x4 for cold/non-leaf callers (4-op normal path + cold fallback). */
-static inline void ampk_wasm_f16x8_from_v128_compact(v128_t h8, v128_t *o0, v128_t *o1) {
-    v128_t nn = wasm_u16x8_ge(wasm_i16x8_sub(wasm_v128_and(h8, wasm_i16x8_splat(0x7FFF)), wasm_i16x8_splat(0x0400)), wasm_i16x8_splat(0x7800));
-    if (__builtin_expect(wasm_v128_any_true(nn), 0)) {
-        *o0 = ampk_wasm_f16x4_slow_u32(wasm_u32x4_extend_low_u16x8(h8));
-        *o1 = ampk_wasm_f16x4_slow_u32(wasm_u32x4_extend_high_u16x8(h8));
-        return;
-    }
-    ampk_wasm_f16x8_fast_norm(h8, o0, o1);
-}
-static inline void ampk_wasm_f16x8_to_f32x4x2_compact(const uint8_t *p, v128_t *o0, v128_t *o1) { ampk_wasm_f16x8_from_v128_compact(wasm_v128_load(p), o0, o1); }
 static inline __attribute__((always_inline)) void ampk_wasm_f16x8_to_f32x4x2(const uint8_t *p, v128_t *o0, v128_t *o1) { ampk_wasm_f16x8_from_v128(wasm_v128_load(p), o0, o1); }
+#define ampk_wasm_f16x8_to_f32x4x2_compact ampk_wasm_f16x8_to_f32x4x2 /* the name in ampk_text_gemm.h */
 
-AMPK_WASM_F16_COLD static int ampk_wasm_f32_to_f16_slow_n(const float *src, uint8_t *dst, uint32_t n) {
-    for (uint32_t k = 0u; k < n; k++) {
-        uint16_t h = ampk_f32_to_f16(src[k]); if ((h & 0x7C00u) == 0x7C00u) return AMPK_ERR_NONFINITE;
-        ampk_store_u16(dst + 2u * k, h);
-    }
-    return AMPK_OK;
-}
-/* Fast SIMD128 f32 -> f16 row store for normal binary16 and +-0.0 (exact scalar fallback otherwise). */
-static inline int ampk_wasm_store_f16_row(const float *src, uint8_t *dst, uint32_t n) {
-    uint32_t j = 0u;
-    const v128_t abs_m = wasm_i32x4_splat(0x7FFFFFFF), min_n = wasm_i32x4_splat(0x38800000), nspan = wasm_i32x4_splat(0x0EFFF000);
-    const v128_t bias = wasm_i32x4_splat(0x38000000), rbase = wasm_i32x4_splat(0x0FFF), one = wasm_i32x4_splat(1), zero = wasm_i32x4_splat(0), smask = wasm_i32x4_splat(0x8000);
-    for (; j + 4u <= n; j += 4u) {
-        v128_t x = wasm_v128_load(src + j), ax = wasm_v128_and(x, abs_m), is_z = wasm_i32x4_eq(ax, zero);
-        if (__builtin_expect(wasm_v128_any_true(wasm_v128_andnot(wasm_u32x4_ge(wasm_i32x4_sub(ax, min_n), nspan), is_z)), 0)) {
-            int rc = ampk_wasm_f32_to_f16_slow_n(src + j, dst + 2u * j, 4u); if (rc != AMPK_OK) { return rc; } continue;
-        }
-        v128_t lsb = wasm_v128_and(wasm_u32x4_shr(ax, 13), one);
-        v128_t mag = wasm_v128_andnot(wasm_u32x4_shr(wasm_i32x4_add(wasm_i32x4_sub(ax, bias), wasm_i32x4_add(rbase, lsb)), 13), is_z);
-        v128_t h32 = wasm_v128_or(wasm_v128_and(wasm_u32x4_shr(x, 16), smask), mag);
-        wasm_v128_store64_lane(dst + 2u * j, wasm_u16x8_narrow_i32x4(h32, h32), 0);
-    }
-    return (j < n) ? ampk_wasm_f32_to_f16_slow_n(src + j, dst + 2u * j, n - j) : AMPK_OK;
-}
+/* ampk_wasm_fp_s.als: narrow n values to packed binary16, stopping with AMPK_ERR_NONFINITE at the first that is not
+ * finite there. The src and dst rows must not overlap. */
+size_t ampk_wasm_store_f16_row(const float *restrict src, uint8_t *restrict dst, size_t n);
 #endif /* AMPK_WASM_F16_H */
