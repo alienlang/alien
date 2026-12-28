@@ -1,0 +1,1283 @@
+;;; ext/ml/rt_aln/cuda/cuda_dlpack_ops.aln -- DLPack tensor import, export and FFI tensor lifecycle.
+;;;
+;;; This module owns the zero-copy tensor core behind rt_dlpack.h and the tensor parts of rt_ffi_api.h:
+;;; alien_ml_dlpack_wrap_cuda, alien_ml_dlpack_rebind_cuda, alien_ml_dlpack_from_dlpack, the caller-stream
+;;; pair alien_ml_dlpack_set_stream and alien_ml_dlpack_get_stream, alien_ml_ffi_tensor_view,
+;;; alien_ml_ffi_tensor_ptr, alien_ml_ffi_dlpack_export, the export deleter, alien_ml_ffi_free,
+;;; alien_ml_ffi_stats, alien_ml_ffi_dlpack_stats, alien_ml_ffi_last_error and the slot, pin and deleter
+;;; side of alien_ml_ffi_destroy. It also owns the caller-buffer validation and overlap test that
+;;; alien_ml_dlpack_plan_run_ptrs runs before it looks at a plan. Plan execution itself, PTX loading and
+;;; the device pool stay with the plan and pool modules, because they need a compiled plan this file
+;;; never sees. A runtime registers a tensor it allocated through dlpack-register-owned, which is the
+;;; seam that replaces the C slot table without copying an allocation policy into this module.
+;;;
+;;; The checks follow the C order exactly, and the order is observable, so it is worth stating where it
+;;; surprises people. Import validates the descriptor before it enters the session, wrap checks the dtype
+;;; first too, and export checks ndim first, so a malformed descriptor on a poisoned or closed session
+;;; reports the descriptor rather than the session. Everything that reaches session work then refuses a
+;;; poisoned session before it looks up a handle or calls the driver. The read-only queries are the other
+;;; exception: get_stream and stats accept a shut-down and a poisoned session, touch no driver state, and
+;;; dlpack_stats and the export deleter work with no live session at all. Destroy accepts a poisoned,
+;;; capturing or unbindable session and always succeeds once the session exists.
+;;;
+;;; Accounting is per session here. The C keeps its live-export and detached-buffer counters for the whole
+;;; process, so a runtime with several sessions must add up dlpack-dlpack-stats over all of them, destroyed
+;;; ones with outstanding exports included, before it answers alien_ml_ffi_dlpack_stats.
+;;;
+;;; Capture is narrower than one might expect, again following the C. A CUDA view or export synchronizes
+;;; first, so capture refuses both with the download message. Switching streams during capture fails, and
+;;; a free that cannot drain pending async DMA because that DMA stream is capturing fails before it drops
+;;; anything. Wrap, rebind and import have no capture gate in the C, and this module does not invent one.
+;;; Every call that fails after it entered the session ends an open capture, because the graph would
+;;; silently lack the failed work. A refusal before entry (a malformed descriptor, a closed session or a
+;;; context that cannot be bound) leaves the capture open.
+;;; Every device contact this module makes -- a buffer release, a synchronization, a capture abort -- is
+;;; gated on the session's own loaded, sealed, capturing and stuck flags, without asking the driver whether
+;;; a stream is capturing. A buffer is never pooled or kept alive while its session is poisoned, sealed by
+;;; a failed teardown drain, capturing, stuck or without a bound context: a buffer freed during a clean
+;;; capture waits parked for a later entry, and the rest leak, as rt_cuda_free_dev returns at once on a
+;;; stuck capture. Only a buffer this runtime allocated can be pooled or parked: a wrapped or imported one
+;;; belongs to its caller or its producer, and freeing its handle makes no pool call at all. A readback sync
+;;; on a stream captured outside this runtime refuses with the poisoned status and text, as the C does, but
+;;; leaves the session usable, so the caller ends its capture and the next view succeeds; only a driver
+;;; failure poisons. The same answer to the teardown drain means nothing drained, which seals the teardown.
+;;; A release whose internal synchronization faults poisons the session, and the call that freed the tensor
+;;; reports it.
+;;;
+;;; Ownership is the part that must never be approximate. A failed import never calls the deleter, an
+;;; owned import calls it at most once across free and destroy, and the call is dropped entirely when a
+;;; CUDA drain fails or pending DMA cannot be confirmed finished, because the buffer may still be in use.
+;;; The deleter receives the address of its own DLManagedTensor, never the manager context, which several
+;;; tensors may share. A deleter that raises counts as run: the call that ran it still succeeds and returns
+;;; a session that has forgotten it, and dlpack-counters reports the failure.
+;;; An export holds a reference to its buffer. Freeing the handle detaches a host buffer to its exports
+;;; and parks a device buffer until a later session entry reaps it, while destroy hands a still-exported
+;;; device buffer to a keepalive, or leaks it rather than freeing it under a live export.
+;;;
+;;; The C export deleter may run on any thread, because its reference counts are atomic. This module threads
+;;; one session value instead, so the runtime must serialize dlpack-export-release with every other call on
+;;; the same session, after destroy as well, under the lock that guards the stored session value. A deleter
+;;; called on another thread takes that lock or queues the release for the thread that owns the session. Two
+;;; calls that start from the same session value lose one of the two updates, which leaks or double-frees.
+;;; Imported deleters run inside free and destroy, so a runtime that holds a lock there must either let a
+;;; deleter re-enter the runtime or make its driver queue the callback until the lock is gone.
+;;;
+;;; Slots, pins and exports live in maps keyed by small integers, and freed slots form a linked free list, so
+;;; each call costs the same however many tensors are live.
+;;;
+;;; No closure is stored anywhere. Callback, context and descriptor identities are exact integers, and the
+;;; runtime implements the trait DlpackDriver, so the tests run a strict pure mock while a real driver may
+;;; use FFI. Handles, pointers, byte offsets and shape products are exact integers too, since a device
+;;; address can sit near the top of the 64-bit space. Alien treats 0 as true, so every handle, pointer and
+;;; count test here compares with 0 explicitly.
+
+(module cuda_dlpack_ops
+  (export DlpackDriver dl-bind! dl-sync-stream! dl-join-async! dl-cuda-sync! dl-dma-capture-state!
+          dl-switch-stream! dl-deleter! dl-release! dl-alloc! dl-dealloc! dl-pin-library! dl-keepalive!
+          dl-abort-capture! dl-destroy-prepare! dl-destroy-finish! dl-dyn-emb-free!
+          DlType make-dltype dltype-p dltype-code dltype-bits dltype-lanes
+          DlTensor make-dltensor dltensor-p dltensor-data dltensor-device-type dltensor-device-id
+          dltensor-ndim dltensor-dtype dltensor-shape dltensor-strides dltensor-byte-offset
+          DlManaged make-dlmanaged dlmanaged-p dlmanaged-addr dlmanaged-tensor dlmanaged-manager-ctx dlmanaged-deleter
+          DlPtrArg make-dlptrarg dlptrarg-p dlptrarg-ptr dlptrarg-numel dlptrarg-dtype dlptrarg-flags
+          DlView make-dlview dlview-p dlview-data dlview-dev-ptr dlview-handle dlview-numel dlview-nbytes
+          dlview-dtype dlview-elem-bytes dlview-device-type dlview-device-id dlview-read-only dlview-reserved
+          DlSession dlpack-abi-version dlpack-ffi-abi-version dlpack-stream-restore dlpack-status
+          dlpack-dtype-size dlpack-dl-dtype dlpack-rt-dtype dlpack-buf-bytes dlpack-check-tensor
+          dlpack-admit-tensor dlpack-export-plan dlpack-validate-ptr-args dlpack-ranges-overlap-p
+          dlpack-cuda-session dlpack-cpu-session dlpack-session-update dlpack-mark-shutdown
+          dlpack-last-error dlpack-session-id dlpack-counters dlpack-peek dlpack-register-owned
+          dlpack-wrap-cuda dlpack-rebind-cuda dlpack-from-dlpack dlpack-set-stream dlpack-get-stream
+          dlpack-tensor-view dlpack-tensor-ptr dlpack-export dlpack-export-release dlpack-free
+          dlpack-stats dlpack-dlpack-stats dlpack-destroy)
+
+  ;; ---- descriptors ----
+
+  ;; A DLDataType. Code and bits are bytes in the C struct and lanes is a u16, so a value outside those
+  ;; widths is refused rather than wrapped onto a supported type.
+  (struct DlType (code int) (bits int) (lanes int))
+
+  ;; A DLTensor. Shape and strides are nil for a NULL pointer, and strides nil means compact row-major.
+  ;; A present list must hold exactly ndim signed 64-bit entries, which is what the C caller guarantees
+  ;; by passing ndim elements.
+  (struct DlTensor (data int) (device-type int) (device-id int) (ndim int) (dtype DlType)
+          (shape any) (strides any) (byte-offset int))
+
+  ;; A DLManagedTensor at address addr, which is what its deleter receives. The manager context belongs to
+  ;; the producer, may be shared by several tensors and is never read here. The deleter is an opaque
+  ;; identity the driver resolves when it invokes the callback, and nil is a NULL deleter.
+  (struct DlManaged (addr int) (tensor DlTensor) (manager-ctx int) (deleter any))
+
+  ;; One caller buffer of a pointer plan run, as RtDlPtrArg carries it.
+  (struct DlPtrArg (ptr int) (numel int) (dtype int) (flags int))
+
+  ;; The validated RtFfiTensorView of one live tensor.
+  (struct DlView (data int) (dev-ptr int) (handle int) (numel int) (nbytes int) (dtype int)
+          (elem-bytes int) (device-type int) (device-id int) (read-only int) (reserved int))
+
+  ;; A session's tensor state. The runtime threads this value through every call, including after destroy,
+  ;; because exports and their detached buffers outlive the session that made them.
+  (struct DlSession (m map))
+
+  ;; The runtime as this module sees it. A step returns its value with the next driver state, and the
+  ;; instance decides the effects. Nothing here validates a device pointer with the driver, because the
+  ;; C does not either: alignment, size and address range are the whole admission test, and a bogus but
+  ;; well-formed pointer is the caller's responsibility.
+  (trait (DlpackDriver rt !e)
+    ;; Binds the session's CUDA context on the calling thread. Nil means the context could not be bound.
+    (dl-bind! ((d rt)) -> (pair any rt) !e)
+    ;; Synchronizes one stream, legacy default stream 0 included. Returns 0 or a driver result code.
+    (dl-sync-stream! ((d rt) (stream any)) -> (pair any rt) !e)
+    ;; Joins pending async plan work. Nil means the join failed and the session is lost.
+    (dl-join-async! ((d rt)) -> (pair any rt) !e)
+    ;; Drains the comm streams the session depends on, then stream, which is the active one: the adopted
+    ;; caller stream while there is one. The driver must use this argument, because without a BLAS library
+    ;; no switch call ever tells it about an adoption. The result is t when the stream drained, capture
+    ;; when the driver found it being captured outside this runtime and so waited for nothing, and nil for
+    ;; a CUDA failure. That distinction matters to a readback, where only the failure poisons the session:
+    ;; an external capture ends and the next call works, exactly as rt_cuda_sync leaves a session unpoisoned
+    ;; when it refuses a capturing stream. Destroy has no next call, so there both answers mean the stream
+    ;; did not drain. Destroy also asks this of a poisoned session, where a driver should poll rather than
+    ;; wait.
+    (dl-cuda-sync! ((d rt) (stream any)) -> (pair any rt) !e)
+    ;; Capture state of the active stream and of dma-stream, which carries pending async DMA: above 0 when
+    ;; either is capturing, below 0 when a query faulted.
+    (dl-dma-capture-state! ((d rt) (stream any) (dma-stream any)) -> (pair any rt) !e)
+    ;; Points the loaded BLAS library at a stream. Called only when the stream really changes.
+    (dl-switch-stream! ((d rt) (target any)) -> (pair any rt) !e)
+    ;; Calls deleter(mt), where mt is the address of the imported DLManagedTensor, after the session lock
+    ;; would have been released. Nil means the deleter failed. It may also raise, which loses only the
+    ;; driver state of this one step. Either way it is never called again.
+    (dl-deleter! ((d rt) (deleter any) (mt any)) -> (pair any rt) !e)
+    ;; Releases one buffer. Kind is host, mmap, mmap-writable, arena, metal, cuda-pool for a buffer going
+    ;; back to the device pool, cuda-keepalive for one freed through a keepalive after destroy, or
+    ;; quarantine for a device pointer whose DMA completion could not be confirmed. The pointer is never 0.
+    ;; Nil means a synchronization inside the release faulted, as the auxiliary-stream wait in
+    ;; rt_cuda_free_dev can, and this module poisons the session for it even though the buffer is gone.
+    (dl-release! ((d rt) (kind sym) (ptr any) (bytes any)) -> (pair any rt) !e)
+    ;; Allocates a descriptor or a pin record, returning its identity. Nil is an allocation failure.
+    (dl-alloc! ((d rt) (kind sym)) -> (pair any rt) !e)
+    ;; Frees one descriptor or pin record by the identity dl-alloc! returned.
+    (dl-dealloc! ((d rt) (kind sym) (mem any)) -> rt !e)
+    ;; Pins the library in memory once a deleter identity has escaped to a consumer.
+    (dl-pin-library! ((d rt)) -> rt !e)
+    ;; Takes the keepalive that lets exported device buffers outlive the session, or nil when it cannot.
+    (dl-keepalive! ((d rt)) -> (pair any rt) !e)
+    ;; Aborts an open capture after a failed call or at destroy, returning (capturing stuck poisoned) as the abort left them.
+    (dl-abort-capture! ((d rt)) -> (pair any rt) !e)
+    ;; Teardown before the slots go: graphs, plans and the other subsystems, with the abandon flag.
+    (dl-destroy-prepare! ((d rt) (abandon any)) -> rt !e)
+    ;; Teardown after the slots and exported buffers are settled: pools, driver and session files.
+    (dl-destroy-finish! ((d rt) (abandon any)) -> rt !e)
+    ;; Frees a dynamic embedding handle when the handle names one, as the FREE verb tries first.
+    (dl-dyn-emb-free! ((d rt) (handle any)) -> (pair any rt) !e))
+
+  ;; ---- constants and replies ----
+
+  ;; RT_DLPACK_ABI_VERSION.
+  (def dlpack-abi-version () -> int 1)
+
+  ;; RT_FFI_ABI_VERSION.
+  (def dlpack-ffi-abi-version () -> int 1)
+
+  ;; RT_DLPACK_STREAM_RESTORE, which no real stream handle can equal.
+  (def dlpack-stream-restore () -> int 18446744073709551615)
+
+  ;; A status code by name, following the rt_ffi_api.h numbering.
+  (def dlpack-status ((k sym)) -> int
+    (let ((r (assoc k '((ok . 0) (shutdown . 1) (inval . -1) (busy . -2) (closed . -3) (overflow . -4)
+                        (rpc . -5) (oom . -6) (stale . -7) (dtype . -8) (unsupported . -9) (poisoned . -10)
+                        (cuda . -11) (init . -12)))))
+      (if (null r) -1 (cdr r))))
+
+  ;; A success reply carrying its payload.
+  (def- ok ((v any)) -> any (cons 'ok v))
+
+  ;; An error reply with its exact status and message.
+  (def- err ((k sym) (msg str)) -> any (list 'err (dlpack-status k) msg))
+
+  ;; True for an unsigned 64-bit value.
+  (def- u64-p ((v int)) -> bool (and (>= v 0) (<= v 18446744073709551615)))
+
+  ;; True for a signed 64-bit value.
+  (def- i64-p ((v int)) -> bool (and (>= v -9223372036854775808) (<= v 9223372036854775807)))
+
+  ;; True for a signed 32-bit value.
+  (def- i32-p ((v int)) -> bool (and (>= v -2147483648) (<= v 2147483647)))
+
+  ;; True for an unsigned 32-bit value.
+  (def- u32-p ((v int)) -> bool (and (>= v 0) (<= v 4294967295)))
+
+  ;; True when v is in xs, compared as an exact integer.
+  (def- in-ints ((xs any) (v int)) -> bool
+    (and (not (null xs)) (or (= (car xs) v) (in-ints (cdr xs) v))))
+
+  ;; ---- dtypes ----
+
+  ;; Bytes of one element of a runtime dtype code (0 f32, 1 f64, 2 i32, 3 u32, 4 i64, 5 u64, 6 bool,
+  ;; 7 f16, 8 bf16, 9 u8), or 0 for a code the runtime does not have.
+  (def dlpack-dtype-size ((dt int)) -> int
+    (cond ((in-ints '(0 2 3) dt) 4)
+          ((in-ints '(1 4 5) dt) 8)
+          ((in-ints '(7 8) dt) 2)
+          ((in-ints '(6 9) dt) 1)
+          (t 0)))
+
+  ;; The runtime dtype of a DLDataType, or nil. Only single-lane f32, f64, i32, u32, i64, u64, bool, f16,
+  ;; bf16 and u8 exist here, so i8, i16, u16, either fp8 flavour, complex and every vector type fail.
+  (def dlpack-rt-dtype ((t DlType)) -> any
+    (let ((c (dltype-code t)) (b (dltype-bits t)) (l (dltype-lanes t)))
+      (if (or (< c 0) (> c 255) (< b 0) (> b 255) (< l 0) (> l 65535) (not (= l 1)))
+        nil
+        (let ((r (assoc (list c b) '(((2 32) . 0) ((2 64) . 1) ((0 32) . 2) ((1 32) . 3) ((0 64) . 4)
+                                     ((1 64) . 5) ((6 8) . 6) ((2 16) . 7) ((4 16) . 8) ((1 8) . 9)))))
+          (if (null r) nil (cdr r))))))
+
+  ;; The DLDataType of a runtime dtype code, or nil for an unknown code.
+  (def dlpack-dl-dtype ((dt int)) -> any
+    (let ((es (dlpack-dtype-size dt)))
+      (if (= es 0)
+        nil
+        (make-dltype (cond ((in-ints '(0 1 7) dt) 2)
+                           ((= dt 8) 4)
+                           ((= dt 6) 6)
+                           ((in-ints '(2 4) dt) 0)
+                           (t 1))
+                     (* es 8) 1))))
+
+  ;; ---- buffer and descriptor validation ----
+
+  ;; Byte size of numel elements of dt at addr, capped at 64 GiB. The negative codes are the C ones: -1
+  ;; bad dtype or numel, -2 too large, -3 NULL, -4 misaligned and -5 past the address space. An empty
+  ;; buffer may sit anywhere, NULL included, and the range test refuses a span whose end would be 2^64,
+  ;; because the C compares against the bitwise complement of the address rather than 2^64 minus it.
+  (def dlpack-buf-bytes ((dt int) (numel int) (addr int)) -> int
+    (let ((es (dlpack-dtype-size dt)))
+      (cond
+        ((or (= es 0) (not (i64-p numel)) (< numel 0) (not (u64-p addr))) -1)
+        ((> numel 68719476736) -2)
+        (t (let ((nb (* numel es)))
+             (cond ((> nb 68719476736) -2)
+                   ((= nb 0) 0)
+                   ((= addr 0) -3)
+                   ((not (= (mod addr es) 0)) -4)
+                   ((> nb (- 18446744073709551615 addr)) -5)
+                   (t nb)))))))
+
+  ;; Product of a shape, or nil for a negative dimension or a product outside signed 64 bits. A zero
+  ;; dimension makes the rest of the shape harmless, exactly as the C multiplication does.
+  (def- shape-product ((xs any) (prod int)) -> any
+    (if (null xs)
+      prod
+      (let* ((d (car xs)) (p (* prod d)))
+        (if (or (not (i64-p d)) (< d 0) (> p 9223372036854775807)) nil (shape-product (cdr xs) p)))))
+
+  ;; True when every entry of xs is a signed 64-bit integer.
+  (def- i64s-p ((xs any)) -> bool (or (null xs) (and (i64-p (car xs)) (i64s-p (cdr xs)))))
+
+  ;; True when strides describe a compact row-major tensor of shape. A dimension of 1 may carry any
+  ;; stride at all, which is what lets a broadcast-ready tensor import without a copy.
+  (def- compact-p ((shape any) (strides any) (step int)) -> bool
+    (if (null shape)
+      t
+      (and (or (= (car shape) 1) (= (car strides) step))
+           (compact-p (cdr shape) (cdr strides) (* step (car shape))))))
+
+  ;; Checks an imported DLTensor without its data pointer or device, returning (ok dtype numel) or the
+  ;; exact error. Strides are ignored entirely for an empty tensor, and ndim 0 is a one-element scalar.
+  (def dlpack-check-tensor ((t DlTensor)) -> any
+    (let ((nd (dltensor-ndim t)) (shape (dltensor-shape t)))
+      (if (or (not (i32-p nd)) (< nd 0) (> nd 8)
+              (and (> nd 0) (or (null shape) (not (= (length shape) nd))))
+              (and (= nd 0) (not (null shape)) (not (= (length shape) 0))))
+        (err 'inval "ERR_INVALID_ARG invalid DLPack ndim or shape")
+        (let ((dt (dlpack-rt-dtype (dltensor-dtype t))))
+          (if (null dt)
+            (err 'dtype "ERR_BAD_DTYPE unsupported DLPack dtype")
+            (let ((numel (shape-product shape 1)))
+              (cond
+                ((null numel) (err 'inval "ERR_INVALID_ARG negative or overflowing DLPack shape"))
+                ((and (not (null (dltensor-strides t))) (not (= numel 0))
+                      (or (not (= (length (dltensor-strides t)) nd))
+                          (not (i64s-p (dltensor-strides t)))
+                          (not (compact-p (reverse shape) (reverse (dltensor-strides t)) 1))))
+                 (err 'unsupported "ERR_UNSUPPORTED non-contiguous DLPack tensor"))
+                (t (list 'ok dt numel)))))))))
+
+  ;; Admits the data pointer of an imported tensor, returning (ok . address) with the byte offset applied.
+  ;; A NULL base fails for a non-empty tensor even when the offset alone would name memory, an offset
+  ;; that wraps fails even for an empty one, and alignment is only asked of a non-empty tensor.
+  (def dlpack-admit-tensor ((base int) (off int) (dt int) (numel int)) -> any
+    (let ((es (dlpack-dtype-size dt)))
+      (cond
+        ((or (= es 0) (not (u64-p base)) (not (u64-p off)))
+         (err 'inval "ERR_INVALID_ARG misaligned DLPack data pointer"))
+        ((or (< numel 0) (and (not (= numel 0)) (= base 0)))
+         (err 'inval "ERR_INVALID_ARG NULL DLPack data pointer"))
+        ((> (+ base off) 18446744073709551615)
+         (err 'inval "ERR_INVALID_ARG DLPack byte_offset overflow"))
+        ((and (not (= numel 0)) (not (= (mod (+ base off) es) 0)))
+         (err 'inval "ERR_INVALID_ARG misaligned DLPack data pointer"))
+        (t (ok (+ base off))))))
+
+  ;; True when two byte ranges share a byte. A range with a zero base or a zero size overlaps nothing,
+  ;; so aliased empty buffers never disqualify a zero-copy plan buffer.
+  (def dlpack-ranges-overlap-p ((a int) (na int) (b int) (nb int)) -> bool
+    (and (not (= a 0)) (not (= b 0)) (not (= na 0)) (not (= nb 0))
+         (if (<= a b) (< (- b a) na) (< (- a b) nb))))
+
+  ;; The refusal of one caller buffer, named the way the plan run names it.
+  (def- ptr-arg-err ((kind str) (i int) (code int)) -> any
+    (err 'inval
+         (cat "ERR_INVALID_ARG "
+              (cond ((= code -2) (cat kind "[" (str i) "] byte size overflow"))
+                    ((= code -3) (cat "NULL pointer on " kind "[" (str i) "]"))
+                    ((= code -4) (cat "misaligned pointer on " kind "[" (str i) "]"))
+                    ((= code -5) (cat "address range overflow on " kind "[" (str i) "]"))
+                    (t (cat "bad " kind "[" (str i) "] dtype or numel"))))))
+
+  ;; Checks caller buffers in order, stopping at the first bad one.
+  (def- ptr-args ((kind str) (xs any) (i int) (acc any)) -> any
+    (if (null xs)
+      (ok (reverse acc))
+      (let* ((a (car xs)) (nb (if (u32-p (dlptrarg-flags a))
+                                (dlpack-buf-bytes (dlptrarg-dtype a) (dlptrarg-numel a) (dlptrarg-ptr a))
+                                -1)))
+        (if (< nb 0) (ptr-arg-err kind i nb) (ptr-args kind (cdr xs) (+ i 1) (cons nb acc))))))
+
+  ;; Validates the input or output buffers of a pointer plan run, returning (ok . byte-sizes). Overlap is
+  ;; deliberately not a refusal here: an aliased buffer only loses its zero-copy eligibility later, and
+  ;; the flags of a buffer are not inspected at this stage either.
+  (def dlpack-validate-ptr-args ((kind str) (xs any)) -> any
+    (if (> (length xs) 4096)
+      (err 'inval "ERR_INVALID_ARG plan IO count out of range")
+      (ptr-args kind xs 0 nil)))
+
+  ;; ---- the export plan ----
+
+  ;; Compact byte strides of an export shape, or nil when one leaves signed 64 bits. The walk uses
+  ;; max(dim, 1), so only a shape with a zero dimension somewhere can overflow here.
+  (def- stride-fits ((rev any) (stride int)) -> bool
+    (if (or (null rev) (null (cdr rev)))
+      t
+      (let ((f (if (> (car rev) 1) (car rev) 1)))
+        (and (<= stride (/ 9223372036854775807 f)) (stride-fits (cdr rev) (* stride f))))))
+
+  ;; Dimensions of an export, where a NULL shape of ndim 1 means [numel] and ndim 0 is a scalar.
+  (def- export-dims ((ndim int) (shape any) (numel int)) -> any
+    (cond ((not (null shape)) shape) ((= ndim 1) (list numel)) (t nil)))
+
+  ;; Validates an export in the C precedence: shape carrier, dtype, read-only, arena, Metal, external,
+  ;; negative or overflowing shape, product, reference exhaustion, and only then compact strides. Flags
+  ;; is a list of symbols drawn from readonly, arena, metal, external, refs-full and cuda. The result is
+  ;; (ok dims) with dims nil for a scalar, or the exact error.
+  (def dlpack-export-plan ((dt int) (numel int) (flags any) (ndim int) (shape any)) -> any
+    (let ((es (dlpack-dtype-size dt)))
+      (cond
+        ((or (< ndim 0) (> ndim 8) (and (null shape) (> ndim 1))
+             (and (not (null shape)) (not (= (length shape) ndim))))
+         (err 'inval "ERR_INVALID_ARG invalid DLPack export shape"))
+        ((= es 0) (err 'dtype "ERR_BAD_DTYPE unknown dtype"))
+        ((member 'readonly flags)
+         (err 'unsupported "ERR_INVALID_ARG read-only mappings cannot be exported as DLPack"))
+        ((member 'arena flags) (err 'unsupported "ERR_INVALID_ARG plan scratch-arena tensors cannot be exported"))
+        ((member 'metal flags) (err 'unsupported "ERR_INVALID_ARG Metal tensors cannot be exported as DLPack"))
+        ((member 'external flags)
+         (err 'unsupported "ERR_INVALID_ARG external tensors cannot be re-exported as DLPack"))
+        (t (let* ((dims (export-dims ndim shape numel)) (prod (shape-product dims 1)))
+             (cond
+               ((null prod) (err 'inval "ERR_INVALID_ARG negative or overflowing shape"))
+               ((not (= prod numel))
+                (err 'inval (cat "ERR_INVALID_ARG shape product " (str prod) " != numel " (str numel))))
+               ((member 'refs-full flags) (err 'overflow "ERR_TOO_LARGE too many live DLPack exports of one tensor"))
+               ((not (stride-fits (reverse dims) es))
+                (err 'inval "ERR_INVALID_ARG compact strides of the shape overflow int64"))
+               (t (list 'ok (if (= ndim 0) nil dims)))))))))
+
+  ;; ---- session state ----
+
+  ;; Reads one session field.
+  (def- sg ((s DlSession) (k sym)) -> any (get-or (dlsession-m s) k nil))
+
+  ;; Writes one session field.
+  (def- sp ((s DlSession) (k sym) (v any)) -> DlSession (make-dlsession (put (dlsession-m s) k v)))
+
+  ;; Writes several session fields from an association list.
+  (def- sps ((s DlSession) (kvs any)) -> DlSession
+    (if (null kvs) s (sps (sp s (car (car kvs)) (cdr (car kvs))) (cdr kvs))))
+
+  ;; The record of key k in the table field tab, or nil.
+  (def- rec ((s DlSession) (tab sym) (k int)) -> any (get-or (sg s tab) k nil))
+
+  ;; Sets the record of key k in the table field tab.
+  (def- rec-put ((s DlSession) (tab sym) (k int) (v any)) -> DlSession (sp s tab (put (sg s tab) k v)))
+
+  ;; Drops key k from the table field tab.
+  (def- rec-drop ((s DlSession) (tab sym) (k int)) -> DlSession (sp s tab (del (sg s tab) k)))
+
+  ;; A fresh session. Options is an association list for the host-owned flags dlpack-session-update lists.
+  (def- session ((cuda any) (device-id int) (seed int) (stream int) (opts any)) -> DlSession
+    (sps (make-dlsession
+           (map 'status 'live 'cuda cuda 'device-id device-id 'seed (mod seed 35184372088832)
+                'stream stream 'saved-stream stream 'stream-active nil 'loaded cuda 'cublas cuda
+                'has-sync cuda 'capturing nil 'capture-stuck nil 'poisoned nil 'dma-pending nil
+                'dma-stream 0 'user-streams nil 'comp-epoch 1 'epoch-depth 0 'blobs 0 'error ""
+                'session-id 1 'slots (map) 'free-head 0 'last-new 0 'active-handles 0 'active-bytes 0
+                'peak-bytes 0 'mmap-handles 0 'arena-slots 0 'pins (map) 'exports (map) 'live-exports 0
+                'detached 0 'detached-bytes 0 'next-pin 1 'next-export 1 'ready nil 'parked nil 'defers nil
+                'sealed nil 'deleter-faults 0 'deleter-fault ""))
+         opts))
+
+  ;; A CUDA session on device-id, with its private stream and its random handle seed.
+  (def dlpack-cuda-session ((device-id int) (seed int) (stream int) (opts any)) -> DlSession
+    (session t device-id seed stream opts))
+
+  ;; A CPU session. Its device id is never read, because a CPU tensor always reports device 0.
+  (def dlpack-cpu-session ((seed int) (opts any)) -> DlSession (session nil 0 seed 0 opts))
+
+  ;; Writes host-owned session flags, which is how the rest of the runtime reports what it alone knows:
+  ;; capturing, capture-stuck, poisoned, loaded, cublas, has-sync, dma-pending, dma-stream,
+  ;; user-streams, comp-epoch, epoch-depth, blobs, session-id and the slot table's last-new counter.
+  (def dlpack-session-update ((s DlSession) (kvs any)) -> DlSession (sps s kvs))
+
+  ;; Marks the session shut down, as the SHUTDOWN verb does. Destroy and the read-only queries still work.
+  (def dlpack-mark-shutdown ((s DlSession)) -> DlSession
+    (if (eq (sg s 'status) 'live) (sp s 'status 'shutdown) s))
+
+  ;; This session's last error message, which a successful entry clears and a refusal replaces.
+  (def dlpack-last-error ((s DlSession)) -> str (sg s 'error))
+
+  ;; The session id while the session exists, and 0 once it has been destroyed.
+  (def dlpack-session-id ((s DlSession)) -> int (if (eq (sg s 'status) 'destroyed) 0 (sg s 'session-id)))
+
+  ;; Internal counters the FFI stats call does not carry, for the runtime's own accounting. Sealed is set by
+  ;; a teardown whose drain failed, parked counts owned buffers freed during a capture, deleter-faults
+  ;; counts imported deleters that raised or reported failure, and deleter-fault is the last such message.
+  (def dlpack-counters ((s DlSession)) -> any
+    (list (cons 'peak-bytes (sg s 'peak-bytes)) (cons 'mmap-handles (sg s 'mmap-handles))
+          (cons 'arena-slots (sg s 'arena-slots)) (cons 'active-handles (sg s 'active-handles))
+          (cons 'active-bytes (sg s 'active-bytes)) (cons 'stream-active (sg s 'stream-active))
+          (cons 'poisoned (sg s 'poisoned)) (cons 'status (sg s 'status))
+          (cons 'capturing (sg s 'capturing)) (cons 'sealed (sg s 'sealed))
+          (cons 'parked (len (sg s 'parked))) (cons 'deleter-faults (sg s 'deleter-faults))
+          (cons 'deleter-fault (sg s 'deleter-fault))))
+
+  ;; A slot record by handle without a lookup, a stamp or a sync, for the runtime's own bookkeeping.
+  (def dlpack-peek ((s DlSession) (h int)) -> any
+    (let ((slot (if (u64-p h) (mod h 32768) 0)))
+      (if (= slot 0) nil (rec s 'slots slot))))
+
+  ;; ---- replies, defers and session entry ----
+
+  ;; A call refused before it entered the session: its reply, the session carrying the message, and the
+  ;; driver, which was not touched.
+  (def (refuse rt) ((s DlSession) (d rt) (r any)) -> (values any DlSession rt) (values r (sp s 'error (nth 2 r)) d))
+
+  ;; True when the session is a CUDA session.
+  (def- cuda-p ((s DlSession)) -> bool (not (null (sg s 'cuda))))
+
+  ;; The one gate on touching the device, asked before every device release, every synchronization and
+  ;; every capture abort, and answered from the session's own flags without consulting the driver. What
+  ;; says which kind of contact is wanted, because the flags do not mean the same thing for each one. A
+  ;; release into the pool or through a keepalive is the strictest: a buffer must never go back to a
+  ;; session that is poisoned, sealed by a failed teardown drain, capturing, stuck in a capture or
+  ;; without a bound context, which is what rt_cuda_free_dev returning at once on a stuck capture and
+  ;; the teardown seal stubbing the free add up to. A synchronization may still ask a poisoned session,
+  ;; since that wait is how destroy learns whether a deleter may run, but a sealed one has already
+  ;; answered and its waits prove nothing. An abort needs the capture the other two refuse, and it still
+  ;; runs on a session the failed call poisoned. Nothing here asks the driver whether a stream is
+  ;; capturing, because the session knows about its own capture and a driver that disagrees must not be
+  ;; able to talk this module into waiting on one.
+  (def- can-touch-device-p ((s DlSession) (what sym)) -> bool
+    (and (cuda-p s) (sg s 'loaded) (null (sg s 'sealed)) (null (sg s 'capture-stuck))
+         (cond ((eq what 'release) (and (null (sg s 'poisoned)) (null (sg s 'capturing))))
+               ((eq what 'sync) (null (sg s 'capturing)))
+               (t (not (null (sg s 'capturing)))))))
+
+  ;; True when an open capture is the only thing keeping device buffers from the pool. Such a buffer is
+  ;; parked for a later entry rather than leaked, because the capture ends cleanly in the normal case.
+  (def- capture-only-p ((s DlSession)) -> bool
+    (and (sg s 'capturing) (can-touch-device-p (sp s 'capturing nil) 'release)))
+
+  ;; True when the session's own flags already say a stream is capturing, which is the first half of
+  ;; rt_cuda_stream_capture_state and the half that needs no driver query.
+  (def- own-capture-p ((s DlSession)) -> bool
+    (or (not (null (sg s 'capturing))) (not (null (sg s 'capture-stuck)))))
+
+  ;; Aborts an open capture, unless it is already stuck or the context could not be bound, and records
+  ;; how the abort left the session.
+  (def (end-capture rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (values DlSession rt) !e
+    (if (null (can-touch-device-p s 'abort))
+      (values s d)
+      (let* ((a (dl-abort-capture! d)) (c (car a)))
+        (values (sps s (list (cons 'capturing (nth 0 c)) (cons 'capture-stuck (nth 1 c))
+                             (cons 'poisoned (or (sg s 'poisoned) (nth 2 c)))))
+                (cdr a)))))
+
+  ;; A call that failed after entry, which also ends an open capture as ffi_leave does. The reply keeps the
+  ;; original error even when the abort itself poisons the session.
+  (def (fail rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (r any)) -> (values any DlSession rt) !e
+    (bind (s1 d1) (end-capture s d) (refuse s1 d1 r)))
+
+  ;; Runs one deleter and returns nil or the failure text. The driver state from before the call survives a
+  ;; raise, so neither the session nor the remaining deleters are lost with it.
+  (def (run-deleter rt !e :where (DlpackDriver rt !e)) ((d rt) (fn any) (mt any)) -> (values any rt) (!try !e)
+    (let ((r (xa-try (lambda () (dl-deleter! d fn mt)))))
+      (if (eq (at r 0) 'ok)
+        (let (((p (pair any rt)) (at r 1))) (values (if (car p) nil "deleter reported failure") (cdr p)))
+        (values (str (at r 1)) d))))
+
+  ;; Runs the deleters that are left, in order, counting the ones that fail.
+  (def (run-defers-from rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (ds any))
+      -> (values DlSession rt) (!try !e)
+    (if (null ds)
+      (values s d)
+      (bind (e d1) (run-deleter d (car (car ds)) (cdr (car ds)))
+        (run-defers-from (if e
+                           (sps s (list (cons 'deleter-faults (+ (sg s 'deleter-faults) 1)) (cons 'deleter-fault e)))
+                           s)
+                         d1 (cdr ds)))))
+
+  ;; Runs the deferred deleters, which the C does after it releases the session lock. The session forgets
+  ;; them before the first one runs. Only free and destroy defer anything, so only they call this.
+  (def (run-defers rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (values DlSession rt) (!try !e)
+    (run-defers-from (sp s 'defers nil) d (reverse (sg s 'defers))))
+
+  ;; Releases one buffer, or nothing when there is nothing to release. An empty tensor may sit at 0, a
+  ;; quarantined buffer leaves 0 behind in its slot, an empty mapping was never mapped, and a device
+  ;; buffer stays leaked while the gate refuses the device, because pooling it would let later work
+  ;; reuse memory a stuck or faulted session may still touch. A synchronization that faults inside the
+  ;; driver poisons the session here, so the call that freed the tensor can report it. A release through
+  ;; the keepalive asks no gate, because destroy already asked it before taking the keepalive, and no
+  ;; failure after destroy poisons anything. As in rt_dl_cuda_free, each such buffer is freed and gives
+  ;; its keepalive reference back whatever happened to the ones before it.
+  (def (release rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (kind sym) (ptr int) (bytes int))
+      -> (values DlSession rt) !e
+    (if (or (= ptr 0) (eq kind 'none)
+            (and (or (eq kind 'mmap) (eq kind 'mmap-writable)) (= bytes 0))
+            (and (eq kind 'cuda-pool) (null (can-touch-device-p s 'release))))
+      (values s d)
+      (let ((r (dl-release! d kind ptr bytes)))
+        (values (if (or (car r) (eq (sg s 'status) 'destroyed)) s (sp s 'poisoned t)) (cdr r)))))
+
+  ;; Gives a buffer this runtime allocated back to the device pool. During a clean capture it is parked for
+  ;; a later entry instead. The caller has already established ownership: a wrapped or imported buffer must
+  ;; never get here, because the pool would hand out memory its producer still owns or has already freed.
+  (def (pool-or-park rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (ptr int) (bytes int))
+      -> (values DlSession rt) !e
+    (if (and (not (= ptr 0)) (capture-only-p s))
+      (values (sp s 'parked (cons (cons ptr bytes) (sg s 'parked))) d)
+      (release s d 'cuda-pool ptr bytes)))
+
+  ;; Retires a detached buffer's pin: its accounting, its buffer according to kind, and its own record.
+  (def (retire-pin rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (id int) (kind sym))
+      -> (values DlSession rt) !e
+    (let ((p1 (rec s 'pins id)))
+      (bind (s1 d1) (release s d kind (get p1 'ptr) (get p1 'alloc))
+        (values (sps (rec-drop s1 'pins id)
+                     (list (cons 'detached (- (sg s1 'detached) 1))
+                           (cons 'detached-bytes (- (sg s1 'detached-bytes) (get p1 'alloc)))))
+                (dl-dealloc! d1 'pin (get p1 'mem))))))
+
+  ;; Retires every pin in ids, into the device pool while the gate allows it and as a leak once it does
+  ;; not. The gate is asked again for each one, so a release that poisons the session stops the rest.
+  (def (reap-from rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (ids any)) -> (values DlSession rt) !e
+    (if (null ids)
+      (values s d)
+      (bind (s1 d1) (retire-pin s d (car ids) 'cuda-pool) (reap-from s1 d1 (cdr ids)))))
+
+  ;; Returns the buffers parked during a capture to the pool, or drops them once the gate has closed for
+  ;; good. Each one is asked about separately, for the same reason the pins are.
+  (def (reap-parked rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (xs any)) -> (values DlSession rt) !e
+    (if (null xs)
+      (values s d)
+      (bind (s1 d1) (release s d 'cuda-pool (car (car xs)) (cdr (car xs))) (reap-parked s1 d1 (cdr xs)))))
+
+  ;; Hands device buffers whose last export is gone, and buffers freed during a capture, back to the pool.
+  ;; This runs on a session entry that binds CUDA, which is why a read-only query never reaps anything,
+  ;; and again at teardown after an aborted capture, because entry saw that capture still open. An open
+  ;; capture defers the whole reap rather than leaking what a clean end would have pooled, while a stuck,
+  ;; poisoned or sealed session retires the records and leaks the buffers. Pin-unref queues the finished
+  ;; exports, so an entry never walks the live ones.
+  (def (reap rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (values DlSession rt) !e
+    (if (capture-only-p s)
+      (values s d)
+      (bind (s1 d1) (reap-from (sp s 'ready nil) d (reverse (sg s 'ready)))
+        (reap-parked (sp s1 'parked nil) d1 (reverse (sg s1 'parked))))))
+
+  ;; Enters the session, returning its error or nil, the session, the driver and whether binding failed.
+  ;; A CUDA entry binds the context, clears the error buffer and reaps exported device buffers, in that
+  ;; order and before any poison check. A read-only entry binds nothing, and destroy tolerates a context
+  ;; it cannot bind.
+  (def (enter rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (allow any) (cuda any))
+      -> (values any DlSession rt any) !e
+    (cond
+      ((eq (sg s 'status) 'destroyed) (values (err 'closed "ERR_CLOSED not a live in-process runtime") s d nil))
+      ((and (eq (sg s 'status) 'shutdown) (null allow)) (values (err 'closed "ERR_CLOSED session was shut down") s d nil))
+      ((and cuda (cuda-p s) (sg s 'loaded))
+       (let ((b (dl-bind! d)))
+         (if (and (null (car b)) (null allow))
+           (values (err 'cuda "ERR_CUDA cuCtxSetCurrent failed for the session context") s (cdr b) t)
+           (let ((s1 (sp s 'error "")))
+             (if (car b)
+               (bind (s2 d1) (reap s1 (cdr b)) (values nil s2 d1 nil))
+               (values nil s1 (cdr b) t))))))
+      (t (values nil (sp s 'error "") d nil))))
+
+  ;; The poison refusal, or nil when the session can work.
+  (def- poison ((s DlSession)) -> any
+    (if (sg s 'poisoned) (err 'poisoned "ERR_SESSION_POISONED session is poisoned") nil))
+
+  ;; Enters for work and applies the poison gate. A poison refusal has already ended an open capture here,
+  ;; so the caller passes any error on through refuse.
+  (def (enter-live rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (values any DlSession rt) !e
+    (bind (e s1 d1 _b) (enter s d nil t)
+      (let ((p1 (if e nil (poison s1))))
+        (if p1 (bind (s2 d2) (end-capture s1 d1) (values p1 s2 d2)) (values e s1 d1)))))
+
+  ;; ---- slots ----
+
+  ;; The next 45-bit generation, skipping 0 so handle 0 and a zero generation never resolve.
+  (def- advance-gen ((g int)) -> int
+    (let ((n (mod (+ g 1) 35184372088832))) (if (= n 0) 1 n)))
+
+  ;; Packs a slot and generation into the 60-bit opaque handle.
+  (def- make-handle ((slot int) (gen int)) -> int (+ (* gen 32768) slot))
+
+  ;; Claims a slot from the free list or the tail and installs its record, or nil when the table is full.
+  ;; The result is (handle . session), and the accounting is the caller's because a view counts no bytes.
+  (def- claim-slot ((s DlSession) (rec-m map)) -> any
+    (let* ((fh (sg s 'free-head)) (slot (if (not (= fh 0)) fh (+ (sg s 'last-new) 1))))
+      (if (or (<= slot 0) (>= slot 32768))
+        nil
+        (let* ((old (rec s 'slots slot))
+               (old-gen (if old (get-or old 'gen 0) 0))
+               (gen (advance-gen (if (= old-gen 0) (sg s 'seed) old-gen)))
+               (r (put (put (put rec-m 'gen gen) 'in-use t) 'epoch (sg s 'epoch-depth)))
+               (s1 (if (not (= fh 0)) (sp s 'free-head (if old (get-or old 'next-free 0) 0)) (sp s 'last-new slot))))
+          (cons (make-handle slot gen) (rec-put s1 'slots slot r))))))
+
+  ;; Adds a live tensor to the accounting, with bytes omitted for a non-owning view.
+  (def- account ((s DlSession) (nb int)) -> DlSession
+    (let ((ab (+ (sg s 'active-bytes) nb)))
+      (sps s (list (cons 'active-handles (+ (sg s 'active-handles) 1)) (cons 'active-bytes ab)
+                   (cons 'peak-bytes (if (> ab (sg s 'peak-bytes)) ab (sg s 'peak-bytes)))))))
+
+  ;; Installs a caller-owned buffer, refusing a full table only after the buffer itself has passed.
+  (def- alloc-external ((s DlSession) (dt int) (numel int) (cuda any) (addr int) (fn any) (mt int)) -> any
+    (let ((nb (dlpack-buf-bytes dt numel addr)))
+      (if (< nb 0)
+        (list 'err-code nb)
+        (let ((c (claim-slot s (map 'dtype dt 'numel numel 'nbytes nb 'alloc 0 'cuda cuda 'external t
+                                    'host (if cuda 0 addr) 'dev (if cuda addr 0) 'ext-fn fn 'ext-mt mt
+                                    'pin nil 'view nil 'mmap nil 'mmap-writable nil 'readonly nil
+                                    'optim nil 'arena nil 'metal nil
+                                    'last-use (if (= (sg s 'comp-epoch) 0) 1 (sg s 'comp-epoch))))))
+          (if (null c) (list 'err-code -6) (list 'ok (car c) (account (cdr c) nb)))))))
+
+  ;; The external-slot refusal for a buffer code, where too large shares the bad dtype message.
+  (def- external-err ((code int) (rebind any)) -> any
+    (if (= code -6)
+      (err 'oom "ERR_OOM slot table full")
+      (err 'inval
+           (cat "ERR_INVALID_ARG "
+                (cond ((= code -3) (if rebind "NULL dev_ptr with nonzero numel" "NULL external pointer with nonzero numel"))
+                      ((= code -4) (if rebind "misaligned dev_ptr" "misaligned external tensor pointer"))
+                      ((= code -5) (if rebind "dev_ptr address range overflow" "external tensor address range overflow"))
+                      (rebind "invalid rebind numel")
+                      (t "bad external tensor dtype or numel"))))))
+
+  ;; Resolves a handle, returning (slot-or-nil session). A CUDA slot is stamped with the compute epoch
+  ;; before a tensor lookup rejects an optimizer state, because the C stamps first and checks after.
+  (def- lookup ((s DlSession) (h int) (tensor any)) -> any
+    (let* ((slot (if (u64-p h) (mod h 32768) 0))
+           (gen (if (u64-p h) (/ h 32768) 0))
+           (r (if (= slot 0) nil (rec s 'slots slot))))
+      (if (or (= slot 0) (= gen 0) (null r) (null (get-or r 'in-use nil)) (not (= (get r 'gen) gen)))
+        (list nil s)
+        (let ((s1 (if (get-or r 'cuda nil)
+                    (rec-put s 'slots slot (put r 'last-use (if (= (sg s 'comp-epoch) 0) 1 (sg s 'comp-epoch))))
+                    s)))
+          (list (if (and tensor (get-or r 'optim nil)) nil slot) s1)))))
+
+  ;; True when writes into a slot must be refused.
+  (def- readonly-p ((r map)) -> bool
+    (or (and (get-or r 'mmap nil) (null (get-or r 'mmap-writable nil)))
+        (not (null (get-or r 'readonly nil))) (not (null (get-or r 'optim nil)))))
+
+  ;; Registers a tensor the runtime allocated itself. Flags may carry cuda, view, mmap, mmap-writable,
+  ;; readonly, optim, arena and metal, and this seam refuses a record that would break the slot
+  ;; invariants the public calls rely on. It runs no poison or capture gate, because the allocation it
+  ;; describes has already passed the gates of whichever operation made it.
+  (def dlpack-register-owned ((s DlSession) (dt int) (numel int) (ptr int) (alloc int) (flags any)) -> any
+    (let* ((cuda (member 'cuda flags)) (nb (dlpack-buf-bytes dt numel (if (= numel 0) 0 ptr))))
+      (cond
+        ((eq (sg s 'status) 'destroyed) (list (err 'closed "ERR_CLOSED not a live in-process runtime") s))
+        ((or (< nb 0) (< alloc 0) (not (u64-p ptr))) (list (err 'inval "ERR_INVALID_ARG bad owned tensor record") s))
+        (t (let ((c (claim-slot s (map 'dtype dt 'numel numel 'nbytes nb 'alloc alloc 'cuda (if cuda t nil)
+                                       'external (if (member 'view flags) t nil)
+                                       'host (if cuda 0 ptr) 'dev (if cuda ptr 0) 'ext-fn nil 'ext-mt 0
+                                       'pin nil 'view (if (member 'view flags) t nil)
+                                       'mmap (if (member 'mmap flags) t nil)
+                                       'mmap-writable (if (member 'mmap-writable flags) t nil)
+                                       'readonly (if (or (member 'readonly flags) (member 'view flags)) t nil)
+                                       'optim (if (member 'optim flags) t nil)
+                                       'arena (if (member 'arena flags) t nil)
+                                       'metal (if (member 'metal flags) t nil)
+                                       'last-use (if (= (sg s 'comp-epoch) 0) 1 (sg s 'comp-epoch))))))
+             (if (null c)
+               (list (err 'oom "ERR_OOM slot table full") s)
+               (list (ok (car c))
+                     (sps (account (cdr c) (if (member 'view flags) 0 nb))
+                          (list (cons 'mmap-handles (+ (sg s 'mmap-handles) (if (member 'mmap flags) 1 0)))
+                                (cons 'arena-slots (+ (sg s 'arena-slots) (if (member 'arena flags) 1 0))))))))))))
+
+  ;; ---- drains ----
+
+  ;; Capture state of the streams pending DMA may ride. The session's own capturing and capture-stuck
+  ;; flags answer first and the driver is not asked at all, as rt_cuda_stream_capture_state does, because
+  ;; a driver that reports no capture for a stream this session is capturing would otherwise talk a free
+  ;; into synchronizing it. Only a session with no capture of its own needs the driver, which is then
+  ;; reporting on a capture somebody else started.
+  (def (dma-capture-state rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (pair any rt) !e
+    (if (own-capture-p s) (cons 1 d) (dl-dma-capture-state! d (sg s 'stream) (sg s 'dma-stream))))
+
+  ;; Drains pending async DMA. A capturing DMA stream refuses without poisoning a healthy session, while
+  ;; a faulted query or a failed sync poisons it.
+  (def (drain-dma rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (values any DlSession rt) !e
+    (cond
+      ((or (null (cuda-p s)) (null (sg s 'dma-pending))) (values t s d))
+      ((or (null (sg s 'loaded)) (null (sg s 'has-sync)))
+       (values t (sps s (list (cons 'dma-pending nil) (cons 'dma-stream 0))) d))
+      ((null (can-touch-device-p s 'sync)) (values nil s d))
+      (t (let ((cap (dma-capture-state s d)))
+           (cond
+             ((> (car cap) 0) (values nil s (cdr cap)))
+             ((< (car cap) 0) (values nil (sp s 'poisoned t) (cdr cap)))
+             (t (let ((r (dl-sync-stream! (cdr cap) (sg s 'dma-stream))))
+                  (if (= (car r) 0)
+                    (values t (sps s (list (cons 'dma-pending nil) (cons 'dma-stream 0))) (cdr r))
+                    (values nil (sp s 'poisoned t) (cdr r))))))))))
+
+  ;; The DMA drain, skipped when the caller has already established there is nothing to drain.
+  (def (maybe-drain rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (needed any) (when-not any))
+      -> (values any DlSession rt) !e
+    (if needed (drain-dma s d) (values when-not s d)))
+
+  ;; The refusal of a readback whose join or sync did not finish. The C uses this one status and text both
+  ;; for a failure, which poisons the session, and for a stream captured elsewhere, which does not.
+  (def- sync-err () -> any (err 'poisoned "ERR_SESSION_POISONED cuStreamSynchronize before download failed"))
+
+  ;; The readback sync itself. A stuck capture answers from the session's own flags, as
+  ;; rt_cuda_stream_capture_state does, so the driver is not asked to wait on a stream still capturing.
+  (def (readback-sync rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (pair any rt) !e
+    (if (sg s 'capture-stuck) (cons 'capture d) (dl-cuda-sync! d (sg s 'stream))))
+
+  ;; Synchronizes work before a readback. The session's own open capture is refused as a capture, and a
+  ;; failed join or sync poisons the session. A stream captured outside this runtime gets the poisoned
+  ;; status and text although nothing is poisoned, because ffi_sync_read reports every failed rt_cuda_sync
+  ;; that way while rt_cuda_sync leaves the session alone for a capturing stream: the caller ends its own
+  ;; capture and the next readback succeeds. A successful sync clears DMA that rode the session stream and
+  ;; advances the compute epoch when no user streams exist.
+  (def (sync-read rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (values any DlSession rt) !e
+    (if (sg s 'capturing)
+      (values (err 'unsupported "ERR_CAPTURE download is not allowed during CUDA Graph capture") s d)
+      (let ((j (dl-join-async! d)))
+        (if (null (car j))
+          (values (sync-err) (sp s 'poisoned t) (cdr j))
+          (let ((r (readback-sync s (cdr j))))
+            (cond
+              ((null (car r)) (values (sync-err) (sp s 'poisoned t) (cdr r)))
+              ((eq (car r) 'capture) (values (sync-err) s (cdr r)))
+              (t (let ((rode (and (sg s 'dma-pending) (= (sg s 'dma-stream) (sg s 'stream)))))
+                   (values nil
+                           (sps s (list (cons 'dma-pending (if rode nil (sg s 'dma-pending)))
+                                        (cons 'dma-stream (if rode 0 (sg s 'dma-stream)))
+                                        (cons 'comp-epoch (if (sg s 'user-streams) (sg s 'comp-epoch)
+                                                             (+ (if (= (sg s 'comp-epoch) 0) 1 (sg s 'comp-epoch)) 1)))))
+                           (cdr r))))))))))
+
+  ;; Looks up a tensor for reading: poison, then the handle, then a sync for a CUDA tensor only.
+  (def (lookup-read rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (h int))
+      -> (values any DlSession rt any) !e
+    (let ((p1 (poison s)))
+      (if p1
+        (values p1 s d nil)
+        (let ((x (lookup s h t)))
+          (if (null (car x))
+            (values (err 'stale "ERR_STALE_HANDLE stale handle") (car (cdr x)) d nil)
+            (let ((r (rec (car (cdr x)) 'slots (car x))))
+              (if (get-or r 'cuda nil)
+                (bind (e s1 d1) (sync-read (car (cdr x)) d) (values e s1 d1 (car x)))
+                (values nil (car (cdr x)) d (car x)))))))))
+
+  ;; ---- pins, exports and freeing a slot ----
+
+  ;; Drops one pin reference. The last reference of a detached buffer releases it here, which is how an
+  ;; export deleter can run long after destroy, while a leaked buffer only retires its accounting. A freed
+  ;; device buffer left with only the runtime's own reference is queued for the next reaping entry.
+  (def (pin-unref rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (id int)) -> (values DlSession rt) !e
+    (let* ((p1 (rec s 'pins id)) (refs (- (get p1 'refs) 1)))
+      (if (= refs 0)
+        (retire-pin s d id (get p1 'kind))
+        (let ((s1 (rec-put s 'pins id (put p1 'refs refs))))
+          (values (if (and (= refs 1) (eq (get p1 'state) 'zombie)) (sp s1 'ready (cons id (sg s1 'ready))) s1) d)))))
+
+  ;; Detaches an exported slot's buffer instead of recycling it. Without a live export the pin record goes
+  ;; and the buffer takes the normal free path, which the returned record still allows by keeping its
+  ;; pointers. An arena slot never gets here, because it cannot be exported.
+  (def (detach rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (r map)) -> (values DlSession rt any) !e
+    (let ((id (get-or r 'pin nil)))
+      (if (null id)
+        (values s d r)
+        (let ((p1 (rec s 'pins id)) (r1 (put r 'pin nil)))
+          (if (= (get p1 'refs) 1)
+            (values (rec-drop s 'pins id) (dl-dealloc! d 'pin (get p1 'mem)) r1)
+            (let ((s1 (sps s (list (cons 'detached (+ (sg s 'detached) 1))
+                                   (cons 'detached-bytes (+ (sg s 'detached-bytes) (get r 'alloc)))))))
+              (if (get-or r 'cuda nil)
+                (values (rec-put s1 'pins id (put (put (put p1 'state 'zombie) 'ptr (get r 'dev)) 'alloc (get r 'alloc)))
+                        d (put r1 'dev 0))
+                (let* ((kind (if (get-or r 'mmap nil) (if (get-or r 'mmap-writable nil) 'mmap-writable 'mmap) 'host))
+                       (s2 (rec-put s1 'pins id
+                                    (put (put (put (put p1 'state 'detached) 'kind kind) 'ptr (get r 'host))
+                                         'alloc (get r 'alloc)))))
+                  (bind (s3 d1) (pin-unref s2 d id) (values s3 d1 (put r1 'host 0)))))))))))
+
+  ;; Quarantines a CUDA slot whose pending DMA could not be confirmed finished, dropping its device
+  ;; pointer and deleter rather than recycling or returning memory the DMA may still touch.
+  (def (quarantine rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (r map)) -> (values DlSession rt any) !e
+    (if (or (null (get-or r 'cuda nil)) (null (sg s 'dma-pending)))
+      (values s d r)
+      (let ((cap (dma-capture-state s d)))
+        (bind (drained s1 d1) (maybe-drain s (cdr cap) (and (null (sg s 'poisoned)) (= (car cap) 0)) nil)
+          (let ((s2 (if (< (car cap) 0) (sp s1 'poisoned t) s1)))
+            (if drained
+              (values s2 d1 r)
+              (bind (s3 d2) (release s2 d1 'quarantine (get r 'dev) 0)
+                (values s3 d2 (put (put (put r 'dev 0) 'ext-fn nil) 'ext-mt 0)))))))))
+
+  ;; Releases an owned slot's host side, following the C chain: mapping, arena, Metal, then host pool.
+  (def (release-owned rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (r map)) -> (values DlSession rt) !e
+    (cond
+      ((get-or r 'mmap nil)
+       (bind (s1 d1) (release s d (if (get-or r 'mmap-writable nil) 'mmap-writable 'mmap)
+                              (if (> (get r 'alloc) 0) (get r 'host) 0) (get r 'alloc))
+         (values (sp s1 'mmap-handles (if (> (sg s1 'mmap-handles) 0) (- (sg s1 'mmap-handles) 1) 0)) d1)))
+      ((get-or r 'arena nil)
+       (bind (s1 d1) (release s d 'arena (if (> (get r 'nbytes) 0) (get r 'host) 0) (get r 'nbytes))
+         (values (sp s1 'arena-slots (if (> (sg s1 'arena-slots) 0) (- (sg s1 'arena-slots) 1) 0)) d1)))
+      (t (release s d (if (get-or r 'metal nil) 'metal 'host) (get r 'host) (get r 'alloc)))))
+
+  ;; Settles an external slot's deleter. A CUDA deleter waits for the session stream unless capture makes
+  ;; that illegal, and a failed sync poisons the session and drops the call for good. So does a teardown
+  ;; sealed by a failed drain, where a later wait on another stream would prove nothing. Without a usable
+  ;; context nothing is waited for and the deleter still runs.
+  (def (external-deleter rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (r map)) -> (values DlSession rt) !e
+    (let ((fn (get-or r 'ext-fn nil)))
+      (cond
+        ((or (null fn) (sg s 'sealed)) (values s d))
+        ((and (get-or r 'cuda nil) (sg s 'has-sync) (can-touch-device-p s 'sync))
+         (let ((x (dl-sync-stream! d (sg s 'stream))))
+           (if (= (car x) 0)
+             (values (sp s 'defers (cons (cons fn (get r 'ext-mt)) (sg s 'defers))) (cdr x))
+             (values (sp s 'poisoned t) (cdr x)))))
+        (t
+         (values (sp s 'defers (cons (cons fn (get r 'ext-mt)) (sg s 'defers))) d)))))
+
+  ;; Frees one slot in the C order: DMA quarantine, export detach, accounting, the external deleter or
+  ;; the owned buffer, the device pool, and finally the generation advance that stales the handle. An
+  ;; external slot never reaches the pool or the parked list, since its memory is not this runtime's.
+  (def (free-slot rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (slot int)) -> (values DlSession rt) !e
+    (let ((r (rec s 'slots slot)))
+      (if (or (null r) (null (get-or r 'in-use nil)))
+        (values s d)
+        (bind (s1 d1 r1) (quarantine s d r)
+          (bind (s2 d2 r2) (detach s1 d1 r1)
+            (let ((s3
+                    (sp s2
+                      'active-bytes
+                      (cond
+                        ((get-or r2 'view nil) (sg s2 'active-bytes))
+                        ((>= (sg s2 'active-bytes) (get r2 'nbytes))
+                         (- (sg s2 'active-bytes) (get r2 'nbytes)))
+                        (t 0)))))
+              (bind (s4 d3) (if (get-or r2 'external nil) (external-deleter s3 d2 r2) (release-owned s3 d2 r2))
+                (bind (s5 d4) (if (and (get-or r2 'cuda nil) (null (get-or r2 'external nil)))
+                                   (pool-or-park s4 d3 (get r2 'dev) (get r2 'alloc))
+                                   (values s4 d3))
+                  (values (sps (rec-put s5 'slots slot
+                                        (map 'gen (advance-gen (get r2 'gen)) 'in-use nil 'next-free (sg s5 'free-head)))
+                               (list (cons 'free-head slot)
+                                     (cons 'active-handles (if (> (sg s5 'active-handles) 0)
+                                                               (- (sg s5 'active-handles) 1) 0))))
+                          d4)))))))))
+
+  ;; Optional driver steps, each keeping the runtime type through the branch that skips it.
+  (def (maybe-switch rt !e :where (DlpackDriver rt !e)) ((d rt) (needed any) (target any)) -> (pair any rt) !e
+    (if needed (dl-switch-stream! d target) (cons t d)))
+
+  ;; The dynamic embedding free, skipped for a handle that cannot name anything.
+  (def (maybe-dyn rt !e :where (DlpackDriver rt !e)) ((d rt) (needed any) (h int)) -> (pair any rt) !e
+    (if needed (dl-dyn-emb-free! d h) (cons nil d)))
+
+  ;; The DMA capture query, skipped when no DMA is pending on a CUDA slot and answered by the session's
+  ;; own flags when there is one.
+  (def (maybe-cap rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (needed any)) -> (pair any rt) !e
+    (if needed (dma-capture-state s d) (cons 0 d)))
+
+  ;; Pin allocation, skipped when the slot already has a pin.
+  (def (maybe-pin rt !e :where (DlpackDriver rt !e)) ((d rt) (needed any)) -> (pair any rt) !e
+    (if needed (dl-alloc! d 'pin) (cons t d)))
+
+  ;; The keepalive request, skipped when no buffer needs one or the driver is gone.
+  (def (maybe-keep rt !e :where (DlpackDriver rt !e)) ((d rt) (needed any)) -> (pair any rt) !e
+    (if needed (dl-keepalive! d) (cons nil d)))
+
+  ;; ---- import, wrap and rebind ----
+
+  ;; Every public call below returns its reply, the next session and the driver. A reply is (ok . payload)
+  ;; or (err status message), where status and message are the C ones.
+
+  ;; Wraps a caller-owned CUDA buffer zero-copy. The dtype is checked before the session is entered, a
+  ;; CPU session refuses after the poison gate, and freeing the handle never releases the pointer.
+  (def (dlpack-wrap-cuda rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (dt int) (ptr int) (numel int))
+      -> (values any DlSession rt) !e
+    (if (or (< dt 0) (> dt 9))
+      (refuse s d (err 'dtype "ERR_BAD_DTYPE unknown dtype"))
+      (bind (e s1 d1) (enter-live s d)
+        (cond
+          (e (refuse s1 d1 e))
+          ((null (cuda-p s1)) (fail s1 d1 (err 'unsupported "ERR_UNSUPPORTED wrap_cuda requires a CUDA session")))
+          (t (let ((x (alloc-external s1 dt numel t ptr nil 0)))
+               (if (eq (car x) 'err-code)
+                 (fail s1 d1 (external-err (car (cdr x)) nil))
+                 (values (ok (nth 1 x)) (nth 2 x) d1))))))))
+
+  ;; Rebinds an external CUDA handle that holds no deleter, which includes a borrowed DLPack import. The
+  ;; byte accounting subtracts saturatingly, and a refused buffer leaves the old binding untouched. A view
+  ;; handle may only be rebound to a size no larger than it already has, because it contributed no bytes and
+  ;; growing it would corrupt the accounting.
+  (def (dlpack-rebind-cuda rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (h int) (ptr int) (numel int)) -> (values any DlSession rt) !e
+    (bind (e s0 d1) (enter-live s d)
+      (if e
+        (refuse s0 d1 e)
+        (let* ((x (lookup s0 h t))
+               (s1 (car (cdr x)))
+               (r (if (car x) (rec s1 'slots (car x)) nil)))
+          (cond
+            ((null r) (fail s1 d1 (err 'stale "ERR_STALE_HANDLE stale handle")))
+            ((or (null (get-or r 'external nil)) (null (get-or r 'cuda nil)) (get-or r 'ext-fn nil))
+             (fail s1 d1 (err 'inval "ERR_INVALID_ARG handle is not a rebindable external CUDA slot")))
+            (t
+             (let ((nb (dlpack-buf-bytes (get r 'dtype) numel ptr)))
+               (cond
+                 ((< nb 0) (fail s1 d1 (external-err nb t)))
+                 ((and (get-or r 'view nil) (< (get r 'nbytes) nb))
+                  (fail s1 d1 (err 'inval "ERR_INVALID_ARG cannot rebind a view to a larger size")))
+                 (t
+                  (let* ((ab
+                           (cond
+                             ((get-or r 'view nil) (sg s1 'active-bytes))
+                             (t
+                              (+
+                                (if (>= (sg s1 'active-bytes) (get r 'nbytes))
+                                  (- (sg s1 'active-bytes) (get r 'nbytes))
+                                  0)
+                                nb))))
+                         (s2 (rec-put s1 'slots (car x) (put (put (put r 'dev ptr) 'numel numel) 'nbytes nb))))
+                    (values (ok 0)
+                           (sps s2 (list (cons 'active-bytes ab)
+                                         (cons 'peak-bytes (if (> ab (sg s2 'peak-bytes)) ab (sg s2 'peak-bytes)))))
+                           d1)))))))))))
+
+  ;; Imports a legacy DLPack managed tensor zero-copy. Only kDLCPU and kDLCUDA exist here, a CPU device
+  ;; id is ignored while a CUDA one must match, and aliased imports are welcome because the C records no
+  ;; claim over an address. On every error the deleter has not run and ownership stays with the caller. An
+  ;; owned import keeps the address of the managed tensor itself for the deleter, as the C does.
+  (def (dlpack-from-dlpack rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (mt DlManaged) (take int))
+      -> (values any DlSession rt) !e
+    (let* ((t1 (dlmanaged-tensor mt))
+           (addr (dlmanaged-addr mt))
+           (c (if (and (> addr 0) (u64-p addr))
+                (dlpack-check-tensor t1)
+                (err 'inval "ERR_INVALID_ARG NULL mt or out_h"))))
+      (if (eq (car c) 'err)
+        (refuse s d c)
+        (bind (e s1 d1) (enter-live s d)
+          (if e
+            (refuse s1 d1 e)
+            (let ((cuda (= (dltensor-device-type t1) 2)))
+              (cond
+                ((or (not (i32-p (dltensor-device-type t1))) (not (i32-p (dltensor-device-id t1)))
+                     (if cuda (null (cuda-p s1)) (or (cuda-p s1) (not (= (dltensor-device-type t1) 1)))))
+                 (fail s1 d1 (err 'unsupported "ERR_UNSUPPORTED DLPack device mismatch")))
+                ((and cuda (not (= (dltensor-device-id t1) (sg s1 'device-id))))
+                 (fail s1 d1 (err 'unsupported "ERR_UNSUPPORTED DLPack CUDA device_id mismatch")))
+                (t (let ((a (dlpack-admit-tensor (dltensor-data t1) (dltensor-byte-offset t1) (nth 1 c) (nth 2 c))))
+                     (if (eq (car a) 'err)
+                       (fail s1 d1 a)
+                       (let* ((fn (if (and (not (= take 0)) (dlmanaged-deleter mt)) (dlmanaged-deleter mt) nil))
+                              (x (alloc-external s1 (nth 1 c) (nth 2 c) (if cuda t nil) (cdr a) fn (if fn addr 0))))
+                         (if (eq (car x) 'err-code)
+                           (fail s1 d1 (external-err (car (cdr x)) nil))
+                           (values (ok (nth 1 x)) (nth 2 x) d1)))))))))))))
+
+  ;; ---- the caller stream ----
+
+  ;; The stream a switch would install, the saved stream after it and the active flag, or nil for a
+  ;; restore when no caller stream is adopted.
+  (def- stream-plan ((s DlSession) (target int)) -> any
+    (if (= target (dlpack-stream-restore))
+      (if (sg s 'stream-active) (list (sg s 'saved-stream) (sg s 'saved-stream) nil) nil)
+      (list target (if (sg s 'stream-active) (sg s 'saved-stream) (sg s 'stream)) t)))
+
+  ;; Adopts a caller CUDA stream, legacy default stream 0 included, or restores the private one. A CPU
+  ;; or unloaded session succeeds without doing anything, capture refuses, pending DMA drains first, and
+  ;; a BLAS failure leaves the stream and the saved stream exactly as they were.
+  (def (dlpack-set-stream rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (target int))
+      -> (values any DlSession rt) !e
+    (bind (e s1 d1) (enter-live s d)
+      (cond
+        (e (refuse s1 d1 e))
+        ((not (u64-p target)) (fail s1 d1 (err 'inval "ERR_INVALID_ARG bad CUDA stream")))
+        ((or (null (cuda-p s1)) (null (sg s1 'loaded))) (values (ok 0) s1 d1))
+        ((sg s1 'capturing) (fail s1 d1 (err 'unsupported "ERR_CAPTURE cannot switch stream during capture")))
+        (t (bind (drained s2 d2) (maybe-drain s1 d1 (sg s1 'dma-pending) t)
+             (if (null drained)
+               (fail s2 d2 (if (sg s2 'poisoned)
+                             (err 'poisoned "ERR_SESSION_POISONED failed to drain pending async DMA before stream switch")
+                             (err 'unsupported "ERR_CAPTURE failed to drain pending async DMA before stream switch")))
+               (let ((p1 (stream-plan s2 target)))
+                 (if (null p1)
+                   (values (ok 0) s2 d2)
+                   (let ((w (maybe-switch d2 (and (not (= (sg s2 'stream) (car p1))) (sg s2 'cublas)) (car p1))))
+                     (if (null (car w))
+                       (fail s2 (cdr w) (err 'cuda "ERR_CUDA cublasSetStream failed"))
+                       (values (ok 0)
+                              (sps s2 (list (cons 'stream (car p1)) (cons 'saved-stream (nth 1 p1))
+                                            (cons 'stream-active (nth 2 p1))))
+                              (cdr w))))))))))))
+
+  ;; The active stream, or 0 on a CPU or unloaded session. This query accepts shutdown and poison and
+  ;; binds no CUDA context, so it also reaps nothing.
+  (def (dlpack-get-stream rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (values any DlSession rt) !e
+    (bind (e s1 d1 _b) (enter s d t nil)
+      (if e (refuse s1 d1 e) (values (ok (if (and (cuda-p s1) (sg s1 'loaded)) (sg s1 'stream) 0)) s1 d1))))
+
+  ;; ---- views and exports ----
+
+  ;; The view of a slot, with the host pointer or the device pointer present according to the slot.
+  (def- view-of ((s DlSession) (r map) (h int)) -> DlView
+    (let ((cuda (get-or r 'cuda nil)))
+      (make-dlview (if cuda 0 (get r 'host)) (if cuda (get r 'dev) 0) h (get r 'numel) (get r 'nbytes)
+                   (get r 'dtype) (dlpack-dtype-size (get r 'dtype)) (if cuda 2 1)
+                   (if cuda (sg s 'device-id) 0) (if (readonly-p r) 1 0) 0)))
+
+  ;; A validated view of a live tensor. A CUDA tensor synchronizes first, so the caller may use the
+  ;; device pointer as soon as this returns, and capture refuses the call.
+  (def (dlpack-tensor-view rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (h int))
+      -> (values any DlSession rt) !e
+    (bind (e s0 d0 _b) (enter s d nil t)
+      (if e
+        (refuse s0 d0 e)
+        (bind (e1 s1 d1 slot) (lookup-read s0 d0 h)
+          (if e1 (fail s1 d1 e1) (values (ok (view-of s1 (rec s1 'slots slot) h)) s1 d1))))))
+
+  ;; The host pointer, dtype and element count of a CPU tensor. A CUDA tensor is a refusal rather than a
+  ;; NULL the caller might not notice, and an empty imported tensor may honestly report pointer 0. The view
+  ;; has already succeeded and left the session by then, so this refusal has no capture to end.
+  (def (dlpack-tensor-ptr rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (h int))
+      -> (values any DlSession rt) !e
+    (bind (r s1 d1) (dlpack-tensor-view s d h)
+      (if (eq (car r) 'err)
+        (values r s1 d1)
+        (let ((v (cdr r)))
+          (if (not (= (dlview-device-type v) 1))
+            (refuse s1 d1 (err 'unsupported
+                               "ERR_UNSUPPORTED_BACKEND tensor lives on a CUDA device; use alien_ml_ffi_tensor_view"))
+            (values (ok (list (dlview-data v) (dlview-dtype v) (dlview-numel v))) s1 d1))))))
+
+  ;; The export flags of a slot, in the vocabulary dlpack-export-plan takes.
+  (def- slot-flags ((s DlSession) (r map)) -> any
+    (let ((p (if (get-or r 'pin nil) (rec s 'pins (get r 'pin)) nil)))
+      (append (if (readonly-p r) '(readonly) nil)
+              (append (if (get-or r 'arena nil) '(arena) nil)
+                      (append (if (get-or r 'metal nil) '(metal) nil)
+                              (append (if (get-or r 'external nil) '(external) nil)
+                                      (append (if (and p (>= (get p 'refs) 4294967294)) '(refs-full) nil)
+                                              (if (get-or r 'cuda nil) '(cuda) nil))))))))
+
+  ;; Installs a successful export: a pin in record pin-mem when the slot has none, one more reference, and
+  ;; the descriptor in record desc-mem.
+  (def- install-export ((s DlSession) (slot int) (r map) (dims any) (ndim int) (desc-mem any) (pin-mem any)) -> any
+    (let* ((old (get-or r 'pin nil))
+           (id (if old old (sg s 'next-pin)))
+           (p (if old (rec s 'pins id) (map 'refs 1 'state 'live 'kind 'none 'ptr 0 'alloc 0 'mem pin-mem)))
+           (xid (sg s 'next-export))
+           (cuda (get-or r 'cuda nil))
+           (t1 (make-dltensor (if cuda (get r 'dev) (get r 'host)) (if cuda 2 1) (if cuda (sg s 'device-id) 0)
+                              ndim (dlpack-dl-dtype (get r 'dtype)) dims nil 0))
+           (s1 (rec-put (rec-put (rec-put s 'slots slot (put r 'pin id)) 'pins id (put p 'refs (+ (get p 'refs) 1)))
+                        'exports xid (cons id desc-mem))))
+      (list (ok (cons xid t1))
+            (sps s1 (list (cons 'live-exports (+ (sg s1 'live-exports) 1))
+                          (cons 'next-pin (if old (sg s1 'next-pin) (+ id 1)))
+                          (cons 'next-export (+ xid 1)))))))
+
+  ;; Exports a tensor zero-copy as a legacy DLPack descriptor and its identity. The reference the
+  ;; descriptor holds is what makes the buffer outlive free and destroy, and a descriptor or pin
+  ;; allocation failure leaves no reference, no live-export count and no allocation behind.
+  (def (dlpack-export rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (h int) (ndim int) (shape any))
+      -> (values any DlSession rt) !e
+    (if (or (< ndim 0) (> ndim 8) (and (null shape) (> ndim 1)))
+      (refuse s d (err 'inval "ERR_INVALID_ARG ndim must be 0..8 (NULL shape needs ndim 0 or 1)"))
+      (bind (e s0 d0 _b) (enter s d nil t)
+        (if e
+          (refuse s0 d0 e)
+          (bind (e1 s1 d1 slot) (lookup-read s0 d0 h)
+            (if e1
+              (fail s1 d1 e1)
+              (let* ((r (rec s1 'slots slot))
+                     (p1 (dlpack-export-plan (get r 'dtype) (get r 'numel) (slot-flags s1 r) ndim shape)))
+                (if (eq (car p1) 'err)
+                  (fail s1 d1 p1)
+                  (let ((a (dl-alloc! d1 'descriptor)))
+                    (if (null (car a))
+                      (fail s1 (cdr a) (err 'oom "ERR_OOM DLPack descriptor allocation failed"))
+                      (let ((b (maybe-pin (cdr a) (null (get-or r 'pin nil)))))
+                        (if (null (car b))
+                          (fail s1 (dl-dealloc! (cdr b) 'descriptor (car a))
+                                (err 'oom "ERR_OOM DLPack pin allocation failed"))
+                          (let ((y (install-export s1 slot r (nth 1 p1) ndim (car a) (car b))))
+                            (values (car y) (car (cdr y)) (dl-pin-library! (cdr b))))))))))))))))
+
+  ;; Runs an export's deleter once: the descriptor goes, then its reference, and with the last reference of
+  ;; a detached buffer the buffer and the pin record. It needs no live session, it never touches the error
+  ;; buffer, and a second call is refused here where the C would simply have undefined behaviour to offer.
+  ;; The caller serializes it with every other call on this session, as the header explains.
+  (def (dlpack-export-release rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (xid int))
+      -> (values any DlSession rt) !e
+    (let ((x (rec s 'exports xid)))
+      (if (null x)
+        (values (err 'stale "ERR_STALE_HANDLE unknown or released DLPack export") s d)
+        (bind (s1 d1) (pin-unref (sp (rec-drop s 'exports xid) 'live-exports (- (sg s 'live-exports) 1))
+                                 (dl-dealloc! d 'descriptor (cdr x)) (car x))
+          (values (ok 0) s1 d1)))))
+
+  ;; ---- free, stats and destroy ----
+
+  ;; The reply of a free whose slot is already gone, which is a refusal when its own sync poisoned.
+  (def (free-reply rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (values any DlSession rt) !e
+    (if (sg s 'poisoned)
+      (fail s d (err 'poisoned "ERR_SESSION_POISONED cuStreamSynchronize failed during free"))
+      (values (ok 0) s d)))
+
+  ;; Frees a tensor as the FREE verb does: poison first, a dynamic embedding next, then any live slot,
+  ;; optimizer states included. Pending DMA on a capturing stream refuses before anything drops, an
+  ;; async join failure poisons, and a free whose own sync poisons the session reports that poison even
+  ;; though the slot is already gone. A deleter that fails does not fail the free, because the handle is gone.
+  (def (dlpack-free rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (h int))
+      -> (values any DlSession rt) (!try !e)
+    (bind (e s0 d0) (enter-live s d)
+      (if e
+        (refuse s0 d0 e)
+        (let ((dyn (maybe-dyn d0 (u64-p h) h)))
+          (if (car dyn)
+            (values (ok 0) s0 (cdr dyn))
+            (let* ((x (lookup s0 h nil)) (s1 (car (cdr x))) (r (if (car x) (rec s1 'slots (car x)) nil)))
+              (if (null r)
+                (fail s1 (cdr dyn) (err 'stale "ERR_STALE_HANDLE stale handle"))
+                (let ((cap (maybe-cap s1 (cdr dyn) (and (get-or r 'cuda nil) (sg s1 'dma-pending)))))
+                  (if (> (car cap) 0)
+                    (fail s1 (cdr cap)
+                          (err 'unsupported "ERR_CAPTURE free cannot drain pending async DMA while stream capture is active"))
+                    (let ((j (dl-join-async! (cdr cap))))
+                      (if (null (car j))
+                        (fail (sp s1 'poisoned t) (cdr j)
+                              (err 'poisoned "ERR_SESSION_POISONED async plan join failed before free"))
+                        (bind (s2 d2) (free-slot s1 (cdr j) (car x))
+                          (bind (r3 s3 d3) (free-reply s2 d2)
+                            (bind (s4 d4) (run-defers s3 d3) (values r3 s4 d4)))))))))))))))
+
+  ;; Active handles, live bytes and blobs. A shut-down or poisoned session still answers, and the call
+  ;; binds no context and frees nothing.
+  (def (dlpack-stats rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (values any DlSession rt) !e
+    (bind (e s1 d1 _b) (enter s d t nil)
+      (if e
+        (refuse s1 d1 e)
+        (values (ok (list (sg s1 'active-handles) (sg s1 'active-bytes) (sg s1 'blobs))) s1 d1))))
+
+  ;; Live exports, detached buffers and their bytes of this session, before or after its destroy.
+  (def dlpack-dlpack-stats ((s DlSession)) -> any
+    (list (sg s 'live-exports) (sg s 'detached) (sg s 'detached-bytes)))
+
+  ;; Frees every live slot from slot through last in slot order, as cleanup does.
+  (def (free-all rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (slot int) (last int))
+      -> (values DlSession rt) !e
+    (if (> slot last) (values s d) (bind (s1 d1) (free-slot s d slot) (free-all s1 d1 (+ slot 1) last))))
+
+  ;; The pins among ids that are zombies, meaning freed device buffers that an export still holds.
+  (def- zombie-ids ((s DlSession) (ids any) (acc any)) -> any
+    (if (null ids)
+      (reverse acc)
+      (zombie-ids s (cdr ids) (if (eq (get (rec s 'pins (car ids)) 'state) 'zombie) (cons (car ids) acc) acc))))
+
+  ;; True when a pin among ids still names device memory. A quarantined or empty buffer has none.
+  (def- any-ptr-p ((s DlSession) (ids any)) -> bool
+    (and (not (null ids)) (or (not (= (get (rec s 'pins (car ids)) 'ptr) 0)) (any-ptr-p s (cdr ids)))))
+
+  ;; Hands each still-exported device buffer to the keepalive, or leaks it when there is none, then drops
+  ;; the runtime's owner reference. A buffer without an address never counts against the keepalive.
+  (def (finish-zombies rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (keep any) (ids any))
+      -> (values DlSession rt) !e
+    (if (null ids)
+      (values s d)
+      (let* ((p1 (rec s 'pins (car ids)))
+             (p2 (put (put p1 'state 'orphan) 'kind (if (and keep (not (= (get p1 'ptr) 0))) 'cuda-keepalive 'none))))
+        (bind (s1 d1) (pin-unref (rec-put s 'pins (car ids) p2) d (car ids)) (finish-zombies s1 d1 keep (cdr ids))))))
+
+  ;; Settles exported device buffers at teardown: reap what can be reaped, then keep the rest alive. A
+  ;; session that may not release a buffer (no usable driver, sealed, poisoned, capturing or stuck) takes no
+  ;; keepalive, because its exported buffers leak and nothing would ever give the driver reference back.
+  (def (zombies-finish rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt)) -> (values DlSession rt) !e
+    (bind (s1 d1) (reap s d)
+      (let* ((ids (zombie-ids s1 (map-keys (sg s1 'pins)) nil))
+             (k (maybe-keep d1 (and (can-touch-device-p s1 'release) (any-ptr-p s1 ids)))))
+        (finish-zombies s1 (cdr k) (car k) ids))))
+
+  ;; Drains the active stream at destroy, while an adopted caller stream is still selected, as
+  ;; rt_cgraph_shutdown_all_prepare does. A failure poisons the session and seals the teardown, so no
+  ;; deleter runs on the strength of a later wait. A stream captured outside this runtime counts as a
+  ;; failure too, because nothing was waited for and the captured work may still use the buffers. Nothing is waited for without a bound context or while a
+  ;; capture is stuck.
+  (def (teardown-drain rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt) (abandon any))
+      -> (values DlSession rt) !e
+    (if (or abandon (null (cuda-p s)) (null (sg s 'loaded)) (null (sg s 'has-sync)))
+      (values s d)
+      (let ((r (dl-cuda-sync! d (sg s 'stream))))
+        (values (if (and (car r) (not (eq (car r) 'capture)))
+                  s
+                  (sps s (list (cons 'poisoned t) (cons 'sealed t))))
+                (cdr r)))))
+
+  ;; Destroys the session. A departed client's capture is aborted first, the active stream drains, an
+  ;; adopted stream goes back to the private one, every slot frees in order, exported device buffers are
+  ;; settled, and the deferred deleters run last, after the rest of teardown. A context that cannot be bound
+  ;; marks the driver unloaded, as ffi_cuda_abandon does, so nothing below waits on it and owned imports still
+  ;; get their deleter. Poison and a stuck capture abandon CUDA work rather than refusing, and deleters run
+  ;; wherever a drain did not fail, which includes a poisoned session whose stream syncs succeed.
+  (def (dlpack-destroy rt !e :where (DlpackDriver rt !e)) ((s DlSession) (d rt))
+      -> (values any DlSession rt) (!try !e)
+    (bind (e s1 d0 bind-failed) (enter s d t t)
+      (if e
+        (refuse s1 d0 e)
+        (bind (s2 d1) (end-capture (if bind-failed (sp s1 'loaded nil) s1) d0)
+          (let ((abandon (or bind-failed (sg s2 'capturing) (sg s2 'capture-stuck))))
+            (bind (s3 d2) (teardown-drain (if bind-failed (sp s2 'loaded nil) s2) d1 abandon)
+              (let ((s4 (if (and (cuda-p s3) (sg s3 'stream-active))
+                          (sps s3 (list (cons 'stream (sg s3 'saved-stream)) (cons 'stream-active nil))) s3)))
+                (bind (s5 d3) (free-all s4 (dl-destroy-prepare! d2 abandon) 1 (sg s4 'last-new))
+                  (bind (s6 d4) (zombies-finish s5 d3)
+                    (bind (s7 d5) (run-defers (sp s6 'status 'destroyed) (dl-destroy-finish! d4 abandon))
+                      (values (ok 0) s7 d5))))))))))))

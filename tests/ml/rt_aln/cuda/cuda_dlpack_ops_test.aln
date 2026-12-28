@@ -1,0 +1,1669 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda
+;;; tests/ml/rt_aln/cuda/cuda_dlpack_ops_test.aln -- DLPack import, export and tensor lifecycle against a strict mock.
+;;;
+;;; The mock logs every call that can reach a driver, so a test can compare the reply with the exact call
+;;; sequence behind it. It refuses a deleter that runs twice, a release of pointer 0, of an unknown kind or
+;;; of a buffer already released, a switch to the restore sentinel, an unknown allocation, a free of a
+;;; record that is not live and a deleter identity of 0. Those refusals matter as much as the checks
+;;; themselves: a lifecycle bug that returned a buffer twice would stop the suite here rather than pass
+;;; quietly.
+;;;
+;;; Faults are injected through the same mock. A test can fail the context bind, an async join, a readback
+;;; sync, a stream sync, a buffer release, a BLAS stream switch, a descriptor or pin allocation and the
+;;; teardown keepalive, it can report the readback stream as captured outside this runtime, and it can make
+;;; a deleter raise or report failure, and it can report pending DMA as capturing or faulted. Several C behaviours look wrong until you read
+;;; the C again, so the suite pins them deliberately: a malformed descriptor beats poison, wrap and import
+;;; run during capture, a poisoned destroy still calls a deleter when its sync succeeds, and a read-only
+;;; query never reaps a device buffer whose last export is gone.
+;;;
+;;; Run from the repository root through tests/ml/run_ml_tests.aln rt_aln, which discovers this file.
+
+(import cuda_dlpack_ops :as m)
+
+;; ---- the strict mock ----
+
+;; The mock driver's state: its log and the faults a test has armed.
+(struct World (m map))
+
+;; Reads a mock field.
+(def- wg ((w World) (k sym)) -> any (get-or (world-m w) k nil))
+
+;; Writes a mock field.
+(def- wp ((w World) (k sym) (v any)) -> World (make-world (put (world-m w) k v)))
+
+;; Stops the test unless ok holds.
+(def- must ((ok any) (msg str)) -> bool (if ok t (error (cat "cuda_dlpack_ops_test FAIL: " msg))))
+
+;; Logs one driver call.
+(def- step ((w World) (op sym) (a list)) -> World (wp w 'log (cons (cons op a) (wg w 'log))))
+
+;; A clean mock with no faults armed.
+(def- world () -> World
+  (make-world (map 'log nil 'cap-state 0 'dyn nil 'abort (list nil nil nil) 'ran (map) 'gone (map) 'mem (map)
+                   'next-mem 1)))
+
+;; Arms one fault or setting.
+(def- fault ((w World) (k sym) (v any)) -> World (wp w k v))
+
+;; Descriptor and pin records the mock handed out and never got back, which every lifecycle must end at 0.
+(def- leaks ((w World)) -> int (len (wg w 'mem)))
+
+;; Pure implementation of the driver contract, with fault injection and the refusals the header lists.
+(impl (m/DlpackDriver World)
+  (def dl-bind! ((w World)) -> (pair any World)
+    (cons (if (wg w 'bind-fail) nil t) (step w 'bind nil)))
+  (def dl-sync-stream! ((w World) (stream any)) -> (pair any World)
+    (cons (if (wg w 'sync-fail) 999 0) (step w 'sync-stream (list stream))))
+  (def dl-join-async! ((w World)) -> (pair any World)
+    (cons (if (wg w 'join-fail) nil t) (step w 'join nil)))
+  (def dl-cuda-sync! ((w World) (stream any)) -> (pair any World)
+    (cons (cond ((wg w 'cuda-sync-cap) 'capture) ((wg w 'cuda-sync-fail) nil) (t t))
+          (step w 'cuda-sync (list stream))))
+  (def dl-dma-capture-state! ((w World) (stream any) (dma any)) -> (pair any World)
+    (cons (wg w 'cap-state) (step w 'dma-cap (list stream dma))))
+  (def dl-switch-stream! ((w World) (target any)) -> (pair any World)
+    (progn (must (not (= target 18446744073709551615)) "switch to the restore sentinel")
+           (cons (if (wg w 'switch-fail) nil t) (step w 'switch (list target)))))
+  (def dl-deleter! ((w World) (fn any) (mt any)) -> (pair any World)
+    (progn (must (> fn 0) "deleter identity 0")
+           (must (null (has (wg w 'ran) mt)) "deleter ran twice")
+           (if (equal (wg w 'raise-on) mt) (error (cat "deleter raised on " (str mt))) nil)
+           (cons (if (equal (wg w 'nil-on) mt) nil t)
+                 (step (wp w 'ran (put (wg w 'ran) mt t)) 'deleter (list fn mt)))))
+  (def dl-release! ((w World) (kind sym) (ptr any) (bytes any)) -> (pair any World)
+    (progn (must (> ptr 0) (cat "release of pointer 0: " (str kind)))
+           (must (member kind '(host mmap mmap-writable arena metal cuda-pool cuda-keepalive quarantine))
+                 (cat "unknown release kind: " (str kind)))
+           (must (null (has (wg w 'gone) ptr)) (cat "buffer released twice: " (str ptr)))
+           (let ((w1 (step (wp w 'gone (put (wg w 'gone) ptr t)) 'release (list kind ptr bytes))))
+             (cons (if (wg w 'release-fail) nil t) w1))))
+  (def dl-alloc! ((w World) (kind sym)) -> (pair any World)
+    (progn (must (member kind '(descriptor pin)) (cat "unknown allocation: " (str kind)))
+           (if (eq (wg w 'alloc-fail) kind)
+             (cons nil (step w 'alloc (list kind)))
+             (let ((id (wg w 'next-mem)))
+               (cons id (step (wp (wp w 'next-mem (+ id 1)) 'mem (put (wg w 'mem) id kind)) 'alloc (list kind)))))))
+  (def dl-dealloc! ((w World) (kind sym) (mem any)) -> World
+    (progn (must (eq (get-or (wg w 'mem) mem nil) kind) (cat "free of a record that is not live: " (str kind)))
+           (step (wp w 'mem (del (wg w 'mem) mem)) 'dealloc (list kind))))
+  (def dl-pin-library! ((w World)) -> World (step w 'pin-library nil))
+  (def dl-keepalive! ((w World)) -> (pair any World)
+    (cons (if (wg w 'keep-fail) nil t) (step w 'keepalive nil)))
+  (def dl-abort-capture! ((w World)) -> (pair any World)
+    (cons (wg w 'abort) (step w 'abort nil)))
+  (def dl-destroy-prepare! ((w World) (abandon any)) -> World (step w 'prepare (list abandon)))
+  (def dl-destroy-finish! ((w World) (abandon any)) -> World (step w 'finish (list abandon)))
+  (def dl-dyn-emb-free! ((w World) (h any)) -> (pair any World)
+    (cons (if (member h (wg w 'dyn)) t nil) (step w 'dyn (list h)))))
+
+;; ---- fixtures and call wrappers ----
+
+;; A CUDA session on device 2 with private stream 4096 and handle seed 10, so the first handle is known.
+(def- gpu () -> any (m/dlpack-cuda-session 2 10 4096 nil))
+
+;; A CPU session with the same seed.
+(def- cpu () -> any (m/dlpack-cpu-session 10 nil))
+
+;; Writes one host-owned session flag.
+(def- upd ((s any) (k sym) (v any)) -> any (m/dlpack-session-update s (list (cons k v))))
+
+;; Writes several host-owned session flags.
+(def- upds ((s any) (kvs any)) -> any (m/dlpack-session-update s kvs))
+
+;; Each wrapper below turns the three values of a public call into one list of reply, session and mock.
+(def- wrap ((s any) (d World) (dt int) (ptr int) (n int)) -> any
+  (bind (r s1 d1) (m/dlpack-wrap-cuda s d dt ptr n) (list r s1 d1)))
+
+;; Rebinds an external handle.
+(def- rebind ((s any) (d World) (h int) (ptr int) (n int)) -> any
+  (bind (r s1 d1) (m/dlpack-rebind-cuda s d h ptr n) (list r s1 d1)))
+
+;; Imports a managed tensor.
+(def- imp ((s any) (d World) (mt any) (take int)) -> any
+  (bind (r s1 d1) (m/dlpack-from-dlpack s d mt take) (list r s1 d1)))
+
+;; Adopts or restores a stream.
+(def- set-stream ((s any) (d World) (target int)) -> any
+  (bind (r s1 d1) (m/dlpack-set-stream s d target) (list r s1 d1)))
+
+;; Reads the active stream.
+(def- get-stream ((s any) (d World)) -> any
+  (bind (r s1 d1) (m/dlpack-get-stream s d) (list r s1 d1)))
+
+;; Views a tensor.
+(def- view ((s any) (d World) (h int)) -> any
+  (bind (r s1 d1) (m/dlpack-tensor-view s d h) (list r s1 d1)))
+
+;; Reads a CPU tensor's pointer.
+(def- tptr ((s any) (d World) (h int)) -> any
+  (bind (r s1 d1) (m/dlpack-tensor-ptr s d h) (list r s1 d1)))
+
+;; Exports a tensor.
+(def- export ((s any) (d World) (h int) (ndim int) (shape any)) -> any
+  (bind (r s1 d1) (m/dlpack-export s d h ndim shape) (list r s1 d1)))
+
+;; Runs an export's deleter.
+(def- release-export ((s any) (d World) (xid int)) -> any
+  (bind (r s1 d1) (m/dlpack-export-release s d xid) (list r s1 d1)))
+
+;; Frees a handle.
+(def- free-h ((s any) (d World) (h int)) -> any (!try)
+  (bind (r s1 d1) (m/dlpack-free s d h) (list r s1 d1)))
+
+;; Reads session stats.
+(def- stats ((s any) (d World)) -> any
+  (bind (r s1 d1) (m/dlpack-stats s d) (list r s1 d1)))
+
+;; Destroys the session.
+(def- destroy ((s any) (d World)) -> any (!try)
+  (bind (r s1 d1) (m/dlpack-destroy s d) (list r s1 d1)))
+
+;; The reply, session and mock of a call.
+(def- reply ((x any)) -> any (car x))
+
+;; The session after a call.
+(def- sess ((x any)) -> any (nth 1 x))
+
+;; The mock after a call.
+(def- drv ((x any)) -> World (nth 2 x))
+
+;; The payload of a successful call.
+(def- pay ((x any)) -> any (cdr (car x)))
+
+;; The whole driver log in order.
+(def- steps ((d World)) -> any (reverse (wg d 'log)))
+
+;; Log entries with the given head.
+(def- only ((xs any) (k sym)) -> any
+  (cond ((null xs) nil) ((eq (car (car xs)) k) (cons (car xs) (only (cdr xs) k))) (t (only (cdr xs) k))))
+
+;; Calls of one kind, in order.
+(def- calls ((d World) (k sym)) -> any (only (steps d) k))
+
+;; An error reply.
+(def- er ((code int) (msg str)) -> any (list 'err code msg))
+
+;; The poison refusal.
+(def- poisoned () -> any (er -10 "ERR_SESSION_POISONED session is poisoned"))
+
+;; The stale-handle refusal.
+(def- stale () -> any (er -7 "ERR_STALE_HANDLE stale handle"))
+
+;; The refusal of a readback whose sync did not finish, poisoned or not.
+(def- sync-lost () -> any (er -10 "ERR_SESSION_POISONED cuStreamSynchronize before download failed"))
+
+;; A DLDataType from its three fields.
+(def- dt3 ((c int) (b int) (l int)) -> any (m/make-dltype c b l))
+
+;; A single-lane DLDataType.
+(def- dt2 ((c int) (b int)) -> any (dt3 c b 1))
+
+;; F32, the dtype most fixtures use.
+(def- f32 () -> any (dt2 2 32))
+
+;; A DLTensor with every field spelled out.
+(def- tens ((data int) (dev int) (id int) (nd int) (dt any) (shape any) (strides any) (off int)) -> any
+  (m/make-dltensor data dev id nd dt shape strides off))
+
+;; A contiguous f32 tensor on CUDA device 2.
+(def- gt ((data int) (shape any)) -> any (tens data 2 2 (length shape) (f32) shape nil 0))
+
+;; A contiguous f32 tensor on the CPU.
+(def- ct ((data int) (shape any)) -> any (tens data 1 0 (length shape) (f32) shape nil 0))
+
+;; A managed tensor at address 7001 with deleter 77 and manager context 5001.
+(def- mgd ((t1 any)) -> any (m/make-dlmanaged 7001 t1 5001 77))
+
+;; A second managed tensor at address 7002 with its own deleter and the same manager context, as a producer
+;; that exports several tensors from one arena makes them.
+(def- mgd2 ((t1 any)) -> any (m/make-dlmanaged 7002 t1 5001 78))
+
+;; Registers an owned tensor, returning (reply session).
+(def- own ((s any) (dt int) (n int) (ptr int) (alloc int) (flags any)) -> any
+  (m/dlpack-register-owned s dt n ptr alloc flags))
+
+;; The handle an owned registration made.
+(def- own-h ((x any)) -> int (cdr (car x)))
+
+;; ---- checks ----
+
+;; Stops the test unless got equals want, and returns 1 for the count.
+(def- same ((name str) (got any) (want any)) -> i64
+  (progn (must (equal got want) (cat name "\n  got  " (format-sexp got) "\n  want " (format-sexp want))) 1))
+
+;; Sum of the counts.
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; Checks every (input . want) row of a dtype table.
+;; A counter of the session after a call.
+(def- cnt ((x any) (k sym)) -> any (cdr (assoc k (m/dlpack-counters (sess x)))))
+
+(def- dtype-rows ((xs any)) -> i64
+  (if (null xs)
+    0
+    (fx+ (same (cat "dtype " (format-sexp (car (car xs))))
+               (m/dlpack-rt-dtype (dt3 (nth 0 (car (car xs))) (nth 1 (car (car xs))) (nth 2 (car (car xs)))))
+               (cdr (car xs)))
+         (dtype-rows (cdr xs)))))
+
+;; The fields of an exported DLDataType, or nil.
+(def- dl-fields ((dt int)) -> any
+  (let ((t1 (m/dlpack-dl-dtype dt)))
+    (if (null t1) nil (list (m/dltype-code t1) (m/dltype-bits t1) (m/dltype-lanes t1)))))
+
+;; Checks every (dtype . fields) row of the export table, and that each one imports back.
+(def- export-dtype-rows ((xs any)) -> i64
+  (if (null xs)
+    0
+    (fx+ (fx+ (same "export dtype" (dl-fields (car (car xs))) (cdr (car xs)))
+              (same "dtype round trip" (m/dlpack-rt-dtype (m/dlpack-dl-dtype (car (car xs)))) (car (car xs))))
+         (export-dtype-rows (cdr xs)))))
+
+;; Ten dtypes exist, and everything near them in the DLPack space does not.
+(def- t-dtypes () -> i64
+  (total
+    (list (same "abi" (list (m/dlpack-abi-version) (m/dlpack-ffi-abi-version) (m/dlpack-stream-restore))
+                '(1 1 18446744073709551615))
+          (same "status codes" (list (m/dlpack-status 'ok) (m/dlpack-status 'inval) (m/dlpack-status 'stale)
+                                     (m/dlpack-status 'dtype) (m/dlpack-status 'unsupported)
+                                     (m/dlpack-status 'poisoned) (m/dlpack-status 'cuda) (m/dlpack-status 'oom))
+                '(0 -1 -7 -8 -9 -10 -11 -6))
+          (dtype-rows '(((2 32 1) . 0) ((2 64 1) . 1) ((0 32 1) . 2) ((1 32 1) . 3) ((0 64 1) . 4)
+                        ((1 64 1) . 5) ((6 8 1) . 6) ((2 16 1) . 7) ((4 16 1) . 8) ((1 8 1) . 9)))
+          (dtype-rows '(((0 8 1)) ((0 16 1)) ((1 16 1)) ((8 8 1)) ((10 8 1)) ((12 8 1)) ((7 8 1))
+                        ((5 64 1)) ((5 128 1)) ((6 1 1)) ((3 64 1)) ((2 8 1)) ((2 128 1)) ((4 32 1))
+                        ((0 128 1)) ((1 128 1)) ((2 32 2)) ((2 32 0)) ((2 32 4)) ((258 32 1))
+                        ((2 288 1)) ((2 32 65537)) ((2 32 -1)) ((0 0 1)) ((255 255 1))))
+          (export-dtype-rows '((0 2 32 1) (1 2 64 1) (2 0 32 1) (3 1 32 1) (4 0 64 1) (5 1 64 1)
+                               (6 6 8 1) (7 2 16 1) (8 4 16 1) (9 1 8 1)))
+          (same "unknown export dtype" (dl-fields 10) nil)
+          (same "negative export dtype" (dl-fields -1) nil)
+          (same "element sizes" (list (m/dlpack-dtype-size 0) (m/dlpack-dtype-size 1) (m/dlpack-dtype-size 2)
+                                      (m/dlpack-dtype-size 3) (m/dlpack-dtype-size 4) (m/dlpack-dtype-size 5)
+                                      (m/dlpack-dtype-size 6) (m/dlpack-dtype-size 7) (m/dlpack-dtype-size 8)
+                                      (m/dlpack-dtype-size 9) (m/dlpack-dtype-size 10))
+                '(4 8 4 4 8 8 1 2 2 1 0)))))
+
+;; Buffer sizes at both ends of the address space, caller plan buffers, and overlap.
+(def- t-buffers () -> i64
+  (total
+    (list (same "plain" (m/dlpack-buf-bytes 0 10 4096) 40)
+          (same "high address" (m/dlpack-buf-bytes 1 16 4611686018427387904) 128)
+          (same "top of the space" (m/dlpack-buf-bytes 9 506 18446744073709551109) 506)
+          (same "one byte too far" (m/dlpack-buf-bytes 9 507 18446744073709551109) -5)
+          (same "end at 2^64 refused" (m/dlpack-buf-bytes 9 4 18446744073709551612) -5)
+          (same "end at 2^64-1" (m/dlpack-buf-bytes 9 3 18446744073709551612) 3)
+          (same "64 GiB exactly" (m/dlpack-buf-bytes 1 8589934592 4096) 68719476736)
+          (same "past 64 GiB" (m/dlpack-buf-bytes 1 8589934593 4096) -2)
+          (same "element cap" (m/dlpack-buf-bytes 9 68719476737 4096) -2)
+          (same "empty at NULL" (m/dlpack-buf-bytes 0 0 0) 0)
+          (same "empty misaligned" (m/dlpack-buf-bytes 1 0 4097) 0)
+          (same "empty at the top" (m/dlpack-buf-bytes 0 0 18446744073709551615) 0)
+          (same "NULL" (m/dlpack-buf-bytes 0 1 0) -3)
+          (same "misaligned" (m/dlpack-buf-bytes 1 1 4097) -4)
+          (same "bool needs no alignment" (m/dlpack-buf-bytes 6 3 4097) 3)
+          (same "negative numel" (m/dlpack-buf-bytes 0 -1 4096) -1)
+          (same "bad dtype" (m/dlpack-buf-bytes 10 1 4096) -1)
+          (same "negative dtype" (m/dlpack-buf-bytes -1 1 4096) -1)
+          (same "address past u64" (m/dlpack-buf-bytes 0 1 18446744073709551616) -1)
+          (same "negative address" (m/dlpack-buf-bytes 0 1 -4096) -1)
+          (same "plan buffers aliased"
+                (m/dlpack-validate-ptr-args "input" (list (m/make-dlptrarg 4096 10 0 4294967295)
+                                                          (m/make-dlptrarg 4096 10 0 1)
+                                                          (m/make-dlptrarg 0 0 9 0)))
+                '(ok 40 40 0))
+          (same "plan buffer refusal names its index"
+                (m/dlpack-validate-ptr-args "output" (list (m/make-dlptrarg 4096 1 0 0)
+                                                           (m/make-dlptrarg 8192 1 0 0)
+                                                           (m/make-dlptrarg 0 5 0 0)))
+                (er -1 "ERR_INVALID_ARG NULL pointer on output[2]"))
+          (same "plan buffer overflow"
+                (m/dlpack-validate-ptr-args "input" (list (m/make-dlptrarg 4096 8589934593 1 0)))
+                (er -1 "ERR_INVALID_ARG input[0] byte size overflow"))
+          (same "plan buffer misaligned"
+                (m/dlpack-validate-ptr-args "input" (list (m/make-dlptrarg 4098 1 0 0)))
+                (er -1 "ERR_INVALID_ARG misaligned pointer on input[0]"))
+          (same "plan buffer range"
+                (m/dlpack-validate-ptr-args "output" (list (m/make-dlptrarg 18446744073709551612 4 9 0)))
+                (er -1 "ERR_INVALID_ARG address range overflow on output[0]"))
+          (same "plan buffer dtype"
+                (m/dlpack-validate-ptr-args "input" (list (m/make-dlptrarg 4096 1 42 0)))
+                (er -1 "ERR_INVALID_ARG bad input[0] dtype or numel"))
+          (same "too many plan buffers" (m/dlpack-validate-ptr-args "input" (repeat-arg 4097 nil))
+                (er -1 "ERR_INVALID_ARG plan IO count out of range"))
+          (same "overlap" (list (m/dlpack-ranges-overlap-p 4096 40 4135 40)
+                                (m/dlpack-ranges-overlap-p 4096 40 4136 40)
+                                (m/dlpack-ranges-overlap-p 4135 40 4096 40)
+                                (m/dlpack-ranges-overlap-p 4136 40 4096 40)
+                                (m/dlpack-ranges-overlap-p 0 40 0 40)
+                                (m/dlpack-ranges-overlap-p 4096 0 4096 40)
+                                (m/dlpack-ranges-overlap-p 18446744073709551109 506 18446744073709551614 1)
+                                (m/dlpack-ranges-overlap-p 4096 40 4096 40))
+                (list t nil t nil nil nil t t)))))
+
+;; n identical caller buffers.
+(def- repeat-arg ((n int) (acc any)) -> any
+  (if (= n 0) acc (repeat-arg (- n 1) (cons (m/make-dlptrarg 4096 1 0 0) acc))))
+
+;; Descriptor validation, including the shapes a copying importer would have accepted.
+(def- t-descriptors () -> i64
+  (let ((chk (lambda (t1) (m/dlpack-check-tensor t1))))
+    (total
+      (list (same "scalar" (chk (tens 4096 2 2 0 (f32) nil nil 0)) '(ok 0 1))
+            (same "eight dims" (chk (gt 4096 '(1 2 1 2 1 2 1 2))) '(ok 0 16))
+            (same "nine dims" (chk (gt 4096 '(1 1 1 1 1 1 1 1 1)))
+                  (er -1 "ERR_INVALID_ARG invalid DLPack ndim or shape"))
+            (same "negative ndim" (chk (tens 4096 2 2 -1 (f32) nil nil 0))
+                  (er -1 "ERR_INVALID_ARG invalid DLPack ndim or shape"))
+            (same "NULL shape" (chk (tens 4096 2 2 2 (f32) nil nil 0))
+                  (er -1 "ERR_INVALID_ARG invalid DLPack ndim or shape"))
+            (same "shape length" (chk (tens 4096 2 2 3 (f32) '(2 2) nil 0))
+                  (er -1 "ERR_INVALID_ARG invalid DLPack ndim or shape"))
+            (same "ndim before dtype" (chk (tens 4096 2 2 9 (dt2 0 8) nil nil 0))
+                  (er -1 "ERR_INVALID_ARG invalid DLPack ndim or shape"))
+            (same "dtype before shape" (chk (tens 4096 2 2 1 (dt2 0 8) '(-1) nil 0))
+                  (er -8 "ERR_BAD_DTYPE unsupported DLPack dtype"))
+            (same "negative dim" (chk (gt 4096 '(2 -1))) (er -1 "ERR_INVALID_ARG negative or overflowing DLPack shape"))
+            (same "shape past i64" (chk (gt 4096 '(2147483648 2147483648 2147483648)))
+                  (er -1 "ERR_INVALID_ARG negative or overflowing DLPack shape"))
+            (same "huge but representable" (chk (gt 4096 '(1073741824 2147483648))) '(ok 0 2305843009213693952))
+            (same "zero shields the rest" (chk (gt 4096 '(0 4611686018427387904 4611686018427387904))) '(ok 0 0))
+            (same "overflow before the zero" (chk (gt 4096 '(4611686018427387904 2 0)))
+                  (er -1 "ERR_INVALID_ARG negative or overflowing DLPack shape"))
+            (same "compact strides" (chk (tens 4096 2 2 3 (f32) '(2 3 4) '(12 4 1) 0)) '(ok 0 24))
+            (same "transposed" (chk (tens 4096 2 2 2 (f32) '(2 3) '(1 2) 0))
+                  (er -9 "ERR_UNSUPPORTED non-contiguous DLPack tensor"))
+            (same "padded" (chk (tens 4096 2 2 2 (f32) '(2 3) '(8 1) 0))
+                  (er -9 "ERR_UNSUPPORTED non-contiguous DLPack tensor"))
+            (same "zero stride" (chk (tens 4096 2 2 2 (f32) '(2 3) '(0 1) 0))
+                  (er -9 "ERR_UNSUPPORTED non-contiguous DLPack tensor"))
+            (same "negative stride" (chk (tens 4096 2 2 1 (f32) '(4) '(-1) 0))
+                  (er -9 "ERR_UNSUPPORTED non-contiguous DLPack tensor"))
+            (same "a dim of 1 carries anything" (chk (tens 4096 2 2 3 (f32) '(2 1 4) '(4 -999 1) 0)) '(ok 0 8))
+            (same "empty ignores strides" (chk (tens 0 2 2 2 (f32) '(0 3) '(7 7) 0)) '(ok 0 0))
+            (same "stride length" (chk (tens 4096 2 2 2 (f32) '(2 3) '(3) 0))
+                  (er -9 "ERR_UNSUPPORTED non-contiguous DLPack tensor"))
+            (same "admit" (m/dlpack-admit-tensor 4096 16 0 4) '(ok . 4112))
+            (same "NULL base with an offset" (m/dlpack-admit-tensor 0 4096 0 4)
+                  (er -1 "ERR_INVALID_ARG NULL DLPack data pointer"))
+            (same "empty at NULL with an offset" (m/dlpack-admit-tensor 0 4097 0 0) '(ok . 4097))
+            (same "offset wrap" (m/dlpack-admit-tensor 18446744073709551600 16 9 1)
+                  (er -1 "ERR_INVALID_ARG DLPack byte_offset overflow"))
+            (same "empty offset wrap" (m/dlpack-admit-tensor 18446744073709551600 16 9 0)
+                  (er -1 "ERR_INVALID_ARG DLPack byte_offset overflow"))
+            (same "offset breaks alignment" (m/dlpack-admit-tensor 4096 2 0 4)
+                  (er -1 "ERR_INVALID_ARG misaligned DLPack data pointer"))
+            (same "offset fixes alignment" (m/dlpack-admit-tensor 4098 2 0 4) '(ok . 4100))))))
+
+;; The export plan in its C precedence, including combinations no single slot can produce.
+(def- t-export-plan () -> i64
+  (let ((p1 (lambda (dt n flags nd shape) (m/dlpack-export-plan dt n flags nd shape))))
+    (total
+      (list (same "scalar" (p1 0 1 nil 0 nil) '(ok nil))
+            (same "NULL shape is numel" (p1 0 24 nil 1 nil) '(ok (24)))
+            (same "reshape" (p1 0 24 nil 3 '(2 3 4)) '(ok (2 3 4)))
+            (same "empty" (p1 0 0 nil 2 '(0 5)) '(ok (0 5)))
+            (same "shape carrier first" (p1 99 0 '(readonly) 9 nil)
+                  (er -1 "ERR_INVALID_ARG invalid DLPack export shape"))
+            (same "dtype before flags" (p1 99 0 '(readonly) 1 nil) (er -8 "ERR_BAD_DTYPE unknown dtype"))
+            (same "readonly first" (p1 0 1 '(readonly arena metal external) 1 nil)
+                  (er -9 "ERR_INVALID_ARG read-only mappings cannot be exported as DLPack"))
+            (same "arena next" (p1 0 1 '(arena metal external) 1 nil)
+                  (er -9 "ERR_INVALID_ARG plan scratch-arena tensors cannot be exported"))
+            (same "metal next" (p1 0 1 '(metal external) 1 nil)
+                  (er -9 "ERR_INVALID_ARG Metal tensors cannot be exported as DLPack"))
+            (same "external last" (p1 0 1 '(external) 1 nil)
+                  (er -9 "ERR_INVALID_ARG external tensors cannot be re-exported as DLPack"))
+            (same "negative" (p1 0 0 nil 2 '(-1 0)) (er -1 "ERR_INVALID_ARG negative or overflowing shape"))
+            (same "overflowing" (p1 0 0 nil 3 '(2147483648 2147483648 2147483648))
+                  (er -1 "ERR_INVALID_ARG negative or overflowing shape"))
+            (same "product" (p1 0 24 nil 2 '(2 3))
+                  (er -1 "ERR_INVALID_ARG shape product 6 != numel 24"))
+            (same "refs before strides" (p1 1 0 '(refs-full) 2 '(0 4611686018427387904))
+                  (er -4 "ERR_TOO_LARGE too many live DLPack exports of one tensor"))
+            (same "stride overflow" (p1 1 0 nil 2 '(0 4611686018427387904))
+                  (er -1 "ERR_INVALID_ARG compact strides of the shape overflow int64"))
+            (same "zero last is fine" (p1 1 0 nil 2 '(4611686018427387904 0))
+                  '(ok (4611686018427387904 0)))
+            (same "scalar of many" (p1 0 5 nil 0 nil) (er -1 "ERR_INVALID_ARG shape product 1 != numel 5"))))))
+
+;; ---- import, wrap and rebind ----
+
+;; Every refused device type on one session, with no deleter ever running.
+(def- device-rows ((s any) (types any)) -> i64
+  (if (null types)
+    0
+    (let ((x (imp s (world) (mgd (tens 4096 (car types) 2 1 (f32) '(4) nil 0)) 1)))
+      (fx+ (fx+ (same (cat "device " (str (car types))) (reply x)
+                      (er -9 "ERR_UNSUPPORTED DLPack device mismatch"))
+                (same "no deleter on a device refusal" (calls (drv x) 'deleter) nil))
+           (device-rows s (cdr types))))))
+
+;; A first import, the accounting it makes, and the calls it needed.
+(def- t-import-basic () -> i64
+  (let* ((x (imp (gpu) (world) (mgd (gt 4611686018427387904 '(2 3))) 1))
+         (h (pay x))
+         (v (view (sess x) (drv x) h))
+         (vw (pay v)))
+    (total
+      (list (same "first handle" h 360449)
+            (same "import binds and stops" (steps (drv x)) '((bind)))
+            (same "view fields" (list (m/dlview-data vw) (m/dlview-dev-ptr vw) (m/dlview-handle vw)
+                                      (m/dlview-numel vw) (m/dlview-nbytes vw) (m/dlview-dtype vw)
+                                      (m/dlview-elem-bytes vw) (m/dlview-device-type vw)
+                                      (m/dlview-device-id vw) (m/dlview-read-only vw) (m/dlview-reserved vw))
+                  (list 0 4611686018427387904 360449 6 24 0 4 2 2 0 0))
+            (same "a CUDA view synchronizes" (steps (drv v)) '((bind) (bind) (join) (cuda-sync 4096)))
+            (same "stats" (pay (stats (sess v) (drv v))) '(1 24 0))
+            (same "peak" (cdr (assoc 'peak-bytes (m/dlpack-counters (sess v)))) 24)
+            (same "error buffer clear" (m/dlpack-last-error (sess v)) "")
+            (same "offset import"
+                  (let ((y (imp (gpu) (world) (mgd (tens 4096 2 2 1 (f32) '(4) nil 16)) 1)))
+                    (m/dlview-dev-ptr (pay (view (sess y) (drv y) (pay y)))))
+                  4112)
+            (same "cpu device id ignored" (car (reply (imp (cpu) (world) (mgd (tens 4096 1 999 1 (f32) '(4) nil 0)) 1))) 'ok)
+            (same "cuda device id"
+                  (reply (imp (gpu) (world) (mgd (tens 4096 2 3 1 (f32) '(4) nil 0)) 1))
+                  (er -9 "ERR_UNSUPPORTED DLPack CUDA device_id mismatch"))
+            (same "scalar import" (let ((y (imp (cpu) (world) (mgd (tens 4096 1 0 0 (f32) nil nil 0)) 1)))
+                                    (pay (stats (sess y) (drv y))))
+                  '(1 4 0))
+            (same "empty import at NULL"
+                  (let* ((y (imp (cpu) (world) (mgd (tens 0 1 0 2 (f32) '(0 3) '(7 7) 0)) 1))
+                         (p1 (tptr (sess y) (drv y) (pay y))))
+                    (list (pay p1) (pay (stats (sess y) (drv y)))))
+                  '((0 0 0) (1 0 0)))))))
+
+;; Device types, refusal order, and ownership on every failed import.
+(def- t-import-refusals () -> i64 (!try)
+  (total
+    (list (device-rows (gpu) '(1 3 13 4 7 8 10 11 12 14 0 -1))
+          (device-rows (cpu) '(2 3 13 4 10 0 -1))
+          (same "descriptor beats poison"
+                (reply (imp (upd (gpu) 'poisoned t) (world) (mgd (tens 4096 2 2 1 (dt2 0 8) '(4) nil 0)) 1))
+                (er -8 "ERR_BAD_DTYPE unsupported DLPack dtype"))
+          (same "descriptor beats closed"
+                (let ((x (destroy (cpu) (world))))
+                  (reply (imp (sess x) (drv x) (mgd (gt 4096 '(2 -1))) 1)))
+                (er -1 "ERR_INVALID_ARG negative or overflowing DLPack shape"))
+          (same "a good descriptor meets poison"
+                (let ((x (imp (upd (gpu) 'poisoned t) (world) (mgd (gt 4096 '(4))) 1)))
+                  (list (reply x) (steps (drv x))))
+                (list (poisoned) '((bind))))
+          (same "NULL data" (reply (imp (gpu) (world) (mgd (gt 0 '(4))) 1))
+                (er -1 "ERR_INVALID_ARG NULL DLPack data pointer"))
+          (same "too large shares the bad numel message"
+                (let ((x (imp (gpu) (world) (mgd (gt 4096 '(1073741824 2147483648))) 1)))
+                  (list (reply x) (calls (drv x) 'deleter)))
+                (list (er -1 "ERR_INVALID_ARG bad external tensor dtype or numel") nil))
+          (same "range overflow"
+                (reply (imp (gpu) (world) (mgd (tens 18446744073709551612 2 2 1 (dt2 1 8) '(4) nil 0)) 1))
+                (er -1 "ERR_INVALID_ARG external tensor address range overflow"))
+          (same "full table"
+                (let ((x (imp (upd (gpu) 'last-new 32767) (world) (mgd (gt 4096 '(4))) 1)))
+                  (list (reply x) (calls (drv x) 'deleter)))
+                (list (er -6 "ERR_OOM slot table full") nil))
+          (same "buffer before the full table"
+                (reply (imp (upd (gpu) 'last-new 32767) (world) (mgd (gt 4098 '(4))) 1))
+                (er -1 "ERR_INVALID_ARG misaligned DLPack data pointer"))
+          (same "error buffer holds the refusal"
+                (m/dlpack-last-error (sess (imp (gpu) (world) (mgd (gt 0 '(4))) 1)))
+                "ERR_INVALID_ARG NULL DLPack data pointer")
+          (same "a later success clears it"
+                (let ((x (imp (gpu) (world) (mgd (gt 0 '(4))) 1)))
+                  (m/dlpack-last-error (sess (imp (sess x) (drv x) (mgd (gt 4096 '(4))) 1))))
+                ""))))
+
+;; Wrap, rebind, aliasing and capture, which refuses none of the three.
+(def- t-wrap-rebind () -> i64 (!try)
+  (let* ((x (wrap (gpu) (world) 0 4096 10))
+         (h (pay x))
+         (y (rebind (sess x) (drv x) h 8192 4))
+         (z (view (sess y) (drv y) h)))
+    (total
+      (list (same "rebound" (list (m/dlview-dev-ptr (pay z)) (m/dlview-numel (pay z)) (pay (stats (sess z) (drv z))))
+                  '(8192 4 (1 16 0)))
+            (same "peak keeps the larger binding" (cdr (assoc 'peak-bytes (m/dlpack-counters (sess z)))) 40)
+            (same "dtype beats poison" (reply (wrap (upd (gpu) 'poisoned t) (world) 10 4096 1))
+                  (er -8 "ERR_BAD_DTYPE unknown dtype"))
+            (same "cpu session" (reply (wrap (cpu) (world) 0 4096 1))
+                  (er -9 "ERR_UNSUPPORTED wrap_cuda requires a CUDA session"))
+            (same "poison before the cpu refusal" (reply (wrap (upd (cpu) 'poisoned t) (world) 0 4096 1)) (poisoned))
+            (same "capture allows wrap" (car (reply (wrap (upd (gpu) 'capturing t) (world) 0 4096 1))) 'ok)
+            (same "capture allows import" (car (reply (imp (upd (gpu) 'capturing t) (world) (mgd (gt 4096 '(4))) 1))) 'ok)
+            (same "capture allows rebind"
+                  (let ((a (wrap (gpu) (world) 0 4096 4)))
+                    (car (reply (rebind (upd (sess a) 'capturing t) (drv a) (pay a) 8192 4))))
+                  'ok)
+            (same "empty wrap at NULL" (car (reply (wrap (gpu) (world) 0 0 0))) 'ok)
+            (same "wrap misaligned" (reply (wrap (gpu) (world) 0 4098 1))
+                  (er -1 "ERR_INVALID_ARG misaligned external tensor pointer"))
+            (same "rebind misaligned"
+                  (let ((a (wrap (gpu) (world) 0 4096 4))) (reply (rebind (sess a) (drv a) (pay a) 4098 4)))
+                  (er -1 "ERR_INVALID_ARG misaligned dev_ptr"))
+            (same "rebind NULL"
+                  (let ((a (wrap (gpu) (world) 0 4096 4))) (reply (rebind (sess a) (drv a) (pay a) 0 4)))
+                  (er -1 "ERR_INVALID_ARG NULL dev_ptr with nonzero numel"))
+            (same "rebind refused buffer leaves the binding"
+                  (let* ((a (wrap (gpu) (world) 0 4096 4))
+                         (b (rebind (sess a) (drv a) (pay a) 4098 9)))
+                    (list (m/dlview-dev-ptr (pay (view (sess b) (drv b) (pay a)))) (pay (stats (sess b) (drv b)))))
+                  '(4096 (1 16 0)))
+            (same "a view cannot be rebound larger"
+                  (let ((a (own (gpu) 0 10 4096 0 '(cuda view))))
+                    (list (reply (rebind (sess a) (world) (own-h a) 8192 11))
+                          (m/dlview-nbytes (pay (view (sess a) (world) (own-h a))))))
+                  (list (er -1 "ERR_INVALID_ARG cannot rebind a view to a larger size") 40))
+            (same "a view may be rebound smaller, and its bytes are still none"
+                  (let* ((a (own (gpu) 0 10 4096 0 '(cuda view)))
+                         (b (rebind (sess a) (world) (own-h a) 8192 4)))
+                    (list (car (reply b)) (pay (stats (sess b) (drv b)))
+                          (m/dlview-dev-ptr (pay (view (sess b) (drv b) (own-h a))))))
+                  '(ok (1 0 0) 8192))
+            (same "rebind an owned slot"
+                  (let ((a (own (gpu) 0 4 4096 64 '(cuda))))
+                    (reply (rebind (sess a) (world) (own-h a) 8192 4)))
+                  (er -1 "ERR_INVALID_ARG handle is not a rebindable external CUDA slot"))
+            (same "rebind a deleter slot"
+                  (let ((a (imp (gpu) (world) (mgd (gt 4096 '(4))) 1)))
+                    (reply (rebind (sess a) (drv a) (pay a) 8192 4)))
+                  (er -1 "ERR_INVALID_ARG handle is not a rebindable external CUDA slot"))
+            (same "rebind a borrowed import"
+                  (let ((a (imp (gpu) (world) (mgd (gt 4096 '(4))) 0)))
+                    (car (reply (rebind (sess a) (drv a) (pay a) 8192 4))))
+                  'ok)
+            (same "rebind a NULL-deleter import"
+                  (let ((a (imp (gpu) (world) (m/make-dlmanaged 7001 (gt 4096 '(4)) 5001 nil) 1)))
+                    (car (reply (rebind (sess a) (drv a) (pay a) 8192 4))))
+                  'ok)
+            (same "rebind a cpu external"
+                  (let ((a (imp (cpu) (world) (mgd (ct 4096 '(4))) 0)))
+                    (reply (rebind (sess a) (drv a) (pay a) 8192 4)))
+                  (er -1 "ERR_INVALID_ARG handle is not a rebindable external CUDA slot"))
+            (same "rebind handle 0" (reply (rebind (gpu) (world) 0 8192 4)) (stale))
+            (same "aliased imports"
+                  (let* ((a (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                         (b (imp (sess a) (drv a) (mgd2 (gt 4096 '(4))) 1))
+                         (c (free-h (sess b) (drv b) (pay a))))
+                    (list (calls (drv c) 'deleter) (pay (stats (sess c) (drv c)))
+                          (car (reply (view (sess c) (drv c) (pay b))))))
+                  '(((deleter 77 7001)) (1 16 0) ok))))))
+
+;; ---- handles, views and the session gates ----
+
+;; Handle generations, optimizer states, readback syncs and the error buffer.
+(def- t-handles () -> i64 (!try)
+  (let* ((a (own (gpu) 0 4 4096 64 '(cuda)))
+         (h (own-h a))
+         (b (free-h (sess a) (world) h))
+         (c (own (sess b) 0 4 8192 64 '(cuda))))
+    (total
+      (list (same "owned free pools the buffer" (calls (drv b) 'release) '((release cuda-pool 4096 64)))
+            (same "recycled slot, generation advanced twice" (own-h c) 425985)
+            (same "stale generation" (reply (view (sess c) (drv b) h)) (stale))
+            (same "double free" (reply (free-h (sess c) (drv b) h)) (stale))
+            (same "handle 0" (reply (view (gpu) (world) 0)) (stale))
+            (same "slot 0" (reply (view (gpu) (world) 360448)) (stale))
+            (same "generation 0" (reply (view (gpu) (world) 1)) (stale))
+            (same "past u64" (reply (view (gpu) (world) 18446744073709551616)) (stale))
+            (same "negative handle" (reply (view (gpu) (world) -1)) (stale))
+            (same "unknown slot" (reply (view (gpu) (world) 360500)) (stale))
+            (same "optim state is not a tensor"
+                  (let ((x (own (gpu) 0 64 4096 256 '(cuda optim))))
+                    (reply (view (sess x) (world) (own-h x))))
+                  (stale))
+            (same "optim state still stamped"
+                  (let* ((x (own (upds (gpu) (list (cons 'comp-epoch 9))) 0 64 4096 256 '(cuda optim)))
+                         (y (view (sess x) (world) (own-h x))))
+                    (get (m/dlpack-peek (sess y) (own-h x)) 'last-use))
+                  9)
+            (same "optim state frees"
+                  (let ((x (own (gpu) 0 64 4096 256 '(cuda optim))))
+                    (car (reply (free-h (sess x) (world) (own-h x)))))
+                  'ok)
+            (same "cpu view needs no sync"
+                  (let* ((x (own (cpu) 0 4 4096 64 nil)) (y (view (sess x) (world) (own-h x))))
+                    (list (steps (drv y)) (m/dlview-data (pay y)) (m/dlview-device-type (pay y))))
+                  '(nil 4096 1))
+            (same "cpu slot in a cuda session views during capture"
+                  (let ((x (own (gpu) 0 4 4096 64 nil)))
+                    (car (reply (view (upd (sess x) 'capturing t) (world) (own-h x)))))
+                  'ok)
+            (same "capture refuses a cuda view"
+                  (let ((x (own (gpu) 0 4 4096 64 '(cuda))))
+                    (reply (view (upd (sess x) 'capturing t) (world) (own-h x))))
+                  (er -9 "ERR_CAPTURE download is not allowed during CUDA Graph capture"))
+            (same "readback sync failure poisons"
+                  (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                         (y (view (sess x) (fault (world) 'cuda-sync-fail t) (own-h x))))
+                    (list (reply y) (cdr (assoc 'poisoned (m/dlpack-counters (sess y))))))
+                  (list (er -10 "ERR_SESSION_POISONED cuStreamSynchronize before download failed") t))
+            (same "a capture outside the runtime does not poison"
+                  (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                         (v (view (sess x) (fault (world) 'cuda-sync-cap t) (own-h x)))
+                         (w (view (sess v) (fault (drv v) 'cuda-sync-cap nil) (own-h x))))
+                    (list (reply v) (cnt v 'poisoned) (car (reply w)) (cnt w 'poisoned)))
+                  (list (sync-lost) nil 'ok nil))
+            (same "join failure short-circuits the sync"
+                  (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                         (y (view (sess x) (fault (world) 'join-fail t) (own-h x))))
+                    (steps (drv y)))
+                  '((bind) (join)))
+            (same "tensor ptr on cuda"
+                  (let ((x (own (gpu) 0 4 4096 64 '(cuda)))) (reply (tptr (sess x) (world) (own-h x))))
+                  (er -9 "ERR_UNSUPPORTED_BACKEND tensor lives on a CUDA device; use alien_ml_ffi_tensor_view"))
+            (same "readonly view"
+                  (let* ((x (own (cpu) 0 4 4096 64 '(mmap))) (y (view (sess x) (world) (own-h x))))
+                    (m/dlview-read-only (pay y)))
+                  1)
+            (same "writable mmap view"
+                  (let* ((x (own (cpu) 0 4 4096 64 '(mmap mmap-writable))) (y (view (sess x) (world) (own-h x))))
+                    (m/dlview-read-only (pay y)))
+                  0)
+            (same "view slot counts no bytes"
+                  (let ((x (own (gpu) 0 100 4096 0 '(cuda view)))) (pay (stats (sess x) (world))))
+                  '(1 0 0))
+            (same "sync advances the epoch"
+                  (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                         (y (view (sess x) (world) (own-h x)))
+                         (z (view (sess y) (drv y) (own-h x))))
+                    (get (m/dlpack-peek (sess z) (own-h x)) 'last-use))
+                  2)
+            (same "user streams hold the epoch"
+                  (let* ((x (own (upd (gpu) 'user-streams t) 0 4 4096 64 '(cuda)))
+                         (y (view (sess x) (world) (own-h x)))
+                         (z (view (sess y) (drv y) (own-h x))))
+                    (get (m/dlpack-peek (sess z) (own-h x)) 'last-use))
+                  1)))))
+
+;; Poison, shutdown, destruction and context binding, call by call.
+(def- t-gates () -> i64 (!try)
+  (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+         (h (own-h x))
+         (p1 (upd (sess x) 'poisoned t))
+         (shut (m/dlpack-mark-shutdown (sess x))))
+    (total
+      (list (same "poisoned work binds and stops"
+                  (list (reply (view p1 (world) h)) (steps (drv (view p1 (world) h)))
+                        (reply (free-h p1 (world) h)) (reply (rebind p1 (world) h 8192 4))
+                        (reply (set-stream p1 (world) 8192)) (reply (export p1 (world) h 1 nil)))
+                  (list (poisoned) '((bind)) (poisoned) (poisoned) (poisoned) (poisoned)))
+            (same "export ndim beats poison" (reply (export p1 (world) h 9 nil))
+                  (er -1 "ERR_INVALID_ARG ndim must be 0..8 (NULL shape needs ndim 0 or 1)"))
+            (same "poisoned queries still answer"
+                  (list (pay (stats p1 (world))) (pay (get-stream p1 (world))) (steps (drv (stats p1 (world)))))
+                  '((1 16 0) 4096 nil))
+            (same "shutdown refuses work" (reply (view shut (world) h))
+                  (er -3 "ERR_CLOSED session was shut down"))
+            (same "shutdown queries" (list (pay (stats shut (world))) (pay (get-stream shut (world)))) '((1 16 0) 4096))
+            (same "shutdown destroys" (car (reply (destroy shut (world)))) 'ok)
+            (same "destroyed"
+                  (let ((y (destroy (sess x) (world))))
+                    (list (reply (view (sess y) (drv y) h)) (reply (stats (sess y) (drv y)))
+                          (reply (destroy (sess y) (drv y))) (m/dlpack-session-id (sess y))
+                          (m/dlpack-dlpack-stats (sess y))))
+                  (list (er -3 "ERR_CLOSED not a live in-process runtime")
+                        (er -3 "ERR_CLOSED not a live in-process runtime")
+                        (er -3 "ERR_CLOSED not a live in-process runtime") 0 '(0 0 0)))
+            (same "bind failure" (reply (view (sess x) (fault (world) 'bind-fail t) h))
+                  (er -11 "ERR_CUDA cuCtxSetCurrent failed for the session context"))
+            (same "bind failure leaves the error buffer"
+                  (m/dlpack-last-error (sess (view (sess x) (fault (world) 'bind-fail t) h)))
+                  "ERR_CUDA cuCtxSetCurrent failed for the session context")
+            (same "destroy tolerates a lost context"
+                  (let ((y (destroy (sess x) (fault (world) 'bind-fail t))))
+                    (list (car (reply y)) (calls (drv y) 'prepare) (calls (drv y) 'finish)))
+                  '(ok ((prepare t)) ((finish t))))
+            (same "dlpack stats keep the error buffer"
+                  (let ((y (view (sess x) (world) 0)))
+                    (list (m/dlpack-dlpack-stats (sess y)) (m/dlpack-last-error (sess y))))
+                  '((0 0 0) "ERR_STALE_HANDLE stale handle"))
+            (same "a query clears the error buffer"
+                  (m/dlpack-last-error (sess (stats (sess (view (sess x) (world) 0)) (world)))) "")
+            (same "dynamic embedding frees first"
+                  (let ((y (free-h (sess x) (fault (world) 'dyn (list 999999)) 999999)))
+                    (list (reply y) (steps (drv y))))
+                  '((ok . 0) ((bind) (dyn 999999))))
+            (same "session id" (m/dlpack-session-id (upd (gpu) 'session-id 4611686018427387904))
+                  4611686018427387904)))))
+
+;; ---- exports ----
+
+;; Exports a CPU tensor whose pin record already holds n references, which the public calls cannot make.
+(def- refs-export ((n int)) -> any (!try)
+  (let* ((x (own (cpu) 0 4 4096 64 nil))
+         (h (own-h x))
+         (r (put (m/dlpack-peek (sess x) h) 'pin 1))
+         (s (upds (sess x) (list (cons 'pins (map 1 (map 'refs n 'state 'live 'kind 'none 'ptr 0 'alloc 0 'mem 1)))
+                                  (cons 'slots (map 1 r))))))
+    (export s (world) h 1 nil)))
+
+;; Reference exhaustion at the exact limit and one below it.
+(def- t-refs () -> i64 (!try)
+  (total (list (same "at the reference limit" (reply (refs-export 4294967294))
+                      (er -4 "ERR_TOO_LARGE too many live DLPack exports of one tensor"))
+               (same "one below the limit" (car (reply (refs-export 4294967293))) 'ok))))
+
+;; Descriptor fields, refusal kinds and allocation faults.
+(def- t-export-basic () -> i64 (!try)
+  (let* ((x (own (gpu) 8 24 4611686018427387904 64 '(cuda)))
+         (y (export (sess x) (world) (own-h x) 3 '(2 3 4)))
+         (t1 (cdr (pay y))))
+    (total
+      (list (same "descriptor" (list (car (pay y)) (m/dltensor-data t1) (m/dltensor-device-type t1)
+                                     (m/dltensor-device-id t1) (m/dltensor-ndim t1)
+                                     (list (m/dltype-code (m/dltensor-dtype t1)) (m/dltype-bits (m/dltensor-dtype t1))
+                                           (m/dltype-lanes (m/dltensor-dtype t1)))
+                                     (m/dltensor-shape t1) (m/dltensor-strides t1) (m/dltensor-byte-offset t1))
+                  '(1 4611686018427387904 2 2 3 (4 16 1) (2 3 4) nil 0))
+            (same "export calls" (steps (drv y))
+                  '((bind) (join) (cuda-sync 4096) (alloc descriptor) (alloc pin) (pin-library)))
+            (same "live export" (m/dlpack-dlpack-stats (sess y)) '(1 0 0))
+            (same "second export reuses the pin"
+                  (let ((z (export (sess y) (drv y) (own-h x) 1 nil)))
+                    (list (calls (drv z) 'alloc) (m/dlpack-dlpack-stats (sess z)) (m/dltensor-shape (cdr (pay z)))))
+                  '(((alloc descriptor) (alloc pin) (alloc descriptor)) (2 0 0) (24)))
+            (same "scalar export"
+                  (let* ((a (own (cpu) 0 1 4096 64 nil)) (b (export (sess a) (world) (own-h a) 0 nil)))
+                    (list (m/dltensor-ndim (cdr (pay b))) (m/dltensor-shape (cdr (pay b)))
+                          (m/dltensor-device-type (cdr (pay b))) (m/dltensor-device-id (cdr (pay b)))))
+                  '(0 nil 1 0))
+            (same "empty export"
+                  (let* ((a (own (cpu) 1 0 4096 64 nil)) (b (export (sess a) (world) (own-h a) 2 '(0 5))))
+                    (car (reply b)))
+                  'ok)
+            (same "empty stride overflow"
+                  (let ((a (own (cpu) 1 0 4096 64 nil)))
+                    (reply (export (sess a) (world) (own-h a) 2 '(0 4611686018427387904))))
+                  (er -1 "ERR_INVALID_ARG compact strides of the shape overflow int64"))
+            (same "capture refuses a cuda export"
+                  (reply (export (upd (sess x) 'capturing t) (world) (own-h x) 1 nil))
+                  (er -9 "ERR_CAPTURE download is not allowed during CUDA Graph capture"))
+            (same "readonly" (let ((a (own (cpu) 0 4 4096 64 '(mmap))))
+                               (reply (export (sess a) (world) (own-h a) 1 nil)))
+                  (er -9 "ERR_INVALID_ARG read-only mappings cannot be exported as DLPack"))
+            (same "arena" (let ((a (own (cpu) 0 4 4096 64 '(arena))))
+                            (reply (export (sess a) (world) (own-h a) 1 nil)))
+                  (er -9 "ERR_INVALID_ARG plan scratch-arena tensors cannot be exported"))
+            (same "metal" (let ((a (own (cpu) 0 4 4096 64 '(metal))))
+                            (reply (export (sess a) (world) (own-h a) 1 nil)))
+                  (er -9 "ERR_INVALID_ARG Metal tensors cannot be exported as DLPack"))
+            (same "external" (let ((a (imp (cpu) (world) (mgd (ct 4096 '(4))) 1)))
+                               (reply (export (sess a) (drv a) (pay a) 1 nil)))
+                  (er -9 "ERR_INVALID_ARG external tensors cannot be re-exported as DLPack"))
+            (same "view slot is readonly first"
+                  (let ((a (own (cpu) 0 4 4096 0 '(view))))
+                    (reply (export (sess a) (world) (own-h a) 1 nil)))
+                  (er -9 "ERR_INVALID_ARG read-only mappings cannot be exported as DLPack"))
+            (same "descriptor fault"
+                  (let* ((a (own (cpu) 0 4 4096 64 nil))
+                         (b (export (sess a) (fault (world) 'alloc-fail 'descriptor) (own-h a) 1 nil)))
+                    (list (reply b) (m/dlpack-dlpack-stats (sess b))))
+                  (list (er -6 "ERR_OOM DLPack descriptor allocation failed") '(0 0 0)))
+            (same "pin fault leaves nothing"
+                  (let* ((a (own (cpu) 0 4 4096 64 nil))
+                         (b (export (sess a) (fault (world) 'alloc-fail 'pin) (own-h a) 1 nil))
+                         (c (free-h (sess b) (drv b) (own-h a))))
+                    (list (reply b) (m/dlpack-dlpack-stats (sess b)) (calls (drv c) 'release)))
+                  (list (er -6 "ERR_OOM DLPack pin allocation failed") '(0 0 0) '((release host 4096 64))))
+            (same "ndim gates"
+                  (list (reply (export (sess x) (world) (own-h x) 2 nil))
+                        (reply (export (sess x) (world) (own-h x) -1 nil)))
+                  (list (er -1 "ERR_INVALID_ARG ndim must be 0..8 (NULL shape needs ndim 0 or 1)")
+                        (er -1 "ERR_INVALID_ARG ndim must be 0..8 (NULL shape needs ndim 0 or 1)")))))))
+
+;; What a free does to a buffer its exports still hold, on both backends.
+(def- t-export-lifecycle () -> i64 (!try)
+  (let* ((a (own (cpu) 0 4 4096 64 nil))
+         (b (export (sess a) (world) (own-h a) 1 nil))
+         (c (export (sess b) (drv b) (own-h a) 1 nil))
+         (d1 (free-h (sess c) (drv c) (own-h a)))
+         (e (release-export (sess d1) (drv d1) 1))
+         (f (release-export (sess e) (drv e) 2)))
+    (total
+      (list (same "host buffer detaches" (list (m/dlpack-dlpack-stats (sess d1)) (calls (drv d1) 'release))
+                  '((2 1 64) nil))
+            (same "one export left" (list (m/dlpack-dlpack-stats (sess e)) (calls (drv e) 'release)) '((1 1 64) nil))
+            (same "the last deleter frees it"
+                  (list (m/dlpack-dlpack-stats (sess f)) (calls (drv f) 'release)) '((0 0 0) ((release host 4096 64))))
+            (same "double deleter" (reply (release-export (sess f) (drv f) 2))
+                  (er -7 "ERR_STALE_HANDLE unknown or released DLPack export"))
+            (same "unknown export" (reply (release-export (cpu) (world) 99))
+                  (er -7 "ERR_STALE_HANDLE unknown or released DLPack export"))
+            (same "released before free takes the normal path"
+                  (let* ((x (own (cpu) 0 4 4096 64 nil))
+                         (y (export (sess x) (world) (own-h x) 1 nil))
+                         (z (release-export (sess y) (drv y) 1))
+                         (w (free-h (sess z) (drv z) (own-h x))))
+                    (list (m/dlpack-dlpack-stats (sess w)) (calls (drv w) 'release)))
+                  '((0 0 0) ((release host 4096 64))))
+            (same "writable mmap detaches by kind"
+                  (let* ((x (own (cpu) 0 4 4096 4096 '(mmap mmap-writable)))
+                         (y (export (sess x) (world) (own-h x) 1 nil))
+                         (z (free-h (sess y) (drv y) (own-h x)))
+                         (w (release-export (sess z) (drv z) 1)))
+                    (list (calls (drv w) 'release) (cdr (assoc 'mmap-handles (m/dlpack-counters (sess z))))))
+                  '(((release mmap-writable 4096 4096)) 0))
+            (same "a device buffer waits for a reaping entry"
+                  (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                         (y (export (sess x) (world) (own-h x) 1 nil))
+                         (z (free-h (sess y) (drv y) (own-h x)))
+                         (w (release-export (sess z) (drv z) 1))
+                         (q (stats (sess w) (drv w)))
+                         (g (get-stream (sess q) (drv q)))
+                         (n (wrap (sess g) (drv g) 0 8192 1)))
+                    (list (m/dlpack-dlpack-stats (sess z)) (calls (drv g) 'release)
+                          (calls (drv n) 'release) (m/dlpack-dlpack-stats (sess n))))
+                  '((1 1 64) nil ((release cuda-pool 4096 64)) (0 0 0)))
+            (same "a poisoned entry leaks rather than pools"
+                  (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                         (y (export (sess x) (world) (own-h x) 1 nil))
+                         (z (free-h (sess y) (drv y) (own-h x)))
+                         (w (release-export (sess z) (drv z) 1))
+                         (n (wrap (upd (sess w) 'poisoned t) (drv w) 0 8192 1)))
+                    (list (reply n) (calls (drv n) 'release) (m/dlpack-dlpack-stats (sess n))))
+                  (list (poisoned) nil '(0 0 0)))))))
+
+;; ---- the caller stream ----
+
+;; Adoption, restore, DMA drains and a BLAS failure.
+(def- t-stream () -> i64
+  (let* ((a (set-stream (gpu) (world) 0))
+         (b (set-stream (sess a) (drv a) 8192))
+         (c (set-stream (sess b) (drv b) 8192))
+         (d1 (set-stream (sess c) (drv c) (m/dlpack-stream-restore)))
+         (e (set-stream (sess d1) (drv d1) (m/dlpack-stream-restore))))
+    (total
+      (list (same "legacy default stream adopts" (pay (get-stream (sess a) (drv a))) 0)
+            (same "switches" (calls (drv e) 'switch) '((switch 0) (switch 8192) (switch 4096)))
+            (same "restore returns the private stream" (pay (get-stream (sess e) (drv e))) 4096)
+            (same "cpu set is a no-op"
+                  (let ((x (set-stream (cpu) (world) 8192))) (list (reply x) (steps (drv x))
+                                                                    (pay (get-stream (sess x) (drv x)))))
+                  '((ok . 0) nil 0))
+            (same "unloaded set is a no-op"
+                  (let ((x (set-stream (upd (gpu) 'loaded nil) (world) 8192)))
+                    (list (reply x) (pay (get-stream (sess x) (drv x)))))
+                  '((ok . 0) 0))
+            (same "capture refuses" (reply (set-stream (upd (gpu) 'capturing t) (world) 8192))
+                  (er -9 "ERR_CAPTURE cannot switch stream during capture"))
+            (same "no blas, no switch call"
+                  (let ((x (set-stream (upd (gpu) 'cublas nil) (world) 8192)))
+                    (list (calls (drv x) 'switch) (pay (get-stream (sess x) (drv x)))))
+                  '(nil 8192))
+            (same "blas failure changes nothing"
+                  (let* ((x (set-stream (gpu) (world) 8192))
+                         (y (set-stream (sess x) (fault (drv x) 'switch-fail t) 16384))
+                         (z (set-stream (sess y) (fault (drv y) 'switch-fail nil) (m/dlpack-stream-restore))))
+                    (list (reply y) (pay (get-stream (sess y) (drv y))) (pay (get-stream (sess z) (drv z)))))
+                  (list (er -11 "ERR_CUDA cublasSetStream failed") 8192 4096))
+            (same "dma drains first"
+                  (let ((x (set-stream (upds (gpu) (list (cons 'dma-pending t) (cons 'dma-stream 777)))
+                                       (world) 8192)))
+                    (steps (drv x)))
+                  '((bind) (dma-cap 4096 777) (sync-stream 777) (switch 8192)))
+            (same "capturing dma does not poison"
+                  (let ((x (set-stream (upds (gpu) (list (cons 'dma-pending t) (cons 'dma-stream 777)))
+                                       (fault (world) 'cap-state 1) 8192)))
+                    (list (reply x) (cdr (assoc 'poisoned (m/dlpack-counters (sess x))))))
+                  (list (er -9 "ERR_CAPTURE failed to drain pending async DMA before stream switch") nil))
+            (same "faulted dma poisons"
+                  (let ((x (set-stream (upds (gpu) (list (cons 'dma-pending t) (cons 'dma-stream 777)))
+                                       (fault (world) 'cap-state -1) 8192)))
+                    (list (reply x) (cdr (assoc 'poisoned (m/dlpack-counters (sess x))))))
+                  (list (er -10 "ERR_SESSION_POISONED failed to drain pending async DMA before stream switch") t))
+            (same "dma sync failure poisons"
+                  (reply (set-stream (upds (gpu) (list (cons 'dma-pending t) (cons 'dma-stream 777)))
+                                     (fault (world) 'sync-fail t) 8192))
+                  (er -10 "ERR_SESSION_POISONED failed to drain pending async DMA before stream switch"))
+            (same "no sync symbol clears dma"
+                  (let ((x (set-stream (upds (gpu) (list (cons 'dma-pending t) (cons 'has-sync nil)))
+                                       (world) 8192)))
+                    (list (reply x) (calls (drv x) 'dma-cap)))
+                  '((ok . 0) nil))
+            (same "adopting the private stream still marks it adopted"
+                  (let ((x (set-stream (gpu) (world) 4096)))
+                    (list (calls (drv x) 'switch) (cdr (assoc 'stream-active (m/dlpack-counters (sess x))))))
+                  '(nil t))
+            (same "bad stream" (reply (set-stream (gpu) (world) -1))
+                  (er -1 "ERR_INVALID_ARG bad CUDA stream"))))))
+
+;; ---- free and destroy under faults ----
+
+;; DMA that cannot be confirmed, syncs that fail, and capture.
+(def- t-free-faults () -> i64 (!try)
+  (total
+    (list (same "capturing dma refuses the free"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (free-h (upds (sess x) (list (cons 'dma-pending t) (cons 'dma-stream 777)))
+                                  (fault (drv x) 'cap-state 1) (pay x))))
+                  (list (reply y) (calls (drv y) 'deleter) (pay (stats (sess y) (drv y)))))
+                (list (er -9 "ERR_CAPTURE free cannot drain pending async DMA while stream capture is active")
+                      nil '(1 16 0)))
+          (same "faulted dma quarantines and drops the deleter"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (free-h (upds (sess x) (list (cons 'dma-pending t) (cons 'dma-stream 777)))
+                                  (fault (drv x) 'cap-state -1) (pay x))))
+                  (list (reply y) (calls (drv y) 'release) (calls (drv y) 'deleter)
+                        (pay (stats (sess y) (drv y)))))
+                (list (er -10 "ERR_SESSION_POISONED cuStreamSynchronize failed during free")
+                      '((release quarantine 4096 0)) nil '(0 0 0)))
+          (same "drained dma frees normally"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (free-h (upds (sess x) (list (cons 'dma-pending t) (cons 'dma-stream 777)))
+                                  (drv x) (pay x))))
+                  (list (reply y) (calls (drv y) 'deleter) (calls (drv y) 'sync-stream)))
+                '((ok . 0) ((deleter 77 7001)) ((sync-stream 777) (sync-stream 4096))))
+          (same "join failure keeps the slot"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (free-h (sess x) (fault (drv x) 'join-fail t) (pay x))))
+                  (list (reply y) (pay (stats (sess y) (drv y))) (calls (drv y) 'deleter)))
+                (list (er -10 "ERR_SESSION_POISONED async plan join failed before free") '(1 16 0) nil))
+          (same "a failed drain drops the deleter for good"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (free-h (sess x) (fault (drv x) 'sync-fail t) (pay x)))
+                       (z (destroy (sess y) (drv y))))
+                  (list (reply y) (calls (drv z) 'deleter) (pay (stats (sess y) (drv y)))))
+                (list (er -10 "ERR_SESSION_POISONED cuStreamSynchronize failed during free") nil '(0 0 0)))
+          (same "capture skips the sync and still deletes"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (free-h (upd (sess x) 'capturing t) (drv x) (pay x))))
+                  (list (reply y) (calls (drv y) 'sync-stream) (calls (drv y) 'deleter)))
+                '((ok . 0) nil ((deleter 77 7001))))
+          (same "a stuck capture also skips the deleter sync"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (free-h (upd (sess x) 'capture-stuck t) (drv x) (pay x))))
+                  (list (reply y) (calls (drv y) 'sync-stream) (calls (drv y) 'deleter)))
+                '((ok . 0) nil ((deleter 77 7001))))
+          (same "a release sync fault poisons the free"
+                (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                       (y (free-h (sess x) (fault (world) 'release-fail t) (own-h x))))
+                  (list (reply y) (cnt y 'poisoned)))
+                (list (er -10 "ERR_SESSION_POISONED cuStreamSynchronize failed during free") t))
+          (same "a quarantined release fault drops the deleter"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (free-h (upds (sess x) (list (cons 'dma-pending t) (cons 'dma-stream 777)))
+                                  (fault (fault (drv x) 'cap-state -1) 'release-fail t) (pay x))))
+                  (list (reply y) (calls (drv y) 'release) (calls (drv y) 'deleter)))
+                (list (er -10 "ERR_SESSION_POISONED cuStreamSynchronize failed during free")
+                      '((release quarantine 4096 0)) nil))
+          (same "a reaped release fault poisons the entry"
+                (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                       (y (export (sess x) (world) (own-h x) 1 nil))
+                       (z (free-h (sess y) (drv y) (own-h x)))
+                       (w (release-export (sess z) (drv z) 1))
+                       (n (wrap (sess w) (fault (drv w) 'release-fail t) 0 8192 1)))
+                  (list (reply n) (cnt n 'poisoned) (m/dlpack-dlpack-stats (sess n))))
+                (list (poisoned) t '(0 0 0)))
+          (same "an export release fault poisons without failing the release"
+                (let* ((x (own (cpu) 0 4 4096 64 nil))
+                       (y (export (sess x) (world) (own-h x) 1 nil))
+                       (z (free-h (sess y) (drv y) (own-h x)))
+                       (w (release-export (sess z) (fault (drv z) 'release-fail t) 1)))
+                  (list (reply w) (cnt w 'poisoned) (m/dlpack-dlpack-stats (sess w))))
+                (list '(ok . 0) t '(0 0 0)))
+          (same "any nonzero take owns the deleter"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 2))
+                       (y (free-h (sess x) (drv x) (pay x))))
+                  (calls (drv y) 'deleter))
+                '((deleter 77 7001)))
+          (same "host deleter needs no sync"
+                (let* ((x (imp (cpu) (world) (mgd (ct 4096 '(4))) 1))
+                       (y (free-h (sess x) (drv x) (pay x))))
+                  (steps (drv y)))
+                '((dyn 360449) (join) (deleter 77 7001)))
+          (same "borrowed buffer is never released"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 0))
+                       (y (free-h (sess x) (drv x) (pay x))))
+                  (list (calls (drv y) 'deleter) (calls (drv y) 'release)))
+                '(nil nil))
+          (same "arena and metal kinds"
+                (let* ((x (own (cpu) 0 4 4096 64 '(arena)))
+                       (y (own (sess x) 0 4 8192 64 '(metal)))
+                       (z (destroy (sess y) (world))))
+                  (list (calls (drv z) 'release) (cdr (assoc 'arena-slots (m/dlpack-counters (sess z))))))
+                '(((release arena 4096 16) (release metal 8192 64)) 0)))))
+
+;; Teardown order, exports that outlive it, and the sessions it accepts.
+(def- t-destroy () -> i64 (!try)
+  (let* ((a (own (gpu) 0 4 4096 64 '(cuda)))
+         (b (imp (sess a) (world) (mgd (gt 8192 '(4))) 1))
+         (c (export (sess b) (drv b) (own-h a) 1 nil))
+         (d1 (destroy (sess c) (drv c))))
+    (total
+      (list (same "teardown order, deleters last"
+                  (only-kinds (steps (drv d1)) '(prepare keepalive finish deleter release))
+                  '((prepare nil) (keepalive) (finish nil) (deleter 77 7001)))
+            (same "exported device buffer kept alive" (m/dlpack-dlpack-stats (sess d1)) '(1 1 64))
+            (same "release after destroy"
+                  (let ((y (release-export (sess d1) (drv d1) 1)))
+                    (list (calls (drv y) 'release) (m/dlpack-dlpack-stats (sess y))))
+                  '(((release cuda-keepalive 4096 64)) (0 0 0)))
+            (same "no keepalive leaks rather than frees"
+                  (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                         (y (export (sess x) (world) (own-h x) 1 nil))
+                         (z (destroy (sess y) (fault (drv y) 'keep-fail t)))
+                         (w (release-export (sess z) (drv z) 1)))
+                    (list (m/dlpack-dlpack-stats (sess z)) (calls (drv w) 'release)
+                          (m/dlpack-dlpack-stats (sess w))))
+                  '((1 1 64) nil (0 0 0)))
+            (same "host export after destroy"
+                  (let* ((x (own (cpu) 0 4 4096 64 nil))
+                         (y (export (sess x) (world) (own-h x) 1 nil))
+                         (z (destroy (sess y) (drv y)))
+                         (w (release-export (sess z) (drv z) 1)))
+                    (list (m/dlpack-dlpack-stats (sess z)) (calls (drv w) 'release)))
+                  '((1 1 64) ((release host 4096 64))))
+            (same "slots free in order"
+                  (let* ((x (own (cpu) 0 4 16384 64 nil))
+                         (y (own (sess x) 0 4 4096 64 nil))
+                         (z (destroy (sess y) (world))))
+                    (calls (drv z) 'release))
+                  '((release host 16384 64) (release host 4096 64)))
+            (same "poisoned destroy still deletes when the sync works"
+                  (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                         (y (destroy (upd (sess x) 'poisoned t) (drv x))))
+                    (list (reply y) (calls (drv y) 'deleter)))
+                  '((ok . 0) ((deleter 77 7001))))
+            (same "poisoned destroy with a failed sync"
+                  (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                         (y (destroy (upd (sess x) 'poisoned t) (fault (drv x) 'sync-fail t))))
+                    (list (reply y) (calls (drv y) 'deleter)))
+                  '((ok . 0) nil))
+            (same "pending dma on a poisoned destroy quarantines"
+                  (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                         (y (destroy (upds (sess x) (list (cons 'poisoned t) (cons 'dma-pending t)
+                                                          (cons 'dma-stream 777)))
+                                     (drv x))))
+                    (list (calls (drv y) 'release) (calls (drv y) 'deleter)))
+                  '(((release quarantine 4096 0)) nil))
+            (same "capture aborted cleanly"
+                  (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                         (y (destroy (upd (sess x) 'capturing t) (drv x))))
+                    (list (calls (drv y) 'abort) (calls (drv y) 'prepare) (calls (drv y) 'deleter)))
+                  '(((abort)) ((prepare nil)) ((deleter 77 7001))))
+            (same "a stuck abort abandons cuda"
+                  (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                         (y (destroy (upd (sess x) 'capturing t)
+                                     (fault (drv x) 'abort (list t t t)))))
+                    (list (calls (drv y) 'prepare) (calls (drv y) 'sync-stream) (calls (drv y) 'deleter)))
+                  '(((prepare t)) nil ((deleter 77 7001))))
+            (same "an adopted stream goes back first"
+                  (let* ((x (set-stream (gpu) (world) 8192))
+                         (y (imp (sess x) (drv x) (mgd (gt 4096 '(4))) 1))
+                         (z (destroy (sess y) (drv y))))
+                    (calls (drv z) 'sync-stream))
+                  '((sync-stream 4096)))
+            (same "destroy is not repeatable" (reply (destroy (sess d1) (drv d1)))
+                  (er -3 "ERR_CLOSED not a live in-process runtime"))))))
+
+;; ---- the device gate ----
+
+;; A device buffer is never pooled or kept alive while its session refuses the device: poisoned, sealed
+;; by a failed teardown drain, capturing, stuck in a capture, or without a bound context. The session's
+;; own flags answer first, so a free during its own capture fails with no sync and no driver query, and a
+;; destroy whose context cannot bind never aborts a capture it cannot touch.
+(def- t-device-gate () -> i64 (!try)
+  (total
+    (list (same "a failed final sync leaves the pool alone"
+                (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                      (y (destroy (sess x) (fault (world) 'cuda-sync-fail t))))
+                  (list (reply y) (calls (drv y) 'release)))
+                '((ok . 0) nil))
+          (same "a stuck capture leaves the pool alone"
+                (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                      (y (destroy (upd (sess x) 'capture-stuck t) (world))))
+                  (list (reply y) (calls (drv y) 'release)))
+                '((ok . 0) nil))
+          (same "a lost context leaves the pool alone"
+                (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                      (y (destroy (sess x) (fault (world) 'bind-fail t))))
+                  (list (reply y) (calls (drv y) 'release)))
+                '((ok . 0) nil))
+          (same "reaping under a stuck capture leaks"
+                (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                       (y (export (sess x) (world) (own-h x) 1 nil))
+                       (z (free-h (sess y) (drv y) (own-h x)))
+                       (w (release-export (sess z) (drv z) 1))
+                       (n (wrap (upd (sess w) 'capture-stuck t) (drv w) 0 8192 1))
+                       (ok (wrap (sess n) (drv n) 0 16384 1)))
+                  (list (calls (drv n) 'release) (car (reply ok)) (m/dlpack-dlpack-stats (sess ok))))
+                '(nil ok (0 0 0)))
+          (same "an open capture defers the reap rather than leaking"
+                (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                       (y (export (sess x) (world) (own-h x) 1 nil))
+                       (z (free-h (sess y) (drv y) (own-h x)))
+                       (w (release-export (sess z) (drv z) 1))
+                       (n (wrap (upd (sess w) 'capturing t) (drv w) 0 8192 1))
+                       (ok (wrap (upd (sess n) 'capturing nil) (drv n) 0 16384 1)))
+                  (list (calls (drv n) 'release) (calls (drv ok) 'release)))
+                '(nil ((release cuda-pool 4096 64))))
+          (same "own capture refuses a free before the driver"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (free-h (upds (sess x) (list (cons 'capturing t) (cons 'dma-pending t)
+                                                      (cons 'dma-stream 777)))
+                                  (drv x) (pay x))))
+                  (list (reply y) (calls (drv y) 'sync-stream) (calls (drv y) 'cuda-sync)
+                        (calls (drv y) 'dma-cap) (calls (drv y) 'release) (calls (drv y) 'deleter)
+                        (cnt y 'capturing)))
+                (list (er -9 "ERR_CAPTURE free cannot drain pending async DMA while stream capture is active")
+                      nil nil nil nil nil nil))
+          (same "a stuck capture quarantines an owned import without a sync"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (destroy (upds (sess x) (list (cons 'capturing t) (cons 'capture-stuck t)
+                                                      (cons 'dma-pending t) (cons 'dma-stream 777)))
+                                   (drv x))))
+                  (list (reply y) (calls (drv y) 'sync-stream) (calls (drv y) 'dma-cap)
+                        (calls (drv y) 'release) (calls (drv y) 'deleter)))
+                '((ok . 0) nil nil ((release quarantine 4096 0)) nil))
+          (same "a lost context never aborts a capture"
+                (let* ((x (imp (gpu) (world) (mgd (gt 4096 '(4))) 1))
+                       (y (destroy (upd (sess x) 'capturing t) (fault (drv x) 'bind-fail t))))
+                  (list (reply y) (calls (drv y) 'abort) (calls (drv y) 'prepare) (calls (drv y) 'deleter)))
+                '((ok . 0) nil ((prepare t)) ((deleter 77 7001)))))))
+
+;; ---- buffer ownership and captures ----
+
+;; Marks a device address as given back by somebody else, so a later release of it stops the suite.
+(def- reclaimed ((d World) (ptr int)) -> World (fault d 'gone (put (wg d 'gone) ptr t)))
+
+;; Two entries after a clean end of the capture, which is when parked buffers go back to the pool.
+(def- reenter-twice ((x any)) -> any
+  (let ((y (wrap (upd (sess x) 'capturing nil) (drv x) 0 65536 1))) (wrap (sess y) (drv y) 0 131072 1)))
+
+;; Only a buffer this runtime allocated ever reaches the pool. A wrapped or imported one that is freed during
+;; our own capture leaves nothing parked, however the capture ends, while an owned one is parked and goes
+;; back exactly once.
+(def- t-ownership () -> i64 (!try)
+  (let* ((cap (upd (gpu) 'capturing t))
+         (w (wrap cap (world) 0 4096 4))
+         (wf (free-h (sess w) (drv w) (pay w)))
+         (i (imp cap (world) (mgd (gt 4096 '(4))) 1))
+         (i1 (free-h (sess i) (drv i) (pay i)))
+         (if1 (list (reply i1) (sess i1) (reclaimed (drv i1) 4096)))
+         (b (imp cap (world) (mgd (gt 4096 '(4))) 0))
+         (bf (free-h (sess b) (drv b) (pay b)))
+         (o (own cap 0 4 4096 64 '(cuda)))
+         (o2 (own (sess o) 0 4 8192 128 '(cuda)))
+         (of (free-h (sess o2) (world) (own-h o)))
+         (of2 (free-h (sess of) (drv of) (own-h o2)))
+         (row (lambda ((x any)) (list (car (reply x)) (calls (drv x) 'release) (cnt x 'parked)))))
+    (total
+      (list (same "a wrap freed during our capture makes no pool call" (list (row wf) (row (reenter-twice wf)))
+                  '((ok nil 0) (ok nil 0)))
+            (same "nor does an import its producer has already reclaimed"
+                  (let ((x (reenter-twice if1))) (list (row if1) (row x) (calls (drv x) 'deleter)))
+                  '((ok nil 0) (ok nil 0) ((deleter 77 7001))))
+            (same "nor does a borrowed import" (list (row bf) (row (reenter-twice bf))) '((ok nil 0) (ok nil 0)))
+            (same "nor when destroy or a failed call aborts the capture"
+                  (let ((v (view (sess if1) (drv if1) 0)))
+                    (list (calls (drv (destroy (sess if1) (drv if1))) 'release) (nth 1 (reply v))
+                          (row (reenter-twice v))))
+                  '(nil -7 (ok nil 0)))
+            (same "nor when an external and an owned buffer are freed in one capture"
+                  (let* ((x (wrap (sess of) (drv of) 0 12288 4)) (y (free-h (sess x) (drv x) (pay x))))
+                    (list (cnt y 'parked) (row (reenter-twice y))))
+                  '(1 (ok ((release cuda-pool 4096 64)) 0)))
+            (same "owned buffers freed during a capture are parked, not released" (list (row of) (row of2))
+                  '((ok nil 1) (ok nil 2)))
+            (same "and stay parked while the capture is open" (row (wrap (sess of2) (drv of2) 0 65536 1)) '(ok nil 2))
+            (same "the next entry pools each one once and forgets it"
+                  (let ((x (wrap (upd (sess of2) 'capturing nil) (drv of2) 0 65536 1)))
+                    (list (row x) (row (wrap (sess x) (drv x) 0 131072 1))))
+                  '((ok ((release cuda-pool 4096 64) (release cuda-pool 8192 128)) 0)
+                    (ok ((release cuda-pool 4096 64) (release cuda-pool 8192 128)) 0)))
+            (same "so does the entry after a failed call aborted the capture"
+                  (let ((x (view (sess of) (drv of) 0))) (list (cnt x 'parked) (row (reenter-twice x))))
+                  '(1 (ok ((release cuda-pool 4096 64)) 0)))
+            (same "and a destroy that aborts it, after the buffers still in slots" (row (destroy (sess of) (drv of)))
+                  '(ok ((release cuda-pool 8192 128) (release cuda-pool 4096 64)) 0))
+            (same "a parked buffer leaks once the session is poisoned"
+                  (let ((x (view (upds (sess of) (list (cons 'capturing nil) (cons 'poisoned t))) (drv of) 0)))
+                    (list (reply x) (calls (drv x) 'release) (cnt x 'parked)))
+                  (list (poisoned) nil 0))
+            (same "an empty owned buffer at 0 is not parked"
+                  (let ((x (own cap 0 0 0 0 '(cuda)))) (row (free-h (sess x) (world) (own-h x)))) '(ok nil 0))))))
+
+;; An adopted stream that somebody else is capturing. A readback refuses with the poisoned status and text
+;; but the session stays usable, while a teardown has drained nothing, so it seals and runs no deleter.
+(def- t-foreign-capture () -> i64 (!try)
+  (let* ((a (set-stream (gpu) (world) 8192))
+         (o (own (sess a) 0 4 4096 64 '(cuda)))
+         (h (own-h o))
+         (i (imp (sess o) (drv a) (mgd (gt 16384 '(4))) 1))
+         (busy (fault (drv i) 'cuda-sync-cap t))
+         (free-again (lambda ((x any)) (fault (drv x) 'cuda-sync-cap nil)))
+         (row (lambda ((x any)) (list (reply x) (m/dlpack-last-error (sess x)) (cnt x 'poisoned) (cnt x 'capturing)
+                                      (len (calls (drv x) 'abort)))))
+         (refused (list (sync-lost) "ERR_SESSION_POISONED cuStreamSynchronize before download failed" nil nil 0))
+         (v (view (sess i) busy h))
+         (e (export (sess i) busy h 1 nil))
+         (x (destroy (sess i) busy))
+         (y (destroy (sess i) (drv i))))
+    (total
+      (list (same "a view answers -10 and poisons nothing" (list (row v) (calls (drv v) 'cuda-sync))
+                  (list refused '((cuda-sync 8192))))
+            (same "so does an export, which leaves no export behind"
+                  (list (row e) (m/dlpack-dlpack-stats (sess e)) (leaks (drv e))) (list refused '(0 0 0) 0))
+            (same "every kind of call succeeds once that capture ends"
+                  (let* ((p (view (sess v) (free-again v) h))
+                         (q (export (sess p) (drv p) h 1 nil))
+                         (r (wrap (sess q) (drv q) 0 32768 4))
+                         (u (free-h (sess r) (drv r) (pay i))))
+                    (list (m/dlview-dev-ptr (pay p)) (car (reply q)) (car (reply r)) (reply u) (cnt u 'poisoned)
+                          (m/dlpack-last-error (sess u)) (calls (drv u) 'deleter)))
+                  '(4096 ok ok (ok . 0) nil "" ((deleter 77 7001))))
+            (same "calls that need no readback succeed even before it ends"
+                  (let* ((r (wrap (sess v) (drv v) 0 32768 4)) (u (free-h (sess r) (drv r) (pay r))))
+                    (list (car (reply r)) (reply u)))
+                  '(ok (ok . 0)))
+            (same "our own capture is still the capture refusal"
+                  (reply (view (upd (sess i) 'capturing t) busy h))
+                  (er -9 "ERR_CAPTURE download is not allowed during CUDA Graph capture"))
+            (same "a stuck capture alone answers like the C, without a driver sync"
+                  (let ((s (view (upd (sess i) 'capture-stuck t) (drv i) h)))
+                    (list (row s) (calls (drv s) 'join) (calls (drv s) 'cuda-sync)))
+                  (list refused '((join)) nil))
+            (same "destroy seals the session and runs no deleter"
+                  (list (reply x) (cnt x 'status) (cnt x 'sealed) (cnt x 'poisoned) (calls (drv x) 'deleter))
+                  '((ok . 0) destroyed t t nil))
+            (same "it waits only on the adopted stream and releases nothing"
+                  (only-kinds (steps (drv x)) '(cuda-sync sync-stream prepare release keepalive finish deleter))
+                  '((cuda-sync 8192) (prepare nil) (finish nil)))
+            (same "a buffer exported before such a destroy leaks when its export ends"
+                  (let* ((q (export (sess i) (drv i) h 1 nil))
+                         (z (destroy (sess q) (fault (drv q) 'cuda-sync-cap t)))
+                         (r (release-export (sess z) (drv z) 1)))
+                    (list (reply r) (calls (drv r) 'release) (m/dlpack-dlpack-stats (sess r)) (leaks (drv r))))
+                  '((ok . 0) nil (0 0 0) 0))
+            (same "a destroy whose drain finished is not sealed and runs it"
+                  (list (cnt y 'sealed) (cnt y 'poisoned) (calls (drv y) 'deleter) (calls (drv y) 'release))
+                  '(nil nil ((deleter 77 7001)) ((release cuda-pool 4096 64))))))))
+
+;; Log entries whose head is one of kinds, in order.
+(def- only-kinds ((xs any) (kinds any)) -> any
+  (cond ((null xs) nil)
+        ((member (car (car xs)) kinds) (cons (car xs) (only-kinds (cdr xs) kinds)))
+        (t (only-kinds (cdr xs) kinds))))
+
+;; ---- deleters, captures, teardown and allocations ----
+
+;; A CUDA import of four floats at data, owned by the managed tensor at address mt. Every such tensor shares
+;; one deleter and one manager context, so only mt can tell two calls apart.
+(def- imp-at ((s any) (d World) (mt int) (data int)) -> any
+  (imp s d (m/make-dlmanaged mt (gt data '(4)) 5001 77) 1))
+
+;; Three such imports at 7001, 7002 and 7003 in slot order.
+(def- three () -> any
+  (let* ((a (imp-at (gpu) (world) 7001 4096)) (b (imp-at (sess a) (drv a) 7002 8192)))
+    (imp-at (sess b) (drv b) 7003 12288)))
+
+;; The argument of a deleter, and what survives one that raises or reports failure.
+(def- t-deleters () -> i64 (!try)
+  (total
+    (list (same "a shared manager context still names each tensor"
+                (let* ((a (imp-at (gpu) (world) 7001 4096))
+                       (b (imp-at (sess a) (drv a) 7002 8192))
+                       (c (free-h (sess b) (drv b) (pay b)))
+                       (e (free-h (sess c) (drv c) (pay a))))
+                  (calls (drv e) 'deleter))
+                '((deleter 77 7002) (deleter 77 7001)))
+          (same "the managed address may sit at the top of the space"
+                (let ((a (imp-at (gpu) (world) 18446744073709551608 4096)))
+                  (calls (drv (destroy (sess a) (drv a))) 'deleter))
+                '((deleter 77 18446744073709551608)))
+          (same "NULL managed tensor beats its descriptor and the session"
+                (let ((x (imp (upd (gpu) 'poisoned t) (world) (m/make-dlmanaged 0 (gt 4096 '(-1)) 5001 77) 1)))
+                  (list (reply x) (steps (drv x))))
+                (list (er -1 "ERR_INVALID_ARG NULL mt or out_h") nil))
+          (same "a deleter that raises during free runs at most once"
+                (let* ((a (three))
+                       (h (- (pay a) 2))
+                       (b (free-h (sess a) (fault (drv a) 'raise-on 7001) h))
+                       (c (free-h (sess b) (fault (drv b) 'raise-on nil) h))
+                       (e (destroy (sess c) (drv c))))
+                  (list (reply b) (pay (stats (sess b) (drv b))) (cnt b 'deleter-faults) (cnt b 'deleter-fault)
+                        (reply c) (calls (drv e) 'deleter)))
+                (list '(ok . 0) '(2 32 0) 1 "deleter raised on 7001" (stale)
+                      '((deleter 77 7002) (deleter 77 7003))))
+          (same "a deleter that reports failure keeps the driver state"
+                (let* ((a (three))
+                       (b (free-h (sess a) (fault (drv a) 'nil-on 7003) (pay a)))
+                       (c (destroy (sess b) (drv b))))
+                  (list (reply b) (cnt b 'deleter-faults) (cnt b 'deleter-fault) (calls (drv c) 'deleter)))
+                '((ok . 0) 1 "deleter reported failure" ((deleter 77 7003) (deleter 77 7001) (deleter 77 7002))))
+          (same "a raise during destroy costs only its own deleter"
+                (let* ((a (three))
+                       (b (destroy (sess a) (fault (drv a) 'raise-on 7002)))
+                       (c (destroy (sess b) (fault (drv b) 'raise-on nil))))
+                  (list (reply b) (cnt b 'status) (cnt b 'deleter-faults) (reply c) (calls (drv c) 'deleter)))
+                (list '(ok . 0) 'destroyed 1 (er -3 "ERR_CLOSED not a live in-process runtime")
+                      '((deleter 77 7001) (deleter 77 7003)))))))
+
+;; What a call did to an open capture: its reply, the abort calls, and the capturing and poisoned flags.
+(def- cap-row ((x any)) -> any
+  (list (if (eq (car (reply x)) 'ok) 'ok (nth 1 (reply x))) (len (calls (drv x) 'abort)) (cnt x 'capturing)
+        (cnt x 'poisoned)))
+
+;; A failed call ends an open capture once it has entered the session, and only then.
+(def- t-capture () -> i64 (!try)
+  (let* ((a (own (gpu) 0 4 4096 64 '(cuda)))
+         (h (own-h a))
+         (s (upd (sess a) 'capturing t))
+         (w (world))
+         (dma (upds s (list (cons 'dma-pending t) (cons 'dma-stream 777))))
+         (v (view s w h)))
+    (total
+      (list (same "a view during capture aborts it" (cap-row v) '(-9 1 nil nil))
+            (same "so the next call sees no stuck capture"
+                  (let ((y (view (sess v) (drv v) h))) (list (car (reply y)) (len (calls (drv y) 'abort)))) '(ok 1))
+            (same "every failure after entry aborts"
+                  (list (cap-row (export s w h 1 nil)) (cap-row (set-stream s w 8192)) (cap-row (view s w 0))
+                        (cap-row (wrap s w 0 4098 1)) (cap-row (rebind s w 0 4096 1)) (cap-row (free-h s w 0))
+                        (cap-row (imp s w (mgd (ct 4096 '(4))) 1)) (cap-row (imp s w (mgd (gt 0 '(4))) 1))
+                        (cap-row (free-h dma (fault w 'cap-state 1) h)))
+                  '((-9 1 nil nil) (-9 1 nil nil) (-7 1 nil nil) (-1 1 nil nil) (-7 1 nil nil) (-7 1 nil nil)
+                    (-9 1 nil nil) (-1 1 nil nil) (-9 1 nil nil)))
+            (same "a refusal before entry leaves the capture open"
+                  (list (cap-row (imp s w (mgd (gt 4096 '(-1))) 1)) (cap-row (wrap s w 10 4096 1))
+                        (cap-row (export s w h 9 nil)) (cap-row (view (m/dlpack-mark-shutdown s) w h))
+                        (cap-row (view s (fault w 'bind-fail t) h)))
+                  '((-1 0 t nil) (-8 0 t nil) (-1 0 t nil) (-3 0 t nil) (-11 0 t nil)))
+            (same "a success leaves the capture open" (cap-row (wrap s w 0 4096 1)) '(ok 0 t nil))
+            (same "a poisoned entry aborts too"
+                  (list (cap-row (view (upd s 'poisoned t) w h)) (cap-row (free-h (upd s 'poisoned t) w h)))
+                  '((-10 1 nil t) (-10 1 nil t)))
+            (same "a stuck capture is not aborted again" (cap-row (view (upd s 'capture-stuck t) w h)) '(-9 0 t nil))
+            (same "an abort that poisons keeps the first error and stops the next call"
+                  (let* ((x (view s (fault w 'abort (list nil nil t)) h)) (y (view (sess x) (drv x) h)))
+                    (list (cap-row x) (reply y)))
+                  (list '(-9 1 nil t) (poisoned)))
+            (same "a stuck abort is remembered"
+                  (let* ((x (view s (fault w 'abort (list t t t)) h)) (y (destroy (sess x) (drv x))))
+                    (list (cap-row x) (len (calls (drv y) 'abort)) (calls (drv y) 'prepare)))
+                  '((-9 1 t t) 1 ((prepare t))))))))
+
+;; Teardown without a context, and the stream each wait names when no BLAS library hears about a switch.
+(def- t-teardown () -> i64 (!try)
+  (let* ((lost '(bind cuda-sync sync-stream prepare keepalive finish deleter release))
+         (a (imp-at (gpu) (world) 7001 4096))
+         (b (set-stream (upd (sess a) 'cublas nil) (drv a) 8192))
+         (o (own (sess b) 0 4 16384 64 '(cuda)))
+         (v (view (sess o) (drv b) (own-h o)))
+         (dma (upds (sess a) (list (cons 'dma-pending t) (cons 'dma-stream 777)))))
+    (total
+      (list (same "a lost context waits for nothing and still deletes"
+                  (let ((x (destroy (sess a) (fault (world) 'bind-fail t)))) (only-kinds (steps (drv x)) lost))
+                  '((bind) (prepare t) (finish t) (deleter 77 7001)))
+            (same "a lost context with an adopted stream"
+                  (let ((x (destroy (sess b) (fault (world) 'bind-fail t)))) (only-kinds (steps (drv x)) lost))
+                  '((bind) (prepare t) (finish t) (deleter 77 7001)))
+            (same "a lost context with quiet DMA still deletes, with faulted DMA it does not"
+                  (list (calls (drv (destroy dma (fault (world) 'bind-fail t))) 'deleter)
+                        (only-kinds (steps (drv (destroy dma (fault (fault (world) 'bind-fail t) 'cap-state -1))))
+                                    '(sync-stream deleter release)))
+                  '(((deleter 77 7001)) ((release quarantine 4096 0))))
+            (same "a lost context leaks an exported buffer without a keepalive"
+                  (let* ((x (own (gpu) 0 4 4096 64 '(cuda)))
+                         (y (export (sess x) (world) (own-h x) 1 nil))
+                         (z (destroy (sess y) (fault (drv y) 'bind-fail t)))
+                         (w (release-export (sess z) (drv z) 1)))
+                    (list (only-kinds (steps (drv w)) '(keepalive release)) (m/dlpack-dlpack-stats (sess w))
+                          (leaks (drv w))))
+                  '(nil (0 0 0) 0))
+            (same "a view names the adopted stream without BLAS"
+                  (list (calls (drv v) 'switch) (calls (drv v) 'cuda-sync)) '(nil ((cuda-sync 8192))))
+            (same "destroy drains the adopted stream before it restores the private one"
+                  (only-kinds (steps (drv (destroy (sess b) (drv b)))) '(cuda-sync prepare sync-stream finish deleter))
+                  '((cuda-sync 8192) (prepare nil) (sync-stream 4096) (finish nil) (deleter 77 7001)))
+            (same "a restored stream is named again"
+                  (let* ((x (set-stream (sess v) (drv v) (m/dlpack-stream-restore)))
+                         (y (view (sess x) (drv x) (own-h o))))
+                    (calls (drv y) 'cuda-sync))
+                  '((cuda-sync 8192) (cuda-sync 4096)))
+            (same "the DMA query names both streams"
+                  (calls (drv (free-h (upds (sess b) (list (cons 'dma-pending t) (cons 'dma-stream 777)))
+                                      (fault (drv b) 'cap-state 1) (pay a))) 'dma-cap)
+                  '((dma-cap 8192 777)))
+            (same "a failed drain drops the deleters even though a later wait would pass"
+                  (let ((x (destroy (sess b) (fault (drv b) 'cuda-sync-fail t))))
+                    (list (reply x) (cnt x 'poisoned) (only-kinds (steps (drv x)) '(sync-stream deleter))))
+                  '((ok . 0) t nil))
+            (same "no drain on a cpu session, without a sync symbol or in a stuck capture"
+                  (list (calls (drv (destroy (cpu) (world))) 'cuda-sync)
+                        (calls (drv (destroy (upd (gpu) 'has-sync nil) (world))) 'cuda-sync)
+                        (calls (drv (destroy (upds (gpu) (list (cons 'capturing t) (cons 'capture-stuck t))) (world)))
+                               'cuda-sync))
+                  '(nil nil nil))))))
+
+;; An export that outlives destroy. A teardown that may not release device memory takes no keepalive, since
+;; nothing would give that driver reference back, and its export ends without a driver call. After a healthy
+;; one each export frees its own buffer and returns its own reference, whatever failed before it.
+(def- t-outlive () -> i64 (!try)
+  (let* ((a (own (gpu) 0 4 4096 64 '(cuda)))
+         (b (export (sess a) (world) (own-h a) 1 nil))
+         (o (own (sess b) 0 4 8192 128 '(cuda)))
+         (c (export (sess o) (drv b) (own-h o) 1 nil))
+         (h (own (sess c) 0 4 16384 32 nil))
+         (e (export (sess h) (drv c) (own-h h) 1 nil))
+         (z (destroy (sess c) (drv c)))
+         (zh (destroy (sess e) (drv e)))
+         (ends (lambda ((s any) (d World))
+                 (let* ((x (destroy s d)) (y (release-export (sess x) (drv x) 1)))
+                   (list (reply x) (only-kinds (steps (drv y)) '(keepalive release)) (reply y)
+                         (m/dlpack-dlpack-stats (sess y)) (leaks (drv y))))))
+         (row (lambda ((x any)) (list (reply x) (calls (drv x) 'release) (cnt x 'poisoned)
+                                      (m/dlpack-dlpack-stats (sess x)) (leaks (drv x)))))
+         (failing (lambda ((x any) (id int)) (release-export (sess x) (fault (drv x) 'release-fail t) id)))
+         (working (lambda ((x any) (id int)) (release-export (sess x) (fault (drv x) 'release-fail nil) id)))
+         (leaked '((ok . 0) nil (ok . 0) (0 0 0) 0))
+         (kept '((ok . 0) ((keepalive) (release cuda-keepalive 4096 64)) (ok . 0) (0 0 0) 0)))
+    (total
+      (list (same "a healthy destroy takes one keepalive and its export uses it" (ends (sess b) (drv b)) kept)
+            (same "so does one that aborts a capture cleanly" (ends (upd (sess b) 'capturing t) (drv b)) kept)
+            (same "a failed drain takes no keepalive" (ends (sess b) (fault (drv b) 'cuda-sync-fail t)) leaked)
+            (same "nor a drain that met a foreign capture" (ends (sess b) (fault (drv b) 'cuda-sync-cap t)) leaked)
+            (same "nor a stuck capture" (ends (upd (sess b) 'capture-stuck t) (drv b)) leaked)
+            (same "nor an abort that leaves the capture stuck"
+                  (ends (upd (sess b) 'capturing t) (fault (drv b) 'abort (list t t nil))) leaked)
+            (same "nor an abort that leaves the capture open"
+                  (ends (upd (sess b) 'capturing t) (fault (drv b) 'abort (list t nil nil))) leaked)
+            (same "nor an abort that poisons"
+                  (ends (upd (sess b) 'capturing t) (fault (drv b) 'abort (list nil nil t))) leaked)
+            (same "nor a poisoned session" (ends (upd (sess b) 'poisoned t) (drv b)) leaked)
+            (same "nor a teardown that a slot release poisons"
+                  (ends (sess o) (fault (drv b) 'release-fail t))
+                  '((ok . 0) ((release cuda-pool 8192 128)) (ok . 0) (0 0 0) 0))
+            (same "two exports share one keepalive" (list (calls (drv z) 'keepalive) (m/dlpack-dlpack-stats (sess z)))
+                  '(((keepalive)) (2 2 192)))
+            (same "a failed free after destroy poisons nothing" (row (failing z 1))
+                  '((ok . 0) ((release cuda-keepalive 4096 64)) nil (1 1 128) 2))
+            (same "and the second export still frees its buffer" (row (working (failing z 1) 2))
+                  '((ok . 0) ((release cuda-keepalive 4096 64) (release cuda-keepalive 8192 128)) nil (0 0 0) 0))
+            (same "in the other order and with both failing" (row (failing (failing z 2) 1))
+                  '((ok . 0) ((release cuda-keepalive 8192 128) (release cuda-keepalive 4096 64)) nil (0 0 0) 0))
+            (same "a free after destroy never asks the session's flags"
+                  (calls (drv (release-export (upds (sess z) (list (cons 'poisoned t) (cons 'capturing t))) (drv z) 1))
+                         'release)
+                  '((release cuda-keepalive 4096 64)))
+            (same "a failed host free after destroy poisons nothing either" (row (working (failing zh 3) 1))
+                  '((ok . 0) ((release host 16384 32) (release cuda-keepalive 4096 64)) nil (1 1 128) 2))))))
+
+;; One exported empty tensor at address 0, freed and then released, on the session s with flags.
+(def- empty-export ((s any) (flags any)) -> any (!try)
+  (let* ((x (own s 0 0 0 0 flags))
+         (y (export (sess x) (world) (own-h x) 1 nil))
+         (z (free-h (sess y) (drv y) (own-h x))))
+    (release-export (sess z) (drv z) 1)))
+
+;; Pointer 0 never reaches a release, and every descriptor and pin record is freed.
+(def- t-allocations () -> i64 (!try)
+  (let* ((a (own (gpu) 0 4 4096 64 '(cuda)))
+         (b (export (sess a) (world) (own-h a) 1 nil))
+         (q (free-h (upds (sess b) (list (cons 'dma-pending t) (cons 'dma-stream 777)))
+                    (fault (drv b) 'cap-state -1) (own-h a)))
+         (r (release-export (sess q) (drv q) 1))
+         (fin (lambda ((x any)) (list (calls (drv x) 'release) (m/dlpack-dlpack-stats (sess x)) (leaks (drv x))))))
+    (total
+      (list (same "an exported buffer whose free hit bad DMA is quarantined once"
+                  (list (nth 1 (reply q)) (fin q)) '(-10 (((release quarantine 4096 0)) (1 1 64) 2)))
+            (same "its reap releases no pointer 0" (fin (wrap (sess r) (drv r) 0 8192 1))
+                  '(((release quarantine 4096 0)) (0 0 0) 0))
+            (same "nor does destroy after the export" (fin (destroy (sess r) (drv r)))
+                  '(((release quarantine 4096 0)) (0 0 0) 0))
+            (same "nor destroy before it, which needs no keepalive"
+                  (let* ((x (destroy (sess q) (drv q))) (y (release-export (sess x) (drv x) 1)))
+                    (list (calls (drv y) 'keepalive) (fin y)))
+                  '(nil (((release quarantine 4096 0)) (0 0 0) 0)))
+            (same "an exported empty host tensor at 0" (fin (empty-export (cpu) nil)) '(nil (0 0 0) 0))
+            (same "an exported empty mapping at 0" (fin (empty-export (cpu) '(mmap mmap-writable))) '(nil (0 0 0) 0))
+            (same "an exported empty mapping with no allocation is not released"
+                  (let* ((x (own (cpu) 0 0 4096 0 '(mmap mmap-writable)))
+                         (y (export (sess x) (world) (own-h x) 1 nil))
+                         (z (free-h (sess y) (drv y) (own-h x)))
+                         (w (release-export (sess z) (drv z) 1)))
+                    (list (calls (drv w) 'release) (m/dlpack-dlpack-stats (sess w))))
+                  '(nil (0 0 0)))
+            (same "an exported empty device tensor at 0"
+                  (let* ((x (empty-export (gpu) '(cuda))) (y (wrap (sess x) (drv x) 0 8192 1)))
+                    (list (fin x) (fin y)))
+                  '((nil (0 1 0) 1) (nil (0 0 0) 0)))
+            (same "empty tensors at 0 without an export"
+                  (let* ((x (own (cpu) 0 0 0 0 nil))
+                         (y (own (sess x) 0 0 0 0 '(metal)))
+                         (z (own (sess y) 0 0 0 0 '(arena))))
+                    (fin (destroy (sess z) (world))))
+                  '(nil (0 0 0) 0))
+            (same "a failed pin gives the descriptor back"
+                  (let ((x (export (sess a) (fault (world) 'alloc-fail 'pin) (own-h a) 1 nil)))
+                    (list (nth 1 (reply x)) (only-kinds (steps (drv x)) '(alloc dealloc)) (leaks (drv x))))
+                  '(-6 ((alloc descriptor) (alloc pin) (dealloc descriptor)) 0))
+            (same "a failed descriptor on an exported tensor leaves its first export alone"
+                  (let ((x (export (sess b) (fault (drv b) 'alloc-fail 'descriptor) (own-h a) 1 nil)))
+                    (list (nth 1 (reply x)) (leaks (drv x)) (m/dlpack-dlpack-stats (sess x))))
+                  '(-6 2 (1 0 0)))
+            (same "an export that ends first frees its descriptor, and the free its pin"
+                  (let* ((x (release-export (sess b) (drv b) 1)) (y (free-h (sess x) (drv x) (own-h a))))
+                    (list (leaks (drv x)) (only-kinds (steps (drv y)) '(alloc release dealloc)) (leaks (drv y))))
+                  '(1 ((alloc descriptor) (alloc pin) (dealloc descriptor) (dealloc pin) (release cuda-pool 4096 64)) 0))
+            (same "an export that ends last frees both after the buffer"
+                  (let* ((x (own (cpu) 0 4 4096 64 nil))
+                         (y (export (sess x) (world) (own-h x) 1 nil))
+                         (z (free-h (sess y) (drv y) (own-h x)))
+                         (w (release-export (sess z) (drv z) 1)))
+                    (list (leaks (drv z)) (only-kinds (steps (drv w)) '(release dealloc)) (leaks (drv w))))
+                  '(2 ((dealloc descriptor) (release host 4096 64) (dealloc pin)) 0))
+            (same "exports that outlive destroy free everything, kept alive or leaked"
+                  (list (leaks (drv (let ((x (destroy (sess b) (drv b)))) (release-export (sess x) (drv x) 1))))
+                        (leaks (drv (let ((x (destroy (sess b) (fault (drv b) 'keep-fail t))))
+                                      (release-export (sess x) (drv x) 1)))))
+                  '(0 0))
+            (same "two finished buffers reap in the order their exports ended"
+                  (let* ((x (own (sess b) 0 4 8192 64 '(cuda)))
+                         (y (export (sess x) (drv b) (own-h x) 1 nil))
+                         (z (free-h (sess y) (drv y) (own-h a)))
+                         (w (free-h (sess z) (drv z) (own-h x)))
+                         (u (release-export (sess w) (drv w) 2))
+                         (k (release-export (sess u) (drv u) 1)))
+                    (fin (wrap (sess k) (drv k) 0 12288 1)))
+                  '(((release cuda-pool 8192 64) (release cuda-pool 4096 64)) (0 0 0) 0))))))
+
+;; ---- state that only a later call can see ----
+
+;; DMA bookkeeping, deleter order, the poison of an abort and the generation wrap. Each of these faults once
+;; survived the suite, because the call that made it still replied correctly.
+(def- t-aftermath () -> i64 (!try)
+  (let* ((a (three))
+         (h (pay a))
+         (ride (lambda ((st any)) (view (upds (sess a) (list (cons 'dma-pending t) (cons 'dma-stream st))) (drv a) h)))
+         (freed (lambda ((x any)) (calls (drv (free-h (sess x) (drv x) h)) 'dma-cap)))
+         (dma (upds (sess a) (list (cons 'dma-pending t) (cons 'dma-stream 777)))))
+    (total
+      (list (same "a readback sync clears DMA that rode the same stream" (freed (ride 4096)) nil)
+            (same "and keeps DMA on another stream pending" (freed (ride 777)) '((dma-cap 4096 777) (dma-cap 4096 777)
+                                                                                 (dma-cap 4096 777)))
+            (same "a free drains DMA once for all later frees"
+                  (let* ((x (free-h dma (drv a) h)) (y (free-h (sess x) (drv x) (- h 1))))
+                    (calls (drv y) 'sync-stream))
+                  '((sync-stream 777) (sync-stream 4096) (sync-stream 4096)))
+            (same "a stream switch drains DMA once"
+                  (let* ((x (set-stream dma (drv a) 8192)) (y (set-stream (sess x) (drv x) 16384)))
+                    (list (calls (drv y) 'dma-cap) (calls (drv y) 'sync-stream)))
+                  '(((dma-cap 4096 777)) ((sync-stream 777))))
+            (same "deleters run in slot order at destroy" (calls (drv (destroy (sess a) (drv a))) 'deleter)
+                  '((deleter 77 7001) (deleter 77 7002) (deleter 77 7003)))
+            (same "and a recycled slot keeps its slot position"
+                  (let* ((x (free-h (sess a) (drv a) (- h 2))) (y (imp-at (sess x) (drv x) 7004 20480)))
+                    (calls (drv (destroy (sess y) (drv y))) 'deleter))
+                  '((deleter 77 7001) (deleter 77 7004) (deleter 77 7002) (deleter 77 7003)))
+            (same "an abort that poisons destroy quarantines pending DMA"
+                  (let ((x (destroy (upd dma 'capturing t) (fault (drv a) 'abort (list nil nil t)))))
+                    (list (len (calls (drv x) 'release)) (calls (drv x) 'deleter) (cnt x 'poisoned)))
+                  '(3 nil t))
+            (same "while a clean abort drains it"
+                  (let ((x (destroy (upd dma 'capturing t) (drv a))))
+                    (list (calls (drv x) 'release) (len (calls (drv x) 'deleter)) (cnt x 'poisoned)))
+                  '(nil 3 nil))
+            (same "a generation past 45 bits wraps to 1, never 0"
+                  (pay (wrap (m/dlpack-cuda-session 2 35184372088831 4096 nil) (world) 0 4096 1)) 32769)
+            (same "a slot freed at the last generation stales its handle and works again"
+                  (let* ((x (wrap (m/dlpack-cuda-session 2 35184372088830 4096 nil) (world) 0 4096 1))
+                         (y (free-h (sess x) (drv x) (pay x)))
+                         (z (wrap (sess y) (drv y) 0 8192 1)))
+                    (list (pay x) (reply (view (sess z) (drv z) (pay x))) (pay z) (car (reply (view (sess z) (drv z) (pay z))))))
+                  (list 1152921504606814209 (stale) 65537 'ok))))))
+
+;; ---- scale ----
+
+;; Imports tensors i through n, each owned by its own managed tensor.
+(def- import-many ((s any) (d World) (i int) (n int)) -> any
+  (if (> i n) (list s d) (let ((x (imp-at s d (+ 100000 i) (* i 4096)))) (import-many (sess x) (drv x) (+ i 1) n))))
+
+;; Nearly a full table imports, resolves and destroys with every deleter run once and in order. The bound is
+;; far above the linear cost, about a tenth of a second, and far below the ten seconds of a list scan.
+(def- t-scale () -> i64 (!io !try)
+  (let* ((t0 (sys-time-ns))
+         (a (import-many (gpu) (world) 1 32000))
+         (v (view (nth 0 a) (nth 1 a) (+ 360448 32000)))
+         (z (destroy (sess v) (drv v)))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (ds (calls (drv z) 'deleter)))
+    (progn (print (cat "32000 imports and a destroy: " (str ms) " ms"))
+           (total (list (same "the last import resolves" (m/dlview-dev-ptr (pay v)) 131072000)
+                        (same "every deleter ran" (list (len ds) (car ds) (nth 31999 ds) (cnt z 'active-handles))
+                              '(32000 (deleter 77 100001) (deleter 77 132000) 0))
+                        (same "constant cost per tensor" (< ms 3000) t))))))
+
+;; ---- strictness of the mock ----
+
+;; Runs f, which must stop with an error that contains text.
+(def- stops ((text str) (f (fn () any))) -> i64 (!try !dyn)
+  (let ((r (xa-try f)))
+    (progn (must (and (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) text 0) 0))
+                 (cat "the mock accepted: " text)) 1)))
+
+;; The mock refuses what the checks above rely on it to refuse.
+(def- t-strict () -> i64 (!try !dyn)
+  (total (list (stops "deleter ran twice"
+                      (lambda () (m/dl-deleter! (cdr (m/dl-deleter! (world) 77 7001)) 78 7001)))
+               (stops "deleter identity 0" (lambda () (m/dl-deleter! (world) 0 7001)))
+               (stops "release of pointer 0" (lambda () (m/dl-release! (world) 'host 0 64)))
+               (stops "unknown release kind" (lambda () (m/dl-release! (world) 'nope 4096 64)))
+               (stops "buffer released twice"
+                      (lambda () (m/dl-release! (cdr (m/dl-release! (world) 'host 4096 64)) 'cuda-pool 4096 64)))
+               (stops "unknown allocation" (lambda () (m/dl-alloc! (world) 'nope)))
+               (stops "record that is not live" (lambda () (m/dl-dealloc! (world) 'pin 1)))
+               (stops "record that is not live"
+                      (lambda () (m/dl-dealloc! (cdr (m/dl-alloc! (world) 'descriptor)) 'pin 1)))
+               (stops "restore sentinel"
+                      (lambda () (m/dl-switch-stream! (world) 18446744073709551615))))))
+
+;; Runs every group of checks.
+(def xa-cli-main () (!io !try !dyn)
+  (let ((n (total (list (t-dtypes) (t-buffers) (t-descriptors) (t-export-plan) (t-import-basic)
+                        (t-import-refusals) (t-wrap-rebind) (t-handles) (t-gates) (t-refs) (t-export-basic)
+                        (t-export-lifecycle) (t-stream) (t-free-faults) (t-destroy) (t-device-gate)
+                        (t-ownership) (t-foreign-capture)
+                        (t-deleters) (t-capture) (t-teardown) (t-outlive)
+                        (t-allocations) (t-aftermath) (t-scale) (t-strict)))))
+    (progn (print (cat "PASS cuda_dlpack_ops_test: " (str n) " checks")) t)))
