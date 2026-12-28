@@ -44,9 +44,6 @@
   ;; Maximum tables in one database.
   (def MAX-TABLES () -> i64 256)
 
-  ;; Maximum synced tables in one database (section 9.6).
-  (def- MAX-SYNCED-TABLES () -> i64 256)
-
   ;; Maximum columns in one table.
   (def MAX-COLS () -> i64 256)
 
@@ -147,37 +144,37 @@
   ;; Constructor for an inclusive 61-bit integer range ColLimit (for i64/int columns).
   (def col-limit-int-range ((lo i64) (hi i64)) -> ColLimit (make-collimit nil 0 t lo hi))
 
-  ;; Map a db.types/ColDef type symbol to its canonical AlienDB Mobile ColKind, or nil if unsupported.
-  ;; Compares symbols directly via eq (never generic `str`, avoiding float-formatting reachability per section 11.2 L1).
-  (def col-kind-of ((ty sym)) -> (? ColKind)
+  ;; Resolve schema aliases to the canonical fingerprint tag, or 0 if unsupported.
+  (def- col-type-byte ((ty sym)) -> i64
     (cond
-      ((or (eq ty 'i64) (eq ty 'int)) (ColInt))
-      ((or (eq ty 'f64) (eq ty 'real)) (ColReal))
-      ((eq ty 'bool) (ColBool))
-      ((or (eq ty 'str) (eq ty 'text)) (ColStr))
-      ((eq ty 'bytes) (ColBytes))
-      (t nil)))
+      ((or (eq ty 'i64) (eq ty 'int)) 1)
+      ((or (eq ty 'f64) (eq ty 'real)) 2)
+      ((eq ty 'bool) 3)
+      ((or (eq ty 'str) (eq ty 'text)) 4)
+      ((eq ty 'bytes) 5)
+      (t 0)))
 
-  ;; Canonical tag byte (1..5) for a ColKind, used in schema fingerprinting.
-  (def- col-kind-byte ((k ColKind)) -> i64
-    (match k
-      ((ColInt) 1)
-      ((ColReal) 2)
-      ((ColBool) 3)
-      ((ColStr) 4)
-      ((ColBytes) 5)))
+  ;; Map a db.types/ColDef type symbol to its canonical AlienDB Mobile ColKind, or nil if unsupported.
+  (def col-kind-of ((ty sym)) -> (? ColKind)
+    (let ((tag (col-type-byte ty)))
+      (cond
+        ((fx= tag 1) (ColInt))
+        ((fx= tag 2) (ColReal))
+        ((fx= tag 3) (ColBool))
+        ((fx= tag 4) (ColStr))
+        ((fx= tag 5) (ColBytes))
+        (t nil))))
 
   ;; True iff byte b is an ASCII letter, digit, `_`, or `-`.
   (def- name-byte-p ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 95)
-        (fx= b 45)))
+    (let ((upper (fxand b 223)))
+      (or (and (fx>= upper 65) (fx<= upper 90))
+          (and (fx>= b 48) (fx<= b 57))
+          (fx= b 95) (fx= b 45))))
 
   ;; True iff every byte of s[i..n) satisfies name-byte-p.
   (def- name-bytes-ok-p ((s str) (i i64) (n i64)) -> bool
-    (or (fx>= i n) (and (name-byte-p (at s i)) (name-bytes-ok-p s (fx+ i 1) n))))
+    (or (fx>= i n) (and (name-byte-p (byte s i)) (name-bytes-ok-p s (fx+ i 1) n))))
 
   ;; True iff name is a valid database name: 1..120 ASCII letters, digits, `_`, or `-`.
   (def db-name-valid-p ((name str)) -> bool
@@ -236,9 +233,8 @@
   (def- (val-err a) ((e ValErr)) -> (res/Result a ValErr) (sl/dbm-err e ""))
 
   ;; True iff lim is valid for column kind k (and satisfies synced-table requirements when synced? is true).
-  (def- check-col-limit ((k ColKind) (lim ColLimit) (synced? bool)) -> (? ValErr)
-    (let ((kb (col-kind-byte k))
-          (hb (collimit-has-max-bytes lim))
+  (def- check-col-limit ((kb i64) (lim ColLimit) (synced? bool)) -> (? ValErr)
+    (let ((hb (collimit-has-max-bytes lim))
           (mb (collimit-max-bytes lim))
           (hr (collimit-has-int-range lim)))
       (cond
@@ -253,64 +249,38 @@
         (t nil))))
 
   ;; Maximum encoded byte width of one column value (for synced worst-case row calculation).
-  (def- col-max-encoded-bytes ((k ColKind) (lim ColLimit)) -> i64
-    (let ((kb (col-kind-byte k)))
-      (cond ((fx<= kb 2) 9) ((fx= kb 3) 2) (t (fx+ 5 (collimit-max-bytes lim))))))
+  (def- col-max-encoded-bytes ((k i64) (lim ColLimit)) -> i64
+    (cond ((fx<= k 2) 9) ((fx= k 3) 2) (t (fx+ 5 (collimit-max-bytes lim)))))
 
-  ;; Validate columns of tbl, checking names, IDs, types, check-ast, limits, and primary key; returns pk column index.
+  ;; Validate each column and sum widths for synced tables. The caller checks the row budget after indexes.
   (def- check-cols ((cols (list dbt/ColDef)) (col-ids (vec i64)) (limits (vec ColLimit)) (pk-col str) (synced? bool)
-                    (i i64) (seen-names (list str)) (seen-ids (list i64)) (pk-idx i64))
-      -> (res/Result i64 ValErr)
+                    (i i64) (seen-names (list str)) (seen-ids (list i64)) (pk-idx i64) (width i64))
+      -> (values i64 i64 (? ValErr))
     (if (null cols)
-      (if (fx< pk-idx 0) (val-err (ValBadPk)) (res/Ok pk-idx))
+      (values pk-idx width (if (fx< pk-idx 0) (ValBadPk) nil))
       (let* ((cd (car cols)) (nm (dbt/coldef-name cd)) (cid (vec-ref col-ids i))
-             (lim (vec-ref limits i)) (kind (col-kind-of (dbt/coldef-type cd))) (is-pk (equal nm pk-col)))
+             (lim (vec-ref limits i)) (kind (col-type-byte (dbt/coldef-type cd))) (is-pk (and (fx< pk-idx 0) (equal nm pk-col))))
         (cond
-          ((not (ident-valid-p nm)) (val-err (ValBadIdent)))
-          ((str-in-p nm seen-names) (val-err (ValDupColName)))
-          ((or (fx< cid 1) (fx> cid 2147483647)) (val-err (ValBadColId)))
-          ((i64-in-p cid seen-ids) (val-err (ValDupColId)))
-          ((not (equal (dbt/coldef-check-ast cd) "")) (val-err (ValCheckAstUnsupported)))
-          ((null kind) (val-err (ValBadColType)))
+          ((not (ident-valid-p nm)) (values -1 0 (ValBadIdent)))
+          ((str-in-p nm seen-names) (values -1 0 (ValDupColName)))
+          ((or (fx< cid 1) (fx> cid 2147483647)) (values -1 0 (ValBadColId)))
+          ((i64-in-p cid seen-ids) (values -1 0 (ValDupColId)))
+          ((not (fx= (len (dbt/coldef-check-ast cd)) 0)) (values -1 0 (ValCheckAstUnsupported)))
+          ((fx= kind 0) (values -1 0 (ValBadColType)))
           (t (let ((lerr (check-col-limit kind lim synced?)))
                (cond
-                 ((not (null lerr)) (val-err lerr))
-                 ((and is-pk (or (dbt/coldef-nullable cd) (not (fx= (col-kind-byte kind) 1))))
-                  (val-err (ValBadPk)))
+                 ((not (null lerr)) (values -1 0 lerr))
+                 ((and is-pk (or (dbt/coldef-nullable cd) (not (fx= kind 1))))
+                  (values -1 0 (ValBadPk)))
                  (t (check-cols (cdr cols) col-ids limits pk-col synced? (fx+ i 1)
-                                (cons nm seen-names) (cons cid seen-ids) (if is-pk i pk-idx))))))))))
+                                (cons nm seen-names) (cons cid seen-ids) (if is-pk i pk-idx)
+                                (if synced? (fx+ width (col-max-encoded-bytes kind lim)) width))))))))))
 
-  ;; Accumulate worst-case encoded row bytes for synced tables, stopping as soon as MAX-ROW-BYTES is exceeded.
-  (def- worst-row-loop ((cols (list dbt/ColDef)) (limits (vec ColLimit)) (pk-idx i64) (cell? bool) (i i64) (acc i64))
-      -> (res/Result i64 ValErr)
-    (if (null cols)
-      (res/Ok acc)
-      (let ((k (col-kind-of (dbt/coldef-type (car cols)))))
-        (if (null k)
-          (res/Err (ValBadColType))
-          (let* ((w (col-max-encoded-bytes k (vec-ref limits i)))
-                 (reg (if (and cell? (not (fx= i pk-idx))) (SYNC-REG-OVERHEAD) 0))
-                 (step (fx+ w reg)))
-            (if (fx> step (fx- (MAX-ROW-BYTES) acc))
-              (res/Err (ValSyncRowTooWide))
-              (worst-row-loop (cdr cols) limits pk-idx cell? (fx+ i 1) (fx+ acc step))))))))
-
-  ;; Worst-case encoded row bytes for a synced table (or 0 for any local table).
-  (def table-worst-row-bytes ((tbl MobileTable)) -> (res/Result i64 ValErr)
-    (match (validate-table-core tbl)
-      ((res/Err e) (res/Err e))
-      ((res/Ok pk-idx)
-       (if (not (synced-gran-p (mobiletable-sync-gran tbl)))
-         (res/Ok 0)
-         (let ((cell? (match (mobiletable-sync-gran tbl) ((SyncCell) t) (_ nil))))
-           (worst-row-loop (dbt/tableschema-cols (mobiletable-schema tbl)) (mobiletable-limits tbl) pk-idx cell? 0
-                           (fx+ (ROW-HEADER-BYTES) (SYNC-ROW-OVERHEAD))))))))
-
-  ;; Find the ColKind of column named col-name in cols, or nil.
-  (def- find-col-kind ((cols (list dbt/ColDef)) (col-name str)) -> (? ColKind)
+  ;; Find the canonical byte tag of col-name in cols, or 0.
+  (def- find-col-kind ((cols (list dbt/ColDef)) (col-name str)) -> i64
     (cond
-      ((null cols) nil)
-      ((equal (dbt/coldef-name (car cols)) col-name) (col-kind-of (dbt/coldef-type (car cols))))
+      ((null cols) 0)
+      ((equal (dbt/coldef-name (car cols)) col-name) (col-type-byte (dbt/coldef-type (car cols))))
       (t (find-col-kind (cdr cols) col-name))))
 
   ;; True iff idx-def appears identically in raw-idxs (comparing name, col, ordered).
@@ -332,13 +302,13 @@
         (cond
           ((or (not (ident-valid-p nm)) (str-in-p nm seen)) (ValBadIndex))
           ((or (fx< (mobileindex-def-version mi) 1) (fx> (mobileindex-def-version mi) 4294967295)) (ValBadVersion))
-          ((or (null ck) (not (idx-in-raw-p d raw-idxs))) (ValBadIndex))
+          ((or (fx= ck 0) (not (idx-in-raw-p d raw-idxs))) (ValBadIndex))
           ((and (mobileindex-unique mi) synced?) (ValSyncUniqueForbidden))
-          ((and (not (dbt/indexdef-ordered d)) (fx= (col-kind-byte ck) 2)) (ValHashIndexOnReal))
+          ((and (not (dbt/indexdef-ordered d)) (fx= ck 2)) (ValHashIndexOnReal))
           (t (check-indexes (cdr midxs) raw-idxs cols synced? (cons nm seen)))))))
 
-  ;; Core table validation without the worst-case sync row check; returns primary-key column index.
-  (def- validate-table-core ((tbl MobileTable)) -> (res/Result i64 ValErr)
+  ;; Validate a table once, returning the requested primary-key index or synced worst-case row size.
+  (def- validate-table-core ((tbl MobileTable) (size? bool)) -> (res/Result i64 ValErr)
     (let* ((sc (mobiletable-schema tbl))
            (cols (dbt/tableschema-cols sc))
            (ncols (len cols))
@@ -347,70 +317,70 @@
            (ridxs (dbt/tableschema-indexes sc))
            (extra (mobiletable-extra-local-structs tbl))
            (g (mobiletable-sync-gran tbl))
-           (synced? (synced-gran-p g)))
-      (cond
-        ((or (fx< (dbt/tableschema-id sc) 1) (fx> (dbt/tableschema-id sc) 2147483647)) (res/Err (ValBadTableId)))
-        ((not (ident-valid-p (dbt/tableschema-name sc))) (res/Err (ValBadIdent)))
+           (synced? (synced-gran-p g))
+           (early (cond
+        ((or (fx< (dbt/tableschema-id sc) 1) (fx> (dbt/tableschema-id sc) 2147483647)) (ValBadTableId))
+        ((not (ident-valid-p (dbt/tableschema-name sc))) (ValBadIdent))
         ((or (fx< (dbt/tableschema-version sc) 1) (fx> (dbt/tableschema-version sc) 4294967295))
-         (res/Err (ValBadVersion)))
-        ((not (sync-mode-ok-p (dbt/tableschema-sync-mode sc) g)) (res/Err (ValSyncModeMismatch)))
-        ((fx= ncols 0) (res/Err (ValNoColumns)))
-        ((fx> ncols (MAX-COLS)) (res/Err (ValTooManyColumns)))
-        ((not (fx= (vec-len (mobiletable-col-ids tbl)) ncols)) (res/Err (ValBadColId)))
-        ((not (fx= (vec-len (mobiletable-limits tbl)) ncols)) (res/Err (ValBadColLimit)))
+         (ValBadVersion))
+        ((not (sync-mode-ok-p (dbt/tableschema-sync-mode sc) g)) (ValSyncModeMismatch))
+        ((fx= ncols 0) (ValNoColumns))
+        ((fx> ncols (MAX-COLS)) (ValTooManyColumns))
+        ((not (fx= (vec-len (mobiletable-col-ids tbl)) ncols)) (ValBadColId))
+        ((not (fx= (vec-len (mobiletable-limits tbl)) ncols)) (ValBadColLimit))
         ((or (fx< extra 0) (fx> extra (MAX-LOCAL-STRUCTS)) (fx> nidx (fx- (MAX-LOCAL-STRUCTS) extra)))
-         (res/Err (ValTooManyLocalStructs)))
-        ((not (fx= nidx (len ridxs))) (res/Err (ValBadIndex)))
-      (t (match (check-cols cols (mobiletable-col-ids tbl) (mobiletable-limits tbl) (dbt/tableschema-pk-col sc)
-                            synced? 0 nil nil -1)
-           ((res/Err e) (res/Err e))
-           ((res/Ok pk-idx)
-            (let ((ierr (check-indexes midxs ridxs cols synced? nil)))
-              (if (not (null ierr)) (res/Err ierr) (res/Ok pk-idx)))))))))
+         (ValTooManyLocalStructs))
+        ((not (fx= nidx (len ridxs))) (ValBadIndex))
+                   (t nil))))
+      (if (not (null early))
+        (val-err early)
+        (bind (pk-idx width cerr)
+             (check-cols cols (mobiletable-col-ids tbl) (mobiletable-limits tbl)
+                         (dbt/tableschema-pk-col sc) synced? 0 nil nil -1 0)
+           (if (not (null cerr))
+             (val-err cerr)
+             (let* ((ierr (check-indexes midxs ridxs cols synced? nil))
+                    (bytes (if synced? (fx+ width (row-base-bytes tbl ncols)) 0)))
+               (cond
+                 ((not (null ierr)) (val-err ierr))
+                 ((fx> bytes (MAX-ROW-BYTES)) (val-err (ValSyncRowTooWide)))
+                 (t (res/Ok (if size? bytes pk-idx))))))))))
 
-  ;; Validate one table completely (including synced worst-case row size <= 1 MiB); returns pk column index.
+  ;; Worst-case encoded row bytes for a synced table, or zero for a valid local table.
+  (def table-worst-row-bytes ((tbl MobileTable)) -> (res/Result i64 ValErr)
+    (validate-table-core tbl t))
+
+  ;; Validate one table completely and return its primary-key column index.
   (def validate-table ((tbl MobileTable)) -> (res/Result i64 ValErr)
-    (match (validate-table-core tbl)
-      ((res/Err e) (res/Err e))
-      ((res/Ok pk-idx)
-       (if (not (synced-gran-p (mobiletable-sync-gran tbl)))
-         (res/Ok pk-idx)
-         (let ((cell? (match (mobiletable-sync-gran tbl) ((SyncCell) t) (_ nil))))
-           (match (worst-row-loop (dbt/tableschema-cols (mobiletable-schema tbl)) (mobiletable-limits tbl) pk-idx
-                                  cell? 0 (fx+ (ROW-HEADER-BYTES) (SYNC-ROW-OVERHEAD)))
-             ((res/Err e) (res/Err e))
-             ((res/Ok _) (res/Ok pk-idx))))))))
+    (validate-table-core tbl nil))
 
-  ;; Validate a full database schema: table count, unique IDs/names, synced table count, local structure limit.
+  ;; The synced table cap equals the total table cap, so one count enforces both.
   (def- validate-schema-loop ((tables (list MobileTable)) (seen-ids (list i64)) (seen-names (list str))
-                              (ntables i64) (nsynced i64) (nstructs i64)) -> (res/Result i64 ValErr)
+                              (ntables i64) (nstructs i64)) -> (res/Result i64 ValErr)
     (if (null tables)
       (res/Ok ntables)
       (let* ((tbl (car tables))
              (sc (mobiletable-schema tbl))
              (tid (dbt/tableschema-id sc))
              (tnm (dbt/tableschema-name sc))
-             (synced? (synced-gran-p (mobiletable-sync-gran tbl)))
-             (nt1 (fx+ ntables 1))
-             (ns1 (if synced? (fx+ nsynced 1) nsynced))
              (nidx (len (mobiletable-mobile-indexes tbl)))
              (extra (mobiletable-extra-local-structs tbl))
              (rem (fx- (MAX-LOCAL-STRUCTS) nstructs)))
         (cond
-          ((fx> nt1 (MAX-TABLES)) (res/Err (ValTooManyTables)))
-          ((fx> ns1 (MAX-SYNCED-TABLES)) (res/Err (ValTooManyTables)))
+          ((fx>= ntables (MAX-TABLES)) (res/Err (ValTooManyTables)))
           ((i64-in-p tid seen-ids) (res/Err (ValDupTableId)))
           ((str-in-p tnm seen-names) (res/Err (ValDupTableName)))
           ((or (fx< extra 0) (fx> extra rem) (fx> nidx (fx- rem extra)))
            (res/Err (ValTooManyLocalStructs)))
-          (t (match (validate-table tbl)
-               ((res/Err e) (res/Err e))
-               ((res/Ok _) (validate-schema-loop (cdr tables) (cons tid seen-ids) (cons tnm seen-names)
-                                                 nt1 ns1 (fx+ nstructs (fx+ nidx extra))))))))))
+          (t (let ((checked (validate-table tbl)))
+               (match checked
+                 ((res/Err _) checked)
+                 ((res/Ok _) (validate-schema-loop (cdr tables) (cons tid seen-ids) (cons tnm seen-names)
+                                                   (fx+ ntables 1) (fx+ nstructs (fx+ nidx extra)))))))))))
 
   ;; Validate a list of tables as a database schema; returns table count on success.
   (def validate-schema ((tables (list MobileTable))) -> (res/Result i64 ValErr)
-    (validate-schema-loop tables nil nil 0 0 0))
+    (validate-schema-loop tables nil nil 0 0))
 
   ;; Binary encoded size of one DbVal (no float printing: DbReal is fixed 9 bytes).
   (def- dbval-bin-size ((v dbt/DbVal)) -> i64
@@ -439,57 +409,70 @@
     (let* ((vs (dbt/dbrow-vals row)) (n (vec-len vs)))
       (vals-size-loop vs 0 n (row-base-bytes tbl n))))
 
-  ;; Validate and canonicalize one column value against cd and lim; returns canonical DbVal (with -0.0 -> +0.0).
+  ;; Validate one value and report its encoded size. A size of zero signals a negative real zero.
   (def- check-val ((cd dbt/ColDef) (lim ColLimit) (v dbt/DbVal) (is-pk bool) (pk i64))
-      -> (res/Result dbt/DbVal ValErr)
-    (let ((k (col-kind-of (dbt/coldef-type cd))))
-      (if (null k)
-        (val-err (ValBadColType))
-        (let ((kb (col-kind-byte k)))
-          (match v
-            (dbt/DbNull
-             (if (or is-pk (not (dbt/coldef-nullable cd))) (val-err (ValRowNull)) (res/Ok (dbt/DbNull))))
-            ((dbt/DbInt n)
+      -> (values i64 (? ValErr))
+    (let ((k (col-type-byte (dbt/coldef-type cd))))
+      (if (fx= k 0)
+        (values 0 (ValBadColType))
+        (match v
+          (dbt/DbNull
+           (if (or is-pk (not (dbt/coldef-nullable cd))) (values 0 (ValRowNull)) (values 1 nil)))
+          ((dbt/DbInt n)
+           (cond
+             ((or (not (fx= k 1)) (not (dbt/db-i61-valid-p n))) (values 0 (ValRowType)))
+             ((and is-pk (not (fx= n pk))) (values 0 (ValRowPkMismatch)))
+             ((and (collimit-has-int-range lim)
+                   (or (fx< n (collimit-min-int lim)) (fx> n (collimit-max-int lim))))
+              (values 0 (ValRowLimit)))
+             (t (values 9 nil))))
+          ((dbt/DbReal r)
+           (if (or (not (fx= k 2)) (not (sl/dbm-f64-finite-p r)))
+             (values 0 (ValRowType))
+             (values (if (sl/dbm-neg-zero-p r) 0 9) nil)))
+          ((dbt/DbBool _) (if (fx= k 3) (values 2 nil) (values 0 (ValRowType))))
+          ((dbt/DbText s)
+           (let ((n (len s)))
              (cond
-               ((or (not (fx= kb 1)) (not (dbt/db-i61-valid-p n))) (val-err (ValRowType)))
-               ((and is-pk (not (fx= n pk))) (val-err (ValRowPkMismatch)))
-               ((and (collimit-has-int-range lim)
-                     (or (fx< n (collimit-min-int lim)) (fx> n (collimit-max-int lim))))
-                (val-err (ValRowLimit)))
-               (t (res/Ok v))))
-            ((dbt/DbReal r)
-             (if (or (not (fx= kb 2)) (not (sl/dbm-f64-finite-p r)))
-               (val-err (ValRowType))
-               (res/Ok (dbt/DbReal (canonicalize-f64 r)))))
-            ((dbt/DbBool _) (if (fx= kb 3) (res/Ok v) (val-err (ValRowType))))
-            ((dbt/DbText s)
+               ((or (not (fx= k 4)) (not (sl/dbm-utf8-valid-p s))) (values 0 (ValRowType)))
+               ((and (collimit-has-max-bytes lim) (fx> n (collimit-max-bytes lim))) (values 0 (ValRowLimit)))
+               (t (values (fx+ 5 n) nil)))))
+          ((dbt/DbBytes b)
+           (let ((n (len b)))
              (cond
-               ((or (not (fx= kb 4)) (not (sl/dbm-utf8-valid-p s))) (val-err (ValRowType)))
-               ((and (collimit-has-max-bytes lim) (fx> (len s) (collimit-max-bytes lim))) (val-err (ValRowLimit)))
-               (t (res/Ok v))))
-            ((dbt/DbBytes b)
-             (cond
-               ((not (fx= kb 5)) (val-err (ValRowType)))
-               ((and (collimit-has-max-bytes lim) (fx> (len b) (collimit-max-bytes lim))) (val-err (ValRowLimit)))
-               (t (res/Ok v)))))))))
+               ((not (fx= k 5)) (values 0 (ValRowType)))
+               ((and (collimit-has-max-bytes lim) (fx> n (collimit-max-bytes lim))) (values 0 (ValRowLimit)))
+               (t (values (fx+ 5 n) nil)))))))))
 
-  ;; Validate and canonicalize every column value of row, verifying pk-idx matches pk-col and size budget fits.
-  (def- check-row-loop ((cols (list dbt/ColDef)) (limits (vec ColLimit)) (vs (vec dbt/DbVal)) (pk-idx i64)
-                        (pk-col str) (pk i64) (i i64) (out (!vec dbt/DbVal)) (used i64))
-      -> (res/Result (vec dbt/DbVal) ValErr)
-    (if (null cols)
-      (res/Ok out)
-      (let ((col (car cols)))
-        (if (and (fx= i pk-idx) (not (equal (dbt/coldef-name col) pk-col)))
-          (val-err (ValBadPk))
-          (match (check-val col (vec-ref limits i) (vec-ref vs i) (fx= i pk-idx) pk)
-            ((res/Err e) (val-err e))
-            ((res/Ok cv)
-             (let ((sz (dbval-bin-size cv)))
-               (if (fx> sz (fx- (MAX-ROW-BYTES) used))
-                 (val-err (ValRowLimit))
-                 (check-row-loop (cdr cols) limits vs pk-idx pk-col pk (fx+ i 1) (vec-set out i cv)
-                                 (fx+ used sz))))))))))
+  ;; Copy a validated row containing a negative zero, canonicalizing real values as needed.
+  (def- canonical-vals ((vs (vec dbt/DbVal)) (i i64) (n i64) (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (fx= i n)
+      out
+      (let* ((v (vec-ref vs i))
+             (cv (match v ((dbt/DbReal r) (if (sl/dbm-neg-zero-p r) (dbt/DbReal (canonicalize-f64 r)) v)) (_ v))))
+        (canonical-vals vs (fx+ i 1) n (vec-set out i cv)))))
+
+  ;; Validate in column order and remember whether the row needs a canonical copy.
+  (def- check-row-loop ((cols (list dbt/ColDef)) (limits (vec ColLimit)) (row dbt/DbRow) (pk-idx i64)
+                        (pk-col str) (i i64) (used i64) (has-zero bool))
+      -> (res/Result dbt/DbRow ValErr)
+    (let ((vs (dbt/dbrow-vals row)))
+      (if (null cols)
+        (if has-zero
+          (let ((n (vec-len vs)))
+            (res/Ok (dbt/make-dbrow (dbt/dbrow-pk row) (canonical-vals vs 0 n (vec-make n (dbt/DbNull))))))
+          (res/Ok row))
+        (let* ((col (car cols)) (is-pk (fx= i pk-idx)) (v (vec-ref vs i)))
+          (if (and is-pk (not (equal (dbt/coldef-name col) pk-col)))
+            (val-err (ValBadPk))
+            (bind (size e) (check-val col (vec-ref limits i) v is-pk (dbt/dbrow-pk row))
+              (if (not (null e))
+                (val-err e)
+                (let* ((zero (fx= size 0)) (sz (if zero 9 size)))
+                  (if (fx> sz (fx- (MAX-ROW-BYTES) used))
+                    (val-err (ValRowLimit))
+                    (check-row-loop (cdr cols) limits row pk-idx pk-col (fx+ i 1) (fx+ used sz)
+                                    (or has-zero zero)))))))))))
 
   ;; Validate a row against an already-validated tbl and its pk-idx in O(cols) time.
   (def- validate-row-checked-impl ((tbl MobileTable) (pk-idx i64) (row dbt/DbRow)) -> (res/Result dbt/DbRow ValErr)
@@ -506,12 +489,9 @@
         ((not (dbt/db-i61-valid-p pk)) (val-err (ValRowPkMismatch)))
         ((not (fx= (vec-len vs) ncols)) (val-err (ValRowColCount)))
         ((fx> base (MAX-ROW-BYTES)) (val-err (ValRowLimit)))
-        (t (match (check-row-loop cols (mobiletable-limits tbl) vs pk-idx (dbt/tableschema-pk-col sc) pk 0
-                                  (vec-make ncols (dbt/DbNull)) base)
-             ((res/Err e) (val-err e))
-             ((res/Ok cvals) (res/Ok (dbt/make-dbrow pk cvals))))))))
+        (t (check-row-loop cols (mobiletable-limits tbl) row pk-idx (dbt/tableschema-pk-col sc) 0 base nil)))))
 
-  ;; Validate a row against tbl with precomputed pk-idx, canonicalizing -0.0 -> +0.0 and enforcing the 64 KiB row cap.
+  ;; Validate a row against tbl with precomputed pk-idx, canonicalizing -0.0 -> +0.0 and enforcing the 1 MiB row cap.
   (def validate-row-checked ((tbl MobileTable) (pk-idx i64) (row dbt/DbRow)) -> (res/Result dbt/DbRow ValErr)
     (validate-row-checked-impl tbl (fx+ pk-idx 0) row))
 
@@ -560,10 +540,10 @@
     (if (null cols)
       sb
       (let* ((cd (car cols))
-             (k (or (col-kind-of (dbt/coldef-type cd)) (ColInt)))
+             (k (col-type-byte (dbt/coldef-type cd)))
              (lim (vec-ref lims i))
              ((s1 !strbuf) (strbuf-push-u32! sb (vec-ref cids i)))
-             ((s2 !strbuf) (strbuf-push-byte! s1 (col-kind-byte k)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (if (fx= k 0) 1 k)))
              ((s3 !strbuf) (strbuf-push-byte! s2 (if (dbt/coldef-nullable cd) 1 0)))
              ((s4 !strbuf) (strbuf-push-byte! s3 (if (collimit-has-max-bytes lim) 1 0)))
              ((s5 !strbuf) (strbuf-push-u32! s4 (if (collimit-has-max-bytes lim) (collimit-max-bytes lim) 0)))
@@ -622,15 +602,15 @@
 
   ;; True iff two column type symbols map to the same canonical ColKind.
   (def- col-type-eq-p ((ta sym) (tb sym)) -> bool
-    (let ((ka (col-kind-of ta)) (kb (col-kind-of tb)))
-      (and (not (null ka)) (not (null kb)) (fx= (col-kind-byte ka) (col-kind-byte kb)))))
+    (let ((ka (col-type-byte ta)))
+      (and (not (fx= ka 0)) (fx= ka (col-type-byte tb)))))
 
   ;; True iff col type requires a declared max-bytes limit on migration (str or bytes per section 6.9).
   (def mig-col-limit-ok-p ((col dbt/ColDef) (lim ColLimit)) -> bool
-    (let ((k (col-kind-of (dbt/coldef-type col))))
+    (let ((k (col-type-byte (dbt/coldef-type col))))
       (cond
-        ((null k) nil)
-        ((fx>= (col-kind-byte k) 4) (collimit-has-max-bytes lim))
+        ((fx= k 0) nil)
+        ((fx>= k 4) (collimit-has-max-bytes lim))
         (t t))))
 
   ;; True iff old-cols is an exact name/type/nullable prefix of new-cols with a valid trailing nullable col.
@@ -653,11 +633,7 @@
       t
       (let ((la (vec-ref olims i)) (lb (vec-ref nlims i)))
         (if (and (fx= (vec-ref ocids i) (vec-ref ncids i))
-                 (eq (collimit-has-max-bytes la) (collimit-has-max-bytes lb))
-                 (fx= (collimit-max-bytes la) (collimit-max-bytes lb))
-                 (eq (collimit-has-int-range la) (collimit-has-int-range lb))
-                 (fx= (collimit-min-int la) (collimit-min-int lb))
-                 (fx= (collimit-max-int la) (collimit-max-int lb)))
+                 (equal la lb))
           (mig-prefix-vecs-ok-p ocids ncids olims nlims (fx+ i 1) n)
           nil))))
 
@@ -697,10 +673,10 @@
 
   ;; True iff two MobileTables are valid and identical in canonical ADSC v1 encoding (used to verify non-target tables).
   (def mt-exact-eq-p ((a MobileTable) (b MobileTable)) -> bool
-    (match (validate-schema (list a))
+    (match (validate-table a)
       ((res/Err _) nil)
       ((res/Ok _)
-       (match (validate-schema (list b))
+       (match (validate-table b)
          ((res/Err _) nil)
          ((res/Ok _)
           (let ((sa (mobiletable-schema a)) (sb (mobiletable-schema b)))
