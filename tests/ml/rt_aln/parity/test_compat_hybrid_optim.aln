@@ -1,0 +1,685 @@
+;;; Compiled CPU wire-contract fixtures. Run from the repository root with:
+;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;   --file tests/ml/rt_aln/parity/test_compat_hybrid_optim.aln \
+;;;   --link-exe /tmp/test_compat_hybrid_optim --link-lib dl --link-lib pthread --link-lib m
+;;; /tmp/test_compat_hybrid_optim
+;;; Literal payloads and independent buffer checks pin results and errors.
+
+(import cpu.rt_iface :as rt)
+(import cpu.compat_hybrid_optim :as ho)
+(import str :as s)
+
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+;; Count each passing assertion; a mismatch prints the label and the values.
+(def- expect ((c i64) (label str) (got any) (want any)) -> i64 !ffi
+  (if (not (equal got want))
+    (error (cat label ": got " (str got) "; want " (str want)))
+    (ffi-handle-set c (fx+ (ffi-handle-get c) 1))))
+
+;; Setup errors fail loudly but do not inflate the assertion count.
+(def- ok ((r (pair sym any)) (ctx str)) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat ctx ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Keep the state and registry together so the test can exercise both interfaces.
+(struct Fixture (n i64) (st rt/RtState) (reg rt/VerbRegistry))
+
+;; Test the success payload through the real registry, including empty replies.
+(def- call ((f Fixture) (verb str) (a (list str))) -> any (!ffi !dyn)
+  (ok (rt/verb-dispatch (fixture-reg f) (fixture-st f) verb a) verb))
+
+;; Compare structured error codes rather than treating any failure as success.
+(def- expect-error ((f Fixture) (label str) (r (pair sym any)) (code str)) -> i64 !ffi
+  (expect (fixture-n f) label (if (eq (car r) 'err) (rt/rterr-code (cdr r)) "OK") code))
+
+;; Check a rejected request through the registry.
+(def- err ((f Fixture) (verb str) (a (list str)) (code str)) -> i64 (!ffi !dyn)
+  (expect-error f verb (rt/verb-dispatch (fixture-reg f) (fixture-st f) verb a) code))
+
+;; Allocate a simple fixture tensor; callers write raw, known bit patterns.
+(def- tensor ((f Fixture) (dt i64) (n i64)) -> rt/TensorSlot !ffi
+  (ok (rt/rt-tensor-alloc! (fixture-st f) dt (list n) nil) "fixture allocation"))
+
+;; Publish a view without transferring the storage's ownership to the state.
+(def- borrowed ((f Fixture) (dt i64) (n i64) (addr i64)) -> rt/TensorSlot !ffi
+  (ok (rt/rt-tensor-alloc-borrowed! (fixture-st f) dt (list n) addr) "borrowed fixture allocation"))
+
+;; Resolve an output under the same owner that submitted the request.
+(def- slot ((f Fixture) (h i64)) -> rt/TensorSlot !ffi
+  (ok (rt/rt-tensor-get (fixture-st f) h) "fixture handle"))
+
+;; Use decimal handles exactly as clients do.
+(def- h ((slot rt/TensorSlot)) -> str (str (rt/tensorslot-handle slot)))
+
+;; Name the storage used by independent in-place checks.
+(def- p ((slot rt/TensorSlot)) -> i64 (rt/tensorslot-host-ptr slot))
+
+;; Queue 16 more snapshots so ticket 1 is no longer in the ring.
+(def- wrap-polls ((f Fixture) (flag str) (n i64)) -> i64 (!ffi !dyn)
+  (if (fx= n 0) 0
+    (progn (call f "GRAD_FINITE_POLL_ASYNC" (list flag)) (wrap-polls f flag (fx- n 1)))))
+
+;; Verify flag persistence, narrow dtype support, ring wrap and session isolation.
+(def- test-finite ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (st (fixture-st f)) (flag (tensor f 3 2))
+         (g (tensor f 0 3)) (b (tensor f 8 1)) (half (tensor f 7 3)) (other (rt/rt-state-new 1)))
+    (ffi-write-i32 (p flag) 0 7) (ffi-write-i32 (p flag) 4 17)
+    (expect c "direct init reply" (ok (ho/compat-ho-call st "GRAD_FINITE_INIT" (list (h flag))) "direct init") "")
+    (expect c "init clears only lane zero" (list (ffi-read-u32 (p flag) 0) (ffi-read-u32 (p flag) 4)) '(0 17))
+    (expect c "first ticket" (call f "GRAD_FINITE_POLL_ASYNC" (list (h flag))) "1 none")
+    (ffi-write-i32 (p g) 8 2139095040)
+    (expect c "check reply" (call f "GRAD_FINITE_CHECK" (list (h g) (h flag))) "")
+    (expect c "f32 inf detected" (ffi-read-u32 (p flag) 0) 1)
+    (expect c "second ticket returns first snapshot" (call f "GRAD_FINITE_POLL_ASYNC" (list (h flag))) "2 0")
+    (expect c "wait retained verdict" (call f "GRAD_FINITE_POLL_WAIT" '("2")) "1")
+    (expect c "read retained verdict" (call f "GRAD_FINITE_POLL_READ" '("1")) "0")
+    (expect c "unknown positive u64 ticket" (call f "GRAD_FINITE_POLL_READ" '("18446744073709551615")) "expired")
+    (call f "GRAD_FINITE_CHECK" (list (h b) (h flag)))
+    (expect c "clean BF16 does not clear flag" (ffi-read-u32 (p flag) 0) 1)
+    (call f "GRAD_FINITE_INIT" (list (h flag)))
+    (ffi-write-u16 (p b) 0 65409)
+    (call f "GRAD_FINITE_CHECK" (list (h b) (h flag)))
+    (expect c "BF16 NaN detected" (ffi-read-u32 (p flag) 0) 1)
+    (call f "GRAD_FINITE_INIT" (list (h flag)))
+    (ffi-write-u16 (p half) 4 64512)
+    (call f "GRAD_FINITE_CHECK" (list (h half) (h flag)))
+    (expect c "odd f16 tail detected" (ffi-read-u32 (p flag) 0) 1)
+    (expect c "guard telemetry bytes" (call f "GRAD_FINITE_INFO" nil)
+      "inits=3 checks=4 adamw=0 adagrad=0 advances=0 scale_sets=0 dry=0 polls=2 poll_ready=3 poll_pending=0 poll_waits=0 module=0 pinned=0")
+    (wrap-polls f (h flag) 16)
+    (expect c "ticket 2 expired after wrap" (call f "GRAD_FINITE_POLL_READ" '("2")) "expired")
+    (expect c "ticket 3 survives wrap" (call f "GRAD_FINITE_POLL_READ" '("3")) "1")
+    (expect c "another state has no ticket 3" (ok (ho/compat-ho-call other "GRAD_FINITE_POLL_READ" '("3")) "isolated poll") "expired")
+    (rt/rt-state-destroy! other)
+    (err f "GRAD_FINITE_INIT" (list (h b)) "BAD_DTYPE")
+    (err f "GRAD_FINITE_POLL_ASYNC" '("-1") "ERR_STALE_HANDLE")
+    (err f "GRAD_FINITE_POLL_WAIT" '("1oops") "ERR_PARSE")
+    (expect c "INFO ignores trailing tokens" (call f "GRAD_FINITE_INFO" '("extra")) (call f "GRAD_FINITE_INFO" nil))
+    (call f "GRAD_FINITE_INIT" (list (h flag)))
+    (expect c "wrapped slot replaces the prior nonfinite verdict" (call f "GRAD_FINITE_POLL_ASYNC" (list (h flag))) "19 1")
+    (expect c "wrapped slot clears its nonfinite bit" (call f "GRAD_FINITE_POLL_READ" '("19")) "0")))
+
+;; Pin guarded skip, literal and resident controls and mixed precision updates.
+(def- test-guard ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (flag (tensor f 2 1)) (inv (tensor f 0 1)) (state (tensor f 1 3))
+         (w (tensor f 0 2)) (g (tensor f 7 2)) (m (tensor f 0 2)) (v (tensor f 0 2)) (sum (tensor f 0 1))
+         (adam (list (h w) (h g) (h m) (h v) (h flag) "1" "0.75" "0.875" "1" "0.125"))
+         (row (list (h w) (h g) (h sum) (h flag) "1" "2" "1" "0" "1" (cat "h:" (h inv))))
+         (advance (list (h flag) (h state) "0.5" "0.25")))
+    (ffi-write-f32 (p w) 0 2.0) (ffi-write-f32 (p w) 4 3.0)
+    (ffi-write-u16 (p g) 0 16384) (ffi-write-u16 (p g) 2 49152)
+    (ffi-write-f32 (p m) 0 2.0) (ffi-write-f32 (p m) 4 -2.0)
+    (ffi-write-f32 (p v) 0 4.0) (ffi-write-f32 (p v) 4 4.0)
+    (ffi-write-f64 (p state) 8 1.0) (ffi-write-f64 (p state) 16 1.0)
+    (expect c "set exact hex inverse scale" (call f "GRAD_GUARD_SCALE_SET" (list (h inv) "0X3FE0000000000000")) "")
+    (expect c "resident scale lane" (ffi-read-u32 (p inv) 0) 1056964608)
+    (ffi-write-i32 (p flag) 0 1)
+    (expect c "guarded AdamW skip reply" (call f "ADAMW_STEP_GUARDED" (append adam '("1"))) "")
+    (expect c "guarded Adagrad skip reply" (call f "ROWWISE_ADAGRAD_GUARDED" row) "")
+    (expect c "guarded advance skip reply" (call f "GRAD_GUARD_STEP_ADVANCE" advance) "")
+    (expect c "skip leaves parameters, moments and state unchanged"
+      (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p m) 0) (ffi-read-f32 (p v) 0) (ffi-read-f32 (p sum) 0)
+            (ffi-read-f64 (p state) 0)) '(2.0 2.0 4.0 0.0 0.0))
+    (call f "GRAD_FINITE_INIT" (list (h flag)))
+    (expect c "advance applies" (call f "GRAD_GUARD_STEP_ADVANCE" advance) "")
+    (expect c "exact step and powers" (list (ffi-read-f64 (p state) 0) (ffi-read-f64 (p state) 8) (ffi-read-f64 (p state) 16))
+      '(1.0 0.5 0.25))
+    (expect c "guarded AdamW applies" (call f "ADAMW_STEP_GUARDED" (append adam (list (cat "h:" (h state)) "0.5"))) "")
+    (expect c "AdamW nonfused result" (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p w) 4) (ffi-read-f32 (p m) 0)
+      (ffi-read-f32 (p m) 4) (ffi-read-f32 (p v) 0)) '(0.8622570037841797 3.5127429962158203 1.75 -1.75 3.625))
+    (expect c "guarded Adagrad applies" (call f "ROWWISE_ADAGRAD_GUARDED" row) "")
+    (expect c "Adagrad mean squares and params" (list (ffi-read-f32 (p sum) 0) (ffi-read-f32 (p w) 0) (ffi-read-f32 (p w) 4))
+      '(1.0 0.3622570037841797 4.01274299621582))
+    (err f "GRAD_GUARD_SCALE_SET" (list (h inv) "0") "BAD_ARG")
+    (err f "GRAD_GUARD_STEP_ADVANCE" (list (h flag) (h state) "1e-350" "0.25") "ERR_PARSE")
+    (err f "GRAD_GUARD_STEP_ADVANCE" (list (h flag) (h inv) "0.5" "0.25") "BAD_DTYPE")
+    (err f "ADAMW_STEP_GUARDED" (append adam '("0")) "BAD_ARG")
+    (err f "ADAMW_STEP_GUARDED" (append adam '("r:0")) "ERR_PARSE")
+    (err f "ROWWISE_ADAGRAD_GUARDED"
+      (append (list (h w) (h g) (h sum) (h flag)) '("1152921504606846975" "2147483647" "1" "0" "1")) "SHAPE_MISMATCH")
+    ;; With beta1=beta2=0, x=+/-2*0.25=+/-0.5 and sqrt(v)+eps=0.5+0.5=1.
+    (call f "GRAD_GUARD_SCALE_SET" (list (h inv) "0.25"))
+    (ffi-write-f32 (p w) 0 8.0) (ffi-write-f32 (p w) 4 4.0)
+    (call f "ADAMW_STEP_GUARDED"
+      (list (h w) (h g) (h m) (h v) (h flag) "1" "0" "0" "0.5" "0" "1" (cat "h:" (h inv))))
+    (expect c "AdamW resident inverse scale updates both signs"
+      (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p w) 4) (ffi-read-f32 (p m) 0) (ffi-read-f32 (p v) 0))
+      '(7.5 4.5 0.5 0.25))))
+
+;; Pin a literal AdamW step and coupled row decay with two packed gradients of each dtype.
+(def- test-guard-packed ((f Fixture) (name str) (dt i64) (pos i64) (neg i64)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (w (tensor f 0 2)) (m (tensor f 0 2)) (v (tensor f 0 2))
+         (sum (tensor f 0 1)) (flag (tensor f 2 1)) (storage (tensor f dt 4))
+         (g (borrowed f dt 2 (p storage))))
+    ;; Padding makes an incorrect 4-byte stride read zero instead of reading past the allocation.
+    (ffi-write-u16 (p g) 0 pos) (ffi-write-u16 (p g) 2 neg)
+    (ffi-write-f32 (p w) 0 2.0) (ffi-write-f32 (p w) 4 -3.0)
+    (ffi-write-f32 (p m) 0 1.0) (ffi-write-f32 (p m) 4 -1.0)
+    (ffi-write-f32 (p v) 0 1.0) (ffi-write-f32 (p v) 4 1.0)
+    ;; At t=2, beta1^t=0.25 and beta2^t=0.36. With m'=+/-1 and v'=1,
+    ;; the step size is 0.75/0.75=1 and the denominator rounds to 1.25+0.75=2.
+    (expect c (cat name " literal AdamW reply")
+      (call f "ADAMW_STEP_GUARDED" (append (list (h w) (h g) (h m) (h v) (h flag))
+        '("0.75" "0.5" "0.6" "0.75" "0" "2"))) "")
+    (expect c (cat name " literal bias powers and packed AdamW lanes")
+      (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p w) 4) (ffi-read-f32 (p m) 0)
+            (ffi-read-f32 (p m) 4) (ffi-read-f32 (p v) 0) (ffi-read-f32 (p v) 4))
+      '(1.5 -2.5 1.0 -1.0 1.0 1.0))
+    (ffi-write-f32 (p w) 0 -4.0) (ffi-write-f32 (p w) 4 4.0)
+    ;; g + 0.5*w = (-1,+1), so mean square = 1 and rate = 1/(1+1).
+    (expect c (cat name " row decay reply")
+      (call f "ROWWISE_ADAGRAD_GUARDED" (append (list (h w) (h g) (h sum) (h flag))
+        '("1" "2" "1" "0.5" "1"))) "")
+    (expect c (cat name " row decay shrinks both signs and uses both packed lanes")
+      (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p w) 4) (ffi-read-f32 (p sum) 0))
+      '(-3.5 3.5 1.0))))
+
+;; Two distinct packed rows catch a byte stride that only works for a single row.
+(def- test-guard-packed-rows ((f Fixture) (name str) (dt i64) (one i64) (two i64)) -> i64 (!ffi !dyn)
+  (let* ((w (tensor f 0 4)) (sum (tensor f 0 2)) (flag (tensor f 2 1))
+         (storage (tensor f dt 8)) (g (borrowed f dt 4 (p storage))))
+    ;; Zero padding keeps a wrong four-byte element stride between rows in bounds.
+    (ffi-write-u16 (p g) 0 one) (ffi-write-u16 (p g) 2 (fx+ one 32768))
+    (ffi-write-u16 (p g) 4 two) (ffi-write-u16 (p g) 6 (fx+ two 32768))
+    ;; Rows (+1,-1) and (+2,-2) have mean squares 1 and 4, and rates 6/(1+1) and 6/(2+1).
+    (call f "ROWWISE_ADAGRAD_GUARDED" (list (h w) (h g) (h sum) (h flag) "2" "2" "6" "0" "1"))
+    (expect (fixture-n f) (cat name " packed Adagrad row stride")
+      (list (ffi-read-f32 (p sum) 0) (ffi-read-f32 (p sum) 4)
+            (ffi-read-f32 (p w) 0) (ffi-read-f32 (p w) 4) (ffi-read-f32 (p w) 8) (ffi-read-f32 (p w) 12))
+      '(1.0 4.0 -3.0 3.0 -4.0 4.0))))
+
+;; A ramp gives each reduction lane two nonzero contributions and a distinct sum.
+(def- fill-wide-grad ((g i64) (i i64)) -> i64 !ffi
+  (if (fx= i 64) 0
+    (progn
+      (ffi-write-f32 g (fx* i 4) (f64 (fx+ i 1)))
+      (fill-wide-grad g (fx+ i 1)))))
+
+;; Dropping any reduction lane or the second block changes the exact mean square.
+(def- test-guard-wide-row ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((w (tensor f 0 64)) (g (tensor f 0 64)) (sum (tensor f 0 1)) (flag (tensor f 2 1)))
+    (fill-wide-grad (p g) 0)
+    (call f "ROWWISE_ADAGRAD_GUARDED" (list (h w) (h g) (h sum) (h flag) "1" "64" "1" "0" "1"))
+    ;; The mean of 1^2 through 64^2 is 65*129/6, exactly representable as f32.
+    (expect (fixture-n f) "Adagrad reduces all 32 lanes across 64 columns" (ffi-read-f32 (p sum) 0) 1397.5)))
+
+;; Replace one wire token without changing any other argument or its order.
+(def- replace-arg ((a (list str)) (i i64) (value str)) -> (list str)
+  (if (fx= i 0) (cons value (cdr a)) (cons (car a) (replace-arg (cdr a) (fx- i 1) value))))
+
+;; Swap in exactly one borrowed target per call so no other target can mask a missing check.
+(def- reject-targets ((f Fixture) (verb str) (a (list str)) (code str) (targets (list (pair i64 str)))) -> i64 (!ffi !dyn)
+  (if (null targets) 0
+    (let* ((target (car targets)) (i (car target))
+           (r (rt/verb-dispatch (fixture-reg f) (fixture-st f) verb (replace-arg a i (cdr target)))))
+      (expect-error f (cat verb " borrowed argument " (str i)) r code)
+      (reject-targets f verb a code (cdr targets)))))
+
+;; Retire borrowed handles before unmapping the fixture's shared read-only page.
+(def- retire-borrowed ((st rt/RtState) (xs (list rt/TensorSlot))) -> i64 !ffi
+  (if (null xs) 0
+    (progn
+      (ok (rt/rt-tensor-free! st (rt/tensorslot-handle (car xs))) "retire borrowed target")
+      (retire-borrowed st (cdr xs)))))
+
+;; Exercise each guarded, state, multi-step, AMP and decode write position with a clear guard.
+(def- test-borrowed-writes ((f Fixture) (addr i64)) -> i64 (!ffi !dyn)
+  (let* ((w (tensor f 0 1)) (g (tensor f 0 1)) (m (tensor f 0 1)) (v (tensor f 0 1))
+         (sum (tensor f 0 1)) (flag (tensor f 2 1)) (ag (tensor f 8 1)) (model (tensor f 8 1))
+         (ro (borrowed f 0 1 addr)) (narrow (borrowed f 8 1 addr)) (powers (borrowed f 1 3 addr))
+         (state (borrowed f 0 64 addr)) (meta (borrowed f 2 6 addr))
+         (id (str (call f "OPTIM_STATE_NEW" '("1" "2" "0.5" "7"))))
+         (checkpoint (s/split-ws (call f "OPTIM_STATE_DUMP" (list id))))
+         (controls '("1" "0.5" "0.75" "1" "0"))
+         (head (append (list id) controls '("8" "1")))
+         (writes (list (cons 8 (h ro)) (cons 10 (h ro)) (cons 11 (h ro)) (cons 0 (h state)))))
+    (ffi-write-f32 (p g) 0 1.0) (ffi-write-u16 (p ag) 0 16256)
+    (err f "GRAD_GUARD_STEP_ADVANCE" (list (h flag) (h powers) "0.5" "0.75") "BAD_DTYPE")
+    (reject-targets f "ADAMW_STEP_GUARDED" (append (list (h w) (h g) (h m) (h v) (h flag)) controls '("1"))
+      "BAD_DTYPE" (list (cons 0 (h ro)) (cons 2 (h ro)) (cons 3 (h ro))))
+    (reject-targets f "ROWWISE_ADAGRAD_GUARDED" (list (h w) (h g) (h sum) (h flag) "1" "1" "1" "0" "1")
+      "BAD_DTYPE" (list (cons 0 (h ro)) (cons 2 (h ro))))
+    (err f "OPTIM_STATE_SET" (list (h state) "lr" "1") "ERR_INVALID_ARG")
+    (err f "OPTIM_STATE_SET" (list (h state) "scale" "2") "ERR_INVALID_ARG")
+    (err f "OPTIM_STATE_SET" (list (h state) "step" "1" "0.5" "0.75") "ERR_INVALID_ARG")
+    (err f "OPTIM_STATE_RESTORE" (cons (h state) checkpoint) "ERR_INVALID_ARG")
+    (reject-targets f "ADAMW_MULTI_STEP" (append head (list (h w) (h g) (h m) (h v)))
+      "ERR_INVALID_ARG" (cons (cons 9 (h ro)) writes))
+    (reject-targets f "ADAMW_AMP_MULTI_STEP" (append head (list (h w) (h ag) (h m) (h v) (h model)))
+      "ERR_INVALID_ARG" (append writes (list (cons 9 (h narrow)) (cons 12 (h narrow)))))
+    (err f "PLAN_DECODE_GREEDY" (list "1" "2" "2" (h meta) "0" "0") "ERR_STALE_HANDLE")
+    (retire-borrowed (fixture-st f) (list ro narrow powers state meta))))
+
+;; A provider may return a new handle without transferring ownership of its storage.
+(def- test-borrowed-rows ((f Fixture) (addr i64)) -> i64 (!ffi !dyn)
+  (let* ((st (fixture-st f)) (w (tensor f 0 1)) (i (tensor f 2 1))
+         (o (tensor f 4 2)) (g (tensor f 0 1))
+         (id (str (call f "HYBRID_TBE_CREATE" (list "1" "1" "1" (h w)))))
+         (a (list id (h i) (h o) "0" (h g) "1" "1")))
+    (ffi-write-i64 (p o) 8 1) (ffi-write-f32 (p g) 0 1.0)
+    (expect-error f "hybrid backward borrowed cache row view"
+      (ho/compat-ho-call-with st "HYBRID_TBE_BWD_ADAGRAD" a
+        (lambda (owner verb args)
+          (if (equal verb "HYBRID_TBE_LOOKUP") (rt/ok-val (rt/tensorslot-handle (borrowed f 0 1 addr)))
+            (rt/verb-dispatch (fixture-reg f) owner verb args)))) "ERR_INTERNAL")
+    (expect (fixture-n f) "free borrowed-row fixture" (call f "HYBRID_TBE_FREE" (list id)) "")))
+
+;; A read-only mapping can supply an input, but no verb may write through its borrowed handle.
+(def- test-borrowed ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (st (fixture-st f)) (addr (c-mmap 0 4096 3 34 -1 0)))
+    (if (fx<= addr 0) (error "fixture mmap failed") 0)
+    (ffi-write-i32 addr 0 2139095040) ; +inf forces CHECK to write if it accepts the flag.
+    (ffi-write-i32 addr 4 7)
+    (expect c "protect fixture page" (c-mprotect addr 4096 1) 0)
+    (let ((x (borrowed f 0 1 addr)) (flag (borrowed f 2 1 (fx+ addr 4))) (out (tensor f 2 1)))
+      (err f "GRAD_GUARD_SCALE_SET" (list (h x) "2") "BAD_ARG")
+      (err f "GRAD_FINITE_INIT" (list (h flag)) "BAD_DTYPE")
+      (err f "GRAD_FINITE_CHECK" (list (h x) (h flag)) "BAD_DTYPE")
+      (call f "GRAD_FINITE_CHECK" (list (h x) (h out)))
+      (expect c "read-only gradient is still checked" (ffi-read-i32 (p out) 0) 1)
+      (expect c "read-only gradient and flag bits unchanged"
+        (list (ffi-read-u32 addr 0) (ffi-read-u32 addr 4)) '(2139095040 7))
+      (ok (rt/rt-tensor-free! st (rt/tensorslot-handle x)) "retire borrowed gradient")
+      (ok (rt/rt-tensor-free! st (rt/tensorslot-handle flag)) "retire borrowed flag"))
+    (test-borrowed-writes f (fx+ addr 64))
+    (test-borrowed-rows f (fx+ addr 64))
+    (expect c "unmap fixture page" (c-munmap addr 4096) 0)))
+
+;; Pin half-open intervals and empty-handle identity in both optimizer validators.
+(def- test-aliases ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (w (tensor f 0 2)) (m (tensor f 0 2)) (v (tensor f 0 2)) (flag (tensor f 2 1))
+         (over (borrowed f 8 2 (fx+ (p w) 4))) (model (tensor f 8 2)) (empty (tensor f 0 0))
+         (wide-flag (tensor f 2 2)) (edge (borrowed f 0 1 (fx+ (p wide-flag) 4)))
+         (id (str (call f "OPTIM_STATE_NEW" '("1" "2" "0.5" "7"))))
+         (controls '("1" "0.75" "0.875" "1" "0")))
+    (ffi-write-f32 (p w) 0 7.0)
+    (err f "ADAMW_STEP_GUARDED" (append (list (h w) (h over) (h m) (h v) (h flag)) controls '("1")) "BAD_ARG")
+    (err f "ADAMW_STEP_GUARDED"
+      (append (list (h empty) (h empty) (h empty) (h empty) (h flag)) controls '("1")) "BAD_ARG")
+    (err f "ADAMW_AMP_MULTI_STEP"
+      (append (list id) controls '("0" "1") (list (h w) (h over) (h m) (h v) (h model))) "ERR_INVALID_ARG")
+    (expect c "partial overlap rejects before writing" (ffi-read-f32 (p w) 0) 7.0)
+    (err f "GRAD_FINITE_CHECK" (list (h edge) (h wide-flag)) "BAD_ARG")
+    (let* ((slab (tensor f 0 4)) (left (borrowed f 0 2 (p slab))) (right (borrowed f 0 2 (fx+ (p slab) 4)))
+           (w2 (tensor f 0 2)) (m2 (tensor f 0 2)) (v2 (tensor f 0 2))
+           (tuples (list (h w) (h left) (h m) (h v) (h w2) (h right) (h m2) (h v2))))
+      (expect c "multi-step permits overlapping read-only views"
+        (call f "ADAMW_MULTI_STEP" (append (list id) controls '("0" "2") tuples)) "")
+      (err f "ADAMW_MULTI_STEP" (append (list id) controls '("8" "2") tuples) "ERR_INVALID_ARG"))
+    (let* ((state (slot f (string-to-number id))) (view (borrowed f 0 2 (fx+ (p state) 4))))
+      (err f "ADAMW_MULTI_STEP" (append (list id) controls '("0" "1") (list (h w) (h view) (h m) (h v))) "ERR_INVALID_ARG"))))
+
+;; Test the raw checkpoint grammar and round-trip before launching multi-step.
+(def- test-state ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (id (str (call f "OPTIM_STATE_NEW" '("8" "2" "0.5" "2000"))))
+         (a (list id)) (d (call f "OPTIM_STATE_DUMP" a)) (fields (s/split-ws d)))
+    (expect c "new state read payload" (call f "OPTIM_STATE_READ" a) "0 0 1 0 8 0 0 0")
+    (expect c "initial checkpoint payload" d
+      "00000000 3ff0000000000000 3ff0000000000000 41000000 0000000000000000 0 2000 4000000000000000 3fe0000000000000 0 00000000 00000000 0 3f800000 0000000000000000 0 0")
+    (expect c "step set reply" (call f "OPTIM_STATE_SET" (list id "step" "3" "0.5" "0.25")) "")
+    (expect c "buffered LR set accepts a C99 hex float" (call f "OPTIM_STATE_SET" (list id "lr" "0x1.0000000000001p0")) "")
+    (expect c "buffered LR keeps all f64 bits" (nth 4 (s/split-ws (call f "OPTIM_STATE_DUMP" a))) "3ff0000000000001")
+    (err f "OPTIM_STATE_SET" (list id "lr" "1e-350") "ERR_PARSE")
+    (err f "OPTIM_STATE_SET" (list id "lr" "1e-320") "ERR_PARSE")
+    (err f "OPTIM_STATE_SET" (list id "lr" "1e-3junk") "ERR_PARSE")
+    (expect c "exact zero with tiny exponent is valid" (call f "OPTIM_STATE_SET" (list id "lr" "0e-350")) "")
+    (expect c "scale set reply" (call f "OPTIM_STATE_SET" (list id "scale" "0.1")) "")
+    (expect c "f32 nine significant digit payload" (call f "OPTIM_STATE_READ" a) "0 0 1 3 0.100000001 0 0 0")
+    (expect c "state restore reply" (call f "OPTIM_STATE_RESTORE" (cons id fields)) "")
+    (expect c "restore bit-exact dump" (call f "OPTIM_STATE_DUMP" a) d)
+    (expect c "restore original ten-field payload" (call f "OPTIM_STATE_RESTORE"
+      (cons id (s/split-ws "00000000 3ff0000000000000 3ff0000000000000 41000000 0000000000000000 0 2000 4000000000000000 3fe0000000000000 0"))) "")
+    (expect c "ten-field defaults reproduce latest dump" (call f "OPTIM_STATE_DUMP" a) d)
+    (err f "OPTIM_STATE_SET" (list id "step" "16777216" "0.5" "0.5") "ERR_INVALID_ARG")
+    (err f "OPTIM_STATE_READ" '("99999") "ERR_INVALID_ARG")
+    (err f "OPTIM_STATE_RESTORE" (cons id (cons "100000000" (cdr fields))) "ERR_PARSE")
+    (err f "OPTIM_STATE_NEW" '("0" "2" "0.5" "2000") "ERR_INVALID_ARG")
+    (expect c "failed restore is atomic" (call f "OPTIM_STATE_DUMP" a) d)
+    (let ((base (s/split-ws "00000000 3ff0000000000000 3ff0000000000000 41000000 0000000000000000 0 2000 4000000000000000 3fe0000000000000 0")))
+      (expect c "13-field restore" (call f "OPTIM_STATE_RESTORE" (append a base '("0X40800000" "0" "0x3f000000"))) "")
+      (expect c "old payload derives total_norm" (call f "OPTIM_STATE_READ" a) "2 0 0.5 0 8 0 0 4")
+      (expect c "14-field restore" (call f "OPTIM_STATE_RESTORE" (append a base '("40800000" "40400000" "0" "3f000000"))) "")
+      (expect c "explicit total_norm need not equal its derived value" (call f "OPTIM_STATE_READ" a) "3 0 0.5 0 8 0 0 4")
+      (expect c "16-field restore" (call f "OPTIM_STATE_RESTORE"
+        (append a base '("00000000" "00000000" "0" "3f800000" "3ff0000000000000" "0"))) "")
+      (expect c "old accumulator payload derives pending norm" (s/ends-with (call f "OPTIM_STATE_DUMP" a) "3ff0000000000000 0 1") t)
+      (call f "OPTIM_STATE_SET" (list id "step" "3" "0.5" "0.75"))
+      (let* ((dump (call f "OPTIM_STATE_DUMP" a)) (words (s/split-ws dump)))
+        ;; Both powers are exact in f64: (1/2)^3 = 1/8 and (3/4)^3 = 27/64.
+        (expect c "step set dumps distinct beta powers" (list (nth 0 words) (nth 1 words) (nth 2 words))
+          '("40400000" "3fc0000000000000" "3fdb000000000000"))
+        (expect c "step set clears pending norm status" (nth 16 words) "0")))))
+
+;; Pin f32 and BF16 multi-step output, zero-grad, no-advance and norm flags.
+(def- test-multi ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (id (str (call f "OPTIM_STATE_NEW" '("1" "2" "0.5" "7"))))
+         (w (tensor f 0 1)) (g (tensor f 0 1)) (m (tensor f 0 1)) (v (tensor f 0 1))
+         (ag (tensor f 8 1)) (model (tensor f 8 1))
+         (head (list id "1" "0.75" "0.875" "1" "0.125"))
+         (fp (list (h w) (h g) (h m) (h v))) (amp (list (h w) (h ag) (h m) (h v) (h model))))
+    (ffi-write-f32 (p w) 0 3.0) (ffi-write-f32 (p g) 0 1.0)
+    (ffi-write-f32 (p m) 0 2.0) (ffi-write-f32 (p v) 0 4.0)
+    (expect c "multi-step empty reply" (call f "ADAMW_MULTI_STEP" (append head '("8" "1") fp)) "")
+    (expect c "multi-step params, zero grad, and both moments"
+      (list (ffi-read-u32 (p w) 0) (ffi-read-u32 (p g) 0) (ffi-read-u32 (p m) 0) (ffi-read-u32 (p v) 0))
+      '(1072564363 0 1072431104 1081024512))
+    (ffi-write-u16 (p ag) 0 16256)
+    (expect c "AMP multi-step empty reply" (call f "ADAMW_AMP_MULTI_STEP" (append head '("72" "1") amp)) "")
+    (expect c "AMP keeps distinct betas, BF16 copy, zero-grad, and no advance"
+      (list (ffi-read-u32 (p w) 0) (ffi-read-u32 (p m) 0) (ffi-read-u32 (p v) 0) (ffi-read-u16 (p model) 0)
+        (ffi-read-u16 (p ag) 0) (call f "OPTIM_STATE_READ" (list id)))
+      '(1065868079 1071149124 1079861964 16264 0 "0 0 1 1 1 0 0 0"))
+    (err f "ADAMW_MULTI_STEP" (append head '("1" "1") fp) "ERR_INVALID_ARG")
+    (err f "ADAMW_MULTI_STEP" (append head '("16" "1") fp) "ERR_PARSE")
+    (err f "ADAMW_AMP_MULTI_STEP" (append head '("0" "1") fp (list (h model))) "ERR_INVALID_ARG")
+    (err f "ADAMW_MULTI_STEP" (append head '("0" "2") fp fp) "ERR_INVALID_ARG")
+    (err f "ADAMW_MULTI_STEP" (append head '("0" "1152921504606846975") fp) "ERR_PARSE")
+    (expect c "rejected tuples never update earlier weights" (ffi-read-u32 (p w) 0) 1065868079)
+    (call f "OPTIM_STATE_RESTORE" (cons id (s/split-ws
+      "4b800000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 7 4000000000000000 3fe0000000000000 0 7f800000 7f800000 1 00000000 0000000000000000 0 2")))
+    (ffi-write-f32 (p g) 0 3.0)
+    (expect c "nonfinite norm allows skip at the step ceiling" (call f "ADAMW_MULTI_STEP" (append head '("9" "1") fp)) "")
+    (expect c "skipped step consumes norm and clears only grad" (list (ffi-read-u32 (p w) 0) (ffi-read-f32 (p g) 0)
+      (call f "OPTIM_STATE_READ" (list id))) '(1065868079 0.0 "inf 1 0 16777216 1 0 1 inf"))
+    (err f "ADAMW_MULTI_STEP" (append head '("9" "1") fp) "ERR_INVALID_ARG")
+    ;; No USE_NORM flag: the rejection must be the step ceiling, not a norm-related skip or error.
+    (let* ((verb "ADAMW_MULTI_STEP") (a (append (list id) '("1" "0" "0" "1" "0" "0" "1") fp)))
+      (call f "OPTIM_STATE_SET" (list id "step" "16777215" "0" "0"))
+      (ffi-write-f32 (p w) 0 8.0) (ffi-write-f32 (p g) 0 1.0)
+      (call f verb a)
+      (expect c "step 16777215 applies and advances to 16777216"
+        (list (ffi-read-f32 (p w) 0) (nth 0 (s/split-ws (call f "OPTIM_STATE_DUMP" (list id)))))
+        '(7.5 "4b800000"))
+      (expect-error f "non-skipped step 16777216 is rejected"
+        (rt/verb-dispatch (fixture-reg f) (fixture-st f) verb a) "ERR_INVALID_ARG"))))
+
+;; Exercise the decoupled and successful norm/scale/state-LR paths with exact f32 results.
+(def- test-multi-controls ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (id (str (call f "OPTIM_STATE_NEW" '("2" "2" "0.5" "7"))))
+         (w (tensor f 0 1)) (g (tensor f 0 1)) (m (tensor f 0 1)) (v (tensor f 0 1))
+         (tuple (list (h w) (h g) (h m) (h v))) (verb "ADAMW_MULTI_STEP"))
+    (ffi-write-f32 (p w) 0 8.0) (ffi-write-f32 (p g) 0 1.0) (ffi-write-f32 (p m) 0 1.0)
+    ;; Decay gives 8*(1-0.5*0.5)=6. The first bias-corrected step subtracts 2*(1/2)=1.
+    (expect c "decoupled multi-step reply" (call f verb (append (list id) '("0.5" "0.75" "0" "1" "0.5" "4" "1") tuple)) "")
+    (expect c "decoupled multi-step weight and moments"
+      (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p m) 0) (ffi-read-f32 (p v) 0)) '(5.0 1.0 1.0))
+    ;; Restore t=0, scale=2, buffered LR=0.5, finalized norm=4 and clip=0.25.
+    (call f "OPTIM_STATE_RESTORE" (cons id (s/split-ws
+      "00000000 3ff0000000000000 3ff0000000000000 40000000 3fe0000000000000 0 7 4000000000000000 3fe0000000000000 0 41800000 40800000 0 3e800000 0000000000000000 0 2")))
+    (ffi-write-f32 (p w) 0 8.0) (ffi-write-f32 (p g) 0 8.0) (ffi-write-f32 (p m) 0 33554432.0)
+    ;; Flags 1+2+4+32: x=(8/2)*0.25=1. For beta1=2^-26, f32(1-beta1)=1.
+    ;; The small-beta lerp retains m'=1; the other form loses x in f32(x-2^25).
+    ;; v'=1, so buffered LR subtracts 0.5*(1/2) from 6, not the wire LR of 0.25.
+    (expect c "clipped unscaled buffered-LR multi-step reply"
+      (call f verb (append (list id) '("0.25" "0x1p-26" "0" "1" "0.5" "39" "1") tuple)) "")
+    (expect c "clipped unscaled buffered-LR weight and small-beta moments"
+      (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p g) 0) (ffi-read-f32 (p m) 0) (ffi-read-f32 (p v) 0))
+      '(5.75 8.0 1.0 1.0))
+    ;; x=4 and m=8 give m'=0.75*4+0.25*8=5, with bias-corrected LR=1 and denominator=8.
+    (call f "OPTIM_STATE_SET" (list id "step" "0" "0.25" "0"))
+    (ffi-write-f32 (p w) 0 8.0) (ffi-write-f32 (p g) 0 4.0) (ffi-write-f32 (p m) 0 8.0)
+    (call f verb (append (list id) '("0.75" "0.25" "0" "4" "0" "0" "1") tuple))
+    (expect c "beta1=0.25 retains the old moment with the correct sign"
+      (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p m) 0) (ffi-read-f32 (p v) 0)) '(7.375 5.0 16.0))))
+
+;; Keep dirty lanes as raw bits so the fixture never performs float arithmetic on weights.
+(struct Cache (rows i64) (dim i64) (capacity i64) (backing i64) (dirty (map i64 i64)))
+
+;; Map a lane of the compact row view back to its lane in the backing tensor.
+(def- cache-key ((ix i64) (i i64) (dim i64)) -> i64 !ffi
+  (fx+ (fx* (ffi-read-i64-fx ix (fx* (fx/ i dim) 8)) dim) (fxmod i dim)))
+
+;; Emit a new, ordered view of the distinct rows the adapter asks to warm.
+(def- cache-view ((c Cache) (backing i64) (ix i64) (out i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((key (cache-key ix i (cache-dim c))))
+      (ffi-write-i32 out (fx* i 4) (map-get-or (cache-dirty c) key (ffi-read-u32 backing (fx* key 4))))
+      (cache-view c backing ix out n (fx+ i 1)))))
+
+;; Stage the provider's updated rows in the cache, not in the backing tensor.
+(def- cache-update ((ix i64) (src i64) (dim i64) (n i64) (i i64) (dirty (map i64 i64))) -> (map i64 i64) !ffi
+  (if (fx= i n) dirty
+    (cache-update ix src dim n (fx+ i 1)
+      (map-put dirty (cache-key ix i dim) (ffi-read-u32 src (fx* i 4))))))
+
+;; Closing a table flushes precisely the dirty rows unless asked to discard.
+(def- cache-flush ((p i64) (dirty (map i64 i64)) (keys (list i64))) -> i64 !ffi
+  (if (null keys) 0
+    (progn
+      (ffi-write-i32 p (fx* (car keys) 4) (map-get dirty (car keys)))
+      (cache-flush p dirty (cdr keys)))))
+
+;; Only model the cache provider boundary; pooling and Adagrad are tested in production code.
+(def- cache-call ((h i64) (st rt/RtState) (verb str) (a (list str))) -> (pair sym any) !ffi
+  (let* ((tables (ffi-handle-get h)) (id (string-to-number (car a))) (c (map-get-or tables id nil)))
+    (cond
+      ((equal verb "HYBRID_TBE_CREATE")
+       (let ((new (rt/rt-next-handle! st)))
+         (ffi-handle-set h (map-put tables new (make-cache id (string-to-number (nth 1 a)) (string-to-number (nth 2 a))
+                                                        (string-to-number (nth 3 a)) (map))))
+         (rt/ok-val new)))
+      ((null c) (rt/err-val "ERR_STALE_HANDLE" "missing fixture cache"))
+      ((equal verb "HYBRID_TBE_STATS")
+       (rt/ok-val (map "id" id "rows" (cache-rows c) "dim" (cache-dim c) "capacity" (cache-capacity c))))
+      ((equal verb "HYBRID_TBE_DESTROY")
+       (if (null (cdr a))
+         (let ((back (rt/rt-tensor-get st (cache-backing c))))
+           (cache-flush (p (ok back "cache backing")) (cache-dirty c) (map-keys (cache-dirty c))))
+         0)
+       (ffi-handle-set h (map-del tables id))
+       (rt/ok-val 0))
+      (t
+       (let* ((idx (ok (rt/arg-tensor st a 1 "indices") "fixture indices")) (n (rt/tensorslot-numel idx))
+              (dim (cache-dim c)) (lanes (fx* n dim))
+              (back (ok (rt/rt-tensor-get st (cache-backing c)) "cache backing")))
+         (if (equal verb "HYBRID_TBE_LOOKUP")
+           (let ((out (ok (rt/rt-tensor-alloc! st 0 (list lanes) nil) "cache row view")))
+             (cache-view c (p back) (p idx) (p out) lanes 0)
+             (rt/ok-val (rt/tensorslot-handle out)))
+           (let* ((src (ok (rt/arg-tensor st a 2 "values") "fixture values"))
+                  (dirty (cache-update (p idx) (p src) dim lanes 0 (cache-dirty c))))
+             ;; A sentinel on the three-row fixture exercises provider failure.
+             (if (and (fx= (cache-rows c) 3) (fx= (ffi-read-u32 (p back) 8) 3212836864))
+               (rt/err-val "ERR_IO" "fixture write failed")
+               (progn (ffi-handle-set h (map-put tables id (cache-with-dirty c dirty))) (rt/ok-val n))))))))))
+
+;; Bind explicit provider fixtures without importing any optional runtime module.
+(def- cache-register ((reg rt/VerbRegistry) (h i64) (names (list str))) -> rt/VerbRegistry (!ffi !dyn)
+  (if (null names) reg
+    (let ((verb (car names)))
+      (cache-register (rt/verb-register! reg verb (lambda ((st rt/RtState) (a (list str))) (cache-call h st verb a))) h (cdr names)))))
+
+;; Exercise the cache boundary and the compatibility verbs, with independent output checks.
+(def- test-hybrid ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (w (tensor f 0 3)) (i (tensor f 2 3)) (o (tensor f 4 3)) (g (tensor f 0 2))
+         (id (str (call f "HYBRID_TBE_CREATE" (list "3" "1" "2" (h w)))))
+         (base (list id (h i) (h o))))
+    (ffi-write-f32 (p w) 0 2.0) (ffi-write-f32 (p w) 4 6.0)
+    (ffi-write-i32 (p i) 0 0) (ffi-write-i32 (p i) 4 1) (ffi-write-i32 (p i) 8 1)
+    (ffi-write-i64 (p o) 0 0) (ffi-write-i64 (p o) 8 2) (ffi-write-i64 (p o) 16 3)
+    (ffi-write-f32 (p g) 0 2.0) (ffi-write-f32 (p g) 4 1.0)
+    (expect c "prefetch empty reply" (call f "HYBRID_TBE_PREFETCH" (list id (h i))) "")
+    (expect c "sync empty reply" (call f "HYBRID_TBE_SYNC" (list id)) "")
+    (let ((out (slot f (call f "HYBRID_TBE_FWD" (append base '("1"))))))
+      (expect c "forward flat f32 layout and mean" (list (rt/tensorslot-dtype out) (rt/tensorslot-shape out)
+        (ffi-read-f32 (p out) 0) (ffi-read-f32 (p out) 4)) '(0 (2) 4.0 6.0)))
+    (let* ((a (append base (list "1" (h g) "0x3f800000" "0x3f800000")))
+           (raw (rt/rtstate-raw (fixture-st f))) (live (ffi-read-i64-fx raw 8)))
+      (ffi-write-f32 (p w) 8 -1.0)
+      (err f "HYBRID_TBE_BWD_ADAGRAD" a "ERR_IO")
+      (expect c "failed backward retires both temporary slots" (ffi-read-i64-fx raw 8) live)
+      (expect c "failed first backward releases the accumulator root" (ffi-read-i64-fx raw 368) 0)
+      (ffi-write-f32 (p w) 8 0.0)
+      (expect c "backward returns unique count" (call f "HYBRID_TBE_BWD_ADAGRAD" a) 2))
+    (expect c "sync does not flush dirty weights" (call f "HYBRID_TBE_SYNC" (list id)) "")
+    (expect c "dirty weights not written" (ffi-read-f32 (p w) 0) 2.0)
+    (expect c "free flush reply" (call f "HYBRID_TBE_FREE" (list id)) "")
+    (expect c "free writes learned rows" (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p w) 4)) '(1.5 5.333333492279053))
+    (err f "HYBRID_TBE_SYNC" (list id) "ERR_STALE_HANDLE")
+    (err f "HYBRID_TBE_SYNC" '("1152921504606846976") "ERR_STALE_HANDLE")
+    (err f "HYBRID_TBE_SYNC" '("18446744073709551615") "ERR_STALE_HANDLE")
+    (err f "HYBRID_TBE_SYNC" '("18446744073709551616") "ERR_PARSE")
+    (let ((id2 (str (call f "HYBRID_TBE_CREATE" (list "3" "1" "1" (h w))))))
+      (err f "HYBRID_TBE_PREFETCH" (list id2 (h i)) "ERR_RANGE")
+      (err f "HYBRID_TBE_FWD" (list id2 (h i) "0" "1") "ERR_PARSE")
+      (expect c "discard reply" (call f "HYBRID_TBE_FREE" (list id2 "discard")) ""))))
+
+;; Malformed batches must fail before warming any cache rows.
+(def- test-hybrid-bounds ((f Fixture) (id str) (i rt/TensorSlot) (o rt/TensorSlot)) -> i64 (!ffi !dyn)
+  (ffi-write-i32 (p i) 0 1) (ffi-write-i32 (p i) 4 1) (ffi-write-i32 (p i) 8 1)
+  (expect-error f "hybrid row equal to row count"
+    (rt/verb-dispatch (fixture-reg f) (fixture-st f) "HYBRID_TBE_PREFETCH" (list id (h i))) "ERR_RANGE")
+  (ffi-write-i32 (p i) 0 0) (ffi-write-i32 (p i) 4 0) (ffi-write-i32 (p i) 8 0)
+  ;; [0,2,1,3] has the right endpoints and in-range entries, but one descent.
+  (ffi-write-i64 (p o) 8 2) (ffi-write-i64 (p o) 16 1)
+  (expect-error f "hybrid decreasing CSR offsets"
+    (ho/compat-ho-call-with (fixture-st f) "HYBRID_TBE_FWD" (list id (h i) (h o) "0")
+      (lambda (owner verb args)
+        (if (equal verb "HYBRID_TBE_STATS") (rt/verb-dispatch (fixture-reg f) owner verb args)
+          (rt/err-val "ERR_INTERNAL" "invalid CSR reached the cache provider")))) "ERR_INVALID_ARG")
+  (ffi-write-i64 (p o) 8 1) (ffi-write-i64 (p o) 16 2)
+  0)
+
+;; Read the stored accumulator independently of the update's effect on weights.
+(def- hybrid-first-row-acc ((f Fixture) (id str)) -> (? f64) !ffi
+  (let ((root (ffi-read-i64-fx (rt/rtstate-raw (fixture-st f)) 368)))
+    (if (fx> root 0) (map-get-or (map-get-or (ffi-handle-get root) (string-to-number id) (map)) 0 nil) nil)))
+
+;; Verify the second update adds the new mean square to the same row's history.
+(def- test-hybrid-history ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (w (tensor f 0 8)) (i (tensor f 2 3)) (o (tensor f 4 4)) (g (tensor f 0 12))
+         (id (str (call f "HYBRID_TBE_CREATE" (list "1" "4" "1" (h w)))))
+         (base (list id (h i) (h o) "0")) (a (append base (list (h g))))
+         (verb "HYBRID_TBE_BWD_ADAGRAD"))
+    ;; An extra backing row makes the one-past-end row test safe even if the check is broken.
+    (ffi-write-i64 (p o) 24 3)
+    (test-hybrid-bounds f id i o)
+    (ffi-write-f32 (p w) 0 8.0) (ffi-write-f32 (p g) 0 6.0)
+    (expect c "first same-row Adagrad reply" (call f verb (append a '("1" "1"))) 1)
+    (expect c "hybrid Adagrad history starts at 36/4" (hybrid-first-row-acc f id) 9.0)
+    (let ((out (slot f (call f "HYBRID_TBE_FWD" base))))
+      (expect c "first same-row Adagrad weight: 8 - 6/(sqrt(9)+1)" (ffi-read-f32 (p out) 0) 6.5))
+    (ffi-write-f32 (p g) 0 8.0)
+    (expect c "second same-row Adagrad reply" (call f verb (append a '("3" "1"))) 1)
+    (expect c "hybrid Adagrad history adds 64/4" (hybrid-first-row-acc f id) 25.0)
+    (call f "HYBRID_TBE_FREE" (list id))
+    (expect c "second same-row Adagrad weight: 6.5 - 3*8/(sqrt(9+16)+1)" (ffi-read-f32 (p w) 0) 2.5)))
+
+;; An f64 intermediate would move this exact decimal to the wrong side of a binary32 midpoint.
+(def- test-hybrid-scalars ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (w (tensor f 0 2)) (i (tensor f 2 1)) (o (tensor f 4 2)) (g (tensor f 0 1))
+         (id (str (call f "HYBRID_TBE_CREATE" (list "2" "1" "1" (h w)))))
+         (a (list id (h i) (h o) "0" (h g))) (verb "HYBRID_TBE_BWD_ADAGRAD")
+         (mid "1.00000017881393429841629938437108648126013576984405517578125"))
+    (ffi-write-i64 (p o) 8 1)
+    (ffi-write-f32 (p g) 0 1.0)
+    (expect c "hybrid lr rounds once" (call f verb (append a (list mid "1"))) 1)
+    (ffi-write-i32 (p i) 0 1)
+    (ffi-write-f32 (p g) 0 0.125)
+    (expect c "hybrid eps rounds once" (call f verb (append a (list "0x1p0" mid))) 1)
+    (err f verb (append a '("1e-50" "1")) "ERR_INVALID_ARG")
+    (err f verb (append a '("1" "1e-50")) "ERR_INVALID_ARG")
+    (call f "HYBRID_TBE_FREE" (list id))
+    (expect c "single-rounded lr and eps select the expected output bits"
+      (list (ffi-read-u32 (p w) 0) (ffi-read-u32 (p w) 4)) '(3204448257 3185806903))))
+
+;; An active lane must not load or quiet a signaling NaN under the zero-gradient lane.
+(def- test-hybrid-zero-lane ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (w (tensor f 0 2)) (i (tensor f 2 1)) (o (tensor f 4 2)) (g (tensor f 0 2))
+         (id (str (call f "HYBRID_TBE_CREATE" (list "1" "2" "1" (h w))))))
+    (ffi-write-i64 (p o) 8 1)
+    (ffi-write-i32 (p w) 4 2139095041) ; signaling NaN
+    (ffi-write-f32 (p g) 0 1.0)
+    (expect c "one mixed-gradient row updated"
+      (call f "HYBRID_TBE_BWD_ADAGRAD" (list id (h i) (h o) "0" (h g) "1" "1")) 1)
+    (call f "HYBRID_TBE_FREE" (list id))
+    (expect c "active lane changes" (f64< (ffi-read-f32 (p w) 0) 0.0) t)
+    (expect c "zero-gradient lane keeps signaling NaN bits" (ffi-read-u32 (p w) 4) 2139095041)))
+
+;; Expose one compiled two-output plan and one malformed one for cleanup checks.
+(def- plan-info ((count i64) (_st rt/RtState) (a (list str))) -> (pair sym any) !ffi
+  (if (member (car a) '("1" "2"))
+    (rt/ok-val (map "state" "compiled" "outputs" '(0 1) "execs" (ffi-handle-get count)))
+    (rt/err-val "ERR_INVALID_ARG" "unknown fixture plan")))
+
+;; Emit the next probe and either an owned logit or the borrowed metadata handle.
+(def- plan-exec ((count i64) (st rt/RtState) (a (list str))) -> (pair sym any) !ffi
+  (let* ((meta (ok (rt/arg-tensor st a 1 "metadata") "test metadata"))
+         (out (ok (rt/rt-tensor-alloc! st 0 '(2) nil) "test probe"))
+         (tok (ffi-read-i32 (p meta) 0)) (probe (rt/tensorslot-handle out)))
+    (ffi-handle-set count (fx+ (ffi-handle-get count) 1))
+    (if (fx< tok 0) (ffi-write-i32 (p out) 4 2143289344)
+      (ffi-write-f32 (p out) 0 (f64 (fx- 0 (fx+ tok 1)))))
+    (cond
+      ((equal (car a) "2") (rt/ok-val (list probe)))
+      ((fx= tok 2) (rt/ok-val (list probe (rt/tensorslot-handle meta))))
+      (t (let ((logits (ok (rt/rt-tensor-alloc! st 0 '(2) nil) "test logits")))
+           (rt/ok-val (list probe (rt/tensorslot-handle logits))))))))
+
+;; Verify all four decode terminal statuses through the plan provider boundary.
+(def- test-decode ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (meta (tensor f 2 6)) (id "1")
+         (st (fixture-st f)) (raw (rt/rtstate-raw st)) (live (ffi-read-i64-fx raw 8)))
+    (ffi-write-i32 (p meta) 16 7) (ffi-write-i32 (p meta) 20 9)
+    (expect c "decode complete payload" (call f "PLAN_DECODE_GREEDY" (list id "3" "2" (h meta) "0" "0")) "0 3 1 2 3")
+    (expect c "borrowed metadata survives and transient outputs are gone" (ffi-read-i64-fx raw 8) live)
+    (expect c "next-page metadata and final-step unchanged" (list (ffi-read-i32 (p meta) 0) (ffi-read-i32 (p meta) 4)
+      (ffi-read-i32 (p meta) 8) (ffi-read-i32 (p meta) 12)) '(2 2 9 0))
+    (expect c "stop checked before advance" (call f "PLAN_DECODE_GREEDY" (list id "3" "2" (h meta) "0" "1" "3")) "1 1 3")
+    (ffi-write-i32 (p meta) 4 3)
+    (expect c "context full after valid token" (call f "PLAN_DECODE_GREEDY" (list id "2" "2" (h meta) "0" "0")) "3 1 3")
+    (ffi-write-i32 (p meta) 0 -1)
+    (expect c "nonfinite probe is not emitted" (call f "PLAN_DECODE_GREEDY" (list id "2" "2" (h meta) "0" "0")) "2 0")
+    (expect c "one replay per attempt" (map-get (call f "PLAN_INFO" (list id)) "execs") 6)
+    (expect c "last probe and logits are retired"
+      (list (car (rt/rt-tensor-get (fixture-st f) (fx- (ffi-read-i64-fx (rt/rtstate-raw (fixture-st f)) 0) 2)))
+            (car (rt/rt-tensor-get (fixture-st f) (fx- (ffi-read-i64-fx (rt/rtstate-raw (fixture-st f)) 0) 1)))) '(err err))
+    (err f "PLAN_DECODE_GREEDY" (list id "2" "2" (h meta) "4096" "0") "ERR_PARSE")
+    (err f "PLAN_DECODE_GREEDY" (list id "+2" "2" (h meta) "0" "0") "ERR_PARSE")
+    (err f "PLAN_DECODE_GREEDY" (list id "2" "2" "99999" "0" "0") "ERR_STALE_HANDLE")
+    (err f "PLAN_DECODE_GREEDY" (list "junk" "2" "2" (h meta) "0" "0") "ERR_INVALID_ARG")
+    (err f "PLAN_DECODE_GREEDY" (list "2" "1" "2" (h meta) "0" "0") "ERR_INTERNAL")
+    (expect c "invalid plan output shape retires transient probe" (ffi-read-i64-fx raw 8) live)))
+
+;; Poison wins before argument parsing or dispatch, including direct calls.
+(def- test-poison ((f Fixture)) -> i64 (!ffi !dyn)
+  (let ((st (fixture-st f)) (c (fixture-n f)))
+    (rt/rt-set-poisoned! st)
+    (err f "GRAD_FINITE_INIT" nil "ERR_SESSION_POISONED")
+    (err f "PLAN_DECODE_GREEDY" nil "ERR_SESSION_POISONED")
+    (let ((r (ho/compat-ho-call st "HYBRID_TBE_PREFETCH" nil)))
+      (expect c "direct poison before parsing" (rt/rterr-code (cdr r)) "ERR_SESSION_POISONED"))))
+
+;; Run as a standalone compiled test, using no daemon or native test oracle.
+(def main () -> i64 (!ffi !dyn !io)
+  (let* ((c (ffi-handle-new 0)) (st (rt/rt-state-new 1)) (cache (ffi-handle-new (map))) (count (ffi-handle-new 0))
+         (ops (cache-register (rt/verb-registry-new) cache
+                '("HYBRID_TBE_CREATE" "HYBRID_TBE_STATS" "HYBRID_TBE_LOOKUP" "HYBRID_TBE_UPDATE" "HYBRID_TBE_DESTROY")))
+         (base (rt/verb-register! (rt/verb-register! ops "PLAN_INFO" (lambda (s a) (plan-info count s a)))
+                 "PLAN_EXEC" (lambda (s a) (plan-exec count s a))))
+         (reg (ho/register-compat-hybrid-optim-verbs! base)) (f (make-fixture c st reg))
+         (raw (rt/rtstate-raw st)))
+    (ffi-write-i64 raw 192 11)
+    (ffi-write-i64 raw 296 22)
+    (ffi-write-i64 raw 344 33)
+    (expect c "exact number of added registry verbs" (fx- (len (rt/verb-names reg)) (len (rt/verb-names base))) 23)
+    (test-finite f)
+    (test-guard-packed f "BF16" 8 16256 49024) (test-guard-packed f "f16" 7 15360 48128)
+    (test-guard-packed-rows f "BF16" 8 16256 16384) (test-guard-packed-rows f "f16" 7 15360 16384)
+    (test-guard-wide-row f)
+    (test-guard f) (test-borrowed f) (test-aliases f) (test-state f) (test-multi f) (test-multi-controls f)
+    (test-hybrid f) (test-hybrid-history f) (test-hybrid-scalars f) (test-hybrid-zero-lane f) (test-decode f) (test-poison f)
+    (ho/compat-ho-close-all! st)
+    (ho/compat-ho-close-all! st)
+    (expect c "neighboring session anchors unchanged" (list (ffi-read-i64-fx raw 192) (ffi-read-i64-fx raw 296)
+      (ffi-read-i64-fx raw 344)) '(11 22 33))
+    (expect c "all fixture tables closed" (map-len (ffi-handle-get cache)) 0)
+    (let ((checks (ffi-handle-get c)))
+      (ffi-handle-free count)
+      (ffi-handle-free cache)
+      (ffi-handle-free c)
+      (rt/rt-state-destroy! st)
+      (print (cat "[PASS] legacy hybrid/optimizer/decode compatibility (" (str checks) " checks)"))
+      0)))
