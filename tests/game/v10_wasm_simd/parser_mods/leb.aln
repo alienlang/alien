@@ -1,0 +1,63 @@
+;;; tests/game/v10_wasm_simd/parser_mods/leb.aln -- Strict LEB128, fixed-width, memarg and valtype readers
+;;; for v10_wasm_simd.parser.
+
+(module v10_wasm_simd.parser_mods.leb
+  (export read-uleb skip-fixed skip-memarg skip-sleb skip-valtype)
+
+  ;; ---- LEB128 and immediates ----
+
+  ;; Strict ULEB128 u32 reader returning (val . next-pos); rejects truncated or overlong encodings.
+  (def- read-uleb-loop ((buf str) (pos i64) (end i64) (val i64) (shift i64) (cnt i64)) -> (pair i64 i64)
+    (if (fx>= pos end) (error "truncated ULEB128")
+      (let* ((b (byte buf pos)) (nc (fx+ cnt 1))
+             (_ (if (or (fx> nc 5) (and (fx= nc 5) (not (fx= (fxand b 240) 0)))) (error "overlong ULEB128") 0))
+             (nv (fxor val (fxshl (fxand b 127) shift))))
+        (if (fx= (fxand b 128) 0) (cons nv (fx+ pos 1)) (read-uleb-loop buf (fx+ pos 1) end nv (fx+ shift 7) nc)))))
+
+  ;; Read a strict 32-bit ULEB128 integer from buf[pos..end).
+  (def read-uleb ((buf str) (pos i64) (end i64)) -> (pair i64 i64) (read-uleb-loop buf pos end 0 0 0))
+
+  ;; Strict SLEB128 skipper validating max-bits, non-negativity when requested, and sign-extension bits.
+  (def- skip-sleb-loop ((buf str) (pos i64) (end i64) (max-bits i64) (max-bytes i64) (non-neg bool) (cnt i64)) -> i64
+    (if (fx>= pos end)
+      (error "truncated SLEB128")
+      (let* ((b (byte buf pos))
+             (nc (fx+ cnt 1))
+             (_ (if (fx> nc max-bytes) (error (cat "overlong SLEB" (str max-bits))) 0)))
+        (if (fx= (fxand b 128) 0)
+          (progn
+            (if (and non-neg (not (fx= (fxand b 64) 0)))
+              (error (cat "negative SLEB" (str max-bits) " not allowed"))
+              0)
+            (if (fx= nc max-bytes)
+              (let* ((rem-bits (fx- max-bits (fx* (fx- max-bytes 1) 7)))
+                     (sign-bit (fxshl 1 (fx- rem-bits 1)))
+                     (hi-mask (fxand (fxxor (fx- (fxshl 1 rem-bits) 1) 127) 127))
+                     (expected (if (not (fx= (fxand b sign-bit) 0)) hi-mask 0)))
+                (if (not (fx= (fxand b hi-mask) expected))
+                  (error (cat "invalid SLEB" (str max-bits) " sign bits"))
+                  0))
+              0)
+            (fx+ pos 1))
+          (skip-sleb-loop buf (fx+ pos 1) end max-bits max-bytes non-neg nc)))))
+
+  ;; Skip a strict SLEB128 immediate of width max-bits in buf[pos..end).
+  (def skip-sleb ((buf str) (pos i64) (end i64) (max-bits i64) (non-neg bool)) -> i64
+    (skip-sleb-loop buf pos end max-bits (fx/ (fx+ max-bits 6) 7) non-neg 0))
+
+  ;; Skip n fixed bytes inside [pos, end), failing closed on truncation.
+  (def skip-fixed ((pos i64) (end i64) (n i64)) -> i64
+    (if (fx> (fx+ pos n) end) (error (cat "truncated fixed immediate (need " (str n) " bytes at " (str pos) "/" (str end) ")")) (fx+ pos n)))
+
+  ;; Skip a Wasm memarg (including multi-memory memidx when flags bit 6 is set).
+  (def skip-memarg ((buf str) (pos i64) (end i64)) -> i64
+    (let* ((r1 (read-uleb buf pos end)) (p1 (cdr r1))
+           (p2 (if (not (fx= (fxand (car r1) 64) 0)) (cdr (read-uleb buf p1 end)) p1)))
+      (cdr (read-uleb buf p2 end))))
+
+  ;; Strict core/SIMD128 valtype validator (rejects GC typed-reference prefixes 0x63/0x64).
+  (def skip-valtype ((buf str) (pos i64) (end i64)) -> i64
+    (if (fx>= pos end) (error "truncated valtype")
+      (let ((vt (byte buf pos)))
+        (if (or (fx= vt 127) (fx= vt 126) (fx= vt 125) (fx= vt 124) (fx= vt 123) (fx= vt 112) (fx= vt 111))
+          (fx+ pos 1) (error (cat "Unsupported valtype " (str vt) " at offset " (str pos))))))))

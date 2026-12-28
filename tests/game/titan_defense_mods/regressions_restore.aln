@@ -1,0 +1,87 @@
+;;; tests/game/titan_defense_mods/regressions_restore.aln -- R521 LOW-4 and R535 restore/saturation checks for
+;;; test_titan_defense.aln.
+
+(module titan_defense_mods.regressions_restore
+  (import result :as r)
+  (import game.core :as gcore)
+  (import titan_defense :as td)
+  (import titan_defense_mods.packets :only (mk-bad-agst))
+  (export check-td-restore-regressions)
+
+  ;; Verifies R521 LOW-4 and R535 fail-closed restore invariants and INT32_MAX kill/wave saturation round-trip.
+  (def check-td-restore-regressions ((snap0 str) (st0 td/TdState) (in-idle str) (check-first (fn () i64))) -> i64
+    (let* (;; 6. R521 LOW-4: live enemies restored inside basalt rock (2,3) or starter turret (4,4) must fail closed (Err -2);
+           ;;    restored INT32_MAX score/shards/kills must saturate at 2^31-1 on kill + wave clear instead of raising.
+           (en-wall (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-new 32)
+                      108.0) 222.0) 10.0) 10.0)))
+           (en-tur (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-new 32)
+                     180.0) 258.0) 10.0) 10.0)))
+           (s-wall (mk-bad-agst snap0 680 en-wall))
+           (s-tur (mk-bad-agst snap0 680 en-tur))
+           ;; R535: duplicate turret slots must fail closed even when an extra turret cell keeps the count equal: slot 2 repeats
+           ;; (4,4) (cell 40, low mask word), (4,8) (cell 76, high word) or (4,6) (cell 58, last low bit) with a spare turret at (0,0).
+           (tslot (lambda ((c f64) (r f64) (k f64)) (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64!
+                                                      (strbuf-new 32) c) r) k) 0.0))))
+           (k2 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 2)))
+           (k3 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 3)))
+           (k4 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 4)))
+           (s-dup-lo (mk-bad-agst (mk-bad-agst snap0 80 k2) 264 (funcall tslot 4.0 4.0 2.0)))
+           (s-dup-hi (mk-bad-agst (mk-bad-agst snap0 80 k4) 264 (funcall tslot 4.0 8.0 4.0)))
+           (s-dup-58 (mk-bad-agst (mk-bad-agst (mk-bad-agst (mk-bad-agst snap0 80 k3) 138 k3) 264 (funcall tslot 4.0 6.0 3.0))
+                                  296 (funcall tslot 4.0 6.0 3.0)))
+           ;; R535: the same layout without the duplicate (slot 2 on the spare cell (0,0)) must still restore.
+           (s-nodup (mk-bad-agst (mk-bad-agst snap0 80 k2) 264 (funcall tslot 0.0 0.0 2.0)))
+           ;; R535: a live enemy on open cell (2,4) just below the basalt row (2,3) must restore (cell mapping matches td-step).
+           (en-open (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-new 32)
+                      108.0) 240.0) 10.0) 10.0)))
+           (s-open (mk-bad-agst snap0 680 en-open))
+           ;; R535: a full basalt row 6 cuts every Rift -> Core path (must fail closed); a legal turret at (4,11) right above
+           ;; Core leaves the side routes open (must restore).
+           (row6 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                   (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 9) 1) 1) 1) 1) 1) 1) 1) 1) 1)))
+           (s-cut (mk-bad-agst snap0 134 row6))
+           (s-t411 (mk-bad-agst (mk-bad-agst snap0 183 k2) 264 (funcall tslot 4.0 11.0 2.0)))
+           (sc-max (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (td/tdstate-sc st0)
+                     1 2147483647) 7 2147483647) 9 2147483647) 22 0))
+           (es-die (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (td/tdstate-enemies st0)
+                     0 144.0) 1 258.0) 2 1.0) 3 10.0))
+           (st-sat0 (td/make-tdstate sc-max (td/tdstate-pf st0) (td/tdstate-grid st0) (td/tdstate-turrets st0)
+                                     es-die (td/tdstate-bolts st0) (td/tdstate-sfx st0) (td/tdstate-hap st0) (td/tdstate-params st0)))
+           (st-sat1 (cdr (td/td-step st-sat0 in-idle "" 16667)))
+           (sc-sat (td/tdstate-sc st-sat1))
+           ;; R535: the saturated 2^31-1 score/shards/kills state must survive td-snapshot -> td-restore unchanged.
+           (sn-sat (td/td-snapshot st-sat1))
+           ;; 7. R535: a live enemy on the OPEN cell (0,12) walled in by (0,11), (1,11), (1,12) has no A* path to Core, so
+           ;;    every later placement would be refused while it lives forever: restore must fail closed (Err -2). A live
+           ;;    enemy inside the Core cell itself (start == goal) must still restore.
+           (rock1 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 1)))
+           (rock2 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 1) 1)))
+           (en-pocket (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-new 32)
+                        36.0) 546.0) 10.0) 10.0)))
+           (en-core (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-new 32)
+                      180.0) 530.0) 10.0) 10.0)))
+           (s-pocket (mk-bad-agst (mk-bad-agst (mk-bad-agst snap0 179 rock2) 189 rock1) 680 en-pocket))
+           (s-core (mk-bad-agst snap0 680 en-core))
+           (rc-first (funcall check-first)))
+      (cond
+        ((not (fx= rc-first 0)) rc-first)
+        ((match (td/td-restore s-wall) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 16)
+        ((match (td/td-restore s-tur) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 17)
+        ((match (td/td-restore s-dup-lo) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 21)
+        ((match (td/td-restore s-dup-hi) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 22)
+        ((match (td/td-restore s-dup-58) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 23)
+        ((match (td/td-restore s-nodup) ((r/Err _) t) ((r/Ok _) nil)) 24)
+        ((match (td/td-restore s-open) ((r/Err _) t) ((r/Ok _) nil)) 25)
+        ((match (td/td-restore s-cut) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 27)
+        ((match (td/td-restore s-t411) ((r/Err _) t) ((r/Ok _) nil)) 28)
+        ((match (td/td-restore sn-sat)
+           ((r/Err _) t)
+           ((r/Ok s) (let ((v (td/tdstate-sc s)))
+                       (not (and (fx= (i32-vec-ref v 1) 2147483647) (fx= (i32-vec-ref v 7) 2147483647) (fx= (i32-vec-ref v 9) 2147483647))))))
+         26)
+        ((or (not (fx= (i32-vec-ref sc-sat 1) 2147483647))
+             (not (fx= (i32-vec-ref sc-sat 7) 2147483647))
+             (not (fx= (i32-vec-ref sc-sat 9) 2147483647))) 18)
+        ((match (td/td-restore s-pocket) ((r/Err rc) (not (fx= rc (gcore/ag-err-bad-input)))) ((r/Ok _) t)) 19)
+        ((match (td/td-restore s-core) ((r/Err _) t) ((r/Ok _) nil)) 20)
+        (t 0)))))

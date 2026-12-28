@@ -1,0 +1,96 @@
+;;; tests/media/r5_m1i_jdec_mods/baseline_lut2.aln -- Synthetic mode=0 4:2:0 2-symbol LUT builders and parity check
+;;; for the Wave M1I suite.
+
+(module r5_m1i_jdec_mods.baseline_lut2
+  (import media_simd_helpers :as simd)
+  (import r5_m1i_jdec_mods.fixtures :only (chk m1i-push-bits m1i-bytes->sb m1i-pad-zeros))
+  (export test-420-lut2-parity)
+
+  ;; Populates 1024-entry synthetic mode=0 AC LUT with 1b EOB, 3b safe 2-sym codes, and 3b big-val (>safe_lim) code.
+  (def- fill-420-ac! ((v !u8-vec) (off i64) (i i64) (big-val i64)) -> !u8-vec
+    (if (fx>= i 1024) v
+      (let* ((c (fxshr i 7))
+             (e (cond
+                  ((fx< c 4) 1)
+                  ((fx= c 4) (fxor 35 (fxshl 2051 10)))
+                  ((fx= c 5) (fxor 35 (fxor (fxshl 1 6) (fxshl 2044 10))))
+                  ((fx= c 6) (fxor 35 (fxor (fxshl 15 6) (fxshl 2049 10))))
+                  (t (fxor 35 (fxshl (fx+ 2048 big-val) 10))))))
+        (fill-420-ac! (u8-vec-set-u32 v (fx+ off (fxshl i 2)) e) off (fx+ i 1) big-val))))
+
+  ;; Populates mode=0 Y/C qzz[0..63] with distinct even byte offsets and quantizer q-val.
+  (def- fill-420-qzz! ((v !u8-vec) (k i64) (q-val i64)) -> !u8-vec
+    (if (fx>= k 64) v
+      (let* ((e (fxor (fxshl q-val 16) (fxshl k 1)))
+             ((v1 !u8-vec) (u8-vec-set-u32 v (fx+ 16384 (fxshl k 2)) e)))
+        (fill-420-qzz! (u8-vec-set-u32 v1 (fx+ 16640 (fxshl k 2)) e) (fx+ k 1) q-val))))
+
+  ;; Populates 1024-entry balanced DC LUT (1b '0' -> +1, 1b '1' -> -1) so running DC stays bounded across 64 MCUs.
+  (def- fill-420-dc! ((v !u8-vec) (off i64) (i i64)) -> !u8-vec
+    (if (fx>= i 1024) v
+      (let ((e (if (fx< i 512) (fxor 33 (fxshl 2049 10)) (fxor 33 (fxshl 2047 10)))))
+        (fill-420-dc! (u8-vec-set-u32 v (fx+ off (fxshl i 2)) e) off (fx+ i 1)))))
+
+  ;; Builds a 19456B mode=0 4:2:0 table exercising 2-sym, sym+EOB, EOB, and bit-55 |val|>safe_lim scalar range check.
+  (def- mk-420-tab ((q-val i64) (big-val i64)) -> u8-vec
+    (let* (((t0 !u8-vec) (fill-420-dc! (fill-420-dc! (u8-vec-make 19456 0) 0 0) 8192 0))
+           ((t1 !u8-vec) (fill-420-ac! (fill-420-ac! t0 4096 0 big-val) 12288 0 big-val))
+           ((t2 !u8-vec) (fill-420-qzz! t1 0 q-val))
+           (m1 4294967295))
+      (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 t2 17408 m1) 17412 m1) 17416 8)))
+
+  ;; Encodes n 4:2:0 blocks: 1b DC + alternating 2-sym, k==63 boundary (3x r=15 + r=15 -> k=63!), big-val bit-55, and EOB.
+  (def- enc-420-blks ((st (tuple (list i64) i64 i64)) (i i64) (n i64) (hit-big? bool)) -> (tuple (list i64) i64 i64)
+    (if (fx>= i n) st
+      (let* ((s1 (m1i-push-bits (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (fxand (fx+ i (fx/ i 6)) 1) 1))
+             (kind (fxand i 3))
+             (s2 (cond
+                   ((fx= kind 0) ;; 2-sym ('100','101') + EOB ('0')
+                    (let* ((a (m1i-push-bits (vec-ref s1 0) (vec-ref s1 1) (vec-ref s1 2) 4 3))
+                           (b (m1i-push-bits (vec-ref a 0) (vec-ref a 1) (vec-ref a 2) 5 3)))
+                      (m1i-push-bits (vec-ref b 0) (vec-ref b 1) (vec-ref b 2) 0 1)))
+                   ((fx= kind 1) ;; 3x r=15 (k=16,32,48) + 7x r=1 (k=50..62) + r=0 (k=63): ends exactly on k==63 with no EOB.
+                    (let* ((a (m1i-push-bits (vec-ref s1 0) (vec-ref s1 1) (vec-ref s1 2) 6 3))
+                           (b (m1i-push-bits (vec-ref a 0) (vec-ref a 1) (vec-ref a 2) 6 3))
+                           (c (m1i-push-bits (vec-ref b 0) (vec-ref b 1) (vec-ref b 2) 6 3))
+                           (d (m1i-push-bits (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) 5 3))
+                           (e (m1i-push-bits (vec-ref d 0) (vec-ref d 1) (vec-ref d 2) 5 3))
+                           (f (m1i-push-bits (vec-ref e 0) (vec-ref e 1) (vec-ref e 2) 5 3))
+                           (g (m1i-push-bits (vec-ref f 0) (vec-ref f 1) (vec-ref f 2) 5 3))
+                           (h (m1i-push-bits (vec-ref g 0) (vec-ref g 1) (vec-ref g 2) 5 3))
+                           (j (m1i-push-bits (vec-ref h 0) (vec-ref h 1) (vec-ref h 2) 5 3))
+                           (k (m1i-push-bits (vec-ref j 0) (vec-ref j 1) (vec-ref j 2) 5 3)))
+                      (m1i-push-bits (vec-ref k 0) (vec-ref k 1) (vec-ref k 2) 4 3))) ;; k=63 exact, NO EOB!
+                   ((fx= kind 2) ;; Bit-55 |val|>safe_lim ('111') + '100' + EOB
+                    (let* ((a (m1i-push-bits (vec-ref s1 0) (vec-ref s1 1) (vec-ref s1 2) (if hit-big? 7 4) 3))
+                           (b (m1i-push-bits (vec-ref a 0) (vec-ref a 1) (vec-ref a 2) 4 3)))
+                      (m1i-push-bits (vec-ref b 0) (vec-ref b 1) (vec-ref b 2) 0 1)))
+                   (t ;; DC-only ('0')
+                    (m1i-push-bits (vec-ref s1 0) (vec-ref s1 1) (vec-ref s1 2) 0 1)))))
+        (enc-420-blks s2 (fx+ i 1) n hit-big?))))
+
+  ;; Verifies mode=0 4:2:0 nmcu=64 2-symbol LUT fast path (k==63 sym1 end, bit-55 scalar check, rollback on |val*q|>1023).
+  (def test-420-lut2-parity ((hw-on bool)) -> str
+    (let* ((s (enc-420-blks (vec nil 0 0) 0 384 t))
+           (bc (vec-ref s 2))
+           (sf (if (fx> bc 0) (m1i-push-bits (vec-ref s 0) (vec-ref s 1) bc 0 (fx- 8 bc)) s))
+           (bs (reverse (vec-ref sf 0)))
+           (raw (m1i-pad-zeros (m1i-bytes->sb bs (strbuf-new (fx+ (length bs) 4))) 4))
+           ;; Valid case: q=20, big-val=51 -> 51*20=1020 <= 1023 (passes bit-55 scalar range check!)
+           (tab-ok (mk-420-tab 20 51))
+           (pw 1024)
+           (st-off (fx* pw 24))
+           (out-ok (u8-vec-png-unfilter-row 16 0 (u8-vec-make (fx+ st-off 64) 0) pw raw (len raw) tab-ok st-off 64))
+           ;; Rollback case: q=20, big-val=52 -> 52*20=1040 > 1023 (must roll back: done=0, stat=1!)
+           (tab-rb (mk-420-tab 20 52))
+           (out-rb (u8-vec-png-unfilter-row 16 0 (u8-vec-make (fx+ st-off 64) 0) pw raw (len raw) tab-rb st-off 64))
+           (dig (sha256 (sub (simd/u8->str out-ok) 0 st-off)))
+           (hex (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64))))
+      (if hw-on
+        (progn
+          (chk (and (fx= (u8-vec-u32-at out-ok (fx+ st-off 48)) 64) (fx= (u8-vec-u32-at out-ok (fx+ st-off 56)) 0))
+               "420 lut2 nmcu=64 done==64 stat==0")
+          (chk (and (fx= (u8-vec-u32-at out-rb (fx+ st-off 48)) 0) (fx= (u8-vec-u32-at out-rb (fx+ st-off 56)) 1))
+               "420 lut2 bit-55 |val*q|>1023 rollback")
+          hex)
+        "sw"))))

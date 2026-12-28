@@ -1,0 +1,70 @@
+;;; tests/game/bench_runner/checkout_mods/outputs.aln -- Fixed JSON child outputs for the stand-in checkout of
+;;; test_games_bench_runner.aln.
+
+(module bench_runner.checkout_mods.outputs
+  (import bench_runner.support :only (swap))
+  (export bun-json g4-json g4-partial go-json kernel node-json suite-json)
+
+  ;; ---- Fixed child output ----
+
+  ;; Kernel record in bench_w4.mjs form; the fields hold number text.
+  (def kernel ((lo str) (med str) (hi str) (sum str)) -> str
+    (cat "{\"ticks\": 300, \"runs\": 7, \"median_ms\": " med ", \"us_per_tick\": 1, \"min_ms\": " lo ", \"max_ms\": " hi
+         ", \"checksum\": 1, \"checksum_raw\": " sum "}"))
+
+  ;; bench_w4.mjs output with the four given kernels.
+  (def suite-json ((runtime str) (al1 str) (js1 str) (al2 str) (js2 str)) -> str
+    (cat "{\"runtime\": \"" runtime "\", \"g1_swarm_5k\": {\"alien_wasm_o2\": " al1 ", \"js_float64array\": " js1
+         ", \"speedup_alien_vs_js\": 999}, \"g2a_collide_200\": {\"alien_wasm_o2\": " al2 ", \"js_float64array\": " js2
+         ", \"speedup_alien_vs_js\": 999}}\n"))
+
+  ;; Node output: median ties that binary rounding settles, whole and exponent number text.
+  (def node-json () -> str
+    (suite-json "Node v24.0.0" (kernel "8" "8.125" "9.5" "6801931.069121755")
+                (kernel "10.283" "10.283" "1.1e1" "6801931.069121756")
+                (kernel "9.75" "10.005" "11.0" "335502.04191720847") (kernel "12" "14.175" "15" "335502.04191720847")))
+
+  ;; Bun output, where Alien loses G2A.
+  (def bun-json () -> str
+    (suite-json "Bun 1.3.0" (kernel "8.5" "8.753" "9" "6801931.069121755") (kernel "11" "11.301" "12" "6801931.069121756")
+                (kernel "10" "12.345" "13" "335502.04191720847") (kernel "10" "11.291" "12" "335502.04191720847")))
+
+  ;; Bridge reply for Go: unsorted samples and equal checksums. Go beats Alien on G1.
+  (def go-json () -> str
+    (cat "{\"g1\": {\"samples\": [9.5, 7.0005, 6.25, 88.125, 7.0004999999999997, 6.5, 7.25], \"checksums\": "
+         "[6801931.069121718, 6801931.069121718, 6801931.069121718, 6801931.069121718, 6801931.069121718, "
+         "6801931.069121718, 6801931.069121718]}, \"g2\": {\"samples\": [18.141, 18.1415, 18.1425, 18, 19, 20, 17], "
+         "\"checksums\": [335502.04191720847, 335502.04191720847, 335502.04191720847, 335502.04191720847, "
+         "335502.04191720847, 335502.04191720847, 335502.04191720847]}}\n"))
+
+  ;; bench_g4.aln output with every edit applied.
+  (def g4-json () -> str
+    (cat
+     "{\"schema\": \"alien_games_g4_v1\", \"timestamp_utc\": \"2026-01-02T03:04:05.678Z\", "
+         "\"runtime\": \"Node v24.0.0\", "
+         "\"g4a_saucer_breaker_o1\": {\"opt\": \"-O1\", \"runs\": 5, \"median_ms\": 450.5, \"min_ms\": 400, "
+         "\"max_ms\": 500.25, \"raw_bytes\": 100000, \"gzip9_bytes\": 40000}, "
+         "\"g4a_saucer_breaker_o2\": {\"opt\": \"-O2\", \"runs\": 5, \"median_ms\": 650, \"min_ms\": 600, "
+         "\"max_ms\": 700, \"raw_bytes\": 120000, \"gzip9_bytes\": 48000}, "
+         "\"g4b_agmp_live_mutation\": {\"obs_window_ms\": 250, \"submitted_edits\": 100, \"applied_within_250ms\": 100, "
+         "\"never_applied_count\": 0, \"applied_fraction_16_67ms_all_submitted\": 1, "
+         "\"applied_fraction_16_67ms_cutoff_cohort\": null, \"applied_fraction_25ms_all_submitted\": 1, "
+         "\"applied_fraction_250ms_all_submitted\": 1, \"p50_ms\": 1.5, \"p95_ms\": 2.5, \"p99_ms\": 3.5, "
+         "\"max_applied_ms\": 4.5, \"livec_compile_p50_ms\": 0.25, \"livec_wasm_bytes\": 80000, "
+         "\"livec_wasm_gzip9_bytes\": 29000}}\n"))
+
+  ;; The part of g4-json that depends on how many edits were applied.
+  (def- g4-applied () -> str
+    (let* ((s (g4-json)) (a (string-find s "\"applied_within" 0)) (b (string-find s ", \"livec_wasm_bytes" 0)))
+          (sub s a b)))
+
+  ;; g4-json for n applied edits, all under 16.67 ms, that never reach a percentile. n16 is the fraction text.
+  (def g4-partial ((n str) (rest str) (frac str) (top str) (compile str)) -> str
+    (swap (g4-json) (g4-applied)
+          (cat "\"applied_within_250ms\": " n ", \"never_applied_count\": " rest
+               ", \"applied_fraction_16_67ms_all_submitted\": " frac
+               ", \"applied_fraction_16_67ms_cutoff_cohort\": null, "
+               "\"applied_fraction_25ms_all_submitted\": " frac ", \"applied_fraction_250ms_all_submitted\": " frac
+               ", \"p50_ms\": \"not-reached (> 250 ms)\", \"p95_ms\": \"not-reached (> 250 ms)\", "
+               "\"p99_ms\": \"not-reached (> 250 ms)\", \"max_applied_ms\": " top
+               ", \"livec_compile_p50_ms\": " compile))))

@@ -1,0 +1,81 @@
+;;; tests/game/bench_runner/checkout_mods/tree.aln -- Stand-in checkout filesystem, payloads and wrapper scripts
+;;; for test_games_bench_runner.aln.
+
+(module bench_runner.checkout_mods.tree
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Ctx ctx-node src swap-all))
+  (import bench_runner.checkout_mods.outputs :only (bun-json g4-json go-json node-json))
+  (export make-checkout payloads write-outputs)
+
+  ;; ---- Checkout ----
+
+  ;; Shell word that stands for s, so that a path may hold spaces and quotes.
+  (def- quoted ((s str)) -> str (cat "'" (swap-all s "'" "'\\''" 0) "'"))
+
+  ;; Write an executable shell script that finds the stand-in checkout in $ROOT. Its PATH is fixed, because the benchmark
+  ;; gets one with only the stand-ins.
+  (def- script ((root str) (name str) (body str)) -> bool (!io !fs !exec)
+    (let ((path (sh/path-join root name)))
+      (write-file path (cat "#!/bin/sh\nPATH=/usr/bin:/bin\nROOT=" (quoted root) "\n" body "\n"))
+      (chk (sh/chmod 493 path) (cat "chmod " path))))
+
+  ;; Files whose sizes G3 reports.
+  (def payloads () -> (list str)
+    (list "build/games/plasma_rift.wasm" "build/games/hyperion_3d.wasm" "build/games/aether_drift_3d.wasm"
+          "build/games/void_sentinel_3d.wasm" "build/games/saucer_breaker.wasm" "build/games/nebula_drop.wasm"
+          "build/games/swarm_gliese.wasm" "build/games/kepler_dash.wasm" "build/games/titan_defense.wasm"
+          "ext/game/web/alien_game_host.mjs" "ext/game/web/game_render_gl.mjs" "build/games/adsp_game_sfx.unshared.wasm"
+          "build/games/alien_games_livec.wasm" "build/games/bench_kernels.wasm"))
+
+  ;; Write every payload as the first i letters of the alphabet. Without repeats, every zlib packs it alike.
+  (def- write-payloads ((root str) (names (list str)) (i i64)) -> bool !fs
+    (if (null names)
+      t
+      (progn
+        (write-file (sh/path-join root (car names)) (sub "abcdefghijklmnopqrstuvwxyz" 0 i))
+        (write-payloads root (cdr names) (fx+ i 1)))))
+
+  ;; Write the child outputs of a passing run.
+  (def write-outputs ((root str)) -> bool !fs
+    (progn
+      (write-file (sh/path-join root "node.json") (node-json))
+      (write-file (sh/path-join root "bun.json") (bun-json))
+      (write-file (sh/path-join root "go.json") (go-json))
+      (write-file (sh/path-join root "g4.json") (g4-json))
+      t))
+
+  ;; Shell line that logs the time limit of a stand-in, read from the timeout command that started it, its name and its
+  ;; arguments, and its TMPDIR if a log for that exists.
+  (def- log-line () -> str
+    (cat "echo \"$(tr '\\000' ' ' </proc/$PPID/cmdline | cut -d' ' -f2-5) ${0##*/} $*\" >>\"$ROOT/log\"\n"
+         "[ ! -e \"$ROOT/tmpdirs\" ] || echo \"$TMPDIR\" >>\"$ROOT/tmpdirs\""))
+
+  ;; Build a checkout whose compiler, Node, Bun and Go are scripts that log their arguments and print fixed results. The
+  ;; real bridge measures sizes on the real Node.
+  (def make-checkout ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (progn
+      (sh/mkdir-p (cat root "/bench/games/deep/it's"))
+      (sh/mkdir-p (cat root "/build/games"))
+      (sh/mkdir-p (cat root "/ext/game/web"))
+      (sh/mkdir-p (cat root "/bin"))
+      (sh/mkdir-p (cat root "/user/bin"))
+      (sh/mkdir-p (cat root "/tmp"))
+      (sh/mkdir-p (cat root "/goroot/lib/wasm"))
+      (write-file (cat root "/goroot/lib/wasm/wasm_exec.js") "")
+      (write-file (cat root "/bench/games/run_all_benchmarks.aln") "")
+      (write-file (cat root "/bench/games/games_v8_bridge.mjs") (read-file (src ctx "bench/games/games_v8_bridge.mjs")))
+      (write-payloads root (payloads) 1)
+      (write-outputs root)
+      (and (script root "build/alien" (log-line))
+           (script root "build/alien-run"
+                   (cat (log-line) "\ncase \"$*\" in\n*bench_g4.aln*) echo \"$NODE_BIN|$TMPDIR\" >\"$ROOT/g4.env\"\n"
+                        "exec cat \"$ROOT/g4.json\";;\nesac"))
+           (script root "bin/bun" (cat (log-line) "\nexec cat \"$ROOT/bun.json\""))
+           (script root "bin/node"
+                   (cat (log-line) "\ncase \"$1 $2\" in\n*bench_w4.mjs*) exec cat \"$ROOT/node.json\";;\n"
+                        "*' go-wasm') exec cat \"$ROOT/go.json\";;\nesac\n"
+                        "exec " (quoted (ctx-node ctx)) " \"$@\""))
+           (script root "bin/go"
+                   (cat (log-line) "\nif [ \"$1\" = env ]; then printf '%s\\n' \"$ROOT/goroot\"; exit 0; fi\n"
+                        "echo \"$GOOS $GOARCH $LC_ALL ${LANGUAGE-unset}\" >\"$ROOT/go.env\"\n"
+                        "printf 0123456789 >\"$3\""))))))
