@@ -1,0 +1,1086 @@
+;;; ext/ml/rt_aln/dist/dist_nccl_plan.aln -- Pure planners for the distributed runtime (--caps none).
+;;;
+;;; Everything the collectives decide before they touch a driver: strict token and environment parsing, the
+;;; wire records ranks exchange, ring, shard and split topology, transport selection, kernel launch plans and
+;;; reply text. No function here performs an effect, so each one can be tested without a context.
+;;; Integers are exact: a 64-bit limit is an explicit comparison here, never a wrapped product.
+
+(module dist_nccl_plan
+  (export DnErr make-dnerr dnerr-p dnerr-code dnerr-msg fail do-rt
+          i64-max u64-max parse-u64 parse-i64 parse-i32 parse-u64-bound parse-i64-bound parse-csv-u64
+          env-timeout-ms env-launch-wait env-u32 thread-want
+          dtype-size dtype-nccl parse-dtype parse-redop parse-p2p-redop redop-nccl
+          Pf make-pf pf-p pf-pg pf-op pf-seq pf-m1 pf-m2 pf-m3 pf-with-op pf-bytes pf-at pf-match pf-first-bad relay-vote
+          init-error normalize-host hello-build hello-verify cap-encode cap-decode listen-mode connect-budget ring-ports-ok
+          fault-parse chunk-start ring-shards gather-shards scratch-overflow bcast-role
+          Coll make-coll coll-p coll-nop coll-es coll-n coll-uneven coll-pf coll-plan
+          A2av make-a2av a2av-p a2av-qm a2av-row a2av-es a2av-send a2av-recv a2av-soff a2av-roff a2av-wire
+          a2av-hdr a2av-packet a2av-out-n a2av-wire-bytes a2av-plan quant-bytes wire-offsets peer-split-off a2av-ops
+          relay-source even-total ag-counts sendrecv-types split-error split-plan gather-geometry uneven-shards grace-ms
+          wait-decision poll-step
+          ArGeom make-argeom argeom-max argeom-cta argeom-sender argeom-total argeom-shm ar-geometry
+          ar-agree ar-topology topo-vote ar-eligible ar-launch ar-params ar-route ar-rmsnorm-ctas
+          Dsc make-dsc dsc-ptr dsc-n dsc-nb dsc-dt dsc-cuda dsc-flags dsc-id ranges-overlap cast-grid stage-resize
+          Comm make-comm comm-p comm-ndt comm-cast comm-send comm-recv comm-stage comm-plan variable-plan
+          Xfers make-xfers xfers-p xfers-dst xfers-src xfers-bytes xfers-ops ring-xfers linear-xfers connect-xfers variable-xfers
+          info-fallback info-ready info-arena info-group P2pReq p2preq-p make-p2preq p2preq-vid p2preq-pg p2preq-seq
+          p2preq-a0 p2preq-a1 p2preq-a2 p2preq-h0 p2preq-h1 p2preq-n p2p-verb-id p2p-parse
+          rpc-verb-kind rpc-parse a2av-parse slice-ptrs
+          fnv64 fx-inline-ok fx-trusted-ok fx-block-bytes fx-header fx-post-plan fx-verify
+          multi-desc-table multi-grid pack-round
+          hr-chunk hr-offset hr-eligible hr-part hr-pipe hr-cpulist hr-name-ok)
+
+  ;; One failed operation: the reply code and its text.
+  (struct DnErr (code str) (msg str))
+
+  ;; The daemon formats error text into 256 bytes, terminator included.
+  (def fail ((code str) (msg str)) -> DnErr
+    (make-dnerr code (if (fx> (len msg) 255) (sub msg 0 255) msg)))
+
+  ;; Expands do-rt steps from the last one outward, so the nesting costs one macro expansion.
+  (def- do-rt-steps (rt forms p)
+    (if (null (cdr forms))
+      (car forms)
+      (let* ((f (car forms)) (h (car f)) (rest (do-rt-steps rt (cdr forms) p)))
+        (cond
+          ((eq h '<-)
+           (list 'let* (list (list p (nth 2 f)) (list rt (list 'cdr p)) (list (nth 1 f) (list 'car p))) rest))
+          ((eq h 'try)
+           (list 'let* (list (list p (nth 2 f)) (list rt (list 'cdr p)) (list (nth 1 f) (list 'car p)))
+             (list 'if (list 'dnerr-p (nth 1 f)) p rest)))
+          ((eq h 'chk)
+           (list 'let* (list (list p (nth 1 f)) (list rt (list 'cdr p))) (list 'if (list 'dnerr-p (list 'car p)) p rest)))
+          ((eq h 'run) (list 'let (list (list rt (list 'cdr (nth 1 f)))) rest))
+          ((eq h 'let) (list 'let (list (list (nth 1 f) (nth 2 f))) rest))
+          ((eq h 'ret) (list 'if (nth 1 f) (nth 2 f) rest))
+          (t (error "do-rt: unknown step" h))))))
+
+  ;; Sequences effects that thread the runtime state rt. Each effect returns (value . rt). Steps: (<- x e) binds,
+  ;; (try x e) binds or returns the failure, (chk e) only checks, (run e) drops the value, (let x v) is pure and
+  ;; (ret test e) leaves early. The last form is the result.
+  (defmacro do-rt (rt &rest forms) (do-rt-steps rt forms `p#))
+
+  ;;; ---- Numbers ----
+
+  ;; Largest signed 64-bit value.
+  (def i64-max () -> int 9223372036854775807)
+  ;; Largest unsigned 64-bit value.
+  (def u64-max () -> int 18446744073709551615)
+
+  ;; Reads the decimal digits s[i..), saturating one above cap; nil when there are none or another byte follows.
+  (def- digits-loop ((s str) (i i64) (acc int) (cap int)) -> (? int)
+    (if (fx>= i (len s))
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          nil
+          (let ((v (+ (* acc 10) d))) (digits-loop s (fx+ i 1) (if (> v cap) (+ cap 1) v) cap))))))
+  (def- digits ((s str) (i i64) (cap int)) -> (? int)
+    (if (fx>= i (len s)) nil (digits-loop s i 0 cap)))
+
+  ;; Protocol integers are plain ASCII digits: no sign except a leading minus on signed values, no blanks.
+  (def parse-u64 ((s str)) -> (? int)
+    (let ((v (digits s 0 (u64-max)))) (if (or (null v) (> v (u64-max))) nil v)))
+  (def parse-i64 ((s str)) -> (? int)
+    (let* ((neg (and (fx> (len s) 0) (fx= (byte s 0) 45)))
+           (cap (if neg (+ (i64-max) 1) (i64-max)))
+           (v (digits s (if neg 1 0) cap)))
+      (cond
+        ((or (null v) (> v cap)) nil)
+        (neg (- 0 v))
+        (t v))))
+  (def parse-i32 ((s str)) -> (? i64)
+    (let ((v (parse-i64 s))) (if (and (fixnump v) (fx>= v -2147483648) (fx<= v 2147483647)) v nil)))
+
+  ;; Environment numbers follow strtoll: leading blanks, then an optional sign. Returns (negative . magnitude).
+  (def- skip-blanks ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (and (fx>= (byte s i) 9) (fx<= (byte s i) 13))))
+      (skip-blanks s (fx+ i 1))
+      i))
+  (def- strtol ((s str) (cap int)) -> any
+    (let* ((i (skip-blanks s 0)) (c (if (fx< i (len s)) (byte s i) 0))
+           (v (digits s (if (or (fx= c 45) (fx= c 43)) (fx+ i 1) i) cap)))
+      (if (null v) nil (cons (fx= c 45) v))))
+
+  ;; Unsigned value within [lo, hi]. As in strtoull, a minus sign negates modulo 2^64.
+  (def parse-u64-bound ((s str) (lo int) (hi int)) -> (? int)
+    (let ((r (strtol s (u64-max))))
+      (if (or (null r) (> (cdr r) (u64-max)))
+        nil
+        (let ((v (if (car r) (u64- 0 (cdr r)) (cdr r)))) (if (or (< v lo) (> v hi)) nil v)))))
+  ;; Signed value within [lo, hi].
+  (def parse-i64-bound ((s str) (lo int) (hi int)) -> (? int)
+    (let ((r (strtol s (+ (i64-max) 1))))
+      (if (or (null r) (> (cdr r) (if (car r) (+ (i64-max) 1) (i64-max))))
+        nil
+        (let ((v (if (car r) (- 0 (cdr r)) (cdr r)))) (if (or (< v lo) (> v hi)) nil v)))))
+
+  ;; ALIEN_ML_NCCL_TIMEOUT_MS: malformed, negative or oversized text keeps the default. Zero means unbounded.
+  (def env-timeout-ms ((s (? str)) (dflt int)) -> int
+    (let ((r (if (null s) nil (strtol s (i64-max)))))
+      (cond ((null r) dflt)
+            ((> (cdr r) (i64-max)) dflt)
+            ((car r) (if (= (cdr r) 0) 0 dflt))
+            (t (cdr r)))))
+  ;; ALIEN_ML_NCCL_LAUNCH_WAIT_MS: like the timeout, but an oversized value saturates.
+  (def env-launch-wait ((s (? str)) (dflt int)) -> int
+    (let ((r (if (null s) nil (strtol s (i64-max)))))
+      (cond ((null r) dflt)
+            ((car r) (if (= (cdr r) 0) 0 dflt))
+            ((> (cdr r) (i64-max)) (i64-max))
+            (t (cdr r)))))
+  ;; Byte thresholds: a leading sign is malformed, and larger values clamp to maxv.
+  (def env-u32 ((s (? str)) (dflt int) (maxv int)) -> int
+    (if (or (null s) (fx= (len s) 0) (fx= (byte s 0) 45) (fx= (byte s 0) 43))
+      dflt
+      (let ((r (strtol s (u64-max))))
+        (cond ((null r) dflt)
+              ((> (cdr r) (u64-max)) maxv)
+              (t (let ((v (if (car r) (u64- 0 (cdr r)) (cdr r)))) (if (> v maxv) maxv v)))))))
+  ;; Host-reduce helpers per rank: the environment, else one less than this rank's share of the CPUs, 1..7.
+  (def thread-want ((s (? str)) (w i64) (nproc i64)) -> i64
+    (let* ((share (if (and (fx> nproc 0) (fx> w 0)) (fx- (fx/ nproc w) 1) 7))
+           (dflt (cond ((fx< share 1) 1) ((fx> share 7) 7) (t share)))
+           (r (if (null s) nil (strtol s 1000000))))
+      (cond ((null r) dflt) ((car r) 0) ((> (cdr r) 15) 15) (t (cdr r)))))
+
+  ;; Exactly n comma-separated unsigned integers of at most 31 digits each, or nil.
+  (def- csv-loop ((s str) (i i64) (n i64) (acc (list int))) -> any
+    (let* ((c (bytes-find-byte s i 44)) (e (if (fx< c 0) (len s) c)) (tok (sub s i e))
+           (v (if (fx> (len tok) 31) nil (parse-u64 tok))))
+      (cond ((null v) nil)
+            ((fx= n 1) (if (fx< c 0) (reverse (cons v acc)) nil))
+            ((fx< c 0) nil)
+            (t (csv-loop s (fx+ c 1) (fx- n 1) (cons v acc))))))
+  (def parse-csv-u64 ((s str) (n i64)) -> any
+    (if (or (fx< n 1) (fx> n 512)) nil (csv-loop s 0 n nil)))
+
+  ;;; ---- Element types and reductions ----
+
+  ;; Element width in bytes, 0 for an unknown type.
+  (def dtype-size ((dt i64)) -> i64
+    (case dt ((0 2 3) 4) ((1 4 5) 8) ((7 8) 2) ((6 9) 1) (else 0)))
+  ;; NCCL element type, or -1 where NCCL has none (bool).
+  (def dtype-nccl ((dt i64)) -> i64
+    (case dt (0 7) (1 8) (2 2) (3 3) (4 4) (5 5) (7 6) (8 9) (9 1) (else -1)))
+  (def parse-dtype ((s str)) -> i64
+    (cond ((equal s "f32") 0) ((equal s "f64") 1) ((equal s "i32") 2) ((equal s "u32") 3) ((equal s "i64") 4)
+          ((equal s "u64") 5) ((equal s "bool") 6) ((equal s "f16") 7) ((equal s "bf16") 8) ((equal s "u8") 9)
+          (t -1)))
+  ;; Collective reductions: 0 sum, 1 mean, 2 max, else -1. The point-to-point verbs also accept avg.
+  (def parse-redop ((s str)) -> i64
+    (cond ((equal s "sum") 0) ((equal s "mean") 1) ((equal s "max") 2) (t -1)))
+  (def parse-p2p-redop ((s str)) -> i64 (if (equal s "avg") 1 (parse-redop s)))
+  ;; ncclSum 0, ncclMax 2, ncclAvg 4.
+  (def redop-nccl ((op i64)) -> i64 (case op (0 0) (1 4) (else 2)))
+
+  ;;; ---- Schedule records ----
+
+  ;; What a rank is about to run. Every rank compares every record before it uses a result.
+  ;; op: 1 allreduce, 2 allgather, 3 reducescatter, 4 broadcast, 5 barrier, 6 all-to-all-v, 7 all-to-all,
+  ;; 8 quantized all-to-all-v or fused allreduce, 81 host-reduced allreduce.
+  (struct Pf (pg i64) (op i64) (seq int) (m1 int) (m2 i64) (m3 i64))
+
+  (def- sext32 ((v i64)) -> i64 (if (fx>= v 2147483648) (fx- v 4294967296) v))
+  (def pf-bytes ((p Pf)) -> str
+    (bytes-concat (list (bytes-u32 (pf-pg p)) (bytes-u32 (pf-op p)) (bytes-u64 (pf-seq p)) (bytes-u64 (pf-m1 p))
+                        (bytes-u32 (pf-m2 p)) (bytes-u32 (pf-m3 p)))))
+  (def pf-at ((s str) (o i64)) -> Pf
+    (make-pf (sext32 (bytes-u32-at s o)) (sext32 (bytes-u32-at s (fx+ o 4))) (bytes-i64-at s (fx+ o 8))
+             (bytes-i64-at s (fx+ o 16)) (sext32 (bytes-u32-at s (fx+ o 24))) (sext32 (bytes-u32-at s (fx+ o 28)))))
+
+  (def- pf-same-op ((a Pf) (b Pf)) -> bool
+    (and (= (pf-pg a) (pf-pg b)) (= (pf-op a) (pf-op b)) (= (pf-seq a) (pf-seq b)) (= (pf-m2 a) (pf-m2 b))
+         (= (pf-m3 a) (pf-m3 b))))
+  ;; A negative m1 marks a rank that failed locally, so it never matches here.
+  (def pf-match ((local Pf) (remote Pf) (check-m1 bool)) -> bool
+    (and (pf-same-op local remote) (>= (pf-m1 remote) 0) (or (not check-m1) (= (pf-m1 local) (pf-m1 remote)))))
+  ;; First rank whose record disagrees with local, or -1.
+  (def pf-first-bad ((local Pf) (all (list Pf)) (check-m1 bool) (r i64)) -> i64
+    (cond ((null all) -1)
+          ((pf-match local (car all) check-m1) (pf-first-bad local (cdr all) check-m1 (fx+ r 1)))
+          (t r)))
+
+  ;; One ring step of the TCP schedule check: (sender . data-error) on agreement, nil on a mismatch. dim > 0 is the
+  ;; quantized exchange, where a negated row size reports bad input without breaking the ring.
+  (def relay-vote ((local Pf) (remote Pf) (dim int) (rank i64) (w i64) (step i64) (check-m1 bool)) -> any
+    (let ((peer (fxmod (fx+ (fx- (fx- rank step) 1) w) w))
+          (m1 (pf-m1 remote)))
+      (cond
+        ((> dim 0)
+         (if (and (pf-same-op local remote) (= (if (< m1 0) (- 0 m1) m1) dim)) (cons peer (< m1 0)) nil))
+        ((pf-match local remote check-m1) (cons peer nil))
+        (t nil))))
+
+  ;;; ---- Bootstrap ----
+
+  ;; Why DIST_INIT arguments are refused, or nil.
+  (def init-error ((pg i64) (rank i64) (w i64) (port i64) (auth-len i64) (taken bool)) -> (? str)
+    (cond ((or (fx< pg 0) (fx>= pg 16)) "pg_id out of range")
+          (taken "pg_id already active")
+          ((or (fx< w 1) (fx> w 256) (fx< rank 0) (fx>= rank w)) "invalid rank/world_size")
+          ((or (fx<= auth-len 0) (fx>= auth-len 128)) "auth_token must be 1..127 bytes")
+          ((and (fx> w 1) (or (fx< port 1) (fx> port 65535))) "invalid master_port (must be 1..65535)")
+          (t nil)))
+
+  (def- has-byte ((s str) (c i64)) -> bool (fx>= (bytes-find-byte s 0 c) 0))
+  ;; Strips the brackets of an RFC 3986 IPv6 literal. Returns (host . bracketed), or nil for a malformed host.
+  (def normalize-host ((h str)) -> any
+    (let ((n (len h)))
+      (cond ((fx= n 0) (cons "" nil))
+            ((fx= (byte h 0) 91)
+             (if (or (fx< n 3) (fx> n 257) (not (fx= (byte h (fx- n 1)) 93)))
+               nil
+               (let ((in (sub h 1 (fx- n 1))))
+                 (if (or (has-byte in 91) (has-byte in 93) (not (has-byte in 58))) nil (cons in t)))))
+            ((or (fx>= n 256) (has-byte h 91) (has-byte h 93)) nil)
+            (t (cons h nil)))))
+
+  (def- pad-to ((s str) (n i64)) -> str (cat s (bytes-from-tvec (u8-vec-make (fx- n (len s)) 0) 0 (fx- n (len s)))))
+  ;; 148-byte greeting: magic, group, rank, ring port (or capability byte for NCCL), then the zero-padded token.
+  (def hello-build ((pg i64) (rank i64) (aux i64) (auth str) (nccl bool)) -> str
+    (bytes-concat (list (if nccl "AMLDIST2" "AMLDIST1") (bytes-u32 pg) (bytes-u32 rank) (bytes-u32 aux)
+                        (pad-to auth 128))))
+
+  ;; Compares all 128 token bytes, so timing does not reveal the first difference.
+  (def- token-diff ((h str) (auth str) (i i64) (acc i64)) -> i64
+    (if (fx>= i 128) acc (token-diff h auth (fx+ i 1) (fxor acc (fxxor (byte h (fx+ 20 i)) (byte auth i))))))
+  ;; Returns (rank . port-or-capabilities), or nil. prev >= 0 names the only acceptable ring neighbour.
+  (def hello-verify ((h str) (auth str) (pg i64) (w i64) (nccl bool) (prev i64)) -> any
+    (if (not (fx= (len h) 148))
+      nil
+      (let ((rk (sext32 (bytes-u32-at h 12))) (aux (sext32 (bytes-u32-at h 16)))
+            (diff (token-diff h (pad-to auth 128) 0 0)))
+        (cond ((or (not (string-eq-at h 0 (if nccl "AMLDIST2" "AMLDIST1"))) (not (fx= (bytes-u32-at h 8) pg))
+                   (not (fx= diff 0)))
+               nil)
+              ((fx>= prev 0) (if (fx= rk prev) (cons rk aux) nil))
+              ((or (fx<= rk 0) (fx>= rk w)) nil)
+              (nccl (if (fx= (fxand aux 128) 0) nil (cons rk (fxand aux 63))))
+              ((or (fx< aux 1) (fx> aux 65535)) nil)
+              (t (cons rk aux))))))
+
+  ;; The master's status byte carries the capabilities every rank shares: bit 7 marks the protocol, bit 0 accepts.
+  (def cap-encode ((caps i64)) -> i64 (fxor 129 (fxshl (fxand caps 63) 1)))
+  (def cap-decode ((v i64)) -> i64 (if (fx= (fxand v 129) 129) (fxand (fxshr v 1) 63) -1))
+
+  ;; Listener: 0 dual-stack wildcard, 1 IPv4 wildcard, 2 IPv6 literal, 3 named or IPv4 host. unspec bit 0 is IPv4 any.
+  (def listen-mode ((host str) (unspec i64) (bracketed bool)) -> i64
+    (cond ((or (equal host "") (equal host "*") (fx= (fxand unspec 2) 2)) 0)
+          ((fx= (fxand unspec 1) 1) 1)
+          (bracketed 2)
+          (t 3)))
+  ;; (attempt-ms . sleep-ms) for one connect attempt with rem ms left.
+  (def connect-budget ((rem int) (more bool)) -> any
+    (let ((r (if (< rem 0) 0 rem)) (cap (if more 500 2000))) (cons (if (< r cap) r cap) (if (< r 25) r 25))))
+  (def ring-ports-ok ((p int)) -> bool (and (>= p 1) (<= p 65535)))
+
+  ;; DIST_FAULT "none" or "<kind>[:<rank>]": (kind . rank) with rank -1 for any, or nil. Empty text means none.
+  (def- fault-kind ((s str)) -> i64
+    (cond ((equal s "uid_drop") 1) ((equal s "go_skip") 2) ((equal s "go_late") 3) ((equal s "graph_reject") 4)
+          ((equal s "graph_skip") 5) ((equal s "oneshot_nowatch") 6) ((equal s "oneshot_die") 7)
+          ((equal s "oneshot_setup") 8) ((equal s "oneshot_setup_skip") 9) ((equal s "boot_transient") 10) (t 0)))
+  (def fault-parse ((s str)) -> any
+    (if (or (equal s "") (equal s "none"))
+      (cons 0 -1)
+      (let* ((c (bytes-find-byte s 0 58)) (kind (fault-kind (if (fx< c 0) s (sub s 0 c))))
+             (r (if (fx< c 0) -1 (digits s (fx+ c 1) 255))))
+        (if (or (fx= kind 0) (null r) (> r 255)) nil (cons kind r)))))
+
+  ;;; ---- Ring topology ----
+
+  ;; First element of rank r's shard. Shards differ by at most one element.
+  (def chunk-start ((n int) (r i64) (w i64)) -> int
+    (if (or (<= n 0) (fx<= r 0)) 0 (let ((q (/ n w))) (+ (* r q) (/ (* r (- n (* q w))) w)))))
+  ;; Shards (offset . count) in ring order: own shard, then each predecessor, then own again. A reduction sends
+  ;; entries 1..w-1 and an all-gather entries 0..w-2, and each step receives the entry after the one it sends.
+  (def- ring-shards-loop ((n int) (r i64) (w i64) (k i64) (acc (list any))) -> (list any)
+    (if (fx< k 0)
+      acc
+      (let* ((j (fxmod (fx- (fx+ r w) (fxmod k w)) w)) (a (chunk-start n j w)))
+        (ring-shards-loop n r w (fx- k 1) (cons (cons a (- (chunk-start n (fx+ j 1) w) a)) acc)))))
+  (def ring-shards ((n int) (r i64) (w i64)) -> (list any) (ring-shards-loop n r w w nil))
+
+  (def- prefix-loop ((xs (list int)) (sum int) (acc (list int))) -> any
+    (if (null xs) (cons sum (apply vec (reverse acc))) (prefix-loop (cdr xs) (+ sum (car xs)) (cons sum acc))))
+  ;; (total . offsets) of a count list.
+  (def- prefix ((xs (list int))) -> any (prefix-loop xs 0 nil))
+
+  (def- gather-order ((cnt vec) (off vec) (r i64) (w i64) (k i64) (acc (list any))) -> (list any)
+    (if (fx< k 0)
+      acc
+      (let ((j (fxmod (fx- (fx+ r w) k) w)))
+        (gather-order cnt off r w (fx- k 1) (cons (cons (at off j) (at cnt j)) acc)))))
+  ;; Uneven all-gather: (total . shards in ring order), or nil when the bytes leave the signed range.
+  (def gather-shards ((counts (list int)) (r i64) (es i64)) -> any
+    (let* ((p (prefix counts)) (w (length counts)))
+      (if (or (fx<= es 0) (> (* (car p) es) (i64-max)))
+        nil
+        (cons (car p) (gather-order (apply vec counts) (cdr p) r w (fx- w 1) nil)))))
+
+  ;; True when a reduction's scratch (widened to f32 for half types) cannot be sized.
+  (def scratch-overflow ((n int) (w i64) (es i64) (low bool)) -> bool
+    (or (> (* n es) (i64-max)) (> (* (/ (+ n (fx- w 1)) w) (if low 4 es)) (i64-max)) (and low (> (* n 4) (i64-max)))))
+  ;; Broadcast relay: 0 nothing, 1 root sends, 2 receives then forwards, 3 only receives.
+  (def bcast-role ((rank i64) (src i64) (w i64)) -> i64
+    (cond ((fx< w 2) 0) ((fx= rank src) 1) ((fx= rank (fxmod (fx+ src (fx- w 1)) w)) 3) (t 2)))
+
+  ;;; ---- Collective validation ----
+
+  ;; A checked collective: NCCL reduction, element width, output count, uneven reduce-scatter and schedule record.
+  (struct Coll (nop i64) (es i64) (n int) (uneven bool) (pf Pf))
+
+  (def- coll-fail ((what str) (why str)) -> DnErr (fail "ERR_INVALID_ARG" (cat what ": " why)))
+  ;; into is nil (allocate), 'stale, or #(dtype numel cuda mmap read-only). ndt < 0 means NCCL lacks the input type.
+  (def coll-plan ((what str) (pf Pf) (w i64) (rank i64) (nccl bool) (ndt i64) (cuda bool) (into any)) -> any
+    (let* ((op (pf-op pf)) (dt (pf-m2 pf)) (n (pf-m1 pf)) (arg (pf-m3 pf)) (reduce (or (= op 1) (= op 3)))
+           (want (if (= op 3) (- (chunk-start n (fx+ rank 1) w) (chunk-start n rank w)) n)))
+      (cond ((or (and reduce (or (< arg 0) (> arg (if (= op 1) 2 1)))) (and (= op 4) (or (< arg 0) (>= arg w))))
+             (coll-fail what "invalid op or src_rank"))
+            ((or (and nccl (fx< ndt 0)) (and (not nccl) reduce (not (member dt '(0 1 2 4 7 8)))))
+             (coll-fail what "unsupported dtype"))
+            ((eq into 'stale) (fail "ERR_STALE_HANDLE" (cat what ": stale into handle")))
+            ((and (vecp into)
+                  (or (not (= (at into 0) dt)) (not (= (at into 1) want)) (not (eq (at into 2) cuda))
+                      (and (= op 1) (or (at into 3) (at into 4)))))
+             (coll-fail what "bad into handle"))
+            (t (make-coll (if reduce (redop-nccl arg) 0) (dtype-size dt) want
+                          (and (= op 3) (not (= (mod n w) 0))) pf)))))
+
+  ;;; ---- Variable all-to-all ----
+
+  ;; Checked splits of an all-to-all-v. qm -1 is raw, 1 bf16, 2 f16, 3 int8. wire holds quantized element counts.
+  (struct A2av (qm i64) (row int) (es i64) (send vec) (recv vec) (soff vec) (roff vec) (wire vec) (hdr i64)
+    (packet int) (out-n int) (wire-bytes int))
+
+  ;; Wire bytes of n elements, or -1 when rows are incomplete. Int8 rows carry their scale and bias.
+  (def quant-bytes ((n int) (qm i64) (row int)) -> int
+    (cond ((< n 0) -1)
+          ((= n 0) 0)
+          ((or (fx= qm 1) (fx= qm 2)) (let ((b (* n 2))) (if (> b (i64-max)) -1 b)))
+          ((or (not (fx= qm 3)) (<= row 0) (not (= (mod n row) 0))) -1)
+          (t (let ((b (* (/ n row) (+ row 8)))) (if (> b (i64-max)) -1 b)))))
+
+  ;; Accumulates one rank of splits at a time: 'neg, 'row, 'sum or 'wire on error, else the total wire bytes.
+  (def- split-check ((ss (list int)) (rs (list int)) (i i64) (r i64) (qm i64) (row int) (st int) (rt int) (wb int)) -> any
+    (if (null ss)
+      wb
+      (let* ((s (car ss)) (v (car rs)) (q (if (fx< qm 0) 0 (quant-bytes (if (fx= i r) 0 s) qm row))))
+        (cond ((or (< s 0) (< v 0)) 'neg)
+              ((and (fx= qm 3) (or (not (= (mod s row) 0)) (not (= (mod v row) 0)))) 'row)
+              ((or (> (+ st s) (i64-max)) (> (+ rt v) (i64-max))) 'sum)
+              ((or (< q 0) (> (+ wb q) (i64-max))) 'wire)
+              (t (split-check (cdr ss) (cdr rs) (fx+ i 1) r qm row (+ st s) (+ rt v) (+ wb q)))))))
+
+  (def- remote-counts ((ss (list int)) (r i64) (i i64) (acc (list int))) -> vec
+    (if (null ss) (apply vec (reverse acc)) (remote-counts (cdr ss) r (fx+ i 1) (cons (if (fx= i r) 0 (car ss)) acc))))
+
+  ;; Plans an all-to-all-v or names the first refusal, worded for tag. in is #(dtype numel nbytes).
+  (def a2av-plan ((tag str) (w i64) (r i64) (nccl bool) (p2p bool) (in vec) (qm i64) (row int) (ss (list int))
+                  (rs (list int))) -> any
+    (let ((bad (lambda ((why str)) -> DnErr (fail "ERR_INVALID_ARG" (cat tag ": " why)))) (es (dtype-size (at in 0)))
+          (hdr (fx* w 8)))
+      (cond ((or (not (fx= (length ss) w)) (not (fx= (length rs) w))) (bad "invalid world/splits"))
+            ((and (fx>= qm 0) nccl) (fail "ERR_INVALID_ARG" (cat tag " is supported on TCP process groups")))
+            ((if (fx>= qm 0) (not (= (at in 0) 0)) (fx= es 0)) (bad "unsupported dtype"))
+            ((and (fx>= qm 0) (or (<= row 0) (and (fx= qm 3) (< row 3)))) (bad "int8 requires row_dim >= 3"))
+            (t (let ((wb (split-check ss rs 0 r qm row 0 0 0)) (sp (prefix ss)) (rp (prefix rs)))
+                 (cond ((eq wb 'neg) (bad "negative split"))
+                       ((eq wb 'row) (bad "splits not divisible by row_dim"))
+                       ((eq wb 'sum) (bad "split sum overflow"))
+                       ((eq wb 'wire) (bad "wire payload overflow"))
+                       ((not (= (car sp) (at in 1))) (bad "send_splits sum != input numel"))
+                       ((not (= (nth r ss) (nth r rs))) (bad "self send_split != self recv_split"))
+                       ((and (fx< qm 0) (> (* (- (car sp) (nth r ss)) es) (i64-max))) (bad "wire payload overflow"))
+                       ((and (fx< qm 0) nccl (not p2p))
+                        (fail "ERR_DIST_NCCL" (cat "NCCL P2P symbols or dtype unavailable for " tag)))
+                       (t (make-a2av qm row es (apply vec ss) (apply vec rs) (cdr sp) (cdr rp) (remote-counts ss r 0 nil)
+                                     hdr (+ hdr (if (fx< qm 0) (at in 2) wb)) (car rp)
+                                     (if (fx< qm 0) (* (- (car sp) (nth r ss)) es) wb)))))))))
+
+  ;; Packet offset of each quantized split, 0 for an empty one; nil unless they fill the packet exactly.
+  (def- wire-offsets-loop ((p A2av) (i i64) (off int) (acc (list int))) -> any
+    (if (fx>= i (len (a2av-wire p)))
+      (if (= off (a2av-packet p)) (reverse acc) nil)
+      (let ((b (quant-bytes (at (a2av-wire p) i) (a2av-qm p) (a2av-row p))))
+        (if (< b 0) nil (wire-offsets-loop p (fx+ i 1) (+ off b) (cons (if (= b 0) 0 off) acc))))))
+  (def wire-offsets ((p A2av)) -> any (wire-offsets-loop p 0 (a2av-hdr p) nil))
+
+  ;; Checks a received packet's split header; returns the byte offset of this rank's part, or -1.
+  (def- peer-split-loop ((p A2av) (pkt str) (r i64) (i i64) (off int) (tot int)) -> any
+    (if (fx>= i (len (a2av-send p)))
+      (cons off tot)
+      (let* ((s (bytes-i64-at pkt (fx* i 8)))
+             (b (if (fx< (a2av-qm p) 0) (if (< s 0) -1 (* s (a2av-es p))) (quant-bytes s (a2av-qm p) (a2av-row p)))))
+        (if (or (< b 0) (> (+ tot b) (i64-max)))
+          nil
+          (peer-split-loop p pkt r (fx+ i 1) (if (fx< i r) (+ off b) off) (+ tot b))))))
+  (def peer-split-off ((p A2av) (pkt str) (r i64) (expect int)) -> int
+    (let ((x (peer-split-loop p pkt r 0 0 0)))
+      (if (or (null x) (not (= (bytes-i64-at pkt (fx* r 8)) expect)) (not (= (cdr x) (- (len pkt) (a2av-hdr p)))))
+        -1
+        (car x))))
+  ;; Rank whose packet arrives at ring step s, or -1 when the announced length is impossible.
+  (def relay-source ((r i64) (w i64) (s i64) (bytes int) (hdr i64) (cap int)) -> i64
+    (if (or (< bytes hdr) (> bytes (+ cap hdr))) -1 (fxmod (fx- (fx+ r (fx* w 2)) (fx+ s 1)) w)))
+
+  ;; Grouped transfers (receive peer byte-offset count), empty ones dropped, sends before receives per peer.
+  (def- a2av-ops-loop ((p A2av) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0)
+      acc
+      (let* ((s (at (a2av-send p) i)) (v (at (a2av-recv p) i)) (es (a2av-es p))
+             (a1 (if (> v 0) (cons (list t i (* (at (a2av-roff p) i) es) v) acc) acc)))
+        (a2av-ops-loop p (fx- i 1) (if (> s 0) (cons (list nil i (* (at (a2av-soff p) i) es) s) a1) a1)))))
+  (def a2av-ops ((p A2av)) -> (list any) (a2av-ops-loop p (fx- (len (a2av-send p)) 1) nil))
+
+  ;; Sum of the counts when all equal n and the total stays signed, else -1.
+  (def even-total ((counts (list int)) (n int)) -> int
+    (let ((tot (* (length counts) n)))
+      (if (or (> tot (i64-max)) (not (null (member nil (map-eq counts n nil))))) -1 tot)))
+  (def- map-eq ((xs (list int)) (n int) (acc (list any))) -> (list any)
+    (if (null xs) acc (map-eq (cdr xs) n (cons (= (car xs) n) acc))))
+
+  ;;; ---- NCCL point-to-point ----
+
+  ;; Validates exchanged all-gather counts: (total . uniform) or the mismatch.
+  (def- ag-loop ((xs (list int)) (c0 int) (i i64) (tot int) (uni bool)) -> any
+    (cond ((null xs) (cons tot uni))
+          ((or (< (car xs) 0) (> (+ tot (car xs)) (i64-max)))
+           (fail "ERR_DIST_SCHEDULE_MISMATCH" (cat "allgather peer count invalid (rank " (str i) ")")))
+          (t (ag-loop (cdr xs) c0 (fx+ i 1) (+ tot (car xs)) (and uni (= (car xs) c0))))))
+  (def ag-counts ((counts (list int)) (rank i64) (mine int)) -> any
+    (let ((r (ag-loop counts (car counts) 0 0 t)))
+      (if (or (dnerr-p r) (= (nth rank counts) mine))
+        r
+        (fail "ERR_DIST_SCHEDULE_MISMATCH" "allgather count exchange corrupted"))))
+
+  ;; NCCL types (send . recv) of a transfer; 'peers or 'types when refused. -1 disables a direction.
+  (def sendrecv-types ((w i64) (r i64) (sp i64) (rp i64) (sdt i64) (rdt i64) (n int)) -> any
+    (if (or (fx< sp -1) (fx>= sp w) (fx< rp -1) (fx>= rp w) (fx= sp r) (fx= rp r) (and (fx< sp 0) (fx< rp 0)))
+      'peers
+      (let ((a (if (fx< sp 0) 7 (dtype-nccl sdt))) (b (if (fx< rp 0) 7 (dtype-nccl rdt))))
+        (if (or (fx< a 0) (fx< b 0) (and (fx>= rp 0) (< n 0))) 'types (cons a b)))))
+
+  ;; Why this rank refuses DIST_SPLIT locally, or nil.
+  (def split-error ((parent i64) (id i64) (color i64) (taken bool)) -> (? str)
+    (cond ((or (fx< id 0) (fx>= id 16) (fx= id parent)) (cat "split new_pg " (str id) " out of range or equal to parent"))
+          ((fx< color -1) "split color must be >= -1")
+          ((and (fx>= color 0) taken) (cat "split new_pg " (str id) " already active"))
+          (t nil)))
+
+  ;; Members are (key . parent-rank), ordered by key, then parent rank.
+  (def- member-before ((a any) (b any)) -> bool
+    (or (< (car a) (car b)) (and (= (car a) (car b)) (< (cdr a) (cdr b)))))
+  (def- merge-members ((a (list any)) (b (list any)) (acc (list any))) -> (list any)
+    (cond ((null a) (append (reverse acc) b))
+          ((null b) (append (reverse acc) a))
+          ((member-before (car b) (car a)) (merge-members a (cdr b) (cons (car b) acc)))
+          (t (merge-members (cdr a) b (cons (car a) acc)))))
+  (def- merge-pass ((runs (list any)) (acc (list any))) -> (list any)
+    (cond ((null runs) (reverse acc))
+          ((null (cdr runs)) (reverse (cons (car runs) acc)))
+          (t (merge-pass (cddr runs) (cons (merge-members (car runs) (cadr runs) nil) acc)))))
+  (def- merge-runs ((runs (list any))) -> (list any)
+    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (merge-runs (merge-pass runs nil)))))
+  (def- split-scan ((kv (list any)) (color i64) (i i64) (bad i64) (acc (list any))) -> any
+    (if (null kv)
+      (cons bad (merge-runs (reverse acc)))
+      (split-scan (cdr kv) color (fx+ i 1) (if (fx< (caar kv) -1) i bad)
+                  (if (and (fx>= color 0) (fx= (caar kv) color)) (cons (list (cons (cdar kv) i)) acc) acc))))
+  (def- rank-index ((ms (list any)) (r i64) (i i64)) -> i64
+    (cond ((null ms) -1) ((fx= (cdar ms) r) i) (t (rank-index (cdr ms) r (fx+ i 1)))))
+  ;; From every rank's (color . key): (size sub-rank leader). A color below -1 is a peer that already failed.
+  ;; The second element of a refusal says whether the parent communicator is unusable.
+  (def split-plan ((kv (list any)) (r i64) (color i64)) -> any
+    (let* ((s (split-scan kv color 0 -1 nil)) (ms (cdr s)) (me (rank-index ms r 0)))
+      (cond ((fx>= (car s) 0)
+             (cons (fail "ERR_DIST_SCHEDULE_MISMATCH" (cat "parent rank " (str (car s)) " rejected DIST_SPLIT")) nil))
+            ((and (fx>= color 0) (fx< me 0))
+             (cons (fail "ERR_DIST_SCHEDULE_MISMATCH" "split exchange lost this rank's color") t))
+            (t (list (length ms) me (if (null ms) -1 (cdar ms)))))))
+
+  ;; In-place all-gather scratch: (elements own-byte-offset chunk-bytes total-bytes), or nil on overflow.
+  (def gather-geometry ((w i64) (r i64) (n int) (dt i64)) -> any
+    (let ((es (dtype-size dt)))
+      (if (or (fx= es 0) (< n 0) (> (* n w) (i64-max)) (> (* n w es) (u64-max)))
+        nil
+        (list (* n w) (* r n es) (* n es) (* n w es)))))
+  ;; Rows (root byte-offset count) of an uneven collective, empty shards dropped; 'bad for a bad total.
+  (def- uneven-loop ((cs (list int)) (root i64) (used int) (n int) (es i64) (acc (list any))) -> any
+    (cond ((null cs) (if (= used n) (reverse acc) 'bad))
+          ((or (< (car cs) 0) (> (car cs) (- n used))) 'bad)
+          (t (uneven-loop (cdr cs) (fx+ root 1) (+ used (car cs)) n es
+                          (if (> (car cs) 0) (cons (list root (* used es) (car cs)) acc) acc)))))
+  (def- floor-counts ((n int) (w i64) (r i64) (acc (list int))) -> (list int)
+    (if (fx< r 0) acc (floor-counts n w (fx- r 1) (cons (- (chunk-start n (fx+ r 1) w) (chunk-start n r w)) acc))))
+  (def uneven-shards ((counts any) (w i64) (n int) (dt i64)) -> any
+    (let ((es (dtype-size dt)))
+      (if (or (fx= es 0) (< n 0) (> (* n es) (u64-max)))
+        'bad
+        (uneven-loop (if (null counts) (floor-counts n w (fx- w 1) nil) counts) 0 0 n es nil))))
+
+  ;; Part of a budget reserved for the grace period after an abort. flags: 32 splits ms, 8 caps an isolated wait.
+  (def grace-ms ((ms int) (flags i64)) -> int
+    (let ((g
+            (cond
+              ((fx= (fxand flags 32) 0) 5000)
+              ((<= ms 1) 0)
+              ((< ms 200) (/ ms 2))
+              (t (/ ms 5)))))
+      (if (and (not (fx= (fxand flags 8) 0)) (> g 5)) 5 g)))
+
+  ;; Bounded NCCL wait: 0 keep polling, 1 remember now as the first asynchronous error, 2 timeout, 3 NCCL error.
+  ;; An error gets a second to surface as a stream fault before it aborts the communicator.
+  (def wait-decision ((elapsed int) (timeout int) (err-since int) (now int) (async-err bool)) -> i64
+    (let* ((expired (and (> timeout 0) (>= elapsed timeout))) (since (if (< err-since 0) now err-since))
+           (fatal (and async-err (or expired (>= (- now since) 1000)))))
+      (cond (fatal 3) (expired 2) ((and async-err (< err-since 0)) 1) (t 0))))
+  ;; One query result of a bounded drain: 'done, 'fault, 'timeout, or microseconds to sleep. A negative limit probes once.
+  (def poll-step ((rc i64) (elapsed int) (timeout int) (it i64) (abort bool)) -> any
+    (cond ((fx= rc 0) 'done)
+          ((not (fx= rc 600)) 'fault)
+          ((or (< timeout 0) (and (> timeout 0) (>= elapsed timeout))) 'timeout)
+          (abort 100)
+          (t (if (fx> it 1024) 50 0))))
+
+  ;;; ---- One-shot allreduce arena ----
+
+  ;; Arena sizes: payload cap, per-block stride, per-sender stride, device bytes and page-rounded shared bytes.
+  (struct ArGeom (max int) (cta int) (sender int) (total int) (shm int))
+  (def ar-geometry ((req int) (w i64)) -> ArGeom
+    (let* ((b (cond ((= req 0) 524288) ((< req 4096) 4096) ((> req 4194304) 4194304) (t req)))
+           (mb (* (/ (+ b 255) 256) 256)) (cs (* (/ (+ (/ mb 8) 255) 256) 256)) (tot (+ 4096 (* w 2 (* cs 8)))))
+      (make-argeom mb cs (* cs 8) tot (* (/ (+ tot 4095) 4096) 4096))))
+
+  ;; Every rank sent (api-ok max-bytes device ready). Returns (all-ready all-api devices) or the first disagreement.
+  (def- agree-loop ((xs (list any)) (x0 any) (p i64) (api bool) (devs (list int))) -> any
+    (if (null xs)
+      (list (not (= (nth 3 x0) 0)) api (reverse devs))
+      (let ((x (car xs)))
+        (cond ((not (= (nth 3 x) (nth 3 x0)))
+               (fail "ERR_DIST_SCHEDULE_MISMATCH" (cat "DIST_P2P_AR_INIT readiness mismatch across ranks (rank " (str p) ")")))
+              ((not (= (nth 1 x) (nth 1 x0)))
+               (fail "ERR_DIST_SCHEDULE_MISMATCH" (cat "DIST_P2P_AR_INIT max_bytes mismatch across ranks (rank " (str p) ")")))
+              (t (agree-loop (cdr xs) x0 (fx+ p 1) (and api (not (= (car x) 0))) (cons (nth 2 x) devs)))))))
+  (def ar-agree ((xs (list any))) -> any (agree-loop xs (car xs) 0 t nil))
+
+  ;; Shared memory vote: 2 prefer it (three or more ranks, or opted in), 1 only as a fallback, 0 never.
+  (def topo-vote ((w i64) (native bool) (available bool) (opt (? str))) -> i64
+    (cond ((or native (not available)) 0) ((or (fx> w 2) (equal opt "1")) 2) (t 1)))
+  (def- topo-min ((xs (list any)) (i i64) (m i64)) -> i64
+    (if (null xs) m (topo-min (cdr xs) i (if (fx< (nth i (car xs)) m) (nth i (car xs)) m))))
+  ;; Votes are (direct nvlink shm). Returns (all-nvlink . use-shared-memory).
+  (def ar-topology ((xs (list any))) -> any
+    (let ((direct (fx> (topo-min xs 0 1) 0)) (nv (fx> (topo-min xs 1 1) 0)) (shm (topo-min xs 2 2)))
+      (cons nv (and (not nv) (fx>= shm (if direct 2 1))))))
+
+  ;; True when the one-shot kernels support this allreduce: f32 or bf16 on 2..8 ranks within the arena.
+  (def ar-eligible ((ready bool) (w i64) (dt i64) (op i64) (cuda bool) (nb int) (cap int)) -> bool
+    (and ready cuda (fx>= w 2) (fx<= w 8) (or (fx= dt 0) (fx= dt 8)) (fx>= op 0) (fx<= op 2) (<= nb cap)))
+
+  ;; Kernel (entry blocks threads shift units generic) or nil for unaligned buffers. Small messages use fewer blocks.
+  ;; Entries 0..5 are shared memory and 6..11 peer memory, each f32 w2, f32 w4, bf16 w2, bf16 w4, f32 any, bf16 any.
+  (def ar-launch ((shm bool) (w i64) (dt i64) (op i64) (n int) (nb int) (cta int) (in int) (out int)) -> any
+    (if (not (and (= (mod in 16) 0) (= (mod out 16) 0)))
+      nil
+      (let* ((two (fx= w 2))
+             (shift (cond ((and (<= nb cta) (<= nb 16384)) 0)
+                          ((and (<= nb (* cta 2)) (<= nb (if two 32768 65536))) 1)
+                          ((and (<= nb (* cta 4)) (<= nb (if two 131072 262144))) 2)
+                          (t 3)))
+             (blocks (fxshl 1 shift)) (lanes (if (fx= dt 8) 8 4)) (base (if shm 0 6))
+             (fast (and (fx= op 0) (or two (fx= w 4)) (= (mod n lanes) 0))))
+        (if fast
+          (list (fx+ base (fx+ (if (fx= dt 8) 2 0) (if two 0 1))) (if (or shm two) blocks 8)
+                (if (and shm two (fx= blocks 1) (<= nb 16384)) 128 256) shift (/ n lanes) nil)
+          (list (fx+ base (if (fx= dt 8) 5 4)) 8 256 shift n t)))))
+
+  (def- peers-to ((ps (list int)) (n i64) (acc (list int))) -> (list int)
+    (if (fx= n 0) (reverse acc) (peers-to (cdr ps) (fx- n 1) (cons (if (null ps) 0 (car ps)) acc))))
+  ;; Kernel arguments for each launch variant, in entry order. guard is (control device-generation timeout-ns generation).
+  (def ar-params ((shm bool) (w i64) (rank i64) (self int) (peers (list int)) (sender int) (cta int) (lo (list any))
+                  (in int) (out int) (op i64) (scale-bits i64) (guard (list int))) -> (list int)
+    (let ((shift (nth 3 lo)) (units (nth 4 lo)) (generic (nth 5 lo)))
+      (append (list in out)
+              (cond ((and shm (not generic)) (list self sender cta units rank shift))
+                    (shm (list self sender cta units rank w op scale-bits))
+                    ((and (not generic) (fx= w 2)) (append (peers-to peers 2 nil) (list sender cta units rank shift)))
+                    ((not generic) (append (peers-to peers 4 nil) (list sender cta units rank)))
+                    (t (append (peers-to peers 8 nil) (list sender cta units rank w op scale-bits))))
+              guard)))
+
+  ;; Blocks for the fused allreduce and RMS norm on two bf16 ranks with peer memory, or 0.
+  (def ar-rmsnorm-ctas ((ok bool) (rows int) (cols int) (cta int) (aligned bool)) -> int
+    (cond
+      ((or (not ok) (not aligned) (<= rows 0) (< cols 8) (> cols 8192) (not (= (mod cols 8) 0))
+           (> (* (if (< rows 8) 1 (/ (+ rows 7) 8)) cols 2) cta))
+       0)
+      ((< rows 8) rows)
+      (t 8)))
+
+  ;;; ---- Transfer planning ----
+
+  ;; What planning needs of a tensor. Flag bit 0 is a mapped file, bit 1 a KV pool view.
+  (struct Dsc (ptr int) (n int) (nb int) (dt i64) (cuda bool) (flags i64) (id int))
+
+  (def ranges-overlap ((a int) (an int) (b int) (bn int)) -> bool
+    (and (> an 0) (> bn 0) (< a (+ b bn)) (< b (+ a an))))
+
+  ;; DIST_P2P_ALLREDUCE: 'noop, 'copy, 'inplace or 'reduce, or the refusal.
+  (def ar-route ((nccl bool) (w i64) (in (? Dsc)) (out (? Dsc))) -> any
+    (cond ((not nccl) (fail "ERR_UNSUPPORTED" "DIST_P2P_ALLREDUCE requires an active nccl process group"))
+          ((or (null in) (null out)) (fail "ERR_STALE_HANDLE" "stale handle in DIST_P2P_ALLREDUCE"))
+          ((not (and (dsc-cuda in) (dsc-cuda out) (= (dsc-dt in) (dsc-dt out)) (= (dsc-n in) (dsc-n out))))
+           (fail "ERR_INVALID_ARG" "DIST_P2P_ALLREDUCE requires matching CUDA slots"))
+          ((fx< (dtype-nccl (dsc-dt in)) 0) (fail "ERR_INVALID_ARG" "unsupported dtype in DIST_P2P_ALLREDUCE"))
+          ((= (dsc-n in) 0) 'noop)
+          ((fx= w 1) (if (= (dsc-ptr in) (dsc-ptr out)) 'inplace 'copy))
+          (t 'reduce)))
+
+  ;; Launch blocks for n element casts, vectorized when both pointers are aligned.
+  (def cast-grid ((src int) (dst int) (n int)) -> int
+    (if (= n 0)
+      0
+      (let* ((v (if (and (= (mod src 16) 0) (= (mod dst 16) 0)) (/ (+ n 3) 4) n)) (b (/ (+ v 255) 256))) (if (> b 4096) 4096 b))))
+  ;; New staging size, 0 when both buffers suffice, -1 on overflow.
+  (def stage-resize ((need int) (scap int) (rcap int)) -> int
+    (let ((n (* (/ (+ need 255) 256) 256)))
+      (cond ((> n (i64-max)) -1) ((and (>= scap n) (>= rcap n)) 0) (t n))))
+
+  ;; A validated transfer: NCCL type, bf16 wire cast, element totals and staging bytes per direction.
+  (struct Comm (ndt i64) (cast bool) (send int) (recv int) (stage int))
+
+  ;; Shared tail of the asynchronous checks. The integer is the validation code clients see.
+  (def- wire-type ((dt i64) (bf16 bool)) -> i64
+    (cond ((and bf16 (not (fx= dt 0)) (not (fx= dt 8))) -14)
+          ((and bf16 (fx= dt 0)) 9)
+          ((fx< (dtype-nccl dt) 0) -3)
+          (t (dtype-nccl dt))))
+  ;; Equal exchanges: kind 1 synchronous all-to-all, 2 asynchronous all-to-all, 4 asynchronous allreduce.
+  ;; Returns a Comm or a negative code. into is true when the caller named a destination.
+  (def comm-plan ((kind i64) (w i64) (bf16 bool) (p2p bool) (d2d bool) (cuda bool) (in (? Dsc)) (out (? Dsc)) (into bool)) -> any
+    (cond
+      ((null in) -1)
+      ((fx= kind 1)
+       (let* ((n (dsc-n in)) (nb (* n (dtype-size (dsc-dt in)))) (ndt (dtype-nccl (dsc-dt in))))
+         (cond ((not (eq (dsc-cuda in) cuda)) -2)
+               ((fx< ndt 0) -3)
+               ((or (< n 0) (not (= (mod n w) 0)) (> nb (u64-max))) -4)
+               ((not into) (make-comm ndt nil (/ n w) (/ n w) 0))
+               ((null out) -5)
+               ((or (= (dsc-id in) (dsc-id out)) (not (= (dsc-dt in) (dsc-dt out))) (not (= n (dsc-n out)))
+                    (not (eq (dsc-cuda in) (dsc-cuda out)))) -6)
+               ((ranges-overlap (dsc-ptr in) nb (dsc-ptr out) nb) -7)
+               (t (make-comm ndt nil (/ n w) (/ n w) 0)))))
+      ((null out) -1)
+      ((not (and (dsc-cuda in) (dsc-cuda out))) -2)
+      ((or (not (= (dsc-dt in) (dsc-dt out))) (not (= (dsc-n in) (dsc-n out)))) -11)
+      ((and (fx= kind 2) (or (< (dsc-n in) 0) (not (= (mod (dsc-n in) w) 0)))) -12)
+      ((and (fx= kind 2) (> (dsc-n in) 0)
+            (or (= (dsc-id in) (dsc-id out)) (ranges-overlap (dsc-ptr in) (dsc-nb in) (dsc-ptr out) (dsc-nb out)))) -7)
+      ((and (fx= kind 2) (> (dsc-n in) 0) (not d2d)) -13)
+      (t (let ((ndt (wire-type (dsc-dt in) bf16)) (n (dsc-n in)))
+           (cond ((fx< ndt 0) ndt)
+                 ((and (fx= kind 2) (fx> w 16)) -15)
+                 ((and (fx= kind 2) (fx> w 1) (not p2p)) -16)
+                 (t (let ((cast (and bf16 (fx= (dsc-dt in) 0)))) (make-comm ndt cast n n (if cast (* n 2) 0)))))))))
+
+  ;; Sums splits and notes whether any peer exchanges data: 'neg, 'sum, or (send recv any-peer).
+  (def- var-loop ((ss (list int)) (rs (list int)) (i i64) (r i64) (st int) (rt int) (peer bool)) -> any
+    (if (null ss)
+      (list st rt peer)
+      (let ((s (car ss)) (v (car rs)))
+        (cond ((or (< s 0) (< v 0)) 'neg)
+              ((or (> (+ st s) (i64-max)) (> (+ rt v) (i64-max))) 'sum)
+              (t (var-loop (cdr ss) (cdr rs) (fx+ i 1) r (+ st s) (+ rt v)
+                           (or peer (and (not (fx= i r)) (or (> s 0) (> v 0))))))))))
+  ;; Variable splits on the dedicated stream, with the same codes as comm-plan plus -20..-25 for the splits.
+  (def variable-plan ((w i64) (r i64) (bf16 bool) (p2p bool) (d2d bool) (in (? Dsc)) (out (? Dsc)) (ss (list int)) (rs (list int))) -> any
+    (cond
+      ((or (not (fx= (length ss) w)) (not (fx= (length rs) w))) -20)
+      ((or (null in) (null out)) -1)
+      ((or (not (dsc-cuda in)) (not (dsc-cuda out)) (not (fx= (dsc-flags in) 0)) (not (fx= (dsc-flags out) 0))) -2)
+      ((not (= (dsc-dt in) (dsc-dt out))) -21)
+      (t (let ((v (var-loop ss rs 0 r 0 0 nil)))
+           (cond ((eq v 'neg) -22)
+                 ((eq v 'sum) -23)
+                 ((or (not (= (car v) (dsc-n in))) (not (= (cadr v) (dsc-n out)))) -24)
+                 ((not (= (nth r ss) (nth r rs))) -25)
+                 ((and (or (> (car v) 0) (> (cadr v) 0))
+                       (or (= (dsc-id in) (dsc-id out)) (ranges-overlap (dsc-ptr in) (dsc-nb in) (dsc-ptr out) (dsc-nb out)))) -7)
+                 ((and (> (nth r ss) 0) (not d2d)) -13)
+                 (t (let ((ndt (wire-type (dsc-dt in) bf16)) (peer (nth 2 v)) (top (if (> (car v) (cadr v)) (car v) (cadr v))))
+                      (cond ((fx< ndt 0) ndt)
+                            ((and peer (fx> w 16)) -15)
+                            ((and peer (not p2p)) -16)
+                            (t (let ((cast (and bf16 (fx= (dsc-dt in) 0))))
+                                 (make-comm ndt cast (car v) (cadr v) (if cast (* top 2) 0))))))))))))
+
+  ;; A grouped exchange: the local copy, then (to send-ptr send-count from recv-ptr recv-count) per transfer.
+  (struct Xfers (dst int) (src int) (bytes int) (ops (list any)))
+
+  (def- xfer ((sb int) (rb int) (cb int) (chunk int) (to i64) (from i64)) -> any
+    (list to (+ sb (* to cb)) chunk from (+ rb (* from cb)) chunk))
+  ;; Step k of a ring sends k ranks ahead and receives from k behind, so no pair waits on a third rank.
+  (def- ring-ops ((sb int) (rb int) (cb int) (chunk int) (w i64) (r i64) (k i64) (acc (list any))) -> (list any)
+    (if (fx< k 1)
+      acc
+      (ring-ops sb rb cb chunk w r (fx- k 1)
+                (cons (xfer sb rb cb chunk (fxmod (fx+ r k) w) (fxmod (fx- (fx+ r w) k) w)) acc))))
+  (def ring-xfers ((sb int) (rb int) (es i64) (chunk int) (w i64) (r i64)) -> Xfers
+    (let ((cb (* chunk es)))
+      (make-xfers (+ rb (* r cb)) (+ sb (* r cb)) cb (ring-ops sb rb cb chunk w r (fx- w 1) nil))))
+  ;; The dedicated stream pairs peers in rank order instead.
+  (def- linear-ops ((sb int) (rb int) (cb int) (chunk int) (r i64) (p i64) (acc (list any))) -> (list any)
+    (if (fx< p 0)
+      acc
+      (linear-ops sb rb cb chunk r (fx- p 1) (if (fx= p r) acc (cons (xfer sb rb cb chunk p p) acc)))))
+  (def linear-xfers ((sb int) (rb int) (es i64) (chunk int) (w i64) (r i64)) -> Xfers
+    (let ((cb (* chunk es)))
+      (make-xfers (+ rb (* r cb)) (+ sb (* r cb)) cb (linear-ops sb rb cb chunk r (fx- w 1) nil))))
+  ;; Pre-connection: send this rank's word to every peer and receive each peer's into its own word.
+  (def- connect-ops ((base int) (w i64) (r i64) (k i64) (acc (list any))) -> (list any)
+    (if (fx< k 1)
+      acc
+      (let ((from (fxmod (fx- (fx+ r w) k) w)))
+        (connect-ops base w r (fx- k 1) (cons (list (fxmod (fx+ r k) w) base 1 from (+ base (* 4 (fx+ 1 from))) 1) acc)))))
+  (def connect-xfers ((base int) (w i64) (r i64)) -> Xfers (make-xfers 0 0 0 (connect-ops base w r (fx- w 1) nil)))
+  ;; Variable splits, peers without data dropped.
+  (def- var-ops ((sb int) (rb int) (es i64) (ss vec) (rs vec) (so vec) (ro vec) (r i64) (p i64) (acc (list any))) -> (list any)
+    (if (fx< p 0)
+      acc
+      (var-ops sb rb es ss rs so ro r (fx- p 1)
+               (if (or (fx= p r) (and (= (at ss p) 0) (= (at rs p) 0)))
+                 acc
+                 (cons (list p (+ sb (* es (at so p))) (at ss p) p (+ rb (* es (at ro p))) (at rs p)) acc)))))
+  (def variable-xfers ((sb int) (rb int) (es i64) (ss (list int)) (rs (list int)) (r i64)) -> Xfers
+    (let ((so (cdr (prefix ss))) (ro (cdr (prefix rs))))
+      (make-xfers (+ rb (* es (at ro r))) (+ sb (* es (at so r))) (* es (nth r ss))
+                  (var-ops sb rb es (apply vec ss) (apply vec rs) so ro r (fx- (length ss) 1) nil))))
+
+  ;;; ---- Reply text ----
+
+  (def- backend-name ((nccl bool)) -> str (if nccl "nccl" "tcp"))
+  (def info-fallback ((w i64) (nccl bool)) -> str
+    (cat "p2p=0 world=" (str w) " max_bytes=0 fallback=" (backend-name nccl)))
+  (def info-ready ((shm bool) (w i64) (cap int) (nvlink bool)) -> str
+    (cat "p2p=1 mode=" (if shm "shm" "ipc") " world=" (str w) " max_bytes=" (str cap) " ctas=8 nvlink=" (if nvlink "1" "0")))
+  (def info-arena ((ready bool) (shm bool) (w i64) (rank i64) (cap int) (timeouts int) (stale int)) -> str
+    (cat "p2p=" (if ready "1" "0") " mode=" (cond ((not ready) "none") (shm "shm") (t "ipc")) " world=" (str w)
+         " rank=" (str rank) " max_bytes=" (str cap) " ctas=8 timeout_hit=" (str timeouts) " stale_replays=" (str stale)))
+  (def info-group ((rank i64) (w i64) (nccl bool) (aborted bool) (version int) (p2p bool) (live i64) (stream bool)
+                   (graph-ok int) (extra str)) -> str
+    (cat "rank=" (str rank) " world=" (str w) " backend=" (backend-name nccl) " aborted=" (if aborted "1" "0")
+         " nccl_version=" (str version) " p2p=" (if p2p "1" "0") " live_groups=" (str live)
+         " comm_stream=" (if stream "1" "0") " graph_ok=" (str graph-ok) extra))
+
+  ;;; ---- Verb parsing ----
+
+  ;; Parsed point-to-point verb. n counts optional trailing arguments.
+  (struct P2pReq (vid i64) (pg i64) (seq int) (a0 any) (a1 any) (a2 any) (h0 int) (h1 int) (n i64))
+
+  (def p2p-verb-id ((v str)) -> i64
+    (cond ((equal v "DIST_SEND") 1) ((equal v "DIST_RECV") 2) ((equal v "DIST_SENDRECV") 3) ((equal v "DIST_ALLTOALL") 4)
+          ((equal v "DIST_SPLIT") 5) ((equal v "DIST_P2P_AR_INIT") 6) ((equal v "DIST_P2P_AR_INFO") 7)
+          ((equal v "DIST_P2P_ALLREDUCE") 8) ((equal v "DIST_P2P_AR_FREE") 9) ((equal v "DIST_FAULT") 10)
+          ((equal v "DIST_COMM_STREAM_INIT") 11) ((equal v "DIST_ALLTOALL_ASYNC") 12) ((equal v "DIST_ALLREDUCE_ASYNC") 13)
+          ((equal v "DIST_COMM_WAIT") 14) ((equal v "DIST_COMM_SYNC") 15) ((equal v "DIST_PG_INFO") 16) (t 0)))
+
+  ;; These verbs refuse a numeric token longer than 31 bytes, however many leading zeros it has.
+  (def- arg ((a vec) (i i64) (mode sym)) -> any
+    (let ((s (at a i)))
+      (if (fx> (len s) 31) nil (case mode ((i32) (parse-i32 s)) ((i64) (parse-i64 s)) (else (parse-u64 s))))))
+  ;; Arguments of verb vid (tokens after the verb), or nil when the count or a number is malformed.
+  (def p2p-parse ((vid i64) (args (list str))) -> (? P2pReq)
+    (let* ((a (apply vec args)) (n (len a)) (pg (if (fx> n 0) (arg a 0 'i32) nil))
+           (req (lambda (seq a0 a1 a2 h0 h1 (k i64)) -> any
+                  (if (or (null pg) (null seq) (null a0) (null a1) (null a2) (null h0) (null h1))
+                    nil
+                    (make-p2preq vid pg seq a0 a1 a2 h0 h1 k)))))
+      (case vid
+        (1 (if (fx= n 4)
+             (let ((p (arg a 2 'i32))) (if (or (null p) (< p 0)) nil (req (arg a 1 'i64) p -1 0 (arg a 3 'u64) 0 0)))
+             nil))
+        (2 (if (fx= n 5)
+             (let ((p (arg a 2 'i32)) (dt (parse-dtype (at a 3))))
+               (if (or (null p) (< p 0) (fx< dt 0)) nil (req (arg a 1 'i64) -1 p dt 0 (arg a 4 'i64) 0)))
+             nil))
+        (3 (if (fx= n 7)
+             (let ((dt (parse-dtype (at a 5))))
+               (if (fx< dt 0) nil (req (arg a 1 'i64) (arg a 2 'i32) (arg a 4 'i32) dt (arg a 3 'u64) (arg a 6 'i64) 0)))
+             nil))
+        (4 (if (or (fx= n 3) (fx= n 4))
+             (let ((h1 (if (fx= n 4) (arg a 3 'u64) 0)))
+               (if (and (fx= n 4) (or (null h1) (= h1 0))) nil (req (arg a 1 'i64) 0 0 0 (arg a 2 'u64) h1 0)))
+             nil))
+        (5 (if (fx= n 4) (req 0 (arg a 1 'i32) (arg a 2 'i32) (arg a 3 'i32) 0 0 0) nil))
+        (6 (if (or (fx= n 1) (fx= n 2)) (req 0 (if (fx= n 2) (arg a 1 'u64) 0) 0 0 0 0 0) nil))
+        (8 (if (fx= n 4) (req 0 0 0 0 (arg a 1 'u64) (arg a 2 'u64) 0) nil))
+        (10 (if (fx= n 1) (make-p2preq vid 0 0 0 0 0 0 0 0) nil))
+        (12 (if (and (fx>= n 3) (fx<= n 5))
+              (req 0 (if (fx= n 5) (arg a 4 'i32) 0) 0 0 (arg a 1 'u64) (arg a 2 'u64) (if (fx>= n 4) 1 0))
+              nil))
+        (13 (if (and (fx>= n 4) (fx<= n 6))
+              (req 0 (if (fx= n 6) (arg a 5 'i32) 0) 0 0 (arg a 2 'u64) (arg a 3 'u64) (if (fx>= n 5) 1 0))
+              nil))
+        (14 (if (or (fx= n 1) (fx= n 2)) (req 0 (if (fx= n 2) (arg a 1 'i32) 0) 0 0 0 0 0) nil))
+        (else (if (fx= n 1) (req 0 0 0 0 0 0 0) nil)))))
+
+  (def rpc-verb-kind ((v str)) -> i64
+    (cond ((equal v "DIST_ALL_TO_ALL") 1) ((equal v "DIST_INIT") 2) ((equal v "DIST_ALLREDUCE_SLICE") 3)
+          ((equal v "DIST_ALLREDUCE") 4) ((equal v "DIST_ALLGATHER") 5) ((equal v "DIST_REDUCESCATTER") 6)
+          ((equal v "DIST_BROADCAST") 7) ((equal v "DIST_BARRIER") 8) ((equal v "DIST_DESTROY") 9) (t 0)))
+  (def- all-set ((xs (list any))) -> bool (cond ((null xs) t) ((null (car xs)) nil) (t (all-set (cdr xs)))))
+  ;; Arguments of the core collectives as #(pg seq arg in into), or nil. arg is the reduction text, the source rank or,
+  ;; for DIST_INIT, #(rank world backend host port token); for DIST_ALLREDUCE_SLICE it is #(op offset count).
+  (def rpc-parse ((k i64) (args (list str))) -> any
+    (let* ((a (apply vec args)) (n (len a)) (need (case k (1 3) (2 8) (3 7) (5 3) (8 2) (9 1) (else 4)))
+           (opt (and (fx>= k 4) (fx<= k 7))))
+      (if (not (or (fx= n need) (and opt (fx= n (fx+ need 1)))))
+        nil
+        (let* ((pg (parse-i32 (at a 0)))
+               (r (case k
+                    (1 (vec pg (parse-i64 (at a 1)) 0 (parse-u64 (at a 2)) 0))
+                    (2 (let ((xs (list (parse-i32 (at a 1)) (parse-i32 (at a 2)) (parse-i32 (at a 5)))))
+                         (vec pg (parse-i32 (at a 7))
+                              (if (all-set xs) (vec (car xs) (cadr xs) (at a 3) (at a 4) (nth 2 xs) (at a 6)) nil) 0 0)))
+                    (3 (let ((off (parse-i64 (at a 5))) (cnt (parse-i64 (at a 6))))
+                         (vec pg (parse-i64 (at a 1))
+                              (if (or (null off) (null cnt) (< off 0) (< cnt 0)) nil (vec (parse-redop (at a 2)) off cnt))
+                              (parse-u64 (at a 3)) (parse-u64 (at a 4)))))
+                    (8 (vec pg (parse-i64 (at a 1)) 0 0 0))
+                    (9 (vec pg 0 0 0 0))
+                    (else (vec pg (parse-i64 (at a 1)) (case k (5 0) (7 (parse-i32 (at a 2))) (else (at a 2)))
+                               (parse-u64 (at a (fx- need 1))) (if (fx> n need) (parse-u64 (at a need)) 0))))))
+          (if (all-set (list (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))) r nil)))))
+
+  (def- quant-mode ((s str)) -> i64
+    (cond ((equal s "f32") 0) ((equal s "bf16") 1) ((equal s "f16") 2) ((equal s "int8") 3) (t -1)))
+  (def- take-i64 ((xs (list str)) (n i64) (acc (list int))) -> any
+    (if (fx= n 0)
+      (cons (reverse acc) xs)
+      (let ((v (if (null xs) nil (parse-i64 (car xs))))) (if (null v) nil (take-i64 (cdr xs) (fx- n 1) (cons v acc))))))
+  ;; "pg seq in [mode row] W sends... recvs..." as #(pg seq in mode row W sends recvs), or nil.
+  (def a2av-parse ((quant bool) (args (list str))) -> any
+    (let ((n (length args)) (base (if quant 6 4)))
+      (if (fx< n base)
+        nil
+        (let* ((pg (parse-i32 (car args))) (seq (parse-i64 (cadr args))) (h (parse-u64 (nth 2 args)))
+               (qm (if quant (quant-mode (nth 3 args)) -1)) (row (if quant (parse-i64 (nth 4 args)) 0))
+               (w (parse-i32 (nth (fx- base 1) args))))
+          (if (or (null w) (not (all-set (list pg seq h row))) (and quant (fx< qm 0)) (fx< w 1) (fx> w 256)
+                  (not (fx= n (fx+ base (fx* 2 w)))))
+            nil
+            (let* ((s (take-i64 (list-drop args base) w nil)) (r (if (null s) nil (take-i64 (cdr s) w nil))))
+              (if (null r) nil (vec pg seq h qm row w (car s) (car r)))))))))
+  (def- list-drop ((xs (list str)) (n i64)) -> (list str) (if (fx= n 0) xs (list-drop (cdr xs) (fx- n 1))))
+
+  ;; Device pointers (in . out) of a slice allreduce, or 'range, 'overflow or 'overlap.
+  (def slice-ptrs ((in (? Dsc)) (out (? Dsc)) (off int) (n int)) -> any
+    (if (or (null in) (null out)) 'range (slice-check in out off n)))
+  (def- slice-check ((in Dsc) (out Dsc) (off int) (n int)) -> any
+    (let* ((es (dtype-size (dsc-dt in))) (ob (* off es)) (sb (* n es)) (ip (+ (dsc-ptr in) ob)) (op (+ (dsc-ptr out) ob)))
+      (cond ((or (not (dsc-cuda in)) (not (dsc-cuda out)) (= (dsc-ptr in) 0) (= (dsc-ptr out) 0)
+                 (not (= (dsc-dt in) (dsc-dt out))) (> (+ off n) (dsc-n in)) (> (+ off n) (dsc-n out)))
+             'range)
+            ((or (> ob (i64-max)) (> sb (i64-max)) (> (+ ip sb) (u64-max)) (> (+ op sb) (u64-max))) 'overflow)
+            ((and (not (= ip op)) (ranges-overlap ip sb op sb)) 'overlap)
+            (t (cons ip op)))))
+
+  ;;; ---- One-exchange schedule check ----
+
+  ;; FNV-1a over s[i..e), continuing from h. A plain 64-bit fold, since ranks compare the value on the wire.
+  (def fnv64 ((s str) (i i64) (e i64) (h int)) -> int
+    (if (fx>= i e) h (fnv64 s (fx+ i 1) e (u64* (u64-xor h (byte s i)) 1099511628211))))
+
+  ;; Payload bytes a record describes, 0 for a rejected or empty one.
+  (def- pf-payload ((p Pf)) -> int
+    (if (or (< (pf-op p) 0) (<= (pf-m1 p) 0) (< (pf-m2 p) 0)) 0 (* (pf-m1 p) (dtype-size (pf-m2 p)))))
+  ;; True when the payload may ride inside the header exchange.
+  (def fx-inline-ok ((p Pf) (w i64) (cap int)) -> bool
+    (let ((op (pf-op p)) (dt (pf-m2 p)))
+      (if (or (= cap 0) (< op 0) (< (pf-m1 p) 0) (> (pf-payload p) cap))
+        nil
+        (case op
+          (1 (and (not (null (member dt '(0 1 2 4 7 8)))) (>= (pf-m3 p) 0) (<= (pf-m3 p) 2)))
+          (2 (fx>= (dtype-nccl dt) 0))
+          (4 (and (>= (pf-m3 p) 0) (< (pf-m3 p) w) (fx>= (dtype-nccl dt) 0)))
+          (7 (and (fx>= (dtype-nccl dt) 0) (= (mod (pf-m1 p) w) 0)))
+          (else nil)))))
+  ;; True when an opted-in small collective may skip the exchange. At most 64 run between verified ones.
+  (def fx-trusted-ok ((p Pf) (w i64) (cap int) (n i64) (forced bool)) -> bool
+    (and (not forced) (> cap 0) (fx< n 64) (fx> w 1)
+         (or (= (pf-op p) 1) (and (= (pf-op p) 7) (>= (pf-m1 p) 0) (= (mod (pf-m1 p) w) 0))) (<= (pf-payload p) cap)))
+  ;; Device bytes for one sent and w received blocks. Eight ranks are always covered so a small group never regrows.
+  (def fx-block-bytes ((w i64) (inline-env int)) -> int (* (if (fx> w 8) (fx+ w 1) 9) (+ 128 inline-env)))
+
+  ;; The 128-byte block header. cfg is #(rank cap flags trust-hash trust-n inline-req trust-req audit-n audit-hash
+  ;; audit-req graph-req os-bytes os-mask os-host os-two). The kernels compare these exact offsets.
+  (def fx-header ((p Pf) (cfg vec)) -> str
+    (let* ((u (lambda ((i i64)) -> str (bytes-u32 (at cfg i))))
+           (body (bytes-concat
+                   (list "AFX1" (u 0) (u 1) (u 2) (pf-bytes p) (bytes-u64 (at cfg 3)) (u 4) (u 5) (u 6) (u 7)
+                         (bytes-u64 (at cfg 8)) (u 9) (u 10) (u 11) (u 12) (bytes-u64 (at cfg 13)) (u 14) (bytes-u32 0)
+                         (bytes-u64 0)))))
+      (cat body (bytes-u64 (fnv64 body 0 120 1469598103934665603)))))
+
+  ;; Kernel consuming the gathered blocks: #(function blocks rows input-offset chunk-bytes), or nil. Functions 0..5
+  ;; reduce f32, f64, f16, bf16, i32, i64; 6 picks chunks; 7 does nothing; 8 copies all-to-all chunks without a kernel.
+  ;; kind 0 none, 1 allreduce, 2 all-to-all, 3 all-gather, 4 broadcast.
+  (def fx-post-plan ((kind i64) (dt i64) (nb int) (n int) (w i64) (rank i64) (root i64) (stride int) (pick bool) (hdr bool)) -> any
+    (if (fx= kind 1)
+      (let ((f (case dt (0 0) (1 1) (7 2) (8 3) (2 4) (4 5) (else -1))))
+        (cond ((fx< f 0) nil)
+              ((and (<= n 0) (not hdr)) (vec f 0 0 128 0))
+              (t (let ((b (if (> n 262144) 1024 (/ (+ n 255) 256)))) (vec f (if (< b 1) 1 b) 1 128 0)))))
+      (let* ((cb (case kind (2 (/ nb w)) ((3 4) nb) (else 0))) (rows (if (fx= kind 4) 1 w))
+             (off (+ 128 (case kind (2 (* cb rank)) (4 (* stride root)) (else 0)))) (b (if (> cb 65536) 64 (/ (+ cb 1023) 1024))))
+        (cond ((and pick (or (> cb 0) hdr)) (vec 6 (if (< b 1) 1 b) rows off cb))
+              ((= cb 0) (vec 7 0 rows off cb))
+              ((fx= kind 2) (vec 8 0 rows off cb))
+              (t nil)))))
+
+  (def- hu ((all str) (j i64) (o i64)) -> i64 (bytes-u32-at all (fx+ (fx* j 128) o)))
+  (def- hq ((all str) (j i64) (o i64)) -> int (bytes-u64-at all (fx+ (fx* j 128) o)))
+  ;; First rank in [j, w) for which bad holds, or -1.
+  (def- first-rank ((j i64) (w i64) (bad (fn (i64) bool !pure))) -> i64
+    (cond ((fx>= j w) -1) ((bad j) j) (t (first-rank (fx+ j 1) w bad))))
+  (def- min-field ((all str) (w i64) (o i64) (j i64) (m i64)) -> i64
+    (if (fx>= j w) m (min-field all w o (fx+ j 1) (if (fx< (hu all j o) m) (hu all j o) m))))
+  (def- and-field ((all str) (w i64) (o i64) (j i64) (m i64)) -> i64
+    (if (fx>= j w) m (and-field all w o (fx+ j 1) (fxand m (hu all j o)))))
+  (def- max-two ((all str) (w i64) (j i64) (m i64)) -> i64
+    (cond ((fx>= j w) m) ((fx= (hu all j 104) 0) 0) (t (max-two all w (fx+ j 1) (if (fx> (hu all j 104) m) (hu all j 104) m)))))
+
+  ;; Limits every rank accepts. One-shot paths also need one nonzero host identity.
+  (def- fx-limits ((all str) (w i64) (inline-env int) (cap int)) -> map
+    (let* ((u32m 4294967295) (room (/ 131072 w)) (lo (min-field all w 60 0 u32m)) (a (if (> lo inline-env) inline-env lo))
+           (inl (* (/ (if (> a room) room a) 256) 256)) (every (min-field all w 80 0 u32m)) (host (hq all 0 96))
+           (same (fx< (first-rank 0 w (lambda ((j i64)) -> bool (or (= (hq all j 96) 0) (not (= (hq all j 96) host))))) 0))
+           (os (if same (min-field all w 88 0 u32m) 0)) (mask (if (fx= os 0) 0 (and-field all w 92 0 u32m))))
+      (map ':inline-max inl ':trust-cap (min-field all w 64 0 u32m) ':lane-every (if (fx> every 1048576) 1048576 every)
+           ':graph-ok (if (fx= (min-field all w 84 0 u32m) 0) 0 1) ':os-bytes os ':os-mask mask
+           ':os-two (if (fx= (fxand mask 1) 1) (max-two all w 0 0) 0) ':mode-cap (if (> cap inl) inl cap))))
+
+  (def- pf-list ((all str) (j i64) (acc (list Pf))) -> (list Pf)
+    (if (fx< j 0) acc (pf-list all (fx- j 1) (cons (pf-at all (fx+ (fx* j 128) 16)) acc))))
+  (def- max-payload ((ps (list Pf)) (m int)) -> int
+    (if (null ps) m (max-payload (cdr ps) (if (> (pf-payload (car ps)) m) (pf-payload (car ps)) m))))
+  (def- all-inline ((ps (list Pf)) (w i64) (cap int)) -> bool
+    (cond ((null ps) t) ((fx-inline-ok (car ps) w cap) (all-inline (cdr ps) w cap)) (t nil)))
+
+  ;; Judges w gathered headers against this rank's. Returns #(status rank limits records rode): 0 agreed, 1 malformed,
+  ;; 2 trusted runs diverged, 3 asynchronous runs diverged, 4 a rank rejected locally, 5 schedule mismatch. Limits are
+  ;; nil before agreement on the group's history. rode says whether an inline payload was usable on every rank.
+  (def fx-verify ((all str) (mine str) (w i64) (inline-env int) (check-m1 bool) (inline bool) (cap int)) -> vec
+    (let* ((bad1 (first-rank 0 w (lambda ((j i64)) -> bool
+                                   (or (not (string-eq-at all (fx* j 128) "AFX1")) (not (fx= (hu all j 4) j))
+                                       (not (= (hu all j 8) cap))
+                                       (not (= (hq all j 120) (fnv64 all (fx* j 128) (fx+ (fx* j 128) 120) 1469598103934665603)))))))
+           (same (lambda ((n i64) (h i64)) -> i64
+                   (first-rank 0 w (lambda ((j i64)) -> bool
+                                     (or (not (fx= (hu all j n) (hu mine 0 n))) (not (= (hq all j h) (hq mine 0 h)))))))))
+      (if (fx>= bad1 0)
+        (vec 1 bad1 nil nil nil)
+        (let ((bad2 (same 56 48)) (bad3 (same 68 72)))
+          (cond
+            ((fx>= bad2 0) (vec 2 bad2 nil nil nil))
+            ((fx>= bad3 0) (vec 3 bad3 nil nil nil))
+            (t (let* ((lim (fx-limits all w inline-env cap)) (ps (pf-list all (fx- w 1) nil)) (pv (apply vec ps))
+                      (me (pf-at mine 16)) (per-rank (= (pf-op me) 2)) (fl (hu mine 0 12))
+                      (rej (first-rank 0 w (lambda ((j i64)) -> bool (< (pf-op (at pv j)) 0))))
+                      (dif (first-rank 0 w (lambda ((j i64)) -> bool
+                                             (or (not (pf-match me (at pv j) check-m1))
+                                                 (and (not per-rank) (not (fx= (hu all j 12) fl))))))))
+                 (cond
+                   ((fx>= rej 0) (vec 4 rej lim ps nil))
+                   ((fx>= dif 0) (vec 5 dif lim ps nil))
+                   (t (let* ((im (get lim ':inline-max)) (top (max-payload ps 0)) (up (* (/ (+ top 255) 256) 256))
+                             (next (cond ((all-inline ps w im) (if (> up im) im up)) ((> top im) 0) (t (get lim ':mode-cap))))
+                             (odd (first-rank 0 w (lambda ((j i64)) -> bool
+                                                    (or (not (fx= (hu all j 12) 1)) (not (= (pf-m1 (at pv j)) (pf-m1 me))))))))
+                        (vec 0 -1 (put lim ':mode-cap next) ps (and inline (or (not per-rank) (fx< odd 0))))))))))))))
+
+  ;;; ---- Fused allreduce ----
+
+  ;; Tensors sit at 16-byte offsets in the staging buffer.
+  (def pack-round ((nb int)) -> int (* (/ (+ nb 15) 16) 16))
+  ;; Copy descriptors {dst src bytes zero-tail}: packing first, then unpacking, for the nonempty tensors.
+  ;; xs lists (in-ptr out-ptr bytes offset). Returns nil when an address range wraps.
+  (def- desc-loop ((xs (list any)) (base int) (pack (list str)) (unpack (list str))) -> any
+    (if (null xs)
+      (bytes-concat (append (reverse pack) (reverse unpack)))
+      (let* ((x (car xs)) (ip (car x)) (op (cadr x)) (nb (nth 2 x)) (fp (+ base (nth 3 x))) (pb (pack-round nb))
+             (row (lambda (d s z) -> str (bytes-concat (list (bytes-u64 d) (bytes-u64 s) (bytes-u64 nb) (bytes-u64 z))))))
+        (cond ((= nb 0) (desc-loop (cdr xs) base pack unpack))
+              ((or (> (+ fp pb) (u64-max)) (> (+ ip nb) (u64-max)) (> (+ op nb) (u64-max))) nil)
+              (t (desc-loop (cdr xs) base (cons (row fp ip (- pb nb)) pack) (cons (row op fp 0) unpack)))))))
+  (def multi-desc-table ((xs (list any)) (base int)) -> any (desc-loop xs base nil nil))
+  ;; Blocks per descriptor: one per 4 KiB of the largest tensor within a 4096-block launch.
+  (def multi-grid ((top int) (nd i64)) -> int
+    (let* ((g (/ (+ top 4095) 4096)) (cap (fx/ 4096 nd)) (b (if (> g cap) cap g))) (if (< b 1) 1 b)))
+
+  ;;; ---- Host-reduced allreduce ----
+
+  ;; Pipeline chunk of a message: a quarter up to 2 MiB, an eighth above, in 64 KiB steps up to 1 MiB.
+  (def hr-chunk ((nb int)) -> int
+    (let* ((big (> nb 2097152)) (lo (if big 131072 65536)) (c (* (/ (+ (/ nb (if big 8 4)) 65535) 65536) 65536)))
+      (cond ((< c lo) lo) ((> c 1048576) 1048576) (t c))))
+  ;; Shared segment layout: a control page, sixteen 1 MiB input slots per rank, then sixteen output chunks.
+  ;; 'counter rank index, 'slot rank j, 'out world j, 'total world, 'record sequence rank, 'shard and 'shard-len world rank.
+  ;; 'abort is a word behind the records, which C leaves zero: one more than the rank that aborted the group.
+  (def hr-offset ((kind sym) (a int) (b int)) -> int
+    (case kind
+      ((counter) (+ (* a 64) (* b 8)))
+      ((slot out) (+ 4096 (* (+ (* a 16) b) 1048576)))
+      ((total) (+ 4096 (* (+ a 1) 16777216)))
+      ((record) (+ 512 (* (+ (* (mod a 4) 8) b) 64)))
+      ((abort) 2560)
+      (else (let* ((sh (* (/ (/ 1048576 a) 4096) 4096)) (o (* b sh)))
+              (cond ((eq kind 'shard) o) ((= (+ b 1) a) (- 1048576 o)) (t sh))))))
+  ;; True when every rank would take the host path: f32 or bf16 sum or mean of whole 16-byte units above the threshold.
+  (def hr-eligible ((cap int) (nccl bool) (w i64) (op i64) (dt i64) (cuda bool) (nb int) (failed bool)) -> bool
+    (and (> cap 0) nccl cuda (not failed) (fx>= w 2) (fx<= w 8) (or (fx= op 0) (fx= op 1)) (or (fx= dt 0) (fx= dt 8))
+         (>= nb cap) (= (mod nb 16) 0)))
+  ;; Part p of [e0, e1) split over help + 1 workers on 64-element boundaries.
+  (def hr-part ((e0 int) (e1 int) (help i64) (p i64)) -> any
+    (let* ((n (- e1 e0)) (parts (fx+ help 1))
+           (edge (lambda ((k i64)) -> any
+                   (cond ((fx= k 0) 0) ((fx= k parts) n)
+                         (t (let ((v (* (/ (+ (/ (* k n) parts) 63) 64) 64))) (if (> v n) n v)))))))
+      (cons (+ e0 (edge p)) (+ e0 (edge (fx+ p 1))))))
+  ;; Chunk k of a collective whose first chunk is g0: #(g slot offset bytes first-element last-element) for this rank.
+  (def hr-pipe ((nb int) (chunk int) (k int) (g0 int) (r i64) (w i64) (es i64)) -> vec
+    (let* ((g (+ g0 k)) (off (* k chunk)) (rem (if (> nb off) (- nb off) 0)) (cl (if (< rem chunk) rem chunk)) (u (/ cl 16)))
+      (vec g (mod g 16) off cl (/ (* 16 (/ (* u r) w)) es) (/ (* 16 (/ (* u (fx+ r 1)) w)) es))))
+
+  ;; CPUs of a sysfs list such as "0-3,8", bounded by cap. Stops at the first malformed range.
+  (def- cpu-num ((s str) (i i64) (acc i64)) -> any
+    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (cpu-num s (fx+ i 1) (if (fx< acc 1000000) (fx+ (fx* acc 10) (fx- (byte s i) 48)) acc))
+      (cons acc i)))
+  (def- cpu-add ((a i64) (b i64) (cap i64) (acc (list i64))) -> (list i64)
+    (if (or (fx> a b) (fx>= a cap)) acc (cpu-add (fx+ a 1) b cap (cons a acc))))
+  (def- cpu-digit ((s str) (i i64)) -> bool (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57)))
+  (def- cpu-loop ((s str) (i0 i64) (cap i64) (acc (list i64))) -> (list i64)
+    (let ((i (if (and (fx< i0 (len s)) (or (fx= (byte s i0) 32) (fx= (byte s i0) 9))) (cpu-blank s i0) i0)))
+      (if (not (cpu-digit s i))
+        (reverse acc)
+        (let* ((a (cpu-num s i 0)) (j (cdr a)) (dash (and (fx< j (len s)) (fx= (byte s j) 45))))
+          (if (and dash (not (cpu-digit s (fx+ j 1))))
+            (reverse acc)
+            (let* ((b (if dash (cpu-num s (fx+ j 1) 0) a)) (e (cdr b)))
+              (if (fx< (car b) (car a))
+                (reverse acc)
+                (let ((next (cpu-add (car a) (car b) cap acc)))
+                  (if (and (fx< e (len s)) (fx= (byte s e) 44)) (cpu-loop s (fx+ e 1) cap next) (reverse next))))))))))
+  (def- cpu-blank ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (cpu-blank s (fx+ i 1)) i))
+  (def hr-cpulist ((s str) (cap i64)) -> (list i64) (cpu-loop s 0 cap nil))
+
+  ;; True when every byte from i on is a visible ASCII character, 33 to 126.
+  (def- visible ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 33) (fx<= (byte s i) 126) (visible s (fx+ i 1)))))
+  ;; Only a plain segment name with the runtime's prefix may be opened.
+  (def hr-name-ok ((s str)) -> bool
+    (and (fx> (len s) 10) (fx< (len s) 64) (string-eq-at s 0 "/alien-hr-") (fx< (bytes-find-byte s 1 47) 0) (visible s 10))))
