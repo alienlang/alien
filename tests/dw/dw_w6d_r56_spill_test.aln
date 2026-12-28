@@ -3,6 +3,7 @@
 ;;; partitions already written) and spill keys outside the 61-bit fixnum range (INT64_MIN read back from an i64-vec
 ;;; as a BigInt made every fx comparison raise) both return DwErr before any file is created. main returns its marker.
 (import result :as res)
+(import sh :as sh)
 (import dw.schema :as s)
 (import dw.exec_spill :as sp)
 (import dw_test_helpers :as th)
@@ -46,10 +47,8 @@
         (_ nil)))))
 
 ;; Skewed hot key past the cap, INT64_MIN keys for join and sort, and a small join that still spills and cleans up.
-(def main () -> str (!io !fs !fs-ro !try)
-  (let* ((dir (cat "/tmp/dw_w6d_r56_" (str (fxand (sys-time-ns) 1048575))))
-         (_mk (xa-try (lambda () (sys-mkdir dir))))
-         (n 4194400)
+(def- spill-checks ((dir str)) -> str (!io !fs !fs-ro !try)
+  (let* ((n 4194400)
          (big (fill-skew-lp 0 n (i64-vec-make n 0) (f64-vec-make n 0.0)))
          (one (fill-lp 0 1 7 (i64-vec-make 1 0) (f64-vec-make 1 0.0)))
          (cap-ok (join-err-p dir big one "4,194,302-row spill cap"))
@@ -78,3 +77,8 @@
       (cat "FAIL dw w6d r56 spill cap=" (str cap-ok) " bad-j=" (str bad-j) " bad-r=" (str bad-r) " bad-s=" (str bad-s)
            " bad-agg=" (str bad-agg) " bad-kv=" (str bad-kv-dec) " bad-run=" (str bad-run-dec)
            " small=" (str small-ok) " sort=" (str sort-ok) " clean=" (str clean)))))
+
+;; Runs the checks in a private directory that is removed afterwards, so runs neither share nor leave files. The
+;; path is resolved first, since dw.exec_spill refuses one that contains "..", as a TMPDIR may.
+(def main () -> str (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "dw-w6d-r56" (lambda ((dir str)) -> str (spill-checks (or (sh/realpath dir) dir)))))

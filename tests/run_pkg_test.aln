@@ -158,7 +158,7 @@
 ;;;            200k objects, 120k operators, 16 MiB inflate), the reader and writer fuzzers at -O2 and -O2 GC64K, and the
 ;;;            bidirectional pypdf/fpdf2 oracle at -O1, -O2 and -O2 GC64K plus its kept corpus re-checked on AArch64
 ;;;            ([SKIP] without python3 + pypdf + fpdf2 + Pillow; Python from ALIEN_PYTHON_BIN or PATH, packages via PYTHONPATH).
-;;;   dw       Umbrella alias for the 7 AlienDW sub-suites below (dw_hot, dw_suite, dw_core, dw_regress, dw_lake, dw_gpu, dw_codec).
+;;;   dw       Umbrella alias for the 7 AlienDW sub-suites below (dw_hot, dw_suite, dw_core, dw_gpu, dw_lake, dw_regress, dw_codec).
 ;;;   dw_hot   18 dual-arch x86-64/AArch64 --fail-on-opt-fallback @opt-hot checks for lib/dw and lib/db/dw_htap_delta.
 ;;;   dw_suite AlienDW M1a-W12 suite (tests/dw/run_dw_tests.aln) across all native modes.
 ;;;   dw_core  dw_par_q3, round-54/round-56 and dw_w2q_optnotes pure regressions + AArch64, and pure GPU DLPack slab + ACR + AArch64 contract.
@@ -6422,9 +6422,10 @@
           ((s/starts-with tl "=== Test Summary: ") (stream-inner h seen (summary-pass-count tl) nskip))
           (t (stream-inner h seen npass nskip)))))))
 
-;; Ordered list of AlienDW sub-suites expanded by umbrella selector "dw" and parallel "all".
+;; AlienDW sub-suites expanded by umbrella selector "dw", longest first so that a parallel run doesn't end with one
+;; worker still busy on a long suite. Parallel "all" keeps its own order (all-individual-sections).
 (def- dw-sections () -> (list str)
-  (list "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec"))
+  (list "dw_hot" "dw_suite" "dw_core" "dw_gpu" "dw_lake" "dw_regress" "dw_codec"))
 
 ;; Ordered media section selectors, read from the one mapping: the umbrella expansion, the valid selectors
 ;; and the individual selectors all share this list.
@@ -6516,11 +6517,10 @@
           (parse-summary-counts (cdr lines) (cons p (if (null fv) 1 fv))))
         (parse-summary-counts (cdr lines) res)))))
 
-;; The per-section limit in seconds: 1,500, or PKG_TEST_SECTION_TIMEOUT when a test sets a short limit to
-;; exercise the timeout path itself; the override can only shorten the limit. An invalid value also gets
-;; 1,500, never no limit.
+;; The per-section limit in seconds: 1,500, or PKG_TEST_SECTION_TIMEOUT in 1..3600. A test sets a short limit to
+;; exercise the timeout path itself, and make test-dw sets a longer one. An invalid value gets 1,500, never no limit.
 (def- section-timeout-s () -> i64 !exec
-  (let ((v (parse-small-uint (or (sh/getenv "PKG_TEST_SECTION_TIMEOUT") "") 1 1500)))
+  (let ((v (parse-small-uint (or (sh/getenv "PKG_TEST_SECTION_TIMEOUT") "") 1 3600)))
     (if (null v) 1500 v)))
 
 ;; Lines of s, dropping empty ones.
@@ -6595,19 +6595,22 @@
       (build-par-jobs self-bin env cwd step-dir tsecs (cdr secs) cmap
                       (cons (vec (vec sec "") cmd job-env cwd (if watch (fx+ tsecs 30) tsecs)) acc)))))
 
-;; Collect and print distinct [SKIP] lines from a child's output, updating the seen-skip map and count.
-(def- collect-child-skips ((lines (list str)) (seen (map str bool)) (nskip i64)) -> (pair (map str bool) i64) !io
+;; Collect and print distinct [SKIP] lines from a child's output, updating the seen-skip map and count. With checks,
+;; print every [PASS] and [SKIP] line unchanged instead, so a parallel log names the same checks as a serial one.
+(def- collect-child-skips ((lines (list str)) (checks bool) (seen (map str bool)) (nskip i64)) -> (pair (map str bool) i64) !io
   (if (null lines)
     (cons seen nskip)
-    (let ((tl (s/trim (car lines))))
-      (if (and (s/starts-with tl "[SKIP]") (not (has seen tl)))
-        (progn
-          (print (cat "  " tl))
-          (collect-child-skips (cdr lines) (put seen tl t) (fx+ nskip 1)))
-        (collect-child-skips (cdr lines) seen nskip)))))
+    (let* ((tl (s/trim (car lines)))
+           (skip (s/starts-with tl "[SKIP]"))
+           (new (and skip (not (has seen tl)))))
+      (cond
+        ((and checks (or skip (s/starts-with tl "[PASS]"))) (print (car lines)))
+        (new (print (cat "  " tl)))
+        (t nil))
+      (collect-child-skips (cdr lines) checks (if new (put seen tl t) seen) (if new (fx+ nskip 1) nskip)))))
 
 ;; Aggregate results from parallel section workers in deterministic order, preserving all [SKIP] lines and failing any 0-pass suite.
-(def- report-par-results ((results (list (tuple (tuple str str) i64 str str i64))) (step-dir str)
+(def- report-par-results ((results (list (tuple (tuple str str) i64 str str i64))) (step-dir str) (checks bool)
                           (pass i64) (fail i64) (bad-secs i64) (seen (map str bool)) (skips i64))
     -> (tuple i64 i64 i64 i64) (!io !fs-ro !try)
   (if (null results)
@@ -6625,8 +6628,8 @@
            (ok (and (fx= rc 0) (fx> sp 0) (fx= sf 0))))
       (if ok
         (let* ((_p (print (cat "[PASS] suite " sec ": " (str sp) " passed (" (str ms) " ms)")))
-               (sk (collect-child-skips out-lines seen skips)))
-          (report-par-results (cdr results) step-dir (fx+ pass sp) fail bad-secs (car sk) (cdr sk)))
+               (sk (collect-child-skips out-lines checks seen skips)))
+          (report-par-results (cdr results) step-dir checks (fx+ pass sp) fail bad-secs (car sk) (cdr sk)))
         (progn
           (print (cat "[FAIL] suite " sec " (rc=" (str rc) ", pass=" (str sp) ", fail=" (str sf) ", " (str ms) " ms)"))
           (let ((steps (if (fx> (len step-dir) 0)
@@ -6634,10 +6637,12 @@
                          nil)))
             (print-last-steps steps))
           (print (s/rstrip-nl (cat out "\n" err)))
-          (report-par-results (cdr results) step-dir (fx+ pass (if (fx> sp 0) sp 0))
-                              (fx+ fail (if (fx> sf 0) sf 1)) (fx+ bad-secs 1) seen skips))))))
+          (let ((sk (collect-child-skips out-lines nil seen skips)))
+            (report-par-results (cdr results) step-dir checks (fx+ pass (if (fx> sp 0) sp 0))
+                                (fx+ fail (if (fx> sf 0) sf 1)) (fx+ bad-secs 1) (car sk) (cdr sk))))))))
 
-;; Run multiple sections concurrently via sh/run-parallel and report aggregated pass/fail/skip summary.
+;; Run multiple sections concurrently via sh/run-parallel and report aggregated pass/fail/skip summary. With
+;; PKG_TEST_LIST_CHECKS=1 the report also lists every check of the suites that passed.
 (def- run-parallel-sections ((sections (list str)) (jobs i64) (fast bool) cmap) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
          (expanded (expand-sections-loop sections (map) nil))
@@ -6648,7 +6653,8 @@
          (_ (print (cat "=== Running " (str (len expanded)) " library suites in parallel (jobs="
                         (str jobs) (if fast ", --fast: -O2 + GC64K" ", --full") ") ===")))
          (results (sh/run-parallel jobs job-list))
-         (agg (report-par-results results step-dir 0 0 0 (map) 0))
+         (checks (equal (or (sh/getenv "PKG_TEST_LIST_CHECKS") "") "1"))
+         (agg (report-par-results results step-dir checks 0 0 0 (map) 0))
          (_ (if (fx> (len step-dir) 0) (sh/rm-rf step-dir) nil))
          (skips (at agg 3))
          (ms (fx/ (fx- (sys-time-ns) start) 1000000)))

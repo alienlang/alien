@@ -2507,8 +2507,18 @@ verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-le
 	MUTANT_JOBS="$(MUTANT_JOBS)" build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
 
 # Run AlienDW warehouse regression suite and open-format interop test (a [SKIP] when its engines are absent).
+# The seven dw_* suites run in parallel, each in its own process and temp directory. DW_TEST_JOBS must be one
+# integer in 1..64 (1 runs them serially), so the setting can never carry other runner options (such as --fast or --shard). Each
+# suite gets 2,400 seconds instead of the runner's 1,500, since four suites that share four hosted vCPUs each take longer.
+DW_TEST_JOBS ?= 4
+DW_JOBS := $(strip $(value DW_TEST_JOBS))
+DW_JOB_VALUES := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64
+DW_JOBS_GUARD = $(if $(filter-out 1,$(words $(DW_JOBS)))$(filter-out $(DW_JOB_VALUES),$(DW_JOBS)),$(error DW_TEST_JOBS must be one integer in 1..64))
+# Fail fast: a bad value stops make test-dw before any prerequisite runs.
+DW_JOBS_CHECK := $(if $(filter test-dw,$(MAKECMDGOALS)),$(DW_JOBS_GUARD))
 test-dw: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln dw
+	$(DW_JOBS_GUARD)
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" PKG_TEST_SECTION_TIMEOUT=2400 PKG_TEST_LIST_CHECKS=1 ./tests/run_pkg_test.aln --jobs "$(DW_JOBS)" dw
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib bench/dw/test_w7d_open_interop.aln
 
 # Run AlienTouch consolidated mobile/Wasm/AOT test suite (including opt-in AlienTouch Kit).
