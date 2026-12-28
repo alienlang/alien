@@ -7,8 +7,8 @@
 ;;;   Parquet and Arrow  8 verbs, left out, because dist_io_columnar.aln does not compile next to io/register.aln. Their
 ;;;                      names are not in the table, so a dispatcher reports them as unknown.
 ;;;
-;;; Both sides keep their own files. Ids of files and writers opened here start at dist-io-mixed-id-base, far above the
-;;; ids of the plain verbs, and each side refuses the other's ids as stale.
+;;; Both sides keep their own files. Ids of files and writers opened here start at 2^59, above every plain id (plain
+;;; generation blocks end at 2^59 - 1), and each side refuses the other's ids as stale.
 ;;;
 ;;; Import dist_io_core.aln next to this module for the session types and the ffi-* functions. A program without
 ;;; io/register.aln wants dist_io_wire.aln.

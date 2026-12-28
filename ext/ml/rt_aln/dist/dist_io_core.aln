@@ -182,9 +182,11 @@
   ;; State with one more id taken. Ids never repeat within a session, so a stale id stays stale.
   (def bump-id ((io IoState)) -> IoState (iostate-with-next-id io (fx+ (iostate-next-id io) 1)))
 
-  ;; First id of the safetensors files and writers opened as DIST_SAFETENSORS_*. Plain ids count up from 1, here and in
-  ;; io/safetensors.aln, and stay below it, so an id shows which family it belongs to and never names a file of the other.
-  (def dist-io-mixed-id-base () -> i64 1099511627776)
+  ;; First id of the safetensors files and writers opened as DIST_SAFETENSORS_*: 2^59. Plain ids count up from 1 here
+  ;; and in io/safetensors.aln, where each block is (handle generation << 24) + 1 up, so the largest plain id of the
+  ;; largest block (generation 2^35 - 1) ends at 2^59 - 1. Staying above that end makes an id show which family it
+  ;; belongs to and never names a file of the other. The largest mixed id stays below the largest fixnum, 2^60 - 1.
+  (def dist-io-mixed-id-base () -> i64 576460752303423488)
   ;; Id of the next safetensors file or writer of a family, or nil when no id is left that the verbs of this family accept.
   ;; Nothing could close a file with any other id. The largest id of all is the largest fixnum, as for w/arg-tensor.
   (def- fresh-st-id ((io IoState) (mixed bool)) -> any

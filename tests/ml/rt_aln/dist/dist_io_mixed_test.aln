@@ -148,7 +148,7 @@
     (if mixed (h/check (cat "no plain id either: " name) (and (no-id? (ask st nil line)) (equal (stored st) full))) nil)
     (h/check (cat "the last id closes: " name) (equal (ask st mixed (cat close " " id)) (cons 'ok "")))
     (if mixed nil
-      (h/check (cat "mixed ids go on: " name) (equal (ask st t (cat close " " (h/first-word "mixed" (ask st t line)))) (cons 'ok ""))))))
+      (h/check (cat "no mixed id after the last plain: " name) (no-id? (ask st t line))))))
 ;; A counter below the ids of a family gives none either.
 (def- too-low (st (mixed bool) (n i64) (line str)) !actors
   (let* ((_ (preset st n)) (full (stored st)))
@@ -157,18 +157,56 @@
 (def- id-limits (st (rows list)) !actors
   (if (null rows) t
     (let* ((row (car rows)) (line (nth 0 row)) (close (nth 1 row)) (key (nth 2 row)))
-      (last-id st nil 1099511627775 "1099511627775" line close key)
-      (last-id st t 1152920405095219199 "1152921504606846975" line close key)
+      (last-id st nil 576460752303423487 "576460752303423487" line close key)
+      (last-id st t 576460752303423487 "1152921504606846975" line close key)
       (too-low st nil 0 line)
       (too-low st t -1 line)
       (id-limits st (cdr rows)))))
-;; 2^40 itself, the id of a mixed file opened with the counter at 0, belongs to the mixed family.
+;; 2^59 itself, the id of a mixed file opened with the counter at 0, belongs to the mixed family.
 (def- first-mixed-id (st) !actors
-  (let* ((_ (preset st 0)) (id (h/first-word "open 2^40" (dist st "DIST_SAFETENSORS_OPEN /data/b"))))
-    (h/check "first mixed id" (equal id "1099511627776"))
+  (let* ((_ (preset st 0)) (id (h/first-word "open 2^59" (dist st "DIST_SAFETENSORS_OPEN /data/b"))))
+    (h/check "first mixed id" (equal id "576460752303423488"))
     (plain-refuses st (file-lines id))
-    (h/check "mixed accepts 2^40" (h/lists? (dist st (cat "DIST_SAFETENSORS_LIST " id " 0 9")) "beta"))
-    (h/check "mixed closes 2^40" (equal (dist st (cat "DIST_SAFETENSORS_CLOSE " id)) (cons 'ok "")))))
+    (h/check "mixed accepts 2^59" (h/lists? (dist st (cat "DIST_SAFETENSORS_LIST " id " 0 9")) "beta"))
+    (h/check "mixed closes 2^59" (equal (dist st (cat "DIST_SAFETENSORS_CLOSE " id)) (cons 'ok "")))))
+
+;; At one counter n below the base, both families open a file with their own id and refuse each other's.
+(def- gen-pair-file (st (n i64)) !actors
+  (let* ((_ (preset st n)) (a (h/first-word (cat "plain at " (str n)) (plain st "SAFETENSORS_OPEN /data/a")))
+         (_2 (preset st n)) (b (h/first-word (cat "mixed at " (str n)) (dist st "DIST_SAFETENSORS_OPEN /data/b"))))
+    (h/check (cat "file ids disjoint at " (str n))
+      (and (equal a (str n)) (equal b (str (fx+ n (d/dist-io-mixed-id-base))))
+           (fx< (int a) (d/dist-io-mixed-id-base)) (fx>= (int b) (d/dist-io-mixed-id-base))))
+    (dist-refuses st (file-lines a))
+    (plain-refuses st (file-lines b))
+    (h/check (cat "plain lists at " (str n)) (h/lists? (plain st (cat "SAFETENSORS_LIST " a " 0 9")) "alpha"))
+    (h/check (cat "mixed lists at " (str n)) (h/lists? (dist st (cat "DIST_SAFETENSORS_LIST " b " 0 9")) "beta"))
+    (h/check (cat "plain closes at " (str n)) (equal (plain st (cat "SAFETENSORS_CLOSE " a)) (cons 'ok "")))
+    (h/check (cat "mixed closes at " (str n)) (equal (dist st (cat "DIST_SAFETENSORS_CLOSE " b)) (cons 'ok "")))))
+;; At one counter n below the base, both writers begin with their own id and refuse each other's.
+(def- gen-pair-writer (st (n i64)) !actors
+  (let* ((_ (preset st n)) (a (h/first-word (cat "plain writer at " (str n)) (plain st "SAFETENSORS_SAVE_BEGIN /data/new-a")))
+         (_2 (preset st n)) (b (h/first-word (cat "mixed writer at " (str n)) (dist st "DIST_SAFETENSORS_SAVE_BEGIN /data/new-b"))))
+    (h/check (cat "writer ids disjoint at " (str n))
+      (and (equal a (str n)) (equal b (str (fx+ n (d/dist-io-mixed-id-base))))
+           (fx< (int a) (d/dist-io-mixed-id-base)) (fx>= (int b) (d/dist-io-mixed-id-base))))
+    (dist-refuses st (writer-lines a))
+    (plain-refuses st (writer-lines b))
+    (h/check (cat "plain aborts at " (str n)) (equal (plain st (cat "SAFETENSORS_SAVE_ABORT " a)) (cons 'ok "")))
+    (h/check (cat "mixed aborts at " (str n)) (equal (dist st (cat "DIST_SAFETENSORS_SAVE_ABORT " b)) (cons 'ok "")))))
+;; Exact generation boundary. Plain generation 65536 starts at (65536 << 24) + 1 = 1099511627777, which the old 2^40
+;; base also handed out as a mixed id. So a plain file and a mixed file, and both writers, must stay disjoint at
+;; every counter from the old base 2^40 through the first block-start 2^40 + 1.
+(def- gen-boundary-collision (st) !actors
+  (h/check "mixed base is 2^59" (fx= (d/dist-io-mixed-id-base) 576460752303423488))
+  (h/check "gen 65536 block start" (fx= (fx+ (fxshl 65536 24) 1) 1099511627777))
+  (h/check "gen 65536 id below base" (fx< 1099511627777 (d/dist-io-mixed-id-base)))
+  (h/check "largest plain id" (fx= (fx- (fxshl 1 59) 1) 576460752303423487))
+  (gen-pair-file st 1099511627776)
+  (gen-pair-file st 1099511627777)
+  (gen-pair-writer st 1099511627776)
+  (gen-pair-writer st 1099511627777)
+  t)
 
 ;; Suite entry point.
 (def xa-cli-main () -> i64 (!io !actors !try)
@@ -186,5 +224,6 @@
                     ("SAFETENSORS_OPEN_INDEX /data/index" "SAFETENSORS_CLOSE" ("st" . "img/0"))
                     ("SAFETENSORS_SAVE_BEGIN /data/new-a" "SAFETENSORS_SAVE_ABORT" ("w" . "path"))))
     (first-mixed-id st)
+    (gen-boundary-collision st)
     (print "[PASS] dist_io_mixed_test: 42 plain and 34 mixed verbs, disjoint file and writer ids")
     0))
