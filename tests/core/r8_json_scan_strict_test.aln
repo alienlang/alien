@@ -59,6 +59,20 @@
          (fx= (scan/scan-plain s12b 0 12) 12)
          (fx= (scan/scan-plain s12b 0 13) 12))))
 
+;; Checks digit-run termination at four offsets. A repeated decimal or exponent marker must fail.
+(def- check-digit-lanes ((lane i64) (b i64)) -> bool
+  (cond
+    ((fx= lane 4) t)
+    ((fx= b 256) (check-digit-lanes (fx+ lane 1) 0))
+    (t
+     (let* ((prefix (cat "[123456" (sub "789" 0 lane) (bytes-byte b)))
+            (src (cat prefix "0001]"))
+            (marker (or (fx= b 46) (fx= b 69) (fx= b 101))))
+       (and (eq (scan/json-valid-p src)
+                (or (and (fx>= b 48) (fx<= b 57)) marker))
+            (or (not marker) (not (scan/json-valid-p (cat prefix (bytes-byte b) "0001]"))))
+            (check-digit-lanes lane (fx+ b 1)))))))
+
 ;; Pins the scan at complete/truncated UTF-8 slice boundaries, 10,000-byte UTF-8 stack safety,
 ;; and fail-closed bounds checks on reversed, negative, OOB, and 61-bit-wrapped spans.
 (def main () -> str
@@ -66,6 +80,7 @@
         (mx 1152921504606846975)
         (mn -1152921504606846976))
     (if (and (check-bytes 0 0)
+             (check-digit-lanes 0 0)
              (check-simd-utf8)
              (fx= (scan/scan-plain "a雪😀!" 1 8) 8)
              (fx= (scan/scan-plain "a雪😀!" 1 7) 4)

@@ -150,6 +150,16 @@
     m
     (ins-grp-coll (sm/put! m (mk-key i grp (fxand i 127)) (fx+ (fx* i 37) grp)) (fx+ i 1) n grp)))
 
+;; Fill home group 1 and its inline successor group 2. The third probe wraps to slot 0.
+(def- check-slow-slot-zero () -> i64
+  (let* (((full sm/SwissMapI64) (ins-grp-coll (sm/with-capacity 33) 0 32 1))
+         (key (mk-key 32 1 99))
+         (val -4294967297)
+         ((m sm/SwissMapI64) (sm/put! full key val)))
+    (assert-eq (sm/sm-cap m) 64 "slot 0 probe capacity")
+    (assert-eq (sm/ctrl-at m 0) 99 "tag installed at slot 0")
+    (assert-eq (sm/get-or m key 555) val "slow probe returns slot 0 value")))
+
 ;; Verify n collider keys in group grp and log every lookup result.
 (def- probe-grp-coll ((m &sm/SwissMapI64) (i i64) (n i64) (grp i64) (out !strbuf)) -> !strbuf
   (if (fx>= i n)
@@ -262,9 +272,10 @@
 (def- expected-sha256 () -> str
   "ddc4377843fe14a8bd1d35bc04c6c9bf444adfee7a1257cb69db25a14df8d2d3")
 
-;; Pure entrypoint verifying all 1,615 tagged cases match the pinned 5efc72128b10 golden SHA-256 digest.
+;; Checks the slow probe at slot 0 and verifies all 1,615 tagged cases against the pinned digest.
 (def main () -> str
-  (let* (((o1 !strbuf) (run-lane-and-h2-suite (log-new)))
+  (let* ((_ (check-slow-slot-zero))
+         ((o1 !strbuf) (run-lane-and-h2-suite (log-new)))
          ((o2 !strbuf) (run-rehash-modes-suite o1))
          ((o3 !strbuf) (run-edge-keys-suite o2))
          ((o4 !strbuf) (diff-fuzz (sm/new) (map) 0 1200 1337 o3))

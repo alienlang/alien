@@ -375,8 +375,12 @@
     (let* ((p (fxshr state 26)) (h (fxand state 67108863))
            (g (fxand (fx+ (sw-h1-expr h gmask) (fxshr (fx* p (fx+ p 1)) 1)) gmask))
            (slot (find-slow buf gmask (sw-h2-expr h) key g (fx+ p 1)))
-           (v (if (fx>= slot 0) (kv-match-val-u32 buf (sw-kv-off-expr gmask slot) key) nil)))
-      (if (not (null v)) v default)))
+           (off (sw-val-off-expr gmask slot)))
+      (if (fx>= slot 0)
+        (let* ((lo (u8-vec-u32-at buf off))
+               (hi (u8-vec-u32-at buf (fx+ off 4))))
+          (sw-i64-from-u32s-expr lo hi))
+        default)))
 
   ;; Cold fallback for put! handling multi-group probes, H2 collisions, and rehashes (single write block, tailcall on rehash).
   (def- put-slow! ((buf !u8-vec) (key i64) (val i64)) -> SwissMapI64
