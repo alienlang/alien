@@ -1,0 +1,380 @@
+;;; tests/ml/w31_pure_drivers/bridge_names.aln
+;;; The C names that each whitebox suite looks up through bridge_table.aln. A name that the image does not define fails the build
+;;; of the table, so a renamed field or function is reported before any suite runs.
+
+(module bridge_names
+  (export names-of)
+
+  ;; Macros and enumerators the m21 suites use.
+  (def- m21-consts () -> (list str)
+    (list
+      "DT_F32" "DT_I64" "ENOMEM" "FFI_SESSION_ID_MAX" "L3_ATTN" "MAP_ANONYMOUS" "MAP_PRIVATE" "MAP_SHARED"
+      "POP_ALLOC" "PROT_READ" "PROT_WRITE" "RTLD_LAZY" "RTLD_NOLOAD" "RTLD_NOW" "RT_CG_MAX_CAP_STREAMS"
+      "RT_CUDA_CAST_ENTS" "RT_CUDA_INIT_OK" "RT_DMA_CAP_CTL_BYTES" "RT_DMA_CTL_BYTES" "RT_DMA_READY"
+      "RT_FFI_DEVICE_CUDA" "RT_FFI_F32" "RT_FFI_I32" "RT_FFI_PLAN_ASYNC" "RT_FFI_PLAN_CG_PATCH"
+      "RT_FFI_PLAN_REUSE_OUTS" "RT_HR_READY" "RT_KERNEL_HASH_MASK" "RT_KERNEL_HASH_SIZE" "RT_LORA_DEQUANT_FN"
+      "RT_LORA_FN_COUNT" "RT_LORA_LINEAR_FN" "RT_LORA_PROJECT_FN" "RT_MAX_KERNELS" "RT_MAX_PLANS"
+      "RT_MAX_POOL" "RT_MAX_STREAMS" "BUS_ADRERR" "BUS_MCEERR_AO" "FFI_COPY_BYTES" "O_CLOEXEC" "O_DIRECTORY"
+      "O_RDONLY" "RT_FFI_ABI_VERSION" "RT_FFI_MAX_CONTEXTS" "RT_PG_MAX_SESSION_FILES" "RT_PLAN_MAX_IO"
+      "RT_PLAN_MAX_OPS" "SA_NODEFER" "SA_ONSTACK" "SA_RESETHAND" "SA_SIGINFO" "SIGBUS" "SIGUSR1"
+      "SIG_SETMASK" "SIG_UNBLOCK" "SYS_gettid" "SYS_rt_tgsigqueueinfo" "AF_UNIX" "SOCK_STREAM" "MSG_DONTWAIT"
+      "RT_ANN_MAX_INDEXES" "RT_DYN_EMB_MAX_TABLES" "RT_ST_SIDETABLE_CAP" "EINTR"))
+
+  ;; Runtime globals, by address.
+  (def- m21-addrs () -> (list str)
+    (list
+      "g_dg_pending" "g_dgraph" "g_dist_close_gen" "g_dist_groups" "g_dma" "g_dma_cap" "g_ep8t" "g_ffi_ctxs"
+      "g_ffi_next_session_id" "g_ffi_pinned" "g_ffi_pinned_len" "g_fx" "g_hr" "g_kvx" "g_nccl" "g_nccl_p2p"
+      "g_nccl_pack" "g_osg" "g_rt_cuda_cast" "g_rt_cuda_cast_mu" "g_rt_dist_sync_comm_fn" "g_ffi_atfork_once"
+      "g_rt_pg_nsess" "g_rt_sigbus_chains" "g_rt_sigbus_fail_init" "g_rt_sigbus_mu" "g_ffi_mu"
+      "g_rt_pg_sess_mu" "g_rt_st_mu" "g_rt_ann" "pq_readers" "g_rt_sigbus_in_flight" "g_ffi_abandoned_n"
+      "g_ffi_abandoned_pinned" "g_ffi_abandoned_pinned_len" "g_dyn_emb" "g_rt_st_slots" "rt_wpack_live"
+      "g_ffi_shampoo_cus" "g_ffi_shampoo_states" "g_ffi_shampoo_states_cap" "g_ffi_shampoo_states_live"
+      "g_ffi_swish_ln" "g_ffi_wgmma" "g_ffi_prev_ctx" "g_ffi_prev_known" "g_ffi_ctx_swapped"
+      "g_ffi_bind_failed" "g_ffi_active_slot" "g_ffi_pinned_cap" "g_ffi_live_count" "g_ffi_singleton_live"
+      "g_ffi_live"))
+
+  ;; Types and globals, by size.
+  (def- m21-sizes () -> (list str)
+    (list
+      "struct stat" "g_ffi_pinned" "g_ffi_pinned_len" "g_rt_sigbus_in_flight" "g_ffi_abandoned_n"
+      "g_rt_ann[0]" "g_dyn_emb[0]" "g_rt_st_slots[0]" "rt_wpack_live" "RtDlPlanStats" "RtPathRef"
+      "g_rt_sigbus_fail_init" "siginfo_t" "sigset_t" "struct sigaction" "RtCompiledPlan" "RtCublasLt"
+      "RtCudaGraph" "RtCudaScratch" "RtDistGroup" "RtFfiTensorView" "RtInteractBmmState" "RtKernel"
+      "RtKvqStreamWs" "RtL3pp" "RtLlama3Model" "RtPaStreamWs" "RtPlanCgBuf" "RtPlanMmapCache" "RtPlanOp"
+      "RtSlot" "RtState" "RtTbeFastBwdArgs" "RtTbeFastFns" "RtTbeFastLayout" "g_dg_pending" "g_dgraph[0]"
+      "g_dist_groups[0]" "g_dma[0]" "g_dma_cap[0]" "g_ep8t" "g_fx" "g_hr[0]" "g_kvx" "g_nccl" "g_nccl_p2p"
+      "g_nccl_pack" "g_osg" "g_rt_cuda_cast[0]" "DistPreflight" "g_ffi_shampoo_cus" "g_ffi_shampoo_states"
+      "g_ffi_shampoo_states_cap" "g_ffi_shampoo_states_live" "g_ffi_swish_ln" "g_ffi_wgmma" "g_ffi_prev_ctx"
+      "g_ffi_prev_known" "g_ffi_ctx_swapped" "g_ffi_bind_failed" "g_ffi_active_slot" "g_ffi_pinned_cap"
+      "g_ffi_live_count" "g_ffi_singleton_live" "g_ffi_live"))
+
+  ;; Runtime functions, most of them static, by address.
+  (def- m21-fns () -> (list str)
+    (list
+      "exec_compute_op" "rt_awq_ensure_buf" "rt_blob_find" "rt_blob_unlink" "rt_cg_capture_stream_ws"
+      "rt_cgraph_abort_capture" "rt_cgraph_begin" "rt_cgraph_begin_decl" "rt_cgraph_end" "rt_cgraph_lookup"
+      "rt_wpack_register" "ffi_atfork_register" "ffi_host_copy_guarded" "rt_alloc_slot_ex"
+      "rt_async_ckpt_shutdown" "rt_cuda_async_ckpt_try_dispatch" "rt_free_slot_idx" "rt_host_pool_drain"
+      "rt_lt_tune_scratch_cap" "rt_pg_buckets_empty_locked" "rt_pg_cleanup_session" "rt_pg_commit_tmp"
+      "rt_pg_create_tmp" "rt_pg_release" "rt_pg_resolve" "rt_pg_session_count" "rt_sigbus_handler"
+      "rt_sigbus_init" "rt_sigbus_reconcile_tls" "rt_sigbus_uninstall" "rt_st_guarded_copy"
+      "rt_st_guarded_copy_rows" "rt_cgraph_mark_failed" "rt_cgraph_shutdown_all_prepare" "rt_cleanup_all_ex"
+      "rt_cublas_defer_stuck_handle" "rt_cublas_stuck_handle_at" "rt_cublas_stuck_handle_count"
+      "rt_cublas_stuck_handle_dropped" "rt_cuda_capture_state" "rt_cuda_colred_teardown"
+      "rt_cuda_ep8t_try_dispatch" "rt_cuda_free_dev" "rt_cuda_init_ex" "rt_cuda_interact_bmm_graph_scratch"
+      "rt_cuda_interact_bmm_teardown" "rt_cuda_lora_teardown" "rt_cuda_mem_alloc_cap_safe"
+      "rt_cuda_serve_try_dispatch" "rt_cuda_streams_shutdown" "rt_cuda_streams_sync_comm"
+      "rt_cuda_unload_mod_safe" "rt_dist_close_group_ex" "rt_dist_graph_abort_pg_stuck"
+      "rt_dist_graph_abort_stuck" "rt_dist_graph_declare" "rt_ds_ensure_module" "rt_ep8t_buf_ensure"
+      "rt_ep8t_ensure_module" "rt_ep8t_shutdown" "rt_fx_enabled" "rt_kernel_free_rebuild"
+      "rt_kernel_free_slot" "rt_kernel_ht_find" "rt_kernel_ht_insert" "rt_kernel_ht_rehash"
+      "rt_kernel_ht_remove" "rt_kernel_load" "rt_kernels_cleanup" "rt_km_ensure_module" "rt_kvq_ensure"
+      "rt_kvq_ensure_ws" "rt_kvq_reclaim_dead_streams" "rt_kvx_cleanup" "rt_kvx_ensure_init"
+      "rt_kvx_recv_commit" "rt_kvx_recv_poll" "rt_kvx_release_staging" "rt_kvx_try_dispatch"
+      "rt_l4_ensure_module" "rt_llama3_close" "rt_lookup_handle" "rt_lora_qlora" "rt_lt_graphs_live"
+      "rt_mig_recv_commit" "rt_mig_state" "rt_mw_ensure_module" "rt_mx_ensure_module" "rt_nccl_opt_shutdown"
+      "rt_nccl_pack_capture_ready" "rt_nccl_pack_ensure" "rt_nccl_pack_init" "rt_nccl_pack_upload_cap"
+      "rt_omni_ensure_module" "rt_ot_ensure_module" "rt_p2p_ar_teardown" "rt_pa_ensure" "rt_pa_ensure_ws"
+      "rt_pa_reclaim_dead_streams" "rt_plan_cg_set_exec" "rt_plan_exec_alloc" "rt_plan_free_with_cg"
+      "rt_plan_has_dirty_zero_once" "rt_plan_holds_cuda" "rt_plan_lookup" "rt_plan_scratch_mark_dirty"
+      "rt_q3ep_ensure_module" "rt_q3vl_ensure_module" "rt_scale8_ensure_mod" "rt_stream_is_live"
+      "rt_streams_cleanup_unjoined" "rt_streams_ensure_copy" "rt_streams_rejoin_captured"
+      "rt_sv_ensure_module" "rt_sv_w4_use_tc" "rt_tbe_fast_bwd_launch" "rt_tts_ensure_module"
+      "rt_wh_ensure_module" "ffi_find_slot" "ffi_bind_cuda" "ffi_unbind_cuda" "ffi_lock" "ffi_unlock"
+      "rt_llama3_capture" "rt_llama3_capture_control" "rt_llama3_agree" "rt_llama3_commit"
+      "rcf_as_tbe_bwd_plan"))
+
+  ;; State words of the driver hooks (m21_hooks.als), by address and size.
+  (def- m21-hook-words () -> (list str)
+    (list
+      "g_c6b_arena" "g_c6b_arena_n" "g_c6b_bus_addr" "g_c6b_bus_chained" "g_c6b_bus_code" "g_c6b_bus_cycles"
+      "g_c6b_bus_failed" "g_c6b_bus_hits" "g_c6b_bus_state" "g_c6b_bus_usr1" "g_c6b_ext_mem_frees"
+      "g_c6b_ext_mod_loads" "g_c6b_ext_mod_unloads" "g_c6b_ext_orig_mem_free" "g_c6b_ext_orig_mod_load"
+      "g_c6b_ext_orig_mod_unload" "g_c6b_ext_poison_awq" "g_c6b_ext_poison_hits" "g_c6b_ext_poison_mods"
+      "g_c6b_ext_poison_nawq" "g_c6b_ext_poison_nmods" "g_c6b_memset_fail" "g_c6b_memset_orig"
+      "g_c6b_mod_load_calls" "g_c6b_mod_load_orig" "g_c6b_mod_unload_calls" "g_c6b_mod_unload_orig"
+      "g_c6b_psn_armed" "g_c6b_psn_drv_calls" "g_c6b_psn_orig_alloc" "g_c6b_psn_orig_ev_sync"
+      "g_c6b_psn_orig_launch" "g_c6b_psn_orig_memset" "g_c6b_psn_orig_memset32" "g_c6b_q_dev" "g_c6b_q_dev_n"
+      "g_c6b_q_exec" "g_c6b_q_exec_n" "g_c6b_q_mod" "g_c6b_q_mod_n" "g_c6b_q_orig_alloc" "g_c6b_q_orig_free"
+      "g_c6b_q_orig_gexec_free" "g_c6b_q_orig_ginst" "g_c6b_q_orig_mod_load" "g_c6b_q_orig_mod_unload"
+      "g_c6b_q_overflow" "g_c6b_tbf_fail_fn" "g_c6b_tbf_launches" "g_c6b_w31d_active_rt"
+      "g_c6b_w31d_alloc_calls" "g_c6b_w31d_cap_info_rc" "g_c6b_w31d_cap_info_status"
+      "g_c6b_w31d_cap_stuck_stream" "g_c6b_w31d_cublas_destroy_calls" "g_c6b_w31d_cublaslt_destroy_calls"
+      "g_c6b_w31d_destroy_calls" "g_c6b_w31d_destroy_check_kv" "g_c6b_w31d_destroy_check_pa"
+      "g_c6b_w31d_destroy_kv_nsws" "g_c6b_w31d_destroy_pa_nsws" "g_c6b_w31d_double_frees"
+      "g_c6b_w31d_end_cap_calls" "g_c6b_w31d_end_cap_mode" "g_c6b_w31d_ev_destroy_calls"
+      "g_c6b_w31d_event_sync_calls" "g_c6b_w31d_exch_calls" "g_c6b_w31d_exch_fail_on"
+      "g_c6b_w31d_exec_destroy_calls" "g_c6b_w31d_fail_allocs" "g_c6b_w31d_fail_free_ptr"
+      "g_c6b_w31d_fail_launch_in_cap" "g_c6b_w31d_host_free_calls" "g_c6b_w31d_host_unreg_calls"
+      "g_c6b_w31d_live_allocs" "g_c6b_w31d_lora_dequant_scratch" "g_c6b_w31d_lora_fn_dequant"
+      "g_c6b_w31d_lora_fn_linear" "g_c6b_w31d_lora_fn_project" "g_c6b_w31d_lora_gemm_calls"
+      "g_c6b_w31d_lora_gemm_scratch" "g_c6b_w31d_lora_last_ws" "g_c6b_w31d_lora_simt_launches"
+      "g_c6b_w31d_lora_tc_launches" "g_c6b_w31d_midcap_frees" "g_c6b_w31d_mod_unload_calls"
+      "g_c6b_w31d_n_rejoined" "g_c6b_w31d_n_withheld" "g_c6b_w31d_nccl_abort_calls"
+      "g_c6b_w31d_nccl_ag_calls" "g_c6b_w31d_nccl_ag_op" "g_c6b_w31d_nccl_destroy_calls" "g_c6b_w31d_nrecs"
+      "g_c6b_w31d_orig_alloc" "g_c6b_w31d_orig_end_cap" "g_c6b_w31d_orig_ev_record"
+      "g_c6b_w31d_orig_event_sync" "g_c6b_w31d_orig_exch_mode" "g_c6b_w31d_orig_free"
+      "g_c6b_w31d_orig_get_cap" "g_c6b_w31d_orig_launch" "g_c6b_w31d_orig_stream_destroy"
+      "g_c6b_w31d_orig_stream_sync" "g_c6b_w31d_post_endcap_frees" "g_c6b_w31d_post_endcap_syncs"
+      "g_c6b_w31d_recs" "g_c6b_w31d_rejoined_streams" "g_c6b_w31d_staging_calls"
+      "g_c6b_w31d_stream_destroy_calls" "g_c6b_w31d_stream_sync_calls" "g_c6b_w31d_synth_free_calls"
+      "g_c6b_w31d_synth_next" "g_c6b_w31d_withheld" "g_c6b_w31d_withhold_free" "g_c6b_wu_active_at_eager"
+      "g_c6b_wu_active_at_sync" "g_c6b_wu_eager_launched" "g_c6b_wu_fail_drain_sync" "g_c6b_wu_failed"
+      "g_c6b_wu_orig_launch" "g_c6b_wu_orig_sync" "g_c6b_wu_pl" "g_c6b_wu_rt" "g_c6b_wu_syncs_before_eager"))
+
+  ;; Entry points of the driver hooks, by address.
+  (def- m21-hook-fns () -> (list str)
+    (list
+      "c6b_count_mod_load" "c6b_ext_count_mem_free" "c6b_ext_count_mod_load" "c6b_ext_count_mod_unload"
+      "c6b_ext_fail_event_create" "c6b_ext_track_poison_free" "c6b_ext_track_poison_unload" "c6b_fail_memset"
+      "c6b_llama3_agree" "c6b_llama3_capture" "c6b_llama3_capture_control" "c6b_llama3_commit"
+      "c6b_psn_alloc" "c6b_psn_ev_sync" "c6b_psn_launch" "c6b_psn_memset" "c6b_psn_memset32" "c6b_q_alloc"
+      "c6b_q_free" "c6b_q_gexec_free" "c6b_q_ginst" "c6b_q_mod_load" "c6b_q_mod_unload" "c6b_tbf_launch"
+      "c6b_tbf_memset32" "c6b_track_mod_unload" "c6b_w31d_check_stream_destroy" "c6b_w31d_count_event_sync"
+      "c6b_w31d_count_htod" "c6b_w31d_count_htod_async" "c6b_w31d_count_stream_sync" "c6b_w31d_exch_mode"
+      "c6b_w31d_fail_launch_cap" "c6b_w31d_mem_alloc" "c6b_w31d_mem_free" "c6b_w31d_mock_cublas_destroy"
+      "c6b_w31d_mock_cublaslt_destroy" "c6b_w31d_mock_end_cap" "c6b_w31d_mock_ev_destroy"
+      "c6b_w31d_mock_event_record_rejoin" "c6b_w31d_mock_gemm_ex" "c6b_w31d_mock_get_cap_info"
+      "c6b_w31d_mock_host_free" "c6b_w31d_mock_host_unreg" "c6b_w31d_mock_lora_launch"
+      "c6b_w31d_mock_mod_unload" "c6b_w31d_mock_nccl_abort" "c6b_w31d_mock_nccl_allgather"
+      "c6b_w31d_mock_nccl_destroy" "c6b_w31d_mock_set_math" "c6b_w31d_mock_set_ws"
+      "c6b_w31d_mock_stream_destroy" "c6b_w31d_synth_alloc" "c6b_w31d_synth_exec_destroy"
+      "c6b_w31d_synth_free" "c6b_wu_fail_dist_sync" "c6b_wu_launch" "c6b_wu_sync" "c6b_bus_count"
+      "c6b_bus_holder" "c6b_bus_jump" "c6b_bus_raiser" "c6b_bus_stir" "c6b_bus_toggler" "c6b_tbe_fast_layout"))
+
+  ;; Fields as a root type or variable and the paths inside it, first part.
+  (def- m21-fields-a () -> (list (list str))
+    (list
+      (list "FfiCtxSlot"
+            "st")
+      (list "RtAsyncCkptState"
+            "copy_stream" "cuda_ready" "pinned_cap" "mu" "writer_busy")
+      (list "RtCompiledPlan"
+            "cg_async_epoch" "cg_async_ev" "cg_async_ev_recorded" "cg_async_pending" "cg_async_stream"
+            "cg_captured" "cg_captures" "cg_disabled" "cg_exec" "cg_in_bufs[0].dev_ptr" "cg_n_in"
+            "cg_n_scratch" "cg_patch_enable" "cg_patch_release" "cg_replays" "cg_scratch_bufs" "id" "ops"
+            "n_ops")
+      (list "RtCublasLt"
+            "destroy" "handle" "n_spare_graph_ws" "plan_ws" "lease.spare_graph_ws")
+      (list "RtCudaCastEnt"
+            "ctx" "mod" "st")
+      (list "RtCudaGraph"
+            "engine_owned" "exec" "failed_capture" "id" "in_use" "lora_ws" "lora_ws.count"
+            "lora_ws.entries[0].stream" "lora_ws.entries[1].stream" "n_pinned_pool" "paged_attn_ws.count"
+            "private_ws")
+      (list "RtCudaScratch"
+            "bytes" "dirty" "ptr")
+      (list "RtCudaStreamsState"
+            "active_sid" "d2h_stream" "default_stream" "dev_meta" "flat_buf" "h2d_stream" "lanes[0].stream"
+            "streams")
+      (list "RtDLManagedTensor"
+            "deleter" "dl_tensor.data" "dl_tensor.device.device_type")
+      (list "RtDeferredWsChunk"
+            "count" "next" "ptrs")
+      (list "RtDistGraph"
+            "declared" "gen" "n" "pg" "try_gen" "try_pg" "used" "used_gen")
+      (list "RtDistGroup"
+            "aborted" "active" "graph_seq" "is_nccl" "nccl_comm" "owner" "p2p_ar_ready" "p2p_is_shm"
+            "p2p_order_ev" "p2p_peer_ptrs[0]" "p2p_self_ptr" "p2p_shm_bytes" "p2p_shm_host" "pg_id" "rank"
+            "recv_fd" "send_fd" "world_size")
+      (list "RtDmaCap"
+            "bytes" "map" "mod" "reg" "st" "state")
+      (list "RtDmaChan"
+            "bytes" "cp_bytes" "cp_map" "cp_reg" "cp_state" "map" "rank" "reg" "st" "stage" "state")
+      (list "RtDsState"
+            "mod")
+      (list "RtFfiTensorView"
+            "dev_ptr")
+      (list "RtHrChan"
+            "bytes" "map" "reg" "st" "stage" "state")
+      (list "RtInteractBmmState"
+            "scratch_bytes" "scratch_ptr")
+      (list "RtKernel"
+            "bx" "by" "bz" "code_sha" "configured_max_dyn_smem" "dl_handle" "ht_pos_plus1" "id" "in_use"
+            "is_ptx" "naliases" "name" "smem_bytes" "static_smem_bytes")
+      (list "RtKimiState"
+            "mod")
+      (list "RtKvQuantState"
+            "n_sws" "sws")
+      (list "RtKvqStreamWs"
+            "stream" "ws" "ws_bytes")
+      (list "RtL3pp"
+            "W" "ev[0]" "mod" "part" "per")
+      (list "RtL4State"
+            "mod")
+      (list "RtLlama3Model"
+            "batch" "control" "control_ev[0]" "final_norm" "kernels.mod" "layer[0].compute[0]"
+            "layer[0].norm[0]" "logits_handle" "ov_ev[0]" "ov_stream" "pg_id" "pp" "shape.dh" "shape.dim"
+            "shape.heads" "shape.kv" "shape.layers" "shape.vocab" "step_graph" "timing[0][0]" "world" "x")
+      (list "RtMigState"
+            "pages_reclaimed")
+      (list "RtMlaState"
+            "mod")
+      (list "RtMwState"
+            "mod")
+      (list "RtOmniState"
+            "mod")
+      (list "RtOtState"
+            "mod")
+      (list "RtPaStreamWs"
+            "stream" "ws" "ws_bytes")))
+
+  ;; Fields, second part.
+  (def- m21-fields-b () -> (list (list str))
+    (list
+      (list "RtPagedAttnState"
+            "n_sws" "sws")
+      (list "RtPlanCgBuf"
+            "dev_ptr")
+      (list "RtPlanMmapCache"
+            "plan_id")
+      (list "RtPlanOp"
+            "dims" "dscratch" "dtype" "kind")
+      (list "RtQ3EpState"
+            "mod")
+      (list "RtQ3VlState"
+            "mod")
+      (list "RtScale8Mod"
+            "ctx" "mod")
+      (list "RtSlot"
+            "dev_ptr" "dtype" "numel")
+      (list "RtTbeFastBwdArgs"
+            "B" "D" "R" "T" "acc" "bo" "dout" "eps" "idx" "inv_d" "lr" "ro" "w")
+      (list "RtTbeFastFns"
+            "heads" "hist" "keys" "long4" "owner" "scan" "scatter" "upd4")
+      (list "RtTtsState"
+            "mod")
+      (list "RtWhisperState"
+            "mod")
+      (list "struct stat"
+            "st_dev" "st_ino")
+      (list "struct dirent"
+            "d_name")
+      (list "RtAnnIndex"
+            "in_use")
+      (list "PqReader"
+            "id")
+      (list "RtStSideSlot"
+            "state")
+      (list "RtDynEmb"
+            "in_use")
+      (list "RtDlPlanStats"
+            "cg_captured" "cg_captures" "cg_replays")
+      (list "RtSigbusChain"
+            "next")
+      (list "siginfo_t"
+            "si_code" "si_signo" "si_addr")
+      (list "struct sigaction"
+            "sa_flags" "sa_mask" "sa_sigaction")
+      (list "g_dg_pending"
+            "gen" "on" "pg")
+      (list "g_ep8t"
+            "a2a_bytes" "a2a_calls" "a2a_ms" "mod" "owner" "plans[0].c_local_x" "plans[0].c_local_x.ptr"
+            "plans[0].c_recv" "plans[0].c_recv.ptr" "plans[0].has_cache" "plans[0].has_comm_cache"
+            "plans[0].valid")
+      (list "g_fx"
+            "cuMemFreeHost" "dbuf" "enabled" "hbuf" "hbuf_pinned" "mod" "vd_host")
+      (list "g_kvx"
+            "async_pending" "ctx" "mod" "owner" "ready" "stage_buf" "stage_cap")
+      (list "g_nccl"
+            "dl_handle" "loaded" "ncclAllGather" "ncclCommAbort" "ncclCommDestroy")
+      (list "g_nccl_p2p"
+            "bf16_cast_mod" "ctrl_host[0]" "cuMemHostUnregister" "cuStreamQuery" "cu_dl_handle" "cu_tried"
+            "dev_gen[0]" "ncclCommAbort" "p2p_mod" "tried")
+      (list "g_nccl_pack"
+            "cuMemFreeHost" "dev_desc" "host_desc" "host_pinned" "mod" "owner" "tried" "unsafe" "usable")
+      (list "g_osg"
+            "cuMemFreeHost" "cuMemHostUnregister")
+      (list "DistPreflight"
+            "op_code")))
+
+  ;; Fields of the session state.
+  (def- m21-fields-rt () -> (list (list str))
+    (list
+      (list "RtState"
+            "ackpt_state" "active_handles" "cgraphs" "colred_eager_ws" "colred_ev" "colred_ev_pending"
+            "cu.aux_ev_join" "cu.aux_forked" "cu.aux_saved_stream" "cu.aux_stream" "cu.awq_qw_alloc"
+            "cu.awq_qw_buf" "cu.awq_qz_alloc" "cu.awq_qz_buf" "cu.awq_sc_alloc" "cu.awq_sc_buf"
+            "cu.awq_xperm_alloc" "cu.awq_xperm_buf" "cu.cap_origin_sid" "cu.cap_origin_stream"
+            "cu.cap_rejoin_ev" "cu.capture_stuck" "cu.capturing_gid" "cu.ctx" "cu.cuCtxSetCurrent"
+            "cu.cuEventCreate" "cu.cuEventDestroy_v2" "cu.cuEventRecord" "cu.cuEventSynchronize"
+            "cu.cuFuncGetAttribute" "cu.cuGraphDestroy" "cu.cuGraphExecDestroy"
+            "cu.cuGraphInstantiateWithFlags" "cu.cuLaunchKernel" "cu.cuMemAlloc_v2" "cu.cuMemFree_v2"
+            "cu.cuMemcpyDtoH_v2" "cu.cuMemcpyHtoDAsync_v2" "cu.cuMemcpyHtoD_v2" "cu.cuMemsetD32Async"
+            "cu.cuMemsetD8Async" "cu.cuModuleLoadDataEx" "cu.cuModuleUnload" "cu.cuStreamCreate"
+            "cu.cuStreamDestroy_v2" "cu.cuStreamEndCapture" "cu.cuStreamGetCaptureInfo_v2"
+            "cu.cuStreamSynchronize" "cu.cuThreadExchangeStreamCaptureMode" "cu.deferred_private_ws_head"
+            "cu.deferred_private_ws_tail" "cu.dl_handle" "cu.ev_start" "cu.ev_stop" "cu.interact_bmm"
+            "cu.interact_bmm_teardown" "cu.is_capturing" "cu.is_mock" "cu.loaded" "cu.lora_fn" "cu.lora_mod"
+            "cu.lora_scratch" "cu.max_smem_per_block_optin" "cu.nvfp4_aux_stream" "cu.nvfp4_deq_done[0]"
+            "cu.restore_quarantine_slot" "cu.stream" "cu.sv_gemv_off" "cu.sv_mod" "cu.sv_tc_all"
+            "cu.sv_tc_off" "cu_pool_len" "cublas" "cublas.cublasDestroy_v2" "cublas.cublasGemmEx"
+            "cublas.cublasSetMathMode" "cublas.cublasSetWorkspace_v2" "cublas.handle" "cublas.loaded"
+            "cublas.n_ws" "cublas.ws[0].ptr" "cublas.ws[0].stream" "cublas.ws[1].ptr" "cublas.ws[1].stream"
+            "cublas.ws[2].ptr" "cublas.ws[2].stream" "cublaslt" "dir_fd" "dlpack_pool_ev"
+            "dlpack_pool_ev_pending" "dlpack_saved_stream" "dlpack_stream_active" "ds_state" "is_cuda"
+            "kernel_bump" "kernel_count" "kernel_free_top" "kernel_ht" "kernel_ht_used" "kernels" "km_state"
+            "l4_state" "live_cgraph_count" "live_plan_cgraph_count" "llama3_model" "lock_fd" "mig_state"
+            "mw_state" "mx_state" "omni_state" "ot_state" "plan_async_maybe" "plan_mmap" "plans" "poisoned"
+            "q3ep_state" "q3vl_state" "scale8_state" "sm_arch" "streams_state" "tts_state" "wh_state"
+            "session_dir" "plan_warmup_dry")))
+
+  ;; Constants, globals, types, functions and thread-locals of the staging-lifetime probe.
+  (def- fx-keys () -> (list str)
+    (append (list "DT_F32" "RT_CUDA_ERROR_NOT_READY" "RT_FX_HDR" "CLOCK_MONOTONIC" "&g_ffi_ctxs" "&g_dist_groups" "&g_dgraph" "&g_fx" "&g_dg"
+                  "&g_nccl" "&g_nccl_p2p" "&g_ffi_live_count" "fn:rt_fx_exchange" "fn:rt_make_handle" "tls:g_wire_st" "tls:g_rt_reg_owner")
+            (wrap "sizeof(" (list "g_ffi_ctxs" "g_dist_groups" "g_dgraph" "g_fx" "g_dg" "g_ffi_live_count" "RtState" "RtCudaStreamsState" "RtSlot"
+                                  "FfiCtxSlot" "RtDistGroup" "DistPreflight" "RtFxHdr") ")")))
+
+  ;; Fields of the staging-lifetime probe.
+  (def- fx-fields () -> (list (list str))
+    (list
+      (list "RtState"
+            "streams_state" "is_cuda" "has_user_streams" "slots" "active_handles" "last_new_slot" "poisoned" "cu.loaded" "cu.stream"
+            "cu.cuStreamSynchronize" "cu.cuStreamDestroy_v2" "cu.cuMemAlloc_v2" "cu.cuMemFree_v2" "cu.cuMemsetD32Async"
+            "cu.cuMemcpyHtoDAsync_v2" "cu.cuMemcpyDtoHAsync_v2" "cu.cuMemcpyDtoDAsync_v2" "cu.cuLaunchKernel" "cu.cuEventCreate"
+            "cu.cuEventRecord" "cu.cuEventSynchronize" "cu.cuEventDestroy_v2" "cu.cuStreamWaitEvent" "cu.cuStreamBeginCapture_v2"
+            "cu.cuStreamEndCapture" "cu.cuGraphInstantiateWithFlags" "cu.cuGraphLaunch" "cu.cuGraphDestroy" "cu.cuGraphExecDestroy"
+            "cu.cuModuleUnload" "cu.cuStreamIsCapturing")
+      (list "RtCudaStreamsState"
+            "cuStreamWaitEvent" "default_stream" "stream_used" "streams")
+      (list "RtSlot"
+            "in_use" "gen" "is_cuda" "dtype" "numel" "nbytes" "alloc_bytes" "dev_ptr")
+      (list "FfiCtxSlot"
+            "in_use" "session_id" "handle" "st")
+      (list "RtDistGroup"
+            "active" "is_nccl" "pg_id" "world_size" "owner" "send_fd" "recv_fd" "timeout_ms" "fx_graph_ok" "nccl_comm" "fx_inline_max"
+            "fx_mode_cap" "aborted")
+      (list "DistPreflight"
+            "op_code" "seq_num")
+      (list "RtFxHdr"
+            "block_cap" "flags" "pf" "trust_hash" "trust_n" "inline_req" "trust_req" "audit_n" "audit_hash" "audit_req" "graph_req" "os_host")
+      (list "g_fx"
+            "syms" "enabled" "inline_env" "cuMemHostAlloc" "cuMemFreeHost" "cuMemHostGetDevicePointer" "mod" "fn_stage" "dbuf" "hbuf"
+            "hbuf_mapped")
+      (list "g_dg"
+            "tried" "env" "cuEventRecordWithFlags")
+      (list "g_nccl"
+            "loaded" "ncclAllGather" "ncclAllReduce" "ncclCommAbort")
+      (list "g_nccl_p2p"
+            "tried" "cu_tried" "ncclCommAbort" "cuStreamQuery" "cuEventQuery")))
+
+  ;; Prefixes and suffixes every name.
+  (def- wrap ((pre str) (xs (list str)) (post str)) -> (list str)
+    (if (null xs) nil (cons (cat pre (car xs) post) (wrap pre (cdr xs) post))))
+
+  ;; "root.path" for every row (root path...).
+  (def- paths ((rows (list (list str)))) -> (list str)
+    (if (null rows) nil (append (wrap (cat (car (car rows)) ".") (cdr (car rows)) "") (paths (cdr rows)))))
+
+  ;; Keys of table nm: "NAME" for a constant, "root.path" for a field, "sizeof(X)", "&global", "fn:function", "tls:variable".
+  (def names-of ((nm str)) -> (list str)
+    (cond
+      ((equal nm "m21")
+       (append (m21-consts) (wrap "&" (append (m21-addrs) (m21-hook-words)) "")
+               (wrap "sizeof(" (append (m21-sizes) (m21-hook-words)) ")") (wrap "fn:" (append (m21-fns) (m21-hook-fns)) "")
+               (paths (m21-fields-a)) (paths (m21-fields-b)) (paths (m21-fields-rt))
+               (list "tls:g_rt_reg_owner" "tls:g_wire_st" "tls:g_rt_sigbus_tls_depth")))
+      ((equal nm "fx-lifetime") (append (fx-keys) (paths (fx-fields))))
+      (t (error (cat "no bridge table is named " nm))))))

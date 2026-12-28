@@ -1,8 +1,8 @@
 ;;; tests/ml/rt_cuda/m21_rt_guard_kit.aln
 ;;; Signal, temp-file, thread and fork helpers of the m21 guard suite (tests/ml/rt_cuda/m21_rt_guard_cabi_test.aln).
-;;; The C shim keeps only what an Alien object cannot do: SIGBUS handlers that record the delivery (one returns, one leaves
-;;; through siglongjmp), the sigsetjmp probe, three pthread bodies, and acquire / release access to the control words those share
-;;; with this suite. Dispositions, faults, children and verdicts are here.
+;;; tests/ml/w31_pure_drivers/m21_hooks.als keeps what must run without the Alien runtime: SIGBUS handlers that record the delivery
+;;; (one returns, one leaves through siglongjmp), the setjmp probe, three pthread bodies, and acquire / release access to the control
+;;; words those share with this suite. Dispositions, faults, children and verdicts are here.
 
 (module m21_rt_guard_kit
   (import str :as s)
@@ -62,7 +62,7 @@
   ;; Puts a struct sigaction returned by act-set! back.
   (def act-restore! ((old int)) -> any (!io !ffi) (check! (= (g-sigaction (kc "SIGBUS") old 0) 0) "sigaction(SIGBUS) restore"))
 
-  ;; Installs shim handler c6b_<nm> as the host's SA_SIGINFO handler with extra flags fl; returns the replaced action.
+  ;; Installs handler c6b_<nm> as the host's SA_SIGINFO handler with extra flags fl; returns the replaced action.
   (def host-act! ((nm str) (fl i64) (usr1 bool)) -> int (!io !ffi) (act-set! (act-new (hk nm) (+ (kc "SA_SIGINFO") fl) usr1)))
 
   ;; Sets SIGBUS to SIG_DFL.
@@ -118,7 +118,7 @@
       (fset! si "siginfo_t.si_code" (kc "BUS_MCEERR_AO"))
       (g-syscall (kc "SYS_rt_tgsigqueueinfo") (g-getpid) (g-syscall (kc "SYS_gettid") 0 0 0 0) sig si)))
 
-  ;; Acquire load of control word g_c6b_bus_<nm>, which the shim's threads and signal handlers access atomically.
+  ;; Acquire load of control word g_c6b_bus_<nm>, which the threads and signal handlers access atomically.
   (def word ((nm str)) -> i64 (!io !ffi) (g-load (gaddr (cat "g_c6b_bus_" nm))))
 
   ;; Release store to control word g_c6b_bus_<nm>.
@@ -267,7 +267,7 @@
 
   ;; --- Threads and children --------------------------------------------------------------------------------------
 
-  ;; Starts shim thread body c6b_<nm> with argument arg and returns its pthread_t.
+  ;; Starts thread body c6b_<nm> with argument arg and returns its pthread_t.
   (def thread-start! ((nm str) (arg i64)) -> int (!io !ffi)
     (let ((c (scratch! 8 "pthread_t")))
       (check! (= (g-pthread-create c 0 (hk nm) arg) 0) (cat "pthread_create " nm))
@@ -276,7 +276,7 @@
   ;; Joins a thread-start! thread.
   (def thread-join! ((th int)) -> any (!io !ffi) (check! (= (g-pthread-join th 0) 0) "pthread_join"))
 
-  ;; Writes the shim threads' control word.
+  ;; Writes the threads' control word.
   (def bus-state! ((v i64)) -> any (!io !ffi) (word! "state" v))
 
   ;; Yields until control word nm is at least v; false after n yields.

@@ -1,7 +1,7 @@
 ;;; tests/ml/rt_cuda/m21_rt_cuda_w31d_kit.aln
 ;;; Shared helpers for the Pure-Alien port of st_w31d_cuda_ws_invariants (ext/ml/alien_ml_rt_lib.c): the W31D session context,
 ;;; the PA / KVQ / LoRA capture-scratch entry points, the tracked cuMemAlloc_v2 / cuMemFree_v2 record queries and resets over
-;;; the m21 shim's raw allocation log, and exact per-verb RPC assertion helpers. Verdicts stay in the part modules.
+;;; the driver hooks' raw allocation log, and exact per-verb RPC assertion helpers. Verdicts stay in the part modules.
 
 (module m21_rt_cuda_w31d_kit
   (import str :as s)
@@ -59,7 +59,7 @@
   ;; Zeroes each named int / bool global.
   (def- reset-ints! ((ns (list str))) -> any (!io !ffi) (if (null ns) nil (progn (gi! (car ns) 0) (reset-ints! (cdr ns)))))
 
-  ;; Saves rt's cuMemAlloc_v2 / cuMemFree_v2 and routes them through the shim's tracked allocator.
+  ;; Saves rt's cuMemAlloc_v2 / cuMemFree_v2 and routes them through the driver hooks' tracked allocator.
   (def track-install! ((rt int)) -> any (!io !ffi)
     (gptr! "g_c6b_w31d_orig_alloc" (sth rt "cu.cuMemAlloc_v2"))
     (gptr! "g_c6b_w31d_orig_free" (sth rt "cu.cuMemFree_v2"))
@@ -174,7 +174,7 @@
   (def- dn-loop ((ps (list int)) (m any)) -> bool
     (cond ((null ps) t) ((= (car ps) 0) nil) ((map-has m (car ps)) nil) (t (dn-loop (cdr ps) (map-put m (car ps) t)))))
 
-  ;; Creates a cuda session on the shim's synthetic allocator (counted frees, never touching mock memory) with PA (and KVQ when
+  ;; Creates a cuda session on the driver hooks' synthetic allocator (counted frees, never touching mock memory) with PA (and KVQ when
   ;; want-kv) pre-initialized; when warm, one 64 KiB PA / KVQ workspace is also allocated outside capture.
   (def synth-session! ((want-kv bool) (warm bool)) -> W31dCx (!io !ffi)
     (let ((st (ffi-create "cuda" 0)) (ec (scratch! 64 "w31d ec")) (eb (scratch! 256 "w31d eb")))

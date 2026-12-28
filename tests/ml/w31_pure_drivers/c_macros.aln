@@ -1,0 +1,127 @@
+;;; tests/ml/w31_pure_drivers/c_macros.aln
+;;; Object-like macros of a C source as `cc -E -dM` prints them, with a small evaluator for integer constant expressions. Two
+;;; different definitions of one name are an error, and so is a macro that expands to itself through others. bridge_selftest.aln
+;;; checks both.
+
+(module c_macros
+  (import str :as s)
+  (export read-macros macro-int member-spelling)
+
+  ;; True for a whitespace byte: space, tab, newline, vertical tab, form feed or carriage return.
+  (def- space? ((c i64)) -> bool (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
+
+  ;; Offset of the first byte of ln from i that is not whitespace, or its end.
+  (def- past-space ((ln str) (i i64)) -> i64 (if (and (fx< i (len ln)) (space? (byte ln i))) (past-space ln (fx+ i 1)) i))
+
+  ;; End of the macro name at i: whitespace, the parenthesis of a function-like macro, or the end of ln.
+  (def- name-end ((ln str) (i i64)) -> i64
+    (if (or (fx>= i (len ln)) (space? (byte ln i)) (fx= (byte ln i) 40)) i (name-end ln (fx+ i 1))))
+
+  ;; Adds the "#define NAME VALUE" lines of ls to acc; function-like macros are left out. A name that acc or ls defines differently
+  ;; is an error, whichever kind it is.
+  (def read-macros ((ls (list str)) (acc (map str str))) -> (map str str) (read-lines ls acc (map)))
+
+  ;; read-macros, where seen maps each name to the text that followed it.
+  (def- read-lines ((ls (list str)) (acc (map str str)) (seen (map str str))) -> (map str str)
+    (if (null ls) acc
+      (let* ((ln (car ls)) (i (if (s/starts-with ln "#define") (past-space ln 7) 0)) (j (if (fx> i 7) (name-end ln i) i)))
+        (if (fx= i j) (read-lines (cdr ls) acc seen)
+          (let* ((nm (sub ln i j)) (rest (sub ln j (len ln)))
+                 (known (map-get-or seen nm (let ((v (map-get-or acc nm nil))) (if (null v) nil (cat " " v))))))
+            (if (or (null known) (same-text? known rest)) nil
+              (error (cat "conflicting definitions of macro " nm ": '" (s/trim known) "' and '" (s/trim rest) "'")))
+            (read-lines (cdr ls) (if (paren? rest) acc (put acc nm (s/trim rest))) (put seen nm rest)))))))
+
+  ;; True when a and b differ at most in the amount of whitespace, which C allows in a repeated definition.
+  (def- same-text? ((a str) (b str)) -> bool (and (equal (paren? a) (paren? b)) (equal (s/split-ws a) (s/split-ws b))))
+  ;; True for the text after the name of a function-like macro.
+  (def- paren? ((x str)) -> bool (and (not (equal x "")) (fx= (byte x 0) 40)))
+
+  ;; True for a byte of an identifier or number.
+  (def- word? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+  ;; End of the word at i.
+  (def- word-end ((e str) (i i64)) -> i64 (if (and (fx< i (len e)) (word? (byte e i))) (word-end e (fx+ i 1)) i))
+
+  ;; Tokens of e from i: words, "<<", ">>" and single characters.
+  (def- tokens ((e str) (i i64)) -> (list str)
+    (cond
+      ((fx>= i (len e)) nil)
+      ((space? (byte e i)) (tokens e (fx+ i 1)))
+      ((word? (byte e i)) (let ((j (word-end e i))) (cons (sub e i j) (tokens e j))))
+      (t (let* ((two (and (fx< (fx+ i 1) (len e)) (fx= (byte e i) (byte e (fx+ i 1))) (or (fx= (byte e i) 60) (fx= (byte e i) 62))))
+                (j (fx+ i (if two 2 1))))
+           (cons (sub e i j) (tokens e j))))))
+
+  ;; Digits [i, n) of w in base b, or nil.
+  (def- digits ((w str) (i i64) (n i64) (b i64) (acc int)) -> (? int)
+    (if (fx>= i n) acc
+      (let* ((c (byte w i)) (d (cond ((fx<= c 57) (fx- c 48)) ((fx>= c 97) (fx- c 87)) (t (fx- c 55)))))
+        (if (or (fx< d 0) (fx>= d b)) nil (digits w (fx+ i 1) n b (+ (* acc b) d))))))
+
+  ;; Value of an integer literal with an optional u / l suffix, or nil.
+  (def- literal ((w str)) -> (? int)
+    (let ((n (without-suffix w (len w))))
+      (cond ((or (fx= n 0) (fx> (byte w 0) 57)) nil)
+            ((and (fx> n 2) (fx= (byte w 0) 48) (fx= (fxor (byte w 1) 32) 120)) (digits w 2 n 16 0))
+            ((fx= (byte w 0) 48) (digits w 0 n 8 0))
+            (t (digits w 0 n 10 0)))))
+
+  ;; Length of w's first n bytes without trailing u and l letters.
+  (def- without-suffix ((w str) (n i64)) -> i64
+    (if (and (fx> n 1) (or (fx= (fxor (byte w (fx- n 1)) 32) 117) (fx= (fxor (byte w (fx- n 1)) 32) 108))) (without-suffix w (fx- n 1)) n))
+
+  ;; Value and remaining tokens; every parse step fails closed with nil.
+  (struct Val (v int) (rest (list str)))
+
+  ;; Binding strength of a binary operator, 0 for anything else.
+  (def- strength ((op str)) -> i64
+    (cond ((equal op "*") 5) ((or (equal op "+") (equal op "-")) 4) ((or (equal op "<<") (equal op ">>")) 3)
+          ((equal op "&") 2) ((equal op "|") 1) (t 0)))
+
+  ;; Applies op to two nonnegative or signed 64-bit operands.
+  (def- apply-op ((op str) (a int) (b int)) -> int
+    (cond ((equal op "*") (* a b)) ((equal op "+") (+ a b)) ((equal op "-") (- a b)) ((equal op "<<") (* a (u64-shl 1 b)))
+          ((equal op ">>") (u64-shr a b)) ((equal op "&") (u64-and a b)) (t (u64-or a b))))
+
+  ;; Parses a primary: literal, name, parenthesis or minus. The UINT64_C family only adds a suffix, so its name is skipped.
+  (def- primary ((ts (list str)) (look (fn (str) (? int)))) -> (? Val)
+    (cond
+      ((null ts) nil)
+      ((equal (car ts) "(")
+       (let ((r (binary (cdr ts) look 1))) (if (or (null r) (null (val-rest r)) (not (equal (car (val-rest r)) ")"))) nil (make-val (val-v r) (cdr (val-rest r))))))
+      ((equal (car ts) "-") (let ((r (primary (cdr ts) look))) (if (null r) nil (make-val (- 0 (val-v r)) (val-rest r)))))
+      ((and (or (s/starts-with (car ts) "UINT") (s/starts-with (car ts) "INT")) (s/ends-with (car ts) "_C")) (primary (cdr ts) look))
+      (t (let ((v (or (literal (car ts)) (look (car ts))))) (if (null v) nil (make-val v (cdr ts)))))))
+
+  ;; Precedence climbing from operators of strength lo.
+  (def- binary ((ts (list str)) (look (fn (str) (? int))) (lo i64)) -> (? Val)
+    (let ((a (primary ts look))) (if (null a) nil (climb a look lo))))
+
+  ;; Extends left operand a while the next operator binds at least as strongly as lo.
+  (def- climb ((a Val) (look (fn (str) (? int))) (lo i64)) -> (? Val)
+    (let* ((ts (val-rest a)) (p (if (null ts) 0 (strength (car ts)))))
+      (if (or (fx= p 0) (fx< p lo)) a
+        (let ((b (binary (cdr ts) look (fx+ p 1))))
+          (if (null b) nil (climb (make-val (apply-op (car ts) (val-v a) (val-v b)) (val-rest b)) look lo))))))
+
+  ;; Value of name nm: a macro whose expansion is an integer constant expression, else what enumerator returns for it, else nil. A
+  ;; macro defined as its own name stands for the enumerator, as in libc headers; any longer cycle is an error.
+  (def macro-int ((ms (map str str)) (enumerator (fn (str) (? int))) (nm str)) -> (? int) (expand ms enumerator nm nil))
+
+  ;; macro-int inside the expansions of the macros open, innermost first.
+  (def- expand ((ms (map str str)) (enumerator (fn (str) (? int))) (nm str) (open (list str))) -> (? int)
+    (let ((e (map-get-or ms nm nm)))
+      (cond ((equal e nm) (enumerator nm))
+            ((not (null (member nm open))) (error (cat "macro expansion cycle: " (string-join (reverse (cons nm open)) " -> "))))
+            (t (let ((r (binary (tokens e 0) (lambda ((w str)) -> (? int) (expand ms enumerator w (cons nm open))) 1)))
+                 (if (or (null r) (not (null (val-rest r)))) nil (val-v r)))))))
+
+  ;; Member path that field name nm stands for: libc headers spell some members as macros.
+  (def member-spelling ((ms (map str str)) (nm str)) -> str
+    (let ((e (map-get-or ms nm ""))) (if (and (not (equal e "")) (dotted? e 0)) e nm)))
+
+  ;; True when e from i is only words and dots.
+  (def- dotted? ((e str) (i i64)) -> bool
+    (or (fx>= i (len e)) (and (or (word? (byte e i)) (fx= (byte e i) 46)) (dotted? e (fx+ i 1))))))

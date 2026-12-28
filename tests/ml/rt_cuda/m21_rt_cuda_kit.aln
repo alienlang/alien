@@ -1,16 +1,17 @@
 ;;; tests/ml/rt_cuda/m21_rt_cuda_kit.aln
 ;;; Shared Pure-Alien helper kit for the Wave C6B mock-CUDA rt_lib C-ABI suites (tests/ml/rt_cuda/m21_rt_cuda_*_cabi_test.aln).
-;;; It wraps libc, the public libalien_ml_rt C ABI and the m21 whitebox shim (bridge table lookups, thin forwarders over
-;;; static ext/ml internals, driver-hook globals) so every suite part module shares one fail-closed assertion helper, one
-;;; field accessor set and one family of exact per-verb V1 reply parsers. No oracle or verdict lives in the C shim.
+;;; It wraps libc, the public libalien_ml_rt C ABI and the m21 whitebox bridge (names of static ext/ml internals resolved by
+;;; tests/ml/w31_pure_drivers/bridge_table.aln, and the driver-hook words of m21_hooks.als) so every suite part module shares one
+;;; fail-closed assertion helper, one field accessor set and one family of exact per-verb V1 reply parsers.
 
 (module m21_rt_cuda_kit
   (import str :as s)
+  (import bridge_access :as ba)
   (export check! k szof gaddr hk cfn kc fget fgets fgeti fset! faddr fptr fptr! elem gi gi! gu64 gu64! gptr gptr!
           sth stf stf! stb rd wr! alloc! free! zero! copy! cmp-bytes cs cstr-new! write-cstr! toks-new
           mutex-lock! mutex-unlock! anon-map anon-unmap enter-fix-dir!
           getenv-str setenv! unsetenv! drv-open drv-load drv-self drv-sym drv-close exec-true! c-alarm shared-new shared-free fork!
-          wait-child ffi-session-id
+          wait-child tls-addr errno-cell lock-was-reset! heap-used ffi-session-id
           op!
           call0-i64 call1-i32 call1-void call2-i32 call-deleter call-ctx-set call-ctx-get
           last-err clear-last-err! ffi-create ffi-gpu-create ffi-destroy ffi-upload ffi-upload-f32 ffi-download
@@ -79,40 +80,114 @@
             ((st c-ptr) (nm c-str) (bx u32) (by u32) (bz u32) (smem u32) (ptx c-ptr) (n u64) (okid c-ptr)) -> i32)
   (extern-c x-dlp-set-stream "alien_ml_dlpack_set_stream" ((st c-ptr) (s u64)) -> i32)
 
-  ;; Whitebox bridge table and the locking / binding forwarders of the m21 shim.
-  (extern-c x-wb-k "c6b_k" ((nm c-str)) -> u64)
-  (extern-c x-wb-lock "c6b_ffi_lock" () -> void)
-  (extern-c x-wb-unlock "c6b_ffi_unlock" () -> void)
-  (extern-c x-wb-find-rt "c6b_find_rt" ((h c-ptr)) -> c-ptr)
-  (extern-c x-wb-bind "c6b_bind_cuda" ((st c-ptr)) -> i32)
-  (extern-c x-wb-unbind "c6b_unbind_cuda" ((st c-ptr)) -> void)
-  (extern-c x-owner-get "c6b_owner_get" () -> c-ptr)
-  (extern-c x-owner-set "c6b_owner_set" ((p c-ptr)) -> void)
+  (extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c x-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+  (extern-c x-self "pthread_self" () -> u64)
+  (extern-c x-fclose "fclose" ((f c-ptr)) -> i32)
+
+  ;; Whitebox bridge table (c_bridge.als) and the host facts of the signal leaves (m21_hooks.als).
+  (extern-c x-wb-open "bridge_open" ((p c-ptr)) -> i64)
+  (extern-c x-bus-setup "c6b_bus_setup" ((sigbus i64) (usr1 i64) (code i64) (addr i64) (mutex c-ptr) (key i64) (depth i64))
+            -> i64)
 
   ;; Fail-closed assertion: prints the C selftest's "[FAIL] <what> (last_error=...)" line and aborts the suite at the first
   ;; failure (later checks often dereference handles or driver state the failed one guarded, and M5 checks run on actors).
   (def check! ((ok bool) (msg str)) -> bool (!io !ffi)
     (if ok t (progn (print-err (cat "[FAIL] " msg " (last_error=" (last-err) ")")) (error msg))))
 
-  ;; Returns UINT64_MAX (2^64 - 1), the bridge table's "not registered" value.
+  ;; Returns UINT64_MAX (2^64 - 1).
   (def- umax () -> int (u64- 0 1))
 
-  ;; Looks up one bridge table entry, failing closed when the name is unregistered or does not fit a fixnum.
-  (def k ((nm str)) -> i64 (!io !ffi)
-    (let ((v (x-wb-k nm)))
-      (if (and (not (u64= v (umax))) (fixnump v)) v (progn (check! nil (cat "bridge table entry missing: " nm)) 0))))
+  ;; Loads the bridge table that the runner wrote for this binary (M21_BRIDGE) and tells the signal leaves about this host. It must
+  ;; run before the first lookup; the table lives until the process ends.
+  (def- bridge-load! () -> any (!io !ffi !fs-ro)
+    (let* ((path (or (getenv-str "M21_BRIDGE") "")) (tab (read-file path)) (p (x-malloc (len tab))))
+      (check! (and (not (= p 0)) (fx> (len tab) 16)) (cat "load bridge table " path))
+      (ffi-write-bytes p (len tab) tab)
+      (check! (> (x-wb-open p) 0) (cat "bridge table is empty: " path))
+      (let* ((mac (= (kc "HOST_DARWIN") 1)) (depth (ka "tls:g_rt_sigbus_tls_depth"))) ; the descriptor's address on Darwin
+        (x-bus-setup (kc "SIGBUS") (kc "SIGUSR1") (k "siginfo_t.si_code") (k "siginfo_t.si_addr") (gaddr "g_rt_sigbus_mu")
+                     (if mac (ffi-read-i64-fx depth 8) -1) (if mac (ffi-read-i64-fx depth 16) (- (tls-at depth) (x-self)))))))
+
+  ;; Address of the calling thread's copy of thread-local variable nm of the executable. ELF keeps the executable in TLS module 1;
+  ;; Darwin has a descriptor whose first word is the function that maps it to the address.
+  (def tls-addr ((nm str)) -> int (!io !ffi)
+    (let ((v (ka (cat "tls:" nm))))
+      (if (= (kc "HOST_DARWIN") 1) (call-c-fn (c-fn (c-ptr) -> c-ptr) (ffi-read-u64 v 0) v) (tls-at v))))
+
+  ;; __tls_get_addr of offset off in the executable's TLS block.
+  (def- tls-at ((off int)) -> int (!io !ffi)
+    (let* ((f (any-sym "__tls_get_addr")) (c (alloc! 2 8 "tls index")))
+      (check! (not (= f 0)) "__tls_get_addr not found")
+      (ffi-write-u64 c 0 1)
+      (ffi-write-u64 c 8 off)
+      (let ((p (call-c-fn (c-fn (c-ptr) -> c-ptr) f c))) (free! c) p)))
+
+  ;; Address of the calling thread's errno.
+  (def errno-cell () -> int (!io !ffi)
+    (let ((f (first-sym (list "__errno_location" "__error" "__errno"))))
+      (check! (not (= f 0)) "errno location function not found")
+      (call-c-fn (c-fn () -> c-ptr) f)))
+
+  ;; dlsym(RTLD_DEFAULT, nm): nm from any image of this process, or 0. RTLD_DEFAULT is -2 on Darwin and 0 elsewhere.
+  (def- any-sym ((nm str)) -> int (!io !ffi) (x-dlsym (if (= (kc "HOST_DARWIN") 1) (u64- 0 2) 0) nm))
+
+  ;; Address of the first of nms that this process defines, or 0.
+  (def- first-sym ((nms (list str))) -> int (!io !ffi)
+    (if (null nms) 0 (let ((p (any-sym (car nms)))) (if (= p 0) (first-sym (cdr nms)) p))))
+
+  ;; Tells ThreadSanitizer that mutex m was released: a fork() child frees a lock its parent held by overwriting it, which TSan
+  ;; cannot see. Does nothing in other builds.
+  (def lock-was-reset! ((m int)) -> any (!io !ffi)
+    (if (= (kc "C6B_TSAN") 0) nil
+      (let ((pre (any-sym "__tsan_mutex_pre_unlock")) (post (any-sym "__tsan_mutex_post_unlock")))
+        (check! (and (not (= pre 0)) (not (= post 0))) "TSan mutex annotations not found")
+        (call-c-fn (c-fn (c-ptr u32) -> i32) pre m 0)
+        (call-c-fn (c-fn (c-ptr u32) -> void) post m 0))))
+
+  ;; Bytes that malloc has handed out on its heaps (mmap'ed blocks excluded), or 0 when the C library has no malloc_info: the
+  ;; current heap size less every free chunk, from the totals at the end of the malloc_info report.
+  (def heap-used () -> int (!io !ffi)
+    (let ((info (any-sym "malloc_info")) (open-mem (any-sym "open_memstream")))
+      (if (or (= info 0) (= open-mem 0)) 0
+        (let* ((c (alloc! 2 8 "memstream cells")) (f (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) open-mem c (+ c 8)))
+               (_f (check! (not (= f 0)) "open_memstream")) (rc (call-c-fn (c-fn (i32 c-ptr) -> i32) info 0 f)) (_x (x-fclose f))
+               (text (ffi-read-str (ffi-read-u64 c 0) (ffi-read-i64-fx c 8))) (tail (last-heap-end text 0)))
+          (free! (ffi-read-u64 c 0))
+          (free! c)
+          (check! (= rc 0) "malloc_info")
+          (- (- (xml-size text tail "<system type=\"current\"") (xml-size text tail "<total type=\"fast\""))
+             (xml-size text tail "<total type=\"rest\""))))))
+
+  ;; Offset after the last </heap> of a malloc_info report.
+  (def- last-heap-end ((x str) (from i64)) -> i64
+    (let ((i (string-find x "</heap>" from))) (if (fx< i 0) from (last-heap-end x (fx+ i 7)))))
+
+  ;; The size attribute of the first element of x at or after from that starts with tag.
+  (def- xml-size ((x str) (from i64) (tag str)) -> i64 (!io !ffi)
+    (let* ((i (string-find x tag from)) (a (if (fx< i 0) -1 (string-find x " size=\"" i))) (z (if (fx< a 0) -1 (string-find x "\"" (fx+ a 7))))
+           (v (if (fx< z 0) nil (s/parse-int-strict (sub x (fx+ a 7) z)))))
+      (check! (not (null v)) (cat "malloc_info report has no " tag))
+      (if (null v) 0 v)))
+
+  ;; Looks up a constant, field offset or field width, all below 2^60. An unregistered name, or a larger value, ends the process with
+  ;; its own message: an error raised inside a driver hook would only make that hook return 0 to C.
+  (def k ((nm str)) -> i64 (!io !ffi) (ba/k-small nm))
+
+  ;; Looks up an address as an unsigned 64-bit value, because an ARM64 address may carry a tag in its top byte.
+  (def- ka ((nm str)) -> int (!io !ffi) (ba/k nm))
 
   ;; Returns sizeof(ty) for a registered C type or expression.
   (def szof ((ty str)) -> i64 (!io !ffi) (k (cat "sizeof(" ty ")")))
 
   ;; Returns the address of a registered C global.
-  (def gaddr ((nm str)) -> i64 (!io !ffi) (k (cat "&" nm)))
+  (def gaddr ((nm str)) -> int (!io !ffi) (ka (cat "&" nm)))
 
-  ;; Returns the address of a registered C function (a static ext/ml internal or a shim hook).
-  (def cfn ((nm str)) -> i64 (!io !ffi) (k (cat "fn:" nm)))
+  ;; Returns the address of a registered C function (a static ext/ml internal or a driver hook).
+  (def cfn ((nm str)) -> int (!io !ffi) (ka (cat "fn:" nm)))
 
-  ;; Returns the address of a registered shim hook function c6b_<nm>.
-  (def hk ((nm str)) -> i64 (!io !ffi) (cfn (cat "c6b_" nm)))
+  ;; Returns the address of a registered driver hook c6b_<nm>.
+  (def hk ((nm str)) -> int (!io !ffi) (cfn (cat "c6b_" nm)))
 
   ;; Returns a registered integer constant.
   (def kc ((nm str)) -> i64 (!io !ffi) (k nm))
@@ -288,7 +363,8 @@
 
   ;; Requires argv[1] (a private whitespace-free fixture dir from the m21 runner) and makes it the CWD, so fixture files
   ;; (the K3 mock log) land there.
-  (def enter-fix-dir! () -> any (!io !ffi)
+  (def enter-fix-dir! () -> any (!io !ffi !fs-ro)
+    (bridge-load!)
     (let ((av (sys-argv)))
       (check! (and (pairp av) (pairp (cdr av))) "private fixture dir argv required")
       (let ((d (car (cdr av))))
@@ -308,10 +384,16 @@
   ;; Flushes stdio and forks; returns the pid (0 in the child, negative on failure).
   (def fork! () -> i64 !ffi (progn (x-fflush 0) (x-fork)))
 
-  ;; Waits for pid (EINTR-safe) and returns its exit status (256 + signal when killed, -1 on wait failure).
-  (extern-c x-wait-child "c6b_wait_child" ((pid i32)) -> i32)
-  ;; Waits for a fork() child through the shim's EINTR-safe waitpid loop.
-  (def wait-child ((pid i64)) -> i64 !ffi (x-wait-child pid))
+  ;; Waits for pid, again after an interrupted call, and returns its exit status: 256 + signal when killed, -1 when the wait failed,
+  ;; -2 for any other state.
+  (def wait-child ((pid i64)) -> i64 (!io !ffi)
+    (let* ((c (alloc! 1 4 "wait status")) (en (errno-cell)) (ok (wait-loop pid c en)) (st (ffi-read-i32 c 0)) (sig (fxand st 127)))
+      (free! c)
+      (cond ((not ok) -1) ((= sig 0) (fxand (fxshr st 8) 255)) ((= sig 127) -2) (t (+ 256 sig)))))
+
+  ;; Repeats waitpid(pid, c, 0) while errno, at en, reports EINTR; true once it succeeds.
+  (def- wait-loop ((pid i64) (c int) (en int)) -> bool (!io !ffi)
+    (cond ((>= (x-waitpid pid c 0) 0) t) ((= (ffi-read-i32 en 0) (kc "EINTR")) (wait-loop pid c en)) (t nil)))
 
   ;; Calls a C function pointer long (*)(void).
   (def call0-i64 ((fp int)) -> int !ffi (call-c-fn (c-fn () -> i64) fp))
@@ -424,18 +506,19 @@
   ;; alien_ml_dlpack_set_stream(st, stream).
   (def dlp-set-stream ((st int) (s int)) -> i64 !ffi (x-dlp-set-stream st s))
 
-  ;; ffi_lock() / ffi_unlock() through the shim.
-  (def wb-lock () -> any !ffi (x-wb-lock))
+  ;; ffi_lock(): takes the FFI context table lock.
+  (def wb-lock () -> any (!io !ffi) (call-c-fn (c-fn () -> void) (cfn "ffi_lock")))
   ;; Releases the FFI context table lock.
-  (def wb-unlock () -> any !ffi (x-wb-unlock))
+  (def wb-unlock () -> any (!io !ffi) (call-c-fn (c-fn () -> void) (cfn "ffi_unlock")))
   ;; Returns the RtState of handle h (caller holds the lock), 0 when h is not live.
-  (def wb-find-rt ((h int)) -> int !ffi (x-wb-find-rt h))
+  (def wb-find-rt ((h int)) -> int (!io !ffi)
+    (let ((slot (call-c-fn (c-fn (c-ptr) -> c-ptr) (cfn "ffi_find_slot") h))) (if (= slot 0) 0 (fptr slot "FfiCtxSlot.st"))))
   ;; Returns the RtState of handle h under a short lock.
-  (def wb-raw-rt ((h int)) -> int !ffi (progn (x-wb-lock) (let ((r (x-wb-find-rt h))) (x-wb-unlock) r)))
+  (def wb-raw-rt ((h int)) -> int (!io !ffi) (progn (wb-lock) (let ((r (wb-find-rt h))) (wb-unlock) r)))
   ;; ffi_bind_cuda(rt) == RT_FFI_OK.
-  (def wb-bind ((rt int)) -> bool !ffi (= (x-wb-bind rt) 0))
+  (def wb-bind ((rt int)) -> bool (!io !ffi) (= (call-c-fn (c-fn (c-ptr) -> i32) (cfn "ffi_bind_cuda") rt) 0))
   ;; ffi_unbind_cuda(rt).
-  (def wb-unbind ((rt int)) -> any !ffi (x-wb-unbind rt))
+  (def wb-unbind ((rt int)) -> any (!io !ffi) (call-c-fn (c-fn (c-ptr) -> void) (cfn "ffi_unbind_cuda") rt))
 
   ;; Returns g_ffi_ctxs[0].st (the RtState of context slot 0; caller holds the FFI lock).
   (def ffi-slot0-rt () -> int (!io !ffi) (fptr (gaddr "g_ffi_ctxs") "FfiCtxSlot.st"))
@@ -463,16 +546,16 @@
   (def lt-graphs-live? ((rt int)) -> bool (!io !ffi)
     (not (= (call-c-fn (c-fn (c-ptr) -> u8) (cfn "rt_lt_graphs_live") rt) 0)))
 
-  ;; Reads the calling thread's _Thread_local g_rt_reg_owner (the shim accessor; a TLS address is not a bridge constant).
-  (def owner-get () -> int !ffi (x-owner-get))
+  ;; Reads the calling thread's g_rt_reg_owner.
+  (def owner-get () -> int (!io !ffi) (ffi-read-u64 (tls-addr "g_rt_reg_owner") 0))
 
   ;; Writes the calling thread's g_rt_reg_owner.
-  (def owner-set! ((p int)) -> any !ffi (x-owner-set p))
+  (def owner-set! ((p int)) -> any (!io !ffi) (ffi-write-u64 (tls-addr "g_rt_reg_owner") 0 p))
 
   ;; RPC scratch block: 1024-byte reply buffer at 0 and the reply-length cell at 1024.
   (def rb-new () -> int (!io !ffi) (scratch! 1040 "rpc buffers"))
 
-  ;; Allocates zeroed scratch that lives until release-scratch! (recorded in the shim's pointer-only arena storage).
+  ;; Allocates zeroed scratch that lives until release-scratch! (recorded in the bridge's pointer-only arena storage).
   (def scratch! ((sz i64) (what str)) -> int (!io !ffi)
     (let ((n (gi "g_c6b_arena_n")) (p (alloc! 1 sz what)))
       (check! (< n (/ (szof "g_c6b_arena") 8)) (cat "scratch arena full at " what))

@@ -7,11 +7,12 @@
 ;;;      (tests/ml/rt_cuda/m21_rt_cuda_mock_a.aln .. m21_rt_cuda_mock_e.aln)
 ;;;   4. st_cuda_mock_poison_and_guards              (tests/ml/rt_cuda/m21_rt_cuda_mock_f.aln)
 ;;;   5. st_multi_session_ext_ownership_cuda         (tests/ml/rt_cuda/m21_rt_cuda_mock_g.aln)
-;;; Linked by tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 whitebox shim and the context-tracking CUDA mock
-;;; (ALIEN_ML_ALLOW_MOCK=1, ALIEN_ML_CUDA_LIB). Every fixture, loop and oracle lives in Alien; the shim only exposes a name
+;;; Linked by tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 whitebox bridge and the context-tracking CUDA mock
+;;; (ALIEN_ML_ALLOW_MOCK=1, ALIEN_ML_CUDA_LIB). Every fixture, loop and oracle lives in Alien; the bridge only exposes a name
 ;;; table, thin forwarders and driver-mimic hooks that record raw observations.
 
 (import m21_rt_cuda_kit)
+(import m21_driver_hooks)
 (import m21_rt_cuda_mock_a)
 (import m21_rt_cuda_mock_b)
 (import m21_rt_cuda_mock_c)

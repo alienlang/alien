@@ -1,0 +1,127 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/w31_pure_drivers/dcn_traps.aln
+;;; Launches one wide DCN kernel with one bad argument, in a process of its own because the trap that must follow (status 719)
+;;; ends the CUDA context. Mode 0 passes good arguments and must succeed.
+
+(module dcn_traps
+  (import cuda_driver_api)
+  (export trap-ok?)
+
+  ;; One launch: grid, threads per block, dynamic shared bytes, and arguments.
+  (struct Shot (grid (vec i64)) (bx i64) (shared i64) (args (list int)))
+
+  ;; vs with v at position i, and with d added there.
+  (def- put-at ((vs (list int)) (i i64) (v int)) -> (list int) (if (= i 0) (cons v (cdr vs)) (cons (car vs) (put-at (cdr vs) (- i 1) v))))
+  ;; Adds d at position i.
+  (def- bump ((vs (list int)) (i i64) (d int)) -> (list int) (put-at vs i (+ (nth i vs) d)))
+
+  ;; s with other arguments, grid, block size or shared bytes.
+  (def- with-args ((s Shot) (as (list int))) -> Shot (make-shot (shot-grid s) (shot-bx s) (shot-shared s) as))
+  (def- with-grid ((s Shot) (x i64) (y i64) (z i64)) -> Shot (make-shot (vec x y z) (shot-bx s) (shot-shared s) (shot-args s)))
+  (def- with-bx ((s Shot) (bx i64)) -> Shot (make-shot (shot-grid s) bx (shot-shared s) (shot-args s)))
+  (def- with-shared ((s Shot) (n i64)) -> Shot (make-shot (shot-grid s) (shot-bx s) n (shot-args s)))
+  ;; s with argument i set to v, or changed by d.
+  (def- set-arg ((s Shot) (i i64) (v int)) -> Shot (with-args s (put-at (shot-args s) i v)))
+  (def- add-arg ((s Shot) (i i64) (d int)) -> Shot (with-args s (bump (shot-args s) i d)))
+
+  ;; A device block of n elements of w bytes plus 16, followed by its length.
+  (def- arr! ((c Cu) (n i64) (w i64)) -> (list int) !ffi (list (cu-alloc! c (+ (* n w) 16)) n))
+  ;; k such blocks.
+  (def- arrs! ((c Cu) (k i64) (n i64) (w i64)) -> (list int) !ffi (if (= k 0) nil (append (arr! c n w) (arrs! c (- k 1) n w))))
+
+  ;; No such mode.
+  (def- bad-mode ((what str) (mode i64)) -> Shot (error (cat "unknown " what " trap mode " (str mode))))
+
+  ;; Forward kernel; arguments a, b, bias, x0, res, out (and yb when tr) with their lengths, then M, N, K, all 128.
+  (def- forward-shot! ((c Cu) (tr bool) (mode i64)) -> Shot !ffi
+    (let* ((as (append (arrs! c 2 16384 2) (append (arr! c 128 4) (append (arrs! c 4 16384 2) (list 128 128 128)))))
+           (s (make-shot (vec 2 1 1) 128 0 (if tr as (drop-at as 12)))))
+      (cond ((= mode 0) s) ((= mode 1) (with-bx s 64)) ((= mode 2) (with-grid s 2 2 1)) ((= mode 3) (with-grid s 3 1 1))
+            ((= mode 4) (set-arg s (if tr 14 12) 0)) ((= mode 5) (add-arg s 1 -1)) ((= mode 6) (add-arg s 3 -1)) ((= mode 7) (add-arg s 5 -1))
+            ((= mode 8) (add-arg s 7 -1)) ((= mode 9) (add-arg s 9 -1)) ((= mode 10) (add-arg s 11 -1)) ((and tr (= mode 11)) (add-arg s 13 -1))
+            ((= mode 12) (add-arg s 0 1)) ((= mode 13) (add-arg s 4 2)) ((= mode 14) (with-grid s 2 1 2)) (t (bad-mode "forward" mode)))))
+  ;; vs without the block and length at position i.
+  (def- drop-at ((vs (list int)) (i i64)) -> (list int) (if (= i 0) (cdr (cdr vs)) (cons (car vs) (drop-at (cdr vs) (- i 1)))))
+
+  ;; Gradient kernel; arguments a, b, res, x0 (gprev when wg), dyprev and db with their lengths, then M, N, K.
+  (def- backward-shot! ((c Cu) (wg bool) (mode i64)) -> Shot !ffi
+    (let* ((as (append (arrs! c 6 16384 2) (append (arr! c 128 4) (list 128 128 128)))) (dy (if wg 10 8))
+           (s (make-shot (vec 2 1 1) 128 0 (if wg as (drop-at as 8)))))
+      (cond ((= mode 0) s) ((= mode 1) (with-bx s 64)) ((= mode 2) (with-grid s 3 1 1)) ((= mode 3) (add-arg s (+ dy 3) -1))
+            ((= mode 4) (add-arg s (+ dy 1) -1)) ((and wg (= mode 5)) (add-arg s 9 -1)) ((= mode 6) (add-arg s (+ dy 2) 2)) ((= mode 7) (add-arg s 0 1))
+            ((= mode 8) (with-grid s 2 2 1)) (t (bad-mode "gradient" mode)))))
+
+  ;; Fused f32 kernel; arguments a, b, bias, x0, res, out with their lengths, then M, N, K.
+  (def- f32-shot! ((c Cu) (mode i64)) -> Shot !ffi
+    (let* ((as (append (arrs! c 2 16384 4) (append (arr! c 128 4) (append (arrs! c 3 16384 4) (list 128 128 128)))))
+           (s (make-shot (vec 4 1 1) 128 0 as)))
+      (cond ((= mode 0) s) ((= mode 1) (with-bx s 64)) ((= mode 2) (with-grid s 5 1 1)) ((= mode 3) (add-arg s 1 -1)) ((= mode 4) (add-arg s 11 -1))
+            ((= mode 5) (with-grid s 4 2 1)) ((and (>= mode 6) (<= mode 11)) (set-arg s (* 2 (- mode 6)) 0)) ((= mode 12) (add-arg s 0 2))
+            (t (bad-mode "f32" mode)))))
+
+  ;; Clearing kernel for nb blocks; arguments are nb blocks with their lengths, then D. Four blocks are allocated either way.
+  (def- zero-shot! ((c Cu) (nb i64) (mode i64)) -> Shot !ffi
+    (let* ((as (arrs! c 4 512 4)) (s (make-shot (vec 1 1 1) 128 0 (if (= nb 4) (append as (list 512)) (list (nth 0 as) (nth 1 as) 512)))) (d (* 2 nb)))
+      (cond ((= mode 0) s) ((= mode 1) (with-bx s 64)) ((= mode 2) (with-grid s 2 1 1)) ((= mode 3) (add-arg s 1 -1))
+            ((and (= nb 4) (= mode 4)) (add-arg s 7 -1)) ((= mode 5) (set-arg s 0 0)) ((= mode 6) (add-arg s 0 2)) ((= mode 7) (set-arg s d 0))
+            ((and (= nb 4) (>= mode 8) (<= mode 10)) (set-arg s (* 2 (- mode 7)) 0)) (t (bad-mode "clearing" mode)))))
+
+  ;; Weight-gradient kernel over two row splits; arguments a, b, c, workspace with their lengths, then M, N, K. The splits are the
+  ;; grid's second dimension.
+  (def- weight-shot! ((c Cu) (mode i64)) -> Shot !ffi
+    (let* ((as (append (arrs! c 2 32768 2) (append (arr! c 16384 2) (append (arr! c 32768 4) (list 128 128 256)))))
+           (s (make-shot (vec 2 2 1) 128 73728 as)) (a (nth 0 as)))
+      (cond ((= mode 0) s) ((= mode 1) (with-bx s 64)) ((= mode 2) (with-shared s 49152)) ((= mode 3) (set-arg s 8 0)) ((= mode 4) (set-arg s 7 100))
+            ((= mode 5) (set-arg s 4 a)) ((= mode 6) (with-grid s 3 2 1)) ((= mode 7) (with-grid s 2 17 1)) ((= mode 8) (add-arg s 0 1))
+            ((= mode 9) (set-arg s 6 a)) ((= mode 10) (set-arg (set-arg (set-arg s 10 16777216) 1 2147483648) 3 2147483648)) ((= mode 11) (set-arg s 0 0))
+            ((= mode 12) (set-arg s 6 0)) (t (bad-mode "weight" mode)))))
+
+  ;; Reduction kernel; arguments workspace and c with their lengths, then M, N and the number of splits.
+  (def- reduce-shot! ((c Cu) (mode i64)) -> Shot !ffi
+    (let* ((as (append (arr! c 32768 4) (append (arr! c 16384 2) (list 128 128 2)))) (s (make-shot (vec 16 1 1) 128 0 as)))
+      (cond ((= mode 0) s) ((= mode 1) (with-grid s 8 1 1)) ((= mode 2) (set-arg s 1 100)) ((= mode 3) (set-arg s 6 0)) ((= mode 4) (set-arg s 6 17))
+            ((= mode 5) (set-arg s 2 (nth 0 as))) ((= mode 6) (set-arg s 0 0)) ((= mode 7) (set-arg s 2 0)) (t (bad-mode "reduction" mode)))))
+
+  ;; Four-layer blocks: for each layer in turn one block per element of ws, a list of (elements . bytes each).
+  (def- layers! ((c Cu) (ws (list (pair i64 i64))) (i i64)) -> (list (list int)) !ffi
+    (if (= i 4) nil (let ((l (layer! c ws))) (cons l (layers! c ws (+ i 1))))))
+  ;; One layer's blocks, each followed by its length.
+  (def- layer! ((c Cu) (ws (list (pair i64 i64)))) -> (list int) !ffi
+    (if (null ws) nil (let ((a (arr! c (car (car ws)) (cdr (car ws))))) (append a (layer! c (cdr ws))))))
+  ;; Block and length j of every layer.
+  (def- column ((ls (list (list int))) (j i64)) -> (list int)
+    (if (null ls) nil (cons (nth (* 2 j) (car ls)) (cons (nth (+ (* 2 j) 1) (car ls)) (column (cdr ls) j)))))
+
+  ;; Four-layer weight-gradient kernel; arguments a, b, c, workspace of layers 0 to 3 with their lengths (positions 0, 8, 16, 24),
+  ;; then M, N, K. It rejects outputs or workspaces that alias another layer's blocks.
+  (def- weight4-shot! ((c Cu) (mode i64)) -> Shot !ffi
+    (let* ((ls (layers! c (list (cons 32768 2) (cons 32768 2) (cons 16384 2) (cons 32768 4)) 0))
+           (as (append (column ls 0) (append (column ls 1) (append (column ls 2) (append (column ls 3) (list 128 128 256))))))
+           (s (make-shot (vec 2 2 4) 128 73728 as)))
+      (cond ((= mode 0) s) ((= mode 1) (with-grid s 2 2 3)) ((= mode 2) (set-arg s 23 100)) ((= mode 3) (add-arg s 28 4)) ((= mode 4) (set-arg s 18 (nth 16 as)))
+            ((= mode 5) (set-arg s 28 (nth 24 as))) ((= mode 6) (set-arg s 22 (+ (nth 0 as) 64))) ((= mode 7) (set-arg s 20 (+ (nth 24 as) 64)))
+            ((= mode 8) (set-arg s 6 0)) ((= mode 9) (set-arg s 30 0)) (t (bad-mode "four-layer weight" mode)))))
+
+  ;; Four-layer reduction kernel; arguments workspace and c of layers 0 to 3 with their lengths (positions 0, 8), then M, N and splits.
+  (def- reduce4-shot! ((c Cu) (mode i64)) -> Shot !ffi
+    (let* ((ls (layers! c (list (cons 32768 4) (cons 16384 2)) 0)) (as (append (column ls 0) (append (column ls 1) (list 128 128 2))))
+           (s (make-shot (vec 16 4 1) 128 0 as)))
+      (cond ((= mode 0) s) ((= mode 1) (with-grid s 16 3 1)) ((= mode 2) (set-arg s 7 100)) ((= mode 3) (set-arg s 12 (nth 8 as)))
+            ((= mode 4) (set-arg s 14 (+ (nth 0 as) 64))) ((= mode 5) (set-arg s 14 0)) ((= mode 6) (set-arg s 6 0)) (t (bad-mode "four-layer reduction" mode)))))
+
+  ;; Runs trap mode of the given kind on kernel nm: "forward", "train", "gradient", "gradient-nog", "f32", "zero4", "zero1", "weight",
+  ;; "reduce", "weight4" or "reduce4". The launch itself must be accepted; the trap is reported by the wait after it.
+  (def trap-ok? ((c Cu) (dir str) (kind str) (nm str) (mode i64)) -> bool (!io !ffi !fs-ro)
+    (let* ((f (cu-kernel! c dir nm))
+           (_a (if (or (equal kind "weight") (equal kind "weight4")) (cu-shared-bytes! c f 73728) t))
+           (s (cond ((equal kind "forward") (forward-shot! c nil mode)) ((equal kind "train") (forward-shot! c t mode))
+                    ((equal kind "gradient") (backward-shot! c t mode)) ((equal kind "gradient-nog") (backward-shot! c nil mode))
+                    ((equal kind "f32") (f32-shot! c mode)) ((equal kind "zero4") (zero-shot! c 4 mode)) ((equal kind "zero1") (zero-shot! c 1 mode))
+                    ((equal kind "weight") (weight-shot! c mode)) ((equal kind "reduce") (reduce-shot! c mode))
+                    ((equal kind "weight4") (weight4-shot! c mode)) ((equal kind "reduce4") (reduce4-shot! c mode))
+                    (t (error (cat "unknown trap kind " kind)))))
+           (rc (cu-launch c f (shot-grid s) (shot-bx s) (shot-shared s) (shot-args s)))
+           (weighty (or (equal kind "weight") (equal kind "reduce") (equal kind "weight4") (equal kind "reduce4")))
+           (src (if (and weighty (not (= rc 0))) 0 (cu-sync c))))
+      ;; The weight-gradient kernels may also refuse the launch with the trap status itself.
+      (if (if (= mode 0) (and (= rc 0) (= src 0)) (or (and (= rc 0) (= src 719)) (and weighty (= rc 719)))) t
+        (say-err (cat "TRAP CASE " kind " " (str mode) " FAILED: rc=" (str rc) " src=" (str src)))))))

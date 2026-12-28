@@ -3,9 +3,10 @@
 ;;; the W31D capture-scratch isolation, deferred private_ws, STREAM_FREE reclaim, poisoned-capture, stuck-capture (908 / 904)
 ;;; teardown, llama3 / NCCL / LoRA / cuBLAS / P2P deferral, and resource-free PLAN_FREE seals (Parts A .. P, R1 .. R13), split
 ;;; across tests/ml/rt_cuda/m21_rt_cuda_w31d_a.aln .. m21_rt_cuda_w31d_j.aln over tests/ml/rt_cuda/m21_rt_cuda_w31d_kit.aln. Linked by
-;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 whitebox shim and the context-tracking CUDA mock.
+;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 whitebox bridge and the context-tracking CUDA mock.
 
 (import m21_rt_cuda_kit)
+(import m21_driver_hooks)
 (import m21_rt_cuda_w31d_kit)
 (import m21_rt_cuda_w31d_a)
 (import m21_rt_cuda_w31d_b)

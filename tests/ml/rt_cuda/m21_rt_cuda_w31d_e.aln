@@ -9,7 +9,7 @@
   (import m21_rt_cuda_w31d_kit)
   (export w31d-part-j!)
 
-  ;; Saves rt's EndCapture / GetCaptureInfo / StreamSynchronize / LaunchKernel originals for the shim mimics.
+  ;; Saves rt's EndCapture / GetCaptureInfo / StreamSynchronize / LaunchKernel originals for the driver mimics.
   (def- save-cap-origs! ((rt int)) -> any (!io !ffi)
     (gptr! "g_c6b_w31d_orig_end_cap" (sth rt "cu.cuStreamEndCapture"))
     (gptr! "g_c6b_w31d_orig_get_cap" (sth rt "cu.cuStreamGetCaptureInfo_v2"))

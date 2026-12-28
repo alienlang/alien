@@ -1,0 +1,103 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/w31_pure_drivers/cuda_driver_api.aln
+;;; The CUDA Driver API entry points that the wide DCN driver uses, loaded from libcuda.so.1, and native host blocks. Any call
+;;; whose failure a check does not expect raises.
+
+(module cuda_driver_api
+  (export Cu cu-load cu-context! cu-close! cu-sync cu-alloc! cu-free! cu-upload! cu-download! cu-kernel! cu-shared-bytes! cu-launch
+          raw zeros drop! say-err)
+
+  (extern-c x-dlopen "dlopen" ((p c-str) (fl i32)) -> c-ptr)
+  (extern-c x-dlsym "dlsym" ((h c-ptr) (nm c-str)) -> c-ptr)
+  (extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+
+  ;; Entry points by address.
+  (struct Cu (init int) (device int) (ctx-create int) (ctx-destroy int) (ctx-sync int) (mod-load int) (mod-fn int) (mem-alloc int) (mem-free int)
+             (htod int) (dtoh int) (kernel-launch int) (fn-attr int))
+
+  ;; Fails closed when an allocation failed.
+  (def- got ((p int)) -> int (if (= p 0) (error "out of memory") p))
+  ;; An undefined host block of exactly n bytes.
+  (def raw ((n i64)) -> int !ffi (got (x-malloc n)))
+  ;; A zeroed host block of exactly n bytes.
+  (def zeros ((n i64)) -> int !ffi (got (x-calloc 1 n)))
+  ;; Frees host blocks.
+  (def drop! ((ps (list int))) -> bool !ffi (if (null ps) t (progn (x-free (car ps)) (drop! (cdr ps)))))
+
+  ;; Prints a diagnostic and returns false.
+  (def say-err ((msg str)) -> bool !io (progn (print-err msg) nil))
+
+  ;; Raises unless status rc is 0.
+  (def- ok0! ((what str) (rc i64)) -> bool (if (= rc 0) t (error (cat what " failed with status " (str rc)))))
+
+  ;; Loads the driver library: nil when it or one of its entry points is missing. RTLD_NOW is 2 on every host with this library.
+  (def cu-load () -> (? Cu) !ffi
+    (let ((h (x-dlopen "libcuda.so.1" 2)))
+      (if (= h 0) nil
+        (let ((c (make-cu (x-dlsym h "cuInit") (x-dlsym h "cuDeviceGet") (x-dlsym h "cuCtxCreate_v2") (x-dlsym h "cuCtxDestroy_v2")
+                          (x-dlsym h "cuCtxSynchronize") (x-dlsym h "cuModuleLoadDataEx") (x-dlsym h "cuModuleGetFunction")
+                          (x-dlsym h "cuMemAlloc_v2") (x-dlsym h "cuMemFree_v2") (x-dlsym h "cuMemcpyHtoD_v2") (x-dlsym h "cuMemcpyDtoH_v2")
+                          (x-dlsym h "cuLaunchKernel") (x-dlsym h "cuFuncSetAttribute"))))
+          (if (or (= (cu-init c) 0) (= (cu-device c) 0) (= (cu-ctx-create c) 0) (= (cu-ctx-destroy c) 0) (= (cu-ctx-sync c) 0)
+                  (= (cu-mod-load c) 0) (= (cu-mod-fn c) 0) (= (cu-mem-alloc c) 0) (= (cu-mem-free c) 0) (= (cu-htod c) 0) (= (cu-dtoh c) 0)
+                  (= (cu-kernel-launch c) 0) (= (cu-fn-attr c) 0))
+            nil c)))))
+  ;; Calls f with one output cell and returns (status . value).
+  (def- with-out ((w i64) (f (fn (int) i64 !ffi))) -> (pair i64 int) !ffi
+    (let* ((c (zeros 8)) (rc (f c)) (v (if (= w 4) (ffi-read-u32 c 0) (ffi-read-u64 c 0)))) (drop! (list c)) (cons rc v)))
+
+  ;; A device ordinal, which is a C int.
+  (def- ffi-id ((v int)) -> i64 (if (fixnump v) v (error "bad device ordinal")))
+  ;; Creates a context on device 0 and makes it current: the context, or 0 when there is no usable GPU.
+  (def cu-context! ((c Cu)) -> int !ffi
+    (if (not (= (call-c-fn (c-fn (u32) -> i32) (cu-init c) 0) 0)) 0
+      (let ((dev (with-out 4 (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr i32) -> i32) (cu-device c) p 0)))))
+        (if (not (= (car dev) 0)) 0
+          (let ((ctx (with-out 8 (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (cu-ctx-create c) p 0 (ffi-id (cdr dev)))))))
+            (if (= (car ctx) 0) (cdr ctx) 0))))))
+  ;; Destroys the context.
+  (def cu-close! ((c Cu) (ctx int)) -> bool !ffi (ok0! "cuCtxDestroy" (call-c-fn (c-fn (c-ptr) -> i32) (cu-ctx-destroy c) ctx)))
+  ;; Status of cuCtxSynchronize.
+  (def cu-sync ((c Cu)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (cu-ctx-sync c)))
+
+  ;; Allocates n device bytes.
+  (def cu-alloc! ((c Cu) (n i64)) -> int !ffi
+    (let ((r (with-out 8 (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr u64) -> i32) (cu-mem-alloc c) p n))))) (ok0! "cuMemAlloc" (car r)) (cdr r)))
+  ;; Frees device blocks.
+  (def cu-free! ((c Cu) (ds (list int))) -> bool !ffi
+    (if (null ds) t (progn (ok0! "cuMemFree" (call-c-fn (c-fn (u64) -> i32) (cu-mem-free c) (car ds))) (cu-free! c (cdr ds)))))
+  ;; Copies n bytes to the device, and from it.
+  (def cu-upload! ((c Cu) (d int) (h int) (n i64)) -> bool !ffi (ok0! "cuMemcpyHtoD" (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (cu-htod c) d h n)))
+  ;; Copies n bytes from the device.
+  (def cu-download! ((c Cu) (h int) (d int) (n i64)) -> bool !ffi (ok0! "cuMemcpyDtoH" (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (cu-dtoh c) h d n)))
+
+  ;; Loads <dir>/<nm>.ptx and returns its kernel nm.
+  (def cu-kernel! ((c Cu) (dir str) (nm str)) -> int (!ffi !fs-ro)
+    (let* ((ptx (read-file (cat dir "/" nm ".ptx"))) (n (len ptx)) (p (raw (+ n 1))))
+      (ffi-write-bytes p n ptx)
+      (ffi-write-u8 p n 0)
+      (let ((m (with-out 8 (lambda ((o int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr u32 c-ptr c-ptr) -> i32) (cu-mod-load c) o p 0 0 0)))))
+        (drop! (list p))
+        (ok0! (cat "cuModuleLoadDataEx of " nm) (car m))
+        (let ((f (with-out 8 (lambda ((o int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (cu-mod-fn c) o (cdr m) nm)))))
+          (ok0! (cat "cuModuleGetFunction of " nm) (car f))
+          (cdr f)))))
+
+  ;; Raises the kernel's limit of dynamic shared memory: attribute 8 is CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE_BYTES.
+  (def cu-shared-bytes! ((c Cu) (f int) (n i64)) -> bool !ffi
+    (ok0! "cuFuncSetAttribute" (call-c-fn (c-fn (c-ptr i32 i32) -> i32) (cu-fn-attr c) f 8 n)))
+
+  ;; Writes each argument to its own 8-byte cell, whose address goes into the pointer array at p; the cells start at cells.
+  (def- put-args! ((p int) (cells int) (i i64) (vs (list int))) -> bool !ffi
+    (if (null vs) t
+      (progn (ffi-write-u64 cells (* i 8) (car vs)) (ffi-write-u64 p (* i 8) (+ cells (* i 8))) (put-args! p cells (+ i 1) (cdr vs)))))
+
+  ;; Status of cuLaunchKernel for grid #(x y z), bx threads per block and shared bytes; a u32 argument is the low half of its cell.
+  (def cu-launch ((c Cu) (f int) (grid (vec i64)) (bx i64) (shared i64) (args (list int))) -> i64 !ffi
+    (let* ((n (length args)) (p (raw (* 8 n))) (cells (raw (* 8 n))))
+      (put-args! p cells 0 args)
+      (let ((rc (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (cu-kernel-launch c) f (at grid 0) (at grid 1)
+                           (at grid 2) bx 1 1 shared 0 p 0)))
+        (drop! (list p cells))
+        rc))))

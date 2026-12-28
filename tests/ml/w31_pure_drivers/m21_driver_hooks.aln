@@ -1,0 +1,365 @@
+;;; tests/ml/w31_pure_drivers/m21_driver_hooks.aln
+;;; Driver hooks of the m21 whitebox suites that record or inject something and then forward to the driver function they replaced.
+;;; The suites install them by address (bridge name "fn:c6b_<hook>"). Their state words live in m21_hooks.als, and expected values
+;;; and verdicts live only in the suites. The runtime calls a hook on the suite's own thread or one of its actors.
+
+(module m21_driver_hooks
+  (import m21_rt_cuda_kit)
+
+  (extern-c x-memcpy "memcpy" ((d c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+
+  ;; Adds 1 to counter nm.
+  (def- inc! ((nm str)) -> any (!io !ffi) (gi! nm (+ (gi nm) 1)))
+  ;; Subtracts 1 from counter nm.
+  (def- dec! ((nm str)) -> any (!io !ffi) (gi! nm (- (gi nm) 1)))
+  ;; True when switch nm is on.
+  (def- on? ((nm str)) -> bool (!io !ffi) (not (= (gi nm) 0)))
+
+  ;; CUresult fn(a) through the function pointer saved in nm, or CUDA_SUCCESS when none was saved.
+  (def- pass1 ((nm str) (a int)) -> i64 (!io !ffi)
+    (let ((f (gptr nm))) (if (= f 0) 0 (call-c-fn (c-fn (c-ptr) -> i32) f a))))
+
+  ;; CUresult fn(a, b) through the function pointer saved in nm, or CUDA_SUCCESS when none was saved.
+  (def- pass2 ((nm str) (a int) (b int)) -> i64 (!io !ffi)
+    (let ((f (gptr nm))) (if (= f 0) 0 (call-c-fn (c-fn (c-ptr c-ptr) -> i32) f a b))))
+
+  ;; cuModuleLoadDataEx through the function pointer saved in nm, or CUDA_SUCCESS when none was saved.
+  (def- pass-load ((nm str) (m int) (img int) (nopt i64) (opts int) (vals int)) -> i64 (!io !ffi)
+    (let ((f (gptr nm))) (if (= f 0) 0 (call-c-fn (c-fn (c-ptr c-ptr u32 c-ptr c-ptr) -> i32) f m img nopt opts vals))))
+
+  ;; cuLaunchKernel through the function pointer saved in nm, or CUDA_SUCCESS when none was saved.
+  (def- pass-launch ((nm str) (f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (s int) (ps int) (ex int)) -> i64
+      (!io !ffi)
+    (let ((g (gptr nm)))
+      (if (= g 0) 0
+        (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) g f gx gy gz bx by bz smem s ps ex))))
+
+  ;; ---- Module, memset and warm-up hooks ----
+
+  ;; Counts module unloads.
+  (def track-mod-unload ((m int)) -> i64 (!io !ffi) (inc! "g_c6b_mod_unload_calls") (pass1 "g_c6b_mod_unload_orig" m))
+  (export-c "c6b_track_mod_unload" track-mod-unload ((m c-ptr)) -> i32)
+
+  ;; Counts module loads.
+  (def count-mod-load ((m int) (img int) (nopt i64) (opts int) (vals int)) -> i64 (!io !ffi)
+    (inc! "g_c6b_mod_load_calls")
+    (pass-load "g_c6b_mod_load_orig" m img nopt opts vals))
+  (export-c "c6b_count_mod_load" count-mod-load ((m c-ptr) (img c-ptr) (nopt u32) (opts c-ptr) (vals c-ptr)) -> i32)
+
+  ;; cuMemsetD8Async that fails while g_c6b_memset_fail is on.
+  (def fail-memset ((d int) (v i64) (n int) (s int)) -> i64 (!io !ffi)
+    (if (on? "g_c6b_memset_fail") 999 (call-c-fn (c-fn (c-ptr u8 u64 c-ptr) -> i32) (gptr "g_c6b_memset_orig") d (fxand v 255) n s)))
+  (export-c "c6b_fail_memset" fail-memset ((d c-ptr) (v u32) (n u64) (s c-ptr)) -> i32)
+
+  ;; The warmed-up session's count of live handles.
+  (def- wu-active () -> i64 (!io !ffi) (stf (gptr "g_c6b_wu_rt") "active_handles"))
+
+  ;; True when the warm-up dry run of the watched plan has bound the scratch buffer of its second operation.
+  (def- wu-ripe? () -> bool (!io !ffi)
+    (let ((rt (gptr "g_c6b_wu_rt")) (pl (gptr "g_c6b_wu_pl")))
+      (and (not (= rt 0)) (stb rt "plan_warmup_dry") (not (= pl 0)) (>= (fgeti pl "RtCompiledPlan.n_ops") 2)
+           (let ((sc (fptr (+ (fptr pl "RtCompiledPlan.ops") (szof "RtPlanOp")) "RtPlanOp.dscratch")))
+             (and (not (= sc 0)) (not (= (fptr sc "RtCudaScratch.ptr") 0)))))))
+
+  ;; Fails the first launch of the warm-up once wu-ripe?; afterwards records the live handles seen by the first eager launch.
+  (def wu-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (s int) (ps int) (ex int)) -> i64 (!io !ffi)
+    (if (and (not (on? "g_c6b_wu_failed")) (wu-ripe?))
+      (progn (gi! "g_c6b_wu_failed" 1) 999)
+      (progn
+        (if (on? "g_c6b_wu_failed")
+          (progn
+            (if (and (not (on? "g_c6b_wu_eager_launched")) (not (= (gptr "g_c6b_wu_rt") 0))) (gi! "g_c6b_wu_active_at_eager" (wu-active)) nil)
+            (gi! "g_c6b_wu_eager_launched" 1))
+          nil)
+        (pass-launch "g_c6b_wu_orig_launch" f gx gy gz bx by bz smem s ps ex))))
+  (export-c "c6b_wu_launch" wu-launch ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (s c-ptr) (ps c-ptr)
+                                       (ex c-ptr)) -> i32)
+
+  ;; Counts the stream syncs between the injected failure and the first eager launch, records the live handles at the first, and
+  ;; fails them while g_c6b_wu_fail_drain_sync is on.
+  (def wu-sync ((s int)) -> i64 (!io !ffi)
+    (let ((drain (and (on? "g_c6b_wu_failed") (not (on? "g_c6b_wu_eager_launched")))))
+      (if drain
+        (progn
+          (if (and (= (gi "g_c6b_wu_syncs_before_eager") 0) (not (= (gptr "g_c6b_wu_rt") 0))) (gi! "g_c6b_wu_active_at_sync" (wu-active)) nil)
+          (inc! "g_c6b_wu_syncs_before_eager"))
+        nil)
+      (if (and drain (on? "g_c6b_wu_fail_drain_sync")) 999 (pass1 "g_c6b_wu_orig_sync" s))))
+  (export-c "c6b_wu_sync" wu-sync ((s c-ptr)) -> i32)
+
+  ;; ---- Poisoned-session counters ----
+
+  ;; Counts one driver call when the counter is armed.
+  (def- psn-count! () -> any (!io !ffi) (if (on? "g_c6b_psn_armed") (inc! "g_c6b_psn_drv_calls") nil))
+
+  ;; cuMemAlloc_v2.
+  (def psn-alloc ((p int) (n int)) -> i64 (!io !ffi) (psn-count!) (pass2 "g_c6b_psn_orig_alloc" p n))
+  (export-c "c6b_psn_alloc" psn-alloc ((p c-ptr) (n u64)) -> i32)
+
+  ;; cuMemsetD8Async.
+  (def psn-memset ((d int) (v i64) (n int) (s int)) -> i64 (!io !ffi)
+    (psn-count!)
+    (call-c-fn (c-fn (c-ptr u8 u64 c-ptr) -> i32) (gptr "g_c6b_psn_orig_memset") d (fxand v 255) n s))
+  (export-c "c6b_psn_memset" psn-memset ((d c-ptr) (v u32) (n u64) (s c-ptr)) -> i32)
+
+  ;; cuMemsetD32Async.
+  (def psn-memset32 ((d int) (v i64) (n int) (s int)) -> i64 (!io !ffi)
+    (psn-count!)
+    (call-c-fn (c-fn (c-ptr u32 u64 c-ptr) -> i32) (gptr "g_c6b_psn_orig_memset32") d v n s))
+  (export-c "c6b_psn_memset32" psn-memset32 ((d c-ptr) (v u32) (n u64) (s c-ptr)) -> i32)
+
+  ;; cuLaunchKernel.
+  (def psn-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (s int) (ps int) (ex int)) -> i64 (!io !ffi)
+    (psn-count!)
+    (pass-launch "g_c6b_psn_orig_launch" f gx gy gz bx by bz smem s ps ex))
+  (export-c "c6b_psn_launch" psn-launch ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (s c-ptr) (ps c-ptr)
+                                         (ex c-ptr)) -> i32)
+
+  ;; ---- Ownership tracking: sets of live device pointers, graph executables and modules ----
+
+  ;; Adds v to the set in array arr with count n.
+  (def- q-add! ((arr str) (n str) (v int)) -> any (!io !ffi)
+    (let ((c (gi n)))
+      (if (< (* c 8) (szof arr)) (progn (ffi-write-u64 (gaddr arr) (* c 8) v) (gi! n (+ c 1))) (gi! "g_c6b_q_overflow" 1))))
+
+  ;; Position of v among entries [i, c) of the array at a, or c.
+  (def- q-find ((a int) (i i64) (c i64) (v int)) -> i64 !ffi
+    (if (or (>= i c) (= (ffi-read-u64 a (* i 8)) v)) i (q-find a (+ i 1) c v)))
+
+  ;; Removes the first v from the set by moving its last entry there.
+  (def- q-del! ((arr str) (n str) (v int)) -> any (!io !ffi)
+    (let* ((a (gaddr arr)) (c (gi n)) (i (q-find a 0 c v)))
+      (if (< i c) (progn (gi! n (- c 1)) (ffi-write-u64 a (* i 8) (ffi-read-u64 a (* (- c 1) 8)))) nil)))
+
+  ;; Adds the handle a successful creation stored at out, when both are non-NULL; returns r.
+  (def- q-created ((r i64) (out int) (arr str) (n str)) -> i64 (!io !ffi)
+    (if (and (= r 0) (not (= out 0)) (not (= (ffi-read-u64 out 0) 0))) (q-add! arr n (ffi-read-u64 out 0)) nil)
+    r)
+
+  ;; cuMemAlloc_v2 and cuMemFree_v2.
+  (def q-alloc ((p int) (n int)) -> i64 (!io !ffi) (q-created (pass2 "g_c6b_q_orig_alloc" p n) p "g_c6b_q_dev" "g_c6b_q_dev_n"))
+  (export-c "c6b_q_alloc" q-alloc ((p c-ptr) (n u64)) -> i32)
+  ;; Forgets p, then frees it.
+  (def q-free ((p int)) -> i64 (!io !ffi)
+    (if (= p 0) nil (q-del! "g_c6b_q_dev" "g_c6b_q_dev_n" p))
+    (pass1 "g_c6b_q_orig_free" p))
+  (export-c "c6b_q_free" q-free ((p c-ptr)) -> i32)
+
+  ;; cuGraphInstantiateWithFlags.
+  (def q-ginst ((e int) (g int) (fl int)) -> i64 (!io !ffi)
+    (q-created (call-c-fn (c-fn (c-ptr c-ptr u64) -> i32) (gptr "g_c6b_q_orig_ginst") e g fl) e "g_c6b_q_exec" "g_c6b_q_exec_n"))
+  (export-c "c6b_q_ginst" q-ginst ((e c-ptr) (g c-ptr) (fl u64)) -> i32)
+  ;; cuGraphExecDestroy.
+  (def q-gexec-free ((e int)) -> i64 (!io !ffi)
+    (if (= e 0) nil (q-del! "g_c6b_q_exec" "g_c6b_q_exec_n" e))
+    (pass1 "g_c6b_q_orig_gexec_free" e))
+  (export-c "c6b_q_gexec_free" q-gexec-free ((e c-ptr)) -> i32)
+
+  ;; cuModuleLoadDataEx.
+  (def q-mod-load ((m int) (img int) (nopt i64) (opts int) (vals int)) -> i64 (!io !ffi)
+    (q-created (pass-load "g_c6b_q_orig_mod_load" m img nopt opts vals) m "g_c6b_q_mod" "g_c6b_q_mod_n"))
+  (export-c "c6b_q_mod_load" q-mod-load ((m c-ptr) (img c-ptr) (nopt u32) (opts c-ptr) (vals c-ptr)) -> i32)
+  ;; cuModuleUnload.
+  (def q-mod-unload ((m int)) -> i64 (!io !ffi)
+    (if (= m 0) nil (q-del! "g_c6b_q_mod" "g_c6b_q_mod_n" m))
+    (pass1 "g_c6b_q_orig_mod_unload" m))
+  (export-c "c6b_q_mod_unload" q-mod-unload ((m c-ptr)) -> i32)
+
+  ;; ---- Extension ownership ----
+
+  ;; Counts module loads.
+  (def ext-count-mod-load ((m int) (img int) (nopt i64) (opts int) (vals int)) -> i64 (!io !ffi)
+    (inc! "g_c6b_ext_mod_loads")
+    (pass-load "g_c6b_ext_orig_mod_load" m img nopt opts vals))
+  (export-c "c6b_ext_count_mod_load" ext-count-mod-load ((m c-ptr) (img c-ptr) (nopt u32) (opts c-ptr) (vals c-ptr)) -> i32)
+  ;; Counts module unloads.
+  (def ext-count-mod-unload ((m int)) -> i64 (!io !ffi) (inc! "g_c6b_ext_mod_unloads") (pass1 "g_c6b_ext_orig_mod_unload" m))
+  (export-c "c6b_ext_count_mod_unload" ext-count-mod-unload ((m c-ptr)) -> i32)
+  ;; Counts device frees.
+  (def ext-count-mem-free ((p int)) -> i64 (!io !ffi) (inc! "g_c6b_ext_mem_frees") (pass1 "g_c6b_ext_orig_mem_free" p))
+  (export-c "c6b_ext_count_mem_free" ext-count-mem-free ((p c-ptr)) -> i32)
+
+  ;; Counts a hit when v is one of the first entries (count n) of arr, else forwards to the function saved in orig.
+  (def- unless-poisoned ((arr str) (n str) (orig str) (v int)) -> i64 (!io !ffi)
+    (let ((c (gi n))) (if (< (q-find (gaddr arr) 0 c v) c) (progn (inc! "g_c6b_ext_poison_hits") 0) (pass1 orig v))))
+  ;; cuModuleUnload that never passes on a planted module.
+  (def ext-track-poison-unload ((m int)) -> i64 (!io !ffi)
+    (unless-poisoned "g_c6b_ext_poison_mods" "g_c6b_ext_poison_nmods" "g_c6b_ext_orig_mod_unload" m))
+  (export-c "c6b_ext_track_poison_unload" ext-track-poison-unload ((m c-ptr)) -> i32)
+  ;; cuMemFree_v2 that never passes on a planted pointer.
+  (def ext-track-poison-free ((p int)) -> i64 (!io !ffi)
+    (unless-poisoned "g_c6b_ext_poison_awq" "g_c6b_ext_poison_nawq" "g_c6b_ext_orig_mem_free" p))
+  (export-c "c6b_ext_track_poison_free" ext-track-poison-free ((p c-ptr)) -> i32)
+
+  ;; ---- Capture workspace hooks ----
+
+  ;; n_sws of the state that pointer word nm watches, or -1.
+  (def- watched-sws ((nm str) (fld str)) -> i64 (!io !ffi) (let ((p (gptr nm))) (if (= p 0) -1 (fgeti p fld))))
+
+  ;; Counts stream destructions and records the per-stream workspaces that remained at each.
+  (def check-stream-destroy ((s int)) -> i64 (!io !ffi)
+    (inc! "g_c6b_w31d_destroy_calls")
+    (gi! "g_c6b_w31d_destroy_pa_nsws" (watched-sws "g_c6b_w31d_destroy_check_pa" "RtPagedAttnState.n_sws"))
+    (gi! "g_c6b_w31d_destroy_kv_nsws" (watched-sws "g_c6b_w31d_destroy_check_kv" "RtKvQuantState.n_sws"))
+    (pass1 "g_c6b_w31d_orig_stream_destroy" s))
+  (export-c "c6b_w31d_check_stream_destroy" check-stream-destroy ((s c-ptr)) -> i32)
+
+  ;; True while the watched session captures a graph.
+  (def- capturing? () -> bool (!io !ffi) (let ((rt (gptr "g_c6b_w31d_active_rt"))) (and (not (= rt 0)) (stb rt "cu.is_capturing"))))
+
+  ;; Fails the next g_c6b_w31d_fail_launch_in_cap launches inside a capture with CUDA_ERROR_UNKNOWN.
+  (def fail-launch-cap ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (s int) (ps int) (ex int)) -> i64
+      (!io !ffi)
+    (if (and (> (gi "g_c6b_w31d_fail_launch_in_cap") 0) (capturing?))
+      (progn (dec! "g_c6b_w31d_fail_launch_in_cap") 999)
+      (pass-launch "g_c6b_w31d_orig_launch" f gx gy gz bx by bz smem s ps ex)))
+  (export-c "c6b_w31d_fail_launch_cap" fail-launch-cap ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (s c-ptr)
+                                                        (ps c-ptr) (ex c-ptr)) -> i32)
+
+  ;; Counts stream syncs, and separately those after an EndCapture call.
+  (def count-stream-sync ((s int)) -> i64 (!io !ffi)
+    (inc! "g_c6b_w31d_stream_sync_calls")
+    (if (> (gi "g_c6b_w31d_end_cap_calls") 0) (inc! "g_c6b_w31d_post_endcap_syncs") nil)
+    (pass1 "g_c6b_w31d_orig_stream_sync" s))
+  (export-c "c6b_w31d_count_stream_sync" count-stream-sync ((s c-ptr)) -> i32)
+  ;; Counts event syncs.
+  (def count-event-sync ((e int)) -> i64 (!io !ffi) (inc! "g_c6b_w31d_event_sync_calls") (pass1 "g_c6b_w31d_orig_event_sync" e))
+  (export-c "c6b_w31d_count_event_sync" count-event-sync ((e c-ptr)) -> i32)
+
+  ;; cuEventRecord that lists the streams it saw.
+  (def event-record-rejoin ((ev int) (s int)) -> i64 (!io !ffi)
+    (let ((n (gi "g_c6b_w31d_n_rejoined")))
+      (if (< (* n 8) (szof "g_c6b_w31d_rejoined_streams"))
+        (progn (gi! "g_c6b_w31d_n_rejoined" (+ n 1)) (ffi-write-u64 (gaddr "g_c6b_w31d_rejoined_streams") (* n 8) s))
+        nil))
+    (pass2 "g_c6b_w31d_orig_ev_record" ev s))
+  (export-c "c6b_w31d_mock_event_record_rejoin" event-record-rejoin ((ev c-ptr) (s c-ptr)) -> i32)
+
+  ;; ncclAllGather of a two-rank group whose peer sent the same bytes; records the op code of the last preflight record.
+  (def nccl-allgather ((sb int) (rb int) (count int) (dt i64) (comm int) (s int)) -> i64 (!io !ffi)
+    (inc! "g_c6b_w31d_nccl_ag_calls")
+    (if (and (not (= sb 0)) (>= count (szof "DistPreflight"))) (gi! "g_c6b_w31d_nccl_ag_op" (fgets sb "DistPreflight.op_code")) nil)
+    (if (and (not (= sb 0)) (not (= rb 0)) (> count 0)) (progn (x-memcpy rb sb count) (x-memcpy (+ rb count) sb count)) nil)
+    0)
+  (export-c "c6b_w31d_mock_nccl_allgather" nccl-allgather ((sb c-ptr) (rb c-ptr) (count u64) (dt i32) (comm c-ptr) (s c-ptr)) -> i32)
+
+  ;; cuStreamEndCapture: mode 1 fails with WRONG_THREAD (908), 2 with UNJOINED (904, the capture stays stuck), and 3 with
+  ;; UNJOINED once, after which streams report no capture; other calls forward.
+  (def end-cap ((s int) (ph int)) -> i64 (!io !ffi)
+    (inc! "g_c6b_w31d_end_cap_calls")
+    (if (= ph 0) nil (ffi-write-u64 ph 0 0))
+    (let ((mode (gi "g_c6b_w31d_end_cap_mode")))
+      (cond ((= mode 1) 908)
+            ((or (= mode 2) (and (= mode 3) (= (gi "g_c6b_w31d_end_cap_calls") 1))) 904)
+            (t (if (= mode 3) (gi! "g_c6b_w31d_cap_info_status" 0) nil)
+               (pass2 "g_c6b_w31d_orig_end_cap" s ph)))))
+  (export-c "c6b_w31d_mock_end_cap" end-cap ((s c-ptr) (ph c-ptr)) -> i32)
+
+  ;; cuThreadExchangeStreamCaptureMode that fails on call number g_c6b_w31d_exch_fail_on.
+  (def exch-mode ((mode int)) -> i64 (!io !ffi)
+    (inc! "g_c6b_w31d_exch_calls")
+    (let ((on (gi "g_c6b_w31d_exch_fail_on")))
+      (if (and (> on 0) (= (gi "g_c6b_w31d_exch_calls") on)) 999 (pass1 "g_c6b_w31d_orig_exch_mode" mode))))
+  (export-c "c6b_w31d_exch_mode" exch-mode ((mode c-ptr)) -> i32)
+
+  ;; Address of allocation record i.
+  (def- rec ((i i64)) -> int (!io !ffi) (+ (gaddr "g_c6b_w31d_recs") (* i (szof "C6bAllocRec"))))
+
+  ;; Index of the first record [i, n) for pointer p, or n; sz is the record size, whose first field is the pointer.
+  (def- rec-find ((base int) (sz i64) (i i64) (n i64) (p int)) -> i64 !ffi
+    (if (or (>= i n) (= (ffi-read-u64 base (* i sz)) p)) i (rec-find base sz (+ i 1) n p)))
+
+  ;; Index of p's record among the nrecs live and dead ones, or nrecs.
+  (def- rec-of ((p int) (n i64)) -> i64 (!io !ffi)
+    (rec-find (+ (gaddr "g_c6b_w31d_recs") (k "C6bAllocRec.ptr")) (szof "C6bAllocRec") 0 n p))
+
+  ;; Marks p live in its record, making one while the table has room.
+  (def- note-alloc! ((p int)) -> any (!io !ffi)
+    (let* ((n (gi "g_c6b_w31d_nrecs")) (i (rec-of p n)) (room (< (* n (szof "C6bAllocRec")) (szof "g_c6b_w31d_recs"))))
+      (if (or (< i n) room)
+        (progn
+          (if (= i n) (progn (gi! "g_c6b_w31d_nrecs" (+ n 1)) (fptr! (rec i) "C6bAllocRec.ptr" p)) nil)
+          (fset! (rec i) "C6bAllocRec.live" 1)
+          (fset! (rec i) "C6bAllocRec.free_calls" 0)
+          (inc! "g_c6b_w31d_live_allocs"))
+        nil)))
+
+  ;; cuMemAlloc_v2: fails the next g_c6b_w31d_fail_allocs calls with OUT_OF_MEMORY (2), else forwards and records the block.
+  (def mem-alloc ((p int) (n int)) -> i64 (!io !ffi)
+    (inc! "g_c6b_w31d_alloc_calls")
+    (if (> (gi "g_c6b_w31d_fail_allocs") 0)
+      (progn (dec! "g_c6b_w31d_fail_allocs") (if (= p 0) nil (ffi-write-u64 p 0 0)) 2)
+      (let ((r (if (= (gptr "g_c6b_w31d_orig_alloc") 0) 999 (pass2 "g_c6b_w31d_orig_alloc" p n))))
+        (if (and (= r 0) (not (= p 0)) (not (= (ffi-read-u64 p 0) 0))) (note-alloc! (ffi-read-u64 p 0)) nil)
+        r)))
+  (export-c "c6b_w31d_mem_alloc" mem-alloc ((p c-ptr) (n u64)) -> i32)
+
+  ;; Lists p, whose free failed and was not passed on, once; the suite releases the list at the end.
+  (def- withhold! ((r int) (p int)) -> any (!io !ffi)
+    (let ((n (gi "g_c6b_w31d_n_withheld")))
+      (if (and (= (fgeti r "C6bAllocRec.free_calls") 1) (< (* n 8) (szof "g_c6b_w31d_withheld")))
+        (progn (gi! "g_c6b_w31d_n_withheld" (+ n 1)) (ffi-write-u64 (gaddr "g_c6b_w31d_withheld") (* n 8) p))
+        nil)))
+
+  ;; cuMemFree_v2: counts frees after EndCapture and inside a capture, records each block's frees, and fails for pointer
+  ;; g_c6b_w31d_fail_free_ptr. While g_c6b_w31d_withhold_free is on such a free is not passed on, so a retry would show.
+  (def mem-free ((p int)) -> i64 (!io !ffi)
+    (if (> (gi "g_c6b_w31d_end_cap_calls") 0) (inc! "g_c6b_w31d_post_endcap_frees") nil)
+    (if (capturing?) (inc! "g_c6b_w31d_midcap_frees") nil)
+    (let* ((bad (and (not (= p 0)) (= p (gu64 "g_c6b_w31d_fail_free_ptr")))) (n (gi "g_c6b_w31d_nrecs")) (i (if (= p 0) n (rec-of p n)))
+           (r (if (< i n) (rec i) 0)))
+      (if (= r 0) nil (fset! r "C6bAllocRec.free_calls" (+ (fgeti r "C6bAllocRec.free_calls") 1)))
+      (if (and bad (not (= r 0)) (on? "g_c6b_w31d_withhold_free"))
+        (progn (withhold! r p) 999)
+        (progn
+          (cond ((= r 0) nil)
+                ((= (fget r "C6bAllocRec.live") 0) (inc! "g_c6b_w31d_double_frees"))
+                (t (fset! r "C6bAllocRec.live" 0) (dec! "g_c6b_w31d_live_allocs")))
+          (let ((rc (pass1 "g_c6b_w31d_orig_free" p))) (if bad 999 rc))))))
+  (export-c "c6b_w31d_mem_free" mem-free ((p c-ptr)) -> i32)
+
+  ;; ---- Forwarders to private functions ----
+
+  ;; Calls private function nm, whose first C parameter is an RtLlama3Call {st, ec, eb, esz} passed by value. The call is 32
+  ;; bytes, so AAPCS64 passes a pointer to a copy, while the System V x86-64 ABI puts it on the stack after the six integer
+  ;; registers, which a to f fill.
+  (def- llama3-call ((nm str) (st int) (ec int) (eb int) (esz int) (a int) (b int) (c int) (d int) (e int) (f int)) -> i64 (!io !ffi)
+    (let ((fp (cfn nm)))
+      (cond
+        ((= (kc "HOST_AARCH64") 1)
+         (let* ((rec (i64-arr-new! (list st ec eb esz)))
+                (r (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64 i64 i64) -> u8) fp rec a b c d e f)))
+           (free! rec)
+           (if (= r 0) 0 1)))
+        ((= (call-c-fn (c-fn (c-ptr c-ptr i64 i64 i64 i64 c-ptr c-ptr c-ptr u64) -> u8) fp a b c d e f st ec eb esz) 0)
+         0)
+        (t 1))))
+
+  ;; rt_llama3_capture.
+  (def llama3-capture ((st int) (ec int) (eb int) (esz int) (m int) (layer i64) (phase i64)) -> i64 (!io !ffi)
+    (llama3-call "rt_llama3_capture" st ec eb esz m layer phase 0 0 0))
+  (export-c "c6b_llama3_capture" llama3-capture ((st c-ptr) (ec c-ptr) (eb c-ptr) (esz u64) (m c-ptr) (layer i32) (phase i32)) -> i32)
+  ;; rt_llama3_capture_control.
+  (def llama3-capture-control ((st int) (ec int) (eb int) (esz int) (m int)) -> i64 (!io !ffi)
+    (llama3-call "rt_llama3_capture_control" st ec eb esz m 0 0 0 0 0))
+  (export-c "c6b_llama3_capture_control" llama3-capture-control ((st c-ptr) (ec c-ptr) (eb c-ptr) (esz u64) (m c-ptr)) -> i32)
+  ;; rt_llama3_agree; step points to its bool in and out.
+  (def llama3-agree ((st int) (ec int) (eb int) (esz int) (m int) (pg int) (graphs i64) (local-ok i64) (want i64) (step int)) -> i64
+      (!io !ffi)
+    (ffi-write-u8 step 0 (if (= (ffi-read-u8 step 0) 0) 0 1))
+    (llama3-call "rt_llama3_agree" st ec eb esz m pg graphs (if (= local-ok 0) 0 1) (if (= want 0) 0 1) step))
+  (export-c "c6b_llama3_agree" llama3-agree ((st c-ptr) (ec c-ptr) (eb c-ptr) (esz u64) (m c-ptr) (pg c-ptr) (graphs i32) (local-ok i32)
+                                             (want i32) (step c-ptr)) -> i32)
+  ;; rt_llama3_commit.
+  (def llama3-commit ((st int) (ec int) (eb int) (esz int) (pg int) (local-ok i64)) -> i64 (!io !ffi)
+    (llama3-call "rt_llama3_commit" st ec eb esz pg (if (= local-ok 0) 0 1) 0 0 0 0))
+  (export-c "c6b_llama3_commit" llama3-commit ((st c-ptr) (ec c-ptr) (eb c-ptr) (esz u64) (pg c-ptr) (local-ok i32)) -> i32)
+
+  ;; Fills lo with the fast embedding backward layout for l rows and r indices of f32 width 32, or zeroes it when none exists.
+  (def tbe-fast-layout ((l i64) (r i64) (lo int)) -> i64 (!io !ffi)
+    (let* ((n (szof "RtTbeFastLayout")) (req (i64-arr-new! (list 0 (kc "DT_F32") 0 0 0 1 1 32 l r)))
+           (rc (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) (cfn "rcf_as_tbe_bwd_plan") req 80 lo n)))
+      (free! req)
+      (if (<= rc 0) (zero! lo n) nil)
+      0))
+  (export-c "c6b_tbe_fast_layout" tbe-fast-layout ((l i64) (r i64) (lo c-ptr)) -> i32))

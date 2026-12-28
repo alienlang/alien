@@ -1,0 +1,275 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/w31_pure_drivers/dcn_parity.aln
+;;; Runs each wide DCN kernel on random input on the current GPU and compares its output with the double-precision references of
+;;; dcn_reference.als. Every test returns true when the kernel is within tolerance and wrote nothing outside its outputs.
+
+(module dcn_parity
+  (import cuda_driver_api)
+  (export forward-ok? backward-ok? zero-ok? f32-forward-ok? weight-ok? weight4-ok?)
+
+  (extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+  (extern-c r-fill "dcn_fill" ((d c-ptr) (n i64) (st c-ptr) (sc f32) (half i64)) -> i64)
+  (extern-c r-fill-pair "dcn_fill_pair" ((a c-ptr) (b c-ptr) (n i64) (st c-ptr) (sc f32) (half i64)) -> i64)
+  (extern-c r-fill-f32 "dcn_fill_f32" ((f c-ptr) (h c-ptr) (n i64) (st c-ptr) (sc f32) (half i64)) -> i64)
+  (extern-c r-decode "dcn_decode" ((d c-ptr) (s c-ptr) (n i64) (half i64)) -> i64)
+  (extern-c r-set-u16 "dcn_set_u16" ((p c-ptr) (n i64) (v i64)) -> i64)
+  (extern-c r-set-f32 "dcn_set_f32" ((p c-ptr) (n i64) (v f32)) -> i64)
+  (extern-c r-differ-u16 "dcn_differ_u16" ((p c-ptr) (n i64) (v i64)) -> i64)
+  (extern-c r-differ-f32 "dcn_differ_f32" ((p c-ptr) (n i64) (v f32)) -> i64)
+  (extern-c r-wave "dcn_fill_wave" ((p c-ptr) (total i64) (from i64) (n i64) (period i64) (mid i64) (sc f32)) -> i64)
+  (extern-c r-forward "dcn_check_forward"
+            ((a c-ptr) (b c-ptr) (bias c-ptr) (x0 c-ptr) (res c-ptr) (out c-ptr) (yb c-ptr) (m i64) (n i64) (k i64) (half i64) (nk i64)
+             (bias16 i64) (sums c-ptr)) -> i64)
+  (extern-c r-backward "dcn_check_backward"
+            ((a c-ptr) (b c-ptr) (res c-ptr) (x0 c-ptr) (dy c-ptr) (gp c-ptr) (dbref c-ptr) (m i64) (n i64) (k i64) (half i64) (nk i64)
+             (sums c-ptr)) -> i64)
+  (extern-c r-bias-grad "dcn_check_bias_grad" ((got c-ptr) (dbref c-ptr) (n i64) (half i64) (sums c-ptr)) -> i64)
+  (extern-c r-weight "dcn_check_weight_grad"
+            ((fa c-ptr) (fb c-ptr) (got c-ptr) (m i64) (n i64) (k i64) (mstep i64) (nstep i64) (half i64) (sums c-ptr)) -> i64)
+  (extern-c r-f32 "dcn_check_f32" ((a c-ptr) (b c-ptr) (bias c-ptr) (x0 c-ptr) (res c-ptr) (out c-ptr) (m i64) (n i64) (k i64)) -> i64)
+
+  ;; A generator state seeded with v.
+  (def- seed-new ((v int)) -> int !ffi (let ((p (raw 8))) (ffi-write-u64 p 0 v) p))
+  ;; 1 for true.
+  (def- b01 ((x bool)) -> i64 (if x 1 0))
+  ;; Nearest f32.
+  (def- f32-of ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+  ;; 1 / sqrt(k) in single precision: the scale that keeps each dot product near 1.
+  (def- unit-scale ((k i64)) -> f64 !ffi (f32-of (f64/ 1.0 (f32-of (c-sqrt (f64 k))))))
+  ;; Blocks of side-row by side-column tiles that cover m by n.
+  (def- tiles ((m i64) (n i64) (row i64) (col i64)) -> i64 (* (/ (+ m (- row 1)) row) (/ (+ n (- col 1)) col)))
+  ;; Relative L2 error of the sums pair at i.
+  (def- rel-l2 ((sums int) (i i64) (eps f64)) -> f64 !ffi
+    (c-sqrt (f64/ (ffi-read-f64 sums (* i 8)) (f64+ (ffi-read-f64 sums (* (+ i 1) 8)) eps))))
+  ;; True when a <= b; false for a NaN.
+  (def- le? ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; Launches f and waits; prints a diagnostic and returns false unless both succeed.
+  (def- run-kernel! ((c Cu) (what str) (f int) (grid (vec i64)) (shared i64) (args (list int))) -> bool (!io !ffi)
+    (let* ((rc (cu-launch c f grid 128 shared args)) (src (cu-sync c)))
+      (if (and (= rc 0) (= src 0)) t (say-err (cat "launch err " what " rc=" (str rc) " src=" (str src))))))
+
+  ;; Shape of a run for diagnostics.
+  (def- shape ((m i64) (n i64) (k i64) (mis bool)) -> str (cat " M=" (str m) " N=" (str n) " K=" (str k) " mis=" (str (b01 mis))))
+
+  ;; Forward kernel nm: half selects binary16, nk the layout of b, b16 a 16-bit bias, tr the training variant with yb, and mis moves
+  ;; every 16-bit array 2 bytes off its natural alignment.
+  (def forward-ok? ((c Cu) (dir str) (nm str) (half i64) (nk bool) (b16 bool) (tr bool) (m i64) (n i64) (k i64) (mis bool)) -> bool
+      (!io !ffi !fs-ro)
+    (let* ((f (cu-kernel! c dir nm)) (na (* m k)) (nb (* n k)) (nm2 (* m n)) (pad (if mis 2 0)) (bw (if b16 2 4))
+           (ha (raw (* na 2))) (hb (raw (* nb 2))) (hx (raw (* nm2 2))) (hr (raw (* nm2 2))) (ho (raw (* nm2 2))) (hy (raw (* nm2 2)))
+           (hbf (raw (* n 4))) (hbh (raw (* n 2))) (sums (zeros 48))
+           (st (seed-new (u64-xor 1311768467463790320
+                                  (+ (* m 31) (* n 17) (* k 7) (* half 3) (* (b01 nk) 5) (b01 mis))))))
+      (r-fill ha na st 0.5 half)
+      (r-fill hb nb st (unit-scale k) half)
+      (r-fill-pair hx hr nm2 st 0.5 half)
+      (r-fill-f32 hbf hbh n st 0.1 half)
+      (let* ((da (cu-alloc! c (+ (* na 2) 16))) (db (cu-alloc! c (+ (* nb 2) 16))) (dbi (cu-alloc! c (+ (* n bw) 16)))
+             (dx (cu-alloc! c (+ (* nm2 2) 16))) (dr (cu-alloc! c (+ (* nm2 2) 16))) (do0 (cu-alloc! c (+ (* nm2 2) 16)))
+             (dy (cu-alloc! c (+ (* nm2 2) 16))) (pbi (+ dbi (if b16 pad 0))))
+        (cu-upload! c (+ da pad) ha (* na 2))
+        (cu-upload! c (+ db pad) hb (* nb 2))
+        (cu-upload! c pbi (if b16 hbh hbf) (* n bw))
+        (cu-upload! c (+ dx pad) hx (* nm2 2))
+        (cu-upload! c (+ dr pad) hr (* nm2 2))
+        (let* ((head (list (+ da pad) na (+ db pad) nb pbi n (+ dx pad) nm2 (+ dr pad) nm2 (+ do0 pad) nm2))
+               (args (append head (append (if tr (list (+ dy pad) nm2) nil) (list m n k))))
+               (ran (run-kernel! c nm f (vec (tiles m n 64 128) 1 1) 0 args)))
+          (if (not ran) nil
+            (progn
+              (cu-download! c ho (+ do0 pad) (* nm2 2))
+              (if tr (cu-download! c hy (+ dy pad) (* nm2 2)) nil)
+              (let* ((bad (r-forward ha hb (if b16 hbh hbf) hx hr ho (if tr hy 0) m n k half (b01 nk) (b01 b16) sums))
+                     (rel (rel-l2 sums 0 1e-30)) (rely (if tr (rel-l2 sums 2 1e-30) 0.0)) (tol (if (= half 1) 0.006 0.025))
+                     (good (and (le? rel tol) (le? rely tol) (= bad 0))))
+                (if good nil
+                  (say-err (cat "PARITY FAIL " nm (shape m n k mis) " rel=" (str rel) " rely=" (str rely) " bad_el=" (str bad))))
+                (cu-free! c (list da db dbi dx dr do0 dy))
+                (drop! (list ha hb hx hr ho hy hbf hbh sums st))
+                good)))))))
+
+  ;; Elements around each output of the gradient kernel that it must not write.
+  (def- guard () -> i64 16)
+
+  ;; Gradient kernel nm; wg selects the variant that also returns the previous gradient. The outputs sit between guard elements, and
+  ;; the bias gradient accumulates onto random values.
+  (def backward-ok? ((c Cu) (dir str) (nm str) (half i64) (nk bool) (wg bool) (m i64) (n i64) (k i64) (mis bool)) -> bool (!io !ffi !fs-ro)
+    (let* ((f (cu-kernel! c dir nm)) (na (* m k)) (nb (* n k)) (nm2 (* m n)) (pad (if mis 2 0)) (g (guard)) (wide (+ nm2 (* 2 g))) (wideb (+ n (* 2 g)))
+           (ha (raw (* na 2))) (hb (raw (* nb 2))) (hx (raw (* nm2 2))) (hr (raw (* nm2 2))) (hdy (raw (* wide 2))) (hgp (raw (* wide 2)))
+           (hdb (raw (* wideb 4))) (dbref (raw (* n 8))) (sums (zeros 48))
+           (st (seed-new (u64-xor 11400714819323198485
+                                  (+ (* m 37) (* n 19) (* k 11) (* half 3) (* (b01 nk) 5) (* (b01 wg) 7) (b01 mis))))))
+      (r-fill ha na st 0.5 half)
+      (r-fill hb nb st (unit-scale k) half)
+      (r-fill-pair hx hr nm2 st 0.5 half)
+      (r-set-u16 hdy wide 48879)
+      (r-set-u16 hgp wide 51966)
+      (r-set-f32 hdb wideb 12345.5)
+      (r-fill-f32 (+ hdb (* g 4)) 0 n st 0.3 half)
+      (widen! dbref (+ hdb (* g 4)) 0 n)
+      (let* ((da (cu-alloc! c (+ (* na 2) 16))) (db (cu-alloc! c (+ (* nb 2) 16))) (dr (cu-alloc! c (+ (* nm2 2) 16)))
+             (dx (cu-alloc! c (+ (* nm2 2) 16))) (dgp (cu-alloc! c (+ (* wide 2) 16))) (ddy (cu-alloc! c (+ (* wide 2) 16)))
+             (ddb (cu-alloc! c (+ (* wideb 4) 16))))
+        (cu-upload! c (+ da pad) ha (* na 2))
+        (cu-upload! c (+ db pad) hb (* nb 2))
+        (cu-upload! c (+ dr pad) hr (* nm2 2))
+        (cu-upload! c (+ dx pad) hx (* nm2 2))
+        (cu-upload! c (+ dgp pad) hgp (* wide 2))
+        (cu-upload! c (+ ddy pad) hdy (* wide 2))
+        (cu-upload! c ddb hdb (* wideb 4))
+        (let* ((head (list (+ da pad) na (+ db pad) nb (+ dr pad) nm2 (+ dx pad) nm2))
+               (tail (list (+ ddy (* g 2) pad) nm2 (+ ddb (* g 4)) n m n k))
+               (args (append head (append (if wg (list (+ dgp (* g 2) pad) nm2) nil) tail)))
+               (ran (run-kernel! c nm f (vec (tiles m n 64 128) 1 1) 0 args)))
+          (if (not ran) nil
+            (progn
+              (cu-download! c hdy (+ ddy pad) (* wide 2))
+              (if wg (cu-download! c hgp (+ dgp pad) (* wide 2)) nil)
+              (cu-download! c hdb ddb (* wideb 4))
+              (let* ((spill (+ (edges-u16 hdy g nm2 48879) (if wg (edges-u16 hgp g nm2 51966) 0) (edges-f32 hdb g n 12345.5)))
+                     (bad0 (r-backward ha hb hr hx (+ hdy (* g 2)) (if wg (+ hgp (* g 2)) 0) dbref m n k half (b01 nk) sums))
+                     (bad (+ bad0 (r-bias-grad (+ hdb (* g 4)) dbref n half sums)))
+                     (rdy (rel-l2 sums 0 1e-30)) (rgp (if wg (rel-l2 sums 2 1e-30) 0.0)) (rdb (rel-l2 sums 4 1e-30)) (tol (if (= half 1) 0.008 0.03))
+                     (good (and (le? rdy tol) (le? rgp tol) (le? rdb tol) (= bad 0) (= spill 0))))
+                (if good nil
+                  (say-err (cat "BWD PARITY FAIL " nm (shape m n k mis) " rdy=" (str rdy) " rgp=" (str rgp) " rdb=" (str rdb) " bad=" (str bad)
+                                " grd=" (str spill))))
+                (cu-free! c (list da db dr dx dgp ddy ddb))
+                (drop! (list ha hb hx hr hdy hgp hdb dbref sums st))
+                good)))))))
+
+  ;; Copies floats [i, n) at src into doubles at dst.
+  (def- widen! ((dst int) (src int) (i i64) (n i64)) -> bool !ffi
+    (if (>= i n) t (progn (ffi-write-f64 dst (* i 8) (f32-bits->f64 (ffi-read-u32 src (* i 4)))) (widen! dst src (+ i 1) n))))
+
+  ;; Changed elements among the g before and the g after n halfwords.
+  (def- edges-u16 ((p int) (g i64) (n i64) (v i64)) -> i64 !ffi (+ (r-differ-u16 p g v) (r-differ-u16 (+ p (* (+ g n) 2)) g v)))
+  ;; Changed elements among the g before and the g after n floats.
+  (def- edges-f32 ((p int) (g i64) (n i64) (v f64)) -> i64 !ffi (+ (r-differ-f32 p g v) (r-differ-f32 (+ p (* (+ g n) 4)) g v)))
+
+  ;; nb device blocks of tot floats set to 7.5.
+  (def- sevens ((c Cu) (h int) (tot i64) (nb i64)) -> (list int) !ffi
+    (if (= nb 0) nil
+      (progn
+        (r-set-f32 h tot 7.5)
+        (let ((d (cu-alloc! c (* tot 4)))) (cu-upload! c d h (* tot 4)) (cons d (sevens c h tot (- nb 1)))))))
+
+  ;; True when floats [from, from + n) of each block are 0 and the rest still 7.5.
+  (def- zeroed? ((c Cu) (ds (list int)) (h int) (tot i64) (from i64) (n i64)) -> bool !ffi
+    (if (null ds) t
+      (progn
+        (cu-download! c h (car ds) (* tot 4))
+        (and (= (r-differ-f32 h from 7.5) 0) (= (r-differ-f32 (+ h (* from 4)) n 0.0) 0)
+             (= (r-differ-f32 (+ h (* (+ from n) 4)) (- tot (+ from n)) 7.5) 0) (zeroed? c (cdr ds) h tot from n)))))
+
+  ;; Device address and length of each block's cleared range.
+  (def- ranges ((ds (list int)) (off i64) (n i64)) -> (list int)
+    (if (null ds) nil (cons (+ (car ds) off) (cons n (ranges (cdr ds) off n)))))
+
+  ;; Bias-gradient clearing kernel for nb (4 or 1) blocks of n floats; mis moves them 4 bytes off 16-byte alignment.
+  (def zero-ok? ((c Cu) (dir str) (nb i64) (n i64) (mis bool)) -> bool (!io !ffi !fs-ro)
+    (let* ((nm (cat "alien_dcn_tc_wide_zero_db" (str nb))) (f (cu-kernel! c dir nm)) (from (+ 64 (b01 mis))) (tot (+ n 132)) (h (raw (* tot 4)))
+           (ds (sevens c h tot nb))
+           (good (and (run-kernel! c nm f (vec (/ (+ n 511) 512) 1 1) 0 (append (ranges ds (* from 4) n) (list n))) (zeroed? c ds h tot from n))))
+      (if good nil (say-err (cat "ZERO FAIL " nm " D=" (str n) " mis=" (str (b01 mis)))))
+      (cu-free! c ds)
+      (drop! (list h))
+      good))
+
+  ;; Fused f32 forward kernel on sawtooth input; each array has 64 elements of padding before and at least as many after it.
+  (def f32-forward-ok? ((c Cu) (dir str) (m i64) (n i64) (k i64) (mis bool)) -> bool (!io !ffi !fs-ro)
+    (let* ((nm "alien_dcn_f32_fused_fwd_nk") (f (cu-kernel! c dir nm)) (from (+ 64 (b01 mis))) (off (* from 4))
+           (wave (lambda ((sz i64) (period i64) (mid i64) (sc f64)) -> int
+                   (let ((h (raw (* (+ sz 132) 4)))) (r-wave h (+ sz 132) from sz period mid sc) h)))
+           (sa (* m k)) (sb (* n k)) (sc (* m n))
+           (ha (wave sa 17 8 0.07)) (hb (wave sb 13 6 0.05)) (hbi (wave n 11 5 0.03)) (hx (wave sc 19 9 0.04)) (hr (wave sc 23 11 0.02))
+           (tot (+ sc 132)) (ho (raw (* tot 4))) (_o (r-set-f32 ho tot 9.5))
+           (dev (lambda ((sz i64)) -> int (cu-alloc! c (* (+ sz 132) 4)))) (da (dev sa)) (db (dev sb)) (dbi (dev n)) (dx (dev sc)) (dr (dev sc))
+           (do0 (dev sc)) (up (lambda ((d int) (h int) (sz i64)) -> bool (cu-upload! c d h (* (+ sz 132) 4))))
+           (_u (progn (up da ha sa) (up db hb sb) (up dbi hbi n) (up dx hx sc) (up dr hr sc) (up do0 ho sc)))
+           (args (list (+ da off) sa (+ db off) sb (+ dbi off) n (+ dx off) sc (+ dr off) sc (+ do0 off) sc m n k))
+           (ran (run-kernel! c nm f (vec (tiles m n 64 64) 1 1) 0 args))
+           (_d (if ran (cu-download! c ho do0 (* tot 4)) nil))
+           (kept (and ran (= (r-differ-f32 ho from 9.5) 0) (= (r-differ-f32 (+ ho off (* sc 4)) (- tot (+ from sc)) 9.5) 0)))
+           (miss (if kept (r-f32 (+ ha off) (+ hb off) (+ hbi off) (+ hx off) (+ hr off) (+ ho off) m n k) 0))
+           (good (and kept (= miss 0))))
+      (if good nil (say-err (cat "F32 FWD FAIL" (shape m n k mis) " kept=" (str (b01 kept)) " first mismatch=" (str (- miss 1)))))
+      (cu-free! c (list da db dbi dx dr do0))
+      (drop! (list ha hb hbi hx hr ho))
+      good))
+
+  ;; Name suffix of the 16-bit type.
+  (def- type-of ((half i64)) -> str (if (= half 1) "f16" "bf16"))
+  ;; Dynamic shared memory of the weight-gradient kernels.
+  (def- shared-bytes () -> i64 73728)
+
+  ;; One layer of the weight gradient: host inputs, their decoded copies, the host output, and the device blocks.
+  (struct Layer (ha int) (hb int) (hc int) (fa int) (fb int) (da int) (db int) (dc int) (dws int))
+
+  ;; Allocates and uploads layer inputs of m by n outputs over k rows from seed, with nws workspace floats.
+  (def- layer-new ((c Cu) (half i64) (m i64) (n i64) (k i64) (nws i64) (pad i64) (seed int)) -> Layer !ffi
+    (let* ((na (* k m)) (nb (* k n)) (ha (raw (* na 2))) (hb (raw (* nb 2))) (hc (raw (* m n 2))) (fa (raw (* na 4))) (fb (raw (* nb 4)))
+           (st (seed-new seed)))
+      (r-fill ha na st 0.25 half)
+      (r-decode fa ha na half)
+      (r-fill hb nb st 0.25 half)
+      (r-decode fb hb nb half)
+      (drop! (list st))
+      (let* ((da (cu-alloc! c (+ (* na 2) pad))) (db (cu-alloc! c (+ (* nb 2) pad))) (dc (cu-alloc! c (+ (* m n 2) pad))) (dws (cu-alloc! c (* nws 4))))
+        (cu-upload! c (+ da pad) ha (* na 2))
+        (cu-upload! c (+ db pad) hb (* nb 2))
+        (make-layer ha hb hc fa fb da db dc dws))))
+
+  ;; Downloads and checks one layer at every mstep-th row and nstep-th column, and frees it.
+  (def- layer-ok? ((c Cu) (what str) (l Layer) (half i64) (m i64) (n i64) (k i64) (pad i64) (mstep i64) (nstep i64)) -> bool (!io !ffi)
+    (let ((sums (zeros 48)))
+      (cu-download! c (layer-hc l) (+ (layer-dc l) pad) (* m n 2))
+      (r-weight (layer-fa l) (layer-fb l) (layer-hc l) m n k mstep nstep half sums)
+      (let* ((rl2 (rel-l2 sums 0 1e-12)) (good (le? rl2 (if (= half 1) 0.002 0.012))))
+        (if good nil (say-err (cat "FAIL " what " rl2=" (str rl2))))
+        (cu-free! c (list (layer-da l) (layer-db l) (layer-dc l) (layer-dws l)))
+        (drop! (list sums (layer-ha l) (layer-hb l) (layer-hc l) (layer-fa l) (layer-fb l)))
+        good)))
+
+  ;; Weight-gradient kernel over s row splits; with more than one, the reduction kernel sums the splits' workspaces.
+  (def weight-ok? ((c Cu) (dir str) (half i64) (m i64) (n i64) (k i64) (s i64) (mis bool)) -> bool (!io !ffi !fs-ro)
+    (let* ((nm (cat "alien_dcn_tc_wide_bwd_dw_" (type-of half))) (rn (cat "alien_dcn_tc_wide_bwd_dw_red_" (type-of half)))
+           (f1 (cu-kernel! c dir nm)) (_a (cu-shared-bytes! c f1 (shared-bytes))) (f2 (if (> s 1) (cu-kernel! c dir rn) 0))
+           (na (* k m)) (nb (* k n)) (nc (* m n)) (tl (tiles m n 64 128)) (nws (if (> s 1) (* tl s 8192) 1)) (pad (if mis 2 0))
+           (l (layer-new c half m n k nws pad (+ 1337 (* m 7) (* n 13) (* k 3) s))) (pc (+ (layer-dc l) pad))
+           (r1 (cu-launch c f1 (vec tl s 1) 128 (shared-bytes)
+                          (list (+ (layer-da l) pad) na (+ (layer-db l) pad) nb pc nc (layer-dws l) nws m n k)))
+           (r2 (if (and (= r1 0) (> s 1)) (cu-launch c f2 (vec (* tl 8) 1 1) 128 0 (list (layer-dws l) nws pc nc m n s)) 0))
+           (src (if (and (= r1 0) (= r2 0)) (cu-sync c) 0)))
+      (if (not (and (= r1 0) (= r2 0) (= src 0)))
+        (say-err (cat "launch " nm " rc=" (str r1) " reduce rc=" (str r2) " src=" (str src)))
+        (layer-ok? c (cat "dw " nm (shape m n k mis) " S=" (str s)) l half m n k pad (if (>= m 512) 7 1) (if (>= n 512) 7 1)))))
+
+  ;; Field f of each layer followed by length n.
+  (def- slices ((ls (list Layer)) (f (fn (Layer) int)) (n i64)) -> (list int)
+    (if (null ls) nil (cons (f (car ls)) (cons n (slices (cdr ls) f n)))))
+
+  ;; Layers i to 3, seeded by their number.
+  (def- layers-new ((c Cu) (half i64) (m i64) (n i64) (k i64) (nws i64) (i i64)) -> (list Layer) !ffi
+    (if (= i 4) nil
+      (let ((l (layer-new c half m n k nws 0 (+ 5001 (* i 97) (* m 7) (* k 3))))) (cons l (layers-new c half m n k nws (+ i 1))))))
+
+  ;; Checks every layer, sampling fewer elements than weight-ok? does.
+  (def- layers-ok? ((c Cu) (nm str) (ls (list Layer)) (half i64) (m i64) (n i64) (k i64) (i i64)) -> bool (!io !ffi)
+    (if (null ls) t
+      (let* ((a (layer-ok? c (cat "dw4 " nm " l=" (str i)) (car ls) half m n k 0 (if (>= m 512) 11 3) (if (>= n 512) 11 3)))
+             (b (layers-ok? c nm (cdr ls) half m n k (+ i 1))))
+        (and a b))))
+
+  ;; Weight-gradient kernel over four layers at once, then the four-layer reduction kernel.
+  (def weight4-ok? ((c Cu) (dir str) (half i64) (m i64) (n i64) (k i64) (s i64)) -> bool (!io !ffi !fs-ro)
+    (let* ((nm (cat "alien_dcn_tc_wide_bwd_dw4_" (type-of half))) (f1 (cu-kernel! c dir nm))
+           (f2 (cu-kernel! c dir (cat "alien_dcn_tc_wide_bwd_dw_red4_" (type-of half)))) (_a (cu-shared-bytes! c f1 (shared-bytes)))
+           (tl (tiles m n 64 128)) (nws (* tl s 8192)) (ls (layers-new c half m n k nws 0))
+           (as (slices ls (lambda ((l Layer)) -> int (layer-da l)) (* k m))) (bs (slices ls (lambda ((l Layer)) -> int (layer-db l)) (* k n)))
+           (cs (slices ls (lambda ((l Layer)) -> int (layer-dc l)) (* m n))) (ws (slices ls (lambda ((l Layer)) -> int (layer-dws l)) nws))
+           (r1 (cu-launch c f1 (vec tl s 4) 128 (shared-bytes) (append as (append bs (append cs (append ws (list m n k)))))))
+           (r2 (if (= r1 0) (cu-launch c f2 (vec (* tl 8) 4 1) 128 0 (append ws (append cs (list m n s)))) 0))
+           (src (if (and (= r1 0) (= r2 0)) (cu-sync c) 0)))
+      (if (and (= r1 0) (= r2 0) (= src 0)) (layers-ok? c nm ls half m n k 0)
+        (say-err (cat "launch " nm " rc=" (str r1) " reduce rc=" (str r2) " src=" (str src)))))))

@@ -1,7 +1,7 @@
 ;;; tests/ml/rt_cuda/m21_rt_cuda_mock_f.aln
 ;;; Part F of the Pure-Alien mock-CUDA rt_lib suite: exact port of st_cuda_mock_poison_and_guards. Poisoned-session teardown
 ;;; propagation (wire and FFI), recapture join failure, warm-up drain fault early exit and explicit comm-stream drain poisoning.
-;;; Each sub-test uses its own CUDA session because it intentionally poisons it; the shim's tracking hooks only record which
+;;; Each sub-test uses its own CUDA session because it intentionally poisons it; the driver hooks' tracking hooks only record which
 ;;; mock device blocks, graph execs and modules stay quarantined, and this module reclaims them through the driver library.
 
 (module m21_rt_cuda_mock_f
@@ -9,7 +9,7 @@
   (import m21_rt_cuda_kit)
   (export poison-and-guards!)
 
-  ;; Saves RtState field fld into the shim global orig and installs hook c6b_<hook> when the original is non-NULL.
+  ;; Saves RtState field fld into the hook word orig and installs hook c6b_<hook> when the original is non-NULL.
   (def- q-swap! ((rt int) (fld str) (orig str) (hook str)) -> any (!io !ffi)
     (let ((o (fptr rt fld)))
       (gptr! orig o)

@@ -1,6 +1,6 @@
 ;;; tests/ml/rt_cuda/m21_rt_cuda_w31d_c.aln
 ;;; Parts F..G of the Pure-Alien port of st_w31d_cuda_ws_invariants (ext/ml/alien_ml_rt_lib.c): the M1 stuck-capture exits
-;;; (WRONG_THREAD 908, stuck UNJOINED 904, clean UNJOINED 904) through the shim's EndCapture / GetCaptureInfo mimics and the
+;;; (WRONG_THREAD 908, stuck UNJOINED 904, clean UNJOINED 904) through the driver hooks' EndCapture / GetCaptureInfo mimics and the
 ;;; synthetic non-malloc allocator, and the M3 distributed CGRAPH_END agreement on a deferred-free failure.
 
 (module m21_rt_cuda_w31d_c

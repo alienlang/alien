@@ -268,8 +268,9 @@
 
   ;; mincore fails with ENOMEM (the page is unmapped; mincore never touches it).
   (def- unmapped? ((p int) (vb int)) -> bool (!io !ffi)
-    (call-c-fn (c-fn () -> void) (hk "errno_clear"))
-    (and (not (= (x-mincore p 4096 vb) 0)) (= (call-c-fn (c-fn () -> i32) (hk "errno_get")) (kc "ENOMEM"))))
+    (let ((en (errno-cell)))
+      (ffi-write-i32 en 0 0)
+      (and (not (= (x-mincore p 4096 vb) 0)) (= (ffi-read-i32 en 0) (kc "ENOMEM")))))
 
   ;; P3: direct rt_p2p_ar_teardown with a registered SHM mapping and an order event: stuck capture defers both (mapping kept,
   ;; event deferred, 0 unregister / destroy); outside capture both run once and the mapping is unmapped.
