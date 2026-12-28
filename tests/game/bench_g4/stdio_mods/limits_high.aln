@@ -1,0 +1,60 @@
+;;; tests/game/bench_g4/stdio_mods/limits_high.aln -- High file size limit checks for bench_g4_test.aln.
+
+(module bench_g4.stdio_mods.limits_high
+  (export check-high-fsize)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx StrList chk ctx-elf has-text work))
+  (import bench_g4.stdio_mods.limits_proc :only (run-redir))
+
+  ;; Verify live prlimit with finite soft RLIMIT_FSIZE > INT64_MAX fails closed (exit 1/2, never 153 SIGXFSZ, 0 bytes
+  ;; written, 0 .tmp.* leftovers, old report intact).
+  (def- check-high-fsize-refuses ((c Ctx) (pub-elf str) (specs StrList) (i i64)) -> bool (!io !fs !fs-ro !exec)
+    (if (null specs)
+      t
+      (let* ((spec (car specs))
+             (elf (ctx-elf c))
+             (tag (str i))
+             (out (work c (cat "hi-" tag ".out")))
+             (err (work c (cat "hi-" tag ".err")))
+             (pdir (work c (cat "hi-pub-" tag)))
+             (pfile (sh/path-join pdir "report.json"))
+             (_prep (progn (sh/mkdir-p pdir) (write-file pfile "old")))
+             (r-out (run-redir c "prlimit --fsize=\"$1\" \"$2\" --help >\"$3\"" (list spec elf out)))
+             (r-err (run-redir c "prlimit --fsize=\"$1\" \"$2\" --bogus 2>\"$3\"" (list spec elf err)))
+             (r-pub (run-redir c "prlimit --fsize=\"$1\" \"$2\" \"$3\"" (list spec pub-elf pfile))))
+        (and (chk (and (fx= (at r-out 0) 1) (equal (at r-out 1) "")
+                       (has-text (at r-out 2) "[FAIL] bench_g4: ")
+                       (has-text (at r-out 2) "exceeds RLIMIT_FSIZE")
+                       (equal (read-file out) ""))
+                  (cat "--help > under RLIMIT_FSIZE=" spec ": rc=" (str (at r-out 0)) " " (at r-out 1) (at r-out 2)))
+             (chk (and (fx= (at r-err 0) 2) (equal (at r-err 1) "") (equal (read-file err) ""))
+                  (cat "--bogus 2> under RLIMIT_FSIZE=" spec ": rc=" (str (at r-err 0)) " " (at r-err 1) (at r-err 2)))
+             (chk (and (fx= (at r-pub 0) 1) (equal (at r-pub 1) "")
+                       (has-text (at r-pub 2) "[FAIL] pubprobe: ")
+                       (has-text (at r-pub 2) "exceeds RLIMIT_FSIZE")
+                       (equal (read-file pfile) "old")
+                       (equal (sys-readdir pdir) (list "report.json")))
+                  (cat "publish under RLIMIT_FSIZE=" spec ": rc=" (str (at r-pub 0)) " " (at r-pub 1) (at r-pub 2)))
+             (check-high-fsize-refuses c pub-elf (cdr specs) (fx+ i 1))))))
+
+  ;; Verify live prlimit with finite soft RLIMIT_FSIZE > INT64_MAX fails closed and 4096:9223372036854775808 succeeds.
+  (def check-high-fsize ((c Ctx) (pub-elf str) (usage-line str) (want100 str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((elf (ctx-elf c))
+           (ok-out (work c "hi-ok.out"))
+           (ok-dir (work c "hi-pub-ok"))
+           (ok-file (sh/path-join ok-dir "report.json"))
+           (_prep (progn (sh/mkdir-p ok-dir) (write-file ok-file "old")))
+           (r-ok (run-redir c "prlimit --fsize=4096:9223372036854775808 \"$1\" --help >\"$2\"" (list elf ok-out)))
+           (r-pok (run-redir c "prlimit --fsize=4096:9223372036854775808 \"$1\" \"$2\"" (list pub-elf ok-file))))
+      (and (check-high-fsize-refuses c pub-elf
+                                     (list "9223372036854775808:unlimited" "9223372036854775808:18446744073709551614") 0)
+           (chk (and (fx= (at r-ok 0) 0) (equal (at r-ok 1) "") (equal (at r-ok 2) "")
+                     (equal (read-file ok-out) usage-line))
+                (cat "--help > under RLIMIT_FSIZE=4096:9223372036854775808: rc=" (str (at r-ok 0)) " "
+                     (at r-ok 1) (at r-ok 2)))
+           (chk (and (fx= (at r-pok 0) 0) (equal (at r-pok 1) "") (equal (at r-pok 2) "")
+                     (equal (read-file ok-file) want100)
+                     (equal (sys-readdir ok-dir) (list "report.json")))
+                (cat "publish under RLIMIT_FSIZE=4096:9223372036854775808: rc=" (str (at r-pok 0)) " "
+                     (at r-pok 1) (at r-pok 2))))))
+)

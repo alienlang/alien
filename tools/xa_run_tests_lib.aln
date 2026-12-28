@@ -1466,7 +1466,25 @@
       "tests/media/wasm_web_sdk_mods/studio_dist_probe.aln"
       "tests/media/webp/webp_rows_budgets_mods/container.aln"
       "tests/media/webp/webp_rows_budgets_mods/limits_vp8.aln"
-      "tests/media/webp/webp_rows_budgets_mods/rules.aln"))
+      "tests/media/webp/webp_rows_budgets_mods/rules.aln"
+      "tests/game/bench_g4/stdio_mods/limits_fdinfo.aln"
+      "tests/game/bench_g4/stdio_mods/limits_fsize.aln"
+      "tests/game/bench_g4/stdio_mods/limits_high.aln"
+      "tests/game/bench_g4/stdio_mods/limits_proc.aln"
+      "tests/game/games_wasm_ops_a_mods/verify_games_extras.aln"
+      "tests/game/games_wasm_ops_a_mods/verify_games_helpers.aln"
+      "tests/game/games_wasm_ops_a_mods/verify_games_restore.aln"
+      "tests/game/games_wasm_ops_a_mods/verify_games_runner.aln"
+      "tests/media/jpeg_thumb/parity_mods/scaled_lenient.aln"
+      "tests/media/jpeg_thumb/parity_mods/scaled_pinned.aln"
+      "tests/media/jpeg_thumb/parity_mods/scaled_prog.aln"
+      "tests/media/jpeg_thumb/parity_mods/scaled_r5.aln"
+      "tests/media/wasm_parity/probes_mods/codecs_deflate_vp8.aln"
+      "tests/media/wasm_parity/probes_mods/codecs_jpeg.aln"
+      "tests/media/wasm_parity/probes_mods/codecs_png_webp.aln"
+      "tests/media/wasm_parity/probes_mods/codecs_table.aln"
+      "tests/media/wasm_parity/probes_mods/codecs_w11.aln"
+      "tests/media/wasm_parity/probes_mods/codecs_w12.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

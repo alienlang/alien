@@ -1,0 +1,65 @@
+;;; tests/media/wasm_parity/probes_mods/codecs_png_webp.aln -- PNG and WebP lossless codec probes.
+
+(module wasm_parity.probes_mods.codecs_png_webp
+  (export promoted-png-webp-probes)
+  (import wasm_parity.probes_mods.codecs_table :only (probe-table))
+  (import wasm_parity.probes_mods.fixtures :only (read-hex-fixture img-rt-probe-expr webp-w7-soak-expr))
+
+  ;; Promoted PNG and WebP lossless codec probes (9 probes).
+  (def promoted-png-webp-probes () -> (list (list str)) !fs-ro
+    (let ((hx-c11 (read-hex-fixture "tests/data/media/vp8l_cache11_len15.webp"))
+          (hx-p6 (read-hex-fixture "tests/data/media/vp8l_photo_m6.webp"))
+          (hx-pal (read-hex-fixture "tests/data/media/vp8l_colors200.webp"))
+          (hx-t6 (read-hex-fixture "tests/data/media/vp8l_tiles_m6.webp")))
+      (probe-table
+        (probe "png_geom" ((png_geom m))
+          (cat "(cat (str (m/png-expected-bytes 255 128 0 8 0)) \":\" (str (m/png-expected-bytes -1 1 0 8 0)) \":\" "
+               "(str (m/a7-scatter-offset 17 3 2 1 1)) \":\" (str (m/a7-pass-row-start 17 3 2 1)) \":\" "
+               "(str (m/a7-pixel-step 3 2)) \":\" (str (m/paeth 10 20 15)) \":\" (str (m/paeth 0 3 1)))")
+          "39b7b81fa67732cb6c3a95ce127508f08c5618825bb8f53c559776cf4a020502")
+        (probe "png_unfilter" ((result res) (png_unfilter m))
+          (cat "(let* ((r0 (m/unfilter-str-row (cat (bytes-byte 1) \"abcdef\") 0 \"\" nil 6 3)) "
+               "(r1 (m/unfilter-str-row (cat (bytes-byte 4) \"12345678\") 0 \"abcdefgh\" t 8 4)) "
+               "(e1 (m/unfilter-str-row (cat (bytes-byte 1) \"abcdeXYZW\") 0 \"\" nil 5 4))) "
+               "(cat (match r0 ((res/Ok s) s) ((res/Err e) e)) \"|\" "
+               "(match r1 ((res/Ok s) s) ((res/Err e) e)) \"|\" "
+               "(match e1 ((res/Ok s) s) ((res/Err e) e))))")
+          "d11a26ea3714a509783caa66c56ffb3bcdeee59461e810c940914dc22b146e4e")
+        (probe "png_zlib" ((result res) (png_zlib m))
+          "(match (m/png-zlib-check-selftest) ((res/Ok n) (cat \"ok:\" (str n))) ((res/Err e) e))"
+          "b4729779a637d6c46b0e5e2a88ac0addd65bc3a31edf5ff568b81840431d1855")
+        (probe "png_filter" ((result res) (png_filter m))
+          "(match (m/png-filter-check-selftest) ((res/Ok n) (cat \"ok:\" (str n))) ((res/Err e) e))"
+          "e7bbf93c3492bf2f7a6c48d937132b807b68ed06cb1731e45c51d33840cacdc4")
+        (probe "png" ((result res) (image img) (png m))
+          (img-rt-probe-expr "42" "11" "5" "99" "m/png-encode" "m/png-decode-image")
+          "cff7f179e95d88e69d3d9dee77b9a373bd0c2f24f71e0c177f586eea60f509e3")
+        (probe "webp_lossless" ((result res) (image img) (webp_lossless m))
+          (img-rt-probe-expr "77" "19" "6" "123" "m/webp-lossless-encode" "m/webp-lossless-decode")
+          "4699d695e35cfa071b69aaa5aca9af62ba6b43dea51e56f7e885774f37318f48")
+        (probe-hex "webp_w7_parity" ((result res) (image img) (webp_lossless m))
+          (cat "(let* ((dec1 (lambda ((hx str)) (match (m/webp-lossless-decode (phex-dec hx)) ((res/Err e) (error e)) "
+               "((res/Ok im) (let ((b (img/image-bytes im))) (cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" "
+               "(psha (bytes-from-tvec b 0 (u8-vec-len b)))))))))) "
+               "(cat (dec1 \"" hx-c11 "\") \"|\" (dec1 \"" hx-p6 "\") \"|\" (dec1 \"" hx-pal "\") \"|\" (dec1 \"" hx-t6 "\")))")
+          "9fc5a009b2aa54fa9f4b06ff224c806aace93496975a27b7716d3a11125c3156")
+        (probe "webp_w7_soak" ((result res) (image img) (webp_lossless m))
+          (webp-w7-soak-expr)
+          "0503b91683e4641a7f7de5277d52a11aafc68d77d9420bbe8c59ca572498f22c")
+        (probe-extra "webp_w9_encode" ((result res) (image img) (image_codec c) (webp_lossless m) (webp_encode we))
+          (cat "(def- mk-g64 ((i i64) (out !u8-vec)) -> u8-vec\n"
+               "  (if (fx>= i 4096) out\n"
+               "    (let* ((y (fxshr i 6)) (x (fxand i 63))\n"
+               "           (r (fxand (fx+ (fx* x 5) (fx* y 3)) 255)) (g (fxand (fx+ (fx* x 3) (fx* y 7)) 255))\n"
+               "           (b (fxand (fx+ x y) 255)) (a (if (fx= (fxand (fx+ x y) 7) 0) 0 255)))\n"
+               "      (mk-g64 (fx+ i 1) (u8-vec-set-u32 out (fxshl i 2) (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))))))\n")
+          (cat "(let* ((lim (c/codec-default-limits)) (im (match (img/image-make 64 64 4 8 (mk-g64 0 (u8-vec-make 16384 0))) ((res/Ok x) x) ((res/Err e) (error e)))) "
+               "(e0 (match (m/webp-lossless-encode-with-opts im (m/webp-encode-opts 0 nil t 0 0) lim) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(e4 (match (m/webp-lossless-encode-with-opts im (m/webp-encode-opts 4 nil t 0 0) lim) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(e6 (match (m/webp-lossless-encode-with-opts im (m/webp-encode-opts 6 nil nil 0 0) lim) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(ec (match (m/webp-lossless-encode-with-opts im (m/webp-encode-opts 0 nil t 40 0) lim) ((res/Ok _) \"bad\") ((res/Err e) e))) "
+               "(d0 (match (m/webp-lossless-decode e0) ((res/Ok d) (psha (bytes-from-tvec (img/image-bytes d) 0 16384))) ((res/Err e) (error e)))) "
+               "(d6 (match (m/webp-lossless-decode e6) ((res/Ok d) (psha (bytes-from-tvec (img/image-bytes d) 0 16384))) ((res/Err e) (error e))))) "
+               "(cat (str (we/fib-hash-bucket 4294967295)) \"|\" (psha e0) \"|\" (psha e4) \"|\" (psha e6) \"|\" d0 \"|\" d6 \"|\" ec))")
+          "d75179e6c4cfba65dc51bcb11ed958d611517c2396d561d0691dc9a336b2b12f"))))
+)

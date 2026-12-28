@@ -1,0 +1,94 @@
+;;; tests/media/wasm_parity/probes_mods/codecs_table.aln -- Probe table and gate-sum macros with hex decoder.
+
+(module wasm_parity.probes_mods.codecs_table
+  (export probe-table gate-sum probe-hex-dec-fn)
+
+  ;; Returns true iff xs is a nil-terminated proper list (macro-expansion helper).
+  (def- m-proper-list? (xs)
+    (cond ((null xs) t) ((pairp xs) (m-proper-list? (cdr xs))) (t nil)))
+
+  ;; Formats a compile-time `((mod alias) ...)` import spec into a single `(import ...)` string literal.
+  (def- m-imps-str (xs acc)
+    (cond
+      ((null xs) (string-join (reverse acc) ""))
+      ((not (pairp xs)) (error "probe-table: imports must be a proper list"))
+      (t
+       (let ((p (car xs)))
+         (if (and (pairp p) (symbolp (car p)) (car p) (not (eq (car p) t))
+                  (pairp (cdr p)) (symbolp (car (cdr p))) (car (cdr p)) (not (eq (car (cdr p)) t))
+                  (null (cdr (cdr p))))
+           (m-imps-str (cdr xs) (cons (cat "(import " (str (car p)) " :as " (str (car (cdr p))) ")\n") acc))
+           (error "probe-table: each import must be a (module alias) symbol pair"))))))
+
+  ;; Returns true iff s[i..64) consists strictly of lowercase ASCII hex digits [0-9a-f].
+  (def- m-hex64-go? (s i)
+    (if (= i 64)
+      t
+      (let ((c (byte s i)))
+        (if (or (and (>= c 48) (<= c 57)) (and (>= c 97) (<= c 102)))
+          (m-hex64-go? s (+ i 1))
+          nil))))
+
+  ;; Validates and lowers one tagged probe row into `(list tag imps-expr expr digest)`.
+  (def- m-probe-row (row)
+    (if (or (not (pairp row)) (not (m-proper-list? row)))
+      (error "probe-table: row must be a proper list")
+      (let* ((hd (car row))
+             (ex (or (eq hd 'probe-extra) (eq hd 'probe-hex-extra)))
+             (hx (or (eq hd 'probe-hex) (eq hd 'probe-hex-extra))))
+        (cond
+          ((not (or (eq hd 'probe) (eq hd 'probe-hex) ex)) (error (cat "probe-table: unknown row tag " (str hd))))
+          ((not (= (len row) (if ex 6 5))) (error (cat "probe-table: " (str hd) " wrong arity")))
+          (t
+           (let* ((tag (nth 1 row))
+                  (imp-s (m-imps-str (nth 2 row) nil))
+                  (dig (nth (if ex 5 4) row)))
+             (cond
+               ((not (and (stringp tag) (> (len tag) 0))) (error "probe-table: tag must be a non-empty string"))
+               ((not (and (stringp dig) (= (len dig) 64) (m-hex64-go? dig 0)))
+                (error (cat "probe-table: digest must be 64-char lowercase hex for " tag)))
+               (t
+                (list 'list tag
+                      (cond
+                        ((and hx ex) (list 'cat imp-s (list 'probe-hex-dec-fn) (nth 3 row)))
+                        (hx (list 'cat imp-s (list 'probe-hex-dec-fn)))
+                        (ex (list 'cat imp-s (nth 3 row)))
+                        (t imp-s))
+                      (nth (if ex 4 3) row) dig)))))))))
+
+  ;; Tail-recursively validates and lowers all probe-table rows in order.
+  (def- m-probe-rows (rows acc)
+    (if (null rows) (reverse acc) (m-probe-rows (cdr rows) (cons (m-probe-row (car rows)) acc))))
+
+  ;; Fail-closed declarative table of Wasm32 parity probes; rejects empty lists, unknown tags, and bad arity/types.
+  (defmacro probe-table (&rest rows)
+    (if (null rows) (error "probe-table: empty row list") (cons 'list (m-probe-rows rows nil))))
+
+  ;; Validates `(stage expr)` rows and builds threaded failure-sum bindings for caller-supplied gensym tot-s.
+  (def- m-gate-binds (tot-s rows acc)
+    (if (null rows)
+      (reverse acc)
+      (let ((row (car rows)))
+        (if (and (pairp row) (m-proper-list? row) (= (len row) 2) (eq (car row) 'stage))
+          (m-gate-binds tot-s (cdr rows) (cons (list tot-s (list '+ tot-s (car (cdr row)))) acc))
+          (error "gate-sum: each row must be (stage expr)")))))
+
+  ;; Evaluates guard once; when 0, runs each `(stage expr)` once in order and returns the summed failure count.
+  (defmacro gate-sum (guard &rest stages)
+    (if (null stages)
+      (error "gate-sum: empty stage list")
+      (let ((g `g#)
+            (tot `tot#))
+        `(let ((,g ,guard))
+           (if (= ,g 0)
+             (let* ((,tot 0) ,@(m-gate-binds tot stages nil)) ,tot)
+             ,g)))))
+
+  ;; Pure hex decoder prelude helper embedded only when a probe needs hex fixtures.
+  (def probe-hex-dec-fn () -> str
+    (cat "(def- pdec-n ((c i64)) -> i64 (if (fx< c 58) (fx- c 48) (fx- c 87)))\n"
+         "(def- pdec-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str\n"
+         "  (if (fx>= i n) (strbuf-to-str sb)\n"
+         "    (pdec-go s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl (pdec-n (byte s i)) 4) (pdec-n (byte s (fx+ i 1))))))))\n"
+         "(def- phex-dec ((s str)) -> str (pdec-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))\n"))
+)

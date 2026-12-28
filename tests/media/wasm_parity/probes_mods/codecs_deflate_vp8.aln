@@ -1,0 +1,67 @@
+;;; tests/media/wasm_parity/probes_mods/codecs_deflate_vp8.aln -- Deflate and VP8 codec probes.
+
+(module wasm_parity.probes_mods.codecs_deflate_vp8
+  (export promoted-deflate-vp8-probes)
+  (import wasm_parity.probes_mods.codecs_table :only (probe-table))
+  (import wasm_parity.probes_mods.fixtures :only (vp8-3x3-hex w4-sec43-hex))
+
+  ;; Promoted DEFLATE, VP8 lossy/anim WebP, and streaming deflate codec probes (3 probes).
+  (def promoted-deflate-vp8-probes () -> (list (list str))
+    (probe-table
+      (probe-hex "deflate_w4_parity" ((result res) (deflate z))
+        (cat "(let* ((c0 (z/crc32 \"123456789\")) (c1 (z/crc32-update -1 \"\")) (c2 (z/crc32-update 4294967297 \"\")) "
+             "(cs (z/crc32-update (z/crc32-update 0 \"12345\") \"6789\")) "
+             "(a0 (z/adler32 \"Wikipedia\")) (a1 (z/adler32-update -1 \"\")) (a2 (z/adler32-update -1 \"Wikipedia\")) "
+             "(as (z/adler32-update (z/adler32-update 1 \"Wiki\") \"pedia\")) "
+             "(g0 (match (z/gzip-compress-opts \"hello\" 6 (z/make-gzipopts \"a\" \"c\" \"x\" 7 t)) ((res/Ok s) s) ((res/Err _) \"\"))) "
+             "(g1 (match (z/gzip-compress-opts \"world\" 6 (z/make-gzipopts \"b\" \"\" \"\" 9 t)) ((res/Ok s) s) ((res/Err _) \"\"))) "
+             "(gdec (match (z/gzip-decompress-limit (cat g0 g1) 1024) ((res/Ok s) s) ((res/Err e) e))) "
+             "(zdec (match (z/zlib-decompress-limit (z/zlib-compress \"alien-deflate-w4-parity-check-0123456789\") 1024) ((res/Ok s) s) ((res/Err e) e))) "
+             "(s43 (phex-dec \"" (w4-sec43-hex) "\")) "
+             "(zsec (match (z/deflate-decompress-limit s43 65536) ((res/Ok o) (cat (str (len o)) \":\" (psha o))) ((res/Err e) e)))) "
+             "(cat (str c0) \":\" (str c1) \":\" (str c2) \":\" (str cs) \"|\" (str a0) \":\" (str a1) \":\" (str a2) \":\" (str as) \"|\" gdec \"|\" zdec \"|\" zsec))")
+        "fcaadc1b722262287ef2d4e55a3e2c6182bbde98c0af42be6b35062d4ac93b33")
+      (probe-hex-extra "webp_w8_vp8_parity" ((result res) (image img) (image_codec c) (webp w))
+        (cat "(def- w8-cat-frs ((fs (list w/WebpFrame)) (sb !strbuf)) -> str\n"
+             "  (if (null fs) (strbuf-to-str sb)\n"
+             "    (let ((b (img/image-bytes (w/webpframe-image (car fs)))))\n"
+             "      (w8-cat-frs (cdr fs) (strbuf-push-str! (strbuf-push-str! sb (cat (str (w/webpframe-duration-ms (car fs))) \":\")) (bytes-from-tvec b 0 (u8-vec-len b)))))))\n")
+        (cat "(let* ((raw (phex-dec \"" (vp8-3x3-hex) "\")) "
+             "(pal (phex-dec \"52494646d600000057454250565038580a000000100000001f0000000000414c504898000000058504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffff8700000000020200000088fe4f00000000cccb0bc6c505c9ce0ec3c202cfc8884447874a4d8d4141814d4a8a474444888f4f8283438e89498586468b8ccc8080c00c0bcb0605c5090e0e000000cccb0bc6c505c9ce0ec3c202cfc8884447874a4d8d4141814d4a8a474444888f0f56503820170000003001009d012a2000010000001400002453ae000000000000\")) "
+             "(ani (phex-dec \"524946464401000057454250565038580a00000012000000030000030000414e494d06000000000000000200414e4d46500000000000000000000300000300000a0000025650384c370000002f03c000008504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffffaf7d15fa3f0128ef0d00414e4d4650000000000000000000010000010000140000015650384c370000002f014000008504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffffaf7d15fa3f014caf0200414e4d46680000000000000000000100000100001e0000005650384c500000002f014000108504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffff870000000002020000000808000000202600e01f001800e01f206d8e29e03900c03f\")) "
+             "(dec1 (lambda ((s str)) (match (w/webp-decode s) ((res/Err e) e) "
+             "((res/Ok d) (let ((b (img/image-bytes d))) (cat (str (img/image-width d)) \"x\" (str (img/image-height d)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b))))))))) "
+             "(pr (match (w/webp-probe raw (c/codec-default-limits)) ((res/Err e) e) "
+             "((res/Ok p) (cat (str (w/webpprobe-width p)) \"x\" (str (w/webpprobe-height p)))))) "
+             "(an (match (w/webp-decode-anim ani (w/webp-anim-default-limits)) ((res/Err e) e) "
+             "((res/Ok a) (cat (str (len (w/webpanimation-frames a))) \":\" (str (w/webpanimation-loop-count a)) \":\" (psha (w8-cat-frs (w/webpanimation-frames a) (strbuf-new 256)))))))) "
+             "(cat pr \"|\" (dec1 raw) \"|\" (dec1 pal) \"|\" an))")
+        "2e77b263a214ef0179d4054a793b0cf845cfcc8009f08c6dfe955be9803de7bf")
+      (probe-extra "deflate_stream" ((result res) (deflate z) (deflate_stream ds))
+        (cat "(def- ds-probe-drain ((s ds/ZlibStream) (si i64) (so i64) (sb !strbuf) (k i64)) -> str\n"
+             "  (if (fx<= k 0) \"timeout\"\n"
+             "    (let* (((s1 ds/ZlibStream) (ds/zlib-stream-step! s si so))\n"
+             "           (o (ds/zlib-stream-out s1)) (st (ds/zlibstep-status o))\n"
+             "           ((sb1 !strbuf) (if (fx> (ds/zlibstep-produced o) 0) (strbuf-push-str! sb (ds/zlibstep-bytes o)) sb)))\n"
+             "      (cond ((fx= st 1) (strbuf-to-str sb1)) ((fx= st -1) (ds/zlibstep-err-msg o)) (t (ds-probe-drain s1 si so sb1 (fx- k 1)))))))\n"
+             "(def- ds-probe-pat ((n i64) (i i64) (sb !strbuf)) -> str\n"
+             "  (if (fx>= i n) (strbuf-to-str sb) (ds-probe-pat n (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 31) (fxshr i 4)) 255)))))\n")
+        (cat "(let* ((payload \"alien-deflate-stream-wasm32-probe-0123456789-abcdef-0123456789\") "
+             "(zb (z/zlib-compress payload)) (zn (len zb)) (mid (fxshr zn 1)) "
+             "(sl (list (cons 0 1) (cons 1 mid) (cons mid zn))) "
+             "(r-ok (ds-probe-drain (ds/zlib-stream-init-slices zb sl (len payload) 65536 1024 nil) 3 7 (strbuf-new 128) 500)) "
+             "(p32 (ds-probe-pat 32768 0 (strbuf-new 32768))) "
+             "(w32 (cat p32 (sub p32 0 258))) (a32 (adler32-update 1 w32 0 33026)) "
+             "(z32 (cat (bytes-byte 120) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 128) (bytes-byte 255) (bytes-byte 127) p32 "
+             "(bytes-byte 27) (bytes-byte 189) (bytes-byte 255) (bytes-byte 31) (bytes-byte 0) "
+             "(bytes-byte (fxand (fxshr a32 24) 255)) (bytes-byte (fxand (fxshr a32 16) 255)) "
+             "(bytes-byte (fxand (fxshr a32 8) 255)) (bytes-byte (fxand a32 255)))) "
+             "(r-32k (ds-probe-drain (ds/zlib-stream-init z32 0 (len z32) 33026) 4096 13 (strbuf-new 33026) 4000)) "
+             "(ze (z/zlib-compress \"\")) "
+             "((se0 ds/ZlibStream) (ds/zlib-stream-init ze 0 (len ze) 0)) "
+             "((se1 ds/ZlibStream) (ds/zlib-stream-step! se0 64 0)) "
+             "(r-cap (str (ds/zlibstep-status (ds/zlib-stream-out se1)))) "
+             "(r-err (ds-probe-drain (ds/zlib-stream-init (cat zb \"X\") 0 (fx+ zn 1) 128) 3 7 (strbuf-new 128) 500))) "
+             "(cat r-ok \"|\" (if (equal r-32k w32) (cat \"32k:\" (psha r-32k)) (cat \"32k-bad:\" r-32k)) \"|\" r-cap \"|\" r-err))")
+        "1722d11ce4d147bca9b79261c379ecac985e02bfdade93f4f5177970d06bb9ed")))
+)

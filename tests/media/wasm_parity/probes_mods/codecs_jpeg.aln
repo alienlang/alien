@@ -1,0 +1,40 @@
+;;; tests/media/wasm_parity/probes_mods/codecs_jpeg.aln -- W10 JPEG decode and encode probes.
+
+(module wasm_parity.probes_mods.codecs_jpeg
+  (export promoted-jpeg-probes)
+  (import wasm_parity.probes_mods.codecs_table :only (probe-table))
+  (import wasm_parity.probes_mods.fixtures :only (read-hex-expr))
+
+  ;; Promoted W10 JPEG decode & encode probes (covering jpeg_huff, jpeg_idct, jpeg_color, jpeg_scan, jpeg, jpeg_enc_geom, jpeg_fdct, jpeg_enc).
+  (def promoted-jpeg-probes () -> (list (list str)) !fs-ro
+    (let ((hx-j256 (read-hex-expr "tests/data/image/jpg_scale_256.jpg"))
+          (hx-jprg (read-hex-expr "tests/data/image/jpg_prog_420.jpg")))
+      (probe-table
+        (probe-hex "jpeg_decode" ((result res) (image img) (jpeg jd))
+          (cat "(let* ((e0 (match (jd/jpeg-decode \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e))) "
+               "(dec1 (lambda ((hx str)) (match (jd/jpeg-decode (phex-dec hx)) ((res/Err e) (error e)) "
+               "((res/Ok d) (let* ((im (jd/jpegdecoded-image d)) (b (img/image-bytes im))) "
+               "(cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \"x\" (str (img/image-channels im)) \":\" "
+               "(psha (bytes-from-tvec b 0 (u8-vec-len b)))))))))) "
+               "(cat e0 \"|\" (dec1 " hx-j256 ") \"|\" (dec1 " hx-jprg ")))")
+          "819b62958e75952e0e17f139578525eb45b1015da56fcd748e5d2f992ad5124e")
+        (probe-extra "jpeg_encode" ((result res) (image img) (jpeg jd) (jpeg_enc_geom eg) (jpeg_fdct fd) (jpeg_enc je))
+          (cat "(def- je-mk-rgb ((v !u8-vec) (i i64) (n i64)) -> u8-vec\n"
+               "  (if (fx>= i n) v\n"
+               "    (let* ((p (fx/ i 3)) (y (fxshr p 5)) (x (fxand p 31))\n"
+               "           (r (fxand (fx+ 40 (fx* x 6)) 255)) (g (fxand (fx+ 50 (fx* y 7)) 255))\n"
+               "           (b (fxand (fx+ 60 (fx* (fx+ x y) 3)) 255))\n"
+               "           ((v1 !u8-vec) (u8-vec-set v i r)) ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) g)))\n"
+               "      (je-mk-rgb (u8-vec-set v2 (fx+ i 2) b) (fx+ i 3) n))))\n")
+          (cat "(let* ((qs (eg/jpeg-enc-qscale 16 75)) "
+               "(ko (eg/jpeg-enc-huff-kraft-ok 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) "
+               "(z0 (i64-vec-ref (fd/zz-to-nat-vec) 1)) "
+               "(im (match (img/image-make 32 24 3 8 (je-mk-rgb (u8-vec-make 2304 0) 0 2304)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+               "(e0 (match (je/jpeg-encode im 0) ((res/Ok _) \"bad\") ((res/Err e) e))) "
+               "(j1 (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536)) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(j2 (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 t 0 65536)) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(d1 (match (jd/jpeg-decode j1) ((res/Ok d) (let ((b (img/image-bytes (jd/jpegdecoded-image d)))) (psha (bytes-from-tvec b 0 (u8-vec-len b))))) ((res/Err e) (error e)))) "
+               "(d2 (match (jd/jpeg-decode j2) ((res/Ok d) (let ((b (img/image-bytes (jd/jpegdecoded-image d)))) (psha (bytes-from-tvec b 0 (u8-vec-len b))))) ((res/Err e) (error e))))) "
+               "(cat (str qs) \":\" (if ko \"1\" \"0\") \":\" (str z0) \"|\" e0 \"|\" (psha j1) \"|\" d1 \"|\" (psha j2) \"|\" d2))")
+          "0cd0026f07575f6915a47161d42e4c96f6f62477aa4416fabf9fa210e54ccd71"))))
+)
