@@ -106,8 +106,9 @@
 
   ;; Extract exact n-code-point prefix of valid UTF-8 string s, or nil if s has fewer than n code points.
   (def prefix-cps ((s str) (ncps i64)) -> (? str)
-    (let ((e (utf8-cp-end s 0 (string-length s) ncps)))
-      (if (fx< e 0) nil (sub s 0 e))))
+    (let* ((n (string-length s))
+           (e (utf8-cp-end s 0 n ncps)))
+      (cond ((fx< e 0) nil) ((fx= e n) s) (t (sub s 0 e)))))
 
   ;; Merge in the current order (ties go to the first run), producing the opposite order by prepending.
   (def- merge-str ((a (list str)) (b (list str)) (asc? bool) (acc (list str))) -> (list str)
