@@ -1,10 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; tests/media/wasm_parity_test.aln -- Mobile Media Wasm32 codec & media promotion suite (Waves 5..14).
 ;;; Builds and runs all 52 promoted modules across all 4 (wasm32-wasi | wasm32-web) x (simd | nosimd) cells
-;;; under explicit --wasm-max-pages 4096 on pinned Node (v24.19.0) and Bun (1.3.11), comparing canonical
-;;; UTF-8 SHA-256 transcripts against BOTH live native x86-64 -O2 AND pinned digest constants, plus 4
-;;; automated negative transport/version self-tests.
-;;; Usage: build/alien-run --lib-dir lib tests/media/wasm_parity_test.aln [--require-wasm-rt] [--part wasm-a|wasm-b] SCRATCH_DIR [ALIEN]
+;;; under explicit --wasm-max-pages 4096, comparing canonical UTF-8 SHA-256 transcripts against live native
+;;; x86-64 -O2 and pinned digest constants, plus 4 automated negative transport/version self-tests.
+;;; --require-wasm-rt (also ALIEN_STRICT_CI=1) requires pinned Node and Bun. --require-one-wasm-rt requires
+;;; at least one engine and also accepts Node 22 releases. NODE_BIN overrides the discovered Node executable.
+;;; --preflight-only exits after engine validation; MEDIA_WASM_PREFLIGHT_DIR limits discovery in that mode
+;;; to the named directory. --engine-selftest-only runs the engine policy regressions without Wasm builds.
+;;; Usage: build/alien-run --lib-dir lib tests/media/wasm_parity_test.aln [--require-wasm-rt|--require-one-wasm-rt] [--part wasm-a|wasm-b] SCRATCH_DIR [ALIEN]
 ;;; Without --part this runs everything in one process. The two parts partition that same work for the
 ;;; parallel sections of `make test-lib`: probes alternate between them (adjacent probes compile similar
 ;;; modules, so alternating balances compile time), the three probes
@@ -14,15 +17,16 @@
 (import sh :as sh)
 (import wasm_web_sdk_checks :as web)
 (import wasm_parity.probes :only (gate-sum promoted-probes filter-probes probe-partition-check))
-(import wasm_parity.transport :only (step! clear-step! pinned-node-ver pinned-bun-ver js-harness-src
-                                    check-engine run-all-probes run-neg-selftest))
+(import wasm_parity.transport :only (step! clear-step! js-harness-src check-engine engine-failures
+                                    engine-policy-selftest run-all-probes run-neg-selftest))
 (import wasm_parity.checks :only (run-extras-a run-extras-b))
 
-;; Strips --require-wasm-rt flag from positional args.
+;; Strips runtime requirements and run modes from positional args.
 (def- pos-args ((args (list str)) (acc (list str))) -> (list str)
   (cond
     ((null args) (reverse acc))
-    ((equal (car args) "--require-wasm-rt") (pos-args (cdr args) acc))
+    ((member (car args) (list "--require-wasm-rt" "--require-one-wasm-rt" "--preflight-only" "--engine-selftest-only"))
+     (pos-args (cdr args) acc))
     ((equal (car args) "--part") (pos-args (if (null (cdr args)) nil (cdr (cdr args))) acc))
     (t (pos-args (cdr args) (cons (car args) acc)))))
 ;; The --part value of args: "" when absent, "?" when the flag repeats, lacks a value, or names no part.
@@ -35,43 +39,62 @@
            (cadr args)))
         (t (part-arg (cdr args)))))
 
-;; Entry point.
+;; Builds and runs the selected parity probes after engine preflight succeeds.
+(def- run-parity-suite ((alien str) (tmp str) (part str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((js (sh/path-join tmp "run_wasm_parity.js"))
+         (_ (write-file js (js-harness-src)))
+         (ps (promoted-probes))
+         (f-part (probe-partition-check ps))
+         (f-core (gate-sum f-part
+                   (stage (run-all-probes alien tmp js node-st bun-st (filter-probes ps 0 part nil)))
+                   (stage (if (equal part "wasm-b") 0 (run-extras-a alien tmp js node-st bun-st)))
+                   (stage (if (equal part "wasm-a") 0 (run-extras-b alien tmp js node-st bun-st)))))
+         (f-websdk-l (if (and (= f-part 0) (not (equal part "wasm-a")))
+                       (progn (step! "media wasm32 web SDK and studio") (web/run-web-sdk-check alien tmp node-st bun-st))
+                       (list 0 0)))
+         (f-neg-l (if (and (= f-part 0) (not (equal part "wasm-a")))
+                    (progn (step! "media wasm32 negative transport self-tests") (run-neg-selftest alien tmp js node-st bun-st))
+                    (list 0 0)))
+         (tot (+ f-core (+ (nth 0 f-websdk-l) (nth 0 f-neg-l))))
+         (_ (clear-step!)))
+    (if (= tot 0)
+      (progn
+        (print (cond ((equal part "wasm-a") "MEDIA_WASM_PART_OK wasm-a")
+                     ((equal part "wasm-b")
+                      (cat "MEDIA_WASM_PART_OK wasm-b websdk=" (if (= (nth 1 f-websdk-l) 1) "rt" "build-only")))
+                     (t (cat "MEDIA_WASM_PARITY_ALL_OK modules=52 cells=4 h4=1 websdk="
+                             (if (= (nth 1 f-websdk-l) 1) "rt" "build-only") " neg=4"))))
+        0)
+      (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))
+
+;; Validates engines before writing probe sources or compiling the suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (req-rt (member "--require-wasm-rt" args))
+         (pinned (or (member "--require-wasm-rt" args) (equal (sh/getenv "ALIEN_STRICT_CI") "1")))
+         (require-one (member "--require-one-wasm-rt" args))
+         (preflight (member "--preflight-only" args))
+         (selftest (member "--engine-selftest-only" args))
          (part (part-arg args))
          (pos (pos-args args nil)))
-    (if (or (not (or (= (len pos) 1) (= (len pos) 2))) (equal part "?"))
-      (progn (print-err "usage: wasm_parity_test.aln [--require-wasm-rt] [--part wasm-a|wasm-b] SCRATCH_DIR [ALIEN]") 2)
-      (let* ((tmp (car pos))
-             (alien (if (= (len pos) 2) (nth 1 pos) "build/alien"))
-             (_ (sh/mkdir-p tmp))
-             (js (sh/path-join tmp "run_wasm_parity.js"))
-             (_ (write-file js (js-harness-src)))
-             (node-st (check-engine "node" (pinned-node-ver) (if req-rt t nil)))
-             (bun-st (check-engine "bun" (pinned-bun-ver) (if req-rt t nil)))
-             (eng-fail (+ (if (equal (car node-st) "fail") 1 0)
-                          (if (equal (car bun-st) "fail") 1 0)))
-             (ps (promoted-probes))
-             (f-part (probe-partition-check ps))
-             (f-core (gate-sum (+ eng-fail f-part)
-                       (stage (run-all-probes alien tmp js node-st bun-st (filter-probes ps 0 part nil)))
-                       (stage (if (equal part "wasm-b") 0 (run-extras-a alien tmp js node-st bun-st)))
-                       (stage (if (equal part "wasm-a") 0 (run-extras-b alien tmp js node-st bun-st)))))
-             (f-websdk-l (if (and (= eng-fail 0) (= f-part 0) (not (equal part "wasm-a")))
-                           (progn (step! "media wasm32 web SDK and studio") (web/run-web-sdk-check alien tmp node-st bun-st))
-                           (list 0 0)))
-             (f-neg-l (if (and (= eng-fail 0) (= f-part 0) (not (equal part "wasm-a")))
-                        (progn (step! "media wasm32 negative transport self-tests") (run-neg-selftest alien tmp js node-st bun-st))
-                        (list 0 0)))
-             (tot (+ f-core (+ (nth 0 f-websdk-l) (nth 0 f-neg-l))))
-             (_ (clear-step!)))
-        (if (= tot 0)
-          (progn
-            (print (cond ((equal part "wasm-a") "MEDIA_WASM_PART_OK wasm-a")
-                         ((equal part "wasm-b")
-                          (cat "MEDIA_WASM_PART_OK wasm-b websdk=" (if (= (nth 1 f-websdk-l) 1) "rt" "build-only")))
-                         (t (cat "MEDIA_WASM_PARITY_ALL_OK modules=52 cells=4 h4=1 websdk="
-                                 (if (= (nth 1 f-websdk-l) 1) "rt" "build-only") " neg=4"))))
-            0)
-          (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
+    (if (or (not (or (= (len pos) 1) (= (len pos) 2))) (equal part "?") (and preflight selftest))
+      (progn (print-err (cat "usage: wasm_parity_test.aln [--preflight-only|--engine-selftest-only] "
+                             "[--require-wasm-rt|--require-one-wasm-rt] [--part wasm-a|wasm-b] SCRATCH_DIR [ALIEN]")) 2)
+      (let ((tmp (car pos))
+            (alien (if (= (len pos) 2) (nth 1 pos) "build/alien")))
+        (if selftest
+          (if (and (sh/mkdir-p tmp) (engine-policy-selftest alien tmp))
+            (progn (print "[PASS] wasm32 engine policy self-tests") 0)
+            1)
+          (let* ((override (if preflight (sh/getenv "MEDIA_WASM_PREFLIGHT_DIR") nil))
+                 (discovery (if (null override) nil (or (sh/abs-path override) ""))))
+            (if (equal discovery "")
+              (progn (print-err "wasm32 preflight: invalid MEDIA_WASM_PREFLIGHT_DIR") 2)
+              (let* ((node-st (check-engine "node" (if pinned t nil) discovery))
+                     (bun-st (check-engine "bun" (if pinned t nil) discovery))
+                     (eng-fail (engine-failures node-st bun-st (if require-one t nil))))
+                (cond
+                  (preflight (if (= eng-fail 0) 0 1))
+                  ((> eng-fail 0) (progn (clear-step!) 1))
+                  ((not (sh/mkdir-p tmp)) (progn (print-err "wasm32 parity: could not create scratch directory") 1))
+                  ((and (not (equal part "wasm-a")) (not (engine-policy-selftest alien tmp))) (progn (clear-step!) 1))
+                  (t (run-parity-suite alien tmp part node-st bun-st)))))))))))

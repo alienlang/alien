@@ -151,26 +151,26 @@
 
 ;; The work of one selection, after the shared self-check: "" runs every phase in the usual order, and each
 ;; named part runs exactly its slice of those phases (sdk also carries freshness and the optional oracles).
-(def- run-selection ((alien str) (tmp str) (full bool) (oracles bool) (req-wasm-rt bool) (part str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+(def- run-selection ((alien str) (tmp str) (full bool) (oracles bool) (rt-flag str) (part str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((equal part "hygiene") (list (+ (golden-inventory) (size-caps)) 0))
     ((or (equal part "suites-a") (equal part "suites-b"))
      (run-suites alien tmp full (selected-suites part) 2 t))
     ((or (equal part "wasm-a") (equal part "wasm-b"))
-     (progn (print "=== wasm32 build and runtime parity check ===") (media-step! "main" (cat "media " part ": wasm32 parity")) (run-wasm-parity alien tmp req-wasm-rt part)))
+     (progn (print "=== wasm32 build and runtime parity check ===") (media-step! "main" (cat "media " part ": wasm32 parity")) (run-wasm-parity alien tmp rt-flag part)))
     ((equal part "sdk")
      (add-results (run-sdk-phase alien tmp full)
                   (add-results (run-fresh-phase alien tmp) (if oracles (run-oracles tmp alien) (list 0 0)))))
     (t (let* ((fs (run-suites alien tmp full (suites) 5 nil))
               (sdk (run-sdk-phase alien tmp full))
               (_ (print "=== wasm32 build and runtime parity check ==="))
-              (wp (run-wasm-parity alien tmp req-wasm-rt ""))
+              (wp (run-wasm-parity alien tmp rt-flag ""))
               (fresh (run-fresh-phase alien tmp))
               (o (if oracles (run-oracles tmp alien) (list 0 0))))
          (add-results fs (add-results sdk (add-results wp (add-results fresh o))))))))
 
 ;; Parent entry: self-check, then the whole suite or one --part slice of it, then the terminal record.
-(def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (req-wasm-rt bool) (part str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (rt-flag str) (part str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_ (print (cat "=== mobile media suites (" (if full "full" "fast") " tier"
                         (if (fx> (len part) 0) (cat ", part " part) "") ") ===")))
          (_ (if (fx= (len (timeout-path)) 0) (error "[FAIL] media preflight: the timeout executable is not on PATH (every suite runs under it)") 0))
@@ -180,7 +180,7 @@
                 (progn (print (cat "[PASS] suites partition: " (str (length (suites)))
                                    " suites exactly cover the tests/media test files with the named checks"))
                        (media-step! "main" "media: runner self-check") (self-check tmp))))
-         (tot (if (fx> (len bad) 0) scl (add-results scl (run-selection alien tmp full oracles req-wasm-rt part))))
+         (tot (if (fx> (len bad) 0) scl (add-results scl (run-selection alien tmp full oracles rt-flag part))))
          (fails (nth 0 tot)) (skips (nth 1 tot))
          (rec (if (fx> (len part) 0) (cat "MEDIA_PART_OK " part) "MEDIA_TESTS_OK"))
          (_ (clear-media-step! "main")))
@@ -190,34 +190,40 @@
        (progn (print (cat "PASSED-WITH-SKIPS: " (str skips) " skipped check(s) above are NOT verified")) (print rec) 0))
       (t (progn (print rec) 0)))))
 
+;; Usage shared by help and argument errors.
+(def- runner-usage () -> str
+  "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt|--require-one-wasm-rt] [--part suites-a|suites-b|wasm-a|wasm-b|sdk|hygiene] SCRATCH_DIR [ALIEN]")
+
 ;; Runs the media suites in every build mode and prints the terminal record.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (env-full (equal (or (sh/getenv "MEDIA_TIER") "") "full")))
     (cond
       ((or (member "--help" args) (member "-h" args))
-       (progn (print "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] [--part suites-a|suites-b|wasm-a|wasm-b|sdk|hygiene] SCRATCH_DIR [ALIEN]") 0))
+       (progn (print (runner-usage)) 0))
       ((and (= (len args) 6) (equal (car args) "--suite"))
        (run-one-suite (nth 5 args) (nth 2 args) (nth 3 args) (nth 4 args) (equal (nth 1 args) "full")))
       (t (let* ((full (and (not (member "--fast" args)) (or env-full (member "--full" args))))
                 (oracles (member "--oracles" args))
-                (req-wasm-rt (member "--require-wasm-rt" args))
+                (rt-flag (cond ((or (member "--require-wasm-rt" args) (equal (sh/getenv "ALIEN_STRICT_CI") "1")) "--require-wasm-rt")
+                               ((member "--require-one-wasm-rt" args) "--require-one-wasm-rt")
+                               (t "")))
                 (part (part-arg args))
                 (pos (positional args nil))
                 (bad-flag (first-unknown-flag pos)))
            (cond
              ((fx> (len bad-flag) 0)
               (progn (print-err (cat "run_media_tests.aln: unknown flag: " bad-flag))
-                     (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] [--part suites-a|suites-b|wasm-a|wasm-b|sdk|hygiene] SCRATCH_DIR [ALIEN]") 2))
+                     (print-err (runner-usage)) 2))
              ((not (or (= (len pos) 1) (= (len pos) 2)))
-              (progn (print-err "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt] [--part suites-a|suites-b|wasm-a|wasm-b|sdk|hygiene] SCRATCH_DIR [ALIEN]") 2))
+              (progn (print-err (runner-usage)) 2))
              ((equal part "?")
               (progn (print-err "run_media_tests.aln: --part needs exactly one of suites-a, suites-b, wasm-a, wasm-b, sdk, hygiene") 2))
              ((and oracles (fx> (len part) 0) (not (equal part "sdk")))
               (progn (print-err "run_media_tests.aln: --oracles runs in the whole suite or in --part sdk, not in another part") 2))
              (t (let ((tmp (car pos)))
                   (sh/mkdir-p tmp)
-                  (run-all (if (= (len pos) 2) (nth 1 pos) "build/alien") tmp (if full t nil) (if oracles t nil) (if req-wasm-rt t nil) part)))))))))
+                  (run-all (if (= (len pos) 2) (nth 1 pos) "build/alien") tmp (if full t nil) (if oracles t nil) rt-flag part)))))))))
 
 ;; Returns the first dash-prefixed unrecognized argument in args, or "".
 (def- first-unknown-flag ((args (list str))) -> str
@@ -231,7 +237,8 @@
   (cond
     ((null args) (reverse acc))
     ((or (equal (car args) "--fast") (equal (car args) "--full")
-         (equal (car args) "--oracles") (equal (car args) "--require-wasm-rt"))
+         (equal (car args) "--oracles") (equal (car args) "--require-wasm-rt")
+         (equal (car args) "--require-one-wasm-rt"))
      (positional (cdr args) acc))
     ((equal (car args) "--part") (positional (if (null (cdr args)) nil (cdr (cdr args))) acc))
     (t (positional (cdr args) (cons (car args) acc)))))
