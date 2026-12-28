@@ -43,21 +43,29 @@
           ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
           (t ""))))
 
-;; Compile a Pure-Alien test driver to a relocatable host object under --strict-types --verify-ir.
-(def- compile-driver-obj ((root str) (tmp str) (src str) (out str)) -> (? str) (!io !fs-ro !exec)
-  (let ((tgt (host-alien-target)))
-    (if (equal tgt "")
-      nil
-      (let* ((obj (sh/path-join tmp out))
-             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                                   "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
-                                   "--target" tgt
-                                   "--file" (sh/path-join root src)
-                                   "--out-obj" obj)
-                             "")))
-        (if (fx= (at r 0) 0)
-          obj
-          (progn (print-err (cat "[FAIL] compile " src ":\n" (at r 1) (at r 2))) nil))))))
+;; Compile a test entry point to a verified relocatable host object.
+(def- compile-driver-input ((root str) (tmp str) (src str) (input str) (out str)) -> (? str) (!io !exec)
+  (let* ((obj (sh/path-join tmp out))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien")
+                               "--lib-dir" (sh/path-join root "lib")
+                               "--lib-dir" (sh/path-join root "tests/audio_rt/bridges")
+                               "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                               "--target" (host-alien-target) "--file" src "--out-obj" obj)
+                         input)))
+    (if (fx= (at r 0) 0)
+      obj
+      (progn (print-err (cat "[FAIL] compile " out ":\n" (at r 1) (at r 2))) nil))))
+
+;; Compile a checked-in Pure-Alien driver.
+(def- compile-driver-obj ((root str) (tmp str) (src str) (out str)) -> (? str) (!io !exec)
+  (compile-driver-input root tmp (sh/path-join root src) "" out))
+
+;; Give each regression its own executable and link only its native dependencies.
+(def- compile-case ((root str) (tmp str) (name str)) -> (? str) (!io !exec)
+  (compile-driver-input root tmp "/dev/stdin"
+    (cat "(import native_shim_driver :as cases)\n"
+         "(def main () -> i64 (!ffi !io) (cases/" name "))\n")
+    (cat name ".o")))
 
 ;; Link the independent leaf checks to the same object the production shims use.
 (def- run-mobile-leaf-unit ((cc str) (root str) (tmp str) (shim-obj str)) -> i64 (!io !fs-ro !exec)
@@ -72,68 +80,18 @@
             (progn (print-err (cat "[FAIL] run mobile leaf unit:\n" (at r 1) (at r 2))) 1)))))
     1))
 
-;; The negative duplex count sits in the far slot, because unchecked packing there wouldn't also produce -1.
-(def- run-host-policy-unit ((cc str) (root str) (tmp str) (objects (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join tmp "host_policy_unit.aln"))
-         (bin (sh/path-join tmp "host_policy_unit"))
-         (_ (write-file src
-              (cat
-                "(extern-c request \"adsp_s_aa_host_request_ok\" ((ctx i64) (r i64) (c i64) (h i64) (max-chans i64)) -> i64)\n"
-                "(extern-c buffer \"adsp_s_aa_host_buffer_request\" ((c i64) (b i64) (h i64)) -> i64)\n"
-                "(extern-c retry \"adsp_s_aa_host_retry_shared\" ((status i64) (info i64) (a i64) (r i64)) -> i64)\n"
-                "(extern-c dims \"adsp_s_aa_duplex_dims\" ((c i64) (f i64) (s i64) (d i64)) -> i64)\n"
-                "(extern-c format-ok \"adsp_s_cah_format_ok\" ((c i64) (b i64) (f i64) (e i64)) -> i64)\n"
-                "(extern-c readback \"adsp_s_cah_readback\" ((c f64) (d f64) (status i64) (r i64) (n i64) (h i64) (out c-ptr) (slice c-ptr)) -> i64)\n"
-                "(def- effective ((client f64) (device f64) (expected i64)) -> bool !ffi\n"
-                "  (= (readback client device 0 expected 256 256 (ffi-null-ptr) (ffi-null-ptr)) (if (= expected -1) -10 0)))\n"
-                "(def- stream-ok ((client f64) (requested i64) (frames i64)) -> i64 !ffi\n"
-                "  (readback client 0.0 0 requested frames 256 (ffi-null-ptr) (ffi-null-ptr)))\n"
-                "(def main () -> i64 !ffi\n"
-                "  (let ((nan (bits->f64 9221120237041090560))\n"
-                "        (pinf (bits->f64 9218868437227405312))\n"
-                "        (ninf (bits->f64 18442240474082181120)))\n"
-                "  (cond\n"
-                "    ((not (and (= (request 1 2147483647 32 2147483647 32) 1) (= (request 1 1 1 1 32) 1)\n"
-                "               (= (request 1 2147483648 2 256 32) 0) (= (request 1 0 2 256 32) 0)\n"
-                "               (= (request 1 48000 33 256 32) 0) (= (request 1 48000 0 256 32) 0)\n"
-                "               (= (request 1 48000 2 2147483648 32) 0) (= (request 1 48000 2 0 32) 0))) 1)\n"
-                "    ((not (and (= (buffer 256 128 256) 256) (= (buffer 257 128 257) 256)\n"
-                "               (= (buffer 255 128 256) 255) (= (buffer 256 -1 256) 256)\n"
-                "               (= (buffer 256 0 256) 256) (= (buffer -1 128 256) -3)\n"
-                "               (= (buffer 257 128 256) -3) (= (buffer 0 128 256) -3))) 2)\n"
-                "    ((not (and (= (retry -2 1 48000 48000) 1)\n"
-                "               (= (retry 0 1 44100 48000) 1) (= (retry 0 1 48000 44100) 1) (= (retry 0 1 48000 48000) 0))) 3)\n"
-                "    ((not (and (= (dims 1 2 3 4) 67305985) (= (dims 256 2 3 4) -1)\n"
-                "               (= (dims 256 0 0 0) -1) (= (dims 0 256 0 0) -1)\n"
-                "               (= (dims 0 0 256 0) -1) (= (dims 0 0 0 256) -1)\n"
-                "               (= (dims 255 0 0 0) 255) (= (dims 0 255 0 0) 65280)\n"
-                "               (= (dims 0 0 255 0) 16711680) (= (dims 0 0 0 255) 4278190080)\n"
-                "               (= (dims 0 -1 0 0) -1)\n"
-                "               (= (dims 1 256 3 4) -1) (= (dims 1 2 256 4) -1) (= (dims 1 2 3 256) -1))) 4)\n"
-                "    ((not (and (= (format-ok 2 32 41 2) 1) (= (format-ok 1 32 33 2) 0)\n"
-                "               (= (format-ok 3 32 33 2) 0) (= (format-ok 2 16 33 2) 0)\n"
-                "               (= (format-ok 2 64 33 2) 0) (= (format-ok 2 32 32 2) 0)\n"
-                "               (= (format-ok 2 32 1 2) 0))) 5)\n"
-                "    ((not (and (effective 44100.0 47999.5 48000) (effective 48000.49 0.0 48000)\n"
-                "               (effective 48000.0 -1.0 48000) (effective 4294967295.0 0.0 4294967295)\n"
-                "               (effective nan 0.0 -1) (effective pinf 0.0 -1) (effective ninf 0.0 -1)\n"
-                "               (effective 48000.0 nan 48000) (effective 48000.0 pinf -1)\n"
-                "               (effective 48000.0 ninf 48000) (effective -0.4 0.0 -1)\n"
-                "               (effective -1.0 0.0 -1) (effective 4294967295.5 0.0 -1)\n"
-                "               (effective 48000.0 4294967296.0 -1) (effective 0.0 0.0 -1))) 6)\n"
-                "    ((not (and (= (stream-ok 48000.0 48000 256) 0) (= (stream-ok 48000.0 48000 128) 0)\n"
-                "               (= (stream-ok 44100.0 48000 256) -12) (= (stream-ok 48000.0 44100 256) -12)\n"
-                "               (= (stream-ok 48000.0 48000 257) -12))) 7)\n"
-                "    (t 0))))\n"))))
-    (if-some (driver (compile-driver-obj root tmp src "host_policy_unit.o"))
-      (let ((link (sh/exec-cmd (append (list cc driver "-o" bin) objects) "")))
-        (if (not (fx= (at link 0) 0))
-          (progn (print-err (cat "[FAIL] link host policy unit:\n" (at link 2))) 1)
-          (let ((r (sh/exec-cmd (list bin) "")))
-            (if (fx= (at r 0) 0)
-              (progn (print "[OK] native_shim_test (AAudio and CoreAudio host policy boundaries)") 0)
-              (progn (print-err (cat "[FAIL] host policy unit case group " (str (at r 0)) ":\n" (at r 2))) 1)))))
-      1)))
+;; Run the seven independent host policy assertion groups.
+(def- run-host-policy-unit ((cc str) (root str) (tmp str) (objects (list str))) -> i64 (!io !exec)
+  (if-some (driver (compile-case root tmp "host-policy"))
+    (let* ((bin (sh/path-join tmp "host_policy_unit"))
+           (link (sh/exec-cmd (append (list cc driver "-o" bin) objects) "")))
+      (if (not (fx= (at link 0) 0))
+        (progn (print-err (cat "[FAIL] link host policy unit:\n" (at link 2))) 1)
+        (let ((r (sh/exec-cmd (list bin) "")))
+          (if (fx= (at r 0) 0)
+            (progn (print "[OK] native_shim_test (AAudio and CoreAudio host policy boundaries)") 0)
+            (progn (print-err (cat "[FAIL] host policy unit case group " (str (at r 0)) ":\n" (at r 2))) 1)))))
+    1))
 
 ;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
 ;; Also generates the module header with `--emit-header` next to the object, so the C shims in this suite
@@ -160,7 +118,7 @@
           (progn (print-err (cat "[FAIL] compile " rel ":\n" (at r 1) (at r 2))) nil))))))
 
 ;; Compile `tests/audio_rt/audio_test_cb_s.aln` under `--alien-s --hidden --allow-fp-simd --verify-ir` with its
-;; `--emit-header` (pinned by the header boundary, so prototype drift fails the build), and audit the object:
+;; `--emit-header` (pinned by the Clang header audit, so prototype drift fails the build), and audit the object:
 ;; 0 UND symbols, 0 `.rodata` constant-pool sections, and 0 `__atomic_*` references.
 (def- compile-cb-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
   (let* ((tgt (host-alien-target))
@@ -185,157 +143,297 @@
            (progn (print "[OK] native_shim_test (audio_test_cb_s.o --allow-fp-simd: 0 UND, 0 .rodata, 0 __atomic_*)") obj)
            (progn (print-err (cat "[FAIL] audio_test_cb_s.o audit:\n" (at ru 1) (at ra 1) (at rs 1))) nil)))))))
 
-;; Probe whether compiler `cc` has a working sanitizer runtime for `flags` (without masking real suite build errors).
-(def- probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool (!fs !exec)
-  (let* ((src (sh/path-join tmp (cat "san_probe_" tag ".c")))
-         (bin (sh/path-join tmp (cat "san_probe_" tag)))
-         (_ (write-file src "int main(void) { return 0; }\n"))
-         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
-    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+;; Compile and run a minimal program with the C sanitizer constructor and Alien entry.
+(def- probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool !exec
+  (let* ((bin (sh/path-join tmp (cat "san_probe_" tag)))
+         (main-obj (sh/path-join tmp "san_probe.o"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list "-x" "c" "/dev/null" "-x" "none" main-obj "-o" bin))) "")))
+    (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
 
-;; The generated public-header boundary, compiled in every mode's clang invocation so
-;; the sanitizer flag and inlines get that mode's instrumentation. It holds only what
-;; Alien can't spell against the C headers: _Static_assert layout and constant pins,
-;; _Generic signature pins for the Alien-S leaves the bridge calls, the kernel-vtable
-;; macro, and static-inline thunks. Offsets for bridge-owned blocks aren't here because
-;; the bridge defines them; every header offset the driver or bridge hard-codes is.
-(def- header-boundary-source () -> str
-  (cat
-    "#define _POSIX_C_SOURCE 200809L\n"
-    "#include <pthread.h>\n"
-    "#include <stddef.h>\n"
-    "#include <stdint.h>\n"
-    "#include \"adsp_abi.h\"\n"
-    "#include \"apple/adsp_coreaudio.h\"\n"
-    "#include \"apple/adsp_coreaudio_duplex.h\"\n"
-    "#include \"android/adsp_aaudio.h\"\n"
-    "#include \"android/adsp_aaudio_duplex.h\"\n"
-    "#include \"native/adsp_fifo.h\"\n"
-    "#include \"native/adsp_gate.h\"\n"
-    "#include \"native/adsp_swap_rack.h\"\n"
-    "#include \"audio_test_cb_s.h\"\n"
-    "ADSP_DECLARE_KERNEL(adsp_w1_gain_mix);\n"
-    "#define OF(T, f, v) (offsetof(struct T, f) == (v))\n"
-    "_Static_assert(sizeof(struct adsp_shim_stats) == 96 && sizeof(struct adsp_spsc_fifo) == 384 &&\n"
-    "  sizeof(struct adsp_aa_duplex_ctx) == 400 && sizeof(struct adsp_aa_duplex_account) == 112 &&\n"
-    "  sizeof(struct adsp_ca_duplex_ctx) == 320 && sizeof(struct adsp_ca_duplex_stats) == 48 &&\n"
-    "  sizeof(struct adsp_swap_rack) == 496 && sizeof(struct adsp_event) == 24 &&\n"
-    "  OF(adsp_ca_manager, active_ctx, 136) && OF(adsp_ca_manager, retired_ctx, 152) &&\n"
-    "  OF(adsp_ca_manager, slab, 160) && OF(adsp_ca_manager, failed, 200) &&\n"
-    "  OF(adsp_ca_manager, prod_gate, 32) && OF(adsp_ca_manager, stats, 40) &&\n"
-    "  OF(adsp_aa_manager, active_ctx, 208) && OF(adsp_aa_manager, retired_ctx, 224) &&\n"
-    "  OF(adsp_aa_manager, slab, 232) && OF(adsp_aa_manager, failed, 280) &&\n"
-    "  OF(adsp_aa_manager, prod_gate, 64) && OF(adsp_ca_ctx, extra_out_buf, 216) &&\n"
-    "  OF(adsp_ca_ctx, last_frame0_gap, 248) && OF(adsp_aa_ctx, teardown_req, 12) &&\n"
-    "  OF(adsp_aa_ctx, max_frames, 192) && OF(adsp_aa_ctx, last_frame0_gap, 232) &&\n"
-    "  OF(adsp_ca_duplex_ctx, ts_baseline_valid, 292) && OF(adsp_ca_duplex_stats, ts_discontinuities, 24) &&\n"
-    "  OF(adsp_aa_duplex_account, discarded_resync_frames, 56) && OF(adsp_swap_rack, active_idx, 416) &&\n"
-    "  OF(adsp_swap_rack, swaps_completed, 456) && OF(adsp_ca_manager, slab_bytes, 168) &&\n"
-    "  OF(adsp_ca_manager, slab_mlocked, 176) && OF(adsp_ca_manager, stats.restarts, 120) &&\n"
-    "  OF(adsp_aa_manager, slab_bytes, 240) && OF(adsp_aa_manager, slab_mlocked, 248) &&\n"
-    "  OF(adsp_aa_ctx, sample_rate, 196) && OF(adsp_ca_ctx, extra_out_chans, 224) &&\n"
-    "  OF(adsp_ca_duplex_ctx, last_frame0_valid, 296) && OF(adsp_shim_stats, callbacks_rejected_unready, 8) &&\n"
-    "  OF(adsp_shim_stats, chunk_errors, 48) && OF(adsp_shim_stats, ts_discontinuities, 56) &&\n"
-    "  OF(adsp_shim_stats, frames_rendered, 72) && OF(adsp_shim_stats, restarts, 80) &&\n"
-    "  OF(adsp_shim_stats, min_callback_frames, 88) && OF(adsp_shim_stats, max_callback_frames, 92) &&\n"
-    "  OF(adsp_swap_rack, swap_errors, 464) && OF(adsp_swap_rack, xfade_samples_rendered, 472) &&\n"
-    "  OF(adsp_swap_rack, process_errors, 488) && sizeof(struct adsp_aa_input_ops) == 32 &&\n"
-    "  OF(adsp_aa_input_ops, get_xrun_count, 16) && OF(adsp_aa_duplex_ctx, gate, 0) &&\n"
-    "  OF(adsp_ca_duplex_ctx, gate, 0) && OF(adsp_spsc_fifo, cap_frames, 8) &&\n"
-    "  OF(adsp_spsc_fifo, chans, 12) && OF(adsp_spsc_fifo, mask, 16) &&\n"
-    "  OF(adsp_spsc_fifo, wr_idx, 128) && OF(adsp_spsc_fifo, rd_idx, 256) &&\n"
-    "  ADSP_AA_STATE_CLOSED == 12 && ADSP_AA_STATE_DISCONNECTED == 13 &&\n"
-    "  sizeof(struct adsp_kernel_vtable) == 144 && OF(adsp_kernel_vtable, abi_version, 0) &&\n"
-    "  OF(adsp_kernel_vtable, layout_hash, 8) && OF(adsp_kernel_vtable, slab_bytes, 16) &&\n"
-    "  OF(adsp_kernel_vtable, slab_align, 24) && OF(adsp_kernel_vtable, max_frames, 32) &&\n"
-    "  OF(adsp_kernel_vtable, channels_in, 40) && OF(adsp_kernel_vtable, channels_out, 48) &&\n"
-    "  OF(adsp_kernel_vtable, latency_frames, 56) && OF(adsp_kernel_vtable, ring_capacity, 64) &&\n"
-    "  OF(adsp_kernel_vtable, init, 72) && OF(adsp_kernel_vtable, param_set, 80) &&\n"
-    "  OF(adsp_kernel_vtable, table_set, 88) && OF(adsp_kernel_vtable, bank_set, 96) &&\n"
-    "  OF(adsp_kernel_vtable, prefault, 104) && OF(adsp_kernel_vtable, position, 112) &&\n"
-    "  OF(adsp_kernel_vtable, ring_push_n, 120) && OF(adsp_kernel_vtable, process, 128) &&\n"
-    "  OF(adsp_kernel_vtable, process_interleaved, 136) && sizeof(pthread_t) == 8 &&\n"
-    "  OF(adsp_event, kind, 0) && OF(adsp_event, when, 8) &&\n"
-    "  OF(adsp_event, value, 16) && sizeof(struct adsp_ca_buffer) == 16 &&\n"
-    "  OF(adsp_ca_buffer, data, 8) && sizeof(struct adsp_ca_buffer_list) == 16 &&\n"
-    "  OF(adsp_ca_buffer_list, buffers, 8) && OF(adsp_ca_ctx, gate, 0) &&\n"
-    "  OF(adsp_ca_ctx, test_hook, 264) && OF(adsp_ca_ctx, test_hook_user, 272) &&\n"
-    "  OF(adsp_aa_ctx, gate, 0) && OF(adsp_aa_ctx, test_hook, 248) &&\n"
-    "  OF(adsp_aa_ctx, test_hook_user, 256) && sizeof(struct adsp_ca_manager) == 208 &&\n"
-    "  sizeof(struct adsp_aa_manager) == 288 && sizeof(struct adsp_ca_platform_ops) == 32 &&\n"
-    "  OF(adsp_ca_platform_ops, user, 0) && OF(adsp_ca_platform_ops, create_and_start, 8) &&\n"
-    "  OF(adsp_ca_platform_ops, stop_unit, 16) && OF(adsp_ca_platform_ops, dispose_unit, 24) &&\n"
-    "  sizeof(struct adsp_aa_platform_ops) == 64 && OF(adsp_aa_platform_ops, user, 0) &&\n"
-    "  OF(adsp_aa_platform_ops, open_stream, 8) && OF(adsp_aa_platform_ops, start_stream, 16) &&\n"
-    "  OF(adsp_aa_platform_ops, get_state, 24) && OF(adsp_aa_platform_ops, request_stop, 32) &&\n"
-    "  OF(adsp_aa_platform_ops, wait_for_state_change, 40) && OF(adsp_aa_platform_ops, close_stream, 48) &&\n"
-    "  OF(adsp_aa_platform_ops, get_xrun_count, 56) && sizeof(struct adsp_aa_stream_info) == 36 &&\n"
-    "  OF(adsp_aa_stream_info, format, 0) && OF(adsp_aa_stream_info, sample_rate, 4) &&\n"
-    "  OF(adsp_aa_stream_info, channel_count, 8) && OF(adsp_aa_stream_info, buffer_capacity, 24) &&\n"
-    "  OF(adsp_aa_input_ops, user, 0) && OF(adsp_aa_input_ops, read_nonblocking, 8) &&\n"
-    "  ADSP_OK == 0 && ADSP_ERR_ARG == -2 &&\n"
-    "  ADSP_EV_PARAM == 1 && ADSP_EV_FLAG_SINGLE == 0 &&\n"
-    "  ADSP_CA_OK == 0 && ADSP_CA_ACTION_OUTPUT_IS_SILENCE == 16 &&\n"
-    "  ADSP_CA_HOOK_AFTER_ADMIT == 1 && ADSP_AA_HOOK_AFTER_ADMIT == 1 &&\n"
-    "  ADSP_AA_STATE_OPEN == 2 && ADSP_AA_STATE_STARTED == 4 &&\n"
-    "  ADSP_AA_STATE_STOPPED == 10 && ADSP_AA_FORMAT_PCM_FLOAT == 2,\n"
-    "  \"native shim ABI layout mismatch\");\n"
-    "#define PIN(f, T) _Static_assert(_Generic(&f, T: 1, default: 0), #f \" signature drift\");\n"
-    "PIN(atcb_u32_0, int64_t (*)(void))\n"
-    "PIN(atcb_u32_1, int64_t (*)(void))\n"
-    "PIN(atcb_u32_2, int64_t (*)(void))\n"
-    "PIN(atcb_u32_3, int64_t (*)(void))\n"
-    "PIN(atcb_u32_8, int64_t (*)(void))\n"
-    "PIN(atcb_u32_16, int64_t (*)(void))\n"
-    "PIN(atcb_u32_17, int64_t (*)(void))\n"
-    "PIN(atcb_u32_32, int64_t (*)(void))\n"
-    "PIN(atcb_u32_64, int64_t (*)(void))\n"
-    "PIN(atcb_u32_128, int64_t (*)(void))\n"
-    "PIN(atcb_u32_huge, int64_t (*)(void))\n"
-    "PIN(atcb_hash_dup, int64_t (*)(void))\n"
-    "PIN(atcb_dmi_xrun, int64_t (*)(const uint32_t *, int64_t))\n"
-    "PIN(atcb_aa_gstate, int64_t (*)(const uint32_t *, int64_t))\n"
-    "PIN(atcb_aa_start, int64_t (*)(uint32_t *, int64_t))\n"
-    "PIN(atcb_aa_rstop, int64_t (*)(uint32_t *, int64_t))\n"
-    "PIN(atcb_aa_close, int64_t (*)(uint32_t *, int64_t))\n"
-    "PIN(atcb_ok4, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
-    "PIN(atcb_bs, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
-    "PIN(atcb_err_pos4, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
-    "PIN(atcb_err_unst4, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
-    "PIN(atcb_ok1, int64_t (*)(int64_t))\n"
-    "PIN(atcb_ok3, int64_t (*)(int64_t, int64_t, double))\n"
-    "PIN(atcb_rp, int64_t (*)(int64_t, int64_t, int64_t))\n"
-    "PIN(atcb_err_unst2, int64_t (*)(int64_t, int64_t))\n"
-    "PIN(atcb_pos_zero, int64_t (*)(int64_t, uint32_t *))\n"
-    "PIN(atcb_zero_8, int64_t (*)(uint64_t *, int64_t))\n"
-    "PIN(atcb_zero_ilv2, int64_t (*)(int64_t, int64_t, float *, int64_t))\n"
-    "PIN(atcb_dmi_read, int64_t (*)(uint32_t *, int64_t, float *, int64_t))\n"
-    "PIN(atcb_aa_wait, int64_t (*)(uint64_t *, int64_t, int64_t, uint32_t *, int64_t))\n"
-    "PIN(atcb_fill2, int64_t (*)(float *, float *, int64_t, float, float))\n"
-    "PIN(atcb_swap_ip, int64_t (*)(const float *, const float *, float *, float *, int64_t, int64_t))\n"
-    "PIN(atcb_ds_proc, int64_t (*)(uint32_t *, const float *, float *, float *, int64_t))\n"
-    "PIN(atcb_add_q2, int64_t (*)(float *, float *, int64_t))\n"
-    "PIN(atcb_add_qn, int64_t (*)(float *, int64_t))\n"
-    "PIN(atcb_val_spy, int64_t (*)(float *, uint32_t *, const float *, const float *, float *, float *, int64_t))\n"
-    "PIN(atcb_fill1, int64_t (*)(float *, int64_t, float))\n"
-    "void ns_base_vt(struct adsp_kernel_vtable *o) { *o = (struct adsp_kernel_vtable)ADSP_KERNEL_VTABLE(adsp_w1_gain_mix); }\n"
-    "#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)\n"
-    "int32_t ns_is_sanitized(void) { return 1; }\n"
-    "#elif defined(__has_feature)\n"
-    "int32_t ns_is_sanitized(void) { return __has_feature(address_sanitizer) || __has_feature(thread_sanitizer); }\n"
-    "#else\n"
-    "int32_t ns_is_sanitized(void) { return 0; }\n"
-    "#endif\n"
-    "int32_t ns_gate_op(struct adsp_gate *g, int32_t op) {\n"
-    "  return !g ? -1 : op == 0 ? (adsp_gate_publish_ready(g), 0) : (op == 1 ? adsp_gate_open(g) : (op == 2 ? (adsp_gate_mark_gap(g), 0) : adsp_gate_close_and_wait(g, 10000000ull)));\n"
-    "}\n"
-    "uint32_t ns_sr_act_lat(const struct adsp_swap_rack *r) { return adsp_swap_rack_active_latency(r); }\n"
-    "uint32_t ns_sr_act_idx(const struct adsp_swap_rack *r) { return adsp_swap_rack_active_idx(r); }\n"
-    "uint32_t ns_sr_state(const struct adsp_swap_rack *r) { return adsp_swap_rack_state(r); }\n"))
 
-;; Compile the Pure-Alien bridge library and its Typed Alien-S atomics, then write
-;; the generated header boundary. ThreadSanitizer links use the atomics copy built
-;; with --tsan-atomics.
+;; Supply headers directly to Clang so compiler-reported layout and prototype
+;; data can be checked against the offsets and signatures used by Alien FFI.
+(def- header-flags ((root str) (tmp str)) -> (list str)
+  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-D_POSIX_C_SOURCE=200809L"
+        (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
+        "-include" "pthread.h" "-include" "apple/adsp_coreaudio_duplex.h"
+        "-include" "android/adsp_aaudio_duplex.h" "-include" "native/adsp_fifo.h"
+        "-include" "native/adsp_swap_rack.h" "-include" "audio_test_cb_s.h"))
+
+;; All ABI pins used by the driver and bridge, plus the standalone CoreAudio
+;; regression's capture fields and the lazy consumer's gate and stats.
+(def- layout-pins () -> (list (list any))
+  '(
+    ("adsp_shim_stats" ("sizeof" "96") ("callbacks_rejected_unready" "8") ("chunk_errors" "48")
+      ("ts_discontinuities" "56") ("frames_rendered" "72") ("restarts" "80") ("min_callback_frames" "88")
+      ("max_callback_frames" "92") ("callbacks_admitted" "0") ("callbacks_rejected_closed" "16")
+      ("gap_frames_marked" "64"))
+    ("adsp_spsc_fifo" ("sizeof" "384") ("cap_frames" "8") ("chans" "12") ("mask" "16") ("wr_idx" "128")
+      ("rd_idx" "256"))
+    ("adsp_aa_duplex_ctx" ("sizeof" "400") ("gate" "0"))
+    ("adsp_aa_duplex_account" ("sizeof" "112") ("discarded_resync_frames" "56"))
+    ("adsp_ca_duplex_ctx" ("sizeof" "320") ("ts_baseline_valid" "292") ("last_frame0_valid" "296")
+      ("gate" "0"))
+    ("adsp_ca_duplex_stats" ("sizeof" "48") ("ts_discontinuities" "24"))
+    ("adsp_swap_rack" ("sizeof" "496") ("active_idx" "416") ("swaps_completed" "456") ("swap_errors" "464")
+      ("xfade_samples_rendered" "472") ("process_errors" "488"))
+    ("adsp_event" ("sizeof" "24") ("kind" "0") ("when" "8") ("value" "16"))
+    ("adsp_aa_input_ops" ("sizeof" "32") ("get_xrun_count" "16") ("user" "0") ("read_nonblocking" "8"))
+    ("adsp_kernel_vtable" ("sizeof" "144") ("abi_version" "0") ("layout_hash" "8") ("slab_bytes" "16")
+      ("slab_align" "24") ("max_frames" "32") ("channels_in" "40") ("channels_out" "48")
+      ("latency_frames" "56") ("ring_capacity" "64") ("init" "72") ("param_set" "80") ("table_set" "88")
+      ("bank_set" "96") ("prefault" "104") ("position" "112") ("ring_push_n" "120") ("process" "128")
+      ("process_interleaved" "136"))
+    ("adsp_ca_buffer" ("sizeof" "16") ("data" "8") ("num_channels" "0") ("data_byte_size" "4"))
+    ("adsp_ca_buffer_list" ("sizeof" "16") ("buffers" "8") ("num_buffers" "0"))
+    ("adsp_ca_manager" ("sizeof" "208") ("active_ctx" "136") ("retired_ctx" "152") ("slab" "160")
+      ("failed" "200") ("prod_gate" "32") ("stats" "40") ("slab_bytes" "168") ("slab_mlocked" "176")
+      ("stats.restarts" "120"))
+    ("adsp_aa_manager" ("sizeof" "288") ("active_ctx" "208") ("retired_ctx" "224") ("slab" "232")
+      ("failed" "280") ("prod_gate" "64") ("slab_bytes" "240") ("slab_mlocked" "248"))
+    ("adsp_ca_platform_ops" ("sizeof" "32") ("user" "0") ("create_and_start" "8") ("stop_unit" "16")
+      ("dispose_unit" "24"))
+    ("adsp_aa_platform_ops" ("sizeof" "64") ("user" "0") ("open_stream" "8") ("start_stream" "16")
+      ("get_state" "24") ("request_stop" "32") ("wait_for_state_change" "40") ("close_stream" "48")
+      ("get_xrun_count" "56"))
+    ("adsp_aa_stream_info" ("sizeof" "36") ("format" "0") ("sample_rate" "4") ("channel_count" "8")
+      ("buffer_capacity" "24"))
+    ("adsp_ca_ctx" ("extra_out_buf" "216") ("last_frame0_gap" "248") ("extra_out_chans" "224") ("gate" "0")
+      ("test_hook" "264") ("test_hook_user" "272") ("input_chans" "20") ("has_validity_bus" "28")
+      ("sample_rate" "32"))
+    ("adsp_aa_ctx" ("teardown_req" "12") ("max_frames" "192") ("last_frame0_gap" "232")
+      ("sample_rate" "196") ("gate" "0") ("test_hook" "248") ("test_hook_user" "256"))
+    ("adsp_gate" ("sizeof" "12"))
+  ))
+
+;; Record each complete type, direct field, and nested stats field by name.
+(def- read-layouts ((lines (list str)) (record str) (parent str) (out (map str str))) -> (map str str)
+  (if (null lines)
+    out
+    (let* ((line (car lines))
+           (bar (string-find line "|" 0))
+           (entry (if (fx< bar 0) "" (sub line (fx+ bar 1) (len line))))
+           (col (s/trim-left entry))
+           (depth (fx- (len entry) (len col)))
+           (words (s/split-ws col))
+           (field (if (pairp words) (car (reverse words)) ""))
+           (off (if (fx< bar 0) "" (s/trim (sub line 0 bar))))
+           (rest (cdr lines)))
+      (cond
+        ((and (fx= depth 1) (s/starts-with col "struct adsp_"))
+         (read-layouts rest field "" out))
+        ((or (equal record "") (equal entry "")) (read-layouts rest "" "" out))
+        ((s/starts-with col "[sizeof=")
+         (read-layouts rest "" ""
+           (put out (cat record ".sizeof") (sub col 8 (string-find col "," 8)))))
+        ((fx= depth 3) (read-layouts rest record field (put out (cat record "." field) off)))
+        ((and (fx= depth 5) (equal parent "stats"))
+         (read-layouts rest record parent (put out (cat record ".stats." field) off)))
+        (t (read-layouts rest record parent out))))))
+
+;; Check exact field offsets and sizes, failing if a record or field is absent.
+(def- check-fields ((abi (map str str)) (record str) (pins (list (list str)))) -> bool !io
+  (cond
+    ((null pins) t)
+    (t (let* ((pin (car pins))
+              (key (cat record "." (car pin)))
+              (want (nth 1 pin))
+              (actual (get-or abi key "missing")))
+         (if (equal actual want)
+           (check-fields abi record (cdr pins))
+           (progn (print-err (cat "[FAIL] native shim layout " key " expected " want ", got " actual)) nil))))))
+
+;; Walk the pinned struct layouts.
+(def- check-records ((abi (map str str)) (pins (list (list any)))) -> bool !io
+  (or (null pins)
+      (and (check-fields abi (car (car pins)) (cdr (car pins)))
+           (check-records abi (cdr pins)))))
+
+;; Read the FunctionDecl type computed from the generated header by Clang.
+(def- header-type ((lines (list str)) (kind str) (name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((line (car lines))
+           (prefix (cat " " name " '"))
+           (pos (string-find line prefix 0))
+           (start (fx+ pos (len prefix))))
+      (if (and (fx>= pos 0) (s/contains line kind))
+        (let* ((end (string-find line "'" start))
+               (canonical (string-find line "':'" end)))
+          (if (and (equal kind "TypedefDecl ") (fx= canonical end))
+            (sub line (fx+ end 3) (string-find line "'" (fx+ end 3)))
+            (sub line start end)))
+        (header-type (cdr lines) kind name)))))
+
+;; Check all native callback declarations, including pointer const and FP types.
+(def- callback-prototypes () -> (list (list str))
+  '(
+    ("atcb_u32_0" "int64_t (void)")
+    ("atcb_u32_1" "int64_t (void)")
+    ("atcb_u32_2" "int64_t (void)")
+    ("atcb_u32_3" "int64_t (void)")
+    ("atcb_u32_8" "int64_t (void)")
+    ("atcb_u32_16" "int64_t (void)")
+    ("atcb_u32_17" "int64_t (void)")
+    ("atcb_u32_32" "int64_t (void)")
+    ("atcb_u32_64" "int64_t (void)")
+    ("atcb_u32_128" "int64_t (void)")
+    ("atcb_u32_huge" "int64_t (void)")
+    ("atcb_hash_dup" "int64_t (void)")
+    ("atcb_dmi_xrun" "int64_t (const uint32_t *, int64_t)")
+    ("atcb_aa_gstate" "int64_t (const uint32_t *, int64_t)")
+    ("atcb_aa_start" "int64_t (uint32_t *, int64_t)")
+    ("atcb_aa_rstop" "int64_t (uint32_t *, int64_t)")
+    ("atcb_aa_close" "int64_t (uint32_t *, int64_t)")
+    ("atcb_ok4" "int64_t (int64_t, int64_t, int64_t, int64_t)")
+    ("atcb_bs" "int64_t (int64_t, int64_t, int64_t, int64_t)")
+    ("atcb_err_pos4" "int64_t (int64_t, int64_t, int64_t, int64_t)")
+    ("atcb_err_unst4" "int64_t (int64_t, int64_t, int64_t, int64_t)")
+    ("atcb_ok1" "int64_t (int64_t)")
+    ("atcb_ok3" "int64_t (int64_t, int64_t, double)")
+    ("atcb_rp" "int64_t (int64_t, int64_t, int64_t)")
+    ("atcb_err_unst2" "int64_t (int64_t, int64_t)")
+    ("atcb_pos_zero" "int64_t (int64_t, uint32_t *)")
+    ("atcb_zero_8" "int64_t (uint64_t *, int64_t)")
+    ("atcb_zero_ilv2" "int64_t (int64_t, int64_t, float *, int64_t)")
+    ("atcb_dmi_read" "int64_t (uint32_t *, int64_t, float *, int64_t)")
+    ("atcb_aa_wait" "int64_t (uint64_t *, int64_t, int64_t, uint32_t *, int64_t)")
+    ("atcb_fill2" "int64_t (float *, float *, int64_t, float, float)")
+    ("atcb_swap_ip" "int64_t (const float *, const float *, float *, float *, int64_t, int64_t)")
+    ("atcb_ds_proc" "int64_t (uint32_t *, const float *, float *, float *, int64_t)")
+    ("atcb_add_q2" "int64_t (float *, float *, int64_t)")
+    ("atcb_add_qn" "int64_t (float *, int64_t)")
+    ("atcb_val_spy" "int64_t (float *, uint32_t *, const float *, const float *, float *, float *, int64_t)")
+    ("atcb_fill1" "int64_t (float *, int64_t, float)")
+  ))
+
+;; Compare the pinned callback declarations with Clang's parsed prototypes.
+(def- check-prototypes ((ast (list str)) (pins (list (list str)))) -> bool !io
+  (if (null pins) t
+    (let* ((name (car (car pins)))
+           (actual (header-type ast "FunctionDecl " name))
+           (want (nth 1 (car pins))))
+      (if (equal actual want)
+        (check-prototypes ast (cdr pins))
+        (progn (print-err (cat "[FAIL] native shim prototype " name " expected " want ", got " actual)) nil)))))
+
+;; Parse the literal and left-shift forms used by the public integer macros.
+(def- macro-int ((value str)) -> (? i64)
+  (let* ((clean (s/trim (s/replace-all (s/replace-all (s/replace-all value "(" "") ")" "") "u" "")))
+         (parts (s/split-str clean "<<"))
+         (n (s/parse-int-strict (s/trim (car parts)))))
+    (if (or (null n) (null (cdr parts))) n
+      (let ((shift (s/parse-uint (s/trim (nth 1 parts)))))
+        (if (and (null (cddr parts)) (not (null shift)) (fx< shift 61))
+          (fxshl n shift)
+          nil)))))
+
+;; Index only the macro names and values emitted by the C preprocessor.
+(def- read-macros ((lines (list str)) (out (map str str))) -> (map str str)
+  (if (null lines) out
+    (let* ((line (car lines))
+           (end (if (s/starts-with line "#define ") (string-find line " " 8) -1)))
+      (read-macros (cdr lines)
+        (if (fx< end 0) out
+          (put out (sub line 8 end) (sub line (fx+ end 1) (len line))))))))
+
+;; ABI values used as literals in the FFI tests.
+(def- constant-pins () -> (list (list any))
+  '(
+    ("ADSP_AA_STATE_CLOSED" 12)
+    ("ADSP_AA_STATE_DISCONNECTED" 13)
+    ("ADSP_OK" 0)
+    ("ADSP_ERR_ARG" -2)
+    ("ADSP_EV_PARAM" 1)
+    ("ADSP_EV_FLAG_SINGLE" 0)
+    ("ADSP_CA_OK" 0)
+    ("ADSP_CA_ACTION_OUTPUT_IS_SILENCE" 16)
+    ("ADSP_CA_HOOK_AFTER_ADMIT" 1)
+    ("ADSP_AA_HOOK_AFTER_ADMIT" 1)
+    ("ADSP_AA_STATE_OPEN" 2)
+    ("ADSP_AA_STATE_STARTED" 4)
+    ("ADSP_AA_STATE_STOPPED" 10)
+    ("ADSP_AA_FORMAT_PCM_FLOAT" 2)
+    ("ADSP_AA_CONTINUE" 0)
+    ("ADSP_ABI_VERSION_V1" 1)
+    ("ADSP_CA_TS_SAMPLE_TIME_VALID" 1)
+  ))
+
+;; Fail closed if a required macro is absent, unevaluable, or has drifted.
+(def- check-constants ((macros (map str str)) (pins (list (list any)))) -> bool !io
+  (if (null pins) t
+    (let* ((name (car (car pins)))
+           (value (get-or macros name "missing"))
+           (want (nth 1 (car pins))))
+      (if (equal (macro-int value) want)
+        (check-constants macros (cdr pins))
+        (progn (print-err (cat "[FAIL] native shim constant " name " expected " (str want) ", got " value)) nil)))))
+
+;; Check pthread_t's storage width from the typedef and Clang's target widths.
+(def- check-thread-width ((ast (list str)) (macros (map str str))) -> bool !io
+  (let* ((ty (header-type ast "TypedefDecl " "pthread_t"))
+         (size (cond ((s/ends-with ty "*") "__SIZEOF_POINTER__")
+                     ((s/contains ty "long long") "__SIZEOF_LONG_LONG__")
+                     ((s/contains ty "long") "__SIZEOF_LONG__")
+                     ((s/contains ty "int") "__SIZEOF_INT__")
+                     (t ""))))
+    (if (equal (get-or macros size "") "8") t
+      (progn (print-err (cat "[FAIL] expected 8-byte pthread_t, got " ty)) nil))))
+
+;; The timestamp baseline compares native binary64 words on little-endian targets.
+(def- check-byte-order ((macros (map str str))) -> bool !io
+  (let ((order (get-or macros "__BYTE_ORDER__" "missing"))
+        (little (get-or macros "__ORDER_LITTLE_ENDIAN__" "")))
+    (if (or (equal order "__ORDER_LITTLE_ENDIAN__") (equal order little))
+      t
+      (progn (print-err "[FAIL] fp_leaf_parity requires a little-endian target") nil))))
+
+;; Audit all C header pins before linking the native suite.
+(def- audit-headers ((clang str) (root str) (tmp str)) -> bool (!io !exec)
+  (let* ((base (cons clang (header-flags root tmp)))
+         (dump (sh/exec-cmd
+                 (append base (list "-Xclang" "-fdump-record-layouts-complete" "-Xclang" "-ast-dump" "-fsyntax-only" "-x" "c" "/dev/null")) ""))
+         (defs (sh/exec-cmd (append base (list "-E" "-dM" "-x" "c" "/dev/null")) "")))
+    (if (and (fx= (at dump 0) 0) (fx= (at defs 0) 0))
+      (let ((lines (s/split-lines (at dump 1)))
+            (macros (read-macros (s/split-lines (at defs 1)) (map))))
+        (and (check-records (read-layouts lines "" "" (map)) (layout-pins))
+             (check-prototypes lines (callback-prototypes))
+             (check-constants macros (constant-pins))
+             (check-thread-width lines macros)
+             (check-byte-order macros)))
+      (progn (print-err (cat "[FAIL] native shim header audit:\n" (at dump 2) (at defs 2))) nil))))
+
+;; Emit the real header inlines and promote just the functions Alien calls.
+;; Keeping the original bodies in each Clang mode also instruments their atomics.
+(def- compile-header-inlines ((clang str) (root str) (tmp str) (tag str) (flags (list str))) -> (? str) (!io !exec)
+  (if-some (objcopy (or (find-tool "llvm-objcopy") (find-tool "objcopy")))
+    (let* ((obj (sh/path-join tmp (cat "shim_inlines_" tag ".o")))
+           (cc (sh/exec-cmd
+                 (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               "-ffunction-sections" "-Dinline=inline __attribute__((used))"
+                               (cat "-I" (sh/path-join root "ext/audio_rt"))
+                               "-include" (if (or (equal tag "capture") (equal tag "lazy")) "native/adsp_gate.h" "native/adsp_swap_rack.h")
+                               "-x" "c" "-c" "/dev/null" "-o" obj)
+                         flags)
+                 ""))
+           (oc (if (fx= (at cc 0) 0)
+                 (sh/exec-cmd (list objcopy
+                                    "--globalize-symbol=adsp_gate_init"
+                                    "--globalize-symbol=adsp_gate_publish_ready"
+                                    "--globalize-symbol=adsp_gate_open"
+                                    "--globalize-symbol=adsp_gate_mark_gap"
+                                    "--globalize-symbol=adsp_swap_rack_active_latency"
+                                    "--globalize-symbol=adsp_swap_rack_active_idx"
+                                    "--globalize-symbol=adsp_swap_rack_state"
+                                    obj)
+                             "")
+                 cc)))
+      (if (fx= (at oc 0) 0) obj
+        (progn (print-err (cat "[FAIL] native shim header inlines (" tag "):\n" (at oc 2))) nil)))
+    (progn (print-err "[FAIL] native shim header inlines: objcopy not found") nil)))
+
+;; Compile the bridge library and both plain and TSan-instrumented Typed Alien-S atomics.
 (def- compile-bridge-objs ((root str) (tmp str)) -> (? (list str)) (!io !fs !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
@@ -347,8 +445,6 @@
                                            "adsp_coreaudio_duplex_leaf_s.o" nil))
              (ca-tsan (compile-alien-s-obj root tmp "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"
                                            "adsp_coreaudio_duplex_leaf_s_tsan.o" (list "--tsan-atomics")))
-             (hdr (sh/path-join tmp "nsb_header_boundary.c"))
-             (_ (write-file hdr (header-boundary-source)))
              (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
                                     "-O2" "--lib" "--lib-prefix" "nsb_" "--strict-types" "--verify-ir" "--caps" "ffi"
                                     "--target" tgt "--file" (sh/path-join root "tests/audio_rt/bridges/native_shim_bridge.aln")
@@ -364,20 +460,21 @@
              )
         (if (and (not (null ca-leaf)) (not (null ca-tsan))
                  (fx= (at rb 0) 0) (fx= (at ra 0) 0) (fx= (at rt 0) 0))
-          (list bridge atom atom-tsan hdr ca-leaf ca-tsan)
+          (list bridge atom atom-tsan ca-leaf ca-tsan)
           (progn (print-err (cat "[FAIL] compile bridge objects:\n" (at rb 1) (at rb 2) (at ra 1) (at ra 2) (at rt 1) (at rt 2))) nil))))))
 
-;; Build and run Pure-Alien `native_shim_driver.o` + Typed Alien-S leaves + Pure-Alien bridge + header boundary.
+;; Link the Alien driver, Typed Alien-S leaves, and native adapters in the requested mode.
 (def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str) (ca-obj str) (core-obj str) (cb-obj str) (xtra (list str))
                           (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
-  (if (and (or (equal tag "asan_ubsan") (equal tag "tsan"))
-           (not (probe-sanitizer clang tmp tag extra-cc)))
+  (let ((sanitized (or (equal tag "asan_ubsan") (equal tag "tsan"))))
+    (if (and sanitized (not (probe-sanitizer clang tmp tag extra-cc)))
     (progn (print (cat "[SKIP] native_shim_test (" tag "): sanitizer runtime unavailable")) 0)
+    (if-some (inlines (compile-header-inlines clang root tmp tag (if (equal tag "rt_interpose") nil extra-cc)))
     (let* ((bin (sh/path-join tmp (cat "shim_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
            (srcs (list drv-obj leaf-obj shim-obj ca-obj core-obj cb-obj (sh/path-join tmp "adsp_aaudio_duplex_leaf_s.o") (sh/path-join tmp (if (equal tag "tsan") "adsp_native_core_leaf_s_tsan.o" "adsp_native_core_leaf_s.o")) (at xtra 0)
                        (if (equal tag "tsan") (at xtra 2) (at xtra 1))
-                       (if (equal tag "tsan") (at xtra 5) (at xtra 4))
+                       (if (equal tag "tsan") (at xtra 4) (at xtra 3))
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
@@ -385,7 +482,7 @@
                        (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
                        (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
                        (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
-                       (at xtra 3)
+                       inlines
                        ksrc))
            (cc-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp))
                            (append extra-cc (append srcs (list "-pthread" "-lm" "-o" bin)))))
@@ -395,22 +492,19 @@
         (let* ((run-cmd (if (equal preload "")
                           (list bin)
                           (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin))))
-               (rr (sh/exec-cmd (append (list "env" "-u" "ADSP_SHIM_UNTIMED") run-cmd) "")))
+               (rr (sh/exec-cmd (append (list "env" "-u" "ADSP_SHIM_UNTIMED" (if sanitized "ADSP_SHIM_SANITIZED=1" "ADSP_SHIM_SANITIZED=0")) run-cmd) "")))
           (if (fx= (at rr 0) 0)
             (progn
               (if (equal tag "rt_interpose") (print (s/trim (at rr 1))) nil)
               (print (cat "[OK] native_shim_test (" tag ")"))
               0)
-            (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1)))))))
+            (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1)))))
+    1))))
 
-;; Verify `ext/audio_rt/native/adsp_swap_rack.h` compiles cleanly under strict C++17.
-(def- check-swap-rack-cxx17 ((clangxx str) (root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((inc (sh/path-join root "ext/audio_rt"))
-         (cxx-src (sh/path-join tmp "swap_rack_cxx17_check.cc"))
-         (_ (write-file cxx-src
-                        "#include \"native/adsp_swap_rack.h\"\nint check_sr(struct adsp_swap_rack *r) { return (int)adsp_swap_rack_state(r) + (int)adsp_swap_rack_active_idx(r); }\n"))
-         (r (sh/exec-cmd (list clangxx "-std=c++17" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
-                               (cat "-I" inc) cxx-src) "")))
+;; Check that the production swap rack header parses as strict C++17.
+(def- check-swap-rack-cxx17 ((clangxx str) (root str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list clangxx "-std=c++17" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                              "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h") "-x" "c++" "/dev/null") "")))
     (if (fx= (at r 0) 0)
       (progn (print "[OK] adsp_swap_rack.h (strict C++17)") 0)
       (progn (print-err (cat "[FAIL] adsp_swap_rack.h C++17:\n" (at r 2))) 1))))
@@ -497,45 +591,7 @@
            (progn (print "[OK] native_oboe_test (C++17)") 0)
            (progn (print-err (cat "[FAIL] oboe_test run:\n" (at rr 1) (at rr 2))) 1)))))))
 
-;; C++17 consumer for the lazy-binding run below. One mode per process, so the dispatch it measures is always the
-;; first one: `0` is a zero-frame closed gate, `c` a closed gate that zeroes a full buffer, and `e` an open gate
-;; whose render fills the buffer and then fails. Markers go to stderr with write(2), which the first marker has
-;; already resolved, and nothing between the dispatch markers calls libc, so any binding the dynamic linker prints
-;; there belongs to the callback itself.
-(def- lazy-consumer-source () -> str
-  (cat
-    "#include <unistd.h>\n"
-    "#include \"android/adsp_oboe_host.hpp\"\n"
-    "static void mark(const char *s, unsigned long n) { (void)write(2, s, n); }\n"
-    "#define MARK(s) mark(s, sizeof(s) - 1)\n"
-    "static int32_t bad_render(void *, float *out, uint32_t chans, uint32_t frames) {\n"
-    "  for (uint32_t i = 0; i < chans * frames; i++) out[i] = 1.0f + static_cast<float>(i);\n"
-    "  return 1;\n"
-    "}\n"
-    "int main(int argc, char **argv) {\n"
-    "  if (argc < 2) return 2;\n"
-    "  char mode = argv[1][0];\n"
-    "  struct adsp_gate gate;\n"
-    "  struct adsp_shim_stats stats;\n"
-    "  adsp_gate_init(&gate);\n"
-    "  adsp_shim_stats_init(&stats);\n"
-    "  adsp_gate_publish_ready(&gate);\n"
-    "  if (mode == 'e') adsp_gate_open(&gate);\n"
-    "  float buf[32];\n"
-    "  for (int i = 0; i < 32; i++) buf[i] = 2.0f + static_cast<float>(i);\n"
-    "  MARK(\"ADSP_LAZY_CTOR_BEGIN\\n\");\n"
-    "  adsp::OboeComparatorCallback cb(bad_render, nullptr, &gate, &stats, 512u, 2u);\n"
-    "  MARK(\"ADSP_LAZY_CTOR_END\\n\");\n"
-    "  MARK(\"ADSP_LAZY_DISPATCH_BEGIN\\n\");\n"
-    "  int32_t rc = cb.dispatch(buf, mode == '0' ? 0 : 16);\n"
-    "  MARK(\"ADSP_LAZY_DISPATCH_END\\n\");\n"
-    "  if (rc != ADSP_AA_CONTINUE) return 3;\n"
-    "  if (mode == '0' && buf[0] != 2.0f) return 4;\n"
-    "  if (mode != '0') { for (int i = 0; i < 32; i++) if (buf[i] != 0.0f) return 5; }\n"
-    "  if (mode == 'e' && (stats.chunk_errors != 1u || stats.max_callback_frames != 16u)) return 6;\n"
-    "  if (mode != 'e' && stats.callbacks_rejected_closed != 1u) return 7;\n"
-    "  return 0;\n"
-    "}\n"))
+
 
 ;; Position of `needle` in `text` at or after `pos`, or -1 when there is none or `pos` is already missing.
 (def- lazy-find ((text str) (needle str) (pos i64)) -> i64
@@ -551,7 +607,7 @@
 ;; instead of passing quietly.
 (def- check-lazy-mode ((bin str) (mode str) (label str)) -> i64 (!io !exec)
   (let* ((r (sh/exec-cmd (list "env" "-u" "LD_BIND_NOW" "-u" "LD_DEBUG_OUTPUT" "-u" "LD_PRELOAD" "-u" "GLIBC_TUNABLES"
-                               "LD_DEBUG=bindings" bin mode)
+                               "LD_DEBUG=bindings" (cat "ADSP_SHIM_LAZY_MODE=" mode) bin)
                          ""))
          (err (at r 2))
          (c0 (lazy-find err "ADSP_LAZY_CTOR_BEGIN" 0))
@@ -571,6 +627,12 @@
                              " record_frames=" (str rec) " first-binding-after-dispatch=" (str late)))
              1))))
 
+;; Read the complete C++ object size before allocating it in the Alien consumer.
+(def- oboe-callback-size ((dump str)) -> str
+  (let* ((start (string-find dump "| class adsp::OboeComparatorCallback\n" 0))
+         (sz (lazy-find dump "[sizeof=" start)))
+    (if (fx< sz 0) "" (sub dump (fx+ sz 8) (string-find dump "," sz)))))
+
 ;; Build libaudio.so with `-shared -fPIC -Wl,-z,defs`, link a C++17 consumer against it with `-Wl,-z,lazy` at -O2,
 ;; and check all three callback shapes under LD_DEBUG=bindings. The trace format is glibc's, so other hosts and
 ;; other C libraries skip the run rather than reporting a pass they never measured.
@@ -584,22 +646,32 @@
     (if (or (not (s/contains (host-alien-target) "-linux")) (not glibc))
       (progn (print "[SKIP] native_shim_test (lazy ELF prebind): needs Linux with the glibc dynamic linker") 0)
       (let* ((inc (sh/path-join root "ext/audio_rt"))
-             (src (sh/path-join tmp "lazy_consumer.cc"))
              (so (sh/path-join tmp "libaudio.so"))
              (bin (sh/path-join tmp "lazy_consumer"))
-             (_ (write-file src (lazy-consumer-source)))
+             (cxx-obj (sh/path-join tmp "lazy_oboe.o"))
+             (driver (compile-case root tmp "oboe-lazy"))
+             (inlines (compile-header-inlines clang root tmp "lazy" nil))
              (r-so (sh/exec-cmd (list clang "-std=c11" "-O2" "-shared" "-fPIC" "-Wl,-z,defs" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                       (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                       (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
                                       leaf-obj shim-obj core-obj (sh/path-join tmp "adsp_native_core_leaf_s.o") "-pthread" "-lm" "-o" so)
                                 ""))
-             (r-bin (if (fx= (at r-so 0) 0)
-                      (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp) src oboe-obj
-                                         (cat "-L" tmp) "-laudio" (cat "-Wl,-rpath," tmp) "-Wl,-z,lazy" "-o" bin)
+             ;; Keep the actual C++ methods callable from Alien. Dead-strip the
+             ;; original fixture entry and its dependencies from this executable.
+             (r-cxx (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror"
+                                       "-fno-inline-functions" "-ffunction-sections" "-fdata-sections"
+                                       "-Dmain=oboe_parity_main" "-Xclang" "-fdump-record-layouts"
+                                       (cat "-I" inc) (cat "-I" tmp)
+                                       "-c" (sh/path-join root "tests/audio_rt/native_oboe_test.cc") "-o" cxx-obj)
+                                 ""))
+             (size (oboe-callback-size (at r-cxx 1)))
+             (r-bin (if (and driver inlines (fx= (at r-so 0) 0) (fx= (at r-cxx 0) 0) (equal size "56"))
+                      (sh/exec-cmd (list clangxx driver cxx-obj inlines oboe-obj
+                                         (cat "-L" tmp) "-laudio" (cat "-Wl,-rpath," tmp) "-Wl,-z,lazy" "-Wl,--gc-sections" "-o" bin)
                                    "")
-                      (list 1 "" "libaudio.so failed"))))
-        (if (or (not (fx= (at r-so 0) 0)) (not (fx= (at r-bin 0) 0)))
-          (progn (print-err (cat "[FAIL] lazy ELF compile:\n" (at r-so 2) (at r-bin 2))) 1)
+                      (list 1 "" (cat "could not prepare lazy ELF link (C++ callback size " size ")")))))
+        (if (not (fx= (at r-bin 0) 0))
+          (progn (print-err (cat "[FAIL] lazy ELF compile:\n" (at r-so 2) (at r-cxx 2) (at r-bin 2))) 1)
           (fx+ (check-lazy-mode bin "0" "zero-frame closed gate")
                (fx+ (check-lazy-mode bin "c" "closed-gate zero-fill")
                     (check-lazy-mode bin "e" "render-error zero-fill"))))))))
@@ -608,7 +680,7 @@
 ;; native latency, so `ADSP_SHIM_UNTIMED=1` skips the 1 us bound here only; every other run unsets it.
 (def- run-valgrind ((bin str)) -> i64 (!io !exec)
   (if-some (vg (find-tool "valgrind"))
-    (let ((r (sh/exec-cmd (list "env" "ADSP_SHIM_UNTIMED=1" vg "--fair-sched=yes" "--error-exitcode=42"
+    (let ((r (sh/exec-cmd (list "env" "ADSP_SHIM_UNTIMED=1" "ADSP_SHIM_SANITIZED=0" vg "--fair-sched=yes" "--error-exitcode=42"
                                 "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" bin)
                           "")))
       (if (fx= (at r 0) 0)
@@ -828,142 +900,44 @@
         0)
       1)))
 
-;; Regression test: CoreAudio `ci == 1, has_val == 1` (`audio_in == 0`) with `in_opt == NULL` or `buffers == NULL`
-;; must output `[0,0,0,0]` validity and record the gap. The 32-channel case checks
-;; mask bit 31 and a high-bit sample rate under trapping UBSan.
-(def- run-ca-absent-cap-regression ((clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str) (ca-obj str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join tmp "ca_absent_cap_reg.c"))
-         (bin (sh/path-join tmp "ca_absent_cap_reg"))
-         (inc (sh/path-join root "ext/audio_rt"))
-         (code (cat
-                 "#include <stdio.h>\n"
-                 "#include <stdint.h>\n"
-                 "#include \"apple/adsp_coreaudio.h\"\n"
-                 "static uint32_t k_abi(void){return ADSP_ABI_VERSION_V1;} static uint64_t k_lh(void){return 1ull;}\n"
-                 "static uint32_t k_ci(void){return 1u;} static uint32_t k_co(void){return 1u;}\n"
-                 "static uint32_t k_mf(void){return 64u;} static uint32_t k_sb(void){return 128u;}\n"
-                 "static uint32_t k_sa(void){return 128u;} static uint32_t k_z(void){return 0u;}\n"
-                 "static int32_t k_init(void *s, uint32_t sr){(void)s;(void)sr;return ADSP_OK;}\n"
-                 "static int32_t k_ps(void *s, uint32_t id, double v){(void)s;(void)id;(void)v;return ADSP_OK;}\n"
-                 "static int32_t k_ts(void *s, uint32_t id, const float *d, uint32_t n){(void)s;(void)id;(void)d;(void)n;return ADSP_OK;}\n"
-                 "static int32_t k_bs(void *s, uint32_t id, const double *c, uint32_t n){(void)s;(void)id;(void)c;(void)n;return ADSP_OK;}\n"
-                 "static int32_t k_pf(const void *s){(void)s;return ADSP_OK;}\n"
-                 "static int32_t k_pos(const void *s, uint32_t *p){(void)s;*p=0u;return ADSP_OK;}\n"
-                 "static int32_t k_rp(void *s, const struct adsp_event *e, uint32_t n){(void)s;(void)e;(void)n;return ADSP_OK;}\n"
-                 "static int32_t k_proc(void *s, const float *const *in, float *const *out, uint32_t n){\n"
-                 "  (void)s; for(uint32_t i=0;i<n;i++) out[0][i]=in[0][i]; return ADSP_OK;\n"
-                 "}\n"
-                 "static int32_t k_pi(void *s, const float *in, float *out, uint32_t n){(void)s;(void)in;(void)out;(void)n;return ADSP_OK;}\n"
-                 "static uint32_t k_ci32(void) { return 32u; }\n"
-                 "static uint32_t k_mf2(void) { return 2u; }\n"
-                 "static int32_t k_proc32(void *s, const float *const *in, float *const *out, uint32_t n) {\n"
-                 "  (void)s; for (uint32_t i=0; i<n; i++) out[0][i]=in[0][i]+in[31][i]; return ADSP_OK;\n"
-                 "}\n"
-                 "static int check_ca32(struct adsp_kernel_vtable vt, void *slab) {\n"
-                 "  vt.channels_in=k_ci32; vt.max_frames=k_mf2; vt.process=k_proc32;\n"
-                 "  struct adsp_ca_ctx *ctx=adsp_ca_ctx_create(&vt,slab,48000u,4u,1u,0u,NULL);\n"
-                 "  if (!ctx || ctx->input_chans!=32u || ctx->has_validity_bus!=0u) return 16;\n"
-                 "  adsp_gate_publish_ready(&ctx->gate); if (!adsp_gate_open(&ctx->gate)) return 17;\n"
-                 "  float in[32][4]={{1,2,3,4}}, out[4]={0};\n"
-                 "  for (int i=0; i<4; i++) in[31][i]=(float)(10+i);\n"
-                 "  struct adsp_ca_buffer ib[32], ob={1u,sizeof(out),out};\n"
-                 "  for (int c=0; c<32; c++) ib[c]=(struct adsp_ca_buffer){1u,sizeof(in[c]),in[c]};\n"
-                 "  ib[0].data=NULL;\n"
-                 "  struct adsp_ca_buffer_list il={32u,ib}, ol={1u,&ob};\n"
-                 "  if (adsp_ca_render_callback(ctx,NULL,NULL,4u,&il,&ol)!=ADSP_CA_OK) return 18;\n"
-                 "  for (int i=0; i<4; i++) if (out[i]!=in[31][i]) return 19;\n"
-                 "  adsp_ca_ctx_destroy(ctx);\n"
-                 "  ctx=adsp_ca_ctx_create(&vt,slab,UINT32_C(0x80000001),4u,1u,0u,NULL);\n"
-                 "  if (!ctx || ctx->sample_rate!=UINT32_C(0x80000001)) return 20;\n"
-                 "  adsp_ca_ctx_destroy(ctx); return 0;\n"
-                 "}\n"
-                 "int main(void){\n"
-                 "  struct adsp_kernel_vtable vt={k_abi,k_lh,k_sb,k_sa,k_mf,k_ci,k_co,k_z,k_z,k_init,k_ps,k_ts,k_bs,k_pf,k_pos,k_rp,k_proc,k_pi};\n"
-                 "  _Alignas(128) uint8_t slab[128]={0}; struct adsp_shim_stats st={0};\n"
-                 "  struct adsp_ca_ctx *ctx=adsp_ca_ctx_create(&vt,slab,48000u,64u,1u,1u,&st);\n"
-                 "  if(!ctx) return 2;\n"
-                 "  adsp_gate_publish_ready(&ctx->gate); if(!adsp_gate_open(&ctx->gate)) return 15;\n"
-                 "  float out_f[4]={9.f,9.f,9.f,9.f}; uint32_t fl=0;\n"
-                 "  struct adsp_ca_buffer ob={1u,sizeof(out_f),out_f}; struct adsp_ca_buffer_list ol={1u,&ob};\n"
-                 "  if(adsp_ca_render_callback(ctx,&fl,NULL,4u,NULL,&ol)!=ADSP_CA_OK) return 3;\n"
-                 "  for(int i=0;i<4;i++) if(out_f[i]!=0.0f) return 4;\n"
-                 "  if(st.callbacks_admitted!=1u || ctx->last_frame0_gap!=1u || st.gap_frames_marked!=1u) return 5;\n"
-                 "  struct adsp_ca_buffer_list empty_null={0u,NULL};\n"
-                 "  if(adsp_ca_render_callback(ctx,&fl,NULL,4u,&empty_null,&ol)!=ADSP_CA_OK) return 6;\n"
-                 "  for(int i=0;i<4;i++) if(out_f[i]!=0.0f) return 7;\n"
-                 "  if(st.callbacks_admitted!=2u || ctx->last_frame0_gap!=1u || st.gap_frames_marked!=2u) return 8;\n"
-                 "  struct adsp_ca_buffer dummy={1u,4u,out_f}; struct adsp_ca_buffer_list present={0u,&dummy};\n"
-                 "  if(adsp_ca_render_callback(ctx,&fl,NULL,4u,&present,&ol)!=ADSP_CA_OK) return 9;\n"
-                 "  if(out_f[0]!=0.0f || out_f[1]!=1.0f || out_f[2]!=1.0f || out_f[3]!=1.0f) return 10;\n"
-                 "  if(st.callbacks_admitted!=3u || ctx->last_frame0_gap!=1u || st.gap_frames_marked!=3u) return 11;\n"
-                 "  if(adsp_ca_render_callback(ctx,&fl,NULL,4u,&present,&ol)!=ADSP_CA_OK) return 12;\n"
-                 "  for(int i=0;i<4;i++) if(out_f[i]!=1.0f) return 13;\n"
-                 "  if(st.callbacks_admitted!=4u || ctx->last_frame0_gap!=0u || st.gap_frames_marked!=3u) return 14;\n"
-                 "  adsp_ca_ctx_destroy(ctx); return check_ca32(vt,slab);\n"
-                 "}\n"))
-         (_ (write-file src code))
-         (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
-                                "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                src leaf-obj shim-obj ca-obj (sh/path-join tmp "adsp_native_core_leaf_s.o")
-                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
-                                "-lm" "-pthread" "-o" bin) "")))
-    (if (not (fx= (at rc 0) 0))
-      (progn (print-err (cat "[FAIL] compile ca_absent_cap_reg:\n" (at rc 2))) 1)
-      (let ((rr (sh/exec-cmd (list bin) "")))
-        (if (fx= (at rr 0) 0)
-          (progn (print "[OK] native_shim_test (CoreAudio absent capture and 32-channel mask, trapping UBSan)") 0)
-          (progn (print-err (cat "[FAIL] run ca_absent_cap_reg rc=" (str (at rr 0)) ":\n" (at rr 2))) 1))))))
+;; Run an Alien test executable and report the native exit status and diagnostics.
+(def- run-case-binary ((bin str) (label str) (link (tuple i64 str str))) -> i64 (!io !exec)
+  (if (not (fx= (at link 0) 0))
+    (progn (print-err (cat "[FAIL] link " label ":\n" (at link 2))) 1)
+    (let ((r (sh/exec-cmd (list bin) "")))
+      (if (fx= (at r 0) 0)
+        (progn
+          (if (not (equal (at r 1) "")) (print (s/trim (at r 1))))
+          (print (cat "[OK] native_shim_test (" label ")"))
+          0)
+        (progn (print-err (cat "[FAIL] run " label " rc=" (str (at r 0)) ":\n" (at r 1) (at r 2))) 1)))))
 
-;; C11 differential harness: `adsp_s_sh_ca_ts_step` vs the pre-port CoreAudio sample-time discontinuity block over
-;; 200,000 random continuous/jump/non-finite/flag-invalid/NULL-timestamp steps (bit-exact baseline state).
-(def- fp-leaf-parity-source () -> str
-  (cat
-    "#include <adsp_shim_leaf_s.h>\n"
-    "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
-    "#error \"fp_leaf_parity requires a little-endian target\"\n#endif\n"
-    "#include <math.h>\n#include <stdio.h>\n#include <string.h>\n\n"
-    "static uint32_t g_rs = 0x9E3779B9u;\n"
-    "static uint32_t rnd(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 17; g_rs ^= g_rs << 5; return g_rs; }\n"
-    "static int ref_ts(double *last, uint32_t *lf, uint32_t *ok, const double *st, uint32_t flags, uint32_t frames) {\n"
-    "  int j = 0;\n"
-    "  if (st && (flags & 1u) != 0u && isfinite(*st)) {\n"
-    "    if (*ok && *st != (*last + (double)*lf)) j = 1;\n"
-    "    *last = *st; *lf = frames; *ok = 1u;\n"
-    "  } else *ok = 0u;\n"
-    "  return j;\n"
-    "}\n"
-    "int main(void) {\n"
-    "  double la = 0.0, lb = 0.0; uint32_t fa = 0u, fb = 0u, oka = 0u, okb = 0u; long jumps = 0;\n"
-    "  static const double sp[] = {NAN, INFINITY, -INFINITY, 0.0, -0.0, 4.9e-324, 1.7976931348623157e308, 9007199254740992.0, -512.0};\n"
-    "  for (int it = 0; it < 200000; it++) {\n"
-    "    uint32_t r = rnd(), fr = (r & 3u) == 0u ? rnd() : (rnd() % 4097u), flags = (r >> 2) % 5u == 0u ? 2u : 1u;\n"
-    "    double st = (r >> 5) % 4u ? la + (double)fa : ((r >> 7) % 3u ? (double)(int32_t)rnd() * 0.5 : sp[(r >> 9) % 9u]);\n"
-    "    int has = (r >> 13) % 17u != 0u;\n"
-    "    int jr = ref_ts(&la, &fa, &oka, has ? &st : NULL, flags, fr);\n"
-    "    int64_t ok = has ? (int64_t)(flags & 1u) : 0;\n"
-    "    int64_t jl = adsp_s_sh_ca_ts_step(&lb, &fb, &okb, ok, ok ? st : 0.0, (int64_t)fr);\n"
-    "    if ((int64_t)jr != jl || memcmp(&la, &lb, 8) != 0 || fa != fb || oka != okb) { printf(\"ts mismatch it=%d\\n\", it); return 6; }\n"
-    "    jumps += jr;\n"
-    "  }\n"
-    "  if (jumps < 1000 || jumps > 199000) return 7;\n"
-    "  printf(\"ca_ts_step parity ok (200000 steps, %ld jumps)\\n\", jumps);\n"
-    "  return 0;\n"
-    "}\n"))
+;; Run the absent-capture and high-bit regressions against the real trapping UBSan adapters.
+(def- run-ca-absent-cap-regression ((clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str) (ca-obj str)) -> i64 (!io !exec)
+  (let* ((bin (sh/path-join tmp "ca_absent_cap_reg"))
+         (flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+         (driver (compile-case root tmp "ca-absent-capture"))
+         (inlines (compile-header-inlines clang root tmp "capture" flags)))
+    (if (and driver inlines)
+      (run-case-binary bin "CoreAudio absent capture and 32-channel mask, trapping UBSan"
+        (sh/exec-cmd
+          (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                        (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp))
+                  (append flags
+                    (list driver inlines leaf-obj shim-obj ca-obj (sh/path-join tmp "adsp_native_core_leaf_s.o")
+                          (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                          (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
+                          "-lm" "-pthread" "-o" bin)))
+          ""))
+      1)))
 
-;; Build + run the f64 `adsp_s_sh_ca_ts_step` differential harness (`-ffp-contract=off` so the C reference never fuses).
-(def- run-fp-leaf-parity ((clang str) (root str) (tmp str) (shim-obj str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join tmp "fp_leaf_parity.c"))
-         (bin (sh/path-join tmp "fp_leaf_parity"))
-         (_ (write-file src (fp-leaf-parity-source)))
-         (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
-                                (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp) src shim-obj "-lm" "-o" bin) "")))
-    (if (not (fx= (at rc 0) 0))
-      (progn (print-err (cat "[FAIL] compile fp_leaf_parity:\n" (at rc 2))) 1)
-      (let ((rr (sh/exec-cmd (list bin) "")))
-        (if (fx= (at rr 0) 0)
-          (progn (print (cat "[OK] native_shim_test (" (s/trim (at rr 1)) ")")) 0)
-          (progn (print-err (cat "[FAIL] run fp_leaf_parity rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2))) 1))))))
+;; Link the timestamp reference directly to the verified Typed Alien-S leaf.
+(def- run-fp-leaf-parity ((clang str) (root str) (tmp str) (shim-obj str)) -> i64 (!io !exec)
+  (if-some (driver (compile-case root tmp "fp-leaf-parity"))
+    (let ((bin (sh/path-join tmp "fp_leaf_parity")))
+      (run-case-binary bin "CoreAudio sample-time leaf parity"
+        (sh/exec-cmd (list clang driver shim-obj "-o" bin) "")))
+    1))
 
 ;; Entry point: emit gain_mix C11, build RT interposer, run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -980,7 +954,9 @@
              (let* ((abs-tmp (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                     (kpath (sh/path-join abs-tmp "adsp_w1_gain_mix.c"))
                     (so-path (sh/path-join abs-tmp "libadsp_rt_interpose.so"))
+                    ;; Exercise the real C11 kernel backend in every native build mode.
                     (_ (write-file kpath csrc))
+                    (san-probe (compile-driver-input root abs-tmp "/dev/stdin" "(def main () -> i64 0)\n" "san_probe.o"))
                     (ip-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o" nil))
                     (ip-leaf-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s.o" nil))
                     (iso (if (or (null ip-obj) (null ip-leaf-obj))
@@ -988,7 +964,7 @@
                            (sh/exec-cmd (list clang "-shared" "-fPIC" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-Wall" "-Wextra" (cat "-I" abs-tmp)
                                               (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
                                               ip-obj ip-leaf-obj "-ldl" "-pthread" "-o" so-path) ""))))
-               (if (not (fx= (at iso 0) 0))
+               (if (or (null san-probe) (not (fx= (at iso 0) 0)))
                  (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
                  (let* ((drv-obj (compile-driver-obj root abs-tmp "tests/audio_rt/bridges/native_shim_driver.aln" "native_shim_driver.o"))
                         (leaf-obj0 (compile-alien-s-obj root abs-tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))
@@ -1009,7 +985,7 @@
                         (core-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln"
                                                     "adsp_aaudio_core_leaf_s.o" nil))
                         (cb-obj (compile-cb-s-obj root abs-tmp))
-                        (xtra (compile-bridge-objs root abs-tmp))
+                        (xtra (if (and cb-obj (audit-headers clang root abs-tmp)) (compile-bridge-objs root abs-tmp) nil))
                         (r-aud (if (null shim-obj) 1 (audit-shim-leaf clang abs-tmp shim-obj)))
                         (r-cap (if (or (null leaf-obj) (null shim-obj) (null ca-obj)) 1
                                  (run-ca-absent-cap-regression clang root abs-tmp leaf-obj shim-obj ca-obj)))
@@ -1038,7 +1014,7 @@
                                   (if (or (null leaf-obj) (null shim-obj) (null core-obj) (null oboe-obj)) 1
                                     (fx+ (build-and-run-oboe cxx clang root abs-tmp kpath leaf-obj shim-obj core-obj oboe-obj)
                                          (fx+ (check-lazy-elf-prebind cxx clang root abs-tmp leaf-obj shim-obj core-obj oboe-obj)
-                                              (check-swap-rack-cxx17 cxx root abs-tmp))))
+                                              (check-swap-rack-cxx17 cxx root))))
                                   (progn (print "[SKIP] native_oboe_test: clang++ not found") 0)))
                         (r-sdk (probe-host-sdks root abs-tmp))
                         (r-plt (check-swap-rack-zero-plt clang root abs-tmp)))

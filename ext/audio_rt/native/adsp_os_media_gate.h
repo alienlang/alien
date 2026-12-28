@@ -1,9 +1,5 @@
-/* ext/audio_rt/native/adsp_os_media_gate.h -- Wait-free 4-slot SPSC block ring and Boehm (2012)
- * fenced C11 seqlock permit gate bridging AlienOS os_media permits into audited audio_rt kernels
- * (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 5, Track C).
- *
- * Zero locks, zero dynamic allocation, zero libc dependency, zero __atomic_* libcalls.
- */
+/* Wait-free 4-slot SPSC ring and Boehm-fenced C11 seqlock for AlienOS audio.
+ * Zero locks, allocation, libc dependencies, or __atomic_* libcalls. */
 #ifndef ALIEN_AUDIO_RT_ADSP_OS_MEDIA_GATE_H
 #define ALIEN_AUDIO_RT_ADSP_OS_MEDIA_GATE_H
 
@@ -98,9 +94,8 @@ void adsp_os_media_permit_init(struct adsp_permit_shm *shm);
 /* Single-writer Boehm (2012) fenced C11 seqlock publication of a capture permit update.
  * Sequence: store(seq, s+1, RELAXED) -> fence(RELEASE) -> relaxed field stores -> store(seq, s+2, RELEASE). */
 void adsp_os_media_permit_publish(struct adsp_permit_shm *shm,
-                                  const struct adsp_permit_tuple *tuple,
-                                  uint64_t expires_ms, uint64_t revocation_gen,
-                                  uint64_t valid, uint64_t rail_ok);
+                                  const struct adsp_permit_tuple *tuple, uint64_t expires_ms,
+                                  uint64_t revocation_gen, uint64_t valid, uint64_t rail_ok);
 
 /* Bounded (<= 64 retries) Boehm (2012) fenced C11 seqlock consistent snapshot reader.
  * Returns 1 and writes *out_snap on a consistent even snapshot; returns 0 (fail closed) on exhaustion. */
@@ -129,16 +124,13 @@ uint64_t adsp_os_media_ring_dropped(const struct adsp_os_media_ring *ring);
  * Drops and counts when ring full (head - tail == 4). Zeroes slot PCM and sets validity = 0 on any failure. */
 int adsp_os_media_ring_produce_ex(struct adsp_os_media_ring *ring,
                                   const struct adsp_permit_tuple *expected,
-                                  const float *src_pcm, uint32_t frames,
-                                  uint64_t now_ms, uint64_t block_ms,
-                                  adsp_os_media_hook_fn mid_copy_hook,
-                                  void *hook_ctx);
+                                  const float *src_pcm, uint32_t frames, uint64_t now_ms, uint64_t block_ms,
+                                  adsp_os_media_hook_fn mid_copy_hook, void *hook_ctx);
 
-/* Standard producer publish (mid_copy_hook == NULL). */
+/* Publish without a mid-copy hook. */
 int adsp_os_media_ring_produce(struct adsp_os_media_ring *ring,
                                const struct adsp_permit_tuple *expected,
-                               const float *src_pcm, uint32_t frames,
-                               uint64_t now_ms, uint64_t block_ms);
+                               const float *src_pcm, uint32_t frames, uint64_t now_ms, uint64_t block_ms);
 
 /* Consumer pop with callback-entry permit revalidation (checking revocation_gen == slot.rev_gen).
  * Mutes out_capture to exact zeros and sets *out_validity = 0 immediately on any failure. */
@@ -155,11 +147,8 @@ int adsp_os_media_consume_and_process(struct adsp_os_media_ring *ring,
                                       const struct adsp_permit_tuple *expected,
                                       uint64_t now_ms, uint64_t block_ms,
                                       const float *far_end, uint32_t frames_cap,
-                                      float *out_speaker, float *out_send,
-                                      uint32_t *out_frames,
-                                      adsp_os_media_process_fn process_fn,
-                                      void *slab,
-                                      adsp_os_media_hook_fn post_auth_hook,
-                                      void *hook_ctx);
+                                      float *out_speaker, float *out_send, uint32_t *out_frames,
+                                      adsp_os_media_process_fn process_fn, void *slab,
+                                      adsp_os_media_hook_fn post_auth_hook, void *hook_ctx);
 
 #endif /* ALIEN_AUDIO_RT_ADSP_OS_MEDIA_GATE_H */
