@@ -7,7 +7,7 @@
 ;;; only runs them in the original order.
 
 (import jpeg.conformance :only (test-valid-jpegs test-security-rejections test-review-regressions test-w10-hardening
-        test-o1-stack-and-idct-sat))
+        test-o1-stack-and-idct-sat test-portable-parity))
 (import jpeg.progressive :only (test-prog-r5-regressions test-prog-256-scans-o1-stack
         test-sof2-lazy-alloc-and-huff-wrap test-sos-prealloc-bombs test-prog-al2-ah2-and-dry-zrl))
 (import jpeg.lenient :only (test-lenient-missing-eoi test-lenient-audit-regressions test-lenient-exact-budget-pins
@@ -20,6 +20,7 @@
 (def main () -> str
   (cond
     ((not (test-valid-jpegs)) "FAIL: test-valid-jpegs")
+    ((not (test-portable-parity)) "FAIL: test-portable-parity")
     ((not (test-cmyk-app14-inversion)) "FAIL: test-cmyk-app14-inversion")
     ((not (test-subsampled-422-440-411)) "FAIL: test-subsampled-422-440-411")
     ((not (test-swing375-arm64-media-regressions)) "FAIL: test-swing375-arm64-media-regressions")

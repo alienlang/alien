@@ -128,7 +128,7 @@
          (e16 (h/chk (check-padded-rgb-brightness "ABBBAABBBAA") "rgb-brightness-padded-spare-room" e15))
          (e17 (h/chk (check-identity-resize (mres/ResizeBilinear) 0 12 61 fl pl)
                      "identity-resize-packed-trailing-byte" e16))
-         (errs (b/test-wide-par e17)))
+         (errs (c/test-nv21-camera-preconditions (c/test-nv21-camera-parity (b/test-wide-par e17)))))
     (if (null errs)
       "MEDIA_W5_CAMERA_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))

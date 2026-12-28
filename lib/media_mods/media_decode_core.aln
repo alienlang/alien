@@ -14,7 +14,7 @@
           pngbudget-preflight-work pngbudget-rem-work pngbudget-exif-pos pngbudget-base-work
           pngbudget-rows-bytes pngbudget-rows-work
           sniff-format png-admit-budget png-admit-budget-with png-block-work decode-png-to-frame decode-png-to-frame-work
-          decode-image decode-image-raster-limits-only-opts decode-image-raster-limits-only)
+          decode-image decode-image-raster-limits-only-opts decode-image-raster-limits-only decode-image-raster-portable)
 
   (import result :as res)
   (import image :as img)
@@ -465,24 +465,27 @@
         ((fx> nbytes 268435456) "media: decoded raster exceeds 256 MiB frame limit")
         (t ""))))
 
+  ;; Decodes a JPEG to pixels under explicit options.
+  (type JpegDecode (fn (str jpeg/JpegOpts) (res/Result img/Image str)))
+
   ;; Decodes JPEG with single authoritative EXIF orientation, asymmetric FrameLimits, and at-most-once frame-orient.
+  ;; dec is jpeg-decode-image-opts or its portable form. Each entry point names one of them, so tree-shaking drops the other.
   (def- decode-jpeg-core ((data str) (flim mf/FrameLimits) (plim mf/PipelineLimits)
-                          (orient-mode sym)) -> (res/Result DecodedMedia str)
+                          (orient-mode sym) (dec JpegDecode)) -> (res/Result DecodedMedia str)
     (let* ((ori (res/result-unwrap-or (mex/exif-jpeg-orientation data) 1))
            (apply? (and (not (eq orient-mode 'none)) (fx>= ori 2) (fx<= ori 8)))
            (swap? (and (not (eq orient-mode 'none)) (fx>= ori 5) (fx<= ori 8)))
            (pre-flim (pre-orient-flim flim swap?))
            (jlim (mi/frame-limits->image-limits pre-flim)))
-      (match (jpeg/jpeg-decode-opts data (jpeg/jpeg-opts jlim nil))
+      (match (funcall dec data (jpeg/jpeg-opts jlim nil))
         ((res/Err e) (err-dm e))
-        ((res/Ok jdec)
-         (let* ((im (jpeg/jpegdecoded-image jdec))
-                (err
-                 (if (fx> (img/image-chunk-rows im) 0)
-                   "media: decoded raster exceeds 256 MiB frame limit"
-                   (check-post-orient-bytes (img/image-width im) (img/image-height im)
-                                            (mi/image-norm-channels im) swap? flim
-                                            "media: post-orientation JPEG exceeds frame limits"))))
+        ((res/Ok im)
+         (let ((err
+                (if (fx> (img/image-chunk-rows im) 0)
+                  "media: decoded raster exceeds 256 MiB frame limit"
+                  (check-post-orient-bytes (img/image-width im) (img/image-height im)
+                                           (mi/image-norm-channels im) swap? flim
+                                           "media: post-orientation JPEG exceeds frame limits"))))
            (if (fx> (len err) 0)
              (err-dm err)
              (finish-decoded-frame (mi/image-to-frame im pre-flim) ori apply? flim plim)))))))
@@ -522,8 +525,8 @@
       (finish-decoded-frame (decode-png-to-frame-work data pre-flim 1152921504606846975) ori apply? flim plim)))
 
   ;; Shared raster-limits-only dispatcher decoupling WebP codec profile from orient-mode.
-  (def- decode-raster-core ((data str) (mlim MediaLimits) (orient-mode sym)
-                            (enforce-frame-cap bool) (webp-16mp? bool)) -> (res/Result DecodedMedia str)
+  (def- decode-raster-core ((data str) (mlim MediaLimits) (orient-mode sym) (enforce-frame-cap bool)
+                            (webp-16mp? bool) (dec JpegDecode)) -> (res/Result DecodedMedia str)
     (let ((err
            (cond
              ((not (or (eq orient-mode 'none) (eq orient-mode 'jpeg-only) (eq orient-mode 'all)))
@@ -538,7 +541,7 @@
               (plim (medialimits-plim mlim)))
           (cond
             ((eq fmt 'png) (decode-png-core data flim plim orient-mode))
-            ((eq fmt 'jpeg) (decode-jpeg-core data flim plim orient-mode))
+            ((eq fmt 'jpeg) (decode-jpeg-core data flim plim orient-mode dec))
             ((eq fmt 'webp) (decode-webp-core data mlim orient-mode enforce-frame-cap webp-16mp?))
             ((eq fmt 'gif)
              (let ((clim (media-codec-limits mlim)))
@@ -554,10 +557,15 @@
   ;; Explicit raster-limits-only decoder with configurable orient-mode ('none, 'jpeg-only, 'all) and frame-cap admission.
   (def decode-image-raster-limits-only-opts ((data str) (mlim MediaLimits) (orient-mode sym)
                                              (enforce-frame-cap bool)) -> (res/Result DecodedMedia str)
-    (decode-raster-core data mlim orient-mode enforce-frame-cap t))
+    (decode-raster-core data mlim orient-mode enforce-frame-cap t jpeg/jpeg-decode-image-opts))
+
+  ;; decode-image-raster-limits-only-opts for targets where the R5 JPEG kernels always bail (Wasm32): same results without their drivers.
+  (def decode-image-raster-portable ((data str) (mlim MediaLimits) (orient-mode sym)
+                                     (enforce-frame-cap bool)) -> (res/Result DecodedMedia str)
+    (decode-raster-core data mlim orient-mode enforce-frame-cap t jpeg/jpeg-decode-image-opts-portable))
 
   ;; Explicit raster-limits-only decoder preserving legacy JPEG-only auto-orient, 8 MP WebP cap, and unlimited WebP frame-0.
   (def decode-image-raster-limits-only ((data str) (mlim MediaLimits)) -> (res/Result mf/Frame str)
-    (match (decode-raster-core data mlim 'jpeg-only nil nil)
+    (match (decode-raster-core data mlim 'jpeg-only nil nil jpeg/jpeg-decode-image-opts)
       ((res/Err e) (err-dframe e))
       ((res/Ok dm) (res/Ok (decodedmedia-frame dm))))))

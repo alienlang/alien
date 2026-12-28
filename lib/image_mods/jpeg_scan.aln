@@ -17,7 +17,8 @@
           consume-rst-blk!
           scan-err-msg huff-slow decode-baseline-scan decode-baseline-1comp-inplace
           decode-base-mcu-row!
-          scan-min-bytes-ok? index-scan scan-stop RowScan rowscan-start rowscan-price rowscan-held rowscan-ctx keep-scan init-cursor! init-words! ac-scan? prog-scan-row! prog-row-err prog-ac-row-scalar! merge-row! clear-row! prog-first-row decode-prog-dc-flat decode-prog-ac-inplace decode-prog-ac-u8 decode-prog-ac-u8-scalar ac-u8-span-ok? assemble-prog-image)
+          decode-prog-ac-u8-portable
+          scan-min-bytes-ok? index-scan scan-stop RowScan rowscan-start rowscan-price rowscan-held rowscan-ctx keep-scan init-cursor! init-words! ac-scan? prog-scan-row! prog-row-err prog-ac-row-scalar! merge-row! clear-row! prog-first-row decode-prog-dc-flat decode-prog-ac-inplace decode-prog-ac-u8 decode-prog-ac-u8-scalar ac-u8-span-ok? assemble-prog-image assemble-prog-image-portable)
 
   (import result :as res)
   (import image_ops :as ops)
@@ -1582,6 +1583,10 @@
            (decode-prog-ac-u8-scalar ctx pos coef))))
       (t (decode-prog-ac-u8-scalar ctx pos coef))))
 
+  ;; decode-prog-ac-u8 for targets without the native scan (Wasm32), where it decodes with the scalar one for either value of bounded.
+  (def decode-prog-ac-u8-portable ((ctx ScanCtx) (pos i64) (coef !u8-vec)) -> !u8-vec
+    (if (ac-u8-valid? ctx pos coef) (decode-prog-ac-u8-scalar ctx pos coef) (ac-u8-invalid! coef)))
+
   ;; Fused strip-by-strip progressive IDCT -> color conversion (zero full-frame 8-bit planes!)
 
   ;; Scatters one non-zero dequantized coefficient v at zigzag index k into st[slot] and appends slot to st[144+nw].
@@ -1696,28 +1701,33 @@
         (render-prog-chunked w h nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode drow crows ye
                              (cons uv acc)))))
 
-  ;; Fused progressive IDCT + upsampling + color conversion returning (tuple bytes chunks chunk-rows). Uses R5 flt=19+10 AVX2/NEON 96 KiB streaming directly on i32-vec 4:2:0 YCbCr coefs (incl. DRI>0) when eligible.
+  ;; Fused progressive IDCT + upsampling + color conversion returning (tuple bytes chunks chunk-rows), without the R5 kernel. It is the whole
+  ;; renderer of targets where that kernel always bails (Wasm32), and the fallback of assemble-prog-image elsewhere.
+  (def assemble-prog-image-portable ((w i64) (h i64) (nf i64) (cs sym) (coefs (vec i32-vec)) (qts (vec i64-vec))
+                                     (comp-bw i64-vec) (comp-bh i64-vec) (comp-v i64-vec) (max-v i64)
+                                     (geom i64-vec)) -> (tuple u8-vec (vec u8-vec) i64)
+    (let* ((drow (fx* w nf)) (tot (fx* h drow)) (mode (jcol/pick-color-mode nf cs geom))
+           (tabs (jcol/make-ycc-tabs)) (zz (make-zz-slots)) (mcu-h (fxshl max-v 3)))
+      (if (fx<= tot (ops/max-u8-vec-bytes))
+        (vec (render-prog-strip w nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode 0 h drow) (vec) 0)
+        (let ((crows (imax mcu-h (fx* (imax 1 (fx/ (fx/ 33554432 drow) mcu-h)) mcu-h))))
+          (vec (u8-vec-make 0 0)
+               (render-prog-chunked w h nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode drow crows 0 nil)
+               crows)))))
+
+  ;; assemble-prog-image-portable, except that R5 flt=19+10 AVX2/NEON 96 KiB streaming renders the i32-vec coefs of 4:2:0 YCbCr (incl. DRI>0) when eligible.
   (def assemble-prog-image ((w i64) (h i64) (nf i64) (cs sym) (coefs (vec i32-vec)) (qts (vec i64-vec))
                             (comp-bw i64-vec) (comp-bh i64-vec) (comp-v i64-vec) (max-v i64)
                             (geom i64-vec)) -> (tuple u8-vec (vec u8-vec) i64)
-    (let* ((drow (fx* w nf))
-           (tot (fx* h drow))
-           (mode (jcol/pick-color-mode nf cs geom))
-           (r5 (if (and (fx= nf 3) (fx= mode 2) (fx<= tot (ops/max-u8-vec-bytes)))
-                 (jcr5/prog-render-420-r5-i32 w h (vec-ref coefs 0) (vec-ref coefs 1) (vec-ref coefs 2)
-                                              (vec-ref qts 0) (vec-ref qts 1) (vec-ref qts 2)
-                                              (i64-vec-ref comp-bw 0) (i64-vec-ref comp-bh 0)
-                                              (i64-vec-ref comp-bw 1) (i64-vec-ref comp-bh 1))
-                 (u8-vec-make 0 0))))
+    (let ((r5 (if (and (fx= nf 3) (fx= (jcol/pick-color-mode nf cs geom) 2) (fx<= (fx* h (fx* w nf)) (ops/max-u8-vec-bytes)))
+                (jcr5/prog-render-420-r5-i32 w h (vec-ref coefs 0) (vec-ref coefs 1) (vec-ref coefs 2)
+                                             (vec-ref qts 0) (vec-ref qts 1) (vec-ref qts 2)
+                                             (i64-vec-ref comp-bw 0) (i64-vec-ref comp-bh 0)
+                                             (i64-vec-ref comp-bw 1) (i64-vec-ref comp-bh 1))
+                (u8-vec-make 0 0))))
       (if (fx> (u8-vec-len r5) 0)
         (vec r5 (vec) 0)
-        (let ((tabs (jcol/make-ycc-tabs)) (zz (make-zz-slots)) (mcu-h (fxshl max-v 3)))
-          (if (fx<= tot (ops/max-u8-vec-bytes))
-            (vec (render-prog-strip w nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode 0 h drow) (vec) 0)
-            (let ((crows (imax mcu-h (fx* (imax 1 (fx/ (fx/ 33554432 drow) mcu-h)) mcu-h))))
-              (vec (u8-vec-make 0 0)
-                   (render-prog-chunked w h nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode drow crows 0 nil)
-                   crows)))))))
+        (assemble-prog-image-portable w h nf cs coefs qts comp-bw comp-bh comp-v max-v geom))))
 
   ;; Resumable work-budgeted baseline MCU-row decoder (reuses base-decode-blk-lim & consume-rst-st)
 

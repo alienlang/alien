@@ -1,0 +1,45 @@
+;;; Parity of the JPEG decoder without the R5 row kernels, which the Wasm32 SDKs link, with the general one.
+
+(module jpeg.conformance_mods.portable_parity
+  (export test-portable-parity)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpeg)
+  (import jpeg_enc :as jenc)
+  (import jpeg.fixtures :only (fx-odd-1x1 fx-odd-3x19 fx-cmyk fx-gray-dri fx-exif6-le fx-ycck-prog fx-prog-dri))
+
+  ;; Requires jpeg-decode-image-opts-portable, the decoder of the Wasm32 SDKs, to give what the general decoders give for data: the
+  ;; pixels, or the error.
+  (def- portable-same? ((data str) (opts jpeg/JpegOpts)) -> bool
+    (let ((full (jpeg/jpeg-decode-opts data opts)) (image (jpeg/jpeg-decode-image-opts data opts)))
+      (match (jpeg/jpeg-decode-image-opts-portable data opts)
+        ((res/Err p)
+         (and (match full ((res/Err e) (equal e p)) ((res/Ok _) nil))
+              (match image ((res/Err e) (equal e p)) ((res/Ok _) nil))))
+        ((res/Ok b)
+         (and (match full ((res/Err _) nil) ((res/Ok a) (img/image-equal? (jpeg/jpegdecoded-image a) b)))
+              (match image ((res/Err _) nil) ((res/Ok a) (img/image-equal? a b))))))))
+
+  ;; An RGB or gray gradient as a baseline JPEG that the R5 row kernel decodes where the host has it.
+  (def- gradient-jpeg ((w i64) (h i64) (ch i64) (sub-sym sym)) -> str
+    (let ((n (fx* (fx* w h) ch)))
+      (match (img/image-make w h ch 8 (gradient! 0 n (u8-vec-make n 0)))
+        ((res/Err e) (error e))
+        ((res/Ok im) (match (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts 90 sub-sym t 0 16777216)) ((res/Err e) (error e)) ((res/Ok j) j))))))
+
+  ;; Fills v[i..n) with a slow ramp and a ripple.
+  (def- gradient! ((i i64) (n i64) (v !u8-vec)) -> u8-vec
+    (if (fx>= i n) v (gradient! (fx+ i 1) n (u8-vec-set v i (fxand (fx+ (fxshr i 3) (fx* (fxand i 7) 9)) 255)))))
+
+  ;; Portable parity over every layout that the direct scans take and over the fixtures, whole, cut short and with a damaged byte.
+  (def test-portable-parity () -> bool
+    (let* ((opts (jpeg/jpeg-default-opts)) (turn (jpeg/jpegopts-with-apply-orientation opts t))
+           (small (jpeg/jpeg-opts (img/image-limits 64 64 4096 9000) nil))
+           (ok? (lambda ((j str)) -> bool
+                  (and (portable-same? j opts) (portable-same? j turn) (portable-same? j small)
+                       (portable-same? (sub j 0 (fx- (len j) 2)) opts) (portable-same? (sub j 0 (fx/ (fx* (len j) 3) 4)) opts)
+                       (portable-same? (cat (sub j 0 (fx- (len j) 9)) (bytes-byte 255) (bytes-byte 217) (sub j (fx- (len j) 7) (len j))) opts)))))
+      (and (funcall ok? (gradient-jpeg 97 65 3 'y420)) (funcall ok? (gradient-jpeg 64 48 3 'y420)) (funcall ok? (gradient-jpeg 33 29 3 'y444))
+           (funcall ok? (gradient-jpeg 40 40 1 'gray)) (funcall ok? (fx-odd-1x1)) (funcall ok? (fx-odd-3x19)) (funcall ok? (fx-cmyk))
+           (funcall ok? (fx-ycck-prog)) (funcall ok? (fx-gray-dri)) (funcall ok? (fx-prog-dri)) (funcall ok? (fx-exif6-le))
+           (portable-same? "" opts) (portable-same? "not a jpeg" opts)))))

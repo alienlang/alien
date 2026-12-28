@@ -7,7 +7,7 @@
   (import jpeg_color :as jcol)
   (import jpeg_thumb :as jth)
   (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-work-err))
-  (import jpeg_thumb.fixtures :only (check-all! run-cases! def-fx u8-bytes img-sha256-hex b64-decode-chunks))
+  (import jpeg_thumb.fixtures :only (for-vals! check-all! run-cases! def-fx u8-bytes img-sha256-hex b64-decode-chunks))
 
   ;; ===========================================================================
   ;; Embedded Binary JPEG Fixtures (Base64 + Exact Byte-Patch Derivations)
@@ -45,6 +45,21 @@
     "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wgARCAAdACEDASIAAhEBAxEB/8QAGAAAAwEBAAAAAAAAAAAAAAAAAwQFAAL/xAAXAQADAQAAAAAAAAAAAAAAAAADBQYC/9oADAMBAAIQAxAAAAG8N/lXAzBUwms1M5iOKnZSKYZINMGq5PUcZv8A/8QAGhAAAwEBAQEAAAAAAAAAAAAAAAECEiERQv/aAAgBAQABBQJoqSpKkzR4OSpHJglHhUjkyhLvzU9pcwz/xAAbEQACAgMBAAAAAAAAAAAAAAAABAMxAhESIf/aAAgBAwEBPwFKOhCOjgVi9EMDR//EACMRAAEDAwIHAAAAAAAAAAAAAPAAAlEBAxMR0RIhQVJhoaL/2gAIAQIBAT8ByAT0aqXAJ1ryWS55+053CQbSqXNCDaVgf2emr//EACEQAAEDAwQDAAAAAAAAAAAAAAABIYExwfARMmGRAkGh/9oACAEBAAY/ArlIF+rJSJ9lTGMcxnMdzZ49li5SJLyUU04c1FTvlzXKm9T/xAAjEAABAwQCAQUAAAAAAAAAAAABABEhMUFRYRBxgZGhscHx/9oACAEBAAE/IYTNi+CrjaXd1UPlxLPqcBGocCBZIiZYvN5KUwHD9fYu9vdD1YQGrTJGJL5fyoFZ2bJKxfv4AvzFNfkWdIgOZSgQr6HJAnbsBwH/2gAMAwEAAgADAAAAEN7Psng//8QAIREAAgAGAQUAAAAAAAAAAAAAAfAAESFRYdExQXGx4fH/2gAIAQMBAT8QllLkhC4qRK/IEAb6eCGnfej76y387j//xAAgEQAC"
     "AgICAgMAAAAAAAAAAAABESExAFGB8EHhYaHR/9oACAECAQE/EAhn5939typHDf3dvzbcqgPZ6YUi4T4g60wI2knJLwnxAGlTAhWkDz3frn//xAAiEAEAAgICAgIDAQAAAAAAAAABESEAUTFhccFBsRCh8PH/2gAIAQEAAT8QndEk1wJK8YdyhmcjW+usva1AcEK8ay1WyfsemfxDFYAEIXw329YfzhVaR434xAgJQFjC+3XxgQ1Ktlpps+vxQWRThUvbrzk8QsAKCnhe8FokWFTRbr3k6ErQCPR95/vcEUlgzk/QwCQghOLTneEWsGzmQp0YBwKSBR33n9xn/9k=")))
 
+  ;; The entry points of the Wasm32 SDK, which never ask for an R5 kernel, give the pixels of the general ones.
+  (def- check-portable-scaled ((raw str) (tag str) (sc i64)) -> i64 (!io)
+    (let* ((lim (img/image-default-limits)) (opts (jpg/jpeg-default-opts)) (im (unwrap-ok (jth/jpeg-decode-scaled raw sc lim) tag))
+           (full (unwrap-ok (jpg/jpeg-decode-image raw) tag)))
+      (check (img/image-equal? im (car (unwrap-ok (jth/jpeg-decode-scaled-work-with (jth/portable-decoders) raw sc lim nil 536870912) (cat tag " portable"))))
+             (cat tag " portable == scaled s" (str sc)))
+      (for-vals! wk (536870912 100000000)
+        (let ((pr (unwrap-ok (jpg/jpeg-decode-planes-portable raw opts sc wk) (cat tag " portable planes"))))
+          (check (or (fx= (len (car pr)) 0) (img/image-equal? im (vec-ref (car pr) 0))) (cat tag " portable planes == scaled s" (str sc)))
+          (check (or (not (fx= sc 8)) (fx= (len (car pr)) 1)) (cat tag " portable planes decode 1/8"))))
+      (check (img/image-equal? full (vec-ref (car (unwrap-ok (jpg/jpeg-decode-planes-portable raw opts 1 536870912) (cat tag " portable full"))) 0))
+             (cat tag " portable planes == full"))
+      (check (img/image-equal? full (vec-ref (car (unwrap-ok (jpg/jpeg-decode-planes-r5 raw opts 1 536870912) (cat tag " planes full"))) 0))
+             (cat tag " planes == full"))))
+
   ;; Verifies progressive scaled 1/2, 1/4, 1/8 R5 fast path matches pinned scalar SHA-256 and enforces strict budgets.
   (def- check-prog-r5-case ((raw str) (tag str) (sc i64) (exp-hex str)) -> i64 (!io)
     (let* ((lim (img/image-default-limits))
@@ -57,7 +72,9 @@
                  (cat tag " direct R5 == scaled"))
           (check-work-err (jpg/jpeg-decode-prog-scaled-r5 raw sc lim (fx- spent 1)) (cat tag " exact-1")))
         0)
-      (check-work-err (jth/jpeg-decode-scaled-work raw sc lim 64) (cat tag " tight budget")))
+      (check-portable-scaled raw tag sc)
+      (check-work-err (jth/jpeg-decode-scaled-work raw sc lim 64) (cat tag " tight budget"))
+      (check-work-err (jth/jpeg-decode-scaled-work-with (jth/portable-decoders) raw sc lim nil 64) (cat tag " portable tight budget")))
     0)
 
   ;; Tests Wave M1B progressive 4:2:0 full & scaled R5 streaming decode (1/1, 1/2, 1/4, 1/8), max-pixels cap, and invalid bh0/qt guards.

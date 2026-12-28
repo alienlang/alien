@@ -10,7 +10,7 @@
     span-range-ok? check-span-live! spans-disjoint? spans4-ok? spans3-live?
     set4-u32! write-meta! has-sub? classify-decode-err classify-encode-err
     parse-wire-limits frame-fmt-codes probe-fmt-code
-    exif-orient-data decode-raster-with-limits read-lim-in-native)
+    exif-orient-data decode-raster-with-limits decode-raster-portable read-lim-in-native)
   (import result :as res)
   (import media_frame :as mf)
   (import media_exif :as mex)
@@ -201,15 +201,22 @@
         ((or (eq fmt 'gif) (eq fmt 'bmp)) (res/Ok 1))
         (t (res/Err "amm: unsupported image format")))))
 
+  ;; Media limits of a decode under parsed WireLimits and target pipeline ceilings.
+  (def- wire-media-limits ((eff-in i64) (wl WireLimits) (plim-mem i64) (plim-ops i64)) -> mdc/MediaLimits
+    (let* ((flim (mf/frame-limits (wirelimits-mw wl) (wirelimits-mh wl)
+                                  (wirelimits-mpx wl) (wirelimits-mb wl)))
+           (plim (mf/pipeline-limits plim-mem plim-ops)))
+      (mdc/medialimits-with-max-frames (mdc/media-limits eff-in flim plim) (wirelimits-mfr wl))))
+
   ;; Decodes raster image bytes under parsed WireLimits and target pipeline ceilings.
   (def decode-raster-with-limits ((data str) (eff-in i64) (wl WireLimits)
                                   (plim-mem i64) (plim-ops i64)) -> (res/Result mdc/DecodedMedia str)
-    (let* ((flim (mf/frame-limits (wirelimits-mw wl) (wirelimits-mh wl)
-                                  (wirelimits-mpx wl) (wirelimits-mb wl)))
-           (plim (mf/pipeline-limits plim-mem plim-ops))
-           (mlim (mdc/medialimits-with-max-frames (mdc/media-limits eff-in flim plim) (wirelimits-mfr wl)))
-           (omode (if (wirelimits-auto-orient wl) 'all 'none)))
-      (mdc/decode-image-raster-limits-only-opts data mlim omode t)))
+    (mdc/decode-image-raster-limits-only-opts data (wire-media-limits eff-in wl plim-mem plim-ops) (if (wirelimits-auto-orient wl) 'all 'none) t))
+
+  ;; decode-raster-with-limits for the Wasm32 SDKs, which link no driver of a JPEG kernel that they lack.
+  (def decode-raster-portable ((data str) (eff-in i64) (wl WireLimits)
+                               (plim-mem i64) (plim-ops i64)) -> (res/Result mdc/DecodedMedia str)
+    (mdc/decode-image-raster-portable data (wire-media-limits eff-in wl plim-mem plim-ops) (if (wirelimits-auto-orient wl) 'all 'none) t))
 
   ;; Reads 56-byte wire limits, enforces effective max_input_bytes, and reads in-ptr[0..in-n).
   (def read-lim-in-native ((in-ptr int) (in-n i64) (limits-ptr int)

@@ -1142,6 +1142,9 @@
       "tests/db_mobile/native_core_kit/native_core_kit_suite.aln" "tests/db_mobile/native_core_kit/native_core_kit_test.aln"
       "tests/touch/cli_mods/common.aln"
       "tests/touch/cli_mods/builds.aln"
+      "tests/media/jpeg_thumb/parity_mods/public_signatures.aln"
+      "tests/media/w5_camera/cases_c_mods/nv21_camera.aln"
+      "tests/stdlib/media/jpeg/conformance_mods/portable_parity.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

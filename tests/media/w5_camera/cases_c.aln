@@ -6,7 +6,9 @@
   (import w5_camera.cases_c_mods.stream_fusion :as stream)
   (import w5_camera.cases_c_mods.stride_simd :as stride)
   (import w5_camera.cases_c_mods.r1_parity :as r1)
-  (export test-stream-and-fusion test-wasm-filter-stack test-huge-stride-resize test-m5-simd-parity test-r1-cam-opt-parity test-r1-cam-audit-seals)
+  (import w5_camera.cases_c_mods.nv21_camera :as nv21)
+  (export test-stream-and-fusion test-wasm-filter-stack test-huge-stride-resize test-m5-simd-parity test-r1-cam-opt-parity test-r1-cam-audit-seals
+          test-nv21-camera-parity test-nv21-camera-preconditions)
 
   ;; Verifies fusion preserves intermediate clipping and rounding, alpha, and exact resource-admission ledgers.
   (def test-stream-and-fusion ((errs (list str))) -> (list str)
@@ -30,4 +32,12 @@
 
   ;; Regression tests sealing R1 Camera G5 audit findings: O(N) narrow tall vignette, O(1) identity skip, and gtab validation.
   (def test-r1-cam-audit-seals ((errs (list str))) -> (list str)
-    (r1/test-r1-cam-audit-seals errs)))
+    (r1/test-r1-cam-audit-seals errs))
+
+  ;; The NV21-only camera path of the media SDKs agrees with the general one on every preset and rejects what the frame checks reject.
+  (def test-nv21-camera-parity ((errs (list str))) -> (list str)
+    (nv21/test-nv21-camera-parity errs))
+
+  ;; nv21-camera-admit returns an error for each call that its executor cannot run.
+  (def test-nv21-camera-preconditions ((errs (list str))) -> (list str)
+    (nv21/test-nv21-camera-preconditions errs)))

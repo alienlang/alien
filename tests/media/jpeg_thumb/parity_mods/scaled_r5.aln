@@ -37,7 +37,9 @@
         ((fx>= spent-hw spent-sw) (cat tag " hw never overstates rem-work"))
         ((fx<= (fx- spent-hw spent-sw) 2) (cat tag " hw/sw work debit within 2"))
         ((equal (u8-bytes (img/image-bytes (car pr-hw))) (u8-bytes (img/image-bytes (car pr-sw))))
-         (cat tag " hw==sw bit-exact"))))
+         (cat tag " hw==sw bit-exact"))
+        ((img/image-equal? (car pr-hw) (car (unwrap-ok (jth/jpeg-decode-scaled-work-with (jth/portable-decoders) j sc lim nil big-w) (cat tag " portable"))))
+         (cat tag " portable bit-exact"))))
     0)
 
   ;; Loops over (w . h) dimensions verifying 1/1, 1/2, 1/4, and 1/8 R5 vs scalar parity for subsampling sub-sym.

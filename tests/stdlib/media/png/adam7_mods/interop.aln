@@ -22,7 +22,23 @@
            (r6a (penc/png-encode-adaptive-raw w h 4 8 'rgba buf emp 0 6))
            (r6b (penc/png-encode-raw w h 4 8 'rgba buf emp 0 6 'adaptive)))
       (and (match r0a ((res/Ok a) (match r0b ((res/Ok b) (equal a b)) (_ nil))) (_ nil))
-           (match r6a ((res/Ok a) (match r6b ((res/Ok b) (equal a b)) (_ nil))) (_ nil)))))
+           (match r6a ((res/Ok a) (match r6b ((res/Ok b) (equal a b)) (_ nil))) (_ nil))
+           (flat8-same? 17 9 4 'rgba 0) (flat8-same? 33 40 3 'rgb 0) (flat8-same? 1 1 1 'gray 0) (flat8-same? 21 13 2 'gray-alpha 0)
+           (flat8-same? 17000 3 4 'rgba 0)
+           (flat8-same? 17 9 4 'rgba 1) (flat8-same? 17 9 3 'rgba 0) (flat8-same? 0 9 4 'rgba 0) (flat8-same? 5 5 4 'cmyk 0))))
+
+  ;; Requires png-encode-adaptive-flat8, the encoder of the media SDKs, to give what png-encode-adaptive-raw gives at level 6: bytes, or the
+  ;; error. The buffer lacks short bytes.
+  (def- flat8-same? ((w i64) (h i64) (ch i64) (cs sym) (short i64)) -> bool
+    (let* ((n (fx- (fx* w (fx* h ch)) short)) (buf (ramp! 0 (if (fx< n 0) 0 n) (u8-vec-make (if (fx< n 0) 0 n) 0)))
+           (a (penc/png-encode-adaptive-raw w h ch 8 cs buf (vec-make 0 (u8-vec-make 0 0)) 0 6)) (b (penc/png-encode-adaptive-flat8 w h ch cs buf)))
+      (match a
+        ((res/Ok x) (match b ((res/Ok y) (and (equal x y) (fx= short 0))) ((res/Err _) nil)))
+        ((res/Err e) (match b ((res/Err f) (equal e f)) ((res/Ok _) nil))))))
+
+  ;; Fills v[i..n) with runs, ramps and jumps, so that rows pick different filters.
+  (def- ramp! ((i i64) (n i64) (v !u8-vec)) -> u8-vec
+    (if (fx>= i n) v (ramp! (fx+ i 1) n (u8-vec-set v i (fxand (fx+ (fx* (fxshr i 5) 37) (fxand (fx* i (fxshr i 7)) 15)) 255)))))
 
   ;; Helper: copy `str` bytes into a fresh `u8-vec` for `png_checked` interop validation.
   (def- str->u8-vec-loop ((s str) (i i64) (n i64) (out !u8-vec)) -> !u8-vec

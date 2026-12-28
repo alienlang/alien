@@ -7,7 +7,7 @@
           plane-slot plane-offset plane-row-stride plane-pixel-stride
           plane-width plane-rows plane-sample-bytes
           Frame frame-p frame-width frame-height frame-format frame-buffers frame-planes
-          frame-plane frame-buffer frame-make frame-make-packed frame-equal?
+          frame-plane frame-buffer frame-make frame-make-packed frame-make-nv21 frame-equal?
           FrameLimits framelimits-p frame-limits frame-default-limits
           framelimits-max-width framelimits-max-height framelimits-max-pixels framelimits-max-bytes
           PipelineLimits pipelinelimits-p pipeline-limits pipeline-default-limits
@@ -382,6 +382,10 @@
         ((or (eq fmt 'nv12) (eq fmt 'nv21)) (make-nv-validated w h fmt buffers planes flim))
         ((format-is-yuv? fmt) (make-tri-yuv-validated w h fmt buffers planes flim))
         (t (media-err "media: unsupported pixel format")))))
+
+  ;; frame-make for 'nv21 alone, so that camera-only callers link no other layout.
+  (def frame-make-nv21 ((w i64) (h i64) (buffers (vec u8-vec)) (planes (vec Plane)) (flim FrameLimits)) -> (res/Result Frame str)
+    (make-nv-validated w h 'nv21 buffers planes flim))
 
   ;; Convenience constructor for tightly packed 1-plane frames (rgba8, bgra8, rgb8, gray8).
   (def frame-make-packed ((w i64) (h i64) (fmt sym) (buf u8-vec) (flim FrameLimits)) -> (res/Result Frame str)
