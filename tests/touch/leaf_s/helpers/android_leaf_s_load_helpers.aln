@@ -129,49 +129,77 @@ public class ClosedLoader extends java.net.URLClassLoader {
       (sh/rm-rf absent)
       (and had (write-file src (closed-loader-java)) (= (at (sh/exec-cmd (list javac "-d" out src) "") 0) 0))))
 
-  ;; A stand-in library: its only leaf returns LIB_ID. With BAD it needs a symbol nobody has, or refuses in JNI_OnLoad.
-  (def- fake-lib-c () -> str
-    "#include <jni.h>
-JNIEXPORT jlong JNICALL Java_com_alien_touch_AlienJniBridge_nativeLeafScalar(JNIEnv *e, jclass k, jint op, jlong a,
-    jlong b, jlong c, jlong d, jlong f, jlong g, jlong h) {
-  (void)e; (void)k; (void)op; (void)a; (void)b; (void)c; (void)d; (void)f; (void)g; (void)h;
-  return LIB_ID;
-}
-#if BAD == 1
-extern int am_load_missing;
-int *am_load_use = &am_load_missing;
-#elif BAD == 2
-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *r) { (void)vm; (void)r; return JNI_ERR; }
-#endif
-")
+  ;; Walk upward from dir to find the repo root holding the Typed Alien-S stand-in helpers.
+  (def- find-root-up ((dir (? str))) -> str !fs-ro
+    (cond
+      ((or (null dir) (equal dir "")) ".")
+      ((sh/file-p (sh/path-join dir "tests/touch/leaf_s/helpers/load_fake_id1.als")) dir)
+      (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
 
-  ;; Build dir/lib<name>.so from the stand-in source with number id. bad: 0 loads, 1 missing symbol, 2 JNI_OnLoad
-  ;; refuses, 3 needs a library that is deleted again, 4 is for an unknown machine (ELF e_machine).
-  (def- fake-lib ((cc str) (jh str) (dir str) (name str) (id i64) (bad i64)) -> bool (!fs !fs-ro !exec)
-    (let* ((_ (sh/mkdir-p dir)) (src (sh/path-join dir "fake.c")) (_w (write-file src (fake-lib-c)))
-           (so (sh/path-join dir (cat "lib" name ".so"))) (dep (sh/path-join dir "libamdep.so"))
-           (inc (list cc "-fPIC" "-shared" (cat "-I" jh "/include") (cat "-I" jh "/include/linux")
-                      (cat "-DLIB_ID=" (str id)) (cat "-DBAD=" (str bad)) src))
-           (d (if (= bad 3) (sh/exec-cmd (append inc (list "-Wl,-soname,libamdep.so" "-o" dep)) "") (list 0 "" "")))
-           (r (sh/exec-cmd (append inc (append (if (= bad 3) (list "-Wl,--no-as-needed" dep) nil) (list "-o" so))) "")))
+  ;; Map the host OS/architecture to its Linux ELF64 Alien target ("" when unsupported).
+  (def- host-target () -> str !exec
+    (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+          (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))))
+      (cond ((not (equal os "Linux")) "") ((equal arch "x86_64") "x86-64-linux")
+            ((equal arch "aarch64") "aarch64-linux") (t ""))))
+
+  ;; Compile one Typed Alien-S helper file to a relocatable ELF64 object.
+  (def- build-als-obj ((alien str) (tgt str) (src str) (obj str) (extra (list str))) -> bool !exec
+    (let ((args (append (list alien "--alien-s")
+                        (append extra (list "--target" tgt "-O2" "--file" src "--out-obj" obj)))))
+      (= (at (sh/exec-cmd args "") 0) 0)))
+
+  ;; Compile the four Typed Alien-S stand-in objects under wd/load-objs.
+  (def- build-objs ((root str) (wd str)) -> bool (!fs !fs-ro !exec)
+    (let* ((alien (sh/path-join root "build/alien"))
+           (hdir (sh/path-join root "tests/touch/leaf_s/helpers"))
+           (odir (sh/path-join wd "load-objs"))
+           (tgt (host-target))
+           (_ (sh/mkdir-p odir))
+           (ec (list "--allow-extern-c")))
+      (and (not (equal tgt ""))
+           (build-als-obj alien tgt (sh/path-join hdir "load_fake_id1.als") (sh/path-join odir "id1.o") ec)
+           (build-als-obj alien tgt (sh/path-join hdir "load_fake_id2.als") (sh/path-join odir "id2.o") ec)
+           (build-als-obj alien tgt (sh/path-join hdir "load_fake_missing.als") (sh/path-join odir "missing.o") ec)
+           (build-als-obj alien tgt (sh/path-join hdir "load_fake_onload.als") (sh/path-join odir "onload.o") ec))))
+
+  ;; Link dir/lib<name>.so from the precompiled Typed Alien-S objects with number id. bad: 0 loads, 1 missing symbol,
+  ;; 2 JNI_OnLoad refuses, 3 needs a library that is deleted again, 4 is for an unknown machine (ELF e_machine).
+  (def- fake-lib ((cc str) (odir str) (dir str) (name str) (id i64) (bad i64)) -> bool (!fs !fs-ro !exec)
+    (let* ((_ (sh/mkdir-p dir))
+           (base-o (sh/path-join odir (if (= id 1) "id1.o" "id2.o")))
+           (extra-o (cond ((= bad 1) (list (sh/path-join odir "missing.o")))
+                          ((= bad 2) (list (sh/path-join odir "onload.o")))
+                          (t nil)))
+           (so (sh/path-join dir (cat "lib" name ".so")))
+           (dep (sh/path-join dir "libamdep.so"))
+           (link (list cc "-shared" "-Wl,-z,noexecstack"))
+           (d (if (= bad 3)
+                (sh/exec-cmd (append link (list "-Wl,-soname,libamdep.so" "-o" dep base-o)) "")
+                (list 0 "" "")))
+           (need (if (= bad 3) (list "-Wl,--no-as-needed" dep) nil))
+           (r (sh/exec-cmd (append link (append need (append (list "-o" so base-o) extra-o))) "")))
       (if (= bad 3) (sh/rm-rf dep) nil)
       (if (= bad 4)
         (let ((t0 (read-file so))) (write-file so (cat (sub t0 0 18) "00" (sub t0 20 (len t0)))))
         nil)
-      (and (= (at d 0) 0) (= (at r 0) 0))))
+      (and (or (= id 1) (= id 2)) (= (at d 0) 0) (= (at r 0) 0))))
 
   ;; The library folders below wd. The SDK library has number 1 and the packed one number 2.
-  (def- build-libs ((cc str) (jh str) (wd str)) -> bool (!fs !fs-ro !exec)
-    (let ((p (lambda ((d str)) -> str (sh/path-join wd (cat "load-" d)))) (a "alien_touch_jni") (b "alientouch"))
-      (and (sh/mkdir-p (p "none"))
-           (fake-lib cc jh (p "both") a 1 0) (fake-lib cc jh (p "both") b 2 0)
-           (fake-lib cc jh (p "packed") b 2 0)
-           (fake-lib cc jh (p "symbol") a 1 1) (fake-lib cc jh (p "symbol") b 2 0)
-           (fake-lib cc jh (p "onload") a 1 2) (fake-lib cc jh (p "onload") b 2 0)
-           (fake-lib cc jh (p "needs") a 1 3) (fake-lib cc jh (p "needs") b 2 0)
-           (fake-lib cc jh (p "machine") a 1 4) (fake-lib cc jh (p "machine") b 2 0)
-           (fake-lib cc jh (p "packed-bad") b 2 1)
-           (fake-lib cc jh (p "both-bad") a 1 1) (fake-lib cc jh (p "both-bad") b 2 1))))
+  (def- build-libs ((cc str) (root str) (wd str)) -> bool (!fs !fs-ro !exec)
+    (let ((odir (sh/path-join wd "load-objs"))
+          (p (lambda ((d str)) -> str (sh/path-join wd (cat "load-" d))))
+          (a "alien_touch_jni") (b "alientouch"))
+      (and (build-objs root wd)
+           (sh/mkdir-p (p "none"))
+           (fake-lib cc odir (p "both") a 1 0) (fake-lib cc odir (p "both") b 2 0)
+           (fake-lib cc odir (p "packed") b 2 0)
+           (fake-lib cc odir (p "symbol") a 1 1) (fake-lib cc odir (p "symbol") b 2 0)
+           (fake-lib cc odir (p "onload") a 1 2) (fake-lib cc odir (p "onload") b 2 0)
+           (fake-lib cc odir (p "needs") a 1 3) (fake-lib cc odir (p "needs") b 2 0)
+           (fake-lib cc odir (p "machine") a 1 4) (fake-lib cc odir (p "machine") b 2 0)
+           (fake-lib cc odir (p "packed-bad") b 2 1)
+           (fake-lib cc odir (p "both-bad") a 1 1) (fake-lib cc odir (p "both-bad") b 2 1))))
 
   ;; [name, folder, mode, text the line must hold...]. A failure of a library that is there is its own error, bare.
   (def- cases () -> (list (vec str))
@@ -288,12 +316,13 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *r) { (void)vm; (void)r; retu
           (print-err (cat "[FAIL] test_android_leaf_s loader mutant survived: " (at m 0) ": " (cdr r))))
         (run-mutants javac java bridge wd cls (cdr ms) (if dead bad (+ bad 1))))))
 
-  ;; All cases on the classes in cls, then the mutants of the bridge source. Returns 0 or -1.
+  ;; All cases on cls, then bridge mutants. Returns 0 or -1; jh is kept for caller compatibility, not for headers.
   (def check-load ((cc str) (jh str) (javac str) (java str) (bridge str) (wd str) (cls str)) -> i64
                   (!io !fs !fs-ro !exec)
-    (cond ((not (build-libs cc jh wd)) (progn (print-err "[FAIL] test_android_leaf_s: stand-in libraries") -1))
-          ((not (build-loaders javac wd cls)) (progn (print-err "[FAIL] test_android_leaf_s: class loaders") -1))
-          ((> (run-cases java cls wd (cases) 0) 0) -1)
-          ((> (run-mutants javac java bridge wd cls (mutants) 0) 0) -1)
-          (t 0)))
+    (let ((root (find-root-up (sh/dirname bridge))))
+      (cond ((not (build-libs cc root wd)) (progn (print-err "[FAIL] test_android_leaf_s: stand-in libraries") -1))
+            ((not (build-loaders javac wd cls)) (progn (print-err "[FAIL] test_android_leaf_s: class loaders") -1))
+            ((> (run-cases java cls wd (cases) 0) 0) -1)
+            ((> (run-mutants javac java bridge wd cls (mutants) 0) 0) -1)
+            (t 0))))
 )
