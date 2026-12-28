@@ -1,8 +1,8 @@
 ;;; Builds the SDK adapters that stay in C and Objective-C with `make sdk-adapters` in a scratch tree that holds
 ;;; nothing else of ext/ml but their Alien helpers and shader emitters, so each run rehearses the legacy deletion.
 ;;; It then checks the helper symbols and prototypes, the exports of both libraries, and calls through the adapters.
-;;; No GPU is needed. Off macOS the Metal library is its stub build, so for rt_metal_ops.m the prototype and symbol
-;;; checks below stand in for a live link.
+;;; No GPU is needed. Off macOS the Metal library is its stub build, so for rt_metal_ops.m the call, prototype and
+;;; symbol checks below stand in for a live link.
 (import sh :as sh)
 (import str :as s)
 
@@ -116,6 +116,170 @@
     (expect! checks "rt_vulkan_ops.o calls every Vulkan helper" 19
       (len (keep helper-name-p (nm-names (list "-u") (list (sh/path-join out "rt_vulkan_ops.o")) "U"))))))
 
+;; Index of the first string, char literal, block comment or line comment at or after i, or len.
+(def- next-mark ((text str) (i i64)) -> i64
+  (cond
+    ((>= i (len text)) (len text))
+    ((or (= (byte text i) 34) (= (byte text i) 39)) i)
+    ((and (= (byte text i) 47) (< (+ i 1) (len text)) (or (= (byte text (+ i 1)) 42) (= (byte text (+ i 1)) 47))) i)
+    (t (next-mark text (+ i 1)))))
+
+;; Index after the closing quote q (34 or 39) of a C string or char literal whose body starts at i.
+(def- quoted-end ((text str) (i i64) (q i64)) -> i64
+  (cond
+    ((>= i (len text)) (len text))
+    ((= (byte text i) q) (+ i 1))
+    (t (quoted-end text (+ i (if (= (byte text i) 92) 2 1)) q))))
+
+;; Index of needle at or after i plus skip, or the length of text.
+(def- find-end ((text str) (needle str) (i i64) (skip i64)) -> i64
+  (let ((p (string-find text needle i))) (if (< p 0) (len text) (+ p skip))))
+
+;; C text from i on, without its comments, string literals, or character constants.
+(def- code-only ((text str) (i i64) (acc (list str))) -> str
+  (let* ((p (next-mark text i)) (now (cons (sub text i p) acc)))
+    (cond
+      ((>= p (len text)) (string-join (reverse now) " "))
+      ((or (= (byte text p) 34) (= (byte text p) 39)) (code-only text (quoted-end text (+ p 1) (byte text p)) now))
+      ((= (byte text (+ p 1)) 42) (code-only text (find-end text "*/" (+ p 2) 2) now))
+      (t (code-only text (find-end text "\n" p 0) now)))))
+
+;; Start of the C identifier that ends at i.
+(def- name-start ((text str) (i i64)) -> i64
+  (let ((b (if (> i 0) (byte text (- i 1)) 0)))
+    (if (or (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90)) (and (>= b 48) (<= b 57)) (= b 95))
+      (name-start text (- i 1)) i)))
+
+;; True for ASCII whitespace bytes (space, tab, LF, CR).
+(def- ws-byte? ((b i64)) -> bool
+  (or (= b 32) (= b 9) (= b 10) (= b 13)))
+
+;; Skips ASCII whitespace leftwards from p.
+(def- skip-ws-left ((text str) (p i64)) -> i64
+  (if (and (> p 0) (ws-byte? (byte text (- p 1)))) (skip-ws-left text (- p 1)) p))
+
+;; The identifier before the parenthesis at p (supporting whitespace and parenthesized (name)()), or "".
+(def- name-before ((text str) (p i64)) -> str
+  (let ((q (skip-ws-left text p)))
+    (if (and (> q 0) (= (byte text (- q 1)) 41))
+      (let* ((r (skip-ws-left text (- q 1)))
+             (lo (name-start text r))
+             (before (skip-ws-left text lo)))
+        (if (and (< lo r) (> before 0) (= (byte text (- before 1)) 40)
+                 (= (name-start text (- before 1)) (- before 1)))
+          (sub text lo r)
+          ""))
+      (sub text (name-start text q) q))))
+
+;; Every distinct name that code follows with a parenthesis, sorted.
+(def- called-names ((code str) (from i64) (acc (list str))) -> (list str)
+  (let ((p (string-find code "(" from)))
+    (if (< p 0) (s/uniq-sorted (s/sort-strings (minus acc '(""))))
+      (called-names code (+ p 1) (cons (name-before code p) acc)))))
+
+;; Directive keyword tokens on a preprocessor line (handles both "#define" and "# define"), or nil.
+(def- pp-tokens ((line str)) -> (list str)
+  (let ((tr (s/trim line)))
+    (if (not (s/starts-with tr "#"))
+      nil
+      (s/split-ws (s/replace-all (sub tr 1 (len tr)) "(" " ")))))
+
+;; True when tokens start a disabled "#if 0" block.
+(def- pp-if-zero? ((toks (list str))) -> bool
+  (and (= (len toks) 2) (equal (at toks 0) "if") (equal (at toks 1) "0")))
+
+;; Drops inactive #if 0 ... #endif lines (nesting-aware) so definitions inside disabled blocks never count.
+(def- strip-if0-lines ((lines (list str)) (skip-depth i64) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (toks (pp-tokens ln))
+           (kw (if (null toks) "" (at toks 0))))
+      (cond
+        ((> skip-depth 0)
+         (cond
+           ((or (equal kw "if") (equal kw "ifdef") (equal kw "ifndef"))
+            (strip-if0-lines (cdr lines) (+ skip-depth 1) acc))
+           ((equal kw "endif")
+            (strip-if0-lines (cdr lines) (- skip-depth 1) acc))
+           ((and (= skip-depth 1) (or (equal kw "else") (equal kw "elif")))
+            (strip-if0-lines (cdr lines) 0 acc))
+           (t (strip-if0-lines (cdr lines) skip-depth acc))))
+        ((pp-if-zero? toks) (strip-if0-lines (cdr lines) 1 acc))
+        (t (strip-if0-lines (cdr lines) 0 (cons ln acc)))))))
+
+;; Removes inactive #if 0 blocks from comment-free C text.
+(def- active-code ((code str)) -> str
+  (string-join (strip-if0-lines (s/split-lines code) 0 nil) "\n"))
+
+;; Names of the active macros and function bodies in code (handles "# define" and ignores #if 0 blocks).
+(def- defined-names ((code str) (from i64) (acc (list str))) -> (list str)
+  (if (>= from (len code)) acc
+    (let* ((nl (find-end code "\n" from 0)) (line (sub code from nl)) (p (string-find line "(" 0))
+           (toks (pp-tokens line))
+           (name (cond
+                   ((and (>= (len toks) 2) (equal (at toks 0) "define")) (at toks 1))
+                   ((or (< p 1) (ws-byte? (byte line 0)) (= (byte line 0) 35)) "")
+                   ((< (find-end code "{" from 0) (find-end code ";" from 0)) (name-before line p))
+                   (t ""))))
+      (defined-names code (+ nl 1) (cons name acc)))))
+
+;; What rt_metal_ops.m may call from outside: C keywords and operators, libc, and the Apple SDK.
+(def- metal-outside () -> (list str)
+  '("NSInteger" "NSUInteger" "UINT64_C" "_Static_assert" "__has_feature" "bool" "char" "defined" "double" "float" "for" "id" "if" "int" "int16_t" "int32_t" "int64_t" "int8_t" "intptr_t" "long" "offsetof" "return" "short" "size_t" "sizeof" "ssize_t" "uint16_t" "uint32_t" "uint64_t" "uint8_t" "uintptr_t" "void" "while"
+    "calloc" "free" "getenv" "memcpy" "memset" "snprintf" "strcmp" "strlen"
+    "MTLCreateSystemDefaultDevice" "MTLSizeMake" "available"))
+
+;; Active calls and prototypes in the Metal source m that nothing accounts for. Every helper-name-p symbol
+;; must be declared extern (definitions of helper names do not mask missing extern declarations).
+;; Typedef alias names declared in code (e.g. "} RtMetalStatus;" or "typedef ... Foo;"), so casts (T)(x) pass.
+(def- typedef-names ((lines (list str)) (in-td bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let* ((ln (s/trim (car lines)))
+           (starts-td (or (s/starts-with ln "typedef ") (equal ln "typedef")))
+           (active (or in-td starts-td))
+           (semi (s/last-index-of ln ";")))
+      (if (and active (>= semi 1))
+        (let* ((q (skip-ws-left ln semi))
+               (lo (name-start ln q))
+               (nm (sub ln lo q)))
+          (typedef-names (cdr lines) nil (if (> (len nm) 0) (cons nm acc) acc)))
+        (typedef-names (cdr lines) active acc)))))
+
+(def- stray-calls ((m str) (h str)) -> (list str)
+  (let ((mc (active-code (code-only m 0 nil))) (hc (active-code (code-only h 0 nil))))
+    (minus (called-names mc 0 nil)
+      (append (metal-outside)
+        (append (typedef-names (s/split-lines hc) nil (typedef-names (s/split-lines mc) nil nil))
+          (append (extern-names (append (externs mc 0 nil) (externs hc 0 nil)))
+            (keep (lambda ((n str)) (not (helper-name-p n))) (append (defined-names mc 0 nil) (defined-names hc 0 nil)))))))))
+
+;; Only macOS compiles the body of rt_metal_ops.m, so its calls are read from the text. Then every helper it calls is
+;; declared, and symbol-cases! shows that every declared helper is defined. Three faults show that the check can fail.
+(def- metal-call-cases! ((checks int) (ml str)) -> any (!fs-ro !ffi)
+  (let ((m (read-file (sh/path-join ml "rt_metal_ops.m"))) (h (read-file (sh/path-join ml "rt_metal_ops.h"))))
+    (expect! checks "rt_metal_ops.m calls outside its helpers and SDKs" nil (stray-calls m h))
+    (each (lambda ((v (tuple str str (list str))))
+      (expect! checks (cat "fault applies: " (at v 0)) t (s/contains m (at v 0)))
+      (expect! checks (cat "fault is caught: " (at v 1)) (at v 2) (stray-calls (s/replace-all m (at v 0) (at v 1)) h)))
+      (list (vec "= (size_t)mtl_as_round_alloc(" "= (size_t)legacy_leaf_round(" '("legacy_leaf_round"))
+            (vec "extern int64_t mtl_as_pool_find(" "int64_t mtl_as_pool_find(" '("mtl_as_pool_find"))
+            (vec "extern int64_t mtl_as_plan_op(" "int32_t legacy_plan(void);\nextern int64_t mtl_as_plan_op(" '("legacy_plan"))
+            (vec "= (size_t)mtl_as_round_alloc(" "= (size_t)legacy_nl_call\n(" '("legacy_nl_call"))
+            (vec "= (size_t)mtl_as_round_alloc(" "= (size_t)(legacy_paren_call)(" '("legacy_paren_call"))
+            (vec "= (size_t)mtl_as_round_alloc(" "= (size_t)('\"' + legacy_char_q() + '\"' + mtl_as_round_alloc(" '("legacy_char_q"))
+            (vec "= (size_t)mtl_as_round_alloc(" "= (size_t)legacy_if0_call(" '("legacy_if0_call"))))
+    (expect! checks "H3 #if 0 definition does not mask active unknown call" '("legacy_if0_def")
+      (stray-calls (cat "#if 0\nstatic int legacy_if0_def(void) { return 0; }\n#endif\n"
+                        (s/replace-all m "= (size_t)mtl_as_round_alloc(" "= (size_t)legacy_if0_def(")) h))
+    (expect! checks "M1 # define macro spelling accepted cleanly" nil
+      (stray-calls (s/replace-all m "#define " "# define ") h))
+    (expect! checks "R2-M1 typedef cast (RtMetalStatus)(rc) and ((void)(obj)) accepted cleanly" nil
+      (stray-calls (cat "static void _cast_ok(int rc, void *obj) { (void)(RtMetalStatus)(rc); ((void)(obj)); }\n" m) h))
+    (expect! checks "R2-M2 compound #if 0 || defined(__APPLE__) stays active and catches unknown call" '("legacy_or_apple")
+      (stray-calls (cat "#if 0 || defined(__APPLE__)\nstatic void _or_fn(void) { legacy_or_apple(); }\n#endif\n" m) h))))
+
 ;; Emits the C header of one helper file.
 (def- helper-header! ((root str) (ml str) (dir str) (name str)) -> str !exec
   (let ((h (sh/path-join dir (cat name ".h"))))
@@ -225,7 +389,8 @@
            (ids (dl-sym lib "p_ids")) (spv (dl-sym lib "p_spv")))
       (each (lambda ((v (tuple i64 i64 i64)))
         (expect! checks (cat "Metal split " (str v)) (at v 2) (call-c-fn (c-fn (i64 i64) -> i64) split (at v 0) (at v 1))))
-        (list (vec 637 1 1) (vec 636 1 2) (vec 318 1 4) (vec -1 1 1)))
+        (list (vec 637 1 1) (vec 636 1 2) (vec 318 1 4) (vec -1 1 1)
+              (vec 4294967296 1 1) (vec 1 4294967296 1)))
       (ffi-memset buf 0 64)
       (ffi-write-i64 buf 0 12884901890) (ffi-write-i64 buf 8 4) ; n = 2, 3, 4
       (ffi-write-i64 buf 24 12) (ffi-write-i64 buf 32 4) (ffi-write-i64 buf 48 12) (ffi-write-i64 buf 56 4)
@@ -518,6 +683,7 @@
     (run! argv)
     (expect! checks "second make has nothing to do" t (s/contains (run! argv) "Nothing to be done"))
     (symbol-cases! checks ml out)
+    (metal-call-cases! checks ml)
     (prototype-cases! checks root ml dir)
     (export-cases! checks out)
     (negative-link! checks root ml dir out)
