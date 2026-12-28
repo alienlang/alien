@@ -206,6 +206,8 @@
          (failed (selection weaken nil mismatch cookie)))
     (and (chk "identity and encoded weak tags agree" (and (equal (hd ident "etag") "W/\"x\"") (equal (hd gz "etag") (hd ident "etag"))
           (equal (hd gz "content-encoding") "gzip") (equal (hd ident "vary") "Accept-Encoding")))
+         (chk "encoded answers vary by Accept-Encoding"
+              (and (equal (hd gz "vary") "Accept-Encoding") (equal (hd hashed "vary") "Accept-Encoding")))
          (chk "strong hash covers actual encoded payload" (match (wt/webresp-body hashed) ((wt/RespBytes s) (equal (hd hashed "etag") (cnd/etag-strong s))) (_ nil)))
          (chk "body-bearing HEAD can revalidate" (and (fx= (wt/webresp-status h304) 304) (null (hd h304 "content-encoding"))))
          (chk "uncertified bodyless HEAD cannot revalidate" (and (fx= (wt/webresp-status h200) 200) (null (hd h200 "etag")) (null (hd h200 "content-encoding"))))
