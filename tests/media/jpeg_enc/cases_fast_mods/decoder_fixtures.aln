@@ -1,82 +1,25 @@
 ;;; JPEG decoder fixtures for cases_fast.aln: hand-built baseline bitstreams and 4:2:2 frames.
 
 (module jpeg_enc.cases_fast_mods.decoder_fixtures
+  (import jpeg_enc.cases_fast_mods.decoder_entropy :as ent)
+  (import jpeg_enc.cases_fast_mods.decoder_baseline :as base)
   (export w40-put-bits w40-flush-bits w40-rep-b w40-mk-jpg w40-zero-blks m1a-mk-422-jpg)
 
-  (def w40-put-bits ((acc str) (bb i64) (bc i64) (v i64) (nb i64)) -> (values str i64 i64)
-    (if (fx<= nb 0)
-      (values acc bb bc)
-      (let* ((nb1 (fx- nb 1))
-             (bb1 (fxor (fxshl bb 1) (fxand (fxshr v nb1) 1)))
-             (bc1 (fx+ bc 1)))
-        (if (fx= bc1 8)
-          (let* ((s1 (cat acc (bytes-byte bb1)))
-                 (s2 (if (fx= bb1 255) (cat s1 (bytes-byte 0)) s1)))
-            (w40-put-bits s2 0 0 v nb1))
-          (w40-put-bits acc bb1 bc1 v nb1)))))
+  ;; Packs MSB-first JPEG entropy bits, stuffing emitted 0xFF bytes.
+  (def w40-put-bits ((acc str) (bb i64) (bc i64) (v i64) (nb i64)) -> (values str i64 i64) (ent/w40-put-bits acc bb bc v nb))
 
-  ;; Pads and flushes remaining JPEG bits with 1-bits (and 0xFF 0x00 stuffing if 0xFF).
-  (def w40-flush-bits ((acc str) (bb i64) (bc i64)) -> str
-    (if (fx= bc 0)
-      acc
-      (let* ((pad (fx- 8 bc))
-             (b (fxor (fxshl bb pad) (fx- (fxshl 1 pad) 1)))
-             (s1 (cat acc (bytes-byte b))))
-        (if (fx= b 255) (cat s1 (bytes-byte 0)) s1))))
+  ;; Flushes a partial JPEG entropy byte with 1-bit padding.
+  (def w40-flush-bits ((acc str) (bb i64) (bc i64)) -> str (ent/w40-flush-bits acc bb bc))
 
-  ;; Repeats byte b exactly n times into a raw string.
-  (def w40-rep-b ((b i64) (n i64) (sb !strbuf)) -> str
-    (if (fx<= n 0) (strbuf-to-str sb) (w40-rep-b b (fx- n 1) (strbuf-push-byte! sb (fxand b 255)))))
+  ;; Appends repeated bytes to the fixture buffer.
+  (def w40-rep-b ((b i64) (n i64) (sb !strbuf)) -> str (base/w40-rep-b b n sb))
 
-  ;; Builds a minimal valid Baseline 4:2:0 JPEG from width, height, flat qval, DC/AC DHTs, and entropy bytes.
-  (def w40-mk-jpg ((w i64) (h i64) (qval i64) (dc-dht str) (ac-dht str) (ent str)) -> str
-    (let ((b1 (lambda ((x i64)) -> str (bytes-byte (fxand x 255))))
-          (a/be16 (lambda ((x i64)) -> str (cat (bytes-byte (fxand (fxshr x 8) 255)) (bytes-byte (fxand x 255))))))
-      (cat (b1 255) (b1 216)
-           (b1 255) (b1 219) (a/be16 67) (b1 0) (w40-rep-b qval 64 (strbuf-new 64))
-           dc-dht ac-dht
-           (b1 255) (b1 192) (a/be16 17) (b1 8) (a/be16 h) (a/be16 w) (b1 3)
-           (b1 1) (b1 34) (b1 0) (b1 2) (b1 17) (b1 0) (b1 3) (b1 17) (b1 0)
-           (b1 255) (b1 218) (a/be16 12) (b1 3)
-           (b1 1) (b1 0) (b1 2) (b1 0) (b1 3) (b1 0) (b1 0) (b1 63) (b1 0)
-           ent (b1 255) (b1 217))))
+  ;; Builds the baseline 4:2:0 decoder fixture.
+  (def w40-mk-jpg ((w i64) (h i64) (qval i64) (dc-dht str) (ac-dht str) (ent str)) -> str (base/w40-mk-jpg w h qval dc-dht ac-dht ent))
 
-  ;; Emits n zero blocks (2 zero bits each: 1-bit DC cat 0 + 1-bit AC EOB).
-  (def w40-zero-blks ((n i64) (s str) (bb i64) (bc i64)) -> (values str i64 i64)
-    (if (fx<= n 0)
-      (values s bb bc)
-      (bind ((s1 str) (b1v i64) (c1 i64)) (w40-put-bits s bb bc 0 2)
-        (w40-zero-blks (fx- n 1) s1 b1v c1))))
+  ;; Emits zero-coefficient baseline blocks.
+  (def w40-zero-blks ((n i64) (s str) (bb i64) (bc i64)) -> (values str i64 i64) (ent/w40-zero-blks n s bb bc))
 
-  ;; Emits n deterministic non-zero AC blocks (DC cat 5 + 3 non-zero AC coeffs + EOB) for 4:2:2 R5 SIMD-vs-scalar parity.
-  (def- m1a-ac-blks ((i i64) (n i64) (s str) (bb i64) (bc i64)) -> (values str i64 i64)
-    (if (fx>= i n)
-      (values s bb bc)
-      (let ((dcv (fxand (fx+ (fx* i 13) 7) 31))
-            (ac1 (fxand (fx+ (fx* i 5) 3) 15))
-            (ac2 (fxand (fx+ (fx* i 9) 1) 15)))
-        (bind ((s1 str) (b1 i64) (c1 i64)) (w40-put-bits s bb bc (fxor (fxshl 2 5) dcv) 7)
-          (bind ((s2 str) (b2 i64) (c2 i64)) (w40-put-bits s1 b1 c1 (fxor (fxshl 2 4) ac1) 6)
-            (bind ((s3 str) (b3 i64) (c3 i64)) (w40-put-bits s2 b2 c2 (fxor (fxshl 6 4) ac2) 7)
-              (bind ((s4 str) (b4 i64) (c4 i64)) (w40-put-bits s3 b3 c3 0 1)
-                (m1a-ac-blks (fx+ i 1) n s4 b4 c4))))))))
-
-  ;; Builds a valid baseline 4:2:2 JPEG (H1=2, V1=1, no DRI) with rich non-zero AC blocks exercising flt=16 mode=5 + dmode=3.
-  (def m1a-mk-422-jpg ((w i64) (h i64)) -> str
-    (let* ((b1 (lambda ((x i64)) -> str (bytes-byte x)))
-           (a/be16 (lambda ((x i64)) -> str (cat (bytes-byte (fxshr x 8)) (bytes-byte (fxand x 255)))))
-           (dc-dht (cat (b1 255) (b1 196) (a/be16 21) (b1 0) (b1 1) (b1 1) (w40-rep-b 0 14 (strbuf-new 14))
-                        (b1 0) (b1 5)))
-           (ac-dht (cat (b1 255) (b1 196) (a/be16 22) (b1 16) (b1 1) (b1 1) (b1 1) (w40-rep-b 0 13 (strbuf-new 13))
-                        (b1 0) (b1 4) (b1 20)))
-           (nblks (fx* (fx* (fxshr (fx+ w 15) 4) (fxshr (fx+ h 7) 3)) 4)))
-      (bind ((es str) (bb i64) (bc i64)) (m1a-ac-blks 0 nblks "" 0 0)
-        (cat (b1 255) (b1 216)
-             (b1 255) (b1 219) (a/be16 67) (b1 0) (w40-rep-b 4 64 (strbuf-new 64))
-             dc-dht ac-dht
-             (b1 255) (b1 192) (a/be16 17) (b1 8) (a/be16 h) (a/be16 w) (b1 3)
-             (b1 1) (b1 33) (b1 0) (b1 2) (b1 17) (b1 0) (b1 3) (b1 17) (b1 0)
-             (b1 255) (b1 218) (a/be16 12) (b1 3)
-             (b1 1) (b1 0) (b1 2) (b1 0) (b1 3) (b1 0) (b1 0) (b1 63) (b1 0)
-             (w40-flush-bits es bb bc) (b1 255) (b1 217)))))
+  ;; Builds the baseline 4:2:2 decoder fixture.
+  (def m1a-mk-422-jpg ((w i64) (h i64)) -> str (base/m1a-mk-422-jpg w h))
 )

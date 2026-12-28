@@ -1,0 +1,12 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/scan_empty_ac.aln -- Builds empty progressive AC first and refinement scans.
+
+(module jpeg_thumb.prog_rows_mods.scan_empty_ac
+  (import jpeg_thumb.jpeg_seg_helpers :only (bytes-of jpg-sos))
+  (export empty-ac-scans)
+
+  ;; Emits one AC first pass and al refinements for each k in lo..hi, all empty blocks.
+  (def empty-ac-scans ((lo i64) (hi i64) (al i64)) -> str
+    (if (fx> lo hi) ""
+      (cat (jpg-sos (list 1 1 0 lo lo (if (fx= al 3) 3 (fx+ (fxshl (fx+ al 1) 4) al)))) (bytes-of '(0))
+           (if (fx> al 0) (empty-ac-scans lo hi (fx- al 1)) (empty-ac-scans (fx+ lo 1) hi 3)))))
+)

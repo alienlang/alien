@@ -1,0 +1,56 @@
+;;; tests/media/png_rows_mods/damage_late_streams.aln -- Checks late stream damage, checksum errors, and mutant parity under row budgets.
+
+(module png_rows_mods.damage_late_streams
+  (import result :as res)
+  (import deflate :as defl)
+  (import png_rows :as pr)
+  (import media_decode_core :as mdc)
+  (import media_mutant_helpers :as mh)
+  (import png_rows_mods.support
+    :only (check err-text each png-of raw-of stored wide-ml wide-il least))
+  (import png_rows_mods.damage_late_symbols :only (symbol-error test-long-code))
+  (export test-late-errors)
+
+  ;; Errors behind the last row are found where they are, for the work of the good file: nothing is decoded or paid twice. pay is
+  ;; what the block with the error may cost more.
+  (def- late-error ((z str) (h i64) (k i64) (tag str)) -> i64 (!io)
+    (let* ((p (png-of 517 h 8 2 nil z 4096 nil)) (want (err-text (mdc/decode-image-raster-limits-only p (wide-ml)))))
+      (check (not (equal want "")) (cat tag " is an error"))
+      (check (equal (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 k)) want) (cat tag ": want \"" want "\" got \"" (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 k)) "\""))))
+
+  ;; Damages the last sixth of z k times: each file gives the text of the full decode for the work of the good one and four more
+  ;; blocks, which a second pass would exceed.
+  (def- late-mutants ((k i64) (z str) (work i64) (s i64) (bad i64)) -> i64 (!io)
+    (if (fx<= k 0) (check (fx> bad 100) (cat "late mutants that fail " (str bad)))
+      (let* ((s1 (mh/lcg s)) (n (len z)) (p (png-of 517 301 8 2 nil (mh/flip-bits z (fx+ 1 (fxmod k 2)) (fx- n (fx/ n 6)) n s1) 4096 nil))
+             (want (err-text (mdc/decode-image-raster-limits-only p (wide-ml)))) (got (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 work))))
+        (check (equal got want) (cat "late mutant " (str k) ": want \"" want "\" got \"" got "\""))
+        (late-mutants (fx- k 1) z work (mh/lcg s1) (if (equal want "") bad (fx+ bad 1))))))
+
+  ;; Late errors under real budgets, for one long stream of dynamic blocks and for a stored one.
+  (def test-late-errors () -> i64 (!io)
+    (let* ((w 517) (h 301) (raw (raw-of w h 8 2 0 nil 255)) (hd (cat (bytes-byte 120) (bytes-byte 156))))
+      (each (list (defl/zlib-compress raw) (stored raw 65535 hd))
+        (lambda ((z str)) -> i64
+          (let* ((n (len z)) (good (png-of w h 8 2 nil z 4096 nil)) (body (sub z 0 (fx- n 4)))
+                 (k (least (lambda ((m i64)) -> bool (res/ok-p (pr/png-rows-thumb good (wide-il) 64 37 1 m))) 0 100000000)))
+            (check (fx< k (fx* 2 (len raw))) "one pass costs less than two")
+            (late-error (cat body "abcd") h k "bad checksum")
+            (late-error (cat z "x") h k "one byte more")
+            (late-error (cat z z) h k "a second stream behind the first")
+            (late-error body h k "no checksum")
+            (late-error (sub z 0 (fx- n 2)) h k "half a checksum")
+            (late-error z (fx+ h 1) k "one row missing")
+            (late-error z (fx- h 1) k "one row more")
+            ;; A block that cannot be opened costs its price, a quarter of what the full decode charges.
+            (late-error (sub z 0 (fx/ n 2)) h k "half the stream"))))
+      (test-long-code)
+      (symbol-error 300000 '(1 1 0 0 0 1 1 0) "png: deflate: invalid literal/length code")
+      (symbol-error 300000 '(0 0 0 0 0 0 1 1 1 1 1 0) "png: deflate: invalid distance code")
+      (symbol-error 300400 '(1 1 0 0 0 1 0 1 0 0 0 0 0) "png: deflate: output exceeds limit")
+      (let* ((z (defl/zlib-compress raw)) (good (png-of w h 8 2 nil z 4096 nil)))
+        (late-mutants 150 z (fx+ 60000 (least (lambda ((m i64)) -> bool (res/ok-p (pr/png-rows-thumb good (wide-il) 64 37 1 m))) 0 100000000)) 23 0))
+      ;; 2,300 x 1,900 RGB with 20 million units, twice of which the old way would have needed.
+      (let* ((z (defl/zlib-compress-level (raw-of 2300 1900 8 2 1 nil 63) 1)) (p (png-of 2300 1900 8 2 nil (cat (sub z 0 (fx- (len z) 4)) "abcd") 8192 nil)))
+        (check (equal (err-text (pr/png-rows-thumb p (wide-il) 256 211 1 60000000)) "png: zlib: adler-32 mismatch") "bad checksum of a large picture"))))
+)
