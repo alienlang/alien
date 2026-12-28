@@ -167,10 +167,116 @@
     "                    (ffi-free-buf ct 16) (ffi-free-buf tag 16) (ffi-free-buf dec 16))))\n"
     "    (if ok (fx+ (fx* c0 257) t0) -99)))\n"))
 
+;; Emit core Alien crypto workload definitions (part 3a: ChaCha20-Poly1305 AEAD, 1-block SW, and fixture prep).
+(def- csg-core-aln-p3a () -> str
+  (cat
+    "(def- mk-seq-loop ((i i64) (n i64) (a i64) (m i64) (sb !strbuf)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-seq-loop (fx+ i 1) n a m (strbuf-push-byte! sb (fxor 128 (fxand (fx+ a (fx* i m)) 127))))))\n"
+    "(def- u8v-to-str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb) (u8v-to-str-loop v (fx+ i 1) n (strbuf-push-byte! sb (at v i)))))\n"
+    "(def- str-to-u8v-loop ((s str) (i i64) (n i64) (v !u8-vec)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (str-to-u8v-loop s (fx+ i 1) n (put v i (byte s i)))))\n"
+    "(def- flip-last ((s str)) -> str\n"
+    "  (let ((e (fx- (len s) 1))) (cat (sub s 0 e) (bytes-byte (fxxor (byte s e) 1)))))\n"
+    "(def run-chacha-aead ((n i64)) -> i64\n"
+    "  (let* ((k (mk-seq-loop 0 32 17 37 (strbuf-new 32)))\n"
+    "         (iv (mk-seq-loop 0 12 53 19 (strbuf-new 12)))\n"
+    "         (aad (mk-seq-loop 0 11 99 29 (strbuf-new 11)))\n"
+    "         (pt (mk-seq-loop 0 77 7 43 (strbuf-new 77)))\n"
+    "         (ct (bytes-chacha20-poly1305-seal k iv aad pt))\n"
+    "         (dec (bytes-chacha20-poly1305-open k iv aad ct))\n"
+    "         (rej (bytes-chacha20-poly1305-open k iv aad (flip-last ct)))\n"
+    "         (xr (bytes-chacha20-xor k 2 iv pt)))\n"
+    "    (if (and (not (null dec)) (equal dec pt) (null rej) (fx= (len xr) 77))\n"
+    "      (fx+ n (fxand (fx+ (sum-bytes ct 0 (len ct) 0) (byte xr 76)) 1073741823))\n"
+    "      -99)))\n"
+    "(def run-chacha-blk ((n i64)) -> i64\n"
+    "  (let* ((k (mk-seq-loop 0 32 17 37 (strbuf-new 32)))\n"
+    "         (iv (mk-seq-loop 0 12 53 19 (strbuf-new 12)))\n"
+    "         (b (bytes-chacha20-block k 0 iv)))\n"
+    "    (fx+ n (fxand (sum-bytes b 0 64 0) 1073741823))))\n"))
+
+;; Emit core Alien crypto workload definitions (part 3b: pre-staged fixtures and 14 isolated single-op residue probes).
+(def- csg-core-aln-p3b () -> str
+  (cat
+    "(def cc-prep-buf ((p i64)) -> i64 !ffi\n"
+    "  (let* ((k (mk-seq-loop 0 32 17 37 (strbuf-new 32)))\n"
+    "         (iv (mk-seq-loop 0 12 53 19 (strbuf-new 12)))\n"
+    "         (aad (mk-seq-loop 0 11 99 29 (strbuf-new 11)))\n"
+    "         (pt (mk-seq-loop 0 77 7 43 (strbuf-new 77)))\n"
+    "         (ct (bytes-chacha20-poly1305-seal k iv aad pt))\n"
+    "         (hp64 (secret-slot-from-bytes (cat k k)))\n"
+    "         (hp76 (secret-slot-from-bytes (cat k (cat iv k))))\n"
+    "         (tc (secret-slot-tls13-seal 3 hp64 0 23 pt))\n"
+    "         (qv (secret-slot-quic-1rtt-seal-into (put (u8-vec-make 128 0) 0 67) 3 hp76 0 9 4 (u8-vec-make 33 171) 33))\n"
+    "         (qs (u8v-to-str-loop qv 0 62 (strbuf-new 62)))\n"
+    "         (_wp (progn (secret-slot-wipe! hp64) (secret-slot-wipe! hp76)))\n"
+    "         (tk (hmac-sha256 k (cat (bytes-byte 0) (cat (bytes-byte 32)\n"
+    "               (cat (bytes-byte 9) (cat \"tls13 key\" (cat (bytes-byte 0) (bytes-byte 1))))))))\n"
+    "         (ti (sub (hmac-sha256 k (cat (bytes-byte 0) (cat (bytes-byte 12)\n"
+    "               (cat (bytes-byte 8) (cat \"tls13 iv\" (cat (bytes-byte 0) (bytes-byte 1))))))) 0 12))\n"
+    "         (h32 (secret-slot-from-bytes k))\n"
+    "         (h64 (secret-slot-from-bytes (cat k k)))\n"
+    "         (h76 (secret-slot-from-bytes (cat k (cat iv k))))\n"
+    "         (hs (cat (bytes-u64 h32) (cat (bytes-u64 h64) (bytes-u64 h76)))))\n"
+    "    (ffi-write-bytes p 93 ct)\n"
+    "    (ffi-write-bytes (fx+ p 96) 93 (flip-last ct))\n"
+    "    (ffi-write-bytes (fx+ p 192) 99 tc)\n"
+    "    (ffi-write-bytes (fx+ p 304) 99 (flip-last tc))\n"
+    "    (ffi-write-bytes (fx+ p 416) 62 qs)\n"
+    "    (ffi-write-bytes (fx+ p 480) 62 (flip-last qs))\n"
+    "    (ffi-write-bytes (fx+ p 544) 32 tk)\n"
+    "    (ffi-write-bytes (fx+ p 576) 12 ti)\n"
+    "    (ffi-write-bytes (fx+ p 592) 24 hs)\n"
+    "    1))\n"
+    "(def cc-wipe-handles ((p i64)) -> i64 !ffi\n"
+    "  (let ((hs (ffi-read-str (fx+ p 592) 24)))\n"
+    "    (secret-slot-wipe! (bytes-i64-at hs 0))\n"
+    "    (secret-slot-wipe! (bytes-i64-at hs 8))\n"
+    "    (secret-slot-wipe! (bytes-i64-at hs 16))\n"
+    "    1))\n"
+    "(def run-cc-op ((op i64) (p i64)) -> i64 !ffi\n"
+    "  (let* ((k (mk-seq-loop 0 32 17 37 (strbuf-new 32)))\n"
+    "         (iv (mk-seq-loop 0 12 53 19 (strbuf-new 12)))\n"
+    "         (aad (mk-seq-loop 0 11 99 29 (strbuf-new 11)))\n"
+    "         (pt (mk-seq-loop 0 77 7 43 (strbuf-new 77)))\n"
+    "         (hs (if (fx>= op 5) (ffi-read-str (fx+ p 592) 24) \"\"))\n"
+    "         (h32 (if (fx>= op 5) (bytes-i64-at hs 0) 0))\n"
+    "         (h64 (if (fx>= op 5) (bytes-i64-at hs 8) 0))\n"
+    "         (h76 (if (fx>= op 5) (bytes-i64-at hs 16) 0)))\n"
+    "    (cond\n"
+    "      ((fx= op 0) (let ((c (bytes-chacha20-poly1305-seal k iv aad pt))) (if (fx= (len c) 93) 93 -99)))\n"
+    "      ((fx= op 1) (let ((d (bytes-chacha20-poly1305-open k iv aad (ffi-read-str p 93))))\n"
+    "                    (if (and (not (null d)) (equal d pt)) 77 -99)))\n"
+    "      ((fx= op 2) (if (null (bytes-chacha20-poly1305-open k iv aad (ffi-read-str (fx+ p 96) 93))) 1 -99))\n"
+    "      ((fx= op 3) (let ((x (bytes-chacha20-xor k 1 iv pt))) (if (fx= (len x) 77) 77 -99)))\n"
+    "      ((fx= op 4) (let ((b (bytes-chacha20-block k 0 iv))) (if (fx= (len b) 64) 64 -99)))\n"
+    "      ((fx= op 5) (let ((c (secret-slot-aead-seal 3 h32 iv aad pt))) (if (fx= (len c) 93) 93 -99)))\n"
+    "      ((fx= op 6) (let ((d (secret-slot-aead-open 3 h32 iv aad (ffi-read-str p 93))))\n"
+    "                    (if (and (not (null d)) (equal d pt)) 77 -99)))\n"
+    "      ((fx= op 7) (if (null (secret-slot-aead-open 3 h32 iv aad (ffi-read-str (fx+ p 96) 93))) 1 -99))\n"
+    "      ((fx= op 8) (let ((c (secret-slot-tls13-seal 3 h64 0 23 pt))) (if (fx= (len c) 99) 99 -99)))\n"
+    "      ((fx= op 9) (let ((d (secret-slot-tls13-open 3 h64 0 (ffi-read-str (fx+ p 192) 99))))\n"
+    "                    (if (and (pairp d) (equal (cdr d) pt)) 77 -99)))\n"
+    "      ((fx= op 10) (if (null (secret-slot-tls13-open 3 h64 0 (ffi-read-str (fx+ p 304) 99))) 1 -99))\n"
+    "      ((fx= op 11) (let ((q (secret-slot-quic-1rtt-seal-into (put (u8-vec-make 128 0) 0 67) 3 h76 0 9 4\n"
+    "                              (u8-vec-make 33 171) 33)))\n"
+    "                     (if (not (null q)) 62 -99)))\n"
+    "      ((fx= op 12) (let* ((qv (str-to-u8v-loop (ffi-read-str (fx+ p 416) 62) 0 62 (u8-vec-make 64 0)))\n"
+    "                          (d (secret-slot-quic-1rtt-open-into (u8-vec-make 64 0) 3 h76 -1 9 qv 62)))\n"
+    "                     (if (not (null d)) 33 -99)))\n"
+    "      (t (let* ((qv (str-to-u8v-loop (ffi-read-str (fx+ p 480) 62) 0 62 (u8-vec-make 64 0)))\n"
+    "                (d (secret-slot-quic-1rtt-open-into (u8-vec-make 64 0) 3 h76 -1 9 qv 62)))\n"
+    "           (if (null d) 1 -99))))))\n"))
+
+;; Concatenate parts 3a and 3b of the ChaCha20/Poly1305 core Alien workload.
+(def- csg-core-aln-p3 () -> str (cat (csg-core-aln-p3a) (csg-core-aln-p3b)))
+
 ;; Emit the `--lib` Alien source exporting all crypto stack-guard probes, real FBIP `xa-try`, and direct helper hook.
 (def- csg-lib-src () -> str
   (cat
-    (cat (csg-core-aln-p1) (csg-core-aln-p2))
+    (cat (csg-core-aln-p1) (cat (csg-core-aln-p2) (csg-core-aln-p3)))
     "(extern-c host-direct-stk-chk \"host_direct_stk_chk\" ((need i64)) -> i64)\n"
     "(def run-direct-stk-chk ((need i64)) -> i64 !ffi (host-direct-stk-chk need))\n"
     "(def run-modexp-rec ((d i64) (n i64)) -> i64\n"
@@ -199,6 +305,11 @@
     "(export-c \"al_sha512\" run-sha512 ((n i64)) -> i64)\n"
     "(export-c \"al_blake2b\" run-blake2b ((n i64)) -> i64)\n"
     "(export-c \"al_aes_siv\" run-aes-siv ((n i64)) -> i64)\n"
+    "(export-c \"al_chacha_aead\" run-chacha-aead ((n i64)) -> i64)\n"
+    "(export-c \"al_chacha_blk\" run-chacha-blk ((n i64)) -> i64)\n"
+    "(export-c \"al_cc_prep\" cc-prep-buf ((p i64)) -> i64)\n"
+    "(export-c \"al_cc_wipe\" cc-wipe-handles ((p i64)) -> i64)\n"
+    "(export-c \"al_cc_op\" run-cc-op ((op i64) (p i64)) -> i64)\n"
     "(export-c \"al_ffi_aes_gcm\" run-ffi-aes-gcm ((check-bad-span i64)) -> i64)\n"
     "(export-c \"al_modexp_rec\" run-modexp-rec ((d i64) (n i64)) -> i64)\n"
     "(export-c \"al_ecc_rec\" run-ecc-rec ((d i64) (n i64)) -> i64)\n"
@@ -206,10 +317,10 @@
     "(export-c \"al_ecc_fbip_try\" run-ecc-fbip-try ((tag i64)) -> i64)\n"
     "(export-c \"al_direct_stk_chk\" run-direct-stk-chk ((need i64)) -> i64)\n"))
 
-;; Emit standalone parity binary source printing deterministic digest across all 10 crypto workloads.
+;; Emit standalone parity binary source printing deterministic digest across all 12 crypto workloads.
 (def- csg-parity-src ((check-bad-span str)) -> str
   (cat
-    (cat (csg-core-aln-p1) (csg-core-aln-p2))
+    (cat (csg-core-aln-p1) (cat (csg-core-aln-p2) (csg-core-aln-p3)))
     "(def main () -> i64 (!io !ffi)\n"
     "  (progn\n"
     "    (print (cat \"PARITY \"\n"
@@ -222,7 +333,9 @@
     "      (cat (str (run-aes-gcm 1)) (cat \" \"\n"
     "      (cat (str (run-sha512 1)) (cat \" \"\n"
     "      (cat (str (run-blake2b 1)) (cat \" \"\n"
-    "      (cat (str (run-aes-siv 1)) (cat \" \" (str (run-ffi-aes-gcm " check-bad-span "))))))))))))))))))))))))\n"
+    "      (cat (str (run-aes-siv 1)) (cat \" \"\n"
+    "      (cat (str (run-chacha-aead 1)) (cat \" \"\n"
+    "      (cat (str (run-chacha-blk 1)) (cat \" \" (str (run-ffi-aes-gcm " check-bad-span "))))))))))))))))))))))))))))\n"
     "    0))\n"))
 
 ;; Emit C host part 1: headers, baselines, canary/nursery helpers, stack-spray meter, and direct stk_chk hook.
@@ -237,10 +350,11 @@
     "extern char **environ;\n"
     "extern char **rt_cli_envp;\n"
     "extern int64_t rt_modexp_hw_probe(void);\n"
+    "extern int64_t rt_w1d_aead_hw_flags(void);\n"
     "extern uint64_t rt_lib_eb_peek_tc(void);\n"
     "extern void rt_w1d_crypto_stk_chk(uint64_t need);\n"
     "#endif\n"
-    "static int64_t g_m, g_mx1, g_mx2, g_es, g_ec, g_ef, g_ep, g_ee, g_ag, g_s5, g_b2, g_sv, g_fa;\n"
+    "static int64_t g_m, g_mx1, g_mx2, g_es, g_ec, g_ef, g_ep, g_ee, g_ag, g_s5, g_b2, g_sv, g_cc, g_cb, g_cs, g_fa;\n"
     "static int64_t g_fbip_tag = 424200000000LL;\n"
     "static int is_ovf(int64_t r) { const char *e = alien_last_error(); return r == 0 && e && strstr(e, \"Stack overflow\") != NULL; }\n"
     "static int canary_clean(const unsigned char *b, size_t n) {\n"
@@ -329,6 +443,176 @@
     "  }\n"
     "  return found == 1;\n}\n"))
 
+;; Emit C reference ChaCha20 + Poly1305 state oracle (part 1: exact working-state `x[0..15]` and 26-bit limb `r/s/d` capture).
+(def- csg-host-c-cc1 () -> str
+  (cat
+    "static uint32_t cc_rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }\n"
+    "static uint32_t cc_le32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }\n"
+    "static void cc_qr(uint32_t *x, int a, int b, int c, int d) {\n"
+    "  x[a] += x[b]; x[d] = cc_rotl32(x[d] ^ x[a], 16);\n"
+    "  x[c] += x[d]; x[b] = cc_rotl32(x[b] ^ x[c], 12);\n"
+    "  x[a] += x[b]; x[d] = cc_rotl32(x[d] ^ x[a], 8);\n"
+    "  x[c] += x[d]; x[b] = cc_rotl32(x[b] ^ x[c], 7);\n}\n"
+    "static void cc_ref_block(const uint8_t k[32], const uint8_t n[12], uint32_t ctr, uint8_t out[64], uint64_t xw[16]) {\n"
+    "  uint32_t s[16], x[16];\n"
+    "  s[0] = 0x61707865U; s[1] = 0x3320646eU; s[2] = 0x79622d32U; s[3] = 0x6b206574U;\n"
+    "  memcpy(&s[4], k, 32); s[12] = ctr; memcpy(&s[13], n, 12); memcpy(x, s, 64);\n"
+    "  for (int r = 0; r < 10; r++) {\n"
+    "    cc_qr(x,0,4,8,12); cc_qr(x,1,5,9,13); cc_qr(x,2,6,10,14); cc_qr(x,3,7,11,15);\n"
+    "    cc_qr(x,0,5,10,15); cc_qr(x,1,6,11,12); cc_qr(x,2,7,8,13); cc_qr(x,3,4,9,14);\n"
+    "  }\n"
+    "  for (int i = 0; i < 16; i++) { xw[i] = (uint64_t)x[i]; uint32_t v = x[i] + s[i]; memcpy(out + 4 * i, &v, 4); }\n}\n"
+    "static void poly_blk_ref(uint64_t h[5], const uint64_t r[5], const uint64_t s[4],\n"
+    "                         const uint8_t blk[16], uint64_t hibit, uint64_t d_out[5]) {\n"
+    "  uint64_t t0 = cc_le32(blk), t1 = cc_le32(blk + 4), t2 = cc_le32(blk + 8), t3 = cc_le32(blk + 12);\n"
+    "  h[0] += t0 & 0x3ffffffULL; h[1] += ((t0 >> 26) | (t1 << 6)) & 0x3ffffffULL;\n"
+    "  h[2] += ((t1 >> 20) | (t2 << 12)) & 0x3ffffffULL; h[3] += ((t2 >> 14) | (t3 << 18)) & 0x3ffffffULL;\n"
+    "  h[4] += (t3 >> 8) | hibit;\n"
+    "  uint64_t d0 = h[0]*r[0] + h[1]*s[3] + h[2]*s[2] + h[3]*s[1] + h[4]*s[0];\n"
+    "  uint64_t d1 = h[0]*r[1] + h[1]*r[0] + h[2]*s[3] + h[3]*s[2] + h[4]*s[1];\n"
+    "  uint64_t d2 = h[0]*r[2] + h[1]*r[1] + h[2]*r[0] + h[3]*s[3] + h[4]*s[2];\n"
+    "  uint64_t d3 = h[0]*r[3] + h[1]*r[2] + h[2]*r[1] + h[3]*r[0] + h[4]*s[3];\n"
+    "  uint64_t d4 = h[0]*r[4] + h[1]*r[3] + h[2]*r[2] + h[3]*r[1] + h[4]*r[0];\n"
+    "  if (d_out) { d_out[0] = d0; d_out[1] = d1; d_out[2] = d2; d_out[3] = d3; d_out[4] = d4; }\n"
+    "  uint64_t c = d0 >> 26; h[0] = d0 & 0x3ffffffULL;\n"
+    "  d1 += c; c = d1 >> 26; h[1] = d1 & 0x3ffffffULL; d2 += c; c = d2 >> 26; h[2] = d2 & 0x3ffffffULL;\n"
+    "  d3 += c; c = d3 >> 26; h[3] = d3 & 0x3ffffffULL; d4 += c; c = d4 >> 26; h[4] = d4 & 0x3ffffffULL;\n"
+    "  h[0] += c * 5ULL; c = h[0] >> 26; h[0] &= 0x3ffffffULL; h[1] += c;\n}\n"
+    "static void poly_pad_ref(uint64_t h[5], const uint64_t r[5], const uint64_t s[4], const uint8_t *b, size_t n) {\n"
+    "  size_t pos = 0; while (pos + 16 <= n) { poly_blk_ref(h, r, s, b + pos, 1ULL << 24, NULL); pos += 16; }\n"
+    "  if (pos < n) { uint8_t tmp[16] = {0}; memcpy(tmp, b + pos, n - pos); poly_blk_ref(h, r, s, tmp, 1ULL << 24, NULL); }\n}\n"))
+
+;; Emit C reference ChaCha20 + Poly1305 state oracle (part 2: `CCRef` builder, isolated dead-stack scanner, and self-test).
+(def- csg-host-c-cc2 () -> str
+  (cat
+    "typedef struct {\n"
+    "  uint64_t kw[4], kz[8], ow[8], k1w[8], k2w[8], x0w[16], x1w[16], x2w[16];\n"
+    "  uint64_t r[5], s[4], d[5], tw[2], aw0, aw1, ctw0;\n"
+    "  uint8_t ct[128];\n"
+    "} CCRef;\n"
+    "__attribute__((noinline)) static void init_cc_ref_from(CCRef *c, const uint8_t k[32], const uint8_t iv[12],\n"
+    "                                                       const uint8_t *aad, size_t alen, const uint8_t *pt, size_t plen) {\n"
+    "  uint8_t otk[64], ks[128], lb[16], aad16[16] = {0}, ct16[16] = {0};\n"
+    "  memset(c, 0, sizeof(*c));\n"
+    "  cc_ref_block(k, iv, 0, otk, c->x0w); cc_ref_block(k, iv, 1, ks, c->x1w); cc_ref_block(k, iv, 2, ks + 64, c->x2w);\n"
+    "  memcpy(c->kw, k, 32); memcpy(c->ow, otk, 64); memcpy(c->k1w, ks, 64); memcpy(c->k2w, ks + 64, 64);\n"
+    "  for (int j = 0; j < 8; j++) c->kz[j] = (uint64_t)cc_le32(k + 4 * j);\n"
+    "  for (size_t i = 0; i < plen; i++) c->ct[i] = pt[i] ^ ks[i];\n"
+    "  uint64_t t0 = cc_le32(otk) & 0xfffffffULL, t1 = cc_le32(otk + 4) & 0xffffffcULL;\n"
+    "  uint64_t t2 = cc_le32(otk + 8) & 0xffffffcULL, t3 = cc_le32(otk + 12) & 0xffffffcULL;\n"
+    "  c->r[0] = t0 & 0x3ffffffULL; c->r[1] = ((t0 >> 26) | (t1 << 6)) & 0x3ffffffULL;\n"
+    "  c->r[2] = ((t1 >> 20) | (t2 << 12)) & 0x3ffffffULL; c->r[3] = ((t2 >> 14) | (t3 << 18)) & 0x3ffffffULL;\n"
+    "  c->r[4] = t3 >> 8; for (int i = 0; i < 4; i++) c->s[i] = c->r[i + 1] * 5ULL;\n"
+    "  uint64_t h[5] = {0}; poly_pad_ref(h, c->r, c->s, aad, alen); poly_pad_ref(h, c->r, c->s, c->ct, plen);\n"
+    "  uint64_t al64 = alen, cl64 = plen; memcpy(lb, &al64, 8); memcpy(lb + 8, &cl64, 8);\n"
+    "  poly_blk_ref(h, c->r, c->s, lb, 1ULL << 24, c->d);\n"
+    "  uint64_t c0 = h[1] >> 26; h[1] &= 0x3ffffffULL; h[2] += c0; c0 = h[2] >> 26; h[2] &= 0x3ffffffULL;\n"
+    "  h[3] += c0; c0 = h[3] >> 26; h[3] &= 0x3ffffffULL; h[4] += c0; c0 = h[4] >> 26; h[4] &= 0x3ffffffULL;\n"
+    "  h[0] += c0 * 5ULL; c0 = h[0] >> 26; h[0] &= 0x3ffffffULL; h[1] += c0;\n"
+    "  uint64_t g0 = h[0] + 5ULL, gc = g0 >> 26, g1 = h[1] + gc; gc = g1 >> 26;\n"
+    "  uint64_t g2 = h[2] + gc; gc = g2 >> 26; uint64_t g3 = h[3] + gc; gc = g3 >> 26;\n"
+    "  uint64_t g4 = h[4] + gc - (1ULL << 26), mask = (g4 >> 63) - 1ULL, nmask = ~mask;\n"
+    "  h[0] = (h[0] & nmask) | (g0 & mask & 0x3ffffffULL); h[1] = (h[1] & nmask) | (g1 & mask & 0x3ffffffULL);\n"
+    "  h[2] = (h[2] & nmask) | (g2 & mask & 0x3ffffffULL); h[3] = (h[3] & nmask) | (g3 & mask & 0x3ffffffULL);\n"
+    "  h[4] = (h[4] & nmask) | (g4 & mask);\n"
+    "  uint64_t f0 = ((h[0] | (h[1] << 26)) & 0xffffffffULL) + cc_le32(otk + 16);\n"
+    "  uint64_t f1 = (((h[1] >> 6) | (h[2] << 20)) & 0xffffffffULL) + cc_le32(otk + 20) + (f0 >> 32);\n"
+    "  uint64_t f2 = (((h[2] >> 12) | (h[3] << 14)) & 0xffffffffULL) + cc_le32(otk + 24) + (f1 >> 32);\n"
+    "  uint64_t f3 = (((h[3] >> 18) | (h[4] << 8)) & 0xffffffffULL) + cc_le32(otk + 28) + (f2 >> 32);\n"
+    "  uint32_t tg[4] = {(uint32_t)f0, (uint32_t)f1, (uint32_t)f2, (uint32_t)f3};\n"
+    "  memcpy(c->ct + plen, tg, 16); memcpy(c->tw, tg, 16);\n"
+    "  if (alen & 15U) { memcpy(aad16, aad + (alen & ~15ULL), alen & 15U); memcpy(&c->aw0, aad16, 8); memcpy(&c->aw1, aad16 + 8, 8); }\n"
+    "  if (plen & 15U) { memcpy(ct16, c->ct + (plen & ~15ULL), plen & 15U); memcpy(&c->ctw0, ct16, 8); }\n"
+    "  __asm__ volatile (\"\" : : \"r\"(c) : \"memory\");\n}\n"))
+
+;; Emit C isolated per-operation residue scanner + synthetic live-scanner self-test (part 3 of ChaCha20 C oracle).
+(def- csg-host-c-cc3 () -> str
+  (cat
+    "#define CC_F_KEY  1\n#define CC_F_BLK0 2\n#define CC_F_XOR1 4\n#define CC_F_XOR2 8\n"
+    "#define CC_F_PKEY 16\n#define CC_F_MSG  32\n#define CC_F_PAD  64\n"
+    "static int w32_nontriv(uint64_t w) {\n"
+    "  return w >= 0x100000ULL && w != 0x5a5a5a56ULL && w != 0x5a5a5a45ULL;\n}\n"
+    "static int scan_cc_snap(const CCRef *c, int fl) {\n"
+    "  for (size_t i = 0; i + 8 <= sizeof(g_res_snap); i += 4) {\n"
+    "    uint64_t w; memcpy(&w, &g_res_snap[i], 8);\n"
+    "    if (fl & CC_F_KEY) {\n"
+    "      for (int j = 0; j < 4; j++) if (w == c->kw[j]) return 0;\n"
+    "      for (int j = 0; j < 8; j++) if (w32_nontriv(c->kz[j]) && w == c->kz[j]) return 0;\n"
+    "    }\n"
+    "    if (fl & CC_F_BLK0) {\n"
+    "      for (int j = 0; j < 8; j++) if (w == c->ow[j]) return 0;\n"
+    "      for (int j = 0; j < 16; j++) if (w32_nontriv(c->x0w[j]) && w == c->x0w[j]) return 0;\n"
+    "    }\n"
+    "    if (fl & CC_F_XOR1) {\n"
+    "      for (int j = 0; j < 8; j++) if (w == c->k1w[j]) return 0;\n"
+    "      for (int j = 0; j < 16; j++) if (w32_nontriv(c->x1w[j]) && w == c->x1w[j]) return 0;\n"
+    "    }\n"
+    "    if (fl & CC_F_XOR2) {\n"
+    "      for (int j = 0; j < 8; j++) if (w == c->k2w[j]) return 0;\n"
+    "      for (int j = 0; j < 16; j++) if (w32_nontriv(c->x2w[j]) && w == c->x2w[j]) return 0;\n"
+    "    }\n"
+    "    if (fl & CC_F_PKEY) {\n"
+    "      for (int j = 0; j < 5; j++) if (w32_nontriv(c->r[j]) && w == c->r[j]) return 0;\n"
+    "      for (int j = 0; j < 4; j++) if (w32_nontriv(c->s[j]) && w == c->s[j]) return 0;\n"
+    "    }\n"
+    "    if (fl & CC_F_MSG) {\n"
+    "      for (int j = 0; j < 5; j++) if (c->d[j] >= 0x100000ULL && w == c->d[j]) return 0;\n"
+    "      if (w == c->tw[0] || w == c->tw[1]) return 0;\n"
+    "    }\n"
+    "    if ((fl & CC_F_PAD) && (w == c->aw0 || w == c->aw1 || w == c->ctw0)) return 0;\n"
+    "  }\n"
+    "  return 1;\n}\n"
+    "__attribute__((noinline)) static int check_cc_op(int64_t op, uint8_t *p, int64_t want, const CCRef *c, int fl) {\n"
+    "  res_paint(); int64_t r = al_cc_op(op, (int64_t)(uintptr_t)p); res_snap();\n"
+    "  if (r != want || alien_last_error() != NULL) return 0;\n"
+    "  return scan_cc_snap(c, fl);\n}\n"
+    "static int run_cc_residue_suite(void) {\n"
+    "  uint8_t prep[640], k[32], iv[12], aad[11], pt[77], tls_aad[5] = {23, 3, 3, 0, 94}, tls_pt[78];\n"
+    "  memset(prep, 0, sizeof(prep));\n"
+    "  if (al_cc_prep((int64_t)(uintptr_t)prep) != 1 || alien_last_error() != NULL) return 0;\n"
+    "  for (int i = 0; i < 32; i++) k[i] = (uint8_t)(0x80U | ((17U + (uint32_t)i * 37U) & 0x7fU));\n"
+    "  for (int i = 0; i < 12; i++) iv[i] = (uint8_t)(0x80U | ((53U + (uint32_t)i * 19U) & 0x7fU));\n"
+    "  for (int i = 0; i < 11; i++) aad[i] = (uint8_t)(0x80U | ((99U + (uint32_t)i * 29U) & 0x7fU));\n"
+    "  for (int i = 0; i < 77; i++) pt[i] = (uint8_t)(0x80U | ((7U + (uint32_t)i * 43U) & 0x7fU));\n"
+    "  memcpy(tls_pt, pt, 77); tls_pt[77] = 23;\n"
+    "  CCRef cs, ct;\n"
+    "  init_cc_ref_from(&cs, k, iv, aad, 11, pt, 77);\n"
+    "  init_cc_ref_from(&ct, prep + 544, prep + 576, tls_aad, 5, tls_pt, 78);\n"
+    "  if (memcmp(cs.ct, prep, 93) != 0 || memcmp(ct.ct, prep + 192 + 5, 94) != 0) return 0;\n"
+    "  int f_full = CC_F_KEY | CC_F_BLK0 | CC_F_XOR1 | CC_F_XOR2 | CC_F_PKEY | CC_F_MSG | CC_F_PAD;\n"
+    "  int f_bad  = CC_F_KEY | CC_F_BLK0 | CC_F_PKEY | CC_F_MSG | CC_F_PAD;\n"
+    "  int f_tls  = CC_F_KEY | CC_F_BLK0 | CC_F_XOR1 | CC_F_XOR2 | CC_F_PKEY | CC_F_MSG;\n"
+    "  int f_tbad = CC_F_KEY | CC_F_BLK0 | CC_F_PKEY | CC_F_MSG;\n"
+    "  memset(g_res_snap, 0xCC, sizeof(g_res_snap));\n"
+    "  if (!scan_cc_snap(&cs, f_full)) return 0;\n"
+    "  memcpy(&g_res_snap[768], &cs.x1w[14], 8); if (scan_cc_snap(&cs, f_full)) return 0;\n"
+    "  memset(g_res_snap, 0xCC, sizeof(g_res_snap));\n"
+    "  memcpy(&g_res_snap[880], &cs.d[2], 8); if (scan_cc_snap(&cs, f_bad)) return 0;\n"
+    "  memset(g_res_snap, 0xCC, sizeof(g_res_snap));\n"
+    "  memcpy(&g_res_snap[224], &cs.tw[1], 8); if (scan_cc_snap(&cs, f_bad)) return 0;\n"
+    "  memset(g_res_snap, 0xCC, sizeof(g_res_snap));\n"
+    "  memcpy(&g_res_snap[640], &cs.aw0, 8); if (scan_cc_snap(&cs, f_bad)) return 0;\n"
+    "  int ok = 1;\n"
+    "  ok = ok && check_cc_op(0, prep, 93, &cs, f_full);\n"
+    "  ok = ok && check_cc_op(1, prep, 77, &cs, f_full);\n"
+    "  ok = ok && check_cc_op(2, prep, 1,  &cs, f_bad);\n"
+    "  ok = ok && check_cc_op(3, prep, 77, &cs, CC_F_KEY | CC_F_XOR1 | CC_F_XOR2);\n"
+    "  ok = ok && check_cc_op(4, prep, 64, &cs, CC_F_KEY | CC_F_BLK0);\n"
+    "  ok = ok && check_cc_op(5, prep, 93, &cs, f_full);\n"
+    "  ok = ok && check_cc_op(6, prep, 77, &cs, f_full);\n"
+    "  ok = ok && check_cc_op(7, prep, 1,  &cs, f_bad);\n"
+    "  ok = ok && check_cc_op(8, prep, 99, &ct, f_tls);\n"
+    "  ok = ok && check_cc_op(9, prep, 77, &ct, f_tls);\n"
+    "  ok = ok && check_cc_op(10, prep, 1, &ct, f_tbad);\n"
+    "  ok = ok && check_cc_op(11, prep, 62, &cs, CC_F_KEY | CC_F_BLK0 | CC_F_XOR1 | CC_F_PKEY);\n"
+    "  ok = ok && check_cc_op(12, prep, 33, &cs, CC_F_KEY | CC_F_BLK0 | CC_F_XOR1 | CC_F_PKEY);\n"
+    "  ok = ok && check_cc_op(13, prep, 1,  &cs, CC_F_KEY | CC_F_BLK0 | CC_F_PKEY);\n"
+    "  if (al_cc_wipe((int64_t)(uintptr_t)prep) != 1 || alien_last_error() != NULL) ok = 0;\n"
+    "  return ok;\n}\n"))
+
+;; Concatenate all 3 parts of the C ChaCha20/Poly1305 state oracle and isolated residue scanner.
+(def- csg-host-c-cc () -> str (cat (csg-host-c-cc1) (cat (csg-host-c-cc2) (csg-host-c-cc3))))
+
 ;; Emit C host part 2: 16 KiB (all 4 pads AES-GCM/SHA-512/BLAKE2b/empty-ECC + FBIP), 32 KiB, and 64 KiB workers.
 (def- csg-host-c-p2 () -> str
   (cat
@@ -349,6 +633,8 @@
     "  if (al_sha512(1) != g_s5 || alien_last_error() != NULL) ok = 0;\n"
     "  if (al_blake2b(1) != g_b2 || alien_last_error() != NULL) ok = 0;\n"
     "  if (al_aes_siv(1) != g_sv || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_chacha_aead(1) != g_cc || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_chacha_blk(1) != g_cb || alien_last_error() != NULL) ok = 0;\n"
     "  if (w->pad <= 2048) {\n"
     "    if (al_modexp_try() != 1 || alien_last_error() != NULL) ok = 0;\n"
     "    int64_t t = __sync_add_and_fetch(&g_fbip_tag, 1);\n"
@@ -380,6 +666,8 @@
     "  if (al_sha512(1) != g_s5 || alien_last_error() != NULL) ok = 0;\n"
     "  if (al_blake2b(1) != g_b2 || alien_last_error() != NULL) ok = 0;\n"
     "  if (al_aes_siv(1) != g_sv || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_chacha_aead(1) != g_cc || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_chacha_blk(1) != g_cb || alien_last_error() != NULL) ok = 0;\n"
     "  if (al_ffi_aes_gcm(0) != g_fa || alien_last_error() != NULL) ok = 0;\n"
     "  if (!canary_clean(w->can, w->clen)) ok = 0;\n"
     "  if (alien_lib_thread_detach() != 0) ok = 0;\n"
@@ -497,6 +785,8 @@
     "    if (no_mod && no_mod[0] == '1' && no_mod[1] == '\\0') CHK(tier == 1, \"mod_tier_1\");\n"
     "    else if (no_mod && no_mod[0] == '2' && no_mod[1] == '\\0')\n"
     "      CHK(base_tier >= 3 ? tier == 3 : tier == 1, \"mod_tier_2\"); }\n"
+    "  { const char *no_aead = getenv(\"ALIEN_NO_HW_AEAD\");\n"
+    "    if (no_aead && no_aead[0] == '1' && no_aead[1] == '\\0') CHK(rt_w1d_aead_hw_flags() == 1, \"aead_tier_sw\"); }\n"
     "#endif\n"
     "  CHK(alien_lib_init() == 0, \"init\");\n"
     "  g_m = al_modexp(1); CHK(alien_last_error() == NULL, \"main_m\");\n"
@@ -514,6 +804,9 @@
     "  g_s5 = al_sha512(1); CHK(alien_last_error() == NULL, \"main_s5\");\n"
     "  g_b2 = al_blake2b(1); CHK(alien_last_error() == NULL, \"main_b2\");\n"
     "  g_sv = al_aes_siv(1); CHK(alien_last_error() == NULL, \"main_sv\");\n"
+    "  g_cc = al_chacha_aead(1); CHK(alien_last_error() == NULL && g_cc >= 0, \"main_cc\");\n"
+    "  g_cb = al_chacha_blk(1); CHK(alien_last_error() == NULL && g_cb >= 0, \"main_cb\");\n"
+    "  CHK(run_cc_residue_suite(), \"residue_cc_14ops\");\n"
     "  g_fa = al_ffi_aes_gcm(0); CHK(alien_last_error() == NULL && g_fa >= 0, \"main_fa\");\n"
     "  { WA w = {0, 0, NULL, 0, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a);\n"
     "    CHK(pthread_attr_setstacksize(&a, 16384) == 0, \"set16k\");\n"
@@ -538,12 +831,13 @@
     "#endif\n"
     "  CHK(alien_lib_thread_detach() == 0, \"det\");\n"
     "  CHK(alien_lib_shutdown() == 0, \"sd\");\n"
-    "  printf(\"PARITY %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld\\n\",\n"
+    "  printf(\"PARITY %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld\\n\",\n"
     "         (long long)g_m, (long long)g_es, (long long)g_ec, (long long)g_ef, (long long)g_ep,\n"
-    "         (long long)g_ee, (long long)g_ag, (long long)g_s5, (long long)g_b2, (long long)g_sv, (long long)g_fa);\n"
+    "         (long long)g_ee, (long long)g_ag, (long long)g_s5, (long long)g_b2, (long long)g_sv,\n"
+    "         (long long)g_cc, (long long)g_cb, (long long)g_fa);\n"
     "  return 0;\n}\n"))
 
-;; Verify x86-64 (gs or r15) disassembly of 18 KiB/9 KiB pre-checks, large-alloca prologues, and real FBIP ECC call.
+;; Verify x86-64 (gs or r15) disassembly of 18 KiB/9 KiB pre-checks, large-alloca prologues, FBIP ECC, and ChaCha20/Poly1305 SW wipes.
 (def- csg-audit-x64-disasm ((st (list i64)) (od (? str)) (obj str) (label str) (tc-tok str)) -> (list i64) (!io !exec)
   (if (null od)
     (csg-skip st (cat label " disassembly attestation") "objdump not found")
@@ -558,6 +852,16 @@
            (ms (csg-sym-body dis "rt_w1d_modexp_scrub_stack"))
            (es (csg-sym-body dis "rt_w1d_ecc_scrub_stack"))
            (ps (csg-sym-body dis "rt_w1d_ecc_p256_straus"))
+           (pp (csg-sym-body dis "rt_w1d_poly1305_padded"))
+           (cb (csg-sym-body dis "rt_w1d_chacha20_block_sw"))
+           (cx (csg-sym-body dis "rt_w1d_chacha20_xor_sw"))
+           (cs (csg-sym-body dis "rt_w1d_cc_aead_sw"))
+           (ci (csg-sym-body dis "rt_w1d_cc_aead_sw_inner"))
+           (bs (csg-sym-body dis "rt_b_bytes_chacha20_poly1305_seal"))
+           (bo (csg-sym-body dis "rt_b_bytes_chacha20_poly1305_open"))
+           (sa (csg-sym-body dis "rt_w1d_sslot_aead_exec"))
+           (st13 (csg-sym-body dis "rt_w1d_sslot_tls13_exec"))
+           (sq (csg-sym-body dis "rt_w1d_sslot_quic_aead"))
            (ok (and (fx= (at r 0) 0)
                     (s/contains chk tc-tok) (s/contains chk "test") (s/contains chk "<rt_sb_stack_err>")
                     (s/contains bm "$0x4800") (s/contains bm "<rt_w1d_crypto_stk_chk>")
@@ -568,8 +872,17 @@
                     (s/contains m2r tc-tok) (s/contains m2r "jb") (s/contains m2r "<rt_sb_stack_err>")
                     (s/contains ms tc-tok) (s/contains ms "jb") (s/contains ms "<rt_sb_stack_err>")
                     (s/contains es tc-tok) (s/contains es "jb") (s/contains es "<rt_sb_stack_err>")
-                    (s/contains ps tc-tok) (s/contains ps "jb") (s/contains ps "<rt_sb_stack_err>"))))
-      (csg-chk st (cat label ": 18K/9K pre-checks, 5 large-alloca TC[504] guards & real rt_fbip_i64_vec_ecc") ok ""))))
+                    (s/contains ps tc-tok) (s/contains ps "jb") (s/contains ps "<rt_sb_stack_err>")
+                    (s/contains pp "$0x10") (s/contains pp "<rt_w1d_aead_zero_buf>")
+                    (s/contains cb "<rt_w1d_chacha20_block_sw_core>")
+                    (s/contains cb "$0x40") (s/contains cb "<rt_w1d_aead_zero_buf>")
+                    (s/contains cx "$0x40") (s/contains cx "<rt_w1d_aead_zero_buf>")
+                    (s/contains cs "<rt_w1d_cc_aead_sw_inner>") (s/contains cs "<rt_w1d_aes_scrub_stack>")
+                    (s/contains ci "<rt_w1d_aead_zero_buf>")
+                    (s/contains bs "<rt_w1d_cc_aead_sw>") (s/contains bo "<rt_w1d_cc_aead_sw>")
+                    (s/contains sa "<rt_w1d_cc_aead_sw>") (s/contains st13 "<rt_w1d_cc_aead_sw>")
+                    (s/contains sq "<rt_w1d_cc_aead_sw>"))))
+      (csg-chk st (cat label ": 18K/9K pre-checks, 5 large-alloca TC[504] guards, FBIP ECC & ChaCha20/Poly1305 SW wipes") ok ""))))
 
 ;; `s` with every `from` replaced by `to`.
 (def- csg-replace ((s str) (from str) (to str)) -> str
@@ -695,7 +1008,330 @@
       (csg-chk s3 (cat "aarch64 " lvl ": scrub check rejects a ret before, a nop for and the loss of each instruction")
         (equal m3 "") m3))))
 
-;; Verify AArch64 disassembly of 18 KiB/9 KiB pre-checks, large-alloca prologues, and real FBIP ECC call.
+;; Parse lowercase/uppercase hexadecimal string `s` (with optional `0x` prefix) into `i64`, or `-1`.
+(def- csg-hex-val ((s str) (i i64) (acc i64)) -> i64
+  (cond
+    ((and (fx= i 0) (s/starts-with s "0x"))
+     (csg-hex-val (sub s 2 (len s)) 0 0))
+    ((fx>= i (len s)) (if (fx= i 0) -1 acc))
+    (t
+     (let* ((b (byte s i))
+            (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                     ((and (fx>= b 97) (fx<= b 102)) (fx+ 10 (fx- b 97)))
+                     ((and (fx>= b 65) (fx<= b 70)) (fx+ 10 (fx- b 65)))
+                     (t -1))))
+       (if (fx< d 0) -1 (csg-hex-val s (fx+ i 1) (fx+ (fxshl acc 4) d)))))))
+
+;; Strip trailing x86-64 alignment NOPs (`nop*`, `cs nop*`, `xchg %ax,%ax`) from reversed objdump instructions.
+(def- csg-trim-pad-rev ((rev (list (list str)))) -> (list (list str))
+  (if (null rev)
+    nil
+    (let ((t1 (at (car rev) 1)))
+      (if (or (s/starts-with t1 "nop") (s/starts-with t1 "cs nop") (equal t1 "xchg %ax,%ax"))
+        (csg-trim-pad-rev (cdr rev))
+        (reverse rev)))))
+
+;; Collapse consecutive spaces in `s` down to single spaces.
+(def- csg-collapse-sp ((s str)) -> str
+  (if (fx< (string-find s "  " 0) 0) s (csg-collapse-sp (csg-replace s "  " " "))))
+
+;; Normalize one x86-64 AT&T instruction string across both `llvm-objdump` and GNU `objdump`.
+(def- csg-norm-x64-txt ((t0 str)) -> str
+  (let ((t1 (csg-replace t0 ", " ",")))
+    (cond ((equal t1 "retq") "ret")
+          ((s/starts-with t1 "movl ") (cat "mov " (sub t1 5 (len t1))))
+          ((s/starts-with t1 "movq ") (cat "mov " (sub t1 5 (len t1))))
+          ((s/starts-with t1 "subq ") (cat "sub " (sub t1 5 (len t1))))
+          ((s/starts-with t1 "callq ") (cat "call " (sub t1 6 (len t1))))
+          (t t1))))
+
+;; Parse lines of an objdump symbol body into normalized `(addr text)` pairs across GNU `objdump` and `llvm-objdump`.
+(def- csg-parse-body-lines ((lines (list str)) (a64p bool)) -> (list (list str))
+  (if (null lines)
+    nil
+    (let* ((ln (car lines)) (c (string-find ln ":" 0)))
+      (if (or (fx<= c 0) (s/ends-with ln ">:"))
+        (csg-parse-body-lines (cdr lines) a64p)
+        (let ((ad (s/trim (sub ln 0 c))))
+          (if (fx< (csg-hex-val ad 0 0) 0)
+            (csg-parse-body-lines (cdr lines) a64p)
+            (let* ((r0 (sub ln (fx+ c 1) (len ln)))
+                   (e1 (string-find r0 "//" 0))
+                   (r1 (if (fx< e1 0) r0 (sub r0 0 e1)))
+                   (e2 (if a64p -1 (string-find r1 " #" 0)))
+                   (r2 (if (fx< e2 0) r1 (sub r1 0 e2)))
+                   (t0 (csg-collapse-sp (s/trim (csg-replace r2 "\t" " "))))
+                   (tf (if a64p t0 (csg-norm-x64-txt t0))))
+              (if (equal tf "")
+                (csg-parse-body-lines (cdr lines) a64p)
+                (cons (list ad tf) (csg-parse-body-lines (cdr lines) a64p))))))))))
+
+;; Parse an objdump symbol body into `(addr text)` pairs with trailing alignment padding removed.
+(def- csg-body-insns ((body str) (a64p bool)) -> (list (list str))
+  (csg-trim-pad-rev (reverse (csg-parse-body-lines (s/split-lines (s/trim body)) a64p))))
+
+;; True when instruction `txt` is a local/conditional/unconditional branch (excluding `call`/`bl` and `ret`).
+(def- csg-br-p ((txt str) (a64p bool)) -> bool
+  (if a64p
+    (or (s/starts-with txt "b ") (s/starts-with txt "b.") (s/starts-with txt "cbz ")
+        (s/starts-with txt "cbnz ") (s/starts-with txt "tbz ") (s/starts-with txt "tbnz "))
+    (and (fx> (len txt) 0) (fx= (byte txt 0) 106))))
+
+;; Extract the hex target address right before `" <"` in branch instruction `txt`, or `-1`.
+(def- csg-last-tok-hex ((s str) (i i64) (lt i64) (sp i64)) -> i64
+  (if (fx>= i lt)
+    (csg-hex-val (sub s sp lt) 0 0)
+    (csg-last-tok-hex s (fx+ i 1) lt (if (fx= (byte s i) 32) (fx+ i 1) sp))))
+
+;; Parse branch target address from `txt`, or `-1` if `txt` has no `<sym>` target.
+(def- csg-br-target ((txt str)) -> i64
+  (let ((lt (string-find txt " <" 0)))
+    (if (fx<= lt 0) -1 (csg-last-tok-hex txt 0 lt 0))))
+
+;; Count `ret` instructions in `is`.
+(def- csg-count-rets ((is (list (list str))) (acc i64)) -> i64
+  (if (null is) acc (csg-count-rets (cdr is) (if (equal (at (car is) 1) "ret") (fx+ acc 1) acc))))
+
+;; Count branch instructions in index range `[lo, hi)` of `is`.
+(def- csg-count-brs ((is (list (list str))) (a64p bool) (lo i64) (hi i64) (i i64) (acc i64)) -> i64
+  (cond ((or (null is) (fx>= i hi)) acc)
+        ((fx< i lo) (csg-count-brs (cdr is) a64p lo hi (fx+ i 1) acc))
+        (t (csg-count-brs (cdr is) a64p lo hi (fx+ i 1)
+             (if (csg-br-p (at (car is) 1) a64p) (fx+ acc 1) acc)))))
+
+;; Find index `>= i` in `is` where instruction text contains `tok` (and optional `prev-eq` at `idx - 1`), or `-1`.
+(def- csg-find-call ((is (list (list str))) (all (list (list str))) (tok str) (prev-eq str) (i i64)) -> i64
+  (cond ((null is) -1)
+        ((and (s/contains (at (car is) 1) tok)
+              (or (equal prev-eq "") (and (fx> i 0) (equal (at (at all (fx- i 1)) 1) prev-eq))))
+         i)
+        (t (csg-find-call (cdr is) all tok prev-eq (fx+ i 1)))))
+
+;; Verify every AArch64 `ldar xR, [x16]` for `r = 2..15` at instruction index `2*r - 2` in `rt_w1d_aes_zero_regs`.
+(def- csg-a64-zregs-loads-ok ((all (list (list str))) (r i64)) -> bool
+  (if (fx> r 15)
+    t
+    (and (equal (at (at all (fx- (fx* r 2) 2)) 1) (cat "ldar x" (str r) ", [x16]"))
+         (csg-a64-zregs-loads-ok all (fx+ r 1)))))
+
+;; Verify every instruction in `[i, hi)` starts with `eor x` in AArch64 `rt_w1d_aes_zero_regs`.
+(def- csg-a64-zregs-eors-ok ((all (list (list str))) (i i64) (hi i64)) -> bool
+  (if (fx>= i hi) t (and (s/starts-with (at (at all i) 1) "eor x") (csg-a64-zregs-eors-ok all (fx+ i 1) hi))))
+
+;; Verify `rt_w1d_aes_zero_regs` zeroes all 16 caller-saved GPRs `x0..x15` on AArch64 or all 9 caller-saved GPRs on x86-64.
+(def- csg-zregs-ok ((body str) (a64p bool)) -> bool
+  (let* ((all (csg-body-insns body a64p)) (n (len all)) (nb (csg-replace body ", " ",")))
+    (and (fx> n 0)
+         (fx= (csg-count-rets all 0) 1)
+         (equal (at (at all (fx- n 1)) 1) "ret")
+         (fx= (csg-count-brs all a64p 0 n 0 0) 0)
+         (if a64p
+           (and (fx= n 47)
+                (equal (at (at all 0) 1) "ldar x1, [x0]")
+                (csg-a64-zregs-loads-ok all 2)
+                (equal (at (at all 30) 1) "ldar x0, [x16]")
+                (csg-a64-zregs-eors-ok all 31 46)
+                (equal (at (at all 45) 1) "eor x0, x1, x9"))
+           (and (s/contains nb "0x78(%rdi)")
+                (s/contains nb ",%rax") (s/contains nb ",%rcx") (s/contains nb ",%rdx")
+                (s/contains nb ",%rsi") (s/contains nb ",%rdi") (s/contains nb ",%r8")
+                (s/contains nb ",%r9") (s/contains nb ",%r10") (s/contains nb ",%r11"))))))
+
+;; Verify `rt_w1d_aes_scrub_stack` has 0 branches, 1 `ret`, exact 3,072 B (`0xc00`) wipe, and calls `rt_w1d_aes_zero_regs`.
+(def- csg-aes-scrub-cfg-ok ((body str) (a64p bool)) -> bool
+  (let* ((all (csg-body-insns body a64p)) (n (len all))
+         (sz-imm (if a64p "mov x1, #0xc00" "mov $0xc00,%esi"))
+         (sub-sp (if a64p "sub sp, sp, #0xc60" "sub $0xc48,%rsp"))
+         (kz (csg-find-call all all "<rt_w1d_aead_zero_buf>" sz-imm 0))
+         (kr (csg-find-call all all "<rt_w1d_aes_zero_regs>" "" 0)))
+    (and (fx> n 4)
+         (fx= (csg-count-rets all 0) 1)
+         (equal (at (at all (fx- n 1)) 1) "ret")
+         (fx= (csg-count-brs all a64p 0 n 0 0) 0)
+         (fx>= (csg-find-call all all sub-sp "" 0) 0)
+         (fx> kz 0) (fx> kr kz) (fx< kr (fx- n 1)))))
+
+;; Verify all branches in `is` satisfy `target <= max-ok`, and in `[0, k-tag]` (except `seal-tgt` before `k-teq`) `target <= tag-ent`.
+(def- csg-inner-brs-ok ((is (list (list str))) (a64p bool) (i i64) (k-teq i64) (k-tag i64)
+                        (tag-ent i64) (seal-ent i64) (otk-ent i64) (saw-wtag bool)) -> bool
+  (if (null is)
+    saw-wtag
+    (let ((txt (at (car is) 1)))
+      (if (not (csg-br-p txt a64p))
+        (csg-inner-brs-ok (cdr is) a64p (fx+ i 1) k-teq k-tag tag-ent seal-ent otk-ent saw-wtag)
+        (let ((tg (csg-br-target txt)))
+          (and (fx> tg 0) (fx<= tg otk-ent)
+               (or (fx> i k-tag)
+                   (and (fx< i k-teq) (fx= tg seal-ent))
+                   (fx<= tg tag-ent))
+               (csg-inner-brs-ok (cdr is) a64p (fx+ i 1) k-teq k-tag tag-ent seal-ent otk-ent
+                 (or saw-wtag (and (fx> i k-teq) (fx< i k-tag) (fx= tg tag-ent))))))))))
+
+;; Verify `rt_w1d_cc_aead_sw_inner` wipes `tag` (16 B) on both valid & wrong-tag decrypt paths and `otk` (64 B) on all paths.
+(def- csg-cc-inner-cfg-ok ((body str) (a64p bool)) -> bool
+  (let* ((all (csg-body-insns body a64p)) (n (len all))
+         (imm16 (if a64p "mov x1, #0x10" "mov $0x10,%esi"))
+         (imm64 (if a64p "mov x1, #0x40" "mov $0x40,%esi"))
+         (ubr (if a64p "b " "jmp "))
+         (k-teq (csg-find-call all all "<rt_w1d_aead_tag_eq>" "" 0))
+         (k-tag (csg-find-call all all "<rt_w1d_aead_zero_buf>" imm16 0))
+         (k-otk (csg-find-call all all "<rt_w1d_aead_zero_buf>" imm64 0)))
+    (and (fx> n 10)
+         (fx= (csg-count-rets all 0) 1)
+         (equal (at (at all (fx- n 1)) 1) "ret")
+         (fx> k-teq 0) (fx> k-tag (fx+ k-teq 2)) (fx> k-otk (fx+ k-tag 3)) (fx< k-otk (fx- n 1))
+         (fx= (csg-count-brs all a64p k-otk n 0 0) 0)
+         (let ((tag-ent (csg-hex-val (at (at all (fx- k-tag 2)) 0) 0 0))
+               (otk-ent (csg-hex-val (at (at all (fx- k-otk 2)) 0) 0 0))
+               (seal-ent (csg-hex-val (at (at all (fx+ k-tag 2)) 0) 0 0))
+               (j-otk (at (at all (fx+ k-tag 1)) 1)))
+           (and (fx> tag-ent 0) (fx> seal-ent tag-ent) (fx> otk-ent seal-ent)
+                (s/starts-with j-otk ubr) (fx= (csg-br-target j-otk) otk-ent)
+                (csg-inner-brs-ok all a64p 0 k-teq k-tag tag-ent seal-ent otk-ent nil))))))
+
+;; Verify no branch in `is` jumps into `(lo-excl, hi-incl]`.
+(def- csg-no-br-into ((is (list (list str))) (a64p bool) (lo-excl i64) (hi-incl i64)) -> bool
+  (if (null is)
+    t
+    (let ((txt (at (car is) 1)))
+      (if (not (csg-br-p txt a64p))
+        (csg-no-br-into (cdr is) a64p lo-excl hi-incl)
+        (let ((tg (csg-br-target txt)))
+          (and (fx> tg 0) (or (fx<= tg lo-excl) (fx> tg hi-incl))
+               (csg-no-br-into (cdr is) a64p lo-excl hi-incl)))))))
+
+;; Verify single-`ret` routine (`poly1305_padded` or `chacha20_xor_sw`) dominates `ret` with `sz-imm` -> `rt_w1d_aead_zero_buf`.
+(def- csg-single-exit-wipe-ok ((body str) (a64p bool) (sz-imm str)) -> bool
+  (let* ((all (csg-body-insns body a64p)) (n (len all))
+         (kz (csg-find-call all all "<rt_w1d_aead_zero_buf>" sz-imm 0))
+         (kr (csg-find-call all all "ret" "" 0)))
+    (and (fx> n 4) (fx= (csg-count-rets all 0) 1)
+         (fx>= kz 2) (fx> kr kz)
+         (fx= (csg-count-brs all a64p kz (fx+ kr 1) 0 0) 0)
+         (let ((w-ent (csg-hex-val (at (at all (fx- kz 2)) 0) 0 0))
+               (r-adr (csg-hex-val (at (at all kr) 0) 0 0)))
+           (and (fx> w-ent 0) (fx> r-adr w-ent)
+                (csg-no-br-into all a64p w-ent r-adr)
+                (or (fx= kr (fx- n 1))
+                    (let ((last-t (at (at all (fx- n 1)) 1)))
+                      (and (s/starts-with last-t (if a64p "b " "jmp "))
+                           (fx<= (csg-br-target last-t) w-ent)))))))))
+
+;; Verify AEAD caller `body` routes SW ChaCha20-Poly1305 exclusively through `rt_w1d_cc_aead_sw` without direct inner calls.
+(def- csg-cc-caller-ok ((body str)) -> bool
+  (and (s/contains body "<rt_w1d_cc_aead_sw>")
+       (not (s/contains body "<rt_w1d_cc_aead_sw_inner>"))
+       (not (s/contains body "<rt_w1d_chacha20_block_sw>"))
+       (not (s/contains body "<rt_w1d_chacha20_xor_sw>"))
+       (not (s/contains body "<rt_w1d_poly1305_aead>"))))
+
+;; Full CFG + exact wipe-size + caller-saved GPR zeroing predicate across all ChaCha20/Poly1305 SW routines in `dis`.
+(def- csg-cc-wipe-audit-ok ((dis str) (a64p bool)) -> bool
+  (let* ((imm16 (if a64p "mov x1, #0x10" "mov $0x10,%esi"))
+         (imm64 (if a64p "mov x1, #0x40" "mov $0x40,%esi"))
+         (sw (csg-body-insns (csg-sym-body dis "rt_w1d_cc_aead_sw") a64p))
+         (cb (csg-body-insns (csg-sym-body dis "rt_w1d_chacha20_block_sw") a64p))
+         (k-in (csg-find-call sw sw "<rt_w1d_cc_aead_sw_inner>" "" 0))
+         (k-sc (csg-find-call sw sw "<rt_w1d_aes_scrub_stack>" "" 0))
+         (k-co (csg-find-call cb cb "<rt_w1d_chacha20_block_sw_core>" "" 0))
+         (k-cz (csg-find-call cb cb "<rt_w1d_aead_zero_buf>" imm64 0)))
+    (and (csg-zregs-ok (csg-sym-body dis "rt_w1d_aes_zero_regs") a64p)
+         (csg-aes-scrub-cfg-ok (csg-sym-body dis "rt_w1d_aes_scrub_stack") a64p)
+         (fx> (len sw) 3) (fx= (csg-count-rets sw 0) 1) (equal (at (at sw (fx- (len sw) 1)) 1) "ret")
+         (fx= (csg-count-brs sw a64p 0 (len sw) 0 0) 0) (fx>= k-in 0) (fx> k-sc k-in) (fx< k-sc (fx- (len sw) 1))
+         (csg-cc-inner-cfg-ok (csg-sym-body dis "rt_w1d_cc_aead_sw_inner") a64p)
+         (fx> (len cb) 4) (fx= (csg-count-rets cb 0) 1) (equal (at (at cb (fx- (len cb) 1)) 1) "ret")
+         (fx= (csg-count-brs cb a64p 0 (len cb) 0 0) 0) (fx>= k-co 0) (fx> k-cz k-co) (fx< k-cz (fx- (len cb) 1))
+         (csg-single-exit-wipe-ok (csg-sym-body dis "rt_w1d_chacha20_xor_sw") a64p imm64)
+         (csg-single-exit-wipe-ok (csg-sym-body dis "rt_w1d_poly1305_padded") a64p imm16)
+         (csg-cc-caller-ok (csg-sym-body dis "rt_b_bytes_chacha20_poly1305_seal"))
+         (csg-cc-caller-ok (csg-sym-body dis "rt_b_bytes_chacha20_poly1305_open"))
+         (csg-cc-caller-ok (csg-sym-body dis "rt_w1d_sslot_aead_exec"))
+         (csg-cc-caller-ok (csg-sym-body dis "rt_w1d_sslot_tls13_exec"))
+         (csg-cc-caller-ok (csg-sym-body dis "rt_w1d_sslot_quic_aead")))))
+
+;; Replace `from` with `to` only inside symbol `sym`'s body within `dis`.
+(def- csg-replace-in-sym ((dis str) (sym str) (from str) (to str)) -> str
+  (let ((b (csg-sym-body dis sym)))
+    (if (equal b "") dis
+      (let ((b2 (csg-replace b from to)))
+        (if (equal b2 b) dis (csg-replace dis b b2))))))
+
+;; Resolve exact unconditional branch text in raw `b-ci` (`llvm-objdump` `jmp\t0x...` or GNU `jmp    ...` / `b\t...`).
+(def- csg-raw-ubr-tok ((b-ci str) (a64p bool) (addr str)) -> str
+  (cond
+    (a64p
+     (if (s/contains b-ci (cat "b\t0x" addr)) (cat "b\t0x" addr) (cat "b\t" addr)))
+    ((s/contains b-ci (cat "jmp\t0x" addr)) (cat "jmp\t0x" addr))
+    (t (cat "jmp    " addr))))
+
+;; Build planted negative `(label mutated-dis)` pairs covering all 6 R1 faults + padded/block wipes + x14/x15/r11 zeroing.
+(def- csg-cc-planted-faults ((dis str) (a64p bool)) -> (list (list str))
+  (let* ((b-ci (csg-sym-body dis "rt_w1d_cc_aead_sw_inner"))
+         (ci (csg-body-insns b-ci a64p))
+         (imm16 (if a64p "mov x1, #0x10" "mov $0x10,%esi"))
+         (imm64 (if a64p "mov x1, #0x40" "mov $0x40,%esi"))
+         (k-tag (csg-find-call ci ci "<rt_w1d_aead_zero_buf>" imm16 0))
+         (k-otk (csg-find-call ci ci "<rt_w1d_aead_zero_buf>" imm64 0))
+         (a-tag (if (fx>= k-tag 2) (at (at ci (fx- k-tag 2)) 0) "none"))
+         (a-otk (if (fx>= k-otk 2) (at (at ci (fx- k-otk 2)) 0) "none"))
+         (wtag-from (csg-raw-ubr-tok b-ci a64p a-tag))
+         (wtag-otk (csg-raw-ubr-tok b-ci a64p a-otk))
+         (base (list
+                 (list "no_scrub_after_open"
+                   (csg-replace-in-sym dis "rt_b_bytes_chacha20_poly1305_open" "<rt_w1d_cc_aead_sw>" "<rt_w1d_cc_aead_sw_inner>"))
+                 (list "no_scrub_in_wrapper"
+                   (csg-replace-in-sym dis "rt_w1d_cc_aead_sw" "<rt_w1d_aes_scrub_stack>" "<rt_w1d_cc_ctx_init>"))
+                 (list "scrub_512B"
+                   (csg-replace-in-sym dis "rt_w1d_aes_scrub_stack" (if a64p "#0xc00" "$0xc00") (if a64p "#0x200" "$0x200")))
+                 (list "scrub_256B"
+                   (csg-replace-in-sym dis "rt_w1d_aes_scrub_stack" (if a64p "#0xc00" "$0xc00") (if a64p "#0x100" "$0x100")))
+                 (list "early_ret_wrong_tag"
+                   (csg-replace-in-sym dis "rt_w1d_cc_aead_sw_inner" wtag-from "ret // "))
+                 (list "wrong_tag_skips_tag_wipe"
+                   (csg-replace-in-sym dis "rt_w1d_cc_aead_sw_inner" wtag-from wtag-otk))
+                 (list "no_otk_wipe"
+                   (csg-replace-in-sym dis "rt_w1d_cc_aead_sw_inner" (if a64p "#0x40" "$0x40") (if a64p "#0x20" "$0x20")))
+                 (list "no_tag_wipe"
+                   (csg-replace-in-sym dis "rt_w1d_cc_aead_sw_inner" (if a64p "#0x10" "$0x10") (if a64p "#0x8" "$0x8")))
+                 (list "no_poly_padded_wipe"
+                   (csg-replace-in-sym dis "rt_w1d_poly1305_padded" (if a64p "#0x10" "$0x10") (if a64p "#0x8" "$0x8")))
+                 (list "no_block_st_wipe"
+                   (csg-replace-in-sym dis "rt_w1d_chacha20_block_sw" "<rt_w1d_aead_zero_buf>" "<rt_w1d_chacha20_block_sw_core>"))))
+         (regs (if a64p
+                 (list
+                   (list "a64_dirty_x14" (csg-replace-in-sym dis "rt_w1d_aes_zero_regs" "x14, [x16]" "x13, [x16]"))
+                   (list "a64_dirty_x15" (csg-replace-in-sym dis "rt_w1d_aes_zero_regs" "x15, [x16]" "x13, [x16]"))
+                   (list "a64_early_ret_zregs" (csg-replace-in-sym dis "rt_w1d_aes_zero_regs" "ldar\tx14, [x16]" "ret")))
+                 (list
+                   (list "x64_dirty_r11" (csg-replace-in-sym dis "rt_w1d_aes_zero_regs" "%r11" "%rax"))
+                   (list "x64_short_zregs" (csg-replace-in-sym dis "rt_w1d_aes_zero_regs" "0x78(%rdi)" "0x68(%rdi)"))))))
+    (append base regs)))
+
+;; Return the first planted fault label whose mutation was a no-op or accepted by `csg-cc-wipe-audit-ok`, or "".
+(def- csg-cc-faults-missed ((dis str) (a64p bool) (fs (list (list str)))) -> str
+  (if (null fs)
+    ""
+    (let ((lbl (at (car fs) 0)) (bad (at (car fs) 1)))
+      (if (or (equal bad dis) (csg-cc-wipe-audit-ok bad a64p))
+        lbl
+        (csg-cc-faults-missed dis a64p (cdr fs))))))
+
+;; Audit ChaCha20/Poly1305 SW CFG, exact 3,072 B scrub, GPR zeroing, and planted negative faults on one compiled object.
+(def- csg-audit-cc-cfg ((st (list i64)) (od (? str)) (obj str) (label str) (a64p bool)) -> (list i64) (!io !exec)
+  (if (null od)
+    (csg-skip st (cat label " ChaCha20/Poly1305 CFG + fault audit") "objdump not found")
+    (let* ((r (sh/exec-cmd (list od "-d" "--no-show-raw-insn" obj) ""))
+           (dis (at r 1))
+           (ok (and (fx= (at r 0) 0) (csg-cc-wipe-audit-ok dis a64p)))
+           (fs (csg-cc-planted-faults dis a64p))
+           (missed (if ok (csg-cc-faults-missed dis a64p fs) "base audit failed"))
+           (s1 (csg-chk st (cat label ": ChaCha20/Poly1305 SW CFG, 3072B scrub, tag/otk/tmp wipes & caller-saved GPR zeroing")
+                 ok "")))
+      (csg-chk s1 (cat label ": ChaCha20/Poly1305 CFG check rejects all " (str (len fs)) " planted wipe/scrub/GPR faults")
+        (equal missed "") missed))))
+
+;; Verify AArch64 disassembly of 18 KiB/9 KiB pre-checks, large-alloca prologues, FBIP ECC, and ChaCha20/Poly1305 SW wipes.
 (def- csg-audit-a64-disasm ((st (list i64)) (od (? str)) (obj str)) -> (list i64) (!io !exec)
   (if (null od)
     (csg-skip st "aarch64 disassembly attestation" "aarch64-capable objdump not found")
@@ -710,6 +1346,16 @@
            (ms (csg-sym-body dis "rt_w1d_modexp_scrub_stack"))
            (es (csg-sym-body dis "rt_w1d_ecc_scrub_stack"))
            (ps (csg-sym-body dis "rt_w1d_ecc_p256_straus"))
+           (pp (csg-sym-body dis "rt_w1d_poly1305_padded"))
+           (cb (csg-sym-body dis "rt_w1d_chacha20_block_sw"))
+           (cx (csg-sym-body dis "rt_w1d_chacha20_xor_sw"))
+           (cs (csg-sym-body dis "rt_w1d_cc_aead_sw"))
+           (ci (csg-sym-body dis "rt_w1d_cc_aead_sw_inner"))
+           (bs (csg-sym-body dis "rt_b_bytes_chacha20_poly1305_seal"))
+           (bo (csg-sym-body dis "rt_b_bytes_chacha20_poly1305_open"))
+           (sa (csg-sym-body dis "rt_w1d_sslot_aead_exec"))
+           (st13 (csg-sym-body dis "rt_w1d_sslot_tls13_exec"))
+           (sq (csg-sym-body dis "rt_w1d_sslot_quic_aead"))
            (ok (and (fx= (at r 0) 0)
                     (s/contains chk "[x28, #504]") (s/contains chk "cbz") (s/contains chk "<rt_sb_stack_err>")
                     (s/contains bm "#0x4800") (s/contains bm "<rt_w1d_crypto_stk_chk>")
@@ -720,8 +1366,17 @@
                     (s/contains m2r "[x28, #504]") (s/contains m2r "b.cs") (s/contains m2r "<rt_sb_stack_err>")
                     (s/contains ms "[x28, #504]") (s/contains ms "b.cs") (s/contains ms "<rt_sb_stack_err>")
                     (s/contains es "[x28, #504]") (s/contains es "b.cs") (s/contains es "<rt_sb_stack_err>")
-                    (s/contains ps "[x28, #504]") (s/contains ps "b.cs") (s/contains ps "<rt_sb_stack_err>"))))
-      (csg-chk st "aarch64: 18K/9K pre-checks, 5 large-alloca [x28,#504] guards & real rt_fbip_i64_vec_ecc" ok ""))))
+                    (s/contains ps "[x28, #504]") (s/contains ps "b.cs") (s/contains ps "<rt_sb_stack_err>")
+                    (s/contains pp "#0x10") (s/contains pp "<rt_w1d_aead_zero_buf>")
+                    (s/contains cb "<rt_w1d_chacha20_block_sw_core>")
+                    (s/contains cb "#0x40") (s/contains cb "<rt_w1d_aead_zero_buf>")
+                    (s/contains cx "#0x40") (s/contains cx "<rt_w1d_aead_zero_buf>")
+                    (s/contains cs "<rt_w1d_cc_aead_sw_inner>") (s/contains cs "<rt_w1d_aes_scrub_stack>")
+                    (s/contains ci "<rt_w1d_aead_zero_buf>")
+                    (s/contains bs "<rt_w1d_cc_aead_sw>") (s/contains bo "<rt_w1d_cc_aead_sw>")
+                    (s/contains sa "<rt_w1d_cc_aead_sw>") (s/contains st13 "<rt_w1d_cc_aead_sw>")
+                    (s/contains sq "<rt_w1d_cc_aead_sw>"))))
+      (csg-chk st "aarch64: 18K/9K pre-checks, 5 large-alloca [x28,#504] guards, FBIP ECC & ChaCha20/Poly1305 SW wipes" ok ""))))
 
 ;; Extract the first `PARITY ...` line from stdout, or "".
 (def- csg-parity-line ((lines (list str))) -> str
@@ -767,23 +1422,30 @@
         (and (fx= (at c 0) 0) (fx= (at r 0) 0) (s/contains (at r 1) "A64_REC_OK"))
         (cat (at r 1) (at r 2))))))
 
-;; Emit Wasm32 `--lib` low-headroom pre-entry trap & zero-partial-FBIP-mutation Alien source.
+;; Emit Wasm32 `--lib` low-headroom pre-entry trap, zero-partial-FBIP-mutation, and ChaCha20/Poly1305 scrub Alien source.
 (def- csg-w32-lib-src () -> str
   (cat
     (csg-core-aln-p1)
-    (csg-core-aln-p2)
+    (cat (csg-core-aln-p2) (csg-core-aln-p3))
     "(def w32-modexp-rec ((d i64)) -> i64 (if (fx<= d 0) (run-modexp 1) (fx+ 1 (w32-modexp-rec (fx- d 1)))))\n"
     "(def w32-modexp-x2-rec ((d i64)) -> i64 (if (fx<= d 0) (run-modexp-x2-fb 1) (fx+ 1 (w32-modexp-x2-rec (fx- d 1)))))\n"
     "(def w32-fbip-rec ((d i64) (tag i64)) -> i64\n"
     "  (if (fx<= d 0) (run-ecc-fbip-tagged tag 1) (fx+ 1 (w32-fbip-rec (fx- d 1) tag))))\n"
     "(def w32-empty-rec ((d i64)) -> i64 (if (fx<= d 0) (run-ecc-empty 1) (fx+ 1 (w32-empty-rec (fx- d 1)))))\n"
+    "(def w32-alloc-prep () -> i64 !ffi (ffi-alloc-buf 640))\n"
     "(export-c \"al_w32_modexp_rec\" w32-modexp-rec ((d i64)) -> i64)\n"
     "(export-c \"al_w32_modexp_x2_rec\" w32-modexp-x2-rec ((d i64)) -> i64)\n"
     "(export-c \"al_w32_fbip_rec\" w32-fbip-rec ((d i64) (tag i64)) -> i64)\n"
     "(export-c \"al_w32_empty_rec\" w32-empty-rec ((d i64)) -> i64)\n"
+    "(export-c \"al_w32_chacha_aead\" run-chacha-aead ((n i64)) -> i64)\n"
+    "(export-c \"al_w32_chacha_blk\" run-chacha-blk ((n i64)) -> i64)\n"
+    "(export-c \"al_w32_alloc_prep\" w32-alloc-prep () -> i64)\n"
+    "(export-c \"al_w32_cc_prep\" cc-prep-buf ((p i64)) -> i64)\n"
+    "(export-c \"al_w32_cc_wipe\" cc-wipe-handles ((p i64)) -> i64)\n"
+    "(export-c \"al_w32_cc_op\" run-cc-op ((op i64) (p i64)) -> i64)\n"
     "(export-c \"al_w32_ffi_aes\" run-ffi-aes-gcm ((check-bad-span i64)) -> i64)\n"))
 
-;; Emit Node.js driver verifying Wasm32 shadow-stack headroom trap, bytecode attestation, and zero FBIP mutation.
+;; Emit Node.js driver verifying Wasm32 shadow-stack headroom trap, bytecode attestation, ChaCha20/Poly1305 shadow-stack wipe, and zero FBIP mutation.
 (def- csg-w32-probe-js () -> str
   (cat
     "import fs from 'fs';\n"
@@ -811,6 +1473,17 @@
     "if (!fbipCalls.includes('rt_fbip_i64_vec_ecc') || fbipCalls.includes('rt_b_i64_vec_ecc')) throw new Error('fbip-ecc-step not calling rt_fbip_i64_vec_ecc');\n"
     "if (!callsOf('rt_ffi_zc_aes128_gcm_seal').includes('rt_ffi_zc_pack2')) throw new Error('seal missing rt_ffi_zc_pack2');\n"
     "if (!callsOf('rt_ffi_zc_aes128_gcm_open').includes('rt_ffi_zc_pack2')) throw new Error('open missing rt_ffi_zc_pack2');\n"
+    "if (!callsOf('rt_w1d_poly1305_padded').includes('rt_w1d_aead_zero_buf')) throw new Error('poly1305_padded missing zero_buf');\n"
+    "const ccbCalls = callsOf('rt_w1d_chacha20_block_sw');\n"
+    "if (!ccbCalls.includes('rt_w1d_chacha20_block_sw_core') || !ccbCalls.includes('rt_w1d_aead_zero_buf')) throw new Error('chacha20_block_sw missing core/zero_buf');\n"
+    "const ccsCalls = callsOf('rt_w1d_cc_aead_sw');\n"
+    "if (!ccsCalls.includes('rt_w1d_cc_aead_sw_inner') || !ccsCalls.includes('rt_w1d_aes_scrub_stack')) throw new Error('cc_aead_sw missing inner/scrub');\n"
+    "if (callsOf('rt_w1d_cc_aead_sw_inner').filter((c) => c === 'rt_w1d_aead_zero_buf').length < 2) throw new Error('cc_aead_sw_inner missing tag+otk zero_buf');\n"
+    "for (const fn of ['rt_b_bytes_chacha20_poly1305_seal', 'rt_b_bytes_chacha20_poly1305_open',\n"
+    "                  'rt_w1d_sslot_aead_exec', 'rt_w1d_sslot_tls13_exec', 'rt_w1d_sslot_quic_aead']) {\n"
+    "  const cs = callsOf(fn);\n"
+    "  if (!cs.includes('rt_w1d_cc_aead_sw') || cs.includes('rt_w1d_cc_aead_sw_inner')) throw new Error(fn + ' bypassed cc_aead_sw');\n"
+    "}\n"
     "const { instance } = await WebAssembly.instantiate(buf, {});\n"
     "const e = instance.exports;\n"
     "const lastErr = () => { const p = Number(e.alien_last_error()); if (!p) return '';\n"
@@ -843,6 +1516,46 @@
     "if (em !== 78n + BigInt(de) || lastErr() !== '') throw new Error('Wasm32 empty-range failed at de=' + de + ' err=' + lastErr());\n"
     "tag += 1n;\n"
     "if (e.al_w32_fbip_rec(0n, tag) !== 1123446789n || lastErr() !== '') throw new Error('Wasm32 post-trap recovery failed');\n"
+    "const ca = e.al_w32_chacha_aead(1n), cb = e.al_w32_chacha_blk(1n);\n"
+    "if (ca < 0n || cb < 0n || lastErr() !== '') throw new Error('Wasm32 chacha failed: ' + ca + ' ' + cb + ' ' + lastErr());\n"
+    "{\n"
+    "  const rotl = (x, n) => ((x << n) | (x >>> (32 - n))) >>> 0;\n"
+    "  const qr = (x, a, b, c, d) => {\n"
+    "    x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl(x[d] ^ x[a], 16); x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl(x[b] ^ x[c], 12);\n"
+    "    x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl(x[d] ^ x[a], 8);  x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl(x[b] ^ x[c], 7);\n  };\n"
+    "  const ccBlk = (k, iv, ctr) => {\n"
+    "    const s = new Uint32Array(16), x = new Uint32Array(16), out = Buffer.alloc(64);\n"
+    "    s.set([0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);\n"
+    "    for (let i = 0; i < 8; i++) s[4 + i] = k.readUInt32LE(4 * i);\n"
+    "    s[12] = ctr; for (let i = 0; i < 3; i++) s[13 + i] = iv.readUInt32LE(4 * i); x.set(s);\n"
+    "    for (let r = 0; r < 10; r++) {\n"
+    "      qr(x,0,4,8,12); qr(x,1,5,9,13); qr(x,2,6,10,14); qr(x,3,7,11,15);\n"
+    "      qr(x,0,5,10,15); qr(x,1,6,11,12); qr(x,2,7,8,13); qr(x,3,4,9,14);\n    }\n"
+    "    for (let i = 0; i < 16; i++) out.writeUInt32LE((x[i] + s[i]) >>> 0, 4 * i);\n"
+    "    return { out, x };\n  };\n"
+    "  const k = Buffer.alloc(32), iv = Buffer.alloc(12), aad = Buffer.alloc(16);\n"
+    "  for (let i = 0; i < 32; i++) k[i] = 0x80 | ((17 + i * 37) & 0x7f);\n"
+    "  for (let i = 0; i < 12; i++) iv[i] = 0x80 | ((53 + i * 19) & 0x7f);\n"
+    "  for (let i = 0; i < 11; i++) aad[i] = 0x80 | ((99 + i * 29) & 0x7f);\n"
+    "  const pp = e.al_w32_alloc_prep();\n"
+    "  if (e.al_w32_cc_prep(pp) !== 1n || lastErr() !== '') throw new Error('Wasm32 cc_prep failed');\n"
+    "  const b0 = ccBlk(k, iv, 0), b1 = ccBlk(k, iv, 1), b2 = ccBlk(k, iv, 2);\n"
+    "  const tagBuf = Buffer.from(e.memory.buffer, Number(pp) + 77, 16);\n"
+    "  const forbid = new Set([k.readBigUInt64LE(0), k.readBigUInt64LE(8), k.readBigUInt64LE(16), k.readBigUInt64LE(24),\n"
+    "                          aad.readBigUInt64LE(0), aad.readBigUInt64LE(8), tagBuf.readBigUInt64LE(8)]);\n"
+    "  for (const bo of [b0, b1, b2]) {\n"
+    "    for (let j = 0; j < 8; j++) forbid.add(bo.out.readBigUInt64LE(8 * j));\n"
+    "    for (let j = 0; j < 16; j++) if (bo.x[j] >= 0x100000) forbid.add(BigInt(bo.x[j]));\n  }\n"
+    "  const wants = [93n, 77n, 1n, 77n, 64n, 93n, 77n, 1n, 99n, 77n, 1n, 62n, 33n, 1n];\n"
+    "  for (let op = 0; op < 14; op++) {\n"
+    "    const r = e.al_w32_cc_op(BigInt(op), pp);\n"
+    "    if (r !== wants[op] || lastErr() !== '') throw new Error('Wasm32 cc_op ' + op + ' failed: ' + r);\n"
+    "    const dv = new DataView(e.memory.buffer);\n"
+    "    for (let off = 135168; off + 8 <= 266240; off += 4) {\n"
+    "      if (forbid.has(dv.getBigUint64(off, true))) throw new Error('Wasm32 shadow-stack residue after op ' + op + ' at ' + off);\n"
+    "    }\n  }\n"
+    "  if (e.al_w32_cc_wipe(pp) !== 1n || lastErr() !== '') throw new Error('Wasm32 cc_wipe failed');\n"
+    "}\n"
     "const fa = e.al_w32_ffi_aes(1n);\n"
     "if (fa < 0n || lastErr() !== '') throw new Error('Wasm32 boxed FFI AES/span check failed: ' + fa + ' ' + lastErr());\n"
     "console.log('W32_GUARD_OK dm=' + dm + ' dm2=' + dm2 + ' de=' + de + ' fa=' + fa);\n"))
@@ -928,12 +1641,14 @@
                     (sh/exec-cmd (list oc "--globalize-symbol=rt_lib_eb_peek_tc"
                                        "--globalize-symbol=rt_w1d_crypto_stk_chk"
                                        "--globalize-symbol=rt_cli_envp"
-                                       "--globalize-symbol=rt_modexp_hw_probe" o-gs) "")))
+                                       "--globalize-symbol=rt_modexp_hw_probe"
+                                       "--globalize-symbol=rt_w1d_aead_hw_flags" o-gs) "")))
              (oc2 (if (null oc) (vec 0 "" "")
                     (sh/exec-cmd (list oc "--globalize-symbol=rt_lib_eb_peek_tc"
                                        "--globalize-symbol=rt_w1d_crypto_stk_chk"
                                        "--globalize-symbol=rt_cli_envp"
-                                       "--globalize-symbol=rt_modexp_hw_probe" o-r15) "")))
+                                       "--globalize-symbol=rt_modexp_hw_probe"
+                                       "--globalize-symbol=rt_w1d_aead_hw_flags" o-r15) "")))
              (have-oc (and (not (null oc)) (fx= (at oc1 0) 0) (fx= (at oc2 0) 0)))
              (s0 (cond ((null oc) (csg-skip st "live direct stk_chk + boundary sweep probe" "objcopy not found"))
                        (have-oc st)
@@ -950,11 +1665,15 @@
              (rsw (if (fx= (at lg 0) 0)
                     (sh/exec-cmd (list "env" "ALIEN_NO_HW_AEAD=1" h-gs) "")
                     (vec 1 "" "")))
+             (rswr (if (fx= (at lr 0) 0)
+                     (sh/exec-cmd (list "env" "ALIEN_NO_HW_AEAD=1" h-r15) "")
+                     (vec 1 "" "")))
              (pg (csg-parity-line (s/split-lines (at rg 1))))
              (pr (csg-parity-line (s/split-lines (at rr 1))))
              (pm2 (csg-parity-line (s/split-lines (at rm2 1))))
              (pm1 (csg-parity-line (s/split-lines (at rm1 1))))
              (psw (csg-parity-line (s/split-lines (at rsw 1))))
+             (pswr (csg-parity-line (s/split-lines (at rswr 1))))
              (s2 (csg-chk s1 "x86-64 gs (IFMA52/auto): 16K/32K/64K, direct stk_chk, 0xCC sweep, modexp/k0 residue & FBIP"
                    (and (fx= (at rg 0) 0) (fx> (len pg) 0)) (cat (at rg 1) (at rg 2))))
              (s3 (csg-chk s2 "x86-64 r15 (IFMA52/auto): 16K/32K/64K, direct stk_chk, 0xCC sweep, modexp/k0 residue & FBIP"
@@ -968,31 +1687,39 @@
                         (t
                           (csg-chk s3 "x86-64 gs (ALIEN_NO_HW_MOD=2 BMI2+ADX & =1 SW) modexp/k0 residue"
                             nil "objcopy failed to globalize rt_cli_envp / rt_modexp_hw_probe"))))
-             (s4 (csg-chk s3b "x86-64 gs (ALIEN_NO_HW_AEAD=1): 16K 4-pad SW AES-GCM + rt_w1d_aes_scrub_stack canary clean"
-                   (and (fx= (at rsw 0) 0) (equal psw pg)) (cat (at rsw 1) (at rsw 2)))))
+             (s4 (csg-chk s3b "x86-64 gs+r15 (ALIEN_NO_HW_AEAD=1): 16K 4-pad SW AES-GCM/ChaCha20-Poly1305 residue & canary clean"
+                   (and (fx= (at rsw 0) 0) (equal psw pg) (fx= (at rswr 0) 0) (equal pswr pg))
+                   (cat (at rsw 1) (at rsw 2) (at rswr 1) (at rswr 2)))))
         (cons s4 pg)))))
 
 ;; Build `--lib` objects, audit disassembly, run live pthread/canary/sweep hosts, and check cross-target parity.
 (def- csg-run-all ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((alien (or (sh/getenv "ALIEN_BIN") "build/alien"))
          (lsrc (sh/path-join dir "csg.aln")) (hdr (sh/path-join dir "csg.h"))
-         (o-gs (sh/path-join dir "csg_gs.o")) (o-r15 (sh/path-join dir "csg_r15.o"))
+         (o-gs (sh/path-join dir "csg_gs.o")) (o-gs1 (sh/path-join dir "csg_gs_o1.o")) (o-r15 (sh/path-join dir "csg_r15.o"))
          (o-a64 (sh/path-join dir "csg_a64.o")) (o-a1 (sh/path-join dir "csg_a64_o1.o")) (hc (sh/path-join dir "host.c"))
          (_1 (write-file lsrc (csg-lib-src)))
-         (_2 (write-file hc (cat (csg-host-c-p1) (cat (csg-host-c-p2) (cat (csg-host-c-p3) (csg-host-c-p4))))))
+         (_2 (write-file hc (cat (csg-host-c-p1) (cat (csg-host-c-cc) (cat (csg-host-c-p2) (cat (csg-host-c-p3) (csg-host-c-p4)))))))
          (b-gs (sh/exec-cmd (list alien "--file" lsrc "--lib" "--out-obj" o-gs "--emit-header" hdr "-O2") ""))
+         (b-gs1 (sh/exec-cmd (list alien "--file" lsrc "--lib" "--out-obj" o-gs1 "-O1") ""))
          (b-r15 (sh/exec-cmd (list alien "--file" lsrc "--lib" "--lib-tc=r15" "--out-obj" o-r15 "-O2") ""))
          (b-a64 (sh/exec-cmd (list alien "--file" lsrc "--target" "aarch64-linux" "--lib" "--out-obj" o-a64 "-O2") ""))
          (b-a1 (sh/exec-cmd (list alien "--file" lsrc "--target" "aarch64-linux" "--lib" "--out-obj" o-a1 "-O1") ""))
-         (s0 (csg-chk (list 0 0 0) "build --lib objects (x86-64 gs, x86-64 r15, aarch64 -O1 and -O2)"
-               (and (fx= (at b-gs 0) 0) (fx= (at b-r15 0) 0) (fx= (at b-a64 0) 0) (fx= (at b-a1 0) 0))
-               (cat (at b-gs 2) (at b-r15 2) (at b-a64 2) (at b-a1 2))))
-         (s1 (csg-audit-x64-disasm s0 (csg-find-x64-objdump) o-gs "x86-64 gs" "%gs:0x1f8"))
-         (s2 (csg-audit-x64-disasm s1 (csg-find-x64-objdump) o-r15 "x86-64 r15" "0x1f8(%r15)"))
+         (s0 (csg-chk (list 0 0 0) "build --lib objects (x86-64 gs -O1/-O2, x86-64 r15 -O2, aarch64 -O1/-O2)"
+               (and (fx= (at b-gs 0) 0) (fx= (at b-gs1 0) 0) (fx= (at b-r15 0) 0) (fx= (at b-a64 0) 0) (fx= (at b-a1 0) 0))
+               (cat (at b-gs 2) (at b-gs1 2) (at b-r15 2) (at b-a64 2) (at b-a1 2))))
+         (x-od (csg-find-x64-objdump))
+         (s1 (csg-audit-x64-disasm s0 x-od o-gs "x86-64 gs" "%gs:0x1f8"))
+         (s2 (csg-audit-x64-disasm s1 x-od o-r15 "x86-64 r15" "0x1f8(%r15)"))
+         (s2a (csg-audit-cc-cfg s2 x-od o-gs1 "x86-64 gs -O1" nil))
+         (s2b (csg-audit-cc-cfg s2a x-od o-gs "x86-64 gs -O2" nil))
+         (s2c (csg-audit-cc-cfg s2b x-od o-r15 "x86-64 r15 -O2" nil))
          (a-od (csg-find-a64-objdump))
-         (s3a (csg-audit-a64-disasm s2 a-od o-a64))
+         (s3a (csg-audit-a64-disasm s2c a-od o-a64))
          (s3b (csg-audit-a64-scrub s3a a-od o-a1 "-O1"))
-         (s3 (csg-audit-a64-scrub s3b a-od o-a64 "-O2"))
+         (s3c (csg-audit-a64-scrub s3b a-od o-a64 "-O2"))
+         (s3d (csg-audit-cc-cfg s3c a-od o-a1 "aarch64 -O1" t))
+         (s3 (csg-audit-cc-cfg s3d a-od o-a64 "aarch64 -O2" t))
          (res-want (csg-run-hosts s3 dir hc o-gs o-r15))
          (s4 (car res-want)) (want (cdr res-want))
          (s5 (if (fx> (len want) 0)

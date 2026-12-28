@@ -208,8 +208,9 @@
         (routine "rt_w1d_aes_zero_regs" ((z ptr)) -> (i64) (attrs noguard no-tc noinline)
           ($x8 (v0 (load-acq i64 z 0) v1 (load-acq i64 z 8) v2 (load-acq i64 z 16) v3 (load-acq i64 z 24) v4 (load-acq i64 z 32) v5 (load-acq i64 z 40)
               v6 (load-acq i64 z 48) v7 (load-acq i64 z 56) v8 (load-acq i64 z 64) v9 (load-acq i64 z 72) v10 (load-acq i64 z 80) v11
-              (load-acq i64 z 88) v12 (load-acq i64 z 96) v13 (load-acq i64 z 104))
-            (ret (xor (xor (xor (xor v0 v1) (xor v2 v3)) (xor (xor v4 v5) (xor v6 v7))) (xor (xor (xor v8 v9) (xor v10 v11)) (xor v12 v13))))))
+              (load-acq i64 z 88) v12 (load-acq i64 z 96) v13 (load-acq i64 z 104) v14 (load-acq i64 z 112) v15 (load-acq i64 z 120))
+            (ret (xor (xor (xor (xor v0 v1) (xor v2 v3)) (xor (xor v4 v5) (xor v6 v7)))
+                      (xor (xor (xor v8 v9) (xor v10 v11)) (xor (xor v12 v13) (xor v14 v15)))))))
         (routine "rt_w1d_aes_scrub_stack" () -> ()
           (attrs noguard no-tc noinline)
           (let ((buf ptr (alloca 3072))) (call-void "rt_w1d_aead_zero_buf" buf 3072) ($x9 (z (call "rt_w1d_aes_zero_regs" buf)) (set! z z))))
@@ -440,11 +441,18 @@
   (if (null qs) acc
     (xa-air-rt-w1d-cc-qrs (cdr qs) (xa-append-fast acc (xa-air-rt-w1d-cc-qr (nth 0 (car qs)) (nth 1 (car qs)) (nth 2 (car qs)) (nth 3 (car qs)))))))
 
-;; Build the 16 ChaCha20 feed-forward `(store i32 out64 ...)` statements for indices `i..15`.
-(def- xa-air-rt-w1d-cc-ff (xs ss i acc)
+;; Build initial ChaCha20 working-state loads `(xI i64 (zext i64 (load i32 st 4I)))` for `rt_w1d_chacha20_block_sw_core`.
+(def- xa-air-rt-w1d-cc-loads (xs i acc)
+  (if (null xs) (reverse (cons '(r i64 0) acc))
+    (xa-air-rt-w1d-cc-loads (cdr xs) (+ i 4)
+      (cons (list (car xs) 'i64 (list 'zext 'i64 (list 'load 'i32 'st i))) acc))))
+
+;; Build the 16 ChaCha20 feed-forward `(store i32 out64 ...)` statements from `st` for byte offsets `i = 0..60`.
+(def- xa-air-rt-w1d-cc-ff (xs i acc)
   (if (null xs) (reverse acc)
-    (xa-air-rt-w1d-cc-ff (cdr xs) (cdr ss) (+ i 4)
-      (xa-cl5 'store 'i32 'out64 i (list 'trunc 'i32 (list '+ (car xs) (car ss))) acc))))
+    (xa-air-rt-w1d-cc-ff (cdr xs) (+ i 4)
+      (xa-cl5 'store 'i32 'out64 i
+        (list 'trunc 'i32 (list '+ (car xs) (list 'zext 'i64 (list 'load 'i32 'st i)))) acc))))
 
 ;; Build `rt_w1d_chacha20_xor_sw` (`open-p = nil`) or branchless masked `rt_w1d_chacha20_xor_open_sw` (`open-p = t`,
 ;; where `mask` = `-1` writes plaintext, `0` zeroes `outp`, `1` preserves `outp` untouched for verify-first `noclobb`).
@@ -470,30 +478,33 @@
                       (list 'while '(< k rem) (list 'store 'i8 '(i64->ptr (+ outp (+ pos k))) 0 v8) '(set! k (+ k 1)))
                       '(set! pos ilen)))) tail))))))
 
-;; Portable RFC 8439 ChaCha20 1-block and XOR stream routines (`rt_w1d_chacha20_block_sw`, `rt_w1d_chacha20_xor[_open]_sw`).
+;; Portable RFC 8439 ChaCha20 1-block and XOR stream routines (`rt_w1d_chacha20_block_sw[_core]`, `rt_w1d_chacha20_xor[_open]_sw`).
 (def- xa-air-rt-w1d-aead-chacha-sw ()
   (let* ((xs '(x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15))
-         (ss '(s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15))
          (qrs (xa-air-rt-w1d-cc-qrs
                 '((x0 x4 x8 x12) (x1 x5 x9 x13) (x2 x6 x10 x14) (x3 x7 x11 x15)
                   (x0 x5 x10 x15) (x1 x6 x11 x12) (x2 x7 x8 x13) (x3 x4 x9 x14))
                 nil)))
     (list
-      (list 'routine "rt_w1d_chacha20_block_sw" '((kp i64) (np i64) (ctr i64) (out64 ptr)) '-> '()
-        '(attrs noguard no-tc)
+      (list 'routine "rt_w1d_chacha20_block_sw_core" '((st ptr) (out64 ptr)) '-> '()
+        '(attrs noguard no-tc noinline)
         (cons 'let*
-          (cons '((k ptr (i64->ptr kp)) (n ptr (i64->ptr np)) (s0 i64 1634760805) (s1 i64 857760878)
-                  (s2 i64 2036477234) (s3 i64 1797285236) (s4 i64 (zext i64 (load i32 k 0)))
-                  (s5 i64 (zext i64 (load i32 k 4))) (s6 i64 (zext i64 (load i32 k 8)))
-                  (s7 i64 (zext i64 (load i32 k 12))) (s8 i64 (zext i64 (load i32 k 16)))
-                  (s9 i64 (zext i64 (load i32 k 20))) (s10 i64 (zext i64 (load i32 k 24)))
-                  (s11 i64 (zext i64 (load i32 k 28))) (s12 i64 ctr) (s13 i64 (zext i64 (load i32 n 0)))
-                  (s14 i64 (zext i64 (load i32 n 4))) (s15 i64 (zext i64 (load i32 n 8))) (x0 i64 s0)
-                  (x1 i64 s1) (x2 i64 s2) (x3 i64 s3) (x4 i64 s4) (x5 i64 s5) (x6 i64 s6) (x7 i64 s7)
-                  (x8 i64 s8) (x9 i64 s9) (x10 i64 s10) (x11 i64 s11) (x12 i64 s12) (x13 i64 s13)
-                  (x14 i64 s14) (x15 i64 s15) (r i64 0))
+          (cons (xa-air-rt-w1d-cc-loads xs 0 nil)
             (cons (cons 'while (cons '(< r 10) (xa-append-fast qrs '((set! r (+ r 1))))))
-              (xa-air-rt-w1d-cc-ff xs ss 0 nil)))))
+              (xa-air-rt-w1d-cc-ff xs 0 nil)))))
+      '(routine "rt_w1d_chacha20_block_sw" ((kp i64) (np i64) (ctr i64) (out64 ptr)) -> ()
+         (attrs noguard no-tc noinline)
+         (let ((k ptr (i64->ptr kp)) (n ptr (i64->ptr np)) (st ptr (alloca 64)))
+           (store i32 st 0 (trunc i32 1634760805)) (store i32 st 4 (trunc i32 857760878))
+           (store i32 st 8 (trunc i32 2036477234)) (store i32 st 12 (trunc i32 1797285236))
+           (store i32 st 16 (load i32 k 0)) (store i32 st 20 (load i32 k 4))
+           (store i32 st 24 (load i32 k 8)) (store i32 st 28 (load i32 k 12))
+           (store i32 st 32 (load i32 k 16)) (store i32 st 36 (load i32 k 20))
+           (store i32 st 40 (load i32 k 24)) (store i32 st 44 (load i32 k 28))
+           (store i32 st 48 (trunc i32 ctr)) (store i32 st 52 (load i32 n 0))
+           (store i32 st 56 (load i32 n 4)) (store i32 st 60 (load i32 n 8))
+           (call-void "rt_w1d_chacha20_block_sw_core" st out64)
+           (call-void "rt_w1d_aead_zero_buf" st 64)))
       (xa-air-rt-w1d-cc-xor-one nil)
       (xa-air-rt-w1d-cc-xor-one t))))
 
@@ -514,12 +525,13 @@
   67108863))($x23 d4 c)($x10 c(shr d4 26)h4(and d4 67108863))($x23 h0(* c 5))($x10 c(shr h0 26)h0(and h0
   67108863))($x23 h1 c)($x3 st 0 h0 8 h1 16 h2 24 h3 32 h4)))")
     (routine "rt_w1d_poly1305_padded" ((st ptr) ($x7 bp blen)) -> ()
-      (attrs noguard no-tc)
+      (attrs noguard no-tc noinline)
       (let ((pos i64 0) (tmp ptr (alloca 16)))
         (while (<= (+ pos 16) blen) (call-void "rt_w1d_poly1305_blk" st (+ bp pos) 16777216) ($x23 pos 16))
         (if (< pos blen)
           (let ((rem i64 (and (- blen pos) 15)) (sp ptr (i64->ptr (+ bp pos))) (i i64 0)) ($x3 tmp 0 0 8 0)
-            (while (< i rem) (store i8 tmp i (load i8 sp i)) ($x23 i 1)) (call-void "rt_w1d_poly1305_blk" st (ptr->i64 tmp) 16777216)))))
+            (while (< i rem) (store i8 tmp i (load i8 sp i)) ($x23 i 1)) (call-void "rt_w1d_poly1305_blk" st (ptr->i64 tmp) 16777216)))
+        (call-void "rt_w1d_aead_zero_buf" tmp 16)))
     (parse-s "rt_w1d_poly1305_aead" ((otk ptr) ($x7 ap alen cp clen tagp)) nil (attrs noguard no-tc)
       "(routine\"rt_w1d_poly1305_aead\"((otk ptr)($x7 ap alen cp clen tagp))->()(attrs noguard no-tc)(let*((
   st ptr(alloca 128))(lb ptr(alloca 16))($x2 t0(and($x29 otk 0)268435455)t1(and($x29 otk 4)268435452)t2(and(
@@ -641,33 +653,22 @@
                  (let* ((out val (call "rt_str_alloc" clen))
                         (kp i64 (+ (- (val->i64 key) 2) 16)) (np i64 (+ (- (val->i64 nonce) 2) 16))
                         (ap i64 (+ (- (val->i64 aad) 2) 16)) (cp i64 (+ (- (val->i64 src) 2) 16))
-                        (op i64 (+ (- (val->i64 out) 2) 16)) (otk ptr (alloca 64)) (tag ptr (alloca 16)))
+                        (op i64 (+ (- (val->i64 out) 2) 16)) (ctx ptr (alloca 88)))
+                   (call-void "rt_w1d_cc_ctx_init" ctx kp np ap alen)
                    (if (!= (and (call "rt_w1d_aead_hw_flags") 68) 0)
-                     (let ((ctx ptr (alloca 88)))
-                       (call-void "rt_w1d_cc_ctx_init" ctx kp np ap alen)
-                       (if (== (call "rt_w1d_cc_aead_hw" ctx cp clen op 1) 1) (ret out) (ret (nil)))))
-                   (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
-                   (call-void "rt_w1d_poly1305_aead" otk ap alen cp clen (ptr->i64 tag))
-                   (call-void "rt_w1d_aead_zero_buf" otk 64)
-                   (if (!= (call "rt_w1d_aead_tag_eq" (ptr->i64 tag) (+ cp clen)) 1)
-                     (progn (call-void "rt_w1d_aead_zero_buf" tag 16) (ret (nil))))
-                   (call-void "rt_w1d_aead_zero_buf" tag 16)
-                   (if (> clen 0) (call-void "rt_w1d_chacha20_xor_sw" kp np 1 cp clen op)) (ret out))))
+                     (if (== (call "rt_w1d_cc_aead_hw" ctx cp clen op 1) 1) (ret out) (ret (nil))))
+                   (if (== (call "rt_w1d_cc_aead_sw" ctx cp clen op (+ cp clen) 1) 1) (ret out) (ret (nil))))))
             '(let ((alen i64 (load i64 (i64->ptr (- wa 2)) 8)) (plen i64 (load i64 (i64->ptr (- wp 2)) 8)))
                (if (> plen 274877906880) (progn (call-void "rt_fatal_str" (data "rt_d_aead_too_long")) (ret (nil))))
                (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ alen plen) 5))))
                (let* ((out val (call "rt_str_alloc" (+ plen 16)))
                       (kp i64 (+ (- (val->i64 key) 2) 16)) (np i64 (+ (- (val->i64 nonce) 2) 16))
                       (ap i64 (+ (- (val->i64 aad) 2) 16)) (pp i64 (+ (- (val->i64 src) 2) 16))
-                      (op i64 (+ (- (val->i64 out) 2) 16)) (otk ptr (alloca 64)))
+                      (op i64 (+ (- (val->i64 out) 2) 16)) (ctx ptr (alloca 88)))
+                 (call-void "rt_w1d_cc_ctx_init" ctx kp np ap alen)
                  (if (!= (and (call "rt_w1d_aead_hw_flags") 68) 0)
-                   (let ((ctx ptr (alloca 88)))
-                     (call-void "rt_w1d_cc_ctx_init" ctx kp np ap alen)
-                     (if (== (call "rt_w1d_cc_aead_hw" ctx pp plen op 0) 1) (ret out) (ret (nil)))))
-                 (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
-                 (if (> plen 0) (call-void "rt_w1d_chacha20_xor_sw" kp np 1 pp plen op))
-                 (call-void "rt_w1d_poly1305_aead" otk ap alen op plen (+ op plen))
-                 (call-void "rt_w1d_aead_zero_buf" otk 64) (ret out))))))
+                   (if (== (call "rt_w1d_cc_aead_hw" ctx pp plen op 0) 1) (ret out) (ret (nil))))
+                 (call "rt_w1d_cc_aead_sw" ctx pp plen op (+ op plen) 0) (ret out))))))
     (xa-append-fast hdr
       (list
         (list 'let '((wk i64 (val->i64 key)) (wn i64 (val->i64 nonce)) (wa i64 (val->i64 aad)) (wp i64 (val->i64 src)))
@@ -677,7 +678,7 @@
           '(if (!= (load i64 (i64->ptr (- wn 2)) 8) 12) (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_nonce")) (ret (nil))))
           body)))))
 
-;; ChaCha20-Poly1305 hardware-leaf adapter and seal/open builtin entrypoints.
+;; ChaCha20-Poly1305 hardware-leaf adapter, scrubbed portable SW fallback, and seal/open builtin entrypoints.
 (def- xa-air-rt-w1d-aead-cc-builtins ()
   (xa-append-fast
     '(
@@ -686,6 +687,23 @@
         ($x9 (fl (call "rt_w1d_aead_hw_flags") rc -1) (store i64 ctx 80 fl)
           ($x15 (and (!= (and fl 16) 0) (> ilen 512)) rc (call "rt_aead_chacha20_avx512" (ptr->i64 ctx)))
           ($x15 (< rc 0) rc (call "rt_aead_chacha20_avx2" (ptr->i64 ctx))) (ret rc)))
+      (routine "rt_w1d_cc_aead_sw_inner" ((ctx ptr) ($x7 inp ilen outp tagp isdec)) -> (i64)
+        (attrs noguard no-tc noinline)
+        (let ((otk ptr (alloca 64)) (ok i64 0)
+              ($x2 kp (load i64 ctx 0) np (load i64 ctx 8) ap (load i64 ctx 16) alen (load i64 ctx 24)))
+          (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
+          (if (== isdec 0)
+            (progn (if (> ilen 0) (call-void "rt_w1d_chacha20_xor_sw" kp np 1 inp ilen outp))
+              (call-void "rt_w1d_poly1305_aead" otk ap alen outp ilen tagp) (set! ok 1))
+            (let ((tag ptr (alloca 16)))
+              (call-void "rt_w1d_poly1305_aead" otk ap alen inp ilen (ptr->i64 tag))
+              (if (== (call "rt_w1d_aead_tag_eq" (ptr->i64 tag) tagp) 1)
+                (progn (if (> ilen 0) (call-void "rt_w1d_chacha20_xor_sw" kp np 1 inp ilen outp)) (set! ok 1)))
+              (call-void "rt_w1d_aead_zero_buf" tag 16)))
+          (call-void "rt_w1d_aead_zero_buf" otk 64) (ret ok)))
+      (routine "rt_w1d_cc_aead_sw" ((ctx ptr) ($x7 inp ilen outp tagp isdec)) -> (i64) (attrs noguard no-tc noinline)
+        ($x9 (ok (call "rt_w1d_cc_aead_sw_inner" ctx inp ilen outp tagp isdec))
+          (call-void "rt_w1d_aes_scrub_stack") (ret ok)))
       (routine "rt_w1d_cc_ctx_init" ((ctx ptr) ($x7 kp np ap alen)) -> () (attrs noguard no-tc) ($x3 ctx 0 kp 8 np 16 ap 24 alen)))
     (list
       (xa-air-rt-w1d-aead-cc-one '(routine "rt_b_bytes_chacha20_poly1305_seal" ((key val) (nonce val) (aad val) (src val)) -> (val)) nil)
