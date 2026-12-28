@@ -42,10 +42,17 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
   `make verify-dw-gpu`, `make test-ml-cpu`, `make test-ml-serve`, `make test-ml-train`, `make test-moe` and
   `make check-diffusion`.
 - **Moved Benchmark Sources:** Some files named `bench/ml/<name>` in results now sit in `bench/ml/h100/`,
-  `bench/ml/a100/` or `bench/ml/standalone/`. The result files keep the old name as a key. A cert or collector must
-  scan `bench/ml/` and every direct subfolder, hash the bytes on disk, and fail if it finds no copy, more than one, or a
-  link. Use `h100_cert_sources.aln` in the H100 certs. Moved files that a recorded digest lists stay byte for
-  byte the same, so their own usage text and the commands they write into new results still show the old path.
+  `bench/ml/a100/`, `bench/ml/recsys_p1b/` or `bench/ml/standalone/`. The result files keep the old name as a key. A
+  cert or collector must scan `bench/ml/` and every direct subfolder, hash the bytes on disk, and fail if it finds no
+  copy, more than one, or a link. Use `h100_cert_sources.aln` in the H100 certs. Moved files that a recorded digest
+  lists stay byte for byte the same, so their own usage text and the commands they write into new results still show the
+  old path. The exception is a Python baseline that finds the repository or another script from its own path. It has to
+  change with the move, so its recorded digest matches only the version at the measured commit.
+- **Sources That Stay in `bench/ml/`:** The H100 infer cert requires `bench_a100_pt_infer.py` at its recorded path, and
+  that script reads `bench_a100_pt_vs_aln_infer.aln` from its own folder. The A100 W4A16 result records a digest of
+  `m15_w4a16_llama3_8b_oss_parity_test.aln`, which names the paths of both `bench_a100_w4a16_llama3_8b_oss` files. The
+  8-GPU 70B result records the digests of both `bench_8gpu_70b_oss` files, and `--merge` looks for them in the folder of
+  its output file. Move any of these six only together with a new measurement.
 - **Building H100 Drivers:** The H100 drivers and the collector in `bench/ml/infer/`, and the H100 drivers in
   `bench/ml/multimodal/`, import modules from `bench/ml/h100/`. Build them with
   `--lib-dir lib --lib-dir bench/ml --lib-dir bench/ml/h100`. Their headers do not say so, because result files record

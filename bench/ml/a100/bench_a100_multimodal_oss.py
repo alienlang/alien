@@ -85,7 +85,7 @@ def cmd_whisper_pt(args):
     """Benchmark Whisper Large-v3 with PyTorch eager + compile."""
     torch = _import_torch()
     # Import the full whisper model from the existing PT reference
-    sys.path.insert(0, os.path.dirname(__file__))
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     import bench_whisper_pt as wpt
 
     from pathlib import Path
@@ -122,7 +122,7 @@ def cmd_whisper_pt(args):
 def cmd_flux_pt(args):
     """Benchmark Flux.1-schnell DiT with PyTorch eager + compile."""
     torch = _import_torch()
-    sys.path.insert(0, os.path.dirname(__file__))
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     import bench_flux_pt as fpt
 
     model = fpt.load_flux(args.ckpt_dir)
@@ -273,7 +273,7 @@ def _make_vit_fwd(model, pos_embed, cos_u, sin_u):
 def cmd_qwen_pt(args):
     """Benchmark Qwen3-VL-8B ViT with torch.compile(reduce-overhead)."""
     torch = _import_torch()
-    sys.path.insert(0, os.path.dirname(__file__))
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     import bench_qwen3_vl_pt as qpt
     import torch.nn.functional as F
 
@@ -361,7 +361,7 @@ def _merge_runs(args):
 def _merge_provenance(pt_runs):
     """Build the provenance and hardware sections for the scorecard."""
     return {
-        "generated_by": "bench/ml/bench_a100_multimodal_oss.py merge",
+        "generated_by": "bench/ml/a100/bench_a100_multimodal_oss.py merge",
         "date_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": "a100-80gb",
         "script_sha256": {

@@ -120,9 +120,9 @@ CANONICAL_SOURCE_FILES = frozenset({
 })
 
 CANONICAL_CLOSURE_FILES = frozenset(CANONICAL_SOURCE_FILES | {
-    "bench/ml/bench_p1b_b2a_pure_aln.aln",
-    "bench/ml/bench_p1b_b2a_pure_aln_pt.py",
-    "bench/ml/test_p1b_b2a_pure_aln_cert.aln",
+    "bench/ml/recsys_p1b/bench_p1b_b2a_pure_aln.aln",
+    "bench/ml/recsys_p1b/bench_p1b_b2a_pure_aln_pt.py",
+    "bench/ml/recsys_p1b/test_p1b_b2a_pure_aln_cert.aln",
 })
 
 CANONICAL_BINARY_FILES = frozenset({
@@ -507,7 +507,7 @@ def compute_b2a_manifest(repo_root: pathlib.Path, bins_dir: pathlib.Path) -> Dic
         "reproduce_build": (
             "make ml-runtime && ./build/alien --lib-dir lib --lib-dir lib/ml/cuda_recsys_mods "
             "--lib-dir lib/ml/cuda_ops_mods --lib-dir lib/ptx_mods "
-            "--file bench/ml/bench_p1b_b2a_pure_aln.aln --bin <out>"
+            "--file bench/ml/recsys_p1b/bench_p1b_b2a_pure_aln.aln --bin <out>"
         ),
         "closure_scope": (
             "9 selected Batch-2A files (6 kernel modules plus benchmark driver, Python orchestrator/reducer, "
@@ -520,7 +520,7 @@ def compute_b2a_manifest(repo_root: pathlib.Path, bins_dir: pathlib.Path) -> Dic
         "source_manifest_sha256": hs.hexdigest(),
         "closure_manifest_sha256": hc.hexdigest(),
         "binary_manifest_sha256": hb.hexdigest(),
-        "runner_sha256": cfiles["bench/ml/bench_p1b_b2a_pure_aln_pt.py"],
+        "runner_sha256": cfiles["bench/ml/recsys_p1b/bench_p1b_b2a_pure_aln_pt.py"],
         "files": files,
         "closure_files": cfiles,
         "binary_files": bfiles,
@@ -555,7 +555,7 @@ def _verify_manifest(
     for k, v in bfiles.items():
         if not _valid_sha256(v):
             raise ValueError(f"Manifest binary digest invalid for {k}")
-    if cfiles.get("bench/ml/bench_p1b_b2a_pure_aln_pt.py") != runner_sha:
+    if cfiles.get("bench/ml/recsys_p1b/bench_p1b_b2a_pure_aln_pt.py") != runner_sha:
         raise ValueError("Manifest closure_files runner SHA mismatch")
     hs = hashlib.sha256()
     for rel in sorted(files):
@@ -1080,7 +1080,7 @@ def run_full_suite(bins_dir: pathlib.Path, out_json: Optional[pathlib.Path] = No
         raise RuntimeError(f"Missing b2a_manifest.json in {bins_dir}")
     manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
     runner_sha = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
-    cand_root = pathlib.Path(__file__).resolve().parents[2] if len(pathlib.Path(__file__).resolve().parents) >= 3 else None
+    cand_root = pathlib.Path(__file__).resolve().parents[3] if len(pathlib.Path(__file__).resolve().parents) >= 4 else None
     _verify_manifest(manifest, runner_sha, repo_root=cand_root, bins_dir=bins_dir)
 
     expected_b2a = [c for cells in CANONICAL_CELLS.values() for c in cells]
@@ -1972,7 +1972,7 @@ def _validate_and_reduce_b2a(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["write_manifest", "run_full", "reduce"], default="run_full")
-    ap.add_argument("--repo", default=str(pathlib.Path(__file__).resolve().parents[2]))
+    ap.add_argument("--repo", default=str(pathlib.Path(__file__).resolve().parents[3]))
     ap.add_argument("--bins-dir", required=True)
     ap.add_argument("--out", default="")
     ap.add_argument("--h100-raw", default="")

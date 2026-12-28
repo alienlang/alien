@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bench/ml/bench_a100_pr1_ops.py -- Fair A100 GPU benchmark & parity oracle for PR #1 ML/GEMM ops.
+"""bench/ml/a100/bench_a100_pr1_ops.py -- Fair A100 GPU benchmark & parity oracle for PR #1 ML/GEMM ops.
 
 Benchmarks 24 cells across all 7 GPU-capable ops introduced in PR #1 on a single NVIDIA A100-80GB:
   - LT_GEMM_ACC (beta=1.0 accumulating GEMM: BF16, FP16, strict IEEE FP32)
@@ -573,7 +573,7 @@ def write_scorecard(args: argparse.Namespace) -> int:
     rt_sha = grab(build_txt, "RT_BIN_SHA256", "build.log")
     lib_sha = grab(build_txt, "RT_LIB_SHA256", "build.log")
     manifest_sha = grab(build_txt, "EXT_ML_MANIFEST_SHA256", "build.log")
-    repo_root = args.repo_root if args.repo_root else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    repo_root = args.repo_root if args.repo_root else os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     actual_manifest_sha = _compute_ext_ml_manifest_sha256(repo_root)
     if actual_manifest_sha != manifest_sha:
         raise RuntimeError(

@@ -1921,10 +1921,10 @@ def script_hashes() -> Dict[str, str]:
     """SHA-256 of this harness and its Alien orchestrator."""
     here = os.path.dirname(os.path.abspath(__file__))
     out = {}
-    for f in ("bench_a100_oss_frameworks.py", "bench_a100_oss_frameworks.aln", "bench_a100_pt_vs_aln_infer.aln"):
+    for f in ("bench_a100_oss_frameworks.py", "bench_a100_oss_frameworks.aln", "../bench_a100_pt_vs_aln_infer.aln"):
         p = os.path.join(here, f)
         if os.path.exists(p):
-            out[f] = hashlib.sha256(open(p, "rb").read()).hexdigest()
+            out[os.path.basename(f)] = hashlib.sha256(open(p, "rb").read()).hexdigest()
     return out
 
 
@@ -1969,12 +1969,12 @@ def merge(a: argparse.Namespace) -> Dict[str, Any]:
         "schema_version": 1,
         "suite": "a100_oss_gpu_frameworks_vs_alien_ml",
         "provenance": {
-            "generated_by": "bench/ml/bench_a100_oss_frameworks.py --mode merge",
+            "generated_by": "bench/ml/a100/bench_a100_oss_frameworks.py --mode merge",
             "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "git_commit": a.git_commit or git_commit(),
             "script_sha256": script_hashes(),
             "host": "a100-80gb",
-            "reproduce": "./bench/ml/bench_a100_oss_frameworks.aln --steps parity,bench,merge (interpreters, llama.cpp "
+            "reproduce": "./bench/ml/a100/bench_a100_oss_frameworks.aln --steps parity,bench,merge (interpreters, llama.cpp "
                          "build, GPU and lock flags in its header); each harness mode is also runnable on its own",
             "trials_per_engine": {"alien_ml": len(aln), **{k: len(v) for k, v in fws.items()}},
             "decode_kv_depth": a.ctx_len,

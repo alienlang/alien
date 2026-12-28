@@ -4,7 +4,7 @@
 ;;; rejection, exact .reqntid line rejection, Hopper WGMMA fence.proxy.async.shared::cta gating,
 ;;; single-writer cutover, canonical H100 scorecard integrity (7/7 WIN, 0 Active WIP), on-disk
 ;;; bound-artifact/source/fixture SHA-256 verification, and 64 paired fail-closed negative tamper
-;;; tests (128 runs) on BOTH -Os and -O2 builds of bench/ml/bench_h100_w4a16_collect_pure_aln.aln.
+;;; tests (128 runs) on BOTH -Os and -O2 builds of bench/ml/h100/bench_h100_w4a16_collect_pure_aln.aln.
 
 (import str :as s)
 (import sh :as sh)
@@ -823,9 +823,9 @@
          (bin-o2 (cat tmp "/col_o2")))
     (sh/mkdir-p base)
     (let ((b1 (sh/exec-cmd (list "build/alien" "-Os" "--lib-dir" "lib" "--file"
-                                 "bench/ml/bench_h100_w4a16_collect_pure_aln.aln" "--bin" bin-os) nil))
+                                 "bench/ml/h100/bench_h100_w4a16_collect_pure_aln.aln" "--bin" bin-os) nil))
           (b2 (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "lib" "--file"
-                                 "bench/ml/bench_h100_w4a16_collect_pure_aln.aln" "--bin" bin-o2) nil)))
+                                 "bench/ml/h100/bench_h100_w4a16_collect_pure_aln.aln" "--bin" bin-o2) nil)))
       (assert! (fx= (at b1 0) 0) (cat "collector -Os compile failed: " (at b1 2)))
       (assert! (fx= (at b2 0) 0) (cat "collector -O2 compile failed: " (at b2 2))))
     (create-sparse-fixtures! fdir)

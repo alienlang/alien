@@ -925,9 +925,9 @@
          (repo-abs (str (sh/cwd)))
          (b-os (cat tmp "/col_os")) (b-o2 (cat tmp "/col_o2"))
          (c1 (sh/exec-cmd (list "build/alien" "-Os" "--lib-dir" "lib" "--file"
-                                "bench/ml/bench_h100_oss_frameworks_collect_pure_aln.aln" "--bin" b-os) nil))
+                                "bench/ml/h100/bench_h100_oss_frameworks_collect_pure_aln.aln" "--bin" b-os) nil))
          (c2 (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "lib" "--file"
-                                "bench/ml/bench_h100_oss_frameworks_collect_pure_aln.aln" "--bin" b-o2) nil))
+                                "bench/ml/h100/bench_h100_oss_frameworks_collect_pure_aln.aln" "--bin" b-o2) nil))
          (out-ok (cat tmp "/out.json")) (out-sym (cat tmp "/out_sym.json"))
          (ds (build-tamper-dirs! tmp)))
     (assert! (fx= (at c1 0) 0) (cat "collector -Os compile failed: " (at c1 2)))

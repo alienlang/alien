@@ -1,4 +1,4 @@
-;;; bench/ml/bench_h100_w4a16_collect_pure_aln.aln -- Pure-Alien Fail-Closed Collector for Wave A H100 W4A16.
+;;; bench/ml/h100/bench_h100_w4a16_collect_pure_aln.aln -- Pure-Alien Fail-Closed Collector for Wave A H100 W4A16.
 ;;;
 ;;; Canonical single-writer collector for bench/ml/results/h100/results_h100_w4a16_llama3_8b_oss.json.
 ;;; Validates 3 outer pairs x back-to-back per-arm matched subpairs across all 7 Llama-3-8B W4A16 cells,

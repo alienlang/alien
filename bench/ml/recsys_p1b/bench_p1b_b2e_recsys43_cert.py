@@ -89,12 +89,12 @@ CANONICAL_ALL_FUSED: Tuple[str, ...] = tuple(
 )
 
 CANONICAL_SOURCE_FILES: Tuple[str, ...] = (
-    "bench/ml/bench_a100_recsys_inproc.aln",
-    "bench/ml/bench_a100_recsys_pt.py",
-    "bench/ml/bench_gpu_recsys_inproc.aln",
+    "bench/ml/a100/bench_a100_recsys_inproc.aln",
+    "bench/ml/a100/bench_a100_recsys_pt.py",
+    "bench/ml/standalone/bench_gpu_recsys_inproc.aln",
     "bench/ml/bench_gpu_recsys_ref_pt.py",
-    "bench/ml/bench_m45_san_inproc.aln",
-    "bench/ml/bench_p1b_b2e_recsys43_cert.py",
+    "bench/ml/standalone/bench_m45_san_inproc.aln",
+    "bench/ml/recsys_p1b/bench_p1b_b2e_recsys43_cert.py",
     "lib/ptx_mods/cuda_h100_seq_dcn_ptx.aln",
     "lib/ptx_mods/cuda_h100_dlrm_hstu_ptx.aln",
 )
@@ -482,7 +482,7 @@ def capture_fused(args: argparse.Namespace) -> None:
         tdir = pathlib.Path(td)
         ind, trt = _init_fresh_caches(tdir)
         # Import torch & bench_a100_recsys_pt AFTER setting fresh cache env vars!
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "a100"))
         import torch
         import bench_a100_recsys_pt as pt_mod
         _verify_fresh_caches_after_torch(ind, trt)
@@ -1003,7 +1003,7 @@ def _verify_shard_protocol_and_hashes(doc: Dict[str, Any], gpu_tag: str, shard: 
         if prot.get("windows_per_round") != 5 or prot.get("pooled_windows") != 30 or prot.get("dynamo_recompile_delta") != 0:
             raise ValueError(f"{gpu_tag}/{shard}: fused protocol mismatch {prot}")
     hs = doc.get("harness_sha256") or {}
-    if hs.get("bench_p1b_b2e_recsys43_cert.py") != src_hashes["bench/ml/bench_p1b_b2e_recsys43_cert.py"]:
+    if hs.get("bench_p1b_b2e_recsys43_cert.py") != src_hashes["bench/ml/recsys_p1b/bench_p1b_b2e_recsys43_cert.py"]:
         raise ValueError(f"{gpu_tag}/{shard}: cert harness SHA mismatch")
     if hs.get("libalien_ml_rt.so") != bin_hashes["libalien_ml_rt.so"]:
         raise ValueError(f"{gpu_tag}/{shard}: libalien_ml_rt.so SHA mismatch")
@@ -1013,7 +1013,7 @@ def _verify_shard_protocol_and_hashes(doc: Dict[str, Any], gpu_tag: str, shard: 
         if hs.get("bench_gpu_recsys_inproc") != bin_hashes["bench_gpu_recsys_inproc"]:
             raise ValueError(f"{gpu_tag}/{shard}: bench_gpu_recsys_inproc SHA mismatch")
     else:
-        if hs.get("bench_a100_recsys_pt.py") != src_hashes["bench/ml/bench_a100_recsys_pt.py"]:
+        if hs.get("bench_a100_recsys_pt.py") != src_hashes["bench/ml/a100/bench_a100_recsys_pt.py"]:
             raise ValueError(f"{gpu_tag}/{shard}: bench_a100_recsys_pt.py SHA mismatch")
         if hs.get("bench_a100_recsys_inproc") != bin_hashes["bench_a100_recsys_inproc"]:
             raise ValueError(f"{gpu_tag}/{shard}: bench_a100_recsys_inproc SHA mismatch")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bench/ml/bench_4gpu_70b_oss.py -- PyTorch TP4 BF16 Llama-3 70B Inference Baseline.
+"""bench/ml/a100/bench_4gpu_70b_oss.py -- PyTorch TP4 BF16 Llama-3 70B Inference Baseline.
 
 Apples-to-apples BF16 benchmark on 4x A100-SXM4-80GB using PyTorch native
 NCCL 2.27.3 (dist.init_process_group('nccl')) and torch.cuda.CUDAGraph.
@@ -409,7 +409,7 @@ def merge_results(aln_json_path, pt_json_path, out_path):
     # Compute script SHA-256 from disk
     sha = {}
     for name in ["bench_4gpu_70b_oss.aln", "bench_4gpu_70b_oss.py"]:
-        path = os.path.join(os.path.dirname(out_path), name)
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
         with open(path, "rb") as f:
             sha[name] = hashlib.sha256(f.read()).hexdigest()
     cells = [

@@ -11,8 +11,8 @@ Pure-Alien (`.aln -> PTX`, zero non-`.aln` LOC growth) dual-architecture GPU clo
 - **RecSys AdamW Fused (8 cells):** [`lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln`](../../../lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln) (`sm_80` / `sm_90`).
 - **RecSys SparseEmb (7 cells):** [`lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln`](../../../lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln) (`sm_80` / `sm_90` / `sm_90a` with Hopper 128-bit `red.global.add.v4.f32`).
 
-All new kernels, dispatchers, unit tests ([`tests/ml/m42_pr1_cuda_ops_test.aln`](../../../tests/ml/m42_pr1_cuda_ops_test.aln)), and certification tests ([`bench/ml/test_p1b_pure_aln_cert.aln`](../../../bench/ml/test_p1b_pure_aln_cert.aln)) are written in Pure Alien (`.aln`).
-So are the RecSys/PR1 benchmark drivers ([`bench/ml/bench_p1b_recsys_pure_aln.aln`](../../../bench/ml/bench_p1b_recsys_pure_aln.aln), [`bench/ml/bench_a100_pr1_ops.aln`](../../../bench/ml/bench_a100_pr1_ops.aln)).
+All new kernels, dispatchers, unit tests ([`tests/ml/m42_pr1_cuda_ops_test.aln`](../../../tests/ml/m42_pr1_cuda_ops_test.aln)), and certification tests ([`bench/ml/recsys_p1b/test_p1b_pure_aln_cert.aln`](../../../bench/ml/recsys_p1b/test_p1b_pure_aln_cert.aln)) are written in Pure Alien (`.aln`).
+So are the RecSys/PR1 benchmark drivers ([`bench/ml/recsys_p1b/bench_p1b_recsys_pure_aln.aln`](../../../bench/ml/recsys_p1b/bench_p1b_recsys_pure_aln.aln), [`bench/ml/a100/bench_a100_pr1_ops.aln`](../../../bench/ml/a100/bench_a100_pr1_ops.aln)).
 Together they add **0 lines** of non-`.aln` code under [`ext/ml/`](../../../ext/ml/), `src/`, or `tools/` (respecting the non-`.aln` LOC freeze on `ext/ml/`).
 
 ## 2. Hopper `sm_90a` Pure-Alien PTX Upgrades
@@ -40,13 +40,13 @@ Two new pure (`--caps none`, `.version 8.4`, `.target sm_90a`) Hopper WGMMA kern
 
 - **Unit Test Gate (`tests/ml/m42_pr1_cuda_ops_test.aln`):** Wired into [`tests/ml/run_ml_tests.aln`](../../../tests/ml/run_ml_tests.aln), verifies structural PTX pins (including `fence.proxy.async.shared::cta`, `%nctaid.z == 1` traps, rescale and score `setp.eq.f32` guards, and `sm_90`/`sm_90a` `red.global.add.v4.f32`), 31-bit dimension guards, and `Pr1Ctx` contracts (`M42_PR1_CUDA_OPS_CPU_PASS`).
 - **PTXAS Zero-Spill Gate (`ptxas 12.8 -O3`):** All 274 emitted PTX kernels (`147` `sm_80` + `116` `sm_90` + `11` `sm_90a` WGMMA) assemble with `0` bytes stack frame, `0` bytes spill stores, and `0` bytes spill loads.
-- **4-Tool `compute-sanitizer` and Finite-Checked Sampled CPU FP64 Oracle Gate:** `bench/ml/test_p1b_pure_aln_cert.aln` exercises every Pure-Alien PTX kernel family across all 5 suites (fail-closed on Hopper if either `cuda_pr1_ptx_sm90a` kernel fails to load).
+- **4-Tool `compute-sanitizer` and Finite-Checked Sampled CPU FP64 Oracle Gate:** `bench/ml/recsys_p1b/test_p1b_pure_aln_cert.aln` exercises every Pure-Alien PTX kernel family across all 5 suites (fail-closed on Hopper if either `cuda_pr1_ptx_sm90a` kernel fails to load).
   It validates non-constant patterned outputs against finite-checked sampled CPU FP64 oracles (`sdpa_full_bf16_d128 rel_l2=0.006376`, `gemm_acc_k128_sm90a rel_l2=0.003913`, packed `[T,H,D]` `hstu_sm90a` pipe4 and WS `mbarrier rel_l2=0.007509`) and checks `active_handles=0`.
   It passes eager-mode `memcheck`, `racecheck`, `initcheck`, and `synccheck` with `0/0/0/0` errors/hazards on both A100 and H100.
   It separately passes native `ALIEN_CERT_CG_PATCH=1` scratch-captured `PLAN_CG_PATCH` AdamW verification (`s1=1, s2=2, s3=3`, `replays=3`, `cg_patch_live=1`, bit-identical to eager) on both A100 and H100 (excluding the runtime's intentional `cuFuncGetParamInfo` end-of-parameter API probe from sanitizer `memcheck`).
 - **Matched Queued Async On-Device CUDA-Event Timing and Whole-Tensor Live Parity Gate:** Both Alien (`rt-plan-run-async` + scratch-captured `PLAN_CG_PATCH` + exact `PLAN_INFO` `dcap=0` and `drep = reps * trials` assertions + alternating SparseEmb fwd/bwd per rep + `ml.cuda_streams`) and PyTorch (`torch.cuda.Event`) queue all `reps` CUDA-Graph replays on-device before synchronizing.
   `trials`, `reps`, and `kernel_backend` are recorded per row.
-  [`bench/ml/bench_p1b_pure_aln_pt.py`](../../../bench/ml/bench_p1b_pure_aln_pt.py) (`--mode run_full`) is the standalone hashed orchestrator and scorecard generator:
+  [`bench/ml/recsys_p1b/bench_p1b_pure_aln_pt.py`](../../../bench/ml/recsys_p1b/bench_p1b_pure_aln_pt.py) (`--mode run_full`) is the standalone hashed orchestrator and scorecard generator:
   - Validates the manifest (`runner_sha256`, recomputed `source_manifest_sha256` and `closure_manifest_sha256`, plus disk hashes when in-tree), and symmetrically validates both Alien and PyTorch canonical cell sets before parity lookup or scoring.
   - Verifies dtypes, declared trial counts, positive finite timing samples (including Hopper supplemental WGMMA timings with `allow_nan=False` serialization), and finite parity.
   - Verifies whole-tensor float64 relative-L2 parity (including exact `f16` decode for `lt_acc_mlp_f16`) across all 54 cells plus the 3 Hopper packed `[T,H,D]` `hstu_sm90a` WGMMA outputs on identical binary inputs.

@@ -51,7 +51,7 @@ untouched per Pure-OSS P1-B certification scope rules (its line 550 historical p
       `50` synchronized iterations/round, `20,000` rows/table, 250 ms boost ramp). Any PyTorch arm error
       aborts the run immediately.
   - **S2-S5 Fused RecSys & 16-Bit Sequence Ops (`33` cells, `bench/ml/bench_a100_recsys_inproc.aln` vs
-    `bench/ml/bench_a100_recsys_pt.py`, orchestrated by `bench/ml/bench_p1b_b2e_recsys43_cert.py`):**
+    `bench/ml/bench_a100_recsys_pt.py`, orchestrated by `bench/ml/recsys_p1b/bench_p1b_b2e_recsys43_cert.py`):**
     Sharded cleanly into `dlrm_dcnv2` (`12` cells: DLRM `B=4096` + DCN-V2 `B=4096 D=512 L=4` infer/train
     in `f32`/`bf16`/`f16`; `dcnv2_b4096_d512_l4_train_f32` matches Alien's exact 10 parameter gradients
     with no `dx0`), `mmoe_hstu` (`8` cells: MMoE `B=4096 E=8 T=4` infer/train in `f32`/`bf16`/`f16` +
@@ -75,7 +75,7 @@ untouched per Pure-OSS P1-B certification scope rules (its line 550 historical p
   per-run `TORCHINDUCTOR_CACHE_DIR` (verified empty and active via
   `torch._inductor.runtime.cache_dir_utils.cache_dir()`) and creates/sets a fresh empty
   `TRITON_CACHE_DIR` before compilation. The deterministic transactional reducer
-  (`bench/ml/bench_p1b_b2e_recsys43_cert.py --mode reduce`, verified byte-identical under
+  (`bench/ml/recsys_p1b/bench_p1b_b2e_recsys43_cert.py --mode reduce`, verified byte-identical under
   `PYTHONHASHSEED=9999`) has the following main checks and omissions:
   - **Main checks enforced by `--mode reduce`:** verbatim shard JSON vs raw log match; pre- and post-JSON
     log scan rejecting error tokens and `[fallback]` (note: a `[fallback]` line would pass if it also
