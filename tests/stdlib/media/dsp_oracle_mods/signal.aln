@@ -1,0 +1,76 @@
+;;; tests/stdlib/media/dsp_oracle_mods/signal.aln -- YIN, convolution, resampling and spectral dumps for dsp_oracle_test.aln.
+
+(module dsp_oracle_mods.signal
+  (import ml.math_pure :as mp)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import dsp_oracle_mods.iir :only (okv okf okm gen wr))
+  (export dump-conv-resample dump-spectral)
+
+  ;; Harmonic tone sum_h (1/h) sin(2 pi h f i / sr + h).
+  (def- tone-at ((i i64) (f f64) (sr f64) (h i64) (nh i64) (acc f64)) -> f64
+    (if (fx> h nh)
+      acc
+      (tone-at i f sr (fx+ h 1) nh
+               (f64+ acc (f64* (f64/ 1.0 (f64 h)) (mp/sin (f64+ (f64/ (f64* (f64* (dc/dsp-two-pi) (f64* (f64 h) f)) (f64 i)) sr) (f64 h))))))))
+
+  ;; n samples of the harmonic tone.
+  (def- tone-loop ((dst !f64-vec) (i i64) (n i64) (f f64) (sr f64) (nh i64)) -> !f64-vec
+    (if (fx>= i n) dst (tone-loop (f64-vec-set dst i (tone-at i f sr 1 nh 0.0)) (fx+ i 1) n f sr nh)))
+
+  ;; YIN estimates for (f, sr, harmonics) triples in the Python order.
+  (def- yins ((cases (list (pair f64 (pair f64 i64)))) (acc (list f64))) -> f64-vec
+    (if (null cases)
+      (f64-vec-from-list (reverse acc))
+      (let* ((c (car cases)) (f (car c)) (sr (car (cdr c))) (nh (cdr (cdr c))))
+        (yins (cdr cases) (cons (okf (dsp/dsp-yin-pitch (tone-loop (f64-vec-make 4096 0.0) 0 4096 f sr nh) sr 60.0 2000.0 0.1) "yin") acc)))))
+
+  ;; Every (f, sr, nh) YIN case.
+  (def- yin-cases () -> (list (pair f64 (pair f64 i64)))
+    (append (yc (list 110.0 146.83 220.0 261.63 440.0 659.25 880.0 1000.0 1318.5 1661.22 1760.0) 48000.0 nil)
+            (yc (list 110.0 220.0 440.0 880.0 1760.0) 44100.0 nil)))
+
+  ;; Pure (1) and harmonic (6) cases for each frequency.
+  (def- yc ((fs (list f64)) (sr f64) (acc (list (pair f64 (pair f64 i64))))) -> (list (pair f64 (pair f64 i64)))
+    (if (null fs) (reverse acc) (yc (cdr fs) sr (cons (cons (car fs) (cons sr 6)) (cons (cons (car fs) (cons sr 1)) acc)))))
+
+  ;; Writes convolution and resampling dumps.
+  (def dump-conv-resample ((td str)) -> bool !fs
+    (let* ((a (gen 20000 11)) (b (gen 3001 12))
+           (big (gen 200000 13)) (ir (f64-vec-scale (gen 16384 14) 0.01))
+           (x44 (gen 44100 15))
+           (s1k (okv (dsp/dsp-osc-sine 1000.0 44100.0 44100 0.0) "s1k")))
+      (and (wr td "conv_full.bin" (okv (dsp/dsp-fft-convolve a b) "cf"))
+           (wr td "conv_direct.bin" (okv (dsp/dsp-convolve-direct a b) "cd"))
+           (wr td "conv_same.bin" (okv (dsp/dsp-fft-convolve-mode a b 'same) "cs"))
+           (wr td "conv_valid.bin" (okv (dsp/dsp-fft-convolve-mode a b 'valid) "cv"))
+           (wr td "conv_big.bin" (okv (dsp/dsp-fft-convolve big ir) "cb"))
+           (wr td "rs_160_147.bin" (okv (dsp/dsp-resample-poly-scipy x44 160 147) "r1"))
+           (wr td "rs_147_160.bin" (okv (dsp/dsp-resample-poly-scipy x44 147 160) "r2"))
+           (wr td "rs_3_1.bin" (okv (dsp/dsp-resample-poly-scipy x44 3 1) "r3"))
+           (wr td "rs_1_3.bin" (okv (dsp/dsp-resample-poly-scipy x44 1 3) "r4"))
+           (wr td "rshq_160_147.bin" (okv (dsp/dsp-resample-poly x44 160 147) "r5"))
+           (wr td "rshq_3_1.bin" (okv (dsp/dsp-resample-poly x44 3 1) "r6"))
+           (wr td "rshq_sine.bin" (okv (dsp/dsp-resample-poly s1k 160 147) "r7")))))
+
+  ;; Writes spectral, pitch and loudness dumps.
+  (def dump-spectral ((td str)) -> bool !fs
+    (let* ((y (gen 22050 16))
+           (fb (okm (dsp/dsp-mel-filterbank 22050.0 2048 128 0.0 11025.0 nil t) "fb"))
+           (fbh (okm (dsp/dsp-mel-filterbank 16000.0 400 26 20.0 8000.0 t nil) "fbh"))
+           (st (okm (dsp/dsp-stft-power y 2048 512) "st"))
+           (mel (okm (dsp/dsp-mel-spectrogram y 22050.0 2048 512 128 0.0 11025.0 nil) "mel"))
+           (db (okm (dsp/dsp-power-to-db mel 1.0 1.0e-10 80.0) "db"))
+           (mf (okm (dsp/dsp-mfcc y 22050.0 20 2048 512 128) "mfcc"))
+           (ln (f64-vec-scale (gen 96000 17) 0.3))
+           (s997 (okv (dsp/dsp-osc-sine 997.0 48000.0 144000 0.0) "s997")))
+      (and (wr td "melfb.bin" (dsp/dsp-frames-data fb))
+           (wr td "melfb_htk.bin" (dsp/dsp-frames-data fbh))
+           (wr td "stft_power.bin" (dsp/dsp-frames-data st))
+           (wr td "mel.bin" (dsp/dsp-frames-data mel))
+           (wr td "mel_db.bin" (dsp/dsp-frames-data db))
+           (wr td "mfcc.bin" (dsp/dsp-frames-data mf))
+           (wr td "yin.bin" (yins (yin-cases) nil))
+           (wr td "lufs.bin" (f64-vec-from-list (list (okf (dsp/dsp-lufs ln 48000.0) "l1") (okf (dsp/dsp-lufs ln 44100.0) "l2")
+                                                      (okf (dsp/dsp-lufs s997 48000.0) "l3")))))))
+)

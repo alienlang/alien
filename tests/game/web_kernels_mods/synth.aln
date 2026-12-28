@@ -1,0 +1,59 @@
+;;; tests/game/web_kernels_mods/synth.aln -- Synth sequencer goldens for test_web_kernels.aln.
+
+(module web_kernels_mods.synth
+  (import game.web_synth :as sy)
+  (import game.web_mem :as m)
+  (import web_kernels_mods.frame :only (chk-eq slots-rev nan))
+  (export test-synth)
+
+  ;; -- Synth sequencer --
+  ;; Parameter changes of the last call as (id value ...).
+  (def- changes ((p int) (n i64)) -> (list any) !ffi
+    (reverse (slots-rev p 256 0 (fx* n 2) nil)))
+
+  ;; Next cue voice after n cues.
+  (def- voice-after ((p int) (n i64)) -> i64 !ffi
+    (if (fx= n 0) (m/ru p 68) (progn (sy/sy-cue p 440.0 0.1 0.5 0.5 0.5) (voice-after p (fx- n 1)))))
+
+  ;; Lead phase step of the next arpeggio note moved by k semitones, relative to the unmoved 110 Hz note.
+  (def- lead-ratio ((p int) (k f64)) -> f64 !ffi
+    (sy/sy-init p 48000.0)
+    (sy/sy-music p 1)
+    (sy/sy-patch p (nan) (nan) (nan) k (nan))
+    (sy/sy-tick p 128)
+    (f64/ (m/rd p 296) (f64/ 110.0 48000.0)))
+
+  ;; True when a and b differ by less than 1e-12.
+  (def- near? ((a f64) (b f64)) -> bool
+    (and (f64< (f64- a b) 1.0e-12) (f64< (f64- b a) 1.0e-12)))
+
+  ;; Sequencer messages, timers and the one-shot cue render.
+  (def test-synth ((p int)) -> i64 (!ffi !try)
+    (chk-eq "init" (changes p (sy/sy-init p 48000.0)) (list 128.0 0.48 129.0 0.55 130.0 0.06 131.0 0.02 132.0 0.5 133.0 0.06))
+    (chk-eq "cue" (changes p (sy/sy-cue p 480.0 0.1 0.5 0.5 1.0)) (list 128.0 0.5 129.0 0.5 0.0 0.01 64.0 1.0 1.0 0.014979999999999999 65.0 0.45))
+    (chk-eq "defaults" (changes p (sy/sy-cue p (nan) 0.0 (nan) 0.0 (nan)))
+            (list 128.0 0.5 129.0 0.55 2.0 0.006875 66.0 0.5 3.0 0.010298749999999999 67.0 0.225))
+    (chk-eq "voice times" (list (m/ru p 0) (m/ru p 4) (m/ru p 8) (m/ru p 12)) (list 4800 4800 6720 6720))
+    (chk-eq "still sounding" (sy/sy-tick p 4799) 0)
+    (chk-eq "release" (changes p (sy/sy-tick p 1)) (list 64.0 0.0 65.0 0.0))
+    (chk-eq "cue clamps" (changes p (sy/sy-cue p 9000.0 9.0 9.0 9.0 9.0))
+            (list 128.0 0.92 129.0 0.95 4.0 0.08333333333333333 68.0 1.0 5.0 0.12483333333333334 69.0 0.45))
+    (chk-eq "longest cue" (m/ru p 16) 38400)
+    (sy/sy-init p 48000.0)
+    (chk-eq "voices wrap after 14" (list (voice-after p 7) (voice-after p 1)) (list 14 0))
+    (chk-eq "transpose" (list (near? (lead-ratio p 12.0) 2.0) (near? (lead-ratio p -12.0) 0.5) (near? (lead-ratio p 7.0) 1.4983070768766815)) (list t t t))
+    (sy/sy-init p 48000.0)
+    (chk-eq "music off" (changes p (sy/sy-music p 0)) (list 80.0 0.0 81.0 0.0))
+    (chk-eq "music on" (list (sy/sy-music p 1) (m/ru p 72)) (list 0 1))
+    (chk-eq "first step" (changes p (sy/sy-tick p 128))
+            (list 128.0 0.44 129.0 0.55 16.0 0.0022916666666666667 80.0 0.22 17.0 0.0011458333333333333 81.0 0.26))
+    (chk-eq "step time at 118 bpm" (list (m/ru p 84) (sy/sy-tick p 12202) (m/ru p 84) (sy/sy-tick p 1) (m/ru p 80)) (list 12203 0 1 6 2))
+    (chk-eq "shimmer" (changes p (sy/sy-mutator p 3)) (list 128.0 0.82 129.0 0.35 18.0 0.010901041666666667 82.0 0.42 19.0 0.016333125 83.0 0.34))
+    (chk-eq "same generation" (list (sy/sy-mutator p 3) (m/ru p 64) (sy/sy-mutator p -1) (m/ru p 76)) (list 0 10560 0 0))
+    (chk-eq "shimmer release" (list (sy/sy-tick p 10559) (changes p (sy/sy-tick p 1))) (list 0 (list 82.0 0.0 83.0 0.0)))
+    (chk-eq "patch" (list (changes p (sy/sy-patch p 999.0 0.05 (nan) 11.5 -1.0)) (m/rd p 96) (m/rd p 112) (m/rd p 120) (m/rd p 128))
+            (list (list 128.0 0.15 129.0 0.55) 220.0 0.55 12.0 0.0))
+    (chk-eq "render cue" (changes p (sy/sy-render-cue p 14 0.5 48000.0))
+            (list 128.0 0.52 129.0 0.48 130.0 0.08 131.0 0.015 132.0 0.55 133.0 0.08 0.0 0.004583333333333333 64.0 1.0
+                  1.0 0.006865833333333333 65.0 0.55)))
+)

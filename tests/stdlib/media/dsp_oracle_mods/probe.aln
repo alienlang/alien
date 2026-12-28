@@ -1,0 +1,21 @@
+;;; tests/stdlib/media/dsp_oracle_mods/probe.aln -- Python interpreter probe for dsp_oracle_test.aln.
+
+(module dsp_oracle_mods.probe
+  (import sh :as sh)
+  (export find-python)
+
+  ;; Returns the first candidate interpreter that imports numpy and scipy.signal, else nil.
+  (def- probe-python ((cands (list str))) -> (? str) (!fs-ro !exec)
+    (if (null cands)
+      nil
+      (let ((p (car cands)))
+        (if (and (fx> (len p) 0) (sh/exec-p p) (fx= (at (sh/exec-cmd (list p "-c" "import numpy, scipy.signal") "") 0) 0))
+          p
+          (probe-python (cdr cands))))))
+
+  ;; Python with numpy + scipy: ALIEN_PYTHON_BIN first, then python3 on PATH, then /usr/bin/python3.
+  (def find-python () -> (? str) (!fs-ro !exec)
+    (let* ((env-py (sh/getenv "ALIEN_PYTHON_BIN")) (path-py (sh/which "python3")))
+      (probe-python (append (if (and (stringp env-py) (fx> (len env-py) 0)) (list env-py) nil)
+                            (append (if (and (stringp path-py) (fx> (len path-py) 0)) (list path-py) nil) (list "/usr/bin/python3"))))))
+)

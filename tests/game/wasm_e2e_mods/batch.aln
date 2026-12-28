@@ -1,0 +1,40 @@
+;;; tests/game/wasm_e2e_mods/batch.aln -- Games batch spec builder for test_games_wasm_e2e.aln.
+
+(module wasm_e2e_mods.batch
+  (export build-games-batch)
+
+  ;; Build JSON command batch verifying Games #1-#9, flagship ghost racing, Void Sentinel hotReload, Aether 600-tick, and cross-ISA.
+  (def build-games-batch () -> str
+    (let* ((lv "\"livec\":\"build/games-site/assets/alien_games_livec.wasm\"")
+           (nd-pre "[\"(progn (set-param 0 240.0) (set-param 1 0.65) (set-param 3 240.0) (set-param 7 2.0))\",\"(progn (set-param 0 920.0) (set-param 1 0.88) (set-param 9 0.90) (set-param 3 340.0))\",\"(let ((t (tel 0))) (progn (set-param 4 (* 240.0 (sin (* t 0.05)))) (set-param 12 220.0) (set-param 14 2.4)))\",\"(let ((t (tel 0))) (progn (set-param 5 0.14) (set-param 7 3.0) (if (> (sin (* t 0.14)) 0.96) (spawn 1 0 (+ 90.0 (* 180.0 (+ 0.5 (* 0.5 (sin t))))) 110.0 0.0 40.0 0.0) 0.0)))\",\"(progn (set-param 0 250.0) (set-param 1 0.85) (spawn 2 0 180.0 240.0 0.0 20.0 0.0))\"]")
+           (sg-pre "[\"(progn (set-param 3 16.0) (set-param 8 0.20) (set-param 9 250.0) (set-param 11 2.0))\",\"(progn (set-param 5 6.0) (set-param 6 76.0) (set-param 12 9.5) (set-param 3 12.0))\",\"(progn (set-param 7 280.0) (set-param 2 290.0) (set-param 4 640.0) (set-param 11 2.5))\",\"(let ((t (tel 0))) (progn (set-param 0 128.0) (set-param 10 10.0) (set-param 3 18.0) (set-param 5 4.0) (if (> (sin (* t 0.25)) 0.92) (spawn 2 0 (+ 20.0 (* 320.0 (+ 0.5 (* 0.5 (sin t))))) 34.0 0.0 0.0 0.0) 0.0)))\"]")
+           (kd-pre "[\"(progn (set-param 0 0.06) (set-param 7 2.0) (set-param 6 2.0))\",\"(progn (set-param 1 1.10) (set-param 4 24.0) (set-param 3 1.0))\",\"(progn (set-param 2 3.5) (set-param 3 0.9) (set-param 4 20.0) (set-param 8 2.5))\",\"(progn (set-param 10 2.0) (set-param 6 3.0) (spawn 2 0 5.0 8.0 0.0 0.0 0.0))\"]")
+           (td-pre "[\"(progn (set-param 0 6.5) (set-param 1 210.0) (set-param 4 5.0) (set-param 8 2.2))\",\"(progn (set-param 0 3.2) (set-param 1 330.0) (set-param 2 65.0) (set-param 15 2.4))\",\"(progn (set-param 0 4.5) (set-param 3 4.5) (set-param 5 24.0) (set-param 12 100.0))\",\"(progn (set-param 5 88.0) (set-param 7 40.0) (set-param 8 (+ 1.5 (* 0.8 (sin (* (tel 0) 0.1))))) (set-param 11 4.0))\"]")
+           (td-tap "{\"keysDown\":0,\"keysPressed\":0,\"ptrX\":144,\"ptrY\":258,\"ptrFlags\":1,\"vw\":360,\"vh\":640,\"touches\":[{\"id\":1,\"phase\":1,\"coalesced\":0,\"x\":144,\"y\":258}]}")
+           (lock-games (list "plasma_rift" "hyperion_3d" "aether_drift_3d" "void_sentinel_3d"
+                             "saucer_breaker" "nebula_drop" "swarm_gliese" "kepler_dash" "titan_defense"))
+           (lock-cmds (build-lock45-cmds lock-games (strbuf-new 1024))))
+      (cat "["
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games/saucer_breaker.wasm\",\"id\":\"saucer_breaker\",\"seed\":20261209,\"ticks\":300,\"pat\":\"sb300\",\"replay\":true,\"sbCoreChecks\":true},"
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games/nebula_drop.wasm\",\"id\":\"nebula_drop\",\"ticks\":240,\"pat\":\"nd240\",\"restoreTicks\":60,\"restorePat\":\"nd60\"," lv ",\"presets\":" nd-pre ",\"mutGen\":11},"
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games/swarm_gliese.wasm\",\"id\":\"swarm_gliese\",\"ticks\":180,\"pat\":\"sg180\",\"restoreTicks\":45,\"restorePat\":\"sg45\"," lv ",\"presets\":" sg-pre ",\"mutGen\":21},"
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games/kepler_dash.wasm\",\"id\":\"kepler_dash\",\"ticks\":150,\"pat\":\"kd150\",\"restoreTicks\":30,\"restorePat\":\"kd30\"," lv ",\"presets\":" kd-pre ",\"mutGen\":31,\"bigTouch\":true},"
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games/titan_defense.wasm\",\"id\":\"titan_defense\",\"ticks\":180,\"pat\":\"td180\",\"tap\":" td-tap ",\"restoreTicks\":60,\"rawSnapRestore\":true," lv ",\"presets\":" td-pre ",\"runEachPreset\":true,\"mutGen\":10},"
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/plasma_rift/plasma_rift.wasm\",\"id\":\"plasma_rift\",\"seed\":20261210,\"ticks\":120,\"pat\":\"flag120\",\"restoreTicks\":1,\"ghost\":true,\"countOps\":true,\"setParamMax\":true},"
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/hyperion_3d/hyperion_3d.wasm\",\"id\":\"hyperion_3d\",\"seed\":20263000,\"ticks\":120,\"pat\":\"flag120\",\"restoreTicks\":1,\"ghost\":true,\"countOps\":true,\"setParamMax\":true},"
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/void_sentinel_3d/void_sentinel_3d.wasm\",\"id\":\"void_sentinel_3d\",\"seed\":90210,\"ticks\":15,\"pat\":\"vs15\",\"vsHotReload\":true},"
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/aether_drift_3d/aether_drift_3d.wasm\",\"id\":\"aether_drift_3d\",\"seed\":2049,\"ticks\":0,\"pat\":\"td180\"," lv ",\"presets\":[\"(progn (set-param 0 1.75) (set-param 2 1.4))\"],\"mutGen\":1,\"aether600\":true},"
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/plasma_rift/plasma_rift.wasm\",\"id\":\"plasma_rift\",\"seed\":20261211,\"ticks\":60,\"pat\":\"xisa60\"},"
+           "{\"op\":\"verify_game\",\"wasm\":\"build/games-site/hyperion_3d/hyperion_3d.wasm\",\"id\":\"hyperion_3d\",\"seed\":20261211,\"ticks\":60,\"pat\":\"xisa60\"}"
+           lock-cmds "]")))
+
+  ;; Append 45-tick lockstep verify_game commands for all 9 site games.
+  (def- build-lock45-cmds ((gs (list str)) (sb !strbuf)) -> str
+    (if (null gs)
+      (strbuf-to-str sb)
+      (let* ((id (car gs))
+             (c-ops (if (equal id "void_sentinel_3d") ",\"countOps\":true" ""))
+             (cmd (cat ",{\"op\":\"verify_game\",\"wasm\":\"build/games-site/" id "/" id ".wasm\",\"id\":\"" id
+                       "\",\"seed\":133742,\"vw\":360,\"vh\":560,\"ticks\":45,\"pat\":\"lock45\"" c-ops "}")))
+        (build-lock45-cmds (cdr gs) (strbuf-push-str! sb cmd)))))
+)

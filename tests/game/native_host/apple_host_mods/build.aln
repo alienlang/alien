@@ -1,0 +1,46 @@
+;;; tests/game/native_host/apple_host_mods/build.aln -- Tree paths and target builds of both leaves and the native game object.
+
+(module apple_host_mods.build
+  (import sh :as sh)
+  (export leaf swift pin step build-leaf build-all build-games)
+
+  (def leaf () -> str "ext/game/native/ag_apple_host_s.als")
+
+  (def swift () -> str "ext/game/ios/DemoApp/AlienGamesMetalApp.swift")
+
+  ;; Last line of the driver.
+  (def pin () -> str "APPLE_OK lists=1574 vertices=747096")
+
+  ;; Run a build step. Print its output and return false on failure.
+  (def step ((what str) (argv (list str))) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 120 nil argv "")))
+      (or (fx= (at r 0) 0) (progn (print (cat "[FAIL] apple_host_test " what ":\n" (at r 1) (at r 2))) nil))))
+
+  ;; Compile the leaf from src for a target, with its header beside the object.
+  (def build-leaf ((wd str) (src str) (tgt str) (stem str)) -> bool (!io !fs-ro !exec)
+    (step (cat "leaf " stem " for " tgt)
+          (list "build/alien" "--target" tgt "-O2" "--verify-ir" "--hidden" "--allow-fp-simd"
+                "--allow-extern-leaf" "ag_agdl_validate_hdr:4:gpr,ag_agdl_cmd_bytes:1:gpr"
+                "--file" src "--out-obj" (cat wd "/" stem ".o") "--emit-header" (cat wd "/" stem ".h"))))
+
+  ;; Compile the display list leaf, whose signatures the linker checks.
+  (def- build-agdl ((wd str) (tgt str) (stem str)) -> bool (!io !fs-ro !exec)
+    (step (cat "ag_agdl_s for " tgt)
+          (list "build/alien" "--alien-s" "--target" tgt "-O2" "--verify-ir" "--hidden" "--emit-leaf-sigs"
+                "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" (cat wd "/" stem ".o"))))
+
+  ;; Build both leaves for each target.
+  (def build-all ((wd str) (tgts (list str))) -> bool (!io !fs-ro !exec)
+    (or (null tgts)
+        (and (build-leaf wd (leaf) (car tgts) (cat "leaf_" (car tgts))) (build-agdl wd (car tgts) (cat "agdl_" (car tgts)))
+             (build-all wd (cdr tgts)))))
+
+  ;; Compile the native game object, whose generated header declares the pthread bridge that Swift calls.
+  (def build-games ((wd str)) -> bool (!io !fs-ro !exec)
+    (step "game object"
+          (list "build/alien" "-Os" "--target" "x86-64-linux" "--lib" "--caps" "ffi" "--lib-dir" "lib"
+                "--lib-dir" "ext/game/ios/DemoApp" "--lib-dir" "examples/games/hyperion_3d"
+                "--lib-dir" "examples/games/aether_drift_3d" "--lib-dir" "examples/games/void_sentinel_3d"
+                "--file" "examples/games/hyperion_3d/hyperion_3d_native.aln"
+                "--out-obj" (cat wd "/games.o") "--emit-header" (cat wd "/games.h"))))
+)

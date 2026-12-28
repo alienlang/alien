@@ -1,0 +1,93 @@
+;;; tests/game/web_kernels_mods/frame.aln -- Frame staging and display-list builders for test_web_kernels.aln.
+
+(module web_kernels_mods.frame
+  (import game.web_canvas :as cv)
+  (import game.web_mem :as m)
+  (export chk-eq buf op-word slots-rev draw take h ink tri tri-tags count-of sorted-tags depth-tris repeat nan)
+
+  ;; Fail with what was got and what was expected.
+  (def chk-eq ((what str) (got any) (want any)) -> i64 !try
+    (if (equal got want) 0 (error (cat "FAIL " what ": got " (str got) " want " (str want)))))
+
+  ;; Zeroed native buffer of n bytes.
+  (def buf ((n i64)) -> int !ffi
+    (let ((p (ffi-alloc-buf n)))
+      (m/zero-words p 0 n)
+      p))
+
+  ;; -- Canvas2D display lists --
+  ;; Header word of a record.
+  (def op-word ((op i64) (a i64) (b i64)) -> i64
+    (fxor op (fxor (fxshl a 8) (fxshl b 16))))
+
+  ;; Write the words (i64) and binary32 floats (f64) of xs at p + o and return the end offset.
+  (def- put-words ((p int) (o i64) (xs (list any))) -> i64 !ffi
+    (if (null xs)
+      o
+      (progn (if (fixnump (car xs)) (m/wi p o (car xs)) (m/wf p o (car xs)))
+             (put-words p (fx+ o 4) (cdr xs)))))
+
+  ;; Write records from offset 40 on and return the frame length.
+  (def- put-recs ((p int) (o i64) (recs (list any))) -> i64 !ffi
+    (if (null recs) o (put-recs p (put-words p o (car recs)) (cdr recs))))
+
+  ;; The k-th f64 slots from i to n of a list at p + base, reversed onto acc.
+  (def slots-rev ((p int) (base i64) (i i64) (n i64) (acc (list any))) -> (list any) !ffi
+    (if (fx>= i n) acc (slots-rev p base (fx+ i 1) n (cons (m/rd p (fx+ base (fxshl i 3))) acc))))
+
+  ;; All parts of the planned display list, reversed.
+  (def- list-rev ((p int) (sc int) (mode i64) (vw i64) (vh i64) (acc (list any))) -> (list any) !ffi
+    (let ((n (cv/cv-next p sc mode vw vh)))
+      (if (fx= n 0) acc (list-rev p sc mode vw vh (slots-rev sc 263232 0 n acc)))))
+
+  ;; Display list of recs in mode on a 100 x 50 view, planning at most cc records.
+  (def draw ((p int) (sc int) (mode i64) (cc i64) (recs (list any))) -> (list any) !ffi
+    (let ((n (put-recs p 40 recs)))
+      (cv/cv-plan p n cc mode sc)
+      (reverse (list-rev p sc mode 100 50 nil))))
+
+  ;; The first n elements of xs.
+  (def take ((xs (list any)) (n i64)) -> (list any)
+    (if (or (null xs) (fx= n 0)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+  ;; Entry header slot.
+  (def h ((op i64) (n i64)) -> f64
+    (f64 (fx+ (fx* 16 op) n)))
+
+  ;; Opaque color entry; stroke? picks the outline style.
+  (def ink ((stroke f64) (rgba f64)) -> (list any)
+    (list (h 15 4) stroke rgba 1.0 3.0))
+
+  ;; Triangle record with x0 = tag, depth z and color rgba.
+  (def tri ((a i64) (z i64) (tag f64) (rgba i64)) -> (list any)
+    (list (op-word 5 a z) tag 0.0 1.0 2.0 3.0 4.0 rgba))
+
+  ;; First point of every triangle entry (op 25), in order.
+  (def tri-tags ((xs (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((null xs) (reverse acc))
+      ((f64= (car xs) 406.0) (tri-tags (cdr xs) (cons (car (cdr xs)) acc)))
+      (t (tri-tags (cdr xs) acc))))
+
+  ;; Number of slots equal to v.
+  (def count-of ((v f64) (xs (list any)) (n i64)) -> i64
+    (if (null xs) n (count-of v (cdr xs) (if (f64= (car xs) v) (fx+ n 1) n))))
+
+  ;; Depth-sorted reference order of n triangles whose depth grows with 7i mod 19: far first, stable.
+  (def sorted-tags ((d i64) (i i64) (n i64) (acc (list any))) -> (list any)
+    (cond
+      ((fx< d 0) (reverse acc))
+      ((fx>= i n) (sorted-tags (fx- d 1) 0 n acc))
+      (t (sorted-tags d (fx+ i 1) n (if (fx= (fxmod (fx* i 7) 19) d) (cons (f64 i) acc) acc)))))
+
+  ;; Triangles i to n with depths of a scrambled cycle.
+  (def depth-tris ((i i64) (n i64)) -> (list any)
+    (if (fx>= i n) nil (cons (tri 0 (fx+ (fx* (fxmod (fx* i 7) 19) 255) 1) (f64 i) 4294967295) (depth-tris (fx+ i 1) n))))
+
+  ;; n copies of x.
+  (def repeat ((x any) (n i64)) -> (list any)
+    (if (fx= n 0) nil (cons x (repeat x (fx- n 1)))))
+
+  ;; Quiet NaN.
+  (def nan () -> f64 (f32-bits->f64 2143289344))
+)
