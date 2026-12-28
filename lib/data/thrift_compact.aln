@@ -355,10 +355,6 @@
   (def- rem-cap ((cap-rem i64) (need i64) (prev-b i64) (sb-len i64)) -> i64
     (if (fx>= cap-rem need) cap-rem (fx- 67108864 (fx+ prev-b sb-len))))
 
-  ;; Copies FEntry values into a flat vector aligned with packed index slots.
-  (def- fill-vs ((es FEntry) (i i64) (vs (!vec Compact))) -> (vec Compact)
-    (match es ((FENil) vs) ((FECons _ v rest) (fill-vs rest (fx+ i 1) (vec-set vs i v)))))
-
   ;; Tail-recursive max-heap sift-down for in-place O(n log n) heapsort on packed field-ID keys.
   (def- sift-down ((pks !i64-vec) (root i64) (end i64)) -> !i64-vec
     (let ((left (fx+ (fxshl root 1) 1)))
@@ -377,13 +373,13 @@
       (t (let* ((last (fx- end 1)) (k0 (i64-vec-ref pks 0)) (kl (i64-vec-ref pks last)))
            (heap-sort (sift-down (i64-vec-set (i64-vec-set pks 0 kl) last k0) 0 last) 0 last nil)))))
 
-  ;; Packs valid i16 field IDs with their value indices and sorts ascending in place (nil ok on invalid ID).
-  (def- fill-sort-pks ((es FEntry) (i i64) (n i64) (pks !i64-vec)) -> (values bool i64-vec)
+  ;; Packs valid i16 field IDs with their value indices, fills value slots in one walk, and sorts ascending in place (nil ok on invalid ID).
+  (def- fill-sort-pks-vs ((es FEntry) (i i64) (n i64) (pks !i64-vec) (vs (!vec Compact))) -> (values bool i64-vec (vec Compact))
     (match es
-      ((FENil) (values t (heap-sort pks (fx- (fxshr n 1) 1) n t)))
-      ((FECons id _ rest)
-       (if (or (fx< id -32768) (fx> id 32767)) (values nil pks)
-         (fill-sort-pks rest (fx+ i 1) n (i64-vec-set pks i (fxor (fxshl (fx+ id 32768) 24) i)))))))
+      ((FENil) (values t (heap-sort pks (fx- (fxshr n 1) 1) n t) vs))
+      ((FECons id v rest)
+       (if (or (fx< id -32768) (fx> id 32767)) (values nil pks vs)
+         (fill-sort-pks-vs rest (fx+ i 1) n (i64-vec-set pks i (fxor (fxshl (fx+ id 32768) 24) i)) (vec-set vs i v))))))
 
   ;; Returns the Thrift compact type tag for a non-Flag struct field value, or 0 if invalid.
   (def- field-tag ((v Compact)) -> i64
@@ -400,9 +396,9 @@
         ((fx= n 0) (values (FZero) nil))
         ((fx> n 65536) (values nil "thrift compact: invalid type or width"))
         (t (let ((es (map-fold fold-entry (FENil) m)))
-             (bind ((ok bool) (pks i64-vec)) (fill-sort-pks es 0 n (i64-vec-make n 0))
+             (bind ((ok bool) (pks i64-vec) (vs (vec Compact))) (fill-sort-pks-vs es 0 n (i64-vec-make n 0) (vec-make n (Missing)))
                (if ok
-                 (values (FPkv pks (fill-vs es 0 (vec-make n (Missing))) 0 n 0 d) nil)
+                 (values (FPkv pks vs 0 n 0 d) nil)
                  (values nil "thrift compact: invalid type or width"))))))))
 
   ;; ---------------------------------------------------------------------------

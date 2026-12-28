@@ -175,6 +175,56 @@
 (def- nested-struct ((n i64) (leaf c/Compact)) -> c/Compact
   (if (fx<= n 0) leaf (nested-struct (fx- n 1) (c/Fields (put (map) 1 leaf)))))
 
+;; Builds an n-entry struct map with consecutive field IDs start .. start+n-1, all Flag true.
+(def- struct-map ((start i64) (n i64) (m (map i64 c/Compact))) -> (map i64 c/Compact)
+  (if (fx<= n 0) m (struct-map (fx+ start 1) (fx- n 1) (put m start (c/Flag t)))))
+
+;; Pins the exact error text for out-of-range field IDs: just outside both i16 ends,
+;; far outside, and good fields sitting next to several bad IDs in two insertion orders.
+(def- bad-id-text? () -> bool
+  (let* ((fwd (put (put (put (put (map) 1 (c/Number 5 42)) 32768 (c/Flag t)) -32769 (c/Flag nil)) 65536 (c/Flag t)))
+         (rev (put (put (put (put (map) 65536 (c/Flag t)) -32769 (c/Flag nil)) 32768 (c/Flag t)) 1 (c/Number 5 42))))
+    (and (match (c/encode (c/Fields (put (map) 32768 (c/Flag t))))
+           ((r/Err e) (equal e "thrift compact: invalid type or width")) (_ nil))
+         (match (c/encode (c/Fields (put (map) -32769 (c/Flag t))))
+           ((r/Err e) (equal e "thrift compact: invalid type or width")) (_ nil))
+         (match (c/encode (c/Fields (put (map) 100000 (c/Flag t))))
+           ((r/Err e) (equal e "thrift compact: invalid type or width")) (_ nil))
+         (match (c/encode (c/Fields (put (map) -100000 (c/Flag t))))
+           ((r/Err e) (equal e "thrift compact: invalid type or width")) (_ nil))
+         (match (c/encode (c/Fields fwd))
+           ((r/Err e) (equal e "thrift compact: invalid type or width")) (_ nil))
+         (match (c/encode (c/Fields rev))
+           ((r/Err e) (equal e "thrift compact: invalid type or width")) (_ nil))
+         (r/ok-p (c/encode (c/Fields (put (map) -32768 (c/Flag t))))))))
+
+;; Pins ordering: the bad-ID error wins over a depth/value budget error in another field.
+;; Alone the nested value fails with "invalid value or budget", so the pinned ID text
+;; would change if value or depth checks ran before the ID walk.
+(def- bad-id-beats-value? () -> bool
+  (and (match (c/encode (nested-struct 64 (c/Fields (put (map) 1 (c/Number 5 1)))))
+         ((r/Err e) (equal e "thrift compact: invalid value or budget")) (_ nil))
+       (match (c/encode (c/Fields (put (put (map) 1 (nested-struct 64 (c/Fields (put (map) 1 (c/Number 5 1))))) 40000 (c/Flag t))))
+         ((r/Err e) (equal e "thrift compact: invalid type or width")) (_ nil))))
+
+;; Pins ordering at the depth limit: a bad ID inside the innermost struct still
+;; reports the ID error text, not the depth error text.
+(def- bad-id-beats-depth? () -> bool
+  (match (c/encode (nested-struct 64 (c/Fields (put (map) 32768 (c/Flag t)))))
+    ((r/Err e) (equal e "thrift compact: invalid type or width")) (_ nil)))
+
+;; Pins the exact 65536-field boundary: every i16 ID encodes and round trips,
+;; while one more field (which must also leave the i16 range) rejects with the exact text.
+(def- field-count-limit? () -> bool
+  (and (match (c/encode (c/Fields (struct-map -32768 65536 (map))))
+         ((r/Ok w) (match (c/decode w)
+                    ((r/Ok v) (and (match (c/field v -32768) ((c/Flag b) b) (_ nil))
+                                     (match (c/field v 32767) ((c/Flag b) b) (_ nil))))
+                    (_ nil)))
+         (_ nil))
+       (match (c/encode (c/Fields (struct-map -32768 65537 (map))))
+         ((r/Err e) (equal e "thrift compact: invalid type or width")) (_ nil))))
+
 ;; Checks encoder rejection of out-of-range field IDs, integer widths, invalid tags, and depth overflow.
 (def- enc-rejects? () -> bool
   (and (r/err-p (c/encode (c/Fields (put (map) 32768 (c/Flag t)))))
@@ -277,6 +327,10 @@
     ((not (prefix?)) "FAIL: prefix decoding")
     ((not (rejects?)) "FAIL: malformed input rejection")
     ((not (enc-rejects?)) "FAIL: encoder boundary and limit rejection")
+    ((not (bad-id-text?)) "FAIL: exact bad field ID error text")
+    ((not (bad-id-beats-value?)) "FAIL: bad ID beats value error")
+    ((not (bad-id-beats-depth?)) "FAIL: bad ID beats depth error")
+    ((not (field-count-limit?)) "FAIL: 65536 field count boundary")
     ((not (wasm-stack-enc?)) "FAIL: Wasm32 O(1)-stack Seq/Assoc encoding")
     ((not (wasm-stack-dec?)) "FAIL: Wasm32 O(1)-stack deep map/list/struct decoding")
     (t "ALL_TESTS_PASSED")))
