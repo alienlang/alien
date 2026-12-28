@@ -1,18 +1,14 @@
-;;; Portable Metal footprint, statistics and argmax leaves.
+;;; Portable footprint leaf of ampk_metal.m.
 
 (struct-layout M3U16 (v u16))
 (struct-layout M3U32 (v u32))
 (struct-layout M3U64 (v u64))
-;; ext/ml_mobile/include/ampk_metal.h ampk_metal_qual_entry (120 B, LP64) - fields consumed by probe/stats.
+;; ext/ml_mobile/include/ampk_metal.h ampk_metal_qual_entry (120 B, LP64) - fields consumed by the probes.
 (struct-layout M3QualEnt
   (p0 u64) (p1 u64) (p2 u64) (msl_hash u64) (p4 u64) (allowance u64)
   (profile u32) (fam u32) (p7 u64)
   (idaz u8) (tiny u8) (cdaz u8) (dsgn u8) (fsgn u8) (fp0 u8) (fp1 u8) (fp2 u8)
   (e0 u64) (e1 u64) (e2 u64) (e3 u64) (e4 u64) (e5 u64))
-;; ext/ml_mobile/include/ampk_metal.h ampk_metal_open_stats (104 B).
-(struct-layout M3OpenStats
-  (active u32) (profile u32) (reason u32) (obj_c u32) (residual u64) (pad0 u64)
-  (g0 u64) (g1 u64) (g2 u64) (g3 u64) (o0 u64) (o1 u64) (o2 u64) (o3 u64) (allowance u64))
 ;; ext/ml_mobile/include/ampk_metal_abi.h ampk_mtl_op_args (144 B).
 (struct-layout M3OpArgs
   (status_off u64) (in0_off u64) (in1_off u64) (out_off u64)
@@ -56,36 +52,3 @@
   (let ((lim i64 (+ allow map-w)))
     (if (u> (bit-or (bit-or allow map-w) lim) 281474976710655) (return 1))
     (return (if (and (u> fp-after fp-before) (u> (- fp-after fp-before) lim)) 1 0))))
-
-;; Zero ampk_metal_open_stats (104 B) and populate its scalar fields from register arguments.
-(def ampk_mtl_e3_fill_stats_hdr ((st (slice u8 mut)) (qe (slice u8)) (active0 i64) (reason0 i64)
-                                 (objc0 i64) (res i64)) -> i64
-  (if (< (len st) 104) (return 0))
-  (let ((i i64 0))
-    (while (u<= i 96)
-      (put-u64! st i 0)
-      (set! i (+ i 8))))
-  (let ((active i64 (bit-and active0 4294967295)) (reason i64 (bit-and reason0 4294967295))
-        (objc i64 (bit-and objc0 4294967295)))
-    (field-put! M3OpenStats active st 0 active)
-    (if (and (!= active 0) (>= (len qe) 120))
-      (field-put! M3OpenStats profile st 0 (field-get M3QualEnt profile qe 0)))
-    (field-put! M3OpenStats reason st 0 reason)
-    (field-put! M3OpenStats obj_c st 0 objc)
-    (field-put! M3OpenStats residual st 0 res)
-    (if (>= (len qe) 120) (field-put! M3OpenStats allowance st 0 (field-get M3QualEnt allowance qe 0)))
-    (return 1)))
-
-;; Return integer-only argmax as index | (bits << 32), with -0 equal to +0 and -1/-2 for bad/nonfinite input.
-(def ampk_mtl_e3_argmax_f32_bits ((logits (slice u8)) (vocab i64)) -> i64
-  (if (or (<= vocab 0) (> vocab 134217728) (< (len logits) (shl vocab 2))) (return -1))
-  (let ((bk i64 0) (bv i64 0) (bi i64 0) (i i64 0) (off i64 0))
-    (while (and (< i vocab) (>= off 0) (< off 536870912) (<= (+ off 4) (len logits)))
-      (let ((u i64 (load-u32 logits off)))
-        (if (= (bit-and u 2139095040) 2139095040) (return -2))
-        (let ((c i64 (if (= u 2147483648) 0 u)))
-          (let ((k i64 (bit-xor c (if (!= (bit-and c 2147483648) 0) 4294967295 2147483648))))
-            (if (> k bk) (progn (set! bk k) (set! bv u) (set! bi i))))))
-      (set! i (+ i 1))
-      (set! off (+ off 4)))
-    (return (bit-or bi (shl bv 32)))))

@@ -93,6 +93,7 @@
                   (c3 (if (fx= (at (car e10r) 0) 0)
                         (let ((tail (append (cdr e10r) (tc/nolibc-objs (tc/input-from "mem" inputs) (tc/input-from "io" inputs) dir)
                                             (tc/runtime-leaves (tc/input-from "open-native" inputs) "aarch64-linux" dir t)
+                                            (tc/metal-objs (tc/input-from "metal-native" inputs) "aarch64-linux" dir)
                                             (list alno dp i8 fenv "-o" bin))))
                           (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                         (append tgt (list "-DAMPK_SPEECH_STRONG=1"

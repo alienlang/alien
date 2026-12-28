@@ -47,7 +47,6 @@
           (list (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")))
     (cons "core-validators-state"
           (list (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
-                (list "ext/ml_mobile/ampk_metal_meta.c" "-Oz" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_fenv.c" "-O2" "-march=armv8-a")))
     (cons "sampler-tok-decode"
           (list (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))))
@@ -127,7 +126,7 @@
                     ((equal platform "android") (list "-mcpu=generic" isa opt "-fPIC" "-mno-outline-atomics"
                         "-ffunction-sections" "-fdata-sections" "-c"))
                     (t (append sdk (list isa opt "-c") (if (equal isa "-march=armv8-a") (list "-mcpu=generic") nil)))))
-           (defines (append (if (and metal (s/contains src "metal_meta")) (list "-DAMPK_METAL_APPLE_STRONG=1") nil)
+           (defines (append (if (and metal (s/contains src "ampk_run.c")) (list "-DAMPK_METAL_APPLE_STRONG=1") nil)
                             (if (and speech (s/contains src "ampk_run.c")) (list "-DAMPK_SPEECH_STRONG=1") nil)
                             (if (and vision (s/contains src "ampk_run.c")) (list "-DAMPK_VISION_STRONG=1") nil)))
            ;; Match MLM_COLD_FLAGS, including the non-throwing adapters in the shipping archive.
@@ -331,11 +330,12 @@
 (def- build-fs-native-objs ((fmt str) (plat str) (minos str) (dir str) (sfx str) (hosted bool))
   -> (pair (vec any) (list str)) (!io !fs !fs-ro !exec)
   (build-fs-native-loop fmt plat minos dir sfx
-    (append '(("ext/ml_mobile/open/ampk_open_layout_s.als" "" "open_native_fits")
-              ("ext/ml_mobile/open/ampk_open_proc_s.als" "" "open_native_proc")
-              ("ext/ml_mobile/ampk_metal_meta_leaf_s.als" "" "metal_meta_native")
-              ("ext/ml_mobile/ampk_metal_e3_s.als" "" "metal_e3_native")
-              ("ext/ml_mobile/open/ampk_host_s.als" "" "host_e3_native"))
+    (append (list '("ext/ml_mobile/open/ampk_open_layout_s.als" "" "open_native_fits")
+              '("ext/ml_mobile/open/ampk_open_proc_s.als" "" "open_native_proc")
+              (list "ext/ml_mobile/ampk_metal_meta_s.als"
+                    (if (equal fmt "macho64") "xa-mlm-metal-apple-src" "xa-mlm-metal-meta-src") "metal_meta_native")
+              '("ext/ml_mobile/ampk_metal_e3_s.als" "" "metal_e3_native")
+              '("ext/ml_mobile/open/ampk_host_s.als" "" "host_e3_native"))
       (list (list (validator-src dir) (validator-defs hosted) "ampk_validate_plan_s"))
       '(("ext/ml_mobile/open/ampk_open_s.als" "" "ampk_open_s"))
       (if hosted '(("ext/ml_mobile/ampk_pool_s.als" "xa-mlm-pool-src" "pool")) nil))
@@ -717,7 +717,6 @@
         (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_open.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_metal_meta.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_pool.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))
 

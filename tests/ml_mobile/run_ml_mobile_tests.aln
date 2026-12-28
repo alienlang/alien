@@ -304,7 +304,7 @@
 (def- verify-typed-leaves ((dir str)) -> i64 (!io !exec)
   (let ((srcs (list "open/ampk_open_layout_s.als" "open/ampk_open_proc_s.als"
                     "open/ampk_open_s.als" "open/ampk_host_s.als" "open_layout" "open_wasm"
-                    "metal_meta_leaf" "metal_e3" "metal_apple_e3"
+                    "metal_meta" "metal_e3" "metal_apple_e3"
                     "math_e10" "vision_e10" "sample" "scalar" "ops_speech" "ops_vision" "xxh64_e11" "jni"
                     "view_leaf" "plan_leaf" "tokenize_view" "tok_e9" "whisper" "run" "ffi_state")))
     (verify-typed-loop dir srcs 0)))
@@ -338,7 +338,10 @@
                                            "--file" src "--out-obj" out)
                                       (if fp (list "--allow-fp-simd") nil)) ""))
                 (t (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                              "--file" src "--visibility" "hidden" "--out" out)
+                                              "--visibility" "hidden" "--out" out)
+                                      (if (equal name "metal_meta")
+                                        (list "--src" src "--quoted-def" "xa-mlm-metal-meta-src" "--optimize-size")
+                                        (list "--file" src))
                                       (if (or (s/starts-with name "open/ampk_open") (member name (list "view_leaf" "plan_leaf"))) (list "--optimize-size") nil)) "")))))
       (if (fx= (at r 0) 0)
         (progn (print (cat "[PASS] Typed Alien-S build " src)) (verify-typed-loop dir (cdr srcs) fails))
@@ -544,28 +547,30 @@
         (token-end t0 (fx+ i 1) n)))))
 
 ;; The longest Alien definition as (lines . first line): a (def...) form at any depth that is not inside another
-;; definition (so module- and impl-nested methods count), counted from its first to its last line. Strings, comments, |symbols| and #\ characters are
-;; skipped.
-(def- aln-longest ((t0 str) (i i64) (n i64) (line i64) (depth i64) (ddepth i64) (start i64) (best (pair i64 i64))) -> (pair i64 i64)
+;; definition. Typed Alien-S quoted source groups are containers for freestanding leaves.
+;; Strings, comments, |symbols| and #\ characters are skipped.
+(def- aln-longest ((t0 str) (als bool) (i i64) (n i64) (line i64) (depth i64) (ddepth i64) (start i64) (best (pair i64 i64))) -> (pair i64 i64)
   (if (fx>= i n)
     best
     (let ((c (byte t0 i)))
       (cond
-        ((fx= c 10) (aln-longest t0 (fx+ i 1) n (fx+ line 1) depth ddepth start best))
-        ((fx= c 59) (aln-longest t0 (skip-line t0 i n) n line depth ddepth start best))
-        ((fx= c 34) (let ((r (skip-quoted t0 (fx+ i 1) n 34 0))) (aln-longest t0 (car r) n (fx+ line (cdr r)) depth ddepth start best)))
-        ((fx= c 124) (let ((r (skip-quoted t0 (fx+ i 1) n 124 0))) (aln-longest t0 (car r) n (fx+ line (cdr r)) depth ddepth start best)))
-        ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (byte t0 (fx+ i 1)) 92)) (aln-longest t0 (fx+ i 3) n line depth ddepth start best))
+        ((fx= c 10) (aln-longest t0 als (fx+ i 1) n (fx+ line 1) depth ddepth start best))
+        ((fx= c 59) (aln-longest t0 als (skip-line t0 i n) n line depth ddepth start best))
+        ((fx= c 34) (let ((r (skip-quoted t0 (fx+ i 1) n 34 0))) (aln-longest t0 als (car r) n (fx+ line (cdr r)) depth ddepth start best)))
+        ((fx= c 124) (let ((r (skip-quoted t0 (fx+ i 1) n 124 0))) (aln-longest t0 als (car r) n (fx+ line (cdr r)) depth ddepth start best)))
+        ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (byte t0 (fx+ i 1)) 92)) (aln-longest t0 als (fx+ i 3) n line depth ddepth start best))
+        ((and als (fx= c 39) (fx= depth (fx+ ddepth 1)) (fx< (fx+ i 1) n) (fx= (byte t0 (fx+ i 1)) 40))
+         (aln-longest t0 als (fx+ i 1) n line depth -1 -1 best))
         ((fx= c 40)
          (let ((opens (and (fx< ddepth 0) (def-head-p t0 (fx+ i 1) n))))
-           (aln-longest t0 (fx+ i 1) n line (fx+ depth 1) (if opens depth ddepth) (if opens line start) best)))
+           (aln-longest t0 als (fx+ i 1) n line (fx+ depth 1) (if opens depth ddepth) (if opens line start) best)))
         ((fx= c 41)
          (let* ((d (fx- depth 1))
                 (closes (fx= d ddepth))
                 (len-here (fx+ (fx- line start) 1)))
-           (aln-longest t0 (fx+ i 1) n line d (if closes -1 ddepth) (if closes -1 start)
+           (aln-longest t0 als (fx+ i 1) n line d (if closes -1 ddepth) (if closes -1 start)
                         (if (and closes (fx> len-here (car best))) (cons len-here start) best))))
-        (t (aln-longest t0 (fx+ i 1) n line depth ddepth start best))))))
+        (t (aln-longest t0 als (fx+ i 1) n line depth ddepth start best))))))
 
 ;; Check one file against the 2,000-line cap and, where it applies, the 150-line function cap.
 (def- check-size ((path str)) -> i64 (!io !fs-ro)
@@ -579,7 +584,7 @@
          (lf (cond
                ((not fn-cap) (cons 0 0))
                (c (c-measure text))
-               (t (aln-longest text 0 (len text) 1 0 -1 -1 (cons 0 0)))))
+               (t (aln-longest text (s/ends-with path ".als") 0 (len text) 1 0 -1 -1 (cons 0 0)))))
          (too-long (fx> (len lines) 2000))
          (fn-long (fx> (car lf) 150)))
     (if too-long (print-err (cat "[FAIL] size: " (cat path (cat " has " (cat (str (len lines)) " lines (cap 2,000)"))))) nil)
@@ -606,13 +611,13 @@
          (asrc (cat "(module m\n  (export f)\n  (impl Thing\n    ;; f\n    (def f ((x i64)) -> i64\n      (fx+ x\n"
                     (filler 149 "        " "\n") "        0))))\n"))
          (cl (c-measure csrc))
-         (al (aln-longest asrc 0 (len asrc) 1 0 -1 -1 (cons 0 0)))
+         (al (aln-longest asrc nil 0 (len asrc) 1 0 -1 -1 (cons 0 0)))
          (unbalanced (c-measure "int f(void) {\n    if (1) {\n    return 0;\n}\n"))
          (live (c-measure (cat "#if 0 || 1\nstatic int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n#endif\n"))))
          (live2 (c-measure (cat "#if 0 /* note */ || 1\nstatic int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n#endif\n"))))
          (cmt-if0 (c-measure (cat "/* comment mentioning:\n#if 0\n*/\nstatic int h(int x)\n{\n"
                                   (cat (filler 149 "    x += " ";\n") "    return x;\n}\n"))))
-         (non-def (aln-longest (cat "(default-call\n" (cat (filler 152 "  " "\n") ")\n")) 0
+         (non-def (aln-longest (cat "(default-call\n" (cat (filler 152 "  " "\n") ")\n")) nil 0
                                (len (cat "(default-call\n" (cat (filler 152 "  " "\n") ")\n"))) 1 0 -1 -1 (cons 0 0)))
          (fn149 (cat "static int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n")))
          (dir-cmt (c-measure (cat "#define ZZ_X 1 /* opened on a directive line\n#if 0\n*/\n" fn149)))
@@ -620,10 +625,12 @@
          (digraph (c-measure (cat "#if 0\n%:endif\n" fn149)))
          (splice (c-measure (cat "const char *zz_s = \"a\\\n#if 0 // \";\n" fn149)))
          (paren-src (cat "(DEF(big a) ((x a)) -> a\n  (progn\n" (cat (filler 150 "    " "\n") "    x))\n")))
-         (paren-def (aln-longest paren-src 0 (len paren-src) 1 0 -1 -1 (cons 0 0)))
+         (paren-def (aln-longest paren-src nil 0 (len paren-src) 1 0 -1 -1 (cons 0 0)))
          (semi-src (cat "(def-;c\n  big ((x i64)) -> i64\n  (progn\n" (cat (filler 150 "    " "\n") "    x))\n")))
-         (semi-def (aln-longest semi-src 0 (len semi-src) 1 0 -1 -1 (cons 0 0)))
-         (ok (and (fx> (car cl) 150) (fx> (car al) 150) (fx< (car unbalanced) 0) (fx> (car live) 150)
+         (semi-def (aln-longest semi-src nil 0 (len semi-src) 1 0 -1 -1 (cons 0 0)))
+         (als-src (cat "(def source ()\n  '((def leaf () -> i64\n" (filler 150 "    " "\n") "    (return 0))))\n"))
+         (als-leaf (aln-longest als-src t 0 (len als-src) 1 0 -1 -1 (cons 0 0)))
+         (ok (and (fx= (cdr als-leaf) 2) (fx> (car als-leaf) 150) (fx> (car cl) 150) (fx> (car al) 150) (fx< (car unbalanced) 0) (fx> (car live) 150)
                   (fx> (car live2) 150) (fx> (car cmt-if0) 150) (fx= (car non-def) 0) (fx> (car dir-cmt) 150)
                   (fx> (car cmt-endif) 150) (fx> (car digraph) 150) (fx> (car splice) 150)
                   (fx> (car paren-def) 150) (fx> (car semi-def) 150))))

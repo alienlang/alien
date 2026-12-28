@@ -7,6 +7,11 @@
 #else
 #define AMPK_INTERNAL
 #endif
+#ifdef __cplusplus
+#define AMPK_EXTERN_C extern "C"
+#else
+#define AMPK_EXTERN_C
+#endif
 /* One Typed Alien-S slice parameter: a read-only or mutable (pointer, byte length) pair. */
 #define AMPK_RO const void *, int64_t
 #define AMPK_RW void *, int64_t

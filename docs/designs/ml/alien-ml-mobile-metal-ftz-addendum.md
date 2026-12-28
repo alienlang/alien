@@ -24,7 +24,7 @@ Wave 4 live qualification on a virtualized Apple Silicon macOS worker (`VirtualM
 - **Normal binary32 scalar arithmetic rounds to nearest-even**: every `+`, `-`, `*` on zero or normal operands producing a normal result matches IEEE-754 CPU bit for bit.
 - **Output FTZ observed; input DAZ unmeasured**: `MUL(2^-63, 2^-64)` returns `+0.0f` instead of `2^-127`, and normal inputs whose exact difference is subnormal flush to `+0.0f`. Input-DAZ behavior (`MUL(eta/2, 2^127)`) was not separately measured in the Wave 4 VM run.
 
-**Provenance boundary:** these measurements come from a paravirtualized VM GPU (`VirtualMac2,1`), NOT bare-metal physical Apple Silicon. They motivate this addendum; production `g_builtin_qual_table` entries require passing Section 6.1 on bare-metal physical Apple Silicon (Section 7).
+**Provenance boundary:** these measurements come from a paravirtualized VM GPU (`VirtualMac2,1`), NOT bare-metal physical Apple Silicon. They motivate this addendum; production `ampk_metal_qual_table` entries require passing Section 6.1 on bare-metal physical Apple Silicon (Section 7).
 
 ## 2. Two Profiles, Public API, & ABI Transition
 
@@ -44,8 +44,8 @@ All symbols below are implemented and verified across the runtime, FFI, Wasm, an
     - [`ext/ml_mobile/ampk_wasm_loader.js`](../../../ext/ml_mobile/ampk_wasm_loader.js) `_writeOpts` zero-fill expanded from `48` bytes to `sizeof(ampk_open_opts)`.
     - [`tests/ml_mobile/test_wasm.aln`](../../../tests/ml_mobile/test_wasm.aln), [`tests/ml_mobile/wasm_protocol_test.aln`](../../../tests/ml_mobile/wasm_protocol_test.aln), [`tests/ml_mobile/harness/wasm_protocol_shim.mjs`](../../../tests/ml_mobile/harness/wasm_protocol_shim.mjs), and [`lib/ml_mobile/rt_native.aln`](../../../lib/ml_mobile/rt_native.aln).
   - **Uniform enforcement:** `ampk_budget()`, Step 4 admission, and test `override_entry` (`ampk_metal_test_set_env_hook`) ALL enforce `metal_profile_policy` identically and reject `entry.profile == AMPK_MTL_PROF_NONE` (`0`) or unknown profile ids fail-closed.
-- **Qualification table lookup & exact device binding ([`ext/ml_mobile/ampk_metal_meta.c`](../../../ext/ml_mobile/ampk_metal_meta.c)):**
-  - Entries in `g_builtin_qual_table` key on **`(device_model_prefix, os_build, msl_hash, compile_opts_tag)`** (Step 4 reads `sysctl` `hw.model`/`hw.machine` and `kern.osversion` with zero Metal calls) and record `profile`, the 5-tuple hardware `fl_ftz` flags (Section 3), the exact qualified `highest_apple_gpu_family` enum (`MTLGPUFamilyApple*`), and the exact qualified `mtl_device_name` string (e.g., `"Apple M4 Pro"`, or exact qualified model list).
+- **Qualification table lookup & exact device binding ([`ext/ml_mobile/ampk_metal_meta_s.als`](../../../ext/ml_mobile/ampk_metal_meta_s.als)):**
+  - Entries in `ampk_metal_qual_table` key on **`(device_model_prefix, os_build, msl_hash, compile_opts_tag)`** (Step 4 reads `sysctl` `hw.model`/`hw.machine` and `kern.osversion` with zero Metal calls) and record `profile`, the 5-tuple hardware `fl_ftz` flags (Section 3), the exact qualified `highest_apple_gpu_family` enum (`MTLGPUFamilyApple*`), and the exact qualified `mtl_device_name` string (e.g., `"Apple M4 Pro"`, or exact qualified model list).
   - **No intersecting prefixes (within OR across profiles):** entries match `hw.model` / `hw.machine` either by exact model string (`strcmp`, e.g., `"Mac16,1"` distinct from `"Mac16,10"`) or by delimiter-terminated family prefix (ending in `','`, e.g., `"Mac16,"` only when all sub-models share the identical GPU and allowance).
     For any fixed `(os_build, msl_hash, compile_opts_tag)`, two entries may match the same host ONLY if they have the **exact same `device_model_prefix`, `highest_apple_gpu_family`, and `mtl_device_name`** (one `STRICT` and one `FTZ_V1`, in which case `STRICT` wins under `AMPK_METAL_POLICY_ANY`).
     No entry's matcher may otherwise overlap another across ANY profile (enforced mechanically by a unit test in `rt_metal_host.aln`, ensuring a broad `STRICT` entry can never shadow a narrower `FTZ_V1` entry for different live hardware).
@@ -144,7 +144,7 @@ Stated strictly on **identical serialized `A8_32` / `A8_256` activation blocks**
 
 ### 6.1 Bare-Metal Physical Qualification Suite (`metal-ftz-v1`)
 
-Before ANY physical `(device_model_prefix, os_build, msl_hash, compile_opts_tag)` entry is added to `g_builtin_qual_table` with `profile = AMPK_MTL_PROF_FTZ_V1`, ALL of the following MUST pass on bare-metal physical Apple Silicon hardware under `MTL_DEBUG_LAYER=1` (`0` Metal API Validation errors), with ALL probe operands loaded from device memory (never compile-time literals):
+Before ANY physical `(device_model_prefix, os_build, msl_hash, compile_opts_tag)` entry is added to `ampk_metal_qual_table` with `profile = AMPK_MTL_PROF_FTZ_V1`, ALL of the following MUST pass on bare-metal physical Apple Silicon hardware under `MTL_DEBUG_LAYER=1` (`0` Metal API Validation errors), with ALL probe operands loaded from device memory (never compile-time literals):
 
 1. **Complete 5-parameter hardware pin (`ampk_k_probe_math`) & fail-closed acceptance:**
    - Contraction detector: `(1 + 2^-13) * (1 - 2^-13) - 1 == 0x00000000`.
@@ -189,7 +189,7 @@ Any failure closes Metal state and falls back to CPU (`PREFERRED`) or returns `A
 1. **Primary CI oracle:** explicit software `fl_ftz(input_daz, tininess_rule, compare_daz, daz_sign, ftz_sign)` covering BOTH `input_daz` values, ALL three `tininess_rule` values, both `compare_daz`, and both `daz_sign`/`ftz_sign`.
    It exports raw `uint32_t` bits to a strict IEEE-754 (`MXCSR = 0x1F80`) host oracle with exact binary64 pre-rounding trace-normal checking (including `ELEM` `MUL(2^-140, 2^100)`, `MUL(0x80000001, 0x7E800000)`, `HEAD_RMSNORM` `2^-127`, and no-arithmetic float round-trip).
 2. **Secondary hardware-MXCSR smoke test:** runs worker threads and `div`/`sqrt` sweeps inside a dedicated `-frounding-math` / `-fno-lto` TU wrapper testing BOTH modes below, using `-mfma` when supported and exporting raw `uint32_t` bits back to the strict verifier.
-   Bare-metal Apple Silicon qualification remains mandatory for `g_builtin_qual_table`.
+   Bare-metal Apple Silicon qualification remains mandatory for `ampk_metal_qual_table`.
    - `MXCSR = 0x9FC0` (`input_daz = true`, `after_rounding_ieee`, `compare_daz = true`, `signed`, `signed`).
    - `MXCSR = 0x9F80` (`input_daz = false`, `after_rounding_ieee`, `compare_daz = false`, `n/a`, `signed`).
 
@@ -197,4 +197,4 @@ Any failure closes Metal state and falls back to CPU (`PREFERRED`) or returns `A
 
 - Every Metal benchmark row in `bench/ml_mobile/results_*.json` records `"metal_profile": "metal-strict-v1" | "metal-ftz-v1"` (`null` for CPU/WebAssembly; schema in [`alien-ml-mobile-bench-design.md`](alien-ml-mobile-bench-design.md) Section 4).
 - Every Metal performance headline explicitly states `Metal (metal-ftz-v1)` or `Metal (metal-strict-v1)` and pairs with [`alien-ml-mobile-bench-design.md`](alien-ml-mobile-bench-design.md).
-- Production `g_builtin_qual_table` entries are strictly reserved for bare-metal physical Apple Silicon devices verified via Section 6.1; virtualized VM GPUs (`Apple Paravirtual device`) remain test-hook-only (`ampk_metal_test_set_env_hook`).
+- Production `ampk_metal_qual_table` entries are strictly reserved for bare-metal physical Apple Silicon devices verified via Section 6.1; virtualized VM GPUs (`Apple Paravirtual device`) remain test-hook-only (`ampk_metal_test_set_env_hook`).

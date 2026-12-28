@@ -20,6 +20,39 @@ typedef int ampk_metal_non_apple_unused;
 #if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000)
 #define MTL_SDK26 1
 #endif
+/* Compile-time LP64 ABI & constant pins for ampk_metal_meta_s.als & ampk_metal_e3_s.als. mlm_abi_pins.aln checks the same
+ * layouts on every host; ampk_run.c pins the records that the portable metadata leaves read. */
+#define P(T,f,o,s) (offsetof(T,f)==(o)&&sizeof(((const T*)0)->f)==(s))
+#define S(T,n) (sizeof(T)==(n))
+#define C(a,b) (AMPK_##a==(b))
+#define M(a,b) (AMPK_MTL_##a==(b))
+#define R(a,b) (AMPK_MTL_REJ_##a==(b))
+#define O(a,b) (AMPK_OP_##a==(b))
+typedef ampk_budget_info B0; typedef ampk_mtl_op_args A0; typedef ampk_mtl_e3_op_desc D0;
+typedef ampk_mtl_e6_logits_io L6; typedef ampk_metal_envelope E0; typedef ampk_metal_plan_demand M0;
+typedef ampk_metal_open_stats S0;
+typedef ampk_mtl_e5_post_io P5; typedef ampk_metal_ftz_params F0; typedef ampk_metal_qual_entry Q0;
+typedef ampk_mtl_e4_probe_pkt K0;
+_Static_assert(S(void*,8u)&&C(OP_COUNT_MAX,65536u)&&S(B0,88u)&&P(B0,total_bytes,0u,8u)&&P(B0,owned_bytes,8u,8u)&&
+    P(B0,measured_bytes,16u,8u)&&P(B0,cgroup_bytes,24u,8u)&&P(B0,margin_bytes,32u,8u)&&P(B0,slab_bytes,40u,8u)&&
+    P(B0,worker_stack_bytes,48u,8u)&&P(B0,mapped_weights_bytes,56u,8u)&&P(B0,eff_ctx,64u,4u)&&
+    P(B0,eff_threads,68u,4u)&&P(B0,wasm_initial_extent,72u,8u)&&P(B0,wasm_retained_bytes,80u,8u)&&
+    S(A0,144u)&&P(A0,status_off,0u,8u)&&P(A0,in0_off,8u,8u)&&P(A0,in1_off,16u,8u)&&P(A0,out_off,24u,8u)&&P(A0,wq_off,32u,8u)&&P(A0,ws_off,40u,8u)&&P(A0,aux_off,48u,8u)&&P(A0,kv_base_off,56u,8u)&&P(A0,kv_side_stride,64u,8u)&&P(A0,kv_head_stride,72u,8u)&&P(A0,in0_stride,80u,4u)&&P(A0,in1_stride,84u,4u)&&P(A0,out_stride,88u,4u)&&P(A0,op,92u,4u)&&P(A0,flags,96u,4u)&&P(A0,n_rows,100u,4u)&&P(A0,pos,104u,4u)&&P(A0,dim0,108u,4u)&&P(A0,dim1,112u,4u)&&P(A0,dim2,116u,4u)&&P(A0,dt,120u,4u)&&P(A0,layout,124u,4u)&&P(A0,kv_row_bytes,128u,4u)&&P(A0,f0,132u,4u)&&
+    S(D0,328u)&&P(D0,a,0u,144u)&&P(D0,r2_off,144u,8u)&&P(D0,r3_off,152u,8u)&&P(D0,r0_gpu_off,160u,8u)&&P(D0,kv_layer_stride,168u,8u)&&P(D0,kv_side_stride,176u,8u)&&P(D0,kv_head_stride,184u,8u)&&P(D0,kv_row_bytes,192u,4u)&&P(D0,emb,196u,4u)&&P(D0,heads,200u,4u)&&P(D0,kvh,204u,4u)&&P(D0,hd,208u,4u)&&P(D0,rope_mode,212u,4u)&&P(D0,kv_fmt,216u,4u)&&P(D0,pos,220u,4u)&&P(D0,n_rows,224u,4u)&&P(D0,pad_m,228u,4u)&&P(D0,pipe,232u,4u)&&P(D0,gx,236u,4u)&&P(D0,gy,240u,4u)&&P(D0,tx,244u,4u)&&P(D0,w_sp,248u,4u)&&P(D0,aux_sp,252u,4u)&&P(D0,w_vid,256u,4u)&&P(D0,aux_vid,260u,4u)&&P(D0,op64,264u,64u)&&
+    S(L6,352u)&&P(L6,pair,0u,288u)&&P(L6,row_off,288u,8u)&&P(L6,gpu_off,296u,8u)&&P(L6,r4_off,304u,8u)&&P(L6,log_off,312u,8u)&&P(L6,row_str,320u,4u)&&P(L6,n,324u,4u)&&P(L6,v1_vid,328u,4u)&&P(L6,nspans,332u,4u)&&P(L6,w_sp_out,336u,4u)&&P(L6,gx_out,340u,4u)&&P(L6,pad0,344u,8u)&&S(E0,48u)&&P(E0,max_P,0u,4u)&&P(E0,max_dispatches,4u,4u)&&P(E0,max_bindings_per_cmd,8u,4u)&&P(E0,max_grid_x,12u,4u)&&P(E0,max_scratch_bytes,16u,8u)&&P(E0,max_spans,24u,4u)&&P(E0,max_wrapped_bytes,32u,8u)&&P(E0,max_pipelines,40u,4u)&&P(E0,max_vocab,44u,4u)&&
+    S(M0,48u)&&P(M0,P,0u,4u)&&P(M0,dispatches,4u,4u)&&P(M0,bindings_per_cmd,8u,4u)&&P(M0,max_grid_x,12u,4u)&&P(M0,scratch_bytes,16u,8u)&&P(M0,spans,24u,4u)&&P(M0,wrapped_bytes,32u,8u)&&P(M0,pipelines,40u,4u)&&P(M0,vocab,44u,4u)&&S(S0,104u)&&P(S0,active,0u,4u)&&P(S0,profile,4u,4u)&&P(S0,fallback_reason,8u,4u)&&P(S0,object_created,12u,4u)&&P(S0,residual_bytes,16u,8u)&&P(S0,gpu_family,32u,32u)&&P(S0,os_build,64u,32u)&&P(S0,allowance_bytes,96u,8u)&&
+    S(P5,40u)&&P(P5,fp0,0u,8u)&&P(P5,fp1,8u,8u)&&P(P5,step_bytes,16u,8u)&&P(P5,vocab,24u,4u)&&
+    P(P5,cached_valid,28u,4u)&&P(P5,cached_idx,32u,4u)&&P(P5,pad,36u,4u)&&
+    S(F0,8u)&&P(F0,input_daz,0u,1u)&&P(F0,tininess_rule,1u,1u)&&P(F0,compare_daz,2u,1u)&&P(F0,daz_sign,3u,1u)&&P(F0,ftz_sign,4u,1u)&&S(Q0,120u)&&P(Q0,allowance_bytes,40u,8u)&&P(Q0,profile,48u,4u)&&P(Q0,highest_apple_gpu_family,52u,4u)&&P(Q0,ftz,64u,8u)&&P(Q0,env,72u,48u)&&S(K0,160u)&&P(K0,a,0u,144u)&&P(K0,pipe,144u,4u)&&P(K0,gx,148u,4u)&&P(K0,tx,152u,4u)&&P(ampk_mtl_gpu_ctrl,status,0u,4u)&&P(ampk_mtl_gpu_ctrl,argmax_idx,4u,4u), "ampk_metal_meta_s.als & ampk_metal_e3_s.als LP64 ABI pin");
+_Static_assert(C(META_PREFIX_BYTES,512u)&&C(TENSORS_HEADER,16u)&&C(TENSOR_ENTRY,64u)&&C(SPAN_ENTRY,16u)&&C(PLAN_HEADER,16u)&&C(PROGRAM_ENTRY,16u)&&C(VIEW_ENTRY,32u)&&C(OP_ENTRY,64u)&&C(MEMPLAN_HEADER,16u)&&C(BUFFER_ENTRY,32u)&&C(B_OFFSET,8u)&&C(V_OFFSET,8u)&&C(V_STRIDE,16u)&&C(O_F32,56u)&&C(LAYOUT_GGUF,0)&&C(A8_32_BYTES,36u)&&C(A8_256_BYTES,276u)&&C(OPF_QUANT_A8_32,1u)&&C(OPF_QUANT_A8_256,2u)&&M(F_CHECK_FINITE,65536u)&&M(PIPE_EMBED,0)&&M(PIPE_NORM,1)&&M(PIPE_HEAD_RMSNORM,2)&&M(PIPE_QUANT_A8,3)&&M(PIPE_MATMUL_DECODE,4)&&M(PIPE_MATMUL_PREFILL,5)&&M(PIPE_ELEM,6)&&M(PIPE_ROPE,7)&&M(PIPE_KV_WRITE,8)&&M(PIPE_ATTN,9)&&M(PIPE_ARGMAX,10)&&C(DT_F32,0)&&C(DT_F16,1)&&C(ROPE_NORMAL,1)&&C(ROPE_NEOX,2)&&C(FTZ_TINY_BEFORE_ROUNDING,0)&&M(PROF_NONE,0)&&
+    C(KIND_TEXT,1)&&C(M_MODEL_KIND,0u)&&C(M_EMBED,44u)&&C(M_HEADS,52u)&&C(M_KV_HEADS,56u)&&C(M_HEAD_DIM,60u)&&C(M_VOCAB,64u)&&C(M_P,72u)&&C(M_KV_FORMAT,76u)&&C(M_ROPE_MODE,80u)&&C(OK,0)&&C(ERR_BACKEND,8)&&C(P_PROGRAMS,0u)&&C(P_OPS,4u)&&C(P_VIEWS,8u)&&C(V_TARGET,0u)&&C(V_ROWS,24u)&&C(VIEW_TENSOR,0x80000000u)&&C(O_OPCODE,0u)&&C(O_FLAGS,2u)&&C(O_VIEWS,8u)&&C(O_INTS,32u)&&C(OPF_BIAS,4u)&&C(OPF_FUSED_ROPE,8u)&&O(EMBED,1)&&O(RMSNORM,2)&&O(LAYERNORM,3)&&O(HEAD_RMSNORM,4)&&O(QUANT_A8,5)&&O(MATMUL,6)&&O(ADD,7)&&O(MUL,8)&&O(SILU,9)&&O(SWIGLU,10)&&O(GELU,11)&&O(POS_EMBED,17)&&O(ROPE,18)&&O(KV_WRITE,19)&&O(ATTN,20)&&O(LOGITS,21)&&C(DT_Q4_0,2)&&C(DT_Q8_0,8)&&C(DT_Q4_K,12)&&C(DT_Q6_K,14)&&(((1u<<AMPK_DT_Q4_0)|(1u<<AMPK_DT_Q8_0)|(1u<<AMPK_DT_Q4_K)|(1u<<AMPK_DT_Q6_K))==20740u)&&
+    C(FTZ_TINY_AFTER_ROUNDING_IN_FORMAT,2)&&C(FTZ_SIGN_NA,0)&&C(FTZ_SIGN_SIGNED,1)&&C(FTZ_SIGN_PLUS_ZERO,2)&&M(FAMILY_APPLE1,1001)&&M(PROF_STRICT,1)&&M(PROF_FTZ_V1,2)&&M(MAX_REDUCTION,1048576u)&&M(MAX_HEAD_DIM,256u)&&M(PIPELINE_COUNT,12u)&&C(VALUE_LIMIT,281474976710656ull)&&C(MARGIN_FLOOR,33554432ull)&&M(OK,0)&&R(NOT_TEXT,1)&&R(UNQUALIFIED_DEVICE,3)&&R(UNQUALIFIED_OS,4)&&R(MSL_HASH,5)&&R(NO_ALLOWANCE,6)&&R(UNSUPPORTED_OP,8)&&R(MATRIX_DTYPE,9)&&R(REDUCTION_LEN,10)&&R(ENV_P,11)&&R(ENV_DISPATCHES,12)&&R(ENV_BINDINGS,13)&&R(ENV_GRID,14)&&R(ENV_SCRATCH,15)&&R(ENV_SPANS,16)&&R(ENV_WRAPPED,17)&&R(ENV_PIPELINES,18)&&R(ENV_VOCAB,19)&&R(MAX_BUF_LEN,21)&&R(FOOTPRINT,27)&&R(POLICY,28)&&R(BAD_PROFILE,29), "ampk_metal_meta_s.als & ampk_metal_e3_s.als format/enum/reason constant pin");
+#undef O
+#undef R
+#undef M
+#undef C
+#undef S
+#undef P
 extern int ampk_apple_phys_footprint(uint64_t *out_cur, uint64_t *out_peak, int *out_peak_valid);
 typedef struct {
     id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLComputePipelineState> pipes[AMPK_MTL_PIPELINE_COUNT];

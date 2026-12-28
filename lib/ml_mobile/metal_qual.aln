@@ -2,7 +2,7 @@
 ;;;
 ;;; No two rows with one MSL hash, OS build, and compile tag may match the same device, except a STRICT and
 ;;; FTZ pair that names the same device pattern, GPU family, and GPU. The metal_host suite runs this over the
-;;; table that ships in ext/ml_mobile/ampk_metal_meta.c. The runtime never needs it: Step 4 checks each row it
+;;; table that ships in ext/ml_mobile/ampk_run.c. The runtime never needs it: Step 4 checks each row it
 ;;; matches and rejects an ambiguous match by itself.
 
 (module ml_mobile.metal_qual

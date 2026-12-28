@@ -50,7 +50,7 @@ typedef struct { const char *device_model_prefix, *gpu_family, *os_build; uint64
 typedef struct { uint32_t active, profile, fallback_reason, object_created; uint64_t residual_bytes, step_metal_bytes; char gpu_family[32], os_build[32]; uint64_t allowance_bytes; } ampk_metal_open_stats;
 typedef struct { int active; const char *device_model, *os_build; int is_ios_on_mac, has_override_entry, skip_msl_hash_check, has_live_device_mock; uint32_t live_gpu_family; const char *live_device_name; ampk_metal_qual_entry override_entry; const ampk_metal_qual_entry *custom_table; size_t custom_table_count; } ampk_metal_test_env;
 typedef void (*ampk_metal_create_cb_fn)(void *ctx); typedef int (*ampk_metal_footprint_hook_fn)(void *ctx, uint64_t *out_bytes);
-#define M_I AMPK_INTERNAL
+#define M_I AMPK_EXTERN_C AMPK_INTERNAL
 M_I const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count);
 M_I int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e);
 M_I int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name);
@@ -75,14 +75,9 @@ typedef struct {
 typedef struct { ampk_mtl_op_args a; uint32_t pipe, gx, tx, pad; } ampk_mtl_e4_probe_pkt;
 typedef struct { uint64_t fp0, fp1, step_bytes; uint32_t vocab, cached_valid, cached_idx, pad; } ampk_mtl_e5_post_io;
 typedef struct { ampk_mtl_op_args pair[2]; uint64_t row_off, gpu_off, r4_off, log_off; uint32_t row_str, n, v1_vid, nspans, w_sp_out, gx_out; uint64_t pad0; } ampk_mtl_e6_logits_io;
-AMPK_INTERNAL int64_t
-    ampk_mtl_str_op(AMPK_RO, AMPK_RO, int64_t), ampk_mtl_str_copy(AMPK_RW, AMPK_RO),
-    ampk_mtl_entry_valid(AMPK_RO, AMPK_RO, int64_t), ampk_mtl_lookup_op(AMPK_RW, int64_t, int64_t, int64_t),
-    ampk_mtl_prefix_budget(AMPK_RO, AMPK_RW, AMPK_RO), ampk_mtl_plan_gate(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW,
-        int64_t, int64_t, int64_t, int64_t, int64_t, int64_t),
-    ampk_mtl_init_check_bufs(AMPK_RO, AMPK_RW, int64_t, int64_t), ampk_mtl_e3_argmax_f32_bits(AMPK_RO, int64_t),
+AMPK_EXTERN_C AMPK_INTERNAL int64_t
+    ampk_mtl_init_check_bufs(AMPK_RO, AMPK_RW, int64_t, int64_t),
     ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t), ampk_mtl_e3_verify_ftz_probe(AMPK_RO, AMPK_RO),
-    ampk_mtl_e3_fill_stats_hdr(AMPK_RW, AMPK_RO, int64_t, int64_t, int64_t, int64_t),
     ampk_mtl_e3_verify_class2_mul(AMPK_RO, int64_t), ampk_mtl_e3_prep_argmax_probe(AMPK_RW, AMPK_RW, int64_t, int64_t),
     ampk_mtl_e3_verify_prims_probe(AMPK_RO, AMPK_RO), ampk_mtl_e3_resolve_buf_view(AMPK_RO, AMPK_RO, AMPK_RW),
     ampk_mtl_e3_op_pass1(AMPK_RO, AMPK_RO, AMPK_RW), ampk_mtl_e3_op_pass2(AMPK_RO, AMPK_RO, AMPK_RW),

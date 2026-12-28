@@ -159,9 +159,25 @@
                      "step_first_op 2440 4 step_op_count 2444 4 audio_first_op 2448 4 "
                      "audio_op_count 2452 4 vad_first_op 2456 4 vad_op_count 2460 4 image_first_op 2464 4 "
                      "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 wpg.valid 3592 4 ffi_tok_count 3644 4 ffi_emb_dim 3648 4 "
-                     "metal_active 3664 4 metal_obj_created 3668 4 metal_stats 3672 104 metal_stats.fallback_reason 3680 4"))))
+                     "lay.r0_gpu_off 696 8 lay.r4_size 760 8 role_ptr[4] 2208 8 role_size[4] 2320 8 "
+                     "metal_ctx 3656 8 metal_active 3664 4 metal_obj_created 3668 4 metal_stats 3672 104 metal_stats.fallback_reason 3680 4"))))
 
-  ;; Metal qualification, plan-demand and test-override layouts of the 64-bit hosts.
+  ;; Pipelines, limits and rejection reasons that ampk_metal_meta_s.als and ampk_metal_e3_s.als spell as numbers.
+  (def- metal-consts () -> (list str)
+    (list "AMPK_MTL_F_CHECK_FINITE 65536 AMPK_MTL_PIPE_EMBED 0 AMPK_MTL_PIPE_NORM 1 AMPK_MTL_PIPE_HEAD_RMSNORM 2"
+          "AMPK_MTL_PIPE_QUANT_A8 3 AMPK_MTL_PIPE_MATMUL_DECODE 4 AMPK_MTL_PIPE_MATMUL_PREFILL 5 AMPK_MTL_PIPE_ELEM 6"
+          "AMPK_MTL_PIPE_ROPE 7 AMPK_MTL_PIPE_KV_WRITE 8 AMPK_MTL_PIPE_ATTN 9 AMPK_MTL_PIPE_ARGMAX 10"
+          "AMPK_MTL_PROF_NONE 0 AMPK_MTL_FAMILY_APPLE1 1001 AMPK_MTL_PROF_STRICT 1 AMPK_MTL_PROF_FTZ_V1 2"
+          "AMPK_MTL_PIPELINE_COUNT 12 AMPK_MTL_OK 0 AMPK_MTL_REJ_NOT_TEXT 1 AMPK_MTL_REJ_UNQUALIFIED_DEVICE 3"
+          "AMPK_MTL_REJ_UNQUALIFIED_OS 4 AMPK_MTL_REJ_MSL_HASH 5 AMPK_MTL_REJ_NO_ALLOWANCE 6"
+          "AMPK_MTL_REJ_MATRIX_DTYPE 9 AMPK_MTL_REJ_ENV_P 11 AMPK_MTL_REJ_ENV_DISPATCHES 12"
+          "AMPK_MTL_REJ_ENV_BINDINGS 13 AMPK_MTL_REJ_ENV_GRID 14 AMPK_MTL_REJ_ENV_SCRATCH 15 AMPK_MTL_REJ_ENV_SPANS 16"
+          "AMPK_MTL_REJ_ENV_WRAPPED 17 AMPK_MTL_REJ_ENV_PIPELINES 18 AMPK_MTL_REJ_ENV_VOCAB 19"
+          "AMPK_MTL_REJ_MAX_BUF_LEN 21 AMPK_MTL_REJ_FOOTPRINT 27 AMPK_MTL_REJ_POLICY 28 AMPK_MTL_REJ_BAD_PROFILE 29"
+          "AMPK_MTL_REJ_IOS_ON_MAC 2 AMPK_MTL_REJ_BUDGET 7 AMPK_MTL_REJ_DEVICE_BIND 30"))
+
+  ;; Metal qualification, plan-demand and test-override layouts of the 64-bit hosts, then the packets that the Apple
+  ;; leaves fill for ampk_metal.m.
   (def- metal-structs () -> (list (pair str str))
     (list (cons "ampk_metal_ftz_params" "8 input_daz 0 1 tininess_rule 1 1 compare_daz 2 1 daz_sign 3 1 ftz_sign 4 1")
           (cons "ampk_metal_envelope"
@@ -175,11 +191,30 @@
                      "allowance_bytes 40 8 profile 48 4 highest_apple_gpu_family 52 4 mtl_device_name 56 8 ftz 64 8 "
                      "env 72 48"))
           (cons "ampk_metal_open_stats"
-                "104 active 0 4 profile 4 4 fallback_reason 8 4 object_created 12 4 residual_bytes 16 8")
+                (cat "104 active 0 4 profile 4 4 fallback_reason 8 4 object_created 12 4 residual_bytes 16 8 "
+                     "gpu_family 32 32 os_build 64 32 allowance_bytes 96 8"))
           (cons "ampk_metal_test_env"
                 (cat "192 active 0 4 device_model 8 8 os_build 16 8 is_ios_on_mac 24 4 has_override_entry 28 4 "
-                     "has_live_device_mock 36 4 live_gpu_family 40 4 live_device_name 48 8 override_entry 56 120 "
-                     "custom_table 176 8 custom_table_count 184 8"))))
+                     "skip_msl_hash_check 32 4 has_live_device_mock 36 4 live_gpu_family 40 4 live_device_name 48 8 override_entry 56 120 "
+                     "custom_table 176 8 custom_table_count 184 8"))
+          (cons "ampk_mtl_op_args"
+                (cat "144 status_off 0 8 in0_off 8 8 in1_off 16 8 out_off 24 8 wq_off 32 8 ws_off 40 8 aux_off 48 8 "
+                     "kv_base_off 56 8 kv_side_stride 64 8 kv_head_stride 72 8 in0_stride 80 4 in1_stride 84 4 "
+                     "out_stride 88 4 op 92 4 flags 96 4 n_rows 100 4 pos 104 4 dim0 108 4 dim1 112 4 dim2 116 4 "
+                     "dt 120 4 layout 124 4 kv_row_bytes 128 4 f0 132 4"))
+          (cons "ampk_mtl_e3_op_desc"
+                (cat "328 a 0 144 r2_off 144 8 r3_off 152 8 r0_gpu_off 160 8 kv_layer_stride 168 8 "
+                     "kv_side_stride 176 8 kv_head_stride 184 8 kv_row_bytes 192 4 emb 196 4 heads 200 4 kvh 204 4 "
+                     "hd 208 4 rope_mode 212 4 kv_fmt 216 4 pos 220 4 n_rows 224 4 pad_m 228 4 pipe 232 4 gx 236 4 "
+                     "gy 240 4 tx 244 4 w_sp 248 4 aux_sp 252 4 w_vid 256 4 aux_vid 260 4 op64 264 64"))
+          (cons "ampk_mtl_e6_logits_io"
+                (cat "352 pair 0 288 row_off 288 8 gpu_off 296 8 r4_off 304 8 log_off 312 8 row_str 320 4 n 324 4 "
+                     "v1_vid 328 4 nspans 332 4 w_sp_out 336 4 gx_out 340 4 pad0 344 8"))
+          (cons "ampk_mtl_e5_post_io"
+                "40 fp0 0 8 fp1 8 8 step_bytes 16 8 vocab 24 4 cached_valid 28 4 cached_idx 32 4 pad 36 4")
+          (cons "ampk_mtl_e4_probe_pkt"
+                "160 a 0 144 pipe 144 4 gx 148 4 tx 152 4")
+          (cons "ampk_mtl_gpu_ctrl" "64 status 0 4 argmax_idx 4 4 argmax_val 8 4")))
 
   ;; The runtime layouts that differ on Wasm32.
   (def- ilp32-structs () -> (list (pair str str))
@@ -326,7 +361,7 @@
   (def- rows ((p Probe)) -> (list Row)
     (let ((wasm (equal (probe-target p) "wasm32")) (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (if (equal (probe-order p) "ampk_numerics.h") status
-        (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (runtime-consts)) " "))
+        (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (append (metal-consts) (runtime-consts))) " "))
                                    (append (wire-rows) (append (type-rows) (append (adapter-rows) (append (fn-rows (probe-lang p)) (append (bound-rows) status)))))))
                (common (struct-rows (fixed-structs)
                                     (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)

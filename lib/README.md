@@ -1425,7 +1425,7 @@ Typed Alien-S `.als` files under `ext/ml_mobile/`:
   sampling validation. Link hidden `jni_native.o` and the bridge's
   [diagnostics leaf](../examples/ml_mobile/android/ampk_jni_s.als) with the
   [Android bridge](../examples/ml_mobile/android/ampk_jni.c), not into `libampk.a`),
-  [`ml_mobile.metal_native`](../ext/ml_mobile/ampk_metal_meta_leaf_s.als) (`metal_meta_native.o`),
+  [`ampk_metal_meta_s.als`](../ext/ml_mobile/ampk_metal_meta_s.als) (`metal_meta_native.o` for Metal qualification and dispatch metadata),
   [`ml_mobile_host_native`](../ext/ml_mobile/open/ampk_host_s.als) (`host_e3_native.o`: pure-integer f32->f64 widening & sampling
   packing, unified hex codec, pool initialization, sysfs path
   formatting, `cpu_set_t` extraction, and O(n) big-core tier selection),

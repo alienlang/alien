@@ -18,8 +18,7 @@
           "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
-          "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
-          "ext/ml_mobile/ampk_metal_meta.c"))
+          "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"))
 
   ;; Skip horizontal spaces/tabs in s starting at i.
   (def- skip-hws ((txt str) (i i64)) -> i64

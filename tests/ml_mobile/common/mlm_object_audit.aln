@@ -938,7 +938,7 @@
     (list (list "fits" src "" "atoms")
           (list "proc" "ext/ml_mobile/open/ampk_open_proc_s.als" "" "whole")
           (list "open" "ext/ml_mobile/open/ampk_open_s.als" "" "whole")
-          (list "mtl" msrc "" "atoms")
+          (list "mtl" msrc "xa-mlm-metal-meta-src" "whole")
           (list "mtle3" "ext/ml_mobile/ampk_metal_e3_s.als" "" "atoms")
           (list "mtlap" "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als" "" "atoms")
           (list "hoste3" "ext/ml_mobile/open/ampk_host_s.als" "" "atoms")))

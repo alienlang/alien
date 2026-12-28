@@ -21,7 +21,7 @@
         (cons "ftz-aln" (list "tests/ml_mobile/msl/rt_msl_ftz_emu.aln"))
         (cons "mxcsr-aln" (list "tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln"))
         (cons "open-native" (list "ext/ml_mobile/open/ampk_open_layout_s.als"))
-        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))))
+        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_s.als"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -32,8 +32,7 @@
         "ext/ml_mobile/ampk_fenv.c" "ext/ml_mobile/ampk_ops_text.c"
         "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
         "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_tier_wasm.c"
-        "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_metal_meta.c"))
+        "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "ext/ml_mobile/ampk_cpu.c"))
 
 ;; Compile a list of C11 sources into object files; returns (ok . objs).
 (def- compile-c-list ((cc str) (srcs (list str)) (dir str) (pfx str) (idx i64) (acc (list str))) -> (pair bool (list
