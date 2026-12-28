@@ -1,0 +1,1315 @@
+;;; tests/ml/rt_aln/builder/p1_diff_oracle_test.aln -- Self-control for the ML runtime differential oracle.
+;;; The oracle itself lives in ext/ml/rt_aln/builder/diff_oracle.aln and is exact by default, so this file
+;;; holds only the parts that judge it: a canned 500-op transcript whose two sides number objects differently
+;;; and disagree on clocks, pids and profile timings throughout, eight planted mutations that must each fail
+;;; at their own op, direct comparator and framing checks (including a real socketpair, since CRLF has to
+;;; fail on the wire and not just on paper), and an optional live run against two real daemons. Every step
+;;; states whether it expects :ok or :err, so two daemons breaking the same way can't pass as agreeing.
+;;;
+;;; Usage (from the repository root):
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln/builder \
+;;;     --file tests/ml/rt_aln/builder/p1_diff_oracle_test.aln --link-exe /tmp/p1_diff_oracle_test
+;;;   /tmp/p1_diff_oracle_test [--legacy BIN --cand BIN]
+;;; With no arguments the test runs the canned checks and prints [SKIP] for the live differential, which is
+;;; how tests/ml/run_ml_tests.aln rt_aln runs it. With both binaries it also replays a live CPU transcript
+;;; against the two daemons over raw sockets, compares spilled download files byte for byte, and requires a
+;;; clean EOF after SHUTDOWN.
+
+(import sh :as sh)
+(import str :as s)
+(import diff_oracle :only (DiffHandleMap diff-live-count DiffVerdict diffverdict-ok diffverdict-why
+                           diffverdict-hmap diffverdict-created DiffBlob diffblob-path diffblob-bytes
+                           diff-download-blob diff-blob-path-in? diff-blob-dir-why
+                           DiffStep diffstep-label diffstep-legacy diffstep-verb diffstep-cand diffstep-req
+                           diffstep-with-cand diffstep-with-legacy DiffRunRes make-diffrunres diffrunres-done diffrunres-why
+                           diffrunres-hmap make-diffentry diff-fmt-ms3 diff-map-new diff-bind diff-retire
+                           diff-bind-names diff-rewrite-request diff-compare-reply diff-step-same diff-step-vary
+                           diff-step-new diff-step-free diff-step-err diff-step-free-err
+                           diff-number-steps diff-step-request diff-apply-step diff-run-steps))
+
+;; Checks so far, as (passed . failed).
+(type Tally (pair i64 i64))
+
+;; Counts one check, and prints its label if it failed.
+(def- chk ((n Tally) (ok bool) (label str)) -> Tally !io
+  (if ok
+    (cons (fx+ (car n) 1) (cdr n))
+    (progn (print (cat "[FAIL] " label)) (cons (car n) (fx+ (cdr n) 1)))))
+
+;; Like chk, for two values that must be equal under equal, printing both when they differ.
+(def- chk-eq ((n Tally) (got any) (want any) (label str)) -> Tally !io
+  (chk n (equal got want) (cat label ": got " (format-sexp got) ", want " (format-sexp want))))
+
+;; ---- The canned daemon ----------------------------------------------------------------------
+;; The two sides number objects differently on purpose, and their clocks, pids and profile
+;; timings disagree throughout. Everything the oracle calls exact still has to match.
+
+;; Legacy tensor handle: slot plus generation, so a reused slot spells a fresh id.
+(def- legacy-tensor ((slot i64) (gen i64)) -> str (str (fx+ (fx* gen 65536) slot)))
+
+;; Candidate tensor handle, with a different slot assignment and generation base.
+(def- cand-tensor ((slot i64) (gen i64)) -> str
+  (str (fx+ (fx* (fx+ gen 11) 131072) (fx- 60000 slot))))
+
+;; Reference to a named object inside a request template.
+(def- ref ((ns str) (name str)) -> str (cat "{" ns ":" name "}"))
+
+;; Deterministic hex payload of n bytes, distinct per cycle and salt.
+(def- hex-loop ((seed i64) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let* ((v (fxmod (fx+ (fx* seed 2654435761) (fx* (fx+ i 1) 40503)) 256))
+           (digits "0123456789abcdef"))
+      (hex-loop seed (fx+ i 1) n
+                (cat acc (sub digits (fx/ v 16) (fx+ (fx/ v 16) 1))
+                     (sub digits (fxmod v 16) (fx+ (fxmod v 16) 1)))))))
+
+;; DOWNLOAD_INLINE reply for 16 bytes. The payload is exact, so one flipped bit must fail.
+(def- download-reply ((seed i64)) -> str (cat "OK @ INLINE 16 " (hex-loop seed 0 16 "")))
+
+;; INFO with a side-specific pid, uptime and session path, and identical everything else.
+;; The shipping daemon folds its pid into session_dir rather than printing one; the comparator
+;; handles both spellings, and the live transcript exercises the real one.
+(def- info-reply ((side str) (handles i64) (bytes i64) (graphs i64)) -> str
+  (let ((pid (if (equal side "legacy") "4242" "97531")))
+    (cat "OK @ backend=cpu device_id=0 device_name=cpu sm_arch=none pid=" pid
+         " uptime_ms=" (if (equal side "legacy") "1204" "98765")
+         " active_handles=" (str handles) " active_blobs=0 active_bytes=" (str bytes)
+         " peak_bytes=4096 cuda_allocs=0 cuda_syncs=0 last_batch_ms=" (if (equal side "legacy") "0.250000" "1.750000")
+         " vram_free=0 vram_total=0 capturing=0 live_graphs=" (str graphs)
+         " cpu_threads=2 session_dir=/tmp/alien-ml-" pid "/session cache_dir=/tmp/alien-cache-" pid "/alien-ml")))
+
+;; STATS answer. Today's daemon doesn't implement the verb and replies ERR_PARSE, which the live
+;; transcript checks exactly; this models the counted form so the clock slack can't hide a count.
+(def- stats-reply ((side str) (handles i64) (bytes i64) (allocs i64)) -> str
+  (cat "OK @ live_handles=" (str handles) " live_bytes=" (str bytes)
+       " total_allocs=" (str allocs) " total_frees=" (str (fx- allocs handles))
+       " timestamp_ms=" (if (equal side "legacy") "1798425000123" "1798425009876")
+       " wall_ns=" (if (equal side "legacy") "881234567890" "990123456789")))
+
+;; PLAN_PROFILE for the six-op plan, jittered per side and per call. Kind order, tie order and
+;; top order all move, while counts, labels and the plan itself stay put, and every sum is honest:
+;; the jitter lands on one op, its category and the total together.
+(def- profile-reply ((side str) (j i64)) -> str
+  (if (equal side "legacy")
+    (cat "OK @ total_ms=" (diff-fmt-ms3 (fx+ 3000 j)) " n_ops=6 by_kind=EW_BINARY:2:" (diff-fmt-ms3 (fx+ 1200 j))
+         ",EW_UNARY:2:0.800,ALLOC:1:0.500,k:fused:1:0.500 top_ops=#1:EW_BINARY:" (diff-fmt-ms3 (fx+ 700 j))
+         ",#4:EW_BINARY:0.500,#0:ALLOC:0.500,#3:fz_add:0.500,#2:EW_UNARY:0.450,#5:EW_UNARY:0.350")
+    (cat "OK @ total_ms=" (diff-fmt-ms3 (fx+ 2700 j)) " n_ops=6 by_kind=k:fused:1:" (diff-fmt-ms3 (fx+ 700 j))
+         ",EW_UNARY:2:0.900,EW_BINARY:2:0.700,ALLOC:1:0.400 top_ops=#3:fz_add:" (diff-fmt-ms3 (fx+ 700 j))
+         ",#2:EW_UNARY:0.500,#1:EW_BINARY:0.400,#5:EW_UNARY:0.400,#0:ALLOC:0.400,#4:EW_BINARY:0.300")))
+
+;; The cand profile above puts k:fused first only while its jitter keeps it ahead of EW_UNARY,
+;; so callers pass jitter of at least 200 for that side. This wrapper keeps that rule in one place.
+(def- profile-step ((label str) (i i64)) -> DiffStep
+  (diff-step-vary ':ok label "PLAN_PROFILE" (cat (ref "plan" "p1") " 2 " (ref "tensor" "base") " " (ref "tensor" "weights"))
+        (profile-reply "legacy" (fxmod i 5)) (profile-reply "cand" (fx+ 200 (fxmod i 7)))))
+
+;; Opening objects every cycle leans on: two tensors, a stream, an event, a graph and a plan.
+(def- prelude () -> (list DiffStep)
+  (list
+    (diff-step-same ':ok "pre-ping" "PING" "" "OK @ PONG")
+    (diff-step-vary ':ok "pre-info" "INFO" "" (info-reply "legacy" 0 0 0) (info-reply "cand" 0 0 0))
+    (diff-step-vary ':ok "pre-stats" "STATS" "" (stats-reply "legacy" 0 0 0) (stats-reply "cand" 0 0 0))
+    (diff-step-new ':ok "pre-base" "ALLOC" "f32 16" (cat "OK @ " (legacy-tensor 1 1)) (cat "OK @ " (cand-tensor 1 1)) '("base"))
+    (diff-step-new ':ok "pre-weights" "UPLOAD_INLINE" (cat "f32 16 " (hex-loop 7 0 64 ""))
+              (cat "OK @ " (legacy-tensor 2 1)) (cat "OK @ " (cand-tensor 2 1)) '("weights"))
+    (diff-step-new ':ok "pre-stream" "STREAM_CREATE" "0" "OK @ 1" "OK @ 3" '("s1"))
+    (diff-step-new ':ok "pre-event" "EVENT_CREATE" "" "OK @ 1" "OK @ 5" '("e1"))
+    (diff-step-same ':ok "pre-cgraph-begin" "CGRAPH_BEGIN" "" "OK @ 1")
+    (diff-step-new ':ok "pre-graph" "CGRAPH_END" "" "OK @ 1" "OK @ 2" '("g1"))
+    (diff-step-new ':ok "pre-plan" "PLAN_CREATE_INLINE"
+              (cat "INPUTS 2;OUTPUTS 2 4 5;NOPS 6;ALLOC f32 16;EW_BINARY add p:0 p:1;EW_UNARY neg r:1;"
+                   "KERNEL_LAUNCH fused r:2;EW_BINARY mul r:3 p:0;EW_UNARY relu r:4")
+              "OK @ 1" "OK @ 4" '("p1"))
+    (diff-step-new ':ok "pre-blob" "BLOB_ALLOC" "256" "OK @ 1 /tmp/alien-ml-4242/session/b_1.bin"
+              "OK @ 1 /tmp/alien-ml-97531/session/b_1.bin" '("b1"))
+    (diff-step-free ':ok "pre-blob-ack" "BLOB_ACK" (ref "blob" "b1") "OK @ 1" "blob" "b1")
+    (diff-step-same ':ok "pre-stream-set" "STREAM_SET" (ref "stream" "s1") "OK @ 1")
+    (diff-step-vary ':ok "pre-stream-get" "STREAM_GET" "" "OK @ 1" "OK @ 3")
+    (diff-step-err "pre-bad-alloc" "ALLOC" "f128 4" "ERR @ 0 ERR_PARSE bad ALLOC" '("ERR_PARSE"))
+    (diff-step-same ':ok "pre-download" "DOWNLOAD_INLINE" (ref "tensor" "base") (download-reply 11))))
+
+;; One work cycle: six tensors through alloc, fill, ops and downloads, a stale free, and a slot
+;; that comes back with a new generation. The cycle frees everything it made, so INFO and STATS
+;; at its end can state exact counts, and its last step rotates through the variable replies.
+(def- cycle ((i i64)) -> (list DiffStep)
+  (let* ((p (cat "c" (str i) "-"))
+         (slot (fx+ 10 (fx* i 8)))
+         (a (cat p "a")) (b (cat p "b")) (c (cat p "c")) (d (cat p "d")) (a2 (cat p "a2")) (e (cat p "e"))
+         (allocs (fx+ 2 (fx* 6 (fx+ i 1)))))
+    (list
+      (diff-step-new ':ok (cat p "alloc") "ALLOC" "f32 16" (cat "OK @ " (legacy-tensor slot 1))
+                (cat "OK @ " (cand-tensor slot 1)) (list a))
+      (diff-step-new ':ok (cat p "fill") "FILL" "f32 16 0x3fc00000" (cat "OK @ " (legacy-tensor (fx+ slot 1) 1))
+                (cat "OK @ " (cand-tensor (fx+ slot 1) 1)) (list b))
+      (diff-step-new ':ok (cat p "binary") "EW_BINARY" (cat "add " (ref "tensor" a) " " (ref "tensor" b))
+                (cat "OK @ " (legacy-tensor (fx+ slot 2) 1)) (cat "OK @ " (cand-tensor (fx+ slot 2) 1)) (list c))
+      (diff-step-new ':ok (cat p "unary") "EW_UNARY" (cat "neg " (ref "tensor" c))
+                (cat "OK @ " (legacy-tensor (fx+ slot 3) 1)) (cat "OK @ " (cand-tensor (fx+ slot 3) 1)) (list d))
+      (diff-step-same ':ok (cat p "download") "DOWNLOAD_INLINE" (ref "tensor" d) (download-reply (fx+ 100 i)))
+      (diff-step-free ':ok (cat p "free-a") "FREE" (ref "tensor" a) "OK @ 1" "tensor" a)
+      (diff-step-free-err (cat p "stale-free") "FREE" (ref "tensor" a) "ERR @ 0 ERR_STALE_HANDLE stale handle"
+                          "tensor" a '("ERR_STALE_HANDLE"))
+      (diff-step-new ':ok (cat p "reuse") "ALLOC" "f32 16" (cat "OK @ " (legacy-tensor slot 2))
+                (cat "OK @ " (cand-tensor slot 2)) (list a2))
+      (diff-step-new ':ok (cat p "binary2") "EW_BINARY" (cat "mul " (ref "tensor" a2) " " (ref "tensor" b))
+                (cat "OK @ " (legacy-tensor (fx+ slot 4) 1)) (cat "OK @ " (cand-tensor (fx+ slot 4) 1)) (list e))
+      (diff-step-same ':ok (cat p "download2") "DOWNLOAD_INLINE" (ref "tensor" e) (download-reply (fx+ 500 i)))
+      (diff-step-free ':ok (cat p "free-b") "FREE" (ref "tensor" b) "OK @ 1" "tensor" b)
+      (diff-step-free ':ok (cat p "free-c") "FREE" (ref "tensor" c) "OK @ 1" "tensor" c)
+      (diff-step-free ':ok (cat p "free-d") "FREE" (ref "tensor" d) "OK @ 1" "tensor" d)
+      (diff-step-free ':ok (cat p "free-e") "FREE" (ref "tensor" e) "OK @ 1" "tensor" e)
+      (diff-step-free ':ok (cat p "free-a2") "FREE" (ref "tensor" a2) "OK @ 1" "tensor" a2)
+      (cond
+        ((fx= (fxmod i 4) 0) (diff-step-vary ':ok (cat p "info") "INFO" "" (info-reply "legacy" 2 128 1) (info-reply "cand" 2 128 1)))
+        ((fx= (fxmod i 4) 1) (diff-step-vary ':ok (cat p "stats") "STATS" "" (stats-reply "legacy" 2 128 allocs)
+                                    (stats-reply "cand" 2 128 allocs)))
+        ((fx= (fxmod i 4) 2) (profile-step (cat p "profile") i))
+        (t (diff-step-vary ':ok (cat p "stream-get") "STREAM_GET" "" "OK @ 1" "OK @ 3"))))))
+
+;; Cycles i through n-1, flattened.
+(def- cycles ((i i64) (n i64)) -> (list DiffStep)
+  (if (fx>= i n) nil (append (cycle i) (cycles (fx+ i 1) n))))
+
+;; Closing stretch: plan outputs, a blob download, stream slot reuse, teardown of every namespace,
+;; stale probes against each, and a poisoned session that stays poisoned until SHUTDOWN.
+(def- tail-steps () -> (list DiffStep)
+  (list
+    (diff-step-new ':ok "tail-plan-run" "PLAN_RUN"
+              (cat (ref "plan" "p1") " 2 " (ref "tensor" "base") " " (ref "tensor" "weights") " 0")
+              (cat "OK @ " (legacy-tensor 900 1) " " (legacy-tensor 901 1))
+              (cat "OK @ " (cand-tensor 900 1) " " (cand-tensor 901 1)) '("o1" "o2"))
+    (diff-step-same ':ok "tail-download-o1" "DOWNLOAD_INLINE" (ref "tensor" "o1") (download-reply 900))
+    (diff-step-new ':ok "tail-download-o2" "DOWNLOAD_INLINE" (ref "tensor" "o2")
+              "OK @ BLOB 2 /tmp/alien-ml-4242/session/b_2.bin 65536"
+              "OK @ BLOB 7 /tmp/alien-ml-97531/session/b_7.bin 65536" '("dl"))
+    (diff-step-free ':ok "tail-blob-ack" "BLOB_ACK" (ref "blob" "dl") "OK @ 1" "blob" "dl")
+    (diff-step-free ':ok "tail-free-o1" "FREE" (ref "tensor" "o1") "OK @ 1" "tensor" "o1")
+    (diff-step-free ':ok "tail-free-o2" "FREE" (ref "tensor" "o2") "OK @ 1" "tensor" "o2")
+    (diff-step-new ':ok "tail-blob" "BLOB_ALLOC" "512" "OK @ 3 /tmp/alien-ml-4242/session/b_3.bin"
+              "OK @ 8 /tmp/alien-ml-97531/session/b_8.bin" '("b2"))
+    (diff-step-free ':ok "tail-blob-ack2" "BLOB_ACK" (ref "blob" "b2") "OK @ 1" "blob" "b2")
+    (diff-step-new ':ok "tail-stream2" "STREAM_CREATE" "-1" "OK @ 2" "OK @ 4" '("s2"))
+    (diff-step-same ':ok "tail-stream-set2" "STREAM_SET" (ref "stream" "s2") "OK @ 1")
+    (diff-step-vary ':ok "tail-stream-get2" "STREAM_GET" "" "OK @ 2" "OK @ 4")
+    (diff-step-same ':ok "tail-event-record" "EVENT_RECORD" (cat (ref "event" "e1") " " (ref "stream" "s2")) "OK @ 1")
+    (diff-step-same ':ok "tail-event-sync" "EVENT_SYNC" (ref "event" "e1") "OK @ 1")
+    (diff-step-same ':ok "tail-stream-sync" "STREAM_SYNC" (ref "stream" "s2") "OK @ 1")
+    (diff-step-same ':ok "tail-cgraph-run" "CGRAPH_RUN" (cat (ref "graph" "g1") " 1 3") "OK @ 1")
+    (diff-step-same ':ok "tail-plan-info" "PLAN_INFO" (ref "plan" "p1") "OK @ ops=6 cgraph=0 replays=1 captures=0")
+    (profile-step "tail-profile" 30)
+    (diff-step-err "tail-bad-binary" "EW_BINARY" (cat "add " (ref "tensor" "base") " 0")
+          "ERR @ 0 ERR_INVALID_ARG invalid handle" '("ERR_INVALID_ARG"))
+    (diff-step-err "tail-stale-download" "DOWNLOAD_INLINE" (ref "tensor" "o1")
+          "ERR @ 0 ERR_STALE_HANDLE stale handle" '("ERR_STALE_HANDLE"))
+    (diff-step-same ':ok "tail-stream-default" "STREAM_SET" "0" "OK @ 1")
+    (diff-step-same ':ok "tail-stream-get0" "STREAM_GET" "" "OK @ 0")
+    (diff-step-free ':ok "tail-stream-free2" "STREAM_FREE" (ref "stream" "s2") "OK @ 1" "stream" "s2")
+    (diff-step-new ':ok "tail-stream3" "STREAM_CREATE" "0" "OK @ 2" "OK @ 4" '("s3"))
+    (diff-step-free ':ok "tail-stream-free3" "STREAM_FREE" (ref "stream" "s3") "OK @ 1" "stream" "s3")
+    (diff-step-free ':ok "tail-event-free" "EVENT_FREE" (ref "event" "e1") "OK @ 1" "event" "e1")
+    (diff-step-err "tail-event-stale" "EVENT_SYNC" (ref "event" "e1")
+          "ERR @ 0 ERR_INVALID_ARG invalid event id" '("ERR_INVALID_ARG"))
+    (diff-step-free ':ok "tail-graph-free" "CGRAPH_FREE" (ref "graph" "g1") "OK @ 1" "graph" "g1")
+    (diff-step-err "tail-graph-stale" "CGRAPH_RUN" (cat (ref "graph" "g1") " 1 1")
+          "ERR @ 0 ERR_INVALID_ARG unknown graph" '("ERR_INVALID_ARG"))
+    (diff-step-free ':ok "tail-plan-free" "PLAN_FREE" (ref "plan" "p1") "OK @ 1" "plan" "p1")
+    (diff-step-err "tail-plan-stale" "PLAN_INFO" (ref "plan" "p1")
+          "ERR @ 0 ERR_INVALID_ARG unknown plan_id" '("ERR_INVALID_ARG"))
+    (diff-step-free ':ok "tail-stream-free1" "STREAM_FREE" (ref "stream" "s1") "OK @ 1" "stream" "s1")
+    (diff-step-vary ':ok "tail-info" "INFO" "" (info-reply "legacy" 2 128 0) (info-reply "cand" 2 128 0))
+    (diff-step-vary ':ok "tail-stats" "STATS" "" (stats-reply "legacy" 2 128 172) (stats-reply "cand" 2 128 172))
+    (diff-step-err "tail-poison" "EW_BINARY" (cat "add " (ref "tensor" "base") " " (ref "tensor" "weights"))
+          "ERR @ 0 ERR_SESSION_POISONED CUDA launch/sync failed: 719" '("ERR_SESSION_POISONED"))
+    (diff-step-err "tail-poisoned-alloc" "ALLOC" "f32 16"
+          "ERR @ 0 ERR_SESSION_POISONED session is poisoned" '("ERR_SESSION_POISONED"))
+    (diff-step-same ':ok "tail-shutdown" "SHUTDOWN" "" "OK @ BYE")))
+
+;; The full canned transcript: 16 prelude ops, 28 cycles of 16, and a 36-op tail.
+(def- transcript () -> (list DiffStep)
+  (diff-number-steps (append (append (prelude) (cycles 0 28)) (tail-steps)) 1 nil))
+
+;; ---- Planted mutations ------------------------------------------------------------------------
+
+;; One mutation: where it lands, and a fragment the failure must mention.
+(struct Mutation (name str) (label str) (needle str))
+
+;; Step behind a label. A mutation naming a step that no longer exists is a test bug, so it raises.
+(def- step-of ((label str) (xs (list DiffStep))) -> DiffStep
+  (cond
+    ((null xs) (error (cat "no transcript step labelled " label)))
+    ((equal (diffstep-label (car xs)) label) (car xs))
+    (t (step-of label (cdr xs)))))
+
+;; Steps with one candidate reply replaced.
+(def- replace-cand ((xs (list DiffStep)) (label str) (line str)) -> (list DiffStep)
+  (cond
+    ((null xs) nil)
+    ((equal (diffstep-label (car xs)) label) (cons (diffstep-with-cand (car xs) line) (cdr xs)))
+    (t (cons (car xs) (replace-cand (cdr xs) label line)))))
+
+;; Tokens with position i replaced.
+(def- set-token-loop ((xs (list str)) (i i64) (new str)) -> (list str)
+  (cond ((null xs) nil) ((fx= i 0) (cons new (cdr xs))) (t (cons (car xs) (set-token-loop (cdr xs) (fx- i 1) new)))))
+
+;; Line with one space-separated token replaced.
+(def- set-token ((line str) (i i64) (new str)) -> str
+  (string-join (set-token-loop (s/split-char line 32) i new) " "))
+
+;; Line with the low bit of its last hex digit flipped, which is a one-bit tensor corruption.
+(def- flip-last-bit ((line str)) -> str
+  (let* ((c (byte line (fx- (len line) 1)))
+         (v (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+         (digits "0123456789abcdef")
+         (w (fx- v (if (fx= (fxmod v 2) 0) -1 1))))
+    (cat (sub line 0 (fx- (len line) 1)) (sub digits w (fx+ w 1)))))
+
+;; Candidate reply for a mutation, derived from the honest one so nothing else drifts.
+;; The missing-kind case relabels ALLOC as CAST throughout and keeps every sum honest, which
+;; means only the cross-side kind comparison can catch it.
+(def- mutated-line ((name str) (x DiffStep)) -> str
+  (let ((line (diffstep-cand x)))
+    (cond
+      ((equal name "byte-flip") (flip-last-bit line))
+      ((equal name "error-code") (s/replace-all line "ERR_PARSE" "ERR_INVALID_ARG"))
+      ((equal name "alias") (set-token line 2 (cand-tensor 2 1)))
+      ((equal name "resurrect") (set-token line 2 (cand-tensor 42 1)))
+      ((equal name "missing-kind") (s/replace-all line "ALLOC" "CAST"))
+      ((equal name "negative-time") (s/replace-all line "ALLOC:1:0.400" "ALLOC:1:-0.400"))
+      ((equal name "req-id") (set-token line 1 (str (fx+ (diffstep-req x) 1))))
+      ((equal name "live-bytes") (s/replace-all line "live_bytes=128" "live_bytes=192"))
+      (t line))))
+
+;; The eight mutations the oracle has to catch on the spot.
+(def- mutations () -> (list Mutation)
+  (list (make-mutation "byte-flip" "c5-download" "DOWNLOAD_INLINE")
+        (make-mutation "error-code" "pre-bad-alloc" "ERR_INVALID_ARG")
+        (make-mutation "alias" "c6-alloc" "aliasing")
+        (make-mutation "resurrect" "c6-alloc" "resurrected")
+        (make-mutation "missing-kind" "c6-profile" "ALLOC")
+        (make-mutation "negative-time" "c6-profile" "by_kind")
+        (make-mutation "req-id" "c7-download" "req_id")
+        (make-mutation "live-bytes" "c9-stats" "live_bytes")))
+
+;; Runs each mutation and requires failure at exactly that op, not somewhere downstream.
+;; A comparator that notices three ops later has already accepted state it shouldn't have.
+(def- run-mutations ((n Tally) (steps (list DiffStep)) (xs (list Mutation))) -> Tally !io
+  (if (null xs)
+    n
+    (let* ((m (car xs))
+           (x (step-of (mutation-label m) steps))
+           (r (diff-run-steps (replace-cand steps (mutation-label m) (mutated-line (mutation-name m) x))
+                         (diff-map-new) 0)))
+      (run-mutations (chk n (and (fx= (diffrunres-done r) (fx- (diffstep-req x) 1))
+                                 (s/contains (diffrunres-why r) (mutation-needle m))
+                                 (s/contains (diffrunres-why r) (mutation-label m)))
+                          (cat "mutation " (mutation-name m) " fails at its own op: done="
+                               (str (diffrunres-done r)) " why=" (diffrunres-why r)))
+                     steps (cdr xs)))))
+
+;; ---- Direct comparator checks -------------------------------------------------------------------
+;; The transcript and mutations cover the paths a session takes. These cover the ones it
+;; shouldn't get away with either, including the overflow profile shape the canned plan can't reach.
+
+;; True when a comparison fails and says why in the expected terms.
+(def- rejects? ((v DiffVerdict) (needle str)) -> bool
+  (and (not (diffverdict-ok v)) (s/contains (diffverdict-why v) needle)))
+
+;; Map with one more named live object. The binds here are known good, so this keeps the map
+;; and drops the verdict; a setup mistake shows up as the check that needed the object failing.
+(def- named ((hmap DiffHandleMap) (ns str) (legacy str) (cand str) (name str)) -> DiffHandleMap
+  (let ((v (diff-bind hmap ns legacy cand)))
+    (diffverdict-hmap (diff-bind-names (diffverdict-hmap v) (diffverdict-created v) (list name)))))
+
+;; Map with a live tensor t and stream s, plus a freed blob, for checks that need existing state.
+(def- seeded-map () -> DiffHandleMap
+  (diffverdict-hmap
+    (diff-retire (named (named (named (diff-map-new) "tensor" "65537" "900001" "t")
+                               "stream" "1" "3" "s")
+                        "blob" "5" "6" "gone")
+                 "blob" "gone")))
+
+;; Bijection rules that no single transcript can show twice.
+(def- test-map ((n0 Tally)) -> Tally !io
+  (let* ((m (seeded-map))
+         (n (chk n0 (rejects? (diff-bind m "tensor" "65537" "900002") "aliasing")
+                 "two candidate ids can't claim one legacy tensor"))
+         (n (chk n (rejects? (diff-bind m "tensor" "65538" "900001") "aliasing")
+                 "two legacy tensors can't claim one candidate id"))
+         (n (chk n (diffverdict-ok (diff-bind m "stream" "65537" "900001"))
+                 "the same ids in another namespace are other objects"))
+         (n (chk n (rejects? (diff-bind m "tensor" "065538" "900002") "malformed")
+                 "a leading zero doesn't spell a handle"))
+         (n (chk n (rejects? (diff-bind m "tensor" "0" "900002") "malformed") "zero isn't an object"))
+         (n (chk n (rejects? (diff-bind m "tensor" "18446744073709551616" "900002") "malformed")
+                 "a handle past u64 is malformed rather than wrapped"))
+         (n (chk n (diffverdict-ok (diff-bind m "tensor" "18446744073709551615" "18446744073709551614"))
+                 "handles at the top of u64 still bind exactly"))
+         (dead (diffverdict-hmap (diff-retire m "tensor" "t")))
+         (n (chk n (rejects? (diff-bind dead "tensor" "131073" "900001") "resurrected")
+                 "a freed candidate tensor id can't return under a fresh legacy id"))
+         (n (chk-eq n (diff-rewrite-request dead "cand" "FREE {tensor:t}") (cons "" "FREE 900001")
+                    "a stale probe still rewrites to the candidate's own stale handle"))
+         (n (chk n (s/contains (car (diff-rewrite-request dead "cand" "FREE {tensor:nope}")) "unknown")
+                 "an unknown reference fails instead of passing through"))
+         (n (chk n (s/contains (car (diff-rewrite-request dead "cand" "FREE {tensor:t")) "unmatched")
+                 "a broken template fails"))
+         (s1 (diffverdict-hmap (diff-bind (diff-map-new) "stream" "2" "4")))
+         (s1 (diffverdict-hmap (diff-bind-names s1 (list (make-diffentry "stream" "" "2" "4")) '("s"))))
+         (s2 (diffverdict-hmap (diff-retire s1 "stream" "s"))))
+    (chk n (diffverdict-ok (diff-bind s2 "stream" "2" "4"))
+         "a freed stream slot may honestly come back, since the daemon reuses slots")))
+
+;; Profile with 16 shown categories, an overflow tail and exactly 10 top ops, descending by construction.
+(def- overflow-profile ((first-us i64) (extra-ops i64)) -> str
+  (let ((kinds "A:1:0.160,B:1:0.150,C:1:0.140,D:1:0.130,E:1:0.120,F:1:0.110,G:1:0.100,H:1:0.090,I:1:0.080,J:1:0.070,K:1:0.060,L:1:0.050,M:1:0.040,N:1:0.030,O:1:0.020,P:1:0.010"))
+    (cat "OK 9 total_ms=" (diff-fmt-ms3 (fx+ 1400 (fx- first-us 160))) " n_ops=" (str (fx+ 16 extra-ops))
+         " by_kind=" (s/replace-all kinds "A:1:0.160" (cat "A:1:" (diff-fmt-ms3 first-us)))
+         " other_kinds=2:" (str extra-ops) ":0.040 top_ops=#0:A:" (diff-fmt-ms3 first-us)
+         ",#1:B:0.150,#2:C:0.140,#3:D:0.130,#4:E:0.120,#5:F:0.110,#6:G:0.100,#7:H:0.090,#8:I:0.080,#9:J:0.070")))
+;; Honest overflow with one hidden top, so counts and times fit under all hidden limits.
+;; The hidden top 0.600 is tenth in rank, every omitted op is slower, and the hidden
+;; total meets the smallest shown limit from below.
+(def- honest-hidden-profile ((hidden-label str)) -> str
+  (cat "OK 9 total_ms=" (diff-fmt-ms3 12645) " n_ops=33 by_kind=A:2:1.100,B:2:1.040,C:2:0.980,D:2:0.920,E:2:0.860,F:2:0.800,G:2:0.740,H:2:0.680,I:2:0.640,J:2:0.630,K:2:0.620,L:2:0.616,M:2:0.610,N:2:0.606,O:2:0.602,P:2:0.601 other_kinds=1:1:0.600 top_ops=#0:A:1.000,#1:B:0.950,#2:C:0.900,#3:D:0.850,#4:E:0.800,#5:F:0.750,#6:G:0.700,#7:H:0.650,#8:I:0.620,#9:" hidden-label ":0.600"))
+
+;; Overflow profile whose hidden total and hidden top can be set independently.
+;; The hidden top sits third so rank order still holds for the boundary cases.
+(def- hidden-time-profile ((hidden-us i64) (extra-us i64)) -> str
+  (cat "OK 9 total_ms=" (diff-fmt-ms3 (fx+ 1360 extra-us)) " n_ops=19 by_kind=A:1:0.160,B:1:0.150,C:1:0.140,D:1:0.130,E:1:0.120,F:1:0.110,G:1:0.100,H:1:0.090,I:1:0.080,J:1:0.070,K:1:0.060,L:1:0.050,M:1:0.040,N:1:0.030,O:1:0.020,P:1:0.010 other_kinds=2:3:" (diff-fmt-ms3 extra-us) " top_ops=#0:A:0.160,#1:B:0.150,#2:HIDDEN:" (diff-fmt-ms3 hidden-us) ",#3:C:0.140,#4:D:0.130,#5:E:0.120,#6:F:0.110,#7:G:0.100,#8:H:0.090,#9:I:0.080"))
+
+;; Honest kinds with two distinct hidden labels in the top ten but only one hidden kind.
+;; Sum and smallest-category limits fit, so only the distinct-kind count can reject it.
+(def- distinct-hidden-profile () -> str
+  (cat "OK 9 total_ms=" (diff-fmt-ms3 13245) " n_ops=34 by_kind=A:2:1.100,B:2:1.040,C:2:0.980,D:2:0.920,E:2:0.860,F:2:0.800,G:2:0.740,H:2:0.680,I:2:0.640,J:2:0.630,K:2:0.620,L:2:0.616,M:2:0.610,N:2:0.606,O:2:0.602,P:2:0.601 other_kinds=1:2:1.200 top_ops=#0:A:1.000,#1:B:0.950,#2:C:0.900,#3:D:0.850,#4:E:0.800,#5:F:0.750,#6:G:0.700,#7:H:0.650,#8:_ZZ4mainENK3$_0clEv:0.600,#9:SECOND:0.590"))
+
+;; Uniform 0.200 categories with one hidden top, for smallest-category and rounding checks.
+;; The hidden top leads when it is larger and trails when it is smaller, keeping rank order.
+(def- uniform-hidden-profile ((hidden-us i64) (extra-us i64)) -> str
+  (let ((kinds "A:1:0.200,B:1:0.200,C:1:0.200,D:1:0.200,E:1:0.200,F:1:0.200,G:1:0.200,H:1:0.200,I:1:0.200,J:1:0.200,K:1:0.200,L:1:0.200,M:1:0.200,N:1:0.200,O:1:0.200,P:1:0.200")
+        (hidden (diff-fmt-ms3 hidden-us)))
+    (if (fx>= hidden-us 200)
+      (cat "OK 9 total_ms=" (diff-fmt-ms3 (fx+ 3200 extra-us)) " n_ops=19 by_kind=" kinds " other_kinds=2:3:" (diff-fmt-ms3 extra-us) " top_ops=#0:HIDDEN:" hidden ",#1:A:0.200,#2:B:0.200,#3:C:0.200,#4:D:0.200,#5:E:0.200,#6:F:0.200,#7:G:0.200,#8:H:0.200,#9:I:0.200")
+      (cat "OK 9 total_ms=" (diff-fmt-ms3 (fx+ 3200 extra-us)) " n_ops=19 by_kind=" kinds " other_kinds=2:3:" (diff-fmt-ms3 extra-us) " top_ops=#0:A:0.200,#1:B:0.200,#2:C:0.200,#3:D:0.200,#4:E:0.200,#5:F:0.200,#6:G:0.200,#7:H:0.200,#8:I:0.200,#9:HIDDEN:" hidden))))
+
+;; Reply rules: exactness, the closed variable list, and profiles that lie in specific ways.
+(def- test-replies ((n0 Tally)) -> Tally !io
+  (let* ((m (seeded-map))
+         (prof (cat "OK 9 " (sub (profile-reply "legacy" 0) 5 (len (profile-reply "legacy" 0)))))
+         (n (chk n0 (diffverdict-ok (diff-compare-reply "STATS" "ERR 3 0 ERR_PARSE unknown verb"
+                                                         "ERR 3 0 ERR_PARSE unknown verb" m))
+                 "the shipping daemon's STATS error compares exactly"))
+         (n (chk n (rejects? (diff-compare-reply "STATS" "ERR 3 0 ERR_PARSE unknown verb"
+                                                 "ERR 3 0 ERR_PARSE unknown  verb" m) "differs at byte")
+                 "even spacing inside an error is exact"))
+         (n (chk n (rejects? (diff-compare-reply "PING" "OK 1 PONG" "OK 1 PONG " m) "printable")
+                 "a trailing space is framing, not a detail"))
+         (n (chk n (rejects? (diff-compare-reply "PING" "OK 1 PONG" (cat "OK 1 PO" (bytes-byte 0) "NG") m)
+                             "printable")
+                 "a NUL can't ride inside a reply"))
+         (n (chk n (rejects? (diff-compare-reply "PING" "OK 01 PONG" "OK 01 PONG" m) "req_id")
+                 "both sides spelling a req id wrongly still fails"))
+         (n (chk n (rejects? (diff-compare-reply "INFO" "OK 2 backend=cpu pid=1 active_bytes=8"
+                                                 "OK 2 backend=cpu pid=2" m) "field count")
+                 "a dropped INFO field isn't volatile"))
+         (n (chk n (rejects? (diff-compare-reply "INFO" "OK 2 backend=cpu pid=1" "OK 2 pid=2 backend=cpu" m)
+                             "diverge")
+                 "INFO field order is protocol"))
+         (n (chk n (rejects? (diff-compare-reply "INFO" "OK 2 pid=1 pid=1" "OK 2 pid=2 pid=2" m) "repeated")
+                 "a repeated INFO field fails"))
+         (n (chk n (rejects? (diff-compare-reply "INFO" "OK 2 pid=1x" "OK 2 pid=2" m) "well-formed")
+                 "a volatile field still has to be well formed"))
+         (n (chk n (rejects? (diff-compare-reply "INFO" "OK 2 session_dir=relative/x" "OK 2 session_dir=/tmp/x" m)
+                             "well-formed")
+                 "a session path must be absolute"))
+         (n (chk n (diffverdict-ok (diff-compare-reply "PLAN_PROFILE" (overflow-profile 160 3)
+                                                       (overflow-profile 260 3) m))
+                 "an overflow profile passes when totals and shared kinds agree"))
+         (n (chk n (rejects? (diff-compare-reply "PLAN_PROFILE" (overflow-profile 160 3)
+                                                 (overflow-profile 260 4) m) "n_ops")
+                 "other_kinds can't smuggle extra ops"))
+         (n (chk n (rejects? (diff-compare-reply "PLAN_PROFILE" prof
+                                                 (s/replace-all prof "total_ms=3.000" "total_ms=9.000") m) "sum")
+                 "a total its categories don't support fails"))
+         (n (chk n (rejects? (diff-compare-reply "PLAN_PROFILE" prof
+                                                 (s/replace-all prof "#5:EW_UNARY:0.350" "#9:EW_UNARY:0.350") m)
+                             "outside the plan")
+                 "a top op outside the plan fails"))
+         (n (chk n (rejects? (diff-compare-reply "PLAN_PROFILE" prof
+                                                 (s/replace-all (s/replace-all (s/replace-all prof "EW_BINARY:2:1.200" "EW_BINARY:2:SWAP") "EW_UNARY:2:0.800" "EW_UNARY:2:1.200") "SWAP" "0.800") m)
+                             "descending")
+                 "categories out of rank order fail"))
+         (n (chk n (rejects? (diff-compare-reply "PLAN_PROFILE" prof (cat prof " extra=1") m) "fields")
+                 "a profile can't grow a field the oracle hasn't agreed to read"))
+         (n (chk n (rejects? (diff-compare-reply "PLAN_RUN" "OK 4 65538 65539" "OK 4 900002 900002" m)
+                             "aliasing")
+                 "one reply can't hand back the same candidate tensor twice"))
+         (n (chk n (rejects? (diff-compare-reply "PLAN_RUN" "OK 4 65538 65539" "OK 4 900002" m) "counts")
+                 "plan output counts must match"))
+         (n (chk n (rejects? (diff-compare-reply "DOWNLOAD_INLINE" "OK 5 INLINE 2 abcd"
+                                                 "OK 5 BLOB 1 /tmp/x/b_1.bin 2" m) "shape")
+                 "spilling a download the legacy kept inline fails"))
+         (n (chk n (rejects? (diff-compare-reply "FILL" "OK 6 65538" "OK 6 900002 trailing" m) "isn't one")
+                 "a creation reply can't carry trailing words"))
+         (n (chk n (rejects? (diff-compare-reply "GEMM" "OK 7 65538" "OK 7 900002" m) "differs at byte")
+                 "an unlisted handle verb fails exact rather than being guessed at"))
+         (n (chk n (rejects? (diff-compare-reply "PING" "OK 8 PONG" "ERR 8 0 ERR_INTERNAL broken" m) "status")
+                 "OK against ERR is a divergence, whatever follows")))
+    (chk n (diffverdict-ok (diff-compare-reply "STREAM_GET" "OK 8 -1" "OK 8 -1" m))
+         "the comm stream sentinel matches exactly")))
+
+;; ---- Tombstones, atomicity and scale ------------------------------------------------------------
+;; These are the rules a single happy transcript can't show: what slot reuse does to old names,
+;; what a failed step leaves behind, and whether a long session stays linear.
+
+;; Slot reuse, plan generations and the atomicity of a failed step.
+(def- test-state ((n0 Tally)) -> Tally !io
+  (let* ((m (seeded-map))
+         (old (named (diff-map-new) "stream" "2" "4" "old"))
+         (old (diffverdict-hmap (diff-retire old "stream" "old")))
+         (n (chk-eq n0 (diff-rewrite-request old "cand" "STREAM_SYNC {stream:old}") (cons "" "STREAM_SYNC 4")
+                    "before reuse, a stale stream probe still names the old slot"))
+         (fresh (diff-bind old "stream" "2" "4"))
+         (n (chk n (diffverdict-ok fresh) "a freed stream slot itself may honestly come back"))
+         (n (chk n (rejects? (diff-bind-names (diffverdict-hmap fresh) (diffverdict-created fresh) '("old"))
+                             "tombstoned")
+                 "the reused slot can't recycle the retired name old"))
+         (new (diffverdict-hmap (diff-bind-names (diffverdict-hmap fresh) (diffverdict-created fresh) '("new"))))
+         (n (chk n (and (s/contains (car (diff-rewrite-request new "legacy" "X {stream:old}")) "retired")
+                        (s/contains (car (diff-rewrite-request new "cand" "X {stream:old}")) "retired"))
+                 "{stream:old} fails on both sides instead of aliasing the new stream"))
+         (n (chk-eq n (diff-rewrite-request new "cand" "STREAM_SYNC {stream:new}") (cons "" "STREAM_SYNC 4")
+                    "the new name owns the reused slot"))
+         (both (named (named (diff-map-new) "event" "2" "4" "a") "event" "3" "5" "b"))
+         (both (diffverdict-hmap (diff-retire (diffverdict-hmap (diff-retire both "event" "a")) "event" "b")))
+         (cross (named both "event" "2" "5" "c"))
+         (n (chk n (and (s/contains (car (diff-rewrite-request cross "legacy" "X {event:a}")) "retired")
+                        (s/contains (car (diff-rewrite-request cross "legacy" "X {event:b}")) "retired"))
+                 "reusing one side's slot from each of two objects tombstones both names"))
+         (plan (diffverdict-hmap (diff-retire (named (diff-map-new) "plan" "257" "513" "p") "plan" "p")))
+         (n (chk n (and (rejects? (diff-bind plan "plan" "257" "999") "resurrected")
+                        (rejects? (diff-bind plan "plan" "999" "513") "resurrected"))
+                 "a freed plan id carries a generation and can't return on either side"))
+         (graph (diffverdict-hmap (diff-retire (named (diff-map-new) "graph" "259" "515" "g") "graph" "g")))
+         (n (chk n (and (rejects? (diff-bind graph "graph" "259" "999") "resurrected")
+                        (rejects? (diff-bind graph "graph" "999" "515") "resurrected"))
+                 "a freed graph id can't return on either side"))
+         (n (chk n (and (rejects? (diff-retire m "tensor" "never-existed") "isn't live")
+                        (fx= (diff-live-count (diffverdict-hmap (diff-retire m "tensor" "never-existed")))
+                             (diff-live-count m))
+                        (rejects? (diff-retire (diff-map-new) "tensor" "ghost") "isn't live")
+                        (rejects? (diff-retire plan "plan" "p") "isn't live"))
+                 "retiring an unknown or already-freed object fails and leaves the map unchanged"))
+         (multi (diff-compare-reply "PLAN_RUN" "OK 4 65538 65539 65540" "OK 4 900002 900003 900002" m))
+         (n (chk n (and (rejects? multi "aliasing") (fx= (diff-live-count (diffverdict-hmap multi)) (diff-live-count m))
+                        (diffverdict-ok (diff-bind (diffverdict-hmap multi) "tensor" "65538" "900002")))
+                 "a failed multi-output reply commits none of its earlier bindings"))
+         (pair-v (diff-compare-reply "PLAN_RUN" "OK 4 65538 65539" "OK 4 900002 900003" m))
+         (names (diff-bind-names (diffverdict-hmap pair-v) (diffverdict-created pair-v) '("x" "t")))
+         (n (chk n (and (rejects? names "already used")
+                        (s/contains (car (diff-rewrite-request (diffverdict-hmap names) "cand" "X {tensor:x}")) "unknown")
+                        (diffverdict-ok (diff-bind-names (diffverdict-hmap names) (diffverdict-created pair-v)
+                                                         '("x" "y"))))
+                 "a failed naming pass doesn't keep the names that landed first"))
+         (step (car (diff-number-steps (list (diff-step-new ':ok "clash" "ALLOC" "f32 4" "" "" '("t"))) 4 nil)))
+         (applied (diff-apply-step m step "OK 4 65538" "OK 4 900002")))
+    (chk n (and (not (diffverdict-ok applied))
+                (diffverdict-ok (diff-bind (diffverdict-hmap applied) "tensor" "65538" "900002")))
+         "a step that fails after its comparison returns the map it was given, whole")))
+
+;; Binds tensors i through n-1, naming each one as it arrives.
+(def- scale-bind ((hmap DiffHandleMap) (i i64) (n i64)) -> DiffHandleMap
+  (if (fx>= i n)
+    hmap
+    (scale-bind (named hmap "tensor" (str (fx+ i 1)) (str (fx+ 1000000 i)) (cat "t" (str i))) (fx+ i 1) n)))
+
+;; Frees tensors i through n-1 by name, oldest first.
+(def- scale-free ((hmap DiffHandleMap) (i i64) (n i64)) -> DiffHandleMap
+  (if (fx>= i n)
+    hmap
+    (scale-free (diffverdict-hmap (diff-retire hmap "tensor" (cat "t" (str i)))) (fx+ i 1) n)))
+
+;; 16,000 objects through bind, name, rewrite and free. List scans would make this quadratic
+;; (the oldest object sits furthest from every list head), while the indexes don't care.
+(def- test-scale ((n0 Tally)) -> Tally !io
+  (let* ((m (scale-bind (diff-map-new) 0 16000))
+         (n (chk-eq n0 (diff-live-count m) 16000 "16,000 tensors bind and name through the indexes"))
+         (n (chk-eq n (diff-rewrite-request m "cand" "FREE {tensor:t0} {tensor:t15999}")
+                    (cons "" "FREE 1000000 1015999")
+                    "the oldest and newest handles both rewrite directly"))
+         (n (chk n (rejects? (diff-bind m "tensor" "1" "2000000") "aliasing")
+                 "aliasing the oldest tensor still fails at scale"))
+         (gone (scale-free m 0 16000)))
+    (chk n (and (fx= (diff-live-count gone) 0) (rejects? (diff-bind gone "tensor" "1" "2000000") "resurrected"))
+         "16,000 frees leave nothing live, and the dead ids stay dead")))
+
+;; Steps with one op's two replies both replaced, for daemons that break together.
+(def- replace-both ((xs (list DiffStep)) (label str) (line str)) -> (list DiffStep)
+  (cond
+    ((null xs) nil)
+    ((equal (diffstep-label (car xs)) label)
+     (cons (diffstep-with-legacy (diffstep-with-cand (car xs) line) line) (cdr xs)))
+    (t (cons (car xs) (replace-both (cdr xs) label line)))))
+
+;; Expected outcomes: agreeing on a failure isn't agreement, and neither is returning the wrong code.
+(def- test-expect ((n0 Tally) (steps (list DiffStep))) -> Tally (!io !try)
+  (let* ((both (diff-run-steps (replace-both steps "pre-ping" "ERR 1 0 ERR_PARSE unknown verb") (diff-map-new) 0))
+         (n (chk n0 (and (fx= (diffrunres-done both) 0) (s/contains (diffrunres-why both) "expected :ok"))
+                 "two daemons returning ERR_PARSE on PING fail at op 1"))
+         (ping (car (diff-number-steps (list (diff-step-same ':ok "p" "PING" "" "")) 1 nil)))
+         (stats (car (diff-number-steps (list (diff-step-err "s" "STATS" "" "" '("ERR_PARSE"))) 3 nil)))
+         (stale-free (car (diff-number-steps (list (diff-step-free-err "sf" "FREE" "1" "" "tensor" "a"
+                                                                       '("ERR_STALE_HANDLE"))) 4 nil)))
+         (stale-dl (car (diff-number-steps (list (diff-step-err "sd" "DOWNLOAD_INLINE" "1" ""
+                                                                '("ERR_STALE_HANDLE"))) 5 nil)))
+         (multi-err (car (diff-number-steps (list (diff-step-err "me" "PLAN_INFO" "1" ""
+                                                                 '("ERR_STALE_HANDLE" "ERR_INVALID_ARG"))) 6 nil)))
+         (n (chk n (rejects? (diff-apply-step (diff-map-new) stats "OK 3 live_handles=0" "OK 3 live_handles=0")
+                             "expected :err")
+                 "an :err step that suddenly succeeds on both sides fails too"))
+         (n (chk n (rejects? (diff-apply-step (diff-map-new) stale-free
+                                              "ERR 4 0 ERR_PARSE unknown verb"
+                                              "ERR 4 0 ERR_PARSE unknown verb")
+                             "expected error code")
+                 "both daemons returning ERR_PARSE unknown verb on stale FREE fails"))
+         (n (chk n (rejects? (diff-apply-step (diff-map-new) stale-dl
+                                              "ERR 5 0 ERR_UNKNOWN_VERB unknown verb"
+                                              "ERR 5 0 ERR_UNKNOWN_VERB unknown verb")
+                             "expected error code")
+                 "both daemons returning ERR_UNKNOWN_VERB on stale DOWNLOAD_INLINE fails"))
+         (n (chk n (diffverdict-ok (diff-apply-step (diff-map-new) multi-err
+                                                    "ERR 6 0 ERR_INVALID_ARG unknown plan_id"
+                                                    "ERR 6 0 ERR_INVALID_ARG unknown plan_id"))
+                 "an :err step accepts a code from its explicit expected set"))
+         (no-codes (xa-try (lambda () (diff-step-same ':err "nc" "FREE" "1" ""))))
+         (n (chk n (and (not (eq (at no-codes 0) 'ok))
+                        (s/contains (str (at no-codes 1)) "expected error code"))
+                 "constructing an :err step without expected error codes raises"))
+         (n (chk n (rejects? (diff-apply-step (diff-map-new) ping "OK 1 PONG" "ERR 1 0 ERR_PARSE unknown verb")
+                             "expected :ok")
+                 "one side breaking alone names the expectation"))
+         (n (chk n (rejects? (diff-apply-step (diff-map-new) ping "OK 2 PONG" "OK 2 PONG") "req_id")
+                 "both sides answering a req id nobody sent fails"))
+         (n (chk n (rejects? (diff-apply-step (diff-map-new) ping "OK 1 PONG" "OK 2 PONG") "req_id")
+                 "the candidate answering the wrong req id fails")))
+    (chk n (diffverdict-ok (diff-apply-step (diff-map-new) ping "OK 1 PONG" "OK 1 PONG"))
+         "the honest PING still passes")))
+
+;; ---- Mutant coverage ------------------------------------------------------------------------------
+;; One row per weakened check: a reply pair that only that check can reject, or (with an empty
+;; needle) an honest pair it must not reject. If someone loosens a rule, its row turns red.
+
+;; One comparator case against the seeded map.
+(struct Case (label str) (verb str) (legacy str) (cand str) (needle str))
+
+;; Runs the case table, printing the oracle's own words when a row doesn't behave.
+(def- run-cases ((n Tally) (m DiffHandleMap) (xs (list Case))) -> Tally !io
+  (if (null xs)
+    n
+    (let* ((c (car xs)) (v (diff-compare-reply (case-verb c) (case-legacy c) (case-cand c) m)))
+      (run-cases (chk n (if (equal (case-needle c) "") (diffverdict-ok v) (rejects? v (case-needle c)))
+                      (cat (case-label c) ": " (diffverdict-why v)))
+                 m (cdr xs)))))
+
+;; Honest kinds with a near-boundary hidden total, for the rounding-slack check.
+;; Extra slack is exactly the hidden count plus one, so equality passes and one over fails.
+(def- boundary-hidden-profile ((hidden-us i64) (extra-us i64)) -> str
+  (cat "OK 9 total_ms=" (diff-fmt-ms3 (fx+ 12045 extra-us)) " n_ops=33 by_kind=A:2:1.100,B:2:1.040,C:2:0.980,D:2:0.920,E:2:0.860,F:2:0.800,G:2:0.740,H:2:0.680,I:2:0.640,J:2:0.630,K:2:0.620,L:2:0.616,M:2:0.610,N:2:0.606,O:2:0.602,P:2:0.601 other_kinds=1:1:" (diff-fmt-ms3 extra-us) " top_ops=#0:A:1.000,#1:B:0.950,#2:C:0.900,#3:D:0.850,#4:E:0.800,#5:F:0.750,#6:G:0.700,#7:H:0.650,#8:I:0.620,#9:HIDDEN:" (diff-fmt-ms3 hidden-us)))
+
+;; Reply cases, with prof as the honest six-op profile most profile rows bend one rule away from.
+;; Split so every def stays short; the wrapper keeps the run order identical.
+(def- cases-values ((prof str)) -> (list Case)
+  (let ((gpu-a "OK 2 backend=cuda vram_free=8000000000 vram_total=16000000000"))
+    (list
+      (make-case "INFO active_bytes is exact" "INFO" "OK 2 backend=cpu active_bytes=128"
+                 "OK 2 backend=cpu active_bytes=192" "active_bytes")
+      (make-case "INFO backend is exact" "INFO" "OK 2 backend=cpu" "OK 2 backend=cuda" "backend")
+      (make-case "INFO uptime must be a u64" "INFO" "OK 2 uptime_ms=1x" "OK 2 uptime_ms=2" "well-formed")
+      (make-case "INFO last_batch_ms can't go negative" "INFO" "OK 2 last_batch_ms=-1.000000"
+                 "OK 2 last_batch_ms=0.500000" "well-formed")
+      (make-case "INFO cache path must be absolute" "INFO" "OK 2 cache_dir=/tmp/a" "OK 2 cache_dir=rel/a"
+                 "well-formed")
+      (make-case "CPU VRAM: vram_free=99 with vram_total=0" "INFO" "OK 2 vram_free=99 vram_total=0"
+                 "OK 2 vram_free=99 vram_total=0" "vram_total=0")
+      (make-case "GPU VRAM: free can't exceed total" "INFO" gpu-a
+                 "OK 2 backend=cuda vram_free=17000000000 vram_total=16000000000" "exceeds")
+      (make-case "VRAM fields come together" "INFO" "OK 2 vram_free=0" "OK 2 vram_free=0" "together")
+      (make-case "vram_total must be a number on both sides" "INFO" "OK 2 vram_free=0 vram_total=x"
+                 "OK 2 vram_free=0 vram_total=x" "canonical")
+      (make-case "honest GPU VRAM may differ in free bytes" "INFO" gpu-a
+                 "OK 2 backend=cuda vram_free=7000000000 vram_total=16000000000" "")
+      (make-case "STATS alloc count is exact" "STATS" "OK 3 total_allocs=10 timestamp_ms=1"
+                 "OK 3 total_allocs=11 timestamp_ms=2" "total_allocs")
+      (make-case "STATS timestamp must be a u64" "STATS" "OK 3 timestamp_ms=soon" "OK 3 timestamp_ms=2"
+                 "well-formed")
+      (make-case "STREAM_GET maps through the bijection" "STREAM_GET" "OK 8 1" "OK 8 3" "")
+      (make-case "STREAM_GET wrong candidate stream" "STREAM_GET" "OK 8 1" "OK 8 4" "disagrees")
+      (make-case "STREAM_GET stream nobody created" "STREAM_GET" "OK 8 9" "OK 8 9" "isn't live")
+      (make-case "STREAM_GET sentinel mismatch" "STREAM_GET" "OK 8 0" "OK 8 -1" "differs at byte")
+      (make-case "STREAM_GET object against sentinel" "STREAM_GET" "OK 8 1" "OK 8 0" "differs at byte")
+      (make-case "req ids must match each other" "PING" "OK 1 PONG" "OK 2 PONG" "req_id differs")
+      (make-case "a freed blob can't come back" "BLOB_ALLOC" "OK 5 5 /tmp/a/b_5.bin" "OK 5 9 /tmp/b/b_9.bin"
+                 "resurrected")
+      (make-case "BLOB_ALLOC path names its own blob" "BLOB_ALLOC" "OK 5 7 /tmp/a/b_7.bin"
+                 "OK 5 8 /tmp/b/b_7.bin" "naming that blob")
+      (make-case "DOWNLOAD path names its own blob" "DOWNLOAD" "OK 5 7 /tmp/a/b_7.bin 16"
+                 "OK 5 8 /tmp/b/b_9.bin 16" "naming that blob")
+      (make-case "spilled DOWNLOAD_INLINE path names its blob" "DOWNLOAD_INLINE" "OK 5 BLOB 7 /tmp/a/b_7.bin 16"
+                 "OK 5 BLOB 8 /tmp/b/session.bin 16" "naming that blob")
+      (make-case "DOWNLOAD byte counts are exact" "DOWNLOAD" "OK 5 7 /tmp/a/b_7.bin 16"
+                 "OK 5 8 /tmp/b/b_8.bin 24" "byte counts differ")
+      (make-case "spilled byte counts are exact" "DOWNLOAD_INLINE" "OK 5 BLOB 7 /tmp/a/b_7.bin 4096"
+                 "OK 5 BLOB 8 /tmp/b/b_8.bin 4097" "byte counts differ")
+      (make-case "honest DOWNLOAD joins the bijection" "DOWNLOAD" "OK 5 7 /tmp/a/b_7.bin 16"
+                 "OK 5 8 /tmp/b/b_8.bin 16" "")
+      (make-case "DOWNLOAD doesn't take the BLOB tag" "DOWNLOAD" "OK 5 BLOB 7 /tmp/a/b_7.bin 16"
+                 "OK 5 BLOB 8 /tmp/b/b_8.bin 16" "blob form")
+      (make-case "legacy BAD_OP compares verbatim" "GEMM_EPI" "ERR 6 0 BAD_OP unknown activation"
+                 "ERR 6 0 BAD_OP unknown activation" "")
+      (make-case "legacy SHAPE_MISMATCH compares verbatim" "GEMM" "ERR 6 2 SHAPE_MISMATCH shape mismatch"
+                 "ERR 6 2 SHAPE_MISMATCH shape mismatch" "")
+      (make-case "legacy ALLOC_FAIL compares verbatim" "ALLOC" "ERR 6 0 ALLOC_FAIL" "ERR 6 0 ALLOC_FAIL" "")
+      (make-case "legacy ALIAS_ERR compares verbatim" "PAGED_KV" "ERR 6 0 ALIAS_ERR pool alias"
+                 "ERR 6 0 ALIAS_ERR pool alias" "")
+      (make-case "legacy NON_FINITE compares verbatim" "NORM" "ERR 6 0 NON_FINITE nan"
+                 "ERR 6 0 NON_FINITE nan" "")
+      (make-case "legacy UNSUPPORTED_BACKEND compares verbatim" "OP" "ERR 6 0 UNSUPPORTED_BACKEND cpu"
+                 "ERR 6 0 UNSUPPORTED_BACKEND cpu" "")
+      (make-case "legacy IO_ERROR compares verbatim" "LOAD" "ERR 6 0 IO_ERROR read failed"
+                 "ERR 6 0 IO_ERROR read failed" "")
+      (make-case "legacy OOM compares verbatim" "ALLOC" "ERR 6 0 OOM out of memory"
+                 "ERR 6 0 OOM out of memory" "")
+      (make-case "legacy OOB compares verbatim" "SLICE" "ERR 6 0 OOB out of bounds"
+                 "ERR 6 0 OOB out of bounds" "")
+      (make-case "legacy DIV_ZERO compares verbatim" "EW_BINARY" "ERR 6 0 DIV_ZERO division by zero"
+                 "ERR 6 0 DIV_ZERO division by zero" "")
+      (make-case "legacy BATCH_FORBIDDEN compares verbatim" "BATCH_RUN" "ERR 6 0 BATCH_FORBIDDEN forbidden"
+                 "ERR 6 0 BATCH_FORBIDDEN forbidden" "")
+      (make-case "DOWNLOAD rejects .. path traversal" "DOWNLOAD" "OK 5 7 /tmp/a/b_7.bin 16"
+                 "OK 5 8 /tmp/a/../b/b_8.bin 16" "blob form")
+      (make-case "BLOB_ALLOC rejects .. path traversal" "BLOB_ALLOC" "OK 5 7 /tmp/a/b_7.bin"
+                 "OK 5 8 /tmp/a/../a/b_8.bin" "naming that blob")
+      (make-case "legacy codes still have to match" "ALLOC" "ERR 6 0 ALLOC_FAIL" "ERR 6 0 BAD_OP" "differs")
+      (make-case "an invented error code fails on both sides" "ALLOC" "ERR 6 0 WAT broken" "ERR 6 0 WAT broken"
+                 "known error code")
+      (make-case "ERR needs its return code" "ALLOC" "ERR 6 ERR_PARSE broken" "ERR 6 ERR_PARSE broken"
+                 "known error code")
+      (make-case "an empty reply isn't a reply" "PING" "" "" "printable")
+      (make-case "a leading space is framing" "PING" " OK 1 PONG" " OK 1 PONG" "printable")
+      (make-case "status is case-sensitive" "PING" "ok 1 PONG" "ok 1 PONG" "status isn't"))))
+
+;; Profile framing and category rules, using the same honest six-op base.
+(def- cases-profile ((prof str)) -> (list Case)
+  (let ((over (overflow-profile 160 3))
+        (short (s/replace-all prof ",#5:EW_UNARY:0.350" ""))
+        (empty-tops (cat (sub prof 0 (fx+ (string-find prof "top_ops=" 0) 8)) "")))
+    (list
+      (make-case "empty top_ops hides every op" "PLAN_PROFILE" prof empty-tops "requires 6")
+      (make-case "shortened top_ops hides an op" "PLAN_PROFILE" prof short "requires 6")
+      (make-case "top_ops can't outnumber the ranking" "PLAN_PROFILE" prof
+                 (cat prof ",#5:EW_UNARY:0.100") "requires 6")
+      (make-case "a big plan shows exactly 10 top ops" "PLAN_PROFILE" over
+                 (s/replace-all over ",#9:J:0.070" "") "requires 10")
+      (make-case "other_kinds needs all 16 categories shown" "PLAN_PROFILE" prof
+                 (s/replace-all prof " top_ops=" " other_kinds=1:1:0.100 top_ops=") "categories shown")
+      (make-case "by_kind folds fused kernels" "PLAN_PROFILE" prof
+                 (s/replace-all prof "k:fused:1" "fz_add:1") "verbatim")
+      (make-case "an honest fused profile passes against itself" "PLAN_PROFILE" prof prof "")
+      (make-case "two fused kernels share k:fused" "PLAN_PROFILE"
+                 "OK 9 total_ms=1.000 n_ops=2 by_kind=k:fused:2:1.000 top_ops=#0:fz_add:0.600,#1:fz_mul:0.400"
+                 "OK 9 total_ms=1.200 n_ops=2 by_kind=k:fused:2:1.200 top_ops=#1:fz_mul:0.700,#0:fz_add:0.500" "")
+      (make-case "a zero-op plan shows empty lists" "PLAN_PROFILE" "OK 9 total_ms=0.000 n_ops=0 by_kind= top_ops="
+                 "OK 9 total_ms=0.000 n_ops=0 by_kind= top_ops=" "")
+      (make-case "category counts sum to n_ops" "PLAN_PROFILE" prof
+                 (s/replace-all prof "EW_BINARY:2" "EW_BINARY:3") "counts sum")
+      (make-case "top timings can't exceed the total" "PLAN_PROFILE" prof
+                 (s/replace-all prof "#1:EW_BINARY:0.700" "#1:EW_BINARY:2.700") "exceed total_ms")
+      (make-case "top ops stay in rank order" "PLAN_PROFILE" prof
+                 (s/replace-all prof "#2:EW_UNARY:0.450,#5:EW_UNARY:0.350" "#2:EW_UNARY:0.350,#5:EW_UNARY:0.450")
+                 "descending")
+      (make-case "by_kind can't repeat a category" "PLAN_PROFILE" prof
+                 (s/replace-all prof "ALLOC:1" "EW_UNARY:1") "repeats")
+      (make-case "top_ops can't repeat an index" "PLAN_PROFILE" prof
+                 (s/replace-all prof "#5:EW_UNARY" "#2:EW_UNARY") "repeats index")
+      (make-case "full top list reproduces category counts" "PLAN_PROFILE" prof
+                 (s/replace-all prof "#5:EW_UNARY" "#5:ALLOC") "by_kind claims")
+      (make-case "full top list reproduces category timings" "PLAN_PROFILE" prof
+                 (s/replace-all prof "#5:EW_UNARY:0.350" "#5:EW_UNARY:0.300") "by_kind timing")
+      (make-case "shared categories count alike" "PLAN_PROFILE" prof
+                 (cat "OK 9 total_ms=3.000 n_ops=6 by_kind=EW_BINARY:1:1.200,EW_UNARY:2:0.800,ALLOC:2:0.500,k:fused:1:0.500"
+                      " top_ops=#1:EW_BINARY:1.200,#3:fz_add:0.500,#2:EW_UNARY:0.450,#5:EW_UNARY:0.350"
+                      ",#0:ALLOC:0.300,#4:ALLOC:0.200")
+                 "counts")
+      (make-case "one op keeps one label" "PLAN_PROFILE" prof
+                 (s/replace-all (s/replace-all (s/replace-all prof "#0:ALLOC" "#0:SWAP") "#3:fz_add" "#3:ALLOC")
+                                "#0:SWAP" "#0:fz_add")
+                 "op 0 is"))))
+
+;; Overflow and hidden-kind rules, with honest hidden tops and the M2 limits.
+(def- cases-hidden ((prof str)) -> (list Case)
+  (let ((over (overflow-profile 160 3))
+        (fill (honest-hidden-profile "FILL")))
+    (list
+      (make-case "category totals include other_kinds" "PLAN_PROFILE" over
+                 (s/replace-all over "other_kinds=2:3" "other_kinds=3:3") "category totals")
+      (make-case "other_kinds holds at least one op per kind" "PLAN_PROFILE" over
+                 (s/replace-all over "other_kinds=2:3" "other_kinds=4:3") "fewer ops than kinds")
+      (make-case "12-op profile with honest top-10 passes" "PLAN_PROFILE"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:12:1.200 top_ops=#0:EW_BINARY:0.100,#1:EW_BINARY:0.100,#2:EW_BINARY:0.100,#3:EW_BINARY:0.100,#4:EW_BINARY:0.100,#5:EW_BINARY:0.100,#6:EW_BINARY:0.100,#7:EW_BINARY:0.100,#8:EW_BINARY:0.100,#9:EW_BINARY:0.100"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:12:1.200 top_ops=#0:EW_BINARY:0.100,#1:EW_BINARY:0.100,#2:EW_BINARY:0.100,#3:EW_BINARY:0.100,#4:EW_BINARY:0.100,#5:EW_BINARY:0.100,#6:EW_BINARY:0.100,#7:EW_BINARY:0.100,#8:EW_BINARY:0.100,#9:EW_BINARY:0.100"
+                 "")
+      (make-case "12-op profile rejects top label absent from by_kind" "PLAN_PROFILE"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:12:1.200 top_ops=#0:EW_BINARY:0.100,#1:EW_BINARY:0.100,#2:EW_BINARY:0.100,#3:EW_BINARY:0.100,#4:EW_BINARY:0.100,#5:EW_BINARY:0.100,#6:EW_BINARY:0.100,#7:EW_BINARY:0.100,#8:EW_BINARY:0.100,#9:EW_BINARY:0.100"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:12:1.200 top_ops=#0:ALLOC:0.100,#1:EW_BINARY:0.100,#2:EW_BINARY:0.100,#3:EW_BINARY:0.100,#4:EW_BINARY:0.100,#5:EW_BINARY:0.100,#6:EW_BINARY:0.100,#7:EW_BINARY:0.100,#8:EW_BINARY:0.100,#9:EW_BINARY:0.100"
+                 "isn't in by_kind")
+      (make-case "12-op profile rejects 10 zero top timings with nonzero total" "PLAN_PROFILE"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:12:1.200 top_ops=#0:EW_BINARY:0.100,#1:EW_BINARY:0.100,#2:EW_BINARY:0.100,#3:EW_BINARY:0.100,#4:EW_BINARY:0.100,#5:EW_BINARY:0.100,#6:EW_BINARY:0.100,#7:EW_BINARY:0.100,#8:EW_BINARY:0.100,#9:EW_BINARY:0.100"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:12:1.200 top_ops=#0:EW_BINARY:0.000,#1:EW_BINARY:0.000,#2:EW_BINARY:0.000,#3:EW_BINARY:0.000,#4:EW_BINARY:0.000,#5:EW_BINARY:0.000,#6:EW_BINARY:0.000,#7:EW_BINARY:0.000,#8:EW_BINARY:0.000,#9:EW_BINARY:0.000"
+                 "too small for total_ms")
+      (make-case "overflow profile rejects hidden top beyond hidden time" "PLAN_PROFILE" over
+                 (s/replace-all over "#9:J:0.070" "#9:BOGUS:0.070") "us remain hidden")
+      (make-case "honest hidden-kind top op passes" "PLAN_PROFILE" fill fill "")
+      (make-case "overflow profile rejects hidden tops beyond hidden count" "PLAN_PROFILE" over
+                 (s/replace-all (s/replace-all (s/replace-all (s/replace-all over "#6:G:0.100" "#6:FILL:0.060") "#7:H:0.090" "#7:FILL:0.050") "#8:I:0.080" "#8:FILL:0.040") "#9:J:0.070" "#9:FILL:0.030")
+                 "hidden ops remain")
+      (make-case "12-op profile rejects more top ops than its kind holds" "PLAN_PROFILE"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:12:1.200 top_ops=#0:EW_BINARY:0.100,#1:EW_BINARY:0.100,#2:EW_BINARY:0.100,#3:EW_BINARY:0.100,#4:EW_BINARY:0.100,#5:EW_BINARY:0.100,#6:EW_BINARY:0.100,#7:EW_BINARY:0.100,#8:EW_BINARY:0.100,#9:EW_BINARY:0.100"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=CAST:6:0.800,EW_BINARY:6:0.400 top_ops=#0:CAST:0.100,#1:CAST:0.100,#2:CAST:0.100,#3:CAST:0.100,#4:CAST:0.100,#5:CAST:0.100,#6:CAST:0.100,#7:CAST:0.100,#8:EW_BINARY:0.100,#9:EW_BINARY:0.100"
+                 "by_kind claims")
+      (make-case "12-op profile rejects one op slower than its kind" "PLAN_PROFILE"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:12:1.200 top_ops=#0:EW_BINARY:0.100,#1:EW_BINARY:0.100,#2:EW_BINARY:0.100,#3:EW_BINARY:0.100,#4:EW_BINARY:0.100,#5:EW_BINARY:0.100,#6:EW_BINARY:0.100,#7:EW_BINARY:0.100,#8:EW_BINARY:0.100,#9:EW_BINARY:0.100"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:11:1.100,CAST:1:0.100 top_ops=#0:CAST:0.200,#1:EW_BINARY:0.100,#2:EW_BINARY:0.100,#3:EW_BINARY:0.100,#4:EW_BINARY:0.100,#5:EW_BINARY:0.100,#6:EW_BINARY:0.100,#7:EW_BINARY:0.100,#8:EW_BINARY:0.100,#9:EW_BINARY:0.100"
+                 "exceed its by_kind timing")
+      (make-case "12-op profile rejects hidden ops that can't reach total" "PLAN_PROFILE"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:12:1.200 top_ops=#0:EW_BINARY:0.100,#1:EW_BINARY:0.100,#2:EW_BINARY:0.100,#3:EW_BINARY:0.100,#4:EW_BINARY:0.100,#5:EW_BINARY:0.100,#6:EW_BINARY:0.100,#7:EW_BINARY:0.100,#8:EW_BINARY:0.100,#9:EW_BINARY:0.100"
+                 "OK 9 total_ms=1.200 n_ops=12 by_kind=EW_BINARY:12:1.200 top_ops=#0:EW_BINARY:0.910,#1:EW_BINARY:0.010,#2:EW_BINARY:0.010,#3:EW_BINARY:0.010,#4:EW_BINARY:0.010,#5:EW_BINARY:0.010,#6:EW_BINARY:0.010,#7:EW_BINARY:0.010,#8:EW_BINARY:0.010,#9:EW_BINARY:0.010"
+                 "can't reach total_ms")
+      (make-case "honest PTX hidden label passes" "PLAN_PROFILE"
+                 (honest-hidden-profile "_ZZ4mainENK3$_0clEv") (honest-hidden-profile "_ZZ4mainENK3$_0clEv") "")
+      (make-case "other_kinds one rejects two distinct hidden labels" "PLAN_PROFILE"
+                 (distinct-hidden-profile) (distinct-hidden-profile) "distinct hidden")
+      (make-case "hidden op 0.150 exceeds hidden total 0.142" "PLAN_PROFILE"
+                 (hidden-time-profile 150 142) (hidden-time-profile 150 142) "remain hidden")
+      (make-case "hidden op exceeds smallest visible category" "PLAN_PROFILE"
+                 (uniform-hidden-profile 300 350) (uniform-hidden-profile 300 350) "smallest by_kind")
+      (make-case "hidden op at rounding slack passes" "PLAN_PROFILE"
+                 (boundary-hidden-profile 600 598) (boundary-hidden-profile 600 598) "")
+      (make-case "hidden op one over rounding slack fails" "PLAN_PROFILE"
+                 (boundary-hidden-profile 601 598) (boundary-hidden-profile 601 598) "remain hidden")
+      (make-case "other_kinds=2:2:0.300 with both hidden ops on one label leaves zero ops for second hidden kind" "PLAN_PROFILE"
+                 "OK 9 total_ms=6.060 n_ops=50 by_kind=A:3:0.360,B:3:0.360,C:3:0.360,D:3:0.360,E:3:0.360,F:3:0.360,G:3:0.360,H:3:0.360,I:3:0.360,J:3:0.360,K:3:0.360,L:3:0.360,M:3:0.360,N:3:0.360,O:3:0.360,P:3:0.360 other_kinds=2:2:0.300 top_ops=#0:X:0.150,#1:X:0.150,#2:A:0.120,#3:B:0.120,#4:C:0.120,#5:D:0.120,#6:E:0.120,#7:F:0.120,#8:G:0.120,#9:H:0.120"
+                 "OK 9 total_ms=6.060 n_ops=50 by_kind=A:3:0.360,B:3:0.360,C:3:0.360,D:3:0.360,E:3:0.360,F:3:0.360,G:3:0.360,H:3:0.360,I:3:0.360,J:3:0.360,K:3:0.360,L:3:0.360,M:3:0.360,N:3:0.360,O:3:0.360,P:3:0.360 other_kinds=2:2:0.300 top_ops=#0:X:0.150,#1:X:0.150,#2:A:0.120,#3:B:0.120,#4:C:0.120,#5:D:0.120,#6:E:0.120,#7:F:0.120,#8:G:0.120,#9:H:0.120"
+                 "unshown hidden kinds")
+      (make-case "two hidden X ops of 0.150 sum above smallest visible category 0.200" "PLAN_PROFILE"
+                 "OK 9 total_ms=3.500 n_ops=34 by_kind=A:2:0.200,B:2:0.200,C:2:0.200,D:2:0.200,E:2:0.200,F:2:0.200,G:2:0.200,H:2:0.200,I:2:0.200,J:2:0.200,K:2:0.200,L:2:0.200,M:2:0.200,N:2:0.200,O:2:0.200,P:2:0.200 other_kinds=1:2:0.300 top_ops=#0:X:0.150,#1:X:0.150,#2:A:0.100,#3:B:0.100,#4:C:0.100,#5:D:0.100,#6:E:0.100,#7:F:0.100,#8:G:0.100,#9:H:0.100"
+                 "OK 9 total_ms=3.500 n_ops=34 by_kind=A:2:0.200,B:2:0.200,C:2:0.200,D:2:0.200,E:2:0.200,F:2:0.200,G:2:0.200,H:2:0.200,I:2:0.200,J:2:0.200,K:2:0.200,L:2:0.200,M:2:0.200,N:2:0.200,O:2:0.200,P:2:0.200 other_kinds=1:2:0.300 top_ops=#0:X:0.150,#1:X:0.150,#2:A:0.100,#3:B:0.100,#4:C:0.100,#5:D:0.100,#6:E:0.100,#7:F:0.100,#8:G:0.100,#9:H:0.100"
+                 "smallest by_kind")
+      (make-case "two distinct hidden ops of 0.150 sum above hidden total 0.280" "PLAN_PROFILE"
+                 "OK 9 total_ms=3.480 n_ops=34 by_kind=A:2:0.200,B:2:0.200,C:2:0.200,D:2:0.200,E:2:0.200,F:2:0.200,G:2:0.200,H:2:0.200,I:2:0.200,J:2:0.200,K:2:0.200,L:2:0.200,M:2:0.200,N:2:0.200,O:2:0.200,P:2:0.200 other_kinds=2:2:0.280 top_ops=#0:X:0.150,#1:Y:0.150,#2:A:0.100,#3:B:0.100,#4:C:0.100,#5:D:0.100,#6:E:0.100,#7:F:0.100,#8:G:0.100,#9:H:0.100"
+                 "OK 9 total_ms=3.480 n_ops=34 by_kind=A:2:0.200,B:2:0.200,C:2:0.200,D:2:0.200,E:2:0.200,F:2:0.200,G:2:0.200,H:2:0.200,I:2:0.200,J:2:0.200,K:2:0.200,L:2:0.200,M:2:0.200,N:2:0.200,O:2:0.200,P:2:0.200 other_kinds=2:2:0.280 top_ops=#0:X:0.150,#1:Y:0.150,#2:A:0.100,#3:B:0.100,#4:C:0.100,#5:D:0.100,#6:E:0.100,#7:F:0.100,#8:G:0.100,#9:H:0.100"
+                 "us remain hidden"))))
+
+;; Full table in order, so mutant coverage reads like one list.
+(def- cases ((prof str)) -> (list Case)
+  (append (append (cases-values prof) (cases-profile prof)) (cases-hidden prof)))
+
+;; Requests the runner would send for one labelled op, after applying every op before it.
+(def- requests-at ((xs (list DiffStep)) (label str) (hmap DiffHandleMap)) -> (pair str str)
+  (let ((x (car xs)))
+    (if (equal (diffstep-label x) label)
+      (cons (cdr (diff-step-request hmap "legacy" x)) (cdr (diff-step-request hmap "cand" x)))
+      (requests-at (cdr xs) label
+                   (diffverdict-hmap (diff-apply-step hmap x (diffstep-legacy x) (diffstep-cand x)))))))
+
+;; Exact wire requests for both daemons. Comparing replies can't catch a runner that sends the
+;; candidate the legacy daemon's handles, so these are spelled out byte for byte.
+(def- test-requests ((n0 Tally) (steps (list DiffStep))) -> Tally !io
+  (let* ((n (chk-eq n0 (requests-at steps "c5-binary" (diff-map-new))
+                    (cons "V1 99 EW_BINARY add 65586 65587" "V1 99 EW_BINARY add 1632814 1632813")
+                    "cycle tensors reach each daemon under its own ids"))
+         (n (chk-eq n (requests-at steps "tail-plan-run" (diff-map-new))
+                    (cons "V1 465 PLAN_RUN 1 2 65537 65538 0" "V1 465 PLAN_RUN 4 2 1632863 1632862 0")
+                    "plan and input handles rewrite per side"))
+         (n (chk-eq n (requests-at steps "tail-blob-ack" (diff-map-new))
+                    (cons "V1 468 BLOB_ACK 2" "V1 468 BLOB_ACK 7")
+                    "the spilled blob is acked under each side's blob id"))
+         (n (chk-eq n (requests-at steps "tail-event-record" (diff-map-new))
+                    (cons "V1 476 EVENT_RECORD 1 2" "V1 476 EVENT_RECORD 5 4")
+                    "event and stream ids don't bleed across namespaces")))
+    (chk-eq n (requests-at steps "tail-stale-download" (diff-map-new))
+            (cons "V1 483 DOWNLOAD_INLINE 66436" "V1 483 DOWNLOAD_INLINE 1631964")
+            "a stale probe sends each daemon its own stale handle")))
+
+;; ============================================================================================
+;; Live daemons
+;; ============================================================================================
+
+;; Raw AF_UNIX transport. The line-oriented unix-* builtins normalize CRLF and can't tell a
+;; trailing frame from a clean EOF, and framing is part of what this oracle judges, so the
+;; adapter reads the socket's bytes exactly as they arrive (the same reason the daemon flags
+;; endpoint in tests/ml/ffi/inproc reads raw bytes).
+(extern-c c-socket "socket" ((domain i32) (kind i32) (proto i32)) -> i32)
+(extern-c c-connect "connect" ((fd i32) (addr c-ptr) (n u32)) -> i32)
+(extern-c c-socketpair "socketpair" ((domain i32) (kind i32) (proto i32) (fds c-ptr)) -> i32)
+(extern-c c-send "send" ((fd i32) (data c-str) (n u64) (flags i32)) -> i64)
+(extern-c c-poll "poll" ((fds c-ptr) (n u64) (timeout i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+
+;; One running daemon: its socket, read buffer, process, stderr log and READY session_dir.
+;; The buffer holds one receive chunk, then the poll and address scratch behind it.
+(struct Daemon (fd i64) (buf i64) (proc any) (log str) (session-dir str))
+
+;; Receive scratch, or an error when allocation fails.
+(def- io-buf! () -> i64 !ffi
+  (let ((buf (c-malloc 65664)))
+    (if (fx= buf 0) (error "socket buffer allocation failed") buf)))
+
+;; Ignores SIGPIPE, since a daemon that died mid-transcript should produce a failure
+;; message from this test rather than killing it inside send.
+(def- ignore-pipe! () -> i64 !ffi (progn (c-signal 13 1) 0))
+
+;; Connects to a daemon's Unix socket. sockaddr_un starts with a two-byte family on Linux
+;; and with length plus family bytes on Darwin, while the path sits at offset 2 either way.
+(def- connect! ((path str) (buf i64)) -> i64 (!fs-ro !ffi)
+  (if (fx> (len path) 107) (error (cat "socket path too long: " path)) nil)
+  (let* ((n (fx+ (len path) 3))
+         (head (if (sh/file-p "/proc/self/status")
+                 (cat (bytes-byte 1) (bytes-byte 0))
+                 (cat (bytes-byte n) (bytes-byte 1))))
+         (addr (fx+ buf 65552))
+         (fd (c-socket 1 1 0)))
+    (ffi-write-bytes addr n (cat head path (bytes-byte 0)))
+    (if (or (fx< fd 0) (not (fx= (c-connect fd addr n) 0)))
+      (progn (if (fx>= fd 0) (c-close fd) nil) (error (cat "can't connect to " path)))
+      fd)))
+
+;; Deadline ten seconds out. One deadline bounds a whole frame, so a daemon that dribbles
+;; a byte at a time can't stretch a reply past it.
+(def- deadline! () -> i64 !io (fx+ (sys-time-ns) 10000000000))
+
+;; Waits until fd is ready for event (1 readable, 4 writable) or the deadline passes.
+(def- wait-ready! ((fd i64) (buf i64) (event i64) (deadline i64) (what str)) -> i64 (!io !ffi)
+  (let ((left (fx- deadline (sys-time-ns))))
+    (if (fx<= left 0)
+      (error (cat "timed out waiting to " what))
+      (progn
+        (ffi-write-i32 buf 65536 fd)
+        (ffi-write-i32 buf 65540 event)
+        (let ((rc (c-poll (fx+ buf 65536) 1 (fx+ (fx/ left 1000000) 1))))
+          (cond
+            ((fx> rc 0) 0)
+            ((fx= rc 0) (error (cat "timed out waiting to " what)))
+            (t (wait-ready! fd buf event deadline what))))))))
+
+;; One raw chunk as it arrived, "" only at true EOF.
+(def- read-chunk! ((fd i64) (buf i64) (deadline i64) (what str)) -> str (!io !ffi)
+  (wait-ready! fd buf 1 deadline what)
+  (let ((n (sys-fd-read-ptr fd buf 65536)))
+    (if (fx< n 0)
+      (error (cat "socket read failed (" (str n) ") waiting to " what))
+      (ffi-read-str buf n))))
+
+;; The next frame, byte for byte apart from its terminating LF. Nothing is stripped, so a
+;; carriage return reaches the comparator and fails there, and bytes past the LF fail here:
+;; the daemon hasn't been asked anything else yet, so they're an unsolicited second frame.
+(def- read-frame-loop! ((fd i64) (buf i64) (deadline i64) (chunks (list str)) (total i64) (what str)) -> str (!io !ffi)
+  (let* ((chunk (read-chunk! fd buf deadline what)) (lf (string-find chunk "\n" 0)))
+    (cond
+      ((equal chunk "")
+       (error (cat "EOF " (if (fx= total 0) "before the reply to " "mid-reply to ") what
+                   " after " (str total) " bytes")))
+      ((fx< lf 0)
+       (if (fx> (fx+ total (len chunk)) 1048576)
+         (error (cat "reply to " what " exceeds 1 MiB without a newline"))
+         (read-frame-loop! fd buf deadline (cons chunk chunks) (fx+ total (len chunk)) what)))
+      ((fx> (fx+ total lf) 1048576) (error (cat "reply to " what " exceeds 1 MiB")))
+      ((fx< (fx+ lf 1) (len chunk))
+       (error (cat "extra bytes after the reply frame for " what ": "
+                   (format-sexp (sub chunk (fx+ lf 1) (len chunk))))))
+      (t (string-join (reverse (cons (sub chunk 0 lf) chunks)) "")))))
+
+;; One reply frame under a fresh deadline.
+(def- read-frame! ((fd i64) (buf i64) (what str)) -> str (!io !ffi)
+  (read-frame-loop! fd buf (deadline!) nil 0 what))
+
+;; Requires the socket to be at true EOF, which is how trailing frames after SHUTDOWN fail
+;; even when they arrive in a later chunk than the BYE itself.
+(def- expect-eof! ((fd i64) (buf i64) (who str)) -> i64 (!io !ffi)
+  (let ((chunk (read-chunk! fd buf (deadline!) (cat "see " who " close after SHUTDOWN"))))
+    (if (equal chunk "")
+      0
+      (error (cat who " sent trailing bytes after SHUTDOWN: " (format-sexp chunk))))))
+
+;; Sends every byte under one deadline, looping over short writes.
+(def- send-loop! ((fd i64) (buf i64) (deadline i64) (data str) (what str)) -> i64 (!io !ffi)
+  (if (equal data "")
+    0
+    (progn
+      (wait-ready! fd buf 4 deadline what)
+      (let ((n (c-send fd data (len data) 0)))
+        (if (fx<= n 0)
+          (error (cat "socket write failed for " what))
+          (send-loop! fd buf deadline (sub data n (len data)) what))))))
+
+;; Sends one request line, LF included.
+(def- send-all! ((fd i64) (buf i64) (data str)) -> i64 (!io !ffi)
+  (send-loop! fd buf (deadline!) data data))
+
+;; Rejects any unsolicited bytes (or unexpected EOF) already sitting on fd before a request is sent.
+(def- assert-no-early-reply-loop! ((fd i64) (buf i64) (what str) (tries i64)) -> i64 (!io !ffi)
+  (ffi-write-i32 buf 65536 fd)
+  (ffi-write-i32 buf 65540 1)
+  (let ((rc (c-poll (fx+ buf 65536) 1 0)))
+    (cond
+      ((fx= rc 0) 0)
+      ((fx< rc 0)
+       (if (fx<= tries 0)
+         (error (cat "poll failed before sending " what))
+         (assert-no-early-reply-loop! fd buf what (fx- tries 1))))
+      (t
+       (let ((n (sys-fd-read-ptr fd buf 65536)))
+         (cond
+           ((fx> n 0)
+            (error (cat "unsolicited early reply before sending " what ": "
+                        (format-sexp (ffi-read-str buf n)))))
+           ((fx= n 0) (error (cat "socket closed before sending " what)))
+           (t (error (cat "socket error before sending " what)))))))))
+
+;; Sends one line and reads its raw reply frame, rejecting unsolicited early replies.
+(def- rpc! ((d Daemon) (line str)) -> str (!io !ffi)
+  (assert-no-early-reply-loop! (daemon-fd d) (daemon-buf d) line 8)
+  (send-all! (daemon-fd d) (daemon-buf d) (cat line "\n"))
+  (read-frame! (daemon-fd d) (daemon-buf d) line))
+
+;; Framing checks over a real socketpair. Each scenario controls both ends, which is what
+;; lets trailing bytes arrive in their own chunk instead of racing the frame before them.
+(def- test-framing ((n0 Tally)) -> Tally (!io !ffi !try)
+  (ignore-pipe!)
+  (let* ((buf (io-buf!))
+         (pair (lambda ()
+                 (if (fx= (c-socketpair 1 1 0 (fx+ buf 65536)) 0)
+                   (cons (ffi-read-i32 buf 65536) (ffi-read-i32 buf 65540))
+                   (error "socketpair failed"))))
+         (cr (pair))
+         (_w (send-all! (car cr) buf (cat "OK 1 PONG" (bytes-byte 13) "\n")))
+         (line (read-frame! (cdr cr) buf "PING"))
+         (n (chk n0 (and (equal line (cat "OK 1 PONG" (bytes-byte 13)))
+                         (rejects? (diff-compare-reply "PING" "OK 1 PONG" line (diff-map-new)) "printable"))
+                 "CRLF survives the adapter and fails the comparator"))
+         (_c (progn (c-close (car cr)) (c-close (cdr cr))))
+         (extra (pair))
+         (_w (send-all! (car extra) buf "OK 1 PONG\nOK 2 PONG\n"))
+         (seen (xa-try (lambda () (read-frame! (cdr extra) buf "PING"))))
+         (n (chk n (and (not (eq (at seen 0) 'ok)) (s/contains (str (at seen 1)) "extra bytes"))
+                 "a second frame in the same chunk fails"))
+         (_c (progn (c-close (car extra)) (c-close (cdr extra))))
+         (tail (pair))
+         (_w (send-all! (car tail) buf "OK 9 BYE\n"))
+         (bye (read-frame! (cdr tail) buf "SHUTDOWN"))
+         (_w (send-all! (car tail) buf "OK 10 PONG\n"))
+         (_c (c-close (car tail)))
+         (seen (xa-try (lambda () (expect-eof! (cdr tail) buf "cand"))))
+         (n (chk n (and (equal bye "OK 9 BYE") (not (eq (at seen 0) 'ok))
+                        (s/contains (str (at seen 1)) "trailing bytes after SHUTDOWN"))
+                 "a trailing frame after SHUTDOWN fails the EOF check"))
+         (_c (c-close (cdr tail)))
+         (clean (pair))
+         (_w (send-all! (car clean) buf "OK 9 BYE\n"))
+         (_r (read-frame! (cdr clean) buf "SHUTDOWN"))
+         (_c (c-close (car clean)))
+         (n (chk n (fx= (expect-eof! (cdr clean) buf "cand") 0) "a clean close is a true EOF"))
+         (_c (c-close (cdr clean)))
+         (cut (pair))
+         (_w (send-all! (car cut) buf "OK 1 PO"))
+         (_c (c-close (car cut)))
+         (seen (xa-try (lambda () (read-frame! (cdr cut) buf "PING"))))
+         (n (chk n (and (not (eq (at seen 0) 'ok)) (s/contains (str (at seen 1)) "mid-reply"))
+                 "EOF mid-frame isn't a reply"))
+         (_c (c-close (cdr cut)))
+         (early (pair))
+         (_w (send-all! (car early) buf "OK 1 PONG\n"))
+         (seen (xa-try (lambda () (rpc! (make-daemon (cdr early) buf nil "" "/tmp/mock") "V1 1 PING"))))
+         (n (chk n (and (not (eq (at seen 0) 'ok)) (s/contains (str (at seen 1)) "unsolicited early reply"))
+                 "a reply sent before its request fails instead of answering the later request"))
+         (_c (progn (c-close (car early)) (c-close (cdr early))))
+         (closed (pair))
+         (_c (c-close (car closed)))
+         (seen (xa-try (lambda () (rpc! (make-daemon (cdr closed) buf nil "" "/tmp/mock") "V1 1 PING"))))
+         (n (chk n (and (not (eq (at seen 0) 'ok)) (s/contains (str (at seen 1)) "socket closed before sending"))
+                 "a socket closed before the request is rejected before send"))
+         (_c (progn (c-close (cdr closed)) (c-free buf))))
+    n))
+
+;; One blob file's bytes, as (why . data).
+(def- blob-data! ((b DiffBlob)) -> (pair str str) (!fs-ro !try)
+  (let ((out (xa-try (lambda () (read-file (diffblob-path b))))))
+    (cond
+      ((not (eq (at out 0) 'ok)) (cons (cat "can't read spilled blob " (diffblob-path b)) ""))
+      ((not (equal (str (len (at out 1))) (diffblob-bytes b)))
+       (cons (cat "spilled blob " (diffblob-path b) " holds " (str (len (at out 1)))
+                  " bytes, not the stated " (diffblob-bytes b)) ""))
+      (t (cons "" (at out 1))))))
+
+;; Why two spilled downloads don't hold the same bytes, or "". A matching byte count in the
+;; reply proves nothing about the tensor, so live mode opens both files and compares them.
+(def- blob-files-why! ((a DiffBlob) (b DiffBlob)) -> str (!fs-ro !try)
+  (let ((da (blob-data! a)) (db (blob-data! b)))
+    (cond
+      ((not (equal (car da) "")) (car da))
+      ((not (equal (car db) "")) (car db))
+      ((equal (cdr da) (cdr db)) "")
+      (t (cat "spilled blob bytes differ: " (diffblob-path a) " against " (diffblob-path b))))))
+
+;; Blob file comparison against files that differ in one byte, in length, and not at all.
+(def- test-blob-files ((n0 Tally)) -> Tally (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir-in "/tmp" "alien-ml-diff-blobs"
+    (lambda ((tmp str))
+      (write-file (cat tmp "/b_7.bin") (cat "abcd" (bytes-byte 0) "fgh"))
+      (write-file (cat tmp "/b_8.bin") (cat "abcd" (bytes-byte 0) "fgx"))
+      (let* ((blob-at (lambda ((id str) (bytes str)) -> DiffBlob
+                   (let ((b (diff-download-blob "DOWNLOAD" (cat "OK 5 " id " " tmp "/b_" id ".bin " bytes))))
+                     (if (null b) (error "the test's own download line didn't parse") b))))
+             (a (blob-at "7" "8")) (b (blob-at "8" "8"))
+             (n (chk n0 (s/contains (blob-files-why! a b) "bytes differ")
+                     "one flipped byte in a spilled download fails, NULs and all"))
+             (n (chk n (s/contains (blob-files-why! a (blob-at "8" "9")) "not the stated")
+                     "a blob shorter than its stated count fails"))
+             (n (chk n (s/contains (blob-files-why! a (blob-at "9" "8")) "can't read")
+                     "a missing blob file fails")))
+        (write-file (cat tmp "/b_8.bin") (cat "abcd" (bytes-byte 0) "fgh"))
+        (let* ((n (chk n (equal (blob-files-why! a b) "") "identical spilled bytes pass"))
+               (other (cat tmp "-other"))
+               (n (chk n (and (diff-blob-path-in? (cat tmp "/b_8.bin") "8" tmp)
+                              (not (diff-blob-path-in? (cat other "/b_8.bin") "8" tmp))
+                              (not (diff-blob-path-in? (cat tmp "/../" "b_8.bin") "8" tmp))
+                              (not (diff-blob-path-in? (cat tmp "/sub/b_8.bin") "8" tmp))
+                              (not (diff-blob-path-in? (cat tmp "//b_8.bin") "8" tmp)))
+                       "blob path check enforces exact canonical session_dir prefix"))
+               (n (chk n (s/contains (diff-blob-dir-why "DOWNLOAD"
+                                                        (cat "OK 5 7 " tmp "/b_7.bin 8")
+                                                        (cat "OK 5 8 " other "/b_8.bin 8")
+                                                        tmp tmp)
+                                     "outside session_dir")
+                       "spilled DOWNLOAD outside daemon session_dir fails"))
+               (n (chk n (s/contains (diff-blob-dir-why "DOWNLOAD_INLINE"
+                                                        (cat "OK 5 BLOB 7 " tmp "/b_7.bin 8")
+                                                        (cat "OK 5 BLOB 8 " other "/b_8.bin 8")
+                                                        tmp tmp)
+                                     "outside session_dir")
+                       "spilled DOWNLOAD_INLINE outside daemon session_dir fails"))
+               (n (chk n (s/contains (diff-blob-dir-why "BLOB_ALLOC"
+                                                        (cat "OK 5 7 " tmp "/b_7.bin")
+                                                        (cat "OK 5 8 " other "/b_8.bin")
+                                                        tmp tmp)
+                                     "outside session_dir")
+                       "BLOB_ALLOC outside daemon session_dir fails")))
+          (chk n (equal (diff-blob-dir-why "DOWNLOAD"
+                                           (cat "OK 5 7 " tmp "/b_7.bin 8")
+                                           (cat "OK 5 8 " tmp "/b_8.bin 8")
+                                           tmp tmp) "")
+               "spilled DOWNLOAD inside daemon session_dir passes"))))))
+
+
+;; CPU transcript for real binaries. It sticks to ops the CPU backend honestly serves, which
+;; still covers allocation, arithmetic, inline and spilled downloads (both shapes, so the blob
+;; files get compared for real), stale frees, a plan and its profile. STATS sits here too, marked
+;; :err, since both daemons must reject it the same way.
+(def- live-steps () -> (list DiffStep)
+  (diff-number-steps
+    (list
+      (diff-step-same ':ok "live-ping" "PING" "" "")
+      (diff-step-same ':ok "live-info" "INFO" "" "")
+      (diff-step-err "live-stats" "STATS" "" "" '("ERR_PARSE"))
+      (diff-step-new ':ok "live-a" "ALLOC" "f32 4" "" "" '("a"))
+      (diff-step-new ':ok "live-b" "FILL" "f32 4 0x3fc00000" "" "" '("b"))
+      (diff-step-new ':ok "live-c" "EW_BINARY" (cat "add " (ref "tensor" "a") " " (ref "tensor" "b")) "" "" '("c"))
+      (diff-step-new ':ok "live-d" "EW_UNARY" (cat "neg " (ref "tensor" "c")) "" "" '("d"))
+      (diff-step-same ':ok "live-download" "DOWNLOAD_INLINE" (ref "tensor" "d") "")
+      (diff-step-free ':ok "live-free-a" "FREE" (ref "tensor" "a") "" "tensor" "a")
+      (diff-step-free-err "live-stale" "FREE" (ref "tensor" "a") "" "tensor" "a" '("ERR_STALE_HANDLE"))
+      (diff-step-err "live-stale-download" "DOWNLOAD_INLINE" (ref "tensor" "a") "" '("ERR_STALE_HANDLE"))
+      (diff-step-new ':ok "live-reuse" "ALLOC" "f32 4" "" "" '("a2"))
+      (diff-step-new ':ok "live-plan" "PLAN_CREATE_INLINE"
+                "INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1" "" "" '("p"))
+      (diff-step-same ':ok "live-profile" "PLAN_PROFILE" (cat (ref "plan" "p") " 2 " (ref "tensor" "a2") " " (ref "tensor" "b")) "")
+      (diff-step-new ':ok "live-run" "PLAN_RUN" (cat (ref "plan" "p") " 2 " (ref "tensor" "a2") " " (ref "tensor" "b") " 0")
+                "" "" '("o"))
+      (diff-step-same ':ok "live-download-o" "DOWNLOAD_INLINE" (ref "tensor" "o") "")
+      (diff-step-new ':ok "live-download-blob" "DOWNLOAD" (ref "tensor" "o") "" "" '("dl"))
+      (diff-step-free ':ok "live-blob-ack" "BLOB_ACK" (ref "blob" "dl") "" "blob" "dl")
+      (diff-step-same ':ok "live-info2" "INFO" "" "")
+      (diff-step-new ':ok "live-big" "FILL" "f32 1024 0x3fc00000" "" "" '("big"))
+      (diff-step-new ':ok "live-spill" "DOWNLOAD_INLINE" (ref "tensor" "big") "" "" '("sp"))
+      (diff-step-free ':ok "live-spill-ack" "BLOB_ACK" (ref "blob" "sp") "" "blob" "sp")
+      (diff-step-free ':ok "live-free-big" "FREE" (ref "tensor" "big") "" "tensor" "big")
+      (diff-step-free ':ok "live-plan-free" "PLAN_FREE" (ref "plan" "p") "" "plan" "p")
+      (diff-step-free ':ok "live-free-b" "FREE" (ref "tensor" "b") "" "tensor" "b")
+      (diff-step-free ':ok "live-free-c" "FREE" (ref "tensor" "c") "" "tensor" "c")
+      (diff-step-free ':ok "live-free-d" "FREE" (ref "tensor" "d") "" "tensor" "d")
+      (diff-step-free ':ok "live-free-a2" "FREE" (ref "tensor" "a2") "" "tensor" "a2")
+      (diff-step-free ':ok "live-free-o" "FREE" (ref "tensor" "o") "" "tensor" "o")
+      (diff-step-same ':ok "live-shutdown" "SHUTDOWN" "" ""))
+    1 nil))
+
+;; Starts one daemon on the CPU backend under a timeout, in an environment nothing else leaks into.
+(def- launch! ((bin str) (timeout str) (tmp str) (tag str)) -> Daemon (!io !fs-ro !exec !ffi !try)
+  (ignore-pipe!)
+  (let* ((log (cat tmp "/" tag ".stderr")) (buf (io-buf!))
+         (argv (list timeout "-k" "1s" "60s" "/usr/bin/env" "-i" "LC_ALL=C" "ALIEN_ML_THREADS=2"
+                     (cat "HOME=" tmp) (cat "TMPDIR=" tmp) (cat "XDG_CACHE_HOME=" tmp "/cache")
+                     bin "--backend" "cpu"))
+         (proc (proc-spawn (append (list "/bin/sh" "-c" "log=$1; shift; exec \"$@\" 2>\"$log\"" "sh" log) argv)))
+         (ready (proc-read-line proc)))
+    (if (null ready)
+      (progn (proc-wait proc) (error (cat bin ": no READY (stderr " (format-sexp (read-file log)) ")")))
+      (let ((toks (s/split-char ready 32)))
+        (if (and (fx= (len toks) 4) (equal (car toks) "READY") (s/starts-with (cadr toks) "/")
+                 (diff-blob-path-in? (cat (nth 2 toks) "/b_1.bin") "1" (nth 2 toks)))
+          (make-daemon (connect! (cadr toks) buf) buf proc log (nth 2 toks))
+          (progn (proc-wait proc) (error (cat bin ": malformed READY " (format-sexp ready)))))))))
+
+;; Why a step's spilled downloads don't agree on disk or leave their READY session_dir, or "".
+(def- step-blob-why! ((x DiffStep) (ra str) (rb str) (dir-a str) (dir-b str)) -> str (!fs-ro !try)
+  (let ((dir-why (diff-blob-dir-why (diffstep-verb x) ra rb dir-a dir-b)))
+    (if (not (equal dir-why ""))
+      dir-why
+      (let ((ba (diff-download-blob (diffstep-verb x) ra)) (bb (diff-download-blob (diffstep-verb x) rb)))
+        (cond
+          ((and (null ba) (null bb)) "")
+          ((null ba) "only one side spilled its download to a blob")
+          ((null bb) "only one side spilled its download to a blob")
+          (t (blob-files-why! ba bb)))))))
+
+;; Drives both daemons in lockstep. Requests can only be written once earlier replies have
+;; revealed the ids, which is the whole reason the bijection lives in the runner.
+(def- run-live-steps! ((xs (list DiffStep)) (a Daemon) (b Daemon) (hmap DiffHandleMap) (done i64))
+  -> DiffRunRes (!io !fs-ro !ffi !try)
+  (if (null xs)
+    (make-diffrunres done "" hmap)
+    (let* ((x (car xs))
+           (la (diff-step-request hmap "legacy" x))
+           (cb (diff-step-request hmap "cand" x)))
+      (cond
+        ((not (equal (car la) "")) (make-diffrunres done (cat (diffstep-label x) ": " (car la)) hmap))
+        ((not (equal (car cb) "")) (make-diffrunres done (cat (diffstep-label x) ": " (car cb)) hmap))
+        (t
+         (let* ((ra (rpc! a (cdr la)))
+                (rb (rpc! b (cdr cb)))
+                (v (diff-apply-step hmap x ra rb))
+                (blob (if (diffverdict-ok v)
+                        (step-blob-why! x ra rb (daemon-session-dir a) (daemon-session-dir b))
+                        "")))
+           (if (and (diffverdict-ok v) (equal blob ""))
+             (run-live-steps! (cdr xs) a b (diffverdict-hmap v) (fx+ done 1))
+             (make-diffrunres done (cat (diffstep-label x) " (" (diffstep-verb x) "): "
+                                    (if (equal blob "") (diffverdict-why v) blob)
+                                    "\n  legacy sent " (cdr la) " and answered " ra
+                                    "\n  cand sent " (cdr cb) " and answered " rb)
+                          hmap))))))))
+
+;; Best-effort shutdown, so an early divergence doesn't leave daemons for the timeout to kill.
+(def- stop! ((d Daemon) (ask bool)) -> i64 (!io !exec !ffi !try)
+  (if ask (let ((ignored (xa-try (lambda () (progn (send-all! (daemon-fd d) (daemon-buf d) "V1 999999 SHUTDOWN\n") (read-frame! (daemon-fd d) (daemon-buf d) "SHUTDOWN")))))) nil) nil)
+  (c-close (daemon-fd d))
+  (c-free (daemon-buf d))
+  (proc-wait (daemon-proc d)))
+
+;; Live differential run, reporting the first divergence with both requests and both replies.
+(def- run-live! ((n Tally) (legacy str) (cand str) (tmp str)) -> Tally (!io !fs-ro !exec !ffi !try)
+  (let ((timeout (sh/find-timeout)))
+    (if (null timeout)
+      (chk n nil "timeout not found, so live daemons can't be bounded")
+      (let* ((a (launch! legacy timeout tmp "legacy"))
+             (started (xa-try (lambda () (launch! cand timeout tmp "cand")))))
+        (if (not (eq (at started 0) 'ok))
+          (progn (stop! a t) (error (str (at started 1))))
+          (let* ((b (at started 1))
+                 (out (xa-try (lambda () (run-live-steps! (live-steps) a b (diff-map-new) 0))))
+                 (finished (and (eq (at out 0) 'ok) (equal (diffrunres-why (at out 1)) "")
+                                (fx= (diffrunres-done (at out 1)) (len (live-steps)))))
+                 (eof (if finished
+                        (xa-try (lambda () (progn (expect-eof! (daemon-fd a) (daemon-buf a) "legacy")
+                                                  (expect-eof! (daemon-fd b) (daemon-buf b) "cand"))))
+                        (vec 'ok 0)))
+                 (rc-a (stop! a (not finished)))
+                 (rc-b (stop! b (not finished))))
+            (if (not (eq (at out 0) 'ok))
+              (chk n nil (cat "live transcript: " (str (at out 1))
+                              " (legacy stderr " (format-sexp (read-file (daemon-log a)))
+                              ", cand stderr " (format-sexp (read-file (daemon-log b))) ")"))
+              (let ((r (at out 1)))
+                (chk (chk (chk n (and (equal (diffrunres-why r) "") (fx= (diffrunres-done r) (len (live-steps))))
+                               (cat "live differential over " (str (len (live-steps))) " ops: " (diffrunres-why r)))
+                          (eq (at eof 0) 'ok)
+                          (cat "both sockets reach clean EOF after SHUTDOWN: "
+                               (if (eq (at eof 0) 'ok) "" (str (at eof 1)))))
+                     (and (fx= rc-a 0) (fx= rc-b 0))
+                     (cat "both daemons exit cleanly (legacy=" (str rc-a) " cand=" (str rc-b) ")"))))))))))
+
+;; ============================================================================================
+;; Entry point
+;; ============================================================================================
+
+;; Paths behind --legacy and --cand, as (why legacy cand) with "" for anything absent.
+(def- parse-args ((av (list str)) (legacy str) (cand str)) -> (list str)
+  (cond
+    ((null av) (list "" legacy cand))
+    ((and (equal (car av) "--legacy") (pairp (cdr av))) (parse-args (cddr av) (cadr av) cand))
+    ((and (equal (car av) "--cand") (pairp (cdr av))) (parse-args (cddr av) legacy (cadr av)))
+    (t (list (cat "unknown or incomplete argument: " (car av)) legacy cand))))
+
+;; Absolute-ish path to an executable daemon, or an error naming what was wrong with it.
+(def- runnable ((path str)) -> str !fs-ro
+  (if (and (sh/file-p path) (sh/exec-p path))
+    (if (s/starts-with path "/") path (cat "./" path))
+    (error (cat "not an executable daemon: " path))))
+
+;; Canned suite first, since a broken oracle shouldn't get to judge live daemons. The banner spells
+;; the count failures= because the rt_aln runner reads "checks=46 failed=0" as 46 failed checks.
+(def- run-suite! ((legacy str) (cand str)) -> i64 (!io !fs !fs-ro !exec !ffi !try)
+  (let* ((steps (transcript))
+         (r (diff-run-steps steps (diff-map-new) 0))
+         (n (chk-eq (cons 0 0) (len steps) 500 "the self-control transcript holds 500 ops"))
+         (n (chk n (and (equal (diffrunres-why r) "") (fx= (diffrunres-done r) 500))
+                 (cat "self-vs-self control passes every op: " (diffrunres-why r))))
+         (n (chk n (fx= (diff-live-count (diffrunres-hmap r)) 2)
+                 "only the two poisoned-session tensors stay live at the end"))
+         (n (run-mutations n steps (mutations)))
+         (n (test-replies (test-map n)))
+         (n (test-state n))
+         (n (test-expect n steps))
+         (n (run-cases n (seeded-map)
+                       (cases (cat "OK 9 " (sub (profile-reply "legacy" 0) 5
+                                                (len (profile-reply "legacy" 0)))))))
+         (n (test-requests n steps))
+         (n (test-framing n))
+         (n (test-blob-files n))
+         (n (test-scale n))
+         (n (if (equal legacy "")
+              (progn (print "[SKIP] live differential: --legacy/--cand not given") n)
+              (sh/with-temp-dir-in "/tmp" "alien-ml-diff-oracle"
+                (lambda ((tmp str)) (run-live! n (runnable legacy) (runnable cand) tmp))))))
+    (print (cat (if (fx= (cdr n) 0) "P1_DIFF_ORACLE_TEST_PASSED" "P1_DIFF_ORACLE_TEST_FAILED")
+                " checks=" (str (car n)) " failures=" (str (cdr n))
+                " transcript_ops=500 mutations=8 namespaces=6"
+                (if (equal legacy "") " live=0" (cat " live_ops=" (str (len (live-steps)))))))
+    (if (fx= (cdr n) 0) 0 1)))
+
+;; Standalone entry point: 0 when everything passed, 1 after a failure, 2 for bad arguments.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !ffi !try)
+  (let* ((av (cdr (sys-argv)))
+         (args (parse-args av "" "")))
+    (cond
+      ((equal av '("--help"))
+       (print "usage: p1_diff_oracle_test [--legacy BIN --cand BIN]") 0)
+      ((not (equal (car args) "")) (print-err (car args)) 2)
+      ((not (equal (equal (nth 1 args) "") (equal (nth 2 args) "")))
+       (print-err "--legacy and --cand come together, since one daemon alone proves nothing") 2)
+      (t
+       (let ((out (xa-try (lambda () (run-suite! (nth 1 args) (nth 2 args))))))
+         (if (eq (at out 0) 'ok) (at out 1)
+           (progn (print-err (cat "[FAIL] p1_diff_oracle_test: " (str (at out 1)))) 1)))))))

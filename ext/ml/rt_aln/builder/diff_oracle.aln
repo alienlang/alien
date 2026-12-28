@@ -1,0 +1,1290 @@
+;;; ext/ml/rt_aln/builder/diff_oracle.aln -- Differential parity oracle for two ML runtime daemons.
+;;;
+;;; The comparator is exact by default: it compares every byte of a reply, and it relaxes only the closed list
+;;; of fields that honestly vary between two runs (PLAN_PROFILE timings, INFO pid and paths, STATS clocks, and
+;;; absolute blob paths), each of which still has to be well formed and internally consistent. Error replies
+;;; compare verbatim, ERR_* code and message included, and inline downloaded bytes compare byte for byte. There
+;;; is no float tolerance here on purpose, so one flipped bit in a hex payload is a divergence rather than a
+;;; rounding difference to argue about.
+;;;
+;;; Handles travel through a typed bijection over six namespaces (tensor, stream, event, graph, plan and blob),
+;;; so a candidate may number its objects differently from the legacy daemon but it may not alias two objects,
+;;; resurrect a freed tensor, graph, plan or blob, or lose track of which object is which. Streams and events
+;;; are small slot pools whose freed slots the daemon really does reuse, and the map models that instead of
+;;; failing honest runs, though a retired symbolic name stays tombstoned forever so reuse can't alias it onto
+;;; a new object. Every transcript step also states whether it expects :ok or :err (and every :err step names
+;;; its allowed error codes), because two daemons that break the same way haven't agreed on anything worth
+;;; shipping.
+;;;
+;;; This module is pure. Its only import is lib/str, so it compiles under --caps none, while sockets, processes
+;;; and printing stay in the adapter that drives it (tests/ml/rt_aln/builder/p1_diff_oracle_test.aln).
+
+(module diff_oracle
+  (import str :as s)
+  (export DiffEntry make-diffentry diffentry-ns diffentry-name diffentry-legacy diffentry-cand
+          DiffHandleMap diff-live-count
+          DiffVerdict diffverdict-ok diffverdict-why diffverdict-hmap diffverdict-created
+          DiffBlob diffblob-id diffblob-path diffblob-bytes diff-download-blob
+          diff-blob-path-in? diff-blob-dir-why
+          DiffStep diffstep-label diffstep-expect diffstep-verb diffstep-args diffstep-legacy diffstep-cand
+          diffstep-binds diffstep-free-ns diffstep-free-name diffstep-err-codes diffstep-req diffstep-with-cand
+          diffstep-with-legacy
+          DiffRunRes make-diffrunres diffrunres-done diffrunres-why diffrunres-hmap
+          diff-fmt-ms3 diff-map-new diff-namespaces diff-bind diff-retire diff-bind-names
+          diff-rewrite-request diff-compare-reply diff-step-same diff-step-vary diff-step-new
+          diff-step-free diff-step-err diff-step-free-err diff-number-steps diff-step-request diff-apply-step
+          diff-run-steps)
+
+  ;; True when x is one of xs, comparing strings by value rather than by identity.
+  (def- str-in? ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in? x (cdr xs)))))
+
+  ;; True when every byte of x from i on is a decimal digit.
+  (def- digits-from? ((x str) (i i64)) -> bool
+    (or (fx>= i (len x))
+        (and (fx>= (byte x i) 48) (fx<= (byte x i) 57) (digits-from? x (fx+ i 1)))))
+
+  ;; True when x is nonempty and all digits.
+  (def- digits? ((x str)) -> bool (and (fx> (len x) 0) (digits-from? x 0)))
+
+  ;; True when x spells a natural the way the daemon prints one: digits, and no leading zero.
+  ;; Canonical spelling matters because "007" and "7" must not quietly become the same handle.
+  (def- canonical-uint? ((x str)) -> bool
+    (and (digits? x) (or (fx= (len x) 1) (not (fx= (byte x 0) 48)))))
+
+  ;; Lexicographic <= from byte i, which is numeric <= for equal-length digit strings.
+  (def- lex<=? ((a str) (b str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len a)) t)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (lex<=? a b (fx+ i 1)))))
+
+  ;; True when x is a canonical u64. Ids stay strings throughout, so a handle above 2^63 cannot wrap.
+  (def- u64-text? ((x str)) -> bool
+    (and (canonical-uint? x)
+         (or (fx< (len x) 20)
+             (and (fx= (len x) 20) (lex<=? x "18446744073709551615" 0)))))
+
+  ;; True when x can name a runtime object: a canonical, nonzero u64.
+  (def- positive-id? ((x str)) -> bool (and (u64-text? x) (not (equal x "0"))))
+
+  ;; Accumulates the digits of x, or -1 once the value outgrows what a count or a timing may hold.
+  (def- nat-loop ((x str) (i i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i (len x)) acc)
+      ((fx> acc 400000000000000) -1)
+      (t (nat-loop x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48))))))
+
+  ;; Value of a canonical natural, or -1 when x isn't one or is implausibly large.
+  (def- nat ((x str)) -> i64 (if (canonical-uint? x) (nat-loop x 0 0) -1))
+
+  ;; True when x is a plain nonnegative decimal such as "0.000000". Signs, exponents and inf all fail.
+  (def- decimal-nonneg? ((x str)) -> bool
+    (let ((parts (s/split-char x 46)))
+      (cond
+        ((fx= (len parts) 1) (canonical-uint? x))
+        ((fx= (len parts) 2) (and (canonical-uint? (car parts)) (digits? (cadr parts))))
+        (t nil))))
+
+  ;; True when every byte of x from i on is printable ASCII, which is all a reply line may hold.
+  (def- printable-from? ((x str) (i i64)) -> bool
+    (or (fx>= i (len x))
+        (and (fx>= (byte x i) 32) (fx<= (byte x i) 126) (printable-from? x (fx+ i 1)))))
+
+  ;; First byte where a and b disagree at or after i, or -1 when they match that far.
+  (def- first-diff-loop ((a str) (b str) (i i64)) -> i64
+    (cond
+      ((and (fx>= i (len a)) (fx>= i (len b))) -1)
+      ((or (fx>= i (len a)) (fx>= i (len b))) i)
+      ((not (fx= (byte a i) (byte b i))) i)
+      (t (first-diff-loop a b (fx+ i 1)))))
+
+  ;; True when some token is empty, which means a doubled, leading or trailing space.
+  (def- empty-token? ((xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal (car xs) "") t) (t (empty-token? (cdr xs)))))
+
+  ;; Last position of byte b in x before end, or -1. Profile labels can hold colons ("k:fused"),
+  ;; so entries parse from the right and need this rather than a plain split.
+  (def- last-byte-at ((x str) (b i64) (end i64)) -> i64
+    (cond
+      ((fx<= end 0) -1)
+      ((fx= (byte x (fx- end 1)) b) (fx- end 1))
+      (t (last-byte-at x b (fx- end 1)))))
+
+  ;; Pads a value below 1000 to three digits, the way the daemon prints a millisecond fraction.
+  (def- pad3 ((n i64)) -> str
+    (cond ((fx< n 10) (cat "00" (str n))) ((fx< n 100) (cat "0" (str n))) (t (str n))))
+
+  ;; Microseconds as "X.YYY" milliseconds, matching the daemon's PLAN_PROFILE spelling.
+  (def diff-fmt-ms3 ((us i64)) -> str (cat (str (fx/ us 1000)) "." (pad3 (fxmod us 1000))))
+
+  ;; Microseconds behind a "X.YYY" timing, or -1 for anything else, negative timings included.
+  ;; Integer microseconds keep the sum checks exact, with no float rounding to argue about.
+  (def- parse-ms3 ((x str)) -> i64
+    (let ((parts (s/split-char x 46)))
+      (if (and (fx= (len parts) 2) (fx= (len (cadr parts)) 3) (digits? (cadr parts))
+               (fx>= (nat (car parts)) 0) (fx<= (nat (car parts)) 4000000000))
+        (fx+ (fx* (nat (car parts)) 1000) (nat-loop (cadr parts) 0 0))
+        -1)))
+
+  ;; Text after prefix when x starts with it and something follows, else nil.
+  (def- after-prefix ((x str) (prefix str)) -> (? str)
+    (if (and (s/starts-with x prefix) (fx> (len x) (len prefix))) (sub x (len prefix) (len x)) nil))
+
+  ;; ============================================================================================
+  ;; The handle bijection
+  ;; ============================================================================================
+
+  ;; One runtime object as both daemons number it. name is the transcript's symbolic name, "" until bound.
+  (struct DiffEntry (ns str) (name str) (legacy str) (cand str))
+
+  ;; Objects indexed every way the oracle looks them up, so no check ever scans the session.
+  ;; Each index is a HAMT keyed by "ns:key", which keeps binds, frees and rewrites effectively
+  ;; constant-time however long a transcript runs. Dead indexes remember freed objects: strict
+  ;; ids have to stay detectable as resurrections, stale-handle probes need their old ids, and
+  ;; a retired name must never become available again. spent holds retired names whose slot a
+  ;; later creation reused, since their old ids now name someone else.
+  (type EntryMap (map str DiffEntry))
+
+  ;; The indexes above, as one immutable value. Immutability is what makes a step atomic: a
+  ;; failed comparison hands back the map it was given, never a half-committed update.
+  (struct DiffHandleMap (live-legacy EntryMap) (live-cand EntryMap) (live-name EntryMap)
+    (dead-legacy EntryMap) (dead-cand EntryMap) (dead-name EntryMap) (spent (map str bool)))
+
+  ;; Outcome of a comparison or a state step: why is "" on success, and created lists new objects in reply order.
+  (struct DiffVerdict (ok bool) (why str) (hmap DiffHandleMap) (created (list DiffEntry)))
+
+  ;; Empty map, before either daemon creates anything.
+  (def diff-map-new () -> DiffHandleMap (make-diffhandlemap (map) (map) (map) (map) (map) (map) (map)))
+
+  ;; Live objects across every namespace.
+  (def diff-live-count ((hmap DiffHandleMap)) -> i64 (len (diffhandlemap-live-legacy hmap)))
+
+  ;; Index key. Namespaces are a closed list without colons, so the first colon splits cleanly.
+  (def- ikey ((ns str) (key str)) -> str (cat ns ":" key))
+
+  ;; Successful verdict carrying the updated map and any objects the reply created.
+  (def- good ((hmap DiffHandleMap) (created (list DiffEntry))) -> DiffVerdict
+    (make-diffverdict t "" hmap created))
+
+  ;; Failed verdict. Callers pass the map they started from, so nothing half-applied can leak.
+  (def- bad ((hmap DiffHandleMap) (why str)) -> DiffVerdict (make-diffverdict nil why hmap nil))
+
+  ;; The six object namespaces. Ids only ever collide inside one, since stream 1 isn't tensor 1.
+  (def diff-namespaces () -> (list str) '("tensor" "stream" "event" "graph" "plan" "blob"))
+
+  ;; True for namespaces whose ids never come back: tensor, graph and plan handles are never
+  ;; reused by the C runtime, and blob ids only count up. Streams and events are small slot pools,
+  ;; so the daemon really does hand a freed slot to the next creation.
+  (def- strict-ns? ((ns str)) -> bool (str-in? ns '("tensor" "graph" "plan" "blob")))
+
+  ;; Tombstones one retired slot object whose legacy or candidate slot is being reused.
+  ;; Its name stays in dead-name forever, which blocks re-binding, while spent makes any later
+  ;; reference fail outright instead of emitting an id that now names the new object.
+  (def- supersede ((hmap DiffHandleMap) (e (? DiffEntry))) -> DiffHandleMap
+    (if (null e)
+      hmap
+      (diffhandlemap-with-spent
+        (diffhandlemap-with-dead-cand
+          (diffhandlemap-with-dead-legacy hmap
+            (map-del (diffhandlemap-dead-legacy hmap) (ikey (diffentry-ns e) (diffentry-legacy e))))
+          (map-del (diffhandlemap-dead-cand hmap) (ikey (diffentry-ns e) (diffentry-cand e))))
+        (map-put (diffhandlemap-spent hmap) (ikey (diffentry-ns e) (diffentry-name e)) t))))
+
+  ;; Map with a slot creation's predecessors tombstoned. The two sides may reuse slots from two
+  ;; different retired objects, so both get checked rather than assuming they travel together.
+  (def- supersede-slot ((hmap DiffHandleMap) (ns str) (legacy str) (cand str)) -> DiffHandleMap
+    (let ((m (supersede hmap (map-get (diffhandlemap-dead-legacy hmap) (ikey ns legacy)))))
+      (supersede m (map-get (diffhandlemap-dead-cand m) (ikey ns cand)))))
+
+  ;; Binds one newly created object, enforcing the bijection in both directions.
+  ;; Aliasing either way fails, as does a strict-namespace id that was freed earlier.
+  (def diff-bind ((hmap DiffHandleMap) (ns str) (legacy str) (cand str)) -> DiffVerdict
+    (cond
+      ((not (str-in? ns (diff-namespaces))) (bad hmap (cat "unknown handle namespace " ns)))
+      ((not (and (positive-id? legacy) (positive-id? cand)))
+       (bad hmap (cat "malformed " ns " id: legacy=" legacy " cand=" cand)))
+      ((not (null (map-get (diffhandlemap-live-legacy hmap) (ikey ns legacy))))
+       (bad hmap (cat ns " id " legacy " is already live on the legacy side (aliasing)")))
+      ((not (null (map-get (diffhandlemap-live-cand hmap) (ikey ns cand))))
+       (bad hmap (cat ns " id " cand " is already live on the candidate side (aliasing)")))
+      ((and (strict-ns? ns)
+            (or (not (null (map-get (diffhandlemap-dead-legacy hmap) (ikey ns legacy))))
+                (not (null (map-get (diffhandlemap-dead-cand hmap) (ikey ns cand))))))
+       (bad hmap (cat "freed " ns " id resurrected: legacy=" legacy " cand=" cand)))
+      (t
+       (let* ((e (make-diffentry ns "" legacy cand))
+              (base (if (strict-ns? ns) hmap (supersede-slot hmap ns legacy cand))))
+         (good (diffhandlemap-with-live-cand
+                 (diffhandlemap-with-live-legacy base
+                   (map-put (diffhandlemap-live-legacy base) (ikey ns legacy) e))
+                 (map-put (diffhandlemap-live-cand base) (ikey ns cand) e))
+               (list e))))))
+
+  ;; Moves a named object from the live indexes to the dead ones after a successful free.
+  (def diff-retire ((hmap DiffHandleMap) (ns str) (name str)) -> DiffVerdict
+    (let ((e (map-get (diffhandlemap-live-name hmap) (ikey ns name))))
+      (if (null e)
+        (bad hmap (cat "free of " ns " " name ", which isn't live in the transcript"))
+        (good (make-diffhandlemap
+                (map-del (diffhandlemap-live-legacy hmap) (ikey ns (diffentry-legacy e)))
+                (map-del (diffhandlemap-live-cand hmap) (ikey ns (diffentry-cand e)))
+                (map-del (diffhandlemap-live-name hmap) (ikey ns name))
+                (map-put (diffhandlemap-dead-legacy hmap) (ikey ns (diffentry-legacy e)) e)
+                (map-put (diffhandlemap-dead-cand hmap) (ikey ns (diffentry-cand e)) e)
+                (map-put (diffhandlemap-dead-name hmap) (ikey ns name) e)
+                (diffhandlemap-spent hmap))
+              nil))))
+
+  ;; True when a transcript name can appear inside "{ns:name}": nonempty, with no separator or brace.
+  (def- name-ok? ((name str)) -> bool
+    (and (fx> (len name) 0) (fx< (string-find name ":" 0) 0) (fx< (string-find name "{" 0) 0)
+         (fx< (string-find name "}" 0) 0) (fx< (string-find name " " 0) 0)))
+
+  ;; Map with one live object renamed in every live index.
+  (def- rename-entry ((hmap DiffHandleMap) (e DiffEntry) (name str)) -> DiffHandleMap
+    (let ((named (diffentry-with-name e name)))
+      (diffhandlemap-with-live-name
+        (diffhandlemap-with-live-cand
+          (diffhandlemap-with-live-legacy hmap
+            (map-put (diffhandlemap-live-legacy hmap) (ikey (diffentry-ns e) (diffentry-legacy e)) named))
+          (map-put (diffhandlemap-live-cand hmap) (ikey (diffentry-ns e) (diffentry-cand e)) named))
+        (map-put (diffhandlemap-live-name hmap) (ikey (diffentry-ns e) name) named))))
+
+  ;; Gives the objects a reply created their transcript names, in reply order. A name is fresh
+  ;; only if no live or retired object ever held it, which is what stops a reused slot from
+  ;; recycling "{stream:old}". Failures return orig untouched, however many names landed first.
+  (def- bind-names-loop ((orig DiffHandleMap) (hmap DiffHandleMap) (created (list DiffEntry)) (names (list str)))
+    -> DiffVerdict
+    (if (null created)
+      (good hmap nil)
+      (let* ((e (car created)) (name (car names)) (ns (diffentry-ns e))
+             (cur (map-get (diffhandlemap-live-legacy hmap) (ikey ns (diffentry-legacy e)))))
+        (cond
+          ((not (name-ok? name)) (bad orig (cat "transcript name " (format-sexp name) " can't appear in a reference")))
+          ((or (null cur) (not (equal (diffentry-cand cur) (diffentry-cand e)))
+               (not (equal (diffentry-name cur) "")))
+           (bad orig (cat "created " ns " " (diffentry-legacy e) " isn't an unnamed live object")))
+          ((or (not (null (map-get (diffhandlemap-live-name hmap) (ikey ns name))))
+               (not (null (map-get (diffhandlemap-dead-name hmap) (ikey ns name)))))
+           (bad orig (cat "transcript name " name " is already used in namespace " ns
+                          " (retired names stay tombstoned)")))
+          (t (bind-names-loop orig (rename-entry hmap e name) (cdr created) (cdr names)))))))
+
+  ;; Names for a reply's objects, requiring the step to expect exactly as many as arrived.
+  (def diff-bind-names ((hmap DiffHandleMap) (created (list DiffEntry)) (names (list str))) -> DiffVerdict
+    (if (fx= (len created) (len names))
+      (bind-names-loop hmap hmap created names)
+      (bad hmap (cat "reply created " (str (len created)) " objects but the step binds "
+                     (str (len names)) " names"))))
+
+  ;; Object behind a symbolic reference, as (why . entry). Dead objects resolve too, since that's
+  ;; the only way a stale-handle probe tests the same thing on both sides, but a spent name fails:
+  ;; its slot belongs to a new object now, so rewriting it would silently alias the two.
+  (def- resolve-ref ((hmap DiffHandleMap) (ns str) (name str)) -> (pair str (? DiffEntry))
+    (let ((live (map-get (diffhandlemap-live-name hmap) (ikey ns name))))
+      (cond
+        ((not (null live)) (cons "" live))
+        ((map-has (diffhandlemap-spent hmap) (ikey ns name))
+         (cons (cat "retired handle reference {" ns ":" name "}: its slot was reused, so the old ids name a new object")
+               nil))
+        (t
+         (let ((dead (map-get (diffhandlemap-dead-name hmap) (ikey ns name))))
+           (if (null dead) (cons (cat "unknown handle reference {" ns ":" name "}") nil) (cons "" dead)))))))
+
+  ;; Rewrites "{ns:name}" references from position pos on, as (why . text).
+  (def- rewrite-loop ((hmap DiffHandleMap) (side str) (text str) (pos i64) (acc (list str))) -> (pair str str)
+    (let ((open (string-find text "{" pos)))
+      (cond
+        ((fx< open 0)
+         (if (fx>= (string-find text "}" pos) 0)
+           (cons (cat "unmatched } in request template " text) "")
+           (cons "" (string-join (reverse (cons (sub text pos (len text)) acc)) ""))))
+        ((and (fx>= (string-find text "}" pos) 0) (fx< (string-find text "}" pos) open))
+         (cons (cat "unmatched } in request template " text) ""))
+        (t
+         (let* ((close (string-find text "}" open))
+                (inner (if (fx< close 0) "" (sub text (fx+ open 1) close)))
+                (parts (s/split-char inner 58)))
+           (cond
+             ((fx< close 0) (cons (cat "unmatched { in request template " text) ""))
+             ((not (fx= (len parts) 2)) (cons (cat "unknown handle reference {" inner "}") ""))
+             (t (rewrite-ref hmap side text pos acc open close (resolve-ref hmap (car parts) (cadr parts))))))))))
+
+  ;; Substitutes one resolved reference and continues, or explains why the reference didn't resolve.
+  (def- rewrite-ref ((hmap DiffHandleMap) (side str) (text str) (pos i64) (acc (list str)) (open i64) (close i64)
+                     (found (pair str (? DiffEntry)))) -> (pair str str)
+    (let ((e (cdr found)))
+      (if (or (not (equal (car found) "")) (null e))
+        (cons (car found) "")
+        (rewrite-loop hmap side text (fx+ close 1)
+                      (cons (if (equal side "legacy") (diffentry-legacy e) (diffentry-cand e))
+                            (cons (sub text pos open) acc))))))
+
+  ;; Request template with every symbolic handle replaced by one side's id, as (why . text).
+  (def diff-rewrite-request ((hmap DiffHandleMap) (side str) (template str)) -> (pair str str)
+    (rewrite-loop hmap side template 0 nil))
+
+  ;; ============================================================================================
+  ;; Exact-plus-known-variable reply comparison
+  ;; ============================================================================================
+
+  ;; Parsed reply header. rest keeps the payload bytes untouched, spacing included.
+  (struct ReplyHead (status str) (req str) (rest str) (why str))
+
+  ;; Validates framing and splits "OK <req> ..." or "ERR <req> <rc> <CODE> ..." without touching the payload.
+  (def- parse-head ((line str)) -> ReplyHead
+    (let* ((sp1 (string-find line " " 0))
+           (sp2 (if (fx< sp1 0) -1 (string-find line " " (fx+ sp1 1))))
+           (status (if (fx< sp1 0) line (sub line 0 sp1)))
+           (req (cond ((fx< sp1 0) "") ((fx< sp2 0) (sub line (fx+ sp1 1) (len line))) (t (sub line (fx+ sp1 1) sp2))))
+           (rest (if (fx< sp2 0) "" (sub line (fx+ sp2 1) (len line)))))
+      (cond
+        ((or (equal line "") (not (printable-from? line 0))
+             (fx= (byte line 0) 32) (fx= (byte line (fx- (len line) 1)) 32))
+         (make-replyhead "" "" "" (cat "reply isn't one printable line: " (format-sexp line))))
+        ((not (or (equal status "OK") (equal status "ERR")))
+         (make-replyhead status req rest (cat "reply status isn't OK or ERR: " (format-sexp line))))
+        ((not (u64-text? req))
+         (make-replyhead status req rest (cat "reply req_id isn't a canonical u64: " (format-sexp line))))
+        ((and (equal status "ERR") (not (err-shape? rest)))
+         (make-replyhead status req rest (cat "ERR reply lacks <rc> <known error code>: " (format-sexp line))))
+        (t (make-replyhead status req rest "")))))
+
+  ;; True when every byte from i on can sit in an error code: capitals, digits and underscores.
+  (def- code-chars? ((x str) (i i64)) -> bool
+    (or (fx>= i (len x))
+        (let ((c (byte x i)))
+          (and (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
+               (code-chars? x (fx+ i 1))))))
+
+  ;; True for an error code the daemon really prints. Most carry the ERR_ prefix, but older op
+  ;; paths still answer BAD_OP, SHAPE_MISMATCH, ALLOC_FAIL and their kin, so the oracle accepts
+  ;; that closed legacy list by name instead of waving any token through.
+  (def- err-code? ((x str)) -> bool
+    (or (and (s/starts-with x "ERR_") (fx> (len x) 4) (fx>= (byte x 4) 65) (fx<= (byte x 4) 90) (code-chars? x 4))
+        (str-in? x '("ALIAS_ERR" "ALLOC_FAIL" "BAD_ARG" "BAD_ARGS" "BAD_DTYPE" "BAD_HANDLE" "BAD_OP"
+                     "BAD_SHAPE" "BATCH_FORBIDDEN" "DIV_ZERO" "IO_ERROR" "NON_FINITE" "OOB" "OOM"
+                     "OVERFLOW" "SHAPE_MISMATCH" "UNSUPPORTED" "UNSUPPORTED_BACKEND" "WPACK_ACTIVE"))))
+
+  ;; True when every code in xs is a known daemon error code.
+  (def- all-err-codes? ((xs (list str))) -> bool
+    (or (null xs) (and (err-code? (car xs)) (all-err-codes? (cdr xs)))))
+
+  ;; Error code token from a validated ERR reply payload ("<rc> <CODE> ..."), or "".
+  (def- err-code-of ((rest str)) -> str
+    (let ((toks (s/split-char rest 32)))
+      (if (fx>= (len toks) 2) (cadr toks) "")))
+
+  ;; True for an ERR payload that starts with a return code and a known error code.
+  (def- err-shape? ((rest str)) -> bool
+    (let ((toks (s/split-char rest 32)))
+      (and (fx>= (len toks) 2) (rc-text? (car toks)) (err-code? (cadr toks)))))
+
+  ;; True for a canonical integer, negative allowed, since plan errors carry an op index.
+  (def- rc-text? ((x str)) -> bool
+    (or (canonical-uint? x)
+        (and (fx> (len x) 1) (fx= (byte x 0) 45) (canonical-uint? (sub x 1 (len x)))
+             (not (equal x "-0")))))
+
+  ;; Byte-for-byte verdict, naming the first differing offset so failures stay debuggable.
+  (def- exact-verdict ((hmap DiffHandleMap) (a str) (b str) (what str)) -> DiffVerdict
+    (if (equal a b)
+      (good hmap nil)
+      (bad hmap (cat what " differs at byte " (str (first-diff-loop a b 0))
+                     ": legacy=" (format-sexp a) " cand=" (format-sexp b)))))
+
+  ;; Key=value tokens as (why . pairs), rejecting empty tokens, missing = and repeated keys.
+  (def- parse-kvs ((toks (list str)) (seen (map str bool)) (acc (list (pair str str))))
+    -> (pair str (list (pair str str)))
+    (if (null toks)
+      (cons "" (reverse acc))
+      (let* ((eq (string-find (car toks) "=" 0))
+             (key (if (fx<= eq 0) "" (sub (car toks) 0 eq))))
+        (cond
+          ((fx<= eq 0) (cons (cat "field isn't key=value: " (format-sexp (car toks))) nil))
+          ((map-has seen key) (cons (cat "repeated field " key) nil))
+          (t (parse-kvs (cdr toks) (map-put seen key t)
+                        (cons (cons key (sub (car toks) (fx+ eq 1) (len (car toks)))) acc)))))))
+
+  ;; Value behind a key, or nil.
+  (def- kv-lookup ((key str) (xs (list (pair str str)))) -> (? str)
+    (cond ((null xs) nil) ((equal (car (car xs)) key) (cdr (car xs))) (t (kv-lookup key (cdr xs)))))
+
+  ;; How a field may vary between runs, or "" if it may not. This is the whole closed list for
+  ;; INFO and STATS: process identity, session paths, clocks and elapsed timings, nothing else.
+  (def- volatile-kind ((verb str) (key str)) -> str
+    (cond
+      ((and (equal verb "INFO") (equal key "pid")) "pid")
+      ((and (equal verb "INFO") (str-in? key '("session_dir" "cache_dir"))) "path")
+      ((and (equal verb "INFO")
+            (str-in? key '("uptime_ms" "uptime_ns" "uptime_s" "dist_coll_ns" "dist_graph_ns"
+                           "dist_oneshot_drain_us" "llama3_control_us" "vram_free"))) "stamp")
+      ((and (equal verb "INFO") (str-in? key '("last_batch_ms" "llama3_load_ms"))) "time")
+      ((and (equal verb "STATS")
+            (str-in? key '("timestamp_ms" "timestamp_ns" "wall_ms" "wall_ns" "now_ms" "now_ns"
+                           "uptime_ms" "uptime_ns"))) "stamp")
+      ((and (equal verb "STATS") (str-in? key '("elapsed_ms" "last_batch_ms"))) "time")
+      (t "")))
+
+  ;; Structural check for one volatile value, so "varies" never means "unchecked".
+  (def- volatile-ok? ((kind str) (value str)) -> bool
+    (cond
+      ((equal kind "pid") (and (positive-id? value) (fx<= (len value) 10)))
+      ((equal kind "path") (and (fx> (len value) 1) (fx= (byte value 0) 47) (fx< (string-find value " " 0) 0)))
+      ((equal kind "stamp") (u64-text? value))
+      ((equal kind "time") (decimal-nonneg? value))
+      (t nil)))
+
+  ;; Field-by-field INFO/STATS comparison. Keys and their order must match exactly, volatile values
+  ;; must be well formed on both sides, and every other value must match byte for byte.
+  (def- compare-kvs ((verb str) (a (list (pair str str))) (b (list (pair str str)))) -> str
+    (cond
+      ((and (null a) (null b)) "")
+      ((or (null a) (null b)) (cat verb " field count differs"))
+      ((not (equal (car (car a)) (car (car b))))
+       (cat verb " fields diverge: legacy has " (car (car a)) " where the candidate has " (car (car b))))
+      (t
+       (let ((kind (volatile-kind verb (car (car a)))))
+         (cond
+           ((equal kind "")
+            (if (equal (cdr (car a)) (cdr (car b)))
+              (compare-kvs verb (cdr a) (cdr b))
+              (cat verb " " (car (car a)) " differs: legacy=" (cdr (car a)) " cand=" (cdr (car b)))))
+           ((not (and (volatile-ok? kind (cdr (car a))) (volatile-ok? kind (cdr (car b)))))
+            (cat verb " " (car (car a)) " isn't a well-formed " kind
+                 ": legacy=" (cdr (car a)) " cand=" (cdr (car b))))
+           (t (compare-kvs verb (cdr a) (cdr b))))))))
+
+  ;; Numeric <= for canonical naturals, compared by length first so huge values can't wrap.
+  (def- uint<=? ((a str) (b str)) -> bool
+    (or (fx< (len a) (len b)) (and (fx= (len a) (len b)) (lex<=? a b 0))))
+
+  ;; VRAM consistency for one INFO reply, or "". vram_free varies between sides, but a CPU daemon
+  ;; reporting no VRAM at all must report none free, and a GPU can't have more free than it has.
+  (def- vram-why ((xs (list (pair str str)))) -> str
+    (let ((free (kv-lookup "vram_free" xs)) (total (kv-lookup "vram_total" xs)))
+      (cond
+        ((and (null free) (null total)) "")
+        ((or (null free) (null total)) "INFO vram_free and vram_total must appear together")
+        ((not (and (u64-text? free) (u64-text? total)))
+         (cat "INFO vram fields aren't canonical u64s: vram_free=" free " vram_total=" total))
+        ((and (equal total "0") (not (equal free "0")))
+         (cat "INFO vram_free=" free " with vram_total=0 (a CPU has no VRAM to be free)"))
+        ((not (uint<=? free total))
+         (cat "INFO vram_free=" free " exceeds vram_total=" total))
+        (t ""))))
+
+  ;; INFO or STATS success, compared as fields rather than waved through.
+  (def- compare-kv-reply ((hmap DiffHandleMap) (verb str) (a str) (b str)) -> DiffVerdict
+    (let* ((ta (if (equal a "") nil (s/split-char a 32)))
+           (tb (if (equal b "") nil (s/split-char b 32))))
+      (if (or (null ta) (null tb) (empty-token? ta) (empty-token? tb))
+        (bad hmap (cat verb " payload isn't single-spaced key=value fields"))
+        (let ((ka (parse-kvs ta (map) nil)) (kb (parse-kvs tb (map) nil)))
+          (cond
+            ((not (equal (car ka) "")) (bad hmap (cat verb " legacy: " (car ka))))
+            ((not (equal (car kb) "")) (bad hmap (cat verb " cand: " (car kb))))
+            (t (let* ((wa (if (equal verb "INFO") (vram-why (cdr ka)) ""))
+                      (wb (if (equal verb "INFO") (vram-why (cdr kb)) ""))
+                      (why (compare-kvs verb (cdr ka) (cdr kb))))
+                 (cond
+                   ((not (equal wa "")) (bad hmap (cat "legacy " wa)))
+                   ((not (equal wb "")) (bad hmap (cat "cand " wb)))
+                   ((equal why "") (good hmap nil))
+                   (t (bad hmap why))))))))))
+
+  ;; ---- PLAN_PROFILE -------------------------------------------------------------------------
+
+  ;; One by_kind category: label, op count and summed microseconds.
+  (struct ProfKind (label str) (count i64) (us i64))
+
+  ;; One top_ops entry: plan op index, its label and its microseconds.
+  (struct ProfTop (idx i64) (label str) (us i64))
+
+  ;; Parsed PLAN_PROFILE summary, with why holding the first structural problem found.
+  (struct Profile (total i64) (nops i64) (kinds (list ProfKind)) (extra-kinds i64) (extra-ops i64)
+    (extra-us i64) (tops (list ProfTop)) (why str))
+
+  ;; Empty profile carrying an error, so parse failures need no second channel.
+  (def- profile-err ((why str)) -> Profile (make-profile 0 0 nil 0 0 0 nil why))
+
+  ;; One "label:count:X.YYY" entry, parsed from the right since labels may hold colons.
+  (def- parse-kind ((x str)) -> (pair str ProfKind)
+    (let* ((c2 (last-byte-at x 58 (len x)))
+           (c1 (if (fx< c2 0) -1 (last-byte-at x 58 c2)))
+           (count (if (fx< c1 0) -1 (nat (sub x (fx+ c1 1) c2))))
+           (us (if (fx< c2 0) -1 (parse-ms3 (sub x (fx+ c2 1) (len x))))))
+      (if (and (fx> c1 0) (fx> count 0) (fx>= us 0))
+        (cons "" (make-profkind (sub x 0 c1) count us))
+        (cons (cat "malformed by_kind entry " (format-sexp x)) (make-profkind "" 0 0)))))
+
+  ;; Comma-separated by_kind entries, or nil for the empty list of a zero-op plan.
+  (def- parse-kinds ((xs (list str)) (acc (list ProfKind))) -> (pair str (list ProfKind))
+    (if (null xs)
+      (cons "" (reverse acc))
+      (let ((k (parse-kind (car xs))))
+        (if (equal (car k) "") (parse-kinds (cdr xs) (cons (cdr k) acc)) (cons (car k) nil)))))
+
+  ;; One "#idx:label:X.YYY" entry, again taking the timing off the right.
+  (def- parse-top ((x str)) -> (pair str ProfTop)
+    (let* ((c2 (last-byte-at x 58 (len x)))
+           (c1 (if (fx< c2 0) -1 (string-find x ":" 0)))
+           (idx (if (and (fx> c1 1) (fx= (byte x 0) 35)) (nat (sub x 1 c1)) -1))
+           (us (if (fx< c2 0) -1 (parse-ms3 (sub x (fx+ c2 1) (len x))))))
+      (if (and (fx>= idx 0) (fx> c2 (fx+ c1 1)) (fx>= us 0))
+        (cons "" (make-proftop idx (sub x (fx+ c1 1) c2) us))
+        (cons (cat "malformed top_ops entry " (format-sexp x)) (make-proftop 0 "" 0)))))
+
+  ;; Comma-separated top_ops entries.
+  (def- parse-tops ((xs (list str)) (acc (list ProfTop))) -> (pair str (list ProfTop))
+    (if (null xs)
+      (cons "" (reverse acc))
+      (let ((k (parse-top (car xs))))
+        (if (equal (car k) "") (parse-tops (cdr xs) (cons (cdr k) acc)) (cons (car k) nil)))))
+
+  ;; Splits a possibly empty comma list, since split-char would turn "" into one empty field.
+  (def- comma-list ((x str)) -> (list str) (if (equal x "") nil (s/split-char x 44)))
+
+  ;; Field 3 of a profile: either other_kinds=k:ops:X.YYY or, when nothing overflowed, top_ops itself.
+  (def- parse-profile ((payload str)) -> Profile
+    (let ((toks (s/split-char payload 32)))
+      (cond
+        ((or (empty-token? toks) (fx< (len toks) 4) (fx> (len toks) 5))
+         (profile-err (cat "PLAN_PROFILE hasn't 4 or 5 fields: " (format-sexp payload))))
+        ((or (null (after-prefix (nth 0 toks) "total_ms=")) (null (after-prefix (nth 1 toks) "n_ops="))
+             (not (s/starts-with (nth 2 toks) "by_kind="))
+             (not (s/starts-with (nth (fx- (len toks) 1) toks) "top_ops="))
+             (and (fx= (len toks) 5) (null (after-prefix (nth 3 toks) "other_kinds="))))
+         (profile-err (cat "PLAN_PROFILE fields aren't total_ms n_ops by_kind [other_kinds] top_ops: "
+                           (format-sexp payload))))
+        (t (parse-profile-fields toks)))))
+
+  ;; Values behind a profile whose fields are already known to sit in the right places.
+  (def- parse-profile-fields ((toks (list str))) -> Profile
+    (let* ((total (parse-ms3 (or (after-prefix (nth 0 toks) "total_ms=") "")))
+           (nops (nat (or (after-prefix (nth 1 toks) "n_ops=") "")))
+           (kinds (parse-kinds (comma-list (sub (nth 2 toks) 8 (len (nth 2 toks)))) nil))
+           (tops-tok (nth (fx- (len toks) 1) toks))
+           (tops (parse-tops (comma-list (sub tops-tok 8 (len tops-tok))) nil))
+           (extra-parts (if (fx= (len toks) 5) (s/split-char (or (after-prefix (nth 3 toks) "other_kinds=") "") 58) nil)))
+      (cond
+        ((fx< total 0) (profile-err "PLAN_PROFILE total_ms isn't a nonnegative X.YYY timing"))
+        ((fx< nops 0) (profile-err "PLAN_PROFILE n_ops isn't a canonical natural"))
+        ((not (equal (car kinds) "")) (profile-err (car kinds)))
+        ((not (equal (car tops) "")) (profile-err (car tops)))
+        ((and (fx= (len toks) 5)
+              (or (not (fx= (len extra-parts) 3)) (fx<= (nat (car extra-parts)) 0)
+                  (fx<= (nat (cadr extra-parts)) 0) (fx< (parse-ms3 (nth 2 extra-parts)) 0)))
+         (profile-err "PLAN_PROFILE other_kinds isn't kinds:ops:X.YYY with positive counts"))
+        (t
+         (make-profile total nops (cdr kinds)
+                       (if (fx= (len toks) 5) (nat (car extra-parts)) 0)
+                       (if (fx= (len toks) 5) (nat (cadr extra-parts)) 0)
+                       (if (fx= (len toks) 5) (parse-ms3 (nth 2 extra-parts)) 0)
+                       (cdr tops) "")))))
+
+  ;; Summed op counts of the visible categories.
+  (def- kind-count-sum ((xs (list ProfKind))) -> i64
+    (if (null xs) 0 (fx+ (profkind-count (car xs)) (kind-count-sum (cdr xs)))))
+
+  ;; Summed microseconds of the visible categories.
+  (def- kind-us-sum ((xs (list ProfKind))) -> i64
+    (if (null xs) 0 (fx+ (profkind-us (car xs)) (kind-us-sum (cdr xs)))))
+
+  ;; Summed microseconds of the top ops.
+  (def- top-us-sum ((xs (list ProfTop))) -> i64
+    (if (null xs) 0 (fx+ (proftop-us (car xs)) (top-us-sum (cdr xs)))))
+
+  ;; Absolute value, for the rounding tolerances below.
+  (def- abs64 ((n i64)) -> i64 (if (fx< n 0) (fx- 0 n) n))
+
+  ;; Category behind a label, or nil.
+  (def- kind-of ((label str) (xs (list ProfKind))) -> (? ProfKind)
+    (cond ((null xs) nil) ((equal (profkind-label (car xs)) label) (car xs)) (t (kind-of label (cdr xs)))))
+
+  ;; Top entry behind a plan op index, or nil.
+  (def- top-of ((idx i64) (xs (list ProfTop))) -> (? ProfTop)
+    (cond ((null xs) nil) ((fx= (proftop-idx (car xs)) idx) (car xs)) (t (top-of idx (cdr xs)))))
+
+  ;; True when timings never rise, which rank order guarantees even after rounding to microseconds.
+  ;; Ties may sit in any order, so this is exactly the slack the comparison needs and no more.
+  (def- desc-kinds? ((xs (list ProfKind))) -> bool
+    (or (null xs) (null (cdr xs))
+        (and (fx>= (profkind-us (car xs)) (profkind-us (cadr xs))) (desc-kinds? (cdr xs)))))
+
+  ;; Same rank-order rule for top ops.
+  (def- desc-tops? ((xs (list ProfTop))) -> bool
+    (or (null xs) (null (cdr xs))
+        (and (fx>= (proftop-us (car xs)) (proftop-us (cadr xs))) (desc-tops? (cdr xs)))))
+
+  ;; First repeated by_kind label, or "".
+  (def- dup-label ((xs (list ProfKind))) -> str
+    (cond
+      ((null xs) "")
+      ((not (null (kind-of (profkind-label (car xs)) (cdr xs)))) (profkind-label (car xs)))
+      (t (dup-label (cdr xs)))))
+
+  ;; First top entry that's repeated or outside the plan, described, or "".
+  (def- bad-top ((xs (list ProfTop)) (nops i64)) -> str
+    (cond
+      ((null xs) "")
+      ((fx>= (proftop-idx (car xs)) nops) (cat "top_ops index " (str (proftop-idx (car xs))) " is outside the plan"))
+      ((not (null (top-of (proftop-idx (car xs)) (cdr xs))))
+       (cat "top_ops repeats index " (str (proftop-idx (car xs)))))
+      (t (bad-top (cdr xs) nops))))
+
+  ;; Category a top_ops label belongs to. by_kind folds every fused kernel into "k:fused", while
+  ;; top_ops prints the live kernel's verbatim "fz_..." name, so an honest profile names the same
+  ;; op two ways across its two lists and this is the one place that knows the translation.
+  (def- top-kind-label ((label str)) -> str (if (s/starts-with label "fz_") "k:fused" label))
+
+  ;; Ops and microseconds the full top list assigns to one category, as (count . us).
+  (def- top-label-sum ((label str) (xs (list ProfTop))) -> (pair i64 i64)
+    (if (null xs)
+      (cons 0 0)
+      (let ((rest (top-label-sum label (cdr xs))))
+        (if (equal (top-kind-label (proftop-label (car xs))) label)
+          (cons (fx+ (car rest) 1) (fx+ (cdr rest) (proftop-us (car xs))))
+          rest))))
+
+  ;; When top_ops shows the whole plan, its per-label counts and sums must reproduce by_kind.
+  ;; Each timing rounds to the nearest microsecond, hence the count-plus-one tolerance.
+  (def- full-tops-why ((p Profile) (xs (list ProfKind))) -> str
+    (cond
+      ((or (null xs) (not (fx= (len (profile-tops p)) (profile-nops p))) (fx> (profile-extra-kinds p) 0)) "")
+      (t
+       (let ((sum (top-label-sum (profkind-label (car xs)) (profile-tops p))))
+         (cond
+           ((not (fx= (car sum) (profkind-count (car xs))))
+            (cat "top_ops holds " (str (car sum)) " " (profkind-label (car xs))
+                 " ops but by_kind claims " (str (profkind-count (car xs)))))
+           ((fx> (abs64 (fx- (cdr sum) (profkind-us (car xs)))) (fx+ (car sum) 1))
+            (cat "top_ops timings for " (profkind-label (car xs)) " don't sum to its by_kind timing"))
+           (t (full-tops-why p (cdr xs))))))))
+
+  ;; First by_kind label that still spells a fused kernel verbatim, or "". The daemon folds
+  ;; those into "k:fused" when it groups, so a "fz_..." category didn't come from that grouping.
+  (def- fused-kind ((xs (list ProfKind))) -> str
+    (cond
+      ((null xs) "")
+      ((s/starts-with (profkind-label (car xs)) "fz_") (profkind-label (car xs)))
+      (t (fused-kind (cdr xs)))))
+
+  ;; First top entry whose mapped category isn't among the listed by_kind labels, or "".
+  (def- bad-top-label ((xs (list ProfTop)) (kinds (list ProfKind))) -> str
+    (cond
+      ((null xs) "")
+      ((null (kind-of (top-kind-label (proftop-label (car xs))) kinds))
+       (cat "PLAN_PROFILE top_ops label " (proftop-label (car xs)) " isn't in by_kind"))
+      (t (bad-top-label (cdr xs) kinds))))
+
+  ;; Hidden labels use the visible label format (any printable between colons), so PTX and C++
+  ;; symbols with $ pass unchanged instead of failing a character-class rule.
+
+  ;; Smallest timing among the top ops, or 0 for an empty ranking.
+  (def- min-top-us ((xs (list ProfTop))) -> i64
+    (cond
+      ((null xs) 0)
+      ((null (cdr xs)) (proftop-us (car xs)))
+      (t (let ((rest (min-top-us (cdr xs))))
+           (if (fx< rest (proftop-us (car xs))) rest (proftop-us (car xs)))))))
+
+  ;; First per-kind top bound broken, or "". Top entries can only draw from ops their
+  ;; category owns, so neither its count nor its timing may exceed what by_kind claims.
+  (def- kind-top-why ((p Profile) (xs (list ProfKind))) -> str
+    (if (null xs)
+      ""
+      (let ((sum (top-label-sum (profkind-label (car xs)) (profile-tops p))))
+        (cond
+          ((fx> (car sum) (profkind-count (car xs)))
+           (cat "PLAN_PROFILE top_ops holds " (str (car sum)) " " (profkind-label (car xs))
+                " ops but by_kind claims " (str (profkind-count (car xs)))))
+          ((fx> (cdr sum) (fx+ (profkind-us (car xs)) (fx+ (car sum) 1)))
+           (cat "PLAN_PROFILE top_ops timings for " (profkind-label (car xs))
+                " exceed its by_kind timing"))
+          (t (kind-top-why p (cdr xs)))))))
+
+  ;; Ops and microseconds the top list assigns to hidden categories, as (count . us).
+  ;; A top entry whose mapped label is absent from by_kind draws from other_kinds instead.
+  (def- hidden-top-sum ((xs (list ProfTop)) (kinds (list ProfKind))) -> (pair i64 i64)
+    (if (null xs)
+      (cons 0 0)
+      (let ((rest (hidden-top-sum (cdr xs) kinds)))
+        (if (null (kind-of (top-kind-label (proftop-label (car xs))) kinds))
+          (cons (fx+ (car rest) 1) (fx+ (cdr rest) (proftop-us (car xs))))
+          rest))))
+
+  ;; Distinct hidden kind labels among tops, mapped so fused aliases count once.
+  ;; Visible entries draw from by_kind and never count as hidden kinds.
+  (def- hidden-labels ((xs (list ProfTop)) (kinds (list ProfKind)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((mapped (top-kind-label (proftop-label (car xs)))))
+        (if (or (not (null (kind-of mapped kinds))) (str-in? mapped acc) (equal mapped ""))
+          (hidden-labels (cdr xs) kinds acc)
+          (hidden-labels (cdr xs) kinds (cons mapped acc))))))
+
+  ;; Number of distinct hidden kind labels among tops.
+  (def- hidden-distinct-count ((xs (list ProfTop)) (kinds (list ProfKind))) -> i64
+    (len (hidden-labels xs kinds nil)))
+
+  ;; Smallest category total among the visible by_kind entries, or 0 when none are shown.
+  (def- min-kind-us ((xs (list ProfKind))) -> i64
+    (cond
+      ((null xs) 0)
+      ((null (cdr xs)) (profkind-us (car xs)))
+      (t (let ((rest (min-kind-us (cdr xs))))
+           (if (fx< rest (profkind-us (car xs))) rest (profkind-us (car xs)))))))
+
+  ;; Summed microseconds of tops for one hidden kind label.
+  (def- hidden-label-sum ((label str) (xs (list ProfTop))) -> i64
+    (if (null xs)
+      0
+      (fx+ (if (equal (top-kind-label (proftop-label (car xs))) label) (proftop-us (car xs)) 0)
+           (hidden-label-sum label (cdr xs)))))
+
+  ;; First hidden top whose timing outruns the given total, or "".
+  ;; One op cannot take longer than its kind total, rounding aside.
+  (def- bad-hidden-op-time ((xs (list ProfTop)) (kinds (list ProfKind)) (total i64) (slack i64) (what str)) -> str
+    (cond
+      ((null xs) "")
+      ((and (null (kind-of (top-kind-label (proftop-label (car xs))) kinds))
+            (fx> (proftop-us (car xs)) (fx+ total slack)))
+       (cat "PLAN_PROFILE hidden top_ops op " (proftop-label (car xs)) " timing " (str (proftop-us (car xs)))
+            " us exceeds " what " " (str total) " us"))
+      (t (bad-hidden-op-time (cdr xs) kinds total slack what))))
+
+  ;; First hidden kind label whose summed top timing outruns the given total, or "".
+  (def- bad-hidden-label-sum ((labels (list str)) (xs (list ProfTop)) (total i64) (slack i64) (what str)) -> str
+    (if (null labels)
+      ""
+      (let ((sum (hidden-label-sum (car labels) xs)))
+        (if (fx> sum (fx+ total slack))
+          (cat "PLAN_PROFILE hidden top_ops label " (car labels) " timing " (str sum)
+               " us exceeds " what " " (str total) " us")
+          (bad-hidden-label-sum (cdr labels) xs total slack what)))))
+
+  ;; First hidden-top budget broken, or "". Distinct kinds, shown count and hidden times
+  ;; must fit other_kinds, the hidden total, and the smallest visible total alike.
+  (def- hidden-top-why ((p Profile)) -> str
+    (if (fx= (profile-extra-kinds p) 0)
+      ""
+      (let* ((cost (hidden-top-sum (profile-tops p) (profile-kinds p)))
+             (left-ops (fx- (profile-nops p) (kind-count-sum (profile-kinds p))))
+             (left-us (profile-extra-us p))
+             (slack (fx+ (car cost) 1))
+             (labels (hidden-labels (profile-tops p) (profile-kinds p) nil))
+             (distinct (len labels))
+             (smallest (min-kind-us (profile-kinds p)))
+             (bad-leftover (bad-hidden-op-time (profile-tops p) (profile-kinds p) left-us slack "hidden total"))
+             (bad-smallest (bad-hidden-op-time (profile-tops p) (profile-kinds p) smallest slack "smallest by_kind category"))
+             (bad-label-smallest (bad-hidden-label-sum labels (profile-tops p) smallest slack "smallest by_kind category")))
+        (cond
+          ((fx> distinct (profile-extra-kinds p))
+           (cat "PLAN_PROFILE hidden top_ops hold " (str distinct) " distinct hidden kinds but only "
+                (str (profile-extra-kinds p)) " remain hidden"))
+          ((fx> (car cost) left-ops)
+           (cat "PLAN_PROFILE hidden top_ops hold " (str (car cost)) " ops but only "
+                (str left-ops) " hidden ops remain"))
+          ((fx< (fx- left-ops (car cost)) (fx- (profile-extra-kinds p) distinct))
+           (cat "PLAN_PROFILE hidden top_ops leave " (str (fx- left-ops (car cost)))
+                " ops for " (str (fx- (profile-extra-kinds p) distinct)) " unshown hidden kinds"))
+          ((fx> (cdr cost) (fx+ left-us slack))
+           (cat "PLAN_PROFILE hidden top_ops take " (str (cdr cost)) " us but only "
+                (str left-us) " us remain hidden"))
+          ((not (equal bad-leftover ""))
+           bad-leftover)
+          ((not (equal bad-smallest ""))
+           bad-smallest)
+          ((not (equal bad-label-smallest ""))
+           bad-label-smallest)
+          (t "")))))
+
+  ;; First hidden-top timing bound broken, or "". The hidden ops each took at most the
+  ;; smallest shown timing, so the total must be reachable from the shown tops.
+  (def- hidden-time-why ((p Profile)) -> str
+    (let ((n (len (profile-tops p)))
+          (k (profile-nops p)))
+      (cond
+        ((or (fx= (profile-total p) 0) (fx= k 0) (fx>= n k) (fx= n 0)) "")
+        ((fx< (fx+ (top-us-sum (profile-tops p))
+                    (fx+ (fx* (fx- k n) (min-top-us (profile-tops p))) (fx+ k 1)))
+              (profile-total p))
+         "PLAN_PROFILE hidden ops can't reach total_ms")
+        (t ""))))
+
+  ;; Everything one profile must satisfy on its own, before either side sees the other.
+  ;; The daemon ranks 16 categories and 10 top ops, so the lists come out exactly that wide
+  ;; (or as wide as the plan): a shortened list is missing ops, not being modest, and
+  ;; other_kinds only exists once all 16 category slots are actually shown.
+  (def- profile-problem ((p Profile)) -> str
+    (cond
+      ((not (equal (profile-why p) "")) (profile-why p))
+      ((fx> (len (profile-kinds p)) 16) "PLAN_PROFILE shows more than 16 by_kind categories")
+      ((not (fx= (len (profile-tops p)) (if (fx< (profile-nops p) 10) (profile-nops p) 10)))
+       (cat "PLAN_PROFILE top_ops holds " (str (len (profile-tops p))) " entries but n_ops="
+            (str (profile-nops p)) " requires "
+            (str (if (fx< (profile-nops p) 10) (profile-nops p) 10))))
+      ((and (fx> (profile-extra-kinds p) 0) (not (fx= (len (profile-kinds p)) 16)))
+       (cat "PLAN_PROFILE other_kinds appears with only " (str (len (profile-kinds p)))
+            " by_kind categories shown"))
+      ((not (equal (fused-kind (profile-kinds p)) ""))
+       (cat "PLAN_PROFILE by_kind spells fused kernel " (fused-kind (profile-kinds p))
+            " verbatim instead of k:fused"))
+      ((not (fx= (fx+ (kind-count-sum (profile-kinds p)) (profile-extra-ops p)) (profile-nops p)))
+       (cat "PLAN_PROFILE category counts sum to "
+            (str (fx+ (kind-count-sum (profile-kinds p)) (profile-extra-ops p)))
+            " but n_ops=" (str (profile-nops p))))
+      ((and (fx> (profile-extra-kinds p) 0) (fx< (profile-extra-ops p) (profile-extra-kinds p)))
+       "PLAN_PROFILE other_kinds holds fewer ops than kinds")
+      ((fx> (abs64 (fx- (fx+ (kind-us-sum (profile-kinds p)) (profile-extra-us p)) (profile-total p)))
+            (fx+ (len (profile-kinds p)) 2))
+       "PLAN_PROFILE category timings don't sum to total_ms")
+      ((fx> (top-us-sum (profile-tops p)) (fx+ (profile-total p) (fx+ (len (profile-tops p)) 1)))
+       "PLAN_PROFILE top_ops timings exceed total_ms")
+      ((not (desc-kinds? (profile-kinds p))) "PLAN_PROFILE by_kind isn't in descending timing order")
+      ((not (desc-tops? (profile-tops p))) "PLAN_PROFILE top_ops isn't in descending timing order")
+      ((not (equal (dup-label (profile-kinds p)) ""))
+       (cat "PLAN_PROFILE by_kind repeats " (dup-label (profile-kinds p))))
+      ((not (equal (bad-top (profile-tops p) (profile-nops p)) "")) (bad-top (profile-tops p) (profile-nops p)))
+      ((and (fx= (profile-extra-kinds p) 0)
+            (not (equal (bad-top-label (profile-tops p) (profile-kinds p)) "")))
+       (bad-top-label (profile-tops p) (profile-kinds p)))
+      ((not (equal (hidden-top-why p) "")) (hidden-top-why p))
+      ((not (equal (kind-top-why p (profile-kinds p)) "")) (kind-top-why p (profile-kinds p)))
+      ((not (equal (full-tops-why p (profile-kinds p)) "")) (full-tops-why p (profile-kinds p)))
+      ((and (fx> (profile-total p) 0) (fx> (profile-nops p) 0)
+            (fx< (fx+ (top-us-sum (profile-tops p)) (fx+ (len (profile-tops p)) 1))
+                 (fx/ (fx* (profile-total p) (len (profile-tops p))) (profile-nops p))))
+       "PLAN_PROFILE top_ops timings are too small for total_ms")
+      ((not (equal (hidden-time-why p) "")) (hidden-time-why p))
+      (t "")))
+
+  ;; Categories one side shows that the other lacks or counts differently, described, or "".
+  ;; With other_kinds in play the visible sets may honestly differ, because which categories make
+  ;; the top 16 depends on the timings themselves; shared labels must still agree on counts.
+  (def- kinds-why ((a (list ProfKind)) (b (list ProfKind)) (exact bool)) -> str
+    (if (null a)
+      ""
+      (let ((other (kind-of (profkind-label (car a)) b)))
+        (cond
+          ((and (null other) exact) (cat "PLAN_PROFILE op kind " (profkind-label (car a)) " is missing on one side"))
+          ((and (not (null other)) (not (fx= (profkind-count (car a)) (profkind-count other))))
+           (cat "PLAN_PROFILE kind " (profkind-label (car a)) " counts "
+                (str (profkind-count (car a))) " ops on one side and " (str (profkind-count other)) " on the other"))
+          (t (kinds-why (cdr a) b exact))))))
+
+  ;; Top entries that name one plan op with two different labels, described, or "".
+  ;; When both lists show the whole plan the index sets must match as well.
+  (def- tops-why ((a (list ProfTop)) (b (list ProfTop)) (exact bool)) -> str
+    (if (null a)
+      ""
+      (let ((other (top-of (proftop-idx (car a)) b)))
+        (cond
+          ((and (null other) exact) (cat "PLAN_PROFILE top_ops index " (str (proftop-idx (car a))) " is missing on one side"))
+          ((and (not (null other)) (not (equal (proftop-label (car a)) (proftop-label other))))
+           (cat "PLAN_PROFILE op " (str (proftop-idx (car a))) " is " (proftop-label (car a))
+                " on one side and " (proftop-label other) " on the other"))
+          (t (tops-why (cdr a) b exact))))))
+
+  ;; Cross-side profile comparison: same plan, same categories, timings free only in the ways
+  ;; timing really varies. Nothing here looks away from a field.
+  (def- compare-profiles ((hmap DiffHandleMap) (a-str str) (b-str str)) -> DiffVerdict
+    (let* ((a (parse-profile a-str)) (b (parse-profile b-str))
+           (wa (profile-problem a)) (wb (profile-problem b))
+           (exact-kinds (and (fx= (profile-extra-kinds a) 0) (fx= (profile-extra-kinds b) 0)))
+           (exact-tops (and (fx= (len (profile-tops a)) (profile-nops a))
+                            (fx= (len (profile-tops b)) (profile-nops b)))))
+      (cond
+        ((not (equal wa "")) (bad hmap (cat "legacy " wa)))
+        ((not (equal wb "")) (bad hmap (cat "cand " wb)))
+        ((not (fx= (profile-nops a) (profile-nops b)))
+         (bad hmap (cat "PLAN_PROFILE n_ops differs: legacy=" (str (profile-nops a))
+                        " cand=" (str (profile-nops b)))))
+        ((not (fx= (fx+ (len (profile-kinds a)) (profile-extra-kinds a))
+                   (fx+ (len (profile-kinds b)) (profile-extra-kinds b))))
+         (bad hmap "PLAN_PROFILE category totals differ once other_kinds is counted"))
+        ((not (equal (kinds-why (profile-kinds a) (profile-kinds b) exact-kinds) ""))
+         (bad hmap (kinds-why (profile-kinds a) (profile-kinds b) exact-kinds)))
+        ((not (equal (kinds-why (profile-kinds b) (profile-kinds a) exact-kinds) ""))
+         (bad hmap (kinds-why (profile-kinds b) (profile-kinds a) exact-kinds)))
+        ((not (equal (tops-why (profile-tops a) (profile-tops b) exact-tops) ""))
+         (bad hmap (tops-why (profile-tops a) (profile-tops b) exact-tops)))
+        ((not (equal (tops-why (profile-tops b) (profile-tops a) exact-tops) ""))
+         (bad hmap (tops-why (profile-tops b) (profile-tops a) exact-tops)))
+        (t (good hmap nil)))))
+
+  ;; ---- Handle-bearing replies ----------------------------------------------------------------
+
+  ;; Namespace a verb creates one object in, or "". The table is closed on purpose: an unlisted
+  ;; handle-bearing verb falls through to exact comparison and fails loudly when ids differ,
+  ;; which is the safe direction for an oracle to be wrong in.
+  (def- creation-ns ((verb str)) -> str
+    (cond
+      ((str-in? verb '("ALLOC" "FILL" "ARANGE" "UPLOAD" "UPLOAD_INLINE" "EW_BINARY" "EW_UNARY" "EW_TERNARY")) "tensor")
+      ((equal verb "STREAM_CREATE") "stream")
+      ((equal verb "EVENT_CREATE") "event")
+      ((equal verb "CGRAPH_END") "graph")
+      ((or (equal verb "PLAN_CREATE") (equal verb "PLAN_CREATE_INLINE")) "plan")
+      (t "")))
+
+  ;; True for verbs whose whole payload is a list of freshly created tensor handles.
+  (def- multi-verb? ((verb str)) -> bool (str-in? verb '("PLAN_RUN" "BATCH_RUN" "BATCH_INLINE")))
+
+  ;; Binds a reply's handle lists pair by pair. A handle repeated inside one reply aliases against
+  ;; the binding just made, so intra-reply aliasing needs no special case.
+  ;; orig stays in hand the whole way, because the new bindings only commit if every pair does:
+  ;; a reply whose third handle aliases mustn't leave the first two bound in the returned map.
+  (def- bind-many ((orig DiffHandleMap) (hmap DiffHandleMap) (ns str) (a (list str)) (b (list str))
+                   (created (list DiffEntry))) -> DiffVerdict
+    (cond
+      ((and (null a) (null b)) (good hmap (reverse created)))
+      ((or (null a) (null b)) (bad orig (cat "reply handle counts differ: legacy=" (str (len a)) " cand=" (str (len b)))))
+      (t
+       (let ((v (diff-bind hmap ns (car a) (car b))))
+         (if (diffverdict-ok v)
+           (bind-many orig (diffverdict-hmap v) ns (cdr a) (cdr b) (cons (car (diffverdict-created v)) created))
+           (bad orig (diffverdict-why v)))))))
+
+  ;; One-object creation, whose payload must be exactly the new id.
+  (def- compare-create ((hmap DiffHandleMap) (verb str) (ns str) (a str) (b str)) -> DiffVerdict
+    (if (or (equal a "") (equal b "") (fx>= (string-find a " " 0) 0) (fx>= (string-find b " " 0) 0))
+      (bad hmap (cat verb " payload isn't one " ns " id: legacy=" (format-sexp a) " cand=" (format-sexp b)))
+      (diff-bind hmap ns a b)))
+
+  ;; A spilled download as the daemon stated it: which blob, where, and how many bytes.
+  ;; The live adapter opens that path, since a byte count alone doesn't prove the bytes.
+  (struct DiffBlob (id str) (path str) (bytes str))
+
+  ;; True when any path segment is empty ("//"), "." or "..".
+  (def- bad-path-segs? ((segs (list str))) -> bool
+    (cond
+      ((null segs) nil)
+      ((or (equal (car segs) "") (equal (car segs) ".") (equal (car segs) "..")) t)
+      (t (bad-path-segs? (cdr segs)))))
+
+  ;; True when path is a clean canonical absolute path (no spaces, "//", ".", ".." or trailing "/").
+  (def- canonical-abs-path? ((path str)) -> bool
+    (and (volatile-ok? "path" path)
+         (not (s/ends-with path "/"))
+         (not (bad-path-segs? (cdr (s/split-char path 47))))))
+
+  ;; True when a canonical absolute path names this blob and no other. The daemon writes blobs as
+  ;; "<session>/b_<id>.bin", so traversal segments, another blob's path, or an invention fail.
+  (def- blob-path? ((path str) (id str)) -> bool
+    (and (canonical-abs-path? path) (positive-id? id) (s/ends-with path (cat "/b_" id ".bin"))))
+
+  ;; True when path is strictly <session-dir>/b_<id>.bin for the daemon's canonical session_dir.
+  (def diff-blob-path-in? ((path str) (id str) (session-dir str)) -> bool
+    (and (canonical-abs-path? session-dir)
+         (canonical-abs-path? path)
+         (positive-id? id)
+         (equal path (cat session-dir "/b_" id ".bin"))))
+
+  ;; Verifies one OK BLOB_ALLOC reply keeps its blob strictly inside dir, or explains why not.
+  (def- blob-alloc-dir-why ((who str) (line str) (dir str)) -> str
+    (let ((h (parse-head line)))
+      (if (not (and (equal (replyhead-why h) "") (equal (replyhead-status h) "OK")))
+        ""
+        (let* ((rest (replyhead-rest h))
+               (sp (string-find rest " " 0))
+               (id (if (fx<= sp 0) "" (sub rest 0 sp)))
+               (path (if (fx<= sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+          (if (diff-blob-path-in? path id dir)
+            ""
+            (cat who " BLOB_ALLOC blob path " path " is outside session_dir " dir))))))
+
+  ;; Verifies blob paths in OK BLOB_ALLOC, DOWNLOAD, or spilled DOWNLOAD_INLINE replies lie
+  ;; strictly inside the exact session_dir each daemon announced in its READY line.
+  (def diff-blob-dir-why ((verb str) (legacy-line str) (cand-line str) (legacy-dir str) (cand-dir str)) -> str
+    (cond
+      ((equal verb "BLOB_ALLOC")
+       (let ((wa (blob-alloc-dir-why "legacy" legacy-line legacy-dir))
+             (wb (blob-alloc-dir-why "cand" cand-line cand-dir)))
+         (if (not (equal wa "")) wa wb)))
+      ((or (equal verb "DOWNLOAD") (equal verb "DOWNLOAD_INLINE"))
+       (let ((ba (diff-download-blob verb legacy-line))
+             (bb (diff-download-blob verb cand-line)))
+         (cond
+           ((and (not (null ba)) (not (diff-blob-path-in? (diffblob-path ba) (diffblob-id ba) legacy-dir)))
+            (cat "legacy " verb " blob path " (diffblob-path ba) " is outside session_dir " legacy-dir))
+           ((and (not (null bb)) (not (diff-blob-path-in? (diffblob-path bb) (diffblob-id bb) cand-dir)))
+            (cat "cand " verb " blob path " (diffblob-path bb) " is outside session_dir " cand-dir))
+           (t ""))))
+      (t "")))
+
+  ;; "BLOB_ALLOC" answers "<id> <path>". The id joins the bijection and each path must name its
+  ;; own blob, though the directories can't match since the sessions live apart.
+  (def- compare-blob-alloc ((hmap DiffHandleMap) (a str) (b str)) -> DiffVerdict
+    (let* ((sa (string-find a " " 0)) (sb (string-find b " " 0)))
+      (if (or (fx<= sa 0) (fx<= sb 0)
+              (not (blob-path? (sub a (fx+ sa 1) (len a)) (sub a 0 sa)))
+              (not (blob-path? (sub b (fx+ sb 1) (len b)) (sub b 0 sb))))
+        (bad hmap (cat "BLOB_ALLOC payload isn't <id> <path naming that blob>: legacy=" (format-sexp a)
+                       " cand=" (format-sexp b)))
+        (diff-bind hmap "blob" (sub a 0 sa) (sub b 0 sb)))))
+
+  ;; Spilled download behind a payload, or nil. DOWNLOAD answers "<id> <path> <nbytes>" and a
+  ;; DOWNLOAD_INLINE that outgrew its inline cap prefixes the same triple with "BLOB".
+  (def- spilled-blob ((verb str) (payload str)) -> (? DiffBlob)
+    (let* ((tagged (equal verb "DOWNLOAD_INLINE"))
+           (toks (s/split-char payload 32))
+           (i (if tagged 1 0)))
+      (if (and (fx= (len toks) (fx+ i 3)) (not (empty-token? toks))
+               (or (not tagged) (equal (car toks) "BLOB"))
+               (blob-path? (nth (fx+ i 1) toks) (nth i toks)) (u64-text? (nth (fx+ i 2) toks)))
+        (make-diffblob (nth i toks) (nth (fx+ i 1) toks) (nth (fx+ i 2) toks))
+        nil)))
+
+  ;; Spilled download a whole reply line states, or nil when the reply wasn't one. The live
+  ;; runner uses this after a step succeeds to find the two files it still has to compare.
+  (def diff-download-blob ((verb str) (line str)) -> (? DiffBlob)
+    (let ((h (parse-head line)))
+      (if (and (equal (replyhead-why h) "") (equal (replyhead-status h) "OK")
+               (or (equal verb "DOWNLOAD")
+                   (and (equal verb "DOWNLOAD_INLINE") (s/starts-with (replyhead-rest h) "BLOB "))))
+        (spilled-blob verb (replyhead-rest h))
+        nil)))
+
+  ;; Two spilled downloads: the byte counts are exact, each path names its own blob, and the
+  ;; ids join the bijection so a resurrected blob can't hide inside a download either.
+  (def- compare-spilled ((hmap DiffHandleMap) (verb str) (a str) (b str)) -> DiffVerdict
+    (let ((ba (spilled-blob verb a)) (bb (spilled-blob verb b)))
+      (cond
+        ((or (null ba) (null bb))
+         (bad hmap (cat verb " blob form isn't <id> <path naming that blob> <nbytes>: legacy="
+                        (format-sexp a) " cand=" (format-sexp b))))
+        ((not (equal (diffblob-bytes ba) (diffblob-bytes bb)))
+         (bad hmap (cat verb " byte counts differ: legacy=" (diffblob-bytes ba) " cand=" (diffblob-bytes bb))))
+        (t (diff-bind hmap "blob" (diffblob-id ba) (diffblob-id bb))))))
+
+  ;; DOWNLOAD_INLINE, which may honestly answer inline or spill, but both sides have to pick
+  ;; the same shape: a candidate that spills where the legacy answered inline changed the protocol.
+  (def- compare-download ((hmap DiffHandleMap) (a str) (b str)) -> DiffVerdict
+    (cond
+      ((or (and (s/starts-with a "BLOB ") (not (s/starts-with b "BLOB ")))
+           (and (s/starts-with b "BLOB ") (not (s/starts-with a "BLOB "))))
+       (bad hmap (cat "DOWNLOAD_INLINE shape differs: legacy=" (format-sexp a) " cand=" (format-sexp b))))
+      ((not (s/starts-with a "BLOB ")) (exact-verdict hmap a b "DOWNLOAD_INLINE payload"))
+      (t (compare-spilled hmap "DOWNLOAD_INLINE" a b))))
+
+  ;; STREAM_GET names an existing stream, so the reply rewrites through the bijection.
+  ;; The sentinels 0 (default) and -1 (comm) aren't objects and must match exactly.
+  (def- compare-stream-get ((hmap DiffHandleMap) (a str) (b str)) -> DiffVerdict
+    (cond
+      ((or (equal a "0") (equal a "-1") (equal b "0") (equal b "-1"))
+       (exact-verdict hmap a b "STREAM_GET payload"))
+      (t
+       (let ((e (map-get (diffhandlemap-live-legacy hmap) (ikey "stream" a))))
+         (cond
+           ((null e) (bad hmap (cat "STREAM_GET names stream " a ", which isn't live on the legacy side")))
+           ((not (equal (diffentry-cand e) b))
+            (bad hmap (cat "STREAM_GET disagrees: legacy stream " a " maps to " (diffentry-cand e)
+                           " but the candidate answered " b)))
+           (t (good hmap nil)))))))
+
+  ;; The oracle proper. Exact everywhere by default, with the closed variable list above as the
+  ;; only exceptions, and errors always verbatim: a message that embeds a raw id will fail here
+  ;; and force an explicit decision, rather than being quietly normalized away.
+  (def diff-compare-reply ((verb str) (legacy-line str) (cand-line str) (hmap DiffHandleMap)) -> DiffVerdict
+    (let ((a (parse-head legacy-line)) (b (parse-head cand-line)))
+      (cond
+        ((not (equal (replyhead-why a) "")) (bad hmap (cat "legacy " (replyhead-why a))))
+        ((not (equal (replyhead-why b) "")) (bad hmap (cat "cand " (replyhead-why b))))
+        ((not (equal (replyhead-status a) (replyhead-status b)))
+         (bad hmap (cat verb " status differs: legacy=" legacy-line " cand=" cand-line)))
+        ((not (equal (replyhead-req a) (replyhead-req b)))
+         (bad hmap (cat verb " req_id differs: legacy=" (replyhead-req a) " cand=" (replyhead-req b))))
+        ((equal (replyhead-status a) "ERR") (exact-verdict hmap legacy-line cand-line (cat verb " error reply")))
+        ((equal verb "PLAN_PROFILE") (compare-profiles hmap (replyhead-rest a) (replyhead-rest b)))
+        ((or (equal verb "INFO") (equal verb "STATS"))
+         (compare-kv-reply hmap verb (replyhead-rest a) (replyhead-rest b)))
+        ((equal verb "BLOB_ALLOC") (compare-blob-alloc hmap (replyhead-rest a) (replyhead-rest b)))
+        ((equal verb "DOWNLOAD_INLINE")
+         (let ((v (compare-download hmap (replyhead-rest a) (replyhead-rest b)))
+               )
+           (if (and (diffverdict-ok v) (null (diffverdict-created v)))
+             (exact-verdict hmap legacy-line cand-line "DOWNLOAD_INLINE reply")
+             v)))
+        ((equal verb "DOWNLOAD") (compare-spilled hmap verb (replyhead-rest a) (replyhead-rest b)))
+        ((equal verb "STREAM_GET") (compare-stream-get hmap (replyhead-rest a) (replyhead-rest b)))
+        ((multi-verb? verb)
+         (let ((ta (if (equal (replyhead-rest a) "") nil (s/split-char (replyhead-rest a) 32)))
+               (tb (if (equal (replyhead-rest b) "") nil (s/split-char (replyhead-rest b) 32))))
+           (if (or (empty-token? ta) (empty-token? tb) (not (fx= (len ta) (len tb))))
+             (bad hmap (cat verb " handle counts differ: legacy=" (str (len ta)) " cand=" (str (len tb))))
+             (bind-many hmap hmap "tensor" ta tb nil))))
+        ((not (equal (creation-ns verb) ""))
+         (compare-create hmap verb (creation-ns verb) (replyhead-rest a) (replyhead-rest b)))
+        (t (exact-verdict hmap legacy-line cand-line (cat verb " reply"))))))
+
+  ;; ============================================================================================
+  ;; Transcripts
+  ;; ============================================================================================
+
+  ;; One op: whether it must succeed, a symbolic request, both canned replies ("@" stands for
+  ;; the req id until numbering, and "" in a live transcript), the names its created objects
+  ;; take, the object a successful reply retires, and (for :err steps) the exact allowed error
+  ;; code set. The expectation isn't decoration: without it, two daemons that both answer
+  ;; ERR_PARSE unknown verb to PING or stale FREE would look like they agree.
+  (struct DiffStep (label str) (expect sym) (verb str) (args str) (legacy str) (cand str) (binds (list str))
+    (free-ns str) (free-name str) (err-codes (list str)) (req i64))
+
+  ;; True when a canned reply doesn't contradict the step. Live steps carry no canned reply,
+  ;; so only a reply that's actually written down can be checked this early.
+  (def- canned-fits? ((expect sym) (reply str)) -> bool
+    (or (equal reply "") (s/starts-with reply (if (eq expect ':ok) "OK " "ERR "))))
+
+  ;; Step with every field spelled out. A transcript that expects something other than :ok or
+  ;; :err, binds names to objects an error won't create, omits expected error codes on an :err
+  ;; step, or cans a reply of the other kind is a bug in the transcript itself, so it raises here.
+  (def- mk ((expect sym) (label str) (verb str) (args str) (legacy str) (cand str) (binds (list str))
+            (free-ns str) (free-name str) (err-codes (list str))) -> DiffStep
+    (cond
+      ((not (or (eq expect ':ok) (eq expect ':err)))
+       (error (cat label ": expectation must be :ok or :err, not " (format-sexp expect))))
+      ((and (eq expect ':err) (not (null binds)))
+       (error (cat label ": an :err step can't bind names, since an error creates nothing")))
+      ((and (eq expect ':err) (null err-codes))
+       (error (cat label ": an :err step must specify expected error code(s)")))
+      ((and (eq expect ':err) (not (all-err-codes? err-codes)))
+       (error (cat label ": expected error codes must be known codes: " (format-sexp err-codes))))
+      ((and (eq expect ':ok) (not (null err-codes)))
+       (error (cat label ": an :ok step cannot specify expected error codes")))
+      ((not (and (canned-fits? expect legacy) (canned-fits? expect cand)))
+       (error (cat label ": canned reply doesn't match its " (format-sexp expect) " expectation")))
+      ((and (eq expect ':err) (not (equal legacy ""))
+            (not (str-in? (err-code-of (replyhead-rest (parse-head legacy))) err-codes)))
+       (error (cat label ": canned legacy reply error code isn't in " (format-sexp err-codes))))
+      ((and (eq expect ':err) (not (equal cand ""))
+            (not (str-in? (err-code-of (replyhead-rest (parse-head cand))) err-codes)))
+       (error (cat label ": canned cand reply error code isn't in " (format-sexp err-codes))))
+      (t (make-diffstep label expect verb args legacy cand binds free-ns free-name err-codes 0))))
+
+  ;; Step that creates and frees nothing, with the same canned reply on both sides.
+  (def diff-step-same ((expect sym) (label str) (verb str) (args str) (reply str)) -> DiffStep
+    (mk expect label verb args reply reply nil "" "" nil))
+
+  ;; Step that creates and frees nothing, with different replies that the oracle must still accept.
+  (def diff-step-vary ((expect sym) (label str) (verb str) (args str) (legacy str) (cand str)) -> DiffStep
+    (mk expect label verb args legacy cand nil "" "" nil))
+
+  ;; Creation step, binding names to the new objects in reply order.
+  (def diff-step-new ((expect sym) (label str) (verb str) (args str) (legacy str) (cand str) (binds (list str)))
+    -> DiffStep
+    (mk expect label verb args legacy cand binds "" "" nil))
+
+  ;; Free step. The retirement only happens when the reply is OK.
+  (def diff-step-free ((expect sym) (label str) (verb str) (args str) (reply str) (ns str) (name str)) -> DiffStep
+    (mk expect label verb args reply reply nil ns name nil))
+
+  ;; Error step that frees nothing, requiring both replies to carry an error code in codes.
+  (def diff-step-err ((label str) (verb str) (args str) (reply str) (codes (list str))) -> DiffStep
+    (mk ':err label verb args reply reply nil "" "" codes))
+
+  ;; Error step on a free verb, requiring both replies to carry an error code in codes.
+  (def diff-step-free-err ((label str) (verb str) (args str) (reply str) (ns str) (name str) (codes (list str)))
+    -> DiffStep
+    (mk ':err label verb args reply reply nil ns name codes))
+
+  ;; Assigns sequential req ids and stamps them into the canned replies.
+  (def diff-number-steps ((xs (list DiffStep)) (n i64) (acc (list DiffStep))) -> (list DiffStep)
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (diff-number-steps (cdr xs) (fx+ n 1)
+                      (cons (make-diffstep (diffstep-label x) (diffstep-expect x) (diffstep-verb x) (diffstep-args x)
+                                           (s/replace-all (diffstep-legacy x) " @ " (cat " " (str n) " "))
+                                           (s/replace-all (diffstep-cand x) " @ " (cat " " (str n) " "))
+                                           (diffstep-binds x) (diffstep-free-ns x) (diffstep-free-name x)
+                                           (diffstep-err-codes x) n)
+                            acc)))))
+
+  ;; Wire request for one side, as (why . line).
+  (def diff-step-request ((hmap DiffHandleMap) (side str) (x DiffStep)) -> (pair str str)
+    (let ((args (diff-rewrite-request hmap side (diffstep-args x))))
+      (cons (car args)
+            (if (equal (cdr args) "")
+              (cat "V1 " (str (diffstep-req x)) " " (diffstep-verb x))
+              (cat "V1 " (str (diffstep-req x)) " " (diffstep-verb x) " " (cdr args))))))
+
+  ;; Checks the replies carry the req id the step actually sent. Comparing the two sides to each
+  ;; other alone would miss a pair that drifted together, which matters most against live daemons.
+  (def- req-why ((x DiffStep) (legacy-line str) (cand-line str)) -> str
+    (let ((a (parse-head legacy-line)) (b (parse-head cand-line)) (want (str (diffstep-req x))))
+      (cond
+        ((not (equal (replyhead-why a) "")) "")
+        ((not (equal (replyhead-why b) "")) "")
+        ((not (equal (replyhead-req a) want)) (cat "legacy answered req_id " (replyhead-req a) ", sent " want))
+        ((not (equal (replyhead-req b) want)) (cat "cand answered req_id " (replyhead-req b) ", sent " want))
+        (t ""))))
+
+  ;; How the replies broke the step's expectation (including exact error codes for :err steps),
+  ;; or "". Malformed heads stay quiet here so the comparator can report the framing problem.
+  (def- expect-why ((x DiffStep) (legacy-line str) (cand-line str)) -> str
+    (let* ((a (parse-head legacy-line)) (b (parse-head cand-line))
+           (want (if (eq (diffstep-expect x) ':ok) "OK" "ERR")))
+      (cond
+        ((or (not (equal (replyhead-why a) "")) (not (equal (replyhead-why b) ""))) "")
+        ((not (and (equal (replyhead-status a) want) (equal (replyhead-status b) want)))
+         (cat (diffstep-verb x) " expected " (format-sexp (diffstep-expect x)) " but legacy answered "
+              (replyhead-status a) " and the candidate answered " (replyhead-status b)
+              ": legacy=" legacy-line " cand=" cand-line))
+        ((eq (diffstep-expect x) ':err)
+         (let ((ca (err-code-of (replyhead-rest a)))
+               (cb (err-code-of (replyhead-rest b)))
+               (codes (diffstep-err-codes x)))
+           (cond
+             ((null codes)
+              (cat (diffstep-verb x) " expects :err without specifying expected error code(s)"))
+             ((not (str-in? ca codes))
+              (cat (diffstep-verb x) " expected error code in " (format-sexp codes)
+                   " but legacy answered " ca ": " legacy-line))
+             ((not (str-in? cb codes))
+              (cat (diffstep-verb x) " expected error code in " (format-sexp codes)
+                   " but cand answered " cb ": " cand-line))
+             (t ""))))
+        (t ""))))
+
+  ;; Applies one compared step: expectation, comparison, names for new objects, then retirement
+  ;; when a free succeeded. The step commits as a whole or not at all, so every failure below
+  ;; returns the map the caller passed in rather than whatever the earlier stages had built.
+  (def diff-apply-step ((hmap DiffHandleMap) (x DiffStep) (legacy-line str) (cand-line str)) -> DiffVerdict
+    (let ((why (req-why x legacy-line cand-line)) (want (expect-why x legacy-line cand-line)))
+      (cond
+        ((not (equal why "")) (bad hmap why))
+        ((not (equal want "")) (bad hmap want))
+        (t
+         (let ((v (diff-compare-reply (diffstep-verb x) legacy-line cand-line hmap)))
+           (if (not (diffverdict-ok v))
+             (bad hmap (diffverdict-why v))
+             (let ((named (diff-bind-names (diffverdict-hmap v) (diffverdict-created v) (diffstep-binds x))))
+               (cond
+                 ((not (diffverdict-ok named)) (bad hmap (diffverdict-why named)))
+                 ((or (equal (diffstep-free-name x) "") (eq (diffstep-expect x) ':err)) named)
+                 (t
+                  (let ((gone (diff-retire (diffverdict-hmap named) (diffstep-free-ns x) (diffstep-free-name x))))
+                    (if (diffverdict-ok gone) gone (bad hmap (diffverdict-why gone)))))))))))))
+
+  ;; Outcome of a whole transcript: ops accepted before the first failure, and that failure.
+  (struct DiffRunRes (done i64) (why str) (hmap DiffHandleMap))
+
+  ;; Replays canned steps in order and stops at the first divergence, with its step in the message.
+  ;; Stopping matters: state after a divergence means nothing, since the maps no longer describe
+  ;; the same objects.
+  (def diff-run-steps ((xs (list DiffStep)) (hmap DiffHandleMap) (done i64)) -> DiffRunRes
+    (if (null xs)
+      (make-diffrunres done "" hmap)
+      (let* ((x (car xs))
+             (la (diff-step-request hmap "legacy" x))
+             (cb (diff-step-request hmap "cand" x)))
+        (cond
+          ((not (equal (car la) "")) (make-diffrunres done (cat (diffstep-label x) ": " (car la)) hmap))
+          ((not (equal (car cb) "")) (make-diffrunres done (cat (diffstep-label x) ": " (car cb)) hmap))
+          (t
+           (let ((v (diff-apply-step hmap x (diffstep-legacy x) (diffstep-cand x))))
+             (if (diffverdict-ok v)
+               (diff-run-steps (cdr xs) (diffverdict-hmap v) (fx+ done 1))
+               (make-diffrunres done (cat (diffstep-label x) " (" (diffstep-verb x) "): " (diffverdict-why v)) hmap)))))))))
