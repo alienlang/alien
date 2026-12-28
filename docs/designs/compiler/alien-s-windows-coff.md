@@ -144,7 +144,7 @@ given without a file name refer to the `.c` file of the pair:
     - Heap-stored typed callbacks: `adsp_clap_plugin_create` (lines 560-572) allocates `struct adsp_clap_adapter` via `calloc`
       and writes 10 callback pointers into `ad->plugin` (`clap_plugin_t`); `adsp_clap_set_load_hook` (lines 598-601)
       stores a **nullable** host callback `ad->load_hook` that `adsp_clap_process` checks before invoking (line 336).
-    - Separate plugin-fixture entry (`tests/audio_rt/plugin_shim_test.aln` lines 107-115): `clap_entry` of type
+    - Separate plugin-fixture entry (`tests/audio_rt/plugin_shim_test.aln` lines 103-111): `clap_entry` of type
       `clap_plugin_entry_t` (`adsp_clap_adapter.h` lines 37-56) is a **mixed-layout 40-byte struct** containing a
       12-byte `clap_version_t`, 4 bytes of padding, and three function-pointer fields (`init`, `deinit`,
       `get_factory`) exported as a DLL data symbol (`/EXPORT:clap_entry,DATA`). It is NOT a raw-word `const-ptr-table`.
@@ -695,7 +695,7 @@ canonical epilogue recognition:
     - Each such field produces one `IMAGE_REL_AMD64_ADDR64` relocation. The verifier checks its target and signature.
     - `void` fields such as `params.flush` and `clap_entry.deinit` accept only functions declared `void` (Section 5.4).
     - `clap_entry` is exported with `--export-dll clap_entry:data`. If the initializer is not ready, `clap_entry` and its
-      factory may stay in the thin C plugin file (`tests/audio_rt/plugin_shim_test.aln`, lines 107-115). The four
+      factory may stay in the thin C plugin file (`tests/audio_rt/plugin_shim_test.aln`, lines 103-111). The four
       extension tables have no such fallback.
 - **WASAPI / COM indirect vtable calls (`call-fn-ptr`) and facade vs SDK separation (Phase W3):**
   - `call-fn-ptr` lowers through the unified Win64 MS-ABI call classifier: evaluates arguments `pos = 0..3` into
@@ -1527,7 +1527,7 @@ cross-build -> Windows native artifact handoff in
     and the matching definitions in the `.als` object, so a build that quietly kept the inline copies fails. The
     inline `_WIN32` copies are built in
     a separate, renamed file, as in
-    [`tests/audio_rt/plugin_shim_test.aln`](../../../tests/audio_rt/plugin_shim_test.aln#L849-L867) (lines 849-867).
+    [`tests/audio_rt/plugin_shim/native_checks.aln`](../../../tests/audio_rt/plugin_shim/native_checks.aln#L345-L356).
   - **Audio oracles:**
     - all 39 native leaves are compared bit for bit with their Windows inline C versions;
     - only **7** of the 21 plugin leaves have a Windows inline version, and those are compared with it;
