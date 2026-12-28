@@ -6,6 +6,7 @@
   (import runner.support :only (media-step! timeout-s timeout-path terminal-record lines-of show pass-skips child-skips
           native-quiet add-results))
   (import runner.sdk_mods.sdk_c_check :only (sdk-c-check))
+  (import runner.sdk_mods.native_reach :only (native-reach-check))
   (import runner.sdk_mods.sdk_scripts :only (sdk-script-check))
   (import runner.sdk_mods.sdk_simd :only (r4-env-and-sandbox-check r5-env-and-sandbox-check r5-pool-cap-matrix-check
           codec-dispatch-check))
@@ -27,16 +28,16 @@
           (progn (print "[FAIL] tests/media/routing_scale_test.aln") (show (at r 1) (at r 2)) (list 1 0))))))
 
   ;; SDK unit names in canonical output order: dispatch and sandbox matrices, the pool-cap matrix, codec
-  ;; parity, the C11 matrix, each SDK script on its own, and full-tier routing scale.
+  ;; parity, the C11 matrix, native reachability, each SDK script on its own, and full-tier routing scale.
   (def sdk-units () -> (list str)
-    (list "sdk-r4" "sdk-r5-simd" "sdk-png-rows" "sdk-r5-cap" "sdk-codec-parity" "sdk-c"
+    (list "sdk-r4" "sdk-r5-simd" "sdk-png-rows" "sdk-r5-cap" "sdk-codec-parity" "sdk-c" "sdk-native-reach"
           "sdk-core-leaf" "sdk-core-boundary" "sdk-build" "sdk-jni-fault" "sdk-routing-scale"))
 
   ;; The same SDK units longest-first, from measured 4-CPU unit times, so the C11 matrix, full-tier routing
   ;; scale and the SDK build script start at once and no long unit is left as the pool's tail.
   (def sdk-unit-order () -> (list str)
     (list "sdk-c" "sdk-routing-scale" "sdk-build" "sdk-codec-parity" "sdk-png-rows" "sdk-core-boundary"
-          "sdk-jni-fault" "sdk-core-leaf" "sdk-r5-simd" "sdk-r4" "sdk-r5-cap"))
+          "sdk-native-reach" "sdk-jni-fault" "sdk-core-leaf" "sdk-r5-simd" "sdk-r4" "sdk-r5-cap"))
 
   ;; Runs one SDK unit in this process. Every unit writes only its own scratch subdirectory or its own
   ;; with-temp-dir tree, and the SDK scripts keep their exact terminal records.
@@ -50,6 +51,7 @@
         ((equal name "sdk-r5-cap") (r5-pool-cap-matrix-check alien tmp))
         ((equal name "sdk-codec-parity") (codec-dispatch-check alien tmp))
         ((equal name "sdk-c") (sdk-c-check alien tmp))
+        ((equal name "sdk-native-reach") (native-reach-check alien tmp))
         ((equal name "sdk-core-leaf")
          (sdk-script-check "tests/media/core_leaf_s_test.aln" "180" "MEDIA_CORE_LEAF_S_OK"))
         ((equal name "sdk-core-boundary")

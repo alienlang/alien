@@ -5,7 +5,7 @@
   (import sdk_c_driver.support
     :only (e-ok e-arg e-unsup pix-rgb pix-rgba fmt-png chk zalloc free-all hex-buf
            u32@ u64@ ptr@ meta-new guarded-copy b-guarded-free))
-  (import sdk_c_driver.full_profile_mods.encode :only (enc-expect test-webp-lossless-early-stop))
+  (import sdk_c_driver.full_profile_mods.encode :only (enc-expect test-webp-lossless-early-stop test-webp-lossless-parity))
   (import sdk_c_driver.full_profile_mods.spatial :only (test-full-probe test-full-region test-full-thumb-contract))
   (import sdk_c_driver.full_profile_mods.metadata :only (test-full-meta-exif test-full-meta-oom))
   (import sdk_c_driver.full_profile_mods.camera :only (test-full-nv21))
@@ -57,6 +57,8 @@
       (test-full-roundtrips rgb rgba w h)
       (test-full-output-caps rgb w h)
       (test-webp-lossless-early-stop)
+      (test-webp-lossless-parity 0)
+      (test-webp-lossless-parity 1)
       (test-full-orient rgb w h)
       (test-full-nv21)
       (test-full-probe-region-thumb rgb rgba w h)

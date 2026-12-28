@@ -1,0 +1,60 @@
+;;; tests/media/runner/sdk_mods/native_reach.aln -- Checks which encoder functions the full native media SDK objects link.
+
+(module runner.sdk_mods.native_reach
+  (import sh :as sh)
+  (import str :as s)
+  (import runner.support :only (timeout-path show))
+  (export native-reach-check)
+
+  ;; Functions of the general VP8L encoder and of its Meta-Huffman clustering, which only presets 1..6 run. The SDK always encodes at
+  ;; preset 0, so it calls webp_encode_p0 directly. Linking the general encoder again would add 48 KB (AArch64) or 63 KB (x86-64).
+  (def- general-encoder-fns () -> (list str)
+    (list "webp_encode/encode-with-opts" "webp_encode/run-validated" "webp_encode/encode-branch-b" "webp_encode/lz-tag-loop!"
+          "webp_encode/pred-lut7a-loop" "webp_encode_huff/build-meta-huff-opts" "webp_encode_huff/emit-tokens-meta-hb-sb"))
+
+  ;; A module that reaches every name above through the general entry point.
+  (def- control-src () -> str
+    (cat "(import result :as res)\n(import image :as img)\n(import image_codec :as ic)\n(import webp_encode :as we)\n"
+         "(def ctl-call ((p int)) -> i64\n  (match (img/image-make 8 8 4 8 (u8-vec-make 256 7)) ((res/Err _) -1)\n"
+         "    ((res/Ok im) (match (we/encode-with-opts im (we/webp-encode-opts (if (= p 0) 0 4) t t 0 0) (ic/codec-default-limits))\n"
+         "                   ((res/Err _) -2) ((res/Ok o) (len o))))))\n(export-c \"ctl_call\" ctl-call ((p i64)) -> i64 :on-error 0)\n"))
+
+  ;; Compiles src with the size flags of the shipped objects. -g only adds the function names, which stripped objects lack.
+  (def- named-object ((alien str) (target str) (src str) (out str)) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-cmd (list (timeout-path) "300" alien "-Os" "-g" "--target" target "--lib" "--strict-types" "--strict-c-abi"
+                                "--lib-prefix" "amm_" "--lib-dir" "lib" "--file" src "--out-obj" out) "")))
+      (if (fx= (at r 0) 0) t (progn (show (at r 1) (at r 2)) nil))))
+
+  ;; True when a symbol of obj is exactly name: a name in a string table lies between two NUL bytes.
+  (def- links? ((obj str) (name str)) -> bool
+    (let ((nul (bytes-from-tvec (u8-vec-make 1 0) 0 1))) (s/contains obj (cat nul name nul))))
+
+  ;; First of names whose presence in obj is not want, or "".
+  (def- first-mismatch ((obj str) (names (list str)) (want bool)) -> str
+    (cond ((null names) "")
+          ((equal (links? obj (car names)) want) (first-mismatch obj (cdr names) want))
+          (t (car names))))
+
+  ;; "" when the SDK object for target links none of the names while the control links each of them, so a renamed function fails too.
+  (def- target-problem ((alien str) (dir str) (target str)) -> str (!io !fs-ro !exec)
+    (let ((sdk (sh/path-join dir (cat "sdk-" target ".o"))) (ctl (sh/path-join dir (cat "ctl-" target ".o"))))
+      (if (not (and (named-object alien target "lib/media_mods/media_ffi_full_native.aln" sdk)
+                    (named-object alien target (sh/path-join dir "control.aln") ctl)))
+        "build failed"
+        (let ((leak (first-mismatch (read-file sdk) (general-encoder-fns) nil))
+              (miss (first-mismatch (read-file ctl) (general-encoder-fns) t)))
+          (cond ((fx> (len leak) 0) (cat "the SDK links " leak))
+                ((fx> (len miss) 0) (cat "the control does not link " miss))
+                ;; The SDK object must carry names at all.
+                ((not (links? (read-file sdk) "webp_encode_p0/run-validated-p0")) "the SDK object has no names")
+                (t ""))))))
+
+  ;; Checks both 64-bit targets with a size budget. Returns (failures skips).
+  (def native-reach-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((dir (sh/path-join tmp "native_reach")) (_d (sh/mkdir-p dir)) (_w (write-file (sh/path-join dir "control.aln") (control-src)))
+           (a64 (target-problem alien dir "aarch64-linux"))
+           (x64 (if (fx= (len a64) 0) (target-problem alien dir "x86-64-linux") "")))
+      (if (fx= (fx+ (len a64) (len x64)) 0)
+        (progn (print "[PASS] native SDK reachability: no preset 1..6 VP8L encoder in the AArch64 and x86-64 objects") (list 0 0))
+        (progn (print (cat "[FAIL] native SDK reachability: " (if (fx> (len a64) 0) (cat "aarch64-linux: " a64) (cat "x86-64-linux: " x64))))
+               (list 1 0))))))
