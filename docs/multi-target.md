@@ -1164,6 +1164,15 @@ cc -O2 host.c -L. -lcalc -Wl,-rpath,'$ORIGIN' -pthread -o host_shared
 - **Test layout:** Suites live in one topic folder each under `tests/multi_target/` (`aarch64`, `codegen`, `ffi`, `freestanding`, `leaf_cabi`, `lib_objects`, `optimizer`, `platforms`, `runtime`, `toolchain`, `wasm32`), and `tests/compiler/` is split the same way. Helpers shared by several folders stay in the parent.
   - A suite that imports a shared helper starts with `#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target` (or `tests/compiler`), so run it from the repository root. The test runners and Makefile recipes pass the same two `--lib-dir` flags.
   - `tools/scripts/run-mt-ci.aln` runs every executable `*_test.aln` at any depth and fails when it finds none.
+  - After its options and a `--` it takes a list of suites and runs only those: `[SECONDSs] SUITE [--ARG ...] ...`. macOS `make test-mt`
+    runs its independent suites this way, one per processor (`MT_JOBS=N` changes that), and the rest one after another.
+    Listed suite paths must not pass through symlinks, except verified macOS `/tmp` and `/var` OS links. Device and inode
+    checks reject two paths to the same file, including hard links and case aliases, before any child starts. They rely on the
+    filesystem to report correct numbers, and a number 0 is an error of its own. The list form requires GNU `timeout` or
+    `gtimeout` in `/usr/bin`, `/bin`, `/usr/local/bin`, `~/.local/bin` or an absolute PATH folder; on a Mac, run
+    `brew install coreutils`. A tool that other users or a shared group can replace is not used (the macOS admin group is
+    allowed), which also rules out a Nix store that its build group can write to. Without a usable tool the runner says so and
+    refuses to start a suite, rather than running without its time limit.
 - **Swarm runner ([`mt-swarm.aln`](../tools/scripts/mt-swarm.aln)):** Runs repeatable fuzz and performance checks via `selftest`, `run-once`, or `start`/`status`/`report`/`stop`.
 - **Mobile ML E2E ([`tests/multi_target/platforms/android/mobile_ml_e2e_test.aln`](../tests/multi_target/platforms/android/mobile_ml_e2e_test.aln)):** Verifies [`ext/ml/rt_neon_ops.h`](../ext/ml/rt_neon_ops.h) (FP32, Q8_0/Q4_G32 SDOT, 2-layer Llama decode) and [`mobile_ml_sampler.aln`](../tests/multi_target/fixtures/mobile_ml_sampler.aln) across host native, 16 KiB-aligned Android `.aar`/NDK (`sdot` audit + `qemu-aarch64` when `ANDROID_NDK_HOME` is set), and Apple XCFramework + SwiftPM.
 - **Sampler regression ([`tests/multi_target/platforms/android/mobile_ml_sampler_regress_test.aln`](../tests/multi_target/platforms/android/mobile_ml_sampler_regress_test.aln)):**
