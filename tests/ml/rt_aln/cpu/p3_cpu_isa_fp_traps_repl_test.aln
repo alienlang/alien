@@ -1,0 +1,1786 @@
+;;; tests/ml/rt_aln/cpu/p3_cpu_isa_fp_traps_repl_test.aln -- CPU kernel shape, ISA and FP-environment suite
+;;;
+;;; Every reference is written here from the definition: in-order f64 sums, correctly rounded conversions on integer
+;;; bits, libm exp and erfc, or literal bit patterns worked out to 60 digits. No kernel is compared only with itself,
+;;; except where the invariant is that two schedules of one kernel agree bit for bit.
+;;;
+;;; Groups:
+;;;   1. Tails. Transpose, GEMM (NN, NT, TN, TT), fused bias, BMM, norms, softmax, activations and conversions at
+;;;      1 3 5 7 9 15 17 31 33 63 65. The raw kernels run twice: with every buffer right after an inaccessible page,
+;;;      and with every buffer right before one. Canary words lie on the other side of each output.
+;;;   2. Threads. Pools of 1, 2, 3, 5 and 8 threads give the bits of one thread on odd shapes that cross the 128-wide
+;;;      cache blocks. Large terms cancel in each GEMM sum, so a changed summation order changes the bits. OS thread
+;;;      ids and chunk counts show that each pool and dispatch has the width that was asked for.
+;;;   3. Attention. Infinite, zero and NaN scales, rows of only -inf, causal rows against the row alone, hidden NaN
+;;;      and infinity, subnormals, and logits of +80 and -80.
+;;;   4. ISA. The Typed Alien-S kernels run with AVX-512 refused and then allowed, from two copies of one library.
+;;;      Traced calls count EVEX instructions: none in the fallback tier, and 512-bit ones in the other for every
+;;;      kernel that dispatches.
+;;;   5. FP traps. Each case runs in a child that takes SIGFPE on an invalid, divide-by-zero or overflow exception
+;;;      (see Limits for softmax).
+;;;
+;;; Counterparts of legacy suites. All of them stay; this file removes none.
+;;;   tests/ml/cpu/m10_cpu_gemm_sdpa_r16_test.aln: groups 1 to 3 and 5. Its attention gradients stay there.
+;;;   tests/ml/cpu/m10_sdpa_inf_scale_trap_test.aln: groups 3 and 5.
+;;;   tests/ml/core/m12_opt4_dq_and_fptrap_r16_test.aln: groups 4 and 5, with the embedding tails. ANN stays there.
+;;;   tests/ml/cpu/m11_bug_swarm_neon2_r35_test.aln: only its causal BF16 HSTU isolation.
+;;;   tests/ml/cpu/m11_bug_swarm_neon2_r42_test.aln: ReLU, extrema, HSTU, softmax and LayerNorm edges, not its timing.
+;;;   tests/ml/cpu/m14_gap4_cpu_bf16_prefill_test.aln: the BF16 pack, workspace and row independence, not the engine.
+;;;   tests/ml/ffi/host_leaves/m18_rt_cpu_bf16_fs_test.aln, m18_w9a_cpu_bf16_fs_test.aln: rounding, transpose, packing.
+;;;   tests/ml/ffi/host_leaves/m18_w2a_neon_gemm_fs_test.aln: GEMM tails and activations on the host ISA.
+;;;   tests/ml/runtime_leaves/m18_w7c_cpu_pr1_fs_test.aln: only its masked attention. iSTFT, convolution and object
+;;;      audits stay there.
+;;;
+;;; Limits:
+;;;   - simd-softmax-f32 makes its -inf by dividing by 0. -O2 folds that away, but at -O1 each call raises divide by
+;;;     zero, so the softmax trap case arms only invalid and overflow.
+;;;   - cpu.gemm, cpu.cpu_fused and cpu.mt_accel_ml need dynamic dispatch, which this file does not use. Their verbs are
+;;;     covered by test_cpu_gemm, test_cpu_fused and test_cpu_mt_accel_ml, so mt-sdpa-f32 itself runs only there.
+;;;     Here the pooled stages of attention run as pooled GEMM with the scale as alpha, and as row kernels on
+;;;     cpu.thread_pool. Whole attention with an infinite or zero scale runs through ml.tensor_kernels.
+;;;   - (cpu-has-avx512) needs AVX-512 F, BW, DQ and VL together, so a CPU without DQ takes the path that
+;;;     ALIEN_NO_AVX512=1 forces here. Group 4 checks the probe against /proc/cpuinfo when it exists.
+;;;   - NEON code runs only on an AArch64 host. On x86-64 the portable kernels are only cross-compiled for it.
+;;;   - Trap delivery needs glibc feenableexcept and a CPU that supports it. Otherwise, and under Valgrind, group 5
+;;;     prints [SKIP]. Tracing needs ptrace and an x86-64 host, and prints [SKIP] without it.
+
+(import cpu.rt_iface :as rt)
+(import cpu.simd_kernels :as sk)
+(import cpu.bf16 :as bf)
+(import cpu.ops :as ops)
+(import cpu.tbe :as tbe)
+(import cpu.hstu :as hstu)
+(import cpu.compat_tensor_quant :as tq)
+(import cpu.compat_paged_fused_emb :as pfe)
+(import cpu.compat_plan_ops :as plan)
+(import cpu.thread_pool :as tp)
+(import cpu.mt_accel :as mt)
+(import ml.tensor_kernels :as kern)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+(import p3_cpu_test_helpers :as h)
+
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-siginterrupt "siginterrupt" ((sig i32) (flag i32)) -> i32)
+(extern-c c-sigprocmask "sigprocmask" ((how i32) (set c-ptr) (old c-ptr)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-getppid "getppid" () -> i32)
+(extern-c c-setpgid "setpgid" ((pid i32) (group i32)) -> i32)
+(extern-c c-getpgid "getpgid" ((pid i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limits c-ptr)) -> i32)
+(extern-c c-prctl "prctl" ((option i32) (value u64)) -> i32)
+(extern-c c-ptrace "ptrace" ((request i64) (pid i64) (addr i64) (data i64)) -> i64)
+(extern-c c-raise "raise" ((sig i32)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-gettid "gettid" () -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-erfc "erfc" ((x f64)) -> f64)
+
+;; ---- Loops, memory and comparisons ----
+
+;; Adds up the check counts that f returns for each entry.
+(def- (each !e) ((xs (list i64)) (f (fn (i64) i64 !e)) (acc i64)) -> i64 !e
+  (if (null xs) acc (each (cdr xs) f (fx+ acc (f (car xs))))))
+
+;; Runs f on every pair of entries, which gives rectangular shapes in both orders.
+(def- (each2 !e) ((xs (list i64)) (ys (list i64)) (f (fn (i64 i64) i64 !e)) (acc i64)) -> i64 !e
+  (if (null xs) acc
+    (each2 (cdr xs) ys f (each ys (lambda ((y i64)) -> i64 (f (car xs) y)) acc))))
+
+;; Calls f on i..n-1.
+(def- (upto !e) ((i i64) (n i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i n) 0 (progn (f i) (upto (fx+ i 1) n f))))
+
+;; Extents one below, at and above the 4, 8, 16, 32 and 64 lane steps, none of them a multiple of 2.
+(def- DIMS () -> (list i64) '(1 3 5 7 9 15 17 31 33 63 65))
+;; A shorter list for verbs that allocate their output.
+(def- FEW () -> (list i64) '(1 3 7 17 33 65))
+
+;; Zeroed bytes [lo, hi) between two inaccessible 64 KiB guards. A buffer touches the leading guard when front is
+;; true and the trailing one otherwise, so running each case both ways catches a read of either neighbor.
+(struct Span (lo i64) (hi i64) (front bool))
+;; Maps a span with room for n bytes and eight marked words.
+(def- arena ((n i64) (front bool)) -> Span !ffi
+  (let* ((body (fx* (fx/ (fx+ n 65567) 65536) 65536)) (p (c-mmap 0 (fx+ body 131072) 3 34 -1 0)) (lo (fx+ p 65536)))
+    (h/check "map a guarded buffer"
+             (and (fx> p 0) (and (fx= (c-mprotect p 65536 0) 0) (fx= (c-mprotect (fx+ lo body) 65536 0) 0))))
+    (make-span lo (fx+ lo body) front)))
+;; Address of an n-byte buffer against the guard that the span selects.
+(def- spot ((s Span) (n i64)) -> i64 (if (span-front s) (span-lo s) (fx- (span-hi s) n)))
+
+;; Reads and writes f32 element i, its bits, and 16-bit element i.
+(def- rf ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+(def- wf ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+(def- rb ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+(def- wb ((p i64) (i i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* i 4) (if (fx> v 2147483647) (fx- v 4294967296) v)) 0))
+(def- rh ((p i64) (i i64)) -> i64 !ffi (ffi-read-u16 p (fx* i 2)))
+(def- wh ((p i64) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-u16 p (fx* i 2) v) 0))
+
+;; Special values, built from bits so that making one raises no exception.
+(def- inf () -> f64 (f32-bits->f64 2139095040))
+(def- -inf () -> f64 (f32-bits->f64 4286578688))
+(def- nan () -> f64 (f32-bits->f64 2143289344))
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+(def- nan-bits? ((b i64)) -> bool (fx> (fxand b 2147483647) 2139095040))
+;; Bits of v rounded once to f32, and v rounded once to f32.
+(def- bits ((v f64)) -> i64 (f64->f32-bits v))
+(def- r32 ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+
+;; Position on the ordered line of f32 values, where neighbours differ by one and both zeros coincide.
+(def- ordered ((b i64)) -> i64 (if (fx> b 2147483647) (fx- 2147483648 b) b))
+
+;; Requires the stored bits to be within tol units in the last place of want. NaN matches only NaN, and tol 0 also
+;; separates the two zeros.
+(def- lane ((label str) (p i64) (i i64) (want f64) (tol i64)) -> i64 !ffi
+  (let* ((g (rb p i)) (w (bits want)) (d (fx- (ordered g) (ordered w))))
+    (if (cond ((or (nan-bits? g) (nan-bits? w)) (and (nan-bits? g) (nan-bits? w)))
+              ((fx= tol 0) (fx= g w))
+              (t (and (fx<= d tol) (fx>= d (fx- 0 tol)))))
+      0
+      (error (cat "FAIL: " label " lane " (str i) ": expected bits " (str w) ", got " (str g))))))
+
+;; Requires n equal 32-bit words, except that any NaN matches any NaN.
+(def- same-words ((label str) (want i64) (got i64) (n i64)) -> i64 !ffi
+  (progn
+    (upto 0 n (lambda ((i i64)) -> i64
+      (let ((w (rb want i)) (g (rb got i)))
+        (if (or (fx= w g) (and (nan-bits? w) (nan-bits? g))) 0
+          (error (cat "FAIL: " label " word " (str i) ": expected bits " (str w) ", got " (str g)))))))
+    1))
+
+;; Requires n equal 16-bit words.
+(def- same-halves ((label str) (want i64) (got i64) (n i64)) -> i64 !ffi
+  (progn
+    (upto 0 n (lambda ((i i64)) -> i64
+      (if (fx= (rh want i) (rh got i)) 0
+        (error (cat "FAIL: " label " half " (str i) ": expected " (str (rh want i)) ", got " (str (rh got i)))))))
+    1))
+
+;; Fills n 32-bit words with a finite pattern near 1.5e16, which no case here computes, so an unwritten cell is visible.
+(def- CANARY () -> i64 1515870810)
+(def- canaries ((p i64) (n i64)) -> i64 !ffi (progn (upto 0 n (lambda ((i i64)) -> i64 (wb p i (CANARY)))) p))
+;; Places n 32-bit cells against the guard and marks them and the eight words on their other side.
+(def- fresh ((s Span) (n i64)) -> i64 !ffi
+  (let ((p (spot s (fx* n 4)))) (canaries (if (span-front s) p (fx- p 32)) (fx+ n 8)) p))
+;; Requires the eight words beside an n-cell output to be untouched. The guard covers the other side.
+(def- unmoved ((label str) (s Span) (n i64)) -> i64 !ffi
+  (let ((p (spot s (fx* n 4))))
+    (upto 0 8 (lambda ((i i64)) -> i64
+      (if (fx= (rb p (if (span-front s) (fx+ n i) (fx- -1 i))) (CANARY)) 0
+        (error (cat "FAIL: " label " wrote outside its output")))))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+;; Fills n f32 with full-mantissa values in [-4, 4).
+(def- fill-unit ((p i64) (i i64) (n i64) (x i64)) -> i64 !ffi
+  (if (fx>= i n) p (progn (wf p i (f64/ (f64 (fx- x 1073741824)) 268435456.0)) (fill-unit p (fx+ i 1) n (lcg x)))))
+;; Exact 2^e for a normal exponent.
+(def- pow2 ((e i64)) -> f64 (bits->f64 (u64-shl (fx+ e 1023) 52)))
+;; Fills n f32 with values whose exponents span 40 binades.
+(def- fill-wide ((p i64) (i i64) (n i64) (x i64)) -> i64 !ffi
+  (if (fx>= i n) p
+    (let ((y (lcg x)))
+      (wf p i (f64* (f64/ (f64 (fx- x 1073741824)) 1073741824.0) (pow2 (fx- (fxmod (fxshr y 11) 40) 20))))
+      (fill-wide p (fx+ i 1) n (lcg y)))))
+;; Fills n f32 with integers in [-64, 63], whose products and sums are exact in f64.
+(def- fill-int ((p i64) (i i64) (n i64) (x i64)) -> i64 !ffi
+  (if (fx>= i n) p (progn (wf p i (f64 (fx- (fxand (fxshr x 12) 127) 64))) (fill-int p (fx+ i 1) n (lcg x)))))
+;; Fills n f32 with raw bit patterns, NaNs and subnormals included.
+(def- fill-bits ((p i64) (i i64) (n i64) (x i64)) -> i64 !ffi
+  (if (fx>= i n) p (progn (wb p i (fxand (fx* x 2654435761) 4294967295)) (fill-bits p (fx+ i 1) n (lcg x)))))
+;; Fills n halfwords with finite BF16 values of magnitude 2^-4 to 2^4.
+(def- fill-half ((p i64) (i i64) (n i64) (x i64)) -> i64 !ffi
+  (if (fx>= i n) p
+    (let ((v (fxshr x 9)))
+      (wh p i (fx+ (fx+ (fx* (fxand v 1) 32768) (fx* (fx+ 123 (fxand (fxshr v 1) 7)) 128)) (fxand (fxshr v 4) 127)))
+      (fill-half p (fx+ i 1) n (lcg x)))))
+;; Stores a list of f32 values, or of words.
+(def- put-list ((p i64) (i i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) p (progn (wf p i (car xs)) (put-list p (fx+ i 1) (cdr xs)))))
+(def- put-words ((p i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) p (progn (wb p i (car xs)) (put-words p (fx+ i 1) (cdr xs)))))
+
+;; ---- Runtime tensors ----
+
+;; Allocates a zeroed tensor.
+(def- alloc ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (h/ok "allocate" (rt/rt-tensor-alloc! st dt shape nil)))
+(def- ptr ((x rt/TensorSlot)) -> i64 (rt/tensorslot-host-ptr x))
+;; Decimal tokens of a list of integers.
+(def- toks ((xs (list i64))) -> (list str) (if (null xs) nil (cons (str (car xs)) (toks (cdr xs)))))
+;; Resolves the tensor a verb returned.
+(def- out-of ((st rt/RtState) (label str) (r (pair sym any))) -> rt/TensorSlot !ffi (h/slot st (h/ok label r)))
+;; Direct calls into the BF16, tensor and compatibility modules.
+(def- bf16-op ((st rt/RtState) (verb str) (args (list str))) -> rt/TensorSlot !ffi
+  (out-of st verb (bf/dispatch-tag st (bf/verb-tag verb) args)))
+(def- ops-op ((st rt/RtState) (verb str) (args (list str))) -> rt/TensorSlot !ffi
+  (out-of st verb (ops/dispatch-tag st (ops/verb-tag verb) args)))
+(def- tq-op ((st rt/RtState) (verb str) (args (list str))) -> rt/TensorSlot !ffi
+  (out-of st verb (tq/compat-tq-call st verb args)))
+(def- pfe-op ((st rt/RtState) (verb str) (args (list str))) -> rt/TensorSlot !ffi
+  (out-of st verb (pfe/compat-pfe-call st verb args)))
+;; Runs f with a state of its own, so each case releases its tensors.
+(def- (with-state !e) ((f (fn (rt/RtState) i64 !e))) -> i64 (!e !ffi)
+  (let* ((st (rt/rt-state-new 1)) (n (f st))) (rt/rt-state-destroy! st) n))
+;; An i32 tensor.
+(def- ints ((st rt/RtState) (shape (list i64)) (xs (list i64))) -> rt/TensorSlot !ffi
+  (let ((x (alloc st (rt/DT-I32) shape))) (put-words (ptr x) 0 xs) x))
+
+;; ---- Independent references ----
+
+;; In-order f64 sum of a[i + p * di] * b[j + p * dj]. Products of f32 values are exact, so a fused step agrees.
+(def- ref-dot ((a i64) (i i64) (di i64) (b i64) (j i64) (dj i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx<= k 0) acc
+    (ref-dot a (fx+ i di) di b (fx+ j dj) dj (fx- k 1) (f64+ acc (f64* (rf a i) (rf b j))))))
+;; Cell (r, c) of op(A) * op(B) over dense m x k and k x n operands.
+(def- ref-cell ((ta bool) (tb bool) (m i64) (n i64) (k i64) (a i64) (b i64) (r i64) (c i64)) -> f64 !ffi
+  (ref-dot a (if ta r (fx* r k)) (if ta m 1) b (if tb (fx* c k) c) (if tb 1 n) k 0.0))
+;; The same cell under the BF16 contract, which rounds each product and each sum to f32.
+(def- ref-half-dot ((a i64) (i i64) (di i64) (b i64) (j i64) (dj i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx<= k 0) acc
+    (let ((x (f32-bits->f64 (fxshl (rh a i) 16))) (y (f32-bits->f64 (fxshl (rh b j) 16))))
+      (ref-half-dot a (fx+ i di) di b (fx+ j dj) dj (fx- k 1) (r32 (f64+ acc (r32 (f64* x y))))))))
+(def- ref-half-cell ((ta bool) (tb bool) (m i64) (n i64) (k i64) (a i64) (b i64) (r i64) (c i64)) -> f64 !ffi
+  (ref-half-dot a (if ta r (fx* r k)) (if ta m 1) b (if tb (fx* c k) c) (if tb 1 n) k 0.0))
+
+;; Rounds f32 bits to BF16 by comparing the discarded half with the midpoint. NaNs turn quiet and keep their sign.
+(def- ref-bf16 ((u i64)) -> i64
+  (let ((hi (fxshr u 16)) (lo (fxand u 65535)))
+    (cond ((nan-bits? u) (fxor hi 64))
+          ((or (fx> lo 32768) (and (fx= lo 32768) (fx= (fxand hi 1) 1))) (fx+ hi 1))
+          (t hi))))
+;; Value of a finite f16 magnitude, where 31744 stands for 65536, the step after the largest finite value.
+(def- f16-value ((u i64)) -> f64
+  (let ((e (fxshr u 10)) (m (fxand u 1023)))
+    (if (fx= e 0) (f64* (f64 m) (pow2 -24)) (f64* (f64 (fx+ m 1024)) (pow2 (fx- e 25))))))
+;; Nearest f16 magnitude to v >= 0 by bisection on the ordered encodings, with ties to the even one.
+(def- f16-search ((v f64) (lo i64) (hi i64)) -> i64
+  (if (fx> (fx- hi lo) 1)
+    (let ((mid (fx/ (fx+ lo hi) 2))) (if (f64< v (f16-value mid)) (f16-search v lo mid) (f16-search v mid hi)))
+    (let ((below (f64- v (f16-value lo))) (above (f64- (f16-value hi) v)))
+      (cond ((f64< below above) lo) ((f64> below above) hi) ((fx= (fxand lo 1) 0) lo) (t hi)))))
+;; Rounds f32 bits to f16 bits; any NaN gives 32256 with the sign, which callers treat as a class.
+(def- ref-f16 ((u i64)) -> i64
+  (let ((mag (fxand u 2147483647)) (sign (fxshl (fxshr u 31) 15)))
+    (cond ((nan-bits? u) (fxor sign 32256))
+          ((not (f64< (f32-bits->f64 mag) 65536.0)) (fxor sign 31744))
+          (t (fxor sign (f16-search (f32-bits->f64 mag) 0 31744))))))
+
+;; Largest of m and x[i..n), ignoring NaN, and the sum of e^(x - top) over the row.
+(def- ref-top ((x i64) (i i64) (n i64) (m f64)) -> f64 !ffi
+  (if (fx>= i n) m (let ((v (rf x i))) (ref-top x (fx+ i 1) n (if (f64> v m) v m)))))
+(def- ref-mass ((x i64) (top f64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc (ref-mass x top (fx+ i 1) n (f64+ acc (c-exp (f64- (rf x i) top))))))
+;; Sum of (x - mu)^2 and sum of x.
+(def- ref-squares ((x i64) (mu f64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc (let ((d (f64- (rf x i) mu))) (ref-squares x mu (fx+ i 1) n (f64+ acc (f64* d d))))))
+(def- ref-sum ((x i64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc (ref-sum x (fx+ i 1) n (f64+ acc (rf x i)))))
+;; x / (1 + e^-x), and x times the normal distribution function through erfc, which does not cancel.
+(def- ref-silu ((x f64)) -> f64 !ffi (f64/ x (f64+ 1.0 (c-exp (f64- 0.0 x)))))
+(def- ref-gelu ((x f64)) -> f64 !ffi (f64* (f64* 0.5 x) (c-erfc (f64* x -0.7071067811865476))))
+
+;; ---- 1. Tails ----
+
+;; Guarded spans for two inputs, one weight or bias row and one output.
+(struct Ends (a Span) (b Span) (w Span) (c Span))
+;; Room for a 65 x 66 f32 output and its marks.
+(def- new-ends ((front bool)) -> Ends !ffi
+  (let ((g (make-ends (arena 20000 front) (arena 20000 front) (arena 20000 front) (arena 20000 front))))
+    (fill-unit (spot (ends-a g) 17160) 0 4290 (lcg 3))
+    (fill-unit (spot (ends-b g) 17160) 0 4290 (lcg 5))
+    (fill-unit (spot (ends-w g) 17160) 0 4290 (lcg 7))
+    g))
+
+;; One dense GEMM with one spare output column, which must keep its marks.
+(def- gemm-tail ((g Ends) (ta bool) (tb bool) (m i64) (n i64) (k i64)) -> i64 !ffi
+  (let* ((a (spot (ends-a g) (fx* (fx* m k) 4))) (b (spot (ends-b g) (fx* (fx* k n) 4))) (ld (fx+ n 1))
+         (c (fresh (ends-c g) (fx* m ld))))
+    (h/check "GEMM status" (fx= 0 (sk/simd-gemm-f32 ta tb m n k 1.0 a (if ta m k) b (if tb k n) 0.0 c ld)))
+    (upto 0 m (lambda ((r i64)) -> i64
+      (upto 0 ld (lambda ((j i64)) -> i64
+        (let ((want (if (fx= j n) (CANARY) (bits (ref-cell ta tb m n k a b r j)))))
+          (if (fx= want (rb c (fx+ (fx* r ld) j))) 0
+            (error (cat "FAIL: GEMM tail " (format-sexp (list ta tb m n k r j)) ": expected bits " (str want)
+                        ", got " (str (rb c (fx+ (fx* r ld) j)))))))))))
+    (unmoved "GEMM" (ends-c g) (fx* m ld))
+    1))
+;; All four storage orders at every triple of tail extents.
+(def- gemm-tails ((g Ends)) -> i64 !ffi
+  (each2 (DIMS) (DIMS) (lambda ((m i64) (n i64)) -> i64
+    (each (DIMS) (lambda ((k i64)) -> i64
+      (fx+ (fx+ (gemm-tail g nil nil m n k) (gemm-tail g nil t m n k))
+           (fx+ (gemm-tail g t nil m n k) (gemm-tail g t t m n k)))) 0)) 0))
+
+;; One 4-byte transpose of raw bits, signaling NaNs included.
+(def- transpose-tail ((g Ends) (rows i64) (cols i64)) -> i64 !ffi
+  (let* ((n (fx* rows cols)) (x (spot (ends-a g) (fx* n 4))) (y (fresh (ends-c g) n)))
+    (fill-bits x 0 n (lcg (fx+ rows (fx* cols 97))))
+    (sk/simd-transpose-2d-f32 y x rows cols)
+    (upto 0 n (lambda ((i i64)) -> i64
+      (if (fx= (rb x i) (rb y (fx+ (fx* (fxmod i cols) rows) (fx/ i cols)))) 0
+        (error (cat "FAIL: transpose " (str rows) "x" (str cols) " element " (str i))))))
+    (unmoved "transpose" (ends-c g) n)
+    1))
+;; The 1, 2 and 8 byte transposes, through the tensor verbs.
+(def- transpose-verbs ((rows i64) (cols i64)) -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (each '(2 1 8) (lambda ((w i64)) -> i64
+      (let* ((dt (cond ((fx= w 2) (rt/DT-BF16)) ((fx= w 1) (rt/DT-U8)) (t (rt/DT-F64)))) (n (fx* rows cols))
+             (x (alloc st dt (list rows cols))) (args (list (h/handle x))))
+        (upto 0 (fx* n w) (lambda ((i i64)) -> i64
+          (progn (ffi-write-u8 (ptr x) i (fxand (fx+ (fx* i 167) (fxshr (fx* i 40503) 8)) 255)) 0)))
+        (let ((y (if (fx= w 2) (bf16-op st "CPU_BF16_TRANSPOSE" args) (ops-op st "TRANSPOSE" args))))
+          (h/same "transposed shape" (list cols rows) (rt/tensorslot-shape y))
+          (upto 0 (fx* n w) (lambda ((i i64)) -> i64
+            (let* ((e (fx/ i w)) (to (fx+ (fx* (fxmod e cols) rows) (fx/ e cols))))
+              (if (fx= (ffi-read-u8 (ptr x) i) (ffi-read-u8 (ptr y) (fx+ (fx* to w) (fxmod i w)))) 0
+                (error (cat "FAIL: transpose verb " (format-sexp (list w rows cols)) " byte " (str i)))))))
+          1))) 0))))
+
+;; RMSNorm at one width. Integer inputs make the sum of squares exact, so the bits are fixed by the formula. Random
+;; inputs may round the f64 sum in another order, which moves an f32 result by at most one unit.
+(def- rms-tail ((g Ends) (n i64) (exact bool) (weighted bool)) -> i64 !ffi
+  (let* ((x (spot (ends-a g) (fx* n 4))) (w (spot (ends-w g) (fx* n 4))) (y (fresh (ends-c g) n)))
+    (if exact (fill-int x 0 n (lcg (fx+ n 21))) (fill-unit x 0 n (lcg (fx+ n 21))))
+    (sk/simd-rmsnorm-f32 y x (if weighted w 0) n 0.0001)
+    (let ((inv (f64/ 1.0 (f64sqrt (f64+ (f64/ (ref-squares x 0.0 0 n 0.0) (f64 n)) 0.0001)))))
+      (upto 0 n (lambda ((i i64)) -> i64
+        (let ((v (f64* (rf x i) inv)))
+          (lane (cat "RMSNorm n=" (str n)) y i (if weighted (f64* v (rf w i)) v) (if exact 0 1))))))
+    (unmoved "RMSNorm" (ends-c g) n)
+    1))
+;; LayerNorm at one width. The exact form adjusts the first integer so that the mean is an integer.
+(def- layer-tail ((g Ends) (n i64) (exact bool) (weighted bool) (biased bool)) -> i64 !ffi
+  (let* ((x (spot (ends-a g) (fx* n 4))) (w (spot (ends-w g) (fx* n 4))) (b (spot (ends-b g) (fx* n 4)))
+         (y (fresh (ends-c g) n)))
+    (if exact (fill-int x 0 n (lcg (fx+ n 31))) (fill-unit x 0 n (lcg (fx+ n 31))))
+    (if exact (wf x 0 (f64- (rf x 0) (f64 (fxmod (f64->int (ref-sum x 0 n 0.0)) n)))) 0)
+    (sk/simd-layernorm-f32 y x (if weighted w 0) (if biased b 0) n 0.001)
+    (let* ((mu (f64/ (ref-sum x 0 n 0.0) (f64 n)))
+           (r (f64/ 1.0 (f64sqrt (f64+ (f64/ (ref-squares x mu 0 n 0.0) (f64 n)) 0.001)))))
+      (upto 0 n (lambda ((i i64)) -> i64
+        (let* ((v (f64* (f64- (rf x i) mu) r)) (u (if weighted (f64* v (rf w i)) v)))
+          (if exact (lane (cat "LayerNorm n=" (str n)) y i (if biased (f64+ u (rf b i)) u) 0)
+            ;; A bias can cancel the scaled value, so the random case bounds the absolute error.
+            (progn (h/near (cat "LayerNorm n=" (str n)) (if biased (f64+ u (rf b i)) u) (rf y i) 0.000002) 0))))))
+    (unmoved "LayerNorm" (ends-c g) n)
+    1))
+
+;; Softmax at one width on finite logits, then with everything but the last lane masked.
+(def- softmax-tail ((g Ends) (n i64)) -> i64 !ffi
+  (let* ((x (spot (ends-a g) (fx* n 4))) (y (fresh (ends-c g) n)))
+    (fill-unit x 0 n (lcg (fx+ n 41)))
+    (sk/simd-softmax-f32 y x n)
+    (let* ((top (ref-top x 0 n (-inf))) (mass (ref-mass x top 0 n 0.0)))
+      (upto 0 n (lambda ((i i64)) -> i64
+        ;; Two roundings: the stored exponential, then its product with the reciprocal sum.
+        (lane (cat "softmax n=" (str n)) y i (f64/ (c-exp (f64- (rf x i) top)) mass) 2))))
+    (upto 0 (fx- n 1) (lambda ((i i64)) -> i64 (wf x i (-inf))))
+    (sk/simd-softmax-f32 y x n)
+    (upto 0 n (lambda ((i i64)) -> i64 (lane "softmax of one visible tail lane" y i (if (fx= i (fx- n 1)) 1.0 0.0) 0)))
+    (wf x (fx- n 1) (-inf))
+    (sk/simd-softmax-f32 y x n)
+    (upto 0 n (lambda ((i i64)) -> i64 (lane "softmax of only -inf" y i (nan) 0)))
+    (wf x (fx- n 1) (nan))
+    (upto 0 (fx- n 1) (lambda ((i i64)) -> i64 (wf x i 0.0)))
+    (sk/simd-softmax-f32 y x n)
+    (upto 0 n (lambda ((i i64)) -> i64 (lane "softmax with a NaN tail lane" y i (nan) 0)))
+    (unmoved "softmax" (ends-c g) n)
+    4))
+
+;; One elementwise kernel by number at element i.
+(def- ref-elem ((op i64) (x f64) (u f64) (old f64)) -> f64 !ffi
+  (case op
+    (0 (f64-fma 0.1 x old))
+    (1 (f64* -0.3 x))
+    (2 0.1)
+    (3 (ref-silu x))
+    (4 (ref-gelu x))
+    (else (f64* (ref-silu x) u))))
+(def- run-elem ((op i64) (y i64) (x i64) (u i64) (n i64)) -> i64 !ffi
+  (case op
+    (0 (sk/simd-axpy-f32 y 0.1 x n))
+    (1 (sk/simd-scale-f32 y -0.3 x n))
+    (2 (sk/simd-fill-f32 y 0.1 n))
+    (3 (sk/simd-silu-f32 y x n))
+    (4 (sk/simd-gelu-f32 y x n))
+    (else (sk/simd-swiglu-f32 y x u n))))
+;; Six elementwise kernels at one length. The first three round once, and the others pass through e^x.
+(def- elem-tail ((g Ends) (n i64)) -> i64 !ffi
+  (let ((x (spot (ends-a g) (fx* n 4))) (u (spot (ends-b g) (fx* n 4))))
+    (fill-unit x 0 n (lcg (fx+ n 51)))
+    (each '(0 1 2 3 4 5) (lambda ((op i64)) -> i64
+      (let ((y (fresh (ends-c g) n)))
+        (if (fx= op 0) (fill-unit y 0 n (lcg 61)) 0)
+        (let ((old (fill-unit (spot (ends-w g) (fx* n 4)) 0 n (lcg 61))))
+          (run-elem op y x u n)
+          (upto 0 n (lambda ((i i64)) -> i64
+            (lane (cat "elementwise " (str op) " n=" (str n)) y i (ref-elem op (rf x i) (rf u i) (rf old i))
+                  (if (fx< op 3) 0 1))))
+          (unmoved "elementwise" (ends-c g) n)
+          1))) 0)))
+
+;; Rotary embedding of 2n lanes, where both halves have an odd tail. Each output rounds once from f64.
+(def- rope-tail ((g Ends) (n i64)) -> i64 !ffi
+  (let* ((x (spot (ends-a g) (fx* n 8))) (co (spot (ends-b g) (fx* n 4))) (si (spot (ends-w g) (fx* n 4)))
+         (y (fresh (ends-c g) (fx* n 2))))
+    (h/check "RoPE status" (fx= 0 (sk/simd-rope-f32 y x co si (fx* n 2))))
+    (upto 0 n (lambda ((i i64)) -> i64
+      (let ((p (rf x i)) (q (rf x (fx+ n i))) (c (rf co i)) (d (rf si i)))
+        (lane "RoPE low half" y i (f64- (f64* p c) (f64* q d)) 0)
+        (lane "RoPE high half" y (fx+ n i) (f64+ (f64* p d) (f64* q c)) 0))))
+    (unmoved "RoPE" (ends-c g) (fx* n 2))
+    1))
+
+;; Linear layer with a fused bias: each sum rounds once, then the biased value rounds once more.
+(def- bias-tail ((m i64) (n i64)) -> i64 !ffi
+  (each '(1 7 17 65) (lambda ((k i64)) -> i64
+    (with-state (lambda ((st rt/RtState)) -> i64
+      (let ((x (alloc st 0 (list m k))) (w (alloc st 0 (list n k))) (b (alloc st 0 (list n))))
+        (fill-unit (ptr x) 0 (fx* m k) (lcg 71))
+        (fill-unit (ptr w) 0 (fx* n k) (lcg 73))
+        (fill-unit (ptr b) 0 n (lcg 79))
+        (let ((y (pfe-op st "CPU_LINEAR_BIAS" (list (h/handle x) (h/handle w) (h/handle b) (str m) (str n) (str k)))))
+          (upto 0 (fx* m n) (lambda ((i i64)) -> i64
+            (let ((j (fxmod i n)))
+              (lane (cat "biased product " (format-sexp (list m n k))) (ptr y) i
+                    (f64+ (r32 (ref-cell nil t m n k (ptr x) (ptr w) (fx/ i n) j)) (rf (ptr b) j)) 0))))
+          1))))) 0))
+
+;; Three BF16 matrices per call in every storage order. The result narrows once, after the f32 rounding of the sum.
+(def- bmm-tail ((m i64) (n i64) (ta i64) (tb i64)) -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((k 17) (dt (rt/DT-BF16)) (a (alloc st dt (list 3 (fx* m k)))) (b (alloc st dt (list 3 (fx* k n))))
+           (wa (alloc st 0 (list 3 (fx* m k)))) (wb (alloc st 0 (list 3 (fx* k n)))))
+      (fill-half (ptr a) 0 (fx* 3 (fx* m k)) (lcg 83))
+      (fill-half (ptr b) 0 (fx* 3 (fx* k n)) (lcg 89))
+      (upto 0 (fx* 3 (fx* m k)) (lambda ((i i64)) -> i64 (progn (ffi-write-i32 (ptr wa) (fx* i 4) (fxshl (rh (ptr a) i) 16)) 0)))
+      (upto 0 (fx* 3 (fx* k n)) (lambda ((i i64)) -> i64 (progn (ffi-write-i32 (ptr wb) (fx* i 4) (fxshl (rh (ptr b) i) 16)) 0)))
+      (let ((y (tq-op st "BMM_EX" (append (list (h/handle a) (h/handle b)) (append (toks (list 3 m n k ta tb)) '("bf16")))))
+            (mn (fx* m n)))
+        (upto 0 (fx* 3 mn) (lambda ((i i64)) -> i64
+          (let* ((g (fx/ i mn)) (c (fxmod i mn))
+                 (v (ref-cell (fx= ta 1) (fx= tb 1) m n k (fx+ (ptr wa) (fx* g (fx* (fx* m k) 4)))
+                              (fx+ (ptr wb) (fx* g (fx* (fx* k n) 4))) (fx/ c n) (fxmod c n))))
+            (if (fx= (ref-bf16 (bits v)) (rh (ptr y) i)) 0
+              (error (cat "FAIL: BF16 BMM " (format-sexp (list ta tb m n)) " cell " (str i)))))))
+        1)))))
+
+;; BF16 GEMM in one storage order, and for NT also the packed product: f32 results that narrow to the same BF16.
+(def- half-gemm-tail ((ta bool) (tb bool) (m i64) (n i64) (k i64)) -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((dt (rt/DT-BF16)) (a (alloc st dt (if ta (list k m) (list m k)))) (b (alloc st dt (if tb (list n k) (list k n))))
+           (ab (list (h/handle a) (h/handle b))))
+      (fill-half (ptr a) 0 (fx* m k) (lcg 97))
+      (fill-half (ptr b) 0 (fx* k n) (lcg 101))
+      (let ((y (bf16-op st "CPU_BF16_GEMM" (append ab (list (if ta "1" "0") (if tb "1" "0")))))
+            (p (if (and tb (not ta))
+                 (bf16-op st "CPU_BF16_GEMM_PACKED"
+                          (list (car ab) (h/handle (bf16-op st "CPU_BF16_WPACK" (list (cadr ab))))))
+                 nil)))
+        (upto 0 (fx* m n) (lambda ((i i64)) -> i64
+          (let ((v (ref-half-cell ta tb m n k (ptr a) (ptr b) (fx/ i n) (fxmod i n))))
+            (if (fx= (ref-bf16 (bits v)) (rh (ptr y) i)) 0
+              (error (cat "FAIL: BF16 GEMM " (format-sexp (list ta tb m n k)) " cell " (str i))))
+            (if (null p) 0 (lane (cat "packed BF16 " (format-sexp (list m n k))) (ptr p) i v 0)))))
+        1)))))
+
+;; Extrema, ReLU and reductions with the special lane first and last, at every tail length.
+(def- extrema-tail ((n i64)) -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((x (alloc st 0 (list n))) (z (alloc st 0 (list n))) (hx (h/handle x)) (hz (h/handle z)))
+      (each (list 0 (fx- n 1)) (lambda ((at i64)) -> i64
+        (progn
+          (upto 0 n (lambda ((i i64)) -> i64 (progn (wf (ptr x) i (f64 (fx- 0 (fx+ i 1)))) (wf (ptr z) i 0.0))))
+          ;; -0 against +0: the larger is +0 and the smaller is -0, whichever operand comes first.
+          (wb (ptr x) at 2147483648)
+          (lane "max(-0, +0)" (ptr (ops-op st "MAXIMUM" (list hx hz))) at 0.0 0)
+          (lane "max(+0, -0)" (ptr (ops-op st "MAXIMUM" (list hz hx))) at 0.0 0)
+          (h/same "min(+0, -0) bits" 2147483648 (rb (ptr (ops-op st "MINIMUM" (list hz hx))) at))
+          (h/same "relu(-0) bits" 0 (rb (ptr (ops-op st "RELU" (list hx))) at))
+          (h/same "max of a row that ends in -0" 2147483648 (rb (ptr (ops-op st "MAX" (list hx))) 0))
+          (wf (ptr x) at (nan))
+          (lane "max(NaN, 0)" (ptr (ops-op st "MAXIMUM" (list hx hz))) at (nan) 0)
+          (lane "min(0, NaN)" (ptr (ops-op st "MINIMUM" (list hz hx))) at (nan) 0)
+          (lane "relu(NaN)" (ptr (ops-op st "RELU" (list hx))) at (nan) 0)
+          (lane "row maximum with NaN" (ptr (ops-op st "MAX" (list hx))) 0 (nan) 0)
+          (lane "row minimum with NaN" (ptr (ops-op st "MIN" (list hx))) 0 (nan) 0)
+          (h/same "NaN equals nothing" 0 (ffi-read-u8 (ptr (ops-op st "EQ" (list hx hx))) at))
+          (h/same "NaN is unequal" 1 (ffi-read-u8 (ptr (ops-op st "NE" (list hx hx))) at))
+          12)) 0)))))
+
+;; Nineteen lanes: a 16-lane body and a tail that both hold quiet and signaling NaNs, zeros, infinities and limits.
+(def- EDGES () -> (list i64)
+  '(1065353216 3212836864 0 2147483648 2143289344 2139095041 2139095040 4286578688 2139095039 4286578687
+    1 2147483649 1120403456 3267887104 1427587427 3575071075 2143293999 2139095042 1056964608))
+;; ReLU of raw bits, with every NaN as one class.
+(def- ref-relu ((u i64)) -> f64 (cond ((nan-bits? u) (nan)) ((fx> u 2147483647) 0.0) (t (f32-bits->f64 u))))
+;; The four landed ReLU routes agree on the edge vector, and the ReLU gradient keeps its value for a NaN input.
+(def- relu-edges () -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((x (alloc st 0 '(19))) (one (alloc st 0 '(1))) (zero (alloc st 0 '(1))) (b (alloc st 0 '(19))) (hx (h/handle x))
+           (epi (lambda ((act str) (a rt/TensorSlot)) -> rt/TensorSlot
+                  (tq-op st "GEMM_EPI" (list act (h/handle a) (h/handle b) "none" hx "1" "19" "1" "0" "0")))))
+      (put-words (ptr x) 0 (EDGES))
+      (wf (ptr one) 0 1.0)
+      (upto 0 19 (lambda ((i i64)) -> i64 (wf (ptr b) i 2.0)))
+      (let ((u (ops-op st "RELU" (list hx))) (c (tq-op st "EW_CHAIN" (list hx "1" "relu"))) (e (epi "relu" zero))
+            (g (epi "relu_bwd" one)))
+        (upto 0 19 (lambda ((i i64)) -> i64
+          (let ((w (ref-relu (rb (ptr x) i))))
+            (lane "relu" (ptr u) i w 0)
+            (lane "chained relu" (ptr c) i w 0)
+            (lane "relu after a product" (ptr e) i w 0)
+            (lane "relu gradient" (ptr g) i (if (or (nan? w) (f64> w 0.0)) 2.0 0.0) 0))))
+        4)))))
+
+;; Half conversions at one length on raw patterns and on every kind of tie.
+(def- half-tail ((g Ends) (n i64)) -> i64 !ffi
+  (let* ((x (spot (ends-a g) (fx* n 4))) (hp (spot (ends-b g) (fx* n 2))) (y (fresh (ends-c g) n)))
+    (upto 0 n (lambda ((i i64)) -> i64 (wb x i (tie-word (fx+ i (fx* n 7))))))
+    (sk/simd-f32-to-bf16-rne hp x n)
+    (sk/simd-bf16-to-f32 y hp n)
+    (upto 0 n (lambda ((i i64)) -> i64
+      (let ((w (ref-bf16 (rb x i))))
+        (h/same "BF16 narrow" w (rh hp i))
+        (h/same "BF16 single value" w (bf/f32-bits-to-bf16 (rb x i)))
+        (h/same "BF16 widen" (fxshl w 16) (rb y i))
+        0)))
+    (sk/simd-f32-to-f16-rne hp x n)
+    (sk/simd-f16-to-f32 y hp n)
+    (upto 0 n (lambda ((i i64)) -> i64
+      (let* ((w (ref-f16 (rb x i))) (got (rh hp i)) (mag (fxand w 32767)) (sign (if (fx> w 32767) 2147483648 0)))
+        (h/check (cat "F16 narrow of " (str (rb x i)))
+                 (if (fx> mag 31744) (and (fx> (fxand got 32767) 32255) (fx= (fxshr got 15) (fxshr w 15))) (fx= got w)))
+        (cond ((fx> mag 31744) (lane "F16 widen NaN" y i (nan) 0))
+              ((fx= mag 31744) (progn (h/same "F16 widen infinity" (fxor sign 2139095040) (rb y i)) 0))
+              (t (progn (h/same "F16 widen" (fxor sign (bits (f16-value mag))) (rb y i)) 0))))))
+    (unmoved "half conversion" (ends-c g) n)
+    2))
+;; Word i of a table of ties, neighbours of ties, subnormals, overflow edges, infinities and NaNs.
+(def- tie-word ((i i64)) -> i64
+  (nth (fxmod i 34)
+    '(1065385984 1065451520 1065385983 1065385985 1065451519 1065451521 3212869632 3212935168 32768 98304
+      2147516416 2147581952 1 8388607 8388608 2139095039 2139062271 2139062272 2139095040 4286578688
+      2139095041 4286906659 2143294004 4291301940 0 2147483648 1065357312 1065365504 855638016 855638017
+      864026624 1199566847 1199566848 947908608)))
+;; Every BF16 high half just below, at and just above its tie.
+(def- bf16-ties ((front bool)) -> i64 !ffi
+  (let* ((n 65536) (x (spot (arena 262144 front) 262144)) (y (spot (arena 131072 front) 131072)))
+    (each '(32767 32768 32769) (lambda ((lo i64)) -> i64
+      (progn
+        (upto 0 n (lambda ((i i64)) -> i64 (wb x i (fx+ (fxshl i 16) lo))))
+        (sk/simd-f32-to-bf16-rne y x n)
+        (upto 0 n (lambda ((i i64)) -> i64
+          (if (fx= (ref-bf16 (rb x i)) (rh y i)) 0 (error (cat "FAIL: BF16 tie at word " (str (rb x i)))))))
+        1)) 0)))
+
+;; Raw kernels with every buffer against one guard. Returns the number of cases.
+(def- raw-tails ((front bool)) -> i64 (!io !ffi)
+  (let* ((g (new-ends front)) (n1 (gemm-tails g))
+         (n2 (each2 (DIMS) (DIMS) (lambda ((r i64) (c i64)) -> i64 (transpose-tail g r c)) 0))
+         (n3 (each (DIMS) (lambda ((n i64)) -> i64
+               (fx+ (fx+ (fx+ (rms-tail g n t nil) (rms-tail g n t t)) (fx+ (rms-tail g n nil nil) (rms-tail g n nil t)))
+                    (fx+ (fx+ (layer-tail g n t nil nil) (layer-tail g n t t nil))
+                         (fx+ (fx+ (layer-tail g n t nil t) (layer-tail g n t t t))
+                              (fx+ (layer-tail g n nil nil nil) (layer-tail g n nil t t)))))) 0))
+         (n4 (each (DIMS) (lambda ((n i64)) -> i64 (softmax-tail g n)) 0))
+         (n5 (each (DIMS) (lambda ((n i64)) -> i64 (fx+ (elem-tail g n) (rope-tail g n))) 0))
+         (n6 (fx+ (each (DIMS) (lambda ((n i64)) -> i64 (half-tail g n)) 0) (bf16-ties front))))
+    (print (cat "[PASS] tails " (if front "after a leading" "before a trailing") " guard page: " (str n1) " GEMM, " (str n2)
+                " transpose, " (str n3) " norm, " (str n4) " softmax, " (str n5) " activation and " (str n6) " conversion cases"))
+    (fx+ (fx+ n1 n2) (fx+ (fx+ n3 n4) (fx+ n5 n6)))))
+;; Tensor verbs, whose buffers the runtime allocates without guards.
+(def- verb-tails () -> i64 (!io !ffi)
+  (let* ((n1 (each2 (DIMS) (DIMS) (lambda ((r i64) (c i64)) -> i64 (transpose-verbs r c)) 0))
+         (n2 (fx+ (each2 (FEW) (FEW) bias-tail 0)
+                  (each2 (FEW) (FEW) (lambda ((m i64) (n i64)) -> i64
+                    (fx+ (fx+ (bmm-tail m n 0 0) (bmm-tail m n 0 1)) (fx+ (bmm-tail m n 1 0) (bmm-tail m n 1 1)))) 0)))
+         (n3 (each2 (FEW) (FEW) (lambda ((m i64) (n i64)) -> i64
+               (each '(1 5 16 33) (lambda ((k i64)) -> i64
+                 (fx+ (fx+ (half-gemm-tail nil nil m n k) (half-gemm-tail nil t m n k))
+                      (fx+ (half-gemm-tail t nil m n k) (half-gemm-tail t t m n k)))) 0)) 0))
+         (n4 (fx+ (each (DIMS) extrema-tail 0) (relu-edges))))
+    (print (cat "[PASS] tensor verbs: " (str n1) " transpose, " (str n2) " bias and BMM, " (str n3) " BF16 GEMM and "
+                (str n4) " extrema cases"))
+    (fx+ (fx+ n1 n2) (fx+ n3 n4))))
+
+;; ---- 2. Threads ----
+
+;; A buffer of n f32 or BF16 elements against a guard page, so a chunk that runs past the first or last row faults.
+(def- words-of ((front bool) (n i64)) -> i64 !ffi (spot (arena (fx* n 4) front) (fx* n 4)))
+(def- halves-of ((front bool) (n i64)) -> i64 !ffi (spot (arena (fx* n 2) front) (fx* n 2)))
+
+;; A pool with the thread count that was asked for, which the checks use instead of the count the pool reports.
+(struct Crew (want i64) (pool tp/CpuPool))
+
+;; Runs f on each pool.
+(def- (over !e) ((pools (list Crew)) (f (fn (Crew) i64 !e)) (acc i64)) -> i64 !e
+  (if (null pools) acc (over (cdr pools) f (fx+ acc (f (car pools))))))
+;; Requires a dispatch to succeed with one chunk for each thread that was asked for.
+(def- spread ((label str) (p Crew) (r (pair sym any))) -> i64
+  (progn (h/same (cat label ": chunks on " (str (crew-want p)) " threads") (crew-want p) (h/ok label r)) 0))
+
+;; Number of distinct nonzero ids among n words of p.
+(def- distinct ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (fx+ (if (or (fx= (rb p i) 0) (seen? p (rb p i) 0 i)) 0 1) (distinct p (fx+ i 1) n))))
+(def- seen? ((p i64) (v i64) (i i64) (n i64)) -> bool !ffi
+  (and (fx< i n) (or (fx= (rb p i) v) (seen? p v (fx+ i 1) n))))
+;; Waits up to about 10 s for all chunks to arrive.
+(def- gather ((job int) (want i64) (tries i64)) -> i64 !ffi
+  (cond ((not (< (ffi-atomic-load-acq-i64 job 0) want)) 1)
+        ((fx= tries 0) 0)
+        (t (progn (c-usleep 1000) (gather job want (fx- tries 1))))))
+;; Chunk of a head count: +0 arrivals, +8 chunks expected, +16 thread ids. No chunk returns before all have started,
+;; so one thread cannot run two of them.
+(def- count-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+  (progn
+    (ffi-write-i32 job (fx+ 16 (fx* lo 4)) (c-gettid))
+    (ffi-atomic-xadd-i64! job 0 1)
+    (gather job (ffi-read-i64-fx job 8) 10000)))
+;; Requires each pool to hold as many live threads as were asked for, all running at once.
+(def- head-count ((pools (list Crew))) -> i64 (!actors !ffi !try)
+  (over pools (lambda ((p Crew)) -> i64
+    (let* ((want (crew-want p)) (job (words-of nil (fx* 2 (fx+ want 2)))) (label (cat "pool of " (str want))))
+      (h/same (cat label " threads: reported width") want (tp/cpu-pool-threads (crew-pool p)))
+      (ffi-write-i64 job 8 want)
+      (spread label p (tp/cpu-parallel-for-c! (crew-pool p) want 1
+                        (ffi-callback count-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) job))
+      (h/same (cat label " threads: OS thread ids") want (distinct (fx+ job 16) 0 want))
+      1)) 0))
+
+;; Sets the first and last depth step of each lane. The two products are 2^50 and -2^50, so every sum between them drops
+;; bits below 1/4 at each step before the large terms cancel, and its f32 result shows any change of order or grouping.
+(def- cancel-ends ((p i64) (lane-step i64) (depth-step i64) (lanes i64) (k i64) (first f64) (last f64)) -> i64 !ffi
+  (upto 0 lanes (lambda ((i i64)) -> i64
+    (progn (wf p (fx* i lane-step) first) (wf p (fx+ (fx* i lane-step) (fx* (fx- k 1) depth-step)) last)))))
+
+;; One f32 product on every pool, twice, against the serial kernel, which is itself checked against in-order sums.
+(def- gemm-threads ((pools (list Crew)) (fr bool) (ta bool) (tb bool) (m i64) (n i64) (k i64) (alpha f64) (beta f64))
+    -> i64 (!actors !ffi !try)
+  (let* ((mn (fx* m n)) (a (words-of fr (fx* m k))) (b (words-of fr (fx* k n))) (c0 (words-of fr mn)) (one (words-of fr mn)) (c (words-of fr mn))
+         (lda (if ta m k)) (ldb (if tb k n))
+         (label (cat "pooled GEMM " (format-sexp (list ta tb m n k)))))
+    (fill-unit a 0 (fx* m k) (lcg 103))
+    (fill-unit b 0 (fx* k n) (lcg 107))
+    (cancel-ends a (if ta 1 k) (if ta m 1) m k (pow2 30) (f64- 0.0 (pow2 30)))
+    (cancel-ends b (if tb k 1) (if tb 1 n) n k (pow2 20) (pow2 20))
+    (fill-wide c0 0 mn (lcg 109))
+    (rt/rt-memcpy one c0 (fx* mn 4))
+    (sk/simd-gemm-f32 ta tb m n k alpha a lda b ldb beta one n)
+    (upto 0 mn (lambda ((i i64)) -> i64
+      (let ((v (f64* alpha (ref-cell ta tb m n k a b (fx/ i n) (fxmod i n)))))
+        (lane (cat label " serial") one i (if (f64= beta 0.0) v (f64-fma beta (rf c0 i) v)) 0))))
+    (over pools (lambda ((p Crew)) -> i64
+      (each '(1 2) (lambda ((_ i64)) -> i64
+        (progn
+          (rt/rt-memcpy c c0 (fx* mn 4))
+          (spread label p (mt/mt-gemm-f32 (crew-pool p) ta tb m n k alpha a lda b ldb beta c n))
+          (same-words label one c mn))) 0)) 0)))
+
+;; One BF16 product on every pool against the reference that rounds each step to f32.
+(def- half-threads ((pools (list Crew)) (fr bool) (ta bool) (tb bool) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try)
+  (let* ((mn (fx* m n)) (a (halves-of fr (fx* m k))) (b (halves-of fr (fx* k n))) (want (halves-of fr mn)) (c (halves-of fr mn))
+         (label (cat "pooled BF16 GEMM " (format-sexp (list ta tb m n k)))))
+    (fill-half a 0 (fx* m k) (lcg 113))
+    (fill-half b 0 (fx* k n) (lcg 127))
+    (upto 0 mn (lambda ((i i64)) -> i64
+      (wh want i (ref-bf16 (bits (ref-half-cell ta tb m n k a b (fx/ i n) (fxmod i n)))))))
+    (over pools (lambda ((p Crew)) -> i64
+      (progn (spread label p (mt/mt-bf16-gemm-f32 (crew-pool p) ta tb m n k a b c)) (same-halves label want c mn))) 0)))
+
+;; Rows [lo, hi) of a job: +0 kernel, +8 output, +16 input, +24 weight, +32 bias, +40 columns, +48 thread id by first
+;; row. Kernels 0 to 2 normalize a row, and kernel 3 reduces it to one f64 dot product.
+(def- rows-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+  (let ((op (ffi-read-i64-fx job 0)) (d (ffi-read-i64-fx job 8)) (x (ffi-read-i64-fx job 16)) (w (ffi-read-i64-fx job 24))
+        (b (ffi-read-i64-fx job 32)) (n (ffi-read-i64-fx job 40)))
+    (ffi-write-i32 job (fx+ 48 (fx* lo 4)) (c-gettid))
+    (upto lo hi (lambda ((r i64)) -> i64
+      (let* ((off (fx* (fx* r n) 4)) (y (fx+ d off)) (xr (fx+ x off)))
+        (case op
+          (0 (sk/simd-rmsnorm-f32 y xr w n 0.0001))
+          (1 (sk/simd-layernorm-f32 y xr w b n 0.0001))
+          (2 (sk/simd-softmax-f32 y xr n))
+          (else (progn (ffi-write-f64 d (fx* r 8) (sk/simd-dot-f32 xr w n)) 0))))))
+    1))
+;; Row kernels and long reductions split over the pool give the bits of one serial pass over all rows.
+(def- rows-threads ((pools (list Crew)) (fr bool) (op i64) (rows i64) (n i64)) -> i64 (!actors !ffi !try)
+  (let* ((words (if (fx= op 3) (fx* rows 2) (fx* rows n))) (x (words-of fr (fx* rows n))) (w (words-of fr n)) (b (words-of fr n))
+         (one (words-of fr words)) (y (words-of fr words)) (job (words-of fr (fx+ 12 rows)))
+         (label (cat "pooled rows " (format-sexp (list op rows n)))))
+    (if (fx= op 2) (fill-unit x 0 (fx* rows n) (lcg 131)) (fill-wide x 0 (fx* rows n) (lcg 131)))
+    (fill-wide w 0 n (lcg 137))
+    (fill-wide b 0 n (lcg 139))
+    (ffi-write-i64 job 0 op) (ffi-write-i64 job 8 one) (ffi-write-i64 job 16 x) (ffi-write-i64 job 24 w)
+    (ffi-write-i64 job 32 b) (ffi-write-i64 job 40 n)
+    (rows-chunk 0 rows job)
+    (ffi-write-i64 job 8 y)
+    (over pools (lambda ((p Crew)) -> i64
+      (progn
+        (rt/rt-memset y 0 (fx* words 4))
+        (rt/rt-memset (fx+ job 48) 0 (fx* rows 4))
+        (spread label p (tp/cpu-parallel-for-c! (crew-pool p) rows 1 (ffi-callback rows-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) job))
+        (h/same (cat label ": OS thread ids") (crew-want p) (distinct (fx+ job 48) 0 rows))
+        (same-words label one y words))) 0)))
+
+;; Pooled elementwise kernels at lengths that leave a tail in every chunk.
+(def- elem-threads ((pools (list Crew)) (fr bool) (n i64)) -> i64 (!actors !ffi !try)
+  (let ((a (words-of fr n)) (b (words-of fr n)) (one (words-of fr n)) (y (words-of fr n)))
+    (fill-wide a 0 n (lcg 149))
+    (fill-wide b 0 n (lcg 151))
+    (sk/simd-silu-f32 one a n)
+    (over pools (lambda ((p Crew)) -> i64
+      (progn
+        (spread "pooled SiLU" p (mt/mt-ew-silu-f32 (crew-pool p) y a n))
+        (same-words "pooled SiLU" one y n)
+        (spread "pooled add" p (mt/mt-ew-add-f32 (crew-pool p) y a b n))
+        (upto 0 n (lambda ((i i64)) -> i64 (lane "pooled add" y i (f64+ (rf a i) (rf b i)) 0)))
+        2)) 0)))
+
+;; One pooled bag: each product and each sum rounds to f32, and a mean multiplies by the rounded reciprocal.
+(def- ref-bag ((w i64) (psw i64) (d i64) (c i64) (i i64) (end i64) (rows i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i end) acc
+    (ref-bag w psw d c (fx+ i 1) end rows
+             (r32 (f64+ acc (r32 (f64* (rf w (fx+ (fx* (fxmod (fx* i 7919) rows) d) c)) (rf psw i))))))))
+;; Weighted bags of five rows with 17 lanes each, for the sum and the mean.
+(def- bag-threads ((pools (list Crew)) (fr bool) (bags i64) (d i64)) -> i64 (!actors !ffi !try)
+  (let* ((rows 101) (per 5) (count (fx* bags per)) (w (words-of fr (fx* rows d))) (psw (words-of fr count)) (idx (words-of fr (fx* 2 count)))
+         (off (words-of fr (fx* 2 (fx+ bags 1)))) (y (words-of fr (fx* bags d))) (inv (r32 0.2)))
+    (fill-wide w 0 (fx* rows d) (lcg 157))
+    (fill-unit psw 0 count (lcg 163))
+    (upto 0 count (lambda ((i i64)) -> i64 (progn (ffi-write-i64 idx (fx* i 8) (fxmod (fx* i 7919) rows)) 0)))
+    (upto 0 (fx+ bags 1) (lambda ((i i64)) -> i64 (progn (ffi-write-i64 off (fx* i 8) (fx* i per)) 0)))
+    (over pools (lambda ((p Crew)) -> i64
+      (each '(0 1) (lambda ((mean i64)) -> i64
+        (progn
+          (spread "pooled bags" p (mt/mt-tbe-fwd-f32 (crew-pool p) w off idx psw y bags d (fx= mean 1)))
+          (upto 0 (fx* bags d) (lambda ((i i64)) -> i64
+            (let* ((g (fx/ i d)) (v (ref-bag w psw d (fxmod i d) (fx* g per) (fx* (fx+ g 1) per) rows 0.0)))
+              (lane "pooled bags" y i (if (fx= mean 1) (f64* v inv) v) 0))))
+          1)) 0)) 0)))
+
+;; Every thread group on one set of pools, with every buffer against one guard.
+(def- thread-suite ((ps (list Crew)) (fr bool)) -> i64 (!io !actors !ffi !try)
+  (let* ((four (lambda ((m i64) (n i64) (k i64)) -> i64
+                 (fx+ (fx+ (gemm-threads ps fr nil nil m n k 1.0 0.0) (gemm-threads ps fr nil t m n k 1.0 0.0))
+                      (fx+ (gemm-threads ps fr t nil m n k 1.0 0.0) (gemm-threads ps fr t t m n k 1.0 0.0)))))
+         (n1 (fx+ (fx+ (four 257 131 67) (four 65 513 33))
+                  (fx+ (four 129 65 301) (gemm-threads ps fr nil t 131 129 65 -1.25 0.3))))
+         (n2 (fx+ (fx+ (half-threads ps fr nil nil 129 65 131) (half-threads ps fr nil t 67 257 65))
+                  (fx+ (half-threads ps fr t nil 67 129 33) (half-threads ps fr t t 65 63 129))))
+         (n3 (each '(0 1 2 3) (lambda ((op i64)) -> i64 (fx+ (rows-threads ps fr op 67 1025) (rows-threads ps fr op 9 8193))) 0))
+         (n4 (fx+ (elem-threads ps fr 350003) (bag-threads ps fr 4003 17))))
+    (print (cat "[PASS] threads " (if fr "after a leading" "before a trailing") " guard page: " (str n1) " GEMM, " (str n2) " BF16 GEMM, " (str n3) " norm, softmax and reduction, "
+                (str n4) " elementwise and bag runs match one thread bit for bit"))
+    (fx+ (fx+ n1 n2) (fx+ n3 n4))))
+
+;; ---- 3. Attention ----
+
+;; Logits, then the exact f32 weights. Weights below the smallest subnormal are 0, and 'nan marks a NaN row.
+(def- GOLDEN () -> (list (pair (list f64) any))
+  (list (cons '(80.0 -80.0) '(1065353216 0))
+        (cons '(0.0 -80.0) '(1065353216 96464058))
+        (cons '(80.0 79.0 -80.0) '(1060841128 1049211569 0))
+        (cons '(-80.0 0.0 80.0) '(0 96464058 1065353216))
+        (cons '(80.0 80.0 -80.0) '(1056964608 1056964608 0))
+        (cons '(0.0 -87.0) '(1065353216 11744903))
+        (cons '(0.0 -88.0) '(1065353216 4320708))
+        (cons '(0.0 -100.0) '(1065353216 27))
+        (cons '(0.0 -103.0) '(1065353216 1))
+        (cons '(0.0 -104.0) '(1065353216 0))
+        (cons (list (f32-bits->f64 1) (f32-bits->f64 2147483649)) '(1056964608 1056964608))
+        (cons (list (f32-bits->f64 2139095039) (f32-bits->f64 4286578687)) '(1065353216 0))
+        (cons (list (-inf) 0.0 (-inf)) '(0 1065353216 0))
+        (cons (list (-inf) (-inf)) 'nan)
+        (cons (list 0.0 (inf)) 'nan)
+        (cons (list 0.0 (nan) 1.0) 'nan)))
+
+;; Weights of row i of a case: a NaN row, zeros for padding, then the listed words.
+(def- want-weight ((bits any) (pad i64) (i i64)) -> f64
+  (cond ((eq bits 'nan) (nan)) ((fx< i pad) 0.0) (t (f32-bits->f64 (nth (fx- i pad) bits)))))
+
+;; Pads each case in front with masked lanes to every tail length and runs the softmax kernel.
+(def- golden-softmax ((g Ends) (cases (list (pair (list f64) any))) (acc i64)) -> i64 !ffi
+  (if (null cases) acc
+    (let* ((xs (car (car cases))) (want (cdr (car cases))) (live (length xs)))
+      (golden-softmax g (cdr cases)
+        (fx+ acc
+          (each (DIMS) (lambda ((n i64)) -> i64
+            (if (fx< n live) 0
+              (let ((pad (fx- n live)) (x (spot (ends-a g) (fx* n 4))) (y (fresh (ends-c g) n)))
+                (upto 0 pad (lambda ((i i64)) -> i64 (wf x i (-inf))))
+                (put-list x pad xs)
+                (sk/simd-softmax-f32 y x n)
+                (upto 0 n (lambda ((i i64)) -> i64 (lane (cat "softmax of " (format-sexp xs)) y i (want-weight want pad i) 0)))
+                (unmoved "softmax" (ends-c g) n)
+                1))) 0))))))
+
+;; A paged attention call over one sequence and one head: sq queries that end at position sk - 1.
+(def- paged ((st rt/RtState) (q rt/TensorSlot) (kp str) (vp str) (sq i64) (sk i64) (causal i64) (scale str)) -> (pair sym any) !ffi
+  (pfe/compat-pfe-call st "PAGED_ATTN"
+    (append (list (h/handle q) kp vp (h/handle (ints st '(1 2) '(0 1))) (h/handle (ints st '(1) (list sq)))
+                  (h/handle (ints st '(1) (list sk))))
+            (append (toks (list 1 1 1 2 causal)) (list scale)))))
+;; Two 64-row blocks for one head, which are contiguous rows of width d.
+(def- pool! ((st rt/RtState) (d i64)) -> rt/TensorSlot !ffi (pfe-op st "KV_POOL_ALLOC" (append '("f32") (toks (list 2 1 64 d)))))
+(def- identity! ((p i64) (n i64)) -> i64 !ffi (upto 0 n (lambda ((i i64)) -> i64 (wf p (fx* i (fx+ n 1)) 1.0))))
+
+;; Reads the attention weights of each case through unit value rows. A row of only masked keys gives zeros here,
+;; where the plain softmax above gives NaN. The BF16 verb has no such rule and follows the softmax.
+(def- golden-attention ((cases (list (pair (list f64) any))) (acc i64)) -> i64 !ffi
+  (if (null cases) acc
+    (let* ((xs (car (car cases))) (want (cdr (car cases))) (n (length xs)) (masked (f64= (ref-max xs (-inf)) (-inf))))
+      (golden-attention (cdr cases)
+        (fx+ acc
+          (with-state (lambda ((st rt/RtState)) -> i64
+            (let* ((q (alloc st 0 (list 1 1 n))) (k (pool! st n)) (v (pool! st n)) (dt (rt/DT-BF16))
+                   (hq (alloc st dt '(1 1))) (hk (alloc st dt (list n 1))) (hv (alloc st dt (list n n))))
+              (wf (ptr q) 0 1.0)
+              (wh (ptr hq) 0 16256)
+              (put-column (ptr k) (ptr hk) n 0 xs)
+              (identity! (ptr v) n)
+              (upto 0 n (lambda ((i i64)) -> i64 (wh (ptr hv) (fx* i (fx+ n 1)) 16256)))
+              (let ((y (out-of st "PAGED_ATTN" (paged st q (h/handle k) (h/handle v) 1 n 0 "1")))
+                    (z (bf16-op st "CPU_BF16_ATTN" (list (h/handle hq) (h/handle hk) (h/handle hv))))
+                    (same-key (all-halves? xs)))
+                (upto 0 n (lambda ((i i64)) -> i64
+                  (let ((w (want-weight (if (has-nan? xs) 'nan want) 0 i)))
+                    (lane (cat "attention over " (format-sexp xs)) (ptr y) i (if (and masked (not (has-nan? xs))) 0.0 w) 0)
+                    (if (not same-key) 0
+                      (h/check (cat "BF16 attention over " (format-sexp xs))
+                               (if (nan? w) (nan-bits? (fxshl (rh (ptr z) i) 16)) (fx= (rh (ptr z) i) (ref-bf16 (bits w))))))
+                    0)))
+                2)))))))))
+;; Largest entry, ignoring NaN; whether any entry is NaN; and whether BF16 holds every entry exactly.
+(def- ref-max ((xs (list f64)) (m f64)) -> f64 (if (null xs) m (ref-max (cdr xs) (if (f64> (car xs) m) (car xs) m))))
+(def- has-nan? ((xs (list f64))) -> bool (if (null xs) nil (or (nan? (car xs)) (has-nan? (cdr xs)))))
+(def- all-halves? ((xs (list f64))) -> bool
+  (or (null xs) (and (fx= (fxand (bits (car xs)) 65535) 0) (all-halves? (cdr xs)))))
+;; Writes logits as column 0 of an f32 matrix of width n and of a one-column BF16 matrix.
+(def- put-column ((k i64) (hk i64) (n i64) (i i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0
+    (progn (wf k (fx* i n) (car xs)) (wh hk i (ref-bf16 (bits (car xs)))) (put-column k hk n (fx+ i 1) (cdr xs)))))
+
+;; Score of query q for key row j. The narrow form rounds the dot product and the scaled score to f32.
+(def- ref-score ((q i64) (k i64) (d i64) (scale f64) (narrow bool) (j i64)) -> f64 !ffi
+  (let ((x (ref-dot q 0 1 k (fx* j d) 1 d 0.0))) (if narrow (r32 (f64* scale (r32 x))) (f64* scale x))))
+;; Largest score over keys j..n-1.
+(def- ref-peak ((q i64) (k i64) (d i64) (scale f64) (narrow bool) (j i64) (n i64) (m f64)) -> f64 !ffi
+  (if (fx>= j n) m
+    (let ((x (ref-score q k d scale narrow j))) (ref-peak q k d scale narrow (fx+ j 1) n (if (f64> x m) x m)))))
+;; Attention of query row q over n key and value rows of width d in f64, for value column c.
+(def- ref-attend ((q i64) (k i64) (v i64) (d i64) (c i64) (scale f64) (narrow bool) (top f64) (j i64) (n i64)
+                  (num f64) (den f64)) -> f64 !ffi
+  (if (fx>= j n) (f64/ num den)
+    (let ((p (c-exp (f64- (ref-score q k d scale narrow j) top))))
+      (ref-attend q k v d c scale narrow top (fx+ j 1) n (f64+ num (f64* p (rf v (fx+ (fx* j d) c)))) (f64+ den p)))))
+
+;; Fills q, k and v rows of width d with values that BF16 also holds. Values of v are positive, so sums keep their
+;; relative precision.
+(def- fill-attention ((q i64) (k i64) (v i64) (n i64)) -> i64 !ffi
+  (progn
+    (fill-half q 0 n (lcg 167)) (fill-half k 0 n (lcg 173)) (fill-half v 0 n (lcg 179))
+    (upto 0 n (lambda ((r i64)) -> i64
+      (let ((i (fx- (fx- n 1) r)))
+        (wb q i (fxshl (rh q i) 16)) (wb k i (fxshl (rh k i) 16)) (wb v i (fxshl (fxand (rh v i) 32767) 16)))))))
+;; Overwrites rows [cut, n) with NaN in even rows and infinity in odd ones.
+(def- poison ((p i64) (d i64) (cut i64) (n i64)) -> i64 !ffi
+  (upto (fx* cut d) (fx* n d) (lambda ((i i64)) -> i64 (wf p i (if (fx= (fxand (fx/ i d) 1) 0) (nan) (inf))))))
+;; Stores f32 values as BF16; every one is exact.
+(def- to-half ((d i64) (x i64) (n i64)) -> i64 !ffi (upto 0 n (lambda ((i i64)) -> i64 (wh d i (ref-bf16 (rb x i))))))
+
+;; Causal paged attention over n tokens: each row matches the f64 model and has the bits of that query alone over its
+;; visible keys. Poisoned later keys leave earlier rows alone.
+(def- causal-paged ((n i64) (d i64)) -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((q (alloc st 0 (list n 1 d))) (k (pool! st d)) (v (pool! st d)) (kp (h/handle k)) (vp (h/handle v)) (cut (fx/ n 2)))
+      (fill-attention (ptr q) (ptr k) (ptr v) (fx* n d))
+      (let ((y (ptr (out-of st "PAGED_ATTN" (paged st q kp vp n n 1 "0.125")))) (one (alloc st 0 (list 1 1 d))))
+        (upto 0 n (lambda ((i i64)) -> i64
+          (let* ((qi (fx+ (ptr q) (fx* (fx* i d) 4))) (m (fx+ i 1)) (top (ref-peak qi (ptr k) d 0.125 nil 0 m (-inf))))
+            (rt/rt-memcpy (ptr one) qi (fx* d 4))
+            (same-words (cat "row " (str i) " against the query alone")
+                        (ptr (out-of st "PAGED_ATTN" (paged st one kp vp 1 m 0 "0.125"))) (fx+ y (fx* (fx* i d) 4)) d)
+            (upto 0 d (lambda ((c i64)) -> i64
+              (lane "causal paged attention" y (fx+ (fx* i d) c)
+                    (ref-attend qi (ptr k) (ptr v) d c 0.125 nil top 0 m 0.0 0.0) 1))))))
+        (poison (ptr k) d (fx+ cut 1) n)
+        (poison (ptr v) d (fx+ cut 1) n)
+        (same-words "rows before a poisoned key" y (ptr (out-of st "PAGED_ATTN" (paged st q kp vp n n 1 "0.125"))) (fx* (fx+ cut 1) d))
+        3)))))
+
+;; The same three checks for the BF16 verb, whose scale is 1/sqrt(d). Its f32 steps stay within one BF16 unit.
+(def- causal-half ((n i64) (d i64)) -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((dt (rt/DT-BF16)) (nd (fx* n d)) (q (ptr (alloc st 0 (list n d)))) (k (ptr (alloc st 0 (list n d))))
+           (v (ptr (alloc st 0 (list n d)))) (hq (alloc st dt (list n d))) (hk (alloc st dt (list n d))) (hv (alloc st dt (list n d)))
+           (scale (r32 (f64/ 1.0 (f64sqrt (f64 d))))) (cut (fx/ n 2))
+           (run (lambda ((c str)) -> i64 (ptr (bf16-op st "CPU_BF16_ATTN" (list (h/handle hq) (h/handle hk) (h/handle hv) c))))))
+      (fill-attention q k v nd)
+      (to-half (ptr hq) q nd) (to-half (ptr hk) k nd) (to-half (ptr hv) v nd)
+      (let ((y (run "1")))
+        (upto 0 n (lambda ((i i64)) -> i64
+          (let* ((qi (fx+ q (fx* (fx* i d) 4))) (m (fx+ i 1)) (top (ref-peak qi k d scale nil 0 m (-inf)))
+                 (oq (alloc st dt (list 1 d))) (ok (alloc st dt (list m d))) (ov (alloc st dt (list m d))))
+            (to-half (ptr oq) qi d) (to-half (ptr ok) k (fx* m d)) (to-half (ptr ov) v (fx* m d))
+            (same-halves "BF16 row against the query alone"
+                         (ptr (bf16-op st "CPU_BF16_ATTN" (list (h/handle oq) (h/handle ok) (h/handle ov)))) (fx+ y (fx* (fx* i d) 2)) d)
+            (upto 0 d (lambda ((c i64)) -> i64
+              (let ((e (fx- (rh y (fx+ (fx* i d) c)) (ref-bf16 (bits (ref-attend qi k v d c scale nil top 0 m 0.0 0.0))))))
+                (h/check "causal BF16 attention" (and (fx<= e 1) (fx>= e -1)))
+                0))))))
+        (upto (fx* (fx+ cut 1) d) nd (lambda ((i i64)) -> i64
+          (let ((w (if (fx= (fxand (fx/ i d) 1) 0) 32704 32640))) (wh (ptr hk) i w) (wh (ptr hv) i w))))
+        (same-halves "BF16 rows before a poisoned key" y (run "1") (fx* (fx+ cut 1) d))
+        3)))))
+
+;; Causal BF16 HSTU over two heads: NaN and infinity in later tokens never reach earlier rows.
+(def- causal-hstu ((n i64)) -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((d 19) (nd (fx* (fx* n 2) d)) (dt (rt/DT-BF16)) (q (alloc st dt (list n 2 d))) (k (alloc st dt (list n 2 d)))
+           (v (alloc st dt (list n 2 d))) (off (ints st '(2) (list 0 n))) (cut (fx/ n 2))
+           (run (lambda () -> i64
+                  (ptr (out-of st "HSTU" (hstu/hstu-fwd-handler st
+                    (append (list (h/handle q) (h/handle k) (h/handle v) (h/handle off) "-1")
+                            (append (toks (list 1 n 2 d n 0)) '("0.5" "1" "1" "0" "0")))))))))
+      (fill-half (ptr q) 0 nd (lcg 181)) (fill-half (ptr k) 0 nd (lcg 191)) (fill-half (ptr v) 0 nd (lcg 193))
+      (let ((clean (run)) (keep (fx* (fx* cut 2) d)))
+        (upto keep nd (lambda ((i i64)) -> i64
+          (let ((w (if (fx= (fxand (fx/ i (fx* 2 d)) 1) 0) 32704 32640))) (wh (ptr q) i w) (wh (ptr k) i w) (wh (ptr v) i w))))
+        (same-halves "HSTU rows before the poison" clean (run) keep))))))
+
+;; Copies n f32 values into a fresh packed vector.
+(def- vec-of ((p i64) (n i64)) -> f32-vec !ffi
+  (let (((v !f32-vec) (f32-vec-make n 0.0))) (vec-fill v p 0 n)))
+(def- vec-fill ((v !f32-vec) (p i64) (i i64) (n i64)) -> !f32-vec !ffi
+  (if (fx>= i n) v (vec-fill (f32-vec-set v i (rf p i)) p (fx+ i 1) n)))
+;; The pure evaluator takes any scale. zero selects zeros, not NaN, for a row whose scores are all -inf.
+(def- pure-sdpa ((q i64) (k i64) (v i64) (sq i64) (sk i64) (d i64) (causal bool) (scale f64) (zero bool)) -> f32-vec !ffi
+  (kern/eval-sdpa-pure (list (vec-of q (fx* sq d)) (vec-of k (fx* sk d)) (vec-of v (fx* sk d)))
+                       (list 1 sq sk d d causal scale zero)))
+;; Requires every output to be NaN, or to be one exact value.
+(def- all-are ((label str) (y f32-vec) (want f64) (i i64) (n i64)) -> i64
+  (if (fx>= i n) 1
+    (let ((g (f32-vec-ref y i)))
+      (if (if (nan? want) (nan? g) (fx= (bits g) (bits want))) (all-are label y want (fx+ i 1) n)
+        (error (cat "FAIL: " label " lane " (str i) ": expected " (str want) ", got " (str g)))))))
+
+;; Scales that leave no finite score. Queries are positive, so the sign of the keys is the sign of every score.
+(def- scale-edges ((sk i64) (d i64)) -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((sq 5) (n (fx* sq d)) (m (fx* sk d)) (q (ptr (alloc st 0 (list sq d)))) (k (ptr (alloc st 0 (list sk d))))
+           (v (ptr (alloc st 0 (list sk d)))) (neg (ptr (alloc st 0 (list sk d))))
+           (run (lambda ((k i64) (scale f64) (zero bool)) -> f32-vec (pure-sdpa q k v sq sk d nil scale zero)))
+           (label (lambda ((s str)) -> str (cat "scale " s " over " (str sk) " keys"))))
+      (upto 0 n (lambda ((i i64)) -> i64 (wf q i (f64 (fx+ 1 (fxand i 3))))))
+      (upto 0 m (lambda ((i i64)) -> i64
+        (progn (wf k i (f64 (fx+ 1 (fxand i 1)))) (wf neg i (f64 (fx- -1 (fxand i 1)))) (wf v i (if (fx< (fx/ i d) (fx/ sk 2)) 2.0 6.0)))))
+      ;; An odd key count gets a middle row of 4, so the mean of the values is exactly 4.
+      (if (fx= (fxand sk 1) 1) (upto (fx* (fx/ sk 2) d) (fx* (fx+ (fx/ sk 2) 1) d) (lambda ((i i64)) -> i64 (wf v i 4.0))) 0)
+      (let ((total (fx+ (fx+ (fx+ (all-are (label "+inf, positive scores") (run k (inf) t) (nan) 0 n)
+                                  (all-are (label "+inf, negative scores, zero rule") (run neg (inf) t) 0.0 0 n))
+                             (fx+ (all-are (label "+inf, negative scores") (run neg (inf) nil) (nan) 0 n)
+                                  (all-are (label "-inf, positive scores, zero rule") (run k (-inf) t) 0.0 0 n)))
+                        (fx+ (fx+ (all-are (label "-inf, negative scores") (run neg (-inf) t) (nan) 0 n)
+                                  (all-are (label "NaN") (run k (nan) t) (nan) 0 n))
+                             (fx+ (scale-zero (label "0") (run k 0.0 t) n) (scale-zero (label "-0") (run neg -0.0 t) n))))))
+        (wf k (fx* (fx- sk 1) d) (inf))
+        (fx+ total (all-are (label "0 with an infinite key") (run k 0.0 t) (nan) 0 n)))))))
+;; A zero scale averages the values. The stored weights are 1/n in f32, so the mean may move by one unit.
+(def- scale-zero ((label str) (y f32-vec) (n i64)) -> i64 (progn (scale-zero-from label y 0 n) 1))
+(def- scale-zero-from ((label str) (y f32-vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n) 0
+    (let ((e (fx- (bits (f32-vec-ref y i)) (bits 4.0))))
+      (h/check label (and (fx<= e 1) (fx>= e -2)))
+      (scale-zero-from label y (fx+ i 1) n))))
+
+;; The evaluator scores four rows at a time. Each causal row still has the bits of its query alone. Its scores and
+;; weights are f32, so a result may move by a few units.
+(def- causal-pure ((n i64) (d i64)) -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((q (ptr (alloc st 0 (list n d)))) (k (ptr (alloc st 0 (list n d)))) (v (ptr (alloc st 0 (list n d)))))
+      (fill-attention q k v (fx* n d))
+      (let ((y (pure-sdpa q k v n n d t 0.125 t)))
+        (upto 0 n (lambda ((i i64)) -> i64
+          (let* ((qi (fx+ q (fx* (fx* i d) 4))) (m (fx+ i 1)) (one (pure-sdpa qi k v 1 m d nil 0.125 t))
+                 (top (ref-peak qi k d 0.125 t 0 m (-inf))))
+            (upto 0 d (lambda ((c i64)) -> i64
+              (let ((g (bits (f32-vec-ref y (fx+ (fx* i d) c)))) (w (bits (ref-attend qi k v d c 0.125 t top 0 m 0.0 0.0))))
+                (h/same "evaluator row against the query alone" (bits (f32-vec-ref one c)) g)
+                (h/check "evaluator row against f64" (and (fx<= (fx- g w) 3) (fx>= (fx- g w) -3)))
+                0))))))
+        2)))))
+
+;; Requires every score to be the scale times its finished sum, or +0 for a zero scale.
+(def- check-scores ((label str) (m i64) (n i64) (k i64) (scale f64) (a i64) (b i64) (c i64)) -> i64 !ffi
+  (progn
+    (upto 0 (fx* m n) (lambda ((i i64)) -> i64
+      (lane (cat label " with scale " (str scale) ", " (str m) "x" (str n)) c i
+            (if (f64= scale 0.0) 0.0 (f64* scale (ref-cell nil t m n k a b (fx/ i n) (fxmod i n)))) 0)))
+    1))
+;; One scale through the serial kernel and through every pool.
+(def- score-pass ((pools (list Crew)) (m i64) (n i64) (k i64) (scale f64) (a i64) (b i64) (c i64)) -> i64 (!actors !ffi !try)
+  (progn
+    (canaries c (fx* m n))
+    (sk/simd-gemm-f32 nil t m n k scale a k b k 0.0 c n)
+    (over pools (lambda ((p Crew)) -> i64
+      (progn
+        (canaries c (fx* m n))
+        (let ((r (mt/mt-gemm-f32 (crew-pool p) nil t m n k scale a k b k 0.0 c n)))
+          ;; Small products stay on one thread by design. The large one must use every thread.
+          (if (fx> m 256) (spread "scores" p r) (progn (h/ok "scores" r) 0)))
+        (check-scores "pooled scores" m n k scale a b c)))
+      (check-scores "scores" m n k scale a b c))))
+;; Attention scores with a nonfinite factor: infinity times a zero sum is NaN, and all other cells are infinite. A zero
+;; factor gives +0 without reading operands that hold NaN.
+(def- scaled-scores ((pools (list Crew)) (m i64) (n i64)) -> i64 (!actors !ffi !try)
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((k 5) (a (ptr (alloc st 0 (list m k)))) (b (ptr (alloc st 0 (list n k)))) (c (ptr (alloc st 0 (list m n)))))
+      (upto 0 (fx* m k) (lambda ((i i64)) -> i64 (wf a i (if (and (fx> m 1) (fx< i k)) 0.0 (f64 (fx+ 1 (fxand i 7)))))))
+      (upto 0 (fx* n k) (lambda ((i i64)) -> i64 (wf b i (f64 (fx+ 1 (fxand i 3))))))
+      (let ((r (fx+ (score-pass pools m n k (inf) a b c)
+                    (fx+ (score-pass pools m n k (-inf) a b c) (score-pass pools m n k (nan) a b c)))))
+        (upto 0 (fx* m k) (lambda ((i i64)) -> i64 (wf a i (nan))))
+        (fx+ r (score-pass pools m n k 0.0 a b c)))))))
+
+;; LayerNorm rows whose mean is exactly 0 at 1e20, whose values are all the largest finite f32, and that hold one NaN.
+(def- layer-edges ((d i64)) -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let ((x (alloc st 0 (list 3 d))) (w (alloc st 0 (list d))) (y2 (ptr (alloc st 0 (list 3 d)))))
+      (upto 0 d (lambda ((i i64)) -> i64
+        (progn (wf (ptr w) i 1.0) (wf (ptr x) i (if (fx= (fxand i 1) 0) 1.0e20 -1.0e20)) (wb (ptr x) (fx+ d i) 2139095039)
+               (wf (ptr x) (fx+ (fx* 2 d) i) (if (fx= i (fx- d 1)) (nan) 1.0)))))
+      (let ((y (ptr (tq-op st "LAYERNORM_FWD" (list (h/handle x) (h/handle w) "none" "3" (str d) "0.00001")))))
+        (upto 0 3 (lambda ((r i64)) -> i64
+          (sk/simd-layernorm-f32 (fx+ y2 (fx* (fx* r d) 4)) (fx+ (ptr x) (fx* (fx* r d) 4)) 0 0 d 0.00001)))
+        (each (list y y2) (lambda ((p i64)) -> i64
+          (progn
+            (upto 0 d (lambda ((i i64)) -> i64
+              (progn
+                (lane "LayerNorm of 1e20" p i (if (fx= (fxand i 1) 0) 1.0 -1.0) 1)
+                (lane "LayerNorm of a constant row" p (fx+ d i) 0.0 0)
+                (lane "LayerNorm of a NaN row" p (fx+ (fx* 2 d) i) (nan) 0))))
+            3)) 0))))))
+
+;; Every attention group that needs no pool.
+(def- attention-suite () -> i64 (!io !ffi)
+  (let* ((n1 (fx+ (golden-softmax (new-ends nil) (GOLDEN) 0) (golden-softmax (new-ends t) (GOLDEN) 0))) (n2 (golden-attention (GOLDEN) 0))
+         (n3 (fx+ (each '(1 5 17 33 65) (lambda ((n i64)) -> i64 (causal-paged n 17)) 0)
+                  (each '(1 5 17 33 65) (lambda ((n i64)) -> i64 (fx+ (causal-half n 17) (causal-pure n 17))) 0)))
+         (n4 (each '(17 31 33 65) causal-hstu 0))
+         (n5 (each '(1 3 7 17 33 65) (lambda ((n i64)) -> i64 (scale-edges n 17)) 0))
+         (n6 (fx+ (layer-edges 20) (layer-edges 34)))
+         (n7 (with-state (lambda ((st rt/RtState)) -> i64
+               (let ((q (alloc st 0 '(1 1 1))) (k (h/handle (pool! st 1))) (v (h/handle (pool! st 1))))
+                 (h/rejects "infinite scale" (paged st q k v 1 1 0 "inf") "NON_FINITE" "finite")
+                 (h/rejects "zero scale" (paged st q k v 1 1 0 "0") "BAD_ARGS" "parameters")
+                 2)))))
+    (print (cat "[PASS] attention: " (str n1) " exact softmax rows, " (str n2) " exact weight rows, " (str n3)
+                " causal and solo-row, " (str n4) " HSTU, " (str n5) " scale, " (str n6) " LayerNorm and " (str n7) " refusal cases"))
+    (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ n5 (fx+ n6 n7)))))
+
+;; ---- Trap children ----
+
+;; True under Valgrind, which does not deliver these exceptions.
+(def- valgrind? () -> bool !ffi (s/contains (or (ffi-read-cstr (c-getenv "LD_PRELOAD") 65536) "") "/vgpreload_"))
+;; Invalid and overflow, with divide by zero on request. The bits differ between the two architectures.
+(def- trap-mask ((host str) (zero bool)) -> i64
+  (cond
+    ((s/starts-with host "aarch64") (if zero 7 5))
+    (zero 13)
+    (t 9)))
+
+;; Turns core dumps off in a child that may die by a signal. A core pattern that is a pipe ignores the size limit, so
+;; the child also gives up being dumpable.
+(def- no-core! ((zeros i64)) -> bool !ffi (and (fx= (c-setrlimit 4 zeros) 0) (fx= (c-prctl 4 0) 0)))
+;; Requires fork to have worked. Otherwise waitpid would get -1 and could report another child, or none, as this one.
+(def- forked ((pid i64)) -> i64 (progn (h/check (cat "fork a child: got " (str pid)) (fx> pid 0)) pid))
+
+;; Waits once for a child: its pid, or minus errno.
+(def- wait-once ((pid i64) (status i64)) -> i64 !ffi
+  (let* ((e (c-errno)) (r (c-waitpid pid status 0))) (if (fx= r -1) (fx- 0 (ffi-read-i32 e 0)) r)))
+;; Most waits in a row that signals may interrupt, and most signal stops of a traced child within one resume.
+(def- LIMIT () -> i64 1024)
+;; Calls wait until a signal does not interrupt it (EINTR, 4), at most left times, and returns its last result.
+(def- (uninterrupted !e) ((wait (fn () i64 !e)) (left i64)) -> i64 !e
+  (let ((r (wait))) (if (and (fx= r -4) (fx> left 1)) (uninterrupted wait (fx- left 1)) r)))
+;; Waits for a child to end, or to stop if it is traced, however often signals interrupt the wait up to the limit.
+(def- reap-child-retry! ((pid i64) (status i64)) -> i64 !ffi
+  (uninterrupted (lambda () -> i64 (wait-once pid status)) (LIMIT)))
+;; Kills and reaps a child that a failure would leave behind, and says how that went.
+(def- end-child! ((pid i64) (status i64)) -> str !ffi
+  (if (and (fx= (c-kill pid 9) 0)
+        (fx= (reap-child-retry! pid status) pid)
+        (fx= (fxand (ffi-read-i32 status 0) 127) 9))
+    "killed and reaped"
+    "not reaped"))
+
+;; Ends a child unless it is already reaped, and says how that went.
+(def- gone! ((pid i64) (status i64)) -> str !ffi
+  (let ((r (c-waitpid pid status 1)))
+    (if (or (fx= r 0) (and (fx= r pid) (fx= (fxand (ffi-read-i32 status 0) 255) 127))) (end-child! pid status) "already reaped")))
+;; Runs checks on a child. If one fails, the child is ended before the error goes on, so none is left behind.
+(def- kept ((pid i64) (status i64) (f (fn () i64 (!ffi !try)))) -> i64 (!ffi !try)
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'err) (error (cat (str (at r 1)) "; child after the failure: " (gone! pid status))) (at r 1))))
+;; Blocks (how 0) or unblocks (how 1) one signal and stores the mask before that at old, unless old is 0. A process
+;; inherits the mask of the one that started it, so a test that needs a signal cannot assume that it gets through.
+(def- mask-signal! ((how i64) (sig i64) (old i64)) -> i64 !ffi
+  (let ((set (spot (arena 128 nil) 128)) (bit (fx- sig 1)))
+    (wb set (fx/ bit 32) (fxshl 1 (fxand bit 31)))
+    (h/check "change the signal mask" (fx= (c-sigprocmask how set old) 0))
+    0))
+
+;; Runs f in a child with the exceptions of mask unmasked, unless arm is 0, and returns the wait status. A trap kills
+;; the child, so its status is the signal number 8, and a failed check gives a nonzero exit code.
+(def- (in-child !e) ((arm i64) (mask i64) (f (fn () i64 !e))) -> i64 (!e !ffi)
+  (let* ((status (spot (arena 16 nil) 16)) (pid (c-fork)))
+    (if (fx= pid 0)
+      (progn
+        (if (no-core! status) nil (c-exit 3))
+        (if (and (not (= arm 0)) (fx< (call-c-fn (c-fn (i32) -> i32) arm mask) 0)) (c-exit 3) nil)
+        (f)
+        (c-exit 0)
+        0)
+      (progn (h/check "wait for the child" (fx= (forked pid) (reap-child-retry! pid status))) (ffi-read-i32 status 0)))))
+;; Requires f to finish without a trap.
+(def- (quiet !e) ((arm i64) (mask i64) (label str) (f (fn () i64 !e))) -> i64 (!e !ffi)
+  (let ((status (in-child arm mask f)))
+    (h/check (cat label (if (fx= (fxand status 127) 8) " raised a trapped FP exception" (cat " ended with status " (str status)))) (fx= status 0))
+    1))
+;; Requires f to be stopped by SIGFPE without a core dump (bit 7), which proves that the traps are live.
+(def- (caught !e) ((arm i64) (mask i64) (label str) (f (fn () i64 !e))) -> i64 (!e !ffi)
+  (progn (h/same (cat "control: " label) 8 (fxand (in-child arm mask f) 255)) 1))
+;; Requires a read of the word before a leading guard's buffer, and of the word after a trailing one's, to end a child.
+(def- guard-suite () -> i64 (!io !ffi)
+  (let* ((lead (spot (arena 12 t) 12)) (trail (spot (arena 12 nil) 12)) (out (spot (arena 4 nil) 4))
+         (read (lambda ((p i64) (i i64)) -> i64 (in-child 0 0 (lambda () -> i64 (wb out 0 (rb p i)))))))
+    (h/same "guard control: reads inside the buffers" '(0 0 0 0)
+            (list (read lead 0) (read lead 2) (read trail 0) (read trail 2)))
+    (h/same "guard control: a read before the first word" 11 (fxand (read lead -1) 255))
+    (h/same "guard control: a read after the last word" 11 (fxand (read trail 3) 255))
+    (print "[PASS] guards: reads one word outside either end of a buffer stop the process")
+    2))
+;; Resumes a stopped child with ptrace request 7 (run) or 9 (step), delivers signal sig to it unless that is 0, and
+;; returns the wait status of its end or of its next stop by SIGTRAP (5) or SIGSTOP (19). A stop by any other signal,
+;; such as SIGWINCH, is not an end: the signal goes on to the child. After left such stops the next one ends the child
+;; and is an error, so a stream of signals cannot hold the trace at one instruction forever.
+(def- resume-within! ((pid i64) (status i64) (request i64) (sig i64) (left i64)) -> i64 !ffi
+  (progn
+    (h/check "resume the traced child" (and (fx= (c-ptrace request pid 0 sig) 0) (fx= (reap-child-retry! pid status) pid)))
+    (let* ((how (ffi-read-i32 status 0))
+           (next (fxshr how 8)))
+      (cond
+        ((or (not (fx= (fxand how 255) 127)) (fx= next 5) (fx= next 19)) how)
+        ((fx> left 0) (resume-within! pid status request next (fx- left 1)))
+        (t (error (cat "FAIL: ptrace signal-stop limit exceeded: more than " (str (LIMIT)) " stops in one resume, the last by signal "
+                       (str next) ", and the child was " (end-child! pid status))))))))
+(def- resume! ((pid i64) (status i64) (request i64) (sig i64)) -> i64 !ffi (resume-within! pid status request sig (LIMIT)))
+;; Kills the traced child with the kernel when this process ends (PTRACE_O_EXITKILL). If that is refused, kills and
+;; reaps the child before failing, so no stopped child is left behind.
+(def- tie! ((pid i64) (status i64)) -> i64 !ffi
+  (if (fx= (c-ptrace 16896 pid 0 1048576) 0) 0
+    (error (cat "FAIL: tie the traced child to this process: refused, and the child was " (end-child! pid status)))))
+;; Forks a traced child that stops itself, runs f, stops itself again and exits. Returns its pid at the first of these
+;; stops, or 0 when the host refuses tracing. The child is in a process group of its own, so a signal to the group of
+;; this process, such as SIGWINCH when the terminal is resized, does not stop it.
+(def- start-traced ((status i64) (f (fn () i64 !ffi))) -> i64 !ffi
+  (let* ((parent-pid (c-getpid)) (pid (c-fork)))
+    (if (fx= pid 0)
+      (progn
+        ;; Until tie!, the parent's death must kill the child: PR_SET_PDEATHSIG (1), SIGKILL (9). It may have died already.
+        (if (fx< (c-prctl 1 9) 0) (c-exit 4) nil)
+        (if (not (fx= (c-getppid) parent-pid)) (c-exit 1) nil)
+        (if (fx< (c-setpgid 0 0) 0) (c-exit 3) nil)
+        (if (fx< (c-ptrace 0 0 0 0) 0) (c-exit 4) nil)
+        (c-raise 19)
+        (f)
+        (c-raise 19)
+        (c-exit 0)
+        0)
+      (progn
+        (h/check "wait for the traced child" (fx= (forked pid) (reap-child-retry! pid status)))
+        (if (fx= (ffi-read-i32 status 0) 1024) 0
+          (let ((first (ffi-read-i32 status 0)))
+            (h/check (cat "stop the traced child: status " (str first)) (fx= (fxand first 255) 127))
+            (tie! pid status)
+            ;; Another signal can stop the child before its own SIGSTOP does.
+            (let ((stop (if (fx= first 4991) first (resume! pid status 7 (fxshr first 8)))))
+              (if (fx= stop 4991) pid
+                (error (cat "FAIL: first stop of the traced child: status " (str stop) "; child: " (gone! pid status)))))))))))
+
+;; Message of the error that f must raise.
+(def- failure ((label str) (f (fn () i64 !ffi))) -> str (!ffi !try)
+  (let ((r (xa-try f))) (h/check (cat label ": expected an error") (eq (at r 0) 'err)) (str (at r 1))))
+;; Requires a reaped child: status is its end and no such child is left (ECHILD, 10).
+(def- reaped ((label str) (pid i64) (status i64) (want i64)) -> i64 !ffi
+  (progn (h/same (cat label ": wait status") want (ffi-read-i32 status 0))
+         (h/same (cat label ": a second wait") -10 (wait-once pid status)) 1))
+;; Forks a child that runs f and exits with its result.
+(def- child-of ((f (fn () i64 !ffi))) -> i64 !ffi
+  (let ((pid (c-fork))) (if (fx= pid 0) (progn (c-exit (f)) 0) (forked pid))))
+
+;; Waits that signals interrupt: two made-up interruptions before a real wait, interruptions without end, and SIGUSR1
+;; (10) from two children: one goes on until it has interrupted three waits, one sends 50. The handler is abs. The
+;; signal is let through only while the handler is set, and then the mask is as before.
+(def- wait-retries () -> i64 (!ffi !try)
+  (let* ((status (spot (arena 16 nil) 16)) (calls (spot (arena 4 nil) 4)) (cut (c-mmap 0 4096 3 33 -1 0)) (me (c-getpid))
+         (old (spot (arena 128 nil) 128)) (_ (h/check "map a shared counter" (fx> cut 0))) (quick (child-of (lambda () -> i64 7))))
+    (kept quick status (lambda () -> i64 (progn
+      (h/same "wait after two interruptions" quick
+              (uninterrupted (lambda () -> i64 (progn (wb calls 0 (fx+ (rb calls 0) 1)) (if (fx< (rb calls 0) 3) -4 (wait-once quick status)))) 8))
+      (h/same "waits up to the one that reaps" 3 (rb calls 0))
+      (reaped "made-up interruptions" quick status 1792))))
+    (wb calls 0 0)
+    (h/same "wait that is always interrupted" -4
+            (uninterrupted (lambda () -> i64 (progn (wb calls 0 (fx+ (rb calls 0) 1)) -4)) (LIMIT)))
+    (h/same "waits up to the limit" (LIMIT) (rb calls 0))
+    (h/check "handle SIGUSR1 without restarting calls"
+             (and (not (= (c-signal 10 (c-dlsym 0 "abs")) -1)) (fx= (c-siginterrupt 10 1) 0)))
+    (mask-signal! 1 10 old)
+    (let ((pid (child-of (lambda () -> i64 (progn
+                 (upto 0 10000 (lambda ((i i64)) -> i64
+                   (progn (if (fx>= (rb cut 0) 3) (c-exit 7) nil) (c-kill me 10) (c-usleep 1000) 0)))
+                 8)))))
+      (kept pid status (lambda () -> i64 (progn
+        (h/same "wait that signals interrupt" pid
+                (uninterrupted (lambda () -> i64 (let ((r (wait-once pid status))) (if (fx= r -4) (wb cut 0 (fx+ (rb cut 0) 1)) 0) r)) (LIMIT)))
+        (h/check "three waits ended with EINTR" (fx>= (rb cut 0) 3))
+        (reaped "real interruptions" pid status 1792)))))
+    (let ((pid (child-of (lambda () -> i64 (progn
+                 (upto 0 50 (lambda ((i i64)) -> i64 (progn (c-kill me 10) (c-usleep 1000) 0)))
+                 7)))))
+      (kept pid status (lambda () -> i64 (progn
+        (h/same "reap through 50 signals" pid (reap-child-retry! pid status))
+        (reaped "50 signals" pid status 1792)))))
+    (h/check "restore the signal mask" (fx= (c-sigprocmask 2 old 0) 0))
+    (c-siginterrupt 10 0)
+    (c-signal 10 0)
+    4))
+;; A child that is not traced cannot be tied: the failure must come after it is killed (9) and reaped.
+(def- tie-refused () -> i64 (!ffi !try)
+  (let* ((status (spot (arena 16 nil) 16)) (pid (child-of (lambda () -> i64 (progn (c-usleep 60000000) 0))))
+         (why (failure "tie a child that is not traced" (lambda () -> i64 (tie! pid status)))))
+    (h/check (cat "untied child: " why) (s/contains why "refused, and the child was killed and reaped"))
+    (reaped "untied child" pid status 9)))
+;; Requires go to end the trace of a child with too many signal stops, and the child with it.
+(def- over-limit ((label str) (pid i64) (status i64) (go (fn () i64 !ffi))) -> i64 (!ffi !try)
+  (kept pid status (lambda () -> i64
+    (let ((why (failure (cat label ": one signal stop too many") go)))
+      (h/check (cat label ": " why) (and (s/contains why "ptrace signal-stop limit exceeded") (s/contains why "killed and reaped")))
+      (reaped (cat label ": child over the limit") pid status 9)))))
+;; Raises SIGWINCH (28) n times in a traced child, which first lets it through.
+(def- winch-child ((status i64) (n i64)) -> i64 !ffi
+  (start-traced status (lambda () -> i64
+    (progn (mask-signal! 1 28 0) (upto 0 n (lambda ((i i64)) -> i64 (c-raise 28)))))))
+;; Queues n realtime signals (40), which the child ignores, behind a mask, stops, and lets them all through at once.
+;; They then arrive within one single step. A child that cannot queue them exits with 5.
+(def- queue-child ((status i64) (n i64)) -> i64 !ffi
+  (start-traced status (lambda () -> i64
+    (progn
+      (c-signal 40 1)
+      (mask-signal! 0 40 0)
+      (upto 0 n (lambda ((i i64)) -> i64 (if (fx= (c-raise 40) 0) 0 (progn (c-exit 5) 0))))
+      (c-raise 19)
+      (mask-signal! 1 40 0)))))
+;; Single-steps a child that has queued its signals to its last SIGSTOP. The empty code range counts nothing.
+(def- step-through ((pid i64) (status i64)) -> i64 !ffi (progn (steps pid status 0 0 0 0 0) 0))
+;; Signal stops within one single step: one more than the limit is an error, and few pass.
+(def- step-limit ((status i64) (few i64)) -> i64 (!io !ffi !try)
+  (let* ((high (queue-child status (fx+ (LIMIT) 1)))
+         (ready (kept high status (lambda () -> i64
+           (let ((how (resume! high status 7 0)))
+             (h/check (cat "queue signals over the limit: status " (str how)) (or (fx= how 4991) (fx= how 1280)))
+             how)))))
+    (if (fx= ready 1280) (progn (print "[SKIP] signal-stop limit of a single step: too few queued signals allowed") 0)
+      (let ((n (over-limit "step" high status (lambda () -> i64 (step-through high status)))) (low (queue-child status few)))
+        (fx+ n (kept low status (lambda () -> i64 (progn
+          (h/same "queue a few signals" 4991 (resume! low status 7 0))
+          (step-through low status)
+          (h/same "end after a few signal stops in one step" 0 (resume! low status 7 0))
+          1))))))))
+;; Signal stops while a child runs, and then while it is stepped: 64 pass, and one more than the limit is an error.
+;; The passing count is far below the limit, so a stray signal cannot change the result.
+(def- stop-limit () -> i64 (!io !ffi !try)
+  (let* ((status (spot (arena 16 nil) 16)) (few 64) (low (if (valgrind?) 0 (winch-child status few))))
+    (if (fx= low 0) (progn (print "[SKIP] signal-stop limit: ptrace not usable") 0)
+      (let* ((n (kept low status (lambda () -> i64 (progn
+               (h/same "process group of the traced child" low (c-getpgid low))
+               (h/same "run through a few signal stops" 4991 (resume! low status 7 0))
+               (h/same "end after a few signal stops" 0 (resume! low status 7 0))
+               1))))
+             (high (winch-child status (fx+ (LIMIT) 1))))
+        (fx+ (fx+ n (over-limit "run" high status (lambda () -> i64 (resume! high status 7 0)))) (step-limit status few))))))
+(def- wait-suite () -> i64 (!io !ffi !try)
+  (let ((n (fx+ (wait-retries) (fx+ (tie-refused) (stop-limit)))))
+    (print (cat "[PASS] child processes: " (str n) " cases of interrupted waits, a refused tie and too many signal stops"))
+    n))
+;; Address of glibc feenableexcept, or 0 when it is missing, under Valgrind, or on a CPU that cannot unmask exceptions.
+(def- trap-arm ((mask i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "feenableexcept")))
+    (if (or (= f 0) (valgrind?) (fx= (in-child f mask (lambda () -> i64 0)) 768)) 0 f)))
+
+;; ---- 4. ISA ----
+
+;; One loaded copy of the kernels, with the address range of its code.
+(struct Isa (name str) (narrow i64) (widen i64) (narrow16 i64) (widen16 i64) (binary i64) (unary i64) (stats i64) (peak i64)
+  (text i64) (text-end i64))
+
+;; Resolves a kernel.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name))) (h/check (cat "kernel " name) (not (= f 0))) f))
+
+;; Value of the hexadecimal digits of s from i on.
+(def- hex ((s str) (i i64) (acc i64)) -> i64
+  (let ((c (if (fx< i (len s)) (byte s i) 0)))
+    (cond ((and (fx> c 47) (fx< c 58)) (hex s (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48))))
+          ((and (fx> c 96) (fx< c 103)) (hex s (fx+ i 1) (fx+ (fx* acc 16) (fx- c 87))))
+          (t acc))))
+;; Executable address range of one mapped file, from the lines of /proc/self/maps.
+(def- text-range ((path str) (lines (list str))) -> (pair i64 i64)
+  (cond ((null lines) (error (cat "FAIL: no executable mapping of " path)))
+        ((and (s/ends-with (car lines) path) (s/contains (car lines) " r-xp "))
+         (cons (hex (car lines) 0 0) (hex (car lines) (fx+ (s/index-of (car lines) "-") 1) 0)))
+        (t (text-range path (cdr lines)))))
+
+;; Refuses AVX-512 to the libraries loaded from here on, or allows it.
+(def- refuse! ((off bool)) -> i64 !ffi (if off (c-setenv "ALIEN_NO_AVX512" "1" 1) (c-unsetenv "ALIEN_NO_AVX512")))
+
+;; Loads one library file under the current setting. Each of its two objects reads the variable at its first dispatch
+;; and keeps the answer. v512_argmax_f32 does not dispatch below 16 elements, so 32 are needed to fix the answer.
+(def- load-tier ((dir str) (file str)) -> Isa (!fs-ro !ffi)
+  (let* ((path (cat dir file)) (lib (c-dlopen path 2)) (p (spot (arena 132 nil) 132)))
+    (h/check (cat "load " path) (not (= lib 0)))
+    (h/same "priming call" 0
+            (call-c-fn (c-fn (c-ptr i64 i64 c-ptr) -> i64) (entry lib "v512_argmax_f32") p 32 32 (fx+ p 128)))
+    (let ((has (call-c-fn (c-fn () -> i64) (entry lib "v512_elem_has_avx512")))
+          (text (text-range file (s/split-lines (read-file "/proc/self/maps")))))
+      (make-isa (if (fx= has 1) "AVX-512" "fallback")
+                (entry lib "v512_f32_to_bf16_rne") (entry lib "v512_bf16_to_f32") (entry lib "v512_f32_to_f16_rne")
+                (entry lib "v512_f16_to_f32") (entry lib "v512_binary_f32") (entry lib "v512_unary_f32")
+                (entry lib "v512_masked_softmax_stats_f32") (entry lib "v512_argmax_f32") (car text) (cdr text)))))
+
+;; Single-steps a stopped child to its next SIGSTOP. Of the instructions it runs in [lo, hi), counts all, those with an
+;; EVEX prefix (first byte 0x62, which 64-bit code uses for nothing else), and those of them with 512-bit operands.
+(def- steps ((pid i64) (status i64) (lo i64) (hi i64) (all i64) (evex i64) (wide i64)) -> (list i64) !ffi
+  (let ((how (resume! pid status 9 0)))
+    (cond
+      ((fx= how 4991) (list all evex wide))
+      ((not (fx= how 1407)) (error (cat "FAIL: traced child ended with status " (str how))))
+      (t
+       ;; Offset 128 of the user area is the instruction pointer. The parent maps the same code at the same address.
+       (let ((ip (c-ptrace 3 pid 128 0)))
+         (if (or (fx< ip lo) (fx>= ip hi)) (steps pid status lo hi all evex wide)
+           (let* ((e (fx= (ffi-read-u8 ip 0) 98)) (w (and e (fx= (fxand (ffi-read-u8 ip 3) 96) 64))))
+             (steps pid status lo hi (fx+ all 1) (if e (fx+ evex 1) evex) (if w (fx+ wide 1) wide)))))))))
+;; Counts the instructions of one kernel call in a traced child, or returns nil when the host refuses tracing.
+(def- traced ((z Isa) (f (fn () i64 !ffi))) -> (? (list i64)) !ffi
+  (let* ((status (spot (arena 16 nil) 16)) (pid (start-traced status f)))
+    (if (fx= pid 0) nil
+      (let ((r (steps pid status (isa-text z) (isa-text-end z) 0 0 0)))
+        (h/same "status of the traced child" 0 (resume! pid status 7 0))
+        r))))
+;; Requires a call over n elements to have run the code of its tier: at least one 512-bit instruction for each 16
+;; lanes, or no EVEX instruction at all.
+(def- on-path ((z Isa) (label str) (n i64) (f (fn () i64 !ffi))) -> i64 !ffi
+  (let ((r (traced z f)) (wide (equal (isa-name z) "AVX-512")))
+    (h/check (cat "tracing of " label " was refused after it had worked") (not (null r)))
+    (h/check (cat (isa-name z) " tier ran the wrong code for " label ", n=" (str n) ": of " (str (nth 0 r)) " instructions, "
+                  (str (nth 1 r)) " were EVEX and " (str (nth 2 r)) " were 512-bit")
+             (if wide (fx>= (nth 2 r) (fx/ (fx+ n 15) 16)) (and (fx> (nth 0 r) n) (fx= (nth 1 r) 0))))
+    1))
+;; Every dispatching kernel of one tier at one length. The half conversions run the same 128-bit code on both tiers.
+(def- tier-path ((g Ends) (z Isa) (n i64)) -> i64 !ffi
+  (let ((a (spot (ends-a g) (fx* n 4))) (b (spot (ends-b g) (fx* n 4))) (y (spot (ends-c g) (fx* n 4))) (w (spot (ends-w g) 4)))
+    (fill-unit a 0 n (lcg 229))
+    (fill-unit b 0 n (lcg 233))
+    (fx+
+      (fx+ (each '(0 1 2 3 4 5) (lambda ((op i64)) -> i64
+             (on-path z (cat "binary " (str op)) n (lambda () -> i64
+               (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64) -> i64) (isa-binary z) op y a b n)))) 0)
+           (each '(0 1 2 3 4 5 6) (lambda ((op i64)) -> i64
+             (on-path z (cat "unary " (str op)) n (lambda () -> i64
+               (call-c-fn (c-fn (i64 c-ptr c-ptr i64 f32 f32) -> i64) (isa-unary z) op y a n -1.0 1.0)))) 0))
+      (fx+ (on-path z "masked logits" n (lambda () -> i64 (mask-row z a b (fx/ (fx+ n 15) 16) y w n)))
+           (if (fx< n 16) 0
+             (on-path z "argmax" n (lambda () -> i64
+               (call-c-fn (c-fn (c-ptr i64 i64 c-ptr) -> i64) (isa-peak z) a n n w))))))))
+
+;; Element of a binary kernel: 0 add, 1 sub, 2 mul, 3 div, 4 min, 5 max. Extrema order -0 below +0.
+(def- ref-binary ((op i64) (x f64) (y f64)) -> f64
+  (case op
+    (0 (f64+ x y))
+    (1 (f64- x y))
+    (2 (f64* x y))
+    (3 (f64/ x y))
+    (4 (cond ((or (nan? x) (nan? y)) (nan)) ((f64= x y) (if (fx> (bits x) 2147483647) x y)) ((f64< x y) x) (t y)))
+    (else (cond ((or (nan? x) (nan? y)) (nan)) ((f64= x y) (if (fx> (bits x) 2147483647) y x)) ((f64> x y) x) (t y)))))
+;; Element of a unary kernel on raw bits: 0 abs, 1 neg, 2 relu, 4 clamp to [-1, 100].
+(def- ref-unary ((op i64) (u i64)) -> i64
+  (let ((x (f32-bits->f64 u)))
+    (case op
+      (0 (fxand u 2147483647))
+      (1 (fxxor u 2147483648))
+      (2 (bits (ref-relu u)))
+      (else (cond ((nan-bits? u) 2143289344) ((f64< x -1.0) 3212836864) ((f64> x 100.0) 1120403456) (t u))))))
+
+;; Inputs of length n that end at guard pages: the edge vector read from both ends, or random bits.
+(def- edge-fill ((x i64) (y i64) (n i64)) -> i64 !ffi
+  (upto 0 n (lambda ((i i64)) -> i64
+    (progn (wb x i (nth (fxmod (fx+ i n) 19) (EDGES)))
+           (wb y i (nth (fxmod (fx* (fx+ i 3) 7) 19) (EDGES)))))))
+
+;; Random bits with zeros of both signs in the first and last lanes, in either operand order.
+(def- random-fill ((x i64) (y i64) (n i64)) -> i64 !ffi
+  (progn
+    (fill-bits x 0 n (lcg (fx+ n 197))) (fill-bits y 0 n (lcg (fx+ n 199)))
+    (wb x (fx- n 1) 2147483648) (wb y (fx- n 1) 0)
+    (wb x 0 0) (wb y 0 2147483648)))
+
+;; Binary and unary kernels of one tier at one length. Each f64 result rounds once more to f32, which is exact for
+;; these four operations.
+(def- tier-elem ((g Ends) (z Isa) (n i64) (random bool)) -> i64 !ffi
+  (let ((a (spot (ends-a g) (fx* n 4))) (b (spot (ends-b g) (fx* n 4))) (label (cat (isa-name z) " n=" (str n) " op ")))
+    (if random (random-fill a b n) (edge-fill a b n))
+    (fx+
+      (each '(0 1 2 3 4 5) (lambda ((op i64)) -> i64
+        (let ((y (fresh (ends-c g) n)))
+          (h/same "binary status" 0 (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64) -> i64) (isa-binary z) op y a b n))
+          (upto 0 n (lambda ((i i64)) -> i64 (lane (cat label "binary " (str op)) y i (ref-binary op (rf a i) (rf b i)) 0)))
+          (unmoved label (ends-c g) n)
+          1)) 0)
+      (each '(0 1 2 4) (lambda ((op i64)) -> i64
+        (let ((y (fresh (ends-c g) n)))
+          (h/same "unary status" 0 (call-c-fn (c-fn (i64 c-ptr c-ptr i64 f32 f32) -> i64) (isa-unary z) op y a n -1.0 100.0))
+          (upto 0 n (lambda ((i i64)) -> i64
+            (if (fx= (rb y i) (ref-unary op (rb a i))) 0
+              (error (cat "FAIL: " label "unary " (str op) " lane " (str i) " of bits " (str (rb a i)) ": " (str (rb y i)))))))
+          (unmoved label (ends-c g) n)
+          1)) 0))))
+
+;; Half conversions of one tier at one length.
+(def- tier-half ((g Ends) (z Isa) (n i64)) -> i64 !ffi
+  (let* ((x (spot (ends-a g) (fx* n 4))) (hp (spot (ends-b g) (fx* n 2))) (y (fresh (ends-c g) n))
+         (cast (lambda ((f i64) (d i64) (s i64)) -> i64
+                 (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) f d n s n n))))
+    (upto 0 n (lambda ((i i64)) -> i64 (wb x i (tie-word (fx+ i (fx* n 5))))))
+    (h/same "BF16 status" 0 (fx+ (cast (isa-narrow z) hp x) (cast (isa-widen z) y hp)))
+    (upto 0 n (lambda ((i i64)) -> i64
+      (progn (h/same (cat (isa-name z) " BF16 narrow") (ref-bf16 (rb x i)) (rh hp i))
+             (h/same (cat (isa-name z) " BF16 widen") (fxshl (rh hp i) 16) (rb y i)) 0)))
+    (h/same "F16 status" 0 (fx+ (cast (isa-narrow16 z) hp x) (cast (isa-widen16 z) y hp)))
+    (upto 0 n (lambda ((i i64)) -> i64
+      (let ((w (fxand (ref-f16 (rb x i)) 32767)))
+        (h/check (cat (isa-name z) " F16 narrow of " (str (rb x i)))
+                 (if (fx> w 31744) (fx> (fxand (rh hp i) 32767) 31744) (fx= (rh hp i) (ref-f16 (rb x i)))))
+        (lane "F16 widen" y i (cond ((fx> w 31744) (nan))
+                                    ((fx= w 31744) (if (fx> (rh hp i) 32767) (-inf) (inf)))
+                                    (t (f64* (if (fx> (rh hp i) 32767) -1.0 1.0) (f16-value w)))) 0))))
+    (unmoved "tier conversion" (ends-c g) n)
+    2))
+
+;; Lanes that the mask fixture hides, and one call at temperature 0.5, which doubles the visible logits exactly.
+(def- hidden? ((i i64) (n i64)) -> bool (or (fx= (fxmod i 3) 1) (fx= i (fx- n 1))))
+(def- mask-row ((z Isa) (x i64) (m i64) (words i64) (y i64) (best i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64 f32) -> i64) (isa-stats z) x n m words y n best n 0.5))
+;; Masked logits of one tier: every third lane and always the last one is masked, then every lane.
+(def- tier-mask ((g Ends) (z Isa) (n i64)) -> i64 !ffi
+  (let* ((x (spot (ends-a g) (fx* n 4))) (words (fx/ (fx+ n 15) 16)) (m (spot (ends-b g) (fx* words 2))) (best (spot (ends-w g) 4)))
+    (fill-unit x 0 n (lcg (fx+ n 211)))
+    (upto 0 words (lambda ((w i64)) -> i64
+      (wh m w (mask-word (fx* w 16) (if (fx< (fx+ (fx* w 16) 16) n) (fx+ (fx* w 16) 16) n) n 0))))
+    (let ((y (fresh (ends-c g) n)))
+      (h/same "mask status" 0 (mask-row z x m words y best n))
+      (upto 0 n (lambda ((i i64)) -> i64 (lane (cat (isa-name z) " masked logit") y i (if (hidden? i n) (-inf) (f64* 2.0 (rf x i))) 0)))
+      (lane (cat (isa-name z) " masked maximum") best 0 (ref-top y 0 n (-inf)) 0)
+      (upto 0 words (lambda ((w i64)) -> i64 (wh m w 0)))
+      (h/same "mask status" 0 (mask-row z x m words y best n))
+      (upto 0 n (lambda ((i i64)) -> i64 (lane "all-masked logit" y i (-inf) 0)))
+      (lane "all-masked maximum" best 0 (-inf) 0)
+      (unmoved "masked logits" (ends-c g) n)
+      2)))
+;; Mask bits of lanes i..end-1 in one word, low bit first.
+(def- mask-word ((i i64) (end i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i end) acc
+    (mask-word (fx+ i 1) end n (if (hidden? i n) acc (fxor acc (fxshl 1 (fxand i 15)))))))
+
+;; The 128-bit kernels at one length: conversions, add and activation rows. Their f32 steps allow
+;; one unit more than the largest error seen: 2 for SiLU, 1 for RMSNorm and 7 for softmax.
+(def- wide-tail ((g Ends) (lib i64) (n i64)) -> i64 !ffi
+  (let* ((x (spot (ends-a g) (fx* n 4))) (u (spot (ends-b g) (fx* n 4))) (hp (spot (ends-w g) (fx* n 2)))
+         (three (lambda ((name str) (d i64) (s i64)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr i64) -> i64) (entry lib name) d s n)))
+         (soft (lambda ((y i64)) -> i64 (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr i64) -> i64) (entry lib "swf32_softmax") 1 n y n x n))))
+    (upto 0 n (lambda ((i i64)) -> i64 (wb x i (tie-word (fx+ i (fx* n 3))))))
+    (three "f32_to_bf16_batch" hp x)
+    (let ((y (fresh (ends-c g) n)))
+      (three "bf16_to_f32_batch" y hp)
+      (upto 0 n (lambda ((i i64)) -> i64
+        (progn (h/same "v128 BF16 narrow" (ref-bf16 (rb x i)) (rh hp i)) (h/same "v128 BF16 widen" (fxshl (rh hp i) 16) (rb y i)) 0)))
+      (fill-unit x 0 n (lcg (fx+ n 223)))
+      (fill-unit u 0 n (lcg (fx+ n 227)))
+      (h/same "v128 add status" 0
+              (call-c-fn (c-fn (i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64) (entry lib "swf32_add") n y n x n u n))
+      (upto 0 n (lambda ((i i64)) -> i64 (lane "v128 add" y i (f64+ (rf x i) (rf u i)) 0)))
+      (three "silu_f32" y x)
+      (upto 0 n (lambda ((i i64)) -> i64 (lane "v128 SiLU" y i (ref-silu (rf x i)) 3)))
+      (call-c-fn (c-fn (c-ptr c-ptr i64 f64) -> i64) (entry lib "rmsnorm_f32") y x n 0.0001)
+      (let ((inv (f64/ 1.0 (f64sqrt (f64+ (f64/ (ref-squares x 0.0 0 n 0.0) (f64 n)) 0.0001)))))
+        (upto 0 n (lambda ((i i64)) -> i64 (lane "v128 RMSNorm" y i (f64* (rf x i) inv) 2))))
+      (h/same "v128 softmax status" 0 (soft y))
+      (let* ((top (ref-top x 0 n (-inf))) (mass (ref-mass x top 0 n 0.0)))
+        (upto 0 n (lambda ((i i64)) -> i64 (lane "v128 softmax" y i (f64/ (c-exp (f64- (rf x i) top)) mass) 8))))
+      (upto 0 n (lambda ((i i64)) -> i64 (wf x i (if (fx= i (fx- n 1)) 0.0 (-inf)))))
+      (soft y)
+      (upto 0 n (lambda ((i i64)) -> i64 (lane "v128 softmax of one visible lane" y i (if (fx= i (fx- n 1)) 1.0 0.0) 0)))
+      (wf x (fx- n 1) (-inf))
+      (soft y)
+      (upto 0 n (lambda ((i i64)) -> i64 (lane "v128 softmax of only -inf" y i (nan) 0)))
+      (unmoved "v128 kernels" (ends-c g) n)
+      7)))
+
+;; Runs a build step and fails with its output.
+(def- step! ((label str) (argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv ""))) (h/check (cat label ": " (at r 1) (at r 2)) (fx= (at r 0) 0)) 0))
+;; Source of a kernel, which is in cpu/simd or, in older trees, directly in cpu.
+(def- kernel-file ((name str)) -> str !fs-ro
+  (let ((path (cat "ext/ml/rt_aln/cpu/simd/" name ".als")))
+    (if (sh/file-p path) path (cat "ext/ml/rt_aln/cpu/" name ".als"))))
+;; Compiles one kernel file for a target.
+(def- compile! ((alien str) (dir str) (target str) (name str)) -> str (!fs-ro !exec)
+  (let ((obj (cat dir "/" target "-" name ".o")))
+    (step! (cat "compile " name " for " target)
+           (list alien "--file" (kernel-file name) "--target" target "-O2" "--allow-fp-simd" "--out-obj" obj))
+    obj))
+;; Text of the first flags line of /proc/cpuinfo, with spaces around each flag.
+(def- cpu-flags ((lines (list str))) -> str
+  (cond ((null lines) "") ((s/starts-with (car lines) "flags") (cat " " (car lines) " ")) (t (cpu-flags (cdr lines)))))
+(def- all-flags? ((flags str) (names (list str))) -> bool
+  (or (null names) (and (s/contains flags (cat " " (car names) " ")) (all-flags? flags (cdr names)))))
+
+;; Lengths around every vector width, the 2-lane multiples included.
+(def- WIDTHS () -> (list i64) '(1 2 3 4 5 7 8 9 15 16 17 31 32 33 47 63 64 65))
+
+;; Tail lengths of one tier with traps armed. The spare lanes of a masked division hold 0/0, the unused
+;; arm of a leaky ReLU infinity times 0, and quiet NaNs reach the extrema and activations.
+(def- trap-tier ((z Isa)) -> i64 !ffi
+  (let ((g (new-ends nil)))
+    (each (WIDTHS) (lambda ((n i64)) -> i64
+      (let ((a (spot (ends-a g) (fx* n 4))) (b (spot (ends-b g) (fx* n 4))) (y (fresh (ends-c g) n)))
+        (upto 0 n (lambda ((i i64)) -> i64 (progn (wf a i 2.0) (wf b i 4.0))))
+        (each '(0 1 2 3 4 5) (lambda ((op i64)) -> i64
+          (progn (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64) -> i64) (isa-binary z) op y a b n)
+                 (upto 0 n (lambda ((i i64)) -> i64 (lane "trapped binary" y i (ref-binary op 2.0 4.0) 0))))) 0)
+        (upto 0 n (lambda ((i i64)) -> i64 (wf a i (inf))))
+        (h/same "leaky ReLU status" 0 (call-c-fn (c-fn (i64 c-ptr c-ptr i64 f32 f32) -> i64) (isa-unary z) 3 y a n 0.0 0.0))
+        (upto 0 n (lambda ((i i64)) -> i64 (lane "trapped leaky ReLU" y i (inf) 0)))
+        (upto 0 n (lambda ((i i64)) -> i64
+          (wb a i (nth (fxmod i 5) '(2143289344 1120403456 3267887104 2139095040 4286578688)))))
+        (each '(4 5) (lambda ((op i64)) -> i64
+          (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64) -> i64) (isa-binary z) op y a b n)) 0)
+        (each '(0 1 2 4 5 6) (lambda ((op i64)) -> i64
+          (call-c-fn (c-fn (i64 c-ptr c-ptr i64 f32 f32) -> i64) (isa-unary z) op y a n -1.0 1.0)) 0))) 0)))
+;; Every case of one tier at one length.
+(def- tier-all ((g Ends) (z Isa) (n i64)) -> i64 !ffi
+  (fx+ (fx+ (tier-elem g z n nil) (tier-elem g z n t)) (fx+ (tier-half g z n) (tier-mask g z n))))
+;; One tier from its first dispatch to its last, with the variable that selects it held throughout.
+(def- run-tier ((dir str) (off bool)) -> i64 (!io !fs-ro !exec !ffi)
+  (progn
+    (refuse! off)
+    (let* ((name (if off "fallback" "AVX-512")) (mask (trap-mask (ch/host-target) t)) (arm (trap-arm mask))
+           (z (load-tier dir (if off "/two.so" "/one.so"))) (g (new-ends nil)) (h (new-ends t)))
+      (h/same "tier that the probe chose" name (isa-name z))
+      (let ((n (each (WIDTHS) (lambda ((n i64)) -> i64 (fx+ (tier-all g z n) (tier-all h z n))) 0))
+            (m (if (or (valgrind?) (null (traced z (lambda () -> i64 0))))
+                 (progn (print (cat "[SKIP] executed ISA of the " name " tier: ptrace not usable")) 0)
+                 (each (WIDTHS) (lambda ((n i64)) -> i64 (tier-path g z n)) 0)))
+            (k (if (= arm 0) (progn (print (cat "[SKIP] FP traps on the " name " tier: feenableexcept not found or not usable")) 0)
+                 (quiet arm mask (cat name " tier") (lambda () -> i64 (trap-tier z))))))
+        (refuse! nil)
+        (print (cat "[PASS] ISA " name " tier: " (str n) " cases, " (str m) " calls traced to its own code and " (str k)
+                    " group without traps"))
+        (fx+ n (fx+ m k))))))
+;; Both dispatch tiers on x86-64 Linux. Valgrind hides AVX-512 but not the flags in /proc/cpuinfo.
+(def- tier-suite ((dir str)) -> i64 (!io !fs-ro !exec !ffi)
+  (let* ((flags (if (sh/file-p "/proc/cpuinfo") (cpu-flags (s/split-lines (read-file "/proc/cpuinfo"))) ""))
+         (full (all-flags? flags '("avx512f" "avx512bw" "avx512dq" "avx512vl" "avx2" "fma"))) (n (run-tier dir t)))
+    (if (and full (not (valgrind?))) (fx+ n (run-tier dir nil))
+      (progn (print (cat "[SKIP] ISA AVX-512 tier: AVX-512 F, BW, DQ and VL not found " (if full "under Valgrind" "on this CPU"))) n))))
+
+;; Builds the kernels into two identical libraries and runs both tiers.
+(def- isa-in ((alien str) (cc (list str)) (dir str)) -> i64 (!io !fs-ro !exec !ffi !try)
+  (let* ((host (ch/host-target)) (x64 (equal host "x86-64-linux")) (g (new-ends nil)) (h (new-ends t))
+         (objs (append (list (compile! alien dir host "simd_portable_v128") (compile! alien dir host "simd_wide_f32"))
+                       (if x64 (list (compile! alien dir host "simd_v512_sparse") (compile! alien dir host "simd_v512_elem")) nil)))
+         (one (cat dir "/one.so")) (two (cat dir "/two.so")))
+    (each '(0 1) (lambda ((i i64)) -> i64
+      (step! "link" (append cc (append (list "-shared" "-Wl,-z,defs" "-o" (if (fx= i 0) one two)) objs)))) 0)
+    (let* ((lib (c-dlopen one 2)) (_ (h/check "load the portable kernels" (not (= lib 0))))
+           (n1 (each (WIDTHS) (lambda ((n i64)) -> i64 (fx+ (wide-tail g lib n) (wide-tail h lib n))) 0)))
+      (print (cat "[PASS] ISA: " (str n1) " cases of the 128-bit kernels"))
+      (if x64
+        (progn
+          (compile! alien dir "aarch64-linux" "simd_portable_v128")
+          (compile! alien dir "aarch64-linux" "simd_wide_f32")
+          (print "[SKIP] NEON execution: not an AArch64 host (both portable kernels compile for it)")
+          (fx+ (fx+ n1 2) (tier-suite dir)))
+        (progn (print "[SKIP] AVX-512 tiers: this host is not x86-64 Linux") n1)))))
+
+;; Skips only when the compiler or the host linker is missing.
+(def- isa-suite () -> i64 (!io !fs-ro !fs !exec !ffi !try)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (cc (ch/cc-command)))
+    (cond
+      ((not (sh/exec-p alien)) (progn (print (cat "[SKIP] ISA kernels: " alien " not found")) 0))
+      ((null cc) (progn (print "[SKIP] ISA kernels: C linker not found") 0))
+      (t (sh/with-temp-dir "p3isa" (lambda ((dir str)) -> i64 (isa-in alien cc dir)))))))
+
+;; ---- 5. FP traps ----
+
+;; Positive scores times an infinite scale on ragged shapes: padding lanes must not form infinity times zero.
+(def- trap-scores ((scale f64)) -> i64 !ffi
+  (let ((g (new-ends nil)))
+    (upto 1 1090 (lambda ((i i64)) -> i64
+      (progn (wf (spot (ends-a g) (fx* i 4)) 0 (f64 (fx+ 1 (fxand i 7)))) (wf (spot (ends-b g) (fx* i 4)) 0 1.5))))
+    (each2 '(1 2 3 5 7 9 17) '(1 3 5 6 7 33 65) (lambda ((m i64) (n i64)) -> i64
+      (each '(0 1 2 3) (lambda ((mode i64)) -> i64
+        (let* ((k 7) (ta (fx> mode 1)) (tb (fx= (fxand mode 1) 1)) (c (fresh (ends-c g) (fx* m n))))
+          (sk/simd-gemm-f32 ta tb m n k scale (spot (ends-a g) (fx* (fx* m k) 4)) (if ta m k)
+                            (spot (ends-b g) (fx* (fx* n k) 4)) (if tb k n) 0.0 c n)
+          (upto 0 (fx* m n) (lambda ((i i64)) -> i64 (lane "trapped scores" c i scale 0))))) 0)) 0)))
+
+;; Raw NaNs, infinities and ties through the integer conversions and transposes.
+(def- trap-bits () -> i64 !ffi
+  (let ((g (new-ends nil)))
+    (each (DIMS) (lambda ((n i64)) -> i64
+      (let ((x (spot (ends-a g) (fx* n 4))) (hp (spot (ends-b g) (fx* n 2))) (y (fresh (ends-c g) n)))
+        (transpose-tail g n 7)
+        (upto 0 n (lambda ((i i64)) -> i64 (wb x i (tie-word i))))
+        (sk/simd-f32-to-bf16-rne hp x n)
+        (sk/simd-bf16-to-f32 y hp n)
+        (sk/simd-f32-to-f16-rne hp x n))) 0)))
+
+;; Softmax rows that mix finite logits with -inf, at the widest finite spread, at every tail length.
+(def- trap-softmax () -> i64 !ffi
+  (let ((g (new-ends nil)))
+    (each (DIMS) (lambda ((n i64)) -> i64
+      (let ((x (spot (ends-a g) (fx* n 4))) (y (fresh (ends-c g) n)))
+        (upto 0 n (lambda ((i i64)) -> i64
+          (cond ((fx= i (fx- n 1)) (wb x i 2139095039)) ((fx= (fxand i 1) 1) (wf x i (-inf))) (t (wb x i 4286578687)))))
+        (sk/simd-softmax-f32 y x n)
+        (upto 0 n (lambda ((i i64)) -> i64 (lane "trapped softmax" y i (if (fx= i (fx- n 1)) 1.0 0.0) 0))))) 0)))
+
+;; Norms of the largest and smallest finite values: squares stay finite in f64 and a subnormal row does not divide by 0.
+(def- trap-norms () -> i64 !ffi
+  (let ((g (new-ends nil)))
+    (each (DIMS) (lambda ((n i64)) -> i64
+      (let ((x (spot (ends-a g) (fx* n 4))) (y (fresh (ends-c g) n)))
+        (each '(2139095039 1) (lambda ((w i64)) -> i64
+          (progn
+            (upto 0 n (lambda ((i i64)) -> i64 (wb x i w)))
+            (sk/simd-rmsnorm-f32 y x 0 n (if (fx= w 1) 0.0 0.00001))
+            (upto 0 n (lambda ((i i64)) -> i64 (lane "trapped RMSNorm" y i 1.0 0)))
+            (sk/simd-layernorm-f32 y x 0 0 n 0.00001))) 0))) 0)))
+
+;; Attention that masks every key, some keys, or later keys that hold infinity, all without a trap.
+(def- trap-attention () -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((n 33) (d 17) (q (alloc st 0 (list n 1 d))) (k (pool! st d)) (v (pool! st d)) (kp (h/handle k)) (vp (h/handle v)))
+      (upto 0 (fx* n d) (lambda ((i i64)) -> i64
+        (progn (wf (ptr q) i 1.0) (wf (ptr k) i (if (fx< (fx/ i d) 20) (-inf) 0.25)) (wf (ptr v) i 3.0))))
+      (let ((y (ptr (out-of st "PAGED_ATTN" (paged st q kp vp n n 1 "0.5")))))
+        (upto 0 (fx* n d) (lambda ((i i64)) -> i64 (lane "trapped attention" y i (if (fx< (fx/ i d) 20) 0.0 3.0) 0))))
+      ;; Zero queries before the cut would meet the hidden infinities as 0 * infinity.
+      (upto 0 (fx* n d) (lambda ((i i64)) -> i64
+        (progn (wf (ptr q) i (if (fx< (fx/ i d) 20) 0.0 1.0)) (wf (ptr k) i (if (fx= (fx/ i d) 32) (inf) 1.0)))))
+      (wf (ptr v) (fx* 32 d) (inf))
+      (let ((head (alloc st 0 (list 32 1 d))))
+        (rt/rt-memcpy (ptr head) (ptr q) (fx* (fx* 32 d) 4))
+        (let ((y (ptr (out-of st "PAGED_ATTN" (paged st head kp vp 32 32 1 "0.5")))))
+          (upto 0 (fx* 32 d) (lambda ((i i64)) -> i64 (lane "trapped causal attention" y i 3.0 0)))))))))
+
+;; Embedding bags of width 17 with an infinite weight, a spare INT4 nibble that is not 0, and an Adagrad row whose
+;; zero gradient leaves a negative accumulator alone.
+(def- trap-bags () -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let* ((d 17) (w (alloc st 0 (list 2 d))) (ro (h/handle (ints st '(2) '(0 2)))) (ix (h/handle (ints st '(2) '(0 1))))
+           (bo (h/handle (ints st '(2) '(0 2)))) (psw (alloc st 0 '(2))) (csr (list ro ix bo (h/handle psw) "1" "1" (str d))))
+      (upto 0 (fx* 2 d) (lambda ((i i64)) -> i64 (wf (ptr w) i 1.5)))
+      (wf (ptr psw) 0 (inf)) (wf (ptr psw) 1 (inf))
+      (let ((y (ptr (out-of st "TBE_FWD" (tbe/tbe-fwd st (cons (h/handle w) (append csr '("0"))))))))
+        (upto 0 d (lambda ((i i64)) -> i64 (lane "bag with infinite weights" y i (inf) 0))))
+      (let ((codes (alloc st (rt/DT-U8) '(1 9))) (par (alloc st 0 '(1 2))) (one (h/handle (ints st '(2) '(0 1))))
+            (zero (h/handle (ints st '(1) '(0)))) (big (alloc st 0 '(1))))
+        (upto 0 9 (lambda ((i i64)) -> i64 (progn (ffi-write-u8 (ptr codes) i (if (fx= i 8) 241 17)) 0)))
+        (wf (ptr par) 0 1.0) (wf (ptr par) 1 0.0) (wf (ptr big) 0 1.0e38)
+        (let ((y (ptr (out-of st "TBE_QUANT_FWD" (tbe/tbe-quant-fwd st
+                   (list (h/handle codes) (h/handle par) one zero one (h/handle big) "1" "1" (str d) "4" "0"))))))
+          (upto 0 d (lambda ((i i64)) -> i64 (lane "INT4 bag with a dirty nibble" y i 1.0e38 0))))
+        (let ((acc (alloc st 0 '(2))) (dy (alloc st 0 (list 1 1 d))))
+          (wf (ptr acc) 0 -1.0) (wf (ptr acc) 1 -1.0)
+          (let ((r (h/ok "TBE_BWD_ADAGRAD" (tbe/tbe-bwd-adagrad st
+                     (list (h/handle w) (h/handle acc) (h/handle dy) ro zero one "none" "1" "1" (str d) "0.05" "0.0001" "0" "0" "0")))))
+            (same-words "weights after a zero gradient" (ptr w) (ptr (h/slot st (car r))) (fx* 2 d))
+            (same-words "accumulators after a zero gradient" (ptr acc) (ptr (h/slot st (cdr r))) 2))))))))
+
+;; ReLU, extrema and comparisons on quiet NaNs, infinities and signed zeros.
+(def- trap-extrema () -> i64 !ffi
+  (with-state (lambda ((st rt/RtState)) -> i64
+    (let ((x (alloc st 0 '(35))) (z (alloc st 0 '(35))))
+      (upto 0 35 (lambda ((i i64)) -> i64
+        (wb (ptr x) i (nth (fxmod i 7) '(2143289344 0 2147483648 2139095040 4286578688 1065353216 2143293999)))))
+      (each-verb st '("RELU" "MAX" "MIN" "NEG" "ABS") (list (h/handle x)))
+      (each-verb st '("MAXIMUM" "MINIMUM" "EQ" "NE") (list (h/handle x) (h/handle z)))
+      (lane "trapped maximum" (ptr (ops-op st "MAX" (list (h/handle x)))) 0 (nan) 0)))))
+(def- each-verb ((st rt/RtState) (names (list str)) (args (list str))) -> i64 !ffi
+  (if (null names) 0 (progn (ops-op st (car names) args) (each-verb st (cdr names) args))))
+
+;; Runs every trap case in its own child, after three controls. The process must still have one thread.
+(def- trap-suite () -> i64 (!io !exec !ffi)
+  (let* ((mask (trap-mask (ch/host-target) t)) (arm (trap-arm mask)) (x (spot (arena 8 nil) 8)))
+    (wf x 0 0.0)
+    (if (= arm 0)
+      (progn (print "[SKIP] FP traps: feenableexcept not found or not usable on this host") 0)
+      (let ((controls (fx+ (caught arm mask "0 times infinity" (lambda () -> i64 (wf x 1 (f64* (rf x 0) (inf)))))
+                           (fx+ (caught arm mask "1 over 0" (lambda () -> i64 (wf x 1 (f64/ 1.0 (rf x 0)))))
+                                (caught arm mask "f32 overflow" (lambda () -> i64 (wf x 1 (f64+ (rf x 0) 1.0e300)))))))
+            (cases (fx+ (fx+ (fx+ (quiet arm mask "+inf scale" (lambda () -> i64 (trap-scores (inf))))
+                                  (quiet arm mask "-inf scale" (lambda () -> i64 (trap-scores (-inf)))))
+                             (fx+ (quiet arm mask "raw bit kernels" trap-bits) (quiet arm (trap-mask (ch/host-target) nil) "softmax" trap-softmax)))
+                        (fx+ (fx+ (quiet arm mask "norms" trap-norms) (quiet arm mask "attention" trap-attention))
+                             (fx+ (quiet arm mask "embedding bags" trap-bags) (quiet arm mask "extrema" trap-extrema))))))
+        (print (cat "[PASS] FP traps: " (str cases) " kernel groups raise nothing and " (str controls) " controls trap"))
+        (fx+ controls cases)))))
+
+;; Pools of several widths, closed at the end.
+(def- pools-of ((widths (list i64))) -> (list Crew) (!actors !ffi !try)
+  (if (null widths) nil (cons (make-crew (car widths) (tp/cpu-pool-create (car widths))) (pools-of (cdr widths)))))
+
+;; Everything that forks runs before the first pool starts a thread.
+(def main () -> i64 (!io !fs-ro !fs !exec !actors !ffi !try)
+  (let* ((n1 (fx+ (fx+ (guard-suite) (wait-suite)) (fx+ (fx+ (raw-tails nil) (raw-tails t)) (verb-tails)))) (n3 (attention-suite)) (n5 (trap-suite))
+         (n4 (isa-suite)) (ps (pools-of '(1 2 3 5 8))) (heads (head-count ps))
+         (n2 (fx+ (thread-suite ps nil) (thread-suite ps t)))
+         (n6 (fx+ (each2 '(1 3 17 33 65) '(1 5 33 65 129) (lambda ((m i64) (n i64)) -> i64 (scaled-scores ps m n)) 0)
+                  (scaled-scores ps 257 1025)))
+         (again (head-count ps)))
+    (over ps (lambda ((p Crew)) -> i64 (tp/cpu-pool-destroy! (crew-pool p))) 0)
+    (print (cat "[PASS] pools: " (str heads) " widths ran on that many OS threads at once, before and after the kernels"))
+    (print (cat "[PASS] infinite, NaN and zero scales: " (str n6) " serial and pooled score matrices"))
+    (print (cat "[PASS] p3 CPU ISA and FP traps: "
+                (str (fx+ (fx+ n1 (fx+ n2 n3)) (fx+ (fx+ n4 (fx+ n5 n6)) (fx+ heads again)))) " checks"))
+    0))
