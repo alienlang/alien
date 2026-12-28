@@ -1,0 +1,32 @@
+;;; tests/game/game_lean_mutants_suite_mods/inventory.aln -- Guard coverage inventory for game_lean_mutants_suite.aln.
+
+(module game_lean_mutants_suite_mods.inventory
+  (export inventory)
+  (import lean_mutant_harness :as lm)
+
+  ;; Reviewed coverage in extraction order: every guard module and the definitions probed in it.
+  (def inventory () -> (list lm/Slot)
+    (let ((slot (lambda ((file str) (roots (list str))) -> lm/Slot (lm/make-Slot (cat "lib/game/" file ".aln") roots))))
+      (list
+        (funcall slot "core_step" (list "game_core_step_ag_max_dt_us_typed" "game_core_step_ag_clamp_dt_typed"))
+        (funcall slot "agin_frame" (list "game_agin_frame_agin_expected_bytes_typed"))
+        (funcall slot "agdl_frame" (list "game_agdl_frame_agdl_op_fixed_bytes_typed"))
+        (funcall slot "agst_frame" (list "game_agst_frame_agst_body_offset_typed"))
+        (funcall slot "agmp_guard" (list "game_agmp_guard_agmp_fuel_step_typed"))
+        (funcall slot "rollback" (list "game_rollback_rb_window_typed"))
+        (funcall slot "math3d_guard" (list "game_math3d_guard_m3g_z_visible_p_typed"))
+        (funcall slot "net_frame_guard" (list "game_net_frame_guard_nf_payload_ok_p_typed"))
+        (funcall slot "audio_guard" (list "game_audio_guard_au_voice_valid_p_typed"))
+        (funcall slot "cam3d_guard" (list "game_cam3d_guard_g9_clamp_bank_mrad_typed"))
+        (funcall slot "lockstep_guard" (list "game_lockstep_guard_g10_clamp_dt_us_typed"))
+        (funcall slot "agmp_v2_guard" (list "game_agmp_v2_guard_g11_tel_alias_valid_p_typed"))
+        (funcall slot "depth3d_guard" (list "game_depth3d_guard_g12_clamp_z16_typed"))
+        (funcall slot "metal_depth_guard" (list "game_metal_depth_guard_g13_depth32_u16_valid_typed"))
+        (funcall slot "remote_agmp_guard" (list "game_remote_agmp_guard_g14_remote_sig_len_typed"))
+        (funcall slot "studio_replay_guard" (list "game_studio_replay_guard_g15_snap_ring_cap_ok_typed"))
+        (funcall slot "wasm_iv32_guard" (list "game_wasm_iv32_guard_g16_b32_slot_limit_typed"))
+        (funcall slot "wasm_frame_elision_guard" (list "game_wasm_frame_elision_guard_g17_frame_elide_ok_p_typed"))
+        (funcall slot "android_jni_guard" (list "game_android_jni_guard_g18_jni_agin_ok_p_typed"))
+        (funcall slot "wasm_f64x2_guard" (list "game_wasm_f64x2_guard_g19_bitmask_hit_offset_typed"))
+        (funcall slot "ptw_ipa_guard" (list "game_ptw_ipa_guard_g20_ro_callee_preserves_pwf_p_typed")))))
+)

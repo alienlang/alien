@@ -1,0 +1,23 @@
+;;; tests/game/test_ios_native_bridge_mods/links.aln -- Linker hooks for test_ios_native_bridge.aln.
+
+(module test_ios_native_bridge_mods.links
+  (export hooked-calls hook-flags link-host)
+  (import test_ios_native_bridge_mods.support :only (step))
+
+  ;; C calls of the bridge that the driver can fail or count.
+  (def hooked-calls () -> (list str)
+    (list "calloc" "free" "pthread_mutex_init" "pthread_mutex_destroy" "pthread_cond_init" "pthread_cond_destroy"
+      "pthread_create" "pthread_join"))
+
+  ;; Prefix and join each call to make a linker flag.
+  (def hook-flags ((names (list str)) (wrap bool)) -> (list str)
+    (if (null names) nil
+      (cons (if wrap (cat "-Wl,--wrap=" (car names)) (cat "-Wl,--defsym=__wrap_" (car names) "=h_" (car names)))
+            (hook-flags (cdr names) wrap))))
+
+  ;; Link the driver with a game object. Its h_main becomes the C main.
+  (def link-host ((cc str) (target str) (wd str) (obj str) (bin str) (flags (list str))) -> bool (!io !exec !try)
+    (step (cat "link " bin)
+      (append (list cc (if (equal target "aarch64-apple-darwin") "-Wl,-alias,_h_main,_main" "-Wl,--defsym=main=h_main"))
+        (append flags (list (cat wd "/driver.o") (cat wd "/slot.o") obj "-pthread" "-lm" "-o" bin)))))
+)

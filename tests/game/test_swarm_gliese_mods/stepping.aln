@@ -1,0 +1,14 @@
+;;; tests/game/test_swarm_gliese_mods/stepping.aln -- AGIN packets and stepping for test_swarm_gliese.aln.
+
+(module test_swarm_gliese_mods.stepping
+  (export make-agin step-n)
+  (import swarm_gliese :as sg)
+  (import game_test_helpers :only (agin))
+
+  ;; AGIN v1 packet with keys and the pointer parked at (180, 320).
+  (def make-agin ((kdown i64) (kpress i64)) -> str (agin kdown kpress 180.0 320.0 0))
+
+  (def step-n ((st sg/SgState) (n i64) (kdown i64)) -> sg/SgState
+    (if (fx<= n 0) st
+      (step-n (cdr (sg/sg-step st (make-agin kdown 0) "" 16667)) (fx- n 1) kdown)))
+)

@@ -1,0 +1,24 @@
+;;; tests/game/test_agmp_remote_mods/guards.aln -- Invalid-guard checks for test_agmp_remote.aln.
+
+(module test_agmp_remote_mods.guards
+  (export res-ok? check-invalid-guards)
+  (import result :as r)
+  (import game.agmp_remote :as grem)
+
+  ;; True when a Result is Ok.
+  (def res-ok? ((res (r/Result grem/Agmp1State i64))) -> bool
+    (match res ((r/Ok _) t) ((r/Err _) nil)))
+
+  ;; Verify non-positive session_id, non-positive seq, and bad pubkey length fail closed.
+  (def check-invalid-guards ((seed str) (pub str) (sid i64) (src str) (sig1 str)) -> i64
+    (let* ((st-zsid (grem/make-agmp1state "saucer_breaker" 0 0 pub))
+           (sig-z (grem/agmp1-sign-frame seed "saucer_breaker" 0 1 src))
+           (st-neg (grem/make-agmp1state "saucer_breaker" sid -5 pub))
+           (sig-n (grem/agmp1-sign-frame seed "saucer_breaker" sid -1 src))
+           (st-badpk (grem/make-agmp1state "saucer_breaker" sid 0 "short")))
+      (cond
+        ((res-ok? (grem/agmp1-verify-frame st-zsid "saucer_breaker" 0 1 src sig-z)) 10)
+        ((res-ok? (grem/agmp1-verify-frame st-neg "saucer_breaker" sid -1 src sig-n)) 11)
+        ((res-ok? (grem/agmp1-verify-frame st-badpk "saucer_breaker" sid 1 src sig1)) 12)
+        (t 0))))
+)

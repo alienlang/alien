@@ -1,0 +1,11 @@
+;;; tests/game/game_lean_mutants_suite_mods/builder.aln -- Mutant case builder for game_lean_mutants_suite.aln.
+
+(module game_lean_mutants_suite_mods.builder
+  (export mut)
+  (import lean_mutant_harness :as lm)
+
+  ;; One mutant of lib/game/<file>.aln whose generated definition is game_<file>_<root>_typed.
+  (def mut ((id str) (file str) (root str) (thm str) (needle str) (repl str) (args str)) -> lm/Case
+    (lm/make-Case id (cat "lib/game/" file ".aln") thm (cat "game_" file "_" root "_typed") needle repl nil
+                  (cat "refute_by h" args)))
+)

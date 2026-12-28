@@ -1,0 +1,39 @@
+;;; tests/game/test_ios_native_bridge_mods/builds.aln -- Object builds for test_ios_native_bridge.aln.
+
+(module test_ios_native_bridge_mods.builds
+  (export build-games plant-trap build-driver)
+  (import sh :as sh)
+  (import test_ios_native_bridge_mods.support :only (step))
+
+  ;; The native entry point with the three games. The first directory with a game wins.
+  (def build-games ((target str) (sentinel-dir str) (obj str)) -> bool (!io !exec !try)
+    (step obj
+      (list "build/alien" "-Os" "--target" target "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi"
+        "--lib-dir" "lib" "--lib-dir" "ext/game/ios/DemoApp" "--lib-dir" "examples/games/hyperion_3d"
+        "--lib-dir" "examples/games/aether_drift_3d" "--lib-dir" sentinel-dir
+        "--file" "examples/games/hyperion_3d/hyperion_3d_native.aln" "--out-obj" obj)))
+
+  ;; Copy Void Sentinel to dir with an error in the step that bridge_driver.aln calls trap-dt.
+  (def plant-trap ((dir str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((src (read-file "examples/games/void_sentinel_3d/void_sentinel_3d.aln"))
+           (def-at (string-find src "(def vs-step " 0))
+           (site "(let* (")
+           (i (if (fx< def-at 0) -1 (string-find src site def-at))))
+      (if (fx< i 0)
+        (progn (print-err "[FAIL] test_ios_native_bridge: no place for the planted error in vs-step") nil)
+        (let ((end (fx+ i (len site))))
+          (sh/mkdir-p dir)
+          (write-file (cat dir "/void_sentinel_3d.aln")
+            (cat (sub src 0 end) "(_trap (if (fx= dt-us 4919) (error \"planted\") 0))\n           " (sub src end (len src))))
+          t))))
+
+  ;; Build the driver and the slot that holds its context.
+  (def build-driver ((target str) (wd str)) -> bool (!io !exec !try)
+    (and (step "driver"
+           (list "build/alien" "-O2" "--target" target "--lib" "--lib-prefix" "h_" "--strict-types" "--strict-c-abi"
+             "--verify-ir" "--caps" "ffi,io,try" "--lib-dir" "lib" "--lib-dir" "tests/game/native_host"
+             "--file" "tests/game/native_host/bridge_driver.aln" "--out-obj" (cat wd "/driver.o")))
+         (step "context slot"
+           (list "build/alien" "--hidden" "--target" target "-O2" "--allow-static-mut" "--verify-ir"
+             "--file" "tests/media/sdk_c_state.als" "--out-obj" (cat wd "/slot.o")))))
+)

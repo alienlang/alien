@@ -1,0 +1,33 @@
+;;; tests/game/game_lean_mutants_suite_mods/cases_a.aln -- Fixed-step and early guard cases for game_lean_mutants_suite.aln.
+
+(module game_lean_mutants_suite_mods.cases_a
+  (export cases-a)
+  (import lean_mutant_harness :as lm)
+  (import game_lean_mutants_suite_mods.builder :only (mut))
+
+  ;; Fixed-step, frame codec, rollback and first-generation 3D guards.
+  (def cases-a () -> (list lm/Case)
+    (list
+      (mut "m01_core_step_max_dt_us" "core_step" "ag_max_dt_us" "gp1_clamp_dt_bounds"
+        "(def ag-max-dt-us () -> i64 100000)" "(def ag-max-dt-us () -> i64 200000)" " 0 ..")
+      (mut "m02_core_step_clamp_dt_cap" "core_step" "ag_clamp_dt" "gp1_clamp_dt_bounds"
+        "((fx> dt-us 100000) 100000)" "((fx> dt-us 50000) 50000)" " 75000 ..")
+      (mut "m03_agin_expected_bytes" "agin_frame" "agin_expected_bytes" "gp2_agin_expected_bytes_valid"
+        "(fx+ 64 (fx* touch-count 16))" "(fx+ 64 (fx* touch-count 18))" " 1 ..")
+      (mut "m04_agdl_op_fixed_bytes" "agdl_frame" "agdl_op_fixed_bytes" "gp2_agdl_fixed_op_bounds"
+        "((fx= op 1) 8)" "((fx= op 1) 6)" " 1 ..")
+      (mut "m05_agst_body_offset" "agst_frame" "agst_body_offset" "gp4_agst_expected_bytes_exact"
+        "((fx= has-agov 0) 68)" "((fx= has-agov 0) 69)" " 0 0 ..")
+      (mut "m06_agmp_fuel_step_eq" "agmp_guard" "agmp_fuel_step" "gp3_fuel_exhaustion_traps"
+        "((fx<= (fx- fuel w) 0) -10)" "((fx< (fx- fuel w) 0) -10)" " 10 10 ..")
+      (lm/make-Case "m07_rollback_window" "lib/game/rollback.aln" "gp5_rb_window_positive" "game_rollback_rb_window_typed"
+        "(def rb-window () -> i64 16)" "(def rb-window () -> i64 17)" nil "exact absurd h (by unfold TargetClaim; decide)")
+      (mut "m08_math3d_z_visible" "math3d_guard" "m3g_z_visible_p" "gp6_m3g_z_visible_positive_denom"
+        "(and (fx>= z-mm 500) (fx<= z-mm 120000))" "(and (fx>= z-mm 499) (fx<= z-mm 120000))" " 499 ..")
+      (mut "m09_net_frame_payload_ok" "net_frame_guard" "nf_payload_ok_p" "gp7_nf_payload_ok_bounds"
+        "(and (fx> n 0) (fx<= n 16384))" "(and (fx> n 0) (fx<= n 16385))" " 16385 ..")
+      (mut "m10_audio_voice_valid" "audio_guard" "au_voice_valid_p" "gp8_au_voice_valid_range"
+        "(and (fx>= v 0) (fx< v 64))" "(and (fx>= v 0) (fx<= v 64))" " 64 ..")
+      (mut "m11_cam3d_clamp_bank" "cam3d_guard" "g9_clamp_bank_mrad" "gp9_clamp_bank_mrad_bounds"
+        "(if (fx< b -620) -620 (if (fx> b 620) 620 b))" "(if (fx< b -620) -620 (if (fx> b 621) 621 b))" " 621 ..")))
+)

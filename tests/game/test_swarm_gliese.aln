@@ -1,18 +1,12 @@
 ;;; tests/game/test_swarm_gliese.aln -- Pure (--caps none --strict-types) unit tests for Game #3 Swarm of Gliese:
 ;;; schema hash drift, auto-fire + orbiting moon combat, XP gems, AGST v1 round-trip & corruption rejection.
+;;; Packet and stepping helpers live by topic under tests/game/test_swarm_gliese_mods/.
 
 (import result :as r)
 (import game.core :as gcore)
 (import game.schema_hash :as gsh)
 (import swarm_gliese :as sg)
-(import game_test_helpers :only (agin))
-
-;; AGIN v1 packet with keys and the pointer parked at (180, 320).
-(def- make-agin ((kdown i64) (kpress i64)) -> str (agin kdown kpress 180.0 320.0 0))
-
-(def- step-n ((st sg/SgState) (n i64) (kdown i64)) -> sg/SgState
-  (if (fx<= n 0) st
-    (step-n (cdr (sg/sg-step st (make-agin kdown 0) "" 16667)) (fx- n 1) kdown)))
+(import test_swarm_gliese_mods.stepping :only (step-n))
 
 (def main () -> i64
   (let* ((computed (gsh/ag-compute-schema-hash (sg/sg-game-id) (sg/sg-fixed-dt-us) (sg/sg-param-contract) (sg/sg-body-desc)))
