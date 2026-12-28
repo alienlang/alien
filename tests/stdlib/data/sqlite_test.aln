@@ -742,6 +742,99 @@
            (int? (sc/sqlitecolumn-default (at ordinary 1)) 42)
            (not (sc/sqlitecolumn-not-null (at ordinary 0)))))))
 
+;; True when parsing sql with the given column limit is refused exactly as a limit overrun.
+(def- limit-exceeded? ((sql str) (lim i64)) -> bool
+  (th/err-contains? (ddl/parse-create-layout-limits sql lim) "column limit exceeded"))
+
+;; True when parsing sql with the given column limit succeeds with exactly ncols columns.
+(def- parses-as? ((sql str) (lim i64) (ncols i64)) -> bool
+  (match (ddl/parse-create-layout-limits sql lim)
+    ((res/Ok layout) (fx= (length (ddl/tabledef-cols (ddl/createlayout-table layout))) ncols))
+    (_ nil)))
+
+;; Column-limit boundary: comments before table constraints, quoted names, literals and nested
+;; parentheses count exactly; malformed or non-CREATE text never reports the limit error.
+(def- test-column-limit-gate () -> bool
+  (let* ((nl (bytes-byte 10))
+         (wide (cat "CREATE TABLE w(" (th/numbered "c" "" 0 40000 ", ") ")"))
+         (doubled (cat "\"" (th/rep "a\"\"" 16000 "") "\""))
+         (dq-sql (cat "CREATE TABLE t(" doubled ")")))
+    (and (check "limit: comments before PRIMARY KEY at exact limit"
+                (parses-as? (cat "CREATE TABLE t(a, /* c1 */ -- c2" nl " PRIMARY KEY(a))") 1 1))
+         (check "limit: comments before CONSTRAINT at exact limit"
+                (parses-as? (cat "CREATE TABLE t(a, /* c1 */ -- c2" nl " /* c3 */ CONSTRAINT ck PRIMARY KEY(a))") 1 1))
+         (check "limit: quoted names at exact limit"
+                (parses-as? "CREATE TABLE t(\"a\"\"b\", `c``d`, [e])" 3 3))
+         (check "limit: string literal and nested parens at exact limit"
+                (parses-as? "CREATE TABLE t(a TEXT DEFAULT 'x,(y', b INT CHECK((a > 0) AND (b > 0)))" 2 2))
+         (check "limit: comments inside items at exact limit"
+                (parses-as? (cat "CREATE TABLE t(-- c" nl " a /* x */ INT, /* y */ b -- z" nl " INT)") 2 2))
+         (check "limit: FOREIGN KEY and UNIQUE constraints are not columns"
+                (parses-as? "CREATE TABLE t(a INT, FOREIGN KEY(a) REFERENCES o(x), UNIQUE(a), CHECK(a > 0))" 1 1))
+         (check "limit: one over is refused"
+                (and (limit-exceeded? "CREATE TABLE t(a, b)" 1)
+                     (limit-exceeded? "CREATE TABLE t(a, b, c)" 2)
+                     (limit-exceeded? "CREATE TABLE t('a', 'b')" 1)))
+         (check "limit: 40,000 columns refused over 2,000"
+                (limit-exceeded? wide 2000))
+         (check "limit: malformed digit item keeps the exact malformed error"
+                (and (not (limit-exceeded? "CREATE TABLE t(a,b,c,d,e,123)" 5))
+                     (th/err-contains? (ddl/parse-create-layout-limits "CREATE TABLE t(a,b,c,d,e,123)" 5) "malformed")))
+         (check "limit: trailing comma is not a limit overrun"
+                (not (limit-exceeded? "CREATE TABLE t(a,)" 1)))
+         (check "limit: non-CREATE text is not a limit overrun"
+                (and (not (limit-exceeded? "CREATE INDEX i(a, b, c)" 1))
+                     (not (limit-exceeded? "DROP TABLE t(a, b, c)" 1))
+                     (not (limit-exceeded? "CREATE TABLE t(a)" 1))))
+         (check "limit: fast scan agrees with the full parse"
+                (and (ddl/column-limit-exceeded? "CREATE TABLE t(a, b)" 1)
+                     (not (ddl/column-limit-exceeded? "CREATE TABLE t(a)" 1))
+                     (not (ddl/column-limit-exceeded? "CREATE TABLE t(a,b,c,d,e,123)" 5))
+                     (not (ddl/column-limit-exceeded? "CREATE TABLE t(a,)" 1))))
+         (check "limit: unclosed body is malformed, not a limit overrun"
+                (and (not (ddl/column-limit-exceeded? "CREATE TABLE t(a,b,c,d,e,f" 5))
+                     (not (limit-exceeded? "CREATE TABLE t(a,b,c,d,e,f" 5))
+                     (th/err-contains? (ddl/parse-create-layout-limits "CREATE TABLE t(a,b,c,d,e,f" 5) "malformed")))
+         (check "limit: AS SELECT is unsupported, not a limit overrun"
+                (and (not (ddl/column-limit-exceeded? "CREATE TABLE t AS SELECT printf(a,b,c,d,e,f)" 5))
+                     (not (limit-exceeded? "CREATE TABLE t AS SELECT printf(a,b,c,d,e,f)" 5))
+                     (th/err-contains? (ddl/parse-create-layout-limits "CREATE TABLE t AS SELECT printf(a,b,c,d,e,f)" 5) "unsupported")))
+         (check "limit: column after CHECK constraint keeps 5 columns"
+                (and (parses-as? "CREATE TABLE t(a,b,c,d,e,CHECK(a),f)" 5 5)
+                     (not (ddl/column-limit-exceeded? "CREATE TABLE t(a,b,c,d,e,CHECK(a),f)" 5))))
+         (check "limit: comma inside string literal is one column"
+                (and (parses-as? "CREATE TABLE t(a TEXT DEFAULT 'x,y')" 1 1)
+                     (not (ddl/column-limit-exceeded? "CREATE TABLE t(a TEXT DEFAULT 'x,y')" 1))))
+         (check "limit: PRIMARY KEY key list is not columns"
+                (and (parses-as? "CREATE TABLE t(a, b, PRIMARY KEY(a, b))" 2 2)
+                     (not (ddl/column-limit-exceeded? "CREATE TABLE t(a, b, PRIMARY KEY(a, b))" 2))))
+         (check "limit: 16,000 doubled quotes in one column parse in O(N)"
+                (and (parses-as? dq-sql 1 1) (not (ddl/column-limit-exceeded? dq-sql 1))))
+         (check "limit: DEFAULT with no value before comma defers to full parse"
+                (and (not (ddl/column-limit-exceeded? "CREATE TABLE t(a,b,c,d,e DEFAULT , f)" 5))
+                     (parses-as? "CREATE TABLE t(a,b,c,d,e DEFAULT , f)" 5 5)))
+         (check "limit: DEFAULT with no value before close is malformed"
+                (and (not (ddl/column-limit-exceeded? "CREATE TABLE t(a,b,c,d,e,f DEFAULT)" 5))
+                     (th/err-contains? (ddl/parse-create-layout-limits "CREATE TABLE t(a,b,c,d,e,f DEFAULT)" 5) "malformed")))
+         (check "limit: DEFAULT with no value and block comment defers to full parse"
+                (and (not (ddl/column-limit-exceeded? "CREATE TABLE t(a,b,c,d,e DEFAULT /*c*/, f)" 5))
+                     (parses-as? "CREATE TABLE t(a,b,c,d,e DEFAULT /*c*/, f)" 5 5)))
+         (check "limit: DEFAULT with no value and line comment is malformed"
+                (and (not (ddl/column-limit-exceeded? (cat "CREATE TABLE t(a,b,c,d,e,f DEFAULT --c" nl ")") 5))
+                     (th/err-contains? (ddl/parse-create-layout-limits (cat "CREATE TABLE t(a,b,c,d,e,f DEFAULT --c" nl ")") 5) "malformed")))
+         (check "limit: DEFAULT plus with no value before comma defers to full parse"
+                (and (not (ddl/column-limit-exceeded? "CREATE TABLE t(a,b,c,d,e DEFAULT +,f)" 5))
+                     (parses-as? "CREATE TABLE t(a,b,c,d,e DEFAULT +,f)" 5 5)))
+         (check "limit: DEFAULT minus with no value before close is malformed"
+                (and (not (ddl/column-limit-exceeded? "CREATE TABLE t(a,b,c,d,e,f DEFAULT -)" 5))
+                     (th/err-contains? (ddl/parse-create-layout-limits "CREATE TABLE t(a,b,c,d,e,f DEFAULT -)" 5) "malformed")))
+         (check "limit: DEFAULT plus with comment before comma defers to full parse"
+                (and (not (ddl/column-limit-exceeded? "CREATE TABLE t(a,b,c,d,e DEFAULT + /*c*/ , f)" 5))
+                     (parses-as? "CREATE TABLE t(a,b,c,d,e DEFAULT + /*c*/ , f)" 5 5)))
+         (check "limit: DEFAULT minus one is still counted"
+                (and (ddl/column-limit-exceeded? "CREATE TABLE t(a,b,c,d,e,f DEFAULT -1)" 5)
+                     (limit-exceeded? "CREATE TABLE t(a,b,c,d,e,f DEFAULT -1)" 5))))))
+
 ;; R58 Bug 4: GENERATED is only a generated-column constraint when followed by ALWAYS AS, else part of the type name.
 (def- test-r58-generated-type ((fx str)) -> bool
   (let* ((sql "CREATE TABLE t(a GENERATED REAL, b MY GENERATED REAL, c GENERATED ALWAYS REAL, d INT GENERATED ALWAYS AS (a+1) VIRTUAL, e GENERATED REAL GENERATED ALWAYS AS (a+2) STORED)")
@@ -1116,6 +1209,7 @@
   (if (and (test-varints) (test-reals) (test-utf16) (test-records) (test-header fx) (test-affinity) (test-ddl) (test-fixture fx)
            (test-wal wdb wal) (test-utf16-db u16) (test-hostile fx) (test-sparse-wal wdb) (test-wal-frame-limit wdb wal)
            (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-without-rowid-key fx) (test-strict-schema fx)
+           (test-column-limit-gate)
            (test-r58-generated-type fx) (test-open-tables fx) (test-projections fx u16 rg)
            (test-leaf-5k-stack fx) (test-bounds-wrap-guards) (test-eof-overlong-varint)
            (test-record-near-end-of-buf) (test-field-counts 0 0) (test-forged-struct-guards) (test-long-text-to-number))
