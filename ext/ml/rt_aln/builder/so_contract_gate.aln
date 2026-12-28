@@ -1,0 +1,497 @@
+;;; Standalone Phase-3A ELF export, lifetime flag, and on-disk size gate.
+;;; Verify a stable candidate against the headers in a trusted source checkout.
+;;; This checks link metadata without loading the candidate or checking C signatures.
+
+(module builder.so_contract_gate
+  (import str :as s)
+  (import result :as r)
+  (import binfmt_wire :as w)
+  (import elf :as elf)
+  (export header-exports required-exports packed-cap verify verify-with-cap)
+
+  ;; Maximum on-disk byte count for a packed libalien_ml_rt.so.
+  (def packed-cap () -> i64 12582912)
+
+  ;; Identify C identifier bytes used by the frozen headers.
+  (def- ident-byte? ((b i64)) -> bool
+    (or (fx= b 95) (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; Advance over C whitespace, including newlines in multiline prototypes.
+  (def- skip-ws ((text str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte text i))) (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))))
+      (skip-ws text (fx+ i 1) n) i))
+
+  ;; Find the first byte after a complete C identifier.
+  (def- ident-end ((text str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ident-byte? (byte text i))) (ident-end text (fx+ i 1) n) i))
+
+  ;; C splices backslash-newline before it recognizes comments, tokens or directives.
+  (def- splice-lines ((text str) (i i64) (start i64) (parts (list str))) -> str
+    (let ((hit (bytes-find-byte text i 92)))
+      (cond
+        ((fx< hit 0) (string-join (reverse (cons (sub text start (len text)) parts)) ""))
+        ((string-eq-at text (fx+ hit 1) "\n")
+         (splice-lines text (fx+ hit 2) (fx+ hit 2) (cons (sub text start hit) parts)))
+        ((string-eq-at text (fx+ hit 1) "\r\n")
+         (splice-lines text (fx+ hit 3) (fx+ hit 3) (cons (sub text start hit) parts)))
+        (t (splice-lines text (fx+ hit 1) start parts)))))
+
+  ;; Skip a quoted token without mistaking its contents for source declarations.
+  (def- quote-end ((text str) (i i64) (n i64) (quote-byte i64)) -> i64
+    (cond ((fx>= i n) -1)
+          ((fx= (byte text i) quote-byte) (fx+ i 1))
+          ((fx= (byte text i) 92) (quote-end text (fx+ i 2) n quote-byte))
+          ((fx= (byte text i) 10) -1)
+          (t (quote-end text (fx+ i 1) n quote-byte))))
+
+  ;; Replace comments before scanning directives: a multiline block comment becomes one space,
+  ;; including on a #define line. Keep the newline after a // comment and a token for quotes.
+  (def- scrub-tokens ((text str) (i i64) (start i64) (n i64) (parts (list str))) -> (r/Result str str)
+    (if (fx>= i n)
+      (r/Ok (string-join (reverse (cons (sub text start n) parts)) ""))
+      (let* ((b (byte text i)) (quoted (or (fx= b 34) (fx= b 39)))
+             (next (cond
+                     ((string-eq-at text i "//")
+                      (let ((end (bytes-find-byte text (fx+ i 2) 10))) (if (fx< end 0) n end)))
+                     ((string-eq-at text i "/*")
+                      (let ((end (string-find text "*/" (fx+ i 2)))) (if (fx< end 0) -1 (fx+ end 2))))
+                     (quoted (quote-end text (fx+ i 1) n b))
+                     (t i))))
+        (cond ((fx< next 0) (r/Err "unterminated C comment or quoted token"))
+              ((fx= next i) (scrub-tokens text (fx+ i 1) start n parts))
+              (t (scrub-tokens text next next n (cons (if quoted "@" " ") (cons (sub text start i) parts))))))))
+
+  ;; Find the next standalone public annotation, not a longer macro or identifier.
+  (def- api-token ((text str) (i i64) (n i64)) -> i64
+    (let* ((hit (string-find text "RT_FFI_API" i)) (after (fx+ hit 10)))
+      (cond
+        ((fx< hit 0) -1)
+        ((or (and (fx> hit 0) (ident-byte? (byte text (fx- hit 1))))
+             (and (fx< after n) (ident-byte? (byte text after))))
+         (api-token text after n))
+        (t hit))))
+
+  ;; Split the directive keyword from its operands, allowing whitespace after # and the C digraph.
+  (def- directive ((line str) (i i64)) -> (pair str str)
+    (let* ((start (skip-ws line i (len line))) (end (ident-end line start (len line))))
+      (cons (sub line start end) (s/trim (sub line end (len line))))))
+
+  ;; Exempt only the frozen outer include guards, immediately followed by the matching define.
+  (def- include-guard? ((lines (list str))) -> bool
+    (let ((rest (if (null lines) nil (cdr lines))))
+      (and (not (null rest)) (s/starts-with (car lines) "#")
+           (let* ((d (directive (car lines) 1)) (name (cdr d)) (define (car rest)))
+             (and (equal (car d) "ifndef")
+                  (member name '("ALIEN_ML_RT_FFI_API_H" "ALIEN_ML_RT_DLPACK_H" "ALIEN_ML_RT_DW_STREAM_H"))
+                  (s/starts-with define "#") (equal (directive define 1) (cons "define" name)))))))
+
+  ;; Ignore non-API conditional bodies; refuse an annotated declaration in any branch.
+  ;; A directive is a hard boundary, so a prototype cannot straddle it.
+  (def- unconditional-text ((lines (list str)) (depth i64) (floor i64) (parts (list str))) -> (r/Result str str)
+    (if (null lines)
+      (if (fx= depth 0) (r/Ok (string-join (reverse parts) "\n")) (r/Err "unterminated C conditional"))
+      (let* ((line (car lines))
+             (rest (cdr lines))
+             (marker (cond ((s/starts-with line "#") 1) ((s/starts-with line "%:") 2) (t 0))))
+        (cond
+          ((fx> marker 0)
+           (let ((key (car (directive line marker))) (next (cons "#" parts)))
+             (cond
+               ((member key '("if" "ifdef" "ifndef")) (unconditional-text rest (fx+ depth 1) floor next))
+               ((equal key "endif")
+                (if (fx= depth 0) (r/Err "unmatched #endif")
+                  (unconditional-text rest (fx- depth 1) (if (fx= depth floor) 0 floor) next)))
+               ((member key '("elif" "elifdef" "elifndef" "else"))
+                (if (fx<= depth floor) (r/Err "unexpected preprocessor alternative outside an inner conditional")
+                  (unconditional-text rest depth floor next)))
+               (t (unconditional-text rest depth floor next)))))
+          ((fx> depth floor)
+           (if (fx>= (api-token line 0 (len line)) 0) (r/Err "RT_FFI_API declaration inside a preprocessor conditional")
+             (unconditional-text rest depth floor parts)))
+          (t (unconditional-text rest depth floor (cons line parts)))))))
+
+  ;; Collect nonblank logical lines after C comments and quoted tokens have been replaced.
+  (def- header-lines ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (let ((line (s/trim (car lines))))
+        (header-lines (cdr lines) (if (equal line "") acc (cons line acc))))))
+
+  ;; Find the identifier immediately before the opening parenthesis of a simple C prototype.
+  (def- declarator ((text str) (i i64) (n i64) (name str)) -> (pair str i64)
+    (let ((j (skip-ws text i n)))
+      (cond
+        ((fx>= j n) (cons "" -1))
+        ((fx= (byte text j) 40) (cons name j))
+        ((fx= (byte text j) 42) (declarator text (fx+ j 1) n ""))
+        ((ident-byte? (byte text j))
+         (let ((end (ident-end text j n))) (declarator text end n (sub text j end))))
+        (t (cons "" -1)))))
+
+  ;; Require the parameter list to balance and the declaration to end with a semicolon.
+  (def- prototype-end ((text str) (i i64) (n i64) (depth i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((b (byte text i)))
+        (cond
+          ((fx= depth 0) (let ((j (skip-ws text i n))) (if (and (fx< j n) (fx= (byte text j) 59)) (fx+ j 1) -1)))
+          ((fx= b 40) (prototype-end text (fx+ i 1) n (fx+ depth 1)))
+          ((fx= b 41) (prototype-end text (fx+ i 1) n (fx- depth 1)))
+          ((or (fx= b 35) (fx= b 59) (fx= b 123) (fx= b 125)) -1)
+          (t (prototype-end text (fx+ i 1) n depth))))))
+
+  ;; Collect one unique, expected-prefix name per RT_FFI_API declaration, in header order.
+  (def- collect-header ((text str) (i i64) (n i64) (prefix str) (seen (map str bool)) (names (list str)))
+    -> (r/Result (list str) str)
+    (let ((hit (api-token text i n)))
+      (if (fx< hit 0) (if (null names) (r/Err "no RT_FFI_API declarations") (r/Ok (reverse names)))
+        (let* ((decl (declarator text (fx+ hit 10) n "")) (name (car decl))
+               (end (if (fx< (cdr decl) 0) -1 (prototype-end text (fx+ (cdr decl) 1) n 1))))
+          (cond
+            ((or (fx< end 0) (not (s/starts-with name prefix)) (fx<= (len name) (len prefix)))
+             (r/Err (cat "malformed RT_FFI_API declaration at offset " (str hit))))
+            ((has seen name) (r/Err (cat "duplicate RT_FFI_API declaration: " name)))
+            (t (collect-header text end n prefix (put seen name t) (cons name names))))))))
+
+  ;; Parse the frozen header dialect, not a general preprocessor with configurable defines.
+  (def header-exports ((text str) (prefix str)) -> (r/Result (list str) str)
+    (cond
+      ((fx>= (bytes-find-byte text 0 0) 0) (r/Err "NUL in header"))
+      ((or (fx>= (string-find text "??=" 0) 0) (fx>= (string-find text "??/" 0) 0)) (r/Err "C trigraph in header"))
+      (t (let ((spliced (splice-lines text 0 0 nil)))
+           (match (scrub-tokens spliced 0 0 (len spliced) nil)
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok clean)
+              (let* ((lines (header-lines (s/split-lines clean) nil)) (guard (include-guard? lines)))
+                (match (if guard (unconditional-text (cddr lines) 1 1 nil) (unconditional-text lines 0 0 nil))
+                  ((r/Err msg) (r/Err msg))
+                  ((r/Ok decls) (collect-header decls 0 (len decls) prefix (map) nil))))))))))
+
+  ;; Read a trusted header and assert its frozen declaration count without pinning symbol names.
+  (def- read-exports ((root str) (rel str) (prefix str) (count i64)) -> (r/Result (list str) str) (!fs-ro !try)
+    (let ((loaded (xa-try (lambda () -> str (read-file (cat root "/" rel))))))
+      (if (not (eq (at loaded 0) 'ok)) (r/Err (cat "cannot read " rel ": " (str (at loaded 1))))
+        (match (header-exports (at loaded 1) prefix)
+          ((r/Err msg) (r/Err (cat rel ": " msg)))
+          ((r/Ok names)
+           (if (fx= (len names) count) (r/Ok names)
+             (r/Err (cat rel ": expected " (str count) " declarations, found " (str (len names))))))))))
+
+  ;; The DW ABI resides in ext/ml/rt_dw_stream.h, which declares the public rt_dw_* C functions.
+  (def required-exports ((root str)) -> (r/Result (list str) str) (!fs-ro !try)
+    (match (read-exports root "ext/ml/rt_ffi_api.h" "alien_ml_ffi_" 66)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok ffi)
+       (match (read-exports root "ext/ml/rt_dlpack.h" "alien_ml_" 13)
+         ((r/Err msg) (r/Err msg))
+         ((r/Ok dlpack)
+          (match (read-exports root "ext/ml/rt_dw_stream.h" "rt_dw_" 11)
+            ((r/Err msg) (r/Err msg))
+            ((r/Ok dw)
+             (let ((names (s/sort-strings (append ffi (append dlpack dw)))))
+               (if (fx= (len (s/uniq-sorted names)) (len names)) (r/Ok names)
+                 (r/Err "duplicate ABI name across headers"))))))))))
+
+  ;; Use the running Linux ELF's machine, never a subprocess or the candidate itself.
+  (def- native-machine () -> i64 !fs-ro
+    (let ((self (read-file "/proc/self/exe")))
+      (if (and (fx>= (len self) 20) (fx= (bytes-u32-at self 0) 1179403647)
+               (fx= (byte self 4) 2) (fx= (byte self 5) 1))
+        (bytes-u16-at self 18) -1)))
+
+  ;; Linux supplies AT_PAGESZ (6) in the native 64-bit auxiliary vector.
+  (def- page-mask ((aux str) (off i64)) -> i64
+    (if (not (w/fits? off 16 (len aux))) -1
+      (let ((tag (w/u64-fit-at aux off nil)))
+        (cond
+          ((fx= tag 0) -1)
+          ((fx= tag 6) (let ((n (w/u64-fit-at aux (fx+ off 8) nil)))
+                         (if (and (fx>= n 4096) (fx<= n 65536) (fx= (fxand n (fx- n 1)) 0)) (fx- n 1) -1)))
+          (t (page-mask aux (fx+ off 16)))))))
+
+  ;; Check ELF64 LE ET_DYN and the fixed program header layout before reading any entry.
+  (def- shared-header ((image str) (machine i64)) -> (r/Result elf/ElfEhdr str)
+    (cond
+      ((not (or (fx= machine 62) (fx= machine 183))) (r/Err "unsupported native ELF machine"))
+      ((or (fx< (len image) 64) (not (fx= (bytes-u32-at image 0) 1179403647))) (r/Err "candidate is not an ELF64 image"))
+      ((not (fx= (byte image 4) 2)) (r/Err "candidate is not ELFCLASS64"))
+      ((not (fx= (byte image 5) 1)) (r/Err "candidate is not ELFDATA2LSB"))
+      ((not (fx= (bytes-u16-at image 16) 3)) (r/Err "candidate is not ET_DYN"))
+      ((not (fx= (bytes-u16-at image 18) machine)) (r/Err "candidate ELF machine does not match the host"))
+      ;; This gate does not accept extended program numbering or oversized header tables.
+      ((or (not (fx= (bytes-u32-at image 20) 1)) (not (fx= (bytes-u16-at image 52) 64))
+           (not (fx= (bytes-u16-at image 54) 56)) (fx= (bytes-u16-at image 56) 0) (fx> (bytes-u16-at image 56) 128))
+       (r/Err "invalid ELF64 program header layout"))
+      (t (elf/elf-parse-ehdr image))))
+
+  ;; Require disjoint PT_LOAD pages, so a later mmap cannot shadow an earlier table mapping.
+  (def- program-headers ((image str) (off i64) (end i64) (mask i64) (prev-end i64) (have-dynamic bool) (acc (list elf/ElfPhdr)))
+    -> (r/Result (vec elf/ElfPhdr) str)
+    (if (fx= off end)
+      (if (and have-dynamic (fx> prev-end 0)) (r/Ok (w/list-to-vec (reverse acc)))
+        (r/Err "ELF is missing PT_LOAD or PT_DYNAMIC"))
+      (let ((kind (bytes-u32-at image off)) (next (fx+ off 56)))
+        (cond
+          ((fx= kind 3) (r/Err "candidate has PT_INTERP (PIE, not a shared library)"))
+          ((and (not (fx= kind 1)) (not (fx= kind 2))) (program-headers image next end mask prev-end have-dynamic acc))
+          ((and (fx= kind 2) have-dynamic) (r/Err "duplicate PT_DYNAMIC"))
+          (t (let* ((flags (bytes-u32-at image (fx+ off 4))) (file (w/u64-fit-at image (fx+ off 8) nil))
+                    (va (w/u64-fit-at image (fx+ off 16) nil)) (fs (w/u64-fit-at image (fx+ off 32) nil))
+                    (ms (w/u64-fit-at image (fx+ off 40) nil)) (align (w/u64-fit-at image (fx+ off 48) nil)))
+               (cond
+                 ((or (not (w/fits? file fs (len image))) (fx< va 0) (fx< ms fs)
+                      (fx> ms (fx- 1152921504606846975 va))) (r/Err "ELF segment span is out of bounds"))
+                 ((and (fx= kind 1)
+                       (or (fx< (fxand va (fxxor mask -1)) prev-end) (fx< align 0)
+                           (not (fx= (fxand (fxxor va file) mask) 0))
+                           (and (fx> align 1)
+                                (or (not (fx= (fxand align (fx- align 1)) 0))
+                                    (not (fx= (fxand (fxxor va file) (fx- align 1)) 0))))))
+                  (r/Err "PT_LOAD is overlapping or misaligned"))
+                 ((and (fx= kind 2) (or (fx< fs 16) (not (fx= (fxand fs 15) 0))))
+                  (r/Err "invalid PT_DYNAMIC size"))
+                 (t (program-headers image next end mask (if (fx= kind 1) (fx+ va ms) prev-end)
+                      (or have-dynamic (fx= kind 2))
+                      (cons (elf/make-elfphdr kind flags file va 0 fs ms align) acc))))))))))
+
+  ;; Translate only complete file-backed ranges in a single PT_LOAD. Usable function bytes also need PF_X.
+  (def- loaded-offset ((ph (vec elf/ElfPhdr)) (va int) (size int) (flags i64) (i i64)) -> i64
+    (if (or (fx>= i (len ph)) (< va 0) (<= size 0)) -1
+      (let* ((p (at ph i)) (delta (- va (elf/elfphdr-vaddr p))) (fs (elf/elfphdr-filesz p)))
+        (if (and (fx= (elf/elfphdr-type p) 1) (fx= (fxand (elf/elfphdr-flags p) flags) flags)
+                 (fixnump delta) (fx>= delta 0) (<= size fs) (<= delta (- fs size)))
+          (fx+ (elf/elfphdr-offset p) delta)
+          (loaded-offset ph va size flags (fx+ i 1))))))
+
+  ;; Read singleton contract tags up to DT_NULL. Other entries (e.g. repeated DT_NEEDED) are not contract keys.
+  (def- dynamic-tags ((image str) (off i64) (end i64) (tags (map i64 i64))) -> (r/Result (map i64 i64) str)
+    (if (fx>= off end) (r/Err "ELF dynamic table has no DT_NULL")
+      (let ((tag (w/u64-fit-at image off nil)))
+        (cond
+          ((fx= tag 0) (r/Ok tags))
+          ;; HASH, STRTAB, SYMTAB, STRSZ, SYMENT, GNU_HASH, VERSYM, FLAGS_1, VERDEF, VERDEFNUM.
+          ((member tag '(4 5 6 10 11 1879047925 1879048176 1879048187 1879048188 1879048189))
+           (let ((value (w/u64-fit-at image (fx+ off 8) nil)))
+             (if (or (has tags tag) (fx< value 0)) (r/Err "duplicate or out-of-range ELF dynamic tag")
+               (dynamic-tags image (fx+ off 16) end (put tags tag value)))))
+          (t (dynamic-tags image (fx+ off 16) end tags))))))
+
+  ;; Match the loader's PT_DYNAMIC mapping to its declared file offset before taking any tags.
+  (def- load-tags ((image str) (ph (vec elf/ElfPhdr)) (i i64)) -> (r/Result (map i64 i64) str)
+    (let ((p (at ph i)))
+      (if (not (fx= (elf/elfphdr-type p) 2)) (load-tags image ph (fx+ i 1))
+        (let* ((fs (elf/elfphdr-filesz p)) (off (loaded-offset ph (elf/elfphdr-vaddr p) fs 4 0)))
+          (if (or (fx< off 0) (not (fx= off (elf/elfphdr-offset p)))) (r/Err "PT_DYNAMIC does not match its PT_LOAD mapping")
+            (dynamic-tags image off (fx+ off fs) (map)))))))
+
+  ;; Reuse the pure loader-hash reader, supplying only the checked program headers. Section metadata
+  ;; cannot substitute for DT_SYMTAB, and the reader checks reachability through each advertised hash.
+  (def- loader-symbols ((image str) (eh elf/ElfEhdr) (ph (vec elf/ElfPhdr))) -> (r/Result (vec elf/ElfSym) str)
+    (elf/elf-loader-dynsym image (elf/make-elffile eh ph (vec) (vec) (vec) (vec) (vec) (vec) (r/None))))
+
+  ;; If section metadata advertises SHT_DYNSYM, it must agree with the loader-derived table.
+  (def- dynsym-section-matches? ((image str) (off i64) (end i64) (va i64) (table i64) (size i64) (seen bool)) -> bool
+    (or (fx= off end)
+        (if (not (fx= (bytes-u32-at image (fx+ off 4)) 11))
+          (dynsym-section-matches? image (fx+ off 64) end va table size seen)
+          (and (not seen) (fx= (w/u64-fit-at image (fx+ off 16) nil) va)
+               (fx= (w/u64-fit-at image (fx+ off 24) nil) table)
+               (fx= (w/u64-fit-at image (fx+ off 32) nil) size)
+               (fx= (w/u64-fit-at image (fx+ off 56) nil) 24)
+               (dynsym-section-matches? image (fx+ off 64) end va table size t)))))
+
+  ;; Sectionless DSOs are valid; a present section table must be bounded and cannot contradict the loader.
+  (def- dynsym-agrees? ((image str) (eh elf/ElfEhdr) (va i64) (table i64) (size i64)) -> bool
+    (let ((off (elf/elfehdr-shoff eh)) (n (elf/elfehdr-shnum eh)))
+      (if (fx= off 0) (fx= n 0)
+        (and (fx> n 0) (fx= (elf/elfehdr-shentsize eh) 64) (w/table-fits? off n 64 (len image))
+             (dynsym-section-matches? image off (fx+ off (fx* n 64)) va table size nil)))))
+
+  ;; Require printable ASCII (the frozen C ABI's alphabet), without converting or splitting names.
+  (def- printable-name? ((name str) (i i64)) -> bool
+    (or (fx= i (len name))
+        (let ((b (byte name i))) (and (fx>= b 32) (fx<= b 126) (printable-name? name (fx+ i 1))))))
+
+  ;; The ELF version record uses the standard SysV ELF hash of its name.
+  (def- version-hash ((name str) (i i64) (h i64)) -> i64
+    (if (fx= i (len name)) h
+      (let ((v (fx+ (fxshl h 4) (byte name i))))
+        (version-hash name (fx+ i 1) (fxand (fxxor v (fxshr (fxand v 4026531840) 24)) 268435455)))))
+
+  ;; Check the version node's auxiliary records, keeping only its own name, not parent names.
+  (def- version-aux ((image str) (ph (vec elf/ElfPhdr)) (va int) (count i64) (strings i64) (end i64) (name str))
+    -> (r/Result str str)
+    (let ((off (loaded-offset ph va 8 4 0)))
+      (if (fx< off 0) (r/Err "ELF version auxiliary is out of bounds")
+        (match (w/read-cstr image strings end (bytes-u32-at image off) 4096)
+          ((r/Err msg) (r/Err msg))
+          ((r/Ok value)
+           (let ((next (bytes-u32-at image (fx+ off 4))) (own (if (equal name "") value name)))
+             (cond
+               ((or (equal value "") (not (printable-name? value 0))) (r/Err "invalid ELF version name"))
+               ((and (fx= count 1) (fx= next 0)) (r/Ok own))
+               ((and (fx> count 1) (fx>= next 8)) (version-aux image ph (+ va next) (fx- count 1) strings end own))
+               (t (r/Err "invalid ELF version auxiliary chain")))))))))
+
+  ;; Definitions must point to valid version names. Walk exactly DT_VERDEFNUM records in forward order;
+  ;; every record may precede the auxiliary entries, so no aux-versus-next ordering applies here.
+  (def- version-defs ((image str) (ph (vec elf/ElfPhdr)) (va int) (count i64) (strings i64) (end i64) (defs (map i64 str)))
+    -> (r/Result (map i64 str) str)
+    (let ((off (loaded-offset ph va 20 4 0)))
+      (if (fx< off 0) (r/Err "DT_VERDEF is out of bounds")
+        (let* ((flags (bytes-u16-at image (fx+ off 2))) (idx (bytes-u16-at image (fx+ off 4)))
+               (aux-count (bytes-u16-at image (fx+ off 6))) (aux (bytes-u32-at image (fx+ off 12)))
+               (next (bytes-u32-at image (fx+ off 16))))
+          (cond
+            ((or (not (fx= (bytes-u16-at image off) 1)) (fx= idx 0) (fx>= idx 32768) (has defs idx)
+                 (not (eq (fx= idx 1) (not (fx= (fxand flags 1) 0))))
+                 (fx= aux-count 0) (fx> aux-count 128) (fx< aux 20)) (r/Err "invalid ELF version definition"))
+            (t (match (version-aux image ph (+ va aux) aux-count strings end "")
+                 ((r/Err msg) (r/Err msg))
+                 ((r/Ok name)
+                  (let ((more (put defs idx name)))
+                    (cond
+                      ((not (fx= (bytes-u32-at image (fx+ off 8)) (version-hash name 0 0))) (r/Err "wrong ELF version hash"))
+                      ((and (fx= count 1) (fx= next 0)) (r/Ok more))
+                      ((and (fx> count 1) (fx>= next 20)) (version-defs image ph (+ va next) (fx- count 1) strings end more))
+                      (t (r/Err "invalid ELF version definition chain"))))))))))))
+
+  ;; A named GNU ld version script emits an absolute, zero-valued STT_OBJECT marker for its node.
+  (def- version-marker? ((name str) (y elf/ElfSym) (ver i64) (defs (map i64 str))) -> bool
+    (and (fx> ver 1) (not (equal name "")) (has defs ver) (equal (map-get-or defs ver "") name) (fx= (elf/elfsym-info y) 17)
+         (fx= (fxand (elf/elfsym-other y) 3) 0) (fx= (elf/elfsym-shndx y) 65521)
+         (= (elf/elfsym-value y) 0) (= (elf/elfsym-size y) 0)))
+
+  ;; Index required names, then remove each exactly once as its callable loader symbol is verified.
+  (def- name-set ((names (list str)) (index (map str bool))) -> (map str bool)
+    (if (null names) index (name-set (cdr names) (put index (car names) t))))
+
+  ;; Preserve header-name order for missing exports and sort the unexpected names separately.
+  (def- missing-errors ((names (list str)) (found (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null names) (reverse acc))
+          ((has found (car names)) (missing-errors (cdr names) found acc))
+          (t (missing-errors (cdr names) found (cons (cat "missing required export: " (car names)) acc)))))
+
+  ;; Validate the actual Elf64_Sym fields and the per-export version, never text suffixes or section types.
+  (def- check-symbols ((image str) (ph (vec elf/ElfPhdr)) (symbols (vec elf/ElfSym)) (i i64) (versym i64)
+                       (defs (map i64 str)) (allowed (map str bool)) (found (map str bool)) (extras (list str)))
+    -> (r/Result (pair (map str bool) (list str)) str)
+    (if (fx>= i (len symbols)) (r/Ok (cons found extras))
+      (let* ((y (at symbols i)) (name (elf/elfsym-name y)) (next (fx+ i 1)) (sh (elf/elfsym-shndx y))
+             (ver (if (fx< versym 0) 1 (bytes-u16-at image (fx+ versym (fx* i 2))))) (size (elf/elfsym-size y)))
+        (cond
+          ((not (printable-name? name 0)) (r/Err "control or non-ASCII byte in ELF dynamic symbol name"))
+          ;; A loader resolves a non-local undefined symbol with a value, so only a plain import or a local is skipped.
+          ((and (fx= sh 0) (or (= (elf/elfsym-value y) 0) (fx= (elf/elfsym-bind y) 0)))
+           (check-symbols image ph symbols next versym defs allowed found extras))
+          ((has allowed name)
+           (cond
+             ((has found name) (r/Err (cat "duplicate required export: " name)))
+             ((not (fx= (elf/elfsym-info y) 18)) (r/Err (cat "required export is not STB_GLOBAL/STT_FUNC: " name)))
+             ((not (fx= (fxand (elf/elfsym-other y) 3) 0)) (r/Err (cat "required export is not STV_DEFAULT: " name)))
+             ((or (fx= ver 0) (fx>= ver 32768) (and (fx> ver 1) (not (has defs ver))))
+              (r/Err (cat "invalid or non-default ELF symbol version: " name)))
+             ((or (fx= sh 0) (= (elf/elfsym-value y) 0) (fx>= sh 65280)
+                  (fx< (loaded-offset ph (elf/elfsym-value y) (if (= size 0) 1 size) 1 0) 0))
+              (r/Err (cat "required export is outside executable PT_LOAD: " name)))
+             (t (check-symbols image ph symbols next versym defs allowed (put found name t) extras))))
+          ((or (fx= (elf/elfsym-bind y) 0) (version-marker? name y ver defs))
+           (check-symbols image ph symbols next versym defs allowed found extras))
+          (t (check-symbols image ph symbols next versym defs allowed found (cons (cat "unexpected export: " name) extras)))))))
+
+  ;; Each advertised hash table needs PF_R for its whole extent, just like every other dynamic table.
+  ;; The loader reader has already bounded the header counts, so sizing a table from them stays safe.
+  (def- hash-readable? ((image str) (ph (vec elf/ElfPhdr)) (tags (map i64 i64)) (n i64)) -> bool
+    (and
+      (or (not (has tags 4))
+          (let ((off (loaded-offset ph (get tags 4) 8 4 0)))
+            (and (fx>= off 0)
+                 (fx>= (loaded-offset ph (get tags 4)
+                         (fx+ 8 (fx* 4 (fx+ (bytes-u32-at image off) (bytes-u32-at image (fx+ off 4))))) 4 0) 0))))
+      (or (not (has tags 1879047925))
+          (let ((off (loaded-offset ph (get tags 1879047925) 16 4 0)))
+            (and (fx>= off 0)
+                 (fx>= (loaded-offset ph (get tags 1879047925)
+                         (fx+ 16 (fx+ (fx* 8 (bytes-u32-at image (fx+ off 8)))
+                                      (fx* 4 (fx+ (bytes-u32-at image off)
+                                                  (fx- n (bytes-u32-at image (fx+ off 4))))))) 4 0) 0))))))
+
+  ;; Map version metadata for the entire loader symbol table, then enforce the frozen exact export set.
+  (def- verify-symbols ((image str) (eh elf/ElfEhdr) (ph (vec elf/ElfPhdr)) (tags (map i64 i64))
+                        (symbols (vec elf/ElfSym)) (required (list str))) -> (r/Result i64 (list str))
+    (let* ((n (len symbols)) (sym-va (get tags 6)) (sym-size (fx* n 24)) (str-size (get tags 10))
+           (table (loaded-offset ph sym-va sym-size 4 0)) (strings (loaded-offset ph (get tags 5) str-size 4 0))
+           (versym (if (has tags 1879048176) (loaded-offset ph (get tags 1879048176) (fx* n 2) 4 0) -1))
+           (def-va (map-get-or tags 1879048188 -1)) (def-count (map-get-or tags 1879048189 0)))
+      (cond
+        ((not (hash-readable? image ph tags n)) (r/Err '("dynamic hash table is outside readable PT_LOAD")))
+        ((or (fx< table 0) (fx< strings 0)) (r/Err '("dynamic symbol or string table is outside readable PT_LOAD")))
+        ((not (dynsym-agrees? image eh sym-va table sym-size)) (r/Err '("SHT_DYNSYM disagrees with the loader symbol table")))
+        ((and (has tags 1879048176) (fx< versym 0)) (r/Err '("DT_VERSYM is out of bounds")))
+        ((or (not (eq (has tags 1879048188) (has tags 1879048189)))
+             (and (fx>= def-va 0) (or (fx< versym 0) (fx< def-count 1) (fx> def-count 128))))
+         (r/Err '("invalid DT_VERDEF/DT_VERDEFNUM")))
+        (t (match (if (fx< def-va 0) (r/Ok (map)) (version-defs image ph def-va def-count strings (fx+ strings str-size) (map)))
+             ((r/Err msg) (r/Err (list msg)))
+             ((r/Ok defs)
+              (match (check-symbols image ph symbols 0 versym defs (name-set required (map)) (map) nil)
+                ((r/Err msg) (r/Err (list msg)))
+                ((r/Ok checked)
+                 (let ((errs (append (missing-errors required (car checked) nil) (s/sort-strings (cdr checked)))))
+                   (if (null errs) (r/Ok (len image)) (r/Err errs)))))))))))
+
+  ;; Validate the singleton, mandatory dynamic tags before handing the bounded tables to the shared reader.
+  (def- verify-dynamic ((image str) (eh elf/ElfEhdr) (ph (vec elf/ElfPhdr)) (tags (map i64 i64))
+                        (required (list str))) -> (r/Result i64 (list str))
+    (let ((flags (map-get-or tags 1879048187 0)))
+      (cond
+        ((fx= (fxand flags 8) 0) (r/Err '("DT_FLAGS_1 is missing NODELETE")))
+        ((not (fx= (fxand flags 134217728) 0)) (r/Err '("DT_FLAGS_1 marks a PIE, not a shared library")))
+        ((or (not (has tags 5)) (not (has tags 6)) (fx<= (map-get-or tags 10 0) 0)
+             (not (fx= (map-get-or tags 11 0) 24))) (r/Err '("invalid DT_STRTAB/DT_STRSZ/DT_SYMTAB/DT_SYMENT")))
+        (t (match (loader-symbols image eh ph)
+             ((r/Err msg) (r/Err (list msg)))
+             ((r/Ok syms)
+              (if (fx<= (len syms) 1) (r/Err '("empty ELF dynamic symbol/hash table"))
+                (verify-symbols image eh ph tags syms required))))))))
+
+  ;; Inspect only file-backed ELF metadata. Never dlopen or execute the candidate.
+  (def- inspect-elf ((image str) (machine i64) (mask i64) (required (list str))) -> (r/Result i64 (list str))
+    (match (shared-header image machine)
+      ((r/Err msg) (r/Err (list msg)))
+      ((r/Ok eh)
+       (let ((off (elf/elfehdr-phoff eh)) (sz (fx* (elf/elfehdr-phnum eh) 56)))
+         (if (or (fx< off 64) (not (w/fits? off sz (len image)))) (r/Err '("ELF program header table is out of bounds"))
+           (match (program-headers image off (fx+ off sz) mask 0 nil nil)
+             ((r/Err msg) (r/Err (list msg)))
+             ((r/Ok ph)
+              (match (load-tags image ph 0)
+                ((r/Err msg) (r/Err (list msg)))
+                ((r/Ok tags) (verify-dynamic image eh ph tags required))))))))))
+
+  ;; Check on-disk size before reading. The caller keeps the candidate stable during verification.
+  (def- verify-candidate ((root str) (candidate str) (cap i64)) -> (r/Result i64 (list str)) (!fs-ro !try)
+    (cond
+      ((fx<= cap 0) (r/Err (list "size cap must be positive")))
+      ((or (equal candidate "") (fx>= (bytes-find-byte candidate 0 0) 0)) (r/Err (list "invalid candidate path")))
+      (t (let ((st (sys-stat candidate)))
+           (cond
+             ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)) (fx<= (car st) 0))
+              (r/Err '("candidate must be a nonempty regular file")))
+             ((fx> (car st) cap) (r/Err (list (cat "candidate size " (str (car st)) " B exceeds cap " (str cap) " B"))))
+             (t (match (required-exports root)
+                  ((r/Err msg) (r/Err (list msg)))
+                  ((r/Ok names)
+                   (let ((image (read-file candidate)) (mask (page-mask (read-file "/proc/self/auxv") 0)))
+                     (cond ((not (fx= (len image) (car st))) (r/Err '("candidate size changed during verification")))
+                           ((fx< mask 0) (r/Err '("unsupported native ELF page size")))
+                           (t (inspect-elf image (native-machine) mask names))))))))))))
+
+  ;; Return the verified file size or explicit failure reasons, including raised I/O failures.
+  (def verify-with-cap ((root str) (candidate str) (cap i64)) -> (r/Result i64 (list str)) (!fs-ro !try)
+    (let ((checked (xa-try (lambda () (verify-candidate root candidate cap)))))
+      (if (eq (at checked 0) 'ok) (at checked 1)
+        (r/Err (list (cat "could not verify candidate: " (str (at checked 1))))))))
+
+  ;; Check a packed build using the standard on-disk byte cap.
+  (def verify ((root str) (candidate str)) -> (r/Result i64 (list str)) (!fs-ro !try)
+    (verify-with-cap root candidate (packed-cap))))

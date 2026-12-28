@@ -1,0 +1,440 @@
+;;; Auto-discovered by tests/ml/run_ml_tests.aln rt_aln. Run from the repo root.
+;;; Build freestanding Alien fixtures; never load or execute a fixture DSO.
+
+(import builder.so_contract_gate :as gate)
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Require exact values, including the names in each failure list.
+(def- expect ((label str) (want any) (got any)) -> i64 !io
+  (if (equal want got) 1 (tk/fail! (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Expose parser failures and exact symbol mismatches as ordinary test values.
+(def- unwrap-exports ((got (r/Result (list str) str))) -> (list str) !io
+  (match got
+    ((r/Ok names) names)
+    ((r/Err msg) (tk/fail! msg))))
+
+;; Distinguish acceptance from rejection when the latter carries a diagnostic list.
+(def- outcome ((got (r/Result i64 (list str)))) -> any
+  (match got
+    ((r/Ok bytes) bytes)
+    ((r/Err errs) errs)))
+
+;; Check the frozen header counts and that the scanner ignores nondeclaration text.
+(def- check-headers ((ffi (list str)) (names (list str))) -> i64 !io
+  (let ((lex (gate/header-exports
+               (cat "/* RT_FFI_API int alien_ml_fake(void); */\n"
+                    "#define EXAMPLE \\\nRT_FFI_API int alien_ml_macro(void);\n"
+                    "#define MULTILINE /* start on a directive\nRT_FFI_API int alien_ml_commented(void);\n"
+                    "*/ RT_FFI_API int alien_ml_macro_tail(void);\n"
+                    "// RT_FFI_API int alien_ml_line(void);\n"
+                    "\"RT_FFI_API int alien_ml_quoted(void);\"\n"
+                    "NOT_RT_FFI_API int alien_ml_not_api(void);\n"
+                    "RT_FFI_API\nconst void * /* comment */ alien_ml_real\n(int (*cb)(void));") "alien_ml_")))
+    (len (list
+      (expect "frozen FFI count" 66 (len ffi))
+      (expect "first FFI declaration" "alien_ml_ffi_abi_version" (car ffi))
+      (expect "last FFI declaration" "alien_ml_ffi_fp8_lt_gemm_ex" (car (reverse ffi)))
+      (expect "FFI plus DLPack/context and DW count" 90 (len names))
+      (expect "DLPack declaration present" t (not (null (member "alien_ml_dlpack_load_ptx" names))))
+      (expect "DW declaration present" t (not (null (member "rt_dw_stream_destroy" names))))
+      (expect "header scanner" '("alien_ml_real") (unwrap-exports lex))
+      (expect "unterminated block comment rejected" t (r/err-p (gate/header-exports "/*" "alien_ml_")))
+      (expect "incomplete prototype rejected" t (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_bad(void)" "alien_ml_")))
+      (expect "duplicate declaration rejected" t
+              (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_x(void); RT_FFI_API int alien_ml_x(void);" "alien_ml_")))
+      (conditional-header "disabled branch" "#if 0" "RT_FFI_API int alien_ml_fake(void);")
+      (conditional-header "ifdef branch" "# ifdef OPTIONAL" "RT_FFI_API int alien_ml_fake(void);")
+      (conditional-header "unrecognized include guard" "#ifndef OPTIONAL\n#define OPTIONAL" "RT_FFI_API int alien_ml_fake(void);")
+      (conditional-header "spliced digraph directive" "%:i\\\nf 0" "RT_FFI_\\\nAPI int alien_ml_fake(void);")
+      (conditional-header "alternate branch" "#if 1\n#else" "RT_FFI_API int alien_ml_fake(void);")
+      (expect "directive cannot complete a prototype" t
+              (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_x(void)\n#define X 1" "alien_ml_")))
+      (expect "unterminated multiline comment on a directive" t
+              (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_x(void);\n#define X /*\n" "alien_ml_")))))))
+
+;; Put a disabled declaration next to a valid one so the test cannot pass with just a no-exports error.
+(def- conditional-header ((label str) (start str) (body str)) -> i64 !io
+  (let ((parsed (gate/header-exports (cat start "\n" body "\n#endif\nRT_FFI_API int alien_ml_real(void);\n") "alien_ml_")))
+    (match parsed
+      ((r/Err msg) (expect label "RT_FFI_API declaration inside a preprocessor conditional" msg))
+      ((r/Ok names) (tk/fail! (cat label " accepted " (format-sexp names)))))))
+
+;; Run a build step by argv; a missing or failed executable cannot masquerade as a fixture.
+(def- run! ((argv (list str))) -> i64 (!io !exec)
+  (let ((run (sys-exec argv "")))
+    (if (fx= (at run 0) 0) 0
+      (tk/fail! (cat "fixture command failed: " (format-sexp argv) "\n" (at run 1) (at run 2))))))
+
+;; Alien reserves rt_ for its own runtime, so the fixture renames DW stubs after compilation.
+(def- stub-name ((name str)) -> str
+  (if (s/starts-with name "rt_dw_") (cat "fixture_" name) name))
+
+;; Generate one export-c wrapper per name over the same freestanding stub body.
+(def- fixture-exports ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc
+    (fixture-exports (cdr names) (cons (cat "(export-c \"" (stub-name (car names)) "\" fixture-stub ((x i64)) -> i64)") acc))))
+
+;; Restore the reserved rt_dw_* names in the test ELF only.
+(def- rename-lines ((names (list str)) (acc (list str))) -> (list str)
+  (cond ((null names) acc)
+        ((s/starts-with (car names) "rt_dw_")
+         (rename-lines (cdr names) (cons (cat (stub-name (car names)) " " (car names) "\n") acc)))
+        (t (rename-lines (cdr names) acc))))
+
+;; Compile all public stubs and add a private object symbol in a writable data section for the leak test.
+(def- fixture-object ((dir str) (alien str) (names (list str))) -> str (!io !fs !exec)
+  (let* ((source (cat dir "/fixture.aln")) (raw (cat dir "/raw.o")) (data (cat dir "/data.bin"))
+         (with-data (cat dir "/with-data.o")) (obj (cat dir "/fixture.o")) (renames (cat dir "/rename.list"))
+         (machine (bytes-u16-at (read-file "/proc/self/exe") 18))
+         (target (if (fx= machine 183) "aarch64-linux" "x86-64-linux"))
+         (exports (fixture-exports (cons "alien_internal_foo" names) nil)))
+    (write-file source (cat "(def fixture-stub ((x i64)) -> i64 (fx+ x 1))\n" (string-join exports "\n") "\n"))
+    (run! (list alien "--target" target "--lib" "--freestanding" "--caps" "ffi" "-O2" "--file" source "--out-obj" raw))
+    (write-file renames (string-join (rename-lines names nil) ""))
+    (write-file data (bytes-u64 1))
+    (run! (list "objcopy" "--add-section" (cat ".data.fixture=" data)
+                "--set-section-flags" ".data.fixture=alloc,load,data,contents" raw with-data))
+    (run! (list "objcopy" "--redefine-syms" renames
+                "--add-symbol" "alien_internal_data=.data.fixture:0,global,object" with-data obj))
+    obj))
+
+;; Link with a generated version script; NODELETE and export visibility are independently varied.
+(def- fixture-so ((dir str) (obj str) (stem str) (version str) (names (list str)) (flags (list str))) -> str (!io !fs !exec)
+  (let ((script (cat dir "/" stem ".map")) (out (cat dir "/" stem ".so")))
+    (write-file script
+      (cat version " {\n"
+           (if (null names) "" (cat "  global:\n    " (string-join names ";\n    ") ";\n"))
+           "  local: *;\n};\n"))
+    (run! (append (list "ld" "-shared" "--no-undefined" "--version-script" script "-o" out obj) flags))
+    out))
+
+;; Omit a name from the linker script without changing the object it links.
+(def- without-name ((names (list str)) (excluded str) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc)
+    (without-name (cdr names) excluded (if (equal (car names) excluded) acc (cons (car names) acc)))))
+
+;; Change one exported name by an invisible trailing byte; the exact name must not match.
+(def- space-fixture ((dir str) (obj str) (name str) (other-names (list str)) (flags (list str))) -> str (!io !fs !exec)
+  (let ((renamed (cat dir "/name-with-space.o")))
+    (run! (list "objcopy" "--redefine-sym" (cat name "=" name " ") obj renamed))
+    (fixture-so dir renamed "name-with-space" "" (cons (cat "\"" name " \"") other-names) flags)))
+
+;; Find linker-produced fixture sections by type, independently of the gate's program-header walk.
+(def- find-section ((image str) (kind i64) (off i64) (left i64)) -> i64
+  (cond ((fx= left 0) (error (cat "fixture is missing section type " (str kind))))
+        ((fx= (bytes-u32-at image (fx+ off 4)) kind) off)
+        (t (find-section image kind (fx+ off 64) (fx- left 1)))))
+
+;; Obtain one section header offset in the unmodified fixture.
+(def- fixture-section ((image str) (kind i64)) -> i64
+  (find-section image kind (bytes-u64-at image 40) (bytes-u16-at image 60)))
+
+;; Read the section's byte offset for constructing single-field mutations.
+(def- fixture-section-data ((image str) (kind i64)) -> i64
+  (bytes-u64-at image (fx+ (fixture-section image kind) 24)))
+
+;; Find an exact fixture name in .dynsym using its section-linked string table.
+(def- find-symbol ((image str) (name str) (strings i64) (off i64) (end i64)) -> i64
+  (if (fx>= off end) (error (cat "fixture lacks dynamic symbol " name))
+    (let* ((start (fx+ strings (bytes-u32-at image off))) (nul (bytes-find-byte image start 0)))
+      (if (equal (sub image start nul) name) off (find-symbol image name strings (fx+ off 24) end)))))
+
+;; Look up the symbol entry to alter, not its executable code address.
+(def- fixture-symbol ((image str) (name str)) -> i64
+  (let* ((h (fixture-section image 11)) (off (bytes-u64-at image (fx+ h 24)))
+         (str-h (fx+ (bytes-u64-at image 40) (fx* (bytes-u32-at image (fx+ h 40)) 64)))
+         (strings (bytes-u64-at image (fx+ str-h 24))))
+    (find-symbol image name strings off (fx+ off (bytes-u64-at image (fx+ h 32))))))
+
+;; Find an existing dynamic tag via the linker's SHT_DYNAMIC, not the loader mapping.
+(def- find-tag ((image str) (tag i64) (off i64)) -> i64
+  (let ((key (bytes-u64-at image off)))
+    (cond ((fx= key 0) (error (cat "fixture lacks dynamic tag " (str tag))))
+          ((fx= key tag) off)
+          (t (find-tag image tag (fx+ off 16))))))
+
+;; Choose a program header whose type can be replaced without moving any data.
+(def- find-program ((image str) (kind i64) (off i64) (left i64)) -> i64
+  (cond ((fx= left 0) (error (cat "fixture is missing segment type " (str kind))))
+        ((fx= (bytes-u32-at image off) kind) off)
+        (t (find-program image kind (fx+ off 56) (fx- left 1)))))
+
+;; Emit the 16-bit ELF fields used by the mutations.
+(def- elf-half ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+;; Replace bytes without changing any subsequent ELF offsets.
+(def- replace-bytes ((image str) (off i64) (value str)) -> str
+  (bytes-concat (list (sub image 0 off) value (sub image (fx+ off (len value)) (len image)))))
+
+;; Write one altered ELF and require its precise gate verdict, not just a failing exit.
+(def- mutated ((root str) (dir str) (image str) (case (tuple str i64 str any))) -> i64 (!io !fs !fs-ro !try)
+  (let ((path (cat dir "/mutated.so")))
+    (write-file path (replace-bytes image (at case 1) (at case 2)))
+    (expect (at case 0) (at case 3) (outcome (gate/verify root path)))))
+
+;; Run a fixed list of independent byte mutations on the same linker output.
+(def- run-mutations ((root str) (dir str) (image str) (cases (list (tuple str i64 str any))) (passed i64))
+  -> i64 (!io !fs !fs-ro !try)
+  (if (null cases) passed
+    (run-mutations root dir image (cdr cases) (fx+ passed (mutated root dir image (car cases))))))
+
+;; Write one whole altered ELF, for edits that move a table or touch two places at once.
+(def- check-image ((root str) (dir str) (image str) (label str) (want any)) -> i64 (!io !fs !fs-ro !try)
+  (let ((path (cat dir "/mutated.so")))
+    (write-file path image)
+    (expect label want (outcome (gate/verify root path)))))
+
+;; Copy one hash table into a new execute-only PT_LOAD built from the stack header, pointing its
+;; dynamic tag there. Every other table stays readable, so only the hash permission can refuse it.
+(def- hash-in-unreadable-load ((image str) (kind i64) (tag i64)) -> str
+  (let* ((h (fixture-section image kind)) (data (bytes-u64-at image (fx+ h 24))) (size (bytes-u64-at image (fx+ h 32)))
+         (stack (find-program image 1685382481 (bytes-u64-at image 32) (bytes-u16-at image 56)))
+         (off (fx* (fx/ (fx+ (len image) 65535) 65536) 65536)) (va 268435456)
+         (phdr (bytes-concat (list (bytes-u32 1) (bytes-u32 1) (bytes-u64 off) (bytes-u64 va) (bytes-u64 va)
+                                   (bytes-u64 size) (bytes-u64 size) (bytes-u64 65536))))
+         (moved (replace-bytes (replace-bytes image stack phdr)
+                               (fx+ (find-tag image tag (fixture-section-data image 6)) 8) (bytes-u64 va))))
+    (bytes-concat (list moved (s/repeat (bytes-byte 0) (fx- off (len image))) (sub image data (fx+ data size))))))
+
+;; Match loader lookup: a non-local undefined symbol with a value is still an export, while a
+;; required export at value 0 fails even when the load that maps VA 0 is made executable.
+(def- check-loader-exports ((root str) (dir str) (image str) (required str) (leaked str) (extra str))
+  -> i64 (!io !fs !fs-ro !try)
+  (let* ((leaked-image (read-file leaked)) (load (find-program image 1 (bytes-u64-at image 32) (bytes-u16-at image 56)))
+         (zero (replace-bytes (replace-bytes image (fx+ load 4) (bytes-u32 5))
+                              (fx+ (fixture-symbol image required) 8) (bytes-u64 0))))
+    (len (list
+      (expect "first PT_LOAD maps VA 0" 0 (bytes-u64-at image (fx+ load 16)))
+      (check-image root dir (replace-bytes leaked-image (fx+ (fixture-symbol leaked-image extra) 6) (elf-half 0))
+                   "non-local undefined export with a value is not skipped"
+                   (list "unexpected export: alien_internal_data" (cat "unexpected export: " extra)))
+      (check-image root dir zero "required export with value 0 in an executable load"
+                   (list (cat "required export is outside executable PT_LOAD: " required)))))))
+
+;; Reject header, mapping, function metadata and hash mutations with .dynsym still present.
+(def- check-elf-mutations ((root str) (dir str) (image str) (required str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((mach (bytes-u16-at image 18)) (foreign (if (fx= mach 62) 183 62))
+         (symbol (fixture-symbol image required)) (info (fx+ symbol 4))
+         (dyn (fixture-section-data image 6)) (gnu (fixture-section-data image 1879048182))
+         (program (bytes-u64-at image 32)) (phnum (bytes-u16-at image 56))
+         (stack (find-program image 1685382481 program phnum)) (dyn-ph (find-program image 2 program phnum))
+         (kind-error (list (cat "required export is not STB_GLOBAL/STT_FUNC: " required)))
+         (vis-error (list (cat "required export is not STV_DEFAULT: " required)))
+         (outside (list (cat "required export is outside executable PT_LOAD: " required))))
+    (fx+ (check-image root dir (hash-in-unreadable-load image 1879048182 1879047925)
+                      "DT_GNU_HASH in a non-readable PT_LOAD"
+                      '("dynamic hash table is outside readable PT_LOAD"))
+      (run-mutations root dir image
+      (list
+        (vec "ELF32 rejected" 4 (bytes-byte 1) '("candidate is not ELFCLASS64"))
+        (vec "big-endian rejected" 5 (bytes-byte 2) '("candidate is not ELFDATA2LSB"))
+        (vec "wrong ELF machine rejected" 18 (elf-half foreign) '("candidate ELF machine does not match the host"))
+        (vec "ET_EXEC rejected" 16 (elf-half 2) '("candidate is not ET_DYN"))
+        (vec "PIE with interpreter rejected" stack (bytes-u32 3) '("candidate has PT_INTERP (PIE, not a shared library)"))
+        (vec "PIE dynamic flag rejected" (fx+ (find-tag image 1879048187 dyn) 8) (bytes-u64 134217736)
+             '("DT_FLAGS_1 marks a PIE, not a shared library"))
+        (vec "program headers out of bounds" 32 (bytes-u64 (len image)) '("ELF program header table is out of bounds"))
+        (vec "PT_LOAD file size out of bounds" (fx+ program 32) (bytes-u64 (fx+ (len image) 1))
+             '("ELF segment span is out of bounds"))
+        (vec "PT_DYNAMIC file and virtual mappings must agree" (fx+ dyn-ph 8) (bytes-u64 64)
+             '("PT_DYNAMIC does not match its PT_LOAD mapping"))
+        (vec "DT_SYMENT must be 24" (fx+ (find-tag image 11 dyn) 8) (bytes-u64 23) '("invalid DT_STRTAB/DT_STRSZ/DT_SYMTAB/DT_SYMENT"))
+        (vec "DT_SYMTAB outside PT_LOAD" (fx+ (find-tag image 6 dyn) 8) (bytes-u64 4294967296)
+             '("elf: dynamic symbols or their names are outside every load segment"))
+        (vec "empty GNU hash rejected" gnu (bytes-u32 0) '("elf: damaged dynamic hash table"))
+        (vec "GNU bloom must make exports reachable" (fx+ gnu 16)
+             (s/repeat (bytes-byte 0) (fx* (bytes-u32-at image (fx+ gnu 8)) 8))
+             (list (cat "elf: DT_GNU_HASH doesn't lead to " (fixture-first-gnu-name image gnu))))
+        (vec "SHT_DYNSYM offset contradicts the loader" (fx+ (fixture-section image 11) 24) (bytes-u64 0)
+             '("SHT_DYNSYM disagrees with the loader symbol table"))
+        (vec "data in .text is not a function" info (bytes-byte 17) kind-error)
+        (vec "untyped global is not a function" info (bytes-byte 16) kind-error)
+        (vec "weak function is not strong" info (bytes-byte 34) kind-error)
+        (vec "untyped weak symbol is not strong or callable" info (bytes-byte 32) kind-error)
+        (vec "local IFUNC cannot satisfy the ABI" info (bytes-byte 10) kind-error)
+        (vec "hidden function rejected" (fx+ symbol 5) (bytes-byte 2) vis-error)
+        (vec "internal function rejected" (fx+ symbol 5) (bytes-byte 1) vis-error)
+        (vec "protected function rejected" (fx+ symbol 5) (bytes-byte 3) vis-error)
+        (vec "undefined function cannot satisfy the ABI" (fx+ symbol 6) (elf-half 0) outside)
+        (vec "function value outside the executable load" (fx+ symbol 8) (bytes-u64 4294967296) outside)) 0))))
+
+;; Resolve the first GNU-hashed name, whose bloom lookup must fail when all bits are cleared.
+(def- fixture-first-gnu-name ((image str) (gnu i64)) -> str
+  (let* ((symtab (fixture-section-data image 11)) (strtab (fixture-section-data image 3))
+         (first (fx+ symtab (fx* 24 (bytes-u32-at image (fx+ gnu 4)))))
+         (name (fx+ strtab (bytes-u32-at image first))))
+    (sub image name (bytes-find-byte image name 0))))
+
+;; Put all nonzero indices in a single valid SysV chain, independent of the names' hashes.
+(def- single-chain ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx= i n) (bytes-concat (reverse (cons (bytes-u32 0) acc)))
+    (single-chain (fx+ i 1) n (cons (bytes-u32 i) acc))))
+
+;; Rewrite DT_HASH as that single chain, so a later name edit still reaches the gate itself.
+(def- one-bucket-image ((image str)) -> str
+  (let* ((hash (fixture-section-data image 5)) (n (bytes-u32-at image (fx+ hash 4))))
+    (replace-bytes image hash
+                   (bytes-concat (list (bytes-u32 1) (bytes-u32 n)
+                                       (single-chain 2 n (list (bytes-u32 0) (bytes-u32 1))))))))
+
+;; Change only a name byte without affecting hash reachability, so the name validator must reject it.
+(def- check-sysv ((root str) (dir str) (path str) (required str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((image (read-file path)) (hash (fixture-section-data image 5)) (buckets (bytes-u32-at image hash))
+         (n (bytes-u32-at image (fx+ hash 4))) (bad (cat dir "/no-sysv-buckets.so"))
+         (name (fx+ (fixture-section-data image 3) (bytes-u32-at image (fixture-symbol image required))))
+         (one (one-bucket-image image)))
+    (write-file bad (replace-bytes image (fx+ hash 8) (s/repeat (bytes-byte 0) (fx* buckets 4))))
+    (len (list
+      (expect "SysV hash alone accepted" (len image) (outcome (gate/verify root path)))
+      (expect "SysV hash with no reachable definitions rejected" t (r/err-p (gate/verify root bad)))
+      (check-image root dir (hash-in-unreadable-load image 5 4) "DT_HASH in a non-readable PT_LOAD"
+                   '("dynamic hash table is outside readable PT_LOAD"))
+      (mutated root dir image (vec "one-bucket SysV table accepted" hash
+                                   (sub one hash (fx+ hash (fx* (fx+ n 3) 4))) (len image)))
+      (mutated root dir one (vec "newline in loader symbol rejected" (fx+ name 3) (bytes-byte 10)
+                                 '("control or non-ASCII byte in ELF dynamic symbol name")))
+      (mutated root dir one (vec "raw at-sign bytes are not a version suffix" (fx+ name (fx- (len required) 3)) "@@x"
+                                 (list (cat "missing required export: " required)
+                                       (cat "unexpected export: " (sub required 0 (fx- (len required) 3)) "@@x"))))))))
+
+;; Lay the two version records out first and their single auxiliary entries after them, as some
+;; linkers do. The first aux offset (40) then passes its next-record offset (20) quite legally.
+(def- records-before-aux ((image str)) -> str
+  (let* ((vd (fixture-section-data image 1879048189)) (aux (bytes-u32-at image (fx+ vd 12)))
+         (second (fx+ vd (bytes-u32-at image (fx+ vd 16)))) (aux2 (bytes-u32-at image (fx+ second 12)))
+         (first (replace-bytes (replace-bytes (sub image vd (fx+ vd 20)) 12 (bytes-u32 40)) 16 (bytes-u32 20)))
+         (rest (replace-bytes (sub image second (fx+ second 20)) 12 (bytes-u32 28))))
+    (replace-bytes image vd (bytes-concat (list first rest (sub image (fx+ vd aux) (fx+ (fx+ vd aux) 8))
+                                                (sub image (fx+ second aux2) (fx+ (fx+ second aux2) 8)))))))
+
+;; The linker emits a named default version. Alter its version metadata one fact at a time; the
+;; empty-marker case uses a one-bucket SysV image, because no GNU chain would find an empty name.
+(def- check-versions ((root str) (dir str) (image str) (required str) (versioned-sysv str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((symtab (fixture-section-data image 11)) (symbol (fixture-symbol image required))
+         (off (fx+ (fixture-section-data image 1879048191) (fx/ (fx- symbol symtab) 12)))
+         (ver (bytes-u16-at image off)) (dyn (fixture-section-data image 6))
+         (msg (list (cat "invalid or non-default ELF symbol version: " required)))
+         (sysv (one-bucket-image (read-file versioned-sysv))) (marker (fixture-symbol sysv "ALIEN_ML_1"))
+         (marker-ver (fx+ (fixture-section-data sysv 1879048191)
+                          (fx/ (fx- marker (fixture-section-data sysv 11)) 12)))
+         (empty (replace-bytes (replace-bytes sysv marker (bytes-u32 0)) marker-ver (elf-half 3))))
+    (len (list
+      (mutated root dir image (vec "non-default version cannot satisfy unversioned export" off (elf-half (fxxor ver 32768)) msg))
+      (mutated root dir image (vec "version reference must have a definition" off (elf-half 32767) msg))
+      (mutated root dir image (vec "DT_VERSYM must fit in PT_LOAD" (fx+ (find-tag image 1879048176 dyn) 8) (bytes-u64 4294967296)
+                                   '("DT_VERSYM is out of bounds")))
+      (check-image root dir empty "empty-named marker with an unknown version" '("unexpected export: "))
+      (check-image root dir (records-before-aux image) "version records before their auxiliaries accepted"
+                   (len image))))))
+
+;; Alter just the on-disk size, keeping the ELF contents and trusted headers unchanged.
+(def- check-packed-size ((root str) (path str) (cap i64) (size i64)) -> i64 (!io !fs-ro !exec !try)
+  (run! (list "truncate" "-s" (str size) path))
+  (expect (cat "packed size " (str size))
+          (list (cat "candidate size " (str size) " B exceeds cap " (str cap) " B"))
+          (outcome (gate/verify root path))))
+
+;; Prove the production cap rejects oversized files before attempting to read their sparse tails.
+(def- check-packed-sizes ((root str) (dir str) (image str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((path (cat dir "/packed.so")) (cap (gate/packed-cap)))
+    (write-file path image)
+    (fx+ (check-packed-size root path cap (fx+ cap 1)) (check-packed-size root path cap (fx* cap 2)))))
+
+;; Add one public declaration, require the count error, and restore the original header.
+(def- wrong-header-count ((dir str) (path str) (header str) (prefix str) (n i64)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((rel (cat "ext/ml/" header)) (file (cat dir "/" rel)) (text (read-file file)))
+    (write-file file (cat text "\nRT_FFI_API int " prefix "count_mutant(void);\n"))
+    (let ((got (outcome (gate/verify dir path))))
+      (write-file file text)
+      (expect header (list (cat rel ": expected " (str n) " declarations, found " (str (fx+ n 1)))) got))))
+
+;; Check each frozen declaration count against an otherwise valid three-header source checkout.
+(def- check-header-counts ((root str) (dir str) (path str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((rel "ext/ml/"))
+    (run! (list "mkdir" "-p" (cat dir "/" rel)))
+    (write-file (cat dir "/" rel "rt_ffi_api.h") (read-file (cat root "/" rel "rt_ffi_api.h")))
+    (write-file (cat dir "/" rel "rt_dlpack.h") (read-file (cat root "/" rel "rt_dlpack.h")))
+    (write-file (cat dir "/" rel "rt_dw_stream.h") (read-file (cat root "/" rel "rt_dw_stream.h")))
+    (len (list
+      (wrong-header-count dir path "rt_ffi_api.h" "alien_ml_ffi_" 66)
+      (wrong-header-count dir path "rt_dlpack.h" "alien_ml_" 13)
+      (wrong-header-count dir path "rt_dw_stream.h" "rt_dw_" 11)))))
+
+;; Exercise the real gate on freestanding DSOs without loading or executing the artifacts.
+(def- check-dsos ((root str) (alien str) (names (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((obj (fixture-object dir alien names)) (nodelete '("-z" "nodelete" "--hash-style=gnu"))
+         (missing-name "alien_ml_ffi_create") (leaked-name "alien_internal_foo")
+         (ok (fixture-so dir obj "libalien_ml_rt" "ALIEN_ML_1" names nodelete))
+         (unversioned (fixture-so dir obj "unversioned" "" names nodelete))
+         (no-flags (fixture-so dir obj "no-flags" "ALIEN_ML_1" names nil))
+         (now-only (fixture-so dir obj "now-only" "ALIEN_ML_1" names '("-z" "now" "-soname" "NODELETE")))
+         (others (without-name names missing-name nil))
+         (missing (fixture-so dir obj "missing" "ALIEN_ML_1" others nodelete))
+         (name-with-space (space-fixture dir obj missing-name others nodelete))
+         (leaked (fixture-so dir obj "leaked" "" (cons "alien_internal_data" (cons leaked-name names)) nodelete))
+         (sysv (fixture-so dir obj "sysv" "" names '("-z" "nodelete" "--hash-style=sysv")))
+         (versioned-sysv (fixture-so dir obj "versioned-sysv" "ALIEN_ML_1" names
+                                     '("-z" "nodelete" "--hash-style=sysv")))
+         (both (fixture-so dir obj "both" "" names '("-z" "nodelete" "--hash-style=both")))
+         (no-exports (fixture-so dir obj "no-exports" "" nil nodelete))
+         (raw (read-file ok)) (plain (read-file unversioned))
+         (not-elf (cat dir "/not-elf.so")) (bytes (car (sys-stat ok))))
+    (write-file not-elf "NODELETE is not an ELF header\n")
+    (fx+ (fx+ (fx+ (fx+ (check-elf-mutations root dir plain missing-name)
+                        (check-loader-exports root dir plain missing-name leaked leaked-name))
+                   (check-versions root dir raw missing-name versioned-sysv))
+               (fx+ (check-sysv root dir sysv missing-name) (fx+ (check-packed-sizes root dir raw) (check-header-counts root dir ok))))
+      (expect-linked root dir ok unversioned no-flags now-only missing missing-name leaked leaked-name name-with-space
+                     no-exports both raw not-elf bytes))))
+
+;; Keep normal linker output and file-adapter checks separate from byte-level mutations.
+(def- expect-linked ((root str) (dir str) (ok str) (unversioned str) (no-flags str) (now-only str) (missing str)
+                     (missing-name str) (leaked str) (leaked-name str) (name-with-space str) (no-exports str)
+                     (both str) (raw str) (not-elf str) (bytes i64)) -> i64 (!io !fs !fs-ro !try)
+  (len (list
+      (expect "packed limit" 12582912 (gate/packed-cap))
+      (expect "named version script accepted" bytes (outcome (gate/verify root ok)))
+      (expect "anonymous version script accepted" (car (sys-stat unversioned)) (outcome (gate/verify root unversioned)))
+      (expect "DT_FLAGS_1 absent" '("DT_FLAGS_1 is missing NODELETE") (outcome (gate/verify root no-flags)))
+      (expect "NODELETE in SONAME does not count" '("DT_FLAGS_1 is missing NODELETE") (outcome (gate/verify root now-only)))
+      (expect "required symbol missing from .dynsym" (list (cat "missing required export: " missing-name)) (outcome (gate/verify root missing)))
+      (expect "leaked data and internal function" (list "unexpected export: alien_internal_data" (cat "unexpected export: " leaked-name))
+              (outcome (gate/verify root leaked)))
+      (expect "symbol names retain trailing bytes"
+              (list (cat "missing required export: " missing-name) (cat "unexpected export: " missing-name " "))
+              (outcome (gate/verify root name-with-space)))
+      (expect "no dynamic definitions rejected" '("empty ELF dynamic symbol/hash table") (outcome (gate/verify root no-exports)))
+      (expect "both loader hashes accepted" (car (sys-stat both)) (outcome (gate/verify root both)))
+      (let ((sectionless (cat dir "/sectionless.so")))
+        (write-file sectionless (replace-bytes (replace-bytes raw 40 (bytes-u64 0)) 60 (bytes-u32 0)))
+        (expect "no section headers required" bytes (outcome (gate/verify root sectionless))))
+      (expect "custom cap inclusive" bytes (outcome (gate/verify-with-cap root ok bytes)))
+      (expect "custom cap one byte short" (list (cat "candidate size " (str bytes) " B exceeds cap " (str (fx- bytes 1)) " B"))
+              (outcome (gate/verify-with-cap root ok (fx- bytes 1))))
+      (expect "zero cap rejected" '("size cap must be positive") (outcome (gate/verify-with-cap root ok 0)))
+      (expect "missing file rejected" '("candidate must be a nonempty regular file") (outcome (gate/verify root (cat dir "/absent.so"))))
+      (expect "non-ELF rejected" t (r/err-p (gate/verify root not-elf)))
+      (expect "missing contract headers rejected" t (r/err-p (gate/verify (cat dir "/unknown") ok))))))
+
+;; Preflight optional tools used only to build fixtures and set sparse file sizes.
+(def- missing-tools ((tools (list str)) (missing (list str))) -> (list str) (!fs-ro !exec)
+  (if (null tools) (reverse missing)
+    (missing-tools (cdr tools) (if (null (sh/which (car tools))) (cons (car tools) missing) missing))))
+
+;; Entry for the live ML runner and `alien --run main` optimization and GC matrix.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (sys-getcwd))
+         (names (unwrap-exports (gate/required-exports root)))
+         (ffi (unwrap-exports (gate/header-exports (read-file (cat root "/ext/ml/rt_ffi_api.h")) "alien_ml_ffi_")))
+         (header-checks (check-headers ffi names))
+         (missing (missing-tools '("ld" "objcopy" "truncate" "mkdir") nil)))
+    (if (not (null missing))
+      (tk/skip-suite! "p3_so_contract_gate" (cat (string-join missing ", ") " not found"))
+      (let* ((alien (sh/getenv-or "ALIEN_BIN" (cat root "/build/alien")))
+             (dso-checks (sh/with-temp-dir "alien-so-contract" (lambda (dir) (check-dsos root alien names dir)))))
+        (print (cat "p3_so_contract_gate: " (str (fx+ header-checks dso-checks)) " checks passed"))))
+    0))
