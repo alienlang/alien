@@ -1,0 +1,325 @@
+;;; tests/ml/ffi/host_leaves/w30_pure_drivers/c7c_parity_driver.aln -- Pure Alien parity driver for the Vulkan ops
+;;; leaves (vkops_*) and the C dispatch layer above them (rt_vulkan_ops.c, rt_vulkan_dispatch.c).
+;;; Checks error formatting against a reference, id validation on unaligned random ids, device and slot helpers,
+;;; prepare_op for all 15 ops, the job-check matrix, and the unavailable-device paths of the dispatch layer.
+;;; Prints C7C_PARITY_OK when every check passes. m18_c7c_vulkan_ops_fs_test.aln builds and runs it.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((d c-ptr) (v i32) (n i64)) -> c-ptr)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-copy-err "vkops_copy_err" ((d c-ptr) (dl i64) (m c-ptr) (ml i64)) -> i64)
+(extern-c c-fmt-err "vkops_format_vk_err" ((d c-ptr) (dl i64) (m c-ptr) (ml i64) (vr i64)) -> i64)
+(extern-c c-ids-ok "vkops_embed_ids_ok" ((p c-ptr) (pl i64) (n i64) (v i64) (k i64)) -> i64)
+(extern-c c-job-chk "vkops_job_check" ((op i64) (ho i64) (ob i64) (n i64)) -> i64)
+(extern-c c-dev-score "vkops_dev_score" ((av i64) (dt i64) (qf i64) (mt i64)) -> i64)
+(extern-c c-has-ext "vkops_has_ext" ((e c-ptr) (el i64) (n i64) (s c-ptr) (sl i64)) -> i64)
+(extern-c c-qfam "vkops_compute_family" ((q c-ptr) (ql i64) (nq i64)) -> i64)
+(extern-c c-pmem "vkops_pick_memory" ((m c-ptr) (ml i64)) -> i64)
+(extern-c c-lim "vkops_check_limits" ((l c-ptr) (ll i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c c-bsz "vkops_buf_size" ((nb i64) (mr i64)) -> i64)
+(extern-c c-sfind "vkops_slot_find" ((b c-ptr) (bl i64) (m c-ptr) (ml i64) (ma i64)) -> i64)
+(extern-c c-scmt "vkops_slot_commit" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (m c-ptr) (ml i64) (ix i64)) -> i64)
+(extern-c c-sfree "vkops_slot_free" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (m c-ptr) (ml i64) (h i64)) -> i64)
+(extern-c c-spop "vkops_slot_pop" ((b c-ptr) (bl i64)) -> i64)
+(extern-c c-xfer "vkops_validate_xfer" ((s c-ptr) (sl i64) (h i64) (nb i64) (hp i64)) -> i64)
+(extern-c c-info "vkops_pack_info" ((o c-ptr) (ol i64) (p c-ptr) (pl i64) (m c-ptr) (ml i64)) -> i64)
+(extern-c c-prep "vkops_prepare_op" ((s c-ptr) (sl i64) (r c-ptr) (rl i64) (o c-ptr) (ol i64) (no i64)) -> i64)
+
+;; Fails with a tagged diagnostic when ok is false.
+(def- chk! ((msg str) (ok bool)) -> bool (if ok t (error (cat "C7C PARITY FAIL: " msg))))
+
+;; Address of an exported rt_vulkan_* function. extern-c reserves the rt_ prefix, so these go through the
+;; dynamic symbol table of the program itself (dlopen NULL, RTLD_NOW = 2).
+(def- rt-fn ((nm str)) -> int !ffi
+  (let ((p (c-dlsym (c-dlopen 0 2) nm)))
+    (chk! (cat "exported symbol " nm) (not (ffi-ptr-null? p)))
+    p))
+
+;; bool rt_vulkan_embed_ids_ok(const void *, uint32_t, uint32_t, enum). C defines only the low byte of a bool result.
+(def- rt-ids-ok? ((p int) (n i64) (v i64) (k i64)) -> bool !ffi
+  (not (fx= (call-c-fn (c-fn (c-ptr u32 u32 i32) -> u8) (rt-fn "rt_vulkan_embed_ids_ok") p n v k) 0)))
+(def- rt-run-job ((ctx int) (job int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (rt-fn "rt_vulkan_run_job") ctx job))
+(def- rt-add ((ctx int) (ha i64) (hb i64) (hc i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u64 u32) -> i32) (rt-fn "rt_vulkan_add_f32") ctx ha hb hc n))
+(def- rt-copy ((ctx int) (hs i64) (hd i64) (desc int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 c-ptr) -> i32) (rt-fn "rt_vulkan_copy_strided_f32") ctx hs hd desc))
+(def- rt-init-ex ((out int) (path int) (err int) (esz i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> i32) (rt-fn "rt_vulkan_init_ex") out path err esz))
+
+;; Value of the hex digits s[i..] appended to acc.
+(def- hx-lp ((s str) (i i64) (acc int)) -> int
+  (if (fx>= i (len s)) acc
+    (let* ((c (byte s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t (error (cat "hx: bad digit in " s))))))
+      (hx-lp s (fx+ i 1) (u64-or (u64-shl acc 4) d)))))
+
+;; Unsigned 64-bit value of a "0x..." constant (the reader has no hex literals).
+(def- hx ((s str)) -> int
+  (if (and (fx>= (len s) 3) (fx<= (len s) 18) (fx= (byte s 0) 48) (fx= (byte s 1) 120))
+    (hx-lp s 2 0)
+    (error (cat "hx: want 0x and 1 to 16 digits: " s))))
+
+;; Converts a word to i64. A word outside the fixnum range is an error, never another value.
+(def- narrow ((v int)) -> i64 (if (fixnump v) v (error (cat "narrow: word out of range: " (str v)))))
+
+(def- wr32! ((p int) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 p off v) 0))
+(def- wr64! ((p int) (off i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 p off v) 0))
+(def- rd32 ((p int) (off i64)) -> i64 !ffi (ffi-read-u32 p off))
+(def- rd64 ((p int) (off i64)) -> int !ffi (ffi-read-u64 p off))
+
+;; Copies the bytes of s from i on to p + off (no NUL).
+(def- put-str! ((p int) (off i64) (s str) (i i64)) -> i64 !ffi
+  (if (fx>= i (len s)) 0 (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (put-str! p off s (fx+ i 1)))))
+
+;; New buffer holding exactly the bytes of s, so that Memcheck sees any read past them.
+(def- bytes-of ((s str)) -> int !ffi (let ((p (c-malloc (len s)))) (put-str! p 0 s 0) p))
+
+;; True when bytes i..n-1 of s are at p.
+(def- prefix? ((p int) (s str) (n i64) (i i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 p i) (byte s i)) (prefix? p s n (fx+ i 1)))))
+
+;; True when p holds the first n bytes of s, then a NUL.
+(def- cstr-eq? ((p int) (s str) (n i64)) -> bool !ffi (and (prefix? p s n 0) (fx= (ffi-read-u8 p n) 0)))
+
+;; True when the NUL-terminated string in the n bytes at p contains s from offset i on.
+(def- cstr-has? ((p int) (n i64) (s str) (i i64)) -> bool !ffi
+  (cond ((or (fx> (fx+ i (len s)) n) (fx= (ffi-read-u8 p i) 0)) nil)
+        ((prefix? (u64+ p i) s (len s) 0) t)
+        (t (cstr-has? p n s (fx+ i 1)))))
+
+;; RNG (xorshift64 state in the cell c).
+(def- nx ((c int)) -> int !ffi
+  (let* ((r (ffi-read-u64 c 0))
+         (a (u64-xor r (u64-shl r 13)))
+         (b (u64-xor a (u64-shr a 7)))
+         (d (u64-xor b (u64-shl b 17))))
+    (progn (ffi-write-u64 c 0 d) d)))
+(def- nxm ((c int) (n i64)) -> i64 !ffi (narrow (u64-rem (nx c) n)))
+
+;; ---------------------------------------------------------------------------
+;; Error text and embedding ids.
+;; ---------------------------------------------------------------------------
+
+;; vkops_format_vk_err into cap bytes equals the truncated "msg" (vr = 0) or "msg (VkResult vr)".
+(def- fmt-case! ((got int) (msg str) (mbuf int) (vr i64) (cap i64)) -> bool !ffi
+  (let* ((full (if (fx= vr 0) msg (cat msg " (VkResult " (str vr) ")")))
+         (n (if (fx< (len full) cap) (len full) (fx- cap 1)))
+         (tag (cat " cap=" (str cap) " vr=" (str vr)))
+         (wn (c-fmt-err got cap mbuf (len msg) vr)))
+    (chk! (cat "format_vk_err text" tag) (cstr-eq? got full n))
+    (chk! (cat "format_vk_err length" tag) (fx= wn n))))
+
+;; Every capacity 1..48 for each result code; the byte after the buffer must keep its 0xAA fill.
+(def- fmt-sweep! ((got int) (msg str) (mbuf int) (vrs (list i64)) (cap i64)) -> bool !ffi
+  (cond ((null vrs) t)
+        ((fx> cap 48) (fmt-sweep! got msg mbuf (cdr vrs) 1))
+        (t (c-memset got (narrow (hx "0xAA")) 64)
+           (fmt-case! got msg mbuf (car vrs) cap)
+           (chk! (cat "format_vk_err past the end, cap=" (str cap)) (fx= (ffi-read-u8 got cap) (narrow (hx "0xAA"))))
+           (fmt-sweep! got msg mbuf vrs (fx+ cap 1)))))
+
+;; Random int32 result codes and capacities.
+(def- fmt-random! ((c int) (got int) (msg str) (mbuf int) (i i64)) -> bool !ffi
+  (if (fx>= i 256) t
+    (let* ((u (nxm c (fxshl 1 32))) (vr (if (fx>= u (fxshl 1 31)) (fx- u (fxshl 1 32)) u)) (cap (fx+ 1 (nxm c 48))))
+      (fmt-case! got msg mbuf vr cap)
+      (fmt-random! c got msg mbuf (fx+ i 1)))))
+
+(def- test-errors! ((c int)) -> i64 !ffi
+  (let ((z (c-calloc 8 1)) (ab (bytes-of "ab")) (abcd (bytes-of "abcd")) (got (c-malloc 64))
+        (long (bytes-of "vkQueueSubmit failed")) (short (bytes-of "op")))
+    (put-str! z 0 "X" 0)
+    (chk! "copy_err cap 0" (and (fx= (c-copy-err z 0 ab 2) 0) (cstr-eq? z "X" 1)))
+    (chk! "copy_err cap 2" (and (fx= (c-copy-err z 2 abcd 4) 1) (cstr-eq? z "a" 1)))
+    (fmt-sweep! got "vkQueueSubmit failed" long (list 0 1 -1 -2 -4 5 10 -10 99999 -99999 2147483647 -2147483648) 1)
+    (fmt-random! c got "op" short 0)
+    (c-free z) (c-free ab) (c-free abcd) (c-free got) (c-free long) (c-free short) 0))
+
+;; Reference: ids i..n-1 are all in [0, v); kind 2 is i64, kind 1 is i32, every other kind is u32.
+(def- ref-ids-ok? ((p int) (n i64) (v i64) (k i64) (i i64)) -> bool !ffi
+  (if (fx>= i n) t
+    (let ((id (cond ((fx= k 2) (ffi-read-i64-fx p (fx* i 8))) ((fx= k 1) (ffi-read-i32 p (fx* i 4))) (t (rd32 p (fx* i 4))))))
+      (and (fx>= id 0) (fx< id v) (ref-ids-ok? p n v k (fx+ i 1))))))
+
+;; Random ids in [-10, 110).
+(def- ids-fill! ((c int) (p int) (n i64) (k i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((id (fx- (nxm c 120) 10)))
+      (if (fx= k 2) (ffi-write-i64 p (fx* i 8) id) (wr32! p (fx* i 4) id))
+      (ids-fill! c p n k (fx+ i 1)))))
+
+;; 512 unaligned id arrays; kinds -1..3, the unknown ones being treated as u32.
+(def- test-ids! ((c int) (i i64)) -> bool !ffi
+  (if (fx>= i 512) t
+    (let* ((n (nxm c 9)) (v (nxm c 100)) (k (fx- (nxm c 5) 1)) (nb (fx* n (if (fx= k 2) 8 4)))
+           (raw (c-malloc (fx+ nb 1))) (p (u64+ raw 1)))
+      (ids-fill! c p n k 0)
+      (let* ((want (ref-ids-ok? p n v k 0)) (leaf (c-ids-ok p nb n v k)) (host (rt-ids-ok? p n v k)))
+        (chk! (cat "vkops_embed_ids_ok case " (str i)) (fx= leaf (if want 1 0)))
+        (chk! (cat "rt_vulkan_embed_ids_ok case " (str i)) (equal host want)))
+      (c-free raw)
+      (test-ids! c (fx+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Device selection, limits and buffer slots.
+;; ---------------------------------------------------------------------------
+
+;; Vulkan 1.1 devices rank discrete 5, integrated 4, virtual 3, CPU 2, other 1; Vulkan 1.0 is rejected.
+(def- test-device! () -> i64 !ffi
+  (let ((exts (c-calloc 520 1)) (nm (c-calloc 260 1)) (qf (c-calloc 48 1)) (mp (c-calloc 520 1)) (lim (c-calloc 504 1))
+        (caps (c-calloc 12 1)))
+    (chk! "dev_score Vulkan 1.0" (fx= (c-dev-score 4194304 2 0 0) 0))
+    (chk! "dev_score type 2" (fx= (c-dev-score 4198400 2 0 0) 5))
+    (chk! "dev_score type 1" (fx= (c-dev-score 4198400 1 0 0) 4))
+    (chk! "dev_score type 3" (fx= (c-dev-score 4198400 3 0 0) 3))
+    (chk! "dev_score type 4" (fx= (c-dev-score 4198400 4 0 0) 2))
+    (chk! "dev_score type 0" (fx= (c-dev-score 4198400 0 0 0) 1))
+    (c-memset exts 65 256) (c-memset nm 65 256) (ffi-write-u8 nm 256 66)
+    (chk! "has_ext 256 bytes" (fx= (c-has-ext exts 260 1 nm 256) 1))
+    (chk! "has_ext 257 bytes, last one differs" (fx= (c-has-ext exts 260 1 nm 257) 0))
+    (ffi-write-u8 nm 256 0)
+    (chk! "has_ext 257 bytes" (fx= (c-has-ext exts 260 1 nm 257) 1))
+    (wr32! qf 0 1) (wr32! qf 4 2) (wr32! qf 24 2) (wr32! qf 28 1)
+    (chk! "compute_family" (fx= (c-qfam qf 48 2) 1))
+    (chk! "compute_family short" (fx= (c-qfam qf 24 2) 4294967295))
+    (wr32! mp 0 2) (wr32! mp 4 6) (wr32! mp 12 14)
+    (chk! "pick_memory" (fx= (c-pmem mp 520) 1))
+    (wr32! lim 32 40) (wr32! lim 36 99) (wr32! lim 216 2048) (wr32! lim 220 0)
+    (wr32! lim 224 100000) (wr32! lim 232 256) (wr32! lim 236 64) (wr32! lim 240 16)
+    (chk! "check_limits" (and (fx= (c-lim lim 504 caps 12) 1) (fx= (rd32 caps 0) 99) (fx= (rd32 caps 4) 65535)))
+    (wr32! lim 32 39)
+    (chk! "check_limits too small" (fx= (c-lim lim 504 caps 12) 0))
+    (chk! "buf_size 0" (fx= (c-bsz 0 1024) 16))
+    (chk! "buf_size -1" (fx= (c-bsz -1 1024) -7))
+    (chk! "buf_size over the limit" (fx= (c-bsz 1025 1024) -3))
+    (c-free exts) (c-free nm) (c-free qf) (c-free mp) (c-free lim) (c-free caps) 0))
+
+(def- test-slots! () -> i64 !ffi
+  (let ((slots (c-calloc 4096 64)) (bmp (c-calloc 66 8)) (meta (c-calloc 160 1)) (props (c-calloc 824 1)) (info (c-calloc 440 1)))
+    (chk! "slot_find" (fx= (c-sfind bmp 528 meta 160 0) 0))
+    (wr64! slots 0 777) (wr64! slots 16 64) (wr64! slots 24 64)
+    (let ((h0 (c-scmt slots 262144 bmp 528 meta 160 0)))
+      (chk! "slot_commit" (and (fx= h0 4096) (u64= (rd64 meta 128) 1) (u64= (rd64 meta 136) 64)))
+      (chk! "validate_xfer 64" (fx= (c-xfer slots 262144 h0 64 1) 0))
+      (chk! "validate_xfer 65" (fx= (c-xfer slots 262144 h0 65 1) -2))
+      (chk! "slot_free" (and (fx= (c-sfree slots 262144 bmp 528 meta 160 h0) 0) (u64= (rd64 meta 128) 0) (u64= (rd64 meta 136) 0))))
+    (wr64! slots 64 888)
+    (chk! "slot_commit 1" (fx= (c-scmt slots 262144 bmp 528 meta 160 1) 4097))
+    (chk! "slot_pop" (fx= (c-spop bmp 528) 1))
+    (chk! "slot_pop empty" (fx= (c-spop bmp 528) -1))
+    (wr32! props 0 4198400) (wr32! props 324 1048576) (put-str! props 20 "VkC7C" 0)
+    (chk! "pack_info" (and (fx= (c-info info 440 props 824 meta 160) 0) (fx= (rd32 info 384) 4198400) (fx= (ffi-read-u8 info 408) 1)))
+    (c-free slots) (c-free bmp) (c-free meta) (c-free props) (c-free info) 0))
+
+;; ---------------------------------------------------------------------------
+;; prepare_op for all 15 ops.
+;; ---------------------------------------------------------------------------
+
+;; Live 64-byte slot idx with lb logical and ab allocated bytes.
+(def- set-slot! ((sl int) (idx i64) (lb i64) (ab i64)) -> i64 !ffi
+  (let ((s (u64+ sl (fx* idx 64))))
+    (wr64! s 0 (fx+ 100 idx)) (wr64! s 16 lb) (wr64! s 24 ab) (wr64! s 32 1) (wr32! s 40 1)))
+
+;; Writes xs to the request words from i on.
+(def- put-words! ((req int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (wr64! req (fx* i 8) (car xs)) (put-words! req (fx+ i 1) (cdr xs)))))
+
+;; Request for op k on slots 0..3 with b0..b3 bytes: handles in words 1..4, limits in 13..14, dims from word 15.
+(def- init-req! ((sl int) (req int) (k i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (dims (list i64))) -> i64 !ffi
+  (progn (c-memset req 0 192)
+         (put-words! req 0 (list k 4096 4097 4098 4099)) (put-words! req 13 (list 65535 65535)) (put-words! req 15 dims)
+         (set-slot! sl 0 b0 b0) (set-slot! sl 1 b1 b1) (set-slot! sl 2 b2 b2) (set-slot! sl 3 b3 b3)))
+
+;; Prepares the request (no = operand count and option bits); the result must be want.
+(def- prep! ((sl int) (req int) (out int) (nm str) (no i64) (want i64)) -> bool !ffi
+  (let ((rc (c-prep sl 262144 req 192 out 56 no))) (chk! (cat "prepare_op " nm ": got " (str rc)) (fx= rc want))))
+
+;; Word w of the prepared dispatch must be want (word 10 is the x group count).
+(def- out-is! ((out int) (nm str) (w i64) (want i64)) -> bool !ffi
+  (chk! (cat "prepare_op " nm " out[" (str w) "]") (fx= (rd32 out (fx* w 4)) want)))
+
+(def- test-prepare-dense! ((sl int) (req int) (out int)) -> bool !ffi
+  (progn
+    (init-req! sl req 0 512 512 512 0 (list 128)) (prep! sl req out "add" 3 0) (out-is! out "add" 10 2)
+    (init-req! sl req 1 256 256 256 0 (list 64)) (prep! sl req out "swiglu" 3 0) (out-is! out "swiglu" 10 1)
+    ;; No weights: handle word 2 is 0 and bit 1 of the optional-operand mask is set.
+    (init-req! sl req 2 512 0 512 0 (list 4 8)) (put-words! req 2 (list 0))
+    (prep! sl req out "rmsnorm" (fxor 3 (fxshl 2 8)) 0) (out-is! out "rmsnorm" 10 4)
+    (init-req! sl req 3 256 256 0 0 (list 4 16)) (prep! sl req out "softmax" 2 0) (out-is! out "softmax" 10 4)
+    (init-req! sl req 4 1024 1024 1024 1024 (list 4 4 8)) (prep! sl req out "rope" 4 0) (out-is! out "rope" 10 1)
+    (init-req! sl req 5 8192 8192 8192 0 (list 32 48 16)) (prep! sl req out "gemm" 3 0)
+    (out-is! out "gemm" 10 3) (out-is! out "gemm" 11 2)
+    (init-req! sl req 6 1024 1024 1024 0 (list 8 16)) (prep! sl req out "gemv" 3 0) (out-is! out "gemv" 10 8)
+    (init-req! sl req 7 1024 1024 1024 1024 (list 4 64)) (prep! sl req out "q8_gemv" 4 0) (out-is! out "q8_gemv" 10 4)))
+
+(def- test-prepare-rest! ((sl int) (req int) (out int)) -> bool !ffi
+  (progn
+    (init-req! sl req 8 4096 1024 4096 0 (list 4 16 10 2)) (prep! sl req out "embed" 3 0)
+    (put-words! req 18 (list 3)) (prep! sl req out "embed, bad id kind" 3 -2)
+    (init-req! sl req 9 4096 4096 4096 4096 (list 4 96 32)) (prep! sl req out "q4_gemv" 4 0) (out-is! out "q4_gemv" 10 4)
+    (put-words! req 17 (list 10)) (prep! sl req out "q4_gemv, bad group" 4 -2)
+    (init-req! sl req 10 131072 131072 131072 131072 (list 2 12 3 8 16 32 64 (narrow (hx "0x3F800000")) 1))
+    (prep! sl req out "sdpa" 4 0) (out-is! out "sdpa" 3 4)
+    (put-words! req 17 (list 5)) (prep! sl req out "sdpa, 12 heads over 5" 4 -2)
+    ;; Three halves are 6 logical bytes in a 16-byte allocation.
+    (init-req! sl req 11 16 6 0 0 (list 3)) (set-slot! sl 1 6 16) (prep! sl req out "cast f32 to f16" 2 0)
+    (init-req! sl req 12 6 16 0 0 (list 3)) (set-slot! sl 0 6 16) (prep! sl req out "cast f16 to f32" 2 0)
+    (init-req! sl req 13 96 96 0 0 (list 2 3 4 0 12 4 0 12 4)) (prep! sl req out "copy" 2 0)
+    (prep! sl req out "copy, no descriptor" (fxor 2 (fxshl 1 16)) -2)
+    (init-req! sl req 14 16384 16384 16384 16384 (list 2 4 96 32)) (prep! sl req out "q4_gemm" 4 0) (out-is! out "q4_gemm" 10 8)
+    (put-words! req 18 (list 14)) (prep! sl req out "q4_gemm, bad group" 4 -2)))
+
+(def- test-prepare! () -> i64 !ffi
+  (let ((sl (c-calloc 4096 64)) (req (c-malloc 192)) (out (c-malloc 56)))
+    (test-prepare-dense! sl req out) (test-prepare-rest! sl req out)
+    (c-free sl) (c-free req) (c-free out) 0))
+
+;; ---------------------------------------------------------------------------
+;; Job checks and the dispatch layer without a device.
+;; ---------------------------------------------------------------------------
+
+;; 1: nothing to do. 2: seed the output first (strided copy, or an odd f16 cast with trailing bytes). 0: run.
+(def- job-want ((op i64) (n i64) (ob i64)) -> i64
+  (cond ((fx= ob 0) 1)
+        ((fx= op 13) 2)
+        ((and (fx= op 11) (fx= (fxand n 1) 1) (fx> ob (fx* n 2))) 2)
+        (t 0)))
+
+;; Ops -1..15 (both ends unknown), 0..6 elements, 0..16 output bytes; a missing output is -2.
+(def- test-jobs! ((op i64) (n i64) (ob i64)) -> bool !ffi
+  (cond ((fx> op 15) t)
+        ((fx> n 6) (test-jobs! (fx+ op 1) 0 0))
+        ((fx> ob 16) (test-jobs! op (fx+ n 1) 0))
+        (t (let ((tag (cat " op=" (str op) " n=" (str n) " bytes=" (str ob))))
+             (chk! (cat "job_check" tag) (fx= (c-job-chk op 1 ob n) (job-want op n ob)))
+             (if (fx> ob 0) (chk! (cat "job_check without output" tag) (fx= (c-job-chk op 0 ob n) -2)) t)
+             (test-jobs! op n (fx+ ob 2))))))
+
+;; The build has no device. RtVulkanJob is 208 bytes: op at 0, out at 80, out_bytes at 88.
+(def- test-dispatch! () -> i64 !ffi
+  (let ((job (c-calloc 1 208)) (outb (c-calloc 4 4)) (err (c-calloc 128 1)) (ctx (c-malloc 8)) (path (c-calloc 13 1)))
+    (chk! "run_job without context: invalid argument" (fx= (rt-run-job 0 job) -2))
+    ;; The device check comes before the op check: unknown op 99 is unavailable (-1), not invalid (-2).
+    (wr32! job 0 99) (wr64! job 80 outb) (wr64! job 88 (fx* 4 4))
+    (chk! "run_job with an unknown op: unavailable" (fx= (rt-run-job 1 job) -1))
+    (chk! "add without context: bad handle" (fx= (rt-add 0 1 2 3 4) -6))
+    (chk! "copy_strided without context: bad handle" (fx= (rt-copy 0 1 2 0) -6))
+    (wr64! ctx 0 1) (put-str! path 0 "/nonexistent" 0)
+    (chk! "init_ex: unavailable" (fx= (rt-init-ex ctx path err 128) -1))
+    (chk! "init_ex clears the context" (u64= (rd64 ctx 0) 0))
+    (chk! "init_ex error names SPIR-V" (cstr-has? err 128 "SPIR-V" 0))
+    (c-free job) (c-free outb) (c-free err) (c-free ctx) (c-free path) 0))
+
+(def main () -> i64 (!io !ffi)
+  (let ((c (c-malloc 8)))
+    (wr64! c 0 (hx "0xC7C0DEADBEEFCAFE"))
+    (test-errors! c) (test-ids! c 0) (test-device!) (test-slots!) (test-prepare!) (test-jobs! -1 0 0) (test-dispatch!)
+    (c-free c)
+    (print "C7C_PARITY_OK")
+    0))
