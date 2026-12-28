@@ -34,6 +34,7 @@
   (import result :as res)
   (import acr_net :as net)
   (import crypto :as crypto)
+  (import ct :as ct)
   (import base64 :as b64)
   (import json :as json)
   (import db.types :as dbt)
@@ -391,6 +392,12 @@
 
   ;; Session id of a request.
   (def- sid-of ((ctx mvc/MvcCtx)) -> str (mvc/sessiondata-sid (sdata ctx)))
+
+  ;; True iff sid is the session ID of the request. A session ID is a login credential, so ct-eq compares two of the same
+  ;; length to the end; the lengths and the verdict are public. The remaining equal calls of this module compare public
+  ;; text: table, tenant and role names, the origin, the path, and the kind and intent parameters. Those with "" only ask
+  ;; whether a role, a query, an intent or a user handle is absent.
+  (def- sid-match-p ((ctx mvc/MvcCtx) (sid str)) -> bool (ct/ct-eq (sid-of ctx) sid))
 
   ;; Request clock (Unix seconds).
   (def- now-of ((ctx mvc/MvcCtx)) -> i64 (wt/reqenv-now-unix (mvc/mvcctx-env ctx)))
@@ -984,7 +991,7 @@
 
   ;; Use authority only on its original SID; the credential and epoch checks commit with the resulting login state.
   (def auth-passkey-login-use ((a AuthRt) (ctx mvc/MvcCtx) (p PasskeyLogin)) -> mvc/MvcResp (!io !actors !try !fs-ro)
-    (if (not (equal (sid-of ctx) (passkeylogin-sid p))) (serr 401)
+    (if (not (sid-match-p ctx (passkeylogin-sid p))) (serr 401)
       (match (passkey-login a ctx (passkeylogin-v p) (passkeylogin-pending p) (passkeylogin-uh p))
         ((res/Err e) (serr e))
         ((res/Ok r) r))))
@@ -1145,7 +1152,7 @@
   ;; Phase 2 of TOTP enrollment confirm: finish Barrier B, rotation, hooks and Batch C on the original SID; a
   ;; superseded session or post-commit failure answers without a session while still returning the committed codes.
   (def auth-totp-enroll-finish ((a AuthRt) (ctx mvc/MvcCtx) (ba TotpBatchA)) -> mvc/MvcResp (!io !actors !try !fs-ro)
-    (if (not (equal (sid-of ctx) (totpbatcha-sid ba))) (serr 401)
+    (if (not (sid-match-p ctx (totpbatcha-sid ba))) (serr 401)
       (let ((body (totpbatcha-body ba)))
         (match (priv-change a ctx (totpbatcha-uid ba) (totpbatcha-gen ba) (totpbatcha-epoch ba) t)
           ((PrivOk s2 _) (if (null s2) (jout 200 (cat "{\"ok\":true" body "}") nil) (rotated s2 body)))
