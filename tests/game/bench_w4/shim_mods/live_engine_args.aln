@@ -1,0 +1,43 @@
+;;; tests/game/bench_w4/shim_mods/live_engine_args.aln -- Engine-arg and standalone Node flag forwarding checks.
+
+(module bench_w4.shim_mods.live_engine_args
+  (export check-engine-arg-forwarding)
+  (import sh :as sh)
+  (import bench_w4.support :only (Ctx ctx-env ctx-node ctx-repo ctx-wasm ctx-worker in-root invoke require tool!))
+
+  ;; ---- Flag forwarding and live runs ----
+
+  ;; Verifies --engine-arg forwarding and standalone Node flag forwarding (e.g. --no-warnings, --cpu-prof) to the worker.
+  (def check-engine-arg-forwarding ((c Ctx) (sdir str)) -> bool (!fs !fs-ro !exec)
+    (let* ((node (ctx-node c))
+           (shim (ctx-worker c))
+           (ea-w (cat sdir "/ea_worker.mjs"))
+           (prof-dir (cat sdir "/prof"))
+           (ea-src
+             (cat "import fs from 'node:fs';\n"
+                  "if (!process.execArgv.includes('--no-warnings')) { console.error('missing flag: ' + JSON.stringify(process.execArgv)); process.exit(7); }\n"
+                  "const out = { runtime: 'Node v24.0.0', warmup: 0, ticks: 10, runs: 1,\n"
+                  "  alien_g1: { samples: [1.0], checksums: [100.0] }, js_g1: { samples: [1.0], checksums: [100.0] },\n"
+                  "  alien_g2: { samples: [1.0], checksums: [100.0] }, js_g2: { samples: [1.0], checksums: [100.0] } };\n"
+                  "fs.writeSync(1, JSON.stringify(out) + '\\n');\n")))
+      (tool! (list "mkdir" "-p" "--" prof-dir))
+      (write-file ea-w ea-src)
+      ;; Direct --engine-arg=--no-warnings on bench_w4 reaches worker process.execArgv.
+      (let ((r1 (invoke c (in-root c "work")
+                  (list "--engine" node "--engine-arg=--no-warnings" "--wasm" (ctx-wasm c)
+                        "--worker-script" ea-w "--warmup" "0" "--ticks" "10" "--runs" "1")))
+            ;; Standalone `node --no-warnings bench_w4.mjs` forwards process.execArgv through bench_w4.aln to worker.
+            (r2 (sh/exec-in-dir (ctx-repo c) (ctx-env c)
+                  (list "timeout" "-k" "2" "60" node "--no-warnings" shim "--wasm" (ctx-wasm c)
+                        "--worker-script" ea-w "--warmup" "0" "--ticks" "10" "--runs" "1") ""))
+            ;; Live `node --cpu-prof --cpu-prof-dir=... bench_w4.mjs` writes .cpuprofile files from the worker!
+            (r3 (sh/exec-in-dir (ctx-repo c) (ctx-env c)
+                  (list "timeout" "-k" "2" "60" node "--cpu-prof" (cat "--cpu-prof-dir=" prof-dir) shim
+                        "--wasm" (ctx-wasm c) "--warmup" "0" "--ticks" "10" "--runs" "1") "")))
+        (require (fx= (at r1 0) 0) (cat "direct --engine-arg forwarding failed: " (at r1 2)))
+        (require (fx= (at r2 0) 0) (cat "standalone node flag forwarding failed: " (at r2 2)))
+        (require (fx= (at r3 0) 0) (cat "standalone node --cpu-prof forwarding failed: " (at r3 2)))
+        (let ((ents (sys-readdir-result prof-dir)))
+          (require (and (not (numberp ents)) (fx>= (length ents) 2))
+            (cat "--cpu-prof expected outer+worker profiles in " prof-dir ", got " (format-sexp ents)))))))
+)

@@ -1276,6 +1276,14 @@
       "tests/stdlib/media/png/common_mods/decode_results.aln"
       "tests/stdlib/media/png/common_mods/fixture_bytes.aln"
       "tests/stdlib/media/png/common_mods/palette_fixtures.aln"
+      "tests/game/bench_g4/places_mods/dirs_places.aln"
+      "tests/game/bench_g4/places_mods/dirs_tmpdir.aln"
+      "tests/game/bench_w4/shim_mods/live_engine_args.aln"
+      "tests/game/bench_w4/shim_mods/live_js_shim.aln"
+      "tests/game/wasm_ops_b_mods/host_edges_boundary.aln"
+      "tests/game/wasm_ops_b_mods/host_edges_reentry_fill.aln"
+      "tests/game/web_kernels_mods/canvas_parts_order.aln"
+      "tests/game/web_kernels_mods/canvas_shapes_sprites.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

@@ -1,0 +1,67 @@
+;;; tests/game/web_kernels_mods/canvas_shapes_sprites.aln -- Canvas2D shape, sprite, text, star and event display-list goldens.
+
+(module web_kernels_mods.canvas_shapes_sprites
+  (import web_kernels_mods.frame :only (chk-eq count-of draw h ink nan op-word repeat take tri))
+  (export test-canvas-shapes test-canvas-sprites)
+
+  ;; Shapes of the full frame: clear, theme gradient, rectangles, discs, lines, rings.
+  (def test-canvas-shapes ((p int) (sc int)) -> i64 (!ffi !try)
+    (let ((white 4294967295) (red 4278190335) (w1 4294967295.0) (r1 4278190335.0) (tau 6.283185307179586))
+      (chk-eq "flat clear" (draw p sc 0 1 (list (list 1 red))) (append (ink 0.0 r1) (list (h 11 4) 0.0 0.0 100.0 50.0)))
+      (chk-eq "theme clear" (draw p sc 0 2 (list (list 12 red white 0 0) (list 1 0)))
+              (list (h 18 3) 50.0 r1 w1 (h 11 4) 0.0 0.0 100.0 50.0))
+      (chk-eq "theme needs a new plan" (draw p sc 0 1 (list (list 1 red))) (append (ink 0.0 r1) (list (h 11 4) 0.0 0.0 100.0 50.0)))
+      (chk-eq "round rect" (draw p sc 0 1 (list (list (op-word 2 0 64) 1.0 2.0 30.0 6.0 red white)))
+              (append (list (h 0 0) (h 20 5) 1.0 2.0 30.0 6.0 3.0) (ink 0.0 r1) (list (h 2 0)) (ink 1.0 w1)
+                      (list (h 16 1) 1.25 (h 3 0))))
+      (chk-eq "sharp rect without paint" (draw p sc 0 1 (list (list (op-word 2 0 0) 1.0 2.0 -3.0 6.0 256 0)))
+              (list (h 0 0) (h 10 4) 1.0 2.0 0.0 6.0))
+      (chk-eq "additive disc" (draw p sc 0 1 (list (list (op-word 3 3 0) 5.0 6.0 0.25 red 0)))
+              (append (list (h 17 1) 1.0 (h 0 0) (h 13 5) 5.0 6.0 0.5 0.0 tau) (ink 0.0 r1) (list (h 2 0) (h 17 1) 0.0)))
+      (chk-eq "line" (draw p sc 0 1 (list (list 4 1.0 2.0 3.0 4.0 0.0 white)))
+              (append (list (h 0 0) (h 7 2) 1.0 2.0 (h 8 2) 3.0 4.0 (h 16 1) 0.5) (ink 1.0 w1) (list (h 3 0))))
+      (chk-eq "ring" (draw p sc 0 1 (list (list 8 7.0 8.0 2.0 1.0 red white)))
+              (list (h 19 8) 7.0 8.0 0.5 7.0 8.0 2.5 r1 w1 (h 0 0) (h 13 5) 7.0 8.0 2.5 0.0 tau (h 2 0)))
+      (chk-eq "alpha is a byte fraction" (draw p sc 0 1 (list (list 1 128)))
+              (list (h 15 4) 0.0 128.0 0.5019607843137255 3.0 (h 11 4) 0.0 0.0 100.0 50.0))
+      (chk-eq "non-finite shapes draw nothing"
+              (draw p sc 0 9 (list (list 2 (nan) 0.0 1.0 1.0 red red) (list 3 0.0 (nan) 1.0 red red) (list 4 0.0 0.0 0.0 0.0 (nan) red)
+                                   (list 8 0.0 0.0 0.0 (nan) red red) (list 9 0.0 0.0 4.0 4.0 (nan) red red 0)
+                                   (list 9 0.0 0.0 0.0 4.0 0.0 red red 0) (tri 0 0 (nan) red) (list (op-word 7 0 9) 1 (nan) 0.0 red)
+                                   (list (op-word 6 0 0) 0.0 0.0 (nan) red 0)))
+              nil)))
+
+  ;; Saucer sprite, text, stars and events.
+  (def test-canvas-sprites ((p int) (sc int)) -> i64 (!ffi !try)
+    (let* ((red 4278190335) (tau 6.283185307179586)
+           (saucer (draw p sc 0 1 (list (list 9 10.0 20.0 100.0 50.0 0.5 red 287454020 0))))
+           (still (draw p sc 0 1 (list (list 9 10.0 20.0 100.0 50.0 0.0 red 287454020 0))))
+           (stars (draw p sc 0 1 (list (list (op-word 7 0 2) 1 0.0 0.0 red)))))
+      (chk-eq "saucer size" (list (len saucer) (len still) (count-of (h 13 5) saucer 0) (count-of (h 14 7) saucer 0)) (list 109 107 5 3))
+      (chk-eq "saucer head" (take saucer 24)
+              (list (h 4 0) (h 9 2) 10.0 20.0 (h 6 1) 0.5 (h 19 8) 0.0 15.0 2.0 0.0 22.5 42.0 287454132.0 0.0
+                    (h 0 0) (h 14 7) 0.0 16.0 44.0 22.5 0.0 0.0 tau))
+      (chk-eq "stars" stars
+              (list (h 15 4) 0.0 4278190335.0 0.4738039215686274 2.0 (h 11 4) 12.55035400390625 1.56707763671875 1.1 1.1
+                    (h 15 4) 0.0 3707305728.0 0.48994117647058827 2.0 (h 11 4) 65.92559814453125 16.718292236328125 1.1 1.1))
+      (chk-eq "stars wrap below zero" (take (draw p sc 0 1 (list (list (op-word 7 0 1) 1 -7.0 30.0 red))) 8)
+              (list (h 15 4) 0.0 4278190335.0 0.4738039215686274 2.0 (h 11 4) 12.55035400390625 27.28472469554228))
+      (chk-eq "256 stars at most, over several parts"
+              (count-of (h 11 4) (draw p sc 0 3 (repeat (list (op-word 7 0 400) 0 3.0 2.0 red) 3)) 0) 768)
+      (chk-eq "full text" (draw p sc 0 1 (list (list (op-word 6 1 4) 1.0 2.0 300.0 red 0 1145258561)))
+              (append (list (h 21 3) 0.0 256.0 1.0) (ink 0.0 4278190335.0) (list (h 22 4) 64.0 4.0 1.0 2.0)))
+      (chk-eq "HUD text" (draw p sc 1 1 (list (list (op-word 6 2 4) 1.0 2.0 (nan) red 0 1145258561)))
+              (append (list (h 21 3) 1.0 12.0 2.0 (h 15 4) 0.0 67637760.0 0.65 2.0 (h 22 4) 64.0 4.0 2.0 3.5)
+                      (ink 0.0 4278190335.0) (list (h 22 4) 64.0 4.0 1.0 2.0)))
+      (chk-eq "events" (draw p sc 0 4 (list (list (op-word 10 7 0) 1.5 0.5 -1.0 0) (list (op-word 11 0 1) 0.0 0) (list (op-word 11 0 70) 0.0 0)))
+              (list (h 23 4) 7.0 1.5 0.5 -1.0 (h 24 1) 4.0 (h 24 1) 60.0))
+      (chk-eq "HUD draws only text and events"
+              (draw p sc 1 4 (list (list 1 red) (list (op-word 11 0 90) 0.0 0) (list 3 0.0 0.0 9.0 red red) (list (op-word 11 0 30) 0.0 0)))
+              (list (h 24 1) 80.0 (h 24 1) 30.0))
+      (chk-eq "ghost outlines"
+              (draw p sc 2 5 (list (list 3 0.0 0.0 5.5 red red) (list 3 0.0 0.0 26.0 red red) (list 3 0.0 0.0 (nan) red red)
+                                   (list 9 10.0 20.0 8.0 4.0 0.0 red red 0) (tri 0 9 1.0 red)))
+              (append (ink 1.0 951974143.0)
+                      (list (h 16 1) 1.6 (h 0 0) (h 13 5) 0.0 0.0 26.0 0.0 tau (h 3 0) (h 12 4) 6.0 18.0 8.0 4.0
+                            (h 25 6) 1.0 0.0 1.0 2.0 3.0 4.0 (h 3 0))))))
+)

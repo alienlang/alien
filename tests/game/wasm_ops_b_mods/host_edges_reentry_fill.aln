@@ -1,0 +1,65 @@
+;;; tests/game/wasm_ops_b_mods/host_edges_reentry_fill.aln -- Host callback reentrancy and Canvas2D fillStyle steps.
+
+(module wasm_ops_b_mods.host_edges_reentry_fill
+  (import game_bridge :as b)
+  (import wasm_ops_b_mods.common :only (core-bytes frame-hex))
+  (export subsystems-fill-steps subsystems-reentry-steps)
+
+  ;; Replay a frame whose sound comes before its disc and text while callbacks enter the core: sound and buzz fire after
+  ;; the last draw call, so neither a clobbered staging buffer nor a memory.grow can reach the drawing.
+  (def subsystems-reentry-steps () -> (list any)
+    (let ((replay (lambda ((ctx str) (name str)) -> (list any)
+                    (list (b/s-set "log" "length" 0)
+                          (b/s-call0 (list "gl" "renderAgdlToCanvas2D")
+                            (list (b/r ctx) (b/r "rframe") (b/r "sfx") (b/jt) (b/jmap (list (cons "seq" -1)))))
+                          (b/s-set "out" name (b/jstr (b/r "log"))))))
+          (stage-junk (b/s-call0 (list "gs" "validateAgdlStrictBytes") (list (b/u8 (b/jfill 400 90)))))
+          (grow (b/s-call0 (list "gh" "webCore" "ex" "memory" "grow") (list 1)))
+          (log-it (lambda ((name str) (arg str)) -> any (b/s-push "log" (b/jlist (list name (b/r arg)))))))
+      (append
+        (list
+          (b/s-call "rframe" (list "gh" "validateAgdl")
+            (list (frame-hex 4 (list 1802 1069547520 1056964608 3204448256 0  1966091 1065353216 0
+                                     3 1084227584 1086324736 1088421888 4294967295 0
+                                     262406 1065353216 1073741824 1096810496 4294967295 0 1145258561))))
+          (b/s-def-prop "global" "navigator" (b/jmap (list (cons "vibrate" (b/jfn (list "ms") (list (log-it "vibrate" "ms")) (b/jundef))))))
+          (b/s-read "sfxB" "build/games-site/assets/adsp_game_sfx.unshared.wasm" "bin")
+          (b/s-new "cueAu" (list "ga" "AlienAudioRtEngine") nil)
+          (b/s-call0 (list "cueAu" "initWasm") (list (b/r "sfxB")))
+          (b/s-set "sfx" "trigger" (b/jfn (list "id")
+            (list stage-junk (b/s-call0 (list "cueAu" "renderCuePcm") (list (b/r "id") 1)) (log-it "trigger" "id")) (b/jundef))))
+        (append (replay "sctx" "reenterLog")
+          (append
+            (list (b/s-let "grow0" (core-bytes))
+                  (b/s-set "sfx" "trigger" (b/jfn (list "id") (list grow (log-it "trigger" "id")) (b/jundef)))
+                  (b/s-let "gctx" (b/jspread (list (b/r "sctx") (b/jmap (list
+                    (cons "arc" (b/jfn (list "x") (list grow (log-it "arc" "x")) (b/jundef)))))))))
+            (append (replay "gctx" "growLog")
+              (list
+                (b/s-set "out" "growBytes" (b/jsub (core-bytes) (b/r "grow0")))
+                (b/s-del "global" "navigator")
+                ;; The one-shot cue render keeps the staging buffer as it was.
+                (b/s-new "stage" (list "global" "Uint8Array")
+                  (list (b/rp (list "gh" "webCore" "ex" "memory" "buffer")) (b/rp (list "gh" "webCore" "bufPtr")) 1024))
+                (b/s-call0 (list "stage" "fill") (list 90))
+                (b/s-call0 (list "cueAu" "renderCuePcm") (list 14 1))
+                (b/s-set "out" "stageKept" (b/jbufeq (b/r "stage") (b/u8 (b/jfill 1024 90)))))))))))
+
+  ;; Values given to fillStyle by two red triangles, a saucer, a white triangle, a glow ring and a white triangle. The
+  ;; second red one needs no new value; the white ones do, since restore() and the gradient replaced theirs.
+  (def subsystems-fill-steps () -> (list any)
+    (let* ((tri (lambda ((rgba i64)) -> (list i64) (list 5 0 0 1065353216 0 0 1065353216 rgba)))
+           (red (tri 4278190335)) (white (tri 4294967295)))
+      (list
+        (b/s-let "fills" (b/jvec))
+        (b/s-new "fctx" (list "global" "Proxy") (list (b/jmap nil) (b/jmap (list
+          (cons "get" (b/jfn nil nil (b/jfn nil nil (b/jmap (list (cons "addColorStop" (b/jfn nil nil (b/jundef))))))))
+          (cons "set" (b/jfn (list "t" "k" "v")
+            (list (b/s-if (b/jeq (b/r "k") "fillStyle") (list (b/s-push "fills" (b/r "v"))))) (b/jt)))))))
+        (b/s-call "fframe" (list "gh" "validateAgdl")
+          (list (frame-hex 6 (append red (append red
+            (append (list 9 1092616192 1101004800 1120403456 1112014848 0 4278190335 287454020 0)
+              (append white (append (list 8 1084227584 1084227584 1073741824 1082130432 4278190335 255) white))))))))
+        (b/s-call0 (list "gl" "renderAgdlToCanvas2D") (list (b/r "fctx") (b/r "fframe")))
+        (b/s-set "out" "fills" (b/jstr (b/r "fills"))))))
+)
