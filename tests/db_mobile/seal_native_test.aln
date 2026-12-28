@@ -591,50 +591,28 @@
             (print (cat "  [profile_seal.wasm] adm_seal_self_test=0 " (s/rstrip-nl (at r-run 1))))
             t))))))
 
-;; Build and execute lib/db_mobile/profile_seal_native.aln (native .o) via a minimal C11 test driver.
-(def- test-native-seal-profile ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((alien (sh/path-join root "build/alien"))
-         (obj (sh/path-join wd "profile_seal_native.o"))
-         (src (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
-         (r-build (sh/exec-cmd (list alien "--lib" "--lib-dir" (sh/path-join root "lib") "--out-obj" obj
-                                     "--file" src) nil)))
-    (chk (fx= (at r-build 0) 0) (cat "compile profile_seal_native.aln .o: " (at r-build 2)))
-    (let ((cc (or (sh/sys-which "cc") (sh/sys-which "gcc") (sh/sys-which "clang"))))
-      (if (null cc)
-        (progn (print "[SKIP] profile_seal_native exec: cc not found") t)
-        (let* ((cfile (sh/path-join wd "driver.c"))
-               (exe (sh/path-join wd "driver"))
-               (csrc (cat "#include <stdint.h>\n"
-                          "#include <string.h>\n"
-                          "extern int64_t adm_seal_version(void);\n"
-                          "extern int64_t adm_seal_suite(void);\n"
-                          "extern int64_t adm_seal_is_sealed_manifest(const void *p, int64_t n);\n"
-                          "extern int64_t adm_seal_is_sealed_magic(const void *p, int64_t n);\n"
-                          "extern int64_t adm_seal_self_test(void);\n"
-                          "int main(void) {\n"
-                          "  if (adm_seal_version() != 1) return 2;\n"
-                          "  if (adm_seal_suite() != 1) return 3;\n"
-                          "  if (adm_seal_self_test() != 0) return 4;\n"
-                          "  uint8_t m1[4] = {'A','D','M','E'};\n"
-                          "  uint8_t m2[4] = {'A','D','M','C'};\n"
-                          "  if (adm_seal_is_sealed_magic(m1, 4) != 1) return 5;\n"
-                          "  if (adm_seal_is_sealed_magic(m2, 4) != 0) return 6;\n"
-                          "  if (adm_seal_is_sealed_magic(0, 4) != -1) return 7;\n"
-                          "  static uint8_t slot[65536];\n"
-                          "  memset(slot, 0, sizeof(slot));\n"
-                          "  slot[0]='A'; slot[1]='D'; slot[2]='M'; slot[3]='N'; slot[4]=1; slot[18]=3;\n"
-                          "  if (adm_seal_is_sealed_manifest(slot, 65536) != 1) return 8;\n"
-                          "  slot[18]=0;\n"
-                          "  if (adm_seal_is_sealed_manifest(slot, 65536) != 0) return 9;\n"
-                          "  return 0;\n"
-                          "}\n"))
-               (_w (write-file cfile csrc))
-               (r-cc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" exe cfile obj) nil))
-               (_chk1 (chk (fx= (at r-cc 0) 0) (cat "link profile_seal_native.o: " (at r-cc 2))))
-               (r-run (sh/exec-cmd (list exe) nil)))
-          (chk (fx= (at r-run 0) 0) (cat "run profile_seal_native driver rc=" (str (at r-run 0))))
-          (print "  [profile_seal_native.o] adm_seal_self_test=0 & C-ABI detectors passed")
-          t)))))
+;; Compile src of the checkout into the native object obj.
+(def- build-obj ((root str) (obj str) (src str) (flags (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd (append (cons (sh/path-join root "build/alien") flags)
+                                (list "--lib-dir" (sh/path-join root "lib") "--out-obj" obj "--file" (sh/path-join root src))) nil)))
+    (chk (fx= (at r 0) 0) (cat "compile " src " .o: " (at r 2)))))
+
+;; Build lib/db_mobile/profile_seal_native.aln (native .o), link host/seal_profile_driver.aln with it, and run that.
+(def- test-native-seal-profile ((root str) (wd str)) -> bool (!io !fs-ro !exec)
+  (let* ((obj (sh/path-join wd "profile_seal_native.o"))
+         (drv (sh/path-join wd "seal_profile_driver.o"))
+         (cc (or (sh/sys-which "cc") (sh/sys-which "gcc") (sh/sys-which "clang"))))
+    (build-obj root obj "lib/db_mobile/profile_seal_native.aln" (list "--lib"))
+    (if (null cc)
+      (progn (print "[SKIP] profile_seal_native exec: cc not found") t)
+      (let* ((exe (sh/path-join wd "seal_profile_driver"))
+             (_b (build-obj root drv "tests/db_mobile/host/seal_profile_driver.aln" (list "--strict-types")))
+             (r-cc (sh/exec-cmd (list cc "-o" exe drv obj) nil))
+             (_l (chk (fx= (at r-cc 0) 0) (cat "link profile_seal_native.o: " (at r-cc 2))))
+             (r-run (sh/exec-cmd (list exe) nil)))
+        (chk (fx= (at r-run 0) 0) (cat "run profile_seal_native driver rc=" (str (at r-run 0))))
+        (print "  [profile_seal_native.o] adm_seal_self_test=0 & C-ABI detectors passed")
+        t))))
 
 ;; Take every free SecretSlot; returns their handles.
 (def- fill-slots ((acc (list i64))) -> (list i64) !try

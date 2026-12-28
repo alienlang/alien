@@ -1,0 +1,91 @@
+;;; tests/db_mobile/host/seal_interop_driver.aln -- Native side of the Native <-> Wasm32 ADME v1 interop test of
+;;; seal_sdk_e2e_suite.aln, over the C interface of profile_seal_native.o and host_codec_native.o.
+;;;
+;;;   seal_interop_driver <sync envelope to write> <Wasm32's> <sealed segment to write> <Wasm32's>
+;;;
+;;; Each file of the Wasm32 side that exists must open and equal the one written here. The exit status names the first check
+;;; that fails.
+
+(import sh :only (file-p))
+
+(extern-c c-init "adm_seal_alien_lib_init" () -> i32)
+(extern-c c-detach "adm_seal_alien_lib_thread_detach" () -> i32)
+(extern-c c-shutdown "adm_seal_alien_lib_shutdown" () -> i32)
+(extern-c c-crc32c "adm_hc_crc32c_hw" ((p c-ptr) (n i64)) -> u32)
+(extern-c c-open "adm_seal_keyring_open"
+          ((did c-ptr) (did-n i64) (ar c-ptr) (ar-n i64) (gid i64) (sy c-ptr) (sy-n i64)) -> i64)
+(extern-c c-close "adm_seal_keyring_close" ((kr i64)) -> i64)
+(extern-c c-sync-seal "adm_seal_sync_seal" ((kr i64) (dir i64) (in c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i64)
+(extern-c c-sync-open "adm_seal_sync_open" ((kr i64) (dir i64) (in c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i64)
+(extern-c c-seg-seal "adm_seal_segment_seal" ((kr i64) (kind i64) (in c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i64)
+(extern-c c-seg-open "adm_seal_segment_open" ((kr i64) (kind i64) (in c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i64)
+
+;; Copy of s in foreign memory. An empty file of the Wasm32 side still needs an address.
+(def- raw ((s str)) -> int !ffi
+  (let ((p (ffi-alloc-buf (fx+ (len s) 1)))) (if (equal s "") p (progn (ffi-write-bytes p (len s) s) p))))
+
+;; Appends n bytes to sb: start, start + step, start + 2 step, ... modulo 256.
+(def- ramp-loop ((sb !strbuf) (v i64) (step i64) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (ramp-loop (strbuf-push-byte! sb (fxand v 255)) (fx+ v step) step (fx- n 1))))
+
+;; The n bytes start, start + step, start + 2 step, ... modulo 256.
+(def- ramp ((start i64) (step i64) (n i64)) -> str (ramp-loop (strbuf-new n) start step n))
+
+;; s followed by its CRC32C from the host codec.
+(def- with-crc ((s str)) -> str !ffi (cat s (bytes-u32 (c-crc32c (raw s) (len s)))))
+
+;; The sync message, an ADMC v1 request of group 42.
+(def- admc () -> str !ffi
+  (with-crc (cat "ADMC" (ramp 1 0 2) (ramp 0 0 2) (bytes-u64 42) "01234567890123456789012345678901" (bytes-u64 1) (bytes-u64 1))))
+
+;; The segment, an ADMS v1 rows segment with 12 bytes of payload.
+(def- adms () -> str !ffi
+  (with-crc (cat "ADMS" (bytes-u32 1) (ramp 2 0 1) (ramp 0 0 3) (ramp 85 0 32) (bytes-u32 1) (bytes-u64 0) (bytes-u64 1)
+                 (bytes-u64 12) (bytes-u64 1) (ramp 560 7 12))))
+
+;; Name of the segment, with its length in front.
+(def- seg-name () -> str (cat (bytes-u32 12) "seg-1-0.adms"))
+
+;; The operations of the C interface that take a request and fill a buffer: 0 seals and 1 opens a sync request, 2 seals and
+;; 3 opens a rows segment. Returns the output of operation k on key ring kr, which has room for cap bytes; "" when it fails
+;; or claims more than that.
+(def- call ((k i64) (kr i64) (req str) (cap i64)) -> str !ffi
+  (let* ((in (raw req)) (n (len req)) (dst (ffi-alloc-buf cap))
+         (out (case k
+                (0 (c-sync-seal kr 1 in n dst cap))
+                (1 (c-sync-open kr 1 in n dst cap))
+                (2 (c-seg-seal kr 2 in n dst cap))
+                (else (c-seg-open kr 2 in n dst cap)))))
+    (if (and (fx> out 0) (fx<= out cap)) (ffi-read-str dst out) "")))
+
+;; True iff the file at path is missing, or holds exactly env, which operation k with hdr before it opens to pt.
+(def- same-p ((path str) (env str) (k i64) (kr i64) (hdr str) (pt str)) -> bool (!fs-ro !ffi)
+  (or (not (file-p path))
+      (let ((theirs (read-file path)))
+        (and (equal (call k kr (cat hdr theirs) 256) pt) (equal theirs env)))))
+
+;; Seals and writes both envelopes with key ring kr, then checks those of the Wasm32 side.
+(def- exchange ((kr i64) (sync-out str) (sync-in str) (seg-out str) (seg-in str)) -> i64 (!io !fs !fs-ro !ffi)
+  (let ((env (call 0 kr (cat (ramp 129 1 24) (admc)) 256))
+        (seg (call 2 kr (cat (ramp 161 1 24) (bytes-u32 65536) (seg-name) (adms)) 1024)))
+    (cond
+      ((not (fx= (len env) 132)) 5)
+      ((equal seg "") 7)
+      (t
+       (write-file sync-out env)
+       (write-file seg-out seg)
+       (cond ((not (same-p sync-in env 1 kr "" (admc))) 6)
+             ((not (same-p seg-in seg 3 kr (seg-name) (adms))) 8)
+             (t 0))))))
+
+;; 0, or the number of the first failing check.
+(def main () -> i64 (!io !fs !fs-ro !ffi)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((not (fx= (len args) 4)) 2)
+      ((not (fx= (c-init) 0)) 3)
+      (t (let ((kr (c-open (raw (ramp 16 1 32)) 32 (raw (ramp 32 1 32)) 32 42 (raw (ramp 80 1 32)) 32)))
+           (if (fx< kr 1) 4
+             (let ((rc (exchange kr (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args))))
+               (c-close kr) (c-detach) (c-shutdown)
+               rc)))))))
