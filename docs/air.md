@@ -213,7 +213,7 @@ Every target uses the same tagged-word model.
   The transfer image holds one reference per distinct leaf; receivers register their own holds before
   dropping the image. Major GC marks live holds and releases the others. These leaves can never be reused in
   place by FBIP. Capped receivers instead copy them into their own heap so they remain charged to the cap.
-- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/air/rt/xa_air_rt_core.aln#L328) and [`rt_rem_slot`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L279) both skip tags 0 and 7).
+- A word is **GC-safe** if its tag is 0 or 7, or it is a valid tagged pointer, or it points outside every heap ([`rt_gc_copy`](../src/air/rt/xa_air_rt_core.aln#L460) and [`rt_rem_slot`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L279) both skip tags 0 and 7).
 
 ### 4.1 Representation types
 
@@ -676,7 +676,7 @@ The register allocator and frame builder implement R1-R4; the front end never th
 - **Cold-safepoint `l.alloc` (x86-64 & AArch64):** plain `l.alloc` carries MIR flag `256` (cold safepoint).
   Its inline bump fast path clobbers only `rax`/`rcx` (`r11` stays reserved) on x86-64 and `x0`/`x16`/`x17`
   on AArch64, so other caller-saved registers stay live across allocations on the hot path. The out-of-line
-  [`rt_alloc`](../src/air/rt/xa_air_rt_core.aln#L317) slow path saves every caller-saved register live
+  [`rt_alloc`](../src/air/rt/xa_air_rt_core.aln#L449) slow path saves every caller-saved register live
   across the safepoint into RA-planned save slots
   ([`xa-air-ra-res-save-plan`](../src/air/xa_air_ra_alloc.aln#L356): counted GC slots for `val`, raw slots
   otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).

@@ -825,8 +825,47 @@
   (list 'parse-s nm nil '(i64) '(attrs noguard)
     (cat "(routine \"" nm "\" () -> (i64) (attrs noguard) " body ")")))
 
+;; List of `n` distinct symbols `<pfx>0 ..` for packed-table boundary tests.
+(def- xa-air-rart-pk-syms (pfx n acc)
+  (if (fx<= n 0) acc (xa-air-rart-pk-syms pfx (fx- n 1) (cons (sym (cat pfx (str (fx- n 1)))) acc))))
+
+;; True when `forms` survive `xa-air-rt-pack`, the source text of their own atoms and `xa-air-rt-unpack`.
+(def- xa-air-rart-pk-ok-p (forms)
+  (let ((p (xa-air-rt-pack forms)))
+    (equal (xa-air-rt-unpack (xa-air-rt-pack-own-text (car p) nil) (cdr p)) forms)))
+
+;; True when packing `forms` raises `msg`.
+(def- xa-air-rart-pk-err-p (forms msg) !try
+  (let ((r (xa-try (lambda () (xa-air-rart-pk-ok-p forms)))))
+    (and (not (eq (at r 0) 'ok)) (stringp (at r 1)) (fx>= (string-find (at r 1) msg 0) 0))))
+
+;; Check packed routine tables: every list-length and atom-number code width, each atom kind, the macro itself, and
+;; an error for values that the packed form cannot carry. Returns nil or an error string.
+(def- xa-air-rart-check-packed () !try
+  (let ((bad "unsupported atom") (deep (xa-air-rart-pk-syms "a" 90 nil)))
+    (cond
+      ((not (xa-air-rart-pk-ok-p
+              (list nil (list nil) (xa-air-rart-pk-syms "a" 9 nil) (xa-air-rart-pk-syms "a" 10 nil)
+                (cons (cons nil deep) nil) (cons (list (list "x")) (list nil 'x "x" "a b;(c" "" -1 9223372036854775807)))))
+       "packed table: list lengths 0, 1, 9, 10, 91 or an atom kind did not round-trip")
+      ((not (xa-air-rart-pk-ok-p
+              (list (xa-air-rart-pk-syms "b" 80 nil) (xa-air-rart-pk-syms "c" 80 nil) (xa-air-rart-pk-syms "d" 80 nil)
+                (xa-air-rart-pk-syms "b" 80 nil))))
+       "packed table: one and two byte atom numbers did not round-trip")
+      ((not (equal (xa-air-rt-packed '((routine "rt_x" () -> (i64) (attrs noguard) ;; comment
+                                         (ret (+ 1 zz)))))
+              '((routine "rt_x" () -> (i64) (attrs noguard) (ret (+ 1 zz))))))
+       "packed table: macro expansion differs from its quoted list")
+      ((not (and (xa-air-rart-pk-err-p (list (cons 'a (cons 'b deep))) "list too long")
+                 (xa-air-rart-pk-err-p (list "a\"b") bad) (xa-air-rart-pk-err-p (list "a\\b") bad)
+                 (xa-air-rart-pk-err-p (list (sym "1a")) bad)
+                 (xa-air-rart-pk-err-p (list (sym "a b")) bad) (xa-air-rart-pk-err-p (list (sym "")) bad)
+                 (xa-air-rart-pk-err-p (list (vec 1)) bad)))
+       "packed table: an unsupported value was accepted")
+      (t nil))))
+
 ;; Selftest group: pin `(parse-s ...)` header parity, `xa-air-rt-pal-ext-walk` AST parity, and Wasm32 zero-bloat invariants.
-(def- xa-air-rt-selftest-parse-s-invariants (e13)
+(def- xa-air-rt-selftest-parse-s-invariants (e13) !try
   (let* ((lazy-all (xa-append-fast (xa-air-rt-full-merged-forms-lazy) (xa-air-rt-pal-win-routines-lazy)))
          (hdr-res (xa-air-rt-st-check-parse-s-hdrs lazy-all (map) 0))
          ;; Synthetic PAL AST parity: comments, string literals, escaped quotes, bar-escaped |call\-ext|, and mixed/upper case.
@@ -887,6 +926,7 @@
        "xa-air-rt-pal-ext-walk AST parity check failed on parse-s / bar-escape / mixed-case / rt_crc32c_raw / PAL / Win64")
       (:err-str (xa-air-rt-st-check-wasm-eb (xa-be-wasm-eb-names) wasm-m))
       (:err-str (xa-air-rt-st-check-wasm-bs bs-nms (xa-air-rt-st-index-routines bs-ovrs (map))))
+      (:err-str (xa-air-rart-check-packed))
       (:err-str (xa-air-rt-st-check-no-double-lazy (xa-air-rt-w1s-gc-arena-routines-lazy)))
       (:err-str (xa-air-rt-st-check-w1s-gc-lazy "w1s-gc-arena-lazy"
                   (xa-air-rt-st-index-routines (xa-air-rt-w1s-gc-arena-routines-lazy) (map))))
@@ -1596,7 +1636,7 @@
        (cat "group indexer diverged from merge-then-index oracle: " (str (list x64-ok a64-ok w32-ok)))))))
 
 ;; Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions.
-(def xa-air-rt-selftest ()
+(def xa-air-rt-selftest () !try
   (let* ((m-x64 (xa-air-rt-core-mod "x86-64"))
          (m-a64 (xa-air-rt-core-mod "aarch64"))
          (e13 (->> (xa-air-rt-selftest-core-checks m-x64 m-a64)

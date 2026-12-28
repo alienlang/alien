@@ -18,6 +18,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   At 1/8, discarded AC scans skip fill bytes in bulk and charge extra for stuffed pairs and restart markers. The tile probe and
   tail validator also charge marker dispatch. Whole-plane fallback admission includes the scaled component planes
   and the coefficient row used during rendering.
+- The compiler binary reserves 5.4% less `.bss` (357 KB). Runtime tables that only Windows and AlienOS builds read are
+  now [packed at compile time](internals.md#init-prefix-and-static-quote-images) and rebuilt when one of those targets is
+  selected. The objects it emits do not change.
 - **`AlienJniBridge.loadLibrary()` in a packed Android module:** The call failed when it came first in an app that has only
   the packed module, because it asked only for `libalien_touch_jni.so` and the module ships `libalientouch.so`. It now
   takes the second one when the first is absent. A library that is there (if it can be seen to be there) but does not

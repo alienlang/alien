@@ -1238,65 +1238,104 @@ r) 128) 0) (== (call \"rt_acr_win_dio_owned\" r) 0) (== (load i64 (i64->ptr r
 ;; grow_async never waits, so cleanup and workers may call it. A worker that takes a blocking op calls it again
 ;; while queued + running exceeds capacity.
 (def- xa-acr-win-dio-growth ()
-  (xa-std-parse-lisp
-"(routine \"rt_acr_win_dio_push_thr\" ((rec i64)) -> () (attrs noguard) (let ((head i64 (sym-addr
-\"acr_win_dirty_thr\")) (done i64 0)) (while (== done 0) (let ((old i64 (load-acq i64 (i64->ptr head) 0)))
-(store i64 (i64->ptr rec) 48 old) (let-mv ((_seen i64) (ok b1)) (cas i64 (i64->ptr head) 0 old rec) (if ok
-(set! done 1))))))) (routine \"rt_acr_win_start_dirty\" ((q i64) (wait i64)) -> (i64) (attrs noguard) (if
-(== (call \"rt_acr_win_admit\") 0) (ret 0)) (let ((rec i64 0)) (if (!= (call
-\"rt_acr_win_ensure_coordinator\") 0) (set! rec (call \"rt_acr_win_thread_start\" 2 q wait))) (if (!= rec
-0) (call-void \"rt_acr_win_dio_push_thr\" rec)) (call-void \"rt_acr_win_admit_done\") (ret rec))) (routine
-\"rt_acr_win_dio_reconcile_locked\" ((q i64) (take_fail i64)) -> (i64) (attrs noguard) (let* ((s i64 (
-sym-addr \"acr_win_dio\")) (aslot i64 (+ s (if (== q (+ s 128)) 328 320))) (rec i64 (load i64 (i64->ptr
-aslot) 0))) (if (<= rec 1) (ret 0)) (let ((st i64 (load-acq i64 (i64->ptr rec) 24))) (if (== st 0) (ret 0)
-) (if (> st 0) (progn (store i64 (i64->ptr aslot) 0 0) (call-void \"rt_acr_win_dio_push_thr\" rec) (store
-i64 (i64->ptr q) 40 (+ (load i64 (i64->ptr q) 40) 1)) (ret 0))) (if (== take_fail 0) (ret -1)) (store i64
-(i64->ptr aslot) 0 0) (ret rec)))) (routine \"rt_acr_win_dio_fail_orphans_locked\" ((q i64)) -> () (attrs
-noguard) (let ((s i64 (sym-addr \"acr_win_dio\"))) (while (and (== (load i64 (i64->ptr q) 40) 0) (== (load
-i64 (i64->ptr q) 48) 0)) (let ((cur i64 (load i64 (i64->ptr q) 0))) (while (and (!= cur 0) (!= (call
-\"rt_acr_win_dio_owned\" cur) 0)) (set! cur (load i64 (i64->ptr cur) 0)))
-(if (and (== cur 0) (== q (+ s 64))) (set! cur (load i64 (i64->ptr s) 448))) (if (== cur 0) (break)) (
-call-void \"rt_acr_win_dio_dequeue\" cur) (let ((wake i64 (call \"rt_acr_win_dio_unpin\" cur))) (call-void
-\"rt_acr_win_dio_refund\" cur) (let ((act i64 (call \"rt_acr_win_dio_finish\" cur -5))) (call-void
-\"rt_spin_unlock\" s) (if (!= wake 0) (call-void \"rt_acr_win_dio_signal\" wake)) (call-void
-\"rt_acr_win_dio_notify\" act) (call-void \"rt_acr_win_dio_drop\" cur) (call-void \"rt_spin_lock\" s))))))
-) (routine \"rt_acr_win_dio_grow_async\" ((q i64)) -> () (attrs noguard) (let* ((s i64 (sym-addr
-\"acr_win_dio\")) (aslot i64 (+ s (if (== q (+ s 128)) 328 320)))) (while (== 1 1) (call-void
-\"rt_spin_lock\" s) (let ((dead i64 (call \"rt_acr_win_dio_reconcile_locked\" q 1))) (if (> dead 1) (progn
-(call-void \"rt_spin_unlock\" s) (call-void \"rt_acr_win_thread_join\" dead) (continue)))) (let* ((p ptr (
-i64->ptr q)) (n i64 (+ (load i64 p 40) (load i64 p 48)))) (if (or (!= (load i64 (i64->ptr s) 8) 0) (!= (
-load i64 (i64->ptr aslot) 0) 0) (>= n (if (== q (+ s 128)) 32 64)) (and (> n 0) (>= n (+ (load i64 p 24) (
-load i64 p 32))))) (progn (call-void \"rt_spin_unlock\" s) (ret)))) (store i64 (i64->ptr aslot) 0 1) (
-call-void \"rt_spin_unlock\" s) (if (== (call \"rt_acr_win_admit\") 0) (progn (call-void \"rt_spin_lock\"
-s) (store i64 (i64->ptr aslot) 0 0) (call-void \"rt_spin_unlock\" s) (ret))) (let ((rec i64 0) (dead2 i64
-0)) (if (!= (call \"rt_acr_win_ensure_coordinator\") 0) (set! rec (call \"rt_acr_win_thread_start\" 2 q 0)
-)) (call-void \"rt_spin_lock\" s) (store i64 (i64->ptr aslot) 0 rec) (set! dead2 (call
-\"rt_acr_win_dio_reconcile_locked\" q 1)) (call-void \"rt_spin_unlock\" s) (call-void
-\"rt_acr_win_admit_done\") (if (> dead2 1) (call-void \"rt_acr_win_thread_join\" dead2)) (ret))))) (
-routine \"rt_acr_win_dio_grow\" ((q i64) (wait i64)) -> () (attrs noguard) (if (== wait 0) (tailcall
-\"rt_acr_win_dio_grow_async\" q)) (let* ((s i64 (sym-addr \"acr_win_dio\")) (cap i64 (if (== q (+ s 128))
-32 64)) (base i64 (load-acq i64 (i64->ptr q) 56))) (if (== base 0) (progn (set! base (call
-\"rt_acr_parse_env_u64\" (val->i64 (data \"acr_win_dirty_env\")) 24 2 1 16)) (store-rel i64 (i64->ptr q)
-56 base))) (while (== 1 1) (call-void \"rt_spin_lock\" s) (let ((dead i64 (call
-\"rt_acr_win_dio_reconcile_locked\" q 1))) (if (> dead 1) (progn (call-void \"rt_spin_unlock\" s) (
-call-void \"rt_acr_win_thread_join\" dead) (continue)))) (let* ((p ptr (i64->ptr q)) (n i64 (+ (load i64 p
-40) (load i64 p 48))) (aslot i64 (+ s (if (== q (+ s 128)) 328 320))) (ap i64 (if (!= (load i64 (i64->ptr
-aslot) 0) 0) 1 0)) (need i64 (+ (load i64 p 24) (load i64 p 32)))) (if (or (!= (load i64 (i64->ptr s) 8) 0
-) (>= (+ n ap) cap) (and (>= n base) (>= n need))) (progn (call-void \"rt_spin_unlock\" s) (ret)))) (store
-i64 (i64->ptr q) 48 (+ (load i64 (i64->ptr q) 48) 1)) (call-void \"rt_spin_unlock\" s) (let ((rec i64 (
-call \"rt_acr_win_start_dirty\" q 1))) (call-void \"rt_spin_lock\" s) (let ((p ptr (i64->ptr q))) (store
-i64 p 48 (- (load i64 p 48) 1)) (if (!= rec 0) (store i64 p 40 (+ (load i64 p 40) 1)))) (if (== rec 0) (
-progn (call-void \"rt_acr_win_dio_fail_orphans_locked\" q) (call-void \"rt_spin_unlock\" s) (ret))) (
-call-void \"rt_spin_unlock\" s))))) (routine \"rt_acr_win_dio_seal\" () -> () (attrs noguard) (let ((s i64
-(sym-addr \"acr_win_dio\"))) (call-void \"rt_spin_lock\" s) (store i64 (i64->ptr s) 8 1) (call-void
-\"rt_spin_unlock\" s))) (routine \"rt_acr_win_dio_stop\" () -> () (attrs noguard) (let ((s i64 (sym-addr
-\"acr_win_dio\")) (rs i64 0) (rf i64 0)) (call-void \"rt_acr_win_dio_seal\") (call-void
-\"rt_acr_win_dio_drain_files\") (call-void \"rt_spin_lock\" s) (set! rs (load i64 (i64->ptr s) 320)) (
-store i64 (i64->ptr s) 320 0) (set! rf (load i64 (i64->ptr s) 328)) (store i64 (i64->ptr s) 328 0) (if (>
-rs 1) (call-void \"rt_acr_win_dio_push_thr\" rs)) (if (> rf 1) (call-void \"rt_acr_win_dio_push_thr\" rf))
-(store i64 (i64->ptr s) 16 1) (xadd i64 (i64->ptr s) 80 1) (xadd i64 (i64->ptr s) 144 1) (call-void
-\"rt_spin_unlock\" s) (call \"rt_pal_futex_wake\" (+ s 80) 2) (call \"rt_pal_futex_wake\" (+ s 144) 2) (
-call-void \"rt_acr_win_dio_proc_kill_all\")))"))
+  (xa-air-rt-packed '(
+    (routine "rt_acr_win_dio_push_thr" ((rec i64)) -> () (attrs noguard)
+      (let ((head i64 (sym-addr "acr_win_dirty_thr")) (done i64 0))
+        (while (== done 0)
+          (let ((old i64 (load-acq i64 (i64->ptr head) 0)))
+            (store i64 (i64->ptr rec) 48 old)
+            (let-mv ((_seen i64) (ok b1)) (cas i64 (i64->ptr head) 0 old rec) (if ok (set! done 1)))))))
+    (routine "rt_acr_win_start_dirty" ((q i64) (wait i64)) -> (i64) (attrs noguard)
+      (if (== (call "rt_acr_win_admit") 0) (ret 0))
+      (let ((rec i64 0))
+        (if (!= (call "rt_acr_win_ensure_coordinator") 0) (set! rec (call "rt_acr_win_thread_start" 2 q wait)))
+        (if (!= rec 0) (call-void "rt_acr_win_dio_push_thr" rec)) (call-void "rt_acr_win_admit_done") (ret rec)))
+    (routine "rt_acr_win_dio_reconcile_locked" ((q i64) (take_fail i64)) -> (i64) (attrs noguard)
+      (let* ((s i64 (sym-addr "acr_win_dio")) (aslot i64 (+ s (if (== q (+ s 128)) 328 320)))
+             (rec i64 (load i64 (i64->ptr aslot) 0)))
+        (if (<= rec 1) (ret 0))
+        (let ((st i64 (load-acq i64 (i64->ptr rec) 24)))
+          (if (== st 0) (ret 0))
+          (if (> st 0)
+            (progn
+              (store i64 (i64->ptr aslot) 0 0) (call-void "rt_acr_win_dio_push_thr" rec)
+              (store i64 (i64->ptr q) 40 (+ (load i64 (i64->ptr q) 40) 1))
+              (ret 0)))
+          (if (== take_fail 0) (ret -1)) (store i64 (i64->ptr aslot) 0 0) (ret rec))))
+    (routine "rt_acr_win_dio_fail_orphans_locked" ((q i64)) -> () (attrs noguard)
+      (let ((s i64 (sym-addr "acr_win_dio")))
+        (while (and (== (load i64 (i64->ptr q) 40) 0) (== (load i64 (i64->ptr q) 48) 0))
+          (let ((cur i64 (load i64 (i64->ptr q) 0)))
+            (while (and (!= cur 0) (!= (call "rt_acr_win_dio_owned" cur) 0)) (set! cur (load i64 (i64->ptr cur) 0)))
+            (if (and (== cur 0) (== q (+ s 64))) (set! cur (load i64 (i64->ptr s) 448)))
+            (if (== cur 0) (break)) (call-void "rt_acr_win_dio_dequeue" cur)
+            (let ((wake i64 (call "rt_acr_win_dio_unpin" cur)))
+              (call-void "rt_acr_win_dio_refund" cur)
+              (let ((act i64 (call "rt_acr_win_dio_finish" cur -5)))
+                (call-void "rt_spin_unlock" s) (if (!= wake 0) (call-void "rt_acr_win_dio_signal" wake))
+                (call-void "rt_acr_win_dio_notify" act) (call-void "rt_acr_win_dio_drop" cur)
+                (call-void "rt_spin_lock" s)))))))
+    (routine "rt_acr_win_dio_grow_async" ((q i64)) -> () (attrs noguard)
+      (let* ((s i64 (sym-addr "acr_win_dio")) (aslot i64 (+ s (if (== q (+ s 128)) 328 320))))
+        (while (== 1 1)
+          (call-void "rt_spin_lock" s)
+          (let ((dead i64 (call "rt_acr_win_dio_reconcile_locked" q 1)))
+            (if (> dead 1)
+              (progn (call-void "rt_spin_unlock" s) (call-void "rt_acr_win_thread_join" dead) (continue))))
+          (let* ((p ptr (i64->ptr q)) (n i64 (+ (load i64 p 40) (load i64 p 48))))
+            (if (or (!= (load i64 (i64->ptr s) 8) 0)
+                  (!= (load i64 (i64->ptr aslot) 0) 0) (>= n (if (== q (+ s 128)) 32 64))
+                  (and (> n 0) (>= n (+ (load i64 p 24) (load i64 p 32)))))
+              (progn (call-void "rt_spin_unlock" s) (ret))))
+          (store i64 (i64->ptr aslot) 0 1) (call-void "rt_spin_unlock" s)
+          (if (== (call "rt_acr_win_admit") 0)
+            (progn
+              (call-void "rt_spin_lock" s) (store i64 (i64->ptr aslot) 0 0) (call-void "rt_spin_unlock" s) (ret)))
+          (let ((rec i64 0) (dead2 i64 0))
+            (if (!= (call "rt_acr_win_ensure_coordinator") 0) (set! rec (call "rt_acr_win_thread_start" 2 q 0)))
+            (call-void "rt_spin_lock" s) (store i64 (i64->ptr aslot) 0 rec)
+            (set! dead2 (call "rt_acr_win_dio_reconcile_locked" q 1)) (call-void "rt_spin_unlock" s)
+            (call-void "rt_acr_win_admit_done") (if (> dead2 1) (call-void "rt_acr_win_thread_join" dead2)) (ret)))))
+    (routine "rt_acr_win_dio_grow" ((q i64) (wait i64)) -> () (attrs noguard)
+      (if (== wait 0) (tailcall "rt_acr_win_dio_grow_async" q))
+      (let* ((s i64 (sym-addr "acr_win_dio")) (cap i64 (if (== q (+ s 128)) 32 64))
+             (base i64 (load-acq i64 (i64->ptr q) 56)))
+        (if (== base 0)
+          (progn
+            (set! base (call "rt_acr_parse_env_u64" (val->i64 (data "acr_win_dirty_env")) 24 2 1 16))
+            (store-rel i64 (i64->ptr q) 56 base)))
+        (while (== 1 1)
+          (call-void "rt_spin_lock" s)
+          (let ((dead i64 (call "rt_acr_win_dio_reconcile_locked" q 1)))
+            (if (> dead 1)
+              (progn (call-void "rt_spin_unlock" s) (call-void "rt_acr_win_thread_join" dead) (continue))))
+          (let* ((p ptr (i64->ptr q)) (n i64 (+ (load i64 p 40) (load i64 p 48)))
+                 (aslot i64 (+ s (if (== q (+ s 128)) 328 320)))
+                 (ap i64 (if (!= (load i64 (i64->ptr aslot) 0) 0) 1 0))
+                 (need i64 (+ (load i64 p 24) (load i64 p 32))))
+            (if (or (!= (load i64 (i64->ptr s) 8) 0) (>= (+ n ap) cap) (and (>= n base) (>= n need)))
+              (progn (call-void "rt_spin_unlock" s) (ret))))
+          (store i64 (i64->ptr q) 48 (+ (load i64 (i64->ptr q) 48) 1))
+          (call-void "rt_spin_unlock" s)
+          (let ((rec i64 (call "rt_acr_win_start_dirty" q 1)))
+            (call-void "rt_spin_lock" s)
+            (let ((p ptr (i64->ptr q)))
+              (store i64 p 48 (- (load i64 p 48) 1)) (if (!= rec 0) (store i64 p 40 (+ (load i64 p 40) 1))))
+            (if (== rec 0)
+              (progn (call-void "rt_acr_win_dio_fail_orphans_locked" q) (call-void "rt_spin_unlock" s) (ret)))
+            (call-void "rt_spin_unlock" s)))))
+    (routine "rt_acr_win_dio_seal" () -> () (attrs noguard)
+      (let ((s i64 (sym-addr "acr_win_dio")))
+        (call-void "rt_spin_lock" s) (store i64 (i64->ptr s) 8 1) (call-void "rt_spin_unlock" s)))
+    (routine "rt_acr_win_dio_stop" () -> () (attrs noguard)
+      (let ((s i64 (sym-addr "acr_win_dio")) (rs i64 0) (rf i64 0))
+        (call-void "rt_acr_win_dio_seal") (call-void "rt_acr_win_dio_drain_files") (call-void "rt_spin_lock" s)
+        (set! rs (load i64 (i64->ptr s) 320)) (store i64 (i64->ptr s) 320 0) (set! rf (load i64 (i64->ptr s) 328))
+        (store i64 (i64->ptr s) 328 0) (if (> rs 1) (call-void "rt_acr_win_dio_push_thr" rs))
+        (if (> rf 1) (call-void "rt_acr_win_dio_push_thr" rf)) (store i64 (i64->ptr s) 16 1)
+        (xadd i64 (i64->ptr s) 80 1) (xadd i64 (i64->ptr s) 144 1) (call-void "rt_spin_unlock" s)
+        (call "rt_pal_futex_wake" (+ s 80) 2) (call "rt_pal_futex_wake" (+ s 144) 2)
+        (call-void "rt_acr_win_dio_proc_kill_all"))))))
 
 ;; The coordinator calls stop after the final submitter. Claim all still-published handles
 ;; once; provisional opens are never published after that point and late workers abandon them.
@@ -1539,7 +1578,7 @@ n)) (if (== op 37) (tailcall \"rt_acr_win_dio_ring_write\" r slot h))
 ;; Some file systems refuse reopening a delete-pending file. The descriptor FIFO then keeps the
 ;; synchronous handle private through save, transfer and restore, including against close.
 (def- xa-acr-win-dio-positioned ()
-  '((routine "rt_acr_win_dio_pos_handle" ((owner i64) (h i64) (access i64)) -> (i64)
+  (xa-air-rt-packed '((routine "rt_acr_win_dio_pos_handle" ((owner i64) (h i64) (access i64)) -> (i64)
       (attrs noguard)
       (let ((cached i64 (load i64 (i64->ptr owner) 80)))
         (if (== cached 0)
@@ -1654,7 +1693,7 @@ n)) (if (== op 37) (tailcall \"rt_acr_win_dio_ring_write\" r slot h))
         (let ((done i64 (call "rt_acr_win_dio_pos_transfer" owner h access buf n off write 0)))
           (if (< done 0) (ret done))
           (store i64 (i64->ptr r) 64 done)
-          (ret 0))))))
+          (ret 0)))))))
 
 ;; One file transfer (op 31) is one request, submitted once per chunk and never given a file slot: a
 ;; slot generation spent on each transfer would retire the whole table after 4,190,208 of them. The
@@ -1696,7 +1735,7 @@ i64)) -> () (attrs noguard) (if (!= mine 0) (if (!= (call \"rt_acr_win_dio_owned
 ;; backlog, after a single request. A failed start is reported to the step that finds it instead of being
 ;; tried again. Its thread is joined only when it has already ended, else by the shutdown join list.
 (def- xa-acr-win-dio-xfer-grow ()
-  '((routine "rt_acr_win_dio_xreap" ((rec i64)) -> () (attrs noguard)
+  (xa-air-rt-packed '((routine "rt_acr_win_dio_xreap" ((rec i64)) -> () (attrs noguard)
       (if (== (zext i64 (trunc i32 (call-ext-raw "WaitForSingleObject" 0 (load i64 (i64->ptr rec) 40) 0))) 0)
         (call-void "rt_acr_win_thread_join" rec) (call-void "rt_acr_win_dio_push_thr" rec)))
     (routine "rt_acr_win_dio_xgrow" ((q i64)) -> () (attrs noguard)
@@ -1720,7 +1759,7 @@ i64)) -> () (attrs noguard) (if (!= mine 0) (if (!= (call \"rt_acr_win_dio_owned
               (set! rec (call "rt_acr_win_thread_start" 2 (+ q 1) 0)))
             (call-void "rt_spin_lock" s) (store i64 (i64->ptr aslot) 0 rec) (call-void "rt_spin_unlock" s)
             (if (!= adm 0) (call-void "rt_acr_win_admit_done"))
-            (if (== rec 0) (ret))))))))
+            (if (== rec 0) (ret)))))))))
 
 ;; The worker's half. Everything that touches the file happens here: open, type, size, range and seek
 ;; on the handle itself, never on the path again, then one read. A disk type only rules out pipes and
@@ -1763,7 +1802,7 @@ rc 0) (set! rc (call \"rt_acr_win_dio_xread\" r))) (if (== rc 0)
 ;; Query first and lock only the unoccupied tail while growing allocation. Keep the
 ;; fd-flock byte at 2^62 available and retry if EOF shrank before we locked.
 (def- xa-acr-win-dio-alloc-routines ()
-  '((routine "rt_acr_win_dio_alloc_error" () -> (i64) (attrs noguard)
+  (xa-air-rt-packed '((routine "rt_acr_win_dio_alloc_error" () -> (i64) (attrs noguard)
       (let ((e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
         (ret (if (== e 0) 31 e))))
     (routine "rt_acr_win_dio_alloc_errno" ((e i64)) -> (i64) (attrs noguard)
@@ -1854,11 +1893,11 @@ rc 0) (set! rc (call \"rt_acr_win_dio_xread\" r))) (if (== rc 0)
       (let ((w i64 (call "rt_acr_win_dio_alloc_reopen_handle" h)))
         (if (and (< w 0) (> w -4096)) (ret w))
         (let ((e i64 (call "rt_acr_win_dio_alloc_file" w end 0)))
-          (tailcall "rt_acr_win_dio_close" w (if (> e 0) (call "rt_acr_win_dio_alloc_errno" e) e)))))))
+          (tailcall "rt_acr_win_dio_close" w (if (> e 0) (call "rt_acr_win_dio_alloc_errno" e) e))))))))
 
 ;; Coordinate standard disk writes and reservations across all three standard descriptors.
 (def- xa-acr-win-dio-alloc-std-routines ()
-  '((routine "rt_acr_win_dio_alloc_probe_write" ((h i64)) -> (i64) (attrs noguard)
+  (xa-air-rt-packed '((routine "rt_acr_win_dio_alloc_probe_write" ((h i64)) -> (i64) (attrs noguard)
       (let* ((nw i64 (ptr->i64 (alloca 8)))
              (ok i64 (call-ext-raw "WriteFile" 0 h nw 0 nw 0)))
         (if (!= (trunc i32 ok) 0) (ret 0))
@@ -1924,7 +1963,7 @@ rc 0) (set! rc (call \"rt_acr_win_dio_xread\" r))) (if (== rc 0)
                (e i64 (call "rt_acr_win_dio_alloc_file" h end append_only)))
           (if (and (!= append_only 0) (== e 5)) (tailcall "rt_acr_win_dio_alloc_reopen" h end))
           (if (> e 0) (tailcall "rt_acr_win_dio_alloc_errno" e))
-          (ret e))))))
+          (ret e)))))))
 
 ;; Append one validated UTF-16 name to packed UTF-8 output. Bound aggregate size before
 ;; doubling. The old reservation stays owned on failure, including cancellation during growth.
@@ -2136,141 +2175,260 @@ i64 (i64->ptr st) 0 buf) (store i64 (i64->ptr st) 16 cap)))) (if (== (zext i64 (
 ;; retire ends process `hp`. If its exit cannot be confirmed, request `r` keeps the handle on the list at +440 until
 ;; shutdown, which reports it.
 (def- xa-acr-win-dio-launch ()
-  (xa-std-parse-lisp
-"(routine \"rt_acr_win_dio_resolve_app\" ((app_w i64) (out_p i64)) -> (i64) (attrs noguard) (store i64 (
-i64->ptr out_p) 0 0) (let ((n i64 0) (sep i64 0) (dot i64 0) (base i64 0) (rc i64 2) (cand i64 0) (e i64 0
-)) (while (< n 32767) (let ((c i64 (call \"rt_acr_win_dio_ch\" app_w n))) (if (== c 0) (break)) (if (or (
-== c 47) (== c 92) (== c 58)) (progn (set! sep 1) (set! dot 0)) (if (== c 46) (set! dot 1)))) (set! n (+ n
-1))) (if (>= n 32767) (ret 2)) (if (!= (call \"rt_acr_win_dio_dirname\" app_w) 0) (ret 2)) (set! cand (
-call \"rt_pal_mmap_anon_raw\" (* (+ n 330) 2))) (if (<= cand 0) (ret -12)) (if (== sep 0) (progn (set!
-base (zext i64 (trunc i32 (call-ext-raw \"GetSystemDirectoryW\" 0 cand 320)))) (if (or (== base 0) (>=
-base 320)) (progn (call-void \"rt_acr_win_dio_free\" cand) (ret -5))) (store i16 (i64->ptr cand) (* base 2
-) (trunc i16 92)) (set! base (+ base 1)))) (memcpy (i64->ptr (+ cand (shl base 1))) (i64->ptr app_w) (shl
-n 1)) (set! base (+ base n)) (let ((x i64 (call \"rt_acr_win_dio_walk\" cand))) (if (!= x cand) (progn (
-call-void \"rt_acr_win_dio_free\" cand) (if (< x 0) (ret (if (== x -12) x 2))) (set! cand x) (set! base 0)
-(while (!= (call \"rt_acr_win_dio_ch\" x base) 0) (set! base (+ base 1)))))) (while (< e base) (if (== (
-call \"rt_acr_win_dio_ch\" cand e) 47) (store i16 (i64->ptr (+ cand (shl e 1))) 0 (trunc i16 92))) (set! e
-(+ e 1))) (while (== 1 1) (store i16 (i64->ptr cand) (* base 2) (trunc i16 0)) (let ((at i64 (zext i64 (
-trunc i32 (call-ext-raw \"GetFileAttributesW\" 0 cand))))) (if (!= at 4294967295) (if (!= (and at 16) 0) (
-set! rc 5) (let ((x i64 (if (< base 4) 0 (or (load i64 (i64->ptr (+ cand (shl (- base 4) 1))) 0)
-9007336695791648)))) (if (or (== x 32651513916686382) (== x 28147965828988974)) (progn (set! rc 193) (
-break))) (store i64 (i64->ptr out_p) 0 cand) (ret 0))))) (if (!= dot 0) (break)) (store i64 (i64->ptr cand
-) (* base 2) 28429488050470958) (set! base (+ base 4)) (set! dot 1)) (call-void \"rt_acr_win_dio_free\"
-cand) (ret rc))) (routine \"rt_acr_win_dio_exit_wait\" ((hp i64)) -> (i64) (attrs noguard) (let ((i i64 0)
-(w i64 258) (ms i64 100)) (while (and (== w 258) (< i 50)) (let ((dl i64 (load-acq i64 (i64->ptr (sym-addr
-\"acr_win_exit_deadline\")) 0))) (if (!= dl 0) (let ((left i64 (- dl (call \"rt_acr_now_ns\")))) (if (<
-left 100000000) (progn (set! i 50) (set! ms (if (<= left 0) 0 (sdiv left 1000000)))))))) (set! w (zext i64
-(trunc i32 (call-ext-raw \"WaitForSingleObject\" 0 hp ms)))) (set! i (+ i 1))) (ret (if (== w 0) 1 0)))) (
-routine \"rt_acr_win_dio_retire\" ((r i64) (hp i64)) -> () (attrs noguard) (call-ext-raw-void
-\"TerminateProcess\" 0 hp 1) (if (!= (call \"rt_acr_win_dio_exit_wait\" hp) 0) (progn (call-ext-raw-void
-\"CloseHandle\" 0 hp) (ret))) (let ((s i64 (sym-addr \"acr_win_dio\"))) (xadd i64 (i64->ptr r) 120 1) (
-store i64 (i64->ptr r) 168 hp) (call-void \"rt_spin_lock\" (+ s 408)) (store i64 (i64->ptr r) 176 (load
-i64 (i64->ptr s) 440)) (store i64 (i64->ptr s) 440 r) (call-void \"rt_spin_unlock\" (+ s 408)))) (routine
-\"rt_acr_win_dio_start_child\" ((r i64) (pi i64)) -> (i64) (attrs noguard) (let ((s i64 (sym-addr
-\"acr_win_dio\")) (ht i64 (load i64 (i64->ptr pi) 8)) (act i64 0) (rc i64 -125)) (call-void
-\"rt_spin_lock\" s) (if (!= (load i64 (i64->ptr r) 104) 0) (progn (set! act (load i64 (i64->ptr r) 96)) (
-xadd i64 (i64->ptr act) 208 1))) (call-void \"rt_spin_unlock\" s) (if (!= act 0) (progn (call-void
-\"rt_spin_lock\" (+ act 64)) (if (and (== (load i64 (i64->ptr act) 248) (+ r 1)) (!= (load-acq i64 (
-i64->ptr act) 192) 2)) (set! rc (if (== (zext i64 (trunc i32 (call-ext-raw \"ResumeThread\" 0 ht)))
-4294967295) -5 0))) (call-void \"rt_spin_unlock\" (+ act 64)) (call-void \"rt_acr_desc_release\" act))) (
-call-ext-raw-void \"CloseHandle\" 0 ht) (if (!= rc 0) (call-void \"rt_acr_win_dio_retire\" r (load i64 (
-i64->ptr pi) 0))) (ret rc))) (routine \"rt_acr_win_dio_spawn_raw\" ((r i64) (ird i64) (iwr i64) (owr i64)
-(ewr i64) (pi i64)) -> (i64) (attrs noguard) (let* ((app_p i64 (ptr->i64 (alloca 8))) (rc i64 (call
-\"rt_acr_win_dio_resolve_app\" (load i64 (i64->ptr r) 160) app_p)) (si i64 (ptr->i64 (alloca 112))) (hl
-i64 (ptr->i64 (alloca 24))) (asz i64 (ptr->i64 (alloca 8))) (ab i64 0) (n i64 (if (== ewr 0) 2 3)) (i i64
-0)) (while (< i 112) (store i64 (i64->ptr si) i 0) (set! i (+ i 8))) (store i64 (i64->ptr pi) 0 0) (store
-i64 (i64->ptr pi) 8 0) (store i64 (i64->ptr pi) 16 0) (store i32 (i64->ptr si) 0 (trunc i32 112)) (store
-i32 (i64->ptr si) 60 (trunc i32 256)) (store i64 (i64->ptr hl) 0 ird) (store i64 (i64->ptr hl) 8 owr) (
-store i64 (i64->ptr hl) 16 ewr) (store i64 (i64->ptr asz) 0 0) (set! i 0) (if (== rc 0) (progn (store i32
-(i64->ptr hl) 0 (trunc i32 1)) (set! rc (call \"rt_acr_win_dio_bool\" (call-ext-raw
-\"SetNamedPipeHandleState\" 0 iwr hl 0 0))) (store i64 (i64->ptr hl) 0 ird))) (while (and (== rc 0) (< i n
-)) (let ((h i64 (load i64 (i64->ptr (+ hl (shl i 3))) 0))) (store i64 (i64->ptr (+ si (shl i 3))) 80 h) (
-if (== (zext i64 (trunc i32 (call-ext-raw \"SetHandleInformation\" 0 h 1 1))) 0) (set! rc -5))) (set! i (+
-i 1))) (if (== rc 0) (progn (call-ext-raw-void \"InitializeProcThreadAttributeList\" 0 0 1 0 asz) (set! ab
-(call \"rt_pal_mmap_anon_raw\" (+ (load i64 (i64->ptr asz) 0) 16))) (if (<= ab 0) (set! rc -12)))) (if (==
-rc 0) (if (== (zext i64 (trunc i32 (call-ext-raw \"InitializeProcThreadAttributeList\" 0 ab 1 0 asz))) 0)
-(set! rc -5) (progn (store i64 (i64->ptr si) 104 ab) (if (== (zext i64 (trunc i32 (call-ext-raw
-\"UpdateProcThreadAttribute\" 0 ab 0 131074 hl (shl n 3) 0 0))) 0) (set! rc -5) (if (== (load-acq i64 (
-i64->ptr r) 104) 0) (set! rc -125) (if (== (zext i64 (trunc i32 (call-ext-raw \"CreateProcessW\" 0 (load
-i64 (i64->ptr app_p) 0) (load i64 (i64->ptr r) 24) 0 0 1 524292 0 0 si pi))) 0) (let ((gle i64 (zext i64 (
-trunc i32 (call-ext-raw \"GetLastError\" 0))))) (set! rc (if (> gle 0) gle -5))) (set! rc (call
-\"rt_acr_win_dio_start_child\" r pi))))) (call-ext-raw-void \"DeleteProcThreadAttributeList\" 0 ab)))) (
-call-void \"rt_acr_win_dio_free\" ab) (call-void \"rt_acr_win_dio_free\" (load i64 (i64->ptr app_p) 0)) (
-call-ext-raw-void \"CloseHandle\" 0 ird) (call-ext-raw-void \"CloseHandle\" 0 owr) (if (!= ewr 0) (
-call-ext-raw-void \"CloseHandle\" 0 ewr)) (ret rc)))"))
+  (xa-air-rt-packed '(
+    (routine "rt_acr_win_dio_resolve_app" ((app_w i64) (out_p i64)) -> (i64) (attrs noguard)
+      (store i64 (i64->ptr out_p) 0 0)
+      (let ((n i64 0) (sep i64 0) (dot i64 0) (base i64 0) (rc i64 2) (cand i64 0) (e i64 0))
+        (while (< n 32767)
+          (let ((c i64 (call "rt_acr_win_dio_ch" app_w n)))
+            (if (== c 0) (break))
+            (if (or (== c 47) (== c 92) (== c 58)) (progn (set! sep 1) (set! dot 0)) (if (== c 46) (set! dot 1))))
+          (set! n (+ n 1)))
+        (if (>= n 32767) (ret 2)) (if (!= (call "rt_acr_win_dio_dirname" app_w) 0) (ret 2))
+        (set! cand (call "rt_pal_mmap_anon_raw" (* (+ n 330) 2))) (if (<= cand 0) (ret -12))
+        (if (== sep 0)
+          (progn
+            (set! base (zext i64 (trunc i32 (call-ext-raw "GetSystemDirectoryW" 0 cand 320))))
+            (if (or (== base 0) (>= base 320)) (progn (call-void "rt_acr_win_dio_free" cand) (ret -5)))
+            (store i16 (i64->ptr cand) (* base 2) (trunc i16 92)) (set! base (+ base 1))))
+        (memcpy (i64->ptr (+ cand (shl base 1))) (i64->ptr app_w) (shl n 1))
+        (set! base (+ base n))
+        (let ((x i64 (call "rt_acr_win_dio_walk" cand)))
+          (if (!= x cand)
+            (progn
+              (call-void "rt_acr_win_dio_free" cand) (if (< x 0) (ret (if (== x -12) x 2))) (set! cand x)
+              (set! base 0)
+              (while (!= (call "rt_acr_win_dio_ch" x base) 0) (set! base (+ base 1))))))
+        (while (< e base)
+          (if (== (call "rt_acr_win_dio_ch" cand e) 47) (store i16 (i64->ptr (+ cand (shl e 1))) 0 (trunc i16 92)))
+          (set! e (+ e 1)))
+        (while (== 1 1)
+          (store i16 (i64->ptr cand) (* base 2) (trunc i16 0))
+          (let ((at i64 (zext i64 (trunc i32 (call-ext-raw "GetFileAttributesW" 0 cand)))))
+            (if (!= at 4294967295)
+              (if (!= (and at 16) 0)
+                (set! rc 5)
+                (let ((x i64
+                        (if (< base 4) 0 (or (load i64 (i64->ptr (+ cand (shl (- base 4) 1))) 0) 9007336695791648))))
+                  (if (or (== x 32651513916686382) (== x 28147965828988974)) (progn (set! rc 193) (break)))
+                  (store i64 (i64->ptr out_p) 0 cand) (ret 0)))))
+          (if (!= dot 0) (break)) (store i64 (i64->ptr cand) (* base 2) 28429488050470958) (set! base (+ base 4))
+          (set! dot 1))
+        (call-void "rt_acr_win_dio_free" cand) (ret rc)))
+    (routine "rt_acr_win_dio_exit_wait" ((hp i64)) -> (i64) (attrs noguard)
+      (let ((i i64 0) (w i64 258) (ms i64 100))
+        (while (and (== w 258) (< i 50))
+          (let ((dl i64 (load-acq i64 (i64->ptr (sym-addr "acr_win_exit_deadline")) 0)))
+            (if (!= dl 0)
+              (let ((left i64 (- dl (call "rt_acr_now_ns"))))
+                (if (< left 100000000) (progn (set! i 50) (set! ms (if (<= left 0) 0 (sdiv left 1000000))))))))
+          (set! w (zext i64 (trunc i32 (call-ext-raw "WaitForSingleObject" 0 hp ms))))
+          (set! i (+ i 1)))
+        (ret (if (== w 0) 1 0))))
+    (routine "rt_acr_win_dio_retire" ((r i64) (hp i64)) -> () (attrs noguard)
+      (call-ext-raw-void "TerminateProcess" 0 hp 1)
+      (if (!= (call "rt_acr_win_dio_exit_wait" hp) 0) (progn (call-ext-raw-void "CloseHandle" 0 hp) (ret)))
+      (let ((s i64 (sym-addr "acr_win_dio")))
+        (xadd i64 (i64->ptr r) 120 1) (store i64 (i64->ptr r) 168 hp) (call-void "rt_spin_lock" (+ s 408))
+        (store i64 (i64->ptr r) 176 (load i64 (i64->ptr s) 440)) (store i64 (i64->ptr s) 440 r)
+        (call-void "rt_spin_unlock" (+ s 408))))
+    (routine "rt_acr_win_dio_start_child" ((r i64) (pi i64)) -> (i64) (attrs noguard)
+      (let ((s i64 (sym-addr "acr_win_dio")) (ht i64 (load i64 (i64->ptr pi) 8)) (act i64 0) (rc i64 -125))
+        (call-void "rt_spin_lock" s)
+        (if (!= (load i64 (i64->ptr r) 104) 0)
+          (progn (set! act (load i64 (i64->ptr r) 96)) (xadd i64 (i64->ptr act) 208 1)))
+        (call-void "rt_spin_unlock" s)
+        (if (!= act 0)
+          (progn
+            (call-void "rt_spin_lock" (+ act 64))
+            (if (and (== (load i64 (i64->ptr act) 248) (+ r 1)) (!= (load-acq i64 (i64->ptr act) 192) 2))
+              (set! rc (if (== (zext i64 (trunc i32 (call-ext-raw "ResumeThread" 0 ht))) 4294967295) -5 0)))
+            (call-void "rt_spin_unlock" (+ act 64)) (call-void "rt_acr_desc_release" act)))
+        (call-ext-raw-void "CloseHandle" 0 ht)
+        (if (!= rc 0) (call-void "rt_acr_win_dio_retire" r (load i64 (i64->ptr pi) 0)))
+        (ret rc)))
+    (routine "rt_acr_win_dio_spawn_raw" ((r i64) (ird i64) (iwr i64) (owr i64) (ewr i64) (pi i64)) -> (i64)
+      (attrs noguard)
+      (let* ((app_p i64 (ptr->i64 (alloca 8)))
+             (rc i64 (call "rt_acr_win_dio_resolve_app" (load i64 (i64->ptr r) 160) app_p))
+             (si i64 (ptr->i64 (alloca 112))) (hl i64 (ptr->i64 (alloca 24))) (asz i64 (ptr->i64 (alloca 8)))
+             (ab i64 0) (n i64 (if (== ewr 0) 2 3)) (i i64 0))
+        (while (< i 112) (store i64 (i64->ptr si) i 0) (set! i (+ i 8)))
+        (store i64 (i64->ptr pi) 0 0) (store i64 (i64->ptr pi) 8 0) (store i64 (i64->ptr pi) 16 0)
+        (store i32 (i64->ptr si) 0 (trunc i32 112)) (store i32 (i64->ptr si) 60 (trunc i32 256))
+        (store i64 (i64->ptr hl) 0 ird) (store i64 (i64->ptr hl) 8 owr) (store i64 (i64->ptr hl) 16 ewr)
+        (store i64 (i64->ptr asz) 0 0) (set! i 0)
+        (if (== rc 0)
+          (progn
+            (store i32 (i64->ptr hl) 0 (trunc i32 1))
+            (set! rc (call "rt_acr_win_dio_bool" (call-ext-raw "SetNamedPipeHandleState" 0 iwr hl 0 0)))
+            (store i64 (i64->ptr hl) 0 ird)))
+        (while (and (== rc 0) (< i n))
+          (let ((h i64 (load i64 (i64->ptr (+ hl (shl i 3))) 0)))
+            (store i64 (i64->ptr (+ si (shl i 3))) 80 h)
+            (if (== (zext i64 (trunc i32 (call-ext-raw "SetHandleInformation" 0 h 1 1))) 0) (set! rc -5)))
+          (set! i (+ i 1)))
+        (if (== rc 0)
+          (progn
+            (call-ext-raw-void "InitializeProcThreadAttributeList" 0 0 1 0 asz)
+            (set! ab (call "rt_pal_mmap_anon_raw" (+ (load i64 (i64->ptr asz) 0) 16)))
+            (if (<= ab 0) (set! rc -12))))
+        (if (== rc 0)
+          (if (== (zext i64 (trunc i32 (call-ext-raw "InitializeProcThreadAttributeList" 0 ab 1 0 asz))) 0)
+            (set! rc -5)
+            (progn
+              (store i64 (i64->ptr si) 104 ab)
+              (if (== (zext i64
+                        (trunc i32 (call-ext-raw "UpdateProcThreadAttribute" 0 ab 0 131074 hl (shl n 3) 0 0)))
+                    0)
+                (set! rc -5)
+                (if (== (load-acq i64 (i64->ptr r) 104) 0)
+                  (set! rc -125)
+                  (if (== (zext i64
+                            (trunc i32
+                              (call-ext-raw "CreateProcessW"
+                                0 (load i64 (i64->ptr app_p) 0) (load i64 (i64->ptr r) 24) 0 0 1 524292 0 0 si pi)))
+                        0)
+                    (let ((gle i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+                      (set! rc (if (> gle 0) gle -5)))
+                    (set! rc (call "rt_acr_win_dio_start_child" r pi)))))
+              (call-ext-raw-void "DeleteProcThreadAttributeList" 0 ab))))
+        (call-void "rt_acr_win_dio_free" ab)
+        (call-void "rt_acr_win_dio_free" (load i64 (i64->ptr app_p) 0))
+        (call-ext-raw-void "CloseHandle" 0 ird) (call-ext-raw-void "CloseHandle" 0 owr)
+        (if (!= ewr 0) (call-ext-raw-void "CloseHandle" 0 ewr)) (ret rc))))))
 
 ;; sys-exec (op 15): the message for status 127, the pipe pump and the worker entry. The message takes at most 160
 ;; code units of the name, which fit its buffer at three UTF-8 bytes each.
 (def- xa-acr-win-dio-subproc ()
-  (xa-std-parse-lisp
-"(routine \"rt_acr_win_dio_exec_fail_msg\" ((r i64) (app_w i64)) -> (i64) (attrs noguard) (let ((n i64 0) (
-has_sep i64 0) (u8len i64 0) (ubuf i64 (ptr->i64 (alloca 512)))) (while (< n 160) (let ((c i64 (zext i64 (
-load i16 (i64->ptr app_w) (* n 2))))) (if (== c 0) (break)) (if (or (== c 47) (== c 92) (== c 58)) (set!
-has_sep 1))) (set! n (+ n 1))) (if (> n 0) (set! u8len (zext i64 (trunc i32 (call-ext-raw
-\"WideCharToMultiByte\" 0 65001 0 app_w n ubuf 512 0 0))))) (let* ((pre val (data \"acr_win_sexec_pre\"))
-(post val (if (!= has_sep 0) (data \"acr_win_sexec_post2\") (data \"acr_win_sexec_post\"))) (po i64 (- (
-val->i64 pre) 2)) (pl i64 (load i64 (i64->ptr po) 8)) (qo i64 (- (val->i64 post) 2)) (ql i64 (load i64 (
-i64->ptr qo) 8)) (tot i64 (+ (+ pl u8len) ql)) (cb i64 (call \"rt_pal_mmap_anon_raw\" tot))) (if (<= cb 0)
-(ret -12)) (memcpy (i64->ptr cb) (i64->ptr (+ po 16)) pl) (if (> u8len 0) (memcpy (i64->ptr (+ cb pl)) (
-i64->ptr ubuf) u8len)) (memcpy (i64->ptr (+ cb (+ pl u8len))) (i64->ptr (+ qo 16)) ql) (store i64 (
-i64->ptr r) 56 cb) (store i64 (i64->ptr r) 64 0) (store i64 (i64->ptr r) 72 tot) (store i64 (i64->ptr r)
-80 127) (ret 0)))) (routine \"rt_acr_win_dio_pipe_pump\" ((hp i64) (ev i64) (iw i64) (r i64) (ord i64) (
-erd i64) (sts i64)) -> (i64) (attrs noguard) (let* ((in_buf i64 (load i64 (i64->ptr r) 32)) (in_len i64 (
-load i64 (i64->ptr r) 40)) (in_off i64 0) (hs i64 (ptr->i64 (alloca 16))) (nw i64 (ptr->i64 (alloca 8))) (
-exited i64 0) (canc i64 0) (rc i64 0)) (store i64 (i64->ptr hs) 0 hp) (store i64 (i64->ptr hs) 8 ev) (
-while (and (== rc 0) (or (== exited 0) (!= ord 0) (!= erd 0))) (if (== (zext i64 (trunc i32 (call-ext-raw
-\"WaitForSingleObject\" 0 ev 0))) 0) (progn (set! canc 1) (break))) (if (and (!= exited 0) (!= iw 0)) (
-progn (call-ext-raw-void \"CloseHandle\" 0 iw) (set! iw 0))) (let ((prog i64 0)) (if (!= iw 0) (if (>=
-in_off in_len) (progn (call-ext-raw-void \"CloseHandle\" 0 iw) (set! iw 0) (set! prog 1)) (let ((cnt i64 (
-if (> (- in_len in_off) 4096) 4096 (- in_len in_off)))) (store i32 (i64->ptr nw) 0 (trunc i32 0)) (if (==
-(zext i64 (trunc i32 (call-ext-raw \"WriteFile\" 0 iw (+ in_buf in_off) cnt nw 0))) 0) (let ((gle i64 (
-zext i64 (trunc i32 (call-ext-raw \"GetLastError\" 0))))) (if (or (== gle 109) (== gle 232)) (progn (
-call-ext-raw-void \"CloseHandle\" 0 iw) (set! iw 0) (set! prog 1)) (if (and (!= gle 231) (!= gle 997)) (
-progn (set! rc (if (== gle 0) -5 (- 0 (call \"rt_pal_map_os_errno\" gle)))) (break))))) (let ((sent i64 (
-zext i64 (load i32 (i64->ptr nw) 0)))) (if (> sent 0) (progn (set! in_off (+ in_off sent)) (set! prog 1) (
-if (>= in_off in_len) (progn (call-ext-raw-void \"CloseHandle\" 0 iw) (set! iw 0)))))))))) (if (!= ord 0)
-(let ((d i64 (call \"rt_acr_win_dio_pipe_drain\" ord sts))) (if (== d 1) (set! prog 1) (if (== d -1) (
-progn (call-ext-raw-void \"CloseHandle\" 0 ord) (set! ord 0) (set! prog 1)) (if (< d -1) (progn (set! rc d
-) (break))))))) (if (!= erd 0) (let ((d i64 (call \"rt_acr_win_dio_pipe_drain\" erd (+ sts 24)))) (if (==
-d 1) (set! prog 1) (if (== d -1) (progn (call-ext-raw-void \"CloseHandle\" 0 erd) (set! erd 0) (set! prog
-1)) (if (< d -1) (progn (set! rc d) (break))))))) (if (!= prog 0) (continue)) (if (== exited 0) (let ((w
-i64 (zext i64 (trunc i32 (call-ext-raw \"WaitForMultipleObjects\" 0 2 hs 0 5))))) (if (== w 0) (set!
-exited 1) (if (== w 1) (progn (set! canc 1) (break)) (if (!= w 258) (progn (set! rc -5) (break)))))) (if (
-== (zext i64 (trunc i32 (call-ext-raw \"WaitForSingleObject\" 0 ev 5))) 0) (progn (set! canc 1) (break))))
-)) (if (!= iw 0) (call-ext-raw-void \"CloseHandle\" 0 iw)) (if (!= ord 0) (call-ext-raw-void
-\"CloseHandle\" 0 ord)) (if (!= erd 0) (call-ext-raw-void \"CloseHandle\" 0 erd)) (ret (if (!= canc 0)
--125 rc)))) (routine \"rt_acr_win_dio_sys_exec\" ((r i64)) -> (i64) (attrs noguard) (let* ((ev i64 (load
-i64 (i64->ptr r) 152)) (p1 i64 (ptr->i64 (alloca 16))) (p2 i64 (ptr->i64 (alloca 16))) (p3 i64 (ptr->i64 (
-alloca 16))) (pi i64 (ptr->i64 (alloca 24))) (sts i64 (ptr->i64 (alloca 48))) (ec i64 (ptr->i64 (alloca 8)
-)) (zi i64 0)) (let ((e1 i64 (call \"rt_acr_win_dio_pipe_mk\" p1 65536))) (if (!= e1 0) (ret e1))) (let ((
-e2 i64 (call \"rt_acr_win_dio_pipe_mk\" p2 65536))) (if (!= e2 0) (progn (call-ext-raw-void
-\"CloseHandle\" 0 (load i64 (i64->ptr p1) 0)) (call-ext-raw-void \"CloseHandle\" 0 (load i64 (i64->ptr p1)
-8)) (ret e2)))) (let ((e3 i64 (call \"rt_acr_win_dio_pipe_mk\" p3 65536))) (if (!= e3 0) (progn (
-call-ext-raw-void \"CloseHandle\" 0 (load i64 (i64->ptr p1) 0)) (call-ext-raw-void \"CloseHandle\" 0 (load
-i64 (i64->ptr p1) 8)) (call-ext-raw-void \"CloseHandle\" 0 (load i64 (i64->ptr p2) 0)) (call-ext-raw-void
-\"CloseHandle\" 0 (load i64 (i64->ptr p2) 8)) (ret e3)))) (while (< zi 48) (store i64 (i64->ptr sts) zi 0)
-(set! zi (+ zi 8))) (let* ((ird i64 (load i64 (i64->ptr p1) 0)) (iwr i64 (load i64 (i64->ptr p1) 8)) (ord
-i64 (load i64 (i64->ptr p2) 0)) (owr i64 (load i64 (i64->ptr p2) 8)) (erd i64 (load i64 (i64->ptr p3) 0))
-(ewr i64 (load i64 (i64->ptr p3) 8)) (gle i64 (call \"rt_acr_win_dio_spawn_raw\" r ird iwr owr ewr pi))) (
-if (!= gle 0) (progn (call-ext-raw-void \"CloseHandle\" 0 iwr) (call-ext-raw-void \"CloseHandle\" 0 ord) (
-call-ext-raw-void \"CloseHandle\" 0 erd) (if (< gle 0) (ret gle)) (if (or (== gle 2) (== gle 3) (== gle 5)
-(== gle 193) (== gle 216) (== gle 267) (== gle 740)) (tailcall \"rt_acr_win_dio_exec_fail_msg\" r (load
-i64 (i64->ptr r) 160))) (ret (- 0 (call \"rt_pal_map_os_errno\" gle))))) (let ((hp i64 (load i64 (i64->ptr
-pi) 0))) (if (== (load i64 (i64->ptr r) 40) 0) (progn (call-ext-raw-void \"CloseHandle\" 0 iwr) (set! iwr
-0))) (let ((rc i64 (call \"rt_acr_win_dio_pipe_pump\" hp ev iwr r ord erd sts))) (store i32 (i64->ptr ec)
-0 (trunc i32 0)) (if (== rc 0) (if (== (zext i64 (trunc i32 (call-ext-raw \"GetExitCodeProcess\" 0 hp ec))
-) 0) (set! rc -5))) (if (== rc 0) (call-ext-raw-void \"CloseHandle\" 0 hp) (call-void
-\"rt_acr_win_dio_retire\" r hp)) (let* ((ob i64 (load i64 (i64->ptr sts) 0)) (on i64 (load i64 (i64->ptr
-sts) 8)) (eb i64 (load i64 (i64->ptr sts) 24)) (en i64 (load i64 (i64->ptr sts) 32))) (if (!= rc 0) (progn
-(call-void \"rt_acr_win_dio_free\" ob) (call-void \"rt_acr_win_dio_free\" eb) (ret rc))) (let ((cb i64 0))
-(if (and (> on 0) (> en 0)) (progn (set! cb (call \"rt_pal_mmap_anon_raw\" (+ on en))) (if (<= cb 0) (
-progn (call-void \"rt_acr_win_dio_free\" ob) (call-void \"rt_acr_win_dio_free\" eb) (ret -12))) (memcpy (
-i64->ptr cb) (i64->ptr ob) on) (memcpy (i64->ptr (+ cb on)) (i64->ptr eb) en) (call-void
-\"rt_acr_win_dio_free\" ob) (call-void \"rt_acr_win_dio_free\" eb)) (if (> on 0) (progn (set! cb ob) (
-call-void \"rt_acr_win_dio_free\" eb)) (if (> en 0) (progn (set! cb eb) (call-void \"rt_acr_win_dio_free\"
-ob)) (progn (call-void \"rt_acr_win_dio_free\" ob) (call-void \"rt_acr_win_dio_free\" eb))))) (store i64 (
-i64->ptr r) 56 cb) (store i64 (i64->ptr r) 64 on) (store i64 (i64->ptr r) 72 en) (store i64 (i64->ptr r)
-80 (zext i64 (load i32 (i64->ptr ec) 0))) (ret 0))))))))"))
+  (xa-air-rt-packed '(
+    (routine "rt_acr_win_dio_exec_fail_msg" ((r i64) (app_w i64)) -> (i64) (attrs noguard)
+      (let ((n i64 0) (has_sep i64 0) (u8len i64 0) (ubuf i64 (ptr->i64 (alloca 512))))
+        (while (< n 160)
+          (let ((c i64 (zext i64 (load i16 (i64->ptr app_w) (* n 2)))))
+            (if (== c 0) (break)) (if (or (== c 47) (== c 92) (== c 58)) (set! has_sep 1)))
+          (set! n (+ n 1)))
+        (if (> n 0)
+          (set! u8len (zext i64 (trunc i32 (call-ext-raw "WideCharToMultiByte" 0 65001 0 app_w n ubuf 512 0 0)))))
+        (let* ((pre val (data "acr_win_sexec_pre"))
+               (post val (if (!= has_sep 0) (data "acr_win_sexec_post2") (data "acr_win_sexec_post")))
+               (po i64 (- (val->i64 pre) 2)) (pl i64 (load i64 (i64->ptr po) 8)) (qo i64 (- (val->i64 post) 2))
+               (ql i64 (load i64 (i64->ptr qo) 8)) (tot i64 (+ (+ pl u8len) ql))
+               (cb i64 (call "rt_pal_mmap_anon_raw" tot)))
+          (if (<= cb 0) (ret -12)) (memcpy (i64->ptr cb) (i64->ptr (+ po 16)) pl)
+          (if (> u8len 0) (memcpy (i64->ptr (+ cb pl)) (i64->ptr ubuf) u8len))
+          (memcpy (i64->ptr (+ cb (+ pl u8len))) (i64->ptr (+ qo 16)) ql)
+          (store i64 (i64->ptr r) 56 cb) (store i64 (i64->ptr r) 64 0) (store i64 (i64->ptr r) 72 tot)
+          (store i64 (i64->ptr r) 80 127) (ret 0))))
+    (routine "rt_acr_win_dio_pipe_pump" ((hp i64) (ev i64) (iw i64) (r i64) (ord i64) (erd i64) (sts i64)) -> (i64)
+      (attrs noguard)
+      (let* ((in_buf i64 (load i64 (i64->ptr r) 32)) (in_len i64 (load i64 (i64->ptr r) 40)) (in_off i64 0)
+             (hs i64 (ptr->i64 (alloca 16))) (nw i64 (ptr->i64 (alloca 8))) (exited i64 0) (canc i64 0) (rc i64 0))
+        (store i64 (i64->ptr hs) 0 hp) (store i64 (i64->ptr hs) 8 ev)
+        (while (and (== rc 0) (or (== exited 0) (!= ord 0) (!= erd 0)))
+          (if (== (zext i64 (trunc i32 (call-ext-raw "WaitForSingleObject" 0 ev 0))) 0)
+            (progn (set! canc 1) (break)))
+          (if (and (!= exited 0) (!= iw 0)) (progn (call-ext-raw-void "CloseHandle" 0 iw) (set! iw 0)))
+          (let ((prog i64 0))
+            (if (!= iw 0)
+              (if (>= in_off in_len)
+                (progn (call-ext-raw-void "CloseHandle" 0 iw) (set! iw 0) (set! prog 1))
+                (let ((cnt i64 (if (> (- in_len in_off) 4096) 4096 (- in_len in_off))))
+                  (store i32 (i64->ptr nw) 0 (trunc i32 0))
+                  (if (== (zext i64 (trunc i32 (call-ext-raw "WriteFile" 0 iw (+ in_buf in_off) cnt nw 0))) 0)
+                    (let ((gle i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+                      (if (or (== gle 109) (== gle 232))
+                        (progn (call-ext-raw-void "CloseHandle" 0 iw) (set! iw 0) (set! prog 1))
+                        (if (and (!= gle 231) (!= gle 997))
+                          (progn (set! rc (if (== gle 0) -5 (- 0 (call "rt_pal_map_os_errno" gle)))) (break)))))
+                    (let ((sent i64 (zext i64 (load i32 (i64->ptr nw) 0))))
+                      (if (> sent 0)
+                        (progn
+                          (set! in_off (+ in_off sent)) (set! prog 1)
+                          (if (>= in_off in_len) (progn (call-ext-raw-void "CloseHandle" 0 iw) (set! iw 0))))))))))
+            (if (!= ord 0)
+              (let ((d i64 (call "rt_acr_win_dio_pipe_drain" ord sts)))
+                (if (== d 1)
+                  (set! prog 1)
+                  (if (== d -1)
+                    (progn (call-ext-raw-void "CloseHandle" 0 ord) (set! ord 0) (set! prog 1))
+                    (if (< d -1) (progn (set! rc d) (break)))))))
+            (if (!= erd 0)
+              (let ((d i64 (call "rt_acr_win_dio_pipe_drain" erd (+ sts 24))))
+                (if (== d 1)
+                  (set! prog 1)
+                  (if (== d -1)
+                    (progn (call-ext-raw-void "CloseHandle" 0 erd) (set! erd 0) (set! prog 1))
+                    (if (< d -1) (progn (set! rc d) (break)))))))
+            (if (!= prog 0) (continue))
+            (if (== exited 0)
+              (let ((w i64 (zext i64 (trunc i32 (call-ext-raw "WaitForMultipleObjects" 0 2 hs 0 5)))))
+                (if (== w 0)
+                  (set! exited 1)
+                  (if (== w 1) (progn (set! canc 1) (break)) (if (!= w 258) (progn (set! rc -5) (break))))))
+              (if (== (zext i64 (trunc i32 (call-ext-raw "WaitForSingleObject" 0 ev 5))) 0)
+                (progn (set! canc 1) (break))))))
+        (if (!= iw 0) (call-ext-raw-void "CloseHandle" 0 iw))
+        (if (!= ord 0) (call-ext-raw-void "CloseHandle" 0 ord))
+        (if (!= erd 0) (call-ext-raw-void "CloseHandle" 0 erd)) (ret (if (!= canc 0) -125 rc))))
+    (routine "rt_acr_win_dio_sys_exec" ((r i64)) -> (i64) (attrs noguard)
+      (let* ((ev i64 (load i64 (i64->ptr r) 152)) (p1 i64 (ptr->i64 (alloca 16))) (p2 i64 (ptr->i64 (alloca 16)))
+             (p3 i64 (ptr->i64 (alloca 16))) (pi i64 (ptr->i64 (alloca 24))) (sts i64 (ptr->i64 (alloca 48)))
+             (ec i64 (ptr->i64 (alloca 8))) (zi i64 0))
+        (let ((e1 i64 (call "rt_acr_win_dio_pipe_mk" p1 65536))) (if (!= e1 0) (ret e1)))
+        (let ((e2 i64 (call "rt_acr_win_dio_pipe_mk" p2 65536)))
+          (if (!= e2 0)
+            (progn
+              (call-ext-raw-void "CloseHandle" 0 (load i64 (i64->ptr p1) 0))
+              (call-ext-raw-void "CloseHandle" 0 (load i64 (i64->ptr p1) 8))
+              (ret e2))))
+        (let ((e3 i64 (call "rt_acr_win_dio_pipe_mk" p3 65536)))
+          (if (!= e3 0)
+            (progn
+              (call-ext-raw-void "CloseHandle" 0 (load i64 (i64->ptr p1) 0))
+              (call-ext-raw-void "CloseHandle" 0 (load i64 (i64->ptr p1) 8))
+              (call-ext-raw-void "CloseHandle" 0 (load i64 (i64->ptr p2) 0))
+              (call-ext-raw-void "CloseHandle" 0 (load i64 (i64->ptr p2) 8))
+              (ret e3))))
+        (while (< zi 48) (store i64 (i64->ptr sts) zi 0) (set! zi (+ zi 8)))
+        (let* ((ird i64 (load i64 (i64->ptr p1) 0)) (iwr i64 (load i64 (i64->ptr p1) 8))
+               (ord i64 (load i64 (i64->ptr p2) 0)) (owr i64 (load i64 (i64->ptr p2) 8))
+               (erd i64 (load i64 (i64->ptr p3) 0)) (ewr i64 (load i64 (i64->ptr p3) 8))
+               (gle i64 (call "rt_acr_win_dio_spawn_raw" r ird iwr owr ewr pi)))
+          (if (!= gle 0)
+            (progn
+              (call-ext-raw-void "CloseHandle" 0 iwr) (call-ext-raw-void "CloseHandle" 0 ord)
+              (call-ext-raw-void "CloseHandle" 0 erd) (if (< gle 0) (ret gle))
+              (if (or (== gle 2) (== gle 3) (== gle 5) (== gle 193) (== gle 216) (== gle 267) (== gle 740))
+                (tailcall "rt_acr_win_dio_exec_fail_msg" r (load i64 (i64->ptr r) 160)))
+              (ret (- 0 (call "rt_pal_map_os_errno" gle)))))
+          (let ((hp i64 (load i64 (i64->ptr pi) 0)))
+            (if (== (load i64 (i64->ptr r) 40) 0) (progn (call-ext-raw-void "CloseHandle" 0 iwr) (set! iwr 0)))
+            (let ((rc i64 (call "rt_acr_win_dio_pipe_pump" hp ev iwr r ord erd sts)))
+              (store i32 (i64->ptr ec) 0 (trunc i32 0))
+              (if (== rc 0)
+                (if (== (zext i64 (trunc i32 (call-ext-raw "GetExitCodeProcess" 0 hp ec))) 0) (set! rc -5)))
+              (if (== rc 0) (call-ext-raw-void "CloseHandle" 0 hp) (call-void "rt_acr_win_dio_retire" r hp))
+              (let* ((ob i64 (load i64 (i64->ptr sts) 0)) (on i64 (load i64 (i64->ptr sts) 8))
+                     (eb i64 (load i64 (i64->ptr sts) 24)) (en i64 (load i64 (i64->ptr sts) 32)))
+                (if (!= rc 0)
+                  (progn (call-void "rt_acr_win_dio_free" ob) (call-void "rt_acr_win_dio_free" eb) (ret rc)))
+                (let ((cb i64 0))
+                  (if (and (> on 0) (> en 0))
+                    (progn
+                      (set! cb (call "rt_pal_mmap_anon_raw" (+ on en)))
+                      (if (<= cb 0)
+                        (progn (call-void "rt_acr_win_dio_free" ob) (call-void "rt_acr_win_dio_free" eb) (ret -12)))
+                      (memcpy (i64->ptr cb) (i64->ptr ob) on) (memcpy (i64->ptr (+ cb on)) (i64->ptr eb) en)
+                      (call-void "rt_acr_win_dio_free" ob) (call-void "rt_acr_win_dio_free" eb))
+                    (if (> on 0)
+                      (progn (set! cb ob) (call-void "rt_acr_win_dio_free" eb))
+                      (if (> en 0)
+                        (progn (set! cb eb) (call-void "rt_acr_win_dio_free" ob))
+                        (progn (call-void "rt_acr_win_dio_free" ob) (call-void "rt_acr_win_dio_free" eb)))))
+                  (store i64 (i64->ptr r) 56 cb) (store i64 (i64->ptr r) 64 on) (store i64 (i64->ptr r) 72 en)
+                  (store i64 (i64->ptr r) 80 (zext i64 (load i32 (i64->ptr ec) 0)))
+                  (ret 0)))))))))))
 
 ;; Process table: 64 x 128B slots at acr_win_dio+416, lock at +408, generation at +424. Slot: +0 published id
 ;; (0 free, -1 provisional/closing/quarantined), +8 process, +16 stdin write end, +24 stdout read end, +32
@@ -2289,65 +2447,104 @@ i64->ptr r) 56 cb) (store i64 (i64->ptr r) 64 on) (store i64 (i64->ptr r) 72 en)
 ;; may remain, so only terminate: joined() still owns the slot and confirms the exit.
 ;; close_in: never blocks, so (proc-write h nil) runs inline even during forced cleanup.
 (def- xa-acr-win-dio-proc-tab ()
-  (xa-std-parse-lisp
-"(routine \"rt_acr_win_dio_proc_table\" () -> (i64) (attrs noguard) (let ((tab i64 (load-acq i64 (i64->ptr
-(sym-addr \"acr_win_dio\")) 416))) (if (!= tab 0) (ret tab)) (set! tab (call \"rt_pal_mmap_anon_raw\" 8192
-)) (if (<= tab 0) (ret 0)) (let-mv ((old i64) (won b1)) (cas i64 (i64->ptr (sym-addr \"acr_win_dio\")) 416
-0 tab) (if won (ret tab)) (call-void \"rt_acr_win_dio_free\" tab) (ret old)))) (routine
-\"rt_acr_win_dio_proc_recycle\" ((sp i64) (exited i64)) -> (i64) (attrs noguard) (let ((lk i64 (+ (
-sym-addr \"acr_win_dio\") 408)) (hp i64 (load i64 (i64->ptr sp) 8)) (buf i64 (load i64 (i64->ptr sp) 80))
-(i i64 96)) (if (== exited 0) (progn (store i64 (i64->ptr sp) 72 -5) (ret -5))) (call-void
-\"rt_spin_lock\" lk) (while (> i 0) (store-rel i64 (i64->ptr (+ sp i)) 0 0) (set! i (- i 8))) (store-rel
-i64 (i64->ptr sp) 0 0) (call-void \"rt_spin_unlock\" lk) (if (!= hp 0) (call-ext-raw-void \"CloseHandle\"
-0 hp)) (call-void \"rt_acr_win_dio_free\" buf) (ret 0))) (routine \"rt_acr_win_dio_proc_reap\" ((sp i64))
--> (i64) (attrs noguard) (let ((lk i64 (+ (sym-addr \"acr_win_dio\") 408)) (hp i64 0) (iw i64 0) (ord i64
-0) (exited i64 1)) (call-void \"rt_spin_lock\" lk) (store i64 (i64->ptr sp) 0 -1) (store-rel i64 (i64->ptr
-sp) 40 (or (load i64 (i64->ptr sp) 40) 13)) (set! hp (load i64 (i64->ptr sp) 8)) (call-void
-\"rt_spin_unlock\" lk) (if (!= hp 0) (call-ext-raw-void \"TerminateProcess\" 0 hp 1)) (if (or (!= (
-load-acq i64 (i64->ptr sp) 48) 0) (!= (load-acq i64 (i64->ptr sp) 56) 0)) (ret 1)) (call-void
-\"rt_spin_lock\" lk) (set! iw (load i64 (i64->ptr sp) 16)) (set! ord (load i64 (i64->ptr sp) 24)) (store
-i64 (i64->ptr sp) 16 0) (store i64 (i64->ptr sp) 24 0) (call-void \"rt_spin_unlock\" lk) (if (!= iw 0) (
-call-ext-raw-void \"CloseHandle\" 0 iw)) (if (!= ord 0) (call-ext-raw-void \"CloseHandle\" 0 ord)) (if (!=
-hp 0) (set! exited (call \"rt_acr_win_dio_exit_wait\" hp))) (tailcall \"rt_acr_win_dio_proc_recycle\" sp
-exited))) (routine \"rt_acr_win_dio_proc_reap_all\" ((r i64) (sp i64)) -> (i64) (attrs noguard) (while (==
-1 1) (let ((k i64 (call \"rt_acr_win_dio_proc_reap\" sp))) (if (!= k 1) (ret k)) (call-ext-raw-void
-\"Sleep\" 0 1) (if (!= r 0) (if (!= (call \"rt_acr_win_dio_crowded\") 0) (ret 1))))) (ret 0)) (routine
-\"rt_acr_win_dio_proc_kill_id\" ((hi i64)) -> () (attrs noguard) (let* ((s i64 (sym-addr \"acr_win_dio\"))
-(tab i64 (load-acq i64 (i64->ptr s) 416))) (if (or (== tab 0) (< hi 64)) (ret)) (let ((sp i64 (+ tab (shl
-(and hi 63) 7))) (rr i64 0) (hp i64 0)) (call-void \"rt_spin_lock\" (+ s 408)) (if (== (load i64 (i64->ptr
-sp) 64) hi) (progn (store i64 (i64->ptr sp) 0 -1) (store-rel i64 (i64->ptr sp) 40 (or (load i64 (i64->ptr
-sp) 40) 13)) (set! hp (load i64 (i64->ptr sp) 8)) (set! rr (load i64 (i64->ptr sp) 32)) (store i64 (
-i64->ptr sp) 32 0))) (call-void \"rt_spin_unlock\" (+ s 408)) (if (== rr 0) (ret)) (if (!= (load-acq i64 (
-i64->ptr s) 16) 0) (call-ext-raw-void \"TerminateProcess\" 0 hp 1) (progn (call-void
-\"rt_acr_win_dio_register\" rr) (call-void \"rt_acr_win_dio_grow_async\" (+ s 64)))) (call-void
-\"rt_acr_win_dio_drop\" rr)))) (routine \"rt_acr_win_dio_proc_publish\" ((sp i64) (hi i64) (live i64)) ->
-() (attrs noguard) (let ((lk i64 (+ (sym-addr \"acr_win_dio\") 408))) (call-void \"rt_spin_lock\" lk) (if
-(and (== (load i64 (i64->ptr sp) 0) -1) (== (load i64 (i64->ptr sp) 64) 0)) (progn (store i64 (i64->ptr sp
-) 64 hi) (if (!= live 0) (store-rel i64 (i64->ptr sp) 0 hi)))) (call-void \"rt_spin_unlock\" lk))) (
-routine \"rt_acr_win_dio_proc_abandon\" ((sp i64) (hi i64)) -> () (attrs noguard) (call-void
-\"rt_acr_win_dio_proc_publish\" sp hi 0) (call-void \"rt_acr_win_dio_proc_kill_id\" hi)) (routine
-\"rt_acr_win_dio_proc_kill_all\" () -> () (attrs noguard) (let* ((s i64 (sym-addr \"acr_win_dio\")) (tab
-i64 (load-acq i64 (i64->ptr s) 416)) (i i64 0)) (if (== tab 0) (ret)) (call-void \"rt_spin_lock\" (+ s 408
-)) (while (< i 64) (let ((hp i64 (load i64 (i64->ptr (+ tab (shl i 7))) 8))) (if (!= hp 0) (
-call-ext-raw-void \"TerminateProcess\" 0 hp 1))) (set! i (+ i 1))) (call-void \"rt_spin_unlock\" (+ s 408)
-))) (routine \"rt_acr_win_dio_proc_close_in\" ((hi i64)) -> (i64) (attrs noguard) (let ((tab i64 (load-acq
-i64 (i64->ptr (sym-addr \"acr_win_dio\")) 416))) (if (or (== tab 0) (< hi 64)) (ret -9)) (let* ((lk i64 (+
-(sym-addr \"acr_win_dio\") 408)) (sp i64 (+ tab (shl (and hi 63) 7))) (old_in i64 0)) (call-void
-\"rt_spin_lock\" lk) (if (!= (load i64 (i64->ptr sp) 0) hi) (progn (call-void \"rt_spin_unlock\" lk) (ret
--9))) (store-rel i64 (i64->ptr sp) 40 (or (load i64 (i64->ptr sp) 40) 4)) (if (== (load i64 (i64->ptr sp)
-48) 0) (progn (set! old_in (load i64 (i64->ptr sp) 16)) (store i64 (i64->ptr sp) 16 0))) (call-void
-\"rt_spin_unlock\" lk) (if (!= old_in 0) (call-ext-raw-void \"CloseHandle\" 0 old_in)) (ret 0)))) (routine
-\"rt_acr_win_dio_proc_drain_all\" () -> (i64) (attrs noguard) (let* ((s i64 (sym-addr \"acr_win_dio\")) (
-tab i64 (load-acq i64 (i64->ptr s) 416)) (i i64 0) (rc i64 0) (q i64 (load i64 (i64->ptr s) 440))) (
-call-void \"rt_acr_win_dio_proc_kill_all\") (store i64 (i64->ptr s) 440 0) (while (!= q 0) (let ((next i64
-(load i64 (i64->ptr q) 176)) (hp i64 (load i64 (i64->ptr q) 168))) (if (!= (call
-\"rt_acr_win_dio_exit_wait\" hp) 0) (progn (call-ext-raw-void \"CloseHandle\" 0 hp) (call-void
-\"rt_acr_win_dio_drop\" q)) (progn (store i64 (i64->ptr q) 176 (load i64 (i64->ptr s) 440)) (store i64 (
-i64->ptr s) 440 q) (set! rc -5))) (set! q next))) (if (== tab 0) (ret rc)) (while (< i 64) (let* ((sp i64
-(+ tab (shl i 7))) (rr i64 (load i64 (i64->ptr sp) 32))) (if (!= rr 0) (progn (store i64 (i64->ptr sp) 32
-0) (call-void \"rt_acr_win_dio_drop\" rr))) (if (!= (load i64 (i64->ptr sp) 0) 0) (if (!= (call
-\"rt_acr_win_dio_proc_reap_all\" 0 sp) 0) (set! rc -5)))) (set! i (+ i 1))) (if (== rc 0) (progn (
-store-rel i64 (i64->ptr s) 416 0) (call-void \"rt_acr_win_dio_free\" tab))) (ret rc)))"))
+  (xa-air-rt-packed '(
+    (routine "rt_acr_win_dio_proc_table" () -> (i64) (attrs noguard)
+      (let ((tab i64 (load-acq i64 (i64->ptr (sym-addr "acr_win_dio")) 416)))
+        (if (!= tab 0) (ret tab)) (set! tab (call "rt_pal_mmap_anon_raw" 8192)) (if (<= tab 0) (ret 0))
+        (let-mv ((old i64) (won b1))
+          (cas i64 (i64->ptr (sym-addr "acr_win_dio")) 416 0 tab) (if won (ret tab))
+          (call-void "rt_acr_win_dio_free" tab) (ret old))))
+    (routine "rt_acr_win_dio_proc_recycle" ((sp i64) (exited i64)) -> (i64) (attrs noguard)
+      (let ((lk i64 (+ (sym-addr "acr_win_dio") 408)) (hp i64 (load i64 (i64->ptr sp) 8))
+            (buf i64 (load i64 (i64->ptr sp) 80)) (i i64 96))
+        (if (== exited 0) (progn (store i64 (i64->ptr sp) 72 -5) (ret -5)))
+        (call-void "rt_spin_lock" lk)
+        (while (> i 0) (store-rel i64 (i64->ptr (+ sp i)) 0 0) (set! i (- i 8)))
+        (store-rel i64 (i64->ptr sp) 0 0) (call-void "rt_spin_unlock" lk)
+        (if (!= hp 0) (call-ext-raw-void "CloseHandle" 0 hp)) (call-void "rt_acr_win_dio_free" buf) (ret 0)))
+    (routine "rt_acr_win_dio_proc_reap" ((sp i64)) -> (i64) (attrs noguard)
+      (let ((lk i64 (+ (sym-addr "acr_win_dio") 408)) (hp i64 0) (iw i64 0) (ord i64 0) (exited i64 1))
+        (call-void "rt_spin_lock" lk) (store i64 (i64->ptr sp) 0 -1)
+        (store-rel i64 (i64->ptr sp) 40 (or (load i64 (i64->ptr sp) 40) 13))
+        (set! hp (load i64 (i64->ptr sp) 8)) (call-void "rt_spin_unlock" lk)
+        (if (!= hp 0) (call-ext-raw-void "TerminateProcess" 0 hp 1))
+        (if (or (!= (load-acq i64 (i64->ptr sp) 48) 0) (!= (load-acq i64 (i64->ptr sp) 56) 0)) (ret 1))
+        (call-void "rt_spin_lock" lk) (set! iw (load i64 (i64->ptr sp) 16)) (set! ord (load i64 (i64->ptr sp) 24))
+        (store i64 (i64->ptr sp) 16 0) (store i64 (i64->ptr sp) 24 0) (call-void "rt_spin_unlock" lk)
+        (if (!= iw 0) (call-ext-raw-void "CloseHandle" 0 iw))
+        (if (!= ord 0) (call-ext-raw-void "CloseHandle" 0 ord))
+        (if (!= hp 0) (set! exited (call "rt_acr_win_dio_exit_wait" hp)))
+        (tailcall "rt_acr_win_dio_proc_recycle" sp exited)))
+    (routine "rt_acr_win_dio_proc_reap_all" ((r i64) (sp i64)) -> (i64) (attrs noguard)
+      (while (== 1 1)
+        (let ((k i64 (call "rt_acr_win_dio_proc_reap" sp)))
+          (if (!= k 1) (ret k)) (call-ext-raw-void "Sleep" 0 1)
+          (if (!= r 0) (if (!= (call "rt_acr_win_dio_crowded") 0) (ret 1)))))
+      (ret 0))
+    (routine "rt_acr_win_dio_proc_kill_id" ((hi i64)) -> () (attrs noguard)
+      (let* ((s i64 (sym-addr "acr_win_dio")) (tab i64 (load-acq i64 (i64->ptr s) 416)))
+        (if (or (== tab 0) (< hi 64)) (ret))
+        (let ((sp i64 (+ tab (shl (and hi 63) 7))) (rr i64 0) (hp i64 0))
+          (call-void "rt_spin_lock" (+ s 408))
+          (if (== (load i64 (i64->ptr sp) 64) hi)
+            (progn
+              (store i64 (i64->ptr sp) 0 -1)
+              (store-rel i64 (i64->ptr sp) 40 (or (load i64 (i64->ptr sp) 40) 13))
+              (set! hp (load i64 (i64->ptr sp) 8)) (set! rr (load i64 (i64->ptr sp) 32))
+              (store i64 (i64->ptr sp) 32 0)))
+          (call-void "rt_spin_unlock" (+ s 408)) (if (== rr 0) (ret))
+          (if (!= (load-acq i64 (i64->ptr s) 16) 0)
+            (call-ext-raw-void "TerminateProcess" 0 hp 1)
+            (progn (call-void "rt_acr_win_dio_register" rr) (call-void "rt_acr_win_dio_grow_async" (+ s 64))))
+          (call-void "rt_acr_win_dio_drop" rr))))
+    (routine "rt_acr_win_dio_proc_publish" ((sp i64) (hi i64) (live i64)) -> () (attrs noguard)
+      (let ((lk i64 (+ (sym-addr "acr_win_dio") 408)))
+        (call-void "rt_spin_lock" lk)
+        (if (and (== (load i64 (i64->ptr sp) 0) -1) (== (load i64 (i64->ptr sp) 64) 0))
+          (progn (store i64 (i64->ptr sp) 64 hi) (if (!= live 0) (store-rel i64 (i64->ptr sp) 0 hi))))
+        (call-void "rt_spin_unlock" lk)))
+    (routine "rt_acr_win_dio_proc_abandon" ((sp i64) (hi i64)) -> () (attrs noguard)
+      (call-void "rt_acr_win_dio_proc_publish" sp hi 0) (call-void "rt_acr_win_dio_proc_kill_id" hi))
+    (routine "rt_acr_win_dio_proc_kill_all" () -> () (attrs noguard)
+      (let* ((s i64 (sym-addr "acr_win_dio")) (tab i64 (load-acq i64 (i64->ptr s) 416)) (i i64 0))
+        (if (== tab 0) (ret)) (call-void "rt_spin_lock" (+ s 408))
+        (while (< i 64)
+          (let ((hp i64 (load i64 (i64->ptr (+ tab (shl i 7))) 8)))
+            (if (!= hp 0) (call-ext-raw-void "TerminateProcess" 0 hp 1)))
+          (set! i (+ i 1)))
+        (call-void "rt_spin_unlock" (+ s 408))))
+    (routine "rt_acr_win_dio_proc_close_in" ((hi i64)) -> (i64) (attrs noguard)
+      (let ((tab i64 (load-acq i64 (i64->ptr (sym-addr "acr_win_dio")) 416)))
+        (if (or (== tab 0) (< hi 64)) (ret -9))
+        (let* ((lk i64 (+ (sym-addr "acr_win_dio") 408)) (sp i64 (+ tab (shl (and hi 63) 7))) (old_in i64 0))
+          (call-void "rt_spin_lock" lk)
+          (if (!= (load i64 (i64->ptr sp) 0) hi) (progn (call-void "rt_spin_unlock" lk) (ret -9)))
+          (store-rel i64 (i64->ptr sp) 40 (or (load i64 (i64->ptr sp) 40) 4))
+          (if (== (load i64 (i64->ptr sp) 48) 0)
+            (progn (set! old_in (load i64 (i64->ptr sp) 16)) (store i64 (i64->ptr sp) 16 0)))
+          (call-void "rt_spin_unlock" lk)
+          (if (!= old_in 0) (call-ext-raw-void "CloseHandle" 0 old_in))
+          (ret 0))))
+    (routine "rt_acr_win_dio_proc_drain_all" () -> (i64) (attrs noguard)
+      (let* ((s i64 (sym-addr "acr_win_dio")) (tab i64 (load-acq i64 (i64->ptr s) 416)) (i i64 0) (rc i64 0)
+             (q i64 (load i64 (i64->ptr s) 440)))
+        (call-void "rt_acr_win_dio_proc_kill_all") (store i64 (i64->ptr s) 440 0)
+        (while (!= q 0)
+          (let ((next i64 (load i64 (i64->ptr q) 176)) (hp i64 (load i64 (i64->ptr q) 168)))
+            (if (!= (call "rt_acr_win_dio_exit_wait" hp) 0)
+              (progn (call-ext-raw-void "CloseHandle" 0 hp) (call-void "rt_acr_win_dio_drop" q))
+              (progn
+                (store i64 (i64->ptr q) 176 (load i64 (i64->ptr s) 440)) (store i64 (i64->ptr s) 440 q) (set! rc -5)))
+            (set! q next)))
+        (if (== tab 0) (ret rc))
+        (while (< i 64)
+          (let* ((sp i64 (+ tab (shl i 7))) (rr i64 (load i64 (i64->ptr sp) 32)))
+            (if (!= rr 0) (progn (store i64 (i64->ptr sp) 32 0) (call-void "rt_acr_win_dio_drop" rr)))
+            (if (!= (load i64 (i64->ptr sp) 0) 0)
+              (if (!= (call "rt_acr_win_dio_proc_reap_all" 0 sp) 0) (set! rc -5))))
+          (set! i (+ i 1)))
+        (if (== rc 0) (progn (store-rel i64 (i64->ptr s) 416 0) (call-void "rt_acr_win_dio_free" tab)))
+        (ret rc))))))
 
 ;; proc-spawn (16) and proc-write (17). A slot's other fields are zero from the last recycle. If the spawner dies,
 ;; complete or detach reaps the child. A writer checks for the slot's death and for its own before every WriteFile. A

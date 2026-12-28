@@ -844,6 +844,10 @@ It stays resident in every process, setting the startup time and memory floor of
   constant freeze, replacing a startup `rt_b_cons` call per cell with no guard at the use site. Quote slots hold
   link-time cell addresses. The `.bss` cell buffer is live constant data, not scratch space: pages are only touched when
   a shard unpacks, so moving it to `mmap` would not save memory.
+- **Packed cold tables**: a quoted table reserves 24 B of `.bss` per cell even if no compile ever reads it. The compiler's
+  Windows and AlienOS runtime tables are wrapped in the `xa-air-rt-packed` macro
+  ([`src/air/rt/xa_air_rt_core.aln`](../src/air/rt/xa_air_rt_core.aln)), which packs the quoted list into two short strings
+  at compile time and rebuilds it on each call. Use it only for tables that most compiles do not read.
 - **Prefault helpers**: only a compiler-sized x86-64 DAG (64Ki unpacked cells or more, [`xa-qs-prefault-p`](../src/xa_comp_mod_m4b.aln#L19)) starts the background helpers that prefault the `.bss` cell buffer and first nursery. Smaller tools and AArch64/Mach-O builds unpack lazily without starting a helper process.
 - **Budget**: `alien-test` Phase 0 runs the allocation-free
   `build/alien-compiler --gc-stats --call xa-qs-min-cells` and fails when its `ALLOC_BYTES` exceeds
@@ -971,7 +975,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   [`rt_nur_rsv_base`](../src/be/a64/xa_be_a64_prog_a.aln#L178)/[`rt_nur_rsv_end`](../src/be/a64/xa_be_a64_prog_a.aln#L178);
   skipped under sandbox workers or when `RLIMIT_AS`/`RLIMIT_DATA` is below 16x the 4x reservation).
   When the nursery runs out while a `with-arena` frame is open (outside the sandbox),
-  [`rt_alloc_slow`](../src/air/rt/xa_air_rt_core.aln#L321) raises the young-space end (TC `nursery-end`,
+  [`rt_alloc_slow`](../src/air/rt/xa_air_rt_core.aln#L453) raises the young-space end (TC `nursery-end`,
   mirrored in the pinned heap-limit register) by one nursery size instead of collecting, so scopes whose
   temporaries stay live (e.g. parse-then-walk) are never copied and keep their allocation-order locality.
   Young-range checks use TC `nursery-end`; the outermost scope's normal exit and every non-sandbox GC drop
@@ -1029,7 +1033,7 @@ Outside sandboxes, [`xa-try`](api-reference.md#higher-order-call-parsing-formatt
 - **Per-frame TC save/restore**: Each [`rt_b_xa_try`](../src/be/a64/xa_be_a64_prog_a.aln#L373) frame stack-saves and restores the enclosing unwind and runtime slots on both normal return and error catch:
   - Trap and unwind slots: `TC+320` (active trap/sandbox mode), `TC+344..392` (host `fp`/`sp`, unwind target [`rt_try_catch`](../src/be/a64/xa_be_a64_prog_a.aln#L417), and callee-saved register slots), `TC+208`/`TC+224` (`catch-return` barrier chain), `TC+496` (capability mask), and `TC+504` (stack red-zone limit).
   - Sandbox and JIT slots: `TC+63400` (sandbox [`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map) sorter pointer) and `TC+63408` (per-try JIT arena chain stop pointer).
-  - Arena and GC slots: `TC+65496` (arena stack top, unwound on error via [`rt_arena_unwind_to`](../src/air/rt/xa_air_rt_core.aln#L238)) and `TC+65528` / `TC+69656..69696` (evacuation budget & parallel-job tracking).
+  - Arena and GC slots: `TC+65496` (arena stack top, unwound on error via [`rt_arena_unwind_to`](../src/air/rt/xa_air_rt_core.aln#L370)) and `TC+65528` / `TC+69656..69696` (evacuation budget & parallel-job tracking).
 - **GC-safe callee-saved root reload**: Because allocations or Cheney collections may run inside the `xa-try` thunk before an error unwinds, the catch path reloads GC-updated callee-saved roots from the rooted `rt_b_xa_try` stack frame rather than relying on stale pre-call register copies.
 - **Actor selective-receive stash preservation (`TC+65480`)**: When an error inside `xa-try` unwinds and unmaps dying JIT arenas up to the saved `TC+63408` stop marker, any live actor selective-receive stash rooted in `TC+65480` is evacuated out of the expiring arena before unmapping so outer [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes) state is never lost or left dangling.
 - **Sandbox boundary**: Entering `xa-try` when `TC+320` indicates an active sandbox (neither `0` nor `3`) immediately fails closed with `"xa-try is not available inside a sandbox"`.
