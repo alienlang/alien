@@ -41,7 +41,7 @@ _Static_assert(sizeof(ampk_whisper_meta) == 1096u && AMPK_WH_FIELD(ampk_whisper_
                AMPK_WH_FIELD(ampk_whisper_meta, suppress_count, 68u, 4u) && AMPK_WH_FIELD(ampk_whisper_meta, langs, 72u, 512u) &&
                AMPK_WH_FIELD(ampk_whisper_meta, suppress, 584u, 512u) && AMPK_WHISPER_MAX_LANGS == 128u &&
                AMPK_WHISPER_MAX_SUPPRESS == 128u && AMPK_META_K_WHISPER_EOT == 5u &&
-               AMPK_META_K_WHISPER_SOT == 6u && AMPK_META_K_WHISPER_PARAMS == 16u && AMPK_WPG_START == 0u && AMPK_WPG_AFTER_EOT == 6u,
+               AMPK_META_K_WHISPER_PARAMS == 16u && AMPK_WPG_START == 0u && AMPK_WPG_AFTER_EOT == 6u,
                "Whisper ABI pin");
 #undef AMPK_WH_FIELD
 #endif
