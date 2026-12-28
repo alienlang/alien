@@ -1152,7 +1152,22 @@
       (enc-scan-12 s (fx+ i 12) lim mask)))
   ;; Dispatches >=32B enc-lut-str! spans to 0-BCE enc-scan-12, tail-calling frameless enc-scan-1.
   (def- enc-scan-tail ((s str) (i i64) (end i64) (mask i64)) -> i64
-    (if (fx<= (fx+ i 32) end) (enc-scan-1 s (enc-scan-12 s i (fx- end 12) mask) end mask) (enc-scan-1 s i end mask)))
+    (enc-scan-1 s (if (fx<= (fx+ i 32) end) (enc-scan-12 s i (fx- end 12) mask) i) end mask))
+  ;; Bit 7 of each lane of w is set for a byte outside A-Za-z0-9-._~ (found by search; uri_test.aln checks every byte in every
+  ;; lane). ASCII lanes never carry or borrow. Above a non-ASCII lane flags may be wrong, so use only the lowest one.
+  (defmacro swar8-unres-bad (w)
+    (let ((c01 72340172838076673))
+      `(let* ((__uw ,w) (__ua (u64- ,(* 154 c01) __uw)) (__uc (u64-and __ua ,(* 31 c01))) (__ud (u64-or __ua (u64+ __uc ,(* 79 c01))))
+              (__ue (u64- ,(* 172 c01) (u64-and __ud __uw))) (__uh (u64-or __ue (u64+ __uc ,(* 102 c01)))))
+         (u64-and (u64-or __uw (u64- (u64-or __ud (u64+ __ue ,(* 81 c01))) (u64-xor __uh ,(* 172 c01)))) ,(* 128 c01)))))
+  ;; Offset of the first byte of s[i..lim+8) to percent-encode, or lim + 8. The last step reloads the 8 bytes at lim.
+  (def- unres-scan ((s str) (i i64) (lim i64)) -> i64
+    (if (fx> i lim) (if (fx= i (fx+ lim 8)) i (unres-scan s lim lim))
+      (let ((bad (swar8-unres-bad (bytes-u64-at s i))))
+        (if (u64= bad 0) (unres-scan s (fx+ i 8) lim) (win-stop! i bad)))))
+  ;; enc-scan-tail for mask 1, with one cost per 8 bytes for UUIDs, words and punctuation; under 8 bytes it uses the table.
+  (def- unres-end ((s str) (i i64) (end i64)) -> i64
+    (if (fx<= (fx+ i 8) end) (unres-scan s i (fx- end 8)) (enc-scan-1 s i end 1)))
   ;; The next 4 bytes of s[i..end) as a little-endian word, or just s[i] (which NULs follow) when fewer remain.
   (defmacro next-word! (s i end) `(if (fx<= (fx+ ,i 4) ,end) (bytes-u32-at ,s ,i) (byte ,s ,i)))
   ;; Encode s[i..end) into out (mask 1 = RFC 3986, 4 = form), copying 4, 2 or 1 literals or writing one escape per step. Clears
@@ -1164,7 +1179,7 @@
           ((not (fx= (fxand (byte tb (fxand (fxshr w 8) 255)) c1) 0))
            (cond ((fx= (fxand (fxand (byte tb (fxand (fxshr w 16) 255)) (byte tb (fxshr w 24))) c1) 0) (enc-write-tail! s (fx+ i 2) end mask 0 (strbuf-push-u16! out (fxand w 65535))))
                  ((fx< run 3) (enc-write-tail! s (fx+ i 4) end mask (fx+ run 1) (strbuf-push-u32! out w)))
-                 (t (let ((j (enc-scan-tail s i end mask))) (enc-write-tail! s j end mask 0 (strbuf-push-slice! out s i j))))))
+                 (t (let ((j (if (fx= mask 1) (unres-end s i end) (enc-scan-tail s i end mask)))) (enc-write-tail! s j end mask 0 (strbuf-push-slice! out s i j))))))
           ((fx= b 0) (strbuf-clear! out))
           ((or (fx> c1 0) (and (fx= b 32) (fx= mask 4))) (enc-write-tail! s (fx+ i 1) end mask 0 (strbuf-push-byte! out (if (fx= b 32) 43 b))))
           (t (let* ((hx "0123456789ABCDEF") (e2 (fxor 37 (fxshl (byte hx (fxshr b 4)) 8))) (y (byte hx (fxand b 15))) (b1 (fxand (fxshr w 8) 255)))
@@ -1180,7 +1195,7 @@
       (if (not (stringp s)) (bad "expected a byte string")
         (let ((end (len s)))
           (if (fx> end 65536) (bad "invalid component or output exceeds 65536 bytes")
-            (let ((j (enc-scan-tail s 0 end 1)))
+            (let ((j (unres-end s 0 end)))
               (cond
                 ((fx= j end) (res/Ok s))
                 (t (let* ((cap (fx+ end (fx+ 24 (fxshr (fx- end j) 1))))

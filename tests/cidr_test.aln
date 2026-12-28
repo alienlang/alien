@@ -427,10 +427,26 @@
       (check "cidr-parse-span-into! 1-digit /0 and 3-digit /128 high-bit" (and p0-ok p128-ok))
       (check "i32-vec LpmFlat empty & high-bit-31 IPv4/IPv6 + 64-bit payloads" hb-ok))))
 
+;; Check all six raw fields, including the host bits before masking.
+(def- raw-span-tests ((f (list str))) -> (list str)
+  (->> f
+    (check "raw IPv4 at offset zero"
+      (bind (w a b c d p) (c/cidr-parse-span-raw "10.20.30.40/24" 0 14)
+        (and (fx= w 32) (fx= a 169090600) (fx= b 0) (fx= c 0) (fx= d 0) (fx= p 24))))
+    (check "raw IPv4 after digits"
+      (bind (w a b c d p) (c/cidr-parse-span-raw "99.910.20.30.40/24" 4 18)
+        (and (fx= w 32) (fx= a 169090600) (fx= b 0) (fx= c 0) (fx= d 0) (fx= p 24))))
+    (check "raw IPv6 with fifth-byte colon at offset zero"
+      (bind (w a b c d p) (c/cidr-parse-span-raw "2001:db8::1/64" 0 14)
+        (and (fx= w 128) (fx= a 536939960) (fx= b 0) (fx= c 0) (fx= d 1) (fx= p 64))))
+    (check "raw IPv6 with fifth-byte colon after digits"
+      (bind (w a b c d p) (c/cidr-parse-span-raw "98762001:db8::1/64" 4 18)
+        (and (fx= w 128) (fx= a 536939960) (fx= b 0) (fx= c 0) (fx= d 1) (fx= p 64))))))
+
 ;; Return a unique success marker or all failing assertion labels to the runner.
 (def main () -> str
   (let ((failures (->> nil (address-tests) (numeric-tests) (constructor-boundary-tests) (prefix-tests)
                     (trie-tests) (policy-tests)
                     (t12-type-tests) (flat-lpm-tests) (wrap-and-wasm-stack-tests)
-                    (reg-v6-and-highbit-lpm-tests))))
+                    (reg-v6-and-highbit-lpm-tests) (raw-span-tests))))
     (if (null failures) "ALL_TESTS_PASSED" (string-join (reverse failures) "\n"))))

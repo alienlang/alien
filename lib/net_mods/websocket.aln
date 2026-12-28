@@ -468,13 +468,13 @@
     (WsGot (frame WsFrame) (next i64))
     (WsFail (code i64) (msg str)))
 
-  ;; Masks the trailing 1..3 octets of s[p..end) starting at key phase ph (0..3).
-  (def- mask-tail-bytes ((s str) (p i64) (end i64) (ph i64) (k32 i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= p end)
-      sb
-      (mask-tail-bytes s (fx+ p 1) end (fxand (fx+ ph 1) 3) k32
-                       (strbuf-push-byte! sb (fxxor (byte s p) (fxand (fxshr k32 (fxshl ph 3)) 255))))))
-
+  ;; Append the final one to three masked octets at key phase zero.
+  (def- mask-tail-bytes ((s str) (p i64) (end i64) (k32 i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx= p end) sb)
+      ((fx= (fx+ p 1) end) (strbuf-push-byte! sb (fxxor (byte s p) (fxand k32 255))))
+      (t (let* ((q (fx+ p 2)) ((out !strbuf) (strbuf-push-u16! sb (fxxor (bytes-u16-at s p) (fxand k32 65535)))))
+           (if (fx= q end) out (strbuf-push-byte! out (fxxor (byte s q) (fxand (fxshr k32 16) 255))))))))
   ;; Masks the tail s[p..end) starting at key phase 0: 8-octet u64 words, 4-octet word, then single octets.
   (def- mask-tail ((s str) (p i64) (end i64) (k32 i64) (sb !strbuf)) -> !strbuf
     (cond
@@ -482,8 +482,8 @@
        (let ((k64 (u64-or k32 (u64-shl k32 32))))
          (mask-tail s (fx+ p 8) end k32 (strbuf-push-u64! sb (u64-xor (bytes-u64-at s p) k64)))))
       ((fx<= (fx+ p 4) end)
-       (mask-tail-bytes s (fx+ p 4) end 0 k32 (strbuf-push-u32! sb (fxxor (bytes-u32-at s p) k32))))
-      (t (mask-tail-bytes s p end 0 k32 sb))))
+       (mask-tail-bytes s (fx+ p 4) end k32 (strbuf-push-u32! sb (fxxor (bytes-u32-at s p) k32))))
+      (t (mask-tail-bytes s p end k32 sb))))
 
   ;; 8-byte SWAR masking body: 64 octets (eight unboxed 64-bit XORs with replicated key k64 = k32 | (k32 << 32)) per step.
   (def- mask-64 ((s str) (p i64) (lim i64) (k32 i64) (sb !strbuf)) -> !strbuf

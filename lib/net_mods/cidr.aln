@@ -365,13 +365,16 @@
   (def (ipv6-parse a) ((s a)) -> (res/Result IpAddr str)
     (if (stringp s) (parse-v6-span (str s) (len s)) (res/Err "cidr: invalid IPv6 address")))
 
+  ;; Locate a colon in the first loaded four bytes.
+  (defmacro word-has-colon? (word)
+    `(let ((x (fxxor ,word 976894522)))
+       (not (fx= (fxand (fxand (fx- x 16843009) (fxxor x 2155905152)) 2155905152) 0))))
   ;; True when a colon occurs within the first five bytes of s[lo..lo+n) (true for every valid IPv6 address).
   ;; Uses 1x 32-bit Mycroft zero-byte SWAR check on bytes 0..3 when n >= 4 plus direct check on byte 4.
   (defmacro early-colon-span? (s lo n)
     `(if (fx>= ,n 4)
        (or (and (fx> ,n 4) (fx= (byte ,s (fx+ ,lo 4)) 58))
-           (let ((ec--x (fxxor (bytes-u32-at ,s ,lo) 976894522)))
-             (not (fx= (fxand (fxand (fx- ec--x 16843009) (fxxor ec--x 2155905152)) 2155905152) 0))))
+           (word-has-colon? (bytes-u32-at ,s ,lo)))
        (or (and (fx> ,n 0) (fx= (byte ,s ,lo) 58))
            (and (fx> ,n 1) (fx= (byte ,s (fx+ ,lo 1)) 58))
            (and (fx> ,n 2) (fx= (byte ,s (fx+ ,lo 2)) 58)))))
@@ -388,18 +391,22 @@
            (t (res/Err "cidr: invalid IPv4 address")))))
       ((fx>= (bytes-find-byte-in s 0 end 58) 0) (res/Err "cidr: invalid IPv6 address"))
       (t (res/Err "cidr: invalid IPv4 address"))))
-  ;; Parse an IP address span s[lo..hi) with zero heap allocations, returning (width w0 w1 w2 w3); width=-1 on error.
+  ;; Parse an IP address span without allocation, reusing its first word for IPv4.
   (def- ip-span-raw ((s str) (lo i64) (hi i64)) -> (values i64 i64 i64 i64 i64)
     (let ((n (fx- hi lo)))
-      (cond
-        ((or (fx< n 2) (fx> n 45)) (values -1 0 0 0 0))
-        ((early-colon-span? s lo n)
-         (bind ((w0 i64) (w1 i64) (w2 i64) (w3 i64)) (v6-parse-regs s lo hi)
-           (if (fx>= w0 0) (values 128 w0 w1 w2 w3) (values -1 0 0 0 0))))
-        ((and (fx>= n 7) (fx<= n 15))
-         (let ((word (v4-word s lo hi)))
-           (if (fx>= word 0) (values 32 word 0 0 0) (values -1 0 0 0 0))))
-        (t (values -1 0 0 0 0)))))
+      (if (or (fx< n 2) (fx> n 45))
+        (values -1 0 0 0 0)
+        (let ((first (if (fx>= n 4) (bytes-u32-at s lo) 0)))
+          (cond
+            ((if (fx>= n 4)
+               (or (and (fx> n 4) (fx= (byte s (fx+ lo 4)) 58)) (word-has-colon? first))
+               (early-colon-span? s lo n))
+             (bind ((w0 i64) (w1 i64) (w2 i64) (w3 i64)) (v6-parse-regs s lo hi)
+               (if (fx>= w0 0) (values 128 w0 w1 w2 w3) (values -1 0 0 0 0))))
+            ((and (fx>= n 7) (fx<= n 15))
+             (let ((word (v4-word-w0 s lo hi first)))
+               (if (fx>= word 0) (values 32 word 0 0 0) (values -1 0 0 0 0))))
+            (t (values -1 0 0 0 0)))))))
 
   ;; Parse CIDR s[lo..hi) in one zero-allocation pass returning raw (width w0 w1 w2 w3 prefix); width=-1 on error.
   (def cidr-parse-span-raw ((s str) (lo i64) (hi i64)) -> (values i64 i64 i64 i64 i64 i64)
@@ -469,8 +476,7 @@
                             (cond
                               (c4-col t)
                               ((fx>= an 4)
-                               (let ((ec--x (fxxor fw 976894522)))
-                                 (not (fx= (fxand (fxand (fx- ec--x 16843009) (fxxor ec--x 2155905152)) 2155905152) 0))))
+                               (word-has-colon? fw))
                               (t (or (fx= (byte s lo) 58) (fx= (byte s (fx+ lo 1)) 58) (and (fx> an 2) (fx= (byte s (fx+ lo 2)) 58)))))))
                      (cond
                        (is-v6

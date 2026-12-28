@@ -1181,6 +1181,23 @@
       (th/append-failure "r4-empty: empty-wire DnsName rejected by all 4 encoders as owner and as CNAME target"
            (and (is-ok? (dns/dns-encode m-3)) (forged-all-rejected? (list "") nm-q0 m-3 rr-cn rr-mx rr-srv))))))
 
+;; Follow two backward pointers from a label directly to the root terminator.
+(def- test-two-pointers-to-root ((fails (list str))) -> (list str)
+  (let* ((hdr (octets '(0 1 0 0 0 3 0 0 0 0 0 0) ""))
+         (qtail (octets '(0 1 0 1) ""))
+         ;; The three question names start at offsets 12, 17, and 23.
+         (packet (cat hdr (bytes-byte 0) qtail (octets '(192 12) "") qtail
+                      (octets '(1 97 192 17) "") qtail)))
+    (th/append-failure "two pointers to root preserve the final zero in a."
+      (match (dns/dns-decode packet)
+        ((res/Ok msg)
+         (let* ((q (car (cdr (cdr (dns/dnsmessage-questions msg)))))
+                (name (dns/dnsquestion-name q)))
+           (and (equal (dns/dns-name-wire name) (octets '(1 97 0) ""))
+                (equal (dns/dns-name-format name) "a."))))
+        ((res/Err _) nil))
+      fails)))
+
 ;; Runs all pure DNS conformance, security, RFC 3597, EDNS0, TCP, DoH, and M2/M3 regression tests.
 (def main () -> str
   (let ((fails (->> nil
@@ -1193,6 +1210,7 @@
                  (test-tcp-and-doh)
                  (test-m2-raw-and-m3-forged)
                  (test-ptr-loops-maxname-and-seal)
+                 (test-two-pointers-to-root)
                  (test-mutated-messages-and-limits)
                  (test-fastpath-boundaries-and-forged)
                  (test-dns-fast-entry-guards)
