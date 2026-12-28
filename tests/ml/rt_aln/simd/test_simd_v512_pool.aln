@@ -1,0 +1,1438 @@
+;;; tests/ml/rt_aln/simd/test_simd_v512_pool.aln -- Accuracy, safety and speed of cpu/simd/simd_v512_pool.als
+;;;
+;;; Compiles the Typed Alien-S kernels at -O1 and -O2 with --verify-ir and loads three libraries into this process: both
+;;; levels with the normal CPU check, and -O2 again under ALIEN_NO_AVX512=1, which selects the scalar path. Each library
+;;; caches its own answer to the check, and the suite compares it with CPUID and XGETBV. The variable then gets its old
+;;; value back.
+;;;   - Pooling, resize and normalize against f64 references for every library. Dimensions include 1, 15, 16, 17 and 65.
+;;;     Resize references use exact integer coordinates.
+;;;   - Finite outputs of the three libraries must be equal bit for bit
+;;;   - NaN in every window position, infinities, signed zeros, and taps without weight
+;;;   - Pooling outputs keep their bits when an input outside their window becomes large, infinite or NaN, also when
+;;;     rounding is not to nearest
+;;;   - The mean of a constant over more than 2^24 elements, a count that f32 cannot hold, and over more than 2^29, where
+;;;     f64 sums round. The latter runs in all four rounding modes with a trap on overflow.
+;;;   - The set of AVX-512 loops and tails that each call ran. The kernels do not record it. The suite puts a mark
+;;;     into each of them, next to its arithmetic, in a temporary copy of the source and builds that copy like the
+;;;     original. A path that hands its work to scalar code leaves its mark unset.
+;;;   - Invalid, divide-by-zero and overflow flags: none for unused vector lanes, inputs outside every window, or a
+;;;     finite mean of large inputs, and the same ones from every library in all other cases
+;;;   - Buffers that end or start at an unmapped page, with read-only inputs
+;;;   - Every rejected argument, also for empty work, products that wrap, every forbidden overlap of declared ranges, and
+;;;     every buffer that runs past the end of the address space, also in place or next to empty buffers
+;;;   - A benchmark of both paths with one and eight threads, and of narrow images. Speed never fails the test.
+;;; ALIEN_V512_POOL_BENCH=0 skips the timing. With ALIEN_NO_AVX512=1, or on a CPU without AVX-512 such as the one that
+;;; Valgrind emulates, all three libraries take the scalar path and the suite prints a [SKIP] line for the other one.
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-fe-clear "feclearexcept" ((e i32)) -> i32)
+(extern-c c-fe-raise "feraiseexcept" ((e i32)) -> i32)
+(extern-c c-fe-test "fetestexcept" ((e i32)) -> i32)
+(extern-c c-fe-round "fesetround" ((mode i32)) -> i32)
+(extern-c c-fe-trap "feenableexcept" ((e i32)) -> i32)
+(extern-c c-fe-untrap "fedisableexcept" ((e i32)) -> i32)
+(extern-c c-memfd "memfd_create" ((name c-str) (flags i32)) -> i32)
+(extern-c c-ftruncate "ftruncate" ((fd i32) (n i64)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+;; ---- Kernel library ----
+
+;; Entry points of one loaded library.
+(struct Api (name str) (lib i64) (active i64) (overlap i64) (pool-ws i64) (resize-ws i64) (maxp i64) (avgp i64)
+  (resize i64) (norm i64))
+
+;; A pooling call: op 0 is the maximum and 1 the average.
+(struct Pool (op i64) (planes i64) (h i64) (w i64) (kh i64) (kw i64) (sh i64) (sw i64) (ph i64) (pw i64) (whole i64))
+;; Pooling with the kernel k = (kh kw sh sw ph pw).
+(def- pool-of ((op i64) (planes i64) (h i64) (w i64) (k (list i64)) (whole i64)) -> Pool
+  (make-pool op planes h w (nth 0 k) (nth 1 k) (nth 2 k) (nth 3 k) (nth 4 k) (nth 5 k) whole))
+;; A resize call.
+(struct Size (planes i64) (ih i64) (iw i64) (oh i64) (ow i64) (corners i64))
+
+;; Stops the suite with a message unless ok holds.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_pool: " what))))
+
+;; Runs a build step and stops with its output if it fails.
+(def- step! ((label str) (argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (must! (fx= (at r 0) 0) (cat label " failed: " (at r 1) (at r 2)))))
+
+;; Path of the kernels.
+(def- kernel-source () -> str "ext/ml/rt_aln/cpu/simd/simd_v512_pool.als")
+
+;; Compiles src with the flags in more at one level, with the IR verifier on, and links it into a library.
+(def- build! ((alien str) (cc (list str)) (src str) (more (list str)) (level str) (so str)) -> i64 !exec
+  (let ((obj (cat so ".o")))
+    (step! (cat "compile " level)
+           (append (list alien "--file" src "--target" "x86-64-linux" level "--allow-fp-simd" "--verify-ir" "--out-obj" obj)
+                   more))
+    (step! (cat "link " level) (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))))
+
+;; Loads a library and runs its CPU check, which caches the answer for this library.
+(def- load-api ((name str) (so str)) -> Api !ffi
+  (let* ((lib (c-dlopen so 2))
+         (f (lambda ((sym str)) -> i64
+              (let ((p (c-dlsym lib sym))) (must! (not (= p 0)) (cat "missing symbol " sym)) p))))
+    (must! (not (= lib 0)) (cat "cannot load " so))
+    (make-api name lib (call-c-fn (c-fn () -> i64) (f "v512_pool_active")) (f "v512_pool_check_overlap")
+              (f "v512_pool2d_ws_len") (f "v512_resize_ws_len") (f "v512_maxpool2d_f32") (f "v512_avgpool2d_f32")
+              (f "v512_resize_bilinear_f32") (f "v512_img_normalize_chw_f32"))))
+
+;; Pooling with explicit pointers and lengths.
+(def- pool-raw ((a Api) (p Pool) (src int) (sn int) (dst int) (dn int) (ws int) (wn int)) -> i64 !ffi
+  (if (fx= (pool-op p) 0)
+    (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64)
+               (api-maxp a) (pool-planes p) (pool-h p) (pool-w p) (pool-kh p) (pool-kw p) (pool-sh p) (pool-sw p)
+               (pool-ph p) (pool-pw p) src sn dst dn ws wn)
+    (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64)
+               (api-avgp a) (pool-planes p) (pool-h p) (pool-w p) (pool-kh p) (pool-kw p) (pool-sh p) (pool-sw p)
+               (pool-ph p) (pool-pw p) (pool-whole p) src sn dst dn ws wn)))
+
+;; Resize with explicit pointers and lengths.
+(def- resize-raw ((a Api) (z Size) (src int) (sn int) (dst int) (dn int) (ws int) (wn int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64)
+             (api-resize a) (size-planes z) (size-ih z) (size-iw z) (size-oh z) (size-ow z) (size-corners z)
+             src sn dst dn ws wn))
+
+;; Normalize with explicit pointers and lengths.
+(def- norm-raw ((a Api) (n i64) (c i64) (hw i64) (src int) (sn int) (mean int) (mn int) (inv int) (vn int) (dst int)
+                (dn int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64)
+             (api-norm a) n c hw src sn mean mn inv vn dst dn))
+
+;; Overlap check. Hosted integers pass their low 64 bits, so -1 is the last address.
+(def- overlap ((a Api) (x i64) (xn i64) (y i64) (yn i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-overlap a) x xn y yn))
+
+;; Pooling workspace elements.
+(def- pool-ws-len ((a Api) (w i64) (pw i64)) -> i64 !ffi (call-c-fn (c-fn (i64 i64) -> i64) (api-pool-ws a) w pw))
+;; Resize workspace elements.
+(def- resize-ws-len ((a Api) (ow i64)) -> i64 !ffi (call-c-fn (c-fn (i64) -> i64) (api-resize-ws a) ow))
+
+;; Output size of one pooled dimension.
+(def- pooled ((n i64) (k i64) (st i64) (pad i64)) -> i64 (fx+ (fx/ (fx- (fx+ n (fx* 2 pad)) k) st) 1))
+;; Input elements of a pooling call.
+(def- pool-in ((p Pool)) -> i64 (fx* (pool-planes p) (fx* (pool-h p) (pool-w p))))
+;; Output elements of a pooling call.
+(def- pool-out ((p Pool)) -> i64
+  (fx* (pool-planes p) (fx* (pooled (pool-h p) (pool-kh p) (pool-sh p) (pool-ph p))
+                            (pooled (pool-w p) (pool-kw p) (pool-sw p) (pool-pw p)))))
+
+;; ---- Buffers and errors ----
+
+;; Reads f32 element i.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes f32 element i.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Writes the bits of f32 element i.
+(def- bits! ((p i64) (i i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-u16 p (fx* i 4) (fxand v 65535)) (ffi-write-u16 p (fx+ (fx* i 4) 2) (fxshr v 16)) 0))
+
+;; Infinity.
+(def- inf () -> f64 (f64/ 1.0 0.0))
+;; Runs f on [i, n).
+(def- each! ((i i64) (n i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f i) (each! (fx+ i 1) n f))))
+
+;; Allocates n f32 elements with one more on each side, all set to -77, and returns the address of element 0.
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (fx* (fx+ n 2) 4))))
+    (must! (not (= p 0)) "out of memory")
+    (each! 0 (fx+ n 2) (lambda ((i i64)) -> i64 (f32! p i -77.0)))
+    (ffi-ptr-add p 4)))
+;; Frees a buffer of n elements after checking the elements around it.
+(def- drop! ((p i64) (n i64)) -> i64 !ffi
+  (progn
+    (must! (and (f64= (f32@ p -1) -77.0) (f64= (f32@ p n) -77.0)) "write outside a buffer")
+    (c-free (ffi-ptr-add p -4))
+    0))
+
+;; Hashes a 32-bit coordinate.
+(def- mix32 ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+;; Fills n elements with noise in about [-4, 4). Their f32 sums round, so they differ from f64 sums.
+(def- noise! ((p i64) (n i64) (seed i64)) -> i64 !ffi
+  (each! 0 n (lambda ((i i64)) -> i64
+               (f32! p i (f64- (f64/ (f64 (fxand (mix32 (fx+ i (fx* seed 7919))) 1048575)) 131073.0) 4.0)))))
+;; Fills n elements with NaN, so a kernel that reads scratch memory it did not write fails.
+(def- poison! ((p i64) (n i64)) -> i64 !ffi (each! 0 n (lambda ((i i64)) -> i64 (bits! p i 2143289344))))
+
+;; FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW on x86-64.
+(def- fe-mask () -> i64 13)
+;; Runs a kernel call that must return 0, and returns the exception flags that it raised.
+(def- flags-of ((what str) (f (fn () i64 !ffi))) -> i64 !ffi
+  (c-fe-clear 63)
+  (let* ((rc (f)) (e (c-fe-test (fe-mask))))
+    (must! (fx= rc 0) (cat what " was rejected"))
+    e))
+;; Checks the flags e of a call. If cell is 0 there must be none, and if it is 1 any are fine. Otherwise cell points to
+;; the flags that are required, or to -1, which stores e there.
+(def- flags! ((what str) (cell i64) (e i64)) -> i64 !ffi
+  (let ((want (if (fx< cell 2) (fx* cell e) (ffi-read-i32 cell 0))))
+    (if (fx= want -1)
+      (ffi-write-i32 cell 0 e)
+      (must! (fx= e want) (cat what " raised floating-point exceptions " (str e) " instead of " (str want))))
+    0))
+;; Runs a kernel call that must return 0 and raise no flag.
+(def- quiet! ((what str) (f (fn () i64 !ffi))) -> i64 !ffi (flags! what 0 (flags-of what f)))
+;; Runs a kernel call that must return 0 and raise the same flags as the first one with this cell.
+(def- same-flags! ((what str) (cell i64) (f (fn () i64 !ffi))) -> i64 !ffi (flags! what cell (flags-of what f)))
+;; Runs f with a flag cell for same-flags!.
+(def- with-cell ((f (fn (i64) (list i64) !ffi))) -> (list i64) !ffi
+  (let* ((cell (c-malloc 8)) (_ (ffi-write-i32 cell 0 -1)) (r (f cell)))
+    (c-free cell)
+    r))
+
+;; True for NaN.
+(def- nan? ((x f64)) -> bool (not (f64= x x)))
+;; Absolute value.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Larger of two errors. NaN becomes infinity, so a NaN error never passes a limit.
+(def- worse ((a f64) (b f64)) -> f64 (cond ((or (nan? a) (nan? b)) (inf)) ((f64> a b) a) (t b)))
+;; Error of got relative to scale. NaN must match NaN, and an infinity must match exactly.
+(def- gap ((got f64) (want f64) (scale f64)) -> f64
+  (cond ((nan? want) (if (nan? got) 0.0 (inf)))
+        ((nan? got) (inf))
+        ((f64= got want) 0.0)
+        ((f64= (absf want) (inf)) (inf))
+        (t (worse 0.0 (f64/ (absf (f64- got want)) scale)))))
+
+;; ---- References ----
+
+;; Folds window rows [y, y1) and columns [x, x1) of the image at p. op 0 is the maximum, 1 the sum and 2 the sum of
+;; absolute values.
+(def- window ((op i64) (p i64) (w i64) (y i64) (y1 i64) (x0 i64) (x i64) (x1 i64) (acc f64)) -> f64 !ffi
+  (cond
+    ((fx>= y y1) acc)
+    ((fx>= x x1) (window op p w (fx+ y 1) y1 x0 x0 x1 acc))
+    (t
+     (let ((v (f32@ p (fx+ (fx* y w) x))))
+       (window op p w y y1 x0 (fx+ x 1) x1
+               (cond ((fx= op 1) (f64+ acc v)) ((fx= op 2) (f64+ acc (absf v))) ((nan? acc) acc) ((nan? v) v)
+                     ((f64> v acc) v) (t acc)))))))
+
+;; Smaller integer.
+(def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+;; Larger integer.
+(def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; Worst error of pooling outputs [i, n).
+(def- pool-err ((p Pool) (src i64) (dst i64) (oh i64) (ow i64) (i i64) (n i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err
+    (let* ((h (pool-h p)) (w (pool-w p)) (y (fx- (fx* (fxmod (fx/ i ow) oh) (pool-sh p)) (pool-ph p)))
+           (x (fx- (fx* (fxmod i ow) (pool-sw p)) (pool-pw p)))
+           (img (ffi-ptr-add src (fx* 4 (fx* (fx/ i (fx* oh ow)) (fx* h w)))))
+           (y0 (max2 y 0)) (y1 (min2 (fx+ y (pool-kh p)) h)) (x0 (max2 x 0)) (x1 (min2 (fx+ x (pool-kw p)) w))
+           (e (if (fx= (pool-op p) 0)
+                (gap (f32@ dst i) (window 0 img w y0 y1 x0 x0 x1 (f64- 0.0 (inf))) 1.0)
+                (let ((cnt (f64 (if (fx= (pool-whole p) 1) (fx* (pool-kh p) (pool-kw p))
+                                    (fx* (fx- y1 y0) (fx- x1 x0))))))
+                  (gap (f32@ dst i) (f64/ (window 1 img w y0 y1 x0 x0 x1 0.0) cnt)
+                       (f64/ (window 2 img w y0 y1 x0 x0 x1 0.0) cnt))))))
+      (pool-err p src dst oh ow (fx+ i 1) n (worse err e)))))
+
+;; Worst error of a whole pooling output.
+(def- pool-worst ((p Pool) (src i64) (dst i64)) -> f64 !ffi
+  (pool-err p src dst (pooled (pool-h p) (pool-kh p) (pool-sh p) (pool-ph p))
+            (pooled (pool-w p) (pool-kw p) (pool-sw p) (pool-pw p)) 0 (pool-out p) 0.0))
+
+;; Source position of output i as (index . weight of the next element), from exact integers.
+(def- coord ((i i64) (n i64) (m i64) (corners i64)) -> (pair i64 f64)
+  (let* ((den (if (fx= corners 1) (max2 (fx- m 1) 1) (fx* 2 m)))
+         (raw (if (fx= corners 1) (fx* i (fx- n 1)) (fx- (fx* (fx+ (fx* 2 i) 1) n) m)))
+         (num (min2 (max2 raw 0) (fx* den (fx- n 1)))))
+    (cons (fx/ num den) (f64/ (f64 (fxmod num den)) (f64 den)))))
+
+;; Adds weight * v, but skips a tap without weight.
+(def- tap ((acc f64) (weight f64) (v f64)) -> f64 (if (f64= weight 0.0) acc (f64+ acc (f64* weight v))))
+
+;; Worst error of resize outputs [i, n), relative to the weighted magnitude of the taps.
+(def- resize-err ((z Size) (src i64) (dst i64) (i i64) (n i64) (err f64)) -> f64 (!ffi !dyn)
+  (if (fx>= i n) err
+    (let* ((iw (size-iw z)) (ow (size-ow z)) (oh (size-oh z))
+           (cy (coord (fxmod (fx/ i ow) oh) (size-ih z) oh (size-corners z)))
+           (cx (coord (fxmod i ow) iw ow (size-corners z)))
+           (o (fx+ (fx* (fx+ (fx* (fx/ i (fx* oh ow)) (size-ih z)) (car cy)) iw) (car cx)))
+           (u (cdr cy)) (v (cdr cx)) (u0 (f64- 1.0 u)) (v0 (f64- 1.0 v))
+           (f (lambda ((g (fn (i64) f64 !ffi))) -> f64
+                (tap (tap (tap (tap 0.0 (f64* u0 v0) (g o)) (f64* u0 v) (if (f64= v 0.0) 0.0 (g (fx+ o 1))))
+                          (f64* u v0) (if (f64= u 0.0) 0.0 (g (fx+ o iw))))
+                     (f64* u v) (if (or (f64= u 0.0) (f64= v 0.0)) 0.0 (g (fx+ o (fx+ iw 1)))))))
+           (want (f (lambda ((k i64)) -> f64 (f32@ src k)))) (scale (f (lambda ((k i64)) -> f64 (absf (f32@ src k))))))
+      (resize-err z src dst (fx+ i 1) n (worse err (gap (f32@ dst i) want scale))))))
+
+;; ---- Accuracy ----
+
+;; Worst value of f over xs.
+(def- worst-of ((f (fn (any) f64 (!ffi !dyn))) (xs (list any))) -> f64 (!ffi !dyn)
+  (if (null xs) 0.0 (let ((e (f (car xs)))) (worse e (worst-of f (cdr xs))))))
+;; Results of f for each library.
+(def- map-apis ((f (fn (Api) i64 !ffi)) (apis (list Api))) -> (list i64) !ffi
+  (if (null apis) nil (let ((x (f (car apis)))) (cons x (map-apis f (cdr apis))))))
+
+;; Requires n equal elements in every buffer of outs and the first.
+(def- same! ((what str) (ref i64) (outs (list i64)) (n i64)) -> i64 !ffi
+  (cond ((null outs) 0)
+        ((ffi-memeq ref 0 (car outs) 0 (fx* n 4)) (same! what ref (cdr outs) n))
+        (t (error (cat "test_simd_v512_pool: paths differ in " what)))))
+
+;; Frees output buffers.
+(def- drop-all! ((ps (list i64)) (n i64)) -> i64 !ffi
+  (if (null ps) 0 (progn (drop! (car ps) n) (drop-all! (cdr ps) n))))
+
+;; Runs a pooling call, checks its flags with cell, and returns the new output buffer.
+(def- pool-run ((a Api) (p Pool) (src i64) (what str) (cell i64)) -> i64 !ffi
+  (let* ((m (pool-out p)) (wn (fx* 3 (fx+ (pool-w p) (fx* 2 (pool-pw p))))) (dst (buf m)) (ws (buf wn))
+         (name (cat (api-name a) " " what)))
+    (poison! ws wn)
+    (flags! name cell (flags-of name (lambda () -> i64 (pool-raw a p src (pool-in p) dst m ws wn))))
+    (drop! ws wn)
+    dst))
+
+;; Worst error of one pooling call over apis. Finite inputs must also give the same bits everywhere.
+(def- pool-case ((apis (list Api)) (p Pool) (src i64) (finite bool)) -> f64 (!ffi !dyn)
+  (let* ((m (pool-out p))
+         (outs (with-cell (lambda ((cell i64)) -> (list i64)
+                 (map-apis (lambda ((a Api)) -> i64 (pool-run a p src "pooling" cell)) apis))))
+         (err (worst-of (lambda ((dst i64)) -> f64 (pool-worst p src dst)) outs)))
+    (if finite (same! "pooling" (car outs) (cdr outs) m) 0)
+    (drop-all! outs m)
+    err))
+
+;; Worst error of one resize call over apis.
+(def- resize-case ((apis (list Api)) (z Size) (src i64) (finite bool)) -> f64 (!ffi !dyn)
+  (let* ((n (fx* (size-planes z) (fx* (size-ih z) (size-iw z)))) (m (fx* (size-planes z) (fx* (size-oh z) (size-ow z))))
+         (wn (fx* 7 (size-ow z)))
+         (outs (with-cell (lambda ((cell i64)) -> (list i64)
+                 (map-apis (lambda ((a Api)) -> i64
+                             (let ((dst (buf m)) (ws (buf wn)))
+                               (poison! ws wn)
+                               (same-flags! (cat (api-name a) " resize") cell
+                                            (lambda () -> i64 (resize-raw a z src n dst m ws wn)))
+                               (drop! ws wn)
+                               dst))
+                           apis))))
+         (err (worst-of (lambda ((dst i64)) -> f64 (resize-err z src dst 0 m 0.0)) outs)))
+    (if finite (same! "resize" (car outs) (cdr outs) m) 0)
+    (drop-all! outs m)
+    err))
+
+;; Kernel, stride and padding variants as (kh kw sh sw ph pw).
+(def- kernels () -> (list (list i64))
+  '((1 1 1 1 0 0) (2 2 2 2 0 0) (3 3 1 1 1 1) (3 3 2 2 1 1) (3 3 1 1 2 2) (2 5 3 1 1 4) (5 4 2 3 0 2) (1 16 1 16 0 8)
+    (3 7 1 17 2 6) (4 20 5 19 3 13) (2 1 2 9 0 0) (2 3 3 4 0 1)))
+
+;; Address of the i-th of four distant ranges of far-n elements, 1 <= i <= 4. Nothing is mapped there, so a call that
+;; should be rejected, but is not, crashes.
+(def- far ((i i64)) -> i64 (fx* i 144115188075855872))
+;; Length of a distant range. It is longer than any valid call needs.
+(def- far-n () -> i64 18014398509481984)
+
+;; Checks every kernel on one image size with both operations. A kernel larger than the padded image must be rejected.
+(def- pool-sizes ((apis (list Api)) (h i64) (w i64)) -> f64 (!ffi !dyn)
+  (let* ((n (fx* 2 (fx* h w))) (src (buf n)))
+    (noise! src n (fx+ (fx* h 131) w))
+    (let ((err (worst-of
+                 (lambda ((k (list i64))) -> f64
+                   (worst-of
+                     (lambda ((mode i64)) -> f64
+                       (let ((p (pool-of (if (fx= mode 0) 0 1) 2 h w k (if (fx= mode 2) 1 0))))
+                         (if (or (fx< (fx+ h (fx* 2 (pool-ph p))) (pool-kh p))
+                                 (fx< (fx+ w (fx* 2 (pool-pw p))) (pool-kw p)))
+                           (progn
+                             (must! (fx= (pool-raw (car apis) p (far 1) (far-n) (far 2) (far-n) (far 3) (far-n)) -1)
+                                    "oversized kernel accepted")
+                             0.0)
+                           (pool-case apis p src t))))
+                     (list 0 1 2)))
+                 (kernels))))
+      (drop! src n)
+      err)))
+
+;; Places special values at every position of a small image, which puts them at every tap of every window.
+(def- pool-specials ((apis (list Api))) -> f64 (!ffi !dyn)
+  (let* ((h 4)
+         (w 35)
+         (n (fx* h w))
+         (src (buf n))
+         (specials (list 2143289344 4290772992 2139095041 2139095040 4286578688))
+         (err (worst-of
+                (lambda ((op i64)) -> f64
+                  (worst-of
+                    (lambda ((k (list i64))) -> f64
+                      (worst-of
+                        (lambda ((bits i64)) -> f64
+                          (worst-of
+                            (lambda ((at0 i64)) -> f64
+                              (noise! src n 5)
+                              (bits! src at0 bits)
+                              (bits! src (fxmod (fx+ (fx* at0 7) 3) n) 4286578688)
+                              (pool-case apis (pool-of op 1 h w k 0) src nil))
+                            (range-step 0 n 1)))
+                        specials))
+                    '((3 3 1 1 1 1) (2 3 2 2 1 0) (3 20 1 17 0 2))))
+                (list 0 1))))
+    ;; An image of -inf has the maximum -inf, the same value as the padding.
+    (each! 0 n (lambda ((i i64)) -> i64 (bits! src i 4286578688)))
+    (let ((low (pool-case apis (make-pool 0 1 h w 3 3 1 1 1 1 0) src t)))
+      (drop! src n)
+      (worse err low))))
+
+;; Integers i, i + d, ... below n.
+(def- range-step ((i i64) (n i64) (d i64)) -> (list i64) (if (fx>= i n) nil (cons i (range-step (fx+ i d) n d))))
+
+;; Checks resize for every pair of widths and heights in both corner modes.
+(def- resize-sweep ((apis (list Api)) (widths (list i64)) (heights (list i64))) -> f64 (!ffi !dyn)
+  (worst-of
+    (lambda ((iw i64)) -> f64
+      (worst-of
+        (lambda ((ih i64)) -> f64
+          (let* ((n (fx* 2 (fx* ih iw))) (src (buf n)))
+            (noise! src n (fx+ (fx* ih 17) iw))
+            (let ((err (worst-of
+                         (lambda ((ow i64)) -> f64
+                           (worst-of (lambda ((oh i64)) -> f64
+                                       (worse (resize-case apis (make-size 2 ih iw oh ow 0) src t)
+                                              (resize-case apis (make-size 2 ih iw oh ow 1) src t)))
+                                     heights))
+                         widths)))
+              (drop! src n)
+              err)))
+        heights))
+    widths))
+
+;; Places infinities and NaN at every position of small images. Two equal infinities next to each other must stay
+;; infinite, and a tap without weight must not matter.
+(def- resize-specials ((apis (list Api))) -> f64 (!ffi !dyn)
+  (let* ((ih 3) (iw 18) (n (fx* ih iw)) (src (buf n))
+         (err (worst-of
+                (lambda ((at0 i64)) -> f64
+                  (worst-of
+                    (lambda ((pair2 (list i64))) -> f64
+                      (noise! src n 9)
+                      (bits! src at0 (nth 0 pair2))
+                      (bits! src (fxmod (fx+ at0 1) n) (nth 1 pair2))
+                      (worst-of (lambda ((o (list i64))) -> f64
+                                  (worse (resize-case apis (make-size 1 ih iw (nth 0 o) (nth 1 o) 0) src nil)
+                                         (resize-case apis (make-size 1 ih iw (nth 0 o) (nth 1 o) 1) src nil)))
+                                '((5 35) (3 18) (6 18) (2 9) (3 37))))
+                    '((2139095040 2139095040) (4286578688 4286578688) (2139095040 4286578688) (2143289344 1065353216))))
+                (range-step 0 n 1))))
+    (drop! src n)
+    err))
+
+;; Checks signed zeros: resize keeps an image of -0, and the maximum of 0 and -0 is -0 in either order.
+(def- zeros! ((a Api)) -> i64 !ffi
+  (let* ((src (buf 40)) (dst (buf 80)) (ws (buf 300))
+         (minus! (lambda ((n i64)) -> i64
+                   (each! 0 n (lambda ((i i64)) -> i64
+                                (must! (and (fx= (ffi-read-u16 dst (fx* i 4)) 0)
+                                            (fx= (ffi-read-u16 dst (fx+ (fx* i 4) 2)) 32768))
+                                       "wrong sign of zero"))))))
+    (each! 0 40 (lambda ((i i64)) -> i64 (bits! src i 2147483648)))
+    (must! (fx= (resize-raw a (make-size 1 2 20 2 39 1) src 40 dst 78 ws 273) 0) "zero resize rejected")
+    (minus! 78)
+    (each! 0 40 (lambda ((i i64)) -> i64 (bits! src i (if (fx= (fxand i 1) 0) 0 2147483648))))
+    (must! (fx= (pool-raw a (make-pool 0 1 1 40 1 2 1 1 0 0 0) src 40 dst 39 ws 120) 0) "zero pooling rejected")
+    (minus! 39)
+    (drop! src 40)
+    (drop! dst 80)
+    (drop! ws 300)))
+
+;; Worst error of normalize output elements against (x - mean) * inv in f64.
+(def- norm-err ((src i64) (mean i64) (inv i64) (c i64) (hw i64) (dst i64) (n i64)) -> f64 (!ffi !dyn)
+  (worst-of (lambda ((i i64)) -> f64
+              (let* ((k (fxmod (fx/ i hw) c)) (x (f32@ src i)) (m (f32@ mean k)) (v (f32@ inv k)))
+                (gap (f32@ dst i) (f64* (f64- x m) v) (f64* (f64+ (absf x) (absf m)) (absf v)))))
+            (range-step 0 n 1)))
+
+;; Checks normalize for one shape, out of place and in place. With special set, two inputs are NaN and infinity.
+(def- norm-case ((apis (list Api)) (n i64) (c i64) (hw i64) (special bool)) -> f64 (!ffi !dyn)
+  (let* ((all (fx* n (fx* c hw))) (src (buf all)) (mean (buf c)) (inv (buf c)))
+    (noise! src all hw)
+    (noise! mean c 3)
+    (noise! inv c 4)
+    (if special (progn (bits! src (fx- all 1) 2143289344) (bits! src 0 2139095040)) 0)
+    (let* ((outs (with-cell (lambda ((cell i64)) -> (list i64)
+                   (map-apis (lambda ((a Api)) -> i64
+                               (let ((dst (buf all)) (own (buf all)))
+                                 (ffi-memcpy own src (fx* all 4))
+                                 (same-flags! (cat (api-name a) " normalize") cell
+                                              (lambda () -> i64 (norm-raw a n c hw src all mean c inv c dst all)))
+                                 (same-flags! (cat (api-name a) " in-place normalize") cell
+                                              (lambda () -> i64 (norm-raw a n c hw own all mean c inv c own all)))
+                                 (same! "in-place normalize" dst (list own) all)
+                                 (drop! own all)
+                                 dst))
+                             apis))))
+           (err (worst-of (lambda ((dst i64)) -> f64 (norm-err src mean inv c hw dst all)) outs)))
+      (if special 0 (same! "normalize" (car outs) (cdr outs) all))
+      (drop-all! outs all)
+      (drop! src all)
+      (drop! mean c)
+      (drop! inv c)
+      err)))
+
+;; ---- Floating-point exceptions ----
+
+;; Bits of the largest finite f32, and of its negation.
+(def- max-bits () -> i64 2139095039)
+(def- -max-bits () -> i64 4286578687)
+
+;; Runs a pooling call that must raise no flag and returns the worst error of its outputs.
+(def- quiet-pool ((a Api) (p Pool) (src i64) (what str)) -> f64 (!ffi !dyn)
+  (let* ((dst (pool-run a p src what 0)) (err (pool-worst p src dst)))
+    (drop! dst (pool-out p))
+    err))
+
+;; Unused lanes of a tail must not divide 0 by 0: averages of ones for every width up to 70.
+(def- quiet-tails ((a Api)) -> f64 (!ffi !dyn)
+  (worst-of
+    (lambda ((w i64)) -> f64
+      (let ((src (buf w)))
+        (each! 0 w (lambda ((i i64)) -> i64 (f32! src i 1.0)))
+        (let ((err (worse (quiet-pool a (make-pool 1 1 1 w 1 1 1 1 0 0 0) src "1x1 average")
+                          (quiet-pool a (make-pool 1 1 1 w 3 3 1 1 1 1 0) src "3x3 average"))))
+          (drop! src w)
+          err)))
+    (range-step 1 71 1)))
+
+;; True if window output `at` of a dimension covers index x.
+(def- covered? ((x i64) (k i64) (st i64) (pad i64) (at0 i64) (n i64)) -> bool
+  (and (fx< at0 n)
+       (or (covered-by? x k st pad at0)
+           (covered? x k st pad (fx+ at0 1) n))))
+
+;; Inputs outside every window must not matter: pools an image whose uncovered elements are bits. k is the
+;; kernel height, kernel width and row stride. Up to two columns and one row stay uncovered at the end if the stride
+;; allows them.
+(def- quiet-gaps ((a Api) (op i64) (bits i64) (k (list i64)) (sw i64) (pw i64) (ow i64)) -> f64 (!ffi !dyn)
+  (let* ((kh (nth 0 k)) (kw (nth 1 k)) (sh (nth 2 k))
+         (w (fx+ (fx- (fx+ (fx* (fx- ow 1) sw) kw) (fx* 2 pw)) (min2 2 (fx- sw 1))))
+         (h (fx+ (fx+ sh kh) (min2 1 (fx- sh 1)))))
+    (if (or (fx< w 1) (fx< (fx+ w (fx* 2 pw)) kw)) 0.0
+      (let* ((p (make-pool op 1 h w kh kw sh sw 0 pw 0)) (n (fx* h w)) (src (buf n)))
+        (noise! src n (fx+ w kw))
+        (each! 0 n (lambda ((i i64)) -> i64
+                     (if (and (covered? (fxmod i w) kw sw pw 0 (pooled w kw sw pw))
+                              (covered? (fx/ i w) kh sh 0 0 (pooled h kh sh 0)))
+                       0
+                       (bits! src i bits))))
+        (let ((err (quiet-pool a p src "pooling with NaN outside every window")))
+          (drop! src n)
+          err)))))
+
+;; Runs quiet-gaps for quiet and signaling NaN, and the smallest case of all: [0 1 NaN 2 3] has the maxima 1 and 3.
+(def- quiet-strides ((a Api)) -> f64 (!ffi !dyn)
+  (let ((src (buf 5)))
+    (each! 0 5 (lambda ((i i64)) -> i64 (f32! src i (f64 (if (fx< i 2) i (fx- i 1))))))
+    (bits! src 2 2143289344)
+    (let ((dst (pool-run a (make-pool 0 1 1 5 1 2 1 3 0 0 0) src "maximum of [0 1 NaN 2 3]" 0)))
+      (must! (and (f64= (f32@ dst 0) 1.0) (f64= (f32@ dst 1) 3.0)) "wrong maximum of [0 1 NaN 2 3]")
+      (drop! dst 2)
+      (drop! src 5)))
+  (worst-of
+    (lambda ((sw i64)) -> f64
+      (worst-of
+        (lambda ((k (list i64))) -> f64
+          (worst-of
+            (lambda ((ow i64)) -> f64
+              (worst-of
+                (lambda ((bits i64)) -> f64
+                  (worse (worse (quiet-gaps a 0 bits k sw 0 ow) (quiet-gaps a 1 bits k sw 0 ow))
+                         (if (fx= (nth 1 k) 1) 0.0
+                           (worse (quiet-gaps a 0 bits k sw 1 ow) (quiet-gaps a 1 bits k sw 1 ow)))))
+                (list 2143289344 2139095041)))
+            (list 1 2 15 16 17 40)))
+        '((1 1 1) (1 2 1) (2 1 3) (3 2 2) (2 3 1) (2 17 3))))
+    (append (range-step 1 10 1) (list 15 16 17 19))))
+
+;; Runs a pooling call and returns its output buffer. An average must raise no flag. The maximum may, because the CPU
+;; raises invalid when it compares a NaN.
+(def- pool-new ((a Api) (p Pool) (src i64)) -> i64 !ffi
+  (pool-run a p src "pooling" (fx- 1 (pool-op p))))
+
+;; Elements that must not matter outside their window: 1, 1e38, FLT_MAX, inf, quiet NaN and signaling NaN.
+(def- outsiders () -> (list (list i64))
+  '((1065353216) (2123789977) (2139095039) (2139095040) (2143289344) (2139095041)))
+;; [2^24 1 -2^24 X] with a 1 x 3 window and stride 4 never uses X. The f32 mean is 0, but the f64 mean is 1 / 3, so the
+;; output shows which sum the kernel took.
+(def- unused-column! ((a Api)) -> i64 !ffi
+  (let ((src (buf 4)))
+    (f32! src 0 16777216.0)
+    (f32! src 1 1.0)
+    (f32! src 2 -16777216.0)
+    (each-of!
+      (lambda ((x (list i64))) -> i64
+        (bits! src 3 (car x))
+        (let ((dst (pool-run a (make-pool 1 1 1 4 1 3 1 4 0 0 0) src "average beside an unused column" 0)))
+          (must! (fx= (ffi-read-u32 dst 0) 0) "an unused column changed an average")
+          (drop! dst 1)))
+      (outsiders))
+    (drop! src 4)))
+
+;; Runs f with FE_DOWNWARD (1024), FE_UPWARD (2048) or FE_TOWARDZERO (3072), and then rounds to nearest again.
+(def- in-mode ((mode i64) (f (fn () f64 (!ffi !dyn)))) -> f64 (!ffi !dyn)
+  (must! (fx= (c-fe-round mode) 0) "fesetround")
+  (let ((r (f)))
+    (must! (fx= (c-fe-round 0) 0) "fesetround")
+    r))
+;; Averages [+0 ... +0 X] with 1 x 1 windows. In every rounding mode each output but the last must be +0 for any X.
+;; Rounding down, -0 + +0 is -0, so an extra addition would show. A signaling NaN may raise the invalid flag.
+(def- plus-zeros! ((a Api) (w i64)) -> i64 !ffi
+  (let ((src (buf w)))
+    (each! 0 w (lambda ((i i64)) -> i64 (bits! src i 0)))
+    (each-of!
+      (lambda ((x (list i64))) -> i64
+        (bits! src (fx- w 1) (car x))
+        (let ((dst (pool-run a (make-pool 1 1 1 w 1 1 1 1 0 0 0) src "average of zeros"
+                             (if (fx= (car x) 2139095041) 1 0))))
+          (each! 0 (fx- w 1)
+            (lambda ((i i64)) -> i64
+              (must! (fx= (ffi-read-u32 dst (fx* i 4)) 0) "another column changed the average of +0")))
+          (must! (or (nan? (f32@ dst (fx- w 1))) (fx= (ffi-read-u32 dst (fx* 4 (fx- w 1))) (car x))) "wrong 1x1 average")
+          (drop! dst w)))
+      (outsiders))
+    (drop! src w)))
+;; Checks the rounding modes other than to nearest: independent windows, and equal results of all libraries.
+(def- rounding ((apis (list Api))) -> f64 (!ffi !dyn)
+  (worst-of
+    (lambda ((mode i64)) -> f64
+      (in-mode mode
+        (lambda () -> f64
+          (map-apis (lambda ((a Api)) -> i64
+                      (plus-zeros! a 2)
+                      (plus-zeros! a 40)
+                      (if (fx= mode 1024) (own-windows! a) 0))
+                    apis)
+          (worse (worse (pool-sizes apis 5 65) (norm-case apis 2 3 65 nil))
+                 (resize-sweep apis (list 17 40) (list 3 7))))))
+    (list 1024 2048 3072)))
+
+;; Copies the first i of n elements over the rest.
+(def- spread! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-memcpy (ffi-ptr-add p (fx* 4 i)) p (fx* 4 (min2 i (fx- n i)))) (spread! p (fx* 2 i) n))))
+;; The mean of 4097 * 4097 equal elements is that element. f32 rounds this count down, so FLT_MAX would overflow, and an
+;; f32 sum of ones stops at 2^24. Each case is (height, width, element bits).
+(def- wide-means! ((apis (list Api))) -> i64 !ffi
+  (let* ((n 16785409) (g (guarded n t)) (src (car g)))
+    (each-of!
+      (lambda ((c (list i64))) -> i64
+        (let ((h (nth 0 c)) (w (nth 1 c)) (bits (nth 2 c)))
+          (bits! src 0 bits)
+          (spread! src 1 n)
+          (map-apis (lambda ((a Api)) -> i64
+                      (let ((dst (pool-run a (make-pool 1 1 h w h w 1 1 0 0 0) src "average of 4097 * 4097 elements" 0)))
+                        (must! (fx= (ffi-read-u32 dst 0) bits) "wrong mean of 4097 * 4097 equal elements")
+                        (drop! dst 1)))
+                    apis)
+          0))
+      '((4097 4097 2139095039) (16785409 1 2139095039) (16785409 1 1065353216)))
+    (must! (fx= (c-munmap (nth 1 g) (nth 2 g)) 0) "munmap")))
+
+;; Stops the suite if mmap returned an error.
+(def- mapped! ((p int)) -> i64 (must! (not (or (= p -1) (= p 18446744073709551615))) "mmap"))
+;; Maps `count` copies of one 2 MiB tile in a row, so gigabytes of input take 2 MiB of memory. Returns the address of the
+;; read-only copies and that of a writable tile.
+(def- tiled ((count i64)) -> (pair i64 i64) !ffi
+  (let* ((size 2097152) (fd (c-memfd "vpool" 0)) (all (c-mmap 0 (fx* count size) 0 16418 -1 0)))
+    (must! (and (fx>= fd 0) (fx= (c-ftruncate fd size) 0)) "memfd_create")
+    (mapped! all)
+    (let ((tile (c-mmap 0 size 3 1 fd 0)))
+      (mapped! tile)
+      (each! 0 count (lambda ((i i64)) -> i64 (mapped! (c-mmap (ffi-ptr-add all (fx* i size)) size 1 17 fd 0))))
+      (c-close fd)
+      (cons all tile))))
+;; The mean of more than 2^29 equal elements is that element in every rounding mode, and an overflow on the way stops the
+;; process. Each case is (height, width, rounding mode, element bits, libraries). The first shape has short columns, and
+;; the other one has a column whose f64 sum is not exact. All libraries share the code for such windows, so only the
+;; first case runs in each of them, and the others in the -O2 one. The last two are means of quiet NaN, which must raise
+;; no flag.
+(def- huge-means! ((apis (list Api))) -> i64 !ffi
+  (let* ((count 1025) (m (tiled count)) (src (car m)) (tile (cdr m)))
+    (each-of!
+      (lambda ((c (list i64))) -> i64
+        (let ((h (nth 0 c)) (w (nth 1 c)) (bits (nth 3 c)))
+          (bits! tile 0 bits)
+          (spread! tile 1 524288)
+          (map-apis
+            (lambda ((a Api)) -> i64
+              (must! (and (fx= (c-fe-round (nth 2 c)) 0) (fx>= (c-fe-trap 8) 0)) "fesetround")
+              (let ((dst (pool-run a (make-pool 1 1 h w h w 1 1 0 0 0) src "average of more than 2^29 elements" 0)))
+                (must! (and (fx>= (c-fe-untrap 8) 0) (fx= (c-fe-round 0) 0)) "fesetround")
+                (must! (fx= (ffi-read-u32 dst 0) bits)
+                       (cat (api-name a) " got the bits " (str (ffi-read-u32 dst 0)) " for the mean of equal elements "
+                            (str c)))
+                (drop! dst 1)))
+            (if (fx= (nth 4 c) 3) apis (list (nth 1 apis))))
+          0))
+      '((23171 23171 2048 2139095039 3) (23171 23171 0 2139095039 1) (23171 23171 1024 2139095039 1)
+        (23171 23171 3072 2139095039 1) (23171 23171 1024 4286578687 1) (536870945 1 2048 2139095039 1)
+        (536870945 1 1024 2139095039 1) (23171 23171 0 2143289344 1) (536870945 1 0 2143289344 1)))
+    (must! (and (fx= (c-munmap src (fx* count 2097152)) 0) (fx= (c-munmap tile 2097152) 0)) "munmap")))
+
+;; Fills a 5 x 70 image with noise below a row of zeros, eight of each sign in turn, so the sign of a zero mean counts
+;; too. Element j gets bits.
+(def- own-image! ((src i64) (j i64) (bits i64)) -> i64 !ffi
+  (noise! src 350 21)
+  (each! 0 70 (lambda ((i i64)) -> i64 (bits! src i (if (fx= (fxand i 8) 0) 0 2147483648))))
+  (if (fx< j 0) 0 (bits! src j bits)))
+;; Requires the bits of ref from every output whose window does not hold input j, after j became bits.
+(def- own-window! ((a Api) (p Pool) (src i64) (ref i64) (j i64) (bits i64)) -> i64 !ffi
+  (own-image! src j bits)
+  (let* ((w (pool-w p)) (m (pool-out p)) (ow (pooled w (pool-kw p) (pool-sw p) (pool-pw p))) (dst (pool-new a p src)))
+    (each! 0 m
+      (lambda ((i i64)) -> i64
+        (if (and (covered-by? (fx/ j w) (pool-kh p) (pool-sh p) (pool-ph p) (fx/ i ow))
+                 (covered-by? (fxmod j w) (pool-kw p) (pool-sw p) (pool-pw p) (fxmod i ow)))
+          0
+          (must! (fx= (ffi-read-u32 dst (fx* i 4)) (ffi-read-u32 ref (fx* i 4)))
+                 "an input outside its window changed an output"))))
+    (drop! dst m)))
+;; Puts 1e38, and then NaN, at each input in turn, for every kernel with both operations.
+(def- own-windows! ((a Api)) -> i64 !ffi
+  (let ((src (buf 350)))
+    (each-of!
+      (lambda ((k (list i64))) -> i64
+        (each! 0 2 (lambda ((op i64)) -> i64
+                     (let ((p (pool-of op 1 5 70 k 0)))
+                       (own-image! src -1 0)
+                       (let ((ref (pool-new a p src)))
+                         (each! 0 350 (lambda ((j i64)) -> i64
+                                        (own-window! a p src ref j 2123789977)
+                                        (own-window! a p src ref j 2143289344)))
+                         (drop! ref (pool-out p)))))))
+      (kernels))
+    (drop! src 350)))
+;; True if window output i of a dimension covers index x.
+(def- covered-by? ((x i64) (k i64) (st i64) (pad i64) (i i64)) -> bool
+  (let ((lo (fx- (fx* i st) pad))) (and (fx>= x lo) (fx< x (fx+ lo k)))))
+
+;; A finite mean must not overflow on the way. For every kernel, mode 0 is an image of the largest f32, 1 gives it
+;; random signs, 2 and 3 put it next to small numbers, in random places or in the last column, and 4 to 11 are the
+;; constants 2^120 to 2^127. Odd modes count the padding.
+(def- quiet-large ((a Api)) -> f64 (!ffi !dyn)
+  (let ((src (buf 4)))
+    (each! 0 4 (lambda ((i i64)) -> i64 (bits! src i (if (fx= (fxand i 1) 0) (max-bits) (-max-bits)))))
+    (let ((dst (pool-run a (make-pool 1 1 2 2 2 2 2 2 0 0 0) src "average of large numbers" 0)))
+      (must! (f64= (f32@ dst 0) 0.0) "the average of FLT_MAX and -FLT_MAX is not 0")
+      (drop! dst 1)
+      (drop! src 4)))
+  (worst-of
+    (lambda ((w i64)) -> f64
+      (worst-of
+        (lambda ((mode i64)) -> f64
+          (let* ((n (fx* 10 w)) (src (buf n)))
+            (noise! src n w)
+            (each! 0 n (lambda ((i i64)) -> i64
+                         (let ((r (mix32 (fx+ (fx* i 31) (fx+ w mode)))))
+                           (cond ((or (fx= mode 0) (and (fx= mode 3) (fx= (fxmod i w) (fx- w 1))))
+                                  (bits! src i (max-bits)))
+                                 ((fx> mode 3) (bits! src i (fxshl (fx+ 243 mode) 23)))
+                                 ((or (fx= mode 1) (and (fx= mode 2) (fx= (fxand r 14) 0)))
+                                  (bits! src i (if (fx= (fxand r 1) 0) (max-bits) (-max-bits))))
+                                 (t 0)))))
+            (let ((err (worst-of
+                         (lambda ((k (list i64))) -> f64
+                           (if (or (fx< (fx+ 5 (fx* 2 (nth 4 k))) (nth 0 k)) (fx< (fx+ w (fx* 2 (nth 5 k))) (nth 1 k)))
+                             0.0
+                             (quiet-pool a (pool-of 1 2 5 w k (fxand mode 1)) src "average of large numbers")))
+                         (kernels))))
+              (drop! src n)
+              err)))
+        (range-step 0 12 1)))
+    (list 1 2 15 16 17 40 65)))
+
+;; Normalize must raise no flag for the unused lanes of a tail: each case is (source, mean, scale, result) as f32 bits.
+;; FLT_MAX - FLT_MAX is 0 for any scale, an infinite scale would make 0 * inf in an unused lane, and so on.
+(def- quiet-normalize! ((a Api)) -> i64 !ffi
+  (let ((mean (buf 1)) (inv (buf 1)))
+    (each! 1 131
+      (lambda ((hw i64)) -> i64
+        (let ((src (buf hw)) (dst (buf hw)))
+          (each-of!
+            (lambda ((c (list i64))) -> i64
+              (each! 0 hw (lambda ((i i64)) -> i64 (bits! src i (nth 0 c))))
+              (bits! mean 0 (nth 1 c))
+              (bits! inv 0 (nth 2 c))
+              (quiet! (cat (api-name a) " normalize")
+                      (lambda () -> i64 (norm-raw a 1 1 hw src hw mean 1 inv 1 dst hw)))
+              (each! 0 hw (lambda ((i i64)) -> i64
+                            (must! (fx= (ffi-read-u32 dst (fx* i 4)) (nth 3 c)) "wrong normalize result"))))
+            ;; (FLT_MAX - FLT_MAX) * 2, (2 - 1) * inf, (1 - -inf) * 2 and (-FLT_MAX - -FLT_MAX) * -FLT_MAX.
+            '((2139095039 2139095039 1073741824 0) (1073741824 1065353216 2139095040 2139095040)
+              (1065353216 4286578688 1073741824 2139095040) (4286578687 4286578687 4286578687 2147483648)))
+          (drop! src hw)
+          (drop! dst hw))))
+    (drop! mean 1)
+    (drop! inv 1)))
+;; Runs f on every element of xs.
+(def- each-of! ((f (fn ((list i64)) i64 !ffi)) (xs (list (list i64)))) -> i64 !ffi
+  (if (null xs) 0 (progn (f (car xs)) (each-of! f (cdr xs)))))
+
+;; Checks the flags of every library. An emulator such as Valgrind records none, so there only the values count.
+(def- quiet-all! ((apis (list Api))) -> i64 (!io !ffi !dyn)
+  (c-fe-clear 63)
+  (c-fe-raise (fe-mask))
+  (let* ((live (fx= (c-fe-test (fe-mask)) (fe-mask)))
+         (err (worst-of (lambda ((a Api)) -> f64
+                          (quiet-normalize! a)
+                          (unused-column! a)
+                          (own-windows! a)
+                          (worse (worse (quiet-tails a) (quiet-strides a)) (quiet-large a)))
+                        apis)))
+    (wide-means! apis)
+    (if live (huge-means! apis) 0)
+    (pass! "unused lanes, inputs outside every window, and means of large numbers" err 1.0e-6)
+    (pass! "independent windows and equal paths when rounding down, up and to zero" (rounding apis) 1.0e-6)
+    (print "[PASS] pooling outputs do not depend on inputs outside their window")
+    (print "[PASS] the mean of 4097 * 4097 equal elements is exact")
+    (print (if live "[PASS] the mean of 23171 * 23171 times FLT_MAX is FLT_MAX in all four rounding modes, without overflow"
+             "[SKIP] means of more than 2^29 elements: this environment does not record floating-point exceptions"))
+    (print (if live "[PASS] fetestexcept: no invalid, divide-by-zero or overflow flag from any library"
+             "[SKIP] fetestexcept: this environment does not record floating-point exceptions"))
+    0))
+
+;; ---- Dispatch ----
+
+;; The vector computations to mark, in the order of their bits: a function, a text after which to look in it, and the
+;; start of the form that computes.
+(def- marks () -> (list (list str))
+  '(("vp-max-v512" "" "(set! acc (v512-cast") ("vp-sum-v512" "" "(set! acc (v512-add")
+    ("vp-max-some" "" "(set! acc (v512-cast") ("vp-sum-some" "" "(set! acc (v512-add")
+    ("vp-sum-marked" "" "(set! acc (v512-add")
+    ("vp-average-v512" "" "(v512-storeu-f32! dst (+ o i) (v512-div-f32")
+    ("vp-average-v512" "" "(v512-mask-storeu-f32! m dst (+ o i) (v512-div-f32")
+    ("vp-large-v512" "" "(set! acc (v512-or-i512 acc (v512-or-i512 a b")
+    ("vp-large-v512" "(<= (+ i 16) n)" "(set! acc (v512-or-i512") ("vp-large-v512" "(if (< i n)" "(set! acc (v512-or-i512")
+    ("vp-blend-row-v512" "" "(v512-mask-storeu-f32!") ("vp-blend-v512" "" "(v512-storeu-f32!")
+    ("vp-blend-v512" "" "(v512-mask-storeu-f32!") ("vp-blend-v512" "(let ((v0" "(v512-storeu-f32!")
+    ("vp-blend-v512" "(let ((v0" "(v512-mask-storeu-f32!") ("vp-normalize-v512" "(+ i 64) e)" "(v512-storeu-f32!")
+    ("vp-normalize-v512" "(+ i 16) e)" "(v512-storeu-f32!") ("vp-normalize-v512" "" "(v512-mask-storeu-f32!")))
+
+;; Position of text in s from i on. It must be there.
+(def- place ((s str) (text str) (i i64)) -> i64
+  (let ((j (string-find s text i))) (must! (fx>= j 0) (cat "the kernels have no " text)) j))
+;; End of the form at i, which has no comment, string or character inside.
+(def- form-end ((s str) (i i64) (depth i64)) -> i64
+  (let* ((c (byte s i)) (d (cond ((fx= c 40) (fx+ depth 1)) ((fx= c 41) (fx- depth 1)) (t depth))))
+    (if (fx= d 0) (fx+ i 1) (form-end s (fx+ i 1) d))))
+;; Puts every form of ms, which has the bits from bit on, behind an atomic OR that records its bit.
+(def- marked ((s str) (ms (list (list str))) (bit i64)) -> str
+  (if (null ms) s
+    (let* ((m (car ms)) (f (place s (cat "\n(def- " (nth 0 m) " ") 0)) (next (place s "\n(def" (fx+ f 1)))
+           (i (place s (nth 2 m) (place s (nth 1 m) f))) (e (form-end s i 0)))
+      (must! (fx< i next) (cat (nth 0 m) " has no " (nth 2 m)))
+      (marked (cat (sub s 0 i) "(progn (static-atomic-fetch-or! vp_wide " (str (fxshl 1 bit)) " :relaxed) " (sub s i e)
+                   ")" (sub s e (len s)))
+              (cdr ms) (fx+ bit 1)))))
+;; The kernels with marks, and with an export that returns the marks and clears them.
+(def- marked-source () -> str !fs-ro
+  (cat "(static-u32 vp_wide 0 :atomic)\n" (marked (read-file (kernel-source)) (marks) 0)
+       "\n(def v512_pool_wide_marks () -> i64\n  (return (static-atomic-xchg! vp_wide 0 :relaxed)))\n"))
+
+;; The marks that a library with marks set since the last call.
+(def- wide-marks ((a Api)) -> i64 !ffi
+  (let ((f (c-dlsym (api-lib a) "v512_pool_wide_marks")))
+    (must! (not (= f 0)) "missing symbol v512_pool_wide_marks")
+    (call-c-fn (c-fn () -> i64) f)))
+;; The set of the given bits.
+(def- bit-set ((bits (list i64))) -> i64 (if (null bits) 0 (fxor (fxshl 1 (car bits)) (bit-set (cdr bits)))))
+;; Runs f and requires exactly the marks in want, or none in a scalar library. A result cannot show this, because both
+;; paths give the same bits.
+(def- ran! ((a Api) (want (list i64)) (what str) (f (fn () i64 !ffi))) -> i64 !ffi
+  (wide-marks a)
+  (must! (fx= (f) 0) "dispatch call rejected")
+  (let ((got (wide-marks a)) (all (if (fx= (api-active a) 1) (bit-set want) 0)))
+    (must! (fx= got all)
+           (cat (api-name a) " " what " ran the AVX-512 computations " (str got) " instead of " (str all)))))
+;; Every place that chooses a path has a case in which no other place could set one of the bits, and every mark is
+;; required by some case. Rows of 15 elements, and planes of 31 in normalize, must stay scalar.
+(def- dispatch! ((a Api)) -> i64 !ffi
+  (let ((src (buf 400)) (dst (buf 400)) (ws (buf 400)))
+    ;; Pooling of 4 rows: (index in kernels, op, width, bits of marks). Op 2 is an average with FLT_MAX in column 9.
+    (each-of!
+      (lambda ((c (list i64))) -> i64
+        (noise! src 400 3)
+        (if (fx= (nth 1 c) 2) (bits! src 9 (max-bits)) 0)
+        (ran! a (cdr (cdr (cdr c))) (cat "pooling " (str c))
+              (lambda () -> i64
+                (pool-raw a (pool-of (min2 (nth 1 c) 1) 1 4 (nth 2 c) (nth (nth 0 c) (kernels)) 0) src 400 dst 400 ws
+                          400))))
+      '((2 0 32 0) (2 0 33 0 2) (2 1 32 1 5 8) (2 1 33 1 3 5 6 8 9) (2 1 64 1 5 7) (2 2 32 1 4 5 8) (1 0 32 0 2)
+        (1 1 32 1 3 5 8) (10 0 40 2) (10 1 40 3 8 9) (10 2 40 3 4 8 9) (2 0 15) (2 2 15)))
+    ;; Resize of 4 rows to 6: (old width, new width, bits of marks).
+    (each-of!
+      (lambda ((k (list i64))) -> i64
+        (ran! a (cdr (cdr k)) (cat "resize " (str k))
+              (lambda () -> i64 (resize-raw a (make-size 1 4 (nth 0 k) 6 (nth 1 k) 0) src 400 dst 400 ws 400))))
+      '((20 32 10 11 13) (20 33 10 11 12 13 14) (32 32 11 13) (20 15) (15 15)))
+    (each-of!
+      (lambda ((k (list i64))) -> i64
+        (ran! a (cdr k) (cat "normalize " (str k))
+              (lambda () -> i64 (norm-raw a 1 1 (nth 0 k) src 400 ws 1 ws 1 dst 400))))
+      '((32 16) (33 16 17) (64 15) (31)))
+    (drop! src 400)
+    (drop! dst 400)
+    (drop! ws 400)))
+;; Builds the marked copy of the kernels in dir and checks its paths, scalar ones included.
+(def- check-dispatch! ((alien str) (cc (list str)) (dir str)) -> i64 (!io !exec !ffi !fs)
+  (let* ((src (cat dir "/marked.als")) (m1 (cat dir "/marked_o1.so")) (m2 (cat dir "/marked_o2.so"))
+         (ms (cat dir "/marked_scalar.so")) (flags (list "--allow-static-mut")))
+    (write-file src (marked-source))
+    (build! alien cc src flags "-O1" m1)
+    (build! alien cc src flags "-O2" m2)
+    (step! "copy" (list "cp" m2 ms))
+    (let ((apis (list (load-api "marked -O1" m1) (load-api "marked -O2" m2) (load-scalar ms))))
+      (map-apis dispatch! apis)
+      (print (if (fx= (api-active (car apis)) 1)
+               "[PASS] every AVX-512 loop and tail ran where expected, and none with ALIEN_NO_AVX512=1"
+               "[PASS] no AVX-512 loop ran"))
+      (map-apis (lambda ((a Api)) -> i64 (c-dlclose (api-lib a))) apis)
+      0)))
+
+;; ---- Guard pages ----
+
+;; Maps n f32 elements between two inaccessible pages, ending at the second one if tail is set and starting after the
+;; first one otherwise. Returns (element address, mapping, mapping bytes).
+(def- guarded ((n i64) (tail bool)) -> (list i64) !ffi
+  (let* ((page (c-sysconf 30)) (_ (must! (fx> page 0) "sysconf(_SC_PAGESIZE)")) (bytes (fx* n 4))
+         (body (fx* page (fx/ (fx+ bytes (fx- page 1)) page))) (size (fx+ body (fx* 2 page)))
+         (map0 (c-mmap 0 size 3 34 -1 0)))
+    (mapped! map0)
+    (must! (and (fx= (c-mprotect map0 page 0) 0) (fx= (c-mprotect (ffi-ptr-add map0 (fx+ page body)) page 0) 0))
+           "mprotect")
+    (list (ffi-ptr-add map0 (if tail (fx- (fx+ page body) bytes) page)) map0 size)))
+
+;; Makes a guarded buffer read-only.
+(def- freeze! ((g (list i64))) -> i64 !ffi
+  (let ((page (c-sysconf 30)))
+    (must! (fx= (c-mprotect (ffi-ptr-add (nth 1 g) page) (fx- (nth 2 g) (fx* 2 page)) 1) 0) "mprotect read-only")))
+
+;; Runs f on guarded read-only noise of n elements, a guarded output of m and a guarded workspace of wn, and checks the
+;; output with err. A stray access kills the process.
+(def- guard-run ((n i64) (m i64) (wn i64) (tail bool) (f (fn (i64 i64 i64) i64 !ffi))
+                 (err (fn (i64 i64) f64 (!ffi !dyn)))) -> f64
+    (!ffi !dyn)
+  (let* ((gs (guarded n tail)) (gd (guarded m tail)) (gw (guarded (max2 wn 1) tail)) (all (list gs gd gw)))
+    (noise! (car gs) n (fx+ n m))
+    (freeze! gs)
+    (must! (fx= (f (car gs) (car gd) (car gw)) 0) "guarded call rejected")
+    (let ((e (err (car gs) (car gd))))
+      (worst-of (lambda ((g (list i64))) -> f64 (must! (fx= (c-munmap (nth 1 g) (nth 2 g)) 0) "munmap") 0.0) all)
+      e)))
+
+;; Runs every kernel on guarded buffers for one width.
+(def- guard-width ((a Api) (w i64) (tail bool)) -> f64 (!ffi !dyn)
+  (let ((pool-one (lambda ((op i64) (k i64) (st i64) (pad i64)) -> f64
+                    (let ((p (make-pool op 2 3 w k k st st pad pad 0)))
+                      (if (fx< (fx+ w (fx* 2 pad)) k) 0.0
+                        (guard-run (pool-in p) (pool-out p) (fx* 3 (fx+ w (fx* 2 pad))) tail
+                                   (lambda ((s0 i64) (d i64) (ws i64)) -> i64
+                                     (pool-raw a p s0 (pool-in p) d (pool-out p) ws (fx* 3 (fx+ w (fx* 2 pad)))))
+                                   (lambda ((s0 i64) (d i64)) -> f64 (pool-worst p s0 d)))))))
+        (resize-one (lambda ((ow i64) (oh i64) (corners i64)) -> f64
+                      (let ((z (make-size 2 3 w oh ow corners)) (n (fx* 6 w)) (m (fx* 2 (fx* oh ow))))
+                        (guard-run n m (fx* 7 ow) tail
+                                   (lambda ((s0 i64) (d i64) (ws i64)) -> i64 (resize-raw a z s0 n d m ws (fx* 7 ow)))
+                                   (lambda ((s0 i64) (d i64)) -> f64 (resize-err z s0 d 0 m 0.0))))))
+        (norm-one (lambda () -> f64
+                    (guard-run (fx* 3 w) (fx* 3 w) 6 tail
+                               (lambda ((s0 i64) (d i64) (ws i64)) -> i64
+                                 (each! 0 6 (lambda ((i i64)) -> i64 (f32! ws i 0.5)))
+                                 (norm-raw a 1 3 w s0 (fx* 3 w) ws 3 (ffi-ptr-add ws 12) 3 d (fx* 3 w)))
+                               (lambda ((s0 i64) (d i64)) -> f64
+                                 (worst-of (lambda ((i i64)) -> f64
+                                             (gap (f32@ d i) (f64* (f64- (f32@ s0 i) 0.5) 0.5) 1.0))
+                                           (range-step 0 (fx* 3 w) 1)))))))
+    (worst-of (lambda ((e f64)) -> f64 e)
+          (list (pool-one 0 3 1 1) (pool-one 1 3 1 1) (pool-one 0 2 2 0) (pool-one 1 2 2 0) (pool-one 0 3 17 1)
+                (resize-one w 5 0) (resize-one w 3 1) (resize-one (fx* 2 w) 6 0) (resize-one (fx+ w 1) 2 1)
+                (norm-one)))))
+
+;; ---- Rejected calls ----
+
+;; Largest dimension that the kernels accept.
+(def- dim-max () -> i64 1073741824)
+
+;; True when every element is v.
+(def- every-is ((xs (list i64)) (v i64)) -> bool (or (null xs) (and (fx= (car xs) v) (every-is (cdr xs) v))))
+
+;; The address 2^64 - 4. A pointer argument takes no negative integer.
+(def- top () -> int 18446744073709551612)
+
+;; xs with element i replaced by v for every i v in edits.
+(def- edited ((xs (list any)) (edits (list any))) -> (list any)
+  (if (null edits) xs (edited (with-nth xs (car edits) (nth 1 edits)) (cdr (cdr edits)))))
+;; xs with element i replaced by v.
+(def- with-nth ((xs (list any)) (i i64) (v any)) -> (list any)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (with-nth (cdr xs) (fx- i 1) v))))
+;; n buffers of 400 elements.
+(def- new-bufs ((n i64)) -> (list i64) !ffi (if (fx= n 0) nil (cons (buf 400) (new-bufs (fx- n 1)))))
+;; Buffer arguments: the elements of ps and ns in turn.
+(def- zipped ((ps (list i64)) (ns (list i64))) -> (list int)
+  (if (null ps) nil (cons (car ps) (cons (car ns) (zipped (cdr ps) (cdr ns))))))
+;; Pointers and lengths of the distant ranges from i to n.
+(def- far-args ((i i64) (n i64)) -> (list int) (if (fx> i n) nil (cons (far i) (cons (far-n) (far-args (fx+ i 1) n)))))
+
+;; Calls kernel k with integer arguments f, and with the pointer and the length of each buffer in b: 0 is pooling, where f
+;; has the fields of Pool, 1 is resize with the fields of Size, and 2 is normalize with (n c hw).
+(def- call-kernel ((a Api) (k i64) (f (list i64)) (b (list int))) -> i64 !ffi
+  (let ((f0 (nth 0 f)) (f1 (nth 1 f)) (f2 (nth 2 f)) (b0 (nth 0 b)) (b1 (nth 1 b)) (b2 (nth 2 b)) (b3 (nth 3 b))
+        (b4 (nth 4 b)) (b5 (nth 5 b)))
+    (cond
+      ((fx= k 0) (pool-raw a (pool-of f0 f1 f2 (nth 3 f) (cdr (cdr (cdr (cdr f)))) (nth 10 f)) b0 b1 b2 b3 b4 b5))
+      ((fx= k 1) (resize-raw a (make-size f0 f1 f2 (nth 3 f) (nth 4 f) (nth 5 f)) b0 b1 b2 b3 b4 b5))
+      (t (norm-raw a f0 f1 f2 b0 b1 b2 b3 b4 b5 (nth 6 b) (nth 7 b))))))
+;; Requires a result of such a call.
+(def- gives! ((a Api) (k i64) (want i64) (f (list i64)) (b (list int))) -> i64 !ffi
+  (must! (fx= (call-kernel a k f b) want)
+         (cat "kernel " (str k) " " (str f) " with buffers " (str b) " must return " (str want))))
+;; Buffers i and j must not overlap, and i may not start `first` elements into j either.
+(def- overlap! ((a Api) (k i64) (f (list i64)) (b (list int)) (i i64) (j i64) (first i64)) -> i64 !ffi
+  (let* ((i0 (fx* 2 i)) (j0 (fx* 2 j)) (q (nth j0 b)) (ni (nth (fx+ i0 1) b)) (nj (nth (fx+ j0 1) b))
+         (at-q (lambda ((e int)) -> int (+ q (* 4 e)))))
+    (if (or (= ni 0) (= nj 0)) 0
+      (progn (gives! a k -1 f (with-nth b i0 (at-q (- nj 1)))) (gives! a k -1 f (with-nth b i0 (at-q first)))))
+    ;; An overlap only in parts of the declared ranges that the call does not need.
+    (gives! a k -1 f (edited b (list i0 (at-q (+ nj 7)) (fx+ i0 1) (+ ni 1) (fx+ j0 1) (+ nj 8))))))
+
+;; The integer arguments f must be rejected. No buffer is mapped.
+(def- refused! ((a Api) (k i64) (f (list i64))) -> i64 !ffi (gives! a k -1 f (far-args 1 4)))
+;; The value v must be rejected for each of the integer arguments [i, n).
+(def- bad-ints! ((a Api) (k i64) (f (list i64)) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (each! i n (lambda ((j i64)) -> i64 (refused! a k (with-nth f j v)))))
+;; Checks every buffer argument of kernel k for the valid call f, which needs `needs` elements. pairs lists (i j first)
+;; for overlap!.
+(def- kernel-args! ((a Api) (k i64) (f (list i64)) (needs (list i64)) (pairs (list (list i64)))) -> i64
+    !ffi
+  (let* ((count (len needs)) (ps (new-bufs count)) (b (zipped ps needs)))
+    (each! 0 count
+      (lambda ((i i64)) -> i64
+        (let* ((p (fx* 2 i)) (n (nth i needs)) (p1 (fx+ p 1)))
+          (gives! a k -1 f (with-nth b p 0))
+          (gives! a k -1 f (with-nth b p1 -1))
+          (gives! a k -1 f (with-nth b p1 2305843009213693952))
+          (gives! a k -1 f (with-nth b p1 4611686018427387904))
+          (gives! a k -1 f (edited b (list p (top) p1 (max2 n 2))))
+          (if (fx> n 0) (gives! a k -1 f (with-nth b p1 (fx- n 1))) (gives! a k 0 f (edited b (list p (top) p1 1)))))))
+    (each-of! (lambda ((p (list i64))) -> i64
+                (overlap! a k f b (nth 0 p) (nth 1 p) (nth 2 p))
+                (overlap! a k f b (nth 1 p) (nth 0 p) (nth 2 p)))
+              pairs)
+    (each! 0 (fx* count 400)
+      (lambda ((i i64)) -> i64
+        (must! (f64= (f32@ (nth (fx/ i 400) ps) (fxmod i 400)) -77.0) "a rejected call wrote a buffer")))
+    (gives! a k 0 f b)
+    (drop-all! ps 400)))
+
+;; Checks the arguments of pooling. f has the fields of Pool.
+(def- pool-args! ((a Api) (f (list i64))) -> i64 !ffi
+  (let ((n (fx* (nth 1 f) (fx* (nth 2 f) (nth 3 f)))) (big (fx+ (dim-max) 1)) (mean (with-nth f 0 1)))
+    (bad-ints! a 0 f 1 8 -1)
+    (bad-ints! a 0 f 1 8 big)
+    (bad-ints! a 0 f 4 8 0)
+    (bad-ints! a 0 f 8 10 -1)
+    ;; Padding as large as the kernel.
+    (bad-ints! a 0 f 8 9 (nth 4 f))
+    (bad-ints! a 0 f 9 10 (nth 5 f))
+    (bad-ints! a 0 mean 10 11 -1)
+    (bad-ints! a 0 mean 10 11 2)
+    ;; 2^29 * 2^29 * 64 elements wrap to 0.
+    (refused! a 0 (list (nth 0 f) 536870912 536870912 64 1 1 1 1 0 0 0))
+    (refused! a 0 (list (nth 0 f) 536870912 64 536870912 1 1 1 1 0 0 0))
+    (kernel-args! a 0 f
+                  (list n (if (fx= n 0) 0 (pool-out (pool-of 0 (nth 1 f) (nth 2 f) (nth 3 f) (cdr (cdr (cdr (cdr f)))) 0)))
+                        (fx* 3 (fx+ (nth 3 f) (fx* 2 (nth 9 f)))))
+                  '((0 1 0) (2 0 0) (2 1 0)))))
+;; Checks the arguments of resize. f has the fields of Size.
+(def- resize-args! ((a Api) (f (list i64))) -> i64 !ffi
+  (bad-ints! a 1 f 0 6 -1)
+  (bad-ints! a 1 f 0 5 (fx+ (dim-max) 1))
+  (bad-ints! a 1 f 5 6 2)
+  ;; An empty input with an output, and products that wrap to 0 in the input or in the output.
+  (refused! a 1 '(2 0 5 2 2 0))
+  (refused! a 1 '(2 3 0 2 2 0))
+  (refused! a 1 '(536870912 536870912 64 1 1 0))
+  (refused! a 1 '(536870912 1 1 536870912 64 0))
+  (kernel-args! a 1 f
+                (list (fx* (nth 0 f) (fx* (nth 1 f) (nth 2 f))) (fx* (nth 0 f) (fx* (nth 3 f) (nth 4 f))) (fx* 7 (nth 4 f)))
+                '((0 1 0) (2 0 0) (2 1 0))))
+;; Checks the arguments of normalize. f is (n c hw).
+(def- norm-args! ((a Api) (f (list i64))) -> i64 !ffi
+  (let ((all (fx* (nth 0 f) (fx* (nth 1 f) (nth 2 f)))) (c (nth 1 f)))
+    (bad-ints! a 2 f 0 3 -1)
+    (bad-ints! a 2 f 0 3 (fx+ (dim-max) 1))
+    (refused! a 2 '(536870912 536870912 64))
+    (kernel-args! a 2 f (list all c c all) '((0 3 1) (3 1 0) (3 2 0)))))
+;; Normalize in place must check both ranges: 2^61 elements, and a source that wraps although the output does not.
+(def- in-place-args! ((a Api)) -> i64 !ffi
+  (let* ((d (buf 1)) (k (buf 1))
+         (go (lambda ((n i64) (p int) (sn int) (dn int)) -> i64 (norm-raw a n n 1 p sn k n k n p dn))))
+    (must! (every-is (list (go 1 d 2305843009213693952 1) (go 1 d 1 2305843009213693952) (go 0 (top) 2 1)
+                           (go 0 (top) 2 0))
+                     -1)
+           "an in-place buffer that wraps must be rejected")
+    (must! (and (fx= (go 0 (top) 1 1) 0) (f64= (f32@ d 0) -77.0)) "wrong result of in-place normalize")
+    (drop! d 1)
+    (drop! k 1)))
+
+;; Checks the overlap test, the workspace sizes and every kernel's argument checks.
+(def- args! ((a Api)) -> i64 !ffi
+  (let ((ov (lambda ((x i64) (xn i64) (y i64) (yn i64)) -> (list i64) (list (overlap a x xn y yn)
+                                                                            (overlap a y yn x xn))))
+        (big (fx+ (dim-max) 1)) (pool '(0 2 5 6 3 3 2 2 1 1 0)) (size '(2 3 5 4 6 0)))
+    (must! (and (every-is (ov 100 10 110 10) 0) (every-is (ov 100 11 110 10) 1) (every-is (ov 100 10 100 10) 1)
+                (every-is (ov 100 50 110 1) 1) (every-is (ov 100 0 100 10) 0) (every-is (ov 100 0 100 0) 0))
+           "wrong overlap result")
+    (must! (and (every-is (ov -16 16 100 10) 0) (every-is (ov -16 17 100 10) -1) (every-is (ov -16 16 -8 4) 1)
+                (every-is (ov -16 8 -8 8) 0) (every-is (ov 100 -101 -1 1) 0) (every-is (ov 100 -100 -1 1) 1)
+                (every-is (ov 100 -100 -101 1) 1)
+                (every-is (ov 100 -50 200 1) -1) (every-is (ov -4 8 100 0) -1) (every-is (ov -4 4 100 0) 0)
+                (every-is (ov 0 -1 100 0) 0))
+           "wrong overlap result near the end of the address space")
+    (must! (and (fx= (pool-ws-len a 6 1) 24) (fx= (pool-ws-len a 0 0) 0)
+                (fx= (pool-ws-len a (dim-max) (dim-max)) (fx* 9 (dim-max)))
+                (every-is (list (pool-ws-len a -1 0) (pool-ws-len a big 0) (pool-ws-len a 1 -1) (pool-ws-len a 1 big))
+                          -1)
+                (fx= (resize-ws-len a 6) 42) (fx= (resize-ws-len a 0) 0)
+                (every-is (list (resize-ws-len a -1) (resize-ws-len a big)) -1))
+           "wrong workspace size")
+    ;; The call needs one element of src, but declares eight, and the workspace is inside them.
+    (let ((b (buf 8)) (d (buf 1)))
+      (must! (fx= (pool-raw a (make-pool 0 1 1 1 1 1 1 1 0 0 0) b 8 d 1 (ffi-ptr-add b 4) 3) -1)
+             "a workspace inside the declared source must be rejected")
+      (drop! b 8)
+      (drop! d 1))
+    (in-place-args! a)
+    ;; Calls with work, and then without. In the last call of each kernel every buffer may be empty.
+    (each! 0 2 (lambda ((op i64)) -> i64
+                 (pool-args! a (with-nth pool 0 op))
+                 (pool-args! a (list op 0 1 0 1 1 1 1 0 0 0))))
+    (each! 1 4 (lambda ((i i64)) -> i64 (pool-args! a (with-nth pool i 0))))
+    (resize-args! a size)
+    (resize-args! a (with-nth size 0 0))
+    (resize-args! a (with-nth size 3 0))
+    (resize-args! a (with-nth size 4 0))
+    (resize-args! a (with-nth (with-nth size 1 0) 3 0))
+    (resize-args! a (list 0 1 1 1 0 0))
+    (norm-args! a (list 2 3 7))
+    (norm-args! a (list 0 3 7))
+    (norm-args! a (list 2 3 0))
+    (norm-args! a (list 0 0 1))))
+
+;; ---- Benchmark ----
+
+;; Times one call in nanoseconds.
+(def- time! ((f (fn () i64 (!io !ffi !actors !try !dyn)))) -> i64 (!io !ffi !actors !try !dyn)
+  (let ((t0 (sys-time-ns))) (f) (fx- (sys-time-ns) t0)))
+;; Best times of both arms over rounds [i, 9). The arm that goes first changes every round.
+(def- best2 ((a (fn () i64 (!io !ffi !actors !try !dyn))) (b (fn () i64 (!io !ffi !actors !try !dyn))) (i i64) (x i64)
+             (y i64))
+    -> (pair i64 i64) (!io !ffi !actors !try !dyn)
+  (if (fx= i 9) (cons x y)
+    (let* ((odd (fx= (fxand i 1) 1)) (early (if odd (time! b) 0)) (p (time! a)) (q (if odd early (time! b))))
+      (best2 a b (fx+ i 1) (min2 p x) (min2 q y)))))
+;; Formats x with two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5)))) (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Runs planes [lo, hi) of benchmark case k. Offsets come from the first plane, so each chunk has its own output and its
+;; own workspace of 8,192 elements in ws.
+(def- bench-planes! ((a Api) (k i64) (src i64) (dst i64) (ws i64) (lo i64) (hi i64)) -> i64 !ffi
+  (let* ((np (fx- hi lo)) (hw 50176) (s0 (ffi-ptr-add src (fx* (fx* lo hw) 4))) (sn (fx* np hw))
+         (w0 (ffi-ptr-add ws (fx* lo 32768)))
+         (out (bench-out k)) (d0 (ffi-ptr-add dst (fx* (fx* lo out) 4))) (dn (fx* np out))
+         (pool1 (lambda ((op i64) (kn i64) (st i64) (pad i64)) -> i64
+                  (pool-raw a (make-pool op np 224 224 kn kn st st pad pad 0) s0 sn d0 dn w0 8192)))
+         (rc (cond ((fx= k 0) (pool1 0 3 1 1)) ((fx= k 1) (pool1 0 2 2 0)) ((fx= k 2) (pool1 0 3 2 1))
+                   ((fx= k 3) (pool1 1 3 1 1))
+                   ((fx= k 4) (pool1 1 2 2 0))
+                   ((fx= k 5) (resize-raw a (make-size np 224 224 448 448 0) s0 sn d0 dn w0 8192))
+                   ((fx= k 6) (resize-raw a (make-size np 224 224 112 112 0) s0 sn d0 dn w0 8192))
+                   (t (norm-raw a 1 np hw s0 sn (ffi-ptr-add ws (fx* 4 lo)) np (ffi-ptr-add ws (fx* 4 (fx+ 32 lo))) np
+                                d0 dn)))))
+    (must! (fx= rc 0) "benchmark call rejected")))
+;; Output elements per plane of case k.
+(def- bench-out ((k i64)) -> i64
+  (cond ((or (fx= k 1) (fx= k 2) (fx= k 4) (fx= k 6)) 12544) ((fx= k 5) 200704) (t 50176)))
+
+;; Runs case k over 32 planes, reps times in each of the pool's chunks.
+(def- bench-arm! ((a Api) (pool tp/CpuPool) (k i64) (reps i64) (src i64) (out i64) (ws i64)) -> i64 (!io !ffi !actors
+                                                                                                         !try !dyn)
+  (let ((r (tp/cpu-parallel-for! pool 32 1
+             (lambda ((lo i64) (hi i64)) -> i64
+               (each! 0 reps (lambda ((_i i64)) -> i64 (bench-planes! a k src out ws lo hi)))))))
+    (must! (eq (car r) 'ok) "parallel dispatch failed")
+    (must! (equal (cdr r) (tp/cpu-pool-threads pool)) "wrong number of chunks")))
+
+;; Times case k over 32 planes of 224 x 224 for both paths. The work repeats reps times inside each chunk, because the
+;; time with eight threads includes starting them. GB/s counts each input and output element once per pass.
+(def- bench-case! ((wide Api) (scalar Api) (pool tp/CpuPool) (k i64) (label str) (src i64) (dst i64) (ref i64)
+                   (ws i64)) -> i64
+    (!io !ffi !actors !try !dyn)
+  (let* ((n 32) (width (tp/cpu-pool-threads pool)) (reps (fx* 4 width))
+         (bytes (fx* 4 (fx* n (fx+ 50176 (bench-out k)))))
+         (best (best2 (lambda () -> i64 (bench-arm! wide pool k reps src dst ws))
+                      (lambda () -> i64 (bench-arm! scalar pool k reps src ref ws)) 0 1000000000000 1000000000000))
+         (rate (lambda ((ns i64)) -> f64 (f64/ (f64 (fx* reps bytes)) (f64 ns)))) (x (rate (car best)))
+         (y (rate (cdr best))))
+    (same! (cat label " benchmark") dst (list ref) (fx* n (bench-out k)))
+    (print (cat "[BENCH] " label " " (str width) "T: " (dec2 x) " GB/s vs scalar " (dec2 y) " GB/s, " (dec2 (f64/ x y))
+                "x, " (dec2 (f64/ (f64 (car best)) (f64* (f64 reps) 1000000.0))) " ms per pass"))
+    0))
+
+;; Times the cases from k on with one pool width.
+(def- bench-width! ((wide Api) (scalar Api) (width i64) (k i64) (labels (list str)) (src i64) (dst i64) (ref i64)
+                    (ws i64)) -> i64
+    (!io !ffi !actors !try !dyn)
+  (let ((pool (tp/cpu-pool-create width)))
+    (must! (fx= (tp/cpu-pool-threads pool) width) "could not create the thread pool")
+    (bench-loop! wide scalar pool labels k src dst ref ws)
+    (tp/cpu-pool-destroy! pool)
+    0))
+
+;; Times every kernel with one and eight threads.
+(def- bench! ((wide Api) (scalar Api)) -> i64 (!io !ffi !actors !try !dyn)
+  (let* ((n (fx* 32 50176)) (m (fx* 32 200704)) (wn (fx* 32 8192)) (src (buf n)) (dst (buf m)) (ref (buf m))
+         (ws (buf wn))
+         (labels (list "MaxPool 3x3 s1 p1" "MaxPool 2x2 s2" "MaxPool 3x3 s2 p1" "AvgPool 3x3 s1 p1" "AvgPool 2x2 s2"
+                       "Resize 224->448" "Resize 224->112" "Normalize CHW")))
+    (noise! src n 1)
+    (bench-width! wide scalar 1 0 labels src dst ref ws)
+    (bench-width! wide scalar 8 0 labels src dst ref ws)
+    ;; One large element in each row must cost only the windows that hold it.
+    (each! 0 7168 (lambda ((y i64)) -> i64 (bits! src (fx+ (fx* y 224) 112) (max-bits))))
+    (bench-width! wide scalar 1 3 (list "AvgPool 3x3 s1 p1, FLT_MAX in column 112") src dst ref ws)
+    (drop! src n)
+    (drop! dst m)
+    (drop! ref m)
+    (drop! ws wn)))
+;; Times cases from k on.
+(def- bench-loop! ((wide Api) (scalar Api) (pool tp/CpuPool) (labels (list str)) (k i64) (src i64) (dst i64) (ref i64)
+                   (ws i64))
+    -> i64 (!io !ffi !actors !try !dyn)
+  (if (null labels) 0
+    (progn
+      ;; Normalize reads its mean and scale from the start of ws.
+      (each! 0 64 (lambda ((i i64)) -> i64 (f32! ws i (if (fx< i 32) 0.45 4.5))))
+      (bench-case! wide scalar pool k (car labels) src dst ref ws)
+      (bench-loop! wide scalar pool (cdr labels) (fx+ k 1) src dst ref ws))))
+
+;; Runs a call that writes out and must return 0 twenty times.
+(def- repeat! ((a Api) (out i64) (call (fn (Api i64) i64 !ffi))) -> i64 !ffi
+  (each! 0 20 (lambda ((_i i64)) -> i64 (must! (fx= (call a out) 0) "narrow call rejected"))))
+;; Times one call on many small planes with both paths, and requires the same m output elements from both.
+(def- bench-small! ((wide Api) (scalar Api) (label str) (planes i64) (m i64) (call (fn (Api i64) i64 !ffi))) -> i64
+    (!io !ffi !actors !try !dyn)
+  (let* ((dst (buf m)) (ref (buf m))
+         (best (best2 (lambda () -> i64 (repeat! wide dst call)) (lambda () -> i64 (repeat! scalar ref call)) 0
+                      1000000000000 1000000000000))
+         (ns (lambda ((t0 i64)) -> str (dec2 (f64/ (f64 t0) (f64 (fx* 20 planes)))))))
+    (print (cat "[BENCH] " label ", " (str planes) " planes 1T: " (ns (car best)) " ns/plane vs scalar "
+                (ns (cdr best)) " ns/plane, " (dec2 (f64/ (f64 (cdr best)) (f64 (car best)))) "x"))
+    (same! (cat label " benchmark") dst (list ref) m)
+    (drop! dst m)
+    (drop! ref m)))
+;; Times narrow images, where rows that cannot fill a vector must not cost more than on the scalar path.
+(def- bench-narrow! ((wide Api) (scalar Api)) -> i64 (!io !ffi !actors !try !dyn)
+  (let* ((n 65536) (src (buf n)) (ws (buf 4096))
+         (norm1 (lambda ((hw i64)) -> i64
+                  (bench-small! wide scalar (cat "Normalize 1x" (str hw)) 1024 (fx* 1024 hw)
+                                (lambda ((a Api) (dst i64)) -> i64
+                                  (norm-raw a 1 1024 hw src (fx* 1024 hw) ws 1024 (ffi-ptr-add ws 4096) 1024 dst
+                                            (fx* 1024 hw))))))
+         (resize1 (lambda ((w i64)) -> i64
+                    (bench-small! wide scalar (cat "Resize 32x" (str w) "->64x" (str w)) 32 (fx* 2048 w)
+                                  (lambda ((a Api) (dst i64)) -> i64
+                                    (resize-raw a (make-size 32 32 w 64 w 0) src (fx* 1024 w) dst (fx* 2048 w) ws
+                                                4096)))))
+         (pool1 (lambda ((op i64) (w i64)) -> i64
+                  (bench-small! wide scalar (cat (if (fx= op 0) "Max" "Avg") "Pool 3x3 s1 p1 on 8x" (str w)) 256
+                                (fx* 2048 w)
+                                (lambda ((a Api) (dst i64)) -> i64
+                                  (pool-raw a (make-pool op 256 8 w 3 3 1 1 1 1 0) src (fx* 2048 w) dst (fx* 2048 w) ws
+                                            4096))))))
+    (noise! src n 2)
+    (each! 0 4096 (lambda ((i i64)) -> i64 (f32! ws i 0.5)))
+    (norm1 1)
+    (norm1 16)
+    (norm1 32)
+    (resize1 1)
+    (resize1 15)
+    (resize1 16)
+    (pool1 0 8)
+    (pool1 1 8)
+    (pool1 0 16)
+    (pool1 1 16)
+    (drop! src n)
+    (drop! ws 4096)))
+
+;; ---- Suite ----
+
+;; Prints a PASS line with the worst error, or stops if it is not below the limit. NaN fails.
+(def- pass! ((label str) (err f64) (limit f64)) -> i64 !io
+  (must! (f64< err limit) (cat label " error " (str err) " is not below " (str limit)))
+  (print (cat "[PASS] " label ": worst error " (str err) " (limit " (str limit) ")"))
+  0)
+
+;; Runs every check on the three libraries.
+(def- check-all! ((apis (list Api))) -> i64 (!io !ffi !dyn)
+  (let ((edges (list 1 2 15 16 17 31 65)))
+    (pass! "pooling, 12 kernels"
+           (worst-of (lambda ((h i64)) -> f64 (worst-of (lambda ((w i64)) -> f64 (pool-sizes apis h w))
+                                                        (append edges (list 33 130))))
+                     (list 1 2 5 16))
+           1.0e-6)
+    (pass! "pooling with NaN and infinities" (pool-specials apis) 1.0e-6)
+    (pass! "resize" (resize-sweep apis edges (list 1 2 3 7)) 1.0e-6)
+    (pass! "resize with NaN and infinities" (resize-specials apis) 1.0e-6)
+    (pass! "normalize"
+           (worst-of (lambda ((hw i64)) -> f64
+                       (worse (worse (norm-case apis 1 3 hw nil) (norm-case apis 2 4 hw nil))
+                              (norm-case apis 1 1 hw t)))
+                     (append (list 63 64 79 80 81 129) edges))
+           1.0e-6)
+    (pass! "buffers next to unmapped pages"
+           (worst-of (lambda ((a Api)) -> f64
+                       (worst-of (lambda ((w i64)) -> f64 (worse (guard-width a w t) (guard-width a w nil))) edges))
+                     apis)
+           1.0e-6)
+    (map-apis zeros! apis)
+    (map-apis args! apis)
+    (print "[PASS] signed zeros, rejected calls, overlaps and empty work")
+    0))
+
+;; ---- CPU ----
+
+;; The answers of the CPU, or of an emulator around this process: CPUID leaf 1 ECX, leaf 7 EBX, XCR0 and the brand.
+(struct Cpu (c1 i64) (b7 i64) (xcr0 i64) (brand str))
+
+;; Queries CPUID and XGETBV with two small machine-code functions, because the kernels' own check is under test.
+;; cpuid(leaf, subleaf, out) stores EAX, EBX, ECX and EDX. xgetbv(), 32 bytes after it, returns the low half of XCR0.
+(def- cpu-query () -> Cpu !ffi
+  (let* ((page (c-sysconf 30)) (code (c-mmap 0 page 3 34 -1 0)) (out (c-malloc 64))
+         (_ (must! (not (or (= code -1) (= code 18446744073709551615) (= out 0))) "no memory for the CPU query"))
+         (_c (write-code! code 0
+                          ;; push rbx; mov r8, rdx; mov eax, edi; mov ecx, esi; cpuid; mov [r8], eax; mov [r8 + 4], ebx;
+                          ;; mov [r8 + 8], ecx; mov [r8 + 12], edx; pop rbx; ret
+                          '(83 73 137 208 137 248 137 241 15 162 65 137 0 65 137 88 4 65 137 72 8 65 137 80 12 91
+                            195)))
+         ;; xor ecx, ecx; xgetbv; ret
+         (_x (write-code! code 32 '(49 201 15 1 208 195)))
+         (_p (must! (fx= (c-mprotect code page 5) 0) "mprotect"))
+         (id (lambda ((leaf i64) (at0 i64)) -> i64
+               (call-c-fn (c-fn (i64 i64 c-ptr) -> i64) code leaf 0 (ffi-ptr-add out at0))
+               0))
+         (top (progn (id 0 0) (ffi-read-u32 out 0))) (c1 (progn (id 1 0) (ffi-read-u32 out 8)))
+         (b7 (if (fx< top 7) 0 (progn (id 7 0) (ffi-read-u32 out 4))))
+         (xcr0 (if (fx= (fxand (fxshr c1 27) 1) 0) 0
+                 (fxand (call-c-fn (c-fn () -> i64) (ffi-ptr-add code 32)) 255)))
+         (ext (progn (id 2147483648 0) (ffi-read-u32 out 0)))
+         (brand (if (fx< ext 2147483652) "unknown"
+                  (progn (id 2147483650 0) (id 2147483651 16) (id 2147483652 32)
+                         (ffi-write-i32 out 48 0)
+                         (s/trim (or (ffi-read-cstr out 49) "unknown"))))))
+    (must! (fx= (c-munmap code page) 0) "munmap")
+    (c-free out)
+    (make-cpu c1 b7 xcr0 brand)))
+;; Writes machine code bytes at p + i.
+(def- write-code! ((p i64) (i i64) (bytes (list i64))) -> i64 !ffi
+  (if (null bytes) 0 (progn (ffi-write-u8 p i (car bytes)) (write-code! p (fx+ i 1) (cdr bytes)))))
+
+;; Names of the features that (cpu-has-avx512) needs and the CPU has. zmm stands for the state that the OS must save.
+(def- cpu-flags ((c Cpu)) -> (list str)
+  (let ((bit (lambda ((word i64) (i i64) (name str)) -> (list str)
+               (if (fx= (fxand (fxshr word i) 1) 1) (list name) nil))))
+    (append (append (append (bit (cpu-c1 c) 28 "avx") (bit (cpu-c1 c) 12 "fma"))
+                    (append (bit (cpu-b7 c) 5 "avx2") (bit (cpu-b7 c) 16 "avx512f")))
+            (append (append (bit (cpu-b7 c) 17 "avx512dq") (bit (cpu-b7 c) 30 "avx512bw"))
+                    (append (bit (cpu-b7 c) 31 "avx512vl") (if (fx= (fxand (cpu-xcr0 c) 230) 230) (list "zmm") nil))))))
+;; Joins words with spaces.
+(def- words ((xs (list str))) -> str
+  (cond ((null xs) "none") ((null (cdr xs)) (car xs)) (t (cat (car xs) " " (words (cdr xs))))))
+
+;; ---- Environment ----
+
+;; Value of ALIEN_NO_AVX512 in this process, or nil if it is unset.
+(def- no-avx512 () -> (? str) !ffi
+  (let ((p (c-getenv "ALIEN_NO_AVX512"))) (if (= p 0) nil (or (ffi-read-cstr p 4096) ""))))
+;; Sets ALIEN_NO_AVX512, or removes it if v is nil.
+(def- set-no-avx512! ((v (? str))) -> i64 !ffi
+  (must! (fx= (if (stringp v) (c-setenv "ALIEN_NO_AVX512" v 1) (c-unsetenv "ALIEN_NO_AVX512")) 0) "setenv"))
+;; Loads a library under ALIEN_NO_AVX512=1 and gives the variable its old value back.
+(def- load-scalar ((so str)) -> Api !ffi
+  (let* ((old (no-avx512)) (_ (set-no-avx512! "1")) (a (load-api "scalar" so)))
+    (set-no-avx512! old)
+    a))
+;; Checks that load-scalar restores an unset, empty and nonempty variable, and then the value from the caller.
+(def- env-restored! ((so str)) -> i64 !ffi
+  (let ((old (no-avx512))
+        (try1 (lambda ((v (? str))) -> i64
+                (set-no-avx512! v)
+                (c-dlclose (api-lib (load-scalar so)))
+                (must! (equal (no-avx512) v) "ALIEN_NO_AVX512 was not restored"))))
+    (try1 nil)
+    (try1 "")
+    (try1 "0")
+    (try1 "1")
+    (set-no-avx512! old)))
+
+;; Builds, loads and checks the kernels in a scratch directory.
+(def- run-suite ((alien str) (cc (list str)) (dir str)) -> i64 (!io !exec !ffi !fs !actors !try !dyn)
+  (let* ((o1 (cat dir "/pool_o1.so")) (o2 (cat dir "/pool_o2.so")) (sc (cat dir "/pool_scalar.so"))
+         (off (equal (no-avx512) "1")) (cpu (cpu-query)) (flags (cpu-flags cpu))
+         (want (if (and (not off) (fx= (len flags) 8)) 1 0)))
+    (build! alien cc (kernel-source) nil "-O1" o1)
+    (build! alien cc (kernel-source) nil "-O2" o2)
+    (step! "copy" (list "cp" o2 sc))
+    (print "[PASS] alien-ir-verify at -O1 and -O2")
+    (let* ((a1 (load-api "-O1" o1)) (a2 (load-api "-O2" o2))
+           (_ (env-restored! sc)) (a3 (load-scalar sc)))
+      (must! (and (fx= (api-active a1) want) (fx= (api-active a2) want)
+                  (fx= (api-active a3) 0)) "a library took the wrong path")
+      (print (cond ((fx= want 1) "[PASS] dispatch: AVX-512 at -O1 and -O2, and scalar with ALIEN_NO_AVX512=1")
+                   (off "[SKIP] AVX-512 path: ALIEN_NO_AVX512=1 turns it off")
+                   (t (cat "[SKIP] AVX-512 path: CPUID reports only " (words flags)))))
+      (check-dispatch! alien cc dir)
+      (check-all! (list a1 a2 a3))
+      (quiet-all! (list a1 a2 a3))
+      (cond
+        ((fx= want 0) (print "[SKIP] benchmark: it compares the AVX-512 path with the scalar one"))
+        ((equal (sh/getenv "ALIEN_V512_POOL_BENCH") "0") (print "[SKIP] benchmark: ALIEN_V512_POOL_BENCH=0"))
+        (t (print (cat "[BENCH] CPU: " (cpu-brand cpu) "; flags: " (words flags)))
+           (print "[BENCH] Each pass covers 32 planes of 224 x 224 f32, split over the threads")
+           (bench! a2 a3)
+           (bench-narrow! a2 a3)))
+      (map-apis (lambda ((a Api)) -> i64 (c-dlclose (api-lib a))) (list a1 a2 a3))
+      (print "[PASS] simd_v512_pool")
+      0)))
+
+;; Entry point.
+(def main () -> i64 (!io !exec !ffi !fs !actors !try !dyn)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (cc (ch/cc-command)))
+    (cond
+      ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] simd_v512_pool: needs x86-64 Linux") 0)
+      ((not (sh/exec-p alien)) (print (cat "[SKIP-SUITE] simd_v512_pool: " alien " not found")) 0)
+      ((null cc) (print "[SKIP-SUITE] simd_v512_pool: C linker not found") 0)
+      (t (sh/with-temp-dir "vpool" (lambda ((dir str)) -> i64 (run-suite alien cc dir)))))))
