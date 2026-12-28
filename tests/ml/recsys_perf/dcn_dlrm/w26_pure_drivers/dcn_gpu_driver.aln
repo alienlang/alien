@@ -1,0 +1,604 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/w26_pure_drivers/dcn_gpu_driver.aln -- Host program that runs the dynamic-SMEM DCN-V2
+;;; kernels and plans of lib/ml/cuda_rank_mods/cuda_dcn_tc_dyn.aln on a CUDA GPU through the public C ABI of
+;;; libalien_ml_rt.so. m13_cr15_dcn_tc_dyn_test.aln writes the PTX files and plan manifests, then builds and runs it.
+;;;
+;;;   dcn_gpu_driver PTX_DIR PLAN_DIR               f64 parity of odd tiles and train plans, then the 16-layer benchmark
+;;;   dcn_gpu_driver PTX_DIR PLAN_DIR --sanitize    a small subset for compute-sanitizer
+;;;   dcn_gpu_driver PTX_DIR PLAN_DIR --trap-MODE   one fail-closed PTX guard, which poisons the session
+;;;   dcn_gpu_driver --self-test                    failed downloads and plan runs, and a run with too few outputs, on the CPU
+;;;                                                 backend, without a GPU
+;;;
+;;; A failed check is printed and counted, and the run goes on, so one bad tile doesn't hide the others. A failed download or
+;;; plan run, or a run with the wrong number of outputs, stops the program, because there is an output that can't be compared.
+;;; Status: 0 pass or no GPU, 1 failed checks, 2 usage.
+;;; dcn_ref_math.als computes the inputs and the reference.
+
+(import w26_pure_drivers.native_mem :only (must! alloc zalloc release release-all! same-bytes? c-text ld sto! stoi! stoh! ldi le))
+(import str :as s)
+
+(extern-c failures "drv_word" ((i i64)) -> i64)
+(extern-c set-failures "drv_word_set" ((i i64) (v i64)) -> i64)
+(extern-c libm-sqrt "sqrt" ((x f64)) -> f64)
+(extern-c ffi-create "alien_ml_ffi_create" ((backend c-str) (threads i32)) -> c-ptr)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c ffi-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c ffi-upload "alien_ml_ffi_upload" ((st c-ptr) (dt i32) (src c-ptr) (n i64) (h c-ptr)) -> i32)
+(extern-c ffi-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (n c-ptr)) -> i32)
+(extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+(extern-c ffi-exec "alien_ml_ffi_exec_cmd" ((st c-ptr) (cmd c-ptr) (n u64) (resp c-ptr) (cap u64)) -> i64)
+(extern-c ffi-plan-run "alien_ml_ffi_plan_run_handles"
+          ((st c-ptr) (pid i32) (ih c-ptr) (n-in i32) (oh c-ptr) (max-out i32) (n-out c-ptr) (flags u32)) -> i32)
+(extern-c ffi-load-ptx "alien_ml_dlpack_load_ptx"
+          ((st c-ptr) (name c-str) (bx u32) (by u32) (bz u32) (smem u32) (ptx c-ptr) (n u64) (kid c-ptr)) -> i32)
+
+(extern-c m-fill "dcn_fill" ((rng c-ptr) (is16 i64) (o c-ptr) (n i64) (scale f64)) -> i64)
+(extern-c m-fill2 "dcn_fill2" ((rng c-ptr) (is16 i64) (a c-ptr) (b c-ptr) (n i64) (sa f64) (sb f64)) -> i64)
+(extern-c m-fill4 "dcn_fill4"
+          ((rng c-ptr) (is16 i64) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (n i64) (sa f64) (sc f64)) -> i64)
+(extern-c m-fill-bias "dcn_fill_bias" ((rng c-ptr) (is16 i64) (f c-ptr) (h c-ptr) (n i64) (scale f64)) -> i64)
+(extern-c m-widen16 "dcn_widen16" ((is16 i64) (s c-ptr) (o c-ptr) (n i64)) -> i64)
+(extern-c m-widen32 "dcn_widen32" ((s c-ptr) (o c-ptr) (n i64)) -> i64)
+(extern-c m-gemm "dcn_gemm"
+          ((o c-ptr) (ni i64) (nj i64) (nk i64) (c c-ptr) (ci i64) (cj i64) (a c-ptr) (ai i64) (ak i64) (b c-ptr) (bj i64)
+           (bk i64)) -> i64)
+(extern-c m-mul "dcn_mul" ((o c-ptr) (a c-ptr) (b c-ptr) (n i64)) -> i64)
+(extern-c m-muladd "dcn_muladd" ((o c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (n i64)) -> i64)
+(extern-c m-add-row "dcn_add_row" ((x c-ptr) (r c-ptr) (ni i64) (nj i64)) -> i64)
+(extern-c m-add "dcn_add" ((x c-ptr) (y c-ptr) (n i64)) -> i64)
+(extern-c m-col-sum "dcn_col_sum" ((o c-ptr) (x c-ptr) (ni i64) (nj i64)) -> i64)
+(extern-c m-max-err "dcn_max_err" ((a c-ptr) (b c-ptr) (n i64)) -> f64)
+
+;; ---------------------------------------------------------------------------
+;; Checks and runtime calls
+;; ---------------------------------------------------------------------------
+
+;; Prints and counts a failure. Word 0 of host_words.als holds the count.
+(def- fail! ((msg str)) -> bool (!io !ffi)
+  (print-err (cat "[FAIL] " msg))
+  (set-failures 0 (fx+ (failures 0) 1))
+  nil)
+(def- last-error () -> str !ffi (let ((m (ffi-read-cstr (ffi-last-error) 4096))) (if (null m) "" m)))
+(def- chk! ((ok bool) (msg str)) -> bool (!io !ffi) (if ok t (fail! (cat msg " (err=" (last-error) ")"))))
+
+;; Stops the program when a call that fills an output fails, so nothing reads the unwritten output.
+(def- need! ((ok bool) (msg str)) -> bool !ffi (if ok t (error (cat "[FAIL] " msg " (err=" (last-error) ")"))))
+
+;; Element type: 16-bit kind for the math leaves (1 for F16, 0 for BF16), runtime dtype code and name.
+(struct Dt (is16 i64) (code i64) (name str))
+(def- f16 () -> Dt (make-dt 1 7 "f16"))
+(def- bf16 () -> Dt (make-dt 0 8 "bf16"))
+(def- f32-code () -> i64 0)
+
+;; Uploads n elements and returns the handle, 0 on failure.
+(def- upload! ((st int) (code i64) (p int) (n i64) (msg str)) -> int (!io !ffi)
+  (let* ((h (zalloc 8)) (rc (ffi-upload st code p n h)) (v (ld h 0))) (release h) (chk! (fx= rc 0) msg) v))
+
+;; Downloads exactly n bytes of handle h to a new block. A failed download frees the block and stops the program.
+(def- download! ((st int) (h int) (n i64) (msg str)) -> int !ffi
+  (let* ((p (alloc n)) (got (zalloc 8)) (rc (ffi-download st h p n got)) (ok (and (fx= rc 0) (= (ld got 0) n))))
+    (release got)
+    (if ok p (progn (release p) (need! nil msg) 0))))
+(def- free-handles! ((st int) (hs (list int))) -> bool !ffi
+  (if (null hs) t (progn (ffi-free st (car hs)) (free-handles! st (cdr hs)))))
+
+;; Runs one text command and returns the reply; empty when there is none.
+(def- exec! ((st int) (cmd str)) -> str !ffi
+  (let* ((c (c-text cmd)) (resp (alloc 4096)) (n (ffi-exec st c (len cmd) resp 4095))
+         (r (if (fx> n 0) (ffi-read-str resp n) "")))
+    (release-all! (list c resp))
+    r))
+(def- ok-reply? ((r str)) -> bool (s/starts-with r "OK "))
+
+;; Loads kernel kname with block width bx from its PTX file and returns the kernel id, -1 without a file.
+(def- load-kernel! ((st int) (dir str) (kname str) (bx i64)) -> i64 (!io !ffi !fs-ro)
+  (let ((path (cat dir "/" kname ".ptx")))
+    (if (not (s-file? path)) (progn (chk! nil path) -1)
+      (let* ((ptx (read-file path)) (p (c-text ptx)) (kid (zalloc 4)) (rc (ffi-load-ptx st kname bx 1 1 0 p (len ptx) kid))
+             (k (ldi kid 0)))
+        (release-all! (list p kid))
+        (chk! (and (fx= rc 0) (fx> k 0)) kname)
+        k))))
+(def- s-file? ((path str)) -> bool !fs-ro (not (null (sys-stat path))))
+
+;; The integer at the start of text from i, after blanks.
+(def- int-at ((x str) (i i64)) -> i64
+  (cond ((fx>= i (len x)) 0) ((fx= (byte x i) 32) (int-at x (fx+ i 1))) (t (digits-at x i 0))))
+(def- digits-at ((x str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len x)) (fx>= (byte x i) 48) (fx<= (byte x i) 57))
+      (digits-at x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48))) acc))
+
+;; ---------------------------------------------------------------------------
+;; Plan manifests
+;; ---------------------------------------------------------------------------
+
+;; Loads the nk kernels named by the manifest lines "id name block" and returns (id . kernel id) pairs with the lines after them.
+(def- load-kernels! ((st int) (pdir str) (nk i64) (ls (list str)) (acc (list (pair i64 i64)))) ->
+  (pair (list (pair i64 i64)) (list str))
+  (!io !ffi !fs-ro)
+  (if (or (fx<= nk 0) (null ls)) (progn (chk! (fx= nk 0) "manifest kmap") (cons acc ls))
+    (let ((w (s/split-ws (car ls))))
+      (if (not (fx= (length w) 3)) (progn (chk! nil "manifest kmap") (cons acc ls))
+        (load-kernels! st pdir (fx- nk 1) (cdr ls)
+                       (cons (cons (int-at (nth 0 w) 0) (load-kernel! st pdir (nth 1 w) (int-at (nth 2 w) 0))) acc))))))
+(def- kernel-of ((id i64) (ks (list (pair i64 i64)))) -> i64
+  (cond ((null ks) -1) ((fx= (car (car ks)) id) (cdr (car ks))) (t (kernel-of id (cdr ks)))))
+
+;; Plan lines with every placeholder kernel id replaced by the loaded one. Blank lines are dropped.
+(def- plan-lines! ((ls (list str)) (ks (list (pair i64 i64))) (acc (list str))) -> (list str) (!io !ffi)
+  (if (null ls) (reverse acc)
+    (let ((ln (car ls)))
+      (cond
+        ((fx= (len ln) 0) (plan-lines! (cdr ls) ks acc))
+        ((s/starts-with ln "KERNEL_LAUNCH ")
+         (let* ((sp (string-find ln " " 14)) (e (if (fx< sp 0) (len ln) sp)) (rid (kernel-of (int-at ln 14) ks)))
+           (chk! (fx> rid 0) "manifest kid map")
+           (plan-lines! (cdr ls) ks (cons (cat "KERNEL_LAUNCH " (str rid) (sub ln e (len ln))) acc))))
+        (t (plan-lines! (cdr ls) ks (cons ln acc)))))))
+
+;; Creates the plan that manifest mpath holds, as compiled by dcn-tc-dyn-plan-compile!, and returns its id.
+(def- create-plan! ((st int) (pdir str) (mpath str)) -> i64 (!io !ffi !fs-ro)
+  (if (not (s-file? mpath)) (progn (chk! nil mpath) -1)
+    (let ((ls (s/split-lines (read-file mpath))))
+      (chk! (and (fx>= (length ls) 5) (s/starts-with (nth 0 ls) "INPUTS ") (s/starts-with (nth 1 ls) "OUTPUTS ")
+                 (s/starts-with (nth 2 ls) "NOPS ") (s/starts-with (nth 3 ls) "NKERNELS ")) "manifest header")
+      (let* ((r (load-kernels! st pdir (int-at (nth 3 ls) 9) (cdr (cdr (cdr (cdr ls)))) nil)) (rest (cdr r)))
+        (chk! (and (not (null rest)) (s/starts-with (car rest) "LINES")) "manifest LINES")
+        (let ((reply (exec! st (cat "PLAN_CREATE_INLINE "
+                                    (string-join (append (list (nth 0 ls) (nth 1 ls) (nth 2 ls))
+                                                         (plan-lines! (cdr rest) (car r) nil)) ";")))))
+          (chk! (ok-reply? reply) (cat mpath ": " reply))
+          (int-at reply 5))))))
+(def- free-plan! ((st int) (pid i64)) -> str !ffi (exec! st (cat "PLAN_FREE " (str pid))))
+
+;; ---------------------------------------------------------------------------
+;; One forward tile against the f64 reference
+;; ---------------------------------------------------------------------------
+
+;; A cell with the seed of a random stream.
+(def- seed-cell ((v int)) -> int !ffi (sto! (alloc 8) 0 v))
+
+;; Exact f64 copy of n 16-bit values.
+(def- wide16 ((dt Dt) (p int) (n i64)) -> int !ffi (let ((o (alloc (fx* n 8)))) (m-widen16 (dt-is16 dt) p o n) o))
+(def- wide32 ((p int) (n i64)) -> int !ffi (let ((o (alloc (fx* n 8)))) (m-widen32 p o n) o))
+
+;; Reference X0 * (A * B' + bias) + R of an m by n tile in f64. B is n by k when tb holds, otherwise k by n.
+(def- tile-ref ((tb bool) (m i64) (n i64) (k i64) (a int) (b int) (bias int) (x0 int) (r int)) -> int !ffi
+  (let ((o (alloc (fx* (fx* m n) 8))) (z (zalloc 8)))
+    (if tb (m-gemm o m n k z 0 0 a k 1 b k 1) (m-gemm o m n k z 0 0 a k 1 b 1 n))
+    (m-add-row o bias m n)
+    (m-muladd o x0 o r (fx* m n))
+    (release z)
+    o))
+
+;; Launches forward kernel kid on a random m by n tile with depth k and compares it with the reference.
+(def- check-tile! ((st int) (kid i64) (dt Dt) (tb bool) (b16 bool) (m i64) (n i64) (k i64)) -> bool (!io !ffi)
+  (let* ((is16 (dt-is16 dt)) (name (dt-name dt)) (na (fx* m k)) (nb (fx* n k)) (no (fx* m n))
+         (rng (seed-cell (fx+ (fx+ (fx* m 131) (fx+ (fx* n 17) (fx* k 7))) (fx+ (fx+ (fx* is16 3) (if tb 5 0)) 1))))
+         (a (alloc (fx* na 2))) (b (alloc (fx* nb 2))) (x0 (alloc (fx* no 2))) (r (alloc (fx* no 2))) (o (zalloc (fx* no 2)))
+         (f (alloc (fx* n 4))) (h (alloc (fx* n 2))) (sc (f64/ 0.5 (libm-sqrt (f64 k)))) (code (dt-code dt)))
+    (m-fill rng is16 a na sc)
+    (m-fill rng is16 b nb sc)
+    (m-fill2 rng is16 x0 r no 0.5 0.5)
+    (m-fill-bias rng is16 f h n 0.25)
+    (let* ((ha (upload! st code a na "up A")) (hb (upload! st code b nb "up B"))
+           (hc (if b16 (upload! st code h n "up b16") (upload! st (f32-code) f n "up bf32")))
+           (hx (upload! st code x0 no "up X0")) (hr (upload! st code r no "up R")) (ho (upload! st code o no "up O"))
+           (gx (fx* (fx/ (fx+ m 127) 128) (fx/ (fx+ n 127) 128))) (rd (lambda ((v int)) -> str (cat " r:" name ":" (str v))))
+           (cmd (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " 1 1 128 1 1 0 9" (rd ha) (rd hb) " r:" (if b16 name "f32") ":"
+                     (str hc) (rd hx) (rd hr)
+                     " w:" name ":" (str ho) " s:u32:" (str m) " s:u32:" (str n) " s:u32:" (str k) " smem=65536")))
+      (chk! (ok-reply? (exec! st cmd)) cmd)
+      (let* ((y (download! st ho (fx* no 2) "dl O"))
+             (wa (wide16 dt a na)) (wb (wide16 dt b nb)) (wc (if b16 (wide16 dt h n) (wide32 f n))) (wx (wide16 dt x0 no))
+             (wr (wide16 dt r no))
+             (ref (tile-ref tb m n k wa wb wc wx wr)) (got (wide16 dt y no)) (err (m-max-err got ref no))
+             (tol (if (fx= is16 1) 8.0e-3 2.5e-2)))
+        (if (le err tol) t
+          (fail! (cat "tile M=" (str m) " N=" (str n) " K=" (str k) " dt=" name " tb=" (if tb "1" "0") " max_err=" (str err)
+                      " > " (str tol))))
+        (release-all! (list y wa wb wc wx wr ref got)))
+      (free-handles! st (list ha hb hc hx hr ho)))
+    (release-all! (list rng a b x0 r o f h))))
+
+;; The four forward kernels that the tile tests launch: BF16 and F16, each with B stored N by K and K by N.
+(struct Fwd (bf-nk i64) (bf-kn i64) (f-nk i64) (f-kn i64))
+
+;; Small tiles with partial blocks at every depth of ks.
+(def- tiles-ks! ((st int) (w Fwd) (ks (list i64))) -> bool (!io !ffi)
+  (if (null ks) t
+    (let ((k (car ks)))
+      (check-tile! st (fwd-bf-nk w) (bf16) t nil 17 24 k)
+      (check-tile! st (fwd-bf-kn w) (bf16) nil t 129 136 k)
+      (check-tile! st (fwd-f-nk w) (f16) t nil 127 120 k)
+      (check-tile! st (fwd-f-kn w) (f16) nil t 1 16 k)
+      (tiles-ks! st w (cdr ks)))))
+
+;; All four kernels on an m by n tile.
+(def- tiles-all! ((st int) (w Fwd) (m i64) (n i64) (k i64)) -> bool (!io !ffi)
+  (check-tile! st (fwd-bf-nk w) (bf16) t nil m n k)
+  (check-tile! st (fwd-bf-kn w) (bf16) nil t m n k)
+  (check-tile! st (fwd-f-nk w) (f16) t nil m n k)
+  (check-tile! st (fwd-f-kn w) (f16) nil t m n k))
+
+;; Depths that aren't a multiple of the 32-wide stage, on more than one tile.
+(def- tiles-fast! ((st int) (w Fwd) (ks (list i64))) -> bool (!io !ffi)
+  (if (null ks) t
+    (progn (tiles-all! st w 256 264 (car ks)) (tiles-all! st w 257 256 (car ks)) (tiles-fast! st w (cdr ks)))))
+
+;; Odd, partial and deep tiles.
+(def- test-odd-tiles! ((st int) (pdir str)) -> bool (!io !ffi !fs-ro)
+  (let ((w (make-fwd (load-kernel! st pdir "alien_dcn_tc_dyn_fwd_bf16_nk_bf32" 128)
+                     (load-kernel! st pdir "alien_dcn_tc_dyn_fwd_bf16_kn_bbf16" 128)
+                     (load-kernel! st pdir "alien_dcn_tc_dyn_fwd_f16_nk_bf32" 128)
+                     (load-kernel! st pdir "alien_dcn_tc_dyn_fwd_f16_kn_bf16" 128))))
+    (tiles-ks! st w (list 8 16 24 32 40 48 64 96 128 160 192 224 232 256 264))
+    (check-tile! st (fwd-bf-nk w) (bf16) t nil 7 8 264)
+    (check-tile! st (fwd-f-nk w) (f16) t nil 129 136 256)
+    (tiles-fast! st w (list 360 520 1032))
+    (print (cat "[OK] odd_partial_and_kfast_tiles (M in {1,7,17,127,129,256,257}, N in {8,16,24,120,136,256,264}, "
+                "K in {8..264,360,520,1032}, bf16+f16, W_nk+W_kn)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Fail-closed PTX guards
+;; ---------------------------------------------------------------------------
+
+;; A valid launch must work, and the invalid one must reach the PTX trap (CUDA error 719) and poison the session. A refusal
+;; by the host would not prove the guard. Returns the exit status.
+(def- trap-case! ((st int) (mode str) (ok-cmd str) (bad-cmd str) (hout int)) -> i64 (!io !ffi)
+  (let* ((buf (alloc 512)) (n (zalloc 8)) (r1 (exec! st ok-cmd))
+         (bad! (lambda ((msg str)) -> i64 (fail! (cat "trap " mode ": " msg)) 1))
+         (rc (cond
+               ((not (ok-reply? r1)) (bad! (cat "control failed: " r1)))
+               ((not (and (fx= (ffi-download st hout buf 512 n) 0) (= (ld n 0) 512)))
+                (bad! (cat "control download failed (err=" (last-error) ")")))
+               (t (let ((r2 (exec! st bad-cmd)))
+                    (cond
+                      ((ok-reply? r2) (bad! (cat "guard unexpectedly succeeded: " r2)))
+                      ((or (s/contains r2 "ERR_ALIAS_VIOLATION") (s/contains r2 "ERR_TOO_LARGE"))
+                       (bad! (cat "guard rejected by host instead of PTX trap: " r2)))
+                      ((not (and (s/contains r2 "719") (s/contains r2 "ERR_SESSION_POISONED")))
+                       (bad! (cat "guard expected ERR_SESSION_POISONED + 719, got: " r2)))
+                      ((fx= (ffi-download st hout buf 512 n) 0) (bad! "download succeeded after poison"))
+                      (t (print (cat "[OK] fail_closed_trap (" mode
+                                     "): control OK, invalid launch trapped (719 / ERR_SESSION_POISONED)")) 0)))))))
+    (release-all! (list buf n))
+    rc))
+
+;; Launch of kernel kid with grid gx and block bx over 16-bit read operands rs, then the tail.
+(def- launch ((kid i64) (gx i64) (bx i64) (nargs i64) (ops (list str)) (dims (list i64)) (tail str)) -> str
+  (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " 1 1 " (str bx) " 1 1 0 " (str nargs) " " (string-join ops " ") (dim-args dims)
+       tail))
+(def- dim-args ((ds (list i64))) -> str (if (null ds) "" (cat " s:u32:" (str (car ds)) (dim-args (cdr ds)))))
+
+;; One guard mode: fast (short slice), fast-smem, fast-ntid, fast-grid, gen (short slice) or prep (short slice).
+(def- test-trap! ((st int) (pdir str) (mode str)) -> i64 (!io !ffi !fs-ro)
+  (let* ((z (zalloc 512)) (fz (zalloc 64)) (up (lambda ((i str)) -> int (upload! st 8 z 256 (cat "trap up " i))))
+         (h0 (up "0")) (h1 (up "1")) (h2 (upload! st (f32-code) fz 16 "trap up 2")) (h3 (up "3")) (h4 (up "4")) (h5 (up "5"))
+         (h6 (up "6"))
+         (rd (lambda ((h int)) -> str (cat "r:bf16:" (str h)))) (wr (lambda ((h int)) -> str (cat "w:bf16:" (str h))))
+         (bias (cat "r:f32:" (str h2)))
+         (rc (cond
+               ((s/starts-with mode "fast")
+                (let* ((name "alien_dcn_tc_dyn_fwd_bf16_nk_bf32") (kid (load-kernel! st pdir name 128))
+                       (ops (list (rd h0) (rd h1) bias (rd h3) (rd h4) (wr h5))) (d16 (list 16 16 16)))
+                  (trap-case! st mode (launch kid 1 128 9 ops d16 " smem=65536")
+                              (cond
+                                ((equal mode "fast-smem") (launch kid 1 128 9 ops d16 " smem=32768"))
+                                ((equal mode "fast-ntid") (launch (load-kernel! st pdir name 64) 1 64 9 ops d16 " smem=65536"))
+                                ((equal mode "fast-grid") (launch kid 2 128 9 ops d16 " smem=65536"))
+                                (t (launch kid 1 128 9 ops (list 32 16 16) " smem=65536")))
+                              h5)))
+               ((equal mode "gen")
+                (let* ((kid (load-kernel! st pdir "alien_dcn_tc_dyn_gen_fwd_bf16_nk_bf32_tr" 256))
+                       (short (upload! st 8 z 16 "trap up short"))
+                       (ops (lambda ((h int)) -> (list str) (list (rd h) (rd h1) bias (rd h3) (rd h4) (wr h5) (wr h6))))
+                       (d (list 16 13 13)))
+                  (trap-case! st mode (launch kid 1 256 10 (ops h0) d "") (launch kid 1 256 10 (ops short) d "") h5)))
+               (t
+                (let* ((kid (load-kernel! st pdir "alien_dcn_tc_dyn_bwd_prep_bf16_set_v8" 256))
+                       (ops (list (rd h0) (rd h1) (rd h3) (wr h4) (wr h5) (cat "w:f32:" (str h2)))))
+                  (trap-case! st mode (launch kid 1 256 8 ops (list 16 16) "") (launch kid 1 256 8 ops (list 32 16) "") h4))))))
+    (release-all! (list z fz))
+    rc))
+
+;; ---------------------------------------------------------------------------
+;; Compiled train plans against the f64 reference
+;; ---------------------------------------------------------------------------
+
+;; Shape and layout of one plan: rows, width, layers, B stored transposed, 16-bit bias.
+(struct Cfg (dt Dt) (tb bool) (b16 bool) (nb i64) (nd i64) (nl i64))
+
+;; One cross layer: weight, f32 bias and 16-bit bias on the host, then the weight and bias handles.
+(struct Layer (w int) (f int) (h int) (hw int) (hb int))
+
+;; Seeded layers from l on.
+(def- make-layers! ((st int) (c Cfg) (rng int) (l i64)) -> (list Layer) (!io !ffi)
+  (if (fx= l (cfg-nl c)) nil
+    (let* ((d (cfg-nd c)) (nn (fx* d d)) (dt (cfg-dt c)) (w (alloc (fx* nn 2))) (f (alloc (fx* d 4))) (h (alloc (fx* d 2))))
+      (m-fill rng (dt-is16 dt) w nn (f64/ 0.3 (libm-sqrt (f64 d))))
+      (m-fill-bias rng (dt-is16 dt) f h d 0.1)
+      (let* ((hw (upload! st (dt-code dt) w nn "up W"))
+             (hb (if (cfg-b16 c) (upload! st (dt-code dt) h d "up b16") (upload! st (f32-code) f d "up bf32"))))
+        (cons (make-layer w f h hw hb) (make-layers! st c rng (fx+ l 1)))))))
+
+;; Reference activations: for each layer the input x, the product yb = x * W' + bias, and the widened weight. The last entry
+;; of the forward pass is the output, returned first.
+(struct Act (x int) (yb int) (w int))
+(def- forward ((c Cfg) (x0 int) (x int) (ls (list Layer)) (acc (list Act))) -> (pair int (list Act)) !ffi
+  (if (null ls) (cons x acc)
+    (let* ((b (cfg-nb c)) (d (cfg-nd c)) (n (fx* b d)) (l (car ls)) (w (wide16 (cfg-dt c) (layer-w l) (fx* d d)))
+           (bias (if (cfg-b16 c) (wide16 (cfg-dt c) (layer-h l) d) (wide32 (layer-f l) d))) (yb (alloc (fx* n 8)))
+           (y (alloc (fx* n 8))))
+      (if (cfg-tb c) (m-gemm yb b d d bias 0 1 x d 1 w d 1) (m-gemm yb b d d bias 0 1 x d 1 w 1 d))
+      (m-muladd y x0 yb x n)
+      (release bias)
+      (forward c x0 y (cdr ls) (cons (make-act x yb w) acc)))))
+
+;; Largest error of 16-bit output h against ref, after downloading n elements.
+(def- err16! ((st int) (c Cfg) (h int) (ref int) (n i64) (msg str)) -> f64 !ffi
+  (let* ((p (download! st h (fx* n 2) msg)) (g (wide16 (cfg-dt c) p n)) (e (m-max-err g ref n))) (release-all! (list p g)) e))
+(def- err32! ((st int) (h int) (ref int) (n i64) (msg str)) -> f64 !ffi
+  (let* ((p (download! st h (fx* n 4) msg)) (g (wide32 p n)) (e (m-max-err g ref n))) (release-all! (list p g)) e))
+(def- worst ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Errors of one backward sweep: weight gradients, bias gradients and the final gradient of x0.
+(struct Errs (dw f64) (db f64) (dx0 f64))
+
+;; Backward reference from the last layer down. g is the gradient of the layer output and is freed; dx0 collects the gradient
+;; that reaches x0 through the products. acts lists the layers in the same order.
+(def- backward! ((st int) (c Cfg) (oh int) (l i64) (acts (list Act)) (x0 int) (g int) (dx0 int) (e Errs)) -> Errs (!io !ffi)
+  (let* ((b (cfg-nb c)) (d (cfg-nd c)) (n (fx* b d)))
+    (if (null acts)
+      (progn (m-add dx0 g n)
+             (let ((r (make-errs (errs-dw e) (errs-db e) (err16! st c (ld oh 8) dx0 n "dl dx0")))) (release g) r))
+      (let* ((a (car acts)) (dy (alloc (fx* n 8))) (db (zalloc (fx* d 8))) (dw (alloc (fx* (fx* d d) 8))) (z (zalloc 8))
+             (gp (alloc (fx* n 8))) (x (act-x a))
+             (at (fx+ 16 (fx* l 16))))
+        (m-mul dy g x0 n)
+        (m-muladd dx0 g (act-yb a) dx0 n)
+        (m-col-sum db dy b d)
+        (if (cfg-tb c) (m-gemm dw d d b z 0 0 dy 1 d x 1 d) (m-gemm dw d d b z 0 0 x 1 d dy 1 d))
+        (if (cfg-tb c) (m-gemm gp b d d g d 1 dy d 1 (act-w a) 1 d) (m-gemm gp b d d g d 1 dy d 1 (act-w a) d 1))
+        (let ((e2 (make-errs (worst (err16! st c (ld oh at) dw (fx* d d) "dl dw") (errs-dw e))
+                             (worst (err32! st (ld oh (fx+ at 8)) db d "dl db") (errs-db e)) 0.0)))
+          (release-all! (list dy db dw z g))
+          (backward! st c oh (fx- l 1) (cdr acts) x0 gp dx0 e2))))))
+(def- free-acts! ((as (list Act)) (keep int)) -> bool !ffi
+  (if (null as) t
+    (progn (if (not (= (act-x (car as)) keep)) (release (act-x (car as))) t)
+           (release-all! (list (act-yb (car as)) (act-w (car as))))
+           (free-acts! (cdr as) keep))))
+
+;; Compares the outputs of one run with the reference for input x and output gradient gin.
+(def- verify-run! ((st int) (c Cfg) (ls (list Layer)) (x int) (gin int) (oh int) (tag str)) -> bool (!io !ffi)
+  (let* ((n (fx* (cfg-nb c) (cfg-nd c))) (x0 (wide16 (cfg-dt c) x n)) (fw (forward c x0 x0 ls nil))
+         (e-out (err16! st c (ld oh 0) (car fw) n "dl out")) (dx0 (zalloc (fx* n 8)))
+         (e (backward! st c oh (fx- (cfg-nl c) 1) (cdr fw) x0 (wide16 (cfg-dt c) gin n) dx0 (make-errs 0.0 0.0 0.0)))
+         (tol (if (fx= (dt-is16 (cfg-dt c)) 1) 1.5e-2 4.5e-2)))
+    (if (and (le e-out tol) (le (errs-dx0 e) tol) (le (errs-dw e) tol) (le (errs-db e) (f64* tol 4.0))) t
+      (fail! (cat tag ": e_out=" (str e-out) " e_dx0=" (str (errs-dx0 e)) " e_dw=" (str (errs-dw e)) " e_db=" (str (errs-db e))
+                  " (tol=" (str tol) ")")))
+    (free-acts! (cdr fw) x0)
+    (release-all! (list (car fw) x0 dx0))))
+
+;; Stores the inputs of a plan: x0, the output gradient, then weight and bias of each layer.
+(def- put-layers! ((ih int) (o i64) (ls (list Layer))) -> int !ffi
+  (if (null ls) ih (progn (sto! ih o (layer-hw (car ls))) (sto! ih (fx+ o 8) (layer-hb (car ls)))
+                     (put-layers! ih (fx+ o 16) (cdr ls)))))
+;; Runs plan pid once. The run must succeed and write exactly n-out handles to oh, because the callers then read and free that
+;; many. The count starts at -1, so a run that doesn't store it stops the program too.
+(def- plan-run! ((st int) (pid i64) (ih int) (n-in i64) (oh int) (n-out i64) (nout int) (msg str)) -> bool !ffi
+  (stoi! nout 0 -1)
+  (need! (fx= (ffi-plan-run st pid ih n-in oh n-out nout 0) 0) msg)
+  (need! (fx= (ldi nout 0) n-out) (cat msg ": " (str (ldi nout 0)) " outputs instead of " (str n-out))))
+(def- handles ((oh int) (i i64) (n i64)) -> (list int) !ffi
+  (if (fx>= i n) nil (cons (ld oh (fx* i 8)) (handles oh (fx+ i 1) n))))
+
+;; Two runs on the same input must agree: byte for byte, or within 1e-4 for the f32 bias gradients at odd places from 3 on.
+(def- same-runs! ((st int) (c Cfg) (a int) (b int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx= i n) t
+    (let* ((d (cfg-nd c)) (bias (and (fx>= i 3) (fx= (fxand i 1) 1)))
+           (bytes (cond ((fx< i 2) (fx* (fx* (cfg-nb c) d) 2)) (bias (fx* d 4)) (t (fx* (fx* d d) 2))))
+           (what (cond ((fx= i 0) "out") ((fx= i 1) "dx0") (bias "db replay") (t "dw")))
+           (p (download! st (ld a (fx* i 8)) bytes (cat "dl A1 " what)))
+           (q (download! st (ld b (fx* i 8)) bytes (cat "dl A2 " what))))
+      (chk! (if bias (f32s-near? p q 0 d) (same-bytes? p q bytes)) (cat "A2 == A1 " what))
+      (release-all! (list p q))
+      (same-runs! st c a b (fx+ i 1) n))))
+(def- f32s-near? ((p int) (q int) (i i64) (n i64)) -> bool !ffi
+  (or (fx= i n)
+      (let ((d (f64- (ffi-read-f32 p (fx* i 4)) (ffi-read-f32 q (fx* i 4)))))
+        (and (le d 1.0e-4) (le -1.0e-4 d) (f32s-near? p q (fx+ i 1) n)))))
+(def- free-layers! ((st int) (ls (list Layer))) -> bool !ffi
+  (if (null ls) t
+    (let ((l (car ls))) (free-handles! st (list (layer-hw l) (layer-hb l)))
+      (release-all! (list (layer-w l) (layer-f l) (layer-h l))) (free-layers! st (cdr ls)))))
+
+;; Runs a compiled train plan on input A, input B and A again. A and B are checked against the reference, and the second A
+;; must repeat the first, so a CUDA Graph replay that keeps old inputs fails.
+(def- test-train-plan! ((st int) (pdir str) (mpath str) (c Cfg)) -> bool (!io !ffi !fs-ro)
+  (let* ((pid (create-plan! st pdir mpath)) (dt (cfg-dt c)) (code (dt-code dt)) (nio (fx+ 2 (fx* 2 (cfg-nl c))))
+         (n (fx* (cfg-nb c) (cfg-nd c)))
+         (rng (seed-cell (u64+ 11400714819323198485
+                               (fx+ (fx+ (fx* (dt-is16 dt) 17) (if (cfg-tb c) 31 0))
+                                    (fx+ (fx* (cfg-nd c) 13) (if (cfg-b16 c) 7 0))))))
+         (xa (alloc (fx* n 2))) (xb (alloc (fx* n 2))) (ga (alloc (fx* n 2))) (gb (alloc (fx* n 2))))
+    (m-fill4 rng (dt-is16 dt) xa xb ga gb n 0.4 0.3)
+    (let* ((hxa (upload! st code xa n "up x0A")) (hxb (upload! st code xb n "up x0B")) (hga (upload! st code ga n "up gA"))
+           (hgb (upload! st code gb n "up gB"))
+           (ls (make-layers! st c rng 0)) (ia (alloc (fx* nio 8))) (ib (alloc (fx* nio 8)))
+           (o1 (alloc (fx* nio 8))) (ob (alloc (fx* nio 8))) (o2 (alloc (fx* nio 8))) (nout (zalloc 4)))
+      (put-layers! (sto! (sto! ia 0 hxa) 8 hga) 16 ls)
+      (put-layers! (sto! (sto! ib 0 hxb) 8 hgb) 16 ls)
+      (plan-run! st pid ia nio o1 nio nout "run A1")
+      (plan-run! st pid ib nio ob nio nout "run B")
+      (plan-run! st pid ia nio o2 nio nout "run A2")
+      (verify-run! st c ls xa ga o1 "run A1")
+      (verify-run! st c ls xb gb ob "run B")
+      (same-runs! st c o1 o2 0 nio)
+      (print (cat "[OK] compiled_train_plan (" (dt-name dt) " tb=" (if (cfg-tb c) "1" "0") " b16=" (if (cfg-b16 c) "1" "0")
+                  " B=" (str (cfg-nb c))
+                  " D=" (str (cfg-nd c)) " L=" (str (cfg-nl c)) "): A1+B FP64 OK, A2==A1 OK"))
+      (free-handles! st (append (handles o1 0 nio) (append (handles ob 0 nio) (handles o2 0 nio))))
+      (free-plan! st pid)
+      (free-handles! st (list hxa hxb hga hgb))
+      (free-layers! st ls)
+      (release-all! (list rng xa xb ga gb ia ib o1 ob o2 nout)))))
+
+;; ---------------------------------------------------------------------------
+;; 16-layer benchmark
+;; ---------------------------------------------------------------------------
+
+;; Weight and bias handles of n random layers of width d.
+(def- bench-layers! ((st int) (dt Dt) (rng int) (d i64) (n i64) (w int) (f int) (h int)) -> (list int) (!io !ffi)
+  (if (fx= n 0) nil
+    (progn
+      (m-fill rng (dt-is16 dt) w (fx* d d) (f64/ 1.0 (libm-sqrt (f64 d))))
+      (m-fill-bias rng (dt-is16 dt) f h d 0.05)
+      (let* ((hw (upload! st (dt-code dt) w (fx* d d) "bench up W")) (hb (upload! st (f32-code) f d "bench up b")))
+        (cons hw (cons hb (bench-layers! st dt rng d (fx- n 1) w f h)))))))
+
+;; Runs the plan n times and frees its outputs. Returns the times in ns, newest first.
+(def- timed-runs! ((st int) (pid i64) (ih int) (n-in i64) (oh int) (n-out i64) (nout int) (n i64) (msg str) (acc (list i64))) ->
+  (list i64) (!io !ffi)
+  (if (fx= n 0) acc
+    (let ((t0 (sys-time-ns)))
+      (plan-run! st pid ih n-in oh n-out nout msg)
+      (let ((dt (fx- (sys-time-ns) t0)))
+        (free-handles! st (handles oh 0 (ldi nout 0)))
+        (timed-runs! st pid ih n-in oh n-out nout (fx- n 1) msg (cons dt acc))))))
+
+;; The k-th smallest of xs, counting from 0.
+(def- kth ((xs (list i64)) (k i64)) -> i64
+  (let ((m (min-of (cdr xs) (car xs)))) (if (fx= k 0) m (kth (drop-one xs m) (fx- k 1)))))
+(def- min-of ((xs (list i64)) (m i64)) -> i64 (cond ((null xs) m) ((fx< (car xs) m) (min-of (cdr xs) (car xs)))
+                                                    (t (min-of (cdr xs) m))))
+(def- drop-one ((xs (list i64)) (v i64)) -> (list i64) (if (fx= (car xs) v) (cdr xs) (cons (car xs) (drop-one (cdr xs) v))))
+
+;; Median time in microseconds of 15 runs after some warmup runs of the plan in mpath over handles hs.
+(def- bench-plan! ((st int) (pdir str) (mpath str) (hs (list int)) (n-out i64) (warm i64) (tag str)) -> f64 (!io !ffi !fs-ro)
+  (let* ((pid (create-plan! st pdir mpath)) (n-in (length hs)) (ih (alloc (fx* n-in 8))) (oh (alloc (fx* n-out 8)))
+         (nout (zalloc 4)))
+    (put-handles! ih hs 0)
+    (timed-runs! st pid ih n-in oh n-out nout warm (cat tag " warm") nil)
+    (let ((us (f64/ (f64 (kth (timed-runs! st pid ih n-in oh n-out nout 15 (cat tag " run") nil) 7)) 1000.0)))
+      (free-plan! st pid)
+      (release-all! (list ih oh nout))
+      us)))
+(def- put-handles! ((p int) (hs (list int)) (i i64)) -> bool !ffi
+  (if (null hs) t (progn (sto! p (fx* i 8) (car hs)) (put-handles! p (cdr hs) (fx+ i 1)))))
+
+;; Inference and training throughput of 16 layers with B = 2048 and D = 4096 on real random weights, as CUDA Graphs.
+(def- bench-16l! ((st int) (pdir str) (mdir str) (dt Dt)) -> bool (!io !ffi !fs-ro)
+  (let* ((nb 2048) (nd 4096) (n (fx* nb nd)) (rng (seed-cell (u64+ 1311768467463790320 (fx* (dt-is16 dt) 99991))))
+         (x (alloc (fx* n 2))) (g (alloc (fx* n 2))) (w (alloc (fx* (fx* nd nd) 2))) (f (alloc (fx* nd 4)))
+         (h (alloc (fx* nd 2))))
+    (m-fill2 rng (dt-is16 dt) x g n 0.5 0.25)
+    (let* ((hx (upload! st (dt-code dt) x n "bench up x0")) (hg (upload! st (dt-code dt) g n "bench up g"))
+           (hl (bench-layers! st dt rng nd 16 w f h))
+           (inf (bench-plan! st pdir (cat mdir "/bench_inf_" (dt-name dt) ".plan") (cons hx hl) 1 30 "inf"))
+           (tr (bench-plan! st pdir (cat mdir "/bench_tr_" (dt-name dt) ".plan") (cons hx (cons hg hl)) 34 10 "tr"))
+           (ops (f64* 32.0 (f64 (fx* (fx* nb nd) nd))))
+           (tf (lambda ((k f64) (us f64)) -> str (s/fmt-f64-1 (f64/ (f64* k ops) (f64* us 1.0e6))))))
+      (release-all! (list rng x g w f h))
+      (print (cat "[BENCH] " (dt-name dt) " 16L B=2048 D=4096 (real random 1/sqrt(D), 512MiB weights, CGraph): infer="
+                  (s/fmt-f64-1 inf) " us ("
+                  (tf 1.0 inf) " TFLOPS), e2e_train=" (s/fmt-f64-1 tr) " us (" (tf 3.0 tr) " TFLOPS, dw via LT_GEMM)"))
+      (free-handles! st (cons hx (cons hg hl))))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; The compute-sanitizer subset.
+(def- run-sanitize! ((st int) (pdir str) (mdir str)) -> bool (!io !ffi !fs-ro)
+  (let ((nk (load-kernel! st pdir "alien_dcn_tc_dyn_fwd_bf16_nk_bf32" 128))
+        (kn (load-kernel! st pdir "alien_dcn_tc_dyn_fwd_bf16_kn_bbf16" 128)))
+    (check-tile! st nk (bf16) t nil 17 24 8)
+    (check-tile! st nk (bf16) t nil 17 24 32)
+    (check-tile! st nk (bf16) t nil 17 24 64)
+    (check-tile! st nk (bf16) t nil 17 24 96)
+    (check-tile! st nk (bf16) t nil 17 24 128)
+    (check-tile! st nk (bf16) t nil 129 136 264)
+    (check-tile! st kn (bf16) nil t 129 136 264)
+    (check-tile! st nk (bf16) t nil 256 264 520)
+    (check-tile! st kn (bf16) nil t 257 256 520)
+    (test-train-plan! st pdir (cat mdir "/san_bf16_nk.plan") (make-cfg (bf16) t nil 129 256 2))
+    (test-train-plan! st pdir (cat mdir "/san_bf16_kn.plan") (make-cfg (bf16) nil t 129 256 2))))
+
+;; The full parity suite and both benchmarks.
+(def- run-full! ((st int) (pdir str) (mdir str)) -> bool (!io !ffi !fs-ro)
+  (test-odd-tiles! st pdir)
+  (let ((plan! (lambda ((name str) (c Cfg)) -> bool (test-train-plan! st pdir (cat mdir "/" name ".plan") c))))
+    (plan! "tr_bf16_nk_f32" (make-cfg (bf16) t nil 131 136 3))
+    (plan! "tr_bf16_nk_d256" (make-cfg (bf16) t nil 131 256 3))
+    (plan! "tr_bf16_kn_b16" (make-cfg (bf16) nil t 67 160 2))
+    (plan! "tr_f16_nk_b16" (make-cfg (f16) t t 129 136 3))
+    (plan! "tr_f16_kn_d256" (make-cfg (f16) nil t 129 256 3))
+    (plan! "tr_f16_kn_f32" (make-cfg (f16) nil nil 71 160 2))
+    (plan! "tr_odd23" (make-cfg (bf16) t nil 19 23 2))
+    (plan! "tr_even22" (make-cfg (f16) nil t 17 22 2))
+    (plan! "tr_odd1" (make-cfg (bf16) t nil 9 1 2)))
+  (bench-16l! st pdir mdir (bf16))
+  (bench-16l! st pdir mdir (f16)))
+
+;; Whether the xa-try result r is a stop with the failure line of msg.
+(def- stopped? ((msg str) (r any)) -> bool (and (eq (at r 0) 'err) (s/contains (str (at r 1)) (cat "[FAIL] " msg " (err="))))
+
+;; A plan with one output, run where two are expected, succeeds and leaves the second handle unwritten. The driver must stop
+;; before it reads or frees either handle. oh holds exactly two uninitialized handles, so Memcheck sees a read of the second.
+(def- self-test-few-outputs! ((st int)) -> bool (!io !ffi !try)
+  (let* ((x (zalloc 4)) (hx (upload! st (f32-code) x 1 "self-test up f32")) (ih (sto! (alloc 8) 0 hx))
+         (oh (alloc 16)) (nout (alloc 4))
+         (reply (exec! st "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:0")) (pid (int-at reply 5)))
+    (must! (cat "self-test: plan: " reply) (and (ok-reply? reply) (fx> pid 0)))
+    (must! "self-test: run with too few outputs goes on"
+           (stopped? "few: 1 outputs instead of 2"
+                     (xa-try (lambda () (plan-run! st pid ih 1 oh 2 nout "few") (free-handles! st (handles oh 0 2))))))
+    (must! "self-test: the output of the stopped run was freed" (fx= (ffi-free st (ld oh 0)) 0))
+    (must! "self-test: run with all outputs" (plan-run! st pid ih 1 oh 1 nout "all"))
+    (must! "self-test: free the output" (fx= (ffi-free st (ld oh 0)) 0))
+    (must! "self-test: free the plan" (ok-reply? (free-plan! st pid)))
+    (free-handles! st (list hx))
+    (release-all! (list x ih oh nout))))
+
+;; Every comparison must stop at a failed download, and a failed plan run must stop before anything reads its handles. The CPU
+;; backend gives one good handle; handle 0 and plan 0 don't exist.
+(def- self-test! () -> i64 (!io !ffi !try)
+  (let* ((st (ffi-create "cpu" 1)) (c (make-cfg (bf16) t nil 1 1 1)) (one (stoh! (alloc 2) 0 16256)) (ref (wide16 (bf16) one 1))
+         (no-hs (zalloc 32)) (oh (alloc 32)) (nout (alloc 4)))
+    (must! "self-test: CPU state" (not (= st 0)))
+    (let ((h (upload! st (dt-code (bf16)) one 1 "self-test up")))
+      (must! "self-test: good download" (f64= (err16! st c h ref 1 "good") 0.0))
+      (must! "self-test: short download is compared" (stopped? "short" (xa-try (lambda () (err32! st h ref 1 "short")))))
+      (free-handles! st (list h)))
+    (must! "self-test: failed 16-bit download is compared" (stopped? "dl16" (xa-try (lambda () (err16! st c 0 ref 1 "dl16")))))
+    (must! "self-test: failed 32-bit download is compared" (stopped? "dl32" (xa-try (lambda () (err32! st 0 ref 1 "dl32")))))
+    (must! "self-test: failed downloads of two runs are compared"
+           (stopped? "dl A1 out" (xa-try (lambda () (same-runs! st c no-hs no-hs 0 4)))))
+    (must! "self-test: failed plan run goes on" (stopped? "run" (xa-try (lambda () (plan-run! st 0 no-hs 4 oh 4 nout "run")))))
+    (self-test-few-outputs! st)
+    (release-all! (list one ref no-hs oh nout))
+    (must! "self-test: destroy" (fx= (ffi-destroy st) 0))
+    (must! "self-test: counted failures" (fx= (failures 0) 0))
+    (print "DCN_GPU_DRIVER_SELF_TEST_OK")
+    0))
+
+;; Selects the mode. Without a CUDA device it prints a skip line and passes.
+(def main () -> i64 (!io !ffi !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (fx< (length args) 2)
+      (if (and (pairp args) (equal (car args) "--self-test")) (self-test!)
+        (progn (print-err "usage: dcn_gpu_driver <ptx_dir> <plan_dir> [--sanitize|--trap-MODE], or --self-test") 2))
+      (let ((pdir (nth 0 args)) (mdir (nth 1 args)) (mode (if (fx> (length args) 2) (nth 2 args) "full"))
+            (st (ffi-create "cuda" 0)))
+        (cond
+          ((= st 0) (print "[SKIP] gpu_dcn_tc_dyn: no CUDA GPU available") 0)
+          ((s/starts-with mode "--trap-")
+           (let ((rc (test-trap! st pdir (sub mode 7 (len mode))))) (ffi-destroy st) (if (fx> (failures 0) 0) 1 rc)))
+          (t
+           (if (equal mode "--sanitize") (run-sanitize! st pdir mdir) (run-full! st pdir mdir))
+           (ffi-destroy st)
+           (if (fx> (failures 0) 0) (progn (print-err (cat "[FAIL] g_fail=" (str (failures 0)))) 1)
+             (progn (print "GPU_DCN_TC_DYN_OK") 0))))))))

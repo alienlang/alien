@@ -1,5 +1,5 @@
 ;;; Test-only Typed Alien-S oracle for the Whisper, Omni and talker C8B leaves.
-;;; The C11 shim owns ABI calls and independent libm references. No runtime imports or .rodata:
+;;; The host program w26_pure_drivers/c8b_diff_driver.aln owns ABI calls and independent libm references. No runtime imports or .rodata:
 ;;; verb names and golden bytes are little-endian immediates, not data from the production leaves.
 ;;; Operations 1..3 classify Whisper, Omni and talker; 4..5 decode WAV; 6 rejects mel sizes;
 ;;; 7 checks MoE, 8 plans W4, 9 checks talker floats and 10 rejects an invalid audio position width.

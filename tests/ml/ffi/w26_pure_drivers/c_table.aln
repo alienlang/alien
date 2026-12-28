@@ -1,0 +1,42 @@
+;;; tests/ml/ffi/w26_pure_drivers/c_table.aln -- Private names of a production translation unit, for an Alien driver.
+;;;
+;;; A static function has no link symbol, and only a C compiler knows the layout of a private struct. A driver lists the names
+;;; it needs, and the runner compiles the production source followed by one function that returns the value of entry i. That
+;;; function is the only C these drivers need. It holds no test logic, and a renamed field fails the build.
+;;;
+;;; An entry is "&name" for an address, "Type.field" for an offset, or a constant C expression. Values that a static assertion
+;;; of the production source already fixes need no entry: a driver lists them as pinned (name . value) pairs.
+
+(module w26_pure_drivers.c_table
+  (export c-table-src entry-form)
+  (import str :as s)
+
+  ;; C expression of one entry. O and U are the macros of c-table-src.
+  (def- entry-c ((e str)) -> str
+    (let ((dot (s/index-of e ".")))
+      (cond
+        ((s/starts-with e "&") (cat "U(" (sub e 1 (len e)) ")"))
+        ((or (fx< dot 0) (s/contains e "(")) e)
+        (t (cat "O(" (sub e 0 dot) ", " (sub e (fx+ dot 1) (len e)) ")")))))
+
+  ;; All entries as C initializers, wrapped at 100 columns. col is the width of the current line.
+  (def- entries-c ((es (list str)) (col i64)) -> str
+    (if (null es) ""
+      (let* ((x (cat (entry-c (car es)) (if (null (cdr es)) "" ","))) (n (fx+ (len x) 1)))
+        (if (fx> (fx+ col n) 100) (cat "\n   " (entries-c es 3)) (cat " " x (entries-c (cdr es) (fx+ col n)))))))
+
+  ;; The translation unit: production source inc with its main renamed, then the entry function fn over es.
+  (def c-table-src ((inc str) (fn str) (es (list str))) -> str
+    (cat "#define main rt_daemon_main\n#include \"" inc "\"\n"
+         "#define O(t, f) offsetof(t, f)\n#define U(p) (uint64_t)(uintptr_t)(p)\n"
+         "uint64_t " fn "(int i) {\n"
+         "  const uint64_t t[] = {\n   " (entries-c es 3) "};\n"
+         "  return t[i];\n}\n"))
+
+  ;; What a driver's macro turns the name e into while the driver compiles: its pinned value, or a call of rt-at with its
+  ;; position in es. An unknown name stops the build.
+  (def entry-form ((e str) (pins (list (pair str i64))) (es (list str))) -> any
+    (cond ((null pins) (list 'rt-at (entry-index e es 0))) ((equal e (car (car pins))) (cdr (car pins)))
+          (t (entry-form e (cdr pins) es))))
+  (def- entry-index ((e str) (es (list str)) (i i64)) -> i64
+    (cond ((null es) (error (cat "c_table: no entry " e))) ((equal e (car es)) i) (t (entry-index e (cdr es) (fx+ i 1))))))

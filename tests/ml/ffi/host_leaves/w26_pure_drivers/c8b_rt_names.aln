@@ -1,0 +1,35 @@
+;;; tests/ml/ffi/host_leaves/w26_pure_drivers/c8b_rt_names.aln -- Private names of ext/ml/alien_ml_rt.c that
+;;; c8b_caller_driver.aln uses, listed once for the runner and the driver. See c_table.aln.
+
+(module w26_pure_drivers.c8b_rt_names
+  (export rt-names rt)
+  (import w26_pure_drivers.c_table :only (entry-form))
+
+  ;; Dispatchers and helpers, struct sizes and offsets, enumerators, and the mmap constants of the host.
+  (def rt-names () -> (list str)
+    '("&rt_cuda_conv1d_try_dispatch" "&rt_cuda_tts_try_dispatch" "&rt_cuda_whisper_try_dispatch"
+      "&rt_cuda_omni_try_dispatch" "&rt_cuda_omni_talker_try_dispatch" "&rt_make_handle" "&rt_dtype_size" "&rt_st_state"
+      "&rt_st_side_take" "&rt_st_dtypes" "sizeof(RtState)" "RtState.is_cuda" "RtState.sm_arch" "RtState.slots"
+      "RtState.tts_state" "RtState.wh_state" "RtState.omni_state" "RtState.ot_state" "RtState.cu.loaded" "RtState.cu.ctx"
+      "RtState.cu.is_capturing" "RtState.cu.cuMemcpyHtoD_v2" "RtState.cu.cuLaunchKernel" "RtState.cu.c1d_mod"
+      "RtState.cu.c1d_fn" "RtState.cu.c1d_max_smem" "RtState.cu.c1d_sms" "RtState.cu.c1d_force_tile"
+      "sizeof(((RtState *)0)->cu.c1d_fn)" "RtSlot.dtype" "RtSlot.numel" "RtSlot.nbytes" "RtSlot.alloc_bytes"
+      "RtSlot.dev_ptr" "sizeof(RtTtsState)" "RtTtsState.owner_ctx" "RtTtsState.mod" "RtTtsState.fn"
+      "sizeof(((RtTtsState *)0)->fn)" "sizeof(RtWhisperState)" "RtWhisperState.owner_ctx" "RtWhisperState.mod"
+      "RtWhisperState.fn" "sizeof(((RtWhisperState *)0)->fn)" "sizeof(RtOmniState)" "RtOmniState.owner_ctx"
+      "RtOmniState.mod" "RtOmniState.fn" "sizeof(((RtOmniState *)0)->fn)" "sizeof(RtOtState)" "RtOtState.owner_ctx"
+      "RtOtState.mod" "RtOtState.fn" "sizeof(((RtOtState *)0)->fn)" "RtStState.files[0].in_use" "RtStState.files[0].tensors"
+      "RtStState.files[0].n" "RtStState.files[0].by_name" "RtStState.files[0].name_pool" "sizeof(rt_st_dtypes[0])"
+      "RtStDtypeInfo.name" "DT_U64" "RT_TTS_FN_ADVANCE" "RT_TTS_FN_SILU"
+      "RT_TTS_FN_SWIGLU" "RT_TTS_FN_CODEC_ATTN" "RT_TTS_FN_SWIGLU_F32" "RT_TTS_FN_GELU" "RT_TTS_FN_CONV_WPREP"
+      "RT_TTS_FN_COPY_COLS" "RT_TTS_FN_BF16_TO_F32" "RT_OT_FN_ROUTE_ROWS" "_SC_PAGESIZE" "MAP_PRIVATE | MAP_ANON"))
+
+  ;; Layouts and enumerators that static assertions in rt_common.h, rt_safetensors.h and rt_cuda_conv1d_direct.h fix.
+  (def- rt-pins () -> (list (pair str i64))
+    '(("sizeof(RtSlot)" . 224) ("RtSlot.in_use" . 0) ("RtSlot.gen" . 8) ("RtSlot.is_cuda" . 48) ("sizeof(RtStTensor)" . 112)
+      ("RtStTensor.dtype" . 16) ("RtStTensor.rank" . 17) ("RtStTensor.shape" . 24) ("RtStTensor.end" . 104) ("DT_F32" . 0)
+      ("DT_I32" . 2) ("DT_BF16" . 8) ("RT_C1D_FN_K32" . 8) ("RT_C1D_FN_FINAL" . 12) ("RT_C1D_FN_WATTN" . 13)
+      ("RT_C1D_FN_RES" . 14)))
+
+  ;; (rt "name") is the value of that name in the production translation unit.
+  (defmacro rt (e) (entry-form e (rt-pins) (rt-names))))
