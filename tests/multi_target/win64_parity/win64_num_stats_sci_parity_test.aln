@@ -8,7 +8,7 @@
 ;;; has agreed on NaN payloads, subnormals and signed zeros as well as on ordinary values. Iteration counts,
 ;;; residuals and statuses print beside the answers, because a solver that differed in its last bit would take
 ;;; another step long before its answer looked wrong. Approximate nearest neighbours are not repeated here:
-;;; HNSW, IVF and product codes already run on both targets in win64_search_peg_time_parity_test.aln.
+;;; HNSW, IVF and product codes already run on both targets in platforms/win64_search_time_parity_test.aln.
 ;;; Each program checks answers that are known independently, then its output on Linux at -O1 is compared byte
 ;;; for byte with Linux at -O2 and with a stock Windows program at -O1 and -O2. The parallel entry points that a
 ;;; program calls get work large enough to divide and must agree with the serial ones bit for bit. Only Linux does that

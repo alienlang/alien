@@ -940,7 +940,10 @@ test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-r
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_web_net_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_rpc_obs_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_ml_cpu_parity_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_search_peg_time_parity_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_search_time_parity_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_peg_query_parity_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_markup_text_parity_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_graph_layout_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_acr_otp_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p4_win64_quotes_dwarf_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_gc_exc_stack_stress_test.aln

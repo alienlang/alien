@@ -1,4 +1,4 @@
-;;; FFT, filters, resampling, synthesis and meters for win64_media_audio_image_parity_test.aln.
+;;; FFT, filters, resampling, synthesis and meters for win64_parity/win64_audio_parity_test.aln.
 
 (import mp_show :as w)
 (import num.dsp :as dsp)

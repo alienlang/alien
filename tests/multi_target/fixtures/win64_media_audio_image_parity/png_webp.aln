@@ -1,4 +1,4 @@
-;;; PNG and WebP encode and decode cases for win64_media_audio_image_parity_test.aln.
+;;; PNG and WebP encode and decode cases for win64_parity/win64_image_camera_parity_test.aln.
 
 (import image :as img)
 (import image_codec :as c)

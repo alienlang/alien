@@ -1,4 +1,4 @@
-;;; Colour, resize and vision cases for win64_media_audio_image_parity_test.aln.
+;;; Colour, resize and vision cases for win64_parity/win64_image_camera_parity_test.aln.
 
 (import image :as img)
 (import mp_image :as m)

@@ -1,4 +1,4 @@
-;;; Fixed images and a whole-image text form, for win64_media_audio_image_parity_test.aln.
+;;; Fixed images and a whole-image text form, for the win64 media parity suites.
 
 (module mp_image
   (export rgb rgba gray flat describe decoded-line same-image?)

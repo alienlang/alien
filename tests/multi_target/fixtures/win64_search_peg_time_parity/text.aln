@@ -1,4 +1,4 @@
-;;; Difference, text index, replicated text and sketch cases for win64_search_peg_time_parity_test.aln.
+;;; Difference, text index, replicated text and sketch cases for win64_parity/win64_markup_text_parity_test.aln.
 
 (import query.sketch :as sk)
 (import radix_sort :as radix)

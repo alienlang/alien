@@ -8,407 +8,59 @@
 ;;; and PNG files and patch packets are printed whole. Each program also checks answers that are known independently,
 ;;; then its Linux -O1 output is compared byte for byte with Linux -O2 and with a stock Windows program at -O1 and -O2.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_surface_css_svg_parity_test.aln [--no-skip]
-;;; Every program is always compiled at both levels for both targets, the Windows objects and programs are checked to
-;;; be AMD64 COFF and PE, and the Linux programs always run. A program must write nothing to its standard error and
-;;; must end with the complete line. Without a linker, linking and running Windows programs is skipped; without Wine,
-;;; only running them is. The comparison must reject a tampered copy of a real output.
-;;; A skip fails the run with --no-skip, ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP or CI=1, unless CI=true and a tool is
-;;; missing. Hosted Linux CI sets CI=true and gives ALIEN_NO_SKIP=1 to every suite, but it has no Wine.
-;;; Env: WIN64_RUN, ALIEN_WINE or WINE (runner, else wine or wine64 on PATH), WINESERVER (else the server beside the
-;;; runner or on PATH), WINEPREFIX (else a private one whose server must stop), WIN64_LINK (executable run as
-;;; `$WIN64_LINK <obj> <exe>`), or LLD_LINK (else lld-link on PATH) with WIN64_IMPORT_LIBS (space-separated import
-;;; libraries, else those of MinGW). TMPDIR is the parent of the private scratch directory, and every command gets
-;;; that directory as its own TMPDIR. An empty variable is unset. A variable that names a missing tool or library is
-;;; an error, never a reason to use another.
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
+;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
+;;; objects are always compiled and checked.
 
-(import result :as res)
+(import mt_test_helpers :only (tally3-check))
 (import sh :as sh)
-(import str :as s)
-(import mt_test_helpers :only (env-or first-exe mingw-import-libs no-skip-mode-p rd-u16 rd-u32 tally3-check tally3-skip-reason which-or-empty))
+(import win64_parity_harness :as h)
 
-;; Exit status, output and errors of a command.
-(type Run (tuple i64 str str))
-
-;; Variables to set for a command, or to unset when the value is nil.
-(type Vars (list (pair str (? str))))
-
-;; A runner and its Wine server, a linker command with its import libraries (none for a wrapper), and why the runner
-;; or the linker is missing or "".
-(struct Tools (runner str) (server str) (linker (list str)) (libs (list str)) (wrapper bool) (no-runner str) (no-linker str))
-
-;; One build: program, level, and whether it is for Windows.
-(struct Build (name str) (opt str) (win bool))
-
-;; Programs below the fixtures directory, slowest compile first.
+;; Programs of this suite, slowest compile first.
 (def- programs () -> (list str) (list "layout" "style" "html" "selectors" "surface" "svg_markdown"))
 
-;; Fixtures directory.
+;; Directory of the programs.
 (def- fixtures () -> str "tests/multi_target/fixtures/win64_surface_css_svg_parity")
 
-;; Last bytes of a text, for a failure.
-(def- tail ((text str)) -> str (let ((n (len text))) (if (fx> n 3000) (sub text (fx- n 3000) n) text)))
+;; Negative control on a real reference output. `h/tampering-refused?` sends its damaged copies through `h/same?`, which
+;; decides whether two outputs are the same, not only through the silent `h/same-bytes?` behind it. The carriage return
+;; planted in the middle of the output, which this suite checked before, and an added byte go through `h/same?` too. So a
+;; comparison that accepted everything could not pass.
+(def- deciding-ok ((out str)) -> bool !io
+  (and (fx> (len out) 1000) (h/tampering-refused? out)
+       (let ((i (fx/ (len out) 2)))
+         (and (not (h/same? out (cat (sub out 0 i) "\r" (sub out i (len out))))) (not (h/same? out (cat out "x")))))))
 
-;; Record a check, with the status and the end of the errors of the step when it fails.
-(def- check ((st (list i64)) (name str) (good bool) (r Run)) -> (list i64) !io
-  (progn (if good nil (print (cat "    status " (str (at r 0)) "\n" (tail (at r 2))))) (tally3-check st name good)))
-
-;; ---- Tools ----
-
-;; Absolute path of a tool given by path or by bare name, or "". A path keeps its last link, because lld and Wine act
-;; on the name they are started with.
-(def- tool ((name str)) -> str (!fs-ro !exec)
-  (cond ((equal name "") "") ((s/contains name "/") (or (sh/abs-path (first-exe (list name))) "")) (t (which-or-empty name))))
-
-;; Value of the first variable in `vars` that is set, or "".
-(def- first-set ((vars (list str))) -> str !exec
-  (if (null vars) "" (let ((v (env-or (car vars) ""))) (if (equal v "") (first-set (cdr vars)) v))))
-
-;; First of the names that is on PATH, or "".
-(def- first-on-path ((names (list str))) -> str (!fs-ro !exec)
-  (if (null names) "" (let ((p (tool (car names)))) (if (equal p "") (first-on-path (cdr names)) p))))
-
-;; What is wrong with each variable in `vars` that names no program. No other tool may replace the one that it names.
-(def- wrong-tools ((vars (list str))) -> (list str) (!fs-ro !exec)
-  (if (null vars) nil
-    (let ((v (env-or (car vars) "")) (more (wrong-tools (cdr vars))))
-      (if (or (equal v "") (not (equal (tool v) ""))) more (cons (cat (car vars) " names " v ", which is not a program") more)))))
-
-;; What is wrong with each file of WIN64_IMPORT_LIBS that does not exist.
-(def- missing-libs ((fs (list str))) -> (list str) !fs-ro
-  (if (null fs) nil
-    (let ((more (missing-libs (cdr fs)))) (if (sh/file-p (car fs)) more (cons (cat "WIN64_IMPORT_LIBS names " (car fs) ", which is not a file") more)))))
-
-;; What is wrong with every variable that names a tool or a library.
-(def- wrong-names () -> (list str) (!fs-ro !exec)
-  (append (wrong-tools (list "WIN64_LINK" "LLD_LINK" "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER"))
-    (missing-libs (s/split-ws (env-or "WIN64_IMPORT_LIBS" "")))))
-
-;; The wineserver to stop: the one that WINESERVER names, or the one that belongs to runner `run`, or "".
-(def- wine-server ((run str)) -> str (!fs-ro !exec)
-  (let ((given (env-or "WINESERVER" "")))
-    (cond ((not (equal given "")) (tool given))
-      ((equal run "") "")
-      (t (first-exe (list (cat (sh/dirname (or (sh/realpath run) run)) "/wineserver") (cat (sh/dirname run) "/wineserver")
-                      (which-or-empty "wineserver") "/usr/lib/wine/wineserver"))))))
-
-;; Locate the Windows tools; wrong-names has already refused every variable that names no program. sh/which may
-;; follow the lld-link link to the generic `lld`, which takes its flavor from its name, so the flavor is an argument.
-(def- find-tools () -> Tools (!fs-ro !exec)
-  (let* ((run (first-set (list "WIN64_RUN" "ALIEN_WINE" "WINE")))
-         (runner (if (equal run "") (first-on-path (list "wine" "wine64")) (tool run))) (server (wine-server runner))
-         (given-prefix (env-or "WINEPREFIX" "")) (wrapper (tool (env-or "WIN64_LINK" "")))
-         (lld (if (equal wrapper "") (tool (env-or "LLD_LINK" "lld-link")) "")) (given (s/split-ws (env-or "WIN64_IMPORT_LIBS" "")))
-         (libs (cond ((equal lld "") nil) ((pairp given) given)
-                 (t (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc") (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil)))))
-    (make-tools runner server
-      (cond ((not (equal wrapper "")) (list wrapper))
-        ((equal lld "") nil)
-        (t (list lld "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608")))
-      libs (not (equal wrapper ""))
-      (cond ((equal runner "") "wine not found")
-        ((and (equal server "") (equal given-prefix "")) "wineserver beside the runner or on PATH not found")
-        (t ""))
-      (cond ((not (equal wrapper "")) "") ((equal lld "") "WIN64_LINK or lld-link not found")
-        ((null libs) "Win64 import libraries not found") (t "")))))
-
-;; True when a skip must fail the run: with --no-skip or ALIEN_REQUIRE_WINE, or with ALIEN_NO_SKIP or CI=1, unless
-;; CI=true and the linker or Wine is missing, as on hosted Linux CI.
-(def- strict ((tools Tools)) -> bool (!io !exec)
-  (let ((hosted (and (equal (env-or "CI" "") "true")
-                  (or (not (equal (tools-no-linker tools) "")) (not (equal (tools-no-runner tools) ""))))))
-    (or (not (null (member "--no-skip" (sys-argv)))) (not (equal (env-or "ALIEN_REQUIRE_WINE" "0") "0"))
-      (and (no-skip-mode-p) (not hosted)))))
-
-;; ---- Commands ----
-
-;; Run cmd with no input for at most secs seconds, with its output and errors in files at base. A Wine server outlives
-;; the program that started it, and would hold a pipe open until it stops.
-(def- bounded-cmd ((secs i64) (out str) (err str) (cmd (list str))) -> (list str)
-  (append (list "/bin/sh" "-c" "secs=$1 out=$2 err=$3; shift 3; exec timeout -k 5 \"$secs\" \"$@\" </dev/null >\"$out\" 2>\"$err\"" "sh" (str secs) out err) cmd))
-
-;; Run cmd with no input for at most secs seconds via sh/exec-env so timeout itself carries ALIEN_PARITY_DIR.
-(def- run-file ((secs i64) (vars Vars) (base str) (cmd (list str))) -> Run (!fs-ro !exec !try)
-  (let* ((out (cat base ".out")) (err (cat base ".err"))
-         (r (sh/exec-env vars (bounded-cmd secs out err cmd) "")))
-    (vec (at r 0) (sh/read-file-or out "") (cat (at r 2) (sh/read-file-or err "")))))
-
-;; Label of a build.
-(def- label ((b Build)) -> str (cat (if (build-win b) "Win64 " "Linux ") (build-opt b) " " (build-name b)))
-
-;; File of a build with the given suffix.
-(def- file-of ((dir str) (b Build) (suffix str)) -> str
-  (cat dir "/" (build-name b) (build-opt b) (if (build-win b) "-win" "-linux") suffix))
-
-;; The builds of every program at one level and target.
-(def- builds ((names (list str)) (opt str) (win bool)) -> (list Build)
-  (if (null names) nil (cons (make-build (car names) opt win) (builds (cdr names) opt win))))
-
-;; Compiler jobs for sh/run-parallel. One pool worker for each compiler writes the same bytes with less processor
-;; time and half the memory, and its temporary files go with the scratch directory.
-(def- compile-jobs ((dir str) (bs (list Build))) -> (list any)
-  (if (null bs) nil
-    (let ((b (car bs)))
-      (cons (vec (label b)
-              (bounded-cmd 300 (file-of dir b ".cc.out") (file-of dir b ".cc.err")
-                (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" (fixtures) (build-opt b)
-                          "--file" (cat (fixtures) "/" (build-name b) ".aln"))
-                  (if (build-win b) (list "--target" "win64" "--out-obj" (file-of dir b ".obj"))
-                    (list "--bin" (file-of dir b ".exe")))))
-              (list (cons "TMPDIR" dir) (cons "ALIEN_PARITY_DIR" dir) (cons "ALIEN_POOL_MAX_WORKERS" "1")) nil nil)
-        (compile-jobs dir (cdr bs))))))
-
-;; Compilers to run at once: one for each processor, at most four, because run-mt-ci.aln runs other suites too.
-(def- compilers () -> i64 (!fs-ro !exec)
-  (let ((cores (sh/nproc)))
-    (cond
-      ((fx> cores 4) 4)
-      ((fx< cores 1) 1)
-      (t cores))))
-
-;; True for a COFF object for AMD64 (machine 0x8664) whose sections, symbols and string table lie inside the file.
-(def- amd64-coff? ((obj str)) -> bool
-  (and (fx>= (len obj) 20) (fx= (rd-u16 obj 0) 34404) (fx> (rd-u16 obj 2) 0) (fx<= (rd-u16 obj 2) 96)
-    (fx= (rd-u16 obj 16) 0) (fx<= (fx+ 20 (fx* (rd-u16 obj 2) 40)) (len obj))
-    (let* ((syms (rd-u32 obj 8)) (strs (fx+ syms (fx* (rd-u32 obj 12) 18))))
-      (and (fx> syms 0) (fx> (rd-u32 obj 12) 0) (fx<= (fx+ strs 4) (len obj)) (fx= (fx+ strs (rd-u32 obj strs)) (len obj))))))
-
-;; True for a PE program for AMD64 with its headers inside the file.
-(def- amd64-exe? ((image str)) -> bool
-  (and (fx>= (len image) 64) (equal (sub image 0 2) "MZ")
-    (let ((pe (rd-u32 image 60)))
-      (and (fx> pe 0) (fx<= (fx+ pe 24) (len image)) (fx= (rd-u32 image pe) 17744)
-        (fx= (rd-u16 image (fx+ pe 4)) 34404) (fx> (rd-u16 image (fx+ pe 6)) 0)))))
-
-;; Tally the compiler jobs, and check the object of each Windows build.
-(def- check-compiled ((st (list i64)) (dir str) (bs (list Build)) (rs (list any))) -> (list i64) (!io !fs-ro !try)
-  (if (null bs) st
-    (let* ((b (car bs)) (r (car rs))
-           (out (cat (at r 2) (sh/read-file-or (file-of dir b ".cc.out") "")))
-           (err (cat (at r 3) (sh/read-file-or (file-of dir b ".cc.err") "")))
-           (st1 (check st (cat (label b) " compiles") (fx= (at r 1) 0) (vec (at r 1) out err))))
-      (check-compiled
-        (if (build-win b) (tally3-check st1 (cat (label b) " is an AMD64 COFF object") (amd64-coff? (sh/read-file-or (file-of dir b ".obj") ""))) st1)
-        dir (cdr bs) (cdr rs)))))
-
-;; ---- Outputs ----
-
-;; Offset of the first byte in which a and b differ, or -1.
-(def- first-diff ((a str) (b str) (i i64)) -> i64
-  (cond
-    ((and (fx>= i (len a)) (fx>= i (len b))) -1)
-    ((or (fx>= i (len a)) (fx>= i (len b)) (not (fx= (byte a i) (byte b i)))) i)
-    (t (first-diff a b (fx+ i 1)))))
-
-;; Bytes i to n of text in ASCII, with a backslash and two hex digits for every other byte.
-(def- ascii ((text str) (i i64) (n i64)) -> str
-  (if (fx>= i n) ""
-    (let ((c (byte text i)))
-      (cat (if (and (fx>= c 32) (fx< c 127)) (bytes-byte c) (cat "\\" (s/bytes-to-hex (bytes-byte c)))) (ascii text (fx+ i 1) n)))))
-
-;; Up to 120 bytes around offset i.
-(def- around ((text str) (i i64)) -> str
-  (let ((n (len text))) (ascii text (if (fx< i 60) 0 (fx- i 60)) (if (fx> (fx+ i 60) n) n (fx+ i 60)))))
-
-;; True when both outputs hold the same bytes and the last line of a complete run.
-(def- same-bytes? ((want str) (got str)) -> bool
-  (and (fx> (len got) 0) (fx= (first-diff want got 0) -1) (s/ends-with got "\ncomplete\n")))
-
-;; same-bytes?, printing what is wrong.
-(def- same? ((want str) (got str)) -> bool !io
-  (let ((i (first-diff want got 0)))
-    (cond
-      ((same-bytes? want got) t)
-      ((fx>= i 0) (print (cat "    byte " (str i) " of " (str (len want)) " and " (str (len got))
-                            "\n    want " (around want i) "\n    got  " (around got i))) nil)
-      (t (print "    the output is empty or cut off") nil))))
-
-;; The comparison must reject a changed byte, a CRLF line end, an output that is cut off, and equal outputs that are
-;; both cut off or empty.
-(def- comparator-ok () -> bool
-  (let ((good "a = 1\ncomplete\n"))
-    (and (same-bytes? good good) (not (same-bytes? good "a = 2\ncomplete\n")) (not (same-bytes? good "a = 1\r\ncomplete\n"))
-      (not (same-bytes? good "a = 1\ncomplete")) (not (same-bytes? "a = 1\n" "a = 1\n")) (not (same-bytes? "" ""))
-      (fx= (first-diff good "a = 2\ncomplete\n" 0) 4) (fx= (first-diff good "a = 1\r\ncomplete\n" 0) 5) (not (tampered-ok "")) (not (tampered-ok "short")))))
-
-;; Negative control on a real output: one flipped byte, a cut tail and an added carriage return must all fail, so a
-;; comparison that quietly accepted anything could not pass this suite.
-(def- tampered-ok ((out str)) -> bool
-  (let ((n (len out)))
-    (if (fx<= n 1000) nil
-      (let* ((i (fx/ n 2)) (flipped (cat (sub out 0 i) (bytes-byte (fxxor (byte out i) 1)) (sub out (fx+ i 1) n))))
-        (and (same-bytes? out out) (not (same-bytes? out flipped)) (not (same-bytes? out (sub out 0 (fx- n 1))))
-          (not (same-bytes? out (cat (sub out 0 i) "\r" (sub out i n)))))))))
-
-;; Run a built program; returns its output, or "" when it failed or wrote an error.
-(def- output ((dir str) (b Build) (vars Vars) (runner (list str))) -> str (!io !fs-ro !exec !try)
-  (if (not (sh/file-p (file-of dir b ".exe"))) ""
-    (let ((r (run-file 180 (cons (cons "TMPDIR" dir) (cons (cons "ALIEN_PARITY_DIR" dir) vars)) (file-of dir b ".run") (append runner (list (file-of dir b ".exe"))))))
-      (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
-        (progn (print (cat "    status " (str (at r 0)) "\n" (tail (at r 2)))) "")))))
-
-;; Run each build and compare it with the Linux -O1 output of the same program, which `wants` maps by name.
-(def- check-outputs ((st (list i64)) (dir str) (bs (list Build)) (vars Vars) (runner (list str)) (wants (map str str)))
-    -> (list i64) (!io !fs-ro !exec !try)
-  (if (null bs) st
-    (let* ((b (car bs)) (ok (same? (get-or wants (build-name b) "") (output dir b vars runner))))
-      (check-outputs (tally3-check st (cat (label b) " prints the same bytes as Linux -O1") ok) dir (cdr bs) vars runner wants))))
-
-;; Run the Linux -O1 programs, which hold the independently known answers; returns the tally and the outputs by name.
-(def- references ((st (list i64)) (dir str) (bs (list Build)) (acc (map str str))) -> (pair (list i64) (map str str))
-    (!io !fs-ro !exec !try)
+;; Run the Linux -O1 programs, which hold the independently known answers; returns the tally and the outputs by name. Each
+;; output must hold more than 1000 bytes, so that a program cut short cannot pass.
+(def- references ((st (list i64)) (env h/Env) (bs (list h/Build)) (acc (map str str))) -> (pair (list i64) (map str str)) (!io !fs-ro !exec !try)
   (if (null bs) (cons st acc)
-    (let* ((b (car bs)) (got (output dir b nil nil)) (ok (and (fx> (len got) 1000) (same? got got))))
-      (references (tally3-check st (cat (label b) " gives the known answers in " (str (len got)) " bytes") ok)
-        dir (cdr bs) (put acc (build-name b) (if ok got ""))))))
+    (let* ((b (car bs)) (got (h/output env b nil nil)) (ok (and (fx> (len got) 1000) (h/same? got got))))
+      (references (tally3-check st (cat (h/label b) " gives the known answers in " (str (len got)) " bytes") ok)
+        env (cdr bs) (put acc (h/title b) (if ok got ""))))))
 
-;; ---- Windows ----
-
-;; Variables for the runner. Wine without its add-ons would ask to install them.
-(def- wine-vars ((prefix str)) -> Vars
-  (list (cons "WINEPREFIX" prefix) (cons "WINEARCH" "win64") (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")))
-
-;; Link every compiled Windows object into a program.
-(def- link-all ((st (list i64)) (dir str) (bs (list Build)) (tools Tools)) -> (list i64) (!io !fs-ro !exec !try)
+;; Negative control: the comparison must refuse damaged copies of the output of each build. `h/tampered-ok` has no
+;; copy with more bytes, so an added byte is checked here too, and it asks for only 64 bytes, where every program here
+;; prints more than 1000.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
   (if (null bs) st
-    (let* ((b (car bs)) (obj (file-of dir b ".obj")) (exe (file-of dir b ".exe"))
-           (files (if (tools-wrapper tools) (list obj exe) (append (list (cat "/out:" exe) obj) (tools-libs tools)))))
-      (link-all
-        (if (not (sh/file-p obj)) (tally3-check st (cat (label b) " links") nil)
-          (let* ((r (run-file 120 (list (cons "TMPDIR" dir) (cons "ALIEN_PARITY_DIR" dir)) (file-of dir b ".ld") (append (tools-linker tools) files)))
-                 (st1 (check st (cat (label b) " links") (fx= (at r 0) 0) r)))
-            (tally3-check st1 (cat (label b) " is an AMD64 program") (amd64-exe? (sh/read-file-or exe "")))))
-        dir (cdr bs) tools))))
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") ""))
+           (ok (and (fx> (len out) 1000) (h/tampered-ok out) (not (h/same-bytes? out (cat out "x"))))))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") ok) env (cdr bs)))))
 
-;; One skip for each build that a missing tool leaves unrun.
-(def- skip-all ((st (list i64)) (bs (list Build)) (what str) (why str)) -> (list i64) !io
-  (if (null bs) st (skip-all (tally3-skip-reason st (cat (label (car bs)) " " what) why) (cdr bs) what why)))
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (references st1 env l1 (map)))
+         (st2 (tally3-check (car ref) "a tampered real output fails the comparison" (deciding-ok (get-or (cdr ref) (car names) ""))))
+         (st3 (check-damage (h/check-outputs st2 env l2 nil nil (cdr ref)) env (append l1 l2))))
+    (if (not (equal (h/tools-no-linker tools) "")) st3
+      (let ((st4 (h/link-all st3 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st4
+          (check-damage (h/check-outputs st4 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
 
-;; Stop the server of the private prefix, then wait until it has written its files, so that they can be removed.
-;; Records whether it stopped, or nothing when no Windows program made the prefix. `-k` fails when the server has
-;; already stopped, so only `-w` counts.
-;; Detachable supervisor that stops any marked children, shuts down the private Wine server (-k / -w), and removes
-;; the scratch directory even when this suite is interrupted by SIGTERM or SIGINT.
-(def- supervisor-script () -> str
-  (cat "trap '' HUP INT TERM PIPE\nunset ALIEN_PARITY_DIR\nsuite=$1 parent=$2 dir=$3 prefix=$4 server=$5 why=\n"
-       "field() { v=$(sed -n \"s/^$2:[[:space:]]*\\([^[:space:]]*\\).*/\\1/p\" \"/proc/$1/status\"); } 2>/dev/null\n"
-       "alive() { field \"$1\" State; case $v in '' | [ZXx]*) return 1 ;; esac; }\n"
-       "called() { field \"$suite\" PPid; [ \"$v\" = \"$parent\" ] && alive \"$parent\"; }\n"
-       "watch() { while alive \"$suite\" && [ ! -e \"$1\" ]; do called || kill -KILL \"$suite\"; sleep 0.2; done; } 2>/dev/null\n"
-       "ours() { for e in $(grep -lszxF \"ALIEN_PARITY_DIR=$dir\" /proc/[0-9]*/environ); do p=${e#/proc/}; p=${p%/environ}\n"
-       "  case $(cat \"/proc/$p/comm\" 2>/dev/null) in timeout | sh) echo \"$p\" ;; esac; done; }\n"
-       "server() { WINEPREFIX=$prefix timeout -k 5 20 \"$server\" \"$1\" >/dev/null 2>&1; }\n"
-       "stop() { why=; [ -n \"$prefix\" ] && [ -e \"$prefix\" ] || return; server -k; k=$?; server -w; w=$?\n"
-       "  case \"$k $w\" in '0 0' | '1 0') rm -rf -- \"$prefix\" ;; esac\n"
-       "  [ ! -e \"$prefix\" ] || why=\"kept Wine prefix $prefix: wineserver -k rc=$k, -w rc=$w\"; }\n"
-       "called && sleep 0.2 && called && echo watching\nexec >/dev/null\nwatch \"$dir/stop\"\n"
-       "if alive \"$suite\"; then stop; printf %s \"$why\" >\"$dir/stopping\"; mv -- \"$dir/stopping\" \"$dir/stopped\"; fi\n"
-       "watch ''\n"
-       "n=0; while [ $n -lt 200 ]; do p=$(ours); [ -n \"$p\" ] || break; kill -TERM $p 2>/dev/null; sleep 0.2; n=$((n+1)); done\n"
-       "say=; if [ -z \"$why\" ] || [ -e \"$dir/stopped\" ]; then stop; say=$why; fi\nrm -rf -- \"$dir\"\n"
-       "[ -z \"$say\" ] || echo \"$say\" >&2 || echo \"$say\" >&3\n"))
-
-;; Parent PID of this suite, or "" when /proc is absent.
-(def- parent-pid () -> str (!fs-ro !try)
-  (let* ((text (sh/read-file-or "/proc/self/status" "")) (i (s/index-of text "\nPPid:")))
-    (if (fx< i 0) "" (car (s/split-ws (sub text (fx+ i 6) (len text)))))))
-
-;; Launch the detached cleanup supervisor in its own session so signals to the suite never stop teardown.
-(def- start-supervisor ((caller str) (dir str) (prefix str) (server str)) -> nil !exec
-  (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
-                          (cat "{ exec 3>/dev/null 4>/dev/null; command exec 5<>\"/proc/$PPID/fd/2\" && exec 3>>/proc/self/fd/5; "
-                               "command exec 5<>\"/proc/$5/fd/2\" && exec 4>>/proc/self/fd/5; exec 5>&-; } 2>/dev/null; "
-                               "own=setsid; command -v setsid >/dev/null || own=; "
-                               "{ $own timeout 1200 /bin/sh -c \"$1\" sh $PPID \"$5\" \"$2\" \"$3\" \"$4\" </dev/null 2>&3 3>&4 4>&- & } | read -r _")
-                          "sh" (supervisor-script) dir prefix server caller) "")))
-    (if (fx= (at r 0) 0) nil (error (cat "cannot start cleanup supervisor: " (at r 2))))))
-
-;; Ask the supervisor to stop the private Wine server and return "" on success or the error reason.
-(def- stop-wine-via-supervisor ((dir str)) -> str (!fs-ro !exec !try)
-  (progn
-    (sh/exec-cmd (list "/bin/sh" "-c"
-                   ": >\"$1/stop\"; n=0; until [ -e \"$1/stopped\" ] || [ ! -d \"$1\" ] || [ $n -ge 280 ]; do sleep 0.2; n=$((n+1)); done"
-                   "sh" dir) "")
-    (let* ((file (cat dir "/stopped")) (why (sh/read-file-or file "no answer from cleanup supervisor")))
-      (sh/rm-rf file)
-      why)))
-
-;; Stop the server of the private prefix via the supervisor and record the check.
-(def- stop-wine-direct ((dir str) (tools Tools) (prefix str)) -> str (!fs-ro !exec !try)
-  (let* ((vars (cons (cons "TMPDIR" dir) (wine-vars prefix)))
-         (k (sh/exec-timeout 20 vars (list (tools-server tools) "-k") ""))
-         (w (sh/exec-timeout 20 vars (list (tools-server tools) "-w") ""))
-         (ok (and (or (fx= (at k 0) 0) (fx= (at k 0) 1)) (fx= (at w 0) 0))))
-    (if ok (progn (sh/rm-rf prefix) "")
-      (cat "kept Wine prefix " prefix ": wineserver -k rc=" (str (at k 0)) ", -w rc=" (str (at w 0))))))
-
-;; Stop the server of the private prefix (via supervisor when /proc started one, or directly otherwise) and record the check.
-(def- stop-wine ((st (list i64)) (caller str) (dir str) (tools Tools) (prefix str)) -> (list i64) (!io !fs-ro !exec !try)
-  (if (not (sh/dir-p prefix)) st
-    (let ((why (if (equal caller "") (stop-wine-direct dir tools prefix) (stop-wine-via-supervisor dir))))
-      (check st "the private Wine server stops" (equal why "") (vec (if (equal why "") 0 1) "" why)))))
-
-;; Link and run the Windows programs as far as the tools allow; check-in stops the private Wine server.
-;; The suite creates the private prefix itself, or Wine would announce it on the first program 's standard error.
-(def- check-windows ((st (list i64)) (dir str) (bs (list Build)) (tools Tools) (wants (map str str)))
-    -> (list i64) (!io !fs !fs-ro !exec !try)
-  (cond
-    ((not (equal (tools-no-linker tools) "")) (skip-all st bs "links and prints the same bytes as Linux -O1" (tools-no-linker tools)))
-    (t (let ((st1 (link-all st dir bs tools)))
-         (if (not (equal (tools-no-runner tools) "")) (skip-all st1 bs "prints the same bytes as Linux -O1" (tools-no-runner tools))
-           (let* ((given (env-or "WINEPREFIX" ""))
-                  (prefix (if (equal given "") (cat dir "-wine") (sh/path-join (or (sh/cwd) ".") given)))
-                  (made (if (equal given "") (sh/mkdir-p prefix) t))
-                  (st2 (if made (check-outputs st1 dir bs (wine-vars prefix) (list (tools-runner tools)) wants)
-                         (tally3-check st1 "the private Wine prefix can be created" nil))))
-             st2))))))
-
-;; ---- Suite ----
-
-;; Compile everything, run the Linux programs, prove the comparison rejects tampering, then do the Windows half.
-(def- suite ((dir str) (tools Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
-  (let* ((names (programs)) (l1 (builds names "-O1" nil)) (l2 (builds names "-O2" nil))
-         (w1 (builds names "-O1" t)) (w2 (builds names "-O2" t)) (all (append w2 l2 w1 l1))
-         (st0 (tally3-check (list 0 0 0) "the comparison sees a changed byte, a line end and a cut" (comparator-ok)))
-         (st1 (check-compiled st0 dir all (sh/run-parallel (compilers) (compile-jobs dir all))))
-         (ref (references st1 dir l1 (map)))
-         (st2 (tally3-check (car ref) "a tampered real output fails the comparison"
-                (tampered-ok (get-or (cdr ref) (car names) ""))))
-         (st3 (check-outputs st2 dir l2 nil nil (cdr ref))))
-    (check-windows st3 dir (append w1 w2) tools (cdr ref))))
-
-;; Run the suite in a private scratch directory. An error that stops the checks is a failure with its own text, and
-;; the private Wine server is stopped on both paths, before with-temp-dir removes the directory.
-(def- check-in ((caller str) (dir0 str) (tools Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
-  (let* ((dir (sh/path-join (or (sh/cwd) ".") dir0))
-         (priv (and (equal (env-or "WINEPREFIX" "") "") (not (equal (tools-server tools) ""))))
-         (prefix (if priv (cat dir "-wine") ""))
-         (_ (if (not (equal caller "")) (start-supervisor caller dir prefix (tools-server tools)) nil))
-         (st (match (res/from-try (xa-try (lambda () -> (list i64) (suite dir tools))))
-               ((res/Ok done) done)
-               ((res/Err why) (tally3-check (list 0 0 0) (cat "the checks stopped with an error: " why) nil)))))
-    (if (and priv (sh/dir-p prefix)) (stop-wine st caller dir tools prefix) st)))
-
-;; Print the counts and return the exit status.
-(def- finish ((st (list i64))) -> i64 !io
-  (let ((bad (fx> (nth 1 st) 0)))
-    (print (cat "=== win64_surface_css_svg_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st))
-             " SKIP=" (str (nth 2 st)) " " (cond (bad "FAILED") ((fx> (nth 2 st) 0) "PASSED-WITH-SKIPS") (t "PASSED")) " ==="))
-    (if bad 1 0)))
-
-;; Record a failure for each result of `wrong-names`.
-(def- check-names ((st (list i64)) (names (list str))) -> (list i64) !io
-  (if (null names) st (check-names (tally3-check st (car names) nil) (cdr names))))
-
-;; Exit 0 when nothing failed, also with skips that this host allows; 1 after a failure, for a variable that names no
-;; tool or, when skips are not allowed here, for a missing linker or Wine; 2 for bad usage.
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((args (cdr (sys-argv))) (wrong (wrong-names)) (tools (find-tools)))
-    (cond
-      ((not (or (null args) (equal args (list "--no-skip"))))
-       (print-err "usage: win64_surface_css_svg_parity_test.aln [--no-skip]") 2)
-      ((pairp wrong) (finish (check-names (list 0 0 0) wrong)))
-      ((and (strict tools) (or (not (equal (tools-no-linker tools) "")) (not (equal (tools-no-runner tools) ""))))
-       (finish (tally3-check (list 0 0 0)
-                 (cat "skipped checks are not allowed here, but " (if (equal (tools-no-linker tools) "") (tools-no-runner tools) (tools-no-linker tools)))
-                 nil)))
-      (t (let ((caller (parent-pid))) (finish (sh/with-temp-dir "alien-win64-surface-css-svg" (lambda ((dir str)) -> (list i64) (check-in caller dir tools)))))))))
+  (h/suite-main "win64_surface_css_svg_parity" (cdr (sys-argv)) 520 suite))

@@ -1,4 +1,4 @@
-;;; Checked image, audio and video container validators for win64_media_audio_image_parity_test.aln.
+;;; Checked image, audio and video container validators for win64_parity/win64_jpeg_containers_parity_test.aln.
 
 (import bmp :as bmp)
 (import bmp_checked :as bmpc)

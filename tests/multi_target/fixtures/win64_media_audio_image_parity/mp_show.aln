@@ -1,4 +1,4 @@
-;;; Lossless text form and fixed media inputs, for win64_media_audio_image_parity_test.aln.
+;;; Lossless text form and fixed media inputs, for the win64 media parity suites.
 
 (module mp_show
   (export must ok show line expect-err check nonzero hex digest bytes-line pixels signal ints samples tamper finish)

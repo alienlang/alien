@@ -92,6 +92,17 @@
   (and (all? h/amd64-coff? t (list (tiny-coff "Sleep") (tiny-coff "recv") (tiny-coff "__imp_Hi")))
        (all? h/amd64-coff? nil (list (tiny-coff "malloc") (tiny-coff "printf") (tiny-coff "__imp_fo") (tiny-coff "_exit") (tiny-coff "?new@@") (tiny-coff "")))))
 
+;; tiny-coff with n sections, the rest of them empty, so that only their number can make the check fail. The one real section
+;; keeps its code, its relocation and `main`, after the headers that follow it.
+(def- many-sections ((n i64)) -> str
+  (let* ((base (tiny-coff "Sleep")) (shift (fx* (fx- n 1) 40)) (moved (cat (sub base 0 60) (s/repeat (zero-bytes 40) (fx- n 1)) (sub base 60 (len base))))
+         (patched (patch (patch (patch moved 2 (enc-u16 n)) 8 (bytes-u32 (fx+ 74 shift))) 40 (bytes-u32 (fx+ 60 shift)))))
+    (patch patched 44 (bytes-u32 (fx+ 64 shift)))))
+
+;; A COFF object file holds at most 96 sections: 96 pass and 97 fail, each only by the count.
+(def- section-limit-ok () -> bool
+  (and (h/amd64-coff? (many-sections 96)) (not (h/amd64-coff? (many-sections 97)))))
+
 ;; The program check must accept a program, also when the names of its DLLs are in another case. It must reject an empty file, a cut
 ;; one, an object, another machine, a DLL, a C runtime in any case, alone or after kernel32, and bad entry points (104), section
 ;; flags (364), alignments (120, 124), image and header sizes (144, 148) and places of the section (340, 344, 348). It must reject
@@ -307,6 +318,12 @@
 (def- check-copy ((st (list i64)) (env h/Env) (name str) (vars h/Vars) (args (list str)) (rc i64) (texts (list str))) -> (list i64) (!io !fs-ro !exec !try)
   (check-command st env name vars (copy args) rc texts))
 
+;; Check that each list of arguments gives this suite a usage error with exit code 2, also when skips are forbidden.
+(def- check-usage ((st (list i64)) (env h/Env) (vars h/Vars) (cases (list (list str)))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null cases) st
+    (check-usage (check-copy st env (cat "bad usage of this suite gives 2: " (string-join (car cases) " ")) vars (car cases) 2
+                             (list "usage: win64_parity_harness_self_test.aln [--no-skip]")) env vars (cdr cases))))
+
 ;; Scripts and files that stand in for Windows tools, below the site. `wine` stays. `server` logs what it is asked and gives the
 ;; two exit codes in its name for -k and -w. `link` and `lld-link` copy a small program and write their arguments, as `alien`
 ;; does. `plain` has the commands of PATH without Wine and a linker. `linux` runs the Linux build beside the program. `solo` holds a runner without a server, and `slow` a `mktemp` that
@@ -382,7 +399,7 @@
          (st4 (tally3-check st3 "error: TMPDIR names a missing directory" (and (fx= (at gone 0) 1) (s/contains (at gone 2) "TMPDIR names ./gone, which is not a directory"))))
          (feed (run-copy env nil "./line\nfeed" (copy (list "--child" "pass")))) (st4 (tally3-check st4 "error: TMPDIR has a line feed" (and (fx= (at feed 0) 1) (s/contains (at feed 2) "TMPDIR names a path with a line feed"))))
          (require (cons "ALIEN_REQUIRE_WINE" "1")) (st5 (check-copy st4 env "bad usage gives 2 also with ALIEN_REQUIRE_WINE" (list require) (list "--child" "usage") 2 (list "usage: win64_child_parity_test.aln [--no-skip]")))
-         (st6 (check-copy st5 env "bad usage of this suite gives 2 also with ALIEN_REQUIRE_WINE" (list require) (list "--bogus") 2 (list "usage: win64_parity_harness_self_test.aln [--no-skip]")))
+         (st6 (check-usage st5 env (list require) (list (list "--bogus") (list "--no-skip" "--bogus") (list "--bogus" "--no-skip") (list "--no-skip" "--no-skip") (list "--hold"))))
          (st7 (check-copy st6 env "ALIEN_REQUIRE_WINE makes missing Wine an error" (list require (cons "CI" "true")) lacks 0 (list "refuse=1 flag=t" "wine not found, and skips are not allowed here")))
          (st8 (check-copy st7 env "ALIEN_NO_SKIP makes missing Wine an error" (list (cons "ALIEN_NO_SKIP" "1")) lacks 0 (list "refuse=1 flag=t"))))
     (check-hosted (check-copy st8 env "hosted CI without Wine keeps its skip" (list (cons "ALIEN_NO_SKIP" "1") (cons "CI" "true")) lacks 0 (list "refuse=-1 flag=t")) env)))
@@ -606,7 +623,8 @@
          (st2 (tally3-check st1 "the object check sees another machine, cuts, and bad symbols and relocations" (coff-check-ok (tiny-coff "Sleep"))))
          (st2 (tally3-check st2 "the object check sees each fault of a section by itself" (section-check-ok)))
          (st3 (tally3-check st2 "the object check allows only Windows functions to be undefined" (undefined-check-ok)))
-         (st4 (tally3-check st3 "the program check sees a cut, a C runtime, and bad sizes, alignments and entry points" (exe-check-ok)))
+         (st3a (tally3-check st3 "the object check refuses more than 96 sections" (section-limit-ok)))
+         (st4 (tally3-check st3a "the program check sees a cut, a C runtime, and bad sizes, alignments and entry points" (exe-check-ok)))
          (st4 (tally3-check st4 "the program check sees each fault of the headers and sections by itself" (image-check-ok)))
          (st5 (tally3-check st4 "only CI=true keeps a missing Windows tool a skip under ALIEN_NO_SKIP" (policy-ok (policy-rows))))
          (st6 (tally3-check st5 "more suites beside each other mean fewer compilers in each" (jobs-ok (jobs-rows))))

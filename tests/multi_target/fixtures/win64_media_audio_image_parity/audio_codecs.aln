@@ -1,4 +1,4 @@
-;;; WAV, FLAC, Opus, Ogg and PCM conversion cases for win64_media_audio_image_parity_test.aln.
+;;; WAV, FLAC, Opus, Ogg and PCM conversion cases for win64_parity/win64_audio_parity_test.aln.
 
 (import audio :as audio)
 (import audio_pcm :as pcm)

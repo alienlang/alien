@@ -1,4 +1,4 @@
-;;; Lossless text form of any library result, for win64_search_peg_time_parity_test.aln.
+;;; Lossless text form of any library result, for the win64 search parity suites.
 
 (module wp_show
   (export must ok show line check utf8 ints finish)
