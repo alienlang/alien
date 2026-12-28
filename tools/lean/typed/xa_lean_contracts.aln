@@ -1146,6 +1146,25 @@
                 acc)
           acc)))))
 
+;; Name of the hypothesis binder `(name : prop)` among binders, or "" when none states exactly prop.
+(def- xal-hyp-stating (prop binders) -> str
+  (if (null binders)
+    ""
+    (let* ((b (car binders)) (at-colon (string-find b " : " 0)))
+      (if (and (fx> at-colon 1) (equal b (cat (sub b 0 at-colon) " : " prop ")")))
+        (sub b 1 at-colon)
+        (xal-hyp-stating prop (cdr binders))))))
+
+;; Proof of `term's proposition ∧ props`, nested to the left like xal-fold-infix, from the hypotheses that state each of
+;; props, or "" when one of them is not a hypothesis. An empty term stands for no proposition yet.
+(def- xal-hyps-proof (props binders term) -> str
+  (if (null props)
+    term
+    (let ((h (xal-hyp-stating (car props) binders)))
+      (if (fx= (len h) 0)
+        ""
+        (xal-hyps-proof (cdr props) binders (if (fx= (len term) 0) h (cat "⟨" term ", " h "⟩")))))))
+
 ;; Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length, record, and `requires` hypotheses.
 (def xal-try-emit-spec-theorem (lname nm params pkinds ptypes ret-ty vfacts rfacts reqs ens ret-k vt0 tsigs tenv cg nf is-rec has-reqs)
   (if (null ens)
@@ -1200,11 +1219,16 @@
                                          (xal-append-fast (get cg nm) c-extra)
                                          cg nf tsigs (put (map) nm t) (list (cat lname "_typed"))))))
                    (gargs (xal-t18-grind-args tenv))
-                   (proof-tac (if is-rec
-                                (cat "  fun_induction " call-rhs " <;> (try simp_all +zetaDelta) <;>\n"
+                   ;; An `ensures` that only repeats `requires` clauses needs no induction over the body.
+                   (by-hyps (if (equal let-binder "_") (xal-hyps-proof eprops rstrs "") ""))
+                   (proof-tac (cond
+                                ((fx> (len by-hyps) 0) (cat "  intro _; exact " by-hyps "\n"))
+                                (is-rec
+                                 (cat "  fun_induction " call-rhs " <;> (try simp_all +zetaDelta) <;>\n"
                                      "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [" gargs "]));\n"
-                                     "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide); all_goals (try grind [" gargs "])\n")
-                                (cat "  " (xal-fmt-try-unfolds unfold-callees "") "\n"
+                                     "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide); all_goals (try grind [" gargs "])\n"))
+                                (t
+                                 (cat "  " (xal-fmt-try-unfolds unfold-callees "") "\n"
                                      "    first\n"
                                      "    | rfl\n"
                                      "    | omega\n"
@@ -1215,7 +1239,7 @@
                                      "    | grind [" gargs "]\n"
                                      "    | (dsimp only; grind [aFxWrap_of_bounds, aFxWrap_aFxMulInt, aFxWrap_aFxAddInt, aFxWrap_aFxSubInt, aFxWrap_aFxDivInt, aFxAddInt, aFxSubInt, aFxMulInt_of_small])\n"
                                      "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [" gargs "]));\n"
-                                     "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide); all_goals (try grind [" gargs "]))\n"))))
+                                     "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide); all_goals (try grind [" gargs "]))\n")))))
               (cat "set_option linter.unusedSimpArgs false in\n"
                    "theorem " lname "_spec" sig-binders " :\n"
                    "    let " let-binder " := " call-rhs "\n"
@@ -1388,7 +1412,7 @@
          (dmap (xal-map-del-syms (xal-tenv-dmap tenv) fn-tparams))
          (tenv1 (if (null fn-tparams)
                   tenv
-                  (vec smap dmap (xal-tenv-vmap tenv) (xal-tenv-sop tenv) nil (xal-tenv-rmap tenv))))
+                  (vec smap dmap (xal-tenv-vmap tenv) (xal-tenv-sop tenv) nil (xal-tenv-rmap tenv) (xal-tenv-guards tenv))))
          (ret-k (if (and (not (null fn-tparams)) (not has-contract))
                   nil
                   (xal-type-kind ret-ty smap dmap))))
@@ -1482,7 +1506,7 @@
 (def xal-tenv-with-tparams (tenv tps)
   (if (null tenv)
     nil
-    (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) tps (xal-tenv-rmap tenv))))
+    (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) tps (xal-tenv-rmap tenv) (xal-tenv-guards tenv))))
 
 ;; Emits a non-recursive `AVal` function plus optional `_int`, `_typed`, and `_spec` companions using cached `tcache`.
 (def- xal-emit-nonfuel-defun-c (d nf tsigs tcache tenv cg)

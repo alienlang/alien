@@ -2668,6 +2668,14 @@
     nil
     (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) (if (fx>= (len tenv) 5) (at tenv 4) nil) rmap)))
 
+;; True when `tenv` says that the program branches on a guard that is itself an `if` (slot 6).
+(def xal-tenv-guards (tenv) (and (not (null tenv)) (fx>= (len tenv) 7) (at tenv 6)))
+;; Returns a copy of `tenv` that says so, or not.
+(def xal-tenv-with-guards (tenv guards)
+  (if (null tenv)
+    nil
+    (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) (if (fx>= (len tenv) 5) (at tenv 4) nil) (xal-tenv-rmap tenv) guards)))
+
 ;; Emits a list of quoted S-expression elements as Lean `AVal` datum expressions.
 (def xal-emit-datum-list (xs acc)
   (if (null xs)

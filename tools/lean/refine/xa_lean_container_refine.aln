@@ -724,9 +724,51 @@
       (xal-t18-grind-base)
       (cat (xal-join rns ", ") ", " (xal-t18-grind-base)))))
 
-;; Builds the auto-discharge tactic string for `_h_reqN` and `_h_recN` binders.
+;; Auto-discharge step for obligations below a guard that is itself an `if`, as `(or (< n 1) (f n))` can be. `omega` cannot
+;; read such a guard, and rewriting it to a proposition is much cheaper than `simp_all` on a long context.
+(def- xal-t18-guard-tac () -> str
+  "(simp only [dite_eq_ite, Bool.ite_true_left, Bool.not_eq_true, Bool.or_eq_false_iff, decide_eq_false_iff_not] at *; omega) | ")
+
+;; True when Lean sees guard g as an `if`: an `if`, a `cond`, or an `and` or `or` with a call of one of the program's
+;; functions defs after its first clause, which xal-typed-and-dep and xal-typed-or-dep write as an `if`.
+(def- xal-t18-if-guard-p (g defs) -> bool
+  (and (pairp g)
+       (or (eq (car g) 'if) (eq (car g) 'cond)
+           (and (or (eq (car g) 'and) (eq (car g) 'or)) (pairp (cdr g)) (xal-expr-has-tsigs-call-p (cddr g) defs)))))
+
+;; True when some clause of a `cond` has such a guard.
+(def- xal-t18-cond-guards-p (clauses defs) -> bool
+  (and (pairp clauses)
+       (or (and (pairp (car clauses)) (xal-t18-if-guard-p (car (car clauses)) defs)) (xal-t18-cond-guards-p (cdr clauses) defs))))
+
+;; True when an expression of the worklist branches on such a guard. Quoted data and strings are no code and do not count.
+(def- xal-t18-nested-guard-p (work defs) -> bool
+  (if (null work)
+    nil
+    (let ((e (car work)) (rem (cdr work)))
+      (cond
+        ((or (not (pairp e)) (eq (car e) 'quote)) (xal-t18-nested-guard-p rem defs))
+        ((and (eq (car e) 'if) (pairp (cdr e)) (xal-t18-if-guard-p (cadr e) defs)) t)
+        ((and (eq (car e) 'cond) (xal-t18-cond-guards-p (cdr e) defs)) t)
+        (t (xal-t18-nested-guard-p (cons (car e) (if (pairp (cdr e)) (cons (cdr e) rem) rem)) defs))))))
+
+;; True when the parameter and result types of definition d allow a typed companion. Without one, its guards never reach Lean
+;; in a form that an obligation could see.
+(def- xal-t18-typed-signature-p (d tenv) -> bool
+  (let ((smap (xal-tenv-smap tenv)) (dmap (xal-tenv-dmap tenv)))
+    (and (not (null (xal-type-kind (at d 4) smap dmap))) (not (null (car (xal-typed-param-kinds (at d 3) smap dmap nil)))))))
+
+;; True when the body of a parsed definition with a typed companion has such a guard. The pipeline asks this once, before it
+;; writes any Lean text.
+(def xal-t18-guards-p (defuns defs tenv) -> bool
+  (and (pairp defuns)
+       (or (and (xal-t18-typed-signature-p (car defuns) tenv) (xal-t18-nested-guard-p (list (at (car defuns) 2)) defs))
+           (xal-t18-guards-p (cdr defuns) defs tenv))))
+
+;; Builds the auto-discharge tactic string for `_h_reqN` and `_h_recN` binders. The step for nested guards is only there in a
+;; program that has one, so that all other modules stay as they are.
 (def xal-t18-req-tac (tenv) -> str
-  (cat "by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | "
+  (cat "by first | rfl | decide | omega | " (if (xal-tenv-guards tenv) (xal-t18-guard-tac) "") "(simp_all; done) | (simp_all; omega) | "
        "(grind [" (xal-t18-grind-args tenv) "]) | "
        "(simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega)"))
 

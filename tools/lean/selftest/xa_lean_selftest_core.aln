@@ -594,6 +594,54 @@
                   " no_sorry=" (if no-sorry-src "t" "nil")
                   " err=" err " out=" out))))))))
 
+;; The obligation step for a guard that is itself an `if`, as xal-t18-guard-tac writes it.
+(def- xal-st-guard-step () -> str
+  "(simp only [dite_eq_ite, Bool.ite_true_left, Bool.not_eq_true, Bool.or_eq_false_iff, decide_eq_false_iff_not] at *; omega) | ")
+
+;; A false law about two functions that differ only in a string with the text of that step. Text cut out of a finished module
+;; would make them equal.
+(def- xal-st-step-law-src () -> str
+  (cat "(def f1 () (lambda () \"" (xal-st-guard-step) "\"))\n"
+       "(def f2 () (lambda () \"\"))\n"
+       "(law bogus () (f1) (f2))\n"))
+
+;; A contract and a caller with the guard `guard`, for which xal-t18-guards-p decides about the step. The string and the quoted
+;; data look like a nested guard, but are none.
+(def- xal-st-guard-src ((guard str)) -> str
+  (cat "(def small? ((n i64)) -> bool (< n 65))\n"
+       "(def need ((n i64)) -> i64 (requires (> n 0)) n)\n"
+       "(def note () (lambda () \"(if _h : (if _h : \"))\n"
+       "(def data () -> i64 (len '(if (if a b c) d e)))\n"
+       "(def caller ((n i64)) -> i64 (if " guard " 0 (need n)))\n"))
+
+;; Lean text of a program, also in typed mode, or "" when it is refused.
+(def- xal-st-lean-text ((src str) typed) -> str
+  (let ((p (xal-parse-lisp src)))
+    (if (null (car p))
+      ""
+      (bind (ok code _d _l) (if typed (xal-translate-program-roots-typed (cdr p) "TextTest" nil nil) (xal-translate-program-opts (cdr p) "TextTest" t))
+        (if ok code "")))))
+
+;; True when a program with this guard gets the step in both modes, or in none for on = nil. Its string always stays.
+(def- xal-st-guard-switch-p ((guard str) on) -> bool
+  (let* ((src (xal-st-guard-src guard)) (a (xal-st-lean-text src nil)) (b (xal-st-lean-text src t)))
+    (and (xal-str-contains-p a "(lambda nil \\\"(if _h : (if _h : \\\")") (xal-str-contains-p b "(lambda nil \\\"(if _h : (if _h : \\\")")
+         (equal (xal-str-contains-p a (xal-st-guard-step)) on) (equal (xal-str-contains-p b (xal-st-guard-step)) on))))
+
+;; Offline self-test: strings of the source reach Lean unchanged, and only the form of a guard switches the step on.
+(def xal-st-source-strings () !io
+  (let* ((law (xal-st-step-law-src))
+         (kept (and (xal-str-contains-p (xal-st-lean-text law nil) (xal-st-guard-step))
+                    (xal-str-contains-p (xal-st-lean-text law t) (xal-st-guard-step))))
+         (off (and (xal-st-guard-switch-p "(< n 1)" nil) (xal-st-guard-switch-p "(or (< n 1) (> n 64))" nil)
+                   (xal-st-guard-switch-p "(or (not (small? n)) (< n 1))" nil)))
+         (on (and (xal-st-guard-switch-p "(if (small? n) (< n 1) t)" t) (xal-st-guard-switch-p "(or (< n 1) (not (small? n)))" t)
+                  (xal-st-guard-switch-p "(cond ((small? n) (< n 1)) (t t))" t)))
+         (pass (and kept off on)))
+    (xal-st-report "source-strings-unchanged" pass
+      (if pass "source strings kept; the guard step follows the form of the guards, not text"
+        (cat "kept=" (if kept "t" "nil") " off=" (if off "t" "nil") " on=" (if on "t" "nil"))))))
+
 ;; Prepares the `decreases` self-test with valid `termination_by`/`fun_induction` proofs plus a non-terminating negative.
 (def xal-st-prep-decreases (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
@@ -614,7 +662,17 @@
                "  (requires (>= n 0))\n"
                "  (decreases n)\n"
                "  (ensures (>= result 1))\n"
-               "  (if (<= n 0) 1 (* n (fact (- n 1)))))\n"))
+               "  (if (<= n 0) 1 (* n (fact (- n 1)))))\n"
+               "(def steps ((n i64) (k i64)) -> i64\n"
+               "  (requires (>= n 0))\n"
+               "  (requires (> k 0))\n"
+               "  (decreases n)\n"
+               "  (ensures (> k 0))\n"
+               "  (ensures (>= n 0))\n"
+               "  (if (<= n 0) k (steps (- n 1) k)))\n"
+               "(def small? ((n i64)) -> bool (< n 65))\n"
+               "(def guarded ((n i64)) -> i64\n"
+               "  (if (if (not (small? n)) t (< n 1)) 0 (steps n n)))\n"))
            (buggy-src
              (cat
                "(def buggy-rec ((n i64)) -> i64\n"
@@ -634,10 +692,21 @@
                 (vec 'done nil blean-code)
                 (let* ((lpath (cat tmp-dir "/decreases.lean"))
                        (bpath (cat tmp-dir "/decreases_invalid.lean"))
+                       (fpath (cat tmp-dir "/decreases_false_law.lean"))
+                       (tpath (cat tmp-dir "/decreases_guard_text.lean"))
                        (has-term (xal-str-contains-p lean-code "termination_by"))
                        (has-sum (xal-str-contains-p lean-code "theorem sum_to_spec"))
                        (has-dbl (xal-str-contains-p lean-code "theorem double_down_spec"))
                        (has-fact (xal-str-contains-p lean-code "theorem fact_spec"))
+                       ;; Clauses that repeat a `requires` are closed by it, others by induction. `decreases n` adds a second `n >= 0`.
+                       (by-hyps (and (xal-str-contains-p lean-code "  intro _; exact ⟨⟨_h_req1, _h_req0⟩, _h_req0⟩\n#print axioms steps_spec")
+                                     (xal-str-contains-p lean-code "  fun_induction double_down_typed ")
+                                     (not (xal-str-contains-p lean-code "  fun_induction steps_typed "))))
+                       ;; Only a module with a nested guard, as macro expansion leaves for `or`, gets the obligation step for it.
+                       (by-guard (and (xal-str-contains-p lean-code "(if _h : (if _h : ")
+                                      (xal-str-contains-p lean-code "| omega | (simp only [dite_eq_ite, ")
+                                      (not (xal-str-contains-p blean-code "(simp only [dite_eq_ite, "))
+                                      (xal-str-contains-p blean-code "| omega | (simp_all; done)")))
                        (extra-checks
                          (cat
                            "\n-- Live recursive termination_by + fun_induction kernel checks\n"
@@ -646,14 +715,19 @@
                            "theorem st_fact_5 : DecTest.fact_typed 5 = 120 := by simp [DecTest.fact_typed]\n"
                            "#print axioms DecTest.sum_to_spec\n"
                            "#print axioms DecTest.double_down_spec\n"
-                           "#print axioms DecTest.fact_spec\n"))
+                           "#print axioms DecTest.fact_spec\n"
+                           "#print axioms DecTest.steps_spec\n"))
                        (full-lean (cat lean-code (xal-st-lean-model-scope "DecTest") extra-checks))
                        (no-sorry-src (not (xal-str-contains-p full-lean "sorry"))))
                   (progn
                     (write-file lpath full-lean)
                     (write-file bpath blean-code)
-                    (vec 'run (list (list "decreases" lpath) (list "decreases_invalid" bpath))
-                         (vec lpath bpath dcnt lcnt has-term has-sum has-dbl has-fact no-sorry-src))))))))))))
+                    (write-file fpath (xal-st-lean-text (xal-st-step-law-src) nil))
+                    (write-file tpath (cat (xal-st-lean-text (xal-st-guard-src "(< n 1)") nil) (xal-st-lean-model-scope "TextTest")
+                                           "#print axioms TextTest.caller_typed\n"))
+                    (vec 'run (list (list "decreases" lpath) (list "decreases_invalid" bpath)
+                                    (list "decreases_false_law" fpath) (list "decreases_guard_text" tpath))
+                         (vec lpath bpath dcnt lcnt has-term has-sum has-dbl has-fact no-sorry-src (and by-hyps by-guard) fpath tpath))))))))))))
 
 ;; Verifies that valid `decreases` proofs pass Lean and that the non-terminating negative is rejected by the kernel.
 (def xal-st-finish-decreases (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
@@ -672,6 +746,7 @@
               (has-dbl (at st 6))
               (has-fact (at st 7))
               (no-sorry-src (at st 8))
+              (by-hyps (at st 9))
               (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "decreases" lpath use-pre))
               (rc (nth 0 ex))
               (out (nth 1 ex))
@@ -682,11 +757,18 @@
               (buggy-rejected (and (fx= brc 1)
                                    (xal-str-contains-p bdiag "could not synthesize default value for parameter '_h_req0'")
                                    (not (null (xal-st-err-lines bdiag)))))
+              (fex (xal-st-get-lean-res lean-bin tmp-dir res-map "decreases_false_law" (at st 10) use-pre))
+              (fdiag (cat (nth 1 fex) "\n" (nth 2 fex)))
+              (law-rejected (and (fx= (nth 0 fex) 1) (xal-str-contains-p fdiag "unsolved goals")
+                                 (xal-str-contains-p fdiag "law_bogus' depends on axioms: [sorryAx")))
+              (tex (xal-st-get-lean-res lean-bin tmp-dir res-map "decreases_guard_text" (at st 11) use-pre))
+              (text-ok (and (fx= (nth 0 tex) 0) (xal-str-contains-p (nth 1 tex) "caller_typed' ")
+                            (xal-st-no-sorry-ax-p (nth 1 tex) (nth 2 tex))))
               (no-sorry-ax (xal-st-no-sorry-ax-p out err))
-              (pass (and (fx= rc 0) has-term has-sum has-dbl has-fact no-sorry-src no-sorry-ax buggy-rejected)))
+              (pass (and (fx= rc 0) has-term has-sum has-dbl has-fact by-hyps no-sorry-src no-sorry-ax buggy-rejected law-rejected text-ok)))
          (xal-st-report "recursive-decreases-lean4" pass
            (if pass
-             (cat "exit=0 sorry=0 theorems=3 buggy_rejected=t defuns=" (str dcnt)
+             (cat "exit=0 sorry=0 theorems=4 buggy_rejected=t false_law_rejected=t defuns=" (str dcnt)
                   " lean_lines=" (str lcnt))
              (cat "rc=" (str rc)
                   " brc=" (str brc)
@@ -694,7 +776,9 @@
                   " sum=" (if has-sum "t" "nil")
                   " dbl=" (if has-dbl "t" "nil")
                   " fact=" (if has-fact "t" "nil")
+                  " by_hyps=" (if by-hyps "t" "nil")
                   " no_sorry=" (if no-sorry-src "t" "nil")
+                  " law_rejected=" (if law-rejected "t" "nil") " text_ok=" (if text-ok "t" "nil")
                   " err=" err " out=" out))))))))
 
 ;; Build the positive hardening fixture used for both unboxed and AVal kernel checks.

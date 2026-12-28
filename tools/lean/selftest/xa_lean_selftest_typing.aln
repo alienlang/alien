@@ -2455,7 +2455,7 @@
              (k8 (xal-st-finish-sprint234 lean-bin tmp-dir p8 res-map t))
              (k9 (xal-st-finish-model-fidelity lean-bin tmp-dir p9 res-map t))
              (k10 (xal-st-reader-parity))
-             (k11 (xal-st-bare-ctor-reject))
+             (k11 (and (xal-st-bare-ctor-reject) (xal-st-source-strings)))
              (k12 (xal-st-finish-soundness2 lean-bin tmp-dir p12 res-map t))
              (k13 (xal-st-finish-thread lean-bin tmp-dir p13 res-map t))
              (k14 (xal-st-r5-soundness))
