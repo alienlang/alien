@@ -253,108 +253,78 @@
             (strip-to-gray bytes chunks crows w ch depth cs srow drow y0 y1
                            (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0))))))
 
-  ;; Converts one scanline of pixels to 3-channel RGB.
-  (def- row-to-rgb ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64) (ch i64) (depth i64)
-                    (cs sym)) -> !u8-vec
+  ;; Converts w gray pixels of step bytes to RGB or RGBA. ao is the offset of the alpha sample, -1 for opaque pixels, or -2 for RGB output.
+  (def- row-gray-to-rgbx ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64) (step i64) (depth i64) (ao i64)) -> !u8-vec
+    (if (fx<= w 0)
+      dst
+      (let* ((bps (fxshr depth 3)) (o2 (fx+ doff (fx* 2 bps))) (v (read-sample src soff depth))
+             ((d1 !u8-vec) (write-sample dst doff depth v))
+             ((d2 !u8-vec) (write-sample d1 (fx+ doff bps) depth v))
+             ((d3 !u8-vec) (write-sample d2 o2 depth v)))
+        (if (fx= ao -2)
+          (row-gray-to-rgbx d3 (fx+ o2 bps) src (fx+ soff step) (fx- w 1) step depth ao)
+          (row-gray-to-rgbx (write-sample d3 (fx+ o2 bps) depth (if (fx< ao 0) 65535 (read-sample src (fx+ soff ao) depth)))
+                            (fx+ o2 (fx* 2 bps)) src (fx+ soff step) (fx- w 1) step depth ao)))))
+
+  ;; Converts w RGB, RGBA or CMYK pixels of step bytes to RGB (dch 3) or opaque RGBA (dch 4).
+  (def- row-color-to-rgbx ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64) (step i64) (depth i64)
+                           (dch i64) (cmyk bool)) -> !u8-vec
     (if (fx<= w 0)
       dst
       (let* ((bps (fxshr depth 3))
-             (step (fx* ch bps))
-             (dstep (fx* 3 bps))
-             (r (cond
-                  ((or (eq cs 'gray) (eq cs 'gray-alpha)) (read-sample src soff depth))
-                  ((eq cs 'cmyk) (cmyk-chan (read-sample src soff depth) (read-sample src (fx+ soff (fx* 3 bps)) depth) depth))
-                  (t (read-sample src soff depth))))
-             (g (cond
-                  ((or (eq cs 'gray) (eq cs 'gray-alpha)) r)
-                  ((eq cs 'cmyk) (cmyk-chan (read-sample src (fx+ soff bps) depth) (read-sample src (fx+ soff (fx* 3 bps)) depth) depth))
-                  (t (read-sample src (fx+ soff bps) depth))))
-             (b (cond
-                  ((or (eq cs 'gray) (eq cs 'gray-alpha)) r)
-                  ((eq cs 'cmyk) (cmyk-chan (read-sample src (fx+ soff (fx* 2 bps)) depth) (read-sample src (fx+ soff (fx* 3 bps)) depth) depth))
-                  (t (read-sample src (fx+ soff (fx* 2 bps)) depth))))
+             (k (if cmyk (read-sample src (fx+ soff (fx* 3 bps)) depth) 0))
+             (r0 (read-sample src soff depth))
+             (r (if cmyk (cmyk-chan r0 k depth) r0))
+             (g0 (read-sample src (fx+ soff bps) depth))
+             (g (if cmyk (cmyk-chan g0 k depth) g0))
+             (b0 (read-sample src (fx+ soff (fx* 2 bps)) depth))
+             (b (if cmyk (cmyk-chan b0 k depth) b0))
+             (o2 (fx+ doff (fx* 2 bps)))
              ((d1 !u8-vec) (write-sample dst doff depth r))
-             ((d2 !u8-vec) (write-sample d1 (fx+ doff bps) depth g)))
-        (row-to-rgb (write-sample d2 (fx+ doff (fx* 2 bps)) depth b)
-                    (fx+ doff dstep) src (fx+ soff step) (fx- w 1) ch depth cs))))
+             ((d2 !u8-vec) (write-sample d1 (fx+ doff bps) depth g))
+             ((d3 !u8-vec) (write-sample d2 o2 depth b)))
+        (if (fx= dch 4)
+          (row-color-to-rgbx (write-sample d3 (fx+ o2 bps) depth 65535)
+                             (fx+ o2 (fx* 2 bps)) src (fx+ soff step) (fx- w 1) step depth dch cmyk)
+          (row-color-to-rgbx d3 (fx+ o2 bps) src (fx+ soff step) (fx- w 1) step depth dch cmyk)))))
 
-  ;; Converts rows [y .. ye) to RGB into affine dst, fast-pathing 8-bit RGBA.
-  (def- strip-to-rgb ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (ch i64) (depth i64) (cs sym)
-                      (srow i64) (drow i64) (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
-    (if (fx>= y ye)
-      (freeze-u8-local dst)
+  ;; Converts rows [y .. ye) to RGB (dch 3) or RGBA (dch 4) into affine dst, fast-pathing 8-bit RGBA to RGB and back.
+  (def- strip-to-rgbx ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (ch i64) (depth i64) (cs sym) (dch i64)
+                       (srow i64) (drow i64) (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
+    (if (fx>= y ye) (freeze-u8-local dst)
       (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
-        (let (((d1 !u8-vec)
-               (if (and (fx= depth 8) (eq cs 'rgba))
-                 (row-rgba-to-rgb8 dst doff sb so w)
-                 (row-to-rgb dst doff sb so w ch depth cs))))
-          (strip-to-rgb bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye d1 (fx+ doff drow))))))
+        (let* ((bps (fxshr depth 3)) (step (fx* ch bps)))
+          (strip-to-rgbx bytes chunks crows w ch depth cs dch srow drow (fx+ y 1) ye
+            (cond
+              ((or (eq cs 'gray) (eq cs 'gray-alpha))
+               (row-gray-to-rgbx dst doff sb so w step depth (cond ((fx= dch 3) -2) ((eq cs 'gray-alpha) bps) (t -1))))
+              ((or (fx= depth 16) (eq cs 'cmyk)) (row-color-to-rgbx dst doff sb so w step depth dch (eq cs 'cmyk)))
+              ((fx= dch 3) (row-rgba-to-rgb8 dst doff sb so w))
+              (t (row-rgb-to-rgba8 dst doff sb so w)))
+            (fx+ doff drow))))))
+
+  ;; Converts any image colorspace to dch-channel dcs ('rgb or 'rgba) preserving bit depth.
+  (def- convert-to-rgbx ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
+                         (crows i64) (dch i64) (dcs sym)) -> (tuple u8-vec (vec u8-vec) i64)
+    (if (eq cs dcs)
+      (vec bytes chunks crows)
+      (let* ((bps (fxshr depth 3))
+             (srow (fx* (fx* w ch) bps))
+             (drow (fx* (fx* w dch) bps)))
+        (build-storage h drow
+          (lambda ((y0 i64) (y1 i64)) -> u8-vec
+            (strip-to-rgbx bytes chunks crows w ch depth cs dch srow drow y0 y1
+                           (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0))))))
 
   ;; Converts any image colorspace to 3-channel RGB preserving bit depth.
   (def convert-to-rgb ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
                        (crows i64)) -> (tuple u8-vec (vec u8-vec) i64)
-    (if (eq cs 'rgb)
-      (vec bytes chunks crows)
-      (let* ((bps (fxshr depth 3))
-             (srow (fx* (fx* w ch) bps))
-             (drow (fx* (fx* w 3) bps)))
-        (build-storage h drow
-          (lambda ((y0 i64) (y1 i64)) -> u8-vec
-            (strip-to-rgb bytes chunks crows w ch depth cs srow drow y0 y1
-                          (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0))))))
-
-  ;; Converts one scanline of pixels to 4-channel RGBA.
-  (def- row-to-rgba ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64) (ch i64) (depth i64)
-                     (cs sym)) -> !u8-vec
-    (if (fx<= w 0)
-      dst
-      (let* ((bps (fxshr depth 3))
-             (step (fx* ch bps))
-             (dstep (fx* 4 bps))
-             (opaque (if (fx= depth 8) 255 65535))
-             (r (cond
-                  ((or (eq cs 'gray) (eq cs 'gray-alpha)) (read-sample src soff depth))
-                  ((eq cs 'cmyk) (cmyk-chan (read-sample src soff depth) (read-sample src (fx+ soff (fx* 3 bps)) depth) depth))
-                  (t (read-sample src soff depth))))
-             (g (cond
-                  ((or (eq cs 'gray) (eq cs 'gray-alpha)) r)
-                  ((eq cs 'cmyk) (cmyk-chan (read-sample src (fx+ soff bps) depth) (read-sample src (fx+ soff (fx* 3 bps)) depth) depth))
-                  (t (read-sample src (fx+ soff bps) depth))))
-             (b (cond
-                  ((or (eq cs 'gray) (eq cs 'gray-alpha)) r)
-                  ((eq cs 'cmyk) (cmyk-chan (read-sample src (fx+ soff (fx* 2 bps)) depth) (read-sample src (fx+ soff (fx* 3 bps)) depth) depth))
-                  (t (read-sample src (fx+ soff (fx* 2 bps)) depth))))
-             (a (cond
-                  ((eq cs 'gray-alpha) (read-sample src (fx+ soff bps) depth))
-                  ((eq cs 'rgba) (read-sample src (fx+ soff (fx* 3 bps)) depth))
-                  (t opaque)))
-             ((d1 !u8-vec) (write-sample dst doff depth r))
-             ((d2 !u8-vec) (write-sample d1 (fx+ doff bps) depth g))
-             ((d3 !u8-vec) (write-sample d2 (fx+ doff (fx* 2 bps)) depth b)))
-        (row-to-rgba (write-sample d3 (fx+ doff (fx* 3 bps)) depth a)
-                     (fx+ doff dstep) src (fx+ soff step) (fx- w 1) ch depth cs))))
-
-  ;; Converts rows [y .. ye) to RGBA into affine dst, fast-pathing 8-bit RGB.
-  (def- strip-to-rgba ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (ch i64) (depth i64) (cs sym)
-                       (srow i64) (drow i64) (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
-    (if (fx>= y ye) (freeze-u8-local dst)
-      (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
-        (strip-to-rgba bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye
-          (if (and (fx= depth 8) (eq cs 'rgb)) (row-rgb-to-rgba8 dst doff sb so w) (row-to-rgba dst doff sb so w ch depth cs))
-          (fx+ doff drow)))))
+    (convert-to-rgbx w h ch depth cs bytes chunks crows 3 'rgb))
 
   ;; Converts any image colorspace to 4-channel RGBA preserving bit depth.
   (def convert-to-rgba ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
                         (crows i64)) -> (tuple u8-vec (vec u8-vec) i64)
-    (if (eq cs 'rgba)
-      (vec bytes chunks crows)
-      (let* ((bps (fxshr depth 3))
-             (srow (fx* (fx* w ch) bps))
-             (drow (fx* (fx* w 4) bps)))
-        (build-storage h drow
-          (lambda ((y0 i64) (y1 i64)) -> u8-vec
-            (strip-to-rgba bytes chunks crows w ch depth cs srow drow y0 y1
-                           (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0))))))
+    (convert-to-rgbx w h ch depth cs bytes chunks crows 4 'rgba))
 
   ;; ---------------------------------------------------------------------------
   ;; Crop

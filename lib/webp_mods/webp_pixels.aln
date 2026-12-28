@@ -6,7 +6,7 @@
           PixMeta pixmeta-st pixmeta-count pixmeta-rw read-pixel-meta
           decode-pixels-from-meta-i32 decode-pixels-from-meta-u8
           Ring ring-n ring-bit vp8l-ring-open vp8l-ring-vec vp8l-ring-step! vp8l-ring-status vp8l-ring-count vp8l-ring-bit
-          code-err-msg ceil-shift pack-argb red green blue alpha
+          distance-map code-err-msg ceil-shift pack-argb red green blue alpha
           add-components subtract-components signed32-pixel)
   (import result :as res)
   (import webp_lossless_geom :as wlg)
@@ -160,7 +160,7 @@
       (u8-vec-set-u32 b4 (fx+ off 16) e)))
 
   ;; RFC 9649 Figure 20, as 120 bytes encoding (row * 16) + (8 - x) (zero .data/.rela, compact u32 fills).
-  (def- distance-map () -> u8-vec
+  (def distance-map () -> u8-vec
     (let* (((d0 !u8-vec) (u8-vec-make 120 0))
            ((d1 !u8-vec) (set-u32-5! d0 0 420939544 690423336 707140118 959907128 976624405))
            ((d2 !u8-vec) (set-u32-5! d1 20 71838501 471091527 1246116661 1163406372 54277195))

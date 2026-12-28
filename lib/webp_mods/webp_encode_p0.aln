@@ -139,28 +139,18 @@
     (eh/bitw-put (eh/bitw-put (eh/bitw-new cap) (fxor 47 (fxshl (fx- w 1) 8)) 22)
                  (fxor (fx- h 1) (fxshl hint 14)) 18))
 
-  ;; Appends five little-endian u32 words into !strbuf for compact static table construction.
-  (def- push-u32-5! ((sb !strbuf) (a i64) (b i64) (c i64) (d i64) (e i64)) -> !strbuf
-    (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb a) b) c) d) e))
-
-  ;; RFC 9649 Figure 20 distance map (120 bytes: (dy << 4) | (8 - dx)) built with zero .rodata/.data overhead.
+  ;; RFC 9649 Figure 20 distance map (120 bytes: (dy << 4) | (8 - dx)), the one the decoder reads.
   (def dist-map-str () -> str
-    (let* (((s0 !strbuf) (push-u32-5! (strbuf-new 120) 420939544 690423336 707140118 959907128 976624405))
-           ((s1 !strbuf) (push-u32-5! s0 71838501 471091527 1246116661 1163406372 54277195))
-           ((s2 !strbuf) (push-u32-5! s1 487807319 757291606 1532316740 40385843 504523111))
-           ((s3 !strbuf) (push-u32-5! s2 774007398 1296260180 1043491685 2037842296 521231699))
-           ((s4 !strbuf) (push-u32-5! s3 1312975972 790723190 1060207477 1582460259 1098675200)))
-      (strbuf-to-str (push-u32-5! s4 1646268495 2104701038 1916821329 1349476734 1885372273))))
+    (bytes-from-tvec (p/distance-map) 0 120))
 
-  ;; 128-entry static 2D distance LUT mapping (dy << 4) | (dx + 7) -> code in 1..120 (0 if absent): inverts dist-map-str.
+  ;; Stores codes i+1..120 at the 2D slots of their map entries: (dy << 4) | (dx + 7) is the entry with its low four bits flipped.
+  (def- invert-dist-map! ((dmap u8-vec) (i i64) (lut !u8-vec)) -> !u8-vec
+    (if (fx>= i 120) lut
+      (invert-dist-map! dmap (fx+ i 1) (u8-vec-set lut (fxxor (u8-vec-ref dmap i) 15) (fx+ i 1)))))
+
+  ;; 128-entry 2D distance LUT mapping (dy << 4) | (dx + 7) -> code in 1..120 (0 if absent): inverts dist-map-str.
   (def dist-2d-lut () -> str
-    (let* (((s0 !strbuf) (push-u32-5! (strbuf-new 128) 0 0 403572226 1632253992 472661072))
-           ((s1 !strbuf) (push-u32-5! s0 17041938 454101251 1716468523 573587544 84413462))
-           ((s2 !strbuf) (push-u32-5! s1 555027207 1733771055 657868892 219157534 639439631))
-           ((s3 !strbuf) (push-u32-5! s2 1784366901 843338853 387588133 824450841 1868845891))
-           ((s4 !strbuf) (push-u32-5! s3 1112432750 589966900 1093872937 1953324877 1381919091))
-           ((s5 !strbuf) (push-u32-5! s4 926563910 1363492153 2003986525 1668051318 1229739610)))
-      (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! s5 1650021707) 2020962411))))
+    (bytes-from-tvec (invert-dist-map! (p/distance-map) 0 (u8-vec-make 128 0)) 0 128))
 
   ;; Converts 1D distance d (1 <= d <= 1,048,456) to verified 2D plane code (1..120) or 1D code (d + 120).
   ;; Fast-paths d in {1, w, w+1, w-1} for w >= 9 (exact match with dy=(d+7)/w) to avoid 30-cycle idiv on RLE/top matches.

@@ -114,6 +114,11 @@
     (let ((r (res/Err msg)))
       (if (fx< (len msg) 0) (err-r msg) r)))
 
+  ;; Non-acyclic builder of the two budget errors (k 0 = work, 1 = working memory): one copy of their string loads for 47 callers.
+  (def- (err-budget a) ((k i64)) -> (res/Result a str)
+    (if (fx< k 0) (err-budget 0)
+      (err-r (if (fx= k 0) "tile: work budget exceeded" "tile: working memory budget exceeded"))))
+
   ;; Non-acyclic Err propagator for already-checked Err Results (zero err-err .rodata string; ret-sroa-opaque).
   (def- (re-err a b) ((r (res/Result a str))) -> (res/Result b str)
     (match r ((res/Err e) (err-r e)) ((res/Ok _) (re-err r))))
@@ -227,7 +232,7 @@
     (cond
       ((fx>= pos n) (res/Ok (cons has-trns ori)))
       ((fx>= chunks 65536) (err-r "tile: too many PNG chunks in probe"))
-      ((fx< rw 12) (err-r "tile: work budget exceeded"))
+      ((fx< rw 12) (err-budget 0))
       ((fx> (fx+ pos 12) n) (err-r "tile: truncated PNG chunk"))
       (t (let* ((clen (be32 data pos)) (tag (be32 data (fx+ pos 4)))
                 (off (fx+ pos 8)) (nxt (fx+ (fx+ off clen) 4)))
@@ -281,11 +286,11 @@
       ((fx>= pos n)
        (if (fx> w 0) (res/Ok (make-mediaprobe 'jpeg w h (fxand nf-fl 15) 8 nil (not (fx= (fxand nf-fl 16) 0)) (if (fx> ori 0) ori 1)))
          (err-r "tile: missing JPEG SOF header")))
-      ((fx< rw 1) (err-r "tile: work budget exceeded"))
+      ((fx< rw 1) (err-budget 0))
       ((not (fx= (byte data pos) 255)) (err-r "tile: expected JPEG marker prefix 0xFF"))
       (t (bind ((mk i64) (p1 i64) (rw1 i64)) (probe-jpg-skip-ff data n (fx+ pos 1) (fx- rw 1))
            (cond
-             ((fx= mk -3) (err-r "tile: work budget exceeded"))
+             ((fx= mk -3) (err-budget 0))
              ((fx= mk -1) (err-r "tile: unexpected end of JPEG header"))
              ((fx= mk -2) (err-r "tile: invalid JPEG marker"))
              ((or (fx= mk 217) (fx= mk 218))
@@ -297,11 +302,11 @@
              ((or (fx= mk 222) (and (fx>= mk 195) (fx<= mk 207) (not (or (fx= mk 196) (fx= mk 200)))))
               (err-r "tile: unsupported JPEG SOF marker"))
              ((fx> (fx+ p1 2) n) (err-r "tile: truncated JPEG segment"))
-             ((fx< rw1 2) (err-r "tile: work budget exceeded"))
+             ((fx< rw1 2) (err-budget 0))
              (t (let ((slen (be16 data p1)))
                   (cond
                     ((or (fx< slen 2) (fx> (fx+ p1 slen) n)) (err-r "tile: invalid JPEG segment length"))
-                    ((fx< rw1 slen) (err-r "tile: work budget exceeded"))
+                    ((fx< rw1 slen) (err-budget 0))
                     (t (let ((off (fx+ p1 2)) (end (fx+ p1 slen)) (rw2 (fx- rw1 slen)))
                          (cond
                            ((or (fx= mk 192) (fx= mk 193) (fx= mk 194))
@@ -337,7 +342,7 @@
        (if (and region? (eq kind 'none)) (err-r "tile: WebP VP8X missing image chunk")
          (res/Ok (make-webpchunk kind s0 e0 (if (fx> ori 0) ori 1) (if region? ch 0)))))
       ((fx>= chunks 65536) (err-r (if region? "tile: truncated WebP chunk" "tile: too many WebP chunks")))
-      ((and (not region?) (fx< rw 8)) (err-r "tile: work budget exceeded"))
+      ((and (not region?) (fx< rw 8)) (err-budget 0))
       ((fx> (fx+ pos 8) riff-end) (err-r "tile: truncated WebP chunk"))
       (t (let* ((tag (be32 data pos)) (clen (le32 data (fx+ pos 4))) (off (fx+ pos 8)) (end (fx+ off clen))
                 (nxt (fx+ end (fxand clen 1))) (nc (fx+ chunks 1)) (rw1 (fx- rw 8)))
@@ -498,7 +503,7 @@
           (h (pngscanc-h sc)) (ct (pngscanc-ct sc)) (lim (pngscanc-lim sc)))
       (cond
         ((fx>= pos n) (err-r "tile: PNG missing IEND chunk"))
-        ((fx< rw 12) (err-r "tile: work budget exceeded"))
+        ((fx< rw 12) (err-budget 0))
         ((fx> (fx+ pos 12) n) (err-r "tile: truncated PNG chunk"))
         (t (let* ((clen (be32 data pos)) (tag (be32 data (fx+ pos 4)))
                   (off (fx+ pos 8)) (end (fx+ off clen)) (nxt (fx+ end 4))
@@ -527,8 +532,8 @@
                     ((fx= idat-st 2) (err-r "tile: non-contiguous PNG IDAT chunks"))
                     ((fx>= cnt 16384) (err-r "tile: PNG exceeds 16384 IDAT chunk limit"))
                     ((not (mtg/tile-png-work-mem-ok? w sbpp (fx+ cnt 1) (tilelimits-max-working-bytes lim)))
-                     (err-r "tile: working memory budget exceeded"))
-                    ((and vt (fx< rw1 clen)) (err-r "tile: work budget exceeded"))
+                     (err-budget 1))
+                    ((and vt (fx< rw1 clen)) (err-budget 0))
                     ((and vt (not (png-crc-ok? data pos clen))) (err-r "tile: invalid PNG IDAT CRC"))
                     (t (png-scan-chunks sc nxt (fxor (fxand fl 7) 8) plte plte-n trns
                                         (cons (cons off end) rev-idats) (fx+ cnt 1) (if vt (fx- rw1 clen) rw1))))))
@@ -538,7 +543,7 @@
                   ((fx> idat-st 0) (err-r "tile: PNG PLTE after IDAT"))
                   ((fx= ct 0) (err-r "tile: PLTE forbidden for grayscale PNG"))
                   ((or (fx= clen 0) (fx> clen 768) (not (fx= (fxmod clen 3) 0))) (err-r "tile: invalid PNG PLTE length"))
-                  ((fx< rw1 clen) (err-r "tile: work budget exceeded"))
+                  ((fx< rw1 clen) (err-budget 0))
                   ((not (png-crc-ok? data pos clen)) (err-r "tile: invalid PNG PLTE CRC"))
                   (t (png-scan-chunks sc nxt (fxor fl 1) (copy-str-u8 data off clen (u8-vec-make clen 0) 0)
                                       (fx/ clen 3) trns rev-idats cnt (fx- rw1 clen)))))
@@ -549,7 +554,7 @@
                   ((fx> idat-st 0) (err-r "tile: PNG tRNS after IDAT"))
                   ((not has-plte) (err-r "tile: PNG tRNS before PLTE"))
                   ((fx> clen plte-n) (err-r "tile: PNG tRNS exceeds PLTE entries"))
-                  ((fx< rw1 clen) (err-r "tile: work budget exceeded"))
+                  ((fx< rw1 clen) (err-budget 0))
                   ((not (png-crc-ok? data pos clen)) (err-r "tile: invalid PNG tRNS CRC"))
                   (t (let ((nz (fx> clen 0)))
                        (png-scan-chunks sc nxt (fxor fl (if nz 6 2)) plte plte-n
@@ -565,7 +570,7 @@
       (cond
         ((or (fx< n 33) (not (fx= (be32 data 12) 1229472850)) (not (fx= (be32 data 8) 13)))
          (err-r "tile: invalid PNG IHDR header"))
-        ((fx< rw0 33) (err-r "tile: work budget exceeded"))
+        ((fx< rw0 33) (err-budget 0))
         ((not (png-crc-ok? data 8 13)) (err-r "tile: invalid PNG IHDR CRC"))
         (t (let ((w (be32 data 16)) (h (be32 data 20)) (bd (byte data 24))
                  (ct (byte data 25)) (cm (byte data 26)) (fm (byte data 27)) (im (byte data 28)))
@@ -616,12 +621,12 @@
   ;; Drains remaining zlib stream after the last scanline (verifying exact length, Adler-32, and zero trailing bytes).
   (def- png-drain-zlib-tail ((zst pz/ZStr) (rw i64)) -> (res/Result i64 str)
     (if (fx< rw 2)
-      (err-r "tile: work budget exceeded")
+      (err-budget 0)
       (bind ((code i64) (out u8-vec) (zst1 pz/ZStr) (rw1 i64)) (png-step zst (imin 16384 (fxshr rw 1)) 1 rw)
         (cond
-          ((fx= code -3) (err-r "tile: work budget exceeded"))
+          ((fx= code -3) (err-budget 0))
           ((fx< code 0) (err-r (pz/zstr-err zst1)))
-          ((fx< rw1 0) (err-r "tile: work budget exceeded"))
+          ((fx< rw1 0) (err-budget 0))
           ((fx> (u8-vec-len out) 0) (err-r "tile: excess PNG scanline data"))
           ((fx= code 1) (res/Ok rw1))
           (t (png-drain-zlib-tail zst1 rw1))))))
@@ -666,7 +671,7 @@
   (def- png-open-stream ((data str) (hdr PngTileHdr) (lim TileLimits)) -> (res/Result pz/ZStr str)
     (let ((iw (pngtilehdr-w hdr)) (ih (pngtilehdr-h hdr)) (sbpp (pngtilehdr-store-bpp hdr)))
       (if (not (mtg/tile-png-work-mem-ok? iw sbpp (pngtilehdr-idat-cnt hdr) (tilelimits-max-working-bytes lim)))
-        (err-r "tile: working memory budget exceeded")
+        (err-budget 1)
         (match (pz/zlib-stream-open data (pngtilehdr-idats hdr) (fx* ih (fx+ 1 (fx* iw sbpp))) -1 -1 16384)
           ((res/Err e) (err-r e))
           ((res/Ok z) (res/Ok (pz/zstr-with-dyn z 2048)))))))
@@ -693,19 +698,19 @@
               (let* ((take (imin avail (fx- need fill)))
                      ((pp1 !u8-vec) (u8-vec-copy pp (fx+ cur-slot fill) buf boff take)))
                 (png-stream-loop zst buf (fx+ boff take) hdr cfg y (fx+ fill take) sy cur-sh rw pp1 sbuf acc fold)))
-             ((fx< rw 2) (err-r "tile: work budget exceeded"))
+             ((fx< rw 2) (err-budget 0))
              (t
               ;; The input and output of the step are set aside first; its blocks may use the rest. A step can still read more than
               ;; its share, by the header of its last block and two bytes per output byte, which rw1 pays before the next step.
               (let* ((sc (imin 32768 (fx/ (fx+ rw 3) 4))) (wo (imin sc (fx- (fx* (fx- stop-y y) need) fill))))
                 (bind ((code i64) (out u8-vec) (zst1 pz/ZStr) (rw1 i64)) (png-step zst sc wo rw)
                   (cond
-                    ((fx= code -3) (err-r "tile: work budget exceeded"))
+                    ((fx= code -3) (err-budget 0))
                     ((fx< code 0) (err-r (pz/zstr-err zst1)))
-                    ((fx< rw1 0) (err-r "tile: work budget exceeded"))
+                    ((fx< rw1 0) (err-budget 0))
                     ((and (fx= code 1) (fx< (fx+ fill (u8-vec-len out)) need)) (err-r "tile: truncated PNG scanline data"))
                     (t (png-stream-loop zst1 out 0 hdr cfg y fill sy cur-sh rw1 pp sbuf acc fold)))))))))
-        ((fx< rw rb) (err-r "tile: work budget exceeded"))
+        ((fx< rw rb) (err-budget 0))
         (t (let ((ft (u8-vec-ref pp cur-slot)))
              (if (or (fx< ft 0) (fx> ft 4)) (err-r "tile: invalid PNG filter byte")
                (let* ((rw2 (fx- rw rb)) (cur-d (fx+ cur-slot 1)) (prev-d (fx+ prev-slot 1))
@@ -926,20 +931,20 @@
           (jpg-validate-eoi data n pos 0 rw))
          ((fx= pmk -1) (err-r "tile: truncated JPEG (missing EOI)"))
          ((fx> (fx+ pos 2) n) (err-r "tile: truncated JPEG trailing marker"))
-         ((fx< rw 2) (err-r "tile: work budget exceeded"))
+         ((fx< rw 2) (err-budget 0))
          (t (let ((slen (be16 data pos)))
               (cond
                 ((or (fx< slen 2) (fx> (fx+ pos slen) n)) (err-r "tile: invalid JPEG trailing segment"))
-                ((fx< rw slen) (err-r "tile: work budget exceeded"))
+                ((fx< rw slen) (err-budget 0))
                 (t (jpg-validate-eoi data n (fx+ pos slen) 0 (fx- rw slen))))))))
       ((fx>= pos n) (err-r "tile: truncated JPEG (missing EOI)"))
-      ((fx< rw 1) (err-r "tile: work budget exceeded"))
+      ((fx< rw 1) (err-budget 0))
       (t (let ((b (byte data pos)) (rw1 (fx- rw 1)))
            (if (not (fx= b 255))
              (jpg-validate-eoi data n (fx+ pos 1) 0 rw1)
              (bind ((mk i64) (p1 i64) (rw2 i64)) (probe-jpg-skip-ff data n (fx+ pos 1) rw1)
                (cond
-                 ((fx= mk -3) (err-r "tile: work budget exceeded"))
+                 ((fx= mk -3) (err-budget 0))
                  ((fx= mk -1) (err-r "tile: truncated JPEG (missing EOI)"))
                  ((fx= mk -2) (jpg-validate-eoi data n p1 0 rw2))
                  (t (jpg-validate-eoi data n p1 mk rw2)))))))))
@@ -1025,7 +1030,7 @@
       (if (fx> mr (jpgroicfg-stop-mr cfg))
         (let ((cost (if has-pend (jpg-roi-mr-cost tctx pend-mr ry rh) 0))
               (rw0 (jscan/mcurowstate-rem-work rstate)))
-          (if (fx< rw0 cost) (err-r "tile: work budget exceeded")
+          (if (fx< rw0 cost) (err-budget 0)
             (let (((dst1 !u8-vec) (if has-pend (jpg-flush-roi-mr tctx pend-mr pend-ps top-rows emp nil rx ry rw-px rh dst) dst)))
               (if (jpgroicfg-val-tail cfg)
                 (let ((er (jpg-validate-eoi (jpgtilectx-data tctx) (len (jpgtilectx-data tctx))
@@ -1042,7 +1047,7 @@
                 (jpg-region-loop cfg (fx+ mr 1) rs1 has-pend pend-mr pend-ps top-rows dst)
                 (let ((cost1 (if has-pend (jpg-roi-mr-cost tctx pend-mr ry rh) 0))
                       (rw1 (jscan/mcurowstate-rem-work rs1)))
-                  (if (fx< rw1 cost1) (err-r "tile: work budget exceeded")
+                  (if (fx< rw1 cost1) (err-budget 0)
                     (let* (((dst1 !u8-vec) (if has-pend (jpg-flush-roi-mr tctx pend-mr pend-ps top-rows cur-ps t rx ry rw-px rh dst) dst))
                            (rw2 (fx- rw1 cost1)) (rs2 (rs-with-rw rs1 rw2))
                            (top1 (if has-pend (jpg-save-top-rows hdr pend-ps) top-rows))
@@ -1051,7 +1056,7 @@
                       (if (and in-roi (jpgtilectx-has-vsub tctx) (not (fx= mr (jpgroicfg-idct-e cfg))))
                         (jpg-region-loop cfg (fx+ mr 1) rs2 t mr cur-ps top1 dst1)
                         (let ((cost2 (if in-roi (jpg-roi-mr-cost tctx mr ry rh) 0)))
-                          (if (fx< rw2 cost2) (err-r "tile: work budget exceeded")
+                          (if (fx< rw2 cost2) (err-budget 0)
                             (let (((dst2 !u8-vec) (if in-roi (jpg-flush-roi-mr tctx mr cur-ps top1 emp nil rx ry rw-px rh dst1) dst1)))
                               (jpg-region-loop cfg (fx+ mr 1) (if (fx> cost2 0) (rs-with-rw rs2 (fx- rw2 cost2)) rs2)
                                                nil 0 emp (jpg-save-top-rows hdr cur-ps) dst2)))))))))))))))
@@ -1069,7 +1074,7 @@
             ((not (mtg/roi-admit? rw-px rh obpp (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
              (err-r "tile: ROI exceeds pixel or byte limit"))
             ((not (mtg/tile-jpeg-work-mem-ok? iw (jpg/jpegheader-max-v hdr) (tilelimits-max-working-bytes lim)))
-             (err-r "tile: working memory budget exceeded"))
+             (err-budget 1))
             (t (let* ((first-mr (fx/ ry mpxh)) (last-mr (fx/ (fx- (fx+ ry rh) 1) mpxh))
                       (vsub (jpgtilectx-has-vsub tctx)) (mv (jpg/jpegheader-max-v hdr))
                       (idct-s (if (and vsub (fx> first-mr 0) (fx< (fx- ry (fx* first-mr mpxh)) mv)) (fx- first-mr 1) first-mr))
@@ -1101,7 +1106,7 @@
       (if (fx< y ye)
         (let* ((obpp (jpgtilectx-out-bpp tctx)) (row-cost (fx* iw obpp))
                (rw (jscan/mcurowstate-rem-work rstate)))
-          (if (fx< rw row-cost) (err-r "tile: work budget exceeded")
+          (if (fx< rw row-cost) (err-budget 0)
             (let* ((full-row (jcol/render-color-strip-u8 rplanes (jpgtilectx-geom tctx) ryb (jpgtilectx-tabs tctx)
                                                          (jpgtilectx-mode tctx) iw row-cost y (fx+ y 1)))
                    ((sbuf1 !u8-vec) (u8-vec-copy sbuf (fx* (fx- y sy) row-cost) full-row 0 row-cost))
@@ -1156,7 +1161,7 @@
             ((not (mtg/roi-admit? iw sh0 obpp (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
              (err-r "tile: strip exceeds pixel or byte limit"))
             ((not (mtg/tile-jpeg-work-mem-ok? iw (jpg/jpegheader-max-v hdr) (tilelimits-max-working-bytes lim)))
-             (err-r "tile: working memory budget exceeded"))
+             (err-budget 1))
             ((fx< (fx- (len data) (jpg/jpegheader-sos-pos hdr))
                   (fxshr (fx+ (fx* (jpg/jpegheader-mcu-rows hdr) (jpg/jpegheader-mcu-cols hdr)) 3) 2))
              (err-r "jpeg: truncated entropy-coded scan"))
@@ -1235,7 +1240,7 @@
              (cost (fx+ (prog-row-idct-work nf mv (jpg/jpegprogparsed-comp-bw pp) (jpg/jpegprogparsed-comp-bh pp)
                                             (jpg/jpegprogparsed-comp-v pp) mr 0 0)
                         (fx* (fx- y1 y0) (fx* iw obpp)))))
-        (if (fx< rw cost) (err-r "tile: work budget exceeded")
+        (if (fx< rw cost) (err-budget 0)
           (let* ((qzzs (progcfg-qzzs cfg))
                  (p0 (prog-mk-plane pp qzzs mr 0)) (p1 (prog-mk-plane pp qzzs mr 1)) (p2 (prog-mk-plane pp qzzs mr 2))
                  (pls (vec (car p0) (car p1) (car p2) (i32-vec-make 0 0)))
@@ -1387,12 +1392,12 @@
         (t (let* ((mb-w (fx/ (fx+ w 15) 16))
                   (mb-end (mtg/tile-vp8-mb-end h (fx+ ry rh))))
              (if (not (mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim)))
-               (err-r "tile: working memory budget exceeded")
+               (err-budget 1)
                (let ((yr (vp8t/vp8-decode-yuv-prefix data s0 e0 mb-end (tilelimits-validate-tail lim)
                                                      (tilelimits-max-work lim))))
                  (if (res/err-p yr) (re-err yr)
                    (let* ((pr (ok-get yr)) (yuv (car pr)) (rw1 (cdr pr)) (crop-cost (fxshl (fx* rw-px rh) 2)))
-                     (if (fx< rw1 crop-cost) (err-r "tile: work budget exceeded")
+                     (if (fx< rw1 crop-cost) (err-budget 0)
                        (let* ((pix (vp8-crop-rgba! yuv rx ry rw-px rh 0 0 (u8-vec-make crop-cost 0)))
                               (fr (mf/frame-make-packed rw-px rh 'rgba8 pix
                                                         (mf/frame-limits rw-px rh (fx* rw-px rh) crop-cost))))
@@ -1442,13 +1447,13 @@
          (err-r "tile: ROI exceeds pixel or byte limit"))
         (t (let ((may-unbundle (and (fx< (fx+ s0 5) e0) (not (fx= (fxand (byte data (fx+ s0 5)) 1) 0)))))
              (if (not (mtg/tile-vp8l-work-ok? w h may-unbundle (tilelimits-max-working-bytes lim)))
-               (err-r "tile: working memory budget exceeded")
+               (err-budget 1)
                (let ((tr (wtr/decode-transforms-for-rgba-budget (wh/make-bitinput data (fxshl e0 3))
                                                                 (fxshl (fx+ s0 5) 3) w h 512 16777216 65536
                                                                 (tilelimits-max-work lim))))
                  (if (res/err-p tr) (re-err tr)
                    (let* ((rdb (ok-get tr)) (rd (car rdb)) (rw1 (cdr (cdr rdb))) (crop-cost (fxshl (fx* rw-px rh) 2)))
-                     (if (fx< rw1 crop-cost) (err-r "tile: work budget exceeded")
+                     (if (fx< rw1 crop-cost) (err-budget 0)
                        (let* ((pal (wtr/rgbaready-defer-pal rd))
                               (mode (cond ((fx> (i32-vec-len pal) 0) 2) ((wtr/rgbaready-defer-green rd) 1) (t 0)))
                               (rpal (if (fx= mode 2) (vp8l-swizzle-pal pal 0 (i64-vec-make 256 0)) (i64-vec-make 0 0)))
@@ -1489,7 +1494,7 @@
   (def- thumb-finish-frame ((fr0 mf/Frame) (ori-meta i64) (auto-orient bool) (tw i64) (th i64)
                             (lim TileLimits) (rem-work i64)) -> (res/Result ThumbResult str)
     (if (fx< rem-work 0)
-      (err-r "tile: work budget exceeded")
+      (err-budget 0)
       (let* ((ori (fxand ori-meta 255)) (mw (tilelimits-max-img-w lim)) (mh (tilelimits-max-img-h lim))
              (mwb (tilelimits-max-working-bytes lim))
              (do-ori (and auto-orient (fx> ori 1) (fx<= ori 8)))
@@ -1503,7 +1508,7 @@
         (if (res/err-p fr1-res) (re-err fr1-res)
           (let ((fr1 (ok-get fr1-res)) (rw1 (fx- rem-work ori-work)))
             (cond
-              ((fx< rw1 0) (err-r "tile: work budget exceeded"))
+              ((fx< rw1 0) (err-budget 0))
               ((and (fx= (mf/frame-width fr1) tw) (fx= (mf/frame-height fr1) th))
                (res/Ok (make-thumbresult fr1 ori-meta do-ori)))
               (t (let* ((flim-out (mf/frame-limits tw th (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
@@ -1515,8 +1520,8 @@
                               (base-wb i64) (base-wrk i64) (rem-wrk i64) (lim TileLimits)) -> (res/Result i64 str)
     (let ((mwb (tilelimits-max-working-bytes lim)))
       (cond
-        ((fx> base-wb mwb) (err-r "tile: working memory budget exceeded"))
-        ((fx> base-wrk rem-wrk) (err-r "tile: work budget exceeded"))
+        ((fx> base-wb mwb) (err-budget 1))
+        ((fx> base-wrk rem-wrk) (err-budget 0))
         ((and (fx= sw tw) (fx= sh th)) (res/Ok 0))
         (t (let* ((flim-out (mf/frame-limits tw th (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
                   (plim-all (mf/pipeline-limits mwb (tilelimits-max-work lim)))
@@ -1524,8 +1529,8 @@
              (if (res/err-p rbr) (re-err rbr)
                (let ((rb (ok-get rbr)))
                  (cond
-                   ((fx> (fx+ base-wb (mr/resizebudget-working-bytes rb)) mwb) (err-r "tile: working memory budget exceeded"))
-                   ((fx> (fx+ base-wrk (mr/resizebudget-work rb)) rem-wrk) (err-r "tile: work budget exceeded"))
+                   ((fx> (fx+ base-wb (mr/resizebudget-working-bytes rb)) mwb) (err-budget 1))
+                   ((fx> (fx+ base-wrk (mr/resizebudget-work rb)) rem-wrk) (err-budget 0))
                    (t (res/Ok (mr/resizebudget-work rb)))))))))))
 
   ;; Finishes JPEG thumbnail after decode: handles normal scaled output and re-admits rare 2nd-SOS full-res fallback.
@@ -1573,7 +1578,7 @@
         ((not (mtg/roi-admit? tw th out-ch (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
          (err-r "tile: thumbnail exceeds pixel or byte limit"))
         ((and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))
-         (err-r "tile: working memory budget exceeded"))
+         (err-budget 1))
         (t (let* ((planes-b (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay)
                                                      (jpg/jpegsoflayout-comp-bw lay) (jpg/jpegsoflayout-comp-bh lay)
                                                      mh eff-s))
@@ -1723,6 +1728,11 @@
              ((res/Ok _) attempt)
              ((res/Err _) (thumb-jpeg data lay max-w max-h tw th ori turn 0 lim))))))))
 
+  ;; Wraps the pixels of a thumbnail that was sampled from rows, already turned by EXIF orientation ori when turn.
+  (def- thumb-of-rows ((tw i64) (th i64) (fmt sym) (buf u8-vec) (ori i64) (turn bool)) -> (res/Result ThumbResult str)
+    (let ((fr (mf/frame-make-packed tw th fmt buf (mf/frame-limits tw th (fx* tw th) (u8-vec-len buf)))))
+      (if (res/err-p fr) (re-err fr) (res/Ok (make-thumbresult (ok-get fr) ori turn)))))
+
   ;; Decodes a non-interlaced PNG thumbnail from rows, with about 0.6 MiB plus six rows of scratch (pngbudget-rows-bytes).
   (def- thumb-png-rows ((data str) (bud mdc/PngBudget) (tw i64) (th i64) (ori i64) (turn bool)
                         (lim TileLimits)) -> (res/Result ThumbResult str)
@@ -1731,15 +1741,13 @@
            (mem (fx+ (mdc/pngbudget-rows-bytes bud) (fx+ 4096 (fx+ out (fxshl (fx+ tw th) 5)))))
            (wrk (fx+ (mdc/pngbudget-rows-work bud) (fxshl out 4))))
       (cond
-        ((fx> mem (tilelimits-max-working-bytes lim)) (err-r "tile: working memory budget exceeded"))
+        ((fx> mem (tilelimits-max-working-bytes lim)) (err-budget 1))
         ;; The rows alone cost one unit per byte, which png-rows-thumb charges together with the blocks.
-        ((fx> (fx+ wrk (mdc/pngbudget-expected-bytes bud)) mwrk) (err-r "tile: work budget exceeded"))
+        ((fx> (fx+ wrk (mdc/pngbudget-expected-bytes bud)) mwrk) (err-budget 0))
         (t (let ((r (pr/png-rows-thumb data (img/image-limits-i64 (tilelimits-max-img-w lim) (tilelimits-max-img-h lim) 1073741824 8589934592)
                                        tw th (if turn ori 1) (fx- mwrk wrk))))
              (if (res/err-p r) (re-err r)
-               (let ((fr (mf/frame-make-packed tw th (cond ((fx= ch 1) 'gray8) ((fx= ch 3) 'rgb8) (t 'rgba8)) (ok-get r)
-                                               (mf/frame-limits tw th (fx* tw th) out))))
-                 (if (res/err-p fr) (re-err fr) (res/Ok (make-thumbresult (ok-get fr) ori turn))))))))))
+               (thumb-of-rows tw th (cond ((fx= ch 1) 'gray8) ((fx= ch 3) 'rgb8) (t 'rgba8)) (ok-get r) ori turn)))))))
 
   ;; PNG thumbnail route: composed admission via live media_decode_core/png-admit-budget-with + orient + ResizeBilinear.
   ;; The orientation comes from the eXIf that the admission walk passed, so a late eXIf needs no second, uncharged walk.
@@ -1793,8 +1801,8 @@
            (pl (rs/row-sample-plan w h tw th (if turn ori 1) 0 (if is-vp8 3 4) 4)))
       (cond
         ((or (fx< mem (if is-vp8 (fx* 1536 (fxshr (fx+ w 15) 4)) 0)) (and (or (not is-vp8) (and (fx> ap 0) (fx= (fxand (byte data a0) 3) 1))) (fx< words 0)))
-         (err-r "tile: working memory budget exceeded"))
-        ((fx< work 0) (err-r "tile: work budget exceeded"))
+         (err-budget 1))
+        ((fx< work 0) (err-budget 0))
         (t (let* ((wd (imin words 8388608))
                   (r (cond
                        ((not is-vp8)
@@ -1807,9 +1815,7 @@
                ((res/Err e) (err-r (cond ((string-eq-at e 0 "webp: Huffman tables exceed") "tile: working memory budget exceeded")
                                          ((string-eq-at e 0 "webp: animation work limit") "tile: work budget exceeded")
                                          (t e))))
-               ((res/Ok buf)
-                (let ((fr (mf/frame-make-packed tw th 'rgba8 buf (mf/frame-limits tw th (fx* tw th) out))))
-                  (if (res/err-p fr) (re-err fr) (res/Ok (make-thumbresult (ok-get fr) ori turn)))))))))))
+               ((res/Ok buf) (thumb-of-rows tw th 'rgba8 buf ori turn))))))))
 
   ;; WebP (VP8 / VP8L) thumbnail route: composed working-memory + work admission + orient + ResizeBilinear, or from rows when
   ;; the raster does not fit or has an ALPH plane.
@@ -1851,7 +1857,7 @@
                                   ;; Only a picture that does not fit with the slow bit reader for all bytes needs a look at its partitions.
                                   (let ((a (funcall adm (if is-vp8 (fxshl (fx- e0 s0) 9) 0))))
                                     (if (and is-vp8 (res/err-p a)) (funcall adm (vp8-bytes-work data s0 e0)) a))
-                                  (err-r "tile: working memory budget exceeded"))))
+                                  (err-budget 1))))
                         (if (res/err-p ad) (thumb-webp-rows data ck w h tw th (and auto-orient (fx> ori 1)) lim)
                           (let* ((rlim (make-tilelimits (tilelimits-max-input-bytes lim) (tilelimits-max-img-w lim)
                                                         (tilelimits-max-img-h lim) (fx* w h) dec-out mwb mwrk
