@@ -23,6 +23,9 @@
 ;;;      call in a leaf frame, and a malformed handler epilogue are rejected.
 ;;;   8. Name cap: a 16 MiB control-byte custom-section name is rejected before UTF-8 scanning and escaping, while a
 ;;;      100,000-byte name still passes.
+;;;   9. A `usize` hash of 17 or 40 constants of 2^27 and up compiles with `--verify-ir` at -O1/-O2/-Os (-Os lowers them to
+;;;      five-byte `i32.const` integers, which are not relocated addresses), while a `.rodata` store and an out-of-bounds
+;;;      relocation addend forged into the same object are still rejected.
 
 (import sh :as sh)
 (import str :as s)
@@ -90,6 +93,16 @@
   (bytes-concat (list
     "(const-table SBOX (array u8 8) (10 20 30 40 50 60 254 128))\n"
     "(def k_ro ((k i64)) -> i64 (return (+ k (table-ref SBOX 3))))\n")))
+
+;; `usize` hash of `n` distinct constants (each at least 2^27, alternating `bit-xor` and `+`), then a `.rodata` read.
+(def- wv-wide-src ((n i64)) -> str
+  (cat "(def k_wide ((x usize)) -> usize (return " (wv-wide-expr 0 n "x") "))\n" (wv-ro-src)))
+
+;; Wrap `acc` in rounds `i .. n - 1` of the `wv-wide-src` hash.
+(def- wv-wide-expr ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (wv-wide-expr (fx+ i 1) n
+      (cat "(" (if (fx= (fxand i 1) 0) "bit-xor " "+ ") acc " " (str (fx+ 134217728 (fxand (fx* (fx+ i 1) 2654435769) 2147483647))) ")"))))
 
 ;; Committed `local-buf` frame whose unchecked `(at src idx)` reads lower to inline bounds traps (`--trap-mode inline`).
 (def- wv-trap-src () -> str
@@ -324,6 +337,25 @@
       (write-file mo forged)
       (wv-fail "4: j_rodata_store.o (.rodata load forged into a store) is rejected" "read-only data symbol"
         (wv-vargs irv mo nil)))))
+
+;; Wide `usize` constants pass at every -O level, and forged static-data accesses beside them are rejected.
+(def- wv-test-wide ((alien str) (irv str) (dir str) (n i64)) -> any (!io !fs !exec)
+  (let* ((src (wv-put dir "wide.aln" (wv-wide-src n))) (o (cat dir "/wide.o")) (mo (cat dir "/wide_forged.o"))
+         (lbl (lambda ((s str)) -> str (cat "9: " (str n) " wide usize constants " s)))
+         (build (lambda ((opt str)) -> str
+                  (wv-ok (lbl (cat "+ --verify-ir at " opt)) "Built"
+                    (list alien "--alien-s" "--target" "wasm32-none" opt "--file" src "--out-obj" o "--verify-ir")))))
+    (build "-O1")
+    (build "-O2")
+    (build "-Os")
+    (let* ((bs (read-file o)) (st (wv-forge-rodata-store bs)) (k (fx- (string-find bs "target_features" 0) 4)))
+      (wv-check (lbl "object holds a .rodata load whose relocation addend is 3") (and (fx> (len st) 0) (fx= (at bs k) 3)))
+      (write-file mo st)
+      (wv-fail (lbl "beside a forged .rodata store") "read-only data symbol" (wv-vargs irv mo nil))
+      (write-file mo (wv-poke bs k 8))
+      (wv-fail (lbl "beside a forged relocation addend 8") "overruns data symbol" (wv-vargs irv mo nil))
+      (write-file mo (wv-poke bs k 9))
+      (wv-fail (lbl "beside a forged relocation addend 9") "is outside data symbol" (wv-vargs irv mo nil)))))
 
 ;; Real-object mutant plus linked `.wasm` validation via `wasm-ld` when available.
 (def- wv-test-mutant-and-link ((irv str) (dir str)) -> any (!io !fs !exec)
@@ -625,6 +657,8 @@
                          (wv-test-policy alien irv dir src fsrc)
                          (wv-test-kills irv dir)
                          (wv-test-rodata alien irv dir)
+                         (wv-test-wide alien irv dir 17)
+                         (wv-test-wide alien irv dir 40)
                          (wv-test-traps alien irv dir)
                          (wv-test-name-cap irv dir)
                          (wv-test-br alien irv dir)

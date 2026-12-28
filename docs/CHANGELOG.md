@@ -15,6 +15,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   chunks. That path doesn't collect here, and neither do Wasm32 objects, ELF executables or the native Windows compiler.
 - The `make verify` wiring check temporarily accepts either of two complete sets of Make cache macros, so a follow-up can replace them and narrow it back.
   It now also refuses a pinned macro that is conditional, uses `?=`, `+=` or `override`, or has the `CACHE_OS_SH` body of the other system.
+- `--verify-ir` on `wasm32-none` no longer rejects valid code that mixes more than 16 large integers into one value, such as
+  a `usize` hash at `-Os`. The Wasm verifier took every five-byte `i32.const` for a possible static-data address. It now
+  tracks only the ones `reloc.CODE` relocates. The 16-address cap, bounds and `.rodata` write checks on those are unchanged.
 - **`--opt-notes` accepts Apple clang 21 / `ld-27106.1` (Xcode 27.2, [#57](https://github.com/alienlang/alien/issues/57)):** With no inputs this linker
   exits 1 on an undefined `_main`. The probe takes that exact report after a versioned Apple `ld` banner, its build lines and
   its search paths, and refuses anything else. When the probe refuses a linker, the error now gives the reason and the line.
