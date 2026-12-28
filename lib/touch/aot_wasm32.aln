@@ -6,7 +6,7 @@
 ;;; and env.am_rt_* from alien_touch_core.wasm (AOT-only core with am_vm
 ;;; dead-stripped), executing at native browser/Node/Bun Wasm JIT speed.
 ;;;
-;;; Wasm32 AmExecCtx offsets (pinned by _Static_assert in am_wasm_aot_exports.c):
+;;; Wasm32 AmExecCtx offsets (pinned by tests/touch/unit/test_layout_offsets.aln):
 ;;;   depth = 44 (u32), fuel = 48 (i64), work = 56 (i64), trap = 68 (i32).
 ;;;
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.

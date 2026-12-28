@@ -132,7 +132,7 @@ All host APIs enforce the existing AlienTouch single-UI-thread confinement contr
 - **Android (`ext/touch/android/am_jni_bridge.c`, `AlienJniBridge.java`, `AlienTouchHost.java`):**
   - `nativeApplyAmbsChunk(long handle, byte[] chunk, int len)` validates admission & envelope-vs-AMBP header; returns `AM_STATUS_PATCH_PENDING` (`2`) while buffering, `AM_OK` (`0`) when verified and ready, or negative `AmStatus` on abort.
   - `AlienTouchHost.applyAmbsChunk(byte[] chunk)` runs synchronized on the UI thread, retrieves the verified `AMBP` buffer via `nativeTakeCompletedAmbs(handle)`, applies it through `AlienViewReconciler.apply` (which validates all ops before mutating views), and calls `nativeCommitAmbsApplied(handle, epoch, seq)` **only if** `reconciler.apply` succeeds (`AM_OK`); direct `AMBP` apply also calls `nativeCommitAmbsApplied` on success.
-- **Web / Wasm32 (`ext/touch/web/am_wasm_exports.c`, `ext/touch/web/am_web_host.mjs`):**
+- **Web / Wasm32 (`am_wasm_bridge_s.als`, `ext/touch/web/am_web_host.mjs`):**
   - Wasm exports `am_wasm_ambs_feed(ptr, len)`, `am_wasm_ambs_ptr()`, `am_wasm_ambs_len()`, and `am_wasm_ambs_commit(epoch, seq)` backed by a 64 KiB static BSS reassembly buffer in Wasm linear memory.
   - `am_web_host.mjs`: `applyAmbsChunk(u8)` feeds chunks, invokes `reconciler.apply` (pre-validated before DOM mutations), and calls `am_wasm_ambs_commit` only on success; direct `applyPatch` commits the same watermark on success.
 

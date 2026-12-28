@@ -11,7 +11,7 @@
   (export check-quick-dirs exercise-bridge)
 
 
-  ;; Exercise the bridge kernels of am_wasm_exports_s.als and their C boundary: buffer plan, admission, lazily grown
+  ;; Exercise the bridge exports and their engine boundary: buffer plan, admission, lazily grown
   ;; regions and sticky headers.
   (def exercise-bridge ((node-bin str) (tmp str) (wasm-path str) (bytes str) (counter str) (eff-bc str)
                            (dev bool)) -> bool (!fs !exec)
@@ -59,11 +59,12 @@
 
   ;; A build without the size search can't write to the directory of the shipped files, whatever its name is there.
   (def check-quick-dirs ((tmp str)) -> bool (!fs !fs-ro !exec)
-    (let* ((root (or (sh/cwd) ".")) (far (cat tmp "/far")) (link (cat tmp "/link")) (up (cat tmp "/up")))
+    (let* ((root (or (sh/cwd) ".")) (far (cat tmp "/far")) (link (cat tmp "/link")) (up (cat tmp "/up")) (link2 (cat tmp "/far2")))
       (sh/mkdir-p (cat far "/build"))
       (chk-eq-i (at (sh/exec-cmd (list "ln" "-s" (cat root "/build/wasm") link) "") 0) 0 "link to build/wasm")
       (chk-eq-i (at (sh/exec-cmd (list "ln" "-s" (cat root "/build") up) "") 0) 0 "link to build")
-      (check-quick-refused root root (list "build/wasm" "./build//wasm/" "lib/../build/wasm" (cat root "/build/wasm") link (cat up "/wasm") (cat tmp "/none/out") ""))
+      (chk-eq-i (at (sh/exec-cmd (list "ln" "-s" (cat far "/build") link2) "") 0) 0 "link to the build directory of another checkout")
+      (check-quick-refused root root (list "build/wasm" "./build//wasm/" "lib/../build/wasm" (cat root "/build/wasm") link (cat up "/wasm") (cat far "/build/wasm") (cat link2 "/wasm") (cat tmp "/none/out") ""))
       (check-quick-refused (cat root "/ext/touch") root (list "../../build/wasm" (cat root "/build/wasm") link))
       (check-quick-refused far root (list "build/wasm" (cat far "/build/wasm") (cat root "/build/wasm") "../link" "../up/wasm"))
       (let ((ok (cat (quick-build root root (cat tmp "/quick")) (quick-build far root "wasm"))))

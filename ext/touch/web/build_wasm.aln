@@ -5,6 +5,8 @@
 (import result :as r)
 (import deflate :as deflate)
 (import wasm_diet :as diet)
+(import touch.aot_wasm32_enc :only (u32-leb))
+(import touch.wasm_abi :only (wasm-abi-source))
 (import touch.layout_build :only (reload-size-abi))
 
 ;; Construct the runtime vector that represents a typed tuple.
@@ -733,21 +735,42 @@
                                  "-include" hdr "-S" "-o" "/dev/null" "-x" "c" (cat core "/am_runtime.h"))))))
 
 ;; Both engines use the bridge policy and the separate Wasm linear-memory leaf.
-(def- web-leaves ((alien str) (web str) (tmp str)) -> (list str) !exec
-  (let ((bridge (cat tmp "/am_wasm_exports_s.o")) (memory (cat tmp "/am_wasm_memory_s.o")))
-    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
-                   "--file" (cat web "/am_wasm_exports_s.als") "--emit-header" (cat tmp "/am_wasm_exports_s.h")
-                   "--out-obj" bridge))
-    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir" "--allow-wasm-grow"
-                   "--file" (cat web "/am_wasm_memory_s.als") "--emit-header" (cat tmp "/am_wasm_memory_s.h")
-                   "--out-obj" memory))
-    (list bridge memory)))
+(def- bridge-source ((web str) (tmp str) (stem str) (dev bool)) -> str (!fs !fs-ro)
+  (let* ((src (cat tmp "/" stem ".als")) (core (cat (sh/dirname web) "/core"))
+         (body (s/replace-all (read-file (cat web "/" stem ".als")) "@WASM_DEV@" (if dev "1" "0"))))
+    (write-file src (wasm-abi-source (cat (read-file (cat core "/am_layouts.als")) "\n"
+                                         (read-file (cat web "/am_wasm_layouts.als")) "\n" body)))
+    src))
 
-;; Keep the VM and AOT core lists identical.
-(def- core-leaves ((alien str) (core str) (tmp str)) -> (list str) (!exec !fs !fs-ro)
+;; Compile each bridge leaf against the shared declarations before verifying its object.
+(def- bridge-leaf ((alien str) (web str) (tmp str) (stem str) (flags (list str)) (dev bool)) -> str (!exec !fs !fs-ro)
+  (let ((obj (cat tmp "/" stem ".o")) (src (bridge-source web tmp stem dev)))
+    (command (append (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
+                           "--file" src "--out-obj" obj) flags))
+    obj))
+
+;; The bridge for one mode: shared policy and turns, optional VM features, and mode hooks.
+(def- bridge-leaves ((alien str) (web str) (tmp str) (mode str)) -> (list str) (!exec !fs !fs-ro)
+  (let ((ffi (list "--allow-static-mut" "--allow-extern-c" "--allow-fp-simd")) (dev (equal mode "dev")))
+    (append (list (bridge-leaf alien web tmp "am_wasm_exports_s" nil dev)
+                  (bridge-leaf alien web tmp "am_wasm_memory_s" (list "--allow-wasm-grow") dev)
+                  (bridge-leaf alien web tmp "am_wasm_bridge_s" ffi dev))
+            (append (if (equal mode "aot") nil (list (bridge-leaf alien web tmp "am_wasm_vm_s" ffi dev)))
+                    (list (bridge-leaf alien web tmp (cat "am_wasm_" mode "_s")
+                            (if (equal mode "aot") (cons "--allow-wasm-import" (cons "app.meta:i32->i64" ffi)) ffi) dev))))))
+
+;; The bridge of the AOT core owns the exported am_rt_mk_effect, which narrows the kind. Write the value runtime with another
+;; name for its own one, and return the directory of that copy.
+(def- renamed-values ((core str) (tmp str)) -> str (!fs !fs-ro)
+  (write-file (cat tmp "/am_rt_leaf_s.als")
+    (s/replace-all (read-file (cat core "/am_rt_leaf_s.als")) "am_rt_mk_effect" "am_rt_mk_effect_core"))
+  tmp)
+
+;; Keep the VM and AOT core lists identical. The value runtime comes from the directory `values`.
+(def- core-leaves ((alien str) (core str) (tmp str) (values str)) -> (list str) (!exec !fs !fs-ro)
   (let ((repo (sh/dirname (sh/dirname (sh/dirname core)))))
     (list (core-leaf alien core tmp "am_layout_leaf_s") (core-leaf alien core tmp "am_reconcile_leaf_s")
-          (core-leaf alien core tmp "am_codec_leaf_s") (core-leaf alien core tmp "am_rt_leaf_s")
+          (core-leaf alien core tmp "am_codec_leaf_s") (core-leaf alien values tmp "am_rt_leaf_s")
           (core-leaf alien core tmp "am_runtime_leaf_s") (core-leaf alien core tmp "am_ambp_stream")
           (core-leaf alien (cat repo "/lib/touch") tmp "am_core_leaf_s"))))
 
@@ -759,40 +782,71 @@
     (list obj (core-leaf alien core tmp "am_reload_leaf_s")
           (core-leaf alien (cat repo "/lib/touch") tmp "am_core_reload_leaf_s"))))
 
+;; Frame one Wasm section, subsection or name.
+(def- item ((body str)) -> str (cat (u32-leb (len body)) body))
+(def- section ((id i64) (body str)) -> str (cat (bytes-byte id) (item body)))
+
+;; Assemble small, fixed opcode and metadata fragments as binary strings.
+(def- opbytes ((xs (list i64))) -> str
+  (if (null xs) "" (cat (bytes-byte (car xs)) (opbytes (cdr xs)))))
+
+;; Alien-S Wasm objects cannot import data symbols yet. Emit a single hidden
+;; (i32)->i32 accessor with three lld address relocations and no loads, stores,
+;; calls or stack frame. The engine still owns the objects it checks by identity.
+(def- slab-tier-object ((tmp str)) -> str !fs
+  (let* ((path (cat tmp "/am_wasm_slab_tier.o"))
+         (symtab (cat (opbytes '(4 0 4 0)) (item "am_wasm_b_slab_config")
+                      (opbytes '(1 16)) (item "AM_SLAB_WIDGET") (opbytes '(1 16)) (item "AM_SLAB_COMPACT")
+                      (opbytes '(1 16)) (item "AM_SLAB_FEED")))
+         (addr (opbytes '(65 128 128 128 128 0))) ;; i32.const with a relocatable five-byte immediate.
+         (body (cat (bytes-byte 0) addr addr addr
+                    (opbytes '(32 0 65 1 70 27 32 0 69 27 11)))) ;; tier == 0 ? widget : tier == 1 ? compact : feed
+         (relocs (opbytes '(2 3 4 4 1 0 4 10 2 0 4 16 3 0)))) ;; code section, three R_WASM_MEMORY_ADDR_SLEB entries
+    (write-file path (cat (opbytes '(0 97 115 109 1 0 0 0))
+                          (section 1 (opbytes '(1 96 1 127 1 127))) (section 3 (opbytes '(1 0)))
+                          (section 10 (cat (bytes-byte 1) (item body)))
+                          (section 0 (cat (item "linking") (bytes-byte 2) (section 8 symtab)))
+                          (section 0 (cat (item "reloc.CODE") relocs))))
+    path))
+
 ;; Stage the build privately and publish only after all gates pass.
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool) (search bool) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          ;; Without inlining, release C is smaller, as in the AOT core.
          (outline (if dev nil (list "-mllvm" "-inline-threshold=0")))
-         (core-eng (list "am_runtime.c"))
-         (aux-eng nil)
-         (core-src (prefix-names (cat core "/") core-eng))
-         (aux-src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") aux-eng)))
+         (core-src (list (cat core "/am_runtime.c")))
          (base-flags (append (list cc "--target=wasm32" "-std=c11" "-ffreestanding" "-fno-builtin"
                                    "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
                                    "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
                                    (cat "-I" core) (cat "-I" tmp))
                              (if dev nil (list "-DALIEN_TOUCH_RELEASE"))))
-         (core-flags (append base-flags (list "-Oz" "-flto")))
-         (aux-flags (append base-flags (list "-Oz" "-flto")))
+         (flags (append base-flags (list "-Oz" "-flto")))
          (file (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))
          (wasm (cat tmp "/" file)))
-    (let* ((leaves (append (web-leaves alien web tmp) (vm-leaves alien core tmp) (core-leaves alien core tmp)
-                           (if dev (reload-leaves alien core tmp) nil)))
-           (_ (check-layout-pins core-flags core tmp))
-           (_ (check-vm-pins core-flags core tmp))
-           (c-objs (append (compile-files aux-src (append aux-flags outline) tmp nil)
-                           (compile-files core-src (append core-flags outline) tmp nil)))
-           ;; This order of the same objects puts similar code of the release VM within reach of gzip.
-           (objects (if dev (append leaves c-objs)
-                      (prefix-names (cat tmp "/")
-                        (list "am_codec_leaf_s.o" "am_vm_leaf_s.o" "am_rt_leaf_s.o"
-                              "am_reconcile_leaf_s.o" "am_runtime.c.o" "am_runtime_leaf_s.o" "am_core_leaf_s.o" "am_layout_leaf_s.o" "am_anim_abi.o"
-                              "am_wasm_memory_s.o" "am_wasm_exports.c.o" "am_ambp_stream.o" "am_wasm_exports_s.o")))))
+    (bridge-leaves alien web tmp (if dev "dev" "release"))
+    (slab-tier-object tmp)
+    (vm-leaves alien core tmp)
+    (core-leaves alien core tmp core)
+    (if dev (reload-leaves alien core tmp) nil)
+    (check-layout-pins flags core tmp)
+    (check-vm-pins flags core tmp)
+    (compile-files core-src (append flags outline) tmp nil)
+    ;; Each order of the objects puts similar code of its VM within reach of gzip.
+    (let ((objects (prefix-names (cat tmp "/")
+                     (if dev
+                       (list "am_vm_leaf_s.o" "am_runtime_leaf_s.o" "am_reconcile_leaf_s.o" "am_core_leaf_s.o" "am_ambp_stream.o"
+                             "am_layout_leaf_s.o" "am_wasm_exports_s.o" "am_anim_abi.o" "am_wasm_memory_s.o" "am_reload_leaf_s.o"
+                             "am_core_reload_leaf_s.o" "am_rt_leaf_s.o" "am_codec_leaf_s.o" "am_reload_s.o" "am_wasm_vm_s.o"
+                             "am_wasm_dev_s.o" "am_wasm_bridge_s.o" "am_wasm_slab_tier.o" "am_runtime.c.o")
+                       (list "am_codec_leaf_s.o" "am_vm_leaf_s.o" "am_rt_leaf_s.o"
+                             "am_reconcile_leaf_s.o" "am_runtime.c.o" "am_runtime_leaf_s.o" "am_core_leaf_s.o" "am_layout_leaf_s.o" "am_anim_abi.o"
+                             "am_wasm_memory_s.o" "am_wasm_vm_s.o" "am_wasm_bridge_s.o" "am_wasm_release_s.o"
+                             "am_wasm_slab_tier.o" "am_ambp_stream.o" "am_wasm_exports_s.o")))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--compress-relocations" "--merge-data-segments"
-                            "--lto-O3" "-o" wasm) objects)))
+                            "--lto-O3" "--fatal-warnings" "-o" wasm)
+                       (append (prefix-names "--export=" (expected-exports dev)) objects))))
   ;; The linked module and the final one pass the same audit, and check-shrunk compares them. Function names and indexes stay, so a trap names the same functions. Dev builds skip the search, because
   ;; they are rebuilt on every edit.
   (let* ((audited (read-file wasm))
@@ -807,7 +861,8 @@
          (raw (len bytes))
          (gz (len (command (list gzip "-6nc" stripped)))))
     (need (<= raw (* 1024 (if dev 145 96))) "raw size budget exceeded")
-    (need (<= gz (* 1024 (if dev 60 44))) "gzip size budget exceeded")
+    ;; A test build without the size search is larger and never ships, so it need not fit.
+    (if search (need (<= gz (* 1024 (if dev 60 44))) "gzip size budget exceeded") nil)
     (need (sh/mkdir-p out-dir) "cannot create output directory")
     (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish Wasm")
     (print (cat file ": raw=" (str raw) " gzip=" (str gz) " stack=" (str stack) " bytes"))
@@ -843,23 +898,23 @@
 (def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (search bool) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
-         (engine (list "am_runtime.c"))
-         (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
+         (src (list (cat core "/am_runtime.c")))
          (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-mbulk-memory" "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
                       "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
                       "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core) (cat "-I" tmp)))
          (file "alien_touch_core.wasm")
          (wasm (cat tmp "/" file)))
-    (core-leaves alien core tmp)
-    (web-leaves alien web tmp)
+    (core-leaves alien core tmp (renamed-values core tmp))
+    (bridge-leaves alien web tmp "aot")
+    (slab-tier-object tmp)
     (check-layout-pins flags core tmp)
     (check-vm-pins flags core tmp)
     (compile-files src (append flags (list "-mllvm" "-inline-threshold=0")) tmp nil)
     (let ((objects (prefix-names (cat tmp "/")
-                     (list "am_rt_leaf_s.o" "am_runtime.c.o" "am_runtime_leaf_s.o" "am_reconcile_leaf_s.o"
-                           "am_wasm_aot_exports.c.o" "am_wasm_exports_s.o" "am_core_leaf_s.o" "am_codec_leaf_s.o" "am_wasm_memory_s.o"
-                           "am_layout_leaf_s.o"))))
+                     (list "am_rt_leaf_s.o" "am_runtime.c.o" "am_runtime_leaf_s.o" "am_reconcile_leaf_s.o" "am_wasm_aot_s.o"
+                           "am_wasm_bridge_s.o" "am_wasm_slab_tier.o" "am_wasm_exports_s.o" "am_core_leaf_s.o"
+                           "am_codec_leaf_s.o" "am_wasm_memory_s.o" "am_layout_leaf_s.o"))))
       ;; Remove padded LEB slots from the mixed C/Alien-S AOT module. Both kinds of loop invariant motion add bytes
       ;; to it, so they are off or limited. So does strength reduction, but without it loops over long texts take 14
       ;; to 46% more time.
@@ -867,8 +922,8 @@
                              "--strip-debug" "--compress-relocations" "--merge-data-segments" "--lto-O3"
                              "-mllvm" "-inline-threshold=-25"
                              "-mllvm" "-disable-machine-licm" "-mllvm" "-licm-mssa-optimization-cap=0"
-                             (cat "--Map=" tmp "/aot_core.map") "-o" wasm)
-                       (append (prefix-names "--export=am_rt_" (without "mk_effect" (rt-names (rt-exports)))) objects))))
+                             "--fatal-warnings" (cat "--Map=" tmp "/aot_core.map") "-o" wasm)
+                       (append (prefix-names "--export=" (aot-exports)) objects))))
     (check-aot-link-map (cat tmp "/aot_core.map"))
     (check-aot-exports (read-file wasm))
     ;; This module has no audit of its own, so check-shrunk ties its bytes to the linked ones. Names
@@ -888,11 +943,12 @@
       (print (cat file ": raw=" (str raw) " gzip=" (str gz) " bytes"))
       0)))
 
-;; True when dir is not the default directory of the shipped files, in this checkout or in the working directory. All
-;; are compared by their resolved paths. A path that does not resolve, because its parent is missing, is refused too.
+;; True when dir is not a default directory of the shipped files: that of this checkout or of the working directory, or
+;; any build/wasm, which can be that of another checkout. All are compared by their resolved paths. A path that does not
+;; resolve, because its parent is missing, is refused too.
 (def- test-dir? ((dir str) (root str)) -> bool !exec
   (let ((real (or (sh/realpath dir) "")))
-    (not (includes real (list "" (or (sh/realpath (cat root "/build/wasm")) "") (or (sh/realpath "build/wasm") ""))))))
+    (not (or (s/ends-with real "/build/wasm") (includes real (list "" (or (sh/realpath (cat root "/build/wasm")) "") (or (sh/realpath "build/wasm") "")))))))
 
 ;; CLI uses the script location so it can build from outside the repo root. A last argument --test-no-search skips the size
 ;; search, for tests that build many faulty engines. It needs an --out-dir that is not the default directory of the
