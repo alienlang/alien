@@ -143,12 +143,12 @@
         ((fx>= dist length) (u8-vec-copy dst pos dst src length))
         (t (copy-doubling! dst pos dist length)))))
 
-  ;; Overlapping match copy: each non-overlapping memmove doubles the replicated period span.
+  ;; Overlapping match copy: each full copy doubles the replicated period, and the last copy writes exactly the remainder.
   (def- copy-doubling! ((dst !u8-vec) (pos i64) (span i64) (rem i64)) -> !u8-vec
-    (if (fx<= rem 0)
-      dst
-      (let ((n (if (fx< rem span) rem span)))
-        (copy-doubling! (u8-vec-copy dst pos dst (fx- pos span) n) (fx+ pos n) (fx* span 2) (fx- rem n)))))
+    (let ((src (fx- pos span)))
+      (if (fx<= rem span)
+        (u8-vec-copy dst pos dst src rem)
+        (copy-doubling! (u8-vec-copy dst pos dst src span) (fx+ pos span) (fxshl span 1) (fx- rem span)))))
 
   ;; Decodes one multi-byte-extended, short-distance, near-end, or final sequence purely, returning
   ;; (st q r dist length next-p pos err-code) with st 0=continue, 1=block-end, -1=err (err-code 1..6).
