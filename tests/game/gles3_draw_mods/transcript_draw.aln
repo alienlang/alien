@@ -1,0 +1,76 @@
+;;; tests/game/gles3_draw_mods/transcript_draw.aln -- Draw passes and empty-viewport transcript checks.
+
+(module gles3_draw_mods.transcript_draw
+  (export verify-gl-draw check-no-draw verify-empty-viewports)
+  (import gles3_draw_mods.recorder :only (wd wd! chk gl-record-matches))
+  (import gles3_draw_mods.transcript_ffi)
+
+  ;; Depth state, light position/color/enabled, vertex upload, draw, and depth cleanup.
+  (def- gl-depth-events () -> (list i64)
+    (list (byte "+" 0) 2929 (byte "M" 0) 1 (byte "F" 0) 515 (byte "-" 0) 3042
+          (byte "2" 0) 1 1048576000 3204448256 (byte "3" 0) 2 1056964608 1048576000 1065353216
+          (byte "1" 0) 3 1065353216 (byte "U" 0) 34962 0 308 0 (byte "D" 0) 4 0 11 (byte "-" 0) 2929))
+
+  ;; Alpha and additive share state setup but differ in blend, source range, and draw count.
+  (def- gl-blend-events ((dst i64) (offset i64) (bytes i64) (count i64)) -> (list i64)
+    (list (byte "-" 0) 2929 (byte "+" 0) 3042 (byte "f" 0) 770 dst (byte "1" 0) 3 0
+          (byte "U" 0) 34962 0 bytes offset (byte "D" 0) 4 0 count))
+
+  ;; Drive the Android draw loop with synthetic vertex counts and compare all its calls.
+  (def- check-gl-draw ((glh int) (rec int) (depth i64) (alpha i64) (add i64)
+                       (passes (list i64)) (name str)) -> i64 (!io !ffi)
+    (ffi-write-i32 glh 36 depth)
+    (ffi-write-i32 glh 40 alpha)
+    (ffi-write-i32 glh 44 add)
+    (wd! rec 0 0)
+    (ffi-write-ptr (c-state) 56 rec)
+    (let (;; Viewport, clear color/depth/mask, shader, VAO and buffer binding.
+          (setup (list (byte "V" 0) 0 0 360 560 (byte "C" 0) 1048576000 1056964608 1065353216 1065353216
+                       (byte "Z" 0) 1065353216 (byte "c" 0) 16640
+                       (byte "P" 0) 7 (byte "A" 0) 8 (byte "B" 0) 34962 9)))
+      (c-gl-draw glh 360 560)
+      (ffi-write-ptr (c-state) 56 (ffi-null-ptr))
+      (let* ((n (wd rec 0))
+             (ok (and (fx<= n 128)
+                      (gl-record-matches (ffi-ptr-add rec 16) (append setup (append passes (list (byte "A" 0) 0))) 0 n))))
+        (chk ok (cat "GLES3 draw transcript: " name)))))
+
+  ;; Check all passes together, skipped passes, and no drawing on empty or invalid plans.
+  (def verify-gl-draw ((glh int)) -> i64 (!io !ffi)
+    (ffi-write-i32 glh 0 1048576000)  (ffi-write-i32 glh 4 3204448256)
+    (ffi-write-i32 glh 8 1056964608)  (ffi-write-i32 glh 12 1048576000)
+    (ffi-write-i32 glh 16 1065353216) (ffi-write-i32 glh 20 1065353216)
+    (ffi-write-i32 glh 24 1048576000) (ffi-write-i32 glh 28 1056964608)
+    (ffi-write-i32 glh 32 1065353216)
+    (let ((rec (c-calloc 131 8))
+          (depth (gl-depth-events))
+          (alpha (gl-blend-events 771 1376256 616 22))
+          (add (gl-blend-events 1 2752512 924 33)))
+      (if (= rec 0)
+        (chk nil "GLES3 recorder allocation")
+        (let* ((_ (ffi-write-ptr rec 8 (ffi-read-ptr glh 56)))
+               (all (check-gl-draw glh rec 11 22 33 (append depth (append alpha add)) "all passes"))
+               (skip (check-gl-draw glh rec 11 0 33 (append depth add) "skip alpha"))
+               (only (check-gl-draw glh rec 0 22 0 alpha "alpha only"))
+               (empty (check-gl-draw glh rec 0 0 0 nil "empty plan"))
+               (invalid (check-gl-draw glh rec 11 22 49153 nil "oversized additive pass")))
+          (c-free rec)
+          (fx+ (fx+ all skip) (fx+ only (fx+ empty invalid)))))))
+
+  ;; Require a draw of w x h to make no GL call at all.
+  (def check-no-draw ((ren int) (w i64) (h i64) (name str)) -> i64 (!io !ffi)
+    (let ((rec (c-calloc 131 8)))
+      (if (= rec 0)
+        (chk nil "GLES3 recorder allocation")
+        (progn
+          (ffi-write-ptr (c-state) 56 rec)
+          (c-gl-draw ren w h)
+          (ffi-write-ptr (c-state) 56 (ffi-null-ptr))
+          (let ((used (wd rec 0)))
+            (c-free rec)
+            (chk (fx= used 0) (cat "GLES3 calls for " name)))))))
+
+  ;; Check a zero and a negative size on each axis.
+  (def verify-empty-viewports ((ren int)) -> i64 (!io !ffi)
+    (fx+ (fx+ (check-no-draw ren 0 560 "an empty viewport: width 0") (check-no-draw ren -1 560 "an empty viewport: width -1"))
+         (fx+ (check-no-draw ren 360 0 "an empty viewport: height 0") (check-no-draw ren 360 -1 "an empty viewport: height -1")))))

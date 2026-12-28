@@ -1,0 +1,12 @@
+;;; tests/game/gles3_draw_mods/transcript_ffi.aln -- C bindings for the GLES3 transcript checks.
+
+(module gles3_draw_mods.transcript_ffi
+  ;; The draw and setup checks share the same recorder state and allocation bindings.
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-state "jni_test_state" () -> c-ptr)
+  (extern-c c-gl-size "ag_gles3_struct_size" () -> u64)
+  (extern-c c-gl-init "ag_gles3_init_gl" ((ren c-ptr)) -> i32)
+  (extern-c c-gl-draw "ag_gles3_draw_gl" ((ren c-ptr) (w i32) (h i32)) -> void)
+  (extern-c c-gl-destroy "ag_gles3_destroy_gl" ((ren c-ptr)) -> void))

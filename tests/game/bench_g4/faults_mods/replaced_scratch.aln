@@ -1,0 +1,55 @@
+;;; tests/game/bench_g4/faults_mods/replaced_scratch.aln -- Scratch directory replacement and detached-child cleanup checks.
+
+(module bench_g4.faults_mods.replaced_scratch
+  (export check-replaced)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx StrList chk ctx-elf ctx-fake fake has-text pass swap))
+  (import bench_g4.checkout :only (expect-fail run-elf run-env))
+  (import bench_g4.faults_mods.limits :only (signal-source))
+  (import bench_g4.faults_mods.detached :only (detach))
+
+  ;; ---- Replaced scratch directory ----
+
+  ;; Shell text for the compiler that moves the scratch directory away and puts something else with a file keep there.
+  (def- replacements () -> StrList
+    (let ((move "d=${out%/*}; mv \"$d\" \"$ROOT/moved\"; mkdir \"$ROOT/other\"; echo mine >\"$ROOT/other/keep\"; "))
+      (list (cat move "mv \"$ROOT/other\" \"$d\"\n") (cat move "ln -s \"$ROOT/other\" \"$d\"\n"))))
+
+  ;; Shell program after a signal: waits up to 10 s for the processes in pids, prints how many are left and what is in the
+  ;; replaced directory, and removes it.
+  (def- replaced-source () -> str
+    (string-join
+      (list "left() { ls -d $(sed 's,^,/proc/,' pids) 2>/dev/null; }"
+            "n=0; while [ -n \"$(left)\" ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n + 1)); done; left"
+            "sleep 1; (cd tmp/alien-g4.* && ls && cat keep); rm -rf tmp/alien-g4.* moved other")
+      "\n"))
+
+  ;; A signal after the compiler (at path, with the text saved) replaced the scratch directory ends its detached child,
+  ;; and leaves the replacement alone. So does a run that goes on.
+  (def- replaced-kept ((c Ctx) (path str) (saved str) (kinds StrList) (signals StrList)) -> bool (!io !fs !fs-ro !exec)
+    (if (null kinds)
+      (or (null (cdr signals)) (replaced-kept c path saved (replacements) (cdr signals)))
+      (let* ((name (car signals)) (label (cat "replaced scratch directory, SIG" name ", " (car kinds)))
+             (slow (cat (car kinds) (detach "setsid sleep 300" "sleep") "wait"))
+             (_old (sys-unlink (fake c "pids")))
+             (_bug (write-file path (swap saved "printf abcdefghijklm >\"$out\"" slow)))
+             (r (sh/exec-timeout 90 (run-env c nil)
+                  (list "/bin/sh" "-c" (cat (signal-source) (replaced-source)) "_" (ctx-fake c) (ctx-elf c) name) ""))
+             (_bug2 (write-file path (swap saved "printf abcdefghijklm >\"$out\"" (car kinds))))
+             (_old2 (write-file (fake c "pids") "0\n"))
+             (on (run-elf c (ctx-fake c) nil nil))
+             (kept (sh/exec-timeout 20 nil
+                     (list "/bin/sh" "-c" (cat "cd \"$1\"\n" (replaced-source)) "_" (ctx-fake c)) "")))
+        (and (chk (equal (at r 1) "keep\nmine\n") (cat label ": " (at r 1) (at r 2)))
+             (chk (equal (at kept 1) "keep\nmine\n") (cat label ", run that goes on: " (at kept 1) (at kept 2)))
+             (expect-fail c label on "scratch directory was replaced: ")
+             (chk (has-text (at on 2) "cannot remove the scratch directory ") (cat label ": not reported: " (at on 2)))
+             (replaced-kept c path saved (cdr kinds) signals)))))
+
+  ;; Replacement by a directory and by a link, then SIGTERM and SIGKILL.
+  (def check-replaced ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (fake c "build/alien")) (saved (read-file path))
+           (ok (replaced-kept c path saved (replacements) (list "TERM" "KILL"))))
+      (write-file path saved)
+      (sys-unlink (fake c "pids"))
+      (and ok (pass "what replaces the scratch directory is left alone, and the processes of the run still end")))))
