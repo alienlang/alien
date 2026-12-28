@@ -220,6 +220,8 @@ All multi-byte slice accesses are unaligned little-endian and fail closed with a
   `(slice-addr s)` returns the base address bits as `u64` for caller-owned storage. The same restriction
   applies to subviews and to arguments forwarded through helper leaves. Stack buffers, module statics,
   constants and `:borrowed` parameters cannot be exposed through this form.
+  The check follows each parameter through calls and recursive call cycles, so a recursive helper keeps
+  private storage unless the parameter that receives it reaches `slice-addr`.
 - **`(slice-null? s)`:** Returns `bool` (`t` iff the base pointer word of slice `s` is `0` / `NULL`). Accepts a borrowed `(slice u8)` or `(slice u8 mut)` parameter in a single compare instruction without exposing raw pointer addresses, allowing freestanding C-ABI leaves to fail closed on hostile `(NULL, non_zero_len)` inputs natively.
 - **`(at s i)` / `(slice-ref s i)` / `(table-ref t i)`:** Checks `0 <= i < len` and returns the zero-extended byte (`0..255`), or the bounds-checked element of a read-only `const-table`.
 - **`(load-u16 s i)`, `(load-u32 s i)`, `(load-u64 s i)`:** Check `len >= w` and `0 <= i <= len - w` without wraparound; `load-u16` and `load-u32` zero-extend to `i64`, while `load-u64` returns the raw 64-bit word.
@@ -346,6 +348,7 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     and total cross-module stack depth are link-time trust assumptions, while `(attrs isr)` leaves stay isolated
     by the ISR-to-extern ban.
   - Rejects passing the same mutable slice variable twice as `(slice u8 mut)` in one call (preventing same-parameter mutable aliasing).
+    A struct pointer and a `field-slice` of it count as one object: a call may take both only when both are read-only.
 - **Lowering:** Compiles to `call.rt` with `(nogc t)` and zero MIR safepoints on both x86-64 and AArch64.
 - **Size optimization (`-Os`) & frameless true leaves:** Under `-Os`, cost-gated small `def-` inlining (`(sites - 1) * callee_size <= sites * call_cost`, excluding recursive, address-taken, `local-buf`, ISA-incompatible, and Wasm32 32-bit-narrowed callees) runs with post-inline AIR verification/auditing, RA spill-increase and byte-size abort guards, and dead-callee pruning. Call-free, non-ISR, zero-alloca, zero-spill true leaves elide frame prologues/epilogues on x86-64 and AArch64 (preserving full frame records on all non-leaves), and AArch64 ELF inline OOB stubs fold into range-gated branches (`< 28 KiB` for `tbz`/`tbnz`, `< 900 KiB` for `b.cond`/`cbz`/`cbnz`).
 - **Verification suite:**

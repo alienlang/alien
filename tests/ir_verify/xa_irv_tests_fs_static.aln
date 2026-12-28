@@ -120,6 +120,158 @@
       ((not (equal ignored "")) (cons nil "Mach-O static-audit self-test treated debug metadata as storage"))
       (t (cons t "Mach-O symbol cases 3/3")))))
 
+;; First case of `cs` = `((name got want) ...)` whose error text lacks `want` ("" = must be accepted), or `kind n/n`.
+(def- xav-sd-obj-loop ((kind str) (cs list) (n i64)) -> (pair bool str)
+  (if (null cs)
+    (cons t (cat kind " " (str n) "/" (str n)))
+    (let* ((c (car cs)) (got (nth 1 c)) (want (nth 2 c)))
+      (if (if (equal want "") (equal got "") (fx>= (string-find got want 0) 0))
+        (xav-sd-obj-loop kind (cdr cs) (fx+ n 1))
+        (cons nil (cat kind " self-test " (nth 0 c) " expected '" want "', got '" got "'"))))))
+
+;; Relocated 24-byte row `d` of section `sec`: function `g` at offset 0, an integer at 8 and static `c` at 16.
+(def- xav-sd-obj-row ((sec str)) -> list
+  (list (vec "xsd_d" sec 24 8 (put (map) "ro" t) 0 "d" 1 '((0 "g") (16 "c")))))
+;; The 24 data bytes with `n` in the integer slot and `x` in the last address slot.
+(def- xav-sd-obj-data ((n i64) (x i64)) -> str (cat (bytes-u64 0) (bytes-u64 n) (bytes-u64 x)))
+
+;; One ELF64 `Rela` entry.
+(def- xav-sd-rela ((off i64) (typ i64) (si i64) (add i64)) -> str
+  (cat (bytes-u64 off) (bytes-u32 typ) (bytes-u32 si) (bytes-u64 add)))
+;; Check data bytes `d` and relocation table `rs` as sections 2 and 3 of an ELF object, or with no section 3 when `rs` is "".
+(def- xav-sd-elf-obj ((x64 bool) (d str) (rs str)) -> str
+  (xav-sd-elf-obj-syms x64 d rs (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 0 4) (vec "c" 1 0 2 0 8))))
+;; The same check with symbol table `syms`.
+(def- xav-sd-elf-obj-syms ((x64 bool) (d str) (rs str) (syms vec)) -> str
+  (let* ((nm0 (put (map) ".data.rel.ro.static" 2))
+         (nm (if (equal rs "") nm0 (put nm0 ".rela.data.rel.ro.static" 3)))
+         (secs (vec (vec "" 0 0 0 0 0 0 0 0) (vec ".text" 1 6 0 4 0 0 16 0)
+                    (vec ".data.rel.ro.static" 1 3 0 24 0 0 8 0) (vec ".rela.data.rel.ro.static" 4 64 24 (len rs) 4 2 8 24))))
+    (xav-sdo-elf-data (cat d rs) secs nm syms (xav-sd-obj-row ".data.rel.ro.static") 1 (xav-sdo-sym-map syms 0 (vec-len syms) (map)) (put (map) "c" t) x64)))
+;; ELF static address relocations: each field, a slot, an entry or the whole table altered.
+(def- xav-sd-elf-obj-selftest () -> (pair bool str)
+  (let* ((d (xav-sd-obj-data 14 0)) (bad "ELF static address relocation differs from the verified slots")
+         (g (xav-sd-rela 0 1 1 0)) (c (xav-sd-rela 16 1 2 0)) (x (lambda ((d str) (rs str)) -> str (xav-sd-elf-obj t d rs))))
+    (xav-sd-obj-loop "ELF address relocation cases"
+      (list
+        (list "x64" (funcall x d (cat g c)) "")
+        (list "x64 any order" (funcall x d (cat c g)) "")
+        (list "a64" (xav-sd-elf-obj nil d (cat (xav-sd-rela 0 257 1 0) (xav-sd-rela 16 257 2 0))) "")
+        (list "addend" (funcall x d (cat (xav-sd-rela 0 1 1 8) c)) bad)
+        (list "negative addend" (funcall x d (cat g (xav-sd-rela 16 1 2 -8))) bad)
+        (list "a64 addend" (xav-sd-elf-obj nil d (cat (xav-sd-rela 0 257 1 4) (xav-sd-rela 16 257 2 0))) bad)
+        (list "integer slot" (funcall x d (cat g (xav-sd-rela 8 1 2 0))) bad)
+        (list "misaligned slot" (funcall x d (cat (xav-sd-rela 4 1 1 0) c)) bad)
+        (list "slot past the row" (funcall x d (cat g (xav-sd-rela 24 1 2 0))) bad)
+        (list "swapped slots" (funcall x d (cat (xav-sd-rela 16 1 1 0) (xav-sd-rela 0 1 2 0))) bad)
+        (list "repeated slot" (funcall x d (cat g g)) bad)
+        (list "extra entry" (funcall x d (cat g c c)) bad)
+        (list "missing first entry" (funcall x d c) "missing ELF static address relocation")
+        (list "missing last entry" (funcall x d g) "missing ELF static address relocation")
+        (list "missing table" (funcall x d "") "missing ELF static address relocation section")
+        (list "pc-relative type" (funcall x d (cat (xav-sd-rela 0 2 1 0) c)) bad)
+        (list "type of the other machine" (xav-sd-elf-obj nil d (cat g c)) bad)
+        (list "undefined symbol" (xav-sd-elf-obj-syms t d (cat g c) (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 0 0 4) (vec "c" 1 0 2 0 8)))
+              "ELF static address relocation does not target a defined function or non-TLS static")
+        (list "two symbols with the same name"
+              (xav-sd-elf-obj-syms t d (cat g c) (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 0 4) (vec "c" 1 0 2 0 8) (vec "g" 18 0 1 0 4))) bad)
+        (list "symbol index past the table" (funcall x d (cat (xav-sd-rela 0 1 9 0) c)) bad)
+        (list "nonzero bytes in the slot" (funcall x (xav-sd-obj-data 14 1) (cat g c)) bad))
+      0)))
+
+;; One 10-byte COFF relocation.
+(def- xav-sd-coff-rel ((off i64) (si i64) (typ i64)) -> str (cat (bytes-u32 off) (bytes-u32 si) (bytes-byte typ) (bytes-byte 0)))
+;; "" when COFF `.rdata` bytes `d` with relocation bytes `rs` match the row, else "rejected".
+(def- xav-sd-coff-obj ((d str) (rs str)) -> str (xav-sd-coff-obj-sec d rs 1))
+;; The same check with `g` in section number `gs` (0 = undefined).
+(def- xav-sd-coff-obj-sec ((d str) (rs str) (gs i64)) -> str
+  (let* ((form (car (at (try-parse-lisp (xav-sd-x1 "(21)" "('xsd_d' '.rdata' 24 8 (data ro (off 0) (sym 'd') (reloc 0 'g') (reloc 16 'c')))")) 1)))
+         (nm (put (put (put (map) 0 1) 1 "g") 2 "c"))
+         (gm (put (put (map) "g" (vec 0 gs 32 2)) "c" (vec 24 2 0 3))))
+    (if (xwo-data-rels form d (xwo-named (xwo-rels rs 0 (/ (len rs) 10) nil) nm) gm) "" "rejected")))
+;; COFF `.rdata` relocations with each field, a slot or an entry altered.
+(def- xav-sd-coff-obj-selftest () -> (pair bool str)
+  (let* ((d (xav-sd-obj-data 14 0)) (g (xav-sd-coff-rel 0 1 1)) (c (xav-sd-coff-rel 16 2 1)) (bad "rejected"))
+    (xav-sd-obj-loop "COFF address relocation cases"
+      (list
+        (list "ADDR64" (xav-sd-coff-obj d (cat g c)) "")
+        (list "REL32 type" (xav-sd-coff-obj d (cat (xav-sd-coff-rel 0 1 4) c)) bad)
+        (list "ADDR32NB type" (xav-sd-coff-obj d (cat g (xav-sd-coff-rel 16 2 3))) bad)
+        (list "integer slot" (xav-sd-coff-obj d (cat g (xav-sd-coff-rel 8 2 1))) bad)
+        (list "slot past the section" (xav-sd-coff-obj d (cat g (xav-sd-coff-rel 24 2 1))) bad)
+        (list "swapped symbols" (xav-sd-coff-obj d (cat (xav-sd-coff-rel 0 2 1) (xav-sd-coff-rel 16 1 1))) bad)
+        (list "section symbol" (xav-sd-coff-obj d (cat (xav-sd-coff-rel 0 0 1) c)) bad)
+        (list "undefined symbol" (xav-sd-coff-obj-sec d (cat g c) 0) bad)
+        (list "symbol index past the table" (xav-sd-coff-obj d (cat (xav-sd-coff-rel 0 9 1) c)) bad)
+        (list "repeated slot" (xav-sd-coff-obj d (cat g g)) bad)
+        (list "missing entry" (xav-sd-coff-obj d g) bad)
+        (list "no entries" (xav-sd-coff-obj d "") bad)
+        (list "extra entry" (xav-sd-coff-obj d (cat g c c)) bad)
+        (list "nonzero inline addend" (xav-sd-coff-obj (xav-sd-obj-data 14 8) (cat g c)) bad)
+        (list "short section" (xav-sd-coff-obj (sub d 0 20) (cat g c)) bad))
+      0)))
+
+;; One Mach-O `relocation_info`: address, symbol index, and packed `r_pcrel`, `r_length`, `r_extern` and `r_type`.
+(def- xav-sd-mo-rel ((off i64) (si i64) (pc i64) (ln i64) (ext i64) (typ i64)) -> str
+  (cat (bytes-u32 off) (bytes-u32 (+ si (* pc 16777216) (* ln 33554432) (* ext 134217728) (* typ 268435456)))))
+;; Symbols of the Mach-O cases: text `_g`, static `_c`, an `N_STAB` entry with the name and place of `_g`, undefined `_g`.
+(def- xav-sd-mo-syms () -> vec (vec (vec "_g" 15 1 0) (vec "_c" 14 2 24) (vec "_g" 46 1 0) (vec "_g" 1 0 0)))
+;; Check `__DATA_CONST,__const` bytes `d` with relocation bytes `rs`.
+(def- xav-sd-mo-obj ((d str) (rs str)) -> str
+  (xav-sdo-mo-data-rels (cat d rs) (vec "__const" "__DATA_CONST" 0 24 0 3 24 (/ (len rs) 8) 0) (xav-sd-mo-syms)
+    (xav-sdo-data-slots (xav-sd-obj-row ".data.rel.ro") ".data.rel.ro") 1 (put (map) "_c" "xsd_c") 0 (map)))
+;; Check one `__text` relocation `r` over an `adrp x0` instruction.
+(def- xav-sd-mo-text ((r str)) -> str
+  (at (xav-sdo-mo-rels r 0 1 (xav-sd-mo-syms) (bytes-u32 2415919104) (put (map) "_c" "xsd_c") 1 (map) (map) (map) (map) nil) 1))
+;; Mach-O static relocations: each field, a slot or an entry altered, and `N_STAB` debug entries as targets.
+(def- xav-sd-mo-obj-selftest () -> (pair bool str)
+  (let* ((d (xav-sd-obj-data 14 0)) (g (xav-sd-mo-rel 0 0 0 3 1 0)) (c (xav-sd-mo-rel 16 1 0 3 1 0))
+         (bad "Mach-O static address relocation differs from the verified slots") (stab "must reference an in-range non-debug symbol"))
+    (xav-sd-obj-loop "Mach-O address relocation cases"
+      (list
+        (list "UNSIGNED" (xav-sd-mo-obj d (cat g c)) "")
+        (list "N_STAB target" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 2 0 3 1 0) c)) bad)
+        (list "32-bit length" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 0 0 2 1 0) c)) bad)
+        (list "pc-relative" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 0 1 3 1 0) c)) bad)
+        (list "section-relative" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 0 0 3 0 0) c)) bad)
+        (list "SUBTRACTOR type" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 0 0 3 1 1) c)) bad)
+        (list "integer slot" (xav-sd-mo-obj d (cat g (xav-sd-mo-rel 8 1 0 3 1 0))) bad)
+        (list "swapped symbols" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 1 0 3 1 0) (xav-sd-mo-rel 16 0 0 3 1 0))) bad)
+        (list "undefined symbol" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 3 0 3 1 0) c))
+              "Mach-O static address relocation does not target defined text or static storage")
+        (list "symbol index past the table" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 4 0 3 1 0) c)) bad)
+        (list "repeated slot" (xav-sd-mo-obj d (cat g g)) bad)
+        (list "missing entry" (xav-sd-mo-obj d g) "missing Mach-O static address relocation")
+        (list "nonzero inline addend" (xav-sd-mo-obj (xav-sd-obj-data 14 8) (cat g c)) bad)
+        (list "text N_STAB target" (xav-sd-mo-text (xav-sd-mo-rel 0 2 1 2 1 3)) stab)
+        (list "text symbol index past the table" (xav-sd-mo-text (xav-sd-mo-rel 0 4 1 2 1 3)) stab)
+        (list "text addend" (xav-sd-mo-text (xav-sd-mo-rel 0 8 0 2 0 10)) "ARM64_RELOC_ADDEND relocation is forbidden")
+        (list "text static with 64-bit length" (xav-sd-mo-text (xav-sd-mo-rel 0 1 1 3 1 3)) "r_length != 2")
+        (list "text static with an absolute type" (xav-sd-mo-text (xav-sd-mo-rel 0 1 0 2 1 0)) "is not PAGE21/PAGEOFF12"))
+      0)))
+
+;; No store, read-modify-write or writing callee may reach read-only static data. Loads of the same bytes stay legal.
+(def- xav-sd-cases-ro () -> list
+  (let* ((ok (xav-sd-ok)) (no (xav-sd-no)) (r "('xsd_r' '.rodata.static' 16 8 (data ro (off 0) (sym 'r')))") (w "write to read-only static xsd_r")
+         (rel "('xsd_r' '.data.rel.ro.static' 16 8 (data ro (off 0) (sym 'r') (reloc 0 'f')))")
+         (x (lambda ((nm str) (b str) (want str)) -> list (list (cat "sd-ro-x64-" nm) (xav-sd-x1 (cat "(15 1 'xsd_r') " b " (163 1 1) (21)") r) ok want)))
+         (a (lambda ((nm str) (b str) (want str)) -> list (list (cat "sd-ro-a64-" nm) (xav-sd-a1 (cat "(adr-lbl 1 'xsd_r') " b " (movz 1 0 0) (ret)") r) ok want)))
+         (put8 (list "p" "t" "(39 7 0 6) (163 0 0) (21)")) (put8a (list "p" "t" "(str-b 1 0 0) (movz 0 0 0) (ret)")))
+    (list
+      (funcall x "load-pos" "(2 0 1 8)" "") (funcall a "load-pos" "(ldr-x 0 1 8)" "")
+      (funcall x "store" "(3 1 8 7)" w) (funcall a "store" "(str-x 0 1 8)" w)
+      (funcall x "store-byte" "(39 1 0 7)" w) (funcall a "store-byte" "(str-b 0 1 0)" w)
+      (funcall x "store-imm" "(142 1 0 5)" w) (funcall a "store-pair" "(stp-off 0 2 1 0)" w)
+      (funcall x "store-indexed" "(10 7 16) (5 'ae' 'rt_prim_oob') (41 1 7 6)" w)
+      (funcall a "store-indexed" "(cmp-i 0 16) (bcond 'hs' 'rt_prim_oob') (str-rb 2 1 0 0)" w)
+      (funcall x "locked-xadd" "(4 0 1) (72 1 8 0)" w) (funcall a "store-release" "(stlr-x 0 1)" w)
+      (list "sd-ro-x64-store-relro" (xav-sd-x1 "(15 1 'xsd_r') (3 1 0 7) (163 1 1) (21)" rel) ok w)
+      (list "sd-ro-x64-store-no-static-mut" (xav-sd-x1 "(15 1 'xsd_r') (3 1 8 7) (163 1 1) (21)" r) no w)
+      (list "sd-ro-x64-load-no-static-mut-pos" (xav-sd-x1 "(15 1 'xsd_r') (2 0 1 8) (163 1 1) (21)" r) no "")
+      (list "sd-ro-x64-store-in-callee" (xav-sd-xm (list put8 (list "f" "t" "(12 4 8) (15 7 'xsd_r') (4 6 5) (9 'xfn:p') (163 7 7) (11 4 8) (21)")) r) ok w)
+      (list "sd-ro-a64-store-in-callee"
+            (xav-sd-am (list put8a (list "f" "t" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 'xsd_r') (movz 1 5 0) (bl 'p') (ldp-post 29 30 31 2) (ret)")) r) ok w))))
+
 ;; Construct the envelope used by raw Tier-2 signature tests.
 (def- xav-sd-result-entry ((sig list) (layout list)) -> list
   (let ((ev (list 'ev 1 (list 'tier2-v1 sig (cons 'layout layout) 0 0 '(entry-copy 0 0) '(calls)))))
@@ -966,7 +1118,7 @@
 
 ;; Every self-test case `(label dump-text sdf want-substring)` ("" = must pass).
 (def- xav-sd-cases () -> list
-  (append (xav-sd-cases-rows) (xav-sd-w2b-rows) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
+  (append (xav-sd-cases-rows) (xav-sd-w2b-rows) (xav-sd-cases-ro) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
           (xav-sd-cases-frame) (xav-sd-cases-fp) (xav-sd-cases-rel) (xav-sd-cases-atomic) (xav-sd-cases-isr)
           (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)
           (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-hooks) (xav-sd-cases-mv-scrub) (xav-sd-cases-desc) (xav-sd-cases-mxcsr) (xav-sd-cases-rmw) (xav-sd-cases-sp31) (xav-sd-cases-carry) (xav-sd-cases-cas) (xav-sd-cases-ext-x64) (xav-sd-cases-ext-a64)))
@@ -981,16 +1133,16 @@
         (xav-sd-self-loop (cdr cs) (fx+ n 1))
         (cons nil (cat "static-audit self-test " (nth 0 c) " expected '" want "', got '" got "'"))))))
 
+;; Join the summaries of suites `rs`, or stop at the first failure.
+(def- xav-sd-suites ((rs list) (acc list)) -> (pair bool str)
+  (cond
+    ((null rs) (cons t (bytes-concat (reverse acc))))
+    ((not (car (car rs))) (car rs))
+    (t (xav-sd-suites (cdr rs) (cons (cat (if (null acc) "" ", ") (cdr (car rs))) acc)))))
+
 ;; Entry point for the validator suite.
 (def xav-sd-selftest () -> (pair bool str)
-  (let* ((syms (xav-sd-macho-symbol-selftest))
-         (sret (xav-sd-sret-selftest))
-         (shapes (xav-sd-result-shapes-selftest))
-         (sd (xav-sd-self-loop (xav-sd-cases) 0)))
-    (cond
-      ((not (car syms)) syms)
-      ((not (car sret)) sret)
-      ((not (car shapes)) shapes)
-      ((not (car sd)) sd)
-      (t (let ((v (xav-v5-selftest)))
-           (cons (car v) (cat (cdr sd) ", " (cdr syms) ", " (cdr sret) ", " (cdr shapes) " " (cdr v))))))))
+  (xav-sd-suites
+    (list (xav-sd-self-loop (xav-sd-cases) 0) (xav-sd-macho-symbol-selftest) (xav-sd-elf-obj-selftest) (xav-sd-coff-obj-selftest)
+          (xav-sd-mo-obj-selftest) (xav-sd-sret-selftest) (xav-sd-result-shapes-selftest) (xav-v5-selftest))
+    nil))
