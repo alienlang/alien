@@ -124,6 +124,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - A save that landed between the watcher's stat and its read could be reported twice.
   - Fatal server errors close the listener and remove a generated key without signalling a process or writing stdin.
     Main returns 1 at its next mailbox check; a blocked stdin read still needs EOF or a complete command.
+- Fix `--xao-cache` and `alien-eval` rejecting `(import m :only (Case make-Case case-x))` with
+  `Malformed case clauses` (and the `Cond`, `Match`, and `Let` spellings): the pre-expansion walker in
+  `xa-check-no-internal-ops` (and its evaluator parity in `xae-pv-form-b`) had no `import` rule, so it checked the
+  `:only` name list as a `case` form. Both now validate `import` and `export` name lists symbol by symbol as data.
+  Export entries that are not symbols are checked as expressions, and imports are checked before both
+  expansions in `alien-eval`. The XIF1 `!`/`&` trigger path needed no change, since `xal-xif-trig-idxs` already strips those
+  prefixes and `newtype Case (!vec i64)` functions taking `&Case` and `!Case` pass cold and warm cached builds;
+  cold and warm cached ELF outputs are byte-identical to each other (they differ from the uncached build).
 - The Touch clean AOT benchmark uses a shared Pure Alien UIKit entry point for both iOS backends and adds a host-only
   Linux C11 link and first-frame parity self-check. The Swift and Kotlin compiler comparators remain unchanged.
 - **Fast expansion of user macros inside binding forms:** A user macro inside `if-some`, `when-some`, `if-match`,

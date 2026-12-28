@@ -529,6 +529,8 @@
            (xae-pv-decl-list args)))))
     ((and istop (equal hn "export"))
      (xae-pv-syms-or-exprs args nil))
+    ((and istop (equal hn "import"))
+     (xae-pv-decl-list args))
     ((and istop (equal hn "module"))
      (xae-pv-exprs (if (pairp args) (cdr args) args) t))
     (t (xae-pv-exprs args nil))))
@@ -884,10 +886,55 @@
           (tl (cdr e)))
       (cond
         ((equal hn "type") (xae-pv-decl-list tl))
+        ;; Import forms are skipped here: the pre-expansion import check (xae-pv-import-names, before both
+        ;; expansions) checks them, so an import alias such as :as Quote is not refused by name here.
+        ((equal hn "import") t)
         ((equal hn "progn") (xae-pvi-top-list tl))
         ((and (equal hn "module") (pairp tl)) (xae-pvi-top-list (cdr tl)))
         (t (xae-pvi-expr e))))
     (xae-pvi-expr e)))
+
+;; Checks every symbol of an import name list as a value name: internal compiler names such as __xa_z are
+;; refused, while special-form names such as Quote are accepted, matching the compiler. Quoted payloads are
+;; skipped, and vector literals are walked element by element.
+(def xae-pv-import-sym (d)
+  (cond
+    ((symbolp d)
+     (if (xae-pv-bad-val-sym-p (str d)) (xae-pv-forbid (str d)) t))
+    ((vecp d) (xae-pv-decl-vec d 0 (len d)))
+    ((and (pairp d) (eq (car d) 'quote) (pairp (cdr d)) (null (cddr d))) t)
+    ((pairp d) (xae-pv-import-syms d))
+    (t t)))
+(def xae-pv-import-syms (xs)
+  (cond
+    ((pairp xs)
+     (let ((_a (xae-pv-import-sym (car xs))))
+       (xae-pv-import-syms (cdr xs))))
+    ((null xs) t)
+    (t (xae-pv-import-sym xs))))
+
+;; Finds top-level and module-nested import forms and checks their name lists once. This runs only on the
+;; defmacro path, before module expansion strips the import forms (the non-macro path already checks them
+;; via xae-prevalidate), so __xa_* aliases are refused exactly once with the compiler diagnostic.
+(def xae-pv-import-names (forms)
+  (cond
+    ((pairp forms)
+     (let ((f (car forms)))
+       (if (and (pairp f) (symbolp (car f)))
+         (let ((hn (string-downcase (str (car f)))))
+           (cond
+             ((equal hn "import")
+              (let ((_a (xae-pv-import-syms (cdr f))))
+                (xae-pv-import-names (cdr forms))))
+             ((and (equal hn "module") (pairp (cdr f)))
+              (let ((_a (xae-pv-import-names (cdr f))))
+                (xae-pv-import-names (cdr forms))))
+             ((equal hn "progn")
+              (let ((_a (xae-pv-import-names (cdr f))))
+                (xae-pv-import-names (cdr forms))))
+             (t (xae-pv-import-names (cdr forms)))))
+         (xae-pv-import-names (cdr forms)))))
+    (t t)))
 
 ;; Runs the top-level pre-macro internal-op scan across a sequence of top-level forms.
 (def xae-pvi-top-list (xs)

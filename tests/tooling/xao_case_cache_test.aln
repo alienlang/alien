@@ -1,0 +1,205 @@
+#!/usr/bin/env alien-run
+;;; Regression tests for `--xao-cache` reading `(import m :only (Case ...))` name lists as code (the reported
+;;; `Malformed case clauses` failure) and for the `alien-eval` parity walker sharing the same bug. Every table
+;;; row is checked three ways with exact output parity: the uncached build, a cached build over a genuinely
+;;; empty fresh cache dir (cold then warm, byte-identical ELF outputs), and `alien-eval` (with and without a
+;;; `defmacro` in the file). The `:only (Case ...)` spelling is also checked through `--sandbox`,
+;;; `--safe-jit`, and `--eval-fast`.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print a failure with its evidence, or return true.
+(def- check ((ok bool) (what str) (r (vec any))) -> bool !io
+  (if ok t (progn (print-err (cat "FAIL: " what " (rc=" (str (at r 0)) ")\n" (at r 1) (at r 2))) nil)))
+
+;; Run argv and return the (rc stdout stderr) triple.
+(def- run ((argv (list str))) -> (vec any) !exec
+  (sh/exec-cmd argv ""))
+
+;; The alien CLI binary.
+(def- alien-bin () -> str !exec
+  (sh/path-join (sh/realpath (or (sh/getenv "BUILD") "build")) "alien"))
+
+;; The alien-eval binary.
+(def- eval-bin () -> str !exec
+  (sh/path-join (sh/realpath (or (sh/getenv "BUILD") "build")) "alien-eval"))
+
+;; Last nonempty output line: build diagnostics share stdout with the program, so compare the final
+;; line exactly (an `ends-with` check would accept `133`/`933` for `33`).
+(def- last-line ((xs (list str))) -> str
+  (if (null xs)
+    ""
+    (let ((r (car xs)))
+      (if (equal r "") (last-line (cdr xs)) r))))
+
+;; Every output line before the final one is either empty or a build diagnostic, so an extra program line
+;; before the expected output cannot slip through.
+(def- diag-only-p ((xs (list str))) -> bool
+  (if (null xs)
+    t
+    (let ((ln (car xs)))
+      (if (or (equal ln "") (s/starts-with ln "Built "))
+        (diag-only-p (cdr xs))
+        nil))))
+
+;; The program's exact output line equals the expectation, with no extra program line before it.
+(def- exact-p ((r (vec any)) (want str)) -> bool
+  (let ((lines (reverse (s/split-lines (at r 1)))))
+    (and (equal (s/trim (last-line lines)) want) (diag-only-p (cdr lines)))))
+
+;; Accept case: uncached build, cached cold build over a genuinely empty fresh cache dir, cached warm build,
+;; and alien-eval must all print `want` exactly; the cold and warm ELF builds are byte-identical.
+(def- accept-case ((dir str) (name str) (src str) (want str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((bin (alien-bin)) (case-dir (sh/path-join dir name))
+         (mainf (sh/path-join case-dir "main.aln"))
+         (fresh (sh/path-join case-dir "fresh-cache"))
+         (cold-elf (sh/path-join case-dir "cold.elf"))
+         (warm-elf (sh/path-join case-dir "warm.elf")))
+    (sh/mkdir-p case-dir)
+    (write-file mainf src)
+    (let ((ru (run (list bin "--file" mainf "--run" "main")))
+          (rc1 (run (list bin "--file" mainf "--run" "main" "--xao-cache" fresh)))
+          (rc2 (run (list bin "--file" mainf "--run" "main" "--xao-cache" fresh)))
+          (re (run (list (eval-bin) "--eval-file" mainf "--call" "main")))
+          (rc-elf1 (run (list bin "--file" mainf "--xao-cache" (sh/path-join case-dir "elf-cache") "--out-elf" cold-elf)))
+          (rc-elf2 (run (list bin "--file" mainf "--xao-cache" (sh/path-join case-dir "elf-cache") "--out-elf" warm-elf))))
+      (and (check (and (fx= (at ru 0) 0) (exact-p ru want)) (cat name " uncached exact") ru)
+           (check (and (fx= (at rc1 0) 0) (exact-p rc1 want)) (cat name " cached cold exact") rc1)
+           (check (and (fx= (at rc2 0) 0) (exact-p rc2 want)) (cat name " cached warm exact") rc2)
+           (check (and (fx= (at re 0) 0) (exact-p re want)) (cat name " alien-eval exact") re)
+           (check (fx= (at rc-elf1 0) 0) (cat name " cold elf") rc-elf1)
+           (check (fx= (at rc-elf2 0) 0) (cat name " warm elf") rc-elf2)
+           (check (equal (read-file cold-elf) (read-file warm-elf)) (cat name " cold/warm ELFs byte-identical") rc-elf1)))))
+
+;; Reject case: this file must be refused by all three paths, each with the specific expected diagnostic.
+(def- reject-case ((dir str) (name str) (src str) (want-err str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((bin (alien-bin)) (case-dir (sh/path-join dir name))
+         (mainf (sh/path-join case-dir "main.aln"))
+         (fresh (sh/path-join case-dir "fresh-cache")))
+    (sh/mkdir-p case-dir)
+    (write-file mainf src)
+    (let ((ru (run (list bin "--file" mainf "--run" "main")))
+          (rc1 (run (list bin "--file" mainf "--run" "main" "--xao-cache" fresh)))
+          (re (run (list (eval-bin) "--eval-file" mainf "--call" "main"))))
+      (and (check (and (not (fx= (at ru 0) 0)) (or (s/contains (at ru 1) want-err) (s/contains (at ru 2) want-err))) (cat name " uncached rejected: " want-err) ru)
+           (check (and (not (fx= (at rc1 0) 0)) (or (s/contains (at rc1 1) want-err) (s/contains (at rc1 2) want-err))) (cat name " cached rejected: " want-err) rc1)
+           (check (and (not (fx= (at re 0) 0)) (or (s/contains (at re 1) want-err) (s/contains (at re 2) want-err))) (cat name " alien-eval rejected: " want-err) re)))))
+
+;; Run one table row: an accept row or a reject row, plus the defmacro variant (eval must behave the same when
+;; the file also defines a macro, and the pre-macro walker must read import/export lists as data).
+(def- table-row ((dir str) (row (list any))) -> bool (!io !fs-ro !fs !exec)
+  (let ((name (at row 0)) (src (at row 1)))
+    (if (null (at row 2))
+      (accept-case dir name src (at row 3))
+      (reject-case dir name src (at row 2)))))
+
+;; Run the whole table; returns true only when every row passes.
+(def- run-table ((dir str) (rows (list any))) -> bool (!io !fs-ro !fs !exec)
+  (if (null rows)
+    t
+    (and (table-row dir (car rows)) (run-table dir (cdr rows)))))
+
+;; The :only (Case ...) import must also pass cleanly through the sandbox walkers.
+(def- sandbox-case ((dir str) (src str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((bin (alien-bin)) (case-dir (sh/path-join dir "sandbox")) (mainf (sh/path-join case-dir "main.aln"))
+         (qdir (sh/path-join dir "sandbox-quoted-export")) (qmainf (sh/path-join qdir "main.aln"))
+         (qsrc "(def main () 7)\n(export main '(1 . 2))\n"))
+    (sh/mkdir-p case-dir)
+    (write-file mainf src)
+    (sh/mkdir-p qdir)
+    (write-file qmainf qsrc)
+    (let ((ds (run (list bin "--daemon-start" "--daemon-dir" (sh/path-join case-dir "daemon"))))
+          (rsb (run (list bin "--jit-aln" mainf "--sandbox" "--run" "main")))
+          (rsj (run (list bin "--jit-aln" mainf "--safe-jit" "--run" "main")))
+          (ref (run (list bin "--daemon-dir" (sh/path-join case-dir "daemon") "--eval-fast" src "--run" "main")))
+          (qsb (run (list bin "--jit-aln" qmainf "--sandbox" "--run" "main")))
+          (qsj (run (list bin "--jit-aln" qmainf "--safe-jit" "--run" "main")))
+          (qref (run (list bin "--daemon-dir" (sh/path-join case-dir "daemon") "--eval-fast" qsrc "--run" "main")))
+          (d0 (run (list bin "--daemon-dir" (sh/path-join case-dir "daemon") "--daemon-stop"))))
+      (and (check (fx= (at ds 0) 0) "daemon-start" ds)
+           (check (and (fx= (at rsb 0) 0) (exact-p rsb "33")) "sandbox :only Case" rsb)
+           (check (and (fx= (at rsj 0) 0) (exact-p rsj "33")) "safe-jit :only Case" rsj)
+           (check (and (fx= (at ref 0) 0) (exact-p ref "33")) "eval-fast :only Case" ref)
+           (check (and (fx= (at qsb 0) 0) (exact-p qsb "7")) "sandbox quoted export" qsb)
+           (check (and (fx= (at qsj 0) 0) (exact-p qsj "7")) "safe-jit quoted export" qsj)
+           (check (and (fx= (at qref 0) 0) (exact-p qref "7")) "eval-fast quoted export" qref)
+           (check (fx= (at d0 0) 0) "daemon-stop" d0)))))
+
+;; A local (def export ...) or (def import ...) call must not escape sandbox match limits: with 17 clauses
+;; each carrying a 16-arm or-pattern, the sandbox pattern product exceeds its cap and both sandbox modes
+;; refuse. Dropping the top-level-only guard would skip the match entirely and print 33 instead.
+(def- sandbox-reject-case ((dir str) (name str) (src str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((bin (alien-bin)) (case-dir (sh/path-join dir name)) (mainf (sh/path-join case-dir "main.aln")))
+    (sh/mkdir-p case-dir)
+    (write-file mainf src)
+    (let ((rsb (run (list bin "--jit-aln" mainf "--sandbox" "--run" "main")))
+          (rsj (run (list bin "--jit-aln" mainf "--safe-jit" "--run" "main"))))
+      (and (check (and (not (fx= (at rsb 0) 0)) (or (s/contains (at rsb 1) "Sandbox") (s/contains (at rsb 2) "Sandbox"))) (cat name " sandbox refused") rsb)
+           (check (and (not (fx= (at rsj 0) 0)) (or (s/contains (at rsj 1) "Sandbox") (s/contains (at rsj 2) "Sandbox"))) (cat name " safe-jit refused") rsj)))))
+
+;; Use /tmp directly: shared $TMPDIR may refuse a private child cache.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((mk (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien-xao-case-test.XXXXXX") "")) (dir (s/trim (at mk 1))))
+    (if (not (fx= (at mk 0) 0))
+      (progn (print-err (cat "FAIL: mktemp: " (at mk 2))) 1)
+      (let ((r (xa-try (lambda () -> bool
+                 (progn
+                   (and
+                     (sandbox-reject-case dir "local-export-match"
+                       "(def export (x) x)\n(def main () (export (match 3 ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) (else 0))))\n")
+                     (sandbox-reject-case dir "local-import-match"
+                       "(def import (x) x)\n(def main () (import (match 3 ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) ((or 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) 33) (else 0))))\n")
+                     (sandbox-case dir
+                       "(module m (export Case make-Case case-x) (defstruct Case (x i64)))\n(import m :only (Case make-Case case-x))\n(def main () (case (case-x (make-Case 3)) (3 33) (else 0)))\n")
+                     (run-table dir
+                       (list
+                         ;; The exact reported program and its Cond/Match/Let/Quote/Quasiquote/Def/Defmacro spellings.
+                         (list "case-only" "(module m (export Case make-Case case-x) (defstruct Case (x i64)))\n(import m :only (Case make-Case case-x))\n(def main () (case (case-x (make-Case 3)) (3 33) (else 0)))\n" nil "33")
+                         (list "cond-only" "(module m (export Cond make-Cond cond-x) (defstruct Cond (x i64)))\n(import m :only (Cond make-Cond cond-x))\n(def main () (cond-x (make-Cond 3)))\n" nil "3")
+                         (list "match-only" "(module m (export Match make-Match match-x) (defstruct Match (x i64)))\n(import m :only (Match make-Match match-x))\n(def main () (match-x (make-Match 4)))\n" nil "4")
+                         (list "let-only" "(module m (export Let make-Let let-x) (defstruct Let (x i64)))\n(import m :only (Let make-Let let-x))\n(def main () (let-x (make-Let 5)))\n" nil "5")
+                         ;; `Quote` collides with the `quote` special form and is refused identically by all three paths.
+                         (list "quote-only" "(module m (export Quote make-Quote quote-x) (defstruct Quote (x i64)))\n(import m :only (Quote make-Quote quote-x))\n(def main () (quote-x (make-Quote 6)))\n" "Forbidden internal compiler op in user code: quote")
+                         (list "quasiquote-only" "(module m (export Quasiquote make-Quasiquote quasiquote-x) (defstruct Quasiquote (x i64)))\n(import m :only (Quasiquote make-Quasiquote quasiquote-x))\n(def main () (quasiquote-x (make-Quasiquote 7)))\n" nil "7")
+                         (list "quasiquote-with-defmacro" "(defmacro inc (v) (+ v 1))\n(module m (export Quasiquote make-Quasiquote quasiquote-x) (defstruct Quasiquote (x i64)))\n(import m :only (Quasiquote make-Quasiquote quasiquote-x))\n(def main () (quasiquote-x (make-Quasiquote 7)))\n" nil "7")
+                         (list "def-only" "(module m (export Def make-Def def-x) (defstruct Def (x i64)))\n(import m :only (Def make-Def def-x))\n(def main () (def-x (make-Def 8)))\n" nil "8")
+                         (list "defmacro-only" "(module m (export Defmacro make-Defmacro defmacro-x) (defstruct Defmacro (x i64)))\n(import m :only (Defmacro make-Defmacro defmacro-x))\n(def main () (defmacro-x (make-Defmacro 9)))\n" nil "9")
+                         ;; An import alias is not a local binder: xa-std-* aliases are allowed everywhere.
+                         (list "alias-std" "(module m2 (def x () 7))\n(import m2 :as xa-std-z)\n(def main () 7)\n" nil "7")
+                         ;; The same file with a defmacro defined must still pass in alien-eval.
+                         (list "case-with-defmacro" "(defmacro inc (v) (+ v 1))\n(module m (export Case make-Case case-x) (defstruct Case (x i64)))\n(import m :only (Case make-Case case-x))\n(def main () (case (case-x (make-Case 3)) (3 33) (else 0)))\n" nil "33")
+                         ;; An import alias naming the quote special form passes with a defmacro, like the compiler.
+                         (list "quote-alias-with-defmacro" "(defmacro inc (v) (list (quote +) v 1))\n(module m (def x () 7))\n(import m :as Quote)\n(def main () (inc 1))\n" nil "2")
+                         ;; An import alias with an internal compiler name is refused with a defmacro.
+                         (list "xa-alias-with-defmacro" "(defmacro inc (v) (list (quote +) v 1))\n(module m (def x () 7))\n(import m :as __xa_z)\n(def main () 7)\n" "Forbidden internal compiler op")
+                         ;; The same internal alias inside a module is refused with a defmacro.
+                         (list "xa-alias-in-module-with-defmacro" "(defmacro inc (v) (list (quote +) v 1))\n(module m2 (def y () 8))\n(module m (import m2 :as __xa_z) (def x () 7))\n(def main () 7)\n" "Forbidden internal compiler op")
+                         ;; A bad import AFTER a good top-level import is still refused (the import walk must
+                         ;; continue past the first import instead of returning).
+                         (list "xa-alias-after-good-import-with-defmacro" "(defmacro inc (v) (list (quote +) v 1))\n(module m (def x () 7))\n(import m :as ok)\n(import m :as __xa_z)\n(def main () 7)\n" "Forbidden internal compiler op")
+                         ;; The same, with the bad import after a good import inside a module.
+                         (list "xa-alias-after-good-import-in-module-with-defmacro" "(defmacro inc (v) (list (quote +) v 1))\n(module m2 (def y () 8))\n(module m (import m2 :as ok) (import m2 :as __xa_z) (def x () 7))\n(def main () 7)\n" "Forbidden internal compiler op")
+                         ;; The same, with both imports inside a progn.
+                         (list "xa-alias-after-good-import-in-progn-with-defmacro" "(defmacro inc (v) (list (quote +) v 1))\n(module m (def x () 7))\n(progn (import m :as ok) (import m :as __xa_z))\n(def main () 7)\n" "Forbidden internal compiler op")
+                         ;; A bad import inside a module after a good top-level import is refused.
+                         (list "xa-alias-in-module-after-top-import-with-defmacro" "(defmacro inc (v) (list (quote +) v 1))\n(module m2 (def y () 8))\n(import m2 :as ok)\n(module m (import m2 :as __xa_z) (def x () 7))\n(def main () 7)\n" "Forbidden internal compiler op")
+                         ;; A forbidden internal op in the name list is refused identically by all three paths.
+                         (list "forbidden-import" "(module m (export __xa_setq) (def x () 7))\n(import m :only (__xa_setq))\n(def main () 7)\n" "Forbidden internal compiler op in user code: __xa_setq")
+                         (list "forbidden-export" "(def main () 7)\n(export main __xa_setq)\n" "Forbidden internal compiler op in user code: __xa_setq")
+                         ;; A malformed (export main (case 3 3)) entry is refused identically by all three paths.
+                         (list "malformed-export-case" "(def main () 7)\n(export main (case 3 3))\n" "Malformed case clauses")
+                         (list "malformed-case" "(def main () (case 3 3))\n" "Malformed case clauses")
+                         ;; A dotted export list is refused by all three paths.
+                         (list "export-dotted" "(def main () 7)\n(export main . x)\n" "LispError")
+                         ;; A bare float export is refused by all three paths.
+                         (list "export-float-only" "(def main () 7)\n(export 1.5)\n" "LispError")
+                         ;; An import alias naming the quote special form is refused identically by all three paths.
+                         (list "alias-quote" "(module m (def x () 7))\n(import m :as Quote)\n(def main () 7)\n" "Forbidden internal compiler op in user code: quote")
+                         ;; An export of the quote special form with a defmacro is refused with this exact text
+                         ;; by the pre-macro export walk on all three paths.
+                         (list "export-quote-with-defmacro" "(defmacro inc (v) (+ v 1))\n(def main () 7)\n(export Quote)\n" "Forbidden internal compiler op in user code: quote")))))))))
+        (sh/rm-rf dir)
+        (cond ((not (eq (at r 0) 'ok)) (print-err (cat "FAIL: " (str (at r 1)))) 1)
+              ((at r 1) (print "xao_case_cache_test: PASS") 0)
+              (t (print-err "xao_case_cache_test: FAIL") 1))))))
