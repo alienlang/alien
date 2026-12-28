@@ -44,9 +44,21 @@
           nil
           (mag-loop s (fx+ i 1) end radix q r (+ (* acc radix) d))))))
 
-  ;; Bounded magnitude of a nonempty span; nil is neither a digit nor a numeric zero.
+  ;; At most 18 decimal or 15 hex digits fit in a positive fixnum without overflow checks.
+  (def- mag-prefix ((s str) (i i64) (stop i64) (radix i64) (acc i64)) -> (? i64)
+    (if (fx= i stop)
+      acc
+      (let ((d (digit (byte s i) radix)))
+        (if (fx< d 0) nil (mag-prefix s (fx+ i 1) stop radix (fx+ (fx* acc radix) d))))))
+
+  ;; Widen only past the fixnum prefix; each caller's bound exceeds that entire prefix.
   (def- magnitude ((s str) (i i64) (end i64) (radix i64) (limit int)) -> (? int)
-    (if (fx< i end) (mag-loop s i end radix (/ limit radix) (mod limit radix) 0) nil))
+    (if (fx>= i end)
+      nil
+      (let* ((cap (fx+ i (if (fx= radix 16) 15 18))) (stop (if (fx< end cap) end cap))
+             (acc (mag-prefix s i stop radix 0)))
+        (if (or (null acc) (fx= stop end)) acc
+          (mag-loop s stop end radix (/ limit radix) (mod limit radix) acc)))))
 
   ;; Signed decimal integer, including -2^63. Use int to retain boxed endpoint values.
   (def parse-i64-strict ((s str)) -> (pair sym any)

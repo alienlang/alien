@@ -66,35 +66,41 @@
               (rt/err-val "ERR_NO_HOST" "checkpoint requires host tensors")
               (collect-slots st (cdr args) (cons slot acc))))))))
 
-  ;; Encode dimensions as eight little-endian words, padding with canonical zeros.
-  (def- encode-dims ((shape (list i64)) (left i64) (acc (list str))) -> str
-    (if (fx= left 0)
-      (bytes-concat (reverse acc))
-      (encode-dims (if (null shape) nil (cdr shape)) (fx- left 1)
-                   (cons (bytes-u64 (if (null shape) 0 (car shape))) acc))))
+  ;; Append dimensions as eight little-endian words, padding with canonical zeros.
+  (def- encode-dims ((shape (list i64)) (left i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx= left 0) out)
+      ((null shape) (encode-dims nil (fx- left 1) (strbuf-push-u64! out 0)))
+      (t
+       (encode-dims (cdr shape) (fx- left 1) (strbuf-push-u64! out (car shape))))))
 
-  ;; Materialize only descriptors; preflight cumulative offsets before adding them.
-  (def- encode-descs ((slots (list rt/TensorSlot)) (off i64) (acc (list str))) -> (pair sym any) !ffi
+  ;; Append rows into the pre-sized body; preflight cumulative offsets before adding them.
+  (def- encode-descs ((slots (list rt/TensorSlot)) (off i64) (out !strbuf)) -> (pair sym any) !ffi
     (if (null slots)
-      (rt/ok-val (bytes-concat (reverse acc)))
+      (rt/ok-val (strbuf-to-str out))
       (let* ((slot (car slots)) (n (rt/tensorslot-nbytes slot)) (shape (rt/tensorslot-shape slot)))
         (if (fx> n (fx- (io/io-max-offset) off))
           (rt/err-val "ERR_INVALID_ARG" "checkpoint size overflows file offset")
-          (let ((row (cat (bytes-u32 (rt/tensorslot-dtype slot)) (bytes-u32 (length shape))
-                          (bytes-u64 n) (bytes-u32 (crc-native (rt/tensorslot-host-ptr slot) n 0))
-                          (bytes-u32 0) (encode-dims shape 8 nil))))
-            (encode-descs (cdr slots) (fx+ off n) (cons row acc)))))))
+          (let* ((rank (length shape)) (crc (crc-native (rt/tensorslot-host-ptr slot) n 0))
+                 ((out !strbuf) (strbuf-push-u32! out (rt/tensorslot-dtype slot)))
+                 ((out !strbuf) (strbuf-push-u32! out rank))
+                 ((out !strbuf) (strbuf-push-u64! out n))
+                 ((out !strbuf) (strbuf-push-u32! out crc))
+                 ((out !strbuf) (strbuf-push-u32! out 0)))
+            (encode-descs (cdr slots) (fx+ off n) (encode-dims shape 8 out)))))))
 
   ;; Build one contiguous manifest, excluding its checksum field from the checksum.
   (def- encode-manifest ((step i64) (epoch i64) (optimizer str) (slots (list rt/TensorSlot))) -> (pair sym any) !ffi
     (let* ((count (length slots))
-           (desc (encode-descs slots (fx+ (header-size) (fx+ (len optimizer) (fx* count (desc-size)))) nil)))
-      (if (eq (car desc) 'err)
-        desc
+           (meta-len (len optimizer)) (body-len (fx+ meta-len (fx* count (desc-size))))
+           (encoded (encode-descs slots (fx+ (header-size) body-len)
+                                  (strbuf-push-str! (strbuf-new body-len) optimizer))))
+      (if (eq (car encoded) 'err)
+        encoded
         (let* ((prefix (cat "ALNCKPT1" (bytes-u32 1) (bytes-u32 count) (bytes-u64 step) (bytes-u64 epoch)
-                            (bytes-u32 (len optimizer))))
-               (body (cat optimizer (cdr desc)))
-               (crc (crc32-ieee-str (crc32-ieee-str 0 prefix 0 (len prefix)) body 0 (len body))))
+                            (bytes-u32 meta-len)))
+               (body (cdr encoded))
+               (crc (crc32-ieee-str (crc32-ieee-str 0 prefix 0 (len prefix)) body 0 body-len)))
           (rt/ok-val (cat prefix (bytes-u32 crc) body))))))
 
   ;; Write payloads positionally and directly from their source slots.
