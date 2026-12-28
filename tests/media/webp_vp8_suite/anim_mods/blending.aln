@@ -1,0 +1,58 @@
+(module webp_vp8_suite.anim_mods.blending
+  (export test-anim-h1-and-512)
+  (import result :as res)
+  (import image :as img)
+  (import webp :as webp)
+  (import webp_vp8.build :only (solid-vp8l-payload rgba-vp8l-payload mk-anim-webp mk-anmf riff-chunk check))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Group 5c: Opus H1 3-frame non-key blend=0 over dispose=1 & 512x512 O(N) affine canvas
+  ;; ---------------------------------------------------------------------------
+  ;; Tests Opus H1 FindBlendRangeAtRow semantics and 512x512 2-frame O(N) affine canvas animation.
+  (def test-anim-h1-and-512 () -> i64 (!io)
+    (let* (;; Opus H1: 4x4 canvas, F0 full opaque disp=0, F1 2x2@(0,0) opaque disp=1 blend=0 (non-key),
+           ;; F2 2x2@(0,0) with (255,0,0,3) & (0,0,255,0) blend=0 (non-key!) -> raw copy inside cleared [0..2)x[0..2)!
+           (f0-p (solid-vp8l-payload 4 4 10 20 30 255))
+           (f1-p (solid-vp8l-payload 2 2 40 50 60 255))
+           ((b2 !u8-vec) (u8-vec-make 16 0))
+           ((b2 !u8-vec) (u8-vec-set-u32 b2 0 (fxor 255 (fxshl 3 24))))
+           ((b2 !u8-vec) (u8-vec-set-u32 b2 4 (fxshl 255 16)))
+           ((b2 !u8-vec) (u8-vec-set-u32 b2 8 (fxor 100 (fxor (fxshl 150 8) (fxor (fxshl 200 16) (fxshl 128 24))))))
+           ((b2 !u8-vec) (u8-vec-set-u32 b2 12 4294967295))
+           (f2-p (rgba-vp8l-payload 2 2 b2))
+           (anim-h1 (mk-anim-webp 18 4 4 2
+                      (cat (mk-anmf 0 0 4 4 10 1 0 (riff-chunk "VP8L" f0-p))
+                           (cat (mk-anmf 0 0 2 2 20 0 1 (riff-chunk "VP8L" f1-p))
+                                (mk-anmf 0 0 2 2 30 0 0 (riff-chunk "VP8L" f2-p))))))
+           (f-h1 (match (webp/webp-decode-anim anim-h1 (webp/webp-anim-default-limits))
+                   ((res/Err e) (progn (print (cat "FAIL anim-h1: " e)) 1))
+                   ((res/Ok an)
+                    (let* ((frs (webp/webpanimation-frames an))
+                           (fr2 (nth 2 frs))
+                           (px2 (img/image-bytes (webp/webpframe-image fr2))))
+                      (check (and (fx= (webp/webpanimation-loop-count an) 2)
+                                  (fx= (webp/webpframe-duration-ms (nth 0 frs)) 10)
+                                  (fx= (webp/webpframe-duration-ms (nth 1 frs)) 20)
+                                  (fx= (webp/webpframe-duration-ms fr2) 30)
+                                  ;; (0,0) = (255,0,0,3) verbatim (NOT 254!), (1,0) = (0,0,255,0) verbatim (NOT 0,0,0,0!)
+                                  (fx= (u8-vec-ref px2 0) 255) (fx= (u8-vec-ref px2 3) 3)
+                                  (fx= (u8-vec-ref px2 6) 255) (fx= (u8-vec-ref px2 7) 0)
+                                  ;; (2,0) untouched from F0 = (10,20,30,255)
+                                  (fx= (u8-vec-ref px2 8) 10) (fx= (u8-vec-ref px2 11) 255))
+                             "Opus H1 3-frame non-key blend=0 over dispose=1")))))
+           ;; 512x512 2-frame animation verifying O(N) affine !u8-vec canvas (zero per-pixel copy, zero OOM)
+           (s512-0 (solid-vp8l-payload 512 512 10 20 30 255))
+           (s512-1 (solid-vp8l-payload 512 512 200 100 50 128))
+           (anim-512 (mk-anim-webp 18 512 512 1
+                       (cat (mk-anmf 0 0 512 512 16 1 0 (riff-chunk "VP8L" s512-0))
+                            (mk-anmf 0 0 512 512 16 0 0 (riff-chunk "VP8L" s512-1)))))
+           (f-512 (match (webp/webp-decode-anim anim-512 (webp/webp-anim-default-limits))
+                    ((res/Err e) (progn (print (cat "FAIL anim-512: " e)) 1))
+                    ((res/Ok an)
+                     (let* ((frs (webp/webpanimation-frames an))
+                            (b0 (img/image-bytes (webp/webpframe-image (nth 0 frs))))
+                            (b1 (img/image-bytes (webp/webpframe-image (nth 1 frs)))))
+                       (check (and (fx= (len frs) 2) (fx= (u8-vec-len b0) 1048576) (fx= (u8-vec-len b1) 1048576)
+                                   (fx= (u8-vec-ref b0 0) 10) (fx= (u8-vec-ref b1 0) 105))
+                              "512x512 2-frame O(N) affine canvas"))))))
+      (fx+ f-h1 f-512))))

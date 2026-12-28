@@ -1,0 +1,47 @@
+(module jpeg.color_sub_mods.reduced_idct
+  (export test-subsampled-422-440-411)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_thumb :as jth)
+  (import jpeg.fixtures :only (ok-img fx-base-422-33 fx-base-440-33 fx-base-411-33 fx-prog-440-33 fx-prog-411-33
+          fx-dri-422-33 fx-dri-440-33 fx-dri-411-33 hex32-loop))
+
+  ;; Checks one 33x29 JPEG across native 1/2, 1/4, 1/8 (strict, lenient missing-EOI, and truncated fail-closed).
+  (def- check-sub-33x29 ((raw str) (h2 str) (h4 str) (h8 str)) -> bool
+    (let* ((lim (img/image-default-limits))
+           (no-eoi (sub raw 0 (fx- (len raw) 2)))
+           (trunc (sub raw 0 (fx- (len raw) 30)))
+           (i2 (ok-img (jth/jpeg-decode-scaled raw 2 lim) "s2"))
+           (i4 (ok-img (jth/jpeg-decode-scaled raw 4 lim) "s4"))
+           (i8 (ok-img (jth/jpeg-decode-scaled raw 8 lim) "s8"))
+           (il (ok-img (jth/jpeg-decode-scaled-lenient no-eoi 4 lim) "lenient s4"))
+           (sh (lambda ((im img/Image)) -> str
+                 (let ((bv (img/image-bytes im)))
+                   (hex32-loop (sha256 (bytes-from-tvec bv 0 (u8-vec-len bv))) 0 (strbuf-new 64))))))
+      (and (fx= (img/image-width i2) 17) (fx= (img/image-height i2) 15) (equal (funcall sh i2) h2)
+           (fx= (img/image-width i4) 9) (fx= (img/image-height i4) 8) (equal (funcall sh i4) h4)
+           (fx= (img/image-width i8) 5) (fx= (img/image-height i8) 4) (equal (funcall sh i8) h8)
+           (equal (funcall sh il) h4)
+           (match (jth/jpeg-decode-scaled-lenient trunc 2 lim) ((res/Err _) t) ((res/Ok _) nil))
+           (match (jth/jpeg-decode-scaled-lenient trunc 4 lim) ((res/Err _) t) ((res/Ok _) nil))
+           (match (jth/jpeg-decode-scaled-lenient trunc 8 lim) ((res/Err _) t) ((res/Ok _) nil)))))
+
+  ;; Tests Gap #1A: native reduced-IDCT 1/2, 1/4, 1/8 for 4:2:2, 4:4:0, 4:1:1 (baseline, progressive, DRI=2, odd dims, lenient).
+  (def test-subsampled-422-440-411 () -> bool
+    (let ((h422-2 "ddf737fd89a7c23ef9ecb771a56af01930a4612307c9f88c9e47b27a999c1512")
+          (h422-4 "069afea810979d278bd04da9a8fb130c7352dd782cc26d9746de02105d1a0be3")
+          (h422-8 "f4c40c5f27ed2efcc9e9cf0be71fd26ce881e938462ec4371a5541922010a4f6")
+          (h440-2 "7c43fd554c01e1f3d1484bb7a495129e99a24da7fb653a73e8610151d02eb7a1")
+          (h440-4 "6454b72511b9977ef9f72cbdac7b2ff80072d3565e7fc61da57d99905e1d90e3")
+          (h440-8 "1f7a19a851b31306ddb81bfd34748fa90a08ee8ee2f91c7db25c93d37d032b61")
+          (h411-2 "512be8a1b79af8fe801fb2f8e948fae8ec8d51ece4f0aa4992007db4b48e403f")
+          (h411-4 "e1d99788dd61eba15a676af8a6257e7e75ef87de7de0ac7490ee321b9e92de4d")
+          (h411-8 "8f3eba398d1f8c91ce0df3664047b91601a74842145c423131998e5ae1fb3875"))
+      (and (check-sub-33x29 (fx-base-422-33) h422-2 h422-4 h422-8)
+           (check-sub-33x29 (fx-base-440-33) h440-2 h440-4 h440-8)
+           (check-sub-33x29 (fx-base-411-33) h411-2 h411-4 h411-8)
+           (check-sub-33x29 (fx-prog-440-33) h440-2 h440-4 h440-8)
+           (check-sub-33x29 (fx-prog-411-33) h411-2 h411-4 h411-8)
+           (check-sub-33x29 (fx-dri-422-33) h422-2 h422-4 h422-8)
+           (check-sub-33x29 (fx-dri-440-33) h440-2 h440-4 h440-8)
+           (check-sub-33x29 (fx-dri-411-33) h411-2 h411-4 h411-8)))))

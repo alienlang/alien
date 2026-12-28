@@ -1,0 +1,72 @@
+(module jpeg.color_sub_mods.cmyk
+  (export test-cmyk-app14-inversion)
+  (import image :as img)
+  (import jpeg :as jpeg)
+  (import jpeg_thumb :as jth)
+  (import jpeg.fixtures :only (unhex ok-jdec fx-cmyk fx-ycck-prog ok-img))
+
+  ;; Checks that every byte of u8-vec a equals (255 - b[i]) when inv? is true, or equals b[i] when inv? is false.
+  (def- bytes-match-inv? ((a u8-vec) (b u8-vec) (i i64) (n i64) (inv? bool)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((va (u8-vec-ref a i)) (vb (u8-vec-ref b i)))
+        (if (fx= va (if inv? (fx- 255 vb) vb))
+          (bytes-match-inv? a b (fx+ i 1) n inv?)
+          nil))))
+
+  ;; Strips the 16-byte APP14 Adobe marker immediately after SOI (bytes 2..18) from fx-cmyk / fx-ycck-prog.
+  (def- strip-app14 ((raw str)) -> str
+    (cat (sub raw 0 2) (sub raw 18 (len raw))))
+
+  ;; Replaces the 16-byte APP14 Adobe marker after SOI with a non-Adobe APP14 ("Other") or an Adobe transform=tval marker.
+  (def- patch-app14 ((raw str) (adobe? bool) (tval i64)) -> str
+    (let ((seg (if adobe?
+                 (cat (unhex "ffee000e41646f6265006400000000") (bytes-byte tval))
+                 (unhex "ffee000e4f7468657200640000000000"))))
+      (cat (sub raw 0 2) seg (sub raw 18 (len raw)))))
+
+  ;; Tests Gap #1B: 4-channel CMYK inversion runs ONLY when APP14 Adobe marker is present (both full & scaled, base & prog).
+  (def test-cmyk-app14-inversion () -> bool
+    (let* ((lim (img/image-default-limits))
+           (c-adobe (fx-cmyk))
+           (c-plain (strip-app14 c-adobe))
+           (c-other (patch-app14 c-adobe nil 0))
+           (p-ycck (fx-ycck-prog))
+           (p-plain (strip-app14 p-ycck))
+           (p-adobe0 (patch-app14 p-ycck t 0))
+           (d-adobe (ok-jdec (jpeg/jpeg-decode c-adobe) "cmyk-adobe"))
+           (d-plain (ok-jdec (jpeg/jpeg-decode c-plain) "cmyk-plain"))
+           (d-other (ok-jdec (jpeg/jpeg-decode c-other) "cmyk-other"))
+           (dp-plain (ok-jdec (jpeg/jpeg-decode p-plain) "prog-cmyk-plain"))
+           (dp-adobe0 (ok-jdec (jpeg/jpeg-decode p-adobe0) "prog-cmyk-adobe0"))
+           (b-adobe (img/image-bytes (jpeg/jpegdecoded-image d-adobe)))
+           (b-plain (img/image-bytes (jpeg/jpegdecoded-image d-plain)))
+           (b-other (img/image-bytes (jpeg/jpegdecoded-image d-other)))
+           (bp-plain (img/image-bytes (jpeg/jpegdecoded-image dp-plain)))
+           (bp-adobe0 (img/image-bytes (jpeg/jpegdecoded-image dp-adobe0)))
+           (s-adobe (ok-img (jth/jpeg-decode-scaled c-adobe 4 lim) "s-cmyk-adobe"))
+           (s-plain (ok-img (jth/jpeg-decode-scaled c-plain 4 lim) "s-cmyk-plain"))
+           (sl-plain (ok-img (jth/jpeg-decode-scaled-lenient c-plain 4 lim) "sl-cmyk-plain"))
+           (sp-plain (ok-img (jth/jpeg-decode-scaled p-plain 2 lim) "sp-cmyk-plain"))
+           (sp-adobe0 (ok-img (jth/jpeg-decode-scaled p-adobe0 2 lim) "sp-cmyk-adobe0"))
+           (n4 (u8-vec-len b-adobe)))
+      (and (fx= n4 (fx* 17 (fx* 19 4)))
+           (fx= (jpeg/jpegdecoded-adobe-transform d-adobe) 0)
+           (fx= (jpeg/jpegdecoded-adobe-transform d-plain) -1)
+           (fx= (jpeg/jpegdecoded-adobe-transform d-other) -1)
+           (eq (img/image-colorspace (jpeg/jpegdecoded-image d-adobe)) 'cmyk)
+           (eq (img/image-colorspace (jpeg/jpegdecoded-image d-plain)) 'cmyk)
+           (eq (img/image-colorspace (jpeg/jpegdecoded-image d-other)) 'cmyk)
+           (bytes-match-inv? b-adobe b-plain 0 n4 t)
+           (bytes-match-inv? b-other b-plain 0 n4 nil)
+           (not (bytes-match-inv? b-adobe b-plain 0 n4 nil))
+           (fx= (jpeg/jpegdecoded-adobe-transform dp-plain) -1)
+           (fx= (jpeg/jpegdecoded-adobe-transform dp-adobe0) 0)
+           (bytes-match-inv? bp-adobe0 bp-plain 0 n4 t)
+           ;; Scaled decode (strict & lenient) matches full decode on both WITH and WITHOUT APP14 CMYK.
+           (bytes-match-inv? (img/image-bytes s-adobe) b-adobe 0 n4 nil)
+           (bytes-match-inv? (img/image-bytes s-plain) b-plain 0 n4 nil)
+           (bytes-match-inv? (img/image-bytes sl-plain) b-plain 0 n4 nil)
+           (bytes-match-inv? (img/image-bytes sp-plain) bp-plain 0 n4 nil)
+           (bytes-match-inv? (img/image-bytes sp-adobe0) bp-adobe0 0 n4 nil)
+           (bytes-match-inv? (img/image-bytes s-adobe) (img/image-bytes s-plain) 0 n4 t)))))

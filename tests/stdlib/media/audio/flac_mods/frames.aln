@@ -1,0 +1,75 @@
+(module audio.flac_mods.frames
+  (export test-flac-handmade test-flac-partition-order)
+  (import result :as res)
+  (import flac_crc :as fc)
+  (import audio_pcm :as pcm)
+  (import flac_meta :as fm)
+  (import flac_frame :as ff)
+  (import flac :as flac)
+  (import audio.fixtures :only (bytes-of))
+
+  ;; A hand-built stream: a CONSTANT mono frame of 16 samples of -5 at 8 bits (block size code 7, 16-bit size 15,
+  ;; rate code 4) and a VERBATIM frame.
+  (def test-flac-handmade () -> bool
+    (let* ((si (fm/make-streaminfo 16 16 0 0 8000 1 8 32 ""))
+           (h1 (hdr-with-crc (bytes-of (list 255 248 116 2 0 0 15))))
+           (fr1 (with-crc16 (cat h1 (bytes-of (list 0 251)))))
+           (h2 (hdr-with-crc (bytes-of (list 255 248 116 2 1 0 15))))
+           (fr2 (with-crc16 (cat h2 (bytes-of (list 2 0 1 2 3 4 5 6 7 248 249 250 251 252 253 127 128)))))
+           (s (cat "fLaC" (fm/streaminfo-block si t) fr1 fr2)))
+      (match (flac/flac-decode s)
+        ((res/Err _) nil)
+        ((res/Ok p) (and (fx= (pcm/pcm-frames p) 32) (fx= (pcm/pcm-sample p 0 0) -5) (fx= (pcm/pcm-sample p 15 0) -5)
+                         (fx= (pcm/pcm-sample p 17 0) 1) (fx= (pcm/pcm-sample p 24 0) -8) (fx= (pcm/pcm-sample p 30 0) 127)
+                         (fx= (pcm/pcm-sample p 31 0) -128))))))
+
+  ;; A 32-sample 16-bit stereo stream whose left channel has LPC order 8 and partitions of 8 samples.
+  ;; Origin: STREAMINFO and the only frame of `ffmpeg -i in.wav -c:a flac out.flac` (FFmpeg 7.1.5) on a synthetic sine with a noise attack.
+  (def- ffmpeg-psize8 () -> str
+    (cat "fLaC" (bytes-of (list 128 0 0 34 18 0 18 0 0 0 121 0 0 121 10 196 66 240 0 0 0 32 93 214 96 169 215 79 213 128 2 167 100 21 37 213 212 162))
+         (bytes-of (list 255 248 105 24 0 31 226 78 0 0 0 75 0 138 0 181 0 197 0 183 0 142 0 79 230 191 221 162 110 102 254 226 241 236 62 16 226 185
+                         188 191 132 6 151 181 127 80 195 97 140 33 29 122 248 88 239 83 137 154 64 133 101 106 96 0 0 0 208 1 152 2 96 3 24 3 192 4
+                         103 57 148 9 5 144 103 59 46 123 203 152 159 232 184 10 190 124 241 211 134 139 147 34 115 209 31 31 22 239 90 159 17 122
+                         194 14 69 152 88 252 123 209 0 228 8))))
+
+  ;; The samples ffmpeg decodes from that stream.
+  (def- ffmpeg-psize8-pcm () -> i64-vec
+    (i64-vec-from-list (list 0 0 75 26 138 51 181 76 197 99 183 120 142 140 79 157 5 171 -70 182 -135 190 -179 195 -197 197 -184 195 -145 189 -84 181
+                             -10 341 66 208 131 210 177 189 196 4 186 -102 148 125 88 0 54 86 -11 -56 -201 -89 -180 -35 -201 -166 -395 -102 -175 -118 56 -126)))
+
+  ;; True when every scanned frame of s passes the structural walk.
+  (def- walk-ok ((s str) (ch i64)) -> bool
+    (match (flac/flac-inspect s)
+      ((res/Ok m) (match (flac/flac-scan s m) ((res/Ok recs) (ff/frames-walk-ok? s recs ch)) ((res/Err _) nil)))
+      ((res/Err _) nil)))
+
+  ;; Residual partitions of exactly the predictor order decode (FFmpeg writes them) and smaller ones are refused, in the
+  ;; structural walk, the general decoder and the stereo LPC path. All hand-built frames are 16 samples of silence.
+  (def test-flac-partition-order () -> bool
+    (let* ((one (lambda ((ch i64) (bits i64) (chcode i64) (body (list i64))) -> str
+                  (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 16 0 0 8000 ch bits 16 "") t)
+                       (with-crc16 (cat (hdr-with-crc (bytes-of (list 255 248 116 chcode 0 0 15))) (bytes-of body))))))
+           (silent (lambda ((s str) (ch i64)) -> bool
+                     (and (walk-ok s ch) (match (flac/flac-decode s) ((res/Ok p) (equal (pcm/pcm-samples p) (i64-vec-make (fx* 16 ch) 0))) ((res/Err _) nil)))))
+           (refused (lambda ((s str) (ch i64)) -> bool
+                      (and (not (walk-ok s ch)) (match (flac/flac-decode s) ((res/Err e) (equal e "flac: partition smaller than the predictor order")) ((res/Ok _) nil)))))
+           (real (ffmpeg-psize8)))
+      (and (walk-ok real 2)
+           (match (flac/flac-decode-full real (flac/default-flac-opts))
+             ((res/Ok d) (and (flac/flacdecoded-md5-checked d) (equal (pcm/pcm-samples (flac/flacdecoded-pcm d)) (ffmpeg-psize8-pcm))))
+             ((res/Err _) nil))
+           ;; Mono FIXED order 4 with partitions of 8, 4 and 2 samples.
+           (funcall silent (funcall one 1 8 2 (list 24 0 0 0 0 4 60 63 192)) 1)
+           (funcall silent (funcall one 1 8 2 (list 24 0 0 0 0 8 3 195 195 192)) 1)
+           (funcall refused (funcall one 1 8 2 (list 24 0 0 0 0 15 193 224 240 120 60 30 15 7 128)) 1)
+           ;; Stereo LPC order 8 with partitions of 8 and 4 samples.
+           (funcall silent (funcall one 2 16 24 (list 78 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 16 0 0 3 224 240 39 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 8 0 0 1 240 120 0)) 2)
+           (funcall refused (funcall one 2 16 24 (list 78 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 16 0 0 5 224 240 120 60 9 192 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 0 0 0 188 30 15 7 128)) 2))))
+
+  ;; Header bytes followed by their CRC-8.
+  (def- hdr-with-crc ((h str)) -> str
+    (cat h (bytes-byte (fc/crc8 h 0 (len h)))))
+
+  ;; Frame bytes followed by their big-endian CRC-16.
+  (def- with-crc16 ((s str)) -> str
+    (let ((c (fc/crc16 (fc/crc16-table) s 0 (len s)))) (cat s (bytes-byte (fxshr c 8)) (bytes-byte (fxand c 255))))))

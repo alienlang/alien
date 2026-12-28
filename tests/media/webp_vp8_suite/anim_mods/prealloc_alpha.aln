@@ -1,0 +1,76 @@
+(module webp_vp8_suite.anim_mods.prealloc_alpha
+  (export test-prealloc-and-alph-adj)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp :as webp)
+  (import webp_vp8.build :only (be-finish encode-mb-dc16 encode-p0-hdr mk-vp8-frame mk-anim-webp mk-anmf
+    riff-chunk riff-webp mk-vp8x sum-fails chk-err check u24-str bytes-u8 bytes-u16 rgba-vp8l-payload fill-pal20-green))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Group 5d: Pre-alloc VP8 dim/limits check, strict ALPH->VP8 adjacency, VP8L-ALPH palette & filters
+  ;; ---------------------------------------------------------------------------
+  ;; Tests pre-allocation VP8 dimension/limits rejection, ALPH->VP8 strict adjacency, and VP8L-compressed ALPH.
+  (def test-prealloc-and-alph-adj () -> i64 (!io)
+    (let* ((p0-sk (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)))
+           (vp8-4x4 (mk-vp8-frame 4 4 p0-sk (bytes-u32 0)))
+           ;; Hostile 4096x2048 VP8 frame inside 1x1 ANMF & 1x1 VP8X (rejected pre-allocation!)
+           (vp8-big (mk-vp8-frame 4096 2048 p0-sk (bytes-u32 0)))
+           (hostile-anmf (mk-anim-webp 2 1 1 0 (mk-anmf 0 0 1 1 10 1 0 (riff-chunk "VP8 " vp8-big))))
+           (hostile-vp8x (riff-webp (cat (mk-vp8x 0 1 1) (riff-chunk "VP8 " vp8-big))))
+           (lim (c/codec-default-limits))
+           (alim10k (webp/webp-anim-limits lim 16 1024 1024 65536 10000))
+           (dim-err "webp: VP8X canvas dimension mismatch")
+           (adj-err "webp: ALPH must immediately precede VP8")
+           (f-pre (sum-fails
+                    (list
+                      (chk-err (webp/webp-decode-anim hostile-anmf alim10k) dim-err "hostile 1x1 ANMF + 4096x2048 VP8 pre-alloc reject")
+                      (chk-err (webp/webp-decode hostile-vp8x) dim-err "hostile 1x1 VP8X + 4096x2048 VP8 pre-alloc reject")
+                      (chk-err (webp/webp-decode-yuv hostile-vp8x lim) dim-err "hostile 1x1 VP8X webp-decode-yuv pre-alloc reject")
+                      ;; Simple VP8 interframe rejected by webp-probe (Neon W8-6)
+                      (check (match (webp/webp-probe
+                                      (riff-webp (riff-chunk "VP8 " (cat (u24-str 17) (cat (bytes-u8 157) (cat (bytes-u8 1) (cat (bytes-u8 42) (cat (bytes-u16 4) (bytes-u16 4))))))))
+                                      lim)
+                               ((res/Err e) (equal e "webp: VP8 interframes are unsupported")) ((res/Ok _) nil))
+                             "simple VP8 interframe rejected by webp-probe"))
+                    0))
+           ;; Strict immediate ALPH -> VP8 adjacency (top-level JUNK/EXIF and ANMF JUNK)
+           (raw-a16 (cat (bytes-u64 1157442765409226768) (bytes-u64 1157442765409226768)))
+           (adj-top-junk (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16))
+                                                               (cat (riff-chunk "JUNK" "") (riff-chunk "VP8 " vp8-4x4))))))
+           (adj-top-exif (riff-webp (cat (mk-vp8x 24 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16))
+                                                               (cat (riff-chunk "EXIF" "ab") (riff-chunk "VP8 " vp8-4x4))))))
+           (adj-anmf (mk-anim-webp 18 4 4 0
+                       (mk-anmf 0 0 4 4 10 1 0
+                         (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16)) (cat (riff-chunk "JUNK" "") (riff-chunk "VP8 " vp8-4x4))))))
+           (f-adj (sum-fails
+                    (list
+                      (chk-err (webp/webp-decode adj-top-junk) adj-err "top-level ALPH->JUNK->VP8 reject")
+                      (chk-err (webp/webp-decode adj-top-exif) adj-err "top-level ALPH->EXIF->VP8 reject")
+                      (chk-err (webp/webp-decode-anim adj-anmf (webp/webp-anim-default-limits)) adj-err "ANMF ALPH->JUNK->VP8 reject"))
+                    0))
+           ;; VP8L-compressed ALPH with 20-entry deferred palette (32x1) & filters 0..3
+           (pal20-vp8l (rgba-vp8l-payload 32 1 (fill-pal20-green (u8-vec-make 128 0) 0)))
+           (pal20-hdrless (sub pal20-vp8l 5 (len pal20-vp8l)))
+           (p0-2mb (be-finish (encode-mb-dc16 (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128) t 1 128)))
+           (vp8-32x1 (mk-vp8-frame 32 1 p0-2mb (bytes-u32 0)))
+           (mk-pal (lambda ((hdr i64))
+                     (riff-webp (cat (mk-vp8x 16 32 1) (cat (riff-chunk "ALPH" (cat (bytes-u8 hdr) pal20-hdrless)) (riff-chunk "VP8 " vp8-32x1))))))
+           (f-pal (sum-fails
+                    (list
+                      (check (match (webp/webp-decode (funcall mk-pal 1))
+                               ((res/Ok im) (and (fx= (u8-vec-ref (img/image-bytes im) 3) 0)
+                                                 (fx= (u8-vec-ref (img/image-bytes im) 7) 12)
+                                                 (fx= (u8-vec-ref (img/image-bytes im) 79) 228)))
+                               ((res/Err _) nil)) "VP8L-ALPH 20-entry deferred palette filter=0")
+                      (check (match (webp/webp-decode (funcall mk-pal 5))
+                               ((res/Ok im) (and (fx= (u8-vec-ref (img/image-bytes im) 3) 0)
+                                                 (fx= (u8-vec-ref (img/image-bytes im) 7) 12)
+                                                 (fx= (u8-vec-ref (img/image-bytes im) 11) 36)))
+                               ((res/Err _) nil)) "VP8L-ALPH filter=1 horiz")
+                      (check (match (webp/webp-decode (funcall mk-pal 9))
+                               ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 11) 36)) ((res/Err _) nil)) "VP8L-ALPH filter=2 vert")
+                      (check (match (webp/webp-decode (funcall mk-pal 13))
+                               ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 11) 36)) ((res/Err _) nil)) "VP8L-ALPH filter=3 grad"))
+                    0)))
+      (fx+ f-pre (fx+ f-adj f-pal)))))
