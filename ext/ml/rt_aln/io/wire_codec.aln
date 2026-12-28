@@ -6,7 +6,7 @@
   (export parse-f64-strict parse-i64-strict parse-u64-strict parse-bool-strict
           parse-shape-strict parse-dtype-strict wire-encode-frame wire-decode-frame
           WireFrame wireframe-magic wireframe-seq wireframe-verb wireframe-payload
-          wire-format-ok wire-format-err register-wire-codec-verbs!)
+          wire-format-ok wire-format-err encode-verb decode-verb f64-verb register-wire-codec-verbs!)
 
   ;; Decoded frame; the caller interprets the magic and dispatches the verb.
   (struct WireFrame
@@ -260,7 +260,7 @@
     (cat "{\"ok\":false,\"code\":" (json/quote-str code) ",\"message\":" (json/quote-str msg) "}\n"))
 
   ;; ENCODE takes u32 magic, u64 sequence, verb bytes, and payload bytes as four arguments.
-  (def- encode-verb ((_st rt/RtState) (args (list str))) -> (pair sym any)
+  (def encode-verb ((_st rt/RtState) (args (list str))) -> (pair sym any)
     (if (not (fx= (length args) 4))
       (invalid "WIRE_FRAME_ENCODE expects magic, sequence, verb, payload")
       (let ((magic (parse-u64-strict (car args))) (seq (parse-u64-strict (cadr args))))
@@ -269,12 +269,12 @@
               (t (wire-encode-frame (cdr magic) (cdr seq) (nth 2 args) (nth 3 args)))))))
 
   ;; DECODE accepts one complete byte string, not a stream or a partial frame.
-  (def- decode-verb ((_st rt/RtState) (args (list str))) -> (pair sym any)
+  (def decode-verb ((_st rt/RtState) (args (list str))) -> (pair sym any)
     (if (and (pairp args) (null (cdr args))) (wire-decode-frame (car args))
       (invalid "WIRE_FRAME_DECODE expects one frame")))
 
   ;; PARSE_F64 accepts exactly one token with no whitespace normalization.
-  (def- f64-verb ((_st rt/RtState) (args (list str))) -> (pair sym any)
+  (def f64-verb ((_st rt/RtState) (args (list str))) -> (pair sym any)
     (if (and (pairp args) (null (cdr args))) (parse-f64-strict (car args))
       (invalid "WIRE_PARSE_F64 expects one token")))
 

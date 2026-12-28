@@ -113,7 +113,7 @@
 
 ;; Modules that provide helpers, not verb registrars. Keep the inventory explicit so new files fail closed.
 (def- NO-VERB-MODULES () -> (list str)
-  '("cpu.buf_arena" "cpu.rt_iface" "cpu.simd_kernels" "cpu.static_dispatch" "io.path_guard" "io.wire_reply_v1"))
+  '("cpu.buf_arena" "cpu.rt_iface" "cpu.simd_kernels" "cpu.static_dispatch" "io.ledger" "io.path_guard" "io.static_dispatch" "io.wire_reply_v1"))
 
 ;; Mark the source files declared by a list of qualified module names.
 (def- module-paths ((mods (list str)) (paths (map str bool))) -> (map str bool)

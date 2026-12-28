@@ -1,0 +1,190 @@
+;;; ext/ml/rt_aln/io/static_dispatch.aln -- IO verb dispatch with direct calls instead of stored handlers
+;;;
+;;; The IO counterpart of cpu.static_dispatch: a verb name maps to an integer tag, and the tag selects a direct
+;;; call. It covers all 72 verbs io.register installs:
+;;;   safetensors    28, 14 ST_* verbs and their SAFETENSORS_* aliases
+;;;   safetensors_w4  4
+;;;   gguf            8
+;;;   npy             6
+;;;   dlpack          3
+;;;   shm             6
+;;;   wire_codec      3
+;;;   bulk_io         4, planned
+;;;   checkpoint      4, planned
+;;;   tokenizer_io    6, planned
+;;; A planned verb returns (ok . IoCommand), as in io.register, and the caller runs the command with run-bulk-io!,
+;;; run-checkpoint! or run-tokenizer-io!. None of those needs !dyn either. Any other name returns
+;;; ERR_UNKNOWN_VERB, so a caller can try another dispatcher next. A poisoned session refuses everything but
+;;; SHUTDOWN, as verb-dispatch does.
+;;;
+;;; The effects are !ffi, and !try for DLPACK_EXPORT, SHM_CREATE and SHM_ATTACH, which trap handle exhaustion.
+;;; Nothing this module links stores an effectful handler, so a program can also link code that calls untyped
+;;; closures without !dyn, such as the PTX emitters under ext/ml/kernels. Linking io.register rules that out.
+;;;
+;;; Safetensors files live in a context that belongs to the RtState. File and writer IDs therefore can't be
+;;; shared with a registry on the same state, which refuses them as unknown; all other handles can. No ID is ever
+;;; issued twice in a process, not even after a teardown or by another state. Call io-teardown-all! before
+;;; rt-state-destroy!. It is the one io.register exports, and closes what either dispatcher opened.
+;;;
+;;; Each module has a block of 100 tags, and tags never change:
+;;;   100 safetensors  200 safetensors_w4  300 gguf     400 npy         500 dlpack
+;;;   600 shm          700 wire_codec      800 bulk_io  900 checkpoint  1000 tokenizer_io
+
+(module io.static_dispatch
+  (import cpu.rt_iface :as rt)
+  (import io.bulk_io :as bulk)
+  (import io.dlpack :as dlpack)
+  (import io.gguf :as gguf)
+  (import io.ledger :as ledger)
+  (import io.npy :as npy)
+  (import io.safetensors :as st)
+  (import io.safetensors_w4 :as w4)
+  (import io.shm :as shm)
+  (import io.wire_codec :as wire)
+  (export io-dispatch-verb io-teardown-all! io-static-verb-tags io-static-verb-names io-static-verb-count)
+
+  ;; Turns each (name tag) entry into (cons name tag). Used only while verb-table expands.
+  (def- pair-forms (rows) (if (null rows) nil (cons (cons 'cons (car rows)) (pair-forms (cdr rows)))))
+
+  ;; Defines the rows and the name lookup from one list of (name tag) entries, so they can't disagree. A name
+  ;; listed twice is a duplicate case key, which doesn't compile. The caller names both definitions because
+  ;; names a macro generates must be unique across modules.
+  (defmacro verb-table (rows-name tag-name &rest rows)
+    `(progn
+       (def- ,rows-name () -> (list (pair str i64)) (list ,@(pair-forms rows)))
+       (def- ,tag-name ((verb str)) -> i64 (case verb ,@rows (else -1)))))
+
+  ;; An alias has the tag of its ST_* verb plus 50.
+  (verb-table io-verb-rows io-verb-tag
+    ("ST_OPEN" 101) ("ST_OPEN_INDEX" 102) ("ST_CLOSE" 103) ("ST_LIST" 104) ("ST_INFO" 105)
+    ("ST_LOAD" 106) ("ST_LOAD_INTO" 107) ("ST_LOAD_SLICE_INTO" 108) ("ST_SAVE_BEGIN" 109)
+    ("ST_SAVE_ADD" 110) ("ST_SAVE_COMMIT" 111) ("ST_SAVE_ABORT" 112) ("ST_STAT" 113) ("ST_TEARDOWN" 114)
+    ("SAFETENSORS_OPEN" 151) ("SAFETENSORS_OPEN_INDEX" 152) ("SAFETENSORS_CLOSE" 153) ("SAFETENSORS_LIST" 154)
+    ("SAFETENSORS_INFO" 155) ("SAFETENSORS_LOAD" 156) ("SAFETENSORS_LOAD_INTO" 157)
+    ("SAFETENSORS_LOAD_SLICE_INTO" 158) ("SAFETENSORS_SAVE_BEGIN" 159) ("SAFETENSORS_SAVE_ADD" 160)
+    ("SAFETENSORS_SAVE_COMMIT" 161) ("SAFETENSORS_SAVE_ABORT" 162) ("SAFETENSORS_STAT" 163)
+    ("SAFETENSORS_TEARDOWN" 164)
+    ("ST_LOAD_QUANT_W4" 201) ("ST_LOAD_QUANT_W4_SLICE" 202)
+    ("SAFETENSORS_LOAD_QUANT_W4" 251) ("SAFETENSORS_LOAD_QUANT_W4_SLICE" 252)
+    ("GGUF_OPEN" 301) ("GGUF_CLOSE" 302) ("GGUF_LIST" 303) ("GGUF_META" 304) ("GGUF_INFO" 305)
+    ("GGUF_LOAD" 306) ("GGUF_LOAD_DEQUANT_F32" 307) ("GGUF_SAVE" 308)
+    ("NPY_LOAD" 401) ("NPY_SAVE" 402) ("NPY_INFO" 403) ("NPZ_SAVE" 404) ("NPZ_LOAD" 405) ("NPZ_LIST" 406)
+    ("DLPACK_EXPORT" 501) ("DLPACK_IMPORT" 502) ("DLPACK_RELEASE" 503)
+    ("SHM_CREATE" 601) ("SHM_ATTACH" 602) ("SHM_EXPORT" 603) ("SHM_IMPORT" 604) ("SHM_CLOSE" 605)
+    ("SHM_UNLINK" 606)
+    ("WIRE_FRAME_ENCODE" 701) ("WIRE_FRAME_DECODE" 702) ("WIRE_PARSE_F64" 703)
+    ("BULK_FILE_READ" 801) ("BULK_FILE_WRITE" 802) ("BULK_COPY_SLOTS" 803) ("BULK_STAGE_STATS" 804)
+    ("CKPT_SAVE" 901) ("CKPT_LOAD" 902) ("CKPT_VERIFY" 903) ("CKPT_MANIFEST" 904)
+    ("TOK_LOAD_BPE" 1001) ("TOK_LOAD_TIKTOKEN" 1002) ("TOK_ENCODE" 1003) ("TOK_DECODE" 1004)
+    ("TOK_VOCAB_SIZE" 1005) ("TOK_CLOSE" 1006))
+
+  ;; Collects rows into a map.
+  (def- rows->map ((rows (list (pair str i64))) (acc (map str i64))) -> (map str i64)
+    (if (null rows) acc (rows->map (cdr rows) (map-put acc (car (car rows)) (cdr (car rows))))))
+
+  ;; Collects the names of the rows, in order.
+  (def- row-names ((rows (list (pair str i64))) (acc (list str))) -> (list str)
+    (if (null rows) (reverse acc) (row-names (cdr rows) (cons (car (car rows)) acc))))
+
+  ;; Every dispatchable verb with its tag. This builds a new map; dispatch itself doesn't use it.
+  (def io-static-verb-tags () -> (map str i64) (rows->map (io-verb-rows) (map)))
+
+  ;; The dispatchable verbs, grouped by module.
+  (def io-static-verb-names () -> (list str) (row-names (io-verb-rows) nil))
+
+  ;; How many verbs io-dispatch-verb accepts.
+  (def io-static-verb-count () -> i64 (length (io-verb-rows)))
+
+  ;; Runs the ST_* verb with this tag in a safetensors context.
+  (def- run-st ((tag i64) (ctx int) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (case tag
+      (101 (st/st-open! ctx st args))
+      (102 (st/st-open-index! ctx st args))
+      (103 (st/st-close! ctx st args))
+      (104 (st/st-list! ctx st args))
+      (105 (st/st-info! ctx st args))
+      (106 (st/st-load! ctx st args))
+      (107 (st/st-load-into! ctx st args))
+      (108 (st/st-load-slice-into! ctx st args))
+      (109 (st/st-save-begin! ctx st args))
+      (110 (st/st-save-add! ctx st args))
+      (111 (st/st-save-commit! ctx st args))
+      (112 (st/st-save-abort! ctx st args))
+      (113 (st/st-stat! ctx st args))
+      (114 (st/st-teardown! ctx st args))
+      (else (rt/err-val "ERR_INTERNAL" "not a safetensors tag"))))
+
+  ;; Runs an ST_* or W4 verb. The W4 loaders read through ST_* verbs of the same context. Their callbacks are
+  ;; written in place because a closure bound to a name first would count as stored, which needs !dyn.
+  (def- run-st-or-w4 ((tag i64) (ctx int) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (case tag
+      (201 (w4/w4-load! (lambda ((state rt/RtState) (verb str) (xs (list str))) -> (pair sym any)
+                          (run-st (io-verb-tag verb) ctx state xs))
+                        st args))
+      (202 (w4/w4-load-slice! (lambda ((state rt/RtState) (verb str) (xs (list str))) -> (pair sym any)
+                                (run-st (io-verb-tag verb) ctx state xs))
+                              st args))
+      (else (run-st tag ctx st args))))
+
+  ;; Runs a verb that opens the state's first file or writer inside its single ledger handle. If no handle is free
+  ;; the context is 0, in which bad arguments and paths still get their own error and a valid open ends with ERR_OOM.
+  (def- open-first ((tag i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((prep (ledger/io-own-open-begin! st)))
+      (if (eq (car prep) 'err)
+        prep
+        (let* ((cm (cdr prep)) (ctx (car cm)) (mode (cdr cm)) (out (run-st tag ctx st args)))
+          (if (eq (car out) 'err)
+            (progn (ledger/io-own-open-abort! st ctx mode) out)
+            (let ((kept (ledger/io-own-open-commit! st ctx))) (if (eq (car kept) 'err) kept out)))))))
+
+  ;; Runs a safetensors verb in the state's own context. A state without one has nothing open, so all verbs but the
+  ;; opening ones run in the empty context 0, which takes no handle.
+  (def- with-context ((tag i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (ledger/io-own-context st)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((and (= (cdr r) 0) (case tag ((101 102 109) t) (else nil))) (open-first tag st args))
+        (t (run-st-or-w4 tag (cdr r) st args)))))
+
+  ;; Runs the verb with this tag.
+  (def- run-tag ((tag i64) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !try)
+    (case tag
+      ((101 102 103 104 105 106 107 108 109 110 111 112 113 114 201 202) (with-context tag st args))
+      ((151 152 153 154 155 156 157 158 159 160 161 162 163 164 251 252) (with-context (fx- tag 50) st args))
+      (301 (ledger/io-open-gguf! st args))
+      (302 (gguf/close-verb st args))
+      (303 (gguf/list-verb st args))
+      (304 (gguf/meta-verb st args))
+      (305 (gguf/info-verb st args))
+      (306 (gguf/load-verb st args))
+      (307 (gguf/dequant-verb st args))
+      (308 (gguf/save-verb st args))
+      (401 (npy/npy-load st args))
+      (402 (npy/npy-save st args))
+      (403 (npy/npy-info st args))
+      (404 (npy/npz-save st args))
+      (405 (npy/npz-load st args))
+      (406 (npy/npz-list st args))
+      (501 (dlpack/export-verb st args))
+      (502 (dlpack/import-verb st args))
+      (503 (dlpack/release-verb st args))
+      (601 (shm/create-verb st args))
+      (602 (shm/attach-verb st args))
+      (603 (shm/export-verb st args))
+      (604 (shm/import-verb st args))
+      (605 (shm/close-verb st args))
+      (606 (shm/unlink-verb st args))
+      (701 (wire/encode-verb st args))
+      (702 (wire/decode-verb st args))
+      (703 (wire/f64-verb st args))
+      ((801 802 803 804 901 902 903 904 1001 1002 1003 1004 1005 1006) (rt/ok-val (bulk/make-iocommand verb args)))
+      (else (rt/err-val "ERR_UNKNOWN_VERB" verb))))
+
+  ;; Runs one verb. The result is ('ok . value) or ('err . RtErr), exactly as the registered handler returns it.
+  (def io-dispatch-verb ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !try)
+    (if (and (rt/rt-poisoned? st) (not (equal verb "SHUTDOWN")))
+      (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb))
+      (run-tag (io-verb-tag verb) st verb args)))
+
+  ;; Closes everything a state holds open, poisoned or not. See io.ledger for what stays and when to retry.
+  (def io-teardown-all! ((state rt/RtState)) -> (pair sym any) !ffi (ledger/io-teardown-all! state)))

@@ -156,7 +156,8 @@
 ;; Framed Safetensors files through the real reader, with one session that is torn down again.
 (def- file-checks ((path str)) -> i64 (!fs !ffi)
   (let* ((ctx (st/safetensors-context-new!)) (state (rt/rt-state-new 1))
-         (n (fx+ (sf/file-fuzz ctx state path 0 (GROUP-CASES) 0) (sf/file-limits ctx state path (fx+ (GROUP-CASES) 1)))))
+         (id0 (let (((r st/StRoot) (ffi-handle-get ctx))) (st/stroot-next-id r)))
+         (n (fx+ (sf/file-fuzz ctx state path id0 0 (GROUP-CASES) 0) (sf/file-limits ctx state path (fx+ id0 (GROUP-CASES))))))
     (k/must "teardown" (st/safetensors-teardown! ctx state))
     (rt/rt-state-destroy! state)
     (ffi-handle-free ctx)

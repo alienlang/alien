@@ -380,12 +380,12 @@
               (listing (cdr rows) (fx+ i 1))))))
 
   ;; Three checks per case through the real file reader: the valid image opens and lists exactly, its mutant is
-  ;; refused exactly. Ids count the successful opens, so an accepted mutant would also shift every later id.
-  (def file-fuzz ((ctx int) (state rt/RtState) (path str) (i i64) (n i64) (acc i64)) -> i64 (!ffi !fs)
+  ;; refused exactly. Ids advance by 1 per successful open from first, so an accepted mutant shifts every later id.
+  (def file-fuzz ((ctx int) (state rt/RtState) (path str) (first i64) (i i64) (n i64) (acc i64)) -> i64 (!ffi !fs)
     (if (fx= i n) acc
       (let* ((seed (k/case-seed 3 i)) (base (gen-rows seed 0 (fx+ 1 (k/rnd seed 2 6)) 0)) (rows (reorder seed base))
              (label (cat "file " (str i) " mutation " (str (fxmod i 9)))) (h (document seed (members seed rows)))
-             (data (payload seed (data-end base 0))) (id (str (fx+ i 1))) (m (file-mutant (fxmod i 9) seed h data rows)))
+             (data (payload seed (data-end base 0))) (id (str (fx+ first i))) (m (file-mutant (fxmod i 9) seed h data rows)))
         (write-file path (cat (bytes-u64 (len h)) h data))
         (let* ((a (k/same (cat label " open") (string-join (list id (str (length rows)) (str (len data)) (str (len h))) " ")
                     (k/must (cat label " open") (st/st-open! ctx state (list path)))))
@@ -395,7 +395,7 @@
           (k/must (cat label " close") (st/st-close! ctx state (list id)))
           (write-file path (car m))
           (let ((c (k/rejects label "ERR_INVALID_ARG" (cdr m) (st/st-open! ctx state (list path)))))
-            (file-fuzz ctx state path (fx+ i 1) n (+ acc a b c)))))))
+            (file-fuzz ctx state path first (fx+ i 1) n (+ acc a b c)))))))
 
   ;; Opens the valid file at path until the limit of 16 open files, then closes them again. first is the next id.
   (def- open-limit ((ctx int) (state rt/RtState) (path str) (first i64) (i i64)) -> i64 !ffi

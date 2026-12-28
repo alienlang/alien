@@ -7,9 +7,10 @@
 ;;; Archive keys are flat UTF-8 names; '.npy' is appended to each key on disk.
 ;;; Read ZIP64 sizes, offsets and directories; writes use ZIP32.
 ;;; Limit the NPY header to 1 MiB and the ZIP central directory to 64 MiB.
+;;; register-npy-verbs! is a macro, so it can't be passed as a function.
 
 (module io.npy
-  (export register-npy-verbs!)
+  (export register-npy-verbs! npy-load npy-save npy-info npz-save npz-load npz-list)
   (import cpu.rt_iface :as rt)
   (import io.path_guard :as pg)
   (import str :as s)
@@ -392,17 +393,17 @@
             res)))))
 
   ;; Read a tensor into a new runtime slot and return its handle.
-  (def- npy-load ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (npy-input st args nil))
+  (def npy-load ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (npy-input st args nil))
 
   ;; Inspect the format without allocating a tensor or reading its payload.
-  (def- npy-info ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (npy-input st args t))
+  (def npy-info ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (npy-input st args t))
 
   ;; Version is optional because the supported scalar descriptors need only v1 by default.
   (def- major-for ((version str)) -> i64
     (cond ((equal version "1.0") 1) ((equal version "2.0") 2) ((equal version "3.0") 3) (t -1)))
 
   ;; Write a checked host slot to a new file and replace the destination atomically.
-  (def- npy-save ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def npy-save ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let* ((argc (length args))
            (major (if (fx= argc 3) (major-for (car (cdr (cdr args)))) 1)))
       (if (or (fx< argc 2) (fx> argc 3) (fx< major 0))
@@ -669,11 +670,11 @@
           res))))
 
   ;; Return logical keys in central-directory order without loading tensor payloads.
-  (def- npz-list ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def npz-list ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (if (fx= (length args) 1) (zip-input st (car args) "") (rt/err-val "ERR_INVALID_ARG" "expected path")))
 
   ;; Load and verify the selected stored NPY member, never extracting any path.
-  (def- npz-load ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def npz-load ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (if (and (fx= (length args) 2) (zip-key? (car (cdr args))))
       (zip-input st (car args) (car (cdr args)))
       (rt/err-val "ERR_INVALID_ARG" "expected path and a flat NPZ key")))
@@ -725,7 +726,7 @@
           (bad-io "cannot write ZIP member")))))
 
   ;; Save named host slots as a stored archive and atomically replace the destination.
-  (def- npz-save ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def npz-save ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let ((argc (length args)))
       (if (or (fx>= argc 131071) (fx= (fxand argc 1) 0))
         (rt/err-val "ERR_INVALID_ARG" "expected path [key handle ...]")
@@ -737,10 +738,12 @@
                   (finish-write! st w (write-zip! w (cdr plan) start start 0))))))))))
 
   ;; Install exact verbs without taking ownership of the caller's registry.
-  (def register-npy-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (let* ((r1 (rt/verb-register! reg "NPY_LOAD" npy-load))
-           (r2 (rt/verb-register! r1 "NPY_SAVE" npy-save))
-           (r3 (rt/verb-register! r2 "NPY_INFO" npy-info))
-           (r4 (rt/verb-register! r3 "NPZ_SAVE" npz-save))
-           (r5 (rt/verb-register! r4 "NPZ_LOAD" npz-load)))
-      (rt/verb-register! r5 "NPZ_LIST" npz-list))))
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from io.static_dispatch link with code that calls untyped closures.
+  (defmacro register-npy-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "NPY_LOAD" npy-load))
+            (r2# (rt/verb-register! r1# "NPY_SAVE" npy-save))
+            (r3# (rt/verb-register! r2# "NPY_INFO" npy-info))
+            (r4# (rt/verb-register! r3# "NPZ_SAVE" npz-save))
+            (r5# (rt/verb-register! r4# "NPZ_LOAD" npz-load)))
+       (rt/verb-register! r5# "NPZ_LIST" npz-list))))
