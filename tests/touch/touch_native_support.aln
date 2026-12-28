@@ -121,15 +121,76 @@
                            (append flags (list "-c" src "-o" obj))))))
         (cross-loop label target define pic (cdr sources) dir (+ index 1) f))))
 
-  ;; Return the clang that $CLANG names, else the one on PATH, or nil. Used as a preflight probe
-  ;; so every clang-dependent gate transparently prints [SKIP] on hosts where
-  ;; no C compiler is installed instead of appearing as a compilation failure.
-  ;; $CLANG is a name to look up or an absolute path, which gets the checks of a PATH entry. A value that fails them is an error, so a
-  ;; typo can't turn into a skip.
+  ;; Scan whether base[6..] uses only ASCII digits or dots, so clang-17 and clang-21.1 pass while
+  ;; clang++, clang-format, clang-tidy and clang-cl fail on their non-digit/dots tail.
+  (def- clang-version-tail-p ((base str) (i i64)) -> bool
+    (if (not (< i (len base)))
+      t
+      (let ((b (at base i)))
+        (if (or (and (not (< b 48)) (not (> b 57))) (= b 46))
+          (clang-version-tail-p base (+ i 1))
+          nil))))
+
+  ;; True iff base is exactly clang or clang- plus digits/dots (clang-17, clang-21.1); rejects
+  ;; clang++, clang-format, clang-tidy, clang-cl, trailing-dot forms (clang-21.) and a gcc basename
+  ;; such as /opt/clang/bin/gcc.
+  (def- clang-driver-base-p ((base str)) -> bool
+    (cond
+      ((equal base "clang") t)
+      ((s/starts-with base "clang-")
+       (and (> (len base) 6) (not (s/ends-with base ".")) (clang-version-tail-p base 6)))
+      (t nil)))
+
+  ;; True iff exe is a real Clang driver: its own predefined-macro dump exits 0 and carries the line
+  ;; `#define __clang__ 1` on its own line, which rejects gcc-backed clang symlinks (whose --version
+  ;; banner reads `clang (GCC) ...` yet define __GNUC__ without __clang__) and spoof wrappers that
+  ;; merely print the word clang. The newline anchors force an exact line match, so a comment
+  ;; carrying the text cannot pass.
+  (def- clang-version-p ((exe str)) -> bool !exec
+    (let* ((r (sh/exec-cmd (list exe "-dM" "-E" "-x" "c" "-") "")) (out (at r 1)))
+      (and (= (at r 0) 0)
+           (or (s/contains out "\n#define __clang__ 1\n")
+               (s/starts-with out "#define __clang__ 1\n")))))
+
+  ;; Basename of cc: the substring after the last slash, or cc itself when no slash is present.
+  (def- clang-basename ((cc str)) -> str
+    (if (equal cc "")
+      ""
+      (let ((idx (last-slash cc (- (len cc) 1))))
+        (if (< idx 0) cc (sub cc (+ idx 1) (len cc))))))
+
+  ;; Resolve $CC only as a real Clang C driver: basename clang/clang-<digits/dots>, the resolved
+  ;; executable exists (safe-exe-p for a path, sh/which for a bare name), and the macro dump proves
+  ;; clang. A $CC with a clang-driver basename that fails those checks (clang-99 missing, or
+  ;; "clang -m32" with arguments) stays nil like any non-clang $CC (gcc, /usr/bin/cc), so gates
+  ;; [SKIP] cleanly instead of failing on hosts where no clang exists at all.
+  (def- find-clang-via-cc () -> (? str) (!exec !fs-ro)
+    (let* ((cc (sh/getenv-or "CC" "")) (base (clang-basename cc)))
+      (if (clang-driver-base-p base)
+        (if-some (exe (if (s/contains cc "/") (if (sh/safe-exe-p cc) cc nil) (sh/which cc)))
+          (if (clang-version-p exe) exe nil)
+          nil)
+        nil)))
+
+  ;; Return in order $CLANG, else a real Clang C compiler in $CC, else a real Clang C compiler
+  ;; named clang on PATH, or nil.
+  ;; Used as a preflight probe so every clang-dependent gate transparently prints [SKIP] on hosts
+  ;; where no C compiler is installed instead of appearing as a compilation failure. Work through
+  ;; the resolved value and never exec a bare "clang": a clang named only by $CLANG/$CC is absent
+  ;; from PATH, so bare "clang" fails 127 where the resolved path would build.
+  ;; $CLANG is operator-asserted and only gets an existence check; a value that fails it is an error, so a
+  ;; typo can't turn into a skip. $CC and the PATH fallback must each prove clang via the macro dump,
+  ;; so a gcc-backed clang on either source yields nil and [SKIP]s cleanly.
   (def find-clang () -> (? str) (!exec !fs-ro)
-    (let* ((v (sh/getenv-or "CLANG" "")) (name (if (equal v "") "clang" v))
-           (hit (if (s/contains name "/") (if (sh/safe-exe-p name) name nil) (sh/which name))))
-      (if (and (null hit) (not (equal v ""))) (error (cat "CLANG is not a usable compiler: " v)) hit)))
+    (let ((v (sh/getenv-or "CLANG" "")))
+      (if (equal v "")
+        (if-some (cc-hit (find-clang-via-cc)) cc-hit
+          (if-some (path-hit (sh/which "clang"))
+            (if (clang-version-p path-hit) path-hit nil)
+            nil))
+        (if-some (hit (if (s/contains v "/") (if (sh/safe-exe-p v) v nil) (sh/which v)))
+          hit
+          (error (cat "CLANG is not a usable compiler: " v))))))
 
   ;; Keep the sanitizer preflight and the real build on the same instrumentation.
   (def- asan-flags () -> (list str)
@@ -243,7 +304,6 @@
            (aot-only-srcs (cdr srcs)))
           (t (cons (car srcs) (aot-only-srcs (cdr srcs))))))
 
-
   ;; Android JNI C11 core sources plus dev host Typed Alien-S core and VM leaf objects.
   (def jni-core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
     (append (core-srcs) (list (vm-leaf-obj dir) (anim-obj dir))
@@ -343,21 +403,23 @@
   ;; (-std=c11 -Wall -Wextra -Werror -O2) in dev and release modes; a missing
   ;; compiler is reported as [SKIP], never as PASS.
   ;; The Touch ABI table is compared here with the assertions of touch_test_abi.c, which both compilers build in every mode.
+  ;; Both compilers go through their resolved absolute paths: on hosts where clang is not in PATH clang is named only
+  ;; by $CLANG/$CC, so a bare "clang"/"gcc" argv[0] fails 127 where the resolved path builds.
   (def c11-warning-gate ((dir str)) -> i64 (!io !exec !fs-ro)
-    (let ((obj (cat dir "/warn.o"))
-          (ccs (append (if (null (sh/sys-which "gcc")) nil (list "gcc")) (if (null (find-clang)) nil (list "clang")))))
+    (let* ((obj (cat dir "/warn.o")) (gcc (sh/sys-which "gcc")) (clang (find-clang))
+           (ccs (append (if (null gcc) nil (list gcc)) (if (null clang) nil (list clang)))))
       (+ (if (null ccs)
            0
            (run "Touch ABI table and assertions, with negative controls"
              (append (list "build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln") ccs)))
-         (if (null (sh/sys-which "gcc"))
+         (if (null gcc)
            (progn (print "[SKIP] C11 -Werror gcc: gcc not found") 0)
-           (+ (warning-loop "gcc" nil (warning-units) obj 0)
-              (warning-loop "gcc" (list "-DALIEN_TOUCH_RELEASE") (warning-units) obj 0)))
-         (if (null (find-clang))
+           (+ (warning-loop gcc nil (warning-units) obj 0)
+              (warning-loop gcc (list "-DALIEN_TOUCH_RELEASE") (warning-units) obj 0)))
+         (if (null clang)
            (progn (print "[SKIP] C11 -Werror clang: clang not found") 0)
-           (+ (warning-loop "clang" nil (warning-units) obj 0)
-              (warning-loop "clang" (list "-DALIEN_TOUCH_RELEASE") (warning-units) obj 0))))))
+           (+ (warning-loop clang nil (warning-units) obj 0)
+              (warning-loop clang (list "-DALIEN_TOUCH_RELEASE") (warning-units) obj 0))))))
 
   ;; Build one C test program under trapping UBSan (no sanitizer runtime needed),
   ;; run it, then run the same binary under Valgrind; returns failures.
@@ -395,5 +457,4 @@
         ((and (equal os-name "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
         ((equal os-name "Darwin") (error (cat "unsupported Darwin host arch: " arch)))
         ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
-        (t "x86-64-linux"))))
-)
+        (t "x86-64-linux")))))

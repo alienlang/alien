@@ -376,6 +376,75 @@
            (fails1 (+ fails (diag (cat "host-compile-" label) (= rc 0)))))
       (check-each-aot-compiles dir (cdr labels) fails1))))
 
+;; Rightmost ASCII slash index in path, or -1 if none (helper for lc-basename).
+(def- lc-last-slash ((path str) (i i64)) -> i64
+  (cond
+    ((< i 0) -1)
+    ((= (at path i) 47) i)
+    (t (lc-last-slash path (- i 1)))))
+
+;; Basename of cc: the substring after the last slash, or cc itself when no slash is present.
+(def- lc-basename ((cc str)) -> str
+  (if (equal cc "")
+    ""
+    (let ((idx (lc-last-slash cc (- (len cc) 1))))
+      (if (< idx 0) cc (sub cc (+ idx 1) (len cc))))))
+
+;; Scan whether base[6..] uses only ASCII digits or dots, so clang-17 passes while clang++ fails.
+(def- lc-tail-p ((base str) (i i64)) -> bool
+  (if (not (< i (len base)))
+    t
+    (let ((b (at base i)))
+      (if (or (and (not (< b 48)) (not (> b 57))) (= b 46))
+        (lc-tail-p base (+ i 1))
+        nil))))
+
+;; True iff base is exactly clang or clang- plus digits/dots; rejects clang++, clang-format,
+;; trailing-dot forms (clang-21.) and gcc.
+(def- lc-driver-p ((base str)) -> bool
+  (cond
+    ((equal base "clang") t)
+    ((and (> (len base) 6) (equal (sub base 0 6) "clang-") (not (= (at base (- (len base) 1)) 46)))
+     (lc-tail-p base 6))
+    (t nil)))
+
+;; True iff exe is a real Clang driver: its own predefined-macro dump exits 0 and carries the line
+;; `#define __clang__ 1` on its own line, which rejects gcc-backed clang symlinks (whose --version
+;; banner reads `clang (GCC) ...` yet define __GNUC__ without __clang__) and spoof wrappers that
+;; merely print the word clang. The newline anchors force an exact line match, so a comment
+;; carrying the text cannot pass.
+(def- lc-version-p ((exe str)) -> bool !exec
+  (let* ((r (sh/exec-cmd (list exe "-dM" "-E" "-x" "c" "-") "")) (out (at r 1)))
+    (and (= (at r 0) 0)
+         (or (contains-substr? out "\n#define __clang__ 1\n")
+             (and (>= (len out) 20) (equal (sub out 0 20) "#define __clang__ 1\n"))))))
+
+;; Resolve $CC only as a real Clang C driver, matching touch_native_support: basename
+;; clang/clang-<digits/dots>, the resolved executable exists, and the macro dump proves clang.
+;; A clang-driver basename that fails those checks stays nil like a non-clang $CC.
+(def- lc-find-via-cc () -> (? str) (!exec !fs-ro)
+  (let* ((cc (sh/getenv-or "CC" "")) (base (lc-basename cc)))
+    (if (lc-driver-p base)
+      (if-some (exe (if (contains-substr? cc "/") (if (sh/safe-exe-p cc) cc nil) (sh/which cc)))
+        (if (lc-version-p exe) exe nil)
+        nil)
+      nil)))
+
+;; Local clang probe in order $CLANG, else a real Clang C driver in $CC, else a real Clang C driver
+;; named clang on PATH, or nil. The PATH fallback must also prove clang via the macro dump, so a
+;; gcc-backed clang on PATH yields nil and [SKIP]s cleanly.
+;; Kept local so this file stays strict-types clean without importing touch_native_support.
+(def- lc-find-clang () -> (? str) (!exec !fs-ro)
+  (let ((v (sh/getenv-or "CLANG" "")))
+    (if (equal v "")
+      (if-some (hit (lc-find-via-cc)) hit
+        (if-some (path-hit (sh/which "clang"))
+          (if (lc-version-p path-hit) path-hit nil)
+          nil))
+      (if-some (hit (if (contains-substr? v "/") (if (sh/safe-exe-p v) v nil) (sh/which v)))
+        hit
+        (error (cat "CLANG is not a usable compiler: " v))))))
+
 ;; Probe target support with an empty translation unit. The freestanding build
 ;; uses Clang's builtin headers and does not require a mobile SDK or linker.
 (def- cross-compile ((clang (? str)) (label str) (target str) (extra (list str)) (src str) (obj str))
@@ -395,8 +464,9 @@
                   (diag (cat label " target probe") nil)))))))
 
 ;; Check the generated counter on both mobile targets, including Android PIC.
+;; Resolve clang in order $CLANG, else a real Clang C driver in $CC, else PATH clang.
 (def- cross-compile-check ((dir str)) -> i64 (!exec !io !fs-ro)
-  (let ((clang (sh/which "clang"))
+  (let ((clang (lc-find-clang))
         (src (cat dir "/app_counter.c")))
     (+ (cross-compile clang "cross-compile-ios-arm64" "arm64-apple-ios17.0" nil
            src (cat dir "/app_counter.ios.o"))
