@@ -33,6 +33,7 @@
   (import result :as res)
   (import macros :only (let-result))
   (import json :as json)
+  (import ct :as ct)
   (import crypto :as crypto)
   (import jwt_checked :as jwtc)
   (import webauth :as webauth)
@@ -337,6 +338,14 @@
                ((sb3 !strbuf) (strbuf-push-byte! sb2 61)))
           (push-params-loop (cdr ps) nil (strbuf-push-str! sb3 enc))))))
 
+  ;; Compare each pair of the three request secrets with ct/ct-eq and return the verdicts together:
+  ;; (verifier = state, verifier = nonce, state = nonce). Returning them as one tuple means the caller can
+  ;; only branch on a verdict after all three comparisons have run, where an or would skip the ones after a
+  ;; match. The lengths are public, as ct/ct-eq treats them, and the caller checks the length and charset
+  ;; rules first, so no comparison here scans an oversized input.
+  (def- secret-reuse-verdicts ((state str) (nonce str) (pkce-verifier str)) -> (tuple bool bool bool)
+    (vec (ct/ct-eq pkce-verifier state) (ct/ct-eq pkce-verifier nonce) (ct/ct-eq state nonce)))
+
   ;; Build the authorization request URL (response_type=code, S256 PKCE challenge, state, nonce); the verifier
   ;; itself never enters the URL and must differ from state and nonce, and state must differ from nonce (the nonce
   ;; must never leak into front-channel callback URLs).
@@ -347,19 +356,22 @@
         ((not (oidc-state-valid-p state)) (res/Err "oidc: state must be 16..512 unreserved characters"))
         ((not (oidc-nonce-valid-p nonce)) (res/Err "oidc: nonce must be 16..512 unreserved characters"))
         ((not (auth/pkce-verifier-valid-p pkce-verifier)) (res/Err "oidc: invalid PKCE code_verifier"))
-        ((or (equal pkce-verifier state) (equal pkce-verifier nonce))
-         (res/Err "oidc: PKCE code_verifier must not be reused as state or nonce"))
-        ((equal state nonce) (res/Err "oidc: state must not be reused as nonce"))
-        ((null sep) (res/Err "oidc: authorization_endpoint query conflicts with request parameters"))
         (t
-         (let-result ((challenge (auth/pkce-code-challenge-s256 pkce-verifier)))
-           (let (((params (list (pair str str)))
-                  (list (cons "response_type" "code") (cons "client_id" (oidcclientcfg-client-id cfg))
-                        (cons "redirect_uri" (oidcclientcfg-redirect-uri cfg))
-                        (cons "scope" (string-join (oidcclientcfg-scopes cfg) " "))
-                        (cons "state" state) (cons "nonce" nonce)
-                        (cons "code_challenge" challenge) (cons "code_challenge_method" "S256"))))
-             (push-params-loop params t (strbuf-push-str! (strbuf-push-str! (strbuf-new 512) ep) sep))))))))
+         (let ((reuse (secret-reuse-verdicts state nonce pkce-verifier)))
+           (cond
+             ((or (at reuse 0) (at reuse 1))
+              (res/Err "oidc: PKCE code_verifier must not be reused as state or nonce"))
+             ((at reuse 2) (res/Err "oidc: state must not be reused as nonce"))
+             ((null sep) (res/Err "oidc: authorization_endpoint query conflicts with request parameters"))
+             (t
+              (let-result ((challenge (auth/pkce-code-challenge-s256 pkce-verifier)))
+                (let (((params (list (pair str str)))
+                       (list (cons "response_type" "code") (cons "client_id" (oidcclientcfg-client-id cfg))
+                             (cons "redirect_uri" (oidcclientcfg-redirect-uri cfg))
+                             (cons "scope" (string-join (oidcclientcfg-scopes cfg) " "))
+                             (cons "state" state) (cons "nonce" nonce)
+                             (cons "code_challenge" challenge) (cons "code_challenge_method" "S256"))))
+                  (push-params-loop params t (strbuf-push-str! (strbuf-push-str! (strbuf-new 512) ep) sep)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Authorization Response (Callback) Validation

@@ -7,8 +7,9 @@
 (import str :as s)
 (import testkit :as tk)
 
-;; Command metadata, kept with the result even when a parallel worker fails.
-(type web-case (tuple str str))
+;; Command metadata, kept with the result even when a parallel worker fails: label, success marker, and the suite
+;; name this one job may declare in a whole-suite skip, or "" when the job has no skip allowance at all.
+(type web-case (tuple str str str))
 ;; Environment overrides for a single command.
 (type web-env (list (pair str str)))
 ;; A timed sh job and its captured result.
@@ -33,7 +34,7 @@
 
 ;; Set per-suite timeouts around compilation and execution together. A name is a path under tests/web/ without .aln.
 (def- aln-job-opt ((root str) (name str) (opt str) (flags (list str)) (entry str) (marker str) (env (? web-env)) (secs i64)) -> web-job
-  (vec (vec (cat name ".aln" (if (equal opt "-O2") "" (cat " " opt))) marker)
+  (vec (vec (cat name ".aln" (if (equal opt "-O2") "" (cat " " opt))) marker "")
        (append (list (sh/path-join root "build/alien") "--lib-dir" "lib" "--strict-types" opt)
                flags (list "--file" (cat "tests/web/" name ".aln") "--run" entry))
        env root secs))
@@ -56,7 +57,7 @@
 
 ;; Run a pure suite under tight 64 KiB GC nursery stress to catch rooting or write-barrier issues.
 (def- gc64k-pure-job ((root str) (name str) (marker str)) -> web-job
-  (vec (vec (cat name ".aln gc64k") marker)
+  (vec (vec (cat name ".aln gc64k") marker "")
        (list (sh/path-join root "build/alien") "--lib-dir" "lib" "--strict-types" "-O2"
              "--caps" "none" "--gc-size" "65536" "--file" (cat "tests/web/" name ".aln") "--run" "main")
        nil root 120))
@@ -111,29 +112,38 @@
 
 ;; Keep live and timing-sensitive suites out of the parallel wave.
 (def- acr-jobs ((root str)) -> (list web-job)
-  (list (vec (vec "gates/deploy_oss_playground_test.aln" "[PASS] deploy_oss_playground_test: all checks passed")
+  (list (vec (vec "gates/deploy_oss_playground_test.aln" "[PASS] deploy_oss_playground_test: all checks passed" "")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/gates/deploy_oss_playground_test.aln")
              nil root 180)
         ;; Benchmark runners of bench/web; prints [SKIP] for its live runs when Go is missing.
-        (vec (vec "run_web_bench_runners_test.aln" "PASS run_web_bench_runners_test")
+        (vec (vec "run_web_bench_runners_test.aln" "PASS run_web_bench_runners_test" "")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/run_web_bench_runners_test.aln")
              nil root 600)
         ;; Benchmark runner of the AlienPic playground; prints [SKIP] for checks that need a missing engine.
-        (vec (vec "bench_playground_runner_test.aln" "PASS bench_playground_runner_test")
+        (vec (vec "bench_playground_runner_test.aln" "PASS bench_playground_runner_test" "")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/bench_playground_runner_test.aln")
              nil root 600)
         ;; W7 benchmark (wasm32-web RPC vs. Node.js JSON); prints [SKIP] for all but the pure checks without Node.js.
-        (vec (vec "bench_w7_wasm_test.aln" "PASS bench_w7_wasm_test")
+        (vec (vec "bench_w7_wasm_test.aln" "PASS bench_w7_wasm_test" "")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "--lib-dir" "bench/web" "tests/web/bench_w7_wasm_test.aln")
              nil root 900)
         ;; Profiler of bench/web with stand-in tools; prints [SKIP] for its live run when Go is missing.
-        (vec (vec "profile_web_test.aln" "PASS profile_web_test")
+        (vec (vec "profile_web_test.aln" "PASS profile_web_test" "")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/profile_web_test.aln")
              nil root 600)
         ;; Actors of lib/web that are not public, built from copies of their modules with a longer export list.
-        (vec (vec "module_copy_test.aln" "PASS module_copy_test: 20 runs")
+        (vec (vec "module_copy_test.aln" "PASS module_copy_test: 20 runs" "")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/module_copy_test.aln")
              nil root 900)
+        ;; OIDC request-secret comparisons and dev-reload session-id minting, functional cases plus the static
+        ;; --ct-check of the shipped forms and their planted-leak controls on x86-64 and AArch64. The test alone
+        ;; decides whether build/alien-ir-verify is usable (sh/safe-exe-p), so this runner can't disagree with it
+        ;; through a weaker probe; an unusable verifier makes the test declare a whole-suite skip, which
+        ;; report-result counts under skipped suites rather than as a pass. This is the one job in the runner whose
+        ;; case names a skip allowance, and that allowance covers only its own exact suite name.
+        (vec (vec "gates/web_oidc_token_ct_test.aln" "PASS web_oidc_token_ct_test" "web_oidc_token_ct_test")
+             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/gates/web_oidc_token_ct_test.aln")
+             nil root 600)
         (aln-job root "gates/w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 600)
         (aln-job-opt root "gates/w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 300)
         (aln-job root "gates/w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
@@ -226,36 +236,70 @@
     ((s/digits-p marker) (tk/has-output-line out marker))
     (t (s/contains out marker))))
 
-;; Fail closed on timeouts, assertions or a missing success marker. Keep the command's output on failure.
+;; Lines that mention the whole-suite sentinel anywhere, so a child process's sentinel can't hide behind a prefix
+;; or inside a longer diagnostic line.
+(def- sentinel-lines ((lines (list str)) (n i64)) -> i64
+  (if (null lines) n
+    (sentinel-lines (cdr lines) (if (s/contains (car lines) "[SKIP-SUITE]") (fx+ n 1) n))))
+
+;; Lines that start with prefix after trimming, which is the shape tk/skip-suite! actually prints.
+(def- prefixed-lines ((lines (list str)) (prefix str) (n i64)) -> i64
+  (if (null lines) n
+    (prefixed-lines (cdr lines) prefix (if (s/starts-with (s/trim (car lines)) prefix) (fx+ n 1) n))))
+
+;; Fail closed on timeouts, assertions or a missing success marker, keeping the output on failure. A whole-suite
+;; skip counts once under skipped suites, never as a pass or a skipped check too, and only in the one shape a job
+;; can legitimately produce: its case carries a skip allowance, stdout holds exactly one sentinel line naming that
+;; exact suite, stderr holds none, and neither stream has a failure line or the success marker. Every other
+;; sentinel is a failure, including one from a job with an empty marker and one a child process printed.
 (def- report-result ((r web-result) (counts web-counts)) -> web-counts !io
   (let* ((label (cat (at (at r 0) 0) " (" (str (at r 4)) " ms)"))
          (marker (at (at r 0) 1))
+         (allowed (at (at r 0) 2))
          (rc (at r 1))
          (out (cat (at r 2) "\n" (at r 3)))
+         (out-lines (s/split-lines (at r 2)))
+         (sentinels (fx+ (sentinel-lines out-lines 0) (sentinel-lines (s/split-lines (at r 3)) 0)))
+         (exact-skips (if (equal allowed "") 0
+                        (prefixed-lines out-lines (cat "[SKIP-SUITE] " allowed ":") 0)))
          (skips (tk/skip-scan out))
          (skip-count (fx+ (at counts 3) (len skips)))
+         (fails (tk/fail-lines out))
+         (success-p (passed-output-p (at r 2) marker))
+         (marker-p (or success-p
+                       (and (equal marker "[PASS] fuzz_http_diff:")
+                            (s/contains (at r 2) "[SKIP] fuzz_http_diff:"))
+                       (and (equal marker "PASS Slice W Wasm ABI")
+                            (s/contains (at r 2) "[SKIP] slice_w_wasm_test:"))
+                       (and (equal marker "touch_wasm32_aot_test")
+                            (s/contains (at r 2) "[SKIP] touch_wasm32_aot_test:"))))
+         (marked-p (and (not (equal marker "")) success-p))
+         (suite-skip (and (fx= rc 0) (null fails) (not (equal allowed "")) (not (equal marker ""))
+                          (fx= sentinels 1) (fx= exact-skips 1) (not marked-p)
+                          (not (passed-output-p (at r 3) marker))))
          (why (cond
                 ((or (fx= rc 124) (fx= rc 137)) (cat "timeout or killed (exit " (str rc) ")"))
                 ((not (fx= rc 0)) (cat "exit " (str rc)))
-                ((not (null (tk/fail-lines out))) "reported a failure")
-                ((not (or (passed-output-p (at r 2) marker)
-                          (and (equal marker "[PASS] fuzz_http_diff:")
-                               (s/contains (at r 2) "[SKIP] fuzz_http_diff:"))
-                          (and (equal marker "PASS Slice W Wasm ABI")
-                               (s/contains (at r 2) "[SKIP] slice_w_wasm_test:"))
-                          (and (equal marker "touch_wasm32_aot_test")
-                               (s/contains (at r 2) "[SKIP] touch_wasm32_aot_test:"))))
-                 (cat "missing success marker: " marker))
+                ((not (null fails)) "reported a failure")
+                ((and marked-p (fx> sentinels 0))
+                 "declared a whole-suite skip but printed its success marker")
+                ((and (fx> sentinels 0) (not suite-skip))
+                 "printed a whole-suite skip that isn't the one exact skip this job is allowed to declare")
+                ((and (not marker-p) (not suite-skip)) (cat "missing success marker: " marker))
                 (t ""))))
-    (if (equal why "")
-      (progn
-        (print (cat "[PASS] " label))
-        (print-lines skips)
-        (vec (fx+ (at counts 0) 1) (at counts 1) (at counts 2) skip-count))
-      (progn
-        (print (cat "[FAIL] " label ": " why))
-        (print (s/rstrip-nl out))
-        (vec (at counts 0) (fx+ (at counts 1) 1) (at counts 2) skip-count)))))
+    (cond
+      ((not (equal why ""))
+       (print (cat "[FAIL] " label ": " why))
+       (print (s/rstrip-nl out))
+       (vec (at counts 0) (fx+ (at counts 1) 1) (at counts 2) skip-count))
+      (suite-skip
+       (print (cat "[SKIP] " label))
+       (print-lines skips)
+       (vec (at counts 0) (at counts 1) (fx+ (at counts 2) 1) (at counts 3)))
+      (t
+       (print (cat "[PASS] " label))
+       (print-lines skips)
+       (vec (fx+ (at counts 0) 1) (at counts 1) (at counts 2) skip-count)))))
 
 ;; Serial execution reports each result as soon as its timed command finishes.
 (def- run-job ((timeout str) (job web-job) (counts web-counts)) -> web-counts (!io !exec)
@@ -280,7 +324,7 @@
   (sh/with-temp-dir "alien-web-rpc"
     (lambda ((dir str)) -> web-counts
       (run-job timeout
-        (vec (vec "wasm_rpc_e2e.aln" "[PASS] wasm32-web live E2E")
+        (vec (vec "wasm_rpc_e2e.aln" "[PASS] wasm32-web live E2E" "")
              (list "/bin/sh" "-c" (wasm-rpc-command) "wasm-rpc" (sh/path-join root "build/alien") dir node sleep)
              nil root 180)
         counts))))
@@ -309,21 +353,21 @@
        (vec (at counts 0) (fx+ (at counts 1) 1) (at counts 2) (at counts 3)))
       (t
        (let* ((base (list
-                      (vec (vec "slice_w_host_test.aln" " passed, 0 failed,")
+                      (vec (vec "slice_w_host_test.aln" " passed, 0 failed," "")
                            (list alien-run "--lib-dir" "lib" "tests/web/slice_w_host_test.aln") node-env root 120)
-                      (vec (vec "browser_e2e_test.aln" " passed, 0 failed,")
+                      (vec (vec "browser_e2e_test.aln" " passed, 0 failed," "")
                            (list (sh/path-join root "build/alien") "--acr" "-O2" "--lib-dir" "lib"
                                  "--file" "tests/web/browser_e2e_test.aln" "--run" "xa-cli-main")
                            node-env root 180)))
               (extra (if full
                        (list
-                         (vec (vec "alienpic_e2e_test.aln" "[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!")
+                         (vec (vec "alienpic_e2e_test.aln" "[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!" "")
                               (list alien-run "--lib-dir" "lib" "tests/web/alienpic_e2e_test.aln") node-env root 240)
-                         (vec (vec "alienpic_playground_e2e_test.aln" "[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (")
+                         (vec (vec "alienpic_playground_e2e_test.aln" "[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (" "")
                               (list alien-run "--lib-dir" "lib" "tests/web/alienpic_playground_e2e_test.aln") node-env root 360)
-                         (vec (vec "slice_w_wasm_test.aln" "PASS Slice W Wasm ABI")
+                         (vec (vec "slice_w_wasm_test.aln" "PASS Slice W Wasm ABI" "")
                               (list alien-run "--lib-dir" "lib" "tests/web/slice_w_wasm_test.aln") node-env root 180)
-                         (vec (vec "touch_wasm32_aot_test.aln" "touch_wasm32_aot_test")
+                         (vec (vec "touch_wasm32_aot_test.aln" "touch_wasm32_aot_test" "")
                               (list alien-run "--lib-dir" "lib" "tests/web/touch_wasm32_aot_test.aln") node-env root 180))
                        nil))
               (jobs (append base extra))
