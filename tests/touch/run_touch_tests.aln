@@ -2157,11 +2157,14 @@
     (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
           "tests/touch/unit/test_android_sdk_pure.aln" "--full" "--mutants")))
 
-;; Shard 9 (private scratch): the SDK JVM owns its build inputs, independent of the Android host shard.
+;; Shard 9 (private scratch): SDK JVM and layout leaves keep independent build inputs; layout balances shard 8.
 (def- run-shard-9 () -> i64 (!io !exec)
-  (run-sdk-shard "Android SDK live JVM, JNI checker and exact-exit mutants"
-    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch"
-          "tests/touch/unit/test_android_sdk_jvm.aln" "--build" "--mutants")))
+  (let* ((fsdk (run-sdk-shard "Android SDK live JVM, JNI checker and exact-exit mutants"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch"
+                      "tests/touch/unit/test_android_sdk_jvm.aln" "--build" "--mutants")))
+         (f7e (run "am_layout flex and wrap placement Typed Alien-S leaf suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_layout_leaf_s.aln"))))
+    (+ fsdk f7e)))
 
 ;; Shard 3 (disjoint scratch root/wave2a, wave2-aot, pure, r15_s3): Wave 2 FE/AOT, purity hygiene, C11 warnings/sanitizers, ARM64 fuzz & diff-reload.
 (def- run-shard-3 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -2196,12 +2199,10 @@
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
     (+ f4 f5 f7c fruntime fcodec f9 f10 f11 f14 f24 f26 f28)))
 
-;; Shard 8 (private scratch): Wasm bridge, layout, reload, reconcile and VM leaves with their mutants, and the tagged heap.
+;; Shard 8 (private scratch): Wasm bridge, layout_v2, reload, reconcile and VM leaves with their mutants, and the tagged heap.
 (def- run-shard-8 () -> i64 (!io !exec)
   (let* ((fw (run "Wasm bridge differential parity, object audits and mutations"
                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/web" "tests/touch/leaf_s/test_wasm_bridge.aln")))
-         (f7e (run "am_layout flex and wrap placement Typed Alien-S leaf suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_layout_leaf_s.aln")))
          (f7i (run "am_layout_v2 variable-height list Typed Alien-S leaf suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_layout_v2_leaf_s.aln")))
          (f7f (run "AMDP Typed Alien-S leaf parity and sanitizer suite"
@@ -2213,7 +2214,7 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_vm_leaf_s.aln")))
          (ftag (run "Core and Android leaves and engine on the 0xb4-tagged heap of Android 11 on arm64, with planted sign checks"
                  (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/c11/tagged_heap/test_arm64_tagged_heap.aln"))))
-    (+ fw f7e f7i f7f f7g f7h ftag)))
+    (+ fw f7i f7f f7g f7h ftag)))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;
