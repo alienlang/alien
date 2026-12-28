@@ -7,6 +7,7 @@
 (import doc.xlsx_formula :as xf)
 (import compress.archive :as arc)
 (import result :as r)
+(import doc.xlsx_xml_stream :as xxs)
 
 ;; Print failure message when check fails and return cond-b.
 (def- chk ((name str) (ok bool)) -> bool
@@ -110,7 +111,7 @@
                     (xw/xlsx-formula-cell 2 9 "CONCAT(\"hi \",\"there\")" (xt/XStr "hi there"))
                     (xw/xlsx-str-cell 10 27 "wide-AA10")
                     (xw/xlsx-str-cell 2 10 "Header"))
-               (list (xt/make-xlsxrange 4 1 5 3) (xt/make-xlsxrange 6 2 6 4))))
+               (list (xt/make-xlsxrange 4 1 5 3) (xt/make-xlsxrange 6 2 6 4) (xt/make-xlsxrange 3 3 4 4))))
          (s2 (xw/xlsx-make-sheet "Empty" (vec) nil))
          (wb1 (match (xw/xlsx-make-workbook (list s1 s2)) ((r/Ok w) w) ((r/Err e) (error e))))
          (raw-sst (match (xw/xlsx-write wb1) ((r/Ok b) b) ((r/Err e) (error e))))
@@ -138,7 +139,11 @@
       (assert-cell wb-r2 "Main & Co" "C1" (xt/XStr "UTF-8 🚀 <tag> \"q\" 'a'\nline2") nil)
       (chk "rt-merges"
         (match (xlsx/xlsx-sheet wb-r1 "Main & Co")
-          ((r/Some sh) (fx= (len (xt/xlsxsheet-merges sh)) 2))
+          ((r/Some sh) (let* ((ms (xt/xlsxsheet-merges sh))
+                                (rng (lambda ((m xt/XlsxRange)) -> str
+                                       (cat (str (xt/xlsxrange-r1 m)) "," (str (xt/xlsxrange-c1 m)) ","
+                                            (str (xt/xlsxrange-r2 m)) "," (str (xt/xlsxrange-c2 m))))))
+                            (and (fx= (len ms) 3) (equal (rng (at ms 0)) "4,1,5,3") (equal (rng (at ms 1)) "6,2,6,4") (equal (rng (at ms 2)) "3,3,4,4"))))
           ((r/None) nil)))
       (chk "rt-empty-rows"
         (match (xlsx/xlsx-sheet-rows wb-r1 "Empty")
@@ -424,7 +429,20 @@
       (assert-fnum wb "Data" "=SUMIF(A2:A5, \"apple\", B2:B5)" 25.0 1e-12)
       (assert-fnum wb "Data" "=SUMIF(B2:B5, \">10\")" 40.0 1e-12)
       (assert-fnum wb "Data" "=COUNTIF(B2:B5, \">=10\")" 3.0 1e-12)
-      (assert-fnum wb "Data" "=COUNTIF(A2:A5, \"<>Apple\")" 2.0 1e-12))))
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \"<10\")" 1.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \"<=10\")" 2.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \">10\")" 2.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \"=10\")" 1.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \"<>10\")" 3.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \"<15\")" 2.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \"<=15\")" 3.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \">15\")" 1.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \">=15\")" 2.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \"=15\")" 1.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(B2:B5, \"<>15\")" 3.0 1e-12)
+      (assert-fnum wb "Data" "=COUNTIF(A2:A5, \"<>Apple\")" 2.0 1e-12)
+      (assert-fnum wb "Data" "=SUMIF(B2:B5, \"<=10\")" 15.0 1e-12)
+      (assert-fnum wb "Data" "=SUMIF(B2:B5, \"<10\")" 5.0 1e-12))))
 
 ;; Build a 500-cell dependency chain A1=1, A2=A1+1, ..., A500=A499+1 to verify O(1)-stack topological eval.
 (def- build-chain ((i i64) (n i64) (acc (list xt/XlsxCell))) -> (vec xt/XlsxCell)
@@ -536,10 +554,328 @@
       (assert-cell wb1 "Deep" "A10" (xt/XNum 1.0) f-idx)
       (assert-cell wb1 "Deep" "A11" (xt/XNum 7.0) f-sif))))
 
+;; Order cells as "row,col,style;" text so sort order and last-write-wins survivors are both visible.
+(def- cells-key ((cs (vec xt/XlsxCell)) (i i64) (acc str)) -> str
+  (if (fx>= i (len cs)) acc
+    (let ((c (at cs i)))
+      (cells-key cs (fx+ i 1) (cat acc (str (xt/xlsxcell-row c)) "," (str (xt/xlsxcell-col c)) ","
+                                   (str (xt/xlsxcell-style c)) ";")))))
+
+;; Build a valueless cell whose style marks its input position.
+(def- pos-cell ((row i64) (col i64) (tag i64)) -> xt/XlsxCell (xt/make-xlsxcell row col (xt/XEmpty) nil tag))
+
+;; Parse one row of raw <c> markup and render "row,col,style;" text, or the error message.
+(def- parse-row-key ((cells str)) -> str
+  (match (xxs/xlsx-parse-worksheet (cat "<worksheet><sheetData><row r=\"1\">" cells "</row></sheetData></worksheet>")
+           "S" 1 (vec "zero") (vec) nil (xt/xlsx-default-limits) 100 100000)
+    ((r/Err e) e)
+    ((r/Ok p) (cells-key (xt/xlsxsheet-cells (at p 0)) 0 ""))))
+
+;; Decode one shared string from raw text markup, or return the error message.
+(def- parse-text ((raw str)) -> str
+  (match (xxs/xlsx-parse-shared-strings (cat "<sst><si><t>" raw "</t></si></sst>") (xt/xlsx-default-limits))
+    ((r/Err e) e)
+    ((r/Ok v) (at v 0))))
+
+;; Rows 1..20 of a sheet big enough to be indexed: A holds the row, B doubles it by formula, and rows 3 and 7 are absent
+;; from B, so a reference has to miss inside a filled row as well as hit one.
+(def- indexed-cells ((i i64) (acc (list xt/XlsxCell))) -> (vec xt/XlsxCell)
+  (if (fx< i 1) (apply vec acc)
+    (indexed-cells (fx- i 1)
+      (if (or (fx= i 3) (fx= i 7)) (cons (xt/make-xlsxcell i 1 (xt/XNum (f64 i)) nil 0) acc)
+        (cons (xt/make-xlsxcell i 1 (xt/XNum (f64 i)) nil 0)
+              (cons (xt/make-xlsxcell i 2 (xt/XEmpty) (cat "A" (str i) "*2") 0) acc))))))
+
+;; Check stable cell sorting, canonical and non-canonical <c> scanning, short text words, indexed references and range
+;; aggregates, and out-of-order sheets, which find formulas by key.
+(def- test-sort-and-index-paths () -> bool
+  (let* ((cs (vec (pos-cell 2 3 0) (pos-cell 1 2 1) (pos-cell 2 1 2) (pos-cell 1 2 3) (pos-cell 1 1 4)))
+         (srt (xt/xlsx-sort-dedup-cells cs))
+         (e-acute (cat (bytes-byte 195) (bytes-byte 169)))
+         (surrogate (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+         (num (lambda ((row i64) (col i64) (v f64)) -> xt/XlsxCell (xt/make-xlsxcell row col (xt/XNum v) nil 0)))
+         (wb (xt/make-xlsxworkbook
+               (vec (xt/make-xlsxsheet "I" 1 20 2 (indexed-cells 20 nil) nil)
+                    (xt/make-xlsxsheet "U" 2 3 1
+                                       (vec (num 3 1 30.0) (num 1 1 10.0)
+                                            (xt/make-xlsxcell 2 1 (xt/XEmpty) "4*10" 0)) nil))
+               nil (vec)))
+         (sc1 (xt/xlsx-index-by-col (vec (pos-cell 1 2 10) (pos-cell 2 2 11) (pos-cell 3 2 12))))
+         (sc2 (xt/xlsx-index-by-col (vec (pos-cell 1 1 10) (pos-cell 2 1 11) (pos-cell 1 2 12) (pos-cell 2 2 13))))
+         (sc3 (xt/xlsx-index-by-col (vec (pos-cell 1 1 10) (pos-cell 1 2 12) (pos-cell 1 3 13))))
+         (wb1 (xt/make-xlsxworkbook
+                (vec (xt/make-xlsxsheet "I" 1 5 1
+                       (vec (num 1 1 10.0) (num 2 1 20.0) (num 3 1 30.0) (num 4 1 40.0) (num 5 1 50.0)) nil))
+                nil (vec))))
+    (and
+      (chk "sort-dedup" (equal (cells-key srt 0 "") "1,1,4;1,2,3;2,1,2;2,3,0;"))
+      (chk "sort-col" (equal (cells-key (xt/xlsx-sort-cells-by-col srt) 0 "") "1,1,4;2,1,2;1,2,3;2,3,0;"))
+      (chk "sort-col-unsorted" (equal (cells-key (xt/xlsx-sort-cells-by-col cs) 0 "") "1,1,4;2,1,2;1,2,1;1,2,3;2,3,0;"))
+      (chk "sort-col-far" (equal (cells-key (xt/xlsx-sort-cells-by-col (vec (pos-cell 1 16384 0) (pos-cell 1 1 1) (pos-cell 2 1 2))) 0 "")
+                                 "1,1,1;2,1,2;1,16384,0;"))
+      (chk "sort-dedup-adjacent" (equal (cells-key (xt/xlsx-sort-dedup-cells
+                                                     (vec (pos-cell 1 1 10) (pos-cell 1 1 20) (pos-cell 1 2 30)
+                                                          (pos-cell 2 1 40) (pos-cell 2 1 50))) 0 "")
+                                 "1,1,20;1,2,30;2,1,50;"))
+      (chk "index-one-col" (and (fx= (i32-vec-len (xt/sheetcols-ix sc1)) 3)
+                               (fx= (i32-vec-ref (xt/sheetcols-ix sc1) 0) 3)
+                               (fx= (i32-vec-ref (xt/sheetcols-ix sc1) 1) 3)
+                               (fx= (i32-vec-ref (xt/sheetcols-ix sc1) 2) 6)
+                               (fx= (i32-vec-len (xt/sheetcols-fids sc1)) 0)
+                               (fx= (len (xt/sheetcols-cells sc1)) 3)))
+      (chk "index-col-sorted" (and (fx= (i32-vec-len (xt/sheetcols-ix sc2)) 3)
+                                (fx= (i32-vec-ref (xt/sheetcols-ix sc2) 0) 3)
+                                (fx= (i32-vec-ref (xt/sheetcols-ix sc2) 1) 5)
+                                (fx= (i32-vec-ref (xt/sheetcols-ix sc2) 2) 7)))
+      (chk "index-one-row" (and (fx= (i32-vec-len (xt/sheetcols-ix sc3)) 4)
+                             (fx= (i32-vec-ref (xt/sheetcols-ix sc3) 0) 4)
+                             (fx= (i32-vec-ref (xt/sheetcols-ix sc3) 1) 5)
+                             (fx= (i32-vec-ref (xt/sheetcols-ix sc3) 2) 6)
+                             (fx= (i32-vec-ref (xt/sheetcols-ix sc3) 3) 7)))
+      (assert-fnum wb1 "I" "A3+SUM(A1:A5)+SUMIF(A1:A5,\">15\",A1:A5)" 320.0 1e-12)
+      (chk "cell-attrs" (equal (parse-row-key "<c r=\"A1\" s=\"12\" t=\"n\"><v>1</v></c><c t=\"n\" s='007' r=\"B1\"><v>1</v></c>") "1,1,12;1,2,7;"))
+      (chk "cell-attr-dup" (equal (parse-row-key "<c r=\"A1\" s=\"1\" s=\"2\"><v>1</v></c>") "xlsx: duplicate attribute on <c>"))
+      (chk "cell-attr-dup-t" (equal (parse-row-key "<c r=\"A1\" t=\"n\" t=\"n\"><v>1</v></c>") "xlsx: duplicate attribute on <c>"))
+      (chk "cell-attr-extra" (equal (parse-row-key "<c r=\"A1\" cm=\"2\" s=\"3\"><v>1</v></c>") "1,1,3;"))
+      (chk "cell-ref-zero" (equal (parse-row-key "<c r=\"A01\"><v>1</v></c>") "xlsx: invalid cell reference in <c>"))
+      (chk "text-short" (and (equal (parse-text "abc") "abc") (equal (parse-text (cat "ab" e-acute)) (cat "ab" e-acute))
+                             (equal (parse-text "a&lt;b") "a<b")))
+      (chk "text-bad" (and (equal (parse-text "a]]>") "xlsx: ']]>' forbidden in XML character data")
+                           (equal (parse-text (cat "abc" surrogate)) "xlsx: invalid UTF-8 or XML character")))
+      (assert-fnum wb "I" "B20+B3+SUM(B1:B20)+MIN(A1:A20)*1000+MAX(A2:A20)*10000" 201440.0 1e-12)
+      (assert-fnum wb "I" "COUNT(B1:B20)+10*COUNTA(A1:B20)+100*COUNTIF(A1:A20,\">18\")+SUMIF(A1:A20,\">18\",B1:B20)" 676.0 1e-12)
+      (assert-fnum wb "I" "IF(AND(A1:A20),1,0)+0+100*AVERAGE(A1:A4)" 251.0 1e-12)
+      (assert-fnum wb "U" "A2" 40.0 1e-12))))
+
+;; Append cells (row, col) = (f(i), col) for i = n .. 1 to acc, holding v(i) or, when it returns nil, the formula "i*1".
+(def- col-cells ((i i64) (col i64) (f (fn (i64) i64)) (v (fn (i64) (? xt/XlsxCellVal))) (acc (list xt/XlsxCell))) -> (list xt/XlsxCell)
+  (if (fx< i 1) acc
+    (let ((x (v i)))
+      (col-cells (fx- i 1) col f v
+        (cons (xt/make-xlsxcell (f i) col (if (null x) (xt/XEmpty) x) (if (null x) (cat (str i) "*1") nil) 0) acc)))))
+
+;; Cells f(1) .. f(i) in order, followed by acc.
+(def- map-idx ((i i64) (f (fn (i64) xt/XlsxCell)) (acc (list xt/XlsxCell))) -> (list xt/XlsxCell)
+  (if (fx< i 1) acc (map-idx (fx- i 1) f (cons (f i) acc))))
+
+;; Workbook holding one sheet "I" with exactly these cells in this order.
+(def- raw-wb ((cells (vec xt/XlsxCell))) -> xt/XlsxWorkbook
+  (xt/make-xlsxworkbook (vec (xt/make-xlsxsheet "I" 1 1 1 cells nil)) nil (vec)))
+
+;; Row-major workbook of the given cells.
+(def- sorted-wb ((cells (list xt/XlsxCell))) -> xt/XlsxWorkbook
+  (raw-wb (xt/xlsx-sort-dedup-cells (apply vec cells))))
+
+;; Evaluate form on sheet "I" and render its value as text: a number, an error code, TRUE or FALSE, "" or the string.
+(def- eval-text ((wb xt/XlsxWorkbook) (form str)) -> str
+  (match (xf/xlsx-eval-formula wb "I" form)
+    ((r/Err e) e)
+    ((r/Ok v) (match v
+                ((xt/XNum x) (xt/xlsx-format-f64 x))
+                ((xt/XErr e) e)
+                ((xt/XBool b) (if b "TRUE" "FALSE"))
+                ((xt/XStr s) s)
+                (_ "")))))
+
+;; Check every (formula . expected text) pair on wb.
+(def- evals-ok? ((wb xt/XlsxWorkbook) (ps (list (pair str str)))) -> bool
+  (if (null ps) t
+    (let ((got (eval-text wb (car (car ps)))))
+      (and (chk (cat (car (car ps)) " = " got ", want " (cdr (car ps))) (equal got (cdr (car ps))))
+           (evals-ok? wb (cdr ps))))))
+
+;; Sheets of 20 or more cells that are neither strictly row-major nor strictly column-major, or that repeat a
+;; coordinate, cannot use the column index: their rows run backwards or one coordinate appears twice. Formulas are
+;; then found by key, and the last of two at one coordinate wins.
+(def- test-irregular-sheets () -> bool
+  (let* ((none (lambda ((i i64)) -> (? xt/XlsxCellVal) nil)) (num (lambda ((i i64)) -> (? xt/XlsxCellVal) (xt/XNum (f64 i))))
+         (id (lambda ((i i64)) -> i64 i)) (back (lambda ((i i64)) -> i64 (fx- 21 i))))
+    (and
+      (evals-ok? (raw-wb (apply vec (col-cells 20 2 back none nil)))
+        (list (cons "B5" "16") (cons "B20+B1" "21") (cons "SUM(B1:B20)" "210") (cons "B21" "") (cons "SUMIF(B1:B20,\">18\")" "39")))
+      (evals-ok? (raw-wb (apply vec (append (col-cells 10 1 back num nil) (append (col-cells 10 2 back none nil) (list (xt/make-xlsxcell 13 2 (xt/XEmpty) "300" 0))))))
+        (list (cons "B13" "300") (cons "B20" "1") (cons "B11" "10") (cons "SUM(A11:B20)" "702") (cons "COUNTIF(A11:B20,\">9\")" "4")))
+      (evals-ok? (raw-wb (apply vec (append (col-cells 5 3 id none nil)
+                                 (append (list (xt/make-xlsxcell 5 3 (xt/XEmpty) "70" 0) (xt/make-xlsxcell 5 3 (xt/XEmpty) "90" 0))
+                                         (col-cells 15 3 (lambda ((i i64)) -> i64 (fx+ i 5)) none nil)))))
+        (list (cons "C5" "90") (cons "C4" "4") (cons "C6" "1") (cons "C13" "8") (cons "C20" "15") (cons "SUM(C4:C6)" "275"))))))
+
+;; Columns whose rows bunch at either end, so that index probes land before and after the wanted cell. The dense column A
+;; asks for all 400 rows of each, and most of them are missing. A diagonal sheet has one cell in every column.
+(def- test-index-gaps () -> bool
+  (let* ((num (lambda ((i i64)) -> (? xt/XlsxCellVal) (xt/XNum (f64 i)))) (none (lambda ((i i64)) -> (? xt/XlsxCellVal) nil))
+         (wb (sorted-wb (append (col-cells 400 1 (lambda ((i i64)) -> i64 i) num nil)
+                          (append (col-cells 20 2 (lambda ((i i64)) -> i64 (fx* i i)) num nil)
+                            (append (col-cells 19 4 (lambda ((i i64)) -> i64 (fx- 400 (fx* i i))) none nil)
+                                    (list (xt/make-xlsxcell 200 7 (xt/XNum 5.0) nil 0))))))))
+    (and
+      (evals-ok? wb
+        (list (cons "SUMIF(A1:A400,\">0\",B1:B400)" "210") (cons "SUMIF(A1:A400,\">0\",D1:D400)" "190")
+              (cons "SUMIF(A1:A400,\">0\",C1:C400)" "0") (cons "SUMIF(A1:A400,\">0\",G1:G400)" "5")
+              (cons "SUMIF(A1:B20,\">0\",XFD1)" "0") (cons "B1&\",\"&B2&\",\"&B4&\",\"&B361&\",\"&B399&\",\"&B400" "1,,2,19,,20")
+              (cons "D39&\",\"&D76&\",\"&D77&\",\"&D399&\",\"&D400" "19,18,,1,") (cons "G199&\",\"&G200&\",\"&G201" ",5,")
+              (cons "C5&E5&H5&XFD1048576" "") (cons "B401" "")))
+      (evals-ok? (raw-wb (apply vec (map-idx 20 (lambda ((i i64)) -> xt/XlsxCell (xt/make-xlsxcell i i (xt/XNum (f64 i)) nil 0)) nil)))
+        (list (cons "A1+B2+T20" "23") (cons "A2&B1&T19" "") (cons "SUM(A1:T20)" "210") (cons "SUMIF(A1:B20,\">0\",B2:C21)" "5"))))))
+
+;; Approximate row and column lookups past eight cells must still see the last cell of the range and nothing after it.
+(def- test-approx-last-cell () -> bool
+  (let* ((nth-cell (lambda ((i i64) (byrow bool)) -> xt/XlsxCell
+                     (let ((v (xt/XNum (f64 (if (fx= i 13) 0 (fx* i 10))))))
+                       (if byrow (xt/make-xlsxcell 1 i v nil 0) (xt/make-xlsxcell (fx+ i 1) 1 v nil 0)))))
+         (wb (sorted-wb (append (map-idx 13 (lambda ((i i64)) -> xt/XlsxCell (nth-cell i t)) nil)
+                                (map-idx 13 (lambda ((i i64)) -> xt/XlsxCell (nth-cell i nil)) nil)))))
+    (evals-ok? wb
+      (list (cons "MATCH(120,A1:L1,1)" "12") (cons "MATCH(500,A1:L1,1)" "12") (cons "HLOOKUP(125,A1:L1,1,TRUE)" "120")
+            (cons "MATCH(119,A1:L1,1)" "11") (cons "MATCH(9,A1:L1,1)" "#N/A") (cons "MATCH(500,A2:A13,1)" "12")
+            (cons "VLOOKUP(125,A2:A13,1,TRUE)" "120")))))
+
+;; A far column past the dense index cap (8 * n for small sheets): an already column-ordered sheet keeps its order
+;; with no index and no sort, so the formula ids flag stays empty without formulas and is set with one, while duplicate
+;; neighbours still fall back to the sort, where both cells survive in order.
+(def- test-far-column-order () -> bool
+  (let* ((num (lambda ((i i64)) -> (? xt/XlsxCellVal) (xt/XNum (f64 i)))) (none (lambda ((i i64)) -> (? xt/XlsxCellVal) nil))
+         (id (lambda ((i i64)) -> i64 i))
+         (far (apply vec (col-cells 1000 16384 id num nil)))
+         (sc (xt/xlsx-index-by-col far))
+         (multi (apply vec (append (col-cells 10 1 id num nil) (col-cells 10 16384 id num nil))))
+         (scm (xt/xlsx-index-by-col multi))
+         (with-f (apply vec (append (col-cells 5 16384 id num nil)
+                                    (list (xt/make-xlsxcell 6 16384 (xt/XEmpty) "1" 0)))))
+         (scf (xt/xlsx-index-by-col with-f))
+         (dup (vec (pos-cell 1 16384 10) (pos-cell 2 16384 11) (pos-cell 2 16384 12) (pos-cell 3 16384 13)))
+         (scd (xt/xlsx-index-by-col dup)))
+    (and
+      (chk "far-no-index" (and (fx= (i32-vec-len (xt/sheetcols-ix sc)) 0)
+                               (fx= (i32-vec-len (xt/sheetcols-fids sc)) 0)
+                               (fx= (len (xt/sheetcols-cells sc)) 1000)
+                               (fx= (xt/xlsxcell-row (at (xt/sheetcols-cells sc) 999)) 1000)
+                               (fx= (xt/xlsxcell-col (at (xt/sheetcols-cells sc) 999)) 16384)))
+      (chk "far-multi-no-index" (and (fx= (i32-vec-len (xt/sheetcols-ix scm)) 0)
+                                     (fx= (i32-vec-len (xt/sheetcols-fids scm)) 0)
+                                     (fx= (len (xt/sheetcols-cells scm)) 20)
+                                     (fx= (xt/xlsxcell-col (at (xt/sheetcols-cells scm) 10)) 16384)
+                                     (fx= (xt/xlsxcell-row (at (xt/sheetcols-cells scm) 19)) 10)))
+      (chk "far-formula-flag" (and (fx= (i32-vec-len (xt/sheetcols-ix scf)) 0)
+                                   (fx= (i32-vec-len (xt/sheetcols-fids scf)) 1)))
+      (chk "far-dup-sorted" (and (equal (cells-key (xt/sheetcols-cells scd) 0 "")
+                                        "1,16384,10;2,16384,11;2,16384,12;3,16384,13;")
+                                 (fx= (i32-vec-len (xt/sheetcols-fids scd)) 1)))
+      (evals-ok? (raw-wb multi)
+        (list (cons "XFD3" "3") (cons "SUM(XFD1:XFD10)" "55") (cons "SUM(A1:A10)" "55")
+              (cons "SUMIF(XFD1:XFD10,\">5\")" "40")))
+      (evals-ok? (raw-wb far)
+        (list (cons "XFD1000" "1000") (cons "SUM(XFD1:XFD1000)" "500500"))))))
+
+;; Empty columns between filled ones must read as empty, whether one, two or three in a row, at the start of the
+;; sheet or in the middle, on a single row or over several rows, and after a write/open round trip. An out-of-bounds
+;; coordinate anywhere (the first cell's row, the last cell's column, or a far column past 16384) must fall back to
+;; the general sort, exactly as the base code did, and a formula in the last cell of a far multi-column sheet must
+;; still be found.
+(def- test-col-gaps-and-oob () -> bool
+  (let* ((c (lambda ((row i64) (col i64) (v i64)) -> xt/XlsxCell (xt/make-xlsxcell row col (xt/XNum (f64 v)) nil 0)))
+         (wb-gap2 (raw-wb (vec (c 1 1 10) (c 1 4 40))))
+         (wb-gap1 (raw-wb (vec (c 1 1 10) (c 1 3 30))))
+         (wb-gap3 (raw-wb (vec (c 1 1 10) (c 1 5 50))))
+         (wb-lead (raw-wb (vec (c 1 3 30) (c 1 5 50))))
+         (wb-multi (raw-wb (vec (c 1 1 10) (c 2 1 20) (c 1 4 40) (c 2 4 80))))
+         (wb-multi-sorted (sorted-wb (list (c 1 1 10) (c 2 1 20) (c 1 4 40) (c 2 4 80))))
+         (wb-multi3 (raw-wb (vec (c 1 1 10) (c 2 1 20) (c 1 5 50) (c 2 5 60))))
+         (sh (xw/xlsx-make-sheet "I" (vec (xw/xlsx-num-cell 1 1 10.0) (xw/xlsx-num-cell 1 4 40.0)) nil))
+         (wbw (match (xw/xlsx-make-workbook (list sh)) ((r/Ok w) w) ((r/Err e) (error e))))
+         (raw (match (xw/xlsx-write wbw) ((r/Ok b) b) ((r/Err e) (error e))))
+         (wb-rt (match (xlsx/xlsx-open raw) ((r/Ok w) w) ((r/Err e) (error e))))
+         (wb-oob-first (raw-wb (vec (c -1 3 7) (c 1 1 7))))
+         (sorted-oob (xt/xlsx-sort-cells-by-col (vec (c 1 1 10) (c 1 -2 20))))
+         (sc-oob-first (xt/xlsx-index-by-col (vec (c -1 3 7) (c 1 1 7))))
+         (sc-oob-last (xt/xlsx-index-by-col (vec (c 1 1 10) (c 1 -2 20))))
+         (wb-q (raw-wb (vec (c 1 1 7) (xt/make-xlsxcell 1 17 (xt/XEmpty) "=8" 0))))
+         (wb-xfd (raw-wb (vec (c 1 1 7) (xt/make-xlsxcell 1 16384 (xt/XEmpty) "=8" 0))))
+         (sc-far-oob (xt/xlsx-index-by-col (vec (c 1 1 10) (c 1 20000 20))))
+         (sorted-far-oob (xt/xlsx-sort-cells-by-col (vec (c 1 1 10) (c 1 20000 20)))))
+    (and
+      (evals-ok? wb-gap2 (list (cons "B1" "") (cons "C1" "") (cons "C1+1" "1") (cons "A1+B1+C1+D1" "50") (cons "SUM(A1:D1)" "50")))
+      (evals-ok? wb-gap1 (list (cons "B1" "") (cons "B1+1" "1") (cons "SUM(A1:C1)" "40")))
+      (evals-ok? wb-gap3 (list (cons "B1" "") (cons "C1" "") (cons "D1" "") (cons "D1+1" "1") (cons "SUM(A1:E1)" "60")))
+      (evals-ok? wb-lead (list (cons "A1" "") (cons "B1" "") (cons "SUM(A1:E1)" "80")))
+      (evals-ok? wb-multi (list (cons "B1" "") (cons "C2" "") (cons "C2+1" "1") (cons "SUM(A1:D2)" "150") (cons "SUMIF(A1:A2,\">0\",B1:B2)" "0")))
+      (evals-ok? wb-multi-sorted (list (cons "B1" "") (cons "C1" "") (cons "SUM(A1:D2)" "150")))
+      (evals-ok? wb-multi3 (list (cons "B1" "") (cons "C2" "") (cons "D1" "") (cons "SUM(A1:E2)" "140")))
+      (evals-ok? wb-rt (list (cons "B1" "") (cons "C1" "") (cons "C1+1" "1") (cons "A1+B1+C1+D1" "50")))
+      (evals-ok? wb-oob-first (list (cons "A1+1" "8")))
+      (chk "oob-last-sort" (and (fx= (len sorted-oob) 2) (fx= (xt/xlsxcell-col (at sorted-oob 0)) -2)
+                                (fx= (xt/xlsxcell-col (at sorted-oob 1)) 1)))
+      (chk "oob-first-fallback" (and (fx= (i32-vec-len (xt/sheetcols-ix sc-oob-first)) 0)
+                                     (fx= (i32-vec-len (xt/sheetcols-fids sc-oob-first)) 1)))
+      (chk "oob-last-fallback" (and (fx= (i32-vec-len (xt/sheetcols-ix sc-oob-last)) 0)
+                                    (fx= (i32-vec-len (xt/sheetcols-fids sc-oob-last)) 1)
+                                    (fx= (len (xt/sheetcols-cells sc-oob-last)) 2)
+                                    (fx= (xt/xlsxcell-col (at (xt/sheetcols-cells sc-oob-last) 0)) -2)))
+      (evals-ok? wb-q (list (cons "A1" "7") (cons "Q1" "8")))
+      (evals-ok? wb-xfd (list (cons "A1" "7") (cons "XFD1" "8")))
+      (chk "far-oob-sort" (and (fx= (len sorted-far-oob) 2) (fx= (xt/xlsxcell-col (at sorted-far-oob 0)) 1)
+                               (fx= (xt/xlsxcell-col (at sorted-far-oob 1)) 20000)))
+      (chk "far-oob-fallback" (and (fx= (i32-vec-len (xt/sheetcols-ix sc-far-oob)) 0)
+                                   (fx= (i32-vec-len (xt/sheetcols-fids sc-far-oob)) 1))))))
+
+;; Infinities, errors and empty cells read through the index: an infinity acts as #NUM! but COUNT and criteria skip it,
+;; AND and OR meet errors column by column while a wide SUM meets them row by row, and COUNTIF counts absent cells and
+;; present empty ones alike.
+(def- test-indexed-reads () -> bool
+  (let* ((c (lambda ((row i64) (col i64) (v xt/XlsxCellVal)) -> xt/XlsxCell (xt/make-xlsxcell row col v nil 0)))
+         (inf (xt/XNum (f64/ 1.0 0.0)))
+         (wb (sorted-wb (list (c 1 1 inf) (c 2 1 (xt/XNum 2.0)) (c 3 1 (xt/XDate 3.0)) (c 4 1 (xt/XStr "4")) (c 5 1 (xt/XBool t))
+                              (c 2 3 (xt/XErr "#DIV/0!")) (c 1 4 (xt/XErr "#N/A")) (c 1 3 (xt/XNum 1.0))
+                              (c 1 7 (xt/XStr "x")) (c 2 7 (xt/XEmpty)) (c 3 7 (xt/XStr "")) (c 4 7 (xt/XNum 0.0))
+                              (c 1 8 (xt/XBool nil)) (c 2 8 (xt/XNum 7.0)) (c 3 8 (xt/XStr "no")) (c 1 9 (xt/XNum 0.0)) (c 1 10 (xt/XStr "t"))))))
+    (evals-ok? wb
+      (list (cons "A1" "#NUM!") (cons "COUNT(A1:A5)" "2") (cons "COUNTA(A1:A5)" "5") (cons "SUM(A1:A5)" "#NUM!") (cons "MAX(A1:A5)" "#NUM!")
+            (cons "MIN(A2:A5)" "2") (cons "AND(A1:A5)" "#NUM!") (cons "OR(A1:A5)" "#NUM!") (cons "INDEX(A1:A5,1)" "#NUM!")
+            (cons "SUMIF(A1:A5,\">0\")" "5") (cons "COUNTIF(A1:A5,\"<>2\")" "3") (cons "SUMIF(A2:A3,\">0\",A1:A2)" "#NUM!")
+            (cons "AND(C1:E2)" "#DIV/0!") (cons "OR(C1:E2)" "#DIV/0!") (cons "SUM(C1:E2)" "#N/A") (cons "COUNT(C1:E2)" "1")
+            (cons "AND(H1:H3)" "FALSE") (cons "OR(H1:H3)" "TRUE") (cons "AND(H2:H3)" "TRUE") (cons "OR(I1:J1)" "FALSE") (cons "AND(J1:J3)" "#VALUE!")
+            (cons "COUNTIF(G1:G10,\"\")" "8") (cons "COUNTIF(G1:G10,\"<>x\")" "9") (cons "COUNTIF(G1:G4,\"\")" "2") (cons "COUNTIF(G5:G9,\"\")" "5")
+            (cons "COUNTIF(G1:G10,0)" "1")))))
+
+;; n copies of s.
+(def- rep-text ((s str) (n i64) (out !strbuf)) -> str
+  (if (fx< n 1) (strbuf-to-str out) (rep-text s (fx- n 1) (strbuf-push-str! out s))))
+
+;; Value and formula of the first cell of one row of raw markup, as "text|formula", or the error message.
+(def- parse-row-val ((cells str)) -> str
+  (match (xxs/xlsx-parse-worksheet (cat "<worksheet><sheetData><row r=\"1\">" cells "</row></sheetData></worksheet>")
+           "S" 1 (vec "zero") (vec) nil (xt/xlsx-default-limits) 100 100000)
+    ((r/Err e) e)
+    ((r/Ok p) (let ((cs (xt/xlsxsheet-cells (at p 0))))
+                (if (fx= (len cs) 0) "none"
+                  (cat (match (xt/xlsxcell-val (at cs 0)) ((xt/XNum x) (xt/xlsx-format-f64 x)) ((xt/XStr s) s) (_ "")) "|"
+                       (let ((f (xt/xlsxcell-formula (at cs 0)))) (if (null f) "" f))))))))
+
+;; <c> tags on the canonical path (r, s, t in order, digits only) and on the general one, which must agree on self-closing
+;; cells, unknown types, bad styles and the 256-byte decode cap of an attribute that holds tabs or newlines.
+(def- test-cell-tag-paths () -> bool
+  (let ((one "<v>1</v></c>") (cap "xlsx: decoded text exceeds limit") (sty "xlsx: invalid style index in <c>") (typ "xlsx: unknown cell type attribute"))
+    (and
+      (chk "s-tabs-over-cap" (equal (parse-row-key (cat "<c r=\"A1\" s=\"" (rep-text "\t" 260 (strbuf-new 300)) "1\">" one)) cap))
+      (chk "s-lfs-over-cap" (equal (parse-row-key (cat "<c r=\"A1\" s=\"" (rep-text "\n" 260 (strbuf-new 300)) "1\">" one)) cap))
+      (chk "s-lfs-over-cap-general" (equal (parse-row-key (cat "<c s=\"" (rep-text "\n" 260 (strbuf-new 300)) "1\" r=\"A1\">" one)) cap))
+      (chk "s-space" (equal (parse-row-key (cat "<c r=\"A1\" s=\"\t3\n\">" one "<c r=\"B1\" s=\"+4\">" one)) "1,1,3;1,2,4;"))
+      (chk "s-unquoted" (equal (parse-row-key (cat "<c r=\"A1\" s=\"1 >" one)) "xlsx: unterminated <c> attribute"))
+      (chk "self-closing" (equal (parse-row-key (cat "<c r=\"A1\" s=\"1\"/><c r=\"B1\">" one "<c r=\"C1\"/>")) "1,2,0;"))
+      (chk "self-closing-general" (equal (parse-row-key (cat "<c s=\"1\" r=\"A1\"/><c r=\"B1\">" one "<c/>")) "1,2,0;"))
+      (chk "type-unknown" (and (equal (parse-row-key (cat "<c r=\"A1\" t=\"q\">" one)) typ) (equal (parse-row-key (cat "<c t=\"strs\" r=\"A1\">" one)) typ)))
+      (chk "style-negative" (and (equal (parse-row-key (cat "<c r=\"A1\" s=\"-1\">" one)) sty) (equal (parse-row-key (cat "<c s=\"-1\" r=\"A1\">" one)) sty)))
+      (chk "style-bad" (and (equal (parse-row-key (cat "<c r=\"A1\" s=\"\">" one)) sty) (equal (parse-row-key (cat "<c r=\"A1\" s=\"123456789012345678\">" one)) sty)))
+      (chk "child-of-row" (and (equal (parse-row-key (cat "<b r=\"A1\"><v>1</v></b><c r=\"B1\">" one)) "1,2,0;")
+                               (equal (parse-row-key "<d r=\"A1\"><v>1</v></d>") "") (equal (parse-row-key "<x:c r=\"A1\"><v>1</v></x:c>") "1,1,0;")))
+      (chk "child-of-cell" (and (equal (parse-row-val "<c r=\"A1\"><f>B1</f><v>2</v></c>") "2|B1") (equal (parse-row-val "<c r=\"A1\"><g>B1</g><v>2</v></c>") "2|")
+                                (equal (parse-row-val "<c r=\"A1\"><f>B1</f><w>2</w></c>") "|B1") (equal (parse-row-val "<c r=\"A1\"><u>9</u><v>2</v></c>") "2|"))))))
+
 ;; Run all pure xlsx unit, round-trip, formula, DAG/cycle, limit, and deep-stack checks.
 (def main () -> str
   (if (and (test-coords) (test-dates) (test-roundtrip) (test-ooxml-edge-cases) (test-xstring-roundtrip)
            (test-formula-functions) (test-formula-dag-and-cycles) (test-limits)
-           (test-deep-formula-stack))
+           (test-deep-formula-stack) (test-sort-and-index-paths) (test-irregular-sheets) (test-index-gaps)
+           (test-approx-last-cell) (test-far-column-order) (test-col-gaps-and-oob) (test-indexed-reads) (test-cell-tag-paths))
     "ALL_TESTS_PASSED"
     "FAILED"))

@@ -834,7 +834,20 @@
                         (lane-rejected? (xw/xlsx-formula-cell 1 2 "A1" (xt/XStr bad)) "string cell")))
               (test-escape-lanes p (fx+ q 1)))))))
 
-;; Run all 21 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
+;; True iff xlsx-scan-ref on s[i .. n) returns exactly (next row col).
+(def- scan-ref-is? ((s str) (i i64) (n i64) (next i64) (row i64) (col i64)) -> bool
+  (bind (j r c) (xt/xlsx-scan-ref s i n) (and (fx= j next) (fx= r row) (fx= c col))))
+
+;; The exported A1 scanner rejects out-of-range slices and references instead of trapping.
+(def- test-scan-ref-guards () -> bool (!io !try)
+  (and
+    (chk "scan-ref-valid" (try-run (lambda () -> bool (and (scan-ref-is? "x=B12\"" 2 6 5 12 2)
+                                                            (scan-ref-is? "XFD1048576" 0 10 10 1048576 16384)))))
+    (chk "scan-ref-guards" (try-run (lambda () -> bool (and (scan-ref-is? "B12" -1 3 -1 0 0) (scan-ref-is? "B12" 0 4 -1 0 0)
+                                                            (scan-ref-is? "B12" 3 3 -1 0 0) (scan-ref-is? "B12" 3 1 -1 0 0)
+                                                            (scan-ref-is? "XFE1" 0 4 -1 0 0) (scan-ref-is? "B1048577" 0 8 -1 0 0)))))))
+
+;; Run all 22 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
 (def- run-all ((tscale i64)) -> str (!io !try)
   (let* ((r1 (test-c1)) (r2 (test-c2)) (r3 (test-h1)) (r4 (test-h2 tscale))
          (r5 (test-h3)) (r6 (test-h4)) (r7 (test-h5 tscale)) (r8 (test-m2))
@@ -842,8 +855,8 @@
          (r13 (test-xml-stream)) (r14 (test-sec-wc-depth tscale))
          (r15 (test-slice-iso-cross-sheet)) (r16 (test-power-round-extremes))
          (r17 (test-round-shortest-decimal)) (r18 (and (test-xml-stream-spec) (test-xml-stream-spec-pins)))
-         (r19 (test-sumif-deps-and-errors)) (r20 (test-xstring-limit)) (r21 (test-escape-lanes 0 0)))
-    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20 r21)
+         (r19 (test-sumif-deps-and-errors)) (r20 (test-xstring-limit)) (r21 (test-escape-lanes 0 0)) (r22 (test-scan-ref-guards)))
+    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20 r21 r22)
       "ALL_TESTS_PASSED"
       (error "REGRESSION_SUITE_FAILED"))))
 

@@ -24,12 +24,14 @@
           XlsxWorkbook make-xlsxworkbook xlsxworkbook-p
           xlsxworkbook-sheets xlsxworkbook-date1904 xlsxworkbook-styles
           xlsx-cell-key xlsx-col-key xlsx-col-to-name xlsx-name-to-col xlsx-name-to-col-slice
-          xlsx-parse-ref xlsx-parse-ref-slice xlsx-parse-formula-ref xlsx-format-ref xlsx-parse-range
+          xlsx-parse-ref xlsx-parse-ref-slice xlsx-scan-ref xlsx-parse-formula-ref xlsx-format-ref xlsx-parse-range
           xlsx-numfmt-is-date? xlsx-serial-to-date xlsx-date-to-serial xlsx-serial-to-iso xlsx-parse-iso-date
           xlsx-f64-finite? xlsx-f64-nan? xlsx-f64-le? xlsx-f64-ge? xlsx-f64-abs xlsx-f64-floor xlsx-f64-ceil
           xlsx-f64-trunc xlsx-f64-round-away xlsx-f64-to-clamped-i64 xlsx-f64-pow
           xlsx-parse-i64-slice xlsx-parse-f64-slice xlsx-format-f64
-          xlsx-sort-dedup-cells xlsx-sort-cells-by-col xlsx-sheet-lower-bound xlsx-row-lower-bound xlsx-col-lower-bound
+          SheetCols make-sheetcols sheetcols-cells sheetcols-ix sheetcols-fids sheetcols-skeys
+          xlsx-sort-dedup-cells xlsx-sort-cells-by-col xlsx-index-by-col xlsx-sheet-lower-bound xlsx-row-lower-bound
+          xlsx-col-lower-bound cells-lower-bound
           xlsx-sheet-find-cell xlsx-sheet-cell-rc
           xlsx-ascii-lower xlsx-ascii-upper xlsx-ci-equal? xlsx-cell-val-equal?
           xlsx-xstring-escape-cp xlsx-unescape-xstring)
@@ -110,21 +112,14 @@
   (def xlsx-col-key ((row i64) (col i64)) -> i64
     (fxor (fxshl col 21) row))
 
-  ;; Build base-26 uppercase column letters in reverse byte order before emitting to string.
-  (def- col-letters-rev ((c i64) (acc (list i64))) -> (list i64)
-    (if (fx<= c 0) acc
-      (let* ((m (fx- c 1)) (rem (fxmod m 26)))
-        (col-letters-rev (fx/ m 26) (cons (fx+ 65 rem) acc)))))
-
-  ;; Convert a list of ASCII byte codes into a short string.
-  (def- bytes-list-to-str ((bs (list i64)) (out !strbuf)) -> str
-    (if (null bs) (strbuf-to-str out)
-      (bytes-list-to-str (cdr bs) (strbuf-push-byte! out (car bs)))))
+  ;; Push the 1..3 base-26 uppercase letters of a 1-based column index (1..16384) into out (recursion depth <= 3).
+  (def- push-col! ((out !strbuf) (col i64)) -> !strbuf
+    (if (fx<= col 26) (strbuf-push-byte! out (fx+ 64 col))
+      (let ((m (fx- col 1))) (strbuf-push-byte! (push-col! out (fx/ m 26)) (fx+ 65 (fxmod m 26))))))
 
   ;; Convert a 1-based column index (1..16384) into Excel A1 letters ("A".."XFD"), or "" if out of range.
   (def xlsx-col-to-name ((col i64)) -> str
-    (if (or (fx< col 1) (fx> col 16384)) ""
-      (bytes-list-to-str (col-letters-rev col nil) (strbuf-new 4))))
+    (if (or (fx< col 1) (fx> col 16384)) "" (strbuf-to-str (push-col! (strbuf-new 4) col))))
 
   ;; Decode base-26 column letters from s[i .. end), returning 1..16384 or -1 on invalid syntax or overflow.
   (def- col-slice-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
@@ -162,18 +157,26 @@
         (if (or (fx< b 48) (fx> b 57) (fx> acc 1048576)) -1
           (parse-row-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)))))))
 
+  ;; Scan 1..3 column letters then row digits without a leading zero from s[i .. n), accumulating (col, row); returns
+  ;; (values next row col) at the first byte past the digits, or next < 0 when no in-bounds A1 reference starts at i.
+  (def- ref-scan-loop ((s str) (i i64) (n i64) (col i64) (row i64)) -> (values i64 i64 i64)
+    (let* ((b (if (fx< i n) (byte s i) -1)) (d (fx- b 48)) (l (fx- (fxor b 32) 96)))
+      (cond
+        ((and (fx>= d 0) (fx<= d 9) (or (fx> row 0) (fx> d 0)) (fx> col 0) (fx<= row 1048576))
+         (ref-scan-loop s (fx+ i 1) n col (fx+ (fx* row 10) d)))
+        ((and (fx>= l 1) (fx<= l 26) (fx= row 0) (fx<= col 702)) (ref-scan-loop s (fx+ i 1) n (fx+ (fx* col 26) l) 0))
+        ((and (fx>= row 1) (fx<= row 1048576) (fx<= col 16384)) (values i row col))
+        (t (values -1 0 0)))))
+
+  ;; Scan an A1 reference without '$' markers in s[i .. n); returns (values next row col), next < 0 when the slice or the
+  ;; reference is invalid.
+  (def xlsx-scan-ref ((s str) (i i64) (n i64)) -> (values i64 i64 i64)
+    (if (or (fx< i 0) (fx> n (len s)) (fx> i n)) (values -1 0 0) (ref-scan-loop s i n 0 0)))
+
   ;; Parse strict A1 coordinate in s[start .. end) without '$' markers into (values row col ok).
   (def xlsx-parse-ref-slice ((s str) (start i64) (end i64)) -> (values i64 i64 bool)
-    (if (or (fx< start 0) (fx> end (len s)) (fx>= start end))
-      (values 0 0 nil)
-      (let ((mid (scan-letters s start end)))
-        (if (or (fx= mid start) (fx= mid end) (fx= (byte s mid) 48))
-          (values 0 0 nil)
-          (let ((col (xlsx-name-to-col-slice s start mid))
-                (row (parse-row-digits s mid end 0)))
-            (if (and (fx>= col 1) (fx>= row 1))
-              (values row col t)
-              (values 0 0 nil)))))))
+    (bind (nxt row col) (xlsx-scan-ref s start end)
+      (if (and (fx= nxt end) (fx>= nxt 0) (fx> end start)) (values row col t) (values 0 0 nil))))
 
   ;; Parse strict A1 cell reference ("A1".."XFD1048576") into (values row col ok).
   (def xlsx-parse-ref ((s str)) -> (values i64 i64 bool)
@@ -197,7 +200,7 @@
   ;; Format 1-based (row, col) as an Excel A1 reference string (e.g., (1, 1) -> "A1").
   (def xlsx-format-ref ((row i64) (col i64)) -> str
     (if (or (fx< row 1) (fx> row 1048576) (fx< col 1) (fx> col 16384)) ""
-      (cat (xlsx-col-to-name col) (str row))))
+      (strbuf-to-str (strbuf-push-i64! (push-col! (strbuf-new 16) col) row))))
 
   ;; Parse an inclusive A1 range ("A1:D10") or single cell ("A1") into normalized XlsxRange.
   (def xlsx-parse-range ((s str)) -> (r/Option XlsxRange)
@@ -372,13 +375,12 @@
   ;; Strict zero-raise numeric parsing and compact formatting
   ;; ---------------------------------------------------------------------------
 
-  ;; Trim leading ASCII whitespace within s[i .. end).
-  (def- skip-ws-l ((s str) (i i64) (end i64)) -> i64
-    (if (and (fx< i end) (_cu/ws? (byte s i))) (skip-ws-l s (fx+ i 1) end) i))
-
-  ;; Trim trailing ASCII whitespace within s[start .. end).
-  (def- skip-ws-r ((s str) (start i64) (end i64)) -> i64
-    (if (and (fx> end start) (_cu/ws? (byte s (fx- end 1)))) (skip-ws-r s start (fx- end 1)) end))
+  ;; The slice s[start .. end) without surrounding ASCII whitespace, as (values a b).
+  (def- trim-slice ((s str) (start i64) (end i64)) -> (values i64 i64)
+    (cond
+      ((and (fx< start end) (_cu/ws? (byte s start))) (trim-slice s (fx+ start 1) end))
+      ((and (fx> end start) (_cu/ws? (byte s (fx- end 1)))) (trim-slice s start (fx- end 1)))
+      (t (values start end))))
 
   ;; Accumulate decimal digits of a signed fixnum inside a bounded digit length (<= 17 digits).
   (def- parse-i64-digits ((s str) (i i64) (end i64) (acc i64)) -> (values i64 bool)
@@ -387,20 +389,19 @@
         (if (or (fx< b 48) (fx> b 57)) (values 0 nil)
           (parse-i64-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)))))))
 
-  ;; Strictly parse an ASCII signed integer in s[start .. end) without raising; rejects out-of-bounds or > 17 digits.
+  ;; Strictly parse an ASCII signed integer in s[start .. end) without raising; rejects out-of-bounds or > 17 digits. A
+  ;; failed slice with surrounding whitespace is retried once without it.
   (def xlsx-parse-i64-slice ((s str) (start i64) (end i64)) -> (values i64 bool)
     (if (or (fx< start 0) (fx> end (len s)) (fx>= start end))
       (values 0 nil)
-      (let* ((a (skip-ws-l s start end)) (b (skip-ws-r s a end)))
-        (if (fx>= a b) (values 0 nil)
-          (let* ((ch (byte s a))
-                 (neg (fx= ch 45))
-                 (d0 (if (or neg (fx= ch 43)) (fx+ a 1) a))
-                 (dlen (fx- b d0)))
-            (if (or (fx<= dlen 0) (fx> dlen 17)) (values 0 nil)
-              (bind (mag ok) (parse-i64-digits s d0 b 0)
-                (if (not ok) (values 0 nil)
-                  (values (if neg (fx- 0 mag) mag) t)))))))))
+      (let* ((ch (byte s start))
+             (neg (fx= ch 45))
+             (d0 (if (or neg (fx= ch 43)) (fx+ start 1) start))
+             (dlen (fx- end d0)))
+        (bind (mag ok) (if (or (fx<= dlen 0) (fx> dlen 17)) (values 0 nil) (parse-i64-digits s d0 end 0))
+          (if ok (values (if neg (fx- 0 mag) mag) t)
+            (bind (a b) (trim-slice s start end)
+              (if (fx< (fx- b a) (fx- end start)) (xlsx-parse-i64-slice s a b) (values 0 nil))))))))
 
   ;; Validate strict decimal float grammar in s[a .. b): [+-]? (digits ('.' digits?)? | '.' digits) ([eE] [+-]? digits)?.
   (def- valid-f64-syntax? ((s str) (a i64) (b i64)) -> bool
@@ -422,48 +423,38 @@
              (and (fx> e2 e1) (fx= e2 b))))
           (t nil)))))
 
-  ;; Fast-path zero-alloc decimal scanner for simple numbers (<= 15 digits, optional '.', no exponent).
-  (def- fast-decimal-loop ((s str) (i i64) (end i64) (mant i64) (digits i64) (dot i64)) -> (values i64 i64 bool)
+  ;; Fast-path zero-alloc decimal scanner for simple numbers in s[d0 .. end) (<= 15 digits, optional '.', no exponent).
+  (def- fast-decimal-loop ((s str) (i i64) (end i64) (mant i64) (d0 i64) (dot i64)) -> (values i64 i64 bool)
     (if (fx>= i end)
-      (if (and (fx> digits 0) (fx<= digits 15)) (values mant (if (fx< dot 0) 0 (fx- end (fx+ dot 1))) t) (values 0 0 nil))
-      (let ((c (byte s i)))
+      (let ((digits (fx- (fx- end d0) (if (fx< dot 0) 0 1))))
+        (if (and (fx> digits 0) (fx<= digits 15)) (values mant (if (fx< dot 0) 0 (fx- end (fx+ dot 1))) t) (values 0 0 nil)))
+      (let* ((c (byte s i)) (d (fx- c 48)))
         (cond
-          ((and (fx>= c 48) (fx<= c 57))
-           (if (fx>= digits 15) (values 0 0 nil)
-             (fast-decimal-loop s (fx+ i 1) end (fx+ (fx* mant 10) (fx- c 48)) (fx+ digits 1) dot)))
-          ((and (fx= c 46) (fx< dot 0))
-           (fast-decimal-loop s (fx+ i 1) end mant digits i))
+          ((and (fx>= d 0) (fx<= d 9)) (fast-decimal-loop s (fx+ i 1) end (fx+ (fx* mant 10) d) d0 dot))
+          ((and (fx= c 46) (fx< dot 0)) (fast-decimal-loop s (fx+ i 1) end mant d0 i))
           (t (values 0 0 nil))))))
 
-  ;; Exact power-of-10 f64 divisor table for 0..15 fractional digits (exact in IEEE-754 f64).
-  (def- pow10-f64 ((k i64)) -> f64
-    (cond ((fx= k 0) 1.0) ((fx= k 1) 10.0) ((fx= k 2) 100.0) ((fx= k 3) 1000.0)
-          ((fx= k 4) 10000.0) ((fx= k 5) 100000.0) ((fx= k 6) 1000000.0) ((fx= k 7) 10000000.0)
-          ((fx= k 8) 100000000.0) ((fx= k 9) 1000000000.0) ((fx= k 10) 10000000000.0)
-          ((fx= k 11) 100000000000.0) ((fx= k 12) 1000000000000.0) ((fx= k 13) 10000000000000.0)
-          ((fx= k 14) 100000000000000.0) (t 1000000000000000.0)))
+  ;; Exact 10^k f64 divisor for 0..15 fractional digits. Every step stays exact, because 10^15 fits in 2^53.
+  (def- pow10-f64 ((k i64) (acc f64)) -> f64
+    (if (fx<= k 0) acc (pow10-f64 (fx- k 1) (f64* acc 10.0))))
 
-  ;; Strictly parse a finite ASCII decimal float in s[start .. end) without raising; zero-alloc on common decimals.
+  ;; Strictly parse a finite ASCII decimal float in s[start .. end) without raising; zero-alloc on common decimals. A
+  ;; failed slice with surrounding whitespace is retried once without it.
   (def xlsx-parse-f64-slice ((s str) (start i64) (end i64)) -> (values f64 bool)
     (if (or (fx< start 0) (fx> end (len s)) (fx>= start end))
       (values 0.0 nil)
-      (let* ((a (skip-ws-l s start end))
-             (b (skip-ws-r s a end)))
-        (if (fx>= a b)
-          (values 0.0 nil)
-          (let* ((ch (byte s a))
-                 (neg (fx= ch 45))
-                 (d0 (if (or neg (fx= ch 43)) (fx+ a 1) a)))
-            (bind (mant frac fast-ok) (fast-decimal-loop s d0 b 0 0 -1)
+      (let* ((ch (byte s start))
+             (neg (fx= ch 45))
+             (d0 (if (or neg (fx= ch 43)) (fx+ start 1) start)))
+        (bind (mant frac fast-ok) (if (fx> (fx- end d0) 16) (values 0 0 nil) (fast-decimal-loop s d0 end 0 d0 -1))
+          (if fast-ok
+            (let ((mag (if (fx= frac 0) (f64 mant) (f64/ (f64 mant) (pow10-f64 frac 1.0)))))
+              (values (if neg (f64- 0.0 mag) mag) t))
+            (bind (a b) (trim-slice s start end)
               (cond
-                (fast-ok
-                 (let* ((mag (if (fx= frac 0) (f64 mant) (f64/ (f64 mant) (pow10-f64 frac)))))
-                   (values (if neg (f64- 0.0 mag) mag) t)))
-                ((or (fx> (fx- b a) 128) (not (valid-f64-syntax? s a b)))
-                 (values 0.0 nil))
-                (t
-                 (let ((v (f64 (sub s a b))))
-                   (if (xlsx-f64-finite? v) (values v t) (values 0.0 nil)))))))))))
+                ((fx< (fx- b a) (fx- end start)) (xlsx-parse-f64-slice s a b))
+                ((or (fx> (fx- end start) 128) (not (valid-f64-syntax? s start end))) (values 0.0 nil))
+                (t (let ((v (f64 (sub s start end)))) (if (xlsx-f64-finite? v) (values v t) (values 0.0 nil)))))))))))
 
   ;; Format a finite f64 compactly for XML: exact fixnum integers emit without ".0", and -0.0 normalizes to "0".
   (def xlsx-format-f64 ((x f64)) -> str
@@ -639,131 +630,204 @@
   ;; Cell sorting, deduplication, and O(log N) lookup
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff every adjacent pair in cells has strictly increasing (row, col) key.
-  (def- cells-strictly-sorted? ((cells (vec XlsxCell)) (i i64) (n i64) (prev i64)) -> bool
+  ;; True iff every adjacent pair in cells has strictly increasing row-major key.
+  (def- cells-sorted? ((cells (vec XlsxCell)) (i i64) (n i64) (prev i64)) -> bool
     (if (fx>= i n) t
       (let* ((c (at cells i)) (k (xlsx-cell-key (xlsxcell-row c) (xlsxcell-col c))))
-        (if (fx> k prev) (cells-strictly-sorted? cells (fx+ i 1) n k) nil))))
+        (if (fx> k prev) (cells-sorted? cells (fx+ i 1) n k) nil))))
 
-  ;; Convert a flat cell vector slice [i .. n) into a list for O(N log N) merge sort.
-  (def- vec-to-list-rev ((cells (vec XlsxCell)) (i i64) (n i64) (acc (list XlsxCell))) -> (list XlsxCell)
-    (if (fx>= i n) (reverse acc) (vec-to-list-rev cells (fx+ i 1) n (cons (at cells i) acc))))
+  ;; Packed row-major (or column-major when by-col) sort key of the first cell of xs, or 0 when xs is empty.
+  (def- head-key ((xs (list XlsxCell)) (by-col bool)) -> i64
+    (if (null xs) 0
+      (let* ((c (car xs)) (row (xlsxcell-row c)) (col (xlsxcell-col c)))
+        (if by-col (xlsx-col-key row col) (xlsx-cell-key row col)))))
 
-  ;; Packed sort key of a cell: column-major when by-col, else row-major.
-  (def- sort-key ((c XlsxCell) (by-col bool)) -> i64
-    (if by-col (xlsx-col-key (xlsxcell-row c) (xlsxcell-col c)) (xlsx-cell-key (xlsxcell-row c) (xlsxcell-col c))))
+  ;; Push the cells of xs onto acc in reverse order.
+  (def- rev-onto ((xs (list XlsxCell)) (acc (list XlsxCell))) -> (list XlsxCell)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
 
-  ;; Stable merge of two key-sorted cell lists (left precedes right on tie so later writes stay later).
-  (def- merge-cells ((a (list XlsxCell)) (b (list XlsxCell)) (by-col bool) (acc (list XlsxCell))) -> (list XlsxCell)
+  ;; Stable merge of key-sorted lists a then b with cached head keys ka and kb; acc is the reversed output so far. In
+  ;; row-major order equal keys keep only the cell of b, so the last write wins.
+  (def- merge-cells ((a (list XlsxCell)) (ka i64) (b (list XlsxCell)) (kb i64) (by-col bool) (acc (list XlsxCell)))
+      -> (list XlsxCell)
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      (t (let ((ca (car a)) (cb (car b)))
-           (if (fx<= (sort-key ca by-col) (sort-key cb by-col))
-             (merge-cells (cdr a) b by-col (cons ca acc))
-             (merge-cells a (cdr b) by-col (cons cb acc)))))))
+      ((null a) (rev-onto acc b))
+      ((null b) (rev-onto acc a))
+      ((fx< kb ka) (let ((b1 (cdr b))) (merge-cells a ka b1 (head-key b1 by-col) by-col (cons (car b) acc))))
+      (t (let ((a1 (cdr a)))
+           (merge-cells a1 (head-key a1 by-col) b kb by-col (if (and (fx= ka kb) (not by-col)) acc (cons (car a) acc)))))))
 
-  ;; Take first k elements of xs in original order.
-  (def- take-cells ((xs (list XlsxCell)) (k i64) (acc (list XlsxCell))) -> (list XlsxCell)
-    (if (or (fx<= k 0) (null xs)) (reverse acc) (take-cells (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
-  ;; Drop first k elements of xs.
-  (def- drop-cells ((xs (list XlsxCell)) (k i64)) -> (list XlsxCell)
-    (if (or (fx<= k 0) (null xs)) xs (drop-cells (cdr xs) (fx- k 1))))
-
-  ;; Stable O(N log N) merge sort of n cells by packed key (column-major when by-col, else row-major).
-  (def- sort-cells-list ((xs (list XlsxCell)) (n i64) (by-col bool)) -> (list XlsxCell)
-    (if (fx<= n 1) xs
-      (let ((h (fxshr n 1)))
-        (merge-cells (sort-cells-list (take-cells xs h nil) h by-col)
-                     (sort-cells-list (drop-cells xs h) (fx- n h) by-col) by-col nil))))
-
-  ;; Deduplicate a key-sorted cell list keeping the last cell for each duplicate coordinate.
-  (def- dedup-cells-last ((xs (list XlsxCell)) (acc (list XlsxCell))) -> (list XlsxCell)
-    (cond
-      ((null xs) (reverse acc))
-      ((null (cdr xs)) (reverse (cons (car xs) acc)))
-      (t (let* ((c1 (car xs)) (c2 (car (cdr xs)))
-                (dup (fx= (sort-key c1 nil) (sort-key c2 nil))))
-           (dedup-cells-last (cdr xs) (if dup acc (cons c1 acc)))))))
+  ;; Stable O(N log N) merge sort of the n >= 1 cells from cells[lo] on, splitting the vector in place.
+  (def- sort-cells ((cells (vec XlsxCell)) (by-col bool) (lo i64) (n i64)) -> (list XlsxCell)
+    (if (fx<= n 1) (list (at cells lo))
+      (let* ((h (fxshr n 1)) (a (sort-cells cells by-col lo h)) (b (sort-cells cells by-col (fx+ lo h) (fx- n h))))
+        (merge-cells a (head-key a by-col) b (head-key b by-col) by-col nil))))
 
   ;; Return cells sorted strictly by (row, col) with last-write-wins dedup; O(N) zero-copy when already sorted.
   (def xlsx-sort-dedup-cells ((cells (vec XlsxCell))) -> (vec XlsxCell)
     (let ((n (len cells)))
-      (if (or (fx<= n 1) (cells-strictly-sorted? cells 0 n -1))
-        cells
-        (apply vec (dedup-cells-last (sort-cells-list (vec-to-list-rev cells 0 n nil) n nil) nil)))))
+      (if (or (fx<= n 1) (cells-sorted? cells 0 n -1)) cells (apply vec (sort-cells cells nil 0 n)))))
 
-  ;; True iff every adjacent pair in cells has strictly increasing column-major (col, row) key.
-  (def- cells-col-sorted? ((cells (vec XlsxCell)) (i i64) (n i64) (prev i64)) -> bool
-    (if (fx>= i n) t
-      (let* ((c (at cells i)) (k (xlsx-col-key (xlsxcell-row c) (xlsxcell-col c))))
-        (if (fx> k prev) (cells-col-sorted? cells (fx+ i 1) n k) nil))))
+  ;; Copy the columns of cells inside Excel bounds with strictly increasing row-major keys into cols[i .. n) and set
+  ;; cols[n] to the largest one, or to -1 when the general stable sort is needed. Later passes read the packed columns
+  ;; instead of the cells.
+  (def- row-order-cols ((cells (vec XlsxCell)) (i i64) (n i64) (prev i64) (mx i64) (cols !i32-vec)) -> !i32-vec
+    (if (fx>= i n) (i32-vec-set cols n mx)
+      (let* ((cell (at cells i)) (row (xlsxcell-row cell)) (col (xlsxcell-col cell)) (k (xlsx-cell-key row col)))
+        (if (or (fx<= k prev) (fx< row 1) (fx> row 1048576) (fx< col 1) (fx> col 16384)) (i32-vec-set cols n -1)
+          (row-order-cols cells (fx+ i 1) n k (if (fx> col mx) col mx) (i32-vec-set cols i col))))))
 
-  ;; Count bounded columns in row order; bucket zero reports input that needs the general stable sort.
-  (def- count-columns ((cells (vec XlsxCell)) (i i64) (n i64) (prev i64) (counts !i32-vec)) -> !i32-vec
+  ;; Count cells per column (columns already bounded by the counts length).
+  (def- count-columns ((cols i32-vec) (i i64) (n i64) (counts !i32-vec)) -> !i32-vec
     (if (fx>= i n) counts
-      (let* ((cell (at cells i)) (row (xlsxcell-row cell)) (col (xlsxcell-col cell)))
-        (if (or (fx< row 1) (fx< row prev) (fx> row 1048576) (fx< col 1) (fx> col 16384))
-          (i32-vec-set counts 0 -1)
-          (count-columns cells (fx+ i 1) n row (i32-vec-set counts col (fx+ (i32-vec-ref counts col) 1)))))))
+      (let ((col (i32-vec-ref cols i)))
+        (count-columns cols (fx+ i 1) n (i32-vec-set counts col (fx+ (i32-vec-ref counts col) 1))))))
 
-  ;; Replace each bucket count by its starting offset in the column-major output.
-  (def- column-offsets ((counts !i32-vec) (col i64) (off i64)) -> !i32-vec
-    (if (fx> col 16384) counts
+  ;; Replace each bucket count by its starting offset in the column-major output, which begins at off.
+  (def- column-offsets ((counts !i32-vec) (col i64) (mx i64) (off i64)) -> !i32-vec
+    (if (fx> col mx) counts
       (let ((next (fx+ off (i32-vec-ref counts col))))
-        (column-offsets (i32-vec-set counts col off) (fx+ col 1) next))))
+        (column-offsets (i32-vec-set counts col off) (fx+ col 1) mx next))))
 
-  ;; Record source indices in stable column order. Packed writes avoid pointer barriers on a large output buffer.
-  (def- scatter-columns ((cells (vec XlsxCell)) (i i64) (n i64) (offsets !i32-vec) (order !i32-vec)) -> i32-vec
-    (if (fx>= i n) order
-      (let* ((col (xlsxcell-col (at cells i))) (j (i32-vec-ref offsets col)))
-        (scatter-columns cells (fx+ i 1) n (i32-vec-set offsets col (fx+ j 1)) (i32-vec-set order j i)))))
+  ;; Record source indices in stable column order: buf holds the next free offset of each column, then the order itself.
+  ;; Packed writes avoid pointer barriers on a large output buffer.
+  (def- scatter-columns ((cols i32-vec) (i i64) (n i64) (buf !i32-vec)) -> i32-vec
+    (if (fx>= i n) buf
+      (let* ((col (i32-vec-ref cols i)) (j (i32-vec-ref buf col)))
+        (scatter-columns cols (fx+ i 1) n (i32-vec-set (i32-vec-set buf col (fx+ j 1)) j i)))))
 
-  ;; Collect entries in the packed permutation's order for one bulk, immutable vector construction.
-  (def- gather-columns ((cells (vec XlsxCell)) (order i32-vec) (i i64) (xs (list XlsxCell))) -> (list XlsxCell)
-    (if (fx< i 0) xs
-      (gather-columns cells order (fx- i 1) (cons (at cells (i32-vec-ref order i)) xs))))
+  ;; Collect entries in the order packed at buf[lo .. i] for one bulk, immutable vector construction.
+  (def- gather-columns ((cells (vec XlsxCell)) (buf i32-vec) (lo i64) (i i64) (xs (list XlsxCell))) -> (list XlsxCell)
+    (if (fx< i lo) xs (gather-columns cells buf lo (fx- i 1) (cons (at cells (i32-vec-ref buf i)) xs))))
 
-  ;; Return cells sorted by column-major (col, row) key. Transpose large row-ordered sheets in linear time.
+  ;; Returns col when cells[i .. n) all lie in that column on strictly increasing rows after row, and else 0, with f set
+  ;; when one of the cells holds a formula.
+  (def- one-column ((cells (vec XlsxCell)) (i i64) (n i64) (row i64) (col i64) (f bool)) -> (values i64 bool)
+    (if (fx>= i n) (values (if (fx> row 1048576) 0 col) f)
+      (let* ((c (at cells i)) (r (xlsxcell-row c)))
+        (if (and (fx> r row) (fx= (xlsxcell-col c) col)) (one-column cells (fx+ i 1) n r col (or f (not (null (xlsxcell-formula c)))))
+          (values 0 t)))))
+
+  ;; One sheet's cells in column-major (col, row) order. ix is empty unless the input was strictly row-major and in
+  ;; bounds, or already column-major and in bounds (a single column or row counts, and its index is built in one scan
+  ;; instead of sorted). Otherwise ix[0] = H, and the cells of column c < H are those from ix[c - 1] - H up to ix[c] - H.
+  ;; The formula
+  ;; engine fills in the formula id of each cell or -1 (fids, empty when there is none) and the sorted
+  ;; (col-key . formula id) pairs. Until then an empty fids says that no cell holds a formula.
+  (struct SheetCols (cells (vec XlsxCell)) (ix i32-vec) (fids i32-vec) (skeys (vec (pair i64 i64))))
+
+  ;; Set ix[i .. to) to v, one entry per column, so every empty column between filled ones reads as empty.
+  (def- fill-col-ix ((ix !i32-vec) (i i64) (to i64) (v i64)) -> !i32-vec
+    (if (fx>= i to) ix (fill-col-ix (i32-vec-set ix i v) (fx+ i 1) to v)))
+
+  ;; Fill ix for column-major cells[i .. n) continuing the column prevcol (whose cells seen so far end at end, which
+  ;; is H + count), the previous packed key prevkey, and H, returning ix, f (set when one of the cells holds a
+  ;; formula) and ok. ok is nil when a key does not strictly increase, a coordinate is out of bounds, or a column
+  ;; reaches H, so the caller falls back to the general path and discards the partially filled ix. A new column is
+  ;; always past prevcol; ix[prevcol .. col - 1] take the running end, so the previous column ends there, the new
+  ;; column starts there, and every empty column in between reads as the empty range [pos, pos).
+  (def- sorted-col-ix ((cells (vec XlsxCell)) (i i64) (n i64) (prevcol i64) (prevkey i64) (end i64) (h i64) (f bool)
+                        (ix !i32-vec)) -> (values i32-vec bool bool)
+    (if (fx>= i n)
+      (values (i32-vec-set ix prevcol end) f t)
+      (let* ((c (at cells i))
+             (row (xlsxcell-row c))
+             (col (xlsxcell-col c))
+             (k (xlsx-col-key row col))
+             (nf (or f (not (null (xlsxcell-formula c))))))
+        (cond
+          ((or (fx<= k prevkey) (fx< row 1) (fx> row 1048576) (fx< col 1) (fx>= col h))
+           (values ix f nil))
+          ((fx= col prevcol)
+           (sorted-col-ix cells (fx+ i 1) n prevcol k (fx+ end 1) h nf ix))
+          ;; Adjacent columns need only their shared entry; a gap fills every empty column in between.
+          (t
+           (sorted-col-ix cells (fx+ i 1) n col k (fx+ end 1) h nf
+                          (if (fx= col (fx+ prevcol 1)) (i32-vec-set (i32-vec-set ix prevcol end) (fx- col 1) end)
+                            (fill-col-ix ix prevcol col end))))))))
+
+  ;; Check cells[i .. n) keep strictly increasing packed column-major keys after prevkey, with in-bounds coordinates,
+  ;; returning ok and f (set when one of the cells holds a formula). It allocates nothing, so a sheet whose largest
+  ;; column is past the index cap can keep its order with no index at all. The scan stops at the first non-increasing
+  ;; key, so a row-ordered sheet pays for that one comparison and the cells before it, and duplicate neighbours fail.
+  (def- sorted-col-check ((cells (vec XlsxCell)) (i i64) (n i64) (prevkey i64) (f bool)) -> (values bool bool)
+    (if (fx>= i n) (values t f)
+      (let* ((c (at cells i)) (row (xlsxcell-row c)) (col (xlsxcell-col c)) (k (xlsx-col-key row col)))
+        (if (or (fx<= k prevkey) (fx< row 1) (fx> row 1048576) (fx< col 1) (fx> col 16384))
+          (values nil f)
+          (sorted-col-check cells (fx+ i 1) n k (or f (not (null (xlsxcell-formula c)))))))))
+
+  ;; Sort and index cells by column-major (col, row) key. A single-column sheet takes the one-column index, so check it
+  ;; before the column-major test below, which a one-column (or one-row) sheet also passes. Column-major input builds
+  ;; its index in one scan without sorting. The linear transpose computes the column offsets anyway, so the index costs
+  ;; no extra pass. A sheet whose largest column dwarfs its cell count takes the general sort, so the buffer stays
+  ;; proportional to N, unless it is already column-ordered: that order is kept with no index and no sort.
+  (def xlsx-index-by-col ((cells (vec XlsxCell))) -> SheetCols
+    (let* ((n (len cells))
+           (cap (if (fx< n 2048) (fxshl n 3) 16384))
+           (lastcol (if (fx= n 0) 0 (xlsxcell-col (at cells (fx- n 1)))))
+           ;; Capped lastcol + 1: an out-of-bounds last column must not size an allocation
+           ;; (a negative one trapped with a vector size error, a huge one could overflow).
+           (h (cond ((fx< lastcol 1) 0) ((fx> lastcol 16384) 16385) (t (fx+ lastcol 1)))))
+      (if (fx= n 0)
+        (make-sheetcols cells (i32-vec-make 0 0) (i32-vec-make 1 0) (vec))
+        (bind (one f) (one-column cells 0 n 0 (xlsxcell-col (at cells 0)) nil)
+          (cond
+            ((and (fx> one 0) (fx<= one cap))
+             (make-sheetcols cells (i32-vec-set (i32-vec-make (fx+ one 1) (fx+ one 1)) one (fx+ (fx+ one 1) n))
+                             (i32-vec-make (if f 1 0) 0) (vec)))
+            ((and (fx> one 0) (fx<= one 16384))
+             ;; One far column verified above: already in column-major order, but too far for a dense index, so keep
+             ;; the order with no index and no sort. A duplicate or out-of-order row fails one-column before this, and
+             ;; a column past 16384 falls through to the general sort below.
+             (make-sheetcols cells (i32-vec-make 0 0) (i32-vec-make (if f 1 0) 0) (vec)))
+            (t
+             (bind (ix f2 ok)
+               (cond
+                 ((and (fx>= (xlsxcell-col (at cells 0)) 1) (fx<= (xlsxcell-col (at cells 0)) 16384)
+                      (fx>= (xlsxcell-row (at cells 0)) 1) (fx<= (xlsxcell-row (at cells 0)) 1048576)
+                      (fx>= (fx- h 1) 1) (fx<= (fx- h 1) cap))
+                  (sorted-col-ix cells 1 n (xlsxcell-col (at cells 0))
+                                   (xlsx-col-key (xlsxcell-row (at cells 0)) (xlsxcell-col (at cells 0)))
+                                   (fx+ h 1) h (not (null (xlsxcell-formula (at cells 0)))) (i32-vec-make h h)))
+                 ((and (fx>= (xlsxcell-col (at cells 0)) 1) (fx<= (xlsxcell-col (at cells 0)) 16384)
+                      (fx>= (xlsxcell-row (at cells 0)) 1) (fx<= (xlsxcell-row (at cells 0)) 1048576)
+                       (fx> (fx- h 1) cap))
+                  ;; Largest column past the cap: keep an already column-ordered sheet with no
+                  ;; index and no sort. The check aborts at the first non-increasing key.
+                  (bind (ok2 f2) (sorted-col-check cells 1 n (xlsx-col-key (xlsxcell-row (at cells 0))
+                                                                              (xlsxcell-col (at cells 0)))
+                                                                  (not (null (xlsxcell-formula (at cells 0)))))
+                    (values (i32-vec-make 0 0) f2 ok2)))
+                 (t (values (i32-vec-make 0 0) nil nil)))
+               (if ok (make-sheetcols cells ix (i32-vec-make (if f2 1 0) 0) (vec))
+                 (let* ((cols (row-order-cols cells 0 n 0 0 (i32-vec-make (fx+ n 1) 0)))
+                        (mx (i32-vec-ref cols n)) (h2 (fx+ mx 1)))
+                   (if (or (fx< mx 0) (fx> mx cap))
+                     (make-sheetcols (apply vec (sort-cells cells t 0 n)) (i32-vec-make 0 0) (i32-vec-make 1 0) (vec))
+                     (let ((buf (scatter-columns cols 0 n (column-offsets (count-columns cols 0 n (i32-vec-make (fx+ h2 n) 0)) 0 mx h2))))
+                       (make-sheetcols (apply vec (gather-columns cells buf h2 (fx+ mx n) nil)) buf (i32-vec-make 1 0) (vec)))))))))))))
+
+  ;; Return cells sorted by column-major (col, row) key.
   (def xlsx-sort-cells-by-col ((cells (vec XlsxCell))) -> (vec XlsxCell)
-    (let ((n (len cells)))
-      (cond
-        ((or (fx<= n 1) (cells-col-sorted? cells 0 n -1)) cells)
-        ((fx< n 4096) (apply vec (sort-cells-list (vec-to-list-rev cells 0 n nil) n t)))
-        (t (let (((counts !i32-vec) (count-columns cells 0 n 0 (i32-vec-make 16385 0))))
-             (if (fx< (i32-vec-ref counts 0) 0)
-               (apply vec (sort-cells-list (vec-to-list-rev cells 0 n nil) n t))
-               (let ((order (scatter-columns cells 0 n (column-offsets counts 1 0) (i32-vec-make n 0))))
-                 (apply vec (gather-columns cells order (fx- n 1) nil)))))))))
+    (sheetcols-cells (xlsx-index-by-col cells)))
 
-  ;; Binary search column-major cells for the first index with (col, row) key >= target.
-  (def- col-lb-loop ((cells (vec XlsxCell)) (target i64) (lo i64) (hi i64)) -> i64
+  ;; Binary search lo .. hi for the first cell index whose packed key (column-major when by-col) is >= target, or hi.
+  (def cells-lower-bound ((cells (vec XlsxCell)) (target i64) (lo i64) (hi i64) (by-col bool)) -> i64
     (if (fx>= lo hi) lo
-      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
-             (c (at cells mid))
-             (k (xlsx-col-key (xlsxcell-row c) (xlsxcell-col c))))
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (c (at cells mid)) (r (xlsxcell-row c)) (q (xlsxcell-col c))
+             (k (if by-col (xlsx-col-key r q) (xlsx-cell-key r q))))
         (if (fx< k target)
-          (col-lb-loop cells target (fx+ mid 1) hi)
-          (col-lb-loop cells target lo mid)))))
+          (cells-lower-bound cells target (fx+ mid 1) hi by-col)
+          (cells-lower-bound cells target lo mid by-col)))))
 
   ;; Return the first index in column-major col-cells with (col, row) >= (col, row), or (len col-cells).
   (def xlsx-col-lower-bound ((col-cells (vec XlsxCell)) (col i64) (row i64)) -> i64
-    (col-lb-loop col-cells (xlsx-col-key row col) 0 (len col-cells)))
-
-  ;; Binary search for the first cell index whose packed key is >= target-key.
-  (def- lower-bound-loop ((cells (vec XlsxCell)) (target i64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi) lo
-      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
-             (c (at cells mid))
-             (k (xlsx-cell-key (xlsxcell-row c) (xlsxcell-col c))))
-        (if (fx< k target)
-          (lower-bound-loop cells target (fx+ mid 1) hi)
-          (lower-bound-loop cells target lo mid)))))
+    (cells-lower-bound col-cells (xlsx-col-key row col) 0 (len col-cells) t))
 
   ;; Return the first index in row-major cells with (row, col) >= (row, col), or (len cells) if none.
   (def xlsx-row-lower-bound ((cells (vec XlsxCell)) (row i64) (col i64)) -> i64
-    (lower-bound-loop cells (xlsx-cell-key row col) 0 (len cells)))
+    (cells-lower-bound cells (xlsx-cell-key row col) 0 (len cells) nil))
 
   ;; Return the first index in sheet's cells with key >= (row, col), or (len cells) if none.
   (def xlsx-sheet-lower-bound ((sheet XlsxSheet) (row i64) (col i64)) -> i64
@@ -774,7 +838,7 @@
     (let* ((cells (xlsxsheet-cells sheet))
            (n (len cells))
            (target (xlsx-cell-key row col))
-           (idx (lower-bound-loop cells target 0 n)))
+           (idx (cells-lower-bound cells target 0 n nil)))
       (if (fx>= idx n) (r/None)
         (let ((c (at cells idx)))
           (if (and (fx= (xlsxcell-row c) row) (fx= (xlsxcell-col c) col))
@@ -816,11 +880,11 @@
 
   ;; ASCII case-insensitive equality check without allocating temporary strings.
   (def- ci-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let* ((ba (byte a i)) (bb (byte b i))
-             (la (if (and (fx>= ba 65) (fx<= ba 90)) (fx+ ba 32) ba))
-             (lb (if (and (fx>= bb 65) (fx<= bb 90)) (fx+ bb 32) bb)))
-        (if (fx= la lb) (ci-eq-loop a b (fx+ i 1) n) nil))))
+    (cond
+      ((fx>= i n) t)
+      ((fx= (_cu/lower (byte a i)) (_cu/lower (byte b i)))
+       (ci-eq-loop a b (fx+ i 1) n))
+      (t nil)))
 
   ;; True iff strings a and b are equal modulo ASCII case.
   (def xlsx-ci-equal? ((a str) (b str)) -> bool

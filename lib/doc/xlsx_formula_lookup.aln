@@ -4,9 +4,9 @@
 
 (module doc.xlsx_formula_lookup
   (export EvalCtx make-evalctx evalctx-p
-          evalctx-wb evalctx-cur-sheet evalctx-sheet-map evalctx-formula-map
-          evalctx-formula-vals evalctx-col-sheets evalctx-lim
-          global-cell-key find-sheet resolve-sheet-idx eval-cell-at cell-live-val range-fits? range-err range-start range-skip
+          evalctx-wb evalctx-cur-sheet evalctx-sheet-map evalctx-formula-vals evalctx-cols evalctx-lim
+          fkeys-lb formula-id
+          find-sheet resolve-sheet-idx eval-cell-at cell-live-val range-fits? range-err range-start range-skip
           val-to-num val-to-int val-to-bool val-to-str excel-cmp cmp-op?
           fn-lookup fn-index fn-match fn-sumif fn-countif)
 
@@ -23,14 +23,47 @@
     (wb t/XlsxWorkbook)
     (cur-sheet i64)
     (sheet-map (map str i64))
-    (formula-map (map i64 i64))
     (formula-vals (pvec t/XlsxCellVal))
-    (col-sheets (vec (vec t/XlsxCell)))
+    (cols (vec t/SheetCols))
     (lim t/XlsxLimits))
 
-  ;; Pack (sheet-idx < 65536, row <= 1048576, col <= 16384) into a 52-bit unique fixnum key.
-  (def global-cell-key ((sidx i64) (row i64) (col i64)) -> i64
-    (fxor (fxshl sidx 36) (t/xlsx-cell-key row col)))
+  ;; Index of the cell at (row, col) among a sheet's column-major cells, or -1 when absent, given its non-empty index ix.
+  ;; One interpolation probe between the first and last row of the column answers for evenly spaced rows. Rows strictly
+  ;; increase in a column, so on a miss the cell lies at most as far from the probe as its row does.
+  (def- find-cell-idx ((sc t/SheetCols) (row i64) (col i64)) -> i64
+    (let* ((cells (t/sheetcols-cells sc)) (ix (t/sheetcols-ix sc)) (h (i32-vec-ref ix 0)))
+      (if (or (fx< col 1) (fx>= col h)) -1
+        (let* ((lo (fx- (i32-vec-ref ix (fx- col 1)) h)) (last (fx- (fx- (i32-vec-ref ix col) h) 1)))
+          (if (fx< last lo) -1
+            (let* ((r1 (t/xlsxcell-row (at cells lo))) (r2 (t/xlsxcell-row (at cells last))))
+              (cond
+                ((or (fx< row r1) (fx> row r2)) -1)
+                ((fx= r1 r2) lo)
+                (t (let* ((i (fx+ lo (fx/ (fx* (fx- row r1) (fx- last lo)) (fx- r2 r1))))
+                          (d (fx- row (t/xlsxcell-row (at cells i)))))
+                     (if (fx= d 0) i
+                       (let* ((e (fx+ i d))
+                              (k (t/cells-lower-bound cells (t/xlsx-col-key row col) (if (fx> d 0) i (if (fx> e lo) e lo))
+                                                      (if (fx< d 0) i (if (fx< e last) e last)) t)))
+                         (if (fx= (t/xlsxcell-row (at cells k)) row) k -1))))))))))))
+
+  ;; Binary search column-major (col-key . fid) vector for first index with key >= target.
+  (def fkeys-lb ((fk (vec (pair i64 i64))) (target i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (if (fx< (car (at fk mid)) target)
+          (fkeys-lb fk target (fx+ mid 1) hi)
+          (fkeys-lb fk target lo mid)))))
+
+  ;; Formula id of the cell at (row, col) of a sheet, or -1 when it holds no formula. The last of duplicate formulas wins.
+  (def formula-id ((sc t/SheetCols) (row i64) (col i64)) -> i64
+    (let ((fids (t/sheetcols-fids sc)))
+      (cond
+        ((fx= (i32-vec-len fids) 0) -1)
+        ((fx= (i32-vec-len (t/sheetcols-ix sc)) 0)
+         (let* ((fk (t/sheetcols-skeys sc)) (k (t/xlsx-col-key row col)) (i (fx- (fkeys-lb fk (fx+ k 1) 0 (len fk)) 1)))
+           (if (and (fx>= i 0) (fx= (car (at fk i)) k)) (cdr (at fk i)) -1)))
+        (t (let ((i (find-cell-idx sc row col))) (if (fx< i 0) -1 (i32-vec-ref fids i)))))))
 
   ;; Resolve an optional sheet name (nil = sheet cur) into a 0-based sheet index, or -1 if unknown.
   (def find-sheet ((sheet-map (map str i64)) (cur i64) (sheet-opt (? str))) -> i64
@@ -57,11 +90,9 @@
   ;; Cells of sheet sidx in row-major order when is-row and column-major order otherwise, with the index of the first
   ;; one at or past (r1, c1).
   (def range-start ((ctx EvalCtx) (sidx i64) (is-row bool) (r1 i64) (c1 i64)) -> (values (vec t/XlsxCell) i64)
-    (if is-row
-      (let ((sh (at (t/xlsxworkbook-sheets (evalctx-wb ctx)) sidx)))
-        (values (t/xlsxsheet-cells sh) (t/xlsx-sheet-lower-bound sh r1 c1)))
-      (let ((cells (at (evalctx-col-sheets ctx) sidx)))
-        (values cells (t/xlsx-col-lower-bound cells c1 r1)))))
+    (let ((cells (if is-row (t/xlsxsheet-cells (at (t/xlsxworkbook-sheets (evalctx-wb ctx)) sidx))
+                   (t/sheetcols-cells (at (evalctx-cols ctx) sidx)))))
+      (values cells (if is-row (t/xlsx-row-lower-bound cells r1 c1) (t/xlsx-col-lower-bound cells c1 r1)))))
 
   ;; Index at which a scan of [r1..r2, c1..c2] resumes after meeting a cell outside it at (row, col): the next row or
   ;; column of the range, or the end of cells once the range is behind.
@@ -73,9 +104,8 @@
 
   ;; Resolve live evaluated XlsxCellVal for an already-located cell on sheet sidx, mapping a non-finite number to #NUM!.
   (def cell-live-val ((ctx EvalCtx) (sidx i64) (c t/XlsxCell)) -> t/XlsxCellVal
-    (let* ((fid (if (null (t/xlsxcell-formula c)) nil
-                  (get (evalctx-formula-map ctx) (global-cell-key sidx (t/xlsxcell-row c) (t/xlsxcell-col c)))))
-           (v (if (null fid) (t/xlsxcell-val c) (pvec-ref (evalctx-formula-vals ctx) fid))))
+    (let ((v (if (null (t/xlsxcell-formula c)) (t/xlsxcell-val c)
+               (pvec-ref (evalctx-formula-vals ctx) (formula-id (at (evalctx-cols ctx) sidx) (t/xlsxcell-row c) (t/xlsxcell-col c))))))
       (match v
         ((or (t/XNum x) (t/XDate x)) (if (t/xlsx-f64-finite? x) v (t/XErr "#NUM!")))
         (_ v))))
@@ -86,11 +116,18 @@
       (if (or (fx< sidx 0) (fx>= sidx (len sheets))
               (fx< row 1) (fx> row 1048576) (fx< col 1) (fx> col 16384))
         (t/XErr "#REF!")
-        (let ((fid (get (evalctx-formula-map ctx) (global-cell-key sidx row col))))
-          (if (not (null fid)) (pvec-ref (evalctx-formula-vals ctx) fid)
-            (match (t/xlsx-sheet-find-cell (at sheets sidx) row col)
-              ((r/Some c) (cell-live-val ctx sidx c))
-              ((r/None) (t/XEmpty))))))))
+        (let ((sc (at (evalctx-cols ctx) sidx)))
+          (if (fx= (i32-vec-len (t/sheetcols-ix sc)) 0)
+            (let ((fid (formula-id sc row col)))
+              (if (fx>= fid 0) (pvec-ref (evalctx-formula-vals ctx) fid)
+                (match (t/xlsx-sheet-find-cell (at sheets sidx) row col)
+                  ((r/Some c) (cell-live-val ctx sidx c))
+                  ((r/None) (t/XEmpty)))))
+            (let ((i (find-cell-idx sc row col)))
+              (if (fx< i 0) (t/XEmpty)
+                (let ((c (at (t/sheetcols-cells sc) i)))
+                  (if (null (t/xlsxcell-formula c)) (cell-live-val ctx sidx c)
+                    (pvec-ref (evalctx-formula-vals ctx) (i32-vec-ref (t/sheetcols-fids sc) i)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Excel scalar coercions, each returning (values result error-code-or-nil), and total comparison ordering
@@ -237,15 +274,6 @@
             ((fx= (family-cmp (cell-live-val ctx sidx (at cells (fx- lb 1))) needle) bef) (values (fx- lb 1) (fx- v2 1)))
             (t (values -2 v2)))))))
 
-  ;; A lookup scans one line of cells and stops at the first one past row lr or column lc. Binary search cells[lo..hi)
-  ;; for that end.
-  (def- line-end ((cells (vec t/XlsxCell)) (lo i64) (hi i64) (lr i64) (lc i64)) -> i64
-    (if (fx>= lo hi) lo
-      (let* ((mid (fxshr (fx+ lo hi) 1)) (cell (at cells mid)))
-        (if (or (fx> (t/xlsxcell-row cell) lr) (fx> (t/xlsxcell-col cell) lc))
-          (line-end cells lo mid lr lc)
-          (line-end cells (fx+ mid 1) hi lr lc)))))
-
   ;; Scan the line from cells[i] for the first exact match (bef 0), or the first equal value or last one that orders as bef.
   ;; Values that are not comparable are skipped. Returns the cell index, -1 for #N/A or -3 for #NUM!.
   (def- line-scan ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64) (lr i64) (lc i64)
@@ -278,7 +306,7 @@
              (lr (if is-row r1 r2))
              (lc (if is-row c2 c1))
              (bef (cond ((fx= mode 0) 0) ((fx< mode 0) 1) (t -1)))
-             (end (if (fx= bef 0) n (line-end cells st n lr lc))))
+             (end (cond ((fx= bef 0) n) (is-row (t/xlsx-row-lower-bound cells r1 (fx+ c2 1))) (t (t/xlsx-col-lower-bound cells c1 (fx+ r2 1))))))
         (bind ((h i64) (v i64))
             (if (or (fx= bef 0) (fx<= (fx- end st) 8)) (values -2 vrem)
               (approx-resolve ctx sidx cells st end needle bef vrem))
@@ -414,8 +442,9 @@
         (if (fx< nv 0) (values nil -1) (values (wc-match-stars pat 0 nil (t/xlsx-ascii-lower txt) 0) nv)))
       (wc-match-loop pat 0 (len pat) txt 0 (len txt) -1 -1 vrem)))
 
-  ;; Parsed SUMIF/COUNTIF criterion: operator, target value, and the target's wc-class.
-  (struct CritSpec (op sym) (target t/XlsxCellVal) (wildcard i64))
+  ;; Parsed SUMIF/COUNTIF criterion: operator, target value, and the target's wc-class. The operator is the set of
+  ;; comparison results it accepts: bit 0 for less, bit 1 for equal and bit 2 for greater, so '=' is 2 and '<>' is 5.
+  (struct CritSpec (op i64) (target t/XlsxCellVal) (wildcard i64))
 
   ;; Parse criteria string RHS after operator into numeric, boolean, or string target.
   (def- parse-crit-rhs ((s str)) -> t/XlsxCellVal
@@ -433,29 +462,29 @@
     (match crit
       ((t/XStr s)
        (bind (op k) (cond
-                      ((string-eq-at s 0 "<>") (values '<> 2))
-                      ((string-eq-at s 0 "<=") (values '<= 2))
-                      ((string-eq-at s 0 ">=") (values '>= 2))
-                      ((string-eq-at s 0 "<") (values '< 1))
-                      ((string-eq-at s 0 ">") (values '> 1))
-                      ((string-eq-at s 0 "=") (values '= 1))
-                      (t (values '= 0)))
+                      ((string-eq-at s 0 "<>") (values 5 2))
+                      ((string-eq-at s 0 "<=") (values 3 2))
+                      ((string-eq-at s 0 ">=") (values 6 2))
+                      ((string-eq-at s 0 "<") (values 1 1))
+                      ((string-eq-at s 0 ">") (values 4 1))
+                      ((string-eq-at s 0 "=") (values 2 1))
+                      (t (values 2 0)))
          (let ((tgt (parse-crit-rhs (sub s k (len s)))))
-           (make-critspec op tgt (needle-wc-class tgt (or (eq op '=) (eq op '<>)))))))
-      (_ (make-critspec '= crit 0))))
+           (make-critspec op tgt (needle-wc-class tgt (or (fx= op 2) (fx= op 5)))))))
+      (_ (make-critspec 2 crit 0))))
 
   ;; Test whether one cell value satisfies a parsed CritSpec under visit budget vrem, returning (values matched? nv).
   (def- crit-matches-budget? ((spec CritSpec) (v t/XlsxCellVal) (vrem i64)) -> (values bool i64)
     (let ((op (critspec-op spec)) (tgt (critspec-target spec)))
       (cond
         ((t/xerr-p v) (values nil vrem))
-        ((or (eq op '=) (eq op '<>))
+        ((or (fx= op 2) (fx= op 5))
          (bind (m nv) (cond
                         ((t/xempty-p v)
                          (values (match tgt ((t/XEmpty) t) ((t/XStr s) (fx= (len s) 0)) (_ nil)) vrem))
                         (t (exact-lookup-match? tgt (critspec-wildcard spec) v vrem)))
-           (values (and (fx>= nv 0) (if (eq op '=) m (not m))) nv)))
-        (t (let ((c (family-cmp v tgt))) (values (and (fx< c 2) (cmp-op? op c)) vrem))))))
+           (values (and (fx>= nv 0) (if (fx= op 2) m (not m))) nv)))
+        (t (let ((c (family-cmp v tgt))) (values (and (fx< c 2) (fx= (fxand (fxshr op (fx+ c 1)) 1) 1)) vrem))))))
 
   ;; Sparse column-major scan of populated cells in criteria range for COUNTIF, returning (values matches pop-cnt vrem).
   (def- countif-loop ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64)
