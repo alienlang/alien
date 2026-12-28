@@ -390,7 +390,7 @@
 
 ;; Only these files may name a daemon path, and each must call the pure builder. New entries need the same review.
 (def- builder-tests () -> (list str)
-  '("tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln" "tests/ml/rt_aln/core/p3_m12_m15_invariants_repl_test.aln"))
+  '("tests/ml/rt_aln/builder/p3_libml_rt_switch_test.aln" "tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln" "tests/ml/rt_aln/core/p3_m12_m15_invariants_repl_test.aln"))
 
 ;; True when a component of a path is a daemon file name. "." and ".." need no special case because any component counts.
 (def- daemon-part? ((parts (list str))) -> bool
@@ -556,8 +556,11 @@
 ;; Alias under which a file imports the pure builder, or nil.
 (def- builder-alias ((forms (list any))) -> (? str)
   (cond ((null forms) nil)
-        ((and (pairp (car forms)) (equal (format-sexp (car forms))
-                                    (cat "(import builder.runtime_build_pure :as " (alias-of (car forms)) ")")))
+        ((and (pairp (car forms))
+              (or (equal (format-sexp (car forms))
+                         (cat "(import builder.runtime_build_pure :as " (alias-of (car forms)) ")"))
+                  (equal (format-sexp (car forms))
+                         (cat "(import ml.runtime_build :as " (alias-of (car forms)) ")"))))
          (alias-of (car forms)))
         (t (builder-alias (cdr forms)))))
 
@@ -692,7 +695,9 @@
         (call "(b/build-daemon \".\" nil)") (no "never builds the daemon it names"))
     (rows (list
       (list (cat file " may name the daemon it builds")
-        (list (lint file (cat imp call named)) (lint file (cat "#!/usr/bin/env alien-run\n" imp call named))) '(nil nil))
+        (list (lint file (cat imp call named))
+              (lint file (cat "(import ml.runtime_build :as b)" call named))
+              (lint file (cat "#!/usr/bin/env alien-run\n" imp call named))) '(nil nil nil))
       (list (cat file " must build it") (lint file (cat imp named)) no)
       (list (cat file " must use the real builder") (lint file (cat "(import fake :as b)" call named)) no)
       (list (cat file " is scanned") (null (member file files)) nil)) 0)))
@@ -1393,7 +1398,7 @@
          (n (fx+ n (group "m7 skipped steps" (check-skips))))
          (n (fx+ n (group "m7 master weights and 10-step training" (fx+ (fx+ (check-master 'bf16) (check-master 'f16))
                         (fx+ (check-training (mp/make-bf16-policy)) (check-training (mp/make-f16-policy))))))))
-    (same "checks without real builds" n 474)
+    (same "checks without real builds" n 478)
     (if (fx= (cdr built) 0) 0 (same "real build checks" (cdr built) 23))
     (print (cat "P3_M12_M15_INVARIANTS_PASSED " (str (fx+ n (cdr built))) " checks"))
     0))
