@@ -7,8 +7,13 @@
 ;;;      AMBC + aot_wasm32 + aot_swift + aot_kotlin + aot_arm64 (exact before_sha256 == after_sha256, delta == 0 B)
 ;;;      plus pre-strip dependency scans with zero touch_kit entries.
 ;;;   3. 16 make tools binary hygiene & zero touch_kit imports across src/ and tools/.
+;;;      Core paths may change but must not gain Kit names, Kit code or symlinks. The names come from the Kit sources
+;;;      from the working Kit plus baseline, HEAD, parent and available main merge-base snapshots.
+;;;      New references in strings and comments are intentionally fail-closed.
+;;;      Copies are found by file hash, by 3 shared lines, or by 2 windows of 4 lines with identifiers
+;;;      renamed. A renamed copy of fewer than 5 lines, or one with its lines broken elsewhere, is not found.
 ;;;      Baseline: origin/main by default. If that ref is stale, run with
-;;;      ALIEN_TOUCH_KIT_BASE_REF set to the intended main commit, not the candidate HEAD.
+;;;      --base <ref> or ALIEN_TOUCH_KIT_BASE_REF set to the intended main commit, not the candidate HEAD.
 ;;;   4. Web adapter caps (touch_kit_web.mjs + touch_kit.css <= 30 KiB raw / 10 KiB gz9;
 ;;;      opt-in touch_kit_scroll.mjs <= 12 KiB raw / 3.5 KiB gz9).
 ;;;   5. .aot.wasm ladder (theme-only <= 8 KiB / 4 KiB gz9; nav+forms+list <= 28 KiB / 12 KiB gz9).
@@ -586,18 +591,1185 @@
           (scan-tools-loop (cdr tools) base-map tmp-dir (fx+ built 1)
             (if dig-eq (fx+ matched 1) matched) (fx+ fails f)))))))
 
-;; Check all 16 tools and protected paths against the same pinned commit, and scan for Kit imports.
+;; Protected core paths without trailing slashes so root replacements cannot bypass pathspecs.
+(def- protected-paths () -> (list str)
+  (list "src" "tools" "lib/touch" "ext/touch" "bench/perf_guard/budgets.json"))
+
+;; Protected roots and every ancestor directory checked directly for symlink replacement.
+(def- protected-roots-and-ancestors () -> (list str)
+  (list "src" "tools" "lib" "lib/touch" "ext" "ext/touch"
+        "bench" "bench/perf_guard" "bench/perf_guard/budgets.json"))
+
+;; Protected directory roots scanned recursively for any symlink (zero symlinks are allowed).
+(def- protected-dir-roots () -> (list str)
+  (list "src" "tools" "lib/touch" "ext/touch"))
+
+;; Names that core and the Kit both define, lowercased as the reader does. Each is checked to be on base-sha.
+(def- core-shared-exceptions () -> (list str)
+  (list
+    "outboxop" "make-outboxop" "outboxop-seq" ; lib/touch/host_mods/offline_sync.aln
+    "routematch" "make-routematch" "routematch-p" "validate-required" ; lib/touch/runtime_mods/mvc.aln
+    "presentstack" ; presentStack in AlienViewBackend.java
+    "sort-desc" ; tools/scripts/perf_guard/measure.aln
+    "cache-dirty" ; tools/scripts/render-src.aln
+    "cache-hit")) ; output of actions/cache in tools/ci/multi-target.yml
+
+;; Core-owned Java names that the Kit adapter reuses for its own public methods (case-sensitive); verified on base-sha.
+(def- core-shared-ext-exceptions () -> (list str)
+  (list "applyDeltaAmdp" "dispose" "hotReloadLive" "loadBytecode" "sendTap" "setNativeEventListener"))
+
+;; Truncate diagnostic output to at most max-n bytes so failure lines stay compact.
+(def- clip-msg ((s0 str) (max-n i64)) -> str
+  (let ((t0 (s/trim s0)))
+    (if (fx> (len t0) max-n) (cat (sub t0 0 max-n) "...") t0)))
+
+;; True iff byte b is ASCII whitespace (space, tab, LF, CR).
+(def- ascii-ws? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; True iff byte b is an ASCII letter (A-Z or a-z).
+(def- ascii-alpha? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+;; True iff byte b is an ASCII uppercase letter (A-Z).
+(def- ascii-upper? ((b i64)) -> bool
+  (and (fx>= b 65) (fx<= b 90)))
+
+;; True iff byte b is an ASCII digit (0-9).
+(def- ascii-digit? ((b i64)) -> bool
+  (and (fx>= b 48) (fx<= b 57)))
+
+;; True iff byte b belongs to a C/JS/Java identifier ([A-Za-z0-9_$]).
+(def- c-id-char? ((b i64)) -> bool
+  (or (ascii-alpha? b) (ascii-digit? b) (fx= b 95) (fx= b 36)))
+
+;; True iff byte b belongs to an Alien identifier token (excluding '/' and '.' so qualifiers split).
+(def- aln-id-char? ((b i64)) -> bool
+  (or (ascii-alpha? b) (ascii-digit? b)
+      (fx= b 95) (fx= b 45) (fx= b 63) (fx= b 33) (fx= b 62) (fx= b 60)
+      (fx= b 43) (fx= b 42) (fx= b 61)))
+
+;; True iff byte b belongs to a name in any source language; operators such as < > = end it, but '-' does not.
+(def- narrow-id-char? ((b i64)) -> bool
+  (or (c-id-char? b) (fx= b 45) (fx= b 63) (fx= b 33)))
+
+;; Split NUL-delimited stdout into exact non-empty paths without quoting or stripping newlines.
+(def- split-nul-paths ((s0 str) (i i64) (st i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (let ((tail (if (fx> n st) (cons (sub s0 st n) acc) acc)))
+       (reverse tail)))
+    ((fx= (byte s0 i) 0)
+     (let ((item (sub s0 st i)))
+       (split-nul-paths s0 (fx+ i 1) (fx+ i 1) n (if (fx> (len item) 0) (cons item acc) acc))))
+    (t (split-nul-paths s0 (fx+ i 1) st n acc))))
+
+;; True iff s0 starts with a UTF-16 BOM (FF FE or FE FF).
+(def- utf16-bom? ((s0 str)) -> bool
+  (and (fx>= (len s0) 2)
+       (or (and (fx= (byte s0 0) 255) (fx= (byte s0 1) 254))
+           (and (fx= (byte s0 0) 254) (fx= (byte s0 1) 255)))))
+
+;; True iff byte b is a UTF-8 continuation byte (0x80..0xBF).
+(def- utf8-cont? ((b i64)) -> bool
+  (and (fx>= b 128) (fx<= b 191)))
+
+;; Validate strict UTF-8 byte sequences (rejecting overlongs, surrogates, and > U+10FFFF).
+(def- valid-utf8-loop ((s0 str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b0 (byte s0 i)))
+      (cond
+        ((fx< b0 128) (valid-utf8-loop s0 (fx+ i 1) n))
+        ((and (fx>= b0 194) (fx<= b0 223))
+         (and (fx< (fx+ i 1) n) (utf8-cont? (byte s0 (fx+ i 1)))
+              (valid-utf8-loop s0 (fx+ i 2) n)))
+        ((and (fx>= b0 224) (fx<= b0 239))
+         (and (fx< (fx+ i 2) n)
+              (let ((b1 (byte s0 (fx+ i 1))) (b2 (byte s0 (fx+ i 2))))
+                (and (utf8-cont? b1) (utf8-cont? b2)
+                     (or (not (fx= b0 224)) (fx>= b1 160))
+                     (or (not (fx= b0 237)) (fx<= b1 159))
+                     (valid-utf8-loop s0 (fx+ i 3) n)))))
+        ((and (fx>= b0 240) (fx<= b0 244))
+         (and (fx< (fx+ i 3) n)
+              (let ((b1 (byte s0 (fx+ i 1))) (b2 (byte s0 (fx+ i 2))) (b3 (byte s0 (fx+ i 3))))
+                (and (utf8-cont? b1) (utf8-cont? b2) (utf8-cont? b3)
+                     (or (not (fx= b0 240)) (fx>= b1 144))
+                     (or (not (fx= b0 244)) (fx<= b1 143))
+                     (valid-utf8-loop s0 (fx+ i 4) n)))))
+        (t nil)))))
+
+;; Return a diagnostic string if s0 contains a NUL byte, UTF-16 BOM, or invalid UTF-8.
+(def- check-text-encoding ((label str) (s0 str)) -> (? str)
+  (cond
+    ((utf16-bom? s0) (cat label " has UTF-16 BOM (fail-closed)"))
+    ((fx>= (bytes-find-byte s0 0 0) 0) (cat label " contains NUL byte (fail-closed)"))
+    ((not (valid-utf8-loop s0 0 (len s0))) (cat label " contains invalid UTF-8 (fail-closed)"))
+    (t nil)))
+
+;; Build a (map str bool) from a list of strings.
+(def- list-to-bool-map ((xs (list str)) (m (map str bool))) -> (map str bool)
+  (if (null xs) m (list-to-bool-map (cdr xs) (put m (car xs) t))))
+
+;; Escape regex metacharacters in s0 for POSIX ERE matching.
+(def- regex-escape-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s0 i))
+           (esc (or (fx= b 46) (fx= b 91) (fx= b 93) (fx= b 40) (fx= b 41)
+                    (fx= b 123) (fx= b 125) (fx= b 43) (fx= b 42) (fx= b 63)
+                    (fx= b 94) (fx= b 36) (fx= b 124) (fx= b 92)))
+           ((s1 !strbuf) (if esc (strbuf-push-byte! sb 92) sb))
+           ((s2 !strbuf) (strbuf-push-byte! s1 b)))
+      (regex-escape-loop s0 (fx+ i 1) n s2))))
+
+;; Add one extracted symbol to raw-map and count if newly seen.
+(def- add-raw-sym ((sym str) (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+  (if (or (fx= (len sym) 0) (map-has raw sym))
+    (cons raw cnt)
+    (cons (put raw sym t) (fx+ cnt 1))))
+
+;; Add struct/record name, constructors, predicates, and field accessors in both exact and lowercase forms.
+(def- add-struct-syms ((sname str) (fields any) (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+  (let* ((sl (string-downcase sname))
+         (r1 (add-raw-sym sname raw cnt))
+         (r2 (add-raw-sym (cat "make-" sname) (car r1) (cdr r1)))
+         (r3 (add-raw-sym (cat sname "-p") (car r2) (cdr r2)))
+         (r4 (add-raw-sym (cat "make-" sl) (car r3) (cdr r3)))
+         (r5 (add-raw-sym (cat sl "-p") (car r4) (cdr r4))))
+    (add-struct-fields sname sl fields (car r5) (cdr r5))))
+
+;; Walk struct/record field specs to register Name-field and name-field accessors.
+(def- add-struct-fields ((sname str) (sl str) (fields any) (raw (map str bool)) (cnt i64))
+    -> (pair (map str bool) i64)
+  (if (not (pairp fields))
+    (cons raw cnt)
+    (let ((f (car fields)))
+      (if (and (pairp f) (symbolp (car f)))
+        (let* ((fn (str (car f)))
+               (fl (string-downcase fn))
+               (r1 (add-raw-sym (cat sname "-" fn) raw cnt))
+               (r2 (add-raw-sym (cat sl "-" fl) (car r1) (cdr r1))))
+          (add-struct-fields sname sl (cdr fields) (car r2) (cdr r2)))
+        (add-struct-fields sname sl (cdr fields) raw cnt)))))
+
+;; Register enum/type name and each constructor symbol.
+(def- add-enum-syms ((tname str) (ctors any) (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+  (let ((r0 (add-raw-sym tname raw cnt)))
+    (add-enum-ctors ctors (car r0) (cdr r0))))
+
+;; Walk enum constructor clauses registering each constructor symbol.
+(def- add-enum-ctors ((ctors any) (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+  (if (not (pairp ctors))
+    (cons raw cnt)
+    (let* ((c (car ctors))
+           (r1 (cond
+                 ((symbolp c) (add-raw-sym (str c) raw cnt))
+                 ((and (pairp c) (symbolp (car c))) (add-raw-sym (str (car c)) raw cnt))
+                 (t (cons raw cnt)))))
+      (add-enum-ctors (cdr ctors) (car r1) (cdr r1)))))
+
+;; Collect all exported symbols from an (export ...) form into both exports list and raw-map.
+(def- add-export-syms ((items any) (exps (list str)) (raw (map str bool)) (cnt i64))
+    -> (vec any)
+  (if (not (pairp items))
+    (vec exps raw cnt)
+    (let ((x (car items)))
+      (if (symbolp x)
+        (let* ((nm (str x))
+               (r1 (add-raw-sym nm raw cnt)))
+          (add-export-syms (cdr items) (cons nm exps) (car r1) (cdr r1)))
+        (add-export-syms (cdr items) exps raw cnt)))))
+
+;; Name declared by a definition head, which is either NAME or (NAME type-params...).
+(def- form-name ((sig any)) -> str
+  (cond ((symbolp sig) (str sig))
+        ((and (pairp sig) (symbolp (car sig))) (str (car sig)))
+        (t "")))
+
+;; Collect the names in all export forms of a module body, lowercased.
+(def- exported-names ((forms any) (m (map str bool))) -> (map str bool)
+  (cond ((not (pairp forms)) m)
+        ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (string-downcase (str (car (car forms)))) "export"))
+         (exported-names (cdr forms) (name-map (cdr (car forms)) m)))
+        (t (exported-names (cdr forms) m))))
+
+;; Add each symbol of a list to m, lowercased.
+(def- name-map ((xs any) (m (map str bool))) -> (map str bool)
+  (cond ((not (pairp xs)) m)
+        ((symbolp (car xs)) (name-map (cdr xs) (put m (string-downcase (str (car xs))) t)))
+        (t (name-map (cdr xs) m))))
+
+;; Extract public symbols from top-level forms, recursing into modules. A module with an export list keeps its other types
+;; private, and they have everyday names such as Mode or Pan, so only copy detection covers those. An empty pub means
+;; that there is no export list, as in the mob fragments, and every type is public.
+(def- extract-alien-forms ((forms any) (pub (map str bool)) (exps (list str)) (raw (map str bool)) (cnt i64)) -> (vec any)
+  (if (not (pairp forms))
+    (vec exps raw cnt)
+    (let* ((f (car forms))
+           (head (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))) (string-downcase (str (car f))) ""))
+           (rest (if (equal head "") nil (cdr f)))
+           (nm (if (null rest) "" (form-name (car rest))))
+           (public (or (fx= (len pub) 0) (map-has pub (string-downcase nm)))))
+      (cond
+        ((equal head "module")
+         (let ((r (extract-alien-forms (cdr rest) (exported-names (cdr rest) (map)) exps raw cnt)))
+           (extract-alien-forms (cdr forms) pub (at r 0) (at r 1) (at r 2))))
+        ((equal head "export")
+         (let ((r (add-export-syms rest exps raw cnt)))
+           (extract-alien-forms (cdr forms) pub (at r 0) (at r 1) (at r 2))))
+        (t
+         (let ((r (cond
+                    ((member-str? head (list "def" "defun" "def-const" "defconstant" "def-macro" "defmacro"))
+                     (add-raw-sym nm raw cnt))
+                    ((not public) (cons raw cnt))
+                    ((member-str? head (list "struct" "def-record")) (add-struct-syms nm (cdr rest) raw cnt))
+                    ((member-str? head (list "data" "enum")) (add-enum-syms nm (cdr rest) raw cnt))
+                    ((member-str? head (list "type" "deftype")) (add-raw-sym nm raw cnt))
+                    (t (cons raw cnt)))))
+           (extract-alien-forms (cdr forms) pub exps (car r) (cdr r))))))))
+
+;; Typed Alien-S uses S-expressions too; include private leaves, fixed layouts and both export-c names.
+;; Private names stay indexed here because a leaf can move to core without changing its visibility.
+(def- extract-typed-forms ((forms any) (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+  (if (not (pairp forms)) (cons raw cnt)
+    (let* ((f (car forms))
+           (head (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))) (string-downcase (str (car f))) ""))
+           (rest (if (equal head "") nil (cdr f)))
+           (r (cond
+                ((equal head "export-c")
+                 (let* ((a (add-raw-sym (string-downcase (str (car rest))) raw cnt))
+                        (b (if (pairp (cdr rest)) (add-raw-sym (form-name (car (cdr rest))) (car a) (cdr a)) a)))
+                   b))
+                ((equal head "struct-layout")
+                 (let ((xs (if (equal (str (car rest)) ":packed") (cdr rest) rest)))
+                   (if (pairp xs) (add-struct-syms (form-name (car xs)) (cdr xs) raw cnt) (cons raw cnt))))
+                ((member-str? head (list "def-" "defun-local" "const-table" "const-bytes" "const-ptr-table"
+                                         "extern-object" "extern-blob" "extern-leaf" "static" "static-mut"))
+                 (add-raw-sym (form-name (car rest)) raw cnt))
+                (t (cons raw cnt)))))
+      (extract-typed-forms (cdr forms) (car r) (cdr r)))))
+
+;; Known data/build formats carry no declarations; hashes, lines and windows still cover their contents.
+(def- kit-data-file? ((fp str)) -> bool
+  (or (s/ends-with fp ".md") (s/ends-with fp ".txt") (s/ends-with fp ".json")
+      (s/ends-with fp ".lock") (s/ends-with fp ".pro") (s/ends-with fp ".xml") (s/ends-with fp ".gradle")))
+
+;; Scan ahead skipping ASCII whitespace, returning the next non-ws index.
+(def- skip-ws ((s0 str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (not (ascii-ws? (byte s0 i)))) i (skip-ws s0 (fx+ i 1) n)))
+
+;; Read one C/JS/Java identifier starting at i, returning (cons token next-idx).
+(def- read-c-id ((s0 str) (i i64) (n i64) (st i64)) -> (pair str i64)
+  (if (or (fx>= i n) (not (c-id-char? (byte s0 i))))
+    (cons (sub s0 st i) i)
+    (read-c-id s0 (fx+ i 1) n st)))
+
+;; Read one CSS custom property name starting at '--tk-', returning (cons token next-idx).
+(def- read-css-token ((s0 str) (i i64) (n i64) (st i64)) -> (pair str i64)
+  (if (fx>= i n)
+    (cons (sub s0 st i) i)
+    (let ((b (byte s0 i)))
+      (if (or (ascii-alpha? b) (ascii-digit? b) (fx= b 95) (fx= b 45))
+        (read-css-token s0 (fx+ i 1) n st)
+        (cons (sub s0 st i) i)))))
+
+;; Extract all CSS --tk-* custom property tokens into raw-map.
+(def- extract-css-syms ((s0 str) (i i64) (n i64) (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+  (cond
+    ((fx>= i n) (cons raw cnt))
+    ((and (fx<= (fx+ i 5) n) (string-eq-at s0 i "--tk-"))
+     (let* ((pr (read-css-token s0 (fx+ i 5) n i))
+            (r1 (add-raw-sym (car pr) raw cnt)))
+       (extract-css-syms s0 (cdr pr) n (car r1) (cdr r1))))
+    (t (extract-css-syms s0 (fx+ i 1) n raw cnt))))
+
+;; Advance past a JS/Java/C line comment ('//...\n').
+(def- skip-line-comment ((s0 str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte s0 i) 10)) i (skip-line-comment s0 (fx+ i 1) n)))
+
+;; Advance past a JS/Java/C block comment ('/*...*/').
+(def- skip-block-comment ((s0 str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((and (fx< (fx+ i 1) n) (fx= (byte s0 i) 42) (fx= (byte s0 (fx+ i 1)) 47)) (fx+ i 2))
+    (t (skip-block-comment s0 (fx+ i 1) n))))
+
+;; Advance past a quoted string literal starting just after opening quote q.
+(def- skip-quoted ((s0 str) (i i64) (n i64) (q i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte s0 i) 92) (skip-quoted s0 (fx+ i 2) n q))
+    ((fx= (byte s0 i) q) (fx+ i 1))
+    (t (skip-quoted s0 (fx+ i 1) n q))))
+
+;; Skip whitespace and comments between tokens, including inside multiline export lists.
+(def- skip-js-layout ((s0 str) (i i64) (n i64)) -> i64
+  (let ((j (skip-ws s0 i n)))
+    (cond
+      ((string-eq-at s0 j "//") (skip-js-layout s0 (skip-line-comment s0 (fx+ j 2) n) n))
+      ((string-eq-at s0 j "/*") (skip-js-layout s0 (skip-block-comment s0 (fx+ j 2) n) n))
+      (t j))))
+
+;; Keep local and alias identifiers in export lists; ignore comments, keywords and quoted module paths.
+(def- js-export-list ((s0 str) (i i64) (n i64) (raw (map str bool)) (cnt i64)) -> (vec any)
+  (let ((j (skip-js-layout s0 i n)))
+    (cond
+      ((fx>= j n) (vec j raw cnt))
+      ((fx= (byte s0 j) 125) (vec (fx+ j 1) raw cnt))
+      ((or (fx= (byte s0 j) 34) (fx= (byte s0 j) 39))
+       (let* ((e (skip-quoted s0 (fx+ j 1) n (byte s0 j)))
+              (nm (if (and (fx<= e n) (fx> e (fx+ j 1))) (sub s0 (fx+ j 1) (fx- e 1)) ""))
+              (r (add-raw-sym nm raw cnt)))
+         (js-export-list s0 e n (car r) (cdr r))))
+      ((id-start? (byte s0 j))
+       (let* ((p (read-c-id s0 j n j)) (nm (car p))
+              (r (if (member-str? nm (list "as" "type" "default")) (cons raw cnt) (add-raw-sym nm raw cnt))))
+         (js-export-list s0 (cdr p) n (car r) (cdr r))))
+      (t (js-export-list s0 (fx+ j 1) n raw cnt)))))
+
+;; Words that can follow 'export default' or a declaration keyword without naming anything.
+(def- js-reserved? ((w str)) -> bool
+  (member-str? w (list "" "null" "true" "false" "new" "extends" "implements" "typeof" "void" "await" "this" "enum")))
+
+;; Skip an initializer or type up to a ',', ';' or closing bracket at depth 0, or the next declaration without a ';'.
+(def- skip-js-expr ((s0 str) (i i64) (n i64) (depth i64)) -> i64
+  (let ((j (skip-js-layout s0 i n)))
+    (if (fx>= j n) n
+      (let ((b (byte s0 j)))
+        (cond
+          ((or (fx= b 34) (fx= b 39) (fx= b 96)) (skip-js-expr s0 (skip-quoted s0 (fx+ j 1) n b) n depth))
+          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (skip-js-expr s0 (fx+ j 1) n (fx+ depth 1)))
+          ((or (fx= b 41) (fx= b 93) (fx= b 125)) (if (fx= depth 0) j (skip-js-expr s0 (fx+ j 1) n (fx- depth 1))))
+          ((and (fx= depth 0) (or (fx= b 44) (fx= b 59))) j)
+          ((c-id-char? b)
+           (let ((p (read-c-id s0 j n j)))
+             (if (and (fx= depth 0) (member-str? (car p) (list "export" "const" "let" "var"))) j
+               (skip-js-expr s0 (cdr p) n depth))))
+          (t (skip-js-expr s0 (fx+ j 1) n depth)))))))
+
+;; Add every name bound by a declarator list or destructuring pattern. A property key before ':' in a pattern is not
+;; bound, and default values are skipped. depth counts the open patterns; the list ends at ';' or the next declaration.
+(def- js-bindings ((s0 str) (i i64) (n i64) (depth i64) (raw (map str bool)) (cnt i64)) -> (vec any)
+  (let* ((j (skip-js-layout s0 i n)) (b (if (fx< j n) (byte s0 j) 59)))
+    (cond
+      ((or (fx= b 123) (fx= b 91)) (js-bindings s0 (fx+ j 1) n (fx+ depth 1) raw cnt))
+      ((or (fx= b 125) (fx= b 93))
+       (if (fx= depth 0) (vec j raw cnt) (js-bindings s0 (fx+ j 1) n (fx- depth 1) raw cnt)))
+      ((or (fx= b 44) (fx= b 46)) (js-bindings s0 (fx+ j 1) n depth raw cnt))
+      ((or (fx= b 61) (and (fx= b 58) (fx= depth 0))) (js-bindings s0 (skip-js-expr s0 (fx+ j 1) n 0) n depth raw cnt))
+      ((id-start? b)
+       (let* ((p (read-c-id s0 j n j)) (k (skip-js-layout s0 (cdr p) n)) (c (if (fx< k n) (byte s0 k) 59)))
+         (cond
+           ((member-str? (car p) (list "export" "const" "let" "var")) (vec j raw cnt))
+           ((and (fx= c 58) (fx> depth 0)) (js-bindings s0 (fx+ k 1) n depth raw cnt))
+           ((or (fx= c 61) (fx= c 58) (fx= c 44) (fx= c 59) (fx= c 125) (fx= c 93))
+            (let ((r (add-raw-sym (car p) raw cnt))) (js-bindings s0 k n depth (car r) (cdr r))))
+           (t (vec k raw cnt)))))
+      (t (vec j raw cnt)))))
+
+;; Parse one export: named/default declarations, braced aliases/re-exports, and export * as namespace.
+;; Anonymous defaults have no identifier to leak; the keyword default is deliberately not a Kit symbol.
+(def- js-export ((s0 str) (i i64) (n i64) (default? bool) (raw (map str bool)) (cnt i64)) -> (vec any)
+  (let ((j (skip-js-layout s0 i n)))
+    (cond
+      ((fx>= j n) (vec j raw cnt))
+      ((fx= (byte s0 j) 123) (if default? (vec j raw cnt) (js-export-list s0 (fx+ j 1) n raw cnt)))
+      ((fx= (byte s0 j) 42)
+       (let* ((k (skip-js-layout s0 (fx+ j 1) n)) (p (read-c-id s0 k n k)))
+         (if (equal (car p) "as")
+           (let* ((a (skip-js-layout s0 (cdr p) n)) (q (read-c-id s0 a n a))
+                  (r (add-raw-sym (car q) raw cnt)))
+             (vec (cdr q) (car r) (cdr r)))
+           (vec k raw cnt))))
+      (t
+       (let* ((p (read-c-id s0 j n j)) (kw (car p)))
+         (cond
+           ((equal kw "type")
+            (let ((k (skip-js-layout s0 (cdr p) n)))
+              (if (and (fx< k n) (fx= (byte s0 k) 123))
+                (js-export-list s0 (fx+ k 1) n raw cnt)
+                (let* ((q (read-c-id s0 k n k)) (r (add-raw-sym (car q) raw cnt)))
+                  (vec (cdr q) (car r) (cdr r))))))
+           ((member-str? kw (list "default" "async" "declare" "abstract"))
+            (js-export s0 (cdr p) n (or default? (equal kw "default")) raw cnt))
+           ((and (equal kw "const") (string-eq-at s0 (skip-js-layout s0 (cdr p) n) "enum "))
+            (js-export s0 (cdr p) n nil raw cnt))
+           ((member-str? kw (list "const" "let" "var")) (js-bindings s0 (cdr p) n 0 raw cnt))
+           ((member-str? kw (list "function" "class" "interface" "enum" "namespace"))
+            (let* ((k (skip-js-layout s0 (cdr p) n))
+                   (a (skip-js-layout s0 (if (and (fx< k n) (fx= (byte s0 k) 42)) (fx+ k 1) k) n))
+                   (q (read-c-id s0 a n a))
+                   (r (if (js-reserved? (car q)) (cons raw cnt) (add-raw-sym (car q) raw cnt))))
+              (vec (cdr q) (car r) (cdr r))))
+           (default?
+            (let ((r (if (js-reserved? kw) (cons raw cnt) (add-raw-sym kw raw cnt))))
+              (vec (cdr p) (car r) (cdr r))))
+           (t (vec (cdr p) raw cnt))))))))
+
+;; Extract exported JS/MJS/TS names without treating comments or string literals as declarations.
+(def- extract-js-syms ((s0 str) (i i64) (n i64) (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+  (if (fx>= i n)
+    (cons raw cnt)
+    (let ((b (byte s0 i)))
+      (cond
+        ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte s0 (fx+ i 1)) 47))
+         (extract-js-syms s0 (skip-line-comment s0 (fx+ i 2) n) n raw cnt))
+        ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte s0 (fx+ i 1)) 42))
+         (extract-js-syms s0 (skip-block-comment s0 (fx+ i 2) n) n raw cnt))
+        ((or (fx= b 34) (fx= b 39) (fx= b 96))
+         (extract-js-syms s0 (skip-quoted s0 (fx+ i 1) n b) n raw cnt))
+        ((c-id-char? b)
+         (let* ((p0 (read-c-id s0 i n i))
+                (tok (car p0))
+                (ni (cdr p0)))
+           (if (equal tok "export")
+             (let ((r (js-export s0 ni n nil raw cnt)))
+               (extract-js-syms s0 (if (fx> (at r 0) ni) (at r 0) ni) n (at r 1) (at r 2)))
+             (extract-js-syms s0 ni n raw cnt))))
+        (t (extract-js-syms s0 (fx+ i 1) n raw cnt))))))
+
+;; Scan forward to the next ';' or end, extracting ALL_CAPS constants assigned with '=' at top-level commas.
+(def- extract-java-consts ((s0 str) (i i64) (n i64) (depth i64) (raw (map str bool)) (cnt i64))
+    -> (vec any)
+  (if (fx>= i n)
+    (vec i raw cnt)
+    (let ((b (byte s0 i)))
+      (cond
+        ((and (fx= depth 0) (fx= b 59)) (vec (fx+ i 1) raw cnt))
+        ((or (fx= b 40) (fx= b 123) (fx= b 91))
+         (extract-java-consts s0 (fx+ i 1) n (fx+ depth 1) raw cnt))
+        ((or (fx= b 41) (fx= b 125) (fx= b 93))
+         (extract-java-consts s0 (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) raw cnt))
+        ((or (fx= b 34) (fx= b 39))
+         (extract-java-consts s0 (skip-quoted s0 (fx+ i 1) n b) n depth raw cnt))
+        ((and (fx= depth 0) (c-id-char? b))
+         (let* ((p0 (read-c-id s0 i n i))
+                (nm (car p0))
+                (j1 (skip-ws s0 (cdr p0) n))
+                (is-assign (and (fx< j1 n) (fx= (byte s0 j1) 61) (ascii-upper? (byte nm 0))
+                                (or (fx>= (fx+ j1 1) n) (not (fx= (byte s0 (fx+ j1 1)) 61)))))
+                (r1 (if is-assign (add-raw-sym nm raw cnt) (cons raw cnt))))
+           (extract-java-consts s0 (cdr p0) n depth (car r1) (cdr r1))))
+        (t (extract-java-consts s0 (fx+ i 1) n depth raw cnt))))))
+
+;; Scan forward in a Java public member decl after 'public [static] [final]' to capture class/method/constant names.
+(def- parse-java-public ((s0 str) (i i64) (n i64) (skip-ovr bool) (raw (map str bool)) (cnt i64))
+    -> (vec any)
+  (let* ((j0 (skip-ws s0 i n))
+         (p0 (if (fx< j0 n) (read-c-id s0 j0 n j0) (cons "" j0)))
+         (t0 (car p0))
+         (is-stat (equal t0 "static"))
+         (j1 (if is-stat (skip-ws s0 (cdr p0) n) j0))
+         (p1 (if (fx< j1 n) (read-c-id s0 j1 n j1) (cons "" j1)))
+         (t1 (car p1))
+         (is-fin (equal t1 "final"))
+         (j2 (if is-fin (skip-ws s0 (cdr p1) n) j1))
+         (p2 (if (fx< j2 n) (read-c-id s0 j2 n j2) (cons "" j2)))
+         (t2 (car p2)))
+    (cond
+      ((or (equal t2 "class") (equal t2 "interface") (equal t2 "enum"))
+       (let* ((j3 (skip-ws s0 (cdr p2) n))
+              (p3 (if (fx< j3 n) (read-c-id s0 j3 n j3) (cons "" j3)))
+              (r1 (add-raw-sym (car p3) raw cnt)))
+         (vec (cdr p3) (car r1) (cdr r1))))
+      ((and is-stat is-fin)
+       (extract-java-consts s0 (cdr p2) n 0 raw cnt))
+      (skip-ovr (vec (cdr p2) raw cnt))
+      (t (parse-java-method-loop s0 (cdr p2) n "" raw cnt)))))
+
+;; Track the last identifier seen before '(' in a Java public method signature.
+(def- parse-java-method-loop ((s0 str) (i i64) (n i64) (last-id str) (raw (map str bool)) (cnt i64)) -> (vec any)
+  (if (fx>= i n)
+    (vec i raw cnt)
+    (let ((b (byte s0 i)))
+      (cond
+        ((fx= b 40)
+         (let* ((ok (and (fx> (len last-id) 0) (not (ascii-upper? (byte last-id 0)))
+                         (not (equal last-id "if")) (not (equal last-id "for"))))
+                (r1 (if ok (add-raw-sym last-id raw cnt) (cons raw cnt))))
+           (vec (fx+ i 1) (car r1) (cdr r1))))
+        ((or (fx= b 59) (fx= b 123) (fx= b 61)) (vec (fx+ i 1) raw cnt))
+        ((c-id-char? b)
+         (let ((p (read-c-id s0 i n i)))
+           (parse-java-method-loop s0 (cdr p) n (car p) raw cnt)))
+        (t (parse-java-method-loop s0 (fx+ i 1) n last-id raw cnt))))))
+
+;; Extract public Java classes, interfaces, constants, and non-@Override methods from Java source.
+(def- extract-java-syms ((s0 str) (i i64) (n i64) (saw-ovr bool) (raw (map str bool)) (cnt i64))
+    -> (pair (map str bool) i64)
+  (if (fx>= i n)
+    (cons raw cnt)
+    (let ((b (byte s0 i)))
+      (cond
+        ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte s0 (fx+ i 1)) 47))
+         (extract-java-syms s0 (skip-line-comment s0 (fx+ i 2) n) n saw-ovr raw cnt))
+        ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte s0 (fx+ i 1)) 42))
+         (extract-java-syms s0 (skip-block-comment s0 (fx+ i 2) n) n saw-ovr raw cnt))
+        ((or (fx= b 34) (fx= b 39))
+         (extract-java-syms s0 (skip-quoted s0 (fx+ i 1) n b) n saw-ovr raw cnt))
+        ((and (fx<= (fx+ i 9) n) (string-eq-at s0 i "@Override"))
+         (extract-java-syms s0 (fx+ i 9) n t raw cnt))
+        ((c-id-char? b)
+         (let* ((p0 (read-c-id s0 i n i))
+                (tok (car p0)))
+           (if (equal tok "public")
+             (let ((r (parse-java-public s0 (cdr p0) n saw-ovr raw cnt)))
+               (extract-java-syms s0 (at r 0) n nil (at r 1) (at r 2)))
+             (let ((keep-ovr (and saw-ovr (or (equal tok "static") (equal tok "final")))))
+               (extract-java-syms s0 (cdr p0) n keep-ovr raw cnt)))))
+        ((ascii-ws? b) (extract-java-syms s0 (fx+ i 1) n saw-ovr raw cnt))
+        (t (extract-java-syms s0 (fx+ i 1) n (if (fx= b 59) nil saw-ovr) raw cnt))))))
+
+;; True iff ObjC/C helper name is a TouchKit-namespaced symbol (am_tk_*, AM_TK_*, TK_*, kAMTouchKit*, tk[A-Z_]*).
+(def- objc-helper-sym? ((nm str)) -> bool
+  (let ((n (len nm)))
+    (or (s/starts-with nm "am_tk_") (s/starts-with nm "AM_TK_") (s/starts-with nm "TK_")
+        (s/starts-with nm "AmTk") (s/starts-with nm "AMTouchKit") (s/starts-with nm "kAMTouchKit")
+        (and (fx>= n 3) (s/starts-with nm "tk")
+             (or (ascii-upper? (byte nm 2)) (fx= (byte nm 2) 95))))))
+
+;; Extract ObjC/C @interface/@protocol/#define/enum/typedef/helper names into raw-map.
+(def- extract-objc-syms ((s0 str) (i i64) (n i64) (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+  (if (fx>= i n)
+    (cons raw cnt)
+    (let ((b (byte s0 i)))
+      (cond
+        ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte s0 (fx+ i 1)) 47))
+         (extract-objc-syms s0 (skip-line-comment s0 (fx+ i 2) n) n raw cnt))
+        ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte s0 (fx+ i 1)) 42))
+         (extract-objc-syms s0 (skip-block-comment s0 (fx+ i 2) n) n raw cnt))
+        ((or (fx= b 34) (fx= b 39))
+         (extract-objc-syms s0 (skip-quoted s0 (fx+ i 1) n b) n raw cnt))
+        ((or (and (fx<= (fx+ i 10) n) (string-eq-at s0 i "@interface"))
+             (and (fx<= (fx+ i 9) n) (string-eq-at s0 i "@protocol")))
+         (let* ((adv (if (string-eq-at s0 i "@interface") 10 9))
+                (j (skip-ws s0 (fx+ i adv) n))
+                (p (if (fx< j n) (read-c-id s0 j n j) (cons "" j)))
+                (r1 (add-raw-sym (car p) raw cnt)))
+           (extract-objc-syms s0 (cdr p) n (car r1) (cdr r1))))
+        ((and (fx<= (fx+ i 7) n) (string-eq-at s0 i "#define"))
+         (let* ((j (skip-ws s0 (fx+ i 7) n))
+                (p (if (fx< j n) (read-c-id s0 j n j) (cons "" j)))
+                (r1 (add-raw-sym (car p) raw cnt)))
+           (extract-objc-syms s0 (cdr p) n (car r1) (cdr r1))))
+        ((c-id-char? b)
+         (let* ((p (read-c-id s0 i n i))
+                (tok (car p))
+                (r1 (if (objc-helper-sym? tok) (add-raw-sym tok raw cnt) (cons raw cnt))))
+           (extract-objc-syms s0 (cdr p) n (car r1) (cdr r1))))
+        (t (extract-objc-syms s0 (fx+ i 1) n raw cnt))))))
+
+;; Index Swift public/open declarations and Kotlin default-public declarations, skipping comments and strings.
+;; Visibility modifiers apply to the next declaration, not identifiers in its body.
+(def- extract-native-syms ((s0 str) (i i64) (n i64) (kotlin? bool) (public? bool)
+                           (raw (map str bool)) (cnt i64)) -> (pair (map str bool) i64)
+  (let ((j (skip-js-layout s0 i n)))
+    (cond
+      ((fx>= j n) (cons raw cnt))
+      ((or (fx= (byte s0 j) 34) (fx= (byte s0 j) 39))
+       (extract-native-syms s0 (skip-quoted s0 (fx+ j 1) n (byte s0 j)) n kotlin? public? raw cnt))
+      ((id-start? (byte s0 j))
+       (let* ((p (read-c-id s0 j n j)) (kw (car p)))
+         (cond
+           ((member-str? kw (list "private" "fileprivate" "internal" "protected"))
+            (extract-native-syms s0 (cdr p) n kotlin? nil raw cnt))
+           ((member-str? kw (list "public" "open"))
+            (extract-native-syms s0 (cdr p) n kotlin? t raw cnt))
+           ((member-str? kw (list "fun" "func" "val" "var" "class" "struct" "enum" "interface" "protocol" "object" "typealias"))
+            (let* ((k (skip-js-layout s0 (cdr p) n))
+                   (q (read-c-id s0 k n k))
+                   (a (if (and kotlin? (equal kw "enum") (equal (car q) "class"))
+                        (skip-js-layout s0 (cdr q) n) k))
+                   (name (read-c-id s0 a n a))
+                   (r (if public? (add-raw-sym (car name) raw cnt) (cons raw cnt))))
+              (extract-native-syms s0 (cdr name) n kotlin? kotlin? (car r) (cdr r))))
+           (t (extract-native-syms s0 (cdr p) n kotlin? public? raw cnt)))))
+      (t (extract-native-syms s0 (fx+ j 1) n kotlin? public? raw cnt)))))
+
+;; Trim leading and trailing ASCII whitespace from one source line.
+(def- norm-line ((ln str)) -> str
+  (s/trim ln))
+
+;; True iff a normalized line is a non-trivial implementation line eligible for copy detection.
+(def- distinctive-line? ((ln str)) -> bool
+  (and (fx>= (len ln) 32)
+       (not (s/starts-with ln ";"))
+       (not (s/starts-with ln "//"))
+       (not (s/starts-with ln "/*"))
+       (not (s/starts-with ln "*"))
+       (not (s/starts-with ln "(module "))
+       (not (s/starts-with ln "(import "))
+       (not (s/starts-with ln "import "))
+       (not (s/starts-with ln "package "))
+       (not (s/starts-with ln "#include "))))
+
+;; Insert all distinctive normalized lines of txt into lines-map, tracking total count.
+(def- index-distinctive-lines ((lines (list str)) (lm (map str bool)) (lcnt i64))
+    -> (pair (map str bool) i64)
+  (if (null lines)
+    (cons lm lcnt)
+    (let ((nm (norm-line (car lines))))
+      (if (and (distinctive-line? nm) (not (map-has lm nm)))
+        (index-distinctive-lines (cdr lines) (put lm nm t) (fx+ lcnt 1))
+        (index-distinctive-lines (cdr lines) lm lcnt)))))
+
+;; Read the token at i: a quoted string, an identifier, a number or one byte of punctuation. Returns its end.
+(def- token-end ((txt str) (i i64) (n i64)) -> i64
+  (let ((b (byte txt i)))
+    (cond ((fx= b 34) (let ((e (skip-quoted txt (fx+ i 1) n 34))) (if (fx> e n) n e)))
+          ((id-start? b) (advance-id txt i n 0))
+          ((ascii-digit? b) (cdr (read-c-id txt i n i)))
+          (t (fx+ i 1)))))
+
+;; True iff byte b can start an identifier.
+(def- id-start? ((b i64)) -> bool (or (ascii-alpha? b) (fx= b 95) (fx= b 36)))
+
+;; Split one line into tokens.
+(def- line-tokens ((ln str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (let ((j (skip-ws ln i n)))
+    (if (fx>= j n) (reverse acc)
+      (let ((e (token-end ln j n))) (line-tokens ln e n (cons (sub ln j e) acc))))))
+
+;; Tokens of each code line, without blank lines and whole-line comments.
+(def- code-lines ((lines (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null lines) (reverse acc)
+    (let* ((ln (s/trim (car lines)))
+           (skip (or (fx= (len ln) 0) (s/starts-with ln ";") (s/starts-with ln "//") (s/starts-with ln "/*")
+                     (s/starts-with ln "*"))))
+      (code-lines (cdr lines) (if skip acc (cons (line-tokens ln 0 (len ln) nil) acc))))))
+
+;; Rewrite k lines with each identifier numbered by first use, so that no renaming changes the key. Strings become S.
+;; Windows with fewer than 24 identifiers or 10 distinct ones are too common to mean anything and give "".
+(def- window-key ((ls (list (list str))) (toks (list str)) (k i64) (m (map str i64)) (ids i64) (sb !strbuf)) -> str
+  (cond
+    ((not (null toks))
+     (let* ((tk (car toks)) (b (byte tk 0)))
+       (if (id-start? b)
+         (let* ((ix (get-or m tk (len m)))
+                ((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb 36) (str ix))))
+           (window-key ls (cdr toks) k (put m tk ix) (fx+ ids 1) (strbuf-push-byte! s1 32)))
+         (let (((s1 !strbuf) (strbuf-push-str! sb (if (fx= b 34) "S" tk))))
+           (window-key ls (cdr toks) k m ids (strbuf-push-byte! s1 32))))))
+    ((fx= k 0) (let ((key (strbuf-to-str sb))) (if (and (fx>= ids 24) (fx>= (len m) 10)) key "")))
+    ((null ls) "")
+    (t (window-key (cdr ls) (car ls) (fx- k 1) m ids (strbuf-push-byte! sb 10)))))
+
+;; Add the key of every 4-line window to the index.
+(def- index-windows ((ls (list (list str))) (wm (map str bool))) -> (map str bool)
+  (if (null ls) wm
+    (let ((key (window-key ls nil 4 (map) 0 (strbuf-new 256))))
+      (index-windows (cdr ls) (if (equal key "") wm (put wm key t))))))
+
+;; Count the 4-line windows of ls that also occur in the Kit, whatever their identifiers are called.
+(def- count-kit-windows ((ls (list (list str))) (wm (map str bool)) (cnt i64)) -> i64
+  (if (null ls) cnt
+    (let ((key (window-key ls nil 4 (map) 0 (strbuf-new 256))))
+      (count-kit-windows (cdr ls) wm (if (and (not (equal key "")) (map-has wm key)) (fx+ cnt 1) cnt)))))
+
+;; Walk every file under lib/touch_kit and ext/touch_kit to build separate Alien (ci) and ext (cs) indexes.
+(def- build-tk-index-loop ((files (list str)) (exps (list str)) (aln (map str bool)) (acnt i64)
+                           (ext (map str bool)) (ecnt i64) (hashes (map str str))
+                           (lines (map str bool)) (lcnt i64) (wins (map str bool)) (fails i64))
+    -> (vec any) (!io !fs-ro !exec !try)
+  (if (null files)
+    (vec exps aln acnt ext ecnt hashes lines lcnt wins fails)
+    (let* ((fp (car files))
+           (src (source-of fp)))
+      (if (null src)
+        (build-tk-index-loop (cdr files) exps aln acnt ext ecnt hashes lines lcnt wins
+                             (fx+ fails (chk nil (cat "unreadable TouchKit file: " fp))))
+        (let* ((sha (sha256-file fp))
+               (f-sha (if (fx= (len sha) 64) 0 (chk nil (cat "failed to hash TouchKit file: " fp))))
+               (hashes1 (if (fx= (len sha) 64) (put hashes sha fp) hashes))
+               (src-lines (split-byte-loop src 10 0 0 (len src) nil))
+               (wins1 (index-windows (code-lines src-lines nil) wins))
+               (lp (index-distinctive-lines src-lines lines lcnt))
+               (lines1 (car lp))
+               (lcnt1 (cdr lp)))
+          (cond
+            ((or (s/ends-with fp ".aln") (s/ends-with fp ".als"))
+             (let ((pr (try-parse-lisp src)))
+               (if (not (equal (at pr 0) 'ok))
+                 (build-tk-index-loop (cdr files) exps aln acnt ext ecnt hashes1 lines1 lcnt1 wins1
+                                      (fx+ fails (fx+ f-sha (chk nil (cat "failed to parse TouchKit file: " fp)))))
+                 (let* ((ar (extract-alien-forms (at pr 1) (map) exps aln acnt))
+                        (tr (if (s/ends-with fp ".als") (extract-typed-forms (at pr 1) (at ar 1) (at ar 2))
+                              (cons (at ar 1) (at ar 2)))))
+                   (build-tk-index-loop (cdr files) (at ar 0) (car tr) (cdr tr) ext ecnt
+                                        hashes1 lines1 lcnt1 wins1 (fx+ fails f-sha))))))
+            ((or (s/ends-with fp ".mjs") (s/ends-with fp ".js") (s/ends-with fp ".ts") (s/ends-with fp ".tsx"))
+             (let ((er (extract-js-syms src 0 (len src) ext ecnt)))
+               (build-tk-index-loop (cdr files) exps aln acnt (car er) (cdr er)
+                                    hashes1 lines1 lcnt1 wins1 (fx+ fails f-sha))))
+            ((s/ends-with fp ".java")
+             (let ((er (extract-java-syms src 0 (len src) nil ext ecnt)))
+               (build-tk-index-loop (cdr files) exps aln acnt (car er) (cdr er)
+                                    hashes1 lines1 lcnt1 wins1 (fx+ fails f-sha))))
+            ((or (s/ends-with fp ".h") (s/ends-with fp ".m") (s/ends-with fp ".c"))
+             (let ((er (extract-objc-syms src 0 (len src) ext ecnt)))
+               (build-tk-index-loop (cdr files) exps aln acnt (car er) (cdr er)
+                                    hashes1 lines1 lcnt1 wins1 (fx+ fails f-sha))))
+            ((s/ends-with fp ".swift")
+             (let ((er (extract-native-syms src 0 (len src) nil nil ext ecnt)))
+               (build-tk-index-loop (cdr files) exps aln acnt (car er) (cdr er)
+                                    hashes1 lines1 lcnt1 wins1 (fx+ fails f-sha))))
+            ((s/ends-with fp ".css")
+             (let ((er (extract-css-syms src 0 (len src) ext ecnt)))
+               (build-tk-index-loop (cdr files) exps aln acnt (car er) (cdr er)
+                                    hashes1 lines1 lcnt1 wins1 (fx+ fails f-sha))))
+            (t (build-tk-index-loop (cdr files) exps aln acnt ext ecnt hashes1 lines1 lcnt1 wins1
+                                    (+ fails f-sha (chk (kit-data-file? fp)
+                                                       (cat "unsupported TouchKit file extension: " fp " (fail-closed)")))))))))))
+
+;; Copy the keys that are not verified core-shared exceptions into the ban set.
+(def- active-map ((ks (list str)) (exc-map (map str bool)) (act (map str bool))) -> (map str bool)
+  (if (null ks) act
+    (active-map (cdr ks) exc-map (if (map-has exc-map (car ks)) act (put act (car ks) t)))))
+
+;; Verify every documented core-shared exception actually exists in base-sha protected paths (fail-closed).
+(def- verify-exceptions-on-base ((excs (list str)) (flag str) (raw (map str bool)) (base-sha str) (fails i64)) -> i64 (!io !exec)
+  (if (null excs)
+    fails
+    (let* ((sym (car excs))
+           (esc (regex-escape-loop sym 0 (len sym) (strbuf-new 64)))
+           (pat (cat "(^|[^A-Za-z0-9_-])" esc "([^A-Za-z0-9_-]|$)"))
+           (cmd (append (list "git" "grep" "-q" flag pat base-sha "--") (protected-paths)))
+           (r (sh/exec-cmd cmd ""))
+           (f1 (chk (and (fx= (at r 0) 0) (map-has raw sym))
+                    (cat "core-shared exception '" sym "' is stale: it must be both a Kit name and present on base "
+                         (sub base-sha 0 12) " protected paths (fail-closed)"))))
+      (verify-exceptions-on-base (cdr excs) flag raw base-sha (fx+ fails f1)))))
+
+;; Assert every Alien (export ...) symbol is either actively banned or in the verified exception set.
+(def- verify-all-exports-covered ((exps (list str)) (act-aln (map str bool)) (exc-map (map str bool)) (fails i64))
+    -> i64 !io
+  (if (null exps)
+    fails
+    (let* ((sym (string-downcase (car exps)))
+           (ok (or (map-has act-aln sym) (map-has exc-map sym)))
+           (f1 (chk ok (cat "self-check failed: TouchKit export '" sym "' missing from active ban set"))))
+      (verify-all-exports-covered (cdr exps) act-aln exc-map (fx+ fails f1)))))
+
+;; Extend an existing raw index with regular files, preserving all historical symbols and copy fingerprints.
+(def- extend-tk-index ((files (list str)) (idx (vec any))) -> (vec any) (!io !fs-ro !exec !try)
+  (build-tk-index-loop files (at idx 0) (at idx 1) (at idx 2) (at idx 3) (at idx 4)
+                       (at idx 5) (at idx 6) (at idx 7) (at idx 8) (at idx 9)))
+
+;; Snapshot every Kit blob at ref, including deleted/renamed files, then use the same extractor.
+;; git show avoids archive export-ignore/export-subst attributes; empty pre-Kit trees are valid.
+(def- index-kit-ref ((ref str) (idx (vec any))) -> (vec any) (!io !fs !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (list "git" "ls-tree" "-r" "--name-only" "-z" ref "--" "lib/touch_kit" "ext/touch_kit") ""))
+         (files (split-nul-paths (at r 1) 0 0 (len (at r 1)) nil)))
+    (cond
+      ((not (fx= (at r 0) 0))
+       (extend-tk-index nil (vec (at idx 0) (at idx 1) (at idx 2) (at idx 3) (at idx 4) (at idx 5)
+                                (at idx 6) (at idx 7) (at idx 8)
+                                (fx+ (at idx 9) (chk nil (cat "cannot list historical Kit at " ref ": " (at r 2)))))))
+      ((null files) idx)
+      (t
+       (sh/with-temp-dir "tk-history"
+         (lambda ((dir str)) -> (vec any)
+           (let* ((f (snapshot-kit-blobs dir ref files 0))
+                  (seed (vec (at idx 0) (at idx 1) (at idx 2) (at idx 3) (at idx 4) (at idx 5)
+                             (at idx 6) (at idx 7) (at idx 8) (fx+ (at idx 9) f))))
+             (if (fx= f 0) (extend-tk-index (snapshot-paths dir files nil) seed) seed))))))))
+
+;; Read exact historical blobs with git show, not checkout filters or archive attributes; preserve NUL-safe paths.
+(def- snapshot-kit-blobs ((dir str) (ref str) (files (list str)) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null files) fails
+    (let* ((p (car files)) (dst (cat dir "/" p))
+           (r (sh/exec-cmd (list "git" "show" "--no-ext-diff" "--no-textconv" (cat ref ":" p)) ""))
+           (ok (and (fx= (at r 0) 0) (sh/mkdir-p (sh/dirname dst))))
+           (f (chk ok (cat "cannot read historical Kit blob " ref ":" p ": " (at r 2))))
+           (_ (if ok (write-file dst (at r 1)) nil)))
+      (snapshot-kit-blobs dir ref (cdr files) (fx+ fails f)))))
+
+;; Prefix exact Git tree paths with their temporary snapshot directory, without splitting on whitespace.
+(def- snapshot-paths ((dir str) (files (list str)) (acc (list str))) -> (list str)
+  (if (null files) (reverse acc)
+    (snapshot-paths dir (cdr files) (cons (cat dir "/" (car files)) acc))))
+
+;; Deduplicate immutable refs so unchanged HEAD/parent/base blobs are not parsed repeatedly.
+(def- index-kit-refs ((refs (list str)) (seen (map str bool)) (idx (vec any))) -> (vec any) (!io !fs !fs-ro !exec !try)
+  (cond
+    ((null refs) idx)
+    ((map-has seen (car refs)) (index-kit-refs (cdr refs) seen idx))
+    (t
+     (index-kit-refs (cdr refs) (put seen (car refs) t) (index-kit-ref (car refs) idx)))))
+
+;; Union the working Kit with explicit baseline, HEAD, HEAD's parent and the available main merge base.
+;; HEAD covers uncommitted removals; HEAD^ covers a single committed removal even when main already includes it.
+(def- build-tk-union-index ((base-sha str) (files (list str))) -> (vec any) (!io !fs !fs-ro !exec !try)
+  (let* ((head (sh/exec-cmd (list "git" "rev-parse" "--verify" "HEAD") ""))
+         (parent (sh/exec-cmd (list "git" "rev-parse" "--verify" "--quiet" "HEAD^") ""))
+         (mb (sh/exec-cmd (list "git" "merge-base" "HEAD" "refs/remotes/origin/main") ""))
+         (refs (cons base-sha (if (fx= (at head 0) 0) (list (s/trim (at head 1))) nil)))
+         (refs1 (if (fx= (at parent 0) 0) (cons (s/trim (at parent 1)) refs) refs))
+         (refs2 (if (fx= (at mb 0) 0) (cons (s/trim (at mb 1)) refs1) refs1))
+         (seed (build-tk-index-loop files nil (map) 0 (map) 0 (map) (map) 0 (map)
+                                   (chk (fx= (at head 0) 0) "cannot resolve Kit HEAD"))))
+    (index-kit-refs refs2 (map) seed)))
+
+;; Build and self-check the union TouchKit index against base-sha.
+(def- build-and-verify-tk-index ((base-sha str)) -> (vec any) (!io !fs !fs-ro !exec !try)
+  (let* ((r-find (sh/exec-cmd (list "find" "lib/touch_kit" "ext/touch_kit" "-type" "f" "-print0") ""))
+         (f-find (chk (fx= (at r-find 0) 0) (cat "find lib/touch_kit ext/touch_kit failed: " (at r-find 2))))
+         (files (if (fx= (at r-find 0) 0) (split-nul-paths (at r-find 1) 0 0 (len (at r-find 1)) nil) nil))
+         (f-cnt (chk (fx> (length files) 0) "expected at least one file under lib/touch_kit or ext/touch_kit"))
+         (excs (core-shared-exceptions))
+         (exc-map (list-to-bool-map excs (map)))
+         (idx (build-tk-union-index base-sha files))
+         (exps (at idx 0))
+         (aln (at idx 1))
+         (acnt-raw (at idx 2))
+         (ext (at idx 3))
+         (ecnt-raw (at idx 4))
+         (hashes (at idx 5))
+         (lines (at idx 6))
+         (lcnt (at idx 7))
+         (wins (at idx 8))
+         (f-idx (at idx 9))
+         (ext-excs (core-shared-ext-exceptions))
+         (f-exc (fx+ (verify-exceptions-on-base excs "-iE" aln base-sha 0)
+                     (verify-exceptions-on-base ext-excs "-E" ext base-sha 0)))
+         (act-aln (active-map (map-keys aln) exc-map (map)))
+         (act-ext (active-map (map-keys ext) (list-to-bool-map ext-excs (map)) (map)))
+         (acnt (len act-aln))
+         (ecnt (len act-ext))
+         (tot-act (fx+ acnt ecnt))
+         (f-cov (verify-all-exports-covered exps act-aln exc-map 0))
+         (f-min (fx+ (chk (fx>= tot-act 500)
+                          (cat "self-check failed: expected >=500 TouchKit symbols, got " (str tot-act)))
+                     (fx+ (chk (fx>= (length exps) 500)
+                               (cat "self-check failed: expected >=500 Alien exports, got " (str (length exps))))
+                          (chk (and (fx>= lcnt 1000) (fx>= (len wins) 1000))
+                               (cat "self-check failed: expected >=1000 distinctive lines and windows, got " (str lcnt) "/" (str (len wins)))))))
+         (_ (print (cat "TouchKit index: active_syms=" (str tot-act) " aln_syms=" (str acnt)
+                        " raw_aln=" (str acnt-raw) " exports=" (str (length exps))
+                        " ext_syms=" (str ecnt) " raw_ext=" (str ecnt-raw)
+                        " exceptions=" (str (fx+ (length excs) (length ext-excs)))
+                        " distinctive_lines=" (str lcnt) " windows=" (str (len wins))
+                        " kit_files=" (str (length files))))))
+    (vec act-aln act-ext hashes lines wins
+         (+ f-find f-cnt f-exc f-idx f-cov f-min))))
+
+;; True iff token hits an explicit TouchKit namespace prefix that does not collide with core Touch AM_TK_* turns.
+(def- tk-prefix-hit? ((tok str)) -> bool
+  (or (s/starts-with tok "--tk-")
+      (s/starts-with tok "am_tk_")
+      (s/starts-with tok "AM_TK_FLAT_")
+      (s/starts-with tok "AmTk")
+      (s/starts-with tok "AMTouchKit")
+      (s/starts-with tok "kAMTouchKit")
+      (s/starts-with tok "TK_CAP_")
+      (s/starts-with tok "TK_CHROME_")
+      (s/starts-with tok "TK_ICONS")
+      (s/starts-with tok "TK_TAP_")))
+
+;; True iff lowercased text contains a TouchKit path, directory, or Android package reference.
+(def- has-tk-path-ref? ((low str)) -> bool
+  (or (s/contains low "touch_kit")
+      (s/contains low "touch-kit")
+      (s/contains low "touchkit")
+      (s/contains low "com.alien.touch.kit")))
+
+;; True iff byte b continues a token in mode 0 (Alien names), 1 (names without operators) or 2 (C, Java and JS).
+(def- id-char-in? ((b i64) (mode i64)) -> bool
+  (cond ((fx= mode 0) (or (aln-id-char? b) (fx= b 36))) ((fx= mode 1) (narrow-id-char? b)) (t (c-id-char? b))))
+
+;; Index after the token that contains i in the given mode.
+(def- advance-id ((txt str) (i i64) (n i64) (mode i64)) -> i64
+  (if (or (fx>= i n) (not (id-char-in? (byte txt i) mode))) i (advance-id txt (fx+ i 1) n mode)))
+
+;; First whole token that is a Kit name, or nil. Alien names ignore case, as the reader does. They are not looked up in
+;; mode 2, which splits at '-': the word "sight" inside a core name such as line-sight is not a Kit name.
+(def- scan-tokens ((txt str) (i i64) (n i64) (mode i64) (act-aln (map str bool)) (act-ext (map str bool))) -> (? str)
+  (cond
+    ((fx>= i n) nil)
+    ((id-char-in? (byte txt i) mode)
+     (let* ((j (advance-id txt i n mode)) (tok (sub txt i j)))
+       (if (or (and (fx< mode 2) (map-has act-aln (string-downcase tok))) (map-has act-ext tok) (tk-prefix-hit? tok))
+         tok
+         (scan-tokens txt j n mode act-aln act-ext))))
+    (t (scan-tokens txt (fx+ i 1) n mode act-aln act-ext))))
+
+;; Scan with all three token rules, so that a=NAME, <NAME> and p->NAME are all seen.
+(def- scan-all-tokens ((txt str) (mode i64) (act-aln (map str bool)) (act-ext (map str bool))) -> (? str)
+  (if (fx> mode 2) nil
+    (let ((hit (scan-tokens txt 0 (len txt) mode act-aln act-ext)))
+      (if (null hit) (scan-all-tokens txt (fx+ mode 1) act-aln act-ext) hit))))
+
+;; Count unique normalized distinctive TouchKit lines appearing in lines; return (cons count first-hit).
+(def- count-copied-lines ((lines (list str)) (kl (map str bool)) (seen (map str bool)) (cnt i64) (first str))
+    -> (pair i64 str)
+  (if (null lines)
+    (cons cnt first)
+    (let ((nm (norm-line (car lines))))
+      (if (and (distinctive-line? nm) (map-has kl nm) (not (map-has seen nm)))
+        (let ((f1 (if (fx= cnt 0) nm first)))
+          (count-copied-lines (cdr lines) kl (put seen nm t) (fx+ cnt 1) f1))
+        (count-copied-lines (cdr lines) kl seen cnt first)))))
+
+;; Scan one protected path or text payload for TouchKit path refs, symbols, prefixes, hashes, or copied lines.
+(def- scan-payload-for-tk-leak ((label str) (txt str) (sha str) (idx (vec any))) -> (? str)
+  (let* ((enc-err (check-text-encoding label txt))
+         (hash-src (if (fx= (len sha) 64) (get-or (at idx 2) sha "") "")))
+    (cond
+      ((not (null enc-err)) enc-err)
+      ((fx> (len hash-src) 0) (cat label " matches exact SHA-256 of " hash-src))
+      ((has-tk-path-ref? (string-downcase txt)) (cat label " contains TouchKit path/package reference"))
+      (t (let ((hit (scan-all-tokens txt 0 (at idx 0) (at idx 1))))
+           (if (null hit) (copied-code-fault label txt idx) (cat label " contains TouchKit symbol '" hit "'")))))))
+
+;; Report 3 distinctive lines copied verbatim, or 2 windows of 4 lines that match once identifiers are renamed.
+(def- copied-code-fault ((label str) (txt str) (idx (vec any))) -> (? str)
+  (let* ((lines (split-byte-loop txt 10 0 0 (len txt) nil))
+         (cp (count-copied-lines lines (at idx 3) (map) 0 ""))
+         (wn (count-kit-windows (code-lines lines nil) (at idx 4) 0)))
+    (cond
+      ((fx>= (car cp) 3)
+       (cat label " copies " (str (car cp)) " distinctive TouchKit lines (first: " (clip-msg (cdr cp) 120) ")"))
+      ((fx>= wn 2) (cat label " copies " (str wn) " TouchKit code windows with identifiers renamed"))
+      (t nil))))
+
+;; Fail closed if any protected path or ancestor directory is a symlink.
+(def- check-roots-not-symlinks ((paths (list str)) (fails i64)) -> i64 (!io !exec)
+  (if (null paths)
+    fails
+    (let* ((p (car paths))
+           (r (sh/exec-cmd (list "test" "-L" p) ""))
+           (f1 (chk (not (fx= (at r 0) 0)) (cat "protected root or ancestor is a symlink: " p " (fail-closed)"))))
+      (check-roots-not-symlinks (cdr paths) (fx+ fails f1)))))
+
+;; Fail closed if any tracked entry in git ls-files -s -z under protected paths is a symlink (mode 120000).
+(def- check-index-no-symlinks ((entries (list str)) (fails i64)) -> i64 !io
+  (if (null entries)
+    fails
+    (let* ((e (car entries))
+           (f1 (chk (not (s/starts-with e "120000 "))
+                    (cat "tracked symlink in protected path index entry: " (clip-msg e 160)))))
+      (check-index-no-symlinks (cdr entries) (fx+ fails f1)))))
+
+;; Fail closed if any git diff --raw -z entry creates/modifies a symlink (mode 120000) or typechange (T).
+(def- check-raw-diff-no-symlinks ((fields (list str)) (fails i64)) -> i64 !io
+  (if (or (null fields) (null (cdr fields)))
+    fails
+    (let* ((meta (car fields))
+           (path (car (cdr fields)))
+           (parts (split-byte-loop meta 32 0 0 (len meta) nil))
+           (newmode (if (fx>= (length parts) 2) (car (cdr parts)) ""))
+           (status (if (fx>= (length parts) 5) (car (cdr (cdr (cdr (cdr parts))))) ""))
+           (bad (or (equal newmode "120000") (s/starts-with status "T")))
+           (f1 (chk (not bad)
+                    (cat "symlink or typechange forbidden in protected path: " path " (" meta ")"))))
+      (check-raw-diff-no-symlinks (cdr (cdr fields)) (fx+ fails f1)))))
+
+;; Sparse checkouts may omit directory roots. Never let an empty root list make find default to the current directory.
+(def- existing-dir-roots ((roots (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null roots) (reverse acc)
+    (existing-dir-roots (cdr roots) (if (sh/dir-p (car roots)) (cons (car roots) acc) acc))))
+
+;; Reject every symlink at, above or below a protected root, whether tracked, changed since the base or only on disk.
+(def- check-no-symlinks ((base-sha str)) -> i64 (!io !fs-ro !exec)
+  (let* ((pp (protected-paths))
+         (f-roots (check-roots-not-symlinks (protected-roots-and-ancestors) 0))
+         (r-ls (sh/exec-cmd (append (list "git" "ls-files" "-s" "-z" "--") pp) ""))
+         (f-ls-rc (chk (fx= (at r-ls 0) 0) (cat "git ls-files -s failed: " (at r-ls 2))))
+         (f-ls (if (fx= (at r-ls 0) 0)
+                 (check-index-no-symlinks (split-nul-paths (at r-ls 1) 0 0 (len (at r-ls 1)) nil) 0)
+                 0))
+         (r-raw (sh/exec-cmd (append (list "git" "diff" "--raw" "-z" "--no-ext-diff" "--no-textconv"
+                                           "--no-renames" base-sha "--") pp) ""))
+         (f-raw-rc (chk (fx= (at r-raw 0) 0) (cat "git diff --raw failed: " (at r-raw 2))))
+         (f-raw (if (fx= (at r-raw 0) 0)
+                  (check-raw-diff-no-symlinks (split-nul-paths (at r-raw 1) 0 0 (len (at r-raw 1)) nil) 0)
+                  0))
+         (roots (existing-dir-roots (protected-dir-roots) nil))
+         (r-fl (if (and (fx= f-roots 0) (not (null roots)))
+                 (sh/exec-cmd (append (list "find") (append roots (list "-type" "l" "-print0"))) "")
+                 (vec 0 "" "")))
+         (f-fl-rc (chk (fx= (at r-fl 0) 0) (cat "find symlink scan failed: " (at r-fl 2))))
+         (f-fl (chk (fx= (len (at r-fl 1)) 0)
+                    (cat "symlink found under protected core roots: " (clip-msg (at r-fl 1) 200)))))
+    (+ f-roots f-ls-rc f-ls f-raw-rc f-raw f-fl-rc f-fl)))
+
+;; Parse an unsigned decimal integer starting at i inside s0, returning (cons value next-idx).
+(def- parse-uint ((s0 str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
+  (if (or (fx>= i n) (not (ascii-digit? (byte s0 i))))
+    (cons acc i)
+    (parse-uint s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s0 i) 48)))))
+
+;; Parse one hunk side "-a[,b]" or "+c[,d]" starting after '-'/'+', returning (cons count next-idx).
+(def- parse-hunk-count ((s0 str) (i i64) (n i64)) -> (pair i64 i64)
+  (let* ((p0 (parse-uint s0 i n 0))
+         (j (cdr p0)))
+    (if (and (fx< j n) (fx= (byte s0 j) 44))
+      (parse-uint s0 (fx+ j 1) n 0)
+      (cons 1 j))))
+
+;; Extract one side of unified=0 hunks by exact line counts; keep payloads beginning with '+' or '-'.
+(def- extract-diff-lines-counted ((lines (list str)) (rem-del i64) (rem-add i64) (added? bool) (sb !strbuf)) -> str
+  (if (null lines)
+    (strbuf-to-str sb)
+    (let ((ln (car lines)))
+      (cond
+        ((and (fx= rem-del 0) (fx= rem-add 0))
+         (if (s/starts-with ln "@@ -")
+           (let* ((p-del (parse-hunk-count ln 4 (len ln)))
+                  (j (skip-ws ln (cdr p-del) (len ln)))
+                  (p-add (if (and (fx< j (len ln)) (fx= (byte ln j) 43))
+                           (parse-hunk-count ln (fx+ j 1) (len ln))
+                           (cons 0 j))))
+             (extract-diff-lines-counted (cdr lines) (car p-del) (car p-add) added? sb))
+           (extract-diff-lines-counted (cdr lines) 0 0 added? sb)))
+        ((and (fx> (len ln) 0) (fx= (byte ln 0) 45) (fx> rem-del 0))
+         (let (((s1 !strbuf) (if added? sb
+                             (strbuf-push-byte! (strbuf-push-str! sb (sub ln 1 (len ln))) 10))))
+           (extract-diff-lines-counted (cdr lines) (fx- rem-del 1) rem-add added? s1)))
+        ((and (fx> (len ln) 0) (fx= (byte ln 0) 43) (fx> rem-add 0))
+         (let (((s1 !strbuf) (if added?
+                             (strbuf-push-byte! (strbuf-push-str! sb (sub ln 1 (len ln))) 10) sb)))
+           (extract-diff-lines-counted (cdr lines) rem-del (fx- rem-add 1) added? s1)))
+        ((and (fx> (len ln) 0) (fx= (byte ln 0) 92))
+         (extract-diff-lines-counted (cdr lines) rem-del rem-add added? sb))
+        (t (extract-diff-lines-counted (cdr lines) 0 0 added? sb))))))
+
+;; Count trimmed deleted lines within this file only. Counts prevent a second identical legacy reference being exempted.
+(def- deleted-line-counts ((lines (list str)) (counts (map str i64))) -> (map str i64)
+  (if (null lines) counts
+    (let ((ln (norm-line (car lines))))
+      (deleted-line-counts (cdr lines) (put counts ln (fx+ (get-or counts ln 0) 1))))))
+
+;; Cancel at most one added line per matching deleted line, ignoring indentation and trailing whitespace only.
+;; Whitespace inside strings/comments is not rewritten; different text and references in other files still fail.
+(def- novel-added-lines ((lines (list str)) (counts (map str i64)) (sb !strbuf)) -> str
+  (if (null lines) (strbuf-to-str sb)
+    (let* ((ln (car lines)) (nm (norm-line ln)) (cnt (get-or counts nm 0)))
+      (if (fx> cnt 0)
+        (novel-added-lines (cdr lines) (put counts nm (fx- cnt 1)) sb)
+        (novel-added-lines (cdr lines) counts (strbuf-push-byte! (strbuf-push-str! sb ln) 10))))))
+
+;; Scan only genuinely new lines, with a per-file whitespace-invariant multiset subtraction of removed lines.
+(def- nonlegacy-added-lines ((raw-diff str)) -> str
+  (let* ((ls (split-byte-loop raw-diff 10 0 0 (len raw-diff) nil))
+         (added (extract-diff-lines-counted ls 0 0 t (strbuf-new 256)))
+         (removed (extract-diff-lines-counted ls 0 0 nil (strbuf-new 256))))
+    (novel-added-lines (split-byte-loop added 10 0 0 (len added) nil)
+                       (deleted-line-counts (split-byte-loop removed 10 0 0 (len removed) nil) (map))
+                       (strbuf-new 256))))
+
+;; True iff any git diff --numstat -z entry marks a binary change ("-\t-\t").
+(def- has-binary-numstat? ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) "-\t-\t") t)
+    (t (has-binary-numstat? (cdr lines)))))
+
+;; Parse NUL-safe name-status records into destination -> original core path. Pathspecs exclude Kit-to-core moves.
+;; Malformed records return nil, never a partially populated rename map.
+(def- core-rename-map ((fields (list str)) (m (map str str))) -> (? (map str str))
+  (cond
+    ((null fields) m)
+    ((null (cdr fields)) nil)
+    ((s/starts-with (car fields) "R")
+     (if (null (cdr (cdr fields))) nil
+       (core-rename-map (cdr (cdr (cdr fields))) (put m (car (cdr (cdr fields))) (car (cdr fields))))))
+    (t (core-rename-map (cdr (cdr fields)) m))))
+
+;; Detect core renames once, then compare both paths together so legacy content is not a new addition.
+(def- scan-changed-paths ((paths (list str)) (base-sha str) (idx (vec any)) (fails i64))
+    -> i64 (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (append (list "git" "diff" "--name-status" "-z" "-M" "--no-ext-diff"
+                                     "--no-textconv" base-sha "--") (protected-paths)) ""))
+         (m (if (fx= (at r 0) 0) (core-rename-map (split-nul-paths (at r 1) 0 0 (len (at r 1)) nil) (map)) nil)))
+    (if (null m) (+ fails (chk nil (cat "cannot read core rename map (fail-closed): " (at r 2))))
+      (scan-changed-paths-loop paths base-sha idx m fails))))
+
+;; Scan each changed tracked protected path (exact NUL-safe name, whole-file hash, and novel diff lines).
+(def- scan-changed-paths-loop ((paths (list str)) (base-sha str) (idx (vec any)) (renames (map str str)) (fails i64))
+    -> i64 (!io !fs-ro !exec !try)
+  (if (null paths)
+    fails
+    (let* ((p (car paths))
+           (pf (scan-payload-for-tk-leak (cat "changed protected path " p) p "" idx))
+           (old (get-or renames p ""))
+           (ps (if (equal old "") (list p) (list old p)))
+           (r-diff (sh/exec-cmd (append (list "git" "diff" "--unified=0" "--no-ext-diff" "--no-textconv"
+                                             "--no-color" "-M" base-sha "--") ps) ""))
+           (f-rc (chk (fx= (at r-diff 0) 0) (cat "git diff failed for " p ": " (at r-diff 2))))
+           (raw-diff (at r-diff 1))
+           (f-nul (chk (fx< (bytes-find-byte raw-diff 0 0) 0)
+                       (cat "NUL byte in diff of protected path " p " (fail-closed)")))
+           (added (if (fx= (at r-diff 0) 0)
+                    (nonlegacy-added-lines raw-diff)
+                    ""))
+           (fsha (if (sh/file-p p) (sha256-file p) ""))
+           (af (if (null pf)
+                 (scan-payload-for-tk-leak (cat "protected-path diff " p " vs " (sub base-sha 0 12))
+                                           added fsha idx)
+                 pf))
+           (f1 (if (null af) 0 (chk nil af))))
+      (scan-changed-paths-loop (cdr paths) base-sha idx renames (+ fails f-rc f-nul f1)))))
+
+;; Scan untracked files under protected paths (exact NUL-safe names, reject symlinks/binary/UTF-16/invalid UTF-8).
+(def- scan-untracked-for-tk-leak ((paths (list str)) (idx (vec any)) (fails i64))
+    -> i64 (!io !fs-ro !exec !try)
+  (if (null paths)
+    fails
+    (let* ((p (car paths))
+           (r-sym (sh/exec-cmd (list "test" "-L" p) ""))
+           (is-sym (fx= (at r-sym 0) 0))
+           (pf (scan-payload-for-tk-leak (cat "untracked protected path " p) p "" idx))
+           (fault
+             (cond
+               (is-sym (cat "untracked symlink forbidden in protected path: " p))
+               ((not (null pf)) pf)
+               ((not (sh/file-p p)) (cat "untracked protected path " p " is missing or not a regular file"))
+               (t
+                (let ((raw (source-of p)))
+                  (if (null raw)
+                    (cat "untracked protected path " p " is unreadable (fail-closed)")
+                    (scan-payload-for-tk-leak (cat "untracked " p) raw (sha256-file p) idx))))))
+           (f1 (if (null fault) 0 (chk nil fault))))
+      (scan-untracked-for-tk-leak (cdr paths) idx (fx+ fails f1)))))
+
+;; Fail closed if any symlink, binary/UTF-16/invalid-UTF-8 file, TouchKit symbol, or copied code enters core.
+(def- check-protected-diff-no-tk ((base-sha str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((pp (protected-paths))
+         (f-sym (check-no-symlinks base-sha))
+         (idx (build-and-verify-tk-index base-sha))
+         (f-idx (at idx 5))
+         (r-names (sh/exec-cmd (append (list "git" "diff" "--name-only" "-z" "--diff-filter=ACMRT"
+                                             "--no-ext-diff" "--no-textconv" "--no-renames" base-sha "--") pp) ""))
+         (r-stat (sh/exec-cmd (append (list "git" "diff" "--numstat" "-z" "--no-ext-diff" "--no-textconv"
+                                            "--no-renames" base-sha "--") pp) ""))
+         (r-unt (sh/exec-cmd (append (list "git" "ls-files" "--others" "--exclude-standard" "-z" "--") pp) ""))
+         (f-cmd (fx+ (chk (fx= (at r-names 0) 0) (cat "git diff --name-only -z failed: " (at r-names 2)))
+                     (fx+ (chk (fx= (at r-stat 0) 0) (cat "git diff --numstat -z failed: " (at r-stat 2)))
+                          (chk (fx= (at r-unt 0) 0) (cat "git ls-files --others -z failed: " (at r-unt 2))))))
+         (stat-recs (split-nul-paths (at r-stat 1) 0 0 (len (at r-stat 1)) nil))
+         (f-bin (chk (not (has-binary-numstat? stat-recs))
+                     (cat "binary diff in protected core paths vs " base-sha " (fail-closed)")))
+         (ch-paths (if (fx= (at r-names 0) 0)
+                     (split-nul-paths (at r-names 1) 0 0 (len (at r-names 1)) nil)
+                     nil))
+         (unt-paths (if (fx= (at r-unt 0) 0)
+                      (split-nul-paths (at r-unt 1) 0 0 (len (at r-unt 1)) nil)
+                      nil))
+         (f-ch (scan-changed-paths ch-paths base-sha idx 0))
+         (f-unt (scan-untracked-for-tk-leak unt-paths idx 0)))
+    (+ f-sym f-idx f-cmd f-bin f-ch f-unt)))
+
+;; Check all 16 tools and protected-path TouchKit leakage against the pinned baseline, plus src/tools import scans.
 (def- test-tools-and-core-isolation ((base-sha str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((core-ok (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-run")
                        (sh/exec-p "build/alien-fmt") (sh/exec-p "build/alien-compiler")))
          (r-src (sh/exec-cmd (list "grep" "-rn" "touch_kit" "src") ""))
          (r-tls (sh/exec-cmd (list "grep" "-rnE" "\\(import[[:space:]]+touch_kit|touch_kit\\." "tools") ""))
          (comp-sha (if (sh/file-p "build/alien-compiler") (sha256-file "build/alien-compiler") ""))
-         (r-gd (sh/exec-cmd (list "git" "diff" "--quiet" "--no-ext-diff" "--no-textconv" base-sha "--"
-                                  "src/" "tools/" "lib/touch/" "ext/touch/" "bench/perf_guard/budgets.json") ""))
-         (f-diff (chk (fx= (at r-gd 0) 0)
-                   (cat "protected paths must match baseline (src, tools, Touch and budgets): " base-sha
-                        "; refresh origin/main or set ALIEN_TOUCH_KIT_BASE_REF to the intended base. " (at r-gd 2))))
+         (f-diff (check-protected-diff-no-tk base-sha))
          (base-map (if (fx= (len comp-sha) 64) (get-baseline-tool-map base-sha comp-sha) nil))
          (f-imports (fx+ (chk (fx= (at r-src 0) 1) (cat "src/ must have zero touch_kit references: " (at r-src 1) (at r-src 2)))
                          (chk (fx= (at r-tls 0) 1) (cat "tools/ must have zero touch_kit imports: " (at r-tls 1) (at r-tls 2))))))
@@ -610,7 +1782,7 @@
                  (matched (at tr 1))
                  (tfails (at tr 2))
                  (_ (print (cat "Tools & core isolation: " (str matched) "/16 stripped make tools match baseline ("
-                                (sub base-sha 0 12) "); built=" (str built) "/16; protected-path diff="
+                                (sub base-sha 0 12) "); built=" (str built) "/16; protected-path touch_kit leakage="
                                 (if (fx= f-diff 0) "0" "FAIL") "; src/tools imports="
                                 (if (fx= f-imports 0) "0" "FAIL")))))
             (+ tfails f-diff f-imports
@@ -725,20 +1897,330 @@
         (fx+ (check-wasm-tier dir "theme-only" (ladder-theme-app) f-theme 8192 4096)
              (check-wasm-tier dir "nav-forms-list" (ladder-nav-forms-list-app) f-nfl 28672 12288))))))
 
-;; Resolve the baseline once before auditing. Never infer it from the candidate or its merge base.
+;; Synthetic protected files used only inside isolated Git repos; no live core file or path is required.
+(def- fixture-core-paths () -> (list str)
+  (list "ext/touch/web/fixture_core.mjs"
+        "ext/touch/android/FixturePresenter.java"
+        "ext/touch/android/Other.java"
+        "ext/touch/android/consumer-rules.pro" "ext/touch/android/renamed-rules.pro"))
+
+;; Exercise the real historical index and changed-file scanner in a minimal repository without production size floors.
+(def- fixture-probe ((base-sha str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (list "find" "lib/touch_kit" "ext/touch_kit" "-type" "f" "-print0") ""))
+         (raw (build-tk-union-index base-sha (split-nul-paths (at r 1) 0 0 (len (at r 1)) nil)))
+         (idx (vec (at raw 1) (at raw 3) (at raw 5) (at raw 6) (at raw 8) (at raw 9))))
+    (+ (chk (fx= (at r 0) 0) "fixture find failed") (at raw 9)
+       (check-no-symlinks base-sha) (scan-changed-paths (fixture-core-paths) base-sha idx 0))))
+
+;; Run fixture Git commands with local identities; never inherit a caller's Git directory/index or hook settings.
+(def- fixture-git ((dir str) (args (list str))) -> (vec any) !exec
+  (sh/exec-in-dir dir (fixture-env)
+    (append (list "git" "-c" "user.name=Test Author" "-c" "user.email=test@example.org") args) ""))
+
+;; Keep synthetic Git state independent of outer hooks, object replacement, user config and ambient indexes.
+(def- fixture-env () -> (list (pair str (? str)))
+  (list (cons "GIT_DIR" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_INDEX_FILE" nil)
+        (cons "GIT_COMMON_DIR" nil) (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil)
+        (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1")))
+
+;; Check child status AND diagnostic, so an unrelated setup/index failure never counts as rejecting a leak.
+(def- expect-fixture ((dir str) (base str) (label str) (symbol str)) -> i64 (!io !fs-ro !exec)
+  (let* ((exe (sh/realpath (car (sys-argv))))
+         (r (sh/exec-in-dir dir (fixture-env) (list exe "--fixture-probe" "--base" base) ""))
+         (ok (if (equal symbol "") (fx= (at r 0) 0)
+               (and (fx> (at r 0) 0) (s/contains (at r 2) symbol)))))
+    (progn
+      (print (cat "Guard regression [" label "]: " (if ok "PASS" "FAIL")
+                  " rc=" (str (at r 0)) " expected=" (if (equal symbol "") "accept" "reject")))
+      (chk ok (cat label ": " (clip-msg (cat (at r 1) (at r 2)) 500))))))
+
+;; Every synthetic mutation starts from our own fixture commit, never another checkout or its untracked files.
+(def- reset-fixture ((dir str) (ref str)) -> i64 (!io !exec)
+  (let ((r (fixture-git dir (list "reset" "--hard" "--quiet" ref))))
+    (chk (fx= (at r 0) 0) (cat "fixture reset failed: " (at r 2)))))
+
+;; Commit only the disposable regression repository, with no network or production hook modifications.
+(def- commit-fixture ((dir str) (msg str)) -> i64 (!io !exec)
+  (let* ((a (fixture-git dir (list "add" "-A")))
+         (c (fixture-git dir (list "commit" "--quiet" "-m" msg))))
+    (chk (and (fx= (at a 0) 0) (fx= (at c 0) 0)) (cat "fixture commit failed: " (at a 2) (at c 2)))))
+
+;; Braced exports keep BOTH original and alias names, including comments, type re-exports and namespace exports.
+;; Comment/string decoys and anonymous defaults must not create everyday keyword bans.
+(def- test-export-extraction () -> i64 !io
+  (let* ((src (cat "export { a as b }; export { x, y as z, } from 'mod';\n"
+                   "export /* gap */ type {\n  type Foo as Bar, // note\n  Baz,\n};\n"
+                   "export * /* note */ as ns from 'mod';\n"
+                   "export default async function /* note */ foo() {}\n"
+                   "export default function* gen() {}\n"
+                   "export default localValue; export type Alias = string;\n"
+                   "// export { decoy };\nconst s = 'export { fake }'; export default () => 1;\n"
+                   "export default { objectKey: 1 }; export default null; export { q as 'quotedAlias' };"))
+         (r (extract-js-syms src 0 (len src) (map) 0)) (m (car r))
+         (idx (vec (map) m (map) (map) (map) 0)))
+    (+ (chk (all-names-present? (list "a" "b" "x" "y" "z" "Foo" "Bar" "Baz" "ns" "foo" "gen" "localValue" "Alias" "q" "quotedAlias") m)
+            "export aliases/defaults/type/namespace names missing")
+       (chk (all-names-rejected? (list "a" "b" "x" "z" "Foo" "Bar" "ns" "foo" "gen" "localValue" "Alias" "quotedAlias") idx)
+            "an extracted JS/TS export leaked into core")
+       (chk (not (or (map-has m "as") (map-has m "type") (map-has m "default")
+                     (map-has m "decoy") (map-has m "fake") (map-has m "mod")
+                     (map-has m "objectKey") (map-has m "null")))
+            "export extractor indexed a keyword/comment/string"))))
+
+;; Declarator lists, destructuring, abstract classes and const enums bind every name; keywords, keys and defaults do not.
+(def- test-export-declarators () -> i64 !io
+  (let* ((src (cat "export const a1 = f(p1, p2), b1 = [q1, q2];\n"
+                   "export const { c1, d1: e1 = dflt, ...rest1 } = obj, [g1, , h1] = arr;\n"
+                   "export let t1: Map<K1, V1>;\nexport abstract class Abs1 {}\nexport const enum Kind1 { A1 }\n"
+                   "export default new Foo1();\nexport default class extends Base1 {}\n"
+                   "export const x1 = 1\nexport const y1 = 2, z1 = 3\nexport function last1() {}\n"))
+         (m (car (extract-js-syms src 0 (len src) (map) 0)))
+         (names (list "a1" "b1" "c1" "e1" "rest1" "g1" "h1" "t1" "Abs1" "Kind1" "x1" "y1" "z1" "last1")))
+    (+ (chk (all-names-present? names m) (cat "exported declarator names missing, got " (str (map-keys m))))
+       (chk (fx= (len m) (length names)) (cat "export extractor indexed a keyword, key or default: " (str (map-keys m))))
+       (chk (all-names-rejected? names (vec (map) m (map) (map) (map) 0)) "an exported declarator leaked into core"))))
+
+;; Every exported name must reject a new core reference, not merely appear in an internal map.
+(def- all-names-rejected? ((names (list str)) (idx (vec any))) -> bool
+  (or (null names)
+      (and (not (null (scan-payload-for-tk-leak "core fixture" (cat "use(" (car names) ");") "" idx)))
+           (all-names-rejected? (cdr names) idx))))
+
+;; Small table helper avoids silently skipping one expected extraction name.
+(def- all-names-present? ((names (list str)) (m (map str bool))) -> bool
+  (or (null names) (and (map-has m (car names)) (all-names-present? (cdr names) m))))
+
+;; Keep existing Alien struct/enum/export, ObjC/C namespace, Swift and Kotlin declaration coverage executable.
+(def- test-companion-extraction () -> i64 !io
+  (let* ((aln "(module kit (struct TkRecord (value i64)) (data TkKind (TkYes) (TkNo)) (export TkRecord TkKind tk-value))")
+         (a (extract-alien-forms (at (try-parse-lisp aln) 1) (map) nil (map) 0))
+         (objc "@interface KitView : NSObject\n@end\n@protocol KitProtocol\n@end\n#define TK_FLAG 1\nint am_tk_helper(void);\n")
+         (o (extract-objc-syms objc 0 (len objc) (map) 0))
+         (swift "public struct KitSwift {}\npublic func kitSwift() {}\nprivate func hiddenSwift() {}")
+         (sw (extract-native-syms swift 0 (len swift) nil nil (map) 0))
+         (kt "class KitKotlin {}\nfun kitKotlin() {}\nenum class KitEnum { A }\nprivate fun hiddenKotlin() {}")
+         (k (extract-native-syms kt 0 (len kt) t t (map) 0)))
+    (+ (chk (all-names-present? (list "tkrecord" "make-tkrecord" "tkrecord-value" "tkkind" "tkyes" "tkno" "tk-value") (at a 1))
+            "Alien export/type extraction regression")
+       (chk (and (all-names-rejected? (list "tkrecord" "make-tkrecord" "tkrecord-value" "tkyes" "tk-value")
+                                      (vec (at a 1) (map) (map) (map) (map) 0))
+                 (all-names-rejected? (list "KitView" "KitProtocol" "TK_FLAG" "am_tk_helper")
+                                      (vec (map) (car o) (map) (map) (map) 0))
+                 (all-names-rejected? (list "KitSwift" "kitSwift") (vec (map) (car sw) (map) (map) (map) 0))
+                 (all-names-rejected? (list "KitKotlin" "kitKotlin") (vec (map) (car k) (map) (map) (map) 0)))
+            "companion language export leaked into core")
+       (chk (all-names-present? (list "KitView" "KitProtocol" "TK_FLAG" "am_tk_helper") (car o))
+            "ObjC/C extraction regression")
+       (chk (and (all-names-present? (list "KitSwift" "kitSwift") (car sw)) (not (map-has (car sw) "hiddenSwift")))
+            "Swift extraction regression")
+       (chk (and (all-names-present? (list "KitKotlin" "kitKotlin" "KitEnum") (car k)) (not (map-has (car k) "hiddenKotlin")))
+            "Kotlin extraction regression"))))
+
+;; Rename every identifier consistently, preserving literals and punctuation, to isolate normalized-window detection.
+(def- rename-fixture-identifiers ((txt str) (i i64) (names (map str i64)) (sb !strbuf)) -> str
+  (if (fx>= i (len txt)) (strbuf-to-str sb)
+    (let ((b (byte txt i)))
+      (cond
+        ((or (fx= b 34) (fx= b 39) (fx= b 96))
+         (let ((j (skip-quoted txt (fx+ i 1) (len txt) b)))
+           (rename-fixture-identifiers txt j names (strbuf-push-str! sb (sub txt i j)))))
+        ((ascii-digit? b)
+         (let ((j (cdr (read-c-id txt i (len txt) i))))
+           (rename-fixture-identifiers txt j names (strbuf-push-str! sb (sub txt i j)))))
+        ((id-start? b)
+         (let* ((j (advance-id txt i (len txt) 2)) (nm (sub txt i j)) (ix (get-or names nm (len names))))
+           (rename-fixture-identifiers txt j (put names nm ix) (strbuf-push-str! sb (cat "renamed" (str ix))))))
+        (t (rename-fixture-identifiers txt (fx+ i 1) names (strbuf-push-byte! sb b)))))))
+
+;; Synthetic code has multiple distinctive lines and rename-invariant windows, independent of live Kit sources.
+(def- history-fixture-code () -> str
+  (cat "export function historyFixtureStep(state, delta) {\n"
+       "  const headerLimit = state.headerLimit ?? 120, feedLimit = state.feedLimit ?? 4096;\n"
+       "  const headerOffset = state.headerOffset ?? 0, feedOffset = state.feedOffset ?? 0;\n"
+       "  const headerDelta = Math.min(delta, headerLimit - headerOffset);\n"
+       "  const feedDelta = Math.max(0, delta - headerDelta);\n"
+       "  const nextHeader = Math.max(0, Math.min(headerLimit, headerOffset + headerDelta));\n"
+       "  const nextFeed = Math.max(0, Math.min(feedLimit, feedOffset + feedDelta));\n"
+       "  const consumed = nextHeader - headerOffset + nextFeed - feedOffset;\n"
+       "  return { headerLimit, feedLimit, headerOffset: nextHeader, feedOffset: nextFeed, consumed };\n"
+       "}\n"))
+
+;; Reproduce moves and legacy whitespace changes entirely within a synthetic Git repo, including sparse callers.
+;; The old baseline deliberately predates the Kit, so HEAD/HEAD^ snapshots are necessary, not redundant.
+(def- test-history-and-whitespace () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fn (history-fixture-code))
+        (legacy "/** TouchKitFixtureAdapter reads this field. */"))
+    (sh/with-temp-dir "tk-guard-regression"
+        (lambda ((dir str)) -> i64
+          (let* ((kit (cat dir "/ext/touch_kit/web/fixture_step.mjs"))
+                 (alias (cat dir "/ext/touch_kit/web/aliases.ts"))
+                 (core (cat dir "/" (car (fixture-core-paths))))
+                 (java (cat dir "/" (car (cdr (fixture-core-paths)))))
+                 (other (cat dir "/" (car (cdr (cdr (fixture-core-paths))))))
+                 (dirs (and (sh/mkdir-p (sh/dirname kit)) (sh/mkdir-p (sh/dirname java))
+                            (sh/mkdir-p (sh/dirname core)) (sh/mkdir-p (cat dir "/lib/touch_kit"))))
+                 (nongit (expect-fixture dir "HEAD" "non-Git fixture fails closed" "cannot resolve baseline"))
+                 (init (fixture-git dir (list "init" "--quiet")))
+                 (config (fixture-git dir (list "config" "core.hooksPath" "/dev/null")))
+                 (_ (write-file core "// core gestures\n"))
+                 (_ (write-file java (cat "    " legacy "\n")))
+                 (_ (write-file other "// other presenter\n"))
+                 (f0 (+ nongit (chk dirs "fixture mkdir failed")
+                        (chk (and (fx= (at init 0) 0) (fx= (at config 0) 0)) "fixture init failed")
+                        (commit-fixture dir "before Kit")))
+                 (old (s/trim (at (fixture-git dir (list "rev-parse" "HEAD")) 1)))
+                 (root (expect-fixture dir old "root commit without origin or parent" ""))
+                 (_ (write-file kit fn))
+                 (_ (write-file alias "export { a as b };\nexport /* note */ type {\n x as c, // comment\n};\n"))
+                 (_ (write-file (cat dir "/.gitattributes") "ext/touch_kit/** export-ignore\n"))
+                 (f1 (fx+ root (commit-fixture dir "add Kit only")))
+                 (base (s/trim (at (fixture-git dir (list "rev-parse" "HEAD")) 1))))
+            (if (fx> (+ f0 f1) 0) (+ f0 f1)
+              (let* ((_ (write-file core "const unrelated = 1;\n"))
+                     (legal (expect-fixture dir base "unrelated core edit" ""))
+                     (_ (reset-fixture dir base)) (_ (write-file java (cat "        " legacy "\n")))
+                     (spaces (expect-fixture dir base "Android legacy reindent spaces" ""))
+                     (_ (commit-fixture dir "reindent legacy reference"))
+                     (spaces-commit (expect-fixture dir base "Android legacy committed reindent" ""))
+                     (_ (reset-fixture dir base)) (_ (write-file java (cat "\t\t" legacy "\t\r\n")))
+                     (tabs (expect-fixture dir base "Android legacy reindent tabs CRLF" ""))
+                     (_ (reset-fixture dir base)) (_ (write-file java (cat "\t" legacy "\n\t" legacy "\n")))
+                     (second (expect-fixture dir base "second Android legacy reference" "TouchKit"))
+                     (_ (reset-fixture dir base)) (_ (write-file java "")) (_ (write-file other (cat legacy "\n")))
+                     (moved (expect-fixture dir base "legacy reference moved to other file" "TouchKit"))
+                     (_ (reset-fixture dir base)) (_ (write-file kit "")) (_ (write-file core (cat fn "// core wrapper\n")))
+                     (working (expect-fixture dir old "synthetic function uncommitted move" "historyFixtureStep"))
+                     (_ (commit-fixture dir "move Kit function into core"))
+                     (committed (expect-fixture dir old "synthetic function one-commit move" "historyFixtureStep"))
+                     (_ (reset-fixture dir base))
+                     (_ (write-file kit "export { historyFixtureStep } from '../../touch/web/fixture_core.mjs';\n"))
+                     (_ (write-file core (cat fn "// core wrapper\n")))
+                     (_ (commit-fixture dir "move Kit function with re-export"))
+                     (reexport (expect-fixture dir old "one-commit move with Kit re-export" "historyFixtureStep"))
+                     (_ (reset-fixture dir base)) (_ (sh/rm-rf kit)) (_ (write-file core (cat fn "// core wrapper\n")))
+                     (_ (commit-fixture dir "delete Kit file and move into core"))
+                     (deleted (expect-fixture dir old "one-commit Kit file deletion move" "historyFixtureStep"))
+                     (_ (write-file other "// post-move bookkeeping\n"))
+                     (_ (commit-fixture dir "post-move bookkeeping"))
+                     (baseline-symbol (expect-fixture dir base "baseline-only Kit symbol after two commits" "historyFixtureStep"))
+                     (_ (reset-fixture dir base)) (_ (write-file kit ""))
+                     (_ (write-file core (rename-fixture-identifiers fn 0 (map) (strbuf-new 2048))))
+                     (_ (commit-fixture dir "move Kit code with all identifiers renamed"))
+                     (_ (write-file other "// post-move bookkeeping\n"))
+                     (_ (commit-fixture dir "post-move bookkeeping"))
+                     (baseline-window (expect-fixture dir base "baseline-only Kit windows after two commits" "code windows"))
+                     (_ (reset-fixture dir old)) (_ (sh/mkdir-p (sh/dirname kit)))
+                     (_ (write-file kit fn)) (_ (write-file core (cat fn "// candidate wrapper\n")))
+                     (candidate-symbol (expect-fixture dir old "candidate-only Kit symbol" "historyFixtureStep"))
+                     (_ (write-file core (rename-fixture-identifiers fn 0 (map) (strbuf-new 2048))))
+                     (candidate-window (expect-fixture dir old "candidate-only Kit windows" "code windows"))
+                     (_ (sh/rm-rf kit)) (_ (reset-fixture dir base)) (_ (write-file core "const copied = b;\n"))
+                     (braces (expect-fixture dir base "export { a as b } leak" "symbol 'b'"))
+                     (_ (reset-fixture dir base)) (_ (write-file core "const copied = c;\n"))
+                     (types (expect-fixture dir base "multiline commented TS type alias leak" "symbol 'c'")))
+                (+ legal spaces spaces-commit tabs second moved working committed reexport deleted baseline-symbol baseline-window
+                   candidate-symbol candidate-window braces types))))))))
+
+;; Keep Typed Alien-S leaves, layouts, constants and C aliases covered, including private declarations.
+(def- test-typed-extraction () -> i64 !io
+  (let* ((src (cat "(def kit-leaf ((x i64)) -> i64 (return x))\n"
+                   "(def- kit-private () -> i64 (return 0))\n"
+                   "(export-c \"KitCLeaf\" kit-leaf ((x i64)) -> i64)\n"
+                   "(struct KitRecord (value i64)) (struct-layout :packed KitLayout (word u32))\n"
+                   "(const-bytes kit-bytes \"abc\") (const-table kit-table u32 (1 2))\n"))
+         (forms (at (try-parse-lisp src) 1))
+         (a (extract-alien-forms forms (map) nil (map) 0))
+         (r (extract-typed-forms forms (at a 1) (at a 2)))
+         (names (list "kit-leaf" "kit-private" "kitcleaf" "kitrecord" "kitrecord-value"
+                      "kitlayout" "kitlayout-word" "kit-bytes" "kit-table")))
+    (+ (chk (all-names-present? names (car r)) "Typed Alien-S declarations missing from Kit index")
+       (chk (all-names-rejected? names (vec (car r) (map) (map) (map) (map) 0))
+            "Typed Alien-S name leaked into core"))))
+
+;; Exercise unsupported formats, core renames and absent sparse roots using the same real scanners as the gate.
+(def- test-formats-renames-and-sparse () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "tk-formats-regression"
+    (lambda ((dir str)) -> i64
+      (let* ((kit (cat dir "/lib/touch_kit/leaf.als"))
+             (core (cat dir "/" (car (fixture-core-paths))))
+             (rules "ext/touch/android/consumer-rules.pro")
+             (renamed "ext/touch/android/renamed-rules.pro")
+             (leaf "(def special-leaf ((x i64)) -> i64 (return (+ x 1)))\n")
+             (dirs (and (sh/mkdir-p (sh/dirname kit)) (sh/mkdir-p (sh/dirname core))
+                        (sh/mkdir-p (cat dir "/ext/touch_kit")) (sh/mkdir-p (cat dir "/ext/touch/android"))))
+             (init (fixture-git dir (list "init" "--quiet")))
+             (_ (fixture-git dir (list "config" "core.hooksPath" "/dev/null")))
+             (_ (write-file kit leaf)) (_ (write-file core "// core\n"))
+             (_ (write-file (cat dir "/" rules) "-keep class com.alien.touch.kit.TouchKitAndroidAdapter { *; }\n"))
+             (setup (+ (chk dirs "format fixture mkdir failed") (chk (fx= (at init 0) 0) "format fixture init failed")
+                       (commit-fixture dir "Kit leaf and existing consumer rule")))
+             (base (s/trim (at (fixture-git dir (list "rev-parse" "HEAD")) 1))))
+        (if (fx> setup 0) setup
+          (let* ((_ (write-file core (cat leaf ";; core wrapper\n")))
+                 (typed (expect-fixture dir base "Typed Alien-S duplicate" "special-leaf"))
+                 (_ (reset-fixture dir base))
+                 (_ (write-file (cat dir "/lib/touch_kit/new.kt") "class UnknownKit {}\n"))
+                 (kt (expect-fixture dir base "unsupported Kotlin Kit file" "unsupported TouchKit file extension"))
+                 (_ (sh/rm-rf (cat dir "/lib/touch_kit/new.kt")))
+                 (_ (write-file (cat dir "/lib/touch_kit/new.rs") "pub fn unknown() {}\n"))
+                 (rs (expect-fixture dir base "unsupported Rust Kit file" "unsupported TouchKit file extension"))
+                 (_ (sh/rm-rf (cat dir "/lib/touch_kit/new.rs")))
+                 (_ (write-file (cat dir "/lib/touch_kit/notes.md") "# Kit notes\n"))
+                 (data (expect-fixture dir base "known non-code Kit format" ""))
+                 (_ (sh/rm-rf (cat dir "/lib/touch_kit/notes.md")))
+                 (mv (fixture-git dir (list "mv" rules renamed)))
+                 (rename (expect-fixture dir base "byte-identical core rename" ""))
+                 (_ (write-file (cat dir "/" renamed) "-keep class com.alien.touch.kit.TouchKitAndroidAdapter { *; }\nuse(special-leaf);\n"))
+                 (novel (expect-fixture dir base "new Kit reference in renamed core file" "special-leaf"))
+                 (_ (reset-fixture dir base))
+                 (sp (fixture-git dir (list "sparse-checkout" "set" "--no-cone" "/lib/touch_kit/" "/ext/touch_kit/")))
+                 (sparse (expect-fixture dir base "sparse checkout omits ext/touch" ""))
+                 (absent (chk (not (sh/exists-p (cat dir "/ext/touch"))) "sparse fixture did not omit ext/touch"))
+                 (_ (fixture-git dir (list "sparse-checkout" "disable")))
+                 (link (sh/exec-cmd (list "ln" "-s" "consumer-rules.pro" (cat dir "/ext/touch/android/hidden-link")) ""))
+                 (_ (commit-fixture dir "tracked core symlink"))
+                 (_ (fixture-git dir (list "sparse-checkout" "set" "--no-cone" "/lib/touch_kit/" "/ext/touch_kit/")))
+                 (symlink (expect-fixture dir base "tracked symlink outside sparse checkout" "tracked symlink")))
+            (+ typed kt rs data rename novel sparse absent symlink
+               (chk (and (fx= (at mv 0) 0) (fx= (at sp 0) 0) (fx= (at link 0) 0)) "format fixture operation failed"))))))))
+
+;; Accept --base explicitly; reject malformed/unknown options rather than silently auditing another baseline.
+(def- cli-base ((args (list str)) (base str)) -> (? str)
+  (cond ((null args) base)
+        ((member-str? (car args) (list "--fixture-probe" "--self-test")) (cli-base (cdr args) base))
+        ((and (equal (car args) "--base") (not (null (cdr args))))
+         (cli-base (cdr (cdr args)) (car (cdr args))))
+        (t nil)))
+
+;; Resolve the isolation baseline once. History snapshots augment the Kit index, never redefine the core/tool baseline.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((base-ref (sh/getenv-or "ALIEN_TOUCH_KIT_BASE_REF" "refs/remotes/origin/main"))
-         (r (sh/exec-cmd (list "git" "rev-parse" "--verify" "--quiet" "--end-of-options" (cat base-ref "^{commit}")) ""))
+  (let* ((args (cdr (sys-argv)))
+         (base-ref (cli-base args (sh/getenv-or "ALIEN_TOUCH_KIT_BASE_REF" "refs/remotes/origin/main")))
+         (r (if (null base-ref) (vec 1 "" "invalid arguments")
+              (sh/exec-cmd (list "git" "rev-parse" "--verify" "--quiet" "--end-of-options" (cat base-ref "^{commit}")) "")))
          (base-sha (s/trim (at r 1))))
-    (if (not (and (fx= (at r 0) 0) (fx= (len base-sha) 40)))
-      (chk nil (cat "cannot resolve baseline commit '" base-ref
-                    "'; refresh origin/main or set ALIEN_TOUCH_KIT_BASE_REF to the intended base (fail-closed)"))
-      (let* ((_ (print (cat "Zero-bloat baseline: " base-ref " = " base-sha)))
-             (fails (+ (test-loc-gate)
-                       (test-before-after-isolation)
-                       (test-tools-and-core-isolation base-sha)
-                       (test-web-companion-cap)
-                       (test-wasm-ladder))))
-        (if (fx= fails 0)
-          (progn (print "[PASS] test_zero_bloat (LOC + before/after SHA-256 + tools + web cap + .aot.wasm ladder)") 0)
-          (progn (print-err (cat "[FAIL] test_zero_bloat: " (str fails) " failures")) 1))))))
+    (cond
+      ((not (and (fx= (at r 0) 0) (fx= (len base-sha) 40)))
+       (chk nil (cat "cannot resolve baseline commit '" (str base-ref)
+                     "'; refresh origin/main or set ALIEN_TOUCH_KIT_BASE_REF to the intended base (fail-closed)")))
+      ((member-str? "--fixture-probe" args) (fixture-probe base-sha))
+      ((member-str? "--self-test" args)
+       (let ((fails (+ (test-export-extraction) (test-export-declarators) (test-companion-extraction)
+                       (test-typed-extraction) (test-history-and-whitespace) (test-formats-renames-and-sparse))))
+         (if (fx= fails 0) (progn (print "[PASS] zero-bloat guard regressions") 0) 1)))
+      (t
+       (let* ((_ (print (cat "Zero-bloat baseline: " (str base-ref) " = " base-sha)))
+              (fails (+ (test-export-extraction)
+                        (test-export-declarators)
+                        (test-companion-extraction)
+                        (test-typed-extraction)
+                        (test-history-and-whitespace)
+                        (test-formats-renames-and-sparse)
+                        (test-loc-gate)
+                        (test-before-after-isolation)
+                        (test-tools-and-core-isolation base-sha)
+                        (test-web-companion-cap)
+                        (test-wasm-ladder))))
+         (if (fx= fails 0)
+           (progn (print "[PASS] test_zero_bloat (LOC + before/after SHA-256 + tools + web cap + .aot.wasm ladder)") 0)
+           (progn (print-err (cat "[FAIL] test_zero_bloat: " (str fails) " failures")) 1)))))))
