@@ -1,0 +1,1937 @@
+;;; ext/ml/rt_aln/engines/engine_vlm_embed.aln -- VLM and embedding engines of the Alien ML runtime.
+;;; An engine is an immutable value. Every call takes one and returns (result . engine),
+;;; where a failed result is a Fault and leaves the caller's older value unchanged, so
+;;; state that a call did not finish is never visible. The caller keeps the newest
+;;; engine only; the driver state inside it is what owns the GPU objects. An engine
+;;; belongs to one thread. A poisoned engine refuses every call without calling the
+;;; driver: with -100 or, when its context is lost, -200 (VLM), and with -9
+;;; (embedding). Destroy then only drops the engine's records. A call during which
+;;; the context is lost fails with -200 or -9 too, whatever else went wrong first,
+;;; and only a context pop still reaches the driver. Any other failed CUDA call
+;;; poisons the VLM, except a query about the caller's memory, which only refuses
+;;; that memory. The embedding engine survives one when its streams drain and
+;;; nothing it owns is in doubt. dma 1 in a Fault means that the device may still
+;;; use the engine's memory, which is then never freed. Handles, pointers and
+;;; sizes are exact integers over the full 64-bit range. An engine's number is
+;;; part of every handle and lease, so those of another engine are refused.
+
+(module engine_vlm_embed
+  (import engine_vlm_embed_core)
+  (import engine_vlm_embed_vlm)
+  (import engine_vlm_embed_emb)
+  (import macros :only (->))
+  (import sjson :as j)
+  (import str :as s)
+  (import vlm_ptx_all :as vptx)
+  (import ml.ae_ptx_all :as eptx)
+  (export Got Dev make-dev dev-addr dev-cap VlmCaps vlmcaps-major vlmcaps-minor vlmcaps-sms vlmcaps-fa3 vlmcaps-fp8
+          vlmcaps-vram VisMan make-visman visman-gen visman-epoch visman-entries visman-tokens VisOut visout-man
+          visout-bytes Handle make-handle handle-slot handle-gen handle-engine Seq seq-len seq-rpos seq-pages seq-tok
+          seq-fin seq-pending seq-faulted Vlm vlm-cx vlm-with-cx vlm-with-loaded vlm-id vlm-cfg vlm-plan vlm-slab
+          vlm-caps vlm-base vlm-stage vlm-stream vlm-free vlm-seqs vlm-man vlm-graphs vlm-loaded vlm-poison vlm-lost
+          vlm-quar vlm-gen vlm-epoch vlm-eos vlm-with-eos vlm-pad vlm-query-caps vlm-create vlm-destroy vlm-sync
+          vlm-vram VlmVram vlmvram-slab vlmvram-ws vlmvram-stage vlmvram-free vlmvram-total TensorSpec make-tensorspec
+          VlmManifest make-vlmmanifest vlm-load-dir vlm-load-shards vlm-seq-alloc vlm-seq-free vlm-seq vlm-encode-bytes
+          vlm-encode PrefillRow make-prefillrow PrefillReq make-prefillreq prefillreq-with-temp prefillreq-with-top-p
+          prefillreq-with-ids prefillreq-with-emit Override make-override prefillreq-with-override
+          prefillreq-with-want-logits prefillreq-with-logits PrefillOut prefillout-status prefillout-toks
+          prefillout-logits vlm-prefill DecodeReq make-decodereq decodereq-with-out DecodeOut decodeout-toks
+          decodeout-lens decodeout-status vlm-decode Lease make-lease lease-slot lease-gen lease-engine Slot slot-state
+          slot-gen slot-graphs slot-h slot-d EmbStats embstats-bucket embstats-graph embstats-nonfinite embstats-zero
+          embstats-h2d-ms embstats-compute-ms embstats-d2h-ms embstats-total-ms EmbOut embout-vecs embout-status EmbVram
+          embvram-weights embvram-vis embvram-work embvram-staging embvram-pinned embvram-ws embvram-kv embvram-used
+          embvram-free embvram-total Emb emb-id emb-cx emb-with-cx emb-cfg emb-opts emb-arena-of emb-slots emb-ready
+          emb-loaded emb-poison emb-weights emb-wmem emb-ropes emb-rope-bytes emb-with-rope-bytes emb-create emb-destroy
+          emb-load-dir emb-load-synthetic emb-warmup emb-acquire emb-write emb-commit emb-query emb-wait emb-read
+          emb-finalize emb-abort emb-sync emb-vram)
+
+  ;;; ---- Shared helpers ----
+
+  ;; Binds the value and engine of a call. let-ok also returns early with a Fault, and let-nil runs a call whose only
+  ;; result is a Fault or nil. The engine variable's name gives its type: v is a VLM, e an embedding engine and cx an execution state, each over the driver type d.
+  (defmacro let-call (b &rest body)
+    `(let* ((p# ,(nth 2 b)) (,(nth 0 b) (car p#)) ,(state-bind (nth 1 b) `(cdr p#))) ,@body))
+  (defmacro let-ok (b &rest body)
+    `(let* ((p# ,(nth 2 b)) (,(nth 0 b) (car p#)) ,(state-bind (nth 1 b) `(cdr p#)))
+       (if (fault-p ,(nth 0 b)) (cons ,(nth 0 b) ,(nth 1 b)) (progn ,@body))))
+  (defmacro let-nil (b &rest body)
+    `(let* ((p# ,(nth 1 b)) (f# (car p#)) ,(state-bind (nth 0 b) `(cdr p#)))
+       (if (null f#) (progn ,@body) (cons f# ,(nth 0 b)))))
+  (def- state-bind ((name any) (value any)) -> any
+    (list (list name (cond ((eq name 'e) (list 'Emb 'd)) ((eq name 'cx) (list 'Cx 'd)) (t (list 'Vlm 'd)))) value))
+
+  ;; Ends a call that entered the context: runs body, whose value has type ty, then leaves.
+  (defmacro leaving (ty p body) `(let (((r# (pair ,ty (Vlm d))) ,body)) (leave ,p r#)))
+  (defmacro e-leaving (ty body) `(let (((r# (pair ,ty (Emb d))) ,body)) (e-leave r#)))
+
+  ;; What a call that can fail returns: a value of type a, or a Fault. Test it with fault-p before using it.
+  (type (Got a) any)
+
+  ;; Device memory a caller supplies: address and capacity in bytes.
+  (struct Dev (addr int) (cap int))
+
+  (def- rc-of ((r CuRet)) -> i64 (curet-rc r))
+  ;; True when a read succeeded with exactly n bytes.
+  (def- got-all ((r CuRet) (n int)) -> bool (and (fx= (curet-rc r) 0) (= (len (curet-bytes r)) n)))
+  ;; Value of a successful op, 0 after a failure.
+  (def- val-of ((r CuRet)) -> int (if (fx= (curet-rc r) 0) (curet-val r) 0))
+
+  ;;; ---- VLM state ----
+
+  ;; Device capabilities. fa3 is set on Hopper, fp8 when cuBLASLt also supports its outer-vector FP8 GEMMs.
+  (struct VlmCaps (ord i64) (dev i64) (major i64) (minor i64) (sms i64) (smem i64) (vram int) (lt i64) (fp8 bool)
+    (fa3 bool))
+  ;; What an encode left in the engine's visual buffer: checkpoint generation, epoch, media entries and token count.
+  (struct VisMan (gen i64) (epoch i64) (entries (list VisEntry)) (tokens i64))
+  ;; An encode's manifest, and the embedding bytes when the caller asked for them on the host.
+  (struct VisOut (man VisMan) (bytes str))
+  ;; Names a sequence of one engine. A reused slot has a new generation, so stale handles never match.
+  (struct Handle (engine int) (gen i64) (slot i64))
+  ;; A sequence: its handle's generation, KV capacity in tokens, its pages, cached length, next rope position, sampled
+  ;; token not yet cached, and sampler state.
+  (struct Seq
+    (gen i64) (slots i64) (pages (list i64)) (len i64) (rpos i64) (pending bool) (fin i64) (tok i64) (seed int)
+    (rstep int)
+    (faulted bool))
+
+  ;; A VLM engine. man is nil until an encode publishes; graphs pairs batch sizes with captured decode steps.
+  (struct (Vlm d)
+    (cx (Cx d)) (cfg VlmCfg) (plan VlmPlan) (slab Slab) (caps VlmCaps) (base int) (ws int) (stage int) (stream int)
+    (ctx int)
+    (prim bool) (id int) (loaded bool) (poison bool) (lost bool) (quar bool) (gen i64) (epoch i64) (man (? VisMan))
+    (graphs (list (pair i64 int))) (seqs (map i64 Seq)) (free (list i64)) (seq-gen i64) (eos (list i64)) (pad i64)
+    (img i64) (vid i64))
+
+  (def- (vf d) ((v (Vlm d)) (code i64) (msg str)) -> Fault (make-fault code (if (vlm-quar v) 1 0) msg))
+  (def- (vstep d !e :where (Drv d !e)) ((v (Vlm d)) (o Op)) -> (pair CuRet (Vlm d)) !e
+    (let ((r (step (vlm-cx v) o))) (cons (car r) (vlm-with-cx v (cdr r)))))
+  (def- (vsteps d !e :where (Drv d !e)) ((v (Vlm d)) (ops (list Op))) -> (pair i64 (Vlm d)) !e
+    (let ((r (steps (vlm-cx v) ops))) (cons (car r) (vlm-with-cx v (cdr r)))))
+  (def- (vexec d !e :where (Drv d !e)) ((v (Vlm d)) (prog (list Cmd))) -> (pair i64 (Vlm d)) !e
+    (let ((r (exec-prog (vlm-cx v) prog (vlm-stream v)))) (cons (car r) (vlm-with-cx v (cdr r)))))
+
+  (def- (vbreak d) ((v (Vlm d))) -> (Vlm d)
+    (if (fx= (cx-dead (vlm-cx v)) 0) (vlm-with-poison v t) (vlm-with-lost v t)))
+  ;; Marks the engine after a failed CUDA call and reports it: -200 when the context is lost, whichever op lost it and
+  ;; however many harmless errors came first, else -101.
+  (def- (vbroken d) ((v (Vlm d)) (msg str)) -> (pair Fault (Vlm d))
+    (let ((w (vbreak v))) (cons (vf w (if (vlm-lost w) -200 -101) msg) w)))
+
+  ;; Waits for the stream. A failure means DMA may still be running, so the engine is quarantined as well.
+  (def- (drain d !e :where (Drv d !e)) ((v (Vlm d)) (what str)) -> (pair (? Fault) (Vlm d)) !e
+    (let-call (r v (vstep v (StreamSync (vlm-stream v))))
+      (if (fx= (rc-of r) 0) (cons nil v) (vbroken (vlm-with-quar v t) (cat what ": stream drain failed")))))
+
+  ;; Drains after a failed enqueue, then reports it. The drain's own failure wins.
+  (def- (abort-gpu d !e :where (Drv d !e)) ((v (Vlm d)) (what str)) -> (pair Fault (Vlm d)) !e
+    (let* ((r (drain (vbreak v) what)) (f (car r)))
+      (if (null f) (vbroken (cdr r) (cat what " failed")) (cons f (cdr r)))))
+  ;; Like abort-gpu for host-to-device copies, whose failure leaves the staging buffer in doubt.
+  (def- (abort-copy d !e :where (Drv d !e)) ((v (Vlm d)) (what str)) -> (pair Fault (Vlm d)) !e
+    (abort-gpu (vlm-with-quar v t) what))
+
+  ;; Runs a program and drains.
+  (def- (run-drained d !e :where (Drv d !e)) ((v (Vlm d)) (prog (list Cmd)) (what str)) -> (pair (? Fault) (Vlm d)) !e
+    (let-call (rc v (vexec v prog)) (if (fx= rc 0) (drain v what) (abort-gpu v what))))
+
+  ;; Copies bytes to the device through the staging buffer and drains.
+  (def- (upload d !e :where (Drv d !e)) ((v (Vlm d)) (dst int) (b str) (what str)) -> (pair (? Fault) (Vlm d)) !e
+    (if (fx= (len b) 0)
+      (cons nil v)
+      (let-call (rc v (vsteps v (list (HostPut (vlm-stage v) b) (H2D dst (vlm-stage v) (len b) (vlm-stream v)))))
+        (if (fx= rc 0) (drain v what) (abort-copy v what)))))
+
+  (def- (upload-all d !e :where (Drv d !e)) ((v (Vlm d)) (xs (list (pair int str))) (what str)) ->
+    (pair (? Fault) (Vlm d)) !e
+    (let-call (rc v (vsteps v (copy-ops xs (vlm-stage v) (vlm-stream v) nil)))
+      (if (fx= rc 0) (drain v what) (abort-copy v what))))
+
+  ;; Reads host ranges. A driver that returns more or fewer bytes than asked for has failed.
+  (def- (read-host d !e :where (Drv d !e)) ((v (Vlm d)) (xs (list (pair int i64))) (acc (list str))) ->
+    (pair (Got (list str)) (Vlm d)) !e
+    (if (null xs) (cons (reverse acc) v)
+      (let-call (r v (vstep v (HostGet (car (car xs)) (cdr (car xs)))))
+        (if (got-all r (cdr (car xs))) (read-host v (cdr xs) (cons (curet-bytes r) acc))
+          (vbroken v "reading staging memory failed")))))
+  (def- (download-all d !e :where (Drv d !e)) ((v (Vlm d)) (xs (list (pair int i64))) (what str)) ->
+    (pair (Got (list str)) (Vlm d)) !e
+    (let ((ops (fetch-ops xs (vlm-stage v) (vlm-stream v) nil nil)))
+      (let-call (rc v (vsteps v (car ops)))
+        (if (fx= rc 0) (let-nil (v (drain v what)) (read-host v (cdr ops) nil)) (abort-gpu v what)))))
+  (def- (download d !e :where (Drv d !e)) ((v (Vlm d)) (src int) (n i64) (what str)) -> (pair (Got str) (Vlm d)) !e
+    (let-ok (xs v (download-all v (list (cons src n)) what)) (cons (car xs) v)))
+
+  ;;; ---- VLM lifecycle ----
+
+  (def- (caps-of d !e :where (Drv d !e)) ((cx (Cx d)) (ord i64)) -> (pair (Got VlmCaps) (Cx d)) !e
+    (let* ((ok (in-range ord 0 2147483647))
+           ((i (pair CuRet (Cx d))) (if ok (step cx (Init)) (cons (make-curet 101 0 0 "") cx)))
+           ((g (pair CuRet (Cx d))) (if (fx= (rc-of (car i)) 0) (step (cdr i) (DevGet ord)) i))
+           (dev (small (curet-val (car g))))
+           (no (lambda ((cx (Cx d)) (msg str)) -> (pair (Got VlmCaps) (Cx d))
+                 (cons
+                   (if (fx= (cx-dead cx) 0) (make-fault -1 0 msg) (make-fault -200 0 (cat "CUDA context lost: " msg)))
+                   cx))))
+      (if (or (fx< dev 0) (not (fx= (rc-of (car g)) 0)))
+          (no (cdr g) "invalid CUDA device")
+          (let* ((a (step (cdr g) (DevAttr 75 dev))) (b (step (cdr a) (DevAttr 76 dev)))
+                 (m (step (cdr b) (DevAttr 16 dev))) (o (step (cdr m) (DevAttr 97 dev)))
+                 (t1 (step (cdr o) (DevMem dev))) (l (step (cdr t1) (LtVersion))) (maj (small (curet-val (car a))))
+                 (min (small (curet-val (car b)))) (hop (and (= maj 9) (= min 0))) (lt (small (curet-val (car l)))))
+            (if (and (fx= (rc-of (car a)) 0) (fx= (rc-of (car b)) 0) (fx= (rc-of (car m)) 0)
+                     (fx= (rc-of (car o)) 0) (fx= (rc-of (car t1)) 0) (fx= (rc-of (car l)) 0))
+                (cons (make-vlmcaps ord dev maj min (small (curet-val (car m))) (small (curet-val (car o)))
+                                    (curet-val (car t1)) lt (and hop (>= lt 120900)) hop)
+                      (cdr l))
+                (no (cdr l) "failed to query device attrs"))))))
+
+  (def- vlm-policy () -> Policy (make-policy 8 8 3 512 nil nil t))
+  (def- (new-cx d) ((x d) (p Policy) (wsb i64)) -> (Cx d) (make-cx x 0 0 wsb (map) (map) p nil 0))
+
+  ;; Capabilities of CUDA device ord.
+  (def (vlm-query-caps d !e :where (Drv d !e)) ((x d) (ord i64)) -> (pair (Got VlmCaps) d) !e
+    (let ((r (caps-of (new-cx x (vlm-policy) 0) ord))) (cons (car r) (cx-drv (cdr r)))))
+
+  (def- no-caps () -> VlmCaps (make-vlmcaps 0 0 0 0 0 0 0 0 nil nil))
+  ;; An engine owning nothing: what a failed create returns, so the driver state survives.
+  (def- (closed d) ((cx (Cx d)) (g VlmCfg)) -> (Vlm d)
+    (make-vlm cx g (make-vlmplan 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (vlm-carve g 0) (no-caps) 0 0 0 0 0 nil 0 nil t
+              (not (fx= (cx-dead cx) 0)) nil 0 0 nil nil (map) nil 0 nil -1 151655 151656))
+
+
+  ;; Creates an engine on CUDA device ord with a static arena. want, when given, must equal the plan computed for g. The
+  ;; caller's current context is restored. On failure the fault comes with an engine that owns nothing.
+  (def (vlm-create d !e :where (Drv d !e)) ((x d) (ord i64) (g VlmCfg) (want (? VlmPlan))) ->
+      (pair (? Fault) (Vlm d)) !e
+    (let* ((cx (new-cx x (vlm-policy) 67108864)) (plan (vlm-arena-plan g))
+           (no (lambda ((code i64) (msg str)) -> (pair (? Fault) (Vlm d))
+                 (cons (make-fault code 0 msg) (closed cx g)))))
+      (cond ((null plan) (no -1 "invalid VLM configuration"))
+            ((not (fx= (vlmcfg-prec g) 0)) (no -6 "the engine runs BF16 only"))
+            ((and (not (null want)) (not (equal plan want))) (no -1 "expected VlmPlan mismatch"))
+            (t (let* ((r (caps-of cx ord)) (k (car r)) (z (closed (cdr r) g)))
+                 (cond ((fault-p k) (cons k z))
+                       ((not (or (and (fx= (vlmcaps-major k) 8) (fx= (vlmcaps-minor k) 0)) (vlmcaps-fa3 k)))
+                        (cons (make-fault -6 0 "unsupported SM architecture") z))
+                       (t (create-on z k plan))))))))
+
+  (def- (create-on d !e :where (Drv d !e)) ((z (Vlm d)) (k VlmCaps) (plan VlmPlan)) -> (pair (? Fault) (Vlm d)) !e
+    (let-call (prev z (vstep z (CtxGet)))
+              (if (not (fx= (rc-of prev) 0))
+                  (vbroken z "cuCtxGetCurrent failed")
+                  (let-call (pr z (vstep z (PrimRetain (vlmcaps-dev k))))
+                            (let-call (pu z (if (= (val-of pr) 0) (cons pr z) (vstep z (CtxPush (curet-val pr)))))
+                                      (if (or (= (val-of pr) 0) (not (fx= (rc-of pu) 0)))
+                                          (let-call (_ z
+                                                       (if (fx= (rc-of pr) 0)
+                                                           (vstep z (PrimRelease (vlmcaps-dev k)))
+                                                           (cons pr z)))
+                                                    (vbroken z "primary context retain/push failed"))
+                                          (let-call (n z (vstep z (Nonce)))
+                                                    (let* ((g (vlm-cfg z))
+                                                           (pages (if (fx= (vlmcfg-fam g) 0)
+                                                                      (count-up 0 (vlmcfg-mpages g))
+                                                                      nil))
+                                                           (v (-> z (vlm-with-caps k) (vlm-with-plan plan)
+                                                                  (vlm-with-poison nil) (vlm-with-ctx (curet-val pr))
+                                                                  (vlm-with-prim t) (vlm-with-free pages)
+                                                                  (vlm-with-id (val-of n))))
+                                                           ((r (pair (? Fault) (Vlm d)))
+                                                            (if (> (vlm-id v) 0) (init-gpu v)
+                                                              (cons (vf v -101 "no engine number") v))))
+                                                      (finish-create (cdr r) (car r) (curet-val prev))))))))))
+
+  ;; Restores the caller's context after initialization and tears a failed engine down.
+  (def- (finish-create d !e :where (Drv d !e)) ((v (Vlm d)) (f (? Fault)) (prev int)) -> (pair (? Fault) (Vlm d)) !e
+    (let-call
+      (a v (vstep v (CtxPop)))
+      (let-call
+        (b v (vstep v (CtxSet prev)))
+        (let ((back (and (fx= (rc-of a) 0) (fx= (rc-of b) 0))) (dma (if (vlm-quar v) 1 0)))
+          (cond
+            ((and back (null f) (fx= (cx-dead (vlm-cx v)) 0)) (cons nil v))
+            ;; A failed pop left the engine's context on the caller's stack: never free or release from under
+            ;; it; the engine is quarantined instead, with DMA at the device in doubt.
+            ((not (fx= (rc-of a) 0))
+             (cons (cond
+                     ((or (vlm-lost v) (not (fx= (cx-dead (vlm-cx v)) 0)))
+                      (make-fault -200 1 "context lost during create"))
+                     ((fault-p f) (make-fault (fault-code f) 1 (fault-msg f)))
+                     (t (make-fault -101 1 "failed to restore caller CUDA context")))
+                   (-> v (vlm-with-poison t) (vlm-with-quar t))))
+            ;; An ordinary failure left the context usable, so once the stream drains what was allocated can be
+            ;; freed. A drain that fails during cleanup makes the fault about work the device may still do.
+            (t
+             (let-call (g v (destroyed (vlm-with-poison v nil)))
+               (let ((dma (if (and (fault-p g) (fx= (fault-dma g) 1)) 1 dma)))
+                 (cons (cond
+                         ((vlm-lost v) (make-fault -200 dma "context lost during create"))
+                         ((fault-p f)
+                          (if (and (fault-p g) (fx= (fault-dma g) 1))
+                            (make-fault (fault-code f) 1 (fault-msg f)) f))
+                         (t (make-fault -101 dma "failed to restore caller CUDA context")))
+                       v)))))))))
+
+  ;; Allocates one object of a new engine, recording it so teardown finds it even if a later step fails.
+  (def- (init-gpu d !e :where (Drv d !e)) ((v (Vlm d))) -> (pair (? Fault) (Vlm d)) !e
+    (let* ((p (vlm-plan v)) (a (vstep v (StreamNew))) ((v (Vlm d)) (vlm-with-stream (cdr a) (val-of (car a))))
+           (b (vstep v (LtNew))) ((v (Vlm d)) (vlm-with-cx (cdr b) (cx-with-lt (vlm-cx (cdr b)) (val-of (car b)))))
+           (s1 (vstep v (MemAlloc (vlmplan-slab p)))) ((v (Vlm d)) (vlm-with-base (cdr s1) (val-of (car s1))))
+           (w (vstep v (MemAlloc (vlmplan-ws p)))) ((v (Vlm d)) (vlm-with-ws (cdr w) (val-of (car w))))
+           (h (vstep v (HostAlloc (vlmplan-stage p)))) ((v (Vlm d)) (vlm-with-stage (cdr h) (val-of (car h))))
+           ((v (Vlm d))
+            (-> v (vlm-with-cx (cx-with-ws (vlm-cx v) (vlm-ws v)))
+                (vlm-with-slab (vlm-carve (vlm-cfg v) (vlm-base v))))))
+      (cond ((or (= (vlm-stream v) 0) (= (cx-lt (vlm-cx v)) 0) (= (vlm-base v) 0) (= (vlm-ws v) 0)
+                 (= (vlm-stage v) 0))
+             (cons (make-fault -101 0 "device or staging allocation failed") v))
+            (t (let-nil (v (load-modules v))
+                        (let-nil (v (run-drained v (list (Fill (vlm-base v) 0 (vlmplan-slab p))) "init_slab_zero"))
+                                 (if (fx= (vlmcfg-fam (vlm-cfg v)) 1)
+                                     (cons nil v)
+                                     (let ((g (vlm-cfg v)) (m (slab-at (vlm-slab v))))
+                                       (let-nil (v (upload v (region m "rope3d")
+                                                           (rope-table (vlmcfg-mrope g) 64 1000000.0 128.0)
+                                                           "init_rope3d"))
+                                                (let-nil (v (upload v (region m "rope2d")
+                                                                    (rope-table (vlmcfg-mgrid g) 20 10000.0 40.0)
+                                                                    "init_rope2d"))
+                                                         (capture-graphs v
+                                                                         (graph-sizes (list 1 2 4 8)
+                                                                                      (vlmcfg-mbatch g)))))))))))))
+
+  (def- (load-modules d !e :where (Drv d !e)) ((v (Vlm d))) -> (pair (? Fault) (Vlm d)) !e
+    (let-call (a v (vstep v (ModLoad (vptx/vlm-sm80-ptx-str))))
+      (let* ((v (add-module v 'sm80 (val-of a))))
+        (cond
+          ((= (val-of a) 0) (cons (make-fault -101 0 "PTX module load failed") v))
+          ((not (vlmcaps-fa3 (vlm-caps v))) (cons nil v))
+          (t
+           (let-call (b v (vstep v (ModLoad (vptx/vlm-sm90-ptx-str))))
+             (cons (if (= (val-of b) 0) (make-fault -101 0 "PTX module load failed") nil)
+                   (add-module v 'sm90 (val-of b)))))))))
+  (def- (add-module d) ((v (Vlm d)) (k sym) (h int)) -> (Vlm d)
+    (if (= h 0) v (vlm-with-cx v (cx-with-mods (vlm-cx v) (put (cx-mods (vlm-cx v)) k h)))))
+
+
+  (def- (capture-graphs d !e :where (Drv d !e)) ((v (Vlm d)) (sizes (list i64))) -> (pair (? Fault) (Vlm d)) !e
+    (if (null sizes)
+      (cons nil v)
+      (let* ((r (capture (vlm-cx v) (decode-prog (vlm-cfg v) (vlm-slab v) (car sizes)) (vlm-stream v) 1)) (ge (car r))
+             (v (vlm-with-cx v (cdr r))))
+        (if (= ge 0)
+          (abort-gpu v "decode graph capture")
+          (let-call (rc v
+                        (vsteps (vlm-with-graphs v (cons (cons (car sizes) ge) (vlm-graphs v)))
+                                (list (GraphUpload ge (vlm-stream v)))))
+            (if (fx= rc 0) (let-nil (v (drain v "decode graph upload")) (capture-graphs v (cdr sizes)))
+              (abort-gpu v "decode graph upload")))))))
+
+  ;; Records a program into an executable graph, returning its handle or 0. Nothing it creates on the way survives, and
+  ;; a template that cannot be destroyed fails the capture.
+  (def- (capture d !e :where (Drv d !e)) ((cx (Cx d)) (prog (list Cmd)) (st int) (mode i64)) -> (pair int (Cx d)) !e
+    (let-call (b cx (step cx (GraphBegin st mode)))
+      (if (not (fx= (rc-of b) 0))
+        (cons 0 cx)
+        (let* ((r (exec-prog (cx-with-capturing cx t) prog st)) (e (step (cx-with-capturing (cdr r) nil) (GraphEnd st)))
+               (g (val-of (car e))) (ok (and (fx= (car r) 0) (> g 0))) (none (make-curet 0 0 0 ""))
+               ((i (pair CuRet (Cx d))) (if ok (step (cdr e) (GraphInst g)) (cons none (cdr e))))
+               ((x (pair CuRet (Cx d))) (if (> g 0) (step (cdr i) (GraphDel g)) (cons none (cdr i))))
+               (ge (val-of (car i))))
+          (if (or (= ge 0) (fx= (rc-of (car x)) 0)) (cons ge (cdr x)) (cons 0 (cdr (step (cdr x) (ExecDel ge)))))))))
+
+  (def- exec-dels ((xs (list (pair i64 int))) (acc (list Op))) -> (list Op)
+    (if (null xs) acc (exec-dels (cdr xs) (cons (ExecDel (cdr (car xs))) acc))))
+  (def- unload-ops ((ks (list sym)) (m (map sym int)) (acc (list Op))) -> (list Op)
+    (if (null ks) acc (unload-ops (cdr ks) m (cons (ModUnload (get-or m (car ks) 0)) acc))))
+  (def- when-set ((p int) (o Op)) -> (list Op) (if (= p 0) nil (list o)))
+
+  ;; Releases everything the engine owns and returns it closed, with a Fault when anything may be left. The stream must
+  ;; drain first: what the device may still use is never freed, and neither is the context that holds it. A poisoned, lost or quarantined engine only drops its records, without a driver call.
+  (def- (destroyed d !e :where (Drv d !e)) ((v (Vlm d))) -> (pair (? Fault) (Vlm d)) !e
+    (if (or (vlm-poison v) (vlm-lost v) (vlm-quar v) (not (vlm-prim v)) (not (fx= (cx-dead (vlm-cx v)) 0)))
+        (cons (if (vlm-prim v) (unready v nil) nil) (closed (vlm-cx v) (vlm-cfg v)))
+        (let* ((g (vstep v (CtxGet))) (push (not (= (val-of (car g)) (vlm-ctx v))))
+               ((p (pair CuRet (Vlm d)))
+                (if (and push (fx= (rc-of (car g)) 0)) (vstep (cdr g) (CtxPush (vlm-ctx v))) g))
+               (pop (if push (list (CtxPop)) nil)) (st (vlm-stream v)))
+          (if (not (fx= (rc-of (car p)) 0))
+            (closing (vlm-cx (cdr p)) (vlm-cfg v) -101 1 "CUDA context bind failed; memory kept")
+            (let ((w (release (vlm-cx (cdr p)) (when-set st (StreamSync st)) 0)))
+              (if (not (fx= (car w) 0))
+                (closing (cdr (release (cdr w) pop 0)) (vlm-cfg v) -101 1 "stream drain failed; memory kept")
+                (let* ((q (drop-plans (cdr w))) (cx (cdr q)) (lt (cx-lt cx)) (mods (cx-mods cx))
+                       (ops (append (exec-dels (vlm-graphs v) nil) (unload-ops (map-keys mods) mods nil)
+                                    (when-set lt (LtDel lt)) (when-set st (StreamDel st))
+                                    (when-set (vlm-ws v) (MemFree (vlm-ws v)))
+                                    (when-set (vlm-base v) (MemFree (vlm-base v)))
+                                    (when-set (vlm-stage v) (HostFree (vlm-stage v))) pop
+                                    (list (PrimRelease (vlmcaps-dev (vlm-caps v))))))
+                       (r (release cx ops (car q))))
+                  (if (fx= (car r) 0) (cons nil (closed (cdr r) (vlm-cfg v)))
+                    (closing (cdr r) (vlm-cfg v) -101 0
+                             (cat "releasing engine resources failed with code " (str (car r))))))))))))
+
+  ;; A closed engine and why its destruction left something behind.
+  (def- (closing d) ((cx (Cx d)) (g VlmCfg) (code i64) (dma i64) (msg str)) -> (pair (? Fault) (Vlm d))
+    (cons (make-fault (if (fx= (cx-dead cx) 0) code -200) dma msg) (closed cx g)))
+
+  ;; Destroys an engine and returns the driver, with a Fault when something could not be released.
+  (def (vlm-destroy d !e :where (Drv d !e)) ((v (Vlm d))) -> (pair (? Fault) d) !e
+    (let ((r (destroyed v))) (cons (car r) (cx-drv (vlm-cx (cdr r))))))
+
+  ;; Fault for an engine that cannot serve calls, or nil.
+  (def- (unready d) ((v (Vlm d)) (weights bool)) -> (? Fault)
+    (cond ((vlm-lost v) (vf v -200 "engine context lost")) ((vlm-poison v) (vf v -100 "engine poisoned"))
+      ((and weights (not (vlm-loaded v))) (vf v -4 "weights not loaded")) (t nil)))
+
+  ;; Makes the engine's context current. The result says whether it was pushed, and so must be popped.
+  (def- (enter d !e :where (Drv d !e)) ((v (Vlm d)) (weights bool)) -> (pair (Got bool) (Vlm d)) !e
+    (let ((f (unready v weights)))
+      (if (not (null f))
+        (cons f v)
+        (let-call (g v (vstep v (CtxGet)))
+          (cond
+            ((not (fx= (rc-of g) 0)) (vbroken v "CUDA context bind failed"))
+            ((= (curet-val g) (vlm-ctx v)) (cons nil v))
+            (t
+             (let-call (p v (vstep v (CtxPush (vlm-ctx v))))
+               (if (fx= (rc-of p) 0) (cons t v) (vbroken v "CUDA context bind failed")))))))))
+  ;; Pops the context if enter pushed it. A call during which the context was lost fails with -200 whatever it found,
+  ;; and a failed pop overrides any other result.
+  (def- (leave a d !e :where (Drv d !e)) ((pushed bool) (r (pair a (Vlm d)))) -> (pair (Got a) (Vlm d)) !e
+    (let-call (p v (if pushed (vstep (cdr r) (CtxPop)) (cons (make-curet 0 0 0 "") (cdr r))))
+      (let ((x (car r)))
+        (cond
+          ((not (fx= (cx-dead (vlm-cx v)) 0))
+           (let ((w (vlm-with-lost v t)))
+             (cons (vf w -200 (cat "CUDA context lost" (if (fault-p x) (cat ": " (fault-msg x)) ""))) w)))
+          ((fx= (rc-of p) 0) (cons x v))
+          (t (vbroken v "cuCtxPopCurrent failed; engine poisoned"))))))
+
+  ;; Waits for all submitted work.
+  (def (vlm-sync d !e :where (Drv d !e)) ((v (Vlm d))) -> (pair (? Fault) (Vlm d)) !e
+    (let-ok (p v (enter v nil)) (leaving (? Fault) p (drain v "vlm_sync"))))
+
+  (struct VlmVram (slab int) (ws int) (stage int) (free int) (total int))
+  ;; VRAM use in bytes: slab, GEMM workspace, staging, and what the device has free and in total.
+  (def (vlm-vram d !e :where (Drv d !e)) ((v (Vlm d))) -> (pair (Got VlmVram) (Vlm d)) !e
+    (let-ok (p v (enter v nil))
+      (leaving (Got VlmVram) p
+        (let-call (m v (vstep v (MemInfo)))
+          (let ((k (vlm-plan v)))
+            (if (fx= (rc-of m) 0)
+              (cons (make-vlmvram (vlmplan-slab k) (vlmplan-ws k) (vlmplan-stage k) (curet-val m) (curet-aux m)) v)
+              (vbroken v "cuMemGetInfo failed")))))))
+
+  ;;; ---- VLM weights ----
+
+  ;; A tensor the caller expects: its name, shard index, dtype, absolute file offset, byte length and shape.
+  (struct TensorSpec (name str) (shard i64) (dtype str) (off int) (len int) (shape (list i64)))
+  ;; An explicit checkpoint: shard paths, tensors to verify (possibly none), and the special token ids.
+  (struct VlmManifest (shards (list str)) (tensors (list TensorSpec)) (eos (list i64)) (pad i64) (img i64) (vid i64))
+
+  (def- vlm-codes () -> StCodes (make-stcodes -8 -1 -2 -1 -1 67108864 t))
+
+  (def- (open-all d !e :where (Drv d !e)) ((cx (Cx d)) (k StCodes) (ar Archive) (paths (list str))) ->
+    (pair (pair (? Fault) Archive) (Cx d)) !e
+    (if (null paths)
+      (cons (cons nil ar) cx)
+      (let ((r (open-shard cx k ar (car paths))))
+        (if (null (car (car r))) (open-all (cdr r) k (cdr (car r)) (cdr paths)) r))))
+
+  ;; Checks the caller's tensor list against the shards.
+  (def- specs-fault ((xs (list TensorSpec)) (paths (vec str)) (ar Archive) (fds (vec int))) -> (? Fault)
+    (if (null xs)
+      nil
+      (let* ((x (car xs)) (e (get (archive-tensors ar) (tensorspec-name x))) (i (tensorspec-shard x)))
+        (if (and (not (null e)) (in-range i 0 (fx- (len fds) 1)) (= (tensor-fd e) (at fds i))
+                 (equal (tensor-dtype e) (tensorspec-dtype x))
+                 (= (tensor-off e) (tensorspec-off x)) (= (tensor-len e) (tensorspec-len x))
+                 (equal (tensor-shape e) (tensorspec-shape x)))
+          (specs-fault (cdr xs) paths ar fds)
+          (make-fault -1 0 (cat "manifest spec mismatch for " (tensorspec-name x)))))))
+
+
+  ;; Streams one tensor through staging in 32 MiB pieces, converting to BF16, zero-padding rows and refusing non-finite
+  ;; values. rows is how many rows of rb source bytes are left from row i.
+  (def- (stream-tensor d !e :where (Drv d !e))
+      ((v (Vlm d)) (x Tensor) (l Load) (i i64) (rows i64) (rb i64) (stride i64)) -> (pair (? Fault) (Vlm d)) !e
+    (if (fx>= i rows)
+        (cons nil v)
+        (let* ((most (fx/ 33554432 (if (fx> rb stride) rb stride))) (n (if (fx< (fx- rows i) most) (fx- rows i) most))
+               (r (read-tensor (vlm-cx v) x (fx* i rb) (fx* n rb))) (raw (car r)) (v (vlm-with-cx v (cdr r))))
+          (if (null raw)
+              (cons (vf v -8 (cat "short read of " (load-name l))) v)
+              (let* ((b (bf16-of raw (tensor-dtype x))) (w (fx/ (len b) n)))
+                (if (not (bf16-finite-p b))
+                    (cons (vf v -7 (cat "nonfinite weight in " (load-name l))) v)
+                    (let-nil (v (upload v (+ (load-dst l) (fx* i stride))
+                                        (if (fx= w stride) b (pad-row b 0 w (zeros (fx- stride w)) nil))
+                                        "weight_upload"))
+                             (stream-tensor v x l (fx+ i n) rows rb stride))))))))
+
+  (def- (load-one d !e :where (Drv d !e)) ((v (Vlm d)) (ar Archive) (l Load)) -> (pair (? Fault) (Vlm d)) !e
+    (let* ((x (get (archive-tensors ar) (load-name l))) (dt (if (null x) "" (tensor-dtype x)))
+           (n (product (load-shape l) 1)))
+      (cond ((null x) (cons (vf v -1 (cat "missing tensor " (load-name l))) v))
+            ((or (not (equal (tensor-shape x) (load-shape l))) (not (or (equal dt "BF16") (equal dt "F32"))))
+             (cons (vf v -1 (cat "tensor dtype or shape mismatch for " (load-name l))) v))
+            (t ;; Unpadded tensors stream as one-element rows, padded ones as real rows.
+               (let ((e (if (equal dt "F32") 4 2)) (c (load-cols l)) (rows (car (load-shape l))))
+                 (if (fx= c 0)
+                     (stream-tensor v x l 0 n e 2)
+                     (stream-tensor v x l 0 rows (fx* e (fx/ n rows)) (fx* 2 c))))))))
+  (def- (load-each d !e :where (Drv d !e)) ((v (Vlm d)) (ar Archive) (ls (list Load))) -> (pair (? Fault) (Vlm d)) !e
+    (if (null ls) (cons nil v) (let-nil (v (load-one v ar (car ls))) (load-each v ar (cdr ls)))))
+
+  ;; Forgets the previous checkpoint: its generation, visual buffer and loaded flag.
+  (def- (retire d) ((v (Vlm d))) -> (Vlm d)
+    (-> v (vlm-with-gen (fx+ 1 (vlm-gen v))) (vlm-with-man nil) (vlm-with-loaded nil)))
+
+  (def- (load-paths d !e :where (Drv d !e)) ((v (Vlm d)) (paths (list str)) (specs (list TensorSpec))) ->
+    (pair (? Fault) (Vlm d)) !e
+    (let* ((o (open-all (vlm-cx v) (vlm-codes) (no-archive) paths)) (ar (cdr (car o))) (v (vlm-with-cx v (cdr o)))
+           (f (if (null (car (car o))) (specs-fault specs (apply vec paths) ar (apply vec (reverse (archive-fds ar))))
+                (car (car o))))
+           ((r (pair (? Fault) (Vlm d))) (if (null f) (load-weights v ar) (cons f v))))
+      (cons (car r) (vlm-with-cx (cdr r) (close-archive (vlm-cx (cdr r)) ar)))))
+  (def- (load-weights d !e :where (Drv d !e)) ((v (Vlm d)) (ar Archive)) -> (pair (? Fault) (Vlm d)) !e
+    (let-nil (v (run-drained v (vlm-pad-fills (vlm-cfg v) (vlm-slab v) 0 nil) "gu_zero_pad"))
+      (let-nil (v (load-each v ar (vlm-loads (vlm-cfg v) (vlm-slab v)))) (cons nil (vlm-with-loaded v t)))))
+
+  (def- ids-ok ((xs (list i64)) (n i64)) -> bool
+    (or (null xs) (and (in-range (car xs) 0 (fx- n 1)) (ids-ok (cdr xs) n))))
+
+  ;; Loads a checkpoint from an explicit manifest. No sequence may be live. A failure leaves the engine without weights.
+  (def (vlm-load-shards d !e :where (Drv d !e)) ((v (Vlm d)) (m VlmManifest)) -> (pair (? Fault) (Vlm d)) !e
+    (let* ((g (vlm-cfg v)) (n (vlmcfg-vocab g)) (eos (vlmmanifest-eos m)) (img (vlmmanifest-img m))
+           (vid (vlmmanifest-vid m)))
+      (cond ((not (null (unready v nil))) (cons (unready v nil) v))
+            ((null (vlmmanifest-shards m)) (cons (vf v -1 "no shards in manifest") v))
+            ((not (fx= (len (vlm-seqs v)) 0)) (cons (vf v -3 "active sequences exist") v))
+            ((and (fx= (vlmcfg-fam g) 0)
+                  (not (and (in-range (length eos) 1 8) (ids-ok eos n) (ids-ok (list (vlmmanifest-pad m) img vid) n)
+                            (not (fx= img vid)))))
+             (cons (vf v -1 "invalid manifest token ids") v))
+            (t (let-ok (p v (enter v nil))
+                       (leaving (? Fault) p
+                                (load-paths (-> (retire v) (vlm-with-eos eos) (vlm-with-pad (vlmmanifest-pad m))
+                                                (vlm-with-img img) (vlm-with-vid vid))
+                                            (vlmmanifest-shards m) (vlmmanifest-tensors m))))))))
+
+  ;; End-of-sequence ids and the pad id of a generation_config.json, or nil when either is missing or out of range.
+  (def- generation-ids ((text str) (vocab i64)) -> (? (pair (list i64) i64))
+    (let ((r (j/decode text)))
+      (if (or (not (eq (car r) 'ok)) (not (mapp (cdr r))))
+        nil
+        (let* ((e (get (cdr r) "eos_token_id")) (p (get (cdr r) "pad_token_id"))
+               (xs (cond ((fixnump e) (list e)) ((vecp e) (fix-list e 0 nil)) (t nil))))
+          (if (and (fixnump p) (in-range p 0 (fx- vocab 1)) (in-range (length xs) 1 8) (ids-ok xs vocab)) (cons xs p)
+            nil)))))
+  (def- fix-list ((v (vec any)) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i (len v)) (reverse acc) (let ((x (at v i))) (if (fixnump x) (fix-list v (fx+ i 1) (cons x acc)) nil))))
+
+  (def- shards-of ((dir str) (names (list str)) (acc (list str))) -> (list str)
+    (cond ((null names) (s/sort-strings acc))
+      ((and (fx> (len (car names)) 12) (s/ends-with (car names) ".safetensors"))
+       (shards-of dir (cdr names) (cons (cat dir "/" (car names)) acc)))
+      (t (shards-of dir (cdr names) acc))))
+
+  ;; Loads every shard of a model directory. Qwen models also need generation_config.json for their stop tokens.
+  (def (vlm-load-dir d !e :where (Drv d !e)) ((v (Vlm d)) (dir str)) -> (pair (? Fault) (Vlm d)) !e
+    (cond
+      ((not (null (unready v nil))) (cons (unready v nil) v))
+      ((equal dir "") (cons (vf v -1 "empty model directory") v))
+      ((not (fx= (len (vlm-seqs v)) 0)) (cons (vf v -3 "active sequences exist") v))
+      (t (let-ok (p v (enter v nil))
+           (leaving (? Fault) p
+             (load-dir (-> (retire v) (vlm-with-eos nil) (vlm-with-pad -1) (vlm-with-img 151655) (vlm-with-vid 151656))
+                       dir))))))
+  (def- (load-dir d !e :where (Drv d !e)) ((v (Vlm d)) (dir str)) -> (pair (? Fault) (Vlm d)) !e
+    (let* ((qwen (fx= (vlmcfg-fam (vlm-cfg v)) 0)) ((none (or str i64)) "")
+           ((t1 (pair (or str i64) (Cx d)))
+            (if qwen (read-text (vlm-cx v) (cat dir "/generation_config.json") 1048576) (cons none (vlm-cx v))))
+           (text (car t1)) (ids (if (and qwen (stringp text)) (generation-ids text (vlmcfg-vocab (vlm-cfg v))) nil))
+           (l (vstep (vlm-with-cx v (cdr t1)) (DirList dir)))
+           (v (cdr l)) (shards (shards-of dir (s/split-char (curet-bytes (car l)) "\n") nil)))
+      (cond
+        ((not (stringp text)) (cons (vf v -1 "required generation_config.json missing or unreadable") v))
+        ((and qwen (null ids)) (cons (vf v -1 "invalid generation_config.json") v))
+        ((not (fx= (rc-of (car l)) 0)) (cons (vf v -8 "cannot open model_dir") v))
+        ((null shards) (cons (vf v -8 "no .safetensors shards in model_dir") v))
+        ((null ids) (load-paths v shards nil))
+        (t (load-paths (-> v (vlm-with-eos (car ids)) (vlm-with-pad (cdr ids))) shards nil)))))
+
+  ;;; ---- VLM sequences ----
+
+  (def- free-slot ((m (map i64 Seq)) (i i64)) -> i64 (cond ((fx>= i 64) -1) ((has m i) (free-slot m (fx+ i 1))) (t i)))
+
+  ;; Starts a sequence holding up to slots tokens, reserving all its KV pages now so decoding can never run out.
+  (def (vlm-seq-alloc d) ((v (Vlm d)) (slots i64) (seed int)) -> (pair (Got Handle) (Vlm d))
+    (let* ((f (unready v nil)) (g (vlm-cfg v)) (need (fx/ (fx+ slots 15) 16)) (i (free-slot (vlm-seqs v) 0)))
+      (cond
+        ((not (null f)) (cons f v))
+        ((or (fx<= slots 0) (not (fx= (vlmcfg-fam g) 0))) (cons (vf v -1 "invalid sequence request") v))
+        ((fx> slots (vlmcfg-mrope g)) (cons (vf v -2 "max_slots exceeds max_rope_pos") v))
+        ((or (fx< i 0) (fx> need (length (vlm-free v))))
+         (cons (vf v -5 (if (fx< i 0) "max sequences reached" "OOM KV pages")) v))
+        (t
+         (let ((p (take-pages (vlm-free v) need nil)) (n (fx+ 1 (vlm-seq-gen v))))
+           (cons (make-handle (vlm-id v) n i)
+                 (-> v (vlm-with-free (cdr p)) (vlm-with-seq-gen n)
+                     (vlm-with-seqs (put (vlm-seqs v) i
+                                         (make-seq n slots (car p) 0 0 nil 0 0 (u64-and seed 18446744073709551615) 0
+                                                   nil))))))))))
+
+  ;; The live sequence a handle names, or nil when it is stale or foreign or the engine is poisoned. Checkpoints only
+  ;; load with no sequence live, so a live one always belongs to the current checkpoint.
+  (def (vlm-seq d) ((v (Vlm d)) (h Handle)) -> (? Seq)
+    (let ((q (get (vlm-seqs v) (handle-slot h))))
+      (if (and (not (null q)) (null (unready v nil)) (= (handle-engine h) (vlm-id v)) (fx= (seq-gen q) (handle-gen h)))
+        q
+        nil)))
+
+  ;; Ends a sequence, faulted or not, and returns its pages. A poisoned engine refuses it like any other call.
+  (def (vlm-seq-free d) ((v (Vlm d)) (h Handle)) -> (pair (? Fault) (Vlm d))
+    (let ((f (unready v nil)) (q (vlm-seq v h)))
+      (if (null q)
+        (cons (if (null f) (vf v -1 "invalid/foreign seq handle") f) v)
+        (cons nil
+              (-> v (vlm-with-free (give-pages (vlm-free v) (seq-pages q)))
+                  (vlm-with-seqs (del (vlm-seqs v) (handle-slot h))))))))
+
+  ;;; ---- Caller memory ----
+
+  (def- (attr d !e :where (Drv d !e)) ((v (Vlm d)) (a i64) (p int)) -> (pair CuRet (Vlm d)) !e (vstep v (PtrAttr a p)))
+  ;; True for a query result that is neither success nor "not applicable".
+  (def- query-broke ((r CuRet) (soft bool)) -> bool (let ((c (rc-of r))) (not (or (fx= c 0) (and soft (fx= c 1))))))
+
+  ;; Every mapped segment and granule of a reserved range must be readable and writable from the device.
+  (def- (vmm-ok d !e :where (Drv d !e)) ((v (Vlm d)) (p int) (end int) (gran int)) -> (pair (? Fault) (Vlm d)) !e
+    (if (>= p end)
+      (cons nil v)
+      (let-call (b v (attr v 11 p))
+        (let-call (n v (attr v 12 p))
+          (let ((top (+ (curet-val b) (curet-val n))))
+            (cond
+              ((or (sticky-p (rc-of b)) (sticky-p (rc-of n)))
+               (vbroken v "span range query failed"))
+              ((or (not (fx= (rc-of b) 0)) (not (fx= (rc-of n) 0)) (< p (curet-val b)) (<= top p))
+               (cons (vf v -2 "VMM span unmapped or non-progressing") v))
+              (t
+               (let-call (a v (vstep v (VmmAccess (vlmcaps-ord (vlm-caps v)) p)))
+                 (cond
+                   ((sticky-p (rc-of a)) (vbroken v "cuMemGetAccess failed"))
+                   ((not (and (fx= (rc-of a) 0) (= (curet-val a) 3)))
+                    (cons (vf v -1 "VMM input span lacks READWRITE") v))
+                   (t (let ((next (* (+ (/ p gran) 1) gran)))
+                        (vmm-ok v (if (< next top) next top) end gran))))))))))))
+
+  ;; Checks that caller memory of n bytes is ours to use: right device and context, one allocation, one pool with
+  ;; access, or for inputs a mapped reservation. A bad span is refused without harming the engine.
+  (def- (span-ok d !e :where (Drv d !e)) ((v (Vlm d)) (x Dev) (n int) (write bool)) -> (pair (? Fault) (Vlm d)) !e
+    (let ((p (dev-addr x)) (ord (vlmcaps-ord (vlm-caps v))))
+      (cond
+        ((> n (dev-cap x)) (cons (vf v -2 "span capacity < required bytes") v))
+        ((= n 0) (cons nil v))
+        ((or (<= p 0) (not (= (* 16 (/ p 16)) p)) (> n (- 18446744073709551616 p)))
+         (cons (vf v -1 "null, wrapping or misaligned span pointer") v))
+        (t
+         (let-call (ty v (attr v 2 p))
+           (let-call (od v (attr v 9 p))
+             (let-call (mg v (attr v 8 p))
+               (cond
+                 ((or (sticky-p (rc-of ty)) (sticky-p (rc-of od)) (sticky-p (rc-of mg)))
+                  (vbroken v "span query failed"))
+                 ((not (and (fx= (rc-of ty) 0) (= (curet-val ty) 2) (fx= (rc-of od) 0) (= (curet-val od) ord)))
+                  (cons (vf v -1 "device span not on engine device") v))
+                 ((not (and (fx= (rc-of mg) 0) (= (curet-val mg) 0)))
+                  (cons (vf v -1 "managed or invalid device pointer") v))
+                 (t (owner-ok v p n ord write))))))))))
+  (def- (owner-ok d !e :where (Drv d !e)) ((v (Vlm d)) (p int) (n int) (ord i64) (write bool)) ->
+      (pair (? Fault) (Vlm d)) !e
+    (let-call (cr v (attr v 1 p))
+              (let-call (pr v (attr v 17 p))
+                        (cond ((or (query-broke cr t) (query-broke pr t))
+                               (vbroken v "span owner query failed"))
+                              ((> (val-of pr) 0)
+                               (let-call (b v (attr v 11 p))
+                                         (let-call (z v (attr v 12 p))
+                                                   (let-call (a v (vstep v (PoolAccess (curet-val pr) ord)))
+                                                             (cond ((or (sticky-p (rc-of b)) (sticky-p (rc-of z))
+                                                                        (sticky-p (rc-of a)))
+                                                                    (vbroken v "pool query failed"))
+                                                                   ((not (inside b (curet-val z) (rc-of z) p n))
+                                                                    (cons (vf v -2 "pool span exceeds UVA range") v))
+                                                                   ((not (and (fx= (rc-of a) 0) (= (curet-val a) 3)))
+                                                                    (cons (vf v -1 "pool span lacks READWRITE access")
+                                                                          v))
+                                                                   (t (cons nil v)))))))
+                              ((> (val-of cr) 0)
+                               (if (not (= (curet-val cr) (vlm-ctx v)))
+                                   (cons (vf v -1 "device span owned by foreign context") v)
+                                   (let-call (r v (vstep v (AddrRange p)))
+                                             (cond ((sticky-p (rc-of r))
+                                                    (vbroken v "cuMemGetAddressRange failed"))
+                                                   ((not (inside r (curet-aux r) 0 p n))
+                                                    (cons (vf v -2 "device span exceeds backing allocation") v))
+                                                   (t (cons nil v))))))
+                              (write (cons (vf v -6 "writable VMM output spans are unsupported") v))
+                              (t (let-call (g v (vstep v (VmmGran ord)))
+                                           (cond ((sticky-p (rc-of g))
+                                                  (vbroken v "VMM granularity query failed"))
+                                                 ((or (not (fx= (rc-of g) 0)) (<= (curet-val g) 0))
+                                                  (cons (vf v -1 "failed to query VMM granularity") v))
+                                                 (t (vmm-ok v p (+ p n) (curet-val g))))))))))
+  (def- inside ((b CuRet) (size int) (rc2 i64) (p int) (n int)) -> bool
+    (and (fx= (rc-of b) 0) (fx= rc2 0) (>= p (curet-val b)) (<= (+ (- p (curet-val b)) n) size)))
+
+  (def- overlap ((a (? Dev)) (n int) (b (? Dev)) (m int)) -> bool
+    (and (not (null a)) (not (null b)) (> n 0) (> m 0) (< (dev-addr a) (+ (dev-addr b) m))
+         (< (dev-addr b) (+ (dev-addr a) n))))
+  (def- (opt-span d !e :where (Drv d !e)) ((v (Vlm d)) (x (? Dev)) (n int) (write bool)) -> (pair (? Fault) (Vlm d)) !e
+    (if (null x) (cons nil v) (span-ok v x n write)))
+
+  ;; Copies device results to caller memory, or returns them as bytes when there is none.
+  (def- (export-to d !e :where (Drv d !e)) ((v (Vlm d)) (out (? Dev)) (src int) (n i64) (what str)) ->
+    (pair (Got str) (Vlm d)) !e
+    (if (null out)
+      (download v src n what)
+      (let-call (rc v (vsteps v (list (D2D (dev-addr out) src n (vlm-stream v)))))
+        (if (fx= rc 0) (let-nil (v (drain v what)) (cons "" v)) (abort-gpu v what)))))
+
+  ;;; ---- VLM encode ----
+
+  ;; Exact bytes an encode of ms produces, without touching the device.
+  (def (vlm-encode-bytes d) ((v (Vlm d)) (ms (list Media))) -> (or Fault i64)
+    (let* ((g (vlm-cfg v)) (sig (fx= (vlmcfg-fam g) 1)) (f (unready v nil)))
+      (cond
+        ((not (null f)) f)
+        ((not (in-range (length ms) 1 (vlmcfg-mmedia g))) (make-fault -1 0 "media count out of range"))
+        (t
+         (let ((r (if sig (admit-siglip g ms 0 0) (admit-qwen g ms 0 0))))
+           (cond ((fault-p r) r) (sig (fx* (length ms) 2304)) (t (fx* (fx* (fxshr (cdr r) 2) (vlmcfg-lh g)) 2))))))))
+
+  ;; Encodes images or videos whose tightly packed RGB frames are rgb, host bytes or device memory. Qwen embeddings stay
+  ;; in the engine for the next prefill, and the manifest returned names them. want asks for the bytes on the host as well, and out for a copy in device memory. ampere forces the sm_80 attention kernel. A non-finite result is never published.
+  (def (vlm-encode d !e :where (Drv d !e))
+    ((v (Vlm d)) (ms (list Media)) (rgb (or str Dev)) (out (? Dev)) (want bool) (ampere bool))
+    -> (pair (Got VisOut) (Vlm d)) !e
+    (let-ok (p v (enter v t)) (leave p (encode-checked v ms rgb out want ampere))))
+  (def- (encode-checked d !e :where (Drv d !e))
+    ((v (Vlm d)) (ms (list Media)) (rgb (or str Dev)) (out (? Dev)) (want bool) (ampere bool))
+    -> (pair (Got VisOut) (Vlm d)) !e
+    (let* ((n (vlm-encode-bytes v ms)) (need (small (rgb-total ms 0))) (src (if (stringp rgb) nil rgb)))
+      (cond
+        ((fault-p n) (cons (vf v (fault-code n) (fault-msg n)) v))
+        ((and (stringp rgb) (or (fx< need 0) (fx< (len rgb) need))) (cons (vf v -2 "span capacity < required bytes") v))
+        (t
+         (let-nil (v (opt-span v src need nil))
+           (let-nil (v (opt-span v out n t))
+             (cond
+               ((overlap src need out n) (cons (vf v -1 "input and output spans overlap") v))
+               ((fx= (vlmcfg-fam (vlm-cfg v)) 1) (encode-siglip v ms rgb need out n want))
+               (t (encode-qwen v ms rgb need out n want (and (vlmcaps-fa3 (vlm-caps v)) (not ampere)))))))))))
+  (def- rgb-total ((ms (list Media)) (acc int)) -> int
+    (if (null ms) acc
+      (rgb-total (cdr ms) (+ acc (* (media-frames (car ms)) (* 3 (* (media-hi (car ms)) (media-wi (car ms)))))))))
+
+  ;; Puts host RGB in the work arena, or uses device RGB where it is. Returns its address.
+  (def- (stage-rgb d !e :where (Drv d !e)) ((v (Vlm d)) (rgb (or str Dev)) (n i64)) -> (pair (Got int) (Vlm d)) !e
+    (if (stringp rgb)
+      (let ((dst (region (slab-enc (vlm-slab v)) "rgb")))
+        (let-nil (v (upload v dst (if (fx= (len rgb) n) rgb (sub rgb 0 n)) "encode_rgb_h2d")) (cons dst v)))
+      (cons (dev-addr rgb) v)))
+
+  ;; Runs an encode program, checks its finiteness flag at flag, and exports n bytes from src.
+  (def- (encode-run d !e :where (Drv d !e))
+      ((v (Vlm d)) (prog (list Cmd)) (flag int) (out (? Dev)) (src int) (n i64) (want bool))
+      -> (pair (Got str) (Vlm d)) !e
+    (let-call (rc v (vexec v prog))
+              (if (not (fx= rc 0))
+                  (abort-gpu v "encode")
+                  (let-ok (b v (download v flag 4 "encode_finish"))
+                          (cond ((not (fx= (i32-at b 0) 0))
+                                 (cons (vf v -7 "nonfinite visual embedding detected; publication aborted") v))
+                                ((and (null out) (not want)) (cons "" v))
+                                ((and (not (null out)) want)
+                                 (let-ok (_ v (export-to v out src n "encode_export"))
+                                         (download v src n "encode_export")))
+                                (t (export-to v out src n "encode_export")))))))
+
+  (def- (encode-qwen d !e :where (Drv d !e))
+      ((v0 (Vlm d)) (ms (list Media)) (rgb (or str Dev)) (nrgb i64) (out (? Dev)) (n i64) (want bool) (fa3 bool))
+      -> (pair (Got VisOut) (Vlm d)) !e
+    ;; The buffer is about to be overwritten, so the old manifest dies first.
+    (let-ok (src v (stage-rgb (vlm-with-man v0 nil) rgb nrgb))
+            (let* ((k (navit-plan ms)) (sl (vlm-slab v)) (a (slab-at sl)) (pos (region (slab-enc sl) "mh"))
+                   (tiles (+ pos (len (navit-pos k)))))
+              (let-nil (v (upload-all v
+                                      (list (cons (region a "win_idx") (navit-win k))
+                                            (cons (region a "rev_idx") (navit-rev k))
+                                            (cons (region a "cu_seq") (navit-cus k))
+                                            (cons (region a "cu_win") (navit-cuw k)) (cons pos (navit-pos k))
+                                            (cons tiles (navit-tus k))
+                                            (cons (+ tiles (len (navit-tus k))) (navit-tuw k))
+                                            (cons (+ (region a "ctrl") 524) (zeros 4)))
+                                      "encode_tables_h2d"))
+                       (let-ok (b v
+                                  (encode-run v (qwen-encode-prog (vlm-cfg v) sl k ms src fa3)
+                                              (+ (region a "ctrl") 524) out (region a "vis_emb") n want))
+                               (let* ((e (fx+ 1 (vlm-epoch v)))
+                                      (m (make-visman (vlm-gen v) e (navit-entries k) (navit-tokens k))))
+                                 (cons (make-visout m b) (-> v (vlm-with-epoch e) (vlm-with-man m)))))))))
+
+  (def- (encode-siglip d !e :where (Drv d !e))
+    ((v0 (Vlm d)) (ms (list Media)) (rgb (or str Dev)) (nrgb i64) (out (? Dev)) (n i64) (want bool))
+    -> (pair (Got VisOut) (Vlm d)) !e
+    (let-ok (src v (stage-rgb v0 rgb nrgb))
+      (let ((sl (vlm-slab v)))
+        (let-ok (b v
+                   (encode-run v (siglip-encode-prog (vlm-cfg v) sl ms src) (region (slab-enc sl) "map_q") out
+                               (region (slab-at sl) "sig_map") n want))
+          (cons (make-visout (make-visman (vlm-gen v) 0 nil (length ms)) b) v)))))
+
+  ;;; ---- VLM prefill ----
+
+  ;; One prompt of a prefill: a fresh sequence and its tokens and media.
+  (struct PrefillRow (seq Handle) (prompt PromptRow))
+  ;; Visual embeddings from the caller, and the manifest that describes them.
+  (struct Override (src (or str Dev)) (man VisMan))
+  ;; A prefill batch. epoch names the encode whose media the prompts use, unless override supplies embeddings and their
+  ;; manifest. ids, when set, is device memory with all prompts' tokens end to end; each prompt then gives only that many placeholder tokens. emit samples a first token. temp 0 is greedy. want-logits returns them, and logits copies them.
+  (struct PrefillReq
+    (rows (list PrefillRow)) (epoch i64) (override (? Override)) (ids (? Dev)) (emit bool) (ignore-eos bool)
+    (temp f64) (top-p f64) (want-logits bool) (logits (? Dev)) (ampere bool))
+  ;; Per row: status (0 running, 1 ended, 2 non-finite) and first token. Rows with status 2 fault their sequence.
+  (struct PrefillOut (status (list i64)) (toks (list i64)) (logits str))
+
+  (def- sampling-ok ((temp f64) (top-p f64)) -> bool
+    (let ((x (f32-round temp)) (p (f32-round top-p)))
+      (and (not (f64< x 0.0)) (f64< x 1.0e39) (or (f64= x 0.0) (not (f64< x 0.000001))) (f64> p 0.0)
+           (not (f64> p 1.0)))))
+  ;; True when control row k is what m of n decode steps make of sequence q.
+  (def- ran-ok ((q Seq) (k CtrlRow) (n i64) (m i64) (bad bool) (vocab i64)) -> bool
+    (and (in-range m 0 n) (fx= (ctrlrow-slen k) (fx+ (seq-len q) m)) (fx= (ctrlrow-rpos k) (fx+ (seq-rpos q) m))
+         (= (ctrlrow-rstep k) (+ (seq-rstep q) m))
+         (or bad (and (in-range (ctrlrow-tok k) 0 (fx- vocab 1)) (fx= (ctrlrow-fin k) (if (fx< m n) 1 (ctrlrow-fin k)))
+                      (in-range (ctrlrow-fin k) 0 1) (fx> m 0)))))
+
+
+  ;; Checks prompt rows, returning cumulative token counts, or why a row is refused.
+  (def- (rows-ok d) ((v (Vlm d)) (rows (list PrefillRow)) (seen (list i64)) (cum (list i64))) -> (or Fault (list i64))
+    (if (null rows)
+      (reverse cum)
+      (let* ((h (prefillrow-seq (car rows))) (q (vlm-seq v h))
+             (n (length (promptrow-toks (prefillrow-prompt (car rows))))) (end (fx+ n (if (null cum) 0 (car cum)))))
+        (cond
+          ((or (null q) (seq-faulted q) (not (fx= (seq-len q) 0)) (seq-pending q))
+           (vf v -1 "invalid/non-fresh seq handle"))
+          ((member-int (handle-slot h) seen) (vf v -1 "sequence appears twice"))
+          ((or (fx<= n 0) (fx> n (seq-slots q)) (fx> end (vlmcfg-mpre (vlm-cfg v))))
+           (vf v -2 "prompt length out of bounds"))
+          (t (rows-ok v (cdr rows) (cons (handle-slot h) seen) (cons end cum)))))))
+
+  (def- any-media ((rows (list PrefillRow))) -> bool
+    (and (not (null rows)) (or (fx> (promptrow-count (prefillrow-prompt (car rows))) 0) (any-media (cdr rows)))))
+
+  ;; Embeddings and manifest a prefill reads: the caller's, or this engine's when its epoch is the one asked for.
+  (struct VisUse (man VisMan) (check bool) (at int) (host str))
+  (def- (vis-of d !e :where (Drv d !e)) ((v (Vlm d)) (r PrefillReq)) -> (pair (Got VisUse) (Vlm d)) !e
+    (let ((o (prefillreq-override r)) (m (vlm-man v)) (buf (region (slab-at (vlm-slab v)) "vis_emb")) (g (vlm-cfg v)))
+      (cond
+        ((not (null o))
+         (let* ((src (override-src o)) (k (override-man o)) (n (visman-tokens k)) (b (fx* n (fx* 2 (vlmcfg-lh g)))))
+           (cond
+             ((or (fx< n 0) (fx> n 1048576) (fx> (length (visman-entries k)) (vlmcfg-mmedia g)))
+              (cons (vf v -2 "override manifest out of bounds") v))
+             ((stringp src)
+              (cons (if (or (fx> b (len src)) (fx> n (vlmcfg-mvis g))) (vf v -2 "override embeddings out of bounds")
+                      (make-visuse k nil buf (sub src 0 b))) v))
+             (t (let-nil (v (span-ok v src b nil)) (cons (make-visuse k nil (dev-addr src) "") v))))))
+        ((not (any-media (prefillreq-rows r))) (cons (make-visuse (make-visman 0 0 nil 0) nil buf "") v))
+        ((or (null m) (not (fx= (visman-gen m) (vlm-gen v))) (not (fx= (visman-epoch m) (prefillreq-epoch r))))
+         (cons (vf v -1 "stale or missing visual epoch") v))
+        (t (cons (make-visuse m t buf "") v)))))
+
+  (def- all-toks ((rows (list PrefillRow)) (acc (list i64))) -> (list i64)
+    (if (null rows) (reverse acc) (all-toks (cdr rows) (push-all (promptrow-toks (prefillrow-prompt (car rows))) acc))))
+  (def- with-ids ((rows (list PrefillRow)) (b str) (i i64)) -> (list PrefillRow)
+    (if (null rows)
+      nil
+      (let* ((r (car rows)) (p (prefillrow-prompt r)) (n (length (promptrow-toks p))))
+        (cons (make-prefillrow (prefillrow-seq r)
+                               (make-promptrow (unpack-i32 b i (fx+ i n)) (promptrow-start p) (promptrow-count p)
+                                               (promptrow-expected p)))
+              (with-ids (cdr rows) b (fx+ i n))))))
+
+  ;; Copies device token ids into the prompt buffer, checks them on the device, and reads them back for planning.
+  (def- (fetch-ids d !e :where (Drv d !e)) ((v (Vlm d)) (x Dev) (n i64)) -> (pair (Got str) (Vlm d)) !e
+    (let* ((a (slab-at (vlm-slab v))) (tok (region a "pre_tok")))
+      (let-call (rc v (vsteps v (list (D2D tok (dev-addr x) (fx* n 4) (vlm-stream v)))))
+        (if (not (fx= rc 0))
+          (abort-gpu v "prefill_ids")
+          (let-call (rc v (vexec v (token-check-prog (vlm-cfg v) (vlm-slab v) n)))
+            (if (not (fx= rc 0))
+              (abort-gpu v "prefill_tok_validate")
+              (let-ok (bad v (download v (+ (region a "ctrl") 528) 4 "prefill_tok_validate"))
+                (if (fx= (i32-at bad 0) 0) (download v tok (fx* n 4) "prefill_tok_readback")
+                  (cons (vf v -1 "device token id outside the vocabulary") v)))))))))
+
+  ;; Plans positions of every row, collecting each row's next decode position.
+  (def- (plan-rows d) ((v (Vlm d)) (rows (list PrefillRow)) (u VisUse) (r RopeState) (bases (list i64))) ->
+    (or Fault (pair RopeState (list i64)))
+    (if (null rows)
+      (cons r (reverse bases))
+      (let* ((m (visuse-man u)) (p (plan-row r (prefillrow-prompt (car rows)) (visman-entries m) (visman-tokens m)
+                                             (visuse-check u) (vlm-img v) (vlm-vid v) (vlmcfg-mrope (vlm-cfg v)))))
+        (if (fault-p p) p (plan-rows v (cdr rows) u p (cons (fx+ 1 (ropestate-top p)) bases))))))
+
+  (def- (seqs-of d) ((v (Vlm d)) (hs (list Handle))) -> (list Seq)
+    (if (null hs) nil (let ((q (vlm-seq v (car hs)))) (if (null q) nil (cons q (seqs-of v (cdr hs)))))))
+  (def- row-handles ((rows (list PrefillRow))) -> (list Handle)
+    (if (null rows) nil (cons (prefillrow-seq (car rows)) (row-handles (cdr rows)))))
+
+  ;; Copies each sequence's pages that cover n more tokens into its row of the device page table.
+  (def- page-rows ((qs (list Seq)) (ns (list i64)) (dst int) (pitch i64) (acc (list (pair int str)))) ->
+    (list (pair int str))
+    (if (null qs)
+      (reverse acc)
+      (let* ((k (fx/ (fx+ (fx+ (seq-len (car qs)) (car ns)) 15) 16)))
+        (page-rows (cdr qs) (cdr ns) (+ dst pitch) pitch
+                   (cons (cons dst (if (fx= (car ns) 0) "" (pack-i32 (first-n (seq-pages (car qs)) k)))) acc)))))
+
+  (def- prefill-ctrl-rows ((qs (list Seq))) -> (list CtrlRow)
+    (if (null qs) nil
+      (cons (make-ctrlrow 0 0 0 0 0 (seq-seed (car qs)) (seq-rstep (car qs))) (prefill-ctrl-rows (cdr qs)))))
+  (def- (ctrl-of d) ((v (Vlm d)) (rows (list CtrlRow)) (b i64) (ignore bool) (temp f64) (top-p f64) (cu (list i64))) ->
+    str
+    (encode-ctrl (make-ctrl rows b (if ignore 1 0) (vlm-eos v) (vlm-pad v) temp top-p cu) (vlm-cfg v)))
+
+  ;; Prefills fresh sequences. Every check runs before the device is touched, so a refused batch changes nothing.
+  (def (vlm-prefill d !e :where (Drv d !e)) ((v (Vlm d)) (r PrefillReq)) -> (pair (Got PrefillOut) (Vlm d)) !e
+    (let-ok (p v (enter v t)) (leave p (prefill-checked v r))))
+  (def- (prefill-checked d !e :where (Drv d !e)) ((v (Vlm d)) (r PrefillReq)) -> (pair (Got PrefillOut) (Vlm d)) !e
+    (let* ((g (vlm-cfg v)) (rows (prefillreq-rows r)) (b (length rows)) (ends (rows-ok v rows nil nil)))
+      (cond ((not (and (fx= (vlmcfg-fam g) 0) (in-range b 1 (vlmcfg-mbatch g))))
+             (cons (vf v -1 "invalid prefill argument") v))
+            ((not (sampling-ok (prefillreq-temp r) (prefillreq-top-p r)))
+             (cons (vf v -1 "invalid temperature or top_p") v))
+            ((fault-p ends) (cons ends v))
+            (t (let* ((n (longest ends 0)) (lb (fx* (fx* b (vlmcfg-vocab g)) 4)) (ids (prefillreq-ids r))
+                      (lg (prefillreq-logits r)))
+                 (let-nil (v (opt-span v ids (fx* n 4) nil))
+                          (let-nil (v (opt-span v lg lb t))
+                                   (let-ok (u v (vis-of v r))
+                                           (if (or (overlap ids (fx* n 4) lg lb)
+                                                   (overlap (make-dev (visuse-at u) 0)
+                                                            (fx* (visman-tokens (visuse-man u)) (fx* 2 (vlmcfg-lh g)))
+                                                            lg lb))
+                                               (cons (vf v -1 "input and output spans overlap") v)
+                                               (if (null ids)
+                                                   (prefill-plan v r rows ends u)
+                                                   (let-ok (b v (fetch-ids v ids n))
+                                                           (prefill-plan v r (with-ids rows b 0) ends u))))))))))))
+
+  (def- (prefill-plan d !e :where (Drv d !e))
+      ((v (Vlm d)) (r PrefillReq) (rows (list PrefillRow)) (ends (list i64)) (u VisUse))
+      -> (pair (Got PrefillOut) (Vlm d)) !e
+    (let* ((toks (all-toks rows nil)) (k (plan-rows v rows u (rope-start) nil)))
+      (cond ((not (ids-ok toks (vlmcfg-vocab (vlm-cfg v)))) (cons (vf v -1 "token id outside the vocabulary") v))
+            ((fault-p k) (cons (vf v (fault-code k) (fault-msg k)) v))
+            (t (prefill-run v r rows ends toks (car k) (cdr k) u)))))
+
+  (def- (prefill-run d !e :where (Drv d !e))
+      ((v0 (Vlm d)) (r PrefillReq) (rows (list PrefillRow)) (ends (list i64)) (toks (list i64)) (rp RopeState)
+       (bases (list i64)) (u VisUse)) -> (pair (Got PrefillOut) (Vlm d)) !e
+    ;; Host embeddings overwrite the engine's visual buffer, which ends the epoch it held.
+    (let* ((v (if (equal (visuse-host u) "") v0 (vlm-with-man v0 nil))) (g (vlm-cfg v)) (sl (vlm-slab v))
+           (a (slab-at sl)) (qs (seqs-of v (row-handles rows))) (lens (diffs ends 0)) (b (length rows))
+           (emit (prefillreq-emit r))
+           (ctl (ctrl-of v (prefill-ctrl-rows qs) b (prefillreq-ignore-eos r) (prefillreq-temp r) (prefillreq-top-p r)
+                         (cons 0 ends)))
+           (pos (cat (pack-i32 (reverse (ropestate-t rp))) (pack-i32 (reverse (ropestate-h rp)))
+                     (pack-i32 (reverse (ropestate-w rp)))))
+           (pairs (fx/ (length (ropestate-scat rp)) 2)) (lb (fx* (fx* b (vlmcfg-vocab g)) 4))
+           (lg (region (slab-pre sl) "log")))
+      (let-nil (v (upload v (region a "vis_emb") (visuse-host u) "prefill_vis_override_h2d"))
+               (let-nil (v (upload-all v
+                                       (append (list (cons (region a "pre_tok") (pack-i32 toks))
+                                                     (cons (region a "ctrl") ctl) (cons (region a "pre_p3d") pos)
+                                                     (cons (region a "vis_scat")
+                                                           (pack-i32 (reverse (ropestate-scat rp)))))
+                                               (page-rows qs lens (region a "page_tab") (fx* 4 (vlmcfg-mpages g))
+                                                          nil))
+                                       "prefill_setup_h2d"))
+                        (let-call (rc v
+                                      (vexec v
+                                             (prefill-prog g sl ends (longest lens 0) pairs (visuse-at u)
+                                                           (and (vlmcaps-fa3 (vlm-caps v))
+                                                                (not (prefillreq-ampere r)))
+                                                           emit)))
+                                  (if (not (fx= rc 0))
+                                      (abort-gpu v "prefill")
+                                      (let-ok (xs v
+                                                  (download-all v
+                                                                (list (cons (region a "ctrl") (ctrl-bytes))
+                                                                      (cons lg (if (prefillreq-want-logits r) lb 0)))
+                                                                "prefill_finish"))
+                                              (let-ok (_ v
+                                                         (if (null (prefillreq-logits r))
+                                                             (cons "" v)
+                                                             (export-to v (prefillreq-logits r) lg lb
+                                                                        "prefill_logits")))
+                                                      (whole v
+                                                             (prefill-commit v rows lens bases (car xs) emit (cadr xs)
+                                                                             0 nil nil))))))))))
+
+  ;; The result of a commit to v, which keeps the sequences of v when it fails.
+  (def- (whole a d) ((v (Vlm d)) (r (pair a (Vlm d)))) -> (pair a (Vlm d))
+    (if (fault-p (car r)) (cons (car r) (vlm-with-seqs (cdr r) (vlm-seqs v))) r))
+
+  ;; Checks what the device recorded for each row of a prefill before any row is kept: the sampler takes one step per
+  ;; row, picks a token of the vocabulary, and may end the row. A row it found non-finite keeps nothing.
+  (def- (prefill-commit d)
+    ((v (Vlm d)) (rows (list PrefillRow)) (lens (list i64)) (bases (list i64)) (c str) (emit bool) (logits str) (b i64)
+     (st (list i64)) (toks (list i64)))
+    -> (pair (Got PrefillOut) (Vlm d))
+    (if (null rows)
+      (cons (make-prefillout (reverse st) (reverse toks) logits) v)
+      (let* ((h (prefillrow-seq (car rows))) (q (vlm-seq v h)) (k (ctrl-row c b))
+             (bad (not (fx= (ctrl-prefill-fault c b) 0))) (fin (if emit (ctrlrow-fin k) 0))
+             (tok (if emit (ctrlrow-tok k) 0)))
+        (if (or (null q)
+                (not (or bad (not emit)
+                         (and (in-range fin 0 1) (in-range tok 0 (fx- (vlmcfg-vocab (vlm-cfg v)) 1))
+                              (= (ctrlrow-rstep k) (+ (seq-rstep q) 1))))))
+          (vbroken v "prefill returned a malformed control block")
+          (let ((q2 (if bad
+                      (seq-with-faulted q t)
+                      (make-seq (seq-gen q) (seq-slots q) (seq-pages q) (car lens) (car bases) emit fin tok (seq-seed q)
+                                (if emit (ctrlrow-rstep k) (seq-rstep q)) nil))))
+            (prefill-commit (vlm-with-seqs v (put (vlm-seqs v) (handle-slot h) q2)) (cdr rows) (cdr lens) (cdr bases) c
+                            emit logits (fx+ b 1)
+                            (cons (cond (bad 2) ((fx= fin 0) 0) (t 1)) st) (cons (if bad 0 tok) toks)))))))
+
+  ;;; ---- VLM decode ----
+
+  ;; Decodes steps tokens for each sequence. out copies the token matrix to device memory instead of returning it.
+  (struct DecodeReq (seqs (list Handle)) (steps i64) (ignore-eos bool) (temp f64) (top-p f64) (out (? Dev)))
+  ;; Tokens as rows of steps, padded after a row ends, with each row's length and status: 0 running, 1 ended now,
+  ;; 2 non-finite, 3 ended before the call.
+  (struct DecodeOut (toks (list (list i64))) (lens (list i64)) (status (list i64)))
+
+  ;; Checks decode handles. The result says whether any row still runs.
+  (def- (decodable d) ((v (Vlm d)) (hs (list Handle)) (n i64) (seen (list i64)) (live bool)) -> (or Fault bool)
+    (if (null hs)
+      live
+      (let ((q (vlm-seq v (car hs))))
+        (cond
+          ((or (null q) (seq-faulted q) (member-int (handle-slot (car hs)) seen))
+           (vf v -1 "invalid or repeated seq handle"))
+          ((fx= n 0) (decodable v (cdr hs) n (cons (handle-slot (car hs)) seen) nil))
+          ((not (seq-pending q)) (vf v -1 "sequence has no pending token"))
+          ((not (fx= (seq-fin q) 0)) (decodable v (cdr hs) n (cons (handle-slot (car hs)) seen) live))
+          ((or (fx> n (fx- (seq-slots q) (seq-len q))) (fx> n (fx- (vlmcfg-mrope (vlm-cfg v)) (seq-rpos q))))
+           (vf v -2 "decode exceeds sequence capacity"))
+          (t (decodable v (cdr hs) n (cons (handle-slot (car hs)) seen) t))))))
+
+  (def- idle-status ((qs (list Seq))) -> (list i64)
+    (if (null qs) nil (cons (if (fx= (seq-fin (car qs)) 0) 0 3) (idle-status (cdr qs)))))
+
+  ;; Generates up to steps tokens on each decoded sequence, one row per sequence.
+  (def (vlm-decode d !e :where (Drv d !e)) ((v (Vlm d)) (r DecodeReq)) -> (pair (Got DecodeOut) (Vlm d)) !e
+    (let-ok (p v (enter v t)) (leave p (decode-checked v r))))
+  (def- (decode-checked d !e :where (Drv d !e)) ((v (Vlm d)) (r DecodeReq)) -> (pair (Got DecodeOut) (Vlm d)) !e
+    (let* ((g (vlm-cfg v)) (hs (decodereq-seqs r)) (b (length hs)) (n (decodereq-steps r))
+           (live (decodable v hs n nil nil)) (out (decodereq-out r)))
+      (cond ((not (and (fx= (vlmcfg-fam g) 0) (in-range b 1 (vlmcfg-mbatch g)) (fx>= n 0)))
+             (cons (vf v -1 "invalid decode argument") v))
+            ((fx> n (vlmcfg-mgen g)) (cons (vf v -2 "replay_steps exceeds max_gen") v))
+            ((not (sampling-ok (decodereq-temp r) (decodereq-top-p r)))
+             (cons (vf v -1 "invalid temperature or top_p") v))
+            ((fault-p live) (cons live v))
+            (t (let-nil (v (opt-span v out (fx* 4 (fx* b n)) t))
+                        (cond (live (decode-run v r hs b n))
+                              ((or (fx= n 0) (null out))
+                               (cons (make-decodeout (repeat-rows (repeat (vlm-pad v) n nil) b) (repeat 0 b nil)
+                                                     (idle-status (seqs-of v hs)))
+                                     v))
+                              (t (let-nil (v (upload v (dev-addr out) (pack-i32 (repeat (vlm-pad v) (fx* b n) nil))
+                                                     "decode_pads"))
+                                          (cons (make-decodeout nil (repeat 0 b nil) (repeat 3 b nil)) v)))))))))
+
+  ;; Rows past the batch are marked finished so the captured graph skips them.
+  (def- decode-ctrl-rows ((qs (list Seq)) (n i64) (pad i64)) -> (list CtrlRow)
+    (cond ((fx<= n 0) nil) ((null qs) (cons (make-ctrlrow pad 0 0 0 1 0 0) (decode-ctrl-rows nil (fx- n 1) pad)))
+          (t (let ((q (car qs)))
+               (cons (make-ctrlrow (seq-tok q) (seq-len q) (seq-slots q) (seq-rpos q) (seq-fin q) (seq-seed q)
+                                   (seq-rstep q))
+                     (decode-ctrl-rows (cdr qs) (fx- n 1) pad))))))
+  (def- live-steps ((qs (list Seq)) (n i64)) -> (list i64)
+    (if (null qs) nil (cons (if (fx= (seq-fin (car qs)) 0) n 0) (live-steps (cdr qs) n))))
+  ;; Smallest captured batch size that holds b rows.
+  (def- pick-graph ((gs (list (pair i64 int))) (b i64) (best (pair i64 int))) -> (pair i64 int)
+    (cond ((null gs) best)
+      ((and (fx>= (car (car gs)) b) (or (= (cdr best) 0) (fx< (car (car gs)) (car best))))
+       (pick-graph (cdr gs) b (car gs))) (t (pick-graph (cdr gs) b best))))
+  (def- replays ((ge int) (st int) (n i64) (acc (list Op))) -> (list Op)
+    (if (fx<= n 0) acc (replays ge st (fx- n 1) (cons (GraphRun ge st) acc))))
+
+  (def- (decode-run d !e :where (Drv d !e)) ((v (Vlm d)) (r DecodeReq) (hs (list Handle)) (b i64) (n i64)) ->
+      (pair (Got DecodeOut) (Vlm d)) !e
+    (let* ((g (vlm-cfg v)) (sl (vlm-slab v)) (a (slab-at sl)) (qs (seqs-of v hs))
+           (k (pick-graph (vlm-graphs v) b (cons 0 0))) (out (decodereq-out r))
+           (ctl (ctrl-of v (decode-ctrl-rows qs (car k) (vlm-pad v)) b (decodereq-ignore-eos r) (decodereq-temp r)
+                         (decodereq-top-p r) nil))
+           (dst (if (null out) (region (slab-dec sl) "x") (dev-addr out))))
+      (let-nil (v (upload-all v
+                              (cons (cons (region a "ctrl") ctl)
+                                    (page-rows qs (live-steps qs n) (region a "page_tab") (fx* 4 (vlmcfg-mpages g))
+                                               nil))
+                              "decode_setup_h2d"))
+               (let-call (rc v (vsteps v (replays (cdr k) (vlm-stream v) n nil)))
+                         (if (not (fx= rc 0))
+                             (abort-gpu v "decode_graph_launch")
+                             (let-call (rc v (vexec v (compact-prog g sl b n dst)))
+                                       (if (not (fx= rc 0))
+                                           (abort-gpu v "decode_compact_launch")
+                                           (let-ok (xs v
+                                                       (download-all v
+                                                                     (list (cons (region a "ctrl") (ctrl-bytes))
+                                                                           (cons dst
+                                                                                 (if (null out) (fx* 4 (fx* b n)) 0)))
+                                                                     "decode_finish"))
+                                                   (let ((ts (unpack-i32 (cadr xs) 0 (if (null out) (fx* b n) 0))))
+                                                     (if (ids-ok ts (vlmcfg-vocab g))
+                                                       (whole v
+                                                              (decode-commit v hs n (car xs)
+                                                                             (if (null out) (split-rows ts n b) nil) 0
+                                                                             nil nil))
+                                                       (vbroken
+                                                         v "decode returned a token outside the vocabulary")))))))))))
+
+  ;; Records what the device did in n steps. A row the call began with ended decodes nothing. Any other row caches,
+  ;; places and draws one token per step it ran, and runs all n unless it ended or failed. A control block that says otherwise poisons the engine, which keeps the sequences as they were.
+  (def- (decode-commit d)
+    ((v (Vlm d)) (hs (list Handle)) (n i64) (c str) (toks (list (list i64))) (b i64) (lens (list i64)) (st (list i64)))
+    -> (pair (Got DecodeOut) (Vlm d))
+    (if (null hs)
+      (cons (make-decodeout toks (reverse lens) (reverse st)) v)
+      (let*
+        ((q (vlm-seq v (car hs))) (k (ctrl-row c b)) (bad (not (fx= (ctrl-row-fault c b) 0))) (m (ctrl-out-len c b)))
+        (if (null q)
+          (vbroken v "decode lost a sequence")
+          (let* ((idle (not (fx= (seq-fin q) 0))))
+            (if (not (or idle (ran-ok q k n m bad (vlmcfg-vocab (vlm-cfg v)))))
+              (vbroken v "decode returned a malformed control block")
+              (let ((q2 (cond (idle q) (bad (seq-with-faulted q t))
+                          (t (make-seq (seq-gen q) (seq-slots q) (seq-pages q) (ctrlrow-slen k) (ctrlrow-rpos k) t
+                                       (ctrlrow-fin k) (ctrlrow-tok k) (seq-seed q) (ctrlrow-rstep k) nil))))
+                    (code (cond (idle 3) (bad 2) ((fx= (ctrlrow-fin k) 0) 0) (t 1))))
+                (decode-commit (vlm-with-seqs v (put (vlm-seqs v) (handle-slot (car hs)) q2)) (cdr hs) n c toks
+                               (fx+ b 1) (cons (if idle 0 m) lens) (cons code st)))))))))
+
+  ;;; ---- Embedding state ----
+
+  ;; A slot holds one batch in flight. state is 0 free, 1 filling, 2 submitted, 3 done and 4 failed. h and d are its
+  ;; pinned and device buffers, evs its four stage events, and graphs its captured forward passes by size.
+  (struct Slot (state i64) (gen i64) (h (map str int)) (d (map str int)) (evs (vec int)) (graphs (map i64 int))
+    (staged (? Staged)) (replayed bool))
+  ;; The right to use a slot of the engine numbered engine, good for one acquire. A lease outlives its slot's generation
+  ;; only as a detectable error, and is one in any other engine.
+  (struct Lease (slot i64) (gen i64) (engine int))
+  ;; Timing of a finished batch in milliseconds, its padded size, whether a graph ran, and how many items were bad.
+  (struct EmbStats
+    (bucket i64) (graph bool) (nonfinite i64) (zero i64) (h2d-ms f64) (compute-ms f64) (d2h-ms f64) (total-ms f64))
+  ;; Finished embeddings as f32 bytes, one per sequence cut to its width, and their status: 0 good, 1 non-finite, 2 zero.
+  (struct EmbOut (vecs (list str)) (status (list i64)))
+  ;; Memory use in bytes. kv is always 0: an embedding engine keeps no cache.
+  (struct EmbVram (weights i64) (vis i64) (work i64) (staging i64) (pinned i64) (ws i64) (kv i64) (used i64) (free int)
+    (total int))
+  ;; Cached rope tables of one image grid.
+  (struct GridRope (cs int) (sn int) (bytes i64))
+
+  ;; An embedding engine. rope-mem and wmem list its device memory outside the arenas with sizes: the decoder's rope
+  ;; tables and the weights. id is its number, unique in the process.
+  (struct (Emb d) (cx (Cx d)) (cfg EmbCfg) (opts EmbOpts) (arena-of EmbArena) (id int) (ctx int) (dev i64) (prim bool)
+          (sh int) (sc int) (sd int) (work int) (vis int) (weights EmbWeights) (rope-mem (list (pair int i64)))
+          (wmem (list (pair int i64))) (loaded bool) (ready bool) (poison bool) (slots (vec Slot))
+          (ropes (map str GridRope)) (rope-bytes i64))
+
+  (def- ef ((code i64) (msg str)) -> Fault (make-fault code 0 msg))
+  (def- (estep d !e :where (Drv d !e)) ((e (Emb d)) (o Op)) -> (pair CuRet (Emb d)) !e
+    (let ((r (step (emb-cx e) o))) (cons (car r) (emb-with-cx e (cdr r)))))
+  (def- (esteps d !e :where (Drv d !e)) ((e (Emb d)) (ops (list Op))) -> (pair i64 (Emb d)) !e
+    (let ((r (steps (emb-cx e) ops))) (cons (car r) (emb-with-cx e (cdr r)))))
+  (def- (eexec d !e :where (Drv d !e)) ((e (Emb d)) (prog (list Cmd)) (st int)) -> (pair i64 (Emb d)) !e
+    (let ((r (exec-prog (emb-cx e) prog st))) (cons (car r) (emb-with-cx e (cdr r)))))
+
+  ;; Every call pushes the engine's context and pops it on the way out; a failed pop poisons.
+  (def- (e-enter d !e :where (Drv d !e)) ((e (Emb d))) -> (pair (? Fault) (Emb d)) !e
+    (let-call (r e (estep e (CtxPush (emb-ctx e))))
+      (if (fx= (rc-of r) 0) (cons nil e) (e-gate (cons (ef -4 "cuCtxPushCurrent failed") e)))))
+  ;; Ends a call. One during which the context was lost poisons the engine and fails with -9 whatever it found. Submitted
+  ;; batches can then no longer be waited for, so the device may still use their buffers.
+  (def- (e-gate a d) ((r (pair a (Emb d)))) -> (pair (Got a) (Emb d))
+    (let ((e (cdr r)) (x (car r)))
+      (if (fx= (cx-dead (emb-cx e)) 0) (cons x e)
+        (cons
+          (make-fault -9 1 (cat "CUDA context lost" (if (fault-p x) (cat ": " (fault-msg x)) "")))
+          (emb-with-poison e t)))))
+  (def- (e-leave a d !e :where (Drv d !e)) ((r (pair a (Emb d)))) -> (pair (Got a) (Emb d)) !e
+    (let-call (p e (estep (cdr r) (CtxPop)))
+      (if (or (fx= (rc-of p) 0) (not (fx= (cx-dead (emb-cx e)) 0))) (e-gate (cons (car r) e))
+        (cons (make-fault -4 1 "cuCtxPopCurrent failed; engine poisoned") (emb-with-poison e t)))))
+
+  ;;; ---- Embedding lifecycle ----
+
+  (def- emb-policy () -> Policy (make-policy 16 12 2 0 t t nil))
+  (def- no-weights () -> EmbWeights (make-embweights (map) (vec) (vec) (vec)))
+  (def- (e-closed d) ((cx (Cx d)) (c EmbCfg) (o EmbOpts)) -> (Emb d)
+    (make-emb cx c o (make-embarena (map) 0 0 0 0) 0 0 0 nil 0 0 0 0 0 (no-weights) nil nil nil nil t (vec) (map) 0))
+
+  ;; Creates an engine with three slots. On failure the fault comes with an engine that owns nothing.
+  (def (emb-create d !e :where (Drv d !e)) ((x d) (c EmbCfg) (o EmbOpts)) -> (pair (? Fault) (Emb d)) !e
+    (let* ((why (emb-cfg-fault c o)) (z (e-closed (new-cx x (emb-policy) 33554432) c o)))
+      (if (not (equal why ""))
+        (cons (ef -1 why) z)
+        (let* ((ok (in-range (embopts-device o) 0 2147483647))
+               ((i (pair CuRet (Emb d))) (if ok (estep z (Init)) (cons (make-curet 101 0 0 "") z)))
+               ((g (pair CuRet (Emb d))) (if (fx= (rc-of (car i)) 0) (estep (cdr i) (DevGet (embopts-device o))) i))
+               (dev (small (curet-val (car g))))
+               ((p (pair CuRet (Emb d))) (if (and (fx= (rc-of (car g)) 0) (fx>= dev 0))
+                                           (estep (cdr g) (PrimRetain dev)) (cons (make-curet 1 0 0 "") (cdr g)))))
+          (if (not (fx= (rc-of (car p)) 0))
+            (e-gate (cons (ef -4 "cuDeviceGet/PrimaryCtxRetain failed") (cdr p)))
+            (let-call (n e (estep (-> (cdr p) (emb-with-ctx (curet-val (car p))) (emb-with-dev dev) (emb-with-prim t)
+                                      (emb-with-poison nil)) (Nonce)))
+              (let* ((e (emb-with-id e (val-of n)))
+                     ((r (pair (? Fault) (Emb d)))
+                      (if (or (= (emb-ctx e) 0) (<= (emb-id e) 0))
+                        (cons (ef -4 "no primary context or engine number") e)
+                        (let-nil (e (e-enter e)) (e-leaving (? Fault) (e-init e))))))
+                (if (null (car r))
+                  r
+                  ;; destroy drains the streams first, so what was allocated can be freed whatever failed. A
+                  ;; poisoned create is never destroyed: a failed pop left the engine's context on the caller's stack, and a lost context keeps it there, so nothing may be freed or released from under it. A drain that fails during cleanup makes the fault about work at the device.
+                  (if (emb-poison (cdr r))
+                    (e-gate (cons (car r) (cdr r)))
+                    (let* ((d (e-destroyed (emb-with-poison (cdr r) nil))) (f (car d)) (g (car r)))
+                      (e-gate (cons (if (and (fault-p f) (fault-p g) (fx= (fault-dma f) 1))
+                                       (make-fault (fault-code g) 1 (fault-msg g))
+                                       g)
+                                    (cdr d)))))))))))))
+
+  (def- (e-init d !e :where (Drv d !e)) ((e (Emb d))) -> (pair (? Fault) (Emb d)) !e
+    (let*
+      ((l (estep e (LtNew))) ((e (Emb d)) (emb-with-cx (cdr l) (cx-with-lt (emb-cx (cdr l)) (val-of (car l)))))
+       (w (estep e (MemAlloc 33554432)))
+       ((e (Emb d)) (emb-with-cx (cdr w) (cx-with-ws (emb-cx (cdr w)) (val-of (car w)))))
+       (a (estep e (StreamNew))) ((e (Emb d)) (emb-with-sh (cdr a) (val-of (car a))))
+       (b (estep e (StreamNew))) ((e (Emb d)) (emb-with-sc (cdr b) (val-of (car b))))
+       (c1 (estep e (StreamNew))) ((e (Emb d)) (emb-with-sd (cdr c1) (val-of (car c1))))
+       (m (estep e (ModLoad (eptx/embed-all-ptx)))) (h (val-of (car m)))
+       ((e (Emb d)) (if (= h 0) (cdr m) (emb-with-cx (cdr m) (cx-with-mods (emb-cx (cdr m)) (map 'ae h))))))
+      (cond
+        ((or (= (cx-lt (emb-cx e)) 0) (= (emb-sh e) 0) (= (emb-sc e) 0) (= (emb-sd e) 0) (= h 0))
+         (cons (ef -4 "stream, cuBLASLt or PTX setup failed") e))
+        ((= (cx-ws (emb-cx e)) 0) (cons (ef -3 "OOM allocating GEMM workspace") e))
+        (t (let-nil (e (e-ropes e)) (let-nil (e (e-arenas e)) (e-slots e 0)))))))
+
+  (def- (e-alloc d !e :where (Drv d !e)) ((e (Emb d)) (n i64)) -> (pair int (Emb d)) !e
+    (let-call (r e (estep e (MemAlloc (if (fx> n 0) n 1)))) (cons (val-of r) e)))
+
+  ;; Sequence rope tables of the Qwen3 decoders, one f32 table each of cosines and sines.
+  (def- (e-ropes d !e :where (Drv d !e)) ((e (Emb d))) -> (pair (? Fault) (Emb d)) !e
+    (let* ((c (emb-cfg e)) (half (fx/ (embcfg-hd c) 2)))
+      (if (or (emb-bert-p c) (not (emb-lm-p c)))
+        (cons nil e)
+        (let* ((s (rope-table-inv (embcfg-max-ctx c) half (embcfg-theta c))) (n (fx/ (len s) 2)))
+          (let-call (p e (e-alloc e (fx* 2 n)))
+            (if (= p 0)
+              (cons (ef -3 "RoPE table alloc failed") e)
+              (let* ((w (emb-weights e)) (at (put (put (embweights-at w) "cos" p) "sin" (+ p n)))
+                     (e (-> e (emb-with-weights (emb-index-of c at)) (emb-with-rope-mem (list (cons p (fx* 2 n)))))))
+                (let-call (rc e (esteps e (list (H2DNow p s))))
+                  (cons (if (fx= rc 0) nil (ef -4 "RoPE upload failed")) e)))))))))
+  (def- emb-index-of ((c EmbCfg) (at (map str int))) -> EmbWeights (make-embweights at (vec) (vec) (vec)))
+
+  (def- (e-arenas d !e :where (Drv d !e)) ((e (Emb d))) -> (pair (? Fault) (Emb d)) !e
+    (let* ((size (emb-arena (emb-cfg e) (emb-opts e) 0 0)) (vb (embarena-vis-bytes size))
+           ((a (pair int (Emb d))) (if (fx> vb 0) (e-alloc e vb) (cons 0 e)))
+           (b (e-alloc (emb-with-vis (cdr a) (car a)) (embarena-bytes size)))
+           (e (emb-with-work (cdr b) (car b))))
+      (if (or (= (car b) 0) (and (fx> vb 0) (= (car a) 0)))
+        (cons (ef -3 "OOM allocating arenas") e)
+        (cons nil (emb-with-arena-of e (emb-arena (emb-cfg e) (emb-opts e) (car b) (car a)))))))
+
+  (def- set-slot ((xs (vec Slot)) (i i64) (x Slot)) -> (vec Slot) (put xs i x))
+  (def- (e-put d) ((e (Emb d)) (i i64) (x Slot)) -> (Emb d) (emb-with-slots e (set-slot (emb-slots e) i x)))
+
+  ;; Allocates one slot's buffers on the host and the device, then its events. What was allocated is recorded even when
+  ;; a later allocation fails.
+  (def- (slot-mem d !e :where (Drv d !e)) ((cx (Cx d)) (bs (list (pair str i64))) (host bool) (m (map str int))) ->
+    (pair (pair bool (map str int)) (Cx d)) !e
+    (if (null bs)
+      (cons (cons t m) cx)
+      (let* ((n (cdr (car bs))) (r (step cx (if host (HostAlloc (if (fx> n 0) n 1)) (MemAlloc (if (fx> n 0) n 1)))))
+             (p (val-of (car r))))
+        (if (= p 0) (cons (cons nil m) (cdr r)) (slot-mem (cdr r) (cdr bs) host (put m (car (car bs)) p))))))
+  (def- (slot-events d !e :where (Drv d !e)) ((cx (Cx d)) (n i64) (acc (list int))) -> (pair (list int) (Cx d)) !e
+    (if (fx= n 0)
+      (cons (reverse acc) cx)
+      (let* ((r (step cx (EvNew))) (p (val-of (car r))))
+        (if (= p 0) (cons (reverse acc) (cdr r)) (slot-events (cdr r) (fx- n 1) (cons p acc))))))
+  (def- (e-slots d !e :where (Drv d !e)) ((e (Emb d)) (i i64)) -> (pair (? Fault) (Emb d)) !e
+    (if (fx>= i 3)
+      (cons nil e)
+      (let* ((bs (emb-slot-buffers (emb-cfg e) (emb-opts e))) (h (slot-mem (emb-cx e) bs t (map)))
+             ((d1 (pair (pair bool (map str int)) (Cx d)))
+              (if (car (car h)) (slot-mem (cdr h) bs nil (map)) (cons (cons nil (map)) (cdr h))))
+             ((v (pair (list int) (Cx d))) (if (car (car d1)) (slot-events (cdr d1) 4 nil) (cons nil (cdr d1))))
+             (x (make-slot 0 0 (cdr (car h)) (cdr (car d1)) (apply vec (car v)) (map) nil nil))
+             (e (-> e (emb-with-cx (cdr v)) (emb-with-slots (vec-push (emb-slots e) x)))))
+        (cond
+          ((not (car (car d1))) (cons (ef -3 "OOM allocating slot buffers") e))
+          ((fx< (length (car v)) 4) (cons (ef -4 "cuEventCreate failed for slot") e))
+          (t (e-slots e (fx+ i 1)))))))
+
+  (def- frees ((xs (list (pair int i64))) (acc (list Op))) -> (list Op)
+    (if (null xs) acc (frees (cdr xs) (cons (MemFree (car (car xs))) acc))))
+  (def- region-frees ((ks (list str)) (m (map str int)) (host bool) (acc (list Op))) -> (list Op)
+    (if (null ks) acc
+      (let ((p (region m (car ks)))) (region-frees (cdr ks) m host (cons (if host (HostFree p) (MemFree p)) acc)))))
+  (def- graph-dels ((ks (list i64)) (m (map i64 int)) (acc (list Op))) -> (list Op)
+    (if (null ks) acc (graph-dels (cdr ks) m (cons (ExecDel (get-or m (car ks) 0)) acc))))
+  (def- ev-dels ((v (vec int)) (i i64)) -> (list Op)
+    (if (fx>= i (len v)) nil (cons (EvDel (at v i)) (ev-dels v (fx+ i 1)))))
+  (def- slot-frees ((xs (vec Slot)) (i i64) (acc (list Op))) -> (list Op)
+    (if (fx>= i (len xs))
+      acc
+      (let ((x (at xs i)))
+        (slot-frees xs (fx+ i 1)
+                    (append (graph-dels (map-keys (slot-graphs x)) (slot-graphs x) nil) (ev-dels (slot-evs x) 0)
+                            (region-frees (map-keys (slot-h x)) (slot-h x) t nil)
+                            (region-frees (map-keys (slot-d x)) (slot-d x) nil nil) acc)))))
+  (def- grid-frees ((ks (list str)) (m (map str GridRope)) (acc (list Op))) -> (list Op)
+    (if (null ks) acc
+      (let ((g (get m (car ks)))) (grid-frees (cdr ks) m (if (null g) acc (cons (MemFree (gridrope-cs g)) acc))))))
+  ;; Waits for the engine's streams and for the default stream, which weight and rope uploads use.
+  (def- (stream-syncs d) ((e (Emb d))) -> (list Op)
+    (append (when-set (emb-sh e) (StreamSync (emb-sh e))) (when-set (emb-sc e) (StreamSync (emb-sc e)))
+            (when-set (emb-sd e) (StreamSync (emb-sd e))) (list (StreamSync 0))))
+  ;; A closed engine and why its destruction left something behind.
+  (def- (e-closing d) ((e (Emb d)) (cx (Cx d)) (dma i64) (msg str)) -> (pair (? Fault) (Emb d))
+    (let ((z (e-closed cx (emb-cfg e) (emb-opts e))))
+      (cons (if (fx= (cx-dead cx) 0) (make-fault -4 dma msg) (make-fault -9 1 (cat "CUDA context lost: " msg))) z)))
+
+  ;; Releases everything the engine owns and returns it closed, with a Fault when anything may be left. All streams must
+  ;; drain first: what the device may still use is never freed, and neither is the context that holds it. A poisoned engine only drops its records, without a driver call.
+  (def- (e-destroyed d !e :where (Drv d !e)) ((e (Emb d))) -> (pair (? Fault) (Emb d)) !e
+    (if (or (not (emb-prim e)) (emb-poison e) (not (fx= (cx-dead (emb-cx e)) 0)))
+      (cons (if (emb-prim e) (e-unready (emb-with-poison e t)) nil) (e-closed (emb-cx e) (emb-cfg e) (emb-opts e)))
+      (let-call (f e (e-enter e))
+        (if (fault-p f)
+          ;; Without the context the streams cannot drain, so device work is still in doubt.
+          (cons (make-fault (fault-code f) 1 (fault-msg f)) (e-closed (emb-cx e) (emb-cfg e) (emb-opts e)))
+          (let ((w (release (emb-cx e) (stream-syncs e) 0)))
+            (if (not (fx= (car w) 0))
+              (e-closing e (cdr (release (cdr w) (list (CtxPop)) 0)) 1 "stream drain failed; memory kept")
+              (let* ((q (drop-plans (cdr w))) (cx (cdr q)) (lt (cx-lt cx)) (mods (cx-mods cx))
+                     (ops (append (slot-frees (emb-slots e) 0 nil)
+                                  (grid-frees (map-keys (emb-ropes e)) (emb-ropes e) nil)
+                                  (frees (emb-wmem e) nil) (frees (emb-rope-mem e) nil)
+                                  (when-set (emb-vis e) (MemFree (emb-vis e)))
+                                  (when-set (emb-work e) (MemFree (emb-work e)))
+                                  (when-set (cx-ws cx) (MemFree (cx-ws cx)))
+                                  (when-set lt (LtDel lt)) (unload-ops (map-keys mods) mods nil)
+                                  (when-set (emb-sh e) (StreamDel (emb-sh e)))
+                                  (when-set (emb-sc e) (StreamDel (emb-sc e)))
+                                  (when-set (emb-sd e) (StreamDel (emb-sd e)))
+                                  (list (CtxPop) (PrimRelease (emb-dev e)))))
+                     (r (release cx ops (car q))))
+                (if (fx= (car r) 0) (cons nil (e-closed (cdr r) (emb-cfg e) (emb-opts e)))
+                  (e-closing e (cdr r) 0 (cat "releasing engine resources failed with code " (str (car r))))))))))))
+  ;; Destroys an engine and returns the driver, with a Fault when something could not be released.
+  (def (emb-destroy d !e :where (Drv d !e)) ((e (Emb d))) -> (pair (? Fault) d) !e
+    (let ((r (e-destroyed e))) (cons (car r) (cx-drv (emb-cx (cdr r))))))
+
+  (def- (e-unready d) ((e (Emb d))) -> (? Fault) (if (emb-poison e) (make-fault -9 1 "engine poisoned by fatal CUDA error") nil))
+
+  ;; Waits for all submitted work.
+  (def (emb-sync d !e :where (Drv d !e)) ((e (Emb d))) -> (pair (? Fault) (Emb d)) !e
+    (if (emb-poison e)
+      (cons (e-unready e) e)
+      (let-nil (e (e-enter e))
+        (e-leaving (? Fault)
+          (let-call (rc e (esteps e (list (StreamSync (emb-sh e)) (StreamSync (emb-sc e)) (StreamSync (emb-sd e)))))
+            (if (fx= rc 0) (cons nil e) (cons (make-fault -9 1 "stream synchronize failed") (emb-with-poison e t))))))))
+
+  (def- total ((xs (list (pair int i64))) (acc i64)) -> i64
+    (if (null xs) acc (total (cdr xs) (fx+ acc (cdr (car xs))))))
+  ;; Frees device memory up to the first failure, which poisons the engine. Returns what it still owns.
+  (def- (free-all d !e :where (Drv d !e)) ((e (Emb d)) (xs (list (pair int i64)))) ->
+    (pair (list (pair int i64)) (Emb d)) !e
+    (if (null xs) (cons nil e)
+      (let-call (r e (estep e (MemFree (car (car xs)))))
+        (if (fx= (rc-of r) 0) (free-all e (cdr xs)) (cons xs (emb-with-poison e t))))))
+  (def- buffer-total ((xs (list (pair str i64))) (acc i64)) -> i64
+    (if (null xs) acc (buffer-total (cdr xs) (fx+ acc (cdr (car xs))))))
+  ;; VRAM use in bytes: weights and rope tables, arenas, staging and pinned slots, workspace, and the device's own
+  ;; memory report. The engine keeps no KV cache, so kv is always 0.
+  (def (emb-vram d !e :where (Drv d !e)) ((e (Emb d))) -> (pair (Got EmbVram) (Emb d)) !e
+    (let-nil (e (if (emb-poison e) (cons (e-unready e) e) (e-enter e)))
+             (e-leaving (Got EmbVram)
+                        (let-call (m e (estep e (MemInfo)))
+                                  (let* ((w (fx+ (total (emb-wmem e) 0)
+                                                 (fx+ (total (emb-rope-mem e) 0) (emb-rope-bytes e))))
+                                         (a (emb-arena-of e))
+                                         (s (fx* (len (emb-slots e))
+                                                 (buffer-total (emb-slot-buffers (emb-cfg e) (emb-opts e)) 0)))
+                                         (ws 33554432))
+                                    (if (not (fx= (rc-of m) 0))
+                                      (cons (ef -4 "cuMemGetInfo failed") e)
+                                      (cons (make-embvram w (embarena-vis-bytes a) (embarena-bytes a) s s ws 0
+                                                        (fx+ w
+                                                             (fx+ (embarena-vis-bytes a)
+                                                                  (fx+ (embarena-bytes a) (fx+ s ws))))
+                                                        (curet-val m) (curet-aux m))
+                                          e)))))))
+
+  ;;; ---- Embedding weights ----
+
+  (def- emb-codes () -> StCodes (make-stcodes -20 -20 -20 -21 -23 104857600 nil))
+
+  ;; Shard names from an index may only name files beside it.
+  (def- safe-name ((n str)) -> bool
+    (and (fx> (len n) 0) (not (equal n ".")) (fx< (string-find n ".." 0) 0) (fx< (string-find n "/" 0) 0)
+         (fx< (string-find n "\\" 0) 0)
+         (fx< (bytes-find-byte n 0 0) 0)))
+  (def- index-shards ((ks (list str)) (m (map str any)) (seen (map str bool)) (acc (list str))) -> (? (list str))
+    (if (null ks)
+      (s/sort-strings acc)
+      (let ((v (get m (car ks))))
+        (cond ((not (and (stringp v) (safe-name v))) nil) ((has seen v) (index-shards (cdr ks) m seen acc))
+          (t (index-shards (cdr ks) m (put seen v t) (cons v acc)))))))
+  (def- parse-index ((text str)) -> (? (list str))
+    (let ((r (j/decode text)))
+      (if (or (not (eq (car r) 'ok)) (not (mapp (cdr r)))) nil
+        (let ((w (get (cdr r) "weight_map"))) (if (mapp w) (index-shards (map-keys w) w (map) nil) nil)))))
+  (def- in-dir ((dir str) (ns (list str))) -> (list str)
+    (if (null ns) nil (cons (cat dir "/" (car ns)) (in-dir dir (cdr ns)))))
+
+  ;; Loads model.safetensors, or the shards model.safetensors.index.json lists. A failed load frees what it uploaded, so
+  ;; it can be retried. Only an index that does not exist means a single file: one that is empty or cannot be read is an error.
+  (def (emb-load-dir d !e :where (Drv d !e)) ((e (Emb d)) (dir str)) -> (pair (? Fault) (Emb d)) !e
+    (cond
+      ((emb-poison e) (cons (e-unready e) e))
+      ((or (emb-loaded e) (equal dir ""))
+       (cons (ef -1 (if (emb-loaded e) "weights already loaded" "empty model directory")) e))
+      (t
+       (let-nil (e (e-enter e))
+         (e-leaving (? Fault)
+           (let* ((x (read-text (emb-cx e) (cat dir "/model.safetensors.index.json") 67108864)) (text (car x))
+                  (ns (cond ((stringp text) (parse-index text)) ((fx= text 2) (list "model.safetensors")) (t nil)))
+                  (e (emb-with-cx e (cdr x))))
+             (if (null ns)
+               (cons (ef -20 (if (stringp text) "index.json has a malformed or empty weight_map"
+                               "index.json is empty, too large or unreadable")) e)
+               (let* ((o (open-all (emb-cx e) (emb-codes) (no-archive) (in-dir dir ns))) (ar (cdr (car o)))
+                      (e (emb-with-cx e (cdr o)))
+                      ((r (pair (? Fault) (Emb d))) (if (null (car (car o)))
+                                                      (load-archive e ar)
+                                                      (cons (car (car o)) e))) (e (cdr r)))
+                 (finish-load (emb-with-cx e (close-archive (emb-cx e) ar)) (car r))))))))))
+
+  ;; Ends a load once its uploads drain. A failed one gives back its weights. The engine is poisoned, and keeps them,
+  ;; when the drain or a free fails.
+  (def- (finish-load d !e :where (Drv d !e)) ((e (Emb d)) (f (? Fault))) -> (pair (? Fault) (Emb d)) !e
+    (if (emb-poison e)
+      (cons f e)
+      (let-nil (e (settle-copies e "weight upload"))
+        (if (null f)
+          (cons nil (emb-with-loaded e t))
+          (let* ((m (embweights-at (emb-weights e)))
+                 (keep (if (has m "cos") (map "cos" (region m "cos") "sin" (region m "sin")) (map))))
+            (let-call (left e (free-all e (emb-wmem e)))
+              (cons f (-> e (emb-with-weights (emb-index-of (emb-cfg e) keep)) (emb-with-wmem left)))))))))
+
+  ;; Copies n elements of a tensor in 32 MiB pieces, converting to BF16.
+  (def- (copy-tensor d !e :where (Drv d !e)) ((cx (Cx d)) (x Tensor) (dst int) (i i64) (n i64) (w i64)) ->
+    (pair i64 (Cx d)) !e
+    (if (fx>= i n)
+      (cons 0 cx)
+      (let*
+        ((k (if (fx< (fx- n i) 16777216) (fx- n i) 16777216)) (r (read-tensor cx x (fx* i w) (fx* k w))) (raw (car r)))
+        (if (null raw)
+          (cons -20 (cdr r))
+          (let ((p (steps (cdr r) (list (H2DNow (+ dst (fx* 2 i)) (bf16-of raw (tensor-dtype x)))))))
+            (if (fx= (car p) 0) (copy-tensor (cdr p) x dst (fx+ i k) n w) (cons -4 (cdr p))))))))
+  ;; Bytes per element of a weight dtype the loader converts to BF16, or 0.
+  (def- weight-width ((x Tensor)) -> i64 (case (tensor-dtype x) (("BF16" "F16") 2) ("F32" 4) (else 0)))
+  ;; Copies the checked parts of a wanted tensor to consecutive addresses from dst.
+  (def- (copy-parts d !e :where (Drv d !e)) ((cx (Cx d)) (ar Archive) (ps (list (pair str i64))) (dst int)) ->
+    (pair (? Fault) (Cx d)) !e
+    (if (null ps)
+      (cons nil cx)
+      (let* ((name (car (car ps))) (n (cdr (car ps))) (x (get (archive-tensors ar) name)))
+        (if (null x)
+          (cons (ef -23 (cat "missing required tensor: " name)) cx)
+          (let ((r (copy-tensor cx x dst 0 n (weight-width x))))
+            (if (fx= (car r) 0) (copy-parts (cdr r) ar (cdr ps) (+ dst (fx* 2 n)))
+              (cons (ef (car r) (cat "copy failed for " name)) (cdr r))))))))
+  (def- parts-total ((ps (list (pair str i64))) (acc i64)) -> i64
+    (if (null ps) acc (parts-total (cdr ps) (fx+ acc (cdr (car ps))))))
+  ;; Why a checkpoint cannot fill wanted tensors, or nil. It runs before anything is allocated, so sizes a file claims
+  ;; but does not hold cost nothing.
+  (def- parts-fault ((ps (list (pair str i64))) (ar Archive)) -> (? Fault)
+    (if (null ps)
+      nil
+      (let* ((name (car (car ps))) (n (cdr (car ps))) (x (get (archive-tensors ar) name)))
+        (cond ((null x) (ef -23 (cat "missing required tensor: " name)))
+          ((or (fx= (weight-width x) 0) (not (= (shape-count (tensor-shape x) n) n))
+               (not (= (tensor-len x) (* n (weight-width x)))))
+           (ef -23 (cat "dtype or shape mismatch for " name)))
+          (t (parts-fault (cdr ps) ar))))))
+  (def- wants-fault ((ws (list Want)) (ar Archive)) -> (? Fault)
+    (if (null ws) nil (let ((f (parts-fault (want-parts (car ws)) ar))) (if (null f) (wants-fault (cdr ws) ar) f))))
+
+  ;; Uploads every wanted tensor into its own allocation. Int8 mode quantizes a matrix right after it lands and frees
+  ;; the BF16 copy, so the two never coexist for more than one matrix.
+  (def- (load-wants d !e :where (Drv d !e)) ((e (Emb d)) (ar Archive) (ws (list Want)) (m (map str int))) ->
+    (pair (? Fault) (Emb d)) !e
+    (if (null ws)
+      (cons nil (emb-with-weights e (emb-index (emb-cfg e) m)))
+      (let* ((w (car ws)) (n (parts-total (want-parts w) 0)) (key (want-key w)))
+        (let-call (p e (e-alloc e (fx* 2 n)))
+          (if (= p 0)
+            (cons (ef -3 "OOM allocating weights") e)
+            (let* ((e (emb-with-wmem e (cons (cons p (fx* 2 n)) (emb-wmem e))))
+                   (r (copy-parts (emb-cx e) ar (want-parts w) p)) (e (emb-with-cx e (cdr r)))
+                   (q (int8-part (emb-cfg e) key)))
+              (cond
+                ((not (null (car r))) (cons (car r) e))
+                ((null q) (load-wants e ar (cdr ws) (put m key p)))
+                (t (let-ok (k e (quantize e p (nth 2 q) (nth 3 q)))
+                     (let ((pre (key-layer key)))
+                       (load-wants e ar (cdr ws)
+                                   (put (put m (cat pre (str (nth 1 q))) (car k)) (cat pre (str (fx+ 1 (nth 1 q))))
+                                        (cdr k)))))))))))))
+  (def- (load-archive d !e :where (Drv d !e)) ((e (Emb d)) (ar Archive)) -> (pair (? Fault) (Emb d)) !e
+    (let* ((ws (emb-wants (emb-cfg e) ar)) (f (wants-fault ws ar)))
+      (if (null f) (load-wants e ar ws (embweights-at (emb-weights e))) (cons f e))))
+
+  ;; "lm.7." of the key "lm.7.12".
+  (def- key-layer ((k str)) -> str (sub k 0 (fx+ 1 (string-find k "." 3))))
+  (def- int8-part ((c EmbCfg) (key str)) -> (? (list i64))
+    (if (or (not (fx= (embcfg-prec c) 1)) (not (s/starts-with key "lm."))) nil
+      (part-for (emb-int8-parts c) (sub key (len (key-layer key)) (len key)))))
+  (def- part-for ((ps (list (list i64))) (i str)) -> (? (list i64))
+    (cond ((null ps) nil) ((equal (str (car (car ps))) i) (car ps)) (t (part-for (cdr ps) i))))
+
+  ;; Replaces the newest weight allocation, a BF16 matrix, with int8 rows and their scales. Returns both addresses.
+  (def- (quantize d !e :where (Drv d !e)) ((e (Emb d)) (p int) (rows i64) (k i64)) ->
+      (pair (Got (pair int int)) (Emb d)) !e
+    (let-call (q e (e-alloc e (fx+ (align256 (fx* rows k)) (fx* 4 rows))))
+              (if (= q 0)
+                  (cons (ef -3 "OOM quantizing weights") e)
+                  (let* ((sc (+ q (align256 (fx* rows k)))) (old (emb-wmem e))
+                       (own (cons q (fx+ (align256 (fx* rows k)) (fx* 4 rows)))) (e (emb-with-wmem e (cons own old)))
+                       (r (quant-chunks (emb-cx e) p q sc 0 rows k (let ((n (fx/ 8388608 k))) (if (fx< n 1) 1 n))))
+                       (e (emb-with-cx e (cdr r))))
+                    (if (not (null (car r)))
+                        (cons (car r) e)
+                        (let-call (left e (free-all e (list (car old))))
+                                  (if (null left)
+                                      (cons (cons q sc) (emb-with-wmem e (cons own (cdr old))))
+                                      (cons (ef -4 "freeing BF16 weights failed; engine poisoned") e))))))))
+  (def- (quant-chunks d !e :where (Drv d !e))
+      ((cx (Cx d)) (p int) (q int) (sc int) (i i64) (rows i64) (k i64) (most i64)) -> (pair (? Fault) (Cx d)) !e
+    (if (fx>= i rows)
+        (cons nil cx)
+        (let* ((n (if (fx< (fx- rows i) most) (fx- rows i) most))
+               (r (step cx (D2HNow (+ p (fx* 2 (fx* i k))) (fx* 2 (fx* n k))))) (b (curet-bytes (car r))))
+          (if (not (and (fx= (rc-of (car r)) 0) (fx= (len b) (fx* 2 (fx* n k)))))
+              (cons (ef -4 "reading weights back failed") (cdr r))
+              (let ((z (quantize-rows b k)))
+                (if (null z)
+                    (cons (ef -24 "nonfinite weight in int8 quantization") (cdr r))
+                    (let ((w (steps (cdr r)
+                                    (list (H2DNow (+ q (fx* i k)) (car z)) (H2DNow (+ sc (fx* 4 i)) (cdr z))))))
+                      (if (fx= (car w) 0)
+                          (quant-chunks (cdr w) p q sc (fx+ i n) rows k most)
+                          (cons (ef -4 "int8 upload failed") (cdr w))))))))))
+
+  ;; BF16 noise in [-0.02, 0.02) from a 32-bit linear congruential generator, and the generator's next state.
+  (def- noise ((n i64) (g i64) (out !strbuf)) -> (pair str i64)
+    (if (fx= n 0)
+        (cons (strbuf-to-str out) g)
+        (let* ((g (fxand (fx+ (fx* g 1664525) 1013904223) 4294967295))
+               (u (f64- (f64/ (f64 (fxand (fxshr g 16) 65535)) 32768.0) 1.0)) (b (f64->f32-bits (f64* u 0.02))))
+          (noise (fx- n 1) g
+                 (strbuf-push-u16! out (fxand (fxshr (fx+ b (fx+ 32767 (fxand (fxshr b 16) 1))) 16) 65535))))))
+  (def- ones ((n i64) (out !strbuf)) -> str
+    (if (fx= n 0) (strbuf-to-str out) (ones (fx- n 1) (strbuf-push-u16! out 16256))))
+  (def- (fill-noise d !e :where (Drv d !e)) ((cx (Cx d)) (p int) (n i64) (g i64)) -> (pair i64 (Cx d)) !e
+    (if (fx<= n 0)
+      (cons g cx)
+      (let* ((k (if (fx< n 2097152) n 2097152)) (b (noise k g (strbuf-new (fx+ 16 (fx* 2 k)))))
+             (r (steps cx (list (H2DNow p (car b))))))
+        (if (fx= (car r) 0) (fill-noise (cdr r) (+ p (fx* 2 k)) (fx- n k) (cdr b)) (cons -1 (cdr r))))))
+  (def- norm-key ((k str)) -> bool
+    (or (equal k "final") (s/ends-with k ".0") (s/ends-with k ".4") (s/ends-with k ".5") (s/ends-with k ".8")))
+  (def- (load-noise d !e :where (Drv d !e)) ((e (Emb d)) (ws (list Want)) (m (map str int)) (g i64)) ->
+      (pair (? Fault) (Emb d)) !e
+    (if (null ws)
+        (cons nil (emb-with-weights e (emb-index (emb-cfg e) m)))
+        (let* ((w (car ws)) (n (parts-total (want-parts w) 0)) (key (want-key w)))
+          (let-call (p e (e-alloc e (fx* 2 n)))
+                    (if (= p 0)
+                        (cons (ef -3 "OOM allocating weights") e)
+                        (let* ((e (emb-with-wmem e (cons (cons p (fx* 2 n)) (emb-wmem e))))
+                               ((r (pair i64 (Cx d)))
+                                (if (norm-key key)
+                                    (let ((x (steps (emb-cx e)
+                                                    (list (H2DNow p (ones n (strbuf-new (fx+ 16 (fx* 2 n)))))))))
+                                      (cons (if (fx= (car x) 0) g -1) (cdr x)))
+                                    (fill-noise (emb-cx e) p n g)))
+                               (e (emb-with-cx e (cdr r))))
+                          (if (fx< (car r) 0)
+                              (cons (ef -4 "synthetic upload failed") e)
+                              (load-noise e (cdr ws) (put m key p) (car r)))))))))
+
+  ;; Fills a BF16 Qwen3-Embed engine with seeded noise, for benchmarks and tests without a checkpoint.
+  (def (emb-load-synthetic d !e :where (Drv d !e)) ((e (Emb d)) (seed i64)) -> (pair (? Fault) (Emb d)) !e
+    (let ((c (emb-cfg e)) (g (fxand seed 4294967295)))
+      (cond
+        ((emb-poison e) (cons (e-unready e) e))
+        ((or (emb-loaded e) (not (fx= (embcfg-profile c) 1)) (not (fx= (embcfg-prec c) 0)))
+         (cons (ef -1 "synthetic loading needs an empty qwen3_embed BF16 engine") e))
+        (t (let-nil (e (e-enter e))
+             (e-leaving (? Fault)
+               (let-call (f e
+                            (load-noise e (emb-wants c (no-archive)) (embweights-at (emb-weights e))
+                                        (if (fx= g 0) 2654435761 g))) (finish-load e f))))))))
+
+  ;;; ---- Embedding warmup ----
+
+  ;; Gives every slot's device buffers valid contents, so eager warmup runs and captures see a well-formed batch.
+  (def- warm-ops ((c EmbCfg) (o EmbOpts) (d (map str int)) (n i64)) -> (list Op)
+    (let* ((lm (emb-lm-p c)) (rgb (embopts-rgb o)) (want (if lm 4096 (fx* (embopts-imgs o) 442368))))
+      (append (list (Set8Now (region d "tok") 0 (fx* 4 n)) (Set8Now (region d "pos") 0 (fx* 4 n))
+                    (Set8Now (region d "p3d") 0 (fx* 12 n)) (Set8Now (region d "slot") 255 (fx* 4 n))
+                    (H2DNow (region d "cu") (pack-i32 (list 0 (if lm 1 729))))
+                    (H2DNow (region d "ns") (pack-i32 (list 1)))
+                    (H2DNow (region d "dims") (pack-i32 (list (embcfg-out-dim c)))))
+              (let ((k (if (emb-vit-p c) (if (fx< want rgb) want rgb) 4096)))
+                (if (fx> k 0) (list (Set8Now (region d "rgb") 128 k)) nil)))))
+  (def- all-warm-ops ((c EmbCfg) (o EmbOpts) (xs (vec Slot)) (i i64)) -> (list Op)
+    (if (fx>= i (len xs)) nil
+      (append (warm-ops c o (slot-d (at xs i)) (embopts-toks o)) (all-warm-ops c o xs (fx+ i 1)))))
+  ;; Waits for the default stream, which synchronous copies and fills use. A failure poisons the engine.
+  (def- (settle-copies d !e :where (Drv d !e)) ((e (Emb d)) (what str)) -> (pair (? Fault) (Emb d)) !e
+    (let-call (s e (estep e (StreamSync 0)))
+      (if (fx= (rc-of s) 0) (cons nil e)
+        (cons (make-fault -4 1 (cat what " sync failed; engine poisoned")) (emb-with-poison e t)))))
+
+  ;; The forward pass of a slot for n tokens or images.
+  (def- (forward d) ((e (Emb d)) (i i64) (n i64) (nvis i64)) -> (list Cmd)
+    (let ((c (emb-cfg e)) (d (slot-d (at (emb-slots e) i))))
+      (if (emb-lm-p c) (emb-lm-prog c (emb-opts e) (emb-arena-of e) (emb-weights e) d n nvis)
+        (emb-siglip2-prog c (emb-opts e) (emb-arena-of e) (emb-weights e) d n))))
+
+  (def- (capture-slots d !e :where (Drv d !e)) ((e (Emb d)) (i i64) (n i64) (nvis i64)) -> (pair (? Fault) (Emb d)) !e
+    (if (fx>= i (len (emb-slots e)))
+        (cons nil e)
+        (let* ((r (capture (emb-cx e) (forward e i n nvis) (emb-sc e) 2)) (e (emb-with-cx e (cdr r)))
+               (x (at (emb-slots e) i)))
+          (if (= (car r) 0)
+              (cons (ef -25 "CUDA Graph capture failed") e)
+              (capture-slots (e-put e i (slot-with-graphs x (put (slot-graphs x) n (car r)))) (fx+ i 1) n nvis)))))
+  ;; Runs each size once eagerly, which also tunes its GEMM plans, then captures it for every slot. A run that does not
+  ;; drain poisons the engine.
+  (def- (warm-sizes d !e :where (Drv d !e)) ((e (Emb d)) (ns (list i64)) (nvis i64)) -> (pair (? Fault) (Emb d)) !e
+    (if (null ns)
+      (cons nil e)
+      (let-call (rc e (eexec e (forward e 0 (car ns) nvis) (emb-sc e)))
+        (let-call (s e (estep e (StreamSync (emb-sc e))))
+          (cond
+            ((not (fx= (rc-of s) 0))
+             (cons (make-fault -25 1 "warmup sync failed; engine poisoned") (emb-with-poison e t)))
+            ((not (fx= rc 0)) (cons (ef -25 "warmup failed") e))
+            (t (let-nil (e (if (embopts-no-graph (emb-opts e)) (cons nil e) (capture-slots e 0 (car ns) nvis)))
+                 (warm-sizes e (cdr ns) nvis))))))))
+  (def- drop-graphs ((xs (vec Slot)) (i i64)) -> (vec Slot)
+    (if (fx>= i (len xs)) xs (drop-graphs (put xs i (slot-with-graphs (at xs i) (map))) (fx+ i 1))))
+  (def- all-graph-dels ((xs (vec Slot)) (i i64)) -> (list Op)
+    (if (fx>= i (len xs))
+        nil
+        (append (graph-dels (map-keys (slot-graphs (at xs i))) (slot-graphs (at xs i)) nil)
+                (all-graph-dels xs (fx+ i 1)))))
+
+  ;; Prepares a loaded engine to serve. A failure destroys the graphs captured so far and may be retried, unless it poisoned the engine.
+  (def (emb-warmup d !e :where (Drv d !e)) ((e (Emb d))) -> (pair (? Fault) (Emb d)) !e
+    (cond
+      ((emb-poison e) (cons (e-unready e) e))
+      ((not (emb-loaded e)) (cons (ef -5 "load weights before warmup") e))
+      ((emb-ready e) (cons nil e))
+      (t
+       (let-nil (e (e-enter e))
+         (e-leaving (? Fault)
+           (let-call (rc e (esteps e (all-warm-ops (emb-cfg e) (emb-opts e) (emb-slots e) 0)))
+             (let-nil (e (settle-copies e "warmup"))
+               (if (not (fx= rc 0))
+                 (cons (ef -4 "warmup slot initialization failed") e)
+                 (let-call (f e
+                              (warm-sizes e (emb-graph-sizes (emb-cfg e) (emb-opts e))
+                                          (if (emb-vl-p (emb-cfg e)) (embopts-vis (emb-opts e)) 0)))
+                   (cond ((null f) (cons nil (emb-with-ready e t))) ((emb-poison e) (cons f e))
+                     (t (let* ((r (release (emb-cx e) (all-graph-dels (emb-slots e) 0) 0)) (e (emb-with-cx e (cdr r))))
+                          (cons f (if (fx= (car r) 0) (emb-with-slots e (drop-graphs (emb-slots e) 0))
+                                    (emb-with-poison e t)))))))))))))))
+
+  ;;; ---- Leases ----
+
+  (def- find-state ((xs (vec Slot)) (s i64) (i i64)) -> i64
+    (cond ((fx>= i (len xs)) -1) ((fx= (slot-state (at xs i)) s) i) (t (find-state xs s (fx+ i 1)))))
+
+  ;; Takes a free slot for one batch.
+  (def (emb-acquire d) ((e (Emb d))) -> (pair (Got Lease) (Emb d))
+    (let ((i (find-state (emb-slots e) 0 0)))
+      (cond ((emb-poison e) (cons (e-unready e) e))
+            ((not (emb-ready e)) (cons (ef -5 "engine not warmed up") e))
+            ((fx< i 0) (cons (ef -6 "all 3 slots busy") e))
+            (t (let* ((x (at (emb-slots e) i)) (g (fx+ 1 (slot-gen x))))
+                 (cons (make-lease i g (emb-id e))
+                       (e-put e i (-> x (slot-with-state 1) (slot-with-gen g) (slot-with-staged nil)))))))))
+
+  ;; The slot of a current lease of this engine, or nil.
+  (def- (leased d) ((e (Emb d)) (l Lease)) -> (? Slot)
+    (let ((i (lease-slot l)))
+      (if (not (and (= (lease-engine l) (emb-id e)) (in-range i 0 (fx- (len (emb-slots e)) 1)))) nil
+        (let ((x (at (emb-slots e) i))) (if (fx= (slot-gen x) (lease-gen l)) x nil)))))
+  (def- stale () -> Fault (ef -7 "lease is stale or foreign, or its slot is in another state"))
+
+  (def- host-puts ((xs (list (pair str str))) (h (map str int))) -> (list Op)
+    (if (null xs) nil (cons (HostPut (region h (car (car xs))) (cdr (car xs))) (host-puts (cdr xs) h))))
+
+  ;; Checks a batch and writes it to the slot's pinned buffers. It may be called again to replace the batch; a refused
+  ;; one leaves the slot as it was, and a failed write leaves it without a batch.
+  (def (emb-write d !e :where (Drv d !e)) ((e (Emb d)) (l Lease) (b EmbBatch)) -> (pair (? Fault) (Emb d)) !e
+    (let ((x (leased e l)))
+      (cond
+        ((emb-poison e) (cons (e-unready e) e))
+        ((or (null x) (not (fx= (slot-state x) 1))) (cons (stale) e))
+        (t
+         (let ((k (emb-check-batch (emb-cfg e) (emb-opts e) b)))
+           (if (fault-p k)
+             (cons k e)
+             (let-call (rc e (esteps e (host-puts (staged-data k) (slot-h x))))
+               (e-gate
+                 (if (fx= rc 0) (cons nil (e-put e (lease-slot l) (slot-with-staged x k)))
+                   (cons (ef -4 "writing pinned buffers failed")
+                     (e-put e (lease-slot l) (slot-with-staged x nil))))))))))))
+
+  (def- slot-copies ((xs (list (pair str str))) (h (map str int)) (d (map str int)) (st int)) -> (list Op)
+    (if (null xs) nil
+      (let ((k (car (car xs))))
+        (cons (H2D (region d k) (region h k) (len (cdr (car xs))) st) (slot-copies (cdr xs) h d st)))))
+
+  ;; Images from the front of xs that share a size and lie back to back, as a count and the rest.
+  (def- same-run ((xs (list EmbImg)) (h i64) (w i64) (off i64) (n i64)) -> (pair i64 (list EmbImg))
+    (if (or (null xs)
+            (not (and (fx= (embimg-h (car xs)) h) (fx= (embimg-w (car xs)) w) (fx= (embimg-rgb (car xs)) off))))
+        (cons n xs)
+        (same-run (cdr xs) h w (fx+ off (fx* 3 (fx* h w))) (fx+ n 1))))
+
+  ;; Rope tables of a grid, built once. The cache is dropped when it would pass 64 MiB, after the compute stream drains.
+  (def- (grid-rope d !e :where (Drv d !e)) ((e (Emb d)) (gh i64) (gw i64)) -> (pair (Got GridRope) (Emb d)) !e
+    (let* ((k (cat (str gh) "x" (str gw))) (hit (get (emb-ropes e) k))
+           (n (fx* 4 (fx* (fx* gh gw) (embcfg-vhd (emb-cfg e))))))
+      (if (not (null hit))
+          (cons hit e)
+          (let-nil (e (if (and (fx> (emb-rope-bytes e) 0) (fx> (fx+ (emb-rope-bytes e) n) 67108864))
+                          (evict-ropes e)
+                          (cons nil e)))
+                   (let-call (p e (e-alloc e n))
+                             (if (= p 0)
+                                 (cons (ef -4 "rope table allocation failed") e)
+                                 (let* ((s (emb-grid-rope gh gw (embcfg-vhd (emb-cfg e))))
+                                        (g (make-gridrope p (+ p (len (car s))) n))
+                                        (e (-> e (emb-with-ropes (put (emb-ropes e) k g))
+                                               (emb-with-rope-bytes (fx+ n (emb-rope-bytes e))))))
+                                   (let-call
+                                     (rc e (esteps e (list (H2DNow p (car s)) (H2DNow (gridrope-sn g) (cdr s)))))
+                                     (let-nil (e (settle-copies e "rope table"))
+                                       (if (fx= rc 0) (cons g e)
+                                         (let-call (_ e (drop-ropes e (list k)))
+                                           (cons (ef -4 "rope table upload failed") e))))))))))))
+  ;; Empties the rope cache. A failed drain or free poisons the engine, which keeps every table not yet freed.
+  (def- (evict-ropes d !e :where (Drv d !e)) ((e (Emb d))) -> (pair (? Fault) (Emb d)) !e
+    (let-call (s e (estep e (StreamSync (emb-sc e))))
+      (if (fx= (rc-of s) 0) (drop-ropes e (map-keys (emb-ropes e)))
+        (cons (make-fault -4 1 "rope eviction sync failed; engine poisoned") (emb-with-poison e t)))))
+  (def- (drop-ropes d !e :where (Drv d !e)) ((e (Emb d)) (ks (list str))) -> (pair (? Fault) (Emb d)) !e
+    (let ((g (if (null ks) nil (get (emb-ropes e) (car ks)))))
+      (if (null g)
+        (cons nil e)
+        (let-call (r e (estep e (MemFree (gridrope-cs g))))
+          (if (fx= (rc-of r) 0)
+            (drop-ropes (-> e (emb-with-ropes (del (emb-ropes e) (car ks)))
+                            (emb-with-rope-bytes (fx- (emb-rope-bytes e) (gridrope-bytes g)))) (cdr ks))
+            (cons (ef -4 "freeing a rope table failed; engine poisoned") (emb-with-poison e t)))))))
+
+  ;; Encodes a batch's images, one program per run of equal sizes.
+  (def- (run-vision d !e :where (Drv d !e)) ((e (Emb d)) (xs (list EmbImg)) (rgb int) (row i64)) ->
+      (pair i64 (Emb d)) !e
+    (if (null xs)
+        (cons 0 e)
+        (let* ((x (car xs)) (h (embimg-h x)) (w (embimg-w x)) (r (same-run xs h w (embimg-rgb x) 0)))
+          (let-call (g e (grid-rope e (fx/ h 16) (fx/ w 16)))
+                    (if (fault-p g)
+                        (cons 1 e)
+                        (let-call (rc e
+                                      (eexec e
+                                             (emb-vision-prog (emb-cfg e) (emb-arena-of e) (emb-weights e) (car r) h w
+                                                              (+ rgb (embimg-rgb x)) row (gridrope-cs g)
+                                                              (gridrope-sn g))
+                                             (emb-sc e)))
+                                  (if (fx= rc 0)
+                                      (run-vision e (cdr r) rgb (fx+ row (fx* (car r) (fx* (fx/ h 32) (fx/ w 32)))))
+                                      (cons rc e))))))))
+
+  ;; After a failed submit, waits for the streams it touched. If they drain, the slot is free again. If not, or if the
+  ;; failure had already poisoned the engine, the slot stays failed because the device may still use it.
+  (def- (recover d !e :where (Drv d !e)) ((e (Emb d)) (i i64) (stages i64) (msg str)) -> (pair (? Fault) (Emb d)) !e
+    (let* ((sts (append (list (StreamSync (emb-sh e))) (if (fx> stages 1) (list (StreamSync (emb-sc e))) nil)
+                        (if (fx> stages 2) (list (StreamSync (emb-sd e))) nil)))
+           (r (if (emb-poison e) (cons 1 (emb-cx e)) (release (emb-cx e) sts 0))) (e (emb-with-cx e (cdr r)))
+           (x (at (emb-slots e) i)))
+      (if (fx= (car r) 0) (cons (ef -4 msg) (e-put e i (slot-with-state x 0)))
+        (cons (make-fault -4 1 msg) (emb-with-poison (e-put e i (slot-with-state x 4)) t)))))
+
+  ;; Submits a written batch: copy in, compute, copy out, each on its own stream and chained by events.
+  (def (emb-commit d !e :where (Drv d !e)) ((e (Emb d)) (l Lease) (eager bool)) -> (pair (? Fault) (Emb d)) !e
+    (let* ((x (leased e l)) (k (if (null x) nil (slot-staged x))))
+      (cond
+        ((emb-poison e) (cons (e-unready e) e))
+        ((or (null x) (not (fx= (slot-state x) 1))) (cons (stale) e))
+        ((null k) (cons (ef -10 "commit before a batch was written") e))
+        (t (let-nil (e (e-enter e)) (e-leaving (? Fault) (submit e (lease-slot l) x k eager)))))))
+
+  (def- (submit d !e :where (Drv d !e)) ((e (Emb d)) (i i64) (x Slot) (k Staged) (eager bool)) ->
+      (pair (? Fault) (Emb d)) !e
+    (let* ((v (slot-evs x)) (d (slot-d x)) (h (slot-h x)) (lm (emb-lm-p (emb-cfg e))) (b (staged-bucket k))
+           (ge (if eager 0 (get-or (slot-graphs x) (if lm b (fx/ b 729)) 0))) (n (staged-seqs k))
+           (e (e-put e i (-> x (slot-with-state 2) (slot-with-replayed (> ge 0))))))
+      (let-call (rc e
+                    (esteps e
+                            (append (list (EvRec (at v 0) (emb-sh e))) (slot-copies (staged-data k) h d (emb-sh e))
+                                    (list (EvRec (at v 1) (emb-sh e))))))
+                (if (not (fx= rc 0))
+                    (recover e i 1 "H2D failed")
+                    (let-call (rc e (compute e i k ge))
+                              (if (not (fx= rc 0))
+                                  (recover e i 2 "compute failed")
+                                  (let-call (rc e
+                                                (esteps e
+                                                        (list (StreamWait (emb-sd e) (at v 2))
+                                                              (D2H (region h "out") (region d "out")
+                                                                   (fx* 4 (fx* n (embcfg-out-dim (emb-cfg e))))
+                                                                   (emb-sd e))
+                                                              (D2H (region h "st") (region d "st") n (emb-sd e))
+                                                              (EvRec (at v 3) (emb-sd e)))))
+                                            (if (fx= rc 0) (cons nil e) (recover e i 3 "D2H failed")))))))))
+  (def- (compute d !e :where (Drv d !e)) ((e (Emb d)) (i i64) (k Staged) (ge int)) -> (pair i64 (Emb d)) !e
+    (let* ((x (at (emb-slots e) i)) (v (slot-evs x)) (st (emb-sc e)) (b (staged-bucket k)))
+      (let-call (rc e (esteps e (list (StreamWait st (at v 1)))))
+        (if (not (fx= rc 0))
+          (cons rc e)
+          (let-call
+            (rc e (if (emb-vl-p (emb-cfg e)) (run-vision e (staged-imgs k) (region (slot-d x) "rgb") 0) (cons 0 e)))
+            (if (not (fx= rc 0))
+              (cons rc e)
+              (let-call (rc e
+                            (if (> ge 0) (esteps e (list (GraphRun ge st)))
+                              (eexec e (forward e i (if (emb-lm-p (emb-cfg e)) b (fx/ b 729)) (staged-vis k)) st)))
+                (if (fx= rc 0) (esteps e (list (EvRec (at v 2) st))) (cons rc e)))))))))
+
+  ;; Milliseconds between two events.
+  (def- (span-ms d !e :where (Drv d !e)) ((e (Emb d)) (a int) (b int)) -> (pair (Got f64) (Emb d)) !e
+    (let-call (r e (estep e (EvMs a b)))
+      (cons (if (fx= (rc-of r) 0) (ms-val r) (ef -4 "reading event times failed")) e)))
+  ;; The status byte of each of n items, all 0, 1 or 2.
+  (def- (read-status d !e :where (Drv d !e)) ((e (Emb d)) (x Slot) (n i64)) -> (pair (Got str) (Emb d)) !e
+    (let-call (r e (estep e (HostGet (region (slot-h x) "st") n)))
+      (let ((s (curet-bytes r)))
+        (cons
+          (if (and (got-all r n) (fx= (fx+ (count-byte s 0 0 0) (fx+ (count-byte s 1 0 0) (count-byte s 2 0 0))) n)) s
+                (ef -4 "reading item statuses failed")) e))))
+
+  ;; Statistics of a finished batch. A read or timing that fails is an error, not a batch without bad items.
+  (def- (stats-of d !e :where (Drv d !e)) ((e (Emb d)) (x Slot)) -> (pair (Got EmbStats) (Emb d)) !e
+    (let ((v (slot-evs x)) (k (slot-staged x)))
+      (if (null k)
+        (cons (stale) e)
+        (let-ok (s e (read-status e x (staged-seqs k)))
+          (let-ok (a e (span-ms e (at v 0) (at v 1)))
+            (let-ok (b e (span-ms e (at v 1) (at v 2)))
+              (let-ok (c1 e (span-ms e (at v 2) (at v 3)))
+                (let-ok (d1 e (span-ms e (at v 0) (at v 3)))
+                  (cons (make-embstats (staged-bucket k) (slot-replayed x) (count-byte s 1 0 0) (count-byte s 2 0 0) a b
+                                       c1 d1)
+                        e)))))))))
+
+  ;; Resolves a submitted batch from its last event with op: query returns 600 while it runs, sync blocks.
+  (def- (resolve d !e :where (Drv d !e)) ((e (Emb d)) (l Lease) (block bool)) -> (pair (Got EmbStats) (Emb d)) !e
+    (let ((x (leased e l)))
+      (cond
+        ((emb-poison e) (cons (e-unready e) e))
+        ((or (null x) (not (in-range (slot-state x) 2 3))) (cons (stale) e))
+        (t
+         (let-nil (e (e-enter e))
+           (e-leave (settle e l x block)))))))
+  (def- (settle d !e :where (Drv d !e)) ((e (Emb d)) (l Lease) (x Slot) (block bool)) ->
+      (pair (Got EmbStats) (Emb d)) !e
+    (if (fx= (slot-state x) 3)
+        (stats-of e x)
+        (let-call (r e (estep e (if block (EvSync (at (slot-evs x) 3)) (EvQuery (at (slot-evs x) 3)))))
+                  (cond ((and (not block) (fx= (rc-of r) 600)) (cons (ef -5 "in flight") e))
+                        ((not (fx= (rc-of r) 0))
+                         (cons (make-fault -9 1 "CUDA event error; engine poisoned")
+                               (emb-with-poison (e-put e (lease-slot l) (slot-with-state x 4)) t)))
+                        (t (let ((y (slot-with-state x 3))) (stats-of (e-put e (lease-slot l) y) y)))))))
+  ;; Statistics of a finished batch, or -5 while it is still running.
+  (def (emb-query d !e :where (Drv d !e)) ((e (Emb d)) (l Lease)) -> (pair (Got EmbStats) (Emb d)) !e (resolve e l nil))
+  ;; Waits for a batch and returns its statistics.
+  (def (emb-wait d !e :where (Drv d !e)) ((e (Emb d)) (l Lease)) -> (pair (Got EmbStats) (Emb d)) !e (resolve e l t))
+
+
+  ;; Embeddings of a finished batch. They stay readable until the lease is finalized.
+  (def (emb-read d !e :where (Drv d !e)) ((e (Emb d)) (l Lease)) -> (pair (Got EmbOut) (Emb d)) !e
+    (let* ((x (leased e l)) (k (if (null x) nil (slot-staged x))))
+      (if (or (emb-poison e) (null x) (null k) (not (fx= (slot-state x) 3)))
+        (cons (if (emb-poison e) (e-unready e) (stale)) e)
+        (let* ((n (staged-seqs k)) (w (embcfg-out-dim (emb-cfg e))) (h (slot-h x)) (dims (staged-dims (staged-data k))))
+          (e-gate
+            (let-call (b e (estep e (HostGet (region h "out") (fx* 4 (fx* n w)))))
+              (if (not (got-all b (fx* 4 (fx* n w))))
+                (cons (ef -4 "reading pinned buffers failed") e)
+                (let-ok (s e (read-status e x n))
+                  (cons (make-embout (cut-rows (curet-bytes b) (if (equal dims "") (repeat w n nil) (dims-list dims n))
+                                               (fx* 4 w) 0) (bytes-list s 0)) e)))))))))
+  (def- staged-dims ((xs (list (pair str str)))) -> str
+    (cond ((null xs) "") ((equal (car (car xs)) "dims") (cdr (car xs))) (t (staged-dims (cdr xs)))))
+
+  ;; Returns a finished batch's slot.
+  (def (emb-finalize d) ((e (Emb d)) (l Lease)) -> (pair (? Fault) (Emb d)) (give-slot e l 3))
+  ;; Frees the slot of a lease when it is in state s.
+  (def- (give-slot d) ((e (Emb d)) (l Lease) (s i64)) -> (pair (? Fault) (Emb d))
+    (let ((x (leased e l)))
+      (cond ((emb-poison e) (cons (e-unready e) e)) ((or (null x) (not (fx= (slot-state x) s))) (cons (stale) e))
+        (t (cons nil (e-put e (lease-slot l) (-> x (slot-with-state 0) (slot-with-staged nil))))))))
+
+  ;; Gives up a slot that was not committed.
+  (def (emb-abort d) ((e (Emb d)) (l Lease)) -> (pair (? Fault) (Emb d)) (give-slot e l 1)))

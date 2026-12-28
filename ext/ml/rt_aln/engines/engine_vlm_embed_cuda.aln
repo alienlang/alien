@@ -1,0 +1,371 @@
+;;; ext/ml/rt_aln/engines/engine_vlm_embed_cuda.aln -- The CUDA implementation of the engines' driver interface.
+;;;
+;;; libcuda and libcublasLt are resolved with dlopen, so nothing links against a vendor SDK and a host without a GPU
+;;; gets nil from cuda-open. Indirect C calls need an object build (--link-exe or --out-obj), which is why this module
+;;; is apart from engine_vlm_embed_core: planners and mock drivers load without it. A driver value belongs to one thread
+;;; at a
+;;; time.
+
+(module engine_vlm_embed_cuda
+  (import engine_vlm_embed_core)
+  (export CudaDrv cuda-driver cuda-open)
+
+  (extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+
+  ;; A resolved kernel: its handle, and by device the largest shared memory it was opted in for there.
+  (struct Kernel (h int) (smem (map i64 i64)))
+  ;; The CUDA driver: resolved entry points, a scratch block for out-parameters and kernel arguments, and the kernels of
+  ;; each loaded module by name. Unloading a module drops its kernels, whose handles die with it.
+  (struct CudaDrv (fns (map str int)) (blk int) (mods (map int (map str Kernel))))
+
+  (def- cuda-names () -> (list str)
+    (list "cuInit" "cuDeviceGet" "cuDeviceGetAttribute" "cuDeviceTotalMem_v2" "cuDevicePrimaryCtxRetain"
+          "cuDevicePrimaryCtxRelease_v2" "cuCtxGetCurrent" "cuCtxSetCurrent" "cuCtxPushCurrent_v2" "cuCtxPopCurrent_v2"
+          "cuCtxGetDevice" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemHostAlloc" "cuMemFreeHost" "cuMemGetInfo_v2"
+          "cuMemcpyHtoDAsync_v2" "cuMemcpyDtoHAsync_v2" "cuMemcpyDtoDAsync_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2"
+          "cuMemsetD8Async" "cuMemsetD8_v2" "cuStreamCreate" "cuStreamDestroy_v2" "cuStreamSynchronize"
+          "cuStreamWaitEvent" "cuStreamBeginCapture_v2" "cuStreamEndCapture" "cuGraphInstantiateWithFlags"
+          "cuGraphUpload" "cuGraphLaunch" "cuGraphDestroy" "cuGraphExecDestroy" "cuEventCreate" "cuEventDestroy_v2"
+          "cuEventRecord" "cuEventQuery" "cuEventSynchronize" "cuEventElapsedTime" "cuPointerGetAttribute"
+          "cuMemGetAddressRange_v2" "cuMemPoolGetAccess" "cuMemGetAllocationGranularity" "cuMemGetAccess"
+          "cuLibraryLoadData" "cuLibraryGetKernel" "cuLibraryUnload" "cuKernelSetAttribute" "cuLaunchKernel"
+          "cuTensorMapEncodeTiled"))
+  (def- lt-names () -> (list str)
+    (list "cublasLtGetVersion" "cublasLtCreate" "cublasLtDestroy" "cublasLtMatmulDescCreate" "cublasLtMatmulDescDestroy"
+          "cublasLtMatmulDescSetAttribute" "cublasLtMatrixLayoutCreate" "cublasLtMatrixLayoutDestroy"
+          "cublasLtMatmulPreferenceCreate" "cublasLtMatmulPreferenceDestroy" "cublasLtMatmulPreferenceSetAttribute"
+          "cublasLtMatmulAlgoGetHeuristic" "cublasLtMatmul"))
+
+  (def- open-lib ((names (list str))) -> int !ffi
+    (if (null names) 0 (let ((h (c-dlopen (car names) 2))) (if (= h 0) (open-lib (cdr names)) h))))
+  (def- resolve ((h int) (names (list str)) (m (map str int))) -> (map str int) !ffi
+    (if (or (null names) (= h 0)) m (resolve h (cdr names) (put m (car names) (c-dlsym h (car names))))))
+  ;; A driver over entry points by name. One that is missing or 0 fails with 500 (not found) when it is called.
+  (def cuda-driver ((fns (map str int))) -> CudaDrv !ffi (make-cudadrv fns (ffi-alloc-buf 4096) (map)))
+
+  ;; Opens the CUDA driver and cuBLASLt, or nil when libcuda is absent. Without cuBLASLt every GEMM plan fails cleanly.
+  (def cuda-open () -> (? CudaDrv) !ffi
+    (let ((cu (open-lib (list "libcuda.so.1" "libcuda.so"))))
+      (if (= cu 0)
+        nil
+        (let ((lt (open-lib (list "libcublasLt.so.13" "libcublasLt.so.12" "libcublasLt.so"))))
+          (cuda-driver (resolve lt (lt-names) (resolve cu (cuda-names) (map))))))))
+
+  ;; Calls entry point name of the driver x in scope; 500 (not found) when the library lacks it.
+  (defmacro cc (name sig &rest args)
+    `(let ((f# (get-or (cudadrv-fns x) ,name 0))) (if (= f# 0) 500 (call-c-fn (c-fn ,sig -> i32) f# ,@args))))
+  ;; Results carrying nothing, one 64-bit out-parameter, or one 32-bit out-parameter at the start of the scratch block
+  ;; b.
+  (defmacro ret0 (call) `(make-curet ,call 0 0 ""))
+  (defmacro ret64 (call) `(let* ((z# (clear-out b)) (rc# ,call)) (make-curet rc# (word b 0) 0 "")))
+  (defmacro ret32 (call) `(let* ((z# (clear-out b)) (rc# ,call)) (make-curet rc# (word32 b) 0 "")))
+
+  (def- clear-out ((b int)) -> bool !ffi (progn (ffi-write-u64 b 0 0) t))
+  (def- word32 ((b int)) -> i64 !ffi (ffi-read-u32 b 0))
+  ;; 64-bit word at p+o.
+  (def- word ((p int) (o i64)) -> int !ffi (ffi-read-u64 p o))
+
+  ;; Writes parameter i of a launch: its value in slot i, and the slot's address in the pointer table. Tensor maps are
+  ;; encoded in place into 64-byte aligned space and passed by address. Returns 0, the code that lost the context, or
+  ;; rc-tma when a tensor map cannot be encoded for any other reason.
+  (def- put-args ((x CudaDrv) (args (list KArg)) (i i64) (maps i64)) -> i64 !ffi
+    (if (null args)
+      0
+      (let* ((b (cudadrv-blk x)) (tab (ffi-ptr-add b 1024)) (slot (ffi-ptr-add b (fx+ 1280 (fx* i 8)))))
+        (ffi-write-u64 tab (fx* i 8) slot)
+        (match (car args)
+          ((ArgP v) (progn (ffi-write-u64 slot 0 v) (put-args x (cdr args) (fx+ i 1) maps)))
+          ((ArgU v) (progn (ffi-write-i32 slot 0 v) (put-args x (cdr args) (fx+ i 1) maps)))
+          ((ArgF v) (progn (ffi-write-f32 slot 0 v) (put-args x (cdr args) (fx+ i 1) maps)))
+          ((ArgT base rows cols)
+           (let* ((p0 (ffi-ptr-add b 2048)) (m (+ (* 64 (/ (+ p0 63) 64)) (fx* maps 128))) (s (ffi-ptr-add b 1792)))
+             (ffi-write-u64 tab (fx* i 8) m)
+             (ffi-write-u64 s 0 cols) (ffi-write-u64 s 8 rows) (ffi-write-u64 s 16 (fx* cols 2))
+             (ffi-write-i32 s 24 64) (ffi-write-i32 s 28 64) (ffi-write-i32 s 32 1) (ffi-write-i32 s 36 1)
+             (let ((rc (cc "cuTensorMapEncodeTiled"
+                           (c-ptr i32 u32 c-ptr c-ptr c-ptr c-ptr c-ptr i32 i32 i32 i32)
+                           m 9 2 base s (ffi-ptr-add s 16) (ffi-ptr-add s 24) (ffi-ptr-add s 32) 0 3 0 0)))
+               (cond ((fx= rc 0) (put-args x (cdr args) (fx+ i 1) (fx+ maps 1))) ((sticky-p rc) rc)
+                 (t (rc-tma))))))))))
+
+  ;; Records a kernel of module m, and forgets all of a module's kernels.
+  (def- keep ((x CudaDrv) (m int) (name str) (k Kernel)) -> CudaDrv
+    (cudadrv-with-mods x (put (cudadrv-mods x) m (put (get-or (cudadrv-mods x) m (map)) name k))))
+  (def- forget ((x CudaDrv) (m int)) -> CudaDrv (cudadrv-with-mods x (del (cudadrv-mods x) m)))
+
+  ;; Kernel name of library m, cached after the first lookup, or the code of a failed lookup.
+  (def- kernel-of ((x CudaDrv) (m int) (name str)) -> (pair any CudaDrv) !ffi
+    (let* ((hit (get (get-or (cudadrv-mods x) m (map)) name)) (b (cudadrv-blk x)))
+      (if (not (null hit))
+        (cons hit x)
+        (let* ((r (ret64 (cc "cuLibraryGetKernel" (c-ptr c-ptr c-str) b m name))) (k (make-kernel (curet-val r) (map))))
+          (cond ((not (fx= (curet-rc r) 0)) (cons (curet-rc r) x)) ((= (kernel-h k) 0) (cons 500 x))
+            (t (cons k (keep x m name k))))))))
+
+  ;; Launches need an explicit opt-in, per device, above 48 KiB of dynamic shared memory.
+  (def- opt-in ((x CudaDrv) (m int) (name str) (k Kernel) (smem i64)) -> (pair i64 CudaDrv) !ffi
+    (if (fx<= smem 49152)
+      (cons 0 x)
+      (let* ((b (cudadrv-blk x)) (r (ret32 (cc "cuCtxGetDevice" (c-ptr) b))) (dev (small (curet-val r)))
+             (have (kernel-smem k))
+             (rc (cond ((not (fx= (curet-rc r) 0)) (curet-rc r)) ((fx>= (get-or have dev 0) smem) 0)
+                   (t (cc "cuKernelSetAttribute" (i32 i32 c-ptr i32) 8 smem (kernel-h k) dev)))))
+        (cons rc (if (fx= rc 0) (keep x m name (kernel-with-smem k (put have dev (max2 (get-or have dev 0) smem)))) x)))))
+
+  (def- cuda-launch ((x CudaDrv) (m int) (k Cmd) (st int)) -> (pair CuRet CudaDrv) !ffi
+    (match k
+      ((Kern _ name grid block smem args)
+       (let* ((kr (kernel-of x m name)) (kn (car kr)))
+         (if (fixnump kn)
+           (cons (ret0 kn) (cdr kr))
+           (let* ((o (opt-in (cdr kr) m name kn smem)) (x (cdr o))
+                  (rc (if (fx= (car o) 0) (put-args x args 0 0) (car o))))
+             (cons (ret0 (if (not (fx= rc 0)) rc
+                           (cc "cuLaunchKernel" (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) (kernel-h kn)
+                               (nth 0 grid) (nth 1 grid) (nth 2 grid) (nth 0 block) (nth 1 block) (nth 2 block)
+                               smem st (ffi-ptr-add (cudadrv-blk x) 1024) 0)))
+                   x)))))
+      (else (cons (ret0 1) x))))
+
+  ;; Device, context, stream, event and graph ops; nil when o is not one of them.
+  (def- cuda-control ((x CudaDrv) (o Op)) -> (? CuRet) !ffi
+    (let ((b (cudadrv-blk x)))
+      (match o
+        ((Init) (ret0 (cc "cuInit" (u32) 0)))
+        ((DevGet n) (ret32 (cc "cuDeviceGet" (c-ptr i32) b n)))
+        ((DevAttr a dev) (ret32 (cc "cuDeviceGetAttribute" (c-ptr i32 i32) b a dev)))
+        ((DevMem dev) (ret64 (cc "cuDeviceTotalMem_v2" (c-ptr i32) b dev)))
+        ((PrimRetain dev) (ret64 (cc "cuDevicePrimaryCtxRetain" (c-ptr i32) b dev)))
+        ((PrimRelease dev) (ret0 (cc "cuDevicePrimaryCtxRelease_v2" (i32) dev)))
+        ((CtxGet) (ret64 (cc "cuCtxGetCurrent" (c-ptr) b)))
+        ((CtxSet c) (ret0 (cc "cuCtxSetCurrent" (c-ptr) c)))
+        ((CtxPush c) (ret0 (cc "cuCtxPushCurrent_v2" (c-ptr) c)))
+        ((CtxPop) (ret64 (cc "cuCtxPopCurrent_v2" (c-ptr) b)))
+        ((StreamNew) (ret64 (cc "cuStreamCreate" (c-ptr u32) b 1)))
+        ((StreamDel s) (ret0 (cc "cuStreamDestroy_v2" (c-ptr) s)))
+        ((StreamSync s) (ret0 (cc "cuStreamSynchronize" (c-ptr) s)))
+        ((StreamWait s e) (ret0 (cc "cuStreamWaitEvent" (c-ptr c-ptr u32) s e 0)))
+        ((EvNew) (ret64 (cc "cuEventCreate" (c-ptr u32) b 0)))
+        ((EvDel e) (ret0 (cc "cuEventDestroy_v2" (c-ptr) e)))
+        ((EvRec e s) (ret0 (cc "cuEventRecord" (c-ptr c-ptr) e s)))
+        ((EvQuery e) (ret0 (cc "cuEventQuery" (c-ptr) e)))
+        ((EvSync e) (ret0 (cc "cuEventSynchronize" (c-ptr) e)))
+        ((EvMs e0 e1) (ret32 (cc "cuEventElapsedTime" (c-ptr c-ptr c-ptr) b e0 e1)))
+        ((GraphBegin s mode) (ret0 (cc "cuStreamBeginCapture_v2" (c-ptr i32) s mode)))
+        ((GraphEnd s) (ret64 (cc "cuStreamEndCapture" (c-ptr c-ptr) s b)))
+        ((GraphInst g) (ret64 (cc "cuGraphInstantiateWithFlags" (c-ptr c-ptr u64) b g 0)))
+        ((GraphUpload g s) (ret0 (cc "cuGraphUpload" (c-ptr c-ptr) g s)))
+        ((GraphRun g s) (ret0 (cc "cuGraphLaunch" (c-ptr c-ptr) g s)))
+        ((GraphDel g) (ret0 (cc "cuGraphDestroy" (c-ptr) g)))
+        ((ExecDel g) (ret0 (cc "cuGraphExecDestroy" (c-ptr) g)))
+        (else nil))))
+
+  (def- write-host ((p int) (s str)) -> bool !ffi (progn (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) nil) t))
+
+  ;; Synchronous host transfers bounce through an ordinary heap buffer.
+  (def- h2d-now ((x CudaDrv) (dst int) (s str)) -> i64 !ffi
+    (if (fx= (len s) 0)
+      0
+      (let ((p (ffi-alloc-buf (len s))))
+        (write-host p s)
+        (let ((rc (cc "cuMemcpyHtoD_v2" (u64 c-ptr u64) dst p (len s)))) (progn (ffi-free-buf p (len s)) rc)))))
+  (def- d2h-now ((x CudaDrv) (src int) (size int)) -> CuRet !ffi
+    (if (<= size 0)
+      (ret0 0)
+      (let* ((n (small size)) (p (ffi-alloc-buf n)) (rc (cc "cuMemcpyDtoH_v2" (c-ptr u64 u64) p src n))
+             (s (if (fx= rc 0) (ffi-read-str p n) "")))
+        (ffi-free-buf p n)
+        (make-curet rc 0 0 s))))
+
+  ;; Memory and pointer-provenance ops; nil when o is not one of them.
+  (def- cuda-memory ((x CudaDrv) (o Op)) -> (? CuRet) !ffi
+    (let* ((b (cudadrv-blk x)) (loc (ffi-ptr-add b 16)))
+      (match o
+        ((HostPut p s) (progn (write-host p s) (ret0 0)))
+        ((HostGet p n) (make-curet 0 0 0 (if (<= n 0) "" (ffi-read-str p (small n)))))
+        ((H2D dst src n s) (ret0 (cc "cuMemcpyHtoDAsync_v2" (u64 c-ptr u64 c-ptr) dst src n s)))
+        ((D2H dst src n s) (ret0 (cc "cuMemcpyDtoHAsync_v2" (c-ptr u64 u64 c-ptr) dst src n s)))
+        ((D2D dst src n s) (ret0 (cc "cuMemcpyDtoDAsync_v2" (u64 u64 u64 c-ptr) dst src n s)))
+        ((Set8 dst v n s) (ret0 (cc "cuMemsetD8Async" (u64 u32 u64 c-ptr) dst v n s)))
+        ((Set8Now dst v n) (ret0 (cc "cuMemsetD8_v2" (u64 u32 u64) dst v n)))
+        ((H2DNow dst s) (ret0 (h2d-now x dst s)))
+        ((D2HNow src n) (d2h-now x src n))
+        ((MemAlloc n) (ret64 (cc "cuMemAlloc_v2" (c-ptr u64) b n)))
+        ((MemFree p) (ret0 (cc "cuMemFree_v2" (u64) p)))
+        ((HostAlloc n) (ret64 (cc "cuMemHostAlloc" (c-ptr u64 u32) b n 0)))
+        ((HostFree p) (ret0 (cc "cuMemFreeHost" (c-ptr) p)))
+        ((MemInfo)
+         (let ((r (ret64 (cc "cuMemGetInfo_v2" (c-ptr c-ptr) b (ffi-ptr-add b 8)))))
+           (make-curet (curet-rc r) (curet-val r) (if (fx= (curet-rc r) 0) (word b 8) 0) "")))
+        ((PtrAttr a p) (ret64 (cc "cuPointerGetAttribute" (c-ptr i32 u64) b a p)))
+        ((AddrRange p)
+         (let ((r (ret64 (cc "cuMemGetAddressRange_v2" (c-ptr c-ptr u64) b (ffi-ptr-add b 8) p))))
+           (make-curet (curet-rc r) (curet-val r) (if (fx= (curet-rc r) 0) (word b 8) 0) "")))
+        ((PoolAccess pool dev)
+         (progn (ffi-write-i32 loc 0 1) (ffi-write-i32 loc 4 dev)
+           (ret32 (cc "cuMemPoolGetAccess" (c-ptr c-ptr c-ptr) b pool loc))))
+        ((VmmGran dev)
+         (progn (ffi-write-u64 loc 0 1) (ffi-write-u64 loc 8 1) (ffi-write-i32 loc 12 dev)
+           (ffi-write-u64 loc 16 0) (ffi-write-u64 loc 24 0)
+           (ret64 (cc "cuMemGetAllocationGranularity" (c-ptr c-ptr i32) b loc 0))))
+        ((VmmAccess dev p)
+         (progn (ffi-write-i32 loc 0 1) (ffi-write-i32 loc 4 dev)
+           (ret64 (cc "cuMemGetAccess" (c-ptr c-ptr u64) b loc p))))
+        (else nil))))
+
+  ;; A cuBLASLt plan block: matmul descriptor, layouts of b, a and c, then 96-byte candidates from offset 64.
+  (def- plan-bytes () -> i64 1600)
+  (def- lt-set ((x CudaDrv) (desc int) (attr i64) (v i64)) -> i64 !ffi
+    (let ((b (cudadrv-blk x)))
+      (ffi-write-i32 b 512 v)
+      (cc "cublasLtMatmulDescSetAttribute" (c-ptr i32 c-ptr u64) desc attr (ffi-ptr-add b 512) 4)))
+  (def- lt-layout ((x CudaDrv) (out int) (dt i64) (rows i64) (cols i64)) -> i64 !ffi
+    (cc "cublasLtMatrixLayoutCreate" (c-ptr i32 u64 u64 i64) out dt rows cols rows))
+
+  (def- lt-describe ((x CudaDrv) (p int) (k GemmKey)) -> i64 !ffi
+    (let* ((i8 (fx= (gemmkey-kind k) 2)) (dt (if i8 3 14)) (out (case (gemmkey-kind k) (0 14) (1 0) (else 10)))
+           (m (gemmkey-m k)) (n (gemmkey-n k)) (kk (gemmkey-k k))
+           (r0 (cc "cublasLtMatmulDescCreate" (c-ptr i32 i32) p (if i8 72 68) (if i8 10 0)))
+           (d (if (fx= r0 0) (word p 0) 0))
+           (r1 (if (fx= r0 0) (lt-set x d 3 1) r0)) (r2 (if (fx= r1 0) (lt-set x d 4 0) r1))
+           (epi (gemmkey-epi k))
+           (r3 (if (and (fx= r2 0) (fx> epi 0)) (lt-set x d 7 (if (fx= epi 1) 4 36)) r2))
+           (r4 (if (and (fx= r3 0) (fx> epi 0)) (lt-set x d 26 14) r3))
+           (r5 (if (fx= r4 0) (lt-layout x (ffi-ptr-add p 8) dt kk n) r4))
+           (r6 (if (fx= r5 0) (lt-layout x (ffi-ptr-add p 16) dt kk m) r5)))
+      (if (fx= r6 0) (lt-layout x (ffi-ptr-add p 24) out n m) r6)))
+
+  ;; Returns the first error or the code that lost the context, whichever came later: a fatal destructor wins over
+  ;; an earlier harmless one, and once one says the context is lost the rest are not made.
+  (def- lt-drop ((x CudaDrv) (name str) (p int) (o i64) (rc0 i64)) -> i64 !ffi
+    (let ((h (word p o)))
+      (if (or (= h 0) (and (fx>= rc0 200) (sticky-p rc0)))
+        rc0
+        (let ((rc (cc name (c-ptr) h)))
+          (if (fx= rc 0) (ffi-write-u64 p o 0) nil)
+          (cond ((and (fx>= rc 200) (sticky-p rc)) rc) ((fx= rc0 0) rc) (t rc0))))))
+  ;; Destroys only the descriptor and layouts of a plan, keeping p while a preference handle
+  ;; at offset 40 would remain. Returns the first failure and p, or 0 when freed.
+  (def- lt-plan-del-layouts ((x CudaDrv) (p int) (rc0 i64)) -> (pair i64 int) !ffi
+    (let* ((r0 (lt-drop x "cublasLtMatmulDescDestroy" p 0 rc0))
+           (r1 (lt-drop x "cublasLtMatrixLayoutDestroy" p 8 r0))
+           (r2 (lt-drop x "cublasLtMatrixLayoutDestroy" p 16 r1))
+           (r3 (lt-drop x "cublasLtMatrixLayoutDestroy" p 24 r2))
+           (left (+ (+ (word p 0) (word p 8)) (+ (word p 16) (word p 24))))
+           (kept (or (not (= left 0)) (not (= (word p 40) 0)))))
+      (if kept (cons r3 p) (progn (ffi-free-buf p (plan-bytes)) (cons r3 0)))))
+  ;; Destroys a plan after an earlier failure rc0, or 0, and returns the first failure. The block outlives one, still
+  ;; holding what could not be destroyed, including a preference handle kept at offset 40.
+  (def- lt-plan-del ((x CudaDrv) (p int) (rc0 i64)) -> (pair i64 int) !ffi
+    (let* ((d (lt-plan-del-layouts x p rc0))
+           (kept (cdr d)))
+      (if (= kept 0)
+        (cons (car d) 0)
+        (let* ((rc (lt-drop x "cublasLtMatmulPreferenceDestroy" p 40 (car d)))
+               (left (+ (+ (+ (word p 0) (word p 8)) (+ (word p 16) (word p 24))) (word p 40))))
+          (if (= left 0) (progn (ffi-free-buf p (plan-bytes)) (cons rc 0)) (cons rc p))))))
+
+  (def- usable-mask ((p int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n) acc
+      (usable-mask p (fx+ i 1) n (if (fx= (ffi-read-i32 p (fx+ 136 (fx* i 96))) 0) (fxor acc (fxshl 1 i)) acc))))
+  (def- clear-words ((p int) (o i64) (n i64)) -> bool !ffi
+    (if (fx>= o n) t (progn (ffi-write-u64 p o 0) (clear-words p (fx+ o 8) n))))
+
+  (def- lt-plan-new ((x CudaDrv) (h int) (k GemmKey) (cands i64) (wsb i64)) -> CuRet !ffi
+    (let ((p (ffi-alloc-buf (plan-bytes))) (b (cudadrv-blk x)) (n (if (fx> cands 16) 16 cands)))
+      (clear-words p 0 (plan-bytes))
+      (let* ((r0 (lt-describe x p k))
+             (r1 (if (fx= r0 0) (cc "cublasLtMatmulPreferenceCreate" (c-ptr) b) r0))
+             (r2 (if (fx= r1 0)
+                   (progn (ffi-write-u64 b 8 wsb)
+                     (cc "cublasLtMatmulPreferenceSetAttribute" (c-ptr i32 c-ptr u64) (word b 0) 1 (ffi-ptr-add b 8) 8))
+                   r1))
+             (r3 (if (fx= r2 0)
+                   (cc "cublasLtMatmulAlgoGetHeuristic" (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr i32 c-ptr c-ptr) h
+                       (word p 0) (word p 8) (word p 16) (word p 24) (word p 24) (word b 0) n (ffi-ptr-add p 64)
+                       (ffi-ptr-add p 32))
+                   r2))
+             (r4 (if (fx= r1 0) (lt-drop x "cublasLtMatmulPreferenceDestroy" b 0 r3) r3))
+             (_
+               (if (and (fx= r1 0) (not (= (word b 0) 0)))
+                 (progn (ffi-write-u64 p 40 (word b 0)) (ffi-write-u64 b 0 0))
+                 nil))
+             (found (if (fx= r4 0) (ffi-read-i32 p 32) 0)))
+        (if (fx> found 0)
+          (make-curet 0 p (usable-mask p 0 (if (fx> found n) n found) 0) "")
+          (let* ((d (lt-plan-del-layouts x p r4)) (rc (car d))) (make-curet (if (fx= rc 0) 1 rc) (cdr d) 0 ""))))))
+
+  (def- lt-run ((x CudaDrv) (h int) (p int) (cand i64) (g Cmd) (ws int) (wsb i64) (st int)) -> i64 !ffi
+    (match g
+      ((Gemm a b bias c _ _ k)
+       (let ((s (ffi-ptr-add (cudadrv-blk x) 520)))
+         (ffi-write-u64 s 16 bias)
+         (if (fx= (gemmkey-kind k) 2)
+           (progn (ffi-write-i32 s 0 1) (ffi-write-i32 s 8 (gemmkey-add k)))
+           (progn (ffi-write-f32 s 0 1.0) (ffi-write-f32 s 8 (f64 (gemmkey-add k)))))
+         (let ((rc (if (fx= (gemmkey-epi k) 0) 0
+                     (cc "cublasLtMatmulDescSetAttribute" (c-ptr i32 c-ptr u64) (word p 0) 8 (ffi-ptr-add s 16) 8))))
+           (if (not (fx= rc 0)) rc
+             (cc "cublasLtMatmul"
+                 (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr u64 c-ptr)
+                 h (word p 0) s b (word p 8) a (word p 16) (ffi-ptr-add s 8) c (word p 24) c (word p 24)
+                 (ffi-ptr-add p (fx+ 64 (fx* cand 96))) ws wsb st)))))
+      (else 1)))
+
+  ;; Module and cuBLASLt ops; nil when o is not one of them.
+  (def- cuda-compute ((x CudaDrv) (o Op)) -> (? CuRet) !ffi
+    (let ((b (cudadrv-blk x)))
+      (match o
+        ((LtRun h p cand g ws wsb st) (ret0 (lt-run x h p cand g ws wsb st)))
+        ((LtPlanNew h k cands wsb) (lt-plan-new x h k cands wsb))
+        ((LtPlanDel p) (ret0 (car (lt-plan-del x p 0))))
+        ((LtNew) (ret64 (cc "cublasLtCreate" (c-ptr) b)))
+        ((LtDel h) (ret0 (cc "cublasLtDestroy" (c-ptr) h)))
+        ((LtVersion) (make-curet 0 (cc "cublasLtGetVersion" ()) 0 ""))
+        ((ModLoad ptx)
+         (ret64 (cc "cuLibraryLoadData" (c-ptr c-str c-ptr c-ptr u32 c-ptr c-ptr u32) b ptx 0 0 0 0 0 0)))
+        ((ModUnload m) (ret0 (cc "cuLibraryUnload" (c-ptr) m)))
+        ;; A fresh number in the process on every thread: the address of a block that is never freed, so it
+        ;; never repeats. Handle tokens cannot serve, since they are per-thread-only and the table holds a
+        ;; fixed number of slots.
+        ((Nonce) (make-curet 0 (ffi-alloc-buf 8) 0 ""))
+        (else nil))))
+
+  ;; The most fd-pread reads at once.
+  (def- read-max () -> i64 67108864)
+  ;; Opens a path without waiting, so a FIFO is refused instead of blocking. A path that holds a NUL names no file.
+  (def- open-path ((path str) (kind i64)) -> i64 !fs
+    (if (fx>= (bytes-find-byte path 0 0) 0) -22 (fd-open path (fx+ kind 128) 0)))
+  (def- read-at ((fd i64) (off i64) (n i64)) -> CuRet (!fs !try)
+    (if (or (fx< fd 0) (fx< off 0) (fx< n 0))
+      (ret0 22)
+      (let ((r (xa-try (lambda () -> any (fd-pread fd n off)))))
+        (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (make-curet 0 0 0 (at r 1)) (ret0 5)))))
+
+  ;; File ops, on Alien's descriptor primitives. Those return negative errno values, and trap on a failed read.
+  (def- file-op ((o Op)) -> CuRet (!fs !try)
+    (match o
+      ((FileOpen path)
+       (let ((fd (open-path path 256))) (if (fx< fd 0) (ret0 (fx- 0 fd)) (make-curet 0 fd (fd-size fd) ""))))
+      ((FileRead fd off n) (read-at (small fd) (small off) (if (> n (read-max)) (read-max) (small n))))
+      ((FileClose fd) (ret0 (fx- 0 (fd-close (small fd)))))
+      ((DirList path)
+       (let ((fd (open-path path 512)))
+         (if (fx< fd 0)
+             (ret0 (fx- 0 fd))
+             (let ((xs (fd-readdir fd)))
+               (fd-close fd)
+               (if (or (null xs) (pairp xs)) (make-curet 0 0 0 (string-join xs "\n")) (ret0 5))))))
+      (else (ret0 1))))
+
+  (impl (Drv CudaDrv (!ffi !fs !io !try))
+    (def drv ((x CudaDrv) (o Op)) -> (pair CuRet CudaDrv) (!ffi !fs !io !try)
+      (match o
+        ((Launch m k st) (cuda-launch x m k st))
+        (else
+         (let*
+           ((r (or (cuda-memory x o) (cuda-control x o) (cuda-compute x o))) ((c CuRet) (if (null r) (file-op o) r)))
+           (cons c
+                 ;; The library handle of an unloaded module can come back for a new one, whose kernels are others.
+                 (match o ((ModUnload m) (forget x m)) ((ModLoad _) (forget x (curet-val c))) (else x)))))))))

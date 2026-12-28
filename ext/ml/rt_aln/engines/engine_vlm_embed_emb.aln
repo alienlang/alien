@@ -1,0 +1,874 @@
+;;; ext/ml/rt_aln/engines/engine_vlm_embed_emb.aln -- Pure planning for the embedding engine: configurations, arenas,
+;;; batch checks, checkpoint tensors, kernel programs and host-side vector helpers.
+
+(module engine_vlm_embed_emb
+  (import engine_vlm_embed_core)
+  (import ml.math_pure :as mp)
+  (export EmbCfg embcfg-profile embcfg-prec embcfg-hd embcfg-max-ctx embcfg-theta embcfg-vhd embcfg-out-dim
+          embcfg-with-profile embcfg-with-pool embcfg-with-prec embcfg-with-causal embcfg-with-qk-norm
+          embcfg-with-qkv-bias embcfg-with-l2 embcfg-with-nl embcfg-with-d embcfg-with-nh embcfg-with-nkv
+          embcfg-with-hd embcfg-with-ffn embcfg-with-vocab embcfg-with-max-ctx embcfg-with-pad-id
+          embcfg-with-pos-rows embcfg-with-pos-off embcfg-with-eps embcfg-with-theta embcfg-with-vd
+          embcfg-with-vh embcfg-with-vffn embcfg-with-vnh embcfg-with-vhd embcfg-with-vhdp
+          embcfg-with-vpatch embcfg-with-vtp embcfg-with-vmerge embcfg-with-vgrid embcfg-with-img-tok
+          embcfg-with-vs-tok embcfg-with-ve-tok embcfg-with-ds embcfg-with-mrope-h embcfg-with-mrope-w
+          embcfg-with-out-dim embcfg-with-min-dim embcfg-with-mean embcfg-with-std emb-preset-qwen3-06b
+          emb-preset-qwen3-4b emb-preset-bert emb-preset-roberta-large emb-preset-siglip2
+          emb-preset-qwen3-vl EmbOpts make-embopts embopts-device embopts-no-graph embopts-toks embopts-imgs
+          embopts-vis embopts-rgb embopts-with-device embopts-with-no-graph embopts-with-toks
+          embopts-with-seqs embopts-with-imgs embopts-with-patches embopts-with-vis embopts-with-rgb
+          emb-opts-default emb-lm-p emb-vit-p emb-vl-p emb-bert-p emb-cfg-fault emb-lm-bucket
+          emb-graph-sizes EmbArena make-embarena embarena-at embarena-bytes embarena-vis-bytes emb-arena
+          emb-slot-buffers EmbImg make-embimg embimg-h embimg-w embimg-rgb EmbBatch make-embbatch
+          embbatch-toks embbatch-pos embbatch-cu embbatch-dims embbatch-with-toks embbatch-with-pos
+          embbatch-with-cu embbatch-with-dims embbatch-with-imgs embbatch-with-rgb Staged staged-seqs
+          staged-toks staged-bucket staged-vis staged-imgs staged-data emb-text-batch emb-check-batch
+          EmbWeights make-embweights embweights-at Want want-key want-parts emb-wants emb-index
+          emb-int8-parts emb-lm-prog emb-siglip2-prog emb-vision-prog emb-grid-rope emb-dot emb-cosine
+          emb-truncate quantize-rows)
+
+  ;;; ---- Embedding configuration ----
+
+  ;; Embedding model shape. profile is 1 for Qwen3-Embed, 2 for BERT-style encoders (BERT, RoBERTa, E5, BGE), 3 for
+  ;; SigLIP2 and 4 for Qwen3-VL. pool is 0 for the last token, 1 for the mean, 2 for the first token and 3 for the
+  ;; SigLIP attention head. prec is 0 for BF16 and 1 for int8 weights and activations. ds lists the vision layers
+  ;; DeepStack taps.
+  (struct EmbCfg (profile i64) (pool i64) (prec i64) (causal bool) (qk-norm bool) (qkv-bias bool) (l2 bool) (nl i64)
+          (d i64) (nh i64) (nkv i64) (hd i64) (ffn i64) (vocab i64) (max-ctx i64) (pad-id i64) (pos-rows i64)
+          (pos-off i64) (eps f64) (theta f64) (vd i64) (vh i64) (vffn i64) (vnh i64) (vhd i64) (vhdp i64) (vpatch i64)
+          (vtp i64) (vmerge i64) (vgrid i64) (img-tok i64) (vs-tok i64) (ve-tok i64) (ds (list i64)) (mrope-h i64)
+          (mrope-w i64) (out-dim i64) (min-dim i64) (mean (list f64)) (std (list f64)))
+
+  (def- half3 () -> (list f64) (list 0.5 0.5 0.5))
+  ;; The 0.6B Qwen3 embedding model, decoder profile, last-token pooling, BF16.
+  (def emb-preset-qwen3-06b () -> EmbCfg
+    (make-embcfg 1 0 0 t t nil t 28 1024 16 8 128 3072 151669 8192 151643 0 0 1.0e-6 1000000.0 0 0 0 0 0 0 0 0 0 0 0 0 0
+                 nil 0 0
+                 1024 32 (half3) (half3)))
+  ;; The 4B Qwen3 embedding model, decoder profile, last-token pooling, BF16.
+  (def emb-preset-qwen3-4b () -> EmbCfg
+    (make-embcfg 1 0 0 t t nil t 36 2560 32 8 128 9728 151669 8192 151643 0 0 1.0e-6 1000000.0 0 0 0 0 0 0 0 0 0 0 0 0 0
+                 nil 0 0
+                 2560 32 (half3) (half3)))
+  ;; A BERT-style encoder with 64-wide heads. RoBERTa variants number positions from pad-id + 1, BERT ones from 0.
+  (def emb-preset-bert ((layers i64) (d i64) (vocab i64) (ctx i64) (pool i64) (pad-id i64) (pos-off i64) (eps f64)) ->
+    EmbCfg
+    (make-embcfg 2 pool 0 nil nil t t layers d (fx/ d 64) (fx/ d 64) 64 (fx* 4 d) vocab ctx pad-id (fx+ ctx pos-off)
+                 pos-off eps 0.0
+                 0 0 0 0 0 0 0 0 0 0 0 0 0 nil 0 0 d d (half3) (half3)))
+  ;; RoBERTa-large: 24 layers, mean pooling, positions from pad token 1 + 1.
+  (def emb-preset-roberta-large () -> EmbCfg (emb-preset-bert 24 1024 50265 512 1 1 2 1.0e-5))
+  ;; The SigLIP2 vision tower, attention-head pooling, BF16; no language part.
+  (def emb-preset-siglip2 () -> EmbCfg
+    (make-embcfg 3 3 0 nil nil nil t 0 0 0 0 0 0 0 0 0 0 0 1.0e-6 0.0 27 1152 4304 16 72 80 14 1 1 27 0 0 0 nil 0 0 1152
+                 1152
+                 (half3) (half3)))
+  ;; The Qwen3-VL vision tower with its language part and DeepStack taps, BF16.
+  (def emb-preset-qwen3-vl () -> EmbCfg
+    (make-embcfg 4 0 0 t t nil t 36 4096 32 8 128 12288 151936 8704 151643 0 0 1.0e-6 5000000.0 27 1152 4304 16 72 80
+                 16 2 2 48 151655 151652 151653 (list 8 16 24) 20 20 4096 64 (half3) (half3)))
+
+  ;; Slot capacities. no-graph skips capturing the forward pass, leaving every submit eager.
+  (struct EmbOpts (device i64) (no-graph bool) (toks i64) (seqs i64) (imgs i64) (patches i64) (vis i64) (rgb i64))
+  ;; Slot capacities for the recommendations: enough for the presets at once.
+  (def emb-opts-default () -> EmbOpts (make-embopts 0 nil 16384 256 32 41472 10368 31850496))
+
+  ;; True when the configuration runs the language part, SigLIP2 excepted.
+  (def emb-lm-p ((c EmbCfg)) -> bool (not (fx= (embcfg-profile c) 3)))
+  ;; True when the configuration runs a vision tower.
+  (def emb-vit-p ((c EmbCfg)) -> bool (fx>= (embcfg-profile c) 3))
+  ;; True for the Qwen3-VL vision-language profile.
+  (def emb-vl-p ((c EmbCfg)) -> bool (fx= (embcfg-profile c) 4))
+  ;; True for the BERT-family encoder profile.
+  (def emb-bert-p ((c EmbCfg)) -> bool (fx= (embcfg-profile c) 2))
+
+  (def- mag ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  (def- all-pos ((xs (list i64))) -> bool (or (null xs) (and (fx> (car xs) 0) (all-pos (cdr xs)))))
+  (def- all-below ((xs (list i64)) (n i64)) -> bool
+    (or (null xs) (and (in-range (car xs) 0 (fx- n 1)) (all-below (cdr xs) n))))
+  ;; Three color channels, each finite as the f32 a kernel receives, and for a deviation positive with a finite inverse.
+  (def- channels-ok ((xs (list f64)) (pos bool)) -> bool (and (fx= (length xs) 3) (all-finite xs pos)))
+  (def- all-finite ((xs (list f64)) (pos bool)) -> bool
+    (or (null xs)
+        (and (f64< (mag (f32-round (car xs))) 1.0e39)
+             (or (not pos) (and (finite-pos (car xs)) (finite-pos (f64/ 1.0 (car xs))))) (all-finite (cdr xs) pos))))
+
+  ;; Upper bounds on every count, so that no size computed from a configuration can overflow, and a positive token
+  ;; count, which every profile carves device memory for.
+  (def- bounded ((xs (list i64)) (top i64)) -> bool (or (null xs) (and (fx<= (car xs) top) (bounded (cdr xs) top))))
+  (def- counts-ok ((c EmbCfg) (o EmbOpts)) -> bool
+    (and (bounded (list (embcfg-nl c) (embcfg-vd c)) 1024)
+         (bounded (list (embcfg-nh c) (embcfg-nkv c) (embcfg-hd c) (embcfg-vnh c) (embcfg-vhd c) (embcfg-vhdp c)
+                        (embcfg-vpatch c) (embcfg-vtp c) (embcfg-vmerge c) (embcfg-vgrid c)) 4096)
+         (bounded (list (embcfg-d c) (embcfg-ffn c) (embcfg-vh c) (embcfg-vffn c) (embcfg-out-dim c) (embopts-seqs o)
+                        (embopts-imgs o)) 1048576)
+         (bounded (list (embcfg-max-ctx c) (embcfg-pos-rows c) (embcfg-pos-off c) (embopts-toks o) (embopts-patches o)
+                        (embopts-vis o)) 16777216) (bounded (list (embcfg-vocab c)) 2147483647)
+         (fx> (embopts-toks o) 0)
+         (fx>= (embopts-vis o) 0) (fx>= (embopts-patches o) 0) (fx>= (embopts-imgs o) 0)))
+
+  (def- lm-cfg-fault ((c EmbCfg) (o EmbOpts)) -> str
+    (cond
+      ((or (not (all-pos (list (embcfg-nl c) (embcfg-d c) (embcfg-ffn c) (embcfg-nh c) (embcfg-nkv c) (embcfg-vocab c)
+                               (embcfg-max-ctx c)
+                               (embopts-toks o))))
+           (not (fx= (fxmod (embcfg-nh c) (embcfg-nkv c)) 0)) (not (or (fx= (embcfg-hd c) 64) (fx= (embcfg-hd c) 128)))
+           (fx< (embcfg-out-dim c) (embcfg-d c)) (fx> (length (embcfg-ds c)) 3)
+           (not (or (emb-bert-p c) (finite-pos (embcfg-theta c)))))
+       "invalid LM model geometry")
+      ((and (not (emb-bert-p c)) (fx> (fx* (embcfg-max-ctx c) (embcfg-hd c)) 16777216))
+       "max_ctx too large for the rope tables")
+      ((and (emb-bert-p c)
+            (or (not (fx= (embcfg-prec c) 0)) (not (fx= (embcfg-d c) (fx* (embcfg-nh c) (embcfg-hd c))))
+                (fx< (embcfg-pos-off c) 0)
+                (fx< (embcfg-pos-rows c) (fx+ (embcfg-max-ctx c) (embcfg-pos-off c)))))
+       "unsupported encoder geometry")
+      ((and (emb-vl-p c)
+            (let ((side (fx* (embcfg-vpatch c) (embcfg-vmerge c))))
+              (not (and (fx= (embcfg-vhd c) 72) (fx= (embcfg-vhdp c) 80)
+                        (all-pos (list (embcfg-vd c) (embcfg-vh c) (embcfg-vffn c) (embcfg-vnh c) (embcfg-vgrid c)))
+                        (fx= (embcfg-vh c) (fx* (embcfg-vnh c) 72)) (fx= (embcfg-vpatch c) 16) (fx= (embcfg-vtp c) 2)
+                        (fx= (embcfg-vmerge c) 2) (fx>= (embcfg-mrope-h c) 0) (fx>= (embcfg-mrope-w c) 0)
+                        (or (fx<= (embopts-imgs o) 0) (fx>= (embopts-rgb o) (fx* 3 (fx* side side))))
+                        (all-below (embcfg-ds c) (embcfg-vd c)) (channels-ok (embcfg-mean c) nil)
+                        (channels-ok (embcfg-std c) t)))))
+       "unsupported Qwen3-VL vision geometry")
+      (t "")))
+
+  ;; "" when the engine can run the configuration, else the reason it cannot.
+  (def emb-cfg-fault ((c EmbCfg) (o EmbOpts)) -> str
+    (cond ((not (in-range (embcfg-profile c) 1 4)) "unsupported or unimplemented profile")
+          ((not (counts-ok c o)) "a size or count is out of range")
+          ((or (fx<= (embopts-seqs o) 0) (fx<= (embcfg-min-dim c) 0) (fx< (embcfg-out-dim c) (embcfg-min-dim c))
+               (not (in-range (embopts-rgb o) 0 1073741824)) (not (in-range (embcfg-prec c) 0 1))
+               (not (in-range (embcfg-pool c) 0 3)) (not (finite-pos (embcfg-eps c))))
+           "invalid engine options, precision, pool_mode, or eps")
+          ((emb-lm-p c) (lm-cfg-fault c o))
+          ;; SigLIP2 has no LM part: every vision dimension and count must be positive, and the engine's own views
+          ;; of it must agree.
+          ((not (and (all-pos (list (embopts-imgs o) (embopts-toks o) (embcfg-vd c) (embcfg-vh c) (embcfg-vffn c)
+                                    (embcfg-vnh c) (embcfg-vhd c) (embcfg-vhdp c) (embcfg-vpatch c) (embcfg-vtp c)
+                                    (embcfg-vmerge c) (embcfg-vgrid c)))
+                     (fx>= (embcfg-out-dim c) (embcfg-vh c)) (fx= (embcfg-vh c) (fx* (embcfg-vnh c) (embcfg-vhd c)))
+                     (fx= (embcfg-vhd c) 72) (fx= (embcfg-vhdp c) 80) (fx= (embcfg-vpatch c) 14)
+                     (fx= (embcfg-vtp c) 1) (fx= (embcfg-vgrid c) 27) (fx>= (embopts-patches o) 729)
+                     (fx>= (embopts-rgb o) 442368)))
+           "invalid SigLIP2 model geometry or rgb_cap_bytes")
+          (t "")))
+
+  (def- lm-buckets () -> (list i64) (list 64 128 192 256 384 512 768 1024 1536 2048 3072 4096 6144 8192 12288 16384))
+  (def- first-fit ((bs (list i64)) (n i64)) -> i64
+    (cond ((null bs) 0) ((fx>= (car bs) n) (car bs)) (t (first-fit (cdr bs) n))))
+  (def- below ((bs (list i64)) (cap i64)) -> (list i64)
+    (if (or (null bs) (fx> (car bs) cap)) nil (cons (car bs) (below (cdr bs) cap))))
+  ;; Smallest captured token count holding n tokens, or 0 past the largest.
+  (def emb-lm-bucket ((n i64)) -> i64 (first-fit (lm-buckets) n))
+  ;; The batch sizes a graph is captured for: token buckets, or image counts for SigLIP2.
+  (def emb-graph-sizes ((c EmbCfg) (o EmbOpts)) -> (list i64)
+    (if (emb-lm-p c)
+      (below (lm-buckets) (embopts-toks o))
+      (below (list 1 2 4 8 16 32)
+             (min2 (min2 (embopts-imgs o) (embopts-seqs o))
+                   (min2 (fx/ (embopts-patches o) 729) (fx/ (embopts-rgb o) 442368))))))
+
+  ;;; ---- Embedding arenas ----
+
+  ;; The transient arena: region addresses, its size, the size of the vision-to-LM arena, and the most attention tiles
+  ;; and pooling chunks a batch can need.
+  (struct EmbArena (at (map str int)) (bytes i64) (vis-bytes i64) (tiles i64) (chunks i64))
+
+  (def- lm-shared ((c EmbCfg) (n i64)) -> (list (pair str i64))
+    (let ((x (fx* (fx* n (embcfg-d c)) 2)))
+      (list (cons "x" x) (cons "norm" x) (cons "ao" (fx* (fx* n (fx* (embcfg-nh c) (embcfg-hd c))) 2)))))
+  (def- lm-attn ((c EmbCfg) (n i64)) -> (list (pair str i64))
+    (let* ((q (fx* (fx* n (fx* (embcfg-nh c) (embcfg-hd c))) 2)) (k (fx* (fx* n (fx* (embcfg-nkv c) (embcfg-hd c))) 2)))
+      (list (cons "qkv" (fx+ q (fx* 2 k))) (cons "q" q) (cons "k" k) (cons "v" k)
+            (cons "proj_a" (fx* (fx* n (embcfg-d c)) 2)))))
+  (def- gu-cols ((c EmbCfg)) -> i64 (if (emb-bert-p c) (embcfg-ffn c) (fx* 2 (embcfg-ffn c))))
+  (def- lm-mlp ((c EmbCfg) (n i64)) -> (list (pair str i64))
+    (list (cons "gu" (fx* (fx* n (gu-cols c)) 2)) (cons "ffn" (fx* (fx* n (embcfg-ffn c)) 2))
+          (cons "proj_m" (fx* (fx* n (embcfg-d c)) 2))))
+  (def- lm-int8 ((c EmbCfg) (n i64)) -> (list (pair str i64))
+    (let* ((q (fx* (embcfg-nh c) (embcfg-hd c))) (dq (fx+ q (fx* 2 (fx* (embcfg-nkv c) (embcfg-hd c))))))
+      (list (cons "i8" (fx* n (max2 q (max2 (embcfg-d c) (embcfg-ffn c))))) (cons "sc" (fx* n 4))
+            (cons "i32" (fx* (fx* n (max2 (embcfg-d c) (max2 dq (gu-cols c)))) 4)))))
+
+  ;; Regions of the decoder. Attention and MLP scratch share space, since a layer never needs both.
+  (def- carve-lm ((c EmbCfg) (n i64) (base int)) -> Regions
+    (let* ((s (carve (lm-shared c n) base (map))) (a (carve (lm-attn c n) (regions-end s) (regions-at s)))
+           (m (carve (lm-mlp c n) (regions-end s) (regions-at a))) (at (regions-at m))
+           (top (imax (regions-end a) (regions-end m)))
+           (at (put at "proj" (imax (region at "proj_a") (region at "proj_m")))))
+      (if (fx= (embcfg-prec c) 1) (carve (lm-int8 c n) top at) (make-regions at top))))
+
+  ;; Regions of the vision tower. The phases after the shared rows overlap: patches, attention, MLP, pooling head,
+  ;; merger.
+  (def- carve-vit ((c EmbCfg) (o EmbOpts) (base int) (m (map str int))) -> Regions
+    (let* ((n (embopts-patches o)) (h (embcfg-vh c)) (im (embopts-imgs o)) (x (fx* (fx* n h) 2))
+           (p (fx* (fx* n (fx* (embcfg-vnh c) (embcfg-vhdp c))) 2)) (mg (fx* (fx* (embopts-vis o) (fx* 4 h)) 2))
+           (s (carve (list (cons "vx" x) (cons "vn" x)) base m)) (z (regions-end s))
+           (pin (fx* 3 (fx* (embcfg-vtp c) (fx* (embcfg-vpatch c) (embcfg-vpatch c)))))
+           (a (carve (list (cons "vqkv" (fx* 3 x)) (cons "vq" p) (cons "vk" p) (cons "vv" p) (cons "vop" p)
+                           (cons "vo" x))
+                     z (regions-at s)))
+           (f (carve (list (cons "vfc1" (fx* (fx* n (embcfg-vffn c)) 2))) z (regions-at a)))
+           (t1 (carve (list (cons "vp" (fx* (fx* n pin) 2))) z (regions-at f)))
+           (hd (carve (list (cons "mq" (fx* h 2)) (cons "mk" x) (cons "mv" x) (cons "mo" (fx* (fx* im h) 2))
+                            (cons "mln" (fx* (fx* im h) 2)) (cons "mfc1" (fx* (fx* im (embcfg-vffn c)) 2)))
+                      z (regions-at t1)))
+           (g (carve (list (cons "mrg" mg) (cons "mrg2" mg)) z (regions-at hd))))
+      (make-regions (regions-at g)
+                    (imax (imax (regions-end a) (regions-end f))
+                          (imax (regions-end t1) (imax (regions-end hd) (regions-end g)))))))
+
+  ;; Plans the transient arena at base and the vision outputs at vis. Every activation lives here or in a slot; there is
+  ;; no KV cache.
+  (def emb-arena ((c EmbCfg) (o EmbOpts) (base int) (vis int)) -> EmbArena
+    (let* ((n (embopts-toks o)) (lm (if (emb-lm-p c) (carve-lm c n base) (make-regions (map) base)))
+           (vt (if (emb-vit-p c) (carve-vit c o base (regions-at lm)) (make-regions (regions-at lm) base)))
+           (rows (if (emb-vit-p c) (max2 n (embopts-patches o)) n)) (s (embopts-seqs o)) (i (embopts-imgs o))
+           (tiles (fx+ (fx/ (fx+ rows 63) 64) (fx+ s (fx+ i 16)))) (chunks (fx+ (fx/ (fx+ n 511) 512) (fx+ s 16)))
+           (sch (carve (list (cons "aw" (fx* tiles 16)) (cons "ant" 4) (cons "pc" (fx* chunks 12))
+                             (cons "sco" (fx* (fx+ s 1) 4))
+                             (cons "pnc" 4) (cons "pp" (fx* (fx* chunks (embcfg-out-dim c)) 4))
+                             (cons "vcu" (fx* (fx+ i 1) 4)) (cons "vni" 4))
+                       (imax (regions-end lm) (regions-end vt)) (regions-at vt)))
+           (one (fx* (fx* (embopts-vis o) (embcfg-d c)) 2))
+           (vs (carve (list (cons "vis" one) (cons "ds0" one) (cons "ds1" one) (cons "ds2" one)) vis (regions-at sch))))
+      (if (emb-vl-p c)
+        (make-embarena (regions-at vs) (small (- (regions-end sch) base)) (small (- (regions-end vs) vis)) tiles chunks)
+        (make-embarena (regions-at sch) (small (- (regions-end sch) base)) 0 tiles chunks))))
+
+  ;; Buffers of one slot, pinned and mirrored on the device: tokens, cumulative lengths, positions, 3-D positions,
+  ;; vision slots, output widths, the sequence count, RGB, embeddings and per-item status.
+  (def emb-slot-buffers ((c EmbCfg) (o EmbOpts)) -> (list (pair str i64))
+    (let ((n (fx* (embopts-toks o) 4)) (s (embopts-seqs o)))
+      (list (cons "tok" n) (cons "cu" (fx* (fx+ s 1) 4)) (cons "pos" n) (cons "p3d" (fx* 3 n)) (cons "slot" n)
+            (cons "dims" (fx* s 4))
+            (cons "ns" 4) (cons "rgb" (if (emb-vit-p c) (embopts-rgb o) 4096))
+            (cons "out" (fx* (fx* s (embcfg-out-dim c)) 4)) (cons "st" s))))
+
+  ;;; ---- Batches ----
+
+  ;; One image: the sequence that owns it, its size, where its image tokens start, and its RGB offset.
+  (struct EmbImg (seq i64) (h i64) (w i64) (at i64) (rgb i64))
+  ;; A ragged batch: token ids and positions of all sequences end to end (three positions per token for Qwen3-VL), the
+  ;; cumulative sequence lengths, the width each embedding is cut to, and images with their RGB bytes.
+  (struct EmbBatch (toks (vec i64)) (pos (vec i64)) (cu (vec i64)) (dims (vec i64)) (imgs (list EmbImg)) (rgb str))
+  ;; A checked batch ready to stage: sequences, live and bucketed token counts, vision tokens, images, and the bytes of
+  ;; every slot buffer it sets.
+  (struct Staged (seqs i64) (toks i64) (bucket i64) (vis i64) (imgs (list EmbImg)) (data (list (pair str str))))
+
+  (def- seq-lens ((ss (list (list i64))) (at-t i64) (cu (list i64)) (toks (list i64)) (pos (list i64))) ->
+      (vec (vec i64))
+    (if (null ss)
+        (vec (apply vec (reverse toks)) (apply vec (reverse pos)) (apply vec (reverse cu)))
+        (let* ((r (push-seq (car ss) 0 toks pos)) (n (fx+ at-t (length (car ss)))))
+          (seq-lens (cdr ss) n (cons n cu) (car r) (cdr r)))))
+  (def- push-seq ((s (list i64)) (p i64) (toks (list i64)) (pos (list i64))) -> (pair (list i64) (list i64))
+    (if (null s) (cons toks pos) (push-seq (cdr s) (fx+ p 1) (cons (car s) toks) (cons p pos))))
+  ;; A text batch from token lists, numbering positions from 0 and cutting every embedding to dim.
+  (def emb-text-batch ((ss (list (list i64))) (dim i64)) -> EmbBatch
+    (let ((r (seq-lens ss 0 (list 0) nil nil)))
+      (make-embbatch (at r 0) (at r 1) (at r 2) (apply vec (dims-of ss dim)) nil "")))
+  (def- dims-of ((ss (list (list i64))) (d i64)) -> (list i64) (if (null ss) nil (cons d (dims-of (cdr ss) d))))
+
+  (def- bad ((code i64) (msg str)) -> Fault (make-fault code 0 msg))
+
+  (def- seqs-fault ((c EmbCfg) (b EmbBatch) (i i64)) -> (? Fault)
+    (let ((cu (embbatch-cu b)) (n (len (embbatch-dims b))))
+      (if (fx>= i n)
+        nil
+        (let ((a (at cu i)) (e (at cu (fx+ i 1))) (d (at (embbatch-dims b) i)))
+          (cond
+            ((or (fx<= e a) (fx> e (len (embbatch-toks b)))) (bad -10 "non-monotonic or empty cu_seqlens"))
+            ((fx> (fx- e a) (embcfg-max-ctx c)) (bad -12 "sequence length exceeds max_ctx"))
+            ((not (in-range d (embcfg-min-dim c) (embcfg-out-dim c))) (bad -13 "out_dim outside allowed range"))
+            (t (seqs-fault c b (fx+ i 1))))))))
+  (def- toks-fault ((c EmbCfg) (xs (vec i64)) (i i64)) -> (? Fault)
+    (cond
+      ((fx>= i (len xs)) nil)
+      ((not (in-range (at xs i) 0 (fx- (embcfg-vocab c) 1))) (bad -11 "token_id out of [0, vocab_size)"))
+      ((and (emb-bert-p c) (fx= (at xs i) (embcfg-pad-id c))) (bad -19 "pad_id forbidden in ragged encoder input"))
+      (t (toks-fault c xs (fx+ i 1)))))
+  (def- pos-fault ((c EmbCfg) (xs (vec i64)) (i i64)) -> (? Fault)
+    (cond
+      ((fx>= i (len xs)) nil)
+      ((not (in-range (at xs i) 0 (fx- (embcfg-max-ctx c) 1))) (bad -12 "position out of [0, max_ctx)"))
+      (t (pos-fault c xs (fx+ i 1)))))
+
+  ;; Marks an image's n tokens with their embedding rows from row e. false when one is not an image token or is taken.
+  (def- mark-image ((toks (vec i64)) (img-tok i64) (v (map i64 i64)) (p i64) (n i64) (e i64)) -> (? (map i64 i64))
+    (cond
+      ((fx<= n 0) v)
+      ((or (not (fx= (at toks p) img-tok)) (has v p)) nil)
+      (t (mark-image toks img-tok (put v p e) (fx+ p 1) (fx- n 1) (fx+ e 1)))))
+  (def- images-fault ((c EmbCfg) (o EmbOpts) (b EmbBatch) (is (list EmbImg)) (raw i64) (vis i64) (v (map i64 i64)))
+    -> (or Fault (pair i64 (map i64 i64)))
+    (if (null is)
+      (cons vis v)
+      (let* ((im (car is)) (h (embimg-h im)) (w (embimg-w im)) (q (embimg-seq im)) (p (embimg-at im))
+             (toks (embbatch-toks b)))
+        (cond
+          ((not (in-range q 0 (fx- (len (embbatch-dims b)) 1))) (bad -14 "image owner_seq OOB"))
+          ((or (not (in-range h 32 4096)) (not (in-range w 32 4096)) (not (fx= (fxmod h 32) 0))
+               (not (fx= (fxmod w 32) 0)))
+           (bad -18 "Qwen3-VL image must be non-zero <=4096 multiple of 32"))
+          ((or (fx< (embimg-rgb im) 0) (fx> (fx* 3 (fx* h w)) (fx- (len (embbatch-rgb b)) (embimg-rgb im))))
+           (bad -14 "Qwen3-VL RGB span OOB"))
+          (t
+           (let* ((nr (fx* (fx/ h 16) (fx/ w 16))) (n (fx/ nr 4)) (a (at (embbatch-cu b) q))
+                  (e (at (embbatch-cu b) (fx+ q 1))))
+             (cond
+               ((or (fx> (fx+ raw nr) (embopts-patches o)) (fx> (fx+ vis n) (embopts-vis o)))
+                (bad -14 "vision patch/token budget exceeded"))
+               ((or (fx<= p a) (fx> p (fx- (fx- e 1) n))) (bad -14 "image marker span outside owning sequence"))
+               ((or (not (fx= (at toks (fx- p 1)) (embcfg-vs-tok c))) (not (fx= (at toks (fx+ p n)) (embcfg-ve-tok c))))
+                (bad -16 "missing vision_start/vision_end markers"))
+               (t
+                (let ((m (mark-image toks (embcfg-img-tok c) v p n vis)))
+                  (if (null m)
+                    (bad -14 "duplicate or non-image-pad visual target")
+                    (images-fault c o b (cdr is) (fx+ raw nr) (fx+ vis n) m)))))))))))
+  ;; Every image token and marker must belong to a declared image, even when none is declared.
+  (def- orphan-fault ((c EmbCfg) (toks (vec i64)) (v (map i64 i64)) (i i64)) -> (? Fault)
+    (if (fx>= i (len toks))
+      nil
+      (let ((x (at toks i)))
+        (cond
+          ((and (fx= x (embcfg-img-tok c)) (not (has v i))) (bad -15 "orphan image token without declared image"))
+          ((and (fx= x (embcfg-vs-tok c)) (not (has v (fx+ i 1)))) (bad -16 "orphan vision_start marker"))
+          ((and (fx= x (embcfg-ve-tok c)) (not (has v (fx- i 1)))) (bad -16 "orphan vision_end marker"))
+          (t (orphan-fault c toks v (fx+ i 1)))))))
+
+  ;; Words i..n of xs as i32 bytes, with fill past its end.
+  (def- words ((xs (vec i64)) (i i64) (n i64) (fill i64) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out)
+      (words xs (fx+ i 1) n fill (strbuf-push-u32! out (if (fx< i (len xs)) (at xs i) fill)))))
+  (def- packed ((xs (vec i64)) (n i64) (fill i64)) -> str (words xs 0 n fill (strbuf-new 64)))
+  (def- slot-words ((v (map i64 i64)) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out) (slot-words v (fx+ i 1) n (strbuf-push-u32! out (get-or v i -1)))))
+
+  ;; Buffers past the live rows are filled deterministically, so a graph captured for the whole bucket stays valid.
+  (def- stage-text ((c EmbCfg) (o EmbOpts) (b EmbBatch) (vis i64) (v (map i64 i64))) -> Staged
+    (let* ((n (len (embbatch-toks b))) (s (len (embbatch-dims b))) (k (emb-lm-bucket n))
+           (tb (if (or (fx= k 0) (fx> k (embopts-toks o))) n k))
+           (base (list (cons "tok" (packed (embbatch-toks b) tb 0))
+                       (cons "cu" (packed (embbatch-cu b) (fx+ (embopts-seqs o) 1) n))
+                       (cons "dims" (packed (embbatch-dims b) (embopts-seqs o) (embcfg-out-dim c)))
+                       (cons "ns" (pack-i32 (list s))))))
+      (make-staged s n tb vis (embbatch-imgs b)
+                   (append base
+                           (if (emb-vl-p c)
+                             (append (list (cons "p3d" (packed (embbatch-pos b) (fx* 3 tb) 0))
+                                           (cons "slot" (slot-words v 0 tb (strbuf-new 64))))
+                                     (if (null (embbatch-imgs b)) nil (list (cons "rgb" (embbatch-rgb b)))))
+                             (list (cons "pos" (packed (embbatch-pos b) tb 0))))))))
+
+  (def- check-text ((c EmbCfg) (o EmbOpts) (b EmbBatch)) -> (or Fault Staged)
+    (let ((n (len (embbatch-toks b))) (s (len (embbatch-dims b))) (vl (emb-vl-p c)))
+      (cond
+        ((or (fx< n s) (fx> n (embopts-toks o))) (bad -1 "num_tokens out of [B, max_tokens]"))
+        ((and (not vl) (not (null (embbatch-imgs b)))) (bad -17 "images submitted to text-only profile"))
+        ((or (not (fx= (len (embbatch-cu b)) (fx+ s 1))) (not (fx= (at (embbatch-cu b) 0) 0))
+             (not (fx= (at (embbatch-cu b) s) n)))
+         (bad -1 "cu_seqlens must run from 0 to num_tokens"))
+        ((not (fx= (len (embbatch-pos b)) (if vl (fx* 3 n) n))) (bad -12 "wrong number of positions"))
+        (t
+         (let ((f (or (seqs-fault c b 0) (toks-fault c (embbatch-toks b) 0) (pos-fault c (embbatch-pos b) 0))))
+           (cond
+             ((not (null f)) f)
+             ((not vl) (stage-text c o b 0 (map)))
+             (t
+              (let ((r (images-fault c o b (embbatch-imgs b) 0 0 (map))))
+                (if (fault-p r)
+                  r
+                  (let ((g (orphan-fault c (embbatch-toks b) (cdr r) 0)))
+                    (if (null g) (stage-text c o b (car r) (cdr r)) g)))))))))))
+
+  (def- square-images ((is (list EmbImg)) (i i64) (n i64)) -> (? Fault)
+    (cond
+      ((null is) nil)
+      ((not (and (fx= (embimg-h (car is)) 384) (fx= (embimg-w (car is)) 384)))
+       (bad -18 "SigLIP2 requires exact 384x384 RGB"))
+      ((or (not (fx= (embimg-rgb (car is)) (fx* i 442368))) (fx> (fx* (fx+ i 1) 442368) n))
+       (bad -14 "SigLIP2 requires contiguous packed 384x384 RGB offsets"))
+      (t (square-images (cdr is) (fx+ i 1) n))))
+  (def- every-729 ((i i64) (n i64) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx> i s) (reverse acc) (every-729 (fx+ i 1) n s (cons (fx* 729 (min2 i n)) acc))))
+  (def- check-images ((o EmbOpts) (b EmbBatch)) -> (or Fault Staged)
+    (let ((n (len (embbatch-dims b))) (is (embbatch-imgs b)))
+      (cond ((not (fx= (length is) n)) (bad -14 "SigLIP2 requires num_images == num_seqs"))
+            ((fx> (fx* n 729) (embopts-patches o)) (bad -14 "SigLIP2 batch exceeds max_raw_patches"))
+            (t (let* ((f (square-images is 0 (len (embbatch-rgb b)))) (k (first-fit (list 1 2 4 8 16 32) n))
+                      (fits (and (fx> k 0) (fx<= k (embopts-imgs o)) (fx<= k (embopts-seqs o))
+                                 (fx<= (fx* k 729) (embopts-patches o)))))
+                 (if (null f)
+                     (make-staged n (fx* n 729) (fx* 729 (if fits k n)) 0 is
+                                  (list (cons "rgb" (embbatch-rgb b))
+                                        (cons "cu" (pack-i32 (every-729 0 n (embopts-seqs o) nil)))
+                                        (cons "ns" (pack-i32 (list n)))))
+                     f))))))
+
+  ;; Checks a batch against the configuration and packs it, or explains the first problem.
+  (def emb-check-batch ((c EmbCfg) (o EmbOpts) (b EmbBatch)) -> (or Fault Staged)
+    (cond
+      ((not (in-range (len (embbatch-dims b)) 1 (embopts-seqs o))) (bad -10 "invalid num_seqs"))
+      ((or (fx> (length (embbatch-imgs b)) (embopts-imgs o))
+           (fx> (len (embbatch-rgb b)) (if (emb-vit-p c) (embopts-rgb o) 0)))
+       (bad -14 "image count or rgb span exceeds slot cap"))
+      ((emb-lm-p c) (check-text c o b))
+      (t (check-images o b))))
+
+  ;;; ---- Embedding weights ----
+
+  ;; Device weights: named tensors, decoder layers, vision layers, mergers and the attention pooling head. A decoder
+  ;; layer is norm w b, qkv w b, q-norm, k-norm, out w b, norm w b, up w b, down w b, then int8 data and scales of qkv,
+  ;; out, up and down. A vision layer is norm w b, qkv w b, out w b, norm w b, up w b, down w b.
+  (struct EmbWeights (at (map str int)) (lm (vec (vec int))) (vit (vec (vec int))) (mrg (vec (vec int))))
+
+  ;; A device tensor of n BF16 elements assembled from checkpoint tensors laid end to end, under its key in at.
+  (struct Want (key str) (parts (list (pair str i64))))
+  (def- w1 ((key str) (name str) (n i64)) -> Want (make-want key (list (cons name n))))
+
+  (def- qwen-lm-wants ((c EmbCfg) (p str) (l i64) (acc (list Want))) -> (list Want)
+    (if (fx>= l (embcfg-nl c))
+        (reverse acc)
+        (let* ((k (cat "lm." (str l) ".")) (q (cat p "layers." (str l) ".")) (d (embcfg-d c)) (f (embcfg-ffn c))
+               (hd (embcfg-hd c)) (hq (fx* (embcfg-nh c) hd)) (hk (fx* (embcfg-nkv c) hd))
+               (qk (if (embcfg-qk-norm c)
+                       (list (w1 (cat k "4") (cat q "self_attn.q_norm.weight") hd)
+                             (w1 (cat k "5") (cat q "self_attn.k_norm.weight") hd))
+                       nil)))
+          (qwen-lm-wants c p (fx+ l 1)
+                         (cons (w1 (cat k "12") (cat q "mlp.down_proj.weight") (fx* d f))
+                               (cons (make-want (cat k "10")
+                                                (list (cons (cat q "mlp.gate_proj.weight") (fx* f d))
+                                                      (cons (cat q "mlp.up_proj.weight") (fx* f d))))
+                                     (cons (w1 (cat k "8") (cat q "post_attention_layernorm.weight") d)
+                                           (cons (w1 (cat k "6") (cat q "self_attn.o_proj.weight") (fx* d hq))
+                                                 (append qk
+                                                         (cons (make-want (cat k "2")
+                                                                          (list (cons (cat q
+                                                                                           "self_attn.q_proj.weight")
+                                                                                      (fx* hq d))
+                                                                                (cons (cat q
+                                                                                           "self_attn.k_proj.weight")
+                                                                                      (fx* hk d))
+                                                                                (cons (cat q
+                                                                                           "self_attn.v_proj.weight")
+                                                                                      (fx* hk d))))
+                                                               (cons (w1 (cat k "0") (cat q "input_layernorm.weight")
+                                                                         d)
+                                                                     acc)))))))))))
+
+  (def- wb ((k str) (i i64) (name str) (n i64) (b i64)) -> (list Want)
+    (list (w1 (cat k (str i)) (cat name ".weight") n) (w1 (cat k (str (fx+ i 1))) (cat name ".bias") b)))
+  (def- three ((q str) (a str) (b str) (c str) (suf str) (n i64)) -> (list (pair str i64))
+    (list (cons (cat q a suf) n) (cons (cat q b suf) n) (cons (cat q c suf) n)))
+
+  (def- bert-wants ((c EmbCfg) (p str) (l i64) (acc (list Want))) -> (list Want)
+    (if (fx>= l (embcfg-nl c))
+      acc
+      (let* ((k (cat "lm." (str l) ".")) (q (cat p "encoder.layer." (str l) ".")) (s (cat q "attention.self."))
+             (d (embcfg-d c)) (f (embcfg-ffn c)))
+        (bert-wants c p (fx+ l 1)
+                    (append (list (make-want (cat k "2") (three s "query" "key" "value" ".weight" (fx* d d)))
+                                  (make-want (cat k "3") (three s "query" "key" "value" ".bias" d)))
+                            (wb k 6 (cat q "attention.output.dense") (fx* d d) d)
+                            (wb k 8 (cat q "attention.output.LayerNorm") d d)
+                            (wb k 10 (cat q "intermediate.dense") (fx* f d) f)
+                            (wb k 12 (cat q "output.dense") (fx* d f) d)
+                            (wb k 0 (cat q "output.LayerNorm") d d) acc)))))
+
+  (def- vit-wants ((c EmbCfg) (p str) (l i64) (acc (list Want))) -> (list Want)
+    (if (fx>= l (embcfg-vd c))
+      acc
+      (let* ((k (cat "vit." (str l) ".")) (d (embcfg-vh c)) (f (embcfg-vffn c)) (vl (emb-vl-p c))
+             (q (if vl (cat p "blocks." (str l) ".") (cat p "encoder.layers." (str l) "."))) (s (cat q "self_attn.")))
+        (vit-wants c p (fx+ l 1)
+                   (append (wb k 0 (cat q (if vl "norm1" "layer_norm1")) d d)
+                           (if vl
+                             (wb k 2 (cat q "attn.qkv") (fx* 3 (fx* d d)) (fx* 3 d))
+                             (list (make-want (cat k "2") (three s "q_proj" "k_proj" "v_proj" ".weight" (fx* d d)))
+                                   (make-want (cat k "3") (three s "q_proj" "k_proj" "v_proj" ".bias" d))))
+                           (wb k 4 (cat q (if vl "attn.proj" "self_attn.out_proj")) (fx* d d) d)
+                           (wb k 6 (cat q (if vl "norm2" "layer_norm2")) d d)
+                           (wb k 8 (cat q (if vl "mlp.linear_fc1" "mlp.fc1")) (fx* f d) f)
+                           (wb k 10 (cat q (if vl "mlp.linear_fc2" "mlp.fc2")) (fx* d f) d)
+                           acc)))))
+  (def- merger-wants ((c EmbCfg) (p str) (i i64)) -> (list Want)
+    (let* ((m (fx* 4 (embcfg-vh c))) (n (if (fx= i 0) (embcfg-vh c) m)) (k (cat "mrg." (str i) "."))
+           (q (if (fx= i 0) (cat p "merger.") (cat p "deepstack_merger_list." (str (fx- i 1)) "."))))
+      (append (wb k 0 (cat q "norm") n n) (wb k 2 (cat q "linear_fc1") (fx* m m) m)
+              (wb k 4 (cat q "linear_fc2") (fx* (embcfg-d c) m) (embcfg-d c))
+              (if (fx>= i (length (embcfg-ds c))) nil (merger-wants c p (fx+ i 1))))))
+  (def- siglip-head-wants ((c EmbCfg) (p str)) -> (list Want)
+    (let ((d (embcfg-vh c)) (f (embcfg-vffn c)) (h (cat p "head.")))
+      (append (list (w1 "probe" (cat h "probe") d) (w1 "in_w" (cat h "attention.in_proj_weight") (fx* 3 (fx* d d)))
+                    (w1 "in_b" (cat h "attention.in_proj_bias") (fx* 3 d)))
+              (wb "head" 0 (cat h "attention.out_proj") (fx* d d) d) (wb "head" 2 (cat h "layernorm") d d)
+              (wb "head" 4 (cat h "mlp.fc1") (fx* f d) f)
+              (wb "head" 6 (cat h "mlp.fc2") (fx* d f) d))))
+
+  (def- qwen-wants ((c EmbCfg) (p str)) -> (list Want)
+    (cons (w1 "tok" (cat p "embed_tokens.weight") (fx* (embcfg-vocab c) (embcfg-d c)))
+          (cons (w1 "final" (cat p "norm.weight") (embcfg-d c)) (qwen-lm-wants c p 0 nil))))
+
+  ;; Elements of a table of d columns whose row count only the checkpoint knows, or -1 when the tensor is no table or
+  ;; has
+  ;; fewer bytes than rows.
+  (def- table-count ((x Tensor) (d i64)) -> i64
+    (let ((s (tensor-shape x)))
+      (if (and (fx= (length s) 2) (> (car s) 0) (<= (car s) (tensor-len x))) (small (* (car s) d)) -1)))
+
+  ;; The device tensors a checkpoint must supply, with names adjusted to the prefixes ar uses. A count of -1 marks a
+  ;; malformed tensor.
+  (def emb-wants ((c EmbCfg) (ar Archive)) -> (list Want)
+    (let ((d (embcfg-d c)) (h (embcfg-vh c)))
+      (case (embcfg-profile c)
+        (1 (qwen-wants c (find-prefix ar "embed_tokens.weight" (list "model." ""))))
+        (2
+           (let* ((p (find-prefix ar "embeddings.word_embeddings.weight" (list "bert." "roberta." "xlm-roberta." "")))
+                  (e (cat p "embeddings."))
+                  (ty (get (archive-tensors ar) (cat e "token_type_embeddings.weight")))
+                  (base (append (list (w1 "tok" (cat e "word_embeddings.weight") (fx* (embcfg-vocab c) d))
+                                      (w1 "pos" (cat e "position_embeddings.weight") (fx* (embcfg-pos-rows c) d)))
+                                (wb "emb_ln" 0 (cat e "LayerNorm") d d) (bert-wants c p 0 nil))))
+             (if (null ty) base (cons (w1 "type" (cat e "token_type_embeddings.weight") (table-count ty d)) base))))
+        (3
+           (let ((p (find-prefix ar "embeddings.patch_embedding.weight" (list "vision_model." ""))))
+             (append (wb "patch" 0 (cat p "embeddings.patch_embedding") (fx* h 588) h)
+                     (list (w1 "vpos" (cat p "embeddings.position_embedding.weight") (fx* 729 h)))
+                     (wb "post_ln" 0 (cat p "post_layernorm") h h) (vit-wants c p 0 nil) (siglip-head-wants c p))))
+        (else
+         (let ((p (find-prefix ar "patch_embed.proj.weight" (list "model.visual." "visual.")))
+               (q (find-prefix ar "embed_tokens.weight"
+                               (list "model.language_model." "language_model.model." "model." ""))))
+           (append (wb "patch" 0 (cat p "patch_embed.proj") (fx* h 1536) h)
+                   (list (w1 "vpos" (cat p "pos_embed.weight") (fx* (fx* (embcfg-vgrid c) (embcfg-vgrid c)) h)))
+                   (vit-wants c p 0 nil) (merger-wants c p 0) (qwen-wants c q)))))))
+
+  (def- layer-of ((m (map str int)) (p str) (i i64) (n i64) (acc (list int))) -> (vec int)
+    (if (fx>= i n) (apply vec (reverse acc)) (layer-of m p (fx+ i 1) n (cons (region m (cat p (str i))) acc))))
+  (def- layers-of ((m (map str int)) (p str) (l i64) (nl i64) (n i64) (acc (list (vec int)))) -> (vec (vec int))
+    (if (fx>= l nl) (apply vec (reverse acc))
+      (layers-of m p (fx+ l 1) nl n (cons (layer-of m (cat p (str l) ".") 0 n nil) acc))))
+  ;; Indexes loaded tensors by layer.
+  (def emb-index ((c EmbCfg) (m (map str int))) -> EmbWeights
+    (make-embweights m (layers-of m "lm." 0 (embcfg-nl c) 22 nil) (layers-of m "vit." 0 (embcfg-vd c) 12 nil)
+                     (layers-of m "mrg." 0 (if (emb-vl-p c) (fx+ 1 (length (embcfg-ds c))) 0) 6 nil)))
+  ;; The four matrices int8 mode quantizes: BF16 index, int8 index, output rows and input columns.
+  (def emb-int8-parts ((c EmbCfg)) -> (list (list i64))
+    (let* ((d (embcfg-d c)) (f (embcfg-ffn c)) (hq (fx* (embcfg-nh c) (embcfg-hd c)))
+           (hk (fx* (embcfg-nkv c) (embcfg-hd c))))
+      (list (list 2 14 (fx+ hq (fx* 2 hk)) d) (list 6 16 d hq) (list 10 18 (fx* 2 f) d) (list 12 20 d f))))
+
+  ;;; ---- Embedding programs ----
+
+  (def- ek ((name str) (gx i64) (gy i64) (args (list KArg))) -> Cmd
+    (Kern 'ae name (list gx gy 1) (list 256 1 1) 0 args))
+  (def- eg ((a int) (b int) (bias int) (c int) (m i64) (n i64) (k i64)) -> Cmd
+    (Gemm a b bias c m m (make-gemmkey m n k 0 (if (= bias 0) 0 1) 0)))
+  (def- eg8 ((a int) (b int) (c int) (m i64) (n i64) (k i64)) -> Cmd (Gemm a b 0 c m m (make-gemmkey m n k 2 0 0)))
+  (def- log2e () -> f64 1.4426950408889634)
+
+  (def- tile-sched ((cu int) (ns int) (at-m (map str int)) (tiles i64) (causal i64)) -> Cmd
+    (ek "ae_flash_tile_sched" 1 1
+        (list (ArgP cu) (ArgP ns) (ArgP (region at-m "aw")) (ArgP (region at-m "ant")) (ArgU tiles) (ArgU causal))))
+  (def- tiled-attn
+    ((name str) (q int) (k int) (v int) (at-m (map str int)) (o int) (nh i64) (nkv i64) (qs i64) (kvs i64) (hd i64)
+     (tiles i64)
+     (pad i64)) -> Cmd
+    (Kern 'ae name (list tiles nh 1) (list 128 1 1) (fx* 384 (fx+ pad 8))
+          (list (ArgP q) (ArgP k) (ArgP v) (ArgP (region at-m "aw")) (ArgP (region at-m "ant")) (ArgP o) (ArgU nh)
+                (ArgU nkv) (ArgU qs) (ArgU kvs) (ArgF (f64* (inv-sqrt hd) (log2e))))))
+  (def- e-ln ((x int) (d int) (xo int) (g int) (b int) (y int) (n i64) (w i64) (eps f64)) -> Cmd
+    (ek "ae_layernorm_bf16" n 1
+        (list (ArgP x) (ArgP d) (ArgP xo) (ArgP g) (ArgP b) (ArgP y) (ArgU n) (ArgU w) (ArgF eps))))
+  (def- e-gelu ((x int) (b int) (o int) (n i64) (w i64) (tanh i64)) -> Cmd
+    (ek "ae_fused_gelu_bf16" n 1 (list (ArgP x) (ArgP b) (ArgP o) (ArgU n) (ArgU w) (ArgU tanh))))
+  (def- e-add ((x int) (d int) (b int) (n i64) (w i64)) -> Cmd
+    (ek "ae_residual_add_bf16" n 1 (list (ArgP x) (ArgP d) (ArgP b) (ArgU n) (ArgU w))))
+  (def- e-res-rms ((x int) (d int) (g int) (y int) (n i64) (w i64) (eps f64)) -> Cmd
+    (ek "ae_fused_residual_rmsnorm_bf16" n 1 (list (ArgP x) (ArgP d) (ArgP g) (ArgP y) (ArgU n) (ArgU w) (ArgF eps))))
+  (def- e-rms-q8 ((x int) (d int) (g int) (m (map str int)) (n i64) (w i64) (eps f64)) -> Cmd
+    (ek "ae_rmsnorm_quant_i8" n 1
+        (list (ArgP x) (ArgP d) (ArgP g) (ArgP (region m "i8")) (ArgP (region m "sc")) (ArgU n) (ArgU w) (ArgF eps))))
+  (def- e-quant ((x int) (m (map str int)) (n i64) (w i64)) -> Cmd
+    (ek "ae_quant_token_i8" n 1
+        (list (ArgP x) (ArgP 0) (ArgP (region m "i8")) (ArgP (region m "sc")) (ArgU n) (ArgU w))))
+  (def- e-dequant ((ws int) (b int) (o int) (m (map str int)) (n i64) (w i64)) -> Cmd
+    (ek "ae_w8a8_dequant_i32_bf16" n 1
+        (list (ArgP (region m "i32")) (ArgP (region m "sc")) (ArgP ws) (ArgP b) (ArgP 0) (ArgP o) (ArgU n) (ArgU w))))
+  ;; An int8 GEMM and its dequantization to BF16.
+  (def- e-q8 ((m (map str int)) (wq int) (ws int) (b int) (o int) (n i64) (cols i64) (k i64)) -> (list Cmd)
+    (list (eg8 (region m "i8") wq (region m "i32") n cols k) (e-dequant ws b o m n cols)))
+
+  (def- attn-name ((hd i64) (causal bool)) -> str
+    (cond ((fx= hd 128) (if causal "ae_flash_attn_d128_causal" "ae_flash_attn_d128_bidir"))
+      (causal "ae_flash_attn_d64_causal") (t "ae_flash_attn_d64_bidir")))
+  ;; Attention over packed qkv rows.
+  (def- packed-attn ((c EmbCfg) (m (map str int)) (tiles i64)) -> Cmd
+    (let* ((hq (fx* (embcfg-nh c) (embcfg-hd c))) (hk (fx* (embcfg-nkv c) (embcfg-hd c))) (s (fx+ hq (fx* 2 hk)))
+           (q (region m "qkv")))
+      (tiled-attn (attn-name (embcfg-hd c) (embcfg-causal c)) q (+ q (fx* hq 2)) (+ q (fx* (fx+ hq hk) 2)) m
+                  (region m "ao") (embcfg-nh c)
+                  (embcfg-nkv c) s s (embcfg-hd c) tiles (embcfg-hd c))))
+
+  ;; One Qwen3 decoder layer. Its input is already normalized (and quantized in int8 mode), and it ends by normalizing
+  ;; for the next layer. The first layers of Qwen3-VL also add DeepStack features at image tokens.
+  (def- qwen3-layer
+      ((c EmbCfg) (m (map str int)) (w EmbWeights) (sl (map str int)) (l i64) (n i64) (nvis i64) (tiles i64))
+      -> (list Cmd)
+    (let* ((k (at (embweights-lm w) l)) (d (embcfg-d c)) (f (embcfg-ffn c)) (eps (embcfg-eps c))
+           (q8 (fx= (embcfg-prec c) 1)) (hq (fx* (embcfg-nh c) (embcfg-hd c)))
+           (s (fx+ hq (fx* 2 (fx* (embcfg-nkv c) (embcfg-hd c))))) (x (region m "x")) (nm (region m "norm"))
+           (qkv (region m "qkv")) (ao (region m "ao")) (pr (region m "proj")) (gu (region m "gu"))
+           (last (fx>= (fx+ l 1) (embcfg-nl c)))
+           (next (if last (region (embweights-at w) "final") (at (at (embweights-lm w) (fx+ l 1)) 0)))
+           (rope (ek "ae_qknorm_rope_inplace_bf16" n (fx/ (fx+ (fx+ (embcfg-nh c) (embcfg-nkv c)) 7) 8)
+                     (list (ArgP qkv) (ArgP (at k 4)) (ArgP (at k 5)) (ArgP (region sl "pos"))
+                           (ArgP (region sl "p3d")) (ArgP (region (embweights-at w) "cos"))
+                           (ArgP (region (embweights-at w) "sin")) (ArgU n) (ArgU (embcfg-nh c)) (ArgU (embcfg-nkv c))
+                           (ArgU (embcfg-hd c)) (ArgU (if (emb-vl-p c) 1 0)) (ArgU (embcfg-mrope-h c))
+                           (ArgU (embcfg-mrope-w c)) (ArgF eps))))
+           (tail (cond ((and (fx< l (length (embcfg-ds c))) (fx> nvis 0))
+                        (cons (ek "ae_fused_residual_deepstack_rmsnorm_bf16" n 1
+                                  (list (ArgP x) (ArgP pr) (ArgP (region m (cat "ds" (str l))))
+                                        (ArgP (region sl "slot")) (ArgP next) (ArgP nm) (ArgU n) (ArgU d) (ArgU nvis)
+                                        (ArgF eps)))
+                              (if (or (not q8) last) nil (list (e-quant nm m n d)))))
+                       ((and q8 (not last)) (list (e-rms-q8 x pr next m n d eps)))
+                       (t (list (e-res-rms x pr next nm n d eps))))))
+      (if q8
+          (append (e-q8 m (at k 14) (at k 15) (at k 3) qkv n s d)
+                  (list rope (packed-attn c m tiles) (e-quant ao m n hq))
+                  (e-q8 m (at k 16) (at k 17) (at k 7) pr n d hq) (list (e-rms-q8 x pr (at k 8) m n d eps))
+                  (e-q8 m (at k 18) (at k 19) 0 gu n (fx* 2 f) d)
+                  (list (ek "ae_fused_swiglu_quant_i8" n 1
+                            (list (ArgP gu) (ArgP 0) (ArgP (region m "i8")) (ArgP (region m "sc")) (ArgU n)
+                                  (ArgU f))))
+                  (e-q8 m (at k 20) (at k 21) 0 pr n d f) tail)
+          (append (list (eg nm (at k 2) (at k 3) qkv n s d) rope (packed-attn c m tiles)
+                        (eg ao (at k 6) (at k 7) pr n d hq) (e-res-rms x pr (at k 8) nm n d eps)
+                        (eg nm (at k 10) 0 gu n (fx* 2 f) d)
+                        (ek "ae_fused_swiglu_bf16" n 1 (list (ArgP gu) (ArgP (region m "ffn")) (ArgU n) (ArgU f)))
+                        (eg (region m "ffn") (at k 12) 0 pr n d f))
+                  tail))))
+
+  ;; One post-norm encoder layer: attention, add and norm into x, then MLP, add and norm back into norm.
+  (def- bert-layer ((c EmbCfg) (m (map str int)) (w EmbWeights) (l i64) (n i64) (tiles i64)) -> (list Cmd)
+    (let* ((k (at (embweights-lm w) l)) (d (embcfg-d c)) (f (embcfg-ffn c)) (eps (embcfg-eps c)) (x (region m "x"))
+           (nm (region m "norm")) (pr (region m "proj")))
+      (list (eg nm (at k 2) (at k 3) (region m "qkv") n (fx* 3 d) d) (packed-attn c m tiles)
+            (eg (region m "ao") (at k 6) (at k 7) pr n d d)
+            (e-ln nm pr 0 (at k 8) (at k 9) x n d eps) (eg x (at k 10) 0 (region m "gu") n f d)
+            (e-gelu (region m "gu") (at k 11) (region m "ffn") n f 0) (eg (region m "ffn") (at k 12) (at k 13) pr n d f)
+            (e-ln x pr 0 (at k 0) (at k 1) nm n d eps))))
+  (def- lm-layers
+    ((c EmbCfg) (m (map str int)) (w EmbWeights) (sl (map str int)) (l i64) (n i64) (nvis i64) (tiles i64)
+     (acc (list (list Cmd)))) -> (list Cmd)
+    (if (fx>= l (embcfg-nl c))
+      (flat (reverse acc) nil)
+      (lm-layers c m w sl (fx+ l 1) n nvis tiles
+                 (cons (if (emb-bert-p c) (bert-layer c m w l n tiles) (qwen3-layer c m w sl l n nvis tiles)) acc))))
+
+  ;; Pools each sequence, cuts it to its width (Matryoshka) and normalizes. Mean pooling first sums 512-token chunks.
+  (def- pool-prog ((c EmbCfg) (o EmbOpts) (ar EmbArena) (sl (map str int)) (n i64)) -> (list Cmd)
+    (let* ((m (embarena-at ar)) (s (embopts-seqs o)) (d (embcfg-d c))
+           (k (min2 (fx+ (fx/ (fx+ n 511) 512) s) (embarena-chunks ar)))
+           (fin (ek "ae_pool_finalize_l2" s 1
+                    (list (ArgP (region m "norm")) (ArgP (region m "pp")) (ArgP (region m "sco"))
+                          (ArgP (region sl "cu")) (ArgP (region sl "dims")) (ArgP (region sl "ns"))
+                          (ArgP (region sl "out")) (ArgP (region sl "st")) (ArgU d) (ArgU (embcfg-out-dim c))
+                          (ArgU (embcfg-pool c)) (ArgU (if (embcfg-l2 c) 1 0))))))
+      (if (fx= (embcfg-pool c) 1)
+          (list (ek "ae_pool_sched" 1 1
+                    (list (ArgP (region sl "cu")) (ArgP (region sl "ns")) (ArgP (region m "pc"))
+                          (ArgP (region m "sco")) (ArgP (region m "pnc")) (ArgU k)))
+                (ek "ae_pool_part_mean_f32" k 1
+                    (list (ArgP (region m "norm")) (ArgP (region m "pc")) (ArgP (region m "pnc"))
+                          (ArgP (region m "pp")) (ArgU d)))
+                fin)
+          (list fin))))
+
+  ;; The text forward pass over n token rows of a slot, with nvis vision embeddings already in place.
+  (def emb-lm-prog ((c EmbCfg) (o EmbOpts) (ar EmbArena) (w EmbWeights) (sl (map str int)) (n i64) (nvis i64)) ->
+      (list Cmd)
+    (let* ((m (embarena-at ar)) (a (embweights-at w)) (d (embcfg-d c)) (x (region m "x")) (vl (emb-vl-p c))
+           (bert (emb-bert-p c)) (eps (embcfg-eps c))
+           (tiles (min2 (fx+ (fx/ (fx+ n 63) 64) (embopts-seqs o)) (embarena-tiles ar)))
+           (g0 (if (fx> (len (embweights-lm w)) 0) (at (at (embweights-lm w) 0) 0) 0)))
+      (flat (list (list (Fill (region sl "st") 0 (embopts-seqs o))
+                        (Fill (region m "ao") 0 (fx* (fx* n (fx* (embcfg-nh c) (embcfg-hd c))) 2))
+                        (tile-sched (region sl "cu") (region sl "ns") m tiles (if (embcfg-causal c) 1 0))
+                        (ek "ae_embed_gather_scatter_bf16" n 1
+                            (list (ArgP (region sl "tok")) (ArgP (region a "tok")) (ArgP (region a "pos"))
+                                  (ArgP (region a "type")) (ArgP (if bert (region sl "pos") 0))
+                                  (ArgP (if vl (region sl "slot") 0)) (ArgP (if vl (region m "vis") 0)) (ArgP x)
+                                  (ArgU n) (ArgU d) (ArgU (embcfg-pos-off c)) (ArgU nvis)))
+                        (cond (bert (e-ln x 0 0 (region a "emb_ln0") (region a "emb_ln1") (region m "norm") n d eps))
+                              ((fx= (embcfg-prec c) 1) (e-rms-q8 x 0 g0 m n d eps))
+                              (t (ek "ae_rmsnorm_bf16" n 1
+                                     (list (ArgP x) (ArgP g0) (ArgP (region m "norm")) (ArgU n) (ArgU d)
+                                           (ArgF eps))))))
+                  (lm-layers c m w sl 0 n nvis tiles nil) (pool-prog c o ar sl n))
+            nil)))
+
+  ;; One pre-norm vision block over n patches. per is the patch count of one image when 2-D rope tables apply, else 0.
+  (def- vit-block
+      ((c EmbCfg) (m (map str int)) (w EmbWeights) (l i64) (n i64) (per i64) (cs int) (sn int) (tiles i64))
+      -> (list Cmd)
+    (let* ((k (at (embweights-vit w) l)) (d (embcfg-vh c)) (f (embcfg-vffn c)) (nh (embcfg-vnh c)) (hd (embcfg-vhd c))
+           (hp (embcfg-vhdp c)) (eps (embcfg-eps c)) (x (region m "vx")) (nm (region m "vn")) (q (region m "vq"))
+           (kk (region m "vk")) (v (region m "vv")) (fc (region m "vfc1")))
+      (list (e-ln x 0 0 (at k 0) (at k 1) nm n d eps) (eg nm (at k 2) 0 (region m "vqkv") n (fx* 3 d) d)
+            (ek "ae_vit_qkv_rope_pad_bf16" n (fx/ (fx+ nh 7) 8)
+                (list (ArgP (region m "vqkv")) (ArgP (at k 3)) (ArgP cs) (ArgP sn) (ArgP q) (ArgP kk) (ArgP v)
+                      (ArgU n) (ArgU per) (ArgU nh) (ArgU hd) (ArgU hp)))
+            (tiled-attn "ae_flash_attn_d80_bidir" q kk v m (region m "vop") nh nh (fx* nh hp) (fx* nh hp) hd tiles hp)
+            (ek "ae_vit_attn_unpad_bf16" n 1
+                (list (ArgP (region m "vop")) (ArgP (region m "vo")) (ArgU n) (ArgU nh) (ArgU hd) (ArgU hp)))
+            (eg (region m "vo") (at k 4) (at k 5) nm n d d) (e-ln x nm x (at k 6) (at k 7) nm n d eps)
+            (eg nm (at k 8) 0 fc n f d) (e-gelu fc (at k 9) fc n f 1) (eg fc (at k 10) 0 nm n d f)
+            (e-add x nm (at k 11) n d))))
+  (def- vit-blocks ((c EmbCfg) (m (map str int)) (w EmbWeights) (l i64) (n i64) (tiles i64) (acc (list (list Cmd)))) ->
+    (list Cmd)
+    (if (fx>= l (embcfg-vd c)) (flat (reverse acc) nil)
+      (vit-blocks c m w (fx+ l 1) n tiles (cons (vit-block c m w l n 0 0 0 tiles) acc))))
+
+  ;; The SigLIP2 forward pass over b images, ending in the attention pooling head.
+  (def emb-siglip2-prog ((c EmbCfg) (o EmbOpts) (ar EmbArena) (w EmbWeights) (sl (map str int)) (b i64)) -> (list Cmd)
+    (let* ((m (embarena-at ar)) (a (embweights-at w)) (n (fx* b 729)) (d (embcfg-vh c)) (f (embcfg-vffn c))
+           (nh (embcfg-vnh c)) (eps (embcfg-eps c)) (x (region m "vx")) (nm (region m "vn")) (mo (region m "mo"))
+           (ml (region m "mln")) (fc (region m "mfc1")) (iw (region a "in_w")) (ib (region a "in_b"))
+           (dd (fx* (fx* d d) 2)))
+      (flat (list (list (Fill (region sl "st") 0 (embopts-seqs o))
+                        (Fill (region m "vop") 0 (fx* (fx* n (fx* nh (embcfg-vhdp c))) 2))
+                        (ek "ae_vit_patchify_siglip2_bf16" n 1
+                            (list (ArgP (region sl "rgb")) (ArgP (region sl "ns")) (ArgP (region m "vp")) (ArgU b)
+                                  (ArgU 384) (ArgU 384)))
+                        (eg (region m "vp") (region a "patch0") 0 x n d 588)
+                        (ek "ae_vit_add_pos_fixed_bf16" n 1
+                            (list (ArgP x) (ArgP (region a "patch1")) (ArgP (region a "vpos")) (ArgU b) (ArgU 729)
+                                  (ArgU d)))
+                        (tile-sched (region sl "cu") (region sl "ns") m (fx* b 12) 0))
+                  (vit-blocks c m w 0 n (fx* b 12) nil)
+                  (list (e-ln x 0 0 (region a "post_ln0") (region a "post_ln1") nm n d eps)
+                        (eg (region a "probe") iw ib (region m "mq") 1 d d)
+                        (eg nm (+ iw dd) (+ ib (fx* d 2)) (region m "mk") n d d)
+                        (eg nm (+ iw (fx* 2 dd)) (+ ib (fx* d 4)) (region m "mv") n d d)
+                        (ek "ae_vit_map_cross_attn_bf16" b nh
+                            (list (ArgP (region m "mq")) (ArgP (region m "mk")) (ArgP (region m "mv")) (ArgP ml)
+                                  (ArgU b) (ArgU 729) (ArgU nh) (ArgU (embcfg-vhd c))
+                                  (ArgF (inv-sqrt (embcfg-vhd c)))))
+                        (eg ml (region a "head0") (region a "head1") mo b d d)
+                        (e-ln mo 0 0 (region a "head2") (region a "head3") ml b d eps)
+                        (eg ml (region a "head4") 0 fc b f d) (e-gelu fc (region a "head5") fc b f 1)
+                        (eg fc (region a "head6") 0 ml b d f) (e-add mo ml (region a "head7") b d)
+                        (ek "ae_l2norm_bf16_to_f32" b 1
+                            (list (ArgP mo) (ArgP (region sl "ns")) (ArgP (region sl "out")) (ArgP (region sl "st"))
+                                  (ArgU d) (ArgU (embcfg-out-dim c)) (ArgU (if (embcfg-l2 c) 1 0))))))
+            nil)))
+
+  ;; Merges 2 x 2 patches and projects them to the decoder's width at dst. Merger 0 normalizes patches, the others rows.
+  (def- merge-prog ((c EmbCfg) (m (map str int)) (w EmbWeights) (i i64) (n i64) (dst int)) -> (list Cmd)
+    (let* ((k (at (embweights-mrg w) i)) (d (embcfg-vh c)) (md (fx* 4 d)) (v (fx/ n 4)) (b (region m "mrg"))
+           (fc (+ b (fx* (fx* v md) 2))))
+      (list (if (fx= i 0)
+                (e-ln (region m "vx") 0 0 (at k 0) (at k 1) b n d (embcfg-eps c))
+                (e-ln (region m "vx") 0 0 (at k 0) (at k 1) b v md (embcfg-eps c)))
+            (eg b (at k 2) 0 fc v md md) (e-gelu fc (at k 3) fc v md 0)
+            (eg fc (at k 4) (at k 5) dst v (embcfg-d c) md))))
+  (def- taps ((c EmbCfg) (m (map str int)) (w EmbWeights) (l i64) (n i64) (row i64) (ds (list i64)) (i i64)) ->
+      (list Cmd)
+    (cond ((null ds) nil)
+          ((fx= (car ds) l)
+           (append (merge-prog c m w (fx+ i 1) n (+ (region m (cat "ds" (str i))) (fx* (fx* row (embcfg-d c)) 2)))
+                   (taps c m w l n row (cdr ds) (fx+ i 1))))
+          (t (taps c m w l n row (cdr ds) (fx+ i 1)))))
+  (def- vl-blocks
+    ((c EmbCfg) (m (map str int)) (w EmbWeights) (l i64) (n i64) (per i64) (row i64) (cs int) (sn int) (tiles i64)
+     (acc (list (list Cmd)))) -> (list Cmd)
+    (if (fx>= l (embcfg-vd c))
+      (flat (reverse acc) nil)
+      (vl-blocks c m w (fx+ l 1) n per row cs sn tiles
+                 (cons (taps c m w l n row (embcfg-ds c) 0) (cons (vit-block c m w l n per cs sn tiles) acc)))))
+
+  ;; Encodes b images of one size, whose RGB starts at rgb, writing merged embeddings from row on. cs and sn are the 2-D
+  ;; rope tables of that size.
+  (def emb-vision-prog
+      ((c EmbCfg) (ar EmbArena) (w EmbWeights) (b i64) (h i64) (wd i64) (rgb int) (row i64) (cs int) (sn int))
+      -> (list Cmd)
+    (let* ((m (embarena-at ar)) (a (embweights-at w)) (gh (fx/ h 16)) (gw (fx/ wd 16)) (per (fx* gh gw))
+           (n (fx* b per)) (d (embcfg-vh c)) (x (region m "vx")) (tiles (fx* b (fx/ (fx+ per 63) 64)))
+           (mean (embcfg-mean c)) (std (embcfg-std c)) (inv (lambda ((i i64)) -> KArg (ArgF (f64/ 1.0 (nth i std))))))
+      (flat (list (list (ek "ae_vit_patchify_qwen3vl_bf16" n 1
+                            (list (ArgP rgb) (ArgP (region m "vp")) (ArgU b) (ArgU h) (ArgU wd) (ArgF (nth 0 mean))
+                                  (ArgF (nth 1 mean)) (ArgF (nth 2 mean)) (inv 0) (inv 1) (inv 2)))
+                        (eg (region m "vp") (region a "patch0") 0 x n d 1536)
+                        (ek "ae_vit_add_pos_qwen3vl_bf16" n 1
+                            (list (ArgP x) (ArgP (region a "patch1")) (ArgP (region a "vpos")) (ArgU b) (ArgU gh)
+                                  (ArgU gw) (ArgU (embcfg-vgrid c)) (ArgU d)))
+                        (ek "ae_vit_fill_uniform_cu" 1 1
+                            (list (ArgP (region m "vcu")) (ArgP (region m "vni")) (ArgU b) (ArgU per)))
+                        (tile-sched (region m "vcu") (region m "vni") m tiles 0))
+                  (vl-blocks c m w 0 n per row cs sn tiles nil)
+                  (merge-prog c m w 0 n (+ (region m "vis") (fx* (fx* row (embcfg-d c)) 2))))
+            nil)))
+
+  ;; Cosine and sine tables of the patches of a gh x gw grid in merge order, half the frequencies for rows and half for
+  ;; columns.
+  (def emb-grid-rope ((gh i64) (gw i64) (hd i64)) -> (pair str str)
+    (let* ((half (fx/ hd 2))
+           (q (fx/ half 2))
+           (n (fx* (fx* gh gw) half))
+           (inv (rope-denoms 10000.0 (f64 half) 0 q nil))
+           ((c !f32-vec) (f32-vec-make n 0.0))
+           ((s !f32-vec) (f32-vec-make n 0.0)))
+      (cons (bytes-from-tvec (grid-fill c inv 0 0 (fx* gh gw) (fx/ gw 2) q t) 0 n)
+            (bytes-from-tvec (grid-fill s inv 0 0 (fx* gh gw) (fx/ gw 2) q nil) 0 n))))
+  (def- grid-fill ((v !f32-vec) (inv (vec f64)) (p i64) (k i64) (np i64) (mw i64) (q i64) (cosine bool)) -> !f32-vec
+    (cond
+      ((fx>= p np) v)
+      ((fx>= k (fx* 2 q)) (grid-fill v inv (fx+ p 1) 0 np mw q cosine))
+      (t
+       (let* ((mi (fxshr p 2)) (row (fx+ (fx* 2 (fx/ mi mw)) (fxand (fxshr p 1) 1)))
+              (col (fx+ (fx* 2 (fxmod mi mw)) (fxand p 1)))
+              (a (f64* (f64 (if (fx< k q) row col)) (f64/ 1.0 (at inv (if (fx< k q) k (fx- k q)))))))
+         (grid-fill (f32-vec-set v (fx+ (fx* p (fx* 2 q)) k) (if cosine (mp/cos a) (mp/sin a))) inv p (fx+ k 1) np mw q
+                    cosine)))))
+
+  ;;; ---- Host-side vectors ----
+
+  (def- dot-loop ((a str) (b str) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (dot-loop a b (fx+ i 4) n (f64+ acc (f64* (bytes-f32-at a i) (bytes-f32-at b i))))))
+  ;; Dot product of two f32 embeddings over the whole elements they share, accumulated in f64.
+  (def emb-dot ((a str) (b str)) -> f64 (dot-loop a b 0 (fxand (min2 (len a) (len b)) -4) 0.0))
+  ;; Cosine similarity; 0 when either vector is zero.
+  (def emb-cosine ((a str) (b str)) -> f64
+    (let ((n (f64* (f64sqrt (emb-dot a a)) (f64sqrt (emb-dot b b))))) (if (f64> n 0.0) (f64/ (emb-dot a b) n) 0.0)))
+  ;; The first dim elements of an embedding rescaled to unit length; a zero vector stays zero.
+  (def emb-truncate ((v str) (dim i64)) -> str
+    (let* ((s (sub v 0 (fx* 4 dim))) (n (f64sqrt (emb-dot s s))))
+      (if (f64> n 0.0) (bytes-from-tvec (f32-vec-scale (bytes-to-f32-vec s 0 dim) (f64/ 1.0 n)) 0 dim) s)))
+
+  ;; Symmetric int8 rows of a BF16 matrix with k columns: codes and one f32 scale per row, or nil when a value is not
+  ;; finite.
+  (def quantize-rows ((s str) (k i64)) -> (? (pair str str))
+    (if (bf16-finite-p s) (quant-loop s 0 (fx* k 2) (strbuf-new (fx+ 16 (fx/ (len s) 2))) nil) nil))
+  (def- bf16-at ((s str) (i i64)) -> f64 (f32-bits->f64 (fxshl (bytes-u16-at s i) 16)))
+  (def- row-max ((s str) (i i64) (e i64) (m f64)) -> f64
+    (if (fx>= i e) m (let ((v (mag (bf16-at s i)))) (row-max s (fx+ i 2) e (if (f64> v m) v m)))))
+  (def- code ((x f64)) -> i64
+    (let ((q (f64->int (if (f64< x 0.0) (f64- x 0.5) (f64+ x 0.5)))))
+      (fxand (cond ((fx> q 127) 127) ((fx< q -127) -127) (t q)) 255)))
+  (def- quant-row ((s str) (i i64) (e i64) (inv f64) (out !strbuf)) -> !strbuf
+    (if (fx>= i e) out (quant-row s (fx+ i 2) e inv (strbuf-push-byte! out (code (f64* (bf16-at s i) inv))))))
+  (def- quant-loop ((s str) (i i64) (rb i64) (out !strbuf) (scales (list i64))) -> (pair str str)
+    (if (fx>= i (len s))
+      (cons (strbuf-to-str out) (pack-i32 (reverse scales)))
+      (let* ((m (row-max s i (fx+ i rb) 0.0)) (z (f64> m 0.0)))
+        (quant-loop s (fx+ i rb) rb (quant-row s i (fx+ i rb) (if z (f64/ 127.0 m) 0.0) out)
+                    (cons (f64->f32-bits (if z (f64/ m 127.0) 1.0)) scales))))))
