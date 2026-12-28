@@ -339,6 +339,10 @@
          (s1 (hp/coord-checkout st "c" t p 1))
          (s2 (hp/coord-h2-register s1 "c" (client) nil tk p 1 2 1000)))
     (check "an h2 register caches its ticket" (equal (hp/originst-ticket (get (hp/poolst-origins s2) "c")) tk))
+    ;; A slot that comes back without a connection, as after a failed connect, is free again and leaves the ticket alone too.
+    (let ((s6 (hp/coord-release-h1 (hp/coord-checkout s2 "c" nil p 5) "c" nil nil nil nil "" p 5)))
+      (check "a failed connect keeps the cached ticket and gives the slot back"
+        (and (equal (hp/originst-ticket (get (hp/poolst-origins s6) "c")) tk) (fx= (hp/originst-active (get (hp/poolst-origins s6) "c")) 0))))
     (let* ((sid (hp/h2slot-id (car (hp/originst-h2-slots (get (hp/poolst-origins s2) "c")))))
            (s3 (hp/coord-h2-done s2 "c" sid 'dead nil p 2 1000))
            (s4 (hp/coord-checkout s3 "c" t p 3))
