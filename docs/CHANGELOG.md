@@ -26,6 +26,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   dropped a tag test held in the flags at a `cset`, although `cset` does not write flags, so the guarded `csel` after it
   looked like a raw word in `x22`. The compiled code was correct: the value is a negated fixnum or zero.
 - Fix stale `opt_notes_test` `-O2` leaf-loop provenance expectation: dead integer-specialized twin `sum-n__fx` is pruned (`854f5b33b1`), so `sum-n` inlining now reports `"into":["main"]`.
+- **ACR scheduler lock race fixed:** a worker that gave up its queue lock to drain its remote inbox went on without the
+  lock when a thief had emptied the inbox first. It could then lose actors, damage its overflow list or release a lock
+  that another thread held. It now takes the lock back before it touches the list. A probe steps through the race on
+  x86-64 and AArch64, and a stress fixture runs overflow lists, inboxes and thieves together.
 - **`alien --file X --run f` keeps finished executables between runs (Linux):** a second run of an unchanged program skips the
   compiler. A web test that takes 1.5 s to build starts in about 11 ms, and a one-line program in 4 ms instead of 11 ms.
   - An entry belongs to the exact sources, options, compiler and `alien` binary. Output, exit codes and executable bytes are those

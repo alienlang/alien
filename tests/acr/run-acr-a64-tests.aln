@@ -545,6 +545,8 @@
             (lib-step "t71_acr_fanout_glane_stress" "8" 240 o2 t71 " W=8" quiet)
             (lib-step "t72_acr_chaselev_steal_stress" "4" 240 nil t72 " W=4" skip)
             (lib-step "t72_acr_chaselev_steal_stress" "8" 240 o2 t72 " W=8" quiet)
+            ;; t81 thieves emptying the inbox of a worker that has actors in its overflow list.
+            (lib-step "t81_acr_ovf_inbox_steal_stress" "8" 240 o2 (list (cons "T81_MS" "600")) " W=8" skip)
             ;; t73 1M-slot TCP handle table at W=4, then the 256-worker ceiling at W=96 (silent without build/alien).
             (lib-step "t73_acr_scale_500k_256w" "4" 240 nil (list (cons "T73_SOCKET_PAIRS" "2500")) " W=4" skip)
             (list 't73-w96)

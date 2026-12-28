@@ -492,7 +492,10 @@ w act 1)))"))
              (progn ,(xa-acr-cl-pop-top-form 'w 'act) (if (!= act 0) (@s act 16 1))))
            (if (and (== act 0) (== pushed_timer 0) (or (>= streak 64) (== (and tk 127) 64))
                     (!= (@la (+ tc 130304) 0) 0))
-             (progn (@unspin w) (set! unlocked 1) (set! act (call "rt_acr_inbox_drain" w tc))))
+             (progn
+               (@unspin w) (set! unlocked 1) (set! act (call "rt_acr_inbox_drain" w tc))
+               ;; A thief can empty the inbox first. Everything below for act == 0 needs w.lock, so take it back.
+               (if (== act 0) (progn (@spin w) (set! unlocked 0)))))
            (if (== act 0)
              (if (and (!= (@l w 8) 0) (or (!= pushed_timer 0) (>= streak 64) (== (and tk 63) 0)))
                (let ((rn i64 (if (and (== preempt_hog 0) (!= (@la w 80) 0))

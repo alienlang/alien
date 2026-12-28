@@ -1,0 +1,70 @@
+;;; tests/acr/scheduler/t81_acr_ovf_inbox_steal_stress.aln -- Overflow lists, remote inboxes and thieves all busy at once
+;;; Native main spawns bursts of short actors into the workers' inboxes. Timers and preemptions refill the overflow lists,
+;;; and armed timers send each worker through the selection path that gives up its lock to drain the inbox. A worker busy for
+;;; over 200 us is robbed, inbox first when its deque is empty. A lost actor or a damaged list stops a burst for good, and
+;;; every actor must answer exactly once. The handover probe in t_perf_acr_compile.aln steps through the same race.
+;;; T81_MS sets the length of each of the two phases.
+
+(import acr_test_helpers :only (env-get-direct first-int))
+
+;; Fail with label when ok is false.
+(def- check ((ok any) (label str)) -> bool !io
+  (if ok t (error (cat "t81_acr_ovf_inbox_steal_stress FAIL: " label))))
+
+;; Return the positive integer in environment variable name, or fallback.
+(def- env-i64 ((name str) (fallback i64)) -> i64 !fs-ro
+  (let* ((v (env-get-direct name)) (n (if (null v) -1 (first-int v 0 (len v) 0 nil))))
+    (if (fx> n 0) n fallback)))
+
+;; Stay on the CPU until end-ns, yielding only when preempted.
+(def- burn-until ((end-ns i64)) -> i64 !io
+  (if (>= (sys-time-ns) end-ns) 0 (burn-until end-ns)))
+
+;; Stay on the CPU for us microseconds.
+(def- burn-us ((us i64)) -> i64 !io
+  (burn-until (+ (sys-time-ns) (fx* us 1000))))
+
+;; Compute, sleep briefly in some places so that a timer requeues this actor, then answer with its index.
+(def- burst-actor ((boss pid) (i i64) (us i64)) -> i64 (!actors !io)
+  (if (fx= (fxmod i 3) 0) (recv-timeout 1) nil)
+  (burn-us (fx+ 20 (fxmod (fx* i 37) us)))
+  (if (fx= (fxmod i 5) 0) (recv-timeout 1) nil)
+  (burn-us (fxmod (fx* i 53) us))
+  (send boss i)
+  i)
+
+;; Spawn actors i to k - 1 of a burst.
+(def- spawn-burst ((boss pid) (i i64) (k i64) (us i64)) -> i64 (!actors !io)
+  (if (fx>= i k) k
+    (progn (spawn burst-actor (list boss i us)) (spawn-burst boss (fx+ i 1) k us))))
+
+;; Collect left answers of a burst of k. Each index must come exactly once.
+(def- collect-burst ((left i64) (k i64) (seen !u8-vec) (round i64)) -> i64 (!actors !io)
+  (if (fx<= left 0) k
+    (let ((r (recv-timeout 20000)))
+      (check (pairp r) (cat (str left) " of " (str k) " actors never finished in round " (str round)))
+      (let ((i (cdr r)))
+        (check (and (fx>= i 0) (fx< i k)) "answer out of range")
+        (check (fx= (at seen i) 0) (cat "actor " (str i) " ran twice in round " (str round)))
+        (collect-burst (fx- left 1) k (put seen i 1) round)))))
+
+;; Run bursts of k actors until end-ns, at least one, and return their number.
+(def- run-bursts ((round i64) (k i64) (us i64) (end-ns i64)) -> i64 (!actors !io)
+  (if (and (fx> round 0) (>= (sys-time-ns) end-ns)) round
+    (let (((seen !u8-vec) (u8-vec-make k 0)))
+      (spawn-burst (self) 0 k us)
+      (collect-burst k k seen round)
+      (check (null (recv-timeout 0)) "an answer came after the burst")
+      (run-bursts (fx+ round 1) k us end-ns))))
+
+;; Phase 1: many short actors, so overflow lists and inboxes stay full. Phase 2: fewer and longer ones, so workers look
+;; stalled to the thieves.
+(def- run-t81 () -> i64 (!actors !io !fs-ro)
+  (let* ((ms (env-i64 "T81_MS" 1200))
+         (short (run-bursts 0 200 60 (+ (sys-time-ns) (fx* ms 1000000))))
+         (long (run-bursts 0 48 600 (+ (sys-time-ns) (fx* ms 1000000)))))
+    (print (cat "PASS t81_acr_ovf_inbox_steal_stress: short_bursts=" (str short) " long_bursts=" (str long)
+             " actors=" (str (fx+ (fx* short 200) (fx* long 48)))))
+    0))
+
+(run-t81)
