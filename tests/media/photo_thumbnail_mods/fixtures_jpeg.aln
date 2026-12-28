@@ -1,0 +1,122 @@
+;;; tests/media/photo_thumbnail_mods/fixtures_jpeg.aln -- Synthetic RGB photo scenes, EXIF thumbnail wrapper, and grouped/progressive JPEG builders.
+
+(module photo_thumbnail_mods.fixtures_jpeg
+  (import jpeg_enc :as je)
+  (import photo_thumbnail_mods.support :only (need check imax fill-bytes bytes-of be16 jpeg-seg))
+  (export
+    photo-pixels! jpeg-scene! baseline with-exif-thumbnail scan-jpeg)
+
+  ;; Fills a smooth asymmetric RGB scene. The x/y gradients and the curved blue
+  ;; channel make orientation, channel order, and resampling errors visible.
+  (def photo-pixels! ((w i64) (h i64) (x i64) (y i64) (out !u8-vec)) -> u8-vec
+    (cond
+      ((fx= y h) out)
+      ((fx= x w) (photo-pixels! w h 0 (fx+ y 1) out))
+      (t
+       (let* ((r (fx/ (fx* x 208) w))
+              (g (fx/ (fx* y 192) h))
+              (p (fx* (fx+ (fx* y w) x) 3))
+              ((raster !u8-vec)
+               (u8-vec-set (u8-vec-set (u8-vec-set out p (fx+ 16 r)) (fx+ p 1) (fx+ 32 g))
+                           (fx+ p 2) (fx+ 36 (fx/ (fx* r g) 200)))))
+         (photo-pixels! w h (fx+ x 1) y raster)))))
+
+  ;; RGB scene with aligned sharp edges, asymmetric color, and luma detail down to four samples.
+  (def jpeg-scene! ((w i64) (h i64) (x i64) (y i64) (out !u8-vec)) -> u8-vec
+    (cond
+      ((fx= y h) out)
+      ((fx= x w) (jpeg-scene! w h 0 (fx+ y 1) out))
+      (t
+       (let* ((edge (fx* 35 (fxand (fxor (fxshr x 5) (fxshr y 5)) 1)))
+              (detail (fx* 2 (fx+ (fxand (fxshr x 2) 7) (fxand (fxshr y 3) 7))))
+              (rx (fx/ (fx* x 80) w)) (gy (fx/ (fx* y 88) h))
+              (luma (fx+ edge detail))
+              (r (fx+ (fx+ 40 rx) (fx+ luma (if (fx< (fxshr y 5) (fx/ h 80)) 40 0))))
+              (g (fx+ (fx+ 36 gy) (fx+ luma (if (fx< (fxshr x 5) (fx/ w 48)) 14 0))))
+              (b (fx+ (fx+ 45 (fxshr (fx+ rx gy) 1)) (fx+ luma (if (fx< (fxshr x 5) (fx/ w 80)) 45 0))))
+              (p (fx* (fx+ (fx* y w) x) 3))
+              ((raster !u8-vec)
+               (u8-vec-set (u8-vec-set (u8-vec-set out p r) (fx+ p 1) g) (fx+ p 2) b)))
+         (jpeg-scene! w h (fx+ x 1) y raster)))))
+
+  ;; Uses the baseline encoder with explicitly selected sampling factors.
+  (def baseline ((pixels u8-vec) (w i64) (h i64) (sampling sym)) -> str
+    (need (je/jpeg-encode-u8-opts pixels w h 3 (je/jpeg-enc-opts 85 sampling nil 0 67108864))
+          "baseline fixture encode"))
+
+  ;; Adds EXIF orientation 6 and a black 320x240 JPEG distinct from the primary scene.
+  (def with-exif-thumbnail ((data str)) -> str
+    (let* ((small (baseline (u8-vec-make (fx* (fx* 320 240) 3) 0) 320 240 'y420))
+           ;; Offsets 8, 26, and 68 are relative to the TIFF header.
+           (ifds (cat (bytes-of '(73 73 42 0 8 0 0 0))
+                      (bytes-of '(1 0 18 1 3 0 1 0 0 0 6 0 0 0 26 0 0 0))
+                      (bytes-of '(3 0 3 1 3 0 1 0 0 0 6 0 0 0))
+                      (bytes-of '(1 2 4 0 1 0 0 0 68 0 0 0))
+                      (bytes-of '(2 2 4 0 1 0 0 0)) (bytes-u32 (len small)) (bytes-of '(0 0 0 0)))))
+      (cat (sub data 0 2) (jpeg-seg 225 (cat (bytes-of '(69 120 105 102 0 0)) ifds small)) (sub data 2 (len data)))))
+
+  ;; Alternating coefficient bands keep MCU differences in Huffman categories 6 or 7.
+  ;; Both chroma components vary across the raster and are distinct and nonzero in every block.
+  (def- jpeg-dc-level ((comp i64) (i i64) (b i64) (blocks i64) (mcols i64)) -> i64
+    (let* ((row (fx/ i mcols)) (col (fx- i (fx* row mcols)))
+           (band (fx+ (fxshr col 4) (fxshr row 3)))
+           (low (fx= 0 (fxand (fx+ (fx* i blocks) b) 1))))
+      (cond
+        ((fx= comp 0) (if low (fx+ -46 (fxand band 7)) (fx+ 50 (fxand band 7))))
+        ((fx= comp 1) (if low (fx+ 36 (fxand band 7)) (fx+ 96 (fxand band 15))))
+        (t (if low (fx- -92 (fxand band 15)) (fx- -36 (fxand band 7)))))))
+
+  ;; Writes an aligned DC difference, including the AC end-of-block bit in baseline.
+  (def- jpeg-write-dc! ((delta i64) (progressive bool) (out !strbuf)) -> !strbuf
+    (let* ((abs-delta (imax delta (fx- 0 delta)))
+           (wide (fx>= abs-delta 64))
+           (amp (if (fx< delta 0) (fx+ delta (if wide 127 63)) delta)))
+      (check (and (fx>= abs-delta 32) (fx< abs-delta 128)) "fixture DC difference outside category 6 or 7")
+      (cond
+        (progressive (strbuf-push-byte! out (if wide amp (fx+ 128 amp))))
+        (wide (strbuf-push-byte! (strbuf-push-byte! out 128) (fxshl amp 1)))
+        (t (strbuf-push-byte! out (fxshl amp 1))))))
+
+  ;; Writes one component's DC sequence in MCU block order, with a predictor per component.
+  (def- jpeg-dc-component! ((comp i64) (i i64) (b i64) (blocks i64) (mcols i64)
+                           (progressive bool) (out !strbuf)) -> !strbuf
+    (if (fx= b blocks) out
+      (let* ((prev (cond ((fx> b 0) (jpeg-dc-level comp i (fx- b 1) blocks mcols))
+                         ((fx> i 0) (jpeg-dc-level comp (fx- i 1) (fx- blocks 1) blocks mcols))
+                         (t 0)))
+             (delta (fx- (jpeg-dc-level comp i b blocks mcols) prev)))
+        (jpeg-dc-component! comp i (fx+ b 1) blocks mcols progressive
+                            (jpeg-write-dc! delta progressive out)))))
+
+  ;; Writes one interleaved JPEG scan, with up to four Y and two of each chroma block per MCU.
+  (def- jpeg-dc-mcus! ((i i64) (n i64) (mcols i64) (yb i64) (cb i64) (progressive bool) (out !strbuf)) -> str
+    (if (fx= i n) (strbuf-to-str out)
+      (let* (((y !strbuf) (jpeg-dc-component! 0 i 0 yb mcols progressive out))
+             ((u !strbuf) (jpeg-dc-component! 1 i 0 cb mcols progressive y)))
+        (jpeg-dc-mcus! (fx+ i 1) n mcols yb cb progressive (jpeg-dc-component! 2 i 0 cb mcols progressive u)))))
+
+  ;; Writes grouped 4:4:4 and 4:2:2 baseline or four-scan progressive 4:2:0 with nonzero AC1.
+  (def scan-jpeg ((w i64) (h i64) (yh i64) (cv i64) (progressive bool)) -> str
+    (let* ((mcu-w (fx* 8 yh))
+           (mcols (fx/ (fx+ w (fx- mcu-w 1)) mcu-w)) (mrows (fx/ (fx+ h 15) 16))
+           (yb (fx* 2 yh)) (n (fx* mcols mrows))
+           (dc (if progressive
+                 (cat (bytes-of '(1 1)) (fill-bytes 14 0) (bytes-of '(7 6)))
+                 (cat (bytes-of '(1 0 0 0 0 0 0 1)) (fill-bytes 8 0) (bytes-of '(6 7)))))
+           (ac (if progressive (cat (bytes-of '(0 0 1 1)) (fill-bytes 12 0) (bytes-of '(1 0)))
+                 (cat (bytes-of '(1)) (fill-bytes 16 0))))
+           (sof (cat (bytes-byte 8) (be16 h) (be16 w)
+                     (bytes-of (list 3 1 (fx+ (fxshl yh 4) 2) 0 2 (fx+ 16 cv) 0 3 (fx+ 16 cv) 0))))
+           (scan (cat (bytes-of '(3 1 0 2 0 3 0 0)) (bytes-byte (if progressive 0 63)) (bytes-of '(0))))
+           (ent (jpeg-dc-mcus! 0 n mcols yb cv progressive (strbuf-new (fx* (if progressive 1 2) (fx* n (fx+ yb (fx* 2 cv))))))))
+      (cat (bytes-of '(255 216)) (jpeg-seg 219 (cat (bytes-of '(0)) (fill-bytes 64 4)))
+           (jpeg-seg 196 (cat (bytes-of '(0)) dc (bytes-of '(16)) ac))
+           (jpeg-seg (if progressive 194 192) sof) (jpeg-seg 218 scan) ent
+           (if progressive
+             (cat (jpeg-seg 218 (bytes-of '(1 1 0 1 63 0)))
+                  (fill-bytes (fx* (fx/ (fx+ w 7) 8) (fx/ (fx+ h 7) 8)) 18)
+                  (jpeg-seg 218 (bytes-of '(1 2 0 1 63 0))) (fill-bytes n 18)
+                  (jpeg-seg 218 (bytes-of '(1 3 0 1 63 0))) (fill-bytes n 18))
+             "")
+           (bytes-of '(255 217)))))
+)

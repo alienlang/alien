@@ -1,0 +1,85 @@
+;;; tests/media/webp_vp8/golden_mods/neon_anim_alph.aln -- ALPH forward-filter, alpha plane, P0 prob-update, and VP8L ALPH helpers.
+
+(module webp_vp8.golden_mods.neon_anim_alph
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp :as webp)
+  (import webp_vp8.build)
+  (import webp_vp8.golden_mods.alph_blend :only (mk-vp8-skip-frame enc-vp8l-body))
+  (export fill-m2e-alpha256! m2e-check-alph-geom m2e-encode-p0-upd-probs m2h-check-vp8l-alph)
+
+  ;; Fills a 256x16 RGBA pair covering all 256 src_a values x 16 dst_a levels (4,096 px -> hits R5 flt=17 + blend-semi-same!).
+  (def fill-m2e-alpha256! ((f0 !u8-vec) (f1 !u8-vec) (das (vec i64)) (i i64)) -> (pair u8-vec u8-vec)
+    (if (fx>= i 4096)
+      (cons f0 f1)
+      (let* ((y (fxshr i 8)) (x (fxand i 255)) (o (fxshl i 2))
+             (da (at das y))
+             (dpx (fxor (fxand (fx+ (fx* x 7) (fx* y 13)) 255)
+                        (fxor (fxshl (fxand (fx+ (fx* x 11) (fx* y 5)) 255) 8)
+                              (fxor (fxshl (fxand (fx+ (fx* x 3) (fx* y 19)) 255) 16) (fxshl da 24)))))
+             (spx (fxor (fxand (fx+ (fx+ (fx* x 17) (fx* y 23)) 9) 255)
+                        (fxor (fxshl (fxand (fx+ (fx+ (fx* x 29) (fx* y 7)) 41) 255) 8)
+                              (fxor (fxshl (fxand (fx+ (fx+ (fx* x 13) (fx* y 31)) 77) 255) 16) (fxshl x 24))))))
+        (fill-m2e-alpha256! (u8-vec-set-u32 f0 o dpx) (u8-vec-set-u32 f1 o spx) das (fx+ i 1)))))
+
+  ;; Forward-encodes raw ALPH filter (0=none, 1=horiz, 2=vert, 3=grad) for width w, height h to verify inverse parity.
+  (def- m2e-fwd-alph! ((src u8-vec) (w i64) (h i64) (flt i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i (fx* w h))
+      out
+      (let* ((y (fx/ i w)) (x (fx- i (fx* y w)))
+             (pred (cond
+                     ((fx= flt 0) 0)
+                     ((fx= y 0) (if (fx= x 0) 0 (u8-vec-ref src (fx- x 1))))
+                     ((fx= flt 1) (if (fx= x 0) (u8-vec-ref src (fx- i w)) (u8-vec-ref src (fx- i 1))))
+                     ((fx= flt 2) (u8-vec-ref src (fx- i w)))
+                     ((fx= x 0) (u8-vec-ref src (fx- i w)))
+                     (t (let ((p (fx- (fx+ (u8-vec-ref src (fx- i 1)) (u8-vec-ref src (fx- i w)))
+                                      (u8-vec-ref src (fx- (fx- i w) 1)))))
+                          (cond ((fx< p 0) 0) ((fx> p 255) 255) (t p))))))
+             (d (fxand (fx- (u8-vec-ref src i) pred) 255)))
+        (m2e-fwd-alph! src w h flt (fx+ i 1) (u8-vec-set out i d)))))
+
+  ;; Fills deterministic alpha plane of length n with non-trivial gradients.
+  (def- m2e-fill-a! ((i i64) (n i64) (seed i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out (m2e-fill-a! (fx+ i 1) n seed (u8-vec-set out i (fxand (fx+ (fx* i 37) (fx* seed 19)) 255)))))
+
+  ;; Verifies decoded RGBA alpha channel equals expected alpha plane byte-for-byte.
+  (def- m2e-check-alpha? ((rgba u8-vec) (want u8-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((not (fx= (u8-vec-ref rgba (fx+ (fxshl i 2) 3)) (u8-vec-ref want i))) nil) (t (m2e-check-alpha? rgba want (fx+ i 1) n))))
+
+  ;; Checks all 4 raw ALPH filters (0..3) on one (w, h) geometry against exact ground-truth alpha plane.
+  (def m2e-check-alph-geom ((w i64) (h i64) (flt i64)) -> bool
+    (if (fx>= flt 4) t
+      (let* ((n (fx* w h)) (want (m2e-fill-a! 0 n (fx+ w flt) (u8-vec-make n 0)))
+             (enc-a (m2e-fwd-alph! want w h flt 0 (u8-vec-make n 0)))
+             (wbytes (riff-webp (cat (mk-vp8x 16 w h) (cat (riff-chunk "ALPH" (cat (bytes-u8 (fxshl flt 2)) (c/u8-string enc-a)))
+                                                           (riff-chunk "VP8 " (mk-vp8-skip-frame w h))))))
+             (ok (match (webp/webp-decode wbytes) ((res/Ok im) (m2e-check-alpha? (img/image-bytes im) want 0 n)) ((res/Err _) nil))))
+        (and ok (m2e-check-alph-geom w h (fx+ flt 1))))))
+
+  ;; Encodes a Partition 0 header updating coeff probs 0..7 with new 8-bit values (exercises read-bits-nr in update-probs-fast!).
+  (def m2e-encode-p0-upd-probs ((e BoolEnc) (upd u8-vec) (i i64)) -> BoolEnc
+    (if (fx>= i 1056) e
+      (let ((p (u8-vec-ref upd i)))
+        (m2e-encode-p0-upd-probs (if (fx< i 8) (be-put-u (be-put e 1 p) (fx+ 100 (fx* i 13)) 8) (be-put e 0 p)) upd (fx+ i 1)))))
+
+  ;; Fills deterministic alpha plane with levels quantized values (levels <= 0 => full 0..255 gradient).
+  (def- m2h-fill-pal-a! ((i i64) (n i64) (levels i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let ((v (if (fx> levels 1) (fx* (fxmod (fx+ (fx* i 7) 3) levels) (fx/ 255 (fx- levels 1))) (fxand (fx+ (fx* i 29) (fxshr i 3)) 255))))
+        (m2h-fill-pal-a! (fx+ i 1) n levels (u8-vec-set out i v)))))
+
+  ;; Packs alpha bytes into the green channel of an opaque RGBA u8-vec for VP8L ALPH compression.
+  (def- m2h-pack-green! ((a u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out (m2h-pack-green! a (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) (fxor 4278190080 (fxshl (u8-vec-ref a i) 8))))))
+
+  ;; Encodes filtered alpha plane via VP8L (comp=1) with optional palette levels into a valid VP8X+ALPH+VP8 WebP.
+  (def m2h-check-vp8l-alph ((w i64) (h i64) (flt i64) (levels i64)) -> bool
+    (let* ((n (fx* w h)) (want (m2h-fill-pal-a! 0 n levels (u8-vec-make n 0)))
+           (falph (m2e-fwd-alph! want w h flt 0 (u8-vec-make n 0)))
+           (vp8l-raw (enc-vp8l-body w h (m2h-pack-green! falph 0 n (u8-vec-make (fxshl n 2) 0))))
+           (alph-pay (cat (bytes-u8 (fxor (fxshl flt 2) 1)) (sub vp8l-raw 5 (len vp8l-raw))))
+           (wbytes (riff-webp (cat (mk-vp8x 16 w h) (cat (riff-chunk "ALPH" alph-pay) (riff-chunk "VP8 " (mk-vp8-skip-frame w h)))))))
+      (match (webp/webp-decode wbytes) ((res/Ok im) (m2e-check-alpha? (img/image-bytes im) want 0 n)) ((res/Err _) nil))))
+)

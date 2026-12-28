@@ -1,0 +1,102 @@
+;;; tests/media/w5_camera/cases_b_mods/lut_resize_parity.aln -- Reference 3D LUT oracle and fast rgb8/rgba8 parity checks across grid sizes.
+
+(module w5_camera.cases_b_mods.lut_resize_parity
+  (import result :as res)
+  (import media_geom :as mg)
+  (import media_lut :as mlut)
+  (import w5_camera.common :as h)
+  (export fill-nonaffine-lut! check-lut-fast-size)
+
+  ;; Reference P8 scalar LUT evaluation for one RGB triple via Lean-proved mg/lut-* roots.
+  (def- lut-ref-rgb ((entries i32-vec) (n i64) (r i64) (g i64) (b i64)) -> i64
+    (let* ((s-g (fx* n 3))
+           (s-b (fx* n s-g))
+           (pr (mg/lut-pos r n))
+           (pg (mg/lut-pos g n))
+           (pb (mg/lut-pos b n))
+           (ir (mg/lut-idx pr n))
+           (ig (mg/lut-idx pg n))
+           (ib (mg/lut-idx pb n))
+           (fr (mg/lut-frac pr ir))
+           (fg (mg/lut-frac pg ig))
+           (fb (mg/lut-frac pb ib))
+           (w0 (mg/lut-tet-w0 fr fg fb))
+           (w1 (mg/lut-tet-w1 fr fg fb))
+           (w2 (mg/lut-tet-w2 fr fg fb))
+           (w3 (mg/lut-tet-w3 fr fg fb))
+           (c0 (fx+ (fx* ir 3) (fx+ (fx* ig s-g) (fx* ib s-b))))
+           (c3 (fx+ c0 (fx+ 3 (fx+ s-g s-b))))
+           (c1
+             (cond
+               ((fx>= fr fg) (if (fx>= fr fb) (fx+ c0 3) (fx+ c0 s-b)))
+               ((fx>= fg fb) (fx+ c0 s-g))
+               (t (fx+ c0 s-b))))
+           (c2
+             (cond
+               ((fx>= fr fg)
+                (if (fx>= fg fb) (fx+ c0 (fx+ 3 s-g)) (fx+ c0 (fx+ 3 s-b))))
+               ((fx>= fr fb) (fx+ c0 (fx+ 3 s-g)))
+               (t (fx+ c0 (fx+ s-g s-b)))))
+           (or0 (mg/lut-tet-interp w0 (i32-vec-ref entries c0) w1 (i32-vec-ref entries c1)
+                                   w2 (i32-vec-ref entries c2) w3 (i32-vec-ref entries c3)))
+           (og0 (mg/lut-tet-interp w0 (i32-vec-ref entries (fx+ c0 1)) w1 (i32-vec-ref entries (fx+ c1 1))
+                                   w2 (i32-vec-ref entries (fx+ c2 1)) w3 (i32-vec-ref entries (fx+ c3 1))))
+           (ob0 (mg/lut-tet-interp w0 (i32-vec-ref entries (fx+ c0 2)) w1 (i32-vec-ref entries (fx+ c1 2))
+                                   w2 (i32-vec-ref entries (fx+ c2 2)) w3 (i32-vec-ref entries (fx+ c3 2)))))
+      (fxor or0 (fxor (fxshl og0 8) (fxshl ob0 16)))))
+
+  ;; Fills deterministic non-affine Q8 LUT entries for grid size n.
+  (def fill-nonaffine-lut! ((v !i32-vec) (i i64) (tot i64) (seed i64)) -> i32-vec
+    (if (fx>= i tot)
+      v
+      (let ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+        (fill-nonaffine-lut! (i32-vec-set v i (fxmod ns 65281)) (fx+ i 1) tot ns))))
+
+  ;; Checks fast lut-apply-buf! output against Lean-proved mg/lut-* across all pixels in orig.
+  (def- check-lut-parity-go ((entries i32-vec) (n i64) (orig u8-vec) (out u8-vec)
+                             (i i64) (npx i64) (ch i64)) -> bool
+    (if (fx>= i npx)
+      t
+      (let* ((pi (fx* i ch))
+             (r (u8-vec-ref orig pi))
+             (g (u8-vec-ref orig (fx+ pi 1)))
+             (b (u8-vec-ref orig (fx+ pi 2)))
+             (ref (lut-ref-rgb entries n r g b))
+             (ok (and (fx= (u8-vec-ref out pi) (fxand ref 255))
+                      (fx= (u8-vec-ref out (fx+ pi 1)) (fxand (fxshr ref 8) 255))
+                      (fx= (u8-vec-ref out (fx+ pi 2)) (fxshr ref 16))
+                      (if (fx= ch 4)
+                        (fx= (u8-vec-ref out (fx+ pi 3)) (u8-vec-ref orig (fx+ pi 3)))
+                        t))))
+        (if ok (check-lut-parity-go entries n orig out (fx+ i 1) npx ch) nil))))
+
+  ;; Runs lut_fast_parity for one grid size n on both rgb8 (ch=3) and rgba8 (ch=4), through lut-apply-buf! and through
+  ;; lut-apply-plan! of (lut-plan lut); an invalid channel count (ch=2) or a buffer one byte short must leave it unchanged.
+  (def check-lut-fast-size ((n i64)) -> bool
+    (let* ((tot (fx* 3 (fx* n (fx* n n))))
+           (es (fill-nonaffine-lut! (i32-vec-make tot 0) 0 tot (fx+ 1000 n)))
+           (npx 256)
+           (orig3 (h/synth-u8 (fx* npx 3) (fx+ 50 n)))
+           (orig4 (h/synth-u8 (fx* npx 4) (fx+ 90 n))))
+      (match (mlut/lut-from-entries n es)
+        ((res/Err _) nil)
+        ((res/Ok lut)
+         (let* (((b3 !u8-vec) (u8-vec-copy (u8-vec-make (fx* npx 3) 0) 0 orig3 0 (fx* npx 3)))
+                ((b4 !u8-vec) (u8-vec-copy (u8-vec-make (fx* npx 4) 0) 0 orig4 0 (fx* npx 4)))
+                (o3 (mlut/lut-apply-buf! lut b3 0 (fx* npx 3) npx 1 3))
+                (o4 (mlut/lut-apply-buf! lut b4 0 (fx* npx 4) npx 1 4))
+                (bbad (mlut/lut-apply-buf! lut (u8-vec-copy (u8-vec-make (fx* npx 3) 0) 0 orig3 0 (fx* npx 3)) 0 (fx* npx 3) npx 1 2))
+                (plan (mlut/lut-plan lut))
+                (q3 (mlut/lut-apply-plan! plan (u8-vec-copy (u8-vec-make (fx* npx 3) 0) 0 orig3 0 (fx* npx 3)) 0 (fx* npx 3) npx 1 3))
+                (q4 (mlut/lut-apply-plan! plan (u8-vec-copy (u8-vec-make (fx* npx 4) 0) 0 orig4 0 (fx* npx 4)) 0 (fx* npx 4) npx 1 4))
+                (qbad (mlut/lut-apply-plan! plan (u8-vec-copy (u8-vec-make (fx* npx 3) 0) 0 orig3 0 (fx* npx 3)) 0 (fx* npx 3) npx 1 2))
+                (nshort (fx- (fx* npx 3) 1))
+                (qshort (mlut/lut-apply-plan! plan (u8-vec-copy (u8-vec-make nshort 0) 0 orig3 0 nshort) 0 (fx* npx 3) npx 1 3)))
+           (and (check-lut-parity-go es n orig3 o3 0 npx 3)
+                (check-lut-parity-go es n orig4 o4 0 npx 4)
+                (equal (bytes-from-tvec bbad 0 (fx* npx 3)) (bytes-from-tvec orig3 0 (fx* npx 3)))
+                (check-lut-parity-go es n orig3 q3 0 npx 3)
+                (check-lut-parity-go es n orig4 q4 0 npx 4)
+                (equal (bytes-from-tvec qbad 0 (fx* npx 3)) (bytes-from-tvec orig3 0 (fx* npx 3)))
+                (equal (bytes-from-tvec qshort 0 nshort) (bytes-from-tvec orig3 0 nshort))))))))
+)

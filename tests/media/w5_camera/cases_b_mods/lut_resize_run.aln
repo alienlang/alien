@@ -1,0 +1,46 @@
+;;; tests/media/w5_camera/cases_b_mods/lut_resize_run.aln -- Runner for W6-C 3D LUT parity and W6-D >65,536-tap area resize fallback checks.
+
+(module w5_camera.cases_b_mods.lut_resize_run
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_resize :as mres)
+  (import w5_camera.common :as h)
+  (import w5_camera.cases_b_mods.lut_resize_parity :only (check-lut-fast-size))
+  (import w5_camera.cases_b_mods.lut_resize_axis
+    :only (check-lut-axis-interior check-lut-axis-validation))
+  (export test-w6-lut-and-resize)
+
+  ;; W6-C lut_fast_parity across N in {2, 3, 17, 33, 65} and W6-D >65536-tap resize fallback tests.
+  (def test-w6-lut-and-resize ((errs (list str))) -> (list str)
+    (let* ((fl-big (mf/frame-limits 200000 200000 200000 200000))
+           (pl-big (mf/pipeline-limits 67108864 200000000))
+           (e0 (h/chk (and (check-lut-fast-size 2)
+                         (check-lut-fast-size 3)
+                         (check-lut-fast-size 17)
+                         (check-lut-fast-size 33)
+                         (check-lut-fast-size 65)
+                         (check-lut-axis-validation)
+                         (check-lut-axis-interior))
+                    "lut_fast_parity" errs))
+           ;; Horizontal >65,536-tap Area downscale fallback: 100000x1 -> 1x1 gray8 (half 0, half 255 -> 128)
+           ((row100k !u8-vec) (u8-vec-fill (u8-vec-make 100000 0) 50000 50000 255))
+           (e1
+            (match (mf/frame-make-packed 100000 1 'gray8 row100k fl-big)
+              ((res/Err _) (h/chk nil "resize-100k-h-src" e0))
+              ((res/Ok fh)
+               (match (mres/resize-frame fh 1 1 (mres/ResizeArea) fl-big pl-big)
+                 ((res/Err _) (h/chk nil "resize-100k-h-run" e0))
+                 ((res/Ok oh)
+                  (h/chk (fx= (u8-vec-ref (mf/frame-buffer oh 0) 0) 128) "resize-100k-h-fallback" e0))))))
+           ;; Vertical >65,536-tap Area downscale fallback: 1x100000 -> 1x1 gray8 (half 0, half 255 -> 128)
+           ((col100k !u8-vec) (u8-vec-fill (u8-vec-make 100000 0) 50000 50000 255))
+           (e2
+            (match (mf/frame-make-packed 1 100000 'gray8 col100k fl-big)
+              ((res/Err _) (h/chk nil "resize-100k-v-src" e1))
+              ((res/Ok fv)
+               (match (mres/resize-frame fv 1 1 (mres/ResizeArea) fl-big pl-big)
+                 ((res/Err _) (h/chk nil "resize-100k-v-run" e1))
+                 ((res/Ok ov)
+                  (h/chk (fx= (u8-vec-ref (mf/frame-buffer ov 0) 0) 128) "resize-100k-v-fallback" e1)))))))
+      e2))
+)
