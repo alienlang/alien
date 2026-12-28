@@ -1182,7 +1182,12 @@
       "tests/db_mobile/native_aux/native_aux_effect_cases.aln"
       "tests/db_mobile/native_aux/native_aux_effect_test.aln"
       "tests/db_mobile/native_aux/native_aux_fixtures.aln"
-      "tests/db_mobile/native_aux/native_aux_parity_test.aln"))
+      "tests/db_mobile/native_aux/native_aux_parity_test.aln"
+      "lib/db_mobile/engine_mods/engine_accounting.aln"
+      "lib/db_mobile/engine_mods/engine_apply.aln"
+      "lib/db_mobile/engine_mods/engine_publication.aln"
+      "lib/db_mobile/engine_mods/engine_recovery.aln"
+      "lib/db_mobile/engine_mods/engine_migration.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)

@@ -237,7 +237,7 @@ Reproduce exact per-module size attribution with the same `objcopy` prerequisite
 
 ### Core Guarantees
 
-1. **Zero-ambient-I/O pure engine**: All 63 modules in `lib/db_mobile/` compile cleanly (`--strict-types` on regular
+1. **Zero-ambient-I/O pure engine**: All 68 modules in `lib/db_mobile/` compile cleanly (`--strict-types` on regular
    modules and `--alien-s --verify-ir` on `adm_core_leaf_s.aln`, `adm_store_leaf_s.aln`, and `adm_jni_leaf_s.aln`) and
    perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage
    reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
