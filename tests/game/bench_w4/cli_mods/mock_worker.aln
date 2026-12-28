@@ -1,0 +1,52 @@
+;;; tests/game/bench_w4/cli_mods/mock_worker.aln -- The mock worker script and its expected JSON report for
+;;; bench_w4_test.aln.
+
+(module bench_w4.cli_mods.mock_worker
+  (export mock-expected-json mock-worker-source)
+  (import sh :as sh)
+  (import bench_w4.support :only (require))
+
+  ;; ---- Mock worker ----
+
+  ;; Deterministic mock worker script controlled via environment variables for exact parity & fault tests.
+  (def mock-worker-source () -> str
+    (cat "import fs from 'node:fs';\n"
+         "const mode = process.env.MOCK_W4_MODE || 'ok';\n"
+         "if (process.env.MOCK_W4_TOUCH) fs.writeFileSync(process.env.MOCK_W4_TOUCH, 'ran');\n"
+         "if (mode === 'exit1') { console.error('mock worker fail'); process.exit(1); }\n"
+         "if (mode === 'sleep') { await new Promise((r) => setTimeout(r, 5000)); process.exit(0); }\n"
+         "if (mode === 'raw') { fs.writeSync(1, process.env.MOCK_W4_RAW || ''); process.exit(0); }\n"
+         "const [, , flag, , w, t, r] = process.argv;\n"
+         "if (flag !== '--worker') process.exit(9);\n"
+         "const runs = Number(r);\n"
+         "const rep = (v) => Array.from({ length: runs }, () => v);\n"
+         "const out = {\n"
+         "  runtime: 'Node v24.0.0', warmup: Number(w), ticks: Number(t), runs,\n"
+         "  alien_g1: { samples: runs === 7 ? [9.5, 8.0, 7.5, 8.0, 8.25, 7.75, 8.0] : rep(8.0), checksums: rep(6801931.069121754) },\n"
+         "  js_g1: { samples: runs === 7 ? [9.0, 9.5, 8.5, 9.0, 9.25, 8.75, 9.0] : rep(9.0), checksums: rep(6801931.069121756) },\n"
+         "  alien_g2: { samples: runs === 7 ? [10.0, 10.005, 11.0, 9.75, 10.005, 10.5, 9.9] : rep(10.005), checksums: rep(335502.04191720847) },\n"
+         "  js_g2: { samples: runs === 7 ? [12.0, 14.175, 15.0, 13.0, 14.175, 14.5, 14.0] : rep(14.175), checksums: rep(335502.04191720847) },\n"
+         "};\n"
+         "fs.writeSync(1, JSON.stringify(out) + '\\n');\n"))
+
+  ;; Node oracle computing the output of the original bench_w4.mjs from the mock worker's 7-run numbers.
+  (def mock-expected-json ((node-bin str)) -> str !exec
+    (let* ((script
+             (cat "function mk(samples, v, ticks) {\n"
+                  "  const s = [...samples].sort((a, b) => a - b);\n"
+                  "  const med = s[Math.floor(s.length / 2)];\n"
+                  "  return { ticks, runs: s.length, median_ms: +med.toFixed(3),\n"
+                  "    us_per_tick: +((med * 1000) / ticks).toFixed(2), min_ms: +s[0].toFixed(3),\n"
+                  "    max_ms: +s[s.length - 1].toFixed(3), checksum: +v.toFixed(4), checksum_raw: v };\n"
+                  "}\n"
+                  "const ag1 = mk([9.5, 8.0, 7.5, 8.0, 8.25, 7.75, 8.0], 6801931.069121754, 300);\n"
+                  "const jg1 = mk([9.0, 9.5, 8.5, 9.0, 9.25, 8.75, 9.0], 6801931.069121756, 300);\n"
+                  "const ag2 = mk([10.0, 10.005, 11.0, 9.75, 10.005, 10.5, 9.9], 335502.04191720847, 300);\n"
+                  "const jg2 = mk([12.0, 14.175, 15.0, 13.0, 14.175, 14.5, 14.0], 335502.04191720847, 300);\n"
+                  "console.log(JSON.stringify({ runtime: 'Node v24.0.0',\n"
+                  "  g1_swarm_5k: { alien_wasm_o2: ag1, js_float64array: jg1, speedup_alien_vs_js: +(jg1.median_ms / ag1.median_ms).toFixed(2) },\n"
+                  "  g2a_collide_200: { alien_wasm_o2: ag2, js_float64array: jg2, speedup_alien_vs_js: +(jg2.median_ms / ag2.median_ms).toFixed(2) }\n"
+                  "}, null, 2));\n"))
+           (r (sh/exec-cmd (list node-bin "-e" script) "")))
+      (require (fx= (at r 0) 0) (cat "mock-expected-json failed: " (at r 2)))
+      (at r 1))))

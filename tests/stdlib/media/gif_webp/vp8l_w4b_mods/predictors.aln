@@ -1,0 +1,44 @@
+;;; VP8L left and top predictor transforms at widths 1 to 17.
+
+(module gif_webp.vp8l_w4b_mods.predictors
+  (export check-w4b-pred-widths)
+  (import image :as img)
+  (import webp_pixels :as wp)
+  (import webp_lossless :as webp)
+  (import gif_webp.common :only (argb32 clone-u8 put-bits put-vp8l-hdr! samples-ok? vp8l-raw-subimage vp8l-wrap
+          when-ok))
+
+  ;; Builds residual pixel list for a w x 3 predictor width sweep (row 0 = base, rows 1..2 = constant delta (1,2,3,0)).
+  (def- w4b-pred-pxs ((w i64) (i i64) (tot i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i tot) (reverse acc)
+      (let ((px (if (fx< i w)
+                  (wp/pack-argb 255 (fxand (fx+ 10 (fx* i 5)) 255) (fxand (fx+ 20 (fx* i 3)) 255) (fxand (fx+ 30 (fx* i 7)) 255))
+                  (wp/pack-argb 0 1 2 3))))
+        (w4b-pred-pxs w (fx+ i 1) tot (cons px acc)))))
+
+  ;; Verifies predictor width w (1..17) for mode m (1=L 2x-unrolled, 2=T 2x-unrolled) on row 1 across all x in 0..w-1.
+  (def- check-w4b-pred-row1 ((im img/Image) (w i64) (x i64) (m i64)) -> bool
+    (if (fx>= x w) t
+      (let* ((r0 (img/image-sample-at im x 0 0)) (g0 (img/image-sample-at im x 0 1)) (b0 (img/image-sample-at im x 0 2))
+             (r-prev (if (fx= x 0) r0 (img/image-sample-at im (fx- x 1) 1 0)))
+             (g-prev (if (fx= x 0) g0 (img/image-sample-at im (fx- x 1) 1 1)))
+             (b-prev (if (fx= x 0) b0 (img/image-sample-at im (fx- x 1) 1 2)))
+             (wr (fxand (fx+ (if (fx= m 1) r-prev r0) 1) 255))
+             (wg (fxand (fx+ (if (fx= m 1) g-prev g0) 2) 255))
+             (wb (fxand (fx+ (if (fx= m 1) b-prev b0) 3) 255)))
+        (and (samples-ok? (im x 1 0 wr) (im x 1 1 wg) (im x 1 2 wb))
+             (check-w4b-pred-row1 im w (fx+ x 1) m)))))
+
+  ;; Tests one width w (1..17) and mode m (1 or 2) through VP8L predictor transform decode.
+  (def- check-w4b-pred-one ((w i64) (m i64)) -> bool
+    (let* (;; Transform: has=1, kind=0 (predictor), size_bits=3 (32x32 tile -> 1x1 subimage)
+           (sub1 (vp8l-raw-subimage (put-bits (put-vp8l-hdr! 1024 w 3 1) 40 (fxor 1 (fxshl 3 3)) 6)
+                                    46 nil (list (argb32 255 0 m 0))))
+           (done (vp8l-raw-subimage (clone-u8 (car sub1) 1024) (fx+ (cdr sub1) 1) t (w4b-pred-pxs w 0 (fx* w 3) nil))))
+      (when-ok (im (webp/webp-lossless-decode (vp8l-wrap (car done) (cdr done))))
+        (check-w4b-pred-row1 im w 0 m))))
+
+  ;; Sweeps predictor widths 1..17 for both 2x-unrolled pred-m1! (mode 1) and pred-m2! (mode 2).
+  (def check-w4b-pred-widths ((w i64)) -> bool
+    (if (fx> w 17) t
+      (and (check-w4b-pred-one w 1) (check-w4b-pred-one w 2) (check-w4b-pred-widths (fx+ w 1))))))

@@ -1,5 +1,5 @@
-;;; The synthetic TrueType font builders and checks, cmap choice, and SVG to PNG round trip for
-;;; the raster suite.
+;;; The synthetic TrueType font checks, cmap choice, and SVG to PNG round trip for the raster suite.
+;;; The font builders live under fonts_svg_mods/; this file keeps every original export.
 
 (module raster.fonts_svg
   (export test-ttf-synthetic test-cmap-choice test-svg-and-png-roundtrip)
@@ -9,170 +9,11 @@
   (import raster :as r)
   (import ttf :as ttf)
   (import svg :as svg)
-  (import media_stdlib_helpers :only (assert! pad4 push-be16 push-be16s push-be32))
+  (import media_stdlib_helpers :only (assert!))
   (import raster.common :only (ok-cv ok-str ok-font canvas-area near? canvas-sha256-hex))
-
-  ;; Builds a simple 1-contour glyph from flag/x/y byte lists.
-  (def- mk-simple-glyf ((flags (list i64)) (xs (list i64)) (ys (list i64))) -> str
-    (let* ((n (length flags))
-           ((sb !strbuf) (strbuf-new 64))
-           ((sb !strbuf) (push-be16 sb 1))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 600))
-           ((sb !strbuf) (push-be16 sb 700))
-           ((sb !strbuf) (push-be16 sb (fx- n 1)))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-bytes sb flags))
-           ((sb !strbuf) (push-be16s sb xs))
-           ((sb !strbuf) (push-be16s sb ys)))
-      (pad4 (strbuf-to-str sb))))
-
-  ;; Pushes byte list onto affine strbuf.
-  (def- push-bytes ((sb !strbuf) (xs (list i64))) -> !strbuf
-    (if (null xs) sb (push-bytes (strbuf-push-byte! sb (car xs)) (cdr xs))))
-
-  ;; Builds a compound glyph referencing two component glyphs with offsets and optional F2Dot14 scale.
-  (def- mk-compound-glyf ((gid1 i64) (dx1 i64) (dy1 i64) (gid2 i64) (dx2 i64) (dy2 i64)) -> str
-    (let* (((sb !strbuf) (strbuf-new 40))
-           ((sb !strbuf) (push-be16 sb 65535))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 800))
-           ((sb !strbuf) (push-be16 sb 700))
-           ((sb !strbuf) (push-be16 sb 35))
-           ((sb !strbuf) (push-be16 sb gid1))
-           ((sb !strbuf) (push-be16 sb (fxand dx1 65535)))
-           ((sb !strbuf) (push-be16 sb (fxand dy1 65535)))
-           ((sb !strbuf) (push-be16 sb 11))
-           ((sb !strbuf) (push-be16 sb gid2))
-           ((sb !strbuf) (push-be16 sb (fxand dx2 65535)))
-           ((sb !strbuf) (push-be16 sb (fxand dy2 65535)))
-           ((sb !strbuf) (push-be16 sb 12288)))
-      (pad4 (strbuf-to-str sb))))
-
-  ;; Builds SFNT head table (54 bytes, unitsPerEm=1000, indexToLocFormat=loca-fmt).
-  (def- mk-head ((loca-fmt i64)) -> str
-    (let* (((sb !strbuf) (strbuf-new 56))
-           ((sb !strbuf) (push-be32 sb 65536))
-           ((sb !strbuf) (push-be32 sb 65536))
-           ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be32 sb 1594834165))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 1000))
-           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 65336))
-           ((sb !strbuf) (push-be16 sb 800)) ((sb !strbuf) (push-be16 sb 800))
-           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 8))
-           ((sb !strbuf) (push-be16 sb 2))
-           ((sb !strbuf) (push-be16 sb loca-fmt))
-           ((sb !strbuf) (push-be16 sb 0)))
-      (pad4 (strbuf-to-str sb))))
-
-  ;; Builds SFNT hhea table (36 bytes, ascender=800, descender=-200, lineGap=100, numHMetrics=5).
-  (def- mk-hhea () -> str
-    (let* (((sb !strbuf) (strbuf-new 36))
-           ((sb !strbuf) (push-be32 sb 65536))
-           ((sb !strbuf) (push-be16 sb 800))
-           ((sb !strbuf) (push-be16 sb 65336))
-           ((sb !strbuf) (push-be16 sb 100))
-           ((sb !strbuf) (push-be16 sb 700))
-           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 5)))
-      (strbuf-to-str sb)))
-
-  ;; Builds SFNT cmap table with Format 4 (BMP: ' '=1, 'A'=2, 'B'=4, 'O'=3) and optional Format 12 (+U+1F600=3).
-  (def- mk-cmap ((with-fmt12 bool)) -> str
-    (let* (((f4 !strbuf) (strbuf-new 64))
-           ((f4 !strbuf) (push-be16 f4 4))
-           ((f4 !strbuf) (push-be16 f4 56))
-           ((f4 !strbuf) (push-be16 f4 0))
-           ((f4 !strbuf) (push-be16 f4 10))
-           ((f4 !strbuf) (push-be16 f4 8)) ((f4 !strbuf) (push-be16 f4 2)) ((f4 !strbuf) (push-be16 f4 2))
-           ((f4 !strbuf) (push-be16s f4 (list 32 65 66 79 65535)))
-           ((f4 !strbuf) (push-be16 f4 0))
-           ((f4 !strbuf) (push-be16s f4 (list 32 65 66 79 65535)))
-           ((f4 !strbuf) (push-be16s f4 (list -31 -63 -62 -76 1)))
-           ((f4 !strbuf) (push-be16s f4 (list 0 0 0 0 0)))
-           (f4-s (strbuf-to-str f4))
-           ((f12 !strbuf) (strbuf-new 80))
-           ((f12 !strbuf) (push-be16 f12 12)) ((f12 !strbuf) (push-be16 f12 0))
-           ((f12 !strbuf) (push-be32 f12 76)) ((f12 !strbuf) (push-be32 f12 0))
-           ((f12 !strbuf) (push-be32 f12 5))
-           ((f12 !strbuf) (push-be32 f12 32)) ((f12 !strbuf) (push-be32 f12 32)) ((f12 !strbuf) (push-be32 f12 1))
-           ((f12 !strbuf) (push-be32 f12 65)) ((f12 !strbuf) (push-be32 f12 65)) ((f12 !strbuf) (push-be32 f12 2))
-           ((f12 !strbuf) (push-be32 f12 66)) ((f12 !strbuf) (push-be32 f12 66)) ((f12 !strbuf) (push-be32 f12 4))
-           ((f12 !strbuf) (push-be32 f12 79)) ((f12 !strbuf) (push-be32 f12 79)) ((f12 !strbuf) (push-be32 f12 3))
-           ((f12 !strbuf) (push-be32 f12 128512)) ((f12 !strbuf) (push-be32 f12 128512)) ((f12 !strbuf) (push-be32 f12 3))
-           (f12-s (strbuf-to-str f12))
-           (nt (if with-fmt12 2 1))
-           (hdr-sz (fx+ 4 (fxshl nt 3)))
-           ((sb !strbuf) (strbuf-new 160))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb nt))
-           ((sb !strbuf) (push-be16 sb 3)) ((sb !strbuf) (push-be16 sb 1)) ((sb !strbuf) (push-be32 sb hdr-sz))
-           ((sb !strbuf) (if with-fmt12
-                           (push-be32 (push-be16 (push-be16 sb 3) 10) (fx+ hdr-sz (len f4-s)))
-                           sb))
-           ((sb !strbuf) (strbuf-push-str! sb f4-s))
-           ((sb !strbuf) (if with-fmt12 (strbuf-push-str! sb f12-s) sb)))
-      (pad4 (strbuf-to-str sb))))
-
-  ;; Assembles an SFNT container from (tag-str . body-str) pairs.
-  (def- pack-sfnt-records ((tabs (list (pair str str))) (off i64) (sb !strbuf)) -> !strbuf
-    (if (null tabs)
-      sb
-      (let* ((tlen (len (cdr (car tabs))))
-             (plen (len (pad4 (cdr (car tabs)))))
-             ((sb !strbuf) (strbuf-push-str! sb (car (car tabs))))
-             ((sb !strbuf) (push-be32 sb 0))
-             ((sb !strbuf) (push-be32 sb off))
-             ((sb !strbuf) (push-be32 sb tlen)))
-        (pack-sfnt-records (cdr tabs) (fx+ off plen) sb))))
-
-  ;; Appends padded table payloads in order onto sb.
-  (def- pack-sfnt-bodies ((tabs (list (pair str str))) (sb !strbuf)) -> str
-    (if (null tabs)
-      (strbuf-to-str sb)
-      (pack-sfnt-bodies (cdr tabs) (strbuf-push-str! sb (pad4 (cdr (car tabs)))))))
-
-  ;; Constructs a synthetic .ttf with the supplied cmap and short (0) or long (1) loca.
-  (def- make-synthetic-ttf ((loca-fmt i64) (cmap str)) -> str
-    (let* ((g0 (mk-simple-glyf (list 1 1 1 1) (list 100 400 0 -400) (list 0 0 600 0)))
-           (g1 "")
-           (g2 (mk-simple-glyf (list 1 1 1) (list 50 500 -250) (list 0 0 700)))
-           (g3 (mk-simple-glyf (list 0 0 0 0) (list 100 400 0 -400) (list 100 0 500 0)))
-           (g4 (mk-compound-glyf 2 0 0 3 150 50))
-           (o0 0) (o1 (len g0)) (o2 (fx+ o1 (len g1))) (o3 (fx+ o2 (len g2)))
-           (o4 (fx+ o3 (len g3))) (o5 (fx+ o4 (len g4)))
-           (glyf (cat g0 (cat g1 (cat g2 (cat g3 g4)))))
-           ((lb !strbuf) (strbuf-new 24))
-           (loca (if (fx= loca-fmt 0)
-                   (strbuf-to-str (push-be16s lb (list (fxshr o0 1) (fxshr o1 1) (fxshr o2 1)
-                                                       (fxshr o3 1) (fxshr o4 1) (fxshr o5 1))))
-                   (strbuf-to-str (push-be32 (push-be32 (push-be32 (push-be32 (push-be32 (push-be32 lb o0) o1) o2) o3) o4) o5))))
-           ((mb !strbuf) (strbuf-new 8))
-           (maxp (strbuf-to-str (push-be16 (push-be32 mb 65536) 5)))
-           ((hb !strbuf) (strbuf-new 20))
-           (hmtx (strbuf-to-str (push-be16s hb (list 600 50 300 0 650 50 600 50 700 50))))
-           ((kb !strbuf) (strbuf-new 28))
-           (kern (strbuf-to-str
-                   (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 kb 0) 1) 0) 20) 1) 1) 6) 0) 0) 2) 3)))
-           (kern (cat kern (strbuf-to-str (push-be16 (strbuf-new 2) (fxand -80 65535)))))
-           (tabs (list (cons "cmap" cmap) (cons "glyf" glyf) (cons "head" (mk-head loca-fmt))
-                       (cons "hhea" (mk-hhea)) (cons "hmtx" hmtx) (cons "kern" kern)
-                       (cons "loca" loca) (cons "maxp" maxp)))
-           (nt (length tabs))
-           (data-off (fx+ 12 (fxshl nt 4)))
-           ((sb !strbuf) (strbuf-new 1024))
-           ((sb !strbuf) (push-be32 sb 65536))
-           ((sb !strbuf) (push-be16 sb nt))
-           ((sb !strbuf) (push-be16 sb 128)) ((sb !strbuf) (push-be16 sb 3)) ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (pack-sfnt-records tabs data-off sb)))
-      (pack-sfnt-bodies tabs sb)))
+  (import raster.fonts_svg_mods.sfnt_tables :only (mk-cmap))
+  (import raster.fonts_svg_mods.synthetic_ttf :only (make-synthetic-ttf))
+  (import raster.fonts_svg_mods.cmap_choice :only (cmap-choice-glyph))
 
   ;; Tests ttf on synthetic fonts (short+long loca, cmap fmt4+fmt12, B-spline implied midpoints, compound glyphs, kern fmt0).
   (def test-ttf-synthetic () -> bool
@@ -197,57 +38,6 @@
            (assert! (near? w-ao 117.0 0.01) "measured width includes kerning (65+60-8=117)")
            (assert! (f64> (canvas-area cv1) 500.0) "rasterized simple + B-spline + compound glyphs")
            (assert! (equal (canvas-sha256-hex cv1) (canvas-sha256-hex cv2)) "short and long loca produce identical pixels"))))
-
-  ;; Appends a format 12 subtable that maps 'A' to one glyph.
-  (def- push-cmap12-single ((sb !strbuf) (span i64) (glyph i64)) -> !strbuf
-    (let* (((sb !strbuf) (push-be16s sb (list 12 0)))
-           ((sb !strbuf) (push-be32 sb span))
-           ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be32 sb 1))
-           ((sb !strbuf) (push-be32 sb 65))
-           ((sb !strbuf) (push-be32 sb 65)))
-      (push-be32 sb glyph)))
-
-  ;; Constructs a synthetic .ttf with `cmap` placed LAST in the file and zero trailing bytes after it.
-  (def- make-synthetic-ttf-cmap-last ((cmap str)) -> str
-    (let* ((g0 (mk-simple-glyf (list 1 1 1 1) (list 100 400 0 -400) (list 0 0 600 0)))
-           (g1 "")
-           (g2 (mk-simple-glyf (list 1 1 1) (list 50 500 -250) (list 0 0 700)))
-           (g3 (mk-simple-glyf (list 0 0 0 0) (list 100 400 0 -400) (list 100 0 500 0)))
-           (g4 (mk-compound-glyf 2 0 0 3 150 50))
-           (o0 0) (o1 (len g0)) (o2 (fx+ o1 (len g1))) (o3 (fx+ o2 (len g2)))
-           (o4 (fx+ o3 (len g3))) (o5 (fx+ o4 (len g4)))
-           (glyf (cat g0 (cat g1 (cat g2 (cat g3 g4)))))
-           ((lb !strbuf) (strbuf-new 24))
-           (loca (strbuf-to-str (push-be16s lb (list (fxshr o0 1) (fxshr o1 1) (fxshr o2 1)
-                                                     (fxshr o3 1) (fxshr o4 1) (fxshr o5 1)))))
-           ((mb !strbuf) (strbuf-new 8))
-           (maxp (strbuf-to-str (push-be16 (push-be32 mb 65536) 5)))
-           ((hb !strbuf) (strbuf-new 20))
-           (hmtx (strbuf-to-str (push-be16s hb (list 600 50 300 0 650 50 600 50 700 50))))
-           (tabs (list (cons "glyf" glyf) (cons "head" (mk-head 0))
-                       (cons "hhea" (mk-hhea)) (cons "hmtx" hmtx)
-                       (cons "loca" loca) (cons "maxp" maxp) (cons "cmap" cmap)))
-           (nt (length tabs))
-           (data-off (fx+ 12 (fxshl nt 4)))
-           ((sb !strbuf) (strbuf-new 1024))
-           ((sb !strbuf) (push-be32 sb 65536))
-           ((sb !strbuf) (push-be16 sb nt))
-           ((sb !strbuf) (push-be16 sb 64)) ((sb !strbuf) (push-be16 sb 2)) ((sb !strbuf) (push-be16 sb 48))
-           ((sb !strbuf) (pack-sfnt-records tabs data-off sb)))
-      (pack-sfnt-bodies tabs sb)))
-
-  ;; Parses two cmap records; `cmap` is placed last in the file so pointing at its last byte reaches EOF.
-  (def- cmap-choice-glyph ((p1 i64) (e1 i64) (o1 i64) (p2 i64) (e2 i64) (first-span i64) (tag str)) -> i64
-    (let* (((sb !strbuf) (strbuf-new 76))
-           ((sb !strbuf) (push-be16s sb (list 0 2 p1 e1)))
-           ((sb !strbuf) (push-be32 sb o1))
-           ((sb !strbuf) (push-be16s sb (list p2 e2)))
-           ((sb !strbuf) (push-be32 sb 20))
-           ((sb !strbuf) (push-cmap12-single sb 28 3))
-           ((sb !strbuf) (push-cmap12-single sb first-span 2))
-           (font (ok-font (ttf/ttf-parse (make-synthetic-ttf-cmap-last (strbuf-to-str sb))) tag)))
-      (ttf/ttf-glyph-id font 65)))
 
   ;; Distinguishes later higher priority, first-on-tie at priority 4 (non-max), and EOF 1-byte tail span.
   (def test-cmap-choice () -> bool

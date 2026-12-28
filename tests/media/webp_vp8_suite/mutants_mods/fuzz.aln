@@ -1,0 +1,69 @@
+;;; Seeded byte mutations, outcome tags and the rolling SHA-256 transcript for the WebP VP8 mutant runs.
+
+(module webp_vp8_suite.mutants_mods.fuzz
+  (export fuzz-loop)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp :as webp)
+  (import webp_vp8.build)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Group 6: Seeded presubmit (2,000) & full (100,000) hostile mutants with SHA-256 transcript
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hex-encodes a 32-byte SHA-256 digest into a 64-char lowercase hex string.
+  (def- hex-sha ((d str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 32)
+      (strbuf-to-str sb)
+      (let* ((b (byte d i))
+             (hi (fxshr b 4)) (lo (fxand b 15))
+             (c1 (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+             (c2 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo))))
+        (hex-sha d (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb c1) c2)))))
+
+  ;; Deterministic LCG step.
+  (def- lcg ((x i64)) -> i64
+    (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+  ;; Applies one seeded byte flip, truncation, or splice to seed corpus string s.
+  (def- mutate-one ((s str) (rng i64)) -> str
+    (let* ((n (len s))
+           (op (fxand rng 3))
+           (pos (if (fx= n 0) 0 (fxmod (fxshr rng 2) n))))
+      (cond
+        ((fx= n 0) "")
+        ((fx= op 0) (sub s 0 pos))
+        ((fx= op 1) (cat (sub s 0 pos) (cat (bytes-u8 (fxxor (byte s pos) (fxand (fxshr rng 8) 255)))
+                                            (sub s (fx+ pos 1) n))))
+        ((fx= op 2) (cat (sub s 0 pos) (cat (bytes-u32 (fxshr rng 4)) (sub s (if (fx< (fx+ pos 4) n) (fx+ pos 4) n) n))))
+        (t (cat s (bytes-u8 (fxand rng 255)))))))
+
+  ;; Encodes one mutant's probe/decode/anim outcome into a compact deterministic digest tag.
+  (def- mutant-tag ((m str) (lim c/CodecLimits) (alim webp/WebpAnimLimits)) -> str
+    (let ((tp (match (webp/webp-probe m lim)
+                ((res/Ok p) (cat "P" (str (webp/webpprobe-width p)) "x" (str (webp/webpprobe-height p))))
+                ((res/Err e) (cat "p" (str (len e))))))
+          (td (match (webp/webp-decode-opts m lim)
+                ((res/Ok im) (let ((b (img/image-bytes im)))
+                               (cat "D" (str (u8-vec-len b)) ":" (str (if (fx> (u8-vec-len b) 0) (u8-vec-ref b 0) 0)))))
+                ((res/Err e) (cat "d" (str (len e))))))
+          (ta (match (webp/webp-decode-anim m alim)
+                ((res/Ok an) (cat "A" (str (len (webp/webpanimation-frames an))) ":" (str (webp/webpanimation-loop-count an))))
+                ((res/Err e) (cat "a" (str (len e)))))))
+      (cat tp (cat td ta))))
+
+  ;; Runs n seeded mutants in 1,000-item rolling SHA-256 chunks to bound memory O(1), returning 64-hex transcript.
+  (def fuzz-loop ((seeds (vec str)) (i i64) (n i64) (rng i64) (lim c/CodecLimits)
+                   (alim webp/WebpAnimLimits) (sb !strbuf) (chain str)) -> str
+    (if (fx>= i n)
+      (hex-sha (sha256 (cat chain (strbuf-to-str sb))) 0 (strbuf-new 64))
+      (let* ((r1 (lcg rng))
+             (base (at seeds (fxmod r1 (len seeds))))
+             (m (mutate-one base (lcg r1)))
+             (tag (mutant-tag m lim alim))
+             ((sb1 !strbuf) (strbuf-push-str! sb tag)))
+        (if (fx= (fxmod (fx+ i 1) 1000) 0)
+          (let ((c1 (sha256 (cat chain (strbuf-to-str sb1)))))
+            (fuzz-loop seeds (fx+ i 1) n (lcg (lcg r1)) lim alim (strbuf-new 8192) c1))
+          (fuzz-loop seeds (fx+ i 1) n (lcg (lcg r1)) lim alim sb1 chain))))))

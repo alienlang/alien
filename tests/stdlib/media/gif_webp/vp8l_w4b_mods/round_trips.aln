@@ -1,0 +1,43 @@
+;;; VP8L round trips at an exact output cap and on images large enough to need O(1) stack.
+
+(module gif_webp.vp8l_w4b_mods.round_trips
+  (export check-vp8l-tight-match-cap check-vp8l-large-stack-safe)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_lossless :as webp)
+  (import gif_webp.common :only (mk-img ok rgb32 rgba32 when-ok))
+
+  ;; Fills 143x1 opaque grayscale row (0..126 then 16 copies of 126) for tight max-out-bytes match-tail check.
+  (def- fill-tight-cap-143! ((i i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx>= i 143) buf
+      (let ((v (if (fx< i 127) i 126)))
+        (fill-tight-cap-143! (fx+ i 1) (u8-vec-set-u32 buf (fxshl i 2) (rgb32 v v v))))))
+
+  ;; Verifies constant-alpha VP8L match tail succeeds at exact tight max-out-bytes=169 (payload 138 B, RIFF 158 B).
+  (def check-vp8l-tight-match-cap () -> bool
+    (let ((im (mk-img 143 1 (fill-tight-cap-143! 0 (u8-vec-make (fx* 143 4) 0)))))
+      (when-ok (s (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 0 nil t 169 0) (c/codec-default-limits)))
+        (and (fx<= (len s) 169) (img/image-equal? im (ok (webp/webp-lossless-decode s)))))))
+
+  ;; Fills a 16-color palette-eligible RGBA buffer of n pixels for O(1)-stack pal-scan! verification.
+  (def- fill-pal-big! ((i i64) (n i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx>= i n) buf
+      (let ((v (fxand (fx* (fxand i 15) 17) 255)))
+        (fill-pal-big! (fx+ i 1) n (u8-vec-set-u32 buf (fxshl i 2) (rgb32 v (fxand (fx+ v 31) 255) (fxand (fx+ v 67) 255)))))))
+
+  ;; Fills a high-entropy varying-alpha RGBA buffer of n pixels for O(1)-stack emit-tok-s1 verification.
+  (def- fill-alpha-big! ((i i64) (n i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx>= i n) buf
+      (let* ((x (fxand (fx+ (fx* i 1103515245) 12345) 2147483647))
+             (px (rgba32 (fxand (fxshr x 16) 255) (fxand (fxshr x 8) 255) (fxand x 255) (fxand (fxshr x 20) 255))))
+        (fill-alpha-big! (fx+ i 1) n (u8-vec-set-u32 buf (fxshl i 2) px)))))
+
+  ;; Verifies large palette-eligible & varying-alpha VP8L preset-0 round-trips stay O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def check-vp8l-large-stack-safe () -> bool
+    (let* ((lim (c/codec-default-limits)) (w 193) (h 113) (n (fx* w h))
+           (im-pal (mk-img w h (fill-pal-big! 0 n (u8-vec-make (fxshl n 2) 0))))
+           (im-alp (mk-img w h (fill-alpha-big! 0 n (u8-vec-make (fxshl n 2) 0))))
+           (rt? (lambda ((im img/Image) (pal bool)) -> bool
+                  (when-ok (s (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 0 pal t 16777216 100000000) lim))
+                    (img/image-equal? im (ok (webp/webp-lossless-decode s)))))))
+      (and (funcall rt? im-pal t) (funcall rt? im-alp nil)))))

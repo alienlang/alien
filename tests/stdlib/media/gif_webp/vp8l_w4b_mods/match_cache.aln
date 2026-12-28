@@ -1,0 +1,109 @@
+;;; VP8L match copies for every short distance and length, and color-cache hits at tile boundaries.
+
+(module gif_webp.vp8l_w4b_mods.match_cache
+  (export check-w4b-match-all check-w4b-cache-tile-tag)
+  (import webp_huffman :as wh)
+  (import webp_pixels :as wp)
+  (import gif_webp.common :only (bits! clone-u8 i32s-ok? put-bits))
+
+  ;; Writes a normal VP8L Huffman tree of size n using 2-bit code lengths (0..3) from lookup list pairs.
+  (def- w4b-sym-len ((s i64) (pairs (list (pair i64 i64)))) -> i64
+    (cond
+      ((null pairs) 0)
+      ((fx= s (car (car pairs))) (cdr (car pairs)))
+      (t (w4b-sym-len s (cdr pairs)))))
+
+  ;; Emits n 2-bit code lengths into out starting at bit p using cl code map (0->0, 1->2, 2->1, 3->3).
+  (def- w4b-emit-lens ((out !u8-vec) (p i64) (i i64) (n i64) (pairs (list (pair i64 i64)))) -> (pair u8-vec i64)
+    (if (fx>= i n)
+      (cons out p)
+      (let* ((l (w4b-sym-len i pairs))
+             (c (cond ((fx= l 0) 0) ((fx= l 1) 2) ((fx= l 2) 1) (t 3))))
+        (w4b-emit-lens (put-bits out p c 2) (fx+ p 2) (fx+ i 1) n pairs))))
+
+  ;; Emits a normal VP8L Huffman tree header (cl[0..3]=2, use_max=0) + n symbol code lengths.
+  (def- w4b-emit-norm-tree ((out !u8-vec) (p i64) (n i64) (pairs (list (pair i64 i64)))) -> (pair u8-vec i64)
+    ;; is_simple=0(1b), k=2(4b -> 6 cl entries: 17=0,18=0,0=2,1=2,2=2,3=2), use_max=0(1b) = 24 bits total!
+    (w4b-emit-lens (bits! out p (4 5) ((fxor (fxshl 2 6) (fxor (fxshl 2 9) (fxor (fxshl 2 12) (fxshl 2 15)))) 19))
+                   (fx+ p 24) 0 n pairs))
+
+  ;; Returns (lp . (eb . extra)) for VP8L match length mlen in 1..17.
+  (def- w4b-len-enc ((mlen i64)) -> (pair i64 (pair i64 i64))
+    (cond
+      ((fx<= mlen 4) (cons (fx- mlen 1) (cons 0 0)))
+      ((fx<= mlen 6) (cons 4 (cons 1 (fx- mlen 5))))
+      ((fx<= mlen 8) (cons 5 (cons 1 (fx- mlen 7))))
+      ((fx<= mlen 12) (cons 6 (cons 2 (fx- mlen 9))))
+      ((fx<= mlen 16) (cons 7 (cons 2 (fx- mlen 13))))
+      (t (cons 8 (cons 3 0)))))
+
+  ;; Emits k copies of 2-bit literal code 0 (sym 11) into out starting at bit p.
+  (def- w4b-emit-lit11 ((out !u8-vec) (p i64) (k i64)) -> (pair u8-vec i64)
+    (if (fx<= k 0) (cons out p) (w4b-emit-lit11 (put-bits out p 0 2) (fx+ p 2) (fx- k 1))))
+
+  ;; Verifies decoded 24-pixel output for 5 seed lits (11,22,33,44,55) + match(dist, mlen) + trailing 11s.
+  (def- w4b-check-match-px ((o i32-vec) (i i64) (dist i64) (mlen i64)) -> bool
+    (if (fx>= i 24) t
+      (let* ((got (i32-vec-ref o i))
+             (want (cond
+                     ((fx< i 5) (wp/signed32-pixel (wp/pack-argb 255 1 (fx* (fx+ i 1) 11) 2)))
+                     ((fx< i (fx+ 5 mlen)) (i32-vec-ref o (fx- i dist)))
+                     (t (wp/signed32-pixel (wp/pack-argb 255 1 11 2))))))
+        (and (fx= got want) (w4b-check-match-px o (fx+ i 1) dist mlen)))))
+
+  ;; Tests one (dist in 1..5, mlen in 1..17, use-cache in nil/t) through W4B-D 4x unrolled match copy loops.
+  (def- check-w4b-match-one ((dist i64) (mlen i64) (use-cache bool)) -> bool
+    (let* ((le (w4b-len-enc mlen)) (lp (car le)) (eb (car (cdr le))) (ex (cdr (cdr le)))
+           (g-pairs (list (cons 11 2) (cons 22 2) (cons 33 3) (cons 44 3) (cons 55 3) (cons (fx+ 256 lp) 3)))
+           ;; Header: use_cache (1b) + [cb=4 (4b)] + use_meta=0 (1b)
+           ((b1 !u8-vec) (if use-cache (put-bits (u8-vec-make 512 0) 0 9 6) (u8-vec-make 512 0)))
+           (gt (w4b-emit-norm-tree b1 (if use-cache 6 2) (if use-cache 296 280) g-pairs))
+           (p2 (cdr gt))
+           ;; R=1, B=2, A=255, D=13 (44b) + 5 seed lits (13b) + match(3b+eb+5b)
+           ((b5 !u8-vec) (bits! (clone-u8 (car gt) 512) p2
+                           (:sing 1) (:sing 2) (:sing 255) (:sing 13)
+                           (0 2) (2 2) (1 3) (5 3) (3 3)
+                           (7 3) (ex eb) ((fx+ 23 dist) 5)))
+           (done (w4b-emit-lit11 b5 (fx+ (fx+ p2 65) eb) (fx- 19 mlen)))
+           (o (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec (car done) 0 512) 4096) 0 24 1 t 512 4096 8388608))
+           (tb (if use-cache 40 24)))
+      (and (i32s-ok? o (tb 0) ((fx+ tb 1) (cdr done)))
+           (w4b-check-match-px o 0 dist mlen))))
+
+  ;; Sweeps mlen 1..17 for a given (dist, use-cache).
+  (def- check-w4b-match-lens ((dist i64) (mlen i64) (use-cache bool)) -> bool
+    (if (fx> mlen 17) t
+      (and (check-w4b-match-one dist mlen use-cache) (check-w4b-match-lens dist (fx+ mlen 1) use-cache))))
+
+  ;; Sweeps dist 1..5 across both use-cache=nil and use-cache=t.
+  (def check-w4b-match-all ((dist i64)) -> bool
+    (if (fx> dist 5) t
+      (and (check-w4b-match-lens dist 1 nil) (check-w4b-match-lens dist 1 t) (check-w4b-match-all (fx+ dist 1)))))
+
+  ;; Tests cache-hit 2-token chaining at exact tile boundary i1==i-end across kind in (0=lit, 1=match, 2=cache-hit)
+  ;; AND out[tb+2] bit-30 tag clearing across match-exit -> tile-end -> finish-owned.
+  (def check-w4b-cache-tile-tag ((kind i64)) -> bool
+    (let* ((px11 (wp/pack-argb 255 1 11 2))
+           (p11 (wp/signed32-pixel px11))
+           (p22 (wp/signed32-pixel (wp/pack-argb 255 1 22 2)))
+           (slot11 (fxshr (fxand (fx* px11 506832829) 4294967295) 28))
+           ;; Header (10b) + 2x1 entropy image (30b) -> p=40; Group 0 G (296 syms) + R/B/A/D singletons
+           ((b2 !u8-vec) (bits! (u8-vec-make 512 0) 0 ((fxor 1 (fxor (fxshl 4 1) (fxshl 1 5))) 10)
+                                (19 12) ((fxor 4369 (fxshl 2 16)) 18)))
+           (g0 (w4b-emit-norm-tree b2 40 296 (list (cons 11 1) (cons (fx+ 280 slot11) 1))))
+           (p0 (cdr g0))
+           ((b4 !u8-vec) (bits! (clone-u8 (car g0) 512) p0 (:sing 1) (:sing 2) (:sing 255) (:sing 1)))
+           ;; Group 1 G (296 syms): sym 22 (len 2->0), sym 257 (len=2->2), sym 259 (len=4->1), sym 280+slot11 (->3)
+           (g1 (w4b-emit-norm-tree b4 (fx+ p0 44) 296 (list (cons 22 2) (cons 257 2) (cons 259 2) (cons (fx+ 280 slot11) 2))))
+           (p1 (cdr g1))
+           (kbits (cond ((fx= kind 0) 8) ((fx= kind 1) 2) (t 6)))
+           (kword (cond ((fx= kind 0) 0) ((fx= kind 1) 1) (t (fxor 3 (fxshl 2 2)))))
+           ;; Group 1 R/B/A/D (44b) + Row 0 tile 0 (4b) + Row 0 tile 1 (kbits) + Row 1 tiles 0 & 1 (4b + 2b)
+           ((b9 !u8-vec) (bits! (clone-u8 (car g1) 512) p1
+                           (:sing 1) (:sing 2) (:sing 255) (:sing 1) (14 4) (kword kbits) (15 4) (1 2)))
+           (pend (fx+ (fx+ p1 54) kbits))
+           (o (wp/decode-pixels-owned (wh/make-bitinput (bytes-from-tvec b9 0 512) 4096) 0 8 2 t 512 4096 8388608)))
+      (and (fx= (fxand (i32-vec-ref o 34) 1073741824) 0)
+           (fx<= (i32-vec-ref o 34) 8388608)
+           (i32s-ok? o (32 0) (33 pend) (0 p11) (3 p11)
+                     (4 (if (fx= kind 0) p22 p11)) (7 (if (fx= kind 1) p11 p22)) (8 p11) (15 p11))))))

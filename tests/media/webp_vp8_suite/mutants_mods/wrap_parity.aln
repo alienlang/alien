@@ -1,0 +1,98 @@
+;;; VP8 s16 wraparound frames, WHT wrap and the bits==53 bool-decoder handoff for the WebP VP8 suite.
+
+(module webp_vp8_suite.mutants_mods.wrap_parity
+  (export check-hasnz-wrap-one check-wht-s16-wrap check-bool-bits53-eof-parity)
+  (import result :as res)
+  (import base64 :as b64)
+  (import image :as img)
+  (import webp :as webp)
+  (import webp_vp8_tables :as tbl)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8.build)
+
+  ;; Encodes a single magnitude-3 token (+3 when sgn=0, -3 when sgn=1) at (tp, band, ctx).
+  (def- encode-three-tok ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64) (sgn i64)) -> BoolEnc
+    (let* ((pb (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11))))
+           (e1 (be-put (be-put (be-put e 1 (u8-vec-ref defp pb)) 1 (u8-vec-ref defp (fx+ pb 1))) 1 (u8-vec-ref defp (fx+ pb 2))))
+           (e2 (be-put (be-put (be-put e1 0 (u8-vec-ref defp (fx+ pb 3))) 1 (u8-vec-ref defp (fx+ pb 4))) 0 (u8-vec-ref defp (fx+ pb 5)))))
+      (be-put e2 sgn 128)))
+
+  ;; Builds a 32x32 I16x16 frame with sharp 4x4 interior edges in MB(0,1) and a single U[0] DC CAT6 token wrapping s16(val*uv_dc)==0.
+  (def- build-hasnz-wrap-frame ((base-q i64) (wrap-val i64) (sgn i64)) -> str
+    (let* ((defp (tbl/vp8-default-coeffs-proba))
+           (c6 (tbl/vp8-cat6-probs))
+           (p0e0 (encode-p0-hdr 0 63 0 0 0 0 base-q 0 0 0 0 0 0 0))
+           (p0 (be-finish (encode-mb-dc16 (encode-mb-i16-mode (encode-mb-dc16 (encode-mb-dc16 p0e0 nil 0 0) nil 0 0) 2 2) nil 0 0)))
+           ;; MB(0,0): Y2=[0, +3], Y=EOB, U[0..3]=[+3, -3, +3, -3], V=EOB (creates sharp 4x4 interior edges along bottom of row 0).
+           (t0 (be-put (be-put (be-new) 1 (u8-vec-ref defp 264)) 0 (u8-vec-ref defp 265)))
+           (t1 (let* ((pb (fx+ 264 33))
+                      (ea (be-put (be-put t0 1 (u8-vec-ref defp (fx+ pb 1))) 1 (u8-vec-ref defp (fx+ pb 2))))
+                      (eb (be-put (be-put (be-put ea 0 (u8-vec-ref defp (fx+ pb 3))) 1 (u8-vec-ref defp (fx+ pb 4))) 0 (u8-vec-ref defp (fx+ pb 5)))))
+                 (encode-eob (be-put eb 0 128) defp 1 2 2)))
+           (t2 (encode-eobs t1 defp 0 1 0 16))
+           (t3 (encode-eob (encode-three-tok t2 defp 2 0 0 0) defp 2 1 2))
+           (t4 (encode-eob (encode-three-tok t3 defp 2 0 1 1) defp 2 1 2))
+           (t5 (encode-eob (encode-three-tok t4 defp 2 0 1 0) defp 2 1 2))
+           (t6 (encode-eob (encode-three-tok t5 defp 2 0 2 1) defp 2 1 2))
+           (t7 (encode-eobs t6 defp 2 0 0 4))
+           ;; MB(1,0): all EOB (respecting left ctx from MB(0,0)).
+           (t8 (encode-eobs (encode-eob t7 defp 1 0 1) defp 0 1 0 16))
+           (t9 (encode-eobs (encode-eob (encode-eob (encode-eob (encode-eob t8 defp 2 0 1) defp 2 0 0) defp 2 0 1) defp 2 0 0) defp 2 0 0 4))
+           ;; MB(0,1): V_PRED copies sharp interior 4x4 edges; Y2/Y all EOB; U[0] single CAT6 DC token with s16(val*uv_dc)==0!
+           (t10 (encode-eobs (encode-eob t9 defp 1 0 1) defp 0 1 0 16))
+           (t11 (encode-eob (encode-cat6-tok t10 defp 2 0 1 wrap-val sgn c6) defp 2 1 2))
+           (t12 (encode-eobs (encode-eob (encode-eob (encode-eob t11 defp 2 0 2) defp 2 0 1) defp 2 0 0) defp 2 0 0 4))
+           ;; MB(1,1): all EOB.
+           (t13 (encode-eobs (encode-eobs (encode-eob t12 defp 1 0 0) defp 0 1 0 16) defp 2 0 0 8))
+           (pad "00000000000000000000000000000000"))
+      (mk-vp8-frame 32 32 (cat p0 pad) (cat (be-finish t13) pad))))
+
+  ;; Verifies fused SSE2 stream3 and full YUV/scalar decode agree byte-for-byte on one UV DC s16-wraparound case.
+  (def check-hasnz-wrap-one ((base-q i64) (wrap-val i64) (sgn i64) (label str)) -> i64 (!io)
+    (check-vp8-frame-parity (build-hasnz-wrap-frame base-q wrap-val sgn) label))
+
+  ;; Encodes k..15 Y2 CAT6 tokens each of magnitude `mag` (sign 0) into bool encoder `e` using RFC 6386 band mapping.
+  (def- encode-y2-const-ac ((e BoolEnc) (defp u8-vec) (c6 u8-vec) (bands u8-vec) (k i64) (ctx i64) (mag i64)) -> BoolEnc
+    (if (fx>= k 16) e
+      (encode-y2-const-ac (encode-cat6-tok e defp 1 (u8-vec-ref bands k) ctx mag 0 c6) defp c6 bands (fx+ k 1) 2 mag)))
+
+  ;; Verifies SSE2 WHT4x4 matches exact s16 wrap (not saturation) when (dc + 15*ac + 3)>>3 = 37125 -> -28411 -> Y=0.
+  (def check-wht-s16-wrap () -> i64 (!io)
+    (let* ((defp (tbl/vp8-default-coeffs-proba))
+           (c6 (tbl/vp8-cat6-probs))
+           (bands (tbl/vp8-bands))
+           (p0 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 65 0 0 0 0 0 0 0) nil 0 0)))
+           (t0 (encode-y2-const-ac (encode-cat6-tok (be-new) defp 1 0 0 150 0 c6) defp c6 bands 1 2 150))
+           (t1 (encode-eobs (encode-eobs t0 defp 0 1 0 16) defp 2 0 0 8))
+           (pad "00000000000000000000000000000000")
+           (frame (mk-vp8-frame 16 16 (cat p0 pad) (cat (be-finish t1) pad)))
+           (r-yuv (dec-yuv-dfl frame))
+           (r-full (webp/webp-decode (riff-webp (riff-chunk "VP8 " frame)))))
+      (check (match r-yuv
+               ((res/Err _) nil)
+               ((res/Ok yuv)
+                (let ((y0 (u8-vec-ref (vd/vp8yuv-y yuv) 0)) (ref (yuv-to-rgba-op yuv)))
+                  (match r-full
+                    ((res/Err _) nil)
+                    ((res/Ok im) (and (fx= y0 0) (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))))))
+             "wht4x4 s16 wrap (37125 -> -28411 -> Y=0, not sat 32767 -> 255)")))
+
+  ;; Verifies HW VP8 bool-decoder exit un-reads 1 byte when bits==53 so 61-bit fixnum val never wraps negative on fallback.
+  ;; Frozen exact 454-byte 33x33 q=25 f=63 WebP fixture whose row-2 rollback hits bits==53 with bit-60 set in val.
+  (def check-bool-bits53-eof-parity () -> i64 (!io)
+    (let* ((b64s
+            "UklGRr4BAABXRUJQVlA4ILEBAACQAQCdASohACEAD/jAAAASziawiUUA/gyx/wEPuEVTuzsDGrWUMdrx7TCks1MObU5XTk355f8pzDQ0mdgUPskZaTM/gc8UFtPt7V//rEHb1vqs19MGFfJsDX+hvW4Gv9DR8Bj/g0fAY/4Ny1YSQeWEeBQEeBQEggP+jymL2PJmXkLYhjl3aP+a2Y0cZsrtHJLWBFnhB399I+bJdkxU0WCbLTffEw8jq2d5aXQ4xaYeeFXj8WqaQmkJ8fnNUlEj3zqUPHq8vbBMULFI3rFgv0ZoT1u7b/+C6dNPOr9C6dNPOr9C6dNPOr9BKG2P5u7YXulfN3bC90r5u7YXulfN3bBhgfsu4H+Li47jjBpdAwVOdxxg0ugYKXicNZaXE4ay1YqhqoaqGqXlnonD+DGHaJfKv42rff7b77jMMfZlTjdtda6oHl/iMH4QWMDDudLjAd4RgxR1kDoMI0UMIWwRSOQzpPHmyTdVwh+c5xn+pW84z/U13HFf1K3nGf6m/mkqgA+9b/EDGxn8fBBgMbGfx8EGAxsZ/HwQYDGx0+4zZuXtG/e9raHXuLuKEx0ewsKTD5AAAA==")
+           (wb (match (b64/base64-decode b64s) ((res/Ok s) s) ((res/Err _) ""))))
+      (check (and (fx= (len wb) 454)
+                  (match (dec-yuv-dfl (sub wb 20 (len wb)))
+                    ((res/Err _) nil)
+                    ((res/Ok yuv)
+                     (let ((ref (yuv-to-rgba-op yuv)))
+                       (match (webp/webp-decode wb)
+                         ((res/Err _) nil)
+                         ((res/Ok im)
+                          (and (fx= (u8-vec-ref (vd/vp8yuv-y yuv) 1568) 118)
+                               (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 400) 130)
+                               (fx= (u8-vec-ref (vd/vp8yuv-v yuv) 400) 134)
+                               (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref)))))))))
+             "vp8 hw bool bits==53 exit un-read parity (frozen 454B 33x33 q=25 f=63 last MB Y=118 U=130 V=134)"))))

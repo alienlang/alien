@@ -1,0 +1,100 @@
+;;; tests/game/bench_w4/cli_mods/discovery.aln -- Checkout discovery and TMPDIR for bench_w4_test.aln.
+
+(module bench_w4.cli_mods.discovery
+  (export check-discovery-and-env check-tmpdir)
+  (import bench_w4_core :as core)
+  (import sh :as sh)
+  (import str :as st)
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-cmd ctx-env ctx-mock-worker ctx-node ctx-wasm
+          has-text in-root require tool!))
+  (import bench_w4.cli_mods.mock_worker :only (mock-worker-source))
+
+  ;; ---- Checkout discovery and TMPDIR ----
+
+  ;; Verifies checkout auto-discovery: script/exe's own checkout beats cwd, plus root/sub/locale/PATH EACCES.
+  (def check-discovery-and-env ((c Ctx) (want-json str)) -> bool (!fs !fs-ro !exec)
+    (let* ((co (in-root c "fake_co"))
+           (co2 (in-root c "fake_co_cwd"))
+           (subd (cat co "/bench/games/sub"))
+           (badbin (in-root c "badbin"))
+           (badnode (cat badbin "/node"))
+           (own-elf (cat co "/bench/games/bench_w4_own"))
+           (mk-v (lambda ((ver str)) -> str
+                   (cat "import fs from 'node:fs';\n"
+                        "const [, , , , w, t, r] = process.argv;\n"
+                        "const rep = (v) => Array.from({ length: Number(r) }, () => v);\n"
+                        "fs.writeSync(1, JSON.stringify({ runtime: '" ver "', warmup: Number(w), ticks: Number(t), runs: Number(r),\n"
+                        "  alien_g1: { samples: rep(8.0), checksums: rep(100.0) }, js_g1: { samples: rep(9.0), checksums: rep(100.0) },\n"
+                        "  alien_g2: { samples: rep(10.0), checksums: rep(100.0) }, js_g2: { samples: rep(14.0), checksums: rep(100.0) } }) + '\\n');\n"))))
+      (tool! (list "mkdir" "-p" "--" subd (cat co "/build/games") (cat co2 "/bench/games") (cat co2 "/build/games") badbin))
+      (write-file (cat co "/bench/games/bench_w4.aln") "")
+      (write-file (cat co "/bench/games/bench_w4.mjs") (mock-worker-source))
+      (write-file (cat co "/build/games/bench_kernels.wasm") "stub")
+      (write-file (cat co2 "/bench/games/bench_w4.aln") "")
+      (write-file (cat co2 "/bench/games/bench_w4.mjs") (mk-v "Node v99.9.9"))
+      (write-file (cat co2 "/build/games/bench_kernels.wasm") "stub")
+      (tool! (list "cp" "--" (car (ctx-cmd c)) own-elf))
+      (write-file badnode "#!/bin/sh\nexit 0\n")
+      (tool! (list "chmod" "644" "--" badnode))
+      ;; From fake checkout root & deep subdirectory with foreign locale (LC_ALL=de_DE.UTF-8, LANGUAGE=fr).
+      (let ((r1 (sh/exec-in-dir co (list (cons "NODE_BIN" (ctx-node c)) (cons "LC_ALL" "de_DE.UTF-8") (cons "LANGUAGE" "fr"))
+                  (append (list "timeout" "-k" "2" "60") (ctx-cmd c)) ""))
+            (r2 (sh/exec-in-dir subd (list (cons "NODE_BIN" (ctx-node c)) (cons "LC_ALL" "de_DE.UTF-8"))
+                  (append (list "timeout" "-k" "2" "60") (ctx-cmd c)) ""))
+            ;; ALIEN_SCRIPT_PATH in co beats cwd checkout co2.
+            (r3 (sh/exec-in-dir co2 (list (cons "NODE_BIN" (ctx-node c))
+                                          (cons "ALIEN_SCRIPT_PATH" (cat co "/bench/games/bench_w4.aln")))
+                  (append (list "timeout" "-k" "2" "60") (ctx-cmd c)) ""))
+            ;; Compiled ELF inside co beats cwd checkout co2.
+            (r3b (sh/exec-in-dir co2 (list (cons "NODE_BIN" (ctx-node c)) (cons "ALIEN_SCRIPT_PATH" nil))
+                   (list "timeout" "-k" "2" "60" own-elf) ""))
+            (r4 (sh/exec-in-dir co (list (cons "PATH" badbin) (cons "NODE_BIN" nil))
+                  (append (list "timeout" "-k" "2" "60") (ctx-cmd c)) "")))
+        (require (and (fx= (at r1 0) 0) (equal (at r1 1) want-json)) (cat "discovery root failed: " (at r1 2)))
+        (require (and (fx= (at r2 0) 0) (equal (at r2 1) want-json)) (cat "discovery sub failed: " (at r2 2)))
+        (require (and (fx= (at r3 0) 0) (equal (at r3 1) want-json))
+          (cat "ALIEN_SCRIPT_PATH checkout must beat cwd checkout: " (at r3 1) (at r3 2)))
+        (require (and (fx= (at r3b 0) 0) (equal (at r3b 1) want-json))
+          (cat "exe own checkout must beat cwd checkout: " (at r3b 1) (at r3b 2)))
+        (require (and (fx= (at r4 0) 1) (has-text (at r4 2) "EACCES"))
+          (cat "non-executable node in PATH must fail with EACCES: " (at r4 2))))
+      (tool! (list "rm" "-rf" "--" co co2 badbin))))
+
+  ;; Runs from <root>/tmpdirs/sub with TMPDIR=value. The worker's stdout must be a file in a scratch directory directly
+  ;; below want-dir, or, when that is nil, the run must fail before the worker starts.
+  (def- tmpdir-case ((c Ctx) (value str) (want-dir (? str)) (want-json str)) -> bool (!fs !fs-ro !exec)
+    (let* ((log (in-root c "tmpdir.log"))
+           (_l (write-file log ""))
+           (r (sh/exec-in-dir (in-root c "tmpdirs/sub")
+                (append (ctx-env c) (list (cons "TMPDIR" value) (cons "W4_LOG" log)))
+                (append (list "timeout" "-k" "2" "90")
+                  (append (ctx-cmd c) (list "--engine" (in-root c "tmpdir_eng.sh") "--wasm" (ctx-wasm c)
+                                            "--worker-script" (ctx-mock-worker c)))) ""))
+           (used (read-file log)))
+      (require (if (null want-dir)
+                 (and (fx= (at r 0) 1) (equal used ""))
+                 (and (fx= (at r 0) 0) (equal (at r 1) want-json) (string-eq-at used 0 (cat want-dir "/alien-w4."))))
+        (cat "TMPDIR=" (core/excerpt value) ": rc=" (str (at r 0)) " worker output in " (core/excerpt used) " " (at r 2)))))
+
+  ;; TMPDIR is a directory, not a file path: '.', '..', trailing '/' and any byte are fine, and only the kernel limits it.
+  (def check-tmpdir ((c Ctx) (want-json str)) -> bool (!fs !fs-ro !exec)
+    (let* ((base (in-root c "tmpdirs"))
+           (sub-d (cat base "/sub"))
+           (odd (cat base "/it's a\n\"dir\" " (bytes-byte 255)))
+           (eng (in-root c "tmpdir_eng.sh")))
+      (tool! (list "mkdir" "-p" "--" sub-d odd))
+      ;; readlink looks at its own fd 3, because dash redirects its own fd 1 while it runs a command.
+      (write-file eng (cat "#!/bin/sh\nreadlink /proc/self/fd/3 3>&1 >\"$W4_LOG\"\nexec '" (ctx-node c) "' \"$@\"\n"))
+      (tool! (list "chmod" "755" "--" eng))
+      (tmpdir-case c "." sub-d want-json)
+      (tmpdir-case c ".." base want-json)
+      (tmpdir-case c (cat base "/.") base want-json)
+      (tmpdir-case c (cat base "///") base want-json)
+      (tmpdir-case c (cat "../" (sh/basename odd)) odd want-json)
+      (tmpdir-case c (cat base "/absent") nil want-json)
+      (tmpdir-case c eng nil want-json)
+      ;; Longer than PATH_MAX: refused as given, not shortened one '/' at a time (which took quadratic time).
+      (tmpdir-case c (cat base (st/repeat "/" 100000)) nil want-json)
+      (check-dir-entries sub-d nil "TMPDIR sub")
+      (check-dir-entries odd nil "TMPDIR odd")
+      (tool! (list "rm" "-rf" "--" base eng (in-root c "tmpdir.log"))))))
