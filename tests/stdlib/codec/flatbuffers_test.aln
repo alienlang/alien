@@ -264,6 +264,122 @@
                        (_ nil)))))
     (_ nil)))
 
+;; A raw single-reference table pointing at body at byte 20, independent of the builder's validation.
+(def- ref-buffer ((body str)) -> str
+  (cat (bytes-u32 12) (u16 6) (u16 8) (u16 4) (u16 0) (bytes-u32 8) (bytes-u32 4) body))
+
+;; A length-prefixed string body with an explicit terminating byte.
+(def- string-body ((s str) (term i64)) -> str (cat (bytes-u32 (len s)) s (bytes-byte term)))
+
+;; Preserve byte-string semantics used by Arrow custom metadata, including NUL and non-UTF-8 bytes.
+(def- byte-strings? ((n i64)) -> bool
+  (if (fx= n 256) t
+    (let* ((s (bytes-byte n)) (b (ref-buffer (string-body s 0)))
+           (v (ref-buffer (cat (bytes-u32 1) (bytes-u32 4) (string-body s 0))))
+           (w (cat "prefix!" b "suffix")))
+      (and (match (fb/root w 7 (fx+ 7 (len b)))
+             ((r/Ok rt) (equal (fb/get-string-capped rt 0 1) (r/Ok s))) (_ nil))
+           (match (fb/root v 0 (len v))
+             ((r/Ok rt) (match (fb/get-vector rt 0 4) ((r/Ok sp) (equal (fb/vec-string sp 0) (r/Ok s))) (_ nil))) (_ nil))
+           (match (fb/finish (fb/table-obj (list (fb/ref-slot 0 (fb/string-obj s)))))
+             ((r/Ok built) (match (fb/root built 0 (len built))
+                             ((r/Ok rt) (equal (fb/get-string rt 0) (r/Ok s))) (_ nil))) (_ nil))
+           (byte-strings? (fx+ n 1))))))
+
+;; Truncation, missing NUL, huge length and caps are checked before copying bytes outside the string body.
+(def- string-boundaries? () -> bool
+  (let ((good (ref-buffer (string-body "abc" 0)))
+        (bad-nul (ref-buffer (string-body "abc" 1))))
+    (and (match (fb/root bad-nul 0 (len bad-nul))
+           ((r/Ok rt) (equal (fb/get-string rt 0) (r/Err "fb: string without its NUL terminator"))) (_ nil))
+         (match (fb/root good 0 (fx- (len good) 1))
+           ((r/Ok rt) (equal (fb/get-string rt 0) (r/Err "fb: string length out of bounds"))) (_ nil))
+         (match (fb/root (patch32 good 20 4294967295) 0 (len good))
+           ((r/Ok rt) (equal (fb/get-string rt 0) (r/Err "fb: string length out of bounds"))) (_ nil))
+         (match (fb/root good 0 (len good))
+           ((r/Ok rt) (and (equal (fb/get-string-capped rt 0 2) (r/Err "fb: string exceeds the byte budget"))
+                           (equal (fb/get-string-capped rt 0 -1) (r/Err "fb: string exceeds the byte budget")))) (_ nil)))))
+
+;; Compare a bounded range of valid and invalid indices against independent extent arithmetic.
+(def- span-small-indices? ((sp fb/Span) (i i64)) -> bool
+  (or (fx= i 65)
+      (and (fx= (fb/vec-at sp i)
+                 (if (and (fx>= i 0) (fx< i (fb/span-count sp)))
+                   (fx+ (fb/span-pos sp) (fx* i (fb/span-width sp))) -1))
+           (span-small-indices? sp (fx+ i 1)))))
+
+;; Index arithmetic never runs on negative, one-past, empty, or huge indices that could wrap the product.
+(def- span-indices? ((sp fb/Span)) -> bool
+  (and (span-small-indices? sp -64)
+       (fx= (fb/vec-at sp -1) -1) (fx= (fb/vec-at sp -1152921504606846976) -1)
+       (fx= (fb/vec-at sp (fb/span-count sp)) -1)
+       (fx= (fb/vec-at sp 1152921504606846975) -1) (fx= (fb/vec-at sp 576460752303423488) -1)
+       (fx= (fb/vec-at sp 288230376151711744) -1)
+       (r/err-p (fb/vec-table sp -1)) (r/err-p (fb/vec-string sp (fb/span-count sp)))
+       (r/err-p (fb/vec-table sp 1152921504606846975))
+       (if (fx= (fb/span-count sp) 0) (fx= (fb/vec-at sp 0) -1)
+         (and (fx= (fb/vec-at sp 0) (fb/span-pos sp))
+              (fx= (fb/vec-at sp (fx- (fb/span-count sp) 1))
+                   (fx+ (fb/span-pos sp) (fx* (fx- (fb/span-count sp) 1) (fb/span-width sp))))))))
+
+;; Odd-width vectors, scalar vectors, reference vectors, and absent vectors obey the same index contract.
+(def- vector-boundaries? () -> bool
+  (match (fb/finish (fb/table-obj (list (fb/ref-slot 0 (fb/vec-i32 (list 1 2)))
+                                       (fb/ref-slot 1 (fb/vec-raw 3 1 2 "abcdef"))
+                                       (fb/ref-slot 2 (fb/refs-obj (list (fb/string-obj "x")))))))
+    ((r/Ok b)
+     (match (fb/root (cat "prefix!" b "suffix") 7 (fx+ 7 (len b)))
+       ((r/Ok rt)
+        (and (match (fb/get-vector rt 0 4) ((r/Ok sp) (span-indices? sp)) (_ nil))
+             (match (fb/get-vector rt 1 3) ((r/Ok sp) (span-indices? sp)) (_ nil))
+             (match (fb/get-vector rt 2 4) ((r/Ok sp) (span-indices? sp)) (_ nil))
+             (match (fb/get-vector rt 3 8) ((r/Ok sp) (span-indices? sp)) (_ nil)))) (_ nil))) (_ nil)))
+
+;; Presence cannot bless a field in the header, one-past the table, or beyond its extent.
+(def- field-presence? () -> bool
+  (let ((b (spec-buffer)))
+    (and (match (fb/root (patch16 b 8 2) 0 20)
+           ((r/Ok rt) (and (not (fb/has? rt 0)) (r/err-p (fb/get-u8 rt 0 0)))) (_ nil))
+         (match (fb/root (patch16 b 8 8) 0 20)
+           ((r/Ok rt) (and (not (fb/has? rt 0)) (r/err-p (fb/get-u8 rt 0 0)))) (_ nil))
+         (match (fb/root (patch16 b 8 65535) 0 20)
+           ((r/Ok rt) (and (not (fb/has? rt 0)) (r/err-p (fb/get-u8 rt 0 0)))) (_ nil))
+         (match (fb/root (patch16 b 8 7) 0 20)
+           ((r/Ok rt) (and (fb/has? rt 0) (r/ok-p (fb/get-u8 rt 0 0)) (r/err-p (fb/get-i32 rt 0 0)))) (_ nil))
+         (match (fb/root (patch16 b 8 0) 0 20)
+           ((r/Ok rt) (and (not (fb/has? rt 0)) (not (fb/has? rt -1))
+                           (not (fb/has? rt 1152921504606846975)))) (_ nil)))))
+
+;; Exhaust every u16 field offset against the independent 8-byte table extent, including absent offset zero.
+(def- field-offsets? ((off i64)) -> bool
+  (if (fx= off 65536)
+    t
+    (let ((b (patch16 (spec-buffer) 8 off))
+          (want (and (fx>= off 4) (fx< off 8))))
+      (and
+        (match (fb/root b 0 20)
+          ((r/Ok rt)
+            (and (equal (fb/has? rt 0) want)
+              (cond
+                ((fx= off 0) (equal (fb/get-u8 rt 0 99) (r/Ok 99)))
+                (want
+                 (equal (fb/get-u8 rt 0 99) (r/Ok (byte b (fx+ 12 off)))))
+                (t (r/err-p (fb/get-u8 rt 0 99))))))
+          (_ nil))
+        (field-offsets? (fx+ off 1))))))
+
+;; A negative soffset may legitimately share a later vtable; signed extremes still cannot escape the window.
+(def- signed-vtables? () -> bool
+  (let ((b (cat (bytes-u32 12) (bytes-u64 0) (bytes-u32 -8) (bytes-u32 42) (u16 6) (u16 8) (u16 4))))
+    (and (match (fb/root b 0 (len b))
+           ((r/Ok rt) (and (fx= (fb/table-vt rt) 20) (fb/has? rt 0) (fx= (ok-i64 (fb/get-i32 rt 0 0)) 42))) (_ nil))
+         (err? (fb/root (patch32 b 12 2147483648) 0 (len b)))
+         (err? (fb/root (patch32 b 12 2147483647) 0 (len b)))
+         (err? (fb/root (patch32 b 12 0) 0 (len b)))
+         (err? (fb/root (patch16 b 20 3) 0 (len b)))
+         (err? (fb/root (patch16 b 20 5) 0 (len b)))
+         (err? (fb/root (patch16 b 22 3) 0 (len b))))))
+
 ;; Runs every check.
 (def main () -> str
   (cond
@@ -274,6 +390,12 @@
     ((not (unset-union?)) "FAIL: NONE union carries a value reference")
     ((not (hostile?)) "FAIL: hostile tables")
     ((not (hostile-refs?)) "FAIL: hostile references")
+    ((not (byte-strings? 0)) "FAIL: byte-string compatibility")
+    ((not (string-boundaries?)) "FAIL: string boundaries")
+    ((not (vector-boundaries?)) "FAIL: vector indices")
+    ((not (field-presence?)) "FAIL: field presence")
+    ((not (field-offsets? 0)) "FAIL: exhaustive field offsets")
+    ((not (signed-vtables?)) "FAIL: signed vtables")
     ((not (match (fb/finish (vector-obj)) ((r/Ok b) (truncation? b (len b))) (_ nil))) "FAIL: truncation sweep")
     ((not (cyclic?)) "FAIL: cyclic reference")
     ((not (builder-errors?)) "FAIL: builder refusals")

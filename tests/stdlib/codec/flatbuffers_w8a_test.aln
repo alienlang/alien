@@ -188,7 +188,7 @@
                (let ((spe-bad (forge-put spe 5 1)))
                  (and (fx= (fb/span-pos spe) 24)
                       (fx= (fb/span-count spe) 0)
-                      (fx= (fb/vec-at spe 0) 24)
+                      (fx= (fb/vec-at spe 0) -1)
                       (fx= (fb/vec-at spe-bad 0) -1))))
               (_ nil)))
            (_ nil))
@@ -198,7 +198,7 @@
               ((r/Ok spe2)
                (and (fx= (fb/span-pos spe2) 31)
                     (fx= (fb/span-count spe2) 0)
-                    (fx= (fb/vec-at spe2 0) 31)))
+                    (fx= (fb/vec-at spe2 0) -1)))
               (_ nil)))
            (_ nil)))))
 
@@ -326,7 +326,7 @@
                                 (_ nil))))
               (and sp-off-ok
                    (fx= (fb/span-count sp-empty) 0)
-                   (fx= (fb/vec-at sp-empty 0) 0)
+                   (fx= (fb/vec-at sp-empty 0) -1)
                    (fx= (fb/vec-at fs-src-copy 0) (fb/span-pos sp0))
                    (fx= (fb/vec-at fs-w-narrow 0) -1)
                    (fx= (fb/vec-at fs-hi-widen 0) -1)
