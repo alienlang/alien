@@ -654,12 +654,14 @@ int main(void) {
 ")
 
 ;; Run the iterative matcher against the production arena and hash table allocator.
-(def- matcher ((args (list str)) (dir str) (obj str) (san (list str)) (target str)) -> i64 (!io !exec !fs)
+(def- matcher ((args (list str)) (opt str) (dir str) (obj str) (san (list str)) (target str)) -> i64 (!io !exec !fs)
   (let ((src (cat dir "/matcher.c")) (bin (cat dir "/matcher"))
-        (gc (gc-flag target)))
+        (core (cat dir "/matcher_core.o")) (gc (gc-flag target)))
     (write-file src (matcher-driver))
+    (run (list "build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir"
+               "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core) 0)
     (run (append args (append san (list "-ffunction-sections" "-fdata-sections" gc src
-                                        "ext/touch/core/am_runtime.c" obj "-o" bin))) 0)
+                                        "ext/touch/core/am_runtime.c" obj core "-o" bin))) 0)
     (run (list bin) 0)
     (print "[PASS] reconcile production matcher: depth, nested scratch, fuel, unmatched subtrees") 0))
 
@@ -689,7 +691,7 @@ int main(void) {
           (s2 (if (null vg) (skip (cat "reconcile " opt " Valgrind") "valgrind")
                 (progn (run (list vg "--quiet" "--leak-check=full" "--error-exitcode=99" bin) 0)
                        (print (cat "[PASS] reconcile " opt " Valgrind")) 0))))
-      (+ s1 s2 (matcher args dir obj san target) (check-so cc opt dir obj target)))))
+      (+ s1 s2 (matcher args opt dir obj san target) (check-so cc opt dir obj target)))))
 
 ;; Run the C-dependent checks against the objects audited for this optimization level.
 (def- c-suite ((cc str) (opt str) (dir str) (target str)) -> i64 (!io !exec !fs !fs-ro)

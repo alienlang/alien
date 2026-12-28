@@ -77,10 +77,9 @@
 (def- mutations () -> (list (tuple str str i64 str str))
   (list
     (vec "wrong effects rejection" "release" 0 "(return -17)" "(return -1)")
-    (vec "truncated commit token" "release" 0 "((= op 2) (!= x (ptr-load-u64 a 24406)))"
-         "((= op 2) (!= (bit-and x 4294967295) (bit-and (ptr-load-u64 a 24406) 4294967295)))")
-    (vec "wrapping delta length" "dev" 0 "(u> (+ x y) (ptr-load-u32 b 4))"
-         "(u> (bit-and (+ x y) 4294967295) (ptr-load-u32 b 4))")
+    (vec "truncated commit token" "release" 0 "(!= x (ptr-load-u64 a 24406))"
+         "(!= (if (= op 2) (bit-and (bit-xor x (ptr-load-u64 a 24406)) 4294967295) (bit-xor x (ptr-load-u64 a 24406))) 0)")
+    (vec "wrapping delta length" "dev" 0 "(u> (+ x y) events)" "(u> (bit-and (+ x y) 4294967295) events)")
     (vec "wrong pending flags" "release" 0 "(shl (- 3 rc) 32)" "(shl (- 4 rc) 32)")
     (vec "exclusive list maximum" "release" 0 "(u<= count 4096)" "(u< count 4096)")
     (vec "wrong handle generation shift" "release" 0 "(shl gen 16)" "(shl gen 15)")
@@ -96,23 +95,16 @@
     (vec "wrong animation slot passed to encoder" "release" 2 "am_wasm_s_handle(h.slot, h.generation)"
          "am_wasm_s_handle(0, h.generation)")
     (vec "shifted window overscan" "release" 2 "viewport_h_q4, overscan, win" "viewport_h_q4, overscan + 1U, win")
-    (vec "measures admitted during patch" "release" 0 "0x0502040518100805" "0x0502040518101805")
-    (vec "delta admitted without code" "dev" 0 "0x1e1e0504" "0x1e1e0506")
-    (vec "stream feed denied during patch" "release" 0 "0x1e1e0504" "0x0e1e0504")
-    (vec "abort reason three passed to core" "release" 0 "(u> y 2)" "(u> y 3)")
-    (vec "step rejects exact capacity" "dev" 0
-         "((or (= op 0) (= op 10)) (u> x (ptr-load-u32 b 4)))"
-         "((= op 0) (u>= x (ptr-load-u32 b 4)))
-           ((= op 10) (u> x (ptr-load-u32 b 4)))")
-    (vec "step accepts one byte past capacity" "dev" 0
-         "((or (= op 0) (= op 10)) (u> x (ptr-load-u32 b 4)))"
-         "((= op 0) (u> x (+ 1 (ptr-load-u32 b 4))))
-           ((= op 10) (u> x (ptr-load-u32 b 4)))")
+    (vec "measures admitted during patch" "release" 0 "0xf78a428885c4105" "0xf78a428885c4305")
+    (vec "delta admitted without code" "dev" 0 "0xf78a428885c4105" "0xf78a628885c4105")
+    (vec "stream feed denied during patch" "release" 0 "0xf78a428885c4105" "0x778a428885c4105")
+    (vec "abort reason three passed to core" "release" 0 "(u> (- y 1) 1)" "(u> (- y 1) 2)")
+    (vec "step rejects exact capacity" "dev" 0 "(or (u> x events) (and (= op 11)" "(or (if (= op 0) (u>= x events) (u> x events)) (and (= op 11)")
+    (vec "step accepts one byte past capacity" "dev" 0 "(or (u> x events) (and (= op 11)" "(or (if (= op 0) (u> x (+ events 1)) (u> x events)) (and (= op 11)")
     (vec "live reload runs plain reload" "dev" 2
          "reload_turn(bc_len, vp_len, true, flags)" "reload_turn(bc_len, vp_len, false, flags)")
-    (vec "delta rejects exact capacity" "dev" 0 "(u> (+ x y) (ptr-load-u32 b 4))" "(u>= (+ x y) (ptr-load-u32 b 4))")
-    (vec "delta accepts one byte past capacity" "dev" 0
-         "(u> (+ x y) (ptr-load-u32 b 4))" "(u> (+ x y) (+ 1 (ptr-load-u32 b 4)))")
+    (vec "delta rejects exact capacity" "dev" 0 "(u> (+ x y) events)" "(u>= (+ x y) events)")
+    (vec "delta accepts one byte past capacity" "dev" 0 "(u> (+ x y) events)" "(u> (+ x y) (+ 1 events))")
     (vec "measure-pending turn omitted from tape" "dev" 0 "(and (!= rc 1) (!= rc 2))" "(!= rc 2)")
     (vec "tape rejects exact capacity" "dev" 0 "(u> n 65536)" "(u>= n 65536)")
     (vec "tape accepts one byte past capacity" "dev" 0 "(u> n 65536)" "(u> n 65537)")

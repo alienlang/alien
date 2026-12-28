@@ -41,7 +41,11 @@
     (t (list "am_core_s_rd_le" "am_core_s_wr_le" "am_core_s_utf8_at" "am_core_s_prop_i32_valid"
              "am_core_s_ambp_present" "am_core_s_ambp_list_win" "am_core_s_ambp_next_op"
              "am_core_s_wire_op" "am_core_s_sd_expr" "am_core_s_prim_sticky" "am_core_s_prim_pull"
-             "am_core_s_prim_anchor" "am_core_s_prim_sheet" "am_core_s_prim_swipe" "am_core_s_vp_admit"))))
+             "am_core_s_prim_anchor" "am_core_s_prim_sheet" "am_core_s_prim_swipe" "am_core_s_vp_admit"
+             "am_core_s_batch_route" "am_core_s_async" "am_core_s_table_cap"
+             "am_core_s_measure_replies" "am_core_s_turn_begin" "am_core_s_turn_guard"
+             "am_core_s_turn_commit" "am_core_s_turn_finish" "am_core_s_scroll_candidate" "am_core_s_scroll_window"
+             "am_core_s_event_route"))))
 
 ;; Each expected symbol must set its own bit exactly once.
 (def- expected-leaf-mask ((kind i64)) -> i64
@@ -1080,7 +1084,7 @@
     (vec "(bit-xor b (load-u64 env (offsetof TurnEnv safe_top)))" "0" 2)
     (vec "(u> (- scale 16) 112)" "(u> (- scale 16) 113)" 2)
     (vec "(u> (- scale 16) 112)" "(u> scale 128)" 2)
-    (vec "0xe0000000e0000000" "0xe000000080000000" 2)
+    (vec "(bit-or c d)) 0xe0000000e0000000" "(bit-or c d)) 0xe000000080000000" 2)
     (vec "(bit-or (bit-or a b) (bit-or c d)) 0x" "(bit-or a b) 0x" 2)
     (vec "(if (!= rc 0) (return rc))\n    (if (or (< gen now) (and (= gen now) (!= new 0))) (return -15))"
          "(if (or (< gen now) (and (= gen now) (!= new 0))) (return -15))\n    (if (!= rc 0) (return rc))" 2)
