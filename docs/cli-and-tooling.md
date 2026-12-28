@@ -3206,8 +3206,8 @@ All major subsystem and formal-verification runners support parallel execution a
     steps inside Lean), standard axioms only).
   - **Parallelism & Tier Knobs:** `make games-site` builds `build/games-site/` directly for local preview or static Pages deployment; companion scripts [`tools/scripts/alien-games.aln`](../tools/scripts/alien-games.aln) and [`tools/scripts/games/emit-game-sfx.aln`](../tools/scripts/games/emit-game-sfx.aln) provide CLI packaging and Wasm SFX generation.
 - **`make test-dw`:**
-  - **Runner / Behavior:** `tests/run_pkg_test.aln dw` (AlienDW warehouse + loopback `dw.dist_net` suite)
-  - **Parallelism & Tier Knobs:** `PKG_TEST_FAST=1`
+  - **Runner / Behavior:** `tests/run_pkg_test.aln dw` (AlienDW warehouse + loopback `dw.dist_net` suite), its seven sub-suites in parallel, then the open-format interop test
+  - **Parallelism & Tier Knobs:** `DW_TEST_JOBS=4` (`1..64`; `1` runs the sub-suites serially), `PKG_TEST_FAST=1`. The target sets `PKG_TEST_SECTION_TIMEOUT=2400`, the limit in seconds for each sub-suite of a parallel run; the runner accepts `1..3600` and uses its default of `1500`, as `make test-lib` does, when the variable is unset or invalid.
 - **`make test-dw-stream`:**
   - **Runner / Behavior:** [Native ALDW streaming C ABI](dw.md#live-aldw-batch-streaming): CPU validation and live CUDA parity and throughput on supported devices
   - **Parallelism & Tier Knobs:** `CC`
