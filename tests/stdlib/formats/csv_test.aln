@@ -76,6 +76,11 @@
       (err-has (csv/csv-parse-opts src (csv/csvopts-with-max-cols o 1)) "max-cols")
       (ok-is (csv/csv-parse-opts src (csv/csvopts-with-max-cells o 4)) rows)
       (err-has (csv/csv-parse-opts src (csv/csvopts-with-max-cells o 3)) "max-cells")
+      (ok-is (csv/csv-parse-opts "1234567,\"x\"\n" (csv/csvopts-with-max-field-bytes o 7)) (vec (vec "1234567" "x")))
+      (err-has (csv/csv-parse-opts "1234567,\"x\"\n" (csv/csvopts-with-max-field-bytes o 6)) "max-field-bytes")
+      (ok-is (csv/csv-parse-opts "\"x\",1,2,3,4,5,6,7\n" (csv/csvopts-with-max-cols o 8))
+        (vec (vec "x" "1" "2" "3" "4" "5" "6" "7")))
+      (err-has (csv/csv-parse-opts "\"x\",1,2,3,4,5,6,7\n" (csv/csvopts-with-max-cols o 7)) "max-cols")
       (ok-is (csv/csv-parse-opts "abc,\"a\"\"b\"" f3) (vec (vec "abc" "a\"b")))
       (err-has (csv/csv-parse-opts "abcd" f3) "max-field-bytes")
       (err-has (csv/csv-parse-opts "\"a\"\"bc\"" f3) "max-field-bytes")
@@ -928,6 +933,75 @@
                  (match (csv/csvstats-min st) ((res/Some (csv/CsvInteger x)) (= (csv/csvint-value x) -999)) (_ nil))
                  (match (csv/csvstats-max st) ((res/Some (csv/CsvInteger x)) (= (csv/csvint-value x) -10)) (_ nil))))))))))
 
+;; Independent byte-at-a-time RFC 4180 reader that emits the flat US/RS encoding, or "!" for any syntax error. Modes: 0 cell
+;; start, 1 bare cell, 2 inside quotes, 3 after a quote inside quotes, 4 record start.
+(def- slow-flat ((s str) (i i64) (n i64) (m i64) (out !strbuf)) -> str
+  (if (fx= i n)
+    (cond ((fx= m 2) "!") ((fx= m 4) (strbuf-to-str out)) (t (strbuf-to-str (strbuf-push-u16! out 7711))))
+    (let* ((b (byte s i)) (j (fx+ i 1)))
+      (cond
+        ((fx= m 2) (if (fx= b 34) (slow-flat s j n 3 out) (slow-flat s j n 2 (strbuf-push-byte! out b))))
+        ((and (fx= m 3) (fx= b 34)) (slow-flat s j n 2 (strbuf-push-byte! out 34)))
+        ((fx= b 44) (slow-flat s j n 0 (strbuf-push-byte! out 31)))
+        ((or (fx= b 10) (fx= b 13))
+         (slow-flat s (if (and (fx= b 13) (fx< j n) (fx= (byte s j) 10)) (fx+ j 1) j) n 4 (strbuf-push-u16! out 7711)))
+        ((fx= m 3) "!")
+        ((fx= b 34) (if (or (fx= m 0) (fx= m 4)) (slow-flat s j n 2 out) "!"))
+        (t (slow-flat s j n 1 (strbuf-push-byte! out b)))))))
+
+;; Encode parsed rows like slow-flat.
+(def- rows-flat ((rows (vec (vec str))) (r i64) (c i64) (out !strbuf)) -> str
+  (cond
+    ((fx= r (len rows)) (strbuf-to-str out))
+    ((fx= c (len (at rows r))) (rows-flat rows (fx+ r 1) 0 (strbuf-push-byte! out 30)))
+    (t (rows-flat rows r (fx+ c 1) (strbuf-push-byte! (strbuf-push-str! out (at (at rows r) c)) 31)))))
+
+;; Check both parsers, and the formatted flat table, against slow-flat for one document.
+(def- matches-slow? ((s str) (o csv/CsvOpts)) -> bool
+  (let ((want (slow-flat s 0 (len s) 4 (strbuf-new 64))))
+    (match (csv/csv-parse-opts s o)
+      ((res/Err _) (and (equal want "!") (match (csv/csv-parse-flat-opts s o) ((res/Err _) t) ((res/Ok _) nil))))
+      ((res/Ok rows)
+       (and (equal want (rows-flat rows 0 0 (strbuf-new 64)))
+            (match (csv/csv-parse-flat-opts s o)
+              ((res/Err _) nil)
+              ((res/Ok ft)
+               (and (equal want (csv/csvflat-data-str ft))
+                    (equal (csv/csv-flat-format-finish ft o (strbuf-new 64)) (csv/csv-format-opts rows o))))))))))
+
+;; Spell k in base 6 over the syntax bytes and two content bytes.
+(def- syntax-doc ((k i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (syntax-doc (fx/ k 6) (fx- n 1) (strbuf-push-byte! out (byte "a,\"\n\r\t" (mod k 6))))))
+
+;; Compare every five-byte document with slow-flat, alone and with enough text around it to reach the word-at-a-time paths.
+(def- syntax-sweep ((k i64) (o csv/CsvOpts)) -> bool
+  (or (fx= k 7776)
+      (let ((s (syntax-doc k 5 (strbuf-new 8))))
+        (and (matches-slow? s o) (matches-slow? (cat s "bcdefgh,ij\r\nklmnopqr,,\n") o) (syntax-sweep (fx+ k 1) o)))))
+
+;; Put a quoted cell of k letters, an escaped quote and n - k letters at the end of the input and before more text, with the field
+;; limit just at and just below its length.
+(def- quoted-length-ok? ((k i64) (n i64) (o csv/CsvOpts)) -> bool
+  (let* ((a (repeat-csv-fixture "a" k)) (b (repeat-csv-fixture "b" (fx- n k))) (cell (cat a "\"" b)) (doc (cat "\"" a "\"\"" b "\""))
+         (fits (csv/csvopts-with-max-field-bytes o (fx+ n 1))) (tight (csv/csvopts-with-max-field-bytes o n)) (more (cat doc ",tail text\r\n")))
+    (and (ok-is (csv/csv-parse-opts doc fits) (vec (vec cell))) (err-has (csv/csv-parse-opts doc tight) "max-field-bytes")
+         (or (fx< n 9) (ok-is (csv/csv-parse-opts more fits) (vec (vec cell "tail text")))) (err-has (csv/csv-parse-opts more tight) "max-field-bytes")
+         (err-has (csv/csv-parse-opts (sub doc 0 (fx+ n 3)) fits) "unclosed")
+         (let ((plain (cat a b "z")))
+           (and (ok-is (csv/csv-parse-opts (cat "\"" plain "\"") fits) (vec (vec plain))) (err-has (csv/csv-parse-opts (cat "\"" plain "\"") tight) "max-field-bytes"))))))
+
+;; Check a delimiter or quote byte above 127, which the ASCII word test cannot find, in short and long cells.
+(def- high-byte-tests ((o csv/CsvOpts)) -> bool
+  (let* ((s (bytes-byte 200)) (q (bytes-byte 255)) (so (csv/csvopts-with-delimiter o s)) (qo (csv/csvopts-with-quote-byte o q)) (long "abcdefghijklmnop") (e (cat (bytes-byte 195) (bytes-byte 169))))
+    (and (ok-is (csv/csv-parse-opts (cat e s e s e e e e s e "\r\n") so) (vec (vec e e (cat e e e e) e))) (ok-is (csv/csv-parse-opts (cat "a" s "b" s long s "\"c\"\r\n" long s "d") so) (vec (vec "a" "b" long "c") (vec long "d")))
+         (ok-is (csv/csv-parse-opts (cat "a," q "b,c" q "," long ",d\r\n" q long q ",e") qo) (vec (vec "a" "b,c" long "d") (vec long "e")))
+         (err-has (csv/csv-parse-opts (cat "ab" q "cdefghijk,l") qo) "stray quote"))))
+
+;; Check quoted-length-ok? for every split of every length through n.
+(def- quoted-lengths-ok? ((k i64) (n i64) (o csv/CsvOpts)) -> bool
+  (cond ((fx< n 0) t) ((fx> k n) (quoted-lengths-ok? 0 (fx- n 1) o)) (t (and (quoted-length-ok? k n o) (quoted-lengths-ok? (fx+ k 1) n o)))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -949,5 +1023,8 @@
       ((not (flat-format-ceiling-tests o)) "FAIL: csv-flat-format-finish ceilings")
       ((not (flat-format-edge-parity-tests o)) "FAIL: csv-flat-format-finish edge parity")
       ((not (flat-open-addr-and-stats-tests o)) "FAIL: csv-flat open-addr and stats regressions")
+      ((not (high-byte-tests o)) "FAIL: delimiter or quote above 127")
+      ((not (quoted-lengths-ok? 0 42 o)) "FAIL: quoted cell lengths and field limits")
+      ((not (syntax-sweep 0 (csv/csvopts-with-crlf o nil))) "FAIL: exhaustive five-byte syntax sweep")
       ((not (wasm-stack-tests o)) "FAIL: Wasm32 --wasm-no-tail-call stack safety")
       (t "ALL_TESTS_PASSED"))))

@@ -432,6 +432,57 @@
            (err-has (xml/xml-parse-ns doc-cde) "]]>")
            (swar16-xml-len-ok? (fx+ k 1))))))
 
+;; Spell attributes p:k0 to p:k(n-1).
+(def- num-attrs ((p str) (i i64) (n i64)) -> str
+  (if (fx= i n) "" (cat " " p "k" (str i) "='" (str i) "'" (num-attrs p (fx+ i 1) n))))
+
+;; Spell attributes named by 1 to n repeated letters, whose first, middle and last bytes are all equal.
+(def- run-attrs ((p str) (i i64) (n i64)) -> str
+  (if (fx> i n) "" (cat " " p (repeat-str "a" i) "=''" (run-attrs p (fx+ i 1) n))))
+
+;; Parse an element whose prefixed attributes ps are followed by extra, with p and q bound to one URI.
+(def- parse-aliased ((ps str) (extra str)) -> (res/Result xml/XmlNsElem str)
+  (xml/xml-parse-ns (cat "<a xmlns:p='u' xmlns:q='u' xmlns:r='v'><b" ps " " extra "/></a>")))
+
+;; For n distinct attributes, check acceptance, a repeat of the first and last name, and which of a repeat and a syntax error wins.
+(def- repeat-attr-ok? ((n i64)) -> bool
+  (let* ((as (num-attrs "" 0 n)) (ps (num-attrs "p:" 0 n)) (dup "duplicate attribute") (last (cat "k" (str (fx- n 1)) "='x'")))
+    (and (match (xml/xml-parse (cat "<a" as "/>")) ((res/Ok d) (fx= (len (xml/xml-attrs (xml/xmldoc-root d))) n)) ((res/Err _) nil))
+         (err-has (xml/xml-parse (cat "<a" as " k0='x'/>")) dup)
+         (err-has (xml/xml-parse (cat "<a" as " " last "/>")) dup)
+         (err-has (xml/xml-parse (cat "<a" as " k0='x' z=1/>")) dup)
+         (err-has (xml/xml-parse (cat "<a" as " z=1 k0='x'/>")) "expected quoted")
+         (match (parse-aliased ps "r:k0='x'") ((res/Ok _) t) ((res/Err _) nil))
+         (err-has (parse-aliased ps "p:k0='x'") dup)
+         (err-has (parse-aliased ps "q:k0='x'") "duplicate expanded attribute")
+         (err-has (parse-aliased ps (cat "q:" last " s:z='1'")) "duplicate expanded attribute")
+         (err-has (parse-aliased ps "s:z='1' q:k0='x'") "undeclared"))))
+
+;; Check that one-pass namespace parsing equals parsing and then resolving, for text that leaves the interned path part way.
+(def- ns-same? ((s str)) -> bool
+  (match (xml/xml-parse s) ((res/Err _) nil) ((res/Ok doc) (equal (xml/xml-parse-ns s) (xml/xml-resolve-ns doc)))))
+
+;; Check repeat-attr-ok? for each count.
+(def- all-counts-ok? ((ns (list i64))) -> bool (or (null ns) (and (repeat-attr-ok? (car ns)) (all-counts-ok? (cdr ns)))))
+
+;; Place each irregular child first, in the middle, late, and alone among regular rows of a large document.
+(def- all-odd-ok? ((xs (list str)) (head str) (row str)) -> bool
+  (or (null xs)
+      (let ((x (car xs)) (rows (repeat-str row 40)))
+        (and (ns-same? (cat head x rows "</d>")) (ns-same? (cat head (repeat-str row 9) x rows x "</d>"))
+             (ns-same? (cat head rows x (repeat-str row 3) "</d>")) (ns-same? (cat head (repeat-str x 200) "</d>"))
+             (all-odd-ok? (cdr xs) head row)))))
+
+;; Cover attribute counts around each duplicate-check strategy and the exits from the interned namespace path.
+(def- repeat-and-handoff-tests () -> bool
+  (and (all-counts-ok? (list 1 2 5 7 8 9 11 12 13 15 16 17 25 40 120 249))
+       (match (parse-aliased (run-attrs "p:" 1 60) (run-attrs "" 1 60)) ((res/Ok _) t) ((res/Err _) nil))
+       (err-has (parse-aliased (run-attrs "p:" 1 60) "q:aaaaaaaaaaaaaaaaaa=''") "duplicate expanded attribute")
+       (err-has (parse-aliased (run-attrs "" 1 60) "aaaaaaaaaaaaaaaaaa=''") "duplicate attribute")
+       (err-has (parse-aliased "" "p:=''") "invalid namespace-qualified name")
+       (all-odd-ok? (list "text" "<!-- c -->" "<p:q p:a='1'/>" "<e>a &amp; b</e>" "<e><![CDATA[x]]></e>" "<g><g><g>t<h/>u</g></g></g>" "<z xmlns='w'><y/></z>" "<?go x?>")
+         "<d xmlns='u' xmlns:p='v'>" "\n  <r a='1' b='2' c='3'><n>x</n><v u='m'>5</v></r>")))
+
 ;; Return a distinct failing group to keep the pure suite easy to diagnose.
 (def main () -> str
   (cond ((not (dom-tests)) "FAIL: XML DOM and canonical spelling")
@@ -445,5 +496,6 @@
     ((not (format-limit-tests)) "FAIL: XML serializer preflight")
     ((not (wasm-stack-tests)) "FAIL: XML Wasm32 --wasm-no-tail-call depth-256 stack safety")
     ((not (fast-path-ns-entity-tests)) "FAIL: XML fast-path entity/CDATA/namespace edge cases")
+    ((not (repeat-and-handoff-tests)) "FAIL: XML repeated attributes or namespace path handoff")
     ((not (swar16-xml-len-ok? 0)) "FAIL: XML SWAR16 0..33B boundary & control/UTF-8 regressions")
     (t "ALL_TESTS_PASSED")))
