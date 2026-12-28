@@ -1,0 +1,154 @@
+;;; tests/media/jni_fault_mods/support.aln -- Context layout, local references and buffer
+;;; ownership for jni_fault_driver.aln: the counters both models share, the exception and bounds
+;;; checks every JNI call goes through, and the table that tracks each outstanding buffer.
+
+(module jni_fault_mods.support
+  (import jni_paths)
+  (export o-pending o-unchecked o-refs o-live-refs o-blocks o-profile o-exact o-data-len o-ints-len o-preview two31
+          arg-data arg-ints enter ref-slot ref-index live-ref-p need-ref need-range ref-result void-result ints-text
+          span-sum ctext fill-seq small k-image k-buffer k-meta k-heap block-size track block-of span-live-p release
+          live-blocks)
+
+  ;; Context block: +0 function table (so the block is the JNIEnv), then the counters below and those of jni_paths.aln, the
+  ;; function table at 8192, the SDK buffers at 12288, the SDK error text at 12800, the reference table at 13312 and the
+  ;; buffer table at 14336.
+  (def o-pending () -> i64 8)
+  (def o-unchecked () -> i64 16)
+  (def o-refs () -> i64 40)
+  (def o-live-refs () -> i64 48)
+  (def o-blocks () -> i64 56)
+  (def o-profile () -> i64 88)
+  (def o-exact () -> i64 96)
+  (def o-data-len () -> i64 104)
+  (def o-ints-len () -> i64 112)
+  ;; Requested preview bit for the extended thumbnail entry, or -1 for other entries.
+  (def o-preview () -> i64 120)
+  (def two31 () -> i64 2147483648)
+  ;; Java references handed out by the model start here. The three arguments below are caller-owned references.
+  (def- ref-base () -> i64 4096)
+  (def arg-data () -> i64 16)
+  (def arg-ints () -> i64 32)
+
+  ;; Checks the rules for a JNI call that is not allowed while an exception is pending or unchecked.
+  (def enter ((c int) (name str)) -> i64 !ffi
+    (progn
+      (if (fx= (g c (o-pending)) 1) (bad c (cat name " with a pending exception")) nil)
+      (if (fx> (g c (o-unchecked)) 0) (bad c (cat name " before ExceptionCheck")) nil)
+      (s! c (o-unchecked) 1)))
+
+  ;; Table word of reference k: 0 once deleted, else 1 plus the array length (0 for a class).
+  (def ref-slot ((k i64)) -> i64 (fx+ 13312 (fx* 8 k)))
+
+  ;; Creates a live local reference to an array of n elements.
+  (def- new-ref ((c int) (n i64)) -> i64 !ffi
+    (let ((k (g c (o-refs))))
+      (if (fx>= k 128) (error "jni_fault: too many references") nil)
+      (s! c (ref-slot k) (fx+ n 1))
+      (s! c (o-refs) (fx+ k 1))
+      (add! c (o-live-refs) 1)
+      (fx+ (ref-base) k)))
+
+  ;; Index of a reference made on this path, or -1.
+  (def ref-index ((c int) (r int)) -> i64 !ffi
+    (if (and (fixnump r)
+          (fx>= r (ref-base))
+          (fx< r (fx+ (ref-base) (g c (o-refs)))))
+      (fx- r (ref-base))
+      -1))
+
+  ;; True for a caller-owned argument or a live reference of this path.
+  (def live-ref-p ((c int) (r int)) -> bool !ffi
+    (or (= r (arg-data)) (= r (arg-ints))
+        (let ((k (ref-index c r))) (and (fx>= k 0) (fx> (g c (ref-slot k)) 0)))))
+
+  ;; Fails the path when a call uses NULL or a deleted reference.
+  (def need-ref ((c int) (r int)) -> i64 !ffi
+    (if (live-ref-p c r) 0 (bad c "dead reference")))
+
+  ;; Fails the path when elements off..off+n-1 are not all inside array r. A caller's array has length 0 until the bridge
+  ;; asks for its length.
+  (def need-range ((c int) (r int) (off i64) (n i64)) -> i64 !ffi
+    (let* ((k (ref-index c r))
+           (size (cond ((= r (arg-data)) (g c (o-data-len))) ((= r (arg-ints)) (g c (o-ints-len)))
+                       ((fx>= k 0) (fx- (g c (ref-slot k)) 1)) (t -1))))
+      (if (and (fx>= off 0) (fx>= n 0) (fx<= (fx+ off n) size)) 0 (bad c "outside the Java array"))))
+
+  ;; Outcome of a call that returns a reference to n elements: success, plain NULL, exception with NULL, or exception with a
+  ;; reference.
+  (def ref-result ((c int) (n i64)) -> i64 !ffi
+    (let ((k (pick c 4)))
+      (if (fx>= k 2) (s! c (o-pending) 1) nil)
+      (let ((r (if (or (fx= k 0) (fx= k 3)) (new-ref c n) 0)))
+        (tr c (cat "->" (str r) (if (fx>= k 2) "!" "") ";"))
+        r)))
+
+  ;; Outcome of a void call: success or an exception.
+  (def void-result ((c int)) -> i64 !ffi
+    (if (fx= (pick c 2) 1) (progn (s! c (o-pending) 1) (tr c "!;")) (tr c ";")))
+
+  ;; Comma-separated n signed 32-bit values at p.
+  (def ints-text ((p int) (i i64) (n i64) (acc str)) -> str !ffi
+    (if (fx>= i n) acc (ints-text p (fx+ i 1) n (cat acc (if (fx= i 0) "" ",") (str (ffi-read-i32 p (fx* 4 i)))))))
+
+  ;; Weighted sum of n bytes at p, enough to notice a wrong pointer, offset or length.
+  (def span-sum ((p int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n) acc (span-sum p (fx+ i 1) n (fx+ acc (fx* (fx+ i 1) (ffi-read-u8 p i))))))
+
+  ;; C string at p, or a marker for NULL.
+  (def ctext ((p int)) -> str !ffi
+    (if (ffi-ptr-null? p) "NULL" (let ((r (ffi-read-cstr p 4096))) (if (null r) "UNTERMINATED" r))))
+
+  ;; Writes bytes v, v+1, v+2... at p.
+  (def fill-seq ((p int) (i i64) (n i64) (v i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fx+ v i)) (fill-seq p (fx+ i 1) n v))))
+
+  ;; A C size as a fixnum, or -1 when it is too large to be one.
+  (def small ((n int)) -> i64 (if (fixnump n) n -1))
+
+  ;; Buffer kinds, named by the function that must release them.
+  (def k-image () -> i64 1)
+  (def k-buffer () -> i64 2)
+  (def k-meta () -> i64 3)
+  (def k-heap () -> i64 4)
+
+  ;; Table entry of buffer k: address, size and kind. The kind is negated once the buffer is released.
+  (def- block ((k i64)) -> i64 (fx+ 14336 (fx* 24 k)))
+  (def- block-addr ((c int) (k i64)) -> int !ffi (ffi-read-ptr c (block k)))
+  (def block-size ((c int) (k i64)) -> i64 !ffi (g c (fx+ (block k) 8)))
+  (def- block-kind ((c int) (k i64)) -> i64 !ffi (g c (fx+ (block k) 16)))
+
+  ;; Records an outstanding buffer and returns its address. Entries last for the whole path, so a second release is seen.
+  (def track ((c int) (p int) (n i64) (kind i64)) -> int !ffi
+    (let ((k (g c (o-blocks))))
+      (if (fx>= k 8) (error "jni_fault: too many buffers") nil)
+      (ffi-write-ptr c (block k) p) (s! c (fx+ (block k) 8) n) (s! c (fx+ (block k) 16) kind)
+      (s! c (o-blocks) (fx+ k 1))
+      p))
+
+  ;; Newest buffer at or before k that contains address p, or -1. The allocator may reuse an address, so newer ones win.
+  (def block-of ((c int) (p int) (k i64)) -> i64 !ffi
+    (cond ((or (fx< k 0) (not (fixnump p))) -1)
+          ((and (>= p (block-addr c k)) (< p (+ (block-addr c k) (block-size c k)))) k)
+          (t (block-of c p (fx- k 1)))))
+
+  ;; True when the n bytes at p lie inside one live buffer: the heap copy, or an SDK result when kind is 0.
+  (def span-live-p ((c int) (p int) (n i64) (kind i64)) -> bool !ffi
+    (let ((k (block-of c p (fx- (g c (o-blocks)) 1))))
+      (and (fx>= k 0) (fx>= n 0) (<= (+ p n) (+ (block-addr c k) (block-size c k)))
+           (if (fx= kind 0) (and (fx> (block-kind c k) 0) (fx< (block-kind c k) (k-heap))) (fx= (block-kind c k) kind)))))
+
+  ;; Releases the buffer at p through the function named what. Returns 0, or 1 after recording why p is not releasable.
+  (def release ((c int) (what str) (p int) (kind i64)) -> i64 !ffi
+    (let* ((k (block-of c p (fx- (g c (o-blocks)) 1)))
+           (why (cond ((fx< k 0) "of an unknown pointer")
+                      ((not (= p (block-addr c k))) "of an interior pointer")
+                      ((fx< (block-kind c k) 0) "of a released buffer")
+                      ((not (fx= (block-kind c k) kind)) "of a buffer it does not own")
+                      (t ""))))
+      (if (equal why "")
+        (progn (tr c (cat " " what " #" (str k) ";")) (s! c (fx+ (block k) 16) (fx- 0 kind)) 0)
+        (progn (bad c (cat what " " why)) 1))))
+
+  ;; Number of buffers never released.
+  (def live-blocks ((c int) (k i64) (n i64)) -> i64 !ffi
+    (if (fx>= k (g c (o-blocks))) n (live-blocks c (fx+ k 1) (if (fx> (block-kind c k) 0) (fx+ n 1) n)))))
