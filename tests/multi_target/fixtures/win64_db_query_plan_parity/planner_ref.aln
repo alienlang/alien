@@ -1,0 +1,406 @@
+;;; Reference vectors for planner.aln, from a model of the documented planner rules in Python. The rows come from nested loops over
+;;; the tables, which know nothing of indexes or join methods. Never paste output of db.aql_opt here.
+(module planner_ref
+  (import db.aql :as aq)
+  (import db.aql_opt :as opt)
+  (import db.types :as dbt)
+  (export table-stats selectivities Case case-name case-relations case-edges case-columns case-explain case-rows single-cases join-cases)
+  ;; A query with its plan, parent before children: node, index, rows and cost. The result rows are sorted as text.
+  (struct Case (name str) (relations (list opt/Relation)) (edges (list opt/JoinEdge)) (columns (list i64))
+    (explain (list (tuple str str f64 f64))) (rows (list str)))
+  ;; Rows, the column that repeats the row key or -1, and for each column its distinct values, NULLs, range and equi-depth buckets.
+  (def table-stats () -> (list str)
+    (list
+      "7: 40 rows, 4 columns, key column 1"
+      (cat "7.0: ndv 6 nulls 0 Tbay..Twest-2 Tbay..Tbay*3 Tbay..Teast*3 Teast..Tnorth*3 Tnorth..Tnorth*3 Tnorth..Tnorth*3"
+           " Tnorth..Tnorth*3 Tnorth..Tnorth*3 Tnorth..Tnorth*3 Trim..Trim*3 Trim..Trim*3 Trim..Tsouth*3 Tsouth..Tsouth*3"
+           " Twest-2..Twest-2*3 Twest-2..Twest-2*1")
+      (cat "7.1: ndv 40 nulls 0 I5..I44 I5..I7*3 I8..I10*3 I11..I13*3 I14..I16*3 I17..I19*3 I20..I22*3 I23..I25*3 I26..I28*3"
+           " I29..I31*3 I32..I34*3 I35..I37*3 I38..I40*3 I41..I43*3 I44..I44*1")
+      (cat "7.2: ndv 29 nulls 4 I-9..I21 I-9..I-6*3 I-6..I-3*3 I-2..I0*3 I0..I2*3 I3..I4*3 I5..I7*3 I8..I9*3 I10..I11*3 I12..I14*3"
+           " I14..I16*3 I17..I18*3 I19..I21*3")
+      (cat "7.3: ndv 34 nulls 3 R13832806255468478464..R4613937818241073152 R13832806255468478464..R13832243305515057152*3"
+           " R13831680355561635840..R13829428555747950592*3 R13828302655841107968..R13826050856027422720*3"
+           " R13823799056213737472..R13817043656772681728*3 R0..R4598175219545276416*3 R4600427019358961664..R4603804719079489536*3"
+           " R4604930618986332160..R4607182418800017408*3 R4607745368753438720..R4608308318706860032*3"
+           " R4608871268660281344..R4609997168567123968*3 R4611123068473966592..R4611967493404098560*3"
+           " R4611967493404098560..R4612530443357519872*3 R4612811918334230528..R4613656343264362496*3"
+           " R4613937818241073152..R4613937818241073152*1")
+      "11: 25 rows, 3 columns, key column 0"
+      (cat "11.0: ndv 25 nulls 0 I100..I172 I100..I103*2 I106..I109*2 I112..I115*2 I118..I121*2 I124..I127*2 I130..I133*2"
+           " I136..I139*2 I142..I145*2 I148..I151*2 I154..I157*2 I160..I163*2 I166..I169*2 I172..I172*1")
+      (cat "11.1: ndv 25 nulls 0 I3..I50 I3..I5*2 I7..I8*2 I10..I12*2 I13..I15*2 I17..I18*2 I20..I22*2 I23..I25*2 I27..I28*2"
+           " I30..I33*2 I35..I38*2 I40..I43*2 I45..I48*2 I50..I50*1")
+      (cat "11.2: ndv 4 nulls 0 Ts0..Ts3 Ts0..Ts0*2 Ts0..Ts0*2 Ts0..Ts0*2 Ts0..Ts1*2 Ts1..Ts1*2 Ts1..Ts1*2 Ts1..Ts2*2 Ts2..Ts2*2"
+           " Ts2..Ts2*2 Ts2..Ts3*2 Ts3..Ts3*2 Ts3..Ts3*2 Ts3..Ts3*1")
+      "13: 8 rows, 3 columns, key column 0"
+      "13.0: ndv 8 nulls 0 I2..I9 I2..I2*1 I3..I3*1 I4..I4*1 I5..I5*1 I6..I6*1 I7..I7*1 I8..I8*1 I9..I9*1"
+      (cat "13.1: ndv 6 nulls 0 Teast..Twest-2 Teast..Teast*1 Teast..Teast*1 Tice..Tice*1 Tnorth..Tnorth*1 Tnorth..Tnorth*1"
+           " Tpolar..Tpolar*1 Tsouth..Tsouth*1 Twest-2..Twest-2*1")
+      (cat "13.2: ndv 8 nulls 0 I-20..I17 I-20..I-20*1 I-18..I-18*1 I-12..I-12*1 I-7..I-7*1 I-3..I-3*1 I-2..I-2*1 I5..I5*1"
+           " I17..I17*1")
+      "17: 32 rows, 2 columns, key column 0"
+      (cat "17.0: ndv 32 nulls 0 I7..I69 I7..I9*2 I11..I13*2 I15..I17*2 I19..I21*2 I23..I25*2 I27..I29*2 I31..I33*2 I35..I37*2"
+           " I39..I41*2 I43..I45*2 I47..I49*2 I51..I53*2 I55..I57*2 I59..I61*2 I63..I65*2 I67..I69*2")
+      (cat "17.1: ndv 12 nulls 0 I-7..I11 I-7..I-7*2 I-6..I-6*2 I-5..I-5*2 I-5..I-4*2 I-4..I-4*2 I-3..I-3*2 I-3..I-1*2 I-1..I-1*2"
+           " I1..I1*2 I1..I2*2 I2..I2*2 I5..I5*2 I5..I6*2 I6..I9*2 I9..I9*2 I11..I11*2")
+      "19: 7 rows, 2 columns, key column 0"
+      "19.0: ndv 7 nulls 0 I3..I9 I3..I3*1 I4..I4*1 I5..I5*1 I6..I6*1 I7..I7*1 I8..I8*1 I9..I9*1"
+      "19.1: ndv 6 nulls 0 I2..I9 I2..I2*1 I4..I4*1 I4..I4*1 I5..I5*1 I7..I7*1 I8..I8*1 I9..I9*1"
+      "23: 7 rows, 2 columns, key column 0"
+      "23.0: ndv 7 nulls 0 I2..I8 I2..I2*1 I3..I3*1 I4..I4*1 I5..I5*1 I6..I6*1 I7..I7*1 I8..I8*1"
+      "23.1: ndv 6 nulls 0 I1..I8 I1..I1*1 I2..I2*1 I3..I3*1 I5..I5*1 I6..I6*1 I8..I8*1 I8..I8*1"
+      "29: 7 rows, 2 columns, key column 0"
+      "29.0: ndv 7 nulls 0 I1..I7 I1..I1*1 I2..I2*1 I3..I3*1 I4..I4*1 I5..I5*1 I6..I6*1 I7..I7*1"
+      "29.1: ndv 7 nulls 0 I2..I11 I2..I2*1 I3..I3*1 I4..I4*1 I5..I5*1 I7..I7*1 I8..I8*1 I11..I11*1"
+      "37: 6 rows, 3 columns, key column -1"
+      "37.0: ndv 6 nulls 0 I2..I12 I2..I2*1 I4..I4*1 I6..I6*1 I8..I8*1 I10..I10*1 I12..I12*1"
+      "37.1: ndv 3 nulls 0 Tv0..Tv2 Tv0..Tv0*1 Tv0..Tv0*1 Tv1..Tv1*1 Tv1..Tv1*1 Tv2..Tv2*1 Tv2..Tv2*1"
+      "37.2: ndv 0 nulls 6 N..N"
+      "41: 33 rows, 6 columns, key column 0"
+      (cat "41.0: ndv 33 nulls 0 I70..I102 I70..I72*3 I73..I75*3 I76..I78*3 I79..I81*3 I82..I84*3 I85..I87*3 I88..I90*3 I91..I93*3"
+           " I94..I96*3 I97..I99*3 I100..I102*3")
+      (cat "41.1: ndv 32 nulls 1 TL00..TL32 TL00..TL01*2 TL02..TL03*2 TL04..TL05*2 TL06..TL07*2 TL08..TL09*2 TL10..TL12*2"
+           " TL13..TL14*2 TL15..TL16*2 TL17..TL18*2 TL19..TL20*2 TL21..TL22*2 TL23..TL24*2 TL25..TL26*2 TL27..TL28*2 TL29..TL30*2"
+           " TL31..TL32*2")
+      (cat "41.2: ndv 33 nulls 0 R13837309855095848960..R4617315517961601024 R13837309855095848960..R13836183955189006336*3"
+           " R13835621005235585024..R13833932155375321088*3 R13832806255468478464..R13830554455654793216*3"
+           " R13828302655841107968..R13821547256400052224*3 R0..R4602678819172646912*3 R4604930618986332160..R4608308318706860032*3"
+           " R4609434218613702656..R4611686018427387904*3 R4612248968380809216..R4613374868287651840*3"
+           " R4613937818241073152..R4615063718147915776*3 R4615626668101337088..R4616471093031469056*3"
+           " R4616752568008179712..R4617315517961601024*3")
+      (cat "41.3: ndv 28 nulls 1 I-14..I13 I-14..I-14*2 I-13..I-12*2 I-11..I-10*2 I-9..I-8*2 I-7..I-6*2 I-5..I-4*2 I-4..I-3*2"
+           " I-2..I-1*2 I-1..I0*2 I1..I2*2 I3..I4*2 I5..I6*2 I7..I8*2 I9..I10*2 I11..I12*2 I12..I13*2")
+      (cat "41.4: ndv 31 nulls 0 I2..I32 I2..I3*3 I4..I6*3 I7..I9*3 I10..I11*3 I12..I14*3 I15..I17*3 I18..I20*3 I21..I23*3"
+           " I24..I26*3 I27..I29*3 I30..I32*3")
+      (cat "41.5: ndv 11 nulls 0 I1..I21 I1..I1*3 I3..I3*3 I5..I5*3 I7..I7*3 I9..I9*3 I11..I11*3 I13..I13*3 I15..I15*3 I17..I17*3"
+           " I19..I19*3 I21..I21*3")
+      "43: 12 rows, 2 columns, key column 0"
+      (cat "43.0: ndv 12 nulls 0 I-2..I9 I-2..I-2*1 I-1..I-1*1 I0..I0*1 I1..I1*1 I2..I2*1 I3..I3*1 I4..I4*1 I5..I5*1"
+           " I6..I6*1 I7..I7*1 I8..I8*1 I9..I9*1")
+      (cat "43.1: ndv 8 nulls 0 I1..I9 I1..I1*1 I1..I1*1 I2..I2*1 I3..I3*1 I3..I3*1 I4..I4*1 I5..I5*1 I5..I5*1 I5..I5*1"
+           " I6..I6*1 I8..I8*1 I9..I9*1")))
+  ;; Name, table, filter and its estimated share of the rows.
+  (def selectivities () -> (list (tuple str i64 aq/AqlPred f64))
+    (list
+      (vec "eq-uniform" 7 (aq/AqlEq 0 (dbt/DbText "rim")) 0.16666666666666669)
+      (vec "eq-skewed" 7 (aq/AqlEq 0 (dbt/DbText "north")) 0.375) (vec "eq-below-minimum" 7 (aq/AqlEq 2 (dbt/DbInt -10)) 0.0)
+      (vec "eq-at-minimum" 7 (aq/AqlEq 2 (dbt/DbInt -9)) 0.03103448275862069)
+      (vec "eq-at-maximum" 7 (aq/AqlEq 2 (dbt/DbInt 21)) 0.03103448275862069)
+      (vec "eq-above-maximum" 7 (aq/AqlEq 2 (dbt/DbInt 22)) 0.0)
+      (vec "eq-real" 7 (aq/AqlEq 3 (dbt/DbReal 1.25)) 0.027205882352941173)
+      (vec "between-part-buckets" 7 (aq/AqlBetween 2 (dbt/DbInt -4) (dbt/DbInt 9)) 0.4125)
+      (vec "between-whole-buckets" 7 (aq/AqlBetween 1 (dbt/DbInt 8) (dbt/DbInt 16)) 0.225)
+      (vec "between-one-value" 7 (aq/AqlBetween 2 (dbt/DbInt 6) (dbt/DbInt 6)) 0.03103448275862069)
+      (vec "gt" 7 (aq/AqlGt 2 (dbt/DbInt 12)) 0.3) (vec "ge-inside-bucket" 11 (aq/AqlGe 1 (dbt/DbInt 31)) 0.32)
+      (vec "lt" 7 (aq/AqlLt 3 (dbt/DbReal -0.5)) 0.225) (vec "le-inside-bucket" 11 (aq/AqlLe 1 (dbt/DbInt 24)) 0.52)
+      (vec "null" 7 (aq/AqlIsNull 2) 0.1) (vec "null-all" 37 (aq/AqlIsNull 2) 1.0)
+      (vec "eq-all-null" 37 (aq/AqlEq 2 (dbt/DbInt 3)) 0.0) (vec "ne" 7 (aq/AqlNe 0 (dbt/DbText "bay")) 0.5)
+      (vec "in" 11 (aq/AqlIn 2 (list (dbt/DbText "s1") (dbt/DbText "s3"))) 0.5)
+      (vec "and" 7 (aq/AqlAnd (aq/AqlEq 0 (dbt/DbText "rim")) (aq/AqlGt 2 (dbt/DbInt 12))) 0.05)
+      (vec "or" 7 (aq/AqlOr (aq/AqlEq 0 (dbt/DbText "rim")) (aq/AqlGt 2 (dbt/DbInt 12))) 0.4166666666666667)
+      (vec "not" 7 (aq/AqlNot (aq/AqlGt 2 (dbt/DbInt 12))) 0.7)
+      (vec "nested" 7 (aq/AqlAnd (aq/AqlNot (aq/AqlOr (aq/AqlEq 0 (dbt/DbText "bay")) (aq/AqlIsNull 3))) (aq/AqlOr (aq/AqlLe 2 (dbt/DbInt 2)) (aq/AqlBetween 1 (dbt/DbInt 8) (dbt/DbInt 16)))) 0.35265625)
+      (vec "absent-column" 7 (aq/AqlEq 4 (dbt/DbInt 3)) 0.0)
+      (vec "last-column" 7 (aq/AqlEq 3 (dbt/DbReal 1.0)) 0.027205882352941173)))
+  ;; Queries of one table, one for each access path and each side of its limits.
+  (def single-cases () -> (list Case)
+    (list
+      (make-case "pk-lookup"
+        (list (opt/make-relation 7 (aq/AqlEq 1 (dbt/DbInt 17))))
+        nil (list 1 2 0)
+        (list (vec "pklookup" "PRIMARY" 1.0 2.0))
+        (list "I17|I9|Teast"))
+      (make-case "pk-lookup-residual-true"
+        (list (opt/make-relation 7 (aq/AqlAnd (aq/AqlEq 1 (dbt/DbInt 17)) (aq/AqlLt 2 (dbt/DbInt 10)))))
+        nil (list 3 1)
+        (list (vec "pklookup" "PRIMARY" 0.5625 2.0))
+        (list "R4600427019358961664|I17"))
+      (make-case "pk-lookup-residual-false"
+        (list (opt/make-relation 7 (aq/AqlAnd (aq/AqlEq 1 (dbt/DbInt 17)) (aq/AqlLt 2 (dbt/DbInt 9)))))
+        nil (list 3 1)
+        (list (vec "pklookup" "PRIMARY" 0.525 2.0))
+        nil)
+      (make-case "pk-lookup-last"
+        (list (opt/make-relation 7 (aq/AqlEq 1 (dbt/DbInt 44))))
+        nil nil
+        (list (vec "pklookup" "PRIMARY" 1.0 2.0))
+        (list "Tnorth|I44|I3|R4607745368753438720"))
+      (make-case "pk-lookup-behind-last"
+        (list (opt/make-relation 7 (aq/AqlEq 1 (dbt/DbInt 45))))
+        nil nil
+        (list (vec "pklookup" "PRIMARY" 0.0 2.0))
+        nil)
+      (make-case "pk-lookup-sparse"
+        (list (opt/make-relation 11 (aq/AqlEq 0 (dbt/DbInt 136))))
+        nil nil
+        (list (vec "pklookup" "PRIMARY" 1.0 2.0))
+        (list "I136|I15|Ts0"))
+      (make-case "pk-lookup-in-gap"
+        (list (opt/make-relation 11 (aq/AqlEq 0 (dbt/DbInt 137))))
+        nil nil
+        (list (vec "pklookup" "PRIMARY" 1.0 2.0))
+        nil)
+      (make-case "pk-range"
+        (list (opt/make-relation 7 (aq/AqlBetween 1 (dbt/DbInt 10) (dbt/DbInt 16))))
+        nil (list 1 3)
+        (list (vec "pkrange" "PRIMARY" 7.5 15.5))
+        (list "I10|R4613374868287651840" "I11|N" "I12|R4604930618986332160" "I13|R13821547256400052224" "I14|R13831680355561635840"
+          "I15|R4612530443357519872" "I16|R4608871268660281344"))
+      (make-case "pk-range-from"
+        (list (opt/make-relation 7 (aq/AqlGe 1 (dbt/DbInt 40))))
+        nil (list 1 2)
+        (list (vec "pkrange" "PRIMARY" 5.5 12.700000000000001))
+        (list "I40|I-3" "I41|I14" "I42|I0" "I43|I17" "I44|I3"))
+      (make-case "pk-range-above-strict"
+        (list (opt/make-relation 7 (aq/AqlGt 1 (dbt/DbInt 40))))
+        nil (list 1 2)
+        (list (vec "pkrange" "PRIMARY" 5.5 12.700000000000001))
+        (list "I41|I14" "I42|I0" "I43|I17" "I44|I3"))
+      (make-case "pk-range-to"
+        (list (opt/make-relation 43 (aq/AqlLe 0 (dbt/DbInt 1))))
+        nil (list 1 0)
+        (list (vec "pkrange" "PRIMARY" 4.0 10.6))
+        (list "I1|I-1" "I1|I1" "I3|I-2" "I4|I0"))
+      (make-case "pk-range-to-sparse"
+        (list (opt/make-relation 11 (aq/AqlLe 0 (dbt/DbInt 109))))
+        nil (list 2 0)
+        (list (vec "pkrange" "PRIMARY" 4.0 10.600000000000001))
+        (list "Ts0|I100" "Ts1|I103" "Ts2|I106" "Ts3|I109"))
+      (make-case "pk-range-split"
+        (list (opt/make-relation 7 (aq/AqlAnd (aq/AqlGt 1 (dbt/DbInt 29)) (aq/AqlLt 1 (dbt/DbInt 34)))))
+        nil (list 1 0)
+        (list (vec "pkrange" "PRIMARY" 12.000000000000002 13.4))
+        (list "I30|Trim" "I31|Tnorth" "I32|Twest-2" "I33|Tbay"))
+      (make-case "secondary-eq"
+        (list (opt/make-relation 7 (aq/AqlEq 0 (dbt/DbText "rim"))))
+        nil (list 1 2)
+        (list (vec "secondaryeq" "by_region" 6.666666666666668 31.66666666666667))
+        (list "I10|I14" "I19|I12" "I20|I-2" "I29|I-4" "I30|I13" "I39|I11" "I40|I-3" "I9|N"))
+      (make-case "secondary-range"
+        (list (opt/make-relation 7 (aq/AqlBetween 2 (dbt/DbInt 3) (dbt/DbInt 6))))
+        nil (list 2 1)
+        (list (vec "secondaryrange" "by_qty" 4.5 23.0))
+        (list "I3|I13" "I3|I44" "I4|I24" "I5|I35" "I6|I15"))
+      (make-case "secondary-range-split"
+        (list (opt/make-relation 7 (aq/AqlAnd (aq/AqlGt 2 (dbt/DbInt 3)) (aq/AqlLt 2 (dbt/DbInt 7)))))
+        nil (list 2 1)
+        (list (vec "secondaryrange" "by_qty" 10.8 29.0))
+        (list "I4|I24" "I5|I35" "I6|I15"))
+      (make-case "composite-seek"
+        (list (opt/make-relation 7 (aq/AqlAnd (aq/AqlEq 0 (dbt/DbText "south")) (aq/AqlEq 2 (dbt/DbInt 8)))))
+        nil (list 1 3)
+        (list (vec "compositeseek" "region_qty" 0.20689655172413796 6.827586206896552))
+        (list "I6|R4611967493404098560"))
+      (make-case "composite-range"
+        (list (opt/make-relation 7 (aq/AqlAnd (aq/AqlEq 0 (dbt/DbText "rim")) (aq/AqlBetween 2 (dbt/DbInt -4) (dbt/DbInt 9)))))
+        nil (list 1 2)
+        (list (vec "compositerange" "region_qty" 2.75 18.0))
+        (list "I20|I-2" "I29|I-4" "I40|I-3"))
+      (make-case "scan-frequent-value"
+        (list (opt/make-relation 7 (aq/AqlEq 0 (dbt/DbText "north"))))
+        nil (list 1)
+        (list (vec "fullscan" "" 15.0 40.0))
+        (list "I11" "I14" "I15" "I18" "I21" "I24" "I25" "I28" "I31" "I34" "I35" "I38" "I41" "I44" "I5" "I8"))
+      (make-case "scan-half-open"
+        (list (opt/make-relation 7 (aq/AqlGt 2 (dbt/DbInt 16))))
+        nil (list 2 1)
+        (list (vec "fullscan" "" 7.5 40.0))
+        (list "I17|I12" "I17|I43" "I18|I23" "I19|I34" "I20|I14" "I21|I25"))
+      (make-case "scan-or"
+        (list (opt/make-relation 7 (aq/AqlOr (aq/AqlEq 2 (dbt/DbInt 3)) (aq/AqlLt 3 (dbt/DbReal -0.5)))))
+        nil (list 1 3)
+        (list (vec "fullscan" "" 9.962068965517242 40.0))
+        (list "I13|R13821547256400052224" "I14|R13831680355561635840" "I18|R13827176755934265344" "I23|R13830554455654793216"
+          "I28|R13832243305515057152" "I32|R13828302655841107968" "I42|R13832806255468478464" "I44|R4607745368753438720"
+          "I5|R13832806255468478464" "I9|R13829428555747950592"))
+      (make-case "scan-not"
+        (list (opt/make-relation 7 (aq/AqlAnd (aq/AqlNot (aq/AqlGt 2 (dbt/DbInt -5))) (aq/AqlNe 0 (dbt/DbText "north")))))
+        nil (list 1 2)
+        (list (vec "fullscan" "" 4.25 40.0))
+        (list "I16|I-8" "I7|I-6"))
+      (make-case "scan-is-null"
+        (list (opt/make-relation 7 (aq/AqlIsNull 3)))
+        nil (list 0 3 1)
+        (list (vec "fullscan" "" 3.0 40.0))
+        (list "Teast|N|I37" "Tnorth|N|I11" "Tnorth|N|I24"))
+      (make-case "scan-in"
+        (list (opt/make-relation 11 (aq/AqlAnd (aq/AqlIn 2 (list (dbt/DbText "s1") (dbt/DbText "s3"))) (aq/AqlGt 1 (dbt/DbInt 25)))))
+        nil (list 0 1 2)
+        (list (vec "fullscan" "" 6.0 25.0))
+        (list "I115|I28|Ts1" "I121|I38|Ts3" "I127|I48|Ts1" "I145|I30|Ts3" "I151|I40|Ts1" "I157|I50|Ts3"))
+      (make-case "scan-keys-disagree"
+        (list (opt/make-relation 37 (aq/AqlEq 0 (dbt/DbInt 8))))
+        nil nil
+        (list (vec "fullscan" "" 1.0 6.0))
+        (list "I8|Tv2|N"))
+      (make-case "scan-null-literal"
+        (list (opt/make-relation 7 (aq/AqlEq 0 (dbt/DbNull))))
+        nil (list 1 2)
+        (list (vec "fullscan" "" 0.0 40.0))
+        nil)))
+  ;; Queries that join two to four tables.
+  (def join-cases () -> (list Case)
+    (list
+      (make-case "hash-build-left"
+        (list (opt/make-relation 11 (aq/AqlTrue)) (opt/make-relation 7 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 1)) (list 0 6 4)
+        (list (vec "hashjoinbuildleft" "" 25.0 180.0) (vec "fullscan" "" 25.0 25.0) (vec "fullscan" "" 40.0 40.0))
+        (list "I103|R4593671619917905920|I8" "I106|R13821547256400052224|I13" "I109|R13827176755934265344|I18"
+          "I112|R13830554455654793216|I23" "I115|R13832243305515057152|I28" "I118|R4613656343264362496|I33"
+          "I121|R4612811918334230528|I38" "I124|R4611967493404098560|I43" "I130|R13832806255468478464|I5"
+          "I133|R4613374868287651840|I10" "I136|R4612530443357519872|I15" "I139|R4611686018427387904|I20"
+          "I142|R4609997168567123968|I25" "I145|R4608308318706860032|I30" "I148|R4606056518893174784|I35"
+          "I151|R4602678819172646912|I40" "I160|R4607745368753438720|I7" "I163|R4604930618986332160|I12"
+          "I166|R4600427019358961664|I17" "I169|R0|I22" "I172|R13823799056213737472|I27"))
+      (make-case "hash-text-keys"
+        (list (opt/make-relation 7 (aq/AqlGt 2 (dbt/DbInt 12))) (opt/make-relation 13 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 0 1 1)) (list 1 4 6)
+        (list (vec "hashjoinbuildleft" "" 16.0 92.0) (vec "fullscan" "" 8.0 8.0) (vec "fullscan" "" 12.0 40.0))
+        (list "I12|I7|I5" "I14|I2|I-20" "I14|I6|I-12" "I21|I2|I-20" "I21|I6|I-12" "I25|I2|I-20" "I25|I6|I-12" "I32|I7|I5"
+          "I34|I2|I-20" "I34|I6|I-12" "I41|I2|I-20" "I41|I6|I-12"))
+      (make-case "hash-null-keys"
+        (list (opt/make-relation 17 (aq/AqlTrue)) (opt/make-relation 7 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 2)) (list 0 1 3)
+        (list (vec "hashjoinbuildleft" "" 44.13793103448276 220.13793103448276) (vec "fullscan" "" 32.0 32.0)
+          (vec "fullscan" "" 40.0 40.0))
+        (list "I11|I5|I35" "I13|I-3|I40" "I17|I-1|I31" "I19|I9|I17" "I21|I2|I33" "I23|I1|I22" "I25|I6|I15" "I27|I-6|I38" "I27|I-6|I7"
+          "I29|I11|I39" "I29|I11|I8" "I31|I11|I39" "I31|I11|I8" "I33|I-6|I38" "I33|I-6|I7" "I35|I6|I15" "I37|I1|I22" "I39|I2|I33"
+          "I41|I9|I17" "I43|I-1|I31" "I47|I-3|I40" "I49|I5|I35" "I51|I-4|I29" "I55|I-4|I29" "I57|I5|I35" "I59|I-3|I40" "I63|I-1|I31"
+          "I65|I9|I17" "I67|I2|I33" "I69|I1|I22" "I9|I-4|I29"))
+      (make-case "hash-null-build-keys"
+        (list (opt/make-relation 7 (aq/AqlEq 0 (dbt/DbText "rim"))) (opt/make-relation 7 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 2 1 2)) (list 1 2 5)
+        (list (vec "hashjoinbuildleft" "" 9.195402298850578 134.19540229885058)
+          (vec "secondaryeq" "by_region" 6.666666666666668 31.66666666666667) (vec "fullscan" "" 40.0 40.0))
+        (list "I10|I14|I10" "I10|I14|I41" "I19|I12|I19" "I20|I-2|I20" "I29|I-4|I29" "I30|I13|I30" "I39|I11|I39" "I39|I11|I8"
+          "I40|I-3|I40"))
+      (make-case "merge-pk-probe"
+        (list (opt/make-relation 7 (aq/AqlTrue)) (opt/make-relation 17 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0)) (list 1 0 5)
+        (list (vec "sortmergejoin" "" 32.0 176.0) (vec "fullscan" "" 32.0 32.0) (vec "fullscan" "" 40.0 40.0))
+        (list "I11|Tnorth|I5" "I13|Tbay|I-3" "I15|Tnorth|I-5" "I17|Teast|I-1" "I19|Trim|I9" "I21|Tnorth|I2" "I23|Tbay|I1"
+          "I25|Tnorth|I6" "I27|Teast|I-6" "I29|Trim|I11" "I31|Tnorth|I11" "I33|Tbay|I-6" "I35|Tnorth|I6" "I37|Teast|I1" "I39|Trim|I2"
+          "I41|Tnorth|I9" "I43|Tbay|I-1" "I7|Teast|I-7" "I9|Trim|I-4"))
+      (make-case "merge-sorted-ranges"
+        (list (opt/make-relation 7 (aq/AqlBetween 1 (dbt/DbInt 16) (dbt/DbInt 39)))
+          (opt/make-relation 17 (aq/AqlBetween 0 (dbt/DbInt 21) (dbt/DbInt 55))))
+        (list (opt/make-joinedge 0 1 1 0)) (list 4 2 5)
+        (list (vec "sortmergejoin" "" 18.0 128.8) (vec "pkrange" "PRIMARY" 18.0 30.2) (vec "pkrange" "PRIMARY" 24.0 38.6))
+        (list "I21|I15|I2" "I23|I18|I1" "I25|I21|I6" "I27|N|I-6" "I29|I-4|I11" "I31|I-1|I11" "I33|I2|I-6" "I35|I5|I6" "I37|I8|I1"
+          "I39|I11|I2"))
+      (make-case "merge-repeated-left-keys"
+        (list (opt/make-relation 7 (aq/AqlBetween 2 (dbt/DbInt 15) (dbt/DbInt 17)))
+          (opt/make-relation 17 (aq/AqlLe 0 (dbt/DbInt 23))))
+        (list (opt/make-joinedge 0 2 1 0)) (list 1 2 5)
+        (list (vec "sortmergejoin" "" 3.0 49.6) (vec "secondaryrange" "by_qty" 3.0 17.0) (vec "pkrange" "PRIMARY" 9.0 17.6))
+        (list "I12|I17|I-1" "I21|I15|I-5" "I43|I17|I-1"))
+      (make-case "merge-repeated-keys"
+        (list (opt/make-relation 7 (aq/AqlBetween 2 (dbt/DbInt 15) (dbt/DbInt 17)))
+          (opt/make-relation 7 (aq/AqlBetween 2 (dbt/DbInt 14) (dbt/DbInt 18))))
+        (list (opt/make-joinedge 0 2 1 2)) (list 1 2 5)
+        (list (vec "sortmergejoin" "" 3.0 65.5) (vec "secondaryrange" "by_qty" 3.0 17.0) (vec "secondaryrange" "by_qty" 7.5 35.0))
+        (list "I12|I17|I12" "I12|I17|I43" "I21|I15|I21" "I32|I16|I32" "I43|I17|I12" "I43|I17|I43"))
+      (make-case "two-equal-sizes"
+        (list (opt/make-relation 19 (aq/AqlTrue)) (opt/make-relation 23 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0)) (list 3 0 1)
+        (list (vec "hashjoinbuildright" "" 7.0 42.0) (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I1|I3|I4" "I1|I7|I4" "I2|I6|I7" "I5|I5|I2" "I8|I8|I8" "I8|I9|I5"))
+      (make-case "two-equal-sizes-filtered"
+        (list (opt/make-relation 19 (aq/AqlGt 1 (dbt/DbInt 3))) (opt/make-relation 23 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0)) (list 0 3)
+        (list (vec "hashjoinbuildleft" "" 6.0 39.0) (vec "fullscan" "" 6.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I3|I1" "I6|I2" "I7|I1" "I8|I8" "I9|I8"))
+      (make-case "two-equal-left-strict"
+        (list (opt/make-relation 19 (aq/AqlGt 1 (dbt/DbInt 2))) (opt/make-relation 23 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0)) (list 0 3)
+        (list (vec "hashjoinbuildright" "" 7.0 42.0) (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I3|I1" "I6|I2" "I7|I1" "I8|I8" "I9|I8"))
+      (make-case "two-equal-right-strict"
+        (list (opt/make-relation 19 (aq/AqlTrue)) (opt/make-relation 23 (aq/AqlGt 1 (dbt/DbInt 1))))
+        (list (opt/make-joinedge 0 1 1 0)) (list 3 0)
+        (list (vec "hashjoinbuildright" "" 7.0 42.0) (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I2|I6" "I5|I5" "I8|I8" "I8|I9"))
+      (make-case "three-equal-right-strict"
+        (list (opt/make-relation 19 (aq/AqlTrue)) (opt/make-relation 23 (aq/AqlGt 1 (dbt/DbInt 1)))
+          (opt/make-relation 29 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0) (opt/make-joinedge 1 1 2 0)) (list 5 2 0)
+        (list (vec "hashjoinbuildright" "" 7.0 77.0) (vec "hashjoinbuildright" "" 7.0 42.0) (vec "fullscan" "" 7.0 7.0)
+          (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I5|I2|I5" "I8|I7|I6"))
+      (make-case "three-equal-two-edges"
+        (list (opt/make-relation 19 (aq/AqlTrue)) (opt/make-relation 23 (aq/AqlTrue)) (opt/make-relation 29 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0) (opt/make-joinedge 1 1 0 0) (opt/make-joinedge 1 1 2 0)) (list 5 0 3)
+        (list (vec "hashjoinbuildright" "" 7.0 77.0) (vec "hashjoinbuildright" "" 7.0 42.0) (vec "fullscan" "" 7.0 7.0)
+          (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I5|I5|I5"))
+      (make-case "merge-three-keys"
+        (list (opt/make-relation 19 (aq/AqlTrue)) (opt/make-relation 23 (aq/AqlTrue)) (opt/make-relation 29 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 0 1 0) (opt/make-joinedge 0 0 2 0)) (list 1 3 5)
+        (list (vec "sortmergejoin" "" 7.0 63.0) (vec "sortmergejoin" "" 7.0 35.0) (vec "fullscan" "" 7.0 7.0)
+          (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I2|I8|I5" "I4|I2|I4" "I4|I3|I11" "I7|I6|I7" "I9|I1|I2"))
+      (make-case "merge-three-key-ranges"
+        (list (opt/make-relation 17 (aq/AqlBetween 0 (dbt/DbInt 21) (dbt/DbInt 31)))
+          (opt/make-relation 7 (aq/AqlBetween 1 (dbt/DbInt 18) (dbt/DbInt 31)))
+          (opt/make-relation 7 (aq/AqlBetween 1 (dbt/DbInt 22) (dbt/DbInt 40))))
+        (list (opt/make-joinedge 0 0 1 1) (opt/make-joinedge 0 0 2 1)) (list 0 1 4 8)
+        (list (vec "sortmergejoin" "" 6.0 126.6) (vec "sortmergejoin" "" 6.0 62.8)
+          (vec "pkrange" "PRIMARY" 6.0 13.399999999999999) (vec "pkrange" "PRIMARY" 13.5 23.9)
+          (vec "pkrange" "PRIMARY" 19.5 32.3))
+        (list "I23|I1|I18|I18" "I25|I6|I21|I21" "I27|I-6|N|N" "I29|I11|I-4|I-4" "I31|I11|I-1|I-1"))
+      (make-case "two-edges"
+        (list (opt/make-relation 19 (aq/AqlTrue)) (opt/make-relation 23 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0) (opt/make-joinedge 1 1 0 0)) nil
+        (list (vec "hashjoinbuildright" "" 7.0 42.0) (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I5|I2|I2|I5" "I8|I8|I8|I8"))
+      (make-case "three-equal-pairs"
+        (list (opt/make-relation 19 (aq/AqlTrue)) (opt/make-relation 23 (aq/AqlTrue)) (opt/make-relation 29 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0) (opt/make-joinedge 1 1 2 0)) (list 4 5 0 1 2 3)
+        (list (vec "hashjoinbuildright" "" 7.0 77.0) (vec "hashjoinbuildright" "" 7.0 42.0) (vec "fullscan" "" 7.0 7.0)
+          (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I1|I3|I3|I4|I4|I1" "I1|I3|I7|I4|I4|I1" "I2|I8|I6|I7|I7|I2" "I5|I5|I5|I2|I2|I5"))
+      (make-case "three-equal-mixed"
+        (list (opt/make-relation 19 (aq/AqlTrue)) (opt/make-relation 23 (aq/AqlTrue)) (opt/make-relation 29 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0) (opt/make-joinedge 1 1 2 0)) (list 5 0 3)
+        (list (vec "hashjoinbuildright" "" 7.0 77.0) (vec "hashjoinbuildright" "" 7.0 42.0) (vec "fullscan" "" 7.0 7.0)
+          (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I3|I3|I1" "I3|I7|I1" "I5|I5|I5" "I8|I6|I2"))
+      (make-case "three-filtered"
+        (list (opt/make-relation 19 (aq/AqlTrue)) (opt/make-relation 23 (aq/AqlGe 1 (dbt/DbInt 2)))
+          (opt/make-relation 29 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0) (opt/make-joinedge 1 1 2 0)) (list 0 5)
+        (list (vec "hashjoinbuildleft" "" 7.0 72.0) (vec "hashjoinbuildleft" "" 6.0 39.0) (vec "fullscan" "" 6.0 7.0)
+          (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I5|I5" "I6|I8"))
+      (make-case "four-with-self-join"
+        (list (opt/make-relation 19 (aq/AqlTrue)) (opt/make-relation 23 (aq/AqlTrue)) (opt/make-relation 29 (aq/AqlTrue))
+          (opt/make-relation 23 (aq/AqlTrue)))
+        (list (opt/make-joinedge 0 1 1 0) (opt/make-joinedge 1 1 2 0) (opt/make-joinedge 2 1 3 0)) (list 0 2 4 6 7)
+        (list (vec "hashjoinbuildright" "" 7.0 112.0) (vec "hashjoinbuildright" "" 7.0 77.0) (vec "hashjoinbuildright" "" 7.0 42.0)
+          (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "I3|I4|I1|I3|I3" "I5|I2|I5|I5|I8" "I6|I7|I2|I8|I8" "I7|I4|I1|I3|I3"))
+      (make-case "product-comes-last"
+        (list (opt/make-relation 13 (aq/AqlGe 2 (dbt/DbInt -7)))
+          (opt/make-relation 11 (aq/AqlBetween 0 (dbt/DbInt 100) (dbt/DbInt 106))) (opt/make-relation 7 (aq/AqlTrue)))
+        (list (opt/make-joinedge 1 1 2 1)) (list 1 3 8)
+        (list (vec "hashjoinbuildleft" "" 15.0 132.2) (vec "hashjoinbuildleft" "" 3.0 98.2) (vec "pkrange" "PRIMARY" 3.0 9.2)
+          (vec "fullscan" "" 40.0 40.0) (vec "fullscan" "" 5.0 8.0))
+        (list "Teast|I103|I11" "Teast|I106|I3" "Tice|I103|I11" "Tice|I106|I3" "Tpolar|I103|I11" "Tpolar|I106|I3" "Tsouth|I103|I11"
+          "Tsouth|I106|I3" "Twest-2|I103|I11" "Twest-2|I106|I3"))
+      (make-case "three-reordered"
+        (list (opt/make-relation 7 (aq/AqlTrue)) (opt/make-relation 11 (aq/AqlEq 2 (dbt/DbText "s2")))
+          (opt/make-relation 13 (aq/AqlTrue)))
+        (list (opt/make-joinedge 1 1 0 1) (opt/make-joinedge 0 0 2 1)) (list 4 1 7 9)
+        (list (vec "hashjoinbuildright" "" 8.333333333333334 256.5)
+          (vec "hashjoinbuildleft" "" 53.333333333333336 157.33333333333334) (vec "fullscan" "" 8.0 8.0)
+          (vec "fullscan" "" 40.0 40.0) (vec "fullscan" "" 6.25 25.0))
+        (list "I130|I5|I2|I-20" "I130|I5|I6|I-12" "I142|I25|I2|I-20" "I142|I25|I6|I-12" "I166|I17|I4|I-18" "I166|I17|I8|I-2"))
+      (make-case "product-first-from-cheapest"
+        (list (opt/make-relation 37 (aq/AqlGt 0 (dbt/DbInt 7))) (opt/make-relation 19 (aq/AqlTrue))
+          (opt/make-relation 23 (aq/AqlTrue)))
+        (list (opt/make-joinedge 1 1 2 0)) (list 1 3 6)
+        (list (vec "hashjoinbuildright" "" 21.0 110.0) (vec "hashjoinbuildleft" "" 21.0 47.0) (vec "fullscan" "" 3.0 6.0)
+          (vec "fullscan" "" 7.0 7.0) (vec "fullscan" "" 7.0 7.0))
+        (list "Tv0|I3|I1" "Tv0|I5|I5" "Tv0|I6|I2" "Tv0|I7|I1" "Tv0|I8|I8" "Tv0|I9|I8" "Tv1|I3|I1" "Tv1|I5|I5" "Tv1|I6|I2" "Tv1|I7|I1"
+          "Tv1|I8|I8" "Tv1|I9|I8" "Tv2|I3|I1" "Tv2|I5|I5" "Tv2|I6|I2" "Tv2|I7|I1" "Tv2|I8|I8" "Tv2|I9|I8")))))

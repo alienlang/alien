@@ -1,0 +1,238 @@
+;;; SQLite B-tree pages: ordered folds over a table and an index, overflow chains, rowid lookups, exact budgets and single damage.
+;;; A real SQLite wrote the file and gave the expected rows, see btree_ref.aln.
+(import btree_ref :as ref)
+(import qp_show :as w)
+(import result :as res)
+(import store.sqlite_btree :as bt)
+(import store.sqlite_hdr :as h)
+(import store.sqlite_record :as r)
+(import str :as s)
+
+;; Root page of table t.
+(def- table-root () -> i64 2)
+;; Root page of index ix.
+(def- index-root () -> i64 26)
+
+;; ---- Page images ----
+
+;; Text with other bytes at each given offset. All offsets lie inside.
+(def- patched ((text str) (ps (list (pair i64 str)))) -> str
+  (if (null ps) text
+    (let* ((at-byte (car (car ps))) (new (or (s/hex-to-bytes (cdr (car ps))) (error "invalid reference hex"))) (end (fx+ at-byte (len new))))
+      (patched (cat (sub text 0 at-byte) new (sub text end (len text))) (cdr ps)))))
+
+;; The whole database file.
+(def- file () -> str
+  (patched (patched (s/repeat (bytes-byte 0) (fx* 512 (ref/db-pages))) (ref/image-a)) (ref/image-b)))
+
+;; Budgets with room for every row: depth 9, 40 overflow pages and 20,000 payload bytes per cell, 900 rows, 901 cells and 90,000 bytes.
+(def- roomy () -> h/SqliteLimits (h/make-sqlitelimits 9 40 20000 900 901 90000 77 5 60 70))
+
+;; Pager over whole 512-byte pages of which `usable` bytes hold content.
+(def- pager ((data str) (usable i64) (limits h/SqliteLimits)) -> h/Pager
+  (let ((n (fx/ (len data) 512)))
+    (h/make-pager data "" (i64-vec-make 0 0) 512 usable n n (h/lock-page-of 512) 1 (h/pow2-table) limits (map) (i64-vec-make 0 0))))
+
+;; ---- Text of rows ----
+
+;; Offsets and values of the nonzero bytes of x from i on.
+(def- marks ((x str) (i i64)) -> str
+  (if (fx>= i (len x)) "" (cat (if (fx= (byte x i) 0) "" (cat "," (str i) "=" (str (byte x i)))) (marks x (fx+ i 1)))))
+
+;; One value with a letter for its type. A real shows its bits, and a BLOB its length and nonzero bytes.
+(def- value ((v r/SqliteValue)) -> str
+  (match v ((r/SqlNull) "N") ((r/SqlInt n) (cat "I" (str n))) ((r/SqlReal x) (cat "R" (w/bits x))) ((r/SqlText x) (cat "T" x))
+    ((r/SqlBlob x) (cat "X" (str (len x)) (marks x 0)))))
+
+;; Values i and later, each behind a bar.
+(def- values-from ((vs (vec r/SqliteValue)) (i i64)) -> str
+  (if (fx>= i (len vs)) "" (cat "|" (value (at vs i)) (values-from vs (fx+ i 1)))))
+
+;; Rowid, or - for an index entry, and all values.
+(def- row-text ((row r/SqliteRow)) -> str
+  (let ((id (r/sqliterow-rowid row))) (cat (if (null id) "-" (str id)) (values-from (r/sqliterow-values row) 0))))
+
+;; Put a row in front of those before it.
+(def- collect ((acc (list str)) (row r/SqliteRow)) -> (list str) (cons (row-text row) acc))
+
+;; Rows of a fold in reading order, or its refusal as the only item.
+(def- rows ((pg h/Pager) (root i64) (index bool) (cap i64)) -> (list str)
+  (match (bt/fold-btree pg root index (r/raw-shape) cap nil collect) ((res/Ok acc) (reverse acc)) ((res/Err e) (list e))))
+
+;; Rows on one line.
+(def- joined ((xs (list str))) -> str (string-join xs " / "))
+
+;; Every row of a fold on one line, or the refusal alone.
+(def- fold-text ((pg h/Pager) (root i64) (index bool) (cap i64)) -> str (joined (rows pg root index cap)))
+
+;; Number of entries, or the refusal.
+(def- count-text ((pg h/Pager) (root i64) (index bool)) -> str (match (bt/count-btree pg root index) ((res/Ok n) (str n)) ((res/Err e) e)))
+
+;; Row of a lookup, `absent` or the refusal.
+(def- lookup ((pg h/Pager) (root i64) (sh r/Shape) (id i64)) -> str
+  (match (bt/table-lookup pg root sh id) ((res/Ok row) (if (null row) "absent" (row-text row))) ((res/Err e) e)))
+
+;; ---- Whole trees ----
+
+;; First n items of xs.
+(def- take ((xs (list str)) (n i64)) -> (list str) (if (or (null xs) (fx= n 0)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+;; Every row in key order, also when a cap ends the fold inside a leaf, at the end of one, and behind the last row.
+(def- folds ((pg h/Pager)) -> str
+  (let ((t2 (table-root)) (ix (index-root)))
+    (cat (w/same-list "fold.table" (rows pg t2 nil -1) (ref/table-rows) 0)
+         (w/same-list "fold.index" (rows pg ix t -1) (ref/index-rows) 0)
+         (w/same-list "fold.cap-in-leaf" (rows pg t2 nil 15) (take (ref/table-rows) 15) 0)
+         (w/same-list "fold.cap-end-of-leaf" (rows pg t2 nil 13) (take (ref/table-rows) 13) 0)
+         (w/same-list "fold.cap-interior-cell" (rows pg ix t 21) (take (ref/index-rows) 21) 0)
+         (w/check "fold.cap-47" (fold-text pg t2 nil 47) (joined (ref/table-rows)))
+         (w/check "fold.cap-48" (fold-text pg t2 nil 48) (joined (ref/table-rows)))
+         (w/check "count.table" (count-text pg t2 nil) "47")
+         (w/check "count.index-with-interior-cells" (count-text pg ix t) "46"))))
+
+;; Payload length and rowid of each cell; `fold-items` hands over the bytes where the payload is, or an assembled copy.
+(def- item ((dc r/Dec) (sh r/Shape) (text str) (p i64) (plen i64) (id (? int))) -> (? str)
+  (cat (str plen) (if (null id) "" (cat ":" (str id))) "#" (str (byte text p)) "." (str (byte text (fx+ p (fx- plen 1))))))
+
+;; `fold-items` with a builder of its own. This compares each length, rowid, first and last byte, not the whole payloads. The payload lengths come from a page walker in Python.
+(def- items ((pg h/Pager)) -> str
+  (let ((got (bt/fold-items pg (table-root) nil (r/raw-shape) 14 item (list "start") (lambda ((acc (list str)) (x str)) -> (list str) (cons x acc)))))
+    (w/check "fold.items-length-rowid-first-last-byte" (match got ((res/Ok acc) (string-join (reverse acc) " ")) ((res/Err e) e))
+      "start 11:-40#4.97 21:-33#4.0 18:-26#4.142 23:-19#4.151 15:-12#4.49 31:-5#4.0 22:2#4.242 21:9#4.211 21:16#4.50 23:23#4.118 16:30#4.86 23:37#4.175 17:44#4.51 1306:51#5.179")))
+
+;; A shape with the rowid in column 0, real numbers in column 2, and a column that the stored records lack.
+(def- shaped () -> r/Shape
+  (r/make-shape 4 0 (vec (r/SqlNull) (r/SqlInt 7) (r/SqlNull) (r/SqlText "late")) (i64-vec-set (i64-vec-make 4 0) 2 1) (i64-vec-make 0 0)))
+
+;; Lookups that end in each leaf, on, before and behind the separators 44, 107 and 226, outside both ends, and in overflow pages.
+(def- lookups ((pg h/Pager)) -> str
+  (let ((one (lambda ((name str) (id i64) (want str)) -> str (w/check (cat "lookup." name) (lookup pg (table-root) (r/raw-shape) id) want))))
+    (cat (funcall one "first" -40 "-40|N|Tfig-aaa|N") (funcall one "before-first" -41 "absent")
+         (funcall one "separator" 44 "44|N|Tfig-ccccccc|Tn3") (funcall one "behind-separator" 45 "absent")
+         (funcall one "overflow" 51 (cat "51|N|T" (ref/long-text) "|I-77"))
+         (funcall one "second-separator" 107 "107|N|Tdate-xxxxxxxxxx|N") (funcall one "middle" 142 "142|N|Tlime-aaaaaaa|R13835902480212295680")
+         (funcall one "seventeen-overflow-pages" 163 "163|N|Tblob|X8700,3=17,481=34,5000=51,8699=68")
+         (funcall one "last" 282 "282|N|Tlime-mmmmm|N") (funcall one "behind-last" 283 "absent")
+         (w/check "lookup.shaped" (lookup pg (table-root) (shaped) 177) (cat "177|I177|Tkiwi-dddddddddddd|R" (w/bits 20190.0) "|Tlate")))))
+
+;; ---- Local payload ----
+
+;; Each case: payload, usable bytes, leaf flag and the share on the page.
+(def- shares ((cs (list (tuple i64 i64 i64 i64)))) -> str
+  (if (null cs) ""
+    (let* ((c (car cs)) (p (at c 0)) (u (at c 1)) (leaf (fx= (at c 2) 1)))
+      (cat (w/check (cat "local." (if leaf "table." "index.") (str u) "." (str p)) (bt/local-size p u leaf) (at c 3)) (shares (cdr cs))))))
+
+;; One byte over each limit of the page size, and a negative payload.
+(def- no-shares () -> str
+  (cat (w/check "local.usable-479" (bt/local-size 300 479 t) 0) (w/check "local.usable-480" (bt/local-size 300 480 t) 300)
+       (w/check "local.usable-65537" (bt/local-size 300 65537 t) 0) (w/check "local.usable-65536" (bt/local-size 300 65536 t) 300)
+       (w/check "local.negative-payload" (bt/local-size -3 512 t) 0)))
+
+;; ---- Budgets ----
+
+;; The given budgets for depth, overflow pages, payload, rows, cells and bytes, and `roomy` for the others.
+(def- budget ((depth i64) (overflow i64) (payload i64) (nrows i64) (ncells i64) (nbytes i64)) -> h/SqliteLimits
+  (h/make-sqlitelimits depth overflow payload nrows ncells nbytes 77 5 60 70))
+
+;; The exact need of the table and of the index passes, and one less of a single budget is refused by its own rule.
+(def- budgets ((data str)) -> str
+  (let* ((run (lambda ((l h/SqliteLimits)) -> str (fold-text (pager data 512 l) (table-root) nil -1))) (all (joined (ref/table-rows)))
+         (ix (lambda ((l h/SqliteLimits)) -> str (fold-text (pager data 512 l) (index-root) t -1)))
+         (find (lambda ((l h/SqliteLimits)) -> str (lookup (pager data 512 l) (table-root) (r/raw-shape) 163))) (blob "163|N|Tblob|X8700,3=17,481=34,5000=51,8699=68"))
+    (cat (w/check "budget.table-exact" (funcall run (budget 2 17 8710 47 52 10917)) all)
+         (w/check "budget.depth" (funcall run (budget 1 17 8710 47 52 10917)) "sqlite: B-tree depth limit exceeded")
+         (w/check "budget.overflow" (funcall run (budget 2 16 8710 47 52 10917)) "sqlite: overflow page limit exceeded")
+         (w/check "budget.payload" (funcall run (budget 2 17 8709 47 52 10917)) "sqlite: payload exceeds limit")
+         (w/check "budget.rows" (funcall run (budget 2 17 8710 46 52 10917)) "sqlite: row limit exceeded")
+         (w/check "budget.cells" (funcall run (budget 2 17 8710 47 51 10917)) "sqlite: cell limit exceeded")
+         (w/check "budget.bytes" (funcall run (budget 2 17 8710 47 52 10916)) "sqlite: byte limit exceeded")
+         (w/check "budget.index-exact" (funcall ix (budget 2 3 1307 46 48 2275)) (joined (ref/index-rows)))
+         (w/check "budget.index-overflow" (funcall ix (budget 2 2 1307 46 48 2275)) "sqlite: overflow page limit exceeded")
+         (w/check "budget.index-payload" (funcall ix (budget 2 3 1306 46 48 2275)) "sqlite: payload exceeds limit")
+         (w/check "budget.index-cells" (funcall ix (budget 2 3 1307 46 47 2275)) "sqlite: cell limit exceeded")
+         (w/check "budget.index-rows" (funcall ix (budget 2 3 1307 45 48 2275)) "sqlite: row limit exceeded")
+         (w/check "budget.index-bytes" (funcall ix (budget 2 3 1307 46 48 2274)) "sqlite: byte limit exceeded")
+         (w/check "budget.lookup-exact" (funcall find (budget 2 17 8710 3 4 5)) blob)
+         (w/check "budget.lookup-depth" (funcall find (budget 1 17 8710 3 4 5)) "sqlite: B-tree depth limit exceeded")
+         (w/check "budget.lookup-overflow" (funcall find (budget 2 16 8710 3 4 5)) "sqlite: overflow page limit exceeded")
+         (w/check "budget.lookup-payload" (funcall find (budget 2 17 8709 3 4 5)) "sqlite: payload exceeds limit")
+         (w/check "budget.count-depth-exact" (count-text (pager data 512 (budget 2 3 5 7 9 11)) (index-root) t) "46")
+         (w/check "budget.count-depth" (count-text (pager data 512 (budget 1 3 5 7 9 11)) (index-root) t) "sqlite: B-tree depth limit exceeded"))))
+
+;; ---- Damage ----
+
+;; Offset of byte `off` of page `pgno`.
+(def- in-page ((pgno i64) (off i64)) -> i64 (fx+ (fx* 512 (fx- pgno 1)) off))
+
+;; Each case changes one field of the good file. Fold, count and lookup see it, or do not when they never read it.
+(def- damage ((data str)) -> str
+  (let* ((bad (lambda ((pgno i64) (off i64) (hex str)) -> h/Pager (pager (patched data (list (cons (in-page pgno off) hex))) 512 (roomy))))
+         (t2 (table-root)) (ix (index-root)) (raw (r/raw-shape)) (fold (lambda ((pg h/Pager)) -> str (fold-text pg t2 nil -1)))
+         (type (funcall bad 6 0 "0a")) (many (funcall bad 6 3 "00fd")) (cycle (funcall bad 2 502 "00000005")) (gone (funcall bad 2 502 "00000021"))
+         (type-bad "sqlite: corrupt B-tree page type"))
+    (cat (w/check "damage.leaf-type" (funcall fold type) type-bad) (w/check "damage.leaf-type-count" (count-text type t2 nil) type-bad)
+         (w/check "damage.leaf-type-elsewhere" (lookup type t2 raw 170) "170|N|Tlime-sssssss|R4593671619917905920")
+         (w/check "damage.leaf-type-behind-cap" (fold-text type t2 nil 13) (joined (take (ref/table-rows) 13))) (w/check "damage.leaf-type-before-cap" (fold-text type t2 nil 14) type-bad)
+         (w/check "damage.table-root-type" (funcall fold (funcall bad 2 0 "02")) type-bad) (w/check "damage.index-root-type" (fold-text (funcall bad 26 0 "05") ix t -1) type-bad)
+         (w/check "damage.pointer-array-over-page" (count-text many t2 nil) "sqlite: corrupt B-tree cell count")
+         (w/check "damage.pointer-array-to-end" (count-text (funcall bad 6 3 "00fc") t2 nil) "290")
+         (w/check "damage.child-twice" (funcall fold cycle) "sqlite: B-tree page cycle") (w/check "damage.child-twice-count" (count-text cycle t2 nil) "sqlite: B-tree page cycle")
+         (w/check "damage.child-behind-file" (funcall fold gone) "sqlite: invalid page number 33") (w/check "damage.child-behind-file-count" (count-text gone t2 nil) "sqlite: invalid page number 33")
+         (w/check "damage.child-behind-file-lookup" (lookup gone t2 raw 60) "sqlite: invalid page number 33"))))
+
+;; Overflow pages that follow each other in a circle or belong to two rows, and cells that do not fit. A lookup has no other row to compare with.
+(def- damaged-cells ((data str)) -> str
+  (let* ((bad (lambda ((pgno i64) (off i64) (hex str)) -> h/Pager (pager (patched data (list (cons (in-page pgno off) hex))) 512 (roomy))))
+         (t2 (table-root)) (raw (r/raw-shape)) (fold (lambda ((pg h/Pager)) -> str (fold-text pg t2 nil -1)))
+         (short (funcall bad 3 0 "00000003")) (chain (funcall bad 8 0 "00000008")) (late (funcall bad 21 0 "0000000a"))
+         (header (funcall bad 25 483 "1e")) (big (funcall bad 25 480 "1e")) (circle "sqlite: corrupt overflow chain") (pointer-bad "sqlite: corrupt cell pointer")
+         ;; The whole tree is still there, but the pointer to child 6 is 17, inside the pointer array that ends at 18.
+         (early (pager (patched data (list (cons (in-page 2 12) "01fb001101000000066b") (cons (in-page 2 256) "000000078162"))) 512 (roomy))))
+    (cat (w/check "damage.overflow-circle" (funcall fold short) circle) (w/check "damage.overflow-circle-lookup" (lookup short t2 raw 51) "sqlite: corrupt record")
+         (w/check "damage.long-overflow-circle" (funcall fold chain) circle) (w/check "damage.long-overflow-circle-lookup" (lookup chain t2 raw 163) "sqlite: corrupt record")
+         (w/check "damage.late-overflow-circle-lookup" (lookup late t2 raw 163) "sqlite: corrupt record")
+         (w/check "damage.shared-overflow" (funcall fold (funcall bad 3 0 "00000008")) circle)
+         (w/check "damage.record-header" (lookup header t2 raw 233) "sqlite: corrupt record") (w/check "damage.record-header-fold" (funcall fold header) "sqlite: corrupt record")
+         (w/check "damage.payload-over-page" (lookup big t2 raw 233) "sqlite: corrupt cell") (w/check "damage.payload-over-page-fold" (funcall fold big) "sqlite: corrupt cell")
+         (w/check "damage.overflow-pointer-over-page" (lookup (funcall bad 6 215 "8a1b") t2 raw 51) "sqlite: corrupt cell")
+         (w/check "damage.interior-pointer" (funcall fold early) pointer-bad) (w/check "damage.interior-pointer-count" (count-text early t2 nil) pointer-bad)
+         (w/check "damage.interior-pointer-lookup" (lookup early t2 raw 100) pointer-bad))))
+
+;; Wrong roots, the wrong kind of tree, and a pager whose usable size is outside its page.
+(def- wrong-roots ((data str)) -> str
+  (let ((pg (pager data 512 (roomy))) (over (pager data 513 (roomy))) (raw (r/raw-shape)))
+    (cat (w/check "root.zero" (fold-text pg 0 nil -1) "sqlite: invalid page number 0")
+         (w/check "root.behind-file" (count-text pg 33 nil) "sqlite: invalid page number 33")
+         (w/check "root.last-page-is-index" (count-text pg 32 t) "5")
+         (w/check "root.over-32-bits" (fold-text pg 4294967296 nil -1) "sqlite: invalid page number 4294967296")
+         (w/check "root.over-32-bits-count" (count-text pg 4294967298 nil) "sqlite: invalid page number 4294967298")
+         (w/check "root.table-as-index" (fold-text pg (table-root) t -1) "sqlite: corrupt B-tree page type")
+         (w/check "root.index-as-table" (count-text pg (index-root) nil) "sqlite: corrupt B-tree page type")
+         (w/check "root.lookup-in-index" (lookup pg (index-root) raw 51) "sqlite: corrupt B-tree page type")
+         (w/check "root.usable-over-page" (fold-text over (table-root) nil -1) "sqlite: invalid pager")
+         (w/check "root.usable-over-page-count" (count-text over (table-root) nil) "sqlite: invalid pager")
+         (w/check "root.usable-over-page-lookup" (lookup over (table-root) raw 51) "sqlite: invalid pager"))))
+
+;; ---- Exact cell bounds ----
+
+;; Page 2 of a small file with 500 usable bytes per page: a leaf with the two cell pointers `ptrs`, the bytes `low` right behind them
+;; at 12, and the bytes `high` at `off`.
+(def- small ((ptrs str) (low str) (off i64) (high str)) -> h/Pager
+  (pager (patched (s/repeat (bytes-byte 0) 1024) (list (cons 512 "0d") (cons 516 "02") (cons 520 ptrs) (cons 524 low) (cons (fx+ 512 off) high))) 500 (roomy)))
+
+;; A cell may start at the end of the pointer array and at four bytes before the end of the usable area, but not one byte outside. Every
+;; refused cell is complete: row 5 with the integer 9 takes its length from the pointer before it, and row 6 without columns ends at 500.
+(def- cell-bounds () -> str
+  (let ((exact (small "000c01f0" "0305020109" 496 "02060200")) (early (small "000b0103" "05020109" 259 "02060200")) (late (small "000c01f1" "0305020109" 497 "010601")))
+    (cat (w/same-list "cells.exact" (rows exact 2 nil -1) (list "5|I9" "6|N") 0)
+         (w/same-list "cells.in-pointer-array" (rows early 2 nil -1) (list "sqlite: corrupt cell pointer") 0)
+         (w/same-list "cells.over-usable-area" (rows late 2 nil -1) (list "sqlite: corrupt cell pointer") 0)
+         (w/check "cells.lookup-exact" (lookup exact 2 (r/raw-shape) 6) "6|N")
+         (w/check "cells.lookup-in-pointer-array" (lookup early 2 (r/raw-shape) 5) "sqlite: corrupt cell pointer")
+         (w/check "cells.lookup-over-usable-area" (lookup late 2 (r/raw-shape) 6) "sqlite: corrupt cell pointer"))))
+
+;; Print every group of checks, and the completion line after the last one.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((data (file)) (pg (pager data 512 (roomy))))
+    (w/finish (cat (folds pg) (items pg) (lookups pg) (shares (ref/local-sizes)) (no-shares) (budgets data) (damage data) (damaged-cells data) (wrong-roots data) (cell-bounds)))))

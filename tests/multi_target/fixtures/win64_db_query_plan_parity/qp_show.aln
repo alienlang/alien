@@ -1,0 +1,32 @@
+;;; Checked ASCII transcripts for the planner, B-tree and SQL front-end fixtures. A failed check never reaches `complete`.
+(module qp_show
+  (export guarded check near same-list bits finish)
+
+  ;; Text from f, or `error: ` and the message when the library stops with an error, so that a check can name the case.
+  (def guarded ((f (fn () str))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (cat "error: " (str (at r 1))))))
+
+  ;; Print the actual value, or stop at the first difference with the name of the check and both values.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+
+  ;; The 64 bits of a binary64 as an unsigned decimal number.
+  (def bits ((x f64)) -> str (str (f64->bits x)))
+
+  ;; Print every bit of a computed binary64. The tolerance is positive and inclusive, so NaN never passes.
+  (def near ((name str) (got f64) (want f64)) -> str
+    (let* ((tol 0.000000001) (delta (f64- got want)) (d (if (f64< delta 0.0) (f64- 0.0 delta) delta)))
+      (if (or (f64< d tol) (f64= d tol)) (cat name " = " (bits got) "\n")
+        (error (cat "wrong " name ": " (str got) ", expected near " (str want))))))
+
+  ;; Compare two lists item by item from index i, so that a difference names its index. A missing or surplus item is one too.
+  (def same-list ((name str) (got (list str)) (want (list str)) (i i64)) -> str
+    (cond ((and (null got) (null want)) (cat name ".count = " (str i) "\n"))
+      ((null got) (error (cat "wrong " name ": only " (str i) " items, expected " (car want))))
+      ((null want) (error (cat "wrong " name ": surplus item " (car got))))
+      (t (cat (check (cat name "." (str i)) (car got) (car want)) (same-list name (cdr got) (cdr want) (fx+ i 1))))))
+
+  ;; Emit the completion line that the harness requires, only after every check has returned.
+  (def finish ((checks str)) -> i64 (!io !exec)
+    (progn (write-stdout checks) (write-stdout "complete\n") 0)))

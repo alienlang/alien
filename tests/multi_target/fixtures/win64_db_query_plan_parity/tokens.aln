@@ -1,0 +1,82 @@
+;;; SQL tokens with kinds, texts, offsets and numbers, one statement of a script at a time, reserved words, and refused texts.
+(import qp_show :as w)
+(import result :as res)
+(import store.sql_lex :as lx)
+(import str :as s)
+(import tokens_ref :as ref)
+
+;; Bytes i and later of x in ASCII, with a backslash and two hexadecimal digits for every other byte.
+(def- ascii ((x str) (i i64)) -> str
+  (if (fx>= i (len x)) ""
+    (let ((c (byte x i))) (cat (if (and (fx>= c 32) (fx< c 127)) (bytes-byte c) (cat "\\" (s/bytes-to-hex (bytes-byte c)))) (ascii x (fx+ i 1))))))
+
+;; Kind, text, first and last offset, and number of tokens i and later.
+(def- shown ((ts (vec lx/Tok)) (i i64)) -> (list str)
+  (if (fx>= i (len ts)) nil
+    (let ((x (at ts i)))
+      (cons (cat (str (lx/tok-kind x)) " " (ascii (lx/tok-text x) 0) " " (str (lx/tok-pos x)) "-" (str (lx/tok-end x)) " " (str (lx/tok-num x)))
+        (shown ts (fx+ i 1))))))
+
+;; Tokens of a text, or the refusal as the only item. The lexer leaves through `return-val`.
+(def- tokens ((text str)) -> (list str)
+  (let ((r (catch-return (res/Ok (shown (lx/lex text) 0))))) (match r ((res/Ok xs) xs) ((res/Err e) (list e)))))
+
+;; Every token of the text on one line, or the refusal alone.
+(def- token-line ((text str)) -> str (string-join (tokens text) ", "))
+
+;; Every token of each text.
+(def- check-texts ((cs (list (tuple str str (list str))))) -> str
+  (if (null cs) "" (let ((c (car cs))) (cat (w/same-list (cat "text." (at c 0)) (tokens (at c 1)) (at c 2) 0) (check-texts (cdr cs))))))
+
+;; The refusal of each text, also behind other tokens.
+(def- check-refused ((cs (list (pair str str))) (i i64)) -> str
+  (if (null cs) ""
+    (let* ((c (car cs)) (name (cat "refuse.token-" (str i))))
+      (cat (w/check name (token-line (car c)) (cdr c)) (w/check (cat name "-behind") (token-line (cat "select b,(" (car c))) (cdr c)) (check-refused (cdr cs) (fx+ i 1))))))
+
+;; One statement after another, each from where the last one ended and with the largest parameter number before it.
+(def- check-script ((title str) (text str) (cs (list (tuple i64 i64 i64 (list str)))) (start i64) (most i64) (i i64)) -> str
+  (if (null cs) ""
+    (let* ((c (car cs)) (name (cat title "." (str i))))
+      (bind ((ts (vec lx/Tok)) (next i64) (now i64)) (lx/lex-stmt text start most)
+        (cat (w/check (cat name ".start") start (at c 0)) (w/same-list (cat name ".token") (shown ts 0) (at c 3) 0) (w/check (cat name ".next") next (at c 1))
+             (w/check (cat name ".largest-parameter") now (at c 2)) (check-script title text (cdr cs) next now (fx+ i 1)))))))
+
+;; Kind and `tok-code` of tokens i and later. Only bare words and operators have a code.
+(def- codes ((ts (vec lx/Tok)) (i i64)) -> str
+  (if (fx>= i (len ts)) "" (cat (if (fx= i 0) "" " ") (str (lx/tok-kind (at ts i))) ":" (str (lx/tok-code (at ts i))) (codes ts (fx+ i 1)))))
+
+;; The reserved words among xs, in order.
+(def- kept ((xs (list str))) -> (list str) (cond ((null xs) nil) ((lx/reserved-p (car xs)) (cons (car xs) (kept (cdr xs)))) (t (kept (cdr xs)))))
+
+;; The first parameter that lex-stmt gives when `most` is the largest number so far, or the refusal.
+(def- next-parameter ((most i64)) -> str
+  (let ((r (catch-return (bind ((ts (vec lx/Tok)) (_ i64) (now i64)) (lx/lex-stmt "?" 0 most) (res/Ok (cat (str (lx/tok-num (at ts 0))) " " (str now)))))))
+    (match r ((res/Ok x) x) ((res/Err e) e))))
+
+;; A statement without a parameter hands on the number that it got, and the next one counts from there: from 0 as in a new script, and
+;; from 5 as behind other statements.
+(def- without-parameter () -> str
+  (cat (check-script "script.no-parameter-from-0" (ref/plain-script) (ref/plain-parts 0) 0 0 0)
+       (check-script "script.no-parameter-from-5" (ref/plain-script) (ref/plain-parts 5) 0 5 0)))
+
+;; SQLite names all of `1.5e`, but the lexer stops at the point, so only the part that both name is fixed here. The rest is printed.
+(def- fraction-without-exponent () -> str
+  (let ((got (token-line "1.5e")))
+    (if (s/starts-with got "sql: unrecognized token: \"1") (cat "refuse.fraction-without-exponent-prefix = " got "\n")
+      (error (cat "wrong refuse.fraction-without-exponent-prefix: " got)))))
+
+;; The largest parameter number passes and the next one does not. BLOB literals and named parameters are SQLite, but not Alien SQL.
+(def- limits () -> str
+  (let ((range "sql: variable number must be between ?1 and ?32766"))
+    (cat (w/check "limit.parameter-32766" (token-line "?32766") "7 ?32766 0-6 32766, 8  6-6 0") (w/check "limit.parameter-32767" (token-line "?32767") range)
+         (w/check "limit.leading-zeros" (token-line "$00032766") "7 $00032766 0-9 32766, 8  9-9 0") (w/check "limit.behind-32765" (next-parameter 32765) "32766 32766")
+         (w/check "limit.behind-32766" (next-parameter 32766) range) (w/check "limit.bare-behind-32766" (token-line "?32766,?") range)
+         (w/check "refuse.blob" (token-line "x'41'") "sql: blob literals are not supported") (w/check "refuse.blob-upper" (token-line "X'41'") "sql: blob literals are not supported")
+         (w/check "refuse.named-parameter" (token-line "$ab") "sql: unrecognized token: \"$ab\"") (w/check "refuse.parameter-with-letter" (token-line "?5x") "sql: unrecognized token: \"?5x\""))))
+
+;; Print every group of checks, and the completion line after the last one.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (check-texts (ref/texts)) (check-script "script" (ref/script) (ref/script-parts) 0 5 0) (without-parameter) (check-refused (ref/refused-texts) 0)
+                 (w/check "codes" (codes (lx/lex "and \"and\" 'and' = ?31 32 3.5 is x") 0) "1:31 2:0 5:0 6:16 7:0 3:0 4:0 1:33 1:0 8:0")
+                 (w/same-list "reserved" (kept (append (ref/free-words) (ref/reserved))) (ref/reserved) 0) (fraction-without-exponent) (limits))))

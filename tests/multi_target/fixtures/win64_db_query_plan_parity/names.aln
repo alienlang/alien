@@ -1,0 +1,148 @@
+;;; Column names in SQL scopes: cached relation metadata, qualified and bare lookups over a join, USING and NATURAL columns, and
+;;; names made distinct. A model in Python gave the lookups, and SQLite 3.36 gave the distinct names.
+(import qp_show :as w)
+(import store.sql_scope :as sc)
+(import str :as s)
+
+;; ---- Text ----
+
+;; Words separated by spaces.
+(def- words ((xs (list str))) -> str (string-join xs " "))
+
+;; Numbers separated by spaces.
+(def- numbers ((xs (list i64))) -> str (if (null xs) "" (cat (str (car xs)) (if (null (cdr xs)) "" " ") (numbers (cdr xs)))))
+
+;; Names in a set, sorted, because a map promises no order.
+(def- set-text ((m (map str bool))) -> str (words (s/sort-strings (map-keys m))))
+
+;; Text of a list, or `none` when it is empty.
+(def- or-none ((x str)) -> str (if (equal x "") "none" x))
+
+;; `NIL` when a lookup has no name, else `STR:` and the name, so that no name in text looks like a missing one.
+(def- maybe-name ((x (? str))) -> str (if (null x) "NIL" (cat "STR:" x)))
+
+;; `offset:affinity` of each match in order.
+(def- match-texts ((xs (list (pair i64 i64)))) -> (list str)
+  (if (null xs) nil (cons (cat (str (car (car xs))) ":" (str (cdr (car xs)))) (match-texts (cdr xs)))))
+;; The same on one line, or `none`.
+(def- matches ((xs (list (pair i64 i64)))) -> str (or-none (words (match-texts xs))))
+
+;; Key, position, affinity and display name of each listed key.
+(def- infos ((m (map str sc/ColInfo)) (ks (list str))) -> str
+  (if (null ks) ""
+    (let ((c (or (get m (car ks)) (error (cat "wrong column map: no " (car ks))))))
+      (cat (car ks) "=" (str (sc/colinfo-idx c)) ":" (str (sc/colinfo-aff c)) ":" (sc/colinfo-name c) (if (null (cdr ks)) "" " ") (infos m (cdr ks))))))
+
+;; All of a column map in the order of its keys.
+(def- map-text ((m (map str sc/ColInfo))) -> str (infos m (s/sort-strings (map-keys m))))
+
+;; Every field of a source.
+(def- source-text ((x sc/Source)) -> str
+  (match x
+    ((sc/Source aliased alias cols names affs base hidden colmap)
+     (cat (if aliased "as " "bare ") alias "@" (str base) " [" (words cols) "] [" (words names) "] [" (numbers affs) "] hidden [" (set-text hidden) "] {" (map-text colmap) "}"))))
+
+;; Alias, offset and hidden names of each source.
+(def- briefly ((xs (list sc/Source))) -> str
+  (if (null xs) ""
+    (cat (match (car xs) ((sc/Source _ alias _ _ _ base hidden _) (cat alias "@" (str base) "[" (set-text hidden) "]"))) (if (null (cdr xs)) "" " ") (briefly (cdr xs)))))
+
+;; ---- Scopes ----
+
+;; The first `o`, behind three columns of an outer scope.
+(def- order-source () -> sc/Source (sc/table-source t "o" (list "Id" "Region" "Qty") (list 4 2 5) 3))
+;; Customers `c`, with names in other letter cases.
+(def- customer-source () -> sc/Source (sc/table-source t "c" (list "REGION" "iD" "Note" "credit") (list 2 3 1 5) 6))
+;; A subquery without a name.
+(def- subquery-source () -> sc/Source (sc/table-source nil "" (list "note" "QTY" "id") (list 1 4 3) 10))
+;; The second `o`, with other columns except for `qty`.
+(def- again-source () -> sc/Source (sc/table-source t "o" (list "Qty" "extra" "note") (list 5 1 2) 13))
+;; FROM o, c, (SELECT ...), o. `id` occurs three times, and `o` twice.
+(def- scope () -> (list sc/Source) (list (order-source) (customer-source) (subquery-source) (again-source)))
+
+;; The same scope after joins that hide columns of the later sources.
+(def- joined-scope () -> (list sc/Source)
+  (append (list (order-source))
+    (append (sc/hide-cols (list (customer-source) (subquery-source)) (list "region" "note")) (sc/hide-cols (list (again-source)) (list "qty" "extra")))))
+
+;; ---- Checks ----
+
+;; Metadata of a relation, where the first of two equal names counts, and with lowercase names given.
+(def- metadata () -> str
+  (let* ((meta (sc/build-relmeta (list "Beta" "alpha" "BETA" "Gamma") (list 5 2 4 3))) (lower (sc/build-relmeta-lower (list "k2" "k1" "k2") (list "K2" "k1" "k2") (list 3 1 4)))
+         (show (lambda ((m sc/RelMeta)) -> str
+                 (cat (str (sc/relmeta-width m)) " [" (words (sc/relmeta-lcols m)) "] [" (words (sc/relmeta-names m)) "] [" (numbers (sc/relmeta-affs m)) "] ("
+                      (set-text (sc/relmeta-colset m)) ") {" (map-text (sc/relmeta-colmap m)) "}"))))
+    (cat (w/check "relation.metadata" (funcall show meta)
+           "4 [beta alpha beta gamma] [Beta alpha BETA Gamma] [5 2 4 3] (alpha beta gamma) {alpha=1:2:alpha beta=0:5:Beta gamma=3:3:Gamma}")
+         (w/check "relation.lowercase-given" (funcall show lower) "3 [k2 k1 k2] [K2 k1 k2] [3 1 4] (k1 k2) {k1=1:1:k1 k2=0:3:K2}")
+         (w/check "relation.column-map-from-7" (map-text (sc/build-colmap (list "u" "v" "u") (list "U" "V" "u") (list 1 4 3) 7 (map))) "u=7:1:U v=8:4:V")
+         (w/check "source.from-metadata" (source-text (sc/table-source-meta t "g" meta 9))
+           "as g@9 [beta alpha beta gamma] [Beta alpha BETA Gamma] [5 2 4 3] hidden [] {alpha=1:2:alpha beta=0:5:Beta gamma=3:3:Gamma}")
+         (w/check "source.subquery" (source-text (subquery-source)) "bare @10 [note qty id] [note QTY id] [1 4 3] hidden [] {id=2:3:id note=0:1:note qty=1:4:QTY}")
+         (w/check "source.distinct-columns" (sc/sources-col-count (list (sc/table-source-meta t "g" meta 9) (again-source)) 20) 26))))
+
+;; Bare names give every visible match, the last source first and behind what the caller had.
+(def- bare-names () -> str
+  (let ((find (lambda ((srcs (list sc/Source)) (col str)) -> str (matches (reverse (sc/find-unqual srcs col nil))))) (all (scope)) (joined (joined-scope)))
+    (cat (w/check "bare.three" (funcall find all "id") "3:4 7:3 12:3") (w/check "bare.unhidden" (funcall find all "qty") "5:5 11:4 13:5")
+         (w/check "bare.one-hidden" (funcall find joined "qty") "5:5 11:4") (w/check "bare.two-hidden" (funcall find joined "note") "15:2")
+         (w/check "bare.all-hidden" (funcall find joined "extra") "none") (w/check "bare.unknown" (funcall find all "zip") "none")
+         (w/check "bare.behind-given" (matches (sc/find-unqual all "region" (list (cons 2 9)))) "6:2 4:2 2:9"))))
+
+;; `o.qty` is ambiguous until USING hides the second one, a hidden column still answers to its table alone, and a subquery has no name.
+(def- qualified-names () -> str
+  (let ((find (lambda ((srcs (list sc/Source)) (tbl str) (col str)) -> str (matches (reverse (sc/find-qual srcs tbl col nil))))) (all (scope)) (joined (joined-scope)))
+    (cat (w/check "qualified.two" (funcall find all "o" "qty") "5:5 13:5") (w/check "qualified.second-hidden" (funcall find joined "o" "qty") "5:5")
+         (w/check "qualified.only-hidden" (funcall find joined "o" "extra") "14:1") (w/check "qualified.other-table" (funcall find all "c" "note") "8:1")
+         (w/check "qualified.not-in-table" (funcall find all "c" "qty") "none") (w/check "qualified.subquery" (funcall find all "" "note") "none")
+         (w/check "display.bare" (maybe-name (sc/ref-name (cdr all) nil "o" "id")) "STR:iD") (w/check "display.qualified" (maybe-name (sc/ref-name all t "c" "region")) "STR:REGION")
+         (w/check "display.wrong-table" (maybe-name (sc/ref-name all t "c" "qty")) "NIL") (w/check "display.unnamed-subquery" (maybe-name (sc/ref-name all t "" "note")) "NIL"))))
+
+;; NATURAL JOIN columns come in the order of the left side, once each, from both ways to find them. Hidden ones do not count on either side.
+(def- shared-names () -> str
+  (let* ((a (sc/table-source t "l" (list "K3" "pad" "k1" "K9" "k5") (list 4 1 2 3 5) 2)) (b (sc/table-source t "m" (list "k7" "K1" "k2") (list 1 2 3) 7))
+         (c (sc/table-source t "r" (list "k2" "K5" "zz" "k1" "k7") (list 3 3 3 3 3) 10)) (d (sc/table-source t "s" (list "K3" "k5" "k9" "new") (list 4 4 4 4) 15))
+         (ls (list a b)) (rs (list c d)) (hl (append (sc/hide-cols (list a) (list "k1" "k9")) (list b))) (hr (append (sc/hide-cols (list c) (list "k7")) (list d))))
+    (cat (w/check "natural.direct" (words (sc/common-cols-direct ls rs)) "k3 k1 k9 k5 k7 k2")
+         (w/check "natural.by-map" (words (sc/common-cols-jmap (sc/build-unqual-map ls (map)) rs)) "k3 k1 k9 k5 k7 k2")
+         (w/check "natural.hidden-direct" (words (sc/common-cols-direct hl hr)) "k3 k5 k1 k2")
+         (w/check "natural.hidden-by-map" (words (sc/common-cols-jmap (sc/build-unqual-map hl (map)) hr)) "k3 k5 k1 k2"))))
+
+;; Up to two matches per name from the left, hidden sets that grow, and sources by name.
+(def- maps-and-hiding () -> str
+  (let* ((all (scope)) (m (sc/build-unqual-map all (map))) (j (sc/build-unqual-map (joined-scope) (map))) (twice (sc/hide-cols (sc/hide-cols (list (customer-source)) (list "note")) (list "id" "region"))))
+    (cat (w/check "map.two-of-three" (matches (get-or m "id" nil)) "3:4 7:3") (w/check "map.hidden-skipped" (matches (get-or j "note" nil)) "15:2")
+         (w/check "map.names" (words (s/sort-strings (map-keys m))) "credit extra id note qty region") (w/check "map.visible-names" (words (s/sort-strings (map-keys j))) "credit id note qty region")
+         (w/check "hide.twice" (briefly twice) "c@6[id note region]") (w/check "hide.nothing" (briefly (sc/hide-cols (cdr (joined-scope)) nil)) "c@6[note region] @10[note region] o@13[extra qty]")
+         (w/check "named.o" (briefly (sc/sources-named (joined-scope) "o" nil)) "o@3[] o@13[extra qty]") (w/check "named.subquery" (or-none (briefly (sc/sources-named all "" nil))) "none"))))
+
+;; Whether equal aliases share a visible column, and whether they share any column.
+(def- clash ((xs (list sc/Source))) -> str (cat (if (sc/dup-alias-cols xs nil) "visible" "none") " " (if (sc/dup-alias-cols xs t) "all" "none")))
+
+;; Two sources `o` share `qty`, which no longer counts for `*` when either is hidden. Other aliases, other columns and subqueries never clash, but an empty alias is one.
+(def- clashes () -> str
+  (let ((a (order-source)) (b (again-source)) (empty (sc/table-source t "" (list "zip" "note") (list 2 1) 21)) (hide (lambda ((x sc/Source)) -> (list sc/Source) (sc/hide-cols (list x) (list "qty")))))
+    (cat (w/check "clash.shared-column" (clash (scope)) "visible all") (w/check "clash.hidden-right" (clash (cons a (funcall hide b))) "none all")
+         (w/check "clash.hidden-left" (clash (append (funcall hide a) (list b))) "none all") (w/check "clash.other-alias" (clash (list a (customer-source))) "none none")
+         (w/check "clash.other-columns" (clash (list a (sc/table-source t "o" (list "zip" "note") (list 2 1) 21))) "none none")
+         (w/check "clash.subqueries" (clash (list (subquery-source) (subquery-source))) "none none")
+         (w/check "clash.subquery-before-empty-alias" (clash (list (subquery-source) empty)) "none none") (w/check "clash.subquery-behind-empty-alias" (clash (list empty (subquery-source))) "none none")
+         (w/check "clash.empty-aliases" (clash (list empty empty)) "visible all"))))
+
+;; Names that SQLite 3.36 gives the columns of CREATE TABLE AS and of a subquery.
+(def- distinct-names () -> str
+  (cat (w/check "distinct.mixed" (words (sc/dedupe-cols (list "a" "A" "b:2" "a" "a:1" "B:2" "b" "c:x" "C:X" "a:7" "a:7" "d:" "D:")))
+         "a A:1 b:2 a:2 a:3 B:1 b c:x C:X:1 a:7 a:4 d: D:1")
+       (w/check "distinct.taken-suffix" (words (sc/dedupe-cols (list "x" "X:1" "x" "x:2" "X"))) "x X:1 x:2 x:3 X:4")))
+
+;; Set helpers with a smaller left and a smaller right side, and the charge for 16 column operations.
+(def- sets () -> str
+  (let ((few (sc/add-col-names (list "Qty" "ID") (map))) (many (sc/add-str-keys (list "id" "note" "zip") (map))))
+    (cat (w/check "set.union-into-right" (set-text (sc/str-set-union few many)) "id note qty zip") (w/check "set.union-into-left" (set-text (sc/str-set-union many few)) "id note qty zip")
+         (w/check "set.common-left" (sc/str-set-count-common few (sc/add-str-keys (list "qty") many)) 2) (w/check "set.common-right" (sc/str-set-count-common many few) 1)
+         (w/check "charge.32" (sc/scan-cost 32) 2) (w/check "charge.33" (sc/scan-cost 33) 3) (w/check "charge.negative" (sc/scan-cost -20) 0))))
+
+;; Print every group of checks, and the completion line after the last one.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (metadata) (bare-names) (qualified-names) (shared-names) (maps-and-hiding) (clashes) (distinct-names) (sets))))
