@@ -3759,7 +3759,9 @@
 
 ;; Appends n copies of byte b.
 (def- w7g-fill ((g W7G) (b i64) (n i64)) -> W7G
-  (if (fx<= n 0) g (w7g-fill (w7g-byte g b) b (fx- n 1))))
+  (if (fx<= n 0) g
+    (let ((p (w7g-p g)))
+      (make-w7g (u8-vec-fill (w7g-v g) p n b) (fx+ p n) (w7g-st g)))))
 
 ;; Appends n bytes copied from dist back, repeating the period when dist < n.
 (def- w7g-copy ((g W7G) (dist i64) (n i64)) -> W7G
@@ -3935,17 +3937,39 @@
 (def- w7g-plant-lens ((g W7G) (ls (list i64))) -> W7G
   (if (null ls) g (w7g-plant-lens (w7g-plant g 300 (car ls)) (cdr ls))))
 
-;; Training prefix of k pieces: kind 0 = 6-byte words of 512 (short matches), else 40-byte phrases of 16 (long ones,
-;; after a leading run, so level 1 sees a high match ratio from its first tokens).
+;; Writes n pseudo-random bytes into one affine fixture buffer.
+(def- w7g-prefix-rand! ((v !u8-vec) (p i64) (n i64) (st i64)) -> !u8-vec
+  (if (fx<= n 0) v
+    (let ((s1 (lcg31 st)))
+      (w7g-prefix-rand! (u8-vec-set v p (fx+ 97 (fxmod (fxshr s1 16) 16)))
+                       (fx+ p 1) (fx- n 1) s1))))
+
+;; Builds each training piece in place, preserving the fixture's independent generator state.
+(def- w7g-prefix-in! ((v !u8-vec) (p i64) (gst i64) (k i64) (kind i64) (st i64)) -> W7G
+  (if (fx<= k 0)
+    (make-w7g v p gst)
+    (let* ((s1 (lcg31 st))
+           (r (fxshr s1 16))
+           (seed (fx+ 1000 (fxand r (if (fx= kind 0) 511 15))))
+           (run (and (fx= kind 1) (fx= (fxand k 15) 0)))
+           (n
+             (cond
+               ((fx= kind 0) 6)
+               (run 41)
+               (t 40)))
+           ((v1 !u8-vec) (if run
+                          (u8-vec-set (u8-vec-fill v p 40 122)
+                                      (fx+ p 40) (vec-ref #(65 66 67) (fxmod r 3)))
+                          (w7g-prefix-rand! v p n seed))))
+      (w7g-prefix-in! v1 (fx+ p n) gst (fx- k 1) kind s1))))
+
+;; Training prefix of k pieces: kind 0 = 6-byte words of 512, else 40-byte phrases of 16 after a leading run.
+;; The affine loop avoids copying the full fixture buffer for every byte.
 (def- w7g-prefix ((g W7G) (k i64) (kind i64) (st i64)) -> W7G
   (if (fx<= k 0) g
-    (let* ((s1 (lcg31 st)) (r (fxshr s1 16))
-           (seed (fx+ 1000 (fxand r (if (fx= kind 0) 511 15))))
-           (g1 (if (and (fx= kind 1) (fx= (fxand k 15) 0))
-                 (w7g-byte (w7g-fill g 122 40) (vec-ref #(65 66 67) (fxmod r 3)))
-                 (let ((w (w7g-rand (make-w7g (w7g-v g) (w7g-p g) seed) (if (fx= kind 0) 6 40) 97 16)))
-                   (make-w7g (w7g-v w) (w7g-p w) (w7g-st g))))))
-      (w7g-prefix g1 (fx- k 1) kind s1))))
+    (let* ((src (w7g-v g)) (n (u8-vec-len src))
+           ((v !u8-vec) (u8-vec-copy (u8-vec-make n 0) 0 src 0 n)))
+      (w7g-prefix-in! v (w7g-p g) (w7g-st g) k kind st))))
 
 ;; True when every value in xs is marked at seen[base + x].
 (def- w7g-all? ((seen &i32-vec) (base i64) (xs (list i64))) -> bool
