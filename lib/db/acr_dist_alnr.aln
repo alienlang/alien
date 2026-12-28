@@ -901,49 +901,160 @@
   (def- group-procs ((ps (list DanProc)) (gid i64) (acc (list DanProc))) -> (list DanProc)
     (cond ((null ps) (reverse acc)) ((fx= (danproc-gid (car ps)) gid) (group-procs (cdr ps) gid (cons (car ps) acc))) (t (group-procs (cdr ps) gid acc))))
 
-  ;; Follower with the highest replication seq (it holds every quorum-acknowledged write).
-  (def- best ((ps (list DanProc)) (top (? DanProc)) (seq i64)) -> (? DanProc) !io
-    (if (null ps) top
-      (let ((h (dist-alnr-health (danproc-port (car ps)))))
-        (if (and (not (null h)) (fx> (danhealth-seq h) seq)) (best (cdr ps) (car ps) (danhealth-seq h)) (best (cdr ps) top seq)))))
+  ;; One atomic fence reply: the replica, its new epoch and the durable seq inside the same barrier.
+  (struct Fenced (proc DanProc) (epoch i64) (seq i64))
 
-  ;; Mark p as primary in the process list.
+  ;; One extended fence call to p.
+  (def- fence-call ((p DanProc)) -> (? str) !io
+    (ctl-call (danproc-port p) 58 (cat (bytes-byte 0) (dn/dan-enc-i61s nil) (dn/dan-i61 0) (dn/dan-i61 -1))))
+
+  ;; Demote every replica in ps through the extended ROLE fence: (fenced, failed, legacy replies). Only a
+  ;; 21-byte success counts. A dropped reply from a node still answering HEALTH earns one idempotent retry.
+  (def- fence-procs ((ps (list DanProc)) (ok (list Fenced)) (bad (list DanProc)) (legacy i64))
+      -> (tuple (list Fenced) (list DanProc) i64) !io
+    (if (null ps) (vec (reverse ok) (reverse bad) legacy)
+      (let* ((r0 (fence-call (car ps)))
+             (r (if (and (null r0) (not (null (dist-alnr-health (danproc-port (car ps)))))) (fence-call (car ps)) r0)))
+        (if (and (not (null r)) (fx= (len r) 21) (fx= (byte r 0) 0))
+          (fence-procs (cdr ps) (cons (make-fenced (car ps) (dn/dan-rd-i61 r 5) (dn/dan-rd-i61 r 13)) ok) bad legacy)
+          (fence-procs (cdr ps) ok (cons (car ps) bad) (if (and (not (null r)) (fx= (len r) 5)) (fx+ legacy 1) legacy))))))
+
+  ;; Replicas of fence replies, in order.
+  (def- fenced-procs ((fs (list Fenced)) (acc (list DanProc))) -> (list DanProc)
+    (if (null fs) (reverse acc) (fenced-procs (cdr fs) (cons (fenced-proc (car fs)) acc))))
+
+  ;; Highest epoch a fence reported, or n.
+  (def- max-epoch ((fs (list Fenced)) (n i64)) -> i64
+    (if (null fs) n (max-epoch (cdr fs) (if (fx> (fenced-epoch (car fs)) n) (fenced-epoch (car fs)) n))))
+
+  ;; Primary worth restoring: among nodes claiming that role, the highest seq wins and followers break ties.
+  ;; Taking the first claim would crown an outdated restarted primary, which restart puts first in the list.
+  (def- live-primary ((ps (list DanProc)) (top (? DanProc)) (seq i64) (fols i64)) -> (? DanProc) !io
+    (if (null ps) top
+      (let* ((h (dist-alnr-health (danproc-port (car ps)))) (claim (and (not (null h)) (danhealth-primary h)))
+             (hseq (if (null h) -1 (danhealth-seq h))) (n (if claim (dist-alnr-followers (danproc-port (car ps))) -1))
+             (won (and claim (or (fx> hseq seq) (and (fx= hseq seq) (fx> n fols))))))
+        (if won (live-primary (cdr ps) (car ps) hseq n) (live-primary (cdr ps) top seq fols)))))
+
+  ;; Fence reply with the highest durable seq. Promotion never asks HEALTH which fenced replica won.
+  (def- best-fenced ((fs (list Fenced)) (top (? Fenced))) -> (? Fenced)
+    (if (null fs) top
+      (best-fenced (cdr fs) (if (or (null top) (fx> (fenced-seq (car fs)) (fenced-seq top))) (car fs) top))))
+
+  ;; Fence reply for replica rep, if it fenced.
+  (def- fenced-of ((fs (list Fenced)) (rep i64)) -> (? Fenced)
+    (cond ((null fs) nil) ((fx= (danproc-rep (fenced-proc (car fs))) rep) (car fs)) (t (fenced-of (cdr fs) rep))))
+
+  ;; Replication seq of the replica at port (-1 when unreachable).
+  (def- seq-of ((port i64)) -> i64 !io (let ((h (dist-alnr-health port))) (if (null h) -1 (danhealth-seq h))))
+
+  ;; Why an unfenced replica blocks promotion, from one HEALTH call each. Separate calls could drop a
+  ;; replica between checks, and a hung one would cost another full timeout. After this refusal, call
+  ;; dist-alnr-promote again to recover.
+  (def- unfenced-why ((ps (list DanProc)) (seq i64)) -> str !io
+    (if (null ps) ""
+      (let ((h (dist-alnr-health (danproc-port (car ps)))))
+        (cond ((and (not (null h)) (danhealth-primary h)) "an unfenced replica still claims primary")
+              ((and (not (null h)) (fx> (danhealth-seq h) seq)) "an unfenced replica holds newer writes")
+              (t (unfenced-why (cdr ps) seq))))))
+
+  ;; Outcome of a lost promotion reply: 1 landed, 0 didn't, -1 can't tell. HEALTH has no epoch, so a
+  ;; bounded ROLE refusal supplies it untouched. On -1 nobody is demoted; call dist-alnr-promote again.
+  (def- promoted-state ((p DanProc) (floor i64)) -> i64 !io
+    (let* ((h0 (dist-alnr-health (danproc-port p))) (h (if (null h0) (dist-alnr-health (danproc-port p)) h0))
+           (body (cat (bytes-byte 0) (dn/dan-enc-i61s nil) (dn/dan-i61 0) (dn/dan-i61 0)))
+           (r0 (if (and (not (null h)) (danhealth-primary h)) (ctl-call (danproc-port p) 58 body) nil))
+           (r (if (and (null r0) (not (null h)) (danhealth-primary h)) (ctl-call (danproc-port p) 58 body) r0)))
+      (cond ((or (null h) (not (danhealth-primary h))) 0)
+            ((or (null r) (not (fx= (len r) 21))) -1)
+            ((fx>= (dn/dan-rd-i61 r 5) floor) 1)
+            (t 0))))
+
+  ;; Highest HEALTH seq among replicas other than rep.
+  (def- max-other-seq ((ps (list DanProc)) (rep i64) (n i64)) -> i64 !io
+    (if (null ps) n
+      (let ((q (if (fx= (danproc-rep (car ps)) rep) -1 (seq-of (danproc-port (car ps))))))
+        (max-other-seq (cdr ps) rep (if (fx> q n) q n)))))
+
+  ;; Mark p as its group's only primary in the process list.
   (def- mark-primary ((ps (list DanProc)) (p DanProc) (acc (list DanProc))) -> (list DanProc)
     (if (null ps) (reverse acc)
       (mark-primary (cdr ps) p
-        (cons (if (equal (car ps) p) (danproc-with-primary p t) (car ps)) acc))))
+        (cons (if (fx= (danproc-gid (car ps)) (danproc-gid p)) (danproc-with-primary (car ps) (fx= (danproc-rep (car ps)) (danproc-rep p))) (car ps)) acc))))
 
   ;; Ports of ps except p.
   (def- other-ports ((ps (list DanProc)) (p DanProc) (acc (list i64))) -> (list i64)
     (cond ((null ps) (reverse acc)) ((fx= (danproc-rep (car ps)) (danproc-rep p)) (other-ports (cdr ps) p acc))
           (t (other-ports (cdr ps) p (cons (danproc-port (car ps)) acc)))))
 
-  ;; Ask p to become primary of its group with the other live replicas ps as followers; returns the cluster and the
-  ;; number of followers it attached.
-  (def- promote-proc ((cl DanCluster) (ps (list DanProc)) (p DanProc)) -> (res/Result (pair DanCluster i64) str) !io
-    (let* ((fols (dn/dan-enc-i61s (other-ports ps p nil)))
-           (r (ctl-call (danproc-port p) 58 (cat (bytes-byte 1) fols))))
+  ;; Make p primary above every fenced survivor, with the rest of ps as followers. Requests stay readable by
+  ;; older nodes, but this coordinator accepts only the extended reply that proves epoch and seq together.
+  (def- promote-proc ((cl DanCluster) (ps (list DanProc)) (p DanProc) (floor i64)) -> (res/Result (pair DanCluster i64) str) !io
+    (let* ((body (cat (bytes-byte 1) (dn/dan-enc-i61s (other-ports ps p nil)) (dn/dan-i61 floor) (dn/dan-i61 -1)))
+           (r (ctl-call (danproc-port p) 58 body)))
       (cond ((null r) (res/Err "promote: replica unreachable"))
-            ((or (not (fx= (len r) 5)) (not (fx= (byte r 0) 0))) (res/Err "promote refused"))
-            (t (let ((up (mark-primary (dancluster-procs cl) p nil)))
-                 (res/Ok (cons (dancluster-with-procs cl up) (bytes-u32-at r 1))))))))
+            ((or (not (fx= (len r) 21)) (not (fx= (byte r 0) 0))) (res/Err "promote refused"))
+            (t (res/Ok (cons (dancluster-with-procs cl (mark-primary (dancluster-procs cl) p nil)) (bytes-u32-at r 1)))))))
 
-  ;; Promote the most up-to-date surviving follower of gid (after its primary died) and attach the remaining
-  ;; in-sync followers; returns the cluster and the number of attached followers.
+  ;; Prior primary only when it fenced at the highest seq. Restoring an overtaken one could undo a
+  ;; concurrent promoter, while an unfenced one never proved what it holds.
+  (def- restorable ((fs (list Fenced)) (prior (? DanProc)) (top Fenced)) -> (? DanProc)
+    (let ((f (if (null prior) nil (fenced-of fs (danproc-rep prior)))))
+      (if (and (not (null f)) (fx= (fenced-seq f) (fenced-seq top))) prior nil)))
+
+  ;; Demote p through the extended fence, ignoring the result. This clears a candidate whose promotion
+  ;; reply may have been lost, so restoration can't leave two nodes claiming primary.
+  (def- demote-proc ((p DanProc) (floor i64)) -> bool !io
+    (let ((_ (ctl-call (danproc-port p) 58 (cat (bytes-byte 0) (dn/dan-enc-i61s nil) (dn/dan-i61 floor) (dn/dan-i61 -1))))) t))
+
+  ;; Restore an old-node primary through legacy ROLE, since its cluster can't speak the extended reply.
+  (def- restore-legacy ((ps (list DanProc)) (prior (? DanProc))) -> str !io
+    (if (null prior) ""
+      (let ((r (ctl-call (danproc-port prior) 58 (cat (bytes-byte 1) (dn/dan-enc-i61s (other-ports ps prior nil))))))
+        (if (and (not (null r)) (fx= (len r) 5) (fx= (byte r 0) 0)) "" "; restoring the prior primary failed: legacy promote refused"))))
+
+  ;; Put a demoted primary back after a refused promotion; returns error text when that restoration fails.
+  (def- restore-primary ((cl DanCluster) (ps (list DanProc)) (prior (? DanProc)) (floor i64)) -> str !io
+    (if (null prior) "" (match (promote-proc cl ps prior floor) ((res/Ok _) "") ((res/Err e) (cat "; restoring the prior primary failed: " e)))))
+
+  ;; Fence survivors and promote want, or the highest fence-reply seq when want is nil. An unfenced survivor
+  ;; reporting newer writes still blocks promotion, but membership and survivor counts keep their old rules.
+  (def- promote-run ((cl DanCluster) (ps (list DanProc)) (want (? DanProc)))
+      -> (res/Result (pair DanCluster i64) str) !io
+    (let* ((prior0 (live-primary ps nil -1 -1)) (f (fence-procs ps nil nil 0)) (top (best-fenced (at f 0) nil)) (floor (fx+ (max-epoch (at f 0) 0) 1)))
+      (if (null top)
+        (res/Err (cat "no live follower" (if (and (fx> (len ps) 0) (fx= (at f 2) (len ps))) (restore-legacy ps prior0) "")))
+        (let* ((prior (restorable (at f 0) prior0 top)) (mine (if (null want) top (fenced-of (at f 0) (danproc-rep want))))
+               (blocked (unfenced-why (at f 1) (fenced-seq top)))
+               (why (cond ((fx> (len blocked) 0) blocked)
+                          ((null mine) "no such live replica")
+                          ((fx< (fenced-seq mine) (fenced-seq top)) "replica is behind")
+                          (t ""))))
+          (if (or (fx> (len why) 0) (null mine))
+            (res/Err (cat why (if (string-eq-at why 0 "an unfenced replica") "" (restore-primary cl ps prior floor))))
+            (match (promote-proc cl ps (fenced-proc mine) floor)
+              ((res/Ok v) (res/Ok v))
+              ((res/Err e)
+               (let ((st (promoted-state (fenced-proc mine) floor)))
+                 (cond ((fx= st 1)
+                        (res/Ok (cons (dancluster-with-procs cl (mark-primary (dancluster-procs cl) (fenced-proc mine) nil))
+                                  (dist-alnr-followers (danproc-port (fenced-proc mine))))))
+                       ((or (fx< st 0) (null prior)) (res/Err e))
+                     (t (let ((_ (demote-proc (fenced-proc mine) (fx+ floor 1))))
+                          (res/Err (cat e (restore-primary cl ps prior (fx+ floor 2)))))))))))))))
+
+  ;; Promote the most up-to-date surviving replica of gid, attaching the other fenced survivors.
   (def dist-alnr-promote ((cl DanCluster) (gid i64)) -> (res/Result (pair DanCluster i64) str) !io
-    (let* ((ps (group-procs (dancluster-procs cl) gid nil)) (p (best ps nil -1)))
-      (if (null p) (res/Err "no live follower") (promote-proc cl ps p))))
+    (promote-run cl (group-procs (dancluster-procs cl) gid nil) nil))
 
-  ;; Replication seq of the replica at port (-1 when unreachable).
-  (def- seq-of ((port i64)) -> i64 !io (let ((h (dist-alnr-health port))) (if (null h) -1 (danhealth-seq h))))
-
-  ;; Promote replica rep of gid, refusing unless it holds the highest replication seq among the live replicas (a
-  ;; tie with another replica is allowed: both hold every quorum-acknowledged write).
+  ;; Promote replica rep of gid. Existence and HEALTH seqs are checked before fencing, so common refusals
+  ;; don't touch a healthy group; a later refusal restores its primary when that primary still leads.
   (def dist-alnr-promote-to ((cl DanCluster) (gid i64) (rep i64)) -> (res/Result (pair DanCluster i64) str) !io
-    (let* ((ps (group-procs (dancluster-procs cl) gid nil)) (p (find-proc ps gid rep)) (top (best ps nil -1)))
-      (cond ((or (null p) (null top)) (res/Err "no such live replica"))
-            ((fx< (seq-of (danproc-port p)) (seq-of (danproc-port top))) (res/Err "replica is behind"))
-            (t (promote-proc cl ps p)))))
+    (let* ((ps (group-procs (dancluster-procs cl) gid nil)) (p (find-proc ps gid rep)) (hi (max-other-seq ps rep -1))
+           (seq (if (null p) -1 (seq-of (danproc-port p)))))
+      (cond ((or (null p) (fx< seq 0)) (res/Err "no such live replica"))
+            ((fx> hi seq) (res/Err "replica is behind"))
+            (t (promote-run cl ps p)))))
 
   ;; Restart a killed (or lagging) replica as a follower that rejoins its group's current primary: it reopens its old
   ;; directory, finds the primary among the other live replicas, installs the primary's paginated snapshot and is
