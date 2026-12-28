@@ -1,0 +1,148 @@
+;;; tests/ml/ffi/inproc/plan_drivers/calls.aln -- The functions of libalien_ml_rt.so that the plan driver calls, each with its checks.
+;;;
+;;; Handles are 64-bit words whose top bits may be set, so they are only read and written as unsigned words. Every result goes to
+;;; a new block that starts with bytes 0x5a (dirty), which no check accepts: a result that the runtime didn't write, or wrote only
+;;; in part, fails.
+
+(module plan_drivers.calls
+  (import plan_api :as a)
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export open! close! is-cuda sync! need! fails! command! plan! reply! upload! upload-as! download! download-f32! same-floats! write! free!
+          live-handles words handle-at run repeat sync-io count-of ok1? pin pin! unpin set-env! minus-one)
+
+  (extern-c x-create "alien_ml_ffi_gpu_create" ((backend c-ptr) (device i32) (threads i32)) -> c-ptr)
+  (extern-c x-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+  (extern-c x-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+  (extern-c x-is-cuda "alien_ml_ffi_gpu_is_cuda" ((st c-ptr)) -> i32)
+  (extern-c x-sync "alien_ml_ffi_cuda_sync" ((st c-ptr)) -> i32)
+  (extern-c x-exec "alien_ml_ffi_exec_cmd" ((st c-ptr) (cmd c-ptr) (len u64) (resp c-ptr) (cap u64)) -> i64)
+  (extern-c x-upload-f32 "alien_ml_ffi_upload_f32" ((st c-ptr) (src c-ptr) (n i64) (h c-ptr)) -> i32)
+  (extern-c x-upload "alien_ml_ffi_upload" ((st c-ptr) (dtype i32) (src c-ptr) (n i64) (h c-ptr)) -> i32)
+  (extern-c x-download-f32 "alien_ml_ffi_download_f32" ((st c-ptr) (h u64) (dst c-ptr) (n i64) (got c-ptr)) -> i32)
+  (extern-c x-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (got c-ptr)) -> i32)
+  (extern-c x-write "alien_ml_ffi_write" ((st c-ptr) (h u64) (src c-ptr) (nbytes u64)) -> i32)
+  (extern-c x-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+  (extern-c x-stats "alien_ml_ffi_stats" ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
+  (extern-c x-run "alien_ml_ffi_plan_run_handles"
+    ((st c-ptr) (plan i32) (ins c-ptr) (n-in i32) (outs c-ptr) (max-out i32) (n-out c-ptr) (flags u32)) -> i32)
+  (extern-c x-repeat "alien_ml_ffi_plan_run_repeat"
+    ((st c-ptr) (plan i32) (steps i32) (table c-ptr) (n-in i32) (per-step i32) (outs c-ptr) (max-out i32) (n-out c-ptr) (flags u32)) -> i32)
+  (extern-c x-sync-io "alien_ml_ffi_plan_sync_io"
+    ((st c-ptr) (plan i32) (ins c-ptr) (in-host c-ptr) (in-bytes c-ptr) (n-in i32) (outs c-ptr) (out-host c-ptr) (out-caps c-ptr)
+     (out-bytes c-ptr) (max-out i32) (n-out c-ptr) (flags u32)) -> i32)
+  (extern-c x-pin "alien_ml_ffi_pinned_alloc" ((st c-ptr) (nbytes u64) (out c-ptr)) -> i32)
+  (extern-c x-unpin "alien_ml_ffi_pinned_free" ((st c-ptr) (p c-ptr)) -> i32)
+  (extern-c x-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+
+  ;; ---- Checks ----
+
+  ;; Checks that ok holds; the message also tells the runtime's last error.
+  (def need! ((what str) (ok bool)) -> bool !ffi
+    (k/chk! (if ok what (cat what " (err=" (k/cstr-at (x-last-error) 4096) ")")) ok))
+  ;; Checks that a call returned RT_FFI_OK.
+  (def- good! ((what str) (rc i64)) -> bool !ffi (need! what (fx= rc (a/ok))))
+  ;; Checks that a call failed with status want.
+  (def fails! ((what str) (want i64) (rc i64)) -> bool !ffi (need! what (fx= rc want)))
+
+  (def set-env! ((name str) (value str)) -> bool !ffi (k/chk! (cat "setenv " name) (fx= (x-setenv name value 1) 0)))
+
+  ;; ---- Sessions and commands ----
+
+  ;; A session on backend with any device and two threads, or 0.
+  (def open! ((backend str)) -> int !ffi (k/scope (x-create (k/cstr backend) -1 2)))
+  (def close! ((st int)) -> bool !ffi (good! "destroy" (x-destroy st)))
+  (def is-cuda ((st int)) -> i64 !ffi (x-is-cuda st))
+  (def sync! ((st int)) -> i64 !ffi (x-sync st))
+
+  ;; The runtime's reply to command cmd, which has to be text of the reported length with a NUL behind it and none inside.
+  (def reply! ((st int) (cmd str)) -> str !ffi
+    (k/scope
+      (let* ((buf (k/dirty 4096 90)) (n (x-exec st (k/bytes-of cmd) (len cmd) buf 4095)))
+        (need! cmd (and (fx> n 0) (fx< n 4096)))
+        (let ((text (ffi-read-str buf n)))
+          (need! (cat cmd ": NUL behind the reply only")
+                 (and (fx= (ffi-read-u8 buf n) 0) (fx< (string-find text (bytes-byte 0) 0) 0)))
+          text))))
+
+  ;; The number in the reply "OK 1 NUMBER" to cmd.
+  (def command! ((st int) (cmd str)) -> int !ffi
+    (let* ((r (reply! st cmd)) (v (if (s/starts-with r "OK 1 ") (s/parse-int-strict (s/trim (sub r 5 (len r)))) nil)))
+      (need! r (not (null v)))
+      (or v -1)))
+
+  ;; Creates the plan "INPUTS ...", whose id is positive.
+  (def plan! ((st int) (spec str)) -> i64 !ffi
+    (let ((id (command! st (cat "PLAN_CREATE_INLINE " spec)))) (need! "plan create" (and (fixnump id) (> id 0))) (k/signed32 id)))
+
+  ;; ---- Tensors ----
+
+  ;; Word i at p, unsigned.
+  (def handle-at ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* 8 i)))
+  ;; A block with the 64-bit words vs.
+  (def words ((vs (list int))) -> int !ffi (k/i64s vs))
+  ;; The handle that no tensor has, -1 as an unsigned word.
+  (def minus-one () -> int 18446744073709551615)
+
+  ;; Handle of a new f32 tensor with the n floats at p.
+  (def upload! ((st int) (p int) (n i64)) -> int !ffi
+    (k/scope (let ((h (k/dirty 8 90))) (good! "upload_f32" (x-upload-f32 st p n h)) (handle-at h 0))))
+  ;; Handle of a new tensor with the n elements of type dtype at p.
+  (def upload-as! ((st int) (dtype i64) (p int) (n i64)) -> int !ffi
+    (k/scope (let ((h (k/dirty 8 90))) (good! "upload" (x-upload st dtype p n h)) (handle-at h 0))))
+
+  ;; A new block with the nbytes bytes of tensor h, which must have exactly that many.
+  (def download! ((what str) (st int) (h int) (nbytes i64)) -> int !ffi
+    (let* ((p (k/dirty nbytes 90)) (got (k/dirty 8 90)))
+      (good! what (x-download st h p nbytes got))
+      (need! (cat what ": size") (= (handle-at got 0) nbytes))
+      p))
+
+  ;; A new block with the n floats of f32 tensor h, which must have exactly that many.
+  (def download-f32! ((what str) (st int) (h int) (n i64)) -> int !ffi
+    (let* ((p (k/dirty (fx* 4 n) 90)) (got (k/dirty 8 90)))
+      (good! what (x-download-f32 st h p n got))
+      (need! (cat what ": count") (= (handle-at got 0) n))
+      p))
+
+  ;; Checks that f32 tensor h has exactly the floats vs.
+  (def same-floats! ((what str) (st int) (h int) (vs (list f64))) -> bool !ffi
+    (k/scope
+      (let* ((n (len vs)) (p (download-f32! what st h n)))
+        (need! (cat what ": values") (k/same-bytes? p (k/f32s vs) (fx* 4 n))))))
+
+  (def write! ((what str) (st int) (h int) (p int) (nbytes i64)) -> bool !ffi (good! what (x-write st h p nbytes)))
+  (def free! ((st int) (hs (list int))) -> bool !ffi (k/each (h hs) (good! "free" (x-free st h))))
+
+  ;; Tensors alive in the session.
+  (def live-handles ((st int)) -> int !ffi
+    (k/scope (let ((p (k/dirty 24 90))) (good! "stats" (x-stats st p (+ p 8) (+ p 16))) (handle-at p 0))))
+
+  ;; ---- Plans ----
+
+  ;; Each of these returns the status of a call that writes the number of outputs to n-out, a block of one 32-bit word.
+  (def run ((st int) (plan i64) (ins int) (n-in i64) (outs int) (max-out i64) (n-out int) (flags i64)) -> i64 !ffi
+    (x-run st plan ins n-in outs max-out n-out flags))
+  (def repeat ((st int) (plan i64) (steps i64) (table int) (n-in i64) (outs int) (max-out i64) (n-out int) (flags i64)) -> i64 !ffi
+    (x-repeat st plan steps table n-in 1 outs max-out n-out flags))
+  (def sync-io ((st int) (plan i64) (ins int) (in-host int) (in-bytes int) (n-in i64) (outs int) (out-host int) (out-caps int)
+                (out-bytes int) (max-out i64) (n-out int) (flags i64)) -> i64 !ffi
+    (x-sync-io st plan ins in-host in-bytes n-in outs out-host out-caps out-bytes max-out n-out flags))
+
+  ;; A new number of outputs, which no call returns.
+  (def count-of () -> int !ffi (k/dirty 4 90))
+  ;; True when a call succeeded with n outputs.
+  (def ok1? ((rc i64) (n-out int) (n i64)) -> bool !ffi (and (fx= rc (a/ok)) (fx= (k/i32-at n-out 0) n)))
+
+  ;; ---- Pinned memory ----
+
+  ;; Status of pinning nbytes, whose address goes to out.
+  (def pin ((st int) (nbytes i64) (out int)) -> i64 !ffi (x-pin st nbytes out))
+  ;; Address of nbytes pinned bytes, which is neither null nor the bytes 0x5a that its slot had before the call.
+  (def pin! ((what str) (st int) (nbytes i64)) -> int !ffi
+    (k/scope
+      (let ((out (k/dirty 8 90)))
+        (good! what (x-pin st nbytes out))
+        (need! (cat what ": address") (and (not (= (handle-at out 0) 0)) (not (= (handle-at out 0) 6510615555426900570))))
+        (ffi-read-ptr out 0))))
+  (def unpin ((st int) (p int)) -> i64 !ffi (x-unpin st p)))

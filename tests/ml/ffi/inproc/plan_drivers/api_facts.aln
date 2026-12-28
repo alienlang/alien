@@ -1,0 +1,34 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/inproc/plan_drivers/api_facts.aln -- Writes plan_api.aln, the constants of ext/ml/rt_ffi_api.h that the plan driver
+;;; uses, and fails unless every alien_ml_ffi_ function in calls.aln has the types of that header.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml --lib-dir tests/ml/w31_pure_drivers api_facts.aln <header> <macros> <out>
+;;; The header is what `cc -E -P` prints for it and the macros are what `cc -E -dM` does.
+
+(import str :as s)
+(import c_headers.prototypes :as p)
+(import c_macros :as m)
+
+;; Constants by the name that the driver gives them.
+(def- constants () -> (list (list str))
+  '(("ok" "RT_FFI_OK") ("e-inval" "RT_FFI_E_INVAL") ("e-overflow" "RT_FFI_E_OVERFLOW") ("e-stale" "RT_FFI_E_STALE")
+    ("e-dtype" "RT_FFI_E_DTYPE") ("dt-f64" "RT_FFI_F64") ("dt-i32" "RT_FFI_I32") ("async" "RT_FFI_PLAN_ASYNC")
+    ("cg-patch" "RT_FFI_PLAN_CG_PATCH") ("reuse-outs" "RT_FFI_PLAN_REUSE_OUTS")))
+
+(def- names ((cs (list (list str)))) -> str (if (null cs) "" (cat " " (car (car cs)) (names (cdr cs)))))
+(def- defs ((cs (list (list str))) (ms (map str str))) -> str
+  (if (null cs) ""
+    (let ((v (or (m/macro-int ms (lambda ((n str)) -> (? int) nil) (nth 1 (car cs))) (error (cat "no constant " (nth 1 (car cs)))))))
+      (cat "\n  (def " (car (car cs)) " () -> i64 " (str v) ")" (defs (cdr cs) ms)))))
+
+;; The prototype in header c of each function of nms.
+(def- prototypes ((c str) (nms (list str))) -> (list (pair str str))
+  (if (null nms) nil (cons (cons (car nms) (p/prototype-of c (car nms))) (prototypes c (cdr nms)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((av (cdr (sys-argv))) (calls (p/externs-of (read-file "tests/ml/ffi/inproc/plan_drivers/calls.aln") "alien_ml_ffi_" 18)))
+    (print (cat "[PASS] calls.aln: " (str (p/check-externs! calls (prototypes (read-file (nth 0 av)) (map-keys calls))))
+                " declarations match rt_ffi_api.h"))
+    (write-file (nth 2 av)
+      (cat "(module plan_api\n  (export" (names (constants)) ")"
+           (defs (constants) (m/read-macros (s/split-lines (read-file (nth 1 av))) (map))) ")\n"))
+    0))

@@ -9,6 +9,8 @@
 (import ml.runtime_build :as rtb)
 (import ml.cabi_harness :as ch)
 (import ml_root_pure_helpers :only (expect-all! expect-contains! has-flag? opt-val))
+(import c_headers.neon_metal_build :as hb)
+(import c_headers.neon_metal :as nm)
 
 ;; Runs a command (under timeout when timer is non-empty) and fails with diagnostics on nonzero exit.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec
@@ -31,236 +33,20 @@
 ;; Keeps only non-flag object paths from an overlay flag list for link steps.
 (def- obj-only-flags ((flags (list str))) -> (list str) (split-cpp-flags flags nil nil))
 
-;; C translation unit that hands the NEON kernels and Metal entry points to the parity driver by index, with
-;; the platform constants. It holds no test logic, but taking every kernel's address keeps its code in the
-;; unit, which is what the AArch64 cross builds and the sdot assembly check examine.
-(def- neon-table-src () -> str
-  (string-join
-    (list "#define _GNU_SOURCE"
-          "#include <stdbool.h>"
-          "#include <stdint.h>"
-          "#include <sys/mman.h>"
-          "#include <unistd.h>"
-          "#include \"ext/ml/rt_neon_ops.h\""
-          "#include \"ext/ml/rt_metal_ops.h\""
-          "_Static_assert(_Generic(&rt_neon_has_dotprod, bool (*)(void): 1, default: 0), \"rt_neon_has_dotprod signature\");"
-          "_Static_assert(_Generic(&rt_neon_gemv_f32, void (*)(const float *A, const float *B, float *C, int64_t N, int64_t K, bool trans_b): 1, default: 0), \"rt_neon_gemv_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_gemm_f32, void (*)(const float *A, const float *B, float *C, int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b): 1, default: 0), \"rt_neon_gemm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_q8_0_gemm_f32, void (*)(const float *a, const int8_t *w, const float *scales, float *out, int64_t M, int64_t N, int64_t K): 1, default: 0), \"rt_neon_q8_0_gemm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_q8_0_gemv_f32, void (*)(const float *a, const int8_t *w, const float *scales, float *out, int64_t N, int64_t K): 1, default: 0), \"rt_neon_q8_0_gemv_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_sdot_i8_row, int32_t (*)(const int8_t *a, const int8_t *b, int64_t k): 1, default: 0), \"rt_neon_sdot_i8_row signature\");"
-          "_Static_assert(_Generic(&rt_neon_sdot_i8_row_i64, int64_t (*)(const int8_t *a, const int8_t *b, int64_t k): 1, default: 0), \"rt_neon_sdot_i8_row_i64 signature\");"
-          "_Static_assert(_Generic(&rt_neon_q8_sdot_gemm_f32, void (*)(const int8_t *aq, const float *a_scales, const int8_t *wq, const float *w_scales, float *out, int64_t M, int64_t N, int64_t K): 1, default: 0), \"rt_neon_q8_sdot_gemm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_q8_sdot_gemv_f32, void (*)(const int8_t *aq, float a_scale, const int8_t *wq, const float *w_scales, float *out, int64_t N, int64_t K): 1, default: 0), \"rt_neon_q8_sdot_gemv_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_quantize_row_q8_s8, bool (*)(const float *src, int8_t *dst, int64_t n, float *out_scale): 1, default: 0), \"rt_neon_quantize_row_q8_s8 signature\");"
-          "_Static_assert(_Generic(&rt_neon_q4_g32_gemm_f32, void (*)(const float *a, const uint8_t *w, const float *scales, float *out, int64_t M, int64_t N, int64_t K, int64_t group_size): 1, default: 0), \"rt_neon_q4_g32_gemm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_q4_g32_gemv_f32, void (*)(const float *a, const uint8_t *w, const float *scales, float *out, int64_t N, int64_t K, int64_t group_size): 1, default: 0), \"rt_neon_q4_g32_gemv_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_q4_g32_sdot_gemv_f32, void (*)(const int8_t *aq, const float *a_scales, const uint8_t *w, const float *w_scales, float *out, int64_t N, int64_t K): 1, default: 0), \"rt_neon_q4_g32_sdot_gemv_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_rmsnorm_f32, void (*)(const float *x, const float *w, float *y, int64_t rows, int64_t D, float eps): 1, default: 0), \"rt_neon_rmsnorm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_layernorm_f32, void (*)(const float *x, const float *w, const float *b, float *y, int64_t rows, int64_t D, float eps): 1, default: 0), \"rt_neon_layernorm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_softmax_f32, void (*)(const float *x, float *y, int64_t rows, int64_t D): 1, default: 0), \"rt_neon_softmax_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_silu_f32, void (*)(const float *x, float *y, int64_t n): 1, default: 0), \"rt_neon_silu_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_silu_mul_f32, void (*)(const float *gate, const float *up, float *y, int64_t n): 1, default: 0), \"rt_neon_silu_mul_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_gelu_f32, void (*)(const float *x, float *y, int64_t n): 1, default: 0), \"rt_neon_gelu_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_gelu_tanh_f32, void (*)(const float *x, float *y, int64_t n): 1, default: 0), \"rt_neon_gelu_tanh_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_silu_scalar_f32, float (*)(float x): 1, default: 0), \"rt_neon_silu_scalar_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_gelu_scalar_f32, float (*)(float x): 1, default: 0), \"rt_neon_gelu_scalar_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_gelu_tanh_scalar_f32, float (*)(float x): 1, default: 0), \"rt_neon_gelu_tanh_scalar_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_rope_f32, void (*)(const float *x, const float *cos_tab, const float *sin_tab, float *y, int64_t rows, int64_t S, int64_t D, bool bwd): 1, default: 0), \"rt_neon_rope_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_rope_interleaved_f32, void (*)(const float *x, const float *cos_tab, const float *sin_tab, float *y, int64_t rows, int64_t S, int64_t D, bool bwd): 1, default: 0), \"rt_neon_rope_interleaved_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_paged_attn_dot4_f32, void (*)(const float *q, const float *k0, const float *k1, const float *k2, const float *k3, int64_t d, float *s0, float *s1, float *s2, float *s3): 1, default: 0), \"rt_neon_paged_attn_dot4_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_paged_attn_dot_f32, float (*)(const float *q, const float *k, int64_t d): 1, default: 0), \"rt_neon_paged_attn_dot_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_paged_attn_head_f32, void (*)(const float *q_row, const float *k_pool, const float *v_pool, const int32_t *bt_row, int64_t n_kv_heads, int64_t kv_h, int64_t block_size, int64_t D, int64_t k_limit, float scale, float *out_row): 1, default: 0), \"rt_neon_paged_attn_head_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_msl_source, const char * (*)(void): 1, default: 0), \"rt_metal_msl_source signature\");"
-          "_Static_assert(_Generic(&rt_metal_kernel_count, int (*)(void): 1, default: 0), \"rt_metal_kernel_count signature\");"
-          "_Static_assert(_Generic(&rt_metal_kernel_name, const char * (*)(int idx): 1, default: 0), \"rt_metal_kernel_name signature\");"
-          "_Static_assert(_Generic(&rt_metal_is_available, bool (*)(void): 1, default: 0), \"rt_metal_is_available signature\");"
-          "_Static_assert(_Generic(&rt_metal_init, RtMetalStatus (*)(RtMetalCtx **out_ctx, char *errbuf, size_t errsz): 1, default: 0), \"rt_metal_init signature\");"
-          "_Static_assert(_Generic(&rt_metal_destroy, void (*)(RtMetalCtx *ctx): 1, default: 0), \"rt_metal_destroy signature\");"
-          "_Static_assert(_Generic(&rt_metal_active_handles, uint64_t (*)(const RtMetalCtx *ctx): 1, default: 0), \"rt_metal_active_handles signature\");"
-          "_Static_assert(_Generic(&rt_metal_alloc, RtMetalStatus (*)(RtMetalCtx *ctx, size_t nbytes, uint64_t *out_handle): 1, default: 0), \"rt_metal_alloc signature\");"
-          "_Static_assert(_Generic(&rt_metal_free, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t handle): 1, default: 0), \"rt_metal_free signature\");"
-          "_Static_assert(_Generic(&rt_metal_upload, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t handle, const void *src, size_t nbytes): 1, default: 0), \"rt_metal_upload signature\");"
-          "_Static_assert(_Generic(&rt_metal_download, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t handle, void *dst, size_t nbytes): 1, default: 0), \"rt_metal_download signature\");"
-          "_Static_assert(_Generic(&rt_metal_softmax_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t rows, uint32_t D): 1, default: 0), \"rt_metal_softmax_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_last_error, const char * (*)(const RtMetalCtx *ctx): 1, default: 0), \"rt_metal_last_error signature\");"
-          "_Static_assert(_Generic(&rt_metal_gemm_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c, uint32_t M, uint32_t N, uint32_t K, bool trans_a, bool trans_b): 1, default: 0), \"rt_metal_gemm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_q8_0_gemv, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s, uint64_t h_y, uint32_t N, uint32_t K): 1, default: 0), \"rt_metal_q8_0_gemv signature\");"
-          "_Static_assert(_Generic(&rt_metal_q4_g32_gemv, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s, uint64_t h_y, uint32_t N, uint32_t K, uint32_t group_size): 1, default: 0), \"rt_metal_q4_g32_gemv signature\");"
-          "_Static_assert(_Generic(&rt_metal_rmsnorm_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_w, uint64_t h_y, uint32_t rows, uint32_t D, float eps): 1, default: 0), \"rt_metal_rmsnorm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_rope_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, uint64_t h_sin, uint64_t h_y, uint32_t rows, uint32_t S, uint32_t D, bool bwd): 1, default: 0), \"rt_metal_rope_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_causal_sdpa_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_q, uint64_t h_k, uint64_t h_v, uint64_t h_o, uint32_t B, uint32_t H, uint32_t H_kv, uint32_t Sq, uint32_t Sk, uint32_t D, float scale, bool causal): 1, default: 0), \"rt_metal_causal_sdpa_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_swiglu_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_gate, uint64_t h_up, uint64_t h_out, uint32_t n): 1, default: 0), \"rt_metal_swiglu_f32 signature\");"
-          "typedef void (*m13n_fn)(void);"
-          "m13n_fn m13n_test_fn(int i);"
-          "m13n_fn m13n_test_fn(int i) {"
-          "    static const m13n_fn fns[] = {"
-          "        (m13n_fn)rt_neon_has_dotprod, (m13n_fn)rt_neon_gemv_f32, (m13n_fn)rt_neon_gemm_f32,"
-          "        (m13n_fn)rt_neon_q8_0_gemm_f32, (m13n_fn)rt_neon_q8_0_gemv_f32, (m13n_fn)rt_neon_sdot_i8_row,"
-          "        (m13n_fn)rt_neon_sdot_i8_row_i64, (m13n_fn)rt_neon_q8_sdot_gemm_f32, (m13n_fn)rt_neon_q8_sdot_gemv_f32,"
-          "        (m13n_fn)rt_neon_quantize_row_q8_s8, (m13n_fn)rt_neon_q4_g32_gemm_f32,"
-          "        (m13n_fn)rt_neon_q4_g32_gemv_f32, (m13n_fn)rt_neon_q4_g32_sdot_gemv_f32, (m13n_fn)rt_neon_rmsnorm_f32,"
-          "        (m13n_fn)rt_neon_layernorm_f32, (m13n_fn)rt_neon_softmax_f32, (m13n_fn)rt_neon_silu_f32,"
-          "        (m13n_fn)rt_neon_silu_mul_f32, (m13n_fn)rt_neon_gelu_f32, (m13n_fn)rt_neon_gelu_tanh_f32,"
-          "        (m13n_fn)rt_neon_silu_scalar_f32, (m13n_fn)rt_neon_gelu_scalar_f32,"
-          "        (m13n_fn)rt_neon_gelu_tanh_scalar_f32, (m13n_fn)rt_neon_rope_f32,"
-          "        (m13n_fn)rt_neon_rope_interleaved_f32, (m13n_fn)rt_neon_paged_attn_dot4_f32,"
-          "        (m13n_fn)rt_neon_paged_attn_dot_f32, (m13n_fn)rt_neon_paged_attn_head_f32,"
-          "        (m13n_fn)rt_metal_msl_source, (m13n_fn)rt_metal_kernel_count, (m13n_fn)rt_metal_kernel_name,"
-          "        (m13n_fn)rt_metal_is_available, (m13n_fn)rt_metal_init, (m13n_fn)rt_metal_destroy,"
-          "        (m13n_fn)rt_metal_active_handles, (m13n_fn)rt_metal_alloc, (m13n_fn)rt_metal_free,"
-          "        (m13n_fn)rt_metal_upload, (m13n_fn)rt_metal_download, (m13n_fn)rt_metal_softmax_f32,"
-          "        (m13n_fn)rt_metal_last_error, (m13n_fn)rt_metal_gemm_f32, (m13n_fn)rt_metal_q8_0_gemv,"
-          "        (m13n_fn)rt_metal_q4_g32_gemv, (m13n_fn)rt_metal_rmsnorm_f32, (m13n_fn)rt_metal_rope_f32,"
-          "        (m13n_fn)rt_metal_causal_sdpa_f32, (m13n_fn)rt_metal_swiglu_f32};"
-          "    return fns[i];"
-          "}"
-          "const long long *m13n_test_consts(void);"
-          "const long long *m13n_test_consts(void) {"
-          "    static const long long ks[] = {"
-          "#if defined(__aarch64__)"
-          "        1,"
-          "#else"
-          "        0,"
-          "#endif"
-          "#if defined(__APPLE__)"
-          "        1,"
-          "#else"
-          "        0,"
-          "#endif"
-          "        _SC_PAGESIZE, PROT_NONE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, RT_METAL_ERR_UNAVAILABLE};"
-          "    return ks;"
-          "}"
-          "")
+;; The headers with their inline functions kept, for a build that compiles them itself. It is the only C text here: the macOS
+;; workflow gives its strict compiler a file.
+(def- neon-headers-src () -> str
+  (string-join (list "#define _GNU_SOURCE" "#define inline inline __attribute__((used))" "#include \"ext/ml/rt_neon_ops.h\""
+                     "#include \"ext/ml/rt_metal_ops.h\"" "")
     "\n"))
 
-;; The same for the full Metal driver, with the RtMetalInfo and RtMetalCopy3D layout. Written with a .m
-;; name so macOS still compiles it as Objective-C with ARC, exactly as it compiled the old boundary.
-(def- metal-table-src () -> str
-  (string-join
-    (list "#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)"
-          "#define _POSIX_C_SOURCE 200809L"
-          "#endif"
-          "#include <stdbool.h>"
-          "#include <stddef.h>"
-          "#include <stdint.h>"
-          "#include <string.h>"
-          "#include \"ext/ml/rt_metal_ops.h\""
-          "#include \"ext/ml/rt_neon_ops.h\""
-          "_Static_assert(sizeof(RtMetalStatus) == 4 && sizeof(RtMetalIdKind) == 4 && sizeof(bool) == 1, \"enum / bool ABI\");"
-          "_Static_assert(RT_METAL_KERNEL_COUNT == 18, \"kernel count mirrored in the Alien driver\");"
-          "_Static_assert(_Generic(&rt_metal_is_available, bool (*)(void): 1, default: 0), \"rt_metal_is_available signature\");"
-          "_Static_assert(_Generic(&rt_metal_init, RtMetalStatus (*)(RtMetalCtx **out_ctx, char *errbuf, size_t errsz): 1, default: 0), \"rt_metal_init signature\");"
-          "_Static_assert(_Generic(&rt_metal_destroy, void (*)(RtMetalCtx *ctx): 1, default: 0), \"rt_metal_destroy signature\");"
-          "_Static_assert(_Generic(&rt_metal_last_error, const char * (*)(const RtMetalCtx *ctx): 1, default: 0), \"rt_metal_last_error signature\");"
-          "_Static_assert(_Generic(&rt_metal_active_handles, uint64_t (*)(const RtMetalCtx *ctx): 1, default: 0), \"rt_metal_active_handles signature\");"
-          "_Static_assert(_Generic(&rt_metal_kernel_count, int (*)(void): 1, default: 0), \"rt_metal_kernel_count signature\");"
-          "_Static_assert(_Generic(&rt_metal_msl_source, const char * (*)(void): 1, default: 0), \"rt_metal_msl_source signature\");"
-          "_Static_assert(_Generic(&rt_metal_info, RtMetalStatus (*)(const RtMetalCtx *ctx, RtMetalInfo *out_info): 1, default: 0), \"rt_metal_info signature\");"
-          "_Static_assert(_Generic(&rt_metal_alloc, RtMetalStatus (*)(RtMetalCtx *ctx, size_t nbytes, uint64_t *out_handle): 1, default: 0), \"rt_metal_alloc signature\");"
-          "_Static_assert(_Generic(&rt_metal_free, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t handle): 1, default: 0), \"rt_metal_free signature\");"
-          "_Static_assert(_Generic(&rt_metal_upload, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t handle, const void *src, size_t nbytes): 1, default: 0), \"rt_metal_upload signature\");"
-          "_Static_assert(_Generic(&rt_metal_download, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t handle, void *dst, size_t nbytes): 1, default: 0), \"rt_metal_download signature\");"
-          "_Static_assert(_Generic(&rt_metal_pool_trim, RtMetalStatus (*)(RtMetalCtx *ctx): 1, default: 0), \"rt_metal_pool_trim signature\");"
-          "_Static_assert(_Generic(&rt_metal_set_simdgroup, RtMetalStatus (*)(RtMetalCtx *ctx, bool enable): 1, default: 0), \"rt_metal_set_simdgroup signature\");"
-          "_Static_assert(_Generic(&rt_metal_simdgroup_active, bool (*)(const RtMetalCtx *ctx): 1, default: 0), \"rt_metal_simdgroup_active signature\");"
-          "_Static_assert(_Generic(&rt_metal_set_sdpa_split, RtMetalStatus (*)(RtMetalCtx *ctx, uint32_t split): 1, default: 0), \"rt_metal_set_sdpa_split signature\");"
-          "_Static_assert(_Generic(&rt_metal_gemm_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c, uint32_t M, uint32_t N, uint32_t K, bool trans_a, bool trans_b): 1, default: 0), \"rt_metal_gemm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_gemm_f16, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c, uint32_t M, uint32_t N, uint32_t K, bool trans_a, bool trans_b): 1, default: 0), \"rt_metal_gemm_f16 signature\");"
-          "_Static_assert(_Generic(&rt_metal_gemv_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_y, uint32_t N, uint32_t K, bool trans_b): 1, default: 0), \"rt_metal_gemv_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_gemv_f16, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_y, uint32_t N, uint32_t K, bool trans_b): 1, default: 0), \"rt_metal_gemv_f16 signature\");"
-          "_Static_assert(_Generic(&rt_metal_q8_0_gemv, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s, uint64_t h_y, uint32_t N, uint32_t K): 1, default: 0), \"rt_metal_q8_0_gemv signature\");"
-          "_Static_assert(_Generic(&rt_metal_q4_g32_gemv, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s, uint64_t h_y, uint32_t N, uint32_t K, uint32_t group_size): 1, default: 0), \"rt_metal_q4_g32_gemv signature\");"
-          "_Static_assert(_Generic(&rt_metal_rmsnorm_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_w, uint64_t h_y, uint32_t rows, uint32_t D, float eps): 1, default: 0), \"rt_metal_rmsnorm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_rope_ex_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, uint64_t h_sin, uint64_t h_y, uint32_t rows, uint32_t S, uint32_t D, uint32_t pos_off, bool bwd): 1, default: 0), \"rt_metal_rope_ex_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_rope_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, uint64_t h_sin, uint64_t h_y, uint32_t rows, uint32_t S, uint32_t D, bool bwd): 1, default: 0), \"rt_metal_rope_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_softmax_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t rows, uint32_t D): 1, default: 0), \"rt_metal_softmax_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_causal_sdpa_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_q, uint64_t h_k, uint64_t h_v, uint64_t h_o, uint32_t B, uint32_t H, uint32_t H_kv, uint32_t Sq, uint32_t Sk, uint32_t D, float scale, bool causal): 1, default: 0), \"rt_metal_causal_sdpa_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_sdpa_strided_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_q, uint64_t h_k, uint64_t h_v, uint64_t h_o, uint32_t B, uint32_t H, uint32_t H_kv, uint32_t Sq, uint32_t Sk, uint32_t Sk_cap, uint32_t D, float scale, bool causal): 1, default: 0), \"rt_metal_sdpa_strided_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_swiglu_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_gate, uint64_t h_up, uint64_t h_out, uint32_t n): 1, default: 0), \"rt_metal_swiglu_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_add_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_out, uint32_t n): 1, default: 0), \"rt_metal_add_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_embed_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_table, uint64_t h_ids, uint64_t h_out, uint32_t T, uint32_t D, uint32_t V, RtMetalIdKind id_kind): 1, default: 0), \"rt_metal_embed_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_cast_f32_to_f16, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n): 1, default: 0), \"rt_metal_cast_f32_to_f16 signature\");"
-          "_Static_assert(_Generic(&rt_metal_cast_f16_to_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n): 1, default: 0), \"rt_metal_cast_f16_to_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_copy3d_check, RtMetalStatus (*)(const RtMetalCopy3D *c, uint64_t src_elems, uint64_t dst_elems): 1, default: 0), \"rt_metal_copy3d_check signature\");"
-          "_Static_assert(_Generic(&rt_metal_copy_strided_f32, RtMetalStatus (*)(RtMetalCtx *ctx, uint64_t h_src, uint64_t h_dst, const RtMetalCopy3D *c): 1, default: 0), \"rt_metal_copy_strided_f32 signature\");"
-          "_Static_assert(_Generic(&rt_metal_embed_ids_ok, bool (*)(const void *ids, uint32_t T, uint32_t V, RtMetalIdKind kind): 1, default: 0), \"rt_metal_embed_ids_ok signature\");"
-          "_Static_assert(_Generic(&rt_neon_has_dotprod, bool (*)(void): 1, default: 0), \"rt_neon_has_dotprod signature\");"
-          "_Static_assert(_Generic(&rt_neon_gemm_f32, void (*)(const float *A, const float *B, float *C, int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b): 1, default: 0), \"rt_neon_gemm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_gemv_f32, void (*)(const float *A, const float *B, float *C, int64_t N, int64_t K, bool trans_b): 1, default: 0), \"rt_neon_gemv_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_q8_0_gemv_f32, void (*)(const float *a, const int8_t *w, const float *scales, float *out, int64_t N, int64_t K): 1, default: 0), \"rt_neon_q8_0_gemv_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_q4_g32_gemv_f32, void (*)(const float *a, const uint8_t *w, const float *scales, float *out, int64_t N, int64_t K, int64_t group_size): 1, default: 0), \"rt_neon_q4_g32_gemv_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_rmsnorm_f32, void (*)(const float *x, const float *w, float *y, int64_t rows, int64_t D, float eps): 1, default: 0), \"rt_neon_rmsnorm_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_rope_f32, void (*)(const float *x, const float *cos_tab, const float *sin_tab, float *y, int64_t rows, int64_t S, int64_t D, bool bwd): 1, default: 0), \"rt_neon_rope_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_softmax_f32, void (*)(const float *x, float *y, int64_t rows, int64_t D): 1, default: 0), \"rt_neon_softmax_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_silu_mul_f32, void (*)(const float *gate, const float *up, float *y, int64_t n): 1, default: 0), \"rt_neon_silu_mul_f32 signature\");"
-          "_Static_assert(_Generic(&rt_neon_paged_attn_head_f32, void (*)(const float *q_row, const float *k_pool, const float *v_pool, const int32_t *bt_row, int64_t n_kv_heads, int64_t kv_h, int64_t block_size, int64_t D, int64_t k_limit, float scale, float *out_row): 1, default: 0), \"rt_neon_paged_attn_head_f32 signature\");"
-          "_Static_assert(sizeof(((RtMetalInfo *)0)->simdgroup_matrix) == 1 && sizeof(((RtMetalInfo *)0)->simdgroup_enabled) == 1 && sizeof(((RtMetalInfo *)0)->unified_memory) == 1 && sizeof(((RtMetalInfo *)0)->pool_hits) == 8 && sizeof(((RtMetalInfo *)0)->active_handles) == 8 && sizeof(((RtMetalInfo *)0)->live_bytes) == 8 && sizeof(((RtMetalInfo *)0)->pool_cached_buffers) == 8 && sizeof(((RtMetalInfo *)0)->pool_cached_bytes) == 8 && sizeof(((RtMetalInfo *)0)->max_buffer_bytes) == 8 && sizeof(((RtMetalCopy3D *)0)->n0) == 4 && sizeof(((RtMetalCopy3D *)0)->n1) == 4 && sizeof(((RtMetalCopy3D *)0)->n2) == 4 && sizeof(((RtMetalCopy3D *)0)->src_off) == 8 && sizeof(((RtMetalCopy3D *)0)->src_s0) == 8 && sizeof(((RtMetalCopy3D *)0)->src_s1) == 8 && sizeof(((RtMetalCopy3D *)0)->dst_off) == 8 && sizeof(((RtMetalCopy3D *)0)->dst_s0) == 8 && sizeof(((RtMetalCopy3D *)0)->dst_s1) == 8, \"field widths the driver reads\");"
-          "_Static_assert(_Generic(&(((RtMetalInfo *)0)->simdgroup_matrix), _Bool *: 1, default: 0), \"RtMetalInfo.simdgroup_matrix type\");"
-          "_Static_assert(_Generic(&(((RtMetalInfo *)0)->simdgroup_enabled), _Bool *: 1, default: 0), \"RtMetalInfo.simdgroup_enabled type\");"
-          "_Static_assert(_Generic(&(((RtMetalInfo *)0)->unified_memory), _Bool *: 1, default: 0), \"RtMetalInfo.unified_memory type\");"
-          "_Static_assert(_Generic(&(((RtMetalInfo *)0)->pool_hits), uint64_t *: 1, default: 0), \"RtMetalInfo.pool_hits type\");"
-          "_Static_assert(_Generic(&(((RtMetalInfo *)0)->active_handles), uint64_t *: 1, default: 0), \"RtMetalInfo.active_handles type\");"
-          "_Static_assert(_Generic(&(((RtMetalInfo *)0)->live_bytes), uint64_t *: 1, default: 0), \"RtMetalInfo.live_bytes type\");"
-          "_Static_assert(_Generic(&(((RtMetalInfo *)0)->pool_cached_buffers), uint64_t *: 1, default: 0), \"RtMetalInfo.pool_cached_buffers type\");"
-          "_Static_assert(_Generic(&(((RtMetalInfo *)0)->pool_cached_bytes), uint64_t *: 1, default: 0), \"RtMetalInfo.pool_cached_bytes type\");"
-          "_Static_assert(_Generic(&(((RtMetalInfo *)0)->max_buffer_bytes), uint64_t *: 1, default: 0), \"RtMetalInfo.max_buffer_bytes type\");"
-          "_Static_assert(_Generic(&(((RtMetalInfo *)0)->device_name), char (*)[128]: 1, default: 0), \"RtMetalInfo.device_name type\");"
-          "_Static_assert(_Generic(&(((RtMetalCopy3D *)0)->n0), uint32_t *: 1, default: 0), \"RtMetalCopy3D.n0 type\");"
-          "_Static_assert(_Generic(&(((RtMetalCopy3D *)0)->n1), uint32_t *: 1, default: 0), \"RtMetalCopy3D.n1 type\");"
-          "_Static_assert(_Generic(&(((RtMetalCopy3D *)0)->n2), uint32_t *: 1, default: 0), \"RtMetalCopy3D.n2 type\");"
-          "_Static_assert(_Generic(&(((RtMetalCopy3D *)0)->src_off), uint64_t *: 1, default: 0), \"RtMetalCopy3D.src_off type\");"
-          "_Static_assert(_Generic(&(((RtMetalCopy3D *)0)->src_s0), uint64_t *: 1, default: 0), \"RtMetalCopy3D.src_s0 type\");"
-          "_Static_assert(_Generic(&(((RtMetalCopy3D *)0)->src_s1), uint64_t *: 1, default: 0), \"RtMetalCopy3D.src_s1 type\");"
-          "_Static_assert(_Generic(&(((RtMetalCopy3D *)0)->dst_off), uint64_t *: 1, default: 0), \"RtMetalCopy3D.dst_off type\");"
-          "_Static_assert(_Generic(&(((RtMetalCopy3D *)0)->dst_s0), uint64_t *: 1, default: 0), \"RtMetalCopy3D.dst_s0 type\");"
-          "_Static_assert(_Generic(&(((RtMetalCopy3D *)0)->dst_s1), uint64_t *: 1, default: 0), \"RtMetalCopy3D.dst_s1 type\");"
-          "typedef void (*m13mt_fn)(void);"
-          "m13mt_fn m13mt_test_fn(int i);"
-          "m13mt_fn m13mt_test_fn(int i) {"
-          "    static const m13mt_fn fns[] = {"
-          "        (m13mt_fn)rt_metal_is_available, (m13mt_fn)rt_metal_init, (m13mt_fn)rt_metal_destroy,"
-          "        (m13mt_fn)rt_metal_last_error, (m13mt_fn)rt_metal_active_handles, (m13mt_fn)rt_metal_kernel_count,"
-          "        (m13mt_fn)rt_metal_msl_source, (m13mt_fn)rt_metal_info, (m13mt_fn)rt_metal_alloc,"
-          "        (m13mt_fn)rt_metal_free, (m13mt_fn)rt_metal_upload, (m13mt_fn)rt_metal_download,"
-          "        (m13mt_fn)rt_metal_pool_trim, (m13mt_fn)rt_metal_set_simdgroup, (m13mt_fn)rt_metal_simdgroup_active,"
-          "        (m13mt_fn)rt_metal_set_sdpa_split, (m13mt_fn)rt_metal_gemm_f32, (m13mt_fn)rt_metal_gemm_f16,"
-          "        (m13mt_fn)rt_metal_gemv_f32, (m13mt_fn)rt_metal_gemv_f16, (m13mt_fn)rt_metal_q8_0_gemv,"
-          "        (m13mt_fn)rt_metal_q4_g32_gemv, (m13mt_fn)rt_metal_rmsnorm_f32, (m13mt_fn)rt_metal_rope_ex_f32,"
-          "        (m13mt_fn)rt_metal_rope_f32, (m13mt_fn)rt_metal_softmax_f32, (m13mt_fn)rt_metal_causal_sdpa_f32,"
-          "        (m13mt_fn)rt_metal_sdpa_strided_f32, (m13mt_fn)rt_metal_swiglu_f32, (m13mt_fn)rt_metal_add_f32,"
-          "        (m13mt_fn)rt_metal_embed_f32, (m13mt_fn)rt_metal_cast_f32_to_f16, (m13mt_fn)rt_metal_cast_f16_to_f32,"
-          "        (m13mt_fn)rt_metal_copy3d_check, (m13mt_fn)rt_metal_copy_strided_f32, (m13mt_fn)rt_metal_embed_ids_ok,"
-          "        (m13mt_fn)rt_neon_has_dotprod, (m13mt_fn)rt_neon_gemm_f32, (m13mt_fn)rt_neon_gemv_f32,"
-          "        (m13mt_fn)rt_neon_q8_0_gemv_f32, (m13mt_fn)rt_neon_q4_g32_gemv_f32, (m13mt_fn)rt_neon_rmsnorm_f32,"
-          "        (m13mt_fn)rt_neon_rope_f32, (m13mt_fn)rt_neon_softmax_f32, (m13mt_fn)rt_neon_silu_mul_f32,"
-          "        (m13mt_fn)rt_neon_paged_attn_head_f32};"
-          "    return fns[i];"
-          "}"
-          "const long long *m13mt_test_consts(void);"
-          "const long long *m13mt_test_consts(void) {"
-          "    static const long long ks[] = {"
-          "        (long long)sizeof(RtMetalInfo), (long long)offsetof(RtMetalInfo, simdgroup_matrix),"
-          "        (long long)offsetof(RtMetalInfo, simdgroup_enabled), (long long)offsetof(RtMetalInfo, pool_hits),"
-          "        (long long)offsetof(RtMetalInfo, active_handles), (long long)offsetof(RtMetalInfo, live_bytes),"
-          "        (long long)offsetof(RtMetalInfo, pool_cached_buffers), (long long)offsetof(RtMetalInfo, pool_cached_bytes),"
-          "        (long long)offsetof(RtMetalInfo, unified_memory), (long long)offsetof(RtMetalInfo, max_buffer_bytes),"
-          "        (long long)offsetof(RtMetalInfo, device_name), (long long)sizeof(((RtMetalInfo *)0)->device_name),"
-          "        (long long)sizeof(RtMetalCopy3D), (long long)offsetof(RtMetalCopy3D, n0),"
-          "        (long long)offsetof(RtMetalCopy3D, n1), (long long)offsetof(RtMetalCopy3D, n2),"
-          "        (long long)offsetof(RtMetalCopy3D, src_off), (long long)offsetof(RtMetalCopy3D, src_s0),"
-          "        (long long)offsetof(RtMetalCopy3D, src_s1), (long long)offsetof(RtMetalCopy3D, dst_off),"
-          "        (long long)offsetof(RtMetalCopy3D, dst_s0), (long long)offsetof(RtMetalCopy3D, dst_s1)};"
-          "    return ks;"
-          "}"
-          "")
-    "\n"))
+;; Strict C11 flags for the headers with optimization opt.
+(def- header-flags ((opt str) (more (list str)) (msl-flags (list str))) -> (list str)
+  (append (list "-std=c11" opt "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml") more
+          (cpp-only-flags msl-flags)))
 
-;; Writes a generated table into dir under name and returns its path.
-(def- table! ((dir str) (name str) (src str)) -> str !fs
-  (let ((tab (sh/path-join dir name)))
-    (write-file tab src)
-    tab))
+;; Assembly text that hb/header-object! left behind for tag.
+(def- header-asm ((dir str) (tag str)) -> str !fs-ro (read-file (sh/path-join dir (cat tag ".s"))))
 
 ;; An Alien tool from the shared harness (its environment variable, then build/, then PATH).
 (def- alien-tool ((env str) (name str)) -> str (!fs-ro !exec !try)
@@ -274,28 +60,31 @@
               (cpp-only-flags msl-flags) (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj)))
     (list obj "-framework" "Metal" "-framework" "Foundation")))
 
-;; Compiles m13_neon_parity_driver.aln to a relocatable object for host or cross target.
-(def- build-m13-driver-obj! ((dir str) (tag str) (target (? str)) (timer str)) -> str (!fs-ro !exec !try)
-  (let* ((alien (alien-tool "ALIEN" "alien"))
-         (obj (sh/path-join dir (cat "m13_neon_parity_driver_" tag ".o")))
-         (targs (if (null target) nil (list "--target" (str target)))))
+;; Compiles m13_neon_parity_driver.aln for target, with the constants of the headers from folder facts.
+(def- build-m13-driver-obj! ((dir str) (tag str) (target str) (facts str) (timer str)) -> str (!fs-ro !exec !try)
+  (let ((obj (sh/path-join dir (cat "m13_neon_parity_driver_" tag ".o"))))
     (checked! timer "120"
-      (append (list alien "--lib-dir" "lib" "--caps" "ffi,io" "-O2")
-              targs (list "--file" "tests/ml/fixtures/m13_neon_parity_driver.aln" "--out-obj" obj)))
+      (list (alien-tool "ALIEN" "alien") "--lib-dir" "lib" "--lib-dir" facts "--caps" "ffi,io" "-O2" "--target" target
+            "--file" "tests/ml/fixtures/m13_neon_parity_driver.aln" "--out-obj" obj))
     obj))
+
+;; Linker inputs of the NEON driver for target: its object and that of the headers, both built with cc and flags.
+(def- neon-driver-inputs! ((dir str) (tag str) (target str) (cc (list str)) (flags (list str)) (timer str)) -> (list str) (!fs !fs-ro !exec !try)
+  (let* ((darwin (s/ends-with target "-darwin")) (nms (nm/neon-driver-names)) (htag (cat "m13-neon-headers-" tag))
+         (facts (hb/header-facts! timer dir htag cc flags (alien-tool "ALIEN_RUN" "alien-run") darwin))
+         (hdr (hb/header-object! timer dir htag cc flags nms darwin)))
+    (cons (build-m13-driver-obj! dir tag target facts timer)
+          (cons hdr (if darwin (hb/alias-flags (header-asm dir htag) nms) nil)))))
 
 ;; Compiles and executes the Pure-Alien NEON parity, guard-page, and MSL structure driver.
 ;; Darwin links the real Metal backend (rt_metal_ops.m), since rt_metal_ops.h has no inline stubs there.
 (def- run-native-driver! ((dir str) (cc (list str)) (timer str) (darwin bool) (msl-flags (list str))
                           (extra-cc (list str)) (raw-out bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((exe (sh/path-join dir "m13-neon-parity"))
-        (obj (build-m13-driver-obj! dir "native" nil timer))
+        (objs (neon-driver-inputs! dir "native" (host-target timer) cc (header-flags "-O2" extra-cc msl-flags) timer))
         (mtl (if darwin (darwin-metal-link! dir cc "driver" timer msl-flags) nil)))
     (checked! timer "60"
-      (append cc (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                "-Wall" "-Wextra" "-Werror" "-I.")
-              extra-cc msl-flags (list obj (table! dir "m13_neon_table.c" (neon-table-src)))
-              mtl (list "-o" exe "-lm")))
+      (append cc objs (obj-only-flags msl-flags) mtl (list "-o" exe "-lm")))
     (let ((out (checked! timer "60" (list exe))))
       (if raw-out (print out) nil)
       (expect-contains! "native driver output" out "M13_NEON_PARITY_DRIVER_PASSED")
@@ -410,22 +199,12 @@
          (os (if (null uname-bin) "" (checked! timer "10" (list (str uname-bin) "-s")))))
     (fx>= (string-find os "Darwin" 0) 0)))
 
-;; Statically audits the full Metal driver (generated table + Pure-Alien driver) for all 18 kernel paths plus
-;; skip, bench, MSL-dump and handle markers.
-(def- audit-metal-full-driver! () -> bool (!io !fs-ro)
-  (let ((shim (metal-table-src))
-        (drv (read-file "tests/ml/fixtures/m13_metal_full_driver.aln")))
-    ;; The table must name every entry point, and the driver must call each one through it: a name in the
-    ;; table alone would not prove the driver reaches it.
-    (expect-all! "generated Metal table" shim
-      (list "(m13mt_fn)rt_metal_gemm_f32" "(m13mt_fn)rt_metal_gemm_f16" "(m13mt_fn)rt_metal_gemv_f32"
-            "(m13mt_fn)rt_metal_gemv_f16" "(m13mt_fn)rt_metal_q8_0_gemv" "(m13mt_fn)rt_metal_q4_g32_gemv"
-            "(m13mt_fn)rt_metal_rmsnorm_f32" "(m13mt_fn)rt_metal_rope_f32" "(m13mt_fn)rt_metal_softmax_f32"
-            "(m13mt_fn)rt_metal_causal_sdpa_f32" "(m13mt_fn)rt_metal_swiglu_f32" "(m13mt_fn)rt_metal_add_f32"
-            "(m13mt_fn)rt_metal_embed_f32" "(m13mt_fn)rt_metal_cast_f32_to_f16" "(m13mt_fn)rt_metal_cast_f16_to_f32"
-            "(m13mt_fn)rt_metal_copy_strided_f32" "(m13mt_fn)rt_metal_rope_ex_f32" "(m13mt_fn)rt_metal_sdpa_strided_f32"
-            "(m13mt_fn)rt_metal_set_simdgroup" "(m13mt_fn)rt_metal_pool_trim" "(m13mt_fn)rt_metal_active_handles"
-            "(m13mt_fn)rt_metal_copy3d_check" "(m13mt_fn)rt_neon_paged_attn_head_f32" "_Static_assert("))
+;; Statically audits both drivers against the prototypes that the headers are checked for, and the full Metal driver for a call of
+;; all 18 kernel paths plus skip, bench, MSL-dump and handle markers. A declaration alone would not prove that it is called.
+(def- audit-drivers! () -> bool (!io !fs-ro)
+  (let* ((drv (read-file "tests/ml/fixtures/m13_metal_full_driver.aln"))
+         (n-neon (nm/check-driver! (read-file "tests/ml/fixtures/m13_neon_parity_driver.aln") (nm/neon-driver-names)))
+         (n-metal (nm/check-driver! drv (nm/metal-driver-names))))
     (expect-all! "m13_metal_full_driver.aln" drv
       (list "(mt-gemm cx 0 " "(mt-gemm (ctx st) 1 " "(mt-gemv (ctx st) " "(mt-q8 (ctx st) " "(mt-q4 (ctx st) "
             "(mt-rmsnorm (ctx st) " "(mt-rope-plain cx " "(mt-softmax (ctx st) " "(mt-sdpa cx hq hk hv ho b h hkv sq sk 0 "
@@ -433,7 +212,7 @@
             "(mt-rope cx hx hc hs hy 6 2 10 4 nil)" "(mt-sdpa cx hq hk hv ho 1 4 2 3 6 11 " "(mt-set-sg (ctx st) sg)"
             "(mt-pool-trim cx)" "(mt-active (ctx st))" "METAL_SKIP_NO_DEVICE" "\"--bench\"" "\"--dump-msl\""
             "M13_METAL_FULL_DRIVER_PASSED"))
-    (print "[PASS] Static audit: the generated Metal table and m13_metal_full_driver.aln cover all 18 Metal kernels (simdgroup on/off) + pool/handle/bench/MSL dump")
+    (print (cat "[PASS] Static audit: the " (str n-neon) " NEON and " (str n-metal) " Metal driver declarations match the headers, and m13_metal_full_driver.aln covers all 18 Metal kernels (simdgroup on/off) + pool/handle/bench/MSL dump"))
     t))
 
 ;; Dumps the embedded MSL through the driver and checks it names the scalar, decode and simdgroup kernels.
@@ -458,28 +237,34 @@
       ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
       (t (error (cat "no Alien --target for host " os "/" arch))))))
 
-;; Compiles the Pure-Alien full Metal driver to an -O2 object for target.
-(def- metal-driver-obj! ((dir str) (target str) (timer str)) -> str (!fs-ro !exec !try)
-  (let ((out (sh/path-join dir (cat "m13_metal_full_driver_" target ".o")))
-        (al (alien-tool "ALIEN" "alien")))
-    (checked! timer "300" (list al "-O2" "--lib-dir" "lib" "--target" target
+;; Compiles the Pure-Alien full Metal driver to an -O2 object for target, with the layouts from folder facts.
+(def- metal-driver-obj! ((dir str) (tag str) (target str) (facts str) (timer str)) -> str (!fs-ro !exec !try)
+  (let ((out (sh/path-join dir (cat "m13_metal_full_driver_" tag ".o"))))
+    (checked! timer "300" (list (alien-tool "ALIEN" "alien") "-O2" "--lib-dir" "lib" "--lib-dir" facts "--target" target
                                 "--file" "tests/ml/fixtures/m13_metal_full_driver.aln" "--out-obj" out))
     out))
 
-;; Strict C11 flags of the plain-C (non-Apple) build of the generated table.
-(def- metal-c-flags ((msl-flags (list str))) -> (list str)
-  (append (list "-x" "c" "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml")
-          (cpp-only-flags msl-flags)))
+;; Linker inputs of the full Metal driver for target: its object and that of the headers, both built with cc and flags.
+(def- metal-driver-inputs! ((dir str) (tag str) (target str) (cc (list str)) (flags (list str)) (timer str)) -> (list str) (!fs !fs-ro !exec !try)
+  (let* ((darwin (s/ends-with target "-darwin")) (nms (nm/metal-driver-names)) (htag (cat "m13-metal-headers-" tag))
+         (facts (hb/header-facts! timer dir htag cc flags (alien-tool "ALIEN_RUN" "alien-run") darwin))
+         (hdr (hb/header-object! timer dir htag cc flags nms darwin)))
+    (cons (metal-driver-obj! dir tag target facts timer)
+          (cons hdr (if darwin (hb/alias-flags (header-asm dir htag) nms) nil)))))
 
-;; Builds the table with cc (plain C11) linked to the Alien object, runs it and checks the clean skip.
-(def- run-metal-host-cc! ((dir str) (cc (list str)) (tag str) (obj str) (timer str) (msl-flags (list str))) -> str (!io !fs !fs-ro !exec)
-  (let ((shim-o (sh/path-join dir (cat "m13-metal-shim-" tag ".o"))) (exe (sh/path-join dir (cat "m13-metal-full-" tag))))
-    (checked! timer "120" (append cc (metal-c-flags msl-flags) (list "-c" (table! dir "m13_metal_table.m" (metal-table-src)) "-o" shim-o)))
-    (checked! timer "120" (append cc (list obj shim-o) (obj-only-flags msl-flags) (list "-o" exe "-lm" "-pthread")))
+;; Strict C11 flags of the plain-C (non-Apple) build of the headers for the Metal driver.
+(def- metal-c-flags ((more (list str)) (msl-flags (list str))) -> (list str)
+  (header-flags "-O2" (cons "-D_POSIX_C_SOURCE=200809L" more) msl-flags))
+
+;; Builds the headers with cc (plain C11), links them to the Alien object, runs it and checks the clean skip.
+(def- run-metal-host-cc! ((dir str) (cc (list str)) (tag str) (timer str) (msl-flags (list str))) -> str (!io !fs !fs-ro !exec !try)
+  (let ((exe (sh/path-join dir (cat "m13-metal-full-" tag)))
+        (objs (metal-driver-inputs! dir tag (host-target timer) cc (metal-c-flags nil msl-flags) timer)))
+    (checked! timer "120" (append cc objs (obj-only-flags msl-flags) (list "-o" exe "-lm" "-pthread")))
     (let ((out (checked! timer "300" (list exe))))
       (expect-contains! (cat "full Metal driver (" tag ")") out "failures=0")
       (expect-contains! (cat "full Metal driver (" tag ")") out "METAL_SKIP_NO_DEVICE")
-      (print (cat "[PASS] generated Metal table: " tag " -x c -std=c11 -Werror table + -O2 Pure-Alien driver, CPU ref + NEON parity, METAL_SKIP_NO_DEVICE"))
+      (print (cat "[PASS] full Metal driver: " tag " -std=c11 -Werror headers + -O2 Pure-Alien driver, CPU ref + NEON parity, METAL_SKIP_NO_DEVICE"))
       exe)))
 
 ;; Valgrind Memcheck of the Pure-Alien Metal driver (Alien reads of C buffers are not ASan-instrumented).
@@ -495,23 +280,23 @@
         (print "[PASS] Valgrind Memcheck: Pure-Alien Metal driver + NEON headers, 0 errors, 0 definite leaks")))
     t))
 
-;; Builds the full Metal driver (plain C11 table + Pure-Alien object) on non-Apple hosts with gcc and clang,
+;; Builds the full Metal driver (plain C11 headers + Pure-Alien object) on non-Apple hosts with gcc and clang,
 ;; runs its CPU/NEON checks, expects a clean skip, Valgrind-checks it and compile-checks the Apple declarations.
 (def- run-metal-full-host! ((dir str) (cc (list str)) (timer str) (msl-flags (list str))) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((obj (metal-driver-obj! dir (host-target timer) timer))
-         (gcc (ch/resolve-exe-path "gcc")) (clang (ch/resolve-exe-path "clang"))
-         (exe (run-metal-host-cc! dir (if (null gcc) cc (list (str gcc))) (if (null gcc) "cc" "gcc") obj timer msl-flags)))
+  (let* ((gcc (ch/resolve-exe-path "gcc")) (clang (ch/resolve-exe-path "clang"))
+         (exe (run-metal-host-cc! dir (if (null gcc) cc (list (str gcc))) (if (null gcc) "cc" "gcc") timer msl-flags)))
     (if (null clang)
-      (print "[SKIP] clang build of the full Metal driver table: clang not found")
+      (print "[SKIP] clang build of the full Metal driver: clang not found")
       (progn
-        (run-metal-host-cc! dir (list (str clang)) "clang" obj timer msl-flags)
-        (checked! timer "120" (append (list (str clang)) (metal-c-flags msl-flags)
-                                      (list "-DRT_METAL_NO_INLINE_STUBS" "-c" (table! dir "m13_metal_table.m" (metal-table-src))
-                                            "-o" (sh/path-join dir "m13-metal-shim-apple-decls.o"))))
-        (print "[PASS] clang -Werror table against the Apple rt_metal_* declarations (-DRT_METAL_NO_INLINE_STUBS)")))
+        (run-metal-host-cc! dir (list (str clang)) "clang" timer msl-flags)
+        (let ((flags (metal-c-flags (list "-DRT_METAL_NO_INLINE_STUBS") msl-flags)))
+          (hb/check-headers! timer (list (str clang)) flags (nm/metal-driver-names))
+          (hb/header-facts! timer dir "apple-decls" (list (str clang)) flags (alien-tool "ALIEN_RUN" "alien-run") nil)
+          (checked! timer "120" (append (list (str clang)) flags (list "-include" "ext/ml/rt_metal_ops.h" "-fsyntax-only" "-x" "c" "/dev/null"))))
+        (print "[PASS] clang -Werror headers with the Apple rt_metal_* declarations (-DRT_METAL_NO_INLINE_STUBS)")))
     (dump-and-check-msl! exe (sh/path-join dir "alien_kernels.metal") timer)
     (run-metal-valgrind! exe timer)
-    (metal-driver-obj! dir "aarch64-apple-darwin" timer)
+    (metal-driver-obj! dir "darwin" "aarch64-apple-darwin" (sh/path-join dir (cat "m13-metal-headers-" (if (null gcc) "cc" "gcc") "-facts")) timer)
     (print "[PASS] alien --target aarch64-apple-darwin -O2: Pure-Alien Metal driver object for the live macOS link")
     t))
 
@@ -543,17 +328,18 @@
             (print "[PASS] xcrun -sdk macosx metal -Wall -Wextra -Werror -c: 18 MSL kernels (+ no-simdgroup fallback), 0 diagnostics")))))
     t))
 
-;; Builds and runs the full 18-kernel live Metal driver (ARC, -Werror generated .m table + Pure-Alien aarch64-apple-darwin
-;; object) with --bench, then the xcrun MSL compile.
+;; Builds and runs the full 18-kernel live Metal driver (ARC, -Werror headers as Objective-C + Pure-Alien
+;; aarch64-apple-darwin object) with --bench, then the xcrun MSL compile.
 (def- verify-metal-full-live! ((dir str) (clang str) (timer str) (msl-flags (list str))) -> bool (!io !fs !fs-ro !exec !try)
   (let ((exe (sh/path-join dir "m13-metal-full"))
-        (obj (metal-driver-obj! dir "aarch64-apple-darwin" timer)))
+        (objs (metal-driver-inputs! dir "live" "aarch64-apple-darwin" (list clang)
+                (append (list "-x" "objective-c" "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml")
+                        (cpp-only-flags msl-flags)) timer)))
     (checked! timer "180"
       (append (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math"
                 "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml")
-              msl-flags
-              (list (table! dir "m13_metal_table.m" (metal-table-src)) "ext/ml/rt_metal_ops.m" obj
-                    "-framework" "Metal" "-framework" "Foundation" "-lm" "-o" exe)))
+              msl-flags objs
+              (list "ext/ml/rt_metal_ops.m" "-framework" "Metal" "-framework" "Foundation" "-lm" "-o" exe)))
     (let ((out (checked! timer "600" (list exe "--bench"))))
       (print out)
       (expect-contains! "full Metal driver" out "failures=0")
@@ -572,25 +358,23 @@
        (print "[SKIP] Live Apple Metal GPU probe: clang not found"))
       (t
        (let ((clang (str clang-bin))
-             (obj (build-m13-driver-obj! dir "metal-live" nil timer))
+             (objs (neon-driver-inputs! dir "metal-live" (host-target timer) (list (str clang-bin)) (header-flags "-O2" nil msl-flags) timer))
              (exe (sh/path-join dir "m13-metal-live")))
          (checked! timer "120"
            (append (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math"
                      "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml")
-                   msl-flags
-                   (list obj (table! dir "m13_neon_table.c" (neon-table-src)) "ext/ml/rt_metal_ops.m"
-                         "-framework" "Metal" "-framework" "Foundation" "-lm" "-o" exe)))
+                   msl-flags objs
+                   (list "ext/ml/rt_metal_ops.m" "-framework" "Metal" "-framework" "Foundation" "-lm" "-o" exe)))
          (let ((out (checked! timer "60" (list exe))))
            (expect-contains! "live Metal driver" out "M13_NEON_PARITY_DRIVER_PASSED")
            (print "[PASS] Live Apple Metal GPU probe (ARC + MSL compile + softmax D=255/256/511)"))
          (verify-metal-full-live! dir clang timer msl-flags))))
     t))
 
-;; True when a cross compiler can compile a program that includes <stdint.h>. A compiler installed without
+;; True when a cross compiler can compile a source that includes <stdint.h>. A compiler installed without
 ;; its target libc cannot build anything here, so the suite falls back to clang rather than failing.
 (def- cross-cc-works? ((cc str)) -> bool !exec
-  (fx= (at (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-x" "c" "-")
-                        "#include <stdint.h>\nint main(void) { return 0; }\n") 0) 0))
+  (fx= (at (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-include" "stdint.h" "-x" "c" "/dev/null") "") 0) 0))
 
 ;; Cross-compiles NEON kernels for ARMv8-A and ARMv8.2-A+dotprod and runs under QEMU if present.
 (def- verify-aarch64-cross! ((dir str) (arm-gcc any) (clang-bin any) (qemu any) (timer str) (msl-flags (list str))) -> bool (!io !fs !fs-ro !exec !try)
@@ -599,13 +383,16 @@
      (print "[SKIP] aarch64-linux-gnu-gcc builds: the compiler has no target libc headers")
      (verify-aarch64-cross! dir nil clang-bin qemu timer msl-flags))
     ((not (null arm-gcc))
-     (let ((agcc (str arm-gcc))
-           (obj-a64 (build-m13-driver-obj! dir "arm64" "aarch64-linux" timer))
+     (let* ((agcc (str arm-gcc))
            (exe-v8 (sh/path-join dir "m13-neon-arm8"))
            (exe-dp (sh/path-join dir "m13-neon-arm82-dp"))
            (a64-leaf (sh/path-join dir "w5a_metal_dw_recsys_leaves_a64.o"))
            (a64-neon (sh/path-join dir "rt_neon_leaves_a64.o"))
-           (cpp-flags (cpp-only-flags msl-flags)))
+           (link! (lambda ((tag str) (march str) (exe str)) -> str
+                    (checked! timer "60"
+                      (append (list agcc "-static")
+                              (neon-driver-inputs! dir tag "aarch64-linux" (list agcc) (header-flags "-O3" (list march) msl-flags) timer)
+                              (list a64-leaf a64-neon "-o" exe "-lm"))))))
        (checked! timer "120"
          (list (alien-tool "ALIEN_RUN" "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                "--src" "ext/ml/kernels/w5a_metal_dw_recsys_leaves.aln"
@@ -617,15 +404,9 @@
                "--src" "ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln" "--quoted-def" "auto"
                "--target" "aarch64-none" "--format" "elf64" "--visibility" "hidden"
                "--out" a64-neon "--alien" (alien-tool "ALIEN" "alien") "--verifier" (alien-tool "ALIEN_IR_VERIFY" "alien-ir-verify")))
-       (checked! timer "60"
-         (append (list agcc "-std=c11" "-O3" "-march=armv8-a" "-ffp-contract=off" "-fno-fast-math"
-                   "-Wall" "-Wextra" "-Werror" "-I." "-static")
-                 cpp-flags (list obj-a64 (table! dir "m13_neon_table.c" (neon-table-src)) a64-leaf a64-neon "-o" exe-v8 "-lm")))
+       (link! "arm8" "-march=armv8-a" exe-v8)
        (print "[PASS] aarch64-linux-gnu-gcc -march=armv8-a -Werror")
-       (checked! timer "60"
-         (append (list agcc "-std=c11" "-O3" "-march=armv8.2-a+dotprod" "-ffp-contract=off" "-fno-fast-math"
-                   "-Wall" "-Wextra" "-Werror" "-I." "-static")
-                 cpp-flags (list obj-a64 (table! dir "m13_neon_table.c" (neon-table-src)) a64-leaf a64-neon "-o" exe-dp "-lm")))
+       (link! "arm82-dp" "-march=armv8.2-a+dotprod" exe-dp)
        (print "[PASS] aarch64-linux-gnu-gcc -march=armv8.2-a+dotprod -Werror")
        (if (null qemu)
          (print "[SKIP] AArch64 NEON parity execution: qemu-aarch64 not found")
@@ -638,27 +419,21 @@
             (shim-dir (sh/path-join dir "aarch64_shim"))
             (bits-dir (sh/path-join shim-dir "bits"))
             (gnu-dir (sh/path-join shim-dir "gnu"))
-            (obj-v8 (sh/path-join dir "m13-neon-arm8.o"))
-            (asm-dp (sh/path-join dir "m13-neon-arm82-dp.s"))
-            (cpp-flags (cpp-only-flags msl-flags)))
+            (object! (lambda ((tag str) (march str)) -> str
+                       (hb/header-object! timer dir tag (list clang)
+                         (header-flags "-O3" (list "--target=aarch64-linux-gnu" march (cat "-I" shim-dir) "-D__WORDSIZE=64"
+                                                   "-D__WORDSIZE_TIME64_COMPAT32=1") msl-flags)
+                         (nm/neon-driver-names) nil))))
        (sh/mkdir-p bits-dir)
        (sh/mkdir-p gnu-dir)
-       (write-file (sh/path-join bits-dir "wordsize.h")
-         "#define __WORDSIZE 64\n#define __WORDSIZE_TIME64_COMPAT32 1\n")
-       (write-file (sh/path-join gnu-dir "stubs-64.h") "/* cross-target header shim */\n")
-       (write-file (sh/path-join gnu-dir "stubs-32.h") "/* cross-target header shim */\n")
-       (checked! timer "60"
-         (append (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O3" "-march=armv8-a"
-                   "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                   "-I." (cat "-I" shim-dir))
-                 cpp-flags (list "-c" (table! dir "m13_neon_table.c" (neon-table-src)) "-o" obj-v8)))
+       ;; Empty files stand in for the target's own headers, whose only macros are among the flags.
+       (write-file (sh/path-join bits-dir "wordsize.h") "")
+       (write-file (sh/path-join gnu-dir "stubs-64.h") "")
+       (write-file (sh/path-join gnu-dir "stubs-32.h") "")
+       (object! "m13-neon-arm8" "-march=armv8-a")
        (print "[PASS] clang --target=aarch64-linux-gnu -march=armv8-a -Werror")
-       (checked! timer "60"
-         (append (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O3" "-march=armv8.2-a+dotprod"
-                   "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                   "-I." (cat "-I" shim-dir))
-                 cpp-flags (list "-S" (table! dir "m13_neon_table.c" (neon-table-src)) "-o" asm-dp)))
-       (if (has-sdot-opcode? (s/split-lines (read-file asm-dp)))
+       (object! "m13-neon-arm82-dp" "-march=armv8.2-a+dotprod")
+       (if (has-sdot-opcode? (s/split-lines (header-asm dir "m13-neon-arm82-dp")))
          t
          (error "Missing actual AArch64 sdot instruction mnemonic in dotprod assembly"))
        (print "[PASS] clang --target=aarch64-linux-gnu -march=armv8.2-a+dotprod -Werror (sdot opcode emitted)")
@@ -690,11 +465,11 @@
     ((ch/CcOk cc) cc)))
 
 ;; Entrypoint executing native parity, strict daemon builds, Metal audit, and AArch64 checks.
-;; "--emit-neon-table PATH" only writes the generated NEON table there, for a build that compiles the
-;; headers itself (the macOS workflow compiles it with ARC before running --driver-only).
+;; "--emit-neon-table PATH" only writes neon-headers-src there (the macOS workflow compiles it with ARC before
+;; running --driver-only).
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !net !exec !try)
   (let ((emit (opt-val (cli-args) "--emit-neon-table" "")))
-    (if (fx> (len emit) 0) (progn (write-file emit (neon-table-src)) 0) (run-suite!))))
+    (if (fx> (len emit) 0) (progn (write-file emit (neon-headers-src)) 0) (run-suite!))))
 
 ;; The suite itself.
 (def- run-suite! () -> i64 (!io !fs-ro !fs !net !exec !try)
@@ -722,7 +497,7 @@
                                ts (darwin-host? ts) msl-flags extra-cc t))))
                        (progn
                          (verify-metal-sources! (sh/path-join msl-dir "rt_metal_msl_gen.h"))
-                         (audit-metal-full-driver!)
+                         (audit-drivers!)
                          (cond
                            ((null timer) (print "[SKIP] C build and parity checks: timeout not found"))
                            ((null cc) (print "[SKIP] C build and parity checks: no C compiler found"))

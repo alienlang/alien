@@ -1,0 +1,73 @@
+;;; tests/ml/c_headers/neon_metal_build.aln -- Compiles ext/ml/rt_neon_ops.h and ext/ml/rt_metal_ops.h by themselves, without a C
+;;; file, for the drivers in tests/ml/fixtures/.
+;;;
+;;; The compiler gets an empty source and reads the headers with -include. The attribute "used" keeps their static inline
+;;; functions, optimized as usual and with the calling convention of the C ABI. Since Alien reserves names that start with rt_,
+;;; the assembly text then gives each function that a driver calls a second, global name with "c_" in front.
+
+(module c_headers.neon_metal_build
+  (import sh :as sh)
+  (import str :as s)
+  (import c_headers.neon_metal :as nm)
+  (export check-headers! header-object! header-facts! alias-flags)
+
+  ;; Runs argv, for at most 180 seconds when the command timer is not "", and returns its output. Any failure is an error.
+  (def- run! ((timer str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd (if (equal timer "") argv (cons timer (cons "180" argv))) "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat (string-join argv " ") " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  (def- used-flag () -> str "-Dinline=inline __attribute__((used))")
+
+  (def- includes ((hs (list str))) -> (list str) (if (null hs) nil (cons "-include" (cons (car hs) (includes (cdr hs))))))
+  (def- headers () -> (list str) (includes (list "ext/ml/rt_neon_ops.h" "ext/ml/rt_metal_ops.h")))
+
+  ;; The words of cc and flags that name the language, "-x objective-c" in flags, or C.
+  (def- source ((flags (list str))) -> (list str) (if (null (member "-x" flags)) (list "-x" "c" "/dev/null") (list "/dev/null")))
+
+  ;; Preprocesses the headers and checks that they declare the functions nms and the two structs as the drivers need.
+  (def check-headers! ((timer str) (cc (list str)) (flags (list str)) (nms (list str))) -> bool !exec
+    (nm/check-headers! (run! timer (append cc flags (headers) (list "-E" "-P") (source flags))) nms))
+
+  ;; True when assembly asm defines nm. Mach-O puts "_", which is us there, in front of C names.
+  (def- defined? ((asm str) (us str) (nm str)) -> bool (or (s/starts-with asm (cat us nm ":")) (s/contains asm (cat "\n" us nm ":"))))
+
+  ;; Assembly that gives each function of nms its second name.
+  (def- second-names ((asm str) (us str) (nms (list str))) -> str
+    (cond ((null nms) "")
+          ((defined? asm us (car nms))
+           (let ((new (cat us "c_" (car nms)))) (cat "\t.globl " new "\n\t.set " new ", " us (car nms) "\n" (second-names asm us (cdr nms)))))
+          ((equal us "_") (second-names asm us (cdr nms)))
+          (t (error (cat "the headers do not define " (car nms))))))
+
+  ;; Compiles the headers to dir/tag.o, where each function of nms also has its second name. The assembly stays in dir/tag.s.
+  (def header-object! ((timer str) (dir str) (tag str) (cc (list str)) (flags (list str)) (nms (list str)) (darwin bool)) -> str (!fs !fs-ro !exec)
+    (let ((asm (sh/path-join dir (cat tag ".s"))) (obj (sh/path-join dir (cat tag ".o"))))
+      (check-headers! timer cc flags nms)
+      (run! timer (append cc flags (list (used-flag)) (headers) (list "-S" "-o" asm) (source flags)))
+      (let ((text (read-file asm))) (write-file asm (cat text (second-names text (if darwin "_" "") nms))))
+      (run! timer (append cc (target-flags flags) (list "-c" asm "-o" obj)))
+      obj))
+
+  ;; The flags that choose a processor, which the assembler needs too.
+  (def- target-flags ((flags (list str))) -> (list str)
+    (cond ((null flags) nil)
+          ((or (s/starts-with (car flags) "-march=") (s/starts-with (car flags) "--target=")) (cons (car flags) (target-flags (cdr flags))))
+          (t (target-flags (cdr flags)))))
+
+  ;; Flags for the macOS linker that give the functions of nms outside the headers, those of rt_metal_ops.m, their second names.
+  (def alias-flags ((asm str) (nms (list str))) -> (list str)
+    (cond ((null nms) nil)
+          ((defined? asm "_" (car nms)) (alias-flags asm (cdr nms)))
+          (t (cons (cat "-Wl,-alias,_" (car nms) ",_c_" (car nms)) (alias-flags asm (cdr nms))))))
+
+  ;; Writes the module m13_header_facts for this compilation into the new folder dir/tag-facts, and returns the folder.
+  (def header-facts! ((timer str) (dir str) (tag str) (cc (list str)) (flags (list str)) (alien-run str) (darwin bool)) -> str (!fs !exec)
+    (let* ((out (sh/path-join dir (cat tag "-facts"))) (image (sh/path-join out "headers.so")) (macros (sh/path-join out "macros"))
+           (from (append cc (list "-D_GNU_SOURCE" "-w") flags (includes (list "sys/mman.h" "unistd.h")) (headers))))
+      (sh/mkdir-p out)
+      (run! timer (append from (list "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-O0" "-o" image)
+                          (if darwin (list "-c") (list "-fPIC" "-shared" "-nostdlib")) (source flags)))
+      (write-file macros (run! timer (append from (list "-E" "-dM") (source flags))))
+      (run! timer (list alien-run "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/c_headers/neon_metal_facts.aln"
+                        image macros (sh/path-join out "m13_header_facts.aln")))
+      out)))

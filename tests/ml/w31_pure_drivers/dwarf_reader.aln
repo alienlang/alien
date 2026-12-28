@@ -495,15 +495,18 @@
             (t (error (cat "DWARF type without a size, tag " (str (die-tag d))))))))
 
   ;; Finds member nm of the record at i, looking through anonymous records: (offset . type), or nil when there is none. A
-  ;; bit-field, which no byte offset describes, is an error.
+  ;; bit-field is an error, since no byte offset describes it. GCC gives it one all the same, that of its storage unit.
   (def- member-of ((u Unit) (i i64) (nm str)) -> (? (pair int i64))
     (let* ((j (bare u i)) (d (if (fx= j 0) nil (die-at u j)))) (if (and d (record? d) (die-kids d)) (member-at u (die-next d) nm) nil)))
+  ;; True for a member with DW_AT_bit_offset, DW_AT_bit_size or DW_AT_data_bit_offset. In DWARF 4, GCC writes the first two and Clang the
+  ;; last two.
+  (def- bit-field? ((d Die)) -> bool (or (with? d 12) (with? d 13) (with? d 107)))
   ;; member-of among the members from i.
   (def- member-at ((u Unit) (i i64) (nm str)) -> (? (pair int i64))
     (let* ((d (member-from u i)) (off (or (num d 56) 0)) (inner (if (or (fx= (die-tag d) 0) (with? d 3)) nil (member-of u (ref d 73) nm))))
       (cond ((fx= (die-tag d) 0) nil)
             (inner (cons (+ off (car inner)) (cdr inner)))
-            ((and (with? d 3) (equal (die-name u d) nm)) (if (with? d 13) (error (cat "member " nm " is a bit-field")) (cons off (ref d 73))))
+            ((and (with? d 3) (equal (die-name u d) nm)) (if (bit-field? d) (error (cat "member " nm " is a bit-field")) (cons off (ref d 73))))
             (t (member-at u (past-kids u d) nm)))))
 
   ;; Splits a path such as "layer[0].norm[1]" into field names and "[n]" steps.

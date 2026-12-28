@@ -1,0 +1,173 @@
+;;; tests/ml/ffi/inproc/plan_drivers/gpu_checks.aln -- The CUDA checks of plan_driver.aln: the same bytes as a plan run by command, graph
+;;; replays into reused outputs, 100 guarded optimizer steps, and pinned 13.6 MB synchronous I/O, with time limits on request.
+
+(module plan_drivers.gpu_checks
+  (import plan_api :as a)
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import plan_drivers.calls :as c)
+  (export check-gpu)
+
+  (def- sum-plan () -> str "INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1")
+  ;; Replays a captured graph and writes into the outputs given.
+  (def- replay () -> i64 (fx+ (a/cg-patch) (a/reuse-outs)))
+
+  ;; A block of n floats, where float i is (f i).
+  (def- floats ((n i64) (f (fn (i64) f64 !ffi))) -> int !ffi
+    (let ((p (k/buf (fx* 4 n)))) (k/times (i 0 n) (k/f32! p i (f i))) p))
+  ;; A block of n floats x.
+  (def- same ((n i64) (x f64)) -> int !ffi (floats n (lambda ((i i64)) -> f64 x)))
+
+  ;; Microseconds that f takes, divided by n.
+  (def- micros-per ((n i64) (f (fn () any !ffi))) -> f64 (!io !ffi)
+    (let* ((t0 (sys-time-ns)) (_r (f)) (dt (fx- (sys-time-ns) t0))) (f64/ (f64 dt) (f64* 1000.0 (f64 n)))))
+
+  ;; Checks that run rc succeeded with n outputs.
+  (def- ran! ((what str) (rc i64) (n-out int) (n i64)) -> bool !ffi (c/need! what (c/ok1? rc n-out n)))
+
+  ;; One plan by command and twice by handle gives the same 4096 floats. With limits, 200 asynchronous runs are timed.
+  (def- check-parity ((st int) (limits bool)) -> bool (!io !ffi)
+    (let* ((n 4096) (a (c/upload! st (floats n (lambda ((i i64)) -> f64 (f64* 0.25 (f64 (fxmod i 37))))) n))
+           (b (c/upload! st (floats n (lambda ((i i64)) -> f64 (f64* 0.5 (f64 (fxmod i 19))))) n)) (o (c/upload! st (same n 0.0) n))
+           (plan (c/plan! st (sum-plan))) (ref (c/command! st (cat "PLAN_RUN " (str plan) " 2 " (str a) " " (str b) " 0")))
+           (want (c/download-f32! "dl ref" st ref n)) (ins (c/words (list a b))) (reuse (c/words (list o))) (cnt (c/count-of)))
+      (c/free! st (list ref))
+      (ran! "gpu warm 1" (c/run st plan ins 2 reuse 1 cnt (replay)) cnt 1)
+      (ran! "gpu warm 2" (c/run st plan ins 2 reuse 1 cnt (replay)) cnt 1)
+      (c/need! "gpu bit-identical parity" (k/same-bytes? want (c/download-f32! "dl got" st o n) (fx* 4 n)))
+      (if limits
+        (let ((us (micros-per 200
+                    (lambda () -> any
+                      (k/times (i 0 200) (ran! "bench async" (c/run st plan ins 2 reuse 1 cnt (fx+ (replay) (a/async))) cnt 1))
+                      (c/sync! st)))))
+          (print (cat "[BENCH] inproc_plan_run_handles_async=" (s/fmt-f64-2 us) " us/step (REUSE_OUTS+ASYNC, 0 alloc/free)"))
+          (c/need! "inproc host dispatch < 15 us/step" (f64< us 15.0)))
+        nil)
+      (c/free! st (list a b o))))
+
+  ;; ---- Regressions ----
+
+  ;; Five replays where output 0 is also input 0: the second operation still reads the old input, so output 1 is 10 and not 25.
+  (def- check-aliasing ((st int) (plan i64) (a int) (b int) (z int)) -> bool !ffi
+    (let ((twos (k/f32s (list 2.0 2.0 2.0 2.0))))
+      (k/times (i 0 5)
+        (k/scope
+          (let ((outs (c/words (list a z))) (cnt (c/count-of)))
+            (c/write! "aliasing: reset input" st a twos 16)
+            (ran! "aliasing: replay" (c/run st plan (c/words (list a b)) 2 outs 2 cnt (replay)) cnt 2)
+            (c/same-floats! "aliasing: output 0" st a (list 5.0 5.0 5.0 5.0))
+            (c/same-floats! "aliasing: output 1" st z (list 10.0 10.0 10.0 10.0)))))))
+
+  ;; A repeat that fails in its second step frees what the first one made.
+  (def- check-failed-repeat ((st int) (plan i64) (a int) (b int)) -> bool !ffi
+    (let ((live (c/live-handles st)) (outs (k/dirty 16 90)) (cnt (c/count-of)))
+      (c/fails! "gpu mid-repeat err" (a/e-stale) (c/repeat st plan 2 (c/words (list a b (c/minus-one) b)) 2 outs 2 cnt (a/cg-patch)))
+      (c/need! "gpu mid-repeat zeroes outs" (and (fx= (k/i32-at cnt 0) 0) (= (c/handle-at outs 0) 0) (= (c/handle-at outs 1) 0)))
+      (c/need! "gpu mid-repeat zero handle leak" (= (c/live-handles st) live))))
+
+  ;; Synchronous I/O refuses an unknown output before it copies anything.
+  (def- check-early-refusal ((st int) (plan i64) (a int) (b int) (z int)) -> bool !ffi
+    (let ((pin (c/pin! "pin" st 16)))
+      (k/copy! pin (k/f32s (list 2.0 2.0 2.0 2.0)) 16)
+      (c/fails! "gpu prevalidate stale reuse" (a/e-stale)
+        (c/sync-io st plan (c/words (list a b)) (c/words (list pin 0)) (c/words (list 16 0)) 2 (c/words (list z 999999999)) 0 0 0 2
+                   (c/count-of) (a/reuse-outs)))
+      (c/need! "pin free" (fx= (c/unpin st pin) (a/ok)))))
+
+  ;; ALIEN_ML_PLAN_CGRAPH=0 wins over the request to replay a graph.
+  (def- check-opt-out ((st int) (a int) (b int) (z int)) -> bool !ffi
+    (c/set-env! "ALIEN_ML_PLAN_CGRAPH" "0")
+    (let ((plan (c/plan! st (sum-plan))) (ins (c/words (list a b))) (outs (c/words (list z))) (cnt (c/count-of)))
+      (ran! "opt-out run 1" (c/run st plan ins 2 outs 1 cnt (replay)) cnt 1)
+      (ran! "opt-out run 2" (c/run st plan ins 2 outs 1 cnt (replay)) cnt 1)
+      (c/need! "CGRAPH=0 disables cg replay" (s/contains (c/reply! st (cat "PLAN_INFO " (str plan))) "cgraph=0 replays=0"))
+      (c/set-env! "ALIEN_ML_PLAN_CGRAPH" "1")))
+
+  (def- check-regressions ((st int)) -> bool !ffi
+    (let* ((a (c/upload! st (same 4 2.0) 4)) (b (c/upload! st (same 4 3.0) 4)) (z (c/upload! st (same 4 0.0) 4))
+           (plan (c/plan! st "INPUTS 2;OUTPUTS 2 0 1;NOPS 2;EW_BINARY add p:0 p:1;EW_BINARY mul r:0 p:0")))
+      (check-aliasing st plan a b z)
+      (check-failed-repeat st plan a b)
+      (check-early-refusal st plan a b z)
+      (check-opt-out st a b z)
+      (c/free! st (list a b z))))
+
+  ;; ---- Guarded optimizer steps ----
+
+  ;; The plan of one guarded step on the tensors hs in the order that guarded-tensors makes them.
+  (def- guarded-plan ((hs (list int)) (rows i64) (dim i64)) -> str
+    (let ((h (lambda ((i i64)) -> str (cat " h:" (str (nth i hs))))))
+      (cat "INPUTS 1;OUTPUTS 1 4;NOPS 5;GRAD_FINITE_INIT" (h 8) ";GRAD_FINITE_CHECK p:0" (h 8)
+           ";ADAMW_STEP_GUARDED" (h 0) " p:0" (h 1) (h 2) (h 8) " 0.001 0.9 0.999 1e-8 0.01" (h 9) (h 10)
+           ";ROWWISE_ADAGRAD_GUARDED" (h 5) (h 6) (h 7) (h 8) " " (str rows) " " (str dim) " 0.01 0.0 1e-8" (h 10)
+           ";GRAD_GUARD_STEP_ADVANCE" (h 8) (h 9) " 0.9 0.999")))
+
+  ;; New tensors: 0 parameters, 1 and 2 their moments, 3 a gradient, 4 one with a NaN, 5 rows, 6 their gradient, 7 their sums, 8 the
+  ;; flag, 9 the step state (steps taken and two powers), 10 the inverse loss scale, 11 the verdict.
+  (def- guarded-tensors ((st int) (n i64) (rows i64) (dim i64)) -> (list int) !ffi
+    (let ((up (lambda ((m i64) (x f64)) -> int (c/upload! st (same m x) m))) (flag (k/i32s (list 0)))
+          (one-nan (floats n (lambda ((i i64)) -> f64 (if (fx= i (fx/ n 2)) (k/nan) 0.01)))))
+      (list (up n 1.0) (up n 0.0) (up n 0.0) (up n 0.01) (c/upload! st one-nan n) (up (fx* rows dim) 0.5) (up (fx* rows dim) 0.005) (up rows 0.0)
+            (c/upload-as! st (a/dt-i32) flag 1) (c/upload-as! st (a/dt-f64) (k/f64s (list 0.0 1.0 1.0)) 3) (up 1 1.0)
+            (c/upload-as! st (a/dt-i32) flag 1))))
+
+  ;; 100 guarded AdamW and row-wise Adagrad steps, of which every tenth has a NaN in its gradient and must be left out.
+  (def- check-guarded ((st int) (limits bool)) -> bool (!io !ffi)
+    (let* ((n 4096) (hs (guarded-tensors st n 1024 64)) (good (nth 3 hs)) (bad (nth 4 hs))
+           (plan (c/plan! st (guarded-plan hs 1024 64))) (reuse (c/words (list (nth 11 hs)))) (cnt (c/count-of))
+           (table (c/words (k/listing (lambda ((i i64)) -> any (if (fx= (fxmod i 10) 9) bad good)) 100))))
+      ;; The first capture has a NaN, so it takes no step.
+      (ran! "guarded warmup" (c/run st plan (+ table 72) 1 reuse 1 cnt (replay)) cnt 1)
+      (let* ((us (micros-per 100
+                   (lambda () -> any (ran! "guarded 100 steps" (c/repeat st plan 100 table 1 reuse 1 cnt (replay)) cnt 1))))
+             (steps (ffi-read-f64 (c/download! "guarded dl state" st (nth 9 hs) 24) 0)))
+        (print (cat "[BENCH] micro3_guarded_100steps=" (s/fmt-f64-2 us) " us/step applied=" (str (f64->int steps)) "/100"))
+        (c/need! "exact 90/100 applied steps" (f64= steps 90.0))
+        ;; The reference, measured with PyTorch, is 105.1 us per step.
+        (if limits (c/need! "guarded < 90 us/step" (f64< us 90.0)) nil))
+      (c/free! st hs)))
+
+  ;; ---- Synchronous I/O ----
+
+  ;; Blocks of a call with one input and one output: handles, host addresses, their size, the size written and the output count.
+  (struct Io (ins int) (in-host int) (outs int) (out-host int) (sizes int) (got int) (cnt int))
+  (def- io-round! ((what str) (st int) (plan i64) (x Io)) -> bool !ffi
+    (ran! what
+      (c/sync-io st plan (io-ins x) (io-in-host x) (io-sizes x) 1 (io-outs x) (io-out-host x) (io-sizes x) (io-got x) 1 (io-cnt x) (replay))
+      (io-cnt x) 1))
+
+  ;; 6.8 MB into the plan and 6.8 MB back per call, through pinned memory.
+  (def- check-sync-io ((st int) (limits bool)) -> bool (!io !ffi)
+    (let* ((n 1700000) (nbytes (fx* 4 n)) (in (c/pin! "sync_io pin in" st nbytes)) (out (c/pin! "sync_io pin out" st nbytes))
+           (_in (k/times (i 0 n) (k/f32! in i (f64* 0.125 (f64 (fxand i 255)))))) (_out (k/fill-byte! out 90 nbytes))
+           (hi (c/upload! st in n)) (ho (c/upload! st in n)) (plan (c/plan! st "INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:0"))
+           (got (k/dirty 8 90)) (rounds (if limits 40 3))
+           (io (make-io (c/words (list hi)) (c/words (list in)) (c/words (list ho)) (c/words (list out)) (c/words (list nbytes)) got (c/count-of))))
+      (k/times (i 0 3) (io-round! "sync_io warm" st plan io))
+      (let* ((us (micros-per rounds (lambda () -> any (k/times (i 0 rounds) (io-round! "sync_io run" st plan io)))))
+             (rate (f64/ (f64* 2.0 (f64 nbytes)) (f64* us 1000.0)))
+             (twice? (lambda ((i i64)) -> bool
+                       (f64= (ffi-read-f32 out (fx* 4 i)) (f64* 2.0 (ffi-read-f32 in (fx* 4 i)))))))
+        (c/need! "sync_io output size" (= (c/handle-at got 0) nbytes))
+        (c/need! "sync_io values" (and (twice? 7) (twice? (fx- n 1))))
+        (print (cat "[BENCH] micro5_sync_io_13.6MB=" (s/fmt-f64-2 us) " us/req eff_bw=" (s/fmt-f64-2 rate) " GB/s"))
+        (if limits
+          (progn (c/need! "sync_io < 1650 us" (f64< us 1650.0)) (c/need! "sync_io bw >= 8.5 GB/s" (or (f64> rate 8.5) (f64= rate 8.5))))
+          nil))
+      (c/need! "sync_io unpin" (and (fx= (c/unpin st in) (a/ok)) (fx= (c/unpin st out) (a/ok))))
+      (c/free! st (list hi ho))))
+
+  ;; Every CUDA check, or one line without CUDA.
+  (def check-gpu ((limits bool)) -> bool (!io !ffi)
+    (c/set-env! "ALIEN_ML_PLAN_CGRAPH" "1")
+    (c/set-env! "ALIEN_ML_PLAN_CG_PATCH" "1")
+    (let ((st (c/open! "cuda")))
+      (if (or (= st 0) (not (fx= (c/is-cuda st) 1)))
+        (progn (if (= st 0) nil (c/close! st)) (print "[SKIP] gpu_gate: CUDA unavailable") t)
+        (progn
+          (k/scope (check-parity st limits))
+          (k/scope (check-regressions st))
+          (k/scope (check-guarded st limits))
+          (k/scope (check-sync-io st limits))
+          (c/need! "gpu active_handles == 0" (= (c/live-handles st) 0))
+          (c/close! st))))))

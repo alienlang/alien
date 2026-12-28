@@ -1,0 +1,66 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/c_headers/neon_metal_facts.aln -- Writes m13_header_facts.aln, the constants and struct layouts that the drivers in
+;;; tests/ml/fixtures/ need from one compilation of ext/ml/rt_neon_ops.h and ext/ml/rt_metal_ops.h, and checks the sizes that
+;;; these drivers rely on.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers neon_metal_facts.aln <image> <macros> <out>
+;;; The image has the DWARF 4 of that compilation: a linked ELF file or a Mach-O object. The macros are what `cc -E -dM` prints.
+
+(import str :as s)
+(import c_macros :as m)
+(import dwarf_reader :as d)
+
+(struct Src (dw d/Dwarf) (macros (map str str)))
+
+;; Value of macro or enumerator nm.
+(def- const ((x Src) (nm str)) -> int
+  (or (m/macro-int (src-macros x) (lambda ((n str)) -> (? int) (d/const-of (src-dw x) n)) nm)
+      (error (cat "the headers do not define " nm))))
+
+;; Facts prefix-member for the offset of each member, whose size has to be size. "_" in a member becomes "-".
+(def- offsets ((x Src) (type str) (prefix str) (size i64) (members (list str))) -> (list (pair str int))
+  (if (null members) nil
+    (let ((f (or (d/field-of (src-dw x) type (car members)) (cons 0 -1))))
+      (if (fx= (cdr f) size) nil (error (cat type "." (car members) " is no member of " (str size) " bytes")))
+      (cons (cons (cat prefix "-" (s/replace-all (car members) "_" "-")) (car f)) (offsets x type prefix size (cdr members))))))
+
+;; Size of type nm.
+(def- size ((x Src) (nm str)) -> i64 (or (d/size-of (src-dw x) nm) (error (cat "the headers do not define " nm))))
+
+;; Fails unless v is want.
+(def- need! ((what str) (v int) (want int)) -> bool (if (= v want) t (error (cat what " is " (str v) ", but the drivers need " (str want)))))
+
+(def- flag ((x Src) (nm str)) -> i64 (if (has (src-macros x) nm) 1 0))
+
+;; Every fact as (name . value).
+(def- facts ((x Src)) -> (list (pair str int))
+  (need! "sizeof(RtMetalStatus)" (size x "RtMetalStatus") 4)
+  (need! "sizeof(RtMetalIdKind)" (size x "RtMetalIdKind") 4)
+  (need! "RT_METAL_KERNEL_COUNT" (const x "RT_METAL_KERNEL_COUNT") 18)
+  (append
+    (list (cons "aarch64" (flag x "__aarch64__"))
+          (cons "apple" (flag x "__APPLE__"))
+          (cons "sc-pagesize" (const x "_SC_PAGESIZE"))
+          (cons "prot-none" (const x "PROT_NONE"))
+          (cons "prot-read-write" (u64-or (const x "PROT_READ") (const x "PROT_WRITE")))
+          (cons "map-private-anonymous" (u64-or (const x "MAP_PRIVATE") (const x "MAP_ANONYMOUS")))
+          (cons "metal-unavailable" (const x "RT_METAL_ERR_UNAVAILABLE"))
+          (cons "info-size" (size x "RtMetalInfo"))
+          (cons "info-device-name-bytes" 128)
+          (cons "copy3d-size" (size x "RtMetalCopy3D")))
+    (offsets x "RtMetalInfo" "info" 1 (list "simdgroup_matrix" "simdgroup_enabled" "unified_memory"))
+    (offsets x "RtMetalInfo" "info" 8
+      (list "pool_hits" "active_handles" "live_bytes" "pool_cached_buffers" "pool_cached_bytes" "max_buffer_bytes"))
+    (offsets x "RtMetalInfo" "info" 128 (list "device_name"))
+    (offsets x "RtMetalCopy3D" "copy3d" 4 (list "n0" "n1" "n2"))
+    (offsets x "RtMetalCopy3D" "copy3d" 8 (list "src_off" "src_s0" "src_s1" "dst_off" "dst_s0" "dst_s1"))))
+
+;; The names of fs, and a definition of each.
+(def- names ((fs (list (pair str int)))) -> str (if (null fs) "" (cat " " (car (car fs)) (names (cdr fs)))))
+(def- defs ((fs (list (pair str int)))) -> str
+  (if (null fs) "" (cat "\n  (def " (car (car fs)) " () -> i64 " (str (cdr (car fs))) ")" (defs (cdr fs)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((av (cdr (sys-argv))) (dw (d/dwarf-new (d/load-image (nth 0 av)))) (macros (m/read-macros (s/split-lines (read-file (nth 1 av))) (map)))
+         (fs (facts (make-src dw macros))))
+    (write-file (nth 2 av) (cat "(module m13_header_facts\n  (export" (names fs) ")" (defs fs) ")\n"))
+    0))

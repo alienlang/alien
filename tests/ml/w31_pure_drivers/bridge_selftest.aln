@@ -23,12 +23,15 @@
 (def- raw ((ns (list i64))) -> str (if (null ns) "" (cat (bytes-byte (car ns)) (raw (cdr ns)))))
 
 ;; Abbreviations: 1 unit, 2 struct, 3 member, 4 base type, 5 enumeration, 6 to 8 enumerators in data8, sdata and udata form,
-;; 9 variable, 10 array, 11 array bound, 12 typedef, 13 struct declaration, 14 enumerator in block form, 15 bit-field.
+;; 9 variable, 10 array, 11 array bound, 12 typedef, 13 struct declaration, 14 enumerator in block form, 15 to 17 bit-fields with
+;; only a size, a bit offset or a data bit offset, 18 and 19 bit-fields as GCC and Clang write them.
 (def- abbrevs () -> str
   (raw (list 1 17 1 3 8 0 0  2 19 1 3 8 11 11 0 0  3 13 0 3 8 73 19 56 11 0 0  4 36 0 3 8 11 11 62 11 0 0  5 4 1 11 11 0 0
              6 40 0 3 8 28 7 0 0  7 40 0 3 8 28 13 0 0  8 40 0 3 8 28 15 0 0  9 52 0 3 8 73 19 2 24 0 0  10 1 1 73 19 0 0
              11 33 0 47 11 0 0  12 22 0 3 8 73 19 0 0  13 19 0 3 8 60 25 0 0  14 40 0 3 8 28 10 0 0
-             15 13 0 3 8 73 19 56 11 13 11 0 0  0)))
+             15 13 0 3 8 73 19 56 11 13 11 0 0
+             16 13 0 3 8 73 19 56 11 12 11 0 0  17 13 0 3 8 73 19 107 11 0 0  18 13 0 3 8 73 19 11 11 13 11 12 11 56 11 0 0
+             19 13 0 3 8 73 19 13 11 107 11 0 0  0)))
 
 ;; A unit compiled from the three-letter file nm. Its types int, long, int[3][2] and long[4] start at 16, 23, 31 and 41, and body,
 ;; which holds more entries, starts at 49.
@@ -38,6 +41,8 @@
     (cat (bytes-u32 (len rest)) rest)))
 ;; Member nm of the type at ty, off bytes into its struct.
 (def- member-of ((nm str) (ty i64) (off i64)) -> str (cat (raw (list 3)) (zstr nm) (bytes-u32 ty) (raw (list off))))
+;; Bit-field nm of type int with abbreviation form, whose numbers are ns.
+(def- bit-field ((form i64) (nm str) (ns (list i64))) -> str (cat (raw (list form)) (zstr nm) (bytes-u32 16) (raw ns)))
 ;; Struct S of sz bytes.
 (def- struct-s ((sz i64) (members str)) -> str (cat (raw (list 2)) (zstr "S") (raw (list sz)) members (raw (list 0))))
 ;; Struct S as most units here define it: int n; int grid[3][2]; long z[4].
@@ -140,7 +145,8 @@
 
 ;; A load covers a whole number and never an array, a row of one or a record, and a bit-field has no byte offset to give.
 (def- check-loads! ((p str)) -> bool (!fs !fs-ro !try)
-  (let* ((outer (cat (raw (list 2)) (zstr "T") (raw (list 72)) (member-of "s" 49 0) (raw (list 15)) (zstr "bits") (bytes-u32 16) (raw (list 64 3 0))))
+  (let* ((outer (cat (raw (list 2)) (zstr "T") (raw (list 72)) (member-of "s" 49 0) (bit-field 15 "bits" (list 64 3)) (bit-field 16 "shifted" (list 64 29))
+                     (bit-field 17 "placed" (list 5)) (bit-field 18 "gcc" (list 4 3 26 64)) (bit-field 19 "clang" (list 3 8)) (raw (list 0))))
          (info (unit "a.c" (cat (usual-s) outer)))
          (load (lambda ((path str)) -> str (ask! p info (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/scalar-of x "struct T" path)))))))
     (expect! "a load of an int" (load "s.grid[2][1]") "(24 . 4)")
@@ -149,7 +155,11 @@
     (expect! "a load of a row" (load "s.grid[1]") "(12 . 0)")
     (expect! "a load of a record" (load "s") "(0 . 0)")
     (expect! "a load of a missing member" (load "s.gone") "nil")
-    (expect! "a load of a bit-field" (load "bits") "error: member bits is a bit-field")))
+    (expect! "a load of a bit-field" (load "bits") "error: member bits is a bit-field")
+    (expect! "a bit-field with only a bit offset" (load "shifted") "error: member shifted is a bit-field")
+    (expect! "a bit-field with only a data bit offset" (load "placed") "error: member placed is a bit-field")
+    (expect! "a bit-field from GCC" (load "gcc") "error: member gcc is a bit-field")
+    (expect! "a bit-field from Clang" (load "clang") "error: member clang is a bit-field")))
 
 ;; Values of 2^60 and more come back exactly, or as an error that states them; none turns into -1.
 (def- check-large! ((p str)) -> bool (!fs !fs-ro !try)

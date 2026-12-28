@@ -1,0 +1,33 @@
+;;; tests/ml/core/regressions/mock_cuda_launcher.aln -- Turns into alien-ml-rt with the mock CUDA and cuBLAS libraries. The client
+;;; starts a daemon by path alone, so the environment has to come from a program in front of it, and execv keeps the process
+;;; that the client started.
+;;;
+;;; PROGRAM.conf beside the program holds the daemon and then one NAME=VALUE a line; a NAME alone is removed.
+
+(import str :as s)
+
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+
+;; Applies the settings.
+(def- set-env! ((ls (list str))) -> bool !ffi
+  (if (or (null ls) (equal (car ls) "")) t
+    (let* ((l (car ls)) (k (string-find l "=" 0)))
+      (if (fx< k 0) (c-unsetenv l) (c-setenv (sub l 0 k) (sub l (fx+ k 1) (len l)) 1))
+      (set-env! (cdr ls)))))
+
+;; Writes the addresses of NUL-terminated copies of args to the slots of v from i on, and a null pointer behind them.
+(def- fill-argv! ((v int) (i i64) (args (list str))) -> int !ffi
+  (if (null args) (progn (ffi-write-u64 v (fx* 8 i) 0) v)
+    (let* ((a (cat (car args) (bytes-byte 0))) (p (ffi-alloc-buf (len a))))
+      (ffi-write-bytes p (len a) a)
+      (ffi-write-u64 v (fx* 8 i) p)
+      (fill-argv! v (fx+ i 1) (cdr args)))))
+
+;; Returns only when the daemon cannot run.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (ls (s/split-lines (read-file (cat (car av) ".conf")))) (args (cons (car ls) (cdr av))))
+    (set-env! (cdr ls))
+    (c-execv (car ls) (fill-argv! (ffi-alloc-buf (fx* 8 (fx+ (len args) 1))) 0 args))
+    127))

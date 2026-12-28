@@ -96,7 +96,7 @@
   (cat (u64-le-bytes (len hdr-json)) hdr-json payload))
 
 ;; ---------------------------------------------------------------------------
-;; Embedded ACR HTTP/1.1 client probe & C proxy builders
+;; Embedded ACR HTTP/1.1 client probe & daemon proxies
 ;; ---------------------------------------------------------------------------
 
 ;; Returns source code for a small ACR HTTP/1.1 client supporting single requests, fan-out, and R15 attack probes.
@@ -327,120 +327,24 @@
     (assert-eq "shutdown HTTP status" 200 (car (at r 1)))
     rc))
 
-;; Writes and compiles a deterministic C AF_UNIX proxy around real rt-bin that relays one request line at a time;
-;; inc, helpers, sock, state and delay are the per-proxy C fragments spliced into the shared relay loop.
-(def- build-rt-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str) (kind str) (inc str) (helpers str)
-                       (sock str) (state str) (delay str)) -> str (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
-         (src (bytes-concat
-                (list
-                  "#define _GNU_SOURCE\n"
-                  "#include <errno.h>\n" inc "#include <signal.h>\n"
-                  "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-                  "#include <sys/socket.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n"
-                  "#include <unistd.h>\n"
-                  "static int write_all(int fd, const char *buf, size_t n) {\n"
-                  "  size_t off = 0;\n"
-                  "  while (off < n) {\n"
-                  "    ssize_t w = write(fd, buf + off, n - off);\n"
-                  "    if (w < 0) { if (errno == EINTR) continue; return -1; }\n"
-                  "    off += (size_t)w;\n"
-                  "  }\n"
-                  "  return 0;\n"
-                  "}\n"
-                  "static ssize_t read_line(int fd, char *buf, size_t cap) {\n"
-                  "  size_t pos = 0;\n"
-                  "  while (pos + 1 < cap) {\n"
-                  "    char ch;\n"
-                  "    ssize_t r = read(fd, &ch, 1);\n"
-                  "    if (r < 0) { if (errno == EINTR) continue; return -1; }\n"
-                  "    if (r == 0) return (ssize_t)pos;\n"
-                  "    buf[pos++] = ch;\n"
-                  "    if (ch == '\\n') break;\n"
-                  "  }\n"
-                  "  buf[pos] = '\\0';\n"
-                  "  return (ssize_t)pos;\n"
-                  "}\n"
-                  helpers
-                  "int main(int argc, char **argv) {\n"
-                  "  signal(SIGPIPE, SIG_IGN);\n"
-                  "  int pfd[2]; if (pipe(pfd) != 0) return 2;\n"
-                  "  pid_t child = fork();\n"
-                  "  if (child < 0) return 3;\n"
-                  "  if (child == 0) {\n"
-                  "    close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);\n"
-                  "    char *args[8]; int ai = 0;\n"
-                  "    args[ai++] = \"" rt-bin "\";\n"
-                  "    for (int i = 1; i < argc && ai < 7; ++i) args[ai++] = argv[i];\n"
-                  "    args[ai] = NULL;\n"
-                  "    execv(args[0], args); _exit(127);\n"
-                  "  }\n"
-                  "  close(pfd[1]);\n"
-                  "  char rline[1024];\n"
-                  "  ssize_t rn = read_line(pfd[0], rline, sizeof(rline));\n"
-                  "  close(pfd[0]);\n"
-                  "  if (rn <= 0) return 4;\n"
-                  "  char tag[32], rsock[256], rdir[256], rbe[64];\n"
-                  "  if (sscanf(rline, \"%31s %255s %255s %63s\", tag, rsock, rdir, rbe) != 4) return 5;\n"
-                  "  char psock[320]; snprintf(psock, sizeof(psock), \"%s/" sock "\", rdir);\n"
-                  "  int lfd = socket(AF_UNIX, SOCK_STREAM, 0); if (lfd < 0) return 6;\n"
-                  "  struct sockaddr_un la; memset(&la, 0, sizeof(la)); la.sun_family = AF_UNIX;\n"
-                  "  strncpy(la.sun_path, psock, sizeof(la.sun_path) - 1);\n"
-                  "  unlink(psock);\n"
-                  "  if (bind(lfd, (struct sockaddr *)&la, sizeof(la)) != 0 || listen(lfd, 8) != 0) return 7;\n"
-                  "  printf(\"READY %s %s %s\\n\", psock, rdir, rbe); fflush(stdout);\n"
-                  "  char *lbuf = (char *)malloc(1048576); char *rbuf = (char *)malloc(1048576);\n"
-                  "  if (!lbuf || !rbuf) return 8;\n"
-                  state
-                  "  while (running) {\n"
-                  "    int cfd = accept(lfd, NULL, NULL);\n"
-                  "    if (cfd < 0) { if (errno == EINTR) continue; break; }\n"
-                  "    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);\n"
-                  "    struct sockaddr_un sa; memset(&sa, 0, sizeof(sa)); sa.sun_family = AF_UNIX;\n"
-                  "    strncpy(sa.sun_path, rsock, sizeof(sa.sun_path) - 1);\n"
-                  "    if (sfd < 0 || connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {\n"
-                  "      close(cfd); if (sfd >= 0) close(sfd); break;\n"
-                  "    }\n"
-                  "    while (running) {\n"
-                  "      ssize_t n = read_line(cfd, lbuf, 1048576);\n"
-                  "      if (n <= 0) break;\n"
-                  "      int is_sd = (strstr(lbuf, \" SHUTDOWN\") != NULL);\n"
-                  delay
-                  "      if (write_all(sfd, lbuf, (size_t)n) != 0) { if (is_sd) running = 0; break; }\n"
-                  "      ssize_t m = read_line(sfd, rbuf, 1048576);\n"
-                  "      if (is_sd) running = 0;\n"
-                  "      if (m <= 0) break;\n"
-                  "      if (write_all(cfd, rbuf, (size_t)m) != 0) break;\n"
-                  "      if (is_sd) break;\n"
-                  "    }\n"
-                  "    close(sfd); close(cfd);\n"
-                  "  }\n"
-                  "  close(lfd); unlink(psock); free(lbuf); free(rbuf);\n"
-                  "  int st = 0; waitpid(child, &st, 0);\n"
-                  "  return 0;\n"
-                  "}\n")))
-         (_w (write-file c-path src))
-         (rc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" c-path "-o" bin-path) "")))
-    (if (fx= (at rc 0) 0)
-      bin-path
-      (error (cat "failed compiling rt " kind " proxy " name ": " (at rc 2))))))
+;; Path of a helper program of this folder.
+(def- helper-src ((name str)) -> str (cat "tests/ml/core/regressions/" name ".aln"))
 
-;; Builds a deterministic C AF_UNIX proxy wrapping real rt-bin that delays PLAN_RUN by delay-ms
-;; (either once across restarts when marker-path is non-empty, or on every PLAN_RUN).
-(def- build-rt-delay-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str)
-                             (delay-ms i64) (marker-path str)) -> str (!fs !fs-ro !exec !try)
-  (build-rt-proxy! tmpdir cc name rt-bin "delay" "#include <fcntl.h>\n"
-                   (cat "static int should_delay(const char *marker) {\n"
-                        "  if (!marker || !marker[0]) return 1;\n"
-                        "  int fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);\n"
-                        "  if (fd >= 0) { close(fd); return 1; }\n"
-                        "  return 0;\n"
-                        "}\n")
-                   "proxy.sock" "  int running = 1;\n"
-                   (cat "      if (strstr(lbuf, \" PLAN_RUN \") != NULL && should_delay(\"" marker-path "\")) {\n"
-                        "        usleep(" (str (fx* delay-ms 1000)) ");\n"
-                        "      }\n")))
+;; Runs a build command that must succeed.
+(def- build-step! ((what str) (argv (list str))) -> bool !exec
+  (let ((r (sh/exec-timeout 120 nil argv ""))) (if (fx= (at r 0) 0) t (error (cat "failed building " what ": " (at r 1) (at r 2))))))
+
+;; Compiles rt_delay_proxy.aln as tmpdir/name with a configuration of its own, whose lines that program describes.
+(def- rt-proxy! ((tmpdir str) (name str) (conf (list str))) -> str (!fs !exec)
+  (let ((bin (sh/path-join tmpdir name)))
+    (build-step! name (list "build/alien" "-O1" "--lib-dir" "lib" "--file" (helper-src "rt_delay_proxy") "--bin" bin))
+    (write-file (cat bin ".conf") (string-join conf "\n"))
+    bin))
+
+;; A proxy of the daemon rt-bin that delays PLAN_RUN by delay-ms: once across restarts when once-path is given, else always.
+(def- rt-delay-proxy! ((tmpdir str) (name str) (rt-bin str) (delay-ms i64) (once-path str)) -> str (!fs !exec)
+  (if (equal once-path "") nil (write-file once-path "1"))
+  (rt-proxy! tmpdir name (list rt-bin "PLAN_RUN" (str delay-ms) (str delay-ms) once-path)))
 
 ;; ---------------------------------------------------------------------------
 ;; DLRM Fixture Helpers
@@ -556,7 +460,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Verifies live serve_recsys survival on malformed /v1/reload, dense > f32_max 400, 429 backpressure, & RPC timeout recovery.
-(def- test-r14-2-3-4-live-serve! ((tmpdir str) (cc str) (rt-bin str) (srv-bin str) (probe-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+(def- test-r14-2-3-4-live-serve! ((tmpdir str) (rt-bin str) (srv-bin str) (probe-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((cfg (make-test-cfg))
          (cfg-map (rs/dlrm-cfg-to-config-map cfg))
          (cfg-json (sjson/encode cfg-map))
@@ -618,7 +522,7 @@
       (print "  [OK] R14-2: Live serve_recsys survived nanosecond-version & overflow-shape /v1/reload + dense > f32_max HTTP 400"))
 
     ;; --- R14-3: HTTP 429 backpressure against total (in-flight + queued) depth ---
-    (let* ((slow-rt (build-rt-delay-proxy! tmpdir cc "rt_slow_429" rt-bin 80 ""))
+    (let* ((slow-rt (rt-delay-proxy! tmpdir "rt_slow_429" rt-bin 80 ""))
            (pf2 (sh/path-join tmpdir "srv2.port"))
            ;; max-batch=2, max-queue=4 (> max-batch!): old code could NEVER fire 429!
            (ph2 (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf2 "--bundle" v1-dir
@@ -651,7 +555,7 @@
 
     ;; --- R14-4: Daemon RPC timeout recovery (no permanent 500 response id mismatch) ---
     (let* ((once-marker (sh/path-join tmpdir "timeout_once.flag"))
-           (tmo-rt (build-rt-delay-proxy! tmpdir cc "rt_timeout_once" rt-bin 700 once-marker))
+           (tmo-rt (rt-delay-proxy! tmpdir "rt_timeout_once" rt-bin 700 once-marker))
            (pf3 (sh/path-join tmpdir "srv3.port"))
            (ph3 (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf3 "--bundle" v1-dir
                                   "--rt-bin" tmo-rt "--max-batch" "4" "--max-wait-ms" "1"
@@ -683,23 +587,13 @@
 ;; Gate R15-1..R15-4: All 4 Live Opus caf05db3 Attack Probes
 ;; ---------------------------------------------------------------------------
 
-;; Builds a C AF_UNIX proxy that sleeps delay-ms once on UPLOAD/UPLOAD_INLINE whenever trigger-path exists.
-(def- build-rt-upload-delay-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str)
-                                    (delay-ms i64) (trigger-path str)) -> str (!fs !fs-ro !exec !try)
-  (build-rt-proxy! tmpdir cc name rt-bin "upload delay" "#include <fcntl.h>\n" "" "uproxy.sock" "  int running = 1;\n"
-                   (cat "      if ((strstr(lbuf, \" UPLOAD \") != NULL || strstr(lbuf, \" UPLOAD_INLINE \") != NULL"
-                        " || strstr(lbuf, \" BLOB_ALLOC \") != NULL) && unlink(\"" trigger-path "\") == 0) {\n"
-                        "        usleep(" (str (fx* delay-ms 1000)) ");\n"
-                        "      }\n")))
+;; A proxy that delays one upload by delay-ms whenever trigger-path exists, and removes that file.
+(def- rt-upload-delay-proxy! ((tmpdir str) (name str) (rt-bin str) (delay-ms i64) (trigger-path str)) -> str (!fs !exec)
+  (rt-proxy! tmpdir name (list rt-bin "UPLOAD UPLOAD_INLINE BLOB_ALLOC" (str delay-ms) (str delay-ms) trigger-path)))
 
-;; Builds a C AF_UNIX proxy delaying the first PLAN_RUN by first-ms and all subsequent PLAN_RUNs by next-ms.
-(def- build-rt-twotier-delay-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str)
-                                     (first-ms i64) (next-ms i64)) -> str (!fs !fs-ro !exec !try)
-  (build-rt-proxy! tmpdir cc name rt-bin "twotier delay" "" "" "tproxy.sock" "  int running = 1, plan_cnt = 0;\n"
-                   (cat "      if (strstr(lbuf, \" PLAN_RUN \") != NULL) {\n"
-                        "        plan_cnt++;\n"
-                        "        usleep(plan_cnt == 1 ? " (str (fx* first-ms 1000)) " : " (str (fx* next-ms 1000)) ");\n"
-                        "      }\n")))
+;; A proxy that delays the first PLAN_RUN by first-ms and every later one by next-ms.
+(def- rt-twotier-delay-proxy! ((tmpdir str) (name str) (rt-bin str) (first-ms i64) (next-ms i64)) -> str (!fs !exec)
+  (rt-proxy! tmpdir name (list rt-bin "PLAN_RUN" (str first-ms) (str next-ms))))
 
 ;; Computes offline exact reference (logit . prob) for any dense-vals list and standard sparse bags.
 (def- offline-ref-dense ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))
@@ -988,7 +882,7 @@
   t)
 
 ;; Verifies all 4 live Opus caf05db3 attack probes plus MergeRev cec18a34 regressions against live serve_recsys.
-(def- test-r15-opus-caf05db3-probes! ((tmpdir str) (cc str) (rt-bin str)
+(def- test-r15-opus-caf05db3-probes! ((tmpdir str) (rt-bin str)
                                      (srv-bin str) (probe-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((cfg4 (rec/make-dlrmcfg 4 8 (list "user" "item" "ctx") (list 16 24 12) (list 16 8) (list 16 1) 'sum))
          (cfg3 (rec/make-dlrmcfg 3 8 (list "user" "item" "ctx") (list 16 24 12) (list 16 8) (list 16 1) 'sum))
@@ -1013,7 +907,7 @@
 
     ;; --- R15-1: Async reload changing dense count (4 -> 3 AND 4 -> 5) under live predict traffic ---
     (let* ((trig-path (sh/path-join tmpdir "r15_upload_delay.flag"))
-           (up-proxy (build-rt-upload-delay-proxy! tmpdir cc "rt_upload_delay" rt-bin 300 trig-path))
+           (up-proxy (rt-upload-delay-proxy! tmpdir "rt_upload_delay" rt-bin 300 trig-path))
            (pf (sh/path-join tmpdir "r15_s1.port"))
            (ph (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf "--bundle" d4-v1
                                  "--rt-bin" up-proxy "--max-batch" "8" "--max-wait-ms" "15"
@@ -1100,13 +994,13 @@
       (assert-eq "R15-2 zero leftover daemons after shutdown" 0 (len leftover))
       (print "  [OK] R15-2: 6x repeated SIGSTOP on daemon killed & recovered cleanly every time (0 leaked stopped/zombie daemons)"))
 
-    (test-r15-fifo-and-expiration! tmpdir cc rt-bin srv-bin probe-bin d4-v1 body4 ref4)
+    (test-r15-fifo-and-expiration! tmpdir rt-bin srv-bin probe-bin d4-v1 body4 ref4)
     (test-r15-mergerev-cec18a34! tmpdir rt-bin srv-bin probe-bin d4-v1 body4 ref4)
     (test-r15-fail-closed-shutdown! tmpdir rt-bin srv-bin probe-bin d4-v1 body4)
     t))
 
 ;; Checks that reload rejects FIFOs and that prediction queues prune expired requests.
-(def- test-r15-fifo-and-expiration! ((tmpdir str) (cc str) (rt-bin str) (srv-bin str)
+(def- test-r15-fifo-and-expiration! ((tmpdir str) (rt-bin str) (srv-bin str)
                                    (probe-bin str) (d4-v1 str) (body4 str)
                                    (ref4 (pair f64 f64))) -> bool (!io !fs !fs-ro !exec !try)
   (progn
@@ -1155,7 +1049,7 @@
 
     ;; --- R15-4: 30 expired/abandoned queued requests followed by a fresh light request -> 200 immediately ---
     ;; Case A: X-Request-Timeout-Ms expiration behind 400ms batch (unpruned 30 * 400ms = 12.0s!).
-    (let* ((slow400-rt (build-rt-delay-proxy! tmpdir cc "rt_slow_400" rt-bin 400 ""))
+    (let* ((slow400-rt (rt-delay-proxy! tmpdir "rt_slow_400" rt-bin 400 ""))
            (pf4a (sh/path-join tmpdir "r15_s4a.port"))
            (ph4a (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf4a "--bundle" d4-v1
                                    "--rt-bin" slow400-rt "--max-batch" "1" "--max-wait-ms" "1"
@@ -1191,7 +1085,7 @@
       (assert-eq "R15-4a server clean exit" 0 wrc4a))
     ;; Case B: Server-wide --predict-timeout-ms expiration (NO custom header!) behind 650ms blocker + 150ms per-batch.
     ;; Unpruned 30 * 150ms = 4500ms >> 450ms timeout! Pruned serves fresh req in ~200ms!
-    (let* ((two-rt (build-rt-twotier-delay-proxy! tmpdir cc "rt_twotier_exp" rt-bin 650 150))
+    (let* ((two-rt (rt-twotier-delay-proxy! tmpdir "rt_twotier_exp" rt-bin 650 150))
            (pf4b (sh/path-join tmpdir "r15_s4b.port"))
            (ph4b (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf4b "--bundle" d4-v1
                                    "--rt-bin" two-rt "--max-batch" "1" "--max-wait-ms" "1"
@@ -1229,31 +1123,16 @@
 ;; Gate R14-5: HSTU CUDA compatibility on mock-CUDA + CPU + pure + INT64_MAX UB check
 ;; ---------------------------------------------------------------------------
 
-;; Compiles a zero-shell C execv wrapper pointing alien-ml-rt at mock_libcuda.so + mock_libcublas.so.
-(def- build-mock-cuda-launcher! ((tmpdir str) (cc str) (rt-bin str)
-                                 (cuda-so str) (cublas-so str)
-                                 (cuda-log str) (cublas-log str)) -> str (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir "mock_cuda_launcher.c"))
-         (bin-path (sh/path-join tmpdir "mock_cuda_launcher"))
-         (src (cat "#define _GNU_SOURCE\n"
-                   "#include <stdlib.h>\n#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
-                   "    unsetenv(\"ALIEN_ML_NO_CUBLAS\");\n"
-                   "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" cuda-log "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_MOCK_CUBLAS_LOG\", \"" cublas-log "\", 1);\n"
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_w (write-file c-path src))
-         (rc (sh/exec-cmd (list cc "-O2" c-path "-o" bin-path) "")))
-    (if (fx= (at rc 0) 0)
-      bin-path
-      (error (cat "failed building mock_cuda_launcher: " (at rc 2))))))
+;; Builds the program that becomes the daemon rt-bin with the mock CUDA and cuBLAS libraries and their call logs.
+(def- mock-cuda-launcher! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (cuda-log str) (cublas-log str)) -> str (!fs !exec)
+  (let ((bin (sh/path-join tmpdir "mock_cuda_launcher")))
+    (build-step! "mock_cuda_launcher"
+      (list "build/alien" "-O1" "--lib-dir" "lib" "--file" (helper-src "mock_cuda_launcher") "--link-exe" bin))
+    (write-file (cat bin ".conf")
+      (string-join (list rt-bin "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" cuda-so) "ALIEN_ML_NO_CUBLAS"
+                         (cat "ALIEN_ML_CUBLAS_LIB=" cublas-so) (cat "ALIEN_ML_MOCK_CUDA_LOG=" cuda-log)
+                         (cat "ALIEN_ML_MOCK_CUBLAS_LOG=" cublas-log)) "\n"))
+    bin))
 
 ;; Verifies HIGH #2: default HSTU layer/stack works identically on pure, CPU, and mock-CUDA, plus B=INT64_MAX guard.
 (def- test-r14-5-hstu-cuda-and-ub! ((tmpdir str) (cc str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -1273,7 +1152,7 @@
                                        "ext/ml/mock_libcublas.c" (sh/path-join tmpdir "mock_libcublas_fs.o")) "") 0)))
          (cuda-log (sh/path-join tmpdir "mock_cuda.log"))
          (cublas-log (sh/path-join tmpdir "mock_cublas.log"))
-         (launcher (build-mock-cuda-launcher! tmpdir cc rt-bin cuda-so cublas-so cuda-log cublas-log))
+         (launcher (mock-cuda-launcher! tmpdir rt-bin cuda-so cublas-so cuda-log cublas-log))
          ;; Default HSTU config: f32, qk-dim == v-dim (4), causal=t, rel-bias=nil, attn-mask=nil
          (cfg (rec/make-hstucfg 8 2 4 4 2 8 t 1.0e-5))
          (params (rec/init-hstu-stack cfg (ph/rng-key 77 1) "h" (map)))
@@ -1534,8 +1413,8 @@
                                         "")
                                       0)))
                          (probe-bin (build-http-probe! tmpdir)))
-                    (test-r14-2-3-4-live-serve! tmpdir cc rt-bin srv-bin probe-bin)
-                    (test-r15-opus-caf05db3-probes! tmpdir cc rt-bin srv-bin probe-bin)
+                    (test-r14-2-3-4-live-serve! tmpdir rt-bin srv-bin probe-bin)
+                    (test-r15-opus-caf05db3-probes! tmpdir rt-bin srv-bin probe-bin)
                     (test-r14-5-hstu-cuda-and-ub! tmpdir cc rt-bin)
                     (test-r14-6-trainer-hardening! tmpdir rt-bin)
                     (test-r14-7-metrics-and-infonce!)
