@@ -340,10 +340,17 @@
 
   ;; --- Pass 1: General-purpose Direct Left-Recursion -> Iterative Seed+Suffix Loop ---
 
-  ;; Counts how many rules share left-recursion SCC id scc.
-  (def- count-scc ((lr i32-vec) (scc i64) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc
-      (count-scc lr scc (fx+ i 1) n (if (fx= (i32-vec-ref lr i) scc) (fx+ acc 1) acc))))
+  ;; Builds the per-SCC member-count histogram in one linear pass (slot s holds the count
+  ;; for SCC id s), replacing the per-rule full scans of count-scc. Entries outside
+  ;; [0, nl) (forged ids from a hand-built ValidatedGrammar) are skipped: the masked
+  ;; compare below sends negatives to the high side, so a negative id increments no
+  ;; slot and an out-of-range id never throws here.
+  (def- scc-counts ((lr i32-vec) (nr i64) (i i64) (nl i64) (cnts !i32-vec)) -> i32-vec
+    (if (fx>= i nr) cnts
+      (let ((scc (i32-vec-ref lr i)))
+        (if (fx>= (fxand scc 4294967295) nl)
+          (scc-counts lr nr (fx+ i 1) nl cnts)
+          (scc-counts lr nr (fx+ i 1) nl (i32-vec-set cnts scc (fx+ (i32-vec-ref cnts scc) 1)))))))
 
   ;; True iff rule rid is reachable at offset 0 of xs (seq? stops at first non-nullable element).
   (def- seq-left-calls-rid? ((xs (list OptExpr)) (rid i64) (nul i32-vec) (seq? bool)) -> bool
@@ -397,9 +404,10 @@
 
   ;; Eliminates direct singleton-SCC left recursion on rule i when all soundness preconditions hold.
   (def- try-elim-direct-lr ((e OptExpr) (rid i64) (rname str) (lr i32-vec) (nul i32-vec)
-                            (nr i64) (cap-mode sym)) -> (? OptExpr)
+                            (cnts i32-vec) (cap-mode sym)) -> (? OptExpr)
     (let ((scc (i32-vec-ref lr rid)))
-      (if (or (fx= scc 0) (not (fx= (count-scc lr scc 0 nr 0) 1)) (opt-has-flag? e nil 0))
+      (if (or (fx<= scc 0) (fx>= scc (i32-vec-len cnts))
+              (not (fx= (i32-vec-ref cnts scc) 1)) (opt-has-flag? e nil 0))
         nil
         (match e
           ((OChoice xs)
@@ -419,16 +427,16 @@
 
   ;; Runs Pass 1 across all rules, returning (transformed-rules . remaining-lr-vec).
   ;; @opt-hot
-  (def- elim-all-lr ((rules (vec OptExpr)) (rnames (vec str)) (lr i32-vec) (nul i32-vec)
+  (def- elim-all-lr ((rules (vec OptExpr)) (rnames (vec str)) (lr i32-vec) (nul i32-vec) (cnts i32-vec)
                      (cap-mode sym) (i i64) (nr i64) (out (list OptExpr)) (cleared (list (pair i64 i64))) (rlr !i32-vec))
                      -> (pair (vec OptExpr) i32-vec)
     (if (fx>= i nr)
       (cons (apply vec (reverse out)) (apply-fpatches rlr cleared))
       (let* ((e (vec-ref rules i))
-             (tr (try-elim-direct-lr e i (vec-ref rnames i) lr nul nr cap-mode)))
+             (tr (try-elim-direct-lr e i (vec-ref rnames i) lr nul cnts cap-mode)))
         (if (null tr)
-          (elim-all-lr rules rnames lr nul cap-mode (fx+ i 1) nr (cons e out) cleared rlr)
-          (elim-all-lr rules rnames lr nul cap-mode (fx+ i 1) nr (cons tr out) (cons (cons i 0) cleared) rlr)))))
+          (elim-all-lr rules rnames lr nul cnts cap-mode (fx+ i 1) nr (cons e out) cleared rlr)
+          (elim-all-lr rules rnames lr nul cnts cap-mode (fx+ i 1) nr (cons tr out) (cons (cons i 0) cleared) rlr)))))
 
   ;; --- Pass 2: Acyclic Leaf Inlining, Common-Prefix Left-Factoring & DelimFast ---
 
@@ -1850,8 +1858,12 @@
                (sidx (syn/validatedgrammar-start-idx vg))
                (cp (conv-all-rules rules0 rmap 0 nr nil nil))
                (orules0 (car cp)) (rnames (cdr cp))
-               ;; Pass 1: Direct singleton-SCC LR elimination.
-               (lr-res (elim-all-lr orules0 rnames lr0 nul cap-mode 0 nr nil nil (copy-i32-fresh-loop lr0 (i32-vec-make nr 0) 0 nr)))
+               ;; Pass 1: Direct singleton-SCC LR elimination. Grammars with no LR
+               ;; skip the histogram build and pass lr0 as the table; every rule
+               ;; then returns nil via the scc == 0 test without ever reading it.
+               (cnts (if (all-zero-i32? lr0 0 nr) lr0
+                         (scc-counts lr0 nr 0 (fx+ nr 1) (i32-vec-make (fx+ nr 1) 0))))
+               (lr-res (elim-all-lr orules0 rnames lr0 nul cnts cap-mode 0 nr nil nil (copy-i32-fresh-loop lr0 (i32-vec-make nr 0) 0 nr)))
                (orules1 (car lr-res)) (rlr (cdr lr-res)))
           (if (not (all-zero-i32? rlr 0 nr))
             nil
