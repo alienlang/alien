@@ -208,40 +208,83 @@
       (set! cur (- cur 1)))
     (return (if (> cur dlen) (- cur 1) cur))))
 
-;; ampk_open.c open_probe: the operation, the result (ok, out) and private state, then 4 KiB buffers: file chunks@128
-;; and mount root@4224 in p, membership or meminfo text@8320 and a mountinfo line@12416 in text, path@16512 in d.
+;; The headroom record of ampk_open.c: a request (operation words a to d and got) and private state, then 4 KiB buffers:
+;; file chunks@192, mount root@4288, membership or meminfo text@8384, a mountinfo line@12480 and the path@16576, and 16
+;; bytes of parser state@20672. C passes the text buffers again as text8k, and the path and parser state as tail.
 (struct-layout Probe
-  (pc u64) (fd i64) (at u64) (len u64) (ok u64) (out u64) (name u64) (cur u64) (next u64) (rel u64) (n u64)
-  (dlen u64) (best u64) (max u64))
+  (pc u64) (a u64) (b u64) (c u64) (d u64) (got u64) (more u64) (more_len u64) (fd i64) (at u64) (len u64) (ok u64)
+  (out u64) (cur u64) (next u64) (rel u64) (n u64) (dlen u64) (best u64) (max u64))
+
+;; Open the path at cur of the path buffer, whose last component is three words of text.
+(def- open_name ((p (slice u8 mut)) (w0 i64) (w1 i64) (w2 i64)) -> i64
+  (if (< (len p) 20688) (return 0))
+  (slice-sub path p 16576 4096)
+  (let ((cur i64 (field-get Probe cur p 0)))
+    (if (or (< cur 0) (> cur 4072)) (return 0))
+    (put-u64! path cur w0)
+    (put-u64! path (+ cur 8) w1)
+    (put-u64! path (+ cur 16) w2))
+  (field-put! Probe a p 0 (+ (slice-addr p) 16576))
+  (return 1))
+
+;; Open meminfo (0), cgroup (1) or mountinfo (2) of /proc, or memory.max (3) or memory.current (4) of a cgroup.
+(def- open_file ((p (slice u8 mut)) (name i64)) -> i64
+  (return
+    (cond
+      ((= name 0) (call-leaf open_name p 7308549874410221615 478459881837 0))
+      ((= name 1) (call-leaf open_name p 7310238724270485551 8462108013223700076 112))
+      ((= name 2) (call-leaf open_name p 7310238724270485551 8389772277271455340 1868983913))
+      ((= name 3) (call-leaf open_name p 3348833620828974383 7889261 0))
+      (else (call-leaf open_name p 3348833620828974383 32772479289292131 0)))))
+
+;; Read up to n bytes of the open file to offset at.
+(def- read_file ((p (slice u8 mut)) (at i64) (n i64)) -> i64
+  (if (< (len p) 192) (return 0))
+  (field-put! Probe a p 0 (+ (slice-addr p) at))
+  (field-put! Probe b p 0 n)
+  (field-put! Probe c p 0 (field-get Probe fd p 0))
+  (field-put! Probe d p 0 -1)
+  (return 4))
+
+;; Close the open file.
+(def- close_file ((p (slice u8 mut))) -> i64
+  (if (< (len p) 192) (return 0))
+  (field-put! Probe a p 0 (field-get Probe fd p 0))
+  (return 2))
+
+;; Finish with ok in a and the bytes in b.
+(def- finish ((p (slice u8 mut))) -> i64
+  (if (< (len p) 192) (return 0))
+  (field-put! Probe a p 0 (field-get Probe ok p 0))
+  (field-put! Probe b p 0 (field-get Probe out p 0))
+  (return 0))
 
 ;; Read up to len bytes of the named file to base, then resume at next. `at` ends after the data, or at 0 on error.
 (def- probe_file ((p (slice u8 mut)) (name i64) (base i64) (len i64) (next i64)) -> i64
-  (if (< (len p) 128) (return 0))
-  (field-put! Probe name p 0 name)
+  (if (< (len p) 192) (return 0))
   (field-put! Probe at p 0 base)
   (field-put! Probe len p 0 len)
   (field-put! Probe next p 0 next)
   (field-put! Probe pc p 0 9)
-  (return 1))
+  (return (call-leaf open_file p name)))
 
-;; Advance the probe; r is the last result. pc 0 starts host available memory and 1 starts cgroup v2 headroom.
-;; Returns 0=done, 1=write file name `name` at offset `cur` of the path and open it, 2=read `len` bytes to `at`,
-;; 3=close. d ends with 16 bytes of parser state.
-(def ampk_open_probe ((p (slice u8 mut)) (text8k (slice u8 mut)) (d (slice u8 mut)) (r i64)) -> i64
-  (if (or (< (len p) 8320) (< (len text8k) 8192) (< (len d) 4112)) (return 0))
+;; Advance the probe; r is the last result. pc 0 starts host available memory and 1 starts cgroup v2 headroom. Returns
+;; an operation of ampk_open.c: 0=done, 1=open the path at a, 2=close a, 4=read b bytes to a.
+(def ampk_open_probe ((p (slice u8 mut)) (text8k (slice u8 mut)) (tail (slice u8 mut)) (r i64)) -> i64
+  (if (or (< (len p) 20688) (< (len text8k) 8192) (< (len tail) 4112)) (return 0))
   (slice-sub text text8k 0 8192)
-  (slice-sub file p 128 4096)
-  (slice-sub dir d 0 4096)
-  (slice-sub scan d 4096 16)
+  (slice-sub file p 192 4096)
+  (slice-sub dir tail 0 4096)
+  (slice-sub scan tail 4096 16)
   (while (= 1 1)
-    (let ((pc i64 (field-get Probe pc p 0)) (got i64 (- (field-get Probe at p 0) 8320)))
+    (let ((pc i64 (field-get Probe pc p 0)) (got i64 (- (field-get Probe at p 0) 8384)))
       (field-put! Probe pc p 0 (+ pc 1))
       (cond
         ((<= pc 1)
          (field-put! Probe ok p 0 0)
          (field-put! Probe out p 0 0)
          (field-put! Probe cur p 0 0)
-         (return (call-leaf probe_file p pc 8320 4095 (+ pc 2))))
+         (return (call-leaf probe_file p pc 8384 4095 (+ pc 2))))
         ((= pc 2)
          (if (> got 0)
            (progn
@@ -249,70 +292,69 @@
              (slice-sub info text 0 (bit-and got 4095))
              (let ((ok i64 (call-leaf ampk_open_parse_meminfo info out)))
                (field-put! Probe ok p 0 ok))))
-         (return 0))
+         (return (call-leaf finish p)))
         ((= pc 3)
-         (if (<= got 0) (return 0))
+         (if (<= got 0) (return (call-leaf finish p)))
          ;; A truncated membership file cannot be resolved: report no headroom.
-         (if (= got 4095) (progn (field-put! Probe ok p 0 1) (return 0)))
+         (if (= got 4095) (progn (field-put! Probe ok p 0 1) (return (call-leaf finish p))))
          (slice-sub member text 0 (bit-and got 4095))
          (let ((rel i64 (call-leaf ampk_open_find_cg0 member)))
-           (if (< rel 0) (return 0))
+           (if (< rel 0) (return (call-leaf finish p)))
            (field-put! Probe rel p 0 rel)
            (field-put! Probe n p 0 (- got rel)))
-         (field-put! Probe name p 0 2)
-         (return 1))
+         (return (call-leaf open_file p 2)))
         ;; Scan mountinfo in chunks, carrying a split line across reads.
         ((= pc 4)
-         (if (< r 0) (return 0))
+         (field-put! Probe fd p 0 r)
+         (if (< r 0) (return (call-leaf finish p)))
          (put-u64! scan 0 0)
          (put-u64! scan 8 0)
-         (field-put! Probe at p 0 128)
-         (field-put! Probe len p 0 4096)
-         (return 2))
+         (return (call-leaf read_file p 192 4096)))
         ((= pc 5)
-         (if (< r 0) (return 3))
+         (if (< r 0) (return (call-leaf close_file p)))
          (slice-sub chunk file 0 (if (u< r 4096) (bit-and r 4095) 4096))
          (slice-sub line text 4096 4096)
          (put-u32! scan 0 0)
          (while (!= (call-leaf ampk_open_e6_scan_line chunk line scan) 0)
            (slice-sub entry text 4096 (bit-and (load-u32 scan 12) 4095))
-           (slice-sub root p 4224 4096)
+           (slice-sub root p 4288 4096)
            (if (!= (call-leaf ampk_open_parse_cg2_mount entry dir root) 0)
-             (progn (field-put! Probe ok p 0 1) (return 3))))
-         (if (= r 0) (return 3))
+             (progn (field-put! Probe ok p 0 1) (return (call-leaf close_file p)))))
+         (if (= r 0) (return (call-leaf close_file p)))
          (field-put! Probe pc p 0 5)
-         (return 2))
+         (return (call-leaf read_file p 192 4096)))
         ;; Resolve the membership path below the mount, then walk up to the mount root.
         ((= pc 6)
-         (if (= (field-get Probe ok p 0) 0) (return 0))
+         (if (= (field-get Probe ok p 0) 0) (return (call-leaf finish p)))
          (let ((dlen i64 0))
            (while (and (< dlen 4096) (!= (at dir dlen) 0)) (set! dlen (+ dlen 1)))
            (field-put! Probe dlen p 0 dlen))
          (slice-sub member text (bit-and (field-get Probe rel p 0) 4095)
                                 (bit-and (field-get Probe n p 0) 4095))
-         (slice-sub root p 4224 4096)
+         (slice-sub root p 4288 4096)
          (let ((cur i64 (call-leaf ampk_open_build_cg_dir member dir root)))
-           (if (= cur -2) (return 0))
+           (if (= cur -2) (return (call-leaf finish p)))
            (field-put! Probe ok p 0 0)
-           (if (< cur 0) (return 0))
+           (if (< cur 0) (return (call-leaf finish p)))
            (field-put! Probe cur p 0 cur)
            (field-put! Probe best p 0 -1)))
         ;; memory.max, then memory.current: keep the tightest headroom of every level that has both.
-        ((= pc 7) (return (call-leaf probe_file p 3 128 127 11)))
+        ((= pc 7) (return (call-leaf probe_file p 3 192 127 11)))
         ;; Opened, then read: request the rest of the file until its end or a full buffer, and close it.
         ((= pc 9)
-         (if (>= r 0) (return 2))
+         (field-put! Probe fd p 0 r)
+         (if (>= r 0) (return (call-leaf read_file p (field-get Probe at p 0) (field-get Probe len p 0))))
          (field-put! Probe at p 0 0)
          (field-put! Probe pc p 0 (field-get Probe next p 0)))
         ((= pc 10)
          (if (< r 0) (field-put! Probe at p 0 0))
          (if (> r 0)
-           (let ((left i64 (- (field-get Probe len p 0) r)))
-             (field-put! Probe at p 0 (+ (field-get Probe at p 0) r))
+           (let ((left i64 (- (field-get Probe len p 0) r)) (end i64 (+ (field-get Probe at p 0) r)))
+             (field-put! Probe at p 0 end)
              (field-put! Probe len p 0 left)
-             (if (!= left 0) (progn (field-put! Probe pc p 0 10) (return 2)))))
+             (if (!= left 0) (progn (field-put! Probe pc p 0 10) (return (call-leaf read_file p end left))))))
          (field-put! Probe pc p 0 (field-get Probe next p 0))
-         (return 3))
+         (return (call-leaf close_file p)))
         (else
          ;; An unreadable, empty or non-numeric file ("max") ends this level.
          (if (> got -8192)
@@ -323,14 +365,14 @@
                  (if (= pc 11)
                    (progn
                      (field-put! Probe max p 0 num)
-                     (return (call-leaf probe_file p 4 128 127 12))))
+                     (return (call-leaf probe_file p 4 192 127 12))))
                  (let ((room i64 (if (u> max num) (- max num) 0)))
                    (if (u< room (field-get Probe best p 0)) (field-put! Probe best p 0 room))
                    (field-put! Probe out p 0 (field-get Probe best p 0))
                    (field-put! Probe ok p 0 1))))))
          (let ((cur i64 (call-leaf ampk_open_e7_cg_parent dir (field-get Probe cur p 0)
                                    (field-get Probe dlen p 0))))
-           (if (< cur 0) (return 0))
+           (if (< cur 0) (return (call-leaf finish p)))
            (field-put! Probe cur p 0 cur)
            (field-put! Probe pc p 0 7))))))
   (return 0))

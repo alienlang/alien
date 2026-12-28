@@ -265,7 +265,6 @@ void ampk_pool_destroy(void *pool);
 void ampk_pool_record_sp(void *pool, uint32_t tid, uintptr_t leaf_addr);
 uint32_t ampk_pool_max_stack_used(const void *pool);
 typedef uint64_t (*ampk_avail_hook_fn)(void *ctx, int *valid);
-AMPK_INTERNAL int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap);
 /* Typed Alien-S leaves called by the native open and pool code. */
 AMPK_INTERNAL int64_t
     ampk_open_parse_u64(AMPK_RO, int64_t, int64_t, AMPK_RW), ampk_open_e6_scan_line(AMPK_RO, AMPK_RW, AMPK_RW),
