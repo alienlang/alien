@@ -209,12 +209,21 @@
       (fx= (uri/uri-encode-origin-size 5 1152921504606846967 -1 0 -1 -1) 1152921504606846975)
       (fx= (uri/uri-encode-origin-size 5 1152921504606846968 -1 0 -1 -1) -1)
       (fx= (uri/uri-encode-origin-size 5 5 -1 1 1152921504606846975 -1) -1)
-      (fx= (uri/uri-encode-origin-size 5 5 -1 1 -1 1152921504606846975) -1)
-      (fx= (uri/uri-encode-origin-size 5 1152921504606846975 -1 1 5 -1) -1)
-      (fx= (uri/uri-encode-origin-size 5 1152921504606846975 -1 1 -1 5) -1))))
+      (fx= (uri/uri-encode-origin-size 5 5 -1 1 -1 1152921504606846975) -1))))
+
+;; These checks run first. Their inputs stay in range, so a wrong limit or offset gives a wrong answer here,
+;; before a later check overflows and stops the run.
+(def- test-in-range () -> bool
+  (and (fx= (uri/uri-encode-origin-size 5 1152921504606846975 -1 1 5 -1) -1)
+       (fx= (uri/uri-encode-origin-size 5 1152921504606846975 -1 1 -1 5) -1)
+       ;; https://a.com/ has 14 bytes; the port, the query and the fragment each bring their own separator.
+       (fx= (uri/uri-encode-origin-size 5 5 -1 1 -1 -1) 14) (fx= (uri/uri-encode-origin-size 5 5 8443 1 -1 -1) 19)
+       (fx= (uri/uri-encode-origin-size 5 5 -1 1 3 -1) 18) (fx= (uri/uri-encode-origin-size 5 5 -1 1 -1 2) 17)
+       (fx= (uri/uri-encode-origin-size 5 5 -1 1 3 2) 21) (fx= (uri/uri-encode-origin-size 5 5 -1 1 0 0) 16)))
 
 (def main () -> str
   (cond
+    ((not (test-in-range)) (error "uri_checked_test: in-range values failed"))
     ((not (test-schemes-and-illegal)) (error "uri_checked_test: schemes/illegal failed"))
     ((not (test-hosts-ports-and-ssrf)) (error "uri_checked_test: hosts/ports/ssrf failed"))
     ((not (test-pct-traversal-qf)) (error "uri_checked_test: pct/traversal/qf failed"))

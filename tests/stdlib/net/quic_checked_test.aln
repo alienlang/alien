@@ -188,9 +188,16 @@
          (fx= (qc/quic-crypto-hdr-size 1073741823 4294967295 0 1) 0)
          (fx= (qc/quic-stream-hdr-size t t 0 1 1073741823 4294967295 0 1) 0))))
 
+;; These checks run first. Their inputs stay in range, so a wrong limit or offset gives a wrong answer here,
+;; before a later check overflows and stops the run.
+(def- test-in-range () -> bool
+  (and (fx= (qc/quic-validate-short-hdr (bv (list 64 1 2)) 0 3 0) 1)
+       (fx= (qc/quic-validate-short-hdr (bv (list 64 1 2)) 0 3 1) 2)))
+
 ;; Entry point returning the pass marker under `--caps none`.
 (def main () -> str
   (cond
+    ((not (test-in-range)) (error "quic_checked_test: in-range values failed"))
     ((not (test-varints)) (error "quic_checked_test: varints failed"))
     ((not (test-headers)) (error "quic_checked_test: headers failed"))
     ((not (test-frames)) (error "quic_checked_test: frames failed"))

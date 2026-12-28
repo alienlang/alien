@@ -281,8 +281,16 @@
          (fx= (resp-v "HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n" 0) 44)
          (fx= (resp-v "HTTP/1.0 200\r\nTransfer-Encoding: chunked\r\n\r\n" 1) -10))))
 
+;; These checks run first. Their inputs stay in range, so a wrong limit or offset gives a wrong answer here,
+;; before a later check overflows and stops the run.
+(def- test-in-range () -> bool
+  (let ((post (u8-str "POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 42\r\n\r\n")))
+    (and (fx= (h1/http1-validate-request post 0 (u8-vec-len post) 0 1024 64 4096 42) (u8-vec-len post))
+         (fx= (h1/http1-validate-request post 0 (u8-vec-len post) 0 1024 64 4096 41) -8))))
+
 (def main () -> str
   (cond
+    ((not (test-in-range)) (error "http1_checked_test: in-range values failed"))
     ((not (test-grammar-and-startlines)) (error "http1_checked_test: grammar/startlines failed"))
     ((not (test-anti-smuggling)) (error "http1_checked_test: anti-smuggling failed"))
     ((not (test-chunked)) (error "http1_checked_test: chunked failed"))

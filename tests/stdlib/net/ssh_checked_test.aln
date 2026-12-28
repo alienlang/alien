@@ -517,8 +517,15 @@
       (trunc-sweep ed-sig 0 (u8-vec-len ed-sig) 4)
       (ssh-lcg-mut-loop 300 9001 bn-ok pkt-ok kex-ok ed-pk ed-sig))))
 
+;; These checks run first. Their inputs stay in range, so a wrong limit or offset gives a wrong answer here,
+;; before a later check overflows and stops the run.
+(def- test-in-range () -> bool
+  (and (fx= (ssh/ssh-encode-packet-size 1 8) 16) (fx= (ssh/ssh-encode-packet-size 1 16) 16)
+       (fx= (ssh/ssh-encode-packet-size 8 8) 24) (fx= (ssh/ssh-encode-packet-size 1 32) -14)))
+
 (def main () -> str
   (cond
+    ((not (test-in-range)) (error "ssh_checked_test: in-range values failed"))
     ((not (test-banner-and-args)) (error "ssh_checked_test: banner/args failed"))
     ((not (test-packet-terrapin-kexinit)) (error "ssh_checked_test: packet/terrapin/kexinit failed"))
     ((not (test-keys-sigs-mpint)) (error "ssh_checked_test: keys/sigs/mpint failed"))

@@ -642,9 +642,17 @@
          (_ (check-key m5 (collider-key 101 3) nil 0)))
     (sm/sm-len m5)))
 
+;; Home group and group offset on their own. A wrong one stops the maps below with a corrupt arena or a bad index.
+(def- test-probe-offsets () -> i64
+  (assert-eq (sm/swiss-h1 253 0) 0 "h1 of a one-group map is 0")
+  (assert-eq (sm/swiss-h1 253 22) 0 "h1 253 mask 22 -> 0")
+  (assert-eq (sm/swiss-group-base 0) 0 "group-base 0 -> 0")
+  (assert-eq (sm/swiss-group-base 65) 1040 "group-base 65 -> 1040"))
+
 ;; Pure test entry point following tests/run_pkg_test.aln convention (no top-level call).
 (def main () -> str
-  (let* ((c0 (test-simd-and-caps))
+  (let* ((_ (test-probe-offsets))
+         (c0 (test-simd-and-caps))
          (c1 (test-unit-edges))
          (c2 (test-rehash-boundaries))
          (c3 (test-deleted-reuse-and-colliders))
