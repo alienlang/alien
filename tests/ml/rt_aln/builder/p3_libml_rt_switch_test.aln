@@ -63,7 +63,9 @@
 ;; Clean discovery inputs; only a bare native driver override is installed.
 (def- clean-env ((path str) (cc str)) -> (list any)
   (list (cons "PATH" path) (cons "ALIEN_BIN" nil) (cons "ALIEN_COMPILER" nil) (cons "ALIEN_RUN" nil)
-        (cons "ALIEN_CC" cc) (cons "ALIEN_ML_SAN_CC" nil) (cons "ALIEN_ML_NO_GEN_PTX" "1")
+        (cons "ALIEN_CC" cc) (cons "ALIEN_ML_SAN_CC" nil) (cons "ALIEN_ML_SANITIZER_CC" nil)
+        (cons "ALIEN_ML_SAN_CC_ONLY" "1")
+        (cons "ALIEN_ML_NO_GEN_PTX" "1")
         (cons "ALIEN_ML_NO_GEN_SPIRV" "1") (cons "ALIEN_ML_NO_GEN_MSL" "1")))
 
 ;; Exercise early refusals and legacy sanitizer selection without a native compiler.
