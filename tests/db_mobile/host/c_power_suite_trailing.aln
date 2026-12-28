@@ -1,0 +1,70 @@
+;;; tests/db_mobile/host/c_power_suite_trailing.aln -- Rescue of a closed log that holds a whole frame behind its
+;;; recorded end.
+
+(module c_power_suite_trailing
+  (import adm_test_ffi :as tf)
+  (import posix_fault_engine :as eng)
+  (import c_power_suite_disk :only (File file-seen Disk disk-files base-of restore after-all created-disk with-bytes))
+  (import c_power_suite_sessions :only (Setup setup-e setup-dir setup-seal prepare-open close-if-open try-open
+                                        session session-on created all-shown))
+  (import c_power_suite_rescue :only (try-opts try-rescue stat))
+  (export rescue-trailing)
+
+  (extern-c raw-open-opts "adm_db_open_sealed_with_opts2" ((sh c-ptr) (name c-str) (opts c-ptr) (seal c-ptr) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
+
+  ;; The log of m with the most bytes, and disk d with other bytes in file p.
+  (def- fullest-log ((ks (list str)) (m (map str File)) (p str)) -> str
+    (cond ((null ks) p)
+          ((and (tf/str-starts-with (base-of (car ks)) "log-") (or (equal p "") (fx> (len (file-seen (get m (car ks)))) (len (file-seen (get m p)))))) (fullest-log (cdr ks) m (car ks)))
+          (t (fullest-log (cdr ks) m p))))
+  ;; Where the frame of log b at off ends, and the log number that it carries. A sealed frame is 36 bytes longer than
+  ;; its ciphertext and a plain one 24 bytes longer than its payload, and both lengths stand at the start.
+  (def- frame-end ((u Setup) (b str) (off i64)) -> i64 (fx+ off (fx+ (bytes-u32-at b off) (if (= (setup-seal u) 0) 24 36))))
+  (def- frame-lsn ((u Setup) (b str) (off i64)) -> i64 (bytes-u32-at b (fx+ off (if (= (setup-seal u) 0) 8 4))))
+  ;; Status of an open of disk d as a rescue (`rescue`) or as usual, 1 when it shows the wrong rows or numbers: rows
+  ;; 1, 2 and 4, no row 3, and log number 3 shown. The manifest that a rescue reads calls 2 durable, and the one
+  ;; that the usual open writes calls 3 durable.
+  (def- trailing-rows ((u Setup) (d Disk) (rescue bool)) -> i64 (!io !fs-ro !ffi !try)
+    (restore (setup-dir u) d)
+    (let* ((out (tf/xalloc 24)) (rc (if rescue (try-rescue u 0 out) (try-open u out))) (db (ffi-read-ptr out 0))
+           (ok (and (fx= rc 0) (not (= db 0)) (all-shown (setup-e u) db (list 1 2 4)) (eng/row-absent (setup-e u) db 3)
+                    (fx= (stat (setup-e u) db 6) 3) (fx= (stat (setup-e u) db 7) (if rescue 2 3)))))
+      (close-if-open db)
+      (tf/xfree out) (cond ((not (fx= rc 0)) rc) (ok 0) (t 1))))
+  ;; Sealed log b with a byte of the ciphertext of the frame at off flipped and both salted checksums made to fit
+  ;; again, so only the authentication can tell. The salt stands in the header.
+  (def- tampered ((b str) (off i64) (end i64)) -> str
+    (let* ((fr (sub b off end)) (x (cat (sub fr 0 20) (bytes-byte (fxxor (byte fr 20) 1)) (sub fr 21 (len fr))))
+           (salt (sub b 56 80)) (f12 (sub x 0 12)) (ct (sub x 16 (fx- (len x) 4)))
+           (hcrc (crc32c-str (crc32c-str 0 salt 0 24) f12 0 12)))
+      (cat (sub b 0 off) f12 (bytes-u32 hcrc) ct (bytes-u32 (crc32c-str hcrc ct 0 (len ct))) (sub b end (len b)))))
+  ;; A power cut kept a whole frame 3 in a log that a later open, which had seen only frames up to 2, closed at 2.
+  ;; The newest log then holds another frame 3, with row 4. That database is healthy, so a rescue opens it like the
+  ;; usual open does: the recorded end bounds the closed log, and the frame behind it is no overlap. The options of
+  ;; the sealed open are checked here too, and a sealed rescue still refuses a frame that does not authenticate,
+  ;; instead of treating it as the gap that it is looking for.
+  (def rescue-trailing ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((c (created u)) (d0 (created-disk c)) (a (session u (list 1 2 3)))
+           (d1 (after-all d0 (cdr a))) (p (fullest-log (map-keys (disk-files d1)) (disk-files d1) "")) (whole (file-seen (get (disk-files d1) p)))
+           (hdr (if (= (setup-seal u) 0) 36 100)) (off2 (frame-end u whole hdr)) (cut (frame-end u whole off2))
+           (short (with-bytes d1 p (sub whole 0 cut))) (b (session-on u short (list 4)))
+           (d (with-bytes (after-all short (cdr b)) p whole)) (out (tf/xalloc 24)) (got (trailing-rows u d t))
+           (lbl (cat "power: rescue of a closed log with a whole frame behind its recorded end" (if (= (setup-seal u) 0) "" " sealed"))))
+      (tf/chk-ok chk (and (car c) (car a) (car b) (not (equal p "")) (fx= (frame-lsn u whole hdr) 1) (fx= (frame-lsn u whole off2) 2)
+                         (fx= (frame-lsn u whole cut) 3) (fx= (frame-end u whole cut) (len whole)))
+        (cat lbl ": the files"))
+      (tf/chk-ok chk (fx= got 0) (cat lbl ": status " (str got)))
+      (tf/chk-ok chk (fx= (trailing-rows u d nil) 0) (cat lbl ": the usual open"))
+      (restore (setup-dir u) d) (prepare-open u out)
+      (tf/chk-ok chk (fx= (raw-open-opts (eng/engine-shell (setup-e u)) "power" 0 (setup-seal u) out (ffi-ptr-add out 8) (ffi-ptr-add out 12)) -1)
+        "power: an open without options is refused")
+      (if (= (setup-seal u) 0) t
+        (progn
+          (tf/chk-ok chk (and (fx= (try-opts u 0 2 0 (setup-seal u) out) -1) (fx= (try-opts u 0 0 2 (setup-seal u) out) -1)
+                             (fx= (try-opts u 0 3 2 (setup-seal u) out) -1) (= (ffi-read-ptr out 0) 0))
+            "power: a sealed open takes neither lazy blocks nor the second segment format")
+          (restore (setup-dir u) (with-bytes d p (tampered whole off2 cut)))
+          (let ((rc (try-rescue u 0 out)))
+            (close-if-open (ffi-read-ptr out 0))
+            (tf/chk-ok chk (fx= rc -18) (cat "power: a sealed rescue refuses a tampered frame: status " (str rc))))))
+      (tf/xfree out) t)))

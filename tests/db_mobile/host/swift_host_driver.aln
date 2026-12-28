@@ -1,0 +1,183 @@
+;;; tests/db_mobile/host/swift_host_driver.aln -- Swift source of the test driver: its helpers and entry point, request
+;;; slices, opens, observers, teardown and races.
+
+(module swift_host_driver
+  (export driver-calls driver-lifecycle)
+
+  ;; Driver, part 1: helpers, requests and opens. It shares the module of the SDK sources, for the internal initializer.
+  (def driver-calls () -> str
+    "import Foundation; import Synchronization
+@_silgen_name(\"test_faults\") func coreFaults() -> [String]; @_silgen_name(\"test_live\") func coreLive() -> [Int]
+@_silgen_name(\"test_count\") func coreCount(_ name: String) -> Int; @_silgen_name(\"test_options\") func coreOptions() -> String
+@_silgen_name(\"test_fail\") func coreFail(close: Int32, destroy: Int32)
+@_silgen_name(\"test_losses\") func coreLosses(_ lsns: [UInt64])
+@_silgen_name(\"test_reply\") func coreReply(_ reply: Data)
+@_silgen_name(\"test_reply_status\") func coreReplyStatus(_ status: Int32, _ lossLsn: UInt64?)
+@_silgen_name(\"test_request\") func coreRequest() -> (Data, [Int64])
+#if !canImport(Darwin)
+/// The executor is written for the pthread_create of Darwin. This one has its types, so the shipped file compiles here.
+func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: UnsafePointer<pthread_attr_t>?,
+    _ main: @escaping @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?,
+    _ context: UnsafeMutableRawPointer) -> Int32 {
+  var id = pthread_t(); let start = unsafeBitCast(main, to: (@convention(c) (UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?).self)
+  let rc = Glibc.pthread_create(&id, nil, start, context); thread.pointee = rc == 0 ? id : nil; return rc
+}
+#endif
+func need(_ ok: Bool, _ what: String) { if !ok { print(\"[FAIL] \\(what)\"); fflush(nil); _exit(1) } }
+/// A case table. Tuple types pin each row's arity, and an empty table can't silently skip its checks.
+func rows<T>(_ name: String, _ rows: [T]) -> [T] { precondition(!rows.isEmpty, \"empty \\(name) table\"); return rows }
+/// The error that the call throws, or nil.
+func failure(isolation: isolated (any Actor)? = #isolation, _ call: () async throws -> Void) async -> AlienDBError? {
+  do { try await call(); return nil } catch { return error as? AlienDBError }
+}
+/// Check an exact error, with the error itself in the label.
+func needError(isolation: isolated (any Actor)? = #isolation, _ want: AlienDBError?, _ what: String,
+               _ call: () async throws -> Void) async {
+  let error = await failure(isolation: isolation, call); need(error == want, \"\\(what): \\(String(describing: error))\")
+}
+func newDb(_ name: String? = \"a\") async throws -> AlienDB {
+  let dir = URL(fileURLWithPath: \"/nonexistent\"); let db = try AlienDB(rootDirectory: dir, containerDirectory: dir)
+  if let name = name { _ = try await db.open(name: name) }
+  return db
+}
+/// A flag set by a task, polled for up to 5 seconds.
+final class Flag: @unchecked Sendable {
+  private let lock = NSLock(); private var on = false
+  func set() { lock.withLock { on = true } }
+  func wait() async -> Bool {
+    for _ in 0..<500 { if lock.withLock({ on }) { return true }; try? await Task.sleep(nanoseconds: 10_000_000) }
+    return false
+  }
+}
+/// A request may sit anywhere in a larger buffer: it is checked and sent like a separate copy.
+func slices() async throws {
+  let db = try await newDb()
+  for lead in rows(\"offset\", [0, 1, 4, 12, 13, 40]) {
+    let head = Data(repeating: 16, count: lead)
+    for op in [7, 16, 18, 48, 51, 52, 64, 69, 70] as [UInt32] { for action in [1, 2, 3] as [Int64] {
+        let whole = head + (try AlienDBCodec.encodeRequest(opCode: op, body: .list([.int(action)])))
+        let refused = op == 16 || (48...51).contains(op) || (64...69).contains(op) || (op == 70 && action < 3)
+        let before = coreCount(\"adm_db_exec_raw\")
+        await needError(refused ? .badArg : nil, \"op \\(op) action \\(action) at offset \\(lead)\") { _ = try await db.execRaw(whole.dropFirst(lead)) }
+        need(coreCount(\"adm_db_exec_raw\") - before == (refused ? 0 : 1), \"op \\(op) at offset \\(lead) ran or was lost\")
+        need(refused || coreRequest().0 == whole.dropFirst(lead), \"op \\(op) at offset \\(lead) reached the core with other bytes\")
+    } }
+    await needError(.badArg, \"a short request at offset \\(lead)\") { _ = try await db.execRaw((head + Data([1, 2, 3])).dropFirst(lead)) }
+  }
+}
+/// What the C core says about an open, from -1 on. Only one of them says that the files are damaged.
+let coreStatuses: [AlienDBError] = [.badArg, .badRecord, .notFound, .exists, .locked, .corrupt, .persistFailed, .durabilityUnavailable,
+  .durabilityDegraded, .quotaFull, .capacityExceeded, .unsupportedPlatform, .poisoned, .unknownOutcome, .durabilityLost(fromLsn: 0, toLsn: 0),
+  .io, .unsupportedProfile, .authFailed, .wrongKey, .busy, .unmapFailed, .unknownStatus(-22)]
+/// Every kind of open passes its options on, reports what the core said and keeps the handle.
+func opens() async throws {
+  func bytes(_ first: UInt8) -> Data { Data((0..<32).map { first + $0 }) }
+  func hex(_ data: Data) -> String { data.map { String($0, radix: 16) }.joined(separator: \",\") }
+  let key = SealConfig(dbId: bytes(1), dekAtRest: bytes(50), groupId: 77, dekSync: bytes(100), minGeneration: 88)
+  let plain = SealConfig(dbId: bytes(1), dekAtRest: bytes(50))
+  let defs = [AlienDBSearchDef(tableId: 5, defVersion: 3, fields: [AlienDBSearchField(colIndex: 2, weight: 1.5)],
+                               hasRank: true, rankCol: 4, rankDesc: true)]
+  let options = AlienDBOpenOptions(requireWritable: false, mmapOverride: .forceOff, searchDefs: defs, openVerify: .full, segFormat: .v2)
+  let keys = hex(bytes(1)) + \" \" + hex(bytes(50))
+  let kinds: [(String, @Sendable (AlienDB, String) async throws -> AlienDBOpenResult)] = rows(\"open\", [
+    (\"0\", { try await $0.open(name: $1, requireWritable: false) }), (\"1\", { try await $0.open(name: $1) }),
+    (\"0 2 1 2 \" + hex(try AlienDBSearchDef.encodeOpenDefs(defs)), { try await $0.open(name: $1, options: options) }),
+    (\"1 0 0 0 nil\", { try await $0.open(name: $1, options: AlienDBOpenOptions()) }),
+    (\"0 0 3 0 nil\", { try await $0.open(name: $1, options: AlienDBOpenOptions(requireWritable: false, openVerify: .rescue)) }),
+    (\"0 \\(keys) 77 \\(hex(bytes(100))) 88\", { try await $0.openSealed(name: $1, seal: key, requireWritable: false) }),
+    (\"1 \\(keys) 0 nil 0\", { try await $0.openSealed(name: $1, seal: plain) })])
+  for (i, (native, open)) in kinds.enumerated() {
+    let db = try await newDb(nil)
+    await needError(.notFound, \"open \\(i) of nothing\") { _ = try await open(db, \"gone\") }
+    need(coreOptions() == \"gone \" + native, \"open \\(i) passes \\(coreOptions()) and not \\(native)\")
+    for (n, want) in coreStatuses.enumerated() {
+      let got = await failure { _ = try await open(db, \"status\\(-1 - n)\") }
+      need(got == want, \"open \\(i): status \\(-1 - n) reads as \\(String(describing: got))\")
+    }
+    let degraded = try await open(db, \"ro\")
+    need(degraded == AlienDBOpenResult(writable: false, durabilityDegraded: true, manifestGeneration: 42), \"open \\(i): \\(degraded)\")
+    await needError(.locked, \"open \\(i) of a second database\") { _ = try await open(db, \"a\") }; try await db.close()
+    let writable = try await open(db, \"a\")
+    need(writable == AlienDBOpenResult(writable: true, durabilityDegraded: false, manifestGeneration: 42), \"open \\(i): \\(writable)\")
+    try await db.shutdown()
+  }
+}
+")
+
+  ;; Observer lifetimes, teardown races, and the host test entry point.
+  (def driver-lifecycle () -> str
+    "/// Live-hint observers that the database still holds.
+func observerCount(_ db: AlienDB) -> Int? {
+  Mirror(reflecting: db).descendant(\"liveObservers\", \"entries\").map { Mirror(reflecting: $0).children.count }
+}
+/// Releasing a database without closing it ends the loops that observe it.
+func releasedObservers() async throws {
+  var db: AlienDB? = try await newDb()
+  let hints = await db!.observeLiveHints(queryTag: \"q\"), others = await db!.observeLiveHints(queryTag: \"other\"), losses = await db!.durabilityLossEvents()
+  let hintsEnded = Flag(), lossesEnded = Flag(), cancelledEnded = Flag(), seen = Flag()
+  Task { for await hint in hints { need(hint.generation == 7 && hint.queryTag == \"q\", \"hint \\(hint)\"); seen.set() }; hintsEnded.set() }
+  Task { for await _ in losses {}; lossesEnded.set() }
+  let cancelled = Task { for await _ in others { need(false, \"a hint for another tag\") }; cancelledEnded.set() }
+  try await db!.notifyLiveHint(storeId: \"a\", queryTag: \"q\", generation: 7)
+  need(await seen.wait(), \"the observer never saw its hint\"); cancelled.cancel()
+  need(await cancelledEnded.wait(), \"a cancelled observer goes on\")
+  need(observerCount(db!) == 1, \"a cancelled observer stays: \\(String(describing: observerCount(db!)))\"); db = nil
+  let lossEnd = await lossesEnded.wait(), hintEnd = await hintsEnded.wait()
+  need(lossEnd, \"durabilityLossEvents outlives its database\"); need(hintEnd, \"observeLiveHints outlives its database\")
+}
+/// An observer that is busy during a burst gets the newest 16 losses, with the one of the close, and the newest hint.
+func bursts() async throws {
+  let db = try await newDb(); let losses = await db.durabilityLossEvents(), hints = await db.observeLiveHints(queryTag: \"q\")
+  coreLosses(Array(1...100)); _ = try await db.flush()
+  for generation in 1...100 as ClosedRange<UInt64> { try await db.notifyLiveHint(storeId: \"a\", queryTag: \"q\", generation: generation) }
+  coreFail(close: -15, destroy: 0)
+  await needError(.durabilityLost(fromLsn: 1, toLsn: 101), \"the close hides its loss\") { try await db.close() }
+  coreFail(close: 0, destroy: 0); var kept: [UInt64] = [], seen: [UInt64] = []
+  for await loss in losses { need(loss.toLsn == loss.fromLsn + (loss.fromLsn == 7 ? 2 : 1), \"loss \\(loss)\"); kept.append(loss.fromLsn) }
+  for await hint in hints { seen.append(hint.generation) }
+  need(kept == Array(86...100) + [7], \"losses that survive a burst: \\(kept)\")
+  need(seen == [100], \"hints that survive a burst: \\(seen)\"); try await db.shutdown()
+}
+/// The core frees a shell even when its destroy reports an error, so it must never see that shell again.
+func failedShutdown() async throws {
+  coreFail(close: 0, destroy: -16); var db: AlienDB? = try await newDb()
+  await needError(.io, \"shutdown hides the error of the core\") { try await db!.shutdown() }
+  await needError(nil, \"a second shutdown or close\") { try await db!.shutdown(); try await db!.close() }
+  coreFail(close: 0, destroy: 0); db = nil
+}
+/// Opens, closes, teardowns and the release at once. No handle survives, and none is used after its end.
+func races() async throws {
+  for round in 0..<300 {
+    var db: AlienDB? = try await newDb(nil)
+    await withTaskGroup(of: Void.self) { [db = db!] group in
+      let calls: [@Sendable () async throws -> Void] = rows(\"race\", [
+        { _ = try await db.open(name: \"r\") }, { _ = try await db.open(name: \"r\") }, { try await db.close() },
+        { try await db.shutdown(); need(coreLive() == [0, 0], \"round \\(round): a shutdown returned before the teardown ended: \\(coreLive())\") },
+        { try await db.shutdown(); need(coreLive() == [0, 0], \"round \\(round): a shutdown returned before the teardown ended: \\(coreLive())\") },
+        { db.requestCheckpointCancel() }, { _ = try await db.flush() }, { try await db.setSegFormat(.v1) }])
+      for (i, call) in calls.enumerated() {
+        group.addTask {
+          let error = await failure(call)
+          need([nil, .poisoned, .locked, .notOpen].contains(error), \"round \\(round), call \\(i): \\(String(describing: error))\")
+        }
+        if round % 3 == 0 && i == round % 8 { group.cancelAll() }
+      }
+    }
+    db = nil
+  }
+}
+@main struct Driver {
+  static func main() async throws {
+    let checks: [(String, () async throws -> Void)] = rows(\"check\", [(\"opens\", opens), (\"slices\", slices),
+      (\"released observers\", releasedObservers), (\"bursts\", bursts), (\"failed shutdown\", failedShutdown), (\"races\", races),
+      (\"wire parity\", wire), (\"database names\", databaseNames), (\"typed calls\", typedCalls), (\"native buffers\", nativeBuffers),
+      (\"native durability losses\", nativeDurabilityLosses), (\"bridge rules\", bridgeRules), (\"executor queue\", executorQueue)])
+    for (name, check) in checks {
+      try await check()
+      for _ in 0..<500 where coreLive() != [0, 0] { try await Task.sleep(nanoseconds: 10_000_000) }
+      need(coreLive() == [0, 0], \"\\(name): shells and databases left: \\(coreLive())\"); need(coreFaults().isEmpty, \"\\(name): \\(coreFaults())\")
+    }
+    print(\"SWIFT_HOST_OK\")
+  }
+}
+"))

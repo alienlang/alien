@@ -1,0 +1,119 @@
+;;; tests/db_mobile/host/c_power_suite_crashes.aln -- Crashes at every point of a first session, of a write that starts
+;;; a new log, and of an older build.
+
+(module c_power_suite_crashes
+  (import adm_test_ffi :as tf)
+  (import c_power_suite_journal :only (Ev ev-kind ev-path ev-off))
+  (import c_power_suite_disk :only (File file-seen file-kept Disk disk-files dir-of base-of empty-disk after flushed
+                                    after-all all-flushed created-disk))
+  (import c_power_suite_sessions :only (Setup setup-seal setup-mode setup-level session session-on first-session
+                                        created))
+  (import c_power_suite_rules :only (Told told-wrote told order-before cut-here Sum make-sum sum-cuts sum-kills
+                                     sum-opens sum-stable sum-most sum-why empty-sum failed cuts nothing seek-event
+                                     slot-write-p))
+  (export database rotation as-before stopped killed-once killed-again update)
+
+  ;; Old files that an open flushed before it was over, and whether it wrote a manifest slot.
+  (def- old-flushes ((evs (list Ev)) (d Disk) (n i64) (slot bool)) -> (pair i64 bool)
+    (cond
+      ((or (null evs) (and (fx= (ev-kind (car evs)) 77) (equal (ev-path (car evs)) "o"))) (cons n slot))
+      (t (let* ((e (car evs)) (nm (base-of (ev-path e))) (old (and (fx= (ev-kind e) 83) (not slot) (has (disk-files d) (ev-path e))
+                                                                (or (tf/str-starts-with nm "manifest.") (tf/str-starts-with nm "log-")))))
+           (old-flushes (cdr evs) d (if old (fx+ n 1) n) (or slot (slot-write-p e)))))))
+
+  ;; Kill the process after events i, i + 1, ... of the first session. A second session, one of two in turn, opens what is
+  ;; there, and the power goes off at every point of it.
+  (def- kills ((u Setup) (d Disk) (evs (list Ev)) (told0 Told) (i i64) (s Sum)) -> Sum (!io !fs-ro !ffi !try)
+    (let ((s1 (if (or (not (cut-here evs)) (not (equal (sum-why s) ""))) s (killed u d told0 i s))))
+      (if (null evs) s1 (kills u (after d (car evs)) (cdr evs) (told told0 (car evs)) (fx+ i 1) s1))))
+  (def- killed ((u Setup) (d Disk) (told0 Told) (i i64) (s Sum)) -> Sum (!io !fs-ro !ffi !try)
+    (let* ((at (cat "crash " (str i)))
+           (r (session-on u d (if (fx= (fxand i 1) 0) (list 7 100 8) (list 200 7))))
+           (evs (cdr r))
+           (o (old-flushes evs d 0 nil))
+           (n (car o))
+           (a (make-sum (sum-cuts s) (fx+ (sum-kills s) 1)
+                        (if (cdr o) (fx+ (sum-opens s) 1) (sum-opens s))
+                        (if (fx> n 0) (fx+ (sum-stable s) 1) (sum-stable s))
+                        (if (fx> n (sum-most s)) n (sum-most s)) (sum-why s))))
+      (cuts u (disk-files d) d evs told0 0 at
+            (failed (failed a at (if (car r) "" "the second session fails"))
+                    at (kept-rows evs (map-keys (told-wrote told0)))))))
+  ;; A crash of the process alone loses no written row.
+  (def- kept-rows ((evs (list Ev)) (ns (list i64))) -> str
+    (cond ((null ns) "") ((shown evs (car ns)) (kept-rows evs (cdr ns))) (t (cat "the crash lost row " (str (car ns))))))
+  (def- shown ((evs (list Ev)) (n i64)) -> bool
+    (cond ((null evs) nil) ((and (fx= (ev-kind (car evs)) 77) (equal (ev-path (car evs)) "v") (fx= (ev-off (car evs)) n)) t)
+          ((and (fx= (ev-kind (car evs)) 77) (equal (ev-path (car evs)) "o")) nil) (t (shown (cdr evs) n))))
+  ;; First of the files ns beside path p that is missing or not flushed, or "". With `entry` its directory entry counts too.
+  (def- not-ready ((ns (list str)) (p str) (m (map str File)) (entry bool)) -> str
+    (if (null ns) ""
+      (let ((f (get-or m (cat (dir-of p) "/" (car ns)) nil)))
+        (if (and (not (null f)) (if entry (flushed f) (equal (or (file-kept f) "") (file-seen f)))) (not-ready (cdr ns) p m entry) (car ns)))))
+  ;; First broken order of the events that create a database, or "": the first rows segment and the first log are flushed before a
+  ;; slot is written, and all four files with their directory entries before the record that completes the creation.
+  (def- creation-order ((d Disk) (evs (list Ev))) -> str
+    (if (null evs) ""
+      (let* ((e (car evs)) (p (ev-path e)) (nm (base-of p)) (m (disk-files d))
+             (s (cond ((not (fx= (ev-kind e) 87)) "")
+                      ((tf/str-starts-with nm "manifest.") (not-ready (list "genesis.adms" "log-1.adml") p m nil))
+                      ((equal nm ".created") (not-ready (list "genesis.adms" "log-1.adml" "manifest.0" "manifest.1") p m t))
+                      (t ""))))
+        (if (equal s "") (creation-order (after d e) (cdr evs)) (cat nm " is written before " s " is flushed")))))
+
+  ;; One database: create it, run the first session, and crash it everywhere. The session writes with and without a flush,
+  ;; checkpoints twice, and ends with rows that only the close flushes.
+  (def database ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((none (empty-disk)) (c (created u)) (d0 (after-all none (cdr c))) (r (first-session u)) (evs (cdr r))
+           (lbl (cat "power: " (at (vec "local" "core" "search" "full") (setup-level u)) (if (= (setup-seal u) 0) "" " sealed")
+                     (if (fx= (setup-mode u) 1) " normal" " full")))
+           (order (creation-order none (cdr c))) (s1 (cuts u (disk-files d0) d0 evs (nothing) 0 "one session" (empty-sum))) (s2 (kills u d0 evs (nothing) 0 s1)))
+      (print (cat lbl ": " (str (sum-kills s2)) " crashes, " (str (sum-cuts s2)) " power cuts, " (str (sum-opens s2)) " opens wrote a manifest, "
+                  (str (sum-stable s2)) " flushed an old file first, at most " (str (sum-most s2)) " of them; " (sum-why s2)))
+      (tf/chk-ok chk (and (car c) (all-flushed (map-keys (disk-files d0)) (disk-files d0))) (cat lbl ": a new database is flushed"))
+      (tf/chk-ok chk (equal order "") (cat lbl ": creation: " order))
+      (tf/chk-ok chk (car r) (cat lbl ": first session"))
+      (tf/chk-ok chk (equal (sum-why s2) "") (cat lbl ": " (sum-why s2)))
+      (tf/chk-ok chk (and (fx= (sum-opens s2) (sum-stable s2)) (fx= (sum-most s2) 1) (fx> (sum-opens s2) 20)) (cat lbl ": one old file flushed per open that writes"))))
+
+  ;; Cut the power at every point of a write that starts a new log.
+  (def rotation ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((c (created u)) (r (session u (list 1 400 401 2))) (f (seek-event (created-disk c) (cdr r) (nothing) "full"))
+           (s (cuts u (disk-files (car (car f))) (car (car f)) (cdr f) (cdr (car f)) 0 "new log" (empty-sum))))
+      (print (cat "power: new log" (if (= (setup-seal u) 0) "" " sealed") ": " (str (sum-cuts s)) " power cuts; " (sum-why s)))
+      (tf/chk-ok chk (and (car c) (car r) (fx> (new-logs (cdr f) 0) 0)) "power: a write starts a new log")
+      (tf/chk-ok chk (equal (sum-why s) "") (cat "power: " (sum-why s)))))
+  ;; Number of log files that the events create.
+  (def- new-logs ((evs (list Ev)) (n i64)) -> i64
+    (if (null evs) n (new-logs (cdr evs) (if (and (fx= (ev-kind (car evs)) 67) (tf/str-starts-with (base-of (ev-path (car evs))) "log-")) (fx+ n 1) n))))
+
+  ;; The events of an open as an older build made them: without the flushes of old files before the first write of a slot.
+  (def as-before ((evs (list Ev)) (d Disk) (acc (list Ev))) -> (list Ev)
+    (cond
+      ((null evs) (reverse acc))
+      ((slot-write-p (car evs)) (append (reverse acc) evs))
+      (t (as-before (cdr evs) d (if (and (fx= (ev-kind (car evs)) 83) (has (disk-files d) (ev-path (car evs)))) acc (cons (car evs) acc))))))
+  ;; Run the steps on disk d and stop dead at mark "stop". With `before` the open flushes as little as in an older build.
+  (def stopped ((u Setup) (d Disk) (s Told) (xs (list i64)) (before bool)) -> (pair (pair Disk Told) (list Ev)) (!io !fs-ro !ffi !try)
+    (let ((evs (cdr (session-on u d xs)))) (seek-event d (if before (as-before evs d nil) evs) s "stop")))
+  ;; Kill an older build after events i, i + 1, ... of a session. This build then opens the files, and from its first write of
+  ;; a slot on the power goes off at every point: by then it has flushed also what the older build left.
+  (def- updates ((u Setup) (d Disk) (evs (list Ev)) (told0 Told) (i i64) (s Sum)) -> Sum (!io !fs-ro !ffi !try)
+    (let ((s1 (if (or (not (cut-here evs)) (not (equal (sum-why s) ""))) s
+                (let* ((at (cat "older build, crash " (str i))) (r (session-on u d (list 9))) (f (seek-event d (cdr r) told0 nil)))
+                  (cuts u (disk-files d) (car (car f)) (cdr f) (cdr (car f)) 0 at
+                        (failed (make-sum (sum-cuts s) (fx+ (sum-kills s) 1) 0 0 0 (sum-why s)) at (if (car r) (order-before (disk-files d) d (cdr r)) "the open after the update fails")))))))
+      (if (null evs) s1 (updates u (after d (car evs)) (cdr evs) (told told0 (car evs)) (fx+ i 1) s1))))
+  ;; Two sessions die with one unflushed row each. The second simulates an older build that did not flush the first log.
+  (def killed-once ((u Setup) (d Disk)) -> (pair (pair Disk Told) (list Ev)) (!io !fs-ro !ffi !try)
+    (stopped u d (nothing) (list 1 100 2 500) nil))
+  (def killed-again ((u Setup) (a (pair (pair Disk Told) (list Ev)))) -> (pair (pair Disk Told) (list Ev)) (!io !fs-ro !ffi !try)
+    (stopped u (car (car a)) (cdr (car a)) (list 3 500) t))
+
+  ;; Two sessions of an older build die with an unflushed row each, and a third one anywhere. Then the app is updated.
+  (def update ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((c (created u)) (b (car (killed-again u (killed-once u (created-disk c))))) (d (car b))
+           (r (session-on u d (list 7 100 8))) (s (updates u d (as-before (cdr r) d nil) (cdr b) 0 (empty-sum))))
+      (print (cat "power: after an older build" (if (= (setup-seal u) 0) "" " sealed") ": " (str (sum-kills s)) " crashes, " (str (sum-cuts s)) " power cuts; " (sum-why s)))
+      (tf/chk-ok chk (and (car c) (car r) (fx> (sum-kills s) 8) (fx> (sum-cuts s) 100)) "power: sessions of an older build")
+      (tf/chk-ok chk (equal (sum-why s) "") (cat "power: " (sum-why s))))))

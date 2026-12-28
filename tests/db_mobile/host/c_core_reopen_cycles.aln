@@ -1,0 +1,69 @@
+;;; tests/db_mobile/host/c_core_reopen_cycles.aln -- 200 open and shutdown cycles that keep neither memory nor threads,
+;;; two shells side by side, and reopened heap vectors.
+
+(module c_core_reopen_cycles
+  (import adm_test_ffi :as tf)
+  (import c_core_shared.int_api :as api)
+  (import db_mobile.ffi_lib :as flib)
+  (import db_mobile.ffi_ext_native :as fext)
+  (import c_core_reopen_kit :only (shell-new db-use visit open-if-shell lives shell-keep))
+  (import c_core_reopen_proc :only (status-of live-threads thread-base cycles-threads-ok-p threads-settle))
+  (export check-vec-reopen check-cycles check-two)
+
+  ;; An owner of vector imports: the incarnation inc, and one import name.
+  (def- vec-owner-p ((inc i64) (want i64) (imp str)) -> bool (and (fx= inc want) (equal imp "vec-import-1-1")))
+
+  ;; A reopen of a vector whose reply is sid bytes "R" long.
+  (def- vec-ack ((inc i64) (sid i64) (_tid i64) (_mb i64) (_fl i64) (_imp str) (_eb ext-bytes) (_mapped bool)) -> (pair i64 (pair str bool))
+    (cons inc (cons (tf/repeat-byte 82 sid) nil)))
+
+  ;; True iff b[off..off+len) holds byte val everywhere.
+  (def- buf-all-p ((b int) (off i64) (n i64) (val i64)) -> bool !ffi
+    (or (fx<= n 0) (and (fx= (ffi-read-u8 b off) val) (buf-all-p b (fx+ off 1) (fx- n 1) val))))
+
+  ;; Reopens a heap vector through the R1 Alien helper on handle h for owner inc and import imp, with a reply of n bytes for a
+  ;; 512-byte buffer at b+160 (plus an 8-byte guard at b+672). Prefills 520 bytes with 90; verifies all 512 bytes and guard.
+  (def- vec-reopen-p ((h i64) (b int) (inc i64) (imp str) (n i64) (want i64)) -> bool !ffi
+    (ffi-write-i64 b 0 inc) (ffi-write-i64 b 8 n) (ffi-write-i64 b 16 1) (ffi-write-i64 b 24 4096) (ffi-write-i32 b 32 0)
+    (ffi-write-bytes (ffi-ptr-add b 36) (len imp) imp)
+    (ffi-write-bytes (ffi-ptr-add b 160) 520 (tf/repeat-byte 90 520))
+    (let ((rc (fext/r1-adm-vec-reopen-heap h b (fx+ 36 (len imp)) (ffi-ptr-add b 64) 84 (ffi-ptr-add b 160) 512 vec-owner-p vec-ack)))
+      (and (fx= rc want)
+           (buf-all-p b 672 8 90)
+           (if (fx= rc n)
+             (and (buf-all-p b 160 n 82) (buf-all-p b (fx+ 160 n) (fx- 512 n) 90))
+             (buf-all-p b 160 512 90)))))
+
+  ;; A heap reopen has no token to verify, so the owner check alone must refuse a foreign vector (-1). A reply larger than the
+  ;; buffer poisons the handle (-7), as the change it reports has been made.
+  (def check-vec-reopen ((chk int)) -> bool (!io !ffi)
+    (let ((h (flib/r1-adm-open 7)) (b (tf/xalloc 1024)) (imp "vec-import-1-1"))
+      (tf/chk-ok chk (and (vec-reopen-p h b 8 imp 64 -1) (vec-reopen-p h b 7 "vec-import-1-2" 64 -1)) "a heap reopen for another owner is refused")
+      (tf/chk-ok chk (vec-reopen-p h b 7 imp 512 512) "the owner still reopens, and a reply may fill the buffer")
+      (tf/chk-ok chk (and (vec-reopen-p h b 7 imp 513 -7) (vec-reopen-p h b 7 imp 64 -7)) "a reply above the buffer poisons the handle")
+      (tf/xfree b)
+      (tf/chk-ok chk (fx= (flib/r1-adm-close h) 0) "a poisoned handle closes")))
+
+  ;; 200 lives in one process, which keep neither memory nor threads: before the first shell, live was the result of live-threads
+  ;; and all the number of threads. If live is -1, only all can be compared, and it needs time to settle. If it is -2, this fails.
+  ;; 4 MiB covers what the garbage-collected heaps may keep. Memory is read first, as counting threads allocates.
+  (def check-cycles ((chk int) (c int) (mem bool) (live i64) (all i64)) -> bool (!io !fs-ro !ffi)
+    (tf/chk-ok chk (fx= (lives c 0 0 20) 0) "20 open and shutdown cycles")
+    (let* ((vm (status-of "VmSize:")) (rss (status-of "VmRSS:")) (r (lives c 0 20 200))
+           (dvm (fx- (status-of "VmSize:") vm)) (drss (fx- (status-of "VmRSS:") rss))
+           (thr (thread-base live all)) (now (if (fx= live -1) (threads-settle all 5000) (live-threads))))
+      (tf/chk-ok chk (fx= r 0) (cat "200 open and shutdown cycles (cycle * 10 + step: " (str r) ")"))
+      (tf/chk-ok chk (cycles-threads-ok-p live all now) (cat "cycles leave no thread: " (str thr) " before, " (str now) " after"))
+      (if mem
+        (tf/chk-ok chk (and (fx> vm 0) (fx<= dvm 4096) (fx<= drss 4096)) "cycles leave no memory")
+        t)))
+
+  ;; Of two shells of a kind, the end of one leaves the other and its open database alone.
+  (def check-two ((chk int) (c int) (kind i64) (what str)) -> bool (!io !ffi)
+    (let* ((s1 (shell-new c kind)) (s2 (shell-new c kind)) (db (open-if-shell c s2 "b")))
+      (tf/chk-ok chk (and (not (= db 0)) (fx= (visit c s1 "a") 0)) (cat what ": two shells work"))
+      (tf/chk-ok chk (fx= (api/c-sh-del s1) 0) (cat what ": one shell of two is destroyed"))
+      (tf/chk-ok chk (db-use c db) (cat what ": the open database of the other shell still works"))
+      (tf/chk-ok chk (and (fx= (visit c (shell-keep c (shell-new c kind)) "a") 0) (fx= (api/c-sh-del (ffi-read-ptr c 24)) 0))
+                 (cat what ": a third shell beside it"))
+      (tf/chk-ok chk (and (fx= (api/c-db-close db) 0) (fx= (api/c-sh-del s2) 0)) (cat what ": the other shell ends")))))

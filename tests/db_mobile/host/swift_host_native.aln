@@ -1,0 +1,134 @@
+;;; tests/db_mobile/host/swift_host_native.aln -- Swift source of the checks of native buffers, durability losses,
+;;; bridge rules, the executor queue and database names.
+
+(module swift_host_native
+  (export driver-native-buffers driver-bridge driver-database-names)
+
+  ;; Native response buffers and errors on create, checkpoint, write, and sync.
+  (def driver-native-buffers () -> str
+    "/// Calls that hand bytes over as they are: creates, sealed sync and raw requests.
+func nativeBuffers() async throws {
+  func bytes(_ first: UInt8) -> Data { Data((0..<32).map { first + $0 }) }
+  let db = try await newDb(), key = SealConfig(dbId: bytes(1), dekAtRest: bytes(50)), input = Data([9, 8, 7]), output = Data([1, 2])
+  coreReply(output)
+  func checkStatus(_ name: String, _ run: () async throws -> Void) async {
+    coreReplyStatus(-20, nil); defer { coreReplyStatus(0, nil) }
+    await needError(.busy, \"\\(name) hides native BUSY\", run)
+  }
+  let big = Data(count: AlienDB.maxRequestBytes + 1)
+  let calls: [(String, [Int64], @Sendable (Data) async throws -> Data)] = rows(\"native buffer\", [
+    (\"create\", [2, 32 << 20], { try await db.create(name: \"n\", createRequest: $0) }),
+    (\"createSealed\", [1, 5, 50], { try await db.createSealed(name: \"n\", seal: key, durabilityMode: .normal, heapBudgetBytes: 5, createRequest: $0) }),
+    (\"syncSeal\", [1, 2], { try await db.syncSeal(direction: 2, rawAdmc: $0) }),
+    (\"syncOpen\", [2, 1], { try await db.syncOpen(expectedDirection: 1, sealedEnvelope: $0) }),
+    (\"syncStepSealed\", [1, 4, 11, 12], {
+      let step = try await db.syncStepSealed(role: 1, peerId: \"peer\", inSealedEnvelope: $0, physicalTimeMs: 11, maxRespRows: 12)
+      need(step.kindOrChanged == 5 && step.clockSkew, \"syncStepSealed returns \\(step)\"); return step.outEnvelope })])
+  for (name, extra, run) in calls {
+    let got = try await run((Data([0]) + input).dropFirst()), sent = coreRequest()
+    need(got == output && sent.0 == input && sent.1 == extra, \"\\(name): \\(got.map { $0 }), \\(sent)\")
+    await checkStatus(name) { _ = try await run(input) }
+    let none = await failure { _ = try await run(Data()) }, over = await failure { _ = try await run(big) }
+    need(none == .requestTooLarge(0) && over == .requestTooLarge(big.count), \"\\(name): \\(String(describing: none)), \\(String(describing: over))\")
+  }
+  let pass = try await db.syncPassSealed(peerId: \"pq\", passId: 3, budgetRoundTrips: 4), sent = coreRequest()
+  need(pass.outEnvelope == output && pass.kind == 6 && pass.clockSkew && sent.0 == Data(\"pq\".utf8) && sent.1 == [3, 4], \"syncPassSealed: \\(pass), \\(sent)\")
+  await checkStatus(\"syncPassSealed\") { _ = try await db.syncPassSealed(peerId: \"pq\", passId: 3, budgetRoundTrips: 4) }
+  await needError(.badArg, \"role 2\") { _ = try await db.syncStepSealed(role: 2, peerId: \"p\", inSealedEnvelope: input) }
+  // The size of a request is checked before the key, and the key before the core sees either.
+  let short = SealConfig(dbId: Data([1]), dekAtRest: bytes(50)), noGroup = SealConfig(dbId: bytes(1), dekAtRest: bytes(50), dekSync: bytes(100))
+  for (seal, request, want) in rows(\"bad key\", [(short, Data(), .requestTooLarge(0)), (short, input, .wrongKey), (noGroup, input, .wrongKey),
+      (SealConfig(dbId: bytes(1), dekAtRest: bytes(50), groupId: 1 << 60), input, .badArg)] as [(SealConfig, Data, AlienDBError)]) {
+    await needError(want, \"createSealed with a bad key\") { _ = try await db.createSealed(name: \"n\", seal: seal, createRequest: request) }
+  }
+  let classes = [0, 1, 2, 3, -1].map { AlienDBDurabilityClass(rawCode: $0) }
+  need(classes == [.none, .terminationSafe, .powerSafe, .none, .none], \"durability classes: \\(classes)\"); try await db.shutdown()
+}
+/// A native durability loss reaches both the thrown error and the observation stream.
+func nativeDurabilityLosses() async throws {
+  let db = try await newDb(), losses = await db.durabilityLossEvents()
+  let request = try AlienDBCodec.encodeRequest(opCode: 7, body: .null), op: AlienDBWriteOp = .delete(tableId: 1, pk: 1)
+  let calls: [(String, [AlienDBValue], () async throws -> Void)] = rows(\"durability loss\", [
+    (\"execRaw\", [], { _ = try await db.execRaw(request) }),
+    (\"write\", [.int(1), .int(2), .list([])], { _ = try await db.write(ops: [op], flush: true) }),
+    (\"syncJoin\", [.int(1), .int(2), .null, .bool(true)], { _ = try await db.syncJoin(groupId: 1, freeBytes: 100) }),
+    (\"maintainCheckpoint\", [.list([])], { _ = try await db.maintainCheckpoint() })])
+  var expected: [AlienDBDurabilityLossEvent] = []
+  for (i, (name, values, run)) in calls.enumerated() {
+    let lsn = UInt64(30 + i * 10); expected.append(AlienDBDurabilityLossEvent(fromLsn: lsn, toLsn: lsn + 1))
+    coreReply(try reply(values)); coreReplyStatus(-15, lsn); let error = await failure(run); coreReplyStatus(0, nil)
+    need(error == .durabilityLost(fromLsn: lsn, toLsn: lsn + 1), \"\\(name) hides native durability loss range: \\(String(describing: error))\")
+  }
+  try await db.shutdown(); var observed: [AlienDBDurabilityLossEvent] = []
+  for await loss in losses { observed.append(loss) }
+  need(observed == expected, \"buffered native durability loss events: \\(observed)\")
+}
+")
+
+  ;; Bridge validation and executor queue checks.
+  (def driver-bridge () -> str
+    "/// Bridge names are checked by the native validators, and hints keep the newest generation of each pair.
+func bridgeRules() async throws {
+  let long = String(repeating: \"a\", count: 64)
+  for name in [\"a\", \"AZaz09_-\", long] { try AlienDBBridgeEmitter.validateStoreId(name); try AlienDBBridgeEmitter.validateQueryTag(name) }
+  for tag in [\".\", \"a.b:c\", \":\"] { try AlienDBBridgeEmitter.validateQueryTag(tag) }
+  let bad = [\"\", \"a\\0\", \"\\0\", \"a\\0b\", \"a b\", \"a/b\", String(UnicodeScalar(233)!), long + \"a\"]
+  for name in rows(\"store id\", bad + [\"a.b\", \"a:b\"]) {
+    need(codecFailure { try AlienDBBridgeEmitter.validateStoreId(name) } == .invalidBridgeStoreId(name), \"store id \\(String(reflecting: name))\")
+  }
+  for tag in rows(\"query tag\", bad + [\"..\", \"a..b\"]) { need(codecFailure { try AlienDBBridgeEmitter.validateQueryTag(tag) } == .badArg, \"query tag \\(String(reflecting: tag))\") }
+  final class Seen: @unchecked Sendable { var hints: [AlienDBLiveHint] = [] }
+  let emitter = AlienDBBridgeEmitter(), seen = Seen(), token = emitter.addHandler { seen.hints.append($0) }
+  for generation in [5, 4, 5, 9] as [UInt64] { try emitter.emitHint(storeId: \"s\", queryTag: \"q\", generation: generation) }
+  need(seen.hints.map { $0.generation } == [5, 5, 9], \"hints: \\(seen.hints)\")
+  need(codecFailure { try emitter.emitHint(storeId: \"s.\", queryTag: \"q\", generation: 1) } == .invalidBridgeStoreId(\"s.\"), \"a bad store id\")
+  need(codecFailure { try emitter.emitHint(storeId: \"s\", queryTag: \"..\", generation: 1) } == .badArg, \"a bad query tag\")
+  need(emitter.drainCoalescedHints() == [AlienDBLiveHint(storeId: \"s\", queryTag: \"q\", generation: 9)], \"the pending hint\")
+  need(emitter.drainCoalescedHints().isEmpty, \"a second drain\"); emitter.removeHandler(token)
+  // The pair with the oldest generation makes room for a new one.
+  for n in 1...257 as ClosedRange<UInt64> { try emitter.emitHint(storeId: \"s\", queryTag: \"q\\(n)\", generation: n) }
+  need(emitter.drainCoalescedHints().map { $0.generation }.sorted() == Array(2...257), \"the oldest pair stays\")
+  need(seen.hints.count == 3, \"a removed handler is called\")
+  // A hint that is older than the last one is dropped, but not across a reopen.
+  let db = try await newDb(), calls = coreCount(\"adm_bridge_emit_hint\"), hints = await db.observeLiveHints(queryTag: \"q\")
+  for generation in [8, 7] as [UInt64] { try await db.notifyLiveHint(storeId: \"a\", queryTag: \"q\", generation: generation) }
+  try await db.close(); var got: [UInt64] = []
+  for await hint in hints { got.append(hint.generation) }
+  _ = try await db.open(name: \"a\"); let again = await db.observeLiveHints(queryTag: \"q\")
+  try await db.notifyLiveHint(storeId: \"a\", queryTag: \"q\", generation: 1); try await db.shutdown()
+  for await hint in again { got.append(hint.generation) }
+  need(got == [8, 1] && coreCount(\"adm_bridge_emit_hint\") == calls + 3, \"hints across a reopen: \\(got)\")
+  await needError(.poisoned, \"a hint after shutdown\") { try await db.notifyLiveHint(storeId: \"a\", queryTag: \"q\", generation: 9) }
+  for await _ in await db.observeLiveHints(queryTag: \"q\") { need(false, \"a hint after shutdown\") }
+  for await _ in await db.durabilityLossEvents() { need(false, \"a loss after shutdown\") }
+}
+/// Block the worker until two cleanup closures are queued. The semaphore wait needs its own synchronous helper,
+/// because newer Swift won't let an asynchronous context wait on one directly.
+func waitFor(_ semaphore: DispatchSemaphore) -> Bool { semaphore.wait(timeout: .now() + 5) == .success }
+func executorQueue() async throws {
+  let executor = AlienDBSerialExecutor(), entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+  let order = Mutex<[Int]>([])
+  need(executor.scheduleCleanup { entered.signal(); resume.wait() }, \"initial cleanup was rejected\")
+  need(waitFor(entered), \"executor did not start the initial cleanup\")
+  for value in [1, 2] { need(executor.scheduleCleanup { order.withLock { $0.append(value) } }, \"queued cleanup was rejected\") }
+  resume.signal(); executor.shutdown()
+  need(order.withLock { $0 } == [1, 2], \"executor did not drain cleanups in FIFO order\")
+  need(!executor.scheduleCleanup { need(false, \"cleanup ran after shutdown\") }, \"executor accepted cleanup after shutdown\")
+}
+")
+
+  ;; Database name validation at the native boundary.
+  (def driver-database-names () -> str
+    "func databaseNames() async throws {
+  let db = try await newDb(nil), valid = [\"a\", \"AZaz09_-\", String(repeating: \"a\", count: 120)]
+  for name in valid { _ = try await db.open(name: name); try await db.close() }
+  let invalid = [\"\", \"a\\0suffix\", \"\\0a\", \"a\\0\", \"a.b\", \"a/b\", \"a b\", String(UnicodeScalar(233)!), String(repeating: \"a\", count: 121)]
+  let before = coreCount(\"adm_db_open\")
+  for name in rows(\"database name\", invalid) {
+    let error = await failure { _ = try await db.open(name: name) }
+    need(error == .badArg, \"invalid database name \\(String(reflecting: name))\")
+  }
+  need(coreCount(\"adm_db_open\") == before, \"invalid names reached the core\"); try await db.shutdown()
+  print(\"[PASS] Swift native name validation: \\(valid.count + invalid.count) cases\")
+}
+"))

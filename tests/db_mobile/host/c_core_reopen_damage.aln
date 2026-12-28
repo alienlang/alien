@@ -1,0 +1,93 @@
+;;; tests/db_mobile/host/c_core_reopen_damage.aln -- Damaged files, which every open must report as corrupt.
+
+(module c_core_reopen_damage
+  (import adm_test_ffi :as tf)
+  (import c_core_int_helpers :as h)
+  (import c_core_shared.int_api :as api)
+  (import c_core_reopen_kit :only (shell-new create-table with-scratch db-open db-write open-to))
+  (export check-damage)
+
+  ;; Writes rows pk to n - 1 of 9000 bytes.
+  (def- fill-rows ((db int) (pk i64) (n i64)) -> bool !ffi
+    (or (fx>= pk n) (and (fx= (db-write db pk (tf/repeat-byte 98 9000)) 0) (fill-rows db (fx+ pk 1) n))))
+
+  ;; Creates nm with 150 long rows in a checkpoint and one more in the log. With a profile for it the table is synced, and the
+  ;; checkpoint has two files above 1 MiB, which the host reads in pieces.
+  (def- damage-db ((c int) (sh int) (nm str)) -> bool !ffi
+    (let* ((sync (if (fx>= (api/c-db-prof sh) 1) 1 0)) (k (ffi-read-ptr c 8)) (rp (tf/xalloc 4194304)) (rl (tf/xalloc 8))
+           (req (h/build-create-2col-ext "notes" "body" sync 0 (fx= sync 1) (fx* sync 9000) 1 1 8388608 1 "saltsalt"))
+           (rq (tf/xalloc-bytes req)) (db (if (create-table sh nm k rq (len req) rp rl) (db-open c sh nm) 0))
+           (ok (and (not (= db 0)) (fill-rows db 1 151) (fx= (api/c-db-ckpt db rp 65536 rl) 0) (fx= (db-write db 151 "last") 0) (fx= (api/c-db-close db) 0))))
+      (tf/xfree rq) (tf/xfree rp) (tf/xfree rl) ok))
+
+  ;; The files of dir as (name . bytes), without the records of the store.
+  (def- files-of ((dir str) (xs (list str))) -> (list (pair str str)) !fs-ro
+    (cond ((null xs) nil)
+          ((equal (sub (car xs) 0 1) ".") (files-of dir (cdr xs)))
+          (t (cons (cons (car xs) (read-file (cat dir "/" (car xs)))) (files-of dir (cdr xs))))))
+
+  ;; Makes dir hold exactly the files fs again.
+  (def- restore ((dir str) (fs (list (pair str str)))) -> bool !ffi
+    (progn (remove-all dir (cdr (tf/read-dir-checked dir))) (put-files dir fs)))
+  (def- remove-all ((dir str) (xs (list str))) -> bool !ffi
+    (or (null xs) (progn (if (equal (sub (car xs) 0 1) ".") nil (tf/unlink-p (cat dir "/" (car xs)))) (remove-all dir (cdr xs)))))
+  (def- put-files ((dir str) (fs (list (pair str str)))) -> bool !ffi
+    (or (null fs) (and (put-one dir (car (car fs)) (cdr (car fs))) (put-files dir (cdr fs)))))
+  (def- put-one ((dir str) (nm str) (b str)) -> bool !ffi
+    (let* ((p (tf/xalloc-bytes b)) (ok (tf/write-file-exact (cat dir "/" nm) p (len b)))) (tf/xfree p) ok))
+
+  ;; b with the byte at i changed.
+  (def- flipped ((b str) (i i64)) -> str (cat (sub b 0 i) (tf/bytes-of (list (fxxor (byte b i) 65))) (sub b (fx+ i 1) (len b))))
+
+  ;; What the app is told about the database nm: the status of the open, or of the first checkpoint after it, for which the
+  ;; engine reads the rows. The engine's STATUS-CORRUPT (914) counts as "corrupt" (-6), as in every host.
+  (def- told ((c int) (sh int) (nm str)) -> int !ffi
+    (let ((db (open-to c sh nm (strbuf-to-str (tf/mv-list! (strbuf-new 8) 0)))))
+      (if (< db 0) db
+        (with-scratch ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+          (let* ((rc (api/c-db-ckpt db rp 65536 rl)) (st (ffi-read-u32 rp 12)))
+            (api/c-db-close db)
+            (cond ((not (fx= rc 0)) rc) ((= st 914) -6) (t st)))))))
+
+  ;; Puts v in the place of the file f of all in dir, or removes it when it is to be "missing", and restores all after the app was told.
+  (def- check-bad ((chk int) (c int) (sh int) (nm str) (dir str) (all (list (pair str str))) (f str) (what str) (v str)) -> bool (!io !fs-ro !ffi)
+    (let ((got (progn (if (equal what "missing") (tf/unlink-p (cat dir "/" f)) (put-one dir f v)) (told c sh nm))))
+      (tf/chk-ok chk (= got -6) (cat "damage: " f " " what ": " (str got)))
+      (tf/chk-ok chk (restore dir all) "damage: the files are restored")))
+
+  ;; The ways to damage a file with the bytes b. Only the start of a log is always damage: a bad end is what a crash leaves.
+  (def- damages ((b str) (log bool)) -> (list (pair str str))
+    (let ((n (len b)))
+      (append (list (cons "missing" "") (cons "empty" "") (cons "byte 0" (flipped b 0)) (cons "byte 6" (flipped b 6))
+                    (cons "byte 8" (flipped b 8)) (cons "byte 20" (flipped b 20)))
+              (if log nil
+                (list (cons "byte in the middle" (flipped b (fx/ n 2))) (cons "last byte" (flipped b (fx- n 1)))
+                      (cons "one byte short" (sub b 0 (fx- n 1))) (cons "one byte long" (cat b "x")))))))
+
+  ;; Damages the files xs one by one in every way ds that is left for the first of them.
+  (def- damage-each ((chk int) (c int) (sh int) (nm str) (dir str) (all (list (pair str str))) (xs (list (pair str str)))
+                     (ds (list (pair str str)))) -> bool (!io !fs-ro !ffi)
+    (cond ((not (null ds))
+           (check-bad chk c sh nm dir all (car (car xs)) (car (car ds)) (cdr (car ds)))
+           (damage-each chk c sh nm dir all xs (cdr ds)))
+          ((or (null xs) (null (cdr xs))) t)
+          (t (damage-each chk c sh nm dir all (cdr xs) (damages-of (car (cdr xs)))))))
+  (def- damages-of ((f (pair str str))) -> (list (pair str str)) (damages (cdr f) (equal (sub (car f) 0 4) "log-")))
+
+  ;; Damaged files are always reported as such, also the parts of a sealed file that say which key and cipher it needs. The
+  ;; copy with the original files opens.
+  (def check-damage ((chk int) (c int) (kind i64) (root str)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((sh (shell-new c kind)) (nm (if (fx= kind 0) "dm_worker" "dm_direct")) (made (damage-db c sh nm))
+           (dir (h/defopen-find-ed-dir (cat root "/AlienDB-Mobile-v1") nm)) (all (files-of dir (cdr (tf/read-dir-checked dir))))
+           (slots (keep-files all t)) (rest (keep-files all nil)))
+      (tf/chk-ok chk (and made (fx= (len slots) 2) (fx>= (len rest) (if (fx>= (api/c-db-prof sh) 1) 4 3))) "damage: the database")
+      (damage-each chk c sh nm dir all rest (damages-of (car rest)))
+      (tf/chk-ok chk (and (put-one dir "manifest.0" (flipped (cdr (car slots)) 40)) (put-one dir "manifest.1" (flipped (cdr (car slots)) 40)) (= (told c sh nm) -6))
+                 "damage: both manifests")
+      (tf/chk-ok chk (and (restore dir all) (= (told c sh nm) 0)) "damage: the healthy copy opens")
+      (tf/chk-ok chk (fx= (api/c-sh-del sh) 0) "damage: the shell ends")))
+  ;; The manifests of fs, or the other files.
+  (def- keep-files ((fs (list (pair str str))) (slots bool)) -> (list (pair str str))
+    (cond ((null fs) nil)
+          ((eq slots (equal (sub (car (car fs)) 0 4) "mani")) (cons (car fs) (keep-files (cdr fs) slots)))
+          (t (keep-files (cdr fs) slots)))))
