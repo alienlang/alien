@@ -18,11 +18,12 @@
   (def declarations () -> str
     (cat "#include <stdlib.h>\n#include \"am_ios_leaf_s.h\"\n"
          "typedef void (^dispatch_block_t)(void);\ntypedef struct { union { double width, height; } size; } CGRect;\ntypedef struct { union { double width, height; }; } CGSize;\n"
-         "typedef long dispatch_once_t;\ntypedef void *CGImageRef;\n@class NSURL;\n@protocol NSObject @end\n"
+         "typedef long dispatch_once_t;\ntypedef void *CGImageRef;\n@class NSString, NSURL, UIViewController;\n@protocol NSObject @end\n"
          (interface "NSObject" "" nil (list "+ new" "+ alloc" "+ (Class)class" "+ (void *)instanceMethodForSelector:(SEL)s" "- copy" "- init" "- (BOOL)isEqual:o" "- (BOOL)isKindOfClass:(Class)c"))
          (interface "UIView" "NSObject"
            (list (cons "(class)" "UIView *systemBackgroundColor, *secondarySystemBackgroundColor, *labelColor, *systemBlueColor, *whiteColor, *mainBundle, *ephemeralSessionConfiguration, *defaultCenter") (cons "(class)" "long isMainThread")
-                 (cons "" "UIView *layer, *window, *superview, *tintColor, *backgroundColor, *text, *accessibilityLabel, *lastObject, *firstObject, *view, *viewIfLoaded, *presentingViewController, *presentedViewController, *delegate, *image, *contents, *name, *refreshControl")
+                 (cons "" "UIView *layer, *window, *superview, *tintColor, *backgroundColor, *view, *viewIfLoaded, *image, *contents, *refreshControl")
+                 (cons "" "NSString *text, *accessibilityLabel, *name") (cons "" "UIViewController *presentingViewController, *presentedViewController") (cons "" "id lastObject, firstObject, delegate")
                  (cons "" "NSURL *URL") (cons "" "CGImageRef CGImage") (cons "" "CGSize size") (cons "" "double scale")
                  (cons "" "long tag, count, length, textAlignment, autoresizingMask, accessibilityTraits, enabled, isAccessibilityElement, accessibilityElementsHidden, accessibilityViewIsModal, cornerRadius, alpha, transform, contentMode, clipsToBounds, statusCode")
                  (cons "" "long removeFromSuperview, removeLastObject, removeAllObjects, selectionChanged, impactOccurred, invalidateAndCancel, layoutIfNeeded, isFirstResponder, becomeFirstResponder, resignFirstResponder, startAnimation, invalidate, cancel, resume, beginRefreshing, endRefreshing")
