@@ -1015,6 +1015,7 @@
     (expect-audit-rejection node-bin tmp (replace-body bytes conf (self-call conf (function-arity bytes conf))) "changed linked recursion witness: conf_val")
     (expect-audit-rejection node-bin tmp (replace-body bytes val-eq (bytes-of (list 0 65 0 11)))
                             "changed linked recursion witness: val_eq_rec")
+    (expect-audit-rejection node-bin tmp (s/replace-all bytes "sha-block" "sha-blocx") "missing hot function: (\"sha-block\")")
     (expect-audit-rejection node-bin tmp cycle "call cycle at am_wasm_")
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id leak) "missing stack restore")
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id early) "stack restore bypassed by early exit")
@@ -1050,6 +1051,88 @@
   (let ((s (find-section buf 7)) (e (export-entry buf name)))
     (replace-section buf 7 (cat (sub buf (at s 1) (fx- (at e 1) 1)) (bytes-byte kind) (enc-uleb idx) (sub buf (at e 2) (at s 2))))))
 
+;; Body of defined function id (imports not counted).
+(def- body-at ((buf str) (id i64)) -> str
+  (let ((rl (read-uleb buf (skip-bodies buf (cdr (read-uleb buf (at (find-section buf 10) 1))) id)))) (sub buf (cdr rl) (fx+ (cdr rl) (car rl)))))
+
+;; The core that the build publishes when the linker wrote m.
+(def- planted-core ((node-bin str) (tmp str) (m str)) -> str (!fs !fs-ro !exec)
+  (let ((rr (mapped-build node-bin tmp "--aot-core" m (aot-map (aot-core-row)) "recursion in the core")))
+    (chk (fx= (at rr 0) 0) (cat "AOT build with planted recursion: " (at rr 2)))
+    (read-file (cat tmp "/reject-output/alien_touch_core.wasm"))))
+
+;; Index of the function import called name, for a module that imports only functions.
+(def- import-index ((buf str) (p i64) (i i64) (name str)) -> i64
+  (let* ((m (read-uleb buf p)) (f (read-uleb buf (fx+ (cdr m) (car m)))) (e (fx+ (cdr f) (car f))))
+    (if (equal (sub buf (cdr f) e) name) i (import-index buf (cdr (read-uleb buf (fx+ e 1))) (fx+ i 1) name))))
+;; i32.const and drop, n times with different constants.
+(def- dropped-constants ((n i64) (acc str)) -> str
+  (if (fx= n 0) acc (dropped-constants (fx- n 1) (cat acc (bytes-of (list 65 (fxmod (fx* n 37) 64) 26))))))
+;; Shrinking must leave recursive functions of the AOT core alone, also without names. Each planted body starts with
+;; 60 dropped constants, so that their loss shows in the compressed size: they go from a plain function, but stay where a
+;; function calls itself, two call each other, or the app could call back the exported function that calls it.
+(def- check-aot-kept ((node-bin str) (tmp str) (core str)) -> bool (!fs !fs-ro !exec)
+  (let* ((nimp (car (read-uleb core (at (find-section core 2) 1))))
+         (a (at (export-entry core "am_wasm_out_ptr") 0)) (b (at (export-entry core "am_wasm_instance_gen") 0))
+         (junk (cat (bytes-of (list 0)) (dropped-constants 60 "")))
+         (calls (lambda ((id i64)) -> str (cat junk (bytes-of (list 16)) (enc-uleb id) (bytes-of (list 11)))))
+         (plain (cat junk (bytes-of (list 65 1 11))))
+         (planted (lambda ((x str) (y str)) -> str (replace-body (replace-body core (fx- a nimp) x) (fx- b nimp) y)))
+         (one (planted-core node-bin tmp (funcall planted (funcall calls a) plain)))
+         (two (planted-core node-bin tmp (funcall planted (funcall calls b) (funcall calls a)))))
+    ;; app.meta takes an i32 and returns an i64.
+    (let* ((meta (import-index core (cdr (read-uleb core (at (find-section core 2) 1))) 0 "meta"))
+           (asks (cat junk (bytes-of (list 65 0 16)) (enc-uleb meta) (bytes-of (list 167 11)))) (three (planted-core node-bin tmp (funcall planted asks plain))))
+      (chk (equal (body-at three (fx- a nimp)) asks) "a function that the app can call back must keep its bytes")
+      (chk (equal (body-at three (fx- b nimp)) (bytes-of (list 0 65 1 11))) "an exported function that never calls the app must shrink"))
+    (chk (equal (body-at one (fx- a nimp)) (funcall calls a)) "a function that calls itself must keep its bytes")
+    (chk (equal (body-at one (fx- b nimp)) (bytes-of (list 0 65 1 11))) "a plain function must shrink")
+    (chk (and (equal (body-at two (fx- a nimp)) (funcall calls b)) (equal (body-at two (fx- b nimp)) (funcall calls a)))
+         "functions that call each other must keep their bytes")
+    (check-shrunk-gate tmp core (fx- a nimp) (fx- b nimp) a)
+    (check-shrink-refuses tmp (funcall planted (funcall calls a) plain))))
+
+;; Exit code and diagnostic of script for the module in file one and module m, with function keep to be kept.
+(def- compare-cores ((script str) (one str) (two str) (m str) (keep i64)) -> str (!fs !exec)
+  (progn (write-file two m)
+         (let ((rr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" script one two (str keep)) ""))) (cat (str (at rr 0)) " " (at rr 2)))))
+
+;; shrink itself must refuse what a faulty optimizer returns. The stand-in for wasm_diet turns the first three dropped
+;; constants of a function that calls itself into nops. With the real one the same call must pass.
+(def- check-shrink-refuses ((tmp str) (m str)) -> bool (!fs !fs-ro !exec)
+  (let* ((src (read-file "ext/touch/web/build_wasm.aln")) (script (cat tmp "/shrink.aln")) (one (cat tmp "/one.wasm")) (fake (cat tmp "/fake")) (body (dropped-constants 60 "")))
+    (write-file one m)
+    (sh/mkdir-p fake)
+    (write-file (cat fake "/wasm_diet.aln")
+      (cat "(module wasm_diet\n  (export wasm-diet wasm-diet-structure)\n  (import result :as r)\n  (import str :as s)\n"
+           "  (def- bs ((xs (list i64))) -> str (if (null xs) \"\" (cat (bytes-byte (car xs)) (bs (cdr xs)))))\n"
+           "  (def wasm-diet-structure ((x str) (keep (list i64))) -> (r/Result str str)\n    (r/Ok (s/replace-all x (bs '(" (byte-list (sub body 0 9) 0) ")) (bs '(1 1 1 1 1 1 1 1 1)))))\n"
+           "  (def wasm-diet ((x str) (keep (list i64)) (cost (fn (str) i64))) -> (r/Result str str) (wasm-diet-structure x keep)))\n"))
+    (write-file script
+      (cat (sub src 0 (string-find src "(def xa-cli-main " 0))
+           ";; Shrink one module.\n(def xa-cli-main () -> i64 (!io !fs-ro) (shrink (read-file (cadr (sys-argv))) nil nil) 0)\n"))
+    (let ((good (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" script one) ""))
+          (bad (sh/exec-cmd (list "build/alien-run" "--no-cache" "--lib-dir" fake "--lib-dir" "lib" script one) "")))
+      (chk (fx= (at good 0) 0) (cat "shrink with the real optimizer: " (at good 2)))
+      (chk (and (not (fx= (at bad 0) 0)) (s/contains (at bad 2) "changed kept function")) (cat "shrink must refuse a changed kept function: " (at bad 2))))))
+;; Bytes of s from i on as decimal numbers.
+(def- byte-list ((s str) (i i64)) -> str (if (fx>= i (len s)) "" (cat (str (byte s i)) " " (byte-list s (fx+ i 1)))))
+
+;; The comparison of the linked and the shrunk module refuses a changed kept function, frame or set of callees.
+(def- check-shrunk-gate ((tmp str) (core str) (ia i64) (ib i64) (a i64)) -> bool (!fs !fs-ro !exec)
+  (let* ((src (read-file "ext/touch/web/build_wasm.aln")) (script (cat tmp "/shrunk.aln")) (one (cat tmp "/one.wasm")) (two (cat tmp "/two.wasm"))
+         (framed (bytes-of (list 1 1 127 35 0 65 16 107 34 0 36 0 32 0 65 16 106 36 0 65 1 11))))
+    (write-file one core)
+    (write-file script
+      (cat (sub src 0 (string-find src "(def xa-cli-main " 0))
+           ";; Compare two modules; the last argument is a function to keep.\n"
+           "(def xa-cli-main () -> i64 (!io !fs-ro)\n  (let ((v (apply vec (sys-argv))))\n"
+           "    (check-shrunk (code-graph (read-file (at v 1))) (code-graph (read-file (at v 2))) (list (int (at v 3))) 0) 0))\n"))
+    (chk (s/starts-with (compare-cores script one two core a) "0 ") "equal modules must pass")
+    (chk (s/contains (compare-cores script one two (replace-body core ia (bytes-of (list 0 65 1 11))) a) "changed kept function") "changed kept function")
+    (chk (s/contains (compare-cores script one two (replace-body core ia framed) 0) "changed the stack frame") "changed stack frame")
+    (chk (s/contains (compare-cores script one two (replace-body core ib (cat (bytes-of (list 0 16)) (enc-uleb a) (bytes-of (list 11)))) 0) "added a call") "added call")))
+
 ;; Pin the AOT core's exports and require the build to refuse a missing one, a wrong argument width (the i64 effect kind
 ;; of the core function behind am_rt_mk_effect), a wrong result type and a wrong kind.
 (def- check-aot-gate ((node-bin str) (tmp str)) -> bool (!fs !fs-ro !exec)
@@ -1077,7 +1160,8 @@
                                           (aot-core-row)))
                             "a gesture prefix in a path")))
       (chk (and (fx= (at rr 0) 0) (sh/file-p (cat tmp "/reject-output/alien_touch_core.wasm")))
-           (cat "a gesture prefix in an object path broke a clean AOT build: " (at rr 1) (at rr 2))))))
+           (cat "a gesture prefix in an object path broke a clean AOT build: " (at rr 1) (at rr 2))))
+    (check-aot-kept node-bin tmp core)))
 
 ;; True when any search dir in clang --print-search-dirs contains an executable wasm-ld.
 (def- has-bundled-wasm-ld ((ccs (list str))) -> bool (!fs-ro !exec)
@@ -1581,6 +1665,29 @@
     (run-table node-bin "regions" (region-rows p30 p-large (make-ambs-chunk 1 9 9 0 1 (make-ambp 1 9 9))))
     t))
 
+;; What build_wasm says, without a compiler, to --test-no-search with directory out when it starts in directory cwd.
+(def- quick-build ((cwd str) (root str) (out str)) -> str !exec
+  (let ((rr (sh/exec-in-dir cwd (list (cons "ALIEN_WASM_CLANG" "/no/clang")) (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") (cat root "/ext/touch/web/build_wasm.aln")
+                                      "--release" "--out-dir" out "--test-no-search") "")))
+    (cat (str (at rr 0)) " " (at rr 2))))
+;; Each of these directories is one of the shipped files, or does not resolve.
+(def- check-quick-refused ((cwd str) (root str) (outs (list str))) -> bool !exec
+  (if (null outs) t
+    (let ((got (quick-build cwd root (car outs))))
+      (chk (s/starts-with got "2 error: --test-no-search needs an --out-dir other than build/wasm") (cat "--test-no-search with " (car outs) " in " cwd ": " got))
+      (check-quick-refused cwd root (cdr outs)))))
+;; A build without the size search can't write to the directory of the shipped files, whatever its name is there.
+(def- check-quick-dirs ((tmp str)) -> bool (!fs !fs-ro !exec)
+  (let* ((root (or (sh/cwd) ".")) (far (cat tmp "/far")) (link (cat tmp "/link")) (up (cat tmp "/up")))
+    (sh/mkdir-p (cat far "/build"))
+    (chk-eq-i (at (sh/exec-cmd (list "ln" "-s" (cat root "/build/wasm") link) "") 0) 0 "link to build/wasm")
+    (chk-eq-i (at (sh/exec-cmd (list "ln" "-s" (cat root "/build") up) "") 0) 0 "link to build")
+    (check-quick-refused root root (list "build/wasm" "./build//wasm/" "lib/../build/wasm" (cat root "/build/wasm") link (cat up "/wasm") (cat tmp "/none/out") ""))
+    (check-quick-refused (cat root "/ext/touch") root (list "../../build/wasm" (cat root "/build/wasm") link))
+    (check-quick-refused far root (list "build/wasm" (cat far "/build/wasm") (cat root "/build/wasm") "../link" "../up/wasm"))
+    (let ((ok (cat (quick-build root root (cat tmp "/quick")) (quick-build far root "wasm"))))
+      (chk (and (not (s/contains ok "error: --test-no-search")) (s/contains ok "clang")) (cat "--test-no-search with other directories: " ok)))))
+
 ;; CLI entry point: runs release + dev Wasm ABI, audit, toolchain, and LP64 C11 parity checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((node-bin (h/resolve-node-bin nil)))
@@ -1597,6 +1704,7 @@
                  (edge (emit-ambc tmp "depth-256" (tree-source 255 1)))
                  (t257 (emit-ambc tmp "tree-257" (tree-source 255 2)))
                  (v257 (emit-ambc tmp "vm-257" (tree-source 256 1)))
+                 (_ (check-quick-dirs tmp))
                  (first-rel (run-mode node-bin tmp nil counter dbl trap-bc effects edge t257 v257)))
             (if (fx= (len first-rel) 0)
               (progn (print "[SKIP] slice_w_wasm_test: clang/wasm-ld not found") 0)

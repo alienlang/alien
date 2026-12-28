@@ -2,6 +2,9 @@
 ;; Build and audit the freestanding AlienTouch browser VM. No SDK required.
 (import sh :as sh)
 (import str :as s)
+(import result :as r)
+(import deflate :as deflate)
+(import wasm_diet :as diet)
 
 ;; Construct the runtime vector that represents a typed tuple.
 (defmacro tuple (&rest items) (cons 'vec items))
@@ -636,6 +639,91 @@
                       '("producers" "sourceMappingURL" "target_features"))))
     (strip-custom-loop b 8 drop-names (list (sub b 0 8)))))
 
+;; Hot loops that keep their bytes for speed: exchanged operands in the SHA-256 block of the bytecode check made loading
+;; bytecode 5% slower in V8. The value is not used.
+(def- hot-functions () -> (map str (list str)) (map "sha-block" nil))
+
+;; A renamed or inlined hot function would lose its protection without a word.
+(def- check-hot ((ids (list i64)) (names (map i64 str)) (missing (map str (list str)))) -> bool
+  (if (null ids)
+    (need (null (map-keys missing)) (cat "missing hot function: " (format-sexp (map-keys missing))))
+    (check-hot (cdr ids) names (del missing (get-or names (car ids) "")))))
+
+;; Indexes of the functions with a name in proofs: those whose instructions the recursion audit has pinned, or hot ones.
+(def- witnessed ((ids (list i64)) (names (map i64 str)) (proofs (map str (list str)))) -> (list i64)
+  (cond ((null ids) nil)
+        ((has proofs (get-or names (car ids) "")) (cons (car ids) (witnessed (cdr ids) names proofs)))
+        (t (witnessed (cdr ids) names proofs))))
+
+;; Every function of a module by index: body, constant frame size and possible callees. An import is code of the app or the
+;; host, which may call back anything that it can get at: every exported function and every table entry. An indirect
+;; call may reach each table entry of its type. scan-body refuses unknown instructions and a frame that isn't given back
+;; on every way out.
+(def- code-graph ((wasm str)) -> (vec (tuple str i64 (map i64 bool)))
+  (let* ((parts (sections wasm 8 (map))) (types (get parts 1)) (nt (leb types 0)) (imports (get-or parts 2 "")) (ni (if (equal imports "") (tuple 0 0) (leb imports 0)))
+         (funcs (get parts 3)) (nf (leb funcs 0)) (code (get parts 10)) (nc (leb code 0)) (imported (import-types imports (at ni 1) (at ni 0) nil))
+         (ex (get parts 7)) (ne (leb ex 0)))
+    (need (= (at nf 0) (at nc 0)) "function/code count mismatch")
+    (apply vec
+      (append (import-nodes imported (callable ex (at ne 1) (at ne 0) (index-set (table-targets (get-or parts 4 "") (get-or parts 9 "")) (map))))
+              (code-nodes code (at nc 1) (at nc 0) (signatures types (at nt 1) (at nt 0) nil)
+                          (apply vec (append imported (at (indexes funcs (at nf 1) (at nf 0) nil) 0)))
+                          (table-targets (get-or parts 4 "") (get-or parts 9 "")))))))
+;; Nodes of imported functions, which may call back all of back.
+(def- import-nodes ((imported (list i64)) (back (map i64 bool))) -> (list (tuple str i64 (map i64 bool)))
+  (if (null imported) nil (cons (tuple "" 0 back) (import-nodes (cdr imported) back))))
+(def- index-set ((xs (list i64)) (out (map i64 bool))) -> (map i64 bool) (if (null xs) out (index-set (cdr xs) (put out (car xs) t))))
+;; Adds the functions among the last n exports, which start at p.
+(def- callable ((b str) (p i64) (n i64) (out (map i64 bool))) -> (map i64 bool)
+  (if (= n 0)
+    (progn (need (= p (len b)) "trailing export data") out)
+    (let* ((name (sized b p)) (idx (leb b (+ (at name 1) 1))))
+      (callable b (at idx 1) (- n 1) (if (= (byte b (at name 1)) 0) (put out (at idx 0) t) out)))))
+;; Nodes of the last n functions, whose bodies start at p.
+(def- code-nodes ((code str) (p i64) (n i64) (types (vec (tuple str str))) (ft (vec i64)) (table (list i64))) -> (list (tuple str i64 (map i64 bool)))
+  (if (= n 0)
+    (progn (need (= p (len code)) "trailing code data") nil)
+    (let* ((item (sized code p)) (b (at item 0)) (locals (leb b 0)) (frame (prologue b (skip-locals b (at locals 1) (at locals 0)))))
+      (cons (tuple b (at frame 0) (scan-body b (at frame 2) (- (len ft) n) frame nil (map) types ft table nil 0))
+            (code-nodes code (at item 1) (- n 1) types ft table)))))
+
+;; Some function of todo is want or leads to it.
+(def- reaches ((todo (list i64)) (want i64) (graph (vec (tuple str i64 (map i64 bool)))) (seen (map i64 bool))) -> bool
+  (cond ((null todo) nil)
+        ((= (car todo) want) t)
+        ((has seen (car todo)) (reaches (cdr todo) want graph seen))
+        (t (reaches (append (map-keys (at (at graph (car todo)) 2)) (cdr todo)) want graph (put seen (car todo) t)))))
+;; Functions from id on that can call themselves: directly, through others, or through a callback of the app.
+(def- recursive ((graph (vec (tuple str i64 (map i64 bool)))) (id i64)) -> (list i64)
+  (cond ((= id (len graph)) nil)
+        ((reaches (map-keys (at (at graph id) 2)) id graph (map)) (cons id (recursive graph (+ id 1))))
+        (t (recursive graph (+ id 1)))))
+(def- all-in ((xs (list i64)) (m (map i64 bool))) -> bool (or (null xs) (and (has m (car xs)) (all-in (cdr xs) m))))
+
+;; What was reviewed or audited in the linked module holds for the shrunk one: from id on, the functions in keep have the
+;; same bytes, every function has the same frame, and none can call a function that it couldn't call before. So no
+;; recursion appears, also not through a callback, and the deepest stack can't grow. That is about this module's stack:
+;; how deep the app itself recurses, and how often it calls back, is up to the app, before and after.
+(def- check-shrunk ((before (vec (tuple str i64 (map i64 bool)))) (after (vec (tuple str i64 (map i64 bool)))) (keep (list i64)) (id i64)) -> bool
+  (need (= (len before) (len after)) "shrinking changed the number of functions")
+  (or (= id (len before))
+      (let ((x (at before id)) (y (at after id)))
+        (need (or (not (includes id keep)) (equal (at x 0) (at y 0))) (cat "shrinking changed kept function " (str id)))
+        (need (= (at x 1) (at y 1)) (cat "shrinking changed the stack frame of function " (str id)))
+        (need (all-in (map-keys (at y 2)) (at x 2)) (cat "shrinking added a call to function " (str id)))
+        (check-shrunk before after keep (+ id 1)))))
+
+;; A linked module with smaller function bodies. Every recursive function and those in named keep their bytes: the
+;; reviewed depth guards of recursive functions are what bounds the stack. Without search only the passes run, which take a fraction of a
+;; second; the search then lowers the compressed size further.
+(def- shrink ((wasm str) (named (list i64)) (search bool)) -> str
+  (let* ((graph (code-graph wasm)) (keep (append named (recursive graph 0))))
+    (match (if search
+             (diet/wasm-diet wasm keep (lambda ((x str)) (len (deflate/deflate-compress-level x 6))))
+             (diet/wasm-diet-structure wasm keep))
+      ((r/Ok small) (progn (check-shrunk graph (code-graph small) keep 0) small))
+      ((r/Err e) (error (cat "build_wasm: " e))))))
+
 ;; Link the verifier only into the VM. The standalone AOT core has no bytecode loader. The VM leaf is built at -O1, whose
 ;; loop stays structured: -Os and -O2 send every basic block of it through one br_table, at about half the speed.
 (def- vm-leaves ((alien str) (core str) (tmp str)) -> (list str) !exec
@@ -687,7 +775,7 @@
           (core-leaf alien (cat repo "/lib/touch") tmp "am_core_reload_leaf_s"))))
 
 ;; Stage the build privately and publish only after all gates pass.
-(def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool) (alien str))
+(def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool) (search bool) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          ;; Without inlining, release C is smaller, as in the AOT core. Only the codec isn't.
@@ -725,9 +813,15 @@
                        (if dev nil (list "-mllvm" "-inline-threshold=-25"))
                        objects)))
   (check-bound-sources core (bound-sources))
+  ;; The linked module and the final one pass the same audit, and check-shrunk compares them. Function names and indexes stay, so a trap names the same functions. Dev builds skip the search, because
+  ;; they are rebuilt on every edit.
   (let* ((audited (read-file wasm))
-         (stack (audit audited dev))
-         (bytes (strip-custom-sections audited nil))
+         (_ (audit audited dev))
+         (linked (strip-custom-sections audited nil))
+         (names (name-map (get-or (sections linked 8 (map)) 0 "") 0))
+         (_ (check-hot (map-keys names) names (hot-functions)))
+         (bytes (shrink linked (witnessed (map-keys names) names (map-merge (hot-functions) (linked-witnesses dev))) (and search (not dev))))
+         (stack (audit bytes dev))
          (stripped (cat tmp "/stripped_" file))
          (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped Wasm"))
          (raw (len bytes))
@@ -766,7 +860,7 @@
     (need (not (any-prefix "am_prim_" symbols)) "AOT core links a gesture leaf")))
 
 ;; Stage the AOT-only core build (am_vm bytecode verifier/interpreter dead-stripped via -DAM_WASM_AOT_ONLY).
-(def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (alien str))
+(def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (search bool) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          (engine (list "am_runtime.c" "am_vm.c"))
@@ -803,7 +897,12 @@
     (check-aot-link-map (cat tmp "/aot_core.map"))
     (check-aot-exports (read-file wasm))
     (check-bound-sources core (bound-sources))
-    (let* ((bytes (strip-custom-sections (read-file wasm) t))
+    ;; This module has no audit of its own, only the source pins, so check-shrunk ties its bytes to the linked ones. Names
+    ;; are read before they are dropped.
+    (let* ((linked (read-file wasm)) (names (name-map (get-or (sections linked 8 (map)) 0 "") 0))
+           (named (witnessed (map-keys names) names (map-merge (hot-functions) (map-merge (linked-witnesses t) (linked-witnesses nil)))))
+           (bytes (shrink (strip-custom-sections linked t) named search))
+           (_ (check-aot-exports bytes))
            (stripped (cat tmp "/stripped_" file))
            (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped AOT core Wasm"))
            (raw (len bytes))
@@ -815,22 +914,32 @@
       (print (cat file ": raw=" (str raw) " gzip=" (str gz) " bytes"))
       0)))
 
-;; CLI uses the script location so it can build from outside the repo root.
+;; True when dir is not the default directory of the shipped files, in this checkout or in the working directory. All
+;; are compared by their resolved paths. A path that does not resolve, because its parent is missing, is refused too.
+(def- test-dir? ((dir str) (root str)) -> bool !exec
+  (let ((real (or (sh/realpath dir) "")))
+    (not (includes real (list "" (or (sh/realpath (cat root "/build/wasm")) "") (or (sh/realpath "build/wasm") ""))))))
+
+;; CLI uses the script location so it can build from outside the repo root. A last argument --test-no-search skips the size
+;; search, for tests that build many faulty engines. It needs an --out-dir that is not the default directory of the
+;; shipped files, and it says in the output that the result is not for shipping.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
-  (let* ((args (cdr (sys-argv))) (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
-         (web (or (sh/abs-path (sh/dirname script)) ".")))
-    (if (not (and (includes (len args) '(1 3)) (includes (car args) '("--release" "--dev" "--aot-core"))
-                  (or (= (len args) 1) (equal (car (cdr args)) "--out-dir"))))
-      (progn (print-err "usage: build_wasm.aln (--release|--dev|--aot-core) [--out-dir DIR]") 2)
+  (let* ((argv (cdr (sys-argv))) (quick (and (= (len argv) 4) (equal (at argv 3) "--test-no-search"))) (args (if quick (list (at argv 0) (at argv 1) (at argv 2)) argv)) (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (web (or (sh/abs-path (sh/dirname script)) ".")) (root (sh/dirname (sh/dirname (sh/dirname web))))
+         (usage (not (and (includes (len args) '(1 3)) (includes (car args) '("--release" "--dev" "--aot-core")) (or (= (len args) 1) (equal (car (cdr args)) "--out-dir"))))))
+    (if (or usage (and quick (not (test-dir? (at args 2) root))))
+      (progn (print-err (if usage "usage: build_wasm.aln (--release|--dev|--aot-core) [--out-dir DIR [--test-no-search]]"
+                          "error: --test-no-search needs an --out-dir other than build/wasm, and its parent must exist")) 2)
       (let* ((preferred (sh/getenv-or "ALIEN_WASM_CLANG" ""))
              (override (if (equal preferred "") (sh/getenv-or "CLANG" "") preferred))
              (tools (find-toolchain (if (equal override "") '("clang" "clang.par") (list override))))
              (gzip (executable "gzip")) (mode (car args))
              (env-alien (sh/getenv-or "ALIEN_DRIVER" ""))
-             (alien (let ((b (cat (sh/dirname (sh/dirname (sh/dirname web))) "/build/alien")))
+             (alien (let ((b (cat root "/build/alien")))
                       (cond ((not (equal env-alien "")) (explicit-exe env-alien)) ((sh/exec-p b) b)
                             (t (executable "alien")))))
              (out-dir (if (= (len args) 3) (car (cdr (cdr args))) "build/wasm")))
+        (if quick (print "test build without the size search: not for shipping") nil)
         (cond
           ((equal (at tools 0) "") (print-err "[SKIP] Wasm build: clang with wasm-ld not found") 1)
           ((not gzip) (print-err "[SKIP] Wasm build: gzip not found") 1)
@@ -840,6 +949,6 @@
            (print-err "[SKIP] Wasm build: build/alien (Typed Alien-S wasm32-none) not found") 1)
           ((equal mode "--aot-core")
            (sh/with-temp-dir "alien-wasm-aot"
-             (lambda ((tmp str)) (build-aot-core web out-dir tmp tools gzip (or alien "")))))
+             (lambda ((tmp str)) (build-aot-core web out-dir tmp tools gzip (not quick) (or alien "")))))
           (t (sh/with-temp-dir "alien-wasm"
-               (lambda ((tmp str)) (build web out-dir tmp tools gzip (equal mode "--dev") (or alien ""))))))))))
+               (lambda ((tmp str)) (build web out-dir tmp tools gzip (equal mode "--dev") (not quick) (or alien ""))))))))))

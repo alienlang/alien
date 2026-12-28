@@ -45,13 +45,13 @@
     0))
 
 ;; Use the production builder for untouched and mutated sources.
-(def- build-one ((web str) (out str) (mode str)) -> (tuple i64 str str) !exec
-  (sh/exec-cmd (list "build/alien-run" "--no-cache" "--lib-dir" "lib" (cat web "/build_wasm.aln")
-                    (if (equal mode "aot") "--aot-core" (cat "--" mode)) "--out-dir" out) ""))
+(def- build-one ((web str) (out str) (mode str) (options (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" (cat web "/build_wasm.aln")
+                    (if (equal mode "aot") "--aot-core" (cat "--" mode)) "--out-dir" out) options) ""))
 
 ;; Only an explicit missing-tool exit from the builder can skip the runtime test.
 (def- build-ok ((web str) (out str) (mode str)) -> bool (!exec !io)
-  (let ((r (build-one web out mode)))
+  (let ((r (build-one web out mode nil)))
     (cond
       ((= (at r 0) 0) (print (s/trim (at r 1))) t)
       ((and (= (at r 0) 1) (s/contains (at r 2) "[SKIP] Wasm build: "))
@@ -137,7 +137,8 @@
     (if (or (< site 0) (>= (string-find original text (+ site (len text))) 0))
       (error (cat "Expected exactly one mutation site: " (at m 0))) nil)
     (write-file file (s/replace-all original text (at m 4)))
-    (let* ((build (build-one path out (at m 1)))
+    ;; The three correct engines above are built as shipped. A faulty one needs no size search.
+    (let* ((build (build-one path out (at m 1) (list "--test-no-search")))
            (_ (write-file file original)))
       (if (not (= (at build 0) 0))
         (error (cat "Mutation failed to build " (at m 0) ": " (at build 1) (at build 2))) nil)
