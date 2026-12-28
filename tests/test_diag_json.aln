@@ -217,6 +217,22 @@
                          (dj/spanhit-found (dj/parse-span "LispError: Unbound variable: x\nnote: first use at demo.alh:4:9\n")))))
     t))
 
+;; Check both decimal spans, including the scanner's existing upper bound and empty ranges.
+(def- test-arrow-coordinate-ranges () -> bool
+  (let ((hit (dj/parse-span "--> dir:x.aln:0001000000009:0007")))
+    (assert-eq "arrow coordinate file retains its colon" "dir:x.aln" (dj/spanhit-file hit))
+    (assert-eq "arrow line accepts the largest supported coordinate" 1000000009 (dj/spanhit-line hit))
+    (assert-eq "arrow column accepts leading zeroes" 7 (dj/spanhit-col hit)))
+  (let ((hit (dj/parse-span "--> dir:x.aln:0007")))
+    (assert-eq "arrow line-only span uses the default column" 1 (dj/spanhit-col hit))
+    (assert-eq "arrow line-only span accepts leading zeroes" 7 (dj/spanhit-line hit)))
+  (assert-eq "arrow rejects a coordinate above the supported range" nil
+             (dj/spanhit-found (dj/parse-span "--> x.aln:1000000010:7")))
+  (assert-eq "arrow rejects an empty final coordinate" nil (dj/spanhit-found (dj/parse-span "--> x.aln:7:")))
+  (assert-eq "arrow rejects an empty line coordinate" nil (dj/spanhit-found (dj/parse-span "--> x.aln::7")))
+  (assert-eq "arrow rejects a zero final coordinate" nil (dj/spanhit-found (dj/parse-span "--> x.aln:7:0")))
+  (assert-eq "arrow rejects a zero line coordinate" nil (dj/spanhit-found (dj/parse-span "--> x.aln:0:7"))))
+
 ;; Test Round-3 reader-exact tokenization (`a|b`, `|my fn|`) and zero-false-blame regressions.
 (def- test-unit-round3-reader-and-zero-false-blame () -> bool
   (let* (;; 1. Unbound |fake.aln:7:3| reports actual input file (NOT fake.aln:7:3).
@@ -519,6 +535,7 @@
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (test-unit-diag-json)
   (test-unit-locate-and-linear-span)
+  (test-arrow-coordinate-ranges)
   (test-unit-no-false-blame-and-utf8)
   (test-unit-round3-reader-and-zero-false-blame)
   (test-unit-stacked-prefix-linear)

@@ -294,7 +294,7 @@
         (decode-bar-lc t0 1 (fx- n 1))
         (string-downcase t0))))
 
-  ;; Parse a positive decimal integer in s[i..end); returns -1 on invalid or empty input.
+  ;; Accumulate decimal digits in s[i..end); returns -1 on invalid bytes or when the accumulator exceeds the scan limit.
   (def- parse-pos-int-range ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end)
       acc
@@ -302,14 +302,6 @@
         (if (and (digit-byte-p c) (fx<= acc 100000000))
           (parse-pos-int-range s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))
           -1))))
-
-  ;; Parse a positive decimal integer across the entire string s, or return -1.
-  (def- parse-pos-int ((s str)) -> i64
-    (let ((n (len s)))
-      (if (fx= n 0)
-        -1
-        (let ((v (parse-pos-int-range s 0 n 0)))
-          (if (fx> v 0) v -1)))))
 
   ;; Scan forward across contiguous ASCII digits starting at idx.
   (def- scan-digits-end ((s str) (idx i64) (n i64)) -> i64
@@ -561,7 +553,7 @@
            (c2 (rfind-byte s n 58)))
       (if (fx<= c2 0)
         (make-spanhit nil "" 0 0)
-        (let ((v2 (parse-pos-int (sub s (fx+ c2 1) n))))
+        (let ((v2 (parse-pos-int-range s (fx+ c2 1) n 0)))
           (if (fx<= v2 0)
             (make-spanhit nil "" 0 0)
             (let ((head2 (sub s 0 c2)))
@@ -570,7 +562,7 @@
                 (let ((c1 (rfind-byte s c2 58)))
                   (if (fx<= c1 0)
                     (make-spanhit nil "" 0 0)
-                    (let ((v1 (parse-pos-int (sub s (fx+ c1 1) c2)))
+                    (let ((v1 (parse-pos-int-range s (fx+ c1 1) c2 0))
                           (head1 (sub s 0 c1)))
                       (if (and (fx> v1 0) (valid-source-ext-p head1))
                         (make-spanhit t head1 v1 v2)

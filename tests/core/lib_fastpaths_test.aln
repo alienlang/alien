@@ -297,6 +297,13 @@
           '("[SKIP] test: a not found" "[SKIP] test: b not found")
           (tk/skip-scan "[SKIP] test: a not found\nrun completed\n[SKIP] test: a not found\n[SKIP] test: b not found\n")))
 
+;; Keeps the trimmed failure lines in order and skips success and whitespace-only lines.
+(def- check-failure-lines () -> bool
+  (expect "empty failure log" nil (tk/fail-lines ""))
+  (expect "trim both sides of reported failures"
+          '("[FAIL] one" "\"FAIL\\ttwo\"" "RUN_FAILED: three")
+          (tk/fail-lines " \t[FAIL] one \r\nPASS\n\t\"FAIL\\ttwo\" \n  \r\n RUN_FAILED: three\t")))
+
 ;; Keeps a partial legacy summary from swallowing the valid skip on the next line.
 (def check-truncated-skip () -> bool
   (expect "legacy skip recovery" '("[SKIP] elf_vs_gas cross-check: as not found")
@@ -337,5 +344,6 @@
   (check-stdlib)
   (check-tools)
   (check-truncated-skip)
+  (check-failure-lines)
   (check-raises)
   "ALL_TESTS_PASSED")
