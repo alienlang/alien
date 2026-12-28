@@ -1,0 +1,8 @@
+;;; Read the value from the Makefile-built fixture object, not the source module.
+
+(extern-c fixture-value "amoe_fx_value" () -> i32)
+
+;; Print the linked value so the parent can check both the value and exact exit status.
+(def main () -> i64 (!io !ffi)
+  (print (fixture-value))
+  0)

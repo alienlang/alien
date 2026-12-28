@@ -1283,13 +1283,14 @@
 ;; Runs the shipped Makefile copy in fx for amoe_host_engine.o against the fixture lib dir lib; returns the exec result.
 (def- stamp-make ((fx str) (lib str)) -> any (!io !fs-ro !exec) (stamp-make-with fx lib nil))
 
-;; Links the C probe against the fixture engine object and returns what amoe_fx_value() printed.
+;; Links the probe against the fixture engine object and returns what amoe_fx_value() printed.
 (def- stamp-probe ((fx str) (cc str)) -> str (!io !fs-ro !fs-rw !exec)
   (let* ((bin (sh/path-join fx "fx_probe"))
-         (lk (sh/exec-timeout 60 nil (list cc (sh/path-join fx "main.c") (sh/path-join fx "amoe_host_engine.o") "-o" bin "-lpthread" "-ldl" "-lm") ""))
-         (run (sh/exec-timeout 30 nil (list bin) "")))
+         (lk (sh/exec-timeout 60 nil (list cc (sh/path-join fx "../stamp_probe.o") (sh/path-join fx "amoe_host_engine.o") "-o" bin "-lpthread" "-ldl" "-lm") "")))
     (check! (cat "link the fixture engine object: " (at lk 2)) (fx= (at lk 0) 0))
-    (sx/trim (at run 1))))
+    (let ((run (sh/exec-timeout 30 nil (list bin) "")))
+      (check! (cat "run the fixture engine probe: " (at run 2)) (fx= (at run 0) 0))
+      (sx/trim (at run 1)))))
 
 ;; Sets the mtime of every path in ps to year 2001, far older than any build product.
 (def- backdate! ((ps (list str))) -> i64 (!io !fs-ro !exec)
@@ -1311,8 +1312,7 @@
                     (put-file! fx "lib_MOE_DEPS_FAILED/devtools/mod_path.aln" (read-file "lib/devtools/mod_path.aln")))))
          (_w (progn (write-file (sh/path-join fx "amoe_host_engine.aln") (stamp-engine-src))
                     (write-file (sh/path-join fx "zz_val.aln") (stamp-val-src 11))
-                    (write-file (sh/path-join fx "main.c")
-                      "#include <stdint.h>\n#include <stdio.h>\nint32_t amoe_fx_value(void);\nint main(void) { printf(\"%d\\n\", (int)amoe_fx_value()); return 0; }\n")))
+                    (compile-probe! "moe_stamp_probe.aln" (sh/path-join dir "stamp_probe.o"))))
          (b1 (stamp-make fx lib)) (v1 (stamp-probe fx cc))
          (_o (backdate! (list (sh/path-join fx "Makefile") (sh/path-join fx "moe_deps.aln") (sh/path-join fx "amoe_exports.map")
                               (sh/path-join fx "amoe_host_engine.aln") (sh/path-join fx "zz_val.aln") (sh/path-join lib "zz_val.aln")
@@ -1631,15 +1631,12 @@
       (verify-clean-products moe)
       0)))
 
-;; Stub libcudart.so source defining the runtime entry points the zero-alloc harness calls directly.
-(def- stub-cudart-src () -> str
-  (cat "int cudaFree(void *p){(void)p;return 0;}\n"
-       "int cudaStreamCreateWithFlags(void **s,unsigned f){(void)s;(void)f;return 0;}\n"))
-
-;; Probe harness referencing the same cudart symbols as test_zero_alloc.c (cudaFree, cudaStreamCreateWithFlags).
-(def- cudart-probe-src () -> str
-  (cat "int cudaFree(void *); int cudaStreamCreateWithFlags(void **, unsigned);\n"
-       "int main(void){void *s=0; cudaFree(0); return cudaStreamCreateWithFlags(&s,1);}\n"))
+;; Compile an independent test fixture without embedding it in the test runner.
+(def- compile-probe! ((name str) (obj str)) -> i64 (!io !fs-ro !exec)
+  (let* ((alien (resolve-tool "ALIEN" (list "build/alien" "alien")))
+         (r (sh/exec-timeout 60 nil
+              (list alien "-O2" "--verify-ir" "--out-obj" obj "--file" (cat "tests/ml/w16_pure_drivers/" name)) "")))
+    (check! (cat "compile " name ": " (at r 2)) (fx= (at r 0) 0))))
 
 ;; Read one flags line from the real recipe, never a Make diagnostic or a partial result.
 (def- harness-flags ((moe str) (sd str) (name str)) -> str (!io !fs-ro !exec)
@@ -1653,24 +1650,28 @@
 ;; Proves test_zero_alloc links libcudart (flags come from the REAL Makefile variable) while libalien_moe.so/.a never do.
 (def- verify-harness-cudart ((dir str) (moe str) (cc str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((sd (sh/path-join dir "stub_cudart")) (_m (sh/exec-timeout 15 nil (list "mkdir" "-p" sd) ""))
-         (stub-c (sh/path-join sd "stub.c")) (probe-c (sh/path-join sd "probe.c"))
-         (_w1 (write-file stub-c (stub-cudart-src))) (_w2 (write-file probe-c (cudart-probe-src)))
-         (r-st (sh/exec-timeout 60 nil (list cc "-shared" "-fPIC" "-Wl,-soname,libcudart.so" stub-c "-o" (sh/path-join sd "libcudart.so")) ""))
+         (stub-o (sh/path-join sd "stub.o")) (probe-o (sh/path-join sd "probe.o"))
+         (_s (compile-probe! "moe_cudart_stub.als" stub-o)) (_p (compile-probe! "moe_cudart_probe.aln" probe-o))
+         (r-st (sh/exec-timeout 60 nil
+                 (list cc "-shared" "-nostdlib" "-Wl,-z,noexecstack" "-Wl,-soname,libcudart.so"
+                       "-Wl,--defsym=cudaFree=cuda_free" "-Wl,--defsym=cudaStreamCreateWithFlags=cuda_stream_create_with_flags"
+                       stub-o "-o" (sh/path-join sd "libcudart.so")) ""))
          (za-flags (harness-flags moe sd "ZERO_ALLOC_LDLIBS")) (gl-flags (harness-flags moe sd "GPU_LDLIBS"))
          (mk-src (read-file (sh/path-join moe "Makefile"))))
     (check! (cat "build stub libcudart.so: " (at r-st 2)) (fx= (at r-st 0) 0))
     (check! "Makefile links test_zero_alloc with $(ZERO_ALLOC_LDLIBS)" (has? mk-src "-o \"$$td/test_zero_alloc\" $(ZERO_ALLOC_LDLIBS)"))
     (check! "ZERO_ALLOC_LDLIBS carries -lcudart plus the CUDA_LIB search path" (and (has? za-flags "-lcudart") (has? za-flags sd)))
     (check! "plain GPU_LDLIBS (driver only) has no -lcudart" (not (has? gl-flags "-lcudart")))
-    (let* ((ok (sh/exec-timeout 60 nil (list "sh" "-c" (cat "'" cc "' -o '" sd "/probe_ok' '" probe-c "' " za-flags)) ""))
-           (bad (sh/exec-timeout 60 nil (list "sh" "-c" (cat "'" cc "' -o '" sd "/probe_bad' '" probe-c "' " gl-flags)) ""))
+    (let* ((ok (sh/exec-timeout 60 nil (list "sh" "-c" (cat "'" cc "' -o '" sd "/probe_ok' '" probe-o "' " za-flags)) ""))
+           (bad (sh/exec-timeout 60 nil (list "sh" "-c" (cat "'" cc "' -o '" sd "/probe_bad' '" probe-o "' " gl-flags)) ""))
            (rd (sh/exec-timeout 30 nil (list "readelf" "-d" (sh/path-join sd "probe_ok")) "")))
       (check! (cat "test_zero_alloc link flags resolve cudaFree/cudaStreamCreateWithFlags: " (at ok 2)) (fx= (at ok 0) 0))
       (check! "probe without -lcudart has unresolved cudaFree (negative control)"
-              (and (not (fx= (at bad 0) 0)) (has? (at bad 2) "cudaFree")))
-      (check! "linked harness records a libcudart.so DT_NEEDED" (has? (at rd 1) "libcudart.so")))
+              (and (fx= (at bad 0) 1) (has? (at bad 2) "cudaFree")))
+      (check! "linked harness records a libcudart.so DT_NEEDED" (and (fx= (at rd 0) 0) (has? (at rd 1) "libcudart.so"))))
     (let ((so-n (sh/exec-timeout 60 nil (append (list "make" "-n" "-B" "-C" moe "libalien_moe_dual.so") (make-overrides)) "")))
-      (check! "libalien_moe.so link recipe never mentions cudart" (and (has? (at so-n 1) "-shared") (not (has? (at so-n 1) "cudart")))))
+      (check! "libalien_moe.so link recipe never mentions cudart"
+              (and (fx= (at so-n 0) 0) (has? (at so-n 1) "-shared") (not (has? (at so-n 1) "cudart")))))
     0))
 
 ;; Verifies emit_moe_ptx.aln refuses to overwrite symlink targets.

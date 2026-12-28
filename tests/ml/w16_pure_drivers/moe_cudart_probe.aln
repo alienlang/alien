@@ -1,0 +1,16 @@
+;;; Reference precisely the CUDA runtime entry points used by the zero-allocation harness.
+
+(extern-c cuda-free "cudaFree" ((p c-ptr)) -> i32)
+(extern-c cuda-stream-create "cudaStreamCreateWithFlags" ((out c-ptr) (flags u32)) -> i32)
+(extern-c alloc "malloc" ((size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+
+;; This caller is linked, but not run, by the Makefile flag regression test.
+(def main () -> i64 !ffi
+  (let ((stream (alloc 8)))
+    (if (fx= stream 0) 1
+      (progn
+        (cuda-free 0)
+        (let ((rc (cuda-stream-create stream 1)))
+          (release stream)
+          (if (fx= rc 0) 0 1))))))

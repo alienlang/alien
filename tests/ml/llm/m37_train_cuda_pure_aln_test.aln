@@ -13,6 +13,7 @@
 ;;;    64-slot handle boundary, poisoned-engine quarantine on destroy, and pre-queued pending pthread_cancel.
 
 (import sh :as sh)
+(import str :as sx)
 (import train_ptx_all :as tptx)
 (import ml.cabi_harness :as ch)
 (import ml_llm_test_helpers :only (count-sub has?))
@@ -80,170 +81,58 @@
             (check-ptxas-log? log want))
     0))
 
-(def- mock-drv-c-src () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdatomic.h>\n#include <pthread.h>\n"
-    "static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER;\n"
-    "static pthread_cond_t  g_reg_cv = PTHREAD_COND_INITIALIZER;\n"
-    "static struct { _Alignas(8) uint8_t buf[8192]; uint64_t canary; } g_reg = {{0}, 0xCAFEBABE12345678ULL};\n"
-    "static atomic_int g_sm_maj = 8, g_fail_sync = 0, g_fail_dtoh = 0, g_pin4_rc = 0;\n"
-    "static atomic_int g_probe_lrc = 0, g_sync_after_dtoh = 0, g_sync_after_htod = 0, g_virt_huge = 0;\n"
-    "static atomic_int g_live_slab = 0, g_live_host = 0, g_alloc_calls = 0, g_launches = 0, g_graphs = 0, g_mm = 0;\n"
-    "static uint64_t g_pend_dev = 0; static void *g_pend_host = NULL; static size_t g_pend_n = 0;\n"
-    "static int g_pend_active = 0, g_pend_dev_freed = 0, g_pend_host_freed = 0;\n"
-    "static uint64_t g_htod_pend_dev = 0; static const void *g_htod_pend_host = NULL;\n"
-    "static size_t g_htod_pend_n = 0;\n"
-    "static int g_htod_pend_active = 0, g_htod_pend_host_freed = 0, g_htod_caller_hits = 0;\n"
-    "static const void *g_watch_lo = NULL, *g_watch_hi = NULL;\n"
-    "static uint64_t g_virt_lo = 0, g_virt_hi = 0;\n"
-    "typedef struct { uint64_t r, c; int64_t ld; int dt; } MockLay;\n"
-    "static int g_lay_saw_256 = 0, g_lay_saw_big = 0, g_mm_saw_big = 0, g_mm_saw_256 = 0;\n"
-    "static int g_fp8_lay_256 = 0, g_fp8_lay_big = 0, g_fp8_mm_256 = 0, g_fp8_mm_big = 0;\n"
-    "void __wrap_free(void *p){\n"
-    "  if(p&&g_pend_host&&p==g_pend_host)g_pend_host_freed++;\n"
-    "  if(p&&g_htod_pend_host&&p==g_htod_pend_host)g_htod_pend_host_freed++;\n"
-    "  free(p);\n"
-    "}\n"
-    "void *h100_cu_reg_mu(void){return &g_reg_mu;}\n"
-    "void *h100_cu_reg_cv(void){return &g_reg_cv;}\n"
-    "void *h100_cu_reg_buf(void){return g_reg.buf;}\n"
-    "uint64_t at_mock_reg_canary(void){return g_reg.canary;}\n"
-    "void at_mock_seed_slot0_gen(uint32_t g){memcpy(g_reg.buf + 64 + 8, &g, 4);}\n"
-    "int32_t h100_cu_cancel_off(void){int o=0;pthread_setcancelstate(PTHREAD_CANCEL_DISABLE,&o);return (int32_t)o;}\n"
-    "void h100_cu_cancel_on(int32_t o){int t=0;pthread_setcancelstate((int)o,&t);}\n"
-    "int64_t h100_cu_pin_mod(int32_t mid,const char *p,void *s){(void)s;if(mid==4){int r=atomic_load(&g_pin4_rc);if(r<0)return r;}if(!p||!p[0])return 0;return (mid>=1&&mid<=4)?mid:-1;}\n"
-    "int32_t h100_cu_launch(int64_t t,const char *f,uint32_t a,uint32_t b,uint32_t c,uint32_t d,uint32_t e,uint32_t g,uint32_t sm,void *s,void *pp){\n"
-    "  (void)t;(void)a;(void)b;(void)c;(void)d;(void)e;(void)g;(void)sm;(void)s;\n"
-    "  if(f&&strcmp(f,\"k_fa3_sm90a_probe\")==0){int r=atomic_load(&g_probe_lrc);if(r<0)return r;if(pp){uint64_t ptr=*(uint64_t*)(*(void**)pp); if(ptr) *(int32_t*)(uintptr_t)ptr=1;}}\n"
-    "  atomic_fetch_add(&g_launches,1); return 0;\n}\n"
-    "void at_mock_set_sm(int m){atomic_store(&g_sm_maj,m);}\n"
-    "void at_mock_fail_sync(int v){atomic_store(&g_fail_sync,v);}\n"
-    "void at_mock_fail_dtoh(int v){atomic_store(&g_fail_dtoh,v);}\n"
-    "void at_mock_pin4_rc(int v){atomic_store(&g_pin4_rc,v);}\n"
-    "void at_mock_probe_lrc(int v){atomic_store(&g_probe_lrc,v);}\n"
-    "void at_mock_sync_after_dtoh(int v){atomic_store(&g_sync_after_dtoh,v);if(v){g_pend_dev=0;g_pend_host=NULL;g_pend_n=0;g_pend_active=0;g_pend_dev_freed=0;g_pend_host_freed=0;}}\n"
-    "void at_mock_sync_after_htod(int v){\n"
-    "  atomic_store(&g_sync_after_htod,v);\n"
-    "  if(v){g_htod_pend_dev=0;g_htod_pend_host=NULL;g_htod_pend_n=0;\n"
-    "        g_htod_pend_active=0;g_htod_pend_host_freed=0;}\n"
-    "}\n"
-    "void at_mock_htod_watch(const void *p,size_t n){\n"
-    "  g_watch_lo=p;g_watch_hi=p?((const uint8_t*)p+n):NULL;g_htod_caller_hits=0;\n"
-    "}\n"
-    "int at_mock_htod_caller_hits(void){return g_htod_caller_hits;}\n"
-    "int at_mock_htod_pend_active(void){return g_htod_pend_active;}\n"
-    "const void *at_mock_htod_pend_host(void){return g_htod_pend_host;}\n"
-    "int at_mock_htod_pend_host_freed(void){return g_htod_pend_host_freed;}\n"
-    "int at_mock_alloc_calls(void){return atomic_load(&g_alloc_calls);}\n"
-    "void at_mock_set_virt_huge(int v){atomic_store(&g_virt_huge,v);g_lay_saw_256=0;g_lay_saw_big=0;g_mm_saw_256=0;g_mm_saw_big=0;g_fp8_lay_256=0;g_fp8_lay_big=0;g_fp8_mm_256=0;g_fp8_mm_big=0;}\n"
-    "uint64_t at_mock_pend_dev(void){return g_pend_dev;}\n"
-    "void *at_mock_pend_host(void){return g_pend_host;}\n"
-    "int at_mock_pend_active(void){return g_pend_active;}\n"
-    "int at_mock_pend_dev_freed(void){return g_pend_dev_freed;}\n"
-    "int at_mock_pend_host_freed(void){return g_pend_host_freed;}\n"
-    "int at_mock_lay_saw_256(void){return g_lay_saw_256;}\n"
-    "int at_mock_lay_saw_big(void){return g_lay_saw_big;}\n"
-    "int at_mock_mm_saw_256(void){return g_mm_saw_256;}\n"
-    "int at_mock_mm_saw_big(void){return g_mm_saw_big;}\n"
-    "int at_mock_fp8_lay_256(void){return g_fp8_lay_256;}\n"
-    "int at_mock_fp8_lay_big(void){return g_fp8_lay_big;}\n"
-    "int at_mock_fp8_mm_256(void){return g_fp8_mm_256;}\n"
-    "int at_mock_fp8_mm_big(void){return g_fp8_mm_big;}\n"
-    "static int is_virt_ptr(uint64_t p){return g_virt_lo!=0 && p>=g_virt_lo && p<g_virt_hi;}\n"
-    "int at_mock_live_slab(void){return atomic_load(&g_live_slab);}\n"
-    "int at_mock_live_host(void){return atomic_load(&g_live_host);}\n"
-    "int at_mock_launches(void){return atomic_load(&g_launches);}\n"
-    "int at_mock_graphs(void){return atomic_load(&g_graphs);}\n"
-    "int at_mock_mm(void){return atomic_load(&g_mm);}\n"
-    "int cuInit(unsigned f){(void)f;return 0;}\n"
-    "int cuDeviceGet(int *d,int o){*d=o;return 0;}\n"
-    "int cuDeviceGetAttribute(int *v,int a,int d){(void)d;*v=(a==75)?atomic_load(&g_sm_maj):(a==76)?0:108;return 0;}\n"
-    "int cuDevicePrimaryCtxRetain(void **c,int d){(void)d;*c=(void*)0x2000;return 0;}\n"
-    "int cuDevicePrimaryCtxRelease_v2(int d){(void)d;return 0;}\n"
-    "int cuCtxGetCurrent(void **c){*c=NULL;return 0;}\n"
-    "int cuCtxPushCurrent_v2(void *c){(void)c;return 0;}\n"
-    "int cuCtxPopCurrent_v2(void **c){*c=NULL;return 0;}\n"
-    "int cuMemGetInfo_v2(size_t *f,size_t *t){size_t v=atomic_load(&g_virt_huge)?(1024ULL<<30):(80ULL<<30);*f=v;*t=v;return 0;}\n"
-    "int cuMemAlloc_v2(uint64_t *p,size_t n){\n"
-    "  atomic_fetch_add(&g_alloc_calls,1);\n"
-    "  if(atomic_load(&g_virt_huge)&&n>(1ULL<<28)){\n"
-    "    *p=0x4000000000ULL;g_virt_lo=*p;g_virt_hi=*p+n;\n"
-    "    atomic_fetch_add(&g_live_slab,1);return 0;\n"
-    "  }\n"
-    "  *p=(uint64_t)(uintptr_t)calloc(1,n?n:16);\n"
-    "  atomic_fetch_add(&g_live_slab,1);return 0;\n"
-    "}\n"
-    "int cuMemFree_v2(uint64_t p){if(p){if(g_pend_dev!=0&&p==g_pend_dev)g_pend_dev_freed++;atomic_fetch_sub(&g_live_slab,1);if(p==g_virt_lo){g_virt_lo=0;g_virt_hi=0;}else free((void*)(uintptr_t)p);}return 0;}\n"
-    "int cuMemAllocHost_v2(void **p,size_t n){*p=calloc(1,n?n:16);atomic_fetch_add(&g_live_host,1);return 0;}\n"
-    "int cuMemFreeHost(void *p){if(p){atomic_fetch_sub(&g_live_host,1);free(p);}return 0;}\n"
-    "int cuMemsetD8_v2(uint64_t p,unsigned char v,size_t n){if(!is_virt_ptr(p))memset((void*)(uintptr_t)p,v,n);return 0;}\n"
-    "int cuMemsetD8Async(uint64_t p,unsigned char v,size_t n,void *s){(void)s;if(!is_virt_ptr(p))memset((void*)(uintptr_t)p,v,n);return 0;}\n"
-    "int cuMemcpyHtoDAsync_v2(uint64_t d,const void *s,size_t n,void *st){\n"
-    "  (void)st;\n"
-    "  if(g_watch_lo&&n>0&&(uintptr_t)s+n>(uintptr_t)g_watch_lo&&(uintptr_t)s<(uintptr_t)g_watch_hi)\n"
-    "    g_htod_caller_hits++;\n"
-    "  if(atomic_load(&g_sync_after_htod)&&!g_htod_pend_active){\n"
-    "    g_htod_pend_dev=d;g_htod_pend_host=s;g_htod_pend_n=n;\n"
-    "    g_htod_pend_active=1;atomic_store(&g_fail_sync,1);return 0;\n"
-    "  }\n"
-    "  if(!is_virt_ptr(d))memcpy((void*)(uintptr_t)d,s,n);return 0;\n"
-    "}\n"
-    "int cuMemcpyDtoH_v2(void *d,uint64_t s,size_t n){if(is_virt_ptr(s))memset(d,0,n);else memcpy(d,(const void*)(uintptr_t)s,n);return 0;}\n"
-    "int cuMemcpyDtoHAsync_v2(void *d,uint64_t s,size_t n,void *st){(void)st;if(atomic_load(&g_fail_dtoh))return 700;if(atomic_load(&g_sync_after_dtoh)){g_pend_dev=s;g_pend_host=d;g_pend_n=n;g_pend_active=1;atomic_store(&g_fail_sync,1);return 0;}if(is_virt_ptr(s))memset(d,0,n);else memcpy(d,(const void*)(uintptr_t)s,n);return 0;}\n"
-    "int cuStreamCreate(void **s,unsigned f){(void)f;*s=calloc(1,8);return 0;}\n"
-    "int cuStreamDestroy_v2(void *s){free(s);return 0;}\n"
-    "int cuStreamSynchronize(void *s){\n"
-    "  (void)s;\n"
-    "  if(atomic_load(&g_fail_sync))return 700;\n"
-    "  if(g_pend_active){\n"
-    "    if(g_pend_dev_freed||g_pend_host_freed)return 700;\n"
-    "    memcpy(g_pend_host,(const void*)(uintptr_t)g_pend_dev,g_pend_n);\n"
-    "    g_pend_active=0;\n"
-    "  }\n"
-    "  if(g_htod_pend_active){\n"
-    "    if(g_htod_pend_host_freed)return 700;\n"
-    "    if(!is_virt_ptr(g_htod_pend_dev))\n"
-    "      memcpy((void*)(uintptr_t)g_htod_pend_dev,g_htod_pend_host,g_htod_pend_n);\n"
-    "    g_htod_pend_active=0;\n"
-    "  }\n"
-    "  return 0;\n"
-    "}\n"
-    "int cuStreamWaitEvent(void *s,void *e,unsigned f){(void)s;(void)e;(void)f;return 0;}\n"
-    "int cuStreamIsCapturing(void *s,int *o){(void)s;*o=0;return 0;}\n"
-    "int cuEventCreate(void **e,unsigned f){(void)f;*e=calloc(1,8);return 0;}\n"
-    "int cuEventDestroy_v2(void *e){free(e);return 0;}\n"
-    "int cuEventRecord(void *e,void *s){(void)e;(void)s;return 0;}\n"
-    "int cuEventSynchronize(void *e){(void)e;return 0;}\n"
-    "int cuEventElapsedTime(float *m,void *a,void *b){(void)a;(void)b;*m=1.25f;return 0;}\n"
-    "int cuStreamBeginCapture_v2(void *s,int m){(void)s;(void)m;return 0;}\n"
-    "int cuStreamEndCapture(void *s,void **g){(void)s;*g=calloc(1,8);return 0;}\n"
-    "int cuGraphDestroy(void *g){free(g);return 0;}\n"
-    "int cuGraphInstantiateWithFlags(void **ge,void *g,uint64_t f){(void)g;(void)f;*ge=calloc(1,8);atomic_fetch_add(&g_graphs,1);return 0;}\n"
-    "int cuGraphUpload(void *ge,void *s){(void)ge;(void)s;return 0;}\n"
-    "int cuGraphLaunch(void *ge,void *s){(void)ge;(void)s;return 0;}\n"
-    "int cuGraphExecDestroy(void *ge){free(ge);return 0;}\n"
-    "int cublasLtCreate(void **h){*h=calloc(1,8);return 0;}\n"
-    "int cublasLtDestroy(void *h){free(h);return 0;}\n"
-    "int cublasLtMatmulDescCreate(void **d,int c,int s){(void)c;(void)s;*d=calloc(1,8);return 0;}\n"
-    "int cublasLtMatmulDescSetAttribute(void *d,int a,const void *b,size_t s){(void)d;(void)a;(void)b;(void)s;return 0;}\n"
-    "int cublasLtMatmulDescDestroy(void *d){free(d);return 0;}\n"
-    "int cublasLtMatrixLayoutCreate(void **l,int dt,uint64_t r,uint64_t c,int64_t ld){MockLay *ml=(MockLay*)calloc(1,sizeof(MockLay));ml->r=r;ml->c=c;ml->ld=ld;ml->dt=dt;*l=ml;if(dt==14&&r==256ULL&&(c==1ULL||c==16ULL))g_lay_saw_256++;if(dt==14&&r==268435712ULL&&(c==1ULL||c==16ULL))g_lay_saw_big++;if(dt==28&&r==64ULL&&c==256ULL)g_fp8_lay_256++;if(dt==28&&r==64ULL&&c==268435712ULL)g_fp8_lay_big++;return 0;}\n"
-    "int cublasLtMatrixLayoutDestroy(void *l){free(l);return 0;}\n"
-    "int cublasLtMatmulPreferenceCreate(void **p){*p=calloc(1,8);return 0;}\n"
-    "int cublasLtMatmulPreferenceSetAttribute(void *p,int a,const void *b,size_t s){(void)p;(void)a;(void)b;(void)s;return 0;}\n"
-    "int cublasLtMatmulPreferenceDestroy(void *p){free(p);return 0;}\n"
-    "int cublasLtMatmulAlgoGetHeuristic(void *h,void *op,void *a,void *b,void *c,void *d,void *pr,int req,void *res,int *ret){\n"
-    "  (void)h;(void)op;(void)a;(void)b;(void)c;(void)d;(void)pr;(void)req;(void)res;*ret=1;return 0;}\n"
-    "int cublasLtMatmul(void *h,void *op,const void *al,const void *a,void *la,const void *b,void *lb,const void *be,\n"
-    "  const void *c,void *lc,void *d,void *ld,const void *algo,void *ws,size_t wsb,void *st){\n"
-    "  (void)h;(void)op;(void)al;(void)a;(void)b;(void)lb;(void)be;(void)c;(void)d;(void)ld;(void)algo;(void)ws;(void)wsb;(void)st;\n"
-    "  MockLay *ma=(MockLay*)la, *mc=(MockLay*)lc;\n"
-    "  if(ma&&ma->dt==14&&mc&&mc->r==256ULL&&(mc->c==1ULL||mc->c==16ULL))g_mm_saw_256++;\n"
-    "  if(ma&&ma->dt==14&&mc&&mc->r==268435712ULL&&(mc->c==1ULL||mc->c==16ULL))g_mm_saw_big++;\n"
-    "  if(ma&&ma->dt==28&&mc&&mc->r==256ULL&&mc->c==16ULL)g_fp8_mm_256++;\n"
-    "  if(ma&&ma->dt==28&&mc&&mc->r==268435712ULL&&mc->c==16ULL)g_fp8_mm_big++;\n"
-    "  atomic_fetch_add(&g_mm,1);return 0;}\n"))
+;; The compiler folds identifiers to lowercase. Keep the CUDA spelling at the ELF boundary.
+(def- cuda-symbols () -> (list str)
+  (list "cuInit" "cuDeviceGet" "cuDeviceGetAttribute" "cuDevicePrimaryCtxRetain"
+        "cuDevicePrimaryCtxRelease_v2" "cuCtxGetCurrent" "cuCtxPushCurrent_v2" "cuCtxPopCurrent_v2"
+        "cuMemGetInfo_v2" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemAllocHost_v2"
+        "cuMemFreeHost" "cuMemsetD8_v2" "cuMemsetD8Async" "cuMemcpyHtoDAsync_v2"
+        "cuMemcpyDtoH_v2" "cuMemcpyDtoHAsync_v2" "cuStreamCreate" "cuStreamDestroy_v2"
+        "cuStreamSynchronize" "cuStreamWaitEvent" "cuStreamIsCapturing" "cuEventCreate"
+        "cuEventDestroy_v2" "cuEventRecord" "cuEventSynchronize" "cuEventElapsedTime"
+        "cuStreamBeginCapture_v2" "cuStreamEndCapture" "cuGraphDestroy" "cuGraphInstantiateWithFlags"
+        "cuGraphUpload" "cuGraphLaunch" "cuGraphExecDestroy" "cublasLtCreate"
+        "cublasLtDestroy" "cublasLtMatmulDescCreate" "cublasLtMatmulDescSetAttribute" "cublasLtMatmulDescDestroy"
+        "cublasLtMatrixLayoutCreate" "cublasLtMatrixLayoutDestroy" "cublasLtMatmulPreferenceCreate" "cublasLtMatmulPreferenceSetAttribute"
+        "cublasLtMatmulPreferenceDestroy" "cublasLtMatmulAlgoGetHeuristic" "cublasLtMatmul"))
+
+;; Define just the signature companions for the four libc imports authorized by this fixture.
+(def- libc-signatures ((rows (list str)) (acc (list str))) -> (list str)
+  (if (null rows) (reverse acc)
+    (let ((name (car (sx/split-ws (car rows)))))
+      (libc-signatures (cdr rows)
+        (if (and name (or (string-eq-at name 0 "xa_leafsig_calloc_") (string-eq-at name 0 "xa_leafsig_free_")
+                             (string-eq-at name 0 "xa_leafsig_memcpy_") (string-eq-at name 0 "xa_leafsig_memset_")))
+          (cons (cat name " = 0;\n") acc) acc)))))
+
+;; Spell the driver exports and the engine's free wrapper as the native caller sees them.
+(def- cuda-aliases ((names (list str)) (acc str)) -> str
+  (if (null names) acc
+    (let ((name (car names)))
+      (cuda-aliases (cdr names) (cat acc name " = " (bytes-ascii-downcase name) ";\n")))))
+
+;; Compile the mock as verified native leaves and bind its C symbols when linking the DSO.
+(def- build-mock! ((alien str) (cc (list str)) (dir str) (so str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((obj (sh/path-join dir "train_mock_cuda.o")) (script (sh/path-join dir "train_mock_cuda.ld"))
+         (src "tests/ml/w16_pure_drivers/train_mock_cuda.als") (shim (sh/path-join dir "cancel.c"))
+         (cr (sh/exec-timeout 60 nil
+               (list alien "-O2" "--allow-static-mut" "--verify-ir" "--allow-extern-leaf"
+                     "calloc:2,free:1,memcpy:3,memset:3" "--out-obj" obj "--file" src) "")))
+    (check! (cat "build train_mock_cuda.o: " (at cr 2)) (fx= (at cr 0) 0))
+    (let* ((nr (sh/exec-timeout 30 nil (list "nm" "--format=posix" "--undefined-only" obj) ""))
+           (sigs (libc-signatures (sx/split-lines (at nr 1)) nil)))
+      (check! (cat "read mock libc imports: " (at nr 2)) (and (fx= (at nr 0) 0) (fx= (len sigs) 4)))
+      (write-file script
+        (cat (string-join sigs "") (cuda-aliases (cuda-symbols) "__wrap_free = train_wrap_free;\n"))))
+    ;; Keep the pthread ABI call on the native stack; Alien-S cannot pass a borrowed local buffer here.
+    (write-file shim
+      (cat "#include <stdint.h>\n#include <pthread.h>\n"
+           "int32_t h100_cu_cancel_off(void){int o=0;pthread_setcancelstate(PTHREAD_CANCEL_DISABLE,&o);return (int32_t)o;}\n"
+           "void h100_cu_cancel_on(int32_t o){int t=0;pthread_setcancelstate((int)o,&t);}\n"))
+    (let ((lk (sh/exec-timeout 60 nil
+                (append cc (list "-std=c11" "-O2" "-fPIC" "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack"
+                                 "-Wall" "-Wextra" "-Werror" shim obj script "-lpthread" "-o" so)) "")))
+      (check! (cat "build libat_mock_drv.so: " (at lk 2)) (fx= (at lk 0) 0)))))
 
 (def- abi-test-c-head () -> str
   (cat
@@ -262,6 +151,7 @@
     "extern int at_mock_mm_saw_256(void); extern int at_mock_mm_saw_big(void);\n"
     "extern int cuStreamSynchronize(void*);\n"
     "extern uint64_t at_mock_reg_canary(void); extern void at_mock_seed_slot0_gen(uint32_t);\n"
+    "extern void *h100_cu_reg_buf(void);\n"
     "extern int at_mock_live_slab(void); extern int at_mock_live_host(void);\n"
     "extern int at_mock_launches(void); extern int at_mock_graphs(void); extern int at_mock_mm(void);\n"
     "#define C(cond,msg) do{if(!(cond)){fprintf(stderr,\"ABI_FAIL: %s (line %d)\\n\",msg,__LINE__);return 1;}}while(0)\n"
@@ -287,6 +177,11 @@
     "  a->ok=(cap>0 && vs>0 && sy==AT_OK);\n"
     "  pthread_testcancel(); return NULL;\n}\n"
     "int main(void){\n"
+    "  C(at_mock_reg_canary()==0xCAFEBABE12345678ULL,\"canary before first registry access\");\n"
+    "  { unsigned char *guard=(unsigned char*)h100_cu_reg_buf()+8192;\n"
+    "    const uint64_t intact=0xCAFEBABE12345678ULL; memset(guard,0,sizeof(intact));\n"
+    "    (void)h100_cu_reg_buf(); C(at_mock_reg_canary()==0,\"registry access must not hide canary corruption\");\n"
+    "    memcpy(guard,&intact,sizeof(intact)); }\n"
     "  /* 1. Core Pretrain K=1 graph + weight load/dump round-trip + probe FSM */\n"
     "  AtConfig cfg; AtArenaPlan plan; AtEngine *eng=NULL;\n"
     "  fill_cfg(&cfg,AT_MODE_PRETRAIN,1,0,AT_CKPT_NONE,1,1,0);\n"
@@ -469,7 +364,6 @@
   (let* ((eng-o (sh/path-join dir "at_engine.o"))
          (leaves-o (sh/path-join dir "at_arena_leaves.o"))
          (drv-prod-o (sh/path-join dir "at_cu_drv_prod.o"))
-         (mock-c (sh/path-join dir "at_mock_drv.c"))
          (mock-so (sh/path-join dir "libat_mock_drv.so"))
          (so-p (sh/path-join dir "libalien_train_cuda.so"))
          (c-src (sh/path-join dir "test_abi.c"))
@@ -490,15 +384,12 @@
     (check! (cat "build at_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
     (check! (cat "build at_arena_leaves.o: " (at r1b 2)) (fx= (at r1b 0) 0))
     (check! (cat "build prod h100_cu_driver.c: " (at r1c 2)) (fx= (at r1c 0) 0))
-    (write-file mock-c (mock-drv-c-src))
-    (let* ((r-mk (sh/exec-timeout 60 nil
-                   (append cc (list "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" mock-c "-lpthread" "-o" mock-so)) ""))
-           (r-so (sh/exec-timeout 60 nil
+    (build-mock! alien cc dir mock-so)
+    (let* ((r-so (sh/exec-timeout 60 nil
                    (append cc (list "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_train_cuda.so"
                          "-Wl,--version-script=ext/ml/train/at_exports.map" "-Wl,--wrap=free"
                          eng-o leaves-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
                          "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" so-p)) "")))
-      (check! (cat "build libat_mock_drv.so: " (at r-mk 2)) (fx= (at r-mk 0) 0))
       (check! (cat "link libalien_train_cuda.so: " (at r-so 2)) (fx= (at r-so 0) 0))
       (let* ((r-nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-p) ""))
              (_ (check! (cat "nm failed (binutils required): rc=" (str (at r-nm 0)) " " (at r-nm 2)) (fx= (at r-nm 0) 0)))
