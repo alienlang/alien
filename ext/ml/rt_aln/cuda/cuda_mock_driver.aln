@@ -1,0 +1,380 @@
+;;; Strict, persistent CUDA/cuBLAS/NCCL test oracle. This is a normalized value API, not a DSO ABI.
+;;; Pass the returned state to the next call (including failures). Threads are explicit nonnegative IDs.
+;;; Out parameters become reply values, launch axes/arguments are vectors, and host pointers are virtual.
+;;; A legacy default stream is obtained with mockGetDefaultStream; zero is not a stream handle here.
+;;; cuCtxSetCurrent uses 'none to clear the top binding, and cuCtxGetCurrent returns 0 if unbound.
+;;; GEMM args: handle, transA, transB, m, n, k, alpha, A, B, beta, C, batch, compute.
+;;; A/B/C are #(address leading-dim element-stride CUDA-dtype). Non-batched calls use batch=1.
+;;; Kernel pointers are #(ptr address bytes [read|write|read-write]), defaulting to read-write.
+;;; Async work becomes visible when its timeline is drained. Kernel work is logged, not GPU execution;
+;;; the optional batch-copy kernel is emulated. cuBLAS and NCCL implement local mock math, not transport.
+;;; Unlike mock_libcuda.c, this oracle models cuDeviceCanAccessPeer, cuCtxEnablePeerAccess,
+;;; cuCtxDisablePeerAccess and cuMemcpyPeerAsync. Peer copies can stage without peer access.
+;;; cuEventRecordWithFlags supports EXTERNAL capture marks used by the distributed runtime.
+(module cuda_mock_driver
+  (import cuda_mock_driver_state :as st)
+  (import cuda_mock_driver_work :as w)
+  (import cuda_mock_driver_ptx :as ptx)
+  (import cuda_mock_driver_libs :as libs)
+  (import str :as strlib)
+  (export new-driver call configure inject-fail-at reply-state reply-code reply-value reply-error
+          call-count trace-log poison-code fatal-code?)
+
+  ;; Start a fresh immutable oracle with a base in [2^62, 2^64).
+  (def new-driver ((base int)) -> st/MockReply (st/new-state base))
+
+  ;; Every reply carries the new state, even on an error.
+  (def reply-state ((r st/MockReply)) -> st/MockState (st/mockreply-state r))
+
+  ;; Zero is success; otherwise use the diagnostic and the callee's status domain.
+  (def reply-code ((r st/MockReply)) -> int (st/mockreply-code r))
+
+  ;; Normalized out-value; nil on errors and on calls with no out-value.
+  (def reply-value ((r st/MockReply)) -> any (st/mockreply-value r))
+
+  ;; Human-readable failure reason, empty on success.
+  (def reply-error ((r st/MockReply)) -> str (st/mockreply-error r))
+
+  ;; Preserve the first fatal CUDA code, independent of the thread that raised it.
+  (def poison-code ((s st/MockState)) -> int (st/mockstate-poison s))
+
+  ;; Sticky CUDA codes poison the driver. Not-initialized (3) and no-context (201) do not.
+  (def fatal-code? ((c int)) -> bool
+    (or (= c 4) (= c 46) (= c 214) (= c 700) (= c 702) (= c 709) (= c 710)
+        (= c 714) (= c 715) (= c 716) (= c 717) (= c 718) (= c 719) (= c 803) (= c 810) (= c 911)))
+
+  ;; Public ordering log is chronological, interleaving calls and deferred work observations.
+  (def trace-log ((s st/MockState)) -> (list any) (reverse (st/mockstate-log s)))
+
+  ;; Driver symbol aliases share their accounting and injections.
+  (def- canonical ((op str)) -> str
+    (cond ((equal op "cuDevicePrimaryCtxRelease") "cuDevicePrimaryCtxRelease_v2")
+          ((equal op "cuCtxPushCurrent_v2") "cuCtxPushCurrent")
+          ((equal op "cuCtxPopCurrent_v2") "cuCtxPopCurrent")
+          ((equal op "cuStreamBeginCapture") "cuStreamBeginCapture_v2")
+          ((equal op "cuMemAlloc") "cuMemAlloc_v2")
+          ((equal op "cuMemcpyDtoHAsync") "cuMemcpyDtoHAsync_v2")
+          (t op)))
+
+  ;; A call contributes to the sweep after its name, arity and poison gate are checked.
+  (def call-count ((s st/MockState) (op str)) -> int
+    (if (equal op "*") (st/mockstate-total s) (get-or (st/mockstate-counts s) (canonical op) 0)))
+
+  ;; Catalog entries are (symbol arity family). The fixed-size search does not inspect driver state.
+  (def- catalog () -> (list any)
+    '(("cuInit" 1 device) ("cuDeviceGetCount" 0 device) ("cuDeviceGet" 1 device)
+      ("cuDeviceGetName" 2 device) ("cuDeviceGetAttribute" 2 device) ("cuDeviceCanAccessPeer" 2 device)
+      ("cuDevicePrimaryCtxRetain" 1 context) ("cuDevicePrimaryCtxRelease_v2" 1 context)
+      ("cuDevicePrimaryCtxGetState" 1 context) ("cuCtxGetCurrent" 0 context) ("cuCtxSetCurrent" 1 context)
+      ("cuCtxPushCurrent" 1 context) ("cuCtxPopCurrent" 0 context)
+      ("cuCtxGetDevice" 0 bound) ("cuCtxSynchronize" 0 bound)
+      ("cuCtxEnablePeerAccess" 2 peer) ("cuCtxDisablePeerAccess" 1 peer) ("cuMemcpyPeerAsync" 6 peer)
+      ("cuMemAlloc_v2" 1 alloc) ("cuMemFree_v2" 1 alloc) ("cuMemHostAlloc" 2 alloc) ("cuMemFreeHost" 1 alloc)
+      ("cuMemGetInfo_v2" 0 bound) ("mockGetDefaultStream" 0 bound)
+      ("mockHostWrite" 2 host) ("mockHostRead" 2 host)
+      ("cuMemcpyHtoD_v2" 3 memory) ("cuMemcpyDtoH_v2" 3 memory) ("cuMemcpyDtoD_v2" 3 memory)
+      ("cuMemcpyHtoDAsync_v2" 4 memory) ("cuMemcpyDtoHAsync_v2" 4 memory) ("cuMemcpyDtoDAsync_v2" 4 memory)
+      ("cuMemsetD8_v2" 3 memory) ("cuMemsetD16_v2" 3 memory) ("cuMemsetD32_v2" 3 memory)
+      ("cuMemsetD8Async" 4 memory) ("cuMemsetD16Async" 4 memory) ("cuMemsetD32Async" 4 memory)
+      ("cuStreamCreate" 1 stream) ("cuStreamDestroy_v2" 1 stream) ("cuStreamSynchronize" 1 stream) ("cuStreamQuery" 1 stream)
+      ("cuEventCreate" 1 event) ("cuEventDestroy_v2" 1 event) ("cuEventRecord" 2 event) ("cuEventRecordWithFlags" 3 event)
+      ("cuEventSynchronize" 1 event) ("cuEventQuery" 1 event) ("cuStreamWaitEvent" 3 event) ("cuEventElapsedTime" 2 event)
+      ("cuModuleLoadDataEx" 1 module) ("cuModuleGetFunction" 2 module) ("cuModuleUnload" 1 module)
+      ("cuFuncGetAttribute" 2 module) ("cuFuncSetAttribute" 3 module) ("cuLaunchKernel" 6 module)
+      ("cuThreadExchangeStreamCaptureMode" 1 capture-mode)
+      ("cuStreamBeginCapture_v2" 2 graph) ("cuStreamEndCapture" 1 graph) ("cuStreamIsCapturing" 1 graph)
+      ("cuGraphInstantiate" 1 graph) ("cuGraphInstantiateWithFlags" 2 graph) ("cuGraphLaunch" 2 graph)
+      ("cuGraphDestroy" 1 graph) ("cuGraphExecDestroy" 1 graph)
+      ("cuTensorMapEncodeTiled" 5 tensor)
+      ("cublasCreate_v2" 0 blas) ("cublasDestroy_v2" 1 blas) ("cublasSetMathMode" 2 blas) ("cublasSetStream_v2" 2 blas)
+      ("cublasSgemm_v2" 13 blas) ("cublasDgemm_v2" 13 blas) ("cublasSgemmStridedBatched" 13 blas)
+      ("cublasDgemmStridedBatched" 13 blas) ("cublasGemmEx" 13 blas) ("cublasGemmStridedBatchedEx" 13 blas)
+      ("ncclGetUniqueId" 0 nccl-meta) ("ncclGroupStart" 0 nccl-meta) ("ncclGroupEnd" 0 nccl-meta)
+      ("ncclCommInitRank" 3 nccl) ("ncclCommGetAsyncError" 1 nccl) ("ncclCommAbort" 1 nccl) ("ncclCommDestroy" 1 nccl)
+      ("ncclAllReduce" 7 nccl) ("ncclAllGather" 6 nccl) ("ncclReduceScatter" 7 nccl) ("ncclBroadcast" 7 nccl)
+      ("ncclSend" 6 nccl) ("ncclRecv" 6 nccl)))
+
+  ;; Only an exact spelling in the registry is accepted.
+  (def- signature ((op str) (xs (list any))) -> any
+    (cond ((null xs) nil) ((equal op (caar xs)) (cdar xs)) (t (signature op (cdr xs)))))
+
+  ;; Settings replace native environment/file hooks with explicitly versioned fixture state.
+  (def- setting-valid? ((name str) (v any)) -> bool
+    (cond ((or (equal name "fail-capture-node") (equal name "event-not-ready") (equal name "stream-busy")
+               (equal name "batch-copy") (equal name "batch-copy-fault") (equal name "nccl-sum-f32")
+               (equal name "fail-blas-math") (equal name "omit-dtod") (equal name "omit-dtod-async")
+               (equal name "fail-sync") (equal name "fail-dtoh") (equal name "fail-dtod-async")
+               (equal name "fail-cap-query") (equal name "fail-stream-create")) (or (null v) (eq v t)))
+          ((equal name "devices") (and (st/u32? v) (<= v 1024)))
+          ((or (equal name "cc-major") (equal name "cc-minor") (equal name "sm-count")) (st/u32? v))
+          ((equal name "static-smem") (or (null v) (and (st/u32? v) (<= v 232448))))
+          ((equal name "stuck-end-code") (and (st/u32? v) (<= v 2147483647)))
+          ((or (equal name "allocation-limit") (equal name "vram-free") (equal name "math-budget")
+               (equal name "abort-graph-launch") (equal name "fail-sync-after")) (and (st/natural? v) (< v (st/u64-end))))
+          (t nil)))
+
+  ;; Set a pure fixture option, or return a diagnostic rather than ignoring misspellings.
+  (def configure ((s st/MockState) (name str) (value any)) -> st/MockReply
+    (if (not (setting-valid? name value)) (st/fail s 1 (cat "unknown setting or invalid setting value: " name))
+      (let ((m (st/mockstate-settings s)))
+        (st/ok (st/mockstate-with-settings s (if (null value) (del m name) (put m name value))) nil))))
+
+  ;; Per-symbol and global schedules coexist without scanning a list of faults on each call.
+  (def- fault-key ((op str) (n int)) -> str (cat op ":" (str n)))
+
+  ;; Schedule an error relative to this snapshot. Defaults are expressed explicitly with 'keep;
+  ;; 'remove models a failed pop/destroy where the underlying driver did retire the resource.
+  (def inject-fail-at ((s st/MockState) (selector str) (nth int) (code int) (mode sym)) -> st/MockReply
+    (let* ((name (canonical selector)) (sig (signature name (catalog)))
+           (k (fault-key name (+ (call-count s name) nth))) (m (st/mockstate-faults s)))
+      (cond ((not (or (equal name "*") (and sig (not (eq (cadr sig) 'host))))) (st/fail s 1 "unknown fault selector"))
+            ((or (<= nth 0) (<= code 0) (> code 2147483647)) (st/fail s 1 "fault needs a positive ordinal and status"))
+            ((not (or (eq mode 'keep)
+                      (and (eq mode 'remove) (or (equal name "cuCtxPopCurrent") (equal name "cuEventDestroy_v2")))))
+             (st/fail s 1 "invalid fault mode (remove is only for context pop and event destroy)"))
+            ((has m k) (st/fail s 1 "a fault is already scheduled for that call"))
+            (t (st/ok (st/mockstate-with-faults s (put m k (cons code mode))) nil)))))
+
+  ;; Device 0 is a valid ordinal; only resource handles and pointers exclude zero.
+  (def- device? ((s st/MockState) (dev any)) -> bool
+    (and (st/natural? dev) (< dev (st/option s "devices" 4))))
+
+  ;; True after a successful cuInit has marked the driver initialized.
+  (def- initialized? ((s st/MockState)) -> bool (if (st/option s "initialized" nil) t nil))
+
+  ;; Simulate immutable device metadata from test options.
+  (def- device-op ((s st/MockState) (op str) (a (vec any))) -> st/MockReply
+    (cond ((equal op "cuInit")
+           (if (equal (at a 0) 0) (st/ok (st/mockstate-with-settings s (put (st/mockstate-settings s) "initialized" t)) nil)
+             (st/fail s 1 "cuInit requires zero flags")))
+          ((equal op "cuDeviceGetCount") (st/ok s (st/option s "devices" 4)))
+          ((equal op "cuDeviceGetAttribute")
+           (let ((attr (at a 0)) (d (at a 1)))
+             (if (not (and (st/u32? attr) (device? s d))) (st/fail s 1 "invalid device or attribute")
+               (st/ok s (cond ((= attr 75) (st/option s "cc-major" 8)) ((= attr 76) (st/option s "cc-minor" 0))
+                              ((= attr 16) (st/option s "sm-count" 108)) ((= attr 8) 49152)
+                              ((= attr 97) (ptx/optin-smem s)) (t 0))))))
+          ((not (device? s (at a 0))) (st/fail s 101 "invalid CUDA device ordinal"))
+          ((equal op "cuDeviceGetName")
+           (let ((n (at a 1)) (name "Mock-A100-SXM4-80GB"))
+             (if (and (st/u32? n) (> n 0)) (st/ok s (if (> n (len name)) name (sub name 0 (fx- n 1))))
+               (st/fail s 1 "invalid device-name buffer size"))))
+          ((equal op "cuDeviceCanAccessPeer")
+           (if (device? s (at a 1)) (st/ok s (if (= (at a 0) (at a 1)) 0 1)) (st/fail s 101 "invalid peer device ordinal")))
+          (t (st/ok s (at a 0)))))
+
+  ;; Update one stack and its exact binding counts. Replace, push and pop differ intentionally.
+  (def- stack-step ((s st/MockState) (thread int) (pop bool) (push bool) (id int)) -> st/MockReply
+    (let* ((m (st/mockstate-stacks s)) (k (st/key thread)) (xs (get m k)) (prev (st/current s thread))
+           (tail (if push xs (cdr xs))) (next (if (or pop (= id 0)) tail (cons id tail)))
+           (u (st/adjust-bound s (if push 0 prev) -1)) (v (st/adjust-bound u id 1)))
+      (st/ok (st/mockstate-with-stacks v (if (null next) (del m k) (put m k next))) (if pop prev nil))))
+
+  ;; A failed pop may leave the stack unchanged or remove exactly its top slot.
+  (def- pop-context ((s st/MockState) (thread int)) -> st/MockReply
+    (if (= (st/current s thread) 0) (st/fail s 401 "context stack is empty") (stack-step s thread t nil 0)))
+
+  ;; Retain creates a primary context and its nonzero legacy stream atomically.
+  (def- retain-primary ((s st/MockState) (d int) (ctx int)) -> st/MockReply
+    (if (not (= ctx 0))
+      (let ((c (st/object-data s ctx 'context 0))) (st/ok (st/update-object s ctx (put c 1 (+ (at c 1) 1))) ctx))
+      (let* ((r (st/make-object s 'context 0 (vec d 1 0))) (id (st/mockreply-value r)))
+        (if (not (= (st/mockreply-code r) 0)) r
+          (let* ((q (w/new-stream (st/mockreply-state r) id 0 t)) (ns (st/mockreply-state q)))
+            (if (not (= (st/mockreply-code q) 0)) (st/fail s (st/mockreply-code q) (st/mockreply-error q))
+              (st/ok (st/mockstate-with-primary (st/update-object ns id (vec d 1 (st/mockreply-value q)))
+                       (put (st/mockstate-primary s) (st/key d) id)) id)))))))
+
+  ;; Reject last release while any binding, allocation, capture or object is still owned.
+  (def- release-primary ((s st/MockState) (d int) (ctx int)) -> st/MockReply
+    (let ((c (st/object-data s ctx 'context 0)))
+      (cond ((not c) (st/fail s 1 "device primary context is not retained"))
+            ((> (at c 1) 1) (st/ok (st/update-object s ctx (put c 1 (- (at c 1) 1))) nil))
+            ((or (> (st/bound-count s ctx) 0) (st/busy? s ctx) (> (st/map-number (st/mockstate-owners s) ctx) 1))
+             (st/fail s 401 "primary context still owns bindings, work or live resources"))
+            (t (st/ok (st/mockstate-with-primary (st/retire-object (w/drop-stream s ctx (at c 2)) ctx)
+                        (del (st/mockstate-primary s) (st/key d))) nil)))))
+
+  ;; Thread stack operations and process-wide primary context references.
+  (def- context-op ((s st/MockState) (thread int) (op str) (a (vec any))) -> st/MockReply
+    (cond ((equal op "cuCtxGetCurrent") (st/ok s (st/current s thread)))
+          ((equal op "cuCtxPopCurrent") (pop-context s thread))
+          ((or (equal op "cuCtxSetCurrent") (equal op "cuCtxPushCurrent"))
+           (let ((id (at a 0)) (push (equal op "cuCtxPushCurrent")))
+             (cond ((and (not push) (eq id 'none)) (stack-step s thread nil nil 0))
+                   ((not (st/object s id 'context 0)) (st/fail s 1 "zero, dead or invalid context handle"))
+                   (t (stack-step s thread nil push id)))))
+          (t (let ((d (at a 0)))
+               (if (not (device? s d)) (st/fail s 101 "invalid CUDA device ordinal")
+                 (let ((id (st/map-number (st/mockstate-primary s) d)))
+                   (cond ((equal op "cuDevicePrimaryCtxRetain") (retain-primary s d id))
+                         ((equal op "cuDevicePrimaryCtxGetState") (st/ok s (vec 0 (not (= 0 id)))))
+                         (t (release-primary s d id)))))))))
+
+  ;; CUDA Driver API: cuMemcpyPeerAsync "Copies device memory between two contexts asynchronously."
+  ;; The multi-GPU guide says enabling peer access means copies "no longer need to be staged through the host".
+  (def- peer-copy ((s st/MockState) (ctx int) (a (vec any))) -> st/MockReply
+    (let* ((dst (at a 0)) (dst-ctx (at a 1)) (src (at a 2)) (src-ctx (at a 3)) (n (at a 4)) (stream (at a 5))
+           (dst-data (st/object-data s dst-ctx 'context 0)) (src-data (st/object-data s src-ctx 'context 0)))
+      (cond ((not (and dst-data src-data)) (st/fail s 1 "invalid peer context"))
+            ((not (w/live-stream s ctx stream)) (st/fail s 1 "zero, dead or foreign stream handle"))
+            ((not (equal "" (st/range-error s dst-ctx dst n 'device)))
+             (st/fail s 1 (cat "peer destination: " (st/range-error s dst-ctx dst n 'device))))
+            ((not (equal "" (st/range-error s src-ctx src n 'device)))
+             (st/fail s 1 (cat "peer source: " (st/range-error s src-ctx src n 'device))))
+            (t (w/submit s ctx stream (w/make-node 'copy dst src n (w/refs-for s (list dst src) nil) nil))))))
+
+  ;; Peer enable is directional. Its repeated status 704 is not part of the fatal set.
+  (def- peer-op ((s st/MockState) (ctx int) (op str) (a (vec any))) -> st/MockReply
+    (if (equal op "cuMemcpyPeerAsync") (peer-copy s ctx a)
+      (let* ((id (at a 0)) (enable (equal op "cuCtxEnablePeerAccess"))
+             (peer-data (st/object-data s id 'context 0))
+             (same-device (if peer-data (= (at (st/object-data s ctx 'context 0) 0) (at peer-data 0)) t))
+             (k (cat "peer:" (st/key ctx) ":" (str id))) (m (st/mockstate-settings s)))
+        (cond ((or (not peer-data) (= id ctx)) (st/fail s 1 "invalid peer context"))
+              (same-device (st/fail s 1 "peer contexts must be on different devices"))
+              ((and enable (not (equal (at a 1) 0))) (st/fail s 1 "peer access requires zero flags"))
+              ((and enable (has m k)) (st/fail s 704 "peer access already enabled"))
+              ((and (not enable) (not (has m k))) (st/fail s 705 "peer access not enabled"))
+              (t (st/ok (st/mockstate-with-settings s (if enable (put m k t) (del m k))) nil))))))
+
+  ;; Handle zero deliberately differs from flag zero and device ordinal zero.
+  (def- alloc-op ((s st/MockState) (ctx int) (thread int) (op str) (a (vec any))) -> st/MockReply
+    (or (w/capture-gate s ctx thread 0 'unsafe (cat op " forbidden during capture"))
+        (cond ((equal op "cuMemAlloc_v2") (st/allocate s ctx (at a 0) 'device))
+              ((equal op "cuMemFree_v2") (st/release-memory s ctx (at a 0) 'device))
+              ((equal op "cuMemFreeHost") (st/release-memory s ctx (at a 0) 'host))
+              ((or (not (st/u32? (at a 1))) (> (at a 1) 7)) (st/fail s 1 "invalid pinned-host allocation flags"))
+              (t (st/allocate s ctx (at a 0) 'host)))))
+
+  ;; Check each tensor axis; global dimensions use the full unsigned wire width.
+  (def- positive-vector? ((v any) (n int) (limit int) (i i64)) -> bool
+    (and (vecp v) (= n (len v))
+         (or (= i n) (let ((x (at v i))) (and (st/address? x) (<= x limit) (positive-vector? v n limit (fx+ i 1)))))))
+
+  ;; Every box axis is a bounded tile extent in [1, 256].
+  (def- box-vector? ((v any) (n int) (i i64)) -> bool
+    (and (vecp v) (= n (len v))
+         (or (= i n) (let ((x (at v i))) (and (st/u32? x) (>= x 1) (<= x 256) (box-vector? v n (fx+ i 1)))))))
+
+  ;; Every element stride is a bounded unit in [1, 8].
+  (def- stride-vector? ((v any) (n int) (i i64)) -> bool
+    (and (vecp v) (= n (len v))
+         (or (= i n) (let ((x (at v i))) (and (st/u32? x) (>= x 1) (<= x 8) (stride-vector? v n (fx+ i 1)))))))
+
+  ;; Exact product of global extents for the full tensor footprint.
+  (def- vector-product ((v (vec any)) (i i64) (acc int)) -> int
+    (if (= i (len v)) acc (vector-product v (fx+ i 1) (* acc (at v i)))))
+
+  ;; CUDA Driver API: boxDim "must be non-zero and less than or equal to 256."
+  ;; The bounds are independent of globalDim; out-of-bounds elements use the fill mode.
+  (def- tensor-op ((s st/MockState) (ctx int) (a (vec any))) -> st/MockReply
+    (let* ((rank (at a 0)) (addr (at a 1)) (why (st/range-error s ctx addr 1 'device)))
+      (cond ((not (equal why "")) (st/fail s 1 why))
+            ((not (and (st/u32? rank) (>= rank 1) (<= rank 5) (= (mod addr 16) 0)
+                       (positive-vector? (at a 2) rank 4294967296 0)
+                       (box-vector? (at a 3) rank 0)
+                       (stride-vector? (at a 4) rank 0))) (st/fail s 1 "invalid tensor-map rank, address alignment or dimensions"))
+            ((not (equal "" (st/range-error s ctx addr (vector-product (at a 2) 0 1) 'device)))
+             (st/fail s 1 (cat "tensor-map global dimensions: " (st/range-error s ctx addr (vector-product (at a 2) 0 1) 'device))))
+            (t (st/ok s (strlib/repeat (bytes-byte 0) 128))))))
+
+  ;; The exchange changes only the calling thread's capture interaction mode.
+  (def- capture-mode ((s st/MockState) (thread int) (mode any)) -> st/MockReply
+    (if (not (and (st/u32? mode) (<= mode 2))) (st/fail s 1 "invalid thread capture mode")
+      (let ((m (st/mockstate-modes s)))
+        (st/ok (st/mockstate-with-modes s (put m (st/key thread) mode)) (st/map-number m thread)))))
+
+  ;; Optional native exports can be disabled to exercise capability fallback paths.
+  (def- memory-dispatch ((s st/MockState) (ctx int) (thread int) (op str) (a (vec any))) -> st/MockReply
+    (cond ((or (and (equal op "cuMemcpyDtoD_v2") (st/option s "omit-dtod" nil))
+               (and (equal op "cuMemcpyDtoDAsync_v2") (st/option s "omit-dtod-async" nil)))
+           (st/fail s 801 "optional device-to-device copy export is disabled"))
+          (t (w/memory-op s ctx thread op a))))
+
+  ;; Dispatch only after catalog validation; uninitialized driver calls return 3.
+  (def- dispatch ((s st/MockState) (thread int) (family sym) (op str) (a (vec any))) -> st/MockReply
+    (let ((ctx (st/current s thread)))
+      (cond ((and (not (eq family 'host)) (not (equal op "cuInit")) (not (initialized? s)))
+             (st/fail s 3 "driver not initialized"))
+            ((eq family 'device) (device-op s op a))
+            ((eq family 'context) (context-op s thread op a))
+            ((eq family 'capture-mode) (capture-mode s thread (at a 0)))
+            ((eq family 'nccl-meta) (libs/nccl-op s ctx thread op a))
+            ((not (st/owner? s ctx))
+             (st/fail s (cond ((eq family 'nccl) 4) ((eq family 'blas) 1) ((eq family 'host) 1) (t 201))
+               "no live CUDA context bound on this thread"))
+            ((eq family 'alloc) (alloc-op s ctx thread op a))
+            ((eq family 'host) (w/host-op s ctx op a))
+            ((eq family 'memory) (memory-dispatch s ctx thread op a))
+            ((eq family 'stream) (w/stream-op s ctx thread op a))
+            ((eq family 'event)
+             (if (and (equal op "cuStreamWaitEvent") (not (equal (at a 2) 0))) (st/fail s 1 "stream wait requires zero flags")
+               (w/event-op s ctx thread op a)))
+            ((eq family 'module) (ptx/module-op s ctx thread op a))
+            ((eq family 'tensor) (tensor-op s ctx a))
+            ((eq family 'peer) (peer-op s ctx op a))
+            ((eq family 'blas) (libs/blas-op s ctx op a))
+            ((eq family 'nccl) (libs/nccl-op s ctx thread op a))
+            ((eq family 'graph)
+             (if (equal op "cuGraphInstantiate") (w/graph-op s ctx thread "cuGraphInstantiateWithFlags" (vec (at a 0) 0))
+               (w/graph-op s ctx thread op a)))
+            ((equal op "cuCtxGetDevice") (st/ok s (at (st/object-data s ctx 'context 0) 0)))
+            ((equal op "cuCtxSynchronize")
+             (or (w/capture-gate s ctx thread 0 'ctx-sync "context synchronization forbidden during capture")
+                 (st/ok (w/finish-all s ctx) nil)))
+            ((equal op "mockGetDefaultStream") (st/ok s (w/default-stream s ctx)))
+            (t (let ((n (st/option s "vram-free" 0))) (st/ok s (vec n n)))))))
+
+  ;; CUDA errors must not masquerade as cuBLAS/NCCL codes or affect mock-only calls.
+  (def- driver-call? ((op str)) -> bool
+    (and (strlib/starts-with op "cu") (not (strlib/starts-with op "cublas"))))
+
+  ;; Persistent environment-style hooks, in addition to the programmable one-shot schedule.
+  (def- configured-fault ((s st/MockState) (op str)) -> int
+    (cond ((equal op "cuStreamEndCapture") (st/option s "stuck-end-code" 0))
+          ((and (equal op "cuStreamCreate") (st/option s "fail-stream-create" nil)) 2)
+          ((and (equal op "cuMemcpyDtoH_v2") (st/option s "fail-dtoh" nil)) 1)
+          ((and (equal op "cuMemcpyDtoDAsync_v2") (st/option s "fail-dtod-async" nil)) 1)
+          ((and (equal op "cuStreamIsCapturing") (st/option s "fail-cap-query" nil)) 1)
+          ((and (st/option s "fail-sync" nil) (or (equal op "cuStreamSynchronize") (equal op "cuCtxSynchronize")
+                                                 (equal op "cuStreamQuery") (equal op "cuEventQuery"))) 1)
+          (t 0)))
+
+  ;; A due wildcard enters a FIFO, retaining its place ahead of later wildcards when an exact fault wins.
+  (def- counted-call ((s st/MockState) (thread int) (family sym) (op str) (a (vec any))) -> st/MockReply
+    (let* ((n (+ 1 (call-count s op)))
+           (total (+ 1 (call-count s "*")))
+           (pk (fault-key op n))
+           (gk (fault-key "*" total))
+           (f (st/mockstate-faults s))
+           (per-op (get f pk))
+           (global (get f gk)) (older (st/mockstate-due-faults s))
+           (due (if global (append older (list global)) older))
+           (rule (or per-op (car due)))
+           (remain (if per-op (del f pk) f))
+           (next (st/mockstate-with-due-faults (st/mockstate-with-faults s (if global (del remain gk) remain))
+                   (if per-op due (cdr due))))
+           (ns (st/mockstate-with-log (st/mockstate-with-total
+                 (st/mockstate-with-counts next (put (st/mockstate-counts s) op n)) total)
+                 (cons (vec 'call thread op total) (st/mockstate-log s))))
+           (lasting (and (= (poison-code s) 0) (driver-call? op) (st/option s "batch-copy-fault-pending" nil)))
+           (code (cond (lasting 700) (rule (car rule)) (t (configured-fault ns op)))))
+      (if (= code 0) (dispatch ns thread family op a)
+        (let ((after (if (and (not lasting) rule (eq (cdr rule) 'remove)) (reply-state (dispatch ns thread family op a)) ns)))
+          (st/fail after code (cat "injected " op " failure (status " (str code) ")"))))))
+
+  ;; Validate the request without indexing malformed arguments. Only context pop can unwind
+  ;; after poison, and a subsequent fatal error cannot replace the first poison code.
+  (def call ((s st/MockState) (thread int) (requested str) (args any)) -> st/MockReply
+    (let* ((op (canonical requested)) (sig (signature op (catalog))) (poison (poison-code s)))
+      (cond ((not (st/natural? thread)) (st/fail s 1 "thread ID must be nonnegative"))
+            ((not sig) (st/fail s 1 (cat "unknown mock driver operation: " requested)))
+            ((or (not (vecp args)) (not (= (len args) (car sig))))
+             (st/fail s 1 (cat "wrong argument count for " requested ": expected " (str (car sig)))))
+            ((eq (cadr sig) 'host) (dispatch s thread 'host op args))
+            ((and (not (= poison 0)) (not (equal op "cuCtxPopCurrent")))
+             (st/fail s poison (cat "driver poisoned by CUDA status " (str poison) ": refusing " requested)))
+            (t (let ((r (counted-call s thread (cadr sig) op args)))
+                 (if (and (= poison 0) (driver-call? op) (fatal-code? (reply-code r)))
+                   (st/fail (st/mockstate-with-poison (reply-state r) (reply-code r)) (reply-code r) (reply-error r)) r)))))))

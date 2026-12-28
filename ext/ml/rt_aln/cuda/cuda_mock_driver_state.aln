@@ -1,0 +1,262 @@
+;;; Pure state and exact address space for the protocol oracle. No native addresses are dereferenced.
+(module cuda_mock_driver_state
+  (export MockState MockReply mockreply-state mockreply-code mockreply-value mockreply-error
+          mockstate-poison mockstate-capture mockstate-stacks mockstate-modes mockstate-primary
+          mockstate-pending mockstate-pins mockstate-owners mockstate-log mockstate-counts
+          mockstate-faults mockstate-settings mockstate-total mockstate-syncs mockstate-stream-sets mockstate-accesses mockstate-due-faults
+          mockstate-with-poison mockstate-with-capture mockstate-with-stacks mockstate-with-modes
+          mockstate-with-primary mockstate-with-pending mockstate-with-pins mockstate-with-owners
+          mockstate-with-log mockstate-with-counts mockstate-with-faults mockstate-with-settings
+          mockstate-with-syncs mockstate-with-total mockstate-with-stream-sets mockstate-with-accesses mockstate-with-due-faults
+          MockObject mockobject-owner mockobject-data
+          u64-end address? u32? natural? imax imin key map-number bump-number
+          ok fail new-state option object object-data make-object update-object retire-object
+          current owner? busy? bound-count adjust-bound
+          allocation-base allocation-address? range-error allocate release-memory memory-size memory-kind memory-owner
+          read-memory write-memory fill-memory copy-memory repeat-memory)
+
+  ;; Hash tables use exact decimal keys, including the unsigned half above bit 63.
+  (struct MockState (next-handle int) (next-address int) (objects map) (memory map) (ranges map)
+                    (stacks map) (modes map) (primary map) (pending map) (pins map) (owners map)
+                    (capture map) (poison int) (total int) (syncs int)
+                    (settings map) (counts map) (faults map) (stream-sets map) (log (list any))
+                    (accesses map) (due-faults (list any)))
+
+  ;; Always carry the resulting state, even on a fault with a deliberate side effect.
+  (struct MockReply (state MockState) (code int) (value any) (error str))
+
+  ;; Resource IDs never recycle. Kind and owner checks precede data access.
+  (struct MockObject (kind sym) (owner int) (data any))
+
+  ;; Unwritten bytes are zero. Writes are sparse, immutable snapshots (newest first).
+  (struct MockMemory (kind sym) (owner int) (size int) (writes (list any)))
+
+  ;; Unsigned exclusive endpoint. General integer arithmetic is intentional throughout.
+  (def u64-end () -> int 18446744073709551616)
+
+  ;; Positive, representable simulated address or handle.
+  (def address? ((x any)) -> bool (and (integerp x) (> x 0) (< x (u64-end))))
+
+  ;; Driver dimensions, flags and element values use their unsigned wire range.
+  (def u32? ((x any)) -> bool (and (integerp x) (>= x 0) (< x 4294967296)))
+
+  ;; Exact nonnegative integer, with no implicit fixnum conversion.
+  (def natural? ((x any)) -> bool (and (integerp x) (>= x 0)))
+
+  ;; Exact integer maximum.
+  (def imax ((a int) (b int)) -> int (if (> a b) a b))
+
+  ;; Exact integer minimum.
+  (def imin ((a int) (b int)) -> int (if (< a b) a b))
+
+  ;; String keys avoid narrowing or truncating BigInt resource IDs.
+  (def key ((x int)) -> str (str x))
+
+  ;; Read a sparse integer-keyed counter.
+  (def map-number ((m map) (id int)) -> int (get-or m (key id) 0))
+
+  ;; Drop zero counts so a drained table has no stale membership.
+  (def bump-number ((m map) (id int) (by int)) -> map
+    (let ((n (+ (map-number m id) by)))
+      (if (= n 0) (del m (key id)) (put m (key id) n))))
+
+  ;; Zero code marks a successful normalized driver result.
+  (def ok ((s MockState) (val any)) -> MockReply (make-mockreply s 0 val ""))
+
+  ;; Fail without fabricating an output handle.
+  (def fail ((s MockState) (code int) (msg str)) -> MockReply (make-mockreply s code nil msg))
+
+  ;; Validate the configurable address base without ever narrowing it to signed 64 bits.
+  (def new-state ((base int)) -> MockReply
+    (let ((s (make-mockstate 9223372036854775808 base (make-map) (make-map) (make-map)
+                        (make-map) (make-map) (make-map) (make-map) (make-map) (make-map)
+                        (make-map) 0 0 0 (make-map) (make-map) (make-map) (make-map) nil (make-map) nil)))
+      (if (and (>= base 4611686018427387904) (< base (u64-end)))
+        (ok s nil)
+        (fail (mockstate-with-next-address s (u64-end)) 1 "bad address base: expected [2^62, 2^64)"))))
+
+  ;; Configuration is ordinary data, never a callback or environment lookup.
+  (def option ((s MockState) (name str) (fallback any)) -> any
+    (get-or (mockstate-settings s) name fallback))
+
+  ;; Only a live handle of the expected kind, owned by the given context, qualifies.
+  (def object ((s MockState) (id any) (kind sym) (owner int)) -> any
+    (let ((o (if (address? id) (get (mockstate-objects s) (key id)) nil)))
+      (and o (eq (mockobject-kind o) kind)
+           (or (= owner 0) (= owner (mockobject-owner o))) o)))
+
+  ;; Unwrap a kind-checked object without exposing its table representation.
+  (def object-data ((s MockState) (id any) (kind sym) (owner int)) -> any
+    (let ((o (object s id kind owner))) (if o (mockobject-data o) nil)))
+
+  ;; All user-owned objects participate in last-primary-release checking.
+  (def make-object ((s MockState) (kind sym) (owner int) (data any)) -> MockReply
+    (let ((id (mockstate-next-handle s)))
+      (if (not (address? id))
+        (fail s 2 "handle space exhausted")
+        (ok (mockstate-with-owners
+              (mockstate-with-objects (mockstate-with-next-handle s (+ id 1))
+                (put (mockstate-objects s) (key id) (make-mockobject kind owner data)))
+              (if (= owner 0) (mockstate-owners s) (bump-number (mockstate-owners s) owner 1))) id))))
+
+  ;; Change only the payload of a live resource.
+  (def update-object ((s MockState) (id int) (data any)) -> MockState
+    (let ((o (get (mockstate-objects s) (key id))))
+      (mockstate-with-objects s (put (mockstate-objects s) (key id) (mockobject-with-data o data)))))
+
+  ;; Internal deletion after the caller checks lifetime, ownership and pins.
+  (def retire-object ((s MockState) (id int)) -> MockState
+    (let ((o (get (mockstate-objects s) (key id))))
+      (if (not o) s
+        (let ((owner (mockobject-owner o)))
+          (mockstate-with-owners
+            (mockstate-with-objects s (del (mockstate-objects s) (key id)))
+            (if (= owner 0) (mockstate-owners s) (bump-number (mockstate-owners s) owner -1)))))))
+
+  ;; Current context ID or 0 when the logical thread has an empty stack.
+  (def current ((s MockState) (thread int)) -> int
+    (let ((stack (get (mockstate-stacks s) (key thread)))) (if stack (car stack) 0)))
+
+  ;; Check a real binding, not merely an integer present on a stale stack.
+  (def owner? ((s MockState) (ctx int)) -> bool (if (object s ctx 'context 0) t nil))
+
+  ;; Pending work includes destroyed streams whose queues have been orphaned.
+  (def busy? ((s MockState) (ctx int)) -> bool (> (map-number (mockstate-pending s) ctx) 0))
+
+  ;; Context binds count all stack slots, including ones underneath the top.
+  (def bound-count ((s MockState) (ctx int)) -> int
+    (map-number (mockstate-owners s) (- 0 ctx)))
+
+  ;; A negative key namespace keeps logical stack slots apart from resources.
+  (def adjust-bound ((s MockState) (ctx int) (delta int)) -> MockState
+    (if (= ctx 0) s (mockstate-with-owners s (bump-number (mockstate-owners s) (- 0 ctx) delta))))
+
+  ;; Cover a range with maximal disjoint binary prefixes. The implicit tree is 64 levels deep,
+  ;; so insertion and point lookup are bounded independently of bytes and allocation count.
+  (def- index-span ((m map) (lo int) (hi int) (start int) (width int) (node int) (base int)) -> map
+    (cond
+      ((or (<= hi start) (>= lo (+ start width))) m)
+      ((and (<= lo start) (>= hi (+ start width)))
+       (put m (key node) base))
+      (t (let ((half (/ width 2)) (left (* node 2)))
+           (index-span (index-span m lo hi start half left base)
+             lo hi (+ start half) half (+ left 1) base)))))
+
+  ;; Walk from a point's leaf to its covering prefix, at most 65 probes.
+  (def- lookup-span ((m map) (node int)) -> int
+    (if (= node 0) 0
+      (let ((base (get m (key node)))) (if base base (lookup-span m (/ node 2))))))
+
+  ;; The index retains non-recycled address spans, including freed allocations.
+  (def- issued-base ((s MockState) (p any)) -> int
+    (if (and (address? p) (>= p 4611686018427387904) (< p (mockstate-next-address s)))
+      (lookup-span (mockstate-ranges s) (+ (u64-end) p)) 0))
+
+  ;; Recognize raw addresses without confusing unrelated integer constants with pointers.
+  (def allocation-address? ((s MockState) (p any)) -> bool (not (= (issued-base s p) 0)))
+
+  ;; Exact bases are fast; interior lookups must resolve to a live allocation.
+  (def allocation-base ((s MockState) (p any)) -> int
+    (cond ((not (address? p)) 0)
+          ((has (mockstate-memory s) (key p)) p)
+          (t (let ((base (issued-base s p))) (if (has (mockstate-memory s) (key base)) base 0)))))
+
+  ;; Get an allocation only after it was resolved or checked by the caller.
+  (def- mem ((s MockState) (base int)) -> any (get (mockstate-memory s) (key base)))
+
+  ;; Query metadata of a proven allocation base.
+  (def memory-size ((s MockState) (base int)) -> int (mockmemory-size (mem s base)))
+
+  ;; Query metadata of a proven allocation base.
+  (def memory-kind ((s MockState) (base int)) -> sym (mockmemory-kind (mem s base)))
+
+  ;; Query metadata of a proven allocation base.
+  (def memory-owner ((s MockState) (base int)) -> int (mockmemory-owner (mem s base)))
+
+  ;; Empty ranges still need a nonzero pointer to a live byte of the right allocation.
+  (def range-error ((s MockState) (ctx int) (p any) (n any) (kind sym)) -> str
+    (cond
+      ((not (address? p)) "zero or invalid pointer")
+      ((not (and (natural? n) (< n (u64-end)))) "invalid byte size")
+      ((> (+ p n) (u64-end)) "address range wraps past 2^64")
+      (t (let ((base (allocation-base s p)))
+           (cond ((= base 0) "unknown or freed pointer")
+                 ((not (= (memory-owner s base) ctx)) "pointer belongs to another context")
+                 ((not (eq (memory-kind s base) kind)) "wrong pointer address space")
+                 ((> (- (+ p n) base) (memory-size s base)) "out-of-bounds memory range")
+                 (t ""))))))
+
+  ;; Allocate virtual bytes only, allowing high-bit/huge sizes without host allocation.
+  (def allocate ((s MockState) (ctx int) (n any) (kind sym)) -> MockReply
+    (let ((p (mockstate-next-address s)))
+      (cond
+        ((not (and (natural? n) (> n 0) (< n (u64-end)))) (fail s 1 "allocation needs a positive size below 2^64"))
+        ((or (not (address? p)) (> (+ p n) (u64-end))) (fail s 2 "allocation wraps or exhausts the address space"))
+        ((> n (option s "allocation-limit" (u64-end))) (fail s 2 "configured allocation limit exceeded"))
+        (t (let* ((end (+ p n))
+                  (next (* 256 (/ (+ end 255) 256)))
+                  (m (put (mockstate-memory s) (key p) (make-mockmemory kind ctx n nil)))
+                  (idx (index-span (mockstate-ranges s) p end 0 (u64-end) 1 p)))
+             (ok (mockstate-with-owners
+                   (mockstate-with-ranges
+                     (mockstate-with-memory (mockstate-with-next-address s next) m) idx)
+                   (bump-number (mockstate-owners s) ctx 1)) p))))))
+
+  ;; Release only an allocation base, never an interior or graph-pinned address.
+  (def release-memory ((s MockState) (ctx int) (p any) (kind sym)) -> MockReply
+    (let* ((why (range-error s ctx p 0 kind)) (base (allocation-base s p)))
+      (cond
+        ((not (equal why "")) (fail s 1 why))
+        ((not (= base p)) (fail s 1 "free requires the exact allocation base"))
+        ((busy? s ctx) (fail s 1 "free before all owning stream work is synchronized"))
+        ((> (map-number (mockstate-pins s) base) 0) (fail s 1 "allocation is pinned by a graph or queued work"))
+        (t (ok (mockstate-with-owners
+                 (mockstate-with-memory s (del (mockstate-memory s) (key base)))
+                 (bump-number (mockstate-owners s) ctx -1)) nil)))))
+
+  ;; A write uses #(offset size tag payload origin). Origin is an offset in a copied snapshot.
+  (def- record-write ((s MockState) (base int) (off int) (n int) (tag sym) (payload any) (origin int)) -> MockState
+    (if (= n 0) s
+      (let ((m (mem s base)))
+        (mockstate-with-memory s (put (mockstate-memory s) (key base)
+          (mockmemory-with-writes m
+            (cons (vec off n tag payload origin)
+              (if (and (= off 0) (= n (mockmemory-size m))) nil (mockmemory-writes m)))))))))
+
+  ;; Resolve one byte, tail-walking old writes or the immutable source of a copy.
+  (def- read-byte ((writes (list any)) (pos int)) -> i64
+    (if (null writes) 0
+      (let* ((w (car writes)) (offset (- pos (at w 0))))
+        (cond ((or (< offset 0) (>= offset (at w 1))) (read-byte (cdr writes) pos))
+              ((eq (at w 2) 'snapshot) (read-byte (at w 3) (+ offset (at w 4))))
+              ((eq (at w 2) 'repeat)
+               (let ((p (at w 3))) (read-byte (car p) (+ (mod offset (cdr p)) (at w 4)))))
+              ((eq (at w 2) 'fill) (byte (at w 3) (mod offset (len (at w 3)))))
+              (t (byte (at w 3) offset))))))
+
+  ;; Materialize only bounded, explicitly requested host reads.
+  (def- read-bytes ((writes (list any)) (pos int) (n int) (rev (list str))) -> str
+    (if (= n 0) (string-join (reverse rev) "")
+      (read-bytes writes (+ pos 1) (- n 1) (cons (bytes-byte (read-byte writes pos)) rev))))
+
+  ;; Internal reads require a validated range and a bounded length.
+  (def read-memory ((s MockState) (p int) (n int)) -> str
+    (let ((base (allocation-base s p))) (read-bytes (mockmemory-writes (mem s base)) (- p base) n nil)))
+
+  ;; Store explicit byte data by value.
+  (def write-memory ((s MockState) (p int) (b str)) -> MockState
+    (let ((base (allocation-base s p))) (record-write s base (- p base) (len b) 'bytes b 0)))
+
+  ;; Fill by repeating a tiny little-endian pattern, even for huge ranges.
+  (def fill-memory ((s MockState) (p int) (n int) (pattern str)) -> MockState
+    (let ((base (allocation-base s p))) (record-write s base (- p base) n 'fill pattern 0)))
+
+  ;; Snapshot source writes before updating destination, so overlapping copies are memmove.
+  (def copy-memory ((s MockState) (dst int) (src int) (n int)) -> MockState
+    (let ((d (allocation-base s dst)) (r (allocation-base s src)))
+      (record-write s d (- dst d) n 'snapshot (mockmemory-writes (mem s r)) (- src r))))
+
+  ;; Repeat a source snapshot across ranks without allocating per rank or per byte.
+  (def repeat-memory ((s MockState) (dst int) (src int) (chunk int) (ranks int)) -> MockState
+    (let ((d (allocation-base s dst)) (r (allocation-base s src)))
+      (record-write s d (- dst d) (* chunk ranks) 'repeat (cons (mockmemory-writes (mem s r)) chunk) (- src r)))))

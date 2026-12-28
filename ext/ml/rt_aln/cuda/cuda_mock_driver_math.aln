@@ -1,0 +1,96 @@
+;;; Pure data-plane helpers for local mock cuBLAS and NCCL work.
+(module cuda_mock_driver_math
+  (import cuda_mock_driver_state :as st)
+  (import ml.bin_codec :as bc)
+  (export Matrix Gemm make-matrix make-gemm matrix-pointer matrix-leading matrix-stride matrix-dtype
+          dtype-width round-compute run-gemm run-reduction)
+
+  ;; Column-major view; strides are in elements, including across batches.
+  (struct Matrix (pointer int) (leading int) (stride int) (dtype int))
+
+  ;; Scalars are captured by value; input/output buffers are read at execution.
+  (struct Gemm (ta int) (tb int) (m int) (n int) (k int) (alpha f64) (a Matrix) (b Matrix)
+               (beta f64) (c Matrix) (batch int) (compute int))
+
+  ;; CUDA real scalar widths supported by the native mock.
+  (def dtype-width ((dt any)) -> i64
+    (cond ((equal dt 0) 4) ((equal dt 1) 8) ((or (equal dt 2) (equal dt 14)) 2) (t 0)))
+
+  ;; Read an exact little-endian scalar bit pattern from the virtual address space.
+  (def- unsigned-bits ((s str) (i i64) (v int)) -> int
+    (if (< i 0) v (unsigned-bits s (fx- i 1) (+ (* v 256) (byte s i)))))
+
+  ;; All non-f64 bit patterns are at most 32 bits.
+  (def- small-bits ((b any)) -> i64 b)
+
+  ;; Decode F32/F64/F16/BF16 with the shared IEEE codec.
+  (def- read-number ((s st/MockState) (ptr int) (dt int)) -> f64
+    (let* ((w (dtype-width dt)) (b (unsigned-bits (st/read-memory s ptr w) (fx- w 1) 0)))
+      (cond ((= dt 0) (bc/bits-to-f32 (small-bits b))) ((= dt 1) (bits->f64 b))
+            ((= dt 2) (bc/bits-to-f16 (small-bits b))) (t (bc/bits-to-bf16 (small-bits b))))))
+
+  ;; Emit a fixed-width scalar bit pattern as little-endian bytes.
+  (def- le ((v int) (w int)) -> str
+    (if (= w 0) "" (cat (bytes-byte (mod v 256)) (le (/ v 256) (- w 1)))))
+
+  ;; Encode in the requested destination precision.
+  (def- encode ((x f64) (dt int)) -> str
+    (cond ((= dt 0) (le (bc/f32-to-bits x) 4)) ((= dt 1) (le (f64->bits x) 8))
+          ((= dt 2) (le (bc/f16-to-bits x) 2)) (t (le (bc/bf16-to-bits x) 2))))
+
+  ;; Exact column-major element address, with no host pointer arithmetic.
+  (def- cell ((m Matrix) (batch int) (row int) (col int)) -> int
+    (+ (matrix-pointer m) (* (dtype-width (matrix-dtype m)) (+ (* batch (matrix-stride m)) row (* col (matrix-leading m))))))
+
+  ;; Emulate the cuBLAS FP32 accumulation rounding; FP64 stays native f64.
+  (def- round-compute ((compute int) (x f64)) -> f64
+    (if (= compute 70) x (f32-bits->f64 (f64->f32-bits x))))
+
+  ;; Dot product for one output cell using the specified transpose and compute precision.
+  (def- dot ((s st/MockState) (g Gemm) (batch int) (row int) (col int) (i int) (acc f64)) -> f64
+    (if (= i (gemm-k g)) acc
+      (let* ((a (gemm-a g)) (b (gemm-b g)) (ta (= (gemm-ta g) 0)) (tb (= (gemm-tb g) 0))
+             (av (read-number s (cell a batch (if ta row i) (if ta i row)) (matrix-dtype a)))
+             (bv (read-number s (cell b batch (if tb i col) (if tb col i)) (matrix-dtype b)))
+             (next (round-compute (gemm-compute g) (f64+ acc (round-compute (gemm-compute g) (f64* av bv))))))
+        (dot s g batch row col (+ i 1) next))))
+
+  ;; A column is contiguous; snapshot it in one virtual write after computing it.
+  (def- column ((s st/MockState) (g Gemm) (batch int) (col int) (row int) (rev (list str))) -> str
+    (if (= row (gemm-m g)) (string-join (reverse rev) "")
+      (let* ((c (gemm-c g)) (dt (matrix-dtype c)) (alpha (gemm-alpha g)) (beta (gemm-beta g)) (comp (gemm-compute g))
+             (v (if (or (f64= alpha 0.0) (= (gemm-k g) 0)) 0.0 (round-compute comp (f64* alpha (dot s g batch row col 0 0.0)))))
+             (old (if (f64= beta 0.0) 0.0 (round-compute comp (f64* beta (read-number s (cell c batch row col) dt)))))
+             (encoded (encode (round-compute comp (f64+ v old)) dt)))
+        (column s g batch col (+ row 1) (cons encoded rev)))))
+
+  ;; Execute the immutable descriptor in stream order, batch by batch.
+  (def- gemm-loop ((s st/MockState) (g Gemm) (batch int) (col int)) -> st/MockState
+    (cond ((= batch (gemm-batch g)) s)
+          ((= col (gemm-n g)) (gemm-loop s g (+ batch 1) 0))
+          (t (gemm-loop (st/write-memory s (cell (gemm-c g) batch 0 col) (column s g batch col 0 nil)) g batch (+ col 1)))))
+
+  ;; Empty products need no memory changes.
+  (def run-gemm ((s st/MockState) (g Gemm)) -> st/MockState
+    (if (or (= (gemm-m g) 0) (= (gemm-n g) 0) (= (gemm-batch g) 0)) s (gemm-loop s g 0 0)))
+
+  ;; Half collectives sum one FP32 contribution at a time, matching the native mock.
+  (def- sum-ranks ((v f64) (ranks int) (acc f64)) -> f64
+    (if (= ranks 0) acc (sum-ranks v (- ranks 1) (round-compute 68 (f64+ acc v)))))
+
+  ;; Local F32 uses one multiply; local FP16/BF16 uses the rounded rank accumulation.
+  (def- reduced ((v f64) (dt int) (ranks int) (avg bool)) -> f64
+    (let ((nr (round-compute 68 (f64 ranks))))
+      (if (= dt 0) (round-compute 68 (f64* v nr))
+        (let ((sum (sum-ranks v ranks 0.0))) (if avg (round-compute 68 (f64/ sum nr)) sum)))))
+
+  ;; Local collective simulation treats each rank input as a duplicate of the local input.
+  (def- scaled-bytes ((s st/MockState) (src int) (n int) (dt int) (ranks int) (avg bool) (rev (list str))) -> str
+    (if (= n 0) (string-join (reverse rev) "")
+      (scaled-bytes s (+ src (dtype-width dt)) (- n 1) dt ranks avg
+        (cons (encode (reduced (read-number s src dt) dt ranks avg) dt) rev))))
+
+  ;; Snapshot the scaled source before touching an overlapping destination.
+  (def run-reduction ((s st/MockState) (dst int) (args (vec any)) (count int)) -> st/MockState
+    (if (= count 0) s
+      (st/write-memory s dst (scaled-bytes s (at args 0) count (at args 1) (at args 2) (at args 3) nil)))))

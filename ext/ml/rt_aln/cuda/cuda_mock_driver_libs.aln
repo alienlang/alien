@@ -1,0 +1,199 @@
+;;; cuBLAS/NCCL handles, descriptors, and stream-ordered local simulation.
+(module cuda_mock_driver_libs
+  (import cuda_mock_driver_state :as st)
+  (import cuda_mock_driver_math :as math)
+  (import cuda_mock_driver_work :as w)
+  (import str :as s)
+  (export blas-op nccl-op)
+
+  ;; Dimensions and enum fields with a signed 32-bit driver ABI.
+  (def- size32? ((x any)) -> bool (and (st/natural? x) (<= x 2147483647)))
+
+  ;; A matrix descriptor is #(ptr leading stride dtype); stride is unsigned here.
+  (def- matrix ((a any) (rows int)) -> any
+    (if (and (vecp a) (= (len a) 4) (st/address? (at a 0)) (size32? (at a 1))
+             (>= (at a 1) (st/imax 1 rows)) (st/natural? (at a 2)) (< (at a 2) (st/u64-end))
+             (> (math/dtype-width (at a 3)) 0))
+      (math/make-matrix (at a 0) (at a 1) (at a 2) (at a 3)) nil))
+
+  ;; Last matrix element plus one, including leading padding and strided batches.
+  (def- matrix-bytes ((m math/Matrix) (rows int) (cols int) (batch int)) -> int
+    (if (or (= rows 0) (= cols 0) (= batch 0)) 0
+      (* (math/dtype-width (math/matrix-dtype m))
+         (+ (* (- batch 1) (math/matrix-stride m)) (* (- cols 1) (math/matrix-leading m)) rows))))
+
+  ;; Range-check a matrix window against the virtual device space.
+  (def- matrix-range ((s st/MockState) (ctx int) (m math/Matrix) (rows int) (cols int) (batch int)) -> str
+    (st/range-error s ctx (math/matrix-pointer m) (matrix-bytes m rows cols batch) 'device))
+
+  ;; True when two half-open intervals share a byte, with exact full-width arithmetic.
+  (def- overlaps? ((p1 int) (n1 int) (p2 int) (n2 int)) -> bool
+    (and (> n1 0) (> n2 0) (< p1 (+ p2 n2)) (< p2 (+ p1 n1))))
+
+  ;; All supported Ex tuples use matching A/B types; half inputs may produce FP32.
+  (def- dtype-tuple? ((op str) (a int) (b int) (c int) (compute int)) -> bool
+    (and (= a b)
+         (cond ((s/starts-with op "cublasD") (and (= a 1) (= c 1) (= compute 70)))
+               ((s/starts-with op "cublasS") (and (= a 0) (= c 0) (= compute 68)))
+               ((= compute 70) (and (= a 1) (= c 1)))
+               ((or (= compute 68) (= compute 69))
+                (or (and (= a 0) (= c 0)) (and (or (= a 2) (= a 14)) (or (= c a) (= c 0)))))
+               (t nil))))
+
+  ;; GEMM touches each column, not the stride or leading-dimension padding between columns.
+  (def- matrix-accesses ((m math/Matrix) (rows int) (cols int) (batch int)
+                         (b int) (col int) (write bool) (tail (list any))) -> (list any)
+    (cond ((or (= rows 0) (= cols 0) (= b batch)) tail)
+          ((= col cols) (matrix-accesses m rows cols batch (+ b 1) 0 write tail))
+          (t (let* ((w (math/dtype-width (math/matrix-dtype m)))
+                    (p (+ (math/matrix-pointer m) (* w (+ (* b (math/matrix-stride m)) (* col (math/matrix-leading m)))))))
+               (matrix-accesses m rows cols batch b (+ col 1) write (cons (w/access p (* rows w) write) tail))))))
+
+  ;; Require disjoint C batch spans through the last written row, excluding trailing column padding.
+  (def- output-batches-overlap? ((c math/Matrix) (rows int) (cols int) (batch int)) -> bool
+    (and (> batch 1) (> rows 0) (> cols 0)
+         (< (math/matrix-stride c) (+ (* (- cols 1) (math/matrix-leading c)) rows))))
+
+  ;; Validate exact operand windows before creating the capture-safe GEMM node.
+  (def- gemm-submit ((s st/MockState) (ctx int) (op str) (stream int) (a (vec any)) (ta int) (tb int)) -> st/MockReply
+    (let* ((m (at a 3)) (n (at a 4)) (k (at a 5)) (batch (at a 11)) (compute (at a 12))
+           (ar (if (= ta 0) m k)) (ac (if (= ta 0) k m))
+           (br (if (= tb 0) k n)) (bc (if (= tb 0) n k))
+           (ma (matrix (at a 7) ar)) (mb (matrix (at a 8) br)) (mc (matrix (at a 10) m)))
+      (cond ((not (and ma mb mc)) (st/fail s 7 "invalid GEMM matrix/leading dimension/stride"))
+            ((output-batches-overlap? mc m n batch) (st/fail s 7 "batched GEMM output stride overlaps batches"))
+            ((not (dtype-tuple? op (math/matrix-dtype ma) (math/matrix-dtype mb) (math/matrix-dtype mc) compute))
+             (st/fail s 15 "unsupported GEMM dtype/compute tuple"))
+            ((not (equal "" (matrix-range s ctx ma ar ac batch))) (st/fail s 7 (cat "GEMM A: " (matrix-range s ctx ma ar ac batch))))
+            ((not (equal "" (matrix-range s ctx mb br bc batch))) (st/fail s 7 (cat "GEMM B: " (matrix-range s ctx mb br bc batch))))
+            ((not (equal "" (matrix-range s ctx mc m n batch))) (st/fail s 7 (cat "GEMM C: " (matrix-range s ctx mc m n batch))))
+            ((or (not (= (mod (math/matrix-pointer ma) (math/dtype-width (math/matrix-dtype ma))) 0))
+                 (not (= (mod (math/matrix-pointer mb) (math/dtype-width (math/matrix-dtype mb))) 0))
+                 (not (= (mod (math/matrix-pointer mc) (math/dtype-width (math/matrix-dtype mc))) 0)))
+             (st/fail s 7 "GEMM misaligned matrix pointer"))
+            ((or (overlaps? (math/matrix-pointer mc) (matrix-bytes mc m n batch) (math/matrix-pointer ma) (matrix-bytes ma ar ac batch))
+                 (overlaps? (math/matrix-pointer mc) (matrix-bytes mc m n batch) (math/matrix-pointer mb) (matrix-bytes mb br bc batch)))
+             (st/fail s 7 "GEMM output overlaps input"))
+            ((> (* m n (st/imax k 1) batch) (st/option s "math-budget" 1048576)) (st/fail s 15 "GEMM exceeds the mock math budget"))
+            (t (let* ((alpha (math/round-compute compute (f64 (at a 6))))
+                      (beta (math/round-compute compute (f64 (at a 9))))
+                      (g (math/make-gemm ta tb m n k alpha ma mb beta mc batch compute))
+                      (refs (w/refs-for s (list (math/matrix-pointer ma) (math/matrix-pointer mb) (math/matrix-pointer mc)) nil))
+                      (out (matrix-accesses mc m n batch 0 0 t nil))
+                      (ranges (if (or (null out) (f64= alpha 0.0)) out
+                                (matrix-accesses ma ar ac batch 0 0 nil (matrix-accesses mb br bc batch 0 0 nil out))))
+                      (r (w/submit s ctx stream (w/ranged-node 'gemm g nil 0 refs ranges))))
+                 (if (= (st/mockreply-code r) 0) r (st/fail (st/mockreply-state r) 13 (st/mockreply-error r))))))))
+
+  ;; GEMM scalars may be exact integers or native floats, already snapshotted by value.
+  (def- real? ((v any)) -> bool (or (integerp v) (f64p v)))
+
+  ;; Public normalized GEMM shape is the same for all six entry points.
+  (def- gemm ((s st/MockState) (ctx int) (op str) (stream int) (a (vec any))) -> st/MockReply
+    (let ((ta (at a 1)) (tb (at a 2)) (batch (at a 11)))
+      (if (and (size32? ta) (<= ta 2) (size32? tb) (<= tb 2) (size32? (at a 3)) (size32? (at a 4))
+               (size32? (at a 5)) (size32? batch) (size32? (at a 12)) (real? (at a 6)) (real? (at a 9))
+               (or (s/contains op "StridedBatched") (= batch 1)))
+        (gemm-submit s ctx op stream a ta tb)
+        (st/fail s 7 "invalid GEMM transpose, dimension, batch, scalar or compute argument"))))
+
+  ;; Handle data is #(stream math-mode); the graph snapshots work, not the handle.
+  (def blas-op ((s st/MockState) (ctx int) (op str) (a (vec any))) -> st/MockReply
+    (if (equal op "cublasCreate_v2") (st/make-object s 'blas ctx (vec (w/default-stream s ctx) 0))
+      (let* ((id (at a 0)) (b (st/object-data s id 'blas ctx)))
+        (cond ((not b) (st/fail s 1 "zero, dead or foreign cuBLAS handle"))
+              ((equal op "cublasDestroy_v2") (st/ok (st/retire-object s id) nil))
+              ((equal op "cublasSetStream_v2")
+               (let ((q (at a 1))) (if (w/live-stream s ctx q) (st/ok (st/update-object s id (put b 0 q)) nil)
+                                     (st/fail s 7 "zero, dead or foreign cuBLAS stream"))))
+              ((equal op "cublasSetMathMode")
+               (let ((m (at a 1)))
+                 (cond ((st/option s "fail-blas-math" nil) (st/fail s 15 "injected cuBLAS math mode failure"))
+                       ((not (and (size32? m) (<= m 3))) (st/fail s 7 "invalid cuBLAS math mode"))
+                       (t (st/ok (st/update-object s id (put b 1 m)) nil)))))
+              (t (gemm s ctx op (at b 0) a))))))
+
+  ;; Match the deterministic native 128-byte unique ID without an operating-system RNG.
+  (def- unique-id () -> str (cat "MOCK_NCCL_UID" (s/repeat (bytes-byte 0) 115)))
+
+  ;; NCCL's data type enum is distinct from CUDA's enum.
+  (def- nccl-width ((dt any)) -> int
+    (cond ((or (equal dt 0) (equal dt 1)) 1) ((or (equal dt 6) (equal dt 9)) 2)
+          ((or (equal dt 2) (equal dt 3) (equal dt 7)) 4)
+          ((or (equal dt 4) (equal dt 5) (equal dt 8)) 8) (t 0)))
+
+  ;; NCCL send logs the first byte, and recv generates the native mock's peer pattern.
+  (def- nccl-point ((s st/MockState) (ctx int) (op str) (a (vec any))) -> st/MockReply
+    (let* ((c (st/object-data s (at a 4) 'comm ctx)) (p (at a 0)) (count (at a 1)) (width (nccl-width (at a 2))) (peer (at a 3)))
+      (cond ((not c) (st/fail s 4 "zero, dead or foreign NCCL communicator"))
+            ((not (and (size32? peer) (< peer (at c 0)) (st/natural? count) (> width 0)))
+             (st/fail s 4 "invalid NCCL peer, count or datatype"))
+            (t (let* ((n (* count width)) (why (st/range-error s ctx p n 'device)) (refs (w/refs-for s (list p) nil)))
+                 (cond ((not (equal why "")) (st/fail s 4 why))
+                       ((not (= (mod p width) 0)) (st/fail s 4 "NCCL misaligned pointer"))
+                       (t (nccl-submit s ctx (at a 5)
+                            (if (equal op "ncclSend") (w/make-node 'send p (vec peer) n refs nil)
+                              (w/make-node 'fill p (bytes-byte (+ 160 (mod peer 32))) n refs nil))))))))))
+
+  ;; Translate stream/capture errors into the library error space while preserving diagnostics.
+  (def- nccl-submit ((s st/MockState) (ctx int) (stream any) (node w/Node)) -> st/MockReply
+    (let ((r (w/submit s ctx stream node)))
+      (if (= (st/mockreply-code r) 0) r (st/fail (st/mockreply-state r) 4 (st/mockreply-error r)))))
+
+  ;; Broadcast copies root rank verbatim; half reductions scale per-rank values.
+  (def- collective-node ((s st/MockState) (op str) (refs (list int)) (dst int) (src int)
+                         (n int) (count int) (dt int) (red int) (ranks int) (rank int)) -> any
+    (let* ((scatter (equal op "ncclReduceScatter"))
+           (p (if scatter (+ src (* rank n)) src))
+           (half (and (or (= red 0) (= red 4)) (or (= dt 6) (= dt 9))))
+           (scale (or half (and (= red 0) (= dt 7) (equal op "ncclAllReduce") (st/option s "nccl-sum-f32" nil)))))
+      (cond ((equal op "ncclBroadcast") (w/make-node 'copy dst src n refs nil))
+            ((equal op "ncclAllGather") (w/make-node 'gather dst (vec src ranks) n refs nil))
+            ((and scale (> (* count (if half ranks 1)) (st/option s "math-budget" 1048576))) "NCCL reduction exceeds the mock math budget")
+            (scale (w/ranged-node 'reduce dst (vec p (cond ((= dt 6) 2) ((= dt 9) 14) (t 0)) ranks (= red 4)) count refs
+                     (list (w/access dst n t) (w/access p n nil))))
+            (t (w/make-node 'copy dst p n refs nil)))))
+
+  ;; Validate full send/receive windows before slicing rank-dependent buffers.
+  (def- collective ((s st/MockState) (ctx int) (op str) (a (vec any))) -> st/MockReply
+    (let* ((short (equal op "ncclAllGather")) (c (st/object-data s (at a (if short 4 5)) 'comm ctx))
+           (src (at a 0)) (dst (at a 1)) (count (at a 2)) (dt (at a 3)) (width (nccl-width dt))
+           (red (if short 0 (at a 4))))
+      (cond ((not c) (st/fail s 4 "zero, dead or foreign NCCL communicator"))
+            ((not (and (st/natural? count) (> width 0) (size32? red)
+                       (< red (if (equal op "ncclBroadcast") (at c 0) 5))))
+             (st/fail s 4 "invalid NCCL count, datatype, reduction or root"))
+            (t (let* ((n (* count width)) (ranks (at c 0))
+                      (in-size (if (equal op "ncclReduceScatter") (* n ranks) n)) (out-size (if short (* n ranks) n))
+                      (de (st/range-error s ctx dst out-size 'device)) (se (st/range-error s ctx src in-size 'device)))
+                 (cond ((not (equal de "")) (st/fail s 4 (cat "NCCL destination: " de)))
+                       ((not (equal se "")) (st/fail s 4 (cat "NCCL source: " se)))
+                       ((or (not (= (mod src width) 0)) (not (= (mod dst width) 0)))
+                        (st/fail s 4 "NCCL misaligned pointer"))
+                       (t (let* ((refs (w/refs-for s (list src dst) nil))
+                                 (node (collective-node s op refs dst src n count dt red ranks (at c 1))))
+                            (if (stringp node) (st/fail s 4 node)
+                              (nccl-submit s ctx (at a (if short 5 6)) node))))))))))
+
+  ;; Thread-local group depth lives in its own negative key namespace.
+  (def- group ((s st/MockState) (thread int) (start bool)) -> st/MockReply
+    (let* ((m (st/mockstate-modes s)) (k (- -1 thread)) (depth (st/map-number m k)))
+      (if (and (not start) (= depth 0)) (st/fail s 4 "NCCL group end without a matching start")
+        (st/ok (st/mockstate-with-modes s (st/bump-number m k (if start 1 -1))) nil))))
+
+  ;; Track communicator lifecycle and run collectives as POD stream nodes.
+  (def nccl-op ((s st/MockState) (ctx int) (thread int) (op str) (a (vec any))) -> st/MockReply
+    (cond ((equal op "ncclGetUniqueId") (st/ok s (unique-id)))
+          ((equal op "ncclGroupStart") (group s thread t))
+          ((equal op "ncclGroupEnd") (group s thread nil))
+          ((equal op "ncclCommInitRank")
+           (let ((nr (at a 0)) (uid (at a 1)) (rk (at a 2)))
+             (if (and (size32? nr) (size32? rk) (< rk nr) (equal uid (unique-id)))
+               (st/make-object s 'comm ctx (vec nr rk)) (st/fail s 4 "invalid NCCL rank, rank count or unique ID"))))
+          ((or (equal op "ncclCommGetAsyncError") (equal op "ncclCommDestroy") (equal op "ncclCommAbort"))
+           (let ((id (at a 0)))
+             (cond ((not (st/object s id 'comm ctx)) (st/fail s 4 "zero, dead or foreign NCCL communicator"))
+                   ((equal op "ncclCommGetAsyncError") (st/ok s 0))
+                   (t (st/ok (st/retire-object s id) nil)))))
+          ((or (equal op "ncclSend") (equal op "ncclRecv")) (nccl-point s ctx op a))
+          (t (collective s ctx op a)))))

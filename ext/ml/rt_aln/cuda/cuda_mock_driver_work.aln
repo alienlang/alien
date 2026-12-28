@@ -1,0 +1,616 @@
+;;; Stream timelines, event tickets and graph snapshots. All queued work is tagged data.
+(module cuda_mock_driver_work
+  (import cuda_mock_driver_state :as st)
+  (import cuda_mock_driver_math :as math)
+  (import cuda_mock_driver_capture :as policy)
+  (export Node make-node ranged-node access new-stream live-stream default-stream drop-stream stream-op event-op graph-op
+          submit finish-all capture-gate capturing? memory-op host-op async-node refs-for)
+
+  ;; A node holds its operands by value plus positive buffer and negative object pin IDs.
+  (struct Node (kind sym) (a any) (b any) (n int) (refs (list int)) (accesses (list any)))
+
+  ;; Byte intervals are half-open; two reads do not conflict.
+  (def access ((p int) (n int) (write bool)) -> (vec any) (vec p (+ p n) write))
+
+  ;; Special work (kernels and libraries) provides its validated intervals explicitly.
+  (def ranged-node ((kind sym) (a any) (b any) (n int) (refs (list int)) (ranges (list any))) -> Node
+    (make-node kind a b n refs ranges))
+
+  ;; Common work gets its intervals directly from the normalized operands.
+  (def- node-with-default-ranges ((node Node)) -> Node
+    (let ((a (node-a node)) (b (node-b node)) (n (node-n node)))
+      (case (node-kind node)
+        ((copy) (node-with-accesses node (list (access a n t) (access b n nil))))
+        ((fill) (node-with-accesses node (list (access a n t))))
+        ((send) (node-with-accesses node (list (access a n nil))))
+        ((gather) (node-with-accesses node (list (access a (* n (at b 1)) t) (access (at b 0) n nil))))
+        (else node))))
+
+  ;; FIFO tasks are keyed by local ticket, so enqueue and completion do not copy a growing vector.
+  (struct Timeline (flags int) (live bool) (default bool) (tail int) (done int) (tasks map))
+
+  ;; Captured records keep their provenance and whether replay may publish a ticket.
+  (struct Event (flags int) (stream int) (ticket int) (stamp int) (origin int) (frontier map) (external bool))
+
+  ;; The last launch ticket orders subsequent launches of this executable, not other instances.
+  (struct Executable (nodes (list Node)) (stream int) (ticket int))
+
+  ;; Each capture has one origin and a frontier per participating stream. Origins have unique IDs.
+  (struct Capture (id int) (owner int) (thread int) (stream int) (mode int) (invalid bool)
+                  (nodes (list Node)) (members map) (accesses map))
+
+  ;; Every queued job owns its node plus its transitive event and legacy-stream ordering.
+  (struct Job (node Node) (deps (list any)) (frontier map))
+
+  ;; Keep a per-context stream index, including orphaned timelines until they drain.
+  (def- stream-index ((s st/MockState) (ctx int)) -> map
+    (get-or (st/mockstate-stream-sets s) (st/key ctx) (make-map)))
+
+  ;; Store only nonempty sets.
+  (def- set-stream-index ((s st/MockState) (ctx int) (index map)) -> st/MockState
+    (let ((m (st/mockstate-stream-sets s)) (k (st/key ctx)))
+      (st/mockstate-with-stream-sets s (if (= (len index) 0) (del m k) (put m k index)))))
+
+  ;; Create a legacy-default or explicit stream with a real, nonzero handle.
+  (def new-stream ((s st/MockState) (ctx int) (flags int) (default bool)) -> st/MockReply
+    (let ((r (st/make-object s 'stream ctx (make-timeline flags t default 0 0 (make-map)))))
+      (if (not (= (st/mockreply-code r) 0)) r
+        (let ((ns (st/mockreply-state r)) (id (st/mockreply-value r)))
+          (st/ok (set-stream-index ns ctx (put (stream-index ns ctx) (st/key id) id)) id)))))
+
+  ;; Internal lookup includes orphans because an event can depend on one.
+  (def- timeline ((s st/MockState) (id int)) -> any (st/object-data s id 'stream 0))
+
+  ;; Invalid, destroyed, zero and foreign streams are never accepted from a caller.
+  (def live-stream ((s st/MockState) (ctx int) (id any)) -> any
+    (let ((q (st/object-data s id 'stream ctx))) (if (and q (timeline-live q)) q nil)))
+
+  ;; Context data is #(device refs default-stream).
+  (def default-stream ((s st/MockState) (ctx int)) -> int
+    (at (st/object-data s ctx 'context 0) 2))
+
+  ;; Forget a drained timeline. An old event ticket on it is then complete by construction.
+  (def drop-stream ((s st/MockState) (ctx int) (id int)) -> st/MockState
+    (set-stream-index (st/retire-object s id) ctx (del (stream-index s ctx) (st/key id))))
+
+  ;; Find the capture a live stream is participating in, if any.
+  (def- capture-for ((cs map) (keys (list any)) (id int)) -> any
+    (if (null keys) nil
+      (let ((c (get cs (car keys))))
+        (if (has (capture-members c) (st/key id)) c (capture-for cs (cdr keys) id)))))
+
+  ;; Invalidated/stuck captures still own their streams.
+  (def- stream-capture ((s st/MockState) (id int)) -> any
+    (let ((cs (st/mockstate-capture s))) (capture-for cs (map-keys cs) id)))
+
+  ;; True for both an origin and a stream brought in by an event wait.
+  (def capturing? ((s st/MockState) (id int)) -> bool (if (stream-capture s id) t nil))
+
+  ;; Capture IDs never repeat, even on a subsequent capture of the same stream.
+  (def- save-capture ((s st/MockState) (c Capture)) -> st/MockState
+    (st/mockstate-with-capture s (put (st/mockstate-capture s) (st/key (capture-id c)) c)))
+
+  ;; Classify a validated stream relative to this capture and its implicit legacy edges.
+  (def- stream-relation ((s st/MockState) (c Capture) (id int)) -> sym
+    (cond ((= id (capture-stream c)) 'origin)
+          ((has (capture-members c) (st/key id)) 'member)
+          ((and (or (= id 0) (timeline-default (timeline s id)))
+                (blocking-capture? s (capture-members c) (map-keys (capture-members c)))) 'legacy-blocked)
+          ((and (not (= id 0)) (timeline-default (timeline s id))) 'legacy)
+          (t 'unrelated)))
+
+  ;; A fork into a blocking stream also introduces legacy-stream dependencies.
+  (def- blocking-capture? ((s st/MockState) (members map) (ks (list any))) -> bool
+    (if (null ks) nil
+      (let ((q (timeline s (car (get members (car ks))))))
+        (or (= (timeline-flags q) 0) (blocking-capture? s members (cdr ks))))))
+
+  ;; CUDA Driver API: in THREAD_LOCAL, "Concurrent capture sequences in other threads are ignored."
+  ;; RELAXED does not waive calls that necessarily conflict, and does not change end ownership.
+  (def- effective-mode ((s st/MockState) (c Capture) (thread int) (call sym)) -> sym
+    (let ((mode (capture-mode c)) (caller (if (or (eq call 'unsafe) (eq call 'unload)) (st/map-number (st/mockstate-modes s) thread) 0)))
+      (cond ((or (= mode 2) (= caller 2)) 'relaxed)
+            ((or (= mode 1) (= caller 1)) 'local)
+            (t 'global))))
+
+  ;; A legacy synchronization is a legacy dependency first, a capture inspection second.
+  (def- capture-row ((s st/MockState) (c Capture) (ctx int) (thread int) (id int) (call sym) (detail sym)) -> any
+    (let ((relation (stream-relation s c id)))
+      (policy/decision (policy/rules) (if (and (eq call 'inspect) (eq relation 'legacy-blocked)) 'legacy call)
+        (effective-mode s c thread call) (if (= thread (capture-thread c)) 'same 'other)
+        (if (= ctx (capture-owner c)) 'same 'other) relation detail)))
+
+  ;; Apply only the matched row's capture transition, preserving all other captures.
+  (def- apply-row ((s st/MockState) (c any) (row any) (message str)) -> any
+    (let ((code (nth 7 row)))
+      (if (= code 0) nil
+        (st/fail (if (and c (nth 8 row)) (save-capture s (capture-with-invalid c t)) s) code message))))
+
+  ;; Context-wide calls can violate multiple captures; invalidate each match, not unrelated captures.
+  (def- gate-captures ((s st/MockState) (keys (list any)) (ctx int) (thread int) (id int)
+                      (call sym) (message str) (code int)) -> any
+    (if (null keys) (if (= code 0) nil (st/fail s code message))
+      (let* ((c (get (st/mockstate-capture s) (car keys)))
+             (r (apply-row s c (capture-row s c ctx thread id call 'ordinary) message)))
+        (gate-captures (if r (st/mockreply-state r) s) (cdr keys) ctx thread id call message
+          (if (and (= code 0) r) (st/mockreply-code r) code)))))
+
+  ;; Shared public gate for mode-sensitive, context-wide or legacy calls.
+  (def capture-gate ((s st/MockState) (ctx int) (thread int) (id int) (call sym) (message str)) -> any
+    (gate-captures s (map-keys (st/mockstate-capture s)) ctx thread id call message 0))
+
+  ;; Use a separate pin namespace for objects even when an allocation has the same numerical ID.
+  (def refs-for ((s st/MockState) (ptrs (list any)) (tail (list int))) -> (list int)
+    (if (null ptrs) tail (refs-for s (cdr ptrs) (cons (st/allocation-base s (car ptrs)) tail))))
+
+  ;; Count each node reference symmetrically, including repeated references to the same resource.
+  (def- pin-refs ((m map) (refs (list int)) (delta int)) -> map
+    (if (null refs) m (pin-refs (st/bump-number m (car refs) delta) (cdr refs) delta)))
+
+  ;; Graph and executable lifetimes are independent owners of the same immutable node data.
+  (def- pin-nodes ((s st/MockState) (nodes (list Node)) (delta int)) -> st/MockState
+    (if (null nodes) s
+      (pin-nodes (st/mockstate-with-pins s (pin-refs (st/mockstate-pins s) (node-refs (car nodes)) delta))
+        (cdr nodes) delta)))
+
+  ;; A dependency is complete if its immutable ticket is drained or its orphan was retired.
+  (def- ticket-done? ((s st/MockState) (id int) (ticket int)) -> bool
+    (let ((q (timeline s id))) (or (not q) (>= (timeline-done q) ticket))))
+
+  ;; Capture blocking-stream dependencies for a legacy-default enqueue.
+  (def- blocking-deps ((s st/MockState) (index map) (keys (list any)) (deps (list any))) -> (list any)
+    (if (null keys) deps
+      (let* ((id (get index (car keys))) (q (timeline s id)))
+        (blocking-deps s index (cdr keys)
+          (if (and (not (timeline-default q)) (= (timeline-flags q) 0) (< (timeline-done q) (timeline-tail q)))
+            (cons (cons id (timeline-tail q)) deps) deps)))))
+
+  ;; Legacy-default work orders with blocking streams but never with non-blocking streams.
+  (def- dependencies ((s st/MockState) (ctx int) (q Timeline) (node Node)) -> (list any)
+    (let ((explicit (if (eq (node-kind node) 'wait) (list (cons (node-a node) (node-b node))) nil)))
+      (cond ((timeline-default q)
+             (let ((m (stream-index s ctx))) (blocking-deps s m (map-keys m) explicit)))
+            ((= (timeline-flags q) 0)
+             (let* ((d (default-stream s ctx)) (dq (timeline s d)))
+               (if (< (timeline-done dq) (timeline-tail dq)) (cons (cons d (timeline-tail dq)) explicit) explicit)))
+            (t explicit))))
+
+  ;; Publish on submission, unless this graph's later internal record sealed the same event.
+  (def- stamp-event ((s st/MockState) (node Node) (id int) (ticket int)) -> st/MockState
+    (if (not (eq (node-kind node) 'event)) s
+      (let* ((ev (node-a node)) (e (st/object-data s ev 'event 0)) (origin (node-n node)))
+        (if (and (> origin 0) (= (event-origin e) origin) (not (event-external e))) s
+          (st/update-object s ev (make-event (event-flags e) id ticket (st/mockstate-total s) 0 (make-map) nil))))))
+
+  ;; Vector-clock union over stream IDs, used for both real and capture-local tickets.
+  (def- merge-frontiers ((a map) (b map) (ks (list any))) -> map
+    (if (null ks) a
+      (let ((k (car ks)))
+        (merge-frontiers (put a k (st/imax (get-or a k 0) (get b k))) b (cdr ks)))))
+
+  ;; Import predecessor clocks. A completed ticket and all its predecessors have drained.
+  (def- inherit ((s st/MockState) (deps (list any)) (clock map)) -> map
+    (if (null deps) clock
+      (let* ((id (caar deps)) (n (cdar deps)))
+        (if (ticket-done? s id n) (inherit s (cdr deps) clock)
+          (let ((prior (job-frontier (get (timeline-tasks (timeline s id)) (st/key n)))))
+            (inherit s (cdr deps) (merge-frontiers clock prior (map-keys prior))))))))
+
+  ;; Report RAW, WAR and WAW, but not empty intervals or read/read overlap.
+  (def- conflicts? ((a (vec any)) (bs (list any))) -> bool
+    (if (null bs) nil
+      (let ((b (car bs)))
+        (or (and (or (at a 2) (at b 2)) (< (at a 0) (at a 1)) (< (at b 0) (at b 1))
+                 (< (at a 0) (at b 1)) (< (at b 0) (at a 1)))
+            (conflicts? a (cdr bs))))))
+
+  ;; True when any pair of normalized accesses races.
+  (def- races? ((a (list any)) (b (list any))) -> bool
+    (and a (or (conflicts? (car a) b) (races? (cdr a) b))))
+
+  ;; Only pending accesses outside the new job's happens-before clock can race.
+  (def- race-ticket ((pending map) (ks (list any)) (clock map) (ranges (list any))) -> any
+    (if (or (null ks) (null ranges)) nil
+      (let ((prev (get pending (car ks))))
+        (if (and (> (at prev 1) (st/map-number clock (at prev 0))) (races? ranges (at prev 2))) prev
+          (race-ticket pending (cdr ks) clock ranges)))))
+
+  ;; A job's lifetime and race record are both keyed by its exact stream/ticket pair.
+  (def- job-key ((id int) (n int)) -> str (cat (st/key id) ":" (st/key n)))
+
+  ;; Append a job only after validating ordering, and pin all referenced allocations and objects.
+  (def- enqueue ((s st/MockState) (ctx int) (id int) (node Node) (prior any)) -> st/MockReply
+    (let* ((q (timeline s id)) (n (+ (timeline-tail q) 1)) (ranges (node-accesses node))
+           (implicit (dependencies s ctx q node)) (deps (if prior (cons prior implicit) implicit))
+           (pending (st/mockstate-accesses s))
+           (clock (put (inherit s (cons (cons id (timeline-tail q)) deps) (make-map)) (st/key id) n)))
+      (if (race-ticket pending (map-keys pending) clock ranges)
+        (st/fail s 1 "unordered cross-stream memory race")
+        (let* ((jobs (put (timeline-tasks q) (st/key n) (make-job node deps clock)))
+               (pinned (if (eq (node-kind node) 'event) s (pin-nodes s (list node) 1)))
+               (ns (st/update-object pinned id (timeline-with-tasks (timeline-with-tail q n) jobs)))
+               (busy (st/mockstate-with-pending ns (st/bump-number (st/mockstate-pending s) ctx 1)))
+               (indexed (if ranges (st/mockstate-with-accesses busy (put pending (job-key id n) (vec id n ranges))) busy)))
+          (st/ok (stamp-event indexed node id n) nil)))))
+
+  ;; Apply memory effects and record a work observation for opaque kernel/library actions.
+  (def immediate ((s st/MockState) (node Node)) -> st/MockState
+    (let ((kind (node-kind node)) (a (node-a node)) (b (node-b node)) (n (node-n node)))
+      (cond ((eq kind 'copy) (st/copy-memory s a b n))
+            ((eq kind 'fill) (st/fill-memory s a n b))
+            ((eq kind 'gather) (st/repeat-memory s a (at b 0) n (at b 1)))
+            ((eq kind 'reduce) (math/run-reduction s a b n))
+            ((eq kind 'gemm) (math/run-gemm s a))
+            ((eq kind 'send)
+             (st/mockstate-with-log s (cons (vec 'work 'send (at b 0) (if (= n 0) 0 (byte (st/read-memory s a 1) 0)))
+                                        (st/mockstate-log s))))
+            ((eq kind 'batch-copy) (batch-copy s a 0))
+            ((or (eq kind 'wait) (eq kind 'wait-captured) (eq kind 'event) (eq kind 'graph-marker)) s)
+            (t (st/mockstate-with-log s (cons (vec 'work kind a b) (st/mockstate-log s)))))))
+
+  ;; A batch-copy node applies prevalidated ranges in descriptor order.
+  (def- batch-copy ((s st/MockState) (rows (vec any)) (i i64)) -> st/MockState
+    (if (= i (len rows)) s
+      (let ((r (at rows i)))
+        (batch-copy (st/copy-memory s (at r 0) (at r 1) (at r 2)) rows (fx+ i 1)))))
+
+  ;; Find the first still-pending predecessor for a queue head.
+  (def- pending-dep ((s st/MockState) (deps (list any))) -> any
+    (cond ((null deps) nil)
+          ((ticket-done? s (caar deps) (cdar deps)) (pending-dep s (cdr deps)))
+          (t (car deps))))
+
+  ;; Drain requested prefixes, following event/legacy dependencies with an explicit stack.
+  (def- drain ((s st/MockState) (goals (list any))) -> st/MockState
+    (if (null goals) s
+      (let* ((id (caar goals)) (stop (cdar goals)) (q (timeline s id)))
+        (if (or (not q) (>= (timeline-done q) stop))
+          (drain s (cdr goals))
+          (let* ((ticket (+ (timeline-done q) 1)) (job (get (timeline-tasks q) (st/key ticket)))
+                 (dep (pending-dep s (job-deps job))))
+            (if dep (drain s (cons dep goals))
+              (let* ((ctx (st/mockobject-owner (st/object s id 'stream 0)))
+                     (node (job-node job)) (ran (immediate s node))
+                     (ns (if (eq (node-kind node) 'event) ran (pin-nodes ran (list node) -1)))
+                     (unindexed (st/mockstate-with-accesses ns (del (st/mockstate-accesses ns) (job-key id ticket))))
+                     (done (st/mockstate-with-pending unindexed (st/bump-number (st/mockstate-pending ns) ctx -1)))
+                     (next (if (and (= ticket (timeline-tail q)) (not (timeline-live q)))
+                             (drop-stream done ctx id)
+                             (st/update-object done id (timeline-with-tasks (timeline-with-done q ticket)
+                                                        (del (timeline-tasks q) (st/key ticket)))))))
+                (drain next goals))))))))
+
+  ;; Synchronize each indexed timeline, including any destroyed but still busy stream.
+  (def- drain-all ((s st/MockState) (idx map) (ks (list any))) -> st/MockState
+    (if (null ks) s
+      (let* ((id (get idx (car ks))) (q (timeline s id)))
+        (drain-all (if q (drain s (list (cons id (timeline-tail q)))) s) idx (cdr ks)))))
+
+  ;; Called only after capture and fault checks have succeeded.
+  (def finish-all ((s st/MockState) (ctx int)) -> st/MockState
+    (let ((idx (stream-index s ctx))) (drain-all s idx (map-keys idx))))
+
+  ;; Drain one stream index entry when it is the default or a blocking timeline.
+  (def- finish-blocking-drain ((s st/MockState) (ctx int) (idx map) (ks (list any))) -> st/MockState
+    (if (null ks) s
+      (let* ((id (get idx (car ks))) (q (timeline s id)))
+        (finish-blocking-drain
+          (if (and q (or (timeline-default q) (= (timeline-flags q) 0)))
+              (drain s (list (cons id (timeline-tail q)))) s)
+          ctx idx (cdr ks)))))
+
+  ;; Synchronous copies and fills order against blocking timelines only.
+  (def finish-blocking ((s st/MockState) (ctx int)) -> st/MockState
+    (let ((idx (stream-index s ctx))) (finish-blocking-drain s ctx idx (map-keys idx))))
+
+  ;; Internal recordings are dependency markers; external nodes carry their capture ID.
+  (def- capture-step ((c Capture) (node Node)) -> Node
+    (cond ((not (eq (node-kind node) 'event)) node)
+          ((= (node-b node) 0) (node-with-kind node 'event-internal))
+          (t (node-with-n node (capture-id c)))))
+
+  ;; A saved capture frontier is immutable even if a later record replaces this event.
+  (def- stamp-captured ((s st/MockState) (c Capture) (node Node) (id int) (frontier map)) -> st/MockState
+    (if (not (or (eq (node-kind node) 'event) (eq (node-kind node) 'event-internal))) s
+      (let* ((ev (node-a node)) (e (st/object-data s ev 'event 0)))
+        (st/update-object s ev (make-event (event-flags e) id 0 0 (capture-id c) frontier (= (node-b node) 1))))))
+
+  ;; Add a captured step; a fork or join imports the event's immutable capture frontier.
+  (def- capture-node ((s st/MockState) (c Capture) (id int) (node Node) (deps map)) -> st/MockReply
+    (let* ((ctx (capture-owner c)) (thread (capture-thread c)) (members (capture-members c)) (k (st/key id))
+           (detail (cond ((capture-invalid c) 'invalid) ((st/option s "fail-capture-node" nil) 'node-fault) (t 'ordinary)))
+           (local (cdr (get-or members k (cons id (make-map)))))
+           (joining (capture-with-members c (put members k (cons id local))))
+           (row (capture-row s joining ctx thread id 'record detail))
+           (ticket (+ (get-or local k 0) 1))
+           (clock (put (merge-frontiers local deps (map-keys deps)) k ticket))
+           (pending (capture-accesses c)) (ranges (node-accesses node)))
+      (or (apply-row s c row (if (eq detail 'invalid) "capture is invalidated" "injected capture-node failure"))
+          (if (race-ticket pending (map-keys pending) clock ranges)
+            (st/fail s 1 "unordered cross-stream memory race in capture")
+            (let* ((ns (pin-nodes s (list node) 1))
+                   (next (capture-with-nodes (capture-with-members c (put members k (cons id clock)))
+                           (cons (capture-step c node) (capture-nodes c))))
+                   (indexed (if ranges (capture-with-accesses next (put pending (job-key id ticket) (vec id ticket ranges))) next)))
+              (st/ok (stamp-captured (save-capture ns indexed) c node id clock) nil))))))
+
+  ;; Record or enqueue a validated node; legacy work must not reach capture timelines implicitly.
+  (def submit ((s st/MockState) (ctx int) (id any) (raw Node)) -> st/MockReply
+    (let ((q (live-stream s ctx id)))
+      (if (not q) (st/fail s 1 "zero, dead or foreign stream handle")
+        (let ((c (stream-capture s id)) (node (node-with-default-ranges raw)))
+          (if c (capture-node s c id node (make-map))
+            (or (capture-gate s ctx 0 id 'legacy "legacy stream conflicts with blocking capture")
+                (enqueue s ctx id node nil)))))))
+
+  ;; A pending poll advances one local ticket and its predecessors, then reports not ready.
+  (def- poll-ticket ((s st/MockState) (id int) (message str)) -> st/MockReply
+    (st/fail (drain s (list (cons id (+ (timeline-done (timeline s id)) 1)))) 600 message))
+
+  ;; Destruction leaves queued work; stream and event queries share a progress step.
+  (def stream-op ((s st/MockState) (ctx int) (thread int) (op str) (a (vec any))) -> st/MockReply
+    (let* ((id (at a 0))
+           (q (live-stream s ctx id)))
+      (cond
+        ((equal op "cuStreamCreate")
+         (if (or (equal id 0) (equal id 1)) (new-stream s ctx id nil) (st/fail s 1 "invalid stream flags")))
+        ((not q) (st/fail s 1 "zero, dead or foreign stream handle"))
+        ((equal op "cuStreamDestroy_v2")
+         (if (timeline-default q) (st/fail s 1 "cannot destroy the default stream")
+           (or (capture-gate s ctx thread id 'inspect "cannot destroy the active capture stream")
+               (if (= (timeline-tail q) (timeline-done q)) (st/ok (drop-stream s ctx id) nil)
+                 (st/ok (st/update-object s id (timeline-with-live q nil)) nil)))))
+        (t
+         (or
+           (capture-gate s ctx thread id 'inspect (cat op " forbidden during capture"))
+           (cond
+             ((equal op "cuStreamSynchronize")
+              (if (>= (st/mockstate-syncs s) (st/option s "fail-sync-after" (st/u64-end)))
+                (st/fail s 1 "injected sync-after failure")
+                (st/ok (st/mockstate-with-syncs (drain s (list (cons id (timeline-tail q)))) (+ (st/mockstate-syncs s) 1)) nil)))
+             ((< (timeline-done q) (timeline-tail q))
+              (poll-ticket s id "stream not ready"))
+             ((st/option s "stream-busy" nil) (st/fail s 600 "stream not ready"))
+             (t (st/ok s nil))))))))
+
+  ;; Captured events keep a unique provenance even if their original stream captures again.
+  (def- event-capture ((s st/MockState) (e Event)) -> any
+    (get (st/mockstate-capture s) (st/key (event-origin e))))
+
+  ;; Apply the same event policy to a live capture and to a sealed event with no active owner.
+  (def- event-rule ((s st/MockState) (c any) (ctx int) (thread int) (id int) (call sym) (detail sym)) -> any
+    (let ((row (if c (capture-row s c ctx thread id call detail)
+                 (policy/decision (policy/rules) call 'none 'other 'other 'unrelated detail))))
+      (apply-row s c row (cat "captured event isolation: " (str (car row))))))
+
+  ;; An event wait may import a captured frontier, or snapshot a real ticket in any context.
+  (def- event-wait ((s st/MockState) (ctx int) (thread int) (stream int) (ev int) (e Event)) -> st/MockReply
+    (let* ((src (event-capture s e)) (dst (stream-capture s stream)) (sealed (and (not (= (event-origin e) 0)) (= (event-ticket e) 0))))
+      (or (capture-gate s ctx thread stream 'legacy "legacy stream conflicts with blocking capture")
+          (cond ((and src (not (= ctx (capture-owner src))))
+                 (event-rule s src ctx thread stream 'event-wait 'active-event))
+                ((and src dst (not (= (capture-id src) (capture-id dst))))
+                 (let ((r (event-rule s dst ctx thread stream 'capture-merge 'ordinary)))
+                   (event-rule (st/mockreply-state r) src ctx thread stream 'capture-merge 'ordinary)))
+                (src
+                 (or (event-rule s src ctx thread stream 'event-wait 'active-event)
+                     (capture-node s src stream (make-node 'wait-captured ev nil 0 nil nil) (event-frontier e))))
+                (sealed (event-rule s dst ctx thread stream 'event-wait 'sealed-event))
+                (dst (event-rule s dst ctx thread stream 'event-wait 'external))
+                (t (submit s ctx stream (make-node 'wait (event-stream e) (event-ticket e) 0 nil nil)))))))
+
+  ;; Only a live capture restricts who can replace its current recording.
+  (def- event-record-gate ((s st/MockState) (ctx int) (thread int) (stream int) (e Event)) -> any
+    (let ((c (event-capture s e)))
+      (if c (event-rule s c ctx thread stream 'event-record 'active-event) nil)))
+
+  ;; Validate both event and stream handles before any capture decision can invalidate state.
+  (def event-op ((s st/MockState) (ctx int) (thread int) (op str) (a (vec any))) -> st/MockReply
+    (let* ((wait (equal op "cuStreamWaitEvent"))
+           (with-flags (equal op "cuEventRecordWithFlags"))
+           (record (or with-flags (equal op "cuEventRecord")))
+           (flags (if with-flags (at a 2) 0))
+           (id (at a (if wait 1 0)))
+           (e (st/object-data s id 'event (if wait 0 ctx)))
+           (stream
+             (cond
+               (wait (at a 0))
+               (record (at a 1))
+               (t 0)))
+           (time (equal op "cuEventElapsedTime"))
+           (end (if time (st/object-data s (at a 1) 'event ctx) nil)))
+      (cond ((equal op "cuEventCreate")
+             (if (and (st/u32? id) (<= id 7)) (st/make-object s 'event ctx (make-event id 0 0 0 0 (make-map) nil))
+               (st/fail s 1 "invalid event flags")))
+            ((not e) (st/fail s 1 "zero, dead or foreign event handle"))
+            ((and (or wait record) (not (live-stream s ctx stream)))
+             (st/fail s 1 "zero, dead or foreign stream handle"))
+            ((and time (not end)) (st/fail s 1 "zero, dead or foreign end event"))
+            ((equal op "cuEventDestroy_v2")
+             (if (> (st/map-number (st/mockstate-pins s) (- 0 id)) 0) (st/fail s 1 "event is pinned by a graph")
+               (st/ok (st/retire-object s id) nil)))
+            ((and record (not (or (equal flags 0) (equal flags 1)))) (st/fail s 1 "invalid event record flags"))
+            (record (or (event-record-gate s ctx thread stream e)
+                        (submit s ctx stream (make-node 'event id flags 0 (list (- 0 id)) nil))))
+            (wait (event-wait s ctx thread stream id e))
+            (t (event-read s ctx thread op e end)))))
+
+  ;; Inspecting either event in an elapsed-time pair must honor capture isolation.
+  (def- event-read-gate ((s st/MockState) (ctx int) (thread int) (e Event)) -> any
+    (if (or (= (event-origin e) 0) (> (event-ticket e) 0)) nil
+      (let ((c (event-capture s e)))
+        (event-rule s c ctx thread (event-stream e) 'event-read (if c 'active-event 'sealed-event)))))
+
+  ;; Validate both events before checking completion. Disable-timing is flag bit 1.
+  (def- event-read ((s st/MockState) (ctx int) (thread int) (op str) (a Event) (b any)) -> st/MockReply
+    (let ((first (event-read-gate s ctx thread a)))
+      (or (if b
+            (let ((second (event-read-gate (if first (st/mockreply-state first) s) ctx thread b)))
+              (or second first)) first)
+          (cond (b (elapsed s a b))
+                ((equal op "cuEventSynchronize") (st/ok (drain s (list (cons (event-stream a) (event-ticket a)))) nil))
+                ((not (ticket-done? s (event-stream a) (event-ticket a)))
+                 (poll-ticket s (event-stream a) "event not ready"))
+                ((st/option s "event-not-ready" nil) (st/fail s 600 "event not ready"))
+                (t (st/ok s nil))))))
+
+  ;; Return deterministic logical milliseconds from two validated timing events.
+  (def- elapsed ((s st/MockState) (a Event) (b Event)) -> st/MockReply
+    (cond ((or (= (event-ticket a) 0) (= (event-ticket b) 0)
+               (= (mod (/ (event-flags a) 2) 2) 1) (= (mod (/ (event-flags b) 2) 2) 1))
+           (st/fail s 1 "elapsed time requires recorded timing events"))
+          ((or (not (ticket-done? s (event-stream a) (event-ticket a)))
+               (not (ticket-done? s (event-stream b) (event-ticket b)))) (st/fail s 600 "timing event not ready"))
+          (t (st/ok s (st/imax 0 (- (event-stamp b) (event-stamp a)))))))
+
+  ;; Only a participating stream cannot start a new capture. Independent origins may coexist.
+  (def- begin-capture ((s st/MockState) (ctx int) (thread int) (id any) (mode any)) -> st/MockReply
+    (let ((q (live-stream s ctx id)))
+      (cond ((or (not q) (timeline-default q)) (st/fail s 1 "capture needs a live explicit stream"))
+            ((not (and (st/u32? mode) (<= mode 2))) (st/fail s 1 "invalid capture mode"))
+            (t (or (capture-gate s ctx thread id 'begin "capture is already active on this stream")
+                   (st/ok (save-capture s (make-capture (st/mockstate-total s) ctx thread id mode nil nil
+                                          (put (make-map) (st/key id) (cons id (make-map))) (make-map))) nil))))))
+
+  ;; All branch tails, not just the fork event, must be reachable from the origin's tail.
+  (def- unjoined? ((members map) (ks (list any)) (origin map)) -> bool
+    (and ks (let* ((k (car ks)) (clock (cdr (get members k))))
+              (or (> (get-or clock k 0) (get-or origin k 0)) (unjoined? members (cdr ks) origin)))))
+
+  ;; A failed injected EndCapture never reaches this transition, so the capture and pins survive.
+  (def- end-capture ((s st/MockState) (ctx int) (thread int) (id any)) -> st/MockReply
+    (let ((c (if (live-stream s ctx id) (stream-capture s id) nil)))
+      (if (not c) (apply-row s nil (policy/decision (policy/rules) 'end 'none 'other 'other 'unrelated 'ordinary)
+                    "no capture on this live stream")
+        (let* ((ms (capture-members c))
+               (detail (cond ((capture-invalid c) 'invalid)
+                             ((unjoined? ms (map-keys ms) (cdr (get ms (st/key (capture-stream c))))) 'unjoined)
+                             (t 'ordinary)))
+               (row (capture-row s c ctx thread id 'end detail)) (code (nth 7 row))
+               (cleared (st/mockstate-with-capture s (del (st/mockstate-capture s) (st/key (capture-id c))))))
+          (cond ((= code 908) (st/fail s code "capture must end on its initiating thread"))
+                ((= code 903) (st/fail s code "capture must end on its origin stream"))
+                ((not (= code 0))
+                 (st/fail (pin-nodes cleared (capture-nodes c) -1) code
+                   (if (= code 901) "invalid capture discarded" "capture has unjoined streams")))
+                (t (let ((r (st/make-object cleared 'graph ctx (reverse (capture-nodes c)))))
+                     (if (= 0 (st/mockreply-code r)) r (st/fail s (st/mockreply-code r) (st/mockreply-error r))))))))))
+
+  ;; Replay preserves capture edges. Internal events stay sealed and never get a ticket.
+  (def- replay ((s st/MockState) (ctx int) (thread int) (id int) (nodes (list Node)) (prior any)) -> st/MockReply
+    (if (null nodes) (st/ok s nil)
+      (let* ((node (car nodes)) (kind (node-kind node)))
+        (if (eq kind 'event-internal) (replay s ctx thread id (cdr nodes) prior)
+          (let* ((e (if (eq kind 'event) (st/object-data s (node-a node) 'event ctx) nil))
+                 (c (if e (event-capture s e) nil))
+                 (guard (if c (event-rule s c ctx thread id 'event-record 'replay-event) nil))
+                 (r (or guard (enqueue s ctx id node prior))))
+            (if (= (st/mockreply-code r) 0) (replay (st/mockreply-state r) ctx thread id (cdr nodes) nil) r))))))
+
+  ;; Empty or internal-only graphs still have a launch ticket, including the previous launch edge.
+  (def- queue-replay ((s st/MockState) (ctx int) (thread int) (id int) (nodes (list Node)) (prior any)) -> st/MockReply
+    (let* ((r (replay s ctx thread id nodes prior)) (ns (st/mockreply-state r)))
+      (if (and (= (st/mockreply-code r) 0) (= (timeline-tail (timeline ns id)) (timeline-tail (timeline s id))))
+        (enqueue ns ctx id (make-node 'graph-marker nil nil 0 nil nil) prior) r)))
+
+  ;; Find the reversed prefix preceding the last kernel, returning nil if not present.
+  (def- before-last-kernel ((rev (list Node))) -> any
+    (cond ((null rev) nil) ((or (eq (node-kind (car rev)) 'kernel) (eq (node-kind (car rev)) 'batch-copy)) rev) (t (before-last-kernel (cdr rev)))))
+
+  ;; Launch from a snapshot, not from a live graph or from caller-owned argument storage.
+  (def- graph-launch ((s st/MockState) (ctx int) (thread int) (exec any) (id any)) -> st/MockReply
+    (let ((g (st/object s exec 'exec ctx)))
+      (cond ((not g) (st/fail s 1 "zero, dead or foreign graph executable"))
+            ((not (live-stream s ctx id)) (st/fail s 1 "zero, dead or foreign replay stream"))
+            (t (or (capture-gate s ctx thread id 'graph-launch "graph replay forbidden during capture")
+                   (capture-gate s ctx thread id 'legacy "legacy stream conflicts with blocking capture")
+                   (let* ((exe (st/mockobject-data g)) (nodes (executable-nodes exe))
+                          (prior (if (> (executable-ticket exe) 0) (cons (executable-stream exe) (executable-ticket exe)) nil))
+                          (abort (= (st/option s "abort-graph-launch" 0) (get-or (st/mockstate-counts s) "cuGraphLaunch" 0)))
+                          (cut (if abort (before-last-kernel (reverse nodes)) nil))
+                          (r (if abort (replay s ctx thread id (reverse (cdr cut)) prior)
+                               (queue-replay s ctx thread id nodes prior)))
+                          (ns (st/mockreply-state r)))
+                     (if (not (= (st/mockreply-code r) 0))
+                       (st/fail (st/mockstate-with-capture s (st/mockstate-capture ns)) (st/mockreply-code r) (st/mockreply-error r))
+                       (let* ((ticket (timeline-tail (timeline ns id)))
+                              (ordered (if (= ticket (timeline-tail (timeline s id))) ns
+                                         (st/update-object ns exec (make-executable nodes id ticket)))))
+                         (if abort (st/fail ordered 1 "injected partial graph launch")
+                           (st/ok ordered nil))))))))))
+
+  ;; Graph instantiation clones ownership, and only confirmed destruction releases it.
+  (def- graph-object-op ((s st/MockState) (ctx int) (op str) (a (vec any))) -> st/MockReply
+    (let* ((id (at a 0)) (kind (if (equal op "cuGraphExecDestroy") 'exec 'graph)) (g (st/object s id kind ctx)))
+      (cond ((not g) (st/fail s 1 "zero, dead or foreign graph handle"))
+            ((or (equal op "cuGraphDestroy") (equal op "cuGraphExecDestroy"))
+             (let ((data (st/mockobject-data g)))
+               (st/ok (pin-nodes (st/retire-object s id) (if (eq kind 'exec) (executable-nodes data) data) -1) nil)))
+            ((not (and (st/natural? (at a 1)) (< (at a 1) (st/u64-end)))) (st/fail s 1 "invalid graph flags"))
+            (t (let* ((nodes (st/mockobject-data g)) (r (st/make-object s 'exec ctx (make-executable nodes 0 0))))
+                 (if (= (st/mockreply-code r) 0)
+                   (st/ok (pin-nodes (st/mockreply-state r) nodes 1) (st/mockreply-value r)) r))))))
+
+  ;; Dispatch already arity-checked capture and graph calls.
+  (def graph-op ((s st/MockState) (ctx int) (thread int) (op str) (a (vec any))) -> st/MockReply
+    (cond ((equal op "cuStreamBeginCapture_v2") (begin-capture s ctx thread (at a 0) (at a 1)))
+          ((equal op "cuStreamEndCapture") (end-capture s ctx thread (at a 0)))
+          ((equal op "cuStreamIsCapturing")
+           (let ((q (live-stream s ctx (at a 0))))
+             (if (not q) (st/fail s 1 "zero, dead or foreign capture stream")
+               (let ((c (stream-capture s (at a 0))))
+                 (or (capture-gate s ctx thread (at a 0) 'status "legacy stream implicitly captures")
+                     (st/ok s (if c (if (capture-invalid c) 2 1) 0)))))))
+          ((equal op "cuGraphLaunch") (graph-launch s ctx thread (at a 0) (at a 1)))
+          (t (graph-object-op s ctx op a))))
+
+  ;; Memory operations share one range checker; validate both sides before any state change.
+  (def async-node ((s st/MockState) (ctx int) (dst any) (src any) (n any) (dk sym) (sk sym)) -> any
+    (let ((d (st/range-error s ctx dst n dk)) (r (st/range-error s ctx src n sk)))
+      (cond ((not (equal d "")) (cat "destination: " d))
+            ((not (equal r "")) (cat "source: " r))
+            (t (make-node 'copy dst src n (refs-for s (list dst src) nil) nil)))))
+
+  ;; Encode the low bytes of a CUDA fill value, little endian.
+  (def- pattern ((v int) (w int)) -> str
+    (if (= w 0) "" (cat (bytes-byte (mod v 256)) (pattern (/ v 256) (- w 1)))))
+
+  ;; Validate element count and byte count separately; multiplication is exact.
+  (def- fill-node ((s st/MockState) (ctx int) (dst any) (v any) (n any) (w int)) -> any
+    (if (not (and (st/u32? v) (st/natural? n))) "invalid fill value or count"
+      (let* ((bytes (* n w)) (why (st/range-error s ctx dst bytes 'device)))
+        (cond ((not (equal why "")) why)
+              ((not (= (mod dst w) 0)) "misaligned fill pointer")
+              (t (make-node 'fill dst (pattern v w) bytes (refs-for s (list dst) nil) nil))))))
+
+  ;; Normalized copy/fill ABI: destination, source/value, count, then optional stream.
+  (def memory-op ((s st/MockState) (ctx int) (thread int) (op str) (a (vec any))) -> st/MockReply
+    (let* ((async (= (len a) 4)) (id (if async (at a 3) 0))
+           (kind (sub op 2 8)) (dst (at a 0)) (src (at a 1)) (n (at a 2))
+           (copy (equal kind "Memcpy"))
+           (mode (if copy (sub op 8 12) ""))
+           (node (if copy (async-node s ctx dst src n (if (equal mode "DtoH") 'host 'device)
+                                                      (if (equal mode "HtoD") 'host 'device))
+                    (fill-node s ctx dst src n (cond ((= (byte op 9) 56) 1) ((= (byte op 10) 54) 2) (t 4))))))
+      (cond ((stringp node) (st/fail s 1 node))
+            ((not async)
+             (or (capture-gate s ctx thread 0 'legacy "legacy stream conflicts with blocking capture")
+                 (sync-memory s ctx node)))
+            ((not (live-stream s ctx id)) (st/fail s 1 "zero, dead or foreign stream handle"))
+            (t (or (if (equal mode "DtoH") (capture-gate s ctx thread id 'dtoh "device-to-host copy is forbidden in capture") nil)
+                   (submit s ctx id node))))))
+
+  ;; Synchronous work is ordered after blocking timelines, not unrelated nonblocking jobs.
+  (def- sync-memory ((s st/MockState) (ctx int) (node Node)) -> st/MockReply
+    (let* ((ns (finish-blocking s ctx)) (pending (st/mockstate-accesses ns)) (work (node-with-default-ranges node)))
+      (if (race-ticket pending (map-keys pending) (make-map) (node-accesses work))
+        (st/fail s 1 "unordered cross-stream memory race") (st/ok (immediate ns work) nil))))
+
+  ;; CPU-side fixture I/O is not a driver call. Limit materialized reads, not simulated sizes.
+  (def host-op ((s st/MockState) (ctx int) (op str) (a (vec any))) -> st/MockReply
+    (let* ((p (at a 0)) (v (at a 1)) (write (equal op "mockHostWrite"))
+           (n (if write (if (stringp v) (len v) -1) v)) (why (st/range-error s ctx p n 'host)))
+      (cond ((not (equal why "")) (st/fail s 1 why))
+            (write (st/ok (st/write-memory s p v) nil))
+            ((> n 1048576) (st/fail s 1 "host read exceeds the 1 MiB materialization limit"))
+            (t (st/ok s (st/read-memory s p n)))))))
