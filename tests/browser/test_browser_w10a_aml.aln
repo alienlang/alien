@@ -21,6 +21,7 @@
 (import browser.aml_vm :as vm)
 (import browser.aml_patch :as patch)
 (import browser.layout :as lay)
+(import browser.css_parse :as cp)
 
 ;; Fold a signed integer into a 32-bit FNV-1a digest (low and high halves).
 (def- dg ((h i64) (v i64)) -> i64
@@ -687,10 +688,181 @@
       (cons "over-60-styles-lossless" (lossless? (texts-doc "t" "en" "" (append col col) 75)))
       (cons "empty-and-long-strings-lossless" (lossless? (texts-doc "" "" "" (list "" "x" (h/rep-str "long " 60 (strbuf-new 300)) "" "x") 1))))))
 
+;; Shared-ID CSS names, inline style table and patch encoder limits, as (name . passed).
+(def- limit-checks () -> (list (pair str bool))
+  (list (cons "css-id-aliases-ignored" (css-aliases-ok? (css-aliases))) (cons "inline-styles-shared" (inline-ok?)) (cons "patch-encoder-limits" (patch-limits-ok?))
+        (cons "v1-properties-decode" (decodes? (props-v1))) (cons "origin-clauses" (origin-clauses-ok?))))
+
 ;; Count and print failed checks.
 (def- run-v3 ((xs (list (pair str bool))) (fails i64)) -> i64 !io
   (cond ((null xs) fails) ((cdr (car xs)) (run-v3 (cdr xs) fails))
-    (t (progn (print (cat "[FAIL] amlb v3 " (cat (car (car xs)) "\n"))) (run-v3 (cdr xs) (fx+ fails 1))))))
+    (t (progn (print (cat "[FAIL] " (cat (car (car xs)) "\n"))) (run-v3 (cdr xs) (fx+ fails 1))))))
+
+;; CSS names that set a ComputedStyle field, names that only share a property ID with one of them, and unknown names.
+(def- css-names () -> (vec str)
+  (vec "width" "inline-size" "min-width" "min-inline-size" "max-width" "max-inline-size" "height" "block-size" "min-height" "max-height" "gap" "grid-gap"
+       "row-gap" "grid-row-gap" "column-gap" "grid-column-gap" "top" "bottom" "left" "right" "font-size" "border-width" "border-radius" "color" "border-color"
+       "background" "background-color" "opacity" "grid-template-columns" "position" "font-weight" "overflow" "flex-wrap" "padding" "margin" "padding-top"
+       "padding-right" "padding-bottom" "padding-left" "padding-foo" "margin-top" "margin-right" "margin-bottom" "margin-left" "margin-" "paddin" "display" "clip"
+       "text-align" "font-family" "border" "border-style" "background-image" "order" "columns" "continue" "tab-size" "vertical-align" "z-index" "x"))
+(def- css-vals () -> (vec str)
+  (vec "8px" "-4px" "0" "auto" "1.5rem" "red" "#12345678" "1px 2px 3px 4px" "2px 6px" "repeat(3,1fr)" "bold" "700" "599" "sticky" "hidden" "visible" "wrap" "nowrap" "zz" "0.5" "none"))
+;; Style of one element from declaration text alone.
+(def- css-style ((decls str)) -> ast/ComputedStyle (car (cp/css-apply-rules-decls nil (car (cp/css-parse-inline-decls decls)))))
+;; Fold every name with every value, once on the default style and once over earlier declarations.
+(def- dg-css ((h i64) (i i64) (n i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((nn (len (css-names))) (d (cat (at (css-names) (fxmod i nn)) (cat ":" (at (css-vals) (fx/ i nn))))))
+      (dg-css (dg-style (dg-style h (css-style d)) (css-style (cat "border-width:3px;font-weight:bold;flex-wrap:wrap;margin:9px;padding:1px 2px;" d))) (fx+ i 1) n))))
+;; Whether the first name of each pair changes the default style and the second, its alias by property ID, does not.
+(def- css-aliases-ok? ((xs (list (pair str str)))) -> bool
+  (if (null xs) t
+    (let ((same? (lambda ((p str)) -> bool (equal (css-style (cat p ":7px")) (ast/default-computed-style)))))
+      (if (or (same? (car (car xs))) (not (same? (cdr (car xs))))) nil (css-aliases-ok? (cdr xs))))))
+(def- css-aliases () -> (list (pair str str))
+  (list (cons "width" "inline-size") (cons "min-width" "min-inline-size") (cons "max-width" "max-inline-size") (cons "height" "block-size")
+        (cons "row-gap" "grid-row-gap") (cons "column-gap" "grid-column-gap") (cons "top" "bottom") (cons "left" "right") (cons "grid-gap" "min-height") (cons "gap" "clip")))
+;; Fold the resolved style of elements against selectors that mix `.`, `#`, tags, case and empty arms, with and without a rule index.
+(def- dg-css-elems ((h i64) (i i64)) -> i64
+  (if (fx>= i 576) h
+    (let* ((sel (at (vec "p" "P.a" "p#i" "#i" "#i.a" ".a" ".a#i" ".a.b" "*" "x.b" "#" "p.") (fxmod i 12))) (tag (at (vec "p" "P" "x" "") (fxmod (fx/ i 12) 4)))
+           (id (at (vec "" "i" "I" "i.a") (fxmod (fx/ i 48) 4))) (cl (at (vec nil (list "a") (list "b" "a" "a")) (fx/ i 192)))
+           (lims (lim/browser-default-limits)) (src (cat "*{gap:1px}" (cat sel (cat "{width:3px}" (cat sel ",.b{height:4px}")))))
+           (go (lambda ((h0 i64) (sheet cp/CssSheet)) -> i64
+                 (match (cp/css-resolve-style-for-elem sheet tag id cl nil lims) ((res/Ok r) (dg-style h0 (car r))) ((res/Err e) (dg-str h0 e))))))
+      (dg-css-elems (go (match (cp/css-parse-stylesheet src 800 nil lims) ((res/Ok a) (go (go h a) (cp/make-csssheet (cp/csssheet-rules a) nil (map)))) ((res/Err e) (dg-str h e))) (cp/css-parse-stylesheet-forgiving src 800 nil lims)) (fx+ i 1)))))
+
+;; Inline style properties, each with two values that differ in that property only.
+(def- inline-kvs () -> (list (pair str str))
+  (list (cons ":w 9px" ":w 8px") (cons ":h 9px" ":h 8px") (cons ":min-w 9px" ":min-w 8px") (cons ":max-w 9px" ":max-w 8px") (cons ":margin 9px" ":margin 8px")
+        (cons ":radius 9px" ":radius 8px") (cons ":font-size 9px" ":font-size 8px") (cons ":fg #123" ":fg #124") (cons ":opacity 9" ":opacity 8") (cons ":align end" ":align center")
+        (cons ":justify end" ":justify center") (cons ":cols 3" ":cols 4") (cons ":bg #123" ":bg #124") (cons ":pad 9px" ":pad 8px") (cons ":gap 9px" ":gap 8px")
+        (cons ":bg #123 :pad 9px :gap 9px" ":bg #123 :pad 9px :gap 8px") (cons ":bg #123 :pad 9px :gap 9px :w 9px" ":bg #123 :pad 9px :gap 9px :w 8px")))
+;; `(p kv "x")` nodes for every property value.
+(def- inline-src ((xs (list (pair str str))) (acc str)) -> str
+  (if (null xs) acc (inline-src (cdr xs) (cat acc (cat "(p " (cat (car (car xs)) (cat " \"x\")(p " (cat (cdr (car xs)) " \"x\")"))))))))
+;; Fold one document per keyword of the enumerated style keys, the keywords of the other keys and unknown ones included.
+(def- dg-keywords ((h i64) (i i64)) -> i64
+  (if (fx>= i 30) h
+    (dg-keywords (dg-src h (cat "(aml 1 (head (caps none)) (view (page :" (cat (at (vec "align" "justify" "text-align") (fx/ i 10))
+                             (cat " " (cat (at (vec "start" "center" "end" "stretch" "between" "around" "left" "right" "zz" "5") (fxmod i 10)) " \"x\")))"))))
+                   (lim/browser-default-limits)) (fx+ i 1))))
+;; Every distinct inline style gets one table entry, and equal ones share it: listing the nodes twice adds no styles.
+(def- inline-ok? () -> bool
+  (let* ((one (inline-src (inline-kvs) ""))
+         (styles (lambda ((body str)) -> i64
+                   (match (ap/aml-parse (cat "(aml 1 (head (caps none)) (view (page " (cat body ")))"))) ((res/Ok d) (len (ast/amldoc-styles d))) ((res/Err e) (error e))))))
+    (and (fx= (funcall styles one) (fx+ 1 (fx* 2 (len (inline-kvs))))) (fx= (funcall styles (cat one one)) (funcall styles one)))))
+
+;; Capability clauses, valid and malformed.
+(def- cap-clauses () -> (vec str)
+  (vec "(net :same-origin)" "(net \"https://a.dev\" :same-origin)" "(net \"https://b.dev\")" "(img \"https://i.dev\")" "(embed \"https://e.dev\")" "(storage 4KiB)" "(clipboard-w)" "(clipboard-r)" "(file-open)"
+       "(external-nav)" "(embed-policy (img \"https://p.dev\") (storage 1MiB))" "(net)" "(img)" "(embed zz)" "(storage)" "(storage 1 2)" "(storage 65MiB)" "(embed-policy (zz))"
+       "(img \"https://h.dev\" \"https://g.dev\")" "(embed \"https://d.dev\" \"https://c.dev\")" "(clipboard)" "(clipboard-w=05)" "(\"file-open\")" "(file-ope)" "()" "none" "7"))
+;; Checks single-clause capability bit masks (clipboard-w 32, clipboard-r 64, file-open 128, external-nav 256).
+(def- single-caps-ok? () -> bool
+  (let ((bits (lambda ((clause str)) -> i64
+                (match (ap/aml-parse (cat "(aml 1 (head (caps " clause ")) (view (page)))"))
+                  ((res/Ok d) (ast/capmanifest-cap-mask (ast/amldoc-caps d)))
+                  ((res/Err e) (error e))))))
+    (and (fx= (funcall bits "(clipboard-w)") 32)
+         (fx= (funcall bits "(clipboard-r)") 64)
+         (fx= (funcall bits "(file-open)") 128)
+         (fx= (funcall bits "(external-nav)") 256))))
+
+;; Each origin clause sets its own capability bits and fills only its own origin list, and rejects an empty or non-origin argument list.
+(def- origin-clauses-ok? () -> bool
+  (let* ((parse (lambda ((c str)) -> (res/Result ast/AmlDoc str) (ap/aml-parse (cat "(aml 1 (head (caps " c ")) (view (page)))"))))
+         (bad? (lambda ((c str)) -> bool (match (funcall parse c) ((res/Ok _) nil) ((res/Err e) (equal e "ERR_SYNTAX:")))))
+         (is? (lambda ((c str) (mask i64) (net (list str)) (img (list str)) (emb (list str))) -> bool
+                (match (funcall parse c) ((res/Err _) nil)
+                  ((res/Ok d) (let ((m (ast/amldoc-caps d)))
+                     (and (fx= (ast/capmanifest-cap-mask m) mask) (equal (ast/capmanifest-net-origins m) net)
+                          (equal (ast/capmanifest-img-origins m) img) (equal (ast/capmanifest-embed-origins m) emb)))))))
+         (a "https://a.dev"))
+    (and (is? "(net :same-origin)" 1 (list ":same-origin") nil nil) (is? "(net \"https://a.dev\")" 2 (list a) nil nil)
+         (is? "(net :same-origin \"https://a.dev\")" 3 (list ":same-origin" a) nil nil)
+         (is? "(img \"https://a.dev\")" 4 nil (list a) nil) (is? "(embed \"https://a.dev\") (embed-policy)" 16 nil nil (list a))
+         (bad? "(net)") (bad? "(img)") (bad? "(embed)") (bad? "(net zz)") (bad? "(img zz)") (bad? "(embed zz)"))))
+
+;; Fold documents holding every pair of clauses, then zero to six embed policies (four are allowed).
+(def- dg-caps ((h i64) (i i64)) -> i64
+  (cond
+    ((and (fx= i 0) (not (single-caps-ok?)))
+     (error "single-cap flags mismatch"))
+    ((fx>= i 736) h)
+    (t
+     (let ((c (lambda ((k i64)) -> str (at (cap-clauses) k))))
+       (dg-caps (dg-src h (cat "(aml 1 (head (caps " (cat (if (fx< i 729) (cat (c (fx/ i 27)) (c (fxmod i 27))) (h/rep-str (c 10) (fx- i 729) (strbuf-new 400))) ")) (view (page)))")) (lim/browser-default-limits)) (fx+ i 1))))))
+
+;; `n` levels of boxes above `nd`.
+(def- under ((n i64) (nd ast/AmlNode)) -> ast/AmlNode
+  (if (fx<= n 0) nd (under (fx- n 1) (ast/make-amlnode (ast/NK-BOX) 0 0 65535 "" 0 0 nil (list nd)))))
+;; Text leaf with the given kind, flags, style and text length.
+(def- leaf-of ((k i64) (fl i64) (sid i64) (n i64)) -> ast/AmlNode (ast/make-amlnode k fl sid 65535 (h/rep-str "t" n (strbuf-new 16)) 0 0 nil nil))
+(def- copies ((nd ast/AmlNode) (n i64) (acc (list ast/AmlNode))) -> (list ast/AmlNode) (if (fx<= n 0) acc (copies nd (fx- n 1) (cons nd acc))))
+(def- box-of ((cs (list ast/AmlNode))) -> ast/AmlNode (ast/make-amlnode (ast/NK-BOX) 0 0 65535 "" 0 0 nil cs))
+;; Outcome of encoding a subtree insert and a subtree replacement: o = encoded, l = over a limit, e = invalid.
+(def- sub-codes ((p (list i64)) (idx i64) (nd ast/AmlNode)) -> str
+  (cat (enc-code (list (patch/PInsertChild p idx nd))) (enc-code (list (patch/PReplaceSubtree p nd)))))
+(def- enc-code ((ops (list patch/AmlPatchOp))) -> str
+  (match (patch/aml-patch-encode (patch/make-amlpatch 1 2 ops)) ((res/Ok _) "o") ((res/Err e) (if (equal e "ERR_PATCH_LIMIT:") "l" "e"))))
+;; Set-text operations that leave one byte of the encoder's budget, then `op`, whose header alone is over it.
+(def- after-full ((op patch/AmlPatchOp)) -> str
+  (let ((tx (lambda ((n i64)) -> patch/AmlPatchOp (patch/PSetText nil (h/rep-str "t" n (strbuf-new 16))))))
+    (enc-code (list (tx 65536) (tx 65536) (tx 65536) (tx 65511) op))))
+;; Exact limits of the patch encoder: node count, depth, path, index, node fields, and the wire byte budget. A header takes one byte
+;; more for an insert than for a replacement, so one text length fits only the latter.
+(def- patch-limits-ok? () -> bool
+  (let* ((k (ast/NK-TEXT)) (x (leaf-of k 0 0 1)) (big (copies (leaf-of k 0 0 65536) 3 nil)) (path (lambda ((n i64)) -> (list i64) (path-of n nil)))
+         (fill (lambda ((n i64)) -> str (sub-codes nil 0 (box-of (cons (leaf-of k 0 0 n) big)))))
+         (last-uvar 1125899906842623))
+    (and (equal (sub-codes nil 0 (box-of (copies x 511 nil))) "oo") (equal (sub-codes nil 0 (box-of (copies x 512 nil))) "ee")
+         (equal (sub-codes nil 0 (under 63 x)) "oo") (equal (sub-codes nil 0 (under 64 x)) "ee")
+         (equal (sub-codes (path 64) 0 x) "oo") (equal (sub-codes (path 65) 0 x) "ee") (equal (sub-codes (list -1) 0 x) "ee")
+         (equal (sub-codes nil -1 x) "eo") (equal (sub-codes nil last-uvar x) "oo") (equal (sub-codes nil (fx+ last-uvar 1) x) "eo")
+         (equal (sub-codes nil 0 (leaf-of -1 0 0 1)) "ee") (equal (sub-codes nil 0 (leaf-of k 8 0 1)) "ee") (equal (sub-codes nil 0 (leaf-of k 0 -1 1)) "ee")
+         (equal (sub-codes nil 0 (leaf-of k 0 0 65536)) "oo") (equal (sub-codes nil 0 (leaf-of k 0 0 65537)) "ee")
+         (equal (sub-codes nil 0 (box-of (append big (list (leaf-of k 0 0 65536) (leaf-of -1 0 0 1))))) "ll")
+         (equal (after-full (patch/PInsertChild nil 0 x)) "l") (equal (after-full (patch/PReplaceSubtree nil x)) "l")
+         (equal (fill 65488) "oo") (equal (fill 65489) "lo") (equal (fill 65490) "ll"))))
+(def- path-of ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (path-of (fx- n 1) (cons 0 acc))))
+
+;; Fold the outcome of inserting an image, embed or link into documents that grant each mix of capabilities, for URLs on and off the lists.
+(def- dg-patch-urls ((h i64) (i i64)) -> i64
+  (if (fx>= i 126) h
+    (let* ((caps (at (vec "none" "(embed-policy) (img \"https://i.dev\")" "(embed-policy) (embed \"https://e.dev\")" "(embed-policy) (net :same-origin)" "(embed-policy) (img \"https://i.dev\") (embed \"https://e.dev\")" "(embed-policy) (img \"https://e.dev\") (embed \"https://i.dev\")")
+                     (fx/ i 21)))
+           (kind (at (vec (ast/NK-IMG) (ast/NK-EMBED) (ast/NK-LINK)) (fxmod i 3)))
+           (url (at (vec "" "https://i.dev/a.png" "https://e.dev/b" "https://x.dev/" "http://i.dev/a.png" "javascript:1" "aml://demo") (fxmod (fx/ i 3) 7)))
+           (nd (ast/make-amlnode kind 0 0 65535 url 0 0 nil nil)))
+      (dg-patch-urls (match (ap/aml-parse (cat "(aml 1 (head (caps " (cat caps ")) (view (page)))"))) ((res/Err e) (dg-str h e))
+                       ((res/Ok d) (dg-scoped (dg-scoped h d nd 511) d nd (fx- 511 (lim/CAP-IMG-ALLOWLIST))))) (fx+ i 1)))))
+;; Fold the document or error of inserting `nd` into `d` for a page on `https://app.dev` whose host grants capability mask `cm`.
+(def- dg-scoped ((h i64) (d ast/AmlDoc) (nd ast/AmlNode) (cm i64)) -> i64
+  (let* ((upol (u/url-default-policy)) (org (match (u/sec-url-parse "https://app.dev/" upol) ((res/Ok su) (u/safeurl-origin su)) ((res/Err e) (error e)))))
+    (match (patch/aml-patch-apply-scoped d (st-of d) 1 (patch/make-amlpatch 1 2 (list (patch/PInsertChild nil 0 nd))) cm org upol (lim/browser-default-limits))
+      ((res/Err e) (dg-str h e)) ((res/Ok r) (dg-doc h (patch/amlpatchapplied-doc r))))))
+
+;; Fold decodes of n edited v1 payloads, whose property records carry a separate check for each field.
+(def- dg-v1-mutants ((h i64) (ws (vec str)) (n i64)) -> i64
+  (if (fx<= n 0) h
+    (let* ((sd (sub-seed 7007 n)) (w (edit-amlb (at ws (fxmod n (len ws))) sd (fx+ 1 (fxmod n 2)))))
+      (dg-v1-mutants (match (ab/aml-decode-bin w) ((res/Err e) (dg-str h e)) ((res/Ok d) (dg-doc h d))) ws (fx- n 1)))))
+;; Page with a node holding length, boolean, negative and string properties, in v1 bytes.
+(def- props-v1 () -> str
+  (wire-of (ab/aml-encode-bin (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") (ast/empty-cap-manifest) (vec (ast/default-computed-style))
+    (ast/make-amlnode (ast/NK-PAGE) 0 0 65535 "" 0 0 nil
+      (list (ast/make-amlnode (ast/NK-BOX) (ast/NFLAG-MEDIA-COND) 0 65535 "" 0 0
+              (list (ast/make-amlprop (ast/PK-MEDIA-MIN-W) (ast/VK-I64-Q4) 640 "") (ast/make-amlprop (ast/PK-MEDIA-DARK) (ast/VK-BOOL) 1 "")
+                    (ast/make-amlprop (ast/PK-COLSPAN) (ast/VK-I64-Q4) -7 "") (ast/make-amlprop (ast/PK-A11Y-LABEL) (ast/VK-STR-ID) 0 "label")) nil)
+            (span-of 2147483647) (span-of -2147483648))) nil -1) 0)))
+(def- span-of ((n i64)) -> ast/AmlNode (ast/make-amlnode (ast/NK-BOX) 0 0 65535 "" 0 0 (list (ast/make-amlprop (ast/PK-COLSPAN) (ast/VK-I64-Q4) n "")) nil))
+;; Overwriting each byte from the string table on with 0, 1, 2, 127, 128 and 255 covers every field and range check of a property record.
+(def- dg-props-v1 ((h i64) (w str) (i i64) (b i64)) -> i64
+  (cond ((fx>= b 6) (dg-props-v1 h w (fx+ i 1) 0)) ((fx>= i (len w)) h)
+    (t (dg-props-v1 (match (ab/aml-decode-bin (patch-amlb w i (h/pack-bytes (list (at (vec 0 1 2 127 128 255) b)) (strbuf-new 1))))
+                      ((res/Err e) (dg-str h e)) ((res/Ok d) (dg-doc h d))) w i (fx+ b 1)))))
 
 ;; Digest of one named group.
 (def- group ((g i64)) -> i64
@@ -705,21 +877,28 @@
       ((fx= g 6) (dg-patch-wire h0 (patch-bodies) (full-doc) 4000))
       ((fx= g 7) (dg-bounds h0))
       ((fx= g 9) (dg-compact h0 (good-docs)))
+      ((fx= g 10) (dg-css h0 0 (fx* (len (css-names)) (len (css-vals)))))
+      ((fx= g 11) (dg-css-elems h0 0))
+      ((fx= g 12) (dg-src (dg-keywords h0 0) (cat "(aml 1 (head (caps none)) (view (page " (cat (inline-src (inline-kvs) "") (cat (inline-src (inline-kvs) "") ")))"))) lims))
+      ((fx= g 13) (dg-caps h0 0))
+      ((fx= g 15) (dg-patch-urls h0 0))
+      ((fx= g 14) (let ((w (props-v1))) (dg-v1-mutants (dg-props-v1 h0 w (sec-at w 2) 0) (vec w (wire-of (ab/aml-encode-bin (full-doc) 1))) 20000)))
       (t (dg-unstyled h0 (ast/NK-H1))))))
 
 ;; Recorded digests, in group order: valid, malformed, mutated, generated, random layouts, patches, patch wire,
-;; boundaries, unstyled text, compact wire bytes (AMLB v3).
-(def- goldens () -> (vec i64) (vec 1614040418 2075069590 3354499952 531421623 1987330715 1160466665 136431942 1772336730 882969689 1282496672))
+;; boundaries, unstyled text, compact wire bytes (AMLB v3), CSS declarations, CSS elements, inline styles, capabilities,
+;; edited v1 bytes, patched URLs. The last six pin results recorded before the CSS table reorder and the merged AML branches.
+(def- goldens () -> (vec i64) (vec 1614040418 2075069590 3354499952 531421623 1987330715 1160466665 136431942 1772336730 882969689 1282496672 1829763221 632967217 4090242227 2218322996 4047976123 3421670557))
 
 ;; Run group g onward, counting matches and printing any digest that moved.
 (def- run-groups ((g i64) (fails i64)) -> i64 !io
   (if (fx>= g (len (goldens))) fails
-    (let ((d (group g)) (names (vec "valid" "malformed" "mutated" "generated" "layout-trees" "patches" "patch-wire" "boundaries" "unstyled" "compact-wire")))
+    (let ((d (group g)) (names (vec "valid" "malformed" "mutated" "generated" "layout-trees" "patches" "patch-wire" "boundaries" "unstyled" "compact-wire" "css" "css-elements" "inline-styles" "capabilities" "v1-mutants" "patch-urls")))
       (if (fx= d (at (goldens) g)) (run-groups (fx+ g 1) fails)
         (progn (print (cat "[FAIL] " (at names g) " digest " (str d) "\n")) (run-groups (fx+ g 1) (fx+ fails 1)))))))
 
 (def main () -> i64 !io
-  (let ((fails (run-groups 0 0)) (v3 (run-v3 (v3-checks) 0)) (page? (unstyled-ok? (ast/NK-PAGE))) (grid? (unstyled-ok? (ast/NK-GRID))))
+  (let ((fails (run-groups 0 0)) (v3 (run-v3 (limit-checks) (run-v3 (v3-checks) 0))) (page? (unstyled-ok? (ast/NK-PAGE))) (grid? (unstyled-ok? (ast/NK-GRID))))
     (print (cat "test_browser_w10a_aml: " (str (fx- (len (goldens)) fails)) "/" (str (len (goldens))) " digest groups match\n"))
     (if page? nil (print "[FAIL] unstyled P in a styled PAGE card inherits the card style\n"))
     (if grid? nil (print "[FAIL] unstyled P in a styled GRID card inherits the card style\n"))
