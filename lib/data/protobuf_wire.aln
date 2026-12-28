@@ -94,7 +94,7 @@
               (let ((u3 (fxor u2 (fxshr (fxand w 2130706432) 3))))
                 (if (fx= (fxand w 2147483648) 0)
                   (values 0 u3 (fx+ p 4))
-                  (rd-varint-loop s (fx+ p 4) end 4 u3)))))))
+                  (rd-varint-loop s (fx+ p 4) end 28 u3)))))))
       (rd-varint-loop s p end 0 0)))
 
   ;; Reads a 1..10 byte LEB128 varint at validated s[p..end): (values hi lo next), next -1 truncated/OOB, -2 malformed.
@@ -103,15 +103,15 @@
       (let ((b0 (byte s p)))
         (if (fx< b0 128) (values 0 b0 (fx+ p 1)) (rd-varint-in s p end)))))
 
-  ;; Accumulates up to 8 varint bytes (56 bits) in one fixnum, then hands over to the 9th and 10th byte reader.
-  (def- rd-varint-loop ((s str) (p i64) (end i64) (i i64) (acc i64)) -> (values i64 i64 i64)
+  ;; Accumulates up to 56 bits in one fixnum, carrying the bit shift directly before the final two bytes.
+  (def- rd-varint-loop ((s str) (p i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64 i64)
     (if (fx>= p end)
       (values 0 0 -1)
       (let* ((b (byte s p))
-             (acc2 (fxor acc (fxshl (fxand b 127) (fx* 7 i)))))
+             (acc2 (fxor acc (fxshl (fxand b 127) shift))))
         (cond
           ((fx< b 128) (values (fxshr acc2 32) (fxand acc2 4294967295) (fx+ p 1)))
-          ((fx< i 7) (rd-varint-loop s (fx+ p 1) end (fx+ i 1) acc2))
+          ((fx< shift 49) (rd-varint-loop s (fx+ p 1) end (fx+ shift 7) acc2))
           (t (rd-varint-tail s (fx+ p 1) end acc2))))))
 
   ;; Reads varint bytes 9 (bits 56..62) and 10 (bit 63, which must be 0 or 1 with no continuation).
@@ -123,8 +123,9 @@
         (cond
           ((fx< b8 128) (values hi (fxand acc 4294967295) (fx+ p 1)))
           ((fx>= (fx+ p 1) end) (values 0 0 -1))
-          ((fx> (byte s (fx+ p 1)) 1) (values 0 0 -2))
-          (t (values (fxor hi (fxshl (byte s (fx+ p 1)) 31)) (fxand acc 4294967295) (fx+ p 2)))))))
+          (t (let ((b9 (byte s (fx+ p 1))))
+               (if (fx> b9 1) (values 0 0 -2)
+                 (values (fxor hi (fxshl b9 31)) (fxand acc 4294967295) (fx+ p 2)))))))))
 
   ;; Unchecked length-prefix reader for validated 0 <= p <= end <= (len s) with inline 1-byte fast path.
   (def- rd-len-in ((s str) (p i64) (end i64)) -> (values i64 i64)
