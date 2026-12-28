@@ -1,0 +1,82 @@
+;;; First-order dispatch for the CPU runtime's exact wire verbs. The high bits of a
+;;; tag select a module; its low seven bits select a handler within that module.
+;;; Tags are process-local identifiers, not part of the wire protocol.
+
+(module cpu.static_dispatch
+  (import cpu.rt_iface :as rt)
+  (import cpu.bf16 :as bf)
+  (import cpu.fast_lowbit_gemm :as fast)
+  (import cpu.fp8 :as fp8)
+  (import cpu.mt_accel :as mt)
+  (import cpu.ops :as ops)
+  (import cpu.quant_extra :as quant)
+  (import cpu.tbe :as tbe)
+  (import cpu.thread_pool :as tp)
+  (export cpu-verb-tag cpu-dispatch-tag cpu-dispatch-verb cpu-dispatch-verb-on)
+
+  ;; Try the fixed family lookups once each, stopping at the first nonzero tag.
+  (defmacro first-tag (verb &rest lookups)
+    (let ((emit (lambda (self fs)
+                  (if (null fs) 0
+                    `(let ((tag# (,(car fs) ,verb)))
+                       (if (fx= tag# 0) ,(self self (cdr fs)) tag#))))))
+      (emit emit lookups)))
+
+  ;; Return the tag for an exact CPU wire name, or 0 for an unknown verb.
+  (def cpu-verb-tag ((verb str)) -> i64
+    (first-tag verb ops/verb-tag bf/verb-tag fast/verb-tag fp8/verb-tag mt/verb-tag
+      quant/verb-tag tbe/verb-tag tp/verb-tag))
+
+  ;; Recover a tag's wire name on the poisoned-session path only.
+  (def- tag-name ((tag i64)) -> (? str)
+    (case (fxshr tag 7)
+      (1 (bf/tag-name tag))
+      (2 (fast/tag-name tag))
+      (3 (fp8/tag-name tag))
+      (4 (mt/tag-name tag))
+      (5 (ops/tag-name tag))
+      (6 (quant/tag-name tag))
+      (7 (tbe/tag-name tag))
+      (8 (tp/tag-name tag))
+      (else nil)))
+
+  ;; Call the selected module without any stored handlers. Only MT verbs need a pool.
+  (def- dispatch-live ((pool (? tp/CpuPool)) (st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) (!actors !ffi !try)
+    (case (fxshr tag 7)
+      (1 (bf/dispatch-tag st tag args))
+      (2 (fast/dispatch-tag st tag args))
+      (3 (fp8/dispatch-tag st tag args))
+      (4 (mt/dispatch-tag (if (null pool) (tp/cpu-pool-for-state st) pool) st tag args))
+      (5 (ops/dispatch-tag st tag args))
+      (6 (quant/dispatch-tag st tag args))
+      (7 (tbe/dispatch-tag st tag args))
+      (8 (tp/dispatch-tag st tag args))
+      (else (rt/err-val "ERR_UNKNOWN_VERB" (str tag)))))
+
+  ;; Match the legacy dispatcher: poison wins over unknown names and argument errors.
+  (def- poisoned ((verb str)) -> (pair sym any)
+    (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+
+  ;; Dispatch a cached tag. MT verbs use the state's configured width and no parked workers.
+  (def cpu-dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) (!actors !ffi !try)
+    (if (rt/rt-poisoned? st)
+      (let ((name (tag-name tag))) (poisoned (if (null name) (str tag) name)))
+      (dispatch-live nil st tag args)))
+
+  ;; Gate poison before resolving the name or parsing arguments. SHUTDOWN is owned by the caller.
+  (def- dispatch-verb ((pool (? tp/CpuPool)) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any)
+      (!actors !ffi !try)
+    (if (and (rt/rt-poisoned? st) (not (equal verb "SHUTDOWN")))
+      (poisoned verb)
+      (let ((tag (cpu-verb-tag verb)))
+        (if (fx= tag 0) (rt/err-val "ERR_UNKNOWN_VERB" verb)
+          (dispatch-live pool st tag args)))))
+
+  ;; Dispatch an exact wire name without a registry or a caller-owned pool.
+  (def cpu-dispatch-verb ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!actors !ffi !try)
+    (dispatch-verb nil st verb args))
+
+  ;; Dispatch on a caller-owned pool to reuse parked workers for repeated MT calls.
+  (def cpu-dispatch-verb-on ((pool tp/CpuPool) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any)
+      (!actors !ffi !try)
+    (dispatch-verb pool st verb args)))

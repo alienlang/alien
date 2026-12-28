@@ -35,7 +35,7 @@
           rt-dyn-emb-root-get rt-dyn-emb-root-set!
           rt-host-alloc! rt-host-free! rt-host-ws!
           VerbRegistry make-verbregistry
-          verb-registry-new verb-register! verb-register-prefix! verb-dispatch verb-names
+          verb-registry-new verb-register! verb-register-prefix! verb-dispatch verb-names cpu-verb-case
           arg-i64 arg-u64 arg-f64 arg-str arg-dtype arg-shape arg-tensor
           rt-memcpy rt-memset shape-numel)
 
@@ -695,6 +695,40 @@
       (if (not (= ws 0)) (c-free ws) 0)
       (c-free raw)
       0))
+
+  ;; For large families, partition wire names into numeric buckets at expansion time. An exact
+  ;; string comparison inside each bucket rejects both hash collisions and case variants.
+  (defmacro cpu-verb-lookup (key &rest arms)
+    (let* ((group (lambda (self rs bins max-len)
+                    (if (null rs) (cons bins max-len)
+                      (let* ((row (car rs)) (name (car row)) (n (len name))
+                             (b (fxand (bytes-xxh32 name 0 n 0) 127)))
+                        (self self (cdr rs) (put bins b (cons row (map-get bins b))) (if (fx> n max-len) n max-len))))))
+           (plan (group group arms (map) 0)) (bins (car plan))
+           (emit (lambda (self bs acc)
+                   (if (null bs) (reverse acc)
+                     (let ((b (car bs)))
+                       (self self (cdr bs) (cons `(,b (case ,key ,@(map-get bins b) (else 0))) acc)))))))
+      `(let ((n# (len ,key)))
+         (if (fx> n# ,(cdr plan)) 0
+           (case (fxand (bytes-xxh32 ,key 0 n# 0) 127) ,@(emit emit (map-keys bins) nil) (else 0))))))
+
+  ;; Emit lookup, reverse lookup, or direct calls from (wire-name call) rows. Each family owns 128 tag slots.
+  (defmacro cpu-verb-case (family mode key &rest rows)
+    (let* ((emit (lambda (self rs tag acc)
+                   (if (null rs) (reverse acc)
+                     (let* ((row (car rs)) (name (car row))
+                            (arm (case mode
+                                   (lookup (list name tag))
+                                   (name (list tag name))
+                                   (else (list tag (cadr row))))))
+                       (self self (cdr rs) (+ tag 1) (cons arm acc)))))))
+      (let ((arms (emit emit rows (* family 128) nil)))
+        (cond
+          ((fx> (length arms) 128) (error "CPU verb family exceeds its tag range"))
+          ((and (eq mode 'lookup) (fx> (length arms) 16)) `(cpu-verb-lookup ,key ,@arms))
+          (t `(case ,key ,@arms
+                (else ,(case mode (lookup 0) (name nil) (else `(err-val "ERR_UNKNOWN_VERB" (str ,key)))))))))))
 
   ;; VerbRegistry: exact map + unique non-empty prefix list.
   (struct VerbRegistry

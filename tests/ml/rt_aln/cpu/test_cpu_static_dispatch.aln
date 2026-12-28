@@ -1,0 +1,244 @@
+;;; Differential wire-dispatch coverage for all eight CPU families, co-linked with real CAST PTX generation.
+
+(import cpu.rt_iface :as rt)
+(import cpu.static_dispatch :as cpu)
+(import cpu.bf16 :as bf)
+(import cpu.fast_lowbit_gemm :as fast)
+(import cpu.fp8 :as fp8)
+(import cpu.mt_accel :as mt)
+(import cpu.ops :as ops)
+(import cpu.quant_extra :as quant)
+(import cpu.tbe :as tbe)
+(import cpu.thread_pool :as tp)
+(import emit_cuda_cast :as cast)
+(import str :as s)
+
+;; Each symbol in an argument list refers to a fixture tensor; strings are literal wire arguments.
+(def- fixed-cases () -> (list (pair str any))
+  '(("CPU_BF16_GEMM" bf bf) ("CPU_BF16_WPACK" x) ("CPU_BF16_GEMM_PACKED" x bfpack)
+    ("CPU_BF16_CAST_TO_F32" bf) ("CPU_BF16_CAST_FROM_F32" x) ("CPU_BF16_COPY" bf)
+    ("CPU_BF16_TRANSPOSE" bf) ("CPU_BF16_ATTN" bf bf bf "1")
+    ("CPU_BF16_GEMM_FAST" bf bf) ("FP8_GEMM_CPU_FAST" fp fp scale scale "2" "2" "2")
+    ("QUANT_W8A8_GEMM_FAST" fp fp scale2 scale2 out2 "2" "2" "2")
+    ("FP8_QUANTIZE_E4M3" x) ("FP8_DEQUANTIZE_E4M3" fp) ("FP8_QUANTIZE_E5M2" x) ("FP8_DEQUANTIZE_E5M2" fp)
+    ("FP8_AMAX_SCALE" x "e4m3" "row") ("FP8_GEMM_CPU" fp fp scale scale "2" "2" "2" "NT" "bf16")
+    ("CPU_MT_GEMM_F32" x y) ("CPU_MT_BF16_GEMM" bf bf "0" "1")
+    ("CPU_MT_TBE_FWD" x offsets idx "none" "0") ("CPU_MT_ADD_F32" x y) ("CPU_MT_SILU_F32" x)
+    ("ZEROS" "f32" "2,2") ("ONES" "f32" "2,2") ("FULL" "i32" "2,2" "7") ("FILL" "f32" "4" "2.5")
+    ("ARANGE" "i64" "1" "6" "2") ("LINSPACE" "f32" "1" "4" "4") ("EYE" "f32" "2" "3")
+    ("RAND" "f32" "2,2" "42") ("RANDN" "f32" "2,2" "-42") ("FILL_RAND" "u32" "4" "-7" "0.5")
+    ("CLONE" x) ("CAST" "bf16" x)
+    ("RESHAPE" x "4") ("TRANSPOSE" x) ("PERMUTE" x "1,0") ("SLICE" x "1" "0" "2")
+    ("CAT" "1" x y) ("CONCAT" "0" x y) ("CONCAT2" x y "2" "2" "2") ("STACK" "0" x y)
+    ("SPLIT" x "1" "1") ("COPY_STRIDED" x "1" "3" "4" "-1" "4" "0" "1")
+    ("INDEX_SELECT" x "1" idx) ("EMBEDDING" x idx) ("GATHER" x idx "2" "2")
+    ("GATHER_AXIS" x "0" idx2) ("SCATTER_ADD" "2" "2" idx y) ("SCATTER_ADD_AXIS" x "1" idx2 y)
+    ("VAR" x "1" "1" "0") ("NORM" x "1" "0" "2") ("REDUCE_AXIS" "sum" x "1" "2" "2")
+    ("CLAMP" x "2" "3") ("WHERE" mask x y) ("EW_UNARY" "neg" x) ("EW_BINARY" "sub" x y)
+    ("EW_TERNARY" "where" mask x y)
+    ("QUANT_MXFP4_ENCODE" x32 q32 mxscale "1" "32") ("QUANT_MXFP4_DECODE" q32 mxscale x32 "1" "32")
+    ("QUANT_MXFP4_GEMM" x32 q32 mxscale out1 "1" "1" "32")
+    ("QUANT_NVFP4_ENCODE" x16 q16 nvscale scale "1" "16") ("QUANT_NVFP4_DECODE" q16 nvscale scale x16 "1" "16")
+    ("QUANT_NVFP4_GEMM" x16 q16 nvscale scale out1 "1" "1" "16")
+    ("QUANT_INT4_PACK" intcodes q32 "1" "32" "32") ("QUANT_INT4_UNPACK" q32 intcodes "1" "32" "32")
+    ("QUANT_INT4_GEMM" x32 q32 intzero intscale out1 "1" "1" "32" "32")
+    ("QUANT_W8A8_GEMM" fp fp scale2 scale2 out2 "2" "2" "2")
+    ("QUANT_SPARSE24_PRUNE" sparse sparse-out "1" "4") ("QUANT_SPARSE24_COMPRESS" sparse sparse-pair sparse-meta "1" "4")
+    ("QUANT_SPARSE24_GEMM" sparse sparse-pair sparse-meta out1 "1" "1" "4")
+    ("TBE_VALIDATE_CSR" offsets idx offsets "none" "1" "1")
+    ("TBE_FWD" x offsets idx offsets "none" "1" "1" "2" "0")
+    ("TBE_BWD_ADAGRAD" x accum dout offsets idx offsets "none" "1" "1" "2" "0.5" "1e-6" "0" "0" "1")
+    ("TBE_BWD_ADAGRAD_SR" bf accum dout offsets idx offsets "none" "1" "1" "2" "0.5" "1e-6" "0" "0" "1" "1" "7" "9")
+    ("TBE_QUANT_PACK" x "2" "2" "8") ("TBE_QUANT_FWD" fp params offsets idx offsets "none" "1" "1" "2" "8" "0")
+    ("CPU_SET_THREADS" "3") ("CPU_GET_THREADS") ("CPU_POOL_INFO")))
+
+;; Tensor/scalar siblings share an argument pattern but retain independent wire spellings.
+(def- binary-cases ((names (list str)) (acc (list (pair str any)))) -> (list (pair str any))
+  (if (null names) acc
+    (let ((n (car names)))
+      (binary-cases (cdr names) (cons (cons n '(x y)) (cons (cons (cat n "_SCALAR") '(x "2")) acc))))))
+
+;; Include each direct unary verb and reduction, independent of the production tag lists.
+(def- unary-cases ((names (list str)) (acc (list (pair str any)))) -> (list (pair str any))
+  (if (null names) acc (unary-cases (cdr names) (cons (cons (car names) '(x)) acc))))
+
+;; Extract the independent fixture names for the registry coverage check.
+(def- case-names ((rows (list (pair str any))) (acc (list str))) -> (list str)
+  (if (null rows) acc (case-names (cdr rows) (cons (car (car rows)) acc))))
+
+;; Every fixture must succeed before its bytes, handle identities and state changes are compared.
+(def- cases () -> (list (pair str any))
+  (unary-cases '("NEG" "ABS" "EXP" "LOG" "SQRT" "RSQRT" "SIN" "COS" "TANH" "RELU" "SIGMOID" "SILU" "GELU"
+                 "SUM" "PROD" "MAX" "MIN" "MEAN" "ARGMAX" "ARGMIN")
+    (binary-cases '("ADD" "SUB" "MUL" "DIV" "POW" "MAXIMUM" "MINIMUM" "EQ" "NE" "LT" "LE" "GT" "GE") (fixed-cases))))
+
+;; Common inputs, in handle order. Unspecified elements are left zero.
+(def- tensors () -> (list any)
+  '((x 0 (2 2) 1.0 2.0 3.0 4.0) (y 0 (2 2) 4.0 3.0 2.0 1.0)
+    (bf 8 (2 2) 16256 16384 16448 16512) (fp 9 (2 2) 56 64 68 72)
+    (scale 0 (1) 1.0) (scale2 0 (2) 1.0 2.0) (out2 0 (2 2)) (mask 6 (2 2) 1 0 0 1)
+    (idx 2 (2) 0 1) (idx2 2 (2 2) 0 1 1 0) (offsets 2 (2) 0 2)
+    (accum 0 (2) 0.25 0.5) (dout 0 (1 1 2) 1.0 2.0) (params 0 (2 2) 0.5 1.0 0.25 2.0)
+    (x32 0 (1 32) 1.0 -2.0 3.0) (q32 9 (1 16) 33 49) (mxscale 9 (1 1) 127)
+    (x16 0 (1 16) -1.0 2.0 4.0) (q16 9 (1 8) 33 49) (nvscale 9 (1 1) 56)
+    (intcodes 9 (1 32) 1 2 3 15) (intzero 9 (1 1) 1) (intscale 0 (1 1) 0.5) (out1 0 (1 1))
+    (sparse 0 (1 4) 1.0 0.0 2.0 0.0) (sparse-out 0 (1 4))
+    (sparse-pair 0 (1 2) 1.0 2.0) (sparse-meta 9 (1 1) 8)))
+
+;; Raise with the exact code and message if the named success fixture fails.
+(def- require-ok ((verb str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat verb ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Seed host memory with the data represented by the test's dtype-specific literals.
+(def- seed! ((p i64) (dt i64) (xs (list any)) (i i64)) -> i64 !ffi
+  (if (null xs) 0
+    (progn
+      (case dt
+        (0 (ffi-write-f32 p (fx* i 4) (car xs)))
+        (2 (ffi-write-i32 p (fx* i 4) (car xs)))
+        (8 (ffi-write-u16 p (fx* i 2) (car xs)))
+        (else (ffi-write-u8 p i (car xs))))
+      (seed! p dt (cdr xs) (fx+ i 1)))))
+
+;; Allocate identical but disjoint fixtures for the two dispatchers.
+(def- fixture! ((st rt/RtState) (specs (list any)) (handles (map sym i64))) -> (map sym i64) !ffi
+  (if (null specs) handles
+    (let* ((spec (car specs)) (dt (nth 1 spec))
+           (x (require-ok "fixture allocation" (rt/rt-tensor-alloc! st dt (nth 2 spec) nil))))
+      (seed! (rt/tensorslot-host-ptr x) dt (cdr (cdr (cdr spec))) 0)
+      (fixture! st (cdr specs) (put handles (car spec) (rt/tensorslot-handle x))))))
+
+;; Substitute symbols with their runtime-specific decimal handles.
+(def- wire-args ((args (list any)) (handles (map sym i64)) (acc (list str))) -> (list str)
+  (if (null args) (reverse acc)
+    (let ((a (car args)))
+      (wire-args (cdr args) handles (cons (if (symbolp a) (str (map-get handles a)) a) acc)))))
+
+;; Include normalized identity, dtype, shape and every byte of an output or in-place operand.
+(def- tensor-result ((st rt/RtState) (base i64) (h i64)) -> (list any) !ffi
+  (let* ((x (require-ok "result tensor" (rt/rt-tensor-get st h))) (n (rt/tensorslot-nbytes x)))
+    (list (fx- h base) (rt/tensorslot-dtype x) (rt/tensorslot-shape x)
+          (if (fx= n 0) nil (ffi-read-bytes (rt/tensorslot-host-ptr x) n)))))
+
+;; Normalize returned tensor handles recursively (SPLIT returns a list, TBE can return a pair).
+(def- tensor-results ((st rt/RtState) (base i64) (v any)) -> any !ffi
+  (cond ((null v) nil)
+        ((pairp v) (cons (tensor-results st base (car v)) (tensor-results st base (cdr v))))
+        (t (tensor-result st base v))))
+
+;; Normalize scalar returns and full errors separately from tensors.
+(def- result ((st rt/RtState) (base i64) (verb str) (r (pair sym any))) -> any !ffi
+  (if (eq (car r) 'err) (list 'err (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r)))
+    (list 'ok
+      (cond
+        ((or (equal verb "TBE_VALIDATE_CSR") (equal verb "CPU_SET_THREADS")
+             (equal verb "CPU_GET_THREADS") (equal verb "CPU_POOL_INFO") (s/starts-with verb "QUANT_")) (cdr r))
+        (t (tensor-results st base (cdr r)))))))
+
+;; Compare the exact bytes of all argument tensors, including caller-owned quantization outputs.
+(def- operand-results ((st rt/RtState) (base i64) (hs (map sym i64)) (args (list any)) (acc (list any))) -> (list any) !ffi
+  (cond ((null args) acc)
+        ((symbolp (car args))
+         (operand-results st base hs (cdr args) (cons (tensor-result st base (map-get hs (car args))) acc)))
+        (t (operand-results st base hs (cdr args) acc))))
+
+;; Fail with the verb and category of any discrepancy.
+(def- check ((verb str) (what str) (got any) (want any)) -> bool
+  (if (equal got want) t (error (cat verb ": " what "; got " (format-sexp got) ", want " (format-sexp want)))))
+
+;; Only the legacy oracle retains registration closures. A width-one pool owns no raw resources.
+(def- registry ((pool tp/CpuPool)) -> rt/VerbRegistry (!actors !ffi !try !dyn)
+  (tp/register-thread-pool-verbs!
+    (tbe/register-tbe-verbs!
+      (quant/register-quant-extra-verbs!
+        (ops/register-ops-verbs!
+          (mt/register-mt-accel-verbs-on!
+            (fp8/register-fp8-verbs! (fast/register-fast-lowbit-gemm-verbs! (bf/register-bf16-verbs! (rt/verb-registry-new))))
+            pool))))))
+
+;; Packed GEMM needs a pack in each runtime's own handle space; obtain it through the corresponding wire path.
+(def- add-pack ((reg rt/VerbRegistry) (st rt/RtState) (hs (map sym i64)) (static? bool)) -> (map sym i64)
+    (!actors !ffi !try !dyn)
+  (let* ((args (list (str (map-get hs 'x)))) (verb "CPU_BF16_WPACK")
+         (r (if static? (cpu/cpu-dispatch-verb st verb args) (rt/verb-dispatch reg st verb args))))
+    (put hs 'bfpack (require-ok verb r))))
+
+;; Compare a malformed call on both paths. Configuration getters intentionally ignore the arguments.
+(def- check-malformed ((reg rt/VerbRegistry) (a rt/RtState) (b rt/RtState) (verb str) (tag i64)
+                       (args-a (list str)) (args-b (list str))) -> bool (!actors !ffi !try !dyn)
+  (let* ((old (result b 0 verb (rt/verb-dispatch reg b verb args-b)))
+         (new (result a 0 verb (cpu/cpu-dispatch-verb a verb args-a))))
+    (check verb "malformed name dispatch" new old)
+    (check verb "malformed tag dispatch" (result a 0 verb (cpu/cpu-dispatch-tag a tag args-a)) old)))
+
+;; Compare valid calls, malformed calls, poison precedence and every affected operand for one verb.
+(def- check-verb ((reg rt/VerbRegistry) (verb str) (tag i64) (args (list any))) -> i64 (!actors !ffi !try !dyn)
+  (let* ((a (rt/rt-state-new 1)) (b (rt/rt-state-new 1))
+         (ha (fixture! a (tensors) (map))) (hb (fixture! b (tensors) (map)))
+         (pa (if (equal verb "CPU_BF16_GEMM_PACKED") (add-pack reg a ha t) ha))
+         (pb (if (equal verb "CPU_BF16_GEMM_PACKED") (add-pack reg b hb nil) hb))
+         (ba (map-get pa 'x)) (bb (map-get pb 'x))
+         (r (cpu/cpu-dispatch-verb a verb (wire-args args pa nil)))
+         (q (rt/verb-dispatch reg b verb (wire-args args pb nil))))
+    (require-ok verb r)
+    (require-ok verb q)
+    (check verb "result" (result a ba verb r) (result b bb verb q))
+    (check verb "operands" (operand-results a ba pa args nil) (operand-results b bb pb args nil))
+    (check verb "thread count" (rt/rt-num-threads a) (rt/rt-num-threads b))
+    (check-malformed reg a b verb tag nil nil)
+    (if (not (null args))
+      (check-malformed reg a b verb tag
+        (cons "not-an-arg" (wire-args (cdr args) pa nil))
+        (cons "not-an-arg" (wire-args (cdr args) pb nil))) t)
+    (rt/rt-set-poisoned! a)
+    (rt/rt-set-poisoned! b)
+    (let* ((bad '("not-an-arg")) (want (list 'err "ERR_SESSION_POISONED" (cat "session poisoned: " verb))))
+      (check verb "legacy poison" (result b bb verb (rt/verb-dispatch reg b verb bad)) want)
+      (check verb "name poison" (result a ba verb (cpu/cpu-dispatch-verb a verb bad)) want)
+      (check verb "tag poison" (result a ba verb (cpu/cpu-dispatch-tag a tag bad)) want))
+    (rt/rt-state-destroy! a)
+    (rt/rt-state-destroy! b)))
+
+;; Test each fixture exactly once and prove that neither name nor tag aliases another row.
+(def- check-cases ((reg rt/VerbRegistry) (rows (list (pair str any))) (seen (map i64 str))) -> (map i64 str)
+    (!actors !ffi !try !dyn)
+  (if (null rows) seen
+    (let* ((row (car rows)) (verb (car row)) (tag (cpu/cpu-verb-tag verb)))
+      (check verb "nonzero unique tag" (and (fx> tag 0) (not (map-has seen tag))) t)
+      (check-verb reg verb tag (cdr row))
+      (check-cases reg (cdr rows) (put seen tag verb)))))
+
+;; A missing CPU name is not a prefix match. Poison still wins except for the reserved SHUTDOWN verb.
+(def- check-unknown ((reg rt/VerbRegistry) (st rt/RtState) (verbs (list str))) -> i64 (!actors !ffi !try !dyn)
+  (if (null verbs) 0
+    (let* ((v (car verbs)) (want (if (and (rt/rt-poisoned? st) (not (equal v "SHUTDOWN")))
+                                   (list 'err "ERR_SESSION_POISONED" (cat "session poisoned: " v))
+                                   (list 'err "ERR_UNKNOWN_VERB" v))))
+      (check v "unknown tag" (cpu/cpu-verb-tag v) 0)
+      (check v "legacy unknown" (result st 0 v (rt/verb-dispatch reg st v nil)) want)
+      (check v "static unknown" (result st 0 v (cpu/cpu-dispatch-verb st v nil)) want)
+      (check-unknown reg st (cdr verbs)))))
+
+;; Compile the real vector-narrowing code, emit PTX, and check both FP32 narrowing directions.
+(def- check-ptx () -> bool
+  (let ((ptx (cast/emit-cuda-cast-ptx)))
+    (check "CAST PTX" "emitted code" (and (s/contains ptx ".target sm_80") (s/contains ptx "prmt.b32")
+                                        (s/contains ptx "alien_cr9_cast_f32_bf16") (s/contains ptx "alien_cr9_cast_f32_f16")) t)))
+
+;; Run the differential test and PTX emitter in one native executable; no GPU is needed.
+(def main () -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((pool (tp/cpu-pool-create 1)) (reg (registry pool)) (rows (cases))
+         (st (rt/rt-state-new 1)) (unknown '("" "NO_SUCH_VERB" "CPU_BF16_GEMM_" "add" "SHUTDOWN")))
+    (check "CPU" "legacy wire set" (s/sort-strings (rt/verb-names reg)) (s/sort-strings (case-names rows nil)))
+    (check "CPU" "verb count" (length rows) 126)
+    (check "CPU" "unique tag count" (map-len (check-cases reg rows (map))) 126)
+    (check-unknown reg st unknown)
+    (check "CPU" "unknown numeric tag" (result st 0 "" (cpu/cpu-dispatch-tag st 767 nil)) '(err "ERR_UNKNOWN_VERB" "767"))
+    (rt/rt-set-poisoned! st)
+    (check-unknown reg st unknown)
+    (rt/rt-state-destroy! st)
+    (tp/cpu-pool-destroy! pool)
+    (check-ptx)
+    (print "[PASS] CPU static dispatch: 126/126 success, error and poison parity; CAST PTX co-linked")
+    0))

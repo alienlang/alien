@@ -11,7 +11,7 @@
   (import cpu.rt_iface :as rt)
   (import f32_math :as math)
   (import macros :as m)
-  (export register-bf16-verbs! f32-bits-to-bf16 bf16-to-f32-bits)
+  (export register-bf16-verbs! f32-bits-to-bf16 bf16-to-f32-bits verb-tag tag-name dispatch-tag)
 
   ;; Narrow binary32, preserving sign and surviving NaN payload bits while quieting NaNs.
   (def f32-bits-to-bf16 ((bits i64)) -> i64
@@ -394,6 +394,28 @@
                  (v (tensor-arg st args 2 "v" (rt/DT-BF16)))
                  (causal (flag-at args 3 "causal")))
         (attention-product st q k v causal))))
+
+  ;; Exact BF16 tags and their direct calls, separate from the compatibility registry.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 1 ,mode ,key
+       ("CPU_BF16_GEMM" (gemm-bf16 ,st ,args))
+       ("CPU_BF16_WPACK" (wpack-bf16 ,st ,args))
+       ("CPU_BF16_GEMM_PACKED" (gemm-packed-bf16 ,st ,args))
+       ("CPU_BF16_CAST_TO_F32" (cast-to-f32 ,st ,args))
+       ("CPU_BF16_CAST_FROM_F32" (cast-from-f32 ,st ,args))
+       ("CPU_BF16_COPY" (copy-bf16 ,st ,args))
+       ("CPU_BF16_TRANSPOSE" (transpose-bf16 ,st ,args))
+       ("CPU_BF16_ATTN" (attention-bf16 ,st ,args))))
+
+  ;; Resolve an exact BF16 verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected BF16 handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
 
   ;; The registry is persistent: return the registry with all eight handlers installed.
   (def register-bf16-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)

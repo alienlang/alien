@@ -14,7 +14,8 @@
 ;;; A or logical column of B, then by the K block, regardless of storage layout.
 
 (module cpu.fp8
-  (export encode-e4m3 decode-e4m3 encode-e5m2 decode-e5m2 e4m3-decode-table register-fp8-verbs!)
+  (export encode-e4m3 decode-e4m3 encode-e5m2 decode-e5m2 e4m3-decode-table register-fp8-verbs!
+          verb-tag tag-name dispatch-tag)
   (import cpu.rt_iface :as rt)
   (import ml.bin_codec :as bc)
 
@@ -404,6 +405,27 @@
                        (fx< (rt/shape-numel (list m n)) 0))
                    (rt/err-val "ERR_SHAPE" "FP8 GEMM dimensions overflow"))
                   (t (run-gemm st args m n k layout dt))))))))))
+
+  ;; Exact FP8 tags and their direct calls.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 3 ,mode ,key
+       ("FP8_QUANTIZE_E4M3" (h-quantize-e4m3 ,st ,args))
+       ("FP8_DEQUANTIZE_E4M3" (h-dequantize-e4m3 ,st ,args))
+       ("FP8_QUANTIZE_E5M2" (h-quantize-e5m2 ,st ,args))
+       ("FP8_DEQUANTIZE_E5M2" (h-dequantize-e5m2 ,st ,args))
+       ("FP8_AMAX_SCALE" (h-amax ,st ,args))
+       ("FP8_GEMM_CPU" (h-gemm ,st ,args))))
+
+  ;; Resolve an exact FP8 name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected FP8 handler only on a healthy session.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (if (rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+      (verbs dispatch tag st args)))
 
   ;; Handlers share one shape: the runtime state and the verb's arguments, giving an ok or err pair.
   (type Handler (fn (rt/RtState (list str)) (pair sym any) !ffi))
