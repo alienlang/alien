@@ -1,0 +1,82 @@
+;;; Fixed results of the AArch64 NEON A8_32 and A8_256 quantizers: the status, the output bytes and the whole FPSR.
+;;; They were recorded once, under qemu-aarch64, from the C quantizers that ampk_neon_fp_s.als replaced, and no test
+;;; computes them again. The commit that added this file says how to repeat the recording. quant_vectors.aln writes them
+;;; around its QA8 and QA256 records. If those records change, fpsr-codes and the checksums have to change with them.
+
+(module kernels_bitexact.quant_golden
+  (export accepted refused fpsr-codes fpsr-of digest-a digest-p Golden
+          golden-q256 golden-in golden-status golden-fpsr golden-out)
+
+  ;; One fixed call. Input words and output bytes are runs: a count, then the value, and so on. The output covers the whole
+  ;; buffer, which holds 165 (0xA5) before the call, so a refused block and all that follow it stay 165.
+  (struct Golden (q256 i64) (in (list i64)) (status i64) (fpsr i64) (out (list i64)))
+
+  ;; Refused calls, with the bad block first and then after a block of ones: status 6 for a peak out of range (the least
+  ;; one that A8_32 refuses, 0x4afdf020, and that A8_256 refuses, 0x5f800001) and status 5 for a NaN.
+  (def refused () -> (list Golden)
+    (list
+          ;; QA8 range in block 0.
+          (make-Golden 0 (list 1 1258156064 31 0) 6 20 (list 36 165))
+          ;; QA8 range in block 1.
+          (make-Golden 0 (list 32 1065353216 1 1258156064 31 0) 6 20 (list 1 8 1 32 1 224 1 15 32 127 36 165))
+          ;; QA8 NaN in block 0.
+          (make-Golden 0 (list 1 2143289344 31 0) 5 0 (list 36 165))
+          ;; QA8 NaN in block 1.
+          (make-Golden 0 (list 32 1065353216 1 2143289344 31 0) 5 16 (list 1 8 1 32 1 224 1 15 32 127 36 165))
+          ;; QA256 range in block 0.
+          (make-Golden 1 (list 1 1602224129 255 0) 6 0 (list 276 165))
+          ;; QA256 range in block 1.
+          (make-Golden 1 (list 256 1065353216 1 1602224129 255 0) 6 16 (list 1 4 1 2 1 1 1 60 1 224 1 15 1 224 1 15 1 224 1 15 1 224 1 15 1 224 1 15 1 224 1 15 1 224 1 15 1 224 1 15 256 127 276 165))
+          ;; QA256 NaN in block 0.
+          (make-Golden 1 (list 1 2143289344 255 0) 5 0 (list 276 165))
+          ;; QA256 NaN in block 1.
+          (make-Golden 1 (list 256 1065353216 1 2143289344 255 0) 5 16 (list 1 4 1 2 1 1 1 60 1 224 1 15 1 224 1 15 1 224 1 15 1 224 1 15 1 224 1 15 1 224 1 15 1 224 1 15 1 224 1 15 256 127 276 165))))
+
+  ;; Accepted calls at the borders: zero blocks, the least and the largest scales, and lanes that tie to even.
+  (def accepted () -> (list Golden)
+    (list
+          ;; QA8 all -0.
+          (make-Golden 0 (list 32 2147483648) 0 0 (list 36 0))
+          ;; QA8 least subnormal.
+          (make-Golden 0 (list 1 1 31 0) 0 24 (list 36 0))
+          ;; QA8 scale ties to zero.
+          (make-Golden 0 (list 1 914227200 31 0) 0 24 (list 36 0))
+          ;; QA8 least subnormal scale.
+          (make-Golden 0 (list 1 914227201 31 0) 0 24 (list 1 1 1 0 1 127 1 0 1 127 31 0))
+          ;; QA8 scale ties to even.
+          (make-Golden 0 (list 1 1065364896 31 0) 0 16 (list 1 10 1 32 1 127 1 0 1 127 31 0))
+          ;; QA8 largest finite scale.
+          (make-Golden 0 (list 1 1258156063 31 0) 0 16 (list 1 255 1 123 1 127 1 0 1 127 31 0))
+          ;; QA8 lanes tie to even.
+          (make-Golden 0 (list 1 1123942400 1 1056964608 1 3204448256 1 1069547520 1 3217031168 1 1075838976 1 3223322624 25 0) 0 16 (list 1 0 1 60 1 127 1 0 1 127 2 0 1 2 1 254 1 2 1 254 25 0))
+          ;; QA256 below 2^-80.
+          (make-Golden 1 (list 1 394264575 255 0) 0 0 (list 276 0))
+          ;; QA256 at 2^-80.
+          (make-Golden 1 (list 1 394264576 255 0) 0 16 (list 1 4 1 2 1 1 1 20 1 127 15 0 1 127 255 0))
+          ;; QA256 at 2^64.
+          (make-Golden 1 (list 1 1602224128 255 0) 0 16 (list 1 4 1 2 1 1 1 92 1 127 15 0 1 127 255 0))
+          ;; QA256 lanes tie to even.
+          (make-Golden 1 (list 1 1123942400 1 1056964608 1 3204448256 1 1069547520 1 3217031168 1 1075838976 1 3223322624 249 0) 0 16 (list 2 0 1 128 1 63 1 127 15 0 1 127 2 0 1 2 1 254 1 2 1 254 249 0))))
+
+  ;; The FPSR after each of the 790 QA8 and QA256 records, one code per record in file order.
+  (def fpsr-codes () -> str
+    (bytes-concat (list "8814181100140000000000000000000000000000000000000000000000000000000000000000001"
+                        "0101010101010101010101010101010101010101010101010101010101010101010101010101010"
+                        "1010101010101010101010101010101010101010101010101010101010101010101010101010101"
+                        "0101010101010101010101010101010101010101010101010101010101010101010101010101010"
+                        "1010101010101010101010101010101010101010101010101010101010101010101010101010101"
+                        "0180144018880181801440188801818014401888018180144018880181801440188801818014401"
+                        "8880181801440188801818014401888018180144018880181801440188801818014401888018180"
+                        "1440188804818014401888018180144018880181801440188801818014401888018180144018880"
+                        "4818014401888018180144018880181801440188801818014401888018180144018880181801440"
+                        "1888018180144018880181011000100011011011011011011011011011011011011011011011011")))
+
+  ;; The FPSR of a code: 0 is 0, 1 is IXC (0x10), 4 is IXC and OFC (0x14), 8 is IXC and UFC (0x18).
+  (def fpsr-of ((code i64)) -> i64
+    (let ((c (fx- code 48))) (if (fx= c 0) 0 (fx+ 16 (fxand c 12)))))
+
+  ;; Two checksums over the 8 refused calls and then the 790 records. Each call adds its format, length, status and both
+  ;; halves of its FPSR as 32-bit little-endian words, then all its output bytes. The first is 32-bit FNV-1a. The second
+  ;; starts at 1 and takes p * 48271 + byte + 1 modulo 2^31 - 1. A change of one byte changes both.
+  (def digest-a () -> i64 152356255)
+  (def digest-p () -> i64 646556077))

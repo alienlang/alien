@@ -4,6 +4,7 @@
   (import str :as s)
   (import ml_mobile.ref_numerics :as rn)
   (import ml_mobile.ref_layout :as rl)
+  (import kernels_bitexact.quant_golden :as qg)
   (export xs32 hexn hex-bytes hex-floats mkf rand-fs rep-f fs->bits hex-words rand-bits check-hand-dq
           check-plus-zero-start fb check-edges check-zero-rules emit-dq8-file check-ref-hostile all-edges hand-dq hand-dqk concat-all
           check-layout-roundtrips check-hand-dqk quant-records comparison-records)
@@ -822,11 +823,31 @@
       (let ((it (car items)))
         (cons (dqk-line (at it 0) (at it 1) (at it 2) (at it 3)) (hand-dqk-lines (cdr items))))))
 
-  ;; Generate half-conversion, quantization, dot and packed-layout records.
+  ;; Expand the runs of quant_golden.aln.
+  (def- unrun ((xs (list i64))) -> (list i64)
+    (if (null xs) nil (append (rep-b (car xs) (cadr xs) nil) (unrun (cdr (cdr xs))))))
+
+  ;; One QFIX record per fixed call: format, length, input words, status, FPSR (low word first), output buffer.
+  (def- golden-lines ((gs (list qg/Golden))) -> (list str)
+    (if (null gs) nil
+      (let* ((g (car gs)) (in (unrun (qg/golden-in g))) (fs (qg/golden-fpsr g)))
+        (cons (cat "QFIX " (str (qg/golden-q256 g)) " " (str (len in)) (hex-words in) " " (hexn (qg/golden-status g) 1)
+                   " " (hexn fs 8) " " (hexn (fxshr fs 32) 8) " " (hex-bytes (unrun (qg/golden-out g))))
+              (golden-lines (cdr gs))))))
+
+  ;; The QFPS record: the FPSR after every QA8 and QA256 record that follows.
+  (def- fpsr-line () -> str
+    (cat "QFPS " (str (len (qg/fpsr-codes))) " " (hex-bytes (fpsr-list (qg/fpsr-codes) 0))))
+  (def- fpsr-list ((codes str) (i i64)) -> (list i64)
+    (if (fx>= i (len codes)) nil (cons (qg/fpsr-of (byte codes i)) (fpsr-list codes (fx+ i 1)))))
+
+  ;; Generate half-conversion, quantization, dot and packed-layout records. QFPS starts the two checksums that QSUM ends.
   (def quant-records () -> (list (list str))
     (list (h2f-lines 0 nil) (f2h-edge-lines (f2h-edges)) (f2h-random 20000 2463534242 nil)
+          (golden-lines (qg/accepted)) (list (fpsr-line)) (golden-lines (qg/refused))
           (qa8-edge-lines (all-edges)) (qa8-lines 336 88675123 nil)
           (qa256-edge-lines) (qa256-lines 48 112233445 nil)
+          (list (cat "QSUM " (str (len (qg/fpsr-codes))) " " (hexn (qg/digest-a) 8) " " (hexn (qg/digest-p) 8)))
           (dq-edge-lines) (plus-zero-lines) (hand-dq-lines (hand-dq))
           (dq-lines 300 123456789 nil nil) (dq-lines 300 362436069 t nil)
           (hand-dqk-lines (hand-dqk)) (dqk-edge-lines)

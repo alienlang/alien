@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
-;;; Build the portable scalar leaf, adding the relocated table on hosted ELF64.
+;;; Build the portable scalar leaf. AArch64 adds the NEON binary32 leaves, and hosted ELF64 the relocated table.
 
 (import sh :as sh)
+(import str :as s)
 
 ;; Compile with the same verification and visibility on each target.
 (def- build ((src str) (target str) (out str) (opts (list str))) -> i64 (!io !exec)
@@ -13,15 +14,19 @@
 
 ;; Pointer-table leaf references are resolved within a single Alien-S compilation unit.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv))) (target (car args)) (out (cadr args))
-         (opts (cddr args)) (src "ext/ml_mobile/ampk_scalar_s.als"))
-    (cond
-      ((or (equal target "x86-64-none") (equal target "x86-64-linux")
-           (equal target "aarch64-none") (equal target "aarch64-linux"))
-       (sh/with-temp-dir "ampk-scalar"
-         (lambda ((dir str))
-           (let ((unit (sh/path-join dir "scalar.als")))
-             (write-file unit (cat (read-file src) (read-file "ext/ml_mobile/ampk_tier_scalar_s.als")))
-             (build unit (if (or (equal target "x86-64-none") (equal target "x86-64-linux"))
-                             "x86-64-linux" "aarch64-linux") out opts)))))
-      (t (build src target out opts)))))
+  (let* ((args (cdr (sys-argv))) (target (car args)) (out (cadr args)) (opts (cddr args))
+         (src "ext/ml_mobile/ampk_scalar_s.als") (a64 (s/starts-with target "aarch64-"))
+         (elf-x64 (or (equal target "x86-64-none") (equal target "x86-64-linux")
+                      (equal target "x86-64-linux-android")))
+         (elf-a64 (or (equal target "aarch64-none") (equal target "aarch64-linux")
+                      (equal target "aarch64-linux-android")))
+         (table (or elf-x64 elf-a64)))
+    (if (or a64 table)
+      (sh/with-temp-dir "ampk-scalar"
+        (lambda ((dir str))
+          (let ((unit (sh/path-join dir "scalar.als")))
+            (write-file unit (cat (read-file src)
+                                  (if a64 (read-file "ext/ml_mobile/neon/ampk_neon_fp_s.als") "")
+                                  (if table (read-file "ext/ml_mobile/ampk_tier_scalar_s.als") "")))
+            (build unit (cond (elf-a64 "aarch64-linux") (elf-x64 "x86-64-linux") (t target)) out opts))))
+      (build src target out opts))))

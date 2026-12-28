@@ -2723,12 +2723,21 @@ $(MLM_BUILD)/ampk_validate_plan_s.o: $(MLM_VALIDATORS) ext/ml/kernels/build_fs_l
 		--quoted-def xa-mlm-view-src,xa-mlm-ops-src,xa-mlm-abi-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
 		$(MLM_FS_MINOS) --visibility hidden --optimize-size --out $@
 
+$(MLM_BUILD)/ampk_scalar_s.o: $(if $(MLM_HOST_ERR),check-ampk-host) \
+	$(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_scalar_s.als \
+	$(MLM_DIR)/ampk_tier_scalar_s.als $(MLM_DIR)/neon/ampk_neon_fp_s.als \
+	build/alien build/alien-ir-verify build/alien-run Makefile
+	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
+	mkdir -p $(MLM_BUILD)
+	build/alien-run --lib-dir lib $(MLM_DIR)/build_scalar.aln $(MLM_FP_TARGET) $@ \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
+
 $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
 	$(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c \
 	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) \
 	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) $(addprefix $(MLM_OPEN_DIR)/,ampk_open_layout_s.als ampk_open_s.als ampk_host_s.als) \
-	$(MLM_BUILD)/ampk_validate_plan_s.o $(MLM_DIR)/ampk_run_s.als $(MLM_DIR)/ampk_scalar_s.als $(MLM_DIR)/ampk_tier_scalar_s.als \
-	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(MLM_DIR)/text/ampk_ops_text_s.als \
+	$(MLM_BUILD)/ampk_validate_plan_s.o $(MLM_DIR)/ampk_run_s.als $(MLM_BUILD)/ampk_scalar_s.o \
+	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(MLM_DIR)/text/ampk_ops_text_s.als \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
 	$(MLM_DIR)/runtime/ampk_cpu_tiers_s.als $(MLM_DIR)/ampk_pool_s.als $(MLM_DIR)/runtime/build_pool.aln \
 	$(MLM_DIR)/ampk_math_e10_s.als $(MLM_DIR)/ampk_metal_meta_s.als $(MLM_ATTN_SRC) $(MLM_WT_SRCS) $(MLM_DIR)/ampk_whisper_s.als \
@@ -2748,8 +2757,6 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(MLM_FS_MINOS) --visibility hidden --optimize-size --out $(MLM_BUILD)/metal_meta_native.o
 	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_metal_e3_s.als,metal_e3_native)
 	$(call MLM_TYPED_BUILD,$(MLM_OPEN_DIR)/ampk_host_s.als,host_e3_native)
-	build/alien-run --lib-dir lib $(MLM_DIR)/build_scalar.aln $(MLM_FP_TARGET) $(MLM_BUILD)/ampk_scalar_s.o \
-		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_sample_s.als --out-obj $(MLM_BUILD)/sample_e10_native.o
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --file $(MLM_DIR)/ampk_ops_vision_s.als \
