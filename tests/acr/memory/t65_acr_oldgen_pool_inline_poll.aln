@@ -10,10 +10,10 @@
 ;;;   8. Pooled 1M / 2M buckets: long-lived actors whose 256 KiB to 1 MiB live sets need 768 KiB to 2 MiB to-spaces
 ;;;      recycle the same untrimmed slabs across many major GCs with intact data, zero-filled reuse, no fresh mapping
 ;;;      in steady state (minor faults) and bounded resident growth
-;;;   9. Deferred idle trim wake under 1 MiB < ALIEN_ACR_OLD_POOL_CAP < 4 MiB (3 MiB cap trims pooled 1 MiB slabs to
-;;;      the 1 MiB floor during a single unbounded 600 ms idle wait with no intermediate wake)
-;;;  10. Idle worker magazine trim: one worker's 3-slab 64 KiB magazine drops to 1 slab after 250 ms idle although the
-;;;      pool stays within its global keep floor
+;;;   9. Deferred idle trim wake under 1 MiB < ALIEN_ACR_OLD_POOL_CAP < 4 MiB (3 MiB cap gives a 3 MiB live to
+;;;      trimmed drop during one 600 ms idle wait)
+;;;  10. Idle worker magazine trim: one worker's 3-slab 64 KiB magazine drops to 1 slab during idle although the
+;;;      pool stays within its global keep floor, with an exact drop band
 
 (import acr_test_helpers :as th)
 
@@ -632,27 +632,35 @@
       ((:after 15000) (fail "idle-trim-cap3m down timeout")))))
 
 ;; Child mode --idle-trim-cap3m (ALIEN_ACR_WORKERS=1 ALIEN_ACR_OLD_POOL_CAP=3145728):
-;; fill the 3 MiB pool with 1 MiB slabs (1 MiB in worker magazine + 2 MiB in global bucket 4), wait once
-;; for 600 ms with no intermediate wake, and assert anonymous rw-p VA drops by at least 1.75 MiB as
-;; rt_acr_old_trim_due wakes the idle worker to trim down to the 1 MiB keep floor.
+;; four workers hold 1 MiB slabs live (4 MiB total). One 1 MiB slab is over the 3 MiB cap and is
+;; unmapped when its worker exits, the other three pool (1 MiB magazine plus 2 MiB global bucket 4), and idle
+;; trim unmaps two pooled slabs to the 1 MiB keep floor. The live to trimmed drop is thus 3 MiB. Assert the drop
+;; is 2.75 to 3.5 MiB, which proves the floor (live minus drop) is about 1 MiB. The lower edge rejects a 2 MiB
+;; floor or a partial trim, and the upper edge rejects a zero cap that unmaps all 4 MiB at exit.
 (def- run-idle-trim-cap3m-mode () -> i64 (!io !fs-ro !actors)
-  (let* ((ws (spawn-trim-cap3m (self) 4 nil))
-         (_r (await-ready-cap3m 4)))
-    (send-all ws 'go)
-    (await-down-cap3m 4)
-    ;; Warm up /proc/self/maps parsing before sampling va0 so main's own read adds no new mapping.
-    (let* ((_warm (anon-rwp-bytes))
-           (va0 (anon-rwp-bytes))
-           (_idle (recv-match ((:after 600) 0)))
-           (va1 (anon-rwp-bytes))
-           (drop (fx- va0 va1)))
-      (if (fx< drop 1835008)
-        (fail (cat "idle-trim-cap3m failed to trim pooled 1 MiB slabs during 600 ms idle: va0="
-                   (str va0) " va1=" (str va1) " drop=" (str drop)))
-        (progn
-          (print (cat "PASS t65_acr_oldgen_pool_inline_poll idle-trim-cap3m va0="
-                      (str va0) " va1=" (str va1) " drop=" (str drop)))
-          0)))))
+  (let* ((_cap (th/env-of "ALIEN_ACR_OLD_POOL_CAP"))
+         (ws (spawn-trim-cap3m (self) 4 nil))
+         (_r (await-ready-cap3m 4))
+         ;; Warm up /proc/self/maps parsing before sampling va0 so main's own read adds no new mapping.
+         (_warm (anon-rwp-bytes))
+         ;; Sample va0 while the workers still hold the 1 MiB slabs live: no slab is in the pool yet, so the
+         ;; idle trim (10 ms while over warm cap) cannot have started, however long the maps reads take.
+         (va0 (anon-rwp-bytes)))
+    (if (not (equal _cap "3145728"))
+      (fail (cat "idle-trim-cap3m wrong ALIEN_ACR_OLD_POOL_CAP=" _cap))
+      (progn
+        (send-all ws 'go)
+        (await-down-cap3m 4)
+        (recv-match ('never t) ((:after 600) nil))
+        (let* ((va1 (anon-rwp-bytes))
+               (drop (fx- va0 va1)))
+          (if (or (fx< drop 2883584) (fx> drop 3670016))
+            (fail (cat "idle-trim-cap3m failed to trim pooled 1 MiB slabs during idle: va0="
+                       (str va0) " va1=" (str va1) " drop=" (str drop)))
+            (progn
+              (print (cat "PASS t65_acr_oldgen_pool_inline_poll idle-trim-cap3m va0="
+                          (str va0) " va1=" (str va1) " drop=" (str drop)))
+              0)))))))
 
 ;; Phase 9: re-exec self under W=1 and ALIEN_ACR_OLD_POOL_CAP=3145728 to verify deferred idle trim wakes.
 (def- phase9-idle-trim-cap3m () -> i64 (!io !fs-ro !exec)
@@ -684,19 +692,25 @@
 ;; Child mode --idle-trim-mag (ALIEN_ACR_WORKERS=1 ALIEN_ACR_NURSERY_MAX=0): 12 exits on the only worker fill its
 ;; 3-slab 64 KiB magazine whatever the schedule, with the rest far below the 4 MiB global keep floor. Idling
 ;; must then unmap two slabs (128 KiB anonymous VA) as rt_acr_old_pool_trim_idle leaves the magazine at one.
+;; Assert the drop is 128 to 160 KiB, so a disabled pool that unmaps all 768 KiB at exit cannot pass, and a
+;; magazine trimmed to zero slabs (192 KiB drop) cannot pass.
 (def- run-idle-trim-mag-mode () -> i64 (!io !fs-ro !actors)
   (let* ((ws (spawn-mag-trim (self) 12 nil))
-         (_r (await-ready-cap3m 12)))
+         (_r (await-ready-cap3m 12))
+         (_warm (anon-rwp-bytes))
+         ;; Sample va0 while the workers still hold their live sets: no slab is in the magazine yet, so the
+         ;; idle magazine trim cannot have started, however long the maps reads take.
+         (va0 (anon-rwp-bytes)))
     (send-all ws 'go)
     (await-down-cap3m 12)
-    (let* ((_warm (anon-rwp-bytes))
-           (va0 (anon-rwp-bytes))
-           (drop (mag-idle-drop va0 4)))
-      (if (fx< drop 131072)
+    (let* ((drop (mag-idle-drop va0 4))
+           (va1 (fx- va0 drop)))
+      (if (or (fx< drop 131072) (fx> drop 163840))
         (fail (cat "idle-trim-mag failed to trim the idle 64 KiB worker magazine: va0="
-                   (str va0) " drop=" (str drop)))
+                   (str va0) " va1=" (str va1) " drop=" (str drop)))
         (progn
-          (print (cat "PASS t65_acr_oldgen_pool_inline_poll idle-trim-mag va0=" (str va0) " drop=" (str drop)))
+          (print (cat "PASS t65_acr_oldgen_pool_inline_poll idle-trim-mag va0=" (str va0)
+                      " va1=" (str va1) " drop=" (str drop)))
           0)))))
 
 ;; Phase 10: re-exec self under W=1, 64 MiB old-gen cap, and ALIEN_ACR_NURSERY_MAX=0 to verify idle magazine trimming.
