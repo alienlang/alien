@@ -1,0 +1,231 @@
+;;; Pure .cube token scanners and exact 44-slot base-10 to Q8 conversion.
+
+(module media_lut_cube
+  (export clamp-q8 skip-ws scan-tok-end find-lf parse-uint parse-rgb-triple check-domain-line kw-eq?)
+  (import result :as res)
+  (import media_frame :as mf)
+
+  ;; Clamps Q8 LUT value to [0, 65280].
+  (def clamp-q8 ((x i64)) -> i64
+    (cond
+      ((fx< x 0) 0)
+      ((fx> x 65280) 65280)
+      (t x)))
+
+  ;; Returns true iff byte b is ASCII whitespace (space, tab, CR).
+  (def- ws-byte? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13)))
+
+  ;; Skips horizontal whitespace starting at pos up to lim.
+  (def skip-ws ((s str) (pos i64) (lim i64)) -> i64
+    (if (and (fx< pos lim) (ws-byte? (byte s pos)))
+      (skip-ws s (fx+ pos 1) lim)
+      pos))
+
+  ;; Finds end of non-whitespace token starting at pos up to lim.
+  (def scan-tok-end ((s str) (pos i64) (lim i64)) -> i64
+    (if (and (fx< pos lim) (not (ws-byte? (byte s pos))))
+      (scan-tok-end s (fx+ pos 1) lim)
+      pos))
+
+  ;; Finds end of current line (index of LF or n).
+  (def find-lf ((s str) (pos i64) (n i64)) -> i64
+    (if (or (fx>= pos n) (fx= (byte s pos) 10))
+      pos
+      (find-lf s (fx+ pos 1) n)))
+
+  ;; Multiplies decimal digits stored in d[0..k-1] (MSD first) by 65280 into 44-slot p (LSD at 0).
+  (def- mul-digits-65280! ((d i32-vec) (k i64) (j i64) (p !i32-vec) (carry i64)) -> !i32-vec
+    (if (fx< j 0)
+      (mul-carry-out! p k carry)
+      (let* ((pos (fx- (fx- k 1) j))
+             (prod (fx+ (fx* (i32-vec-ref d j) 65280) carry))
+             (dig (fxmod prod 10))
+             (nc (fx/ prod 10))
+             ((p1 !i32-vec) (i32-vec-set p pos dig)))
+        (mul-digits-65280! d k (fx- j 1) p1 nc))))
+
+  ;; Propagates remaining carry digits into slots pos..43 of p.
+  (def- mul-carry-out! ((p !i32-vec) (pos i64) (carry i64)) -> !i32-vec
+    (if (or (fx<= carry 0) (fx>= pos 44))
+      p
+      (let (((p1 !i32-vec) (i32-vec-set p pos (fxmod carry 10))))
+        (mul-carry-out! p1 (fx+ pos 1) (fx/ carry 10)))))
+
+  ;; Extracts integer quotient from p[lo..hi] inclusive (MSD at hi).
+  (def- extract-range ((p i32-vec) (lo i64) (hi i64) (acc i64)) -> i64
+    (if (fx< hi lo)
+      acc
+      (extract-range p lo (fx- hi 1) (fx+ (fx* acc 10) (i32-vec-ref p hi)))))
+
+  ;; Returns true iff any digit in p[0..hi] is non-zero.
+  (def- any-nonzero? ((p i32-vec) (i i64) (hi i64)) -> bool
+    (cond
+      ((fx> i hi) nil)
+      ((not (fx= (i32-vec-ref p i) 0)) t)
+      (t (any-nonzero? p (fx+ i 1) hi))))
+
+  ;; Trims trailing zeros from d[0..k-1], returning (k' . stripped-count).
+  (def- trim-trail ((d i32-vec) (k i64) (stripped i64)) -> (pair i64 i64)
+    (if (and (fx> k 0) (fx= (i32-vec-ref d (fx- k 1)) 0))
+      (trim-trail d (fx- k 1) (fx+ stripped 1))
+      (cons k stripped)))
+
+  ;; Parses up to 3 exponent digits in [pos, end), returning (ok . exp-val).
+  (def- parse-exp-digits ((s str) (pos i64) (end i64) (cnt i64) (acc i64)) -> (pair bool i64)
+    (if (fx>= pos end)
+      (cons (and (fx>= cnt 1) (fx<= cnt 3)) acc)
+      (let ((b (byte s pos)))
+        (if (and (fx>= b 48) (fx<= b 57) (fx< cnt 3))
+          (parse-exp-digits s (fx+ pos 1) end (fx+ cnt 1) (fx+ (fx* acc 10) (fx- b 48)))
+          (cons nil 0)))))
+
+  ;; Parsed decimal mantissa + exponent parts (non-clamped, used by both value & domain parsers).
+  (struct CubeParts
+    (neg bool)
+    (digits i32-vec)
+    (k i64)
+    (exp10 i64))
+
+  ;; Parses mantissa and optional exponent into CubeParts or Err; enforces digits on both sides of '.'.
+  (def- parse-mantissa ((s str) (pos i64) (end i64) (neg? bool) (seen-dot? bool) (seen-int? bool) (seen-frac? bool)
+                        (d !i32-vec) (k i64) (frac-seen i64)) -> (res/Result CubeParts str)
+    (if (fx>= pos end)
+      (if (or (not seen-int?) (and seen-dot? (not seen-frac?)))
+        (mf/media-err "media: invalid .cube float token")
+        (res/Ok (make-CubeParts neg? d k (fx- 0 frac-seen))))
+      (let ((b (byte s pos)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (let ((dig (fx- b 48))
+                 (si (if seen-dot? seen-int? t))
+                 (sf (if seen-dot? t seen-frac?))
+                 (nf (if seen-dot? (fx+ frac-seen 1) frac-seen)))
+             (if (and (fx= k 0) (fx= dig 0))
+               (parse-mantissa s (fx+ pos 1) end neg? seen-dot? si sf d 0 nf)
+               (let (((d1 !i32-vec) (i32-vec-set d k dig)))
+                 (parse-mantissa s (fx+ pos 1) end neg? seen-dot? si sf d1 (fx+ k 1) nf)))))
+          ((and (fx= b 46) (not seen-dot?) seen-int?)
+           (parse-mantissa s (fx+ pos 1) end neg? t seen-int? nil d k frac-seen))
+          ((and (or (fx= b 101) (fx= b 69)) seen-int? (or (not seen-dot?) seen-frac?))
+           (let* ((ep0 (fx+ pos 1))
+                  (eneg? (and (fx< ep0 end) (fx= (byte s ep0) 45)))
+                  (ep1 (if (and (fx< ep0 end) (or (fx= (byte s ep0) 45) (fx= (byte s ep0) 43)))
+                         (fx+ ep0 1) ep0))
+                  (er (parse-exp-digits s ep1 end 0 0)))
+             (if (not (car er))
+               (mf/media-err "media: invalid .cube exponent")
+               (let ((lex-exp (if eneg? (fx- 0 (cdr er)) (cdr er))))
+                 (res/Ok (make-CubeParts neg? d k (fx- lex-exp frac-seen)))))))
+          (t (mf/media-err "media: invalid .cube float token"))))))
+
+  ;; Shared sign/length check and mantissa parse for both .cube value and domain tokens.
+  (def- parse-cube-parts ((s str) (start i64) (end i64) (bad-msg str)) -> (res/Result CubeParts str)
+    (let ((tlen (fx- end start)))
+      (if (or (fx<= tlen 0) (fx> tlen 32))
+        (mf/media-err "media: .cube token length out of 1..32")
+        (let* ((b0 (byte s start))
+               (neg? (fx= b0 45))
+               (p0 (if (or (fx= b0 45) (fx= b0 43)) (fx+ start 1) start)))
+          (if (fx>= p0 end)
+            (mf/media-err bad-msg)
+            (parse-mantissa s p0 end neg? nil nil nil (i32-vec-make 32 0) 0 0))))))
+
+  ;; Converts normalized decimal digits d[0..k-1] * 10^exp10 into exact half-even Q8 [0, 65280].
+  (def- finish-cube-float ((neg? bool) (d i32-vec) (k0 i64) (exp0 i64)) -> (res/Result i64 str)
+    (let* ((tr (trim-trail d k0 0))
+           (k (car tr))
+           (exp10 (fx+ exp0 (cdr tr))))
+      (cond
+        ((or neg? (fx= k 0)) (res/Ok 0))
+        (t
+         (let ((mag (fx+ (fx- k 1) exp10)))
+           (cond
+             ((fx<= mag -7) (res/Ok 0))
+             ((fx>= mag 0) (res/Ok 65280))
+             (t
+              (let* ((fdigs (fx- 0 exp10))
+                     (p (mul-digits-65280! d k (fx- k 1) (i32-vec-make 44 0) 0))
+                     (hi-slot (let ((h0 (fx+ k 5))) (if (fx> h0 43) 43 h0)))
+                     (q (extract-range p fdigs hi-slot 0))
+                     (top-f (if (fx> fdigs 0) (i32-vec-ref p (fx- fdigs 1)) 0))
+                     (tail-nz? (if (fx> fdigs 1) (any-nonzero? p 0 (fx- fdigs 2)) nil))
+                     (round-up? (or (fx> top-f 5)
+                                    (and (fx= top-f 5) tail-nz?)
+                                    (and (fx= top-f 5) (not tail-nz?) (fx= (fxand q 1) 1)))))
+                (res/Ok (clamp-q8 (if round-up? (fx+ q 1) q)))))))))))
+
+  ;; Parses one <= 32-char .cube numeric token s[start..end) into exact Q8 [0, 65280].
+  (def- parse-cube-token ((s str) (start i64) (end i64)) -> (res/Result i64 str)
+    (match (parse-cube-parts s start end "media: invalid .cube float token")
+      ((res/Err e) (mf/media-err e))
+      ((res/Ok cp)
+       (finish-cube-float (cubeparts-neg cp) (cubeparts-digits cp)
+                          (cubeparts-k cp) (cubeparts-exp10 cp)))))
+
+  ;; Checks whether one <= 32-char domain token equals exact mathematical 0 (want=0) or 1 (want=1), without clamping.
+  (def- check-domain-tok ((s str) (start i64) (end i64) (want i64)) -> (res/Result bool str)
+    (match (parse-cube-parts s start end "media: invalid .cube domain token")
+      ((res/Err e) (mf/media-err e))
+      ((res/Ok cp)
+       (let* ((is-neg (cubeparts-neg cp))
+              (d (cubeparts-digits cp))
+              (tr (trim-trail d (cubeparts-k cp) 0))
+              (k (car tr))
+              (exp10 (fx+ (cubeparts-exp10 cp) (cdr tr)))
+              (ok (if (fx= want 0)
+                    (fx= k 0)
+                    (and (not is-neg) (fx= k 1) (fx= (i32-vec-ref d 0) 1) (fx= exp10 0)))))
+         (if ok (res/Ok t) (mf/media-err "media: .cube only supports [0, 1] domain"))))))
+
+  ;; Parses positive integer token s[start..end) (returns -1 on invalid).
+  (def parse-uint ((s str) (pos i64) (end i64) (acc i64)) -> i64
+    (if (fx>= pos end)
+      acc
+      (let ((b (byte s pos)))
+        (if (and (fx>= b 48) (fx<= b 57) (fx< acc 1000000))
+          (parse-uint s (fx+ pos 1) end (fx+ (fx* acc 10) (fx- b 48)))
+          -1))))
+
+  ;; Splits a 3-token line s[p0..le) into (values e0 p1 e1 p2 e2); returns e0=-1 unless exactly 3 tokens exist.
+  (def- split-3-toks ((s str) (p0 i64) (le i64)) -> (values i64 i64 i64 i64 i64)
+    (let* ((e0 (scan-tok-end s p0 le))
+           (p1 (skip-ws s e0 le))
+           (e1 (scan-tok-end s p1 le))
+           (p2 (skip-ws s e1 le))
+           (e2 (scan-tok-end s p2 le))
+           (p3 (skip-ws s e2 le)))
+      (if (or (fx>= p1 le) (fx>= p2 le) (fx< p3 le))
+        (values -1 0 0 0 0)
+        (values e0 p1 e1 p2 e2))))
+
+  ;; Parses three RGB tokens from one .cube data line into packed Q8 (vr | vg<<17 | vb<<34).
+  (def parse-rgb-triple ((s str) (p0 i64) (le i64)) -> (res/Result i64 str)
+    (bind (e0 p1 e1 p2 e2) (split-3-toks s p0 le)
+      (if (fx< e0 0)
+        (mf/media-err "media: .cube data line must have exactly 3 values")
+        (match (parse-cube-token s p0 e0)
+          ((res/Err e) (mf/media-err e))
+          ((res/Ok vr)
+           (match (parse-cube-token s p1 e1)
+             ((res/Err e) (mf/media-err e))
+             ((res/Ok vg)
+              (match (parse-cube-token s p2 e2)
+                ((res/Err e) (mf/media-err e))
+                ((res/Ok vb) (res/Ok (fxor vr (fxor (fxshl vg 17) (fxshl vb 34)))))))))))))
+
+  ;; Validates DOMAIN_MIN (want=0) or DOMAIN_MAX (want=1) 3-token line using exact unclamped comparison.
+  (def check-domain-line ((s str) (p0 i64) (le i64) (want i64)) -> (res/Result bool str)
+    (bind (e0 p1 e1 p2 e2) (split-3-toks s p0 le)
+      (if (fx< e0 0)
+        (mf/media-err "media: invalid .cube domain line")
+        (match (check-domain-tok s p0 e0 want)
+          ((res/Err e) (mf/media-err e))
+          ((res/Ok _)
+           (match (check-domain-tok s p1 e1 want)
+             ((res/Err e) (mf/media-err e))
+             ((res/Ok _) (check-domain-tok s p2 e2 want))))))))
+
+  ;; Zero-allocation keyword equality check on s[p0..e0).
+  (def kw-eq? ((s str) (p0 i64) (e0 i64) (kw str)) -> bool
+    (and (fx= (fx- e0 p0) (len kw)) (string-eq-at s p0 kw))))

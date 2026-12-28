@@ -2,7 +2,7 @@
 ;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
 ;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
 ;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
-;;; automated 318-case negative self-tests (--self-test).
+;;; automated 319-case negative self-tests (--self-test).
 (import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
@@ -363,7 +363,8 @@
 ;; Exact singleton prohibited encoder, thumbnail, and camera-pipeline modules.
 (def- prohibited-decode-exact () -> (list str)
   (list "png_enc" "gif_encode" "gif_quant" "bmp" "jpeg_fdct" "jpeg_thumb"
-        "media_lut" "media_pipeline" "media_filter" "media_resize"))
+        "media_lut" "media_lut_cube" "media_pipeline" "media_filter"
+        "media_resize" "media_resize_budget" "media_resize_swar"))
 
 ;; Prohibited wildcard module family prefixes (matching any shard under these families).
 (def- prohibited-decode-prefixes () -> (list str)
@@ -1769,6 +1770,9 @@
          ;; 43) Wave 12 prohibited media_tile import in decode-only closure
          (mdc43 (replace-once mdc "(import result :as res)" "(import result :as res)\n  (import media_tile :as bad)"))
          (miss43 (check-decode-import-closure (decode-only-roots) "media_decode_core" mdc43 nil))
+         ;; A decode-only FFI root cannot import a split-out LUT helper directly.
+         (mfw-cube (replace-once mfw "(import result :as res)" "(import result :as res)\n(import media_lut_cube :as bad)"))
+         (miss-cube (check-decode-import-closure (decode-only-roots) "media_ffi_decode_wasm" mfw-cube nil))
          (rc (first-fail
                (list
                  (cons (ast/str-in-list? "webp_vp8_enc:finalize-riff:final-caps-ok" miss33) ": weakened vp8-enc-final-caps-ok was accepted")
@@ -1781,7 +1785,8 @@
                  (cons (any-starts-with? miss40 "closure:png_decode:unresolved-import:nonexistent_media_mod_xyz") ": unresolved import in png_decode was accepted")
                  (cons (any-starts-with? miss41 "closure:media_ffi_decode_wasm:prohibited:webp_anim_enc") ": prohibited webp_anim_enc import was accepted")
                  (cons (any-starts-with? miss42 "closure:media_ffi_decode_wasm:prohibited:media_meta") ": prohibited media_meta import was accepted")
-                 (cons (any-starts-with? miss43 "closure:media_ffi_decode_wasm:prohibited:media_tile") ": prohibited media_tile import was accepted")))))
+                 (cons (any-starts-with? miss43 "closure:media_ffi_decode_wasm:prohibited:media_tile") ": prohibited media_tile import was accepted")
+                 (cons (ast/str-in-list? "closure:media_ffi_decode_wasm:prohibited:media_lut_cube" miss-cube) ": prohibited media_lut_cube import was accepted")))))
     (if (fx= rc 0) (run-self-test-w13 jp jt mt vp8) rc)))
 
 ;; Automated negative gate self-test without mutating repository files.

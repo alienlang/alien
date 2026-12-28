@@ -109,6 +109,31 @@
            ((got !u8-vec) (mlut/lut-apply-plan! lplan (u8-vec-copy (u8-vec-make n 0) 0 src 0 n) 0 (fxshl w 2) w h 4)))
       (u8-vec-eq-range src 0 got 0 n)))
 
+  ;; A 256x256 grid addresses every (R,G) and every (G,B) index used by the built-in G5 LUT.
+  (def- g5-table-grid! ((buf !u8-vec) (i i64)) -> !u8-vec
+    (if (fx= i 65536)
+      buf
+      (let* ((r (fxand i 255))
+             (g (fxshr i 8))
+             (p (fxor 4278190080 (fxor (fxshl r 16) (fxor (fxshl g 8) r)))))
+        (g5-table-grid! (u8-vec-set-u32 buf (fxshl i 2) p) (fx+ i 1)))))
+
+  ;; Compares the known-shape constructor with generic LUT classification across all table entries.
+  (def- check-g5-constructor () -> bool
+    (let ((preset (mlut/lut-g5-reference-33)))
+      (match (mlut/lut-from-entries 33 (mlut/lut-entries preset))
+        ((res/Err _) nil)
+        ((res/Ok generic)
+         (let* ((p (mlut/lut-plan preset))
+                (g (mlut/lut-plan generic))
+                ((a !u8-vec) (g5-table-grid! (u8-vec-make 262144 0) 0))
+                ((b !u8-vec) (u8-vec-copy (u8-vec-make 262144 0) 0 a 0 262144))
+                ((out-a !u8-vec) (mlut/lut-apply-plan! p a 0 1024 256 256 4))
+                ((out-b !u8-vec) (mlut/lut-apply-plan! g b 0 1024 256 256 4)))
+           (and (mlut/lut-plan-can-fuse-vig? p)
+                (mlut/lut-plan-can-fuse-vig? g)
+                (u8-vec-eq-range out-a 0 out-b 0 262144)))))))
+
   ;; Regression tests for R1 camera optimizations: mirror vignette, fused LUT+Vignette, 3:2 Area R4 SIMD/SWAR/opaque, and 1D LUT.
   (def test-r1-cam-opt-parity ((errs (list str))) -> (list str)
     (let* ((fl (mf/frame-default-limits))
@@ -169,6 +194,7 @@
       (->> errs
         (h/chk vig-ok "r1-vig-mirror-exact-matrix")
         (h/chk fused-ok "r1-fused-lut-vig-exact-matrix")
+        (h/chk (check-g5-constructor) "g5-constructor-matches-generic-lut-tables")
         (h/chk guard-ok "r1-fused-lut-vig-totality-guards")
         (h/chk area32-ok "r1-area32-simd-swar-opaque-exact-matrix")
         (h/chk lut1d-ok "r1-lut1d-2x-unroll-parity"))))
