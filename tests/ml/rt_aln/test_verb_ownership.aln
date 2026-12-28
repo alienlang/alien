@@ -1,0 +1,498 @@
+;;; Verb ownership of the CPU and IO runtime modules, and the edge cases of DLPack shapes and SHM names.
+;;; Auto-discovered by tests/ml/run_ml_tests.aln rt_aln. Needs no GPU, model files or peers.
+;;;
+;;; Each CPU and IO .aln file must be classified in OWNERS or NO-VERB-MODULES. All verbs must fit in one registry.
+;;; When adding a verb, update its OWNERS row and the expected totals in check-ownership!.
+(import cpu.ann_pq :as ann-pq)
+(import cpu.bf16 :as bf16)
+(import cpu.compat_hybrid_optim :as compat-ho)
+(import cpu.compat_paged_fused_emb :as compat-pfe)
+(import cpu.compat_plan_ops :as compat-plan)
+(import cpu.compat_tensor_quant :as compat-tq)
+(import cpu.cpu_fused :as fused)
+(import cpu.dyn_emb :as dyn-emb)
+(import cpu.fast_lowbit_gemm :as lowbit)
+(import cpu.featprep :as feat)
+(import cpu.fp8 :as fp8)
+(import cpu.gemm :as gemm)
+(import cpu.hstu :as hstu)
+(import cpu.interact :as interact)
+(import cpu.linalg_fft :as linalg)
+(import cpu.lora :as lora)
+(import cpu.moe_ssm :as moe)
+(import cpu.mt_accel :as mt)
+(import cpu.mt_accel_ml :as mt-ml)
+(import cpu.ops :as ops)
+(import cpu.optim_sched :as optim)
+(import cpu.qdecode :as qdecode)
+(import cpu.quant_extra :as quant)
+(import cpu.rl_grpo :as rl)
+(import cpu.rt_iface :as rt)
+(import cpu.sampling :as sampling)
+(import cpu.sparse_csr :as sparse)
+(import cpu.tbe :as tbe)
+(import cpu.thread_pool :as tp)
+(import cpu.vision_audio :as vision)
+(import io.bulk_io :as bulk)
+(import io.checkpoint :as ckpt)
+(import io.compat_arrow_ckpt_bulk :as compat-io)
+(import io.dlpack :as dl)
+(import io.gguf :as gguf)
+(import io.npy :as npy)
+(import io.register :as io)
+(import io.safetensors :as st)
+(import io.safetensors_w4 :as w4)
+(import io.shm :as shm)
+(import io.tokenizer_io :as tok)
+(import io.wire_codec :as wire)
+(import sh :as sh)
+(import str :as s)
+
+;; Stop with the name of the failed invariant.
+(def- check! ((pass bool) (label str)) -> bool
+  (if pass t (error label)))
+
+;; The value of a successful result, or a failure that shows the runtime error.
+(def- value! ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; "ok", or the error code of a result.
+(def- code-of ((r (pair sym any))) -> str
+  (if (eq (car r) 'ok) "ok" (rt/rterr-code (cdr r))))
+
+;; "ok", or "CODE: message". Several guards share one code, and the message tells which one refused.
+(def- outcome ((r (pair sym any))) -> str
+  (if (eq (car r) 'ok) "ok" (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r)))))
+
+;; ---- Ownership ----
+
+;; The verbs of each module, sorted by name.
+(def- OWNERS () -> (list (pair str str))
+  '(("cpu.ann_pq" . "ANN_PQ_ADD ANN_PQ_COUNT ANN_PQ_CREATE ANN_PQ_DELETE ANN_PQ_FREE ANN_PQ_LOAD ANN_PQ_SAVE ANN_PQ_SEARCH ANN_PQ_SEARCH_FILTERED ANN_PQ_TRAIN")
+    ("cpu.bf16" . "CPU_BF16_ATTN CPU_BF16_CAST_FROM_F32 CPU_BF16_CAST_TO_F32 CPU_BF16_COPY CPU_BF16_GEMM CPU_BF16_GEMM_PACKED CPU_BF16_TRANSPOSE CPU_BF16_WPACK")
+    ("cpu.compat_hybrid_optim" . "ADAMW_AMP_MULTI_STEP ADAMW_MULTI_STEP ADAMW_STEP_GUARDED GRAD_FINITE_CHECK GRAD_FINITE_INFO GRAD_FINITE_INIT GRAD_FINITE_POLL_ASYNC GRAD_FINITE_POLL_READ GRAD_FINITE_POLL_WAIT GRAD_GUARD_SCALE_SET GRAD_GUARD_STEP_ADVANCE HYBRID_TBE_BWD_ADAGRAD HYBRID_TBE_FREE HYBRID_TBE_FWD HYBRID_TBE_PREFETCH HYBRID_TBE_SYNC OPTIM_STATE_DUMP OPTIM_STATE_NEW OPTIM_STATE_READ OPTIM_STATE_RESTORE OPTIM_STATE_SET PLAN_DECODE_GREEDY ROWWISE_ADAGRAD_GUARDED")
+    ("cpu.compat_paged_fused_emb" . "CPU_ADAMW_M CPU_ADAMW_PARAM CPU_ADAMW_V CPU_LINEAR_BIAS CPU_LLAMA_SPEC_RUN CPU_LLAMA_VERIFY_F32 CPU_POOL_PIN CPU_QD_PACK_FILE CPU_ROPE_NEOX_BWD CPU_ROPE_NEOX_FWD CPU_SUM_SQ_F64 CPU_WPACK EMBEDDING_BAG EMBEDDING_BAG_BWD HSTU_ATTN_BWD HSTU_ATTN_FWD JAGGED_TO_PADDED KV_POOL_ALLOC KV_POOL_APPLY PADDED_TO_JAGGED PAGED_ATTN ROWWISE_ADAGRAD_PARAM ROWWISE_ADAGRAD_STATE TBE_MMAP_CLOSE TBE_MMAP_OPEN")
+    ("cpu.compat_plan_ops" . "CPU_FUSED EMB_BAG_BWD_MULTI EMB_BAG_MULTI GRAD_NORM_MULTI LT_GEMM LT_GEMM_ACC MUON_GNS_MULTI_STEP PAGED_ATTN_APPEND ROWWISE_ADAGRAD_MULTI VIEW")
+    ("cpu.compat_tensor_quant" . "ALLOC ARGSORT BMM_EX BUCKETIZE EW_CHAIN FILE_READ GEMM_EPI GEMV_ROWS LAYERNORM_BWD LAYERNORM_FWD QD_PACK_S QD_PACK_W QD_QUANTIZE QGATHER QGEMM QUANT_MATMUL QUANT_PACK_S QUANT_PACK_W TOPK_F32 UNIQUE_CONSECUTIVE")
+    ("cpu.cpu_fused" . "CPU_ADAMW_STEP CPU_BIAS_ADD CPU_CE_BWD CPU_CE_FWD CPU_CROSS_ENTROPY_BWD CPU_CROSS_ENTROPY_FWD CPU_ELEMWISE_CHAIN CPU_GELU_BWD CPU_GELU_FWD CPU_GELU_TANH_FWD CPU_LAYERNORM_BWD CPU_LAYERNORM_BWD_DX CPU_LAYERNORM_FWD CPU_LLAMA_BLOCK_FWD CPU_RELU_BWD CPU_RMSNORM_BWD CPU_RMSNORM_BWD_DW CPU_RMSNORM_BWD_DX CPU_RMSNORM_FWD CPU_SDPA_BWD CPU_SDPA_BWD_KV CPU_SDPA_BWD_Q CPU_SDPA_FWD CPU_SILU_BWD CPU_SILU_FWD CPU_SOFTMAX_BWD CPU_SOFTMAX_FWD CPU_STRIDED_GATHER CPU_SWIGLU_BWD CPU_SWIGLU_BWD_GATE CPU_SWIGLU_BWD_UP CPU_SWIGLU_FWD")
+    ("cpu.dyn_emb" . "DYN_EMB_BWD_ADAGRAD DYN_EMB_CREATE DYN_EMB_DESTROY DYN_EMB_EVICT DYN_EMB_EXPORT DYN_EMB_FREE DYN_EMB_IMPORT DYN_EMB_INSERT DYN_EMB_LOOKUP DYN_EMB_STATS DYN_EMB_TEARDOWN_ALL DYN_EMB_UPDATE_ADAGRAD")
+    ("cpu.fast_lowbit_gemm" . "CPU_BF16_GEMM_FAST FP8_GEMM_CPU_FAST QUANT_W8A8_GEMM_FAST")
+    ("cpu.featprep" . "DENSE_STATS DENSE_TRANSFORM HASHED_CROSS HASH_BUCKET HASH_BYTES HASH_IDS LIST_SLICE LOAD_FEATURE QUANTILE_BOUNDARIES VOCAB_BUILD VOCAB_LOOKUP VOCAB_REMAP")
+    ("cpu.fp8" . "FP8_AMAX_SCALE FP8_DEQUANTIZE_E4M3 FP8_DEQUANTIZE_E5M2 FP8_GEMM_CPU FP8_QUANTIZE_E4M3 FP8_QUANTIZE_E5M2")
+    ("cpu.gemm" . "BMM CPU_GEMM_F32 CPU_GEMM_F64 CPU_GEMM_PACK CPU_GEMM_PACKED GEMM GEMV MATMUL TRANSPOSE_2D")
+    ("cpu.hstu" . "HSTU_BWD HSTU_FWD HSTU_JAGGED_TO_PADDED HSTU_PADDED_TO_JAGGED HSTU_REL_BIAS")
+    ("cpu.interact" . "INTERACT_CONCAT_BWD INTERACT_CONCAT_FWD INTERACT_CROSS_BWD INTERACT_CROSS_FWD INTERACT_CROSS_V1_BWD INTERACT_CROSS_V1_FWD INTERACT_DOT_BWD INTERACT_DOT_FWD INTERACT_GATHER_BWD INTERACT_GATHER_DOT_BWD INTERACT_GATHER_DOT_FWD INTERACT_GATHER_FWD INTERACT_POOL_BWD INTERACT_POOL_FWD")
+    ("cpu.linalg_fft" . "FFT_1D IFFT_1D IRFFT_1D LINALG_CHOLESKY LINALG_DET LINALG_EIGH LINALG_INV LINALG_LU_SOLVE LINALG_QR LINALG_SVD LINALG_TRACE LINALG_TRIANGULAR_SOLVE RFFT_1D STFT_1D")
+    ("cpu.lora" . "DORA_FWD LORA_BWD LORA_FWD LORA_MERGE LORA_MULTI_FWD LORA_UNMERGE")
+    ("cpu.moe_ssm" . "MOE_COMBINE_EXPERTS MOE_SCATTER_TOKENS MOE_SWIGLU_EXPERTS MOE_TOPK_GATE PAGED_ATTN_DECODE PAGED_KV_APPEND SSM_DELTANET_STEP SSM_MAMBA2_STEP")
+    ("cpu.mt_accel" . "CPU_MT_ADD_F32 CPU_MT_BF16_GEMM CPU_MT_GEMM_F32 CPU_MT_SILU_F32 CPU_MT_TBE_FWD")
+    ("cpu.mt_accel_ml" . "CPU_MT_FP8_GEMM CPU_MT_RMSNORM_F32 CPU_MT_SDPA_F32 CPU_MT_SOFTMAX_F32 CPU_MT_W8A8_GEMM")
+    ("cpu.ops" . "ABS ADD ADD_SCALAR ARANGE ARGMAX ARGMIN CAST CAT CLAMP CLONE CONCAT CONCAT2 COPY_STRIDED COS DIV DIV_SCALAR EMBEDDING EQ EQ_SCALAR EW_BINARY EW_TERNARY EW_UNARY EXP EYE FILL FILL_RAND FULL GATHER GATHER_AXIS GE GELU GE_SCALAR GT GT_SCALAR INDEX_SELECT LE LE_SCALAR LINSPACE LOG LT LT_SCALAR MAX MAXIMUM MAXIMUM_SCALAR MEAN MIN MINIMUM MINIMUM_SCALAR MUL MUL_SCALAR NE NEG NE_SCALAR NORM ONES PERMUTE POW POW_SCALAR PROD RAND RANDN REDUCE_AXIS RELU RESHAPE RSQRT SCATTER_ADD SCATTER_ADD_AXIS SIGMOID SILU SIN SLICE SPLIT SQRT STACK SUB SUB_SCALAR SUM TANH TRANSPOSE VAR WHERE ZEROS")
+    ("cpu.optim_sched" . "GRAD_CLIP_NORM GRAD_CLIP_VALUE LOSS_BCE_LOGITS_BWD LOSS_BCE_LOGITS_FWD LOSS_COSINE_SIM_FWD LOSS_HUBER_BWD LOSS_HUBER_FWD LOSS_KL_DIV_BWD LOSS_KL_DIV_FWD LOSS_MSE_BWD LOSS_MSE_FWD LR_WARMUP_COSINE LR_WARMUP_LINEAR LR_WSD OPTIM_ADAGRAD_STEP OPTIM_ADAMW_STEP OPTIM_ADAM_STEP OPTIM_MUON_STEP OPTIM_RMSPROP_STEP OPTIM_SGD_STEP")
+    ("cpu.qdecode" . "QDECODE_DEQUANT QDECODE_GREEDY_LOOP QDECODE_GREEDY_STEP QDECODE_PACK QDECODE_PACK_FILE QDECODE_QGEMM QDECODE_QUANTIZE")
+    ("cpu.quant_extra" . "QUANT_INT4_GEMM QUANT_INT4_PACK QUANT_INT4_UNPACK QUANT_MXFP4_DECODE QUANT_MXFP4_ENCODE QUANT_MXFP4_GEMM QUANT_NVFP4_DECODE QUANT_NVFP4_ENCODE QUANT_NVFP4_GEMM QUANT_SPARSE24_COMPRESS QUANT_SPARSE24_GEMM QUANT_SPARSE24_PRUNE QUANT_W8A8_GEMM")
+    ("cpu.rl_grpo" . "RL_DPO_LOSS_BWD RL_DPO_LOSS_FWD RL_GAE RL_GRPO_ADV RL_KL_PENALTY RL_PPO_LOSS_BWD RL_PPO_LOSS_FWD")
+    ("cpu.sampling" . "SAMPLE_ARGMAX SAMPLE_BEAM_STEP SAMPLE_GRAMMAR_MASK SAMPLE_GREEDY SAMPLE_REP_PENALTY SAMPLE_TEMPERATURE SAMPLE_TOPK_TOPP")
+    ("cpu.sparse_csr" . "SPARSE_BSR_SPMM SPARSE_COO_TO_CSR SPARSE_CSR_SDDMM SPARSE_CSR_SPMM SPARSE_CSR_SPMV SPARSE_CSR_TO_DENSE SPARSE_CSR_TRANSPOSE SPARSE_DENSE_TO_CSR")
+    ("cpu.tbe" . "TBE_BWD_ADAGRAD TBE_BWD_ADAGRAD_SR TBE_FWD TBE_QUANT_FWD TBE_QUANT_PACK TBE_VALIDATE_CSR")
+    ("cpu.thread_pool" . "CPU_GET_THREADS CPU_POOL_INFO CPU_SET_THREADS")
+    ("cpu.vision_audio" . "CPU_ADAPTIVE_AVG_POOL2D CPU_AVG_POOL2D CPU_GROUPNORM CPU_INTERPOLATE_2D CPU_LOG_MEL_SPEC CPU_MAX_POOL2D CPU_MEL_FILTERBANK CPU_ROPE_2D")
+    ("io.bulk_io" . "BULK_COPY_SLOTS BULK_FILE_READ BULK_FILE_WRITE BULK_STAGE_STATS")
+    ("io.checkpoint" . "CKPT_LOAD CKPT_MANIFEST CKPT_SAVE CKPT_VERIFY")
+    ("io.compat_arrow_ckpt_bulk" . "ARROW_CLOSE ARROW_OPEN ARROW_READ_BATCH ARROW_SCHEMA CKPT_ASYNC_ABORT CKPT_ASYNC_ADD CKPT_ASYNC_ADD_MANY CKPT_ASYNC_BEGIN CKPT_ASYNC_COMMIT CKPT_ASYNC_INIT CKPT_ASYNC_POLL CKPT_ASYNC_STAT CKPT_ASYNC_WAIT CKPT_LOAD_CLOSE CKPT_LOAD_OPEN CKPT_LOAD_SLICE CKPT_LOAD_SLICE_MANY CKPT_LOAD_VERIFY DOWNLOAD_MULTI DOWNLOAD_MULTI_ARENA DOWNLOAD_MULTI_ARENA_ASYNC DOWNLOAD_MULTI_ARENA_WAIT DOWNLOAD_MULTI_INLINE UL_RUN_DL UPLOAD_MULTI UPLOAD_MULTI_ARENA UPLOAD_MULTI_INTO UPLOAD_MULTI_INTO_ARENA UPLOAD_MULTI_INTO_ARENA_OVERLAP UPLOAD_MULTI_INTO_RING UPLOAD_MULTI_INTO_TEXT UPLOAD_MULTI_PROFILE UPLOAD_MULTI_RESERVE UPLOAD_MULTI_RING UPLOAD_MULTI_TEXT")
+    ("io.dlpack" . "DLPACK_EXPORT DLPACK_IMPORT DLPACK_RELEASE")
+    ("io.gguf" . "GGUF_CLOSE GGUF_INFO GGUF_LIST GGUF_LOAD GGUF_LOAD_DEQUANT_F32 GGUF_META GGUF_OPEN GGUF_SAVE")
+    ("io.npy" . "NPY_INFO NPY_LOAD NPY_SAVE NPZ_LIST NPZ_LOAD NPZ_SAVE")
+    ("io.safetensors" . "ST_CLOSE ST_INFO ST_LIST ST_LOAD ST_LOAD_INTO ST_LOAD_SLICE_INTO ST_OPEN ST_OPEN_INDEX ST_SAVE_ABORT ST_SAVE_ADD ST_SAVE_BEGIN ST_SAVE_COMMIT ST_STAT ST_TEARDOWN")
+    ("io.safetensors_w4" . "SAFETENSORS_LOAD_QUANT_W4 SAFETENSORS_LOAD_QUANT_W4_SLICE ST_LOAD_QUANT_W4 ST_LOAD_QUANT_W4_SLICE")
+    ("io.shm" . "SHM_ATTACH SHM_CLOSE SHM_CREATE SHM_EXPORT SHM_IMPORT SHM_UNLINK")
+    ("io.tokenizer_io" . "TOK_CLOSE TOK_DECODE TOK_ENCODE TOK_LOAD_BPE TOK_LOAD_TIKTOKEN TOK_VOCAB_SIZE")
+    ("io.wire_codec" . "WIRE_FRAME_DECODE WIRE_FRAME_ENCODE WIRE_PARSE_F64")
+    ("io.register" . "SAFETENSORS_CLOSE SAFETENSORS_INFO SAFETENSORS_LIST SAFETENSORS_LOAD SAFETENSORS_LOAD_INTO SAFETENSORS_LOAD_SLICE_INTO SAFETENSORS_OPEN SAFETENSORS_OPEN_INDEX SAFETENSORS_SAVE_ABORT SAFETENSORS_SAVE_ADD SAFETENSORS_SAVE_BEGIN SAFETENSORS_SAVE_COMMIT SAFETENSORS_STAT SAFETENSORS_TEARDOWN")))
+
+;; Modules that provide helpers, not verb registrars. Keep the inventory explicit so new files fail closed.
+(def- NO-VERB-MODULES () -> (list str)
+  '("cpu.buf_arena" "cpu.rt_iface" "cpu.simd_kernels" "cpu.static_dispatch" "io.path_guard" "io.wire_reply_v1"))
+
+;; Mark the source files declared by a list of qualified module names.
+(def- module-paths ((mods (list str)) (paths (map str bool))) -> (map str bool)
+  (if (null mods) paths
+    (let ((path (cat "ext/ml/rt_aln/" (s/replace-all (car mods) "." "/") ".aln")))
+      (check! (not (map-has paths path)) (cat "duplicate runtime module classification: " path))
+      (module-paths (cdr mods) (map-put paths path t)))))
+
+;; Mark the source files declared by the verb ownership rows.
+(def- owner-paths ((rows (list (pair str str))) (paths (map str bool))) -> (map str bool)
+  (if (null rows) paths
+    (owner-paths (cdr rows) (module-paths (list (car (car rows))) paths))))
+
+;; Walk both source trees without Git or an external command, consuming each classified module once.
+(def- check-module-paths! ((pending (list str)) (paths (map str bool))) -> (map str bool) !fs-ro
+  (if (null pending) paths
+    (let* ((path (car pending)) (st (sys-lstat path)) (mode (if st (fxand (nth 2 st) 61440) 0)))
+      (cond
+        ((fx= mode 16384)
+         (let ((entries (sys-readdir-result path)))
+           (if (integerp entries) (error (cat "cannot list runtime modules in " path))
+             (check-module-paths! (prepend-entries path entries (cdr pending)) paths))))
+        ((or (fx= mode 0) (fx= mode 40960)) (error (cat "cannot inventory runtime module path: " path)))
+        ((s/ends-with path ".aln")
+         (check! (and (fx= mode 32768) (map-has paths path)) (cat "unclassified runtime module: " path))
+         (check-module-paths! (cdr pending) (del paths path)))
+        (t (check-module-paths! (cdr pending) paths))))))
+
+;; Queue a directory's entries without following its dot entries.
+(def- prepend-entries ((dir str) (entries (list str)) (pending (list str))) -> (list str)
+  (if (null entries) pending
+    (let ((name (car entries)))
+      (prepend-entries dir (cdr entries)
+                       (if (or (equal name ".") (equal name "..")) pending (cons (cat dir "/" name) pending))))))
+
+;; Catch unclassified source files and stale ownership rows before initializing the runtime.
+(def- check-module-inventory! () -> bool !fs-ro
+  (let* ((paths (owner-paths (OWNERS) (module-paths (NO-VERB-MODULES) (map))))
+         (missing (check-module-paths! (list "ext/ml/rt_aln/cpu" "ext/ml/rt_aln/io") paths)))
+    (check! (fx= (len missing) 0) (cat "missing runtime modules: " (str (map-keys missing))))))
+
+;; Adds the verbs of one module that io.register does not install: every CPU module and the IO compat module.
+(def- add-module! ((reg rt/VerbRegistry) (m str) (pool tp/CpuPool)) -> rt/VerbRegistry (!ffi !dyn !try !actors)
+  (cond
+    ((equal m "cpu.ann_pq") (ann-pq/register-ann-pq-verbs! reg))
+    ((equal m "cpu.bf16") (bf16/register-bf16-verbs! reg))
+    ((equal m "cpu.compat_hybrid_optim") (compat-ho/register-compat-hybrid-optim-verbs! reg))
+    ((equal m "cpu.compat_paged_fused_emb") (compat-pfe/register-compat-paged-fused-emb-verbs! reg))
+    ((equal m "cpu.compat_plan_ops") (compat-plan/register-compat-plan-ops-verbs! reg))
+    ((equal m "cpu.compat_tensor_quant") (compat-tq/register-compat-tensor-quant-verbs! reg))
+    ((equal m "cpu.cpu_fused") (fused/register-cpu-fused-verbs! reg))
+    ((equal m "cpu.dyn_emb") (dyn-emb/register-dyn-emb-verbs! reg))
+    ((equal m "cpu.fast_lowbit_gemm") (lowbit/register-fast-lowbit-gemm-verbs! reg))
+    ((equal m "cpu.featprep") (feat/register-featprep-verbs! reg))
+    ((equal m "cpu.fp8") (fp8/register-fp8-verbs! reg))
+    ((equal m "cpu.gemm") (gemm/register-gemm-verbs! reg))
+    ((equal m "cpu.hstu") (hstu/register-hstu-verbs! reg))
+    ((equal m "cpu.interact") (interact/register-interact-verbs! reg))
+    ((equal m "cpu.linalg_fft") (linalg/register-linalg-fft-verbs! reg))
+    ((equal m "cpu.lora") (lora/register-lora-verbs! reg))
+    ((equal m "cpu.moe_ssm") (moe/register-moe-ssm-verbs! reg))
+    ((equal m "cpu.mt_accel") (mt/register-mt-accel-verbs-on! reg pool))
+    ((equal m "cpu.mt_accel_ml") (mt-ml/register-mt-accel-ml-verbs-on! reg pool))
+    ((equal m "cpu.ops") (ops/register-ops-verbs! reg))
+    ((equal m "cpu.optim_sched") (optim/register-optim-sched-verbs! reg))
+    ((equal m "cpu.qdecode") (qdecode/register-qdecode-verbs! reg))
+    ((equal m "cpu.quant_extra") (quant/register-quant-extra-verbs! reg))
+    ((equal m "cpu.rl_grpo") (rl/register-rl-grpo-verbs! reg))
+    ((equal m "cpu.sampling") (sampling/register-sampling-verbs! reg))
+    ((equal m "cpu.sparse_csr") (sparse/register-sparse-csr-verbs! reg))
+    ((equal m "cpu.tbe") (tbe/register-tbe-verbs! reg))
+    ((equal m "cpu.thread_pool") (tp/register-thread-pool-verbs! reg))
+    ((equal m "cpu.vision_audio") (vision/register-vision-audio-verbs! reg))
+    ((equal m "io.compat_arrow_ckpt_bulk") (compat-io/register-compat-io-verbs! reg))
+    (t (error (cat "no registrar for " m)))))
+
+;; Adds every module of rows that io.register does not install. A collision here allocates no safetensors context.
+(def- add-direct! ((reg rt/VerbRegistry) (rows (list (pair str str))) (pool tp/CpuPool))
+  -> rt/VerbRegistry (!ffi !dyn !try !actors)
+  (cond
+    ((null rows) reg)
+    ((or (s/starts-with (car (car rows)) "cpu.") (equal (car (car rows)) "io.compat_arrow_ckpt_bulk"))
+     (add-direct! (add-module! reg (car (car rows)) pool) (cdr rows) pool))
+    (t (add-direct! reg (cdr rows) pool))))
+
+;; Ownership is exact-only. Name the first unexpected prefix, if any.
+(def- no-prefixes! ((reg rt/VerbRegistry) (label str)) -> bool
+  (match reg
+    ((rt/VerbRegistry _ ps)
+     (or (null ps) (error (cat label " registers unexpected verb prefix: " (car (car ps))))))))
+
+;; Drop a safetensors context after session teardown, or without teardown if no verb was dispatched.
+(def- free-context! ((ctx int)) -> bool !ffi
+  (check! (fx= (ffi-handle-free ctx) 1) "could not release safetensors registry context"))
+
+;; Read names from the real registry so prefixes cannot hide in a module whose exact verbs are forwarded.
+(def- safetensors-names! ((empty rt/VerbRegistry)) -> (list str) (!ffi !dyn)
+  (let ((ctx+reg (st/register-safetensors-context! empty)))
+    (unwind-protect
+      (progn (no-prefixes! (cdr ctx+reg) "io.safetensors") (rt/verb-names (cdr ctx+reg)))
+      (free-context! (car ctx+reg)))))
+
+;; The names one module actually registers. The aliases of io.register exist only in the combined registry.
+(def- names-of! ((m str) (pool tp/CpuPool)) -> (list str) (!ffi !dyn !try !actors)
+  (let ((none (rt/verb-registry-new)))
+    (if (equal m "io.safetensors") (safetensors-names! none)
+      (let ((reg (cond
+                   ((equal m "io.bulk_io") (bulk/register-bulk-io-verbs! none))
+                   ((equal m "io.checkpoint") (ckpt/register-checkpoint-verbs! none))
+                   ((equal m "io.dlpack") (dl/register-dlpack-verbs! none))
+                   ((equal m "io.gguf") (gguf/register-gguf-verbs! none))
+                   ((equal m "io.npy") (npy/register-npy-verbs! none))
+                   ((equal m "io.safetensors_w4") (w4/register-safetensors-w4-verbs! none))
+                   ((equal m "io.shm") (shm/register-shm-verbs! none))
+                   ((equal m "io.tokenizer_io") (tok/register-tokenizer-io-verbs! none))
+                   ((equal m "io.wire_codec") (wire/register-wire-codec-verbs! none))
+                   (t (add-module! none m pool)))))
+        (no-prefixes! reg m)
+        (rt/verb-names reg)))))
+
+;; Each module registers exactly the names in its row.
+(def- check-owners! ((rows (list (pair str str))) (pool tp/CpuPool)) -> bool (!ffi !dyn !try !actors)
+  (or (null rows)
+      (let ((m (car (car rows))))
+        (if (equal m "io.register") t
+          (let ((got (string-join (s/sort-strings (names-of! m pool)) " ")))
+            (check! (equal got (cdr (car rows))) (cat m " registers: " got))))
+        (check-owners! (cdr rows) pool))))
+
+;; All names of the rows whose module starts with prefix.
+(def- owned ((rows (list (pair str str))) (prefix str) (acc (list str))) -> (list str)
+  (cond
+    ((null rows) acc)
+    ((s/starts-with (car (car rows)) prefix) (owned (cdr rows) prefix (append (s/split-ws (cdr (car rows))) acc)))
+    (t (owned (cdr rows) prefix acc))))
+
+;; Every single name, taken first by someone else, stops the combined registration with an error that names it.
+(def- collisions! ((names (list str)) (pool tp/CpuPool)) -> bool (!ffi !dyn !try !actors)
+  (or (null names)
+      (let* ((name (car names)) (taken (rt/verb-register! (rt/verb-registry-new) name nil))
+             (r (xa-try (lambda () (free-context! (car (io/register-io-context! (add-direct! taken (OWNERS) pool)))))))
+             (words (if (eq (at r 0) 'ok) nil (s/split-ws (str (at r 1))))))
+        (check! (pairp (member name words)) (cat "a second owner of " name " must be refused by name"))
+        (check! (equal (rt/verb-names taken) (list name)) "a refused registration changed its input")
+        (collisions! (cdr names) pool))))
+
+;; Check the exact-only registry with IO registered first, then release its unused context.
+(def- check-swapped! ((rows (list (pair str str))) (pool tp/CpuPool) (expected (list str))) -> bool (!ffi !dyn !try !actors)
+  (let ((io-first (io/register-io-context! (rt/verb-registry-new))))
+    (unwind-protect
+      (let ((reg (add-direct! (cdr io-first) rows pool)))
+        (no-prefixes! reg "IO+CPU registry")
+        (check! (equal (s/sort-strings (rt/verb-names reg)) expected) "registration order changes the names"))
+      (free-context! (car io-first)))))
+
+;; Check the pinned totals, each owner's names and each collision. Both registry orders must be exact-only.
+(def- check-ownership! ((reg rt/VerbRegistry) (pool tp/CpuPool)) -> bool (!ffi !dyn !try !actors)
+  (let* ((rows (OWNERS)) (cpu (owned rows "cpu." nil)) (all (owned rows "" nil)) (expected (s/sort-strings all)))
+    (no-prefixes! reg "CPU+IO registry")
+    (check! (and (fx= (length rows) 41) (fx= (length cpu) 388) (fx= (length all) 495))
+            "expected 41 modules with 388 CPU and 107 IO names")
+    (check! (equal (s/sort-strings (rt/verb-names reg)) expected) "combined registry differs from the owners")
+    (check-swapped! rows pool expected)
+    (check-owners! rows pool)
+    (collisions! all pool)))
+
+;; Compare the byte count to an independent expected value, not just whether the tensor is empty.
+(def- check-view-bytes! ((slot rt/TensorSlot) (want int) (label str)) -> bool
+  (let ((got (rt/tensorslot-nbytes slot)))
+    (check! (= got want) (cat label ": wrong byte count (expected " (str want) ", got " (str got) ")"))))
+
+;; A tensor made by a CPU verb passes through an IO verb and back into a CPU verb of the same registry.
+(def- shared-dispatch! ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((h (value! (rt/verb-dispatch reg st "ONES" (list "f32" "2,3")) "ONES"))
+         (ones (value! (rt/rt-tensor-get st h) "get ones"))
+         (id (value! (rt/verb-dispatch reg st "DLPACK_EXPORT" (list (str h))) "DLPACK_EXPORT"))
+         (view (value! (rt/verb-dispatch reg st "DLPACK_IMPORT" (list (str id))) "DLPACK_IMPORT"))
+         (sum (value! (rt/verb-dispatch reg st "SUM" (list (str (rt/tensorslot-handle view)))) "SUM")))
+    (check! (= (rt/tensorslot-host-ptr view) (rt/tensorslot-host-ptr ones)) "DLPack import must not copy")
+    (check-view-bytes! view 24 "cross-module f32 view")
+    (check! (= (ffi-read-u32 (rt/tensorslot-host-ptr (value! (rt/rt-tensor-get st sum) "get sum")) 0) 1086324736)
+            "the sum of six ones is 6.0")
+    (value! (dl/dlpack-close-all! st) "close cross-module exports")
+    t))
+
+;; ---- DLPack shapes ----
+
+;; Largest dimension that the runtime accepts, 2^60 - 1.
+(def- BIG () -> i64 1152921504606846975)
+;; The smallest dimension that no longer fits the tagged range, and the smallest signed 64-bit value.
+(def- TOO-BIG () -> int (+ (BIG) 1))
+(def- LOWEST () -> int (- 0 (* 8 (TOO-BIG))))
+
+;; Shapes of a u8 or f32 tensor: (dtype shape strides expected). Strides are nil for a null pointer.
+;; Expected is the exact byte count on success, or an error prefix on failure.
+(def- shape-cases () -> (list (list any))
+  (let ((b (BIG)) (o (TOO-BIG)) (low (LOWEST)) (dim "ERR_SHAPE: invalid DLPack dimension")
+        (gap "ERR_SHAPE: DLPack tensor is not compact") (size "ERR_SHAPE: DLPack tensor size overflow")
+        (span "ERR_INVALID_ARG: invalid DLPack data span") (rank "ERR_SHAPE: invalid DLPack rank"))
+    (list
+      ;; A zero anywhere makes the tensor empty, so the other sizes are never multiplied and strides do not count.
+      (list 'u8 (list 0 b 2) nil 0) (list 'u8 (list b 0 2) nil 0) (list 'u8 (list b 2 0) nil 0)
+      (list 'f32 (list 0 b 2) nil 0) (list 'u8 (list 0 b b b b b b b) nil 0) (list 'u8 (list 0) (list 9) 0)
+      (list 'u8 (list 0 b 2) (list 7 -7 low) 0) (list 'u8 (list b 0 2) (list 7 7 7) 0)
+      ;; A zero does not excuse a dimension that is itself invalid, on either side.
+      (list 'u8 (list 0 -1) nil dim) (list 'u8 (list -1 0) nil dim)
+      (list 'u8 (list 0 o) nil dim) (list 'u8 (list o 0) nil dim)
+      (list 'u8 (list 0 low) nil dim) (list 'u8 (list low 0) nil dim)
+      ;; Strides of axes with extent 1 can hold anything.
+      (list 'u8 (list 1) (list 99) 1) (list 'u8 (list 1 1) (list 0 -1) 1)
+      (list 'u8 (list 1 3) (list 99 1) 3) (list 'u8 (list 3 1) (list 1 99) 3)
+      (list 'u8 (list 2 1 3) (list 3 low 1) 6) (list 'f32 (list 2 1 3) (list 3 -5 1) 24)
+      (list 'u8 (list 1 1 1 1 1 1 1 2) (list 9 8 7 6 5 4 3 1) 2)
+      ;; The other axes must still be compact and row-major around them, counted in elements.
+      (list 'u8 nil nil 1) (list 'u8 (list 2 3) nil 6) (list 'u8 (list 2 3) (list 3 1) 6)
+      (list 'u8 (list 1 3) (list 3 2) gap) (list 'u8 (list 3 1) (list 2 1) gap)
+      (list 'u8 (list 2 1 3) (list 1 3 1) gap) (list 'u8 (list 2 3) (list 4 1) gap)
+      (list 'u8 (list 2 3) (list 1 2) gap) (list 'u8 (list 2 3) (list 3 -1) gap)
+      (list 'u8 (list 2 3) (list 0 1) gap) (list 'f32 (list 2 3) (list 12 4) gap)
+      ;; Sizes at the limits of the element count, the byte count, the address range and the 64 GiB cap.
+      (list 'u8 (list b 2) nil size) (list 'u8 (list 2 b) nil size)
+      (list 'u8 (list 1073741824 1073741824) nil size) (list 'u8 (list o) nil dim)
+      (list 'f32 (list 288230376151711744) nil size) (list 'f32 (list 288230376151711743) nil span)
+      (list 'u8 (list b) nil span) (list 'u8 (list 1 b 1) (list 5 1 5) span)
+      (list 'u8 (list 68719476736) nil 68719476736) (list 'u8 (list 68719476737) nil "ERR_OOM")
+      ;; Eight axes fit and nine do not.
+      (list 'u8 (list 1 1 1 1 1 1 1 1) nil 1) (list 'u8 (list 1 1 1 1 1 1 1 1 1) nil rank))))
+
+;; Writes xs as 64-bit words from p.
+(def- put-words! ((p int) (off i64) (xs (list int))) -> i64 !ffi
+  (if (null xs) 0
+    (progn (ffi-write-i64 p off (car xs)) (put-words! p (fx+ off 8) (cdr xs)))))
+
+;; Fills a foreign descriptor in buf: the managed struct, shape at 96, strides at 168 and data at 240.
+;; The tensor starts at byte 32 in DLPack 1.0 and at 0 in 0.8. Its data is never read.
+(def- describe! ((buf int) (version i64) (dtype sym) (shape (list int)) (strides (list int))) -> int !ffi
+  (let ((p (ffi-ptr-add buf (if (fx= version 10) 32 0))))
+    (ffi-memset buf 0 304)
+    (if (fx= version 10) (ffi-write-i32 buf 0 1) 0)
+    (ffi-write-ptr p 0 (ffi-ptr-add buf 240))
+    (ffi-write-i32 p 8 1)
+    (ffi-write-i32 p 16 (length shape))
+    (ffi-write-u8 p 20 (if (eq dtype 'f32) 2 1))
+    (ffi-write-u8 p 21 (if (eq dtype 'f32) 32 8))
+    (ffi-write-u16 p 22 1)
+    (ffi-write-ptr p 24 (ffi-ptr-add buf 96))
+    (ffi-write-ptr p 32 (if (null strides) 0 (ffi-ptr-add buf 168)))
+    (put-words! buf 96 shape)
+    (put-words! buf 168 strides)
+    p))
+
+;; Runs each case through the public import and checks what an accepted view looks like.
+(def- run-shapes! ((st rt/RtState) (buf int) (version i64) (cases (list (list any))) (n i64)) -> i64 !ffi
+  (if (null cases) n
+    (let* ((c (car cases)) (shape (nth 1 c)) (want (nth 3 c))
+           (_ (describe! buf version (nth 0 c) shape (nth 2 c)))
+           (r (dl/dlpack-import-native! st buf version nil))
+           (label (cat "DLPack " (str version) " " (str (nth 0 c)) " shape " (str shape) " strides " (str (nth 2 c)))))
+      (if (integerp want)
+        (let ((slot (value! r label)))
+          (check! (equal (rt/tensorslot-shape slot) shape) (cat label ": view has another shape"))
+          (check! (= (rt/tensorslot-host-ptr slot) (if (= want 0) 0 (ffi-ptr-add buf 240))) (cat label ": wrong data pointer"))
+          (check-view-bytes! slot want label)
+          (value! (dl/dlpack-release! st (rt/tensorslot-handle slot)) label))
+        (check! (s/starts-with (outcome r) want) (cat label ": expected " want ", got " (outcome r))))
+      (run-shapes! st buf version (cdr cases) (fx+ n 1)))))
+
+;; Ranks and pointers that no list of dimensions can express.
+(def- bad-ranks! ((st rt/RtState) (buf int) (version i64)) -> bool !ffi
+  (let ((p (describe! buf version 'u8 (list 2 3) nil)) (bad "ERR_SHAPE: invalid DLPack rank or shape pointer"))
+    (ffi-write-i32 p 16 -1)
+    (check! (s/starts-with (outcome (dl/dlpack-import-native! st buf version nil)) bad) "negative DLPack rank")
+    (ffi-write-i32 p 16 2)
+    (ffi-write-ptr p 24 0)
+    (check! (s/starts-with (outcome (dl/dlpack-import-native! st buf version nil)) bad) "null DLPack shape pointer")
+    (ffi-write-i32 p 16 0)
+    (check-view-bytes! (value! (dl/dlpack-import-native! st buf version nil) "a scalar needs no shape pointer")
+                       1 "u8 scalar view with null shape pointer")
+    (value! (dl/dlpack-close-all! st) "release scalar view")
+    t))
+
+;; Exports an empty tensor in one ABI and imports it again.
+(def- empty-view! ((reg rt/VerbRegistry) (st rt/RtState) (h str) (version str) (shape (list i64))) -> bool (!ffi !dyn)
+  (let* ((id (value! (rt/verb-dispatch reg st "DLPACK_EXPORT" (list h version)) "export empty tensor"))
+         (view (value! (rt/verb-dispatch reg st "DLPACK_IMPORT" (list (str id))) "import empty tensor")))
+    (check-view-bytes! view 0 "empty export view")
+    (check! (and (equal (rt/tensorslot-shape view) shape) (fx= (rt/tensorslot-numel view) 0)
+                 (= (rt/tensorslot-host-ptr view) 0)) (cat "empty view of " (str shape)))))
+
+;; Empty tensors whose other sizes don't fit together also pass through the verbs, not only the native import.
+(def- empty-exports! ((reg rt/VerbRegistry) (st rt/RtState) (shapes (list (list i64)))) -> bool (!ffi !dyn)
+  (or (null shapes)
+      (let* ((slot (value! (rt/rt-tensor-alloc! st (rt/DT-U8) (car shapes) nil) "allocate empty tensor"))
+             (h (str (rt/tensorslot-handle slot))))
+        (empty-view! reg st h "0.8" (car shapes))
+        (empty-view! reg st h "1.0" (car shapes))
+        (value! (dl/dlpack-close-all! st) "close empty exports")
+        (value! (rt/rt-tensor-free! st (rt/tensorslot-handle slot)) "free empty tensor")
+        (empty-exports! reg st (cdr shapes)))))
+
+;; All shape cases in both ABIs, without leaving a slot behind. Returns the number of cases.
+(def- dlpack! ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((live (ffi-read-i64-fx (rt/rtstate-raw st) 8)) (buf (ffi-alloc-buf 304)))
+    (unwind-protect
+      (let ((old (run-shapes! st buf 8 (shape-cases) 0)) (new (run-shapes! st buf 10 (shape-cases) 0)))
+        (bad-ranks! st buf 8)
+        (bad-ranks! st buf 10)
+        (empty-exports! reg st (list (list 0 (BIG) 2) (list (BIG) 0 2) (list 0 (BIG) (BIG) (BIG))))
+        (check! (fx= (ffi-read-i64-fx (rt/rtstate-raw st) 8) live) "a DLPack case left a tensor slot behind")
+        (fx+ old new))
+      (ffi-free-buf buf 304))))
+
+;; ---- SHM names ----
+
+;; The only bytes allowed after the prefix.
+(def- NAME-BYTES () -> str "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-")
+
+;; One verb refuses a bad name before the C library sees it, which would give ERR_IO or succeed.
+(def- refuses! ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> bool (!ffi !dyn)
+  (let ((code (code-of (rt/verb-dispatch reg st verb args))))
+    (check! (equal code "ERR_INVALID_ARG") (cat verb " of name " (str (car args)) ": " code))))
+
+;; Each name is valid or not as wanted, and all three verbs that take a name refuse an invalid one.
+(def- check-names! ((reg rt/VerbRegistry) (st rt/RtState) (names (list str)) (want bool)) -> bool (!ffi !dyn)
+  (or (null names)
+      (let ((name (car names)))
+        (check! (eq (shm/shm-name-valid? name) want) (cat "SHM name " (str name) (if want " must be valid" " must be refused")))
+        (if want t
+          (progn (refuses! reg st "SHM_CREATE" (list name "0"))
+                 (refuses! reg st "SHM_ATTACH" (list name))
+                 (refuses! reg st "SHM_UNLINK" (list name))))
+        (check-names! reg st (cdr names) want))))
+
+;; All 256 bytes at the start, middle and end of the suffix. This covers both neighbors of each accepted range,
+;; such as '/' and ':' around the digits, '@' and '[' around A-Z, and '`' and '{' around a-z.
+(def- name-bytes! ((reg rt/VerbRegistry) (st rt/RtState) (b i64) (accepted i64)) -> i64 (!ffi !dyn)
+  (if (fx= b 256) accepted
+    (let* ((c (bytes-byte b)) (want (s/contains (NAME-BYTES) c)))
+      (check-names! reg st (list (cat "/alien_ml_" c) (cat "/alien_ml_" c "x") (cat "/alien_ml_x" c "x") (cat "/alien_ml_x" c))
+                    want)
+      (name-bytes! reg st (fx+ b 1) (if want (fx+ accepted 1) accepted)))))
+
+;; Length limits, the prefix, and a real segment whose name uses the first and last byte of every accepted range.
+(def- shm-names! ((reg rt/VerbRegistry) (st rt/RtState) (nonce str)) -> bool (!ffi !dyn)
+  (check! (fx= (name-bytes! reg st 0 0) 64) "exactly 64 bytes are allowed in a SHM name")
+  (check-names! reg st (list "/alien_ml_a" (cat "/alien_ml_" (s/repeat "a" 245))) t)
+  (check-names! reg st (list "" "/" "/alien_ml" "/alien_ml_" "alien_ml_ab" "/Alien_ml_a" "//alien_ml_a" "/alien_ml-a"
+                             (cat "/alien_ml_" (s/repeat "a" 246))) nil)
+  (let* ((name (cat "/alien_ml_09AZaz_-" nonce))
+         (id (value! (rt/verb-dispatch reg st "SHM_CREATE" (list name "0")) "create with boundary bytes")))
+    (unwind-protect (value! (rt/verb-dispatch reg st "SHM_CLOSE" (list (str id))) "close boundary name")
+      (value! (rt/verb-dispatch reg st "SHM_UNLINK" (list name)) "unlink boundary name"))
+    (check! (equal (code-of (rt/verb-dispatch reg st "SHM_ATTACH" (list name))) "ERR_IO") "boundary name is gone")))
+
+;; ---- Suite ----
+
+;; Exercise ownership and dispatch on one registry, tearing down the state before freeing its registry context.
+(def- run-registry! ((pool tp/CpuPool) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !try !actors !io)
+  (let* ((ctx+reg (io/register-io-context! (add-direct! (rt/verb-registry-new) (OWNERS) pool))) (reg (cdr ctx+reg)))
+    (unwind-protect
+      (progn
+        (check-ownership! reg pool)
+        (print "[PASS] verb ownership: 41 modules, 388 CPU + 107 IO = 495 exact verbs, no prefixes, and 495 duplicate names refused")
+        (shared-dispatch! reg st)
+        (print (cat "[PASS] DLPack shapes: " (str (dlpack! reg st)) " cases over both ABIs, bad ranks and empty exports"))
+        (shm-names! reg st (sub dir (fx- (len dir) 6) (len dir)))
+        (print "[PASS] SHM names: 256 byte values in 4 positions, lengths, prefix and a live segment")
+        0)
+      (progn
+        (value! (io/io-teardown-all! st) "teardown")
+        (free-context! (car ctx+reg))))))
+
+;; A single-thread pool starts no worker. Close it and the state even if registration or a check fails.
+(def- suite! ((dir str)) -> i64 (!ffi !dyn !try !actors !io)
+  (let* ((pool (tp/cpu-pool-create 1)) (st (rt/rt-state-new 1)))
+    (unwind-protect (run-registry! pool st dir)
+      (progn (tp/cpu-pool-destroy! pool) (rt/rt-state-destroy! st)))))
+
+;; Audit the source inventory from the repo root. The temporary directory supplies a unique SHM suffix.
+(def main () -> i64 (!ffi !dyn !try !actors !io !fs !fs-ro !exec)
+  (check-module-inventory!)
+  (sh/with-temp-dir-in "/tmp" "alien_ml_verbs" suite!))

@@ -30,7 +30,7 @@
   (import io.checkpoint :as ckpt)
   (import io.tokenizer_io :as tok)
   (import io.bulk_io :as bulk)
-  (export register-io-verbs! io-teardown-all!)
+  (export register-io-verbs! register-io-context! io-teardown-all!)
 
   ;; A contract result, ('ok . value) or ('err . RtErr).
   (type Res (pair sym any))
@@ -139,8 +139,9 @@
       (let* ((verb (car names)) (r (rt/verb-register! reg verb nil)))
         (check-st-names! (rt/verb-register! r (cat "SAFETENSORS_" (sub verb 3 (len verb))) nil) (cdr names)))))
 
-  ;; All collision checks run before safetensors acquires its thread-local FFI handle.
-  (def register-io-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn !try)
+  ;; Returns (safetensors context . registry). After io-teardown-all! on every state using this registry,
+  ;; the owner may retire the registry on its own thread with ffi-handle-free. Collisions allocate no context.
+  (def register-io-context! ((reg rt/VerbRegistry)) -> (pair int rt/VerbRegistry) (!ffi !dyn !try)
     (let* ((none (rt/verb-registry-new)) (gg (gguf/register-gguf-verbs! none))
            (r0 (adopt-gguf! reg (name-set (rt/verb-names reg) (map)) gg (rt/verb-names gg)))
            (r1 (dlpack/register-dlpack-verbs! r0))
@@ -154,7 +155,11 @@
       (w4/register-safetensors-w4-verbs! (check-st-names! ready names))
       (let* ((own (st/register-safetensors-context! none))
              (shared (adopt-st! ready (cdr own) (car own) names)))
-        (w4/register-safetensors-w4-verbs! shared))))
+        (cons (car own) (w4/register-safetensors-w4-verbs! shared)))))
+
+  ;; Registers IO verbs for a registry that lives until the calling thread exits.
+  (def register-io-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn !try)
+    (cdr (register-io-context! reg)))
 
   ;; ---- Teardown ----
 
