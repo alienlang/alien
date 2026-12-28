@@ -1,0 +1,282 @@
+;;; Pure table storage. Rows are numbered in export order; buckets point to
+;;; rows, and the indexed eviction heap is independent of both. All maps are
+;;; sparse, so creating a large empty table does not materialize its capacity.
+
+(module cuda_dyn_emb_table
+  (import ml.philox :as ph)
+  (export Table Row table-cap table-dim table-dtype table-size table-buckets table-byte-size
+          table-new table-plan table-find table-step table-row table-set-row table-stats
+          table-resize table-rehash table-set-score hash64 key-bits
+          row-key row-weights row-acc row-m row-v row-step row-trained
+          u64-limit host-index dtype-bytes index-dtype? f32 f32-add f32-sub f32-mul f32-div weight-bits weight-value
+          finite? nonnegative-f32? fault)
+
+  ;; Wire errors are data, never exceptions or callbacks.
+  (def fault ((code str) (message str)) -> (pair str str) (cons code message))
+
+  ;; Exclusive upper bound for a uint64, also the allowed end-exclusive address.
+  (def u64-limit () -> int 18446744073709551616)
+
+  ;; Keys are bits, not signed magnitudes. I32 ingress sign extends in the tensor codec.
+  (def key-bits ((key int)) -> int (mod key (u64-limit)))
+
+  ;; Narrow only an index or allocation length already bounded by an Alien vector.
+  (def host-index ((x int)) -> i64 (if (and (fixnump x) (>= x 0)) x (error "invalid dynamic embedding index")))
+
+  ;; Philox and XOR only use i64 for individual 32-bit words, never whole keys.
+  (def- lane ((x int)) -> i64 (if (fixnump x) x (error "invalid dynamic embedding word")))
+
+  ;; XOR 64 bits in two bounded lanes; only the lanes use machine fixnum ops.
+  (def- xor64 ((x int) (y int)) -> int
+    (+ (* 4294967296 (fxxor (lane (/ x 4294967296)) (lane (/ y 4294967296))))
+       (fxxor (lane (mod x 4294967296)) (lane (mod y 4294967296)))))
+
+  ;; MurmurHash3 fmix64, including unsigned shifts and uint64 multiply wrap.
+  (def hash64 ((key int)) -> int
+    (let* ((x (key-bits key))
+           (a (key-bits (* (xor64 x (/ x 8589934592)) 18397679294719823053)))
+           (b (key-bits (* (xor64 a (/ a 8589934592)) 14181476777654086739))))
+      (xor64 b (/ b 8589934592))))
+
+  ;; Dt codes are shared with the daemon's tensor registry.
+  (def dtype-bytes ((dt int)) -> int
+    (cond ((or (= dt 0) (= dt 2)) 4) ((= dt 4) 8) ((= dt 8) 2) (t 0)))
+
+  ;; Only the two signed index tensor types carry keys or bag offsets.
+  (def index-dtype? ((dt int)) -> bool (or (= dt 2) (= dt 4)))
+
+  ;; Force a binary32 rounding at each of the legacy float operations.
+  (def f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+  (def f32-add ((x f64) (y f64)) -> f64 (f32 (f64+ x y)))
+  (def f32-sub ((x f64) (y f64)) -> f64 (f32 (f64- x y)))
+  (def f32-mul ((x f64) (y f64)) -> f64 (f32 (f64* x y)))
+  (def f32-div ((x f64) (y f64)) -> f64 (f32 (f64/ x y)))
+
+  ;; Use the binary32 bits for an RNE bf16 narrowing (quiet NaNs as in the C codec).
+  (def weight-bits ((x f64) (dt int)) -> int
+    (let ((bits (f64->f32-bits x)))
+      (cond
+        ((= dt 0) bits)
+        ((> (mod bits 2147483648) 2139095040) (fxor (lane (/ bits 65536)) 64))
+        (t (/ (+ bits 32767 (mod (/ bits 65536) 2)) 65536)))))
+
+  ;; Decode weights for arithmetic only. Import/export copies raw bits instead.
+  (def weight-value ((bits int) (dt int)) -> f64
+    (f32-bits->f64 (lane (if (= dt 8) (* bits 65536) bits))))
+
+  ;; Ordered finite values can be narrowed to the configured float range.
+  (def finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  (def nonnegative-f32? ((x f64)) -> bool
+    (and (not (f64< x 0.0)) (not (f64> x 3.4028234663852886e38)) (finite? x)))
+
+  ;; Optimizer state belongs to the row, and is reset on replacement and import.
+  (struct Row (key int) (weights (vec int)) (acc f64) (m f32-vec) (v f32-vec)
+    (step int) (freq int) (tick int) (score f64))
+
+  ;; Heap and position maps contain exactly size entries and are inverse mappings.
+  (struct Table (cap int) (dim int) (dtype int) (policy sym) (scale f64) (seed int)
+    (size int) (buckets int) (byte-size int) (index (map int int)) (rows (map int Row))
+    (heap (map int int)) (pos (map int int)) (clock int)
+    (hits int) (misses int) (inserts int) (evictions int))
+
+  ;; Exposes a row in dense slot order; callers hold a validated slot.
+  (def table-row ((tab Table) (slot int)) -> Row (get (table-rows tab) slot))
+
+  ;; Training changes only weights/state, not the index or rank.
+  (def row-trained ((row Row) (w (vec int)) (acc f64) (m f32-vec) (v f32-vec) (step int)) -> Row
+    (make-row (row-key row) w acc m v step (row-freq row) (row-tick row) (row-score row)))
+
+  ;; Replace a live row without changing its slot identity.
+  (def table-set-row ((tab Table) (slot int) (row Row)) -> Table
+    (table-with-rows tab (put (table-rows tab) slot row)))
+
+  ;; Choose the smallest power of two holding at most a half-full index.
+  (def- grow-buckets ((n int) (min-buckets int)) -> int
+    (if (>= n min-buckets) n (grow-buckets (* n 2) min-buckets)))
+
+  ;; Measure logical C-compatible storage, including 64-byte weight alignment.
+  (def- measure ((rows int) (wbytes int) (buckets int)) -> (pair any int)
+    (let* ((meta (+ (* rows 36) (* buckets 12)))
+           (total (+ (* (/ (+ wbytes 63) 64) 64) meta)))
+      (if (or (> meta 17179869184) (> total 68719476736))
+        (cons (fault "ERR_RANGE" "DYN_EMB_CREATE total table + metadata bytes exceed RT_MAX_SLOT_BYTES") 0)
+        (cons nil total))))
+
+  ;; CREATE/RESIZE share legacy shape and logical allocation limits.
+  (def table-plan ((rows int) (dim int) (dt int) (policy sym) (scale f64)) -> (pair any any)
+    (let ((wbytes (* rows dim (dtype-bytes dt))))
+      (cond
+        ((or (<= rows 0) (> rows 536870912) (<= dim 0) (> dim 65536)
+             (not (or (= dt 0) (= dt 8)))
+             (not (or (eq policy 'lru) (eq policy 'lfu) (eq policy 'score))) (not (nonnegative-f32? scale)))
+         (cons (fault "ERR_INVALID_ARG" "invalid DYN_EMB_CREATE args") nil))
+        ((> wbytes 68719476736) (cons (fault "ERR_RANGE" "DYN_EMB_CREATE table bytes overflow") nil))
+        (t (let* ((b (grow-buckets 16 (* rows 2))) (p (measure rows wbytes b)))
+             (cons (car p) (cons b (cdr p))))))))
+
+  ;; Construct only from a successful plan; there are no initialized rows yet.
+  (def table-new ((cap int) (dim int) (dt int) (policy sym) (scale f64) (seed int) (plan (pair int int))) -> Table
+    (make-table cap dim dt policy (f32 scale) seed 0 (car plan) (cdr plan)
+                (map) (map) (map) (map) 0 0 0 0 0))
+
+  ;; Visit consecutive buckets until the key or an empty bucket is reached.
+  (def- probe ((tab Table) (key int) (p int)) -> (pair int int)
+    (let ((slot (get-or (table-index tab) p -1)))
+      (if (or (< slot 0) (= (row-key (table-row tab slot)) key)) (cons p slot)
+        (probe tab key (mod (+ p 1) (table-buckets tab))))))
+
+  ;; Pure find does not update frequency, rank, or hit counters (used by backward).
+  (def table-find ((tab Table) (key int)) -> int
+    (cdr (probe tab (key-bits key) (mod (hash64 key) (table-buckets tab)))))
+
+  ;; Knuth backward-shift deletion: move only entries whose probe crosses the hole.
+  (def- shift-hole ((tab Table) (index (map int int)) (hole int) (j int)) -> (map int int)
+    (let* ((cap (table-buckets tab)) (slot (get-or index j -1)))
+      (if (< slot 0) (del index hole)
+        (let* ((home (mod (hash64 (row-key (table-row tab slot))) cap))
+               (move (< (mod (- hole home) cap) (mod (- j home) cap))))
+          (shift-hole tab (if move (put index hole slot) index) (if move j hole) (mod (+ j 1) cap))))))
+
+  ;; Rank by recency, frequency then recency, or ascending score then recency.
+  (def- older? ((tab Table) (a int) (b int)) -> bool
+    (let ((x (table-row tab a)) (y (table-row tab b)) (pol (table-policy tab)))
+      (cond
+        ((and (eq pol 'lfu) (not (= (row-freq x) (row-freq y)))) (< (row-freq x) (row-freq y)))
+        ((and (eq pol 'score) (not (f64= (row-score x) (row-score y)))) (f64< (row-score x) (row-score y)))
+        (t (< (row-tick x) (row-tick y))))))
+
+  ;; Write both directions of the heap permutation.
+  (def- place ((tab Table) (i int) (slot int)) -> Table
+    (table-with-pos (table-with-heap tab (put (table-heap tab) i slot)) (put (table-pos tab) slot i)))
+
+  ;; Fill a heap hole with its parent until the candidate belongs there.
+  (def- sift-up ((tab Table) (i int) (slot int)) -> Table
+    (if (= i 0) (place tab i slot)
+      (let* ((p (/ (- i 1) 2)) (parent (get (table-heap tab) p)))
+        (if (older? tab slot parent) (sift-up (place tab i parent) p slot) (place tab i slot)))))
+
+  ;; Fill a heap hole with its best child until the candidate belongs there.
+  (def- sift-down ((tab Table) (i int) (slot int)) -> Table
+    (let ((l (+ (* i 2) 1)))
+      (if (>= l (table-size tab)) (place tab i slot)
+        (let* ((r (+ l 1)) (ls (get (table-heap tab) l)) (rs (get-or (table-heap tab) r ls))
+               (j (if (and (< r (table-size tab)) (older? tab rs ls)) r l))
+               (child (get (table-heap tab) j)))
+          (if (older? tab child slot) (sift-down (place tab i child) j slot) (place tab i slot))))))
+
+  ;; In-place rank changes or victim removal may move in either direction.
+  (def- repair ((tab Table) (i int) (slot int)) -> Table
+    (if (and (> i 0) (older? tab slot (get (table-heap tab) (/ (- i 1) 2))))
+      (sift-up tab i slot) (sift-down tab i slot)))
+
+  ;; Initialize raw lanes with Philox domain D Y N E (0x44594e45).
+  (def- init-lanes ((out (!vec int)) (col int) (dim int) (rs (list i64)) (scale f64) (dt int)) -> (!vec int)
+    (if (or (>= col dim) (null rs)) out
+      (let* ((unit (f64/ (f64 (- (/ (car rs) 256) 8388608)) 8388608.0))
+             (bits (weight-bits (f32-mul unit scale) dt)))
+        (init-lanes (put out (host-index col) bits) (+ col 1) dim (cdr rs) scale dt))))
+
+  ;; Split full-width key and seed into bounded Philox words, never into tagged i64 keys.
+  (def- init-weights ((tab Table) (key int) (col int) (out (!vec int))) -> (vec int)
+    (let ((dim (table-dim tab)) (seed (table-seed tab)))
+      (if (>= col dim) out
+        (let ((rs (ph/philox-4x32-10 (list (lane (/ col 4)) (lane (mod key 4294967296)) (lane (/ key 4294967296)) 1146703429)
+                    (ph/rng-key (lane (mod seed 4294967296)) (lane (/ seed 4294967296))))))
+          (init-weights tab key (+ col 4) (init-lanes out col dim rs (table-scale tab) (table-dtype tab)))))))
+
+  ;; Hit advances recency/frequency even on import; only lookup counts the hit.
+  (def- touch ((tab Table) (slot int) (lookup bool)) -> Table
+    (let* ((clock (+ (table-clock tab) 1)) (row (table-row tab slot))
+           (r1 (row-with-tick (row-with-freq row (key-bits (+ (row-freq row) 1))) clock))
+           (t1 (table-with-clock (table-set-row tab slot r1) clock))
+           (t2 (if lookup (table-with-hits t1 (key-bits (+ (table-hits t1) 1))) t1)))
+      (repair t2 (get (table-pos t2) slot) slot)))
+
+  ;; New rows occupy the next slot; eviction reuses the victim's slot immediately.
+  (def- insert-row ((tab Table) (key int) (imported any)) -> (pair Table int)
+    (let* ((full (= (table-size tab) (table-cap tab)))
+           (slot (if full (get (table-heap tab) 0) (table-size tab)))
+           (cap (table-buckets tab)) (home (mod (hash64 key) cap))
+           (t1 (if full
+                 (let* ((old-key (row-key (table-row tab slot))) (p (car (probe tab old-key (mod (hash64 old-key) cap))))
+                        (removed (shift-hole tab (table-index tab) p (mod (+ p 1) cap))))
+                   (table-with-evictions (table-with-index tab removed) (key-bits (+ (table-evictions tab) 1))))
+                 tab))
+           (p (car (probe t1 key home)))
+           (w (if (null imported)
+                (init-weights t1 key 0 (vec-make (host-index (table-dim t1)) 0))
+                imported))
+           (clock (+ (table-clock t1) 1))
+           (none (f32-vec-make 0 0.0))
+           (row (make-row key w 0.0 none none 0 1 clock 0.0))
+           (t2 (table-set-row (table-with-index t1 (put (table-index t1) p slot)) slot row))
+           (t3 (table-with-clock (table-with-inserts t2 (key-bits (+ (table-inserts t2) 1))) clock)))
+      (cons (if full (sift-down t3 0 slot)
+              (sift-up (table-with-size t3 (+ slot 1)) slot slot)) slot)))
+
+  ;; Lookup/insert or import one key. Absent without insertion returns slot -1.
+  (def table-step ((tab Table) (raw int) (insert bool) (imported any)) -> (pair Table int)
+    (let* ((key (key-bits raw)) (slot (table-find tab key)) (lookup (null imported)))
+      (if (>= slot 0)
+        (let ((t1 (touch tab slot lookup)))
+          (cons (if lookup t1
+                  (let ((none (f32-vec-make 0 0.0)))
+                    (table-set-row t1 slot (row-trained (table-row t1 slot) imported 0.0 none none 0)))) slot))
+        (let ((t1 (if lookup (table-with-misses tab (key-bits (+ (table-misses tab) 1))) tab)))
+          (if insert (insert-row t1 key imported) (cons t1 -1))))))
+
+  ;; Set a finite score for an existing row (does not count as use).
+  (def table-set-score ((tab Table) (key int) (score f64)) -> (? Table)
+    (let ((slot (table-find tab key)))
+      (if (and (>= slot 0) (eq (table-policy tab) 'score) (finite? score))
+        (repair (table-set-row tab slot (row-with-score (table-row tab slot) score)) (get (table-pos tab) slot) slot)
+        nil)))
+
+  ;; Keep exact legacy labels/order, with no embedded delimiter or trailing space.
+  (def table-stats ((tab Table)) -> str
+    (cat "size=" (str (table-size tab)) " cap=" (str (table-cap tab)) " hits=" (str (table-hits tab))
+         " misses=" (str (table-misses tab)) " inserts=" (str (table-inserts tab)) " evictions=" (str (table-evictions tab))))
+
+  ;; Build fresh buckets in slot order. Rehash never touches weights or eviction rank.
+  (def- reindex ((tab Table) (i int)) -> Table
+    (if (>= i (table-size tab)) tab
+      (let* ((k (row-key (table-row tab i))) (p (car (probe tab k (mod (hash64 k) (table-buckets tab))))))
+        (reindex (table-with-index tab (put (table-index tab) p i)) (+ i 1)))))
+
+  ;; Validate rehash hints without changing the old table on refusal.
+  (def table-rehash ((tab Table) (buckets int)) -> (pair any Table)
+    (if (or (< buckets 16) (> buckets 1073741824) (< buckets (* 2 (table-cap tab)))
+            (not (= buckets (grow-buckets 16 buckets))))
+      (cons (fault "ERR_RANGE" "invalid DYN_EMB_REHASH capacity") tab)
+      (let ((m (measure (table-cap tab) (* (table-cap tab) (table-dim tab) (dtype-bytes (table-dtype tab))) buckets)))
+        (if (not (null (car m))) (cons (car m) tab)
+          (cons nil (reindex (table-with-index (table-with-byte-size (table-with-buckets tab buckets) (cdr m)) (map)) 0))))))
+
+  ;; Drop heap roots while shrinking; old row numbers stay usable until compaction.
+  (def- trim ((tab Table) (limit int)) -> Table
+    (if (<= (table-size tab) limit) tab
+      (let* ((n (- (table-size tab) 1)) (victim (get (table-heap tab) 0)) (last (get (table-heap tab) n))
+             (t1 (table-with-size (table-with-rows tab (del (table-rows tab) victim)) n))
+             (t2 (table-with-pos (table-with-heap t1 (del (table-heap t1) n)) (del (table-pos t1) victim)))
+             (t3 (table-with-evictions t2 (key-bits (+ (table-evictions tab) 1)))))
+        (trim (if (> n 0) (sift-down t3 0 last) t3) limit))))
+
+  ;; Compact survivor slots in old export order and rebuild the eviction permutation.
+  (def- compact ((src Table) (dst Table) (i int) (old-n int)) -> Table
+    (if (>= i old-n) dst
+      (let ((row (get-or (table-rows src) i nil)) (slot (table-size dst)))
+        (compact src (if (null row) dst
+                       (sift-up (table-with-size (table-set-row dst slot row) (+ slot 1)) slot slot)) (+ i 1) old-n))))
+
+  ;; Resize leaves metadata intact for survivors, even when buckets change.
+  (def table-resize ((tab Table) (cap int)) -> (pair any Table)
+    (let ((p (table-plan cap (table-dim tab) (table-dtype tab) (table-policy tab) (table-scale tab))))
+      (if (not (null (car p))) (cons (car p) tab)
+        (let* ((shrunk (> (table-size tab) cap))
+               (src (if shrunk (trim tab cap) tab))
+               (base (table-with-cap src cap))
+               (dst (if shrunk
+                      (compact src (table-with-rows (table-with-pos (table-with-heap (table-with-size base 0) (map)) (map)) (map))
+                               0 (table-size tab)) base)))
+          (table-rehash dst (car (cdr p)))))))
+)

@@ -1,0 +1,216 @@
+;;; DYN_EMB V1 wire codec. Verb registration stores only static tags, arities,
+;;; argument kinds and error text; dispatch never looks up a function value.
+
+(module cuda_dyn_emb_wire
+  (import cuda_dyn_emb_table :as tde)
+  (export Verb verb-tag verb-usage verb-bad verb-kinds verb-tag-register! verbs
+          parse-u64 parse-i64 parse-f64 parse-args request-tokens valid-verb? ok-line error-line)
+
+  ;; Everything about a verb's token grammar is data.
+  (struct Verb (tag sym) (kinds (list sym)) (usage str) (bad str))
+
+  ;; Add a static tag to a registry supplied by the embedding adapter.
+  (def verb-tag-register! ((m (map str Verb)) (name str) (tag sym) (kinds (list sym)) (usage str) (bad str)) -> (map str Verb)
+    (put m name (make-verb tag kinds usage bad)))
+
+  ;; C-compatible verb names/errors plus explicit extensions (their grammar is separate).
+  (def verbs () -> (map str Verb)
+    (let* ((m0 (verb-tag-register! (map) "DYN_EMB_CREATE" 'create '(i64 i64 dtype policy f64 u64)
+                 "DYN_EMB_CREATE expects 6 args: <max_rows> <dim> <dtype> <evict_policy> <init_scale> <seed>" "bad DYN_EMB_CREATE args"))
+           (m1 (verb-tag-register! m0 "DYN_EMB_LOOKUP" 'lookup '(u64 u64 u64 bit bit)
+                 "DYN_EMB_LOOKUP expects 5 args: <h> <ids_h> <offsets_h> <mode> <insert_missing>" "bad DYN_EMB_LOOKUP args"))
+           (m2 (verb-tag-register! m1 "DYN_EMB_BWD_ADAGRAD" 'adagrad '(u64 u64 u64 u64 f64 f64 f64 bit)
+                 "DYN_EMB_BWD_ADAGRAD expects 8 args: <h> <dout_h> <ids_h> <offsets_h> <lr> <eps> <wd> <mode>" "bad DYN_EMB_BWD_ADAGRAD args"))
+           (m3 (verb-tag-register! m2 "DYN_EMB_STATS" 'stats '(u64) "DYN_EMB_STATS expects 1 handle" "DYN_EMB_STATS expects 1 handle"))
+           (m4 (verb-tag-register! m3 "DYN_EMB_EXPORT" 'export '(u64) "DYN_EMB_EXPORT expects 1 handle" "DYN_EMB_EXPORT expects 1 handle"))
+           (m5 (verb-tag-register! m4 "DYN_EMB_IMPORT" 'import '(u64 u64 u64) "DYN_EMB_IMPORT expects 3 args: <h> <keys_h> <weights_h>"
+                 "DYN_EMB_IMPORT expects 3 args: <h> <keys_h> <weights_h>"))
+           (m6 (verb-tag-register! m5 "DYN_EMB_FREE" 'free '(u64) "DYN_EMB_FREE expects 1 handle" "DYN_EMB_FREE expects 1 handle"))
+           (m7 (verb-tag-register! m6 "DYN_EMB_LOOKUP_UNPOOLED" 'unpooled '(u64 u64 u64 bit)
+                 "DYN_EMB_LOOKUP_UNPOOLED expects <h> <ids_h> <offsets_h> <insert_missing>" "bad DYN_EMB_LOOKUP_UNPOOLED args"))
+           (m8 (verb-tag-register! m7 "DYN_EMB_RESIZE" 'resize '(u64 i64) "DYN_EMB_RESIZE expects <h> <max_rows>" "bad DYN_EMB_RESIZE args"))
+           (m9 (verb-tag-register! m8 "DYN_EMB_REHASH" 'rehash '(u64 u64) "DYN_EMB_REHASH expects <h> <buckets>" "bad DYN_EMB_REHASH args"))
+           (ma (verb-tag-register! m9 "DYN_EMB_SCORE" 'score '(u64 key f64) "DYN_EMB_SCORE expects <h> <key> <score>" "bad DYN_EMB_SCORE args"))
+           (mb (verb-tag-register! ma "DYN_EMB_BWD_SGD" 'sgd '(u64 u64 u64 u64 f64 f64 mode)
+                 "DYN_EMB_BWD_SGD expects <h> <dout_h> <ids_h> <offsets_h> <lr> <wd> <mode>" "bad DYN_EMB_BWD_SGD args")))
+      (verb-tag-register! mb "DYN_EMB_BWD_ADAM" 'adam '(u64 u64 u64 u64 f64 f64 f64 f64 f64 mode)
+        "DYN_EMB_BWD_ADAM expects <h> <dout_h> <ids_h> <offsets_h> <lr> <eps> <wd> <beta1> <beta2> <mode>" "bad DYN_EMB_BWD_ADAM args")))
+
+  ;; ASCII decimal parsing stops on overflow without converting a saturated value.
+  (def- uint-loop ((txt str) (i int) (limit int) (n int)) -> (? int)
+    (if (>= i (len txt)) n
+      (let* ((digit (- (byte txt (tde/host-index i)) 48)) (v (+ (* n 10) digit)))
+        (if (or (< digit 0) (> digit 9) (> v limit)) nil (uint-loop txt (+ i 1) limit v)))))
+
+  ;; No sign, plus, separators, or whitespace inside a handle token.
+  (def parse-u64 ((txt str)) -> (? int)
+    (if (= (len txt) 0) nil (uint-loop txt 0 18446744073709551615 0)))
+
+  ;; Signed decimal accepts just a minus sign and includes INT64_MIN.
+  (def parse-i64 ((txt str)) -> (? int)
+    (cond
+      ((= (len txt) 0) nil)
+      ((= (byte txt 0) 45)
+       (if (= (len txt) 1) nil
+         (let ((n (uint-loop txt 1 9223372036854775808 0))) (if (null n) nil (- 0 n)))))
+      (t (uint-loop txt 0 9223372036854775807 0))))
+
+  ;; Scan digits and track whether a significand is nonzero for underflow detection.
+  (def- decimal-run ((txt str) (i int) (nonzero bool)) -> (pair int bool)
+    (if (>= i (len txt)) (cons i nonzero)
+      (let ((v (byte txt (tde/host-index i))))
+        (if (and (>= v 48) (<= v 57)) (decimal-run txt (+ i 1) (or nonzero (not (= v 48)))) (cons i nonzero)))))
+
+  ;; Byte test which also works at the end of a string.
+  (def- char-at ((txt str) (i int)) -> int
+    (if (or (< i 0) (>= i (len txt))) -1 (byte txt (tde/host-index i))))
+
+  ;; This only skips one sign; the digit scanner still requires at least one digit.
+  (def- skip-sign ((txt str) (i int)) -> int
+    (let ((v (char-at txt i))) (if (or (= v 43) (= v 45)) (+ i 1) i)))
+
+  ;; Decimal grammar matches a complete strtod token, not its permissive prefix.
+  (def- decimal-f64 ((txt str) (i int)) -> (? f64)
+    (let* ((a (decimal-run txt i nil)) (p (car a)) (dot (= (char-at txt p) 46))
+           (b (if dot (decimal-run txt (+ p 1) (cdr a)) a)) (q (car b)) (c (char-at txt q))
+           (exp (or (= c 69) (= c 101))) (es (skip-sign txt (+ q 1))))
+      (if (and (> (- q (if dot 1 0)) i)
+               (if exp (and (< es (len txt)) (= (car (decimal-run txt es nil)) (len txt))) (= q (len txt))))
+        (let ((v (f64 txt))) (if (and (tde/finite? v) (or (not (cdr b)) (not (f64= v 0.0)))) v nil)) nil)))
+
+  ;; Convert a hex digit (or flag a delimiter).
+  (def- hex-digit ((c int)) -> int
+    (cond ((and (>= c 48) (<= c 57)) (- c 48))
+          ((and (>= c 65) (<= c 70)) (- c 55))
+          ((and (>= c 97) (<= c 102)) (- c 87)) (t -1)))
+
+  ;; Keep at most 80 significant mantissa bits. Lower bits only affect ties.
+  (struct Hex (end int) (mant int) (digits int) (frac int) (lost int) (sticky bool) (dot bool))
+  (def- hex-run ((txt str) (x Hex)) -> Hex
+    (let* ((i (hex-end x)) (c (char-at txt i)) (d (hex-digit c)))
+      (cond
+        ((>= d 0)
+         (let* ((skip (>= (hex-mant x) 75557863725914323419136))
+                (mant (if skip (hex-mant x) (+ (* (hex-mant x) 16) d))))
+           (hex-run txt (make-hex (+ i 1) mant (+ 1 (hex-digits x)) (+ (hex-frac x) (if (hex-dot x) 1 0))
+                          (+ (hex-lost x) (if skip 1 0)) (or (hex-sticky x) (and skip (> d 0))) (hex-dot x)))))
+        ((and (= c 46) (not (hex-dot x))) (hex-run txt (hex-with-dot (hex-with-end x (+ i 1)) t)))
+        (t x))))
+
+  ;; A very large exponent need only retain its sign and exceed the entire token length.
+  (def- exponent-loop ((txt str) (i int) (n int) (cap int)) -> (? int)
+    (if (>= i (len txt)) n
+      (let ((d (- (char-at txt i) 48)))
+        (if (or (< d 0) (> d 9)) nil (exponent-loop txt (+ i 1) (if (> n cap) n (+ (* n 10) d)) cap)))))
+
+  ;; Small power-of-two utility for normalized significand rounding.
+  (def- p2 ((n int) (a int)) -> int (if (= n 0) a (p2 (- n 1) (* a 2))))
+  (def- bit-count ((n int) (a int)) -> int (if (= n 0) a (bit-count (/ n 2) (+ a 1))))
+
+  ;; Round an exact dyadic to the nearest binary64, preserving C's ERANGE rules.
+  (def- dyadic ((m int) (e int) (sticky bool) (negative bool)) -> (? f64)
+    (let* ((sign (if negative 9223372036854775808 0)) (p (+ e (- (bit-count m 0) 1))))
+      (cond
+        ((= m 0) (bits->f64 sign))
+        ((or (< p -1075) (> p 1023)) nil)
+        (t (let* ((shift (- (if (< p -1022) -1074 (- p 52)) e))
+                  (q (if (<= shift 0) (* m (p2 (- 0 shift) 1))
+                       (let* ((den (p2 shift 1)) (h (/ den 2)) (r (mod m den)) (a (/ m den)))
+                         (if (or (> r h) (and (= r h) (or sticky (= (mod a 2) 1)))) (+ a 1) a))))
+                  (bits (if (< p -1022) q (+ (* (+ p 1022) 4503599627370496) q))))
+             (if (or (= bits 0) (>= bits 9218868437227405312)) nil (bits->f64 (+ sign bits))))))))
+
+  ;; strtod accepts 0x hex without a binary exponent, as well as p/P forms.
+  (def- hex-f64 ((txt str) (i int)) -> (? f64)
+    (let* ((x (hex-run txt (make-hex (+ i 2) 0 0 0 0 nil nil)))
+           (end (hex-end x))
+           (c (char-at txt end))
+           (start (+ end 1))
+           (j (skip-sign txt start))
+           (exp
+             (cond
+               ((= end (len txt)) 0)
+               ((and (or (= c 112) (= c 80)) (< j (len txt)))
+                (let ((v (exponent-loop txt j 0 (+ 2048 (* 4 (len txt))))))
+                  (cond
+                    ((null v) nil)
+                    ((= (char-at txt start) 45) (- 0 v))
+                    (t v))))
+               (t nil))))
+      (if (and (> (hex-digits x) 0) (not (null exp)))
+        (dyadic (hex-mant x) (+ exp (* 4 (- (hex-lost x) (hex-frac x)))) (hex-sticky x) (= (char-at txt 0) 45)) nil)))
+
+  ;; ASCII-case-insensitive match for the C nan/inf spellings.
+  (def- ci-at? ((txt str) (i int) (token str) (j int)) -> bool
+    (if (>= j (len token)) t
+      (let* ((c (char-at txt (+ i j))) (low (if (and (>= c 65) (<= c 90)) (+ c 32) c)))
+        (and (= low (byte token (tde/host-index j))) (ci-at? txt i token (+ j 1))))))
+
+  ;; C's NaN payload permits an empty sequence or ASCII alphanumeric/underscore.
+  (def- nan-payload? ((txt str) (i int)) -> bool
+    (let ((b (char-at txt i)))
+      (cond ((= b 41) (= (+ i 1) (len txt)))
+            ((or (and (>= b 48) (<= b 57)) (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122)) (= b 95))
+             (nan-payload? txt (+ i 1))) (t nil))))
+
+  ;; Syntactic infinities/NaNs parse, then semantic planners reject them.
+  (def parse-f64 ((txt str)) -> (? f64)
+    (let* ((i (skip-sign txt 0)) (n (- (len txt) i)) (c (char-at txt (+ i 1))))
+      (cond
+        ((and (or (= n 3) (= n 8)) (ci-at? txt i (if (= n 3) "inf" "infinity") 0))
+         (bits->f64 (if (= (char-at txt 0) 45) 18442240474082181120 9218868437227405312)))
+        ((and (>= n 3) (ci-at? txt i "nan" 0)
+              (or (= n 3) (and (= (char-at txt (+ i 3)) 40) (nan-payload? txt (+ i 4)))))
+         (bits->f64 9221120237041090560))
+        ((and (= (char-at txt i) 48) (or (= c 120) (= c 88))) (hex-f64 txt i))
+        (t (decimal-f64 txt i)))))
+
+  ;; The enum recognizes all C dtypes; table creation validates the supported subset.
+  (def- dtype ((txt str)) -> (? int)
+    (get-or (map "f32" 0 "f64" 1 "i32" 2 "u32" 3 "i64" 4 "u64" 5 "bool" 6 "f16" 7 "bf16" 8 "u8" 9) txt nil))
+
+  ;; Unknown policy is syntactically valid, and rejected after other CREATE tokens.
+  (def- arg ((kind sym) (txt str)) -> any
+    (case kind
+      ((u64) (parse-u64 txt)) ((i64) (parse-i64 txt)) ((f64) (parse-f64 txt)) ((dtype) (dtype txt))
+      ((policy) (get-or (map "lru" 'lru "lfu" 'lfu "score" 'score) txt 'invalid))
+      ((key) (let ((v (parse-u64 txt))) (if (null v) (parse-i64 txt) v)))
+      (t (let ((n (parse-i64 txt))) (if (and (not (null n)) (>= n 0) (<= n (if (eq kind 'bit) 1 2))) n nil)))))
+
+  ;; Arity has already been checked. A nil value is the only parse-failure sentinel.
+  (def parse-args ((kinds (list sym)) (tokens (list str)) (acc list)) -> (? vec)
+    (if (null kinds) (apply vec (reverse acc))
+      (let ((v (arg (car kinds) (car tokens))))
+        (if (null v) nil (parse-args (cdr kinds) (cdr tokens) (cons v acc))))))
+
+  ;; The request parser handles an already received line, split on space/tab only.
+  (def- tokenize ((txt str) (i int) (start int) (end int) (acc (list str))) -> (? (list str))
+    (if (>= i end)
+      (reverse (if (< start i) (cons (sub txt (tde/host-index start) (tde/host-index i)) acc) acc))
+      (let ((c (char-at txt i)))
+        (cond
+          ((or (= c 0) (= c 10) (= c 13)) nil)
+          ((or (= c 32) (= c 9))
+           (tokenize txt (+ i 1) (+ i 1) end (if (< start i) (cons (sub txt (tde/host-index start) (tde/host-index i)) acc) acc)))
+          (t (tokenize txt (+ i 1) start end acc))))))
+
+  ;; Accept one trailing LF; CR, NUL and embedded LF are not parsed as command data.
+  (def request-tokens ((line str)) -> (? (list str))
+    (let ((n (len line))) (tokenize line 0 0 (if (= (char-at line (- n 1)) 10) (- n 1) n) nil)))
+
+  ;; Verb bytes are [A-Z][A-Z0-9_]* with no trailing underscore and at most 64 bytes.
+  (def- verb-bytes? ((txt str) (i int)) -> bool
+    (if (>= i (len txt)) t
+      (let ((c (char-at txt i)))
+        (and (or (and (>= c 65) (<= c 90)) (and (> i 0) (or (= c 95) (and (>= c 48) (<= c 57)))))
+             (verb-bytes? txt (+ i 1))))))
+  (def valid-verb? ((txt str)) -> bool
+    (and (> (len txt) 0) (<= (len txt) 64) (not (= (char-at txt (- (len txt) 1)) 95)) (verb-bytes? txt 0)))
+
+  ;; Legacy successful replies omit the payload separator for an empty payload.
+  (def ok-line ((id int) (payload str)) -> str
+    (if (= (len payload) 0) (cat "OK " (str id) "\n") (cat "OK " (str id) " " payload "\n")))
+
+  ;; All server messages above are controlled printable ASCII; op index is zero.
+  (def error-line ((id int) (err (pair str str))) -> str
+    (cat "ERR " (str id) " 0 " (car err) " " (cdr err) "\n")))
