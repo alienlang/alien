@@ -918,10 +918,13 @@
     (list (sh/getenv "SHLVL") (sh/getenv "PWD") (sh/getenv "PATH") (sh/getenv "RANDOM") (sh/getenv "IFS")
           (sh/getenv "k") (get m "k") (get m "SHLVL") (has m "RANDOM") (has m "PATH") (map-len m))))
 
-;; Report both timeout wrappers' results for a child that outlives its limit.
+;; Report both timeout wrappers' results for a child that outlives its limit. The child sleeps
+;; 2 s so a wrapper firing at 3 s or later, or missing, lets the child finish and fails loudly
+;; on rc/output for both wrappers. Both timers start together so a 1 s limit wins under load,
+;; and the elapsed check stays only a loose hang guard on loaded CI.
 (def helper-timeout-probe () (!io !fs-ro !exec !actors !try)
   (let* ((t0 (sys-time-ns))
-         (argv (list "/bin/sh" "-c" "printf started; /bin/sleep 3; printf finished"))
+         (argv (list "/bin/sh" "-c" "printf started; /bin/sleep 2; printf finished"))
          (r (sh/exec-timeout 1 nil argv ""))
          (ms (/ (- (sys-time-ns) t0) 1000000))
          (jobs (sh/run-parallel 2 (list (vec "a" argv nil nil 1)
@@ -931,7 +934,7 @@
          (q (cadr jobs)))
     (list (at r 0) (at r 1) (at r 2) (at p 1) (at p 2) (at p 3)
           (equal (list (at p 1) (at p 2) (at p 3)) (list (at q 1) (at q 2) (at q 3)))
-          (at (nth 2 jobs) 1) (< ms 2500))))
+          (at (nth 2 jobs) 1) (< ms 20000))))
 
 ;; Subprocess helper (run under `ulimit -f 8` with SIGXFSZ ignored) attempting an oversized atomic write (LOW 29).
 (def helper-write-atomic-big (dir) (!io !fs !exec !try)
