@@ -1117,7 +1117,14 @@
     "i32-vec-cms3-add" "i32-vec-cms3-sum" "i32-vec-jpeg-idct8x8" "i32-vec-simd-batch" "i32-vec-vp8l-xform" "i64-vec-jpeg-fdct8x8" "u8-vec-png-unfilter-row" "u8-vec-vp8-lpf"
     "ext-bytes-f32-dot-at" "ext-bytes-f32-dot-batch" "ext-bytes-f32-l2-at"
     "uring-close" "uring-open"
-    "uring-ring-pread-u8" "uring-ring-pwrite-sync" "vec-append" "vec-drop" "vec-push" "vec-sub" "vec-tail" "vec-take")
+    "uring-ring-pread-u8" "uring-ring-pwrite-sync" "vec-append" "vec-drop" "vec-push" "vec-sub" "vec-tail" "vec-take"
+    ;; Layer A OpenTelemetry closures (`rt_clo_otel_*`, the string xa-air-rt-bclo-table adds to its two halves).
+    "trace-event" "trace-attr" "trace-link" "otel-span-set-status" "otel-ctx-get" "otel-ctx-tracestate"
+    "otel-ctx-baggage" "otel-claim-drain-cap" "otel-release-drain-cap" "otel-set-sampler-cfg" "otel-ring-drain"
+    "otel-provider-activate" "otel-provider-begin-shutdown" "otel-provider-finish-shutdown" "otel-flush-fence-begin"
+    "otel-flush-fence-check" "otel-ring-drain-op" "otel-ack-export-op" "otel-finish-shutdown-op"
+    "otel-stats-snapshot" "otel-refresh-clock-offset" "otel-seed-prng" "otel-allow-degraded-prng"
+    "otel-incarnation-status" "otel-after-fork")
 )
 
 ;; Build a string lookup set from a list of names.

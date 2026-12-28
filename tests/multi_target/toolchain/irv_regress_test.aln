@@ -12,8 +12,7 @@
 ;;;   3. AArch64 x9 liveness: a `br` through jump table T reaches only T's arms, so the -O2 jump tables of
 ;;;      tests/regress/opus_r16-r479/codegen/opus_r107_jtbl_index_copy.aln no longer mark a top-level function as a closure body.
 ;;;   4. First-class Wave-T21 vector builtins (`vec-append`, `vec-push`, `vec-sub`, `vec-take`, `vec-drop`,
-;;;      `vec-tail`) verify on x86-64 and AArch64, and every builtin closure of xa-air-rt-bclo-table is in the
-;;;      verifier's h.clo.new list (a structural drift audit over the three source files).
+;;;      `vec-tail`) verify on x86-64 and AArch64, and the verifier's tables of runtime builtins match src/ (lane 16).
 ;;;   5. Two false rejections of ordinary programs: an `i64-ctz` / `i64-clz` result the register allocator puts in r10
 ;;;      (`bsf r10, rax; cmove r10, r11`) no longer marks its function as reading r10 as a closure environment ("root
 ;;;      entrypoint reads r10"), and a `vec-len` that may see a raw struct (a newtype over a vector) kept in a
@@ -84,6 +83,12 @@
 ;;;      of every caller passes a vector constructor's result. AIR-L kinds, AIR-L calls and function order prove nothing.
 ;;;      The compiled `num.sparse` verifies, and stops verifying when a tail jump of its call chain passes nil instead, or
 ;;;      when the caller first writes the length or header word of the vector.
+;;;  16. Builtin tables of the verifier: `fd-fchmod`, `proc-spawn-pgrp` and `proc-kill-pgrp` verify on x86-64 and AArch64
+;;;      when called right after a user function (which leaves stale argument registers, so an unknown arity is refused)
+;;;      and as first-class closures, and so do `trace-event` and the other tracing builtins that may be values. A
+;;;      generated program then runs the table functions of src/ and the verifier side by side: the h.clo.new list
+;;;      (tracing closures included), the arity of every closure target, the AArch64 list of routines that return a
+;;;      `val`, the ACR entry points, and the evaluator's capability table. Any difference is printed as "DRIFT".
 ;;; Usage: ./tests/multi_target/toolchain/irv_regress_test.aln (from the repository root, after make)
 
 (import sh :as sh)
@@ -754,9 +759,37 @@
 ;; Programs (label . source) that must verify: a 6-argument leaf whose first `i64-ctz` result lands in r10 at -O1 and
 ;; -O2 (its body then reads no register it has not written), with the clz/ctz chain kept live across the whole body;
 ;; the Wave-13 float builtins taken as 0-capture closures (each an h.clo.new of its static builtin closure); and f64 /
-;; f32 FMA maps that -O2 vectorizes into the 128-bit packed FMA231 form `(110|125 x a b 0)`.
+;; f32 FMA maps that -O2 vectorizes into the 128-bit packed FMA231 form `(110|125 x a b 0)`. The file mode and process
+;; group builtins run right after a user function, whose stale argument registers they must not count as arguments.
 (def- irvr-src-cases () -> (list (pair str str))
   (list
+    (cons "fd-fchmod after a user call"
+          (cat "(def- spin ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (spin (fx- n 1) (fxxor acc n))))\n"
+               "(def main () -> i64 !fs (let ((fd (spin 3 -1))) (fd-fchmod fd 420)))\n"))
+    (cons "proc-spawn-pgrp after a user call"
+          (cat "(def- argv-of ((n i64) (acc (list str))) -> (list str)\n"
+               "  (if (fx<= n 0) acc (argv-of (fx- n 1) (cons \"/bin/true\" acc))))\n"
+               "(def main () -> i64 !exec (let ((h (proc-spawn-pgrp (argv-of 1 nil)))) (proc-wait h)))\n"))
+    (cons "proc-kill-pgrp after a user call"
+          (cat "(def- spin ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (spin (fx- n 1) (fxxor acc n))))\n"
+               "(def main () -> bool !exec (proc-kill-pgrp (spin 3 0)))\n"))
+    (cons "fd-fchmod, proc-spawn-pgrp and proc-kill-pgrp as first-class closures"
+          (cat "(def ap2 ((f (fn (any any) any !fs)) a b) -> any !fs (funcall f a b))\n"
+               "(def ap1 ((f (fn (any) any !exec)) a) -> any !exec (funcall f a))\n"
+               "(def main () -> any (!fs !exec)\n"
+               "  (list (ap2 fd-fchmod 99 420) (ap1 proc-kill-pgrp (ap1 proc-spawn-pgrp (list \"/bin/true\")))))\n"))
+    (cons "trace-event as a first-class closure"
+          (cat "(def ap2 ((f (fn (any any) any !trace)) a b) -> any !trace (funcall f a b))\n"
+               "(def main () -> i64 !trace (progn (ap2 trace-event \"ev\" nil) 0))\n"))
+    (cons "the 22 tracing builtins that may be first-class values"
+          (cat "(def- count-fns ((xs (list any)) (n i64)) -> i64\n"
+               "  (if (null xs) n (count-fns (cdr xs) (if (functionp (car xs)) (fx+ n 1) n))))\n"
+               "(def main () -> i64 (!trace !io !exec !dyn)\n"
+               "  (count-fns (list trace-event trace-attr trace-link otel-span-set-status otel-ctx-get otel-ctx-tracestate\n"
+               "    otel-ctx-baggage otel-claim-drain-cap otel-release-drain-cap otel-set-sampler-cfg otel-ring-drain\n"
+               "    otel-provider-activate otel-provider-begin-shutdown otel-provider-finish-shutdown otel-flush-fence-begin\n"
+               "    otel-flush-fence-check otel-stats-snapshot otel-refresh-clock-offset otel-seed-prng\n"
+               "    otel-allow-degraded-prng otel-incarnation-status otel-after-fork) 0))\n"))
     (cons "i64-ctz destination in r10 (bsf + cmove pair)"
           (cat "(def- f ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64\n"
                "  (let* ((v0 (i64-ctz (fx+ a4 a3))) (v1 (i64-clz (fx+ v0 2))) (v2 (i64-clz (fx+ v1 7))) (v3 (i64-ctz (fx+ a4 a3))))\n"
@@ -909,137 +942,198 @@
            (here (check-ok (cat "ir-verify x86-64 + AArch64: " (car (car cases))) ok)))
       (and (irvr-src-lane (cdr cases) tmp (fx+ i 1)) here))))
 
-;; Subterms of the forms in `todo` (a worklist; cars and cdrs both pushed) that satisfy `keep`, mapped by `pick`.
-(def- irvr-collect ((todo (list any)) (keep (fn (any) bool)) (pick (fn (any) any)) (acc (list any))) -> (list any)
+;; Defining name of top-level form `f` when it starts with "xa" (the prefix of every compiler and verifier definition,
+;; so no module import or local variable name can match), else "".
+(def- irvr-def-name (f) -> str
+  (if (and (pairp f) (pairp (cdr f)))
+    (let* ((d (cadr f)) (n (if (pairp d) (car d) d)) (nm (if (symbolp n) (str n) "")))
+      (if (s/starts-with nm "xa") nm ""))
+    ""))
+
+;; Add the definitions of `forms` to `ix` by name; the first definition of a name wins.
+(def- irvr-index-forms ((forms (list any)) (ix (map str any))) -> (map str any)
+  (if (null forms)
+    ix
+    (let ((nm (irvr-def-name (car forms))))
+      (irvr-index-forms (cdr forms) (if (or (equal nm "") (has ix nm)) ix (put ix nm (car forms)))))))
+
+;; Index the definitions of every source file in `paths` by name.
+(def- irvr-index-files ((paths (list str)) (ix (map str any))) -> (map str any) (!fs-ro)
+  (if (null paths) ix (irvr-index-files (cdr paths) (irvr-index-forms (parse-lisp (read-file (car paths))) ix))))
+
+;; Definitions of `ix` that the symbols in worklist `todo` reach through each other, accumulated in `acc`.
+(def- irvr-reach ((todo (list any)) (ix (map str any)) (seen (map str bool)) (acc (list any))) -> (list any)
   (if (null todo)
     acc
     (let ((x (car todo)))
-      (if (not (pairp x))
-        (irvr-collect (cdr todo) keep pick acc)
-        (irvr-collect (cons (car x) (cons (cdr x) (cdr todo))) keep pick (if (funcall keep x) (cons (funcall pick x) acc) acc))))))
-
-;; True when `x` is `equal` to an element of `xs`.
-(def- irvr-has ((xs (list any)) x) -> bool
-  (cond ((null xs) nil) ((equal (car xs) x) t) (t (irvr-has (cdr xs) x))))
-
-;; True for an xa-builtin-info clause `((equal name "X") (list N "rt_b_..." "rt_clo_..."))`.
-(def- irvr-bi-clause-p (x) -> bool
-  (and (pairp x) (pairp (car x)) (pairp (cdr x)) (pairp (cadr x)) (null (cddr x))
-       (let ((tst (car x)) (res (cadr x)))
-         (and (eq (car tst) 'equal) (pairp (cdr tst)) (eq (cadr tst) 'name) (pairp (cddr tst)) (stringp (nth 2 tst))
-              (eq (car res) 'list) (fx= (length res) 4) (stringp (nth 3 res)) (s/starts-with (nth 3 res) "rt_clo_")))))
-
-;; True for a bclo descriptor `("name" arity ...)`.
-(def- irvr-desc-p (x) -> bool (and (pairp x) (stringp (car x)) (pairp (cdr x)) (numberp (cadr x))))
-
-;; Top-level `def` / `def-` forms of `forms` named one of `names` (accumulated in `acc`).
-(def- irvr-defs-named ((forms (list any)) (names (list str)) (acc (list any))) -> (list any)
-  (if (null forms)
-    acc
-    (let ((f (car forms)))
-      (irvr-defs-named (cdr forms) names
-                       (if (and (pairp f) (pairp (cdr f)) (symbolp (cadr f)) (irvr-has names (str (cadr f)))) (cons f acc) acc)))))
-
-;; Parsed top-level forms of `path` (nil when unreadable).
-(def- irvr-forms ((path str)) -> (list any) (!fs-ro !try)
-  (let ((r (xa-try (lambda () (parse-lisp (read-file path))))))
-    (if (eq (at r 0) 'ok) (at r 1) nil)))
-
-;; Names of the (name . closure-label) `pairs` whose label is in `descs` but whose name is not in `names`.
-(def- irvr-missing-loop ((pairs (list any)) (descs (list any)) (names (list any)) (acc (list str))) -> (list str)
-  (if (null pairs)
-    (reverse acc)
-    (let ((p (car pairs)))
-      (irvr-missing-loop (cdr pairs) descs names
-                         (if (and (irvr-has descs (cdr p)) (not (irvr-has names (car p)))) (cons (car p) acc) acc)))))
-
-;; Convert builtin name `s` to its default `rt_clo_` stem (mirrors `xa-bi-stem-u`).
-(def- irvr-bi-stem ((s str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n)
-    (string-join (reverse acc) "")
-    (let ((c (char-code-at s i)))
       (cond
-        ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (char-code-at s (fx+ i 1)) 62))
-         (irvr-bi-stem s (fx+ i 2) n (cons "_to_" acc)))
-        ((fx= c 45) (irvr-bi-stem s (fx+ i 1) n (cons "_" acc)))
-        ((fx= c 33) (irvr-bi-stem s (fx+ i 1) n acc))
-        ((fx= c 63) (irvr-bi-stem s (fx+ i 1) n (cons "_p" acc)))
-        (t (irvr-bi-stem s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
+        ((pairp x) (irvr-reach (cons (car x) (cons (cdr x) (cdr todo))) ix seen acc))
+        ((and (symbolp x) (not (null x)) (has ix (str x)) (not (has seen (str x))))
+         (let ((f (get ix (str x)))) (irvr-reach (cons f (cdr todo)) ix (put seen (str x) t) (cons f acc))))
+        (t (irvr-reach (cdr todo) ix seen acc))))))
 
-;; Extract `(builtin-name . "rt_clo_...")` pairs from a space-delimited `xa-bi-tbl` string `tbl`.
-(def- irvr-bi-tbl-pairs ((tbl str) (pos i64) (acc (list any))) -> (list any)
-  (let* ((n (len tbl))
-         (sp (string-find tbl " " pos)))
-    (cond
-      ((fx>= pos n) acc)
-      ((fx= sp pos) (irvr-bi-tbl-pairs tbl (fx+ pos 1) acc))
-      (t
-       (let* ((end (if (fx< sp 0) n sp))
-              (c1 (string-find tbl ":" pos)))
-         (if (or (fx< c1 0) (fx>= c1 end))
-           (irvr-bi-tbl-pairs tbl (fx+ end 1) acc)
-           (let* ((nm (sub tbl pos c1))
-                  (c2 (string-find tbl ":" (fx+ c1 1)))
-                  (clo
-                    (if (or (fx< c2 0) (fx>= c2 end))
-                      (cat "rt_clo_" (irvr-bi-stem nm 0 (len nm) nil))
-                      (let ((c3 (string-find tbl ":" (fx+ c2 1))))
-                        (if (or (fx< c3 0) (fx>= c3 end))
-                          (cat "rt_clo_" (sub tbl (fx+ c2 1) end))
-                          (sub tbl (fx+ c3 1) end))))))
-             (irvr-bi-tbl-pairs tbl (fx+ end 1)
-               (if (s/starts-with clo "rt_clo_") (cons (cons nm clo) acc) acc)))))))))
+;; Add the entry names of flat table `tbl` to `acc`: each token between separators `sep`, up to its first ":". The table
+;; of the `ffi-*` builtins leaves that prefix out, so every token also counts with it.
+(def- irvr-tokens ((tbl str) (sep str) (i i64) (acc (map str bool))) -> (map str bool)
+  (let ((n (len tbl)))
+    (if (fx>= i n)
+      acc
+      (let* ((sp (string-find tbl sep i)) (end (if (fx< sp 0) n sp)) (tok (sub tbl i end))
+             (co (string-find tok ":" 0)) (nm (if (fx> co 0) (sub tok 0 co) tok)))
+        (irvr-tokens tbl sep (fx+ end 1)
+                     (if (or (equal nm "") (fx> (len nm) 64)) acc (put (put acc nm t) (cat "ffi-" nm) t)))))))
 
-;; True for an `(xa-bi-tbl name "<tbl>")` table lookup form.
-(def- irvr-bi-tbl-p (x) -> bool
-  (and (pairp x) (eq (car x) 'xa-bi-tbl) (fx= (length x) 3) (stringp (nth 2 x))))
-
-;; Collect `(name . closure-label)` pairs from all `xa-bi-tbl` strings `tbls`.
-(def- irvr-bi-tbls-pairs ((tbls (list any)) (acc (list any))) -> (list any)
-  (if (null tbls)
+;; Add the entry names of every string in worklist `todo` to `acc` (`irvr-tokens`).
+(def- irvr-all-tokens ((todo (list any)) (sep str) (acc (map str bool))) -> (map str bool)
+  (if (null todo)
     acc
-    (irvr-bi-tbls-pairs (cdr tbls) (irvr-bi-tbl-pairs (car tbls) 0 acc))))
+    (let ((x (car todo)))
+      (cond
+        ((pairp x) (irvr-all-tokens (cons (car x) (cons (cdr x) (cdr todo))) sep acc))
+        ((stringp x) (irvr-all-tokens (cdr todo) sep (irvr-tokens x sep 0 acc)))
+        (t (irvr-all-tokens (cdr todo) sep acc))))))
 
-;; Collect `"rt_clo_<sfx>"` labels from a flat `xa-air-rt-bclo-table-{a,b}` spec string.
-(def- irvr-bclo-flat-descs ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
-  (if (fx>= i n)
-    acc
-    (let* ((sp (string-find s " " i))
-           (end (if (fx< sp 0) n sp))
-           (co (string-find s ":" i))
-           (acc1 (if (and (fx> co i) (fx< co end))
-                   (cons (cat "rt_clo_" (sub s i co)) acc)
-                   acc)))
-      (irvr-bclo-flat-descs s (fx+ end 1) n acc1))))
+;; Names that the definition of `nm` in `ix` spells out in its strings (none when it is missing).
+(def- irvr-def-names ((ix (map str any)) (nm str) (sep str)) -> (list str)
+  (map-keys (irvr-all-tokens (list (get-or ix nm nil)) sep (map))))
 
-;; Collect `"rt_clo_<sfx>"` labels across a list of flat `xa-air-rt-bclo-table-{a,b}` strings.
-(def- irvr-bclo-flats-descs ((ss (list str)) (acc (list str))) -> (list str)
-  (if (null ss)
-    acc
-    (let ((s (car ss)))
-      (irvr-bclo-flats-descs (cdr ss) (irvr-bclo-flat-descs s 0 (len s) acc)))))
+;; Checks of the generated audit program. They call the compiler's and the verifier's own table functions, so an entry
+;; that the lookup cannot reach (a wrong byte bucket, for example) counts as missing. Each problem prints one "DRIFT" line.
+(def- irvr-audit-checks () -> (list any)
+  '((def aud-drift (what name want got) -> any !io
+      (print (cat "DRIFT " what ": " name " (src/ " (format-sexp want) ", table " (format-sexp got) ")")))
+    (def aud-set (xs m) (if (null xs) m (aud-set (cdr xs) (put m (car xs) t))))
+    (def aud-sigs (sigs m) (if (null sigs) m (aud-sigs (cdr sigs) (put m (car (car sigs)) (cdr (car sigs))))))
+    ;; A builtin whose closure label the runtime table defines must be in the h.clo.new list. Returns label -> name.
+    (def aud-names (ns tbl listed seen) -> any !io
+      (if (null ns)
+        seen
+        (let* ((nm (car ns)) (bi (xa-builtin-info nm)) (lbl (if (null bi) nil (nth 2 bi))) (hit (and (stringp lbl) (has tbl lbl))))
+          (if (and hit (not (has listed nm))) (aud-drift "h.clo.new list" nm lbl nil) nil)
+          (aud-names (cdr ns) tbl listed (if hit (put seen lbl nm) seen)))))
+    ;; An h.clo.new entry must be such a builtin or a helper that the lowering can name.
+    (def aud-listed (ns tbl) -> any !io
+      (if (null ns)
+        nil
+        (let ((bi (xa-builtin-info (car ns))))
+          (if (or (and (pairp bi) (has tbl (nth 2 bi))) (xa-air-l-builtin-sym-p (car ns)))
+            nil
+            (aud-drift "h.clo.new list" (car ns) nil t))
+          (aud-listed (cdr ns) tbl))))
+    ;; Table row, runtime routine and verifier must agree on the arity of a closure target (the verifier counts at most 8
+    ;; registers and must stay fail-closed for a variadic target), on its `val` result, and on the arity of its ACR twin.
+    (def aud-rows (lbls tbl seen alias sigs arity acr) -> any !io
+      (if (null lbls)
+        nil
+        (let* ((row (get tbl (car lbls))) (tgt (car row)) (ar (nth 1 row)) (base (get-or alias tgt tgt)) (rets (get-or sigs base 'none))
+               (n (if (has arity tgt) (nth 2 (get arity tgt)) 'none)) (got (xav-amir-rt-arity tgt)) (tw (xa-acr-p-rewrite-actor-rt tgt)))
+          (if (has seen (car lbls)) nil (aud-drift "builtin name of closure" (car lbls) nil nil))
+          (if (equal n ar) nil (aud-drift "declared arity" tgt n ar))
+          (if (if (fx< ar 0) (or (fx= got 8) (xav-trap-label-p tgt)) (fx= got (if (fx> ar 8) 8 ar)))
+            nil
+            (aud-drift "xav-amir-rt-arity" tgt ar got))
+          (if (equal (equal rets '("val")) (xav-a64-csp-rt-val-ret-p tgt)) nil
+            (aud-drift "xav-a64-csp-rt-val-ret-p" tgt rets (xav-a64-csp-rt-val-ret-p tgt)))
+          (if (null tw) nil (aud-acr tw ar acr))
+          (aud-rows (cdr lbls) tbl seen alias sigs arity acr))))
+    ;; Every name in the AArch64 return-value list must be a routine that returns one `val` (or never returns).
+    (def aud-csp (ns alias sigs) -> any !io
+      (if (null ns)
+        nil
+        (let* ((nm (car ns)) (rets (get-or sigs (get-or alias nm nm) 'none)))
+          (if (or (not (string-eq-at nm 0 "rt_")) (equal rets '("val")) (xav-trap-label-p nm)) nil
+            (aud-drift "xav-a64-csp-rt-val-ret-p" nm rets t))
+          (aud-csp (cdr ns) alias sigs))))
+    ;; ACR entry point `nm` takes `ar` tagged values in the ACR manifest and in the verifier.
+    (def aud-acr (nm ar acr) -> any !io
+      (let* ((sig (get-or acr nm nil)) (ps (if (null sig) nil (car sig))) (got (xav-amir-rt-arity-acr nm)))
+        (if (and (pairp sig) (fx= (length ps) ar) (fx= (map-len (del (aud-set ps (map)) "val")) 0) (fx= got ar)) nil
+          (aud-drift "xav-amir-rt-arity-acr" nm (list ar sig) got))))
+    (def aud-dio (specs acr) -> any !io
+      (if (null specs) nil (progn (aud-acr (cat "rt_acr_io_" (car (car specs))) (cdr (car specs)) acr) (aud-dio (cdr specs) acr))))
+    ;; Every name in the verifier's ACR table must be an ACR routine of that arity. The preemption poll is assembly: the
+    ;; backends insert it, and no manifest signature describes it.
+    (def aud-acr-listed (ns acr) -> any !io
+      (if (null ns)
+        nil
+        (progn
+          (if (and (string-eq-at (car ns) 0 "rt_acr_") (not (equal (car ns) "rt_acr_poll"))) (aud-acr (car ns) (xav-amir-rt-arity-acr (car ns)) acr) nil)
+          (aud-acr-listed (cdr ns) acr))))
+    ;; Hook stubs: an entry point the verifier lists has the stub's arity, and the unlisted ones are exactly `closed`.
+    (def aud-hooks (ns closed acr) -> any !io
+      (if (null ns)
+        nil
+        (let ((hk (xa-acr-p-hook-info (cat "__acr_rt_" (car ns)))))
+          (cond
+            ((null hk) nil)
+            ((has closed (car ns))
+             (if (fx< (xav-amir-rt-arity-acr (car hk)) 0) nil (aud-drift "closed ACR hook" (car hk) nil (xav-amir-rt-arity-acr (car hk)))))
+            (t (aud-acr (car hk) (nth 2 hk) acr)))
+          (aud-hooks (cdr ns) closed acr))))
+    ;; The evaluator charges the compiler's capability for every builtin except the tracing and `__xa_` ones it does not run.
+    (def aud-caps (ns) -> any !io
+      (if (null ns)
+        nil
+        (let* ((nm (car ns)) (want (xa-op-required-cap nm)) (got (xae-bi-cap-name nm)))
+          (if (or (null (xa-builtin-info nm)) (equal want got) (string-eq-at nm 0 "otel-") (string-eq-at nm 0 "trace-") (string-eq-at nm 0 "__xa_"))
+            nil
+            (aud-drift "xae-bi-cap-name" nm want got))
+          (aud-caps (cdr ns)))))
+    (def main () -> any !io
+      (let* ((tbl (xa-air-rt-bclo-table)) (listed (xav-air-builtin-clo-names))
+             (m0 (xa-air-rt-raw-build-maps-and-lbls (xa-air-rt-full-merged-forms-lazy) (map) (map) (xa-air-rt-default-sigs) nil (xa-air-rt-add-tramp-lbls (map))))
+             (m (xa-air-rt-raw-build-maps-and-lbls (xa-air-rt-w1-otel-forms) (nth 0 m0) (nth 1 m0) (nth 2 m0) nil (nth 4 m0)))
+             (acr (aud-sigs (xa-acr-rt-expected-sigs) (aud-sigs (xa-acr-dio-expected-sigs)
+                    (aud-sigs (xa-acr-reactor-expected-sigs) (aud-sigs (xa-acr-par-expected-sigs) (map))))))
+             (seen (aud-names (aud-src-names) tbl (aud-set listed (map)) (map))))
+        (aud-listed listed tbl)
+        (aud-rows (map-keys tbl) tbl seen (nth 1 m) (nth 2 m) (nth 4 m) acr)
+        (aud-csp (aud-csp-names) (nth 1 m) (nth 2 m))
+        (aud-dio (xa-acr-dio-bclo-specs) acr)
+        (aud-acr-listed (aud-acr-names) acr)
+        (aud-hooks (aud-hook-names) (aud-set (aud-closed-hooks) (map)) acr)
+        (aud-caps (aud-src-names))
+        (print (cat "AUDITED " (str (map-len tbl)) " closures, " (str (map-len (nth 1 m))) " routines, " (str (map-len acr)) " ACR routines"))))))
 
-;; Builtins whose closure label xa-air-rt-bclo-table defines but the verifier's h.clo.new list omits.
-(def- irvr-clo-missing () -> (list str) (!fs-ro !try)
-  (let* ((mac-forms (irvr-forms "src/comp/macro/xa_comp_mac.aln"))
-         (tbls (irvr-collect mac-forms irvr-bi-tbl-p (lambda (x) (nth 2 x)) nil))
-         (pairs (irvr-bi-tbls-pairs tbls
-                  (irvr-collect mac-forms irvr-bi-clause-p
-                                (lambda (x) (cons (nth 2 (car x)) (nth 3 (cadr x)))) nil)))
-         (bclo-defs (irvr-defs-named (irvr-forms "src/air/rt/xa_air_rt_link.aln")
-                                     (list "xa-air-rt-bclo-table-a" "xa-air-rt-bclo-table-b") nil))
-         (descs (irvr-bclo-flats-descs
-                  (irvr-collect bclo-defs
-                                (lambda (x)
-                                  (and (pairp x) (eq (car x) 's) (pairp (cdr x))
-                                       (stringp (cadr x)) (fx>= (string-find (cadr x) ":" 0) 0)))
-                                (lambda (x) (cadr x)) nil)
-                  (irvr-collect bclo-defs irvr-desc-p (lambda (x) (cat "rt_clo_" (car x))) nil)))
-         (names (irvr-collect (irvr-defs-named (irvr-forms "tools/ir_verify/xa_irv_air.aln") (list "xav-air-builtin-clo-names") nil)
-                              (lambda (x) (stringp (car x))) (lambda (x) (car x)) nil)))
-    (if (or (null pairs) (null descs) (null names))
-      (list "<could not parse the builtin, closure or verifier tables>")
-      (irvr-missing-loop pairs descs names nil))))
+;; Source text of a program with the top-level forms `forms`, one per line, appended to the reversed lines `acc`.
+(def- irvr-audit-src ((forms (list any)) (acc (list str))) -> str
+  (if (null forms) (string-join (reverse acc) "\n") (irvr-audit-src (cdr forms) (cons (format-sexp (car forms)) acc))))
+
+;; `(def <name> () '<names>)`, a name list for the audit program.
+(def- irvr-names-def (nm (names (list str))) -> any
+  (list 'def nm nil (list 'quote names)))
+
+;; Compile and run the table audit in `tmp`: the output lines of the program, or the build error.
+(def- irvr-table-audit ((tmp str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (irvr-table-audit-run tmp)))))
+    (if (eq (at r 0) 'ok) (at r 1) (cat "DRIFT audit not built: " (str (at r 1))))))
+
+;; `irvr-table-audit` without the guard for a source file that does not parse.
+(def- irvr-table-audit-run ((tmp str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((found (sh/exec-cmd (list "find" "tools/ir_verify" "tools/eval/xa_eval_caps.aln" "tools/eval/xa_eval_types.aln" "src"
+                                   "-name" "*.aln" "-not" "-path" "src/stdlib/*") ""))
+         (ix (irvr-index-files (s/split-lines (s/trim (at found 1))) (map)))
+         (checks (irvr-audit-checks))
+         (src-forms (append (parse-lisp (read-file "src/comp/macro/xa_comp_mac.aln")) (parse-lisp (read-file "src/comp/xa_comp_word.aln"))))
+         (forms (append (irvr-reach (list checks) ix (map) nil)
+                        (append checks
+                                (list (irvr-names-def 'aud-src-names (map-keys (irvr-all-tokens src-forms " " (map))))
+                                      (irvr-names-def 'aud-csp-names (append (irvr-def-names ix "xav-a64-csp-rt-val-ret-p" " ")
+                                                                             (irvr-def-names ix "xav-a64-csp-rt-val-ret-clo-p" " ")))
+                                      (irvr-names-def 'aud-acr-names (irvr-def-names ix "xav-amir-rt-arity-acr" " "))
+                                      (irvr-names-def 'aud-hook-names (irvr-def-names ix "xa-acr-p-hook-info" "|"))
+                                      (irvr-names-def 'aud-closed-hooks (irvr-closed-hooks))))))
+         (path (cat tmp "/table_audit.aln"))
+         (_w (write-file path (irvr-audit-src forms nil)))
+         (r (sh/exec-cmd (list "./build/alien" "--no-cache" "--file" path "--run" "main") "")))
+    (cat (at r 1) (if (fx= (at r 0) 0) "" (cat "DRIFT audit failed: " (at r 2))))))
+
+;; ACR hook stubs whose entry points the verifier's table leaves out on purpose or by age, so a call to them is refused
+;; as "non-user-callable": four self-test probes, the resolver sockets, the peer address and the signal waiter. A new hook
+;; must be added to `xav-amir-rt-arity-acr`, or here.
+(def- irvr-closed-hooks () -> (list str)
+  '("mbox_guard_selftest" "mon_count" "lid_seed" "test_mon_fail" "dns_local_only" "dns_udp_bind" "dns_udp_close"
+    "tcp_peer_addr" "signal_arm" "signal_wait"))
 
 ;; Negative AIR soundness cases verifying l.loadx/l.storex scale/off typing, l.fcmp predicates, and static-data writes.
 (def- irvr-air-soundness-cases () -> (list (list str))
@@ -1273,10 +1367,9 @@
            (r2 (irvr-file-lane (list "opus_r16-r479/codegen/opus_r107_jtbl_index_copy" "t21b-t21d/vecn_push_append/t21c_append_ok" "t21b-t21d/vecn_push_append/t21c_push_ok" "t21b-t21d/vecn_push_append/t21c_sub_ok"
                                      "t21b-t21d/vecn_push_append/t21c_take_drop_tail_ok" "t20-t24/borrow_and_quasiquote/t24_papercuts_borrow_plain_ok"
                                      "r1-r10/air_and_receive_guards/r5ai_eb_sar_tag_guard_a64_parity")))
-           (miss (irvr-clo-missing))
-           (r3 (check-ok (cat "h.clo.new list covers every xa-air-rt-bclo-table builtin closure"
-                                (if (null miss) "" (cat " (missing: " (string-join miss " ") ")")))
-                           (null miss)))
+           (audit (irvr-table-audit tmp))
+           (audit-ok (and (s/contains audit "AUDITED ") (not (s/contains audit "DRIFT "))))
+           (r3 (check-ok (cat "builtin tables of the verifier and the evaluator match src/" (if audit-ok "" (cat ":\n" audit))) audit-ok))
            (r4 (irvr-src-lane (irvr-src-cases) tmp 0))
            (r5 (irvr-frame-lane (irvr-frame-cases) tmp 0))
            (r6 (irvr-air-soundness-lane (irvr-air-soundness-cases) tmp 0))

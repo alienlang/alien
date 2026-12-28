@@ -732,12 +732,16 @@
        (fx>= (xav-i3 ins) 36) (fx= (fxand (fx- (xav-i3 ins) 36) 7) 0)
        (equal (xav-a64-csp-gtok st (xav-i2 ins) nil) '(e . 9))))
 
+;; The builtin-closure targets of `xa-air-rt-bclo-table` returning one `val` that xav-a64-csp-rt-val-ret-p does not spell out.
+(def- xav-a64-csp-rt-val-ret-clo-p ((sym str)) -> bool
+  (xav-rt-in-set-p " rt_b_bytes_aes128_gcm_open_iv rt_b_bytes_aes128_gcm_seal_iv rt_b_bytes_aes256_gcm_open_iv rt_b_bytes_aes256_gcm_seal_iv rt_b_bytes_blake2b rt_b_bytes_blake2b_param rt_b_bytes_hmac_sha1 rt_b_bytes_hmac_sha256_init rt_b_bytes_hmac_sha256_mac rt_b_bytes_modexp_ct rt_b_bytes_modexp_ct_x2 rt_b_bytes_sha1 rt_b_ext_bytes_f32_beam_search rt_b_ext_bytes_f32_certify_slab rt_b_ext_bytes_f32_dot_batch rt_b_f16_bits_to_f32 rt_b_f32_fma rt_b_f32_to_f16_bits rt_b_f64_fma rt_b_i32_vec_argon2_fill_block rt_b_i32_vec_cms3_add rt_b_i32_vec_cms3_sum rt_b_i32_vec_jpeg_idct8x8 rt_b_i32_vec_simd_batch rt_b_i32_vec_vp8l_xform rt_b_i64_vec_jpeg_fdct8x8 rt_b_u8_vec_blit_2d rt_b_u8_vec_byte_op rt_b_u8_vec_copy rt_b_u8_vec_copy_str_2d rt_b_u8_vec_deinterleave rt_b_u8_vec_eq_range rt_b_u8_vec_fill rt_b_u8_vec_interleave rt_b_u8_vec_lut256 rt_b_u8_vec_macc_u8 rt_b_u8_vec_png_unfilter_row rt_b_u8_vec_resample_h rt_b_u8_vec_resample_v16 rt_b_u8_vec_set_u16 rt_b_u8_vec_set_u32 rt_b_u8_vec_set_u56 rt_b_u8_vec_set_u64 rt_b_u8_vec_swizzle16 rt_b_u8_vec_swizzle4 rt_b_u8_vec_vp8_lpf rt_ext_bytes_f32_dot_at rt_ext_bytes_f32_l2_at rt_ext_bytes_from_str rt_ext_bytes_i64_at rt_ext_bytes_p rt_ext_bytes_slice rt_ext_bytes_to_str rt_ext_bytes_u64_at rt_ffi_alloc_buf rt_ffi_atomic_cas_i64 rt_ffi_atomic_cas_u32 rt_ffi_atomic_fence rt_ffi_atomic_load_acq_i64 rt_ffi_atomic_load_acq_u32 rt_ffi_atomic_store_rel_i64 rt_ffi_atomic_store_rel_u32 rt_ffi_atomic_xadd_i64 rt_ffi_atomic_xadd_u32 rt_ffi_copy_at rt_ffi_crc32 rt_ffi_crc32c rt_ffi_crc32c_update rt_ffi_ext_bytes_wrap rt_ffi_f64_dot_ptr rt_ffi_find_byte rt_ffi_find_json_special rt_ffi_free_buf rt_ffi_handle_free rt_ffi_handle_get rt_ffi_handle_new rt_ffi_handle_poison rt_ffi_handle_put rt_ffi_handle_set rt_ffi_handle_take rt_ffi_handle_valid_p rt_ffi_memcpy rt_ffi_memeq rt_ffi_memmove rt_ffi_memset rt_ffi_null_ptr rt_ffi_parse_f64_to rt_ffi_parse_i64_to rt_ffi_ptr_add rt_ffi_ptr_null_p rt_ffi_read_bytes rt_ffi_read_bytes_into rt_ffi_read_cstr rt_ffi_read_f32 rt_ffi_read_f64 rt_ffi_read_f64_vec rt_ffi_read_f64_vec_into rt_ffi_read_i32 rt_ffi_read_i32_vec rt_ffi_read_i32_vec_into rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_i64_vec rt_ffi_read_leb128_to rt_ffi_read_ptr rt_ffi_read_str rt_ffi_read_u16 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_u64 rt_ffi_read_u64_be rt_ffi_read_u8 rt_ffi_read_zigzag_array rt_ffi_read_zigzag_to rt_ffi_scan_copy_json_str rt_ffi_secret_alloc rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_state_get rt_ffi_state_set rt_ffi_write_bytes rt_ffi_write_f32 rt_ffi_write_f64 rt_ffi_write_f64_vec rt_ffi_write_i32 rt_ffi_write_i32_vec rt_ffi_write_i64 rt_ffi_write_i64_dec rt_ffi_write_i64_vec rt_ffi_write_leb128 rt_ffi_write_ptr rt_ffi_write_u16 rt_ffi_write_u32_be rt_ffi_write_u64 rt_ffi_write_u64_be rt_ffi_write_u8 rt_ffi_write_zigzag rt_ffi_write_zigzag_array rt_ffi_write_zigzag_from rt_ffi_xxh64 rt_ffi_zeroize rt_mut_bytes_i64_at rt_mut_bytes_p rt_otel_ack_export_op rt_otel_after_fork rt_otel_allow_degraded_prng rt_otel_claim_drain_cap rt_otel_ctx_bag rt_otel_ctx_get rt_otel_ctx_ts rt_otel_finish_shutdown_op rt_otel_flush_fence_begin rt_otel_flush_fence_check rt_otel_incarnation_status rt_otel_provider_activate rt_otel_provider_begin_shutdown rt_otel_provider_finish_shutdown rt_otel_refresh_clock_offset rt_otel_release_drain_cap rt_otel_ring_drain rt_otel_ring_drain_op rt_otel_seed_prng rt_otel_set_sampler_cfg rt_otel_set_status rt_otel_stats_snapshot rt_otel_trace_attr rt_otel_trace_event rt_otel_trace_link " sym))
+
 ;; True when runtime helper `sym` is in the exact allowlist of routines whose declared return type in `src/xa_air_rt*.aln`
 ;; is `(val)` in `x0` (excludes raw `i64`/`f64`/`ptr`/`void` helpers such as `rt_b_i64_bit_raw`, `rt_b_f64_vec_sum_u`,
 ;; `rt_b_f64_vec_dot_u`, `rt_b_error`, and `rt_alloc`).
 (def- xav-a64-csp-rt-val-ret-p (sym) -> bool
   (and (stringp sym)
-       (not (null (member sym
+       (or (not (null (member sym
                     '("rt_add2" "rt_alloc_clo" "rt_b_add" "rt_b_adler32_combine" "rt_b_adler32_update" "rt_b_append"
                       "rt_b_append_file" "rt_b_apply" "rt_b_assoc" "rt_b_at"
                       "rt_b_bits_to_f64" "rt_b_bytes_aes128_cbc_mac" "rt_b_bytes_aes128_ccm_star_open"
@@ -775,7 +779,7 @@
                       "rt_b_f64_vec_len" "rt_b_f64_vec_make" "rt_b_f64_vec_mask_dot" "rt_b_f64_vec_mask_filter" "rt_b_f64_vec_mul"
                       "rt_b_f64_vec_mul_add1" "rt_b_f64_vec_ref" "rt_b_f64_vec_scale" "rt_b_f64_vec_scale_u"
                       "rt_b_f64_vec_scatter_add" "rt_b_f64_vec_scatter_add2" "rt_b_f64_vec_set" "rt_b_f64_vec_sum" "rt_b_f64_vecp"
-                      "rt_b_f64p" "rt_b_fd_close" "rt_b_fd_fallocate" "rt_b_fd_fallocate_keep_size" "rt_b_fd_fdatasync"
+                      "rt_b_f64p" "rt_b_fd_close" "rt_b_fd_fallocate" "rt_b_fd_fallocate_keep_size" "rt_b_fd_fchmod" "rt_b_fd_fdatasync"
                       "rt_b_fd_flock" "rt_b_fd_fsync_dir" "rt_b_fd_ftruncate" "rt_b_fd_mmap_len" "rt_b_fd_mmap_read_f32_vec"
                       "rt_b_fd_mmap_read_f64_vec" "rt_b_fd_mmap_read_i32_vec" "rt_b_fd_mmap_read_i64" "rt_b_fd_mmap_read_i64_vec"
                       "rt_b_fd_mmap_read_u8" "rt_b_fd_mmap_ro" "rt_b_fd_munmap" "rt_b_fd_open" "rt_b_fd_openat" "rt_b_fd_unlinkat" "rt_b_fd_fstat" "rt_b_fd_fstatat" "rt_b_fd_fsync" "rt_b_fd_readdir" "rt_b_fd_mkdirat" "rt_b_fd_renameat2" "rt_b_fd_pread" "rt_b_fd_pread_u8"
@@ -797,8 +801,8 @@
                       "rt_b_node_connect" "rt_b_node_listen" "rt_b_not" "rt_b_nth" "rt_b_null" "rt_b_num_eq"
                       "rt_b_number_to_string" "rt_b_numberp" "rt_b_pairp" "rt_b_par_run" "rt_b_parse_lisp" "rt_b_pfold"
                       "rt_b_pidp" "rt_b_pmap" "rt_b_pmap_vec" "rt_b_print" "rt_b_print_err" "rt_b_print_str" "rt_b_error_str"
-                      "rt_b_print_err_str" "rt_b_proc_read_line"
-                      "rt_b_proc_spawn" "rt_b_proc_wait" "rt_b_proc_write" "rt_b_put" "rt_b_read_file" "rt_b_read_line"
+                      "rt_b_print_err_str" "rt_b_proc_kill_pgrp" "rt_b_proc_read_line"
+                      "rt_b_proc_spawn" "rt_b_proc_spawn_pgrp" "rt_b_proc_wait" "rt_b_proc_write" "rt_b_put" "rt_b_read_file" "rt_b_read_line"
                       "rt_b_recv" "rt_b_recv_deadline" "rt_b_recv_mbox_raw" "rt_b_recv_stash_put" "rt_b_recv_stash_take"
                       "rt_b_recv_timeout" "rt_b_reverse"
                       "rt_b_secret_slot_aead_open" "rt_b_secret_slot_aead_open_into" "rt_b_secret_slot_aead_seal" "rt_b_secret_slot_aead_seal_into"
@@ -849,7 +853,8 @@
                       "rt_mut_bytes_color_conv" "rt_mut_bytes_copy_from" "rt_mut_bytes_fill" "rt_mut_bytes_len"
                       "rt_mut_bytes_png_unfilter" "rt_mut_bytes_set_i64" "rt_mut_bytes_set_u16" "rt_mut_bytes_set_u32"
                       "rt_mut_bytes_set_u8" "rt_mut_bytes_swizzle4" "rt_mut_bytes_u16_at" "rt_mut_bytes_u32_at"
-                      "rt_mut_bytes_u8_at" "rt_mut_bytes_yuv420_to_rgba" "rt_neg" "rt_sub2"))))))
+                      "rt_mut_bytes_u8_at" "rt_mut_bytes_yuv420_to_rgba" "rt_neg" "rt_sub2"))))
+           (xav-a64-csp-rt-val-ret-clo-p sym))))
 
 ;; True when `r` is caller-saved (`< 19`) and every SSA name in `ns` is also held in a root register (`x19..x22`) of `st`
 ;; (so refining `r` to constant nil/t cannot lose any live root).
