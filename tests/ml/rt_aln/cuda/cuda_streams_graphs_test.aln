@@ -1,0 +1,1056 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; Pure mock coverage. Every command consumes and returns a driver snapshot.
+
+(import cuda_streams_graphs :as g)
+(import cuda_streams_graphs_wire :as w)
+(import result :as r)
+(import result_io :as rio)
+
+;; A check both names its failure and contributes to the printed count.
+(def- ck ((name str) (ok bool)) -> i64
+  (if ok 1 (error (cat "cuda_streams_graphs_test: " name))))
+;; Default is a real handle above the fixnum range; factories set bit 63.
+(def- default-stream () -> int 4611686018427387923)
+;; Starting point of the mock handle allocator.
+(def- high () -> int 9223372036854775817)
+;; Capture ID also exercises exact driver result fields.
+(def- cid () -> int 9223372036854775999)
+;; A call records all arguments; a fault can skip matching calls before firing.
+(struct Call (op sym) (a int) (b int) (c int))
+(struct Fault (op sym) (a int) (rc int) (value int) (skip i64))
+;; A captured event points to a node in the mock driver's dependency DAG.
+(struct MockEvent (id int) (node int))
+;; Driver state is independent of the session, including queued work, capture
+;; membership/edges and the group associated with each raw graph and exec.
+(struct Mock (log (list Call)) (faults (list Fault)) (next int)
+  (caps (map int int)) (origin int) (capture-id int) (invalid bool) (tails (map int int)) (dag (map int (list int)))
+  (streams (map int bool)) (bound int) (dirty (map int bool)) (events (map int MockEvent))
+  (raws (map int int)) (execs (map int int)) (mem (map int bool)) (pg int) (verified (map int bool))
+  (lent (map int bool)))
+
+;; Model in-flight uploads on the default stream before promotion.
+(def- mock () -> Mock
+  (let ((d (default-stream)))
+    (make-Mock nil nil (high) (map) 0 (- (cid) 1) nil (map) (map) (put (map) d t) d (put (map) d t)
+      (map) (map) (map) (map) -1 (map) (map))))
+;; Test fixture unwraps the validated constructor.
+(def- start () -> (g/Outcome Mock)
+  (let ((s (g/session-new (default-stream)))) (if s (g/outcome-new s (mock)) (error "invalid fixture"))))
+;; Success result without a handle or payload.
+(def- result ((m Mock) (rc int) (value int)) -> (pair Mock g/DriverReply)
+  (cons m (g/make-DriverReply rc value 0 0.0)))
+(def- good ((m Mock)) -> (pair Mock g/DriverReply) (result m 0 0))
+;; Fail with a diagnostic if production sends invalid handles to CUDA.
+(def- guard ((ok bool) (op sym)) -> bool
+  (if ok t (error (cat "mock driver: invalid " (str op)))))
+;; CUDA forbids synchronization or resource release anywhere in this fixture
+;; while capture is active. Runtime refusal must occur before the call.
+(def- is-idle ((m Mock) (op sym)) -> bool (guard (= (len (Mock-caps m)) 0) op))
+;; An all-stream release needs more than successful capture-state queries.
+(def- is-drained ((m Mock) (op sym)) -> bool
+  (and (is-idle m op) (guard (= (len (Mock-dirty m)) 0) op)))
+;; A stream may be lent by the caller (tests register it before adoption).
+(def- has-stream ((m Mock) (p int)) -> bool (map-has (Mock-streams m) p))
+;; Append a node after this stream's tail and, for a wait, the event's node.
+(def- enqueue ((m Mock) (stream int) (dependency int)) -> Mock
+  (let* ((id (+ 1 (len (Mock-dag m)))) (prev (get-or (Mock-tails m) stream 0)))
+    (Mock-with-dag (Mock-with-tails m (put (Mock-tails m) stream id))
+      (put (Mock-dag m) id (list prev dependency)))))
+;; Walk from the origin's last node to compute its transitive dependencies.
+(def- reachable ((dag (map int (list int))) (todo (list int)) (seen (map int bool))) -> (map int bool)
+  (if (null todo) seen
+    (let ((p (car todo)))
+      (if (or (= p 0) (map-has seen p)) (reachable dag (cdr todo) seen)
+        (reachable dag (append (get dag p) (cdr todo)) (put seen p t))))))
+;; An idle stream joins on a captured event. Waiting in capture on a nonlocal
+;; event invalidates it. An event from a previous capture has no live edge.
+(def- wait-event ((m Mock) (stream int) (e MockEvent)) -> (pair Mock g/DriverReply)
+  (let* ((caps (Mock-caps m)) (local (get-or caps stream 0))
+         (captured (and (> (Mock-origin m) 0) (= (MockEvent-id e) (get caps (Mock-origin m))))))
+    (cond
+      ((and (> local 0) (Mock-invalid m)) (result m 901 0))
+      ((and (> local 0) (not captured)) (result (Mock-with-invalid m t) 905 0))
+      (captured (good (enqueue (Mock-with-caps m (put caps stream (MockEvent-id e))) stream (MockEvent-node e))))
+      (t (good (Mock-with-dirty m (put (Mock-dirty m) stream t)))))))
+;; A real end consumes the origin. A 904 leaves the other capture streams
+;; invalidated, so a query of the origin alone cannot establish safety. Each of
+;; them then needs its own end, which releases only that stream.
+(def- end-capture ((m Mock) (stream int) (rc int) (raw int)) -> Mock
+  (let* ((caps (if (or (= rc 904) (= (Mock-origin m) 0)) (del (Mock-caps m) stream) (map)))
+         (clean (Mock-with-caps (Mock-with-invalid m (> (len caps) 0)) caps))
+         (clean (Mock-with-origin (Mock-with-pg clean -1) 0)))
+    (if (= raw 0) clean (Mock-with-raws clean (put (Mock-raws m) raw (Mock-pg m))))))
+;; Report a stream whose tail is not in the origin's dependency closure.
+(def- missing-tail-p ((tails (map int int)) (seen (map int bool)) (xs (list int))) -> bool
+  (and (not (null xs)) (or (not (map-has seen (get tails (car xs)))) (missing-tail-p tails seen (cdr xs)))))
+;; Require all side tails to reach the origin before returning a raw graph.
+(def- finish-capture ((m Mock) (origin int)) -> (pair Mock g/DriverReply)
+  (let* ((fork (= (Mock-origin m) 0))
+         (check (guard (and (or fork (= origin (Mock-origin m))) (map-has (Mock-caps m) origin)) 'end-capture))
+         (tails (Mock-tails m)) (dag (Mock-dag m)) (p (Mock-next m))
+         (seen (reachable dag (list (get-or tails origin 0)) (map)))
+         (unjoined (missing-tail-p tails seen (map-keys tails))))
+    (cond
+      ((or fork (Mock-invalid m)) (result (end-capture m origin 901 0) 901 0))
+      (unjoined (result (end-capture m origin 904 0) 904 0))
+      (t (result (Mock-with-next (end-capture m origin 0 p) (+ p 1)) 0 p)))))
+;; Default driver behavior after any scripted faults are applied.
+(def- perform ((m Mock) (op sym) (a int) (b int) (c int)) -> (pair Mock g/DriverReply)
+  (let ((p (Mock-next m)) (caps (Mock-caps m)) (ev (Mock-events m)))
+    (case op
+      ((capture-state)
+       (let* ((ok (guard (has-stream m a) op)) (id (get-or caps a 0)))
+         (cons m (g/make-DriverReply 0 (cond ((= id 0) 0) ((Mock-invalid m) 2) (t 1)) id 0.0))))
+      ((priority-range) (cons m (g/make-DriverReply 0 0 -4 0.0)))
+      ((stream-create stream-create-basic)
+       (let ((ok (and (is-idle m op) (guard (and (>= a 0) (<= a 1) (<= -4 b) (<= b 0) (= c 0)) op))))
+         (cons (Mock-with-next (Mock-with-streams m (put (Mock-streams m) p t)) (+ p 1))
+           (g/make-DriverReply 0 p 0 0.0))))
+      ((stream-bind) (let ((ok (guard (has-stream m a) op))) (good (Mock-with-bound m a))))
+      ((stream-sync)
+       (let ((ok (and (is-idle m op) (guard (has-stream m a) op))))
+         (good (Mock-with-dirty m (del (Mock-dirty m) a)))))
+      ((stream-destroy)
+       (let ((ok (and (is-drained m op) (guard (and (has-stream m a) (not (map-has (Mock-lent m) a))
+                    (not (= a (default-stream))) (not (= a (Mock-bound m)))) op))))
+         (good (Mock-with-streams m (del (Mock-streams m) a)))))
+      ((event-create)
+       (let ((ok (is-idle m op)))
+         (result (Mock-with-next (Mock-with-events m (put ev p (make-MockEvent 0 0))) (+ p 1)) 0 p)))
+      ((event-record)
+       (let ((ok (guard (and (map-has ev a) (has-stream m b) (= c 0)) op)) (id (get-or caps b 0)))
+         (cond
+           ((and (> id 0) (Mock-invalid m)) (result m 901 0))
+           ((> id 0) (let ((m (enqueue m b 0)))
+                       (good (Mock-with-events m (put ev a (make-MockEvent id (get (Mock-tails m) b)))))))
+           (t (good (Mock-with-dirty (Mock-with-events m (put ev a (make-MockEvent 0 0))) (put (Mock-dirty m) b t)))))))
+      ((stream-wait-event)
+       (let ((ok (guard (and (has-stream m a) (map-has ev b) (= c 0)) op)))
+         (wait-event m a (get ev b))))
+      ((event-sync)
+       (let ((ok (and (is-idle m op) (guard (map-has ev a) op)))) (good m)))
+      ((event-elapsed-support graph-support) (good m))
+      ((event-elapsed)
+       (let ((ok (and (is-idle m op) (guard (and (map-has ev a) (map-has ev b)) op))))
+         (cons m (g/make-DriverReply 0 0 0 1.125))))
+      ((event-destroy)
+       (let ((ok (and (is-drained m op) (guard (map-has ev a) op)))) (good (Mock-with-events m (del ev a)))))
+      ((begin-capture)
+       (let* ((ok (and (is-drained m op) (guard (and (= a (Mock-bound m)) (= b 1)) op)))
+              (id (+ 1 (Mock-capture-id m))) (m (Mock-with-capture-id m id)))
+         (good (Mock-with-origin (Mock-with-dag (Mock-with-tails (Mock-with-caps m (put caps a id)) (map)) (map)) a))))
+      ((end-capture) (finish-capture m a))
+      ((graph-instantiate)
+       (let* ((pg (get-or (Mock-raws m) a -2))
+              (ok (and (is-idle m op) (guard (or (= pg -1) (and (>= pg 0) (map-has (Mock-verified m) a))) op))))
+         (result (Mock-with-next (Mock-with-execs m (put (Mock-execs m) p pg)) (+ p 1)) 0 p)))
+      ((graph-launch)
+       (let ((ok (and (is-idle m op) (guard (and (map-has (Mock-execs m) a) (= b (Mock-bound m))) op))))
+         (good (Mock-with-dirty m (put (Mock-dirty m) b t)))))
+      ((graph-exec-destroy)
+       (let ((ok (and (is-drained m op) (guard (map-has (Mock-execs m) a) op))))
+         (good (Mock-with-execs m (del (Mock-execs m) a)))))
+      ((graph-destroy)
+       (let ((ok (and (is-drained m op) (guard (map-has (Mock-raws m) a) op))))
+         (good (Mock-with-verified (Mock-with-raws m (del (Mock-raws m) a)) (del (Mock-verified m) a)))))
+      ((mem-alloc)
+       (let ((ok (and (is-idle m op) (guard (> a 0) op))))
+         (cons (Mock-with-next (Mock-with-mem m (put (Mock-mem m) p t)) (+ p a)) (g/make-DriverReply 0 p 0 0.0))))
+      ((mem-free)
+       (let ((ok (and (is-drained m op) (guard (map-has (Mock-mem m) a) op))))
+         (good (Mock-with-mem m (del (Mock-mem m) a)))))
+      ((graph-declare)
+       (let ((ok (and (is-idle m op) (guard (>= a 0) op)))) (good (Mock-with-pg m a))))
+      ((graph-verify)
+       (let ((ok (and (is-idle m op) (guard (and (>= a 0) (= (get-or (Mock-raws m) b -1) a)) op))))
+         (good (Mock-with-verified m (put (Mock-verified m) b t)))))
+      ((graph-order)
+       (let ((ok (and (is-idle m op) (guard (and (>= a 0) (= (get-or (Mock-execs m) b -1) a) (= c (Mock-bound m))) op))))
+         (good m)))
+      ((module-unload) (let ((ok (is-drained m op))) (good m)))
+      ((session-destroy)
+       ;; Only the default stream and streams lent by the caller may survive.
+       (let ((ok (and (is-drained m op) (guard (= (len ev) 0) 'session-destroy-with-live-events)
+                   (guard (and (= (len (Mock-raws m)) 0) (= (len (Mock-execs m)) 0)) 'session-destroy-with-live-graphs)
+                   (guard (= (len (Mock-mem m)) 0) 'session-destroy-with-live-buffers)
+                   (guard (= (len (Mock-streams m)) (+ 1 (len (Mock-lent m)))) 'session-destroy-with-live-streams)))) (good m)))
+      (else (error (cat "unexpected driver call " (str op)))))))
+
+;; Model state changes that can accompany a scripted driver reply. A fake end
+;; returning a graph (rc=0) deliberately leaves the capture stuck for one test,
+;; and one returning no graph ends it. Scripted 901 can leave forks invalidated.
+;; Capture-status scripts 3/4/5 mean ACTIVE/INVALIDATED/unknown with ID 99;
+;; 6 means unknown with our ID, 7 means INVALIDATED with ID 0. Only ACTIVE IDs
+;; are valid in CUDA. Other scripted statuses carry our capture ID.
+(def- fault-reply ((m Mock) (f Fault) (a int)) -> (pair Mock g/DriverReply)
+  (let* ((op (Fault-op f)) (rc (Fault-rc f)) (p (Fault-value f))
+         (q (cond
+              ((and (eq op 'end-capture) (or (= rc 901) (= rc 904) (and (= rc 0) (= p 0))))
+               (end-capture m a (if (= rc 901) 904 rc)
+                 (if (and (> p 0) (< p 18446744073709551616)) p 0)))
+              ((and (eq op 'graph-instantiate) (> p 0)) (Mock-with-execs m (put (Mock-execs m) p -1)))
+              (t m))))
+    (if (and (eq op 'capture-state) (= rc 0))
+      (cons q (g/make-DriverReply 0 (case p ((3) 1) ((4 7) 2) ((5 6) 3) (else p))
+                (cond ((= p 7) 0) ((and (>= p 3) (<= p 5)) 99) (t (Mock-capture-id m))) 0.0))
+      (result q rc p))))
+;; Faults are consumed in declared order. -1 matches any first argument.
+(impl (g/CudaStreamsDriver Mock)
+  (def cuda-streams-call! ((m Mock) (op sym) (a int) (b int) (c int)) -> (pair Mock g/DriverReply)
+    (let* ((m (Mock-with-log m (cons (make-Call op a b c) (Mock-log m)))) (fs (Mock-faults m))
+           (f (if (null fs) nil (car fs))))
+      (if (and f (eq (Fault-op f) op) (or (= (Fault-a f) -1) (= (Fault-a f) a)))
+        (if (= (Fault-skip f) 0) (fault-reply (Mock-with-faults m (cdr fs)) f a)
+          (perform (Mock-with-faults m (cons (Fault-with-skip f (fx- (Fault-skip f) 1)) (cdr fs))) op a b c))
+        (perform m op a b c)))))
+
+;; Each request starts from the session and driver returned by the last one.
+(def- session ((o (g/Outcome Mock))) -> g/Session (g/Outcome-session o))
+(def- driver ((o (g/Outcome Mock))) -> Mock (g/Outcome-driver o))
+(def- next ((o (g/Outcome Mock))) -> (g/Outcome Mock)
+  (g/outcome-new (session o) (Mock-with-log (driver o) nil)))
+(def- with-driver ((o (g/Outcome Mock)) (m Mock)) -> (g/Outcome Mock)
+  (g/outcome-new (session o) (Mock-with-log m nil)))
+(def- fault ((o (g/Outcome Mock)) (op sym) (p int) (rc int) (value int)) -> (g/Outcome Mock)
+  (with-driver o (Mock-with-faults (driver o) (list (make-Fault op p rc value 0)))))
+(def- ok ((o (g/Outcome Mock))) -> (g/Outcome Mock)
+  (if (equal (g/Outcome-code o) "") (next o) (error (cat "fixture failed: " (g/Outcome-code o)))))
+(def- code ((o (g/Outcome Mock)) (s str)) -> bool (equal (g/Outcome-code o) s))
+(def- last-call ((o (g/Outcome Mock))) -> Call
+  (if (null (Mock-log (driver o))) (error "missing driver call") (car (Mock-log (driver o)))))
+(def- ops ((xs (list Call)) (acc (list sym))) -> (list sym)
+  (if (null xs) acc (ops (cdr xs) (cons (Call-op (car xs)) acc))))
+(def- trace ((o (g/Outcome Mock))) -> (list sym) (ops (Mock-log (driver o)) nil))
+(def- args-for ((xs (list Call)) (op sym) (acc (list int))) -> (list int)
+  (if (null xs) acc (args-for (cdr xs) op (if (eq (Call-op (car xs)) op) (cons (Call-a (car xs)) acc) acc))))
+(def- called ((o (g/Outcome Mock)) (op sym)) -> (list int) (args-for (Mock-log (driver o)) op nil))
+;; Verify the stream argument of each replay, not just the executable handle.
+(def- launch-stream-p ((xs (list Call)) (stream int)) -> bool
+  (or (null xs) (and (or (not (eq (Call-op (car xs)) 'graph-launch)) (= (Call-b (car xs)) stream))
+    (launch-stream-p (cdr xs) stream))))
+(def- wire ((o (g/Outcome Mock)) (v str) (xs (list str))) -> (w/WireReply Mock)
+  (w/dispatch! (w/streams-graph-verbs (map)) o v xs))
+(def- wire-ok ((o (g/Outcome Mock)) (v str) (xs (list str))) -> (g/Outcome Mock)
+  (let ((w (wire o v xs)))
+    (if (= (w/WireReply-status w) 1) (w/WireReply-outcome w)
+      (error (cat "wire fixture failed: " v " " (g/Outcome-code (w/WireReply-outcome w)))))))
+(def- wire-error ((o (g/Outcome Mock)) (v str) (xs (list str)) (err str)) -> bool
+  (let* ((r (wire o v xs)) (q (w/WireReply-outcome r)))
+    (and (= (w/WireReply-status r) -1) (equal (w/WireReply-payload r) "") (code q err) (null (trace q)))))
+(def- lend ((o (g/Outcome Mock)) (p int)) -> (g/Outcome Mock)
+  (let ((m (driver o)))
+    (with-driver o (Mock-with-lent (Mock-with-streams m (put (Mock-streams m) p t)) (put (Mock-lent m) p t)))))
+;; Script several driver replies, consumed in order.
+(def- faults ((o (g/Outcome Mock)) (fs (list Fault))) -> (g/Outcome Mock)
+  (with-driver o (Mock-with-faults (driver o) fs)))
+
+;; Simulate work the owner queued on a borrowed lane outside this API.
+(def- pending ((o (g/Outcome Mock)) (p int)) -> (g/Outcome Mock)
+  (let ((m (driver o))) (with-driver o (Mock-with-dirty m (put (Mock-dirty m) p t)))))
+
+;; Wire routing, reserved selectors, priority, exact adoption and detach.
+(def- stream-checks () -> i64
+  (let* ((base (start)) (missing (wire base "NOT_OURS" nil))
+         (a (wire-ok base "CUDA_STREAM_CREATE" '("-10"))) (p (g/stream-handle (session a) 1))
+         (b (wire-ok (ok a) "STREAM_SET" '("1"))) (r (wire (ok b) "CUDA_STREAM_GET" nil))
+         (borrow 18446744073709551615)
+         (c (wire-ok (lend b borrow) "CUDA_STREAM_ADOPT" (list (str borrow))))
+         (d (wire-ok (ok c) "STREAM_SET" '("-2")))
+         (e (wire-ok (ok d) "CUDA_STREAM_RELEASE" nil))
+         (f (wire-ok (ok e) "CUDA_STREAM_DESTROY" '("1")))
+         (comm (wire-ok (ok f) "CUDA_STREAM_SET" '("-1")))
+         (noop (wire-ok (ok f) "CUDA_STREAM_SYNC" '("-1")))
+         (bad (fault base 'priority-range -1 4 0))
+         (fallback (fault base 'stream-create -1 801 0)))
+    (+ (ck "unknown not handled" (and (= (w/WireReply-status missing) 0) (null (trace (w/WireReply-outcome missing)))))
+       (ck "wire arity and i32" (and (wire-error base "STREAM_CREATE" '("1" "2") "ERR_PARSE")
+                                (wire-error base "STREAM_CREATE" '("2147483648") "ERR_PARSE")
+                                (wire-error base "STREAM_CREATE" '("+2") "ERR_PARSE")))
+       (ck "zero default refused" (null (g/session-new 0)))
+       (ck "wire rejected zero and overflow raw adoption" (and (wire-error base "CUDA_STREAM_ADOPT" '("0") "ERR_INVALID_ARG")
+            (wire-error base "CUDA_STREAM_ADOPT" '("18446744073709551616") "ERR_PARSE")))
+       (ck "create is clamped, nonblocking, and promoted" (and (= (g/Outcome-value a) 1) (= p (high))
+            (= (Call-a (last-call a)) 1) (= (Call-b (last-call a)) -4)
+            (equal (trace a) '(capture-state stream-sync priority-range stream-create))))
+       (ck "read native sid" (and (= (w/WireReply-status r) 1) (equal (w/WireReply-payload r) "1")
+                              (null (trace (w/WireReply-outcome r)))))
+       (ck "adopted exact and kept saved sid" (and (= (g/active-sid (session c)) 1) (= (g/active-stream (session c)) borrow)
+                                              (= (Call-a (last-call c)) borrow)))
+       (ck "-2 preserves adoption" (= (g/active-stream (session d)) borrow))
+       (ck "release drains borrower and restores slot" (and (equal (called e 'stream-sync) (list (default-stream) p borrow))
+         (= (g/active-stream (session e)) p) (has-stream (driver e) borrow)))
+       (ck "free selected rebinds default before destroy" (and (= (g/active-sid (session f)) 0)
+         (equal (trace f) '(capture-state capture-state stream-sync stream-sync stream-bind stream-destroy))
+         (= (Call-a (last-call f)) p) (= (g/stream-handle (session f) 1) 0)))
+       (ck "new comm uses greatest" (and (= (g/active-sid (session comm)) -1) (> (g/active-stream (session comm)) 0)))
+       (ck "sync never opens unused comm" (and (null (called noop 'stream-create)) (null (called noop 'stream-sync))))
+       (ck "fatal priority query never falls back" (let ((q (g/stream-create! bad 0)))
+         (and (code q "ERR_SESSION_POISONED") (null (called q 'stream-create)))))
+       (ck "absent priority API falls back" (let ((q (g/stream-create! fallback 0)))
+         (and (code q "") (equal (called q 'stream-create-basic) '(1))))))))
+
+;; Draining a borrowed lane is observable even if no later destroy is issued.
+(def- borrowed-checks () -> i64
+  (let* ((p 18446744073709551614) (d (default-stream)) (s (lend (start) p))
+         (adopt (ok (g/stream-adopt! s p))) (made (g/stream-create! (pending adopt p) 0))
+         (switched (g/stream-set! (pending adopt p) 0))
+         (watched (ok (g/stream-watch! s p))) (unwatched (g/stream-unwatch! (pending watched p) p)))
+    (+ (ck "first promotion fences default even while adopted" (and (code made "")
+          (equal (called made 'stream-sync) (list d)) (not (map-has (Mock-dirty (driver made)) d))
+          (map-has (Mock-dirty (driver made)) p)))
+       (ck "SET away from adoption drains default and borrower before binding" (and (code switched "")
+          (equal (trace switched) '(capture-state capture-state stream-sync stream-sync stream-bind))
+          (equal (called switched 'stream-sync) (list d p)) (= (len (Mock-dirty (driver switched))) 0)
+          (= (g/active-stream (session switched)) d)))
+       (ck "UNWATCH drains default and borrower before unregistering" (and (code unwatched "")
+          (equal (called unwatched 'stream-sync) (list p d)) (= (len (Mock-dirty (driver unwatched))) 0)
+          (has-stream (driver unwatched) p) (code (g/stream-unwatch! (next unwatched) p) "ERR_INVALID_ARG"))))))
+
+;; Exhaust fixed table slots and test reuse without issuing a driver call on full.
+(def- fill ((o (g/Outcome Mock)) (id int) (limit int) (kind sym)) -> (g/Outcome Mock)
+  (if (= id limit) o
+    (let ((r (case kind ((streams) (g/stream-create! o 0)) ((events) (g/event-create! o 0))
+               (else (g/graph-end! (ok (g/graph-begin! o -1)))))))
+      (if (= (g/Outcome-value r) (if (eq kind 'graphs) (+ (* (- id 1) 258) id) id))
+        (fill (ok r) (+ id 1) limit kind) (error (cat "wrong table slot " (str kind) ": " (str id)))))))
+(def- limit-checks () -> i64
+  (let* ((s (fill (start) 1 16 'streams)) (e (fill (start) 1 64 'events)) (g (fill (start) 1 258 'graphs))
+         (a (g/stream-create! s 0)) (b (g/event-create! e 0)) (c (g/graph-begin! g -1))
+         (d (g/graph-end! (ok (g/graph-begin! (ok (g/graph-destroy! g 1)) -1)))))
+    (+ (ck "stream pool 15" (and (code a "ERR_OOM") (null (trace a))))
+       (ck "event pool 63" (and (code b "ERR_OOM") (null (trace b))))
+       (ck "graph pool 257" (and (code c "ERR_OOM") (null (trace c))))
+       (ck "stream slot reused" (= (g/Outcome-value (g/stream-create! (ok (g/stream-free! s 4)) 0)) 4))
+       (ck "event slot reused" (= (g/Outcome-value (g/event-create! (ok (g/event-free! e 4)) 0)) 4))
+       (ck "graph slot reused with a new generation" (and (= (g/Outcome-value d) (+ (* 257 258) 1))
+         (wire-error (ok d) "CUDA_GRAPH_DESTROY" '("1") "ERR_INVALID_ARG"))))))
+
+;; Validate event semantics and validation order independently of the mock's clock.
+(def- event-checks () -> i64
+  (let* ((a (wire-ok (start) "CUDA_EVENT_CREATE" '("0"))) (b (wire-ok (ok a) "EVENT_CREATE" nil))
+         (x (g/event-handle (session b) 1)) (y (g/event-handle (session b) 2))
+         (q (wire-ok (ok b) "CUDA_EVENT_WAIT" '("0" "1")))
+         (synced (wire-ok (ok q) "EVENT_SYNC" '("1")))
+         (r (wire-ok (ok q) "CUDA_EVENT_RECORD" '("1" "-2"))) (s (wire-ok (ok r) "EVENT_RECORD" '("2" "0")))
+         (elapsed (wire (ok s) "CUDA_EVENT_ELAPSED_MS" '("1" "2")))
+         (failed (g/event-elapsed! (fault s 'event-sync y 600 0) 1 2))
+         (missing (g/event-elapsed! (fault s 'event-elapsed-support 0 801 0) 1 2))
+         (free (wire-ok (ok s) "EVENT_FREE" '("1"))))
+    (+ (ck "event validation before lazy comm" (wire-error (ok b) "EVENT_RECORD" '("0" "-1") "ERR_INVALID_ARG"))
+       (ck "unrecorded elapsed refused before driver" (wire-error (ok b) "EVENT_ELAPSED_MS" '("1" "2") "ERR_INVALID_ARG"))
+       (ck "wait accepts unrecorded event without host stall" (and (eq (Call-op (last-call q)) 'stream-wait-event)
+          (= (Call-a (last-call q)) (default-stream)) (= (Call-b (last-call q)) x) (null (called q 'event-sync))))
+       (ck "sync accepts unrecorded event" (equal (called synced 'event-sync) (list x)))
+       (ck "record order and exact event handle" (and (= (Call-a (last-call r)) x) (= (Call-b (last-call r)) (default-stream))))
+       (ck "elapsed synchronizes stop only, then measures" (and (equal (w/WireReply-payload elapsed) "1.125000")
+         (equal (called (w/WireReply-outcome elapsed) 'event-sync) (list y))
+         (= (Call-a (last-call (w/WireReply-outcome elapsed))) x) (= (Call-b (last-call (w/WireReply-outcome elapsed))) y)))
+       (ck "unsupported elapsed checked before sync" (and (code missing "ERR_UNSUPPORTED") (null (called missing 'event-sync))))
+       (ck "elapsed preserves failed sync and poisons" (and (code failed "ERR_SESSION_POISONED") (= (g/Outcome-cu failed) 600)
+         (null (called failed 'event-elapsed))))
+       (ck "negative flags parse error" (wire-error (ok a) "EVENT_CREATE" '("-1") "ERR_PARSE"))
+       (ck "elapsed rounds exact ties to even" (and (equal (w/elapsed-text 0.0078125) "0.007812")
+         (equal (w/elapsed-text 0.0234375) "0.023438") (equal (w/elapsed-text -0.0) "-0.000000")))
+       (ck "free drains before destroying event" (equal (trace free) '(capture-state stream-sync event-destroy))))))
+
+;; Build one graph with optional buffer and graph references; return its public ID.
+(def- build-graph ((o (g/Outcome Mock)) (p int) (child int)) -> (g/Outcome Mock)
+  (let* ((b (ok (g/graph-begin! o -1)))
+         (c (if (= p 0) b (ok (g/capture-buffer! b p)))) (d (if (= child 0) c (ok (g/capture-graph! c child)))))
+    (wire-ok d "CGRAPH_END" nil)))
+;; Distinct streams and events for a two-stream capture with explicit fork/join.
+(def- fork-fixture () -> (g/Outcome Mock)
+  (let* ((a (ok (g/stream-create! (start) 0))) (b (ok (g/event-create! a 0))) (c (ok (g/event-create! b 2))))
+    (ok (g/graph-begin! c -1))))
+;; Fork by recording on the origin and waiting from the idle side stream.
+(def- fork-side ((o (g/Outcome Mock))) -> (g/Outcome Mock)
+  (let ((a (ok (g/event-record! o 1 0)))) (ok (g/stream-wait-event! a 1 1))))
+
+;; Verify exact arguments independent of the mock's dependency rules.
+(def- rejoined-p ((o (g/Outcome Mock)) (side int) (origin int)) -> bool
+  (let* ((log (Mock-log (driver o))) (ev (called o 'event-record)) (waits (called o 'stream-wait-event)))
+    (and (= (len ev) 1) (equal waits (list origin))
+      (rejoin-args-p log (car ev) side))))
+;; A forced rejoin must record on the side and wait on that very event.
+(def- rejoin-args-p ((xs (list Call)) (ev int) (side int)) -> bool
+  (or (null xs)
+    (let ((c (car xs)))
+      (and (case (Call-op c) ((event-record) (= (Call-b c) side)) ((stream-wait-event) (= (Call-b c) ev)) (else t))
+        (rejoin-args-p (cdr xs) ev side)))))
+
+;; Correct capture membership, side joins, origin restoration, abort and repeat.
+(def- graph-checks () -> i64
+  (let* ((a (fork-fixture)) (side (g/stream-handle (session a) 1))
+         (b (fork-side a)) (c (wire-ok b "CUDA_STREAM_CAP_SET" '("1")))
+         (d (ok (g/event-record! (ok c) 2 -2))) (e (ok (g/stream-wait-event! d 0 2)))
+         (f (wire-ok e "STREAM_CAP_SET" '("0"))) (end (wire-ok (ok f) "CUDA_GRAPH_END" nil))
+         (gid (g/Outcome-value end)) (uninst (g/graph-handles (session end) gid))
+         (inst (wire-ok (ok end) "CUDA_GRAPH_INSTANTIATE" (list (str gid))))
+         (pair (g/graph-handles (session inst) gid))
+         (selected (ok (g/stream-set! (ok inst) 1)))
+         (replayed (wire-ok selected "CUDA_GRAPH_REPLAY" (list (str gid) "1" "3")))
+         (async (wire-ok selected "CGRAPH_RUN_MANY" (list (str gid) "0" "2")))
+         (dead (wire-ok (ok replayed) "CUDA_GRAPH_DESTROY" (list (str gid))))
+         (abort (g/graph-abort! (ok c)))
+         (advanced (ok (g/stream-cap-set! (ok (g/stream-cap-set! (ok f) 1)) 0)))
+         (bad-tail (g/graph-end! advanced))
+         (bad-switch (g/graph-end! (ok c))))
+    (+ (ck "capture preempts malformed timing args" (wire-error a "EVENT_ELAPSED_MS" '("bad") "ERR_INVALID_ARG"))
+       (ck "ordinary SET parses first during capture" (wire-error a "STREAM_SET" '("bad") "ERR_PARSE"))
+       (ck "negative CAP_SET selector is a native parse failure" (wire-error a "STREAM_CAP_SET" '("-1") "ERR_PARSE"))
+       (ck "cannot switch to untouched stream" (code (g/stream-cap-set! a 1) "ERR_INVALID_ARG"))
+       (ck "side bind followed hardware fork" (= (g/active-stream (session c)) side))
+       (ck "explicit end keeps raw and has no executable" (and (not (g/capturing-p (session end))) (> (car uninst) (high)) (= (cdr uninst) 0)))
+       (ck "instantiation retains bit 63 on both handles" (and (= (car pair) (car uninst)) (> (cdr pair) (high))))
+       (ck "repeat replay uses current stream and syncs once" (and (equal (called replayed 'graph-launch) (list (cdr pair) (cdr pair) (cdr pair)))
+          (= (Call-a (last-call replayed)) side) (equal (called replayed 'stream-sync) (list side))
+          (launch-stream-p (Mock-log (driver replayed)) side)))
+       (ck "async replay never syncs" (and (= (len (called async 'graph-launch)) 2) (null (called async 'stream-sync))))
+       (ck "destroy drains, exec first then raw" (and (equal (trace dead)
+          '(capture-state capture-state stream-sync stream-sync graph-exec-destroy graph-destroy))
+         (= (Call-a (last-call dead)) (car pair)) (= (car (called dead 'graph-exec-destroy)) (cdr pair))))
+       (ck "abort records on side and waits on origin before discarding" (and (code abort "") (= (g/active-sid (session abort)) 0)
+         (rejoined-p abort side (default-stream)) (equal (called abort 'end-capture) (list (default-stream)))
+         (= (len (called abort 'graph-destroy)) 1) (null (called abort 'graph-instantiate))))
+       (ck "work advanced after recorded join is discarded" (and (code bad-tail "ERR_CUDA") (= (len (called bad-tail 'graph-destroy)) 1)))
+       (ck "end on switched side restores origin and discards" (and (code bad-switch "ERR_CUDA")
+          (= (g/active-stream (session bad-switch)) (default-stream)) (= (len (called bad-switch 'event-record)) 1))))))
+
+;; A failed capture exposes no public ID and owns no remaining raw graph.
+(def- discarded-p ((q (g/Outcome Mock)) (rc int)) -> bool
+  (and (code q "ERR_CUDA") (= (g/Outcome-cu q) rc) (= (g/Outcome-value q) 0)
+    (not (g/capturing-p (session q))) (not (g/Session-poisoned (session q)))
+    (= (len (Mock-raws (driver q))) 0)))
+;; Cleanup must work beyond the graph table, not just suppress the wire payload.
+(def- free-unpinned-p ((q (g/Outcome Mock)) (p int)) -> bool
+  (let ((freed (g/buffer-free! (next q) p)))
+    (and (code freed "") (not (g/buffer-live-p (session freed) p))
+      (code (g/module-unload! (next freed) (high)) ""))))
+;; Return a capture that pins real storage so a lost reservation is visible.
+(def- pinned-capture ((pg int)) -> (pair int (g/Outcome Mock))
+  (let* ((a (g/buffer-alloc! (start) 64)) (p (g/Outcome-value a))
+         (b (ok (g/stream-create! (ok a) 0))) (c (ok (g/event-create! b 2))))
+    (cons p (ok (g/capture-buffer! (ok (g/graph-begin! c pg)) p)))))
+;; Confirm end across all tracked streams, even when natively invalidated.
+(def- termination-checks () -> i64
+  (let* ((fx (pinned-capture -1)) (p (car fx)) (base (cdr fx))
+         (side (g/stream-handle (session base) 1)) (streams (list (default-stream) side))
+         (fork (fork-side base)) (invalid (with-driver fork (Mock-with-invalid (driver fork) t)))
+         (ended (g/graph-end! invalid)) (aborted (g/graph-abort! invalid))
+         (unjoined (g/graph-end! (fault base 'end-capture -1 904 0)))
+         (partial (g/graph-abort! (fault base 'end-capture -1 904 18446744073709551615)))
+         (probe (list (make-Fault 'capture-state side 700 0 1)))
+         (bad (g/graph-end! (with-driver base (Mock-with-faults (driver base) probe)))))
+    (+ (ck "901 end confirms all streams and releases buffer pins" (and (discarded-p ended 901)
+          (equal (called ended 'capture-state) (append (append streams streams) streams)) (free-unpinned-p ended p)))
+       (ck "901 abort clears capture and releases buffer pins" (and (discarded-p aborted 901) (free-unpinned-p aborted p)))
+       (ck "idle 904 is recoverable and releases buffer pins" (and (discarded-p unjoined 904)
+          (equal (called unjoined 'capture-state) (append streams streams)) (free-unpinned-p unjoined p)))
+       (ck "idle 904 with partial raw graph drains then destroys it" (and (discarded-p partial 904)
+          (equal (called partial 'stream-sync) streams) (equal (called partial 'graph-destroy) '(18446744073709551615))
+          (free-unpinned-p partial p)))
+       (ck "fatal post-end probe retains partial state and poisons" (and (code bad "ERR_SESSION_POISONED")
+          (= (g/Outcome-cu bad) 700) (g/Session-capture-stuck (session bad))
+          (= (len (Mock-raws (driver bad))) 1) (null (called bad 'graph-destroy)))))))
+;; Nonfatal operation failures leave the hardware capture live in this mock;
+;; only the session's failed bit can prevent an incomplete graph ID escaping.
+(def- capture-error-checks () -> i64
+  (let* ((fx (pinned-capture -1)) (p (car fx)) (base (cdr fx)) (ready (ok (g/event-record! base 1 0)))
+         (wait (g/stream-wait-event! (fault ready 'stream-wait-event -1 801 0) 1 1))
+         (record (g/event-record! (fault base 'event-record -1 704 0) 1 0))
+         (end-wait (g/graph-end! (next wait))) (end-record (g/graph-end! (next record)))
+         (query (g/stream-cap-set! (fault base 'capture-state -1 701 0) 0))
+         (bind (g/stream-cap-set! (fault base 'stream-bind -1 704 0) 0))
+         (caller (g/graph-end! (g/capture-failed! base))))
+    (+ (ck "wait 801 invalidates capture even when CUDA remains active" (and (code wait "ERR_UNSUPPORTED")
+          (= (g/Outcome-cu wait) 801) (discarded-p end-wait 0) (free-unpinned-p end-wait p)))
+       (ck "record 704 invalidates capture even when CUDA remains active" (and (code record "ERR_CUDA")
+          (= (g/Outcome-cu record) 704) (discarded-p end-record 0) (free-unpinned-p end-record p)))
+       (ck "driver query and bind failures also invalidate capture" (and (code query "ERR_CUDA") (code bind "ERR_CUDA")
+          (discarded-p (g/graph-end! (next query)) 0) (discarded-p (g/graph-end! (next bind)) 0)))
+       (ck "external capture-failed hook prevents graph publication" (and (discarded-p caller 0) (free-unpinned-p caller p))))))
+;; An event can be published before capture or belong to a previous capture.
+(def- isolation-checks () -> i64
+  (let* ((ev (ok (g/event-create! (start) 2))) (prior (ok (g/event-record! ev 1 0)))
+         (a (ok (g/graph-begin! prior -1))) (q (g/stream-wait-event! a 0 1))
+         (used (ok (g/event-record! a 1 0))) (ended (ok (g/graph-end! used)))
+         (b (ok (g/graph-begin! ended -1))) (stale (g/stream-wait-event! b -2 1))
+         (end-stale (g/graph-end! (next stale))))
+    (+ (ck "wait on pre-capture event refuses locally with 905 and discards" (and (code q "ERR_CUDA")
+          (= (g/Outcome-cu q) 905) (null (called q 'stream-wait-event)) (discarded-p (g/graph-end! (next q)) 0)))
+       (ck "event generation prevents waiting on a previous capture's record" (and (code stale "ERR_CUDA")
+          (= (g/Outcome-cu stale) 905) (null (called stale 'stream-wait-event)) (code end-stale "ERR_CUDA")
+          (= (len (Mock-raws (driver end-stale))) 1) (not (g/capturing-p (session end-stale))))))))
+;; A nonfatal query failure during cleanup cannot strand an unpublished graph
+;; in a live session. The raw object and pins remain in the poison quarantine.
+(def- quarantined-p ((q (g/Outcome Mock)) (p int)) -> bool
+  (and (= (g/Outcome-value q) 0) (not (g/capturing-p (session q))) (g/Session-poisoned (session q))
+    (= (g/Session-poison-cu (session q)) 701) (= (len (Mock-raws (driver q))) 1)
+    (g/buffer-live-p (session q) p) (null (called q 'graph-destroy))
+    (null (trace (g/buffer-free! (next q) p)))))
+(def- failed-cleanup-checks () -> i64
+  (let* ((fx (pinned-capture -1)) (p (car fx)) (base (cdr fx))
+         (d (default-stream)) (f (list (make-Fault 'capture-state d 701 0 3)))
+         (abort (g/graph-abort! (with-driver base (Mock-with-faults (driver base) f))))
+         (close (g/session-close! (with-driver base (Mock-with-faults (driver base) f))))
+         (failed (g/capture-failed! base))
+         (end (g/graph-end! (with-driver failed (Mock-with-faults (driver failed) f))))
+         (dist (pinned-capture 7)) (q (cdr dist))
+         (verify (g/graph-end! (fault q 'graph-verify 7 704 0)))
+         (inst-fault (wire (fault base 'graph-instantiate -1 2 0) "CGRAPH_END" nil))
+         (inst (w/WireReply-outcome inst-fault))
+         (fatal (wire (fault base 'graph-instantiate -1 700 0) "CGRAPH_END" nil))
+         (inst-fs (list (make-Fault 'graph-instantiate -1 2 0 0) (make-Fault 'capture-state d 701 0 0)))
+         (blocked (w/WireReply-outcome (wire (with-driver base (Mock-with-faults (driver base) inst-fs)) "CGRAPH_END" nil))))
+    (+ (ck "abort cleanup probe 701 quarantines instead of orphaning a graph" (and (code abort "ERR_SESSION_POISONED")
+          (= (g/Outcome-cu abort) 701) (quarantined-p abort p)))
+       (ck "active close cleanup probe 701 also quarantines the unpublished graph" (and (code close "ERR_SESSION_POISONED")
+          (= (g/Outcome-cu close) 701) (quarantined-p close p)))
+       (ck "failed end cleanup probe 701 keeps primary error and quarantines" (and (code end "ERR_CUDA")
+          (= (g/Outcome-cu end) 0) (quarantined-p end p)))
+       (ck "failed verification is never published or instantiated" (and (discarded-p verify 704)
+          (null (called verify 'graph-instantiate)) (free-unpinned-p verify (car dist))))
+       (ck "combined wire end/instantiate failure hides ID but releases graph" (and (= (w/WireReply-status inst-fault) -1)
+          (equal (w/WireReply-payload inst-fault) "") (discarded-p inst 2) (free-unpinned-p inst p)))
+       (ck "combined wire fatal instantiate never exposes an intermediate ID" (let ((r (w/WireReply-outcome fatal)))
+          (and (= (w/WireReply-status fatal) -1) (equal (w/WireReply-payload fatal) "")
+            (= (g/Outcome-value r) 0) (code r "ERR_SESSION_POISONED") (= (g/Outcome-cu r) 700))))
+       (ck "combined wire instantiate cleanup probe 701 also quarantines" (and (code blocked "ERR_CUDA")
+          (= (g/Outcome-cu blocked) 2) (quarantined-p blocked p))))))
+
+;; Exact address boundaries, including a buffer ending exactly at 2^64.
+(def- pointer-checks () -> i64
+  (let* ((base (start)) (top 18446744073709551615) (m (Mock-with-next (driver base) top))
+         (edge (g/buffer-alloc! (with-driver base m) 1)) (wrap (g/buffer-alloc! (with-driver base m) 2))
+         (zero (g/buffer-alloc! (fault base 'mem-alloc 1 0 0) 1))
+         (free (g/buffer-free! (ok edge) top)))
+    (+ (ck "lower bigint address valid" (g/cuda-address-range-p 4611686018427387904 32))
+       (ck "zero pointer invalid" (and (not (g/cuda-address-range-p 0 1)) (code zero "ERR_CUDA")
+         (g/Session-poisoned (session zero))))
+       (ck "2^64 endpoint accepted and exact pointer reaches free" (and (= (g/Outcome-value edge) top)
+         (equal (called free 'mem-free) (list top)) (not (g/buffer-live-p (session free) top))))
+       (ck "overflow range never freed" (and (code wrap "ERR_CUDA") (g/Session-poisoned (session wrap))
+         (null (called wrap 'mem-free)) (not (g/buffer-live-p (session wrap) top))))
+       (ck "zero event/stream driver handles never installed" (let ((e (g/event-create! (fault base 'event-create -1 0 0) 0))
+                                                                  (s (g/stream-create! (fault base 'stream-create -1 0 0) 0)))
+         (and (code e "ERR_CUDA") (code s "ERR_CUDA") (= (g/event-handle (session e) 1) 0)
+           (= (g/stream-handle (session s) 1) 0)))))))
+
+;; The adapter may return an occupied range from either side of a live base.
+(def- overlap-rejected-p ((o (g/Outcome Mock)) (p int) (n int) (original int)) -> bool
+  (let ((q (g/buffer-alloc! (fault o 'mem-alloc n 0 p) n)))
+    (and (code q "ERR_CUDA") (g/Session-poisoned (session q)) (g/buffer-live-p (session q) original)
+      (null (called q 'mem-free)) (null (trace (g/buffer-free! (next q) original))))))
+;; Simulate a new buffer allocator choosing a nonmonotonic free address.
+(def- alloc-at ((o (g/Outcome Mock)) (p int) (n int)) -> (g/Outcome Mock)
+  (g/buffer-alloc! (with-driver o (Mock-with-next (driver o) p)) n))
+;; Use a coprime stride to construct and remove a deterministic mixed tree.
+(def- churn ((o (g/Outcome Mock)) (i i64) (limit i64) (stride i64) (free bool)) -> (g/Outcome Mock)
+  (if (fx= i limit) o
+    (let* ((p (+ (high) (fx* 8 (mod (fx* i stride) 257))))
+           (r (if free (g/buffer-free! o p) (alloc-at o p 8))))
+      (churn (ok r) (fx+ 1 i) limit stride free))))
+;; Cover both neighbors, adjacency, exact address reuse and duplicate factories.
+(def- index-checks () -> i64
+  (let* ((p (+ (high) 24)) (q (+ p 16)) (base (start)) (b (ok (alloc-at base p 8)))
+         (c (ok (alloc-at b q 8))) (middle (+ p 8)) (adj (alloc-at c middle 8))
+         (removed (ok (g/buffer-free! (ok adj) middle))) (reuse (alloc-at removed middle 8))
+         (evt (ok (g/event-create! base 2))) (e (g/event-handle (session evt) 1))
+         (strm (g/stream-create! (fault base 'stream-create -1 0 (default-stream)) 0))
+         (evdup (g/event-create! (fault evt 'event-create -1 0 e) 2))
+         (with-side (ok (g/stream-create! evt 0)))
+         (rejoin-dup (g/graph-begin! (fault with-side 'event-create -1 0 e) -1))
+         (mixed (churn base 0 257 79 nil)) (empty (churn mixed 0 257 83 t)))
+    (+ (ck "range index rejects predecessor overlap" (overlap-rejected-p c (+ p 7) 2 p))
+       (ck "range index rejects successor overlap" (overlap-rejected-p c (- q 1) 2 q))
+       (ck "range index rejects duplicate base" (overlap-rejected-p c p 1 p))
+       (ck "touching both neighbors is legal and a freed middle base is reusable" (and (code adj "")
+          (not (g/buffer-live-p (session removed) middle)) (code reuse "") (g/buffer-live-p (session reuse) middle)))
+       (ck "mixed insertions and deletions preserve all exact keys" (and (= (len (Mock-mem (driver mixed))) 257)
+          (= (len (Mock-mem (driver empty))) 0) (not (g/buffer-live-p (session empty) (high)))
+          (code (g/session-close! empty) "")))
+       (ck "duplicate stream, event and rejoin factory replies all quarantine" (and (code strm "ERR_CUDA")
+          (code evdup "ERR_CUDA") (code rejoin-dup "ERR_CUDA") (g/Session-poisoned (session strm))
+          (g/Session-poisoned (session evdup)) (g/Session-poisoned (session rejoin-dup))
+          (= (g/event-handle (session evdup) 1) e) (= (g/event-handle (session evdup) 2) 0)
+          (null (called rejoin-dup 'begin-capture)) (null (called strm 'stream-destroy)) (null (called evdup 'event-destroy)))))))
+
+;; Timings go to stderr, so stdout is identical in every build mode.
+;; Time allocation (not compile or teardown) with monotonically increasing
+;; high addresses. Advancing addresses exercise the worst case of a linear scan
+;; or an unbalanced search tree. Bound time generously for shared CI machines.
+(def- fill-buffers ((o (g/Outcome Mock)) (n i64)) -> (g/Outcome Mock)
+  (if (fx= n 0) o (fill-buffers (ok (g/buffer-alloc! o 8)) (fx- n 1))))
+(def- time-buffers ((n i64)) -> i64 !io
+  (let* ((base (start)) (t0 (sys-time-ns)) (a (fill-buffers base n)) (elapsed (fx- (sys-time-ns) t0))
+         (p (+ (high) (* 8 (- n 1)))))
+    (print-err (cat "CUDA_BUFFER_ALLOC n=" (str n) " elapsed_ns=" (str elapsed)))
+    (ck (cat "buffer allocation scale at " (str n))
+      (and (= (len (Mock-mem (driver a))) n) (g/buffer-live-p (session a) (high)) (g/buffer-live-p (session a) p)
+        (fx>= elapsed 0) (fx< elapsed 500000000)))))
+;; A separate entry also permits a focused benchmark of older revisions.
+(def buffer-scale-checks () -> i64 !io
+  (+ (time-buffers 4000) (time-buffers 8000)))
+
+;; Every fatal code at a real call boundary suppresses all later driver calls.
+(def- fatal-checks ((codes (list int)) (acc i64)) -> i64
+  (if (null codes) acc
+    (let* ((rc (car codes)) (q (g/event-create! (fault (start) 'event-create -1 rc 0) 0))
+           (later (g/stream-create! (next q) 0)) (close (g/session-close! (next q))))
+      (fatal-checks (cdr codes) (+ acc (ck (cat "fatal " (str rc))
+        (and (code q "ERR_SESSION_POISONED") (= (g/Outcome-cu q) rc) (g/Session-poisoned (session q))
+          (code later "ERR_SESSION_POISONED") (= (g/Outcome-cu later) rc) (null (trace later)) (null (trace close)))))))))
+(def- recoverable-checks () -> i64
+  (let* ((a (g/event-create! (fault (start) 'event-create -1 704 0) 0))
+         (b (g/event-create! (fault (start) 'event-create -1 713 0) 0))
+         (c (g/event-create! (next a) 0)))
+    (+ (ck "704 is not fatal" (and (code a "ERR_CUDA") (not (g/Session-poisoned (session a))) (code c "")))
+       (ck "713 is not fatal" (and (code b "ERR_CUDA") (not (g/Session-poisoned (session b))))))))
+
+;; Cover every release entry against the same late drain failure, with live
+;; event, stream, graph, memory and borrowed stream objects to retain.
+(def- rich () -> (g/Outcome Mock)
+  (let* ((a (ok (g/stream-create! (start) 0))) (b (ok (g/event-create! a 0)))
+         (c (g/buffer-alloc! b 32)) (d (build-graph (ok c) 0 0)))
+    (ok d)))
+(def- release-kind ((o (g/Outcome Mock)) (kind sym) (ptr int)) -> (g/Outcome Mock)
+  (case kind
+    ((stream) (g/stream-free! o 1)) ((event) (g/event-free! o 1)) ((graph) (g/graph-destroy! o 1))
+    ((buffer) (g/buffer-free! o ptr)) ((module) (g/module-unload! o (high))) (else (g/session-close! o))))
+(def- drain-cases ((o (g/Outcome Mock)) (xs (list sym)) (ptr int) (borrow int) (acc i64)) -> i64
+  (if (null xs) acc
+    (let* ((kind (car xs)) (q (release-kind (fault o 'stream-sync borrow 600 0) kind ptr)) (s (session q)))
+      (drain-cases o (cdr xs) ptr borrow (+ acc (ck (cat "failed drain retains all: " (str kind))
+        (and (code q "ERR_SESSION_POISONED") (= (g/Outcome-cu q) 600) (g/Session-poisoned s)
+          (g/buffer-live-p s ptr) (> (g/event-handle s 1) 0) (> (g/stream-handle s 1) 0)
+          (> (cdr (g/graph-handles s 1)) 0) (not (g/Session-closed s))
+          (equal (trace q) '(capture-state capture-state capture-state capture-state stream-sync stream-sync stream-sync stream-sync))
+          (= (Call-a (last-call q)) borrow))))))))
+(def- drain-checks () -> i64
+  (let* ((borrow 18446744073709551614) (watched 18446744073709551613)
+         (base (rich)) (ptr (+ (high) 2))
+         (o (ok (g/stream-watch! (lend base watched) watched)))
+         (a (ok (g/stream-adopt! (lend o borrow) borrow)))
+         (clean (g/session-close! a))
+         (idle (g/module-unload! (start) (high))))
+    (+ (drain-cases a '(stream event graph buffer session) ptr borrow 0)
+       (ck "module unload uses full drain" (and (equal (trace idle) '(capture-state stream-sync module-unload))
+         (let* ((q (ok (g/graph-destroy! a 1))) (r (g/module-unload! (fault q 'stream-sync borrow 600 0) (high))))
+           (and (code r "ERR_SESSION_POISONED") (null (called r 'module-unload)) (= (Call-a (last-call r)) borrow)))))
+       (ck "clean close retains externally owned streams" (and (g/Session-closed (session clean))
+         (has-stream (driver clean) borrow) (has-stream (driver clean) watched)
+         (= (len (called clean 'session-destroy)) 1) (= (len (called clean 'mem-free)) 1)
+         (equal (called clean 'stream-destroy) (list (high))))))))
+
+;; The live driver's adopted-stream capture gates every kind of unsafe call.
+(def- blocked-external ((o (g/Outcome Mock)) (q (g/Outcome Mock))) -> bool
+  (and (code q "ERR_CAPTURE") (not (g/Session-poisoned (session q))) (equal (trace q) (trace o))))
+(def- external-checks () -> i64
+  (let* ((p 18446744073709551615) (a (ok (g/stream-adopt! (lend (rich) p) p))) (m (driver a))
+         (o (with-driver a (Mock-with-caps m (put (map) p 99))))
+         (q (g/stream-sync! o -2)) (cleared (with-driver q (Mock-with-caps (driver q) (map))))
+         (resumed (g/stream-sync! cleared -2)))
+    (+ (ck "adopted external capture refuses sync without poison" (and (code q "ERR_CAPTURE") (not (g/Session-poisoned (session q)))
+         (equal (trace q) '(capture-state capture-state capture-state))))
+       (ck "external capture: no allocation" (blocked-external q (g/buffer-alloc! o 8)))
+       (ck "external capture: no free" (blocked-external q (g/buffer-free! o (+ (high) 2))))
+       (ck "external capture: no stream destroy" (blocked-external q (g/stream-free! o 1)))
+       (ck "external capture: no event destroy" (blocked-external q (g/event-free! o 1)))
+       (ck "external capture: no graph destroy" (blocked-external q (g/graph-destroy! o 1)))
+       (ck "external capture: no detach or shutdown" (and (blocked-external q (g/stream-release! o))
+         (blocked-external q (g/session-close! o))))
+       (ck "external capture: no begin or replay" (and (blocked-external q (g/graph-begin! o -1))
+         (blocked-external q (g/graph-replay! o 1 nil 2))))
+       (ck "external capture gone, same session can sync" (and (code resumed "") (equal (called resumed 'stream-sync) (list p)))))))
+
+;; Pin dependencies through both destroys. Fatal/failed operations never drop
+;; objects, and a cleanup failure cannot overwrite the instantiate error.
+(def- pin-checks () -> i64
+  (let* ((a (g/buffer-alloc! (start) 64)) (p (g/Outcome-value a))
+         (b (build-graph (ok a) p 0)) (child (g/Outcome-value b))
+         (c (build-graph (ok b) p child)) (parent (g/Outcome-value c))
+         (gh (g/graph-handles (session c) parent)) (q (ok c))
+         (x (g/graph-destroy! (fault q 'graph-exec-destroy (cdr gh) 704 0) parent))
+         (y (g/graph-destroy! (fault q 'graph-destroy (car gh) 713 0) parent))
+         (d (ok (g/graph-destroy! q parent))) (e (ok (g/graph-destroy! d child)))
+         (f (g/buffer-free! e p)) (end (g/graph-end! (ok (g/graph-begin! e -1))))
+         (gid (g/Outcome-value end)) (raw (car (g/graph-handles (session end) gid)))
+         (faults (list (make-Fault 'graph-instantiate raw 2 0 0) (make-Fault 'graph-destroy raw 700 0 0)))
+         (i (g/graph-instantiate! (with-driver end (Mock-with-faults (driver end) faults)) gid))
+         (j (g/graph-instantiate! (fault end 'graph-instantiate raw 700 0) gid))
+         (partial (list (make-Fault 'graph-instantiate raw 2 (high) 0) (make-Fault 'capture-state -1 701 0 0)))
+         (k (g/graph-instantiate! (with-driver end (Mock-with-faults (driver end) partial)) gid))
+         (launch (g/graph-replay! (fault q 'graph-launch (cdr gh) 704 0) parent t 3)))
+    (+ (ck "buffer pinned without driver calls" (let ((v (g/buffer-free! q p))) (and (code v "ERR_INVALID_ARG") (null (trace v)))))
+       (ck "child graph pinned without driver calls" (let ((v (g/graph-destroy! q child))) (and (code v "ERR_INVALID_ARG") (null (trace v)))))
+       (ck "failed exec-destroy retains raw, exec and buffers" (and (code x "ERR_SESSION_POISONED")
+         (equal (g/graph-handles (session x) parent) gh) (g/buffer-live-p (session x) p) (null (called x 'graph-destroy))))
+       (ck "failed raw-destroy retains raw and buffers" (and (code y "ERR_SESSION_POISONED")
+         (equal (g/graph-handles (session y) parent) (cons (car gh) 0)) (g/buffer-live-p (session y) p)
+         (null (trace (g/buffer-free! (next y) p)))))
+       (ck "only last successful destroy releases shared buffer" (and (code (g/buffer-free! d p) "ERR_INVALID_ARG")
+         (code f "") (equal (called f 'mem-free) (list p))))
+       (ck "first instantiate error survives fatal cleanup" (and (code i "ERR_CUDA") (= (g/Outcome-cu i) 2)
+         (= (g/Session-poison-cu (session i)) 700) (= (car (g/graph-handles (session i) gid)) raw)))
+       (ck "fatal instantiate has zero cleanup calls" (and (code j "ERR_SESSION_POISONED") (= (g/Outcome-cu j) 700)
+         (equal (trace j) '(capture-state graph-instantiate))))
+       (ck "partial exec is quarantined when cleanup cannot prove idle" (let ((r (g/graph-replay! (next k) gid nil 1)))
+          (and (code k "ERR_CUDA") (= (g/Outcome-cu k) 2) (= (g/Session-poison-cu (session k)) 701)
+            (= (cdr (g/graph-handles (session k) gid)) (high)) (code r "ERR_SESSION_POISONED") (null (trace r)))))
+       (ck "even a nonfatal launch error poisons and stops repeat and sync" (and (code launch "ERR_SESSION_POISONED")
+         (g/Session-poisoned (session launch)) (= (g/Outcome-cu launch) 704)
+         (equal (trace launch) '(capture-state graph-launch)))))))
+
+;; Local capture flags block even when the driver independently reports NONE.
+;; A failed end, with a partial graph and still active CUDA capture, quarantines
+;; everything and must never even probe capture state again.
+(def- stuck-checks () -> i64
+  (let* ((o (rich)) (p (+ (high) 2)) (b (ok (g/graph-begin! o -1)))
+         (not-active (with-driver b (Mock-with-caps (driver b) (map))))
+         (q (g/graph-end! (faults (fork-side b) (list (make-Fault 'end-capture -1 904 18446744073709551615 0)
+                                                        (make-Fault 'end-capture (high) 903 0 0)))))
+         (a (g/graph-abort! (fault b 'end-capture -1 700 0))) (r (next q)) (s (session q))
+         (close (g/session-close! b)) (blocked (g/session-close! (fault b 'stream-sync (high) 600 0))))
+    (+ (ck "local capture flag checked before hardware" (let ((v (g/buffer-alloc! not-active 3)))
+         (and (code v "ERR_INVALID_ARG") (null (trace v)))))
+       (ck "failed end is stuck and retains partial graph" (and (g/Session-capture-stuck s) (g/capturing-p s)
+         (g/Session-poisoned s) (= (g/Outcome-cu q) 904) (code q "ERR_SESSION_POISONED")
+         (= (car (g/graph-handles s 260)) 18446744073709551615)))
+       (ck "904 poisons only because the fork's own end left it in capture" (and
+         (equal (called q 'end-capture) (list (default-stream) (high))) (eq (Call-op (last-call q)) 'capture-state)
+         (= (Call-a (last-call q)) (high)) (not (map-has (Mock-caps (driver q)) (default-stream)))
+         (map-has (Mock-caps (driver q)) (high)) (null (called q 'graph-destroy))))
+       (ck "fatal abort immediately stops driver calls" (and (g/Session-capture-stuck (session a))
+         (= (g/Outcome-cu a) 700) (eq (Call-op (last-call a)) 'end-capture)))
+       (ck "active close ends then drains exactly once before releasing" (and (g/Session-closed (session close))
+         (equal (called close 'stream-sync) (list (default-stream) (high)))
+         (code blocked "ERR_SESSION_POISONED") (null (called blocked 'graph-destroy)) (null (called blocked 'mem-free))
+         (> (car (g/graph-handles (session blocked) 260)) 0)))
+       (ck "stuck prevents alloc, free, sync, unload and destroy" (and (null (trace (g/buffer-alloc! r 32)))
+         (null (trace (g/buffer-free! r p))) (null (trace (g/event-sync! r 1))) (null (trace (g/stream-sync! r 1)))
+         (null (trace (g/module-unload! r (high)))) (null (trace (g/stream-free! r 1)))
+         (null (trace (g/event-free! r 1))) (null (trace (g/graph-destroy! r 1)))
+         (null (trace (g/session-close! r))) (null (trace (g/graph-abort! r))) (g/buffer-live-p s p))))))
+
+;; Additional driver-contract cases: availability, distributed gate, drain
+;; and teardown ordering, and hardware capture that does not actually end.
+(def- driver-contract-checks () -> i64
+  (let* ((s (start)) (unsupported (g/graph-begin! (fault s 'graph-support -1 801 0) -1))
+         (q (g/graph-begin! (fault s 'begin-capture -1 704 0) -1))
+         (b (wire-ok s "CGRAPH_BEGIN" '("7"))) (g (wire-ok (ok b) "CGRAPH_END" nil))
+         (p (g/graph-handles (session g) 1)) (a (ok g))
+         (r (wire-ok a "CGRAPH_RUN" '("1")))
+         (foreign (with-driver s (Mock-with-caps (driver s) (put (map) (default-stream) 99))))
+         (u (g/module-unload! foreign (high)))
+         (bad-probe (g/module-unload! (fault s 'capture-state -1 701 0) (high)))
+         (foreign-side (fork-side (fork-fixture))) (side (g/stream-handle (session foreign-side) 1))
+         (f (with-driver foreign-side (Mock-with-caps (driver foreign-side)
+                (put (Mock-caps (driver foreign-side)) side (+ (cid) 1)))))
+         (fake-end (g/graph-end! (fault b 'end-capture -1 0 (high))))
+         (same (g/graph-end! (ok (g/graph-begin! s -1))))
+         (h1 (build-graph s 0 0)) (h2 (build-graph (ok h1) 0 1))
+         (close (g/session-close! (ok h2))))
+    (+ (ck "unsupported graph driver fails before sync" (and (code unsupported "ERR_UNSUPPORTED")
+          (equal (trace unsupported) '(capture-state graph-support))))
+       (ck "failed begin never installs capture or consumes graph ID" (and (code q "ERR_CUDA")
+          (not (g/capturing-p (session q))) (= (g/Outcome-value (g/graph-end! (ok (g/graph-begin! (next q) -1)))) 1)))
+       (ck "graph declares group and verifies raw handle before instantiate" (and (equal (called b 'graph-declare) '(7))
+          (equal (trace g) '(capture-state end-capture capture-state graph-verify capture-state graph-instantiate))
+          (= (cdr p) (+ (car p) 1))))
+       (ck "distributed graph must sync; order before launch" (and (wire-error a "CGRAPH_RUN" '("1" "0") "ERR_INVALID_ARG")
+          (equal (trace r) '(capture-state graph-order graph-launch stream-sync))))
+       (ck "malformed sync and nonpositive repeat have distinct errors" (and (wire-error a "CGRAPH_RUN" '("1" "2") "ERR_PARSE")
+          (wire-error a "CGRAPH_RUN" '("1" "1" "0") "ERR_INVALID_ARG")))
+       (ck "external capture or an unknown capture query result refuses unload" (and (code u "ERR_CAPTURE")
+          (code bad-probe "ERR_CUDA") (equal (trace u) '(capture-state)) (equal (trace bad-probe) '(capture-state))))
+       (ck "capture ID mismatch blocks cap-set and cleanup without touching a foreign stream" (let ((z (g/graph-abort! f)))
+          (and (code (g/stream-cap-set! f 1) "ERR_INVALID_ARG") (code z "ERR_CAPTURE")
+            (equal (trace z) '(capture-state capture-state)) (g/capturing-p (session z)))))
+       (ck "successful end without confirmed idle still quarantines" (and (g/Session-capture-stuck (session fake-end))
+          (equal (trace fake-end) '(capture-state end-capture capture-state))))
+       (ck "graph ID follows slot plus serial" (= (g/Outcome-value same) 1))
+       (ck "session closes parent before child" (and (g/Session-closed (session close))
+          (equal (called close 'graph-destroy) (list (car (g/graph-handles (session h2) 260))
+                                                   (car (g/graph-handles (session h1) 1)))))))))
+
+;; Close released everything: one drain, one free, only the default stream left.
+(def- closed-clean-p ((q (g/Outcome Mock)) (p int) (streams (list int))) -> bool
+  (let ((m (driver q)))
+    (and (code q "") (= (g/Outcome-cu q) 0) (g/Session-closed (session q)) (not (g/Session-poisoned (session q)))
+      (not (g/capturing-p (session q))) (= (len (Mock-caps m)) 0) (= (len (Mock-raws m)) 0) (= (len (Mock-execs m)) 0)
+      (= (len (Mock-mem m)) 0) (= (len (Mock-events m)) 0) (= (len (Mock-streams m)) 1)
+      (equal (called q 'stream-sync) streams) (equal (called q 'mem-free) (list p))
+      (equal (called q 'stream-destroy) (cdr streams)) (= (len (called q 'session-destroy)) 1))))
+;; Once every stream is idle, one close call runs to its end whatever the
+;; developing capture's end returned.
+(def- close-capture-checks () -> i64
+  (let* ((fx (pinned-capture -1)) (p (car fx)) (base (cdr fx)) (d (default-stream))
+         (side (g/stream-handle (session base) 1)) (xs (list d side)) (fork (fork-side base))
+         (zero (faults (with-driver base (Mock-with-invalid (driver base) t))
+                 (list (make-Fault 'capture-state d 0 7 0) (make-Fault 'capture-state d 0 7 0))))
+         (zero-end (g/graph-end! zero)) (zero-abort (g/graph-abort! zero)) (zero-close (g/session-close! zero))
+         (invalid (g/session-close! (with-driver base (Mock-with-invalid (driver base) t))))
+         (invalid-fork (g/session-close! (with-driver fork (Mock-with-invalid (driver fork) t))))
+         (idle (g/session-close! (fault base 'end-capture d 904 0)))
+         (partial (g/session-close! (fault base 'end-capture d 904 18446744073709551615)))
+         (forked (g/session-close! (fault fork 'end-capture d 904 0)))
+         (no-graph (g/session-close! (fault base 'end-capture d 0 0)))
+         (stuck (g/session-close! (faults fork (list (make-Fault 'end-capture d 904 0 0) (make-Fault 'end-capture side 903 0 0))))))
+    (+ (ck "invalidated origin ID 0 end calls end-capture and returns 901"
+         (and (discarded-p zero-end 901) (equal (called zero-end 'end-capture) (list d))
+           (closed-clean-p (g/session-close! (next zero-end)) p xs)))
+       (ck "invalidated origin ID 0 abort calls end-capture and returns 901"
+         (and (discarded-p zero-abort 901) (equal (called zero-abort 'end-capture) (list d))
+           (closed-clean-p (g/session-close! (next zero-abort)) p xs)))
+       (ck "invalidated origin ID 0 close ends capture with zero leaks"
+         (and (closed-clean-p zero-close p xs) (equal (called zero-close 'end-capture) (list d))))
+       (ck "close with an invalid 901 capture frees everything in one pass" (and (closed-clean-p invalid p xs)
+          (closed-clean-p invalid-fork p xs)))
+       (ck "close with an idle 904 capture frees everything in one pass" (closed-clean-p idle p xs))
+       (ck "close with a 904 partial graph drains, then destroys it" (and (closed-clean-p partial p xs)
+          (equal (called partial 'graph-destroy) '(18446744073709551615))))
+       (ck "close with a 904 fork ends the fork and frees everything" (and (closed-clean-p forked p xs)
+          (equal (called forked 'end-capture) xs)))
+       (ck "close with an ended capture and no graph frees everything" (closed-clean-p no-graph p xs))
+       (ck "close with a fork still in capture frees nothing" (and (code stuck "ERR_SESSION_POISONED")
+          (= (g/Outcome-cu stuck) 904) (g/Session-capture-stuck (session stuck)) (not (g/Session-closed (session stuck)))
+          (null (called stuck 'stream-sync)) (null (called stuck 'mem-free)))))))
+
+;; Fork to stream 1, record event 2 there, optionally launch one more kernel on
+;; it outside this module, then wait for event 2 on the origin.
+(def- recorded-fork ((late bool)) -> (pair int (g/Outcome Mock))
+  (let* ((a (g/buffer-alloc! (start) 64)) (p (g/Outcome-value a)) (b (ok (g/stream-create! (ok a) 0)))
+         (c (ok (g/event-create! (ok (g/event-create! b 0)) 2))) (d (ok (g/capture-buffer! (ok (g/graph-begin! c -1)) p)))
+         (e (ok (g/event-record! (fork-side d) 2 1))) (side (g/stream-handle (session e) 1))
+         (f (if late (with-driver e (enqueue (driver e) side 0)) e)))
+    (cons p (ok (g/stream-wait-event! f 0 2)))))
+;; The driver itself reports 904 here: no fault is scripted for the first check.
+(def- forgotten-fork-checks () -> i64
+  (let* ((joined (g/graph-end! (cdr (recorded-fork nil)))) (fx (recorded-fork t)) (p (car fx)) (base (cdr fx))
+         (d (default-stream)) (side (g/stream-handle (session base) 1)) (xs (list d side)) (q (g/graph-end! base))
+         (again (build-graph (next q) p 0)) (run (g/graph-replay! (ok again) (g/Outcome-value again) t 1))
+         (one 18446744073709551615) (two 18446744073709551614)
+         (both (list (make-Fault 'end-capture d 904 one 0) (make-Fault 'end-capture side 904 two 0)))
+         (partial (g/graph-end! (faults base both)))
+         (kept (g/graph-end! (faults base (append both (list (make-Fault 'graph-destroy two 704 0 0))))))
+         (foreign (g/graph-end! (faults base (list (make-Fault 'end-capture d 904 0 0) (make-Fault 'capture-state side 0 3 1))))))
+    (+ (ck "the same fork without late work ends cleanly" (and (code joined "") (equal (called joined 'end-capture) (list d))))
+       (ck "forgotten fork 904 is ended on the fork and stays recoverable" (and (discarded-p q 904)
+          (equal (called q 'end-capture) xs) (null (called q 'event-record)) (= (len (Mock-caps (driver q))) 0)
+          (free-unpinned-p q p)))
+       (ck "session captures, replays and closes after a forgotten fork 904" (and (code again "") (code run "")
+          (= (len (called run 'graph-launch)) 1) (closed-clean-p (g/session-close! (ok run)) p xs)))
+       (ck "graphs returned by both ends are destroyed only after the drain" (and (discarded-p partial 904)
+          (equal (called partial 'stream-sync) xs) (equal (called partial 'graph-destroy) (list two one)) (free-unpinned-p partial p)))
+       (ck "a fork graph that fails to destroy keeps every remaining handle" (and (code kept "ERR_CUDA")
+          (g/Session-poisoned (session kept)) (= (len (Mock-raws (driver kept))) 2) (g/buffer-live-p (session kept) p)
+          (= (car (g/graph-handles (session kept) 1)) one)
+          (map-has (Mock-raws (driver kept)) one) (map-has (Mock-raws (driver kept)) two)
+          (equal (called kept 'graph-destroy) (list two))
+          (null (trace (g/session-close! (next kept))))))
+       (ck "a 904 never ends an active capture with another ID" (and (code foreign "ERR_SESSION_POISONED")
+          (equal (called foreign 'end-capture) (list d)) (g/Session-capture-stuck (session foreign)))))))
+
+;; Keep strict mock failures inside the named assertion boundary, so a duplicate
+;; destroy or a destroy without a drain is a semantic failure, not a test crash.
+(def- ck-cleanup ((name str) (f (fn () bool !pure))) -> i64 !try
+  (match (rio/try-result f)
+    ((r/Ok pass) (ck name pass))
+    ((r/Err msg) (error (cat "cuda_streams_graphs_test: " name ": " msg)))))
+;; Two joined forks each advance outside this API after their recorded join.
+;; The independent DAG, not a scripted origin result, discovers both late tails.
+(def- forgotten-two () -> (g/Outcome Mock)
+  (let* ((a (ok (g/stream-create! (ok (g/stream-create! (start) 0)) 0)))
+         (b (ok (g/event-create! (ok (g/event-create! a 0)) 2)))
+         (c (ok (g/graph-begin! b -1))) (d (fork-side c))
+         (e (ok (g/stream-wait-event! d 2 1)))
+         (f (ok (g/stream-wait-event! (ok (g/event-record! e 2 1)) 0 2)))
+         (h (ok (g/stream-wait-event! (ok (g/event-record! f 2 2)) 0 2)))
+         (one (g/stream-handle (session h) 1)) (two (g/stream-handle (session h) 2)))
+    (with-driver h (enqueue (enqueue (driver h) one 0) two 0))))
+;; A fork changes its reported ID/status only after the origin returned 904.
+;; One ordinary post-end probe discovers it before end-forks! sees the script.
+(def- foreign-end-p ((status int)) -> bool
+  (let* ((base (cdr (recorded-fork t))) (d (default-stream)) (side (g/stream-handle (session base) 1))
+         (q (g/graph-end! (faults base (list (make-Fault 'end-capture d 904 0 0)
+                                            (make-Fault 'capture-state side 0 status 1))))))
+    (and (code q "ERR_SESSION_POISONED") (g/Session-capture-stuck (session q))
+      (equal (called q 'end-capture) (list d)) (null (called q 'graph-destroy)))))
+;; A forgotten fork must end for INVALIDATED with any ID or ACTIVE with our ID.
+;; The origin's independent DAG detects late work and leaves the fork behind.
+(def- recovered-end-p ((status int)) -> bool
+  (let* ((fx (recorded-fork t)) (p (car fx)) (base (cdr fx)) (d (default-stream))
+         (side (g/stream-handle (session base) 1)) (xs (list d side))
+         (q (g/graph-end! (faults base (list (make-Fault 'end-capture d 904 0 0)
+                                            (make-Fault 'capture-state side 0 status 1))))))
+    (and (discarded-p q 904) (equal (called q 'end-capture) xs) (= (len (Mock-caps (driver q))) 0)
+      (closed-clean-p (g/session-close! (next q)) p xs))))
+;; Check ownership and destruction through the strict independent driver, not
+;; just the public graph ID. An invalid handle must never reach graph-destroy.
+(def- partial-end-p ((origin int) (fork int)) -> bool
+  (let* ((base (cdr (recorded-fork t))) (d (default-stream)) (side (g/stream-handle (session base) 1))
+         (q (g/graph-end! (faults base (list (make-Fault 'end-capture d 904 origin 0)
+                                            (make-Fault 'end-capture side 904 fork 0)))))
+         (expected (if (= origin 0) nil (list origin))))
+    (and (discarded-p q 904) (equal (called q 'end-capture) (list d side))
+      (equal (called q 'graph-destroy) expected))))
+;; Each regression names the cleanup invariant it kills. The two-fork cases
+;; cannot pass if cleanup stops after ending the first leftover stream.
+(def- fork-cleanup-checks () -> i64 !try
+  (+ (ck "904 refuses foreign ACTIVE fork" (foreign-end-p 3))
+     (ck "904 ends INVALIDATED fork with ID 99" (recovered-end-p 4))
+     (ck "904 ends INVALIDATED forgotten fork with ID 0" (recovered-end-p 7))
+     (ck "904 ends ACTIVE fork with our ID" (recovered-end-p 1))
+     (ck "904 refuses foreign unknown-state fork" (foreign-end-p 5))
+     (ck "904 refuses own unknown-state fork" (foreign-end-p 6))
+     (ck "904 ends every leftover fork"
+       (let* ((base (forgotten-two)) (d (default-stream)) (one (g/stream-handle (session base) 1))
+              (two (g/stream-handle (session base) 2)) (q (g/graph-end! base)))
+         (and (discarded-p q 904) (equal (called q 'end-capture) (list d one two)))))
+     (ck "901 still ends every leftover fork"
+       (let* ((base (forgotten-two)) (d (default-stream)) (one (g/stream-handle (session base) 1))
+              (two (g/stream-handle (session base) 2)) (q (g/graph-end! (fault base 'end-capture d 901 0))))
+         (and (discarded-p q 901) (equal (called q 'end-capture) (list d one two)))))
+     (ck-cleanup "fork raw alias of origin destroyed exactly once"
+       (lambda () -> bool (partial-end-p 18446744073709551615 18446744073709551615)))
+     (ck-cleanup "negative fork graph is never stored or destroyed"
+       (lambda () -> bool (partial-end-p 0 -1)))
+     (ck-cleanup "overflow fork graph is never stored or destroyed"
+       (lambda () -> bool (partial-end-p 0 18446744073709551616)))
+     (ck-cleanup "two fork raw aliases destroyed exactly once"
+       (lambda () -> bool
+         (let* ((base (forgotten-two)) (d (default-stream)) (one (g/stream-handle (session base) 1))
+                (two (g/stream-handle (session base) 2)) (raw 18446744073709551615)
+                (q (g/graph-end! (faults base (list (make-Fault 'end-capture d 904 0 0)
+                       (make-Fault 'end-capture one 904 raw 0) (make-Fault 'end-capture two 904 raw 0))))))
+           (and (discarded-p q 904) (equal (called q 'end-capture) (list d one two))
+             (equal (called q 'graph-destroy) (list raw))))))
+     (ck-cleanup "fork-only partial graphs drain before destroy"
+       (lambda () -> bool
+         (let* ((base (forgotten-two)) (d (default-stream)) (one (g/stream-handle (session base) 1))
+                (two (g/stream-handle (session base) 2)) (xs (list d one two))
+                (a 18446744073709551615) (b 18446744073709551614)
+                (dirty (pending (pending (pending base d) one) two))
+                (q (g/graph-end! (faults dirty (list (make-Fault 'end-capture d 904 0 0)
+                       (make-Fault 'end-capture one 904 a 0) (make-Fault 'end-capture two 904 b 0))))))
+           (and (discarded-p q 904) (equal (called q 'stream-sync) xs)
+             (equal (called q 'graph-destroy) (list b a))
+             (equal (trace q) '(capture-state capture-state capture-state end-capture
+               capture-state capture-state capture-state capture-state end-capture capture-state end-capture
+               capture-state capture-state capture-state capture-state capture-state capture-state
+               stream-sync stream-sync stream-sync graph-destroy graph-destroy))))))))
+
+;; A begin needs a confirmed ACTIVE capture, and a failed rejoin leaves the
+;; capture's dependencies unknown, so both quarantine the session.
+(def- quarantine-checks () -> i64
+  (let* ((s (start)) (none (g/graph-begin! (faults s (list (make-Fault 'capture-state -1 0 0 1))) -1))
+         (bad (g/graph-begin! (faults s (list (make-Fault 'capture-state -1 0 2 1))) -1))
+         (fork (fork-side (fork-fixture))) (record (g/graph-abort! (fault fork 'event-record -1 704 0)))
+         (wait (g/graph-abort! (fault fork 'stream-wait-event -1 704 0))))
+    (+ (ck "begin refuses a capture that is not active" (and (code none "ERR_SESSION_POISONED")
+          (g/Session-capture-stuck (session none)) (null (trace (g/graph-end! (next none))))
+          (code bad "ERR_SESSION_POISONED") (g/Session-capture-stuck (session bad))))
+       (ck "failed rejoin record quarantines before end" (and (code record "ERR_SESSION_POISONED") (= (g/Outcome-cu record) 704)
+          (g/Session-capture-stuck (session record)) (null (called record 'stream-wait-event)) (null (called record 'end-capture))))
+       (ck "failed rejoin wait quarantines before end" (and (code wait "ERR_SESSION_POISONED") (= (g/Outcome-cu wait) 704)
+          (g/Session-capture-stuck (session wait)) (null (called wait 'end-capture)))))))
+
+;; Selector, borrow and handle ownership across the stream table.
+(def- stream-ownership-checks () -> i64
+  (let* ((s (start)) (p 18446744073709551615) (w 18446744073709551613) (d (default-stream)) (l (lend (lend s p) w))
+         (busy (with-driver l (Mock-with-caps (driver l) (put (map) p 99))))
+         (adopt (g/stream-adopt! busy p)) (watch (g/stream-watch! busy p))
+         (one (ok (g/stream-create! l 0))) (h (g/stream-handle (session one) 1))
+         (lost (g/stream-free! (fault one 'stream-destroy h 704 0) 1)) (retry (g/stream-free! (next lost) 1))
+         (half (g/session-close! (fault one 'stream-destroy h 704 0)))
+         (saved (ok (g/stream-adopt! (ok (g/stream-set! one 1)) p))) (freed (g/stream-free! saved 1)) (own (g/stream-free! (ok (g/stream-adopt! one h)) 1))
+         (two (ok (g/stream-watch! (ok (g/stream-watch! l p)) w))) (left (ok (g/stream-unwatch! two p)))
+         (comm (ok (g/stream-set! (ok (g/stream-set! l -1)) 0)))
+         (c (g/stream-handle (session comm) -1)) (closed (g/session-close! comm)))
+    (+ (ck "adopting a stream in a foreign capture is refused before bind" (and (code adopt "ERR_CAPTURE")
+          (equal (called adopt 'capture-state) (list d p)) (null (called adopt 'stream-bind)) (= (g/active-stream (session adopt)) d)))
+       (ck "watching a stream in a foreign capture is refused" (and (code watch "ERR_CAPTURE")
+          (equal (called watch 'capture-state) (list d p)) (code (g/stream-unwatch! (next watch) p) "ERR_INVALID_ARG")))
+       (ck "failed stream free keeps the handle for a retry" (and (code lost "ERR_CUDA") (= (g/stream-handle (session lost) 1) h)
+          (code retry "") (equal (called retry 'stream-destroy) (list h)) (= (g/stream-handle (session retry) 1) 0)))
+       (ck "failed stream destroy in close keeps the handle for a retry" (and (code half "ERR_CUDA")
+          (not (g/Session-closed (session half))) (= (g/stream-handle (session half) 1) h) (null (called half 'session-destroy))
+          (let ((done (g/session-close! (next half)))) (and (g/Session-closed (session done)) (equal (called done 'stream-destroy) (list h))))))
+       (ck "freeing the saved stream under adoption resets the selector" (and (code freed "") (= (g/active-sid (session freed)) 0)
+          (= (g/active-stream (session freed)) p) (null (called freed 'stream-bind)) (let ((back (g/stream-release! (next freed)))) (and (code back "") (= (g/active-stream (session back)) d)))))
+       (ck "an adopted pool stream cannot be freed" (and (code own "ERR_INVALID_ARG") (null (trace own))))
+       (ck "unwatching one stream keeps draining the other" (and (code (g/stream-unwatch! left w) "") (let ((drained (g/module-unload! (pending left w) (high)))) (and (code drained "") (equal (called drained 'stream-sync) (list w d))))))
+       (ck "close destroys comm and keeps lent streams" (and (g/Session-closed (session closed)) (> c 0)
+          (equal (called closed 'stream-destroy) (list c)) (not (has-stream (driver closed) c))
+          (has-stream (driver closed) p) (has-stream (driver closed) w))))))
+
+;; Graph, buffer and event references, and the one recoverable factory error.
+(def- reference-checks () -> i64
+  (let* ((live (ok (build-graph (start) 0 0))) (unload (g/module-unload! live (high)))
+         (a (g/buffer-alloc! (start) 64)) (p (g/Outcome-value a)) (gone (ok (g/buffer-free! (ok a) p)))
+         (stale (g/capture-buffer! (ok (g/graph-begin! gone -1)) p))
+         (inner (g/capture-buffer! (ok (g/graph-begin! (ok a) -1)) (+ p 8)))
+         (side (ok (g/stream-create! (start) 0))) (ev (Mock-next (driver side)))
+         (rejoin (ok (g/graph-end! (ok (g/graph-begin! side -1))))) (twice (g/event-create! (fault rejoin 'event-create -1 0 ev) 2))
+         (oom (g/buffer-alloc! (fault (start) 'mem-alloc -1 2 0) 64)))
+    (+ (ck "module stays loaded while a graph is live" (and (code unload "ERR_INVALID_ARG") (null (trace unload))
+          (code (g/module-unload! (ok (g/graph-destroy! live 1)) (high)) "")))
+       (ck "capture refuses a freed buffer or an interior pointer" (and (code stale "ERR_STALE_HANDLE") (code inner "ERR_STALE_HANDLE")
+          (null (trace stale)) (null (trace inner))))
+       (ck "the rejoin event is never handed out as a user event" (and (map-has (Mock-events (driver rejoin)) ev)
+          (code twice "ERR_CUDA") (g/Session-poisoned (session twice)) (= (g/event-handle (session twice) 1) 0)))
+       (ck "allocation failure 2 reports ERR_OOM and is recoverable" (and (code oom "ERR_OOM") (= (g/Outcome-cu oom) 2)
+          (not (g/Session-poisoned (session oom))) (code (g/buffer-alloc! (next oom) 64) ""))))))
+
+;; Slot k has its own base and a size between 1 and 61, so a node that takes
+;; another node's end is visible.
+(def- slot-base ((k int)) -> int (+ (high) (* 64 k)))
+(def- slot-end ((base int)) -> int (+ base (+ 1 (mod (* 7 (/ (- base (high)) 64)) 61))))
+(def- put-slot ((o (g/Outcome Mock)) (k int)) -> (g/Outcome Mock)
+  (let ((b (slot-base k))) (ok (alloc-at o b (- (slot-end b) b)))))
+(def- put-slots ((o (g/Outcome Mock)) (ks (list int))) -> (g/Outcome Mock)
+  (if (null ks) o (put-slots (put-slot o (car ks)) (cdr ks))))
+;; Height of a subtree with ordered exact ranges, correct heights and AVL
+;; balance, or -1 if any of these fails.
+(def- tree-height ((tree (? g/BufferRange)) (from int) (to int)) -> i64
+  (if (null tree) 0
+    (let* ((b (g/BufferRange-base tree)) (e (g/BufferRange-end tree)) (h (g/BufferRange-height tree))
+           (l (tree-height (g/BufferRange-left tree) from b)) (r (tree-height (g/BufferRange-right tree) e to)))
+      (if (and (<= from b) (= e (slot-end b)) (<= e to) (fx>= l 0) (fx>= r 0) (fx<= (fx- l r) 1) (fx<= (fx- r l) 1)
+               (fx= h (fx+ 1 (if (fx> l r) l r)))) h -1))))
+(def- index-height ((o (g/Outcome Mock))) -> i64
+  (tree-height (g/Session-buffers (session o)) 0 18446744073709551616))
+(def- root-is ((o (g/Outcome Mock)) (k int)) -> bool
+  (let ((r (g/Session-buffers (session o)))) (and r (= (g/BufferRange-base r) (slot-base k)))))
+;; Check the whole index after every step of a mixed insertion or removal.
+(def- walk-slots ((o (g/Outcome Mock)) (i i64) (stride i64) (free bool)) -> (g/Outcome Mock)
+  (if (fx= i 257) o
+    (let* ((k (mod (fx* i stride) 257)) (r (if free (ok (g/buffer-free! o (slot-base k))) (put-slot o k))))
+      (if (fx< (index-height r) 0) (error (cat "cuda_streams_graphs_test: index invariant broken at slot " (str k)))
+        (walk-slots r (fx+ i 1) stride free)))))
+(def- tree-checks () -> i64
+  (let* ((s (start)) (rl (put-slots s '(1 3 2))) (lr (put-slots s '(3 1 2)))
+         (rl-deep (put-slots s '(2 1 6 4 7 5))) (lr-deep (put-slots s '(6 2 7 1 4 3)))
+         (full (put-slots s '(4 2 6 5 7))) (cut (ok (g/buffer-free! full (slot-base 4)))) (n (slot-base 5))
+         (three (put-slots s '(4 2 6))) (closed (g/session-close! three)))
+    (+ (ck "right-left double rotation" (and (root-is rl 2) (fx= (index-height rl) 2) (root-is rl-deep 4) (fx= (index-height rl-deep) 3)))
+       (ck "left-right double rotation" (and (root-is lr 2) (fx= (index-height lr) 2) (root-is lr-deep 4) (fx= (index-height lr-deep) 3)))
+       (ck "removing a node with two children keeps its successor's exact end" (and (root-is cut 5) (fx= (index-height cut) 3)
+          (overlap-rejected-p cut (- (slot-end n) 1) 1 n) (code (alloc-at cut (slot-end n) 1) "")))
+       (ck "close frees both subtrees of the buffer index" (and (g/Session-closed (session closed))
+          (equal (called closed 'mem-free) (list (slot-base 2) (slot-base 4) (slot-base 6)))))
+       (ck "257 mixed insertions and removals keep every index invariant" (let* ((mixed (walk-slots s 0 79 nil)) (empty (walk-slots mixed 0 83 t))) (and (= (len (Mock-mem (driver mixed))) 257) (fx<= (index-height mixed) 10) (null (g/Session-buffers (session empty)))))))))
+
+;; Standalone ELF and alien-run use the same assertions and count.
+(def main () -> i64 (!io !try)
+  (+ (stream-checks) (borrowed-checks) (limit-checks) (event-checks) (graph-checks)
+     (termination-checks) (capture-error-checks) (isolation-checks) (failed-cleanup-checks)
+     (pointer-checks) (index-checks) (buffer-scale-checks)
+     (fatal-checks '(3 4 46 201 214 700 709 710 714 715 716 717 718 719 803 810 911) 0)
+     (recoverable-checks) (drain-checks) (external-checks) (pin-checks) (stuck-checks) (driver-contract-checks)
+     (close-capture-checks) (fork-cleanup-checks) (forgotten-fork-checks) (quarantine-checks) (stream-ownership-checks) (reference-checks) (tree-checks)))
+
+;; Emit the actual executed check count and fail via the test assertion itself.
+(def xa-cli-main () (!io !try)
+  (print (cat "CUDA_STREAMS_GRAPHS_TEST_PASS checks=" (str (main)))))

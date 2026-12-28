@@ -1,0 +1,148 @@
+;;; Static stream/event/graph RPC routing. Callers pass the verb and already
+;;; tokenized arguments, without the wire's version and request ID.
+
+(module cuda_streams_graphs_wire
+  (import cuda_streams_graphs :as cg)
+  (import str :as s)
+  (export verb-tag-register! streams-graph-verbs dispatch! elapsed-text
+          WireReply WireReply-status WireReply-payload WireReply-outcome)
+
+  ;; The registry contains data only: no handler or effectful closure.
+  (struct Verb (tag sym) (min i64) (max i64))
+  ;; 0 is not handled, 1 success, -1 failure. Outcome carries driver and session
+  ;; state even if this call reported a wire error.
+  (struct (WireReply d) (status i64) (payload str) (outcome (cg/Outcome d)))
+
+  ;; A static registration cannot overwrite a name owned by another subsystem.
+  (def verb-tag-register! ((m (map str Verb)) (name str) (tag sym) (min i64) (max i64)) -> (map str Verb)
+    (if (map-has m name) (error (cat "duplicate CUDA stream/graph verb: " name))
+      (put m name (make-Verb tag min max))))
+  ;; Register a set of spellings for one static dispatch tag.
+  (def- aliases ((m (map str Verb)) (names (list str)) (tag sym) (min i64) (max i64)) -> (map str Verb)
+    (if (null names) m
+      (aliases (verb-tag-register! m (car names) tag min max) (cdr names) tag min max)))
+  ;; Install the native command names as aliases, including the combined
+  ;; CGRAPH_END (capture + instantiate) and CGRAPH_RUN_MANY (repeated replay).
+  (def streams-graph-verbs ((m (map str Verb))) -> (map str Verb)
+    (->> m
+      (reg '("CUDA_STREAM_CREATE" "STREAM_CREATE") 'create-stream 0 1)
+      (reg '("CUDA_STREAM_SET" "STREAM_SET") 'set 1 1)
+      (reg '("CUDA_STREAM_CAP_SET" "STREAM_CAP_SET") 'cap-set 1 1)
+      (reg '("CUDA_STREAM_GET" "STREAM_GET") 'get 0 0)
+      (reg '("CUDA_STREAM_SYNC" "STREAM_SYNC") 'sync-stream 1 1)
+      (reg '("CUDA_STREAM_FREE" "CUDA_STREAM_DESTROY" "STREAM_FREE") 'free-stream 1 1)
+      (reg '("CUDA_STREAM_ADOPT") 'adopt 1 1)
+      (reg '("CUDA_STREAM_RELEASE") 'release 0 0)
+      (reg '("CUDA_EVENT_CREATE" "EVENT_CREATE") 'create-event 0 1)
+      (reg '("CUDA_EVENT_RECORD" "EVENT_RECORD") 'record 2 2)
+      (reg '("CUDA_STREAM_WAIT_EVENT" "CUDA_EVENT_WAIT" "STREAM_WAIT_EVENT") 'wait 2 2)
+      (reg '("CUDA_EVENT_SYNC" "EVENT_SYNC") 'sync-event 1 1)
+      (reg '("CUDA_EVENT_ELAPSED_MS" "EVENT_ELAPSED_MS") 'elapsed 2 2)
+      (reg '("CUDA_EVENT_FREE" "CUDA_EVENT_DESTROY" "EVENT_FREE") 'free-event 1 1)
+      (reg '("CUDA_GRAPH_BEGIN" "CGRAPH_BEGIN") 'begin 0 1)
+      (reg '("CUDA_GRAPH_END") 'end 0 0)
+      (reg '("CGRAPH_END") 'end-and-instantiate 0 0)
+      (reg '("CUDA_GRAPH_ABORT" "CGRAPH_ABORT") 'abort 0 0)
+      (reg '("CUDA_GRAPH_INSTANTIATE") 'instantiate 1 1)
+      (reg '("CUDA_GRAPH_REPLAY" "CUDA_GRAPH_RUN" "CUDA_GRAPH_RUN_MANY" "CUDA_GRAPH_LAUNCH"
+             "CGRAPH_RUN" "CGRAPH_RUN_MANY") 'replay 1 3)
+      (reg '("CUDA_GRAPH_DESTROY" "CUDA_GRAPH_FREE" "CGRAPH_FREE") 'destroy 1 1)))
+  ;; Adapter for last-argument threading of the registry.
+  (def- reg ((names (list str)) (tag sym) (min i64) (max i64) (m (map str Verb))) -> (map str Verb)
+    (aliases m names tag min max))
+
+  ;; Match the native i32 token size and range; adoption alone takes raw u64.
+  (def- parse-arg ((token str) (wide bool)) -> (? int)
+    (if (> (len token) (if wide 20 32)) nil
+      (let ((n (if wide (s/parse-uint token) (s/parse-int-strict token))))
+        (if (and (integerp n) (if wide (< n 18446744073709551616) (and (>= n -2147483648) (<= n 2147483647)))) n nil))))
+  ;; Missing optional arguments take defaults; malformed arguments stay nil.
+  (def- arg ((xs (list str)) (default int) (wide bool)) -> (? int)
+    (if (null xs) default (parse-arg (car xs) wide)))
+  ;; Scale an exact IEEE binary significand in powers of two without fixnum overflow.
+  (def- shift ((n int) (e i64)) -> int
+    (if (fx> e 52) (shift (* n 4503599627370496) (fx- e 52)) (* n (fxshl 1 e))))
+  ;; C's default %.6f uses round-to-nearest-even; avoid another float rounding
+  ;; after the driver has already widened the hardware's f32 milliseconds.
+  (def elapsed-text ((ms f64)) -> str
+    (let* ((raw (f64->bits ms)) (neg (not (u64= 0 (u64-shr raw 63))))
+           (e0 (u64->i64 (u64-and 2047 (u64-shr raw 52))))
+           (e (if (fixnump e0) e0 0)) (f (u64->i64 (u64-and raw 4503599627370495)))
+           (sign (if neg "-" "")))
+      (if (fx= e 2047) (cat sign (if (= f 0) "inf" "nan"))
+        (let* ((n (* 1000000 (if (fx= e 0) f (+ f 4503599627370496))))
+               (p (fx- (if (fx= e 0) 1 e) 1075))
+               (q (if (fx>= p 0) (shift n p) (round-even n (shift 1 (fx- 0 p)))))
+               (frac (str (mod q 1000000))))
+          (cat sign (str (/ q 1000000)) "." (sub "000000" 0 (fx- 6 (len frac))) frac)))))
+  ;; Round one exact nonnegative quotient to nearest, ties to even.
+  (def- round-even ((n int) (d int)) -> int
+    (let* ((q (/ n d)) (r (* 2 (mod n d))))
+      (if (or (> r d) (and (= r d) (= (mod q 2) 1))) (+ 1 q) q)))
+  ;; Timing and explicit sync are rejected by the native capture classifier
+  ;; before arity parsing. Other verbs validate their tokens before state.
+  (def- capture-early-p ((tag sym)) -> bool (or (eq tag 'sync-stream) (eq tag 'sync-event) (eq tag 'elapsed)))
+  ;; Wire dispatch uses static tags and exact arguments, not stored functions.
+  (def- (invoke! d !e :where (cg/CudaStreamsDriver d !e))
+    ((o (cg/Outcome d)) (tag sym) (a int) (b int) (c int)) -> (cg/Outcome d) !e
+    (case tag
+      ((create-stream) (cg/stream-create! o a))
+      ((set) (cg/stream-set! o a))
+      ((cap-set) (cg/stream-cap-set! o a))
+      ((get) o)
+      ((sync-stream) (cg/stream-sync! o a))
+      ((free-stream) (cg/stream-free! o a))
+      ((adopt) (cg/stream-adopt! o a))
+      ((release) (cg/stream-release! o))
+      ((create-event) (cg/event-create! o a))
+      ((record) (cg/event-record! o a b))
+      ((wait) (cg/stream-wait-event! o a b))
+      ((sync-event) (cg/event-sync! o a))
+      ((elapsed) (cg/event-elapsed! o a b))
+      ((free-event) (cg/event-free! o a))
+      ((begin) (cg/graph-begin! o a))
+      ((end) (cg/graph-end! o))
+      ((end-and-instantiate)
+       (let ((q (cg/graph-end! o)))
+         (if (equal (cg/Outcome-code q) "")
+           (cg/graph-instantiate! (cg/outcome-new (cg/Outcome-session q) (cg/Outcome-driver q)) (cg/Outcome-value q)) q)))
+      ((abort) (cg/graph-abort! o))
+      ((instantiate) (cg/graph-instantiate! o a))
+      ((replay) (cg/graph-replay! o a (= b 1) c))
+      ((destroy) (cg/graph-destroy! o a))
+      (else (cg/refuse o "ERR_INTERNAL"))))
+  ;; The wire only exposes payloads on success; mutating verbs without a
+  ;; result return an empty payload.
+  (def- (respond d) ((o (cg/Outcome d)) (tag sym)) -> (WireReply d)
+    (if (not (equal (cg/Outcome-code o) "")) (make-WireReply -1 "" o)
+      (make-WireReply 1
+        (case tag
+          ((get) (str (cg/active-sid (cg/Outcome-session o))))
+          ((create-stream create-event end end-and-instantiate) (str (cg/Outcome-value o)))
+          ((elapsed) (elapsed-text (cg/Outcome-ms o)))
+          (else "")) o)))
+  ;; Parse before effectful dispatch. Validating sync and repeat separately
+  ;; preserves the distinction between a malformed token and invalid repeat.
+  (def- (parse-dispatch! d !e :where (cg/CudaStreamsDriver d !e))
+    ((o (cg/Outcome d)) (v Verb) (xs (list str))) -> (WireReply d) !e
+    (let* ((tag (Verb-tag v)) (n (len xs)) (state (cg/Outcome-session o))
+           (rest (if (null xs) nil (cdr xs))) (last (if (null rest) nil (cdr rest))))
+      (cond
+        ((or (cg/Session-poisoned state) (cg/Session-capture-stuck state))
+         (respond (cg/require-live o) tag))
+        ((and (cg/capturing-p state) (capture-early-p tag)) (respond (cg/refuse o "ERR_INVALID_ARG") tag))
+        ((or (fx< n (Verb-min v)) (fx> n (Verb-max v))) (respond (cg/refuse o "ERR_PARSE") tag))
+        (t (let ((a (arg xs (if (eq tag 'begin) -1 0) (eq tag 'adopt)))
+                 (b (arg rest 1 nil)) (c (arg last 1 nil)))
+             (if (and a b c (or (not (eq tag 'begin)) (fx= n 0) (>= a 0))
+                       (or (not (eq tag 'cap-set)) (>= a 0))
+                       (or (not (eq tag 'replay)) (= b 0) (= b 1)))
+               (if (cg/Session-closed state) (respond (cg/refuse o "ERR_NO_CUDA") tag)
+                 (respond (invoke! o tag a b c) tag))
+               (respond (cg/refuse o "ERR_PARSE") tag)))))))
+  ;; Entry for a wire consumer with a pre-registered static verb map.
+  (def (dispatch! d !e :where (cg/CudaStreamsDriver d !e))
+    ((m (map str Verb)) (o (cg/Outcome d)) (name str) (args (list str))) -> (WireReply d) !e
+    (let ((v (get-or m name nil)))
+      (if v (parse-dispatch! o v args) (make-WireReply 0 "" o))))
+)
