@@ -2403,3 +2403,80 @@
              (list t (xa-fev-drop (car args) (nth 1 args)) (fx- f1 (car args)) mem) nil))
           ((equal hn "error") nil)
           (t (xa-fev-bi-map hn args n f1 mem)))))))
+
+;;; ============================================================================
+;;; Direct Host Walker: Binding Forms and Patterns (Continuations 18-24 of xa-umac-fw-co)
+;;; ============================================================================
+
+;; Expand `if-some`/`when-some`/`if-match`/`when-match` in place (mirror of `__xam_ev_bf`): binders scope over the then
+;; branch or body only. A form without a binding list, pattern or scrutinee is returned as is for the compiler to report.
+(def xa-umac-fw-bf (hn hd args lex ctx st kstk)
+  (let ((spec (car args)) (rest (cdr args)) (isif (or (equal hn "if-some") (equal hn "if-match"))))
+    (cond
+      ((null (pairp spec)) (xa-umac-fw-co (cons hd args) ctx st kstk))
+      ((or (equal hn "if-some") (equal hn "when-some"))
+       (let ((single (symbolp (car spec))))
+         (xa-umac-fw-bs (if single (list spec) spec) nil lex (list hd single rest isif lex) ctx st kstk)))
+      ((null (pairp rest)) (xa-umac-fw-co (cons hd args) ctx st kstk))
+      (t (xa-umac-fw-pat spec lex ctx st (xa-cl5 20 hd rest isif lex kstk))))))
+
+;; Expand sequential `if-some`/`when-some` bindings `bs` (mirror of `__xam_ev_bs`), then the branches described by
+;; `form` = `(head single-p rest if-p outer-lex)`.
+(def- xa-umac-fw-bs (bs acc lex form ctx st kstk)
+  (if (null (pairp bs))
+    (let ((spec (xa-rev-prepend acc bs)))
+      (xa-umac-fw-bf-body (list (car form) (if (nth 1 form) (car spec) spec)) (nth 2 form) (nth 3 form) lex (nth 4 form)
+        ctx st kstk))
+    (let ((b (car bs)))
+      (if (and (pairp b) (fx= (xa-ffi-list-len-loop b 0) 2))
+        (xa-umac-fw-ev (nth 1 b) lex 0 ctx st (xa-cl5 18 bs acc lex form kstk))
+        (xa-umac-fw-bs (cdr bs) (cons b acc) lex form ctx st kstk)))))
+
+;; Expand the branches `rest` of a binding form after its expanded prefix `pre`: then branch or body under `blex`, else
+;; expressions of an `if-` form under the outer `lex`.
+(def- xa-umac-fw-bf-body (pre rest isif blex lex ctx st kstk)
+  (if (and isif (pairp rest))
+    (xa-umac-fw-ev (car rest) blex 0 ctx st (xa-cl4 19 pre (cdr rest) lex kstk))
+    (xa-umac-fw-ev-list rest blex ctx st (xa-cl2 1 pre kstk))))
+
+;; Expand the default expressions of `record` fields nested anywhere in pattern `p` (mirror of `__xam_pd`).
+(def xa-umac-fw-pat (p lex ctx st kstk)
+  (let* ((hd (if (pairp p) (car p) nil)) (hs (if (and (pairp p) (symbolp hd)) (str hd) "")) (hn (string-downcase hs)))
+    (cond
+      ((or (null (pairp p)) (equal hn "quote") (equal hs "__xa_vec_lit")) (xa-umac-fw-co p ctx st kstk))
+      ((equal hn "record") (xa-umac-fw-pat-items (cdr p) (list hd) t lex ctx st kstk))
+      ((and (equal hs ":") (fx= (xa-ffi-list-len-loop p 0) 3))
+       (xa-umac-fw-pat (nth 1 p) lex ctx st (xa-cl3 22 (list hd) (cdr (cdr p)) kstk)))
+      (t (xa-umac-fw-pat-items p nil nil lex ctx st kstk)))))
+
+;; Expand sub-patterns `xs`, or `record` fields `(:k p)`, `(:k :opt p)` and `(:k :opt p default)` when `rec` is set
+;; (mirror of `__xam_pd_l` and `__xam_pd_it`).
+(def- xa-umac-fw-pat-items (xs acc rec lex ctx st kstk)
+  (if (null (pairp xs))
+    (xa-umac-fw-co (xa-rev-prepend acc xs) ctx st kstk)
+    (let* ((it (car xs)) (n (if (and rec (pairp it)) (xa-ffi-list-len-loop it 0) 0))
+           (k2 (xa-cl5 23 (cdr xs) acc rec lex kstk)))
+      (cond
+        ((null rec) (xa-umac-fw-pat it lex ctx st k2))
+        ((fx= n 4) (xa-umac-fw-ev (nth 3 it) lex 0 ctx st (xa-cl3 22 (list (nth 2 it) (nth 1 it) (car it)) nil k2)))
+        ((fx= n 3) (xa-umac-fw-pat (nth 2 it) lex ctx st (xa-cl3 22 (list (nth 1 it) (car it)) nil k2)))
+        ((fx= n 2) (xa-umac-fw-pat (nth 1 it) lex ctx st (xa-cl3 22 (list (car it)) nil k2)))
+        (t (xa-umac-fw-pat-items (cdr xs) (cons it acc) rec lex ctx st kstk))))))
+
+;; Resume continuation `fr` of kind `k` >= 18 with expanded value `val`.
+(def xa-umac-fw-bf-co (val fr (k i64) ctx st kstk)
+  (cond
+    ((fx= k 18)
+     (let* ((bs (nth 1 fr)) (b0 (car (car bs))) (x (if (pairp b0) (car b0) b0)) (lex (nth 3 fr)))
+       (xa-umac-fw-bs (cdr bs) (xa-cl2 b0 val (nth 2 fr))
+         (if (and (symbolp x) (not (null x))) (put lex (string-downcase (str x)) t) lex) (nth 4 fr) ctx st kstk)))
+    ((fx= k 19) (xa-umac-fw-ev-list (nth 2 fr) (nth 3 fr) ctx st (xa-cl2 1 (xa-append-fast (nth 1 fr) (list val)) kstk)))
+    ((fx= k 20)
+     (let ((rest (nth 2 fr)) (lex (nth 4 fr)))
+       (xa-umac-fw-ev (car rest) lex 0 ctx st
+         (cons (list 21 (list (nth 1 fr) val) (cdr rest) (nth 3 fr) (xa-umac-fw-pat-lex val lex) lex) kstk))))
+    ((fx= k 21)
+     (xa-umac-fw-bf-body (xa-append-fast (nth 1 fr) (list val)) (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) ctx st kstk))
+    ((fx= k 22) (xa-umac-fw-co (xa-rev-prepend (cons val (nth 1 fr)) (nth 2 fr)) ctx st kstk))
+    ((fx= k 23) (xa-umac-fw-pat-items (nth 1 fr) (cons val (nth 2 fr)) (nth 3 fr) (nth 4 fr) ctx st kstk))
+    (t (xa-umac-fw-match-arm val (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) ctx st kstk))))

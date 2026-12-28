@@ -5372,14 +5372,17 @@ air-m3-selftest: build/alien-compiler build/alien-compiler-selftest build/alien 
 air-m4b-selftest: build/alien-compiler build/alien-compiler-selftest build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_selftest.aln
 
-# Compiler-host regression: >512-form waves reuse one checked image while keeping fresh sandbox limits and state.
+# Compiler-host regressions: >512-form waves reuse one checked image while keeping fresh sandbox limits and state, and
+# macros inside if-some, when-some, if-match, when-match and record patterns need no sandbox image at all.
 .PHONY: test-umac-batch-image
 test-umac-batch-image: build/alien-umac-batch-test
 	build/alien-umac-batch-test --call umac-batch-image-selftest
+	build/alien-umac-batch-test --call umac-binding-forms-selftest
 
-build/alien-umac-batch-test: build/xa_compiler_all.aln tests/compiler/selftest/umac_batch_image_cases.aln $(compiler-prereq) | build
+UMAC_CASES := tests/compiler/selftest/umac_batch_image_cases.aln tests/compiler/selftest/umac_binding_forms_cases.aln
+build/alien-umac-batch-test: build/xa_compiler_all.aln $(UMAC_CASES) $(compiler-prereq) | build
 	@set -eu; tmp=$$(mktemp -d build/.umac-batch.XXXXXX); trap 'rm -rf "$$tmp"' EXIT; \
-	cat build/xa_compiler_all.aln tests/compiler/selftest/umac_batch_image_cases.aln > "$$tmp/all.aln"; \
+	cat build/xa_compiler_all.aln $(UMAC_CASES) > "$$tmp/all.aln"; \
 	$(COMPILER) --call $(if $(filter aarch64 arm64,$(HOST_ARCH)),xa-compile-air-a64-to-elf-packed,xa-compile-air-m4b-elf-packed) --aln-file-arg "$$tmp/all.aln" --out-elf "$$tmp/test" -- --compiler-host; \
 	mv "$$tmp/test" "$@"
 

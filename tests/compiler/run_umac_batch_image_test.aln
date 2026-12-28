@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/compiler/run_umac_batch_image_test.aln -- Make-free compiler-host runner for the per-wave macro image
-;;; reuse regression (`tests/compiler/selftest/umac_batch_image_cases.aln`).
+;;; reuse regression (`tests/compiler/selftest/umac_batch_image_cases.aln`) and the direct expansion of macros inside
+;;; binding forms (`tests/compiler/selftest/umac_binding_forms_cases.aln`).
 ;;; Usage: ./tests/compiler/run_umac_batch_image_test.aln [work-dir]
 
 (import sh :as sh)
@@ -14,12 +15,22 @@
       "xa-compile-air-a64-to-elf-packed"
       "xa-compile-air-m4b-elf-packed")))
 
-;; Compile build/xa_compiler_all.aln + umac_batch_image_cases.aln with build/alien-compiler and run the selftest.
+;; Run the self-tests `names` of `bin` until one fails; returns its exit status.
+(def- run-selftests (bin names) (!io !exec)
+  (if (null names)
+    0
+    (let ((r (sh/exec-cmd (list bin "--call" (car names)) "")))
+      (if (fx> (len (at r 1)) 0) (print (s/rstrip-nl (at r 1))) nil)
+      (if (fx> (len (at r 2)) 0) (print-err (s/rstrip-nl (at r 2))) nil)
+      (if (fx= (at r 0) 0) (run-selftests bin (cdr names)) (at r 0)))))
+
+;; Compile build/xa_compiler_all.aln + both case files with build/alien-compiler and run the self-tests.
 (def- run-in-dir (work) (!io !fs !exec)
   (let* ((all-src (sh/path-join work "umac_batch_all.aln"))
          (out-bin (sh/path-join work "alien-umac-batch-test"))
          (src (cat (read-file "build/xa_compiler_all.aln") "\n"
-                   (read-file "tests/compiler/selftest/umac_batch_image_cases.aln") "\n"))
+                   (read-file "tests/compiler/selftest/umac_batch_image_cases.aln") "\n"
+                   (read-file "tests/compiler/selftest/umac_binding_forms_cases.aln") "\n"))
          (_w (write-file all-src src))
          (cres (sh/exec-cmd
                  (list "build/alien-compiler" "--call" (host-elf-fn)
@@ -30,10 +41,7 @@
         (if (fx> (len (at cres 1)) 0) (print (at cres 1)) nil)
         (if (fx> (len (at cres 2)) 0) (print-err (at cres 2)) nil)
         (at cres 0))
-      (let ((rres (sh/exec-cmd (list out-bin "--call" "umac-batch-image-selftest") "")))
-        (if (fx> (len (at rres 1)) 0) (print (s/rstrip-nl (at rres 1))) nil)
-        (if (fx> (len (at rres 2)) 0) (print-err (s/rstrip-nl (at rres 2))) nil)
-        (at rres 0)))))
+      (run-selftests out-bin '("umac-batch-image-selftest" "umac-binding-forms-selftest")))))
 
 ;; Entry point: reuse an explicit work-dir argument (with or without `--`) or a private auto-cleaned temp dir.
 (def xa-cli-main () (!io !fs !exec !try !dyn)

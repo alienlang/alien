@@ -1,0 +1,59 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; User macros in every position of `if-some`, `when-some`, `if-match` and `when-match`: initializer or scrutinee,
+;; record default, then branch, body and else, nested forms, binders that shadow a macro and generated binders.
+(data opt (some v) (none))
+(defmacro inc (x) `(let ((t# ,x)) (+ t# 1)))
+(defmacro orelse (x d) `(if-some (v# ,x) v# ,d))
+(defmacro unwrap (x d) `(if-match (some v#) ,x v# ,d))
+(defmacro getk (m k) `(when-match (record (,k v#) &open) ,m v#))
+
+;; A private helper named by a macro of the module, under a record pattern whose binder must win over it.
+(module fm (export pick)
+  (def- base () 100)
+  (def- val (x) (* 10 x))
+  (defmacro take (m) `(if-match (record (:a val) &open) ,m (+ val (base)) (val 7)))
+  (def pick (m) (take m)))
+(import fm :as fm)
+
+(def pos (x) (if (> x 0) x nil))
+(def box (x) (if (> x 0) (some x) (none)))
+
+(def some-all (x) (if-some (v (pos (inc x))) (inc (inc v)) (inc 40)))
+(def some-seq (x)
+  (if-some ((a (pos (inc x))) (b (pos (- (inc a) 5)))) (list a (inc b)) (inc 0)))
+(def when-all (x) (when-some (v (pos (inc x))) (inc 0) (inc v)))
+(def match-all (x) (if-match (some v) (box (inc x)) (inc v) (inc 40)))
+(def when-m (x) (when-match (some v) (box (inc x)) (inc 0) (inc v)))
+(def dflt (m)
+  (if-match (record (:a a) (:b :opt b (inc 6))) m (list a (inc b)) (inc 0)))
+(def mdflt (m) (match m ((record (:a a) (:b :opt b (inc 5))) :when (> (inc b) 3) (inc b)) (_ (inc 0))))
+(def host (m) (getk m :h))
+(def nest (x)
+  (if-some
+    (v
+      (when-match (some w) (box (inc x))
+        (if-some (u (pos (- w 3))) (inc u) (inc 90))))
+    (if-match (some q) (box (inc v))
+      (when-some (r (pos (inc q))) (list v q (inc r)))
+      (inc 0))
+    (inc 70)))
+;; The binder `inc` hides the macro in the later initializer and the then branch only.
+(def shadow (f x) (if-some ((inc f) (b (inc x))) (inc b) (inc 5)))
+(def shadow-m (x) (if-match (some inc) (box (inc x)) (list inc) (inc 5)))
+;; Generated binders never capture the caller's.
+(def hyg (v) (list (orelse (pos v) (orelse (pos (- v 5)) v)) (unwrap (box v) (unwrap (box (+ v 1)) v))))
+
+(def main ()
+  (list
+    (list (some-all 1) (some-all -5))
+    (list (some-seq 6) (some-seq 1) (some-seq -1))
+    (list (when-all 1) (when-all -5))
+    (list (match-all 1) (match-all -5))
+    (list (when-m 1) (when-m -5))
+    (list (dflt (map ':a 1)) (dflt (map ':a 1 ':b 2)) (dflt 3))
+    (list (mdflt (map ':a 5)) (mdflt (map ':a 5 ':b 1)))
+    (list (nest 5) (nest 1) (nest -3))
+    (list (shadow (lambda (x) (* 2 x)) 3) (shadow nil 3) (shadow-m 3) (shadow-m -3))
+    (list (hyg 4) (hyg 0) (hyg -7))
+    (list (host (map ':h 9 ':z 1)) (host (map ':z 1)))
+    (list (fm/pick (map ':a 3 ':b 1)) (fm/pick 5))))

@@ -874,7 +874,20 @@
     ((pairp ps) (xa-umac-fw-bind-ps (cdr ps) (xa-umac-fw-bind-one (car ps) lex)))
     (t (xa-umac-fw-bind-one ps lex))))
 
-;; Collect pattern-bound variable names into `lex` (returns `nil` on `record` pattern to fall back to sandbox JIT).
+;; Push the sub-patterns of `record` pattern fields `its` onto `rem`; `(:k)` binds `k` (mirror of `__xam_pat_rec`).
+(def- xa-umac-fw-pat-rec (its rem)
+  (if (null (pairp its))
+    rem
+    (let* ((it (car its)) (n (if (pairp it) (xa-ffi-list-len-loop it 0) 0)))
+      (xa-umac-fw-pat-rec (cdr its)
+        (cond
+          ((and (fx= n 1) (symbolp (car it)))
+           (let ((k (string-downcase (str (car it))))) (cons (sym (if (fx= (string-find k ":" 0) 0) (sub k 1 (len k)) k)) rem)))
+          ((fx= n 2) (cons (nth 1 it) rem))
+          ((or (fx= n 3) (fx= n 4)) (cons (nth 2 it) rem))
+          (t rem))))))
+
+;; Collect pattern-bound variable names into `lex` (mirror of `__xam_pat_lex_l`).
 (def- xa-umac-fw-pat-lex-l (stk lex)
   (if (null stk)
     lex
@@ -889,7 +902,8 @@
            (cond
              ((and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (string-downcase (str hd)) "__xa_vec_lit")))
               (xa-umac-fw-pat-lex-l rem lex))
-             ((and (symbolp hd) (equal (string-downcase (str hd)) "record")) nil)
+             ((and (symbolp hd) (equal (string-downcase (str hd)) "record"))
+              (xa-umac-fw-pat-lex-l (xa-umac-fw-pat-rec (cdr p) rem) lex))
              ((and (symbolp hd) (equal (str hd) ":") (fx= (xa-ffi-list-len-loop p 0) 3))
               (xa-umac-fw-pat-lex-l (cons (nth 1 p) rem) lex))
              (t (xa-umac-fw-pat-lex-l (xa-ffi-push-any (cdr p) rem) lex)))))
@@ -943,7 +957,7 @@
           (xa-cl3 2 2 nil (xa-cl3 0 (nth 1 b) (if isstar nsc osc) (xa-cl2 1 (car b) racc))) (fx+ nb 1) x wk)
         (xa-umac-fmr-bn (cdr bs) osc isstar (xa-umac-fw-bind-one b nsc) (xa-cl2 1 b racc) (fx+ nb 1) x wk)))))
 
-;; Queue reversed `cond`/`case`/`match`/`recv-match` clauses for module-output resolution; returns `nil` on `record` pat.
+;; Queue reversed `cond`/`case`/`match`/`recv-match` clauses for module-output resolution.
 (def- xa-umac-fmr-clr (rcls sc mode wk)
   (if (null rcls)
     wk
@@ -959,11 +973,8 @@
          (xa-umac-fmr-clr (cdr rcls) sc mode
            (xa-cl2 1 (car (car cl)) (xa-cl3 0 (nth 1 (car cl)) sc (xa-cl2 1 (cdr (cdr (car cl))) (cons (list 4) (cons (list 4) (xa-umac-fmr-xs (cdr cl) sc (xa-cl3 2 (xa-ffi-list-len-loop cl 0) nil wk)))))))))
         (t
-         (let ((nsc (xa-umac-fw-pat-lex (car cl) sc)))
-           (if (null nsc)
-             nil
-             (xa-umac-fmr-clr (cdr rcls) sc mode
-               (xa-cl2 1 (car cl) (xa-umac-fmr-xs (cdr cl) nsc (xa-cl3 2 (xa-ffi-list-len-loop cl 0) nil wk)))))))))))
+         (xa-umac-fmr-clr (cdr rcls) sc mode
+           (xa-cl2 1 (car cl) (xa-umac-fmr-xs (cdr cl) (xa-umac-fw-pat-lex (car cl) sc) (xa-cl3 2 (xa-ffi-list-len-loop cl 0) nil wk)))))))))
 
 ;; Queue `if-some`/`when-some` sequential bindings and branches for module-output resolution.
 (def- xa-umac-fmr-sbn (bs osc nsc racc nb rest isif lenx wk)
@@ -996,17 +1007,15 @@
            (xa-umac-fmr-sbn sp sc sc (list (list 1 (car x))) 0 rest isif lx wk))
           (t (xa-cl2 1 x wk)))))))
 
-;; Queue `if-match`/`when-match` onto the module-output resolution stack; returns `nil` on `record` patterns.
+;; Queue `if-match`/`when-match` onto the module-output resolution stack.
 (def- xa-umac-fmr-ifm (x isif sc wk)
   (let ((lx (xa-ffi-list-len-loop x 0)))
     (if (fx< lx 4)
       (xa-cl2 1 x wk)
       (let ((pat (nth 1 x)) (psc (xa-umac-fw-pat-lex (nth 1 x) sc)) (rest (cdr (cdr (cdr x)))))
-        (if (null psc)
-          nil
-          (xa-cl2 1 (car x) (xa-cl2 1 pat (xa-cl3 0 (nth 2 x) sc (if (and isif (pairp rest))
-              (xa-cl3 0 (car rest) psc (xa-umac-fmr-xs (cdr rest) sc (xa-cl3 2 lx nil wk)))
-              (xa-umac-fmr-xs rest psc (xa-cl3 2 lx nil wk)))))))))))
+        (xa-cl2 1 (car x) (xa-cl2 1 pat (xa-cl3 0 (nth 2 x) sc (if (and isif (pairp rest))
+            (xa-cl3 0 (car rest) psc (xa-umac-fmr-xs (cdr rest) sc (xa-cl3 2 lx nil wk)))
+            (xa-umac-fmr-xs rest psc (xa-cl3 2 lx nil wk))))))))))
 
 ;; Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
 (def- xa-umac-fmr-form (x hn sc wk)
@@ -1037,16 +1046,14 @@
     ((or (equal hn "if-match") (equal hn "when-match")) (xa-umac-fmr-ifm x (equal hn "if-match") sc wk))
     ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")) nil)
     ((equal hn "cond")
-     (let ((w1 (xa-umac-fmr-clr (reverse (cdr x)) sc 0 (xa-cl3 2 (xa-ffi-list-len-loop x 0) nil wk))))
-       (if (null w1) nil (xa-cl2 1 (car x) w1))))
+     (xa-cl2 1 (car x) (xa-umac-fmr-clr (reverse (cdr x)) sc 0 (xa-cl3 2 (xa-ffi-list-len-loop x 0) nil wk))))
     ((or (equal hn "case") (equal hn "match"))
      (if (fx>= (xa-ffi-list-len-loop x 0) 2)
-       (let ((w1 (xa-umac-fmr-clr (reverse (cdr (cdr x))) sc (if (equal hn "case") 1 2) (xa-cl3 2 (xa-ffi-list-len-loop x 0) nil wk))))
-         (if (null w1) nil (xa-cl2 1 (car x) (xa-cl3 0 (nth 1 x) sc w1))))
+       (xa-cl2 1 (car x) (xa-cl3 0 (nth 1 x) sc
+           (xa-umac-fmr-clr (reverse (cdr (cdr x))) sc (if (equal hn "case") 1 2) (xa-cl3 2 (xa-ffi-list-len-loop x 0) nil wk))))
        (xa-cl2 1 x wk)))
     ((equal hn "recv-match")
-     (let ((w1 (xa-umac-fmr-clr (reverse (cdr x)) sc 3 (xa-cl3 2 (xa-ffi-list-len-loop x 0) nil wk))))
-       (if (null w1) nil (xa-cl2 1 (car x) w1))))
+     (xa-cl2 1 (car x) (xa-umac-fmr-clr (reverse (cdr x)) sc 3 (xa-cl3 2 (xa-ffi-list-len-loop x 0) nil wk))))
     ((and (equal hn "call-c-fn") (pairp (cdr x)))
      (xa-cl2 1 (car x) (xa-cl2 1 (nth 1 x) (xa-umac-fmr-xs (cdr (cdr x)) sc (xa-cl3 2 (xa-ffi-list-len-loop x 0) nil wk)))))
     ((xa-str-in hn "if" "and" "or" "progn" "values" "with-arena" "__xa_otel_end" "catch-return" "return-val" "future" "->>" "__xa_while" "__xa_setq")

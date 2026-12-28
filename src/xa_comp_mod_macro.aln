@@ -1884,7 +1884,7 @@
         (t (xa-umac-fw-qq-ev hd depth lex ctx st (xa-cl4 13 tl depth lex kstk)))))))
 
 ;; Queue expression list `xs` onto compiled host walker continuation `kstk`.
-(def- xa-umac-fw-ev-list (xs lex ctx st kstk)
+(def xa-umac-fw-ev-list (xs lex ctx st kstk)
   (if (null xs) (xa-umac-fw-co nil ctx st kstk) (xa-umac-fw-ev (car xs) lex 0 ctx st (xa-cl4 0 nil (cdr xs) lex kstk))))
 
 ;; Step through `let`/`let*`/`par-let` binding initializers in the compiled host walker, preserving any improper tail.
@@ -1905,20 +1905,21 @@
           (xa-umac-fw-let-step hd (cons b0 nd) (cdr td) body (xa-umac-fw-bind-one b0 blex) is-st olex ctx st kstk))
          (t (xa-umac-fw-ev-list body blex ctx st (xa-cl2 1 (list hd (xa-rev-prepend nd td)) kstk))))))))
 
-;; Expand one `match`/`recv-match` clause in the compiled host walker; returns `nil` on `record` pattern (fallback).
+;; Expand one `match`/`recv-match` clause in the compiled host walker, `record` pattern defaults first.
 (def- xa-umac-fw-match-cl (cl done rest isrecv lex ctx st kstk)
   (if (or (null (pairp cl)) (fx< (xa-ffi-list-len-loop cl 0) 2))
     (xa-umac-fw-co cl ctx st (xa-cl5 16 done rest isrecv lex kstk))
     (let ((pat (car cl)) (crem (cdr cl)))
       (if (and isrecv (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) ":after") (pairp (cdr pat)))
         (xa-umac-fw-ev (nth 1 pat) lex 0 ctx st (cons (list 10 done rest (car pat) crem isrecv lex) kstk))
-        (let ((nlex (xa-umac-fw-pat-lex pat lex)))
-          (cond
-            ((null nlex) nil)
-            ((and (symbolp (car crem)) (equal (string-downcase (str (car crem))) ":when") (pairp (cdr crem)) (pairp (cdr (cdr crem))))
-             (xa-umac-fw-ev (nth 1 crem) nlex 0 ctx st (cons (list 8 done rest pat (car crem) (cdr (cdr crem)) isrecv lex nlex) kstk)))
-            (t
-             (xa-umac-fw-ev-list crem nlex ctx st (cons (list 9 done rest pat nil isrecv lex) kstk)))))))))
+        (xa-umac-fw-pat pat lex ctx st (cons (list 24 crem done rest isrecv lex) kstk))))))
+
+;; Expand the guard and body of a `match`/`recv-match` clause whose pattern `pat` is already expanded.
+(def xa-umac-fw-match-arm (pat crem done rest isrecv lex ctx st kstk)
+  (let ((nlex (xa-umac-fw-pat-lex pat lex)))
+    (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) ":when") (pairp (cdr crem)) (pairp (cdr (cdr crem))))
+      (xa-umac-fw-ev (nth 1 crem) nlex 0 ctx st (cons (list 8 done rest pat (car crem) (cdr (cdr crem)) isrecv lex nlex) kstk))
+      (xa-umac-fw-ev-list crem nlex ctx st (cons (list 9 done rest pat nil isrecv lex) kstk)))))
 
 ;; Expand one `->>` step in the compiled host walker.
 (def- xa-umac-fw-tstep (tstep done rest lex ctx st kstk)
@@ -1932,7 +1933,7 @@
     (xa-umac-fw-co tstep ctx st (cons (list 12 done rest nil nil lex) kstk))))
 
 ;; Compiled host mirror of `__xam_ev`: expands expressions under lexical scope `lex` and returns `(cons val st)` or `nil`.
-(def- xa-umac-fw-ev (expr lex step ctx st kstk)
+(def xa-umac-fw-ev (expr lex step ctx st kstk)
   (cond
     ((null (pairp expr)) (xa-umac-fw-co expr ctx st kstk))
     ((and (fx= step 0) (null (xa-umac-mentions-fast-spine expr nil (at ctx 6)))) (xa-umac-fw-co expr ctx st kstk))
@@ -1987,13 +1988,14 @@
                 (xa-umac-fw-match-cl (car args) nil (cdr args) t lex ctx st (xa-cl2 1 (list hd) kstk))))
              ((equal hn "->>")
               (if (pairp args) (xa-umac-fw-ev (car args) lex 0 ctx st (xa-cl4 11 hd (cdr args) lex kstk)) (xa-umac-fw-co expr ctx st kstk)))
-             ((and (pairp args) (xa-str-in hn "if-some" "when-some" "if-match" "when-match")) nil)
+             ((and (pairp args) (xa-str-in hn "if-some" "when-some" "if-match" "when-match"))
+              (xa-umac-fw-bf hn hd args lex ctx st kstk))
              ((and (equal hn "call-c-fn") (pairp args))
               (xa-umac-fw-ev-list (cdr args) lex ctx st (xa-cl2 1 (list hd (car args)) kstk)))
              (t (xa-umac-fw-ev-list args lex ctx st (xa-cl2 1 (list hd) kstk))))))))))
 
 ;; Continuation dispatcher mirroring `__xam_co`; returns `(cons val st)` or `nil` on fallback.
-(def- xa-umac-fw-co (val ctx st kstk)
+(def xa-umac-fw-co (val ctx st kstk)
   (if (null kstk)
     (cons val st)
     (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr)))
@@ -2049,6 +2051,7 @@
          (let ((xs (nth 1 fr)))
            (if (null (pairp xs)) (xa-umac-fw-co (cons val xs) ctx st rem)
              (xa-umac-fw-qq-ev (car xs) (nth 2 fr) (nth 3 fr) ctx st (xa-cl4 17 (cdr xs) (nth 2 fr) (nth 3 fr) (xa-cl2 14 val rem))))))
+        ((fx> k 17) (xa-umac-fw-bf-co val fr k ctx st rem))
         (t
          (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr)))
            (if (null td) (xa-umac-fw-co (reverse nd) ctx st rem) (xa-umac-fw-match-cl (car td) nd (cdr td) (nth 3 fr) (nth 4 fr) ctx st rem))))))))

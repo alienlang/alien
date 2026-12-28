@@ -578,10 +578,12 @@
 
   ;; Fixtures as (name source shape Lean-tree values): two generated binders side by side with a caller's name, a chain
   ;; where the inner expansion receives the outer binder, the same chain under if-some, and a top-level macro.
-  ;; The fast expander refuses if-some, so production falls back to the sandboxed walker for the last two.
+  ;; The fast expander refuses a macro whose own body uses `if-some`, so the unused `slow` sends the last two programs
+  ;; to the sandboxed walker.
   (def- fixtures ()
     (let* ((chain (cat "(defmacro inner (x body) `(let ((v# 22)) (list v# ,x ,body)))\n"
                        "(defmacro outer (body) `(let ((v# 11)) (inner v# ,body)))\n"))
+           (slow (cat chain "(defmacro slow (x) (if-some (y x) y nil))\n"))
            (wrap (lambda (macros body) (cat "(module m (export test)\n" macros "(def test () (let ((__mg_7_v 41)) " body
                                          ")))\n(import m :as m)\n(def main () (m/test))\n")))
            (tree '(let ((b 11)) (let ((b 22)) (list ref ref ref))))
@@ -591,9 +593,9 @@
                          "(wrap 11 (wrap 22 __mg_7_v))")
               (funcall in-m '(let ((b 11)) (list ref (let ((b 22)) (list ref ref))))) "nested" 41)
         (list "chain" (funcall wrap chain "(outer __mg_7_v)") (funcall in-m tree) "chain" 41)
-        (list "walker" (funcall wrap chain "(if-some (q (outer __mg_7_v)) q nil)")
+        (list "walker" (funcall wrap slow "(if-some (q (outer __mg_7_v)) q nil)")
               (funcall in-m (list 'if-some (list 'q tree) 'q nil)) "chain" 41)
-        (list "top" (cat chain "(defmacro top (name) `(def ,name () (let ((v# 33)) (if-some (q (outer v#)) q nil))))\n"
+        (list "top" (cat slow "(defmacro top (name) `(def ,name () (let ((v# 33)) (if-some (q (outer v#)) q nil))))\n"
                          "(def keep () '__mg_7_v)\n(top main)\n")
               `((def keep nil '__mg_7_v) (def main nil (let ((b 33)) (if-some (q ,tree) q nil)))) "chain" 33))))
 
