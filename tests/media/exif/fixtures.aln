@@ -4,68 +4,44 @@
   (export chk u16be u16le u32le rep-byte rep-str unhex str->u8 e16 e32 mk-tiff mk-jpeg-seg mk-exif-app1
           mk-solid-jpeg mk-solid-progressive mk-refined-progressive mk-asym-16x8-jpeg mk-vp8x-webp mk-anim-webp mk-nframe-gif
           mk-padded-frame mk-exact-end-frame)
-  (import result :as res)
   (import media_frame :as mf)
+  (import exif.fixtures_mods.bytes :as by)
+  (import exif.fixtures_mods.frames :as fr)
+  (import exif.fixtures_mods.progressive :as pr)
+  (import exif.fixtures_mods.tiff_jpeg :as tj)
+  (import exif.fixtures_mods.webp_gif :as wg)
 
   ;; Appends error label to errs when ok is false.
   (def chk ((ok bool) (msg str) (errs (list str))) -> (list str)
-    (if ok errs (cons msg errs)))
+    (by/chk ok msg errs))
 
   ;; Encodes unsigned 16-bit big-endian integer as 2-byte string.
   (def u16be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+    (by/u16be v))
 
   ;; Encodes unsigned 16-bit little-endian integer as 2-byte string.
   (def u16le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
-
-  ;; Encodes unsigned 24-bit little-endian integer as 3-byte string.
-  (def- u24le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255))
-         (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand (fxshr v 16) 255))))
-
-  ;; Encodes unsigned 32-bit big-endian integer as 4-byte string.
-  (def- u32be ((v i64)) -> str
-    (cat (u16be (fxshr v 16)) (u16be (fxand v 65535))))
+    (by/u16le v))
 
   ;; Encodes unsigned 32-bit little-endian integer as 4-byte string.
   (def u32le ((v i64)) -> str
-    (cat (u16le (fxand v 65535)) (u16le (fxshr v 16))))
+    (by/u32le v))
 
   ;; Repeats byte b exactly n times into a string.
   (def rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
-    (if (fx<= n 0)
-      (strbuf-to-str sb)
-      (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+    (by/rep-byte b n sb))
 
   ;; Repeats string s exactly n times into a string.
   (def rep-str ((s str) (n i64) (sb !strbuf)) -> str
-    (if (fx<= n 0)
-      (strbuf-to-str sb)
-      (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
-
-  ;; Hex nibble value of ASCII byte c.
-  (def- hex-val ((c i64)) -> i64
-    (cond
-      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-      (t (fx- c 55))))
-
-  ;; Decodes a lowercase/uppercase hex string into raw bytes.
-  (def- unhex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((v (fxor (fxshl (hex-val (byte s i)) 4) (hex-val (byte s (fx+ i 1))))))
-        (unhex-go s (fx+ i 2) n (strbuf-push-byte! sb v)))))
+    (by/rep-str s n sb))
 
   ;; Converts hex string s to raw bytes.
   (def unhex ((s str)) -> str
-    (unhex-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+    (by/unhex s))
 
   ;; Copies a str into a fresh u8-vec.
   (def str->u8 ((s str)) -> u8-vec
-    (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+    (by/str->u8 s))
 
   ;; ---------------------------------------------------------------------------
   ;; Synthetic TIFF, JPEG, WebP, and GIF fixture builders
@@ -73,188 +49,56 @@
 
   ;; Encodes 16-bit integer in little-endian (le=t) or big-endian order.
   (def e16 ((v i64) (le bool)) -> str
-    (if le (u16le v) (u16be v)))
+    (by/e16 v le))
 
   ;; Encodes 32-bit integer in little-endian (le=t) or big-endian order.
   (def e32 ((v i64) (le bool)) -> str
-    (if le (u32le v) (u32be v)))
+    (by/e32 v le))
 
   ;; Builds a minimal valid TIFF IFD0 payload with optional 0x0112 orientation tag (0 = absent) and custom IFD0 offset.
   (def mk-tiff ((le bool) (ifd-off i64) (ori i64) (tag-type i64) (tag-cnt i64)) -> str
-    (let* ((hdr (cat (if le "II" "MM") (e16 42 le) (e32 ifd-off le)))
-           (pad (rep-byte 0 (fx- ifd-off 8) (strbuf-new (fx- ifd-off 8))))
-           (entry (if (fx= ori 0)
-                    (cat (e16 256 le) (e16 3 le) (e32 1 le) (e16 100 le) (e16 0 le))
-                    (cat (e16 274 le) (e16 tag-type le) (e32 tag-cnt le) (e16 ori le) (e16 0 le)))))
-      (cat hdr pad (e16 1 le) entry (e32 0 le))))
+    (tj/mk-tiff le ifd-off ori tag-type tag-cnt))
 
   ;; Wraps payload in a JPEG marker segment (0xFF mk len payload).
   (def mk-jpeg-seg ((mk i64) (payload str)) -> str
-    (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ (len payload) 2)) payload))
+    (tj/mk-jpeg-seg mk payload))
 
   ;; Wraps TIFF bytes in an EXIF APP1 JPEG segment.
   (def mk-exif-app1 ((tiff str)) -> str
-    (mk-jpeg-seg 225 (cat "Exif" (bytes-byte 0) (bytes-byte 0) tiff)))
+    (tj/mk-exif-app1 tiff))
 
   ;; Builds a valid 1-component baseline JPEG with custom pre-SOF segments, dimensions (w, h), and optional post-SOS APP1.
   (def mk-solid-jpeg ((w i64) (h i64) (pre-segs str) (post-sos str)) -> str
-    (let* ((dqt (cat (unhex "ffdb004300") (rep-byte 1 64 (strbuf-new 64))))
-           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
-           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
-           (sof (cat (unhex "ffc0000b08") (u16be h) (u16be w) (unhex "01011100")))
-           (sos (unhex "ffda0008010100003f00"))
-           (bx (fxshr (fx+ w 7) 3))
-           (by (fxshr (fx+ h 7) 3))
-           (nbytes (fxshr (fx+ (fxshl (fx* bx by) 1) 7) 3))
-           (ent (rep-byte 0 nbytes (strbuf-new nbytes))))
-      (cat (unhex "ffd8") pre-segs dqt dht-dc dht-ac sof sos ent post-sos (unhex "ffd9"))))
+    (tj/mk-solid-jpeg w h pre-segs post-sos))
 
   ;; Makes a solid SOF2 grayscale JPEG with one DC scan and one AC scan.
   (def mk-solid-progressive ((w i64) (h i64) (pre-segs str)) -> str
-    (let* ((dqt (cat (unhex "ffdb004300") (rep-byte 1 64 (strbuf-new 64))))
-           (dht (unhex "ffc40014000100000000000000000000000000000000ffc40014100100000000000000000000000000000000"))
-           (sof (cat (unhex "ffc2000b08") (u16be h) (u16be w) (unhex "01011100")))
-           (blocks (fx* (fxshr (fx+ w 7) 3) (fxshr (fx+ h 7) 3)))
-           (n (fxshr (fx+ blocks 7) 3))
-           (ent (rep-byte 0 n (strbuf-new n))))
-      (cat (unhex "ffd8") pre-segs dqt dht sof
-           (unhex "ffda0008010100000000") ent (unhex "ffda0008010100013f00") ent (unhex "ffd9"))))
-
-  ;; One grayscale progressive SOS header for a spectral band and its approximation bits.
-  (def- progressive-sos ((ss i64) (se i64) (a i64)) -> str
-    (cat (unhex "ffda0008010100") (bytes-byte ss) (bytes-byte se) (bytes-byte a)))
-
-  ;; A first pass over a band at bit plane al, then every refinement down to zero. One zero bit empties each block.
-  (def- progressive-band ((ss i64) (se i64) (al i64) (first bool) (ent str)) -> str
-    (if (fx< al 0) ""
-      (cat (progressive-sos ss se (if first al (fx+ (fxshl (fx+ al 1) 4) al))) ent
-           (progressive-band ss se (fx- al 1) nil ent))))
+    (pr/mk-solid-progressive w h pre-segs))
 
   ;; Makes a solid grayscale JPEG with 36 scans: two DC passes, then three AC bands refined from planes 10, 10 and 11.
   (def mk-refined-progressive ((w i64) (h i64) (pre-segs str)) -> str
-    (let* ((dqt (cat (unhex "ffdb004300") (rep-byte 1 64 (strbuf-new 64))))
-           (dht (unhex "ffc40014000100000000000000000000000000000000ffc40014100100000000000000000000000000000000"))
-           (sof (cat (unhex "ffc2000b08") (u16be h) (u16be w) (unhex "01011100")))
-           (blocks (fx* (fxshr (fx+ w 7) 3) (fxshr (fx+ h 7) 3)))
-           (n (fxshr (fx+ blocks 7) 3))
-           (ent (rep-byte 0 n (strbuf-new n))))
-      (cat (unhex "ffd8") pre-segs dqt dht sof
-           (progressive-sos 0 0 1) ent (progressive-sos 0 0 16) ent
-           (progressive-band 1 21 10 t ent) (progressive-band 22 42 10 t ent)
-           (progressive-band 43 63 11 t ent) (unhex "ffd9"))))
+    (pr/mk-refined-progressive w h pre-segs))
 
   ;; Builds an asymmetric 16x8 grayscale JPEG (left 8x8 bright 255, right 8x8 mid-gray 128) with EXIF APP1 orientation ori.
   (def mk-asym-16x8-jpeg ((ori i64)) -> str
-    (let* ((app1 (mk-exif-app1 (mk-tiff t 8 ori 3 1)))
-           (dqt (cat (unhex "ffdb004300") (rep-byte 8 64 (strbuf-new 64))))
-           (dht-dc (unhex "ffc4001500010100000000000000000000000000000007"))
-           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
-           (sof (cat (unhex "ffc0000b08") (u16be 8) (u16be 16) (unhex "01011100")))
-           (sos (unhex "ffda0008010100003f00"))
-           (ent (unhex "bfa00f")))
-      (cat (unhex "ffd8") app1 dqt dht-dc dht-ac sof sos ent (unhex "ffd9"))))
-
-  ;; Writes n low bits of val into affine u8-vec starting at bit offset bitpos.
-  (def- put-bits ((v !u8-vec) (bitpos i64) (val i64) (n i64)) -> !u8-vec
-    (if (fx<= n 0)
-      v
-      (let* ((bi (fxshr bitpos 3))
-             (sh (fxand bitpos 7))
-             (bit (fxand val 1))
-             (cur (u8-vec-ref v bi))
-             (nv (if (fx= bit 1) (fxor cur (fxshl 1 sh)) cur)))
-        (put-bits (u8-vec-set v bi nv) (fx+ bitpos 1) (fxshr val 1) (fx- n 1)))))
-
-  ;; Builds raw VP8L chunk payload (excluding 8-byte RIFF chunk header) for a solid w x h RGBA image.
-  (def- mk-vp8l-payload ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
-    (let* (((v0 !u8-vec) (put-bits (put-bits (u8-vec-make 16 0) 0 47 8) 8
-                                   (fxor (fx- w 1) (fxor (fxshl (fx- h 1) 14) (fxshl 1 28))) 32))
-           ((v1 !u8-vec) (put-bits v0 40 0 3))
-           ((v2 !u8-vec) (put-bits v1 43 (fxor 5 (fxshl g 3)) 11))
-           ((v3 !u8-vec) (put-bits v2 54 (fxor 5 (fxshl r 3)) 11))
-           ((v4 !u8-vec) (put-bits v3 65 (fxor 5 (fxshl b 3)) 11))
-           ((v5 !u8-vec) (put-bits v4 76 (fxor 5 (fxshl a 3)) 11))
-           (v6 (put-bits v5 87 1 4)))
-      (bytes-from-tvec v6 0 12)))
-
-  ;; Wraps FourCC + payload into an even-padded RIFF chunk.
-  (def- mk-riff-chunk ((fourcc str) (payload str)) -> str
-    (let ((n (len payload)))
-      (cat fourcc (u32le n) payload (if (fx= (fxand n 1) 1) (bytes-byte 0) ""))))
-
-  ;; Wraps concatenated WebP chunks inside a RIFF/WEBP container.
-  (def- mk-webp-riff ((body str)) -> str
-    (cat "RIFF" (u32le (fx+ 4 (len body))) "WEBP" body))
+    (tj/mk-asym-16x8-jpeg ori))
 
   ;; Builds a VP8X + VP8L + optional EXIF WebP image (with configurable VP8X flags byte).
   (def mk-vp8x-webp ((w i64) (h i64) (flags i64) (exif-payload str) (include-exif bool)) -> str
-    (let* ((vp8x (mk-riff-chunk "VP8X" (cat (bytes-byte flags) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
-                                            (u24le (fx- w 1)) (u24le (fx- h 1)))))
-           (vp8l (mk-riff-chunk "VP8L" (mk-vp8l-payload w h 20 40 60 255)))
-           (exif (if include-exif (mk-riff-chunk "EXIF" exif-payload) "")))
-      (mk-webp-riff (cat vp8x vp8l exif))))
+    (wg/mk-vp8x-webp w h flags exif-payload include-exif))
 
   ;; Builds an n-frame animated VP8X WebP with optional EXIF chunk and canvas dimensions (w, h).
   (def mk-anim-webp ((w i64) (h i64) (nframes i64) (exif-payload str) (has-exif bool)) -> str
-    (let* ((flags (fxor 18 (if has-exif 8 0)))
-           (vp8x (mk-riff-chunk "VP8X" (cat (bytes-byte flags) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
-                                            (u24le (fx- w 1)) (u24le (fx- h 1)))))
-           (anim (mk-riff-chunk "ANIM" (cat (u32le 0) (u16le 0))))
-           (anmf-hdr (cat (u24le 0) (u24le 0) (u24le (fx- w 1)) (u24le (fx- h 1)) (u24le 10) (bytes-byte 0)))
-           (anmf (mk-riff-chunk "ANMF" (cat anmf-hdr (mk-riff-chunk "VP8L" (mk-vp8l-payload w h 10 20 30 255)))))
-           (frames (rep-str anmf nframes (strbuf-new (fx* nframes (len anmf)))))
-           (exif (if has-exif (mk-riff-chunk "EXIF" exif-payload) "")))
-      (mk-webp-riff (cat vp8x anim frames exif))))
+    (wg/mk-anim-webp w h nframes exif-payload has-exif))
 
   ;; Builds a valid minimal 1x1 GIF89a with nframes frames (1 or 2).
   (def mk-nframe-gif ((nframes i64)) -> str
-    (let* ((hdr (cat "GIF89a" (u16le 1) (u16le 1) (bytes-byte 128) (bytes-byte 0) (bytes-byte 0)
-                     (bytes-byte 255) (bytes-byte 0) (bytes-byte 0)
-                     (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
-           (img-blk (cat (bytes-byte 44) (u16le 0) (u16le 0) (u16le 1) (u16le 1) (bytes-byte 0)
-                         (bytes-byte 2) (bytes-byte 2) (bytes-byte 68) (bytes-byte 1) (bytes-byte 0)))
-           (imgs (rep-str img-blk nframes (strbuf-new (fx* nframes (len img-blk))))))
-      (cat hdr imgs (bytes-byte 59))))
+    (wg/mk-nframe-gif nframes))
 
   ;; Creates a deterministic packed Frame with non-zero offset and padded row-stride.
   (def mk-padded-frame ((w i64) (h i64) (fmt sym) (ch i64) (off i64) (pad i64)) -> mf/Frame
-    (let* ((stride (fx+ (fx* w ch) pad))
-           (total (fx+ off (fx* h stride)))
-           (buf (fill-padded-rows (u8-vec-make total 170) w h ch off stride 0 0))
-           (pl (mf/plane-make 0 off stride ch w h ch))
-           (base-fmt (if (eq fmt 'rgba8-premul) 'rgba8 fmt)))
-      (match (mf/frame-make w h base-fmt (vec buf) (vec pl) (mf/frame-default-limits))
-        ((res/Err e) (error e))
-        ((res/Ok f)
-         (if (eq fmt 'rgba8-premul)
-           (match (mf/premultiply f (mf/frame-default-limits) (mf/pipeline-default-limits))
-             ((res/Ok fp) fp)
-             ((res/Err e) (error e)))
-           f)))))
+    (fr/mk-padded-frame w h fmt ch off pad))
 
   ;; Creates a packed Frame whose backing buffer ends exactly (or with slack bytes) after the final active pixel.
   (def mk-exact-end-frame ((w i64) (h i64) (fmt sym) (ch i64) (off i64) (pad i64) (slack i64)) -> mf/Frame
-    (let* ((stride (fx+ (fx* w ch) pad))
-           (total (fx+ off (fx+ (fx* (fx- h 1) stride) (fx+ (fx* w ch) slack))))
-           (buf (fill-padded-rows (u8-vec-make total 170) w h ch off stride 0 0))
-           (pl (mf/plane-make 0 off stride ch w h ch)))
-      (match (mf/frame-make w h fmt (vec buf) (vec pl) (mf/frame-default-limits))
-        ((res/Err e) (error e))
-        ((res/Ok f) f))))
-
-  ;; Fills active pixel bytes in padded buffer using unique deterministic values per (x, y, c).
-  (def- fill-padded-rows ((buf !u8-vec) (w i64) (h i64) (ch i64) (off i64) (stride i64) (x i64) (y i64)) -> u8-vec
-    (cond
-      ((fx>= y h) buf)
-      ((fx>= x w) (fill-padded-rows buf w h ch off stride 0 (fx+ y 1)))
-      (t (let* ((p (fx+ off (fx+ (fx* y stride) (fx* x ch))))
-                (idx (fx+ (fx* y w) x))
-                ((b1 !u8-vec) (fill-px-ch buf p idx 0 ch)))
-           (fill-padded-rows b1 w h ch off stride (fx+ x 1) y)))))
-
-  ;; Writes ch deterministic channel bytes for pixel index idx at buffer offset p.
-  (def- fill-px-ch ((buf !u8-vec) (p i64) (idx i64) (c i64) (ch i64)) -> !u8-vec
-    (if (fx>= c ch)
-      buf
-      (let ((val (fxand (fx+ (fx* idx 13) (fx+ (fx* c 53) 17)) 255)))
-        (fill-px-ch (u8-vec-set buf (fx+ p c) val) p idx (fx+ c 1) ch)))))
+    (fr/mk-exact-end-frame w h fmt ch off pad slack)))

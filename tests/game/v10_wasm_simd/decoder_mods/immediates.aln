@@ -1,0 +1,44 @@
+;;; tests/game/v10_wasm_simd/decoder_mods/immediates.aln -- Fail-closed cursors over locals, labels, block types and prefixed opcode immediates.
+
+(module v10_wasm_simd.decoder_mods.immediates
+  (import v10_wasm_simd.parser :only (read-uleb skip-fixed skip-memarg skip-sleb skip-valtype))
+  (import v10_wasm_simd.decoder_mods.simd_preds :only (valid-zero-imm-simd-p))
+  (export decode-blocktype decode-fc-op decode-fd-op parse-locals skip-ulebs)
+
+  ;; Parse function local declarations, returning (next-pos . saw-v128).
+  (def parse-locals ((body str) (p i64) (cnt i64) (end i64) (saw bool)) -> (pair i64 bool)
+    (if (fx<= cnt 0) (cons p saw)
+      (let* ((p1 (cdr (read-uleb body p end))) (v128 (and (fx< p1 end) (fx= (byte body p1) 123))))
+        (parse-locals body (skip-valtype body p1 end) (fx- cnt 1) end (or saw v128)))))
+
+  ;; Skip n+1 ULEB128 labels for br_table.
+  (def skip-ulebs ((body str) (p i64) (n i64) (end i64)) -> i64
+    (if (fx<= n 0) p (skip-ulebs body (cdr (read-uleb body p end)) (fx- n 1) end)))
+
+  ;; Decode one 0xfc sub-opcode immediate span.
+  (def decode-fc-op ((body str) (p i64) (end i64)) -> i64
+    (let* ((rs (read-uleb body p end)) (sub-op (car rs)) (p1 (cdr rs)))
+      (cond
+        ((and (fx>= sub-op 0) (fx<= sub-op 7)) p1)
+        ((or (fx= sub-op 8) (fx= sub-op 10) (fx= sub-op 12) (fx= sub-op 14)) (cdr (read-uleb body (cdr (read-uleb body p1 end)) end)))
+        ((or (fx= sub-op 9) (fx= sub-op 11) (fx= sub-op 13) (fx= sub-op 15) (fx= sub-op 16) (fx= sub-op 17)) (cdr (read-uleb body p1 end)))
+        (t (error (cat "Unsupported 0xfc sub-opcode " (str sub-op)))))))
+
+  ;; Decode one 0xfd SIMD128 sub-opcode and its immediates, returning (sub-op . next-pos).
+  (def decode-fd-op ((body str) (p i64) (end i64)) -> (pair i64 i64)
+    (let* ((rs (read-uleb body p end)) (sub-op (car rs)) (p1 (cdr rs))
+           (p2 (cond
+                 ((or (and (fx>= sub-op 0) (fx<= sub-op 11)) (fx= sub-op 92) (fx= sub-op 93)) (skip-memarg body p1 end))
+                 ((or (fx= sub-op 12) (fx= sub-op 13)) (skip-fixed p1 end 16))
+                 ((and (fx>= sub-op 21) (fx<= sub-op 34)) (skip-fixed p1 end 1))
+                 ((and (fx>= sub-op 84) (fx<= sub-op 91)) (skip-fixed (skip-memarg body p1 end) end 1))
+                 ((valid-zero-imm-simd-p sub-op) p1)
+                 (t (error (cat "Unsupported 0xfd SIMD sub-opcode " (str sub-op)))))))
+      (cons sub-op p2)))
+
+  ;; Decode blocktype immediate for block/loop/if/try, returning (next-pos . saw-v128).
+  (def decode-blocktype ((body str) (p i64) (end i64)) -> (pair i64 bool)
+    (if (fx>= p end) (error "truncated blocktype")
+      (let ((bt (byte body p)))
+        (if (or (fx= bt 64) (fx= bt 127) (fx= bt 126) (fx= bt 125) (fx= bt 124) (fx= bt 123) (fx= bt 112) (fx= bt 111))
+          (cons (fx+ p 1) (fx= bt 123)) (cons (skip-sleb body p end 33 t) nil))))))

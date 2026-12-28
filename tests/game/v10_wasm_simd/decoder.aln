@@ -4,31 +4,15 @@
 (module v10_wasm_simd.decoder
   (import v10_wasm_simd.support :only (chk chk-eq-i))
   (import v10_wasm_simd.parser :only (parse-type-vts parse-wasm-module read-uleb skip-fixed skip-memarg skip-sleb
-                                      skip-valtype WasmBody WasmBody-bytes WasmMod WasmMod-bodies WasmMod-exports
+                                      WasmBody WasmBody-bytes WasmMod WasmMod-bodies WasmMod-exports
                                       WasmMod-func-names WasmMod-has-simd-tg WasmMod-imported-funcs))
+  (import v10_wasm_simd.decoder_mods.immediates :as im)
+  (import v10_wasm_simd.decoder_mods.immediates :only (decode-fc-op decode-fd-op skip-ulebs))
+  (import v10_wasm_simd.decoder_mods.simd_preds :as sp)
   (export any-f64x2-p assert-export-reaches count-simd-bodies DecBody DecBody-call-sites DecBody-calls
           DecBody-global-gets DecBody-global-sets DecBody-simd-offs DecBody-simd-ops DecBody-xor-offs
           decode-blocktype decode-func-body-full get-named-body-info NamedBody-body NamedBody-fidx NamedBody-mod
           OffIdx OffIdx-idx OffIdx-off parse-locals)
-
-  ;; ---- SIMD128 sub-opcodes ----
-
-  ;; Exact WebAssembly 2.0 SIMD128 zero-immediate sub-opcode predicate (rejects reserved holes like 0x9a).
-  (def- valid-zero-imm-simd-p ((sub-op i64)) -> bool
-    (or (and (fx>= sub-op 14) (fx<= sub-op 20)) (and (fx>= sub-op 35) (fx<= sub-op 83))
-        (and (fx>= sub-op 94) (fx<= sub-op 153)) (and (fx>= sub-op 155) (fx<= sub-op 159))
-        (fx= sub-op 160) (fx= sub-op 161) (fx= sub-op 163) (fx= sub-op 164) (and (fx>= sub-op 167) (fx<= sub-op 174))
-        (fx= sub-op 177) (and (fx>= sub-op 181) (fx<= sub-op 186)) (and (fx>= sub-op 188) (fx<= sub-op 191))
-        (fx= sub-op 192) (fx= sub-op 193) (fx= sub-op 195) (fx= sub-op 196) (and (fx>= sub-op 199) (fx<= sub-op 206))
-        (fx= sub-op 209) (and (fx>= sub-op 213) (fx<= sub-op 223)) (fx= sub-op 224) (fx= sub-op 225)
-        (and (fx>= sub-op 227) (fx<= sub-op 237)) (and (fx>= sub-op 239) (fx<= sub-op 255))))
-
-  ;; Complete WebAssembly 2.0 SIMD128 f64x2 and i64x2.bitmask sub-opcode predicate.
-  (def- f64x2-or-mask-p ((sub-op i64)) -> bool
-    (or (fx= sub-op 20) (fx= sub-op 33) (fx= sub-op 34) (and (fx>= sub-op 71) (fx<= sub-op 76))
-        (fx= sub-op 94) (fx= sub-op 95) (fx= sub-op 116) (fx= sub-op 117) (fx= sub-op 122) (fx= sub-op 148)
-        (fx= sub-op 196) (fx= sub-op 236) (fx= sub-op 237) (and (fx>= sub-op 239) (fx<= sub-op 247))
-        (and (fx>= sub-op 252) (fx<= sub-op 255))))
 
   ;; ---- Function bodies ----
 
@@ -40,41 +24,11 @@
 
   ;; Parse function local declarations, returning (next-pos . saw-v128).
   (def parse-locals ((body str) (p i64) (cnt i64) (end i64) (saw bool)) -> (pair i64 bool)
-    (if (fx<= cnt 0) (cons p saw)
-      (let* ((p1 (cdr (read-uleb body p end))) (v128 (and (fx< p1 end) (fx= (byte body p1) 123))))
-        (parse-locals body (skip-valtype body p1 end) (fx- cnt 1) end (or saw v128)))))
-
-  ;; Skip n+1 ULEB128 labels for br_table.
-  (def- skip-ulebs ((body str) (p i64) (n i64) (end i64)) -> i64
-    (if (fx<= n 0) p (skip-ulebs body (cdr (read-uleb body p end)) (fx- n 1) end)))
-
-  ;; Decode one 0xfc sub-opcode immediate span.
-  (def- decode-fc-op ((body str) (p i64) (end i64)) -> i64
-    (let* ((rs (read-uleb body p end)) (sub-op (car rs)) (p1 (cdr rs)))
-      (cond
-        ((and (fx>= sub-op 0) (fx<= sub-op 7)) p1)
-        ((or (fx= sub-op 8) (fx= sub-op 10) (fx= sub-op 12) (fx= sub-op 14)) (cdr (read-uleb body (cdr (read-uleb body p1 end)) end)))
-        ((or (fx= sub-op 9) (fx= sub-op 11) (fx= sub-op 13) (fx= sub-op 15) (fx= sub-op 16) (fx= sub-op 17)) (cdr (read-uleb body p1 end)))
-        (t (error (cat "Unsupported 0xfc sub-opcode " (str sub-op)))))))
-
-  ;; Decode one 0xfd SIMD128 sub-opcode and its immediates, returning (sub-op . next-pos).
-  (def- decode-fd-op ((body str) (p i64) (end i64)) -> (pair i64 i64)
-    (let* ((rs (read-uleb body p end)) (sub-op (car rs)) (p1 (cdr rs))
-           (p2 (cond
-                 ((or (and (fx>= sub-op 0) (fx<= sub-op 11)) (fx= sub-op 92) (fx= sub-op 93)) (skip-memarg body p1 end))
-                 ((or (fx= sub-op 12) (fx= sub-op 13)) (skip-fixed p1 end 16))
-                 ((and (fx>= sub-op 21) (fx<= sub-op 34)) (skip-fixed p1 end 1))
-                 ((and (fx>= sub-op 84) (fx<= sub-op 91)) (skip-fixed (skip-memarg body p1 end) end 1))
-                 ((valid-zero-imm-simd-p sub-op) p1)
-                 (t (error (cat "Unsupported 0xfd SIMD sub-opcode " (str sub-op)))))))
-      (cons sub-op p2)))
+    (im/parse-locals body p cnt end saw))
 
   ;; Decode blocktype immediate for block/loop/if/try, returning (next-pos . saw-v128).
   (def decode-blocktype ((body str) (p i64) (end i64)) -> (pair i64 bool)
-    (if (fx>= p end) (error "truncated blocktype")
-      (let ((bt (byte body p)))
-        (if (or (fx= bt 64) (fx= bt 127) (fx= bt 126) (fx= bt 125) (fx= bt 124) (fx= bt 123) (fx= bt 112) (fx= bt 111))
-          (cons (fx+ p 1) (fx= bt 123)) (cons (skip-sleb body p end 33 t) nil)))))
+    (im/decode-blocktype body p end))
 
   ;; Core instruction-stream loop for strict fail-closed Wasm body decoding.
   (def- decode-body-loop ((body str) (p i64) (end i64) (ctrl (list str))
@@ -250,10 +204,7 @@
 
   ;; Return true if any sub-opcode in ks is f64x2.* or i64x2.bitmask.
   (def any-f64x2-p ((ks (list i64))) -> bool
-    (cond
-      ((null ks) nil)
-      ((f64x2-or-mask-p (car ks)) t)
-      (t (any-f64x2-p (cdr ks)))))
+    (sp/any-f64x2-p ks))
 
   ;; Return (vec both any-simd any-f64x2-or-mask) across entire Wasm module.
   (def count-simd-bodies ((wasm-bytes str) (op-a i64) (op-b i64)) -> (vec i64)

@@ -1,0 +1,30 @@
+;;; tests/game/v10_wasm_simd/decoder_mods/simd_preds.aln -- SIMD128 sub-opcode predicates for zero-immediate, f64x2 and i64x2.bitmask forms.
+
+(module v10_wasm_simd.decoder_mods.simd_preds
+  (export any-f64x2-p valid-zero-imm-simd-p)
+
+  ;; ---- SIMD128 sub-opcodes ----
+
+  ;; Exact WebAssembly 2.0 SIMD128 zero-immediate sub-opcode predicate (rejects reserved holes like 0x9a).
+  (def valid-zero-imm-simd-p ((sub-op i64)) -> bool
+    (or (and (fx>= sub-op 14) (fx<= sub-op 20)) (and (fx>= sub-op 35) (fx<= sub-op 83))
+        (and (fx>= sub-op 94) (fx<= sub-op 153)) (and (fx>= sub-op 155) (fx<= sub-op 159))
+        (fx= sub-op 160) (fx= sub-op 161) (fx= sub-op 163) (fx= sub-op 164) (and (fx>= sub-op 167) (fx<= sub-op 174))
+        (fx= sub-op 177) (and (fx>= sub-op 181) (fx<= sub-op 186)) (and (fx>= sub-op 188) (fx<= sub-op 191))
+        (fx= sub-op 192) (fx= sub-op 193) (fx= sub-op 195) (fx= sub-op 196) (and (fx>= sub-op 199) (fx<= sub-op 206))
+        (fx= sub-op 209) (and (fx>= sub-op 213) (fx<= sub-op 223)) (fx= sub-op 224) (fx= sub-op 225)
+        (and (fx>= sub-op 227) (fx<= sub-op 237)) (and (fx>= sub-op 239) (fx<= sub-op 255))))
+
+  ;; Complete WebAssembly 2.0 SIMD128 f64x2 and i64x2.bitmask sub-opcode predicate.
+  (def- f64x2-or-mask-p ((sub-op i64)) -> bool
+    (or (fx= sub-op 20) (fx= sub-op 33) (fx= sub-op 34) (and (fx>= sub-op 71) (fx<= sub-op 76))
+        (fx= sub-op 94) (fx= sub-op 95) (fx= sub-op 116) (fx= sub-op 117) (fx= sub-op 122) (fx= sub-op 148)
+        (fx= sub-op 196) (fx= sub-op 236) (fx= sub-op 237) (and (fx>= sub-op 239) (fx<= sub-op 247))
+        (and (fx>= sub-op 252) (fx<= sub-op 255))))
+
+  ;; Return true if any sub-opcode in ks is f64x2.* or i64x2.bitmask.
+  (def any-f64x2-p ((ks (list i64))) -> bool
+    (cond
+      ((null ks) nil)
+      ((f64x2-or-mask-p (car ks)) t)
+      (t (any-f64x2-p (cdr ks))))))

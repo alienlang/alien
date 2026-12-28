@@ -1,0 +1,69 @@
+;;; tests/media/core_leaf_s/host_mods/shared_so.aln -- Link stubs and the dynamic symbol and relocation checks of the shared library.
+
+(module core_leaf_s.host_mods.shared_so
+  (import sh :as sh)
+  (import str :as s)
+  (import core_leaf_s.objects :only (find-tool))
+  (export check-shared-visibility write-amm-stubs)
+
+  ;; Return true iff `readelf --dyn-syms -W` output defines exact GLOBAL DEFAULT FUNC `sym` with Ndx != UND.
+  (def- has-dynsym-export-p ((lines (list str)) (sym str)) -> bool
+    (if (null lines)
+      nil
+      (let ((cols (s/split-ws (car lines))))
+        (if (and (fx>= (len cols) 8)
+                 (equal (at cols 3) "FUNC")
+                 (equal (at cols 4) "GLOBAL")
+                 (equal (at cols 5) "DEFAULT")
+                 (not (equal (at cols 6) "UND"))
+                 (equal (at cols 7) sym))
+          t
+          (has-dynsym-export-p (cdr lines) sym)))))
+
+  ;; Build -shared -fPIC .so (amm_core.c + stubs + leaf .o) for one AMM_PROFILE and verify 0 JUMP_SLOT & 0 exported amm_s_*.
+  (def- check-one-so ((cc str) (re str) (root str) (wd str) (stub str) (obj str) (prof str)) -> i64 (!io !exec)
+    (let* ((so (sh/path-join wd (cat "libamm_leaf_p" prof ".so")))
+           (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                  (cat "-DAMM_PROFILE=" prof) (cat "-I" (sh/path-join root "ext/media_mobile/core"))
+                                  (cat "-I" wd)
+                                  (sh/path-join root "ext/media_mobile/core/amm_core.c")
+                                  stub obj "-lpthread" "-o" so) ""))
+           (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
+           (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
+      (cond
+        ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so p" prof " build:\n" (at cr 2))) -1))
+        ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW p" prof ":\n" (at rr 2))) -1))
+        ((s/contains (at rr 1) "amm_s_")
+         (progn (print-err (cat "[FAIL] shared .so p" prof " has relocation for amm_s_*:\n" (at rr 1))) -1))
+        ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms p" prof ":\n" (at sr 2))) -1))
+        ((not (has-dynsym-export-p (s/split-lines (at sr 1)) "amm_exif_tiff_orientation"))
+         (progn (print-err (cat "[FAIL] shared .so p" prof " missing defined GLOBAL DEFAULT FUNC amm_exif_tiff_orientation in dynsym")) -1))
+        ((s/contains (at sr 1) "amm_s_")
+         (progn (print-err (cat "[FAIL] shared .so p" prof " exports amm_s_* in dynsym:\n" (at sr 1))) -1))
+        (t 0))))
+
+  ;; Write minimal amm_native_* / amm_alien_* stubs for linking amm_core.c in isolation tests.
+  (def write-amm-stubs ((stub str)) -> i64 !fs
+    (progn
+      (write-file stub
+        (cat "#include <stdint.h>\n#include <stdlib.h>\n"
+             "static int teardowns; int amm_stub_teardowns(void){return teardowns;}\n"
+             "int32_t amm_alien_lib_init(void){return getenv(\"AMM_STUB_FAIL_INIT\") ? 1 : 0;}\n"
+             "int32_t amm_alien_lib_thread_detach(void){teardowns++; return 0;}\n"
+             "int32_t amm_alien_lib_shutdown(void){teardowns++; return 0;}\n"
+             "const char *amm_alien_last_error(void){return \"\";}\n"
+             "int64_t amm_profile_level(void){return 1;}\n"
+             "int64_t amm_native_execute(int64_t op,uint64_t a,int64_t n,void *l,void *o,void *w,void *e,int64_t cap){"
+             "(void)a;(void)n;(void)l;(void)o;(void)w;(void)e;(void)cap;switch(op){"
+             "case 1:return 1;case 2:return -4;case 3:return -6;case 4:return -1;default:return -2;}}\n"))
+      0))
+
+  ;; Build -shared -fPIC .so for AMM_PROFILE=0 & 1 and verify 0 JUMP_SLOT & 0 exported amm_s_*.
+  (def check-shared-visibility ((cc str) (root str) (wd str) (stub str) (obj str)) -> i64 (!io !fs !exec)
+    (if-some (re (find-tool "readelf"))
+      (let* ((r0 (check-one-so cc re root wd stub obj "0"))
+             (r1 (if (fx= r0 0) (check-one-so cc re root wd stub obj "1") -1)))
+        (if (fx= r1 0)
+          (progn (print "[OK] core_leaf_s_test (shared -fPIC .so p0+p1: 0 JUMP_SLOT & 0 exported amm_s_*)") 0)
+          -1))
+      (progn (print "[SKIP] core_leaf_s_test (shared .so visibility): readelf not found") 1))))

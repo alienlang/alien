@@ -1,0 +1,49 @@
+;;; tests/media/exif/fixtures_mods/frames.aln -- Packed frames with offsets, row padding, exact ends and unique pixel values.
+
+(module exif.fixtures_mods.frames
+  (import result :as res)
+  (import media_frame :as mf)
+  (export mk-padded-frame mk-exact-end-frame)
+
+  ;; Creates a deterministic packed Frame with non-zero offset and padded row-stride.
+  (def mk-padded-frame ((w i64) (h i64) (fmt sym) (ch i64) (off i64) (pad i64)) -> mf/Frame
+    (let* ((stride (fx+ (fx* w ch) pad))
+           (total (fx+ off (fx* h stride)))
+           (buf (fill-padded-rows (u8-vec-make total 170) w h ch off stride 0 0))
+           (pl (mf/plane-make 0 off stride ch w h ch))
+           (base-fmt (if (eq fmt 'rgba8-premul) 'rgba8 fmt)))
+      (match (mf/frame-make w h base-fmt (vec buf) (vec pl) (mf/frame-default-limits))
+        ((res/Err e) (error e))
+        ((res/Ok f)
+         (if (eq fmt 'rgba8-premul)
+           (match (mf/premultiply f (mf/frame-default-limits) (mf/pipeline-default-limits))
+             ((res/Ok fp) fp)
+             ((res/Err e) (error e)))
+           f)))))
+
+  ;; Creates a packed Frame whose backing buffer ends exactly (or with slack bytes) after the final active pixel.
+  (def mk-exact-end-frame ((w i64) (h i64) (fmt sym) (ch i64) (off i64) (pad i64) (slack i64)) -> mf/Frame
+    (let* ((stride (fx+ (fx* w ch) pad))
+           (total (fx+ off (fx+ (fx* (fx- h 1) stride) (fx+ (fx* w ch) slack))))
+           (buf (fill-padded-rows (u8-vec-make total 170) w h ch off stride 0 0))
+           (pl (mf/plane-make 0 off stride ch w h ch)))
+      (match (mf/frame-make w h fmt (vec buf) (vec pl) (mf/frame-default-limits))
+        ((res/Err e) (error e))
+        ((res/Ok f) f))))
+
+  ;; Fills active pixel bytes in padded buffer using unique deterministic values per (x, y, c).
+  (def- fill-padded-rows ((buf !u8-vec) (w i64) (h i64) (ch i64) (off i64) (stride i64) (x i64) (y i64)) -> u8-vec
+    (cond
+      ((fx>= y h) buf)
+      ((fx>= x w) (fill-padded-rows buf w h ch off stride 0 (fx+ y 1)))
+      (t (let* ((p (fx+ off (fx+ (fx* y stride) (fx* x ch))))
+                (idx (fx+ (fx* y w) x))
+                ((b1 !u8-vec) (fill-px-ch buf p idx 0 ch)))
+           (fill-padded-rows b1 w h ch off stride (fx+ x 1) y)))))
+
+  ;; Writes ch deterministic channel bytes for pixel index idx at buffer offset p.
+  (def- fill-px-ch ((buf !u8-vec) (p i64) (idx i64) (c i64) (ch i64)) -> !u8-vec
+    (if (fx>= c ch)
+      buf
+      (let ((val (fxand (fx+ (fx* idx 13) (fx+ (fx* c 53) 17)) 255)))
+        (fill-px-ch (u8-vec-set buf (fx+ p c) val) p idx (fx+ c 1) ch)))))

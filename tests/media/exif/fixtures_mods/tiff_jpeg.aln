@@ -1,0 +1,46 @@
+;;; tests/media/exif/fixtures_mods/tiff_jpeg.aln -- TIFF IFD0 payloads, EXIF APP1 segments and baseline grayscale JPEG images.
+
+(module exif.fixtures_mods.tiff_jpeg
+  (import exif.fixtures_mods.bytes :only (e16 e32 rep-byte u16be unhex))
+  (export mk-tiff mk-jpeg-seg mk-exif-app1 mk-solid-jpeg mk-asym-16x8-jpeg)
+
+  ;; Builds a minimal valid TIFF IFD0 payload with optional 0x0112 orientation tag (0 = absent) and custom IFD0 offset.
+  (def mk-tiff ((le bool) (ifd-off i64) (ori i64) (tag-type i64) (tag-cnt i64)) -> str
+    (let* ((hdr (cat (if le "II" "MM") (e16 42 le) (e32 ifd-off le)))
+           (pad (rep-byte 0 (fx- ifd-off 8) (strbuf-new (fx- ifd-off 8))))
+           (entry (if (fx= ori 0)
+                    (cat (e16 256 le) (e16 3 le) (e32 1 le) (e16 100 le) (e16 0 le))
+                    (cat (e16 274 le) (e16 tag-type le) (e32 tag-cnt le) (e16 ori le) (e16 0 le)))))
+      (cat hdr pad (e16 1 le) entry (e32 0 le))))
+
+  ;; Wraps payload in a JPEG marker segment (0xFF mk len payload).
+  (def mk-jpeg-seg ((mk i64) (payload str)) -> str
+    (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ (len payload) 2)) payload))
+
+  ;; Wraps TIFF bytes in an EXIF APP1 JPEG segment.
+  (def mk-exif-app1 ((tiff str)) -> str
+    (mk-jpeg-seg 225 (cat "Exif" (bytes-byte 0) (bytes-byte 0) tiff)))
+
+  ;; Builds a valid 1-component baseline JPEG with custom pre-SOF segments, dimensions (w, h), and optional post-SOS APP1.
+  (def mk-solid-jpeg ((w i64) (h i64) (pre-segs str) (post-sos str)) -> str
+    (let* ((dqt (cat (unhex "ffdb004300") (rep-byte 1 64 (strbuf-new 64))))
+           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+           (sof (cat (unhex "ffc0000b08") (u16be h) (u16be w) (unhex "01011100")))
+           (sos (unhex "ffda0008010100003f00"))
+           (bx (fxshr (fx+ w 7) 3))
+           (by (fxshr (fx+ h 7) 3))
+           (nbytes (fxshr (fx+ (fxshl (fx* bx by) 1) 7) 3))
+           (ent (rep-byte 0 nbytes (strbuf-new nbytes))))
+      (cat (unhex "ffd8") pre-segs dqt dht-dc dht-ac sof sos ent post-sos (unhex "ffd9"))))
+
+  ;; Builds an asymmetric 16x8 grayscale JPEG (left 8x8 bright 255, right 8x8 mid-gray 128) with EXIF APP1 orientation ori.
+  (def mk-asym-16x8-jpeg ((ori i64)) -> str
+    (let* ((app1 (mk-exif-app1 (mk-tiff t 8 ori 3 1)))
+           (dqt (cat (unhex "ffdb004300") (rep-byte 8 64 (strbuf-new 64))))
+           (dht-dc (unhex "ffc4001500010100000000000000000000000000000007"))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+           (sof (cat (unhex "ffc0000b08") (u16be 8) (u16be 16) (unhex "01011100")))
+           (sos (unhex "ffda0008010100003f00"))
+           (ent (unhex "bfa00f")))
+      (cat (unhex "ffd8") app1 dqt dht-dc dht-ac sof sos ent (unhex "ffd9")))))
