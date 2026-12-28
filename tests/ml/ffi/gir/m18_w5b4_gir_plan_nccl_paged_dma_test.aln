@@ -6,7 +6,7 @@
 ;;;   2. ext/ml/kernels/emit_llm_mods/emit_plan_ops_hstu.aln      (3 kernels in RT_CUDA_PLAN_RECSYS_CORE_PTX)
 ;;;   3. ext/ml/kernels/emit_llm_mods/emit_nccl_p2p.aln           (12 + 2 = 14 kernels)
 ;;;   4. ext/ml/kernels/emit_llm_mods/emit_paged_attn.aln         (4 kernels, PTX 7.4)
-;;;   5. ext/ml/kernels/emit_dist_shm_dma{,_util}.aln (12 kernels, RT_DMA_CAP_PTX)
+;;;   5. ext/ml/kernels/emit_flux_mods/emit_dist_shm_dma{,_util}.aln (12 kernels, RT_DMA_CAP_PTX)
 
 (import ptx_emit_cabi :as cg)
 (import ml.ptx_verify_o2 :as o2)
@@ -1279,8 +1279,8 @@
           "ext/ml/kernels/emit_llm_mods/emit_plan_ops_hstu.aln"
           "ext/ml/kernels/emit_llm_mods/emit_nccl_p2p.aln"
           "ext/ml/kernels/emit_llm_mods/emit_paged_attn.aln"
-          "ext/ml/kernels/emit_dist_shm_dma_util.aln"
-          "ext/ml/kernels/emit_dist_shm_dma.aln"))
+          "ext/ml/kernels/emit_flux_mods/emit_dist_shm_dma_util.aln"
+          "ext/ml/kernels/emit_flux_mods/emit_dist_shm_dma.aln"))
       (let* ((ops-idx (verify-module! "RT_CUDA_PLAN_OPS_PTX" p-ops "7.0" 17 (expected-plan-ops-specs) nil))
              (rec-idx (verify-module! "RT_CUDA_PLAN_RECSYS_CORE_PTX (HSTU)" p-rec "7.0" 15 (expected-hstu-specs) nil))
              (ar-idx (verify-module! "RT_CUDA_P2P_AR_PTX" p-ar "7.0" 12 (expected-p2p-ar-specs) t))

@@ -63,8 +63,8 @@
  * checked by FIN after any narrowing) may be f32 around an f64 accumulator TA, whose element
  * shift ES_ACC sizes the shared tile (SMEM, row offsets O1..O7); ES_IN, ES_OUT and ES_SRC are
  * the element shifts of in, out and src, and STEP_SH is ES_IN + 3 (8 rows per step). */
-/* Pure-Alien PTX emitted into build-time overlay rt_cuda_colred_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_colred.aln). */
+/* Build-time Pure-Alien PTX overlay rt_cuda_colred_ptx.h, from
+ * ext/ml/kernels/emit_flux_mods/emit_colred.aln via ext/ml/kernels/emit_ml_ptx.aln. */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_colred_ptx.h"
 #else
