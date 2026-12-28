@@ -10,6 +10,7 @@
 ;;; and teardown under Clang trapping UBSan and Valgrind.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 
@@ -1156,8 +1157,9 @@
                                                       (list "-o" vexe "-pthread" "-ldl" "-lm")) ""))
                             (_vck (chk! (cat "Valgrind compile failed:\n" (at vcr 2))
                                         (fx= (at vcr 0) 0)))
-                            (vr (sh/exec-cmd (list (str vg) "--error-exitcode=99"
-                                                   "--leak-check=full" "--quiet" vexe) "")))
+                            (vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                               (list "--error-exitcode=99"
+                                                     "--leak-check=full" "--quiet" vexe)) "")))
                        (chk! (cat "Valgrind failed (rc=" (str (at vr 0)) "):\n"
                                   (at vr 1) (at vr 2))
                              (and (fx= (at vr 0) 0)

@@ -7,6 +7,7 @@
 ;;; Set ALIEN_ML_BD13_MUTANTS=1 to run the full 50-mutant GCC SSP + Valgrind + Clang UBSan gate.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 
@@ -1501,9 +1502,9 @@
     0))
 
 ;; Valgrind Memcheck command treating all leak kinds as errors.
-(def- memcheck-argv ((bin str)) -> (list str)
-  (list "valgrind" "--error-exitcode=99" "--leak-check=full"
-        "--show-leak-kinds=all" "--errors-for-leak-kinds=all" bin))
+(def- memcheck-argv ((vg str) (bin str)) -> (list str) (!fs-ro !exec)
+  (vgs/valgrind-argv vg (sh/dirname bin) (list "--error-exitcode=99" "--leak-check=full"
+                                                       "--show-leak-kinds=all" "--errors-for-leak-kinds=all" bin)))
 
 ;; Clean run must pass; mutant run MUST fail with explicit FAIL: assertion.
 (def- run-verdict ((argv (list str)) (mutant str)) -> i64 (!exec)
@@ -1538,7 +1539,7 @@
     (run-verdict (list bin) mutant)
     (if clean (print (cat "[OK] stack-protected C11 caller (" (str cc) ")")))
     (if (null vg) (print "[SKIP] Valgrind not installed")
-      (progn (run-verdict (memcheck-argv bin) mutant)
+      (progn (run-verdict (memcheck-argv (str vg) bin) mutant)
              (if clean (print "[OK] Valgrind: 0 errors, 0 leaks"))))
     (if (null clang) (print "[SKIP] Clang not installed")
       (progn

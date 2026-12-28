@@ -8,6 +8,7 @@
 (import ml.plan_opt_rt :as po)
 (import ml.num :as num)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml_recsys_str_pure_helpers :only (sh-quote))
 
@@ -100,9 +101,10 @@
          (vg (sh/which "valgrind"))
          (_vg (if (null vg)
                 (print "[SKIP] FP8 codec Valgrind Memcheck: valgrind not found")
-                (let ((vr (sh/exec-cmd (list (str vg) "--leak-check=full"
-                                             "--errors-for-leak-kinds=definite,indirect"
-                                             "--error-exitcode=99" bin) "")))
+                (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) dir
+                                         (list "--leak-check=full"
+                                               "--errors-for-leak-kinds=definite,indirect"
+                                               "--error-exitcode=99" bin)) "")))
                   (check (fx= (at vr 0) 0) (cat "FP8 codec Valgrind Memcheck failed: " (at vr 2)))
                   (print "[PASS] FP8 codec Valgrind Memcheck: 0 errors, 0 leaks"))))
          (p (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))

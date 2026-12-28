@@ -2,6 +2,7 @@
 (module posix_cases.leaf
   (export w-cls-table check-header-parity hosted-programs a64-programs)
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import san_probe :as sp)
   (import db_mobile.store :as st)
@@ -600,7 +601,8 @@
                  ((null cc) (print (cat "[SKIP] posix_leaf_s " tag " Valgrind: C compiler not found")) nil)
                  (t (list (vec (cat "posix_leaf_s " tag " x86-64 Valgrind")
                                (append (list cc "-O1" "-g") (append base (list "-o" vexe)))
-                               (list vg "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" vexe)
+                               (vgs/valgrind-argv vg wd
+                                 (list "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" vexe))
                                "[PASS] posix_leaf_s"))))))
       (append p1 p2)))
 

@@ -1,6 +1,7 @@
 ;;; Shared host probes, warning checks and native link inputs for the Touch test shards.
 (module touch_native_support
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import san_probe :as sp)
   (export core-srcs java-srcs run valgrind audit-no-reload audit-object cross-loop find-clang ios-asan
@@ -54,13 +55,14 @@
 
   ;; Run a binary under Valgrind, or report the optional host tool explicitly.
   (def valgrind ((label str) (argv (list str))) -> i64 (!io !exec !fs-ro)
-    (if (null (sh/sys-which "valgrind"))
-      (progn (print (cat "[SKIP] " label ": valgrind not found")) 0)
+    (if-some (vg (sh/sys-which "valgrind"))
       (run label
         (append
-          (list "valgrind" "--error-exitcode=1" "--leak-check=full"
-                "--show-leak-kinds=all" "-q")
-          argv))))
+          (vgs/valgrind-argv vg (sh/dirname (car argv))
+            (list "--error-exitcode=1" "--leak-check=full"
+                  "--show-leak-kinds=all" "-q"))
+          argv))
+      (progn (print (cat "[SKIP] " label ": valgrind not found")) 0)))
 
   ;; Reject release artifacts containing any hot-reload entrypoint.
   (def audit-no-reload ((label str) (bin str) (dynamic bool)) -> i64 (!io !exec)

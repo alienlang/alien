@@ -18,6 +18,7 @@
 (import bridges.leaf_suite_helpers :only (compile-gate-inlines))
 (import result :as res)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import audio_rt.kernels_w5 :as kw5)
 (import audio_rt.emit_c11 :as c11)
@@ -272,7 +273,8 @@
                    ((not (equal preload ""))
                     (list "env" "ALIEN_DUPLEX_REQUIRE_RT=1" (cat "LD_PRELOAD=" preload) bin))
                    ((not (null vg))
-                    (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite" bin))
+                    (vgs/valgrind-argv vg tmp
+                      (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite" bin)))
                    (t (list bin))))
                (rr (sh/exec-cmd run-cmd "")))
           (if (not (fx= (at rr 0) 0))
@@ -340,7 +342,7 @@
                               (list "-DADSP_USE_RT_INTERPOSE" preload (cat "-Wl,-rpath," tmp)) preload nil)))
          (r2 (build-and-run clang clang root tmp w9-source drv leaf shim aa cb objs "ubsan_trap"
                            (list "-fsanitize=undefined" "-fsanitize-trap=undefined") "" nil))
-         (vg (find-tool "valgrind"))
+         (vg (sh/which "valgrind"))
          (r3 (if (null vg)
                (progn (print "[SKIP] duplex_shim_test (valgrind): valgrind not found") 0)
                (build-and-run clang clang root tmp w9-source drv leaf shim aa cb objs "valgrind" nil "" vg)))

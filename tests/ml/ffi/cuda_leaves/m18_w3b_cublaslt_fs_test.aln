@@ -9,6 +9,7 @@
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_pure_helpers :only (syms->map))
@@ -1350,8 +1351,9 @@
                 (print "[OK] GCC -fstack-protector-strong -D_FORTIFY_SOURCE=2 host-integration + parity"))
               (let ((vg (sh/which "valgrind")))
                 (if (not (null vg))
-                  (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=1" "--leak-check=full"
-                                               "--errors-for-leak-kinds=all" gbin) "")))
+                  (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                           (list "--error-exitcode=1" "--leak-check=full"
+                                                 "--errors-for-leak-kinds=all" gbin)) "")))
                     (check! (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W3B_UBSAN_OK"))
                             (cat "valgrind failed: " (at vr 1) (at vr 2)))
                     (print "[OK] Valgrind 0 errors / 0 leaks on GCC SSP host-integration + parity"))

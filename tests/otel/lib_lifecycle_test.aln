@@ -6,6 +6,8 @@
 (import elf :as elf)
 (import result :as res)
 (import otel_test_kit :only (has-sub-p run-cmd check))
+(import sh :as sh)
+(import valgrind_support :as vgs)
 
 (def- which-path ((prog str)) -> str !exec
   (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) ""))
@@ -17,7 +19,7 @@
 
 ;; Build a --lib --otel object, link with a C host testing transient first-pthread shard retirement, reentrant
 ;; export-c trap preservation of outer spans, TLS destructor, fork quiescence rejection + recovery, and Valgrind.
-(def- test-lib-c-host ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+(def- test-lib-c-host ((dir str) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
   (if (not (which-p "gcc"))
     (progn (print "[SKIP] lib-lifecycle-c-host: gcc not found") fails)
     (let* ((aln-src
@@ -167,12 +169,9 @@
                      (and (fx= (nth 0 ga) 0) (fx= (nth 0 ra) 0) (has-sub-p (nth 1 ra) "LIB_OTEL_OK cnt=11"))
                      (cat "g=" (nth 3 ga) " rc=" (str (nth 0 ra)) " r=" (nth 3 ra)) f2))
                  (progn (print "[SKIP] lib-otel-c-host-asan-ubsan: libasan/libubsan not found") f2))))
-      ;; Keep Memcheck local: an inherited debuginfod server that a container cannot reach makes Valgrind wait
-      ;; out network timeouts for optional debug symbols, and the suite can time out before the host even runs.
-      (if (which-p "valgrind")
+      (if-some (vg (sh/which "valgrind"))
         (let ((rv (if (fx= (nth 0 gp) 0)
-                    (run-cmd (list "env" "-u" "DEBUGINFOD_URLS" "valgrind" "--error-exitcode=99"
-                                   "--errors-for-leak-kinds=none" b-plain))
+                    (run-cmd (vgs/valgrind-argv vg dir (list "--error-exitcode=99" "--errors-for-leak-kinds=none" b-plain)))
                     '(-1 "" "" ""))))
           (check "lib-otel-c-host-valgrind"
             (and (fx= (nth 0 rv) 0) (has-sub-p (nth 1 rv) "LIB_OTEL_OK cnt=11"))
@@ -1170,7 +1169,7 @@
       (seccomp-host-check dir "ps_mm" asrc csrc (list "--acr") "lib-shutdown-partial-shard-unmap-recovery" fails))))
 
 ;; Entry point running all Wave 2 --lib lifecycle and shared-rt ABI tests.
-(def xa-cli-main () (!io !fs !exec)
+(def xa-cli-main () (!io !fs !fs-ro !exec)
   (let* ((dir (cat "/tmp/alien-otel-lib-" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
          (f0 (test-lib-c-host dir 0))

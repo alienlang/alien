@@ -2,6 +2,7 @@
 
 (module vm_cases.parity_mutants
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import vm_cases.support :only (ok skip fail leaf-path first-failing))
@@ -25,7 +26,7 @@
 
   ;; Hosted parity at tier `o`: optimized, ASan+UBSan, then Valgrind with strided sweeps.
   (def hosted-parity ((wd str) (cc str) (htgt str) (o str)) -> i64 (!io !fs !exec !fs-ro)
-    (let* ((obj (leaf-path wd htgt o ".o")) (src (sh/path-join wd "drv_host.c")) (vg (oa/find-tool "valgrind"))
+    (let* ((obj (leaf-path wd htgt o ".o")) (src (sh/path-join wd "drv_host.c")) (vg (sh/which "valgrind"))
            (bin (sh/path-join wd (cat "drv_host" o))) (bsan (sh/path-join wd (cat "drv_san" o)))
            (_ (write-file src (drv-src (drv-pre-host (leaf-path wd htgt "-O2" ".h")) (drv-main-host))))
            (fl (list "-std=c11" "-g" "-Wall" "-Wextra" "-Werror" src obj "-o"))
@@ -40,7 +41,7 @@
         ((< r2 0) -1)
         ((null vg) (+ r2 (skip "Valgrind: valgrind not found")))
         ((< (build-run (cat "Valgrind " o) (list "true")
-                       (list vg "-q" "--error-exitcode=99" "--leak-check=full" bin "5000" "7"))
+                       (vgs/valgrind-argv vg wd (list "-q" "--error-exitcode=99" "--leak-check=full" bin "5000" "7")))
             0)
          -1)
         (t r2))))

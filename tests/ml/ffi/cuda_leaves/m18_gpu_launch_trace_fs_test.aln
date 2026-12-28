@@ -21,6 +21,7 @@
 ;;; (third argument of the program) before recording new digests. No GPU is used, so kernels do not run.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 
@@ -964,8 +965,9 @@
       (print "[SKIP] Clang trapping-UBSan trace: clang not found"))
     (if (stringp vg)
       (check-trace! "Valgrind Memcheck trace"
-                    (run-ok! "valgrind" (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
-                                              "--errors-for-leak-kinds=definite" bin "3" "9000"))
+                    (run-ok! "valgrind" (vgs/valgrind-argv (str vg) tmp
+                                          (list "-q" "--error-exitcode=99" "--leak-check=full"
+                                                "--errors-for-leak-kinds=definite" bin "3" "9000")))
                     "72" (list (list "gcc" "0f69b5339c7590dd") (list "clang" "0f69b5339c7590dd")))
       (print "[SKIP] Valgrind Memcheck trace: valgrind not found"))
     t))

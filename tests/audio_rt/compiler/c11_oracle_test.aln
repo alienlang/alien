@@ -8,6 +8,7 @@
 (import audio_rt_test_helpers :only (hex32 hex64))
 (import audio_rt_ref_helpers :only (section-events))
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import common_util :only (imin))
 (import audio_rt.obj_common :only (push-zeros!))
@@ -1084,8 +1085,9 @@
   (let ((vg (or (sh/which "valgrind") "")))
     (if (equal vg "")
       (progn (print "[SKIP] valgrind memory check: valgrind not found") "")
-      (let ((r (sh/exec-timeout 120 nil (list vg "--quiet" "--error-exitcode=99"
-                                              (sh/path-join dir "oracle_x64_swfma") "--valgrind") "")))
+      (let ((r (sh/exec-timeout 120 nil (vgs/valgrind-argv vg dir
+                                          (list "--quiet" "--error-exitcode=99"
+                                                (sh/path-join dir "oracle_x64_swfma") "--valgrind")) "")))
         (if (fx= (at r 0) 0) "" (cat "valgrind failed (exit " (str (at r 0)) "): " (at r 2)))))))
 
 ;; Read the exact audited objects in kernel order.

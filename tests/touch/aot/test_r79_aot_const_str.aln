@@ -4,6 +4,7 @@
 
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
 
@@ -153,5 +154,5 @@
                              ((not (= f3 0)) 1)
                              ((null vg) (progn (print "[SKIP] R79 const-str intern valgrind") 0))
                              (t (run "R79 const-str intern Valgrind"
-                                  (list vg "--leak-check=full" "--error-exitcode=1" rel-bin dir))))))
+                                  (vgs/valgrind-argv vg dir (list "--leak-check=full" "--error-exitcode=1" rel-bin dir)))))))
                   (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 f5))))))))))))))

@@ -10,6 +10,7 @@
 ;;;   Gate 3: planted faults in the leaves and in the C executors must all change the result
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_root_effect_helpers :only (find-bin))
@@ -743,8 +744,9 @@
       (progn
         (must-run! "valgrind compile" (compile-argv cc (list "-O1" "-g") "ext/ml" defs src o))
         (must-run! "valgrind link" (link-argv cc nil o objs exe))
-        (golden! "Valgrind" (list (str vg) "-q" "--error-exitcode=9" "--leak-check=full" "--show-leak-kinds=all"
-                                  "--errors-for-leak-kinds=all" exe)
+        (golden! "Valgrind" (vgs/valgrind-argv (str vg) dir
+                              (list "-q" "--error-exitcode=9" "--leak-check=full" "--show-leak-kinds=all"
+                                    "--errors-for-leak-kinds=all" exe))
                  (list "2" "2" "2" "0") "BD2 ops=19638 digest=cdc8810f617fd1fd")
         (print "[PASS] Gate 2: Valgrind 0 errors, 0 leaks")))
     t))

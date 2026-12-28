@@ -6,6 +6,7 @@
 
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 
 ;; The FFI program stays as Alien forms: --run cannot bind external symbols.
@@ -385,7 +386,8 @@
     (cond
       ((not valgrind) t)
       ((not (stringp vg)) (print "[SKIP] C caller: valgrind not found") t)
-      (t (run! (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" exe)
+      (t (run! (vgs/valgrind-argv (str vg) tmp
+                 (list "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" exe))
             "ISTFT_C_OK")
          (print "[PASS] C caller under Valgrind (0 errors, 0 leaks)") t))))
 

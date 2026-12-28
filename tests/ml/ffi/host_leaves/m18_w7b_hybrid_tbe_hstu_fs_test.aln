@@ -19,6 +19,7 @@
 ;;;      - Valgrind Memcheck (--leak-check=full, 0 errors, 0 definite/indirect leaks)
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import w2_leaf_audit :as wa)
@@ -1649,8 +1650,9 @@
                    "[OK] GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 -O2 -Werror host integration passed")))
         (if (null vg)
           (print "[SKIP] Valgrind Memcheck: valgrind not found")
-          (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                       "--errors-for-leak-kinds=definite,indirect" exe tmp) "")))
+          (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                   (list "--error-exitcode=99" "--leak-check=full"
+                                         "--errors-for-leak-kinds=definite,indirect" exe tmp)) "")))
             (wa/chk! (cat "Valgrind Memcheck failed (rc=" (str (at vr 0)) "): " (at vr 2))
                      (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7B_HOST_HARNESS_OK")))
             (print "[OK] Valgrind Memcheck: 0 errors, 0 definite/indirect leaks")))))

@@ -14,6 +14,7 @@
 ;;; small integers, whose sums are exact. Every operand ends at an unreadable page.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import testkit :as tk)
@@ -817,7 +818,9 @@
                     "Clang trapping UBSan")
       (print "[SKIP] Clang trapping UBSan: clang not found"))
     (if (stringp vg)
-      (run-harness! (list vg "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" (build! cc pdir "gemm-qmm-base" src (list "-O2") (cdr ov))) "Valgrind Memcheck")
+      (run-harness! (vgs/valgrind-argv vg dir
+                      (list "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"
+                            (build! cc pdir "gemm-qmm-base" src (list "-O2") (cdr ov)))) "Valgrind Memcheck")
       (print "[SKIP] Valgrind Memcheck: valgrind not found"))
     t))
 

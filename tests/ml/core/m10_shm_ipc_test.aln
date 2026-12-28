@@ -8,6 +8,7 @@
 
 (import str :as strx)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml_core_test_helpers :only (assert-eq assert-ok))
@@ -396,8 +397,9 @@
                                             "-Iext/ml" obj "tests/ml/fixtures/m10_shm_ring_stress.c")
                                       (append w2f (list "-o" bin "-pthread" "-ldl" "-lm"))) ""))
               (_b (assert-eq (cat "Valgrind stress build: " (at b 2)) 0 (at b 0)))
-              (r (sh/exec-cmd (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
-                                    "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99" bin "8") ""))
+              (r (sh/exec-cmd (vgs/valgrind-argv vg tmp
+                                (list "--leak-check=full" "--show-leak-kinds=definite,indirect"
+                                      "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99" bin "8")) ""))
               (_rm (sh/rm-rf tmp)))
          (assert-eq (cat "Valgrind SHM stress rc (stderr: " (at r 2) ")") 0 (at r 0))
          (assert-true "Valgrind SHM stress PASS line" (strx/contains (at r 1) "[stress] PASS"))

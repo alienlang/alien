@@ -3753,6 +3753,10 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
   - **File:** [`lib/audit_mods/san_probe.aln`](../lib/audit_mods/san_probe.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec` (imports `sh`)
   - **Key Exports & Role:** Cached sanitizer compiler probe (`probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags`): finds a compiler that compiles, links and runs a sanitized program; see [`SCRIPTING.md`](../lib/SCRIPTING.md#safety-notes).
+- **`valgrind_support`:**
+  - **File:** [`lib/audit_mods/valgrind_support.aln`](../lib/audit_mods/valgrind_support.aln)
+  - **Capabilities (max):** `pure` + `!fs-ro !exec` (imports `sh`)
+  - **Key Exports & Role:** Valgrind command lines for test gates with a glibc loader suppression (`valgrind-argv`, `ld-preload-supp-text`); see [`SCRIPTING.md`](../lib/SCRIPTING.md#safety-notes) for the exact match.
 - **`shard_plan`:**
   - **File:** [`lib/audit_mods/shard_plan.aln`](../lib/audit_mods/shard_plan.aln)
   - **Capabilities (max):** `pure`

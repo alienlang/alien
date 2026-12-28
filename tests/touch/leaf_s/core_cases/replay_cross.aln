@@ -1,6 +1,7 @@
 ;;; Turn replay and standalone schema calls use Alien drivers on every ABI.
 (module core_cases.replay_cross
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import core_cases.host_links :only (host-target need-run build-output))
@@ -158,7 +159,7 @@
            (os (build-output (list cc entry small) "-o" (cat wd "/schema-os.bin"))))
       (need-run (list o2))
       (need-run (list os))
-      (if vg (need-run (list vg "-q" "--error-exitcode=99" "--leak-check=full" os)))
+      (if vg (need-run (vgs/valgrind-argv vg wd (list "-q" "--error-exitcode=99" "--leak-check=full" os))))
       0))
 
   ;; Run both shipped levels and Memcheck before replaying the fixed mutation inventory.
@@ -169,10 +170,10 @@
                                   (cat wd "/core_cases_host.o")))
              (fast (cases-obj root source tgt "-O2" (cat wd "/core_cases_host_o2")))
              (small (cases-obj root source tgt "-Os" (cat wd "/core_cases_host_os")))
-             (r2 (cases-run cc entry fast)) (rs (cases-run cc entry small)) (vg (oa/find-tool "valgrind")))
+             (r2 (cases-run cc entry fast)) (rs (cases-run cc entry small)) (vg (sh/which "valgrind")))
         (native-schema root wd cc tgt vg)
         (if (not (= (+ (at r2 0) (at rs 0)) 0)) (error "core turn replay failed"))
-        (if vg (need-run (list vg "-q" "--error-exitcode=99" (cat small ".bin"))))
+        (if vg (need-run (vgs/valgrind-argv vg wd (list "-q" "--error-exitcode=99" (cat small ".bin")))))
         (let* ((imports (import-cases root tgt (cat wd "/core-native-import-cases")))
                (ie (replay-entry root tgt (cat root "/tests/touch/leaf_s/helpers/core_import_entry.aln") (cat wd "/core-native-import-entry.o"))))
           (native-import-runs (list wd (cat wd "/size")) cc imports ie tgt))

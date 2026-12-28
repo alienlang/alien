@@ -18,6 +18,7 @@
 ;;; harness skips (CPU_WPACK f32 needs an AVX-512F build and CPU) is reported as [SKIP], never as [PASS].
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_cpu_pure_helpers :only (present))
@@ -175,9 +176,10 @@
 ;; Runs one harness case under Valgrind Memcheck (0 errors, 0 definite/indirect leaks), failing closed on any
 ;; error, skip, or missing completion marker. Uses a 2 GB quarantine so all 90 RtState sessions get fresh addresses.
 (def- run-vg-case ((vg str) (bin str) (mode str)) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((res (sh/exec-timeout 600 nil (list vg "--error-exitcode=99" "--leak-check=full"
-                                             "--errors-for-leak-kinds=definite,indirect"
-                                             "--freelist-vol=2000000000" "--freelist-big-blocks=0" bin mode) ""))
+  (let* ((res (sh/exec-timeout 600 nil (vgs/valgrind-argv vg (sh/dirname bin)
+                                         (list "--error-exitcode=99" "--leak-check=full"
+                                               "--errors-for-leak-kinds=definite,indirect"
+                                               "--freelist-vol=2000000000" "--freelist-big-blocks=0" bin mode)) ""))
          (rc (at res 0))
          (out (at res 1))
          (err (at res 2))

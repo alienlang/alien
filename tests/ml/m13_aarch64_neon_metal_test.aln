@@ -3,6 +3,7 @@
 ;;; shaders, and strict zero-warning x86-64 / AArch64 builds for Alien-ML.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rtb)
@@ -486,8 +487,9 @@
   (let ((vg (ch/resolve-exe-path "valgrind")))
     (if (null vg)
       (print "[SKIP] Valgrind Memcheck of the Pure-Alien Metal driver: valgrind not found")
-      (let ((out (checked! timer "1200" (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
-                                              "--errors-for-leak-kinds=definite" exe))))
+      (let ((out (checked! timer "1200" (vgs/valgrind-argv (str vg) (sh/dirname exe)
+                                          (list "-q" "--error-exitcode=99" "--leak-check=full"
+                                                "--errors-for-leak-kinds=definite" exe)))))
         (expect-contains! "valgrind full Metal driver" out "failures=0")
         (expect-contains! "valgrind full Metal driver" out "METAL_SKIP_NO_DEVICE")
         (print "[PASS] Valgrind Memcheck: Pure-Alien Metal driver + NEON headers, 0 errors, 0 definite leaks")))

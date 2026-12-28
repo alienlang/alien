@@ -24,6 +24,7 @@
 (import ml.runtime_build :as rb)
 (import ml.runtime_bulk :as bulk)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import result :as r)
 (import ml_common_helpers :as mh)
@@ -172,8 +173,9 @@
     (let ((vg (sh/which "valgrind")))
       (if (null vg)
         (print "[SKIP] valgrind CPU harness: valgrind not found")
-        (let ((v (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
-                                    "--show-leak-kinds=definite,indirect" "-q" bin "--cpu") "")))
+        (let ((v (sh/exec-cmd (vgs/valgrind-argv (str vg) (sh/dirname bin)
+                                (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                      "--show-leak-kinds=definite,indirect" "-q" bin "--cpu")) "")))
           (check (cat "valgrind CPU harness (exit " (str (at v 0)) "): " (at v 2)) (fx= 0 (at v 0)))
           (print "[PASS] valgrind CPU harness: 0 errors, 0 definite / indirect leaks"))))
     (print "[PASS] Gate 2: CPU i32 == mixed == i64 TBE_FWD / TBE_QUANT_FWD / TBE_BWD_ADAGRAD, fail-closed cases")

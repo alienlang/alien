@@ -18,6 +18,7 @@
 ;;;           + Pure-Alien 1 MiB alien_ml_ffi_rpc framing guard vs the same in-process memcpy + 3 memchr
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
@@ -1088,7 +1089,8 @@
          (vg-w (sh/which "valgrind")))
     (print "[PASS] Gate 3a: Pure-Alien C-ABI 18/18 differential + edge/SIGILL/precedence/hostile + 512-round fuzz passed")
     (if (not (null vg-w))
-      (let ((rv (sh/exec-cmd (list (str vg-w) "--quiet" "--error-exitcode=99" "--leak-check=full" drv-bin) "")))
+      (let ((rv (sh/exec-cmd (vgs/valgrind-argv (str vg-w) tmp
+                               (list "--quiet" "--error-exitcode=99" "--leak-check=full" drv-bin)) "")))
         (chk! (cat "Gate 3b Valgrind Memcheck on linked leaf machine code failed: " (at rv 2))
               (and (fx= (at rv 0) 0) (s/contains (at rv 1) "GATE3_ALL_18_OK")))
         (print "[PASS] Gate 3b: Valgrind Memcheck on linked freestanding leaf machine code passed (0 errors, 0 leaks)"))

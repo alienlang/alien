@@ -18,6 +18,7 @@
 
 (import str :as strx)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml.gguf :as gg)
@@ -136,8 +137,9 @@
          (vg (sh/which "valgrind")))
     (if (null vg)
       (progn (print "[SKIP] valgrind m14_qdecode_ffi_leak_cabi_test: valgrind not found") t)
-      (let ((rv (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full"
-                                   "--errors-for-leak-kinds=definite,indirect" fb-vg) "")))
+      (let ((rv (sh/exec-cmd (vgs/valgrind-argv vg dir
+                               (list "--error-exitcode=99" "--leak-check=full"
+                                     "--errors-for-leak-kinds=definite,indirect" fb-vg)) "")))
         (check (cat "valgrind m14_qdecode_ffi_leak_cabi_test failed (rc="
                  (str (at rv 0)) "): " (at rv 2))
                (and (fx= (at rv 0) 0) (strx/contains (at rv 1) "M14_QD_FFI_LEAK_OK")))

@@ -1,6 +1,7 @@
 ;;; Native Alien callers, checked C boundaries, and per-profile core object audits.
 (module core_cases.host_checks
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import core_cases.object_audit :only (expected-leaf-names))
@@ -39,14 +40,14 @@
            (probe (build-output (list alien "--target" htgt "--caps" "none" "--file"
                                       (cat root "/tests/touch/leaf_s/helpers/core_sanitizer_probe.aln"))
                                 "--out-obj" (cat wd "/san_probe.o")))
-           (san (pick-san-cc probe flags)) (vg (oa/find-tool "valgrind")))
+           (san (pick-san-cc probe flags)) (vg (sh/which "valgrind")))
       (if san
         (let ((checked (build-output (cons san (append flags args)) "-o" (cat wd "/core_unit_san"))))
           (need-run (list checked))
           (print "[OK] test_core_leaf_s (C boundaries ASan+UBSan: 0 errors)"))
         (print "[SKIP] test_core_leaf_s (ASan+UBSan): sanitizer runtime unavailable"))
       (if vg
-        (progn (need-run (list vg "--error-exitcode=99" "--leak-check=full" "-q" bin))
+        (progn (need-run (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "--leak-check=full" "-q" bin)))
                (print "[OK] test_core_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)"))
         (print "[SKIP] test_core_leaf_s (Valgrind): valgrind not found"))
       (print (s/trim out))

@@ -7,6 +7,7 @@
 ;;;     the Pure-Alien FSM compiler is covered through the public C ABI by tests/ml/llm/alien_serve_host_core.aln and M40
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 
@@ -14,11 +15,6 @@
 (def- find-tool ((name str)) -> str (!fs-ro !exec)
   (let ((local (sh/path-join "build" name)))
     (if (sh/exec-p local) local (or (sh/which name) name))))
-
-;; Runs one Valgrind command with DEBUGINFOD_URLS cleared. With it set, Valgrind waits out network
-;; timeouts for debug information these probes never need; every other command keeps its environment.
-(def- run-valgrind ((argv (list str))) -> (tuple i64 str str) !exec
-  (sh/exec-env (list (cons "DEBUGINFOD_URLS" nil)) argv ""))
 
 ;; Extra C externs for Vulkan SPIR-V and AlienServe FSM leaf edge regression tests.
 (def- edge-externs-src () -> str
@@ -982,8 +978,9 @@
                   (print "[PASS] mock_libcublas_fs parity/aliasing/INT64_MAX/rounding/graph probe")
                   (print "[SKIP] mock_libcublas_fs Valgrind Memcheck: valgrind not found")
                   t)
-                (let ((rv (run-valgrind (list (str vg) "--tool=memcheck" "--error-exitcode=99" "--leak-check=full"
-                                              exe cu-so cb-so))))
+                (let ((rv (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                          (list "--tool=memcheck" "--error-exitcode=99" "--leak-check=full"
+                                                exe cu-so cb-so)) "")))
                   (if (fx= (at rv 0) 0)
                     (progn
                       (relay-probe-skips! (at rv 1))
@@ -1299,10 +1296,11 @@
             (print "[PASS] mock_libcuda_fs argsort/topk/fp8-fma/gemm-epi/cr9-snan/graph probe")
             (print "[SKIP] mock_libcuda_fs Valgrind Memcheck: valgrind not found")
             t)
-          (let* ((rv (run-valgrind (list (str vg) "--tool=memcheck" "--error-exitcode=99" "--leak-check=full"
-                                         exe cu-so)))
+          (let* ((rv (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                     (list "--tool=memcheck" "--error-exitcode=99" "--leak-check=full"
+                                           exe cu-so)) ""))
                  (rh (if (fx= (at rv 0) 0)
-                       (run-valgrind (list (str vg) "--tool=helgrind" "--error-exitcode=98" exe cu-so))
+                       (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp (list "--tool=helgrind" "--error-exitcode=98" exe cu-so)) "")
                        rv)))
             (if (fx= (at rh 0) 0)
               (progn

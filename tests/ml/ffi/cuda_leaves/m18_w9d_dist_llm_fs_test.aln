@@ -14,6 +14,7 @@
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (find-tool))
@@ -756,8 +757,9 @@
               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9D_C11_PARITY_OK")))
         (print "[OK] GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 W9D adversarial/parity harness passed")
         (if (stringp vg)
-          (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                       "--errors-for-leak-kinds=definite,indirect" bin) "")))
+          (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                   (list "--error-exitcode=99" "--leak-check=full"
+                                         "--errors-for-leak-kinds=definite,indirect" bin)) "")))
             (chk! (cat "Valgrind Memcheck failed: " (at vr 1) (at vr 2))
                   (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W9D_C11_PARITY_OK")))
             (print "[OK] Valgrind Memcheck W9D adversarial/parity harness passed (0 errors, 0 leaks)"))

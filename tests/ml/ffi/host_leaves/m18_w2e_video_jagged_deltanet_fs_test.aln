@@ -8,6 +8,7 @@
 ;;;   - ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln (dn_as_*)
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import w2_leaf_audit :as wa)
@@ -1263,7 +1264,8 @@
                    (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2E_UBSAN_HOST_OK")))
           (let ((vg (sh/which "valgrind")))
             (if (stringp vg)
-              (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" exe) "")))
+              (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                       (list "--error-exitcode=99" "--leak-check=full" "--quiet" exe)) "")))
                 (wa/chk! (cat "Valgrind W2E host failed: " (at vr 1) (at vr 2))
                          (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W2E_UBSAN_HOST_OK")))
                 (print "[OK] Valgrind Memcheck W2E host-integration (incl. C1 n_retired==32 repro): 0 errors, 0 leaks"))

@@ -15,6 +15,7 @@
 ;;;           (PA/DS/FA/FB128 zero-padded RPC + CPU FFI WGMMA K=258 & -0.0 bit-exactness).
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (find-tool))
@@ -913,7 +914,7 @@
              (vcr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" csrc)
                                        objs (list "-o" vexe "-lm")) ""))
              (_vck (chk! (cat "Gate 3 valgrind binary compile failed: " (at vcr 2)) (fx= (at vcr 0) 0)))
-             (vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" vexe) "")))
+             (vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp (list "--error-exitcode=99" "--leak-check=full" "--quiet" vexe)) "")))
         (chk! (cat "Gate 3 Valgrind Memcheck failed (rc=" (str (at vr 0)) "): " (at vr 1) (at vr 2))
               (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W10_63_LEAF_C11_OK")))
         (print "[OK] Gate 3b: Valgrind Memcheck passed (0 errors, 0 leaks across all 63 leaves)"))

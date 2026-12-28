@@ -44,6 +44,7 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import san_probe :as sp)
 (import str :as s)
 (import ml_gpu_pure_helpers :only (cli-has count-sub drop-n))
@@ -1443,9 +1444,10 @@
   (let ((vg (sh/which "valgrind")))
     (if (null vg)
       (progn (print "[SKIP] valgrind m13_gpu_plan_perf harness: valgrind not found") t)
-      (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full"
-                                  "--errors-for-leak-kinds=definite,indirect"
-                                  hb "topk-overlap") "")))
+      (let ((r (sh/exec-cmd (vgs/valgrind-argv vg (sh/dirname hb)
+                              (list "--error-exitcode=99" "--leak-check=full"
+                                    "--errors-for-leak-kinds=definite,indirect"
+                                    hb "topk-overlap")) "")))
         (check (cat "valgrind m13_gpu_plan_perf harness: rc=" (str (at r 0)) " " (s/trunc (at r 2) 1500 "..."))
                (fx= 0 (at r 0)))
         (print "[M13-PERF] valgrind native Alien harness (--mode topk-overlap): 0 errors, 0 definite/indirect leaks PASS")

@@ -13,6 +13,7 @@
 ;;;   Gate 4: planted faults in the leaves and in the C executor must all change the result
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 
 (def- check! ((label str) (ok bool)) -> bool !io
@@ -805,8 +806,8 @@
         (golden! "ASan + UBSan" (list exe) (some-files))
         (print "[PASS] Gate 2: Clang ASan + UBSan")))
     (if (not (stringp vg)) (print "[SKIP] Valgrind: valgrind not found")
-      (let ((argv (list "env" "DEBUGINFOD_URLS=" (str vg) "-q" "--error-exitcode=9" "--leak-check=full"
-                        "--errors-for-leak-kinds=all" exe)))
+      (let ((argv (vgs/valgrind-argv (str vg) dir (list "-q" "--error-exitcode=9" "--leak-check=full"
+                                                        "--errors-for-leak-kinds=all" exe))))
         (must-run! "valgrind build" (build-argv cc (list "-O1" "-g") (header) src objs exe))
         (golden! "Valgrind" argv (all-steps))
         (golden! "Valgrind" argv (no-flags))

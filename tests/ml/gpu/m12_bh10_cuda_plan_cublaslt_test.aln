@@ -20,6 +20,7 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml_gpu_test_helpers :only (arg-after expect-ok fill-f32! fill-i64! info-field))
 
@@ -228,9 +229,10 @@
                                                              w2f (list "-o" vbin "-pthread" "-ldl" "-lm")) "")))
                                 (check (cat "build lt bufs unit (valgrind): " (at vb 2)) (fx= 0 (at vb 0))))
                               t))
-                       (vr (sh/exec-cmd (list (str vg) "--leak-check=full"
-                                              "--errors-for-leak-kinds=definite,indirect"
-                                              "--error-exitcode=99" vbin) "")))
+                       (vr (sh/exec-cmd (vgs/valgrind-argv (str vg) dir
+                                          (list "--leak-check=full"
+                                                "--errors-for-leak-kinds=definite,indirect"
+                                                "--error-exitcode=99" vbin)) "")))
                   (check (cat "lt bufs unit Valgrind Memcheck: " (at vr 1) (at vr 2))
                          (and (fx= 0 (at vr 0)) (s/contains (at vr 1) "BH10_LT_UNIT_PASSED")))
                   (print "[BH10] cuBLASLt per-stream buffer unit (Valgrind Memcheck: 0 errors, 0 leaks) PASS")))))

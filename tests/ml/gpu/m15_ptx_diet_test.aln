@@ -18,6 +18,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import testkit :as tk)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -389,7 +390,7 @@
 
 ;; Valgrind memcheck (errors and every leak kind fail) of a baseline -O2 build on the four smallest packed images.
 (def- test-valgrind! ((ccs (list str)) (tmp str) (leaf-objs (list str)) (corpus str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((vg (tool "valgrind")) (small (sh/path-join tmp "corpus_small")) (bin (sh/path-join tmp "codec_vg")))
+  (let ((vg (or (sh/which "valgrind") "")) (small (sh/path-join tmp "corpus_small")) (bin (sh/path-join tmp "codec_vg")))
     (if (fx= (len vg) 0)
       (tk/skip! "codec Valgrind" "valgrind not found")
       (let* ((names (smallest (s/split-lines (read-file (sh/path-join corpus "list.txt"))) corpus 4))
@@ -398,7 +399,8 @@
              (sm-stream (emit-codec-stream! small (sh/path-join tmp "small.stream"))))
         (check! "Valgrind codec build" (fx= (len (build-codec-test (car ccs) (list "-O2" "-g") leaf-objs bin)) 0))
         (print (cat "  [PASS] Valgrind (0 errors, 0 leaks): "
-                    (run-codec-test! "valgrind" (list vg "--error-exitcode=9" "--leak-check=full" "--errors-for-leak-kinds=all" "-q")
+                    (run-codec-test! "valgrind" (vgs/valgrind-argv vg tmp
+                                                  (list "--error-exitcode=9" "--leak-check=full" "--errors-for-leak-kinds=all" "-q"))
                                      bin sm-stream)))
         t))))
 

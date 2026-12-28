@@ -16,6 +16,7 @@
 ;;;           ncclGroupEnd cleanup on send failure, and M4 error-code precedence.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_root_pure_helpers :only (patch-bytes rd-u16 rd-u32))
@@ -1310,7 +1311,8 @@
         (print "[SKIP] Gate 3 Clang trapping UBSan: clang not found")))
     (let ((vg (sh/which "valgrind")))
       (if (not (null vg))
-        (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" exe "--vg") "")))
+        (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                 (list "--error-exitcode=99" "--leak-check=full" "--quiet" exe "--vg")) "")))
           (chk! (cat "Gate 3 Valgrind Memcheck failed: " (at vr 1) (at vr 2))
                 (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_DIRECT_CABI_AND_FUZZ_OK"))))
         (print "[SKIP] Gate 3 Valgrind Memcheck: valgrind not found")))

@@ -7,6 +7,7 @@
 ;;;   - ext/ml/rt_recsys_e2e_leaves.aln (rs_as_emb_name)
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (find-tool))
@@ -870,7 +871,8 @@
       (let* ((bp (build! cc plain nil))
              (rp (cond ((not (fx= (at bp 0) 0)) bp)
                        ((null vg) (sh/exec-cmd (list plain) ""))
-                       (t (sh/exec-cmd (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" plain) ""))))
+                       (t (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                         (list "-q" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" plain)) ""))))
              (bu (if (null clang) nil
                    (build! (str clang) ubsan (list "-fsanitize=undefined,alignment" "-fsanitize-trap=undefined,alignment"))))
              (ru (cond ((null bu) nil) ((fx= (at bu 0) 0) (sh/exec-cmd (list ubsan) "")) (t bu))))

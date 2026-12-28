@@ -4,6 +4,7 @@
 ;;; programs under pure_drivers/ are Alien on every target, and no git history is needed.
 (import ml.cabi_harness :as ch)
 (import sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import leaf_obj_audit :as oa)
 
@@ -284,8 +285,9 @@
            (_ (link-run linker objs obj bin nil 0 "host -Os parity"))
            (so-skips (so-check cc dir target source)))
       (if (null vg) (print "[SKIP] codec memory check: valgrind not found")
-        (exact 0 "Valgrind parity" (list vg "--quiet" "--error-exitcode=44" "--leak-check=full"
-                                       "--errors-for-leak-kinds=all" bin)))
+        (exact 0 "Valgrind parity" (vgs/valgrind-argv vg dir
+                                     (list "--quiet" "--error-exitcode=44" "--leak-check=full"
+                                           "--errors-for-leak-kinds=all" bin))))
       (check-mutants target dir src linker objs cases 1)
       (print "[PASS] AMST UTF-8 slice-length mutant: exact exit 42")
       (check-c-mutants cc os (read-file "ext/touch/core/am_codec.c") linker objs obj c-cases 1)

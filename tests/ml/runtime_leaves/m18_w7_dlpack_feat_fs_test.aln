@@ -22,6 +22,7 @@
 ;;;           no-pool, >2^28 bounds, and 20,480-pool.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_root_effect_helpers :only (find-tool))
@@ -1005,8 +1006,9 @@
                     (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7_CABI_PARITY_AND_FUZZ_OK"))))
          (vg (sh/which "valgrind")))
     (if (stringp vg)
-      (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                   "--errors-for-leak-kinds=definite,indirect" drv-bin) "")))
+      (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                               (list "--error-exitcode=99" "--leak-check=full"
+                                     "--errors-for-leak-kinds=definite,indirect" drv-bin)) "")))
         (chk! (cat "Valgrind Memcheck failed rc=" (str (at vr 0)) ": " (at vr 2))
               (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_CABI_PARITY_AND_FUZZ_OK")))
         (print "[PASS] Gate 3: all 45 W7 leaves direct C-ABI parity + M2/L1/L3/Astra-L1/C1 hostile tests + 200x fuzz + Valgrind (0 errors, 0 leaks)"))

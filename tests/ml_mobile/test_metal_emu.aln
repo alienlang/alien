@@ -7,6 +7,7 @@
 
 (import msl_instrument :as inst)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import devtools.ml_mobile_metal :as shader)
 (import str :as s)
 (import ml_mobile.metal_kernels_gpu :as gpu)
@@ -471,13 +472,12 @@
 
 ;; Limit default pthread stacks to 256 KiB. Memcheck updates shadow memory when glibc
 ;; changes stack protection, and a threadgroup can have up to 256 lanes.
-(def- memcheck-msl-argv ((vg str) (bin str) (args (list str))) -> (list str)
-  (append (list "/bin/sh" "-c" "ulimit -S -s 256 && exec \"$@\"" "msl-memcheck"
-                vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99" bin)
-          args))
+(def- memcheck-msl-argv ((vg (list str)) (bin str) (args (list str))) -> (list str)
+  (append (list "/bin/sh" "-c" "ulimit -S -s 256 && exec \"$@\"" "msl-memcheck")
+          (append vg (cons bin args))))
 
 ;; Build one job per independent suite, in the supplied order.
-(def- memcheck-msl-specs ((vg str) (bin str) (names (list str)) (secs i64)) -> (list any)
+(def- memcheck-msl-specs ((vg (list str)) (bin str) (names (list str)) (secs i64)) -> (list any)
   (if (null names) nil
     (cons (vec (car names) (memcheck-msl-argv vg bin (list "--smoke" (car names))) nil nil secs)
           (memcheck-msl-specs vg bin (cdr names) secs))))
@@ -553,7 +553,7 @@
                         (string-join expected " ") ", executed " (string-join actual " "))) nil))))
 
 ;; Bound the malformed-argument canary and require its exact usage error.
-(def- memcheck-msl-bad-argv? ((vg str) (bin str) (secs i64)) -> bool (!io !fs-ro !exec)
+(def- memcheck-msl-bad-argv? ((vg (list str)) (bin str) (secs i64)) -> bool (!io !fs-ro !exec)
   (let ((r (sh/exec-timeout secs nil (memcheck-msl-argv vg bin (list "--bogus")) "")))
     (if (and (fx= (at r 0) 2)
              (equal (s/trim (at r 2)) "usage: msl_cpu_emu [--fast|--full|--smoke [SUITE]]"))
@@ -562,10 +562,12 @@
                              (if (fx= (at r 0) 124) ", timed out" "") "): " (at r 2))) nil))))
 
 ;; Run all valid suites, longest first, and require a clean exit 2 for malformed argv.
-(def- run-memcheck-msl-suites ((vg str) (bin str) (mutant (? str)) (workers i64)) -> i64 (!io !fs-ro !exec !actors !try)
+(def- run-memcheck-msl-suites ((vg-bin str) (bin str) (mutant (? str)) (workers i64)) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((names (list "matmul-q4-k" "matmul-q6-k" "matmul-q8-0" "matmul-q4-0" "kv-attn" "attn-wide" "step"
                       "qualification" "bounds" "faults" "embed-norm" "elem-rope" "probes" "quantizer" "div" "sqrt"))
          (secs 600)
+         (vg (vgs/valgrind-argv vg-bin (sh/dirname bin)
+               (list "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99")))
          (specs (memcheck-msl-specs vg bin names secs))
          (jobs (if mutant
                  (cons (vec "mxcsr-lane7" (memcheck-msl-argv vg mutant (list "--memcheck-canary")) nil nil secs) specs)

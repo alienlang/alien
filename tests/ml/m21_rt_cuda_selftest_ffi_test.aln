@@ -26,6 +26,7 @@
 ;;; TSan `thread:rt_pal_spawn_thread` suppression merged into TSAN_OPTIONS), passed only to the suite that spawns actors.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
@@ -1087,7 +1088,8 @@
          (actors (equal kind "actors"))
          (argv (if (null vg)
                  (list test-bin fix-dir "native")
-                 (append (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible")
+                 (append (vgs/valgrind-argv vg fix-dir
+                           (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"))
                          (append (if actors (list (cat "--suppressions=" (valgrind-supp-path fix-dir))) nil) (list test-bin fix-dir "valgrind")))))
          (marker (suite-verdict label (not (null vg))))
          (r (xa-try (lambda () (run-limited tmo env argv)))))

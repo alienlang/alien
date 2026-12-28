@@ -19,6 +19,7 @@
 ;;; spawn site (rt_pal_spawn_thread): a Valgrind actor-TLS suppression and a TSan `thread:` suppression (merged into TSAN_OPTIONS).
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import testkit :as tk)
@@ -767,8 +768,9 @@
          (env (if (null vg) base-env (cons (cons "ALIEN_ML_VALGRIND" "1") base-env)))
          (argv (if (null vg)
                  (list test-bin fix-dir)
-                 (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"
-                       (cat "--suppressions=" (valgrind-supp-path fix-dir)) test-bin fix-dir)))
+                 (vgs/valgrind-argv vg fix-dir
+                   (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"
+                         (cat "--suppressions=" (valgrind-supp-path fix-dir)) test-bin fix-dir))))
          (r (xa-try (lambda () (sh/exec-timeout tmo env argv "")))))
     (if (not (eq (at r 0) 'ok))
       (progn (print-err (cat "[FAIL] m20_rt_cpu_selftest_ffi_test: " label ": exec error: " (str (at r 1)))) nil)

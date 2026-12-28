@@ -243,6 +243,7 @@
       "tests/tooling/test_tree_test.aln"
       "tests/tooling/pkg_exclude_test.aln"
       "tests/tooling/pkg_test_selection_test.aln"
+      "tests/tooling/valgrind_support_test.aln"
       "tests/rt3_tls_check.aln"
       "tests/tooling/dwarf_debuginfo_test.aln"
       "tests/compiler/debug_info/p3_dwarf_a64_macho_test.aln"
@@ -1657,7 +1658,8 @@
       (vec "lib-proc-group-test" "tests/test_proc_group.aln" nil)
       (vec "lib-image-qa-test" "tests/test_image_qa.aln" nil)
       (vec "rt-fd-fchmod-test" "tests/test_fd_fchmod.aln" nil)
-      (vec "rt-proc-pgrp-test" "tests/test_proc_pgrp.aln" nil)))
+      (vec "rt-proc-pgrp-test" "tests/test_proc_pgrp.aln" nil)
+      (vec "lib-valgrind-support-test" "tests/tooling/valgrind_support_test.aln" nil)))
 
   ;; Preserve the order of the library package, scripting, and library jobs in Wave 1.
   (def xrt-wave1-lib-jobs () -> (list XrtLibJobSpec)

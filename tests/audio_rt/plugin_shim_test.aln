@@ -12,6 +12,7 @@
 (import result :as res)
 (import bridges.leaf_abi_build :as probe)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import audio_rt.graph :as gr)
 (import audio_rt.lower :as lw)
@@ -100,7 +101,7 @@
     "};\n"))
 
 ;; Run the independent CLAP atomic lane on both existing sanitizer builds.
-(def- run-atomic-batch-suite ((tmp str) (iso-so str) (supp str)) -> i64 (!io !exec)
+(def- run-atomic-batch-suite ((tmp str) (iso-so str) (supp str)) -> i64 (!io !fs-ro !exec)
   (let* ((b-int (sh/path-join tmp "plugin_shim_rt_interpose"))
          (b-ub (sh/path-join tmp "plugin_shim_ubsan_trap"))
          (e1 (sh/exec-cmd (list "env" (cat "LD_PRELOAD=" iso-so) b-int "--atomic-batch") ""))
@@ -112,9 +113,10 @@
        (progn (print-err (cat "[FAIL] clap_atomic ubsan rc=" (str (at e2 0)) ":\n" (at e2 2))) 1))
       (t
        (print "[OK] plugin_shim_test (CLAP atomic multi-param note batching: rt_interpose + ubsan)")
-       (if-some (vg (find-tool "valgrind"))
-         (let ((e3 (sh/exec-cmd (list vg "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
-                                      "--errors-for-leak-kinds=definite,indirect,possible" supp b-ub "--atomic-batch") "")))
+       (if-some (vg (sh/which "valgrind"))
+         (let ((e3 (sh/exec-cmd (vgs/valgrind-argv vg tmp
+                                  (list "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
+                                        "--errors-for-leak-kinds=definite,indirect,possible" supp b-ub "--atomic-batch")) "")))
            (if (fx= (at e3 0) 0)
              (progn (print "[PASS] plugin_shim_test (CLAP atomic multi-param note batching valgrind: memcheck + leak-free)") 0)
              (progn (print-err (cat "[FAIL] clap_atomic valgrind:\n" (at e3 2))) 1)))
@@ -327,8 +329,9 @@
           (t
            (probe/check-trap bin "plugin_fp_leaf")
            (print "[OK] plugin_shim_test (plugin FP leaves and Win32 fallback: ubsan)")
-           (if-some (vg (find-tool "valgrind"))
-             (let ((r (sh/exec-cmd (list vg "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full" supp bin) "")))
+           (if-some (vg (sh/which "valgrind"))
+             (let ((r (sh/exec-cmd (vgs/valgrind-argv vg tmp
+                                     (list "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full" supp bin)) "")))
                (if (fx= (at r 0) 0)
                  (progn (print "[OK] plugin_shim_test (plugin FP leaves: valgrind)") 0)
                  (progn (print-err (cat "[FAIL] plugin_fp_leaf valgrind:\n" (at r 2))) 1)))
@@ -380,10 +383,11 @@
                (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1)))))))))
 
 ;; Run `bin clap-so` under Valgrind `--fair-sched=yes --leak-check=full` when available.
-(def- run-valgrind ((bin str) (clap-so str) (tgt str) (supp str)) -> i64 (!io !exec)
-  (if-some (vg (find-tool "valgrind"))
-    (let ((r (sh/exec-cmd (list vg "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
-                                "--errors-for-leak-kinds=definite,indirect,possible" supp bin clap-so tgt "valgrind") "")))
+(def- run-valgrind ((bin str) (clap-so str) (tgt str) (supp str)) -> i64 (!io !fs-ro !exec)
+  (if-some (vg (sh/which "valgrind"))
+    (let ((r (sh/exec-cmd (vgs/valgrind-argv vg (sh/dirname bin)
+                            (list "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
+                                  "--errors-for-leak-kinds=definite,indirect,possible" supp bin clap-so tgt "valgrind")) "")))
       (if (fx= (at r 0) 0)
         (progn (print "[OK] plugin_shim_test (valgrind --fair-sched=yes memcheck + leak-free)") 0)
         (progn (print-err (cat "[FAIL] valgrind:\n" (at r 1) (at r 2))) 1)))

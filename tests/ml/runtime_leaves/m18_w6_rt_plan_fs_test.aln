@@ -18,6 +18,7 @@
 
 (import w14_pure_drivers.native_driver_build :as driver)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -702,11 +703,13 @@
     (driver/run! (list bin "--bench") marker)
     (if (null vg)
       (print "[SKIP] Gate 3b Valgrind Memcheck: valgrind not found")
-      (let* ((rv2 (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                     "--errors-for-leak-kinds=definite,indirect" ubin "--w6-rt-unit") ""))
+      (let* ((rv2 (sh/exec-cmd (vgs/valgrind-argv (str vg) dir
+                                 (list "--error-exitcode=99" "--leak-check=full"
+                                       "--errors-for-leak-kinds=definite,indirect" ubin "--w6-rt-unit")) ""))
              (_v2 (check! (cat "Valgrind w6_rt_unit failed: " (at rv2 2))
                           (and (fx= (at rv2 0) 0) (s/contains (at rv2 1) "W6_RT_UNIT_OK")))))
-        (driver/memcheck! (str vg) bin marker)
+        (driver/run! (vgs/valgrind-argv (str vg) dir
+                       (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" "--quiet" bin)) marker)
         (print "[PASS] Gate 3b: Valgrind Memcheck pure-Alien leaf driver + w6_rt_unit (0 errors, 0 leaks)")))
     (print "[PASS] Gate 3: pure-Alien direct C-ABI driver + R2/R3/R4 (C1/M2/M3/M4/M6/L3/L4) + seeded fuzz all 64 leaves (0 SIGILL/UB)")
     ubin))

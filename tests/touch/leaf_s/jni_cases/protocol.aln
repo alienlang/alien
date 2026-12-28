@@ -2,6 +2,7 @@
 ;;; object-audit mutants that the JNI leaf suite requires the shared audit to reject.
 (module jni_cases.protocol
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import san_probe :as sp)
@@ -211,7 +212,7 @@
       (print (cat "[PASS] JNI protocol " opt ": native"))
       (let* ((s-vg (if (equal vg "")
                      (skip-leg (cat "Valgrind " opt) "valgrind not found")
-                     (progn (exact (list vg "-q" "--error-exitcode=99" "--leak-check=full" exe) 0)
+                     (progn (exact (vgs/valgrind-argv vg dir (list "-q" "--error-exitcode=99" "--leak-check=full" exe)) 0)
                             (print (cat "[PASS] JNI protocol " opt ": Valgrind"))
                             0)))
              (s-san (if (eq (car san) 'ok)
@@ -297,7 +298,7 @@
       (audit-mutants o2)
       (if (or (equal cc "") (equal (host-target) ""))
         (+ s-audit (skip-leg "protocol runtime" "needs a supported Linux host and clang or gcc"))
-        (let* ((vg (or (find-tool "valgrind") "")) (qemu (or (sh/find-qemu-aarch64) ""))
+        (let* ((vg (or (sh/which "valgrind") "")) (qemu (or (sh/find-qemu-aarch64) ""))
                (lld (or (find-tool "ld.lld") "")) (san (sp/probe-sanitizer-cc 'asan-ubsan nil))
                (s-o2 (plan-run o2 "-O2" cc vg san clang qemu lld))
                (s-os (plan-run os "-Os" cc vg san clang qemu lld)))

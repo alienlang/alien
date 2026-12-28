@@ -5,6 +5,7 @@
 ;;; rt_dist_cleanup_all, rt_dist_cleanup_owner) under Clang -O2 trapping UBSan (-Werror) and Valgrind Memcheck.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import m18_w8d_captured_replay_helpers :only (c-probe-captured))
@@ -1189,8 +1190,9 @@
                       (and (fx= (at rub 0) 0) (s/contains (at rub 1) "W8D_TEARDOWN_PROBES_OK")))))
     ;; Fair scheduling keeps a polling thread from starving the others: 21 s here instead of over 1,300 s.
     (if (not (null vg))
-      (let ((rvg (sh/exec-cmd (list (str vg) "--fair-sched=yes" "--error-exitcode=99" "--leak-check=full"
-                                    "--errors-for-leak-kinds=all" "-q" vg-bin) "")))
+      (let ((rvg (sh/exec-cmd (vgs/valgrind-argv (str vg) dir
+                                (list "--fair-sched=yes" "--error-exitcode=99" "--leak-check=full"
+                                      "--errors-for-leak-kinds=all" "-q" vg-bin)) "")))
         (check! (cat "Valgrind Memcheck teardown probe failed: " (at rvg 2))
                 (and (fx= (at rvg 0) 0) (s/contains (at rvg 1) "W8D_TEARDOWN_PROBES_OK"))))
       (let ((rp (sh/exec-cmd (list vg-bin) "")))

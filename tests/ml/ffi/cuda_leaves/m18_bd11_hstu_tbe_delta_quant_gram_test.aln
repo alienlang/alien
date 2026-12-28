@@ -12,6 +12,7 @@
 ;;; files and all 5 rewritten C headers (100% explicit assertion kills; 0 compile/link kills).
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 
@@ -2517,8 +2518,8 @@
     0))
 
 ;; Memcheck argv: treats every error and leak kind as exit code 99.
-(def- memcheck-argv ((vg str) (bin str)) -> (list str)
-  (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" bin))
+(def- memcheck-argv ((vg str) (bin str)) -> (list str) (!fs-ro !exec)
+  (vgs/valgrind-argv vg (sh/dirname bin) (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" bin)))
 
 ;; Private PID namespace prefix for mutants; containers may deny /proc mounts, so probe and drop
 ;; only --mount-proc when needed, keeping the stricter prefix (fail closed) when neither works.

@@ -30,6 +30,7 @@
 (import ml.runtime_build :as rb)
 (import ml.bin_codec :as bc)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import san_probe :as sp)
 (import str :as s)
 (import ml.cuda_ops :as cops)
@@ -1179,12 +1180,13 @@
       (r16-unit-run! bin mc mb (cdr names)))))
 
 ;; Runs each R16 unit scenario under Valgrind Memcheck (fail-closed on any Memcheck error/leak).
-(def- r16-unit-vg! ((vg str) (bin str) (mc str) (mb str) (names (list str))) -> bool (!io !exec)
+(def- r16-unit-vg! ((vg str) (bin str) (mc str) (mb str) (names (list str))) -> bool (!io !fs-ro !exec)
   (if (null names)
     t
-    (let* ((r (sh/exec-cmd (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
-                                 "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
-                                 bin (car names) mc mb) ""))
+    (let* ((r (sh/exec-cmd (vgs/valgrind-argv vg (sh/dirname bin)
+                             (list "--leak-check=full" "--show-leak-kinds=definite,indirect"
+                                   "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                   bin (car names) mc mb)) ""))
            (_c (check (cat "R16 unit Valgrind " (car names) ": " (at r 1) (at r 2))
                       (and (fx= 0 (at r 0)) (s/contains (at r 1) (cat "R16_UNIT_PASSED " (car names)))))))
       (r16-unit-vg! vg bin mc mb (cdr names)))))

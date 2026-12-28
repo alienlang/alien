@@ -59,6 +59,7 @@
 ;;;    both ptxas 12.9 and 13.5; a TP=1 engine configured with P2P reports requested P2P, active AUTO and last-step AUTO.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import alien_serve_mock_libcuda :as mlc)
 (import m40_serve_abi_harness :as abih)
@@ -1484,7 +1485,7 @@
 ;; Round 11 (Sol M2): builds the concurrent AsTpInfo driver against the real DSO + mock libcuda and runs it under Valgrind Helgrind:
 ;; 0 data races (any Helgrind error fails the gate). The DSO's AsTpInfo writes are lock-prefixed release stores and its reads acquire
 ;; loads; the pre-round-11 plain memcpy / plain stores were reported as races here. SKIPs only when valgrind is not installed.
-(def- check-tp-race! ((td str) (ccomp str) (san (list str)) (so-p str) (stub-so str)) -> i64 (!io !fs !exec)
+(def- check-tp-race! ((td str) (ccomp str) (san (list str)) (so-p str) (stub-so str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((src (cat td "/tp_race.c")) (bin (cat td "/tp_race_bin")) (vg (sh/which "valgrind")))
     (if (null vg) (progn (print "[SKIP] valgrind not installed: the Helgrind AsTpInfo race check did not run") 0)
       (progn
@@ -1494,7 +1495,7 @@
                             (list src so-p stub-so (cat "-Wl,-rpath," td) "-lpthread" "-ldl" "-lm" "-o" bin)) "")))
           (check! (cat "tp race driver compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
         (let* ((rr (sh/exec-timeout 900 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1"))
-                     (list vg "--tool=helgrind" "--error-exitcode=97" bin (cat td "/ckpt_tk")) ""))
+                     (vgs/valgrind-argv vg td (list "--tool=helgrind" "--error-exitcode=97" bin (cat td "/ckpt_tk"))) ""))
                (es (string-find (at rr 2) "ERROR SUMMARY: " 0))
                (summary (if (fx< es 0) "" (s/trim (car (s/split-lines (sub (at rr 2) es (len (at rr 2)))))))))
           (check! (cat "Helgrind AsTpInfo race check failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
