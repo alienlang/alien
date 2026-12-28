@@ -226,12 +226,42 @@
     (let ((d (sub (str (fx+ 1000000 i)) 1 7)))
       (long-tags body tail? (fx+ i 1) (strbuf-push-str! sb (if tail? (cat "<b z=" body d ">") (cat "<b z=" d body ">")))))))
 
+;; Creates a b node from token attribute tuples, leaving its handle in tmp0.
+(def- formatting-node ((m !i64-vec) (ps d/ParseSrc) (attrs (list i64))) -> !i64-vec
+  (let ((p (d/reg m tattr)) (n (d/acount attrs)))
+    (d/create-element (d/set-reg (d/write-tattrs m p attrs) tacnt n) ps (tg/tag b) 0 t)))
+
+;; Three ascending runs and an ordered twin produce the same digest only when equal names retain their value order.
+(def- canonical-view-known? () -> bool
+  (let* ((ps (d/make-parsesrc "aabacdefx123456789" (d/strarr-empty)))
+         (runs '(-1 5 6 -1 8 18  -1 6 7 -1 8 18  -1 1 3 -1 8 9  -1 7 8 -1 8 18
+                 -1 0 1 -1 8 18  -1 1 3 -1 9 10  -1 3 5 -1 8 18))
+         (ordered '(-1 0 1 -1 8 18  -1 1 3 -1 8 9  -1 1 3 -1 9 10  -1 3 5 -1 8 18
+                    -1 5 6 -1 8 18  -1 6 7 -1 8 18  -1 7 8 -1 8 18))
+         ((m1 !i64-vec) (formatting-node (d/mem-new 128 8 2 7 4096) ps runs))
+         (first (d/reg m1 tmp0))
+         ((m2 !i64-vec) (formatting-node (d/afl-push m1 ps first) ps ordered))
+         (second (d/reg m2 tmp0))
+         ((m3 !i64-vec) (d/afl-push m2 ps second))
+         (p1 (d/nd-get m3 first idx))
+         (p2 (d/nd-get m3 second idx)))
+    (and (fx= (d/reg m3 err) 0) (fx> p1 0) (fx> p2 0)
+         (fx= (d/mr m3 p1) 609227910684607823) (fx= (d/mr m3 p2) 609227910684607823)
+         (fx= (d/mr m3 (fx+ p1 1)) 553323579245793188) (fx= (d/mr m3 (fx+ p2 1)) 553323579245793188))))
+
 ;; R74-1 (HIGH-1): unequal elements with shared attributes are rejected by the 120-bit digest without scanning the shared
 ;; bytes, and equality stays exact for single attributes, decoded values and names.
 (def- r74-1 ((fails (list str))) -> (list str) (!io !try)
   (let ((coll (z-cells (fnv-colliders) 6)) (plain (z-cells (strbuf-to-str (plain-z 0 (strbuf-new 4096))) 6))
         (lng (long-cell (rep "x" 40000) t)) (lng2 (long-cell (rep "x" 40000) nil)))
     (->> fails
+      (probe "R74-1 sorted runs preserve the canonical digest" 20000 (lambda () -> bool (canonical-view-known?)))
+      (probe "R74-1 trailing singleton run still reconstructs exactly three b elements" 20000
+        (lambda () -> bool
+          (equal (frag "<p><b c=1 b=1 a=1><b a=1 b=1 c=1><b c=1 b=1 a=1><b a=1 b=1 c=1></p>t" "body")
+                 (cat "<p><b c=\"1\" b=\"1\" a=\"1\"><b a=\"1\" b=\"1\" c=\"1\"><b c=\"1\" b=\"1\" a=\"1\">"
+                      "<b a=\"1\" b=\"1\" c=\"1\"></b></b></b></b></p>"
+                      "<b a=\"1\" b=\"1\" c=\"1\"><b c=\"1\" b=\"1\" a=\"1\"><b a=\"1\" b=\"1\" c=\"1\">t</b></b></b>"))))
       (rel-probe "R74-1 FNV-colliding Noah's Ark cells parse like plain twins"
         (lambda () -> str (pstat (h/html-parse plain))) "OK" (lambda () -> str (pstat (h/html-parse coll))) "OK" 2 400)
       (rel-probe "R74-1 single 40 KB attributes differing at the end parse like twins differing at the start"
@@ -259,8 +289,8 @@
 (def- b4096s ((i i64) (k i64) (sb !strbuf)) -> !strbuf
   (if (fx>= i k) sb (b4096s (fx+ i 1) k (strbuf-push-str! sb (b4096 (str i))))))
 
-;; k nested b4096 tags, an i element with 4,096 attributes that each "<p>x</p>" cycle clones (24,622 arena words), a
-;; br with nbr attributes (6 words each) and, when fin? holds, one more b4096 tag.
+;; k nested b4096 tags, an i element with 4,096 attributes that each "<p>x</p>" cycle clones, a br with nbr attributes
+;; (3 words each) and, when fin? holds, one more b4096 tag.
 (def- arena-doc ((k i64) (cyc i64) (nbr i64) (fin? bool)) -> str
   (cat (strbuf-to-str (b4096s 0 k (strbuf-new 1048576)))
        (strbuf-to-str (strbuf-push-str! (attrs 0 4096 (strbuf-push-str! (strbuf-new 65536) "<p><i")) "></p>"))
@@ -270,7 +300,7 @@
 ;; R74-2 (HIGH-2): when the canonical view of a new formatting element cannot be allocated, Noah's Ark gives up at once
 ;; instead of comparing 64 candidates of 4,096 attributes quadratically. The arena use of the prefix is measured, then
 ;; the clone cycles and the br leave about 28,000 words: enough for the final tag's clone of i and its own element
-;; (2 x 12,302 words with packed 3-word attributes) but not for its 8,196-word canonical view.
+;; (2 x 12,296 words with packed 3-word attributes) but not for its 8,196-word canonical view.
 (def- r74-2 ((fails (list str))) -> (list str) (!io !try)
   (let* ((lim (h/html-limits 67108864 512 2000000 4096 67108864)) (k 64)
          (h0 (match (h/html-parse-opts (arena-doc k 0 0 nil) lim) ((res/Ok d) (i64-vec-ref (h/html-doc-mem d) 0)) ((res/Err _) 0)))

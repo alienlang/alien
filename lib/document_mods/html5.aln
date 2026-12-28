@@ -473,13 +473,15 @@
   (def- html-ws? ((c i64)) -> bool
     (and (fx<= c 32) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 12) (fx= c 13))))
 
-  ;; Folds the class-token and id hashes of the cnt 3-word attribute records at blk (borrows m, direct u32/u16 name check).
+  ;; Folds class-token and ID hashes, rejecting unrelated attribute names with bounded word comparisons.
   (def- sig-attrs ((m &i64-vec) (s str) (strs d/StrArr) (blk i64) (cnt i64) (acc i64)) -> i64
     (if (fx<= cnt 0) acc
       (let* ((nw (d/mr m (fx+ blk 1))) (a (fxand nw 268435455)) (ln (fx- (fxshr nw 28) a))
              (bits (if (not (or (fx= ln 5) (fx= ln 2))) 0
-                     (let* ((ns (d/attr-nsrc m blk)) (x (if (fx< ns 0) s (d/strarr-ref strs ns))) (class? (string-eq-at x a "class")))
-                       (if (not (or class? (and (fx= ln 2) (string-eq-at x a "id")))) 0
+                     (let* ((ns (d/attr-nsrc m blk)) (x (if (fx< ns 0) s (d/strarr-ref strs ns)))
+                            (class? (and (fx= ln 5) (fx= (bytes-u32-at x a) (bytes-u32-at "class" 0))
+                                         (fx= (byte x (fx+ a 4)) 115))))
+                       (if (not (or class? (and (fx= ln 2) (fx= (bytes-u16-at x a) (bytes-u16-at "id" 0))))) 0
                          (let* ((vs (d/attr-vsrc m blk)) (vx (if (fx< vs 0) s (d/strarr-ref strs vs)))
                                 (vw (d/mr m (fx+ blk 2))) (va (fxand vw 268435455)) (vb (fxshr vw 28)))
                            (if class? (sig-loop vx va vb 0) (bloom2 (fnv vx va vb 84696351)))))))))
