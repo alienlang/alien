@@ -143,7 +143,7 @@
   (def- crc? ((s str) (p i64) (end i64) (h tc/Compact)) -> bool
     (match (tc/field h 4)
       ((tc/Missing) t)
-      ((tc/Number tag n) (and (fx= tag 5) (fixnump n) (fx= (fxand n 4294967295) (deflate/crc32 (sub s p end)))))
+      ((tc/Number tag n) (and (fx= tag 5) (fixnump n) (fx= (fxand n 4294967295) (crc32-ieee-str 0 s p (fx- end p)))))
       (_ nil)))
 
   ;; True when a hybrid stream opens with an RLE run of value mx covering all n entries (no nulls on the page).
@@ -492,10 +492,12 @@
   ;; Pre-scans a required PLAIN chunk (codecs 0 UNCOMPRESSED, 1 SNAPPY, 6 ZSTD, 7 LZ4_RAW) with zero Thrift AST allocation;
   ;; returns nil on any non-PLAIN, nullable, CRC, dictionary, high-ratio bomb, or malformed page so caller falls back.
   ;; PlainPlan.budget carries the exact remaining Budget after charging inflated bytes + chunk-cost + pages + entries.
+  ;; An extent outside s (a short read, or a File from open-footer-bytes, which holds no page bytes) also returns nil.
   (def scan-plain-plan ((s str) (c m/Chunk) (bg Budget) (tw i64)) -> (? PlainPlan)
     (let* ((leaf (m/chunk-leaf c)) (cnt (m/chunk-count c)) (codec (m/chunk-codec c)))
       (if (not (and (or (fx= codec 0) (fx= codec 1) (fx= codec 6) (fx= codec 7))
                     (fx= (m/leaf-def leaf) 0) (fx= (m/leaf-rep leaf) 0)
+                    (fx>= (m/chunk-start c) 0) (fx<= (m/chunk-end c) (len s))
                     (fx> cnt 0) (fx<= cnt 8388608) (fx<= cnt (budget-values bg))))
         nil
         (let ((pl (scan-plain-lp s (m/chunk-start c) (m/chunk-end c) cnt tw codec (budget-pages bg) (budget-raw bg)
