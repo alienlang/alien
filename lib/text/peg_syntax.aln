@@ -742,22 +742,22 @@
            ((EKPrefix is-and)
             (parse-expr-vm s i n (fx- depth 1) nodes max-nodes 3 (if is-and (PAnd cur) (PNot cur)) rest))
            ((EKGroup is-choice acc)
-            (let ((acc1 (cons cur acc)))
-              (cond
-                ((and (not is-choice) (not (seq-stop? s i n)))
-                 (parse-expr-vm s i n depth nodes max-nodes 1 cur (cons (EKGroup nil acc1) rest)))
-                ((and is-choice (fx< i n) (fx= (byte s i) 47))
-                 (let ((ni (skip-ws s (fx+ i 1) n)))
-                   (if (seq-stop? s ni n)
-                     (PrErr (syntax-err s ni "expected expression"))
-                     (parse-expr-vm s ni n depth nodes max-nodes 1 cur
-                       (cons (EKGroup nil nil) (cons (EKGroup t acc1) rest))))))
-                (t
-                 (let* ((xs (reverse acc1)) (multi (pairp (cdr xs))))
-                   (if (and multi (fx>= nodes max-nodes))
-                     (PrErr "peg: grammar exceeds max-expr-nodes limit")
-                     (parse-expr-vm s i n depth (if multi (fx+ nodes 1) nodes) max-nodes 3
-                       (if multi (if is-choice (PChoice xs) (PSeq xs)) (car xs)) rest)))))))
+            (cond
+              ((and (not is-choice) (not (seq-stop? s i n)))
+               (parse-expr-vm s i n depth nodes max-nodes 1 cur (cons (EKGroup nil (cons cur acc)) rest)))
+              ((and is-choice (fx< i n) (fx= (byte s i) 47))
+               (let ((ni (skip-ws s (fx+ i 1) n)))
+                 (if (seq-stop? s ni n)
+                   (PrErr (syntax-err s ni "expected expression"))
+                   (parse-expr-vm s ni n depth nodes max-nodes 1 cur
+                     (cons (EKGroup nil nil) (cons (EKGroup t (cons cur acc)) rest))))))
+              ;; A finished singleton is already represented by cur and takes no group node.
+              ((null acc)
+               (parse-expr-vm s i n depth nodes max-nodes 3 cur rest))
+              ((fx>= nodes max-nodes) (PrErr "peg: grammar exceeds max-expr-nodes limit"))
+              (t
+               (let ((xs (reverse (cons cur acc))))
+                 (parse-expr-vm s i n depth (fx+ nodes 1) max-nodes 3 (if is-choice (PChoice xs) (PSeq xs)) rest)))))
            ((EKParen)
             (if (or (fx>= i n) (not (fx= (byte s i) 41)))
               (PrErr (syntax-err s i "expected ')' to close group"))
