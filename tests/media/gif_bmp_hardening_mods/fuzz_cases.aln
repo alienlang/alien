@@ -1,0 +1,61 @@
+;;; Deterministic GIF/BMP byte-mutation fuzzing tests for gif_bmp_hardening_test.
+(module gif_bmp_hardening_mods.fuzz_cases
+  (import image_codec :as ic)
+  (import gif_lzw :as lzw)
+  (import gif_decode :as gif)
+  (import bmp_decode :as bmp)
+  (import gif_bmp_hardening_mods.helpers :only (chk is-ok? u8 u16le u32le rep-byte mk-bmp-v3 gif-subblocks mk-gif-one fill-pattern))
+  (export test-adversarial-fuzz)
+
+  ;; Deterministic xorshift-like PRNG step in 61-bit fixnum space.
+  (def- prng-next ((st i64)) -> i64
+    (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+  ;; Mutates a seed byte string by truncating, flipping 1..4 bytes, or splicing a short prefix.
+  (def- mutate-bytes ((seed str) (st i64)) -> str
+    (let* ((n (len seed))
+           (s1 (prng-next st))
+           (op (fxand s1 3)))
+      (cond
+        ((fx= n 0) seed)
+        ((fx= op 0)
+         (let ((cut (fxmod (prng-next s1) n)))
+           (sub seed 0 cut)))
+        (t
+         (let* ((idx (fxmod (prng-next s1) n))
+                (s2 (prng-next (prng-next s1)))
+                (b (fxand s2 255))
+                (idx2 (fxmod (prng-next s2) n))
+                (b2 (fxand (fxshr s2 8) 255))
+                (m1 (cat (sub seed 0 idx) (u8 b) (sub seed (fx+ idx 1) n))))
+           (if (fx= op 1)
+             m1
+             (cat (sub m1 0 idx2) (u8 b2) (sub m1 (fx+ idx2 1) n))))))))
+
+  ;; Runs n deterministic byte-mutation fuzz iterations on GIF or BMP seeds under tight limits, returning ok count.
+  (def- fuzz-codec ((is-gif bool) (seeds (vec str)) (lim ic/CodecLimits) (st i64) (i i64) (n i64) (oks i64)) -> i64
+    (if (fx>= i n)
+      oks
+      (let* ((ns (prng-next st))
+             (seed (at seeds (fxmod ns (len seeds))))
+             (mut (mutate-bytes seed (prng-next ns)))
+             (ok (if is-gif
+                   (is-ok? (gif/gif-decode-frames-opts mut lim))
+                   (is-ok? (bmp/bmp-decode-opts mut lim)))))
+        (fuzz-codec is-gif seeds lim (prng-next ns) (fx+ i 1) n (if ok (fx+ oks 1) oks)))))
+
+  ;; Runs 2,000 GIF + 2,000 BMP adversarial mutation fuzz inputs with tight limits and verifies zero crashes.
+  (def test-adversarial-fuzz ((errs (list str))) -> (list str)
+    (let* ((lim (ic/codec-limits 256 256 16384 65536 65536 16 1024))
+           (e1 (lzw/lzw-encode (fill-pattern (u8-vec-make 16 0) 0 16) 2))
+           (g1 (mk-gif-one 4 4 0 0 4 4 0 2 (gif-subblocks e1 0 (len e1) (strbuf-new 64)) ""))
+           (g2 (mk-gif-one 4 4 0 0 4 4 64 2 (gif-subblocks e1 0 (len e1) (strbuf-new 64))
+                           (cat (u8 33) (u8 249) (u8 4) (u8 9) (u16le 5) (u8 0) (u8 0))))
+           (pal2 (cat (u32le 255) (u32le 16711680)))
+           (b1 (mk-bmp-v3 3 2 1 24 0 0 0 "" (rep-byte 24 42 (strbuf-new 24))))
+           (b2 (mk-bmp-v3 2 2 1 8 1 0 2 pal2 (cat (u8 2) (u8 0) (u8 0) (u8 0) (u8 2) (u8 1) (u8 0) (u8 1))))
+           (b3 (mk-bmp-v3 2 1 1 16 3 0 0 (cat (u32le 63488) (u32le 2016) (u32le 31)) (u32le 4160815135)))
+           (gif-oks (fuzz-codec t (vec g1 g2) lim 20261217 0 2000 0))
+           (bmp-oks (fuzz-codec nil (vec b1 b2 b3) lim 20261218 0 2000 0)))
+      (chk (and (fx>= gif-oks 0) (fx< gif-oks 2000) (fx>= bmp-oks 0) (fx< bmp-oks 2000))
+           "gif-bmp-fuzz-bounds" errs))))

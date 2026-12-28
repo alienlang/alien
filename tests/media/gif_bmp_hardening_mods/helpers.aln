@@ -1,0 +1,69 @@
+;;; Shared assertion, byte-encoding, and synthetic GIF/BMP builders for gif_bmp_hardening_test.
+(module gif_bmp_hardening_mods.helpers
+  (import result :as res)
+  (export chk is-err? is-ok? u8 u16le u32le rep-byte mk-bmp-v3 gif-subblocks mk-gif-one fill-pattern)
+
+  ;; Appends msg to errs when ok is false.
+  (def chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+    (if ok errs (cons msg errs)))
+
+  ;; True iff a Result is an Err.
+  (def (is-err? a) ((r (res/Result a str))) -> bool
+    (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+  ;; True iff a Result is an Ok.
+  (def (is-ok? a) ((r (res/Result a str))) -> bool
+    (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; Encodes a single unsigned byte as a 1-byte string.
+  (def u8 ((v i64)) -> str
+    (bytes-byte (fxand v 255)))
+
+  ;; Encodes a 16-bit little-endian integer as a 2-byte string.
+  (def u16le ((v i64)) -> str
+    (cat (u8 v) (u8 (fxshr v 8))))
+
+  ;; Encodes a 32-bit little-endian integer as a 4-byte string.
+  (def u32le ((v i64)) -> str
+    (bytes-u32 (fxand v 4294967295)))
+
+  ;; Builds a string of n repetitions of byte b.
+  (def rep-byte ((n i64) (b i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (rep-byte (fx- n 1) b (strbuf-push-byte! sb (fxand b 255)))))
+
+  ;; Builds a Windows v3 (40-byte DIB) BMP file with explicit header fields, extra table/masks, and pixel data.
+  (def mk-bmp-v3 ((w i64) (raw-h i64) (planes i64) (bits i64) (codec i64) (img-sz i64) (clr-used i64)
+                    (extra str) (pixels str)) -> str
+    (let* ((off (fx+ 54 (len extra)))
+           (total (fx+ off (len pixels))))
+      (cat "BM" (u32le total) (u32le 0) (u32le off)
+           (u32le 40) (u32le w) (u32le raw-h) (u16le planes) (u16le bits)
+           (u32le codec) (u32le img-sz) (u32le 0) (u32le 0) (u32le clr-used) (u32le 0)
+           extra pixels)))
+
+  ;; Wraps raw LZW bytes into GIF sub-blocks (splitting into <= 255-byte chunks) terminated by 0x00.
+  (def gif-subblocks ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 0))
+      (let* ((rem (fx- n i))
+             (k (if (fx< rem 255) rem 255)))
+        (gif-subblocks raw (fx+ i k) n (strbuf-push-str! (strbuf-push-byte! sb k) (sub raw i (fx+ i k)))))))
+
+  ;; Builds a minimal valid GIF89a with a 4-color GCT, optional GCE, and one image descriptor.
+  (def mk-gif-one ((sw i64) (sh i64) (left i64) (top i64) (fw i64) (fh i64)
+                    (iflags i64) (min-bits i64) (lzw-blocks str) (gce str)) -> str
+    (let* ((gct (cat (u8 255) (u8 0) (u8 0)
+                     (u8 0) (u8 255) (u8 0)
+                     (u8 0) (u8 0) (u8 255)
+                     (u8 255) (u8 255) (u8 255)))
+           ;; GCT flag=1, color-res=1, sort=0, size=1 (4 colors) -> 0x91 = 145
+           (hdr (cat "GIF89a" (u16le sw) (u16le sh) (u8 145) (u8 0) (u8 0) gct))
+           (img (cat (u8 44) (u16le left) (u16le top) (u16le fw) (u16le fh) (u8 iflags)
+                     (u8 min-bits) lzw-blocks)))
+      (cat hdr gce img (u8 59))))
+
+  ;; Builds a deterministic test pattern of fw * fh indices in 0..3.
+  (def fill-pattern ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n) v (fill-pattern (u8-vec-set v i (fxand (fx+ (fx* i 3) 1) 3)) (fx+ i 1) n))))

@@ -1,0 +1,72 @@
+;;; tests/media/studio_suite/core_mods/load.aln -- bundle load steps and WebAssembly.Instance hooks with per-instance allocation tracking.
+
+(module studio_suite.core_mods.load
+  (import sh :as sh)
+  (import web_bridge :as b)
+  (import studio_suite.support :only (ref io))
+  (export load-steps hook-steps)
+
+  ;; Steps importing the bundle in dist: studio.mjs (st), the SDK (sdk), and both Wasm binaries.
+  (def load-steps ((dist str)) -> (list any)
+    (list (b/s-imp "st" (sh/path-join dist "studio.mjs")) (b/s-imp "sdk" (sh/path-join dist "index.mjs"))
+          (b/s-read "mw" (sh/path-join dist "alien_media_full.wasm") "bin")
+          (b/s-read "cw" (sh/path-join dist "studio_core.wasm") "bin")))
+
+  ;; Steps wrapping WebAssembly.Instance. Every studio_core instance gets its own record in io.insts: spans maps each live
+  ;; pointer to its size, late counts frees after the instance trapped, and bad counts frees that match no live span. io
+  ;; also exposes the raw exports of the newest instance (e) and injects one fault each: a trap in the next sc_json query
+  ;; of kind number trap or in alien_wasm_free (trapFree), a wrong pointer from alien_wasm_alloc (force), and a failed
+  ;; instantiation (noInst).
+  (def hook-steps () -> (list any)
+    (let ((call (lambda ((k str)) -> any (b/jinvoke (b/r "e") k (b/r "$args")))))
+      (list
+        (b/s-let "RI" (ref (list "WebAssembly" "Instance")))
+        (b/s-let "io" (b/jmap (list (cons "insts" (b/jvec)) (cons "trap" (b/jf)) (cons "trapFree" (b/jf)) (cons "force" (b/jn))
+                                    (cons "noInst" (b/jf)) (cons "e" (b/jn)))))
+        (b/s-set (list "WebAssembly") "Instance"
+          (b/jfn (list "m" "i")
+            (list (b/s-new "inst" "RI" (list (b/r "m") (b/r "i"))) (b/s-let "e" (ref (list "inst" "exports")))
+                  (b/s-if (b/jin "sc_json" (b/r "e"))
+                    (list (fault "noInst" (b/s-throw "injected instantiation failure" "Error"))
+                          (b/s-let "rec" (b/jmap (list (cons "spans" (b/jmap nil)) (cons "late" 0) (cons "bad" 0)
+                                                       (cons "dead" (b/jf)))))
+                          (b/s-push (list "io" "insts") (b/r "rec")) (b/s-set (list "io") "e" (b/r "e"))
+                          (b/s-def-prop (list "inst") "exports"
+                            (b/jspread
+                              (list (b/r "e")
+                                (b/jmap
+                                  (list (cons "alien_wasm_alloc" (alloc-hook (call "alien_wasm_alloc")))
+                                        (cons "alien_wasm_free" (free-hook (call "alien_wasm_free")))
+                                        (cons "sc_json" (b/jfn (list "p" "n" "kind")
+                                                          (list (b/s-if (b/jeq (b/r "kind") (io "trap"))
+                                                                  (list (b/s-set (list "io") "trap" (b/jf))
+                                                                        (trap-step "injected trap"))))
+                                                          (call "sc_json")))))))))))
+            (b/r "inst"))))))
+
+  ;; Step: when io.k is set, clear it and run step st.
+  (def- fault ((k str) (step any)) -> any
+    (b/s-if (ref (list "io" k)) (list (b/s-set (list "io") k (b/jf)) step)))
+
+  ;; Step: mark the hooked instance as trapped and throw a WebAssembly.RuntimeError.
+  (def- trap-step ((msg str)) -> any
+    (b/s-sync (list (b/s-set (list "rec") "dead" (b/jt))
+                    (b/s-throw-val (b/jconstruct (ref (list "WebAssembly" "RuntimeError")) (b/jlist (list msg)))))))
+
+  ;; Hooked allocator over real call expression real: records the span, or returns io.force once without allocating.
+  (def- alloc-hook ((real any)) -> any
+    (b/jfn (list "n")
+      (list (b/s-if2 (b/jisnull (io "force"))
+              (list (b/s-let "p" real) (b/s-set (list "rec" "spans") (b/r "p") (b/r "n")))
+              (list (b/s-let "p" (io "force")) (b/s-set (list "io") "force" (b/jn)))))
+      (b/r "p")))
+
+  ;; Hooked free over real call expression real: only a live span freed with its own size reaches the real allocator.
+  (def- free-hook ((real any)) -> any
+    (b/jfn (list "p" "n")
+      (list (fault "trapFree" (trap-step "injected free trap"))
+            (b/s-if2 (ref (list "rec" "dead")) (list (b/s-ignore (b/jprop-inc (b/r "rec") "late" 1)))
+              (list (b/s-if2 (b/jeq (ref (list "rec" "spans" (b/r "p"))) (b/r "n"))
+                      (list (b/s-del (list "rec" "spans") (b/r "p")) (b/s-ignore real))
+                      (list (b/s-ignore (b/jprop-inc (b/r "rec") "bad" 1)))))))
+      0)))

@@ -1,0 +1,32 @@
+;;; tests/media/studio_suite/core_mods/faults.aln -- injected fault steps and per-instance allocation reports.
+
+(module studio_suite.core_mods.faults
+  (import web_bridge :as b)
+  (import studio_suite.support :only (st ref io errs))
+  (export fault-steps inst-report)
+
+  ;; Step: call fmtBytes(1536) with fault k set to v, then again, and push [first text or error, second text, instances made].
+  (def- faulted ((k str) (v any)) -> any
+    (b/s-sync
+      (list (b/s-let "m0" (b/jlen (io "insts"))) (b/s-set (list "io") k v) (b/s-try "z" (list "st" "fmtBytes") (list 1536))
+            (st "zz" "fmtBytes" (list 1536))
+            (b/s-push "faults" (b/jlist (list (b/jcond (ref (list "z" "ok")) (ref (list "z" "v")) (ref (list "z" "err")))
+                                              (b/r "zz")
+                                              (b/jsub (b/jlen (io "insts")) (b/r "m0"))))))))
+
+  ;; Injected faults: a trap in the call or in a free replaces the instance, a bad pointer only fails the call, and a trap
+  ;; whose replacement cannot start leaves the core uninitialized until initStudioCore runs again.
+  (def fault-steps () -> (list any)
+    (list (b/s-let "faults" (b/jvec)) (faulted "trap" 0) (faulted "trapFree" (b/jt)) (faulted "force" 0)
+          (faulted "force" (b/jsub (ref (list "io" "e" "memory" "buffer" "byteLength")) 4))
+          (b/s-out "faults" (b/r "faults")) (b/s-set (list "io") "trapFree" (b/jt))
+          (errs "fault-refused" "core" (list (list "sc_json" (b/jlist (list (b/utf8 "[]"))) (b/jlist (list 0)) 64)))
+          (b/s-set (list "io") "trap" 0) (b/s-set (list "io") "noInst" (b/jt)) (b/s-try "t1" (list "st" "fmtBytes") (list 1))
+          (b/s-try "t2" (list "st" "fmtBytes") (list 1)) (st "t3" "initStudioCore" (list (b/r "cm")))
+          (st "t4" "fmtBytes" (list 1))
+          (b/s-out "fault-dead" (b/jlist (list (ref (list "t1" "err")) (ref (list "t2" "err")) (b/r "t3") (b/r "t4"))))))
+
+  ;; Expression: [live spans, frees after the trap, unmatched frees] of every studio_core instance made so far.
+  (def inst-report () -> any
+    (b/jmap-arr (io "insts") "x"
+      (b/jlist (list (b/jlen (b/jkeys (ref (list "x" "spans")))) (ref (list "x" "late")) (ref (list "x" "bad")))))))

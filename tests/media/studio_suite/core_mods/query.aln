@@ -1,0 +1,25 @@
+;;; tests/media/studio_suite/core_mods/query.aln -- studio_core query steps and native-versus-Wasm reply checks.
+
+(module studio_suite.core_mods.query
+  (import sjson :as j)
+  (import web_bridge :as b)
+  (import studio_suite.support :only (native chk canon ref range-p))
+  (export query-steps check-replies)
+
+  ;; Steps asking studio_core.wasm every query of qs ((kind . query) pairs), pushing [reply or "refused", RangeError] to qr.
+  (def query-steps ((qs (list (pair str str))) (acc (list any))) -> (list any)
+    (if (null qs)
+      (reverse acc)
+      (query-steps (cdr qs)
+        (cons (b/s-push "qr" (b/jlist (list (b/jcond (ref (list "q" "ok")) (ref (list "q" "v")) "refused") (range-p "q"))))
+              (cons (b/s-try "q" (list "st" "studioJson") (list (car (car qs)) (b/jparse (cdr (car qs))))) acc)))))
+
+  ;; Check that each Wasm reply rs[i..] equals the native answer, and that native refusals surface as RangeErrors.
+  (def check-replies ((qs (list (pair str str))) (rs (vec any)) (i i64)) -> bool
+    (if (null qs)
+      (chk (fx= i (len rs)) "wasm query count")
+      (let* ((want (native (car (car qs)) (cdr (car qs)))) (r (at rs i)))
+        (chk (if (equal want "") (and (equal (at r 0) "refused") (j/json-true-p (at r 1)))
+                 (equal (j/encode (at r 0)) (canon want)))
+             (cat "wasm " (car (car qs)) " " (cdr (car qs)) ": got " (j/encode r)))
+        (check-replies (cdr qs) rs (fx+ i 1))))))
