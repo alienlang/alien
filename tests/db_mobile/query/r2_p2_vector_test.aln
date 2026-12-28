@@ -1,25 +1,13 @@
-;;; Proposal 5 Part 1 (Wave P2-1a) pure verification suite for zero-copy `ADMH v1` `VectorSegView`
-;;; and `VecShardBacking` / `VecSidecar` / `FullState` integration (native + wasm32-wasi).
-;;; Covers Addendum v8.1 section 5.2 Part 1:
-;;; - Short buffers (0..83), bad CRC, empty 92 B snapshot, non-zero padding, trailing tomb bits, bad i61/dup PK
-;;; - Corrupt CSR (OOB neighbor, self-loop, duplicate neighbor, upper-layer level violation, degree overflow)
-;;; - Separate f32 vs f64 (pre-demotion >2^30 & -0.0, valid underflow -> +0.0) & cosine unit-norm validators
-;;; - Legacy action 26 full certification + [0,0] empty contract; action 25 bound-ID rewrite, ADMV fallback
-;;;   (sid > UINT32_MAX & 669x384 > shard-cap), clean-export certification, and >4,194,274 B ProtoTooLarge
-;;; - 3-regime filtered planner (Plans 0/1/2/3), tombstoned bridge-node traversal, 600x384 VecSidecar exact parity,
-;;;   1000x128 Wasm32 parity, exact-max-bytes zero-growth delete/incarnation, peak old+new, and read-only search.
-;;; Runs with --caps none --strict-types -O2 natively and under wasm32-wasi.
+;;; Pure native and wasm32-wasi checks for ADMH views, mapped VecSidecars and FullState.
+;;; Exercise malformed segments, legacy actions 25/26, planner regimes, memory budgets and SIMD rescoring.
 (import result :as res)
-(import db.types :as dbt)
+(import binfmt_wire :as wire)
 (import db_mobile.proto :as pr)
 (import db_mobile.segment :as sg)
-(import db_mobile.engine :as en)
 (import db_mobile.vector :as vc)
 (import db_mobile.vector_seg :as vseg)
 (import db_mobile.vector_seg_view :as vsv)
 (import db_mobile.step_codec :as sc)
-(import db_mobile.step_core :as core)
-(import db_mobile.step_search :as sstep)
 (import db_mobile.step_full :as fstep)
 
 ;; Bind successful results in order, failing the current check on the first error.
@@ -28,20 +16,27 @@
     `(match ,(cadr (car bindings))
        ((res/Ok ,(car (car bindings))) (with-ok ,(cdr bindings) ,body))
        ((res/Err _) nil))))
-
 ;; Report fixture setup failures with the label of the failed operation.
 (defmacro fixture-ok (expr label)
   `(match ,expr ((res/Ok value#) value#) ((res/Err _) (error ,label))))
 
 ;; Keep the original numbered failure result for each row in a test group.
 (def- first-failure ((checks (list bool)) (code i64)) -> i64
-  (cond ((null checks) 0)
-        ((car checks) (first-failure (cdr checks) (fx+ code 1)))
-        (t code)))
+  (cond ((null checks) 0) ((car checks) (first-failure (cdr checks) (fx+ code 1))) (t code)))
 
 ;; Match a numeric error exactly without dropping unexpected successes.
 (def- (int-error-p a) ((r (res/Result a i64)) (want i64)) -> bool
   (match r ((res/Err e) (fx= e want)) ((res/Ok _) nil)))
+;; Require an exact VecErr code on the error path.
+(def- (vec-error-p a) ((r (res/Result a vc/VecErr)) (want i64)) -> bool
+  (match r ((res/Err e) (fx= (vc/vec-err-code e) want)) ((res/Ok _) nil)))
+
+;; A named predicate for data rows rejects an empty fixture list.
+(def- (cases-pass-p a) ((rows (list a)) (check (fn (a) bool))) -> bool
+  (and (not (null rows)) (cases-pass-loop rows check)))
+;; Check each row in order.
+(def- (cases-pass-loop a) ((rows (list a)) (check (fn (a) bool))) -> bool
+  (or (null rows) (and (check (car rows)) (cases-pass-loop (cdr rows) check))))
 
 ;; Deterministic 30-bit LCG step.
 (def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 1073741823))
@@ -66,6 +61,10 @@
       (mk-corpus-loop (fx+ i 1) n dim (cdr pr0) (vec-set pks i pk)
                       (vec-set vs i (car pr0)) (vec-set toks i (vc/make-vectoken pk (fx* pk 3)))))))
 
+;; Allocate the corpus buffers once for all sized fixtures.
+(def- mk-corpus ((n i64) (dim i64) (seed i64)) -> (values (vec i64) (vec (vec f64)) (vec vc/VecToken) i64)
+  (mk-corpus-loop 0 n dim seed (vec-make n 0) (vec-make n (vec-make dim 0.0)) (vec-make n (vc/make-vectoken 0 0))))
+
 ;; Append a CRC32C footer to a crafted snapshot body.
 (def- with-crc ((body str)) -> str
   (let ((n (len body)))
@@ -74,60 +73,52 @@
 ;; Replace bytes at an offset and repair the trailing CRC so structural checks see the mutation.
 (def- patch-crc ((raw str) (off i64) (patch str)) -> str
   (with-crc (cat (sub raw 0 off) patch (sub raw (fx+ off (len patch)) (fx- (len raw) 4)))))
-
 ;; Mutate one word in a snapshot, preserving the rest of the body.
 (def- patch-u32-crc ((raw str) (off i64) (val i64)) -> str
-  (patch-crc raw off (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) val))))
-
+  (patch-crc raw off (bytes-u32 val)))
 ;; Mutate one byte in a snapshot, preserving the rest of the body.
 (def- patch-u8-crc ((raw str) (off i64) (val i64)) -> str
   (patch-crc raw off (bytes-byte val)))
-
 ;; Mutate one f64 lane in a snapshot, preserving the rest of the body.
 (def- patch-f64-crc ((raw str) (off i64) (val f64)) -> str
   (patch-crc raw off (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) val))))
 
 ;; Check whether `admh-open-view-ext` returns Err.
 (def- open-fails-p ((raw str) (cert bool)) -> bool
-  (match (vsv/admh-open-view-ext (ext-bytes-from-str raw) nil cert "")
-    ((res/Err _) t)
-    ((res/Ok _) nil)))
+  (res/err-p (open-view raw nil cert "")))
+;; Open inline or host-mapped snapshot bytes under the requested certification policy.
+(def- open-view ((raw str) (mapped bool) (cert bool) (id str)) -> (res/Result vsv/VectorSegView i64)
+  (vsv/admh-open-view-ext (ext-bytes-from-str raw) mapped cert id))
 
-;; Build a valid small 20-node 4-dim cosine ADMH v1 snapshot.
-(def- build-small-admh ((tid i64) (cid i64) (metric vc/VecMetric) (dim i64) (n i64) (as-f64 bool)) -> str
-  (bind (pks vs toks _s) (mk-corpus-loop 0 n dim 12345 (vec-make n 0) (vec-make n (vec-make dim 0.0))
-                                         (vec-make n (vc/make-vectoken 0 0)))
-    (match (vseg/admv-index-build tid cid metric dim 4 32 pks vs toks)
-      ((res/Err _) (error "build-small-admh"))
-      ((res/Ok ix) (if as-f64 (vseg/admv-encode-f64 ix) (vseg/admv-encode ix))))))
+;; Encode the small empty L2 index for the open and import checks.
+(def- empty-admh () -> str
+  (match (vseg/admv-index-new 1 1 (vc/MetricL2) 4 16 100)
+    ((res/Ok ix) (vseg/admv-encode ix)) ((res/Err _) "")))
 
-;; Compare two VecHit lists for bit-identical `(pk, f64->bits(score))` equality (tail-rec).
+;; Generate the same deterministic corpus for each encoded ADMH format.
+(def- build-small-admh ((metric vc/VecMetric) (dim i64) (n i64) (as-f64 bool)) -> str
+  (bind (pks vs toks _s) (mk-corpus n dim 12345)
+    (let ((ix (fixture-ok (vseg/admv-index-build 1 1 metric dim 4 32 pks vs toks) "build-small-admh")))
+      (if as-f64 (vseg/admv-encode-f64 ix) (vseg/admv-encode ix)))))
+
+;; Compare both complete PK sequences and every score bit.
 (def- hits-bit-eq-p ((a (list vc/VecHit)) (b (list vc/VecHit))) -> bool
-  (cond
-    ((and (null a) (null b)) t)
-    ((or (null a) (null b)) nil)
-    ((and (fx= (vc/vechit-pk (car a)) (vc/vechit-pk (car b)))
-          (= (f64->bits (vc/vechit-score (car a))) (f64->bits (vc/vechit-score (car b)))))
-     (hits-bit-eq-p (cdr a) (cdr b)))
-    (t nil)))
+  (if (null a) (null b)
+    (and (not (null b)) (fx= (vc/vechit-pk (car a)) (vc/vechit-pk (car b)))
+         (= (f64->bits (vc/vechit-score (car a))) (f64->bits (vc/vechit-score (car b))))
+         (hits-bit-eq-p (cdr a) (cdr b)))))
 
-;; Verify every shared PK between two VecHit lists has bit-identical `f64->bits(score)` (tail-rec).
+;; Index reference scores by PK.
 (def- build-score-map ((xs (list vc/VecHit)) (acc (map i64 int))) -> (map i64 int)
-  (if (null xs)
-    acc
+  (if (null xs) acc
     (build-score-map (cdr xs) (put acc (vc/vechit-pk (car xs)) (f64->bits (vc/vechit-score (car xs)))))))
-
-;; Check shared PK score bit equality between `xs` and reference map `refm` (tail-rec).
+;; Require equal score bits for each hit that also occurs in the reference.
 (def- shared-bits-eq-p ((xs (list vc/VecHit)) (refm (map i64 int))) -> bool
-  (cond
-    ((null xs) t)
-    ((has refm (vc/vechit-pk (car xs)))
-     (if (= (f64->bits (vc/vechit-score (car xs))) (get refm (vc/vechit-pk (car xs))))
-       (shared-bits-eq-p (cdr xs) refm)
-       nil))
-    (t (shared-bits-eq-p (cdr xs) refm))))
+  (if (null xs) t
+    (let* ((hit (car xs)) (bits (f64->bits (vc/vechit-score hit))))
+      (and (= bits (get-or refm (vc/vechit-pk hit) bits)) (shared-bits-eq-p (cdr xs) refm)))))
 
-;; Build a minimal READY FullState (table 1: id:i64, name:str).
+;; Create a READY state with the PK and vector columns used by legacy actions.
 (def- mk-ready-full () -> fstep/FullState
   (let* ((st0 (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
          (c1 (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvBool nil) (pr/MvBool nil)
@@ -150,177 +141,150 @@
       ((res/Ok msg) (cons (fstep/fullstepout-state out) (cons (pr/msg-code msg) (pr/msg-body msg))))
       ((res/Err _) (cons (fstep/fullstepout-state out) (cons -1 (pr/MvNull)))))))
 
+;; Import with the legacy action 26 wire format, 4 MiB budget and table 1.
+(def- import-vector ((st fstep/FullState) (sid i64) (raw str)) -> (pair fstep/FullState (pair i64 pr/Mv))
+  (full-call st (pr/OP-MAINTAIN)
+    (pr/MvList (vec (pr/MvInt 26) (pr/MvInt sid) (pr/MvInt 4194304) (pr/MvBytes raw) (pr/MvInt 1)))))
+;; Legacy action 25 exports either ADMH or the inline ADMV fallback.
+(def- export-vector ((st fstep/FullState) (sid i64)) -> (pair fstep/FullState (pair i64 pr/Mv))
+  (full-call st (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 25) (pr/MvInt sid)))))
+
+;; Reopen from snapshot bytes, preserving the raw response for error checks.
+(def- reopen-vector ((st fstep/FullState) (sid i64) (tid i64) (cap i64)
+                     (dirty bool) (id str) (raw str) (cert bool)) -> fstep/FullStepOut
+  (fstep/full-vec-reopen-ext st sid tid cap dirty id (ext-bytes-from-str raw) cert))
+;; Decode a response's exact status, preserving malformed replies as -1.
+(def- reopen-status ((out fstep/FullStepOut)) -> i64
+  (match (pr/admr-decode (fstep/fullstepout-resp out) (pr/ADMP-MAX-HEAP-BYTES))
+    ((res/Ok m) (pr/msg-code m)) ((res/Err _) -1)))
+
 ;; Read the first bytes value from a legacy export response while preserving a missing body.
 (def- export-bytes ((reply pr/Mv)) -> (? str)
   (let ((xs (sc/mv-as-list reply)))
     (if (null xs) nil (sc/mv-as-bytes (vec-ref xs 0)))))
+;; Require a successful legacy response with ADMV bytes.
+(def- legacy-admv ((reply (pair i64 pr/Mv))) -> (? str)
+  (let ((raw (export-bytes (cdr reply))))
+    (if (and (fx= (car reply) 0) (not (null raw)) (equal (sub raw 0 4) "ADMV")) raw nil)))
+
+;; Require an exact entry count when decoding a VecSidecar snapshot.
+(def- admv-count-p ((raw (? str)) (count i64)) -> bool
+  (and (not (null raw))
+       (with-ok ((dec (vc/vec-seg-decode raw))) (fx= (len (cdr (cdr dec))) count))))
+
+;; Require both rewritten header fields and a successful eager decode.
+(def- bound-admh-p ((raw str) (tid i64) (cid i64)) -> bool
+  (with-ok ((hdr (vseg/admv-peek-header raw)))
+    (and (fx= (vseg/admvheader-tid hdr) tid) (fx= (vseg/admvheader-col-id hdr) cid)
+         (res/ok-p (vseg/admv-decode raw)))))
 
 ;; Locate the start of node 0's layer-zero neighbor list in the 10-node corruption fixtures.
 (def- csr-node0-offset ((raw str)) -> i64
   (let ((l0 (fx+ (bytes-u32-at raw 52) 12)))
     (fx+ l0 (fx+ 44 (fx* (bytes-u32-at raw l0) 4)))))
-
 ;; Make the second layer-zero neighbor of node 0 a copy of its first neighbor.
 (def- duplicate-first-edge ((raw str) (off i64)) -> str
   (patch-u32-crc raw (fx+ off 4) (bytes-u32-at raw off)))
 
-;; Test 1: Short buffers, CRC, empty 92B snapshot, padding, tombstones, i61/PK bijection, and CSR negatives.
+;; Short inputs, empty headers, bad CRC, padding, tombstones, PKs, and graph edges.
 (def- test-open-and-csr-negatives () -> i64
-  (let* ((ok-short (and (open-fails-p "" nil) (open-fails-p "ADMH" nil)
-                        (open-fails-p (sub (build-small-admh 1 1 (vc/MetricL2) 4 5 nil) 0 83) nil)))
-         (empty-raw (match (vseg/admv-index-new 1 1 (vc/MetricL2) 4 16 100)
-                      ((res/Ok ix) (vseg/admv-encode ix))
-                      ((res/Err _) "")))
-         (ok-empty (and (fx= (len empty-raw) 92)
-                        (with-ok ((vw (vsv/admh-open-view-ext (ext-bytes-from-str empty-raw) t nil "vec-import-1-1")))
-                          (and (fx= (vsv/vsegheader-n-nodes (vsv/vectorsegview-hdr vw)) 0)
-                               (vsv/vectorsegview-lanes-certified vw)))
-                        (open-fails-p (patch-u32-crc empty-raw 32 0) nil)
-                        (open-fails-p (patch-u32-crc empty-raw 80 1) nil)))
-         (raw (build-small-admh 1 1 (vc/MetricCosine) 5 10 nil))
-         (n (len raw))
-         (goff (bytes-u32-at raw 52))
-         (poff (bytes-u32-at raw 56))
-         (toff (bytes-u32-at raw 60))
-         ;; Bad CRC (flip trailer without recomputing)
-         (bad-crc (open-fails-p (cat (sub raw 0 (fx- n 1)) (if (fx= (char-code-at raw (fx- n 1)) 0) "A" "0")) nil))
-         ;; Non-zero vec padding (`n=10, dim=5 -> vbytes=200 -> 80+200=280`, use dim=3 n=1 -> 12B -> pad 4B)
-         (raw-pad (build-small-admh 1 1 (vc/MetricL2) 3 1 nil))
-         (bad-vpad (open-fails-p (patch-u8-crc raw-pad 92 1) nil))
-         ;; Trailing tombstone bit set (n=10 -> tbytes=2, bits 10..15 must be 0 -> bit 7 of byte 1)
-         (bad-tomb-bit (open-fails-p (patch-u8-crc raw (fx+ toff 1) 128) nil))
-         ;; Wrong n_live header vs tombstones
-         (bad-nlive (open-fails-p (patch-u32-crc raw 44 9) nil))
-         ;; Non-canonical i61 PK (top 4 bits = 0x5 -> hi u32 = 0x50000000)
-         (bad-i61 (open-fails-p (patch-u32-crc raw (fx+ poff 4) 1342177280) nil))
-         ;; Duplicate / non-ascending sorted_pk_ord (copy entry 0 pk into entry 1)
-         (soff (fx+ poff (fx* 10 24)))
-         (bad-sorted (open-fails-p (patch-u32-crc raw (fx+ soff 12) (bytes-u32-at raw soff)) nil))
-         ;; CSR negatives: find layer-0 neighbor array of node 0 (`l0_off_pos = goff + align4(10) = goff + 12`)
-         (l0-off-pos (fx+ goff 12))
-         (has-2nbrs (fx>= (fx- (bytes-u32-at raw (fx+ l0-off-pos 4)) (bytes-u32-at raw l0-off-pos)) 2))
-         (edge-off (csr-node0-offset raw))
-         (raw-oob (patch-u32-crc raw edge-off 99))
-         (raw-self (patch-u32-crc raw edge-off 0))
-         (raw-dup (duplicate-first-edge raw edge-off))
-         ;; All 3 rejected when `certify-lanes = t`, and default `certify-lanes = nil` opens then fails on certify-all
-         (csr-cert-ok (and has-2nbrs
-                           (open-fails-p raw-oob t)
-                           (open-fails-p raw-self t)
-                           (open-fails-p raw-dup t)
-                           (with-ok ((vw (vsv/admh-open-view-ext (ext-bytes-from-str raw-dup) nil nil "")))
-                             (match (vsv/vseg-certify-all vw) ((res/Err _) t) ((res/Ok _) nil))))))
-    (first-failure (list ok-short ok-empty bad-crc bad-vpad bad-tomb-bit
-                       bad-nlive bad-i61 bad-sorted csr-cert-ok) 1)))
+  (let* ((empty (empty-admh))
+         (raw (build-small-admh (vc/MetricCosine) 5 10 nil))
+         (last (fx- (len raw) 1))
+         (l0 (fx+ (bytes-u32-at raw 52) 12))
+         (poff (bytes-u32-at raw 56)) (soff (fx+ poff 240))
+         (toff (bytes-u32-at raw 60)) (edge (csr-node0-offset raw))
+         (dup (duplicate-first-edge raw edge)))
+    (first-failure
+      (list
+        (cases-pass-p (list "" "ADMH" (sub (build-small-admh (vc/MetricL2) 4 5 nil) 0 83))
+          (lambda ((short str)) -> bool (open-fails-p short nil)))
+        (and (fx= (len empty) 92)
+             (with-ok ((vw (open-view empty t nil "vec-import-1-1")))
+               (and (fx= (vsv/vsegheader-n-nodes (vsv/vectorsegview-hdr vw)) 0) (vsv/vectorsegview-lanes-certified vw)))
+             (open-fails-p (patch-u32-crc empty 32 0) nil) (open-fails-p (patch-u32-crc empty 80 1) nil))
+        ;; Flip the final CRC byte without repairing it.
+        (open-fails-p (cat (sub raw 0 last) (if (fx= (char-code-at raw last) 0) "A" "0")) nil)
+        ;; Nonzero vector padding and a tombstone bit past the final node.
+        (open-fails-p (patch-u8-crc (build-small-admh (vc/MetricL2) 3 1 nil) 92 1) nil)
+        (open-fails-p (patch-u8-crc raw (fx+ toff 1) 128) nil)
+        ;; Wrong live count, invalid signed-61-bit PK, duplicate sorted PK.
+        (open-fails-p (patch-u32-crc raw 44 9) nil)
+        (open-fails-p (patch-u32-crc raw (fx+ poff 4) 1342177280) nil)
+        (open-fails-p (patch-u32-crc raw (fx+ soff 12) (bytes-u32-at raw soff)) nil)
+        (and (fx>= (fx- (bytes-u32-at raw (fx+ l0 4)) (bytes-u32-at raw l0)) 2)
+             (open-fails-p (patch-u32-crc raw edge 99) t)
+             (open-fails-p (patch-u32-crc raw edge 0) t)
+             (open-fails-p dup t)
+             (with-ok ((vw (open-view dup nil nil ""))) (res/err-p (vsv/vseg-certify-all vw)))))
+      1)))
 
-;; Test 2: Separate f32 vs f64 (pre-demotion >2^30 & -0.0, valid underflow -> +0.0) & tombstoned bad lane.
+;; Check f32 and f64 separately, including underflow and tombstoned invalid lanes.
 (def- test-f32-f64-validators () -> i64
-  (let* ((raw32 (build-small-admh 1 1 (vc/MetricL2) 4 6 nil))
-         (raw-cos (build-small-admh 1 1 (vc/MetricCosine) 4 6 nil))
-         (raw64 (build-small-admh 1 1 (vc/MetricL2) 4 6 t))
-         ;; f32 negative zero (`0x80000000 = 2147483648`), NaN (`0x7FC00000 = 2143289344`), |x|>2^30 (`0x4F000000 = 1325400064`)
-         (b-n0 (open-fails-p (patch-u32-crc raw32 80 2147483648) t))
-         (b-nan (open-fails-p (patch-u32-crc raw32 80 2143289344) t))
-         (b-big (open-fails-p (patch-u32-crc raw32 80 1325400064) t))
-         ;; Cosine bad unit norm (set lane 0 to 2.0 -> `0x40000000 = 1073741824`)
-         (b-cos (open-fails-p (patch-u32-crc raw-cos 80 1073741824) t))
-         ;; f64 pre-demotion `2^30 + 1` (`1073741825.0`, rounds to `2^30` in f32 if demoted first -> MUST reject!)
-         (raw64-over (patch-f64-crc raw64 80 1073741825.0))
-         (b-64over (open-fails-p raw64-over t))
-         ;; f64 pre-demotion `-0.0` (lo=0, hi=0x80000000) MUST reject!
-         (b-64n0 (open-fails-p (patch-u32-crc (patch-u32-crc raw64 80 0) 84 2147483648) t))
-         ;; f64 valid tiny negative value `-1e-50` (< 2^-150) underflows to f32 `-0.0` and canonicalizes to `+0.0`!
-         (raw64-uf (patch-f64-crc raw64 80 -1.0e-50))
-         (ok-64uf (with-ok ((vw (vsv/admh-open-view-ext (ext-bytes-from-str raw64-uf) nil t ""))
-                            (fv (vsv/vseg-read-row-checked vw 0)))
-                    (= (f64->bits (f32-vec-ref fv 0)) 0)))
-         ;; Bad lane inside a TOMBSTONED row (tombstone node 0, put NaN in node 0): rejected on certify-all & clean export!
+  (let* ((raw32 (build-small-admh (vc/MetricL2) 4 6 nil))
+         (raw-cos (build-small-admh (vc/MetricCosine) 4 6 nil))
+         (raw64 (build-small-admh (vc/MetricL2) 4 6 t))
          (toff (bytes-u32-at raw32 60))
-         (raw-tomb0 (patch-u32-crc (patch-u8-crc (patch-u32-crc raw32 44 5) toff 1) 80 2143289344))
-         (b-tomb-cert (open-fails-p raw-tomb0 t))
-         ;; Default open succeeds on `raw-tomb0`, but clean export via FullState rejects!
-         (st0 (mk-ready-full))
-         (r-re (fstep/full-vec-reopen-ext st0 1 1 4194304 nil "vec-import-1-1" (ext-bytes-from-str raw-tomb0) t))
-         (b-tomb-exp (match (fstep/full-vec-export-admh (fstep/fullstepout-state r-re) 1)
-                       ((res/Err ec) (fx= ec -14))
-                       ((res/Ok _) nil))))
-    (first-failure (list b-n0 b-nan b-big b-cos b-64over
-                       b-64n0 ok-64uf b-tomb-cert b-tomb-exp) 1)))
+         (tomb (patch-u32-crc (patch-u8-crc (patch-u32-crc raw32 44 5) toff 1) 80 2143289344))
+         (reopened (reopen-vector (mk-ready-full) 1 1 4194304 nil "vec-import-1-1" tomb t)))
+    (first-failure
+      (list ;; f32 -0, NaN, out-of-range lane, then a cosine lane that breaks unit norm.
+            (open-fails-p (patch-u32-crc raw32 80 2147483648) t)
+            (open-fails-p (patch-u32-crc raw32 80 2143289344) t)
+            (open-fails-p (patch-u32-crc raw32 80 1325400064) t)
+            (open-fails-p (patch-u32-crc raw-cos 80 1073741824) t)
+              ;; Both bounds must be checked before f32 demotion.
+              (open-fails-p (patch-f64-crc raw64 80 1073741825.0) t)
+              (open-fails-p (patch-u32-crc (patch-u32-crc raw64 80 0) 84 2147483648) t)
+              (with-ok ((vw (open-view (patch-f64-crc raw64 80 -1.0e-50) nil t ""))
+                        (fv (vsv/vseg-read-row-checked vw 0)))
+                (= (f64->bits (f32-vec-ref fv 0)) 0))
+              (open-fails-p tomb t)
+              (int-error-p (fstep/full-vec-export-admh (fstep/fullstepout-state reopened) 1) -14))
+      1)))
 
 ;; Test 3: Legacy action 26 full certification + empty [0,0], action 25 bound-ID rewrite, ADMV fallback & >4MiB cap.
 (def- test-legacy-actions-25-26 () -> i64
   (let* ((st0 (mk-ready-full))
          ;; 3a. Legacy action 26 rejects malformed unvisited CSR adjacency list upfront!
-         (raw (build-small-admh 1 1 (vc/MetricL2) 4 10 nil))
+         (raw (build-small-admh (vc/MetricL2) 4 10 nil))
          (raw-dup (duplicate-first-edge raw (csr-node0-offset raw)))
-         (r-bad26 (full-call st0 (pr/OP-MAINTAIN)
-                             (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 3) (pr/MvInt 4194304)
-                                             (pr/MvBytes raw-dup) (pr/MvInt 1)))))
+         (r-bad26 (import-vector st0 3 raw-dup))
          (ok-bad26 (not (fx= (car (cdr r-bad26)) 0)))
          ;; 3b. Legacy action 26 on empty ADMH snapshot yields [0, 0] and 0 shards!
-         (empty-raw (match (vseg/admv-index-new 1 1 (vc/MetricL2) 4 16 100)
-                      ((res/Ok ix) (vseg/admv-encode ix))
-                      ((res/Err _) "")))
-         (r-emp26 (full-call st0 (pr/OP-MAINTAIN)
-                             (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 4) (pr/MvInt 4194304)
-                                             (pr/MvBytes empty-raw) (pr/MvInt 1)))))
+         (r-emp26 (import-vector st0 4 (empty-admh)))
          (emp-xs (sc/mv-as-list (cdr (cdr r-emp26))))
          (ok-emp26 (and (fx= (car (cdr r-emp26)) 0) (not (null emp-xs))
                         (equal (sc/mv-as-int (vec-ref emp-xs 0)) 0)
                         (equal (sc/mv-as-int (vec-ref emp-xs 1)) 0)))
          ;; 3c. Clean passthrough bound-ID rewrite: ADMH with (tid=1, col_id=1) imported under sid=7 -> exported with col_id=7!
-         (r-imp7 (full-call (car r-emp26) (pr/OP-MAINTAIN)
-                            (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 7) (pr/MvInt 4194304)
-                                            (pr/MvBytes raw) (pr/MvInt 1)))))
-         (r-exp7 (full-call (car r-imp7) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 25) (pr/MvInt 7)))))
+         (r-imp7 (import-vector (car r-emp26) 7 raw))
+         (r-exp7 (export-vector (car r-imp7) 7))
          (exp7-b (export-bytes (cdr (cdr r-exp7))))
          (ok-rewrite (and (fx= (car (cdr r-imp7)) 0) (fx= (car (cdr r-exp7)) 0) (not (null exp7-b))
-                          (with-ok ((h (vseg/admv-peek-header exp7-b)))
-                            (and (fx= (vseg/admvheader-tid h) 1) (fx= (vseg/admvheader-col-id h) 7)))
-                          ;; Round-trip reopens cleanly in eager admv-decode!
-                          (match (vseg/admv-decode exp7-b) ((res/Ok _) t) ((res/Err _) nil))))
+                          (bound-admh-p exp7-b 1 7)))
          ;; 3d. Native export rejects sid > UINT32_MAX with -1 (ADM_ERR_BAD_ARG), while action 25 falls back to ADMV!
          (big-sid 4294967297)
-         (r-big (full-call (car r-exp7) (pr/OP-MAINTAIN)
-                           (pr/MvList (vec (pr/MvInt 26) (pr/MvInt big-sid) (pr/MvInt 4194304)
-                                           (pr/MvBytes raw) (pr/MvInt 1)))))
-         (r-big25 (full-call (car r-big) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 25) (pr/MvInt big-sid)))))
-         (big25-b (export-bytes (cdr (cdr r-big25))))
-         (ok-big (and (fx= (car (cdr r-big25)) 0) (not (null big25-b))
-                      (equal (sub big25-b 0 4) "ADMV")
-                      (match (fstep/full-vec-export-admh (car r-big) big-sid)
-                        ((res/Err ec) (fx= ec -1))
-                        ((res/Ok _) nil))))
-         ;; 3e. Legacy action 25 with 669 live 384-dim (> vec-shard-cap-for-dim(384)=668) falls back to ADMV (<= 4 MiB)
-         ;;     on BOTH clean AND dirty views (Sol #10), while native export keeps ADMH passthrough!
-         (raw669 (build-small-admh 1 1 (vc/MetricCosine) 384 669 nil))
-         (r-669 (fstep/full-vec-reopen-ext (car r-big) 8 1 67108864 nil "vec-import-2-8"
-                                           (ext-bytes-from-str raw669) t))
-         (r-669-clean25 (full-call (fstep/fullstepout-state r-669) (pr/OP-MAINTAIN)
-                                   (pr/MvList (vec (pr/MvInt 25) (pr/MvInt 8)))))
-         (c669-b (export-bytes (cdr (cdr r-669-clean25))))
-         (ok-669-clean (and (fx= (car (cdr r-669-clean25)) 0) (not (null c669-b))
-                            (equal (sub c669-b 0 4) "ADMV")
-                            (with-ok ((dec (vc/vec-seg-decode c669-b)))
-                              (fx= (len (cdr (cdr dec))) 669))))
+         (r-big (import-vector (car r-exp7) big-sid raw))
+         (r-big25 (export-vector (car r-big) big-sid))
+         (ok-big (and (not (null (legacy-admv (cdr r-big25))))
+                      (int-error-p (fstep/full-vec-export-admh (car r-big) big-sid) -1)))
+         ;; At 669 live rows the 384-dim shard is over capacity, even after deleting a row.
+         (r-669 (reopen-vector (car r-big) 8 1 67108864 nil "vec-import-2-8"
+                  (build-small-admh (vc/MetricCosine) 384 669 nil) t))
+         (r-669-clean25 (export-vector (fstep/fullstepout-state r-669) 8))
+         (ok-669-clean (admv-count-p (legacy-admv (cdr r-669-clean25)) 669))
          ;; Dirty 669 live (670 - 1 deleted): action 25 emits ADMV!
-         (raw670 (build-small-admh 1 1 (vc/MetricCosine) 384 670 nil))
-         (r-670 (fstep/full-vec-reopen-ext (car r-669-clean25) 9 1 67108864 nil "vec-import-3-9"
-                                           (ext-bytes-from-str raw670) t))
+         (r-670 (reopen-vector (car r-669-clean25) 9 1 67108864 nil "vec-import-3-9"
+                  (build-small-admh (vc/MetricCosine) 384 670 nil) t))
          (r-670-del (full-call (fstep/fullstepout-state r-670) (pr/OP-MAINTAIN)
-                               (pr/MvList (vec (pr/MvInt 22) (pr/MvInt 9) (pr/MvInt 1)))))
-         (r-669-exp (full-call (car r-670-del) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 25) (pr/MvInt 9)))))
-         (exp669-b (export-bytes (cdr (cdr r-669-exp))))
-         (ok-669-admv (and ok-669-clean (fx= (car (cdr r-669-exp)) 0) (not (null exp669-b))
-                           (equal (sub exp669-b 0 4) "ADMV")
-                           (with-ok ((dec (vc/vec-seg-decode exp669-b)))
-                             (fx= (len (cdr (cdr dec))) 669))))
-         ;; 3f. Clean ShardMapped > 4,194,274 B triggers ProtoTooLarge (status 1) on inline action 25,
-         ;;     while full-vec-export-admh (native up to 64 MiB) succeeds!
-         (raw-over (build-small-admh 1 1 (vc/MetricL2) 1024 1050 nil))
-         (r-ov (fstep/full-vec-reopen-ext (car r-669-exp) 11 1 67108864 nil "vec-import-4-11"
-                                          (ext-bytes-from-str raw-over) t))
-         (r-ov25 (full-call (fstep/fullstepout-state r-ov) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 25) (pr/MvInt 11)))))
+                       (pr/MvList (vec (pr/MvInt 22) (pr/MvInt 9) (pr/MvInt 1)))))
+         (r-669-exp (export-vector (car r-670-del) 9))
+         (ok-669-admv (and ok-669-clean (admv-count-p (legacy-admv (cdr r-669-exp)) 669)))
+         ;; Oversized inline export returns ProtoTooLarge and native export still succeeds.
+         (raw-over (build-small-admh (vc/MetricL2) 1024 1050 nil))
+         (r-ov (reopen-vector (car r-669-exp) 11 1 67108864 nil "vec-import-4-11" raw-over t))
+         (r-ov25 (export-vector (fstep/fullstepout-state r-ov) 11))
          (ok-over-cap (and (fx> (len raw-over) 4194274)
                            (fx= (car (cdr r-ov25)) (sc/status-from-proto (pr/ProtoTooLarge)))
                            (with-ok ((eb (fstep/full-vec-export-admh (fstep/fullstepout-state r-ov) 11)))
@@ -328,12 +292,8 @@
          ;; 3g. Peak old + new replacement check: replacing sid=7 with tight max-bytes fails atomically leaving old sid=7!
          (st-p (car r-exp7))
          (cur7-b (vc/vec-sidecar-est-bytes (get (fstep/fullstate-vectors st-p) 7)))
-         (r-pk-fail (fstep/full-vec-reopen-ext st-p 7 1 (fx+ cur7-b 100) t "vec-import-5-7"
-                                              (ext-bytes-from-str raw) nil))
-         (pk-st (match (pr/admr-decode (fstep/fullstepout-resp r-pk-fail) (pr/ADMP-MAX-HEAP-BYTES))
-                  ((res/Ok m) (pr/msg-code m))
-                  ((res/Err _) -1)))
-         (ok-peak (and (fx= pk-st (sc/status-from-vec 5))
+         (r-pk-fail (reopen-vector st-p 7 1 (fx+ cur7-b 100) t "vec-import-5-7" raw nil))
+         (ok-peak (and (fx= (reopen-status r-pk-fail) (sc/status-from-vec 5))
                        (fx= (vc/vec-sidecar-live-count (get (fstep/fullstate-vectors (fstep/fullstepout-state r-pk-fail)) 7)) 10))))
     (first-failure (list ok-bad26 ok-emp26 ok-rewrite ok-big ok-669-admv
                        ok-over-cap ok-peak) 1)))
@@ -351,22 +311,25 @@
       ((res/Err e) (res/Err e))
       ((res/Ok vs1) (put-corpus-loop vs1 pks raws toks (fx+ i 1) n)))))
 
-;; For the small filtered plan compare every hit. For the beam plans compare score bits of shared PKs.
+;; Compare full top-10 results and reject an error from either search.
+(def- top-ten-parity-p ((a (res/Result (list vc/VecHit) vc/VecErr))
+                       (b (res/Result (list vc/VecHit) vc/VecErr))) -> bool
+  (with-ok ((left a) (right b))
+    (and (fx= (len left) 10) (hits-bit-eq-p left right))))
+
+;; For the exact plan compare every hit. For beam plans compare score bits of shared PKs.
 (def- filtered-plan-p ((vs vc/VecSidecar) (q (vec f64)) (allowed i64) (ordered bool)) -> bool
-  (let* ((filter (mk-range-map 1 allowed (map)))
-         (ann (res/result-unwrap-or (vc/vec-search vs q 5 32 nil filter) nil))
-         (exact (res/result-unwrap-or (vc/vec-search vs q 5 32 t filter) nil)))
-    (and (fx= (len ann) 5)
-         (if ordered (hits-bit-eq-p ann exact) (shared-bits-eq-p ann (build-score-map exact (map)))))))
+  (let ((filter (mk-range-map 1 allowed (map))))
+    (with-ok ((ann (vc/vec-search vs q 5 32 nil filter))
+              (exact (vc/vec-search vs q 5 32 t filter)))
+      (and (fx= (len ann) 5)
+           (if ordered (hits-bit-eq-p ann exact) (shared-bits-eq-p ann (build-score-map exact (map))))))))
 
 ;; Test 4: 3-regime filtered planner (Plans 0/1/2/3), tombstoned bridge-node traversal, & 600x384 VecSidecar exact parity.
 (def- test-planner-bridge-and-600x384-parity () -> i64
-  (let* ((dim 384)
-         (n 600))
-    (bind (pks raws toks s1) (mk-corpus-loop 0 n dim 77777 (vec-make n 0) (vec-make n (vec-make dim 0.0))
-                                             (vec-make n (vc/make-vectoken 0 0)))
-      (let* ((qpr (mk-vec-loop 0 dim 5 s1 (vec-make dim 0.0)))
-             (q (car qpr))
+  (let ((dim 384) (n 600))
+    (bind (pks raws toks s1) (mk-corpus n dim 77777)
+      (let* ((q (car (mk-vec-loop 0 dim 5 s1 (vec-make dim 0.0))))
              ;; Build heap VecSidecar (600 <= vec-shard-cap-for-dim(384)=668 -> 1 ShardHeap!)
              (vs-h0 (fixture-ok (vc/vec-sidecar-new (vc/MetricCosine) dim 67108864) "h0"))
              (vs-h1 (fixture-ok (put-corpus-loop vs-h0 pks raws toks 0 n) "h1"))
@@ -375,41 +338,36 @@
              (admh (fixture-ok (vseg/admv-encode-shard 1 1 (vc/MetricCosine) dim
                                                   (car (vc/vec-sidecar-shards vs-heap))
                                                   (vc/vec-sidecar-tokens vs-heap)) "enc600"))
-             (vw (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str admh) t nil "vec-import-1-1") "vw600"))
+             (vw (fixture-ok (open-view admh t nil "vec-import-1-1") "vw600"))
              (vs-map (fixture-ok (vc/vec-sidecar-from-mapped-view vw 1048576) "map600"))
-             ;; Exact=true top-10 MUST be bit-identical `(pk, f64->bits(score))` vs live heap VecSidecar!
-             (ex-h (res/result-unwrap-or (vc/vec-search vs-heap q 10 64 t nil) nil))
-             (ex-m (res/result-unwrap-or (vc/vec-search vs-map q 10 64 t nil) nil))
-             (exact-par (and (fx= (len ex-h) 10) (hits-bit-eq-p ex-h ex-m)))
-             ;; ANN top-10: every shared PK has bit-identical score bits vs heap VecSidecar!
-             (ann-h (res/result-unwrap-or (vc/vec-search vs-heap q 10 64 nil nil) nil))
-             (ann-m (res/result-unwrap-or (vc/vec-search vs-map q 10 64 nil nil) nil))
-             (ann-par (and (fx= (len ann-m) 10) (shared-bits-eq-p ann-m (build-score-map ann-h (map)))))
-             ;; 3-regime filtered search on ShardMapped:
-             ;; Plan 0 (empty filter), Plan 1 (1% = 6 PKs), Plan 2 (15% = 90 PKs), Plan 3 (60% = 360 PKs)
-             (f0 (with-ok ((x (vc/vec-search vs-map q 5 32 nil (map))))
-                   (fx= (len x) 0)))
-             (ok-p1 (filtered-plan-p vs-map q 6 t))
-             (ok-p2 (filtered-plan-p vs-map q 90 nil))
-             (ok-p3 (filtered-plan-p vs-map q 360 nil))
-             ;; Tombstoned bridge-node test: tombstone entry-point node's PK and top-1 hit, ensure search still
-             ;; traverses through tombstoned entry-point to find live top-10 excluding tombstoned PKs!
-             (ep-pk (res/result-unwrap-or (vsv/vseg-read-node-pk vw (vsv/vsegheader-entry-point (vsv/vectorsegview-hdr vw))) -1))
-             (top1-pk (vc/vechit-pk (car ex-m)))
-             (vs-br (vc/vec-delete (vc/vec-delete vs-map ep-pk) top1-pk))
-             (br-ann (res/result-unwrap-or (vc/vec-search vs-br q 10 64 nil nil) nil))
-             (br-ok (and (fx= (len br-ann) 10)
-                         (not (has (build-score-map br-ann (map)) ep-pk))
-                         (not (has (build-score-map br-ann (map)) top1-pk)))))
-        (first-failure (list exact-par ann-par f0 ok-p1 ok-p2
-                       ok-p3 br-ok) 1)))))
+             (exact (vc/vec-search vs-map q 10 64 t nil))
+             (exact-par (top-ten-parity-p (vc/vec-search vs-heap q 10 64 t nil) exact))
+             ;; ANN top-10: compare the score bits of all shared PKs.
+             (ann-par (with-ok ((heap (vc/vec-search vs-heap q 10 64 nil nil))
+                                (mapped (vc/vec-search vs-map q 10 64 nil nil)))
+                        (and (fx= (len mapped) 10) (shared-bits-eq-p mapped (build-score-map heap (map))))))
+             ;; Plans 0 through 3 allow 0, 6, 90 and 360 PKs, respectively.
+             (f0 (with-ok ((hits (vc/vec-search vs-map q 5 32 nil (map)))) (null hits)))
+             ;; Hide both the entry point and top hit and require 10 other live results.
+             (br-ok (with-ok ((hits exact)
+                              (ep (vsv/vseg-read-node-pk vw (vsv/vsegheader-entry-point (vsv/vectorsegview-hdr vw)))))
+                      (and (not (null hits))
+                           (let* ((top (vc/vechit-pk (car hits)))
+                                  (deleted (vc/vec-delete (vc/vec-delete vs-map ep) top)))
+                             (with-ok ((ann (vc/vec-search deleted q 10 64 nil nil)))
+                               (let ((scores (build-score-map ann (map))))
+                                 (and (fx= (len ann) 10) (not (has scores ep)) (not (has scores top))))))))))
+        (first-failure (list exact-par ann-par f0 (filtered-plan-p vs-map q 6 t)
+                             (filtered-plan-p vs-map q 90 nil) (filtered-plan-p vs-map q 360 nil) br-ok) 1)))))
+
+;; Distinguish absent values from failed reads on the same live or deleted PK.
+(def- present-p ((vs vc/VecSidecar) (pk i64) (want bool)) -> bool
+  (with-ok ((v (vc/vec-sidecar-get vs pk))) (equal (not (null v)) want)))
 
 ;; Test 5: Exact-max-bytes zero-growth delete/incarnation, host-mapped vs heap-backed accounting, rebuild & 1000x128 parity.
 (def- test-lifecycle-budget-and-1000x128 () -> i64
-  (let* ((dim 128)
-         (n 1000))
-    (bind (pks raws toks s1) (mk-corpus-loop 0 n dim 99991 (vec-make n 0) (vec-make n (vec-make dim 0.0))
-                                             (vec-make n (vc/make-vectoken 0 0)))
+  (let ((dim 128) (n 1000))
+    (bind (pks raws toks s1) (mk-corpus n dim 99991)
       (let* ((idx (fixture-ok (vseg/admv-index-build 1 1 (vc/MetricCosine) dim 16 64 pks raws toks) "ix1000"))
              (admh (vseg/admv-encode idx))
              (eb (ext-bytes-from-str admh))
@@ -419,9 +377,7 @@
              (tight-mb 8192)
              (vs-m (fixture-ok (vc/vec-sidecar-from-mapped-view vw-m tight-mb) "vs-m"))
              ;; Identical heap-backed view MUST be rejected under tight-mb!
-             (heap-rej (match (vc/vec-sidecar-from-mapped-view vw-h tight-mb)
-                         ((res/Err e) (fx= (vc/vec-err-code e) 5))
-                         ((res/Ok _) nil)))
+             (heap-rej (vec-error-p (vc/vec-sidecar-from-mapped-view vw-h tight-mb) 5))
              ;; Exact-admission-limit delete & row-incarnation test (0 bytes headroom!):
              (exact-mb (vc/vec-sidecar-est-bytes vs-m))
              (vs-ex (fixture-ok (vc/vec-sidecar-from-mapped-view vw-m exact-mb) "vs-ex"))
@@ -432,43 +388,32 @@
              (vs-ex5 (vc/vec-on-row-incarnation vs-ex4 44 nil nil (vc/make-vectoken 44 132)))
              ;; Original vs-ex still has pk=42 live (pure persistence!), est-bytes had ZERO growth!
              (zero-growth-ok (and (fx= (vc/vec-sidecar-est-bytes vs-ex5) exact-mb)
-                                  (fx= (vc/vec-sidecar-live-count vs-ex) 1000)
-                                  (fx= (vc/vec-sidecar-live-count vs-ex1) 999)
-                                  (fx= (vc/vec-sidecar-live-count vs-ex2) 999)
-                                  (fx= (vc/vec-sidecar-live-count vs-ex3) 999)
-                                  (fx= (vc/vec-sidecar-live-count vs-ex4) 998)
-                                  (fx= (vc/vec-sidecar-live-count vs-ex5) 997)
-                                  (with-ok ((v (vc/vec-sidecar-get vs-ex 42)))
-                                    (not (null v)))
-                                  (with-ok ((v (vc/vec-sidecar-get vs-ex5 42)))
-                                    (null v))
-                                  (with-ok ((v (vc/vec-sidecar-get vs-ex3 43)))
-                                    (not (null v)))
-                                  (with-ok ((v (vc/vec-sidecar-get vs-ex4 43)))
-                                    (null v))
-                                  (with-ok ((v (vc/vec-sidecar-get vs-ex5 44)))
-                                    (null v))))
+                                  (cases-pass-p
+                                    (list (cons vs-ex 1000) (cons vs-ex1 999) (cons vs-ex2 999)
+                                          (cons vs-ex3 999) (cons vs-ex4 998) (cons vs-ex5 997))
+                                    (lambda ((row (pair vc/VecSidecar i64))) -> bool
+                                      (fx= (vc/vec-sidecar-live-count (car row)) (cdr row))))
+                                  (present-p vs-ex 42 t)
+                                  (present-p vs-ex5 42 nil)
+                                  (present-p vs-ex3 43 t)
+                                  (present-p vs-ex4 43 nil)
+                                  (present-p vs-ex5 44 nil)))
              ;; Rebuild of ShardMapped under tight-mb fails atomically with VecCapacityExceeded!
-             (reb-fail (match (vc/vec-rebuild-shards-checked vs-m t)
-                         ((res/Err e) (fx= (vc/vec-err-code e) 5))
-                         ((res/Ok _) nil)))
+             (reb-fail (vec-error-p (vc/vec-rebuild-shards-checked vs-m t) 5))
              ;; Rebuild with sufficient max-bytes materializes into heap shards split at vec-shard-cap-for-dim(128)=1927!
              (vs-big (fixture-ok (vc/vec-sidecar-from-mapped-view vw-m 67108864) "vs-big"))
              (reb-ok (with-ok ((pr (vc/vec-rebuild-shards-checked (vc/vec-delete vs-big 10) t)))
                        (and (equal (cdr pr) "vec-import-5-1")
                             (not (vc/vec-sidecar-has-mapped-p (car pr)))
                             (fx= (vc/vec-sidecar-live-count (car pr)) 999)
-                            (with-ok ((v (vc/vec-sidecar-get (car pr) 10)))
-                              (null v)))))
+                            (present-p (car pr) 10 nil))))
              ;; 1000x128 exact & ANN parity: ShardMapped vs AdmvIndex AND vs heap-backed VectorSegView!
              (q (car (mk-vec-loop 0 dim 7 s1 (vec-make dim 0.0))))
-             (ex-idx (res/result-unwrap-or (vseg/admv-search idx q 10 64 t nil) nil))
-             (ex-vm (res/result-unwrap-or (vc/vec-search vs-big q 10 64 t nil) nil))
              (vs-hv (fixture-ok (vc/vec-sidecar-from-mapped-view vw-h 67108864) "vs-hv"))
-             (ann-vm (res/result-unwrap-or (vc/vec-search vs-big q 10 64 nil nil) nil))
-             (ann-hv (res/result-unwrap-or (vc/vec-search vs-hv q 10 64 nil nil) nil))
-             (par-1000 (and (fx= (len ex-idx) 10) (hits-bit-eq-p ex-idx ex-vm)
-                            (fx= (len ann-vm) 10) (hits-bit-eq-p ann-vm ann-hv)))
+             (par-1000 (and (top-ten-parity-p (vseg/admv-search idx q 10 64 t nil)
+                                             (vc/vec-search vs-big q 10 64 t nil))
+                            (top-ten-parity-p (vc/vec-search vs-big q 10 64 nil nil)
+                                             (vc/vec-search vs-hv q 10 64 nil nil))))
              ;; vec-put replacement on mapped PK keeps single-live-PK invariant & vec-promote-delta keeps ShardMapped!
              (vs-rep (fixture-ok (vc/vec-put vs-big 5 q (vc/make-vectoken 777 1)) "rep"))
              (vs-pro (vc/vec-promote-delta vs-rep))
@@ -480,36 +425,48 @@
         (first-failure (list heap-rej zero-growth-ok reb-fail reb-ok par-1000
                        rep-ok) 1)))))
 
-;; Fill shuffled PKs with identical vectors for exact tie-break verification (tail-rec).
-(def- mk-tie-corpus ((i i64) (pks-in (vec i64)) (pks (!vec i64)) (vs (!vec (vec f64))) (toks (!vec vc/VecToken)))
-    -> (values (vec i64) (vec (vec f64)) (vec vc/VecToken))
-  (if (fx>= i (vec-len pks-in))
-    (values pks vs toks)
-    (let ((pk (vec-ref pks-in i)))
-      (mk-tie-corpus (fx+ i 1) pks-in (vec-set pks i pk)
-                     (vec-set vs i (vec 1.0 0.0 0.0 0.0))
-                     (vec-set toks i (vc/make-vectoken pk 0))))))
+;; Build the L2 fixture with zero-incarnation tokens from its PKs and generated rows.
+(def- review-index ((pks (vec i64)) (rows (vec (vec f64))) (m i64) (ef i64) (label str)) -> vseg/AdmvIndex
+  (fixture-ok (vseg/admv-index-build 1 1 (vc/MetricL2) 4 m ef pks rows
+                 (review-tokens pks 0 (vec-make (vec-len pks) (vc/make-vectoken 0 0)))) label))
+;; Preserve each row's PK in its token.
+(def- review-tokens ((pks (vec i64)) (i i64) (out (!vec vc/VecToken))) -> (vec vc/VecToken)
+  (if (fx>= i (vec-len pks)) out
+    (review-tokens pks (fx+ i 1) (vec-set out i (vc/make-vectoken (vec-ref pks i) 0)))))
 
-;; Build a 200-node fixture whose selectivity (~20% = 40 matches, k=5, ef=6 -> 4*ef=24 < 40 <= 60) strictly selects Plan 2.
-(def- mk-plan2-corpus ((i i64) (n i64) (pks (!vec i64)) (vs (!vec (vec f64))) (toks (!vec vc/VecToken)))
-    -> (values (vec i64) (vec (vec f64)) (vec vc/VecToken))
-  (if (fx>= i n)
-    (values pks vs toks)
-    (let* ((pk (fx+ i 1))
-           (v (if (fx< i 40)
-                (vec (f64+ 0.1 (f64* 0.001 (f64 i))) 0.0 0.0 0.0)
-                (vec (f64+ 5.0 (f64* 0.05 (f64 (fx- i 40)))) 1.0 0.0 0.0))))
-      (mk-plan2-corpus (fx+ i 1) n (vec-set pks i pk) (vec-set vs i v)
-                       (vec-set toks i (vc/make-vectoken pk 0))))))
+;; Only the first 40 of the 200 rows are eligible in the Plan 2 fixture.
+(def- plan2-rows ((i i64) (rows (!vec (vec f64)))) -> (vec (vec f64))
+  (if (fx>= i (vec-len rows)) rows
+    (let ((row (if (fx< i 40) (vec (f64+ 0.1 (f64* 0.001 (f64 i))) 0.0 0.0 0.0)
+                              (vec (f64+ 5.0 (f64* 0.05 (f64 (fx- i 40)))) 1.0 0.0 0.0))))
+      (plan2-rows (fx+ i 1) (vec-set rows i row)))))
 
-;; Test 6: Review seal regressions (OOB accessors, bound-tid rewrite, lanes-certified cache, preflight,
-;; mapped serializers, corrupt mapped get/token, shuffled PK ties, and Plan-2 bridge traversal).
+;; Keep both review fixtures on the mapped, certified search path.
+(def- review-view ((idx vseg/AdmvIndex) (id str) (label str)) -> vsv/VectorSegView
+  (fixture-ok (open-view (vseg/admv-encode idx) t t id) label))
+
+;; Require the complete expected PK sequence, including its length.
+(def- hit-pks-p ((hits (list vc/VecHit)) (pks (list i64))) -> bool
+  (cond ((null pks) (null hits)) ((null hits) nil)
+        (t (and (fx= (vc/vechit-pk (car hits)) (car pks)) (hit-pks-p (cdr hits) (cdr pks))))))
+
+;; Keep dimension, overlay count and overlay length errors on the same query path.
+(def- view-bounds-p ((view vsv/VectorSegView)) -> bool
+  (let ((bad (f32-vec-make 2 0.0)) (good (f32-vec-make 4 0.0))
+        (bm (u8-vec-make 25 0)) (short (u8-vec-make 1 0)) (err (vsv/VSEG-ERR-BAD-ARG)))
+    (and (int-error-p (vsv/vseg-score-node view bad 0) err)
+         (int-error-p (vsv/vseg-search view bm 0 bad 5 8 nil nil) err)
+         (cases-pass-p (list -1 201)
+           (lambda ((count i64)) -> bool (int-error-p (vsv/vseg-search view bm count good 5 8 nil nil) err)))
+         (int-error-p (vsv/vseg-search view short 0 good 5 8 nil nil) err))))
+
+;; Check mapped reads, bound IDs, certification, preflight, serializers, ties and Plan 2.
 (def- test-review-regressions () -> i64
   (let* ((st0 (mk-ready-full))
-         (raw10 (build-small-admh 1 1 (vc/MetricL2) 4 10 nil))
-         (vw10 (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str raw10) t nil "vec-import-60-1") "vw10"))
+         (raw10 (build-small-admh (vc/MetricL2) 4 10 nil))
+         (vw10 (fixture-ok (open-view raw10 t nil "vec-import-60-1") "vw10"))
          (qv4 (f32-vec-make 4 0.0))
-         ;; 6a. OOB ordinal accessors return typed errors and never read out-of-bounds sections (Sol #12).
+         ;; 6a. OOB ordinal accessors return typed errors and never read out-of-bounds sections.
          (ok-oob (and (int-error-p (vsv/vseg-read-node-pk vw10 -1) 1)
                       (int-error-p (vsv/vseg-read-node-pk vw10 10) 1)
                       (int-error-p (vsv/vseg-read-token vw10 10) 1)
@@ -518,102 +475,61 @@
                       (int-error-p (vsv/vseg-score-node vw10 qv4 10) 1)
                       (not (vsv/vseg-base-tomb-p vw10 -1))
                       (not (vsv/vseg-base-tomb-p vw10 10))))
-         ;; 6b. Native reopen allows bound tid != header tid, rewrites both (tid, col_id) on export,
-         ;;     and rejects bound tid > UINT32_MAX on file export while action 25 uses ADMV (Sol #9).
-         (r-tid77 (fstep/full-vec-reopen-ext st0 33 77 4194304 nil "vec-import-61-33"
-                                             (ext-bytes-from-str raw10) t))
+         ;; Native export rewrites both IDs. A bound tid over u32 requires the inline ADMV fallback.
+         (r-tid77 (reopen-vector st0 33 77 4194304 nil "vec-import-61-33" raw10 t))
          (st-t77 (fstep/fullstepout-state r-tid77))
          (exp77-pr (fstep/full-vec-export-admh-with-state st-t77 33))
          (st-t77-cert (car exp77-pr))
          (exp77-pr2 (if (null st-t77-cert) (cons nil (res/Err -1))
                       (fstep/full-vec-export-admh-with-state st-t77-cert 33)))
          (ok-tid-rw (and (not (null st-t77-cert))
-                         ;; Second clean export hits cached `lanes-certified = t` -> no state update needed (Opus L9)!
+                         ;; Second clean export hits cached `lanes-certified = t` -> no state update needed!
                          (null (car exp77-pr2))
                          (with-ok ((b (cdr exp77-pr)))
-                           (and (with-ok ((h (vseg/admv-peek-header b)))
-                                  (and (fx= (vseg/admvheader-tid h) 77)
-                                       (fx= (vseg/admvheader-col-id h) 33)))
-                                (match (vseg/admv-decode b) ((res/Ok _) t) ((res/Err _) nil))))))
+                           (bound-admh-p b 77 33))))
          (big-tid 4294967299)
-         (r-btid (fstep/full-vec-reopen-ext st-t77 34 big-tid 4194304 nil "vec-import-62-34"
-                                            (ext-bytes-from-str raw10) t))
+         (r-btid (reopen-vector st-t77 34 big-tid 4194304 nil "vec-import-62-34" raw10 t))
          (st-btid (fstep/fullstepout-state r-btid))
-         (r-bt25 (full-call st-btid (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 25) (pr/MvInt 34)))))
-         (bt25-b (export-bytes (cdr (cdr r-bt25))))
-         (ok-big-tid (and (match (fstep/full-vec-export-admh st-btid 34)
-                            ((res/Err ec) (fx= ec -1)) ((res/Ok _) nil))
-                          (fx= (car (cdr r-bt25)) 0) (not (null bt25-b))
-                          (equal (sub bt25-b 0 4) "ADMV")))
-         ;; 6c. Duplicate active import-id rejected by full-vec-reopen-ext (Sol #1, Opus M1).
-         (r-dup-imp (fstep/full-vec-reopen-ext st-t77 35 1 4194304 nil "vec-import-61-33"
-                                               (ext-bytes-from-str raw10) t))
-         (dup-imp-st (match (pr/admr-decode (fstep/fullstepout-resp r-dup-imp) (pr/ADMP-MAX-HEAP-BYTES))
-                       ((res/Ok m) (pr/msg-code m)) ((res/Err _) -1)))
-         (ok-dup-imp (fx= dup-imp-st (sc/STATUS-BAD-REQUEST)))
-         ;; 6d. Preflight rejects 4096x4096 padded-slab overflow & oversized inline ADMH without allocating (Sol #5).
+         (r-bt25 (export-vector st-btid 34))
+         (ok-big-tid (and (int-error-p (fstep/full-vec-export-admh st-btid 34) -1)
+                          (not (null (legacy-admv (cdr r-bt25))))))
+         ;; 6c. Duplicate active import-id rejected by full-vec-reopen-ext.
+         (r-dup-imp (reopen-vector st-t77 35 1 4194304 nil "vec-import-61-33" raw10 t))
+         (ok-dup-imp (fx= (reopen-status r-dup-imp) (sc/STATUS-BAD-REQUEST)))
+         ;; 6d. Preflight rejects 4096x4096 padded-slab overflow & oversized inline ADMH without allocating.
          (ok-preflight (and (not (vseg/admv-preflight-admh-p 4096 4096 67108864))
                             (not (vseg/admv-preflight-admh-p 10000 384 4194274))
                             (vseg/admv-preflight-admh-p 10000 384 67108864)))
-         ;; 6e. Public serializers: vec-seg-encode works on mapped-only + mixed sidecars; admv-index-from-shard rejects ShardMapped (Sol #11).
+         ;; 6e. Public serializers: vec-seg-encode works on mapped-only + mixed sidecars; admv-index-from-shard rejects ShardMapped.
          (vs-m10 (fixture-ok (vc/vec-sidecar-from-mapped-view vw10 4194304) "m10"))
          (vs-mix (fixture-ok (vc/vec-put vs-m10 999 (vec 0.5 0.5 0.0 0.0) (vc/make-vectoken 999 1)) "mix"))
-         (enc-m10 (vc/vec-seg-encode vs-m10))
-         (enc-mix (vc/vec-seg-encode vs-mix))
-         (ok-ser (and (with-ok ((d (vc/vec-seg-decode enc-m10)))
-                        (fx= (len (cdr (cdr d))) 10))
-                      (with-ok ((d (vc/vec-seg-decode enc-mix)))
-                        (fx= (len (cdr (cdr d))) 11))
-                      (match (vseg/admv-index-from-shard 1 1 (vc/MetricL2) 4 (car (vc/vec-sidecar-shards vs-m10)) (map))
-                        ((res/Err e) (fx= (vc/vec-err-code e) 1)) ((res/Ok _) nil))
-                      ;; Legacy vec-rebuild-shards leaves mapped sidecar intact without leaking import-id (Opus L3).
+         (ok-ser (and (admv-count-p (vc/vec-seg-encode vs-m10) 10) (admv-count-p (vc/vec-seg-encode vs-mix) 11)
+                      (vec-error-p (vseg/admv-index-from-shard 1 1 (vc/MetricL2) 4 (car (vc/vec-sidecar-shards vs-m10)) (map)) 1)
+                      ;; Legacy vec-rebuild-shards leaves mapped sidecar intact without leaking import-id.
                       (vc/vec-sidecar-has-mapped-p (vc/vec-rebuild-shards vs-m10))))
-         ;; 6f. Corrupt mapped row in vec-sidecar-get / vec-sidecar-token returns Err VecBadSegment (Opus L2).
+         ;; 6f. Corrupt mapped row in vec-sidecar-get / vec-sidecar-token returns Err VecBadSegment.
          (raw-neg0 (patch-u32-crc raw10 80 2147483648))
-         (vw-neg0 (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str raw-neg0) t nil "vec-import-63-1") "neg0"))
+         (vw-neg0 (fixture-ok (open-view raw-neg0 t nil "vec-import-63-1") "neg0"))
          (vs-neg0 (fixture-ok (vc/vec-sidecar-from-mapped-view vw-neg0 4194304) "vsn"))
          (pk0 (res/result-unwrap-or (vsv/vseg-read-node-pk vw-neg0 0) -1))
-         (ok-corrupt-get (and (match (vc/vec-sidecar-get vs-neg0 pk0)
-                                ((res/Err e) (fx= (vc/vec-err-code e) 6)) ((res/Ok _) nil))
-                              (match (vc/vec-sidecar-token vs-neg0 pk0)
-                                ((res/Err e) (fx= (vc/vec-err-code e) 6)) ((res/Ok _) nil))))
-         ;; 6g. Shuffled PK exact ties break by full integer PK + Plan-2 bridge fixture (Sol #13, Opus L1).
-         (shuf-pks (vec 500 10 400 20 300 30 200 40 100 50)))
-    (bind (tpks tvs ttoks)
-          (mk-tie-corpus 0 shuf-pks (vec-make 10 0) (vec-make 10 (vec 0.0 0.0 0.0 0.0))
-                         (vec-make 10 (vc/make-vectoken 0 0)))
-      (let* ((tidx (fixture-ok (vseg/admv-index-build 1 1 (vc/MetricL2) 4 4 16 tpks tvs ttoks) "tidx"))
-             (tvw (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str (vseg/admv-encode tidx)) t t "vec-import-64-1") "tvw"))
-             (tvs-m (fixture-ok (vc/vec-sidecar-from-mapped-view tvw 4194304) "tvsm"))
-             (thits (res/result-unwrap-or (vc/vec-search tvs-m (vec 1.0 0.0 0.0 0.0) 4 16 nil nil) nil))
-             (ok-ties (and (fx= (len thits) 4)
-                           (fx= (vc/vechit-pk (car thits)) 10)
-                           (fx= (vc/vechit-pk (car (cdr thits))) 20)
-                           (fx= (vc/vechit-pk (car (cdr (cdr thits)))) 30)
-                           (fx= (vc/vechit-pk (car (cdr (cdr (cdr thits))))) 40))))
-        (bind (ppks pvs ptoks)
-              (mk-plan2-corpus 0 200 (vec-make 200 0) (vec-make 200 (vec 0.0 0.0 0.0 0.0))
-                               (vec-make 200 (vc/make-vectoken 0 0)))
-          (let* ((pidx (fixture-ok (vseg/admv-index-build 1 1 (vc/MetricL2) 4 8 32 ppks pvs ptoks) "pidx"))
-                 (pvw (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str (vseg/admv-encode pidx)) t t "vec-import-65-1") "pvw"))
-                 (pvs-m (fixture-ok (vc/vec-sidecar-from-mapped-view pvw 4194304) "pvsm"))
-                 ;; 40/200 = 20% selectivity, k=5, ef=6 -> 4*ef=24 < 40 <= 30% -> strictly selects Plan 2!
-                 (m-p2 (mk-range-map 1 40 (map)))
-                 (h-p2 (res/result-unwrap-or (vc/vec-search pvs-m (vec 0.1 0.0 0.0 0.0) 5 6 nil m-p2) nil))
-                 (ok-p2-br (and (fx= (len h-p2) 5) (fx= (vc/vechit-pk (car h-p2)) 1)))
-                 ;; 6h. Dimension mismatch & overlay bounds fail closed VSEG-ERR-BAD-ARG in vseg-score-node / vseg-search.
-                 (bad-qv (f32-vec-make 2 0.0))
-                 (good-qv (f32-vec-make 4 0.0))
-                 (ok-bm (u8-vec-make 25 0))
-                 (short-bm (u8-vec-make 1 0))
-                 (ok-vseg-bounds
-                   (and (int-error-p (vsv/vseg-score-node pvw bad-qv 0) (vsv/VSEG-ERR-BAD-ARG))
-                        (int-error-p (vsv/vseg-search pvw ok-bm 0 bad-qv 5 8 nil nil) (vsv/VSEG-ERR-BAD-ARG))
-                        (int-error-p (vsv/vseg-search pvw ok-bm -1 good-qv 5 8 nil nil) (vsv/VSEG-ERR-BAD-ARG))
-                        (int-error-p (vsv/vseg-search pvw ok-bm 201 good-qv 5 8 nil nil) (vsv/VSEG-ERR-BAD-ARG))
-                        (int-error-p (vsv/vseg-search pvw short-bm 0 good-qv 5 8 nil nil) (vsv/VSEG-ERR-BAD-ARG)))))
-            (first-failure (list ok-oob ok-tid-rw ok-big-tid ok-dup-imp ok-preflight
-                       ok-ser ok-corrupt-get ok-ties ok-p2-br ok-vseg-bounds) 1)))))))
+         (ok-corrupt-get (and (vec-error-p (vc/vec-sidecar-get vs-neg0 pk0) 6)
+                              (vec-error-p (vc/vec-sidecar-token vs-neg0 pk0) 6)))
+         ;; The stored order of these tied rows differs from their expected PK order.
+         (shuf (vec 500 10 400 20 300 30 200 40 100 50))
+         (tie (review-index shuf (vec-make 10 (vec 1.0 0.0 0.0 0.0)) 4 16 "tidx"))
+         (tvw (review-view tie "vec-import-64-1" "tvw"))
+         (tvs (fixture-ok (vc/vec-sidecar-from-mapped-view tvw 4194304) "tvsm"))
+         (ties (with-ok ((hits (vc/vec-search tvs (vec 1.0 0.0 0.0 0.0) 4 16 nil nil)))
+                 (hit-pks-p hits (list 10 20 30 40))))
+         ;; 40/200 eligible, k=5, ef=6 selects Plan 2.
+         (pks (ordinal-pks 0 1 (vec-make 200 0)))
+         (rows (plan2-rows 0 (vec-make 200 (vec 0.0 0.0 0.0 0.0))))
+         (pvw (review-view (review-index pks rows 8 32 "pidx") "vec-import-65-1" "pvw"))
+         (pvs (fixture-ok (vc/vec-sidecar-from-mapped-view pvw 4194304) "pvsm"))
+         (bridge (with-ok ((hits (vc/vec-search pvs (vec 0.1 0.0 0.0 0.0) 5 6 nil (mk-range-map 1 40 (map)))))
+                   (and (fx= (len hits) 5) (fx= (vc/vechit-pk (car hits)) 1)))))
+    (first-failure (list ok-oob ok-tid-rw ok-big-tid ok-dup-imp ok-preflight
+                         ok-ser ok-corrupt-get ties bridge (view-bounds-p pvw)) 1)))
 
 ;; Write word lists in wire order. These fixtures build raw snapshots independently of the production encoder.
 (def- push-u32-list ((sb !strbuf) (xs (list i64))) -> !strbuf
@@ -624,45 +540,29 @@
                        (n i64) (graph-off i64) (pk-off i64) (tomb-off i64)) -> !strbuf
   (push-u32-list (strbuf-push-str! sb "ADMH")
                  (list 1 1 1 dim metric m ef 0 0 n n 80 graph-off pk-off tomb-off 0 1 0 0)))
-
 ;; Append a short hand-picked lane sequence to a crafted snapshot.
 (def- push-f32-list ((sb !strbuf) (xs (list f64))) -> !strbuf
   (if (null xs) sb (push-f32-list (strbuf-push-f32! sb (car xs)) (cdr xs))))
 
-;; Build a 10-node near-tie (`1` vs `1 + 2^-23` in f32, `n=10 > 4*ef=8` so `Plan 3` HNSW beam runs) `ADMH v1` L2
-;; fixture where node 0 connects to both node 1 (`1.0`) and node 2 (`1 + 2^-23`), while node 2's layer-0 list
-;; contains a duplicate edge `(0, 0)` (rejected upfront by certified P2-1b open, rejected on query by default P2-1a).
+;; Build the near-tie graph with duplicate edges at ordinal 2.
 (def- mk-near-tie-bad-branch-admh () -> str
-  (let* (((sb0 !strbuf) (strbuf-new 640))
-         ;; Header (80 B): dim=1, metric=L2(0), M=4, ef_con=16, max_level=0, ep=0, n=10, n_live=10, flags=f32(0).
-         ;; vec_off=80, vec_end=120, graph_off=120.
-         ;; levels[10] at 120..130, pad 2B -> l0_off[11] at 132..176: u0->[0..2], u1->[2..3], u2->[3..5], u3..u9->[5..5] (e0=5).
-         ;; l0_nbr[5] at 176..196: [1, 2, 0, 0, 0] (node 2 has dup edge 0,0!).
-         ;; up_off[1] at 196..200: [0] (eu=0), pad 0 -> pk_off=align8(200)=200.
-         ;; node_pks (10*24=240) + sorted_pk_ord (10*12=120) = 360 B -> 200..560, tomb_off=560, tomb=2B -> 562, CRC=4B -> 566.
-         ((header !strbuf) (push-admh-header sb0 1 0 4 16 10 120 200 560))
-         ;; Vectors: u0=0, u1=1, u2=1+2^-23, u3..u9=10..16.
-         ((lanes !strbuf) (push-f32-list header (list 0.0 1.0 1.0000001192092896 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))
-         ((levels !strbuf) (push-u32-list lanes (list 0 0 0)))
-         ((offsets !strbuf) (push-u32-list levels (list 0 2 3 5 5 5 5 5 5 5 5)))
-         ;; l0_nbr[5] plus up_off[1].
-         ((s11 !strbuf) (push-u32-list offsets (list 1 2 0 0 0 0)))
-         ;; node_pks: pk = u + 1, tok=(0, 0) for u=0..9.
-         ((s12 !strbuf) (push-seq-node-pks s11 0 10))
-         ;; sorted_pk_ord: (u+1, u) for u=0..9 + 2B zero tomb.
-         ((s13 !strbuf) (strbuf-push-u16! (push-seq-spo s12 0 10) 0))
-         (body (strbuf-to-str s13)))
-    (with-crc body)))
+  (let* ((lanes (strbuf-to-str (push-f32-list (strbuf-new 40)
+                  (list 0.0 1.0 1.0000001192092896 10.0 11.0 12.0 13.0 14.0 15.0 16.0))))
+         (pks (ordinal-pks 0 1 (vec-make 10 0))))
+    (flat-admh 0 4 16 1 pks lanes (list 0 2 3) 5 (list 1 2 0 0 0))))
 
 ;; Fill `n` deterministic f32 lanes into a strbuf for P2-1b leaf tests (tail-rec).
 (def- fill-f32-sb-t ((i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
     (fill-f32-sb-t (fx+ i 1) n (strbuf-push-f32! sb (f64/ (f64 (fx- (fxmod (fx* i 37) 201) 100)) 50.0)))))
-
 ;; Fill `n` deterministic f32 lanes into an `f32-vec` for P2-1b leaf tests (tail-rec).
 (def- fill-f32-vec-t ((i i64) (n i64) (v !f32-vec)) -> f32-vec
   (if (fx>= i n) v
     (fill-f32-vec-t (fx+ i 1) n (f32-vec-set v i (f64/ (f64 (fx- (fxmod (fx* i 29) 199) 99)) 50.0)))))
+
+;; Fill the six row IDs used by the 4+2 batch tail fixture.
+(def- batch-ids ((i i64) (ids !i32-vec)) -> i32-vec
+  (if (fx= i 6) ids (batch-ids (fx+ i 1) (i32-vec-set ids i i))))
 
 ;; Check exact-bit behavior of `ext-bytes-f32-{dot,l2}-at` across unaligned offsets, dims, subnormals, and cancellation (pure).
 (def- check-p21b-leaf-edge-cases () -> bool
@@ -675,26 +575,21 @@
          (ok-z (and (f64= (ext-bytes-f32-dot-at eb0 0 q 0) 0.0)
                     (f64= (ext-bytes-f32-l2-at eb0 0 q 0) 0.0)
                     (f64= (ext-bytes-f32-dot-at eb1 1 q 0) 0.0)))
-         (d384 (ext-bytes-f32-dot-at eb0 0 q 384))
-         (l384 (ext-bytes-f32-l2-at eb0 0 q 384))
          (ok-unaligned
-           (and (f64= (ext-bytes-f32-dot-at eb1 1 q 384) d384)
-                (f64= (ext-bytes-f32-dot-at eb3 3 q 384) d384)
-                (f64= (ext-bytes-f32-dot-at eb7 7 q 384) d384)
-                (f64= (ext-bytes-f32-l2-at eb1 1 q 384) l384)
-                (f64= (ext-bytes-f32-l2-at eb3 3 q 384) l384)
-                (f64= (ext-bytes-f32-l2-at eb7 7 q 384) l384)
+           (and (cases-pass-p (list (cons eb1 1) (cons eb3 3) (cons eb7 7))
+                  (lambda ((row (pair ext-bytes i64))) -> bool
+                    (and (f64= (ext-bytes-f32-dot-at (car row) (cdr row) q 384) (ext-bytes-f32-dot-at eb0 0 q 384))
+                         (f64= (ext-bytes-f32-l2-at (car row) (cdr row) q 384) (ext-bytes-f32-l2-at eb0 0 q 384)))))
                 (f64= (ext-bytes-f32-dot-at eb1 1 q 1) (ext-bytes-f32-dot-at eb0 0 q 1))
                 (f64= (ext-bytes-f32-dot-at eb3 3 q 15) (ext-bytes-f32-dot-at eb0 0 q 15))
                 (f64= (ext-bytes-f32-l2-at eb7 7 q 65) (ext-bytes-f32-l2-at eb0 0 q 65))))
-         (spec-s (strbuf-to-str (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32!
-                   (strbuf-new 16) 1.0) -1.0) -0.0) 1.0e-40)))
+         (spec-s (strbuf-to-str (push-f32-list (strbuf-new 16) (list 1.0 -1.0 -0.0 1.0e-40))))
          (eb-sp (ext-bytes-from-str spec-s))
          (q-sp (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 4 0.0) 0 1.0) 1 1.0) 2 0.0) 3 1.0))
          (ok-sp (and (f64< (f64-abs-t (ext-bytes-f32-dot-at eb-sp 0 q-sp 4)) 1.0e-38)
                      (f64< (f64-abs-t (f64- (ext-bytes-f32-l2-at eb-sp 0 q-sp 2) 4.0)) 1.0e-6)))
          ;; Verify `ext-bytes-f32-dot-batch` (copying & FBIP, unaligned base_off=3, cnt=0, stride=0, 6 rows across 4+2 tail).
-         (ids-b (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 6 0) 0 0) 1 1) 2 2) 3 3) 4 4) 5 5))
+         (ids-b (batch-ids 0 (i32-vec-make 6 0)))
          (out-shared (f64-vec-make 6 77.0))
          (out-copy (ext-bytes-f32-dot-batch q eb3 3 64 64 ids-b 0 6 out-shared))
          ((out-fbip !f64-vec) (ext-bytes-f32-dot-batch q eb3 3 64 64 ids-b 0 6 (f64-vec-make 6 99.0)))
@@ -716,125 +611,70 @@
 ;; Absolute value helper for test checks.
 (def- f64-abs-t ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
-;; Helper: push `n` sorted `(pk = i+1, 0, 0)` node_pks entries (24 B each) into `sb` (O(n) tail-rec).
-(def- push-seq-node-pks ((sb !strbuf) (i i64) (n i64)) -> !strbuf
-  (if (fx>= i n) sb
-    (push-seq-node-pks (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (fx+ i 1)) 0) 0) (fx+ i 1) n)))
-
-;; Helper: push `n` sorted `(pk = i+1, ord = i)` sorted_pk_ord entries (12 B each) into `sb` (O(n) tail-rec).
-(def- push-seq-spo ((sb !strbuf) (i i64) (n i64)) -> !strbuf
-  (if (fx>= i n) sb
-    (push-seq-spo (strbuf-push-u32! (strbuf-push-u64! sb (fx+ i 1)) i) (fx+ i 1) n)))
-
-;; Build an O(n) tail-rec ADMH v1 cosine (`mc=1`, `flags=0`, `dim=1`, `M=8`) segment with even `n` all-`[1.0]` nodes
-;; (`pk[i] = i + 1`, edge `0 -> 1`) for `ef > 4096` beam-search fallback testing across Native, AArch64, and Wasm32.
-(def- mk-large-cosine-admh ((n i64)) -> str
-  (let* (((sb0 !strbuf) (strbuf-new (fx+ 256 (fx* n 56))))
-         (graph-off (fx+ 80 (fx* n 4)))
-         (lvl-pad (fxand (fx- 4 (fxand n 3)) 3))
-         (graph-raw (fx+ (fx+ n lvl-pad) (fx+ (fx* (fx+ n 1) 4) 8)))
-         (graph-end (fx+ graph-off graph-raw))
-         (pk-pad (fxand (fx- 8 (fxand graph-end 7)) 7))
-         (pk-off (fx+ graph-end pk-pad))
-         (tomb-off (fx+ pk-off (fx* n 36)))
-         (tomb-len (fxshr (fx+ n 7) 3))
-         ((s5 !strbuf) (push-admh-header sb0 1 1 8 32 n graph-off pk-off tomb-off))
-         ((s6 !strbuf) (push-zero-u8s (push-f32-ones s5 0 n) 0 (fx+ n lvl-pad)))
-         ((s7 !strbuf) (push-u32-const (strbuf-push-u32! s6 0) 1 n 1))
-         ((s8 !strbuf) (push-zero-u8s (strbuf-push-u32! (strbuf-push-u32! s7 1) 0) 0 pk-pad))
-         ((s9 !strbuf) (push-zero-u8s (push-seq-spo (push-seq-node-pks s8 0 n) 0 n) 0 tomb-len))
-         (body (strbuf-to-str s9)))
-    (with-crc body)))
-
-;; Helper: push `n` copies of f32 `1.0` into `sb`.
-(def- push-f32-ones ((sb !strbuf) (i i64) (n i64)) -> !strbuf
-  (if (fx>= i n) sb (push-f32-ones (strbuf-push-f32! sb 1.0) (fx+ i 1) n)))
-
 ;; Helper: push `n` `(pk, 0, 0)` node_pks entries (24 B each) into `sb`.
 (def- push-tie-node-pks ((sb !strbuf) (pks (vec i64)) (i i64) (n i64)) -> !strbuf
   (if (fx>= i n) sb
     (push-tie-node-pks (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (vec-ref pks i)) 0) 0) pks (fx+ i 1) n)))
-
 ;; Helper: push sorted `(pk, ord)` pairs (12 B each) into `sb`.
 (def- push-tie-spo ((sb !strbuf) (pairs (list (pair i64 i64)))) -> !strbuf
   (if (null pairs) sb
     (push-tie-spo (strbuf-push-u32! (strbuf-push-u64! sb (car (car pairs))) (cdr (car pairs))) (cdr pairs))))
 
-;; Insert `(pk . ord)` into a PK-ascending list (insertion sort for small `n <= 80` test fixtures).
-(def- insert-pk-ord ((pr (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
-  (cond
-    ((null xs) (list pr))
-    ((fx< (car pr) (car (car xs))) (cons pr xs))
-    (t (cons (car xs) (insert-pk-ord pr (cdr xs))))))
+;; Collect the PK/ordinal entries in their original order for stable sorting.
+(def- pk-ordinals ((pks (vec i64)) (i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx< i 0) acc (pk-ordinals pks (fx- i 1) (cons (cons (vec-ref pks i) i) acc))))
 
-;; Build PK-ascending `(pk . ord)` list for `sorted_pk_ord` section.
-(def- build-sorted-pk-ord ((pks (vec i64)) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-  (if (fx>= i n) acc (build-sorted-pk-ord pks (fx+ i 1) n (insert-pk-ord (cons (vec-ref pks i) i) acc))))
+;; Fill PKs with an ascending range starting at base.
+(def- ordinal-pks ((i i64) (base i64) (pks (!vec i64))) -> (vec i64)
+  (if (fx>= i (vec-len pks)) pks
+    (ordinal-pks (fx+ i 1) base (vec-set pks i (fx+ base i)))))
 
-;; Helper: push `n` zero bytes into `sb`.
-(def- push-zero-u8s ((sb !strbuf) (i i64) (n i64)) -> !strbuf
-  (if (fx>= i n) sb (push-zero-u8s (strbuf-push-byte! sb 0) (fx+ i 1) n)))
+;; Append len copies of a u32 field (also used for f32 1.0's wire bits).
+(def- repeat-u32 ((sb !strbuf) (n i64) (word i64)) -> !strbuf
+  (if (fx<= n 0) sb (repeat-u32 (strbuf-push-u32! sb word) (fx- n 1) word)))
+;; Append the short runs of zero padding and tombstone bytes.
+(def- zero-bytes ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (zero-bytes (strbuf-push-byte! sb 0) (fx- n 1))))
 
-;; Helper: push `u32` constant `v` for indices `i..n` inclusive into `sb`.
-(def- push-u32-const ((sb !strbuf) (i i64) (n i64) (v i64)) -> !strbuf
-  (if (fx> i n) sb (push-u32-const (strbuf-push-u32! sb v) (fx+ i 1) n v)))
+;; Write an independent level-zero f32 fixture. The CSR prefix contains offsets
+;; before the final degree sum, which also fills the remaining isolated nodes.
+(def- flat-admh ((mc i64) (m i64) (ef i64) (dim i64) (pks (vec i64)) (lanes str)
+                 (prefix (list i64)) (edges i64) (nbrs (list i64))) -> str
+  (let* ((n (vec-len pks)) (goff (fx+ 80 (len lanes)))
+         (levels (fxand (fx+ n 3) -4))
+         (graph-end (fx+ goff (fx+ levels (fx* 4 (fx+ n (fx+ edges 2))))))
+         (pk-off (fxand (fx+ graph-end 7) -8))
+         (tomb-off (fx+ pk-off (fx* n 36)))
+         (tombs (fxshr (fx+ n 7) 3))
+         ((header !strbuf) (push-admh-header (strbuf-new (fx+ tomb-off (fx+ tombs 4)))
+                              dim mc m ef n goff pk-off tomb-off))
+         ((offsets !strbuf) (push-u32-list (zero-bytes (strbuf-push-str! header lanes) levels) prefix))
+         ((adj !strbuf) (push-u32-list (repeat-u32 offsets (fx- (fx+ n 1) (len prefix)) edges) nbrs))
+         ((nodes !strbuf) (push-tie-node-pks (zero-bytes (strbuf-push-u32! adj 0) (fx- pk-off graph-end)) pks 0 n))
+         (by-pk (wire/sort-list (pk-ordinals pks (fx- n 1) nil)
+                  (lambda ((a (pair i64 i64)) (b (pair i64 i64))) -> bool (fx<= (car a) (car b))))))
+    (with-crc (strbuf-to-str (zero-bytes (push-tie-spo nodes by-pk) tombs)))))
 
-;; Build a valid ADMH v1 cosine (`mc=1`, `flags=0`, `dim=1`, `M=8`) segment with `n` all-`[1.0]` nodes, custom PK
-;; vector `pks`, and layer-0 adjacency `nbrs0` for entry ordinal 0 (and optional chain `1 -> 2`).
-(def- mk-equal-dist-tie-admh ((n i64) (pks (vec i64)) (nbrs0 (list i64)) (n1-to-2 bool)) -> str
-  (let* (((sb0 !strbuf) (strbuf-new (fx+ 256 (fx* n 56))))
-         (graph-off (fx+ 80 (fx* n 4)))
-         (lvl-pad (fxand (fx- 4 (fxand n 3)) 3))
-         (d0 (len nbrs0))
-         (d1 (if n1-to-2 1 0))
-         (tot-e (fx+ d0 d1))
-         ;; levels(n + lvl-pad) + l0_off((n+1)*4) + l0_nbr(tot_e*4) + up_off(4)
-         (graph-raw (fx+ (fx+ n lvl-pad) (fx+ (fx* (fx+ n 1) 4) (fx+ (fx* tot-e 4) 4))))
-         (graph-end (fx+ graph-off graph-raw))
-         (pk-pad (fxand (fx- 8 (fxand graph-end 7)) 7))
-         (pk-off (fx+ graph-end pk-pad))
-         (tomb-off (fx+ pk-off (fx+ (fx* n 24) (fx* n 12))))
-         (tomb-len (fxshr (fx+ n 7) 3))
-         ((s5 !strbuf) (push-admh-header sb0 1 1 8 32 n graph-off pk-off tomb-off))
-         ((s6 !strbuf) (push-zero-u8s (push-f32-ones s5 0 n) 0 (fx+ n lvl-pad)))
-         ((s7 !strbuf) (push-u32-const (strbuf-push-u32! (strbuf-push-u32! s6 0) d0) 2 n tot-e))
-         ((s8 !strbuf) (push-u32-list s7 nbrs0))
-         ((s9 !strbuf) (if n1-to-2 (strbuf-push-u32! s8 2) s8))
-         ;; up_off[1]=[0] + pk-pad + node_pks + sorted_pk_ord + tomb
-         ((s10 !strbuf) (push-zero-u8s (strbuf-push-u32! s9 0) 0 pk-pad))
-         ((s11 !strbuf) (push-tie-node-pks s10 pks 0 n))
-         ((s12 !strbuf) (push-zero-u8s (push-tie-spo s11 (build-sorted-pk-ord pks 0 n nil)) 0 tomb-len))
-         (body (strbuf-to-str s12)))
-    (with-crc body)))
+;; Build identical cosine rows with either an entry-only edge set or a second hop.
+(def- mk-equal-dist-tie-admh ((pks (vec i64)) (nbrs0 (list i64)) (n1-to-2 bool)) -> str
+  (let* ((n (vec-len pks)) (d0 (len nbrs0))
+         (lanes (strbuf-to-str (repeat-u32 (strbuf-new (fx* n 4)) n 1065353216))))
+    (if n1-to-2
+      (flat-admh 1 8 32 1 pks lanes (list 0 d0) (fx+ d0 1) (append nbrs0 (list 2)))
+      (flat-admh 1 8 32 1 pks lanes (list 0) d0 nbrs0))))
 
-;; Helper: fill PK vector with `100 + i` and override `pos` with `pk`.
-(def- mk-tie-pk-vec-lp ((i i64) (n i64) (pos i64) (pk i64) (v (vec i64))) -> (vec i64)
-  (if (fx>= i n) (vec-set v pos pk) (mk-tie-pk-vec-lp (fx+ i 1) n pos pk (vec-set v i (fx+ 100 i)))))
-
-;; Build a PK vector `100..100+n-1` with explicit override at ordinal `pos` -> `pk`.
+;; Build PKs 100..100+n-1 with an explicit override for one winning ordinal.
 (def- mk-tie-pk-vec ((n i64) (pos i64) (pk i64)) -> (vec i64)
-  (mk-tie-pk-vec-lp 0 n pos pk (vec-make n 0)))
+  (vec-set (ordinal-pks 0 100 (vec-make n 0)) pos pk))
 
-;; Build a 10-node `dim=2` cosine ADMH v1 fixture where all vectors equal `[-2^-60, 1.0]` (exact near-orthogonal
-;; tie where `1.0 - dot(q, v)` rounds to `1.0` for `q = [1.0, 0.0]`), entry 0 (PK 10) -> neighbor 1 (PK 1).
-(def- push-near-orth-vecs ((sb !strbuf) (i i64) (n i64)) -> !strbuf
-  (if (fx>= i n) sb
-    (push-near-orth-vecs (strbuf-push-f32! (strbuf-push-f32! sb -8.673617379884035e-19) 1.0) (fx+ i 1) n)))
+;; Add near-orthogonal rows whose cosine distances tie after rounding.
+(def- near-orth-lanes ((sb !strbuf) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (near-orth-lanes (strbuf-push-f32! (strbuf-push-f32! sb -8.673617379884035e-19) 1.0) (fx- n 1))))
 
+;; Emit the dim=2 tie fixture with one edge from PK 10 to PK 1.
 (def- mk-near-orth-tie-admh ((pks (vec i64))) -> str
-  (let* ((n 10)
-         ((sb0 !strbuf) (strbuf-new 640))
-         (graph-off 160)
-         (pk-off 224)
-         (tomb-off 584)
-         ((s5 !strbuf) (push-admh-header sb0 2 1 8 32 n graph-off pk-off tomb-off))
-         ((s6 !strbuf) (push-zero-u8s (push-near-orth-vecs s5 0 n) 0 12))
-         ((s7 !strbuf) (push-u32-const (strbuf-push-u32! (strbuf-push-u32! s6 0) 1) 2 n 1))
-         ((s8 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s7 1) 0))
-         ((s9 !strbuf) (push-tie-node-pks s8 pks 0 n))
-         ((s10 !strbuf) (push-zero-u8s (push-tie-spo s9 (build-sorted-pk-ord pks 0 n nil)) 0 2))
-         (body (strbuf-to-str s10)))
-    (with-crc body)))
+  (flat-admh 1 8 32 2 pks (near-orth-lanes (strbuf-new 80) 10) (list 0) 1 (list 1)))
 
 ;; Helper: push `dim` f32 lanes from `v` into `sb` (tail-rec).
 (def- push-f32-lanes-t ((sb !strbuf) (v f32-vec) (i i64) (dim i64)) -> !strbuf
@@ -846,48 +686,40 @@
     (let ((v (cond ((fx= i 15) vw) ((and (fx>= i 1) (fx<= i 14)) vl) (t vfar))))
       (push-rescore-vecs-t (push-f32-lanes-t sb v 0 64) (fx+ i 1) n vw vl vfar))))
 
-;; Build an 80-node `dim=64` ADMH v1 segment for metric `mc` (`0`=L2, `2`=IP) where ord 0 connects to 1..15,
-;; ord 15 (`PK=1`) is the true exact `f64` top-1 winner while `f32` SIMD rounding ranks it worse than ords 1..14.
+;; Ordinal 15 is the exact f64 winner (PK 1) despite its worse f32 rank.
 (def- mk-rescore-margin-admh ((mc i64) (vw f32-vec) (vl f32-vec) (vfar f32-vec)) -> str
-  (let* ((n 80) (dim 64)
-         (graph-off (fx+ 80 (fx* n (fx* dim 4))))
-         (graph-end (fx+ graph-off 468))
-         (pk-pad (fxand (fx- 8 (fxand graph-end 7)) 7))
-         (pk-off (fx+ graph-end pk-pad))
-         (tomb-off (fx+ pk-off (fx* n 36)))
-         (pks (mk-tie-pk-vec n 15 1))
-         ((s0 !strbuf) (strbuf-new (fx+ tomb-off 32)))
-         ((s5 !strbuf) (push-admh-header s0 dim mc 8 32 n graph-off pk-off tomb-off))
-         ((s6 !strbuf) (push-zero-u8s (push-rescore-vecs-t s5 0 n vw vl vfar) 0 n))
-         ((s7 !strbuf) (push-u32-const (strbuf-push-u32! (strbuf-push-u32! s6 0) 15) 2 n 15))
-         ((s8 !strbuf) (push-u32-list s7 (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)))
-         ((s9 !strbuf) (push-zero-u8s (strbuf-push-u32! s8 0) 0 pk-pad))
-         ((s10 !strbuf) (push-tie-node-pks s9 pks 0 n))
-         ((s11 !strbuf) (push-zero-u8s (push-tie-spo s10 (build-sorted-pk-ord pks 0 n nil)) 0 10))
-         (body (strbuf-to-str s11)))
-    (with-crc body)))
+  (let* ((pks (mk-tie-pk-vec 80 15 1))
+         (lanes (strbuf-to-str (push-rescore-vecs-t (strbuf-new 20480) 0 80 vw vl vfar))))
+    (flat-admh mc 8 32 64 pks lanes (list 0) 15 (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))))
+
+;; Check a successful singleton hit's exact PK, then the case-specific score predicate.
+(def- winner-p ((raw str) (id str) (q f32-vec) (tombs i64) (ef i64) (score-p (fn (f64) bool))) -> bool
+  (let ((view (fixture-ok (open-view raw nil t id) id)))
+    (with-ok ((hits (vsv/vseg-search view (u8-vec-make tombs 0) 0 q 1 ef nil nil)))
+      (and (fx= (len hits) 1) (fx= (car (car hits)) 1) (score-p (cdr (car hits)))))))
+
+;; The equal-distance cosine fixtures have exactly zero distance.
+(def- zero-score-p ((score f64)) -> bool (f64= score 0.0))
+;; Preserve the PK-only tie check for the near-orthogonal fixture.
+(def- any-score-p ((_score f64)) -> bool t)
 
 ;; Verify Wave P2-1b `maxheap-rescore-exact` preserves exact top-1 winner under L2 high-scale f32 rounding and IP cancellation.
 (def- check-p21b-rescore-l2-ip () -> bool
-  (let* ((dim 64) (ov (u8-vec-make 10 0))
+  (let* ((dim 64)
          ;; L2: vw (PK=1) exact=10000001152.0 vs vl exact=10000001296.0 (f32 SIMD rounds vw UP to 10000002048.0).
          (q-l2 (f32-vec-make dim 0.0))
          (vw-l2 (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 32 24.0) 16 24.0))
          (vl-l2 (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 1 36.0))
          (vf-l2 (f32-vec-set (f32-vec-make dim 0.0) 0 200000.0))
-         (admh-l2 (mk-rescore-margin-admh 0 vw-l2 vl-l2 vf-l2))
-         (v-l2 (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str admh-l2) nil t "l2-rs") "l2-rs"))
-         (h-l2 (res/result-unwrap-or (vsv/vseg-search v-l2 ov 0 q-l2 1 16 nil nil) nil))
          ;; IP: vw (PK=1) exact=-400.0 vs vl exact=-200.0 (f32 SIMD cancels +1e10/+400/-1e10 to 0.0).
          (q-ip (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 1 1.0) 32 100000.0) 16 100000.0))
          (vw-ip (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 32 0.004) 16 -100000.0))
          (vl-ip (f32-vec-set (f32-vec-make dim 0.0) 1 200.0))
          (vf-ip (f32-vec-set (f32-vec-make dim 0.0) 1 -1000.0))
-         (admh-ip (mk-rescore-margin-admh 2 vw-ip vl-ip vf-ip))
-         (v-ip (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str admh-ip) nil t "ip-rs") "ip-rs"))
-         (h-ip (res/result-unwrap-or (vsv/vseg-search v-ip ov 0 q-ip 1 16 nil nil) nil)))
-    (and (fx= (len h-l2) 1) (fx= (car (car h-l2)) 1) (f64= (cdr (car h-l2)) 10000001152.0)
-         (fx= (len h-ip) 1) (fx= (car (car h-ip)) 1) (f64< (cdr (car h-ip)) -399.0))))
+         (admh-l2 (mk-rescore-margin-admh 0 vw-l2 vl-l2 vf-l2))
+         (admh-ip (mk-rescore-margin-admh 2 vw-ip vl-ip vf-ip)))
+    (and (winner-p admh-l2 "l2-rs" q-l2 10 16 (lambda ((x f64)) -> bool (f64= x 10000001152.0)))
+         (winner-p admh-ip "ip-rs" q-ip 10 16 (lambda ((x f64)) -> bool (f64< x -399.0))))))
 
 ;; Group 7: Wave P2-1b SIMD leaves (`ext-bytes-f32-{dot,l2}-at`, `ext-bytes-f32-dot-batch`), strict `lanes-certified`
 ;; gate, near-tie bad-branch fixture, exact rescoring parity across Cosine/L2/IP, and equal-distance PK tie regressions.
@@ -897,58 +729,44 @@
          ;; certified P2-1b (`certify-lanes = t`) rejects upfront on open!
          (nt-bytes (mk-near-tie-bad-branch-admh))
          (nt-eb (ext-bytes-from-str nt-bytes))
-         (ok-nt-cert (match (vsv/admh-open-view-ext nt-eb nil t "")
-                       ((res/Err e) (fx= e (vsv/VSEG-ERR-BAD-SEG))) ((res/Ok _) nil)))
+         (ok-nt-cert (int-error-p (vsv/admh-open-view-ext nt-eb nil t "") (vsv/VSEG-ERR-BAD-SEG)))
          (ok-nt-p21a (with-ok ((vw (vsv/admh-open-view-ext nt-eb nil nil "")))
                        (int-error-p (vsv/vseg-search vw (u8-vec-make 2 0) 0 (f32-vec-make 1 1.0) 1 2 nil nil) (vsv/VSEG-ERR-BAD-SEG))))
          ;; 7c. Certified Cosine (unfiltered P2-1b native beam) exact-rescore bit-identity vs `vseg-scalar-dist` & exact=t.
          (n 120) (dim 64)
          (ok-cos-p21b
            (bind (pks vecs toks _s1)
-                 (mk-corpus-loop 0 n dim 13579 (vec-make n 0) (vec-make n (vec-make dim 0.0))
-                                 (vec-make n (vc/make-vectoken 0 0)))
+                 (mk-corpus n dim 13579)
              (let* ((idx (fixture-ok (vseg/admv-index-build 1 1 (vc/MetricCosine) dim 8 32 pks vecs toks) "p21b-cos-idx"))
                     (admh (vseg/admv-encode idx))
-                    (vw-c (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str admh) nil t "p21b-cos") "p21b-cos-open"))
-                    (vw-u (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str admh) nil nil "p21a-cos") "p21a-cos-open"))
-                    (qraw (vec-ref vecs 7))
-                    (qv (fixture-ok (vc/vec-validate-and-canon (vc/MetricCosine) dim qraw) "qv"))
-                    (ov (u8-vec-make (fxshr (fx+ n 7) 3) 0))
-                    (hc (res/result-unwrap-or (vsv/vseg-search vw-c ov 0 qv 10 32 nil nil) nil))
-                    (hu (res/result-unwrap-or (vsv/vseg-search vw-u ov 0 qv 10 32 nil nil) nil))
-                    (he (res/result-unwrap-or (vsv/vseg-search vw-c ov 0 qv 10 32 t nil) nil))
-                    (heu (res/result-unwrap-or (vsv/vseg-search vw-u ov 0 qv 10 32 t nil) nil)))
-               (and (fx= (len hc) 10) (fx= (car (car hc)) (car (car he)))
-                    (equal (f64->bits (cdr (car hc))) (f64->bits (cdr (car he))))
-                    (equal (f64->bits (cdr (car hc))) (f64->bits (cdr (car hu))))
-                    (equal he heu)))))
-         ;; 7d. Equal-distance 1-hop & 2-hop tie exploration with `k=1, ef=1` (Sol review HIGH-2).
-         ;; Entry PK 10 -> ord 1 (PK 20) -> ord 2 (PK 1), 10 nodes all [1.0]: native beam must return PK 1.
+                    (vw-c (fixture-ok (open-view admh nil t "p21b-cos") "p21b-cos-open"))
+                    (vw-u (fixture-ok (open-view admh nil nil "p21a-cos") "p21a-cos-open"))
+                    (qv (fixture-ok (vc/vec-validate-and-canon (vc/MetricCosine) dim (vec-ref vecs 7)) "qv"))
+                    (ov (u8-vec-make (fxshr (fx+ n 7) 3) 0)))
+               (with-ok ((hc (vsv/vseg-search vw-c ov 0 qv 10 32 nil nil))
+                         (hu (vsv/vseg-search vw-u ov 0 qv 10 32 nil nil))
+                         (he (vsv/vseg-search vw-c ov 0 qv 10 32 t nil))
+                         (heu (vsv/vseg-search vw-u ov 0 qv 10 32 t nil)))
+                 (and (fx= (len hc) 10) (not (null he)) (not (null hu))
+                      (fx= (car (car hc)) (car (car he)))
+                      (equal (f64->bits (cdr (car hc))) (f64->bits (cdr (car he))))
+                      (equal (f64->bits (cdr (car hc))) (f64->bits (cdr (car hu))))
+                      (equal he heu))))))
+         ;; Two-hop equal-distance tie: PK 10 -> 20 -> 1 with k=1 and ef=1.
          (pks10 (vec-set (vec-set (vec-set (mk-tie-pk-vec 10 2 1) 0 10) 1 20) 2 1))
-         (tie10-bytes (mk-equal-dist-tie-admh 10 pks10 (list 1) t))
-         (vw-t10 (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str tie10-bytes) nil t "t10") "t10"))
-         (h-t10 (res/result-unwrap-or (vsv/vseg-search vw-t10 (u8-vec-make 2 0) 0 (f32-vec-make 1 1.0) 1 1 nil nil) nil))
-         (ok-tie10 (and (fx= (len h-t10) 1) (fx= (car (car h-t10)) 1) (f64= (cdr (car h-t10)) 0.0)))
-         ;; 7e. Rescore scan beyond `k+4` partial-sort prefix (Sol review HIGH-3).
-         ;; 80 nodes all [1.0], k=1, ef=16: entry 0 -> ordinals 1..15, ordinal 15 has PK 1 -> must return PK 1.
+         (one (f32-vec-make 1 1.0))
+         (ok-tie10 (winner-p (mk-equal-dist-tie-admh pks10 (list 1) t) "t10" one 2 1 zero-score-p))
+         ;; Rescore beyond k+4: among ordinals 1..15 the last has the smallest PK.
          (pks80 (mk-tie-pk-vec 80 15 1))
-         (tie80-bytes (mk-equal-dist-tie-admh 80 pks80 (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) nil))
-         (vw-t80 (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str tie80-bytes) nil t "t80") "t80"))
-         (h-t80 (res/result-unwrap-or (vsv/vseg-search vw-t80 (u8-vec-make 10 0) 0 (f32-vec-make 1 1.0) 1 16 nil nil) nil))
-         (ok-tie80 (and (fx= (len h-t80) 1) (fx= (car (car h-t80)) 1) (f64= (cdr (car h-t80)) 0.0)))
-         ;; 7f. Seed vs batch key consistency on near-orthogonal `[-2^-60, 1.0]` identical vectors (Sol review MED-1).
+         (ok-tie80 (winner-p (mk-equal-dist-tie-admh pks80 (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) nil)
+                             "t80" one 10 16 zero-score-p))
+         ;; 7f. Seed vs batch key consistency on near-orthogonal `[-2^-60, 1.0]` identical vectors.
          (pks-no (vec-set (vec-set (mk-tie-pk-vec 10 1 1) 0 10) 1 1))
-         (no-bytes (mk-near-orth-tie-admh pks-no))
-         (vw-no (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str no-bytes) nil t "no10") "no10"))
          (q-no (f32-vec-set (f32-vec-make 2 0.0) 0 1.0))
-         (h-no (res/result-unwrap-or (vsv/vseg-search vw-no (u8-vec-make 2 0) 0 q-no 1 1 nil nil) nil))
-         (ok-no (and (fx= (len h-no) 1) (fx= (car (car h-no)) 1)))
-         ;; 7g. Exact-rescore margin under L2 high-scale f32 rounding and IP cancellation.
-         (ok-l2-ip (check-p21b-rescore-l2-ip))
+         (ok-no (winner-p (mk-near-orth-tie-admh pks-no) "no10" q-no 2 1 any-score-p))
          ;; 7h. Valid vseg-search with ef > 4096 (16,400 nodes -> plan 3 beam) must fall back cleanly, not trap in rt_prim_oob.
-         (vw-ef (fixture-ok (vsv/admh-open-view-ext (ext-bytes-from-str (mk-large-cosine-admh 16400)) nil t "ef4097") "ef4097"))
-         (h-ef (res/result-unwrap-or (vsv/vseg-search vw-ef (u8-vec-make 2050 0) 0 (f32-vec-make 1 1.0) 1 4097 nil nil) nil))
-         (ok-ef4097 (and (fx= (len h-ef) 1) (fx= (car (car h-ef)) 1) (f64= (cdr (car h-ef)) 0.0)))
+         (pk-ef (ordinal-pks 0 1 (vec-make 16400 0)))
+         (ok-ef4097 (winner-p (mk-equal-dist-tie-admh pk-ef (list 1) nil) "ef4097" one 2050 4097 zero-score-p))
          ;; 7i. Out-of-bounds dim on exported vec-scalar-dist and vseg-scalar-dist returns 0.0 without OOB panic.
          (fv2 (f32-vec-make 2 1.0))
          (ok-dist-oob (and (f64= (vc/vec-scalar-dist (vc/MetricL2) 100 fv2 fv2) 0.0)
@@ -956,18 +774,14 @@
                            (f64= (vsv/vseg-scalar-dist 0 100 fv2 fv2) 0.0)
                            (f64= (vsv/vseg-scalar-dist 2 -1 fv2 fv2) 0.0))))
     (first-failure (list ok-leaves ok-nt-cert ok-nt-p21a ok-cos-p21b ok-tie10
-                       ok-tie80 ok-no ok-l2-ip ok-ef4097 ok-dist-oob) 1)))
+                       ok-tie80 ok-no (check-p21b-rescore-l2-ip) ok-ef4097 ok-dist-oob) 1)))
 
-;; Entry point returning 0 on PASS, non-zero on failure.
+;; Fold every group into the original positional result, including two-digit row failures.
+(def- failure-output ((groups (list i64)) (acc i64)) -> i64
+  (if (null groups) acc (failure-output (cdr groups) (fx+ (fx* 10 acc) (car groups)))))
+
+;; Run all groups and return their original combined diagnostic.
 (def main () -> i64
-  (let* ((r1 (test-open-and-csr-negatives))
-         (r2 (test-f32-f64-validators))
-         (r3 (test-legacy-actions-25-26))
-         (r4 (test-planner-bridge-and-600x384-parity))
-         (r5 (test-lifecycle-budget-and-1000x128))
-         (r6 (test-review-regressions))
-         (r7 (test-p21b-simd-leaves-and-gates)))
-    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0))
-      0
-      (fx+ (fx* r1 1000000) (fx+ (fx* r2 100000) (fx+ (fx* r3 10000)
-           (fx+ (fx* r4 1000) (fx+ (fx* r5 100) (fx+ (fx* r6 10) r7)))))))))
+  (failure-output (list (test-open-and-csr-negatives) (test-f32-f64-validators) (test-legacy-actions-25-26)
+                        (test-planner-bridge-and-600x384-parity) (test-lifecycle-budget-and-1000x128)
+                        (test-review-regressions) (test-p21b-simd-leaves-and-gates)) 0))

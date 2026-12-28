@@ -1,13 +1,5 @@
-;;; Pure tests for lib/db_mobile/vector_mods/vector.aln (docs/ALIEN-DB-MOBILE-DESIGN.md sections 8.1 to 8.5):
-;;; 1. Domain validation (dim 0/4097, wrong length, NaN/+/-Inf/|x|>2^30, +/-2^30 accepted), cosine degenerate (zero &
-;;;    exact 2^-100 floor boundary), deterministic normalization, L2/IP/Cosine scalar kernel, & exact byte cap.
-;;; 2. Persistent 64-vector flat delta chunks (>64 inserts), row incarnation coupling, shard promotion with
-;;;    bit-identical distances, >25% vs ==25% rebuild boundary, single-step rebuild, & adjacent small-shard merge.
-;;; 3. Filtered bitmap HNSW search across L2/IP/Cosine (live & allowed verification, deleted-but-allowed nearest
-;;;    candidate excluded, per-hit scalar distance parity, empty filter) + deduplicated top-100 hybrid RRF.
-;;; 4. Canonical 4-byte-f32 `ADMV` v1 segment round-trip (incl. negative i61 PKs/tokens & -1e-100 underflow),
-;;;    valid-CRC crafted corrupt segment rejection (PK order, -0.0, NaN, cosine 0/2), & recovery validation.
-;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
+;;; Vector domain, lifecycle, search, and snapshot tests for AlienDB Mobile.
+;;; With --caps none --strict-types, main returns 0 or the first failing group number.
 
 (import result :as res)
 (import macros :only (let-result))
@@ -21,68 +13,82 @@
        ((res/Ok ,(car (car bindings))) (with-ok ,(cdr bindings) ,body))
        ((res/Err _) nil))))
 
-;; Fail-closed assertion helper.
-(def- chk ((_name str) (ok bool)) -> bool ok)
-
-;; Extract VecErr code (0 when Ok).
-(def- (err-code a) ((r (res/Result a vc/VecErr))) -> i64
-  (match r ((res/Ok _) 0) ((res/Err e) (vc/vec-err-code e))))
+;; Match exact VecErr codes; successful results match only zero.
+(def- (code-is-p a) ((r (res/Result a vc/VecErr)) (want i64)) -> bool
+  (match r ((res/Ok _) (fx= want 0)) ((res/Err e) (fx= (vc/vec-err-code e) want))))
 
 ;; Traverse each fixture in source order and stop at the first failed check.
 (def- (all-cases-p a) ((cases (list a)) (check (fn (a) bool))) -> bool
-  (if (null cases) t (and (check (car cases)) (all-cases-p (cdr cases) check))))
+  (and (not (null cases)) (check (car cases))
+       (or (null (cdr cases)) (all-cases-p (cdr cases) check))))
 
 ;; Decode and restore a snapshot without substituting a sidecar on failure.
 (def- restore-sidecar ((raw str) (cap i64)) -> (res/Result vc/VecSidecar vc/VecErr)
   (let-result (res/Ok res/Err) ((dec (vc/vec-seg-decode raw)))
     (vc/vec-sidecar-from-entries (car dec) (car (cdr dec)) cap (cdr (cdr dec)))))
 
-;; Compare two VecHit lists for exact PK and bit-identical f64 score equality (100% tail-recursive).
+;; Compare all PKs and the bit pattern of every f64 score.
 (def- hits-bit-eq-p ((a (list vc/VecHit)) (b (list vc/VecHit))) -> bool
-  (cond
-    ((and (null a) (null b)) t)
-    ((or (null a) (null b)) nil)
-    (t (let ((ha (car a)) (hb (car b)))
-         (if (and (fx= (vc/vechit-pk ha) (vc/vechit-pk hb))
-                  (= (f64->bits (vc/vechit-score ha)) (f64->bits (vc/vechit-score hb))))
-           (hits-bit-eq-p (cdr a) (cdr b))
-           nil)))))
+  (cond ((null a) (null b))
+        ((null b) nil)
+        (t (let ((ha (car a)) (hb (car b)))
+             (and (fx= (vc/vechit-pk ha) (vc/vechit-pk hb))
+                  (= (f64->bits (vc/vechit-score ha)) (f64->bits (vc/vechit-score hb)))
+                  (hits-bit-eq-p (cdr a) (cdr b)))))))
+
+;; Require two successful searches before comparing their hits.
+(def- same-hits-p ((a (res/Result (list vc/VecHit) vc/VecErr))
+                   (b (res/Result (list vc/VecHit) vc/VecErr))) -> bool
+  (with-ok ((ha a) (hb b)) (hits-bit-eq-p ha hb)))
+
+;; Search a sidecar exactly before and after a layout change.
+(def- exact-parity-p ((before vc/VecSidecar) (after vc/VecSidecar) (q (vec f64))) -> bool
+  (same-hits-p (vc/vec-search before q 10 64 t nil) (vc/vec-search after q 10 64 t nil)))
 
 ;; Helper unwrapping `vec-sidecar-get` for test assertions (returns nil on Err or absent).
 (def- get-vec-ok ((vs vc/VecSidecar) (pk i64)) -> (? f32-vec)
   (res/result-unwrap-or (vc/vec-sidecar-get vs pk) nil))
 
-;; Helper unwrapping `vec-sidecar-token` for test assertions (returns nil on Err or absent).
-(def- get-tok-ok ((vs vc/VecSidecar) (pk i64)) -> (? vc/VecToken)
-  (res/result-unwrap-or (vc/vec-sidecar-token vs pk) nil))
-
-;; Verify every returned hit is live in vs, allowed by fm (if non-nil), and has bit-identical scalar score.
+;; Compare every returned hit with its live row, optional filter and exact scalar score bits.
 (def- all-hits-live-and-exact-p ((vs vc/VecSidecar) (q f32-vec) (hs (list vc/VecHit))
-                                 (fm (? (map i64 bool)))) -> bool
-  (if (null hs)
-    t
-    (let* ((h (car hs))
-           (pk (vc/vechit-pk h))
-           (fv (get-vec-ok vs pk)))
-      (if (or (null fv)
-              (and (not (null fm)) (not (has fm pk)))
-              (not (= (f64->bits (vc/vechit-score h))
-                      (f64->bits (vc/vec-scalar-dist (vc/vec-sidecar-metric vs) (vc/vec-sidecar-dim vs) q fv)))))
-        nil
-        (all-hits-live-and-exact-p vs q (cdr hs) fm)))))
+                               (fm (? (map i64 bool)))) -> bool
+  (or (null hs)
+      (let* ((h (car hs)) (pk (vc/vechit-pk h)) (v (get-vec-ok vs pk)))
+        (and (not (null v)) (or (null fm) (has fm pk))
+             (= (f64->bits (vc/vechit-score h))
+                (f64->bits (vc/vec-scalar-dist (vc/vec-sidecar-metric vs) (vc/vec-sidecar-dim vs) q v)))
+             (all-hits-live-and-exact-p vs q (cdr hs) fm)))))
 
 ;; True iff pk appears anywhere in hs (100% tail-recursive).
 (def- hits-contains-pk-p ((hs (list vc/VecHit)) (pk i64)) -> bool
   (cond ((null hs) nil) ((fx= (vc/vechit-pk (car hs)) pk) t) (t (hits-contains-pk-p (cdr hs) pk))))
 
-;; Insert n 4-D vectors [i..n] into sidecar vs (exercises multi-chunk >64 flat delta; tail-rec).
-(def- insert-vec-range ((i i64) (n i64) (vs vc/VecSidecar)) -> (res/Result vc/VecSidecar vc/VecErr)
-  (if (fx> i n)
-    (res/Ok vs)
-    (let ((fi (f64 i)))
-      (match (vc/vec-put vs i (vec fi (f64* fi 0.5) (f64- 100.0 fi) 1.0) (vc/make-vectoken i 1))
-        ((res/Err e) (res/Err e))
-        ((res/Ok vs1) (insert-vec-range (fx+ i 1) n vs1))))))
+;; Give ordinary fixture vectors the initial row incarnation.
+(def- put-initial ((vs vc/VecSidecar) (pk i64) (v (vec f64))) -> (res/Result vc/VecSidecar vc/VecErr)
+  (vc/vec-put vs pk v (vc/make-vectoken pk 1)))
+
+;; Insert a generated vector for each PK in the inclusive range.
+(def- insert-range ((i i64) (n i64) (vs vc/VecSidecar) (row (fn (i64) (vec f64))))
+    -> (res/Result vc/VecSidecar vc/VecErr)
+  (if (fx> i n) (res/Ok vs)
+    (let-result (res/Ok res/Err) ((next (put-initial vs i (row i))))
+      (insert-range (fx+ i 1) n next row))))
+
+;; Generate the 4D fixture used in both delta and promoted-sidecar tests.
+(def- range-vec ((i i64)) -> (vec f64)
+  (let ((x (f64 i))) (vec x (f64* x 0.5) (f64- 100.0 x) 1.0)))
+
+;; Construct a sidecar with the standard fixture budget.
+(def- sidecar ((metric vc/VecMetric) (dim i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+  (vc/vec-sidecar-new metric dim 4194304))
+
+;; Validate and canonicalize the standard four-lane query shape.
+(def- canon4 ((metric vc/VecMetric) (q (vec f64))) -> (res/Result f32-vec vc/VecErr)
+  (vc/vec-validate-and-canon metric 4 q))
+
+;; Populate a fresh 4D sidecar from the standard range fixture.
+(def- range-sidecar ((metric vc/VecMetric) (n i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+  (let-result (res/Ok res/Err) ((vs (sidecar metric 4))) (insert-range 1 n vs range-vec)))
 
 ;; Delete PKs [i..n] from sidecar vs (100% tail-recursive).
 (def- del-vec-range ((i i64) (n i64) (vs vc/VecSidecar)) -> vc/VecSidecar
@@ -98,19 +104,9 @@
 
 ;; Perform n overwrites of PK 1 in sidecar vs (for allocated-slot promotion trigger test, tail-rec).
 (def- overwrite-pk1-n ((i i64) (n i64) (vs vc/VecSidecar)) -> (res/Result vc/VecSidecar vc/VecErr)
-  (if (fx>= i n)
-    (res/Ok vs)
-    (match (vc/vec-put vs 1 (vec (f64 i) 1.0 0.0 0.0) (vc/make-vectoken 1 i))
-      ((res/Err e) (res/Err e))
-      ((res/Ok vs1) (overwrite-pk1-n (fx+ i 1) n vs1)))))
-
-;; Insert n dim-4096 vectors [i..n] into sidecar vs (for live max-dim partial-promotion test, tail-rec).
-(def- insert-4096-range ((i i64) (n i64) (v (vec f64)) (vs vc/VecSidecar)) -> (res/Result vc/VecSidecar vc/VecErr)
-  (if (fx> i n)
-    (res/Ok vs)
-    (match (vc/vec-put vs i (vec-set v 0 (f64 i)) (vc/make-vectoken i 1))
-      ((res/Err e) (res/Err e))
-      ((res/Ok vs1) (insert-4096-range (fx+ i 1) n v vs1)))))
+  (if (fx>= i n) (res/Ok vs)
+    (let-result (res/Ok res/Err) ((next (vc/vec-put vs 1 (vec (f64 i) 1.0 0.0 0.0) (vc/make-vectoken 1 i))))
+      (overwrite-pk1-n (fx+ i 1) n next))))
 
 ;; Build a filter keeping every step-th PK in [i..n] (for HNSW Regime 2 / Regime 3 selectivity tests).
 (def- mk-mod-filter ((i i64) (n i64) (step i64) (acc (map i64 bool))) -> (map i64 bool)
@@ -118,35 +114,24 @@
     acc
     (mk-mod-filter (fx+ i 1) n step (if (fx= (fxmod i step) 0) (put acc i t) acc))))
 
-;; Craft an ADMV segment with raw (lo32, hi32) PK word to test out-of-i61-range PK rejection.
-(def- craft-bad-i61-admv () -> str
-  (let* (((sb0 !strbuf) (strbuf-new 48))
-         ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u16!
-                          (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb0 "ADMV") 1) 1) 1) 1))
-         ;; PK with top nibble = 1 (out of signed 61-bit range!): lo=1, hi=0x10000000 = 268435456
-         ((sb2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb1 1) 268435456))
-         ((sb3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb2 1) 1))
-         ((sb4 !strbuf) (strbuf-push-u32! sb3 1065353216))
-         (body (strbuf-to-str sb4))
-         (crc (bytes-crc32c body 0 (len body))))
-    (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) crc)))))
-
-;; Build a valid-CRC `ADMV` v1 segment with custom raw 4-byte lane u32 words (for negative decoder tests).
+;; Build a CRC-valid ADMV v1 segment from raw PK and f32 lane words.
 (def- craft-admv-seg ((mtag i64) (dim i64) (entries (list (pair i64 (list i64))))) -> str
-  (let* ((cnt (len entries))
-         ((sb0 !strbuf) (strbuf-new (fx+ 20 (fx* cnt (fx+ 24 (fx* dim 4))))))
-         ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u16!
-                          (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb0 "ADMV") 1) mtag) dim) cnt))
-         ((sb2 !strbuf) (craft-admv-entries! entries sb1))
-         (body (strbuf-to-str sb2))
-         (crc (bytes-crc32c body 0 (len body))))
-    (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
+  (let* ((count (len entries))
+         ((magic !strbuf) (strbuf-push-str! (strbuf-new (fx+ 20 (fx* count (fx+ 24 (fx* dim 4))))) "ADMV"))
+         ((tag !strbuf) (strbuf-push-byte! (strbuf-push-byte! magic 1) mtag))
+         ((header !strbuf) (strbuf-push-u32! (strbuf-push-u16! tag dim) count))
+         (body (strbuf-to-str (craft-admv-entries! entries header))))
+    (with-crc body)))
+
+;; Append the whole-buffer CRC so negative fixtures reach structural validation.
+(def- with-crc ((body str)) -> str
+  (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (bytes-crc32c body 0 (len body))))))
 
 ;; Helper: push u32 lane list into sb (tail-rec).
 (def- craft-push-u32s! ((us (list i64)) (sb !strbuf)) -> !strbuf
   (if (null us) sb (craft-push-u32s! (cdr us) (strbuf-push-u32! sb (car us)))))
 
-;; Helper: push `(pk . u32-lanes)` entries with zero token into sb (tail-rec).
+;; Helper: push `(pk . u32-lanes)` entries with token (1, 1) into sb (tail-rec).
 (def- craft-admv-entries! ((es (list (pair i64 (list i64)))) (sb !strbuf)) -> !strbuf
   (if (null es)
     sb
@@ -156,336 +141,260 @@
            ((sb3 !strbuf) (craft-push-u32s! (cdr e) sb2)))
       (craft-admv-entries! (cdr es) sb3))))
 
-;; Group 1: Domain validation, exact 2^-100 cosine floor, -0.0 / -1e-100 canonicalization, scalar kernel, & exact cap.
+;; Match dimension and lane errors, cosine floor boundaries, and positive zero bits after demotion.
+(def- domain-p () -> bool
+  (let ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+    (and (all-cases-p (list (vec 0 1048576 2) (vec 4097 1048576 2) (vec 4 0 1))
+           (lambda ((row (vec i64))) -> bool
+             (code-is-p (vc/vec-sidecar-new (vc/MetricL2) (at row 0) (at row 1)) (at row 2))))
+         (all-cases-p (list (cons (vec-make 3 1.0) 2) (cons (vec nan 1.0 0.0 0.0) 3)
+                            (cons (vec inf 1.0 0.0 0.0) 3) (cons (vec (f64- 0.0 inf) 1.0 0.0 0.0) 3)
+                            (cons (vec 1073741825.0 0.0 0.0 0.0) 3) (cons (vec -1073741825.0 0.0 0.0 0.0) 3)
+                            (cons (vec 1073741824.0 -1073741824.0 0.0 0.0) 0))
+           (lambda ((row (pair (vec f64) i64))) -> bool
+             (code-is-p (canon4 (vc/MetricL2) (car row)) (cdr row))))
+         (all-cases-p (list (cons 0.0 4) (cons 8.88e-16 4) (cons 8.881784197001252e-16 0))
+           (lambda ((row (pair f64 i64))) -> bool
+             (code-is-p (canon4 (vc/MetricCosine) (vec (car row) 0.0 0.0 0.0)) (cdr row))))
+         (with-ok ((v (canon4 (vc/MetricL2) (vec -0.0 -1.0e-100 0.0 1.0))))
+           (and (= (f64->bits (f32-vec-ref v 0)) 0) (= (f64->bits (f32-vec-ref v 1)) 0))))))
+
+;; Use sequential incarnations of PK 1 to exercise the extra charge for each tombstone.
+(def- overwrite-unit4 ((s vc/VecSidecar) (i i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+  (vc/vec-put s 1 (vec (f64 i) 0.0 0.0 0.0) (vc/make-vectoken 1 i)))
+
+;; One byte below the 1936-byte budget rejects overwrite 2. Exactly 1936 permits it and rejects overwrite 3.
+(def- tombstone-budget-p ((cap i64)) -> bool
+  (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4 cap)) (s1 (overwrite-unit4 s0 1)))
+    (if (fx= cap 1935) (code-is-p (overwrite-unit4 s1 2) 5)
+      (with-ok ((s2 (overwrite-unit4 s1 2))) (code-is-p (overwrite-unit4 s2 3) 5)))))
+
+;; The exact byte allowance preserves promotion and recovery. Deleting the row frees the entire delta.
+(def- exact-budget-p () -> bool
+  (let ((unit (vec 1.0)))
+    (and (with-ok ((small (vc/vec-sidecar-new (vc/MetricL2) 1 1663)))
+           (code-is-p (put-initial small 1 unit) 5))
+         (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 1 1664)) (s1 (put-initial s0 1 unit)))
+           (let ((promoted (vc/vec-promote-delta s1))
+                 (deleted (vc/vec-promote-delta (vc/vec-delete s1 1))))
+             (and (fx= (vc/vec-sidecar-est-bytes s1) 1664) (fx= (vc/vec-sidecar-est-bytes promoted) 1664)
+                  (code-is-p (vc/vec-put s1 1 (vec 2.0) (vc/make-vectoken 1 2)) 5)
+                  (code-is-p (restore-sidecar (vc/vec-seg-encode promoted) 1664) 0)
+                  (fx= (vc/vec-sidecar-est-bytes deleted) 0)
+                  (code-is-p (vc/vec-put deleted 1 (vec 3.0) (vc/make-vectoken 1 3)) 0))))
+         (all-cases-p (list 1935 1936) tombstone-budget-p))))
+
+;; Check mixed-magnitude L2, negative IP, and the aligned and orthogonal cosine endpoints.
+(def- scalar-kernels-p () -> bool
+  (with-ok ((a (canon4 (vc/MetricL2) (vec 1000000.0 2.0 3.0 4.0)))
+            (b (canon4 (vc/MetricL2) (vec 1000000.0 5.0 3.0 0.0)))
+            (c (canon4 (vc/MetricCosine) (vec 3.0 4.0 0.0 0.0)))
+            (d (canon4 (vc/MetricCosine) (vec 0.0 0.0 5.0 0.0))))
+    (let ((aligned (vc/vec-scalar-dist (vc/MetricCosine) 4 c c)))
+      (and (f64= (vc/vec-scalar-dist (vc/MetricL2) 4 a b) 25.0)
+           (f64= (vc/vec-scalar-dist (vc/MetricIP) 4 a b) -1000000000019.0)
+           (f64< (if (f64< aligned 0.0) (f64- 0.0 aligned) aligned) 1.0e-6)
+           (f64= (vc/vec-scalar-dist (vc/MetricCosine) 4 c d) 1.0)))))
+
+;; Group 1: Validation, padded shard counts, exact budgets and scalar kernels.
 (def- g-domain-kernel-and-cap () -> bool
-  (let* ((nan (f64/ 0.0 0.0))
-         (inf (f64/ 1.0 0.0))
-         (ninf (f64- 0.0 inf))
-         (at-floor 8.881784197001252e-16)
-         (below-floor 8.88e-16))
-    (and (chk "domain validation (dim, NaN/+/-Inf/|x|>2^30, +/-2^30 ok, exact 2^-100 floor, -0.0/-1e-100 -> +0.0)"
-              (and (fx= (err-code (vc/vec-sidecar-new (vc/MetricL2) 0 1048576)) 2)
-                   (all-cases-p (list (vec 0 1048576 2) (vec 4097 1048576 2) (vec 4 0 1))
-                     (lambda ((row (vec i64))) -> bool
-                       (fx= (err-code (vc/vec-sidecar-new (vc/MetricL2) (at row 0) (at row 1))) (at row 2))))
-                   (all-cases-p
-                     (list (cons (vec-make 3 1.0) 2)
-                           (cons (vec nan 1.0 0.0 0.0) 3)
-                           (cons (vec inf 1.0 0.0 0.0) 3)
-                           (cons (vec ninf 1.0 0.0 0.0) 3)
-                           (cons (vec 1073741825.0 0.0 0.0 0.0) 3)
-                           (cons (vec -1073741825.0 0.0 0.0 0.0) 3)
-                           (cons (vec 1073741824.0 -1073741824.0 0.0 0.0) 0))
-                     (lambda ((row (pair (vec f64) i64))) -> bool
-                       (fx= (err-code (vc/vec-validate-and-canon (vc/MetricL2) 4 (car row))) (cdr row))))
-                   ;; Cosine accepts the exact 2^-100 floor and rejects zero and just below the floor.
-                   (all-cases-p (list (cons 0.0 4) (cons below-floor 4) (cons at-floor 0))
-                     (lambda ((row (pair f64 i64))) -> bool
-                       (fx= (err-code (vc/vec-validate-and-canon (vc/MetricCosine) 4 (vec (car row) 0.0 0.0 0.0)))
-                            (cdr row))))
-                   ;; -0.0 AND -1e-100 (underflows to f32 -0.0!) canonicalized to exact +0.0 (bits == 0)!
-                   (with-ok ((fv (vc/vec-validate-and-canon (vc/MetricL2) 4 (vec -0.0 -1.0e-100 0.0 1.0))))
-                     (and (= (f64->bits (f32-vec-ref fv 0)) 0)
-                          (= (f64->bits (f32-vec-ref fv 1)) 0)))))
-         (chk "padded shard cap (4096->63, 384->668, 31/1->8192) & promotion/recovery-safe exact/tombstone capacity"
-              (and (all-cases-p (list (cons 4096 63) (cons 384 668) (cons 31 8192) (cons 1 8192))
-                     (lambda ((row (pair i64 i64))) -> bool
-                       (fx= (vc/vec-shard-cap-for-dim (car row)) (cdr row))))
-                   ;; Exact boundary (> vs >=): dim=1 shard-slot-bytes = 16*8+1536 = 1664 B!
-                   (with-ok ((s-sm (vc/vec-sidecar-new (vc/MetricL2) 1 1663)))
-                     (fx= (err-code (vc/vec-put s-sm 1 (vec-make 1 1.0) (vc/make-vectoken 1 1))) 5))
-                   ;; Accepted at max-bytes=1664 MUST promote AND encode->decode->reopen at exact same max-bytes=1664!
-                   (with-ok ((s-ex (vc/vec-sidecar-new (vc/MetricL2) 1 1664))
-                             (s1 (vc/vec-put s-ex 1 (vec-make 1 1.0) (vc/make-vectoken 1 1))))
-                     (let* ((s-pr (vc/vec-promote-delta s1))
-                            (raw1 (vc/vec-seg-encode s-pr)))
-                       (and (fx= (vc/vec-sidecar-est-bytes s1) 1664)
-                            (fx= (vc/vec-sidecar-est-bytes s-pr) 1664)
-                            ;; Overwrite charges deleted slot + tombstone (1664 + 260 = 1924 > 1664) -> 5!
-                            (fx= (err-code (vc/vec-put s1 1 (vec-make 1 2.0) (vc/make-vectoken 1 2))) 5)
-                            ;; Reopen from ADMV segment under exact same max-bytes=1664 succeeds!
-                            (with-ok ((dec (vc/vec-seg-decode raw1)))
-                              (fx= (err-code (vc/vec-sidecar-from-entries (car dec) (car (cdr dec))
-                                               1664 (cdr (cdr dec)))) 0))
-                            ;; Delete PK 1 + promote compacts empty delta back to 0 B -> next put succeeds!
-                            (let ((s-cmp (vc/vec-promote-delta (vc/vec-delete s1 1))))
-                              (and (fx= (vc/vec-sidecar-est-bytes s-cmp) 0)
-                                   (fx= (err-code (vc/vec-put s-cmp 1 (vec-make 1 3.0)
-                                                              (vc/make-vectoken 1 3))) 0))))))
-                   ;; Tombstone-charge boundary (dim=4: shard=1664, del-delta=272 -> 1 overwrite = 1936 B):
-                   ;; max-bytes=1935 rejects 1st overwrite (5); max-bytes=1936 accepts 1st overwrite & rejects 2nd (5)!
-                   (with-ok ((s1935 (vc/vec-sidecar-new (vc/MetricL2) 4 1935))
-                             (s1 (vc/vec-put s1935 1 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 1 1))))
-                     (fx= (err-code (vc/vec-put s1 1 (vec 2.0 0.0 0.0 0.0) (vc/make-vectoken 1 2))) 5))
-                   (with-ok ((s1936 (vc/vec-sidecar-new (vc/MetricL2) 4 1936))
-                             (s1 (vc/vec-put s1936 1 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 1 1)))
-                             (s2 (vc/vec-put s1 1 (vec 2.0 0.0 0.0 0.0) (vc/make-vectoken 1 2))))
-                     (fx= (err-code (vc/vec-put s2 1 (vec 3.0 0.0 0.0 0.0) (vc/make-vectoken 1 3))) 5))))
-         (chk "L2, IP, Cosine scalar kernel (incl. mixed-magnitude L2)"
-              (with-ok ((a-l2 (vc/vec-validate-and-canon (vc/MetricL2) 4 (vec 1000000.0 2.0 3.0 4.0)))
-                        (b-l2 (vc/vec-validate-and-canon (vc/MetricL2) 4 (vec 1000000.0 5.0 3.0 0.0)))
-                        (a-cos (vc/vec-validate-and-canon (vc/MetricCosine) 4 (vec 3.0 4.0 0.0 0.0)))
-                        (b-cos (vc/vec-validate-and-canon (vc/MetricCosine) 4 (vec 0.0 0.0 5.0 0.0))))
-                (let ((dl2 (vc/vec-scalar-dist (vc/MetricL2) 4 a-l2 b-l2))
-                      (dip (vc/vec-scalar-dist (vc/MetricIP) 4 a-l2 b-l2))
-                      (dc-same (vc/vec-scalar-dist (vc/MetricCosine) 4 a-cos a-cos))
-                      (dc-orth (vc/vec-scalar-dist (vc/MetricCosine) 4 a-cos b-cos)))
-                  (and (f64= dl2 25.0)
-                       (f64= dip -1000000000019.0)
-                       (f64< (if (f64< dc-same 0.0) (f64- 0.0 dc-same) dc-same) 1.0e-6)
-                       (f64= dc-orth 1.0))))))))
+  (and (domain-p)
+       (all-cases-p (list (cons 4096 63) (cons 384 668) (cons 31 8192) (cons 1 8192))
+         (lambda ((row (pair i64 i64))) -> bool (fx= (vc/vec-shard-cap-for-dim (car row)) (cdr row))))
+       (exact-budget-p) (scalar-kernels-p)))
 
-;; Group 2: Multi-chunk (>64) delta, incarnation coupling, promotion, exact 25% rebuild boundary, & adjacent merge.
+;; Group 2: A multi-chunk delta keeps exact scores across promotion, pruning and adjacent-shard merge.
 (def- g-delta-incarnation-promote-rebuild () -> bool
-  (with-ok ((vs0 (vc/vec-sidecar-new (vc/MetricCosine) 4 4194304))
-            (vs-d (insert-vec-range 1 80 vs0)))
-    (let* ((q (vec 20.0 10.0 80.0 1.0))
-           (pre-res (vc/vec-search vs-d q 10 64 t nil))
-           (vs-sh (vc/vec-promote-delta vs-d))
-           (post-res (vc/vec-search vs-sh q 10 64 t nil))
-           (vs-keep (vc/vec-on-row-incarnation vs-sh 5 t nil (vc/make-vectoken 5 1)))
-           (vs-drop1 (vc/vec-on-row-incarnation vs-keep 5 t nil (vc/make-vectoken 5 2)))
-           (vs-drop2 (vc/vec-on-row-incarnation vs-drop1 6 t t (vc/make-vectoken 6 1)))
-           (vs-drop3 (vc/vec-on-row-incarnation vs-drop2 7 nil nil (vc/make-vectoken 7 1)))
-           ;; Exactly 20/80 = 25% deleted (del*4 == tot) -> MUST NOT trigger rebuild; 21/80 -> MUST trigger!
-           (vs-25 (del-vec-range 8 24 vs-drop3))
-           (vs-26 (vc/vec-delete vs-25 25))
-           (vs-rebuilt (vc/vec-rebuild-shards vs-26)))
-      (and (chk "80-vector delta -> single-copy HNSW shard promotion preserves bit-identical distances"
-                (and (fx= (vc/vec-sidecar-live-count vs-d) 80)
-                     (fx= (vc/vec-sidecar-shard-count vs-sh) 1)
-                     (fx= (vc/vec-sidecar-delta-count vs-sh) 0)
-                     (with-ok ((h1 pre-res)
-                               (h2 post-res))
-                       (hits-bit-eq-p h1 h2))))
-           (chk "incarnation coupling, exact 25% rebuild threshold, shard-PK replace, & adjacent small-shard merge"
-                (and (not (null (get-vec-ok vs-keep 5)))
-                     (null (get-vec-ok vs-drop1 5))
-                     (null (get-vec-ok vs-drop2 6))
-                     (null (get-vec-ok vs-drop3 7))
-                     (not (vc/vec-sidecar-shard-needs-rebuild-p vs-25))
-                     ;; Calling vec-rebuild-shards at exact 25% (20/80) MUST be a strict no-op (kills > -> >=)!
-                     (fx= (vc/vec-sidecar-est-bytes (vc/vec-rebuild-shards vs-25))
-                          (vc/vec-sidecar-est-bytes vs-25))
-                     (vc/vec-sidecar-shard-needs-rebuild-p vs-26)
-                     (not (vc/vec-sidecar-shard-needs-rebuild-p vs-rebuilt))
-                     (fx= (vc/vec-sidecar-live-count vs-rebuilt) 59)
-                     (with-ok ((ha (vc/vec-search vs-26 q 10 64 t nil))
-                               (hb (vc/vec-search vs-rebuilt q 10 64 t nil)))
-                       (hits-bit-eq-p ha hb))
-                     ;; Replace a shard-resident PK (pk=40) + promote a 2nd small shard -> merge into 1 shard!
-                     (with-ok ((vs-rep (vc/vec-put vs-rebuilt 40 (vec 0.0 0.0 0.0 1.0) (vc/make-vectoken 40 9)))
-                               (vs-p2 (insert-vec-range 81 95 vs-rep)))
-                       (let* ((vs-2sh (vc/vec-promote-delta vs-p2))
-                              (vs-mrg (vc/vec-rebuild-shards vs-2sh))
-                              (t40 (get-tok-ok vs-mrg 40)))
-                         (and (fx= (vc/vec-sidecar-shard-count vs-2sh) 2)
-                              (vc/vec-sidecar-shard-needs-rebuild-p vs-2sh)
-                              (fx= (vc/vec-sidecar-shard-count vs-mrg) 1)
-                              (fx= (vc/vec-sidecar-live-count vs-mrg) 74)
-                              (not (null t40)) (vc/vectoken-eq t40 (vc/make-vectoken 40 9))
-                              (with-ok ((h1 (vc/vec-search vs-2sh q 10 64 t nil))
-                                        (h2 (vc/vec-search vs-mrg q 10 64 t nil)))
-                                (hits-bit-eq-p h1 h2)))))))))))
+  (with-ok ((delta (range-sidecar (vc/MetricCosine) 80)))
+    (let* ((q (range-vec 20)) (sh (vc/vec-promote-delta delta))
+           (keep (vc/vec-on-row-incarnation sh 5 t nil (vc/make-vectoken 5 1)))
+           (drop5 (vc/vec-on-row-incarnation keep 5 t nil (vc/make-vectoken 5 2)))
+           (drop6 (vc/vec-on-row-incarnation drop5 6 t t (vc/make-vectoken 6 1)))
+           (drop7 (vc/vec-on-row-incarnation drop6 7 nil nil (vc/make-vectoken 7 1)))
+           ;; Exactly 20/80 (25%) leaves the shard alone. One more deletion triggers pruning.
+           (at25 (del-vec-range 8 24 drop7)) (over25 (vc/vec-delete at25 25))
+           (rebuilt (vc/vec-rebuild-shards over25)))
+      (and (fx= (vc/vec-sidecar-live-count delta) 80) (fx= (vc/vec-sidecar-shard-count sh) 1)
+           (fx= (vc/vec-sidecar-delta-count sh) 0) (exact-parity-p delta sh q)
+           (not (null (get-vec-ok keep 5))) (null (get-vec-ok drop5 5))
+           (null (get-vec-ok drop6 6)) (null (get-vec-ok drop7 7))
+           (not (vc/vec-sidecar-shard-needs-rebuild-p at25))
+           (fx= (vc/vec-sidecar-est-bytes (vc/vec-rebuild-shards at25)) (vc/vec-sidecar-est-bytes at25))
+           (vc/vec-sidecar-shard-needs-rebuild-p over25) (not (vc/vec-sidecar-shard-needs-rebuild-p rebuilt))
+           (fx= (vc/vec-sidecar-live-count rebuilt) 59) (exact-parity-p over25 rebuilt q)
+           ;; Replace shard-resident PK 40, then add and merge the adjacent second shard.
+           (with-ok ((rep (vc/vec-put rebuilt 40 (vec 0.0 0.0 0.0 1.0) (vc/make-vectoken 40 9)))
+                     (loaded (insert-range 81 95 rep range-vec)))
+             (let* ((two (vc/vec-promote-delta loaded)) (merged (vc/vec-rebuild-shards two)))
+               (and (fx= (vc/vec-sidecar-shard-count two) 2) (vc/vec-sidecar-shard-needs-rebuild-p two)
+                    (fx= (vc/vec-sidecar-shard-count merged) 1) (fx= (vc/vec-sidecar-live-count merged) 74)
+                    (has-token-p merged 40 40 9) (exact-parity-p two merged q))))))))
 
-;; Group 3: Filtered O(n/8) bitmap HNSW across L2, IP, and Cosine (deleted-but-allowed nearest candidate excluded,
-;; per-hit scalar distance parity, empty filter, query-time cosine floor) + deduplicated top-100 hybrid RRF.
+;; IP selects PK 2 despite PK 1 being the L2 nearest neighbor.
+(def- ip-filtered-p () -> bool
+  (let ((q (vec 1.0 0.0 0.0 0.0)))
+    (with-ok ((s0 (sidecar (vc/MetricIP) 4))
+              (s1 (put-initial s0 1 q))
+              (s2 (put-initial s1 2 (vec 10.0 0.0 0.0 0.0)))
+              (qv (canon4 (vc/MetricIP) q)))
+      (let ((sh (vc/vec-promote-delta s2)))
+        (with-ok ((hs (vc/vec-search sh q 1 64 nil nil)))
+          (and (fx= (len hs) 1) (fx= (vc/vechit-pk (car hs)) 2)
+               (all-hits-live-and-exact-p sh qv hs nil)))))))
+
+;; Query-time cosine validation rejects below the floor and accepts the exact boundary.
+(def- cosine-floor-p () -> bool
+  (let ((floor-q (vec 8.881784197001252e-16 0.0 0.0 0.0)))
+    (with-ok ((s0 (sidecar (vc/MetricCosine) 4))
+              (s1 (put-initial s0 1 (vec 1.0 0.0 0.0 0.0))))
+      (let ((sh (vc/vec-promote-delta s1)))
+        (and (code-is-p (vc/vec-search sh (vec 8.88e-16 0.0 0.0 0.0) 1 64 nil nil) 4)
+             (with-ok ((qv (canon4 (vc/MetricCosine) floor-q))
+                       (hs (vc/vec-search sh floor-q 1 64 nil nil)))
+               (and (fx= (len hs) 1) (all-hits-live-and-exact-p sh qv hs nil))))))))
+
+;; Require filtered hits to be live, scalar-exact, and free of the specified deleted keys.
+(def- filtered-hits-p ((vs vc/VecSidecar) (q f32-vec) (hs (list vc/VecHit)) (fm (map i64 bool))
+                      (k i64) (deleted (list i64))) -> bool
+  (and (fx= (len hs) k)
+       (all-cases-p deleted (lambda ((pk i64)) -> bool (not (hits-contains-pk-p hs pk))))
+       (all-hits-live-and-exact-p vs q hs fm)))
+
+;; The L2 bitmap contains the deleted nearest PK, plus two other deleted rows.
+(def- filtered-l2-p () -> bool
+  (with-ok ((vs1 (range-sidecar (vc/MetricL2) 60))
+            (vs (insert-range 61 70 (del-vec-range 2 6 (vc/vec-promote-delta vs1)) range-vec)))
+    (let ((q (range-vec 2)) (fm (mk-mod-filter 1 70 2 (map))))
+      (with-ok ((qv (canon4 (vc/MetricL2) q))
+                (ann (vc/vec-search vs q 10 64 nil fm))
+                (exact (vc/vec-search vs q 10 64 t fm))
+                (empty (vc/vec-search vs q 10 64 nil (map))))
+        (and (null empty) (filtered-hits-p vs qv ann fm 10 (list 2 4 6)) (hits-bit-eq-p ann exact))))))
+
+;; RRF resolves equal scores by PK and applies its 100-position cap before deduplication.
+(def- rrf-order-and-cap-p () -> bool
+  (and (code-is-p (vc/vec-hybrid-rrf (list 1) (list 1) 0 60.0) 1)
+       (code-is-p (vc/vec-hybrid-rrf (list 1) (list 1) 5 -1.0) 1)
+       (with-ok ((rh (vc/vec-hybrid-rrf (list 3 3 2 9) (list 2 3) 3 60.0)))
+         (and (fx= (len rh) 3) (fx= (vc/vechit-pk (car rh)) 2)
+              (fx= (vc/vechit-pk (nth 1 rh)) 3) (fx= (vc/vechit-pk (nth 2 rh)) 9)
+              (= (f64->bits (vc/vechit-score (car rh))) (f64->bits (vc/vechit-score (nth 1 rh))))))
+       (with-ok ((r100 (vc/vec-hybrid-rrf (mk-pk-list 1 105 nil) nil 105 60.0)))
+         (and (fx= (len r100) 100) (not (hits-contains-pk-p r100 101))
+              (with-ok ((rdup (vc/vec-hybrid-rrf (append (mk-rep-pks 1 100 nil) (list 2)) nil 5 60.0)))
+                (and (fx= (len rdup) 1) (fx= (vc/vechit-pk (car rdup)) 1)))))))
+
+;; Group 3: Cross-metric filtered search, query-time cosine floor, and RRF ranking.
 (def- g-filtered-hnsw-metrics-and-rrf () -> bool
-  (with-ok ((vs0 (vc/vec-sidecar-new (vc/MetricL2) 4 4194304))
-            (vs1 (insert-vec-range 1 60 vs0)))
-    (match (insert-vec-range 61 70 (del-vec-range 2 6 (vc/vec-promote-delta vs1)))
-      ((res/Err _) nil)
-      ((res/Ok vs-mix)
-       ;; Query EXACTLY AT deleted PK 2 with even-f containing 2 -> PK 2 MUST NOT appear, every hit live+exact!
-       (let* ((q-del2 (vec 2.0 1.0 98.0 1.0))
-              (even-f (mk-mod-filter 1 70 2 (map))))
-         (and (chk "L2 filtered ANN excludes deleted-but-allowed nearest PK 2, exact per-hit score, & empty filter"
-                   (with-ok ((qv (vc/vec-validate-and-canon (vc/MetricL2) 4 q-del2))
-                             (h-ann (vc/vec-search vs-mix q-del2 10 64 nil even-f))
-                             (h-ex (vc/vec-search vs-mix q-del2 10 64 t even-f))
-                             (h-emp (vc/vec-search vs-mix q-del2 10 64 nil (map))))
-                     (and (fx= (len h-ann) 10)
-                          (null h-emp)
-                          (not (hits-contains-pk-p h-ann 2))
-                          (not (hits-contains-pk-p h-ann 4))
-                          (not (hits-contains-pk-p h-ann 6))
-                          (all-hits-live-and-exact-p vs-mix qv h-ann even-f)
-                          (hits-bit-eq-p h-ann h-ex))))
-              ;; IP & Cosine filtered ANN distinguish IP/Cosine from L2 (kills M14 L2-only shard build!)
-              ;; and enforce query-time 2^-100 cosine floor!
-              (chk "IP and Cosine filtered ANN metric parity & query-time cosine degenerate floor"
-                   (with-ok ((ip0 (vc/vec-sidecar-new (vc/MetricIP) 4 4194304))
-                             (ip1 (vc/vec-put ip0 1 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 1 1)))
-                             (ip2 (vc/vec-put ip1 2 (vec 10.0 0.0 0.0 0.0) (vc/make-vectoken 2 1))))
-                     (let* ((ip-sh (vc/vec-promote-delta ip2))
-                            (qip (vec 1.0 0.0 0.0 0.0)))
-                       (match (vc/vec-validate-and-canon (vc/MetricIP) 4 qip)
-                         ((res/Err _) nil)
-                         ((res/Ok qv-ip)
-                          ;; For query [1,0,0,0]: IP picks PK 2 (-10.0 < -1.0), whereas L2 would pick PK 1!
-                          (with-ok ((h-ip (vc/vec-search ip-sh qip 1 64 nil nil)))
-                            (and (fx= (len h-ip) 1) (fx= (vc/vechit-pk (car h-ip)) 2)
-                                 (all-hits-live-and-exact-p ip-sh qv-ip h-ip nil)
-                                 ;; Cosine query-time floor check: 8.88e-16 rejected (4), 2^-50 ok!
-                                 (with-ok ((cs0 (vc/vec-sidecar-new (vc/MetricCosine) 4 4194304))
-                                           (cs1 (vc/vec-put cs0 1 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 1 1))))
-                                   (let ((cs-sh (vc/vec-promote-delta cs1)))
-                                     (and (fx= (err-code (vc/vec-search cs-sh (vec 8.88e-16 0.0 0.0 0.0)
-                                                                        1 64 nil nil)) 4)
-                                          (with-ok ((qv-cs (vc/vec-validate-and-canon (vc/MetricCosine) 4
-                                                             (vec 8.881784197001252e-16 0.0 0.0 0.0)))
-                                                    (h-cs (vc/vec-search cs-sh
-                                                            (vec 8.881784197001252e-16 0.0 0.0 0.0)
-                                                            1 64 nil nil)))
-                                            (and (fx= (len h-cs) 1)
-                                                 (all-hits-live-and-exact-p cs-sh qv-cs h-cs nil)))))))))))))
-              (chk "hybrid RRF tie-break, per-list deduplication, & top-100 cap"
-                   (and (fx= (err-code (vc/vec-hybrid-rrf (list 1) (list 1) 0 60.0)) 1)
-                        (fx= (err-code (vc/vec-hybrid-rrf (list 1) (list 1) 5 -1.0)) 1)
-                        (with-ok ((rh (vc/vec-hybrid-rrf (list 3 3 2 9) (list 2 3) 3 60.0)))
-                          (and (fx= (len rh) 3) (fx= (vc/vechit-pk (car rh)) 2)
-                               (fx= (vc/vechit-pk (nth 1 rh)) 3) (fx= (vc/vechit-pk (nth 2 rh)) 9)
-                               (= (f64->bits (vc/vechit-score (car rh)))
-                                  (f64->bits (vc/vechit-score (nth 1 rh))))))
-                        ;; Rank 101 PK (101) AND PK 2 after 100 copies of PK 1 MUST both be ignored!
-                        (with-ok ((r100 (vc/vec-hybrid-rrf (mk-pk-list 1 105 nil) nil 105 60.0)))
-                          (and (fx= (len r100) 100) (not (hits-contains-pk-p r100 101))
-                               (with-ok ((rdup (vc/vec-hybrid-rrf (append (mk-rep-pks 1 100 nil) (list 2)) nil 5 60.0)))
-                                 (and (fx= (len rdup) 1) (fx= (vc/vechit-pk (car rdup)) 1)))))))))))))
+  (and (filtered-l2-p) (ip-filtered-p) (cosine-floor-p) (rrf-order-and-cap-p)))
 
-;; Group 4: 4-byte f32 `ADMV` v1 codec (negative i61 PKs/tokens, -1e-100 round-trip, valid-CRC crafted corrupt
-;; rejection for out-of-order PK, -0.0, NaN, cosine 0/2), & `vec-sidecar-from-entries` input validation.
+;; The decoder must classify every malformed snapshot as VecBadSegment.
+(def- rejects-segments-p ((rows (list str))) -> bool
+  (all-cases-p rows (lambda ((raw str)) -> bool (code-is-p (vc/vec-seg-decode raw) 6))))
+
+;; Verify a recovered token by PK, failing on a missing token.
+(def- has-token-p ((s vc/VecSidecar) (pk i64) (a i64) (b i64)) -> bool
+  (with-ok ((tok (vc/vec-sidecar-token s pk)))
+    (and (not (null tok)) (vc/vectoken-eq tok (vc/make-vectoken a b)))))
+
+;; A canonical round-trip preserves signed i61 PKs and tokens and rejects stale CRC and truncation.
+(def- segment-roundtrip-p () -> bool
+  (let ((lo (dbt/DB-I61-MIN)) (hi (dbt/DB-I61-MAX)))
+    (with-ok ((s0 (sidecar (vc/MetricL2) 4))
+              (s1 (vc/vec-put s0 -1 (vec -1.0e-100 0.1 -3.5 1073741824.0) (vc/make-vectoken -7 lo)))
+              (s2 (vc/vec-put s1 lo (vec 1.0 2.0 3.0 4.0) (vc/make-vectoken hi -99)))
+              (s3 (vc/vec-put s2 hi (vec -1.0 -2.0 0.0 0.5) (vc/make-vectoken 0 0))))
+      (let* ((raw (vc/vec-seg-encode (vc/vec-promote-delta s3)))
+             (bad-crc (cat (sub raw 0 12) (bytes-byte 255) (sub raw 13 (len raw)))))
+        (and (rejects-segments-p (list bad-crc "short"))
+             (with-ok ((s (restore-sidecar raw 4194304)))
+               (and (fx= (vc/vec-sidecar-live-count s) 3)
+                    (has-token-p s -1 -7 lo) (has-token-p s lo hi -99)
+                    (equal (vc/vec-seg-encode s) raw))))))))
+
+;; Reject unsorted or duplicate PKs, noncanonical lanes, bad cosine norm and an out-of-i61 PK despite valid CRC.
+(def- rejects-crafted-segments-p () -> bool
+  (let* ((unit (list 1065353216 0))
+         (one (craft-admv-seg 1 1 (list (cons 1 (list 1065353216)))))
+         ;; Set the high PK word to 0x10000000 without using an out-of-range i61 literal.
+         (bad-i61 (with-crc (bytes-patch-u32 (sub one 0 (fx- (len one) 4)) 16 268435456))))
+    (and (rejects-segments-p
+           (list (craft-admv-seg 1 2 (list (cons 10 unit) (cons 5 unit)))
+                 (craft-admv-seg 1 2 (list (cons 5 unit) (cons 5 unit)))
+                 bad-i61
+                 (craft-admv-seg 3 1 (list (cons 1 (list 1065353300))))))
+         ;; L2 rejects negative zero, NaN and the first f32 greater than 2^30. Cosine rejects zero and 2.0.
+         (all-cases-p (list (cons 1 2147483648) (cons 1 2143289344) (cons 1 1317011457)
+                            (cons 3 0) (cons 3 1073741824))
+           (lambda ((row (pair i64 i64))) -> bool
+             (code-is-p (vc/vec-seg-decode (craft-admv-seg (car row) 2 (list (cons 1 (list (cdr row) 0))))) 6))))))
+
+;; Supply a fixed token to each hand-built canonical entry.
+(def- entry ((pk i64) (v f32-vec)) -> (pair i64 (pair vc/VecToken f32-vec))
+  (cons pk (cons (vc/make-vectoken 1 1) v)))
+
+;; Group 4: ADMV round-trip and exact decoder and recovery error codes.
 (def- g-segment-codec-and-recovery () -> bool
-  (let ((i61-min (dbt/DB-I61-MIN))
-        (i61-max (dbt/DB-I61-MAX)))
-    (and (chk "ADMV v1 negative i61 PK/token + -1e-100 byte-identical round-trip & CRC corruption rejection"
-              (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4 4194304))
-                        (s1 (vc/vec-put s0 -1 (vec -1.0e-100 0.1 -3.5 1073741824.0) (vc/make-vectoken -7 i61-min)))
-                        (s2 (vc/vec-put s1 i61-min (vec 1.0 2.0 3.0 4.0) (vc/make-vectoken i61-max -99)))
-                        (s3 (vc/vec-put s2 i61-max (vec -1.0 -2.0 0.0 0.5) (vc/make-vectoken 0 0))))
-                (let* ((raw (vc/vec-seg-encode (vc/vec-promote-delta s3)))
-                       (bad-crc (cat (sub raw 0 12) (cat (bytes-byte 255) (sub raw 13 (len raw))))))
-                  (and (fx= (err-code (vc/vec-seg-decode bad-crc)) 6)
-                       (fx= (err-code (vc/vec-seg-decode "short")) 6)
-                       (with-ok ((s-rec (restore-sidecar raw 4194304)))
-                         (let ((t-neg (get-tok-ok s-rec -1))
-                               (t-min (get-tok-ok s-rec i61-min)))
-                           (and (fx= (vc/vec-sidecar-live-count s-rec) 3)
-                                (not (null t-neg)) (vc/vectoken-eq t-neg (vc/make-vectoken -7 i61-min))
-                                (not (null t-min)) (vc/vectoken-eq t-min (vc/make-vectoken i61-max -99))
-                                ;; Re-encoding recovered sidecar MUST be byte-identical!
-                                (equal (vc/vec-seg-encode s-rec) raw))))))))
-         (chk "valid-CRC crafted ADMV rejections (unsorted/dup PK, -0.0, NaN, >2^30, bad i61, cosine) & from-entries"
-              (let* ((u10 1065353216)
-                     (u20 1073741824)
-                     (u1p 1065353300)
-                     (ubig 1317011457)
-                     (uneg0 2147483648)
-                     (unan 2143289344)
-                     ;; Crafted bad inputs to vec-sidecar-from-entries:
-                     (fv2 (f32-vec-set (f32-vec-make 2 0.0) 0 1.0))
-                     (fv-badlen (f32-vec-make 3 1.0))
-                     (fv-neg0 (f32-vec-make 2 -0.0))
-                     (fv-cos2 (f32-vec-set (f32-vec-make 2 0.0) 0 2.0))
-                     (fv-cos1p (f32-vec-make 1 1.0000100135803223))
-                     (tok (vc/make-vectoken 1 1)))
-                (and (all-cases-p
-                       (list (craft-admv-seg 1 2 (list (cons 10 (list u10 0)) (cons 5 (list u10 0))))
-                             (craft-admv-seg 1 2 (list (cons 5 (list u10 0)) (cons 5 (list u10 0))))
-                             (craft-admv-seg 1 2 (list (cons 1 (list uneg0 0))))
-                             (craft-admv-seg 1 2 (list (cons 1 (list unan 0))))
-                             (craft-admv-seg 1 2 (list (cons 1 (list ubig 0))))
-                             (craft-admv-seg 3 2 (list (cons 1 (list 0 0))))
-                             (craft-admv-seg 3 2 (list (cons 1 (list u20 0))))
-                             (craft-admv-seg 3 1 (list (cons 1 (list u1p))))
-                             (craft-bad-i61-admv))
-                       (lambda ((raw str)) -> bool (fx= (err-code (vc/vec-seg-decode raw)) 6)))
-                     ;; Duplicate PK -> VecBadArg (1), wrong len -> VecBadDim (2), -0.0 -> VecBadLane (3),
-                     ;; non-unit cosine (incl. 1-D 1.00001) -> VecDegenerate (4), over cap -> 5!
-                     (fx= (err-code (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576
-                                      (list (cons 5 (cons tok fv2)) (cons 5 (cons tok fv2))))) 1)
-                     (fx= (err-code (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576
-                                      (list (cons 1 (cons tok fv-badlen))))) 2)
-                     (fx= (err-code (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576
-                                      (list (cons 1 (cons tok fv-neg0))))) 3)
-                     (fx= (err-code (vc/vec-sidecar-from-entries (vc/MetricCosine) 2 1048576
-                                      (list (cons 1 (cons tok fv-cos2))))) 4)
-                     (fx= (err-code (vc/vec-sidecar-from-entries (vc/MetricCosine) 1 1048576
-                                      (list (cons 1 (cons tok fv-cos1p))))) 4)
-                     (fx= (err-code (vc/vec-sidecar-from-entries (vc/MetricL2) 2 10
-                                      (list (cons 1 (cons tok fv2))))) 5)))))))
+  (let ((unit (f32-vec-set (f32-vec-make 2 0.0) 0 1.0)))
+    (and (segment-roundtrip-p) (rejects-crafted-segments-p)
+         (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 5 unit) (entry 5 unit))) 1)
+         (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 1 (f32-vec-make 3 1.0)))) 2)
+         (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 1 (f32-vec-make 2 -0.0)))) 3)
+         (code-is-p (vc/vec-sidecar-from-entries (vc/MetricCosine) 2 1048576 (list (entry 1 (f32-vec-set unit 0 2.0)))) 4)
+         (code-is-p (vc/vec-sidecar-from-entries (vc/MetricCosine) 1 1048576 (list (entry 1 (f32-vec-make 1 1.0000100135803223)))) 4)
+         (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 10 (list (entry 1 unit))) 5))))
 
-;; Group 5: Cancellation-sensitive ANN rescore, HNSW Regimes 2 & 3, needs-promote allocated-slot trigger,
-;; vec-search arg guards, 0-live shard drop, & bounded 1-step 2-dirty-shard rebuild.
+;; Force exact scalar rescoring where the approximate graph distance cancels to zero.
+(def- cancellation-rescore-p () -> bool
+  (with-ok ((s0 (sidecar (vc/MetricL2) 4))
+            (s1 (put-initial s0 1 (vec 1073741824.0 1.0 0.0 0.0)))
+            (s2 (put-initial s1 2 (vec 1073741824.0 5.0 0.0 0.0))))
+    (let ((q (vec 1073741824.0 2.0 0.0 0.0)) (sh (vc/vec-promote-delta s2)))
+      (and (code-is-p (vc/vec-search sh q 0 64 nil nil) 1)
+           (code-is-p (vc/vec-search sh q 1 0 nil nil) 1)
+           (with-ok ((hd (vc/vec-search s2 q 1 64 t nil))
+                     (hs (vc/vec-search sh q 1 64 nil nil))
+                     (sr (restore-sidecar (vc/vec-seg-encode sh) 4194304))
+                     (hr (vc/vec-search sr q 1 64 nil nil)))
+             (and (not (null hs)) (f64= (vc/vechit-score (car hs)) 1.0)
+                  (hits-bit-eq-p hd hs) (hits-bit-eq-p hs hr)))))))
+
+;; Compare live, scalar-exact filtered hits in HNSW regimes 2 (20%) and 3 (50%).
+(def- filtered-regimes-p () -> bool
+  (with-ok ((s (range-sidecar (vc/MetricL2) 200)))
+    (let ((sh (vc/vec-delete (vc/vec-promote-delta s) 50)) (q (range-vec 50)))
+      (with-ok ((qv (canon4 (vc/MetricL2) q)))
+        (all-cases-p (list (cons 5 8) (cons 2 16))
+          (lambda ((row (pair i64 i64))) -> bool
+            (let ((fm (mk-mod-filter 1 200 (car row) (map))))
+              (with-ok ((hs (vc/vec-search sh q 5 (cdr row) nil fm)))
+                (filtered-hits-p sh qv hs fm 5 (list 50))))))))))
+
+;; Drop an empty shard and repair two dirty shards one at a time.
+(def- rebuild-steps-p () -> bool
+  (with-ok ((s (range-sidecar (vc/MetricL2) 4)))
+    (let* ((a (vc/vec-promote-delta s)) (empty (del-vec-range 1 4 a)) (dropped (vc/vec-rebuild-shards empty)))
+      (and (vc/vec-sidecar-shard-needs-rebuild-p empty) (fx= (vc/vec-sidecar-shard-count dropped) 0)
+           (fx= (vc/vec-sidecar-est-bytes dropped) 0)
+           (with-ok ((b (insert-range 10 13 a range-vec)))
+             (let* ((dirty (del-vec-range 10 11 (del-vec-range 1 2 (vc/vec-promote-delta b))))
+                    (first (vc/vec-rebuild-shards dirty)) (second (vc/vec-rebuild-shards first)))
+               (and (fx= (vc/vec-sidecar-shard-count dirty) 2)
+                    (fx= (vc/vec-sidecar-est-bytes dirty) 13312)
+                    (fx= (vc/vec-sidecar-est-bytes first) 9984)
+                    (vc/vec-sidecar-shard-needs-rebuild-p first)
+                    (fx= (vc/vec-sidecar-est-bytes second) 6656))))))))
+
+;; Group 5: Exact rescore, graph filters, allocated-slot promotion boundary and bounded rebuild.
 (def- g-rescore-regimes-and-mutants () -> bool
-  (and ;; 1. Cancellation-sensitive L2 ANN rescore: [2^30, 1, 0, 0] vs query [2^30, 2, 0, 0] -> exact 1.0!
-       ;;    Raw HNSW approximate distance suffers cancellation (returns 0.0 -> killed!).
-       (chk "cancellation-sensitive L2 ANN scalar rescore (1.0 exact across delta, shard, & recovery) & search guards"
-            (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4 4194304))
-                      (s1 (vc/vec-put s0 1 (vec 1073741824.0 1.0 0.0 0.0) (vc/make-vectoken 1 1)))
-                      (s2 (vc/vec-put s1 2 (vec 1073741824.0 5.0 0.0 0.0) (vc/make-vectoken 2 1))))
-              (let* ((q (vec 1073741824.0 2.0 0.0 0.0))
-                     (s-sh (vc/vec-promote-delta s2))
-                     (raw (vc/vec-seg-encode s-sh)))
-                (and (fx= (err-code (vc/vec-search s-sh q 0 64 nil nil)) 1)
-                     (fx= (err-code (vc/vec-search s-sh q 1 0 nil nil)) 1)
-                     (with-ok ((hd (vc/vec-search s2 q 1 64 t nil))
-                               (hs (vc/vec-search s-sh q 1 64 nil nil))
-                               (sr (restore-sidecar raw 4194304))
-                               (hr (vc/vec-search sr q 1 64 nil nil)))
-                       (and (f64= (vc/vechit-score (car hs)) 1.0)
-                            (hits-bit-eq-p hd hs) (hits-bit-eq-p hs hr)))))))
-       ;; 2. HNSW Regime 2 (n=200, 20% filter=40, ef=8) & Regime 3 (n=200, 50% filter=100, ef=16) with deleted PK 50!
-       (chk "HNSW Regime 2 & Regime 3 filtered graph walks exclude deleted nearest PK 50 with exact scalar scores"
-            (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4 4194304))
-                      (s1 (insert-vec-range 1 200 s0)))
-              (let* ((s-sh (vc/vec-delete (vc/vec-promote-delta s1) 50))
-                     (q50 (vec 50.0 25.0 50.0 1.0))
-                     (f20 (mk-mod-filter 1 200 5 (map)))
-                     (f50 (mk-mod-filter 1 200 2 (map))))
-                (with-ok ((qv (vc/vec-validate-and-canon (vc/MetricL2) 4 q50))
-                          (h2 (vc/vec-search s-sh q50 5 8 nil f20))
-                          (h3 (vc/vec-search s-sh q50 5 16 nil f50)))
-                  (and (fx= (len h2) 5) (fx= (len h3) 5)
-                       (not (hits-contains-pk-p h2 50)) (not (hits-contains-pk-p h3 50))
-                       (all-hits-live-and-exact-p s-sh qv h2 f20)
-                       (all-hits-live-and-exact-p s-sh qv h3 f50))))))
-       ;; 3. Allocated-slot needs-promote trigger (4,096 overwrites -> nil, 4,097th -> t), 0-live shard drop,
-       ;;    & bounded 1-step 2-dirty-shard rebuild (1 call repairs ONLY 1 shard!).
-       (chk "needs-promote allocated-slot trigger (4096 vs 4097), 0-live shard drop, & 1-step 2-dirty-shard rebuild"
-            (and (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4 4194304))
-                           (s4096 (overwrite-pk1-n 0 4096 s0))
-                           (s4097 (vc/vec-put s4096 1 (vec 4096.0 1.0 0.0 0.0) (vc/make-vectoken 1 4096))))
-                   (and (not (vc/vec-sidecar-needs-promote-p s4096))
-                        (vc/vec-sidecar-needs-promote-p s4097)))
-                 ;; 0-live shard drop + 2-dirty-shard bounded 1-step rebuild!
-                 (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4 4194304))
-                           (s1 (insert-vec-range 1 4 s0)))
-                   (let* ((sh-a (vc/vec-promote-delta s1))
-                          ;; Delete all 4 -> 0-live shard dropped by vec-rebuild-shards -> 0 shards, 0 bytes!
-                          (sh-zero (del-vec-range 1 4 sh-a))
-                          (sh-drop (vc/vec-rebuild-shards sh-zero)))
-                     (and (vc/vec-sidecar-shard-needs-rebuild-p sh-zero)
-                          (fx= (vc/vec-sidecar-shard-count sh-drop) 0)
-                          (fx= (vc/vec-sidecar-est-bytes sh-drop) 0)
-                          ;; Two dirty shards: delete 2/4 in shard A AND 2/4 in shard B -> 1st rebuild repairs
-                          ;; ONLY 1 shard (still needs-rebuild=t!), 2nd repairs the other (merged or clean)!
-                          (with-ok ((s2 (insert-vec-range 10 13 sh-a)))
-                            (let* ((sh-ab (vc/vec-promote-delta s2))
-                                   (sh-2d (del-vec-range 10 11 (del-vec-range 1 2 sh-ab)))
-                                   (sh-st1 (vc/vec-rebuild-shards sh-2d))
-                                   (sh-st2 (vc/vec-rebuild-shards sh-st1)))
-                              (and (fx= (vc/vec-sidecar-shard-count sh-2d) 2)
-                                   (fx= (vc/vec-sidecar-est-bytes sh-2d) 13312)
-                                   ;; After 1st step: 1 shard compacted from 4->2 slots (13312 - 3328 = 9984 B!),
-                                   ;; NOT both at once (would be 6656 B)!
-                                   (fx= (vc/vec-sidecar-est-bytes sh-st1) 9984)
-                                   (vc/vec-sidecar-shard-needs-rebuild-p sh-st1)
-                                   ;; After 2nd step: 2nd shard compacted (9984 - 3328 = 6656 B)!
-                                   (fx= (vc/vec-sidecar-est-bytes sh-st2) 6656)))))))))))
+  (and (cancellation-rescore-p) (filtered-regimes-p)
+       (with-ok ((s0 (sidecar (vc/MetricL2) 4))
+                 (s4096 (overwrite-pk1-n 0 4096 s0))
+                 (s4097 (vc/vec-put s4096 1 (vec 4096.0 1.0 0.0 0.0) (vc/make-vectoken 1 4096))))
+         (and (not (vc/vec-sidecar-needs-promote-p s4096)) (vc/vec-sidecar-needs-promote-p s4097)))
+       (rebuild-steps-p)))
 
-;; Allocate `n` MiB of realistic small-object live ballast (256 x 4 KiB vecs per MiB, i.e. 4,096 x 4 KiB = 16 MiB)
-;; modeling co-resident database rows/indexes under copying GC.
+;; Allocate separate 4 KiB objects to model co-resident data under copying GC.
 (def- mk-small-ballast ((chunks i64) (acc (list (vec f64)))) -> (list (vec f64))
   (if (fx<= chunks 0) acc (mk-small-ballast (fx- chunks 1) (cons (vec-make 512 1.0) acc))))
 
@@ -499,15 +408,12 @@
 (def- mk-dense-vec ((dim i64) (pk i64)) -> (vec f64)
   (vec-set (fill-dense-vec (vec-make dim 0.25) 1 dim) 0 (f64 pk)))
 
-;; Inspect actual contents of every 4 KiB ballast vector (proving every ballast object survived GC intact).
-(def- ballast-content-p ((bs (list (vec f64)))) -> bool
-  (if (null bs)
-    t
-    (let ((v (car bs)))
-      (and (fx= (vec-len v) 512)
-           (f64= (vec-ref v 0) 1.0)
-           (f64= (vec-ref v 511) 1.0)
-           (ballast-content-p (cdr bs))))))
+;; Check the width and edge lanes of each 4 KiB object, after asserting the complete ballast count.
+(def- ballast-intact-p ((ballast (list (vec f64)))) -> bool
+  (and (fx= (len ballast) 4096)
+       (all-cases-p ballast
+         (lambda ((v (vec f64))) -> bool
+           (and (fx= (vec-len v) 512) (f64= (vec-ref v 0) 1.0) (f64= (vec-ref v 511) 1.0))))))
 
 ;; Verify every lane of recovered canonical f32-vec `v` matches expected dense vector `exp` (tail-rec).
 (def- dense-content-p ((v f32-vec) (exp (vec f64)) (i i64) (dim i64)) -> bool
@@ -544,217 +450,144 @@
     (and (fx>= n 16)
          (fx= (bytes-u32-at raw (fx- n 4)) (bytes-crc32c raw 0 (fx- n 4))))))
 
-;; Run full VEC-DEFAULT-WASM32-CAP (4 MiB) dense-vector lifecycle + 3x zero-copy checkpoint + forced GC churn,
-;; verify bit-exact streaming CRC32C, byte determinism, and ballast content, and return final segment bytes.
-(def- run-wasm32-cap-ckpt ((dim i64) (want-live i64) (want-bytes i64) (do-merge bool)
-                           (ballast (list (vec f64)))) -> (? str)
-  (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) dim (vc/VEC-DEFAULT-WASM32-CAP))))
-    (let* ((sf (run-dense-lifecycle 1 dim do-merge s0))
-           (n-live (vc/vec-sidecar-live-count sf))
-           (raw0 (vc/vec-seg-encode sf))
-           (c0 (force-gc-churn 2000 0))
-           (raw1 (vc/vec-seg-encode sf))
-           (det-ok (and (equal raw0 raw1) (seg-crc-exact-p raw1) (fx> c0 0)))
-           (raw2 (vc/vec-seg-encode sf)))
-      (if (and (fx= n-live want-live)
-               (fx= (vc/vec-sidecar-est-bytes sf) want-bytes)
-               (fx= (err-code (vc/vec-put sf 999999 (mk-dense-vec dim 999999) (vc/make-vectoken 999999 1))) 5)
-               det-ok (seg-crc-exact-p raw2) (fx= (len ballast) 4096) (ballast-content-p ballast))
-        raw2
-        nil))))
+;; Expected full-capacity accounting and recovery probe for each dimension (one shard in every case).
+(struct CapCase (dim i64) (live i64) (bytes i64) (probe i64) (merge bool))
 
-;; Run full VEC-DEFAULT-WASM32-CAP (4 MiB) steady-state 3x checkpoint + reopen recovery + forced GC churn
-;; WHILE KEEPING BOTH `sr` AND 16 MiB small-object `ballast` LIVE THROUGH CHURN (queried & verified AFTER churn!).
-(def- check-wasm32-full-cap ((dim i64) (want-live i64) (want-bytes i64) (want-shards i64)
-                             (probe-pk i64) (do-merge bool) (ballast (list (vec f64)))) -> bool
-  (let ((raw (run-wasm32-cap-ckpt dim want-live want-bytes do-merge ballast)))
-    (if (null raw)
-      nil
-      (with-ok ((dec (vc/vec-seg-decode raw)))
-        (let ((cap (vc/VEC-DEFAULT-WASM32-CAP)))
-          (with-ok ((sr (vc/vec-sidecar-from-entries (car dec) (car (cdr dec)) cap (cdr (cdr dec)))))
-            (let* ((c1 (force-gc-churn 4000 0))
-                   (q (mk-dense-vec dim probe-pk))
-                   (got (get-vec-ok sr probe-pk)))
-              (and (fx> c1 0)
-                   (fx= (len ballast) 4096) (ballast-content-p ballast)
-                   (fx= (vc/vec-sidecar-shard-count sr) want-shards)
-                   (fx= (vc/vec-sidecar-live-count sr) want-live)
-                   (fx= (vc/vec-sidecar-est-bytes sr) want-bytes)
-                   (not (null got)) (dense-content-p got q 0 dim)
-                   (with-ok ((hs (vc/vec-search sr q 1 64 t nil)))
-                     (and (fx= (len hs) 1) (fx= (vc/vechit-pk (car hs)) probe-pk)
-                          (f64= (vc/vechit-score (car hs)) 0.0)))))))))))
+;; Check byte determinism and both CRCs across three checkpoints under the 4 MiB cap, then recover amid GC churn.
+(def- check-wasm32-full-cap ((row CapCase) (ballast (list (vec f64)))) -> bool
+  (let ((dim (CapCase-dim row)) (cap (vc/VEC-DEFAULT-WASM32-CAP)) (pk (CapCase-probe row)))
+    (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) dim cap)))
+      (let* ((full (run-dense-lifecycle 1 dim (CapCase-merge row) s0))
+             (raw0 (vc/vec-seg-encode full)) (churn (force-gc-churn 2000 0))
+             (raw1 (vc/vec-seg-encode full)) (raw2 (vc/vec-seg-encode full)))
+        (and (fx= (vc/vec-sidecar-live-count full) (CapCase-live row))
+             (fx= (vc/vec-sidecar-est-bytes full) (CapCase-bytes row))
+             (code-is-p (put-initial full 999999 (mk-dense-vec dim 999999)) 5)
+             (equal raw0 raw1) (seg-crc-exact-p raw1) (fx> churn 0)
+             (seg-crc-exact-p raw2) (ballast-intact-p ballast)
+             (with-ok ((sr (restore-sidecar raw2 cap)))
+               (let* ((recovery-churn (force-gc-churn 4000 0))
+                      (q (mk-dense-vec dim pk)) (got (get-vec-ok sr pk)))
+                 (and (fx> recovery-churn 0) (ballast-intact-p ballast)
+                      (fx= (vc/vec-sidecar-shard-count sr) 1)
+                      (fx= (vc/vec-sidecar-live-count sr) (CapCase-live row))
+                      (fx= (vc/vec-sidecar-est-bytes sr) (CapCase-bytes row))
+                      (not (null got)) (dense-content-p got q 0 dim)
+                      (with-ok ((hs (vc/vec-search sr q 1 64 t nil)))
+                        (and (fx= (len hs) 1) (fx= (vc/vechit-pk (car hs)) pk)
+                             (f64= (vc/vechit-score (car hs)) 0.0)))))))))))
 
-;; Expected full-capacity accounting and recovery probe for one vector dimension.
-(struct CapCase (label str) (dim i64) (live i64) (bytes i64) (shards i64) (probe i64) (merge bool))
+;; At dim 4096 the first shard takes 63 vectors, and both tombstones disappear across the partial promotion.
+(def- max-dim-partial-promote-p () -> bool
+  (let ((lanes (vec-make 4096 0.25)))
+    (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4096 4435200))
+              (s1 (insert-range 1 66 s0 (lambda ((i i64)) -> (vec f64) (vec-set lanes 0 (f64 i))))))
+      (let* ((sp (vc/vec-promote-delta (vc/vec-delete (vc/vec-delete s1 2) 65)))
+             (raw (vc/vec-seg-encode sp)))
+        (and (fx= (vc/vec-sidecar-shard-count sp) 1) (fx= (vc/vec-sidecar-delta-count sp) 1)
+             (fx= (vc/vec-sidecar-live-count sp) 64) (fx= (vc/vec-sidecar-est-bytes sp) 4300800)
+             (seg-crc-exact-p raw) (not (null (get-vec-ok sp 66)))
+             (null (get-vec-ok sp 2)) (null (get-vec-ok sp 65))
+             (with-ok ((sr (restore-sidecar raw 4300800)))
+               (and (fx= (vc/vec-sidecar-shard-count sr) 2) (fx= (vc/vec-sidecar-live-count sr) 64))))))))
 
-;; Group 6: Live max-dim (4096) partial promotion (66 puts - del PK 2 before cut & PK 65 after cut ->
-;; Shard 1 of 63 + 1 compacted live delta dropping both tombstones -> est-bytes == 64 * 67200 = 4,300,800 B)
-;; AND full 4 MiB VEC-DEFAULT-WASM32-CAP dense-vector lifecycle + 3x zero-copy checkpoint + recovery + 4,000x32 KiB
-;; GC churn WITH BOTH `sr` AND 16 MiB small-object ballast (4,096 x 4 KiB) LIVE & VERIFIED AFTER CHURN across
-;; dim=31, dim=384, dim=768 (with full-capacity rebuild/merge), dim=1792, and dim=2300!
+;; Group 6: Keep the 16 MiB ballast and recovered sidecar live through repeated copying GC.
 (def- g-max-dim-partial-promote () -> bool
-  (and (chk "dim=4096 max-shard partial promotion compacts remaining delta & reopens cleanly under exact budget"
-            (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4096 4435200))
-                      (s1 (insert-4096-range 1 66 (vec-make 4096 0.25) s0)))
-              (let* ((s2 (vc/vec-delete (vc/vec-delete s1 2) 65))
-                     (sp (vc/vec-promote-delta s2))
-                     (raw (vc/vec-seg-encode sp)))
-                (and (fx= (vc/vec-sidecar-shard-count sp) 1)
-                     (fx= (vc/vec-sidecar-delta-count sp) 1)
-                     (fx= (vc/vec-sidecar-live-count sp) 64)
-                     ;; Exact bytes prove dead delta slots & BOTH tombstones (before & after cut) were dropped!
-                     (fx= (vc/vec-sidecar-est-bytes sp) 4300800)
-                     (seg-crc-exact-p raw)
-                     (not (null (get-vec-ok sp 66)))
-                     (null (get-vec-ok sp 2))
-                     (null (get-vec-ok sp 65))
-                     (with-ok ((sr (restore-sidecar raw 4300800)))
-                       (and (fx= (vc/vec-sidecar-shard-count sr) 2)
-                            (fx= (vc/vec-sidecar-live-count sr) 64)))))))
-       ;; Full 4 MiB wasm32 cap + 16 MiB small-object ballast + dense vectors + post-churn sr & ballast verification!
+  (and (max-dim-partial-promote-p)
        (let ((ballast (mk-small-ballast 4096 nil)))
-         (and (all-cases-p
-                (list (make-CapCase "dim=31" 31 2048 4194304 1 1777 nil)
-                      (make-CapCase "dim=384" 384 537 4192896 1 537 nil)
-                      (make-CapCase "dim=768 with rebuild and merge" 768 300 4185600 1 300 t)
-                      (make-CapCase "dim=1792" 1792 138 4186368 1 138 nil)
-                      (make-CapCase "dim=2300" 2300 109 4185600 1 109 nil))
-                (lambda ((row CapCase)) -> bool
-                  (chk (CapCase-label row)
-                       (check-wasm32-full-cap (CapCase-dim row) (CapCase-live row) (CapCase-bytes row)
-                         (CapCase-shards row) (CapCase-probe row) (CapCase-merge row) ballast))))
-              (chk "post-group forced GC churn confirms >= 16 MiB small-object co-resident DB headroom"
-                   (and (fx> (force-gc-churn 2000 0) 0) (fx= (len ballast) 4096) (ballast-content-p ballast)))))))
+         (and (all-cases-p (list (make-CapCase 31 2048 4194304 1777 nil)
+                                 (make-CapCase 384 537 4192896 537 nil)
+                                 (make-CapCase 768 300 4185600 300 t)
+                                 (make-CapCase 1792 138 4186368 138 nil)
+                                 (make-CapCase 2300 109 4185600 109 nil))
+                (lambda ((row CapCase)) -> bool (check-wasm32-full-cap row ballast)))
+              (fx> (force-gc-churn 2000 0) 0) (ballast-intact-p ballast)))))
 
-;; Insert n deterministic pseudo-random 4-D vectors for huge-ef overflow recall testing (tail-rec).
-(def- insert-rand-4d ((i i64) (n i64) (seed i64) (vs vc/VecSidecar)) -> (res/Result vc/VecSidecar vc/VecErr)
-  (if (fx> i n)
-    (res/Ok vs)
-    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
-           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
-           (s3 (fxand (fx+ (fx* s2 1103515245) 12345) 2147483647))
-           (s4 (fxand (fx+ (fx* s3 1103515245) 12345) 2147483647))
-           (v (vec (f64 (fx- (fxmod s1 2000) 1000)) (f64 (fx- (fxmod s2 2000) 1000))
-                  (f64 (fx- (fxmod s3 2000) 1000)) (f64 (fx- (fxmod s4 2000) 1000)))))
-      (match (vc/vec-put vs i v (vc/make-vectoken i 1))
-        ((res/Err e) (res/Err e))
-        ((res/Ok vs1) (insert-rand-4d (fx+ i 1) n s4 vs1))))))
+;; The L2 and Cosine corpora retain their original 31-bit and 30-bit LCG sequences.
+(def- random-lanes ((seed i64) (i i64) (dim i64) (mask i64) (v (!vec f64))) -> (pair (vec f64) i64)
+  (if (fx= i dim) (cons v seed)
+    (let* ((next (fxand (fx+ (fx* seed 1103515245) 12345) mask))
+           (x (if (fx= dim 4) (f64 (fx- (fxmod next 2000) 1000))
+                (f64- (f64/ (f64 (fxmod next 2001)) 1000.0) 1.0))))
+      (random-lanes next (fx+ i 1) dim mask (vec-set v i x)))))
 
-;; Verify `vec-search` with `ef` matches exact top-1 across queries i..n (tail-rec).
-(def- huge-ef-exact-loop ((vs vc/VecSidecar) (i i64) (n i64) (ef i64)) -> bool
-  (if (fx> i n)
-    t
-    (let ((q (vec (f64 (fx- (fx* i 37) 500)) (f64 (fx- (fx* i 71) 700))
-                 (f64 (fx- (fx* i 113) 900)) (f64 (fx- (fx* i 19) 200)))))
-      (with-ok ((he (vc/vec-search vs q 1 64 t nil))
-                (ha (vc/vec-search vs q 1 ef nil nil)))
-        (if (hits-bit-eq-p he ha)
-          (huge-ef-exact-loop vs (fx+ i 1) n ef)
-          nil)))))
+;; Construct rows from the fixture's seed and carry the final state into the next row.
+(def- insert-random ((vs vc/VecSidecar) (i i64) (n i64) (seed i64) (dim i64) (mask i64))
+    -> (res/Result vc/VecSidecar vc/VecErr)
+  (if (fx> i n) (res/Ok vs)
+    (let ((row (random-lanes seed 0 dim mask (vec-make dim 0.0))))
+      (let-result (res/Ok res/Err) ((next (put-initial vs i (car row))))
+        (insert-random next (fx+ i 1) n (cdr row) dim mask)))))
 
-;; Group 7: Huge ef-search / k 61-bit overflow guards (ef = 2^59, 1e18; k = DB-I61-MAX), empty sidecar search
-;; validation, and hybrid RRF NaN/Inf/zero-k boundary checks.
+;; Build and promote a deterministic random corpus. The mask is selected by the fixture dimensions.
+(def- random-shard ((metric vc/VecMetric) (dim i64) (n i64) (seed i64))
+    -> (res/Result vc/VecSidecar vc/VecErr)
+  (let-result (res/Ok res/Err) ((vs (sidecar metric dim))
+                              (loaded (insert-random vs 1 n seed dim (if (fx= dim 4) 2147483647 1073741823))))
+    (res/Ok (vc/vec-promote-delta loaded))))
+
+;; Offsets distinguish the exact top-1 oracle queries from the allow-all comparison queries.
+(def- linear-query ((i i64) (a i64) (b i64) (c i64) (d i64)) -> (vec f64)
+  (vec (f64 (fx- (fx* i 37) a)) (f64 (fx- (fx* i 71) b)) (f64 (fx- (fx* i 113) c)) (f64 (fx- (fx* i 19) d))))
+
+;; Check every query, threading either the index or the random state through the generator.
+(def- check-queries-p ((remaining i64) (seed i64) (query (fn (i64) (pair (vec f64) i64)))
+                       (check (fn ((vec f64)) bool))) -> bool
+  (or (fx= remaining 0)
+      (let ((row (query seed)))
+        (and (check (car row)) (check-queries-p (fx- remaining 1) (cdr row) query check)))))
+
+;; Every huge beam budget must match the exact top-1 result bit-for-bit.
+(def- huge-ef-p ((sh vc/VecSidecar) (ef i64)) -> bool
+  (check-queries-p 50 1
+    (lambda ((i i64)) -> (pair (vec f64) i64) (cons (linear-query i 500 700 900 200) (fx+ i 1)))
+    (lambda ((q (vec f64))) -> bool
+      (same-hits-p (vc/vec-search sh q 1 64 t nil) (vc/vec-search sh q 1 ef nil nil)))))
+
+;; Group 7: Huge ef and k guard against i61 overflow, even on an empty sidecar.
 (def- g-huge-ef-k-and-edges () -> bool
-  (let* ((nan (f64/ 0.0 0.0))
-         (inf (f64/ 1.0 0.0))
-         (ninf (f64- 0.0 inf))
-         (i61-max (dbt/DB-I61-MAX)))
-    (and (chk "empty sidecar rejects invalid query (NaN/dim) and returns empty Ok on valid query"
-              (with-ok ((e0 (vc/vec-sidecar-new (vc/MetricL2) 4 1048576)))
-                (and (fx= (err-code (vc/vec-search e0 (vec nan 0.0 0.0 0.0) 5 64 nil nil)) 3)
-                     (fx= (err-code (vc/vec-search e0 (vec-make 3 1.0) 5 64 nil nil)) 2)
-                     (with-ok ((hs (vc/vec-search e0 (vec 1.0 2.0 3.0 4.0) i61-max i61-max nil nil)))
-                       (null hs)))))
-         (chk "hybrid RRF rejects NaN/+Inf/-Inf rrf-k and accepts rrf-k == 0.0"
-              (and (fx= (err-code (vc/vec-hybrid-rrf (list 1) (list 1) 5 nan)) 1)
-                   (fx= (err-code (vc/vec-hybrid-rrf (list 1) (list 1) 5 inf)) 1)
-                   (fx= (err-code (vc/vec-hybrid-rrf (list 1) (list 1) 5 ninf)) 1)
-                   (with-ok ((hs (vc/vec-hybrid-rrf (list 10 20) (list 20 30) 3 0.0)))
-                     (and (fx= (len hs) 3) (fx= (vc/vechit-pk (car hs)) 20)
-                          (f64= (vc/vechit-score (car hs)) 1.5)))))
-         (chk "huge ef-search (2^59 / 1e18 / DB-I61-MAX) and k > n never overflow HNSW filter plan or drop recall"
-              (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4 4194304))
-                        (s1 (insert-rand-4d 1 500 12345 s0)))
-                (let ((sh (vc/vec-promote-delta s1)))
-                  (and (huge-ef-exact-loop sh 1 50 576460752303423488)
-                       (huge-ef-exact-loop sh 1 50 1000000000000000000)
-                       (huge-ef-exact-loop sh 1 50 i61-max)
-                       (with-ok ((hs (vc/vec-search sh (vec 0.0 0.0 0.0 0.0) i61-max 64 nil nil)))
-                         (fx= (len hs) 500)))))))))
+  (let* ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (i61-max (dbt/DB-I61-MAX)))
+    (and (with-ok ((empty (vc/vec-sidecar-new (vc/MetricL2) 4 1048576)))
+           (and (code-is-p (vc/vec-search empty (vec nan 0.0 0.0 0.0) 5 64 nil nil) 3)
+                (code-is-p (vc/vec-search empty (vec-make 3 1.0) 5 64 nil nil) 2)
+                (with-ok ((hs (vc/vec-search empty (vec 1.0 2.0 3.0 4.0) i61-max i61-max nil nil))) (null hs))))
+         (all-cases-p (list nan inf (f64- 0.0 inf))
+           (lambda ((rrf-k f64)) -> bool (code-is-p (vc/vec-hybrid-rrf (list 1) (list 1) 5 rrf-k) 1)))
+         (with-ok ((hs (vc/vec-hybrid-rrf (list 10 20) (list 20 30) 3 0.0)))
+           (and (fx= (len hs) 3) (fx= (vc/vechit-pk (car hs)) 20) (f64= (vc/vechit-score (car hs)) 1.5)))
+         (with-ok ((sh (random-shard (vc/MetricL2) 4 500 12345)))
+           (and (all-cases-p (list 576460752303423488 1000000000000000000 i61-max)
+                  (lambda ((ef i64)) -> bool (huge-ef-p sh ef)))
+                (with-ok ((hs (vc/vec-search sh (vec 0.0 0.0 0.0 0.0) i61-max 64 nil nil)))
+                  (fx= (len hs) 500)))))))
 
-;; Build deterministic 16-d vector for cosine parity testing.
-(def- mk-vec16 ((seed i64) (i i64) (v (!vec f64))) -> (pair (vec f64) i64)
-  (if (fx>= i 16)
-    (cons v seed)
-    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823))
-           (x (f64- (f64/ (f64 (fxmod s1 2001)) 1000.0) 1.0)))
-      (mk-vec16 s1 (fx+ i 1) (vec-set v i x)))))
+;; Compare an unfiltered query with the same query and an explicit allow-all bitmap.
+(def- allow-all-parity-p ((sh vc/VecSidecar) (all (map i64 bool)) (q (vec f64)) (k i64) (ef i64)) -> bool
+  (same-hits-p (vc/vec-search sh q k ef nil nil) (vc/vec-search sh q k ef nil all)))
 
-;; Insert n 16-d vectors [i..n] into sidecar vs (tail-rec).
-(def- insert-rand-16d ((i i64) (n i64) (seed i64) (vs vc/VecSidecar)) -> (res/Result vc/VecSidecar vc/VecErr)
-  (if (fx> i n)
-    (res/Ok vs)
-    (let ((pr (mk-vec16 seed 0 (vec-make 16 0.0))))
-      (match (vc/vec-put vs i (car pr) (vc/make-vectoken i 1))
-        ((res/Err e) (res/Err e))
-        ((res/Ok vs1) (insert-rand-16d (fx+ i 1) n (cdr pr) vs1))))))
-
-;; Assert omitted filter (nil) and explicit allow-all filter produce bit-identical results across nq queries.
-(def- check-unfilt-vs-allowall-16d ((vs vc/VecSidecar) (all (map i64 bool)) (i i64) (nq i64) (seed i64)
-                                    (k i64) (ef i64)) -> bool
-  (if (fx>= i nq)
-    t
-    (let* ((pr (mk-vec16 seed 0 (vec-make 16 0.0)))
-           (q (car pr)))
-      (with-ok ((h0 (vc/vec-search vs q k ef nil nil))
-                (h1 (vc/vec-search vs q k ef nil all)))
-        (if (hits-bit-eq-p h0 h1)
-          (check-unfilt-vs-allowall-16d vs all (fx+ i 1) nq (cdr pr) k ef)
-          nil)))))
-
-;; Assert omitted filter and allow-all filter produce bit-identical results on 4-d sidecar across nq queries.
-(def- check-unfilt-vs-allowall-4d ((vs vc/VecSidecar) (all (map i64 bool)) (i i64) (nq i64)
-                                   (k i64) (ef i64)) -> bool
-  (if (fx>= i nq)
-    t
-    (let ((q (vec (f64 (fx- (fx* i 37) 400)) (f64 (fx- (fx* i 71) 500))
-                 (f64 (fx- (fx* i 113) 600)) (f64 (fx- (fx* i 19) 100)))))
-      (with-ok ((h0 (vc/vec-search vs q k ef nil nil))
-                (h1 (vc/vec-search vs q k ef nil all)))
-        (if (hits-bit-eq-p h0 h1)
-          (check-unfilt-vs-allowall-4d vs all (fx+ i 1) nq k ef)
-          nil)))))
-
-;; Group 8: Unfiltered vs explicit allow-all filter bit-identity across plan 1 (exact scan), plan 3 (beam), and k > 512.
+;; Group 8: Allow-all parity across exact scan, HNSW beam and k > 512.
 (def- g-unfiltered-allow-all-parity () -> bool
-  (and
-    (chk "n=200 cosine 16-d ef=10 unfiltered vs allow-all: 0/60 diffs"
-         (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricCosine) 16 4194304))
-                   (s1 (insert-rand-16d 1 200 77777 s0)))
-           (let ((sh (vc/vec-promote-delta s1))
-                 (all (mk-mod-filter 1 200 1 (map))))
-             (and (check-unfilt-vs-allowall-16d sh all 0 60 99991 10 10)
-                  (check-unfilt-vs-allowall-16d sh all 0 20 88881 10 64)))))
-    (chk "n=600 L2 4-d k=600 (>512) and plan-3 beam (k=10, ef=16) unfiltered vs allow-all bit-identical"
-         (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4 4194304))
-                   (s1 (insert-rand-4d 1 600 54321 s0)))
-           (let ((sh (vc/vec-promote-delta s1))
-                 (all (mk-mod-filter 1 600 1 (map)))
-                 (q0 (vec 0.0 0.0 0.0 0.0)))
-             (and (with-ok ((h0 (vc/vec-search sh q0 600 64 nil nil))
-                            (h1 (vc/vec-search sh q0 600 64 nil all)))
-                    (and (fx= (len h0) 600) (hits-bit-eq-p h0 h1)))
-                  (check-unfilt-vs-allowall-4d sh all 0 30 10 16)))))
-    (chk "vec-search-mv-reals rejects truncated/negative/FIXMAX qpos fail-closed"
-         (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4 4194304)))
-           (let ((raw (cat (bytes-byte 4) "short")))
-             (all-cases-p (list 0 -1 1152921504606846975)
-               (lambda ((qpos i64)) -> bool
-                 (match (vc/vec-search-mv-reals s0 raw qpos 4 5 16 t)
-                   ((res/Err (vc/VecBadArg)) t) (_ nil)))))))))
-
+  (and (with-ok ((sh (random-shard (vc/MetricCosine) 16 200 77777)))
+         (let ((all (mk-mod-filter 1 200 1 (map))))
+           (all-cases-p (list (vec 60 99991 10) (vec 20 88881 64))
+             (lambda ((row (vec i64))) -> bool
+               (check-queries-p (at row 0) (at row 1)
+                 (lambda ((seed i64)) -> (pair (vec f64) i64) (random-lanes seed 0 16 1073741823 (vec-make 16 0.0)))
+                 (lambda ((q (vec f64))) -> bool (allow-all-parity-p sh all q 10 (at row 2))))))))
+       (with-ok ((sh (random-shard (vc/MetricL2) 4 600 54321)))
+         (let ((all (mk-mod-filter 1 600 1 (map))) (q (vec 0.0 0.0 0.0 0.0)))
+           (and (with-ok ((h0 (vc/vec-search sh q 600 64 nil nil)) (h1 (vc/vec-search sh q 600 64 nil all)))
+                  (and (fx= (len h0) 600) (hits-bit-eq-p h0 h1)))
+                (check-queries-p 30 0
+                  (lambda ((i i64)) -> (pair (vec f64) i64) (cons (linear-query i 400 500 600 100) (fx+ i 1)))
+                  (lambda ((probe (vec f64))) -> bool (allow-all-parity-p sh all probe 10 16))))))
+       ;; Truncated, negative and FIXMAX query positions must produce VecBadArg.
+       (with-ok ((empty (sidecar (vc/MetricL2) 4)))
+         (let ((raw (cat (bytes-byte 4) "short")))
+           (all-cases-p (list 0 -1 1152921504606846975)
+             (lambda ((qpos i64)) -> bool
+               (match (vc/vec-search-mv-reals empty raw qpos 4 5 16 t)
+                 ((res/Err (vc/VecBadArg)) t) (_ nil))))))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
