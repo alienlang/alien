@@ -663,10 +663,10 @@
   ;; ts with bits as its last set, adding a class table only on the first sight of its bitset.
   (def- intern-set ((ts Tabs) (bits i64-vec)) -> Tabs
     (if (equal (tabs-last ts) bits) ts
-      (let* ((key (set-key-words bits 0 (strbuf-new 32))) (n (tabs-tlen ts)) (off (get-or (tabs-tix ts) key n)))
-        (if (fx< off n)
-          (make-tabs (tabs-sets ts) (tabs-tix ts) n bits off)
-          (make-tabs (cons bits (tabs-sets ts)) (put (tabs-tix ts) key n) (fx+ n 256) bits n)))))
+      (let* ((key (set-key-words bits 0 (strbuf-new 32))) (n (tabs-tlen ts)) (off (get (tabs-tix ts) key)))
+        (if (null off)
+          (make-tabs (cons bits (tabs-sets ts)) (put (tabs-tix ts) key n) (fx+ n 256) bits n)
+          (make-tabs (tabs-sets ts) (tabs-tix ts) n bits off)))))
 
   ;; Appends the class tables of sets to out.
   (def- tables-str ((sets (list i64-vec)) (out !strbuf)) -> str
@@ -851,14 +851,17 @@
         ((or (fx= op (op-save)) (fx= op (op-assert))) (lit-prefix code (fx+ pc 1) (fx+ steps 1) nb out))
         (t (strbuf-to-str out)))))
 
-  ;; Forward program of the total instructions in code with its prefilter, anchoring and literal prefix.
+  ;; A nonempty literal prefix reaches a BYTE before any split or MATCH, so it also gives the only possible first byte.
   (def- forward-prog ((code i64-vec) (ctab str) (total i64) (sets (list i64-vec))) -> Prog
-    (let* ((fs (first-scan code sets (fx- (len ctab) 256) (list 0) (i32-vec-make total 0) (set-new)))
-           (anch (not (anchor-scan code (list 0) (i32-vec-make total 0))))
-           (cnt (if (null fs) 0 (set-count fs 0 0)))
-           (pf (if (or (null fs) (fx= cnt 256) (fx= cnt 1)) "" (set-table fs)))
-           (pf1 (if (and fs (fx= cnt 1)) (set-first fs 0) -1)))
-      (make-prog code ctab total pf pf1 anch (lit-prefix code 0 0 0 (strbuf-new 64)))))
+    (let ((lit (lit-prefix code 0 0 0 (strbuf-new 64)))
+          (anch (not (anchor-scan code (list 0) (i32-vec-make total 0)))))
+      (if (fx> (len lit) 0)
+        (make-prog code ctab total "" (byte lit 0) anch lit)
+        (let* ((fs (first-scan code sets (fx- (len ctab) 256) (list 0) (i32-vec-make total 0) (set-new)))
+               (cnt (if (null fs) 0 (set-count fs 0 0)))
+               (pf (if (or (null fs) (fx= cnt 256) (fx= cnt 1)) "" (set-table fs)))
+               (pf1 (if (and fs (fx= cnt 1)) (set-first fs 0) -1)))
+          (make-prog code ctab total pf pf1 anch lit)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Static AST analysis: pure literals, fixed captures, prefilters

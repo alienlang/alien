@@ -18,6 +18,13 @@
 ;; Helpers
 ;; ---------------------------------------------------------------------------
 
+;; An application's own get-or, with the name and arity of the builtin but serving only "app." keys. This definition
+;; replaces the builtin in every module linked here, so a bare get-or call left in the regex modules raises.
+(def- get-or ((m (map str i64)) (k str) (default i64)) -> i64
+  (if (not (fx= (string-find k "app." 0) 0))
+    (error (cat "regex_test: application get-or called with foreign key " (format-sexp k)))
+    (let ((v (get m k))) (if (null v) default v))))
+
 ;; Compiled pattern p; a pattern the suite expects to be valid raises with its compile error.
 (def- re ((p str)) -> rx/Regex
   (match (rx/regex-compile p)
@@ -592,6 +599,14 @@
   (let* ((pad (th/rep-joined "s time=12ms " 40 ""))
          (lit64 (th/rep-joined "ab-cd]ef" 8 ""))
          (lit65 (cat lit64 "z"))
+         (late-cap "a{54}([0-9]+)[x-z]+")
+         (late-subject (cat (th/rep "q" 300) (th/rep "a" 54) "123xy"))
+         ;; 52 optional letters fill instructions 1..104 but add only one state each, so this stays under the 64-state cap.
+         (late-cap5 (cat "a?b?c?d?e?f?g?h?i?j?k?l?m?n?o?p?q?r?s?t?u?v?w?x?y?z?"
+                         "A?B?C?D?E?F?G?H?I?J?K?L?M?N?O?P?Q?R?S?T?U?V?W?X?Y?Z?([0-9]+)!+"))
+         (late-prog5 (syn late-cap5))
+         (late-subject5 (cat (th/rep "-" 300) "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ123!!"))
+         (shared-prog (sx/compiled-fwd (syn "[ab]x[cd]y[ab]")))
          (long-nl (cat (th/rep-joined "line without equals\n" 30 "") "prefix=ok\n" (th/rep-joined "tail\n" 20 "")))
          (kv-edge (cat (th/rep-joined "user=alice path=/x " 20 "") "id=42 end=")))
     (->> tl
@@ -599,6 +614,18 @@
       (th/ck "pure-lit hyphen/brackets" "2,9" (fg "a-b]c}d" "xxa-b]c}dyy"))
       (th/ck "pure-lit 64B exact" "3,67" (fg lit64 (cat "zzz" lit64 "qqq")))
       (th/ck "pure-lit 65B fallback" "3,68" (fg lit65 (cat "zzz" lit65 "qqq")))
+      (th/ck "parsed exact literal with NUL and high byte" "1,4"
+          (fg "p\\x00\\xff" (cat "qp" (bytes-byte 0) (bytes-byte 255) "r")))
+      (th/ck "one-pass dynamic capture beyond the first two target words" "300,359 354,357"
+          (fg late-cap late-subject))
+      (th/ckb "5th-word pattern compiles to a one-pass automaton"
+          (not (null (dfa/onepass-compile (dfa/dfa-of late-prog5) (sx/prog-m (sx/compiled-fwd late-prog5)) 1))))
+      (th/ck "one-pass dynamic capture past instruction 104 (5th word)" "300,357 352,355"
+          (fg late-cap5 late-subject5))
+      ;; Total table bytes, then the table offsets of the three class instructions.
+      (th/ck "repeated class reuses the table at offset 0" "(512 0 256 0)"
+          (let ((code (sx/prog-code shared-prog)))
+            (str (list (len (sx/prog-ctab shared-prog)) (at code 4) (at code 10) (at code 16)))))
       (th/ck "dot is NOT pure-lit" "0,3" (fg "a.b" "axb"))
       (th/ck "dollar is NOT pure-lit" "1,3" (fg "ab$" "xab"))
       ;; Rare-pair sub-slice + full-prefix verify + exact-start preservation on self-overlapping prefix.
@@ -750,6 +777,45 @@
 ;; DFA of pattern p.
 (def- dfa-pat ((p str)) -> dfa/Dfa
   (dfa/dfa-of (syn p)))
+
+;; Edges of the one-pass state whose row starts at offset row in tab, one per byte of bs: "target row:save mask", or
+;; "." for a dead edge. Mask bit 0 means that no later save is reachable; bits 2 and 3 are the ends of group 1.
+(def- op-edges ((tab i32-vec) (bcls str) (row i64) (bs str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len bs)) (string-join (reverse acc) " ")
+    (let* ((e (at tab (fx+ row (byte bcls (byte bs i)))))
+           (cell (if (fx< e 0) "." (cat (str (fxand e 8191)) ":" (str (fxshr e 13))))))
+      (op-edges tab bcls row bs (fx+ i 1) (cons cell acc)))))
+
+;; Edges of every row of tab over the bytes bs, rows separated by " | ".
+(def- op-rows ((tab i32-vec) (bcls str) (stride i64) (row i64) (bs str) (acc (list str))) -> str
+  (if (fx>= row (len tab)) (string-join (reverse acc) " | ")
+    (op-rows tab bcls stride (fx+ row stride) bs (cons (op-edges tab bcls row bs 0 nil) acc))))
+
+;; Pins the one-pass table of a pattern whose state graph has back edges. The byte classes are digit, "-", "!" and the
+;; rest, so a row has 5 words. State 1 (row 5) follows a digit and is reached again from itself and from state 2;
+;; state 2 (row 10) follows a "-" and is reached again from itself; state 3 (row 15) follows "!" and accepts.
+;; The second check calls the runner directly, since regex-find hides a dead walk by falling back to the VM.
+(def- t-one-pass-rows ((tl th/Tally)) -> th/Tally
+  (let* ((c (syn "(?:([0-9]+)-+)+!"))
+         (op (dfa/onepass-compile (dfa/dfa-of c) (sx/prog-m (sx/compiled-fwd c)) 1)))
+    (if (null op) (th/ck "back-edge pattern compiles to a one-pass automaton" "yes" "no" tl)
+      (let ((mem (dfa/onepass-run op "x12-345--6-!" (i32-vec-make 8 0) 4 4 1 12)))
+        (->> tl
+          (th/ck "one-pass edges to known states hold their row offsets"
+              "5: 5:4 . . . | 5:0 10:8 . . | 5:4 10:0 15:1 . | . . . ."
+              (match op
+                ((dfa/OnePass tab bcls stride _nbc _fcaps _done)
+                 (cat (str stride) ": " (op-rows tab bcls stride 0 "7-!x" nil)))))
+          (th/ck "one-pass walk through known states accepts with its captures" "(1 1 12 9 10)"
+              (str (list (at mem 2) (at mem 4) (at mem 5) (at mem 6) (at mem 7)))))))))
+
+;; Compiles, searches and replaces next to the application's own get-or.
+(def- t-app-get-or ((tl th/Tally)) -> th/Tally
+  (let* ((conf (put (map) "app.group" 2)) (x (re "([a-f]+)=([0-9]+)[a-f]")) (s "--abc=42f") (m (rx/regex-find x s)))
+    (->> tl
+      (th/ck "application get-or picks the group" "6,8 2,5"
+          (if (null m) "-" (cat (span m (get-or conf "app.group" 1)) " " (span m (get-or conf "app.other" 1)))))
+      (th/ck "regex replace next to an application get-or" "--42:abc" (rx/regex-replace x s "$2:$1")))))
 
 ;; True when the first match of re in s spans st to e (nil for no match when st is -1), and match-p agrees.
 (def- span-ok? ((re rx/Regex) (s str) (st i64) (e i64)) -> bool
@@ -1094,6 +1160,8 @@
               (t-redos)
               (t-wasm-stack)
               (t-speed-regress)
+              (t-one-pass-rows)
+              (t-app-get-or)
               (t-review-fallbacks)
               (t-wide-scans)
               (t-dfa-hostile)
