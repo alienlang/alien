@@ -502,7 +502,7 @@
 
 ;; Build the production leaves twice and isolate each probe cache in a child.
 (def- build-and-check! ((alien str) (cc (list str)) (exe str) (dir str) (opt str)) -> i64 (!exec !io !fs-ro)
-  (let* ((src "ext/ml/rt_aln/cpu/simd_v512_fft.als") (obj (cat dir "/fft" opt ".o")) (so (cat dir "/fft" opt ".so")))
+  (let* ((src "ext/ml/rt_aln/cpu/simd/simd_v512_fft.als") (obj (cat dir "/fft" opt ".o")) (so (cat dir "/fft" opt ".so")))
     (checked-run! (cat opt " IR verifier") nil
       (list alien "--file" src "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir" "--out-obj" obj) "backend=freestanding")
     (checked-run! "link kernel library" nil (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)) "")

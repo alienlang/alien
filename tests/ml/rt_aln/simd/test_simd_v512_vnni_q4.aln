@@ -1,6 +1,6 @@
 ;;; tests/ml/rt_aln/parity/test_simd_v512_vnni_q4.aln -- AVX-512 VNNI Q4_0 and Q8_0 kernels against scalar models
 ;;;
-;;; Compiles ext/ml/rt_aln/cpu/simd_v512_vnni_q4.als with --verify-ir at -O1 and -O2, links each object into two shared
+;;; Compiles ext/ml/rt_aln/cpu/simd/simd_v512_vnni_q4.als with --verify-ir at -O1 and -O2, links each object into two shared
 ;;; libraries and loads both. ALIEN_NO_AVX512=1 is set during the first call into the second one, so one process runs the
 ;;; same cases on the AVX-512 VNNI path and on the 128-bit path. Each buffer has its exact size and touches an
 ;;; inaccessible page. Every expected value comes from the scalar decoder below, which reads one weight at a time from the
@@ -953,7 +953,7 @@
          (host (and (cpu-vnni?) (not forced)))
          (build (lambda ((opt str)) -> str
                   (let ((o (cat d "/k" opt ".o")))
-                    (run! (list (sh/getenv-or "ALIEN_BIN" "build/alien") "--file" "ext/ml/rt_aln/cpu/simd_v512_vnni_q4.als"
+                    (run! (list (sh/getenv-or "ALIEN_BIN" "build/alien") "--file" "ext/ml/rt_aln/cpu/simd/simd_v512_vnni_q4.als"
                                 "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir" "--out-obj" o))
                     (print (cat "[PASS] alien-ir-verify accepts the " opt " object"))
                     o)))

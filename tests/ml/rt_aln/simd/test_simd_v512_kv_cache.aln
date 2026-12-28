@@ -804,7 +804,7 @@
     (if (and (not (null args)) (equal (car args) "--oracles"))
       (check-so (nth 1 args) (nth 2 args))
       (let ((alien (sh/getenv-or "ALIEN_BIN" (sh/getenv-or "ALIEN" "build/alien")))
-            (src (sh/getenv-or "ALIEN_V512_KV_SOURCE" "ext/ml/rt_aln/cpu/simd_v512_kv_cache.als")) (linker (sh/which "ld")))
+            (src (sh/getenv-or "ALIEN_V512_KV_SOURCE" "ext/ml/rt_aln/cpu/simd/simd_v512_kv_cache.als")) (linker (sh/which "ld")))
         (cond
           ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP] x86-64 Linux required") 0)
           ((null linker) (print "[SKIP] v512 KV object linking: ld not found") 0)

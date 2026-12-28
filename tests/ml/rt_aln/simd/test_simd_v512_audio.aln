@@ -811,7 +811,7 @@
 (def- profile! ((alien str) (verifier str) (cc (list str)) (dir str) (opt str) (pg i64) (native i64) (bench bool))
     -> i64 (!io !exec !ffi !fs-ro !actors !try)
   (let ((obj (cat dir "/audio.o")) (mir (cat dir "/audio.mir")) (so (cat dir "/audio.so")) (old (saved-env)))
-    (step! (list alien "--file" "ext/ml/rt_aln/cpu/simd_v512_audio.als" "--target" "x86-64-linux"
+    (step! (list alien "--file" "ext/ml/rt_aln/cpu/simd/simd_v512_audio.als" "--target" "x86-64-linux"
                  opt "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" verifier "--out-obj" obj "--emit-mir" mir))
     (step! (list verifier "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" mir "--obj-file" obj))
     (step! (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))

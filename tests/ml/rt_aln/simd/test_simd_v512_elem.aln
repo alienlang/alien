@@ -41,7 +41,7 @@
     (cat (at r 1) (at r 2))))
 
 ;; Source path is public and relative to the repository root.
-(def- source () -> str "ext/ml/rt_aln/cpu/simd_v512_elem.als")
+(def- source () -> str "ext/ml/rt_aln/cpu/simd/simd_v512_elem.als")
 
 ;; Resolves a mandatory symbol from an opened shared object.
 (def- sym ((h i64) (name str)) -> i64 !ffi

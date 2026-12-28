@@ -43,7 +43,7 @@
   (if ok 0 (error (cat "test_simd_v512_tbe: " what))))
 
 ;; Path of the kernel source from the repository root.
-(def- src-path () -> str "ext/ml/rt_aln/cpu/simd_v512_tbe.als")
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v512_tbe.als")
 
 ;; Runs a build step and stops with its output if it fails.
 (def- step! ((label str) (argv (list str))) -> i64 !exec
