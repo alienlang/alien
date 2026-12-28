@@ -1,0 +1,62 @@
+;;; tests/game/native_host/apple_driver_mods/voice_buffers.aln -- Short voices, short buffer lists and wrong buffer counts.
+
+(module apple_driver_mods.voice_buffers
+  (import nh_trace :as nt)
+  (import apple_driver_mods.support :only (Mem Mem-dl Mem-fr wrong same-word words! refused words-ok))
+  (import apple_driver_mods.voice_model :only (channel buffers! filled))
+  (export check-short-voice check-buffer-count)
+
+  (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+  (extern-c trigger "ag_apple_voice_trigger" ((v c-ptr) (n i64) (sfx i64)) -> i64)
+  (extern-c render "ag_apple_voice_render" ((v c-ptr) (n i64) (abl c-ptr) (m i64) (frames i64) (rate f32)) -> i64)
+
+  ;; A short voice or AudioBufferList is refused, and the posted sound stays.
+  (def check-short-voice ((m Mem)) -> bool (!io !ffi)
+    (let* ((v (Mem-fr m)) (abl (ffi-ptr-add v 32)) (go (lambda ((n i64) (k i64)) -> i64 (render v n abl k 300 48000.0))))
+      (words! v 0 (list 7 7 7 7))
+      (words! abl 0 (list 0 0))
+      (and (refused "trigger on 3 bytes" (trigger v 3 4) -1) (refused "trigger on 15 bytes" (trigger v 15 4) -1)
+           (refused "trigger on -1 bytes" (trigger v -1 4) -1)
+           (refused "voice of 3 bytes" (go 3 8) -1) (refused "voice of 15 bytes" (go 15 8) -1) (refused "voice of -16 bytes" (go -16 8) -1)
+           (refused "list of 7 bytes" (go 16 7) -1) (refused "list of -4 bytes" (go 16 -4) -1)
+           (fx= (same-word "posted sound" nil v 0 7) 0) (fx= (nt/nh-get (wrong)) 0))))
+
+  ;; Set the number of channels in the AudioBuffer headers from b on.
+  (def- chans! ((abl int) (b i64) (ns (list i64))) -> i64 !ffi
+    (if (null ns) b (progn (nt/nh-w32! abl b (car ns)) (chans! abl (fx+ b 16) (cdr ns)))))
+
+  ;; Expect a render with this buffer count, these channels per buffer and an AudioBufferList of n bytes to be refused. The
+  ;; posted sound stays, and no channel changes.
+  (def- refused-abl ((m Mem) (what str) (count i64) (ns (list i64)) (n i64)) -> bool (!io !ffi)
+    (let* ((v (Mem-fr m)) (abl (ffi-ptr-add v 32)))
+      (c-memset (Mem-dl m) 66 24576)
+      (buffers! m abl 0 (list 1200 1200 1200 1200))
+      (words! abl 0 (list count 0))
+      (chans! abl 8 ns)
+      (words! v 0 (list 7 7 7 7))
+      (and (refused what (render v 16 abl n 300 48000.0) -1) (words-ok what v 0 (list 7 7 7 7))
+           (words-ok what (channel m 0) 0 (list 1111638594 1111638594)) (words-ok what (channel m 1) 0 (list 1111638594 1111638594)))))
+
+  ;; Render one valid buffer in a 72-byte AudioBufferList. The three headers after it are not valid: two channels, 1200
+  ;; bytes and the address 0xdeadbeef.
+  (def- render-one ((m Mem)) -> i64 !ffi
+    (let ((abl (ffi-ptr-add (Mem-fr m) 32)))
+      (c-memset (Mem-dl m) 66 8192)
+      (buffers! m abl 0 (list 1200))
+      (words! abl 0 (list 1 0))
+      (words! abl 24 (list 2 1200 3735928559 0 2 1200 3735928559 0 2 1200 3735928559 0))
+      (render (Mem-fr m) 16 abl 72 300 48000.0)))
+
+  ;; Only the buffers that mNumberBuffers counts are used, for sound and for silence. A list too short for its count or with
+  ;; interleaved channels is refused. The counts 268435456 and 4294967295 would fit if their size wrapped at 32 bits.
+  (def check-buffer-count ((m Mem)) -> bool (!io !ffi)
+    (let ((v (Mem-fr m)))
+      (and (refused-abl m "two buffers in 24 bytes" 2 (list 1) 24) (refused-abl m "two buffers in 39 bytes" 2 (list 1) 39)
+           (refused-abl m "one buffer in 8 bytes" 1 (list 1) 8) (refused-abl m "268435456 buffers" 268435456 (list 1 1 1 1) 72)
+           (refused-abl m "4294967295 buffers" 4294967295 (list 1 1 1 1) 72)
+           (refused-abl m "interleaved stereo" 1 (list 2) 24) (refused-abl m "interleaved second buffer" 2 (list 1 2) 40)
+           (refused-abl m "buffer of no channels" 1 (list 0) 24)
+           (progn (c-memset v 0 16) (trigger v 16 4) (refused "one buffer of 72 bytes" (render-one m) 1))
+           (filled m 0 (list 1200) (f64/ (f64* 6.283185307179586 600.0) 48000.0) 0 0.7)
+           (progn (c-memset v 0 16) (refused "silent buffer of 72 bytes" (render-one m) 0)) (filled m 0 (list 1200) 0.0 0 0.0))))
+)

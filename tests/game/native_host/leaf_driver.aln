@@ -2,122 +2,13 @@
 ;;; Android game host. Each leaf runs beside a model of the C decision it replaced, over every
 ;;; boundary value and a random stream. Prints `LEAF_OK cases=<n>`, or `MISMATCH <leaf> <case>` and exits 1.
 
-(import nh_trace :as nt)
+(import leaf_driver_mods.support :only (edges))
+(import leaf_driver_mods.sizes :only (check-sizes check-unknown-sizes))
+(import leaf_driver_mods.frames :only (check-frames))
+(import leaf_driver_mods.frame_edges :only (check-list-edges check-frame-edges))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
-(extern-c size-ok "ag_jni_size_ok" ((kind i64) (n i64)) -> i64)
-(extern-c frame-ok "ag_jni_frame_ok" ((out c-ptr) (cap i64) (n i64)) -> i64)
-(extern-c validate-hdr "ag_agdl_validate_hdr" ((dl c-ptr) (n i64) (meta c-ptr) (m i64)) -> i64)
-(extern-c render-ready "ag_agdl_render_ready" ((dl c-ptr) (n i64) (cap i64)) -> i64)
-(extern-c scan-sfx "ag_agdl_scan_sfx" ((dl c-ptr) (n i64)) -> i64)
-
-;; Working memory: +0 input, +8192 output, +16384 scratch.
-(def- at-off ((m int) (o i64)) -> int !ffi (ffi-ptr-add m o))
-
-;; Print one mismatch and return false.
-(def- miss ((leaf str) (vals (list i64))) -> bool !io
-  (progn (print (cat "MISMATCH " leaf " " (str vals))) nil))
-
-;; Interesting lengths around every limit of the host.
-(def- edges () -> (list i64)
-  (list -2147483648 -7 -6 -1 0 1 2 15 16 17 39 40 41 44 63 64 65 127 128 129 2319 2320 2321 8191 8192 8193
-        16383 16384 16385 524284 524287 524288 524289 524292 2147483647))
-
-;; The former C length tests, by kind.
-(def- ref-size ((kind i64) (n i64)) -> i64
-  (cond ((fx= kind 0) (if (or (fx< n 40) (fx> n 524288)) 0 1))
-        ((fx= kind 1) (if (or (fx< n 64) (fx> n 128)) 0 1))
-        ((fx= kind 2) (if (or (fx< n 16) (fx> n 2320)) 0 1))
-        (t (if (or (fx< n 64) (fx> n 16384)) 0 1))))
-
-;; Check one length against all four kinds.
-(def- size-all ((kind i64) (n i64)) -> bool (!io !ffi)
-  (cond ((fx= kind 4) t)
-        ((fx= (size-ok kind n) (ref-size kind n)) (size-all (fx+ kind 1) n))
-        (t (miss "size" (list kind n)))))
-
-;; Check every edge length, then i random ones.
-(def- check-sizes ((es (list i64)) (i i64) (seed i64)) -> bool (!io !ffi)
-  (cond ((not (null es)) (and (size-all 0 (car es)) (check-sizes (cdr es) i seed)))
-        ((fx= i 0) t)
-        (t (and (size-all 0 (fx- (fxand seed 1048575) 1000)) (check-sizes nil (fx- i 1) (nt/nh-rnd seed))))))
-
-;; Write the four header words that decide acceptance, each wrong in some cases.
-(def- frame-hdr! ((m int) (seed i64) (n i64)) -> i64 !ffi
-  (progn
-    (nt/nh-w32! m 0 (if (fx= (fxmod (fxshr seed 3) 11) 0) 1279543104 1279543105))
-    (nt/nh-w32! m 4 (cond ((fx= (fxmod (fxshr seed 5) 13) 0) 2) ((fx= (fxmod (fxshr seed 5) 13) 1) 65537) (t 1)))
-    (nt/nh-w32! m 8 5)
-    (nt/nh-w32! m 12 (nt/nh-pick (fxshr seed 4) (list n n n (fx- n 4) (fx+ n 4) 40)))
-    (nt/nh-w32! m 16 360)
-    (nt/nh-w32! m 20 640)
-    0))
-
-;; Header validation result for an n-byte list, worked out from the header words alone.
-(def- ref-hdr ((m int) (n i64)) -> i64 !ffi
-  (let ((total (ffi-read-u32 m 12)))
-    (cond ((or (fx< n 40) (fx> n 524288)) -1)
-          ((not (and (fx= (ffi-read-u32 m 0) 1279543105) (fx= (ffi-read-u32 m 4) 1))) -2)
-          ((or (fx< total 40) (fx> total n) (not (fx= (fxmod total 4) 0))) -3)
-          (t 0))))
-
-;; Compare header validation and both rendered-frame checks with the header words of one frame. A frame
-;; is ready when it fits the capacity, its header is valid and its declared total is its length.
-(def- check-frames ((m int) (i i64) (seed i64)) -> bool (!io !ffi)
-  (if (fx= i 0)
-    t
-    (let* ((cap (nt/nh-pick seed (list 40 44 64 4096 8192 8192 16384)))
-           (n (if (fx= (fxand seed 1) 0) (nt/nh-pick (fxshr seed 9) (edges)) (fx* 4 (fxand (fxshr seed 11) 2047))))
-           (_ (frame-hdr! m seed n))
-           (hdr (ref-hdr m n))
-           (want (if (and (fx<= n cap) (fx= hdr 0) (fx= (ffi-read-u32 m 12) n)) 1 0)))
-      (if (and (fx= (validate-hdr m n (at-off m 16384) 16) hdr) (fx= (frame-ok m cap n) want) (fx= (render-ready m n cap) want))
-        (check-frames m (fx- i 1) (nt/nh-rnd seed))
-        (miss "frame" (list cap n hdr want))))))
-
-;; A list that declares one to four bytes more than it holds is an error, and is valid once those bytes are
-;; there. The scanner must refuse four missing bytes too. A frame is ready in a buffer larger than the frame.
-(def- check-list-edges ((m int)) -> bool (!io !ffi)
-  (nt/nh-w32! m 0 1279543105)
-  (nt/nh-w32! m 4 1)
-  (nt/nh-w32! m 8 1)
-  (nt/nh-w32! m 12 44)
-  (let* ((meta (at-off m 16384))
-         (past-end (validate-hdr m 40 meta 16))
-         (short3 (validate-hdr m 41 meta 16))
-         (short2 (validate-hdr m 42 meta 16))
-         (short1 (validate-hdr m 43 meta 16))
-         (scanned (if (fx= past-end -3) (scan-sfx m 40) past-end))
-         (whole (validate-hdr m 44 meta 16)))
-    (nt/nh-w32! m 12 40)
-    (let ((roomy (render-ready m 40 44)) (roomiest (render-ready m 40 524288)))
-      (or (and (fx= past-end -3) (fx= short3 -3) (fx= short2 -3) (fx= short1 -3)
-               (fx= scanned -3) (fx= whole 0) (fx= roomy 1) (fx= roomiest 1))
-          (miss "list edges" (list past-end short3 short2 short1 scanned whole roomy roomiest))))))
-
-;; Check both sides of the size limit, a null slice, and an otherwise valid frame with flags set.
-(def- check-frame-edges ((m int)) -> bool (!io !ffi)
-  (nt/nh-w32! m 0 1279543105)
-  (nt/nh-w32! m 4 1)
-  (nt/nh-w32! m 12 524288)
-  (let ((at-limit (frame-ok m 524292 524288)))
-    (nt/nh-w32! m 12 524292)
-    (let ((over-limit (frame-ok m 524292 524292))
-          (null-frame (frame-ok 0 40 40)))
-      (nt/nh-w32! m 4 65537)
-      (nt/nh-w32! m 12 40)
-      (let ((with-flags (frame-ok m 40 40)))
-        (or (and (fx= at-limit 1) (fx= over-limit 0) (fx= null-frame 0) (fx= with-flags 0))
-            (miss "frame edges" (list at-limit over-limit null-frame with-flags)))))))
-
-(def- check-unknown-sizes () -> bool (!io !ffi)
-  (let ((below (size-ok -1 64)) (above (size-ok 4 64)))
-    (or (and (fx= below 0) (fx= above 0)) (miss "unknown size kinds" (list below above)))))
-
-;; First offset from i whose byte is not the 0xA5 fill, or n.
-(def- fill-end ((p int) (i i64) (n i64)) -> i64 !ffi
-  (if (or (fx>= i n) (not (fx= (ffi-read-u8 p i) 165))) i (fill-end p (fx+ i 1) n)))
 
 ;; Run every family, then print the case count.
 (def main () -> i64 (!io !ffi)

@@ -1,0 +1,36 @@
+;;; tests/game/native_host/apple_driver_mods/voice_blocks.aln -- Sounds played in consecutive blocks over many channel layouts and rates.
+
+(module apple_driver_mods.voice_blocks
+  (import apple_driver_mods.support :only (Mem Mem-dl Mem-fr miss refused))
+  (import apple_driver_mods.voice_model :only (tone play filled))
+  (export layouts check-channels check-tone)
+
+  (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+  (extern-c trigger "ag_apple_voice_trigger" ((v c-ptr) (n i64) (sfx i64)) -> i64)
+
+  ;; Channels of a 300-frame block: each one in turn is the shortest, empty or without memory, or longer than the block.
+  (def layouts () -> (list (list i64))
+    (list (list 40 1200 800) (list 1200 40 0) (list -1 1200 43) (list 0 1200 -1) (list -1 -1 -1) (list 400 2000 1200)))
+
+  ;; Render a block for each layout. Each block goes on where the last one ended, whatever its channels took.
+  (def check-channels ((m Mem) (ls (list (list i64))) (step f64) (k i64) (env f64)) -> bool (!io !ffi)
+    (or (null ls)
+        (progn (c-memset (Mem-dl m) 66 24576)
+               (and (refused "channel block" (play m (car ls) 300 48000.0) (if (f64> env 0.0) 1 0))
+                    (filled m 0 (car ls) step k env)
+                    (check-channels m (cdr ls) step (fx+ k 300) (f64* env 0.7865523))))))
+
+  ;; Play one sound in blocks on a fresh voice until it is silent. Sounds above 32 play as 32.
+  (def check-tone ((m Mem) (sfx i64) (rate f64)) -> bool (!io !ffi)
+    (let ((v (Mem-fr m)) (out (Mem-dl m))
+          (step (f64/ (f64* 6.283185307179586 (f64 (fx+ 220 (fx* 95 (if (fx> sfx 32) 32 sfx))))) (if (f64< rate 8000.0) 8000.0 rate))))
+      (c-memset v 0 16)
+      (trigger v 16 sfx)
+      (let* ((r1 (play m (list 1200) 300 rate)) (cue (ffi-read-u32 v 0)) (e1 (tone out 0 300 step 0 0.7))
+             (_ (c-memset out 165 4096)) (r2 (play m (list 800) 500 rate)) (e2 (tone out 0 200 step 300 e1)) (guard (ffi-read-u32 out 800))
+             (r3 (play m (list 400) 100 rate)) (e3 (tone out 0 100 step 800 (f64* e2 0.7865919)))
+             (r4 (play m (list 0) 9000 rate)) (_ (c-memset out 165 4096)) (r5 (play m (list 400) 100 rate)))
+        (or (and (fx= r1 1) (fx= cue 0) (fx= r2 1) (fx= guard 2779096485) (fx= r3 1) (f64> e3 0.0) (fx= r4 1) (fx= r5 0)
+                 (fx= (ffi-read-u32 out 0) 0) (fx= (ffi-read-u32 out 396) 0) (fx= (ffi-read-u32 out 400) 2779096485))
+            (progn (miss "voice blocks" (list sfx r1 cue r2 guard r3 r4 r5) e3 0.0) nil)))))
+)

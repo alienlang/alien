@@ -1,0 +1,18 @@
+;;; tests/game/native_host/apple_driver_mods/voice_run.aln -- Every voice check in order, on one voice.
+
+(module apple_driver_mods.voice_run
+  (import apple_driver_mods.support :only (Mem Mem-fr refused))
+  (import apple_driver_mods.voice_blocks :only (layouts check-channels check-tone))
+  (import apple_driver_mods.voice_buffers :only (check-short-voice check-buffer-count))
+  (export check-voice)
+
+  (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+  (extern-c trigger "ag_apple_voice_trigger" ((v c-ptr) (n i64) (sfx i64)) -> i64)
+
+  ;; A voice stays silent before its first sound and after sound 0. Sound 4 is 600 Hz.
+  (def check-voice ((m Mem)) -> bool (!io !ffi)
+    (let ((v (Mem-fr m)))
+      (and (check-short-voice m) (check-buffer-count m) (progn (c-memset v 0 16) (refused "sound 0" (trigger v 16 0) 0)) (check-channels m (layouts) 0.0 0 0.0)
+           (refused "sound 4" (trigger v 16 4) 1) (check-channels m (layouts) (f64/ (f64* 6.283185307179586 600.0) 48000.0) 0 0.7)
+           (check-tone m 1 44100.0) (check-tone m 32 48000.0) (check-tone m 200 48000.0) (check-tone m 9 100.0))))
+)

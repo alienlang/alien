@@ -1,0 +1,15 @@
+;;; tests/game/e2e_mods/html_vm_scenarios_no_core.aln -- Pages loaded without a web core.
+
+(module e2e_mods.html_vm_scenarios_no_core
+  (import game_bridge :as b)
+  (import e2e_mods.html_vm_mods.steps :only (sc-wrap))
+  (export no-core-scenarios no-core-pages)
+
+  ;; Load each page without a web core and report the text of its status element.
+  (def no-core-scenarios ((pages (list (list str)))) -> (list any) (if (null pages) nil (cons (sc-wrap (car (car pages)) (b/jmap (list (cons "noCore" (b/jt)))) (list
+              (b/s-call "stEl" (list "h" "el") (list (car (cdr (car pages))))) (b/s-out "st" (b/rp (list "stEl" "textContent"))))) (no-core-scenarios (cdr pages)))))
+
+  ;; Script variable and status element of every page that must name a missing web core.
+  (def no-core-pages () -> (list (list str)) (list (list "h3Body" "status-text") (list "adBody" "status-text") (list "vsBody" "status-text") (list "stBody" "status-pill")
+          (list "prBody" "status-text") (list "tdBody" "statusText") (list "remBody" "agmpStatus")))
+)

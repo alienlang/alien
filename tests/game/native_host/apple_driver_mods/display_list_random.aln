@@ -1,0 +1,39 @@
+;;; tests/game/native_host/apple_driver_mods/display_list_random.aln -- Random display lists on several screens, some of them cut.
+
+(module apple_driver_mods.display_list_random
+  (import nh_trace :as nt)
+  (import apple_driver_mods.support :only (Mem Mem-dl))
+  (import apple_driver_mods.frame_model :only (size-of check))
+  (import apple_driver_mods.display_list_words :only (header! bits))
+  (export check-random)
+
+  ;; Random operand: mostly on the screen, sometimes far outside, tiny or not finite.
+  (def- operand ((m Mem) (s i64)) -> i64 !ffi
+    (if (fx= (fxmod (fxshr s 9) 23) 0) (nt/nh-pick (fxshr s 4) (list 0 2147483648 2143289344 2139095040 4286578688 1167867904 3315351552 897988541))
+      (bits m (f64- (f64/ (f64 (fxand (fxshr s 8) 65535)) 64.0) 100.0))))
+
+  ;; Append random operands, with a random color where the command has one.
+  (def- operands! ((m Mem) (off i64) (i i64) (n i64) (color i64) (s i64)) -> i64 !ffi
+    (if (fx= i n) s
+      (progn
+        (nt/nh-w32! (Mem-dl m) off (if (fx= i color) (if (fx= (fxand (fxshr s 11) 1) 0) (fxor s 255) s) (operand m s)))
+        (operands! m (fx+ off 4) (fx+ i 1) n color (nt/nh-rnd s)))))
+
+  ;; Append k random commands. Returns the end and the next seed.
+  (def- random! ((m Mem) (off i64) (k i64) (s0 i64)) -> (pair i64 i64) !ffi
+    (if (fx= k 0) (cons off s0)
+      (let* ((op (fx+ 1 (fxmod (fxshr s0 9) 12))) (s1 (nt/nh-rnd s0)) (b (nt/nh-pick s1 (list 0 0 1 5 16 65535 (fxand (fxshr s1 8) 127))))
+             (hdr (fx+ op (fx+ (fx* 256 (fxand (fxshr s1 14) 255)) (fx* 65536 (if (fx= op 6) (fxand b 127) b)))))
+             (n (size-of hdr)))
+        (nt/nh-w32! (Mem-dl m) off hdr)
+        (random! m (fx+ off n) (fx- k 1)
+                 (operands! m (fx+ off 4) 1 (fxshr n 2) (nth op (list 0 1 5 4 6 7 0 1 5 0 0 0 1)) (nt/nh-rnd s1))))))
+
+  ;; Check i random lists on several screens. One in four is cut.
+  (def check-random ((m Mem) (i i64) (s i64)) -> bool (!io !ffi)
+    (or (fx= i 0)
+        (let* ((r (random! m 40 (fxand (fxshr s 8) 31) s)) (s2 (nt/nh-rnd (cdr r)))
+               (n (fx- (car r) (if (fx= (fxand (fxshr s2 8) 3) 0) (fx* 4 (fxand (fxshr s2 12) 7)) 0))) (n2 (if (fx< n 40) 40 n)))
+          (header! m n2 (nt/nh-pick s2 (list 40 40 3 4294967295)) (nt/nh-pick (fxshr s2 5) (list 390 390 360 8192 8193 0)) (nt/nh-pick (fxshr s2 8) (list 844 640 1 9000)))
+          (and (check m n2) (check-random m (fx- i 1) (nt/nh-rnd s2))))))
+)

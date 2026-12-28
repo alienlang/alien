@@ -1,0 +1,42 @@
+;;; tests/game/native_host/apple_driver_mods/voice_model.aln -- Reference tone, channel memory and block rendering of the synth voice.
+
+(module apple_driver_mods.voice_model
+  (import apple_driver_mods.support :only (Mem Mem-dl Mem-fr fabs miss words! refused))
+  (export tone channel buffers! play filled)
+
+  (extern-c c-sin "sin" ((x f64)) -> f64)
+  (extern-c render "ag_apple_voice_render" ((v c-ptr) (n i64) (abl c-ptr) (m i64) (frames i64) (rate f32)) -> i64)
+
+  ;; Compare n samples from i with a voice of this step, and return the envelope after them, or -1.
+  (def tone ((out int) (i i64) (n i64) (step f64) (k i64) (env f64)) -> f64 (!io !ffi)
+    (if (fx= i n) env
+      (let ((ph (f64* step (f64 (fx+ k 1)))))
+        (if (f64< (fabs (f64- (ffi-read-f32 out (fx* i 4)) (f64* (f64* (c-sin (f64+ ph (f64* 0.45 (c-sin (f64* ph 2.0))))) env) 0.18))) 2e-05)
+          (tone out (fx+ i 1) n step (fx+ k 1) (f64* env 0.9992))
+          (progn (miss "voice" (list i k) (ffi-read-f32 out (fx* i 4)) 0.0) -1.0)))))
+
+  ;; Sample memory of channel c: 8192 bytes of the list memory.
+  (def channel ((m Mem) (c i64)) -> int !ffi (ffi-ptr-add (Mem-dl m) (fx* c 8192)))
+
+  ;; Write the AudioBuffer of channel c and the ones after it. A byte size of -1 is a channel without memory.
+  (def buffers! ((m Mem) (abl int) (c i64) (sizes (list i64))) -> i64 !ffi
+    (if (null sizes) c
+      (let ((b (ffi-ptr-add abl (fx+ 8 (fx* 16 c)))) (gone (fx< (car sizes) 0)))
+        (words! b 0 (list 1 (if gone 1200 (car sizes))))
+        (ffi-write-i64 b 8 (if gone 0 (channel m c)))
+        (buffers! m abl (fx+ c 1) (cdr sizes)))))
+
+  ;; Render a block into channels of these byte sizes. The voice and the AudioBufferList use the frame memory.
+  (def play ((m Mem) (sizes (list i64)) (frames i64) (rate f64)) -> i64 !ffi
+    (let* ((abl (ffi-ptr-add (Mem-fr m) 32)) (n (buffers! m abl 0 sizes)))
+      (words! abl 0 (list n 0))
+      (render (Mem-fr m) 16 abl (fx+ 8 (fx* 16 n)) frames rate)))
+
+  ;; Check that channel c and the ones after it hold the block up to their own lengths, and nothing more.
+  (def filled ((m Mem) (c i64) (sizes (list i64)) (step f64) (k i64) (env f64)) -> bool (!io !ffi)
+    (or (null sizes)
+        (let* ((own (fxshr (car sizes) 2)) (n (cond ((fx< own 0) 0) ((fx> own 300) 300) (t own))))
+          (and (f64> (tone (channel m c) 0 n step k env) -1.0)
+               (refused "past the channel" (ffi-read-u32 (channel m c) (fx* n 4)) 1111638594)
+               (filled m (fx+ c 1) (cdr sizes) step k env)))))
+)
