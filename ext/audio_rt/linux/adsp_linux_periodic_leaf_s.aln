@@ -4,6 +4,40 @@
 (struct-layout adsp_periodic_sample_t
   (release_ns u64) (start_ns u64) (finish_ns u64) (deadline_ns u64) (cpu_ns u64) (rc u32))
 
+(struct-layout periodic_timespec
+  (tv_sec i64) (tv_nsec i64))
+
+(struct-layout periodic_clocks
+  (start_sec i64) (start_nsec i64)
+  (finish_sec i64) (finish_nsec i64)
+  (cpu_start_sec i64) (cpu_start_nsec i64)
+  (cpu_finish_sec i64) (cpu_finish_nsec i64))
+
+;; The schedule, summary and selection stack cross the existing uint64_t array ABI.
+(struct-layout periodic_schedule
+  (release_ns u64) (step_ns u64) (step_rem u64) (denominator u64) (remainder u64))
+
+(struct-layout periodic_summary
+  (min_exec_ns u64) (p50_exec_ns u64) (p99_exec_ns u64) (max_exec_ns u64)
+  (max_wake_jitter_ns u64) (total_cpu_ns u64) (missed_deadlines u64) (callback_errors u64))
+
+(struct-layout periodic_select_frame (lo u64) (hi u64) (rank u64))
+
+(struct-layout periodic_audio
+  (status i32) (used_sched_fifo i32) (sched_policy i32) (periods_completed u32)
+  (rt_minflt i64) (rt_majflt i64) (peak_bits u32) (output_fnv1a u64))
+
+(struct-layout periodic_producer (pushed u32) (full u32) (errors u32))
+
+;; Mirror the public Linux result layout, with the float peak carried as raw bits.
+(struct-layout periodic_report
+  (status i32) (used_sched_fifo i32) (sched_policy i32) (interposer_active i32)
+  (periods_completed u32) (callback_errors u32) (missed_deadlines u32)
+  (producer_pushed u32) (producer_full u32) (producer_errors u32) (final_position u32)
+  (min_exec_ns u64) (p50_exec_ns u64) (p99_exec_ns u64) (max_exec_ns u64)
+  (max_wake_jitter_ns u64) (total_cpu_ns u64) (rt_minflt i64) (rt_majflt i64)
+  (max_abs_output u32) (output_fnv1a u64))
+
 ;; Reject empty dimensions before the caller queries the kernel's frame limit.
 (def adsp_s_periodic_validate_cfg ((rate i64) (frames i64) (periods i64)) -> i64
   (return (if (or (= rate 0) (= frames 0) (= periods 0)) -2 0)))
@@ -23,10 +57,10 @@
 
 ;; Split an unsigned absolute release into seconds and nanoseconds for clock_nanosleep.
 (def adsp_s_periodic_to_timespec ((ns i64) (ts (slice u8 mut))) -> i64
-  (if (or (slice-null? ts) (< (len ts) 16)) (return -1))
+  (if (or (slice-null? ts) (< (len ts) (sizeof periodic_timespec))) (return -1))
   (let ((seconds i64 (udiv ns 1000000000)))
-    (put-u64! ts 0 seconds)
-    (put-u64! ts 8 (- ns (* seconds 1000000000)))
+    (field-put! periodic_timespec tv_sec ts 0 seconds)
+    (field-put! periodic_timespec tv_nsec ts 0 (- ns (* seconds 1000000000)))
     (return 0)))
 
 ;; Count faults between the two Linux RUSAGE_THREAD snapshots.
@@ -45,13 +79,16 @@
 ;; Record monotonic start/finish and elapsed thread CPU time after the callback.
 (def adsp_s_periodic_record ((sample (slice u8 mut)) (clocks (slice u8)) (release i64) (deadline i64) (rc i64)) -> i64
   (if (or (slice-null? sample) (< (len sample) (sizeof adsp_periodic_sample_t))
-          (slice-null? clocks) (< (len clocks) 64))
+          (slice-null? clocks) (< (len clocks) (sizeof periodic_clocks)))
     (return -1))
-  ;; Fixed-offset loads share the clock block's length guard.
-  (let* ((start i64 (+ (* (load-u64 clocks 0) 1000000000) (load-u64 clocks 8)))
-         (finish i64 (+ (* (load-u64 clocks 16) 1000000000) (load-u64 clocks 24)))
-         (cpu_start i64 (+ (* (load-u64 clocks 32) 1000000000) (load-u64 clocks 40)))
-         (cpu_finish i64 (+ (* (load-u64 clocks 48) 1000000000) (load-u64 clocks 56))))
+  (let* ((start i64 (+ (* (field-get periodic_clocks start_sec clocks 0) 1000000000)
+                       (field-get periodic_clocks start_nsec clocks 0)))
+         (finish i64 (+ (* (field-get periodic_clocks finish_sec clocks 0) 1000000000)
+                        (field-get periodic_clocks finish_nsec clocks 0)))
+         (cpu_start i64 (+ (* (field-get periodic_clocks cpu_start_sec clocks 0) 1000000000)
+                           (field-get periodic_clocks cpu_start_nsec clocks 0)))
+         (cpu_finish i64 (+ (* (field-get periodic_clocks cpu_finish_sec clocks 0) 1000000000)
+                            (field-get periodic_clocks cpu_finish_nsec clocks 0))))
     (field-put! adsp_periodic_sample_t release_ns sample 0 release)
     (field-put! adsp_periodic_sample_t start_ns sample 0 start)
     (field-put! adsp_periodic_sample_t finish_ns sample 0 finish)
@@ -83,39 +120,52 @@
       (ptr-put-u64! out_ns 0 q)
       (return 0))))
 
-;; Validate cumulative span for `periods`, compute `base_ns` and O(1) incremental step
-;; `out_sched[0..4] = [cur_ns, step_q, step_r, denom, rem=0]`; returns 0 or -21.
+;; Validate the cumulative span and initialize the schedule for O(1) advancement.
+;; Returns 0 on success or -21 for an invalid span.
 (def adsp_s_sh_periodic_base_ns ((sr i64) (frames i64) (periods i64) (p_ns_ov i64) (now_ns i64) (out_sched (ptr u64 mut))) -> i64
   (if (ptr-null? out_sched) (return -21))
   (if (!= (call-leaf adsp_s_sh_period_off sr frames p_ns_ov 1 out_sched) 0) (return -21))
-  (let ((q1 i64 (ptr-load-u64 out_sched 0)))
+  (let ((q1 i64 (ptr-load-u64 out_sched (/ (offsetof periodic_schedule release_ns) 8))))
     (if (!= (call-leaf adsp_s_sh_period_off sr frames p_ns_ov (+ periods 1) out_sched) 0) (return -21))
     (let* ((first i64 (if (= q1 0) 1 q1))
-           (total i64 (ptr-load-u64 out_sched 0))
+           (total i64 (ptr-load-u64 out_sched (/ (offsetof periodic_schedule release_ns) 8)))
            (denom i64 (if (> p_ns_ov 0) 1 sr))
            (rem1 i64 (if (> p_ns_ov 0) 0 (- (* frames 1000000000) (* q1 sr)))))
       (if (or (u> first (- -1 total)) (u> now_ns (- -1 (+ first total)))) (return -21))
-      (ptr-put-u64! out_sched 0 (+ now_ns first))
-      (ptr-put-u64! out_sched 1 q1)
-      (ptr-put-u64! out_sched 2 rem1)
-      (ptr-put-u64! out_sched 3 denom)
-      (ptr-put-u64! out_sched 4 0)
+      (ptr-put-u64! out_sched (/ (offsetof periodic_schedule release_ns) 8) (+ now_ns first))
+      (ptr-put-u64! out_sched (/ (offsetof periodic_schedule step_ns) 8) q1)
+      (ptr-put-u64! out_sched (/ (offsetof periodic_schedule step_rem) 8) rem1)
+      (ptr-put-u64! out_sched (/ (offsetof periodic_schedule denominator) 8) denom)
+      (ptr-put-u64! out_sched (/ (offsetof periodic_schedule remainder) 8) 0)
       (return 0))))
 
-;; Advance O(1) incremental schedule `sched[0..4] = [cur_ns, step_q, step_r, denom, rem]` by one period;
-;; updates `sched[0]` and `sched[4]` in place and returns the new `deadline_ns` (prior `sched[0]` is `release_ns`).
+;; Advance the release and remainder in O(1) and return the next release as this period's deadline.
 (def adsp_s_sh_periodic_step ((sched (ptr u64 mut))) -> i64
   (if (ptr-null? sched) (return 0))
-  (let* ((cur i64 (ptr-load-u64 sched 0))
-         (q i64 (ptr-load-u64 sched 1))
-         (r i64 (ptr-load-u64 sched 2))
-         (d i64 (ptr-load-u64 sched 3))
-         (rem i64 (+ (ptr-load-u64 sched 4) r))
+  (let* ((cur i64 (ptr-load-u64 sched (/ (offsetof periodic_schedule release_ns) 8)))
+         (q i64 (ptr-load-u64 sched (/ (offsetof periodic_schedule step_ns) 8)))
+         (r i64 (ptr-load-u64 sched (/ (offsetof periodic_schedule step_rem) 8)))
+         (d i64 (ptr-load-u64 sched (/ (offsetof periodic_schedule denominator) 8)))
+         (rem i64 (+ (ptr-load-u64 sched (/ (offsetof periodic_schedule remainder) 8)) r))
          (dl i64 (+ cur q)))
     (if (u>= rem d) (progn (set! rem (- rem d)) (set! dl (+ dl 1))))
-    (ptr-put-u64! sched 0 dl)
-    (ptr-put-u64! sched 4 rem)
+    (ptr-put-u64! sched (/ (offsetof periodic_schedule release_ns) 8) dl)
+    (ptr-put-u64! sched (/ (offsetof periodic_schedule remainder) 8) rem)
     (return dl)))
+
+;; Prepare the absolute wake time and return the release and deadline for this period.
+(def adsp_s_periodic_next ((sched (ptr u64 mut)) (target (slice u8 mut))) -> (values i64 i64)
+  (let* ((release i64 (ptr-load-u64 sched (/ (offsetof periodic_schedule release_ns) 8)))
+         (deadline i64 (call-leaf adsp_s_sh_periodic_step sched)))
+    (call-leaf adsp_s_periodic_to_timespec release target)
+    (return (values release deadline))))
+
+;; Reduce the successful RUSAGE_THREAD snapshots to fault deltas.
+(def adsp_s_periodic_faults ((audio (ptr periodic_audio mut)) (min_before i64) (min_after i64)
+                           (maj_before i64) (maj_after i64)) -> i64
+  (field-put! periodic_audio rt_minflt audio (call-leaf adsp_s_periodic_fault_delta min_before min_after))
+  (field-put! periodic_audio rt_majflt audio (call-leaf adsp_s_periodic_fault_delta maj_before maj_after))
+  (return 0))
 
 ;; Insertion sort unsigned u64 subarray `a[lo..hi)` in place (used for small BFPRT base cases and groups of 5).
 (def- insert-sort-u64 ((a (ptr u64 mut)) (lo i64) (hi i64)) -> i64
@@ -152,17 +202,17 @@
                 (ptr-put-u64! a med_i tmp))
               (set! g (+ g 1))
               (set! pos (+ pos 5)))
-            (ptr-put-u64! stk sp lo)
-            (ptr-put-u64! stk (+ sp 1) hi)
-            (ptr-put-u64! stk (+ sp 2) k)
-            (set! sp (+ sp 3))
+            (ptr-put-u64! stk (+ sp (/ (offsetof periodic_select_frame lo) 8)) lo)
+            (ptr-put-u64! stk (+ sp (/ (offsetof periodic_select_frame hi) 8)) hi)
+            (ptr-put-u64! stk (+ sp (/ (offsetof periodic_select_frame rank) 8)) k)
+            (set! sp (+ sp (/ (sizeof periodic_select_frame) 8)))
             (set! hi (+ lo g))
             (set! k (+ lo (shr g 1)))))
         (progn
-          (set! sp (- sp 3))
-          (set! lo (ptr-load-u64 stk sp))
-          (set! hi (ptr-load-u64 stk (+ sp 1)))
-          (set! k (ptr-load-u64 stk (+ sp 2)))
+          (set! sp (- sp (/ (sizeof periodic_select_frame) 8)))
+          (set! lo (ptr-load-u64 stk (+ sp (/ (offsetof periodic_select_frame lo) 8))))
+          (set! hi (ptr-load-u64 stk (+ sp (/ (offsetof periodic_select_frame hi) 8))))
+          (set! k (ptr-load-u64 stk (+ sp (/ (offsetof periodic_select_frame rank) 8))))
           (let ((lt i64 lo) (i i64 lo) (gt i64 (- hi 1)))
             (while (<= i gt)
               (let ((v i64 (ptr-load-u64 a i)))
@@ -192,7 +242,7 @@
 ;; min, p50, p99, max, max wake jitter, total CPU, missed deadlines and callback errors.
 (def adsp_s_sh_periodic_stats ((samples (slice u8)) (done i64) (execs (ptr u64 mut)) (out_sum (ptr u64 mut)) (stk (ptr u64 mut))) -> i64
   (if (or (ptr-null? out_sum) (< done 0) (> done 4294967295) (< (len samples) (* done (sizeof adsp_periodic_sample_t)))) (return -1))
-  (let ((k i64 0)) (while (< k 8) (ptr-put-u64! out_sum k 0) (set! k (+ k 1))))
+  (let ((k i64 0)) (while (< k (/ (sizeof periodic_summary) 8)) (ptr-put-u64! out_sum k 0) (set! k (+ k 1))))
   (if (= done 0) (return 0))
   (if (or (slice-null? samples) (ptr-null? execs) (ptr-null? stk)) (return -1))
   (let ((p i64 0) (tot_cpu i64 0) (max_jit i64 0) (min_ex i64 -1) (max_ex i64 0)
@@ -219,12 +269,73 @@
            (p99_i i64 (umulh (shr (* done 99) 2) 737869762948382065))
            (p50_v i64 (call-leaf select-kth-u64 execs 0 done p50_i stk))
            (p99_v i64 (if (= p99_i p50_i) p50_v (call-leaf select-kth-u64 execs p50_i done p99_i stk))))
-      (ptr-put-u64! out_sum 0 min_ex)
-      (ptr-put-u64! out_sum 1 p50_v)
-      (ptr-put-u64! out_sum 2 p99_v)
-      (ptr-put-u64! out_sum 3 max_ex)
-      (ptr-put-u64! out_sum 4 max_jit)
-      (ptr-put-u64! out_sum 5 tot_cpu)
-      (ptr-put-u64! out_sum 6 missed)
-      (ptr-put-u64! out_sum 7 errors)
+      (ptr-put-u64! out_sum (/ (offsetof periodic_summary min_exec_ns) 8) min_ex)
+      (ptr-put-u64! out_sum (/ (offsetof periodic_summary p50_exec_ns) 8) p50_v)
+      (ptr-put-u64! out_sum (/ (offsetof periodic_summary p99_exec_ns) 8) p99_v)
+      (ptr-put-u64! out_sum (/ (offsetof periodic_summary max_exec_ns) 8) max_ex)
+      (ptr-put-u64! out_sum (/ (offsetof periodic_summary max_wake_jitter_ns) 8) max_jit)
+      (ptr-put-u64! out_sum (/ (offsetof periodic_summary total_cpu_ns) 8) tot_cpu)
+      (ptr-put-u64! out_sum (/ (offsetof periodic_summary missed_deadlines) 8) missed)
+      (ptr-put-u64! out_sum (/ (offsetof periodic_summary callback_errors) 8) errors)
       (return 0))))
+
+;; Count one kernel push attempt. The producer retries a full ring and stops on other errors.
+(def adsp_s_periodic_push_result ((counts (ptr periodic_producer mut)) (rc i64)) -> i64
+  (cond
+    ((= rc 0)
+      (field-put! periodic_producer pushed counts (+ (field-get periodic_producer pushed counts) 1))
+      (return 0))
+    ((= rc -3)
+      (field-put! periodic_producer full counts (bit-and (+ (field-get periodic_producer full counts) 1) 4294967295))
+      (return 0))
+    (t
+      (field-put! periodic_producer errors counts 1)
+      (return -1))))
+
+;; Publish joined producer counters even if the audio thread failed.
+(def adsp_s_periodic_publish_pushes ((out (ptr periodic_report mut)) (counts (ptr periodic_producer))) -> i64
+  (field-put! periodic_report producer_pushed out (field-get periodic_producer pushed counts))
+  (field-put! periodic_report producer_full out (field-get periodic_producer full counts))
+  (field-put! periodic_report producer_errors out (field-get periodic_producer errors counts))
+  (return 0))
+
+;; Recover a writable float-word buffer from the caller's channel table.
+(def- output-buffer ((addr i64)) -> (values (ptr u32 mut) i64)
+  (return (values addr 0)))
+
+;; Restore silence after warm-up or a failed process callback.
+(def adsp_s_periodic_clear_outputs ((outputs (ptr u64)) (channels i64) (frames i64)) -> i64
+  (let ((ch i64 0))
+    (while (< ch channels)
+      (let-mv ((out (ptr u32 mut)) (_ i64)) (call-leaf output-buffer (ptr-load-u64 outputs ch))
+        (if (not (ptr-null? out))
+          (let ((i i64 0))
+            (while (< i frames)
+              (ptr-put-u32! out i 0)
+              (set! i (+ i 1))))))
+      (set! ch (+ ch 1))))
+  (return 0))
+
+;; Publish reduced telemetry and apply the established failure precedence.
+(def adsp_s_periodic_finish ((out (ptr periodic_report mut)) (sum (ptr periodic_summary)) (audio (ptr periodic_audio)) (pos_ok i64) (pos i64)) -> i64
+  (if (!= pos_ok 0) (field-put! periodic_report final_position out pos))
+  (field-put! periodic_report min_exec_ns out (field-get periodic_summary min_exec_ns sum))
+  (field-put! periodic_report p50_exec_ns out (field-get periodic_summary p50_exec_ns sum))
+  (field-put! periodic_report p99_exec_ns out (field-get periodic_summary p99_exec_ns sum))
+  (field-put! periodic_report max_exec_ns out (field-get periodic_summary max_exec_ns sum))
+  (field-put! periodic_report max_wake_jitter_ns out (field-get periodic_summary max_wake_jitter_ns sum))
+  (field-put! periodic_report total_cpu_ns out (field-get periodic_summary total_cpu_ns sum))
+  (field-put! periodic_report missed_deadlines out (field-get periodic_summary missed_deadlines sum))
+  (field-put! periodic_report used_sched_fifo out (field-get periodic_audio used_sched_fifo audio))
+  (field-put! periodic_report sched_policy out (field-get periodic_audio sched_policy audio))
+  (field-put! periodic_report periods_completed out (field-get periodic_audio periods_completed audio))
+  (field-put! periodic_report rt_minflt out (field-get periodic_audio rt_minflt audio))
+  (field-put! periodic_report rt_majflt out (field-get periodic_audio rt_majflt audio))
+  (field-put! periodic_report max_abs_output out (field-get periodic_audio peak_bits audio))
+  (field-put! periodic_report output_fnv1a out (field-get periodic_audio output_fnv1a audio))
+  (let* ((errors i64 (field-get periodic_summary callback_errors sum))
+         (status i64 (call-leaf adsp_s_periodic_status (field-get periodic_audio status audio) pos_ok
+                       (field-get periodic_report producer_errors out) errors)))
+    (field-put! periodic_report callback_errors out errors)
+    (field-put! periodic_report status out status)
+    (return status)))

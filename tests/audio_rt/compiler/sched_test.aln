@@ -8,7 +8,7 @@
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
 (import audio_rt.gain_kernel :as gk)
-(import audio_rt_test_helpers :only (first-fail any-has))
+(import audio_rt_test_helpers :only (first-fail any-has rep-f))
 
 ;; True when two f32 values (as f64) have identical binary32 bit patterns.
 (def- same32 ((a f64) (b f64)) -> bool (fx= (fe/f32-bits a) (fe/f32-bits b)))
@@ -305,10 +305,6 @@
          (fx= (sc/schedstate-pos w-st) 15)
          (equal (ev/slab-get (sc/schedstate-slab w-st) "ctl_cnt") (vec (ev/VI 5))))))
 
-;; Helper: repeat value `x` `n` times.
-(def- rep-f64 ((n i64) (x f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (rep-f64 (fx- n 1) x (cons x acc))))
-
 ;; Helper: list `0 .. n - 1`.
 (def- iota ((i i64) (n i64) (acc (list i64))) -> (list i64)
   (if (fx>= i n) (reverse acc) (iota (fx+ i 1) n (cons i acc))))
@@ -334,7 +330,7 @@
          (k-bk (ir/make-kernel "bigbk" 1 0 0 (list 48000) 4 2 2 nil 1000 bregs nil))
          (p-bk (sc/program-build k-bk 0 nil nil
                  (list (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 1024 1 t 10.0 0.0 nil (iota 0 1024 nil)
-                                         (rep-f64 1024 0.0 nil) nil 0 0))
+                                         (rep-f 1024 0.0 nil) nil 0 0))
                  nil nil nil nil nil nil))
          ;; 1b. Bank with large 65536-f32 state-region reset (262144 bytes) must fail tight ceiling 1000!
          (rregs (list (ir/make-region "ba" (ir/EF32) 5 16 (ir/KBank) "")

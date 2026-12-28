@@ -13,10 +13,10 @@
 (import audio_rt.opus_ogg :as ogg)
 (import audio_rt_ref_helpers :only (lcg lcg-below))
 (import audio_rt_test_helpers :only (first-fail))
+(import compiler.fixture_bytes :only (push-repeat-byte!))
 
-;; Appends n copies of byte b.
-(def- fill ((sb !strbuf) (n i64) (b i64)) -> !strbuf (if (fx<= n 0) sb (fill (strbuf-push-byte! sb b) (fx- n 1) b)))
-(def- bytes-of ((n i64) (b i64)) -> str (strbuf-to-str (fill (strbuf-new 16) n b)))
+;; Build a fixture with n copies of byte b.
+(def- bytes-of ((n i64) (b i64)) -> str (strbuf-to-str (push-repeat-byte! (strbuf-new 16) b n)))
 
 ;; ---- 1. Table of contents ----
 
@@ -83,7 +83,7 @@
                 (fx= (toc/opuspacket-total-samples-48k x) (fx* (len (found-sizes f)) (fx* 24 (i64-vec-ref ds (fx/ (byte p 0) 8))))) (fx<= (toc/opuspacket-total-samples-48k x) 5760)) 2 0)))))
 
 ;; A packet with the bytes hdr, then n bytes 7.
-(def- packet ((hdr (list i64)) (n i64)) -> str (strbuf-to-str (fill (push-all (strbuf-new 64) hdr) n 7)))
+(def- packet ((hdr (list i64)) (n i64)) -> str (strbuf-to-str (push-repeat-byte! (push-all (strbuf-new 64) hdr) 7 n)))
 (def- push-all ((sb !strbuf) (xs (list i64))) -> !strbuf (if (null xs) sb (push-all (strbuf-push-byte! sb (car xs)) (cdr xs))))
 ;; Verdict of one framing at three sizes around a limit: accepted, accepted, refused.
 (def- limit ((below-it str) (at-it str) (above str) (ds i64-vec)) -> bool (and (fx= (agree below-it ds) 2) (fx= (agree at-it ds) 2) (fx= (agree above ds) 1)))
@@ -159,7 +159,7 @@
   (let ((hd (match (ogg/ogg-build-opus-head 2 312 48000 0) ((res/Ok x) x) ((res/Err e) (error e)))) (tg (ogg/ogg-build-opus-tags "v" nil)))
     (cat (page 2 0 0 (laces-of (len hd)) hd) (page 0 0 1 (laces-of (len tg)) tg))))
 ;; Packet k is filled with byte k mod 251.
-(def- bodies ((ns (list i64)) (k i64) (sb !strbuf)) -> str (if (null ns) (strbuf-to-str sb) (bodies (cdr ns) (fx+ k 1) (fill sb (car ns) (fxmod k 251)))))
+(def- bodies ((ns (list i64)) (k i64) (sb !strbuf)) -> str (if (null ns) (strbuf-to-str sb) (bodies (cdr ns) (fx+ k 1) (push-repeat-byte! sb (fxmod k 251) (car ns)))))
 ;; The packets of one page have the wanted sizes and fill bytes. Returns the sizes left, or (-1).
 (def- packets-ok ((ps (list str)) (ns (list i64)) (k i64)) -> (list i64)
   (cond ((null ps) ns) ((or (null ns) (not (equal (car ps) (bytes-of (car ns) (fxmod k 251))))) (list -1)) (t (packets-ok (cdr ps) (cdr ns) (fx+ k 1)))))

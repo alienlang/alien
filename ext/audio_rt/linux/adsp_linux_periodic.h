@@ -1,14 +1,9 @@
 /* ext/audio_rt/linux/adsp_linux_periodic.h -- Linux periodic real-time development and CI harness
  * (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 4.2, 6.7, 8.4, and 8.6).
  *
- * Drives an ADSP kernel on a dedicated pthread using SCHED_FIFO where permitted (falling back to
- * the actual thread scheduling policy with a printed warning), absolute
- * clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME) wakeups computed from cumulative frames, optional
- * concurrent control-thread event publishing via ring_push_n, and optional LD_PRELOAD interposer
- * callback guarding (adsp_rt_enter_callback / adsp_rt_leave_callback resolved via dlsym) or
- * Clang RealtimeSanitizer [[clang::nonblocking]] when built with -DADSP_USE_RTSAN=1.
- *
- * Linux numbers are development indicators only and are never published as headlines.
+ * Drives a kernel on a dedicated Linux thread with absolute monotonic wakeups,
+ * optional event production, and interposer or RealtimeSanitizer checks.
+ * Linux timing is a development indicator.
  */
 #ifndef ADSP_LINUX_PERIODIC_H
 #define ADSP_LINUX_PERIODIC_H

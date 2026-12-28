@@ -39,20 +39,22 @@ export function validateManifestLayoutBounds(manifest, bufByteLen) {
   const r0 = wo.ring, r1 = r0 + rcap * ADSP_EV_STRIDE;
   if ((r0 & 7) !== 0 || r0 < sb + ADSP_HDR_BYTES || r1 > sb + sbytes) return "ring offset out of slab bounds or misaligned";
   const ioBytes = maxFr * 4;
-  const eIn = checkIoAddrs(wo.io_in, "io_in", sb, sbytes, ioBytes, r0, r1);
-  if (eIn) return eIn;
-  const eOut = checkIoAddrs(wo.io_out, "io_out", sb, sbytes, ioBytes, r0, r1);
-  if (eOut) return eOut;
+  const ioErr = checkIoAddrs(wo.io_in, "io_in", sb, sbytes, ioBytes, r0, r1) ||
+    checkIoAddrs(wo.io_out, "io_out", sb, sbytes, ioBytes, r0, r1);
+  if (ioErr) return ioErr;
   const mb0 = wo.mailbox, mb1 = mb0 + gcap * ADSP_EV_STRIDE;
   if ((mb0 & 7) !== 0 || mb0 < sb + sbytes || mb1 > bufByteLen) return "mailbox out of linear memory bounds or overlaps slab";
   return "";
 }
 
+function isMember(m, kind) {
+  return m && typeof m === "object" && m.flags === EV_FLAG_MEMBER && m.kind === kind && m.group === 0;
+}
+
 function checkBankCoefs(events, start, base, count, hTime, rel) {
   for (let k = 0; k < count; k++) {
     const m = events[start + k];
-    if (!m || typeof m !== "object" || m.flags !== EV_FLAG_MEMBER || m.kind !== EV_BANK_COEF ||
-        m.group !== 0 || m.target !== base + k || evTime(m, rel) !== hTime || typeof m.value !== "number")
+    if (!isMember(m, EV_BANK_COEF) || m.target !== base + k || evTime(m, rel) !== hTime || typeof m.value !== "number")
       return false;
   }
   return true;
@@ -128,9 +130,8 @@ function checkBankUnit(events, pos, avail, head, hTime, rel, bidx) {
   const bk = lookupBank(bidx, tgt);
   if (!bk || gr < 2 || gr > avail) return -1;
   const partial = bk.partial, bsz = bk.size, bus = bk.unit_size;
-  if (typeof partial !== "boolean") return -1;
+  if (typeof partial !== "boolean" || !isInt(bsz) || bsz <= 0 || !isInt(bus) || bus <= 0) return -1;
   const nmem = gr - 1;
-  if (!isInt(bsz) || bsz <= 0 || !isInt(bus) || bus <= 0) return -1;
   if (!partial) return nmem === bsz && checkBankCoefs(events, pos + 1, 0, bsz, hTime, rel) ? gr : -1;
   if (nmem % bus !== 0) return -1;
   let prevEnd = -1;
@@ -147,9 +148,7 @@ function checkBankUnit(events, pos, avail, head, hTime, rel, bidx) {
 
 // Classify one unit from its once-resolved head `ev`, `kind`, and `hTime` (getters cannot flip between checks);
 // `bidx` is a batch-shared bank descriptor, or `undefined` to build one lazily for a bank head.
-function classifyUnitIdx(manifest, events, pos, ev, kind, hTime, relative, end, bidx) {
-  const avail = end - pos;
-  if (avail <= 0) return -1;
+function classifyUnitIdx(manifest, events, pos, ev, kind, hTime, relative, avail, bidx) {
   if (!ev || typeof ev !== "object" || !checkTimeVal(hTime, relative) || typeof ev.value !== "number") return -1;
   const np = manifest.param_count | 0, gb = manifest.group_cap | 0;
   if (ev.flags === EV_FLAG_SINGLE)
@@ -160,8 +159,8 @@ function classifyUnitIdx(manifest, events, pos, ev, kind, hTime, relative, end, 
     if (kind === EV_PARAM_GROUP) {
       for (let j = 1; j < gr; j++) {
         const m = events[pos + j];
-        if (!m || typeof m !== "object" || m.flags !== EV_FLAG_MEMBER || m.kind !== EV_PARAM ||
-            m.group !== 0 || !isU32(m.target) || m.target >= np || evTime(m, relative) !== hTime || typeof m.value !== "number")
+        if (!isMember(m, EV_PARAM) || !isU32(m.target) || m.target >= np ||
+            evTime(m, relative) !== hTime || typeof m.value !== "number")
           return -1;
       }
       return gr;
@@ -174,9 +173,10 @@ function classifyUnitIdx(manifest, events, pos, ev, kind, hTime, relative, end, 
 
 // Validate one event unit starting at `events[pos]` (bounded by `end`); returns unit record count or -1.
 export function classifyEventUnit(manifest, events, pos, relative = false, end = events.length) {
-  if (end - pos <= 0) return -1;
+  const avail = end - pos;
+  if (avail <= 0) return -1;
   const ev = events[pos], isObj = ev && typeof ev === "object";
-  return classifyUnitIdx(manifest, events, pos, ev, isObj ? ev.kind : undefined, isObj ? evTime(ev, relative) : undefined, relative, end, undefined);
+  return classifyUnitIdx(manifest, events, pos, ev, isObj ? ev.kind : undefined, isObj ? evTime(ev, relative) : undefined, relative, avail, undefined);
 }
 
 // Validate a full batch against the section 5.5 grammar: each head, its kind, and its time/offset are resolved once per
@@ -190,12 +190,9 @@ export function validateEventBatch(manifest, events, relative = false) {
     const ev = events[pos], isObj = ev && typeof ev === "object";
     const kind = isObj ? ev.kind : undefined, hTime = isObj ? evTime(ev, relative) : undefined;
     if (bidx === undefined && kind === EV_BANK) bidx = bankIndexOf(manifest.banks);
-    const sz = classifyUnitIdx(manifest, events, pos, ev, kind, hTime, relative, n, bidx);
-    if (sz <= 0 || pos + sz > n) return ADSP_ERR_MALFORMED;
-    if (relative) {
-      if (hTime < prevOff) return ADSP_ERR_MALFORMED;
-      prevOff = hTime;
-    }
+    const sz = classifyUnitIdx(manifest, events, pos, ev, kind, hTime, relative, n - pos, bidx);
+    if (sz <= 0 || pos + sz > n || (relative && hTime < prevOff)) return ADSP_ERR_MALFORMED;
+    prevOff = hTime;
     pos += sz;
   }
   return ADSP_OK;
