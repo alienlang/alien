@@ -2882,6 +2882,115 @@
     (list (cons prel pins)
           (cons "bench/verify/proof_value.lock" (mk-lock-text (cons (mk-lock-row prel "contract:domain" "@surface" pins "") rows))))))
 
+;; Typed helper for one optional-value environment override entry.
+(def- env-pair ((k str) (v (? str))) -> (pair str (? str)) (cons k v))
+
+;; Collect all currently set environment variable names starting with pfx (NUL-delimited via env -0).
+(def- env-scan-prefix ((raw str) (i i64) (n i64) (pfx str) (plen i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let* ((z (bytes-find-byte raw i 0))
+           (end (if (fx< z 0) n z))
+           (entry (sub raw i end))
+           (eq (bytes-find-byte entry 0 61))
+           (name (if (fx> eq 0) (sub entry 0 eq) ""))
+           (next-acc (if (and (fx>= (len name) plen) (equal (sub name 0 plen) pfx))
+                       (cons name acc) acc)))
+      (env-scan-prefix raw (fx+ end 1) n pfx plen next-acc))))
+
+(def- env-names-with-prefix ((pfx str)) -> (list str) !exec
+  (let* ((res (sh/exec-cmd (list "env" "-0") ""))
+         (code (at res 0)))
+    (if (not (fx= code 0))
+      (error (cat "failed to enumerate environment with prefix " pfx " (exit " (str code) ")"))
+      (let ((buf (at res 1)))
+        (env-scan-prefix buf 0 (len buf) pfx (len pfx) nil)))))
+
+(def- clear-env-names ((names (list str))) -> (list (pair str (? str)))
+  (if (null names) nil (cons (env-pair (car names) nil) (clear-env-names (cdr names)))))
+
+;; Env pairs isolating pin-migration hook and provenance-ratchet tests from every inherited GIT_* and
+;; ALIEN_TRUSTED_* variable, setting only explicit clean Git config isolation overrides.
+(def- clean-git-env () -> (list (pair str (? str))) !exec
+  (append (clear-env-names (env-names-with-prefix "GIT_"))
+          (list (env-pair "GIT_CONFIG_GLOBAL" "/dev/null") (env-pair "GIT_CONFIG_SYSTEM" "/dev/null")
+                (env-pair "GIT_CONFIG_NOSYSTEM" "1"))))
+
+(def- graft-test-env ((extra-path (? str))) -> (list (pair str (? str))) !exec
+  (let ((base (append (clear-env-names (env-names-with-prefix "ALIEN_TRUSTED_"))
+                      (append (clean-git-env)
+                              (list (env-pair "GIT_GRAFT_FILE" "/dev/null")
+                                    (env-pair "GIT_NO_REPLACE_OBJECTS" "1"))))))
+    (if extra-path (cons (env-pair "PATH" extra-path) base) base)))
+
+;; Run one git command in dir with isolated Git config/identity; return ('ok . stdout) or ('err . detail).
+(def- git-clean-step ((dir str) (args (list str))) -> (pair sym str) !exec
+  (let ((r (sh/exec-in-dir dir (clean-git-env) (cons "git" args) "")))
+    (if (fx= (at r 0) 0)
+      (cons 'ok (s/trim (at r 1)))
+      (cons 'err (cat "git " (string-join args " ") ": " (at r 1) (at r 2))))))
+
+;; Run a list of git commands in dir under isolated Git config/identity; stop on first error.
+(def- git-clean-all ((dir str) (cmds (list (list str)))) -> (pair sym str) !exec
+  (if (null cmds)
+    (cons 'ok "")
+    (let ((res (git-clean-step dir (car cmds))))
+      (if (eq (car res) 'ok) (git-clean-all dir (cdr cmds)) res))))
+
+;; Build and verify the real check_pre_push --staged pin-migration hook fixture, always removing htmp on any error.
+(def- run-hook-graft-cases ((root str) (htmp str) (graft-env (list (pair str (? str))))
+                            (shim-env (list (pair str (? str)))) (prel str) (rows (list str))
+                            (base-clauses str) (base-files (list any)) (stage-edits (list any))
+                            (refused str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((fail-clean (lambda ((msg str)) -> i64
+                       (progn
+                         (print-err (cat "  [FAIL] pin migration hook fixture setup failed: " msg))
+                         (sh/rm-rf htmp)
+                         (fail-unit))))
+         (init-res (git-clean-all htmp (list (list "init" "-q" "--template=")
+                                             (list "config" "user.name" "Yariv Sadan")
+                                             (list "config" "user.email" "12111+yariv@users.noreply.github.com")))))
+    (if (not (eq (car init-res) 'ok))
+      (fail-clean (cdr init-res))
+      (let ((cp-res (sh/exec-cmd
+                      (list "sh" "-c"
+                            (cat "set -e; r=\"$1\"; d=\"$2\"; "
+                                 "cp -a \"$r/lib\" \"$r/tools\" \"$d/\"; "
+                                 "find \"$d/lib\" \\( -name '*.lean' -o -name '*.pins' \\) -delete; "
+                                 "mkdir -p \"$d/bench/verify\" \"$d/tests/browser\" \"$d/build\"; "
+                                 "cp -a \"$r/bench/perf_guard\" \"$r/bench/history\" \"$r/bench/stdlib_summary.json\" \"$d/bench/\"; "
+                                 "cp -a \"$r/bench/verify\"/*.aln \"$r/bench/verify/ml_anchors\" \"$d/bench/verify/\"; "
+                                 "cp -a \"$r/tests/browser/check_browser_extraction.aln\" \"$d/tests/browser/\"; "
+                                 "for b in alien alien-compiler alien-run alien-fmt; do "
+                                 "ln -sfn \"$r/build/$b\" \"$d/build/$b\"; done")
+                            "_" root htmp)
+                      "")))
+        (if (not (fx= (at cp-res 0) 0))
+          (fail-clean (cat (at cp-res 1) (at cp-res 2)))
+          (let* ((_hf (apply-layout-edits htmp (append (migration-pin-edits prel rows base-clauses) base-files)))
+                 (base-res (git-clean-all htmp (list (list "add" "-A" ".")
+                                                     (list "commit" "-q" "-m" "base: live C and Alien pins with trusted verify")))))
+            (if (not (eq (car base-res) 'ok))
+              (fail-clean (cdr base-res))
+              (let ((rev-res (git-clean-step htmp (list "rev-parse" "HEAD"))))
+                (if (not (eq (car rev-res) 'ok))
+                  (fail-clean (cdr rev-res))
+                  (let* ((hbase (cdr rev-res))
+                         (_he (apply-edits htmp stage-edits))
+                         (stage-res (git-clean-step htmp (list "add" "-A" "."))))
+                    (if (not (eq (car stage-res) 'ok))
+                      (fail-clean (cdr stage-res))
+                      (let* ((h-ok (check-cmd "pin migration: real check_pre_push --staged passes with GIT_GRAFT_FILE=/dev/null"
+                                     (run-aln-env root htmp graft-env
+                                       "tools/scripts/check_pre_push.aln" (list "--staged" "--trusted-ref" hbase))
+                                     0 (cat "[OK] migrated pins " prel)))
+                             (h-bad (check-cmd "pin migration: real check_pre_push --staged refuses non-graft git stderr from shim"
+                                      (run-aln-env root htmp shim-env
+                                        "tools/scripts/check_pre_push.aln" (list "--staged" "--trusted-ref" hbase))
+                                      1 refused))
+                             (_hrm (sh/rm-rf htmp)))
+                        (fx+ h-ok h-bad)))))))))))))
+
 ;; Test C pin retirement and prove that structural acceptance still requires a live check on committed source bytes.
 (def- pin-migration-cases ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((lrel (d-path "Port.lean")) (prel (d-path "Port.pins"))
@@ -2913,7 +3022,7 @@
          (c-source (cat "const uint64_t WIDTH = " wide "ULL;\n"))
          (aln "(module port (def port-limit () -> i64 32))\n")
          (als (cat "(def port-width () -> u64 (return " wide "))\n")) (bad "(def port-limit () -> i64 31)\n")
-         (_init (git-must tmp (list "init" "-q")))
+         (_init (git-must tmp (list "init" "-q" "--template=")))
          (_name (git-must tmp (list "config" "user.name" "Alien Test")))
          (_mail (git-must tmp (list "config" "user.email" "1+test@users.noreply.github.com")))
          (_files (apply-layout-edits tmp
@@ -3024,6 +3133,51 @@
                            (git-must tmp (list "config" "--unset" "diff.renameLimit"))
                            rr))
                        1 refused)))
+         ;; Isolate Git config, author/committer identity, and trusted-bin overrides so user settings cannot mask
+         ;; GIT_GRAFT_FILE=/dev/null deprecation hints or bypass the fake git shim.
+         (graft-env (graft-test-env nil))
+         ;; Verify GIT_GRAFT_FILE=/dev/null (set by check_pre_push.aln hooks) does not break pin migration,
+         ;; while any other Git stderr emitted by a git shim still fails closed.
+         (f (fx+ f (check-cmd "pin migration: GIT_GRAFT_FILE=/dev/null passes provenance ratchet"
+                       (run-aln-env root tmp graft-env
+                         "bench/verify/run_verify.aln" (list "--provenance-ratchet" base "--head" ported))
+                       0 (cat "[OK] migrated pins " prel))))
+         (shim-dir (sh/path-join tmp ".git-shim-bin"))
+         (real-git (or (sh/which "git") "/usr/bin/git"))
+         (_shim-mk (sh/mkdir-p shim-dir))
+         (_shim-wr (write-file (sh/path-join shim-dir "git")
+                     (cat "#!/bin/sh\n"
+                          "for a in \"$@\"; do\n"
+                          "  if [ \"$a\" = \"--diff-filter=R\" ]; then\n"
+                          "    echo \"warning: synthetic git stderr\" >&2\n"
+                          "    break\n"
+                          "  fi\n"
+                          "done\n"
+                          "exec \"" real-git "\" \"$@\"\n")))
+         (_shim-x (sh/exec-cmd (list "chmod" "+x" (sh/path-join shim-dir "git")) ""))
+         (shim-path (cat shim-dir ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
+         (shim-env (graft-test-env shim-path))
+         (f (fx+ f (check-cmd "pin migration: non-graft git stderr from shim still fails closed"
+                       (run-aln-env root tmp shim-env
+                         "bench/verify/run_verify.aln" (list "--provenance-ratchet" base "--head" ported))
+                       1 refused)))
+         ;; Verify real check_pre_push.aln hook (which sets GIT_GRAFT_FILE=/dev/null internally) accepts the staged
+         ;; pin migration and still refuses when the git shim injects non-graft stderr.
+         (htmp (sh/mktemp-dir "pin_migration_hook"))
+         (f (fx+ f (if (null htmp)
+                     (fail-unit)
+                     (run-hook-graft-cases root htmp graft-env shim-env prel rows
+                       (cat version sha diff h-pin c-pin kept-pin h2-pin scope)
+                       (append (list (cons "lean-toolchain" tc) (cons lrel ltxt) (cons hdr header) (cons hdr2 header2)
+                                     (cons cs c-source) (cons aux aux-txt) (cons old-aln kept-src)
+                                     (cons harness (live-harness lrel ""))
+                                     (cons "bench/perf_guard/coverage_manifest.sexp"
+                                       "(perf-guard-coverage\n  (version 1)\n  (infra \"history\" \"perf_guard\" \"verify\")\n  (suites))\n")
+                                     (cons "Makefile" (range-makefile "PRE_PUSH_BASE ?= origin/main\nexport PRE_PUSH_BASE\n"
+                                                         (cat "\tbuild/alien-run --lib-dir lib " harness "; \\\n"))))
+                               (workflow-base-pairs root))
+                       (append edits (migration-pin-edits prel rows migrated))
+                       refused))))
          (f (fx+ f (judge "a missing destination fails the live check" migrated (list (cons dst nil)) 1 "pin migration failed live check")))
          (f (fx+ f (judge "literal drift fails the live check" migrated (list (cons dst bad)) 1 "pin migration failed live check")))
          (f (fx+ f (judge "a commented definition does not count" migrated (list (cons dst ";; (def port-limit () -> i64 32)\n")) 1 "(const) not found")))
