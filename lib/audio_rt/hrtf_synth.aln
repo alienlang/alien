@@ -349,23 +349,23 @@
                                (copy-bins129 (fft/complexvec-re cv) dre off 0)
                                (copy-bins129 (fft/complexvec-im cv) dim off 0))))))))))
 
-  ;; Append one transposed `[j in 0..32][p in 0..P-1][lane in 0..3]` spectral array (`132 * P` floats) onto reversed accumulator `acc`, rejecting any non-finite binary32 bin.
-  (def- append-transposed ((src f64-vec) (n-parts i64) (is-im bool)
+  ;; Append the transposed `[j in 0..32][p in 0..P-1][lane in 0..3]` real, then imaginary, arrays (`132 * P` floats each) of one channel's `(re . im)` spectra onto reversed accumulator `acc`, rejecting any non-finite binary32 bin.
+  (def- append-transposed ((spec (pair f64-vec f64-vec)) (n-parts i64) (is-im bool)
                            (j i64) (p i64) (lane i64) (acc (list f64))) -> (res/Result (list f64) str)
     (cond
-      ((fx>= j 33) (res/Ok acc))
-      ((fx>= p n-parts) (append-transposed src n-parts is-im (fx+ j 1) 0 0 acc))
-      ((fx>= lane 4) (append-transposed src n-parts is-im j (fx+ p 1) 0 acc))
+      ((fx>= j 33) (if is-im (res/Ok acc) (append-transposed spec n-parts t 0 0 0 acc)))
+      ((fx>= p n-parts) (append-transposed spec n-parts is-im (fx+ j 1) 0 0 acc))
+      ((fx>= lane 4) (append-transposed spec n-parts is-im j (fx+ p 1) 0 acc))
       (t
        (let* ((k (fx+ (fx* j 4) lane))
               (v (cond
                    ((fx> k 128) 0.0)
                    ((and is-im (or (fx= k 0) (fx= k 128))) 0.0)
-                   (t (f64-vec-ref src (fx+ (fx* p 129) k)))))
+                   (t (f64-vec-ref (if is-im (cdr spec) (car spec)) (fx+ (fx* p 129) k)))))
               (vf (fe/f32-round v)))
          (if (not (finite-p vf))
            (res/Err "audio_rt.hrtf_synth: non-finite post-FFT HRIR spectral bin")
-           (append-transposed src n-parts is-im j p (fx+ lane 1) (cons vf acc)))))))
+           (append-transposed spec n-parts is-im j p (fx+ lane 1) (cons vf acc)))))))
 
   ;; Pack one validated stereo HRIR into `P * 528` floats (`HL_r, HL_m, HR_r, HR_m`) onto reversed `acc`.
   (def- pack-one-dir ((hl f64-vec) (hr f64-vec) (n-parts i64) (plan fft/FftPlan) (acc (list f64)))
@@ -377,15 +377,9 @@
          (match (all-part-ffts hr 0 n-parts plan (f64-vec-make sz 0.0) (f64-vec-make sz 0.0))
            ((res/Err m) (res/Err m))
            ((res/Ok pr)
-            (match (append-transposed (car pl) n-parts nil 0 0 0 acc)
+            (match (append-transposed pl n-parts nil 0 0 0 acc)
               ((res/Err m) (res/Err m))
-              ((res/Ok a1)
-               (match (append-transposed (cdr pl) n-parts t 0 0 0 a1)
-                 ((res/Err m) (res/Err m))
-                 ((res/Ok a2)
-                  (match (append-transposed (car pr) n-parts nil 0 0 0 a2)
-                    ((res/Err m) (res/Err m))
-                    ((res/Ok a3) (append-transposed (cdr pr) n-parts t 0 0 0 a3)))))))))))))
+              ((res/Ok acc-l) (append-transposed pr n-parts nil 0 0 0 acc-l)))))))))
 
   ;; Pack a list of validated `(hrir_L . hrir_R)` pairs into a flat `M * P * 528` KTable atlas.
   (def- pack-pairs-loop ((pairs (list (pair f64-vec f64-vec))) (src-sr i64) (dst-sr i64) (n-parts i64)

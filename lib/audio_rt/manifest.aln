@@ -18,6 +18,7 @@
     build-x64-coff-bundle verify-x64-coff-bundle)
 
   (import result :as res)
+  (import common_util :as _cu)
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
   (import audio_rt.work :as wk)
@@ -74,16 +75,13 @@
   (def bundle-header-sha ((b ArtBundle)) -> str (ArtBundle-header-sha b))
   (def bundle-cert-sha ((b ArtBundle)) -> str (ArtBundle-cert-sha b))
 
-  ;; Lowercase hex ASCII code for nibble 0..15.
-  (def- hex-byte ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
   ;; Append hex bytes i..n-1 of raw digest d into strbuf sb in O(N).
   (def- bytes-to-hex-sb ((d str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
       (let* ((b (byte d i))
-             ((s1 !strbuf) (strbuf-push-byte! sb (hex-byte (fxshr b 4)))))
-        (bytes-to-hex-sb d (fx+ i 1) n (strbuf-push-byte! s1 (hex-byte (fxand b 15)))))))
+             ((s1 !strbuf) (strbuf-push-byte! sb (_cu/hex-nib (fxshr b 4)))))
+        (bytes-to-hex-sb d (fx+ i 1) n (strbuf-push-byte! s1 (_cu/hex-nib (fxand b 15)))))))
 
   ;; Compute lowercase 64-char SHA-256 hex digest of `text`.
   (def sha256-hex ((text str)) -> str
@@ -94,7 +92,7 @@
     (if (fx< nib 0)
       (strbuf-to-str sb)
       (let ((d (fxand (fxshr v (fx* nib 4)) 15)))
-        (u64-hex-loop v (fx- nib 1) (strbuf-push-byte! sb (hex-byte d))))))
+        (u64-hex-loop v (fx- nib 1) (strbuf-push-byte! sb (_cu/hex-nib d))))))
 
   ;; Format a non-negative integer as a 16-character lowercase hex string (`0x` omitted).
   (def u64-hex ((v i64)) -> str (u64-hex-loop v 15 (strbuf-new 16)))
@@ -115,8 +113,8 @@
                     ((fx= b 9) (strbuf-push-str! sb "\\t"))
                     ((fx< b 32)
                      (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
-                            ((s2 !strbuf) (strbuf-push-byte! s1 (hex-byte (fxshr b 4)))))
-                       (strbuf-push-byte! s2 (hex-byte (fxand b 15)))))
+                            ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-nib (fxshr b 4)))))
+                       (strbuf-push-byte! s2 (_cu/hex-nib (fxand b 15)))))
                     (t (strbuf-push-byte! sb b)))))))
 
   ;; Escape a string according to RFC 8259 section 7 (without outer quotes).
@@ -125,11 +123,11 @@
   ;; Render a JSON string literal with full RFC 8259 escaping.
   (def- json-str ((s str)) -> str (cat "\"" (json-escape s) "\""))
 
+  ;; Join rendered elements as a JSON array.
+  (def- json-array ((xs (list str))) -> str (cat "[" (string-join xs ", ") "]"))
+
   ;; Format a list of integers as a JSON array.
-  (def- json-ints ((xs (list i64)) (first bool) (acc str)) -> str
-    (if (null xs)
-      (cat "[" acc "]")
-      (json-ints (cdr xs) nil (cat acc (if first "" ", ") (str (car xs))))))
+  (def- json-ints ((xs (list i64))) -> str (json-array (_cu/strs xs)))
 
   ;; Compile the single ordered registry into either a name list or direct builder calls.
   (def- kernel-clauses (rows key fused)
@@ -273,7 +271,7 @@
            mid-buses
            "  \"max_frames\": " (str (ir/kernel-max-frames k)) ",\n"
            "  \"latency_frames\": " (str (sc/program-latency p)) ",\n"
-           "  \"sample_rates\": " (json-ints (ir/kernel-rates k) t "") ",\n"
+           "  \"sample_rates\": " (json-ints (ir/kernel-rates k)) ",\n"
            "  \"ring_cap\": " (str (fxshl 1 (ir/kernel-ring-log2 k))) ",\n"
            "  \"event_cap\": " (str (ir/kernel-budget-e k)) ",\n"
            "  \"group_cap\": " (str (ir/kernel-group-g k)) ",\n"
@@ -304,10 +302,11 @@
            (res/Err (cat "certificate source violation: " (car cvs)))
            (res/Ok (cert/cert-render model-text (list cert-sec))))))))
 
-  ;; Stage artifact production in order, preserving the original label and allocation on the first failure.
+  ;; Stage artifact production in order, preserving the original label and allocation on the first failure. A binding is
+  ;; `(name result [label])`; test for the label first, because an out-of-range `nth` forces the slow sandbox expander.
   (def- artifact-binds (bindings body msg)
     (if (null bindings) body
-      (let* ((b (car bindings)) (label (nth 2 b)))
+      (let* ((b (car bindings)) (label (if (null (cddr b)) nil (nth 2 b))))
         `(match ,(cadr b)
            ((res/Err ,msg) (res/Err ,(if label `(cat ,label ,msg) msg)))
            ((res/Ok ,(car b)) ,(artifact-binds (cdr bindings) body msg))))))
@@ -328,12 +327,13 @@
              (contains-p m (artifact-entry (nth 0 a) (nth 1 a) s))
              (verify-artifacts m (cdr xs))))))
 
+  ;; The first of violations `vs` after `label`, or nil when there is none.
+  (def- labeled-error ((label str) (vs (list str))) -> (? str) (if (null vs) nil (cat label (car vs))))
+
   ;; Shared input policy: refuse the first program error before running the source checker.
   (def- bundle-error ((p sc/Program) (model str)) -> (? str)
-    (let ((vs (sc/program-violations p)))
-      (if (not (null vs)) (cat "invalid program: " (car vs))
-        (let ((ms (cert/cert-source-violations model)))
-          (if (null ms) nil (cat "invalid shared Lean model: " (car ms)))))))
+    (or (labeled-error "invalid program: " (sc/program-violations p))
+        (labeled-error "invalid shared Lean model: " (cert/cert-source-violations model))))
 
   ;; Validate `p` and `model-text`, emit C11 source, C11 header, and a standalone self-contained Lean 4
   ;; certificate file (shared model + kernel section + `#print axioms`), verify certificate source rules,
@@ -393,31 +393,30 @@
   (def- pair-snds ((xs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
     (if (null xs) (reverse acc) (pair-snds (cdr xs) (cons (cdr (car xs)) acc))))
 
-  ;; Render JSON array of table metadata entries (lengths, mirrors, and stage offsets).
-  (def- json-tables ((ts (list sc/TableSpec)) (wml wl/WasmMemLayout) (first bool) (acc str)) -> str
-    (if (null ts)
-      (cat "[" acc "]")
-      (let* ((tb (car ts))
-             (tid (sc/tablespec-id tb))
-             (entry (cat "{ \"id\": " (str tid)
-                         ", \"name\": " (json-str (sc/tablespec-name tb))
-                         ", \"length\": " (str (sc/tablespec-length tb))
-                         ", \"mirror\": " (str (sc/tablespec-mirror tb))
-                         ", \"stage_offset\": " (str (wl/wasm-table-stage-addr wml tid)) " }")))
-        (json-tables (cdr ts) wml nil (cat acc (if first "" ", ") entry)))))
+  ;; JSON objects of table metadata (lengths, mirrors, and stage offsets).
+  (def- table-objs ((ts (list sc/TableSpec)) (wml wl/WasmMemLayout) (acc (list str))) -> (list str)
+    (if (null ts) (reverse acc)
+      (let* ((tb (car ts)) (tid (sc/tablespec-id tb)))
+        (table-objs (cdr ts) wml
+          (cons (cat "{ \"id\": " (str tid)
+                     ", \"name\": " (json-str (sc/tablespec-name tb))
+                     ", \"length\": " (str (sc/tablespec-length tb))
+                     ", \"mirror\": " (str (sc/tablespec-mirror tb))
+                     ", \"stage_offset\": " (str (wl/wasm-table-stage-addr wml tid)) " }")
+                acc)))))
 
-  ;; Render JSON array of bank metadata entries for the JavaScript AudioWorklet validator (section 5.6).
-  (def- json-banks ((bs (list sc/BankSpec)) (first bool) (acc str)) -> str
-    (if (null bs)
-      (cat "[" acc "]")
-      (let* ((b (car bs))
-             (entry (cat "{ \"id\": " (str (sc/bankspec-id b))
-                         ", \"name\": " (json-str (sc/bankspec-name b))
-                         ", \"size\": " (str (sc/bankspec-size b))
-                         ", \"unit_size\": " (str (sc/bankspec-unit-size b))
-                         ", \"partial\": " (if (sc/bankspec-partial-p b) "true" "false")
-                         ", \"log_to_phys\": " (json-ints (sc/bankspec-log-to-phys b) t "") " }")))
-        (json-banks (cdr bs) nil (cat acc (if first "" ", ") entry)))))
+  ;; JSON objects of bank metadata for the JavaScript AudioWorklet validator (section 5.6).
+  (def- bank-objs ((bs (list sc/BankSpec)) (acc (list str))) -> (list str)
+    (if (null bs) (reverse acc)
+      (let ((b (car bs)))
+        (bank-objs (cdr bs)
+          (cons (cat "{ \"id\": " (str (sc/bankspec-id b))
+                     ", \"name\": " (json-str (sc/bankspec-name b))
+                     ", \"size\": " (str (sc/bankspec-size b))
+                     ", \"unit_size\": " (str (sc/bankspec-unit-size b))
+                     ", \"partial\": " (if (sc/bankspec-partial-p b) "true" "false")
+                     ", \"log_to_phys\": " (json-ints (sc/bankspec-log-to-phys b)) " }")
+                acc)))))
 
   ;; Ordered bus descriptor declared in `adsp-wasm32-bundle-v1` manifests (sections 5.6 and 8.5). Input kinds: "audio", "capture", "validity" (width 1); output kind: "audio".
   (struct BusSpec (kind str) (width i64))
@@ -442,16 +441,14 @@
                      (t (check-buses (cdr bs) chans in next cap t))))
               (t (cat "invalid input bus kind: " kd))))))
 
-  ;; Render ordered bus descriptors as a JSON array with explicit channel offsets.
-  (def- json-bus-list ((bs (list BusSpec)) (off i64) (first bool) (acc str)) -> str
-    (if (null bs)
-      (cat "[" acc "]")
-      (let* ((b (car bs))
-             (w (busspec-width b))
-             (entry (cat "{ \"kind\": " (json-str (busspec-kind b))
-                         ", \"width\": " (str w)
-                         ", \"offset\": " (str off) " }")))
-        (json-bus-list (cdr bs) (fx+ off w) nil (cat acc (if first "" ", ") entry)))))
+  ;; JSON objects of ordered bus descriptors with explicit channel offsets.
+  (def- bus-objs ((bs (list BusSpec)) (off i64) (acc (list str))) -> (list str)
+    (if (null bs) (reverse acc)
+      (let ((w (busspec-width (car bs))))
+        (bus-objs (cdr bs) (fx+ off w)
+          (cons (cat "{ \"kind\": " (json-str (busspec-kind (car bs))) ", \"width\": " (str w)
+                     ", \"offset\": " (str off) " }")
+                acc)))))
 
   ;; Render the deterministic `adsp-wasm32-bundle-v1` JSON manifest with layout, buses, header, staging, and banks.
   (def- render-wasm-manifest ((p sc/Program) (wml wl/WasmMemLayout) (stem str)
@@ -462,8 +459,8 @@
         (cat "  \"wasm_pages\": " (str (wl/wasmmemlayout-pages wml)) ",\n"
              "  \"slab_offset\": " (str (wl/wasmmemlayout-slab-base wml)) ",\n")
         ""
-        (cat "  \"buses\": { \"inputs\": " (json-bus-list in-buses 0 t "")
-             ", \"outputs\": " (json-bus-list out-buses 0 t "") " },\n")
+        (cat "  \"buses\": { \"inputs\": " (json-array (bus-objs in-buses 0 nil))
+             ", \"outputs\": " (json-array (bus-objs out-buses 0 nil)) " },\n")
         (cat "  \"header_offsets\": { \"magic\": " (str (lay/HDR-MAGIC-OFF))
              ", \"init\": " (str (lay/HDR-INIT-OFF)) ", \"hash\": " (str (lay/HDR-HASH-OFF))
              ", \"size\": " (str (lay/HDR-SIZE-OFF)) ", \"prod\": " (str (lay/HDR-PROD-OFF))
@@ -471,13 +468,13 @@
              "  \"wasm_offsets\": {\n"
              "    \"mailbox\": " (str (wl/wasmmemlayout-mailbox-off wml)) ",\n"
              "    \"ring\": " (str (wl/wasm-region-addr p wml (sc/program-ring p))) ",\n"
-             "    \"io_in\": " (json-ints (wasm-io-offs p wml t 0 (ir/kernel-chans-in k) nil) t "") ",\n"
-             "    \"io_out\": " (json-ints (wasm-io-offs p wml nil 0 (ir/kernel-chans-out k) nil) t "") ",\n"
-             "    \"table_stage\": " (json-ints (pair-snds (wl/wasmmemlayout-table-stages wml) nil) t "") ",\n"
-             "    \"bank_stage\": " (json-ints (pair-snds (wl/wasmmemlayout-bank-stages wml) nil) t "") "\n"
+             "    \"io_in\": " (json-ints (wasm-io-offs p wml t 0 (ir/kernel-chans-in k) nil)) ",\n"
+             "    \"io_out\": " (json-ints (wasm-io-offs p wml nil 0 (ir/kernel-chans-out k) nil)) ",\n"
+             "    \"table_stage\": " (json-ints (pair-snds (wl/wasmmemlayout-table-stages wml) nil)) ",\n"
+             "    \"bank_stage\": " (json-ints (pair-snds (wl/wasmmemlayout-bank-stages wml) nil)) "\n"
              "  },\n"
-             "  \"tables\": " (json-tables (sc/program-tables p) wml t "") ",\n"
-             "  \"banks\": " (json-banks (sc/program-banks p) t "") ",\n"
+             "  \"tables\": " (json-array (table-objs (sc/program-tables p) wml nil)) ",\n"
+             "  \"banks\": " (json-array (bank-objs (sc/program-banks p) nil)) ",\n"
              "  \"event_kinds\": { \"param\": " (str (sc/EV-PARAM)) ", \"param_group\": " (str (sc/EV-PARAM-GROUP))
              ", \"bank\": " (str (sc/EV-BANK)) ", \"bank_coef\": " (str (sc/EV-BANK-COEF)) " },\n")
         (list (list "wasm_unshared" (cat stem ".unshared.wasm") u-sha)
@@ -500,14 +497,14 @@
         (t
          (with-artifacts ((bu (ew/emit-wasm p nil) "emit-wasm (unshared) failed: ")
                           (bs (ew/emit-wasm p t) "emit-wasm (shared) failed: "))
-           (let ((au (wa/audit-wasm p nil bu)) (as (wa/audit-wasm p t bs)))
-             (cond ((not (null au)) (res/Err (cat "wasm_audit (unshared) failed: " (car au))))
-                   ((not (null as)) (res/Err (cat "wasm_audit (shared) failed: " (car as))))
-                   (t (with-artifacts ((full-cert (build-full-cert p model-text)))
-                        (let* ((pfx (ir/kernel-name k)) (stem (cat pfx "_unfused")) (wml (wl/wasm-layout-of p))
-                               (u-sha (sha256-hex bu)) (s-sha (sha256-hex bs)) (c-sha (sha256-hex full-cert))
-                               (m-txt (render-wasm-manifest p wml stem in-buses out-buses u-sha s-sha c-sha)))
-                          (res/Ok (make-WasmBundle pfx stem bu bs full-cert m-txt u-sha s-sha c-sha))))))))))))
+           (let ((ae (or (labeled-error "wasm_audit (unshared) failed: " (wa/audit-wasm p nil bu))
+                         (labeled-error "wasm_audit (shared) failed: " (wa/audit-wasm p t bs)))))
+             (if (not (null ae)) (res/Err ae)
+               (with-artifacts ((full-cert (build-full-cert p model-text)))
+                 (let* ((pfx (ir/kernel-name k)) (stem (cat pfx "_unfused")) (wml (wl/wasm-layout-of p))
+                        (u-sha (sha256-hex bu)) (s-sha (sha256-hex bs)) (c-sha (sha256-hex full-cert))
+                        (m-txt (render-wasm-manifest p wml stem in-buses out-buses u-sha s-sha c-sha)))
+                   (res/Ok (make-WasmBundle pfx stem bu bs full-cert m-txt u-sha s-sha c-sha)))))))))))
 
   ;; Validate `p` (must be unfused) and `model-text`, emit and audit both unshared and shared wasm32 binaries with default single-bus descriptors derived from `channels_in`/`channels_out`.
   (def build-wasm-bundle ((p sc/Program) (model-text str)) -> (res/Result WasmBundle str)
@@ -564,16 +561,12 @@
                           (b-mac (ea/emit-a64-macho-minos p (om/PLAT-MACOS) m-mac) "emit-a64-macho (macos) failed: ")
                           (b-ios (ea/emit-a64-macho-minos p (om/PLAT-IOS) m-ios) "emit-a64-macho (ios) failed: ")
                           (b-sim (ea/emit-a64-macho-minos p (om/PLAT-IOSSIM) m-sim) "emit-a64-macho (iossim) failed: "))
-           (let ((ae (aa/audit-a64-elf p b-elf))
-                 (am (aa/audit-a64-macho p (om/PLAT-MACOS) b-mac))
-                 (ai (aa/audit-a64-macho p (om/PLAT-IOS) b-ios))
-                 (as (aa/audit-a64-macho p (om/PLAT-IOSSIM) b-sim)))
-             (cond
-               ((not (null ae)) (res/Err (cat "a64_audit (elf) failed: " (car ae))))
-               ((not (null am)) (res/Err (cat "a64_audit (macos) failed: " (car am))))
-               ((not (null ai)) (res/Err (cat "a64_audit (ios) failed: " (car ai))))
-               ((not (null as)) (res/Err (cat "a64_audit (iossim) failed: " (car as))))
-               (t (finish-a64-bundle p model-text b-elf b-mac b-ios b-sim)))))))))
+           (let ((ae (or (labeled-error "a64_audit (elf) failed: " (aa/audit-a64-elf p b-elf))
+                         (labeled-error "a64_audit (macos) failed: " (aa/audit-a64-macho p (om/PLAT-MACOS) b-mac))
+                         (labeled-error "a64_audit (ios) failed: " (aa/audit-a64-macho p (om/PLAT-IOS) b-ios))
+                         (labeled-error "a64_audit (iossim) failed: " (aa/audit-a64-macho p (om/PLAT-IOSSIM) b-sim)))))
+             (if (not (null ae)) (res/Err ae)
+               (finish-a64-bundle p model-text b-elf b-mac b-ios b-sim))))))))
 
   ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects using freestanding Mach-O deployment-target defaults (`macOS 11.0`, `iOS 12.0`, `iOS-Sim 14.0`).
   (def build-a64-bundle ((p sc/Program) (model-text str)) -> (res/Result A64Bundle str)

@@ -77,28 +77,18 @@
   ;; A node's affine form and the next free modular-node number.
   (struct AffR (aff Aff) (next i64))
 
-  ;; The smaller of two exact integers.
-  (def- bmin ((a int) (b int)) -> int (if (< a b) a b))
-
-  ;; The larger of two exact integers.
-  (def- bmax ((a int) (b int)) -> int (if (< a b) b a))
-
-  ;; The range of an affine form: [c + sum of each term's minimum, c + sum of each term's maximum].
-  (def- aff-lo ((c int) (ts (list Term))) -> int
+  ;; One end of an affine form's range: `c` plus each term's maximum (when `hi`) or minimum.
+  (def- aff-end ((hi bool) (c int) (ts (list Term))) -> int
     (if (null ts) c
-      (let ((x (car ts))) (aff-lo (+ c (bmin (* (term-coeff x) (term-lo x)) (* (term-coeff x) (term-hi x)))) (cdr ts)))))
-
-  ;; See aff-lo.
-  (def- aff-hi ((c int) (ts (list Term))) -> int
-    (if (null ts) c
-      (let ((x (car ts))) (aff-hi (+ c (bmax (* (term-coeff x) (term-lo x)) (* (term-coeff x) (term-hi x)))) (cdr ts)))))
+      (let* ((x (car ts)) (a (* (term-coeff x) (term-lo x))) (b (* (term-coeff x) (term-hi x))))
+        (aff-end hi (+ c (if (< a b) (if hi b a) (if hi a b))) (cdr ts)))))
 
   ;; True when an exact integer is a signed 32-bit value.
   (def- in32b-p ((x int)) -> bool (and (<= -2147483648 x) (<= x 2147483647)))
 
   ;; Accept a node's form when its exact range is inside the signed 32-bit range.
   (def- node-ok ((r AffR)) -> (res/Result AffR str)
-    (let* ((f (affr-aff r)) (lo (aff-lo (aff-c f) (aff-terms f))) (hi (aff-hi (aff-c f) (aff-terms f))))
+    (let* ((f (affr-aff r)) (lo (aff-end nil (aff-c f) (aff-terms f))) (hi (aff-end t (aff-c f) (aff-terms f))))
       (if (and (in32b-p lo) (in32b-p hi)) (res/Ok r)
         (res/Err (cat "a node ranges over [" (str lo) ", " (str hi) "], outside the 32-bit range")))))
 
@@ -166,18 +156,17 @@
     (match (affine env e 0)
       ((res/Err m) (res/Err m))
       ((res/Ok r) (let ((f (affr-aff r)))
-                    (res/Ok (make-range (small (aff-lo (aff-c f) (aff-terms f))) (small (aff-hi (aff-c f) (aff-terms f)))))))))
+                    (res/Ok (make-range (small (aff-end nil (aff-c f) (aff-terms f)))
+                                        (small (aff-end t (aff-c f) (aff-terms f)))))))))
 
   ;; A power of two that divides every value of e, at most 2^30 (conservative: a modular node or a loop counter gives 1, and a sum the smaller of its operands' powers).
   (def iexpr-stride ((e ir/IExpr)) -> i64
     (match e
       ((ir/IConst c) (pow2-divisor c))
-      ((ir/IVar _) 1)
       ((ir/IAdd a b) (let ((x (iexpr-stride a)) (y (iexpr-stride b))) (if (fx< x y) x y)))
       ((ir/IMulc c a)
        (let ((x (pow2-divisor c)) (y (iexpr-stride a))) (if (fx>= y (fx/ 1073741824 x)) 1073741824 (fx* x y))))
-      ((ir/IMask _ _) 1)
-      ((ir/IClamp _ _ _) 1)))
+      ((or (ir/IVar _) (ir/IMask _ _) (ir/IClamp _ _ _)) 1)))
 
   ;; The largest power of two dividing c, capped at 2^30 (0 is divided by every power).
   (def- pow2-divisor ((c i64)) -> i64 (if (fx= c 0) 1073741824 (pow2-div-loop (_cu/iabs c) 1)))
@@ -230,8 +219,7 @@
     (match e
       ((ir/IMask _ _) t)
       ((ir/IAdd a b) (or (has-mask-p a) (has-mask-p b)))
-      ((ir/IMulc _ a) (has-mask-p a))
-      ((ir/IClamp _ _ a) (has-mask-p a))
+      ((or (ir/IMulc _ a) (ir/IClamp _ _ a)) (has-mask-p a))
       (_ nil)))
 
   ;; Why a w-lane access at a masked index could straddle the wrap, or "": the index must be `c * mask(k, e) + d`
@@ -254,17 +242,15 @@
       ((ir/IAdd (ir/IConst d) b) (let ((m (mask-form b))) (if (fx= (cdr m) 0) (cons (car m) d) (cons 0 -1))))
       (_ (cons 0 -1))))
 
-  ;; Tail-recursive accumulator for the violations of the accesses in an expression (reversed in acc).
-  (def- expr-violations-acc ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (e ir/Expr) (acc (list str))) -> (list str)
+  ;; Prepend the violations of the accesses in an expression, most recent first.
+  (def- expr-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (e ir/Expr) (acc (list str)))
+      -> (list str)
     (match e
       ((ir/XLoad ty rn idx) (push-rev-strs (access-violations k env ctx ty rn idx) acc))
-      ((ir/XIdx idx) (push-rev-strs (match (iexpr-range env idx) ((res/Err m) (list (cat ctx ": index value: " m))) ((res/Ok _) nil)) acc))
+      ((ir/XIdx idx)
+       (match (iexpr-range env idx) ((res/Err m) (cons (cat ctx ": index value: " m) acc)) ((res/Ok _) acc)))
       ((ir/XBlockIn _ j) (push-rev-strs (block-in-violations env ctx blk j) acc))
-      (_ (ir/fold-sub (x acc) e (expr-violations-acc k env ctx blk x acc)))))
-
-  ;; The violations of the accesses in an expression.
-  (def- expr-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (e ir/Expr)) -> (list str)
-    (reverse (expr-violations-acc k env ctx blk e nil)))
+      (_ (ir/fold-sub (x acc) e (expr-violations k env ctx blk x acc)))))
 
   ;; The violations of a block-buffer read at index j: only in block steps (blk > 0 is the block size), with j inside [0, blk).
   (def- block-in-violations ((env (list VarInfo)) (ctx str) (blk i64) (j ir/IExpr)) -> (list str)
@@ -280,66 +266,58 @@
   (def- push-rev-strs ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) acc (push-rev-strs (cdr xs) (cons (car xs) acc))))
 
-  ;; Tail-recursive accumulator for violations of a statement list (O(1) Wasm32 stack over flat bodies).
-  (def- stmts-violations-acc ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (ss (list ir/Stmt)) (acc (list str))) -> (list str)
+  ;; Prepend the violations of a statement list, most recent first (O(1) Wasm32 stack over flat bodies).
+  (def- stmts-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (ss (list ir/Stmt)) (acc (list str)))
+      -> (list str)
     (if (null ss)
       acc
-      (let ((s (car ss)))
-        (match s
-          ((ir/SLet n ty e)
-           (let* ((a1 (push-rev-strs (expr-violations k env ctx blk e) acc))
-                  (a2 (if (null (lookup env n)) a1 (cons (cat ctx ": '" n "' is declared twice") a1)))
-                  (env2 (if (equal ty (ir/TI32)) (cons (make-varinfo n 0 t) env) env)))
-             (stmts-violations-acc k env2 ctx blk (cdr ss) a2)))
-          ((ir/SFor v trips body)
-           (stmts-violations-acc k env ctx blk (cdr ss) (loop-violations-acc k env ctx blk v trips body acc)))
-          ((ir/SLoopExit v m ex body)
-           (let ((a1 (if (and (trips-ok-p m) (null (lookup env v)))
-                       (push-rev-strs (expr-violations k (cons (make-varinfo v m nil) env) ctx blk ex) acc) acc)))
-             (stmts-violations-acc k env ctx blk (cdr ss) (loop-violations-acc k env ctx blk v m body a1))))
-          (_ (stmts-violations-acc k env ctx blk (cdr ss) (stmt-violations-acc k env ctx blk s acc)))))))
+      (match (car ss)
+        ((ir/SLet n ty e)
+         (let ((a1 (expr-violations k env ctx blk e acc)))
+           (stmts-violations k (if (equal ty (ir/TI32)) (cons (make-varinfo n 0 t) env) env) ctx blk (cdr ss)
+                             (if (null (lookup env n)) a1 (cons (cat ctx ": '" n "' is declared twice") a1)))))
+        (s (stmts-violations k env ctx blk (cdr ss) (stmt-violations k env ctx blk s acc))))))
 
-  ;; The violations of a statement list, with the variables in scope.
-  (def- stmts-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (ss (list ir/Stmt))) -> (list str)
-    (reverse (stmts-violations-acc k env ctx blk ss nil)))
-
-  ;; Tail-recursive accumulator for violations of a loop of trips iterations over counter v.
-  (def- loop-violations-acc ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (v str) (trips i64)
-                             (body (list ir/Stmt)) (acc (list str))) -> (list str)
+  ;; Prepend the violations of a loop of trips iterations over counter v.
+  (def- loop-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (v str) (trips i64)
+                         (body (list ir/Stmt)) (acc (list str))) -> (list str)
     (cond ((fx< trips 1) (cons (cat ctx ": loop '" v "' has " (str trips) " iterations") acc))
           ((not (null (lookup env v))) (cons (cat ctx ": loop counter '" v "' shadows a variable") acc))
           ((fx> trips (INT32-MAX)) (cons (cat ctx ": loop '" v "' has more than 2^31 - 1 iterations") acc))
-          (t (stmts-violations-acc k (cons (make-varinfo v trips nil) env) ctx blk body acc))))
+          (t (stmts-violations k (cons (make-varinfo v trips nil) env) ctx blk body acc))))
 
-  ;; Tail-recursive accumulator for violations of a statement that declares nothing.
-  (def- stmt-violations-acc ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (s ir/Stmt) (acc (list str))) -> (list str)
+  ;; Prepend the violations of a statement other than a declaration.
+  (def- stmt-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (s ir/Stmt) (acc (list str)))
+      -> (list str)
     (match s
       ((ir/SSet n e)
-       (let* ((vi (lookup env n))
-              (a1 (if (and (not (null vi)) (not (varinfo-data-p vi)))
-                    (cons (cat ctx ": loop counter '" n "' is assigned") acc) acc)))
-         (push-rev-strs (expr-violations k env ctx blk e) a1)))
+       (let ((vi (lookup env n)))
+         (expr-violations k env ctx blk e
+           (if (or (null vi) (varinfo-data-p vi)) acc
+             (cons (cat ctx ": loop counter '" n "' is assigned") acc)))))
       ((ir/SStore ty rn idx v)
-       (push-rev-strs (expr-violations k env ctx blk v) (push-rev-strs (access-violations k env ctx ty rn idx) acc)))
-      ((ir/SIf c th el)
-       (stmts-violations-acc k env ctx blk el
-         (stmts-violations-acc k env ctx blk th (push-rev-strs (expr-violations k env ctx blk c) acc))))
-      ((ir/SOut _ e) (push-rev-strs (expr-violations k env ctx blk e) acc))
-      ((ir/SDelayWrite _ v) (push-rev-strs (expr-violations k env ctx blk v) acc))
-      (_ acc)))
+       (expr-violations k env ctx blk v (push-rev-strs (access-violations k env ctx ty rn idx) acc)))
+      ((ir/SFor v trips body) (loop-violations k env ctx blk v trips body acc))
+      ((ir/SLoopExit v m ex body)
+       (loop-violations k env ctx blk v m body
+         (if (and (trips-ok-p m) (null (lookup env v)))
+           (expr-violations k (cons (make-varinfo v m nil) env) ctx blk ex acc) acc)))
+      (_ (ir/fold-stmt s acc e (expr-violations k env ctx blk e acc) b (stmts-violations k env ctx blk b acc)))))
+
+  ;; The block size of a block step, or 0 for the other kinds.
+  (def- step-block ((st ir/Step)) -> i64 (match (ir/step-kind st) ((ir/SKBlock b) b) (_ 0)))
 
   ;; The violations of one step's accesses.
-  (def step-violations ((k ir/Kernel) (st ir/Step)) -> (list str)
-    (let ((blk (match (ir/step-kind st) ((ir/SKBlock b) b) (_ 0))))
-      (stmts-violations k nil (cat (ir/step-node st) " (" (ir/stepkind-name (ir/step-kind st)) " step)") blk
-                        (ir/step-body st))))
+  (def step-violations ((k ir/Kernel) (st ir/Step)) -> (list str) (reverse (steps-violations k (list st) nil)))
 
   ;; The violations of every step of a kernel, in order.
-  (def kernel-bounds-violations ((k ir/Kernel)) -> (list str) (steps-violations k (ir/kernel-steps k) nil))
+  (def kernel-bounds-violations ((k ir/Kernel)) -> (list str) (reverse (steps-violations k (ir/kernel-steps k) nil)))
 
-  ;; Accumulate the violations of steps.
+  ;; Prepend the violations of steps, most recent first.
   (def- steps-violations ((k ir/Kernel) (sts (list ir/Step)) (acc (list str))) -> (list str)
-    (if (null sts) acc (steps-violations k (cdr sts) (append acc (step-violations k (car sts))))))
+    (if (null sts) acc
+      (let* ((st (car sts)) (ctx (cat (ir/step-node st) " (" (ir/stepkind-name (ir/step-kind st)) " step)")))
+        (steps-violations k (cdr sts) (stmts-violations k nil ctx (step-block st) (ir/step-body st) acc)))))
 
   ;; One IR memory-access site `(enclosing loop bounds, actual IExpr, lanes, region count, elem bytes)` for Lean certificate emission (fail-closed; Lean replays AllInRange and exactEval directly on `idx`).
   (struct AccessSite (loops (list (pair str i64))) (idx ir/IExpr) (w i64) (count i64) (elem-bytes i64))
@@ -351,141 +329,84 @@
         (env-loops (cdr env)
                    (if (varinfo-data-p vi) acc (cons (cons (varinfo-name vi) (varinfo-trips vi)) acc))))))
 
-  ;; Exact log2 of a positive power of two `n`, or -1.
-  (def- exact-log2 ((n i64) (k i64)) -> i64
-    (cond ((fx<= n 0) -1) ((fx= n 1) k) ((not (fx= (fxand n 1) 0)) -1) (t (exact-log2 (fxshr n 1) (fx+ k 1)))))
+  ;; Access sites found so far, most recent first, or the first malformed site's error.
+  (type Sites (res/Result (list AccessSite) str))
 
-  ;; Combine two fallible site lists.
-  (def- merge-sites ((a (res/Result (list AccessSite) str)) (b (res/Result (list AccessSite) str)))
-      -> (res/Result (list AccessSite) str)
-    (match a ((res/Err m) (res/Err m)) ((res/Ok xs) (match b ((res/Err m) (res/Err m)) ((res/Ok ys) (res/Ok (append xs ys)))))))
+  ;; Add the access of `w` elements at `idx`, once its range is checked, to a region of `count` elements of `eb` bytes.
+  (def- ranged-site ((env (list VarInfo)) (idx ir/IExpr) (w i64) (count i64) (eb i64) (acc (list AccessSite))) -> Sites
+    (match (iexpr-range env idx)
+      ((res/Err m) (res/Err m))
+      ((res/Ok _) (res/Ok (cons (make-accesssite (env-loops env nil) idx w count eb) acc)))))
 
-  ;; Build an AccessSite for a checked access into region `rn`, failing closed on unknown region or range error.
-  (def- site-of-access ((k ir/Kernel) (env (list VarInfo)) (ty ir/Ty) (rn str) (idx ir/IExpr))
-      -> (res/Result (list AccessSite) str)
-    (if-some (r (ir/kernel-find-region k rn))
-      (match (iexpr-range env idx)
-        ((res/Err m) (res/Err m))
-        ((res/Ok _)
-         (res/Ok (list (make-accesssite (env-loops env nil) idx (ir/ty-lanes ty) (ir/region-count r)
-                                        (ir/elem-bytes (ir/region-elem r)))))))
-      (res/Err (cat "unknown region '" rn "'"))))
+  ;; Add a checked access into region `rn`, failing closed on an unknown region or a range error.
+  (def- region-site ((k ir/Kernel) (env (list VarInfo)) (ty ir/Ty) (rn str) (idx ir/IExpr) (r Sites)) -> Sites
+    (match r
+      ((res/Err _) r)
+      ((res/Ok acc)
+       (if-some (g (ir/kernel-find-region k rn))
+         (ranged-site env idx (ir/ty-lanes ty) (ir/region-count g) (ir/elem-bytes (ir/region-elem g)) acc)
+         (res/Err (cat "unknown region '" rn "'"))))))
 
-  ;; Build an AccessSite for a delay-line primitive on `ln` (explicitly masked by log2 capacity).
-  (def- site-of-delay ((k ir/Kernel) (ln str)) -> (res/Result (list AccessSite) str)
-    (if-some (r (ir/kernel-find-region k ln))
-      (let* ((cnt (ir/region-count r)) (lg (exact-log2 cnt 0)))
-        (if (or (fx< lg 0) (fx> lg 30))
-          (res/Err (cat "delay line '" ln "' capacity is not a power of two in 1..2^30"))
-          (res/Ok (list (make-accesssite nil (ir/IMask lg (ir/IVar "_cur")) 1 cnt (ir/elem-bytes (ir/region-elem r)))))))
-      (res/Err (cat "unknown delay line '" ln "'"))))
+  ;; Add a delay-line primitive's access to `ln` (explicitly masked by its log2 capacity).
+  (def- delay-site ((k ir/Kernel) (ln str) (r Sites)) -> Sites
+    (match r
+      ((res/Err _) r)
+      ((res/Ok acc)
+       (if-some (g (ir/kernel-find-region k ln))
+         (let ((cnt (ir/region-count g)))
+           (if (and (_cu/pow2-p cnt) (fx<= cnt 1073741824))
+             (res/Ok (cons (make-accesssite nil (ir/IMask (i64-ctz cnt) (ir/IVar "_cur")) 1 cnt
+                                            (ir/elem-bytes (ir/region-elem g)))
+                           acc))
+             (res/Err (cat "delay line '" ln "' capacity is not a power of two in 1..2^30"))))
+         (res/Err (cat "unknown delay line '" ln "'"))))))
 
-  ;; Collect AccessSites inside an expression, failing closed on any error.
-  (def- expr-sites ((k ir/Kernel) (env (list VarInfo)) (blk i64) (e ir/Expr)) -> (res/Result (list AccessSite) str)
+  ;; Add the sites inside an expression in evaluation order.
+  (def- expr-sites ((k ir/Kernel) (env (list VarInfo)) (blk i64) (e ir/Expr) (r Sites)) -> Sites
     (match e
-      ((ir/XLoad ty rn idx) (site-of-access k env ty rn idx))
+      ((ir/XLoad ty rn idx) (region-site k env ty rn idx r))
       ((ir/XBlockIn _ j)
-       (if (fx<= blk 0) (res/Err "block-buffer read outside a block step")
-         (match (iexpr-range env j)
-           ((res/Err m) (res/Err m))
-           ((res/Ok _) (res/Ok (list (make-accesssite (env-loops env nil) j 1 blk 4)))))))
-      ((ir/XDelayRead ln d) (merge-sites (site-of-delay k ln) (expr-sites k env blk d)))
-      ((ir/XFBin _ _ a b) (merge-sites (expr-sites k env blk a) (expr-sites k env blk b)))
-      ((ir/XFUn _ _ a) (expr-sites k env blk a))
-      ((ir/XFma _ a b c) (merge-sites (expr-sites k env blk a) (merge-sites (expr-sites k env blk b) (expr-sites k env blk c))))
-      ((ir/XFCmp _ _ a b) (merge-sites (expr-sites k env blk a) (expr-sites k env blk b)))
-      ((ir/XIBin _ _ a b) (merge-sites (expr-sites k env blk a) (expr-sites k env blk b)))
-      ((ir/XIUn _ _ a) (expr-sites k env blk a))
-      ((ir/XICmp _ _ a b) (merge-sites (expr-sites k env blk a) (expr-sites k env blk b)))
-      ((ir/XSelect _ m a b) (merge-sites (expr-sites k env blk m) (merge-sites (expr-sites k env blk a) (expr-sites k env blk b))))
-      ((ir/XGuard _ a r) (merge-sites (expr-sites k env blk a) (expr-sites k env blk r)))
-      ((ir/XCvt _ _ _ a) (expr-sites k env blk a))
-      ((ir/XSplat _ a) (expr-sites k env blk a))
-      ((ir/XExtract _ _ a) (expr-sites k env blk a))
-      ((ir/XInsert _ _ a v) (merge-sites (expr-sites k env blk a) (expr-sites k env blk v)))
-      ((ir/XHadd _ a) (expr-sites k env blk a))
-      (_ (res/Ok nil))))
+       (match r
+         ((res/Err _) r)
+         ((res/Ok acc)
+          (if (fx<= blk 0) (res/Err "block-buffer read outside a block step") (ranged-site env j 1 blk 4 acc)))))
+      ((ir/XDelayRead ln d) (expr-sites k env blk d (delay-site k ln r)))
+      (_ (ir/fold-sub (x r) e (expr-sites k env blk x r)))))
 
-  ;; Prepends elements of xs in reverse order onto acc (tail-recursive helper for O(1)-stack site collection).
-  (def- push-rev-sites ((xs (list AccessSite)) (acc (list AccessSite))) -> (list AccessSite)
-    (if (null xs) acc (push-rev-sites (cdr xs) (cons (car xs) acc))))
+  ;; Add the sites inside a statement list, stopping at the first error (O(1) Wasm32 stack over flat bodies).
+  (def- stmts-sites ((k ir/Kernel) (env (list VarInfo)) (blk i64) (ss (list ir/Stmt)) (r Sites)) -> Sites
+    (if (or (null ss) (res/err-p r))
+      r
+      (match (car ss)
+        ((ir/SLet n ty e)
+         (stmts-sites k (if (equal ty (ir/TI32)) (cons (make-varinfo n 0 t) env) env) blk (cdr ss)
+                      (expr-sites k env blk e r)))
+        (s (stmts-sites k env blk (cdr ss) (stmt-sites k env blk s r))))))
 
-  ;; Tail-recursive accumulator for AccessSites inside a statement list (O(1) Wasm32 stack over flat bodies).
-  (def- stmts-sites-acc ((k ir/Kernel) (env (list VarInfo)) (blk i64) (ss (list ir/Stmt)) (acc (list AccessSite)))
-      -> (res/Result (list AccessSite) str)
-    (if (null ss)
-      (res/Ok acc)
-      (let ((s (car ss)))
-        (match s
-          ((ir/SLet n ty e)
-           (match (expr-sites k env blk e)
-             ((res/Err m) (res/Err m))
-             ((res/Ok xs)
-              (stmts-sites-acc k (if (equal ty (ir/TI32)) (cons (make-varinfo n 0 t) env) env) blk (cdr ss)
-                               (push-rev-sites xs acc)))))
-          ((ir/SFor v tr body)
-           (cond ((not (trips-ok-p tr)) (res/Err (cat "loop '" v "' has invalid trip count " (str tr))))
-                 ((not (null (lookup env v))) (res/Err (cat "loop counter '" v "' shadows a variable")))
-                 (t (match (stmts-sites-acc k (cons (make-varinfo v tr nil) env) blk body acc)
-                      ((res/Err m) (res/Err m))
-                      ((res/Ok a1) (stmts-sites-acc k env blk (cdr ss) a1))))))
-          ((ir/SLoopExit v m ex body)
-           (cond ((not (trips-ok-p m)) (res/Err (cat "loop '" v "' has invalid trip count " (str m))))
-                 ((not (null (lookup env v))) (res/Err (cat "loop counter '" v "' shadows a variable")))
-                 (t (let ((e2 (cons (make-varinfo v m nil) env)))
-                      (match (expr-sites k e2 blk ex)
-                        ((res/Err msg) (res/Err msg))
-                        ((res/Ok xs)
-                         (match (stmts-sites-acc k e2 blk body (push-rev-sites xs acc))
-                           ((res/Err msg) (res/Err msg))
-                           ((res/Ok a1) (stmts-sites-acc k env blk (cdr ss) a1)))))))))
-          ((ir/SSet _ e)
-           (match (expr-sites k env blk e)
-             ((res/Err m) (res/Err m))
-             ((res/Ok xs) (stmts-sites-acc k env blk (cdr ss) (push-rev-sites xs acc)))))
-          ((ir/SStore ty rn idx v)
-           (match (site-of-access k env ty rn idx)
-             ((res/Err m) (res/Err m))
-             ((res/Ok s1)
-              (match (expr-sites k env blk v)
-                ((res/Err m) (res/Err m))
-                ((res/Ok s2) (stmts-sites-acc k env blk (cdr ss) (push-rev-sites s2 (push-rev-sites s1 acc))))))))
-          ((ir/SIf c th el)
-           (match (expr-sites k env blk c)
-             ((res/Err m) (res/Err m))
-             ((res/Ok sc)
-              (match (stmts-sites-acc k env blk th (push-rev-sites sc acc))
-                ((res/Err m) (res/Err m))
-                ((res/Ok a1)
-                 (match (stmts-sites-acc k env blk el a1)
-                   ((res/Err m) (res/Err m))
-                   ((res/Ok a2) (stmts-sites-acc k env blk (cdr ss) a2))))))))
-          ((ir/SOut _ e)
-           (match (expr-sites k env blk e)
-             ((res/Err m) (res/Err m))
-             ((res/Ok xs) (stmts-sites-acc k env blk (cdr ss) (push-rev-sites xs acc)))))
-          ((ir/SDelayWrite ln v)
-           (match (site-of-delay k ln)
-             ((res/Err m) (res/Err m))
-             ((res/Ok s1)
-              (match (expr-sites k env blk v)
-                ((res/Err m) (res/Err m))
-                ((res/Ok s2) (stmts-sites-acc k env blk (cdr ss) (push-rev-sites s2 (push-rev-sites s1 acc))))))))))))
+  ;; Add the sites inside a statement other than a declaration.
+  (def- stmt-sites ((k ir/Kernel) (env (list VarInfo)) (blk i64) (s ir/Stmt) (r Sites)) -> Sites
+    (match s
+      ((ir/SStore ty rn idx v) (expr-sites k env blk v (region-site k env ty rn idx r)))
+      ((ir/SDelayWrite ln v) (expr-sites k env blk v (delay-site k ln r)))
+      ((ir/SFor v n body) (loop-sites k env blk v n nil body r))
+      ((ir/SLoopExit v m ex body) (loop-sites k env blk v m (list ex) body r))
+      (_ (ir/fold-stmt s r e (expr-sites k env blk e r) b (stmts-sites k env blk b r)))))
 
-  ;; Collect AccessSites inside a statement list, failing closed on any error.
-  (def- stmts-sites ((k ir/Kernel) (env (list VarInfo)) (blk i64) (ss (list ir/Stmt)))
-      -> (res/Result (list AccessSite) str)
-    (match (stmts-sites-acc k env blk ss nil)
+  ;; Add the sites inside a loop's optional exit test and body, with its counter in scope.
+  (def- loop-sites ((k ir/Kernel) (env (list VarInfo)) (blk i64) (v str) (trips i64) (exits (list ir/Expr))
+                    (body (list ir/Stmt)) (r Sites)) -> Sites
+    (cond ((not (trips-ok-p trips)) (res/Err (cat "loop '" v "' has invalid trip count " (str trips))))
+          ((not (null (lookup env v))) (res/Err (cat "loop counter '" v "' shadows a variable")))
+          (t (let ((env2 (cons (make-varinfo v trips nil) env)))
+               (stmts-sites k env2 blk body (if (null exits) r (expr-sites k env2 blk (car exits) r)))))))
+
+  ;; Collect every IR memory-access site across all steps of `k`, failing closed on any malformed site.
+  (def kernel-access-sites ((k ir/Kernel)) -> (res/Result (list AccessSite) str)
+    (match (steps-sites k (ir/kernel-steps k) (res/Ok nil))
       ((res/Err m) (res/Err m))
       ((res/Ok rev) (res/Ok (reverse rev)))))
 
-  ;; Collect every IR memory-access site across all steps of `k`, failing closed on any malformed site.
-  (def kernel-access-sites ((k ir/Kernel)) -> (res/Result (list AccessSite) str) (steps-sites k (ir/kernel-steps k) nil))
-
-  ;; Accumulate AccessSites over steps.
-  (def- steps-sites ((k ir/Kernel) (sts (list ir/Step)) (acc (list AccessSite))) -> (res/Result (list AccessSite) str)
-    (if (null sts) (res/Ok acc)
-      (let* ((st (car sts)) (blk (match (ir/step-kind st) ((ir/SKBlock b) b) (_ 0))))
-        (match (stmts-sites k nil blk (ir/step-body st))
-          ((res/Err m) (res/Err m))
-          ((res/Ok xs) (steps-sites k (cdr sts) (append acc xs))))))))
+  ;; Add the sites of every step.
+  (def- steps-sites ((k ir/Kernel) (sts (list ir/Step)) (r Sites)) -> Sites
+    (if (null sts) r
+      (steps-sites k (cdr sts) (stmts-sites k nil (step-block (car sts)) (ir/step-body (car sts)) r)))))

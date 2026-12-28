@@ -226,7 +226,7 @@
   (def- make-delay-regs ((nm str) (c i64) (chans i64) (cap i64) (rs (list ir/Region)) (ds (list sc/DelaySpec)))
       -> (pair (list ir/Region) (list sc/DelaySpec))
     (if (fx>= c chans) (cons (reverse rs) (reverse ds))
-      (let ((rn (cat "dl_" nm "_" (str c))))
+      (let ((rn (line-name nm c)))
         (make-delay-regs nm (fx+ c 1) chans cap
                          (cons (ir/make-region rn (ir/EF32) cap 16 (ir/KState) nm) rs)
                          (cons (sc/make-delayspec rn nm) ds)))))
@@ -258,10 +258,6 @@
   (def- pad-f32-zeros ((k i64) (acc (list ev/Val))) -> (list ev/Val)
     (if (fx<= k 0) acc (pad-f32-zeros (fx- k 1) (cons (ev/VF 0.0) acc))))
 
-  ;; Build an O(1) lookup set from an i64 list.
-  (def- i64-list-to-set ((xs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
-    (if (null xs) acc (i64-list-to-set (cdr xs) (map-put acc (car xs) t))))
-
   ;; Convert node list into a persistent vector for O(1) indexing during topological lowering.
   (def- nodes-to-pvec ((ns (list gr/GNode)) (acc (pvec gr/GNode))) -> (pvec gr/GNode)
     (if (null ns) acc (nodes-to-pvec (cdr ns) (pvec-push acc (car ns)))))
@@ -280,7 +276,6 @@
            (nk (gr/gnode-kind nd))
            (is-cyc (map-has cyc-set (gr/gnode-id nd)))
            (st (cat "st_" nm))
-           (ct (cat "ct_" nm "_sc"))
            (reg (lambda ((rn str) (n i64)) -> ir/Region (ir/make-region rn (ir/EF32) n 16 (ir/KState) nm)))
            (add (lambda ((body (list ir/Stmt)) (regs (list ir/Region)) (dls (list sc/DelaySpec)) (rsts (list sc/ResetInit))
                          (cts (list sc/ConstInit))) -> LAcc
@@ -303,8 +298,10 @@
                         (cons (reg (cat "xf_" nm) sz) (if (fx<= hw 0) nil (list (reg (cat "hist_" nm) (fx* c hw)))))))
                 nil nil nil)))
         ((gr/NSvf nf gp kp mode scs)
-         (add (lower-svf fused st ct nf gp kp mode) (list (reg st (fx* 2 nf)) (ir/make-region ct (ir/EF32) nf 16 (ir/KConst) ""))
-              nil nil (list (sc/make-constinit ct (fc/vf-list scs nil)))))
+         (let ((ct (cat "ct_" nm "_sc")))
+           (add (lower-svf fused st ct nf gp kp mode)
+                (list (reg st (fx* 2 nf)) (ir/make-region ct (ir/EF32) nf 16 (ir/KConst) ""))
+                nil nil (list (sc/make-constinit ct (fc/vf-list scs nil))))))
         ((gr/NDelayInt c cap dp fp)
          (let ((dr (make-delay-regs nm 0 c cap nil nil)))
            (add (lower-delay-int fused is-cyc nm c dp fp) (car dr) (cdr dr) nil nil)))
@@ -362,14 +359,14 @@
       (if (not (null gvs))
         (res/Err (cat "audio_rt.lower: " (car gvs)))
         (let* ((order (gr/topo-order g))
-               (cyc-set (i64-list-to-set (gr/graph-cyclic-delays g) (map)))
+               (cyc-set (_cu/bm-owned-map-go (gr/graph-cyclic-delays g) (map)))
                (id-map (build-id-map order 0 (map)))
                (p-regs (if (null (gr/graph-params g)) nil
                          (list (ir/make-region "g_params" (ir/EF32) (len (gr/graph-params g)) 16 (ir/KParam) ""))))
                (b-regs (build-bank-regs (gr/graph-banks g) nil))
                (nvec (nodes-to-pvec (gr/graph-nodes g) (pvec-empty)))
                (la0 (lower-order (gr/graph-fused g) (gr/graph-banks g) cyc-set nvec order id-map
-                                 (make-lacc (rev-onto b-regs (reverse p-regs)) nil nil nil nil nil nil)))
+                                 (make-lacc (rev-onto b-regs p-regs) nil nil nil nil nil nil)))
                (la (lower-fb-writes (gr/graph-fused g) id-map (reverse (lacc-fb-wrs la0)) la0))
                (g-lat (gr/graph-output-latency g))
                (k (ir/make-kernel (gr/graph-name g) (gr/graph-max-frames g) (gr/graph-chans-in g)
