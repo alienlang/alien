@@ -1,0 +1,65 @@
+;;; lossy_mods/token_frames.aln -- Topic module for webp_rows_lossy.
+
+(module lossy_mods.token_frames
+  (export parts-frame skip-frame one-prob-frame flat tokens dense-block!)
+  (import result :as res)
+  (import media_image :as mi)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8_enc :as vp8e)
+  (import webp_vp8_enc_bool :as eb)
+  (import webp_vp8_tables :as tbl)
+  (import webp_rows_common :only (check unwrap rnd pick stream chunk riff vp8x by-rows wide-lim whole
+            same-size same err-of))
+
+  ;; Updates that set token probability i of each context to entry i of v, or to the only entry.
+  (def- all-probs! ((e !u8-vec) (upd u8-vec) (v u8-vec) (i i64)) -> !u8-vec
+    (if (fx>= i (u8-vec-len upd)) e
+      (all-probs! (eb/vp8-bool-enc-uint! (eb/vp8-bool-enc-bit! e (u8-vec-ref upd i) 1) (u8-vec-ref v (fxmod (fxmod i 11) (u8-vec-len v))) 8) upd v (fx+ i 1))))
+
+  ;; The modes of n macroblocks: DC prediction, each behind a set skip flag of probability 128 when skip.
+  (def- dc-modes! ((e !u8-vec) (skip bool) (n i64)) -> !u8-vec
+    (if (fx= n 0) e
+      (let* (((e0 !u8-vec) (if skip (eb/vp8-bool-enc-bit! e 128 1) e))
+             ((e1 !u8-vec) (eb/vp8-bool-enc-bit! (eb/vp8-bool-enc-bit! e0 145 1) 156 0)))
+        (dc-modes! (eb/vp8-bool-enc-bit! (eb/vp8-bool-enc-bit! e1 163 0) 142 0) skip (fx- n 1)))))
+
+  ;; A w x h frame (multiples of 16) with the finest quantizers and no filter, with token probabilities v (as in all-probs!) and the
+  ;; 2^lp token partitions ts. Every block is skipped when skip, and none otherwise.
+  (def parts-frame ((w i64) (h i64) (v u8-vec) (lp i64) (ts (list str))) -> str (skip-frame w h v lp ts nil))
+
+  ;; Provides the skip-frame operation for this topic.
+  (def skip-frame ((w i64) (h i64) (v u8-vec) (lp i64) (ts (list str)) (skip bool)) -> str
+    (let* (((e0 !u8-vec) (eb/vp8-bool-enc-uint! (eb/vp8-bool-enc-uint! (eb/vp8-bool-enc-uint! (eb/vp8-bool-enc-init 4096 65536 65536) 0 14) lp 2) 0 13))
+           ((e1 !u8-vec) (all-probs! e0 (tbl/vp8-coeff-update-proba) v 0))
+           ((e2 !u8-vec) (if skip (eb/vp8-bool-enc-uint! (eb/vp8-bool-enc-flag! e1 1) 128 8) (eb/vp8-bool-enc-flag! e1 0)))
+           (p0 (eb/vp8-bool-enc-to-str (eb/vp8-bool-enc-flush! (dc-modes! e2 skip (fxshr (fx* w h) 8))))))
+      (cat (sub (bytes-u32 (fxor 16 (fxshl (len p0) 5))) 0 3) (bytes-byte 157) (bytes-byte 1) (bytes-byte 42) (bytes-u32 (fxor w (fxshl h 16))) p0
+           (part-sizes ts "") (bytes-concat ts))))
+
+  ;; Provides the part-sizes operation for this topic.
+  (def- part-sizes ((ts (list str)) (acc str)) -> str
+    (if (null (cdr ts)) acc (part-sizes (cdr ts) (cat acc (sub (bytes-u32 (len (car ts))) 0 3)))))
+
+  ;; A 16x16 frame whose token probabilities are all v, with tokens tok.
+  (def one-prob-frame ((v i64) (tok str)) -> str (parts-frame 16 16 (u8-vec-make 1 v) 0 (list tok)))
+
+  ;; n bytes v, the first one at most 254.
+  (def flat ((n i64) (v i64)) -> str (cat (bytes-byte (if (fx= v 255) 254 v)) (bytes-from-tvec (u8-vec-make n v) 0 (fx- n 1))))
+
+  ;; The bits of the pairs (probability . bit) as a token partition.
+  (def tokens ((bs (list (pair i64 i64))) (e !u8-vec)) -> str
+    (if (null bs) (eb/vp8-bool-enc-to-str (eb/vp8-bool-enc-flush! e)) (tokens (cdr bs) (eb/vp8-bool-enc-bit! e (car (car bs)) (cdr (car bs))))))
+
+  ;; The 384 coefficients of a macroblock, all of the last category with the bits of k for their value, or all of 5 or 6. Nothing
+  ;; follows the last one, so only its own reader can see that the partition ends inside it.
+  (def dense-block! ((n i64) (k i64) (e !u8-vec)) -> !u8-vec
+    (if (fx= n 0) e
+      (let* (((e1 !u8-vec) (eb/vp8-bool-enc-uint! e 15 4))
+             ((e2 !u8-vec) (if (fx= k 0) (eb/vp8-bool-enc-bit! (eb/vp8-bool-enc-uint! e1 0 2) 159 (fxand n 1))
+                             (extra-bits! (eb/vp8-bool-enc-uint! e1 7 3) (tbl/vp8-cat6-probs) (fx+ k n) 0))))
+        (dense-block! (fx- n 1) k (eb/vp8-bool-enc-flag! e2 (fxand (fxshr n 1) 1))))))
+
+  ;; Provides the extra-bits! operation for this topic.
+  (def- extra-bits! ((e !u8-vec) (ps u8-vec) (x i64) (i i64)) -> !u8-vec
+    (if (fx>= i (u8-vec-len ps)) e (extra-bits! (eb/vp8-bool-enc-bit! e (u8-vec-ref ps i) (fxand (fxshr x i) 1)) ps x (fx+ i 1))))
+)

@@ -1,0 +1,65 @@
+;;; webp_anim_mods/alph_transforms.aln -- Topic module for gif_webp.webp_anim.
+
+(module gif_webp.webp_anim_mods.alph_transforms
+  (export m2j-check-alph-pal256-and-cc m2j-check-alph-unfilter-guards)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_huffman :as wh)
+  (import webp_transform :as wt)
+  (import webp :as wa)
+  (import gif_webp.common :only (all-calls? argb32 bits! clone-u8 m2h-anmf put-bits rgb32 rgba rgba32 u32s-ok?
+            vp8l-put-px! vp8l-px-bits vp8l-raw-sub-hdr! vp8l-raw-subimage webp-anim when-ok when-oks))
+  (import gif_webp.vp8l_fast_anim :only (m2h-check-blend-parity? m2h-ref-blend m2h-solid-vp8l m2h-vp8l-chunk))
+
+  ;; Writes n literal ARGB pixels with varying R/G/B channels for 256-palette and CrossColor/Predictor ALPH tests.
+  (def- m2j-write-seq-pxs ((out !u8-vec) (p i64) (i i64) (n i64) (modg i64)) -> (pair u8-vec i64)
+    (if (fx>= i n) (cons out p)
+      (let* ((g (if (fx> modg 0) (fxmod i modg) (fxand (fx+ (fx* i 7) 13) 255)))
+             (v (argb32 255 (fxand (fx+ (fx* i 3) 5) 255) g (fxand (fx+ (fx* i 11) 19) 255))))
+        (m2j-write-seq-pxs (vp8l-put-px! out p v) (fx+ p (vp8l-px-bits v)) (fx+ i 1) n modg))))
+
+  ;; Writes k delta-encoded palette entries (green=5 for i=0, delta=9 for i>=1, all g<232 so 32 bits each).
+  (def- m2j-write-pal-deltas! ((out !u8-vec) (p i64) (i i64) (k i64)) -> !u8-vec
+    (if (fx>= i k) out
+      (let ((v (if (fx= i 0) (argb32 255 0 5 0) (fxshl 9 8))))
+        (m2j-write-pal-deltas! (vp8l-put-px! out p v) (fx+ p 32) (fx+ i 1) k))))
+
+  ;; Verifies r5-ok=1 and r5-ok=0 produce identical 32x32 ALPH planes under filter filt.
+  (def- m2j-alph-r5-eq? ((bi wh/BitInput) (filt i64)) -> bool
+    (when-oks ((r1 (wt/decode-alph-u8-hw bi 0 32 32 filt 4096 1048576 8388608 100000000 1))
+               (r0 (wt/decode-alph-u8-hw bi 0 32 32 filt 4096 1048576 8388608 100000000 0)))
+      (equal (c/u8-string (car r1)) (c/u8-string (car r0)))))
+
+  ;; Wraps a (u8-vec . bit-len) ALPH payload pair into a BitInput.
+  (def- m2j-bi-from ((done (pair u8-vec i64))) -> wh/BitInput
+    (let ((nb (fxshr (fx+ (cdr done) 7) 3)))
+      (wh/make-bitinput (bytes-from-tvec (car done) 0 nb) (fxshl nb 3))))
+
+  ;; Verifies deferred 256-entry palette (shift=0), deferred CrossColor alone, and CrossColor + Predictor on 32x32 ALPH (r5-ok 1 vs 0).
+  (def m2j-check-alph-pal256-and-cc () -> bool
+    (let* ((n 1024) (cap 6000)
+           ;; 1) 256-entry palette (pal_n=20 -> shift=0): greens[j] = (5 + 9*j) & 255.
+           ((b2 !u8-vec) (m2j-write-pal-deltas! (vp8l-raw-sub-hdr! (bits! (u8-vec-make cap 0) 0 (7 3) (19 8)) 11 nil) 467 0 20))
+           (bi1 (m2j-bi-from (m2j-write-seq-pxs (vp8l-raw-sub-hdr! b2 1108 t) 1565 0 n 25)))
+           ;; 2) CrossColor (kind=1, size_bits=3 -> 32x32 tile -> 1x1 coeff: g2b=253>=232 so 33 bits) alone.
+           (cc-px (argb32 255 255 253 225))
+           ((c2 !u8-vec) (vp8l-put-px! (vp8l-raw-sub-hdr! (put-bits (u8-vec-make cap 0) 0 (fxor 3 (fxshl 3 3)) 6) 6 nil) 462 cc-px))
+           (pm2 (fx+ 463 (vp8l-px-bits cc-px)))
+           (bi2 (m2j-bi-from (m2j-write-seq-pxs (vp8l-raw-sub-hdr! c2 pm2 t) (fx+ pm2 457) 0 n 0)))
+           ;; 3) Predictor (kind=0, Select mode 11, 1x1 -> 32 bits) + CrossColor (kind=1, 1x1 -> 33 bits).
+           ((e2 !u8-vec) (vp8l-put-px! (vp8l-raw-sub-hdr! (put-bits (u8-vec-make cap 0) 0 (fxor 1 (fxshl 3 3)) 6) 6 nil)
+                                       462 (argb32 255 0 11 0)))
+           ((e5 !u8-vec) (vp8l-put-px! (vp8l-raw-sub-hdr! (put-bits e2 494 (fxor 3 (fxshl 3 3)) 6) 500 nil) 956 cc-px))
+           (pm3 (fx+ 957 (vp8l-px-bits cc-px)))
+           (bi3 (m2j-bi-from (m2j-write-seq-pxs (vp8l-raw-sub-hdr! e5 pm3 t) (fx+ pm3 457) 0 n 0))))
+      (all-calls? m2j-alph-r5-eq? (bi1 0) (bi1 3) (bi2 0) (bi2 1) (bi3 0) (bi3 2))))
+
+  ;; Checks that alph-unfilter! returns a 4-byte buffer unchanged for invalid dimensions, filter, or short buffer.
+  (def- m2j-unfilter-noop? ((s0 str) (w i64) (h i64) (f i64)) -> bool
+    (equal (c/u8-string (wt/alph-unfilter! (u8-vec-copy-str (u8-vec-make 4 0) 0 s0) w h f 0)) s0))
+
+  ;; Verifies exported alph-unfilter! argument guards (w<=0, h<=0, filt outside 1..3, short buffer) return buf unchanged.
+  (def m2j-check-alph-unfilter-guards () -> bool
+    (let ((s0 (c/u8-string (u8-vec-copy-str (u8-vec-make 4 0) 0 (bytes-u32 67305985)))))
+      (all-calls? m2j-unfilter-noop? (s0 0 2 1) (s0 2 0 1) (s0 2 2 0) (s0 2 2 4) (s0 2 2 -1) (s0 4 4 3))))
+)

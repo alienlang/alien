@@ -1,0 +1,55 @@
+;;; webp_anim_mods/regressions.aln -- Topic module for gif_webp.webp_anim.
+
+(module gif_webp.webp_anim_mods.regressions
+  (export vp8l-m2j-anim-regressions)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_huffman :as wh)
+  (import webp_transform :as wt)
+  (import webp :as wa)
+  (import gif_webp.common :only (all-calls? argb32 bits! clone-u8 m2h-anmf put-bits rgb32 rgba rgba32 u32s-ok?
+            vp8l-put-px! vp8l-px-bits vp8l-raw-sub-hdr! vp8l-raw-subimage webp-anim when-ok when-oks))
+  (import gif_webp.vp8l_fast_anim :only (m2h-check-blend-parity? m2h-ref-blend m2h-solid-vp8l m2h-vp8l-chunk))
+  (import gif_webp.webp_anim_mods.blend :only (m2j-fill-da0-src! m2j-fill-da0-bg! m2j-check-alt-blend0 m2j-check-next-ow-disp1))
+  (import gif_webp.webp_anim_mods.palette_shift :only (m2j-check-alph-s1-dim))
+  (import gif_webp.webp_anim_mods.alph_transforms :only (m2j-check-alph-pal256-and-cc m2j-check-alph-unfilter-guards))
+
+  ;; Verifies Wave M2J da==0 SWAR bit-exactness, blend-spans!/blend-semi-n! transitions, full-width blend,
+  ;; next-full-overwrite?, ALPH deferred transforms/odd widths, Sol M1 API boundary, and Opus L3 guards.
+  (def vp8l-m2j-anim-regressions () -> bool
+    (let* ((cw 48) (ch 16) (cpx (fx* cw ch))
+           (bg (m2j-fill-da0-bg! 0 cpx (u8-vec-make (fxshl cpx 2) 0)))
+           (src-full (m2j-fill-da0-src! 0 cpx (u8-vec-make (fxshl cpx 2) 0)))
+           ;; Narrow row (w=12 < 16 -> blend-row!) and medium odd-width subframe (w=33 >= 16 -> blend-spans!/blend-semi-n!).
+           (src12 (m2j-fill-da0-src! 0 96 (u8-vec-make 384 0)))
+           (src33 (m2j-fill-da0-src! 0 330 (u8-vec-make 1320 0)))
+           (ow-px (rgb32 99 111 222))
+           (k-bg (m2h-vp8l-chunk cw ch bg t))
+           (wb (webp-anim cw ch
+                 (m2h-anmf 0 0 cw ch 20 1 0 k-bg)
+                 (m2h-anmf 0 0 cw ch 20 0 0 (m2h-vp8l-chunk cw ch src-full t))
+                 (m2h-anmf 0 0 cw ch 20 1 0 (m2h-solid-vp8l cw ch ow-px t))
+                 (m2h-anmf 0 0 cw ch 20 1 0 k-bg)
+                 (m2h-anmf 2 2 12 8 20 0 0 (m2h-vp8l-chunk 12 8 src12 t))
+                 (m2h-anmf 4 4 33 10 20 0 0 (m2h-vp8l-chunk 33 10 src33 t)))))
+      (when-ok (an (wa/webp-decode-anim wb (wa/webp-anim-default-limits)))
+        (let* ((frs (wa/webpanimation-frames an))
+               (f0 (img/image-bytes (wa/webpframe-image (nth 0 frs))))
+               (f1 (img/image-bytes (wa/webpframe-image (nth 1 frs))))
+               (f2 (img/image-bytes (wa/webpframe-image (nth 2 frs))))
+               (f4 (img/image-bytes (wa/webpframe-image (nth 4 frs))))
+               (f5 (img/image-bytes (wa/webpframe-image (nth 5 frs))))
+               (o4 (fxshl (fx+ (fx* 2 cw) 6) 2)) (o5 (fxshl (fx+ (fx* 4 cw) 36) 2)))
+          (and (fx= (len frs) 6)
+               (m2h-check-blend-parity? f1 bg src-full cw 0 0 cw 0 cpx)
+               ;; Pixels 4..7 land on da==0 background: literal libwebp BlendPixelNonPremult RGBA words!
+               (u32s-ok? (f0 0 0) (bg (fxshl 4 2) 0) (bg (fxshl 7 2) 0)
+                         (f2 0 ow-px) (f2 (fxshl (fx- cpx 1) 2) ow-px)
+                         (f1 (fxshl 4 2) 67043070) (f1 (fxshl 5 2) 121602046)
+                         (f1 (fxshl 6 2) 33554431) (f1 (fxshl 7 2) 285277696)
+                         (f4 o4 (m2h-ref-blend (u8-vec-u32-at bg o4) (u8-vec-u32-at src12 (fxshl 4 2))))
+                         (f5 o5 (m2h-ref-blend (u8-vec-u32-at f4 o5) (u8-vec-u32-at src33 (fxshl 32 2)))))
+               (m2j-check-alt-blend0 64 16) (m2j-check-alt-blend0 96 96) (m2j-check-next-ow-disp1)
+               (all-calls? m2j-check-alph-s1-dim (1 1024) (3 342) (5 205) (7 147) (65 16))
+               (m2j-check-alph-pal256-and-cc) (m2j-check-alph-unfilter-guards))))))
+)

@@ -1,0 +1,93 @@
+;;; lossy_mods/pictures_alpha.aln -- Topic module for webp_rows_lossy.
+
+(module lossy_mods.pictures_alpha
+  (export lossy tiny-lossy test-lossy slow-tokens test-damaged test-damaged-lossless noise with-alpha test-alpha)
+  (import result :as res)
+  (import media_image :as mi)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8_enc :as vp8e)
+  (import webp_vp8_enc_bool :as eb)
+  (import webp_vp8_tables :as tbl)
+  (import webp_rows_common :only (check unwrap rnd pick stream chunk riff vp8x by-rows wide-lim whole
+            same-size same err-of))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lossy pictures and alpha
+  ;; ---------------------------------------------------------------------------
+  ;; Smooth and noisy RGB content.
+  (def- fill-rgb ((i i64) (w i64) (s i64) (v !u8-vec)) -> u8-vec
+    (if (fx>= i (u8-vec-len v)) v
+      (let* ((x (fxmod (fx/ i 3) w)) (y (fx/ (fx/ i 3) w)) (c (fxmod i 3))
+             (b (cond ((fx= c 0) (fx+ (fx* x 5) y)) ((fx= c 1) (fx* 40 (fxand (fxxor (fxshr x 3) (fxshr y 3)) 5))) (t (fx- 250 (fx* y 3))))))
+        (fill-rgb (fx+ i 1) w (rnd s) (u8-vec-set v i (fxand (fx+ b (pick s (if (fx< x (fxshr w 1)) 9 90))) 255))))))
+
+  ;; A lossy file of w x h pixels.
+  (def lossy ((w i64) (h i64) (q i64) (strength i64) (sharp i64)) -> str (!io)
+    (unwrap (vp8e/webp-encode-vp8-u8-opts (fill-rgb 0 w 11 (u8-vec-make (fx* 3 (fx* w h)) 0)) w h 3 (vp8e/vp8-enc-opts q strength sharp 67108864 268435456)) "encode"))
+
+  ;; Provides the tiny-lossy operation for this topic.
+  (def tiny-lossy () -> str (!io) (lossy 10 10 50 0 0))
+
+  ;; Sizes, qualities and loop filters.
+  (def test-lossy () -> i64 (!io)
+    (same "lossy 1x1" (lossy 1 1 50 -1 -1))
+    (same "lossy 16x16" (lossy 16 16 80 20 0))
+    (same "lossy 17x33" (lossy 17 33 90 63 3))
+    (same "lossy 33x15" (lossy 33 15 10 40 7))
+    (same "lossy 70x50 without filter" (lossy 70 50 60 0 0))
+    (same "lossy 95x101" (lossy 95 101 30 63 0))
+    (same "lossy 40x70 on the portable code" (slow-tokens (lossy 40 70 50 40 1))))
+
+  ;; s with n random bytes from offset lo on.
+  (def- damage ((s str) (lo i64) (n i64) (r i64)) -> str
+    (if (fx= n 0) s
+      (let* ((r1 (rnd r)) (p (fx+ lo (pick r1 (fx- (len s) lo)))) (r2 (rnd r1)))
+        (damage (cat (sub s 0 p) (bytes-byte (pick r2 256)) (sub s (fx+ p 1) (len s))) lo (fx- n 1) r2))))
+
+  ;; s with its first token byte set to 255, which keeps the kernels off the rows, so that the portable code decodes them.
+  (def slow-tokens ((s str)) -> str
+    (let ((p (fx+ 30 (fxshr (fxand (bytes-u32-at s 20) 16777215) 5)))) (cat (sub s 0 p) (bytes-byte 255) (sub s (fx+ p 1) (len s)))))
+
+  ;; Damaged modes and tokens reach every prediction mode, segment and coefficient size; both decoders agree on each file.
+  ;; Every other file runs on the portable code.
+  (def test-damaged ((s str) (simple bool) (n i64) (r i64) (good i64)) -> i64 (!io)
+    (if (fx= n 0) good
+      (let* ((d1 (damage s 45 (fx+ 1 (fxand n 15)) r)) (d0 (if (fx= (fxand n 1) 0) d1 (slow-tokens d1)))
+             (d (if simple (cat (sub d0 0 20) (bytes-byte (fxor (fxand (byte d0 20) 241) 2)) (sub d0 21 (len d0))) d0)))
+        (test-damaged s simple (fx- n 1) (rnd (fx+ r n))
+                      (fx+ good (agree (cat "damaged file " (str n)) d (fxand (bytes-u32-at d 26) 16383) (fxand (fxshr (bytes-u32-at d 26) 16) 16383)))))))
+
+  ;; 1 when both decoders take d and give the same picture at half size, 0 when both refuse it.
+  (def- agree ((msg str) (d str) (w i64) (h i64)) -> i64 (!io)
+    (match (whole d)
+      ((res/Err _) (check (res/err-p (by-rows d w h (fxshr (fx+ w 1) 1) (fxshr (fx+ h 1) 1) 1)) (cat msg " is refused by both")))
+      ((res/Ok i) (fx+ 1 (same-size msg d i (unwrap (mi/image-to-frame i (wide-lim)) "frame") 1 (fxshr (fx+ w 1) 1) (fxshr (fx+ h 1) 1))))))
+
+  ;; Lossless files with 1 to 4 random bytes behind the header: transforms, prefix codes, references and pixels.
+  (def test-damaged-lossless ((s str) (lo i64) (n i64) (r i64) (good i64)) -> i64 (!io)
+    (if (fx= n 0) good
+      (let ((h (bytes-u32-at s 21)) (d (damage s lo (fx+ 1 (fxand n 3)) r)))
+        (test-damaged-lossless s lo (fx- n 1) (rnd (fx+ r n))
+                               (fx+ good (agree (cat "damaged lossless file " (str n)) d (fx+ 1 (fxand h 16383)) (fx+ 1 (fxand (fxshr h 14) 16383))))))))
+
+  ;; All bytes of v.
+  (def- tvec-str ((v u8-vec)) -> str (bytes-from-tvec v 0 (u8-vec-len v)))
+
+  ;; Random bytes from i to the end of v.
+  (def noise ((i i64) (s i64) (v !u8-vec)) -> str
+    (if (fx>= i (u8-vec-len v)) (tvec-str v) (noise (fx+ i 1) (rnd s) (u8-vec-set v i (pick s 256)))))
+
+  ;; A lossy file with an ALPH chunk of header hd and payload p.
+  (def with-alpha ((s str) (w i64) (h i64) (hd i64) (p str) (more str)) -> str
+    (riff (cat (vp8x (if (fx= (len more) 0) 16 24) w h) (chunk "ALPH" (cat (bytes-byte hd) p)) (sub s 12 (len s)) more)))
+
+  ;; Raw and lossless alpha with each filter.
+  (def test-alpha ((f i64)) -> i64 (!io)
+    (if (fx= f 4) 0
+      (let ((s (lossy 37 29 60 30 0)))
+        (same "raw alpha" (with-alpha s 37 29 (fxshl f 2) (noise 0 (fx+ f 3) (u8-vec-make (fx* 37 29) 0)) ""))
+        (same "lossless alpha" (with-alpha s 37 29 (fxor 17 (fxshl f 2)) (stream "" 0 37 29 2 (fx+ f 1) nil) ""))
+        (same "lossless alpha with transforms" (with-alpha s 37 29 (fxor 1 (fxshl f 2)) (stream "pg" 0 37 29 2 (fx+ f 1) nil) ""))
+        (same "lossless alpha with a palette" (with-alpha s 37 29 (fxor 1 (fxshl f 2)) (stream (if (fx< f 2) "3p" "p1") 0 37 29 2 (fx+ f 1) nil) ""))
+        (test-alpha (fx+ f 1)))))
+)

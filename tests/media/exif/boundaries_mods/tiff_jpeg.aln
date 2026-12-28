@@ -1,0 +1,112 @@
+;;; boundaries_mods/tiff_jpeg.aln -- Topic module for exif.boundaries.
+
+(module exif.boundaries_mods.tiff_jpeg
+  (export test-exif-boundaries)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as ic)
+  (import png :as png)
+  (import jpeg :as jpeg)
+  (import webp :as webp)
+  (import media_exif :as mex)
+  (import media_frame :as mf)
+  (import media_decode_core :as mdc)
+  (import media_meta :as mm)
+  (import media_tile :as mt)
+  (import exif.fixtures :only (chk u16le u32le rep-byte rep-str unhex str->u8 mk-tiff mk-jpeg-seg mk-exif-app1
+                               mk-solid-jpeg mk-asym-16x8-jpeg mk-vp8x-webp mk-anim-webp mk-nframe-gif
+                               mk-padded-frame))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Exact boundary coverage: TIFF 256/257 & 64 KiB clamp, u32 high offsets,
+  ;;    JPEG 256/257 COMs, 1 MiB terminal marker fencepost, FF 00 parity,
+  ;;    WebP/GIF cap=2 vs cap=1 vs cap=0/-1, WebP 'none vs 'all budget,
+  ;;    trailerless GIF, odd RIFF padding, nv21 rejection, ori==1 fresh buffer.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a TIFF with n-1 dummy entries followed by one orientation=ori entry at IFD0 offset 8.
+  (def- mk-tiff-ncount ((n i64) (ori i64)) -> str
+    (let* ((hdr (cat "II" (u16le 42) (u32le 8)))
+           (dummy (cat (u16le 256) (u16le 3) (u32le 1) (u16le 100) (u16le 0)))
+           (dummies (rep-str dummy (fx- n 1) (strbuf-new (fx* (fx- n 1) 12))))
+           (entry (cat (u16le 274) (u16le 3) (u32le 1) (u16le ori) (u16le 0))))
+      (cat hdr (u16le n) dummies entry (u32le 0))))
+
+  ;; Builds a 70 KiB TIFF placing a 1-entry IFD0 (ori=6) at exact byte offset ifd-off.
+  (def- mk-tiff-at-off ((ifd-off i64) (ori i64)) -> str
+    (let* ((hdr (cat "II" (u16le 42) (u32le ifd-off)))
+           (pad (rep-byte 0 (fx- ifd-off 8) (strbuf-new (fx- ifd-off 8))))
+           (entry (cat (u16le 274) (u16le 3) (u32le 1) (u16le ori) (u16le 0)))
+           (tail-n (fx- 71680 (fx+ ifd-off 14)))
+           (tail (if (fx> tail-n 0) (rep-byte 0 tail-n (strbuf-new tail-n)) "")))
+      (cat hdr pad (u16le 1) entry tail)))
+
+  ;; Tests TIFF IFD0 count=256/257, 64 KiB window clamp, high 32-bit offsets, JPEG 256/257 COM,
+  ;; 1 MiB terminal-marker boundary, truncated segment past EOF, and pre-SOS FF 00 parity.
+  (def test-exif-boundaries ((errs (list str))) -> (list str)
+    (let* (;; 1) IFD0 count = 256 accepted vs 257 rejected (str & u8-vec).
+           (t256 (mk-tiff-ncount 256 6))
+           (t257 (mk-tiff-ncount 257 6))
+           (e1 (chk (and (match (mex/exif-parse-tiff-orientation t256 0 (len t256)) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                         (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t256) 0 (len t256)) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                         (match (mex/exif-parse-tiff-orientation t257 0 (len t257)) ((res/Err _) t) ((res/Ok _) nil))
+                         (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t257) 0 (len t257)) ((res/Err _) t) ((res/Ok _) nil)))
+                    "tiff-count-256-vs-257" errs))
+           ;; 2) IFD0 ending at exact byte 65536 (2 + 12 + 4 = 18 B at off 65518) accepted vs 65519 or 65536 rejected.
+           (t-at-64k (mk-tiff-at-off 65518 6))
+           (t-over-1 (mk-tiff-at-off 65519 6))
+           (t-start-64k (mk-tiff-at-off 65536 6))
+           (e2 (chk (and (match (mex/exif-parse-tiff-orientation t-at-64k 0 (len t-at-64k)) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                         (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t-at-64k) 0 (len t-at-64k)) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                         (match (mex/exif-parse-tiff-orientation t-over-1 0 (len t-over-1)) ((res/Err _) t) ((res/Ok _) nil))
+                         (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t-over-1) 0 (len t-over-1)) ((res/Err _) t) ((res/Ok _) nil))
+                         (match (mex/exif-parse-tiff-orientation t-start-64k 0 (len t-start-64k)) ((res/Err _) t) ((res/Ok _) nil)))
+                    "tiff-64k-clamp-exact" e1))
+           ;; 3) High unsigned 32-bit ifd0_off (0xFFFFFFFF, 0x80000000) rejected cleanly.
+           (t-ffff (cat "II" (u16le 42) (u32le 4294967295) (rep-byte 0 32 (strbuf-new 32))))
+           (t-8000 (cat "II" (u16le 42) (u32le 2147483648) (rep-byte 0 32 (strbuf-new 32))))
+           (e3 (chk (and (match (mex/exif-parse-tiff-orientation t-ffff 0 (len t-ffff)) ((res/Err _) t) ((res/Ok _) nil))
+                         (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t-ffff) 0 (len t-ffff)) ((res/Err _) t) ((res/Ok _) nil))
+                         (match (mex/exif-parse-tiff-orientation t-8000 0 (len t-8000)) ((res/Err _) t) ((res/Ok _) nil))
+                         (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t-8000) 0 (len t-8000)) ((res/Err _) t) ((res/Ok _) nil)))
+                    "tiff-u32-high-offsets" e2))
+           ;; 4) Exact 256-segment boundary (256 COMs + SOS accepted; 256 COMs + EXIF = 257th rejected) & truncated segment past EOF.
+           (com (mk-jpeg-seg 254 "x"))
+           (ex6 (mk-exif-app1 (mk-tiff t 8 6 3 1)))
+           (j-256-sos (cat (unhex "ffd8") (rep-str com 256 (strbuf-new 1536)) (unhex "ffda0008010100003f00ffd9")))
+           (j-256-ex (mk-solid-jpeg 8 8 (cat (rep-str com 256 (strbuf-new 1536)) ex6) ""))
+           (j-trunc-eof (cat (unhex "ffd8ffe10020") "short"))
+           (e4 (chk (and (match (mex/exif-jpeg-orientation j-256-sos) ((res/Ok v) (fx= v 1)) ((res/Err _) nil))
+                         (match (mex/exif-jpeg-orientation j-256-ex) ((res/Err _) t) ((res/Ok _) nil))
+                         (match (jpeg/jpeg-decode j-256-ex) ((res/Ok jd) (fx= (jpeg/jpegdecoded-orientation jd) 0)) ((res/Err _) nil))
+                         (match (mex/exif-jpeg-orientation j-trunc-eof) ((res/Err _) t) ((res/Ok _) nil)))
+                    "jpeg-256-seg-and-trunc-eof" e3))
+           ;; 5) Exact 1 MiB terminal-marker boundary: SOS at [1048574..1048575] accepted vs [1048575..1048576] rejected.
+           (app2-full (mk-jpeg-seg 226 (rep-byte 65 65532 (strbuf-new 65532))))
+           (pref15 (rep-str app2-full 15 (strbuf-new 983040)))
+           (j-1mib-ok (cat (unhex "ffd8") pref15 (mk-jpeg-seg 226 (rep-byte 66 65528 (strbuf-new 65528))) (unhex "ffda")))
+           (j-1mib-hi (cat (unhex "ffd8") pref15 (mk-jpeg-seg 226 (rep-byte 66 65529 (strbuf-new 65529))) (unhex "ffda")))
+           (e5 (chk (and (match (mex/exif-jpeg-orientation j-1mib-ok) ((res/Ok v) (fx= v 1)) ((res/Err _) nil))
+                         (match (mex/exif-jpeg-orientation j-1mib-hi) ((res/Err _) t) ((res/Ok _) nil)))
+                    "jpeg-1mib-terminal-fencepost" e4))
+           ;; 6) Pre-SOS FF 00 parity across exif-jpeg-orientation, jpeg-decode, and media_decode_core.
+           (j-base (mk-asym-16x8-jpeg 6))
+           (j-ff00 (cat (unhex "ffd8ff00") (sub j-base 2 (len j-base))))
+           (e6 (chk (and (match (mex/exif-jpeg-orientation j-ff00) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                         (match (jpeg/jpeg-decode-opts j-ff00 (jpeg/jpeg-opts (img/image-default-limits) t))
+                           ((res/Err _) nil)
+                           ((res/Ok jd)
+                            (match (mdc/decode-image-raster-limits-only-opts j-ff00 (mdc/media-default-limits) 'all t)
+                              ((res/Err _) nil)
+                              ((res/Ok dm)
+                               (let ((im (jpeg/jpegdecoded-image jd))
+                                     (fr (mdc/decodedmedia-frame dm)))
+                                 (and (fx= (img/image-width im) 8) (fx= (img/image-height im) 16)
+                                      (fx= (mf/frame-width fr) 8) (fx= (mf/frame-height fr) 16)
+                                      (fx= (mdc/decodedmedia-orientation dm) 6)
+                                      (mdc/decodedmedia-orientation-applied dm)
+                                      (equal (bytes-from-tvec (img/image-bytes im) 0 128)
+                                             (bytes-from-tvec (mf/frame-buffer fr 0) 0 128)))))))))
+                    "jpeg-pre-sos-ff00-parity" e5)))
+      e6))
+)
