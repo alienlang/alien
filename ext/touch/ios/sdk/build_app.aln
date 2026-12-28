@@ -14,19 +14,6 @@
         "send-f2" "send-f4" "to-host" "to-words" "load-word" "log-text-format" "log-line"
         "invocation" "fetch" "set-arg" "args-at"))
 
-;; Check every requested form was supplied by the host join.
-(def- remove-name ((name str) (xs (list str))) -> (list str)
-  (cond ((null xs) nil) ((equal name (car xs)) (cdr xs)) (t (cons (car xs) (remove-name name (cdr xs))))))
-
-;; The host join owns file order. Select the first definition of each required name.
-(def- select ((forms (list any)) (pending (list str)) (acc (list str))) -> str
-  (if (null forms)
-    (if (null pending) (bytes-concat (reverse acc)) (error (cat "Shared iOS host forms missing: " (str pending))))
-    (let* ((form (car forms)) (name (if (and (pairp form) (symbolp (nth 1 form))) (str (nth 1 form)) "")))
-      (if (member name pending)
-        (select (cdr forms) (remove-name name pending) (cons (cat (format-sexp form) "\n") acc))
-        (select (cdr forms) pending acc)))))
-
 ;; A failed subcommand must not leave a successful-looking app build.
 (def- checked ((args (list str))) -> i64 (!exec !io)
   (let ((r (sh/exec-cmd args "")))
@@ -46,10 +33,10 @@
     (sh/with-temp-dir "ios-app-src"
       (lambda ((tmp str)) -> i64
         (let* ((host (cat tmp "/host.als")) (src (cat tmp "/app.als"))
-               (rc (checked (append (limit "60") (list runner "--lib-dir" "lib" "ext/touch/ios/host/join_host.aln" "join" host)))))
+               (rc (checked (append (limit "60") (cons runner (append (list "--lib-dir" "lib" "ext/touch/ios/host/join_host.aln" "pick" host) (shared)))))))
           (if (not (= rc 0)) rc
             (progn
-              (write-file src (cat (select (parse-lisp (read-file host)) (shared) nil) "\n"
+              (write-file src (cat (read-file host) "\n"
                                    (read-file (cat sdk "/app_c.als")) "\n" (read-file (cat sdk "/app_rt.als")) "\n"
                                    (if (sh/file-p (cat app "/app_scene.als"))
                                      (cat (read-file (cat app "/app_scene.als")) "\n" (read-file (cat app "/app_bench.als")))

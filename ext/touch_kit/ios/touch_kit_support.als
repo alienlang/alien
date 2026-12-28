@@ -2,7 +2,7 @@
 ;;;
 ;;; - Every public method is safe on a controller that is being deallocated and never had state. A weak reference is formed only
 ;;;   to an object that says it allows one, because objc_initWeak ends the app otherwise.
-;;; - The one-argument send-super in touch_kit_abi.als serves helper classes. tk-super calls the host implementation directly.
+;;; - The one-argument send-super of the host serves helper classes. tk-super calls the host implementation directly.
 ;;; - The first copy of the Kit in a process serves every copy of the class (touch_kit_attach.als), so a call to super starts from
 ;;;   the class that carries the Kit's record, not from a class name.
 
