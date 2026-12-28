@@ -1,0 +1,463 @@
+;;; Standalone Pure-Alien INT8 matmul runtime with groupwise INT4/NF4/FP8 support.
+;;; Ready for Phase-3 router/FFI wiring; not yet wired into the live router.
+(module cuda_quant_matmul
+  (import cuda_runtime :as rt)
+  (import cuda_numeric :as num)
+  (import cuda_quant_emit :as ge)
+  (import emit_quant_matmul :as emit)
+  (export QuantRequest make-quantrequest quantrequest-handles quantrequest-mode quantrequest-m
+          quantrequest-n quantrequest-k quantrequest-out quantrequest-format quantrequest-group
+          QuantState make-quantstate quantstate-session quantstate-modules quantstate-functions
+          quantstate-workspaces quantstate-plans quantstate-lt initial-state with-session validate-request plan reference
+          dequant-value dynamic-row execute! prepare! close! workspace!)
+
+  ;; Native mode 0/1/2, format -1 means original INT8; formats 0..4 are groupwise extensions.
+  (struct QuantRequest
+    (handles (list int)) (mode int) (m int) (n int) (k int) (out int) (format int) (group int))
+
+  ;; Each stream holds AQ, AS, INT32 output and library workspace, in that order.
+  (struct QuantState
+    (session rt/Session) (modules (map int int)) (functions (map str int))
+    (workspaces (map int (list any))) (ws-order (list int)) (plans (list LtPlan)) (lt bool))
+
+  ;; Opaque Lt plan handles have a single owning cache, ordered most recently used first.
+  (struct LtPlan (key (list int)) (handle int))
+
+  ;; Cold state is valid even when its session is already poisoned.
+  (def initial-state ((s rt/Session) (lt bool)) -> QuantState (make-quantstate s (map) (map) (map) nil nil lt))
+
+  ;; Rebind session state after a driver operation or an explicit stream switch.
+  (def with-session ((st QuantState) (s rt/Session)) -> QuantState
+    (make-quantstate s (quantstate-modules st) (quantstate-functions st) (quantstate-workspaces st)
+      (quantstate-ws-order st) (quantstate-plans st) (quantstate-lt st)))
+
+  ;; Change only workspace ownership and recency, never the plan cache.
+  (def- with-workspaces ((st QuantState) (ws (map int (list any))) (order (list int))) -> QuantState
+    (make-quantstate (quantstate-session st) (quantstate-modules st) (quantstate-functions st) ws
+      order (quantstate-plans st) (quantstate-lt st)))
+
+  ;; Change only plan ownership and recency, never the stream workspaces.
+  (def- with-plans ((st QuantState) (plans (list LtPlan))) -> QuantState
+    (make-quantstate (quantstate-session st) (quantstate-modules st) (quantstate-functions st)
+      (quantstate-workspaces st) (quantstate-ws-order st) plans (quantstate-lt st)))
+
+  ;; Lookup uses session-qualified handles, including every optional scale/zero/bias.
+  (def- slots ((s rt/Session) (hs (list int))) -> (list any)
+    (if (null hs) nil (cons (if (= (car hs) 0) nil (rt/lookup-buffer s (car hs))) (slots s (cdr hs)))))
+
+  ;; Check required slots and optional stale handles before reading metadata.
+  (def- handles-code ((hs (list int)) (bs (list any)) (i int)) -> int
+    (cond ((null hs) 0)
+          ((and (null (car bs)) (or (< i 3) (not (= (car hs) 0)))) 1004)
+          ((and (not (null (car bs))) (not (= (rt/buffers-code (list (car bs))) 0))) 1004)
+          (t (handles-code (cdr hs) (cdr bs) (+ i 1)))))
+
+  ;; Exact dtype, shape and natural element alignment validation.
+  (def- shape? ((b any) (dt int) (count int)) -> bool
+    (and (not (null b)) (= (rt/buffer-dtype b) dt) (= (rt/buffer-count b) count)
+         (= (mod (rt/buffer-addr b) (rt/dtype-bytes dt)) 0)))
+
+  ;; Group sizes divide K exactly; per-channel extension is group_size=K.
+  (def validate-request ((s rt/Session) (q QuantRequest)) -> int
+    (let* ((hs (quantrequest-handles q)) (m (quantrequest-m q)) (n (quantrequest-n q)) (k (quantrequest-k q))
+           (mode (quantrequest-mode q)) (fmt (quantrequest-format q)) (group (quantrequest-group q)) (odt (quantrequest-out q)))
+      (cond ((or (< mode 0) (> mode 2) (< fmt -1) (> fmt 4)) 1004)
+            ((or (<= m 0) (<= n 0) (<= k 0) (> m 1048560) (> n 1048560)
+                 (> k (if (or (= mode 0) (>= fmt 0)) 1048576 131071))) 1004)
+            ((or (> (* m k) 9223372036854775807) (> (* n k) 9223372036854775807) (> (* m n) 9223372036854775807)) 1004)
+            ((not (= (length hs) 6)) 1004)
+            ((and (>= fmt 0) (or (not (= mode 0)) (<= group 0) (> group k) (not (= (mod k group) 0)))) 1004)
+            (t (let* ((bs (slots s hs)) (hc (handles-code hs bs 0)))
+                 (if (not (= hc 0)) hc
+                   (let* ((a (nth 0 bs)) (w (nth 1 bs)) (ws (nth 2 bs)) (as (nth 3 bs)) (bias (nth 4 bs)) (zero (nth 5 bs))
+                          (adt (rt/buffer-dtype a))
+                          (packed (or (= fmt 1) (= fmt 2)))
+                          (wc (if packed (/ (+ (* n k) 1) 2) (* n k)))
+                          (sc (if (>= fmt 0) (* n (/ k group)) n)))
+                     (cond ((not (shape? w 9 wc)) 1004) ((not (shape? ws 0 sc)) 1004)
+                           ((and (not (null bias)) (not (shape? bias 0 n))) 1004)
+                           ((or (not (= (rt/buffer-count a) (* m k)))
+                                (not (member adt (if (= mode 1) '(9) '(0 7 8))))) 1004)
+                           ((not (= (mod (rt/buffer-addr a) (rt/dtype-bytes adt)) 0)) 1004)
+                           ((and (= mode 1) (not (or (shape? as 0 1) (shape? as 0 m)))) 1004)
+                           ((and (not (= mode 1)) (not (null as))) 1004)
+                           ((and (= fmt -1) (not (null zero))) 1004)
+                           ((and (>= fmt 0) (not (null zero)) (not (shape? zero 0 sc))) 1004)
+                           ((not (member odt (if (and (= fmt -1) (> mode 0)) '(0 8) '(0 7 8)))) 1004)
+                           (t 0)))))))))
+
+  ;; Construct the exact original matmul parameter ABI, with inert optional-pointer sentinels.
+  (def plan ((s rt/Session) (q QuantRequest) (out rt/Buffer) (ws (list rt/Buffer))) -> rt/Launch
+    (let* ((bs (slots s (quantrequest-handles q))) (a (nth 0 bs)) (w (nth 1 bs)) (sc (nth 2 bs))
+           (as (nth 3 bs)) (bias (nth 4 bs)) (zero (nth 5 bs))
+           (m (quantrequest-m q)) (n (quantrequest-n q)) (k (quantrequest-k q))
+           (mode (quantrequest-mode q)) (fmt (quantrequest-format q))
+           (aq (if (= mode 2) (car ws) a)) (asc (if (= mode 2) (nth 1 ws) as))
+           (args (cond
+             ((>= fmt 0) (append (pointer-args (list a w sc zero bias out))
+                (scalar-args (list m n k (quantrequest-group q) fmt (rt/buffer-dtype a) (quantrequest-out q)))))
+             ((= mode 0) (append (pointer-args (list a w sc bias out))
+                (scalar-args (list m n k (rt/buffer-dtype a) (quantrequest-out q)))))
+             (t (append (pointer-args (list aq w asc sc bias out))
+                (scalar-args (list m n k (if (= mode 2) m (rt/buffer-count asc)) (quantrequest-out q))))))))
+      (rt/make-launch (cond ((>= fmt 0) "qm_groupwise") ((= mode 0) "qm_w8a16_matmul") (t "qm_w8a8_dp4a_matmul"))
+        (list (/ (+ n 15) 16) (/ (+ m 15) 16) 1) '(16 16 1) 0 args)))
+
+  ;; Each CUDA pointer object is exactly eight bytes, including optional null sentinels.
+  (def- pointer-args ((bs (list any))) -> (list str)
+    (if (null bs) nil (cons (rt/wire-int (if (null (car bs)) 0 (rt/buffer-addr (car bs))) 8) (pointer-args (cdr bs)))))
+
+  ;; Each native matmul dimension and dtype object is exactly four bytes after bounded validation.
+  (def- scalar-args ((xs (list int))) -> (list str)
+    (if (null xs) nil (cons (rt/wire-int (car xs) 4) (scalar-args (cdr xs)))))
+
+  ;; Exact signed byte, low-nibble-first INT4/NF4, and E4M3/E5M2 CPU weight decoding.
+  (def dequant-value ((w rt/Buffer) (sc rt/Buffer) (zero any) (fmt int) (k int) (group int) (col int) (j int)) -> f64
+    (let* ((wi (+ (* col k) j)) (packed (or (= fmt 1) (= fmt 2)))
+           (byte (rt/read-int (rt/buffer-data w) (if packed (/ wi 2) wi) 1))
+           (q (if packed (mod (if (= (mod wi 2) 0) byte (/ byte 16)) 16) byte))
+           (gi (+ (* col (/ k group)) (/ j group)))
+           (value (cond ((= fmt 0) (f64 (if (>= q 128) (- q 256) q)))
+                        ((= fmt 1) (f64 q)) ((= fmt 2) (num/nf4-value q))
+                        ((= fmt 3) (num/fp8-decode q nil)) (t (num/fp8-decode q t)))))
+      (f64* (f64- value (if (null zero) 0.0 (num/load-value zero gi))) (num/load-value sc gi))))
+
+  ;; Dynamic row quantization uses the stored rounded scale, including positive subnormal flooring.
+  (def dynamic-row ((a rt/Buffer) (row int) (k int)) -> (tuple (list int) f64)
+    (let* ((amax (row-amax a (* row k) k 0.0))
+           (valid (and (num/finite? amax) (f64> amax 0.0)))
+           (raw (num/f32 (f64/ amax 127.0)))
+           (scale (cond ((not (num/finite? amax)) amax) ((not valid) 1.0)
+                        ((f64= raw 0.0) (f32-bits->f64 1)) (t raw)))
+           (inv (if valid (f64/ 1.0 scale) 0.0)))
+      (vec (quant-row a (* row k) k inv) scale)))
+
+  ;; NaN wins over finite/infinite amax just as the native saw_nan flag does.
+  (def- row-amax ((a rt/Buffer) (off int) (n int) (acc f64)) -> f64
+    (if (= n 0) acc
+      (let ((v (num/load-value a off)))
+        (row-amax a (+ off 1) (- n 1)
+          (cond ((not (f64= acc acc)) acc) ((not (f64= v v)) v)
+                ((f64> (abs v) acc) (abs v)) (t acc))))))
+
+  ;; Quantize against the actual f32 scale, never the unrounded raw double.
+  (def- quant-row ((a rt/Buffer) (off int) (n int) (inv f64)) -> (list int)
+    (if (= n 0) nil (cons (num/round-i8 (f64* (num/load-value a off) inv)) (quant-row a (+ off 1) (- n 1) inv))))
+
+  ;; Magnitude helper for the reference's max calculation.
+  (def- abs ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
+
+  ;; CPU reference returns output bytes for all original modes and groupwise formats.
+  (def reference ((s rt/Session) (q QuantRequest)) -> str
+    (reference-rows (slots s (quantrequest-handles q)) q 0))
+
+  ;; Iterate rows, computing dynamic quantization once per row.
+  (def- reference-rows ((bs (list any)) (q QuantRequest) (row int)) -> str
+    (if (= row (quantrequest-m q)) ""
+      (let ((dyn (if (= (quantrequest-mode q) 2) (dynamic-row (car bs) row (quantrequest-k q)) (vec nil 1.0))))
+        (cat (reference-cols bs q row 0 dyn) (reference-rows bs q (+ row 1))))))
+
+  ;; Apply native double scaling in its original order, then exact output narrowing.
+  (def- reference-cols ((bs (list any)) (q QuantRequest) (row int) (col int) (dyn any)) -> str
+    (if (= col (quantrequest-n q)) ""
+      (let* ((mode (quantrequest-mode q)) (fmt (quantrequest-format q))
+             (dot (dot-value bs q row col 0 dyn 0.0))
+             (as (nth 3 bs)) (ws (nth 2 bs)) (bias (nth 4 bs))
+             (scale (if (= mode 1) (num/load-value as (if (= (rt/buffer-count as) 1) 0 row)) (at dyn 1)))
+             (scaled (if (>= fmt 0) dot
+                       (f64* (if (= mode 0) dot (f64* dot scale)) (num/load-value ws col))))
+             (value (f64+ scaled (if (null bias) 0.0 (num/load-value bias col)))))
+        (cat (num/store-value value (quantrequest-out q)) (reference-cols bs q row (+ col 1) dyn)))))
+
+  ;; Full-width integer dots stay exact in int8 modes, and f64 accumulation uses hardware FMA.
+  (def- dot-value ((bs (list any)) (q QuantRequest) (row int) (col int) (j int) (dyn any) (acc f64)) -> f64
+    (if (= j (quantrequest-k q)) acc
+      (let* ((a (car bs)) (w (nth 1 bs)) (mode (quantrequest-mode q)) (fmt (quantrequest-format q)) (k (quantrequest-k q))
+             (av (if (= mode 2) (f64 (nth (if (fixnump j) j 0) (at dyn 0))) (num/load-value a (+ (* row k) j))))
+             (wv (if (>= fmt 0) (dequant-value w (nth 2 bs) (nth 5 bs) fmt k (quantrequest-group q) col j)
+                     (num/load-value w (+ (* col k) j)))))
+        (dot-value bs q row col (+ j 1) dyn (f64-fma av wv acc)))))
+
+  ;; Cold module loading invokes only clean GIR emitters; capture never loads a module.
+  (def (load! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (fmt int) (capturing bool)) -> (tuple QuantState d int) !e
+    (let ((key (if (= fmt -1) -1 0)))
+      (cond ((> (get-or (quantstate-modules st) key 0) 0) (vec st driver 0))
+            (capturing (vec st driver 1003))
+            (t (let* (((r (tuple rt/Session d int any)) (rt/invoke! (quantstate-session st) driver 'load
+                       (list (if (= key -1) (emit/emit-quant-matmul-ptx) (ge/emit-group-ptx)))))
+                      (ns (at r 0)) (mod (at r 3)))
+                 (cond ((not (= (at r 2) 0)) (vec (with-session st ns) (at r 1) (at r 2)))
+                       ((or (not (integerp mod)) (<= mod 0)) (vec (with-session st ns) (at r 1) 1004))
+                       (t (vec (make-quantstate (rt/add-module ns mod) (put (quantstate-modules st) key mod)
+                         (quantstate-functions st) (quantstate-workspaces st) (quantstate-ws-order st)
+                         (quantstate-plans st) (quantstate-lt st)) (at r 1) 0))))))))
+
+  ;; Resolve a kernel into an inert id and classify every resolution/launch error centrally.
+  (def (launch! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (p rt/Launch) (fmt int)) -> (tuple QuantState d int) !e
+    (let* ((fn (get-or (quantstate-functions st) (rt/launch-name p) 0))
+           ((r (tuple rt/Session d int any)) (if (> fn 0) (vec (quantstate-session st) driver 0 fn)
+              (rt/invoke! (quantstate-session st) driver 'resolve
+                (list (get-or (quantstate-modules st) (if (= fmt -1) -1 0) 0) (rt/launch-name p)))))
+           (ns (with-session st (at r 0))))
+      (cond ((not (= (at r 2) 0)) (vec ns (at r 1) (at r 2)))
+            ((or (not (integerp (at r 3))) (<= (at r 3) 0)) (vec ns (at r 1) 1004))
+            (t (let* ((ready (make-quantstate (quantstate-session ns) (quantstate-modules ns)
+                       (put (quantstate-functions ns) (rt/launch-name p) (at r 3)) (quantstate-workspaces ns)
+                       (quantstate-ws-order ns) (quantstate-plans ns) (quantstate-lt ns)))
+                      ((l (tuple rt/Session d int any)) (rt/invoke! (quantstate-session ready) (at r 1) 'launch
+                        (list (at r 3) p (rt/session-stream (quantstate-session ready))))))
+                 (vec (with-session ready (at l 0)) (at l 1) (at l 2)))))))
+
+  ;; Stream recency scans at most sixteen entries, including during eviction.
+  (def- without-stream ((xs (list int)) (s int)) -> (list int)
+    (cond ((null xs) nil) ((= (car xs) s) (cdr xs))
+          (t (cons (car xs) (without-stream (cdr xs) s)))))
+
+  ;; Collect present workspace allocations before passing them to the ownership registry.
+  (def- present-buffers ((xs (list any))) -> (list rt/Buffer)
+    (cond ((null xs) nil) ((null (car xs)) (present-buffers (cdr xs)))
+          (t (cons (car xs) (present-buffers (cdr xs))))))
+
+  ;; Retire a victim before releasing it so a partial free cannot leave a stale cache hit.
+  (def (room! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (stream int)) -> (tuple QuantState d int) !e
+    (let ((ks (quantstate-ws-order st)))
+      (if (or (member stream ks) (< (length ks) 16)) (vec st driver 0)
+        (let* ((victim (nth 15 ks)) (ws (quantstate-workspaces st))
+               ((r (tuple rt/Session d int)) (rt/release-many! (quantstate-session st) driver
+                 (present-buffers (get-or ws victim nil)))))
+          (vec (with-workspaces (with-session st (at r 0)) (del ws victim) (without-stream ks victim)) (at r 1) (at r 2))))))
+
+  ;; Grow one slot only when needed. All quantization scratch aligns to 256 bytes.
+  (def (ensure-buffer! d !e :where (rt/CudaDriver d !e))
+      ((s rt/Session) (driver d) (old any) (bytes int) (dt int)) -> (tuple rt/Session d int any) !e
+    (if (and (not (null old)) (>= (rt/buffer-bytes old) bytes)) (vec s driver 0 old)
+      (rt/allocate! s driver (/ (* (/ (+ bytes 255) 256) 256) (rt/dtype-bytes dt)) dt)))
+
+  ;; Return a newly allocated buffer, excluding a reused or absent slot.
+  (def- changed-buffer ((old any) (next any)) -> any
+    (if (and (not (null next)) (or (null old) (not (= (rt/buffer-handle old) (rt/buffer-handle next))))) next nil))
+
+  ;; Replace one pair without changing the other stream-local buffers.
+  (def- workspace-pair ((old (list any)) (dyn bool) (a any) (b any)) -> (list any)
+    (if dyn (list a b (nth 2 old) (nth 3 old)) (list (car old) (nth 1 old) b a)))
+
+  ;; Roll back the first new allocation on second-allocation failure, preserving the original status.
+  (def (grow-pair! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (dyn bool) (bytes-a int) (bytes-b int)) -> (tuple QuantState d int (list any)) !e
+    (let* ((s (quantstate-session st)) (stream (rt/session-stream s))
+           (old (get-or (quantstate-workspaces st) stream '(nil nil nil nil)))
+           (oa (nth (if dyn 0 3) old)) (ob (nth (if dyn 1 2) old))
+           ((a (tuple rt/Session d int any)) (ensure-buffer! s driver oa bytes-a 9)))
+      (if (not (= (at a 2) 0)) (vec (with-session st (at a 0)) (at a 1) (at a 2) nil)
+        (let (((b (tuple rt/Session d int any)) (ensure-buffer! (at a 0) (at a 1) ob bytes-b 0)))
+          (if (not (= (at b 2) 0))
+            (let (((r (tuple rt/Session d int)) (rt/release-many! (at b 0) (at b 1)
+                     (present-buffers (list (changed-buffer oa (at a 3)))))))
+              (vec (with-session st (at r 0)) (at r 1) (at b 2) nil))
+            (let* ((ws (workspace-pair old dyn (at a 3) (at b 3)))
+                   (retired (present-buffers (list (changed-buffer (at a 3) oa) (changed-buffer (at b 3) ob))))
+                   (next (with-workspaces st (put (quantstate-workspaces st) stream ws)
+                           (cons stream (without-stream (quantstate-ws-order st) stream))))
+                   ((r (tuple rt/Session d int)) (rt/release-many! (at b 0) (at b 1) retired)))
+              (vec (with-session next (at r 0)) (at r 1) (at r 2) ws)))))))
+
+  ;; Dynamic quantization and Lt both reuse private buffers on their selected stream.
+  (def (stream-scratch! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (q QuantRequest) (dyn bool)) -> (tuple QuantState d int (list any)) !e
+    (let* ((m (quantrequest-m q)) (stream (rt/session-stream (quantstate-session st)))
+           ((r (tuple QuantState d int)) (room! st driver stream)))
+      (if (not (= (at r 2) 0)) (vec (at r 0) (at r 1) (at r 2) nil)
+        (grow-pair! (at r 0) (at r 1) dyn (if dyn (* m (quantrequest-k q)) 33554432)
+          (* 4 m (if dyn 1 (quantrequest-n q)))))))
+
+  ;; The direct workspace API has the same capture and per-thread refusal as execute.
+  (def (workspace! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (q QuantRequest)) -> (tuple QuantState d int (list any)) !e
+    (let (((c (tuple rt/Session d int bool)) (rt/capture! (quantstate-session st) driver t)))
+      (cond ((not (= (at c 2) 0)) (vec (with-session st (at c 0)) (at c 1) (at c 2) nil))
+            ((= (rt/session-stream (at c 0)) 2) (vec st (at c 1) 1004 nil))
+            (t (stream-scratch! (with-session st (at c 0)) (at c 1) q t)))))
+
+  ;; Preparation loads both native and extension modules before capture, without scratch effects.
+  (def (prepare! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (owner int)) -> (tuple QuantState d int) !e
+    (let ((ec (rt/enter-code (quantstate-session st) owner)))
+      (if (not (= ec 0)) (vec st driver ec)
+        (let (((c (tuple rt/Session d int bool)) (rt/capture! (quantstate-session st) driver t)))
+          (if (not (= (at c 2) 0)) (vec (with-session st (at c 0)) (at c 1) (at c 2))
+            (let (((l (tuple QuantState d int)) (load! (with-session st (at c 0)) (at c 1) -1 nil)))
+              (if (not (= (at l 2) 0)) l (load! (at l 0) (at l 1) 0 nil))))))))
+
+  ;; Ownership and poison precede even the request type test and optional-handle parsing.
+  (def (execute! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (owner int) (request any)) -> (tuple QuantState d int any) !e
+    (let ((ec (rt/enter-code (quantstate-session st) owner)))
+      (cond ((not (= ec 0)) (vec st driver ec nil))
+            ((not (quantrequest-p request)) (vec st driver 1004 nil))
+            ((not (= (validate-request (quantstate-session st) request) 0)) (vec st driver 1004 nil))
+            (t (execute-valid! st driver request)))))
+
+  ;; Dynamic scratch refuses any capture and the per-thread sentinel before allocation/launch.
+  (def (execute-valid! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (q QuantRequest)) -> (tuple QuantState d int any) !e
+    (let* ((s (quantstate-session st)) (dyn (= (quantrequest-mode q) 2))
+           ((c (tuple rt/Session d int bool)) (rt/capture! s driver dyn)))
+      (cond ((not (= (at c 2) 0)) (vec (with-session st (at c 0)) (at c 1) (at c 2) nil))
+            ((and (at c 3) (not (rt/session-capture s))) (vec st (at c 1) 1003 nil))
+            ((and dyn (= (rt/session-stream s) 2)) (vec st (at c 1) 1004 nil))
+            (t (let (((l (tuple QuantState d int)) (load! (with-session st (at c 0)) (at c 1) (quantrequest-format q) (at c 3))))
+                 (if (not (= (at l 2) 0)) (vec (at l 0) (at l 1) (at l 2) nil)
+                   (let (((w (tuple QuantState d int (list any)))
+                          (if dyn (stream-scratch! (at l 0) (at l 1) q t) (vec (at l 0) (at l 1) 0 nil))))
+                     (if (not (= (at w 2) 0)) (vec (at w 0) (at w 1) (at w 2) nil)
+                       (allocate-run! (at w 0) (at w 1) q (at w 3))))))))))
+
+  ;; A failed launch rolls back the output after quiescence, and never frees after poison.
+  (def (allocate-run! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (q QuantRequest) (ws (list any))) -> (tuple QuantState d int any) !e
+    (let (((a (tuple rt/Session d int any)) (rt/allocate! (quantstate-session st) driver
+            (* (quantrequest-m q) (quantrequest-n q)) (quantrequest-out q))))
+      (if (not (= (at a 2) 0)) (vec (with-session st (at a 0)) (at a 1) (at a 2) nil)
+        (let* ((ns (with-session st (at a 0))) (out (at a 3))
+               ((dq (tuple QuantState d int)) (if (= (quantrequest-mode q) 2)
+                 (launch! ns (at a 1) (rt/make-launch "qm_dyn_quant_row" (list (quantrequest-m q) 1 1) '(256 1 1) 0
+                   (append (pointer-args (list (car (slots (at a 0) (quantrequest-handles q))) (car ws) (nth 1 ws)))
+                     (scalar-args (list (quantrequest-m q) (quantrequest-k q)
+                       (rt/buffer-dtype (car (slots (at a 0) (quantrequest-handles q)))))))) -1)
+                 (vec ns (at a 1) 0))))
+          (if (not (= (at dq 2) 0)) (rollback-output! (at dq 0) (at dq 1) out (at dq 2))
+            (let* (((lt (tuple QuantState d int bool)) (try-lt! (at dq 0) (at dq 1) q out ws))
+                   ((r (tuple QuantState d int))
+                    (if (or (not (= (at lt 2) 0)) (at lt 3)) (vec (at lt 0) (at lt 1) (at lt 2))
+                      (launch! (at lt 0) (at lt 1) (plan (quantstate-session (at lt 0)) q out ws) (quantrequest-format q)))))
+              (if (= (at r 2) 0) (vec (at r 0) (at r 1) 0 out)
+                (rollback-output! (at r 0) (at r 1) out (at r 2)))))))))
+
+  ;; Keep the launch error even if cleanup also fails; the registry retains unreleased memory.
+  (def (rollback-output! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (out rt/Buffer) (rc int)) -> (tuple QuantState d int any) !e
+    (let (((r (tuple rt/Session d int)) (rt/release! (quantstate-session st) driver out)))
+      (vec (with-session st (at r 0)) (at r 1) rc nil)))
+
+  ;; LRU lookup scans at most sixteen descriptors and promotes a hit.
+  (def- find-plan ((plans (list LtPlan)) (key (list int))) -> any
+    (cond ((null plans) nil) ((equal (ltplan-key (car plans)) key) (car plans))
+          (t (find-plan (cdr plans) key))))
+
+  ;; Remove an entry before calling the consuming driver destructor, even if it reports an error.
+  (def- without-plan ((plans (list LtPlan)) (key (list int))) -> (list LtPlan)
+    (cond ((null plans) nil) ((equal (ltplan-key (car plans)) key) (cdr plans))
+          (t (cons (car plans) (without-plan (cdr plans) key)))))
+
+  ;; Host descriptors may be destroyed after Lt submit, independently of live GPU scratch.
+  (def (drop-plan! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (plan LtPlan)) -> (tuple QuantState d int) !e
+    (let* ((retired (with-plans st (without-plan (quantstate-plans st) (ltplan-key plan))))
+           ((r (tuple rt/Session d int any)) (rt/invoke! (quantstate-session st) driver
+              'lt-destroy (list (ltplan-handle plan)))))
+      (vec (with-session retired (at r 0)) (at r 1) (at r 2))))
+
+  ;; Hits just promote recency; a failed plan creation must not evict a valid descriptor.
+  (def (ensure-plan! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (key (list int))) -> (tuple QuantState d int int) !e
+    (let* ((cache (quantstate-plans st)) (hit (find-plan cache key)))
+      (if (not (null hit))
+        (vec (with-plans st (cons hit (without-plan cache key))) driver 0 (ltplan-handle hit))
+        (create-plan! st driver key))))
+
+  ;; Defend the single-owner invariant even if a driver hands back an existing live id.
+  (def- plan-handle-live? ((plans (list LtPlan)) (h int)) -> bool
+    (and (not (null plans)) (or (= (ltplan-handle (car plans)) h) (plan-handle-live? (cdr plans) h))))
+
+  ;; The fresh descriptor is temporary until its LRU victim is retired, just as in C.
+  (def (install-plan! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (fresh LtPlan)) -> (tuple QuantState d int int) !e
+    (let* ((cache (quantstate-plans st))
+           ((r (tuple QuantState d int)) (if (= (length cache) 16) (drop-plan! st driver (nth 15 cache))
+                                                                 (vec st driver 0)))
+           (ns (at r 0)) (installed (with-plans ns (cons fresh (quantstate-plans ns)))))
+      (cond ((= (at r 2) 0) (vec installed (at r 1) 0 (ltplan-handle fresh)))
+            ((rt/session-poison (quantstate-session ns)) (vec installed (at r 1) (at r 2) 0))
+            (t (let (((x (tuple QuantState d int)) (drop-plan! ns (at r 1) fresh)))
+                 (vec (at x 0) (at x 1) (at r 2) 0))))))
+
+  ;; A valid plan handle transfers ownership even if its reported workspace cannot be used.
+  (def (create-plan! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (key (list int))) -> (tuple QuantState d int int) !e
+    (let* (((r (tuple rt/Session d int any)) (rt/invoke! (quantstate-session st) driver 'lt-plan key))
+           (ns (with-session st (at r 0))) (p (at r 3)))
+      (cond ((rt/session-poison (at r 0)) (vec ns (at r 1) (at r 2) 0))
+            ((or (not (= (at r 2) 0)) (not (vecp p)) (not (= (len p) 2))
+                 (not (integerp (at p 0))) (not (rt/range-ok? (at p 0) 0))
+                 (plan-handle-live? (quantstate-plans ns) (at p 0))) (vec ns (at r 1) 0 0))
+            (t (let ((plan (make-ltplan key (at p 0))))
+                 (if (and (integerp (at p 1)) (>= (at p 1) 0) (<= (at p 1) 33554432))
+                   (install-plan! ns (at r 1) plan)
+                   (let (((x (tuple QuantState d int)) (drop-plan! ns (at r 1) plan)))
+                     (vec (at x 0) (at x 1) (at x 2) 0))))))))
+
+  ;; Optional cuBLASLt INT8 uses data-only plan handles and falls back to DP4A safely.
+  (def (try-lt! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (q QuantRequest) (out rt/Buffer) (ws (list any))) -> (tuple QuantState d int bool) !e
+    (let* ((s (quantstate-session st)) (bs (slots s (quantrequest-handles q)))
+           (a (if (= (quantrequest-mode q) 2) (car ws) (car bs))) (w (nth 1 bs))
+           (m (quantrequest-m q)) (n (quantrequest-n q)) (k (quantrequest-k q)))
+      (if (or (not (quantstate-lt st)) (not (= (quantrequest-format q) -1)) (= (quantrequest-mode q) 0)
+              (rt/session-capture s) (rt/session-stuck s) (= (rt/session-stream s) 2)
+              (< m 16) (not (= (mod n 4) 0)) (not (= (mod k 4) 0))
+              (not (= (mod (rt/buffer-addr a) 16) 0)) (not (= (mod (rt/buffer-addr w) 16) 0)))
+        (vec st driver 0 nil)
+        (let (((p (tuple QuantState d int int)) (ensure-plan! st driver (list m n k))))
+          (if (or (not (= (at p 2) 0)) (= (at p 3) 0)) (vec (at p 0) (at p 1) (at p 2) nil)
+            (run-lt! (at p 0) (at p 1) q out bs a (at p 3)))))))
+
+  ;; Lt scratch is stream-local; recoverable allocation or submit failures fall back to DP4A.
+  (def (run-lt! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d) (q QuantRequest) (out rt/Buffer) (bs (list any)) (a rt/Buffer) (h int))
+      -> (tuple QuantState d int bool) !e
+    (let (((w (tuple QuantState d int (list any))) (stream-scratch! st driver q nil)))
+      (cond ((rt/session-poison (quantstate-session (at w 0))) (vec (at w 0) (at w 1) (at w 2) nil))
+            ((not (= (at w 2) 0)) (vec (at w 0) (at w 1) 0 nil))
+            (t (let* ((sw (at w 3)) (i32 (nth 2 sw)) (s (quantstate-session (at w 0)))
+                      ((r (tuple rt/Session d int any)) (rt/invoke! s (at w 1) 'lt-run
+                        (list h (rt/buffer-addr (nth 1 bs)) (rt/buffer-addr a) (rt/buffer-addr i32)
+                          (rt/buffer-addr (nth 3 sw)) (rt/session-stream s))))
+                      (ns (with-session (at w 0) (at r 0))))
+                 (cond ((rt/session-poison (at r 0)) (vec ns (at r 1) (at r 2) nil))
+                       ((not (= (at r 2) 0)) (vec ns (at r 1) 0 nil))
+                       (t (let (((dq (tuple QuantState d int)) (launch! ns (at r 1) (dequant-plan q out bs sw) -1)))
+                            (vec (at dq 0) (at dq 1) (at dq 2) t)))))))))
+
+  ;; Construct the native INT32 epilogue call frame after a successful Lt submission.
+  (def- dequant-plan ((q QuantRequest) (out rt/Buffer) (bs (list any)) (ws (list any))) -> rt/Launch
+    (let* ((m (quantrequest-m q)) (n (quantrequest-n q)) (dyn (= (quantrequest-mode q) 2))
+           (as (if dyn (nth 1 ws) (nth 3 bs))))
+      (rt/make-launch "qm_dequant_i32_bias" (list (/ (+ (* m n) 255) 256) 1 1) '(256 1 1) 0
+        (append (pointer-args (list (nth 2 ws) as (nth 2 bs) (nth 4 bs) out))
+          (scalar-args (list m n (if dyn m (rt/buffer-count as)) (quantrequest-out q)))))))
+
+  ;; Each successful or failed destroy attempt removes exactly that handle from the live cache.
+  (def (destroy-lt! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d)) -> (tuple QuantState d int) !e
+    (if (null (quantstate-plans st)) (vec st driver 0)
+      (let (((r (tuple QuantState d int)) (drop-plan! st driver (car (quantstate-plans st)))))
+        (if (not (= (at r 2) 0)) r (destroy-lt! (at r 0) (at r 1))))))
+
+  ;; All owning streams are drained before close; partial failures return the reduced cache.
+  (def (close! d !e :where (rt/CudaDriver d !e))
+      ((st QuantState) (driver d)) -> (tuple QuantState d int) !e
+    (let (((r (tuple rt/Session d int)) (rt/drain! (quantstate-session st) driver)))
+      (if (not (= (at r 2) 0)) (vec (with-session st (at r 0)) (at r 1) (at r 2))
+        (let (((lt (tuple QuantState d int)) (destroy-lt! (with-session st (at r 0)) (at r 1))))
+          (if (not (= (at lt 2) 0)) lt
+            (let* ((s (quantstate-session (at lt 0)))
+                   ((end (tuple rt/Session d int)) (rt/teardown! s (at lt 1)))
+                   (next (at end 0)))
+              ;; Keep remaining ownership for close retries without reusing released cache entries.
+              (vec (if (or (= (at end 2) 0) (not (equal (rt/session-owned s) (rt/session-owned next)))
+                            (not (equal (rt/session-modules s) (rt/session-modules next))))
+                     (initial-state next (quantstate-lt st)) (with-session (at lt 0) next))
+                (at end 1) (at end 2)))))))))

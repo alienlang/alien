@@ -1,0 +1,202 @@
+;;; Scalar wire codecs and CPU reference math, independent of any driver.
+(module cuda_numeric
+  (import cuda_runtime :as rt)
+  (import ml.num :as num)
+  (import ml.math_pure :as mp)
+  (export f32 finite? f32-wire load-value store-value sigmoid fp8-decode fp8-encode
+          half-decode half-encode bf16-encode round-i8 nf4-value swish-row swish-backward
+          row-scale)
+
+  ;; Narrow each native float operation at exactly the CPU reference assignment boundary.
+  (def f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; Finite in both binary64 and binary32; overflow and NaN are rejected.
+  (def finite? ((x f64)) -> bool (f64= (f64- (f32 x) (f32 x)) 0.0))
+
+  ;; Scalars are wire objects, not raw host pointers stored as fixnums.
+  (def f32-wire ((x f64)) -> str (rt/wire-int (f64->f32-bits x) 4))
+
+  ;; Widen binary16 exactly, including signed zero, infinity and NaN.
+  (def half-decode ((h int)) -> f64
+    (let* ((neg (>= h 32768)) (mag (mod h 32768)) (e (/ mag 1024)) (m (mod mag 1024))
+           (v (cond ((= e 0) (f64* (f64 m) 5.960464477539063e-8))
+                    ((= e 31) (if (= m 0) (num/f64-inf) (num/f64-nan)))
+                    (t (f64* (f64+ 1.0 (f64/ (f64 m) 1024.0)) (pow2 (- e 15)))))))
+      (if neg (f64* -1.0 v) v)))
+
+  ;; Small exact powers of two do not pass through an approximate exponentiation routine.
+  (def- pow2 ((e int)) -> f64
+    (cond ((= e 0) 1.0) ((> e 0) (f64* 2.0 (pow2 (- e 1))))
+          (t (f64* 0.5 (pow2 (+ e 1))))))
+
+  ;; Locate the lower binary16 neighbor; midpoint ties use the even encoding.
+  (def- half-lower ((v f64) (lo int) (hi int)) -> int
+    (if (<= (- hi lo) 1) lo
+      (let ((mid (/ (+ lo hi) 2)))
+        (if (f64> (half-decode mid) v) (half-lower v lo mid) (half-lower v mid hi)))))
+
+  ;; Direct f64 to binary16 RN-even avoids double-rounding, including overflow at 65520.
+  (def half-encode ((v f64)) -> int
+    (let ((sg (if (= (num/f64-signbit v) 1) 32768 0)) (a (num/f64-abs v)))
+      (+ sg (cond ((num/f64-nan-p v) 32256) ((num/f64-inf-p v) 31744)
+                  ((not (f64< a 65520.0)) 31744)
+                  ((not (f64< a 65504.0)) 31743)
+                  (t (let* ((lo (half-lower a 0 31744)) (hi (+ lo 1))
+                            (dl (f64- a (half-decode lo))) (dh (f64- (half-decode hi) a)))
+                       (if (or (f64< dl dh) (and (f64= dl dh) (= (mod lo 2) 0))) lo hi)))))))
+
+  ;; Round-to-odd f32 narrowing before BF16 RN-even preserves the exact f64 midpoint side.
+  (def bf16-encode ((v f64)) -> int
+    (let* ((f (f32 v)) (u (f64->f32-bits f)) (sg (if (>= u 2147483648) 32768 0))
+           (mag (mod u 2147483648)))
+      (if (>= mag 2139095040) (+ sg (if (> mag 2139095040) 32704 32640))
+        (let* ((odd (if (and (not (f64= f v)) (= (mod mag 2) 0))
+                     (if (f64< (num/f64-abs f) (num/f64-abs v)) (+ mag 1) (- mag 1)) mag))
+               (hi (/ odd 65536)) (low (mod odd 65536)))
+          (+ sg hi (if (or (> low 32768) (and (= low 32768) (= (mod hi 2) 1))) 1 0))))))
+
+  ;; E4M3FN and E5M2 decode, with exact subnormals and special-value encodings.
+  (def fp8-decode ((b int) (e5 bool)) -> f64
+    (let* ((sg (if (>= b 128) -1.0 1.0)) (mag (mod b 128))
+           (base (if e5 4 8)) (e (/ mag base)) (m (mod mag base))
+           (bias (if e5 15 7)))
+      (f64* sg (cond ((or (and e5 (= e 31) (> m 0)) (and (not e5) (= mag 127))) (num/f64-nan))
+                    ((and e5 (= mag 124)) (num/f64-inf))
+                    ((= e 0) (f64* (f64/ (f64 m) (f64 base)) (pow2 (- 1 bias))))
+                    (t (f64* (f64+ 1.0 (f64/ (f64 m) (f64 base))) (pow2 (- e bias))))))))
+
+  ;; Saturating OFP8 RN-even search is deliberately independent of the PTX codec.
+  (def- fp8-nearest ((a f64) (e5 bool) (i int) (best int) (dist f64)) -> int
+    (if (> i (if e5 123 126)) best
+      (let ((nd (num/f64-abs (f64- a (fp8-decode i e5)))))
+        (if (or (f64< nd dist) (and (f64= nd dist) (= (mod i 2) 0)))
+          (fp8-nearest a e5 (+ i 1) i nd) (fp8-nearest a e5 (+ i 1) best dist)))))
+
+  ;; Encode after native f32 rounding, saturating infinity and canonicalizing NaN.
+  (def fp8-encode ((v f64) (e5 bool)) -> int
+    (let ((x (f32 v)))
+      (if (num/f64-nan-p x) 127
+        (let ((a (num/f64-abs x)))
+          (+ (if (= (num/f64-signbit x) 1) 128 0)
+             (if (not (f64< a (if e5 57344.0 448.0))) (if e5 123 126)
+               (fp8-nearest a e5 0 0 a)))))))
+
+  ;; Decode CPU slots using the exact runtime dtype codes.
+  (def load-value ((b rt/Buffer) (i int)) -> f64
+    (let* ((dt (rt/buffer-dtype b)) (off (* i (rt/dtype-bytes dt)))
+           (u (rt/read-int (rt/buffer-data b) off (rt/dtype-bytes dt))))
+      (cond ((= dt 7) (half-decode u))
+            ((= dt 8) (let ((bits (* u 65536))) (if (fixnump bits) (f32-bits->f64 bits) 0.0)))
+            ((= dt 9) (f64 (if (>= u 128) (- u 256) u)))
+            (t (if (fixnump u) (f32-bits->f64 u) 0.0)))))
+
+  ;; Output rounding is direct f64 RN for halfs, not f32 RN followed by half RN.
+  (def store-value ((v f64) (dt int)) -> str
+    (cond ((= dt 7) (rt/wire-int (half-encode v) 2))
+          ((= dt 8) (rt/wire-int (bf16-encode v) 2))
+          ((= dt 9) (rt/wire-int (round-i8 v) 1)) (t (f32-wire v))))
+
+  ;; Deterministic signed int8 RN-even, clamped to [-127,127], NaN maps to zero.
+  (def round-i8 ((x f64)) -> int
+    (cond ((num/f64-nan-p x) 0) ((not (f64< x 127.0)) 127) ((not (f64> x -127.0)) -127)
+          (t (let* ((fl (num/f64-floor x)) (i (int fl)) (d (f64- x fl)))
+               (+ i (if (or (f64> d 0.5) (and (f64= d 0.5) (= (mod i 2) 1))) 1 0))))))
+
+  ;; Canonical NF4 codebook; values are rounded to the published f32 representation.
+  (def nf4-value ((q int)) -> f64
+    (f32 (nth (if (fixnump q) q 0) '(-1.0 -0.6961928009986877 -0.5250730514526367 -0.39491748809814453
+      -0.28444138169288635 -0.18477343022823334 -0.09105003625154495 0.0
+      0.07958029955625534 0.16093020141124725 0.24611230194568634 0.33791524171829224
+      0.44070982933044434 0.5626170039176941 0.7229568362236023 1.0))))
+
+  ;; Stable libm-style sigmoid with the reference's explicit -88 cutoff.
+  (def sigmoid ((x f64)) -> f64
+    (f32 (cond ((num/f64-nan-p x) x) ((f64< x -88.0) 0.0)
+               ((not (f64< x 0.0)) (f64/ 1.0 (f64+ 1.0 (mp/exp (f64* -1.0 x)))))
+               (t (let ((e (mp/exp x))) (f64/ e (f64+ 1.0 e)))))))
+
+  ;; Dynamic amax clamps infinity/NaN to FLT_MAX and floors the row scale to 1e-12f.
+  (def row-scale ((amax f64) (e5 bool)) -> f64
+    (let ((a (if (finite? amax) amax 3.4028234663852886e38)))
+      (num/f64-max-nan (f32 (f64/ a (if e5 57344.0 448.0))) (f32 1e-12))))
+
+  ;; Double statistics over f32 residual additions, then f32 affine and SiLU/gated activation.
+  (def swish-row ((x (list f64)) (res (list f64)) (gamma (list f64)) (beta (list f64))
+                  (eps f64) (mode int)) -> (tuple (list f64) f64 f64 (list f64))
+    (let* ((v (add-res x res)) (d (length v))
+           (inv-d (f64/ 1.0 (f64 d)))
+           (mu (if (>= mode 2) 0.0 (f64* (sum v) inv-d)))
+           (rs (f32 (f64/ 1.0 (f64sqrt (f64+ (f64* (variance v mu) inv-d) (f32 eps)))))))
+      (vec (transform v gamma beta (f32 mu) rs (= (mod mode 2) 1)) (f32 mu) rs v)))
+
+  ;; Residual addition has native float, not double, precision.
+  (def- add-res ((x (list f64)) (r (list f64))) -> (list f64)
+    (if (null x) nil (cons (f32 (f64+ (car x) (if (null r) 0.0 (car r))))
+      (add-res (cdr x) (if (null r) nil (cdr r))))))
+
+  ;; Sum in double precision, in input order.
+  (def- sum ((xs (list f64))) -> f64 (sum-loop xs 0.0))
+
+  ;; Preserve the native left-to-right double accumulation order.
+  (def- sum-loop ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc (sum-loop (cdr xs) (f64+ acc (car xs)))))
+
+  ;; Two-pass centered variance matches the CPU reference, including RMS mu=0.
+  (def- variance ((xs (list f64)) (mu f64)) -> f64 (variance-loop xs mu 0.0))
+
+  ;; Native variance is a left fold, not a reassociated recursive sum.
+  (def- variance-loop ((xs (list f64)) (mu f64) (acc f64)) -> f64
+    (if (null xs) acc (let ((v (f64- (car xs) mu)))
+      (variance-loop (cdr xs) mu (f64+ acc (f64* v v))))))
+
+  ;; Each float intermediate is rounded as in ffi_swish_ln_fwd_cpu.
+  (def- transform ((xs (list f64)) (gs (list f64)) (bs (list f64)) (mu f64) (rs f64) (gated bool)) -> (list f64)
+    (if (null xs) nil
+      (let* ((xh (f32 (f64* (f32 (f64- (car xs) mu)) rs)))
+             (h (f32 (f64+ (f32 (f64* xh (if (null gs) 1.0 (car gs)))) (if (null bs) 0.0 (car bs))))))
+        (cons (f32 (f64* (if gated (car xs) h) (sigmoid h)))
+          (transform (cdr xs) (if (null gs) nil (cdr gs)) (if (null bs) nil (cdr bs)) mu rs gated)))))
+
+  ;; Exact backward dh intermediates and double row reductions; returns dx, dgamma, dbeta.
+  (def swish-backward ((dy (list f64)) (x (list f64)) (g (list f64)) (b (list f64))
+                       (mu f64) (rs f64) (mode int)) -> (tuple (list f64) (list f64) (list f64))
+    (let* ((es (back-elems dy x g b mu rs (= (mod mode 2) 1)))
+           (s1 (back-sum es nil)) (s2 (back-sum es t)) (inv-d (f64/ 1.0 (f64 (length x))))
+           (k1 (if (>= mode 2) 0.0 (f64* (f64* s1 inv-d) rs))) (k2 (f64* (f64* s2 inv-d) rs)))
+      (vec (back-dx es k1 k2 rs (= (mod mode 2) 1))
+           (back-grad es t) (back-grad es nil))))
+
+  ;; Return the per-element parameter gradient without storing callbacks.
+  (def- back-grad ((es (list any)) (gamma bool)) -> (list f64)
+    (if (null es) nil
+      (cons (if gamma (f64* (at (car es) 3) (at (car es) 0)) (at (car es) 3))
+        (back-grad (cdr es) gamma))))
+
+  ;; Element tuple is xhat, gamma, dy*sigmoid, dh, matching native float multiplication order.
+  (def- back-elems ((dy (list f64)) (x (list f64)) (g (list f64)) (b (list f64))
+                    (mu f64) (rs f64) (gated bool)) -> (list any)
+    (if (null x) nil
+      (let* ((gv (if (null g) 1.0 (car g)))
+             (xh (f32 (f64* (f32 (f64- (car x) mu)) rs)))
+             (h (f32 (f64+ (f32 (f64* xh gv)) (if (null b) 0.0 (car b)))))
+             (sig (sigmoid h)) (om (f32 (f64- 1.0 sig))) (dys (f32 (f64* (car dy) sig)))
+             (dh (if gated (f32 (f64* (f32 (f64* dys (car x))) om))
+                   (f32 (f64* dys (f32 (f64+ 1.0 (f32 (f64* h om)))))))))
+        (cons (vec xh gv dys dh) (back-elems (cdr dy) (cdr x) (if (null g) nil (cdr g))
+          (if (null b) nil (cdr b)) mu rs gated)))))
+
+  ;; Parameter-gradient row reductions are double, never atomics.
+  (def- back-sum ((es (list any)) (xh bool)) -> f64 (back-sum-loop es xh 0.0))
+
+  ;; Match the sequential native backward reduction order exactly.
+  (def- back-sum-loop ((es (list any)) (xh bool) (acc f64)) -> f64
+    (if (null es) acc (back-sum-loop (cdr es) xh (f64+ acc
+      (f64* (f64* (at (car es) 3) (at (car es) 1)) (if xh (at (car es) 0) 1.0))))))
+
+  ;; Final dx is narrowed once after the double expression.
+  (def- back-dx ((es (list any)) (k1 f64) (k2 f64) (rs f64) (gated bool)) -> (list f64)
+    (if (null es) nil
+      (let ((e (car es)))
+        (cons (f32 (f64- (f64- (f64+ (if gated (at e 2) 0.0)
+          (f64* (f64* (at e 3) (at e 1)) rs)) k1) (f64* k2 (at e 0))))
+          (back-dx (cdr es) k1 k2 rs gated))))))
