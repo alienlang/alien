@@ -1,0 +1,504 @@
+;;; Probe of ext/ml/rt_cublaslt_fp8.h for tests/ml/ffi/m18_fp8_lt_ffi_test.aln: descriptor ABI, eager scratch growth,
+;;; CUDA graph capture and replay, direct FP8 codecs, transpose, and the BF16-bias route.
+;;;
+;;; The suite compiles the header into an object of its own with every static function made external and rt_ renamed to hdr_, so this program
+;;; calls the same code that the runtime library contains. Offsets come from that object's debug info, through the
+;;; generated module fp8_lt_facts. The --probe-* modes report raw POSIX and loader results to the suite's policy code.
+
+(import str :as s)
+(import ml.bin_codec :as bc)
+(import fp8_lt_facts :only (fact))
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-lstat "lstat" ((path c-str) (st c-ptr)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+
+(extern-c gpu-create "alien_ml_ffi_gpu_create" ((backend c-str) (dev i32) (threads i32)) -> c-ptr)
+(extern-c last-error "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c gpu-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c gpu-stats "alien_ml_ffi_stats" ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
+(extern-c lt-prepare "alien_ml_ffi_fp8_lt_prepare" ((st c-ptr) (scratch i64)) -> i32)
+
+(extern-c post-desc-flags "fp8_as_post_desc_flags" ((d c-ptr) (n i64) (dt i64) (epi i64) (opt i64)) -> i64)
+(extern-c epi-info "fp8_as_epi_info" ((epi i64)) -> i64)
+(extern-c h-apply-desc "hdr_fp8_apply_desc_plan"
+  ((lt c-ptr) (key c-ptr) (op c-ptr) (la c-ptr) (lb c-ptr) (lc c-ptr) (ld c-ptr) (ignore bool)) -> bool)
+(extern-c h-entry-destroy "hdr_fp8_cache_entry_destroy" ((lt c-ptr) (e c-ptr)) -> void)
+(extern-c h-lt-init "hdr_cublaslt_init" ((st c-ptr) (eb c-ptr) (n u64)) -> bool)
+(extern-c h-lt-shutdown "hdr_cublaslt_shutdown" ((st c-ptr)) -> void)
+(extern-c h-engine-init "hdr_fp8_lt_engine_init" ((st c-ptr) (eng c-ptr) (eb c-ptr) (n u64)) -> bool)
+(extern-c h-engine-free "hdr_fp8_lt_engine_free" ((st c-ptr) (eng c-ptr)) -> void)
+(extern-c h-warmup "hdr_fp8_lt_engine_warmup_stream" ((st c-ptr) (eng c-ptr) (s c-ptr) (min u64) (eb c-ptr) (n u64)) -> bool)
+(extern-c h-slot "hdr_fp8_get_stream_slot" ((st c-ptr) (eng c-ptr) (s c-ptr) (cap bool) (eb c-ptr) (n u64)) -> c-ptr)
+(extern-c h-gemm "hdr_fp8_lt_gemm_ex_cap" ((st c-ptr) (eng c-ptr) (d c-ptr) (cap bool) (ec c-ptr) (eb c-ptr) (n u64)) -> bool)
+(extern-c h-post "hdr_fp8_launch_post_flags"
+  ((st c-ptr) (eng c-ptr) (s c-ptr) (in u64) (d c-ptr) (flags u32) (amax bool) (ec c-ptr) (eb c-ptr) (n u64)) -> bool)
+(extern-c h-dequant "hdr_fp8_launch_dequant_f32"
+  ((st c-ptr) (eng c-ptr) (s c-ptr) (src u64) (dst u64) (n i64) (e5 i32) (ec c-ptr) (eb c-ptr) (ez u64)) -> bool)
+(extern-c h-transpose "hdr_fp8_launch_transpose"
+  ((st c-ptr) (eng c-ptr) (s c-ptr) (src u64) (dst u64) (rows i64) (cols i64) (ec c-ptr) (eb c-ptr) (ez u64)) -> bool)
+
+;; One probe run: CUDA library, runtime state, FP8 engine, error buffers (64 and 256 bytes) and the mock flag.
+(struct Run (dl int) (st int) (eng int) (ec int) (eb int) (mock bool))
+;; The retained primary context of device 0 and the context it replaced.
+(struct Ctx (dl int) (dev i64) (prev int))
+
+;; Stops with a [FAIL] line at the first failed assertion.
+(def- check! ((ok bool) (msg str)) -> bool (if ok t (error (cat "[FAIL] " msg))))
+(def- cstr ((p int)) -> str !ffi (if (= p 0) "(null)" (or (ffi-read-cstr p 65536) "")))
+(def- env-str ((name str)) -> str !ffi (let ((p (c-getenv name))) (if (= p 0) "" (cstr p))))
+(def- why ((r Run)) -> str !ffi (cat (cstr (Run-ec r)) " " (cstr (Run-eb r))))
+;; Allocates zeroed or untouched memory.
+(def- zeroed ((n i64)) -> int !ffi (let ((p (c-calloc 1 n))) (check! (not (= p 0)) "OOM") p))
+(def- raw ((n i64)) -> int !ffi (let ((p (c-malloc n))) (check! (not (= p 0)) "OOM") p))
+;; Copies bytes into their own exact-size allocation.
+(def- raw-bytes ((b str)) -> int !ffi (let ((p (raw (len b)))) (ffi-write-bytes p (len b) b) p))
+
+;; Fields of the state, the engine and the GEMM descriptor.
+(def- st-put! ((r Run) (field str) (v int)) -> bool !ffi (ffi-write-ptr (Run-st r) (fact (cat "offset:RtState:" field)) v) t)
+(def- st-get ((r Run) (field str)) -> int !ffi (ffi-read-ptr (Run-st r) (fact (cat "offset:RtState:" field))))
+(def- eng-u64 ((r Run) (field str)) -> i64 !ffi (ffi-read-i64-fx (Run-eng r) (fact (cat "offset:RtFp8LtEngine:" field))))
+(def- d-i64! ((d int) (field str) (v int)) -> bool !ffi (ffi-write-u64 d (fact (cat "offset:RtFp8GemmDesc:" field)) v) t)
+(def- d-i32! ((d int) (field str) (v i64)) -> bool !ffi (ffi-write-i32 d (fact (cat "offset:RtFp8GemmDesc:" field)) v) t)
+(def- d-f32! ((d int) (field str) (v f64)) -> bool !ffi (ffi-write-f32 d (fact (cat "offset:RtFp8GemmDesc:" field)) v) t)
+
+;; The CUDA library in use, already loaded or not.
+(def- open-cuda! () -> int !ffi
+  (let* ((mock (env-str "ALIEN_ML_CUDA_LIB"))
+         (path (if (and (equal (env-str "ALIEN_ML_ALLOW_MOCK") "1") (not (equal mock ""))) mock "libcuda.so.1"))
+         (h (c-dlopen path 5)))
+    (if (= h 0) (c-dlopen path 1) h)))
+(def- need ((dl int) (name str)) -> int !ffi
+  (let ((f (c-dlsym dl name))) (check! (not (= f 0)) (cat "missing CUDA API " name)) f))
+
+;; Calls through CUDA function pointers, by argument shape.
+(def- cu-p ((f int) (a int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) f a))
+(def- cu-pi ((f int) (a int) (b i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr i32) -> i32) f a b))
+(def- cu-pp ((f int) (a int) (b int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) f a b))
+(def- cu-pu ((f int) (a int) (b int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u64) -> i32) f a b))
+
+;; Retains device 0's primary context and makes it current.
+(def- acquire! ((mock bool)) -> Ctx !ffi
+  (let ((dl (open-cuda!)))
+    (check! (not (= dl 0)) "raw_ctx: cuda dlopen failed")
+    (let* ((cell (zeroed 8)) (get (c-dlsym dl "cuCtxGetCurrent")) (_s (need dl "cuCtxSetCurrent")) (_r (release-fn dl))
+           (_i (check! (or mock (not (= get 0))) "raw_ctx: missing CUDA context APIs"))
+           (_a (check! (fx= (call-c-fn (c-fn (u32) -> i32) (need dl "cuInit") 0) 0) "raw_ctx: cuInit failed"))
+           (_b (check! (fx= (cu-pi (need dl "cuDeviceGet") cell 0) 0) "raw_ctx: cuDeviceGet failed"))
+           (dev (ffi-read-i32 cell 0)) (_z (ffi-write-ptr cell 0 0))
+           (_c (check! (fx= (cu-pi (need dl "cuDevicePrimaryCtxRetain") cell dev) 0) "raw_ctx: primary context retain failed"))
+           (ctx (ffi-read-ptr cell 0)) (_y (ffi-write-ptr cell 0 0)) (rc (if (= get 0) 0 (cu-p get cell)))
+           (_g (check! (or mock (fx= rc 0)) (cat "raw_ctx: cuCtxGetCurrent failed (" (str rc) ")"))) (prev (ffi-read-ptr cell 0)))
+      (c-free cell)
+      (check! (fx= (cu-p (need dl "cuCtxSetCurrent") ctx) 0) "raw_ctx: cuCtxSetCurrent failed")
+      (make-Ctx dl dev prev))))
+(def- release-fn ((dl int)) -> int !ffi
+  (let ((f (c-dlsym dl "cuDevicePrimaryCtxRelease_v2"))) (if (= f 0) (need dl "cuDevicePrimaryCtxRelease") f)))
+;; Restores the previous context and gives the reference back.
+(def- release! ((c Ctx)) -> bool !ffi
+  (let* ((a (cu-p (need (Ctx-dl c) "cuCtxSetCurrent") (Ctx-prev c)))
+         (b (call-c-fn (c-fn (i32) -> i32) (release-fn (Ctx-dl c)) (Ctx-dev c))))
+    (check! (fx= a 0) (cat "raw_ctx: restore cuCtxSetCurrent failed (" (str a) ")"))
+    (check! (fx= b 0) (cat "raw_ctx: cuDevicePrimaryCtxRelease failed (" (str b) ")"))
+    (check! (fx= (c-dlclose (Ctx-dl c)) 0) "raw_ctx: dlclose failed")))
+
+;; Allocates, frees and copies device memory through the state's function table.
+(def- alloc! ((r Run) (n i64) (what str)) -> int !ffi
+  (let ((cell (zeroed 8)))
+    (check! (fx= (cu-pu (st-get r "cu.cuMemAlloc_v2") cell n) 0) what)
+    (let ((p (ffi-read-u64 cell 0))) (c-free cell) p)))
+(def- release-mem! ((r Run) (p int)) -> bool !ffi
+  (check! (fx= (call-c-fn (c-fn (u64) -> i32) (st-get r "cu.cuMemFree_v2") p) 0) "cuMemFree_v2"))
+(def- upload! ((r Run) (dst int) (b str) (what str)) -> bool !ffi
+  (let* ((h (raw-bytes b)) (rc (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (st-get r "cu.cuMemcpyHtoD_v2") dst h (len b))))
+    (c-free h)
+    (check! (fx= rc 0) what)))
+(def- download! ((r Run) (src int) (n i64) (what str)) -> str !ffi
+  (let ((h (raw n)))
+    (check! (fx= (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (st-get r "cu.cuMemcpyDtoH_v2") h src n) 0) what)
+    (let ((b (ffi-read-str h n))) (c-free h) b)))
+(def- sync! ((r Run) (s int) (what str)) -> bool !ffi (check! (fx= (cu-p (st-get r "cu.cuStreamSynchronize") s) 0) what))
+
+;; ---- Descriptor ABI ----
+
+(def- key-i32! ((k int) (field str) (v i64)) -> bool !ffi (ffi-write-i32 k (fact (cat "offset:RtFp8CacheKey:" field)) v) t)
+(def- key-u8! ((k int) (field str)) -> bool !ffi (ffi-write-u8 k (fact (cat "offset:RtFp8CacheKey:" field)) 1) t)
+;; Fills the 52-byte cache key for a format pair (0..2) and an output type (0..4). Refuses any other index.
+(def- probe-key! ((k int) (pair-ix i64) (out-ix i64)) -> bool !ffi
+  (if (or (fx< pair-ix 0) (fx> pair-ix 2) (fx< out-ix 0) (fx> out-ix 4)) nil
+    (let ((dt (nth out-ix '(14 2 0 28 29))))
+      (ffi-memset k 0 52)
+      (key-i32! k "m" 64) (key-i32! k "n" 64) (key-i32! k "k" 64)
+      (key-i32! k "a_cu_dt" (if (fx= pair-ix 2) 29 28)) (key-i32! k "b_cu_dt" (if (fx= pair-ix 1) 29 28))
+      (key-i32! k "c_cu_dt" dt) (key-i32! k "d_cu_dt" dt) (key-i32! k "bias_cu_dt" 14)
+      (key-i32! k "lt_epilogue" (nth (fxand out-ix 3) '(1 4 6 36))) (key-i32! k "fast_accum" 1)
+      (key-u8! k "has_a_sc") (key-u8! k "has_b_sc") (key-u8! k "has_d_sc") (key-u8! k "has_amax_d") (key-u8! k "has_bias"))))
+;; Checks the key's literal byte positions and that nothing is written past its end.
+(def- key-layout! () -> bool !ffi
+  (let ((k (raw 56)))
+    (ffi-memset k 238 56)
+    (check! (fx= (fact "size:RtFp8CacheKey") 52) "FP8 cache key layout: size")
+    (check! (and (probe-key! k 1 3) (fx= (ffi-read-u8 k 52) 238)
+                 (fx= (ffi-read-i32 k 0) 64) (fx= (ffi-read-i32 k 12) 28) (fx= (ffi-read-i32 k 16) 29) (fx= (ffi-read-i32 k 20) 28)
+                 (fx= (ffi-read-i32 k 32) 36) (fx= (ffi-read-u8 k 44) 1) (fx= (ffi-read-u8 k 49) 1)
+                 (not (probe-key! k 3 0)) (not (probe-key! k 0 5)))
+            "test_fp8_probe_key: wrong key layout")
+    (c-free k)
+    t))
+;; Applies one descriptor plan to a zeroed cache entry and destroys it.
+(def- entry-abi! ((lt int) (i i64)) -> bool !ffi
+  (let* ((e (zeroed (fact "size:RtFp8CacheEntry"))) (at-f (lambda ((f str)) -> int (ffi-ptr-add e (fact (cat "offset:RtFp8CacheEntry:" f)))))
+         (ok (and (probe-key! (at-f "key") (fx/ i 5) (fxmod i 5))
+                  (h-apply-desc lt (at-f "key") (at-f "op") (at-f "la") (at-f "lb") 0 (at-f "ld") nil))))
+    (h-entry-destroy lt e)
+    (c-free e)
+    (check! ok (cat "cuBLASLt FP8 ABI probe failed at pair=" (str (fx/ i 5)) " out=" (str (fxmod i 5))))))
+(def- entries-abi! ((lt int) (i i64)) -> bool !ffi (if (fx= i 15) t (progn (entry-abi! lt i) (entries-abi! lt (fx+ i 1)))))
+;; Runs the descriptor checks on a state that has only cuBLASLt.
+(def- vendor-abi! ((mock bool)) -> bool !ffi
+  (let* ((c (acquire! mock)) (st (zeroed (fact "size:RtState"))) (eb (zeroed 256)))
+    (ffi-write-ptr st (fact "offset:RtState:cu.dl_handle") (Ctx-dl c))
+    (check! (h-lt-init st eb 256) (cat "rt_cublaslt_init: " (cstr eb)))
+    (key-layout!)
+    (entries-abi! (ffi-read-ptr st (fact "offset:RtState:cublaslt")) 0)
+    (h-lt-shutdown st)
+    (c-free st)
+    (c-free eb)
+    (release! c)))
+
+;; ---- Direct codecs and transpose ----
+
+(def- pow2 ((k i64)) -> f64
+  (cond
+    ((fx= k 0) 1.0)
+    ((fx> k 0) (f64* 2.0 (pow2 (fx- k 1))))
+    (t (f64* 0.5 (pow2 (fx+ k 1))))))
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+;; Reference decoder of an FP8 byte: E5M2 with infinities, or E4M3FN, whose only special value is NaN.
+(def- ref-dec ((b i64) (e5 bool)) -> f64
+  (let* ((mb (if e5 2 3)) (bias (if e5 15 7)) (ex (fxand (fxshr b mb) (if e5 31 15))) (man (fxand b (if e5 3 7)))
+         (frac (f64* (f64 man) (if e5 0.25 0.125)))
+         (v (cond ((and e5 (fx= ex 31)) (if (fx= man 0) (f64/ 1.0 0.0) (f64/ 0.0 0.0)))
+                  ((and (not e5) (fx= ex 15) (fx= man 7)) (f64/ 0.0 0.0))
+                  ((fx= ex 0) (f64* frac (pow2 (fx- 1 bias))))
+                  (t (f64* (f64+ 1.0 frac) (pow2 (fx- ex bias)))))))
+    (if (fx= (fxand b 128) 0) v (f64* -1.0 v))))
+;; Nearest finite code of magnitude v, with ties to the even code.
+(def- nearest ((v f64) (e5 bool) (c i64) (hi i64) (best i64) (bd f64)) -> i64
+  (if (fx> c hi) best
+    (let* ((d0 (f64- v (ref-dec c e5))) (d (if (f64< d0 0.0) (f64- 0.0 d0) d0)) (win (or (f64< d bd) (and (f64= d bd) (fx= (fxand c 1) 0)))))
+      (nearest v e5 (fx+ c 1) hi (if win c best) (if win d bd)))))
+;; Reference encoder of an f32 bit pattern: saturating, with 0x7f for NaN.
+(def- ref-enc ((bits i64) (e5 bool)) -> i64
+  (let* ((v (bc/bits-to-f32 bits)) (sign (fxand (fxshr bits 24) 128)) (hi (if e5 123 126)) (a (if (f64< v 0.0) (f64- 0.0 v) v)))
+    (cond ((nan? v) 127)
+          ((not (f64< a (if e5 57344.0 448.0))) (fxor sign hi))
+          ((f64= a 0.0) sign)
+          (t (fxor sign (nearest a e5 0 hi 0 1.0e30))))))
+;; Ties, subnormals, limits, signed zeros, infinities and NaN, as f32 bits.
+(def- edge-bits () -> (list i64)
+  (append (list 0 2147483648)
+    (append (map-bits (list (pow2 -17) (pow2 -16) (f64* 1.5 (pow2 -16)) (pow2 -15) (pow2 -14) (pow2 -10) (f64* 1.5 (pow2 -10)) (pow2 -9)
+                            (pow2 -8) (pow2 -7) (pow2 -6) 1.0 -1.0 1.0625 1.125 1.1875 1.25 1.375 1.5 1.75 1.875 240.0 448.0 464.0 480.0
+                            -448.0 -480.0 57344.0 61440.0 65536.0 -57344.0 -65536.0))
+            (list 2139095040 4286578688 2143289344))))
+(def- map-bits ((xs (list f64))) -> (list i64) (if (null xs) nil (cons (bc/f32-to-bits (car xs)) (map-bits (cdr xs)))))
+;; Bits of every non-NaN code from i.
+(def- code-bits ((i i64) (e5 bool)) -> (list i64)
+  (if (fx= i 256) nil (let ((v (ref-dec i e5))) (if (nan? v) (code-bits (fx+ i 1) e5) (cons (fxor (fxand (bc/f32-to-bits v) 2147483647) (fxshl (fxand i 128) 24)) (code-bits (fx+ i 1) e5))))))
+(def- le32 ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (let ((u (car xs)))
+      (le32 (cdr xs) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand u 255)) (fxand (fxshr u 8) 255)) (fxand (fxshr u 16) 255)) (fxand (fxshr u 24) 255))))))
+(def- u32-at ((b str) (i i64)) -> i64
+  (fx+ (byte b (fx* i 4)) (fx+ (fxshl (byte b (fx+ (fx* i 4) 1)) 8) (fx+ (fxshl (byte b (fx+ (fx* i 4) 2)) 16) (fxshl (byte b (fx+ (fx* i 4) 3)) 24)))))
+(def- all-codes ((i i64) (sb !strbuf)) -> str (if (fx= i 256) (strbuf-to-str sb) (all-codes (fx+ i 1) (strbuf-push-byte! sb i))))
+;; Compares decoded values bit for bit. Any NaN matches a NaN.
+(def- check-decoded! ((b str) (i i64) (e5 bool)) -> bool
+  (if (fx= i 256) t
+    (let* ((v (ref-dec i e5)) (got (u32-at b i)) (want (fxor (fxand (bc/f32-to-bits v) 2147483647) (fxshl (fxand i 128) 24))))
+      (check! (if (nan? v) (nan? (bc/bits-to-f32 got)) (fx= got want)) (cat "direct FP8 decode of code " (str i)))
+      (check-decoded! b (fx+ i 1) e5))))
+(def- check-encoded! ((b str) (i i64) (xs (list i64)) (e5 bool)) -> bool
+  (if (null xs) t
+    (progn (check! (fx= (byte b i) (ref-enc (car xs) e5)) (cat "direct FP8 encode of bits " (str (car xs)))) (check-encoded! b (fx+ i 1) (cdr xs) e5))))
+;; Launches the decoder over all 256 codes and the encoder over their values and the edges. A mock run checks launches only.
+(def- codec! ((r Run) (s int) (e5 bool)) -> bool !ffi
+  (let* ((xs (append (code-bits 0 e5) (edge-bits))) (n (len xs)) (codes (alloc! r 256 "codec alloc")) (f (alloc! r 1024 "codec alloc"))
+         (in (alloc! r 1172 "codec alloc")) (out (alloc! r 293 "codec alloc")) (d (zeroed 160)))
+    (upload! r codes (all-codes 0 (strbuf-new 256)) "codec H2D")
+    (check! (h-dequant (Run-st r) (Run-eng r) s codes f 256 (if e5 1 0) (Run-ec r) (Run-eb r) 256) (cat "direct FP8 codec check failed: " (why r)))
+    (upload! r in (le32 xs (strbuf-new 1172)) "codec H2D")
+    (d-i64! d "m" 1) (d-i64! d "n" n) (d-i64! d "k" 1) (d-i32! d "d_dtype" (if e5 1 0)) (d-i64! d "d_ptr" out) (d-f32! d "alpha" 1.0)
+    (let ((fl (post-desc-flags d 160 4 0 4)))
+      (check! (fx>= fl 0) "invalid FP8 post epilogue descriptor")
+      (check! (h-post (Run-st r) (Run-eng r) s in d fl nil (Run-ec r) (Run-eb r) 256) (cat "direct FP8 codec check failed: " (why r))))
+    (if (Run-mock r) t
+      (progn (sync! r s "codec sync") (check-decoded! (download! r f 1024 "codec D2H") 0 e5) (check-encoded! (download! r out n "codec D2H") 0 xs e5)))
+    (c-free d)
+    (release-mem! r out) (release-mem! r in) (release-mem! r f) (release-mem! r codes)))
+
+(def- obs-path ((name str)) -> str !ffi (cat (env-str "ALIEN_M18_OBS_DIR") "/" name))
+(def- fixture ((name str) (n i64)) -> str (!fs-ro !ffi)
+  (let ((b (read-file (obs-path name)))) (check! (fx>= (len b) n) (cat "short fixture " name)) (sub b 0 n)))
+;; Transposes the suite's fixture i and writes the result for the suite to check.
+(def- transpose! ((r Run) (s int) (i i64) (rows i64) (cols i64)) -> bool (!fs !fs-ro !ffi)
+  (let* ((n (fx* rows cols)) (src (alloc! r n "transpose alloc")) (dst (alloc! r n "transpose alloc")))
+    (upload! r src (fixture (cat "tr_" (str i) ".in") n) "transpose H2D")
+    (check! (h-transpose (Run-st r) (Run-eng r) s src dst rows cols (Run-ec r) (Run-eb r) 256)
+            (cat "rt_fp8_launch_transpose " (str rows) "x" (str cols) ": " (why r)))
+    (if (Run-mock r) nil (progn (sync! r s "transpose sync") (write-file (obs-path (cat "tr_" (str i) ".out")) (download! r dst n "transpose D2H"))))
+    (release-mem! r dst)
+    (release-mem! r src)))
+
+;; ---- BF16-bias route ----
+
+;; Calls into the state's cuBLASLt table, by argument shape.
+(def- lt-fn ((lt int) (name str)) -> int !ffi (ffi-read-ptr lt (fact (cat "offset:RtCublasLt:" name))))
+(def- lt-set ((lt int) (op int) (attr str) (value int) (size i64)) -> bool !ffi
+  (let ((cell (raw size)))
+    (cond
+      ((fx= size 8) (ffi-write-u64 cell 0 value))
+      ((fx= size 4) (ffi-write-i32 cell 0 value))
+      (t (ffi-write-u8 cell 0 value)))
+    (let ((rc (call-c-fn (c-fn (c-ptr i32 c-ptr u64) -> i32) (lt-fn lt "op_set") op (fact (cat "enum:" attr)) cell size)))
+      (c-free cell)
+      (fx= rc 0))))
+(def- lt-layout! ((lt int) (cell int) (dt i64)) -> bool !ffi
+  (fx= (call-c-fn (c-fn (c-ptr i32 u64 u64 i64) -> i32) (lt-fn lt "layout_create") cell dt 16 16 16) 0))
+;; Destroys one object of the state's cuBLASLt table.
+(def- lt-destroy! ((lt int) (name str) (p int)) -> bool !ffi (check! (fx= (cu-p (lt-fn lt name) p) 0) name))
+;; Whether one of the first n heuristics is usable within max-ws bytes.
+(def- usable? ((hs int) (n i64) (max-ws i64)) -> bool !ffi
+  (if (fx<= n 0) nil
+    (or (and (fx= (ffi-read-i32 hs (fact "offset:RtLtHeuristic:state")) 0)
+             (<= (ffi-read-u64 hs (fact "offset:RtLtHeuristic:workspace_size")) max-ws))
+        (usable? (ffi-ptr-add hs (fact "size:RtLtHeuristic")) (fx- n 1) max-ws))))
+(def- heuristics? ((r Run) (lt int) (h int) (pref str) (cap i64) (max-ws i64)) -> bool !ffi
+  (let* ((hs (raw (fx* cap (fact "size:RtLtHeuristic")))) (cnt (zeroed 4)) (at-h (lambda ((i i64)) -> int (ffi-read-ptr h (fx* i 8))))
+         (rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr i32 c-ptr c-ptr) -> i32) (lt-fn lt "heuristic")
+                        (lt-fn lt "handle") (at-h 0) (at-h 1) (at-h 2) (at-h 3) (at-h 4)
+                        (ffi-read-ptr (Run-eng r) (fact (cat "offset:RtFp8LtEngine:" pref))) cap hs cnt))
+         (n (ffi-read-i32 cnt 0))
+         (ok (and (fx= rc 0) (or (fx> cap 1) (fx= n 1)) (usable? hs (if (fx> n cap) cap n) max-ws))))
+    (c-free cnt)
+    (c-free hs)
+    ok))
+(def- drop-handle! ((lt int) (h int) (i i64)) -> bool !ffi
+  (let ((p (ffi-read-ptr h (fx* i 8)))) (if (= p 0) t (lt-destroy! lt (if (fx= i 0) "op_destroy" "layout_destroy") p))))
+;; Whether cuBLASLt itself offers an algorithm for the E4M3 x E4M3 -> E5M2 product with a BF16 bias.
+(def- direct-avail? ((r Run)) -> bool !ffi
+  (let* ((lt (st-get r "cublaslt")) (h (zeroed 40)) (cell (lambda ((i i64)) -> int (ffi-ptr-add h (fx* i 8)))))
+    (if (or (= lt 0) (= (lt-fn lt "handle") 0)) (progn (c-free h) nil)
+      (let* ((made (fx= (call-c-fn (c-fn (c-ptr i32 i32) -> i32) (lt-fn lt "op_create") h 68 0) 0)) (op (ffi-read-ptr h 0))
+             (ok (and made (lt-set lt op "RT_LT_DESC_TRANSA" 1 4) (lt-set lt op "RT_LT_DESC_TRANSB" 0 4)
+                      (lt-set lt op "RT_LT_DESC_EPILOGUE" (fxand (epi-info 5) 65535) 4) (lt-set lt op "RT_FP8_DESC_FAST_ACCUM" 1 1)
+                      (lt-set lt op "RT_LT_DESC_BIAS_POINTER" 256 8) (lt-set lt op "RT_FP8_DESC_BIAS_DATA_TYPE" 14 4)
+                      (lt-set lt op "RT_FP8_DESC_A_SCALE_POINTER" 256 8) (lt-set lt op "RT_FP8_DESC_B_SCALE_POINTER" 256 8)
+                      (lt-set lt op "RT_FP8_DESC_D_SCALE_POINTER" 256 8) (lt-set lt op "RT_FP8_DESC_AMAX_D_POINTER" 256 8)
+                      (lt-layout! lt (cell 1) 28) (lt-layout! lt (cell 2) 28) (lt-layout! lt (cell 3) 14) (lt-layout! lt (cell 4) 29)))
+             (found (and ok (or (heuristics? r lt h "fp8_pref" 64 33554432) (heuristics? r lt h "fp8_no_ws_pref" 1 0)))))
+        (drop-handle! lt h 4) (drop-handle! lt h 3) (drop-handle! lt h 2) (drop-handle! lt h 1) (drop-handle! lt h 0)
+        (c-free h)
+        found))))
+;; Runs the product on the suite's bias and scales. Returns the route counters as text for the OBS_ABI line.
+(def- bias-case! ((r Run) (s int) (da int) (db int)) -> str (!fs !fs-ro !ffi)
+  (let* ((what "case10 fixture/alloc") (dbias (alloc! r 32 what)) (sa (alloc! r 4 what)) (sb (alloc! r 4 what)) (sd (alloc! r 4 what))
+         (amax (alloc! r 4 what)) (e5 (alloc! r 256 what)) (sc (fixture "c10_scales.bin" 16)) (d (zeroed 160)))
+    (upload! r dbias (fixture "c10_bias.bin" 32) "case10 H2D")
+    (upload! r sa (sub sc 0 4) "case10 H2D") (upload! r sb (sub sc 4 8) "case10 H2D")
+    (upload! r sd (sub sc 8 12) "case10 H2D") (upload! r amax (sub sc 12 16) "case10 H2D")
+    (d-i64! d "m" 16) (d-i64! d "n" 16) (d-i64! d "k" 16) (d-i32! d "trans_b" 1) (d-i32! d "d_dtype" 1) (d-i32! d "bias_dtype" 2)
+    (d-i32! d "epilogue" 5) (d-i32! d "scale_mode" 1) (d-i32! d "fast_accum" 1) (d-f32! d "alpha" 1.0)
+    (d-i64! d "a_ptr" da) (d-i64! d "b_ptr" db) (d-i64! d "d_ptr" e5) (d-i64! d "bias_ptr" dbias) (d-i64! d "scale_a_ptr" sa)
+    (d-i64! d "scale_b_ptr" sb) (d-i64! d "scale_d_ptr" sd) (d-i64! d "amax_d_ptr" amax)
+    (let ((dir (eng-u64 r "calls_native_lt")) (post (eng-u64 r "calls_native_lt_post")) (fb (eng-u64 r "calls_f32_fallback")))
+      (check! (h-gemm (Run-st r) (Run-eng r) d nil (Run-ec r) (Run-eb r) 256) (cat "case10 abi launch failed: " (why r)))
+      (let ((counts (cat " d_dir=" (str (fx- (eng-u64 r "calls_native_lt") dir)) " d_post=" (str (fx- (eng-u64 r "calls_native_lt_post") post))
+                         " d_fb=" (str (fx- (eng-u64 r "calls_f32_fallback") fb)))))
+        (if (Run-mock r) nil
+          (progn (sync! r s "case10 sync") (write-file (obs-path "c10_e5.out") (download! r e5 256 "case10 D2H"))
+                 (write-file (obs-path "c10_amax.out") (download! r amax 4 "case10 D2H"))))
+        (c-free d)
+        (release-mem! r e5) (release-mem! r amax) (release-mem! r sd) (release-mem! r sb) (release-mem! r sa) (release-mem! r dbias)
+        (cat " direct_avail=" (if (and (hw? r) (or (Run-mock r) (direct-avail? r))) "1" "0") counts)))))
+(def- hw? ((r Run)) -> bool !ffi (not (fx= (ffi-read-u8 (Run-eng r) (fact "offset:RtFp8LtEngine:has_hw_fp8")) 0)))
+
+;; ---- External stream, capture and replay ----
+
+;; Cells of the counting allocator: the real function and the number of calls. A C callback has no other argument.
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(def- count-cell () -> int !ffi (or (s/parse-int-strict (env-str "ALIEN_M18_COUNT_CELL")) 0))
+(def- counting-alloc ((out int) (n int)) -> i64 !ffi
+  (let ((c (count-cell)))
+    (ffi-write-i64 c 8 (fx+ (ffi-read-i64-fx c 8) 1))
+    (cu-pu (ffi-read-ptr c 0) out n)))
+(def- alloc-calls () -> i64 !ffi (ffi-read-i64-fx (count-cell) 8))
+
+(def- fill-table! ((r Run) (names (list str))) -> bool !ffi
+  (if (null names) t (progn (st-put! r (cat "cu." (car names)) (c-dlsym (Run-dl r) (car names))) (fill-table! r (cdr names)))))
+;; A CUDA state whose allocator counts its calls.
+(def- open-run! ((dl int) (mock bool)) -> Run !ffi
+  (let ((r (make-Run dl (zeroed (fact "size:RtState")) (zeroed (fact "size:RtFp8LtEngine")) (zeroed 64) (zeroed 256) mock)) (c (zeroed 16)))
+    (ffi-write-u8 (Run-st r) (fact "offset:RtState:is_cuda") 1)
+    (ffi-write-u8 (Run-st r) (fact "offset:RtState:cu.loaded") 1)
+    (st-put! r "cu.dl_handle" dl)
+    (ffi-write-ptr c 0 (need dl "cuMemAlloc_v2"))
+    (check! (fx= (c-setenv "ALIEN_M18_COUNT_CELL" (str c) 1) 0) "setenv")
+    (st-put! r "cu.cuMemAlloc_v2" (ffi-callback counting-alloc ((out c-ptr) (n u64)) -> i32))
+    (fill-table! r '("cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuMemsetD8Async" "cuMemsetD32Async" "cuStreamSynchronize"
+                     "cuModuleLoadDataEx" "cuModuleUnload" "cuModuleGetFunction" "cuLaunchKernel" "cuEventDestroy_v2"))
+    (check! (h-engine-init (Run-st r) (Run-eng r) (Run-eb r) 256) (cat "ext capture engine_init: " (cstr (Run-eb r))))
+    r))
+(def- stream! ((r Run) (what str)) -> int !ffi
+  (let ((cell (zeroed 8)))
+    (check! (fx= (cu-pi (need (Run-dl r) "cuStreamCreate") cell 0) 0) what)
+    (let ((s (ffi-read-ptr cell 0))) (c-free cell) (st-put! r "cu.stream" s) s)))
+;; Destroys a stream, a graph or an executable graph.
+(def- destroy! ((r Run) (name str) (h int)) -> bool !ffi (check! (fx= (cu-p (need (Run-dl r) name) h) 0) name))
+(def- gemm? ((r Run) (d int)) -> bool !ffi (h-gemm (Run-st r) (Run-eng r) d nil (Run-ec r) (Run-eb r) 256))
+(def- natives ((r Run)) -> i64 !ffi (fx+ (eng-u64 r "calls_native_lt") (eng-u64 r "calls_native_lt_post")))
+(def- end-capture ((r Run) (s int) (cell int)) -> i64 !ffi (ffi-write-ptr cell 0 0) (cu-pp (need (Run-dl r) "cuStreamEndCapture") s cell))
+;; A capture on a stream without a warmed-up slot must fail with ERR_CAPTURE.
+(def- cold-capture? ((r Run) (d int)) -> bool !ffi
+  (let ((s (stream! r "cold stream begin")) (cell (zeroed 8)))
+    (check! (fx= (cu-pi (need (Run-dl r) "cuStreamBeginCapture_v2") s 0) 0) "cold stream begin capture")
+    (let ((ok (gemm? r d)))
+      (end-capture r s cell)
+      (if (= (ffi-read-ptr cell 0) 0) nil (destroy! r "cuGraphDestroy" (ffi-read-ptr cell 0)))
+      (destroy! r "cuStreamDestroy_v2" s)
+      (c-free cell)
+      (and (not ok) (equal (cstr (Run-ec r)) "ERR_CAPTURE")))))
+(def- launch-graph! ((r Run) (ge int) (s int) (what str)) -> bool !ffi
+  (check! (fx= (cu-pp (need (Run-dl r) "cuGraphLaunch") ge s) 0) what)
+  (sync! r s what))
+;; Captures the product, replays it over a cleared output and returns (exec graph . counters).
+(def- capture! ((r Run) (s int) (d int) (dd int)) -> (vec any) (!fs !ffi)
+  (let* ((a0 (alloc-calls)) (h0 (eng-u64 r "cache_hits")) (n0 (natives r)) (f0 (eng-u64 r "calls_f32_fallback")) (cell (zeroed 8))
+         (_b (check! (fx= (cu-pi (need (Run-dl r) "cuStreamBeginCapture_v2") s 0) 0) "ext begin capture"))
+         (_g (check! (gemm? r d) (cat "ext capture gemm: " (why r))))
+         (counts (cat " has_cap=1 c_alloc=" (str (fx- (alloc-calls) a0)) " c_hits=" (str (fx- (eng-u64 r "cache_hits") h0))
+                      " c_nat=" (str (fx- (natives r) n0)) " c_fb=" (str (fx- (eng-u64 r "calls_f32_fallback") f0))))
+         (_e (check! (and (fx= (end-capture r s cell) 0) (not (= (ffi-read-ptr cell 0) 0))) "ext end capture"))
+         (g (ffi-read-ptr cell 0)) (_z (ffi-write-ptr cell 0 0))
+         (_i (check! (and (fx= (call-c-fn (c-fn (c-ptr c-ptr u64) -> i32) (need (Run-dl r) "cuGraphInstantiateWithFlags") cell g 0) 0)
+                          (not (= (ffi-read-ptr cell 0) 0))) "ext instantiate"))
+         (ge (ffi-read-ptr cell 0)))
+    (c-free cell)
+    (check! (fx= (call-c-fn (c-fn (u64 u32 u64 c-ptr) -> i32) (st-get r "cu.cuMemsetD32Async") dd 0 256 s) 0) "ext replay1")
+    (sync! r s "ext replay1")
+    (launch-graph! r ge s "ext replay1")
+    (if (Run-mock r) nil (write-file (obs-path "r1.out") (download! r dd 1024 "ext r1 d2h")))
+    (vec ge g counts)))
+(def- scratch ((slot int) (field str)) -> int !ffi
+  (let ((n (if (= slot 0) 0 (ffi-read-ptr slot (fact "offset:RtFp8StreamSlot:scratch")))))
+    (if (= n 0) 0 (ffi-read-u64 n (fact (cat "offset:RtFp8ScratchNode:" field))))))
+(def- warm! ((r Run) (s int) (n i64) (what str)) -> bool !ffi
+  (check! (h-warmup (Run-st r) (Run-eng r) s n (Run-eb r) 256) (cat what (cstr (Run-eb r)))))
+(def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str (if (fx= n 0) (strbuf-to-str sb) (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Runs every check on one external stream and prints the OBS_ABI line that the suite verifies.
+(def- stream-checks! ((r Run) (d int) (da int) (db int) (dd int) (cold bool)) -> bool (!io !fs !fs-ro !ffi)
+  (check! (not (equal (env-str "ALIEN_M18_OBS_DIR") "")) "missing ALIEN_M18_OBS_DIR")
+  (let* ((s (stream! r "ext stream create")) (_w (warm! r s 4096 "ext warmup: ")) (slot (h-slot (Run-st r) (Run-eng r) s nil (Run-eb r) 256))
+         (b0 (scratch slot "bytes")) (p0 (scratch slot "ptr")) (n0 (natives r)) (f0 (eng-u64 r "calls_f32_fallback"))
+         (_g (check! (gemm? r d) (cat "ext eager gemm: " (why r)))) (e-nat (fx- (natives r) n0)) (e-fb (fx- (eng-u64 r "calls_f32_fallback") f0))
+         (cap (if (= (c-dlsym (Run-dl r) "cuStreamGetCaptureInfo_v2") 0)
+                (progn (print "[SKIP] ext-stream cuStreamGetCaptureInfo_v2 capture/replay: API unavailable")
+                       (vec 0 0 " has_cap=0 c_alloc=0 c_hits=0 c_nat=0 c_fb=0"))
+                (capture! r s d dd)))
+         (ge (at cap 0)) (_gr (warm! r s 131072 "ext growth: ")) (b1 (scratch slot "bytes")) (moved (and (not (= b1 0)) (not (= (scratch slot "ptr") p0))))
+         (_c4 (codec! r s nil)) (_c5 (codec! r s t)) (t0 (eng-u64 r "calls_transposes")) (_t0 (transpose! r s 0 37 35)) (_t1 (transpose! r s 1 131 67))
+         (_t2 (transpose! r s 2 257 129)) (d-tr (fx- (eng-u64 r "calls_transposes") t0)) (route (bias-case! r s da db)))
+    (if (= ge 0) nil
+      (progn (upload! r da (repeat-byte 64 256 (strbuf-new 256)) "ext replay2")
+             (launch-graph! r ge s "ext replay2")
+             (if (Run-mock r) nil (write-file (obs-path "r2.out") (download! r dd 1024 "ext r2 d2h")))
+             (destroy! r "cuGraphExecDestroy" ge)
+             (destroy! r "cuGraphDestroy" (at cap 1))))
+    (print (cat "OBS_ABI mock=" (if (Run-mock r) "1" "0") " cc_maj=" (str (ffi-read-i32 (Run-eng r) (fact "offset:RtFp8LtEngine:cc_major")))
+                " cc_min=" (str (ffi-read-i32 (Run-eng r) (fact "offset:RtFp8LtEngine:cc_minor"))) " has_hw_fp8=" (if (hw? r) "1" "0")
+                " cold_err=" (if cold "1" "0") " pre_sc=" (str b0) " post_sc=" (str b1) " sc_moved=" (if moved "1" "0")
+                " e_nat=" (str e-nat) " e_fb=" (str e-fb) (str (at cap 2)) route " d_tr=" (str d-tr)))
+    (destroy! r "cuStreamDestroy_v2" s)
+    t))
+;; Binds device 0, prepares the 16x16 E4M3 product and runs the stream checks.
+(def- external-stream! ((mock bool)) -> bool (!io !fs !fs-ro !ffi)
+  (let* ((c (acquire! mock)) (r (open-run! (Ctx-dl c) mock)) (da (alloc! r 256 "ext capture alloc")) (db (alloc! r 256 "ext capture alloc"))
+         (dd (alloc! r 1024 "ext capture alloc")) (ones (repeat-byte 56 256 (strbuf-new 256))) (d (zeroed 160)))
+    (upload! r da ones "ext capture H2D")
+    (upload! r db ones "ext capture H2D")
+    (d-i64! d "m" 16) (d-i64! d "n" 16) (d-i64! d "k" 16) (d-i32! d "trans_a" 1) (d-i32! d "d_dtype" 4) (d-i32! d "fast_accum" 1)
+    (d-f32! d "alpha" 1.0) (d-i64! d "a_ptr" da) (d-i64! d "b_ptr" db) (d-i64! d "d_ptr" dd)
+    (stream-checks! r d da db dd (cold-capture? r d))
+    (release-mem! r dd) (release-mem! r db) (release-mem! r da)
+    (h-engine-free (Run-st r) (Run-eng r))
+    (h-lt-shutdown (Run-st r))
+    (c-free d) (c-free (count-cell)) (c-free (Run-eb r)) (c-free (Run-ec r)) (c-free (Run-eng r)) (c-free (Run-st r))
+    (release! c)))
+
+;; ---- Modes ----
+
+(def- lstat-mode! ((path str)) -> i64 (!io !fs-ro !ffi)
+  (let* ((st (raw (fact "size:stat"))) (rc (c-lstat path st)) (e (if (fx= rc 0) 0 (ffi-read-i32 (c-errno) 0)))
+         (kind (if (fx= rc 0) (fxand (ffi-read-u32 st (fact "offset:stat:st_mode")) 61440) 0)))
+    (c-free st)
+    (print (cond ((fx= e 2) "ENOENT") ((not (fx= rc 0)) (cat "ERRNO:" (str e))) ((fx= kind 40960) "SYMLINK") ((fx= kind 16384) "DIR") (t "OTHER")))
+    0))
+(def- print-lines! ((xs (list str))) -> i64 !io (if (null xs) 0 (progn (print (car xs)) (print-lines! (cdr xs)))))
+(def- readdir-mode! ((path str)) -> i64 (!io !fs-ro)
+  (let ((r (sys-readdir-result path)))
+    (if (fixnump r) (progn (print (cat "ERRNO:" (str (fx- 0 r)))) 1) (progn (print "OK") (print-lines! r)))))
+(def- driver-mode! () -> i64 (!io !ffi)
+  (let* ((dl (open-cuda!)) (f (if (= dl 0) 0 (c-dlsym dl "cuDriverGetVersion"))) (cell (zeroed 4))
+         (ok (and (not (= f 0)) (fx= (cu-p f cell) 0) (fx>= (ffi-read-i32 cell 0) 13000))))
+    (c-free cell)
+    (check! (or (= dl 0) (fx= (c-dlclose dl) 0)) "dlclose")
+    (print (if ok "1" "0"))
+    0))
+(def- dlopen-mode! ((path str)) -> i64 (!io !ffi)
+  (c-dlerror)
+  (let ((h (c-dlopen path 1)))
+    (if (= h 0) (progn (print (cat "DLERR:" (cstr (c-dlerror)))) 0) (progn (c-dlclose h) (print "PRESENT") 1))))
+(def- no-cuda? ((err str)) -> bool (s/starts-with err "ERR_NO_CUDA UNAVAILABLE:"))
+;; Reports a failed prepare to the suite's policy code on both streams, with exit code 42.
+(def- prepare-failed! ((st int) (rc i64)) -> i64 (!io !ffi)
+  (let* ((e0 (cstr (last-error))) (e (if (fx> (len e0) 511) (sub e0 0 511) e0)) (_d (gpu-destroy st))
+         (line (cat "PREPARE_ERR:" (if (fx= rc -9) "UNSUPPORTED:" (cat "OTHER(" (str rc) "):")) e)))
+    (print line)
+    (print-err line)
+    42))
+(def- probe-mode! ((mock bool)) -> i64 (!io !fs !fs-ro !ffi)
+  (check! (and (no-cuda? "ERR_NO_CUDA UNAVAILABLE: missing") (not (no-cuda? "ERR_CUDA_INIT_FAIL: /tmp/ERR_NO_CUDA/libcuda.so.1"))) "is_err_no_cuda self-check failed")
+  (let ((st (gpu-create "cuda" 0 1)))
+    (if (= st 0)
+      (let ((err (cstr (last-error))))
+        (check! (no-cuda? err) (cat "live GPU CUDA init error (not unavailable): " err))
+        (print "[SKIP] live GPU cuBLASLt FP8 ABI & ext-stream probe: CUDA unavailable")
+        0)
+      (let ((prep (lt-prepare st 4096)))
+        (if (not (fx= prep 0)) (prepare-failed! st prep)
+          (let ((cells (raw 16)))
+            (vendor-abi! mock)
+            (external-stream! mock)
+            (ffi-write-i64 cells 0 -1)
+            (ffi-write-i64 cells 8 -1)
+            (check! (and (fx= (gpu-stats st cells (ffi-ptr-add cells 8) 0) 0) (fx= (ffi-read-i64-fx cells 0) 0)) (cat "active_handles!=0: " (cstr (last-error))))
+            (c-free cells)
+            (check! (fx= (gpu-destroy st) 0) (cat "destroy: " (cstr (last-error))))
+            (print (cat "[PASS] " (if mock "mock" "live GPU") " cuBLASLt FP8 desc ABI & eager-scratch probe"))
+            0))))))
+(def main () -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (mode (if (null args) "" (car args))) (arg (if (or (null args) (null (cdr args))) "" (cadr args))) (two (not (equal arg ""))))
+    (cond ((and two (equal mode "--probe-lstat")) (lstat-mode! arg))
+          ((and two (equal mode "--probe-readdir")) (readdir-mode! arg))
+          ((equal mode "--probe-driver-v13") (driver-mode!))
+          ((and two (equal mode "--probe-dlopen")) (dlopen-mode! arg))
+          (t (probe-mode! (equal mode "--mock-verify"))))))

@@ -11,7 +11,7 @@
 ;;; first call into the mock).
 
 (module alien_serve_mock_libcuda
-  (export build-mock-libcuda! build-thread-check!)
+  (export build-mock-libcuda! build-thread-check! build-verified-leaves!)
   (import common_util :as cu)
   (import sh :as sh)
 
@@ -92,5 +92,13 @@
   ;; Build the thread checks (thread_check.als) and return their linker inputs: an object and its signature symbols.
   (def build-thread-check! ((alien str) (dir str)) -> (list str) (!fs !fs-ro !exec)
     (let ((obj (compile-leaves! alien (part "thread_check") dir "thread_check")) (script (sh/path-join dir "thread_check.ld")))
+      (write-file script (signatures (read-file obj) 0 ""))
+      (list obj script)))
+
+  ;; Compile the Alien-S file src for target to dir/stem.o with strict IR verification, and return its linker inputs: the
+  ;; object and its signature symbols. externs lists every imported leaf in --allow-extern-leaf form.
+  (def build-verified-leaves! ((alien str) (target str) (src str) (externs str) (dir str) (stem str)) -> (list str) (!fs !fs-ro !exec)
+    (let ((obj (sh/path-join dir (cat stem ".o"))) (script (sh/path-join dir (cat stem ".ld"))))
+      (step! (list alien "--target" target "--file" src "-O2" "--allow-static-mut" "--verify-ir" "--allow-extern-leaf" externs "--out-obj" obj))
       (write-file script (signatures (read-file obj) 0 ""))
       (list obj script))))

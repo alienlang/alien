@@ -1,0 +1,537 @@
+;;; Quarantine probe of tests/ml/llm/m40_serve_cuda_pure_aln_test.aln. It calls ext/ml/serve/as_quar.aln through the qp_*
+;;; exports of that suite's probe library, on the real driver shim and the strict mock CUDA driver.
+;;;
+;;; The process owns the quarantine registry, so the cases run in one fixed order. The suite turns off malloc's thread
+;;; cache, so every freed chunk counts as free. With --memcheck, Valgrind replaces malloc, the heap accounting has no
+;;; data and only the heap-flatness assertions are skipped. Any other run fails if the accounting does not work.
+
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-aligned-alloc "aligned_alloc" ((align u64) (n u64)) -> c-ptr)
+(extern-c c-fmemopen "fmemopen" ((buf c-ptr) (n u64) (mode c-str)) -> c-ptr)
+(extern-c c-setvbuf "setvbuf" ((f c-ptr) (buf c-ptr) (mode i32) (n u64)) -> i32)
+(extern-c c-rewind "rewind" ((f c-ptr)) -> void)
+(extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+(extern-c c-malloc-info "malloc_info" ((options i32) (f c-ptr)) -> i32)
+(extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+
+(extern-c q-free "qp_free" ((scr c-ptr) (dev i64) (p i64) (known i64)) -> i64)
+(extern-c q-drain "qp_drain" ((scr c-ptr) (dev i64)) -> i64)
+(extern-c q-release "qp_release" ((scr c-ptr) (dev i64)) -> i64)
+(extern-c q-bytes "qp_bytes" () -> i64)
+(extern-c q-reserve "qp_reserve" ((scr c-ptr) (dev i64)) -> i64)
+(extern-c q-rel-dev "qp_rel_dev" ((scr c-ptr) (dev i64)) -> i64)
+(extern-c q-alloc "qp_alloc" ((scr c-ptr) (dev i64) (size i64)) -> i64)
+(extern-c q-l2-acq "qp_l2_acq" ((scr c-ptr) (dev i64) (size i64)) -> i64)
+(extern-c q-l2-rel "qp_l2_rel" ((scr c-ptr) (dev i64)) -> i64)
+(extern-c q-l2-rb "qp_l2_rb" ((scr c-ptr) (dev i64)) -> i64)
+(extern-c q-defer-dev "qp_defer_dev" ((scr c-ptr) (dev i64) (p i64) (size i64)) -> i64)
+(extern-c q-defer-host "qp_defer_host" ((scr c-ptr) (dev i64) (p i64) (size i64)) -> i64)
+(extern-c q-defer-stream "qp_defer_stream" ((scr c-ptr) (dev i64) (stream i64)) -> i64)
+(extern-c q-adopt "qp_adopt" ((scr c-ptr) (dev i64)) -> i64)
+(extern-c q-link "qp_link" ((scr c-ptr) (d0 i64) (d1 i64)) -> i64)
+(extern-c race-owners "quar_race_owners" () -> i64)
+
+(extern-c inject! "as_mock_inject" ((kind i32) (n i32)) -> void)
+(extern-c inject-skip! "as_mock_inject_skip" ((kind i32) (skip i32) (n i32)) -> void)
+(extern-c calloc-fail! "as_mock_calloc_fail" ((size-a u64) (size-b u64) (n i32)) -> void)
+(extern-c forget! "as_mock_forget" () -> void)
+(extern-c clear-violations! "as_mock_clear_violations" () -> void)
+(extern-c free-calls "as_mock_free_calls" () -> i32)
+(extern-c ctx-ref "as_mock_ctx_ref" ((dev i32)) -> i32)
+(extern-c violations "as_mock_violations" () -> i32)
+(extern-c mem-used "as_mock_mem_used" () -> u64)
+(extern-c live-host "as_mock_live_host" () -> i32)
+(extern-c live-streams "as_mock_live_streams" () -> i32)
+(extern-c l2-resets "as_mock_l2_resets" () -> i32)
+(extern-c l2-limit "as_mock_l2_limit" () -> u64)
+(extern-c set-l2-limit! "as_mock_set_l2_limit" ((n u64)) -> void)
+
+(extern-c cu-retain "cuDevicePrimaryCtxRetain" ((ctx c-ptr) (dev i32)) -> i32)
+(extern-c cu-release "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+(extern-c cu-set-current "cuCtxSetCurrent" ((ctx c-ptr)) -> i32)
+(extern-c cu-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> i32)
+(extern-c cu-alloc-host "cuMemAllocHost_v2" ((out c-ptr) (n u64)) -> i32)
+(extern-c cu-stream-create "cuStreamCreate" ((out c-ptr) (flags u32)) -> i32)
+(extern-c cu-copy-async "cuMemcpyHtoDAsync_v2" ((dst u64) (src c-ptr) (n u64) (stream c-ptr)) -> i32)
+
+;; Native memory of the probe: the quarantine's scratch block, an output cell, a clock cell and the heap report with
+;; its stream and stream buffer.
+(struct Probe (scr int) (cell int) (clock int) (report int) (file int) (buf int) (heap bool))
+
+;; Stops the probe at the first failed assertion.
+(def- check! ((ok bool) (msg str)) -> bool (if ok t (error (cat "QUAR_PROBE_FAIL: " msg))))
+
+;; Calls body with every index in [i, n).
+(def- upto ((i i64) (n i64) (body (fn (i64) any (!io !ffi)))) -> i64 (!io !ffi)
+  (if (fx>= i n) 0 (progn (body i) (upto (fx+ i 1) n body))))
+
+;; Collects body's results for every index in [i, n).
+(def- (gather a) ((i i64) (n i64) (body (fn (i64) a (!io !ffi)))) -> (list a) (!io !ffi)
+  (if (fx>= i n) nil (let ((v (body i))) (cons v (gather (fx+ i 1) n body)))))
+
+;; Calls body with every element.
+(def- each ((ps (list int)) (body (fn (int) any (!io !ffi)))) -> i64 (!io !ffi)
+  (if (null ps) 0 (progn (body (car ps)) (each (cdr ps) body))))
+
+;; Takes an owner's reference on dev and makes its primary context current.
+(def- own! ((p Probe) (dev i64)) -> bool !ffi
+  (ffi-write-ptr (Probe-cell p) 0 0)
+  (check! (fx= (cu-retain (Probe-cell p) dev) 0) "retain the owner's primary context")
+  (check! (fx= (cu-set-current (ffi-read-ptr (Probe-cell p) 0)) 0) "make the owner's context current"))
+
+;; Leaves dev. The context is no longer current before its reference goes, because the mock reports a release of the
+;; last reference of the current context.
+(def- unown! ((p Probe) (dev i64)) -> i64 !ffi
+  (check! (fx= (cu-set-current 0) 0) "clear the current context")
+  (q-release (Probe-scr p) dev))
+
+;; Makes dev's primary context current without another reference.
+(def- cur! ((dev i64)) -> bool !ffi (check! (fx= (cu-set-current (fx+ 12288 (fx* dev 256))) 0) "make a context current"))
+
+;; Allocates device memory in the current context.
+(def- mk! ((p Probe) (n i64)) -> int !ffi
+  (ffi-write-u64 (Probe-cell p) 0 0)
+  (check! (fx= (cu-alloc (Probe-cell p) n) 0) "allocate device memory")
+  (ffi-read-u64 (Probe-cell p) 0))
+
+;; Reads the decimal attribute name="..." that follows position i of a malloc_info report.
+(def- attr-after ((text str) (name str) (i i64)) -> i64
+  (let* ((a (if (fx< i 0) -1 (string-find text name i))) (from (fx+ a (len name)))
+         (b (if (fx< a 0) -1 (string-find text "\"" from))) (v (if (fx< b 0) nil (s/parse-int-strict (sub text from b)))))
+    (if (null v) (error (cat "malloc_info has no " name)) v)))
+
+;; Free bytes over the heaps of a malloc_info report from position i. glibc adds up the size words of binned chunks with
+;; their in-use bit still set, so each heap counts one byte too many for every free chunk except the top one.
+(def- free-bytes ((text str) (i i64) (total i64)) -> i64
+  (let ((h (string-find text "<heap nr" i)))
+    (if (fx< h 0) total
+      (let* ((fast (string-find text "<total type=\"fast\"" h)) (rest (string-find text "<total type=\"rest\"" h)))
+        (free-bytes text rest
+          (fx+ total (fx+ (attr-after text " size=\"" fast)
+                          (fx- (attr-after text " size=\"" rest) (fx- (attr-after text " count=\"" rest) 1)))))))))
+
+;; Last position of pat in text, given that it occurs at i.
+(def- last-find ((text str) (pat str) (i i64)) -> i64
+  (let ((next (string-find text pat (fx+ i 1)))) (if (fx< next 0) i (last-find text pat next))))
+
+;; Bytes that malloc has handed out over all arenas, as in the uordblks field of mallinfo2: the system memory, in the
+;; totals after the last heap, less the free chunks. mallinfo2 itself returns a struct, which extern-c cannot take.
+(def- heap-used ((p Probe)) -> i64 !ffi
+  (let ((f (Probe-file p)))
+    (c-rewind f)
+    (check! (and (fx= (c-malloc-info 0 f) 0) (fx= (c-fflush f) 0)) "write the heap report")
+    ;; A shorter report leaves the tail of the last one behind it.
+    (let* ((raw (or (ffi-read-cstr (Probe-report p) 4194304) "")) (end (string-find raw "</malloc>" 0))
+           (text (if (fx< end 0) "" (sub raw 0 end))))
+      (fx- (attr-after text " size=\"" (last-find text "<system type=\"current\"" -1)) (free-bytes text 0 0)))))
+
+;; Asserts that the heap grew by at most limit bytes since before. A negative limit demands that it shrank.
+(def- heap-grew! ((p Probe) (before i64) (limit i64) (msg str)) -> bool !ffi
+  (if (Probe-heap p) (check! (fx<= (heap-used p) (fx+ before limit)) msg) t))
+
+;; Allows for one stray chunk.
+(def- heap-flat! ((p Probe) (before i64) (msg str)) -> bool !ffi (heap-grew! p before 512 msg))
+
+;; CPU time of this thread in nanoseconds.
+(def- cpu-ns ((p Probe)) -> i64 !ffi
+  (check! (fx= (c-clock 3 (Probe-clock p)) 0) "read the thread CPU clock")
+  (fx+ (fx* (ffi-read-i64 (Probe-clock p) 0) 1000000000) (ffi-read-i64 (Probe-clock p) 8)))
+
+;; Drains dev k times.
+(def- drain-times! ((p Probe) (dev i64) (k i64)) -> i64 !ffi
+  (if (fx= k 0) 0 (progn (q-drain (Probe-scr p) dev) (drain-times! p dev (fx- k 1)))))
+
+;; Best of seven timings of 20,000 drains.
+(def- drain-ns ((p Probe) (dev i64) (runs i64) (best i64)) -> i64 !ffi
+  (if (fx= runs 0) best
+    (let* ((t0 (cpu-ns p)) (_d (drain-times! p dev 20000)) (took (fx- (cpu-ns p) t0)))
+      (drain-ns p dev (fx- runs 1) (if (fx< took best) took best)))))
+(def- time-drains ((p Probe) (dev i64)) -> i64 !ffi (drain-ns p dev 7 1000000000000))
+
+;; Formats nanoseconds as seconds.
+(def- secs ((ns i64)) -> str (cat (str (fx/ ns 1000000000)) "." (sub (str (fx+ 1000000000 (fxmod ns 1000000000))) 1 6) "s"))
+
+;; Device ordinal 64, beyond a fixed 64-device table, for a caller without a reservation, while both record sizes fail
+;; to allocate. The pointers are still retained, counted, pinned, retried and freed through the emergency pool.
+(def- dev64! ((p Probe)) -> bool (!io !ffi)
+  (own! p 64)
+  (let* ((scr (Probe-scr p)) (sizes '(256 512 1024)) (ptrs (gather 0 3 (lambda (i) (mk! p (nth i sizes))))))
+    (inject! 8 3)
+    (calloc-fail! 32 64 100)
+    (upto 0 3 (lambda (i) (check! (fx= (q-free scr 64 (nth i ptrs) (nth i sizes)) 1)
+                                  "a failed free is retained (never dropped), even with the heap exhausted")))
+    (inject! 8 0)
+    (calloc-fail! 0 0 0)
+    (check! (fx= (q-bytes) 1792) "all three allocations are retained and accounted exactly on device ordinal 64")
+    (check! (and (fx= (unown! p 64) 0) (fx= (ctx-ref 64) 1))
+            "the owner releases its reference; the quarantine's pin (retained on the first entry) remains")
+    (own! p 64)
+    (let ((fc (free-calls)))
+      (check! (and (fx= (q-drain scr 64) 0) (fx= (q-bytes) 0) (fx= (fx- (free-calls) fc) 3) (= (mem-used) 0))
+              "the next drain retries every emergency-pool entry and frees all three"))
+    (check! (and (fx= (ctx-ref 64) 1) (fx= (unown! p 64) 0) (fx= (ctx-ref 64) 0) (fx= (violations) 0))
+            "the pin is released with the last entry: no reference leaks")))
+
+;; A caller without a reservation exhausts the heap and the 110-entry emergency pool. The rest are counted without a
+;; record: their bytes stay accounted, the device stays pinned and the 110 recorded entries are retried.
+(def- overflow! ((p Probe)) -> bool (!io !ffi)
+  (own! p 70)
+  (let ((scr (Probe-scr p)) (ptrs (gather 0 300 (lambda (_i) (mk! p 256)))))
+    (inject! 8 300)
+    (calloc-fail! 32 64 1000000)
+    (each ptrs (lambda (a) (check! (fx= (q-free scr 70 a 256) 1) "failed free past the emergency pool")))
+    (inject! 8 0)
+    (calloc-fail! 0 0 0)
+    (check! (fx= (q-bytes) 76800)
+            "every failed free stays ACCOUNTED even when the heap and the emergency pool are exhausted")
+    (check! (and (fx= (unown! p 70) 0) (fx= (ctx-ref 70) 1)) "the device stays pinned")
+    (own! p 70)
+    (check! (and (fx= (q-drain scr 70) 190) (fx= (q-bytes) 48640))
+            "the 110 recorded entries are retried and freed; the 190 counted-only entries stay accounted")
+    (check! (and (fx= (unown! p 70) 0) (fx= (ctx-ref 70) 1) (fx= (violations) 0))
+            "the context stays pinned for the entries that could not be recorded")))
+
+;; Reserves dev, then checks that a failed allocation and a confirmed free give their records back. Returns 25 pointers.
+(def- fill-reserved! ((p Probe) (dev i64)) -> (list int) (!io !ffi)
+  (let ((scr (Probe-scr p)))
+    (check! (fx= (q-reserve scr dev) 0) "reserve the device header")
+    (own! p dev)
+    (inject! 10 1)
+    (check! (= (q-alloc scr dev 256) 0) "a failed cuMemAlloc returns no pointer (and gives its record back)")
+    (let ((a (q-alloc scr dev 128)))
+      (check! (and (not (= a 0)) (fx= (q-free scr dev a 128) 0))
+              "a confirmed free retains nothing (and gives its record back)"))
+    (gather 0 25 (lambda (_i) (let ((a (q-alloc scr dev 256))) (check! (not (= a 0)) "alloc! with its record reserved") a)))))
+
+;; Reserved ownership: 16 devices with 25 allocations each, every one made after its record. Then every cuMemFree and
+;; every record allocation fails. All 400 pointers are retained, and the next drains recover them all.
+(def- reserved! ((p Probe) (d0 i64)) -> bool (!io !ffi)
+  (let* ((scr (Probe-scr p))
+         (rows (gather 0 16 (lambda (d) (fill-reserved! p (fx+ d0 d))))))
+    (upto 0 16
+      (lambda (d)
+        (cur! (fx+ d0 d))
+        (inject! 8 25)
+        (calloc-fail! 32 64 1000000)
+        (each (nth d rows)
+              (lambda (a) (check! (fx= (q-free scr (fx+ d0 d) a 256) 1)
+                                  "a failed free is retained in its pre-reserved record while every calloc fails")))
+        (inject! 8 0)
+        (calloc-fail! 0 0 0)))
+    (check! (fx= (q-bytes) 102400) "all 400 allocations are retained and accounted exactly (0 lost to heap exhaustion)")
+    (let ((fc (free-calls)))
+      (upto 0 16
+        (lambda (d)
+          (cur! (fx+ d0 d))
+          (check! (fx= (ctx-ref (fx+ d0 d)) 2) "the owner's reference plus the quarantine's pin")
+          (check! (fx= (q-drain scr (fx+ d0 d)) 0) "the drain recovers every entry of the device")))
+      (check! (and (fx= (q-bytes) 0) (fx= (fx- (free-calls) fc) 400) (= (mem-used) 0))
+              "100% of the 400 pointers are retried and freed exactly once: 0 leaked bytes"))
+    (upto 0 16
+      (lambda (d)
+        (check! (and (fx= (unown! p (fx+ d0 d)) 0) (fx= (ctx-ref (fx+ d0 d)) 0)) "0 leaked context references")
+        (check! (fx= (q-rel-dev scr (fx+ d0 d)) 0) "release the reservation")))
+    (check! (fx= (violations) 0) "no violation after the reserved drains")))
+
+;; A reservation that outlives many allocations does not grow: a confirmed free, a pointer that the driver forgot and a
+;; failed allocation each give their record back.
+(def- balance-reserved! ((p Probe)) -> bool (!io !ffi)
+  (let ((scr (Probe-scr p)))
+    (check! (fx= (q-reserve scr 95) 0) "reserve")
+    (own! p 95)
+    (upto 0 4 (lambda (_i) (let ((a (q-alloc scr 95 64))) (check! (and (not (= a 0)) (fx= (q-free scr 95 a 64) 0)) "warm up"))))
+    (let ((u0 (heap-used p)))
+      (upto 0 500 (lambda (_i) (let ((a (q-alloc scr 95 64)))
+                                 (check! (and (not (= a 0)) (fx= (q-free scr 95 a 64) 0)) "alloc + confirmed free"))))
+      (heap-flat! p u0 "500 alloc / confirmed-free cycles on one reservation keep the heap flat (the record is given back)")
+      (upto 0 500 (lambda (_i) (inject! 10 1) (check! (= (q-alloc scr 95 64) 0) "failed cuMemAlloc")))
+      (heap-flat! p u0 "500 failed cuMemAlloc calls keep the heap flat (the record is given back)")
+      (upto 0 500 (lambda (_i) (let ((a (q-alloc scr 95 64)))
+                                 (check! (not (= a 0)) "alloc before the driver forgets it")
+                                 (forget!)
+                                 (check! (fx= (q-free scr 95 a 64) 0) "a pointer the driver forgot counts as released"))))
+      (clear-violations!)
+      (heap-flat! p u0 "500 stale (driver-forgotten) pointers keep the heap flat")
+      (check! (fx= (q-bytes) 0) "500 stale (driver-forgotten) pointers retain nothing"))
+    (check! (and (fx= (unown! p 95) 0) (fx= (q-rel-dev scr 95) 0) (fx= (ctx-ref 95) 0)) "release")))
+
+;; A caller without a reservation has its header, with the spare records, dropped when it is drained.
+(def- balance-standalone! ((p Probe)) -> bool (!io !ffi)
+  (own! p 96)
+  (let* ((scr (Probe-scr p))
+         (ptrs (gather 0 100 (lambda (_i) (let ((a (q-alloc scr 96 64))) (check! (not (= a 0)) "standalone alloc") a))))
+         (u1 (heap-used p)))
+    (check! (fx= (q-drain scr 96) 0) "drain of a standalone device")
+    (heap-grew! p u1 -3200 "draining drops the standalone header AND its 100 spare records")
+    (each ptrs (lambda (a) (check! (fx= (q-free scr 96 a 64) 0) "standalone free")))
+    (check! (and (fx= (unown! p 96) 0) (fx= (ctx-ref 96) 0) (= (mem-used) 0) (fx= (q-bytes) 0) (fx= (violations) 0))
+            "the standalone device is clean")))
+
+;; A failed release without a reservation takes the heap, then the emergency pool, so it is recorded even when calloc
+;; fails.
+(def- standalone-pending! ((p Probe)) -> bool (!io !ffi)
+  (own! p 97)
+  (calloc-fail! 32 64 100000000)
+  (inject! 12 1)
+  (check! (not (fx= (unown! p 97) 0)) "the release fails")
+  (inject! 12 0)
+  (calloc-fail! 0 0 0)
+  (check! (fx= (ctx-ref 97) 1) "one reference is left behind")
+  (own! p 97)
+  (check! (and (fx= (q-drain (Probe-scr p) 97) 0) (fx= (ctx-ref 97) 1))
+          "the pending release recorded in an emergency header is retried by the next drain")
+  (check! (and (fx= (unown! p 97) 0) (fx= (ctx-ref 97) 0) (fx= (violations) 0)) "no reference of device 97 leaks"))
+
+;; The header that the owner reserved records its failed release without an allocation, even when the heap and all eight
+;; emergency headers are exhausted.
+(def- pending! ((p Probe)) -> bool (!io !ffi)
+  (let ((scr (Probe-scr p)))
+    (calloc-fail! 32 64 100000000)
+    (upto 200 208
+      (lambda (dev)
+        (own! p dev)
+        (let ((a (mk! p 256)))
+          (inject! 8 1)
+          (check! (fx= (q-free scr dev a 256) 1) "a standalone failed free takes an emergency header"))))
+    (calloc-fail! 0 0 0)
+    (check! (fx= (q-reserve scr 300) 0) "the owner reserves its header from the heap")
+    (own! p 300)
+    (check! (fx= (q-drain scr 300) 0) "a drain with nothing retained keeps the owner's header")
+    (calloc-fail! 32 64 100000000)
+    (inject! 12 1)
+    (check! (not (fx= (unown! p 300) 0)) "the owner's release FAILS")
+    (inject! 12 0)
+    (calloc-fail! 0 0 0)
+    (check! (fx= (ctx-ref 300) 1) "the failed release left its reference behind")
+    (own! p 300)
+    (check! (and (fx= (q-drain scr 300) 0) (fx= (ctx-ref 300) 1))
+            "the pending release recorded in the RESERVED header is retried by the next drain")
+    (check! (and (fx= (unown! p 300) 0) (fx= (ctx-ref 300) 0) (fx= (q-rel-dev scr 300) 0)) "no reference of device 300 leaks")
+    (upto 200 208
+      (lambda (dev)
+        (own! p dev)
+        (check! (fx= (q-drain scr dev) 0) "the emergency entry is retried and freed")
+        (check! (and (fx= (unown! p dev) 0) (fx= (unown! p dev) 0) (fx= (ctx-ref dev) 0)) "no emergency reference leaks")))
+    (check! (and (fx= (q-bytes) 0) (= (mem-used) 0) (fx= (violations) 0)) "nothing retained after the pending releases")))
+
+;; A drain of a device with nothing retained does not walk another device's 4096 entries.
+(def- isolation! ((p Probe)) -> bool (!io !ffi)
+  (let* ((scr (Probe-scr p)) (t-empty (time-drains p 1)) (_o (own! p 0)) (ptrs (gather 0 4096 (lambda (_i) (mk! p 256)))))
+    (inject! 8 4096)
+    (each ptrs (lambda (a) (check! (fx= (q-free scr 0 a 256) 1) "failed free on device 0")))
+    (inject! 8 0)
+    (check! (fx= (q-bytes) 1048576) "4096 entries retained on device 0")
+    (let* ((fc (free-calls)) (t-busy (time-drains p 1)))
+      (print (cat "[quar-probe] 20000 empty drains of device 1: " (secs t-empty) " with nothing retained, " (secs t-busy)
+                  " with 4096 device-0 entries"))
+      (check! (and (fx= (free-calls) fc) (fx= (q-bytes) 1048576)) "draining device 1 touches none of device 0's entries")
+      (check! (fx<= t-busy (fx+ (fx* 8 t-empty) 4000000))
+              "a drain of an empty device does not walk another device's 4096 entries (a walk costs ~100x)"))
+    (own! p 0)
+    (check! (and (fx= (q-drain scr 0) 0) (fx= (q-bytes) 0)) "device 0's own drain frees all 4096")
+    (check! (and (fx= (ctx-ref 0) 2) (fx= (unown! p 0) 0) (fx= (unown! p 0) 0) (fx= (ctx-ref 0) 0) (fx= (violations) 0))
+            "the pin is released with the last entry (2 owner references remain) and nothing leaks")))
+
+;; The device header is found through a 512-bucket index, so an empty drain costs the same with 0, 127 or 511 other
+;; devices active. Ordinals 1 to 511 each own a different bucket.
+(def- scaling! ((p Probe)) -> bool (!io !ffi)
+  (let* ((scr (Probe-scr p)) (t0 (time-drains p 0))
+         (_a (upto 1 128 (lambda (d) (check! (fx= (q-reserve scr d) 0) "reserve one of 127 foreign device headers"))))
+         (t127 (time-drains p 0))
+         (_b (upto 128 512 (lambda (d) (check! (fx= (q-reserve scr d) 0) "reserve one of 511 foreign device headers"))))
+         (t511 (time-drains p 0)))
+    (print (cat "[quar-probe] 20000 empty drains of device 0: " (secs t0) " with no other device, " (secs t127)
+                " with 127 foreign devices, " (secs t511) " with 511"))
+    (check! (fx<= (fx* 2 t127) (fx+ (fx* 3 t0) 3000000))
+            "an empty drain with 127 foreign active devices is O(1) (a header-chain walk costs >= 2.1x)")
+    (check! (fx<= (fx* 2 t511) (fx+ (fx* 3 t0) 3000000))
+            "an empty drain with 511 foreign active devices is O(1) (a header-chain walk costs ~6x)")
+    (upto 1 512 (lambda (d) (check! (fx= (q-rel-dev scr d) 0) "release the foreign reservation")))
+    (check! (and (fx= (q-bytes) 0) (fx= (violations) 0)) "nothing retained after the scaling runs")))
+
+;; Ordinals 5 and 517 share a bucket. Its chain keeps their headers, entries and pins apart, and the header of device 5
+;; can be unlinked from the tail and that of device 517 from the head.
+(def- collide! ((p Probe)) -> bool (!io !ffi)
+  (let ((scr (Probe-scr p)))
+    (check! (and (fx= (q-reserve scr 5) 0) (fx= (q-reserve scr 517) 0)) "reserve two colliding ordinals (chain 517 -> 5)")
+    (own! p 5)
+    (let ((a (q-alloc scr 5 256))) (inject! 8 1) (check! (fx= (q-free scr 5 a 256) 1) "retain an entry of device 5"))
+    (own! p 517)
+    (let ((a (q-alloc scr 517 512))) (inject! 8 1) (check! (fx= (q-free scr 517 a 512) 1) "retain an entry of device 517"))
+    (check! (and (fx= (q-bytes) 768) (fx= (ctx-ref 5) 2) (fx= (ctx-ref 517) 2))
+            "two colliding ordinals keep their own entries and their own pin")
+    (let ((fc (free-calls)))
+      (own! p 5)
+      (check! (and (fx= (q-drain scr 5) 0) (fx= (q-bytes) 512) (fx= (fx- (free-calls) fc) 1))
+              "draining device 5 frees ONLY device 5's entry"))
+    (check! (and (fx= (ctx-ref 5) 2) (fx= (q-rel-dev scr 5) 0))
+            "device 5's pin is released with its last entry; its header (the chain's TAIL) is unlinked")
+    (own! p 517)
+    (check! (and (fx= (q-drain scr 517) 0) (fx= (q-bytes) 0) (fx= (ctx-ref 517) 2))
+            "device 517's header is still found after its chain neighbour was unlinked")
+    (check! (fx= (q-rel-dev scr 517) 0) "device 517's header (the chain's HEAD) is unlinked")
+    (check! (and (fx= (unown! p 5) 0) (fx= (unown! p 5) 0) (fx= (unown! p 517) 0) (fx= (unown! p 517) 0)
+                 (fx= (ctx-ref 5) 0) (fx= (ctx-ref 517) 0) (fx= (violations) 0) (= (mem-used) 0))
+            "no reference or byte of the colliding devices leaks")))
+
+;; Sixteen threads on four devices (quar_threads.als): no entry is lost, no violation occurs and every pin goes.
+(def- threads! ((p Probe)) -> bool (!io !ffi)
+  (inject! 8 1073741824)
+  (let ((bad (race-owners)))
+    (inject! 8 0)
+    (check! (fx= bad 0) (cat "no thread saw an error, got " (str bad))))
+  (check! (fx= (q-bytes) 1024000) "every pushed entry is retained: 0 lost entries (4000 x 256 B)")
+  (upto 80 84 (lambda (d) (check! (fx= (ctx-ref d) 1)
+                                  "after every owner left, only the quarantine's pin remains on each device")))
+  (check! (fx= (violations) 0) "0 violations while the owners raced")
+  (let ((fc (free-calls)))
+    (upto 80 84 (lambda (d) (own! p d) (check! (fx= (q-drain (Probe-scr p) d) 0) "the drain frees every entry")))
+    (check! (and (fx= (q-bytes) 0) (fx= (fx- (free-calls) fc) 4000) (= (mem-used) 0)) "every entry is freed exactly once"))
+  (upto 80 84 (lambda (d) (check! (and (fx= (unown! p d) 0) (fx= (ctx-ref d) 0)) "all pins are released")))
+  (check! (fx= (violations) 0) "0 violations after the drains"))
+
+;; A failed free that finds no header record at all still counts its bytes and pins its device for good.
+(def- no-header! ((p Probe)) -> bool (!io !ffi)
+  (calloc-fail! 32 64 100000000)
+  (let ((b0 (q-bytes)))
+    (upto 210 218
+      (lambda (dev)
+        (own! p dev)
+        (let ((a (mk! p 256)))
+          (inject! 8 1)
+          (check! (fx= (q-free (Probe-scr p) dev a 256) 1)
+                  "a standalone failed free takes the heap, then an emergency header, else no header"))))
+    (calloc-fail! 0 0 0)
+    (check! (fx= (q-bytes) (fx+ b0 2048)) "all eight failed frees stay accounted")
+    (check! (fx= (ctx-ref 217) 2)
+            "the device whose free found NO header record at all is PINNED (owner + quarantine reference)")))
+
+;; The 16-bit owner and held counts saturate at 65535. A release of a shared L2 limit (2 -> 1) keeps its pending cache
+;; reset for the rollback that drops the last reference (1 -> 0).
+(def- u16-cap! ((p Probe)) -> bool (!io !ffi)
+  (let ((scr (Probe-scr p)) (cell (Probe-cell p)))
+    (upto 0 65536 (lambda (_i) (check! (fx= (cu-retain cell 205) 0) "retain")))
+    (upto 0 65535 (lambda (_i) (check! (fx= (q-reserve scr 205) 0) "reserve up to 65535")))
+    (check! (fx= (q-reserve scr 205) -1) "the 65536th reservation is rejected")
+    (inject! 12 65537)
+    (upto 0 65537 (lambda (_i) (check! (not (fx= (q-release scr 205) 0)) "saturate held")))
+    (inject! 12 0)
+    (check! (and (fx= (q-drain scr 205) 0) (fx= (ctx-ref 205) 1) (fx= (cu-release 205) 0))
+            "the drain releases the exact 65535 saturated held references")
+    (upto 0 65535 (lambda (_i) (check! (fx= (q-rel-dev scr 205) 0) "release owners")))
+    (own! p 0)
+    (set-l2-limit! 65536)
+    (let ((r0 (l2-resets)))
+      (check! (and (fx= (q-l2-acq scr 0 131072) 0) (fx= (q-l2-acq scr 0 262144) 0)) "A and B acquire L2 (refs=2)")
+      (check! (and (fx= (q-l2-rel scr 0) 0) (fx= (l2-resets) r0))
+              "A's release (2->1) records L2_RESET_BIT without an immediate reset")
+      (check! (and (fx= (q-l2-rb scr 0) 0) (fx= (l2-resets) (fx+ r0 1)) (= (l2-limit) 65536))
+              "B's rollback (1->0) executes A's preserved cache reset and restores 64K"))
+    (check! (and (fx= (unown! p 0) 0) (fx= (violations) 0)) "the saturation and L2 cases are clean")))
+
+;; Allocates and frees one zeroed 32-byte record. The mock counts it as the reservation of the next creation.
+(def- reserve-record! () -> bool !ffi (c-free (c-calloc 4 8)) t)
+
+;; Creates a stream in the current context.
+(def- stream! ((p Probe) (msg str)) -> int !ffi
+  (ffi-write-ptr (Probe-cell p) 0 0)
+  (reserve-record!)
+  (check! (fx= (cu-stream-create (Probe-cell p) 1) 0) msg)
+  (ffi-read-ptr (Probe-cell p) 0))
+
+;; Drains the three linked devices of the peer chain, with the stream of the far device failing first.
+(def- drain-chain! ((p Probe)) -> bool (!io !ffi)
+  (let ((scr (Probe-scr p)))
+    (own! p 121)
+    (inject-skip! 1 1 1)
+    (check! (and (fx= (q-drain scr 121) 0) (fx= (violations) 0)) "drain d1: s1 synced, s2 failed, 0 violations")
+    (inject! 1 0)
+    (check! (and (fx= (unown! p 121) 0) (fx= (ctx-ref 121) 0))
+            "bridge d1 ctx_ref dropped to 0 immediately while bridge header stays alive")
+    (own! p 120)
+    (inject-skip! 1 0 1)
+    (check! (and (fx= (q-drain scr 120) 1) (fx= (live-host) 1) (fx= (live-streams) 1) (fx= (violations) 0))
+            "drain d0 traverses non-reaped bridge h1 to h2")
+    (inject! 1 0)
+    (check! (and (fx= (q-drain scr 120) 0) (fx= (live-host) 0) (fx= (live-streams) 0) (fx= (violations) 0))
+            "clear fault + drain d0 syncs s2 and frees hp0")
+    (check! (and (fx= (unown! p 120) 0) (fx= (ctx-ref 120) 0)) "d0 ref released")
+    (own! p 122)
+    (check! (and (fx= (q-drain scr 122) 0) (= (mem-used) 0) (fx= (q-bytes) 0)) "drain d2 frees dp2 and reaps h2")
+    (check! (and (fx= (unown! p 122) 0) (fx= (ctx-ref 122) 0) (fx= (ctx-ref 121) 0) (fx= (violations) 0))
+            "all 3 devices clean to 0")))
+
+;; A three-device peer chain d0 <-> d1 <-> d2: a drain of d0 crosses the empty header of d1 to reach the stream on d2
+;; that still reads d0's host buffer.
+(def- peer-chain! ((p Probe)) -> bool (!io !ffi)
+  (clear-violations!)
+  (let* ((scr (Probe-scr p)) (cell (Probe-cell p)) (u0 (heap-used p)) (_o0 (own! p 120)) (_z (ffi-write-ptr cell 0 0))
+         (_r (reserve-record!))
+         (_h (check! (fx= (cu-alloc-host cell 128) 0) "chain hp0"))
+         (hp0 (ffi-read-ptr cell 0)) (_o1 (own! p 121)) (s1 (stream! p "chain s1")) (_o2 (own! p 122))
+         (s2 (stream! p "chain s2")) (_r2 (reserve-record!)) (_z2 (ffi-write-u64 cell 0 0))
+         (_d (check! (fx= (cu-alloc cell 256) 0) "chain dp2")) (dp2 (ffi-read-u64 cell 0)))
+    (check! (fx= (cu-copy-async dp2 hp0 64 s2) 0) "chain s2 refs hp0")
+    (check! (fx= (cu-set-current 0) 0) "clear the current context before the deferrals")
+    (check! (and (fx= (q-defer-host scr 120 hp0 128) 1) (fx= (q-adopt scr 120) 0)) "defer hp0 on d0")
+    (check! (and (fx= (q-defer-stream scr 121 s1) 1) (fx= (q-adopt scr 121) 0)) "defer s1 on d1")
+    (check! (and (fx= (q-defer-stream scr 122 s2) 1) (fx= (q-defer-dev scr 122 dp2 256) 1) (fx= (q-adopt scr 122) 0))
+            "defer s2+dp2 on d2")
+    (check! (and (fx= (q-link scr 120 121) 0) (fx= (q-link scr 121 122) 0)) "link 3-device chain d0<->d1<->d2")
+    (drain-chain! p)
+    (heap-flat! p u0 "3-device peer-chain bridge header reaped with 0 heap leak")))
+
+;; Proves that the heap accounting sees an allocation, unless Valgrind owns malloc.
+(def- calibrate! ((p Probe) (memcheck bool)) -> bool !ffi
+  (if memcheck t
+    (let* ((u0 (heap-used p)) (a (c-malloc 10000)) (u1 (heap-used p)))
+      (c-free a)
+      (check! (and (fx>= (fx- u1 u0) 10000) (fx<= (fx- u1 u0) 10032) (fx= (heap-used p) u0)) "malloc_info tracks the heap"))))
+
+;; Opens the heap report before the first measurement, so that it never changes the heap again.
+(def- open-probe! ((memcheck bool)) -> Probe !ffi
+  (let* ((report (c-calloc 4194304 1)) (file (c-fmemopen report 4194304 "w")) (buf (c-malloc 65536))
+         (scr (c-aligned-alloc 16 64)))
+    (check! (and (not (= file 0)) (not (= scr 0)) (fx= (c-setvbuf file buf 0 65536) 0)) "open the heap report")
+    (ffi-memset scr 0 64)
+    (make-Probe scr (c-malloc 8) (c-malloc 16) report file buf (not memcheck))))
+
+;; Releases the probe's native memory.
+(def- close-probe! ((p Probe)) -> bool !ffi
+  (check! (fx= (c-fclose (Probe-file p)) 0) "close the heap report")
+  (c-free (Probe-buf p))
+  (c-free (Probe-report p))
+  (c-free (Probe-clock p))
+  (c-free (Probe-cell p))
+  (c-free (Probe-scr p))
+  t)
+
+;; Runs the cases in the order that the process-global registry needs: the last two leave devices pinned.
+(def main () -> i64 (!io !ffi)
+  (let* ((memcheck (not (null (member "--memcheck" (sys-argv))))) (p (open-probe! memcheck)))
+    (calibrate! p memcheck)
+    (dev64! p)
+    (isolation! p)
+    (reserved! p 90)
+    (balance-reserved! p)
+    (balance-standalone! p)
+    (standalone-pending! p)
+    (let ((u0 (heap-used p)))
+      (reserved! p 700)
+      (heap-flat! p u0 "a full reserve / alloc / free / release cycle leaks no heap record"))
+    (pending! p)
+    (collide! p)
+    (scaling! p)
+    (threads! p)
+    (u16-cap! p)
+    (peer-chain! p)
+    (overflow! p)
+    (no-header! p)
+    (close-probe! p)
+    (print "QUAR_PROBE_OK")
+    0))

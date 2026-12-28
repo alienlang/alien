@@ -1,0 +1,305 @@
+;;; Fault-injecting launcher for alien-ml-rt, used by tests/ml/llm/multi_gpu/m15_cp_rollback_test.aln.
+;;;
+;;; The suite starts this program in place of the daemon. It sets the mock driver environment, starts the real
+;;; daemon, and sits between the test and the daemon as an AF_UNIX V1 proxy that answers or fails chosen RPCs.
+;;; The file <argv[0]>.conf names, one per line: the daemon, the mock CUDA, cuBLAS and NCCL libraries, and the
+;;; per-session environment file.
+;;;
+;;;   mock_launcher --free-port               print an unused loopback TCP port
+;;;   mock_launcher --clear-after-ms MS PATH  remove PATH after MS milliseconds
+;;;   mock_launcher ARG...                    run the daemon with ARG... behind the proxy
+
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-strtol "strtol" ((text c-str) (end c-ptr) (base i32)) -> i64)
+(extern-c c-nanosleep "nanosleep" ((delay c-ptr) (left c-ptr)) -> i32)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-dup2 "dup2" ((from i32) (to i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+(extern-c c-exit-now "_exit" ((code i32)) -> void)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-socket "socket" ((domain i32) (type i32) (protocol i32)) -> i32)
+(extern-c c-bind "bind" ((fd i32) (addr c-ptr) (n u32)) -> i32)
+(extern-c c-getsockname "getsockname" ((fd i32) (addr c-ptr) (n c-ptr)) -> i32)
+
+;; Fault controls that take an integer. The environment file and the process environment can both set them.
+(def- fault-names () -> (list str)
+  '("MOCK_FAIL_SYNC_NTH" "MOCK_FAIL_EPOCH_POP_NTH" "MOCK_FAIL_EVENT_DESTROY_NTH" "MOCK_FAIL_EVENT_DESTROY_ALL"
+    "MOCK_FAIL_OPTIM_LIST_FREE_NTH" "MOCK_FAIL_PT_PREPARE_NTH" "MOCK_FAIL_FREE_NTH" "MOCK_FAIL_FREE_COUNT"
+    "MOCK_FAIL_FREE_AFTER_4998" "MOCK_FAIL_SYNC_AFTER_4998" "MOCK_FAIL_DL_AFTER_4998" "MOCK_FAIL_SHM_KV_DONE_NTH"))
+
+;; The faults of one session. Every control is 0 unless set, except that a FREE fault lasts for one call.
+(struct Faults (shm bool) (values (map str i64)))
+
+;; What the proxy has seen: calls per counter, and whether a 4998-element allreduce is still uncommitted.
+(struct Seen (counts (map str i64)) (after-4998 bool))
+
+;; Reads one fault control.
+(def- fault ((f Faults) (name str)) -> i64
+  (get-or (Faults-values f) name (if (equal name "MOCK_FAIL_FREE_COUNT") 1 0)))
+
+;; Reads one counter.
+(def- count-of ((seen Seen) (key str)) -> i64 (get-or (Seen-counts seen) key 0))
+
+;; Adds one to a counter.
+(def- bump ((seen Seen) (key str)) -> Seen
+  (make-Seen (put (Seen-counts seen) key (fx+ (count-of seen key) 1)) (Seen-after-4998 seen)))
+
+;; Records whether the 4998-element commit vote is the most recent collective.
+(def- mark-4998 ((seen Seen) (on bool)) -> Seen (make-Seen (Seen-counts seen) on))
+
+;; An RPC answer, or nil to forward the request, with the updated history.
+(def- answer ((reply (? str)) (seen Seen)) -> (pair (? str) Seen) (cons reply seen))
+
+;; Formats an error reply.
+(def- err-line ((id str) (msg str)) -> str (cat "ERR " id " 0 " msg))
+
+;; Counts a call only while its fault is armed, and fails the call whose number the fault names.
+(def- fail-nth ((f Faults) (seen Seen) (name str) (key str) (id str) (msg str) (otherwise (? str)))
+  -> (pair (? str) Seen)
+  (let ((nth-call (fault f name)))
+    (if (fx<= nth-call 0) (answer otherwise seen)
+      (let ((next (bump seen key)))
+        (answer (if (fx= (count-of next key) nth-call) (err-line id msg) otherwise) next)))))
+
+;; Shared-memory context-parallel verbs that always succeed once the session has shared memory.
+(def- shm-ok-verb? ((verb str)) -> bool
+  (not (null (member verb '("SHM_CP_KV_GET" "SHM_CP_DKV_START" "SHM_CP_DKV_PUT" "SHM_CP_DKV_GET" "SHM_DMA_SYNC")))))
+
+;; Handles the shared-memory verbs of a session that has it.
+(def- decide-shm ((f Faults) (seen Seen) (id str) (verb str)) -> (pair (? str) Seen)
+  (let ((ok (cat "OK " id)))
+    (cond
+      ((equal verb "SHM_CP_KV_PUT") (answer ok (bump seen "kv-put")))
+      ((equal verb "SHM_CP_KV_DONE")
+       (if (fx> (count-of seen "kv-put") 0)
+         (fail-nth f seen "MOCK_FAIL_SHM_KV_DONE_NTH" "kv-done" id "ERR_DIST_TIMEOUT mock shm kv done err" ok)
+         (answer ok seen)))
+      ((shm-ok-verb? verb) (answer ok seen))
+      (t (answer nil seen)))))
+
+;; Fails a SYNC after the commit vote, or the SYNC that the count names.
+(def- decide-sync ((f Faults) (seen Seen) (id str)) -> (pair (? str) Seen)
+  (if (and (fx> (fault f "MOCK_FAIL_SYNC_AFTER_4998") 0) (Seen-after-4998 seen))
+    (answer (err-line id "ERR_CUDA forbidden post-commit sync") seen)
+    (fail-nth f seen "MOCK_FAIL_SYNC_NTH" "sync" id "ERR_CUDA mock sync err" nil)))
+
+;; Fails every EVENT_FREE, or the one that the count names. The message carries the call's number.
+(def- decide-event-free ((f Faults) (seen Seen) (id str)) -> (pair (? str) Seen)
+  (let* ((next (bump seen "event-free")) (n (count-of next "event-free")))
+    (answer (if (or (fx> (fault f "MOCK_FAIL_EVENT_DESTROY_ALL") 0)
+                    (and (fx> (fault f "MOCK_FAIL_EVENT_DESTROY_NTH") 0) (fx= n (fault f "MOCK_FAIL_EVENT_DESTROY_NTH"))))
+              (err-line id (cat "ERR_CUDA mock event destroy err #" (str n)))
+              nil)
+            next)))
+
+;; Fails a FREE after the commit vote, or a run of FREE calls that starts at the count.
+(def- decide-free ((f Faults) (seen Seen) (id str)) -> (pair (? str) Seen)
+  (if (and (fx> (fault f "MOCK_FAIL_FREE_AFTER_4998") 0) (Seen-after-4998 seen))
+    (answer (err-line id "ERR_CUDA forbidden post-commit free") seen)
+    (let* ((next (bump seen "free")) (n (count-of next "free")) (first-bad (fault f "MOCK_FAIL_FREE_NTH")))
+      (answer (if (and (fx> first-bad 0) (fx>= n first-bad) (fx< n (fx+ first-bad (fault f "MOCK_FAIL_FREE_COUNT"))))
+                (err-line id "ERR_CUDA mock free err")
+                nil)
+              next))))
+
+;; Handles the verbs that reach the daemon unless a fault stops them.
+(def- decide-device ((f Faults) (seen Seen) (id str) (verb str) (line str)) -> (pair (? str) Seen)
+  (cond
+    ((equal verb "DIST_ALLREDUCE") (answer nil (if (s/contains line " 4998 ") (mark-4998 seen t) seen)))
+    ((equal verb "NCCL_COMM_SYNC") (answer nil (mark-4998 seen nil)))
+    ((equal verb "SYNC") (decide-sync f seen id))
+    ((s/starts-with verb "DOWNLOAD")
+     (if (Seen-after-4998 seen)
+       (fail-nth f seen "MOCK_FAIL_DL_AFTER_4998" "download" id "ERR_CUDA mock post-4998 dl err" nil)
+       (answer nil seen)))
+    ((equal verb "EPOCH_POP")
+     (fail-nth f (mark-4998 seen nil) "MOCK_FAIL_EPOCH_POP_NTH" "epoch-pop" id "ERR_CUDA mock epoch pop err" nil))
+    ((equal verb "EVENT_FREE") (decide-event-free f seen id))
+    ((equal verb "OPTIM_LIST_FREE")
+     (fail-nth f seen "MOCK_FAIL_OPTIM_LIST_FREE_NTH" "optim-free" id "ERR_CUDA mock optim list free err" nil))
+    ((equal verb "PT_PREPARE")
+     (fail-nth f seen "MOCK_FAIL_PT_PREPARE_NTH" "pt-prepare" id "ERR_OOM mock pt prepare err" nil))
+    ((equal verb "FREE") (decide-free f seen id))
+    (t (answer nil seen))))
+
+;; Decides one request: the daemon has no flash attention, no SHM ring and no shared-memory transport on this host.
+(def- decide ((f Faults) (seen Seen) (id str) (verb str) (line str)) -> (pair (? str) Seen)
+  (cond
+    ((equal verb "SHM_INIT") (answer (err-line id "ERR_UNSUPPORTED proxy") seen))
+    ((or (s/starts-with verb "FLASH_ATTN_") (equal verb "PT_LT_GEMM")) (answer (cat "OK " id) seen))
+    ((equal verb "SHM_CP_PREPARE") (answer (cat "OK " id (if (Faults-shm f) " 1" " 0")) seen))
+    (t (let ((shm (if (Faults-shm f) (decide-shm f seen id verb) (answer nil seen))))
+         (if (null (car shm)) (decide-device f seen id verb line) shm)))))
+
+;; Relays requests until either side closes or the daemon has answered SHUTDOWN. Returns whether SHUTDOWN came.
+(def- relay-requests! ((client i64) (daemon i64) (f Faults) (seen Seen)) -> bool !net
+  (let ((line (unix-read-line client)))
+    (if (null line) nil
+      (let* ((toks (s/split-ws line))
+             (framed (and (fx>= (len toks) 3) (equal (nth 0 toks) "V1") (not (null (s/parse-int-strict (nth 1 toks))))))
+             (verb (if framed (nth 2 toks) ""))
+             (stop (equal verb "SHUTDOWN"))
+             (d (if framed (decide f seen (nth 1 toks) verb line) (answer nil seen)))
+             (forced (car d))
+             (reply (cond ((not (null forced)) forced)
+                          ((unix-write daemon (cat line "\n")) (unix-read-line daemon))
+                          (t nil))))
+        (if (or (null reply) (not (unix-write client (cat reply "\n"))) stop) stop
+          (relay-requests! client daemon f (cdr d)))))))
+
+;; Reads the daemon's first output line. The pipe stays open, so the daemon can keep writing to it.
+(def- read-line-fd ((fd i64) (cell int) (out !strbuf) (room i64)) -> str !ffi
+  (if (or (fx= room 0) (not (= (c-read fd cell 1) 1)) (fx= (ffi-read-u8 cell 0) 10)) (strbuf-to-str out)
+    (read-line-fd fd cell (strbuf-push-byte! out (ffi-read-u8 cell 0)) (fx- room 1))))
+
+;; Stores NUL-terminated copies of the arguments and the final null pointer.
+(def- fill-argv! ((argv int) (i i64) (args (list str))) -> bool !ffi
+  (if (null args) (progn (ffi-write-ptr argv (fx* i 8) 0) t)
+    (let* ((n (len (car args))) (p (c-malloc (fx+ n 1))))
+      (ffi-write-bytes p n (car args))
+      (ffi-write-u8 p n 0)
+      (ffi-write-ptr argv (fx* i 8) p)
+      (fill-argv! argv (fx+ i 1) (cdr args)))))
+
+;; Releases the argument vector.
+(def- free-argv! ((argv int) (i i64)) -> bool !ffi
+  (let ((p (ffi-read-ptr argv (fx* i 8))))
+    (if (= p 0) (progn (c-free argv) t) (progn (c-free p) (free-argv! argv (fx+ i 1))))))
+
+;; Replaces the child with the daemon. execve keeps ignored signals ignored, so restore the two that Alien ignores.
+(def- exec-daemon! ((path str) (argv int) (rd i64) (wr i64)) -> i64 !ffi
+  (c-dup2 wr 1)
+  (c-close rd)
+  (c-close wr)
+  (c-signal 13 0)
+  (c-signal 25 0)
+  (c-execv path argv)
+  (c-exit-now 127)
+  127)
+
+;; Opens the proxy socket for one client, connects it to the daemon and relays. Returns whether to leave the
+;; daemon to its own SHUTDOWN, or nil to stop it.
+(def- serve-client! ((listener i64) (proxy-sock str) (daemon-sock str) (f Faults)) -> bool (!net !fs !try)
+  (let* ((ac (xa-try (lambda () (unix-accept listener)))) (client (if (eq (at ac 0) 'ok) (at ac 1) nil)))
+    (unix-close listener)
+    (sys-unlink proxy-sock)
+    (if (null client) nil
+      (let* ((cn (xa-try (lambda () (unix-connect daemon-sock)))) (daemon (if (eq (at cn 0) 'ok) (at cn 1) nil))
+             (shutdown (if (null daemon) nil (relay-requests! client daemon f (make-Seen (map) nil)))))
+        (unix-close client)
+        (if (null daemon) nil (unix-close daemon))
+        shutdown))))
+
+;; Reaps the daemon and returns its exit code, or 1 if a signal ended it.
+(def- reap! ((pid i64) (cell int)) -> i64 !ffi
+  (ffi-write-i32 cell 0 0)
+  (c-waitpid pid cell 0)
+  (let ((status (ffi-read-i32 cell 0)))
+    (if (fx= (fxand status 127) 0) (fxand (fxshr status 8) 255) 1)))
+
+;; Announces the proxy in place of the daemon, serves the client and returns the daemon's exit code.
+(def- proxy-daemon! ((pid i64) (rd i64) (cell int) (f Faults)) -> i64 (!io !net !fs !try !ffi)
+  (let ((ready (s/split-ws (read-line-fd rd cell (strbuf-new 256) 1023))))
+    (if (or (fx< (len ready) 4) (not (equal (nth 0 ready) "READY"))) 126
+      (let* ((sock (cat (nth 2 ready) "/proxy.sock"))
+             (_u (sys-unlink sock))
+             (ls (xa-try (lambda () (unix-listen sock)))) (listener (if (eq (at ls 0) 'ok) (at ls 1) nil)))
+        (if (null listener) 125
+          (progn
+            (print (cat "READY " sock " " (nth 2 ready) " " (nth 3 ready)))
+            (if (serve-client! listener sock (nth 1 ready) f) nil (c-kill pid 15))
+            (c-close rd)
+            (reap! pid cell)))))))
+
+;; Starts the daemon with its standard output on a pipe and proxies it.
+(def- run-proxy! ((daemon str) (args (list str)) (f Faults)) -> i64 (!io !net !fs !try !ffi)
+  (let ((cell (c-malloc 8)) (argv (c-malloc (fx* (fx+ (len args) 2) 8))))
+    (fill-argv! argv 0 (cons daemon args))
+    (if (not (fx= (c-pipe cell) 0)) 127
+      (let* ((rd (ffi-read-i32 cell 0)) (wr (ffi-read-i32 cell 4)) (pid (c-fork)))
+        (cond
+          ((fx< pid 0) 127)
+          ((fx= pid 0) (exec-daemon! daemon argv rd wr))
+          (t (c-close wr)
+             (let ((rc (proxy-daemon! pid rd cell f)))
+               (free-argv! argv 0)
+               (c-free cell)
+               rc)))))))
+
+;; Applies NAME=VALUE lines. Fault controls stay in the launcher and every other name goes to the daemon's environment.
+(def- load-env! ((lines (list str)) (f Faults)) -> Faults !ffi
+  (if (null lines) f
+    (let* ((line (car lines)) (eq-at (s/index-of line "=")))
+      (if (fx< eq-at 0) (load-env! (cdr lines) f)
+        (let ((name (sub line 0 eq-at)) (value (sub line (fx+ eq-at 1) (len line))))
+          (cond
+            ((and (equal name "MOCK_SHM_CP_READY") (equal value "1"))
+             (load-env! (cdr lines) (make-Faults t (Faults-values f))))
+            ((member name (fault-names))
+             (load-env! (cdr lines) (make-Faults (Faults-shm f) (put (Faults-values f) name (c-strtol value 0 10)))))
+            (t (c-setenv name value 1)
+               (load-env! (cdr lines) f))))))))
+
+;; Reads a process environment variable, or the empty string.
+(def- env-str ((name str)) -> str !ffi
+  (let ((p (c-getenv name))) (if (= p 0) "" (or (ffi-read-cstr p 65536) ""))))
+
+;; Lets a nonempty process environment variable replace the value from the file.
+(def- override-faults ((names (list str)) (f Faults)) -> Faults !ffi
+  (if (null names) (if (equal (env-str "MOCK_SHM_CP_READY") "1") (make-Faults t (Faults-values f)) f)
+    (let ((value (env-str (car names))))
+      (override-faults (cdr names)
+        (if (equal value "") f
+          (make-Faults (Faults-shm f) (put (Faults-values f) (car names) (c-strtol value 0 10))))))))
+
+;; Prints a loopback TCP port that was free a moment ago. The unbound socket supplies its own address header,
+;; whose layout differs between systems. The port and address fields do not.
+(def- print-free-port! () -> i64 (!io !ffi)
+  (let* ((fd (c-socket 2 1 0)) (addr (c-malloc 128)) (size (c-malloc 4))
+         (_n (ffi-write-i32 size 0 128))
+         (named (and (fx>= fd 0) (fx= (c-getsockname fd addr size) 0)))
+         (_a (if named (ffi-write-u32-be addr 4 2130706433) nil))
+         (bound (and named (fx= (c-bind fd addr (ffi-read-i32 size 0)) 0) (fx= (c-getsockname fd addr size) 0))))
+    (if bound (print (str (fx+ (fx* (ffi-read-u8 addr 2) 256) (ffi-read-u8 addr 3)))) nil)
+    (if (fx>= fd 0) (c-close fd) nil)
+    (c-free size)
+    (c-free addr)
+    (if bound 0 1)))
+
+;; Removes a file after a delay. A timespec is two 64-bit words here.
+(def- remove-later! ((ms i64) (path str)) -> i64 (!fs !ffi)
+  (let ((delay (c-malloc 16)))
+    (ffi-write-i64 delay 0 (fx/ ms 1000))
+    (ffi-write-i64 delay 8 (fx* (fxmod ms 1000) 1000000))
+    (c-nanosleep delay 0)
+    (c-free delay)
+    (sys-unlink path)
+    0))
+
+;; Runs one of the helper modes or the proxied daemon.
+(def main () -> i64 (!io !net !fs !fs-ro !try !ffi)
+  (let ((argv (sys-argv)))
+    (cond
+      ((and (fx= (len argv) 2) (equal (nth 1 argv) "--free-port")) (print-free-port!))
+      ((and (fx= (len argv) 4) (equal (nth 1 argv) "--clear-after-ms"))
+       (remove-later! (c-strtol (nth 2 argv) 0 10) (nth 3 argv)))
+      (t
+       (let* ((conf (s/split-lines (read-file (cat (nth 0 argv) ".conf")))) (env-path (nth 4 conf)))
+         (c-setenv "ALIEN_ML_SHM" "0" 1)
+         (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1)
+         (c-setenv "ALIEN_ML_CUDA_LIB" (nth 1 conf) 1)
+         (c-setenv "ALIEN_ML_CUBLAS_LIB" (nth 2 conf) 1)
+         (c-setenv "ALIEN_ML_NCCL_LIB" (nth 3 conf) 1)
+         (let* ((lines (if (null (sys-stat env-path)) nil (s/split-lines (read-file env-path))))
+                (f (override-faults (fault-names) (load-env! lines (make-Faults nil (map))))))
+           (run-proxy! (nth 0 conf) (cdr argv) f)))))))

@@ -1,0 +1,83 @@
+;;; Concurrent AsTpInfo check of tests/ml/llm/m40_serve_cuda_pure_aln_test.aln, run under Helgrind.
+;;;
+;;; The poller thread in tp_poll.als reads the lock-free AsTpInfo of a live engine in a loop. This thread owns the
+;;; engine. It runs 20 decode steps, then a step whose launch fails and poisons the engine. The engine stays alive until
+;;; the poller has joined. The argument is the model directory.
+
+(extern-c c-usleep "usleep" ((micros u32)) -> i32)
+(extern-c inject! "as_mock_inject" ((kind i32) (n i32)) -> void)
+(extern-c ffi-create-engine "as_ffi_create" ((dir c-str) (util i64) (blocks i64) (graphs i64)) -> i64)
+(extern-c ffi-destroy-engine "as_ffi_destroy" ((h i64)) -> void)
+(extern-c tp-field "as_ffi_get_tp_info" ((h i64) (field i64)) -> i64)
+(extern-c reset-step "as_ffi_reset_step" ((h i64) (slot i64) (decode i64)) -> void)
+(extern-c add-block "as_ffi_add_block_delta" ((h i64) (slot i64) (seq i64) (logical i64) (physical i64)) -> i64)
+(extern-c add-token "as_ffi_add_token" ((h i64) (slot i64) (tok i64) (pos i64) (seq i64) (prev i64)) -> i64)
+(extern-c add-decode "as_ffi_add_decode_row" ((h i64) (slot i64) (seq i64) (kv i64)) -> i64)
+(extern-c add-logits "as_ffi_add_logits_row"
+  ((h i64) (slot i64) (row i64) (temp i64) (top-p i64) (top-k i64) (seed i64) (pos i64)) -> i64)
+(extern-c launch "as_ffi_launch" ((h i64) (slot i64)) -> i64)
+(extern-c wait "as_ffi_wait" ((h i64) (slot i64)) -> i64)
+
+(extern-c poll-start "tp_poll_start" ((h i64)) -> i64)
+(extern-c poll-stop "tp_poll_stop" () -> i64)
+(extern-c poll-seen "tp_poll_seen" () -> i64)
+(extern-c poll-rounds "tp_poll_rounds" () -> i64)
+(extern-c poll-bad "tp_poll_bad" () -> i64)
+(extern-c poisoned "tp_poisoned" ((h i64)) -> i64)
+(extern-c watch "tp_watch" ((a i64)) -> i64)
+(extern-c copies "tp_copies" () -> i64)
+
+;; Stops at the first failed assertion.
+(def- check! ((ok bool) (msg str)) -> bool (if ok t (error (cat "TP_RACE_FAIL: " msg))))
+
+;; Describes decode step i of the one sequence. A new KV block starts every 16 positions.
+(def- describe-step! ((h i64) (i i64)) -> bool !ffi
+  (let ((slot (fxand i 1)) (at-step (cat " in step " (str i))))
+    (reset-step h slot 1)
+    (check! (or (not (fx= (fxmod i 16) 0)) (fx= (add-block h slot 0 (fx/ i 16) (fx+ 1 (fx/ i 16))) 0)) (cat "add_block_delta" at-step))
+    (check! (fx= (add-token h slot (fx+ 10 i) i 0 -1) 0) (cat "add_token" at-step))
+    (check! (fx= (add-decode h slot 0 (fx+ i 1)) 0) (cat "add_decode_row" at-step))
+    (check! (fx= (add-logits h slot 0 0 1000 0 (fx+ 123 i) i) 0) (cat "add_logits_row" at-step))))
+
+;; Runs steps [i, n).
+(def- run-steps! ((h i64) (i i64) (n i64)) -> bool !ffi
+  (if (fx= i n) t
+    (progn
+      (describe-step! h i)
+      (check! (fx= (launch h (fxand i 1)) 0) (cat "launch of step " (str i)))
+      (check! (fx= (wait h (fxand i 1)) 0) (cat "wait of step " (str i)))
+      (run-steps! h (fx+ i 1) n))))
+
+;; Runs step i with a failing kernel launch, which poisons the engine.
+(def- poison-step! ((h i64) (i i64)) -> bool !ffi
+  (describe-step! h i)
+  (inject! 4 1)
+  (let ((rc (launch h (fxand i 1))))
+    (inject! 4 0)
+    (check! (not (fx= rc 0)) "the injected launch failure is reported")))
+
+;; Waits up to a minute for the poller to see the poisoned flag.
+(def- await-seen! ((ms i64)) -> bool !ffi
+  (if (or (fx= ms 0) (not (fx= (poll-seen) 0))) t (progn (c-usleep 1000) (await-seen! (fx- ms 1)))))
+
+;; The published AsTpInfo is 128 bytes into the engine record (ENG_TP_INFO in ext/ml/serve/as_cuda_ffi.aln).
+(def main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv))) (_a (check! (not (null args)) "usage: tp_race MODEL_DIR"))
+         (h (ffi-create-engine (car args) 900 16 0)))
+    (check! (not (fx= h 0)) "create the engine")
+    (watch (fx+ h 128))
+    (check! (fx= (poll-start h) 0) "start the poller")
+    (run-steps! h 0 20)
+    (poison-step! h 20)
+    (await-seen! 60000)
+    (check! (fx= (poll-stop) 0) "join the poller")
+    (watch 0)
+    (check! (fx= (poisoned h) 1) "the struct query reports the poisoned engine")
+    (check! (fx= (tp-field h 7) 1) "the field query reports the poisoned engine")
+    (check! (not (fx= (poll-seen) 0)) "the poller saw the poisoned flag")
+    (check! (fx> (poll-rounds) 0) "the poller ran")
+    (check! (fx= (poll-bad) 0) (cat "every poll was consistent, failures: " (str (poll-bad))))
+    (check! (fx= (copies) 0) (cat "no plain memcpy read the published record, copies: " (str (copies))))
+    (ffi-destroy-engine h)
+    (print (cat "TP_RACE_OK polls=" (str (poll-rounds))))
+    0))

@@ -31,7 +31,7 @@
 ;;;    publishes nothing, failed clear_seq_slot poisons the engine; RFC 8259 / RFC 3629 / contradictory-schema FSM
 ;;;    negatives, stack-safe 500KB const / 1MB enum caps and linear duplicate-prefix enum scaling; decoded NUL shard
 ;;;    names and incomplete / conflicting rope_scaling; honest TP self-test reporting.
-;;; 8. The real h100_cu_driver.c shim and the C caller are both built with Clang trapping UBSan
+;;; 8. The real h100_cu_driver.c shim and the C11 ABI caller are both built with Clang trapping UBSan
 ;;;    (-fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize-recover=all) whenever clang is available. The mock
 ;;;    libcuda is Typed Alien-S.
 ;;; 9. Round 9: the process quarantine is per device (two-device isolation, O(1) empty-device drain with 4096 foreign entries,
@@ -63,6 +63,7 @@
 (import str :as s)
 (import alien_serve_mock_libcuda :as mlc)
 (import m40_serve_abi_harness :as abih)
+(import ml.cabi_harness :as ch)
 (import ml.math_pure :as mp)
 (import ml.simt_sim :as sim)
 (import ml.ptx_interp :as pi)
@@ -1150,352 +1151,82 @@
        "  (export-c \"qp_adopt\" p-adopt ((scr c-ptr) (dev i64)) -> i64)\n"
        "  (export-c \"qp_link\" p-link ((scr c-ptr) (d0 i64) (d1 i64)) -> i64))\n"))
 
-;; The C driver of the quarantine probe (part 1 of 2): device ordinal 64 + memory-pressure destroy and the emergency pool of a STANDALONE
-;; (unreserving) caller, plus reserved ownership under total heap exhaustion across 16 devices.
-(def- quar-probe-c-1 () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <string.h>\n"
-    "#include <stdint.h>\n"
-    "#include <time.h>\n"
-    "#include <pthread.h>\n"
-    "#include <malloc.h>\n"
-    "extern int64_t qp_free(void*,int64_t,int64_t,int64_t); extern int64_t qp_drain(void*,int64_t); extern int64_t qp_release(void*,int64_t); extern int64_t qp_bytes(void);\n"
-    "extern int64_t qp_reserve(void*,int64_t); extern int64_t qp_rel_dev(void*,int64_t); extern int64_t qp_alloc(void*,int64_t,int64_t); extern int64_t qp_l2_acq(void*,int64_t,int64_t); extern int64_t qp_l2_rel(void*,int64_t); extern int64_t qp_l2_rb(void*,int64_t); extern int as_mock_l2_resets(void); extern unsigned long long as_mock_l2_limit(void); extern void as_mock_set_l2_limit(unsigned long long);\n"
-    "extern int64_t qp_defer_dev(void*,int64_t,int64_t,int64_t); extern int64_t qp_defer_host(void*,int64_t,int64_t,int64_t); extern int64_t qp_defer_stream(void*,int64_t,int64_t); extern int64_t qp_adopt(void*,int64_t); extern int64_t qp_link(void*,int64_t,int64_t);\n"
-    "extern void as_mock_inject(int,int); extern void as_mock_inject_skip(int,int,int); extern void as_mock_calloc_fail(unsigned long long,unsigned long long,int); extern void as_mock_forget(void); extern void as_mock_clear_violations(void);\n"
-    "extern int as_mock_free_calls(void); extern int as_mock_ctx_ref(int); extern int as_mock_violations(void); extern unsigned long long as_mock_mem_used(void); extern int as_mock_live_host(void); extern int as_mock_live_streams(void);\n"
-    "extern int cuDevicePrimaryCtxRetain(void**,int); extern int cuDevicePrimaryCtxRelease_v2(int); extern int cuCtxSetCurrent(void*); extern int cuMemAlloc_v2(uint64_t*,size_t); extern int cuMemAllocHost_v2(void**,size_t); extern int cuStreamCreate(void**,unsigned); extern int cuMemcpyHtoDAsync_v2(uint64_t,const void*,size_t,void*);\n"
-    "#define C(cond,msg) do{if(!(cond)){fprintf(stderr,\"QUAR_PROBE_FAIL: %s (line %d)\\n\",msg,__LINE__);return 1;}}while(0)\n"
-    "static __thread char g_scr[64] __attribute__((aligned(16)));\n"
-    "/* The owner's reference on dev (one more retain) with its primary context current. */\n"
-    "static void own(int dev){void *c=NULL; cuDevicePrimaryCtxRetain(&c,dev); cuCtxSetCurrent(c);}\n"
-    "/* The owner leaves: its context is no longer current, then its reference is released (the mock flags a release of the LAST reference of the current context). */\n"
-    "static int64_t unown(int dev){cuCtxSetCurrent(NULL); return qp_release(g_scr,dev);}\n"
-    "/* Makes dev's primary context current again WITHOUT taking another reference. */\n"
-    "static void cur(int dev){cuCtxSetCurrent((void*)(uintptr_t)(0x3000u+(unsigned)dev*0x100u));}\n"
-    "static uint64_t mk(size_t n){uint64_t p=0; cuMemAlloc_v2(&p,n); return p;}\n"
-    "static size_t heap_used(void){struct mallinfo2 m=mallinfo2(); return m.uordblks;}\n"
-    "static double cpu_s(void){struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts); return (double)ts.tv_sec+(double)ts.tv_nsec*1e-9;}\n"
-    "/* Sol M1 (Round 8): device ordinal 64 (beyond any fixed 64-device table) for a STANDALONE caller (no reservation) while BOTH quarantine record sizes fail to calloc (memory pressure during destroy): the pointers are STILL retained, accounted, pinned, retried and freed through the emergency pool. */\n"
-    "static int p_dev64(void){\n"
-    "  const int dev=64; uint64_t a[3]; static const size_t sz[3]={256,512,1024}; own(dev); for(int i=0;i<3;++i) a[i]=mk(sz[i]);\n"
-    "  as_mock_inject(8,3); as_mock_calloc_fail(32,64,100);\n"
-    "  for(int i=0;i<3;++i) C(qp_free(g_scr,dev,(int64_t)a[i],(int64_t)sz[i])==1,\"a failed free is retained (never dropped), even with the heap exhausted\");\n"
-    "  as_mock_inject(8,0); as_mock_calloc_fail(0,0,0);\n"
-    "  C(qp_bytes()==1792,\"all three allocations are retained and accounted exactly on device ordinal 64\");\n"
-    "  C(unown(dev)==0 && as_mock_ctx_ref(dev)==1,\"the owner releases its reference; the quarantine's pin (retained on the first entry) remains\");\n"
-    "  own(dev); int fc=as_mock_free_calls();\n"
-    "  C(qp_drain(g_scr,dev)==0 && qp_bytes()==0 && as_mock_free_calls()-fc==3 && as_mock_mem_used()==0,\"the next drain retries every emergency-pool entry and frees all three\");\n"
-    "  C(as_mock_ctx_ref(dev)==1 && unown(dev)==0 && as_mock_ctx_ref(dev)==0 && as_mock_violations()==0,\"the pin is released with the last entry: no reference leaks\");\n"
-    "  return 0;\n"
-    "}\n"
-    "/* A STANDALONE caller (no reservation: not an engine or diagnostic path, which ALWAYS reserve) that exhausts BOTH the heap and the 110-entry emergency pool: the overflow entries are counted without a node (bytes stay accounted, device stays pinned), the 110 recorded ones are retried. */\n"
-    "static int p_overflow(void){\n"
-    "  const int dev=70; static uint64_t a[300]; own(dev); for(int i=0;i<300;++i) a[i]=mk(256);\n"
-    "  as_mock_inject(8,300); as_mock_calloc_fail(32,64,1000000);\n"
-    "  for(int i=0;i<300;++i) C(qp_free(g_scr,dev,(int64_t)a[i],256)==1,\"failed free\");\n"
-    "  as_mock_inject(8,0); as_mock_calloc_fail(0,0,0);\n"
-    "  C(qp_bytes()==300*256,\"every failed free stays ACCOUNTED even when the heap and the emergency pool are exhausted\");\n"
-    "  C(unown(dev)==0 && as_mock_ctx_ref(dev)==1,\"the device stays pinned\");\n"
-    "  own(dev); C(qp_drain(g_scr,dev)==190 && qp_bytes()==190*256,\"the 110 recorded entries are retried and freed; the 190 counted-only entries stay accounted\");\n"
-    "  C(unown(dev)==0 && as_mock_ctx_ref(dev)==1 && as_mock_violations()==0,\"the context stays pinned for the entries that could not be recorded\");\n"
-    "  return 0;\n"
-    "}\n"
-    "/* Sol M1 (Round 9): RESERVED ownership. Sixteen devices, 25 allocations each, every one made through alloc! (which reserves its 32 B record and the device header BEFORE the allocation), then EVERY cuMemFree AND every 32 B / 64 B calloc fails: all 400 pointers are retained (no node is allocated while failing), the next drains recover 100% of them, 0 bytes and 0 context references leak. */\n"
-    "static int p_reserved(int d0){\n"
-    "  enum { ND=16, NP=25 }; static uint64_t a[ND][NP];\n"
-    "  for(int d=0;d<ND;++d){ C(qp_reserve(g_scr,d0+d)==0,\"reserve the device header\"); own(d0+d);\n"
-    "    as_mock_inject(10,1); C(qp_alloc(g_scr,d0+d,256)==0,\"a failed cuMemAlloc returns no pointer (and gives its record back)\");\n"
-    "    { uint64_t t=(uint64_t)qp_alloc(g_scr,d0+d,128); C(t!=0 && qp_free(g_scr,d0+d,(int64_t)t,128)==0,\"a confirmed free retains nothing (and gives its record back)\"); }\n"
-    "    for(int i=0;i<NP;++i){ a[d][i]=(uint64_t)qp_alloc(g_scr,d0+d,256); C(a[d][i]!=0,\"alloc! with its record reserved\"); } }\n"
-    "  for(int d=0;d<ND;++d){ cur(d0+d);\n"
-    "    as_mock_inject(8,NP); as_mock_calloc_fail(32,64,1000000);\n"
-    "    for(int i=0;i<NP;++i) C(qp_free(g_scr,d0+d,(int64_t)a[d][i],256)==1,\"a failed free is retained in its pre-reserved record while every calloc fails\");\n"
-    "    as_mock_inject(8,0); as_mock_calloc_fail(0,0,0); }\n"
-    "  C(qp_bytes()==(int64_t)ND*NP*256,\"all 400 allocations are retained and accounted exactly (0 lost to heap exhaustion)\");\n"
-    "  int fc=as_mock_free_calls();\n"
-    "  for(int d=0;d<ND;++d){ cur(d0+d); C(as_mock_ctx_ref(d0+d)==2,\"the owner's reference plus the quarantine's pin\"); C(qp_drain(g_scr,d0+d)==0,\"the drain recovers every entry of the device\"); }\n"
-    "  C(qp_bytes()==0 && as_mock_free_calls()-fc==ND*NP && as_mock_mem_used()==0,\"100% of the 400 pointers are retried and freed exactly once: 0 leaked bytes\");\n"
-    "  for(int d=0;d<ND;++d){ C(unown(d0+d)==0 && as_mock_ctx_ref(d0+d)==0,\"0 leaked context references\"); C(qp_rel_dev(g_scr,d0+d)==0,\"release the reservation\"); }\n"
-    "  C(as_mock_violations()==0,\"no violation\");\n"
-    "  return 0;\n"
-    "}\n"
-    "/* A reservation that outlives many allocations must not GROW: every confirmed free, every stale (driver-forgotten) pointer and every failed cuMemAlloc gives its 32 B record back, and a standalone caller's header (with its spare records) is dropped when it is drained. tcache is off, so every freed chunk counts. */\n"
-    "static int p_balance(void){\n"
-    "  enum { N=500 }; const int dev=95; static uint64_t a[100];\n"
-    "  C(qp_reserve(g_scr,dev)==0,\"reserve\"); own(dev);\n"
-    "  for(int i=0;i<4;++i){ uint64_t p=(uint64_t)qp_alloc(g_scr,dev,64); C(p!=0 && qp_free(g_scr,dev,(int64_t)p,64)==0,\"warm up\"); }\n"
-    "  size_t u0=heap_used();\n"
-    "  for(int i=0;i<N;++i){ uint64_t p=(uint64_t)qp_alloc(g_scr,dev,64); C(p!=0 && qp_free(g_scr,dev,(int64_t)p,64)==0,\"alloc + confirmed free\"); }\n"
-    "  C(heap_used()<=u0+512,\"500 alloc / confirmed-free cycles on one reservation keep the heap flat (the record is given back)\");\n"
-    "  for(int i=0;i<N;++i){ as_mock_inject(10,1); C(qp_alloc(g_scr,dev,64)==0,\"failed cuMemAlloc\"); }\n"
-    "  C(heap_used()<=u0+512,\"500 failed cuMemAlloc calls keep the heap flat (the record is given back)\");\n"
-    "  for(int i=0;i<N;++i){ uint64_t p=(uint64_t)qp_alloc(g_scr,dev,64); C(p!=0,\"alloc\"); as_mock_forget(); C(qp_free(g_scr,dev,(int64_t)p,64)==0,\"a pointer the driver forgot counts as released\"); }\n"
-    "  as_mock_clear_violations();\n"
-    "  C(heap_used()<=u0+512 && qp_bytes()==0,\"500 stale (driver-forgotten) pointers keep the heap flat and retain nothing\");\n"
-    "  C(unown(dev)==0 && qp_rel_dev(g_scr,dev)==0 && as_mock_ctx_ref(dev)==0,\"release\");\n"
-    "  const int sd=96; own(sd); for(int i=0;i<100;++i){ a[i]=(uint64_t)qp_alloc(g_scr,sd,64); C(a[i]!=0,\"standalone alloc\"); }\n"
-    "  size_t u1=heap_used(); C(qp_drain(g_scr,sd)==0,\"drain of a standalone device\");\n"
-    "  C(heap_used()+100*32<=u1,\"draining drops the standalone header AND its 100 spare records\");\n"
-    "  for(int i=0;i<100;++i) C(qp_free(g_scr,sd,(int64_t)a[i],64)==0,\"standalone free\");\n"
-    "  C(unown(sd)==0 && as_mock_ctx_ref(sd)==0 && as_mock_mem_used()==0 && qp_bytes()==0 && as_mock_violations()==0,\"clean\");\n"
-    "  return 0;\n"
-    "}\n"
-    "/* A STANDALONE owner's failed release (no reservation) takes the heap, then the emergency pool, so it is recorded even with calloc failing. */\n"
-    "static int p_standalone_pending(void){\n"
-    "  const int dev=97; own(dev);\n"
-    "  as_mock_calloc_fail(32,64,100000000); as_mock_inject(12,1); C(unown(dev)!=0,\"the release fails\"); as_mock_inject(12,0); as_mock_calloc_fail(0,0,0);\n"
-    "  C(as_mock_ctx_ref(dev)==1,\"one reference is left behind\");\n"
-    "  own(dev); C(qp_drain(g_scr,dev)==0 && as_mock_ctx_ref(dev)==1,\"the pending release recorded in an emergency header is retried by the next drain\");\n"
-    "  C(unown(dev)==0 && as_mock_ctx_ref(dev)==0 && as_mock_violations()==0,\"no reference leaks\");\n"
-    "  return 0;\n"
-    "}\n"
-    "/* Sol M1 (pending release): the header RESERVED by the owner means a FAILED owner release is recorded without any allocation, even when the heap AND all 8 emergency headers are exhausted. */\n"
-    "static int p_pending(void){\n"
-    "  const int dx=300; uint64_t p;\n"
-    "  as_mock_calloc_fail(32,64,100000000);\n"
-    "  for(int i=0;i<8;++i){ int dev=200+i; own(dev); p=mk(256); as_mock_inject(8,1); C(qp_free(g_scr,dev,(int64_t)p,256)==1,\"a standalone failed free takes an emergency header\"); }\n"
-    "  as_mock_calloc_fail(0,0,0);\n"
-    "  C(qp_reserve(g_scr,dx)==0,\"the owner reserves its header from the heap\"); own(dx);\n"
-    "  C(qp_drain(g_scr,dx)==0,\"a drain with nothing retained keeps the owner's header\");\n"
-    "  as_mock_calloc_fail(32,64,100000000); as_mock_inject(12,1);\n"
-    "  C(unown(dx)!=0,\"the owner's release FAILS\");\n"
-    "  as_mock_inject(12,0); as_mock_calloc_fail(0,0,0);\n"
-    "  C(as_mock_ctx_ref(dx)==1,\"the failed release left its reference behind\");\n"
-    "  own(dx); C(qp_drain(g_scr,dx)==0 && as_mock_ctx_ref(dx)==1,\"the pending release recorded in the RESERVED header is retried by the next drain\");\n"
-    "  C(unown(dx)==0 && as_mock_ctx_ref(dx)==0 && qp_rel_dev(g_scr,dx)==0,\"no reference leaks\");\n"
-    "  for(int i=0;i<8;++i){ int dev=200+i; own(dev); C(qp_drain(g_scr,dev)==0,\"the emergency entry is retried and freed\"); C(unown(dev)==0 && unown(dev)==0 && as_mock_ctx_ref(dev)==0,\"no reference leaks\"); }\n"
-    "  C(qp_bytes()==0 && as_mock_mem_used()==0 && as_mock_violations()==0,\"nothing retained\");\n"
-    "  return 0;\n"
-    "}\n"))
+;; Compiles a hosted driver of w33_pure_drivers together with its Alien-S leaves and links them against libs. Returns the program.
+(def- build-pure-driver! ((td str) (cc str) (name str) (leaves str) (externs str) (libs (list str))) -> str (!io !fs !fs-ro !exec)
+  (let* ((dir "tests/ml/llm/w33_pure_drivers/") (target (ch/host-target)) (obj (cat td "/" name ".o")) (bin (cat td "/" name "_bin"))
+         (leaf-in (mlc/build-verified-leaves! "build/alien" target (cat dir leaves ".als") externs td leaves))
+         (ar (sh/exec-timeout 120 nil (list "build/alien" "--target" target "-O2" "--verify-ir" "--lib-dir" "lib"
+                                            "--file" (cat dir name ".aln") "--out-obj" obj) ""))
+         (_a (check! (cat name " compile failed: " (at ar 1) (at ar 2)) (fx= (at ar 0) 0)))
+         (lr (sh/exec-timeout 120 nil (append (list cc obj) (append leaf-in (append libs (list (cat "-Wl,-rpath," td) "-lpthread" "-ldl" "-lm" "-o" bin)))) "")))
+    (check! (cat name " link failed: " (at lr 2)) (fx= (at lr 0) 0))
+    bin))
 
-;; The C driver of the quarantine probe (part 2 of 2): O(1) empty-device drains with 127 / 511 foreign devices and
-;; thousands of entries, colliding bucket ordinals, and concurrent quarantine stress.
-(def- quar-probe-c-2 () -> str
-  (cat
-    "/* Sol M5: a drain of a device with nothing retained costs O(active devices), never a walk of another device's backlog: 4096 retained entries of device 0 do not slow 20,000 empty drains of device 1. */\n"
-    "static double drain_time(int dev,int k){\n"
-    "  double best=1e9; for(int r=0;r<7;++r){double t0=cpu_s(); for(int i=0;i<k;++i) (void)qp_drain(g_scr,dev); double t=cpu_s()-t0; if(t<best) best=t;} return best;\n"
-    "}\n"
-    "static int p_isolation(void){\n"
-    "  enum { N=4096, K=20000 }; static uint64_t a[N];\n"
-    "  double t_empty=drain_time(1,K);\n"
-    "  own(0); for(int i=0;i<N;++i) a[i]=mk(256);\n"
-    "  as_mock_inject(8,N); for(int i=0;i<N;++i) C(qp_free(g_scr,0,(int64_t)a[i],256)==1,\"failed free\"); as_mock_inject(8,0);\n"
-    "  C(qp_bytes()==(int64_t)N*256,\"4096 entries retained on device 0\");\n"
-    "  int fc=as_mock_free_calls(); double t_busy=drain_time(1,K);\n"
-    "  fprintf(stderr,\"[quar-probe] %d empty drains of device 1: %.5fs with nothing retained, %.5fs with %d device-0 entries\\n\",K,t_empty,t_busy,N);\n"
-    "  C(as_mock_free_calls()==fc && qp_bytes()==(int64_t)N*256,\"draining device 1 touches none of device 0's entries\");\n"
-    "  C(t_busy<=8.0*t_empty+0.004,\"a drain of an empty device does not walk another device's 4096 entries (a walk costs ~100x)\");\n"
-    "  own(0); C(qp_drain(g_scr,0)==0 && qp_bytes()==0,\"device 0's own drain frees all 4096\");\n"
-    "  C(as_mock_ctx_ref(0)==2 && unown(0)==0 && unown(0)==0 && as_mock_ctx_ref(0)==0 && as_mock_violations()==0,\"the pin is released with the last entry (2 owner references remain) and nothing leaks\");\n"
-    "  return 0;\n"
-    "}\n"
-    "/* Sol M2: the device header is found through a 512-bucket index, so an empty-device drain is O(1) however many OTHER devices are active: 127 and 511 foreign headers (every ordinal 1..511 owns a different bucket) cost the same as none (the old header-chain walk cost +113% at 127 headers and grows linearly). */\n"
-    "static int p_scaling(void){\n"
-    "  enum { K=20000 }; double t0=drain_time(0,K); double t127,t511; int d;\n"
-    "  for(d=1;d<=127;++d) C(qp_reserve(g_scr,d)==0,\"reserve a foreign device header\");\n"
-    "  t127=drain_time(0,K);\n"
-    "  for(;d<=511;++d) C(qp_reserve(g_scr,d)==0,\"reserve a foreign device header\");\n"
-    "  t511=drain_time(0,K);\n"
-    "  fprintf(stderr,\"[quar-probe] %d empty drains of device 0: %.5fs with no other device, %.5fs with 127 foreign devices, %.5fs with 511\\n\",K,t0,t127,t511);\n"
-    "  C(t127<=1.5*t0+0.0015,\"an empty drain with 127 foreign active devices is O(1) (a header-chain walk costs >= 2.1x)\");\n"
-    "  C(t511<=1.5*t0+0.0015,\"an empty drain with 511 foreign active devices is O(1) (a header-chain walk costs ~6x)\");\n"
-    "  for(d=1;d<=511;++d) C(qp_rel_dev(g_scr,d)==0,\"release the foreign reservation\");\n"
-    "  C(qp_bytes()==0 && as_mock_violations()==0,\"nothing retained\");\n"
-    "  return 0;\n"
-    "}\n"
-    "/* Ordinals 5 and 517 (and 0 / 512) share bucket (ordinal & 511): the bucket chain keeps their headers, entries and pins SEPARATE, and the first header can be unlinked from the middle and from the head of its chain. */\n"
-    "static int p_collide(void){\n"
-    "  const int da=5, db=517; uint64_t pa,pb;\n"
-    "  C(qp_reserve(g_scr,da)==0 && qp_reserve(g_scr,db)==0,\"reserve two colliding ordinals (chain db -> da)\");\n"
-    "  own(da); pa=(uint64_t)qp_alloc(g_scr,da,256); as_mock_inject(8,1); C(qp_free(g_scr,da,(int64_t)pa,256)==1,\"retain an entry of device 5\");\n"
-    "  own(db); pb=(uint64_t)qp_alloc(g_scr,db,512); as_mock_inject(8,1); C(qp_free(g_scr,db,(int64_t)pb,512)==1,\"retain an entry of device 517\");\n"
-    "  C(qp_bytes()==768 && as_mock_ctx_ref(da)==2 && as_mock_ctx_ref(db)==2,\"two colliding ordinals keep their own entries and their own pin\");\n"
-    "  int fc=as_mock_free_calls(); own(da); C(qp_drain(g_scr,da)==0 && qp_bytes()==512 && as_mock_free_calls()-fc==1,\"draining device 5 frees ONLY device 5's entry\");\n"
-    "  C(as_mock_ctx_ref(da)==2 && qp_rel_dev(g_scr,da)==0,\"device 5's pin is released with its last entry; its header (the chain's TAIL) is unlinked\");\n"
-    "  own(db); C(qp_drain(g_scr,db)==0 && qp_bytes()==0 && as_mock_ctx_ref(db)==2,\"device 517's header is still found after its chain neighbour was unlinked\");\n"
-    "  C(qp_rel_dev(g_scr,db)==0,\"device 517's header (the chain's HEAD) is unlinked\");\n"
-    "  C(unown(da)==0 && unown(da)==0 && unown(db)==0 && unown(db)==0 && as_mock_ctx_ref(da)==0 && as_mock_ctx_ref(db)==0 && as_mock_violations()==0 && as_mock_mem_used()==0,\"no reference or byte leaks\");\n"
-    "  return 0;\n"
-    "}\n"
-    "/* Opus L2: concurrent owners. 16 threads on 4 devices push, drain and release at the same time (every cuMemFree fails meanwhile): no entry is lost, no violation occurs and every pin is released afterwards. */\n"
-    "enum { NT=16, ND4=4, IT=250, DT0=80 };\n"
-    "static volatile int g_bad=0;\n"
-    "static void *th(void *arg){\n"
-    "  int t=(int)(intptr_t)arg, dev=DT0+t%ND4;\n"
-    "  if(qp_reserve(g_scr,dev)!=0){g_bad=1; return NULL;} own(dev);\n"
-    "  for(int i=0;i<IT;++i){\n"
-    "    uint64_t p=(uint64_t)qp_alloc(g_scr,dev,256); if(!p){g_bad=2; break;}\n"
-    "    if(qp_free(g_scr,dev,(int64_t)p,256)!=1) g_bad=3;\n"
-    "    if((i&15)==15 && qp_drain(g_scr,dev)==0) g_bad=4;\n"
-    "  }\n"
-    "  if(unown(dev)!=0) g_bad=5;\n"
-    "  if(qp_rel_dev(g_scr,dev)!=0) g_bad=6;\n"
-    "  return NULL;\n"
-    "}\n"
-    "static int p_threads(void){\n"
-    "  pthread_t ts[NT]; as_mock_inject(8,1<<30);\n"
-    "  for(int t=0;t<NT;++t) C(pthread_create(&ts[t],NULL,th,(void*)(intptr_t)t)==0,\"thread\");\n"
-    "  for(int t=0;t<NT;++t) pthread_join(ts[t],NULL);\n"
-    "  as_mock_inject(8,0);\n"
-    "  C(g_bad==0,\"no thread saw an error\");\n"
-    "  C(qp_bytes()==(int64_t)NT*IT*256,\"every pushed entry is retained: 0 lost entries (4000 x 256 B)\");\n"
-    "  for(int d=0;d<ND4;++d) C(as_mock_ctx_ref(DT0+d)==1,\"after every owner left, only the quarantine's pin remains on each device\");\n"
-    "  C(as_mock_violations()==0,\"0 violations\");\n"
-    "  int fc=as_mock_free_calls();\n"
-    "  for(int d=0;d<ND4;++d){ own(DT0+d); C(qp_drain(g_scr,DT0+d)==0,\"the drain frees every entry\"); }\n"
-    "  C(qp_bytes()==0 && as_mock_free_calls()-fc==NT*IT && as_mock_mem_used()==0,\"every entry is freed exactly once\");\n"
-    "  for(int d=0;d<ND4;++d) C(unown(DT0+d)==0 && as_mock_ctx_ref(DT0+d)==0,\"all pins are released\");\n"
-    "  C(as_mock_violations()==0,\"0 violations\");\n"
-    "  return 0;\n"
-    "}\n"
-    "/* A STANDALONE failed free that finds NO header record at all (heap AND all 8 emergency headers exhausted) still counts its bytes and PINS the device (its context reference is retained for good). */\n"
-    "static int p_noheader(void){\n"
-    "  as_mock_calloc_fail(32,64,100000000); int64_t b0=qp_bytes(); int dev=0;\n"
-    "  for(int i=0;i<8;++i){ dev=210+i; own(dev); uint64_t p=mk(256); as_mock_inject(8,1); C(qp_free(g_scr,dev,(int64_t)p,256)==1,\"a standalone failed free takes the heap, then an emergency header, else no header\"); }\n"
-    "  as_mock_calloc_fail(0,0,0);\n"
-    "  C(qp_bytes()==b0+8*256,\"all eight failed frees stay accounted\");\n"
-    "  C(as_mock_ctx_ref(dev)==2,\"the device whose free found NO header record at all is PINNED (owner + quarantine reference)\");\n"
-    "  return 0;\n"
-    "}\n"
-    "/* Opus L2 + R6 Sol L1: 16-bit owners/held saturation at 65535 AND l2-release!(refs 2->1) preserves L2_RESET_BIT across subsequent l2-rollback!(1->0). */\n"
-    "static int p_u16_cap(void){\n"
-    "  int dev=205; void *c=NULL;\n"
-    "  for(int i=0;i<65536;++i) C(cuDevicePrimaryCtxRetain(&c,dev)==0,\"retain\");\n"
-    "  for(int i=0;i<65535;++i) C(qp_reserve(g_scr,dev)==0,\"reserve up to 65535\");\n"
-    "  C(qp_reserve(g_scr,dev)==-1,\"Opus L2: 65536th reserve-dev! rejected\");\n"
-    "  as_mock_inject(12,65537); for(int i=0;i<65537;++i) C(qp_release(g_scr,dev)!=0,\"saturate held\"); as_mock_inject(12,0);\n"
-    "  C(qp_drain(g_scr,dev)==0 && as_mock_ctx_ref(dev)==1 && cuDevicePrimaryCtxRelease_v2(dev)==0,\"Opus L2: drain releases exact 65535 saturated held refs\");\n"
-    "  for(int i=0;i<65535;++i) C(qp_rel_dev(g_scr,dev)==0,\"release owners\");\n"
-    "  own(0); as_mock_set_l2_limit(65536ULL); int r0=as_mock_l2_resets();\n"
-    "  C(qp_l2_acq(g_scr,0,131072)==0 && qp_l2_acq(g_scr,0,262144)==0,\"R6 Sol L1: A+B acquire L2 (refs=2)\");\n"
-    "  C(qp_l2_rel(g_scr,0)==0 && as_mock_l2_resets()==r0,\"R6 Sol L1: A release (2->1) records L2_RESET_BIT without immediate reset\");\n"
-    "  C(qp_l2_rb(g_scr,0)==0 && as_mock_l2_resets()==r0+1 && as_mock_l2_limit()==65536ULL,\"R6 Sol L1: B rollback (1->0) executes A's preserved cache reset and restores 64K\");\n"
-    "  C(unown(0)==0 && as_mock_violations()==0,\"Opus L2 + R6 Sol L1 clean\"); return 0;\n"
-    "}\n"
-    "static int p_peer_chain(void){\n"
-    "  const int d0=120, d1=121, d2=122;\n"
-    "  void *hp0=NULL, *s1=NULL, *s2=NULL; uint64_t dp2=0;\n"
-    "  as_mock_clear_violations();\n"
-    "  size_t u0=heap_used();\n"
-    "  own(d0); { void * volatile r=calloc(4,8); free(r); } C(cuMemAllocHost_v2(&hp0,128)==0,\"chain hp0\");\n"
-    "  own(d1); { void * volatile r=calloc(4,8); free(r); } C(cuStreamCreate(&s1,1)==0,\"chain s1\");\n"
-    "  own(d2); { void * volatile r=calloc(4,8); free(r); } C(cuStreamCreate(&s2,1)==0,\"chain s2\");\n"
-    "  { void * volatile r=calloc(4,8); free(r); } C(cuMemAlloc_v2(&dp2,256)==0,\"chain dp2\");\n"
-    "  C(cuMemcpyHtoDAsync_v2(dp2,hp0,64,s2)==0,\"chain s2 refs hp0\");\n"
-    "  cuCtxSetCurrent(NULL);\n"
-    "  C(qp_defer_host(g_scr,d0,(int64_t)(uintptr_t)hp0,128)==1 && qp_adopt(g_scr,d0)==0,\"defer hp0 on d0\");\n"
-    "  C(qp_defer_stream(g_scr,d1,(int64_t)(uintptr_t)s1)==1 && qp_adopt(g_scr,d1)==0,\"defer s1 on d1\");\n"
-    "  C(qp_defer_stream(g_scr,d2,(int64_t)(uintptr_t)s2)==1 && qp_defer_dev(g_scr,d2,(int64_t)dp2,256)==1 && qp_adopt(g_scr,d2)==0,\"defer s2+dp2 on d2\");\n"
-    "  C(qp_link(g_scr,d0,d1)==0 && qp_link(g_scr,d1,d2)==0,\"link 3-device chain d0<->d1<->d2\");\n"
-    "  own(d1); as_mock_inject_skip(1,1,1);\n"
-    "  C(qp_drain(g_scr,d1)==0 && as_mock_violations()==0,\"drain d1: s1 synced, s2 failed, 0 violations\");\n"
-    "  as_mock_inject(1,0);\n"
-    "  C(unown(d1)==0 && as_mock_ctx_ref(d1)==0,\"bridge d1 ctx_ref dropped to 0 immediately while bridge header stays alive\");\n"
-    "  own(d0); as_mock_inject_skip(1,0,1);\n"
-    "  C(qp_drain(g_scr,d0)==1 && as_mock_live_host()==1 && as_mock_live_streams()==1 && as_mock_violations()==0,\"drain d0 traverses non-reaped bridge h1 to h2\");\n"
-    "  as_mock_inject(1,0);\n"
-    "  C(qp_drain(g_scr,d0)==0 && as_mock_live_host()==0 && as_mock_live_streams()==0 && as_mock_violations()==0,\"clear fault + drain d0 syncs s2 and frees hp0\");\n"
-    "  C(unown(d0)==0 && as_mock_ctx_ref(d0)==0,\"d0 ref released\");\n"
-    "  own(d2); C(qp_drain(g_scr,d2)==0 && as_mock_mem_used()==0 && qp_bytes()==0,\"drain d2 frees dp2 and reaps h2\");\n"
-    "  C(unown(d2)==0 && as_mock_ctx_ref(d2)==0 && as_mock_ctx_ref(d1)==0 && as_mock_violations()==0,\"all 3 devices clean to 0\");\n"
-    "  size_t u1=heap_used(); C(u1<=u0+512,\"3-device peer-chain bridge header reaped with 0 heap leak\"); return 0;\n"
-    "}\n"
-    "int main(void){ if(p_dev64()) return 1; if(p_isolation()) return 1; if(p_reserved(90)) return 1; if(p_balance()) return 1; if(p_standalone_pending()) return 1; { size_t u0=heap_used(); if(p_reserved(700)) return 1; size_t u1=heap_used(); C(u1<=u0+512,\"a full reserve / alloc / free / release cycle leaks no heap record (headers and records are all returned; tcache is disabled so every freed chunk counts)\"); } if(p_pending()) return 1; if(p_collide()) return 1; if(p_scaling()) return 1; if(p_threads()) return 1; if(p_u16_cap()) return 1; if(p_peer_chain()) return 1; if(p_overflow()) return 1; if(p_noheader()) return 1; printf(\"QUAR_PROBE_OK\\n\"); return 0; }\n"))
-
-;; Concatenated C driver of the quarantine probe.
-(def- quar-probe-c () -> str (cat (quar-probe-c-1) (quar-probe-c-2)))
+;; Runs the quarantine probe once more under Memcheck: 0 errors and 0 lost blocks. Memcheck may not replace the mock's own calloc,
+;; whose injected failures the probe needs. SKIPs only when valgrind is not installed.
+(def- check-quar-memcheck! ((td str) (bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (if (null vg) (progn (print "[SKIP] valgrind not installed: the Memcheck leg of the quarantine probe did not run") 0)
+      (let ((r (sh/exec-timeout 900 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1"))
+                 (vgs/valgrind-argv vg td (list "--soname-synonyms=somalloc=nouserintercepts" "--error-exitcode=97" "--leak-check=full"
+                                                "--errors-for-leak-kinds=definite,indirect,possible" bin "--memcheck")) "")))
+        (check! (cat "quarantine probe under Memcheck failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))
+                (and (fx= (at r 0) 0) (has? (at r 1) "QUAR_PROBE_OK") (has? (at r 2) "ERROR SUMMARY: 0 errors")))
+        (print "[PASS] quarantine probe under Memcheck: 0 errors, 0 definite / indirect / possible leaks")
+        0))))
 
 ;; Compiles the probe module with the production flags, links it with the REAL shim, both leaf objects and the mock libcuda, and
-;; runs the C driver in its own process (the quarantine registry is process-global state).
-(def- check-quar-probe! ((td str) (ccomp str) (san (list str)) (pl-obj str) (fl-obj str) (drv-obj str) (stub-so str)) -> i64 (!io !fs !exec)
-  (let* ((pq (cat td "/pq")) (src (cat pq "/as_quar_probe.aln")) (obj (cat td "/as_quar_probe.o")) (so (cat td "/libquar_probe.so"))
-         (csrc (cat td "/quar_probe.c")) (bin (cat td "/quar_probe_bin")))
+;; runs the pure driver (w33_pure_drivers/quar_probe.aln) in its own process (the quarantine registry is process-global state).
+(def- check-quar-probe! ((td str) (ccomp str) (pl-obj str) (fl-obj str) (drv-obj str) (stub-so str)) -> i64 (!io !fs !exec)
+  (let* ((pq (cat td "/pq")) (src (cat pq "/as_quar_probe.aln")) (obj (cat td "/as_quar_probe.o")) (so (cat td "/libquar_probe.so")))
     ;; The probe is compiled next to byte-identical copies of the two production modules it imports (modules resolve from the source's directory).
     (sh/exec-timeout 10 nil (list "mkdir" "-p" pq) "")
     (sh/exec-timeout 10 nil (list "cp" "ext/ml/serve/as_cuda_ffi.aln" "ext/ml/serve/as_quar.aln" pq) "")
     (write-file src (quar-probe-aln))
     (let ((br (sh/exec-timeout 240 nil
-                (list "build/alien" "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "qp_" "--lib-dir" "lib"
+                (list "build/alien" "--target" (ch/host-target) "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "qp_" "--lib-dir" "lib"
                       "--out-obj" obj "--file" src) "")))
       (check! (cat "quarantine probe module build failed: " (at br 1) (at br 2)) (fx= (at br 0) 0)))
     (let ((lr (sh/exec-timeout 90 nil
                 (list ccomp "-shared" "-Wl,-z,nodelete" obj pl-obj fl-obj drv-obj (cat "-L" td) (cat "-Wl,-rpath," td) "-l:libcuda.so.1"
                       "-lpthread" "-ldl" "-lm" "-o" so) "")))
       (check! (cat "quarantine probe link failed: " (at lr 2)) (fx= (at lr 0) 0)))
-    (write-file csrc (quar-probe-c))
-    (let ((cr (sh/exec-timeout 120 nil
-                (append (list ccomp "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror") san
-                        (list csrc so stub-so (cat "-Wl,-rpath," td) "-lpthread" "-ldl" "-lm" "-o" bin)) "")))
-      (check! (cat "quarantine probe driver compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
-    (let ((rr (sh/exec-timeout 120 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1") (cons "GLIBC_TUNABLES" "glibc.malloc.tcache_count=0")) (list bin) "")))
+    (let* ((bin (build-pure-driver! td ccomp "quar_probe" "quar_threads"
+                  "pthread_create:4,pthread_join:2,cuDevicePrimaryCtxRetain:2,cuCtxSetCurrent:1,qp_reserve:2,qp_alloc:3,qp_free:4,qp_drain:2,qp_release:2,qp_rel_dev:2"
+                  (list so stub-so)))
+           (rr (sh/exec-timeout 120 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1") (cons "GLIBC_TUNABLES" "glibc.malloc.tcache_count=0")) (list bin) "")))
       (check! (cat "quarantine probe failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (has? (at rr 1) "QUAR_PROBE_OK")))
-      (if (fx> (len (at rr 2)) 0) (print (s/trim (at rr 2))) nil)
+      (print (s/trim (at rr 1)))
+      (check-quar-memcheck! td bin)
       (print "[PASS] quarantine probe (own process, real shim + mock libcuda): device ordinal 64 + a memory-pressure destroy (heap exhausted, emergency pool) still retains, retries and frees every pointer; 16 devices x 25 RESERVED allocations recover 100% with every calloc failing; a drain of an empty device is O(1) with 127 / 511 foreign devices and never walks another device's 4096 entries; colliding bucket ordinals stay separate; 16 concurrent owners lose no entry")
       0)))
 
-;; Round 11 (Sol M2): the C driver of the concurrent AsTpInfo check (Sol's exact repro). A poller thread calls the lock-free
-;; as_engine_get_tp_info (and as_ffi_get_tp_info of the mutable fields) in a loop on a live TP=1 engine while the owner thread runs
-;; 20 decode steps and then a step whose launch fails (poisoned = 1); the engine stays alive until both threads joined.
-(def- tp-race-c () -> str
-  (cat
-    "#define _GNU_SOURCE\n#include <pthread.h>\n#include <stdatomic.h>\n#include <stdio.h>\n#include <string.h>\n#include <stdint.h>\n#include <time.h>\n"
-    "#include \"alien_serve_cuda.h\"\n"
-    "extern void as_mock_inject(int,int);\n"
-    "static AsEngine *g_eng; static atomic_int g_stop=0, g_seen=0; static long g_polls=0, g_bad=0;\n"
-    "/* Every plain memcpy of the DSO and the mock resolves here: one that READS the published AsTpInfo (engine record + 128, 56 B,\n"
-    "   as_cuda_ffi.aln ENG_TP_INFO) is a non-atomic snapshot (the pre-round-11 as_engine_get_tp_info), which Helgrind cannot see\n"
-    "   once every writer is a lock-prefixed release store. */\n"
-    "static atomic_uintptr_t g_tp_lo=0; static atomic_int g_tp_memcpy=0;\n"
-    "/* The copy goes through a volatile function pointer: a direct memmove of restrict pointers may be lowered back to memcpy. */\n"
-    "static void *(*volatile g_mv)(void*,const void*,size_t)=memmove;\n"
-    "void *memcpy(void *restrict d,const void *restrict s,size_t n){uintptr_t lo=atomic_load(&g_tp_lo),p=(uintptr_t)s;\n"
-    "  if(lo&&p<lo+56&&p+n>lo) atomic_fetch_add(&g_tp_memcpy,1); return g_mv(d,s,n);}\n"
-    "static void *poll_main(void *a){(void)a; long n=0,bad=0; int64_t h=(int64_t)(uintptr_t)g_eng;\n"
-    "  while(!atomic_load(&g_stop)){ AsTpInfo ti; memset(&ti,0,sizeof(ti)); ti.struct_size=(uint32_t)sizeof(ti);\n"
-    "    if(as_engine_get_tp_info(g_eng,&ti)!=0||ti.tp_size!=1||ti.struct_size!=(uint32_t)sizeof(ti)) ++bad;\n"
-    "    if(ti.poisoned) atomic_store(&g_seen,1);\n"
-    "    if(as_ffi_get_tp_info(h,7)<0||as_ffi_get_tp_info(h,8)<0||as_ffi_get_tp_info(h,10)<0) ++bad;\n"
-    "    ++n; }\n"
-    "  g_polls=n; g_bad=bad; return NULL; }\n"
-    "static int step(int64_t h,int i,int fail){ int slot=i&1; as_ffi_reset_step(h,slot,1);\n"
-    "  if((i%16)==0&&as_ffi_add_block_delta(h,slot,0,i/16,1+i/16)!=0) return 1;\n"
-    "  if(as_ffi_add_token(h,slot,10+i,i,0,-1)!=0||as_ffi_add_decode_row(h,slot,0,i+1)!=0||as_ffi_add_logits_row(h,slot,0,0,1000,0,123+i,i)!=0) return 2;\n"
-    "  if(fail){ as_mock_inject(4,1); int64_t r=as_ffi_launch(h,slot); as_mock_inject(4,0); return r==0?3:0; }\n"
-    "  return (as_ffi_launch(h,slot)==0&&as_ffi_wait(h,slot)==0)?0:4; }\n"
-    "int main(int argc,char **argv){ if(argc<2) return 9;\n"
-    "  int64_t h=as_ffi_create(argv[1],900,16,0); if(!h){fprintf(stderr,\"create failed\\n\");return 2;} g_eng=(AsEngine*)(uintptr_t)h; atomic_store(&g_tp_lo,(uintptr_t)h+128);\n"
-    "  pthread_t th; if(pthread_create(&th,NULL,poll_main,NULL)!=0) return 2;\n"
-    "  for(int i=0;i<20;++i){ int r=step(h,i,0); if(r){fprintf(stderr,\"step %d failed %d\\n\",i,r);return 3;} }\n"
-    "  int r=step(h,20,1); if(r){fprintf(stderr,\"poison step %d\\n\",r);return 4;}\n"
-    "  for(int w=0;w<60000&&!atomic_load(&g_seen);++w){ struct timespec ts={0,1000000}; nanosleep(&ts,NULL); }\n"
-    "  atomic_store(&g_stop,1); pthread_join(th,NULL);\n"
-    "  AsTpInfo ti; memset(&ti,0,sizeof(ti)); ti.struct_size=(uint32_t)sizeof(ti);\n"
-    "  atomic_store(&g_tp_lo,0);\n"
-    "  int ok=as_engine_get_tp_info(g_eng,&ti)==0&&ti.poisoned==1&&as_ffi_get_tp_info(h,7)==1&&atomic_load(&g_seen)&&g_polls>0&&g_bad==0&&atomic_load(&g_tp_memcpy)==0;\n"
-    "  as_ffi_destroy(h);\n"
-    "  if(!ok){fprintf(stderr,\"tp race check failed polls=%ld bad=%ld seen=%d memcpy=%d\\n\",g_polls,g_bad,atomic_load(&g_seen),atomic_load(&g_tp_memcpy));return 5;}\n"
-    "  printf(\"TP_RACE_OK polls=%ld\\n\",g_polls); return 0; }\n"))
+;; Compares the AsTpInfo layout that tp_poll.als assumes with the debug info of the public header.
+(def- check-tp-info-layout! ((td str) (cc str)) -> i64 (!io !fs !exec)
+  (let* ((obj (cat td "/serve_abi_types.o"))
+         (cr (sh/exec-timeout 60 nil (list cc "-std=c11" "-g" "-fno-eliminate-unused-debug-types" "-x" "c" "-c" "ext/ml/serve/alien_serve_cuda.h" "-o" obj) ""))
+         (_c (check! (cat "header type object failed: " (at cr 2)) (fx= (at cr 0) 0)))
+         (fr (sh/exec-timeout 120 nil
+               (append (list "build/alien-run" "--lib-dir" "lib" "tests/ml/w33_pure_drivers/c_header_facts.aln" obj)
+                       '("size:AsTpInfo" "offset:AsTpInfo:struct_size" "offset:AsTpInfo:tp_size" "offset:AsTpInfo:poisoned" "offset:AsTpInfo:total_gpu_mem_bytes")) "")))
+    (check! (cat "AsTpInfo layout differs from tp_poll.als: " (at fr 1) (at fr 2)) (and (fx= (at fr 0) 0) (equal (s/trim (at fr 1)) "56\n0\n8\n36\n48")))
+    0))
 
 ;; Round 11 (Sol M2): builds the concurrent AsTpInfo driver against the real DSO + mock libcuda and runs it under Valgrind Helgrind:
 ;; 0 data races (any Helgrind error fails the gate). The DSO's AsTpInfo writes are lock-prefixed release stores and its reads acquire
-;; loads; the pre-round-11 plain memcpy / plain stores were reported as races here. SKIPs only when valgrind is not installed.
-(def- check-tp-race! ((td str) (ccomp str) (san (list str)) (so-p str) (stub-so str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((src (cat td "/tp_race.c")) (bin (cat td "/tp_race_bin")) (vg (sh/which "valgrind")))
+;; loads; the pre-round-11 plain memcpy / plain stores were reported as races here. Fair scheduling keeps the poller from starving
+;; the owner thread. SKIPs only when valgrind is not installed.
+(def- check-tp-race! ((td str) (ccomp str) (so-p str) (stub-so str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
     (if (null vg) (progn (print "[SKIP] valgrind not installed: the Helgrind AsTpInfo race check did not run") 0)
       (progn
-        (write-file src (tp-race-c))
-        (let ((cr (sh/exec-timeout 120 nil
-                    (append (list ccomp "-std=gnu11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Iext/ml/serve") san
-                            (list src so-p stub-so (cat "-Wl,-rpath," td) "-lpthread" "-ldl" "-lm" "-o" bin)) "")))
-          (check! (cat "tp race driver compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
-        (let* ((rr (sh/exec-timeout 900 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1"))
-                     (vgs/valgrind-argv vg td (list "--tool=helgrind" "--error-exitcode=97" bin (cat td "/ckpt_tk"))) ""))
+        (check-tp-info-layout! td ccomp)
+        (let* ((bin (build-pure-driver! td ccomp "tp_race" "tp_poll"
+                      "pthread_create:4,pthread_join:2,malloc:1,free:1,memset:3,memmove:3,as_engine_get_tp_info:2,as_ffi_get_tp_info:2"
+                      (list so-p stub-so)))
+               (rr (sh/exec-timeout 900 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1"))
+                     (vgs/valgrind-argv vg td (list "--tool=helgrind" "--fair-sched=try" "--error-exitcode=97" bin (cat td "/ckpt_tk"))) ""))
                (es (string-find (at rr 2) "ERROR SUMMARY: " 0))
                (summary (if (fx< es 0) "" (s/trim (car (s/split-lines (sub (at rr 2) es (len (at rr 2)))))))))
           (check! (cat "Helgrind AsTpInfo race check failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
@@ -1628,8 +1359,8 @@
           (if (fx> (len (at rr 2)) 0) (print (s/trim (at rr 2))) nil)
           (print (cat "[PASS] Strict Production-Shim E2E (real h100_cu_driver.c + mock libcuda + C caller, 49 exports"
                       (if use-ubsan " + Clang trapping UBSan on both" "") "): " (at rr 1)))
-          (check-tp-race! td ccomp san so-p stub-so)
-          (check-quar-probe! td ccomp san pl-obj fl-obj drv-obj stub-so)
+          (check-tp-race! td ccomp so-p stub-so)
+          (check-quar-probe! td ccomp pl-obj fl-obj drv-obj stub-so)
           (check-makefile-relink! td cc)
           0)))))
 
