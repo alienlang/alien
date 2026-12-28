@@ -1,0 +1,210 @@
+#!/usr/bin/env alien-run
+;;; The reload handshake of am_reload_auth_s.als by its C ABI, at -O2 and -Os, on the host and as an AArch64 program under
+;;; QEMU. pure_drivers/reload_auth_driver.aln has the checks. Each planted fault must fail the check that covers it.
+;;;
+;;; The SHA-256 refuses a range that can't be with -1 and writes no digest. No request makes it do that, so refuse_sha.als
+;;; refuses one call after the other: the leaf must then trap, and never go on to a MAC over bytes that were never hashed.
+;;; With wiped_sha.als it exits where it would trap, and tells whether the key, the pad and the hash state are gone by then.
+(import touch.layout_build :as layout-build)
+(import leaf_obj_audit :as oa)
+(import sh)
+(import str :as s)
+
+;; Where the driver and its support leaves live.
+(def- drivers () -> str "tests/touch/leaf_s/pure_drivers")
+
+;; The hashes that the driver makes up to its check 4: three for a request's MAC and two for a reply's, in this order.
+(def- hashes () -> i64 16)
+
+;; Number of the driver's check, and an edit that it must notice. Exit 0 would mean that nothing did.
+(def- faults () -> (list (tuple i64 str str))
+  (list
+    (vec 1 "0x3636363636363636" "0x3636363636363637")
+    (vec 1 "0x6a6a6a6a6a6a6a6a" "0x6a6a6a6a6a6a6a6b")
+    (vec 1 "3555078722485235012" "3555078743959743812")
+    (vec 1 "(put-u64! msg 84 (load-u64 from 24))" "(put-u64! msg 84 (load-u64 from 16))")
+    (vec 1 "(put-u64! pad 24 (call-leaf word key 24 8))" "(put-u64! pad 24 (call-leaf word key 16 8))")
+    (vec 1 "(put-u32! msg 56 (bit-and w 4294967295))" "(put-u32! msg 56 (bit-and w 65535))")
+    (vec 2 "(ptr-put-u8! p i 0)" "(ptr-put-u8! p i 1)")
+    (vec 2 "(ptr-put-u8! dst (+ at0 i) (ptr-load-u8 src i))" "(ptr-put-u8! dst (+ at0 i) (ptr-load-u8 src 0))")
+    (vec 3 "(ptr-put-u32! out_len 0 body))\n      (if (not (ptr-null? out_seq))" "(ptr-put-u32! out_len 0 n))\n      (if (not (ptr-null? out_seq))")
+    (vec 3 "(call-leaf put-word out_nonce_c 8 (field-get RaHead hi h))" "")
+    (vec 3 "(if (u<= seq " "(if (<= seq ")
+    (vec 4 "(c_reload app (ptr-add req 60)" "(c_reload app (ptr-add req 61)")
+    (vec 5 "(if (not (ptr-null? host_mac)) (call-leaf clear host_mac 32))" "")
+    (vec 6 "(bit-xor (load-u64 mac 0) (call-leaf word sent 0 8))" "0")
+    (vec 6 "(set! diff (bit-or diff (bit-xor (load-u64 mac 8) (call-leaf word sent 8 8))))" "")
+    (vec 6 "(set! diff (bit-or diff (bit-xor (load-u64 mac 16) (call-leaf word sent 16 8))))" "")
+    (vec 6 "(set! diff (bit-or diff (bit-xor (load-u64 mac 24) (call-leaf word sent 24 8))))"
+           "(set! diff (bit-or diff (bit-and (bit-xor (load-u64 mac 24) (call-leaf word sent 24 8)) 0xffffffffffffff)))")
+    (vec 7 "(if (u<= seq " "(if (u< seq ")
+    ;; The request is read again after an output or the reload may have changed it.
+    (vec 12 "(ptr-put-u64! out_seq 0 (field-get RaHead seq h))" "(ptr-put-u64! out_seq 0 (call-leaf word req 16 8))")
+    (vec 12 "(call-leaf put-word out_nonce_c 0 (field-get RaHead lo h))" "(call-leaf put-word out_nonce_c 0 (call-leaf word req 0 8))")
+    (vec 13 "rc vp vp_len patch measure))" "rc vp vp_len patch measure))\n      (call-leaf put-head h req (field-get RaHead seq h))")
+    (vec 13 "rc vp vp_len patch measure))" "rc vp vp_len patch measure))\n      (field-put! RaHead seq h (call-leaf word req 16 8))")
+    (vec 13 "(let ((rc i64 (call-leaf verify auth req n h))" "(if (not (ptr-null? host_mac)) (call-leaf clear host_mac 32))\n    (let ((rc i64 (call-leaf verify auth req n h))")
+    ;; 139 is SIGSEGV: a header, and last a body, is read before its length is proved.
+    (vec 139 "(or (ptr-null? req) (< n 60))" "(ptr-null? req)")
+    (vec 9 "(u> (- body 80) 4194224)" "(u> (- body 79) 4194225)")
+    (vec 9 "(u> (- body 80) 4194224)" "(u> (- body 80) 4194225)")
+    (vec 9 "(u> (- body 80) 4194224)" "(> (- body 80) 4194224)")
+    (vec 8 "(or (ptr-null? req) (< n 60))" "(or (ptr-null? req) (< n 59))")
+    (vec 10 "(!= n (+ 60 body))" "(< n (+ 60 body))")
+    (vec 139 "(!= n (+ 60 body))" "(> n (+ 60 body))")))
+
+;; What to change in the source: a refused digest that nobody looks at.
+(def- unchecked () -> (list (tuple str str))
+  (list (vec "(set! no (call-leaf hash-body work d ambc w))" "(call-leaf hash-body work d ambc w)")
+        (vec "(call-leaf put-key m key)\n            (set! no (call-leaf hash-block work d m))"
+             "(call-leaf put-key m key)\n            (call-leaf hash-block work d m)")
+        (vec "(call-leaf turn-over m d)\n            (set! no (call-leaf hash-block work d m))"
+             "(call-leaf turn-over m d)\n            (call-leaf hash-block work d m)")))
+
+;; What to change in the source: each time one of the buffers is not wiped.
+(def- unwiped () -> (list (tuple str str))
+  (list (vec "(secure-wipe! pad)\n  (secure-wipe! msg)" "(secure-wipe! msg)")
+        (vec "(secure-wipe! msg)\n" "")
+        (vec "(secure-wipe! digest)\n" "")
+        (vec "(secure-wipe! work)\n        (return" "(return")))
+
+;; A tool or a control that fails is an error, never a caught fault.
+(def- checked ((label str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat label ": exit " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Edit exactly one place.
+(def- plant ((source str) (old str) (new str)) -> str
+  (if (= (len (s/split-str source old)) 2) (s/replace-all source old new)
+    (error (cat "the text to change must occur once: " old))))
+
+;; One target: its name, the linker, and what starts a program.
+(type leg (tuple str (list str) (list str)))
+
+;; Compile a leaf with the verifier.
+(def- leaf ((l leg) (opt str) (src str) (obj str) (flags (list str))) -> str (!exec !fs-ro)
+  (oa/need-absent (list obj))
+  (checked (cat "compile " src)
+    (layout-build/args "." (append (list "build/alien" "--alien-s" "--hidden" "--verify-ir" "--target" (at l 0) opt
+                                         "--file" src "--out-obj" obj) flags)))
+  (if (oa/outputs-written (list obj)) obj (error (cat "nothing was written: " obj))))
+
+;; The handshake's source, which hashes through refuse_sha.als.
+(def- source () -> str !fs-ro
+  (plant (read-file "ext/touch/core/am_reload_auth_s.als") "\"am_codec_s_sha256\"" "\"am_test_sha256\""))
+
+;; Compile text as the handshake in a folder of its own. The file's name says that it needs the engine's layouts.
+(def- auth ((l leg) (opt str) (dir str) (text str)) -> str (!exec !fs !fs-ro)
+  (let ((src (cat dir "/am_reload_auth_s.als")))
+    (if (not (sh/mkdir-p dir)) (error (cat "cannot create " dir)))
+    (write-file src text)
+    (leaf l opt src (cat dir "/auth.o") (list "--allow-extern-c"))))
+
+;; Compile the SHA-256 of a file in reload_cases that refuses call k.
+(def- sha-of ((l leg) (dir str) (name str) (k i64)) -> str (!exec !fs !fs-ro)
+  (let ((src (cat dir "/" name (str k) ".als")))
+    (write-file src (plant (read-file (cat "tests/touch/leaf_s/reload_cases/" name "_sha.als")) "@REFUSED@" (str k)))
+    (leaf l "-Os" src (cat dir "/" name (str k) ".o") (list "--allow-static-mut" "--allow-extern-c"))))
+(def- sha ((l leg) (dir str) (k i64)) -> str (!exec !fs !fs-ro) (sha-of l dir "refuse" k))
+
+;; Link and run. Return the exit code. QEMU would write a core file for each trap.
+(def- run ((l leg) (bin str) (objs (list str))) -> i64 (!exec !fs-ro)
+  (oa/need-absent (list bin))
+  (checked "link the reload handshake" (append (at l 1) (append objs (list "-o" bin))))
+  (at (sh/exec-timeout 60 nil (append (list "sh" "-c" "ulimit -c 0 && exec \"$@\"" "sh") (append (at l 2) (list bin))) "") 0))
+
+;; Whether a trap ended the program: SIGILL or SIGTRAP.
+(def- trapped? ((rc i64)) -> bool (or (= rc 132) (= rc 133)))
+
+;; Refuse each hash in turn, from call k on.
+(def- refusals ((l leg) (dir str) (objs (list str)) (k i64)) -> i64 (!exec !fs !fs-ro)
+  (if (> k (hashes)) (hashes)
+    (let ((rc (run l (cat dir "/refused" (str k)) (cons (sha l dir k) objs))))
+      (if (trapped? rc) (refusals l dir objs (+ k 1))
+        (error (cat "refused hash " (str k) " on " (at l 0) ": expected a trap, got exit " (str rc)))))))
+
+;; The handshake that ends in am_test_stopped where it would trap.
+(def- stopping () -> str !fs-ro
+  (cat (plant (source) "(if (= rc 0) 0 (udiv 1 0))" "(c_stopped rc)")
+       "\n(extern-c c_stopped ((rc i64)) -> i64 \"am_test_stopped\")\n"))
+
+;; Refuse each hash in turn, from call k on. By the time of the trap its buffers must be zero.
+(def- wipes ((l leg) (dir str) (objs (list str)) (k i64)) -> i64 (!exec !fs !fs-ro)
+  (if (> k (hashes)) (hashes)
+    (let ((rc (run l (cat dir "/wiped-test" (str k)) (cons (sha-of l dir "wiped" k) objs))))
+      (if (= rc 43) (wipes l dir objs (+ k 1))
+        (error (cat "refused hash " (str k) " on " (at l 0) ": expected exit 43 after a wipe, got " (str rc)))))))
+
+;; With a wipe left out, the buffers of the third hash, which has a key, a message and a state, must not be zero.
+(def- leaves-keys ((l leg) (dir str) (objs (list str)) (edits (list (tuple str str))) (n i64)) -> i64 (!exec !fs !fs-ro)
+  (if (null edits) n
+    (let* ((e (car edits)) (d (cat dir "/unwiped" (str n)))
+           (rc (run l (cat d "/test") (cons (auth l "-Os" d (plant (stopping) (at e 0) (at e 1))) (cons (cat dir "/wiped3.o") objs)))))
+      (if (= rc 44) (leaves-keys l dir objs (cdr edits) (+ n 1))
+        (error (cat "with " (at e 1) " only: expected exit 44, got " (str rc)))))))
+
+;; Without the check, the refused hash must not trap, or the refusals above would prove nothing. Call 1 hashes a body, and
+;; calls 2 and 3 a pad and a message.
+(def- blind ((l leg) (dir str) (objs (list str)) (edits (list (tuple str str))) (k i64)) -> i64 (!exec !fs !fs-ro)
+  (if (null edits) 0
+    (let* ((e (car edits)) (d (cat dir "/unchecked" (str k)))
+           (obj (auth l "-O2" d (plant (source) (at e 0) (at e 1)))) (rc (run l (cat d "/test") (cons obj (cons (cat dir "/refuse" (str k) ".o") objs)))))
+      (if (= rc 1) (blind l dir objs (cdr edits) (+ k 1))
+        (error (cat "unchecked hash " (str k) ": expected exit 1, got " (str rc)))))))
+
+;; Every fault must fail its own check.
+(def- catch ((l leg) (dir str) (objs (list str)) (cases (list (tuple i64 str str))) (n i64)) -> i64 (!exec !fs !fs-ro)
+  (if (null cases) n
+    (let* ((c (car cases)) (d (cat dir "/fault" (str n)))
+           (rc (run l (cat d "/test") (cons (auth l "-Os" d (plant (source) (at c 1) (at c 2))) objs))))
+      (if (= rc (at c 0)) (catch l dir objs (cdr cases) (+ n 1))
+        (error (cat "fault " (at c 1) " -> " (at c 2) ": expected exit " (str (at c 0)) ", got " (str rc)))))))
+
+;; Run one target at both levels, then its refusals and, on the host, the faults.
+(def- check ((l leg) (dir str) (support (list str)) (all bool)) -> i64 (!io !exec !fs !fs-ro)
+  (if (not (sh/mkdir-p dir)) (error (cat "cannot create " dir)))
+  (let* ((drv (cat dir "/driver.o"))
+         (_ (checked "compile the driver"
+              (list "build/alien" "-O2" "--strict-types" "--caps" "ffi" "--lib-dir" (cat (drivers) "/native")
+                    "--target" (at l 0) "--file" (cat (drivers) "/reload_auth_driver.aln") "--out-obj" drv)))
+         (objs (append (list drv (leaf l "-Os" (cat (drivers) "/codec_probe.als") (cat dir "/probe.o") nil)
+                             (leaf l "-Os" (cat (drivers) "/reload_auth_probe.als") (cat dir "/reload.o") nil)
+                             (leaf l "-Os" "ext/touch/core/am_codec_leaf_s.als" (cat dir "/codec.o") nil)) support))
+         (o2 (auth l "-O2" (cat dir "/o2") (source))) (os (auth l "-Os" (cat dir "/os") (source))) (never (sha l dir 0))
+         (rc2 (run l (cat dir "/test-o2") (cons o2 (cons never objs)))) (rcs (run l (cat dir "/test-os") (cons os (cons never objs)))))
+    (if (not (and (= rc2 0) (= rcs 0)))
+      (error (cat "reload handshake on " (at l 0) ": check " (str rc2) " failed at -O2, " (str rcs) " at -Os")))
+    (print (cat "[PASS] reload handshake on " (at l 0) " at -O2 and -Os: MACs, session bytes, refusals and the signed reply"))
+    (refusals l dir (cons o2 objs) 1)
+    (blind l dir objs (unchecked) 1)
+    (print (cat "[PASS] reload handshake on " (at l 0) ": traps when any of " (str (hashes)) " hashes is refused"))
+    (wipes l dir (cons (auth l "-Os" (cat dir "/stopping-os") (stopping)) objs) 1)
+    (print (cat "[PASS] reload handshake on " (at l 0) ": wipes its frame before each of these traps, and the test notices "
+                (str (leaves-keys l dir objs (unwiped) 0)) " wipes left out"))
+    (if all
+      (print (cat "[PASS] reload handshake: " (str (catch l dir (cons never objs) (faults) 0)) " faults, each caught by its own check")))
+    0))
+
+;; The AArch64 program enters main directly and calls Linux without a libc.
+(def- cross ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((qemu (sh/find-qemu-aarch64)) (ld (oa/find-tool "ld.lld")) (process (cat dir "/process.o"))
+        (pages (cat dir "/pages.o")))
+    (if (or (null qemu) (null ld))
+      (progn (print "[SKIP] reload handshake on AArch64: qemu-aarch64 or ld.lld not found") 1)
+      (let ((l (vec "aarch64-linux" (list ld "-static" "--gc-sections" "-e" "main") (list qemu))))
+        (leaf l "-Os" (cat (drivers) "/native/a64_process.als") process (list "--allow-syscall"))
+        (leaf l "-Os" (cat (drivers) "/native/a64_pages.als") pages (list "--allow-syscall"))
+        (check l (cat dir "/a64") (list process pages) nil)))))
+
+;; Linux hosts with a C compiler driver to link with.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((os (s/trim (checked "uname" (list "uname" "-s")))) (arch (s/trim (checked "uname" (list "uname" "-m"))))
+        (cc (or (oa/find-tool "clang") (oa/find-tool "cc"))))
+    (if (or (not (equal os "Linux")) (not (or (equal arch "x86_64") (equal arch "aarch64"))) (null cc))
+      (progn (print "[SKIP] reload handshake: needs Linux on x86-64 or AArch64 and a C compiler to link") 0)
+      (sh/with-temp-dir "reload-auth" (lambda ((dir str)) -> i64
+        (let ((l (vec (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux") (list cc) nil)))
+          (check l (cat dir "/host") nil t)
+          (print (if (= (cross dir) 0) "[PASS] test_reload_auth_s" "[PASSED-WITH-SKIPS] test_reload_auth_s: 1 skipped"))
+          0))))))
