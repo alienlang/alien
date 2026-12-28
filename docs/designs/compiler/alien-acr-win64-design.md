@@ -415,10 +415,11 @@ other than the switch itself.
 
 ### Native Threads and Standalone Exit
 
-[Stock Windows PAL](../../../src/xa_air_rt_pal_win.aln) has 64 hashed SRW
-wait buckets, `rt_pal_spawn_thread` returns `-38` and `rt_pal_thread_handle`
-yields an ID. Leave stock alone. Select the ACR overlay in shared and optional
-routines. Never mix wait families on one address.
+The [stock Windows PAL](../../../src/xa_air_rt_pal_win.aln) uses hashed SRW
+wait buckets and runs each spawned actor on a native thread. The stock reaper
+joins and closes the thread handle returned by `rt_pal_thread_handle`. Select
+the ACR overlay for the green-actor scheduler. Never mix wait families on one
+address.
 
 - Use `CreateThread` bridges for schedulers, dirty workers and reactor. Keep a
   startup record with role, argument, separate initialized TC, ready/failed

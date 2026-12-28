@@ -13,8 +13,9 @@ This guide says what works today. A test compiles every example and a probe prog
 - **Native Windows tools have run under Wine.** Bare `make windows-host` cross-builds COFF `.obj` files. Pass `WINDOWS_HOST_FLAGS='--linker ... --lib-path ...'` to also link `alien.exe`, `alien-run.exe`, `alien-fmt.exe` and `alien-compiler.exe`. The Windows installer refuses to run because no package is published. See [Install Alien](install.md) and [Native Tools](#native-tools).
 - **The compiler never writes an `.exe` by itself.** `--out-obj` writes a COFF `.obj`, and `link.exe` or `lld-link` does the rest.
 - **Choose the runtime by what the program does.**
-  - The default runtime is called **stock**. It suits a plain single-threaded program, and it is the only choice for a C library.
-  - `--acr` selects the **ACR** green-actor runtime. Actors and sockets need it, because stock actor threads don't run on Windows. Stock parallelism returns the right answer on one thread instead of failing.
+  - The default runtime is called **stock**. It supports native actors in executables and is the only choice for a C library.
+  - Stock executables give each spawned actor a Windows thread. Stock parallel forms run on the calling thread.
+  - `--acr` selects the **ACR** green-actor runtime. Use it for links, supervisors, the `acr_net` socket APIs and parallel forms that use multiple workers.
 - **Subprocesses need `--acr` too.** `sys-exec` and `proc-spawn` start Windows programs there, while stock still raises an error. Reading an environment variable through `sh/getenv` works in neither runtime, because it runs `/usr/bin/env`.
 - **Files, console I/O, clocks, random bytes, hashes and pure computation work in both.** Stock has the wider file-descriptor surface, while ACR rejects much of it while compiling.
 
@@ -65,7 +66,7 @@ lld-link.exe /nologo /subsystem:console /out:hello.exe hello.obj ^
 Both print `Hello, Windows!`. Continuous integration runs both recipes on real Windows, and the guide test checks these lines against the workflow that runs them.
 
 - Always link all three system libraries. The Alien runtime imports from `kernel32`, `ws2_32` and `bcrypt` even when your program only prints.
-- Do not add `/cetcompat` to a stock program. Stock code makes no shadow-stack promise, and only actor programs claim that compatibility.
+- Do not add `/cetcompat` to a stock program. The CET shadow-stack compatibility guarantee applies to ACR executables.
 - `--bin` and `--out-elf` don't apply to Windows. The compiler says so and names `--out-obj` as the alternative.
 - `--link-exe` compiles and links in one step when `lld-link` or `link.exe` is on the path and the linker can find the SDK libraries plus `libcmt.lib`. On a Linux machine without those libraries, `--out-obj` is the reliable route.
 
@@ -89,7 +90,7 @@ Wine is a reimplementation of Windows, not Windows itself. It's good for a quick
 
 ## An Actor Program
 
-Actors need `--acr`. Save this as `actors.aln`. The program spawns one actor, sends it a message and prints the reply.
+Save this as `actors.aln`. The program spawns one actor, sends it a message and prints the reply. The build below uses `--acr` to run it on the green-actor scheduler. A stock executable can compile the same source using the stock link commands above.
 
 <!-- guide-test: file actors.aln -->
 ```aln
@@ -111,7 +112,7 @@ build/alien --acr --target win64 \
   --file actors.aln --out-obj actors.obj
 ```
 
-Actor programs need three things that stock programs don't. They need `synchronization.lib`, an 8 MiB main stack and `/cetcompat`, which marks the image as safe for hardware shadow stacks.
+ACR programs use `synchronization.lib`, an 8 MiB main stack and `/cetcompat`, which marks the image as safe for hardware shadow stacks.
 
 <!-- guide-test: link-actors-msvc -->
 ```bat
@@ -167,8 +168,8 @@ The lists below come from probe programs. The test compiles them for stock and A
 - **Whole-file operations.** `read-file`, `write-file`, `append-file`, `sys-stat`, `sys-lstat`, `sys-mkdir`, `sys-rename`, `sys-rename-noreplace`, `sys-unlink` and `sys-getcwd` work. Directory listing works too, through both `sys-readdir` and `sys-readdir-result`.
 - **A small file-descriptor surface.** `fd-open` with exclusive creation, `fd-close`, `fd-fsync`, `fd-fdatasync`, `sys-fd-read-bytes` and `sys-fd-write-bytes` work in both.
 - **Positional descriptor I/O.** `fd-pread`, `fd-pwrite` and `fd-size` work in both runtimes. Positional calls preserve the sequential cursor. `fd-pread` raises `File I/O error` on failure and returns an empty string at EOF or for a zero-length read with valid arguments. Win64 ACR requires a descriptor from `fd-open` for `fd-size` and nonempty positional transfers, so those calls refuse inherited descriptors 0 through 2.
-- **Timers for the calling actor.** `recv-timeout` and the `:after` clause of `recv-match` honour their deadlines in both runtimes, although only ACR gives you another actor to hear from.
-- **Parallel forms return correct results.** `par-let`, `future` and `force`, `pmap`, `pmap-vec` and `pfold` keep their order in both. Only ACR spreads the work over threads, because the stock pool can't start a worker and falls back to the calling thread.
+- **Actors and timers.** `spawn`, `self`, `send`, `recv`, `recv-timeout`, `recv-match` and `monitor` work in executables. A crashing actor sends a `down` message to its monitors. Stock Windows DLLs reject `spawn`, including during library initialization. A stock executable that can start actors passes its entry point's status to `ExitProcess`, even if actors are still waiting. It must flush any C streams before exit because `ExitProcess` bypasses CRT stream flushing, `atexit` handlers and C++ static destructors. A stock executable without actor startup returns from `main` so a linked CRT can perform its normal cleanup.
+- **Parallel forms return correct results.** `par-let`, `future` and `force`, `pmap`, `pmap-vec` and `pfold` keep their order in both. Stock runs these forms on the calling thread. Sending a future to a stock Windows actor raises `Unserializable message value`. Force the future before sending its result.
 - **Hashes and ciphers.** SHA-256, HMAC-SHA256, HKDF, SHA-1, SHA-384, SHA-512, BLAKE2b, Keccak, CRC32 and CRC32C give the same answers as on Linux. ChaCha20-Poly1305 and AES-GCM seal and open correctly. See the [cryptography audit scope](designs/crypto/crypto-audit-scope.md), because none of this is externally audited or FIPS validated.
 - **Pure libraries.** A library that only computes, such as `json`, works unchanged. Libraries break when they reach an operating system call that Windows doesn't have yet.
 
@@ -176,6 +177,7 @@ The lists below come from probe programs. The test compiles them for stock and A
 
 - **Positional ring writes.** Use `uring-open`, `uring-ring-pwrite-sync` and `uring-close` to batch writes on dirty-I/O workers. The writes preserve the sequential cursor. A nonzero sync argument flushes the file before the batch returns. Call these builtins directly in Win64 ACR code.
 - **Actors.** `spawn`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, links and supervisors work. A crashing actor produces a `down` message instead of taking the process with it.
+- **Actor links and supervisors.** Use ACR for links and trapped exit signals.
 - **Sockets and HTTP.** The `acr_net` TCP and UDP calls work over IPv4 and IPv6 loopback, including listeners on port 0, peer addresses and datagrams. Networking uses Winsock2 directly. An `acr-http-serve` server also answers a request.
 - **AlienWeb and `sendfile`.** An AlienWeb server builds and runs, static assets included. `acr-net-sendfile` sends a file, or a range of one, over a TCP connection.
   - Windows has no safe way for listeners to share an address and port. AlienWeb gives all its acceptors one listener instead. An `acr-http-start` server with `:reuseport t` and more than one acceptor still fails to start.
@@ -253,7 +255,6 @@ Stock is quieter, which makes it more dangerous. A stock program usually compile
   - Stock raises `File I/O error`, as it does for every subprocess.
   - A stock program can call `GetEnvironmentVariableW` through `extern-c`. Pass an ACR program what it needs as arguments, which `sys-argv` reads.
   - The runtime reads its own variables, such as `ALIEN_ACR_WORKERS`, directly from Windows, so those work.
-- **Stock actor threads don't run.** `spawn` raises `Thread spawn/pool error`, so actors, links, supervisors, sockets and distributed nodes all stop there. Parallel forms don't raise, because an empty pool makes them compute on the calling thread. That keeps the answer right, but it also means a stock benchmark measures one thread whatever the program asked for. Use `--acr` when the work itself matters.
 - **Some descriptor calls aren't there in either runtime.** Reading a directory through a descriptor, `fd-mkdirat`, `fd-fallocate` and `sys-rename-exchange` don't work. Stock returns `-38`, and ACR rejects them while compiling.
 - **You can't delete a file mapped by the same process.** On Linux you can unlink a file while `fd-mmap-ro` maps it, and the map keeps the contents. On Windows stock, while the same process maps the file, `sys-unlink` returns `nil` and `fd-unlinkat` returns `-13`. The file keeps its name and contents, so call `fd-munmap` first. That holds when two threads in the same process map and unlink at the same time. When another process maps the file and closes its descriptor, this process's counter does not see that map: under Wine an unlink returns success, the path stays reserved until the other process's map ends, and then the file disappears (real Windows behavior may differ and is untested). While the program has any file open for reading, each unlink takes an extra system call or two. We test this under Wine.
 - **Stock can't tell where a link leads.** `sys-lstat` reports a symbolic link or junction as a link in both runtimes, but `sys-readlink` returns `nil` for it in stock. ACR reads the target.
@@ -266,6 +267,8 @@ Stock is quieter, which makes it more dangerous. A stock program usually compile
 - **Signal handling is missing.** `acr-signal-arm` and `acr-signal-wait` don't build under ACR, which stops with `unsupported Windows user target` and the name of the missing routine, such as `rt_acr_signal_arm`. Stock returns `nil` for both.
 - **Distributed actors don't work.** ACR rejects `node-listen` while compiling. `make-pid` compiles there, but a pid on another node is always unreachable, so `send` to it raises an error. Stock reads `ALIEN_NODE_COOKIE` from Windows now, and then fails with `Thread spawn/pool error` because it can't start the accept thread.
 - **Linux and POSIX machinery.** Unix domain sockets and POSIX shared-memory rings are unavailable. Win64 ACR supports positional ring writes through its dirty-I/O pool. The remaining Linux `io_uring` calls are unavailable on Windows.
+- **Distributed actors.** Stock `node-listen` raises `Thread spawn/pool error` pending support for shutting down the accept thread. ACR rejects `node-listen` while compiling. `make-pid` compiles in ACR, but a pid on another node is always unreachable, so `send` to it raises an error.
+- **Linux and POSIX machinery is absent.** Unix domain sockets, shared-memory rings and raw `io_uring` don't exist here. ACR rejects them while compiling, while stock returns `nil` or an unavailable handle.
 - **There's no JIT and no sandbox.** A program that needs `!jit` fails with `capability not supported on target: jit` under both runtimes.
 
 Nothing in this section comes with a date. Treat it as the current state and check the probe test if you need to know whether it changed.

@@ -1027,7 +1027,7 @@
     (print (list r to (pidp me) (nth 1 down) (nth 3 down)))
     0))
 "
-      (list "" 1 "" "Thread spawn/pool error")
+      (list "" 0 "(\"ping\" nil t down error)")
       (list "" 0 "(\"ping\" nil t down error)"))
     (list "parallelism" ""
       "(def sq ((x i64)) -> i64 (* x x))
@@ -1117,14 +1117,14 @@
 (def xa-cli-main () -> i64 (!io !actors)
   (acr_supervisor/trap-exit t)
   (let* ((c (spawn crash nil))
-         (_1 (acr_supervisor/link c))
+         (linked (acr_supervisor/link c))
          (_2 (send c 'boom))
-         (sig (recv-timeout 5000)))
-    (print (list (nth 0 (cdr sig)) (eq (nth 2 (cdr sig)) 'normal)))
+         (sig (if linked (recv-timeout 5000) nil)))
+    (print (list linked (nth 0 (cdr sig)) (eq (nth 2 (cdr sig)) 'normal)))
     0))
 "
-      (list "" 1 "" "Thread spawn/pool error")
-      (list "" 0 "(exit nil)"))
+      (list "" 0 "(nil nil nil)")
+      (list "" 0 "(t exit nil)"))
     (list "deep recursion" ""
       "(def deep ((n i64)) -> i64 (if (<= n 0) 0 (+ 1 (deep (- n 1)))))
 (def xa-cli-main () -> i64 (!io !try)
@@ -1161,37 +1161,49 @@
                  (acr_net/acr-dns-resolve \"example.com\" 2000)))
     0))
 "
-      (list "" 1 "" "Thread spawn/pool error")
+      (list "" 0 "(\"\" nil \"\" nil (\"127.0.0.1\" \"::1\") nil)")
       (list "" 0 "(\"echo:hello\" t \"dgram\" t (\"127.0.0.1\" \"::1\") nil)"))
     (list "HTTP server" ""
       "(import acr_http :as http)
+(import acr_net :as net)
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
-  (let* ((srv (http/acr-http-serve 0 (lambda (req) (http/acr-http-text 200 \"served\"))))
-         (port (http/acr-http-port srv))
-         (r (http/acr-http-request \"127.0.0.1\" port \"GET\" \"/a\" (map) \"\" 5000))
-         (_ (http/acr-http-stop srv)))
-    (print (list (> port 0) (not (null r))))
+  (let ((listener (net/acr-tcp-listen 0)))
+    (if (<= (cdr listener) 0)
+      (print 'acr-required)
+      (progn
+        (net/acr-tcp-close (car listener))
+        (let* ((srv (http/acr-http-serve 0 (lambda (req) (http/acr-http-text 200 \"served\"))))
+               (port (http/acr-http-port srv))
+               (r (http/acr-http-request \"127.0.0.1\" port \"GET\" \"/a\" (map) \"\" 5000)))
+          (http/acr-http-stop srv)
+          (print (list (> port 0) (not (null r)))))))
     0))
 "
-      (list "" 1 "" "Thread spawn/pool error")
+      (list "" 0 "acr-required")
       (list "" 0 "(t t)"))
     (list "AlienWeb server" ""
       "(import acr_http :as http)
+(import acr_net :as net)
 (import result :as res)
 (import web.types :as web)
 (import web.server :as server)
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
-  (match (server/web-server-start 0
-           (lambda ((req web/WebReq) (env web/ReqEnv)) -> web/WebResp
-             (web/resp-text 200 \"hi\")))
-    ((res/Err e) (print 'err) 1)
-    ((res/Ok srv)
-     (let ((r (http/acr-http-request \"127.0.0.1\" (server/web-server-port srv) \"GET\" \"/\" (map) \"\" 5000)))
-       (server/web-server-stop srv)
-       (print (if (null r) 'no-answer (list 'web-result (get r ':status) (get r ':body))))
-       0))))
+  (let ((listener (net/acr-tcp-listen 0)))
+    (if (<= (cdr listener) 0)
+      (progn (print 'acr-required) 0)
+      (progn
+        (net/acr-tcp-close (car listener))
+        (match (server/web-server-start 0
+                 (lambda ((req web/WebReq) (env web/ReqEnv)) -> web/WebResp
+                   (web/resp-text 200 \"hi\")))
+          ((res/Err e) (print 'err) 1)
+          ((res/Ok srv)
+           (let ((r (http/acr-http-request \"127.0.0.1\" (server/web-server-port srv) \"GET\" \"/\" (map) \"\" 5000)))
+             (server/web-server-stop srv)
+             (print (if (null r) 'no-answer (list 'web-result (get r ':status) (get r ':body))))
+             0)))))))
 "
-      (list "" 1 "" "Thread spawn/pool error")
+      (list "" 0 "acr-required")
       (list "" 0 "(web-result 200 \"hi\")"))
     (list "signal arm" ""
       "(import acr_net)

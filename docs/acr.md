@@ -765,7 +765,7 @@ See [Section 4](#4-cli-flags-and-runtime-configuration-knobs) for `--acr` CLI fl
 
 ACR builds Windows x64 console programs as COFF objects, cross-compiled from Linux or macOS, because native Windows host packages aren't shipped yet. The [Windows guide](windows.md) owns the build and link recipes for both runtimes, the features that work, the calls the compiler rejects and how real Windows testing differs from Wine. This section keeps the runtime's internals.
 
-Two points matter here because they shape the runtime below. Stock actor threads don't run on Windows, so ACR is the only way to get actors or sockets there, and the only way to spread parallel work over threads. The compiler also checks an ACR program's calls while it builds the object ([`xa-acr-coff-check-refs`](../src/acr/xa_acr_compile.aln)), so an unwired call such as a subprocess, a Unix socket, many descriptor operations or a foreign call stops the build instead of failing later.
+Stock Windows executables run spawned actors on native threads. Use ACR for links, `acr_net` sockets and parallel forms that spread work across threads. The compiler also checks an ACR program's calls while it builds the object ([`xa-acr-coff-check-refs`](../src/acr/xa_acr_compile.aln)), so an unwired call such as a Unix socket or many descriptor operations stops the build.
 
 ### Runtime Architecture & Contracts
 

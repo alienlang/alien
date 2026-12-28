@@ -1,0 +1,238 @@
+;;; Stock Win64 actor threads: prove overlap, check exit notices, and force PAL handle reclamation.
+
+(extern-c thread-id "GetCurrentThreadId" () -> u32)
+(extern-c get-pid "GetCurrentProcessId" () -> u32)
+(extern-c process-handles "GetProcessHandleCount" ((process i64) (count c-ptr)) -> i32)
+(extern-c module-handle "GetModuleHandleA" ((name c-str)) -> i64)
+(extern-c proc-address "GetProcAddress" ((dll i64) (name c-str)) -> i64)
+(extern-c load-library "LoadLibraryA" ((name c-str)) -> i64)
+(extern-c free-library "FreeLibrary" ((dll i64)) -> i32)
+(extern-c sleep-ms "Sleep" ((ms u32)) -> void)
+
+;; Count this process's entries in Wine's system handle snapshot.
+(def- owned-handles ((buf i64) (i i64) (n i64) (pid i64) (count i64)) -> i64 !ffi
+  (if (fx= i n) count
+    (owned-handles buf (fx+ i 1) n pid
+      (if (fx= (ffi-read-i64 buf (fx+ 24 (fx* i 40))) pid) (fx+ count 1) count))))
+
+;; Wine can return zero from GetProcessHandleCount, so query the system when needed.
+(def- listed-handles ((query i64) (pid i64) (size i64)) -> i64 !ffi
+  (let* ((buf (ffi-alloc-buf size))
+         (rc (call-c-fn (c-fn (i32 c-ptr u32 c-ptr) -> u32) query 64 buf size 0))
+         (n (if (fx= rc 0)
+              (let ((entries (ffi-read-i64 buf 0)))
+                (if (and (fx>= entries 0) (fx<= entries (fx/ (fx- size 16) 40)))
+                  (owned-handles buf 0 entries pid 0)
+                  -1))
+              -1)))
+    (ffi-free-buf buf size)
+    (if (and (fx= rc 3221225476) (fx< size 67108864)) (listed-handles query pid (fx* size 4)) n)))
+
+;; Count live HANDLEs using the native API or Wine's exact fallback.
+(def- handle-count () -> i64 !ffi
+  (let ((buf (ffi-alloc-buf 8)))
+    (ffi-write-i64 buf 0 0)
+    (let* ((ok (process-handles -1 buf))
+           (n (ffi-read-i64 buf 0)))
+      (ffi-free-buf buf 8)
+      (cond
+        ((fx= ok 0) (error "GetProcessHandleCount failed"))
+        ((fx> n 0) n)
+        (t
+         (let ((query (proc-address (module-handle "ntdll.dll") "NtQuerySystemInformation")))
+           (if (fx= query 0) (error "NtQuerySystemInformation unavailable")
+             (let ((count (listed-handles query (get-pid) 16384)))
+               (if (fx> count 0) count (error "handle snapshot failed"))))))))))
+
+;; Park all workers so distinct IDs prove simultaneous native threads.
+(def- worker ((parent pid) (id i64)) -> bool (!actors !ffi)
+  (send parent (list 'ready id (thread-id)))
+  (if (equal (recv-timeout 5000) (cons 'ok 'go))
+    (or (fx= (fxand id 1) 1) (error "expected actor error"))
+    (error "worker did not receive release")))
+
+;; Start and monitor each actor before releasing any actor.
+(def- launch ((parent pid) (n i64) (ps (list pid))) -> (list pid) (!actors !ffi)
+  (if (fx= n 0) ps
+    (let ((p (spawn worker (list parent n))))
+      (monitor p)
+      (launch parent (fx- n 1) (cons p ps)))))
+
+;; Collect one ready record from each live child, with a unique Windows TID.
+(def- ready ((n i64) (width i64) (seen (map i64 bool)) (ids (map i64 bool)) (parent-tid i64)) -> bool !actors
+  (if (fx= n 0) t
+    (recv-match
+      ((list 'ready id tid)
+       (if (and (fx> id 0) (fx<= id width) (fx> tid 0) (not (fx= tid parent-tid))
+                (not (get-or seen tid nil)) (not (get-or ids id nil)))
+         (ready (fx- n 1) width (put seen tid t) (put ids id t) parent-tid)
+         (error "worker ID repeated or invalid")))
+      ((:after 5000) (error "missing ready record")))))
+
+;; Check clean and trapped exits via the same reaper path.
+(def- await-down ((ps (list pid)) (id i64)) -> bool !actors
+  (if (null ps) t
+    (let ((p (car ps)) (reason (if (fx= (fxand id 1) 0) 'error 'normal)))
+      (recv-match
+        ((list 'down child why) :when (equal child p)
+         (if (eq why reason) (await-down (cdr ps) (fx+ id 1)) (error "wrong monitor reason")))
+        ((:after 5000) (error "missing DOWN record"))))))
+
+;; A new spawn drains the dead queue. Its own handle may still be live when counted.
+(def- reap-marker ((parent pid)) -> bool !actors (send parent 'reaped))
+
+;; Retry until pending native exits have been joined, within the normal actor deadline.
+(def- drain ((parent pid) (base i64) (tries i64)) -> bool (!actors !ffi)
+  (spawn reap-marker (list parent))
+  (cond
+    ((not (equal (recv-timeout 5000) (cons 'ok 'reaped)))
+     (error "reaper marker missed"))
+    ((fx<= (handle-count) (fx+ base 1)) t)
+    ((fx= tries 0) (error "native thread handles leaked"))
+    (t (progn (sleep-ms 5) (drain parent base (fx- tries 1))))))
+
+;; Release every parked worker before waiting for exit notices.
+(def- release ((ps (list pid))) -> bool !actors
+  (or (null ps) (and (send (car ps) 'go) (release (cdr ps)))))
+
+;; Run one wave and reclaim its native handles before starting another.
+(def- wave ((parent pid) (base i64) (width i64)) -> bool (!actors !ffi)
+  (let ((ps (launch parent width nil)))
+    (ready width width (map) (map) (thread-id))
+    (if (fx< (handle-count) (fx+ base width)) (error "live workers missing handles") nil)
+    (if (not (release ps)) (error "worker could not be released") nil)
+    (await-down ps 1)
+    (drain parent base 1000)))
+
+;; Exercise TC overflow arguments 0 through 11 when the actor entry is called.
+(def- wide-worker ((parent pid) (a i64) (b i64) (c i64) (d i64) (e i64)
+                   (f i64) (g i64) (h i64) (i i64) (j i64) (k i64)
+                   (l i64) (m i64) (n i64) (o i64) (p i64) (q i64)) -> bool !actors
+  (send parent (list a b c d e f g h i j k l m n o p q))
+  (equal (recv-timeout 5000) (cons 'ok 'go)))
+
+;; Verify the values and leave the actor's handle for the normal reaper.
+(def- wide-call ((parent pid)) -> bool !actors
+  (let* ((values '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17))
+         (p (spawn wide-worker (cons parent values))))
+    (monitor p)
+    (if (equal (recv-timeout 5000) (cons 'ok values))
+      (progn (send p 'go) (await-down (list p) 1))
+      (error "18-argument actor received wrong arguments"))))
+
+;; Build strings and cons cells that must survive a moving collection.
+(def- roots ((n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (roots (fx- n 1) (cons (cat "root-" (str n)) acc))))
+
+;; CallWindowProcW passes WPARAM as x. The cons cells alone fill the actor's 64 KiB nursery.
+(def- collecting-callback ((hwnd i64) (msg i64) (x i64) (param i64)) -> i64
+  (fx+ x (len (roots 4096 nil))))
+
+;; Keep the catch-chain stress independent of the allocation-heavy GC check.
+(def- plus-one ((hwnd i64) (msg i64) (x i64) (param i64)) -> i64
+  (fx+ x 1))
+
+;; Keep the C call in a separate frame with no heap roots of its own.
+(def- invoke-callback ((addr i64) (x i64) (callback c-ptr)) -> i64 !ffi
+  (if (fx< x 0)
+    (invoke-callback addr (fx- 0 x) callback)
+    (call-c-fn (c-fn (c-ptr i64 u32 i64 i64) -> i64) addr callback 0 0 x 0)))
+
+;; The outer frame's heap objects stay live across C -> Alien -> GC -> C.
+(def- check-callback-roots ((addr i64) (x i64)) -> bool !ffi
+  (let* ((saved (roots x nil))
+         (text (cat "actor-" (str x)))
+         (value (invoke-callback addr x
+                  (ffi-callback collecting-callback ((hwnd i64) (msg u32) (x i64) (param i64)) -> i64))))
+    (and (fx= value (fx+ x 4096))
+         (equal saved (roots x nil))
+         (equal text (cat "actor-" (str x))))))
+
+;; A callback must restore the enclosing xa-try catch chain before this error.
+(def- callback-rounds ((addr i64) (n i64) (collect bool)) -> bool (!ffi !try)
+  (if (fx= n 0) t
+    (let ((r (xa-try (lambda ()
+               (if (if collect (check-callback-roots addr n)
+                     (fx= (invoke-callback addr n
+                            (ffi-callback plus-one ((hwnd i64) (msg u32) (x i64) (param i64)) -> i64))
+                          (fx+ n 1)))
+                 (error "caught after actor callback")
+                 (error "actor callback lost roots or returned the wrong value"))))))
+      (if (equal r (vec 'err "caught after actor callback"))
+        (callback-rounds addr (fx- n 1) collect)
+        (error (cat "unexpected callback result: " (str r)))))))
+
+;; Run the same caught-error case after the parent has observed every live worker.
+(def- callback-worker ((parent pid) (addr i64) (id i64) (rounds i64) (collect bool)) -> bool (!actors !ffi !try)
+  (send parent (list 'ready id (thread-id)))
+  (if (not (equal (recv-timeout 5000) (cons 'ok 'go))) (error "callback worker did not receive release") nil)
+  (let ((r (xa-try (lambda () (callback-rounds addr rounds collect)))))
+    (send parent (list 'callback-result id (eq (at r 0) 'ok) (str (at r 1))))))
+
+;; Build a wave of workers that await a common release from the parent.
+(def- launch-callbacks ((parent pid) (addr i64) (n i64) (rounds i64) (collect bool) (ps (list pid))) -> (list pid) (!actors !ffi !try)
+  (if (fx= n 0) ps
+    (launch-callbacks parent addr (fx- n 1) rounds collect
+      (cons (spawn callback-worker (list parent addr n rounds collect)) ps))))
+
+;; Require a successful result from every worker, exactly once.
+(def- callbacks-done ((n i64) (width i64) (seen (map i64 bool))) -> bool !actors
+  (if (fx= n 0) t
+    (recv-match
+      ((list 'callback-result id ok message)
+       (cond
+         ((not ok) (error "callback worker failed" id message))
+         ((and (fx> id 0) (fx<= id width) (not (get-or seen id nil)))
+          (callbacks-done (fx- n 1) width (put seen id t)))
+         (t (error "callback worker result repeated or invalid"))))
+      ((:after 15000) (error "missing caught error result from callback worker")))))
+
+;; Keep the one-actor regression and the parallel stress run on the same path.
+(def- callback-wave ((parent pid) (addr i64) (width i64) (rounds i64) (collect bool)) -> bool (!actors !ffi !try)
+  (let ((ps (launch-callbacks parent addr width rounds collect nil)))
+    (ready width width (map) (map) (thread-id))
+    (if (not (release ps)) (error "callback worker could not be released") nil)
+    (callbacks-done width width (map))))
+
+;; Prove the DLL rejects spawn during init, reports the error, and can be shut down and unloaded.
+(def- check-dll () -> bool !ffi
+  (let ((dll (load-library "pal-init.dll")))
+    (if (fx= dll 0) (error "could not load pal-init.dll") nil)
+    (let ((init (proc-address dll "alien_lib_init"))
+          (last-err (proc-address dll "alien_last_error"))
+          (shutdown (proc-address dll "alien_lib_shutdown")))
+      (if (or (fx= init 0) (fx= last-err 0) (fx= shutdown 0)) (error "missing DLL lifecycle export") nil)
+      (if (not (fx= (call-c-fn (c-fn () -> i64) init) -1)) (error "DLL initializer spawned an actor") nil)
+      (let ((msg (call-c-fn (c-fn () -> c-ptr) last-err)))
+        (if (or (ffi-ptr-null? msg) (not (equal (ffi-read-cstr msg 128) "Thread spawn/pool error")))
+          (error "missing DLL spawn error") nil))
+      (if (not (fx= (call-c-fn (c-fn () -> i64) init) -1)) (error "DLL init failure was not latched") nil)
+      (if (not (fx= (call-c-fn (c-fn () -> i64) shutdown) 0)) (error "DLL shutdown failed") nil))
+    (if (fx= (free-library dll) 0) (error "DLL unload failed") t)))
+
+;; Announce readiness and park in an unbounded receive until process exit.
+(def- blocked-worker ((parent pid)) -> any !actors
+  (send parent 'parked)
+  (recv))
+
+;; Read the handle baseline before starting actors, then exit with a live blocked actor.
+(def main () -> i64 (!actors !ffi !io !try)
+  (check-dll)
+  (let ((parent (self)) (base (handle-count)))
+    (wave parent base 4)
+    (wave parent base 16)
+    (wave parent base 32)
+    (wide-call parent)
+    (wide-call parent)
+    (drain parent base 1000)
+    (let* ((dll (load-library "user32.dll")) (addr (proc-address dll "CallWindowProcW")))
+      (if (fx= addr 0) (error "CallWindowProcW unavailable") nil)
+      (callback-wave parent addr 1 1 nil)
+      (callback-wave parent addr 16 16 nil)
+      (callback-wave parent addr 1 1 t)
+      (free-library dll))
+    (spawn blocked-worker (list parent))
+    (if (not (equal (recv-timeout 5000) (cons 'ok 'parked))) (error "actor did not park") nil)
+    (sleep-ms 50)
+    (print "Win64 PAL threads passed")
+    42))

@@ -367,14 +367,14 @@
 ;; Compatibility wrapper emitting all 19 x86-64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 (def xa-be-x64-emit-lib-lifecycle-wrappers (lib-pfx) (xa-be-x64-emit-lib-lifecycle-wrappers-opt lib-pfx t))
 
-;; Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`, first recording
+;; Link a newly started standalone thread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`, first recording
 ;; its fixed stack bounds for `rt_lib_enter`: limit TC[73808] (from the initial TC[504]) and top TC[70088].
 (def- xa-be-x64-pthread-sa-link-ir ()
   (reverse (->> nil
       (xa-be-x64-tramp-emit-const "2 0 3 504;3 3 73808 0;3 3 70088 4;15 11 rt_sa_thr_lock;0 .Lrt_thr_sa_lk1;4 0 1;73 11 0 0;28 0 0;5 e .Lrt_thr_sa_in;75;7 .Lrt_thr_sa_lk1;0 .Lrt_thr_sa_in")
       (xa-be-x64-tramp-emit-const "16 10 rt_sa_thr_head;3 3 70096 10;142 3 70104 0;28 10 10;5 e .Lrt_thr_sa_h1;3 10 70104 3;0 .Lrt_thr_sa_h1;17 rt_sa_thr_head 3;142 11 0 0"))))
 
-;; Unlink an exiting standalone pthread's TC (`rbx`) from `rt_sa_thr_head` under `rt_sa_thr_lock`.
+;; Unlink an exiting standalone thread's TC (`rbx`) from `rt_sa_thr_head` under `rt_sa_thr_lock`.
 (def- xa-be-x64-pthread-sa-unlink-ir ()
   (reverse (->> nil
       (xa-be-x64-tramp-emit-const "15 11 rt_sa_thr_lock;0 .Lrt_thr_sa_lk2;4 0 1;73 11 0 0;28 0 0;5 e .Lrt_thr_sa_out;75;7 .Lrt_thr_sa_lk2;0 .Lrt_thr_sa_out;2 10 3 70104")
@@ -511,6 +511,22 @@
       (xa-be-x64-tramp-emit-const "21;0 .Lrt_lib_enter_slow;11 4 40;7 rt_lib_attach_tc_slow")))
     (xa-be-x64-emit-tc-r15-run-init)))
 
+;; Check the fixed main stack range before scanning live actor contexts.
+(def- xa-be-x64-sa-enter-main (miss acc)
+  (->> acc
+    (xa-be-x64-tramp-emit-const "0 rt_lib_enter;16 0 rt_sa_main_tc;10 0 0;5 e .Lrt_sa_enter_fail;16 1 rt_sa_main_sp_hi;22 4 1")
+    (cons (list 5 "ae" miss))
+    (xa-be-x64-tramp-emit-const "2 1 0 73808;12 1 65536")
+    (cons (list 5 "b" miss))
+    (xa-be-x64-tramp-emit-const "22 4 1")))
+
+;; Match fixed stack ranges while holding the standalone actor registry lock.
+(def- xa-be-x64-sa-enter-scan (acc)
+  (->> acc
+    (xa-be-x64-tramp-emit-const "0 .Lrt_sa_enter_thr;16 0 rt_sa_thr_head;28 0 0;5 e .Lrt_sa_enter_fail;15 11 rt_sa_thr_lock;0 .Lrt_sa_enter_lk;4 1 1;73 11 0 1")
+    (xa-be-x64-tramp-emit-const "28 1 1;5 e .Lrt_sa_enter_scan;75;7 .Lrt_sa_enter_lk;0 .Lrt_sa_enter_scan;16 0 rt_sa_thr_head;0 .Lrt_sa_enter_lp;28 0 0;5 e .Lrt_sa_enter_unlk_fail;2 1 0 70088")
+    (xa-be-x64-tramp-emit-const "22 4 1;5 ae .Lrt_sa_enter_nxt;2 1 0 73808;12 1 65536;5 b .Lrt_sa_enter_nxt;22 4 1;5 ae .Lrt_sa_enter_found;0 .Lrt_sa_enter_nxt;2 0 0 70096;7 .Lrt_sa_enter_lp")))
+
 ;; Emit SysV standalone `rt_lib_enter` stub: checks the main-thread stack anchor (`rt_sa_main_tc`/`rt_sa_main_sp_hi`)
 ;; lock-free and falls back to live spawned threads in `rt_sa_thr_head` under `rt_sa_thr_lock`, returning `old_gs` in
 ;; `rdx` and installing `gs: = tc` when needed (returning 0 when no recorded stack range matches, so an export returns
@@ -521,10 +537,9 @@
 ;; recorded range are accepted, outside refused. An exact thread-owner check is a separate follow-up.
 (def xa-be-x64-standalone-cb-enter-sysv-ir ()
   (reverse (->> nil
-      (xa-be-x64-tramp-emit-const "0 rt_lib_enter;16 0 rt_sa_main_tc;10 0 0;5 e .Lrt_sa_enter_fail;16 1 rt_sa_main_sp_hi;22 4 1;5 ae .Lrt_sa_enter_thr;2 1 0 73808;12 1 65536;5 b .Lrt_sa_enter_thr")
-      (xa-be-x64-tramp-emit-const "22 4 1;5 ae .Lrt_sa_enter_ok;0 .Lrt_sa_enter_thr;16 0 rt_sa_thr_head;28 0 0;5 e .Lrt_sa_enter_fail;15 11 rt_sa_thr_lock;0 .Lrt_sa_enter_lk;4 1 1;73 11 0 1")
-      (xa-be-x64-tramp-emit-const "28 1 1;5 e .Lrt_sa_enter_scan;75;7 .Lrt_sa_enter_lk;0 .Lrt_sa_enter_scan;16 0 rt_sa_thr_head;0 .Lrt_sa_enter_lp;28 0 0;5 e .Lrt_sa_enter_unlk_fail;2 1 0 70088")
-      (xa-be-x64-tramp-emit-const "22 4 1;5 ae .Lrt_sa_enter_nxt;2 1 0 73808;12 1 65536;5 b .Lrt_sa_enter_nxt;22 4 1;5 ae .Lrt_sa_enter_found;0 .Lrt_sa_enter_nxt;2 0 0 70096;7 .Lrt_sa_enter_lp")
+      (xa-be-x64-sa-enter-main ".Lrt_sa_enter_thr")
+      (xa-be-x64-tramp-emit-const "5 ae .Lrt_sa_enter_ok")
+      (xa-be-x64-sa-enter-scan)
       (xa-be-x64-tramp-emit-const "0 .Lrt_sa_enter_found;142 11 0 0;0 .Lrt_sa_enter_ok;16 11 rt_has_fsgsbase;10 11 0;5 e .Lrt_sa_enter_prctl;177 2;22 2 0;5 e .Lrt_sa_enter_ret;178 0")
       (xa-be-x64-tramp-emit-const "0 .Lrt_sa_enter_ret;21;0 .Lrt_sa_enter_prctl;1 8 0;12 4 16;4 0 158;4 7 4100;1 6 4;53;2 2 4 0")
       (xa-be-x64-tramp-emit-const "22 2 8;5 e .Lrt_sa_enter_prdone;4 0 158;4 7 4097;1 6 8;53;2 2 4 0;0 .Lrt_sa_enter_prdone;1 0 8;11 4 16")
@@ -535,8 +550,16 @@
 ;; Main's limit can be an estimate.
 (def xa-be-x64-standalone-cb-enter-tcr15-ir ()
   (reverse (->> nil
-      (xa-be-x64-tramp-emit-const "0 rt_lib_enter;16 0 rt_sa_main_tc;10 0 0;5 e .Lrt_sa_enter_fail;16 1 rt_sa_main_sp_hi;22 4 1;5 ae .Lrt_sa_enter_fail;2 1 0 73808;12 1 65536;5 b .Lrt_sa_enter_fail")
-      (xa-be-x64-tramp-emit-const "22 4 1;5 b .Lrt_sa_enter_fail;21;0 .Lrt_sa_enter_fail;4 0 0;21"))))
+      (xa-be-x64-sa-enter-main ".Lrt_sa_enter_fail")
+      (xa-be-x64-tramp-emit-const "5 b .Lrt_sa_enter_fail;21;0 .Lrt_sa_enter_fail;4 0 0;21"))))
+
+;; Find the main TC or a live actor's TC for Win64 C callbacks.
+(def xa-be-x64-standalone-cb-enter-win-ir ()
+  (reverse (->> nil
+      (xa-be-x64-sa-enter-main ".Lrt_sa_enter_thr")
+      (xa-be-x64-tramp-emit-const "5 ae .Lrt_sa_enter_ok")
+      (xa-be-x64-sa-enter-scan)
+      (xa-be-x64-tramp-emit-const "0 .Lrt_sa_enter_found;142 11 0 0;0 .Lrt_sa_enter_ok;21;0 .Lrt_sa_enter_unlk_fail;142 11 0 0;0 .Lrt_sa_enter_fail;163 0 0;21"))))
 
 ;; Return the x86-64 IR instructions that copy the initial stack limit TC[504] to TC[73808], which stays fixed for
 ;; `rt_lib_enter`, then store main rsp and last, as the anchor, the main TC (`r15` under tc-r15/Win64, else `gs:[0]`).
@@ -770,6 +793,39 @@
 ;; Emit Win64 movdqu restores for xmm6..xmm15 from [rsp + 32..176] onto reversed accumulator.
 (def xa-be-x64-win64-restore-xmms (k acc)
   (if (fx> k 15) acc (xa-be-x64-win64-restore-xmms (fx+ k 1) (xa-cl4 81 k 4 (fx+ 32 (fx* (fx- k 6) 16)) acc))))
+
+;; Reuse the standalone registry with rbx holding the actor TC for either operation.
+(def- xa-be-x64-win-thread-registry (sa-p link-p acc)
+  (if sa-p
+    (xa-rev-prepend (if link-p (xa-be-x64-pthread-sa-link-ir) (xa-be-x64-pthread-sa-unlink-ir))
+      (cons '(1 3 15) acc))
+    acc))
+
+;; Win32 passes the TC in rcx. A fixed, unwindable frame saves the Windows nonvolatiles
+;; before entering the Alien ABI with a fresh GC frame chain and heap registers.
+(def xa-be-x64-emit-win-thread-start (sa-p)
+  (reverse
+    (xa-asm nil
+      (label "rt_win_thread_start") (push 3) (push 5) (push 7) (push 6) (push 12) (push 13) (push 14) (push 15)
+      (sub-ri 4 216) (xa-be-x64-win64-save-xmms 6)
+      (mov-rr 15 1) (label ".Lwin_thread_wait") (mov-rm 0 15 74000) (test-rr 0 0) (jcc "ne" ".Lwin_thread_ready")
+      (call "SwitchToThread") (jmp ".Lwin_thread_wait")
+      (label ".Lwin_thread_ready")
+      (lea-rm 1 4 192) (lea-rm 2 4 200) (call "GetCurrentThreadStackLimits")
+      (mov-rm 0 4 192) (lea-rm 10 4 -131072) (cmp-rr 0 10) (jcc "a" ".Lwin_thread_stack_fallback")
+      (test-rr 0 0) (jcc "ne" ".Lwin_thread_stack_limit")
+      (label ".Lwin_thread_stack_fallback") (mov-rr 0 10)
+      (label ".Lwin_thread_stack_limit")
+      (add-ri 0 65536) (mov-mr 15 504 0)
+      ;; An actor already runs Alien code when C reenters, so preserve its catch chain.
+      (mov-mi64 15 70072 1)
+      (xa-be-x64-win-thread-registry sa-p t)
+      (mov-rm 12 15 16) (mov-rm 13 15 24)
+      (xor-rr32 5 5) (mov-ri 3 7) (mov-ri 14 7)
+      (mov-rm 7 15 74016) (mov-rm 0 15 74008) (call-r 0)
+      (xa-be-x64-win-thread-registry sa-p nil)
+      (xa-be-x64-win64-restore-xmms 6) (xor-rr32 0 0)
+      (add-ri 4 216) (pop 15) (pop 14) (pop 13) (pop 12) (pop 6) (pop 7) (pop 5) (pop 3) (ret))))
 
 ;; Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical.
 (def xa-be-x64-tramp-err-ret-onto (ret-ty on-err acc)
