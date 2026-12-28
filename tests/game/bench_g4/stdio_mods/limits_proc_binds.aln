@@ -1,0 +1,40 @@
+;;; tests/game/bench_g4/stdio_mods/limits_proc_binds.aln -- Refusals of a bind-mounted limits or fdinfo file.
+
+(module bench_g4.stdio_mods.limits_proc_binds
+  (export bind-limits-refuses bind-fdinfo-refuses)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx chk has-text work))
+  (import bench_g4.stdio_mods.limits_proc_run :only (run-redir))
+
+  ;; Verify compiled bench_g4 --help fails closed (exit 1, 0 stdout bytes, output unchanged) when /proc/self/limits is
+  ;; bind-mounted to content.
+  (def bind-limits-refuses ((c Ctx) (unshare str) (elf str) (label str) (content str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((lim (work c "bad.limits"))
+           (out (work c "badlim.out"))
+           (_prep (progn (write-file lim content) (write-file out "keep")))
+           (r (run-redir c
+                (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" || exit 91; "
+                     "exec \"$2\" --help >>\"$3\"' _ \"$2\" \"$3\" \"$4\"")
+                (list unshare lim elf out))))
+      (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "")
+                     (has-text (at r 2) "[FAIL] bench_g4: ")
+                     (has-text (at r 2) "/proc/self/limits"))
+                (cat label ": rc=" (str (at r 0)) " " (at r 1) (at r 2)))
+           (chk (equal (read-file out) "keep") (cat label ": modified output")))))
+
+  ;; Verify compiled bench_g4 --help fails closed (exit 1, 0 stdout bytes, output unchanged) when /proc/self/fdinfo/1 is
+  ;; bind-mounted to info on an append-opened stdout file with initial content init under prlimit --fsize=fsize.
+  (def bind-fdinfo-refuses ((c Ctx) (unshare str) (elf str) (label str) (info str) (fsize str) (init str))
+      -> bool (!io !fs !fs-ro !exec)
+    (let* ((dir (work c "bad-fdinfo"))
+           (out (work c "badfd.out"))
+           (_prep (progn (sh/mkdir-p dir) (write-file (cat dir "/1") info) (write-file out init)))
+           (r (run-redir c
+                (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/fdinfo\" || exit 91; "
+                     "exec prlimit --fsize=\"$2\" \"$3\" --help >>\"$4\"' _ \"$2\" \"$3\" \"$4\" \"$5\"")
+                (list unshare dir fsize elf out))))
+      (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "")
+                     (has-text (at r 2) "[FAIL] bench_g4: ")
+                     (has-text (at r 2) "/proc/self/fdinfo"))
+                (cat label ": rc=" (str (at r 0)) " " (at r 1) (at r 2)))
+           (chk (equal (read-file out) init) (cat label ": modified output"))))))

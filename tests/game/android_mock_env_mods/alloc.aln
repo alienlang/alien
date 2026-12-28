@@ -1,0 +1,66 @@
+;;; tests/game/android_mock_env_mods/alloc.aln -- Allocation of the mock JNIEnv block, its function table and mock arrays.
+
+(module android_mock_env_mods.alloc
+  (import android_mock_env_mods.words :only (armed? arr-data bump! wd wd!))
+  (export mock-new-byte-array mk-env free-allocs mk-mock-arr)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-callback "jni_test_callback" ((i i64)) -> c-ptr)
+
+  ;; Allocates a tracked zeroed byte array of l bytes, or records a fault for a negative length
+  ;; or past 32 live arrays. An armed call at +312 returns null the way an out-of-memory JVM does.
+  (def mock-new-byte-array ((env int) (l i64)) -> int !ffi
+    (cond
+      ((armed? env 312) 0)
+      ((or (fx< l 0) (fx>= (wd env 8) 32)) (progn (bump! env 24) 0))
+      (t
+       (let ((a (c-calloc 1 16)))
+         (if (= a 0)
+           (progn (bump! env 24) 0)
+           (let ((data (c-calloc (if (fx> l 0) l 1) 1)))
+             (if (= data 0)
+               (progn (c-free a) (bump! env 24) 0)
+               (progn
+                 (ffi-write-i32 a 0 l)
+                 (ffi-write-ptr a 8 data)
+                 (ffi-write-ptr env (fx+ 32 (fx* 8 (wd env 8))) a)
+                 (bump! env 8)
+                 a))))))))
+
+  ;; Point one JNI table slot at callback i of the linker-filled table.
+  (def- set-slot! ((table int) (slot i64) (i i64)) -> i64 !ffi
+    (progn (ffi-write-ptr table (fx* slot 8) (c-callback i)) 0))
+
+  ;; Builds a zeroed JNIEnv block whose 229-slot table holds the mock callbacks, or null on allocation failure.
+  ;; The JNI specification fixes the slot numbers.
+  (def mk-env () -> int !ffi
+    (let ((env (c-calloc 1 2168)))
+      (if (= env 0)
+        0
+        (let ((table (ffi-ptr-add env 336)))
+          (ffi-write-ptr env 0 table)
+          (set-slot! table 17 0)
+          (set-slot! table 171 1)
+          (set-slot! table 176 2)
+          (set-slot! table 200 3)
+          (set-slot! table 208 4)
+          (set-slot! table 210 5)
+          (set-slot! table 228 6)
+          env))))
+
+  ;; Frees every tracked NewByteArray result from slot i on, then resets the live count.
+  (def free-allocs ((env int) (i i64)) -> i64 !ffi
+    (if (fx>= i (wd env 8))
+      (wd! env 8 0)
+      (let ((a (ffi-read-ptr env (fx+ 32 (fx* 8 i)))))
+        (c-free (arr-data a))
+        (c-free a)
+        (free-allocs env (fx+ i 1)))))
+
+  ;; Build MockByteArray/MockShortArray struct (16 B: int32 len at +0, ptr data at +8).
+  (def mk-mock-arr ((n i64) (buf int)) -> int !ffi
+    (if (and (fx> n 0) (= buf 0))
+      0
+      (let ((a (c-calloc 1 16)))
+        (if (= a 0) 0 (progn (ffi-write-i32 a 0 n) (ffi-write-ptr a 8 buf) a))))))
