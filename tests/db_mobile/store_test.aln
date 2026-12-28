@@ -8,20 +8,43 @@
 (import db_mobile.segment :as sg)
 (import db_mobile.store :as st)
 
-;; Match the expected shape and fail the test for every other result.
-(defmacro expect (pattern value body)
-  `(match ,value (,pattern ,body) (_ nil)))
+;; Result of a storage call that returns the simulator state it left behind on failure too.
+(type (FsRes a) (res/Result a (pair st/SimFs st/StoreErr)))
+
+;; Run (binder result), (:let name value) and (:check test) rows in order, then body. A binder is a name for the Ok
+;; value or a whole Result pattern. The first mismatch or failed check gives nil. A malformed row stops the build.
+(defmacro steps (rows body)
+  (let* ((row (car rows)) (head (car row)) (n (len row)) (tag (and (symbolp head) (equal (sub (str head) 0 1) ":")))
+         (tail (if (null (cdr rows)) body `(steps ,(cdr rows) ,body))))
+    (cond ((and (equal head ':let) (fx= n 3)) `(let ((,(nth 1 row) ,(nth 2 row))) ,tail))
+          ((and (equal head ':check) (fx= n 2)) `(and ,(nth 1 row) ,tail))
+          ((or tag (not (fx= n 2))) (error (cat "steps: malformed row " (str head))))
+          (t `(match ,(nth 1 row) (,(if (pairp head) head `(res/Ok ,head)) ,tail) (_ nil))))))
 
 ;; Fail-closed assertion helper.
 (def- chk ((_name str) (ok bool)) -> bool ok)
 
-;; Extract StoreErr code (0 when Ok).
-(def- (err-code a) ((r (res/Result a st/StoreErr))) -> i64
-  (match r ((res/Ok _) 0) ((res/Err e) (st/store-err-code e))))
+;; True iff f gives want for every row of a table. An empty table fails.
+(def- (all= a b) ((f (fn (a) b)) (want b) (rows (list a))) -> bool
+  (and (pairp rows) (equal (f (car rows)) want) (or (null (cdr rows)) (all= f want (cdr rows)))))
 
-;; Extract StoreErr code from pair-error Result (0 when Ok).
-(def- (perr-code a b) ((r (res/Result a (pair b st/StoreErr)))) -> i64
-  (match r ((res/Ok _) 0) ((res/Err pr) (st/store-err-code (cdr pr)))))
+;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
+(def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
+  (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
+
+;; True iff r failed with exactly this StoreErr code (0 means it succeeded).
+(def- (err= a) ((r (res/Result a st/StoreErr)) (code i64)) -> bool
+  (fx= code (match r ((res/Ok _) 0) ((res/Err e) (st/store-err-code e)))))
+
+;; err= for the calls that return state beside the error.
+(def- (perr= a b) ((r (res/Result a (pair b st/StoreErr))) (code i64)) -> bool
+  (fx= code (match r ((res/Ok _) 0) ((res/Err pr) (st/store-err-code (cdr pr))))))
+
+;; The state left by a call that must fail with exactly this code, as the Ok value that a steps row binds.
+(def- (fails a b) ((r (res/Result a (pair b st/StoreErr))) (code i64)) -> (res/Result b i64)
+  (match r
+    ((res/Err pr) (if (fx= (st/store-err-code (cdr pr)) code) (res/Ok (car pr)) (res/Err (st/store-err-code (cdr pr)))))
+    ((res/Ok _) (res/Err 0))))
 
 ;; Build a string repeating byte ch n times (100% tail-recursive).
 (def- rep-b ((ch i64) (n i64) (sb !strbuf)) -> str
@@ -32,48 +55,44 @@
   (if (fx<= n 0) (strbuf-to-str sb) (rep-s pat (fx- n 1) (strbuf-push-str! sb pat))))
 
 ;; Set one byte at idx in s to val.
-(def- set-b ((s str) (idx i64) (val i64)) -> str
-  (cat (sub s 0 idx) (cat (bytes-byte val) (sub s (fx+ idx 1) (len s)))))
+(def- set-b ((s str) (idx i64) (val i64)) -> str (cat (sub s 0 idx) (bytes-byte val) (sub s (fx+ idx 1) (len s))))
 
 ;; Reseal trailing 4-byte CRC32C on a binary buffer.
 (def- reseal ((b str)) -> str
-  (let* ((n (len b))
-         (crc (bytes-crc32c b 0 (fx- n 4)))
-         ((sb !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new n) (sub b 0 (fx- n 4))) crc)))
-    (strbuf-to-str sb)))
+  (let ((body (sub b 0 (fx- (len b) 4)))) (cat body (bytes-u32 (bytes-crc32c body 0 (len body))))))
+
+;; Set one byte of a sealed record and repair its CRC, so only the field checks can refuse it.
+(def- patch ((b str) (idx i64) (val i64)) -> str (reseal (set-b b idx val)))
 
 ;; Unwrap Ok str or "".
-(def- ok-str ((r (res/Result str st/StoreErr))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
+(def- (ok-str e) ((r (res/Result str e))) -> str (res/result-unwrap-or r ""))
+
+;; First edition id of the fixtures.
+(def- ed1 () -> str "0123456789abcdef")
+
+;; Second edition id of the fixtures.
+(def- ed2 () -> str "fedcba9876543210")
 
 ;; Build a real valid 64 KiB ADMN manifest slot with generation g, durability (mode, cls), and heap budget hb.
 (def- mk-slot ((g i64) (mode i64) (cls i64) (hb i64)) -> str
-  (let* ((fp (rep-b 17 32 (strbuf-new 32)))
-         (gs (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 84 1 0 0 0)))
-         (ls (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)))
-         (m (sg/make-manifest g mode cls hb fp 1 0 0 1 nil gs ls)))
-    (match (sg/admn-encode m) ((res/Ok b) b) ((res/Err _) ""))))
-
-;; Build a real ADML v1 log-1 header (36 bytes).
-(def- mk-log1 () -> str (match (lg/adml-header-encode 1 "SALT0001" 1) ((res/Ok b) b) ((res/Err _) "")))
+  (let ((gs (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 84 1 0 0 0)))
+        (ls (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
+    (ok-str (sg/admn-encode (sg/make-manifest g mode cls hb (rep-b 17 32 (strbuf-new 32)) 1 0 0 1 nil gs ls)))))
 
 ;; Build a real ADMS v1 genesis segment (84 bytes).
 (def- mk-gen () -> str
-  (let ((fp (rep-b 17 32 (strbuf-new 32))))
-    (match (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-GENESIS) fp 1 0 0 0 0 0) "")
-      ((res/Ok b) b) ((res/Err _) ""))))
+  (ok-str (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-GENESIS) (rep-b 17 32 (strbuf-new 32)) 1 0 0 0 0 0) "")))
 
-;; Check both accepting and rejecting inputs with the same string validator.
-(def- valid-cases-p ((valid (fn (str) bool)) (cases (list str)) (want bool)) -> bool
-  (or (null cases)
-      (and (equal (funcall valid (car cases)) want)
-           (valid-cases-p valid (cdr cases) want))))
+;; Encoded .created record of edition ed of name nm.
+(def- created ((nm str) (ed str) (mode i64) (cls i64)) -> str
+  (ok-str (st/admk-encode (st/make-creationrec mode cls 1048576 ed nm))))
 
-;; Check every StoreErr constructor against its public integer code.
-(def- store-codes-p ((cases (list (pair st/StoreErr i64)))) -> bool
-  (or (null cases)
-      (let ((row (car cases)))
-        (and (fx= (st/store-err-code (car row)) (cdr row))
-             (store-codes-p (cdr cases))))))
+;; Encoded .stable record of the same creation.
+(def- stable ((nm str) (ed str) (mode i64) (cls i64)) -> str
+  (ok-str (st/admt-encode (st/make-creationrec mode cls 1048576 ed nm))))
+
+;; Encoded .destroying record of edition ed of name nm.
+(def- destroying ((nm str) (ed str) (mode i64) (cls i64)) -> str (ok-str (st/admd-encode (st/make-destroyrec mode cls ed nm))))
 
 ;; Group 1: all 10 StoreErr codes/messages and edition/name/boot/engine-file validators.
 (def- g-errors-validators () -> bool
@@ -82,131 +101,113 @@
         (ok128 (rep-b 97 128 (strbuf-new 128)))
         (bad129 (rep-b 97 129 (strbuf-new 129))))
     (and (chk "all 10 StoreErr codes and non-empty constant messages"
-              (and (store-codes-p (list (cons (st/StoreBadArg) 1) (cons (st/StoreBadRecord) 2)
-                                        (cons (st/StoreNotFound) 3) (cons (st/StoreExists) 4)
-                                        (cons (st/StoreBusy) 5) (cons (st/StoreCorrupt) 6)
-                                        (cons (st/StorePersistFailed) 7) (cons (st/StoreDurabilityUnavailable) 8)
-                                        (cons (st/StoreDurabilityDegraded) 9) (cons (st/StoreQuotaFull) 10)))
+              (and (all= (lambda ((row (pair st/StoreErr i64))) -> bool (fx= (st/store-err-code (car row)) (cdr row))) t
+                     (list (cons (st/StoreBadArg) 1) (cons (st/StoreBadRecord) 2) (cons (st/StoreNotFound) 3)
+                           (cons (st/StoreExists) 4) (cons (st/StoreBusy) 5) (cons (st/StoreCorrupt) 6)
+                           (cons (st/StorePersistFailed) 7) (cons (st/StoreDurabilityUnavailable) 8)
+                           (cons (st/StoreDurabilityDegraded) 9) (cons (st/StoreQuotaFull) 10)))
                    (fx> (len (st/store-err-msg (st/StorePersistFailed))) 5)))
          (chk "edition-id and edition-dir validation"
               (and (st/edition-id-valid-p "0123456789abcdef")
-                   (valid-cases-p st/edition-id-valid-p (list "0123456789abcdeF" "0123456789abcde" "0123456789abcdef0") nil)
+                   (all= st/edition-id-valid-p nil (list "0123456789abcdeF" "0123456789abcde" "0123456789abcdef0"))
                    (st/edition-dir-valid-p "ed-0123456789abcdef")
-                   (valid-cases-p st/edition-dir-valid-p (list "ex-0123456789abcdef" "ed-0123456789abcde") nil)))
+                   (all= st/edition-dir-valid-p nil (list "ex-0123456789abcdef" "ed-0123456789abcde"))))
          (chk "enc-name-valid-p boundaries (+lower, <=120 decoded / <=240 encoded)"
-              (and (valid-cases-p st/enc-name-valid-p (list "app_+db_1-2" ok120) t)
-                   (valid-cases-p st/enc-name-valid-p (list "" "App" "a+" "+1" "+A" bad121
-                                                         (rep-b 97 121 (strbuf-new 121))) nil)))
+              (and (all= st/enc-name-valid-p t (list "app_+db_1-2" ok120))
+                   (all= st/enc-name-valid-p nil
+                     (list "" "App" "a+" "+1" "+A" bad121 (rep-b 97 121 (strbuf-new 121))))))
          (chk "boot-id-valid-p and engine-file-name-p"
-              (and (valid-cases-p st/boot-id-valid-p (list "boot-1.2_3:A" ok128) t)
-                   (valid-cases-p st/boot-id-valid-p (list "" bad129 "a/b" "a b" "unknown" "." ".." "UNKNOWN" "Unknown") nil)
-                   (fx= (err-code (st/intent-failed-filename t "unknown")) 1)
-                   (fx= (err-code (st/intent-failed-filename t "..")) 1)
-                   (valid-cases-p st/engine-file-name-p (list "manifest.0" "manifest.1" "genesis.adms" "log-1.adml" "seg-1-0.adms") t)
-                   (valid-cases-p st/engine-file-name-p (list ".created" ".stable" ".destroying" "other.txt") nil))))))
+              (and (all= st/boot-id-valid-p t (list "boot-1.2_3:A" ok128))
+                   (all= st/boot-id-valid-p nil
+                     (list "" bad129 "a/b" "a b" "unknown" "." ".." "UNKNOWN" "Unknown"))
+                   (err= (st/intent-failed-filename t "unknown") 1) (err= (st/intent-failed-filename t "..") 1)
+                   (all= st/engine-file-name-p t
+                     (list "manifest.0" "manifest.1" "genesis.adms" "log-1.adml" "seg-1-0.adms"))
+                   (all= st/engine-file-name-p nil (list ".created" ".stable" ".destroying" "other.txt")))))))
 
 ;; Zero the eight little-endian heap-budget bytes of a creation record, starting at off.
 (def- zero-heap-budget ((b str) (off i64)) -> str
   (if (fx>= off 20) b (zero-heap-budget (set-b b off 0) (fx+ off 1))))
 
+;; True iff dec accepts b, but rejects it with any single byte changed, cut to any shorter prefix, or extended.
+(def- only-exact-p ((dec (fn (str) bool)) (b str)) -> bool
+  (and (dec b) (not (dec (cat b "x"))) (all-tampers-rejected-p dec b 0)))
+
 ;; True iff dec rejects b with any single byte changed at or after i, and every shorter prefix of b.
 (def- all-tampers-rejected-p ((dec (fn (str) bool)) (b str) (i i64)) -> bool
   (or (fx>= i (len b))
-      (and (not (funcall dec (set-b b i (fxxor (char-code-at b i) 32)))) (not (funcall dec (sub b 0 i)))
+      (and (not (dec (set-b b i (fxxor (char-code-at b i) 32)))) (not (dec (sub b 0 i)))
            (all-tampers-rejected-p dec b (fx+ i 1)))))
 
 ;; Group 2: ADMK / ADMT / ADMD / ADMF binary codecs (incl. name checks & boot-known=0/bl>0), bare .intent-failed-.
 (def- g-records () -> bool
-  (let* ((ed "0123456789abcdef") (ed2 "fedcba9876543210") (nm "my_+db")
+  (let* ((ed (ed1)) (nm "my_+db")
          (cre (st/make-creationrec (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 4194304 ed nm))
          (b-mk (ok-str (st/admk-encode cre)))
          (b-mt (ok-str (st/admt-encode cre)))
          (b-md (ok-str (st/admd-encode (st/make-destroyrec (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) ed nm))))
          (b-mf-k (ok-str (st/admf-encode (st/make-writefailedrec t "boot-1" ed nm))))
          (b-mf-u (ok-str (st/admf-encode (st/make-writefailedrec nil "" ed nm))))
-         ;; Resealed ADMF with boot-known=0 and non-zero boot-len (copied from b-mf-k with byte 8 cleared to 0):
-         (b-mf-bad0 (reseal (set-b b-mf-k 8 0))))
+         ;; Whether each decoder accepts (0) or refuses (2) a buffer for the right owner.
+         (admk2 (lambda ((b str)) -> bool (err= (st/admk-decode b ed nm) 2)))
+         (admt2 (lambda ((b str)) -> bool (err= (st/admt-decode b ed nm) 2)))
+         (admd2 (lambda ((b str)) -> bool (err= (st/admd-decode b ed nm) 2)))
+         (admf2 (lambda ((b str)) -> bool (err= (st/admf-decode b ed nm) 2)))
+         (k? (lambda ((b str)) -> bool (not (null (st/dec-creation-rec nil b ed nm))))))
     (and (chk "ADMK/ADMT round-trip, cross-magic, padding/CRC/ed/name tamper checks"
-              (and (fx= (err-code (st/admk-decode b-mk ed nm)) 0)
-                   (fx= (err-code (st/admt-decode b-mt ed nm)) 0)
-                   (fx= (err-code (st/admk-decode b-mt ed nm)) 2)
-                   (fx= (err-code (st/admk-decode b-mk ed2 nm)) 2)
-                   (fx= (err-code (st/admk-decode b-mk ed "other")) 2)
-                   (fx= (err-code (st/admk-decode (set-b b-mk 8 1) ed nm)) 2)
-                   (fx= (err-code (st/admk-decode (reseal (set-b b-mk 10 1)) ed nm)) 2)
-                   (fx= (err-code (st/admk-decode (reseal (set-b b-mk 4 2)) ed nm)) 2)
-                   (fx= (err-code (st/admk-decode (sub b-mk 0 20) ed nm)) 2)
-                   (fx= (err-code (st/admk-encode (st/make-creationrec 2 0 100 ed nm))) 1)
-                   (fx= (err-code (st/admk-encode (st/make-creationrec 2 2 0 ed nm))) 1)))
+              (and (err= (st/admk-decode b-mk ed nm) 0) (err= (st/admt-decode b-mt ed nm) 0)
+                   (all= admk2 t (list b-mt (set-b b-mk 8 1) (patch b-mk 10 1) (patch b-mk 4 2) (sub b-mk 0 20)))
+                   (err= (st/admk-decode b-mk (ed2) nm) 2) (err= (st/admk-decode b-mk ed "other") 2)
+                   (err= (st/admk-encode (st/make-creationrec 2 0 100 ed nm)) 1)
+                   (err= (st/admk-encode (st/make-creationrec 2 2 0 ed nm)) 1)))
+         ;; The third ADMF buffer has boot-known=0 but keeps its non-zero boot-len.
          (chk "ADMD and ADMF round-trips, wrong-name/wrong-ed, boot-known=0 with bl>0 rejections"
-              (and (fx= (err-code (st/admd-decode b-md ed nm)) 0)
-                   (fx= (err-code (st/admd-decode (reseal (set-b b-md 10 1)) ed nm)) 2)
-                   (fx= (err-code (st/admd-decode b-md ed2 nm)) 2)
-                   (fx= (err-code (st/admd-decode b-md ed "other")) 2)
-                   (fx= (err-code (st/admf-decode b-mf-k ed nm)) 0)
-                   (fx= (err-code (st/admf-decode b-mf-u ed nm)) 0)
-                   (fx= (err-code (st/admf-decode b-mf-k ed2 nm)) 2)
-                   (fx= (err-code (st/admf-decode b-mf-k ed "other")) 2)
-                   (fx= (err-code (st/admf-decode b-mf-bad0 ed nm)) 2)
-                   (fx= (err-code (st/admf-decode (reseal (set-b b-mf-k 9 1)) ed nm)) 2)
-                   (fx= (err-code (st/admf-decode (reseal (set-b b-mf-k 8 2)) ed nm)) 2)
-                   (fx= (err-code (st/admf-encode (st/make-writefailedrec t "" ed nm))) 1)
-                   (fx= (err-code (st/admf-encode (st/make-writefailedrec nil "x" ed nm))) 1)))
+              (and (err= (st/admd-decode b-md ed nm) 0) (admd2 (patch b-md 10 1))
+                   (err= (st/admd-decode b-md (ed2) nm) 2) (err= (st/admd-decode b-md ed "other") 2)
+                   (err= (st/admf-decode b-mf-k ed nm) 0) (err= (st/admf-decode b-mf-u ed nm) 0)
+                   (err= (st/admf-decode b-mf-k (ed2) nm) 2) (err= (st/admf-decode b-mf-k ed "other") 2)
+                   (all= admf2 t (list (patch b-mf-k 9 1) (patch b-mf-k 8 2) (patch b-mf-k 8 0)))
+                   (err= (st/admf-encode (st/make-writefailedrec t "" ed nm)) 1)
+                   (err= (st/admf-encode (st/make-writefailedrec nil "x" ed nm)) 1)))
          (chk "nil-returning codec cores accept originals and reject every byte change, truncation, and extra byte"
-              (let ((k? (lambda ((b str)) -> bool (not (null (st/dec-creation-rec nil b ed nm)))))
-                    (d? (lambda ((b str)) -> bool (not (null (st/dec-destroy-rec b ed nm)))))
-                    (f? (lambda ((b str)) -> bool (not (null (st/dec-failed-rec b ed nm))))))
-                (and (funcall k? b-mk) (funcall d? b-md) (funcall f? b-mf-k) (funcall f? b-mf-u)
-                     (all-tampers-rejected-p k? b-mk 0) (all-tampers-rejected-p d? b-md 0)
-                     (all-tampers-rejected-p f? b-mf-k 0) (all-tampers-rejected-p f? b-mf-u 0)
-                     (not (funcall k? (cat b-mk "x"))) (not (funcall d? (cat b-md "x")))
-                     (not (funcall f? (cat b-mf-k "x")))
+              (let ((f? (lambda ((b str)) -> bool (not (null (st/dec-failed-rec b ed nm))))))
+                (and (only-exact-p k? b-mk) (only-exact-p f? b-mf-k) (only-exact-p f? b-mf-u)
+                     (only-exact-p (lambda ((b str)) -> bool (not (null (st/dec-destroy-rec b ed nm)))) b-md)
                      (null (st/enc-creation-rec nil (st/make-creationrec 2 2 0 ed nm)))
                      (null (st/enc-destroy-rec (st/make-destroyrec 9 9 ed nm)))
                      (null (st/enc-failed-rec (st/make-writefailedrec t "" ed nm)))
                      (null (st/intent-failed-name t "..")))))
          ;; Resealed records have a valid CRC, so only the field checks can refuse them.
          (chk "resealed ADMK/ADMT zero heap budget and ADMK/ADMT/ADMD invalid durability are rejected"
-              (and (fx= (err-code (st/admk-decode (reseal b-mk) ed nm)) 0)
-                   (fx= (err-code (st/admk-decode (reseal (zero-heap-budget b-mk 12)) ed nm)) 2)
-                   (fx= (err-code (st/admt-decode (reseal (zero-heap-budget b-mt 12)) ed nm)) 2)
-                   (fx= (err-code (st/admt-encode (st/make-creationrec 2 2 0 ed nm))) 1)
-                   (null (st/dec-creation-rec nil (reseal (set-b b-mk 8 0)) ed nm))
-                   (null (st/dec-creation-rec nil (reseal (set-b b-mk 8 9)) ed nm))
-                   (null (st/dec-creation-rec nil (reseal (set-b b-mk 9 0)) ed nm))
-                   (null (st/dec-creation-rec nil (reseal (set-b b-mk 9 9)) ed nm))
-                   (null (st/dec-creation-rec t (reseal (set-b b-mt 9 9)) ed nm))
-                   (null (st/dec-creation-rec t b-mk ed nm))
-                   (fx= (err-code (st/admd-decode (reseal (set-b b-md 8 0)) ed nm)) 2)
-                   (fx= (err-code (st/admd-decode (reseal (set-b b-md 9 9)) ed nm)) 2)
-                   (fx= (err-code (st/admd-encode (st/make-destroyrec 0 (sg/DUR-CLASS-TERM) ed nm))) 1)))
+              (and (err= (st/admk-decode (reseal b-mk) ed nm) 0)
+                   (admk2 (reseal (zero-heap-budget b-mk 12))) (admt2 (reseal (zero-heap-budget b-mt 12)))
+                   (err= (st/admt-encode (st/make-creationrec 2 2 0 ed nm)) 1)
+                   (all= k? nil (list (patch b-mk 8 0) (patch b-mk 8 9) (patch b-mk 9 0) (patch b-mk 9 9)))
+                   (null (st/dec-creation-rec t (patch b-mt 9 9) ed nm)) (null (st/dec-creation-rec t b-mk ed nm))
+                   (all= admd2 t (list (patch b-md 8 0) (patch b-md 9 9)))
+                   (err= (st/admd-encode (st/make-destroyrec 0 (sg/DUR-CLASS-TERM) ed nm)) 1)))
          (chk "nonzero padding is rejected even with a repaired CRC"
-              (and (fx= (err-code (st/admk-decode (reseal (set-b b-mk 11 1)) ed nm)) 2)
-                   (fx= (err-code (st/admt-decode (reseal (set-b b-mt 11 1)) ed nm)) 2)
-                   (fx= (err-code (st/admd-decode (reseal (set-b b-md 11 1)) ed nm)) 2)
-                   (fx= (err-code (st/admf-decode (reseal (set-b b-mf-k 10 1)) ed nm)) 2)))
+              (and (admk2 (patch b-mk 11 1)) (admt2 (patch b-mt 11 1)) (admd2 (patch b-md 11 1))
+                   (admf2 (patch b-mf-k 10 1))))
          (chk "intent-failed-filename and intent-failed-active-p (incl. bare .intent-failed- fail-closed)"
               (and (equal (ok-str (st/intent-failed-filename t "boot-1")) ".intent-failed-boot-1")
                    (equal (ok-str (st/intent-failed-filename nil "")) ".intent-failed-unknown")
-                   (fx= (err-code (st/intent-failed-filename t "bad/id")) 1)
-                   (st/intent-failed-active-p ".intent-failed-" t "boot-1")
-                   (st/intent-failed-active-p ".intent-failed-boot-1" t "boot-1")
-                   (st/intent-failed-active-p ".intent-failed-unknown" t "boot-1")
+                   (err= (st/intent-failed-filename t "bad/id") 1)
+                   (all= (lambda ((f str)) -> bool (st/intent-failed-active-p f t "boot-1")) t
+                     (list ".intent-failed-" ".intent-failed-boot-1" ".intent-failed-unknown"))
                    (st/intent-failed-active-p ".intent-failed-boot-1" nil "")
                    (not (st/intent-failed-active-p ".intent-failed-boot-1" t "boot-2"))
                    (not (st/intent-failed-active-p ".write-failed" t "boot-1"))))
          (chk "write-failed-quarantined-p rules across absent/unreadable/invalid/unknown/same-boot/other-boot"
               (and (not (st/write-failed-quarantined-p (st/ReadAbsent) ed nm t "boot-1"))
-                   (st/write-failed-quarantined-p (st/ReadUnreadable) ed nm t "boot-1")
-                   (st/write-failed-quarantined-p (st/ReadOk "junk") ed nm t "boot-1")
-                   (st/write-failed-quarantined-p (st/ReadOk b-mf-u) ed nm t "boot-1")
-                   (st/write-failed-quarantined-p (st/ReadOk b-mf-k) ed nm t "boot-1")
+                   (all= (lambda ((rv st/ReadVal)) -> bool (st/write-failed-quarantined-p rv ed nm t "boot-1")) t
+                     (list (st/ReadUnreadable) (st/ReadOk "junk") (st/ReadOk b-mf-u) (st/ReadOk b-mf-k)))
                    (st/write-failed-quarantined-p (st/ReadOk b-mf-k) ed nm nil "")
                    (not (st/write-failed-quarantined-p (st/ReadOk b-mf-k) ed nm t "boot-2")))))))
 
-;; Pin the wire bytes at the largest legal owner/boot/heap values and check that matching prefixes are not owners.
+;; Group 8: pin the wire bytes at the largest legal owner/boot/heap values. Matching prefixes are not owners.
 (def- g-record-boundaries () -> bool
-  (let* ((ed "0123456789abcdef") (nm (rep-s "+a" 120 (strbuf-new 240)))
+  (let* ((ed (ed1)) (nm (rep-s "+a" 120 (strbuf-new 240)))
          (bid (rep-s "B:._-0123456789A" 8 (strbuf-new 128))) (hb 1152921504606846975)
          (cre (st/make-creationrec 2 1 hb ed nm))
          (mk (ok-str (st/admk-encode cre))) (mt (ok-str (st/admt-encode cre)))
@@ -215,121 +216,79 @@
          (mu (ok-str (st/admf-encode (st/make-writefailedrec nil "" ed nm))))
          (ver-mode (bytes-u64 1108101562369))
          (nl (cat (bytes-byte 240) (bytes-byte 0)))
-         (cre-body (cat ver-mode (bytes-u64 hb) nl ed nm))
-         (bad-ed (cat "G" (sub ed 1 16))) (bad-nm (cat (sub nm 0 239) "+")))
-    (and (equal mk (cat "ADMK" cre-body (bytes-u32 3682307548)))
-         (equal mt (cat "ADMT" cre-body (bytes-u32 3898550435)))
-         (equal md (cat "ADMD" ver-mode nl ed nm (bytes-u32 3877651941)))
-         (equal mf (cat "ADMF" (bytes-u64 4294967297) nl (bytes-byte 128) (bytes-byte 0) ed nm bid
-                        (bytes-u32 695686210)))
-         (equal mu (cat "ADMF" (bytes-u64 1) nl (bytes-byte 0) (bytes-byte 0) ed nm (bytes-u32 3964796888)))
-         (match (st/admt-decode mt ed nm)
-           ((res/Ok r)
-            (and (fx= (st/creationrec-heap-budget r) hb) (fx= (st/creationrec-mode r) 2)
-                 (fx= (st/creationrec-cls r) 1) (equal (st/creationrec-ed-id r) ed) (equal (st/creationrec-enc-name r) nm)))
-           (_ nil))
-         (match (st/admf-decode mf ed nm)
-           ((res/Ok r)
-            (and (st/writefailedrec-boot-known r) (equal (st/writefailedrec-boot-id r) bid)
-                 (equal (st/writefailedrec-ed-id r) ed) (equal (st/writefailedrec-enc-name r) nm)))
-           (_ nil))
-         (fx= (err-code (st/admk-decode mk (sub ed 0 15) nm)) 2)
-         (fx= (err-code (st/admd-decode md ed (sub nm 0 238))) 2)
-         (fx= (err-code (st/admf-decode mf ed (cat nm "B"))) 2)
-         (fx= (err-code (st/admk-decode (reseal (set-b mk 22 71)) bad-ed nm)) 2)
-         (fx= (err-code (st/admf-decode (reseal (set-b mf 271 43)) ed bad-nm)) 2)
-         (fx= (err-code (st/admf-decode (reseal (set-b mf 11 1)) ed nm)) 2))))
+         (cre-body (cat ver-mode (bytes-u64 hb) nl ed nm)))
+    (steps
+      ((:check (equal mk (cat "ADMK" cre-body (bytes-u32 3682307548))))
+       (:check (equal mt (cat "ADMT" cre-body (bytes-u32 3898550435))))
+       (:check (equal md (cat "ADMD" ver-mode nl ed nm (bytes-u32 3877651941))))
+       (:check (equal mf (cat "ADMF" (bytes-u64 4294967297) nl (bytes-byte 128) (bytes-byte 0) ed nm bid
+                              (bytes-u32 695686210))))
+       (:check (equal mu (cat "ADMF" (bytes-u64 1) nl (bytes-byte 0) (bytes-byte 0) ed nm (bytes-u32 3964796888))))
+       (r (st/admt-decode mt ed nm))
+       (:check (and (fx= (st/creationrec-heap-budget r) hb) (fx= (st/creationrec-mode r) 2)
+                    (fx= (st/creationrec-cls r) 1) (equal (st/creationrec-ed-id r) ed)
+                    (equal (st/creationrec-enc-name r) nm)))
+       (f (st/admf-decode mf ed nm))
+       (:check (and (st/writefailedrec-boot-known f) (equal (st/writefailedrec-boot-id f) bid)
+                    (equal (st/writefailedrec-ed-id f) ed) (equal (st/writefailedrec-enc-name f) nm))))
+      (and (err= (st/admk-decode mk (sub ed 0 15) nm) 2) (err= (st/admd-decode md ed (sub nm 0 238)) 2)
+           (err= (st/admf-decode mf ed (cat nm "B")) 2)
+           (err= (st/admk-decode (patch mk 22 71) (cat "G" (sub ed 1 16)) nm) 2)
+           (err= (st/admf-decode (patch mf 271 43) ed (cat (sub nm 0 239) "+")) 2)
+           (err= (st/admf-decode (patch mf 11 1) ed nm) 2)))))
+
+;; Classify the edition from each row (code destroying created stable slot0 slot1 log1-stat listing).
+(defmacro classify-cases (rows)
+  `(and (fx= (st/ed-state-code (st/classify-edition "0123456789abcdef" "db1" ,@(cdr (car rows)))) ,(car (car rows)))
+        ,(if (null (cdr rows)) t `(classify-cases ,(cdr rows)))))
 
 ;; Compare a successful destroy gate's resolved durability mode and class.
-(def- gate-p ((r (res/Result st/GateSpec st/StoreErr)) (mode i64) (cls i64)) -> bool
-  (expect (res/Ok g) r (and (fx= (st/gatespec-mode g) mode) (fx= (st/gatespec-cls g) cls))))
-
-;; Check the destroy/create/stable/slot0/slot1 record matrix with the supplied log and directory evidence.
-(defmacro classify-cases (ed name rows)
-  (if (null rows)
-    t
-    (let ((r (car rows)))
-      `(and (fx= (st/ed-state-code (st/classify-edition ,ed ,name ,@(cdr r))) ,(car r))
-            (classify-cases ,ed ,name ,(cdr rows))))))
+(def- gate= ((r (res/Result st/GateSpec st/StoreErr)) (mode i64) (cls i64)) -> bool
+  (steps ((g r)) (and (fx= (st/gatespec-mode g) mode) (fx= (st/gatespec-cls g) cls))))
 
 ;; Group 3: edition classifier priority order (all 6 states + evidence of use) and destruction gate resolution.
 (def- g-classify-gate () -> bool
-  (let* ((ed "0123456789abcdef") (nm "db1")
-         (cre (st/make-creationrec 2 2 1048576 ed nm))
-         (cre-none (st/make-creationrec 0 0 1048576 ed nm))
-         (cre-diff (st/make-creationrec 1 1 1048576 ed nm))
-         (b-mk (ok-str (st/admk-encode cre)))
-         (b-mt (ok-str (st/admt-encode cre)))
-         (b-mt-diff (ok-str (st/admt-encode cre-diff)))
-         (b-mk-none (ok-str (st/admk-encode cre-none)))
-         (b-md (ok-str (st/admd-encode (st/make-destroyrec 1 1 ed nm))))
-         (s0-g1 (mk-slot 1 2 2 1048576))
-         (s0-g2 (mk-slot 2 2 2 1048576))
-         (s1-g1 (mk-slot 1 1 1 1048576))
-         (s0-none (mk-slot 1 0 0 1048576))
+  (let* ((mk (st/ReadOk (created "db1" "0123456789abcdef" 2 2))) (mk-none (st/ReadOk (created "db1" "0123456789abcdef" 0 0)))
+         (mt (st/ReadOk (stable "db1" "0123456789abcdef" 2 2))) (mt-diff (st/ReadOk (stable "db1" "0123456789abcdef" 1 1)))
+         (md (st/ReadOk (destroying "db1" "0123456789abcdef" 1 1)))
+         (g2 (mk-slot 2 2 2 1048576))
+         (s0-g1 (st/ReadOk (mk-slot 1 2 2 1048576))) (s0-g2 (st/ReadOk g2))
+         (s1-g1 (st/ReadOk (mk-slot 1 1 1 1048576))) (s0-none (st/ReadOk (mk-slot 1 0 0 1048576)))
          (a (st/ReadAbsent)) (u (st/ReadUnreadable))
-         (st36 (st/StatSize 36)) (st99 (st/StatSize 99))
-         (fl0 (st/ListOk (list "genesis.adms" "log-1.adml" "manifest.0")))
+         (st36 (st/StatSize 36)) (st99 (st/StatSize 99)) (st-a (st/StatAbsent)) (st-u (st/StatUnreadable))
+         (fl0 (st/ListOk (list "genesis.adms" "log-1.adml" "manifest.0"))) (fl-u (st/ListUnreadable))
          (fl-ex (st/ListOk (list "genesis.adms" "log-1.adml" "log-2.adml" "manifest.0"))))
     (and (chk "valid .destroying overrides unreadable metadata/slots/listing (EdDestroying = 1)"
-              (fx= (st/ed-state-code (st/classify-edition ed nm (st/ReadOk b-md) u u u u (st/StatUnreadable)
-                                                          (st/ListUnreadable))) 1))
+              (classify-cases ((1 md u u u u st-u fl-u))))
          (chk "unreadable non-destroying record/slot/stat/listing -> EdUnreadableMeta (2)"
-              (classify-cases ed nm
-                ((2 u a a a a st36 fl0)
-                 (2 a u a a a st36 fl0)
-                 (2 a a a u a st36 fl0)
-                 (2 a a a a a (st/StatUnreadable) fl0)
-                 (2 a a a a a st36 (st/ListUnreadable)))))
+              (classify-cases ((2 u a a a a st36 fl0) (2 a u a a a st36 fl0) (2 a a a u a st36 fl0)
+                               (2 a a a a a st-u fl0) (2 a a a a a st36 fl-u))))
          (chk "stable (3) vs mismatching .created/.stable -> corrupt (5)"
-              (classify-cases ed nm
-                ((3 a (st/ReadOk b-mk) (st/ReadOk b-mt) (st/ReadOk s0-g1) a st36 fl0)
-                 (5 a (st/ReadOk b-mk) (st/ReadOk b-mt-diff) (st/ReadOk s0-g1) a st36 fl0))))
+              (classify-cases ((3 a mk mt s0-g1 a st36 fl0) (5 a mk mt-diff s0-g1 a st36 fl0))))
          (chk "unstable (4) without evidence vs corrupt (5) with each evidence-of-use signal"
-              (classify-cases ed nm
-                ((4 a (st/ReadOk b-mk) a (st/ReadOk s0-g1) a st36 fl0)
-                 (5 a (st/ReadOk b-mk) a (st/ReadOk s0-g2) a st36 fl0)
-                 (5 a (st/ReadOk b-mk) a (st/ReadOk s0-g1) (st/ReadOk s1-g1) st36 fl0)
-                 (5 a (st/ReadOk b-mk) a (st/ReadOk s0-g1) a st99 fl0)
-                 (5 a (st/ReadOk b-mk) a (st/ReadOk s0-g1) a st36 fl-ex))))
+              (classify-cases ((4 a mk a s0-g1 a st36 fl0) (5 a mk a s0-g2 a st36 fl0) (5 a mk a s0-g1 s1-g1 st36 fl0)
+                               (5 a mk a s0-g1 a st99 fl0) (5 a mk a s0-g1 a st36 fl-ex))))
          (chk "garbage (6) without valid records/evidence vs corrupt (5) with slot0 gen 2"
-              (classify-cases ed nm
-                ((6 a a a (st/ReadOk s0-g1) a st36 fl0)
-                 (5 a a a (st/ReadOk s0-g2) a st36 fl0))))
+              (classify-cases ((6 a a a s0-g1 a st36 fl0) (5 a a a s0-g2 a st36 fl0))))
          (chk "a valid row segment alone is evidence of use (EdCorrupt = 5)"
-              (fx= (st/ed-state-code (st/classify-edition ed nm a a a a a (st/StatAbsent)
-                                                          (st/ListOk (list "seg-1-0.adms")))) 5))
+              (classify-cases ((5 a a a a a st-a (st/ListOk (list "seg-1-0.adms"))))))
          (chk "a valid .stable alone is corrupt (5), not garbage"
-              (fx= (st/ed-state-code (st/classify-edition ed nm a a (st/ReadOk b-mt) a a (st/StatAbsent)
-                                                          (st/ListOk nil))) 5))
+              (classify-cases ((5 a a mt a a st-a (st/ListOk nil)))))
          (chk "matching records beat evidence of use, but unreadable metadata beats matching records"
-              (and (fx= (st/ed-state-code (st/classify-edition ed nm a (st/ReadOk b-mk) (st/ReadOk b-mt)
-                                                               (st/ReadOk s0-g2) (st/ReadOk s1-g1) st99 fl-ex)) 3)
-                   (fx= (st/ed-state-code (st/classify-edition ed nm a (st/ReadOk b-mk) (st/ReadOk b-mt)
-                                                               a u st99 fl-ex)) 2)))
+              (classify-cases ((3 a mk mt s0-g2 s1-g1 st99 fl-ex) (2 a mk mt a u st99 fl-ex))))
          (chk "invalid slot CRC and noncanonical or out-of-range log names are not evidence"
-              (let ((bad-slot (st/ReadOk (set-b s0-g2 100 1)))
-                    (bad-files (st/ListOk (list "log-01.adml" "log-1:2.adml" "log-1152921504606846976.adml"
-                                                "seg-1-00.adms")))
-                    (edge-file (st/ListOk (list "log-1152921504606846975.adml"))))
-                (and (fx= (st/ed-state-code (st/classify-edition ed nm a (st/ReadOk b-mk) a bad-slot a st36 bad-files)) 4)
-                     (fx= (st/ed-state-code (st/classify-edition ed nm a a a a a st36 edge-file)) 5))))
+              (let ((bad-files (st/ListOk (list "log-01.adml" "log-1:2.adml" "log-1152921504606846976.adml"
+                                                "seg-1-00.adms"))))
+                (classify-cases ((4 a mk a (st/ReadOk (set-b g2 100 1)) a st36 bad-files)
+                                 (5 a a a a a st36 (st/ListOk (list "log-1152921504606846975.adml")))))))
          (chk "destroy-gate-class: valid/unreadable .destroying, S9 fallback, strengthening, unreadable slot"
-              (let ((g-dest (st/destroy-gate-class ed nm 1 2 (st/ReadOk b-md) u u u u))
-                    (g-unr (st/destroy-gate-class ed nm 2 2 u a a a a))
-                    (g-s9-none (st/destroy-gate-class ed nm 1 2 a (st/ReadOk b-mk-none) a a a))
-                    (g-s9-fb (st/destroy-gate-class ed nm 1 2 a (st/ReadOk b-mk) a a a))
-                    (g-str (st/destroy-gate-class ed nm 2 2 a (st/ReadOk b-mk-none) a (st/ReadOk s0-none)
-                                                  (st/ReadOk s1-g1)))
-                    (g-su-ok (st/destroy-gate-class ed nm 1 2 a (st/ReadOk b-mk) a u a))
-                    (g-su-hi (st/destroy-gate-class ed nm 1 2 a a a u a)))
-                (and (gate-p g-dest 1 1)
-                     (fx= (err-code g-unr) 7)
-                     (gate-p g-s9-none 0 0)
-                     (gate-p g-s9-fb 2 1)
-                     (gate-p g-str 1 1)
-                     (gate-p g-su-ok 2 2)
-                     (gate-p g-su-hi 2 2)))))))
+              (and (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 1 2 md u u u u) 1 1)
+                   (err= (st/destroy-gate-class "0123456789abcdef" "db1" 2 2 u a a a a) 7)
+                   (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 1 2 a mk-none a a a) 0 0)
+                   (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 1 2 a mk a a a) 2 1)
+                   (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 2 2 a mk-none a s0-none s1-g1) 1 1)
+                   (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 1 2 a mk a u a) 2 2)
+                   (gate= (st/destroy-gate-class "0123456789abcdef" "db1" 1 2 a a a u a) 2 2))))))
 
 ;; Fill a QuarReg with n distinct keys k0..k(n-1) (100% tail-recursive).
 (def- fill-quar ((q st/QuarReg) (i i64) (n i64)) -> st/QuarReg
@@ -349,472 +308,308 @@
   (let* ((q64 (fill-quar (st/quar-empty) 0 64))
          (q65 (st/quar-mark q64 "overflow-key"))
          (hc16 (fill-hcache (st/hcache-empty (sg/DUR-MODE-FULL)) 0 16))
-         ;; Marking an unopened file dirty MUST NOT let hcache-open exceed 16 handles!
-         (hc16-un (st/hcache-mark-dirty hc16 "uncached"))
-         (ev-un (st/hcache-open hc16-un "uncached" nil))
-         (ev-ok (st/hcache-open hc16 "x" nil))
-         (ev-fail (st/hcache-open hc16 "x" t))
          (hc-none (fill-hcache (st/hcache-empty (sg/DUR-MODE-NONE)) 0 16))
-         (ev-none (st/hcache-open hc-none "x" t))
          (hc-big (fill-hcache (st/hcache-empty (sg/DUR-MODE-FULL)) 0 470)))
     (and (chk "64-entry quarantine registry holds 64 without latching; 65th latches fail-closed"
               (and (fx= (st/quar-count q64) 64) (not (st/quar-latched-p q64))
                    (st/quar-has-p q64 "ka") (not (st/quar-has-p q64 "unseen"))
                    (fx= (st/quar-count q65) 64) (st/quar-latched-p q65)
                    (st/quar-has-p q65 "unseen")))
+         ;; Marking an unopened file dirty MUST NOT let hcache-open exceed 16 handles! "fb" was just early-flushed and
+         ;; evicted; marking unopened "fb" dirty MUST keep early-count == 1!
          (chk "hcache-mark-dirty on unopened file cannot exceed 16-handle cap and preserves early-set"
-              (match ev-un
-                ((res/Ok pr)
-                 ;; "fb" was just early-flushed & evicted; marking unopened "fb" dirty MUST keep early-count == 1!
-                 (let ((hc-u (st/hcache-mark-dirty (car pr) "fb")))
-                   (and (fx= (st/hcache-open-count (car pr)) 16) (cdr pr)
-                        (fx= (st/hcache-early-count hc-u) 1))))
-                ((res/Err _) nil)))
+              (steps ((:let hc-un (st/hcache-mark-dirty hc16 "uncached"))
+                      ((res/Ok (cons hc flushed)) (st/hcache-open hc-un "uncached" nil)))
+                (and (fx= (st/hcache-open-count hc) 16) flushed
+                     (fx= (st/hcache-early-count (st/hcache-mark-dirty hc "fb")) 1))))
          (chk "16-handle LRU dirty eviction early-flushes, records in table, and skips redundant explicit flush"
-              (expect (res/Ok pr) ev-ok
-                (let ((hc1 (car pr)) (did-ef (cdr pr)))
-                  (and did-ef (fx= (st/hcache-open-count hc1) 16) (fx= (st/hcache-early-count hc1) 1)
-                       (expect (res/Ok pr2) (st/hcache-explicit-flush hc1 "fb" t)
-                         (and (not (cdr pr2)) (fx= (st/hcache-early-count (car pr2)) 0)
-                              (fx= (perr-code (st/hcache-explicit-flush (car pr2) "fb" t)) 7)))))))
+              (steps (((res/Ok (cons hc1 flushed)) (st/hcache-open hc16 "x" nil))
+                      (:check (and flushed (fx= (st/hcache-open-count hc1) 16) (fx= (st/hcache-early-count hc1) 1)))
+                      ((res/Ok (cons hc2 flushed2)) (st/hcache-explicit-flush hc1 "fb" t)))
+                (and (not flushed2) (fx= (st/hcache-early-count hc2) 0)
+                     (perr= (st/hcache-explicit-flush hc2 "fb" t) 7))))
          (chk "failed early flush immediately poisons handle cache so every later call fails closed"
-              (expect (res/Err pr) ev-fail
-                (and (fx= (st/store-err-code (cdr pr)) 7) (st/hcache-poisoned-p (car pr))
-                     (fx= (perr-code (st/hcache-open (car pr) "y" nil)) 7)
-                     (fx= (perr-code (st/hcache-explicit-flush (car pr) "x" nil)) 7))))
+              (steps ((hc (fails (st/hcache-open hc16 "x" t) 7)))
+                (and (st/hcache-poisoned-p hc) (perr= (st/hcache-open hc "y" nil) 7)
+                     (perr= (st/hcache-explicit-flush hc "x" nil) 7))))
          (chk "none mode evicts dirty handle with zero early flushes; early table caps at 448; delete retires"
-              (and (expect (res/Ok pr) ev-none (and (not (cdr pr)) (fx= (st/hcache-early-count (car pr)) 0)))
-                   (fx= (st/hcache-open-count hc-big) 16)
-                   (fx= (st/hcache-early-count hc-big) 448)
-                   (fx= (st/hcache-early-count (st/hcache-delete-file hc-big "fbbbbbbbbbbbbbbbbbbbbbbbbbbb")) 447))))))
+              (steps (((res/Ok (cons hc flushed)) (st/hcache-open hc-none "x" t)))
+                (and (not flushed) (fx= (st/hcache-early-count hc) 0) (fx= (st/hcache-open-count hc-big) 16)
+                     (fx= (st/hcache-early-count hc-big) 448)
+                     (fx= 447 (st/hcache-early-count
+                                (st/hcache-delete-file hc-big "fbbbbbbbbbbbbbbbbbbbbbbbbbbb")))))))))
 
-;; Create an edition from its supplied slot, genesis and initial log at the test budget.
-(def- create-edition ((fs st/SimFs) (name str) (ed str) (mode i64) (cls i64) (gen str) (log str) (slot str))
-    -> (res/Result st/SimFs (pair st/SimFs st/StoreErr))
-  (st/sim-create-edition fs name ed mode cls 1048576 gen log slot))
+;; Empty simulator of a native adapter with durability class cls on a device whose strongest class is 2.
+(def- native-fs ((cls i64) (boot str)) -> st/SimFs (st/sim-fs-new cls 2 nil t boot))
+
+;; Create an edition of name nm with a real slot, genesis and initial log at the test budget.
+(def- create ((fs st/SimFs) (nm str) (ed str) (mode i64) (cls i64)) -> (FsRes st/SimFs)
+  (st/sim-create-edition fs nm ed mode cls 1048576 (mk-gen) (ok-str (lg/adml-header-encode 1 "SALT0001" 1))
+                         (mk-slot 1 mode cls 1048576)))
+
+;; Open name nm for writing, or fail.
+(def- open-rw ((fs st/SimFs) (nm str)) -> (FsRes st/SimOpenRes) (st/sim-open-name fs nm nil t))
+
+;; Open name nm with writes when they are possible.
+(def- open-any ((fs st/SimFs) (nm str)) -> (FsRes st/SimOpenRes) (st/sim-open-name fs nm nil nil))
+
+;; Open name nm read-only.
+(def- open-ro ((fs st/SimFs) (nm str)) -> (FsRes st/SimOpenRes) (st/sim-open-name fs nm t nil))
+
+;; Destroy name nm.
+(def- destroy ((fs st/SimFs) (nm str)) -> (FsRes st/SimFs) (st/sim-destroy-name fs nm))
+
+;; True iff opening name nm succeeds without write access and says that it is degraded.
+(def- degraded-p ((fs st/SimFs) (nm str)) -> bool
+  (steps ((o (open-any fs nm))) (and (not (st/simopenres-writable o)) (st/simopenres-degraded o))))
+
+;; Put a file into both layers of an edition of name nm.
+(def- seed ((fs st/SimFs) (nm str) (ed str) (file str) (b str)) -> st/SimFs (st/sim-put-raw fs nm ed file b t))
+
+;; Remove a file from both layers of an edition of name nm.
+(def- drop ((fs st/SimFs) (nm str) (ed str) (file str)) -> st/SimFs (st/sim-del-raw fs nm ed file t))
+
+;; Bytes of a file in the pending layer ("" when it is absent).
+(def- pend ((fs st/SimFs) (nm str) (ed str) (file str)) -> str (st/sim-get-pending fs nm ed file))
+
+;; Bytes of a file in the durable layer ("" when it is absent).
+(def- dur ((fs st/SimFs) (nm str) (ed str) (file str)) -> str (st/sim-get-durable fs nm ed file))
+
+;; Copy the durable creation records and first slot of edition 1 into to.
+(def- copy-stable ((to st/SimFs) (from st/SimFs) (nm str)) -> st/SimFs
+  (seed (seed (seed to nm (ed1) ".created" (dur from nm (ed1) ".created")) nm (ed1) ".stable" (dur from nm (ed1) ".stable"))
+        nm (ed1) "manifest.0" (dur from nm (ed1) "manifest.0")))
+
+;; A quarantine registry that holds only edition 1 of name nm.
+(def- quar1 ((nm str)) -> st/QuarReg (st/quar-mark (st/quar-empty) (cat nm "/" (ed1))))
 
 ;; Group 5: name-level lifecycle, edition-scoped flushes, real admn-select, heap-budget check, none zero-flush/probe,
 ;; multi-edition invariants, and lost-writeback hazard.
 (def- g-sim-core () -> bool
-  (let* ((ed1 "0123456789abcdef") (ed2 "fedcba9876543210") (nm "notes") (nm2 "other")
-         (gen (mk-gen)) (l1 (mk-log1))
-         (s0-full (mk-slot 1 2 2 1048576))
-         (s0-hb2 (mk-slot 1 2 2 2097152))
-         (s0-bodybad (reseal (set-b s0-full 18 1)))
-         (s0-none (mk-slot 1 0 0 1048576))
-         (fs0 (st/sim-fs-new 2 2 nil t "boot-1"))
-         (c-ok (create-edition fs0 nm ed1 2 2 gen l1 s0-full))
-         (fn0 (st/sim-fs-new 2 2 nil t "boot-1"))
-         (cn-ok (create-edition fn0 nm ed1 0 0 gen l1 s0-none)))
+  (let* ((fs0 (native-fs 2 "boot-1")) (gen (mk-gen)))
     (and (chk "full create -> edition-scoped flush isolates other DBs -> real admn-select & heap-budget checked"
-              (match c-ok
-                ((res/Err _) nil)
-                ((res/Ok f1)
+              (steps
+                ((f1 (create fs0 "notes" (ed1) 2 2))
                  ;; Seed pending-only dirty file in another DB; opening `notes` writable MUST NOT flush `other`!
-                 (let* ((f-iso (st/sim-put-raw f1 nm2 ed2 "dirty" "unflushed" nil))
-                        (o-rw (st/sim-open-name f-iso nm nil t))
-                        (f-cr (st/sim-crash f1 t))
-                        (fl-pre (st/sim-flushes f-cr))
-                        (pr-pre (st/sim-probes f-cr))
-                        (o-ro (st/sim-open-name f-cr nm t nil)))
-                   (and (expect (res/Ok ores) o-rw
-                          (and (equal (st/sim-get-durable (st/simopenres-fs ores) nm2 ed2 "dirty") "")
-                               (fx> (st/sim-probes (st/simopenres-fs ores)) (st/sim-probes f-iso))))
-                        (expect (res/Ok ores) o-ro
-                          (and (not (st/simopenres-writable ores))
-                               (fx= (st/sim-flushes (st/simopenres-fs ores)) fl-pre)
-                               (fx> (st/sim-probes (st/simopenres-fs ores)) pr-pre)))
-                        ;; Name-level single-edition: creating ed2 under same name returns StoreExists (4)!
-                        (fx= (perr-code (create-edition f-cr nm ed2 2 2 gen l1 s0-full)) 4)
-                        ;; Two live editions under one name fail open with StoreCorrupt (6)!
-                        (let* ((cr2 (st/make-creationrec 2 2 1048576 ed2 nm))
-                               (f-dup (st/sim-put-raw (st/sim-put-raw f-cr nm ed2 ".created"
-                                                                      (ok-str (st/admk-encode cr2)) t)
-                                                      nm ed2 ".stable" (ok-str (st/admt-encode cr2)) t))
-                               ;; Stable + unreadable sibling creation returns 7 (order-independent)!
-                               (f-su (st/sim-set-unreadable f-dup nm ed2 ".destroying" t)))
-                          (and (fx= (perr-code (st/sim-open-name f-dup nm nil nil)) 6)
-                               (fx= (perr-code (create-edition f-su nm "1111111111111111" 2 2 gen l1 s0-full)) 7)))
-                        ;; Garbage sibling cleaned after successful open AND after destroy!
-                        (let* ((f-wgarb (st/sim-put-raw f-cr nm ed2 "genesis.adms" gen t))
-                               (o-wg (st/sim-open-name f-wgarb nm nil t))
-                               (d-wg (st/sim-destroy-name f-wgarb nm)))
-                          (and (expect (res/Ok r) o-wg
-                                 (equal (st/sim-get-pending (st/simopenres-fs r) nm ed2
-                                                            "genesis.adms") ""))
-                               (expect (res/Ok f) d-wg
-                                 (and (equal (st/sim-get-pending f nm ed2 "genesis.adms") "")
-                                      (fx= (st/sim-probes f) (fx+ (st/sim-probes f-wgarb) 1))))))
-                        ;; Heap-budget mismatch & body-corrupt manifest slot (admn-select!) both fail StoreCorrupt (6):
-                        (fx= (perr-code (st/sim-open-name (st/sim-put-raw f-cr nm ed1 "manifest.0" s0-hb2 t)
-                                                          nm nil nil)) 6)
-                        (fx= (perr-code (st/sim-open-name (st/sim-put-raw f-cr nm ed1 "manifest.0" s0-bodybad t)
-                                                          nm nil nil)) 6))))))
+                 (:let f-iso (st/sim-put-raw f1 "other" (ed2) "dirty" "unflushed" nil))
+                 (rw (open-rw f-iso "notes"))
+                 (:check (equal (st/sim-get-durable (st/simopenres-fs rw) "other" (ed2) "dirty") ""))
+                 (:check (fx> (st/sim-probes (st/simopenres-fs rw)) (st/sim-probes f-iso)))
+                 (:let f-cr (st/sim-crash f1 t))
+                 (ro (open-ro f-cr "notes"))
+                 (:check (and (not (st/simopenres-writable ro))
+                              (fx= (st/sim-flushes (st/simopenres-fs ro)) (st/sim-flushes f-cr))
+                              (fx> (st/sim-probes (st/simopenres-fs ro)) (st/sim-probes f-cr))))
+                 ;; Name-level single-edition: creating ed2 under same name returns StoreExists (4)!
+                 (:check (perr= (create f-cr "notes" (ed2) 2 2) 4))
+                 ;; Two live editions under one name fail open with StoreCorrupt (6)!
+                 (:let f-dup (seed (seed f-cr "notes" (ed2) ".created" (created "notes" (ed2) 2 2)) "notes" (ed2) ".stable" (stable "notes" (ed2) 2 2)))
+                 (:check (perr= (open-any f-dup "notes") 6))
+                 ;; Stable + unreadable sibling creation returns 7 (order-independent)!
+                 (:let f-su (st/sim-set-unreadable f-dup "notes" (ed2) ".destroying" t))
+                 (:check (perr= (create f-su "notes" "1111111111111111" 2 2) 7))
+                 ;; Garbage sibling cleaned after successful open AND after destroy!
+                 (:let f-wgarb (seed f-cr "notes" (ed2) "genesis.adms" gen))
+                 (wg (open-rw f-wgarb "notes"))
+                 (:check (equal (pend (st/simopenres-fs wg) "notes" (ed2) "genesis.adms") ""))
+                 (f-dwg (destroy f-wgarb "notes"))
+                 (:check (equal (pend f-dwg "notes" (ed2) "genesis.adms") ""))
+                 (:check (fx= (st/sim-probes f-dwg) (fx+ (st/sim-probes f-wgarb) 1))))
+                ;; Heap-budget mismatch & body-corrupt manifest slot (admn-select!) both fail StoreCorrupt (6):
+                (all= (lambda ((slot str)) -> bool (perr= (open-any (seed f-cr "notes" (ed1) "manifest.0" slot) "notes") 6)) t
+                  (list (mk-slot 1 2 2 2097152) (patch (mk-slot 1 2 2 1048576) 18 1)))))
          (chk "none DB: 0 flushes, 0 probes across create/open/destroy; latched data-quar does NOT block none"
-              (expect (res/Ok f1) cn-ok
-                (let* ((q-lat (st/quar-mark (fill-quar (st/quar-empty) 0 64) "boom"))
-                       (f-lat (st/sim-set-data-quar f1 q-lat)))
-                  (expect (res/Ok ores) (st/sim-open-name f-lat nm nil t)
-                    (and (st/simopenres-writable ores)
-                         (expect (res/Ok f2) (st/sim-destroy-name (st/simopenres-fs ores) nm)
-                           (and (fx= (st/sim-flushes f2) 0) (fx= (st/sim-probes f2) 0))))))))
+              (steps ((f1 (create fs0 "notes" (ed1) 0 0))
+                      (:let q-lat (st/quar-mark (fill-quar (st/quar-empty) 0 64) "boom"))
+                      (o (open-rw (st/sim-set-data-quar f1 q-lat) "notes"))
+                      (:check (st/simopenres-writable o))
+                      (f2 (destroy (st/simopenres-fs o) "notes")))
+                (and (fx= (st/sim-flushes f2) 0) (fx= (st/sim-probes f2) 0))))
          (chk "open on garbage cleans it & returns StoreNotFound (3); post-.created write fault -> persist-failed (7)"
-              (let* ((f-garb (st/sim-put-raw fs0 nm ed1 "genesis.adms" gen t))
-                     (o-garb (st/sim-open-name f-garb nm nil nil))
+              (steps ((f (fails (open-any (seed fs0 "notes" (ed1) "genesis.adms" gen) "notes") 3)))
+                (and (equal (pend f "notes" (ed1) "genesis.adms") "")
                      ;; 1st write fault (before .created) -> StoreQuotaFull (10); 5th write (.stable) -> 7!
-                     (c-q1 (create-edition (st/sim-set-fail-write fs0 1) nm ed1 2 2 gen l1 s0-full))
-                     (c-q5 (create-edition (st/sim-set-fail-write fs0 5) nm ed1 2 2 gen l1 s0-full)))
-                (and (fx= (perr-code o-garb) 3)
-                     (expect (res/Err pr) o-garb (equal (st/sim-get-pending (car pr) nm ed1 "genesis.adms") ""))
-                     (fx= (perr-code c-q1) 10)
-                     (fx= (perr-code c-q5) 7)))))))
-
-;; A failed Web destroy must report a persistence error and allow an immediate retry.
-(def- web-destroy-retry-p ((r (res/Result st/SimFs (pair st/SimFs st/StoreErr))) (name str)) -> bool
-  (expect (res/Err pr) r
-    (and (fx= (st/store-err-code (cdr pr)) 7)
-         (fx= (perr-code (st/sim-destroy-name (car pr) name)) 0))))
+                     (perr= (create (st/sim-set-fail-write fs0 1) "notes" (ed1) 2 2) 10)
+                     (perr= (create (st/sim-set-fail-write fs0 5) "notes" (ed1) 2 2) 7)))))))
 
 ;; Exercise lost writeback, stabilization and degraded open with a weaker adapter.
-(def- check-quarantined-open ((ed str) (ed2 str) (nm str) (gen str) (l1 str) (s0-full str) (s0-none str)
-                               (fs0 st/SimFs) (c-ok (res/Result st/SimFs (pair st/SimFs st/StoreErr)))
-                               (cu-err (res/Result st/SimFs (pair st/SimFs st/StoreErr)))) -> bool
+(def- check-quarantined-open ((f1 st/SimFs)) -> bool
   (and (chk "S4 unstable: lost write-back unpromoted by later flush; invalid .stable unlink flush; quota -> 7"
-            (match cu-err
-              ((res/Ok _) nil)
-              ((res/Err pr)
-               (let* ((fq (car pr))
-                      ;; Lost-writeback copy test: terminate (keep pending+lost), bypass .write-failed, run writable
-                      ;; open (flushes cleanly!), yet lost `.stable` STILL stays absent in durable!
-                      (f-bypass (st/sim-del-raw (st/sim-crash fq nil) nm ed ".write-failed" t))
-                      (o-byp (st/sim-open-name f-bypass nm nil t))
-                      ;; Same-boot new process reopen sees `.write-failed` in pending -> refuses unstable (8):
-                      (f-proc2 (st/sim-crash fq nil))
-                      (fc (st/sim-crash fq t))
-                      (fr0 (st/sim-reboot fc t "boot-2"))
-                      (fr (st/sim-put-raw fr0 nm ed ".stable" "TORN-STABLE" t))
-                      ;; Fail 2nd flush (invalid-.stable unlink flush!) -> returns 7 without writing valid .stable!
-                      (o-ul-fl (st/sim-open-name (st/sim-set-fail-flush fr 2) nm nil t))
-                      ;; Quota failure on stabilization `.stable` write translates StoreQuotaFull -> 7!
-                      (o-ul-wr (st/sim-open-name (st/sim-set-fail-write fr 1) nm nil t))
-                      ;; Full stabilization: 3 flushes (barrier + .stable unlink + new .stable), removes wf:
-                      (o-rw (st/sim-open-name fr nm nil t))
-                      (f-un (st/sim-del-raw (match (create-edition (st/sim-fs-new 2 2 nil t "b1") nm ed 0 0 gen l1 s0-none)
-                                              ((res/Ok f) f) ((res/Err _) fs0))
-                                            nm ed ".stable" t))
-                      (o-un (st/sim-open-name f-un nm nil t)))
-                 (and (expect (res/Ok ores) o-byp
-                        (equal (st/sim-get-durable (st/simopenres-fs ores) nm ed ".stable") ""))
-                      (fx= (perr-code (st/sim-open-name f-proc2 nm nil t)) 8)
-                      (expect (res/Ok ores) (st/sim-open-name f-proc2 nm nil nil)
-                        (and (not (st/simopenres-writable ores)) (st/simopenres-degraded ores)))
-                      (fx= (perr-code (st/sim-open-name fc nm nil nil)) 8)
-                      (fx= (perr-code (st/sim-open-name fr nm t nil)) 8)
-                      (fx= (perr-code o-ul-fl) 7)
-                      (fx= (perr-code o-ul-wr) 7)
-                      (expect (res/Ok ores) o-rw
-                        (and (st/simopenres-writable ores)
-                             (fx= (st/sim-flushes (st/simopenres-fs ores)) (fx+ (st/sim-flushes fr) 3))
-                             (fx> (len (st/sim-get-durable (st/simopenres-fs ores) nm ed ".stable")) 40)
-                             (equal (st/sim-get-pending (st/simopenres-fs ores) nm ed ".write-failed") "")))
-                      (expect (res/Ok ores) o-un
-                        (and (fx= (st/sim-flushes (st/simopenres-fs ores)) 0)
-                             (fx> (len (st/sim-get-pending (st/simopenres-fs ores) nm ed ".stable")) 40))))))))
+            (steps
+              (((res/Err (cons fq _)) (create (st/sim-set-fail-flush (native-fs 2 "boot-1") 3) "notes" (ed1) 2 2))
+               ;; Same-boot new process reopen sees `.write-failed` in pending -> refuses unstable (8):
+               (:let f-proc2 (st/sim-crash fq nil))
+               ;; Lost-writeback copy test: terminate (keep pending+lost), bypass .write-failed, run writable
+               ;; open (flushes cleanly!), yet lost `.stable` STILL stays absent in durable!
+               (byp (open-rw (drop f-proc2 "notes" (ed1) ".write-failed") "notes"))
+               (:check (equal (dur (st/simopenres-fs byp) "notes" (ed1) ".stable") ""))
+               (:check (and (perr= (open-rw f-proc2 "notes") 8) (degraded-p f-proc2 "notes")))
+               (:let fc (st/sim-crash fq t))
+               (:let fr (seed (st/sim-reboot fc t "boot-2") "notes" (ed1) ".stable" "TORN-STABLE"))
+               (:check (and (perr= (open-any fc "notes") 8) (perr= (open-ro fr "notes") 8)))
+               ;; Fail 2nd flush (invalid-.stable unlink flush!) -> returns 7 without writing valid .stable!
+               (:check (perr= (open-rw (st/sim-set-fail-flush fr 2) "notes") 7))
+               ;; Quota failure on stabilization `.stable` write translates StoreQuotaFull -> 7!
+               (:check (perr= (open-rw (st/sim-set-fail-write fr 1) "notes") 7))
+               ;; Full stabilization: 3 flushes (barrier + .stable unlink + new .stable), removes wf:
+               (rw (open-rw fr "notes"))
+               (:let f-rw (st/simopenres-fs rw))
+               (:check (and (st/simopenres-writable rw) (fx= (st/sim-flushes f-rw) (fx+ (st/sim-flushes fr) 3))
+                            (fx> (len (dur f-rw "notes" (ed1) ".stable")) 40) (equal (pend f-rw "notes" (ed1) ".write-failed") "")))
+               ;; A none-mode edition stabilizes without a flush:
+               (f-none (create (native-fs 2 "b1") "notes" (ed1) 0 0))
+               (un (open-rw (drop f-none "notes" (ed1) ".stable") "notes")))
+              (and (fx= (st/sim-flushes (st/simopenres-fs un)) 0)
+                   (fx> (len (pend (st/simopenres-fs un) "notes" (ed1) ".stable")) 40))))
        (chk "S8 weaker adapter on stable (RO deg / RW 8), quarantined RW 8, abrupt crash 7, create over destroying"
-            (match c-ok
-              ((res/Err _) nil)
-              ((res/Ok f1)
-               (let* ((f-dq (st/sim-set-data-quar f1 (st/quar-mark (st/quar-empty) (cat nm (cat "/" ed)))))
-                      (o-dq (st/sim-open-name f-dq nm nil nil))
-                      (o-dq-rw (st/sim-open-name f-dq nm nil t))
-                      ;; Stable barrier flush failure with RW=nil falls back to RO degraded; abrupt crash -> 7!
-                      (o-fb (st/sim-open-name (st/sim-set-fail-flush f1 1) nm nil nil))
-                      (o-cr (st/sim-open-name (st/sim-set-crash-after f1 1) nm nil nil))
-                      ;; Stable-path stale different-boot .write-failed deleted on rebooted writable open:
-                      (f-st-wf (match o-fb ((res/Ok r) (st/sim-reboot (st/simopenres-fs r) t "boot-2"))
-                                 ((res/Err _) f1)))
-                      (o-st-cl (st/sim-open-name f-st-wf nm nil t))
-                      ;; Same-boot new process reopen of quarantined stable DB -> RO degraded!
-                      (f-st-p2 (match o-fb ((res/Ok r) (st/sim-crash (st/simopenres-fs r) nil)) ((res/Err _) f1)))
-                      (o-st-p2 (st/sim-open-name f-st-p2 nm nil nil))
-                      ;; Weaker adapter (cls=1) opening stable power-safe (cls=2) -> RO deg / RW 8!
-                      (fwk-st (st/sim-put-raw (st/sim-put-raw (st/sim-put-raw (st/sim-fs-new 1 2 nil t "boot-1")
-                                                                              nm ed ".created"
-                                                                              (st/sim-get-durable f1 nm ed ".created")
-                                                                              t)
-                                                              nm ed ".stable" (st/sim-get-durable f1 nm ed ".stable")
-                                                              t)
-                                              nm ed "manifest.0" s0-full t))
-                      (o-wk-ro (st/sim-open-name fwk-st nm nil nil))
-                      (o-wk-rw (st/sim-open-name fwk-st nm nil t))
-                      ;; Weaker adapter (cls=1) opening power-safe (cls=2) EdDestroying with RO=t MUST get 8!
-                      (md2 (ok-str (st/admd-encode (st/make-destroyrec 2 2 ed nm))))
-                      (f-wkd (st/sim-put-raw (st/sim-fs-new 1 2 nil t "boot-1") nm ed ".destroying" md2 t))
-                      ;; Eligible create over existing destroying sibling finishes destroy and creates ed2 cleanly!
-                      (md1 (ok-str (st/admd-encode (st/make-destroyrec 2 1 ed nm))))
-                      (f-wkc (st/sim-put-raw (st/sim-fs-new 1 2 nil t "boot-1") nm ed ".destroying" md1 t))
-                      (c-wk (create-edition f-wkc nm ed2 2 2 gen l1 s0-full))
-                      (c-over-d (create-edition (st/sim-put-raw f1 nm ed ".destroying" md2 t) nm ed2 2 2 gen l1 s0-full)))
-                 (and (expect (res/Ok ores) o-dq
-                        (and (not (st/simopenres-writable ores))
-                             (st/simopenres-degraded ores)))
-                      (fx= (perr-code o-dq-rw) 8)
-                      (expect (res/Ok ores) o-fb
-                        (and (not (st/simopenres-writable ores))
-                             (st/simopenres-degraded ores)))
-                      (fx= (perr-code o-cr) 7)
-                      (expect (res/Ok ores) o-st-cl
-                        (equal (st/sim-get-pending (st/simopenres-fs ores) nm ed
-                                                   ".write-failed") ""))
-                      (expect (res/Ok ores) o-st-p2
-                        (and (not (st/simopenres-writable ores))
-                             (st/simopenres-degraded ores)))
-                      (expect (res/Ok ores) o-wk-ro
-                        (and (not (st/simopenres-writable ores))
-                             (st/simopenres-degraded ores)))
-                      (fx= (perr-code o-wk-rw) 8)
-                      (fx= (perr-code (st/sim-open-name f-wkd nm t nil)) 8)
-                      (expect (res/Err pr) c-wk
-                        (and (fx= (st/store-err-code (cdr pr)) 8)
-                             (equal (st/sim-get-pending (car pr) nm ed ".destroying") md1)))
-                      (fx= (perr-code c-over-d) 0))))))))
+            (steps
+              ((:let f-dq (st/sim-set-data-quar f1 (quar1 "notes")))
+               (:check (and (degraded-p f-dq "notes") (perr= (open-rw f-dq "notes") 8)))
+               ;; Stable barrier flush failure with RW=nil falls back to RO degraded; abrupt crash -> 7!
+               (:let f-ff (st/sim-set-fail-flush f1 1))
+               (:check (and (degraded-p f-ff "notes") (perr= (open-any (st/sim-set-crash-after f1 1) "notes") 7)))
+               (fb (open-any f-ff "notes"))
+               ;; Stable-path stale different-boot .write-failed deleted on rebooted writable open:
+               (cl (open-rw (st/sim-reboot (st/simopenres-fs fb) t "boot-2") "notes"))
+               (:check (equal (pend (st/simopenres-fs cl) "notes" (ed1) ".write-failed") ""))
+               ;; Same-boot new process reopen of quarantined stable DB -> RO degraded!
+               (:check (degraded-p (st/sim-crash (st/simopenres-fs fb) nil) "notes"))
+               ;; Weaker adapter (cls=1) opening stable power-safe (cls=2) -> RO deg / RW 8!
+               (:let weak (native-fs 1 "boot-1"))
+               (:check (and (degraded-p (copy-stable weak f1 "notes") "notes") (perr= (open-rw (copy-stable weak f1 "notes") "notes") 8)))
+               ;; Weaker adapter (cls=1) opening power-safe (cls=2) EdDestroying with RO=t MUST get 8!
+               (:check (perr= (open-ro (seed weak "notes" (ed1) ".destroying" (destroying "notes" (ed1) 2 2)) "notes") 8))
+               ;; Class is checked before the destroying sibling is touched:
+               (wk (fails (create (seed weak "notes" (ed1) ".destroying" (destroying "notes" (ed1) 2 1)) "notes" (ed2) 2 2) 8))
+               (:check (equal (pend wk "notes" (ed1) ".destroying") (destroying "notes" (ed1) 2 1))))
+              ;; Eligible create over existing destroying sibling finishes destroy and creates ed2 cleanly!
+              (perr= (create (seed f1 "notes" (ed1) ".destroying" (destroying "notes" (ed1) 2 2)) "notes" (ed2) 2 2) 0)))))
 
 ;; Exercise native deletion ordering and same-process Web retries.
-(def- check-quarantined-destroy ((ed str) (nm str) (gen str) (l1 str) (s0-full str)
-                               (fs0 st/SimFs) (c-ok (res/Result st/SimFs (pair st/SimFs st/StoreErr)))
-                                  (cw-ok (res/Result st/SimFs (pair st/SimFs st/StoreErr)))) -> bool
+(def- check-quarantined-destroy ((f1 st/SimFs)) -> bool
   (and (chk "native intent gates: bare marker, registry, 0-flush unread list, torn unlink, lost-del, final flush"
-            (match c-ok
-              ((res/Err _) nil)
-              ((res/Ok f1)
-               (let* ((md2 (ok-str (st/admd-encode (st/make-destroyrec 2 2 ed nm))))
-                      (f-inh (st/sim-put-raw f1 nm ed ".destroying" md2 t))
-                      (f-bare (st/sim-put-raw f-inh nm ed ".intent-failed-" "" t))
-                      (d-bare (st/sim-destroy-name f-bare nm))
-                      (f-iq (st/sim-set-intent-quar f-inh (st/quar-mark (st/quar-empty) (cat nm (cat "/" ed)))))
-                      (f-ul (st/sim-set-unreadable f-inh nm ed "." t))
-                      (d-ul (st/sim-destroy-name f-ul nm))
-                      (f-frq (st/sim-put-raw f1 nm ed ".intent-failed-boot-1" "" t))
-                      ;; Torn `.destroying` pre-intent unlink flush fail writes NO `.intent-failed-*`!
-                      (f-torn (st/sim-put-raw f1 nm ed ".destroying" "TORN-DEST" t))
-                      (d-torn1 (st/sim-destroy-name (st/sim-set-fail-flush f-torn 1) nm))
-                      ;; Step-4 post-deletion flush fail -> same-boot 7, reboot 0, AND lost delete unpromoted!
-                      (d-s4 (st/sim-destroy-name (st/sim-set-fail-flush f-inh 2) nm))
-                      ;; Final name-dir flush after unlinking `.destroying` (3rd flush of f-inh):
-                      (d-fin (st/sim-destroy-name (st/sim-set-fail-flush f-inh 3) nm))
-                      ;; Invalid SimFs boot-id falls back to unknown-boot on BOTH intent AND data quarantine!
-                      (f-badb (st/sim-put-raw (st/sim-fs-new 2 2 nil t "bad/boot") nm ed ".destroying" md2 t))
-                      (d-badb (st/sim-destroy-name (st/sim-set-fail-flush f-badb 1) nm))
-                      (f-badd (st/sim-put-raw (st/sim-put-raw (st/sim-put-raw (st/sim-fs-new 2 2 nil t "bad/boot")
-                                                                              nm ed ".created"
-                                                                              (st/sim-get-durable f1 nm ed ".created")
-                                                                              t)
-                                                              nm ed ".stable" (st/sim-get-durable f1 nm ed ".stable")
-                                                              t)
-                                              nm ed "manifest.0" s0-full t))
-                      (o-badd (st/sim-open-name (st/sim-set-fail-flush f-badd 1) nm nil t))
-                      ;; Eligible open on destroying edition counts exactly 1 probe (not 2) and returns 3:
-                      (o-el-d (st/sim-open-name f-inh nm nil nil))
-                      ;; Step-4 creation flush fail writes `.write-failed`:
-                      (c-s4f (create-edition (st/sim-set-fail-flush fs0 1) nm ed 2 2 gen l1 s0-full))
-                      (fu (st/sim-set-unreadable f1 nm ed ".destroying" t))
-                      (d-unr (st/sim-destroy-name fu nm)))
-                 (and (fx= (perr-code d-bare) 7)
-                      (fx> (len (st/sim-get-pending (match d-bare ((res/Err pr) (car pr)) ((res/Ok f) f))
-                                                    nm ed ".created")) 40)
-                      (fx= (perr-code (st/sim-destroy-name f-iq nm)) 7)
-                      ;; Unreadable list in check 2 MUST fail with 0 flushes executed!
-                      (expect (res/Err pr) d-ul
-                        (and (fx= (st/store-err-code (cdr pr)) 7)
-                             (fx= (st/sim-flushes (car pr)) (st/sim-flushes f-ul))))
-                      (fx= (perr-code (st/sim-destroy-name f-frq nm)) 0)
-                      (match d-torn1
-                        ((res/Err pr)
-                         ;; Re-seed valid .destroying on returned fs & after crash: BOTH inherited destroys MUST
-                         ;; return 0 (proving NEITHER intent-quar NOR .intent-failed-boot-1 was recorded)!
-                         (let* ((ft-a (st/sim-put-raw (car pr) nm ed ".destroying" md2 t))
-                                (ft-b (st/sim-put-raw (st/sim-crash (car pr) nil) nm ed ".destroying" md2 t)))
-                           (and (fx= (st/store-err-code (cdr pr)) 7)
-                                (fx= (perr-code (st/sim-destroy-name ft-a nm)) 0)
-                                (fx= (perr-code (st/sim-destroy-name ft-b nm)) 0)
-                                (fx= (perr-code (st/sim-destroy-name (car pr) nm)) 0))))
-                        ((res/Ok _) nil))
-                      (match d-s4
-                        ((res/Err pr)
-                         (let* ((f-byp (st/sim-del-raw (st/sim-crash (car pr) nil) nm ed ".intent-failed-boot-1" t))
-                                (d-byp (st/sim-destroy-name f-byp nm)))
-                           (and (fx= (st/store-err-code (cdr pr)) 7)
-                                (fx= (perr-code (st/sim-destroy-name (st/sim-crash (car pr) nil) nm)) 7)
-                                ;; Bypassing intent-quar & flushing still leaves lost `.created` delete unpromoted!
-                                (expect (res/Ok fd) d-byp
-                                  (fx> (len (st/sim-get-durable fd nm ed ".created")) 40))
-                                (fx= (perr-code (st/sim-destroy-name (st/sim-reboot (car pr) t "boot-2") nm)) 0))))
-                        ((res/Ok _) nil))
-                      (expect (res/Err pr) d-fin
-                        (and (fx= (st/store-err-code (cdr pr)) 7)
-                             (equal (st/sim-get-pending (car pr) nm ed ".destroying") "")
-                             (fx> (len (st/sim-get-durable (car pr) nm ed ".destroying")) 20)))
-                      (expect (res/Err pr) d-badb
-                        (and (fx= (st/store-err-code (cdr pr)) 7)
-                             (has-intent-unknown-p (car pr) nm ed)))
-                      (expect (res/Err pr) o-badd
-                        (let ((wf-b (st/sim-get-durable (car pr) nm ed ".write-failed")))
-                          (and (fx= (st/store-err-code (cdr pr)) 7) (fx> (len wf-b) 30)
-                               (expect (res/Ok r) (st/admf-decode wf-b ed nm)
-                                 (not (st/writefailedrec-boot-known r)))
-                               (fx= (perr-code (st/sim-open-name (st/sim-reboot (car pr) t "boot-2") nm nil t)) 8))))
-                      (expect (res/Err pr) o-el-d
-                        (and (fx= (st/store-err-code (cdr pr)) 3)
-                             (fx= (st/sim-probes (car pr)) (fx+ (st/sim-probes f-inh) 1))))
-                      (expect (res/Err pr) c-s4f
-                        (fx> (len (st/sim-get-durable (car pr) nm ed ".write-failed")) 30))
-                      (expect (res/Err pr) d-unr
-                        (and (fx= (st/store-err-code (cdr pr)) 7)
-                             (fx= (st/sim-flushes (car pr)) (st/sim-flushes fu))
-                             (fx= (st/sim-probes (car pr)) (st/sim-probes fu)))))))))
+            (steps
+              ((:let md2 (destroying "notes" (ed1) 2 2))
+               (:let f-inh (seed f1 "notes" (ed1) ".destroying" md2))
+               (bare (fails (destroy (seed f-inh "notes" (ed1) ".intent-failed-" "") "notes") 7))
+               (:check (fx> (len (pend bare "notes" (ed1) ".created")) 40))
+               (:check (perr= (destroy (st/sim-set-intent-quar f-inh (quar1 "notes")) "notes") 7))
+               ;; Unreadable list in check 2 MUST fail with 0 flushes executed!
+               (ul (fails (destroy (st/sim-set-unreadable f-inh "notes" (ed1) "." t) "notes") 7))
+               (:check (fx= (st/sim-flushes ul) (st/sim-flushes f-inh)))
+               (:check (perr= (destroy (seed f1 "notes" (ed1) ".intent-failed-boot-1" "") "notes") 0))
+               ;; Torn `.destroying` pre-intent unlink flush fail writes NO `.intent-failed-*`! Re-seed valid
+               ;; .destroying on returned fs & after crash: BOTH inherited destroys MUST return 0 (proving NEITHER
+               ;; intent-quar NOR .intent-failed-boot-1 was recorded)!
+               (torn (fails (destroy (st/sim-set-fail-flush (seed f1 "notes" (ed1) ".destroying" "TORN-DEST") 1) "notes") 7))
+               (:check (and (perr= (destroy (seed torn "notes" (ed1) ".destroying" md2) "notes") 0)
+                            (perr= (destroy (seed (st/sim-crash torn nil) "notes" (ed1) ".destroying" md2) "notes") 0)
+                            (perr= (destroy torn "notes") 0)))
+               ;; Step-4 post-deletion flush fail -> same-boot 7, reboot 0, AND lost delete unpromoted!
+               (s4 (fails (destroy (st/sim-set-fail-flush f-inh 2) "notes") 7))
+               (:check (perr= (destroy (st/sim-crash s4 nil) "notes") 7))
+               ;; Bypassing intent-quar & flushing still leaves lost `.created` delete unpromoted!
+               (byp (destroy (drop (st/sim-crash s4 nil) "notes" (ed1) ".intent-failed-boot-1") "notes"))
+               (:check (fx> (len (dur byp "notes" (ed1) ".created")) 40))
+               (:check (perr= (destroy (st/sim-reboot s4 t "boot-2") "notes") 0))
+               ;; Final name-dir flush after unlinking `.destroying` (3rd flush of f-inh):
+               (fin (fails (destroy (st/sim-set-fail-flush f-inh 3) "notes") 7))
+               (:check (and (equal (pend fin "notes" (ed1) ".destroying") "") (fx> (len (dur fin "notes" (ed1) ".destroying")) 20)))
+               ;; Invalid SimFs boot-id falls back to unknown-boot on BOTH intent AND data quarantine! The zero-byte
+               ;; `.intent-failed-unknown` still blocks after a reboot.
+               (:let f-badb (native-fs 2 "bad/boot"))
+               (badb (fails (destroy (st/sim-set-fail-flush (seed f-badb "notes" (ed1) ".destroying" md2) 1) "notes") 7))
+               (:check (perr= (destroy (st/sim-reboot badb t "boot-2") "notes") 7))
+               (badd (fails (open-rw (st/sim-set-fail-flush (copy-stable f-badb f1 "notes") 1) "notes") 7))
+               (:check (fx> (len (dur badd "notes" (ed1) ".write-failed")) 30))
+               (wf (st/admf-decode (dur badd "notes" (ed1) ".write-failed") (ed1) "notes"))
+               (:check (not (st/writefailedrec-boot-known wf)))
+               (:check (perr= (open-rw (st/sim-reboot badd t "boot-2") "notes") 8))
+               ;; Eligible open on destroying edition counts exactly 1 probe (not 2) and returns 3:
+               (eld (fails (open-any f-inh "notes") 3))
+               (:check (fx= (st/sim-probes eld) (fx+ (st/sim-probes f-inh) 1)))
+               ;; Step-4 creation flush fail writes `.write-failed`:
+               ((res/Err (cons c-s4f _)) (create (st/sim-set-fail-flush (native-fs 2 "boot-1") 1) "notes" (ed1) 2 2))
+               (:check (fx> (len (dur c-s4f "notes" (ed1) ".write-failed")) 30))
+               (unr (fails (destroy (st/sim-set-unreadable f1 "notes" (ed1) ".destroying" t) "notes") 7)))
+              (and (fx= (st/sim-flushes unr) (st/sim-flushes f1)) (fx= (st/sim-probes unr) (st/sim-probes f1)))))
        (chk "Web same-process retry succeeds after fresh, inherited, AND post-deletion flush failures"
-            (expect (res/Ok fw1) cw-ok
-              (let* ((md1 (ok-str (st/admd-encode (st/make-destroyrec 2 1 ed nm))))
-                     (fw-inh (st/sim-put-raw fw1 nm ed ".destroying" md1 t))
-                     (dw0 (st/sim-destroy-name (st/sim-set-fail-flush fw1 1) nm))
-                     (dw1 (st/sim-destroy-name (st/sim-set-fail-flush fw-inh 1) nm))
-                     (dw2 (st/sim-destroy-name (st/sim-set-fail-flush fw-inh 2) nm)))
-                (and (expect (res/Err pr) dw0
-                       (and (fx= (st/store-err-code (cdr pr)) 7)
-                            (equal (st/sim-get-pending (car pr) nm ed ".destroying") "")
-                            (fx= (perr-code (st/sim-destroy-name (car pr) nm)) 0)))
-                     (web-destroy-retry-p dw1 nm)
-                     (web-destroy-retry-p dw2 nm)))))))
+            (steps
+              ((fw1 (create (st/sim-fs-new 1 1 t nil "") "notes" (ed1) 2 1))
+               (:let fw-inh (seed fw1 "notes" (ed1) ".destroying" (destroying "notes" (ed1) 2 1)))
+               (dw0 (fails (destroy (st/sim-set-fail-flush fw1 1) "notes") 7))
+               (:check (and (equal (pend dw0 "notes" (ed1) ".destroying") "") (perr= (destroy dw0 "notes") 0)))
+               (dw1 (fails (destroy (st/sim-set-fail-flush fw-inh 1) "notes") 7))
+               (dw2 (fails (destroy (st/sim-set-fail-flush fw-inh 2) "notes") 7)))
+              (and (perr= (destroy dw1 "notes") 0) (perr= (destroy dw2 "notes") 0))))))
 
 ;; Group 6: S4 unstable stabilization (invalid .stable unlink flush, stale .write-failed deletion, none unstable),
 ;; S8 weaker adapter (incl. RO open on destroying edition -> 8!), direct data-quar/intent-quar registries,
 ;; lost-writeback hazard, native pre-intent unlink flush vs intent quarantine, bare `.intent-failed-`, Web retries.
 (def- g-sim-quar-dest () -> bool
-  (let* ((ed "0123456789abcdef") (ed2 "fedcba9876543210") (nm "notes")
-         (gen (mk-gen)) (l1 (mk-log1))
-         (s0-full (mk-slot 1 2 2 1048576))
-         (s0-term (mk-slot 1 2 1 1048576))
-         (s0-none (mk-slot 1 0 0 1048576))
-         (fs0 (st/sim-fs-new 2 2 nil t "boot-1"))
-         (c-ok (create-edition fs0 nm ed 2 2 gen l1 s0-full))
-         ;; S4 unstable (flush 3 fails on .stable) + lost-writeback test:
-         (cu-err (create-edition (st/sim-set-fail-flush fs0 3) nm ed 2 2 gen l1 s0-full))
-         (fw0 (st/sim-fs-new 1 1 t nil ""))
-         (cw-ok (create-edition fw0 nm ed 2 1 gen l1 s0-term)))
-    (and (check-quarantined-open ed ed2 nm gen l1 s0-full s0-none fs0 c-ok cu-err)
-         (check-quarantined-destroy ed nm gen l1 s0-full fs0 c-ok cw-ok))))
-
-;; True iff `.intent-failed-unknown` exists in fs for `<nm>/<ed>` (since its value is zero-byte "").
-(def- has-intent-unknown-p ((fs st/SimFs) (nm str) (ed str)) -> bool
-  (fx= (perr-code (st/sim-destroy-name (st/sim-reboot fs t "boot-2") nm)) 7))
+  (steps ((f1 (create (native-fs 2 "boot-1") "notes" (ed1) 2 2)))
+    (and (check-quarantined-open f1) (check-quarantined-destroy f1))))
 
 ;; Sweep destruction step-boundary crashes [step .. max-step], verifying post-recovery power loss leaves durable
 ;; storage completely empty (RO open returns StoreNotFound 3 and durable `.created` is absent).
-(def- sweep-destroy-crashes ((fs-live st/SimFs) (nm str) (ed str) (step i64) (max-step i64)) -> bool
-  (if (fx> step max-step)
-    t
-    (expect (res/Err pr) (st/sim-destroy-name (st/sim-set-crash-after fs-live step) nm)
-      (let ((fc (st/sim-crash (car pr) t)))
-        (expect (res/Ok fd) (st/sim-destroy-name fc nm)
-          (let ((f-after (st/sim-crash fd t)))
-            (if (and (fx= (perr-code (st/sim-open-name f-after nm t nil)) 3)
-                     (equal (st/sim-get-durable f-after nm ed ".created") ""))
-              (sweep-destroy-crashes fs-live nm ed (fx+ step 1) max-step)
-              nil)))))))
+(def- sweep-destroy-crashes ((fs-live st/SimFs) (step i64) (max-step i64)) -> bool
+  (or (fx> step max-step)
+      (steps (((res/Err (cons f _)) (destroy (st/sim-set-crash-after fs-live step) "mat"))
+              (fd (destroy (st/sim-crash f t) "mat"))
+              (:let f-after (st/sim-crash fd t))
+              (:check (and (perr= (open-ro f-after "mat") 3) (equal (dur f-after "mat" (ed1) ".created") ""))))
+        (sweep-destroy-crashes fs-live (fx+ step 1) max-step))))
 
 ;; Run a step-boundary crash sweep for steps [step .. max-step] of `sim-create-edition`, verifying power loss leaves
 ;; either clean garbage (open -> NotFound, fresh create -> Ok) or valid unstable edition (open RW stabilizes -> Ok).
-(def- sweep-create-crashes ((fs0 st/SimFs) (nm str) (ed str) (ed-new str) (mode i64) (cls i64)
-                            (gen str) (l1 str) (s0 str) (step i64) (max-step i64)) -> bool
-  (if (fx> step max-step)
-    t
-    (expect (res/Err pr) (create-edition (st/sim-set-crash-after fs0 step) nm ed mode cls gen l1 s0)
-      (let* ((fc (st/sim-crash (car pr) t))
-             (o-r (st/sim-open-name fc nm nil t))
-             (ok-step (match o-r
-                        ((res/Ok ores)
-                         (and (st/simopenres-writable ores)
-                              (fx> (len (st/sim-get-durable (st/simopenres-fs ores) nm ed ".stable")) 40)))
-                        ((res/Err opr)
-                         (and (fx= (st/store-err-code (cdr opr)) 3)
-                              (fx= (perr-code (create-edition (car opr) nm ed-new mode cls gen l1 s0)) 0))))))
-        (if ok-step
-          (sweep-create-crashes fs0 nm ed ed-new mode cls gen l1 s0 (fx+ step 1) max-step)
-          nil)))))
+(def- sweep-create-crashes ((fs0 st/SimFs) (mode i64) (step i64) (max-step i64)) -> bool
+  (or (fx> step max-step)
+      (steps (((res/Err (cons f _)) (create (st/sim-set-crash-after fs0 step) "mat" (ed1) mode 2))
+              (:check (match (open-rw (st/sim-crash f t) "mat")
+                        ((res/Ok o) (and (st/simopenres-writable o)
+                                         (fx> (len (dur (st/simopenres-fs o) "mat" (ed1) ".stable")) 40)))
+                        ((res/Err pr) (and (fx= (st/store-err-code (cdr pr)) 3)
+                                           (perr= (create (car pr) "mat" (ed2) mode 2) 0))))))
+        (sweep-create-crashes fs0 mode (fx+ step 1) max-step))))
 
 ;; Group 7: exhaustive step-boundary crash matrices for creation (steps 1..8, full & normal), second crash during
 ;; stabilization/destruction, and multi-edition preflight ordering (class mismatch before intent quarantine).
 (def- g-crash-matrix () -> bool
-  (let* ((ed1 "0123456789abcdef") (ed2 "fedcba9876543210") (nm "mat")
-         (gen (mk-gen)) (l1 (mk-log1))
-         (s0-full (mk-slot 1 2 2 1048576))
-         (s0-norm (mk-slot 1 1 2 1048576))
-         (fs0 (st/sim-fs-new 2 2 nil t "boot-1"))
+  (let* ((fs0 (native-fs 2 "boot-1"))
          ;; Multi-edition preflight: ed1 is destroying cls=1 with active intent-quar, ed2 is stable cls=2;
          ;; under adapter cls=1, destroy MUST check class mismatch FIRST (return 8, NOT 7) and mutate nothing!
-         (md1 (ok-str (st/admd-encode (st/make-destroyrec 2 1 ed1 nm))))
-         (mk2 (ok-str (st/admk-encode (st/make-creationrec 2 2 1048576 ed2 nm))))
-         (mt2 (ok-str (st/admt-encode (st/make-creationrec 2 2 1048576 ed2 nm))))
-         (fm0 (st/sim-put-raw (st/sim-put-raw (st/sim-put-raw (st/sim-put-raw (st/sim-put-raw
-                                                                                (st/sim-fs-new 1 2 nil t "boot-1")
-                                                                                nm ed1 ".destroying" md1 t)
-                                                                              nm ed1 ".intent-failed-boot-1" "" t)
-                                                              nm ed2 ".created" mk2 t)
-                                              nm ed2 ".stable" mt2 t)
-                              nm ed2 "manifest.0" s0-full t)))
+         (fd1 (seed (seed (native-fs 1 "boot-1") "mat" (ed1) ".destroying" (destroying "mat" (ed1) 2 1))
+                    "mat" (ed1) ".intent-failed-boot-1" ""))
+         (fm0 (seed (seed (seed fd1 "mat" (ed2) ".created" (created "mat" (ed2) 2 2)) "mat" (ed2) ".stable" (stable "mat" (ed2) 2 2))
+                    "mat" (ed2) "manifest.0" (mk-slot 1 2 2 1048576))))
     (and (chk "full create step-boundary crash matrix (steps 1..8) recovers cleanly via open or fresh create"
-              (sweep-create-crashes fs0 nm ed1 ed2 2 2 gen l1 s0-full 1 8))
+              (sweep-create-crashes fs0 2 1 8))
          (chk "normal create step-boundary crash matrix (steps 1..8) recovers cleanly"
-              (sweep-create-crashes fs0 nm ed1 ed2 1 2 gen l1 s0-norm 1 8))
+              (sweep-create-crashes fs0 1 1 8))
          (chk "second crash during stabilization (write & flush) and full destroy crash sweep (steps 1..10)"
-              (match (create-edition (st/sim-set-crash-after fs0 7) nm ed1 2 2 gen l1 s0-full)
-                ((res/Ok _) nil)
-                ((res/Err pr)
-                 (let* ((fc1 (st/sim-crash (car pr) t))
-                        ;; Step 2 crashes before .stable write; step 3 crashes before .stable flush!
-                        (o2 (st/sim-open-name (st/sim-set-crash-after fc1 2) nm nil t))
-                        (o3 (st/sim-open-name (st/sim-set-crash-after fc1 3) nm nil t)))
-                   (match o2
-                     ((res/Ok _) nil)
-                     ((res/Err pr2)
-                      (and (fx= (perr-code o3) 7)
-                           (match (st/sim-open-name (st/sim-crash (car pr2) t) nm nil t)
-                             ((res/Err _) nil)
-                             ((res/Ok ores)
-                              ;; Sweep ALL destruction step boundaries (write, flush, 5 file unlinks, dir flush,
-                              ;; .destroying unlink, final flush = steps 1..10)!
-                              (sweep-destroy-crashes (st/simopenres-fs ores) nm ed1 1 10))))))))))
+              (steps (((res/Err (cons f _)) (create (st/sim-set-crash-after fs0 7) "mat" (ed1) 2 2))
+                      (:let fc1 (st/sim-crash f t))
+                      ;; Step 2 crashes before .stable write; step 3 crashes before .stable flush!
+                      ((res/Err (cons f2 _)) (open-rw (st/sim-set-crash-after fc1 2) "mat"))
+                      (:check (perr= (open-rw (st/sim-set-crash-after fc1 3) "mat") 7))
+                      (o (open-rw (st/sim-crash f2 t) "mat")))
+                ;; Sweep ALL destruction step boundaries (write, flush, 5 file unlinks, dir flush,
+                ;; .destroying unlink, final flush = steps 1..10)!
+                (sweep-destroy-crashes (st/simopenres-fs o) 1 10)))
          (chk "multi-edition destroy checks class mismatch (8) BEFORE unreadable .destroying & intent quar (7)"
-              (let ((fm-unr (st/sim-set-unreadable fm0 nm ed1 ".destroying" t)))
-                (and (expect (res/Err pr) (st/sim-destroy-name fm0 nm)
-                       (and (fx= (st/store-err-code (cdr pr)) 8)
-                            (equal (st/sim-get-pending (car pr) nm ed2 ".destroying") "")))
-                     (expect (res/Err pr) (st/sim-destroy-name fm-unr nm)
-                       (and (fx= (st/store-err-code (cdr pr)) 8)
-                            (equal (st/sim-get-pending (car pr) nm ed2 ".destroying") ""))))))
+              (all= (lambda ((fm st/SimFs)) -> bool
+                      (steps ((f (fails (destroy fm "mat") 8))) (equal (pend f "mat" (ed2) ".destroying") ""))) t
+                (list fm0 (st/sim-set-unreadable fm0 "mat" (ed1) ".destroying" t))))
+         ;; Seed a stray file `.a` sorting lexicographically before `.created` to pin explicit `.created`-first
+         ;; ordering independent of directory listing order.
+         ;; Steps: 1=write .destroying, 2=flush .destroying, 3=unlink .created, 4=crash before next unlink!
          (chk "destroy unlinks .created first while .destroying stands (section 5 ordering)"
-              (match (create-edition fs0 nm ed1 2 2 gen l1 s0-full)
-                ((res/Err _) nil)
-                ((res/Ok f-live)
-                 ;; Seed a stray file `.a` sorting lexicographically before `.created` to pin explicit `.created`-first
-                 ;; ordering independent of directory listing order.
-                 ;; Steps: 1=write .destroying, 2=flush .destroying, 3=unlink .created, 4=crash before next unlink!
-                 (let ((f-stray (st/sim-put-raw f-live nm ed1 ".a" "x" t)))
-                   (expect (res/Err pr) (st/sim-destroy-name (st/sim-set-crash-after f-stray 4) nm)
-                     (and (fx= (st/store-err-code (cdr pr)) 7)
-                          (equal (st/sim-get-pending (car pr) nm ed1 ".created") "")
-                          (equal (st/sim-get-pending (car pr) nm ed1 ".a") "x")
-                          (fx> (len (st/sim-get-pending (car pr) nm ed1 ".destroying")) 30))))))))))
+              (steps ((f-live (create fs0 "mat" (ed1) 2 2))
+                      (f (fails (destroy (st/sim-set-crash-after (seed f-live "mat" (ed1) ".a" "x") 4) "mat") 7)))
+                (and (equal (pend f "mat" (ed1) ".created") "") (equal (pend f "mat" (ed1) ".a") "x")
+                     (fx> (len (pend f "mat" (ed1) ".destroying")) 30)))))))
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
-  (cond
-    ((not (g-errors-validators)) 1)
-    ((not (g-records)) 2)
-    ((not (g-classify-gate)) 3)
-    ((not (g-quar-hcache)) 4)
-    ((not (g-sim-core)) 5)
-    ((not (g-sim-quar-dest)) 6)
-    ((not (g-crash-matrix)) 7)
-    ((not (g-record-boundaries)) 8)
-    (t 0)))
+  (run-groups (list g-errors-validators g-records g-classify-gate g-quar-hcache g-sim-core g-sim-quar-dest
+                    g-crash-matrix g-record-boundaries) 1))
