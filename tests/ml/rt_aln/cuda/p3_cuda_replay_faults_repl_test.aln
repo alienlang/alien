@@ -1,0 +1,1104 @@
+;;; Pure-Alien CUDA launch, capture, replay and failure contracts; auto-discovered by the ML rt_aln runner.
+;;; Scope: exact device packets for paged/FA4/fallback, WGMMA fallback, VLM, MLA, Shampoo and user PTX;
+;;; FP8Lt descriptor/marshalling; cold capture and stream pins; PLAN patch, fallback and destroy;
+;;; recoverable cleanup and poisoned-context quarantine. These are the exact legacy source paths:
+;;;   tests/ml/ffi/cuda_leaves/m18_bd10_paged_fa4_abi_test.aln
+;;;   tests/ml/ffi/cuda_leaves/m18_bd15_wgmma_fp8lt_vlm_mlafp8_test.aln
+;;;   tests/ml/ffi/cuda_leaves/m18_cuda_launch_abi_test.aln
+;;;   tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_test.aln
+;;;   tests/ml/ffi/cuda_leaves/m18_gpu_launch_trace_fs_test.aln
+;;;   tests/ml/ffi/cuda_leaves/m18_plan_traces_fs_test.aln
+;;;   tests/ml/ffi/cuda_leaves/m18_w4a_graph_flash_shampoo_fs_test.aln
+;;;   tests/ml/ffi/cuda_leaves/m18_w11_cuda_dist_graph_fs_test.aln
+;;;   tests/ml/gpu/m12_bh5_cuda_static_test.aln
+;;;   tests/ml/gpu/m9_cudagraph_r12_test.aln
+;;;   tests/ml/runtime_leaves/m18_w8b_cuda_core_fs_test.aln
+;;;   tests/ml/runtime_leaves/m18_w10d_cuda_shampoo_cg_fs_test.aln
+;;; All legacy paths and physical GPU hardware gates stay retained, including the uncertified
+;;; Blackwell header and the legacy C ABI, daemon startup, sanitizer, distributed integration,
+;;; and 19-mutant launch gates. This is not whole-file equivalence.
+
+(import core.plan_ptr_patch :as plan)
+(import cuda_optim_core :as opt)
+(import cuda_optim_state :as shampoo)
+(import cuda_optim :as optim)
+(import cuda_attn_ctx :as ac)
+(import cuda_attn_flash :as flash)
+(import cuda_attn :as attn)
+(import hopper_blackwell :as hb)
+(import cuda_frontier_llms :as frontier)
+(import cuda_frontier_llms_core :as fc)
+(import cuda_cublaslt_fp8 :as fp8)
+(import cuda_cublaslt_model :as lt)
+(import hopper_wgmma_tma :as wg)
+(import hopper_wgmma_ctx :as wc)
+(import cuda_core_vision_ctx :as vc)
+(import cuda_core_vision :as vision)
+(import cuda_cublas_classic :as cb)
+
+(extern-c mock-mmap "mmap" ((addr c-ptr) (size u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c mock-munmap "munmap" ((addr c-ptr) (size u64)) -> i32)
+
+;; A scoped recorder keeps separate CUDA identities for every acquisition, including successive graphs.
+(struct Recorder (token i64))
+
+;; Start with an empty audit log and no owned resources.
+(def- recorder () -> Recorder !ffi
+  (make-recorder (ffi-handle-new (map 'next 10000 'live (map) 'functions (map) 'held (map) 'attn-loaded (map) 'states (map)))))
+
+;; The CUDA adapter threads only this token; no effectful closure lives in the state.
+(def- bag ((m Recorder) (k sym)) -> any !ffi (get (ffi-handle-get (recorder-token m)) k))
+;; Replaces one audit field.
+(def- bag! ((m Recorder) (k sym) (v any)) -> any !ffi
+  (ffi-handle-set (recorder-token m) (put (ffi-handle-get (recorder-token m)) k v)))
+
+;; Record attempts, including the failed call; fail exactly the requested occurrence once.
+(def- record! ((m Recorder) (op sym) (a list)) -> i64 !ffi
+  (bag! m 'trace (cons (cons op a) (bag m 'trace)))
+  (let ((f (bag m 'fault)))
+    (cond ((or (null f) (not (eq op (car f)))) 0)
+          ((> (nth 1 f) 0) (bag! m 'fault (list op (- (nth 1 f) 1) (nth 2 f))) 0)
+          (t (bag! m 'fault nil) (nth 2 f)))))
+
+;; Read and reset the audit log between requests, not the resource state.
+(def- trace! ((m Recorder)) -> list !ffi
+  (let ((xs (reverse (bag m 'trace)))) (bag! m 'trace nil) xs))
+
+;; Allocate one distinct fake handle; device fixtures choose an aligned starting address.
+(def- acquire! ((m Recorder) (kind sym) (v any)) -> i64 !ffi
+  (let ((p (bag m 'next)))
+    (bag! m 'next (+ p 4096))
+    (bag! m 'live (put (bag m 'live) p (cons kind v))) p))
+
+;; Reject use of a wrong-kind or dead handle, including any second release.
+(def- resource ((m Recorder) (kind sym) (p any)) -> any !ffi
+  (let ((x (get (bag m 'live) p)))
+    (if (and x (eq (car x) kind)) (cdr x)
+      (error (cat "invalid mock resource " (format-sexp (list kind p x)))))))
+
+;; Return driver ownership once; borrowed function handles fail their next owner check.
+(def- release! ((m Recorder) (kind sym) (p any)) -> i64 !ffi
+  (resource m kind p)
+  (bag! m 'live (del (bag m 'live) p)) 0)
+
+;; A quarantine is not a premature free: the context still owns the object until it dies.
+(def- hold! ((m Recorder) (kind sym) (p any)) -> i64 !ffi
+  (resource m kind p)
+  (bag! m 'held (put (bag m 'held) p kind))
+  (release! m kind p))
+
+;; A function is borrowed from its module. Launches recheck the owner before reading its name.
+(def- bind-fn! ((m Recorder) (md any) (name str)) -> i64 !ffi
+  (resource m 'module md)
+  (let ((f (bag m 'next)))
+    (bag! m 'next (+ f 4096))
+    (bag! m 'functions (put (bag m 'functions) f (cons md name))) f))
+
+;; Resolve a function without making the expected trace from the fixture's call arguments.
+(def- entry ((m Recorder) (f any)) -> str !ffi
+  (let ((x (get (bag m 'functions) f))) (resource m 'module (car x)) (cdr x)))
+
+;; Fail at the first mismatch and count each independent assertion.
+(def- same ((label str) (got any) (want any)) -> i64 !io
+  (if (equal got want) 1
+    (progn (print (cat "[FAIL] " label ": got " (format-sexp got) ", want " (format-sexp want))) (error label))))
+
+;; Check each ordered event so a missing call cannot hide behind a final counter.
+(def- events ((label str) (got list) (want list) (i i64)) -> i64 !io
+  (let ((where (cat label " event " (str i))))
+    (if (or (null got) (null want)) (same (cat where " (end)") got want)
+      (+ (same where (car got) (car want)) (events label (cdr got) (cdr want) (+ i 1))))))
+
+;; Protocol refusals outlive trace drains and are separate from deliberately injected errors.
+(def- mock-violations ((m Recorder)) -> list !ffi (bag m 'violations))
+
+;; Fail on the Alien side of the ABI even if the runtime ignored the driver's error status.
+(def- check-mock! ((m Recorder) (label str)) -> i64 !ffi
+  (let ((xs (mock-violations m)))
+    (if (null xs) 1 (error (cat label " mock violations: " (format-sexp (reverse xs)))))))
+
+;; A failed injection must have fired, and each owning handle must have been released exactly once.
+(def- done! ((m Recorder) (label str)) -> i64 (!io !ffi)
+  (let ((n (+ (check-mock! m label)
+              (same (cat label " live resources") (map-keys (bag m 'live)) nil)
+              (same (cat label " consumed fault") (bag m 'fault) nil)
+              (same (cat label " quarantined resources") (map-keys (bag m 'held)) nil))))
+    (ffi-handle-free (recorder-token m)) n))
+
+;;; Native callbacks for the raw-pointer PLAN CUDA adapter. The page holds only the recorder token;
+;;; the recorded graph keeps snapshots of CUDA_KERNEL_NODE_PARAMS, never host argv aliases.
+
+;; A fixed, process-private slot lets C ABI callbacks recover the scoped recorder.
+(def- callback-page () -> i64 35184372088832)
+;; The callback executes on the same thread as plan-run-ptrs!.
+(def- callback-recorder () -> Recorder !ffi
+  (make-recorder (ffi-read-i64-fx (callback-page) 0)))
+
+;; Snapshot the fixture's two pointer arguments and one scalar, not their host addresses.
+(def- arg-cells ((a i64)) -> list !ffi
+  (if (= a 0) (error "null kernel argv"))
+  (let ((x (ffi-read-i64-fx a 0)) (y (ffi-read-i64-fx a 8)) (s (ffi-read-i64-fx a 16)))
+    (if (or (= x 0) (= y 0) (= s 0)) (error "null kernel argument cell"))
+    (list (ffi-read-u64 x 0) (ffi-read-u64 y 0) (ffi-read-u32 s 0))))
+
+;; Driver ABI values and offsets, not PlanCtx's private storage layout.
+(def- node-packet ((p i64)) -> list !ffi
+  (if (= p 0) (error "null graph node packet"))
+  (if (not (equal (list (ffi-read-u64 p 48) (ffi-read-u64 p 56) (ffi-read-u64 p 64)) '(0 0 0)))
+    (error "unexpected extra, kern, or context in graph node"))
+  (list (ffi-read-u64 p 0)
+        (list (ffi-read-u32 p 8) (ffi-read-u32 p 12) (ffi-read-u32 p 16))
+        (list (ffi-read-u32 p 20) (ffi-read-u32 p 24) (ffi-read-u32 p 28))
+        (ffi-read-u32 p 32) (arg-cells (ffi-read-i64-fx p 40))))
+
+;; Convert fixture CUfunction to a stable kernel name without losing any parameters.
+(def- node-name ((p list)) -> list
+  (cons (case (car p) (101 "project_rows") (102 "commit_rows") (else (error "unknown plan function"))) (cdr p)))
+
+;; Writes a driver output handle only after success.
+(def- output! ((out i64) (v int)) -> i64 !ffi (ffi-write-u64 out 0 v) 0)
+
+;; Create flags belong to the ABI and are part of the trace.
+(def- cg-create ((out i64) (flags i64)) -> i64 !ffi
+  (if (= out 0) (error "null graph output"))
+  (let* ((m (callback-recorder)) (r (record! m 'graph-create (list flags))))
+    (if (= r 0) (output! out (acquire! m 'graph nil)) r)))
+
+;; Walk the entire ABI array in order; each dependency must be a live node of this graph.
+(def- graph-deps ((m Recorder) (g i64) (p i64) (n i64) (i i64) (acc list)) -> list !ffi
+  (if (= i n) (reverse acc)
+    (let ((d (ffi-read-u64 p (* 8 i))))
+      (if (not (= (car (resource m 'node d)) g)) (error "dependency belongs to another graph"))
+      (graph-deps m g p n (+ i 1) (cons d acc)))))
+
+;; Each node is owned by its graph; validate all dependencies before reading or accepting the new packet.
+(def- cg-add ((out i64) (g i64) (deps i64) (nd i64) (p i64)) -> i64 !ffi
+  (if (= out 0) (error "null node output"))
+  (let* ((m (callback-recorder)) (nodes (resource m 'graph g)))
+    (if (and (> nd 0) (= deps 0)) (error "null dependency array"))
+    ;; Nodes of g can only occupy slots acquired after g. Bound the ABI read without walking its node list.
+    (if (>= nd (/ (- (bag m 'next) g) 4096)) (error "too many dependencies"))
+    (let* ((dep (graph-deps m g deps nd 0 nil)) (k (node-packet p))
+           (rc (record! m 'graph-add (list g nd dep (node-name k)))))
+      (if (not (= rc 0)) rc
+        (let ((n (acquire! m 'node (cons g k))))
+          (bag! m 'live (put (bag m 'live) g (cons 'graph (cons n nodes)))) (output! out n))))))
+
+;; Preserve driver node insertion order, including the identity used by SetParams.
+(def- snapshots ((m Recorder) (ns list)) -> list !ffi
+  (if (null ns) nil (cons (cons (car ns) (cdr (resource m 'node (car ns)))) (snapshots m (cdr ns)))))
+
+;; A new executable uses the original snapshots until the runtime patches it.
+(def- cg-inst ((out i64) (g i64) (flags i64)) -> i64 !ffi
+  (if (= out 0) (error "null executable output"))
+  (let* ((m (callback-recorder)) (ns (resource m 'graph g)) (rc (record! m 'graph-instantiate (list g flags))))
+    (if (= rc 0) (output! out (acquire! m 'exec (cons g (snapshots m (reverse ns))))) rc)))
+
+;; Rewrites only the specified node, keeping the graph's order.
+(def- replace-node ((xs list) (n i64) (k list)) -> list
+  (cond ((null xs) (error "node not in executable"))
+        ((= (caar xs) n) (cons (cons n k) (cdr xs)))
+        (t (cons (car xs) (replace-node (cdr xs) n k)))))
+
+;; A failed update leaves the old executable packet untouched.
+(def- cg-set ((e i64) (n i64) (p i64)) -> i64 !ffi
+  (let* ((m (callback-recorder)) (ex (resource m 'exec e)) (origin (car (resource m 'node n)))
+         (k (node-packet p)) (rc (record! m 'graph-set (list e n (node-name k)))))
+    (if (not (= origin (car ex))) (error "wrong graph node for executable"))
+    (if (= rc 0) (bag! m 'live (put (bag m 'live) e (cons 'exec (cons origin (replace-node (cdr ex) n k))))))
+    rc))
+
+;; Transforms a short fixture list without changing its execution order.
+(def- (map-list a b) ((f (fn (a) b !pure)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+
+;; Replaying records the actual packets of the executable, not the currently supplied host buffers.
+(def- cg-launch ((e i64) (stream i64)) -> i64 !ffi
+  (let* ((m (callback-recorder)) (ex (resource m 'exec e)) (r (record! m 'graph-launch (list e stream))))
+    (if (= r 0) (record! m 'graph-executed (list (map-list (lambda (x) (node-name (cdr x))) (cdr ex))))) r))
+
+;; Destroying a graph takes all its nodes with it.
+(def- release-nodes! ((m Recorder) (ns list)) -> i64 !ffi
+  (if (null ns) 0 (progn (release! m 'node (car ns)) (release-nodes! m (cdr ns)))))
+
+;; Keep a failed destroy live so the production quarantine path must return it later.
+(def- cg-drop ((g i64)) -> i64 !ffi
+  (let* ((m (callback-recorder)) (ns (resource m 'graph g)) (rc (record! m 'graph-destroy (list g))))
+    (if (= rc 0) (progn (release-nodes! m ns) (release! m 'graph g)) rc)))
+
+;; The executable handle is independent of its original graph.
+(def- cg-drop-exec ((e i64)) -> i64 !ffi
+  (let ((m (callback-recorder)))
+    (resource m 'exec e)
+    (let ((rc (record! m 'exec-destroy (list e))))
+      (if (= rc 0) (release! m 'exec e) rc))))
+
+;; Eager fallback uses the same CUDA packet values as the graph, but sends them directly.
+(def- cg-eager ((f i64) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64)
+                (stream i64) (a i64) (extra i64)) -> i64 !ffi
+  (if (not (= extra 0)) (error "unexpected extra"))
+  (record! (callback-recorder) 'eager-launch
+    (list stream (node-name (list f (list gx gy gz) (list bx by bz) sm (arg-cells a))))))
+
+;; An injected wait failure does not invent cleanup inside the driver.
+(def- cg-sync ((s i64)) -> i64 !ffi (record! (callback-recorder) 'sync (list s)))
+
+;; Independent ABI metadata for the two fixture kernels: two addresses and one u32.
+(def- cg-info ((f i64) (p i64) (off i64) (size i64)) -> i64 !ffi
+  (cond ((not (member f '(101 102))) (error "unknown parameter-info function"))
+        ((>= p 3) 1) ; CUDA's normal end-of-parameters response, not a protocol violation.
+        ((or (= off 0) (= size 0)) (error "null parameter-info output"))
+        (t (output! off (* p 8)) (output! size (if (= p 2) 4 8)))))
+
+;; The reserved mock device allocation covers all test addresses, including the wrong-numel probes.
+(def- cg-attr ((out i64) (id i64) (addr i64)) -> i64 !ffi
+  (if (= out 0) (error "null pointer-attribute output"))
+  (if (or (< addr 1048576) (>= addr 2097152)) (error "address outside fixture device allocation"))
+  (case id (2 (ffi-write-i32 out 0 2) 0) (9 (ffi-write-i32 out 0 3) 0)
+           (11 (output! out 1048576)) (12 (output! out 1048576)) (else (error "unknown pointer attribute"))))
+
+;; Declare the CUDA callback signatures once, keeping the C types separate from Alien fixnums.
+(def- cb-name ((f sym)) -> sym (sym (cat "callback-" (symbol-to-string f))))
+;; Generate stable input names for the FFI declaration.
+(def- cb-params ((types list) (i i64)) -> list
+  (if (null types) nil (cons (list (sym (cat "a" (str i))) (car types)) (cb-params (cdr types) (+ i 1)))))
+;; Adapt the ABI's wide inputs to the mock's bounded address space without truncating.
+(def- cb-small ((v int)) -> i64 (if (fixnump v) v (error "wide argument at PLAN mock boundary")))
+;; Catch refusals inside the callback, before C can swallow an unwind as CUDA_SUCCESS.
+(def- callback-status! ((op str) (r any)) -> i64 !ffi
+  (if (eq (at r 0) 'ok) (at r 1)
+    (let ((m (callback-recorder)))
+      (bag! m 'violations (cons (list op (at r 1)) (mock-violations m)))
+      1))) ; CUDA_ERROR_INVALID_VALUE
+
+;; The ABI entry traps the entire fixture call, including bounded-integer conversions.
+(def- cb-def ((row list)) -> any
+  (let ((ps (cb-params (cddr row) 0)))
+    `(def- ,(cb-name (cadr row)) ,(map-list (lambda (p) (list (car p) 'int)) ps) -> i64 (!ffi !try)
+       (callback-status! ,(car row) (xa-try (lambda () -> i64
+         (,(cadr row) ,@(map-list (lambda (p) (list 'cb-small (car p))) ps))))))))
+;; Missing symbols are real NULL lookups, not a made-up reply from the test.
+(def- cb-clause ((row list)) -> any
+  `((equal name ,(car row)) (ffi-callback ,(cb-name (cadr row)) ,(cb-params (cddr row) 0) -> i32)))
+;; Generate the thin wrappers and exact symbol resolver.
+(defmacro plan-driver (&rest rows)
+  `(progn ,@(map-list cb-def rows) (def- lookup ((name str)) -> int !ffi (cond ,@(map-list cb-clause rows) (t 0)))))
+
+(plan-driver
+  ("cuGraphCreate" cg-create c-ptr u32)
+  ("cuGraphAddKernelNode_v2" cg-add c-ptr c-ptr c-ptr u64 c-ptr)
+  ("cuGraphInstantiateWithFlags" cg-inst c-ptr c-ptr u64)
+  ("cuGraphLaunch" cg-launch c-ptr c-ptr)
+  ("cuGraphExecDestroy" cg-drop-exec c-ptr)
+  ("cuGraphDestroy" cg-drop c-ptr)
+  ("cuGraphExecKernelNodeSetParams_v2" cg-set c-ptr c-ptr c-ptr)
+  ("cuLaunchKernel" cg-eager c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr)
+  ("cuStreamSynchronize" cg-sync c-ptr)
+  ("cuFuncGetParamInfo" cg-info c-ptr u64 c-ptr c-ptr)
+  ("cuPointerGetAttribute" cg-attr c-ptr i32 u64))
+
+;; One input, one intermediate and one output. Offset, scalar and launch geometry are all distinguishable.
+(def- register-plan ((x plan/PlanCtx)) -> i64 !ffi
+  (let ((b (plan/make-planbuf 3 17)))
+    (plan/plan-register! x (list b) (list b b)
+      (list (plan/make-planop 101 2 3 4 32 2 1 6144
+              (list (plan/PaOut 0 0) (plan/PaIn 0 4) (plan/PaBytes (bytes-u32 17))))
+            (plan/make-planop 102 5 1 2 64 1 2 8192
+              (list (plan/PaOut 1 8) (plan/PaOut 0 0) (plan/PaBytes (bytes-u32 11))))))))
+
+;; Write public RtDlPtrArg arrays. Only the last row's shape or dtype is ever changed by a refusal probe.
+(def- ptr-row! ((p i64) (address i64) (n i64) (dt i64)) -> i64 !ffi
+  (ffi-write-u64 p 0 address) (ffi-write-u64 p 8 n) (ffi-write-i32 p 16 dt) (ffi-write-i32 p 20 0) 0)
+
+;; Check refusals before asserting a PLAN return code or trace, including cleanup paths that ignore CUDA status.
+(def- plan-status ((m Recorder) (rc i64)) -> i64 !ffi (check-mock! m "PLAN") rc)
+
+;; A later row can fail even when the earlier input has already moved. That move must be atomic with validation.
+(def- replay! ((x plan/PlanCtx) (id i64) (a i64) (b i64) (c i64) (n i64) (dt i64)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf 72)))
+    (ptr-row! p a 17 3) (ptr-row! (+ p 24) b 17 3) (ptr-row! (+ p 48) c n dt)
+    (let ((rc (plan/plan-run-ptrs! x id 77 1 p 2 (+ p 24) 0)))
+      (ffi-free-buf p 72) (plan-status (callback-recorder) rc))))
+
+;; Literal shape and packet oracles, separate from plan registration and from the CUDA recorder.
+(def- packets ((moved bool)) -> list
+  (if moved
+    '(("project_rows" (2 3 4) (32 2 1) 6144 (1064960 1060868 17))
+      ("commit_rows" (5 1 2) (64 1 2) 8192 (1069064 1064960 11)))
+    '(("project_rows" (2 3 4) (32 2 1) 6144 (1052672 1048580 17))
+      ("commit_rows" (5 1 2) (64 1 2) 8192 (1056776 1052672 11)))))
+
+;; A fresh case installs its context for the ABI callbacks and verifies all prerequisites on open.
+(def- open-plan ((m Recorder)) -> plan/PlanCtx !ffi
+  (ffi-write-u64 (callback-page) 0 (recorder-token m))
+  (let ((x (plan/plan-ctx-open-with lookup 3))) (if (plan/planctx-p x) x (error "plan context did not open"))))
+
+;; First launch builds exactly two ordered nodes, with an edge between them, then instantiates and waits.
+(def- first-graph () -> list
+  (let ((ks (packets nil)))
+    (list '(graph-create 0) (list 'graph-add 10000 0 nil (car ks))
+          (list 'graph-add 10000 1 '(14096) (cadr ks)) '(graph-instantiate 10000 0)
+          '(graph-launch 22288 77) (list 'graph-executed ks) '(sync 77))))
+
+;; Wrong shape and same-width wrong dtype must refuse before a driver call, at the exact row.
+(def- bad-replay ((m Recorder) (x plan/PlanCtx) (id i64) (label str) (n i64) (dt i64)) -> i64 (!io !ffi)
+  (let* ((rc (replay! x id 1060864 1064960 1069056 n dt))
+         (a (same label (list rc (plan/plan-error x) (plan/plan-error-text x))
+                  '(-1 (shape . 2) "dtype or element count differs from the plan (2)"))))
+    (+ a (same (cat label " made no driver calls") (trace! m) nil))))
+
+;; Replay the unchanged binding after refusal, then move both outputs and the input without rebuilding.
+(def- check-plan () -> i64 (!io !ffi)
+  (let* ((m (recorder)) (x (open-plan m)) (id (register-plan x))
+         (a (same "first graph status" (replay! x id 1048576 1052672 1056768 17 3) 0))
+         (b (events "first graph" (trace! m) (first-graph) 0))
+         (c (bad-replay m x id "wrong replay shape" 18 3))
+         (d (bad-replay m x id "wrong replay dtype" 17 2))
+         (e (same "unchanged replay status" (replay! x id 1048576 1052672 1056768 17 3) 0))
+         (f (events "unchanged replay" (trace! m) (list '(graph-launch 22288 77) (list 'graph-executed (packets nil)) '(sync 77)) 0))
+         (g (same "rebound replay status" (replay! x id 1060864 1064960 1069056 17 3) 0))
+         (ks (packets t))
+         (h (events "rebound replay" (trace! m)
+               (list (list 'graph-set 22288 18192 (cadr ks)) (list 'graph-set 22288 14096 (car ks))
+                     '(graph-launch 22288 77) (list 'graph-executed ks) '(sync 77)) 0)))
+    (+ a b c d e f g h (same "plan release" (plan-status m (plan/plan-release! x id)) 0)
+       (same "plan close" (plan-status m (plan/plan-ctx-close! x)) 0)
+       (events "plan release" (trace! m) '((exec-destroy 22288) (graph-destroy 10000)) 0) (done! m "rebind"))))
+
+;; An instantiate failure destroys the partial graph before eager fallback; a launch or wait can fail later.
+(def- check-plan-fault ((op sym)) -> i64 (!io !ffi)
+  (let* ((m (recorder)) (x (open-plan m)) (id (register-plan x)) (ks (packets nil))
+         (_ (bag! m 'fault (list op 0 4))) (rc (replay! x id 1048576 1052672 1056768 17 3))
+         (a (same (str op) (list rc (plan/plan-error x))
+                  (case op (graph-instantiate '(0 (none . -1))) (graph-launch '(-11 (driver . 4))) (else '(-10 (poisoned . 4)))))))
+    (+ a (events (str op) (trace! m)
+           (append (list '(graph-create 0) (list 'graph-add 10000 0 nil (car ks)) (list 'graph-add 10000 1 '(14096) (cadr ks))
+                         '(graph-instantiate 10000 0))
+             (case op
+               (graph-instantiate (list '(graph-destroy 10000) (list 'eager-launch 77 (car ks)) (list 'eager-launch 77 (cadr ks)) '(sync 77)))
+               (graph-launch '((graph-launch 22288 77) (sync 77) (exec-destroy 22288) (graph-destroy 10000)))
+               (else (list '(graph-launch 22288 77) (list 'graph-executed ks) '(sync 77))))) 0)
+       (if (eq op 'sync)
+         (+ (same "sync failure retains graph until close" (len (map-keys (bag m 'live))) 4)
+            (same "poisoned plan refuses retry" (list (replay! x id 1048576 1052672 1056768 17 3) (plan/plan-error x))
+                  '(-10 (poisoned . -1)))
+            (same "poisoned retry made no driver calls" (trace! m) nil)) 0)
+       (same "faulted plan close" (plan-status m (plan/plan-ctx-close! x)) 0)
+       (events "faulted plan close" (trace! m) (if (eq op 'sync) '((exec-destroy 22288) (graph-destroy 10000)) nil) 0)
+       (done! m (str op)))))
+
+;; A failure of the second SetParams must not launch the half-patched executable.
+(def- check-plan-update () -> i64 (!io !ffi)
+  (let* ((m (recorder)) (x (open-plan m)) (id (register-plan x)) (ks (packets t))
+         (a (same "update fixture status" (replay! x id 1048576 1052672 1056768 17 3) 0))
+         (b (events "update fixture" (trace! m) (first-graph) 0)))
+    (bag! m 'fault '(graph-set 1 7))
+    (+ a b (same "partial update rebuild status" (replay! x id 1060864 1064960 1069056 17 3) 0)
+       (events "partial update rebuild" (trace! m)
+         (append (list (list 'graph-set 22288 18192 (cadr ks)) (list 'graph-set 22288 14096 (car ks)))
+           '((sync 77) (exec-destroy 22288) (graph-destroy 10000) (graph-create 0))
+           (list (list 'graph-add 26384 0 nil (car ks)) (list 'graph-add 26384 1 '(30480) (cadr ks))
+                 '(graph-instantiate 26384 0) '(graph-launch 38672 77) (list 'graph-executed ks) '(sync 77))) 0)
+       (same "rebuilt plan closes" (plan-status m (plan/plan-ctx-close! x)) 0)
+       (events "rebuilt plan cleanup" (trace! m) '((exec-destroy 38672) (graph-destroy 26384)) 0)
+       (done! m "partial update"))))
+
+;; Destroy failure leaves exactly the graph and its nodes in quarantine; close retries only that handle.
+(def- check-plan-destroy () -> i64 (!io !ffi)
+  (let* ((m (recorder)) (x (open-plan m)) (id (register-plan x))
+         (a (same "destroy fixture status" (replay! x id 1048576 1052672 1056768 17 3) 0))
+         (b (events "destroy fixture" (trace! m) (first-graph) 0)))
+    (bag! m 'fault '(graph-destroy 0 7))
+    (+ a b (same "release drops plan even when CUDA keeps graph" (plan-status m (plan/plan-release! x id)) 0)
+       (events "failed graph destroy" (trace! m) '((exec-destroy 22288) (graph-destroy 10000)) 0)
+       (same "failed destroy retains graph and two nodes" (len (map-keys (bag m 'live))) 3)
+       (same "close drains graph quarantine" (plan-status m (plan/plan-ctx-close! x)) 0)
+       (events "only graph destroy retried" (trace! m) '((graph-destroy 10000)) 0)
+       (done! m "graph destroy"))))
+
+;; A negative probe must refuse through the real C ABI and trip the same guard as ordinary cases.
+(def- probe-refusal ((m Recorder) (op str) (kind sym) (h i64) (rc i64)) -> i64 (!io !ffi !try)
+  (trace! m)
+  (let* ((want (list (list op (cat "invalid mock resource " (format-sexp (list kind h nil))))))
+         (a (same (cat op " refusal status") rc 1))
+         (b (same (cat op " persistent refusal") (mock-violations m) want))
+         (r (xa-try (lambda () -> i64 (check-mock! m op))))
+         (c (same (cat op " violation check rejects") r
+              (vec 'err (cat op " mock violations: " (format-sexp want))))))
+    (bag! m 'violations nil)
+    (+ a b c)))
+
+;; Destroy valid handles once, then issue three illegal calls through the CUDA ABI.
+(def- mock-lifetime-refusals () -> i64 (!io !ffi !try)
+  (let* ((m (recorder)) (g (acquire! m 'graph nil)) (e (acquire! m 'exec (cons g nil)))
+         (drop-g (lookup "cuGraphDestroy")) (drop-e (lookup "cuGraphExecDestroy")) (go (lookup "cuGraphLaunch")))
+    (ffi-write-u64 (callback-page) 0 (recorder-token m))
+    (+ (same "mock initial graph destroy" (call-c-fn (c-fn (c-ptr) -> i32) drop-g g) 0)
+       (probe-refusal m "cuGraphDestroy" 'graph g (call-c-fn (c-fn (c-ptr) -> i32) drop-g g))
+       (same "mock initial exec destroy" (call-c-fn (c-fn (c-ptr) -> i32) drop-e e) 0)
+       (probe-refusal m "cuGraphLaunch" 'exec e (call-c-fn (c-fn (c-ptr c-ptr) -> i32) go e 77))
+       (probe-refusal m "cuGraphExecDestroy" 'exec e (call-c-fn (c-fn (c-ptr) -> i32) drop-e e))
+       (done! m "mock lifetime probes"))))
+
+;; The first dependency is live; the second was released and must still be checked.
+(def- mock-dependency-refusal () -> i64 (!io !ffi !try)
+  (let* ((m (recorder)) (g (acquire! m 'graph nil)) (a (acquire! m 'node (cons g nil)))
+         (b (acquire! m 'node (cons g nil))) (p (ffi-alloc-buf 96)))
+    (ffi-write-u64 (callback-page) 0 (recorder-token m))
+    (bag! m 'live (put (bag m 'live) g (list 'graph a)))
+    (release! m 'node b)
+    (ffi-write-u64 p 0 a) (ffi-write-u64 p 8 b) (ffi-write-u64 p 16 0)
+    (let* ((rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 c-ptr) -> i32)
+                 (lookup "cuGraphAddKernelNode_v2") (+ p 16) g p 2 (+ p 24)))
+           (n (probe-refusal m "cuGraphAddKernelNode_v2" 'node b rc))
+           (out (same "refused dependency wrote no node" (ffi-read-u64 p 16) 0)))
+      (ffi-free-buf p 96)
+      (+ n out (same "mock dependency graph destroy" (cg-drop g) 0) (done! m "mock dependency probe")))))
+
+;; Each PLAN case has its own resource table and callback token.
+(def- plans () -> i64 (!io !ffi !try)
+  (+ (mock-lifetime-refusals) (mock-dependency-refusal)
+     (check-plan) (check-plan-fault 'graph-instantiate) (check-plan-fault 'graph-launch) (check-plan-fault 'sync)
+     (check-plan-update) (check-plan-destroy)))
+
+;;; Shampoo keeps reusable scratch until teardown but must roll back a partially created state immediately.
+
+;; The optimizer owns all state transitions; this adapter supplies only CUDA status, addresses and bytes.
+(def- opt-driver ((op str) (a any)) -> any !ffi
+  (let* ((m (callback-recorder)) (host (bag m 'opt-host)))
+    (cond
+    ((member op '("state-get" "state-set!")) (opt/rt-serve host op a))
+    ((equal op "ptx-emit") "shampoo fixture")
+    ((equal op "ckpt-writer-join") 'unhandled)
+    (t (let* ((s (sym op)) (rc (record! m s a)) (x (car a)))
+         (case s
+           (cu-module-load-data (if (= rc 0) (acquire! m 'module x) (- 0 rc)))
+           (cu-module-get-function (if (= rc 0) (bind-fn! m x (cadr a)) (- 0 rc)))
+           (cu-module-unload (release! m 'module x))
+           (cu-mem-alloc (if (= rc 0) (acquire! m 'device x) 0))
+           (cu-mem-free (release! m 'device x))
+           (cu-mem-quarantine (hold! m 'device x))
+           (defer-stuck-handles (hold! m 'module x))
+           (cu-stream-synchronize rc)
+           (cu-launch-kernel (if (not (equal (entry m x) (cadr a))) (error "wrong Shampoo function identity")) rc)
+           (cu-memset-d8-async
+            (if (not (= (resource m 'device x) (nth 2 a))) (error "wrong Shampoo zero extent")) rc)
+           (else (error (cat "unexpected optimizer driver call: " op)))))))))
+
+;; Preserve exact status and text without comparing opaque error structs.
+(def- opt-result ((r any)) -> any
+  (if (opt/err-p r) (list 'err (opt/rterr-code (cdr r)) (opt/rterr-msg (cdr r))) r))
+
+;; Independent binding order of the Shampoo module, including the kernels not used by create.
+(def- sh-load () -> list
+  '((cu-module-load-data "shampoo" "shampoo fixture")
+    (cu-module-get-function 16384 "sh_adam") (cu-module-get-function 16384 "sh_norm")
+    (cu-module-get-function 16384 "sh_sparse") (cu-module-get-function 16384 "sh_matrix")
+    (cu-module-get-function 16384 "sh_graft") (cu-module-get-function 16384 "sh_tile")
+    (cu-module-get-function 16384 "sh_adam_tw_max") (cu-module-get-function 16384 "sh_adam_tw_reduce")
+    (cu-module-get-function 16384 "sh_adam_tw_apply")))
+
+;; A poisoned context owns deferred memory and modules until context destruction, not until an unsafe free.
+(def- close-shampoo ((m Recorder) (st opt/Rt) (poison bool)) -> i64 (!io !ffi)
+  (optim/cuda-optim-cleanup! st)
+  (+ (events "Shampoo teardown" (trace! m)
+       (if poison '((cu-mem-quarantine 57344) (defer-stuck-handles 16384))
+         '((cu-stream-synchronize 73) (cu-mem-free 57344) (cu-module-unload 16384))) 0)
+     (same "Shampoo teardown poison" (opt/rt-poisoned? st) poison)
+     (same "Shampoo teardown live table" (map-keys (bag m 'live)) nil)
+     (same "Shampoo context-owned quarantine" (bag m 'held)
+           (if poison (map 16384 'module 57344 'device 61440 'device 65536 'device) (map)))))
+
+;; Fail the state scratch allocation after allocating the reduction and state buffers, or fail the first state sync.
+(def- shampoo-fault ((sync-fails bool)) -> i64 (!io !ffi)
+  (let ((m (recorder)) (h (opt/make-rt (map "is-cuda" t "stream" 73))))
+    (ffi-write-u64 (callback-page) 0 (recorder-token m))
+    (bag! m 'opt-host h)
+    (bag! m 'next 16384)
+    (opt/rt-config-set! opt-driver "capturing" t)
+    (let* ((cold (same "cold Shampoo refuses before any driver work"
+                   (opt-result (shampoo/ffi-shampoo-create opt-driver 3 4 4 0 1))
+                   '(err "ERR_CAPTURE" "shampoo_create is not CUDA Graph capturable")))
+           (quiet (same "cold Shampoo made no driver calls" (trace! m) nil)))
+      (opt/rt-config-set! opt-driver "capturing" nil)
+      (+ cold quiet (shampoo-create-fault m h sync-fails)))))
+
+;; Check immediate cleanup separately from ownership of persistent workspace at teardown.
+(def- shampoo-create-fault ((m Recorder) (h opt/RtState) (sync-fails bool)) -> i64 (!io !ffi)
+  (bag! m 'fault (if sync-fails '(cu-stream-synchronize 0 4) '(cu-mem-alloc 2 2)))
+  (let* ((r (opt-result (shampoo/ffi-shampoo-create opt-driver 3 4 4 0 1)))
+           (a (same "Shampoo create failure" r
+                (if sync-fails '(err "ERR_SESSION_POISONED" "shampoo_create stream did not complete")
+                  '(err "ERR_OOM" "shampoo_create: status -2"))))
+           (b (events "Shampoo partial create" (trace! m)
+                (append (sh-load) '((cu-mem-alloc 8208) (cu-mem-alloc 1536) (cu-mem-alloc 5632))
+                  (if sync-fails
+                    '((cu-memset-d8-async 61440 0 1536 73) (cu-stream-synchronize 73)
+                      (cu-mem-quarantine 61440) (cu-mem-quarantine 65536))
+                    '((cu-mem-free 61440)))) 0))
+           (c (same "Shampoo failed state not published" (car (shampoo/ffi-shampoo-reg-stats opt-driver)) 0))
+           (d (same "Shampoo immediate poison" (opt/rt-poisoned? opt-driver) sync-fails))
+           (e (if sync-fails
+                (+ (same "poisoned Shampoo refuses retry" (opt-result (shampoo/ffi-shampoo-create opt-driver 3 4 4 0 1))
+                     '(err "ERR_SESSION_POISONED" "shampoo_create: session is poisoned"))
+                   (same "poisoned Shampoo retry made no CUDA calls" (trace! m) nil)) 0))
+           (f (close-shampoo m opt-driver sync-fails)))
+    (opt/rt-close! h)
+    ;; Models context destruction after verifying exactly what was left in its custody.
+    (bag! m 'held (map))
+    (+ a b c d e f (done! m "Shampoo"))))
+
+;; Fail the second launch in the real Shampoo step and require destroy/recreate rather than a retry.
+(def- shampoo-launch-fault () -> i64 (!io !ffi)
+  (let ((m (recorder)) (h (opt/make-rt (map "is-cuda" t "stream" 73))))
+    (ffi-write-u64 (callback-page) 0 (recorder-token m))
+    (bag! m 'opt-host h)
+    (bag! m 'next 16384)
+    (let* ((r (shampoo/ffi-shampoo-create opt-driver 3 4 4 0 1))
+           (id (opt/value r))
+           (opts (map "lr" 0.01 "beta1" 0.9 "beta2" 0.999 "eps" 0.0001 "weight-decay" 0.0 "graft" 0 "root-iterations" 0))
+           (a (same "Shampoo live state" (list (car r) (car (shampoo/ffi-shampoo-reg-stats opt-driver))) '(ok 1)))
+           (b (events "Shampoo setup" (trace! m)
+                (append (sh-load) '((cu-mem-alloc 8208) (cu-mem-alloc 1536) (cu-mem-alloc 5632)
+                   (cu-memset-d8-async 61440 0 1536 73) (cu-stream-synchronize 73))) 0)))
+      (opt/rt-tensor-put! opt-driver (opt/make-tensorslot 1 0 12 48 '(3 4) t 0 1048576 nil) (map))
+      (opt/rt-tensor-put! opt-driver (opt/make-tensorslot 2 0 12 48 '(3 4) t 0 2097152 nil) (map))
+      (bag! m 'fault '(cu-launch-kernel 1 7))
+      (let* ((c (same "Shampoo step launch fault" (opt-result (shampoo/ffi-shampoo-step opt-driver id 1 2 opts))
+                   '(err "ERR_CUDA" "sh_tile launch failed: 7")))
+             (d (events "Shampoo step packets" (trace! m)
+                  '((cu-launch-kernel 40960 "sh_tile" 1 1 1 256 1 1 0 73
+                      ((ptr 2097152) (ptr 65536) (u32 3) (u32 4) (u32 4) (u32 0) (f32 0.0) (f32 0.0)))
+                    (cu-launch-kernel 40960 "sh_tile" 1 1 1 256 1 1 0 73
+                      ((ptr 65536) (ptr 67072) (u32 3) (u32 4) (u32 4) (u32 2) (f32 0.0) (f32 0.0)))
+                    (cu-stream-synchronize 73)) 0))
+             (e (same "Shampoo failed state refuses retry" (opt-result (shampoo/ffi-shampoo-step opt-driver id 1 2 opts))
+                  '(err "ERR_INVALID_ARG" "shampoo_step: state previously failed; destroy and recreate")))
+             (f (same "Shampoo failed retry is silent" (trace! m) nil))
+             (g (same "Shampoo destroy after drained launch fault" (shampoo/ffi-shampoo-destroy opt-driver id) '(ok . 0)))
+             (i (events "Shampoo failed state cleanup" (trace! m)
+                  '((cu-stream-synchronize 73) (cu-mem-free 61440) (cu-mem-free 65536)) 0))
+             (j (close-shampoo m opt-driver nil)))
+        (opt/rt-close! h)
+        (+ a b c d e f g i j (done! m "Shampoo step"))))))
+
+;;; Check actual KERNEL_LOAD rollback, then a checked launch that acquires temporary device memory.
+
+;; A mock blob declares two ordered operands and the checked-launch error flag.
+(def- user-ptx () -> str
+  ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry audit_kernel(.param .u32 n, .param .f32 scale, .param .u64 flag) { ret; }\n")
+
+;; KERNEL_LOAD sees a real PTX declaration; only the CUDA driver is replaced.
+(impl (vc/CcvDriver Recorder !ffi)
+  (def ccv-env ((m Recorder) (k any)) -> any !ffi
+    (case k ((is-cuda loaded) t) (context 19) (smem-base 49152) (smem-most 98304)
+      (capturing (bag m 'capturing)) (poisoned (bag m 'poisoned)) (else nil)))
+  (def ccv-ptx ((m Recorder) (k sym)) -> str (error "unexpected builtin PTX"))
+  (def ccv-op ((m Recorder) (op sym) (a (list any))) -> (pair any Recorder) !ffi
+    (let* ((x (car a)) (payload (if (eq op 'launch) (cons (entry m x) (cons 83 (cdr a))) a))
+           (rc (record! m op payload)))
+      (cons (case op
+              (take-blob (if (= x 9) (user-ptx) nil))
+              (load-module (if (= rc 0) (cons 0 (acquire! m 'module x)) (cons rc 0)))
+              (get-fn (if (= rc 0) (cons 0 (bind-fn! m x (cadr a))) (cons rc 0)))
+              (fn-smem 0) (fn-attr (entry m x) rc)
+              (unload-module (release! m 'module x))
+              (alloc (if (= rc 0) (acquire! m 'device x) nil))
+              (memset (resource m 'device x) rc) (launch rc) (sync rc)
+              (download (cons rc (bytes-u32 0))) (free (release! m 'device x))
+              (graph-failed (bag! m 'failed t) nil)
+              (poison (bag! m 'poisoned t) nil)
+              (else (error (cat "unexpected vision driver call: " (str op))))) m))))
+
+;; One external kernel with opt-in memory and a separately checked launch.
+(def- load-kernel ((c (vc/Ctx Recorder))) -> (values any (vc/Ctx Recorder)) !ffi
+  (vision/cuda-core-vision-try-dispatch c "KERNEL_LOAD" (vec "ptx" "audit_kernel" "32" "2" "1" "0" "0" "9" "DYN_SMEM=60000")))
+
+;; The exact prefix of the driver load path and the two possible attribute requests.
+(def- user-load () -> list
+  (list '(take-blob 9) (list 'load-module 'user (user-ptx)) '(get-fn 10000 "audit_kernel") '(fn-smem 14096) '(fn-attr 14096 8 60000)))
+
+;; Exhaust setup failures at module, lookup, and opt-in boundaries and assert no partially published kernel.
+(def- kernel-setup-case ((op sym) (reply any) (prefix i64) (needs-unload bool)) -> i64 (!io !ffi)
+  (let ((m (recorder)))
+    (bag! m 'fault (list op 0 7))
+    (bind (r c) (load-kernel (vc/new-ctx m))
+      (let* ((a (same (str op) r reply))
+             (b (events (str op) (trace! m) (append (opt/list-take (user-load) prefix)
+                   (if needs-unload '((unload-module 10000)) nil)) 0)))
+        (vision/cuda-core-vision-shutdown! c)
+        (+ a b (same "failed kernel not published" (trace! m) nil) (same "setup fault is not poison" (bag m 'poisoned) nil)
+           (done! m (str op)))))))
+
+;; Reuse the exact request to prove that a checked launch can succeed after a drained failure.
+(def- launch-user-kernel ((c (vc/Ctx Recorder))) -> (values any (vc/Ctx Recorder)) !ffi
+  (vision/cuda-core-vision-try-dispatch c "KERNEL_LAUNCH"
+    (vec "1" "2" "3" "4" "32" "2" "1" "1" "2" "s:u32:19" "s:f32:1.5" "smem=60000")))
+
+;; Checked launch records non-default dimensions, explicit f32 bits and the actual temporary pointer even on failure.
+(def- kernel-launch-case () -> i64 (!io !ffi)
+  (let ((m (recorder)))
+    (bind (r c) (load-kernel (vc/new-ctx m))
+      (let* ((a (same "kernel setup" r '(ok . "1")))
+             (b (events "kernel setup" (trace! m) (append (user-load) '((fn-attr 14096 9 100))) 0)))
+        (bag! m 'fault '(launch 0 4))
+        (bind (r c) (launch-user-kernel c)
+          (let* ((d (same "checked launch error" r '(err "ERR_CUDA" . "CUDA launch/sync failed: 4")))
+                 (e (events "checked launch rollback" (trace! m)
+                      '((alloc 4) (memset 18192 4 1)
+                        (launch "audit_kernel" 83 2 3 4 32 2 1 60000 ((u . 19) (f . 1069547520) (p . 18192)))
+                        (sync) (free 18192)) 0))
+                 (f (same "launch fault is not poison" (bag m 'poisoned) nil)))
+            (bind (r c) (launch-user-kernel c)
+              (let* ((g (same "checked launch succeeds" r '(ok . "0")))
+                     (h (events "successful checked launch waits before readback" (trace! m)
+                          '((alloc 4) (memset 22288 4 1)
+                            (launch "audit_kernel" 83 2 3 4 32 2 1 60000 ((u . 19) (f . 1069547520) (p . 22288)))
+                            (sync) (download 22288 4) (sync) (free 22288)) 0)))
+                (vision/cuda-core-vision-shutdown! c)
+                (+ a b d e f g h (events "kernel shutdown" (trace! m) '((unload-module 10000)) 0)
+                   (done! m "checked launch"))))))))))
+
+;; Capture rejects the cold load without even consuming its input blob.
+(def- kernel-cold () -> i64 (!io !ffi)
+  (let ((m (recorder)))
+    (bag! m 'capturing t)
+    (bind (r _c) (load-kernel (vc/new-ctx m))
+      (+ (same "cold KERNEL_LOAD" r '(err "ERR_CAPTURE" . "cannot load PTX during capture"))
+         (same "cold KERNEL_LOAD made no calls" (trace! m) nil) (done! m "cold kernel")))))
+
+;; Runs the setup and launch fault matrix.
+(def- kernels () -> i64 (!io !ffi)
+  (+ (kernel-cold)
+     (kernel-setup-case 'load-module '(err "ERR_COMPILE" . "cuModuleLoadDataEx failed: 7") 2 nil)
+     (kernel-setup-case 'get-fn '(err "ERR_COMPILE" . "cuModuleGetFunction(audit_kernel) failed: 7") 3 t)
+     (kernel-setup-case 'fn-attr '(err "ERR_UNSUPPORTED" . "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES=60000) failed: 7") 5 t)
+     (kernel-launch-case)))
+
+;;; Paged split decode and cold capture, with launch fields translated only at the recorder boundary.
+
+;; Return distinct non-overlapping tensor addresses and fixture sizes.
+(def- attn-slot ((h i64)) -> any
+  (let* ((mla (if (and (>= h 21) (<= h 31))
+                (nth (- h 21) '((8 5120) (8 1920) (0 224) (0 224) (9 30912) (2 9) (2 2) (2 2) (0 10240) (0 40) (8 5120))) nil))
+         (dt
+           (cond
+             (mla (car mla))
+             ((<= h 4) 0)
+             ((<= h 6) 2)
+             ((= h 15) 0)
+             (t 8)))
+         (n
+           (cond
+             (mla (cadr mla))
+             ((<= h 6) (nth (- h 1) '(768 768 22528 22528 18 2)))
+             ((<= h 10) nil)
+             ((<= h 15) (nth (- h 11) '(393216 319488 319488 393216 3072)))
+             (t nil)))
+         (bytes (if n (* n (case dt (8 2) (9 1) (else 4))) 0)))
+    (if n (ac/make-tensorslot h dt n bytes bytes t (* h 1048576) nil) nil)))
+
+;; Preserve the operand tag and the rounded bits actually passed to the f32 argument.
+(def- attn-param ((p list)) -> list
+  (if (eq (car p) 'f32) (list 'f32 (f64->f32-bits (cadr p))) p))
+
+;; Model capture id 0, which uses shared scratch. It may reuse a warm block but never grow it under capture.
+(def- attn-work ((m Recorder) (a list)) -> any !ffi
+  (let* ((r (record! m 'workspace! a)) (n (cadr a)) (cap (bag m 'workspace)))
+    (cond ((not (= r 0)) 'oom) ((and cap (>= (cdr cap) n)) (car cap))
+          ((bag m 'capturing) 'cold)
+          (t (record! m 'workspace-alloc (list n))
+             (bag! m 'next 16777216)
+             (let ((p (acquire! m 'device n))) (bag! m 'workspace (cons p n)) p)))))
+
+;; FA4 uses the same recorder but owns its modules and tensor-map descriptors.
+(def- fa4-driver ((op sym) (a (list any))) -> any !ffi
+  (let ((m (callback-recorder)) (x (car a)))
+    (case op
+      (rt-is-cuda (bag m 'blackwell)) (cu-loaded? t)
+      ((cu-mock? cu-capturing? cu-capture-stuck? deterministic? rt-poisoned? env cu-lib-close!) nil)
+      (cu-sym? (member x '("cuLaunchKernelEx" "cuTensorMapEncodeTiled" "cuFuncSetAttribute" "cuModuleUnload")))
+      (ptx-built? (equal x "fa4_sm100"))
+      (rt-stream 97) (max-smem-optin 232448)
+      (device-attr (cons 'ok (case x (75 10) (76 0) (16 152) (else (error "unexpected FA4 device attribute")))))
+      (state-get (get (bag m 'states) x))
+      (state-put! (bag! m 'states (put (bag m 'states) x (cadr a))))
+      (cu-module-load (cons 'ok (acquire! m 'module x)))
+      (cu-module-get-fn (cons 'ok (bind-fn! m x (cadr a))))
+      (has-op? (eq x 'cu-lib-close!))
+      ((cu-module-unload cu-module-unload!) (record! m 'cu-module-unload a) (release! m 'module x))
+      (cu-func-set-attr (entry m x) (record! m op a))
+      (cu-tensor-map-encode
+       (let ((p (bag m 'next-map))) (record! m 'tensor-map a) (bag! m 'next-map (+ p 128)) (cons 'ok p)))
+      (launch-ptx! (record! m op (cons (entry m x) (cdr a))))
+      (cuda-launches++! (record! m op a))
+      (else (error (cat "unexpected FA4 call: " (str op)))))))
+
+;; Offer the production FA4 handler; interpret only its documented unhandled sentinel.
+(def- attn-accel ((m Recorder) (a list)) -> any !ffi
+  (record! m 'accel a)
+  (if (not (equal (car a) "flash-fwd-fa4")) 'unhandled
+    (let* ((x (cadr a)) (r (hb/hopper-blackwell-fa4-try-bf16-fwd fa4-driver
+                             (opt/list-take x 6) (opt/list-take (opt/list-drop x 6) 6)
+                             (nth 12 x) (nth 13 x) (nth 14 x))))
+      (cond ((eq (car r) 'err) r) ((equal (cdr r) 0) 'unhandled) (t (ac/ok ""))))))
+
+;; Just the device operations used by attention; unexpected events fail instead of silently succeeding.
+(impl (ac/AttnDriver Recorder !ffi)
+  (def attn-op ((m Recorder) (op sym) (a (list any))) -> any !ffi
+    (let ((k (car a)))
+      (case op
+        (poisoned? (bag m 'poisoned)) (capturing? (bag m 'capturing)) (tensor-get (attn-slot k))
+        (loaded? (get (bag m 'attn-loaded) k))
+        (load!
+         (record! m op a)
+         (let ((f (bag m 'load-fault)))
+           (if f (progn (bag! m 'load-fault nil) f)
+             (progn (bag! m 'attn-loaded (put (bag m 'attn-loaded) k t)) nil))))
+        (workspace! (attn-work m a)) (accel (attn-accel m a)) (env nil)
+        (state-get (get (bag m 'states) k))
+        (state-put! (bag! m 'states (put (bag m 'states) k (cadr a))))
+        (copy! (record! m op a))
+        (launch!
+         (if (not (get (bag m 'attn-loaded) k)) (error "launch of unloaded attention module"))
+         (record! m 'attn-launch (append (opt/list-take a 9) (list (map-list attn-param (nth 9 a))))))
+        (graph-failed! (record! m op a) (if (bag m 'capturing) (bag! m 'failed t)))
+        (graph-capture! (record! m op a) nil)
+        (else (error (cat "unexpected attention operation: " (str op))))))))
+
+;; Translates only the wire error representation, leaving the result itself unmodified.
+(def- attn-result ((r any)) -> any
+  (if (ac/ok-p r) r (list 'err (ac/rterr-code (cdr r)) (ac/rterr-msg (cdr r)))))
+
+;; Fixed request with two batches, three partitions, and asymmetric query/cache head counts.
+(def- paged ((st (ac/RtState Recorder))) -> any !ffi
+  (attn-result (attn/cuda-attn-try-dispatch st "PAGED_ATTN_DECODE"
+    '("1" "2" "3" "4" "5" "6" "2" "6" "2" "64" "16" "9" "0.5" "4"))))
+
+;; Independent packet oracle: all device pointers, scalar parameters, launch dimensions and shared bytes.
+(def- paged-packets () -> list
+  '((workspace! "paged-decode" 9504)
+    (attn-launch "paged-dec-2" "alien_paged_attn_decode_f32_d64_g4" 3 2 2 128 1 1 0
+      ((ptr 1048576) (ptr 2097152) (ptr 3145728) (ptr 4194304) (ptr 5242880) (ptr 6291456)
+       (ptr 16777216) (ptr 16786432) (ptr 16786576)
+       (u32 6) (u32 2) (u32 3) (u32 1) (u32 9) (u32 11) (u32 4) (u32 3) (f32 1060678203)))
+    (attn-launch "paged" "alien_paged_attn_reduce_f32" 6 2 1 256 1 1 0
+      ((ptr 1048576) (ptr 16777216) (ptr 16786432) (ptr 16786576) (ptr 6291456)
+       (u32 6) (u32 64) (u32 3) (u32 4) (u32 9)))))
+
+;; Cold base and specialization refuse independently; eager and id-0 capture use the same shared scratch.
+(def- paged-capture () -> i64 (!io !ffi)
+  (let* ((m (recorder)) (st (ac/rt-state-new m)))
+    (bag! m 'capturing t)
+    (let* ((a (same "paged cold base" (paged st)
+                 '(err "ERR_INVALID_ARG" "paged attention module must be loaded before CGRAPH_BEGIN (run one eager step first)")))
+           (b (same "paged cold base made no CUDA calls" (trace! m) nil)))
+      (bag! m 'attn-loaded (map "paged" t))
+      (let* ((c (same "paged cold variant" (paged st)
+                  '(err "ERR_INVALID_ARG" "paged attention decode variant must be JIT-compiled before CGRAPH_BEGIN (run one eager step first)")))
+             (d (same "paged cold variant made no CUDA calls" (trace! m) nil)))
+        (bag! m 'attn-loaded (map "paged" t "paged-dec-2" t))
+        (let* ((e (same "paged cold scratch" (paged st) '(err "ERR_OOM" "paged attention graph workspace unavailable")))
+               (f (events "cold capture does not allocate" (trace! m) '((workspace! "paged-decode" 9504)) 0)))
+          (bag! m 'capturing nil)
+          (bag! m 'attn-loaded (map "paged" t))
+          (let* ((g (same "paged eager warm-up" (paged st) '(ok . "")))
+                 (h (events "eager paged packets" (trace! m)
+                      (append '((load! "paged-dec-2" (("alien_paged_attn_decode_f32_d64_g4" 0)))
+                                (workspace! "paged-decode" 9504) (workspace-alloc 9504)) (cdr (paged-packets))) 0)))
+            (bag! m 'capturing t)
+            (let* ((i (same "paged warmed capture" (paged st) '(ok . "")))
+                   (j (events "captured paged packets" (trace! m) (paged-packets) 0)))
+              ;; This scratch belongs to the outer driver, not the attention entry point.
+              (release! m 'device 16777216)
+              (+ a b c d e f g h i j (done! m "paged capture")))))))))
+
+;; An FP8 prepare refusal spoils the capture without loading or launching anything.
+(def- flash-cold () -> i64 (!io !ffi)
+  (let* ((m (recorder)) (st (ac/rt-state-new m)))
+    (bag! m 'capturing t)
+    (+ (same "cold FLASH_ATTN_PREPARE" (attn-result (flash/flash-dispatch st "FLASH_ATTN_PREPARE" nil))
+         '(err "ERR_INVALID_ARG" "run FLASH_ATTN_PREPARE before CUDA Graph capture"))
+       (same "cold FLASH_ATTN_FP8_PREPARE" (attn-result (flash/flash-dispatch st "FLASH_ATTN_FP8_PREPARE" nil))
+         '(err "ERR_CAPTURE" "call FLASH_ATTN_FP8_PREPARE before CUDA Graph capture"))
+       (events "Flash cold effects" (trace! m) '((graph-failed!)) 0)
+       (same "Flash capture spoiled" (bag m 'failed) t) (done! m "Flash cold"))))
+
+;; Setup failures are terminal for the mandatory Flash module, not invitations to try optional kernels.
+(def- flash-start-case ((fault list) (message str)) -> i64 (!io !ffi)
+  (let* ((m (recorder)) (st (ac/rt-state-new m)))
+    (bag! m 'load-fault fault)
+    (let* ((a (same "Flash startup driver fault" (attn-result (flash/flash-dispatch st "FLASH_ATTN_PREPARE" nil))
+                 (list 'err "ERR_CUDA" message)))
+           (tr (trace! m)))
+      (+ a (same "only mandatory Flash load attempted" (map-list (lambda (e) (opt/list-take e 2)) tr) '((load! "flash")))
+         (same "failed Flash module not published" (bag m 'attn-loaded) (map))
+         (same "Flash failure consumed" (bag m 'load-fault) nil) (done! m message)))))
+
+;; Distinguish mandatory load, symbol resolution, shared-memory opt-in and training-entry diagnostics.
+(def- flash-startup () -> i64 (!io !ffi)
+  (+ (flash-start-case '(load nil 218) "cuModuleLoadDataEx(FlashAttention) failed: 218")
+     (flash-start-case '(symbol "s3_flash_delta_f32" 500) "cuModuleGetFunction(s3_flash_delta_f32) failed: 500")
+     (flash-start-case '(attr "flash_fwd_f32_d64" 7) "cuFuncSetAttribute(flash_fwd_f32_d64, 49152 B shared) failed: 7")
+     (flash-start-case '(attr "flash_fwd_f32_d128" 8) "cuFuncSetAttribute(flash_fwd_f32_d128, 81920 B shared) failed: 8")
+     (flash-start-case '(symbol "flash_train_prep_bf16" 500) "FlashAttention training kernel flash_train_prep_bf16 setup failed: 500")))
+
+;; Independent BSHD descriptor request, checked before each launch argument refers to its encoded identity.
+(def- fa4-map ((p int) (h int) (s int)) -> list
+  (list 'tensor-map
+    (map 'ptr p 'dtype 9 'rank 4 'gdim (list 128 h s 3) 'gstr (list 256 (* h 256) (* s h 256))
+         'box '(64 1 128 1) 'estr '(1 1 1 1) 'interleave 0 'swizzle 3 'l2 2 'oob 0)))
+
+;; Compare the entire fast-path/fallback selection and CUDA submission for the same request.
+(def- flash-forward ((fast bool)) -> i64 (!io !ffi)
+  (let* ((m (recorder)) (st (ac/rt-state-new m))
+         (offer '(11534336 12582912 13631488 14680064 15728640 0 3 8 4 128 208 128 0.125 0 1)))
+    (ffi-write-u64 (callback-page) 0 (recorder-token m))
+    (bag! m 'blackwell fast)
+    (bag! m 'next-map 4096)
+    (bag! m 'attn-loaded (map "flash" t))
+    (let* ((a (same "Flash forward" (attn-result (flash/flash-dispatch st "FLASH_ATTN_FWD"
+                  '("11" "12" "13" "14" "15" "0" "3" "8" "4" "128" "208" "128" "0.125" "0" "bshd"))) '(ok . "")))
+           (b (events "Flash selected path" (trace! m)
+                (append (list (list 'accel "flash-fwd-sm90a" offer) (list 'accel "flash-fwd-fa4" offer))
+                  (if fast
+                    (list '(cu-func-set-attr 14096 8 165888) '(cu-func-set-attr 18192 8 165888)
+                      '(cu-func-set-attr 22288 8 199680) '(cu-func-set-attr 26384 8 199680)
+                      '(cu-func-set-attr 30480 8 149504) '(cu-func-set-attr 34576 8 166912)
+                      '(cu-func-set-attr 38672 8 232448) '(cu-func-set-attr 42768 8 232448)
+                      (fa4-map 11534336 8 128) (fa4-map 12582912 4 208) (fa4-map 13631488 4 208)
+                      '(launch-ptx! "fa4_fwd_bf16_bshd_d128" 24 1 1 192 1 1 165888 97
+                        ((tmap 4096) (tmap 4224) (tmap 4352) (ptr 14680064) (ptr 15728640) (ptr 0)
+                         (i32 3) (i32 8) (i32 4) (i32 128) (i32 208) (f32bits 1040187392) (i32 0)))
+                      '(cuda-launches++!))
+                    '((attn-launch "flash" "flash_fwd_bf16_d128" 2 24 1 128 1 1 0
+                        ((ptr 11534336) (ptr 12582912) (ptr 13631488) (ptr 14680064) (ptr 15728640)
+                         (u32 128) (u32 208) (u32 8) (u32 2) (f32 1040187392) (u32 0) (ptr 0) (u32 1)))))) 0)))
+      (+ a b (if fast (+ (same "FA4 shutdown status" (hb/hopper-blackwell-fa4-shutdown fa4-driver) 1)
+                         (same "FA4 shutdown clears state" (get (bag m 'states) 'fa4) nil)) 0)
+         (events "Flash teardown" (trace! m) (if fast '((cu-module-unload 10000)) nil) 0) (done! m "Flash forward")))))
+
+;; MLA uses exact capture retention order and source/destination byte offsets for its I32 transfer.
+(def- mla-capture () -> i64 (!io !ffi)
+  (let* ((m (recorder)) (st (ac/rt-state-new m)))
+    (bag! m 'capturing t)
+    (+ (same "cold MLA" (attn-result (attn/cuda-attn-try-dispatch st "MLA_PREPARE" nil))
+         '(err "ERR_CAPTURE" "run MLA_PREPARE before CUDA Graph capture"))
+       (same "MLA captured offsets" (attn-result (attn/cuda-attn-try-dispatch st "MLA_COPY_I32" '("5" "3" "6" "1" "1"))) '(ok . ""))
+       (events "MLA captured offsets" (trace! m) '((graph-capture! (5 6)) (copy! 6291460 5242892 4)) 0)
+       (done! m "MLA capture"))))
+
+;; One actual FP8-cache tensor-core split decode, including the dependent DeepSeek combine launch.
+(def- mla-fp8 () -> i64 (!io !ffi)
+  (let* ((m (recorder)) (st (ac/rt-state-new m)))
+    (bag! m 'attn-loaded (map "mla-fp8" t "deepseek-mla" t))
+    (bag! m 'capturing t)
+    (+ (same "MLA FP8 split decode" (attn-result (attn/cuda-attn-try-dispatch st "MLA_FP8_ATTN_DECODE"
+         '("21" "22" "23" "24" "25" "26" "27" "28" "29" "30" "31" "2" "5" "3" "3" "7" "24" "2" "0.5"))) '(ok . ""))
+       (events "MLA FP8 split packets" (trace! m)
+         '((graph-capture! (21 22 23 24 25 26 27 28 29 30 31))
+           (attn-launch "mla-fp8" "mla_tc_attn" 2 2 1 256 1 1 102848
+             ((ptr 22020096) (ptr 23068672) (ptr 24117248) (ptr 25165824) (ptr 26214400) (ptr 27262976)
+              (ptr 28311552) (ptr 29360128) (ptr 30408704) (ptr 31457280) (ptr 32505856)
+              (u32 5) (u32 3) (u32 3) (u32 48) (u32 7) (u32 24) (f32 1060678203) (u32 1)))
+           (attn-launch "deepseek-mla" "ds_mla_combine" 2 5 1 128 1 1 0
+             ((ptr 30408704) (ptr 31457280) (ptr 32505856) (u32 5) (u32 2)))) 0)
+       (done! m "MLA FP8"))))
+
+;;; VLM D80 launch after capture-safe module preparation.
+
+;; Use distinct VLM tensor identities and physical extents for a ragged D80 request.
+(def- vlm-slot ((h i64)) -> any
+  (let* ((n (nth (- h 1) '(83200 49600 49600 74880 1040))) (dt (if (= h 5) 0 8)) (bytes (* n (if (= dt 0) 4 2))))
+    (fc/make-tensorslot h dt n bytes (list n) t 0 (* h 1048576) nil)))
+
+;; CUDA operations for the actual frontier dispatcher, with no PTX or GPU dependency.
+(def- vlm-driver ((op sym) (a (list any))) -> any !ffi
+  (let ((m (callback-recorder)) (x (car a)))
+    (case op
+      (session (fc/make-flsession t t nil "sm_90" (bag m 'capturing) nil (bag m 'poisoned) 132 89))
+      (tensor (vlm-slot x)) (has-op? (eq x 'cu-func-set-attr))
+      (state-get (get (bag m 'states) x))
+      (state-put! (bag! m 'states (put (bag m 'states) x (cadr a))))
+      (cu-module-load (record! m op a) (cons 0 (acquire! m 'module x)))
+      (cu-module-get-fn (record! m op a) (cons 0 (bind-fn! m x (cadr a))))
+      ((cu-func-set-attr cu-launch) (record! m op (cons (entry m x) (cdr a))))
+      (cu-module-unload (record! m op a) (release! m 'module x))
+      (streams-drain! (record! m op a) t)
+      ((launches++! cgraph-mark-failed! cgraph-pin-tensors) (record! m op a) nil)
+      (else (error (cat "unexpected VLM driver call: " (str op)))))))
+
+;; Assert the actual selected D80 kernel and every launch field, then verify both modules retire.
+(def- vlm () -> i64 (!io !ffi)
+  (let ((m (recorder)))
+    (ffi-write-u64 (callback-page) 0 (recorder-token m))
+    (bag! m 'capturing t)
+    (let* ((r (frontier/cuda-frontier-llms-try-dispatch vlm-driver "VLM_PREPARE" nil))
+           (a (same "cold VLM_PREPARE" (list (car r) (fc/rterr-code (cdr r)) (fc/rterr-msg (cdr r)))
+                '(err "ERR_INVALID_ARG" "VLM_PREPARE must be called before CUDA Graph capture")))
+           (b (same "cold VLM is driver-silent" (trace! m) nil)))
+      (bag! m 'capturing nil)
+      (let* ((c (same "VLM prepare" (car (frontier/cuda-frontier-llms-try-dispatch vlm-driver "VLM_PREPARE" nil)) 'ok))
+             (d (events "VLM loader" (trace! m)
+                  '((cu-module-load "vlm")
+                    (cu-module-get-fn 10000 "vlm_patchify_rgb_bf16") (cu-module-get-fn 10000 "vlm_add_pos_embed_bf16")
+                    (cu-module-get-fn 10000 "vlm_vit_qkv_rope_pad_bf16") (cu-module-get-fn 10000 "vlm_vit_attn_unpad_bf16")
+                    (cu-module-get-fn 10000 "vlm_mrope_gather") (cu-module-get-fn 10000 "vlm_scatter_bf16")
+                    (cu-module-get-fn 10000 "vlm_rope_gather_delta") (cu-module-get-fn 10000 "vlm_add_bf16")
+                    (cu-module-get-fn 10000 "vlm_prefill_qknorm_mrope_kv_bf16") (cu-module-load "vlm_flash_d80")
+                    (cu-module-get-fn 50960 "vlm_flash_fwd_bf16_d80")
+                    (cu-func-set-attr "vlm_flash_fwd_bf16_d80" 8 45056) (cu-func-set-attr "vlm_flash_fwd_bf16_d80" 9 100)
+                    (cu-module-get-fn 50960 "vlm_flash_fwd_bf16_d80_bm128")
+                    (cu-func-set-attr "vlm_flash_fwd_bf16_d80_bm128" 8 67584)
+                    (cu-func-set-attr "vlm_flash_fwd_bf16_d80_bm128" 9 100)
+                    (cu-module-load "qwen3_moe") (cu-module-get-fn 63248 "q3_moe_w4_gate_up_silu_direct")
+                    (cu-module-get-fn 63248 "q3_moe_w4_down_acc_direct") (cu-module-get-fn 63248 "q3_moe_w4_gate_up_silu_tc")
+                    (cu-module-get-fn 63248 "q3_moe_w4_down_tc") (cu-module-get-fn 63248 "q3_moe_reduce_topk_bf16")
+                    (cu-module-get-fn 63248 "q3_moe_router_gemv_bf16") (cu-module-load "llama3")
+                    (cu-module-get-fn 91920 "l3_w4_gemv_m1") (cu-module-get-fn 91920 "l3_w4_gemm_m16")
+                    (cu-module-get-fn 91920 "l3_w4_gemm_m32") (cu-module-get-fn 91920 "l3_w4_gemm_m64")
+                    (cu-module-get-fn 91920 "l3_w4_gemm_m64_fast") (cu-module-get-fn 91920 "l3_w4_gemm_sk_m64_fast")
+                    (cu-module-get-fn 91920 "l3_w4_dequant") (cu-module-get-fn 91920 "l3_step_prep")
+                    (cu-module-get-fn 91920 "l3_randn") (cu-module-get-fn 91920 "l3_add_rmsnorm_bf16")
+                    (cu-module-get-fn 91920 "l3_rope_kv_write_bf16") (cu-module-get-fn 91920 "l3_rope_kv_write_int8")
+                    (cu-module-get-fn 91920 "l3_rope_kv_write_fp8") (cu-module-get-fn 91920 "l3_swiglu_fused_bf16")
+                    (cu-func-set-attr "l3_w4_gemm_m64_fast" 9 100) (cu-func-set-attr "l3_w4_gemm_sk_m64_fast" 9 100)
+                    (cu-module-load "w4t") (cu-module-get-fn 153360 "w4t_pack")) 0))
+             (e (same "VLM D80 launch" (frontier/cuda-frontier-llms-try-dispatch vlm-driver "VLM_FLASH_FWD_D80"
+                  '("1" "2" "3" "4" "5" "0" "2" "4" "2" "130" "155" "0.25" "0" "tok72")) '(ok . "")))
+             (f (events "VLM D80 packet" (trace! m)
+                  '((cu-launch "vlm_flash_fwd_bf16_d80" 3 8 1 128 1 1 45056 89
+                      ((ptr 1048576) (ptr 2097152) (ptr 3145728) (ptr 4194304) (ptr 5242880)
+                       (u32 130) (u32 155) (u32 4) (u32 2) (f32bits 1048576000) (u32 0) (ptr 0) (u32 2)))
+                    (launches++!)) 0))
+             (g (same "VLM shutdown" (frontier/cuda-frontier-llms-cleanup! vlm-driver) t))
+             (h (events "VLM shutdown" (trace! m)
+                  '((streams-drain!) (cu-module-unload 91920) (cu-module-unload 10000) (cu-module-unload 50960)) 0))
+             (i (same "VLM borrowed modules stay with their owners" (bag m 'live)
+                  (map 63248 '(module . "qwen3_moe") 153360 '(module . "w4t")))))
+        (release! m 'module 63248)
+        (release! m 'module 153360)
+        (+ a b c d e f g h i (done! m "VLM"))))))
+
+;; Keep the complete driver-facing triples when checking pointer rebinding.
+(def- lt-attr ((a lt/Attr)) -> list
+  (list (lt/Attr-id a) (lt/Attr-width a) (lt/Attr-value a)))
+
+;; The FP8 descriptor's A/B and scale order is the driver order, not request order.
+(def- lt-case () -> i64 !io
+  (let* ((a (lt/make-Tensor 1 1048576 256 256 9 nil)) (b (lt/make-Tensor 2 2097152 512 512 9 nil))
+         (d (lt/make-Tensor 3 3145728 512 1024 8 nil))
+         (sa (lt/make-Tensor 4 4194304 1 4 0 nil)) (sb (lt/make-Tensor 5 5242880 1 4 0 nil))
+         (r (fp8/make-Fp8Request 16 32 16 nil t 0 1 2 2 0 1 t 0.75 0.0 a b nil d nil (list sa sb nil nil) nil nil))
+         (p (fp8/fp8-plan r t t)))
+    (if (null p) (error "FP8 request refused")
+      (let* ((key (fp8/Fp8Plan-key p)) (desc (fp8/fp8-descriptor key)))
+        (+ (same "FP8 direct path and flags" (list (fp8/Fp8Plan-path p) (fp8/Fp8Plan-flags p)) '(0 200850))
+       (same "FP8 descriptor layouts"
+         (map-list (lambda ((x lt/Layout)) (list (lt/Layout-dtype x) (lt/Layout-rows x) (lt/Layout-cols x) (lt/Layout-ld x)))
+           (lt/DescPlan-layouts desc)) '((29 16 32 16) (28 16 16 16) (14 32 16 32) (14 32 16 32)))
+       (events "FP8 descriptor attributes" (map-list lt-attr (lt/DescPlan-attrs desc))
+         '((3 4 1) (4 4 0) (7 4 1) (25 1 1) (17 8 256) (18 8 256)) 0)
+       (events "FP8 scale pointer binding" (map-list lt-attr (fp8/fp8-bindings r p)) '((17 8 5242880) (18 8 4194304)) 0))))))
+
+;; Model Hopper device facts and keep forbidden capture initialization driver-silent.
+(def- wg-driver ((op sym) (a (list any))) -> any !ffi
+  (let ((m (callback-recorder)))
+    (case op
+      (snapshot (wc/make-hsnap t nil nil (bag m 'capturing) nil t t 0 97 (map) 0 t t t t t t))
+      (launch
+       (let ((k (car a)))
+         (if (not (equal (entry m (wc/launch-fn k)) (wc/launch-name k))) (error "WGMMA function identity mismatch"))
+         (record! m op (list (wc/launch-name k) (wc/launch-grid k) (wc/launch-block k) (wc/launch-cluster k)
+                             (wc/launch-smem k) (wc/launch-stream k) (map-list attn-param (wc/launch-args k))))))
+      (module-unload (record! m op a) (release! m 'module (car a)))
+      (else (record! m op a)))))
+
+;; Cold WGMMA init must not probe, load or change the incoming state.
+(def- wg-capture () -> i64 (!io !ffi)
+  (let ((m (recorder)) (w (wc/sm90-new)))
+    (ffi-write-u64 (callback-page) 0 (recorder-token m))
+    (bag! m 'capturing t)
+    (let ((r (wg/rt-cuda-sm90a-wgmma-init wg-driver w)))
+      (+ (same "WGMMA cold error" (car r) '(nil . "sm90a_wgmma: call init before CGRAPH_BEGIN"))
+         (same "WGMMA cold state" (cdr r) w) (same "WGMMA cold is driver-silent" (trace! m) nil) (done! m "WGMMA")))))
+
+;; An initialized fixture with only the fallback entry exercises the real jagged WGMMA dispatcher.
+(def- wg-fallback () -> i64 (!io !ffi)
+  (let* ((m (recorder)) (name "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89")
+         (md (acquire! m 'module 'fallback)) (f (bind-fn! m md name))
+         (w (wc/make-sm90 t nil t 9 0 132 0 md 0 0 0 (map name f) (wc/hsoc-new) (wc/rms-new) (map))))
+    (ffi-write-u64 (callback-page) 0 (recorder-token m))
+    (let* ((a (same "WGMMA jagged status"
+                 (car (wg/rt-cuda-sm90a-jagged-attn-fwd wg-driver w 0 0 64 1048576 2097152 3145728 4194304 5242880
+                        6291456 7340032 3 227 281 131 8 2 0.125 2.0 1)) 0))
+           (b (events "WGMMA jagged packet" (trace! m)
+                '((launch "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89" (24 3 1) (128 1 1) (1 1 1) 14336 97
+                    ((ptr 1048576) (ptr 2097152) (ptr 3145728) (ptr 4194304) (ptr 5242880) (ptr 6291456) (ptr 7340032)
+                     (i64 3) (i64 227) (i64 281) (i64 8) (i64 2) (f32 1040187392) (f32 1073741824) (i32 1)))) 0)))
+      (wg/rt-cuda-sm90a-wgmma-free wg-driver w)
+      (+ a b (events "WGMMA module unload" (trace! m) '((module-unload 10000)) 0) (done! m "WGMMA fallback")))))
+
+;;; Actual stream capture transitions (distinct from the explicit node graph built by PLAN).
+
+;; Preserve vector order when recording driver fields alongside list-based traces.
+(def- vec-list ((v (vec any)) (i i64) (xs list)) -> list
+  (if (< i 0) xs (vec-list v (- i 1) (cons (at v i) xs))))
+
+;; Fake the driver's capture token ownership and ensure the stream cannot outlive its graph.
+(impl (cb/CublasFp4Driver Recorder !ffi)
+  (def cb-driver-call ((m Recorder) (backend any) (op sym) (a (vec any))) -> cb/DriverReply !ffi
+    (let* ((xs (vec-list a (- (len a) 1) nil)) (s (car xs)) (rc (record! m op xs)))
+      (cb/make-DriverReply backend 'cuda rc
+        (if (not (= rc 0)) nil
+          (case op
+            (bind-context (if (not (= s 23)) (error "incorrect capture context")) nil)
+            (stream-create (acquire! m 'stream nil))
+            ((capture-begin stream-sync) (resource m 'stream s))
+            (capture-end (resource m 'stream s) (acquire! m 'graph s))
+            (capture-release (resource m 'stream s) (release! m 'graph 14096))
+            (stream-destroy (release! m 'stream s))
+            (else (error (cat "unexpected stream operation: " (str op))))))))))
+
+;; Normalize the status without discarding its CUDA code or the failed operation.
+(def- cb-status ((r cb/CbResult)) -> list
+  (list (cb/CbResult-code r) (cb/CbResult-status r) (cb/CbResult-site r)))
+
+;; Verify refused transitions are driver-silent and a recoverable end failure keeps all resources pinned.
+(def- stream-capture () -> i64 (!io !ffi)
+  (let* ((m (recorder)) (s (cdr (cb/open-session (cb/session-ids) 23 nil (map))))
+         (r (cb/stream-create m s)) (s1 (cb/CbResult-session r)) (stream (cb/CbResult-value r))
+         (a (same "stream create" (cb-status r) '(OK 0 none)))
+         (b (same "end without begin" (cb-status (cb/capture-end m s1 stream)) '(ERR_CAPTURE 0 capture-end)))
+         (start (cb/capture-begin m s1 stream)) (s2 (cb/CbResult-session start))
+         (c (same "capture begins" (cb-status start) '(OK 0 none)))
+         (d (same "active capture tracked" (cb/capturing? s2) t))
+         (e (same "nested capture" (cb-status (cb/capture-begin m s2 stream)) '(ERR_CAPTURE 0 capture-begin)))
+         (f (same "cold workspace" (cb-status (cb/workspace-ensure m s2 stream 'classic-graph 8192)) '(ERR_CAPTURE 0 mem-alloc)))
+         (g (same "release during capture" (cb-status (cb/capture-release m s2 stream)) '(ERR_CAPTURE 0 capture-release))))
+    (bag! m 'fault '(capture-end 0 7))
+    (let* ((bad (cb/capture-end m s2 stream)) (s3 (cb/CbResult-session bad))
+           (h (same "failed end status" (cb-status bad) '(ERR_CUDA 7 capture-end)))
+           (i (same "failed end remains pinned" (cb/capturing? s3) t))
+           (end (cb/capture-end m s3 stream)) (s4 (cb/CbResult-session end))
+           (j (same "graph returned from end" (list (cb-status end) (cb/CbResult-value end)) '((OK 0 none) 14096)))
+           (k (same "ended graph still pins stream" (cb-status (cb/stream-destroy m s4 stream)) '(ERR_CAPTURE 0 stream-destroy)))
+           (drop (cb/capture-release m s4 stream))
+           (l (same "graph released" (cb-status drop) '(OK 0 none)))
+           (retire (cb/stream-destroy m (cb/CbResult-session drop) stream)))
+      (+ a b c d e f g h i j k l (same "stream destroyed" (cb-status retire) '(OK 0 none))
+         (events "capture transitions" (trace! m)
+           '((bind-context 23) (stream-create) (bind-context 23) (capture-begin 10000)
+             (bind-context 23) (capture-end 10000) (bind-context 23) (capture-end 10000)
+             (bind-context 23) (stream-sync 10000) (capture-release 10000)
+             (bind-context 23) (stream-sync 10000) (stream-destroy 10000)) 0)
+         (done! m "stream capture")))))
+
+;; Prints exactly one success line after every lane completes.
+(def main () -> i64 (!io !ffi !try)
+  (let ((p (callback-page)))
+    (if (not (= (mock-mmap p 4096 3 1048610 -1 0) p)) (error "cannot map CUDA callback slot"))
+    (let* ((n (+ (plans) (shampoo-fault nil) (shampoo-fault t) (shampoo-launch-fault) (kernels) (paged-capture) (flash-cold) (flash-startup)
+                  (flash-forward nil) (flash-forward t) (mla-capture) (mla-fp8) (vlm) (lt-case) (wg-capture) (wg-fallback) (stream-capture)))
+           (total (+ n (same "unmap callback slot" (mock-munmap p 4096) 0))))
+      (print (cat "[PASS] p3_cuda_replay_faults_repl_test: " (str total) " checks")) 0)))
