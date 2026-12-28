@@ -164,12 +164,14 @@
          (probed-src (cat (read-file transfer) (view-probes)))
          (native (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
          (core (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln"))
-         (audio (sh/path-join root "ext/audio_rt")))
+         (audio (sh/path-join root "ext/audio_rt"))
+         (kill (lambda ((kind str) (faults (list (vec str)))) -> bool
+                 (kill-mutants root dir target probed-src "transfer" "adsp_auv3_render_leaf_s"
+                               (cat "AUv3 " kind " mismatch at case ") faults))))
     (write-file probed probed-src)
     (if (and (ensure-verifier root)
-             (build-pair root dir "x86-64-linux" transfer machine "-x64")
-             (build-pair root dir "aarch64-linux" transfer machine "-a64")
-             (build-pair root dir "aarch64-apple-darwin" transfer machine "-mac")
+             (all-p (lambda ((tgt str)) -> bool (build-pair root dir tgt transfer machine (cat "-" tgt)))
+                    (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
              (build-pair root dir target probed machine "")
              (build-leaf root dir native target "native" "adsp_native_leaf_s")
              (build-leaf root dir core target "core" "adsp_native_core_leaf_s")
@@ -185,12 +187,7 @@
              (kill-mutants root dir target (read-file machine) "machine" "adsp_plugin_leaf_s"
                            "AUv3 callback mismatch at case " (callback-mutations))
              (build-leaf root dir machine target "machine" "adsp_plugin_leaf_s")
-             (kill-mutants root dir target probed-src "transfer" "adsp_auv3_render_leaf_s"
-                           "AUv3 parity mismatch at case " (mutations))
-             (kill-mutants root dir target probed-src "transfer" "adsp_auv3_render_leaf_s"
-                           "AUv3 prefix mismatch at case " (prefix-mutations))
-             (kill-mutants root dir target probed-src "transfer" "adsp_auv3_render_leaf_s"
-                           "AUv3 lifecycle mismatch at case " (life-mutations)))
+             (kill "parity" (mutations)) (kill "prefix" (prefix-mutations)) (kill "lifecycle" (life-mutations)))
       (progn (print "[OK] AUv3 4096 leaf cases, 9 transfer edges, 262 callback cases, 257 prefix events, 512 lifecycle cases, 29/29 mutants, 6 target objects verified") 0)
       1)))
 

@@ -1,0 +1,183 @@
+;;; tests/audio_rt/apple/core_leaf_suite.aln -- Builds, object audits, harness runs and mutation loops that the
+;;; CoreAudio and AAudio core leaf suites share (not a suite itself).
+
+(module apple.core_leaf_suite
+  (export run-ok skip compile-checked audit-elf audit-dso build-core link-harness run-harness guards-trap?
+          kill-leaf kill-shell run-suite Core core-root core-dir core-target core-cc core-path core-obj core-src core-flags)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool repo-root))
+  (import bridges.leaf_suite_helpers :only (cmd-ok host-target alien-s-cmd verify-obj-cmd plant-once all-p count-p bad))
+  (import bridges.core_header_pins :only (check-pins readelf-c))
+  (import bridges.core_driver_boundary
+    :only (build-gate-inlines build-guards check-guard-faults compile-driver compile-context-slot))
+
+  ;; One core under test: display name, folder below ext/audio_rt, file stem, exported leaves, public C calls,
+  ;; header facts, and how its parity driver reports success and failure.
+  (struct Core (root str) (dir str) (target str) (cc str) (name str) (folder str) (stem str)
+          (leaves (list str)) (calls (list str)) (pins (list (list str))) (parity-ok str) (parity-bad str))
+
+  ;; Run one tool and print both diagnostics on failure.
+  (def run-ok ((cmd (list str))) -> bool (!exec !io) (cmd-ok (cat "[FAIL] " (car cmd) "\n") cmd))
+
+  ;; Report a check this host can't run, which isn't a failure.
+  (def skip ((msg str)) -> bool !io (progn (print (cat "[SKIP] " msg)) t))
+
+  ;; A file in the suite's private directory, one of its objects, and a source of the core under test.
+  (def core-path ((c Core) (name str)) -> str (sh/path-join (core-dir c) name))
+  (def core-obj ((c Core) (name str)) -> str (core-path c (cat name ".o")))
+  (def core-src ((c Core) (tail str)) -> str
+    (sh/path-join (core-root c) (cat "ext/audio_rt/" (core-folder c) "/adsp_" (core-stem c) "_core" tail)))
+
+  ;; Emit a hidden object with --verify-ir, then verify its machine code again under strict rules. Both steps
+  ;; get the target flags in `both`.
+  (def compile-checked ((root str) (target str) (src str) (obj str) (both (list str)) (tail (list str))) -> bool (!exec !io)
+    (let ((mir (cat obj ".mir")))
+      (and (run-ok (alien-s-cmd root (append (list "--hidden" "-O2" "--verify-ir") both) target src obj
+                                (append (list "--emit-mir" mir) tail)))
+           (run-ok (verify-obj-cmd root both target mir obj nil)))))
+
+  ;; True when nm succeeds and lists nothing.
+  (def- no-names? ((nm str) (args (list str))) -> bool !exec
+    (let ((r (sh/exec-cmd (cons nm args) ""))) (and (= (at r 0) 0) (equal (s/trim (at r 1)) ""))))
+
+  ;; True when the wanted leaves are the only globals, every one is a hidden function, and no helper has a leaf name.
+  (def- only-leaves? ((lines (list str)) (want (list str))) -> bool
+    (let ((leaf? (lambda ((l str)) -> bool (or (s/contains l " GLOBAL ") (s/contains l "adsp_s_")))))
+      (and (= (count-p leaf? lines) (len want))
+           (all-p (lambda ((l str)) -> bool
+                    (or (not (leaf? l)) (and (s/contains l "GLOBAL HIDDEN") (s/contains l "FUNC")))) lines)
+           (all-p (lambda ((sym str)) -> bool
+                    (= (count-p (lambda ((l str)) -> bool (s/ends-with (s/trim l) (cat " " sym))) lines) 1)) want))))
+
+  ;; Audit one ELF object: a 64-bit relocatable file for `machine` that exports exactly the wanted hidden leaves
+  ;; and has no undefined symbol for a PLT to bind.
+  (def audit-elf ((name str) (label str) (machine i64) (obj str) (want (list str))) -> bool (!exec !io !fs-ro)
+    (let ((bs (read-file obj)) (nm (find-tool "nm")) (re (or (find-tool "readelf") (find-tool "llvm-readelf")))
+          (tag (cat name " ELF " label)))
+      (and (or (and (>= (len bs) 64) (= (byte bs 0) 127) (equal (sub bs 1 4) "ELF") (= (byte bs 4) 2)
+                    (= (byte bs 16) 1) (= (byte bs 17) 0) (= (byte bs 18) machine) (= (byte bs 19) 0))
+               (bad (cat "[FAIL] " tag ": wrong header")))
+           (if-some (p nm)
+             (or (no-names? p (list "-u" obj)) (bad (cat "[FAIL] " tag ": undefined symbols")))
+             (skip (cat tag " 0 UND: nm not found")))
+           (if-some (p re)
+             (let ((r (readelf-c p (list "-sW" obj))))
+               (or (and (= (at r 0) 0) (only-leaves? (s/split-lines (at r 1)) want))
+                   (bad (cat "[FAIL] " tag ": " (at r 1) (at r 2)))))
+             (skip (cat tag " hidden exports: readelf not found")))
+           (progn (if (and nm re) (print (cat "[OK] " tag ": " (str (len want)) " GLOBAL HIDDEN, no visible global, 0 UND"))) t))))
+
+  ;; Link the host leaves alone into a shared library, which must hold no dynamic export and no jump slot.
+  (def audit-dso ((c Core) (leaf str)) -> bool (!exec !io)
+    (let ((so (core-path c "libcore_leaf.so")) (tag (cat (core-name c) " core leaf DSO"))
+          (nm (find-tool "nm")) (re (or (find-tool "readelf") (find-tool "llvm-readelf"))))
+      (if (not (s/contains (core-target c) "-linux")) (skip (cat tag ": host isn't Linux"))
+        (and (run-ok (list (core-cc c) "-shared" "-nostdlib" "-fPIC" leaf "-o" so))
+             (if-some (p re)
+               (let ((r (readelf-c p (list "-rW" "--dyn-syms" so))))
+                 (or (and (= (at r 0) 0) (not (s/contains (at r 1) "JUMP_SLOT")) (not (s/contains (at r 1) "adsp_s_")))
+                     (bad (cat "[FAIL] " tag " readelf:\n" (at r 1) (at r 2)))))
+               (skip (cat tag " jump slots: readelf not found")))
+             (if-some (p nm)
+               (or (no-names? p (list "-D" "--defined-only" so)) (bad (cat "[FAIL] " tag " has dynamic exports")))
+               (skip (cat tag " exports: nm not found")))
+             (progn (if (and nm re) (print (cat "[OK] " tag ": 0 exports, 0 JUMP_SLOT"))) t)))))
+
+  ;; Use the same compiler flags for the production shell and each mutated copy.
+  (def core-flags ((c Core)) -> (list str)
+    (let ((rt (sh/path-join (core-root c) "ext/audio_rt")))
+      (list "-std=c11" "-O2" "-Wall" "-Wextra" (cat "-I" rt) (cat "-I" (sh/path-join rt (core-folder c))) (cat "-I" (core-dir c)))))
+
+  ;; Build both Alien drivers with their guards, the leaves the shell calls, and the real shell and gate C. The
+  ;; adapter links the production shell, never a copy, until a mutant replaces it on purpose.
+  (def build-core ((c Core)) -> bool (!exec !io)
+    (let* ((root (core-root c)) (target (core-target c)) (cc (core-cc c)) (fp (list "--allow-fp-simd"))
+           (shell (core-src c ".c")) (obj (core-obj c "core")) (flags (append (core-flags c) (list "-Werror")))
+           (leaf (lambda ((src str) (name str) (both (list str))) -> bool
+                   (compile-checked root target (sh/path-join root src) (core-obj c name) both
+                                    (list "--emit-header" (core-path c (cat "adsp_" name "_leaf_s.h")))))))
+      (and (leaf "ext/audio_rt/native/adsp_shim_leaf_s.aln" "shim" fp)
+           (leaf "lib/audio_rt/adsp_native_leaf_s.aln" "native" nil)
+           (leaf "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "native_core" fp)
+           (compile-driver root target (cat (core-stem c) "_core_leaf_driver.aln") (core-obj c "driver"))
+           (build-guards cc target (core-leaves c) (core-obj c "driver-guard"))
+           (compile-driver root target (cat (core-stem c) "_core_adapter_driver.aln") (core-obj c "adapter"))
+           (build-guards cc target (core-calls c) (core-obj c "adapter-guard"))
+           (compile-context-slot root target (core-obj c "slot"))
+           (build-gate-inlines cc (cat "-I" (sh/path-join root "ext/audio_rt")) (core-obj c "gate-inlines"))
+           (run-ok (append (cons cc flags) (list "-g" "-fno-eliminate-unused-debug-types" "-c" shell "-o" obj)))
+           (check-pins cc shell obj flags target (core-pins c))
+           (run-ok (append (cons cc flags) (list "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                                                 "-o" (core-obj c "gate")))))))
+
+  ;; Everything the parity driver or the adapter links except its register guards.
+  (def- harness-objects ((c Core) (kind str) (shell str) (leaf str)) -> (list str)
+    (if (equal kind "parity") (list (core-obj c "driver") leaf)
+      (list (core-obj c "adapter") (core-obj c "gate-inlines") (core-obj c "slot") (core-obj c "gate") shell
+            (core-obj c "native") (core-obj c "native_core") (core-obj c "shim") leaf)))
+
+  ;; Link the "parity" or "adapter" harness as KIND-bin against one shell object and one leaf object.
+  (def link-harness ((c Core) (kind str) (shell str) (leaf str)) -> bool (!exec !io)
+    (run-ok (append (list (core-cc c) (core-obj c (if (equal kind "parity") "driver-guard" "adapter-guard")))
+                    (harness-objects c kind shell leaf)
+                    (list "-lm" "-pthread" "-o" (core-path c (cat kind "-bin"))))))
+
+  ;; Link and run one harness. A mutant has to fail its own diagnostic, because a crash or a build error wouldn't
+  ;; prove the assertions caught the fault, and a stray write also has to name the guard it damaged.
+  (def run-harness ((c Core) (kind str) (shell str) (leaf str) (mutant (? (list str)))) -> bool (!exec !io)
+    (and (link-harness c kind shell leaf)
+         (let* ((r (sh/exec-cmd (list (core-path c (cat kind "-bin"))) "")) (out (s/trim (at r 1)))
+                (tag (cat (core-stem c) " core adapter")) (parity (equal kind "parity"))
+                (want (if parity (core-parity-ok c) (cat "[OK] " tag)))
+                (fail (cat (if parity (core-parity-bad c) (cat "[FAIL] " tag ": ")) (if (= (len mutant) 4) (nth 3 mutant) ""))))
+           (cond ((not (if mutant (and (= (at r 0) 1) (s/starts-with out fail)) (and (= (at r 0) 0) (equal out want))))
+                  (bad (cat "[FAIL] " kind " process rc=" (str (at r 0)) "\n" out "\n" (at r 2))))
+                 (mutant t)
+                 (t (progn (print out) t))))))
+
+  ;; Lose registers in both drivers, relinking only the faulty guard object.
+  (def guards-trap? ((c Core) (leaf str)) -> bool (!exec !io)
+    (let ((trap? (lambda ((names (list str)) (kind str)) -> bool
+                   (check-guard-faults (core-cc c) (core-target c) names
+                                       (harness-objects c kind (core-obj c "core") leaf) (core-dir c)))))
+      (and (trap? (core-leaves c) "parity") (trap? (core-calls c) "adapter"))))
+
+  ;; Plant each (name, unique text, replacement) row in `source`, write it to `file`, and require `dies?`.
+  (def- kill-rows ((what str) (source str) (file str) (rows (list (list str)))
+                   (dies? (fn ((list str)) bool (!exec !io)))) -> bool (!exec !io !fs)
+    (and (all-p (lambda ((row (list str))) -> bool
+                  (if-some (text (plant-once source (nth 1 row) (nth 2 row)))
+                    (progn (write-file file text)
+                           (if (dies? row) (progn (print (cat "[OK] killed: " (car row))) t)
+                             (bad (cat "[FAIL] " what " mutant survived or could not run: " (car row)))))
+                    (bad (cat "[FAIL] non-unique " what " mutation site: " (car row))))) rows)
+         (progn (print (cat "[OK] " what " mutation kills: " (str (len rows)) "/" (str (len rows)))) t)))
+
+  ;; Compile each leaf fault under the same strict verification and run the parity driver over it.
+  (def kill-leaf ((c Core) (rows (list (list str)))) -> bool (!exec !io !fs !fs-ro)
+    (let ((file (core-path c "mutant.aln")) (obj (core-obj c "mutant")))
+      (kill-rows (cat (core-name c) " core leaf") (read-file (core-src c "_leaf_s.aln")) file rows
+        (lambda ((row (list str))) -> bool
+          (and (compile-checked (core-root c) (core-target c) file obj nil nil)
+               (run-harness c "parity" (core-obj c "core") obj row))))))
+
+  ;; Compile each C fault and hand the object to `dies?`, which runs the linked adapter where sequencing faults live.
+  (def kill-shell ((c Core) (what str) (rows (list (list str)))
+                   (dies? (fn (str (list str)) bool (!exec !io)))) -> bool (!exec !io !fs !fs-ro)
+    (let ((file (core-path c "mutant.c")) (obj (core-obj c "mutant-core")))
+      (kill-rows (cat (core-name c) " core C " what) (read-file (core-src c ".c")) file rows
+        (lambda ((row (list str))) -> bool
+          (and (run-ok (append (cons (core-cc c) (core-flags c)) (list "-c" file "-o" obj))) (dies? obj row))))))
+
+  ;; Audit every target in a private directory, then run the host tests where the host and a C compiler allow. Runs
+  ;; from the checkout root or through the audio suite's isolated job directory.
+  (def run-suite ((name str) (folder str) (stem str) (leaves (list str)) (calls (list str)) (pins (list (list str)))
+                  (parity-ok str) (parity-bad str) (audits (fn (Core) bool (!exec !io !fs-ro)))
+                  (tests (fn (Core) bool (!exec !io !fs !fs-ro)))) -> i64 (!io !exec !fs !fs-ro !try)
+    (sh/with-temp-dir (cat stem "-core-leaf")
+      (lambda ((dir str)) -> i64
+        (let* ((target (host-target t)) (cc (or (find-tool "cc") ""))
+               (c (make-core (repo-root) dir target cc name folder stem leaves calls pins parity-ok parity-bad))
+               (why (cond ((equal target "") "unsupported host target") ((equal cc "") "cc not found") (t ""))))
+          (if (and (audits c) (if (equal why "") (tests c) (skip (cat name " core parity, adapter and mutants: " why)))) 0 1))))))

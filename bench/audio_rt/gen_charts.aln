@@ -10,6 +10,7 @@
 ;;;   - `docs/assets/bench/audio/audio-rt-phase3-{light,dark}.svg`
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib bench/audio_rt/gen_charts.aln [--check]
+(import adsp_fetch :as fetch)
 (import sh :as sh)
 (import str :as s)
 (import sjson :as sj)
@@ -29,11 +30,8 @@
 
 ;; Format non-negative f64 with 2 decimal places (`x.yy`).
 (def- fmt2 ((x f64)) -> str
-  (let* ((sc (f64+ (f64* x 100.0) 0.5))
-         (n (int sc))
-         (ip (fx/ n 100))
-         (fp (fxmod n 100)))
-    (cat (str ip) "." (if (fx< fp 10) "0" "") (str fp))))
+  (let* ((n (int (f64+ (f64* x 100.0) 0.5))) (fp (fxmod n 100)))
+    (cat (str (fx/ n 100)) "." (if (fx< fp 10) "0" "") (str fp))))
 
 ;; Format non-negative f64 rounded to nearest integer.
 (def- fmt0 ((x f64)) -> str (str (int (f64+ x 0.5))))
@@ -44,16 +42,30 @@
          (w (int (f64* r (f64 max-w)))))
     (cond ((fx< w 10) 10) ((fx> w max-w) max-w) (t w))))
 
-;; Find workload map with `"id" == want-id` inside decoded JSON vector `arr`.
-(def- find-wl-loop ((arr (vec any)) (i i64) (n i64) (want-id str)) -> (map str any)
-  (cond
-    ((fx>= i n) (error (cat "gen_charts: missing workload id " want-id)))
-    ((equal (sj/jget-str (at arr i) "id" "") want-id) (at arr i))
-    (t (find-wl-loop arr (fx+ i 1) n want-id))))
+;; True when every named string field of `row` holds its wanted value.
+(def- fields? ((row any) (want (list (pair str str)))) -> bool
+  (or (null want) (and (equal (sj/jget-str row (car (car want)) "") (cdr (car want))) (fields? row (cdr want)))))
+
+;; First row of JSON vector `arr` from index `i` that holds every wanted field, or an error that names `what`.
+(def- find-row ((arr (vec any)) (i i64) (want (list (pair str str))) (what str)) -> (map str any)
+  (cond ((fx>= i (len arr)) (error (cat "gen_charts: missing " what)))
+        ((fields? (at arr i) want) (at arr i))
+        (t (find-row arr (fx+ i 1) want what))))
 
 ;; Find workload map by `"id"` in JSON vector `arr`.
 (def- find-wl ((arr (vec any)) (want-id str)) -> (map str any)
-  (find-wl-loop arr 0 (len arr) want-id))
+  (find-row arr 0 (list (cons "id" want-id)) (cat "workload id " want-id)))
+
+;; Map nested under `keys`, empty where one is missing.
+(def- dig ((doc (map str any)) (keys (list str))) -> (map str any)
+  (if (null keys) doc (dig (sj/jget-map doc (car keys) (map)) (cdr keys))))
+
+;; Number under `key`, or 0 when it's missing.
+(def- num ((row (map str any)) (key str)) -> f64 (sj/jget-f64 row key 0.0))
+
+;; Raise `msg` unless every metric is positive, so a missing one can't draw a chart.
+(def- need-positive ((xs (list f64)) (msg str)) -> bool
+  (cond ((null xs) t) ((f64> (car xs) 0.0) (need-positive (cdr xs) msg)) (t (error msg))))
 
 ;; Render one two-bar workload comparison group at y-offset `y` (all fonts sized for >= 12.4/13.3/16.5px at 358px!).
 (def- svg-row ((th Theme) (y i64) (title str) (l1 str) (v1 f64) (l2 str) (v2 f64) (vmax f64) (unit str) (badge str)) -> str
@@ -76,18 +88,9 @@
 (def- speed-row ((th Theme) (y i64) (title str) (l1 str) (v1 f64) (l2 str) (v2 f64) (suffix str)) -> str
   (svg-row th y title l1 v1 l2 v2 (f64* v2 1.1) "us" (cat (fmt2 (f64/ v2 v1)) "x" suffix)))
 
-;; Find entry matching `("workload" == wl, "arm" == arm)` in decoded JSON result vector `arr`.
-(def- find-res-loop ((arr (vec any)) (i i64) (n i64) (wl str) (arm str)) -> (map str any)
-  (cond
-    ((fx>= i n) (error (cat "gen_charts: missing result " wl "/" arm)))
-    ((and (equal (sj/jget-str (at arr i) "workload" "") wl)
-          (equal (sj/jget-str (at arr i) "arm" "") arm))
-     (at arr i))
-    (t (find-res-loop arr (fx+ i 1) n wl arm))))
-
 ;; Extract `us_median` from result vector `arr` for `(wl, arm)`.
 (def- find-us ((arr (vec any)) (wl str) (arm str)) -> f64
-  (let ((v (sj/jget-f64 (find-res-loop arr 0 (len arr) wl arm) "us_median" 0.0)))
+  (let ((v (num (find-row arr 0 (list (cons "workload" wl) (cons "arm" arm)) (cat "result " wl "/" arm)) "us_median")))
     (if (f64> v 0.0) v (error (cat "gen_charts: invalid us_median for " wl "/" arm)))))
 
 ;; Render an escaped caption in the theme's muted color.
@@ -113,57 +116,37 @@
 ;; Render Apple M4 Pro `[MAC]` Direct NEON vs JUCE 8.0.6 chart directly from parsed `results_mac_a64.json`.
 (def- render-mac-svg ((dark-p bool) (mac-doc (map str any))) -> str
   (let* ((th (mk-theme dark-p))
-         (nr (sj/jget-vec (sj/jget-map mac-doc "direct_neon_vs_cpp_matched" (map)) "results" (vec)))
-         (er (sj/jget-vec (sj/jget-map mac-doc "direct_neon_extended" (map)) "results" (vec)))
-         (jr (sj/jget-vec (sj/jget-map mac-doc "juce_product_cohort" (map)) "results" (vec)))
-         (n1 (find-us nr "W1_biquad8" "alien_a64_neon"))
-         (j1 (find-us jr "W1_biquad8" "juce_8_0_6"))
-         (n2 (find-us nr "W2_svf16" "alien_a64_neon"))
-         (j2 (find-us jr "W2_svf16" "juce_8_0_6"))
-         (n5 (sj/jget-f64 (find-wl er "W5_freeverb") "us_median" 0.0))
-         (j5 (find-us jr "W5_reverb" "juce_8_0_6"))
-         (n6 (find-us nr "W6_comp_lim" "alien_a64_neon"))
-         (j6 (find-us jr "W6_comp_lim" "juce_8_0_6"))
-         (n3 (find-us nr "W3_synth64" "alien_a64_neon"))
-         (j3 (find-us jr "W3_synth64" "juce_8_0_6")))
+         (results (lambda ((key str)) -> (vec any) (sj/jget-vec (dig mac-doc (list key)) "results" (vec))))
+         (nr (results "direct_neon_vs_cpp_matched"))
+         (neon (lambda ((wl str)) -> f64 (find-us nr wl "alien_a64_neon")))
+         (juce (lambda ((wl str)) -> f64 (find-us (results "juce_product_cohort") wl "juce_8_0_6")))
+         (row (lambda ((y i64) (title str) (us f64) (wl str)) -> str (speed-row th y title "NEON" us "JUCE" (juce wl) " vs JUCE")))
+         (n3 (neon "W3_synth64")))
     (cat
       (svg-header th 542 "Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6"
                   "Alien Audio DSP: Apple M4 Pro [MAC]" "Direct NEON Mach-O vs JUCE 8.0.6 (48 kHz, 128 fr)"
                   "Lower us/block is faster; 0-ULP vs reference")
-      (speed-row th 88 "W1 Biquad8 (8-sec IIR)" "NEON" n1 "JUCE" j1 " vs JUCE")
-      (speed-row th 170 "W2 SVF16 (16 filters)" "NEON" n2 "JUCE" j2 " vs JUCE")
-      (speed-row th 252 "W5 Stereo Freeverb" "NEON" n5 "JUCE" j5 " vs JUCE")
-      (speed-row th 334 "W6 Comp + Limiter" "NEON" n6 "JUCE" j6 " vs JUCE")
-      (svg-row th 416 "W3 Synth64 (64-voice)" "NEON" n3 "JUCE" j3 (f64* n3 1.1) "us" (cat (fmt2 (f64/ 2666.67 n3)) "x RT"))
+      (row 88 "W1 Biquad8 (8-sec IIR)" (neon "W1_biquad8") "W1_biquad8")
+      (row 170 "W2 SVF16 (16 filters)" (neon "W2_svf16") "W2_svf16")
+      (row 252 "W5 Stereo Freeverb" (num (find-wl (results "direct_neon_extended") "W5_freeverb") "us_median") "W5_reverb")
+      (row 334 "W6 Comp + Limiter" (neon "W6_comp_lim") "W6_comp_lim")
+      (svg-row th 416 "W3 Synth64 (64-voice)" "NEON" n3 "JUCE" (juce "W3_synth64") (f64* n3 1.1) "us" (cat (fmt2 (f64/ 2666.67 n3)) "x RT"))
       (callout-box th 494 "bench/audio_rt/results_mac_a64.json")
       "</svg>\n")))
 
 ;; Render Wave 4 & Wave 5 Voice/Spectral chart directly from parsed `results_w45.json`.
 (def- render-voice-svg ((dark-p bool) (w45-doc (map str any))) -> str
   (let* ((th (mk-theme dark-p))
-         (ws (sj/jget-vec w45-doc "workloads" (vec)))
-         (w8 (find-wl ws "w8_ns_16k"))
-         (w10b (find-wl ws "w10b_voice_16k"))
-         (w4 (find-wl ws "w4_conv_reverb"))
-         (w5 (find-wl ws "w5_freeverb"))
-         (a8 (sj/jget-f64 w8 "linux_c11_us" 0.0)) (r8 (sj/jget-f64 w8 "linux_webrtc_us" 0.0))
-         (a10 (sj/jget-f64 w10b "linux_c11_us" 0.0)) (r10 (sj/jget-f64 w10b "linux_webrtc_us" 0.0))
-         (a4 (sj/jget-f64 w4 "linux_c11_us" 0.0)) (m4 (sj/jget-f64 w4 "wasm_v8_us" 0.0))
-         (b4 (sj/jget-f64 w4 "budget_us" 0.0))
-         (a5 (sj/jget-f64 w5 "linux_c11_us" 0.0)) (m5 (sj/jget-f64 w5 "wasm_v8_us" 0.0))
-         (vmax4 (if (f64> a4 m4) a4 m4))
-         (qp (sj/jget-map w45-doc "quality_parity" (map)))
-         (aecq (sj/jget-map qp "w9_aec_16k_quality" (map)))
-         (aec3 (sj/jget-map aecq "speech_like_vs_webrtc_1_3_aec3" (map)))
-         (a9s (sj/jget-f64 aec3 "alien_w9_c11_us_per_10ms" 0.0))
-         (r9s (sj/jget-f64 aec3 "webrtc_aec3_us_per_10ms" 0.0))
-         (erle-s (sj/jget-f64 aec3 "alien_w9_speech_erle_db" 0.0))
-         (dt-s (sj/jget-f64 aec3 "alien_w9_speech_dt_sisdr_db" 0.0))
-         (_chk (if (and (f64> a8 0.0) (f64> r8 0.0) (f64> a10 0.0) (f64> r10 0.0)
-                        (f64> a4 0.0) (f64> m4 0.0) (f64> b4 0.0) (f64> a5 0.0) (f64> m5 0.0)
-                        (f64> a9s 0.0) (f64> r9s 0.0) (f64> erle-s 0.0) (f64> dt-s 0.0))
-                 t
-                 (error "gen_charts: missing or non-positive results_w45.json timing/quality metrics"))))
+         (us (lambda ((id str) (key str)) -> f64 (num (find-wl (sj/jget-vec w45-doc "workloads" (vec)) id) key)))
+         (a8 (us "w8_ns_16k" "linux_c11_us")) (r8 (us "w8_ns_16k" "linux_webrtc_us"))
+         (a10 (us "w10b_voice_16k" "linux_c11_us")) (r10 (us "w10b_voice_16k" "linux_webrtc_us"))
+         (a4 (us "w4_conv_reverb" "linux_c11_us")) (m4 (us "w4_conv_reverb" "wasm_v8_us")) (b4 (us "w4_conv_reverb" "budget_us"))
+         (a5 (us "w5_freeverb" "linux_c11_us")) (m5 (us "w5_freeverb" "wasm_v8_us"))
+         (aec3 (dig w45-doc (list "quality_parity" "w9_aec_16k_quality" "speech_like_vs_webrtc_1_3_aec3")))
+         (a9s (num aec3 "alien_w9_c11_us_per_10ms")) (r9s (num aec3 "webrtc_aec3_us_per_10ms"))
+         (erle-s (num aec3 "alien_w9_speech_erle_db")) (dt-s (num aec3 "alien_w9_speech_dt_sisdr_db"))
+         (_chk (need-positive (list a8 r8 a10 r10 a4 m4 b4 a5 m5 a9s r9s erle-s dt-s)
+                              "gen_charts: missing or non-positive results_w45.json timing/quality metrics")))
     (cat
       (svg-header th 482 "Alien Audio DSP Voice and Spectral Performance"
                   "Alien Audio DSP: Spectral & Voice" "C11 [LINUX] vs WebRTC 1.3 / Wasm [ENGINE]"
@@ -171,7 +154,7 @@
       (speed-row th 88 "W9 AEC vs AEC3 (10 ms)" "Alien" a9s "AEC3" r9s " AEC3")
       (speed-row th 170 "W8 NS 16 kHz (10 ms)" "Alien" a8 "WebRTC" r8 " WebRTC")
       (speed-row th 252 "W10b Voice 16k (10 ms)" "Alien" a10 "WebRTC" r10 " WebRTC")
-      (svg-row th 334 "W4 1s Stereo Conv" "C11" a4 "Wasm" m4 (f64* vmax4 1.1) "us"
+      (svg-row th 334 "W4 1s Stereo Conv" "C11" a4 "Wasm" m4 (f64* (if (f64> a4 m4) a4 m4) 1.1) "us"
                (cat (fmt0 (f64/ b4 a4)) "x / " (fmt0 (f64/ b4 m4)) "x RT"))
       (caption th 424 (cat "W5 Freeverb: " (fmt2 a5) "/" (fmt2 m5) " us (C11/Wasm)"))
       (callout-box th 436 "bench/audio_rt/results_w45.json")
@@ -181,25 +164,15 @@
 ;; directly from parsed `results.json` and `results_mac_a64.json`.
 (def- render-phase3-svg ((dark-p bool) (lin-doc (map str any)) (mac-doc (map str any))) -> str
   (let* ((th (mk-theme dark-p))
-         (p3l (sj/jget-map lin-doc "phase3_linux_x64" (map)))
-         (rn (sj/jget-map p3l "rnnoise_vs_xiph_v0_1_1" (map)))
-         (op (sj/jget-map p3l "opus_vs_libopus_1_5_2" (map)))
-         (opk (sj/jget-map op "audited_dsp_kernels_us_median" (map)))
-         (rs16 (sj/jget-map opk "silk_resamp_16k" (map)))
-         (p3m (sj/jget-map mac-doc "phase3_mac_a64" (map)))
-         (rnm (sj/jget-map p3m "w8b_neural_ns_vs_xiph_rnnoise" (map)))
-         (lx64 (sj/jget-f64 rn "x64_direct_us_median" 0.0))
-         (lc11 (sj/jget-f64 rn "c11_native_us_median" 0.0))
-         (lwsm (sj/jget-f64 rn "wasm_v8_us_median" 0.0))
-         (lxc  (sj/jget-f64 rn "xiph_c_us_median" 0.0))
-         (ma64 (sj/jget-f64 rnm "a64_direct_neon_us_median" 0.0))
-         (mc   (sj/jget-f64 rnm "xiph_c_us_median" 0.0))
-         (ox64 (sj/jget-f64 rs16 "x64_direct" 0.0))
-         (olib (sj/jget-f64 rs16 "libopus_avx2" 0.0))
-         (_chk (if (and (f64> lx64 0.0) (f64> lc11 0.0) (f64> lwsm 0.0) (f64> lxc 0.0)
-                        (f64> ma64 0.0) (f64> mc 0.0) (f64> ox64 0.0) (f64> olib 0.0))
-                 t
-                 (error "gen_charts: missing or non-positive phase3_linux_x64 / phase3_mac_a64 metrics"))))
+         (rn (dig lin-doc (list "phase3_linux_x64" "rnnoise_vs_xiph_v0_1_1")))
+         (rs16 (dig lin-doc (list "phase3_linux_x64" "opus_vs_libopus_1_5_2" "audited_dsp_kernels_us_median" "silk_resamp_16k")))
+         (rnm (dig mac-doc (list "phase3_mac_a64" "w8b_neural_ns_vs_xiph_rnnoise")))
+         (lx64 (num rn "x64_direct_us_median")) (lc11 (num rn "c11_native_us_median"))
+         (lwsm (num rn "wasm_v8_us_median")) (lxc (num rn "xiph_c_us_median"))
+         (ma64 (num rnm "a64_direct_neon_us_median")) (mc (num rnm "xiph_c_us_median"))
+         (ox64 (num rs16 "x64_direct")) (olib (num rs16 "libopus_avx2"))
+         (_chk (need-positive (list lx64 lc11 lwsm lxc ma64 mc ox64 olib)
+                              "gen_charts: missing or non-positive phase3_linux_x64 / phase3_mac_a64 metrics")))
     (cat
       (svg-header th 542 "Alien Audio DSP Neural RNNoise and Opus SIMD Performance"
                   "Alien Audio DSP: Neural & Opus" "W8b Neural NS vs xiph/rnnoise & Opus vs libopus"
@@ -215,8 +188,7 @@
 ;; Write or check one SVG file at `path`.
 (def- sync-one ((path str) (want str) (check-p bool)) -> i64 (!io !fs !fs-ro)
   (if check-p
-    (if (and (sh/file-p path) (equal (read-file path) want))
-      0
+    (if (and (sh/file-p path) (equal (read-file path) want)) 0
       (progn (print-err (cat "[DRIFT] " path " is out of date (run bench/audio_rt/gen_charts.aln)")) 1))
     (progn (write-file path want) (print (cat "[OK] wrote " path)) 0)))
 
@@ -225,30 +197,22 @@
   (let ((r (sj/decode (read-file path))))
     (if (car r) (cdr r) (error (cat "gen_charts: failed to parse " path)))))
 
-;; Parse optional `--root <dir>` argument (default ".").
-(def- parse-root ((args (list str)) (def-r str)) -> str
-  (cond
-    ((null args) def-r)
-    ((and (equal (car args) "--root") (not (null (cdr args)))) (car (cdr args)))
-    (t (parse-root (cdr args) def-r))))
-
 ;; Main CLI entry point (`--check` verifies freshness directly against both JSON snapshots without writing;
 ;; `--root <dir>` resolves input JSONs and output SVG paths relative to `<dir>`).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
-         (check-p (not (null (member "--check" args))))
-         (root (parse-root args "."))
-         (lin-doc (load-json (sh/path-join root "bench/audio_rt/results.json")))
-         (mac-doc (load-json (sh/path-join root "bench/audio_rt/results_mac_a64.json")))
-         (w45-doc (load-json (sh/path-join root "bench/audio_rt/results_w45.json")))
+         (check-p (pairp (member "--check" args)))
+         (root (fetch/arg-value args "--root" "."))
+         (doc (lambda ((name str)) -> (map str any) (load-json (sh/path-join root (cat "bench/audio_rt/" name ".json")))))
+         (lin-doc (doc "results")) (mac-doc (doc "results_mac_a64")) (w45-doc (doc "results_w45"))
          (dir (sh/path-join root "docs/assets/bench/audio"))
          (_ (if check-p nil (sh/exec-cmd (list "mkdir" "-p" dir) "")))
-         (r1 (sync-one (sh/path-join dir "audio-rt-mac-light.svg") (render-mac-svg nil mac-doc) check-p))
-         (r2 (sync-one (sh/path-join dir "audio-rt-mac-dark.svg") (render-mac-svg t mac-doc) check-p))
-         (r3 (sync-one (sh/path-join dir "audio-rt-voice-light.svg") (render-voice-svg nil w45-doc) check-p))
-         (r4 (sync-one (sh/path-join dir "audio-rt-voice-dark.svg") (render-voice-svg t w45-doc) check-p))
-         (r5 (sync-one (sh/path-join dir "audio-rt-phase3-light.svg") (render-phase3-svg nil lin-doc mac-doc) check-p))
-         (r6 (sync-one (sh/path-join dir "audio-rt-phase3-dark.svg") (render-phase3-svg t lin-doc mac-doc) check-p)))
-    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0))
-      (progn (if check-p (print "[OK] all 6 audio_rt SVG charts are up to date") nil) 0)
-      1)))
+         ;; sync-doc-links counts these calls to get the number of managed SVGs, so keep one per file.
+         (rcs (list (sync-one (sh/path-join dir "audio-rt-mac-light.svg") (render-mac-svg nil mac-doc) check-p)
+                    (sync-one (sh/path-join dir "audio-rt-mac-dark.svg") (render-mac-svg t mac-doc) check-p)
+                    (sync-one (sh/path-join dir "audio-rt-voice-light.svg") (render-voice-svg nil w45-doc) check-p)
+                    (sync-one (sh/path-join dir "audio-rt-voice-dark.svg") (render-voice-svg t w45-doc) check-p)
+                    (sync-one (sh/path-join dir "audio-rt-phase3-light.svg") (render-phase3-svg nil lin-doc mac-doc) check-p)
+                    (sync-one (sh/path-join dir "audio-rt-phase3-dark.svg") (render-phase3-svg t lin-doc mac-doc) check-p))))
+    (if (pairp (member 1 rcs)) 1
+      (progn (if check-p (print "[OK] all 6 audio_rt SVG charts are up to date") nil) 0))))

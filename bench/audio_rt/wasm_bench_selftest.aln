@@ -151,9 +151,13 @@
       ((Err e) e)
       ((Ok s) (cat (in/spec-object s) " " (or (in/spec-refs s) "-") " " (string-join (in/spec-modules s) "")))))
 
-  ;; Outcome of a reference line with gap instead of a space in the middle. w64 holds 64 words, each after a space.
-  (def- gap-outcome ((w64 str) (gap str)) -> str
-    (outcome (in/parse-refs (cat "W1_L_0" w64 gap (sub w64 1 (len w64))))))
+  ;; Result for a reference file with the given text.
+  (def- refs-give ((label str) (text str) (want str)) -> (? str)
+    (expect (cat "refs " label) (outcome (in/parse-refs text)) want))
+
+  ;; Result for a reference line with gap instead of a space in the middle. w64 holds 64 words, each after a space.
+  (def- gap-gives ((label str) (w64 str) (gap str) (want str)) -> (? str)
+    (refs-give label (cat "W1_L_0" w64 gap (sub w64 1 (len w64))) want))
 
   ;; Specs, engine versions and reference lines, right and wrong.
   (def- file-errors () -> (? str)
@@ -175,26 +179,23 @@
           (expect "bun" (result-unwrap-or (in/parse-versions "{\"node\":\"24.1.0\",\"bun\":\"1.3.1\"}") "") "bun-1.3.1")
           (expect "engine" (outcome (in/parse-versions "{\"deno\":\"2\"}")) "engine versions: neither bun nor node")
           (expect "refs" (outcome (in/parse-refs (cat line "\r\n"))) "ok")
-          (expect "refs no final newline" (outcome (in/parse-refs line)) "ok")
-          (expect "refs tabs" (outcome (in/parse-refs (cat " \tW1_L_0\t " w64 "\t" w64 " \r\n"))) "ok")
-          (expect "refs blank ends" (outcome (in/parse-refs (cat "\n \t\r\n" line "\n\r\n\n"))) "ok")
-          (expect "refs blank middle" (outcome (in/parse-refs (cat line "\n\nW1_R_0" w64 w64)))
-            "malformed ref line for ")
-          (expect "refs empty" (outcome (in/parse-refs "\n")) "malformed ref line for ")
-          (expect "refs NUL" (gap-outcome w64 (b 0))
-            "malformed ref line for W1_L_0")
-          (expect "refs return" (gap-outcome w64 (bs (list 13))) "ok")
-          (expect "refs vertical tab" (gap-outcome w64 (bs (list 11))) "ok")
-          (expect "refs form feed" (gap-outcome w64 (bs (list 12))) "ok")
-          (expect "refs no-break space" (gap-outcome w64 (bs (list 194 160))) "ok")
-          (expect "refs byte order mark" (outcome (in/parse-refs (cat (bs (list 239 187 191)) line "\n"))) "ok")
-          (expect "refs zero-width space" (gap-outcome w64 (bs (list 226 128 139))) "malformed ref line for W1_L_0")
-          (expect "refs cut no-break space" (gap-outcome w64 (bs (list 194))) "malformed ref line for W1_L_0")
-          (expect "refs blank middle of spaces"
-            (outcome (in/parse-refs (cat line "\n" (bs (list 11 12 194 160)) "\n" line))) "malformed ref line for ")
-          (expect "refs twice" (outcome (in/parse-refs (cat line "\n" line "\n"))) "duplicate ref line for W1_L_0")
-          (expect "refs short" (outcome (in/parse-refs "W1_L_0 00000000\n")) "malformed ref line for W1_L_0")
-          (expect "refs hex" (outcome (in/parse-refs (cat "W1_L_0" w64 (sub w64 0 (fx- (len w64) 1)) "g")))
+          (refs-give "no final newline" line "ok")
+          (refs-give "tabs" (cat " \tW1_L_0\t " w64 "\t" w64 " \r\n") "ok")
+          (refs-give "blank ends" (cat "\n \t\r\n" line "\n\r\n\n") "ok")
+          (refs-give "blank middle" (cat line "\n\nW1_R_0" w64 w64) "malformed ref line for ")
+          (refs-give "empty" "\n" "malformed ref line for ")
+          (gap-gives "NUL" w64 (b 0) "malformed ref line for W1_L_0")
+          (gap-gives "return" w64 (bs (list 13)) "ok")
+          (gap-gives "vertical tab" w64 (bs (list 11)) "ok")
+          (gap-gives "form feed" w64 (bs (list 12)) "ok")
+          (gap-gives "no-break space" w64 (bs (list 194 160)) "ok")
+          (refs-give "byte order mark" (cat (bs (list 239 187 191)) line "\n") "ok")
+          (gap-gives "zero-width space" w64 (bs (list 226 128 139)) "malformed ref line for W1_L_0")
+          (gap-gives "cut no-break space" w64 (bs (list 194)) "malformed ref line for W1_L_0")
+          (refs-give "blank middle of spaces" (cat line "\n" (bs (list 11 12 194 160)) "\n" line) "malformed ref line for ")
+          (refs-give "twice" (cat line "\n" line "\n") "duplicate ref line for W1_L_0")
+          (refs-give "short" "W1_L_0 00000000\n" "malformed ref line for W1_L_0")
+          (refs-give "hex" (cat "W1_L_0" w64 (sub w64 0 (fx- (len w64) 1)) "g")
             "invalid hex word '0000000g' in ref line W1_L_0")))))
 
   ;; ---- Statistics ----

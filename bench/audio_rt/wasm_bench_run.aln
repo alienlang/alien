@@ -4,6 +4,7 @@
 
 (module wasm_bench_run
   (export bench find-engine)
+  (import audio_bench_data :as data)
   (import result :as res)
   (import sh :as sh)
   (import wasm_bench_input :as in)
@@ -24,8 +25,7 @@
   ;; Size of a regular file. Links, devices and FIFOs are refused before any read, which might never end.
   (def- regular-size ((path str)) -> i64 !fs-ro
     (let ((st (sys-lstat path)))
-      (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))
-        (nth 0 st)
+      (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)) (nth 0 st)
         (error (cat "missing or not a regular file: " path)))))
 
   ;; Read a regular file.
@@ -37,19 +37,10 @@
       (if (fx>= fd 0) (fd-close fd))
       (if (fx= (len part) size) part (error (cat "cannot read " (str size) " bytes at " (str offset) " of " path)))))
 
-  ;; Read every file.
-  (def- read-all ((paths (list str))) -> (list str) !fs-ro
-    (if (null paths) nil (cons (read-regular (car paths)) (read-all (cdr paths)))))
-
   ;; Write each text to the file of the same position in dir.
   (def- write-all ((dir str) (names (list str)) (texts (list str))) -> bool !fs
-    (if (or (null names) (null texts))
-      t
+    (if (or (null names) (null texts)) t
       (progn (write-file (sh/path-join dir (car names)) (car texts)) (write-all dir (cdr names) (cdr texts)))))
-
-  ;; Sizes in bytes.
-  (def- sizes-of ((texts (list str))) -> (list i64)
-    (if (null texts) nil (cons (len (car texts)) (sizes-of (cdr texts)))))
 
   ;; Text without trailing spaces and line breaks.
   (def- trimmed ((s str) (n i64)) -> str
@@ -73,12 +64,9 @@
 
   ;; Report text of each arm. Only one arm's times are in memory at once, at most 25 MB.
   (def- arm-texts ((path str) (run in/Run) (timings (list rep/Timing))) -> (list str) (!fs !fs-ro)
-    (if (null timings)
-      nil
-      (let* ((timing (car timings))
-             (part (read-part path (rep/timing-offset timing) (rep/timing-size timing)))
-             (text (need (rep/arm-text part timing run))))
-        (cons text (arm-texts path run (cdr timings))))))
+    (data/map-l (lambda ((timing rep/Timing)) -> str
+                  (need (rep/arm-text (read-part path (rep/timing-offset timing) (rep/timing-size timing)) timing run)))
+                timings))
 
   ;; Raise the first error of the parity part of a job's result, if any.
   (def- check-part ((path str) (spec in/Spec) (golden (? in/Refs))) -> bool (!fs !fs-ro)
@@ -89,8 +77,8 @@
     (let* ((cpp (need (obj/with-exports (read-regular (in/spec-object spec)))))
            (golden-path (in/spec-refs spec))
            (golden (if (null golden-path) nil (need (in/parse-refs (read-regular golden-path)))))
-           (modules (cons cpp (read-all (in/spec-modules spec))))
-           (sizes (sizes-of modules))
+           (modules (cons cpp (data/map-l read-regular (in/spec-modules spec))))
+           (sizes (data/map-l (lambda ((text str)) -> i64 (len text)) modules))
            (result (sh/path-join dir "result.bin")))
       (write-all dir (plan/module-files) modules)
       (run-job engine bridge dir 300 (plan/parity-job) (plan/parity-size))

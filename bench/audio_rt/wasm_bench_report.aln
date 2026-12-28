@@ -6,6 +6,7 @@
   (export fixed Summary summary-median summary-p99 summary-max summarize
           Timing timing-offset timing-size timings arm-text report)
   (import audio_bench_data :as data)
+  (import common_util :as u)
   (import macros)
   (import result)
   (import browser.js_builtins :as js)
@@ -37,8 +38,7 @@
 
   ;; Longest of the elapsed times in [at, end) and best. A negative, infinite or NaN time is an error.
   (def- longest ((out str) (at i64) (end i64) (best f64)) -> (Result f64 str)
-    (if (fx= at end)
-      (Ok best)
+    (if (fx= at end) (Ok best)
       (let ((x (bytes-f64-at out at)))
         (if (and (finite-p x) (not (f64< x 0.0)))
           (longest out (fx+ at 8) end (if (f64> x best) x best))
@@ -52,8 +52,7 @@
 
   ;; Count the words of [at, end) that start with the bits prefix by the value of their next 8 bits, which are at shift.
   (def- tally ((out str) (at i64) (end i64) (high i64) (shift i64) (prefix i64) (counts !i64-vec)) -> !i64-vec
-    (if (fx= at end)
-      counts
+    (if (fx= at end) counts
       (let ((word (time-word out at high)))
         (if (fx= (fxshr word (fx+ shift 8)) prefix)
           (let ((digit (fxand (fxshr word shift) 255)))
@@ -67,8 +66,7 @@
 
   ;; Word of rank rank, from 0 for the smallest, with the rank left among the times that share it.
   (def- word-at ((out str) (at i64) (end i64) (high i64) (shift i64) (prefix i64) (rank i64)) -> (pair i64 i64)
-    (if (fx< shift 0)
-      (cons prefix rank)
+    (if (fx< shift 0) (cons prefix rank)
       (let ((found (digit-at (tally out at end high shift prefix (i64-vec-make 256 0)) rank 0)))
         (word-at out at end high (fx- shift 8) (fx+ (fx* prefix 256) (car found)) (cdr found)))))
 
@@ -97,45 +95,31 @@
   (def- result-text ((w plan/Work) (arm str) (bytes (? i64)) (l plan/Load) (m Summary)) -> str
     (let* ((alien (not (null bytes)))
            (rtf (f64/ (f64* (f64/ 128.0 48000.0) 1.0e6) (summary-median m)))
-           (fields (append
-                     (list (cat "\"workload\": " (j/encode (plan/work-title w)))
-                           (cat "\"arm\": " (j/encode arm))
-                           (cat "\"cohort\": " (if alien "\"matched_full_abi\"" "\"matched_dsp_bare\""))
-                           (cat "\"boundary\": " (if alien (j/encode (plan/work-boundary w)) "\"dsp_kernel_only\""))
-                           (cat "\"calls_per_round\": " (str (plan/load-per-round l)))
-                           (cat "\"warmup_calls\": " (str (plan/load-warmup l)))
-                           (cat "\"batch_size\": " (str (plan/load-calls l))))
-                     (append (if (null bytes) nil (list (cat "\"wasm_bytes\": " (str bytes))))
-                             (list (cat "\"us_median\": " (fixed (summary-median m) 4))
-                                   (cat "\"batch_us_p99\": " (fixed (summary-p99 m) 4))
-                                   (cat "\"batch_us_max\": " (fixed (summary-max m) 4))
-                                   (cat "\"rtf\": " (fixed rtf 1)))))))
-      (cat "    {\n      " (string-join fields ",\n      ") "\n    }")))
+           (next ",\n      \""))
+      (cat "    {\n      \"workload\": " (j/encode (plan/work-title w)) next "arm\": " (j/encode arm)
+           next "cohort\": " (if alien "\"matched_full_abi\"" "\"matched_dsp_bare\"")
+           next "boundary\": " (if alien (j/encode (plan/work-boundary w)) "\"dsp_kernel_only\"")
+           next "calls_per_round\": " (str (plan/load-per-round l)) next "warmup_calls\": " (str (plan/load-warmup l))
+           next "batch_size\": " (str (plan/load-calls l)) (if (null bytes) "" (cat next "wasm_bytes\": " (str bytes)))
+           next "us_median\": " (fixed (summary-median m) 4) next "batch_us_p99\": " (fixed (summary-p99 m) 4)
+           next "batch_us_max\": " (fixed (summary-max m) 4) next "rtf\": " (fixed rtf 1) "\n    }")))
 
-  ;; Arms of a kernel with the size of their module, or nil for the comparators. sizes holds one entry per module.
-  (def- arms-of ((w plan/Work) (sizes (list i64))) -> (list (pair str (? i64)))
-    (let ((u (plan/work-unshared w)))
-      (cons (cons "alien_wasm_unshared" (nth u sizes))
-            (cons (cons "alien_wasm_shared" (nth (fx+ u 1) sizes)) (cpp-arms (plan/work-kernels w))))))
-
-  ;; Comparator arms.
-  (def- cpp-arms ((ks (list plan/Kernel))) -> (list (pair str (? i64)))
-    (if (null ks) nil (cons (cons (plan/kernel-arm (car ks)) nil) (cpp-arms (cdr ks)))))
-
-  ;; Timings of arms of w, step bytes each from offset on, before tail.
-  (def- place-arms ((w plan/Work) (arms (list (pair str (? i64)))) (offset i64) (step i64) (tail (list Timing)))
-      -> (list Timing)
-    (if (null arms)
-      tail
-      (cons (make-timing w (car (car arms)) (cdr (car arms)) offset step)
-            (place-arms w (cdr arms) (fx+ offset step) step tail))))
+  ;; Timings of the arms of a kernel, the comparators without a module size, from an offset on. sizes holds one entry
+  ;; per module.
+  (def- place-arms ((w plan/Work) (sizes (list i64)) (offset i64) (step i64)) -> (list Timing)
+    (let* ((u (plan/work-unshared w))
+           (arms (append (list (cons "alien_wasm_unshared" (nth u sizes)) (cons "alien_wasm_shared" (nth (fx+ u 1) sizes)))
+                         (data/map-l (lambda ((k plan/Kernel)) -> (pair str (? i64)) (cons (plan/kernel-arm k) nil))
+                                     (plan/work-kernels w)))))
+      (data/map-l (lambda ((i i64)) -> Timing
+                    (let ((arm (nth i arms))) (make-timing w (car arm) (cdr arm) (fx+ offset (fx* i step)) step)))
+                  (u/iota 0 (len arms) nil))))
 
   ;; Timings of the kernels ws from offset on.
   (def- place-works ((ws (list plan/Work)) (run in/Run) (sizes (list i64)) (offset i64)) -> (list Timing)
-    (if (null ws)
-      nil
-      (let* ((w (car ws)) (arms (arms-of w sizes)) (step (plan/arm-size w run)))
-        (place-arms w arms offset step (place-works (cdr ws) run sizes (fx+ offset (fx* step (len arms))))))))
+    (if (null ws) nil
+      (let* ((step (plan/arm-size (car ws) run)) (arms (place-arms (car ws) sizes offset step)))
+        (append arms (place-works (cdr ws) run sizes (fx+ offset (fx* step (len arms))))))))
 
   ;; Where the timing job's result holds each arm, in report order. sizes are the module sizes in bytes.
   (def timings ((run in/Run) (sizes (list i64))) -> (list Timing)

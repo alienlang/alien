@@ -33,15 +33,13 @@
 (def-kernel "adsp_w3_synth64" w3-slab-bytes w3-slab-align w3-init w3-process)
 (def-kernel "adsp_w6_comp_lim" w6-slab-bytes w6-slab-align w6-init w6-process)
 
+;; Expand one form for each row of a macro's rest arguments.
+(def- each-form (f rows)
+  (if (null rows) nil (cons (funcall f (car rows)) (each-form f (cdr rows)))))
+
 ;; Each matched or fast-math arm is called through its original C++ signature.
 (defmacro def-cpp-arms (params &rest arms)
-  `(progn ,@(cpp-externs params arms)))
-
-;; Expand the ABI declarations for a set of arms with identical parameter types.
-(def- cpp-externs (params arms)
-  (if (null arms) nil
-    (let ((arm (car arms)))
-      (cons `(extern-c ,(car arm) ,(car (cdr arm)) ,params -> void) (cpp-externs params (cdr arms))))))
+  `(progn ,@(each-form (lambda (arm) `(extern-c ,(car arm) ,(car (cdr arm)) ,params -> void)) arms)))
 
 (def-cpp-arms ((st c-ptr) (bk c-ptr) (in0 c-ptr) (in1 c-ptr) (out0 c-ptr) (out1 c-ptr) (frames u32))
   (cpp-w1 "cpp_w1_biquad8_scalar") (fm-w1 "fm_w1_biquad8_scalar"))
@@ -89,10 +87,8 @@
 
 ;; Zeroed memory of n bytes at least 64-byte aligned, rounded up to whole multiples of the alignment, or 0.
 (def- alloc-aligned ((align i64) (n i64)) -> int !ffi
-  (let* ((a (if (fx< align 64) 64 align))
-         (r (fx* (fx/ (fx+ n (fx- a 1)) a) a))
-         (slot (c-malloc 8))
-         (rc (if (= slot 0) 1 (c-memalign slot a r)))
+  (let* ((a (if (fx< align 64) 64 align)) (r (fx* (fx/ (fx+ n (fx- a 1)) a) a))
+         (slot (c-malloc 8)) (rc (if (= slot 0) 1 (c-memalign slot a r)))
          (p (if (fx= rc 0) (ffi-read-ptr slot 0) 0)))
     (if (= slot 0) 0 (c-free slot))
     (if (= p 0) 0 (progn (ffi-memset p 0 r) p))))
@@ -125,12 +121,10 @@
 
 ;; Preserve printf's sign even for values that round to zero.
 (def- fmt-fixed ((x f64) (digits i64)) -> str
-  (let* ((bits (f64->bits x))
-         (neg (>= bits 9223372036854775808))
+  (let* ((bits (f64->bits x)) (neg (>= bits 9223372036854775808))
          (mag (if neg (- bits 9223372036854775808) bits)))
     (cat (if neg "-" "")
-         (cond ((= mag 9218868437227405312) "inf")
-               ((> mag 9218868437227405312) "nan")
+         (cond ((= mag 9218868437227405312) "inf") ((> mag 9218868437227405312) "nan")
                (t (data/fixed-magnitude mag digits t))))))
 
 ;; True for the whitespace C's scanf and strtoul skip.
@@ -141,18 +135,18 @@
 (def- skip-ws ((s str) (i i64)) -> i64
   (if (and (fx< i (len s)) (c-ws? (byte s i))) (skip-ws s (fx+ i 1)) i))
 
+;; Whether a minus sign is at i, with the index after it or after a plus sign.
+(def- skip-sign ((s str) (i i64)) -> (pair bool i64)
+  (let ((c (if (fx< i (len s)) (byte s i) 0))) (cons (fx= c 45) (if (or (fx= c 45) (fx= c 43)) (fx+ i 1) i))))
+
 ;; s as strtoul(s, &ep, 10) left it when the caller requires *ep == 0, or -1. An empty s gives 0, a sign
 ;; or a leading space with no digits doesn't parse, and a negative nonzero value lands past every limit.
 (def- parse-ul ((s str)) -> i64
-  (if (equal s "")
-    0
-    (let* ((i0 (skip-ws s 0))
-           (neg (and (fx< i0 (len s)) (fx= (byte s i0) 45)))
-           (i1 (if (and (fx< i0 (len s)) (or neg (fx= (byte s i0) 43))) (fx+ i0 1) i0))
-           (r (data/decimal-prefix s i1 0)))
+  (if (equal s "") 0
+    (let* ((sign (skip-sign s (skip-ws s 0))) (r (data/decimal-prefix s (cdr sign) 0)))
       (cond
-        ((or (fx= (cdr r) i1) (not (fx= (cdr r) (len s)))) -1)
-        ((and neg (fx> (car r) 0)) 100000001)
+        ((or (fx= (cdr r) (cdr sign)) (not (fx= (cdr r) (len s)))) -1)
+        ((and (car sign) (fx> (car r) 0)) 100000001)
         (t (car r))))))
 
 ;; The value of a numeric option, ending the process with status 2 outside lo..hi.
@@ -163,8 +157,7 @@
 
 ;; Finish a parsed command line: the batch shape, and the sample count check the original driver made.
 (def- finish-cfg ((it i64) (wm i64) (rd i64) (only bool) (arm str) (ref str) (has-ref bool)) -> Cfg (!io !ffi)
-  (let* ((batch (data/batch-calls it))
-         (blocks (data/round-batches it batch)))
+  (let* ((batch (data/batch-calls it)) (blocks (data/round-batches it batch)))
     (need (fx<= (fx* blocks rd) 10000000) 2 "[FAIL] sample count overflow")
     (make-cfg wm rd only arm ref has-ref batch blocks (fx* blocks rd))))
 
@@ -186,9 +179,7 @@
          (parse-args (cdr rest) it wm rd only arm (car rest) t))
         ((and (equal a "--arm") (pairp rest))
          (progn
-           (need (or (equal (car rest) "alien_c11") (equal (car rest) "alien_x64_avx2")
-                     (equal (car rest) "alien_a64_neon"))
-                 2 "[FAIL] invalid --arm")
+           (need (pairp (member (car rest) (list "alien_c11" "alien_x64_avx2" "alien_a64_neon"))) 2 "[FAIL] invalid --arm")
            (parse-args (cdr rest) it wm rd only (car rest) ref has-ref)))
         ((equal a "--alien-only") (parse-args rest it wm rd t arm ref has-ref))
         (t (progn (die 2 (cat "[FAIL] unknown or incomplete argument: " a))
@@ -227,23 +218,15 @@
 ;; Scanning stops at the first byte that isn't a hexadecimal digit, so trailing junk fails the next read
 ;; rather than this one, exactly as it did under fscanf.
 (def- scan-hex ((io Io)) -> i64 !ffi
-  (let* ((s (io-ref-text io))
-         (i0 (ref-skip io))
-         (neg (and (fx< i0 (len s)) (fx= (byte s i0) 45)))
-         (i1 (if (and (fx< i0 (len s)) (or neg (fx= (byte s i0) 43))) (fx+ i0 1) i0))
-         (pre (hex-prefix? s i1))
-         (i2 (if pre (fx+ i1 2) i1))
-         (r (hex-digits-of s i2 0)))
-    (if (and (fx= (cdr r) i2) (not pre))
-      -1
-      (let ((u (mod (if neg (- 0 (car r)) (car r)) 4294967296)))
-        (ffi-write-i64 (io-cursor io) 0 (cdr r))
-        u))))
+  (let* ((s (io-ref-text io)) (sign (skip-sign s (ref-skip io))) (pre (hex-prefix? s (cdr sign)))
+         (i (if pre (fx+ (cdr sign) 2) (cdr sign))) (r (hex-digits-of s i 0)))
+    (if (and (fx= (cdr r) i) (not pre)) -1
+      (progn (ffi-write-i64 (io-cursor io) 0 (cdr r))
+             (mod (if (car sign) (- 0 (car r)) (car r)) 4294967296)))))
 
 ;; Read n reference values into out, ending the process when the text runs short.
 (def- scan-hex-n ((io Io) (tag str) (out int) (i i64) (n i64)) -> bool (!io !ffi)
-  (if (fx>= i n)
-    t
+  (if (fx>= i n) t
     (let ((u (scan-hex io)))
       (need (fx>= u 0) 1 (cat "[FAIL] ref file short read for " tag " at " (str i)))
       (ffi-write-i32 out (fx* i 4) u)
@@ -256,8 +239,7 @@
 
 ;; Check each f32 bit pattern. Keep the reference and comparator diagnostics distinct.
 (def- verify-bits ((tag str) (a int) (b int) (i i64) (ref bool)) -> bool (!io !ffi)
-  (if (fx>= i 128)
-    t
+  (if (fx>= i 128) t
     (let ((ua (ffi-read-u32 a (fx* i 4))) (ub (ffi-read-u32 b (fx* i 4))))
       (if (fx= ua ub)
         (verify-bits tag a b (fx+ i 1) ref)
@@ -269,13 +251,9 @@
 
 ;; Read the reference channels before comparing them, so scan errors retain priority.
 (def- ref-check ((cfg Cfg) (io Io) (tag-a str) (tag-b (? str))) -> bool (!io !ffi)
-  (if (not (cfg-has-ref cfg))
-    t
-    (progn
-      (read-hex-line io tag-a (io-ref-a io) 128)
-      (if tag-b (read-hex-line io tag-b (io-ref-b io) 128) t)
-      (verify-bits tag-a (io-o0a io) (io-ref-a io) 0 t)
-      (if tag-b (verify-bits tag-b (io-o1a io) (io-ref-b io) 0 t) t))))
+  (or (not (cfg-has-ref cfg))
+      (and (read-hex-line io tag-a (io-ref-a io) 128) (or (null tag-b) (read-hex-line io tag-b (io-ref-b io) 128))
+           (verify-bits tag-a (io-o0a io) (io-ref-a io) 0 t) (or (null tag-b) (verify-bits tag-b (io-o1a io) (io-ref-b io) 0 t)))))
 
 ;; Write consecutive f32 values to the native comparator's argument buffers.
 (def- write-floats ((p int) (xs (list f64)) (i i64)) -> i64 !ffi
@@ -292,12 +270,9 @@
 ;; Sink the sample at root through the heap that ends before end.
 (def- sift-down ((buf int) (root i64) (end i64)) -> i64 !ffi
   (let ((l (fx+ (fx* root 2) 1)))
-    (if (fx>= l end)
-      0
-      (let ((c (if (and (fx< (fx+ l 1) end)
-                        (f64< (ffi-read-f64 buf (fx* l 8)) (ffi-read-f64 buf (fx* (fx+ l 1) 8))))
-                 (fx+ l 1)
-                 l)))
+    (if (fx>= l end) 0
+      (let ((c (if (and (fx< (fx+ l 1) end) (f64< (ffi-read-f64 buf (fx* l 8)) (ffi-read-f64 buf (fx* (fx+ l 1) 8))))
+                 (fx+ l 1) l)))
         (if (f64< (ffi-read-f64 buf (fx* root 8)) (ffi-read-f64 buf (fx* c 8)))
           (progn (swap-samples! buf root c) (sift-down buf c end))
           0)))))
@@ -308,8 +283,7 @@
 
 ;; Move the largest remaining sample to end, then to each earlier slot in turn.
 (def- heap-extract ((buf int) (end i64)) -> i64 !ffi
-  (if (fx<= end 0)
-    0
+  (if (fx<= end 0) 0
     (progn (swap-samples! buf 0 end) (sift-down buf 0 end) (heap-extract buf (fx- end 1)))))
 
 ;; Sort n samples in place. A heapsort keeps the worst case at n log n whatever order the batches ran in,
@@ -349,38 +323,31 @@
   `(def- ,name ((k i64) (p int) (ins int) (outs int) (rc i64)) -> i64 !ffi
      (if (fx<= k 0) rc (,name (fx- k 1) p ins outs (fxor rc (,process p ins outs 128))))))
 
-;; Collect argument names from the typed batch parameters at expansion time.
-(def- batch-args (params)
-  (if (null params) nil (cons (car (car params)) (batch-args (cdr params)))))
-
-;; Each C++ arm gets its own direct-call loop with its original ABI and constants.
-(defmacro def-void-batch (name params call)
-  `(def- ,name ((k i64) ,@params) -> i64 !ffi
-     (if (fx<= k 0) 0 (progn ,call (,name (fx- k 1) ,@(batch-args params))))))
+;; Each C++ arm gets its own direct-call loop with its original ABI. Arms that share a signature share the constants
+;; that follow their pointers.
+(defmacro def-void-batches (params constants &rest arms)
+  (let ((args (each-form car params)))
+    `(progn
+       ,@(each-form
+           (lambda (arm)
+             `(def- ,(car arm) ((k i64) ,@params) -> i64 !ffi
+                (if (fx<= k 0) 0
+                  (progn (,(car (cdr arm)) ,@args ,@constants 128) (,(car arm) (fx- k 1) ,@args)))))
+           arms))))
 
 (def-status-batch batch-w1-alien w1-process)
 (def-status-batch batch-w2-alien w2-process)
 (def-status-batch batch-w3-alien w3-process)
 (def-status-batch batch-w6-alien w6-process)
-(def-void-batch batch-w1-cpp ((st int) (bk int) (i0 int) (i1 int) (o0 int) (o1 int))
-  (cpp-w1 st bk i0 i1 o0 o1 128))
-(def-void-batch batch-w1-fm ((st int) (bk int) (i0 int) (i1 int) (o0 int) (o1 int))
-  (fm-w1 st bk i0 i1 o0 o1 128))
-(def-void-batch batch-w2-scalar ((st int) (sc int) (i0 int) (o0 int))
-  (cpp-w2-scalar st sc i0 o0 0.15 1.4142135 128))
-(def-void-batch batch-w2-simd ((st int) (sc int) (i0 int) (o0 int))
-  (cpp-w2-simd st sc i0 o0 0.15 1.4142135 128))
-(def-void-batch batch-w2-fm ((st int) (sc int) (i0 int) (o0 int))
-  (fm-w2 st sc i0 o0 0.15 1.4142135 128))
-(def-void-batch batch-w3-scalar ((st int) (ps int) (o0 int) (o1 int)) (cpp-w3-scalar st ps o0 o1 128))
-(def-void-batch batch-w3-simd ((st int) (ps int) (o0 int) (o1 int)) (cpp-w3-simd st ps o0 o1 128))
-(def-void-batch batch-w3-fm ((st int) (ps int) (o0 int) (o1 int)) (fm-w3 st ps o0 o1 128))
-(def-void-batch batch-w6-cpp ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int)
-                             (i0 int) (i1 int) (o0 int) (o1 int))
-  (cpp-w6 a b c d e f g h i0 i1 o0 o1 128))
-(def-void-batch batch-w6-fm ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int)
-                            (i0 int) (i1 int) (o0 int) (o1 int))
-  (fm-w6 a b c d e f g h i0 i1 o0 o1 128))
+(def-void-batches ((st int) (bk int) (i0 int) (i1 int) (o0 int) (o1 int)) ()
+  (batch-w1-cpp cpp-w1) (batch-w1-fm fm-w1))
+(def-void-batches ((st int) (sc int) (i0 int) (o0 int)) (0.15 1.4142135)
+  (batch-w2-scalar cpp-w2-scalar) (batch-w2-simd cpp-w2-simd) (batch-w2-fm fm-w2))
+(def-void-batches ((st int) (ps int) (o0 int) (o1 int)) ()
+  (batch-w3-scalar cpp-w3-scalar) (batch-w3-simd cpp-w3-simd) (batch-w3-fm fm-w3))
+;; W6's C++ arms take twelve pointers, so its loops carry them explicitly rather than reading a struct on every call.
+(def-void-batches ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (i0 int) (i1 int) (o0 int) (o1 int)) ()
+  (batch-w6-cpp cpp-w6) (batch-w6-fm fm-w6))
 
 ;; Initialize the full-ABI slab, seed the benchmark-specific comparator state, then check parity.
 (defmacro def-setup (name state label w allocate init parity &rest seed)
@@ -417,19 +384,6 @@
   (w6-init (w6-slab w) 48000) w6-parity
   (write-floats (w6-ps w) (data/comp-params) 0))
 
-;; W6's C++ arms take twelve pointers, so its batch loops carry them explicitly rather than reading a
-;; struct on every call. These two wrappers unpack the state once per batch.
-
-;; One batch of W6's matched C++ arm.
-(def- w6-cpp-batch ((k i64) (w W6) (i0 int) (i1 int) (o0 int) (o1 int)) -> i64 !ffi
-  (batch-w6-cpp k (w6-cst w) (w6-cdl0 w) (w6-cdl1 w) (w6-lst w) (w6-ldl0 w) (w6-ldl1 w) (w6-dc w) (w6-ps w)
-                i0 i1 o0 o1))
-
-;; One batch of W6's fast-math arm.
-(def- w6-fm-batch ((k i64) (w W6) (i0 int) (i1 int) (o0 int) (o1 int)) -> i64 !ffi
-  (batch-w6-fm k (w6-f-cst w) (w6-f-cdl0 w) (w6-f-cdl1 w) (w6-f-lst w) (w6-f-ldl0 w) (w6-f-ldl1 w) (w6-f-dc w)
-               (w6-ps w) i0 i1 o0 o1))
-
 ;; Sample a direct batch outside the kernel loop and return its status.
 (defmacro timed-batch (buf idx b call)
   `(let* ((start# (sys-time-ns)) (rc# ,call) (end# (sys-time-ns)))
@@ -448,19 +402,16 @@
            ,@checks
            (,parity ,cfg ,io ,w (fx+ ,block 1)))))
      (def- ,warm ((cfg Cfg) (,io Io) (,w ,state) (n i64)) -> bool (!io !ffi)
-       (if (fx<= n 0)
-         t
+       (if (fx<= n 0) t
          (let ((,b 1))
            (check-ok ,alien ,(cat label " warmup"))
            (if (cfg-alien-only cfg) t (progn ,scalar ,@(if (not (eq simd 'nil)) (list simd) nil) ,fast t))
            (,warm cfg ,io ,w (fx- n 1)))))
      (def- ,blocks ((cfg Cfg) (,io Io) (,w ,state) (,b i64) (idx i64)) -> bool (!io !ffi)
-       (if (fx>= idx (cfg-total cfg))
-         t
+       (if (fx>= idx (cfg-total cfg)) t
          (let ((rc (timed-batch (io-buf-a ,io) idx ,b ,alien)))
            (need (fx= rc 0) 1 ,(cat "[FAIL] " label " timed rc != 0"))
-           (if (cfg-alien-only cfg)
-             t
+           (if (cfg-alien-only cfg) t
              (progn
                (timed-batch (io-buf-s ,io) idx ,b ,scalar)
                ,@(if (not (eq simd 'nil)) (list `(timed-batch (io-buf-v ,io) idx ,b ,simd)) nil)
@@ -496,34 +447,26 @@
   (ref-check cfg io (cat "W3_L_" (str block)) (cat "W3_R_" (str block))))
 (def-work-loops w6-parity w6-warm w6-blocks W6 "w6" cfg io w b block
   (batch-w6-alien b (w6-slab w) (io-ins2 io) (io-outs2 io) 0)
-  (w6-cpp-batch b w (io-in0 io) (io-in1 io) (io-o0s io) (io-o1s io))
+  (batch-w6-cpp b (w6-cst w) (w6-cdl0 w) (w6-cdl1 w) (w6-lst w) (w6-ldl0 w) (w6-ldl1 w) (w6-dc w) (w6-ps w)
+                (io-in0 io) (io-in1 io) (io-o0s io) (io-o1s io))
   nil
-  (w6-fm-batch b w (io-in0 io) (io-in1 io) (io-o0v io) (io-o1v io))
+  (batch-w6-fm b (w6-f-cst w) (w6-f-cdl0 w) (w6-f-cdl1 w) (w6-f-lst w) (w6-f-ldl0 w) (w6-f-ldl1 w) (w6-f-dc w) (w6-ps w)
+               (io-in0 io) (io-in1 io) (io-o0v io) (io-o1v io))
   (verify-bits "W6.L" (io-o0a io) (io-o0s io) 0 nil)
   (verify-bits "W6.R" (io-o1a io) (io-o1s io) 0 nil)
   (ref-check cfg io (cat "W6_L_" (str block)) (cat "W6_R_" (str block))))
 
-;; Print a workload's C++ arms after its Alien arm, in the original order and with the original labels.
-(def- print-cpp ((cfg Cfg) (io Io) (w str) (simd bool) (calls i64) (warm i64) (bsz i64)) -> bool (!io !ffi)
-  (if (cfg-alien-only cfg)
-    t
-    (progn
-      (print-stat w "cpp_scalar" "matched_dsp_bare" "dsp_kernel_only" calls warm bsz
-                  (summarize (io-buf-s io) (cfg-total cfg)) nil)
-      (if simd
-        (print-stat w "cpp_simd" "matched_dsp_bare" "dsp_kernel_only" calls warm bsz
-                    (summarize (io-buf-v io) (cfg-total cfg)) nil)
-        t)
-      (print-stat w "cpp_fastmath" "fast_math_dsp_bare" "dsp_kernel_only" calls warm bsz
-                  (summarize (io-buf-f io) (cfg-total cfg)) nil))))
-
-;; Report the full ABI first, then the C++ arms in cohort order.
-(def- print-work ((cfg Cfg) (io Io) (w str) (boundary str) (simd bool)
-                  (warm i64) (batch i64) (first bool)) -> bool (!io !ffi)
-  (let ((calls (fx* (cfg-blocks cfg) batch)))
-    (print-stat w (cfg-arm cfg) "matched_full_abi" boundary calls warm batch
-                (summarize (io-buf-a io) (cfg-total cfg)) first)
-    (print-cpp cfg io w simd calls warm batch)))
+;; Report the full ABI first, then the C++ arms in cohort order with their original labels.
+(def- print-work ((cfg Cfg) (io Io) (w str) (boundary str) (simd bool) (warm i64) (batch i64) (first bool)) -> bool (!io !ffi)
+  (let* ((calls (fx* (cfg-blocks cfg) batch))
+         (arm (lambda ((name str) (cohort str) (edge str) (buf int) (first bool)) -> bool
+                (print-stat w name cohort edge calls warm batch (summarize buf (cfg-total cfg)) first))))
+    (arm (cfg-arm cfg) "matched_full_abi" boundary (io-buf-a io) first)
+    (or (cfg-alien-only cfg)
+        (progn
+          (arm "cpp_scalar" "matched_dsp_bare" "dsp_kernel_only" (io-buf-s io) nil)
+          (if simd (arm "cpp_simd" "matched_dsp_bare" "dsp_kernel_only" (io-buf-v io) nil) t)
+          (arm "cpp_fastmath" "fast_math_dsp_bare" "dsp_kernel_only" (io-buf-f io) nil)))))
 
 ;; Each workload continues from the state its parity gate left behind.
 (def- time-all ((cfg Cfg) (io Io) (w1 W1) (w2 W2) (w3 W3) (w6 W6)) -> bool (!io !ffi)
@@ -546,13 +489,12 @@
 
 ;; The reference text, ending the process with status 1 when the file can't be opened.
 (def- read-ref ((cfg Cfg)) -> str (!io !fs-ro !ffi !try)
-  (if (not (cfg-has-ref cfg))
-    ""
+  (if (not (cfg-has-ref cfg)) ""
     (let ((r (xa-try (lambda () -> str (read-file (cfg-ref cfg))))))
       (if (eq (at r 0) 'ok) (at r 1) (progn (die 1 (cat "[FAIL] cannot open ref file " (cfg-ref cfg))) "")))))
 
 ;; Allocate the shared buffers. A failed sample array ends the process with status 2 and no message, as the
-;; original driver's malloc check did.
+;; original driver's malloc check did. The channels come first, so the pointer tables can name them.
 (def- alloc-io ((cfg Cfg) (ref-text str)) -> Io (!io !ffi)
   (let* ((n (fx* (cfg-total cfg) 8))
          (ba (c-malloc n)) (bs (c-malloc n)) (bv (c-malloc n)) (bf (c-malloc n))
@@ -563,22 +505,16 @@
     (ffi-write-i64 cursor 0 0)
     (write-floats in0 (data/signal-left) 0)
     (write-floats in1 (data/signal-right) 0)
-    (make-io-rec in0 in1 o0a o1a ba bs bv bf ref-text cursor)))
-
-;; Finish Io around the channels and sample arrays, so the pointer tables can name the channels.
-(def- make-io-rec ((in0 int) (in1 int) (o0a int) (o1a int) (ba int) (bs int) (bv int) (bf int)
-                   (ref-text str) (cursor int)) -> Io (!io !ffi)
-  (make-io in0 in1 o0a o1a (floats 128) (floats 128) (floats 128) (floats 128)
-           (ptr-table in0 in1) (ptr-table in0 0) (ptr-table o0a o1a) (ptr-table o0a 0)
-           ba bs bv bf ref-text cursor (floats 128) (floats 128)))
+    (make-io in0 in1 o0a o1a (floats 128) (floats 128) (floats 128) (floats 128)
+             (ptr-table in0 in1) (ptr-table in0 0) (ptr-table o0a o1a) (ptr-table o0a 0)
+             ba bs bv bf ref-text cursor (floats 128) (floats 128))))
 
 ;; Entry: the parity gate for all four workloads first, then the header and the interleaved timing.
 (def main () -> i64 (!io !fs-ro !ffi !try)
   (let* ((cfg (parse-args (cdr (sys-argv)) 15000 2000 3 nil "alien_c11" "" nil))
          (io (alloc-io cfg (read-ref cfg)))
          (w1 (setup-w1 cfg io)) (w2 (setup-w2 cfg io)) (w3 (setup-w3 cfg io)) (w6 (setup-w6 cfg io)))
-    (if (cfg-alien-only cfg)
-      t
+    (if (cfg-alien-only cfg) t
       (progn (write-stdout (cat "{\n  \"parity\": \"BIT_EXACT_0ULP\",\n  \"ref_verified\": "
                                 (if (cfg-has-ref cfg) "true" "false")
                                 ",\n  \"ref_frames\": 512,\n  \"frames_per_call\": 128,\n"

@@ -6,6 +6,7 @@
 ;;; `libopus`, and encoder `opus_compare` perceptual quality `Q`.
 ;;; Usage:
 ;;;   ./bench/audio_rt/bench_opus.aln [--dir /tmp/adsp_opus_p3_a5ea/bench_corpus] [--iters 200] [--warmup 30]
+(import adsp_fetch :as fetch)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -13,20 +14,9 @@
 (import audio_rt.opus_toc :as toc)
 (import audio_rt.opus :as opus)
 
-;; Parse integer flag `--flag <val>` from argv.
+;; Parse integer flag `--flag <val>` from argv, keeping the default for a value that isn't positive.
 (def- arg-i64 ((args (list str)) (flag str) (def-v i64)) -> i64
-  (cond
-    ((null args) def-v)
-    ((and (equal (car args) flag) (not (null (cdr args))))
-     (let ((v (int (car (cdr args))))) (if (fx> v 0) v def-v)))
-    (t (arg-i64 (cdr args) flag def-v))))
-
-;; Parse string flag `--flag <val>` from argv.
-(def- arg-str ((args (list str)) (flag str) (def-v str)) -> str
-  (cond
-    ((null args) def-v)
-    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
-    (t (arg-str (cdr args) flag def-v))))
+  (let ((v (int (fetch/arg-value args flag "0")))) (if (fx> v 0) v def-v)))
 
 ;; Deterministic 48 kHz speech+music corpus sample matching `bench_opus_ref.c`.
 (def- corpus-sample ((idx i64) (ch i64) (voice bool)) -> f64
@@ -53,8 +43,7 @@
 
 ;; Fill one 960-sample frame of corpus PCM.
 (def- build-corpus-frame ((f i64) (ch i64) (voice bool) (i i64) (dst !f64-vec)) -> f64-vec
-  (if (fx>= i 960)
-    dst
+  (if (fx>= i 960) dst
     (let ((idx (fx+ (fx* f 960) i)))
       (if (fx= ch 2)
         (build-corpus-frame f ch voice (fx+ i 1)
@@ -64,15 +53,13 @@
 
 ;; Build vector of all 60 corpus PCM frames.
 (def- build-corpus-vec ((f i64) (ch i64) (voice bool) (dst (vec f64-vec))) -> (vec f64-vec)
-  (if (fx>= f 60)
-    dst
+  (if (fx>= f 60) dst
     (build-corpus-vec (fx+ f 1) ch voice
                       (put dst f (build-corpus-frame f ch voice 0 (f64-vec-make (fx* 960 ch) 0.0))))))
 
 ;; Load 60 `[len(4), pkt(len)]` bitstreams from binary file into a `(vec str)`.
 (def- load-pkts ((raw str) (pos i64) (f i64) (dst (vec str))) -> (vec str)
-  (if (or (fx>= f 60) (fx> (fx+ pos 4) (len raw)))
-    dst
+  (if (or (fx>= f 60) (fx> (fx+ pos 4) (len raw))) dst
     (let* ((nb (bytes-u32-at raw pos))
            (pkt (sub raw (fx+ pos 4) (fx+ (fx+ pos 4) nb))))
       (load-pkts raw (fx+ (fx+ pos 4) nb) (fx+ f 1) (put dst f pkt)))))
@@ -98,8 +85,7 @@
 
 ;; Decode 60 reference frames and emit stereo int16 PCM (`frames >= 4`) for `opus_compare`.
 (def- eval-dec-quality ((pkts (vec str)) (f i64) (ch i64) (dec opus/OpusDecoder) (sb !strbuf)) -> str
-  (if (fx>= f 60)
-    (strbuf-to-str sb)
+  (if (fx>= f 60) (strbuf-to-str sb)
     (match (opus/opus-decode-packet dec (at pkts f))
       ((res/Err _) (strbuf-to-str sb))
       ((res/Ok dp)
@@ -109,8 +95,7 @@
 ;; Encode 60 corpus frames and decode them back to evaluate Alien encoder round-trip quality.
 (def- eval-enc-quality ((frames (vec f64-vec)) (f i64) (ch i64) (enc opus/OpusEncoder)
                         (dec opus/OpusDecoder) (sb !strbuf)) -> str
-  (if (fx>= f 60)
-    (strbuf-to-str sb)
+  (if (fx>= f 60) (strbuf-to-str sb)
     (match (opus/opus-encode-packet enc (at frames f) 960)
       ((res/Err e) (error (cat "bench_opus: quality encode failed at frame " (str f) ": " e)))
       ((res/Ok ep)
@@ -123,8 +108,7 @@
 
 ;; Timed decode loop over `iters` frames returning final decoder state.
 (def- time-dec-loop ((pkts (vec str)) (i i64) (n i64) (dec opus/OpusDecoder)) -> opus/OpusDecoder
-  (if (fx>= i n)
-    dec
+  (if (fx>= i n) dec
     (let ((f (fx- i (fx* (fx/ i 60) 60))))
       (match (opus/opus-decode-packet dec (at pkts f))
         ((res/Ok dp) (time-dec-loop pkts (fx+ i 1) n (opus/opusdecodedpacket-decoder dp)))
@@ -132,8 +116,7 @@
 
 ;; Timed encode loop over `iters` frames returning final encoder state.
 (def- time-enc-loop ((frames (vec f64-vec)) (i i64) (n i64) (enc opus/OpusEncoder)) -> opus/OpusEncoder
-  (if (fx>= i n)
-    enc
+  (if (fx>= i n) enc
     (let ((f (fx- i (fx* (fx/ i 60) 60))))
       (match (opus/opus-encode-packet enc (at frames f) 960)
         ((res/Ok ep) (time-enc-loop frames (fx+ i 1) n (opus/opusencodedpacket-encoder ep)))
@@ -169,23 +152,20 @@
                  (t3 (sys-time-ns))
                  (dec-us (f64/ (f64 (fx- t1 t0)) (f64* 1000.0 (f64 iters))))
                  (enc-us (f64/ (f64 (fx- t3 t2)) (f64* 1000.0 (f64 iters))))
-                 (r-dec (if (and (sh/file-p cmp-bin) (sh/file-p ref-s16))
-                          (sh/exec-cmd (list cmp-bin "-s" "-r" "48000" ref-s16 dec-s16) "")
-                          (list 0 "" "n/a")))
-                 (r-enc (if (and (sh/file-p cmp-bin) (sh/file-p in-s16))
-                          (sh/exec-cmd (list cmp-bin "-s" "-r" "48000" in-s16 enc-s16) "")
-                          (list 0 "" "n/a"))))
+                 (compare (lambda ((ref str) (got str)) -> str
+                            (if (and (sh/file-p cmp-bin) (sh/file-p ref))
+                              (s/trim (at (sh/exec-cmd (list cmp-bin "-s" "-r" "48000" ref got) "") 2)) "n/a"))))
             (print (cat "Alien Opus [" tag "] ch=" (str ch) " br=" (str br)
                         " | DEC=" (str dec-us) " us/20ms (" (str (f64/ 20000.0 dec-us)) "x RT)"
                         " | ENC=" (str enc-us) " us/20ms (" (str (f64/ 20000.0 enc-us)) "x RT)"))
-            (print (cat "  opus_compare DEC vs libopus: " (s/trim (at r-dec 2))))
-            (print (cat "  opus_compare ENC vs input  : " (s/trim (at r-enc 2))))
+            (print (cat "  opus_compare DEC vs libopus: " (compare ref-s16 dec-s16)))
+            (print (cat "  opus_compare ENC vs input  : " (compare in-s16 enc-s16)))
             0)))))))
 
 ;; CLI entrypoint for `bench_opus.aln`.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
-         (dir (arg-str args "--dir" "/tmp/adsp_opus_p3_a5ea/bench_corpus"))
+         (dir (fetch/arg-value args "--dir" "/tmp/adsp_opus_p3_a5ea/bench_corpus"))
          (warmup (arg-i64 args "--warmup" 30))
          (iters (arg-i64 args "--iters" 240))
          (cmp-bin "/tmp/adsp_opus_p3_a5ea/opus-1.5.2/build/opus_compare"))

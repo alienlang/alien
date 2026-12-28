@@ -3,14 +3,24 @@
 (module audio_bench_data
   (import common_util :as u)
   (export signal-left signal-right biquads svf-scales synth-phases synth-params comp-params
-          batch-calls round-batches synth-batch decimal-prefix fixed-magnitude)
+          batch-calls round-batches synth-batch decimal-prefix fixed-magnitude map-l flat-l first-some)
+
+  ;; Map f over xs in order.
+  (def (map-l a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+    (if (null xs) nil (cons (f (car xs)) (map-l f (cdr xs)))))
+
+  ;; Join the lists that f gives for xs, in order.
+  (def (flat-l a b !e) ((f (fn (a) (list b) !e)) (xs (list a))) -> (list b) !e
+    (if (null xs) nil (append (f (car xs)) (flat-l f (cdr xs)))))
+
+  ;; First non-nil answer of f over xs, or nil. Later elements are not visited.
+  (def (first-some a b !e) ((f (fn (a) (? b) !e)) (xs (list a))) -> (? b) !e
+    (if (null xs) nil (or (f (car xs)) (first-some f (cdr xs)))))
 
   ;; Build the deterministic 128-frame channel from its final sample back to the first.
   (def- signal ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
-      (signal mul add (fx- i 1)
-              (cons (f64* (f64- (f64 (fxmod (fx+ (fx* i mul) add) 16)) 7.5) 0.1) acc))))
+    (if (fx< i 0) acc
+      (signal mul add (fx- i 1) (cons (f64* (f64- (f64 (fxmod (fx+ (fx* i mul) add) 16)) 7.5) 0.1) acc))))
 
   ;; Stereo inputs avoid libm drift across the scheduler, native, and Wasm runners.
   (def signal-left () -> (list f64) (signal 5 1 127 nil))
@@ -28,29 +38,21 @@
   (def svf-scales () -> (list f64)
     (list 0.25 0.3125 0.375 0.4375 0.5 0.5625 0.625 0.6875 0.75 0.875 1.0 1.125 1.25 1.5 1.75 2.0))
 
-  ;; Start phase of voices i down to 0.
-  (def- phases ((i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc (phases (fx- i 1) (cons (f64/ (f64 i) 64.0) acc))))
+  ;; One value per synth voice.
+  (def- voices ((f (fn (i64) f64))) -> (list f64) (map-l f (u/iota 0 64 nil)))
 
   ;; W3's initial phase per voice.
-  (def synth-phases () -> (list f64) (phases 63 nil))
+  (def synth-phases () -> (list f64) (voices (lambda ((i i64)) -> f64 (f64/ (f64 i) 64.0))))
 
-  ;; Phase increment for each voice, in four slightly detuned octaves.
-  (def- increments ((i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
-      (let* ((octave (nth (fx/ i 16) (list 0.5 1.0 2.0 4.0)))
-             (step (f64+ 1.0 (f64* (f64 (fxmod i 16)) 0.0615)))
-             (detune (f64+ 1.0 (f64* (f64 i) 0.00037))))
-        (increments (fx- i 1) (cons (f64* (f64* (f64* 0.00229167 octave) step) detune) acc)))))
-
-  ;; Prepend one unit gate per voice.
-  (def- gates ((n i64) (tail (list f64))) -> (list f64)
-    (if (fx= n 0) tail (gates (fx- n 1) (cons 1.0 tail))))
+  ;; Phase increment of voice i, in four slightly detuned octaves.
+  (def- increment ((i i64)) -> f64
+    (let ((octave (nth (fx/ i 16) (list 0.5 1.0 2.0 4.0)))
+          (step (f64+ 1.0 (f64* (f64 (fxmod i 16)) 0.0615))) (detune (f64+ 1.0 (f64* (f64 i) 0.00037))))
+      (f64* (f64* (f64* 0.00229167 octave) step) detune)))
 
   ;; W3's increments, unit gates and envelope/filter settings.
   (def synth-params () -> (list f64)
-    (append (increments 63 nil) (gates 64 (list 0.25 0.8 0.01 0.002 0.7 0.005))))
+    (append (voices increment) (voices (lambda ((_ i64)) -> f64 1.0)) (list 0.25 0.8 0.01 0.002 0.7 0.005)))
 
   ;; W6's compressor and limiter settings.
   (def comp-params () -> (list f64) (list 0.25 4.0 0.9 0.995 1.5 0.95 0.995))
