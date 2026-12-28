@@ -21,6 +21,14 @@
     vlm_as_arena_plan_eq;
     vlm_as_preset_qwen25;
     vlm_as_preset_siglip;
+    vlm_add_u64;
+    vlm_mul_u64;
+    vlm_align256_u64;
+    vlm_add_aligned;
+    vlm_mul3_u64;
+    vlm_validate_config;
+    vlm_compute_siglip_work_layout;
+    vlm_arena_plan_eq;
   local:
     *;
 };

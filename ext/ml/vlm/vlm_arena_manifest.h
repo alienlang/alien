@@ -81,47 +81,29 @@ extern int64_t vlm_as_arena_plan_eq(const uint8_t *a_base, int64_t a_len, const 
 extern int64_t vlm_as_preset_qwen25(int64_t prec, uint8_t *out, int64_t olen);
 extern int64_t vlm_as_preset_siglip(uint8_t *out, int64_t olen);
 
-static inline int vlm_add_u64(uint64_t a, uint64_t b, uint64_t *o) {
-    return (int)vlm_as_add_u64((int64_t)a, (int64_t)b, (uint8_t *)o, (int64_t)sizeof(*o));
-}
-static inline int vlm_mul_u64(uint64_t a, uint64_t b, uint64_t *o) {
-    return (int)vlm_as_mul_u64((int64_t)a, (int64_t)b, (uint8_t *)o, (int64_t)sizeof(*o));
-}
-static inline int vlm_align256_u64(uint64_t n, uint64_t *o) {
-    return (int)vlm_as_align256_u64((int64_t)n, (uint8_t *)o, (int64_t)sizeof(*o));
-}
-static inline int vlm_add_aligned(uint64_t *acc, uint64_t raw) {
-    uint64_t a = 0ULL, nx = 0ULL;
-    if (!vlm_align256_u64(raw, &a) || !vlm_add_u64(*acc, a, &nx)) return 0;
-    *acc = nx; return 1;
-}
-static inline int vlm_mul3_u64(uint64_t a, uint64_t b, uint64_t c, uint64_t *out) {
-    uint64_t t = 0ULL;
-    return vlm_mul_u64(a, b, &t) && vlm_mul_u64(t, c, out);
-}
+/* Implemented in vlm_arena_leaves.aln. Returns 1 on success, 0 on overflow or null; outputs stay intact on failure. */
+extern int vlm_add_u64(uint64_t a, uint64_t b, uint64_t *o);
+extern int vlm_mul_u64(uint64_t a, uint64_t b, uint64_t *o);
+extern int vlm_align256_u64(uint64_t n, uint64_t *o);
+extern int vlm_add_aligned(uint64_t *acc, uint64_t raw);
+extern int vlm_mul3_u64(uint64_t a, uint64_t b, uint64_t c, uint64_t *out);
+extern int vlm_validate_config(const VlmModelConfig *c);
+extern int vlm_compute_siglip_work_layout(const VlmModelConfig *c, VlmSiglipWorkLayout *lo);
+extern int vlm_arena_plan_eq(const VlmArenaPlan *a, const VlmArenaPlan *b);
+
+/* Three wrappers stay here. Typed Alien-S has no by-value struct return for the 160-byte presets, and
+ * its IR verifier rejects a stack buffer passed to the arena planner's escaping parameter. */
 static inline VlmModelConfig vlm_preset_qwen25_vl_7b(uint32_t prec) {
     VlmModelConfig c; vlm_as_preset_qwen25((int64_t)prec, (uint8_t *)&c, (int64_t)sizeof(c)); return c;
 }
 static inline VlmModelConfig vlm_preset_siglip_so400m_384(void) {
     VlmModelConfig c; vlm_as_preset_siglip((uint8_t *)&c, (int64_t)sizeof(c)); return c;
 }
-static inline int vlm_validate_config(const VlmModelConfig *c) {
-    if (!c) return 0;
-    return (int)vlm_as_validate_config((const uint8_t *)c, (int64_t)sizeof(*c));
-}
-static inline int vlm_compute_siglip_work_layout(const VlmModelConfig *c, VlmSiglipWorkLayout *lo) {
-    if (!c || !lo) return 0;
-    return (int)vlm_as_compute_siglip_work_layout((const uint8_t *)c, (int64_t)sizeof(*c), (uint8_t *)lo, (int64_t)sizeof(*lo));
-}
 static inline int vlm_compute_arena_plan(const VlmModelConfig *c, VlmArenaPlan *p) {
     if (!c || !p) return 0;
     VlmSiglipWorkLayout slo;
     return (int)vlm_as_compute_arena_plan((const uint8_t *)c, (int64_t)sizeof(*c), (uint8_t *)&slo, (int64_t)sizeof(slo),
                                           (uint8_t *)p, (int64_t)sizeof(*p));
-}
-static inline int vlm_arena_plan_eq(const VlmArenaPlan *a, const VlmArenaPlan *b) {
-    if (!a || !b) return 0;
-    return (int)vlm_as_arena_plan_eq((const uint8_t *)a, (int64_t)sizeof(*a), (const uint8_t *)b, (int64_t)sizeof(*b));
 }
 
 #ifdef __cplusplus

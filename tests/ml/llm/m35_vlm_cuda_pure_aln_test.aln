@@ -11,7 +11,7 @@
 ;;;   4. Anchored per-function ptxas -O3 -v audit (38/38 sm_80, 38/38 sm_90a, 3/3 sm_90a,
 ;;;      0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads) when ptxas is present.
 ;;;   5. Production build of libalien_vlm_cuda.so + C11 mock-driver test binary in sh/with-temp-dir:
-;;;      * Exact 21 exported ELF symbols (12 vlm_* + 9 vlm_as_*), DF_1_NODELETE, zero libcudart
+;;;      * Exact 29 exported ELF symbols (12 vlm_* + 9 vlm_as_* + 8 manifest leaves), DF_1_NODELETE, zero libcudart
 ;;;      * vlm_smart_resize exact binary64 witnesses & aspect-ratio/zero rejections
 ;;;      * vlm_query_device_caps, vlm_engine_create config/plan/FP8/SM rejections
 ;;;      * vlm_engine_load_model_dir (missing generation_config.json, malformed JSON, valid load)
@@ -182,6 +182,38 @@
       "  C(vlm_engine_create(0, &bad, NULL, &e, &err)==VLM_ERR_UNSUPPORTED && !e, \"fp8 reject\");"
       "  bad = qcfg(); bad.max_media_items = 65; C(vlm_engine_create(0, &bad, NULL, &e, &err)==VLM_ERR_INVALID_ARG, \"media65\");"
       "  VlmModelConfig c = qcfg(); VlmArenaPlan pl; C(vlm_compute_arena_plan(&c, &pl), \"plan\");"
+      "  /* 2b. Manifest leaf value, overflow, null, reserved0, byte-diff, and failure-untouched checks */"
+      "  { uint64_t vo = 0x1122334455667788ULL;"
+      "    C(vlm_add_u64(100ULL, 23ULL, &vo)==1 && vo==123ULL, \"add ok\");"
+      "    vo = 0xA5A5A5A5A5A5A5A5ULL;"
+      "    C(vlm_add_u64(UINT64_MAX, 1ULL, &vo)==0 && vo==0xA5A5A5A5A5A5A5A5ULL && vlm_add_u64(1, 2, NULL)==0, \"add ovf/null\");"
+      "    C(vlm_mul_u64(7ULL, 9ULL, &vo)==1 && vo==63ULL, \"mul ok\");"
+      "    vo = 0x5A5A5A5A5A5A5A5AULL;"
+      "    C(vlm_mul_u64(1ULL<<33, 1ULL<<32, &vo)==0 && vo==0x5A5A5A5A5A5A5A5AULL && vlm_mul_u64(2, 3, NULL)==0, \"mul ovf/null\");"
+      "    C(vlm_align256_u64(UINT64_MAX-255ULL, &vo)==1 && vo==UINT64_MAX-255ULL, \"align ok\");"
+      "    C(vlm_align256_u64(1ULL, &vo)==1 && vo==256ULL, \"align round\");"
+      "    vo = 0x123456789ABCDEF0ULL;"
+      "    C(vlm_align256_u64(UINT64_MAX-254ULL, &vo)==0 && vo==0x123456789ABCDEF0ULL && vlm_align256_u64(1, NULL)==0, \"align ovf/null\");"
+      "    uint64_t va = 256ULL;"
+      "    C(vlm_add_aligned(&va, 1ULL)==1 && va==512ULL, \"add_aligned ok\");"
+      "    C(vlm_add_aligned(&va, UINT64_MAX-254ULL)==0 && va==512ULL && vlm_add_aligned(NULL, 1ULL)==0, \"add_aligned ovf1/null\");"
+      "    va = UINT64_MAX - 255ULL;"
+      "    C(vlm_add_aligned(&va, 1ULL)==0 && va==UINT64_MAX-255ULL, \"add_aligned ovf2\");"
+      "    C(vlm_mul3_u64(3ULL, 5ULL, 7ULL, &vo)==1 && vo==105ULL, \"mul3 ok\");"
+      "    vo = 0xCAFE0000BEEF0000ULL;"
+      "    C(vlm_mul3_u64(1ULL<<33, 1ULL<<32, 1ULL, &vo)==0 && vo==0xCAFE0000BEEF0000ULL, \"mul3 ovf1\");"
+      "    C(vlm_mul3_u64(1ULL<<32, 1ULL<<31, 4ULL, &vo)==0 && vo==0xCAFE0000BEEF0000ULL && vlm_mul3_u64(1,2,3,NULL)==0, \"mul3 ovf2/null\");"
+      "    VlmModelConfig br = c; br.reserved0 = 1u;"
+      "    C(vlm_validate_config(&c)==1 && vlm_validate_config(&br)==0 && vlm_validate_config(NULL)==0, \"validate reserved0/null\");"
+      "    VlmModelConfig sg = vlm_preset_siglip_so400m_384();"
+      "    br = sg; br.reserved0 = 1u;"
+      "    VlmSiglipWorkLayout slo = {0}, slo_sent, slo_want; memset(&slo_sent, 0xA5, sizeof(slo_sent)); slo_want = slo_sent;"
+      "    C(vlm_compute_siglip_work_layout(&sg, &slo)==1 && slo.total_work_bytes > 0, \"siglip lo ok\");"
+      "    C(vlm_compute_siglip_work_layout(&br, &slo_sent)==0 && memcmp(&slo_sent, &slo_want, sizeof(slo_sent))==0, \"siglip lo reject untouched\");"
+      "    C(vlm_compute_siglip_work_layout(NULL, &slo)==0 && vlm_compute_siglip_work_layout(&sg, NULL)==0, \"siglip lo null\");"
+      "    VlmArenaPlan pc = pl, pd0 = pl, pd143 = pl; ((uint8_t*)&pd0)[0] ^= 1u; ((uint8_t*)&pd143)[sizeof(pl)-1] ^= 1u;"
+      "    C(vlm_arena_plan_eq(&pl, &pc)==1 && vlm_arena_plan_eq(&pl, &pd0)==0 && vlm_arena_plan_eq(&pl, &pd143)==0, \"plan_eq bytes\");"
+      "    C(vlm_arena_plan_eq(&pl, NULL)==0 && vlm_arena_plan_eq(NULL, &pl)==0, \"plan_eq null\"); }"
       "  C(vlm_engine_create(0, &c, &pl, &e, &err)==VLM_OK && e != NULL && (((uintptr_t)e) % 64u) == 0u, \"create qwen 64B\");"
       "  /* 3. strict JSON + missing generation_config + safetensors gap rejection */"
       "  C(vlm_engine_load_model_dir(e, td, &err)==VLM_ERR_INVALID_ARG, \"missing gen_cfg\");"
@@ -330,7 +362,7 @@
     (let* ((nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-path) ""))
            (re (sh/exec-timeout 30 nil (list "readelf" "-d" so-path) ""))
            (nsyms (count-sub (at nm 1) " T vlm_" 0 0)))
-      (check! (cat "exported vlm_* symbols == 21 (got " (str nsyms) ")") (fx= nsyms 21))
+      (check! (cat "exported vlm_* symbols == 29 (got " (str nsyms) ")") (fx= nsyms 29))
       (check! "DF_1_NODELETE present" (has? (at re 1) "NODELETE"))
       (check! "zero libcudart NEEDED" (not (has? (at re 1) "libcudart"))))
     (sh/mkdir-p work-d)
