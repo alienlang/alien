@@ -1,0 +1,330 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity_ext/win64_db_mobile_adm_core_leaf_s_parity_test.aln -- Typed Alien-S leaf parity on Linux and Windows x64.
+;;; The programs in fixtures/win64_db_mobile_adm_core_leaf_s_parity call the 94 exports of db_mobile.adm_core_leaf_s directly through
+;;; extern-c entry points. The leaf is compiled separately with --alien-s --out-obj at each level and target, the driver is compiled
+;;; as pure Alien --out-obj, and the two objects are linked beside each other. Linux links with cc, Windows with the harness linker
+;;; and its import libraries. No other Win64 suite imports db_mobile.adm_core_leaf_s.
+;;; All 94 exports are called at least once. Constant replacement decides 61 of them (see Decided below); the other 33 are named as Not covered.
+;;; Driver file lists (names only; decided status is below):
+;;; scalars: adm_s_cstr_eq, adm_s_copy_cstr, adm_s_check_io_span, adm_s_rotate_err_is_fatal, adm_s_admq_write_hdr, adm_s_p32, adm_s_p64,
+;;;   adm_s_fnv1a, adm_s_copy_at, adm_s_put_mv_int, adm_s_put_mv_span, adm_s_admq_enc_small, adm_s_next_pow2_cap, adm_s_admit_check,
+;;;   adm_s_revoke_plan, adm_s_pk_args_ok, adm_s_bytes_any_nonzero, adm_s_fmt_log_name, adm_s_log_name_eq, adm_s_hex16_encode,
+;;;   adm_s_statvfs_avail_bytes, adm_s_seg_prefetch_spans, adm_s_vec_name_eq, adm_s_vec_cstr_len.
+;;; wire: adm_s_rd_span_into, adm_s_rd_i64_into, adm_s_rd_bool_into, adm_s_rd_list_cnt, adm_s_mv_skip_one, adm_s_admq_enc_op,
+;;;   adm_s_frame_single_slot_select, adm_s_skip_cstr64_list, adm_s_mv_copy_cstr_list, adm_s_admq_blob_frame,
+;;;   adm_s_admq_enc_inspect_dir, adm_s_admq_enc_inspect_susp, adm_s_admq_check_op.
+;;; responses: adm_s_parse_create_resp, adm_s_open_select_plan, adm_s_parse_open_end_resp, adm_s_parse_rotate_resp,
+;;;   adm_s_parse_write_resp, adm_s_parse_ckpt_resp, adm_s_parse_sync_resp, adm_s_parse_vec_receipt, adm_s_parse_inspect_hdr,
+;;;   adm_s_parse_ckpt_chunk_resp, adm_s_open_logs_into, adm_s_parse_open_select_logs, adm_s_parse_pub_or_load,
+;;;   adm_s_open_select_index, adm_s_vec_parse_commit.
+;;; tables_seal: adm_s_suspect_log_hdr_ok, adm_s_suspect_log_next_cand, adm_s_extract_admn_log_seqs, adm_s_validate_adms_hdr,
+;;;   adm_s_validate_adms_v2_footer, adm_s_adme_log_hdr_valid, adm_s_admn_fast_pair_decide, adm_s_adrs_prefetch_targets,
+;;;   adm_s_cstr64_ht_reindex, adm_s_cstr64_ht_probe, adm_s_quar_mark, adm_s_quar_has, adm_s_inproc_lock_op, adm_s_early_flush_op,
+;;;   adm_s_log_ledger_op, adm_s_vec_heap_find, adm_s_vec_heap_op, adm_s_mapped_find_name, adm_s_mapped_find_sid, adm_s_vec_bind_check,
+;;;   adm_s_seal_parse_open_man, adm_s_seal_pack_unseal_log_req, adm_s_seal_build_man_salts, adm_s_seal_commit_man_salts,
+;;;   adm_s_seal_pack_seg_hdr, adm_s_seal_pack_frame_req, adm_s_next_staged, adm_s_open_can_defer, adm_s_vec_heap_budget_check,
+;;;   adm_s_vec_export_cap, adm_s_lru_cache_op, adm_s_path_norm_and_contain, adm_s_path_next_comp, adm_s_path_split_parent,
+;;;   adm_s_getdents64_next, adm_s_ed_scan_classify_name, adm_s_ckpt_state_op, adm_s_mapped_put_entry, adm_s_seal_pack_req,
+;;;   adm_s_root_dir_plan, adm_s_core_policy, adm_s_seal_lookup_seg_meta.
+;;; mapped_find_sid = 0 and open_logs_into = 1 are noticed via rows of other exports.
+;;; Constant-replacement audit at Linux -O1 and -O2: 61 of 94 exports are decided. Decided means every constant
+;;; 0, 1, -1 fails for that export with exact returns and bytes pinned. The other 33 are Not covered below.
+;;; Decided (exact outputs pinned):
+;;;   adm_s_cstr_eq: returns 1 on match and last-ok; 0 on tight cap, one-off, extra byte, off-beyond, empty (7 rows).
+;;;   adm_s_copy_cstr: returns 5 on full, 3 on trunc with byte 101, 0 on off-beyond and 2 on cap-last (5 rows).
+;;;   adm_s_check_io_span: returns 1 on zero, small, max, half; 0 on over, half-over, neg-off, neg-n (8 rows).
+;;;   adm_s_rotate_err_is_fatal: returns 1 on -16 -7 -13 -6 -15 -9 -10 -21 -14; 0 on zero and gap -8 (11 rows).
+;;;   adm_s_admq_write_hdr: returns 0 on short, 1 on exact; writes magic 5658985537, total 100, op 2.
+;;;   adm_s_p32: returns 1145258561 for ABCD (row p32 abcd).
+;;;   adm_s_p64: returns 72623859790382856 for little-endian word (row p64 le).
+;;;   adm_s_fnv1a: returns 2166136261 on empty, 3289118412 on A, 752165258 on AB and stop-nul; 2166136261 on off/cap beyond (6 rows).
+;;;   adm_s_copy_at: returns 10 on full with byte 99, 32 on n-tight; -1 on n-beyond and doff-beyond.
+;;;   adm_s_put_mv_int: returns 32 on last-ok; -1 on tight; writers build bodies used by readers (put-int pos).
+;;;   adm_s_put_mv_span: returns 7 on ok with tag 5 len 2; -1 on tight (put-span rows).
+;;;   adm_s_admq_enc_small: returns 17 30 39 40 48 41 on kinds 0 1 2 3 4 6; kind2 pins a0 11 at 22 and a1 22 at 31; kind0 pins total 21; -1 on short and bad kind; guard at 17.
+;;;   adm_s_next_pow2_cap: returns 16 on exact, 32 on grow-one, 4096 on cap; -1 on need-over (4 rows).
+;;;   adm_s_admit_check: returns 1 on ok; 0 on over-budget and slot-over (3 rows).
+;;;   adm_s_revoke_plan: returns -21 on rpc, 0 on ok, -1 on retain (3 rows).
+;;;   adm_s_pk_args_ok: returns 1 on point-ok and range-ok; 0 on range-invert (3 rows).
+;;;   adm_s_bytes_any_nonzero: returns 1 on nonzero buffer len 16; 0 on zero buffer len 16 (2 rows).
+;;;   adm_s_fmt_log_name: returns 10 for seq 1 with digit 49 at 4; 11 for seq 42 with digits 52 50 at 4 5.
+;;;   adm_s_hex16_encode: returns 1; pins hex bytes 48 56 at 0 1; guard at 17 (hex rows).
+;;;   adm_s_statvfs_avail_bytes: returns 6 for 2x3; caps 1152921504606846975 for max inputs (2 rows).
+;;;   adm_s_seg_prefetch_spans: returns 1; pins head 1000 tail 0 on small and big 1 on large; guard at 40.
+;;;   adm_s_vec_name_eq: returns 1 on match; 0 on empty-n and mismatch (3 rows).
+;;;   adm_s_vec_cstr_len: returns 3 on full; -1 on short (2 rows).
+;;;   adm_s_rd_span_into: returns 16 on span; -1 on bad pos.
+;;;   adm_s_rd_i64_into: returns 9 on int; writes 305419896 (rd-i64 rows).
+;;;   adm_s_rd_bool_into: returns 1 on true with val 1 (rd-bool rows).
+;;;   adm_s_rd_list_cnt: returns 2 on list; -1 on bad tag (list rows).
+;;;   adm_s_mv_skip_one: returns 14 on int, 21 on span; -1 on bad and n-eq-n (4 rows).
+;;;   adm_s_admq_enc_op: returns 68 on mode0 with total 72, 46 on mode2, 73 on mode3, 46 on mode4; -1 on mode1 bad ek (6 rows).
+;;;   adm_s_frame_single_slot_select: returns 6 on idx0 with total 65571 magic 5658985537, 1 on idx1 with total 65571; -1 on idx2 and short; guard at declared total 65577.
+;;;   adm_s_skip_cstr64_list: returns 14 on 2 items; -1 on 3 items (2 rows).
+;;;   adm_s_mv_copy_cstr_list: returns 7; writes byte0 97; guard at 3.
+;;;   adm_s_admq_blob_frame: returns 36 on mode0 with total 40 op 2 and off 26, 54 on mode1 total 58, 53 on mode2 total 57, 70 on mode3 total 74; -1 on bad-mode and short.
+;;;   adm_s_admq_enc_inspect_dir: returns 46; pins name byte 97 at 31; -1 on over.
+;;;   adm_s_admq_enc_inspect_susp: returns 31 on start (1 row).
+;;;   adm_s_admq_check_op: returns 0 on write-ok, -1 on write-bad and short, 50 on sync-ok, -17 on sealed (5 rows).
+;;;   adm_s_parse_create_resp: returns 1 on create with m0-n 65536; 0 on short (3 rows).
+;;;   adm_s_parse_write_resp: returns 1 with lsn 42.
+;;;   adm_s_parse_vec_receipt: returns 1 on mode0 EOF; 0 on trunc.
+;;;   adm_s_open_logs_into: returns 1 on zero count; cnt 0 (2 rows).
+;;;   adm_s_parse_pub_or_load: returns 1 with cnt 0 pos 10; 0 on bad-mode (4 rows).
+;;;   adm_s_open_select_index: returns 1 on empty (all zero vals); 0 on null body pointer (2 rows).
+;;;   adm_s_suspect_log_hdr_ok: returns 1 on ok; 0 on bad (2 rows).
+;;;   adm_s_extract_admn_log_seqs: returns 1; pins seq 42 (2 rows).
+;;;   adm_s_adrs_prefetch_targets: returns 2; pins block 65616 (2 rows).
+;;;   adm_s_cstr64_ht_reindex: returns 1; pins slots 1 at byte 28 and 2 at byte 20 (3 rows with probe).
+;;;   adm_s_quar_mark: returns 0 on insert; 1 on short.
+;;;   adm_s_quar_has: returns 1 on present; 0 on miss.
+;;;   adm_s_inproc_lock_op: returns 0 on acquire; -5 on again (2 rows).
+;;;   adm_s_early_flush_op: returns 1; pins name 102 49 at 16 17 and seq 10 at 8 (4 rows).
+;;;   adm_s_vec_heap_find: returns 0 on found; -1 on miss (2 rows).
+;;;   adm_s_vec_heap_op: returns 99 on get (1 row).
+;;;   adm_s_mapped_find_sid: returns 0 on found (1 row).
+;;;   adm_s_seal_parse_open_man: returns 1; pins slot 10 nl 1 us-off 88 and logs 7 11 (6 rows).
+;;;   adm_s_seal_build_man_salts: returns 1; pins seq 99 salts 111 222 333 (5 rows).
+;;;   adm_s_seal_pack_seg_hdr: returns 33; pins flen 1 at 28 and name 102 at 32 (3 rows).
+;;;   adm_s_seal_pack_frame_req: returns 52; pins lsn 55 at 40 (2 rows).
+;;;   adm_s_ckpt_state_op: returns 0 1 1 1 0 across cancel/consume sequence (5 rows).
+;;;   adm_s_path_split_parent: returns 1; pins start 2 (2 rows).
+;;;   adm_s_vec_export_cap: returns 4194304 default (1 row).
+;;;   adm_s_vec_heap_budget_check: returns 1; pins out 65636 peak 65736 (3 rows).
+;;; Not covered (not decided by constant replacement):
+;;;   adm_s_adme_log_hdr_valid: only accepted 1 tested (constant 1 passes); no refusal row.
+;;;   adm_s_admn_fast_pair_decide: only switch 1 tested (constant 1 passes); no keep/fallback row.
+;;;   adm_s_core_policy: only refusal -1 on mode9 tested (constant -1 passes); no accepted mode row.
+;;;   adm_s_cstr64_ht_probe: only probe 0 for aa tested (constant 0 passes); no miss row.
+;;;   adm_s_ed_scan_classify_name: only other 0 on ab tested (constant 0 passes); no classified name row.
+;;;   adm_s_getdents64_next: only done 0 on empty tested (constant 0 passes); no entry row.
+;;;   adm_s_log_ledger_op: only 0 on alloc/find tested (constant 0 passes); no alloc slot check.
+;;;   adm_s_log_name_eq: only accepted 1 on log-1 tested (constant 1 passes); no mismatch row.
+;;;   adm_s_lru_cache_op: only 0 on count/miss tested (constant 0 passes); no mode row distinguishes.
+;;;   adm_s_mapped_find_name: only 0 on vet tested (constant 0 passes); no miss row.
+;;;   adm_s_mapped_put_entry: only 0 on short tested (constant 0 passes); no accepted row.
+;;;   adm_s_next_staged: only -1 on empty tested (constant -1 passes); no staged row.
+;;;   adm_s_open_can_defer: only 0 on bad flags tested (constant 0 passes); no defer row.
+;;;   adm_s_open_select_plan: only -1 on short tested (constant -1 passes); no accepted plan row.
+;;;   adm_s_parse_ckpt_chunk_resp: only 0 on short tested (constant 0 passes); no exact-total row.
+;;;   adm_s_parse_ckpt_resp: only 0 on short tested (constant 0 passes); no valid 7/9-elem row.
+;;;   adm_s_parse_inspect_hdr: only 0 on empty lists tested (constant 0 passes); no valid header row.
+;;;   adm_s_parse_open_end_resp: only 0 on short tested (constant 0 passes); no valid 8-elem row.
+;;;   adm_s_parse_open_select_logs: only 0 on short tested (constant 0 passes); no valid row.
+;;;   adm_s_parse_rotate_resp: only -1 on short tested (constant -1 passes); no valid row.
+;;;   adm_s_parse_sync_resp: only 0 on short tested (constant 0 passes); no valid mode row.
+;;;   adm_s_path_next_comp: only 1 on a/b tested (constant 1 passes); no dot or refusal row.
+;;;   adm_s_path_norm_and_contain: only 1 on /a containment tested (constant 1 passes); no refusal row.
+;;;   adm_s_root_dir_plan: only -1 on short tested (constant -1 passes); no accepted row.
+;;;   adm_s_seal_commit_man_salts: only 0 on empty pairs tested (constant 0 passes); no commit row.
+;;;   adm_s_seal_lookup_seg_meta: only 0 on short tested (constant 0 passes); no lookup row.
+;;;   adm_s_seal_pack_req: only 0 on empty tested (constant 0 passes); no mode row distinguishes.
+;;;   adm_s_seal_pack_unseal_log_req: only suspect 1 tested (constant 1 passes); no replay row.
+;;;   adm_s_suspect_log_next_cand: only 0 on short tested (constant 0 passes); no candidate row.
+;;;   adm_s_validate_adms_hdr: only -1 on short tested (constant -1 passes); no valid header row.
+;;;   adm_s_validate_adms_v2_footer: only 0 on short tested (constant 0 passes); no valid footer row.
+;;;   adm_s_vec_bind_check: only 1 on bind tested (constant 1 passes); no mismatch row.
+;;;   adm_s_vec_parse_commit: only 0 on short tested (constant 0 passes); no valid commit row.
+;;; The suite covers the named boundary rows above only; uncovered limits are listed honestly and are not claimed.
+;;; Each program checks its values against precomputed literals cross-checked against Python that share no code with the leaf.
+;;; Python is not needed to run this. A wrong value stops the program with the name of the check, so a fault that both targets share fails too.
+;;; The suite requires the exact number of lines before complete and the exact label set, so that no check can be left out or duplicated.
+;;; It then compares Linux at -O1 with Linux at -O2 and with stock Windows programs at -O1 and -O2, and every one of these outputs must be
+;;; refused by the comparison when it is changed, with tampering checks on all four builds of every program.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_db_mobile_adm_core_leaf_s_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, shares the compilers, checks objects, programs and their DLLs, and stops Wine. Its header
+;;; has the variables and the exit codes. Leave WINEPREFIX unset, so that the suite gets a prefix of its own.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first, and how many lines each prints before complete.
+(def- programs () -> (list (pair str i64)) (list (cons "scalars" 110) (cons "wire" 56) (cons "responses" 27) (cons "tables_seal" 77)))
+
+;; Expected labels of scalars, in order, without the values.
+(def- scalars-labels () -> (list str) (list "cstr-eq match" "cstr-eq last-ok" "cstr-eq cap-tight" "cstr-eq one-off" "cstr-eq extra-byte" "cstr-eq off-beyond" "cstr-eq empty" "copy-cstr full-n" "copy-cstr trunc-n" "copy-cstr trunc-byte" "copy-cstr off-beyond" "copy-cstr cap-last" "io-span zero" "io-span small" "io-span max" "io-span over" "io-span half" "io-span half-over" "io-span neg-off" "io-span neg-n" "rot-fatal -16" "rot-fatal -7" "rot-fatal -13" "rot-fatal -6" "rot-fatal -15" "rot-fatal -9" "rot-fatal -10" "rot-fatal -21" "rot-fatal -14" "rot-fatal zero" "rot-fatal gap" "hdr short" "hdr exact" "hdr magic" "hdr total" "hdr op" "p32 abcd" "p64 le" "fnv empty" "fnv A" "fnv AB" "fnv stop-nul" "fnv off-beyond" "fnv cap-beyond" "copy-at full" "copy-at byte" "copy-at n-beyond" "copy-at doff-beyond" "copy-at n-tight" "put-int last-ok" "put-int tight" "put-span ok" "put-span tag" "put-span len" "put-span tight" "small kind0" "small kind0-total" "small kind1" "small kind1-short" "small kind2" "small kind2-a0" "small kind2-a1" "small kind3" "small kind4" "small kind5" "small kind6" "small bad-kind" "small short-base" "pow2 exact" "pow2 grow-one" "pow2 cap" "pow2 need-over" "admit ok" "admit over-budget" "admit slot-over" "revoke rpc" "revoke ok" "revoke retain" "pk point-ok" "pk range-ok" "pk range-invert" "any one" "any zeros" "fmt-log 1" "fmt-log 1-digit" "fmt-log 42" "fmt-log 42-d0" "fmt-log 42-d1" "log-eq 1" "hex no-prefix" "statvfs small" "seg-pref small" "seg-pref head" "seg-pref tail" "seg-pref large" "seg-pref big" "vec-name match" "vec-name empty-n" "vec-name mismatch" "vec-cstr-len" "vec-cstr-len short" "hex byte0" "hex byte1" "enc magic0" "enc magic1" "copy byte9" "hex guard" "enc guard" "seg guard" "statvfs cap"))
+
+;; Expected labels of wire, in order.
+(def- wire-labels () -> (list str) (list "put-int pos" "rd-i64 pos" "rd-i64 val" "rd-span pos" "rd-bool pos" "rd-bool val" "rd-list bad-tag" "rd-span bad-pos" "list cnt" "put1 pos" "put2 pos" "skip-int" "skip-span" "skip-bad" "skip-n-eq-n" "enc-op mode0" "enc-op mode0-total" "enc-op mode1-bad-ek" "frame idx0" "frame idx0-total" "frame idx0-magic" "frame idx1" "frame idx1-total" "frame idx2" "frame short" "skip-list pos" "copy-list pos" "copy-list byte0" "skip-list long" "blob mode0" "blob mode0-off" "blob mode0-total" "blob mode0-op" "blob bad-mode" "blob short-mode0" "ins-dir len" "ins-dir name" "ins-susp start" "ins-dir over" "check write-ok" "check write-bad" "check sync-ok" "check sync-sealed" "check short" "enc-op mode2" "enc-op mode3" "enc-op mode4" "blob mode1" "blob mode1-total" "blob mode2" "blob mode2-total" "blob mode3" "blob mode3-total" "copy-list guard" "frame guard" "copy-list byte"))
+
+;; Expected labels of responses, in order.
+(def- responses-labels () -> (list str) (list "create ok" "create m0-n" "create short" "write hdr-len" "write lsn" "write ret" "write byte0" "open-end short" "vec hdr-len" "vec mode0-eof" "vec mode0-trunc" "inspect short" "chunk short" "open-logs zero" "open-logs cnt" "pub inner" "pub cnt" "pub pos" "pub bad-mode" "rotate short" "ckpt short" "sync short" "plan short" "commit short" "sel-logs short" "sel-index empty" "sel-index null"))
+
+;; Expected labels of tables_seal, in order.
+(def- tables-labels () -> (list str) (list "hdrs ok" "hdrs bad" "next short" "adms short" "foot short" "quar mark" "quar has" "quar miss" "quar short" "ledger alloc" "ledger find" "heap find" "heap miss" "heap get" "lru count" "lru miss" "lru slot" "path comp" "path comp start" "path split" "path split start" "dents done" "ed other" "ckpt init-cancel" "ckpt req-cancel" "ckpt cancel" "ckpt consume" "ckpt after" "seal-req empty" "policy mode9" "lookup short" "mapped short" "root short" "salts commit" "budget ok" "budget out" "budget peak" "staged empty" "defer bad" "exp-cap default" "extract n" "extract seq" "adme ok" "fast switch" "adrs cnt" "adrs b0" "ht reindex" "ht slot-aa" "ht slot-bb" "ht probe0" "lock acquire" "lock again" "flush rec" "flush name0" "flush name1" "flush seq" "mapped name" "mapped sid" "bind ok" "man cnt" "man slot" "man nl" "man us-off" "man log0" "man log1" "unseal suspect" "salts nl" "salts seq" "salts s0" "salts s1" "salts s2" "seg len" "seg flen" "seg name" "frame len" "frame lsn" "path contain"))
+
+;; Expected labels of a program, or nil for one the suite does not know.
+(def- labels-of ((name str)) -> (list str)
+  (cond ((equal name "scalars") (scalars-labels)) ((equal name "wire") (wire-labels)) ((equal name "responses") (responses-labels)) ((equal name "tables_seal") (tables-labels)) (t nil)))
+
+;; Lines that program name must print before complete, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; True when out ends with complete, has it only there, has exactly want lines before it, and those lines carry exactly the labels of name in order.
+;; Any length mismatch or label mismatch fails, never true.
+(def- known-answers? ((out str) (name str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end))))
+      (let ((lines (s/split-str out "\n")) (labels (labels-of name)))
+        (if (and (fx= (fx- (len lines) 2) (len labels)) (fx= (len labels) want)) (labels-ok lines labels 0)
+          (progn (print (cat "    want " (str want) " lines with labels " (str (len labels)) ", got " (str (fx- (len lines) 2)) " lines")) nil)))
+      (progn (print (cat "    want " (str want) " lines and then complete, got " (str n) " lines or another end")) nil))))
+
+;; True when lines i on carry labels i on, each as label = value. It prints the first difference.
+(def- labels-ok ((lines (list str)) (labels (list str)) (i i64)) -> bool !io
+  (cond
+    ((null labels) t)
+    ((null lines)
+     (progn (print (cat "    want label " (car labels) ", got none")) nil))
+    (t
+     (let ((line (car lines)))
+       (if (s/starts-with line (cat (car labels) " = ")) (labels-ok (cdr lines) (cdr labels) (fx+ i 1))
+         (progn (print (cat "    want label " (car labels) ", got " line)) nil))))))
+
+;; Host C linker for Linux programs, cc else gcc else clang, or "".
+(def- host-cc () -> str !exec
+  (let ((cc (or (sh/which "cc") "")) (gcc (or (sh/which "gcc") "")) (clang (or (sh/which "clang") "")))
+    (cond ((not (equal cc "")) cc) ((not (equal gcc "")) gcc) (t clang))))
+
+;; Compile the leaf once per level (4 leaf builds for 4 levels) into one shared object.
+(def- build-leaf ((st (list i64)) (env h/Env) (opt str) (win bool)) -> (pair (list i64) str) (!io !fs-ro !exec !try)
+  (let* ((tag (cat "leaf" opt (if win "-win" "-linux")))
+         (dir (h/env-dir env))
+         (leaf-obj (cat dir "/" tag ".obj"))
+         (tgt (if win "win64" "x86-64-linux"))
+         (leaf-cmd (list "build/alien" "--alien-s" "--target" tgt opt "--file" "lib/db_mobile/adm_core_leaf_s.aln" "--out-obj" leaf-obj))
+         (r1 (h/run-file env nil 60 (cat dir "/" tag) leaf-cmd))
+         (st1 (h/check-run st (cat "leaf " tag " compiles") r1)))
+    (cons st1 (if (fx> (nth 1 st1) 0) "" leaf-obj))))
+
+;; Compile one driver and link it with the shared leaf object. Returns the tally and the exe path, or "" when it failed.
+(def- build-one ((st (list i64)) (env h/Env) (tools h/Tools) (cc str) (name str) (opt str) (win bool) (leaf-obj str)) -> (pair (list i64) str) (!io !fs-ro !exec !try)
+  (let* ((tag (cat name opt (if win "-win" "-linux")))
+         (dir (h/env-dir env))
+         (drv-obj (cat dir "/" tag ".obj"))
+         (exe (cat dir "/" tag ".exe"))
+         (drv-cmd (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" "tests/multi_target/fixtures/win64_db_mobile_adm_core_leaf_s_parity" opt "--file" (cat "tests/multi_target/fixtures/win64_db_mobile_adm_core_leaf_s_parity/" name ".aln") "--out-obj" drv-obj) (if win (list "--target" "win64") nil)))
+         (r2 (h/run-file env nil 60 (cat dir "/" tag "-drv") drv-cmd))
+         (st3 (h/check-run st (cat "driver " tag " compiles") r2))
+         (st4 st3))
+    (cond
+      ((fx> (nth 1 st3) 0) (cons st4 ""))
+      ((and win (not (equal (h/tools-no-linker tools) ""))) (cons st4 ""))
+      (win
+       (let* ((linker (h/tools-linker tools)) (libs (h/tools-libs tools)) (wrapper (null libs))
+              (files (if wrapper (list drv-obj exe leaf-obj) (append (list leaf-obj (cat "/out:" exe) drv-obj) libs)))
+              (rl (h/run-file env nil 60 (cat dir "/" tag "-ld") (append linker files)))
+              (st5 (h/check-run st4 (cat "program " tag " links") rl))
+              (exe-ok (h/amd64-exe? (sh/read-file-or exe ""))))
+         (cons (tally3-check st5 (cat "program " tag " is an AMD64 program") exe-ok) (if exe-ok exe ""))))
+      (t
+       (let* ((rl (h/run-file env nil 60 (cat dir "/" tag "-ld") (list cc drv-obj leaf-obj "-lm" "-pthread" "-o" exe)))
+             (st5 (h/check-run st4 (cat "program " tag " links") rl)))
+         (cons st5 (if (sh/file-p exe) exe "")))))))
+
+;; Job for running one built program.
+(def- run-one ((env h/Env) (vars h/Vars) (runner (list str)) (dir str) (tag str) (exe str)) -> h/Job
+  (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 60 (cat dir "/" tag ".run") (append runner (list exe))))
+
+;; Run the Linux -O1 programs and keep the complete outputs by title.
+(def- references ((st (list i64)) (env h/Env) (jobs (list h/Job)) (name-of (list str)) (refs (map str str))) -> (pair (list i64) (map str str)) (!io !fs-ro !exec !actors !try)
+  (if (null jobs)
+    (cons st refs)
+    (let* ((name (car name-of))
+           (r (car (h/run-files env (h/compilers) (list (car jobs)))))
+           (out (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1) (progn (print (cat "    " name " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+           (ok (known-answers? out name (lines-of (programs) name))))
+      (references (tally3-check st (cat "Linux -O1 " name " gives the known answers and all of its lines") ok) env (cdr jobs) (cdr name-of) (if (and ok (h/tampering-refused? out)) (put refs name out) refs)))))
+
+;; Run one build and compare it with the reference output of the same program.
+(def- compare-one ((st (list i64)) (env h/Env) (job h/Job) (tag str) (name str) (refs (map str str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((r (car (h/run-files env (h/compilers) (list job))))
+         (out (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1) (progn (print (cat "    " name " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+         (st1 (tally3-check st (cat "prints the same bytes " tag " " name) (h/same? (get-or refs name "") out))))
+    (check-changed st1 tag name out)))
+
+;; Negative control on an output of this build. Label, line-count and byte tampering must all fail via h/same? and h/tampering-refused?.
+(def- check-changed ((st (list i64)) (tag str) (name str) (out str)) -> (list i64) !io
+  (tally3-check st (cat tag " is refused when its output is changed " name) (and (h/tampering-refused? out) (not (h/same? out (cat out "x"))) (not (h/same? out (if (fx>= (len out) 2) (sub out 0 (fx- (len out) 1)) out))))))
+
+;; Build all programs of all levels and targets, run the references, compare the rest, and run Wine.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cc (host-cc)) (names (names-of (programs)))
+         (all (build-all (list 0 0 0) env tools cc names)))
+    (if (fx> (nth 1 (car all)) 0) (car all)
+      (references-and-more (car all) env tools (cdr all)))))
+
+;; Build every program of the four levels, collecting exe paths by title and level.
+(def- build-all ((st (list i64)) (env h/Env) (tools h/Tools) (cc str) (names (list str))) -> (pair (list i64) (list any)) (!io !fs-ro !exec !try)
+  (let* ((b1 (build-level st env tools cc names "-O1" nil)) (b2 (build-level (car b1) env tools cc names "-O2" nil))
+         (b3 (build-level (car b2) env tools cc names "-O1" t)) (b4 (build-level (car b3) env tools cc names "-O2" t)))
+    (cons (car b4) (list (cdr b1) (cdr b2) (cdr b3) (cdr b4)))))
+
+;; Build one level of the named programs, sharing the one leaf object of the level.
+(def- build-level ((st (list i64)) (env h/Env) (tools h/Tools) (cc str) (names (list str)) (opt str) (win bool)) -> (pair (list i64) (map str str)) (!io !fs-ro !exec !try)
+  (let* ((lr (build-leaf st env opt win)) (st1 (car lr)) (leaf-obj (cdr lr)))
+    (if (equal leaf-obj "") (cons st1 (map))
+      (build-level-rest st1 env tools cc names opt win leaf-obj))))
+
+;; Build the drivers of one level with the shared leaf object.
+(def- build-level-rest ((st (list i64)) (env h/Env) (tools h/Tools) (cc str) (names (list str)) (opt str) (win bool) (leaf-obj str)) -> (pair (list i64) (map str str)) (!io !fs-ro !exec !try)
+  (if (null names)
+    (cons st (map))
+    (let* ((r (build-one st env tools cc (car names) opt win leaf-obj))
+           (rest (build-level-rest (car r) env tools cc (cdr names) opt win leaf-obj)))
+      (cons (car rest) (if (equal (cdr r) "") (cdr rest) (put (cdr rest) (car names) (cdr r)))))))
+
+;; Run Linux O1 references, Linux O2 and Wine builds, comparing each with tampering checks.
+(def- references-and-more ((st (list i64)) (env h/Env) (tools h/Tools) (exes (list any))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((names (names-of (programs))) (dir (h/env-dir env))
+         (l1 (nth 0 exes)) (l2 (nth 1 exes)) (w1 (nth 2 exes)) (w2 (nth 3 exes))
+         (jobs (jobs-for env nil nil dir names l1))
+         (ref (references st env jobs names (map)))
+         (st1 (compare-level (car ref) env l2 names (cdr ref)))
+         (st2 (if (not (equal (h/tools-no-linker tools) "")) st1
+                (compare-windows2 st1 env tools w1 w2 names (cdr ref)))))
+    st2))
+
+;; Jobs for one level from its exe map.
+(def- jobs-for ((env h/Env) (vars h/Vars) (runner (list str)) (dir str) (names (list str)) (exes (map str str))) -> (list h/Job)
+  (if (null names) nil
+    (let ((exe (get-or exes (car names) "")))
+      (if (equal exe "") (jobs-for env vars runner dir (cdr names) exes)
+        (cons (run-one env vars runner dir (car names) exe) (jobs-for env vars runner dir (cdr names) exes))))))
+
+;; Compare one level against the references.
+(def- compare-level ((st (list i64)) (env h/Env) (exes (map str str)) (names (list str)) (refs (map str str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (null names) st
+    (let ((exe (get-or exes (car names) "")))
+      (if (equal exe "") (compare-level st env exes (cdr names) refs)
+        (compare-level (compare-one st env (run-one env nil nil (h/env-dir env) (car names) exe) "Linux -O2" (car names) refs) env exes (cdr names) refs)))))
+
+;; Run the Windows programs. The first one runs alone, because it sets up the new prefix.
+(def- compare-windows2 ((st (list i64)) (env h/Env) (tools h/Tools) (w1 (map str str)) (w2 (map str str)) (names (list str)) (refs (map str str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (not (equal (h/tools-no-linker tools) "")) (not (equal (h/tools-no-runner tools) ""))) st
+    (let* ((jobs1 (jobs-for env (h/wine-vars env tools) (list (h/tools-runner tools)) (h/env-dir env) names w1))
+           (jobs2 (jobs-for env (h/wine-vars env tools) (list (h/tools-runner tools)) (h/env-dir env) names w2))
+           (st1 (compare-jobs st env jobs1 "Windows -O1" names refs)) (st2 (compare-jobs st1 env jobs2 "Windows -O2" names refs)))
+      st2)))
+
+;; Compare a list of jobs in order.
+(def- compare-jobs ((st (list i64)) (env h/Env) (jobs (list h/Job)) (tag str) (names (list str)) (refs (map str str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (null jobs)
+    st
+    (let* ((name (car names))
+           (r (car (h/run-files env (h/compilers) (list (car jobs)))))
+           (out (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1) (progn (print (cat "    " name " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+           (st1 (tally3-check st (cat "prints the same bytes " tag " " name) (h/same? (get-or refs name "") out))))
+      (compare-jobs (check-changed st1 tag name out) env (cdr jobs) tag (cdr names) refs))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "") (h/suite-main "win64_db_mobile_adm_core_leaf_s_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_db_mobile_adm_core_leaf_s_parity: unset WINEPREFIX, so that the suite gets a prefix of its own") 1)))

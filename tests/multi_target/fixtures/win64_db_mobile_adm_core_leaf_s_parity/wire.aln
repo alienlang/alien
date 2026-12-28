@@ -1,0 +1,180 @@
+;;; tests/multi_target/fixtures/win64_db_mobile_adm_core_leaf_s_parity/wire.aln -- Mv readers, encoders, and blob framing for win64_db_mobile_adm_core_leaf_s_parity_test.aln.
+;;; Every printed line comes from w/check against a precomputed literal cross-checked against Python (no model is recomputed in the driver).
+;;; Reference values are Python-derived: ADMQ magic 5658985537, Mv tags 0-7, list header 5 bytes, int 9 bytes, span 5+len.
+
+(import leaf_show :as w)
+
+(extern-c c-put-int "adm_s_put_mv_int" ((dst c-ptr) (dlen i64) (pos i64) (v i64)) -> i64)
+(extern-c c-put-span "adm_s_put_mv_span" ((dst c-ptr) (dlen i64) (pos i64) (tag i64) (s c-ptr) (slen i64)) -> i64)
+(extern-c c-rd-span "adm_s_rd_span_into" ((buf c-ptr) (n i64) (pos i64) (tag i64) (out c-ptr) (idx i64)) -> i64)
+(extern-c c-rd-i64 "adm_s_rd_i64_into" ((buf c-ptr) (n i64) (pos i64) (out c-ptr) (idx i64)) -> i64)
+(extern-c c-rd-bool "adm_s_rd_bool_into" ((buf c-ptr) (n i64) (pos i64) (out c-ptr) (idx i64)) -> i64)
+(extern-c c-rd-list "adm_s_rd_list_cnt" ((buf c-ptr) (n i64) (pos i64)) -> i64)
+(extern-c c-skip "adm_s_mv_skip_one" ((buf c-ptr) (n i64) (pos i64)) -> i64)
+(extern-c c-enc-op "adm_s_admq_enc_op" ((dst c-ptr) (dlen i64) (op-mode i64) (vals c-ptr) (s c-ptr) (slen i64)) -> i64)
+(extern-c c-frame-sel "adm_s_frame_single_slot_select" ((slot c-ptr) (slen i64) (idx i64)) -> i64)
+(extern-c c-skip-list "adm_s_skip_cstr64_list" ((body c-ptr) (n i64) (pos i64) (cnt i64)) -> i64)
+(extern-c c-copy-list "adm_s_mv_copy_cstr_list" ((body c-ptr) (n i64) (pos i64) (cnt i64) (dst c-ptr) (dlen i64)) -> i64)
+(extern-c c-blob "adm_s_admq_blob_frame" ((dst c-ptr) (dlen i64) (mode i64) (vals c-ptr) (s c-ptr) (slen i64)) -> i64)
+(extern-c c-ins-dir "adm_s_admq_enc_inspect_dir" ((dst c-ptr) (dlen i64) (fnames c-ptr) (flen i64) (fcnt i64) (dir-cnt i64)) -> i64)
+(extern-c c-ins-susp "adm_s_admq_enc_inspect_susp" ((dst c-ptr) (dlen i64) (vals c-ptr) (sbuf c-ptr) (slen i64)) -> i64)
+(extern-c c-check-op "adm_s_admq_check_op" ((buf c-ptr) (blen i64) (mode i64) (sealed i64) (allow i64)) -> i64)
+
+;; Span, int, bool, and list readers over built bodies.
+(def- readers () -> str !ffi
+  (let ((buf (w/alloc 64)) (out (w/alloc 96)) (s (w/alloc 16)))
+    (w/lend s "hi")
+    (let ((p1 (c-put-int buf 64 0 305419896)) (p2 (c-put-span buf 64 9 5 s 2)))
+      (let ((r1 (c-rd-i64 buf 64 0 out 0)) (r2 (c-rd-span buf 64 9 5 out 2)))
+        (let ((v1 (w/get-i64 out 0)) (b2 (w/put-u8 buf 0 2)))
+          (let ((rb (c-rd-bool buf 64 0 out 4)) (vb (w/get-i64 out 32)))
+            (cat (w/check "put-int pos" p1 9)
+                 (w/check "rd-i64 pos" r1 9)
+                 (w/check "rd-i64 val" v1 305419896)
+                 (w/check "rd-span pos" r2 16)
+                 (w/check "rd-bool pos" rb 1)
+                 (w/check "rd-bool val" vb 1)
+                 (w/check "rd-list bad-tag" (c-rd-list buf 64 0) -1)
+                 (w/check "rd-span bad-pos" (c-rd-span buf 64 100 5 out 0) -1))))))))
+
+;; List counts and one-value skips.
+(def- skips () -> str !ffi
+  (let ((buf (w/alloc 64)) (s (w/alloc 16)))
+    (w/lend s "xy")
+    (w/put-u8 buf 0 7)
+    (w/put-u32 buf 1 2)
+    (let ((c1 (c-rd-list buf 64 0)) (p1 (c-put-int buf 64 5 77)) (p2 (c-put-span buf 64 14 5 s 2)))
+      (let ((sk1 (c-skip buf 64 5)) (sk2 (c-skip buf 64 14)) (bad (c-skip buf 64 200)))
+        (cat (w/check "list cnt" c1 2)
+             (w/check "put1 pos" p1 14)
+             (w/check "put2 pos" p2 21)
+             (w/check "skip-int" sk1 14)
+             (w/check "skip-span" sk2 21)
+             (w/check "skip-bad" bad -1)
+             (w/check "skip-n-eq-n" (c-skip buf 21 21) -1))))))
+
+;; Encoder mode 0 accepted and mode 1 refusal on bad ek (modes 2 to 4 are in modes below).
+(def- enc-ops () -> str !ffi
+  (let ((dst (w/alloc 256)) (vals (w/alloc 80)) (s (w/alloc 16)))
+    (w/lend s "hi")
+    (w/put-i64 vals 0 10)
+    (w/put-i64 vals 8 1)
+    (w/put-i64 vals 16 0)
+    (w/put-i64 vals 24 30)
+    (w/put-i64 vals 32 40)
+    (w/put-i64 vals 40 50)
+    (w/put-i64 vals 48 60)
+    (let ((m0 (c-enc-op dst 256 (fx+ (fxshl 7 16) 0) vals s 2)) (t0 (w/get-u32 dst 8)))
+      (let ((bad (let ((v2 (w/alloc 80))) (w/put-i64 v2 0 1) (w/put-i64 v2 8 99) (c-enc-op dst 256 (fx+ (fxshl 7 16) 1) v2 s 2))))
+        (cat (w/check "enc-op mode0" m0 68)
+             (w/check "enc-op mode0-total" t0 72)
+             (w/check "enc-op mode1-bad-ek" bad -1))))))
+
+;; Single-slot select frames.
+(def- frames () -> str !ffi
+  (let ((slot (w/alloc 65600)))
+    (cat (w/check "frame idx0" (c-frame-sel slot 65600 0) 6)
+         (w/check "frame idx0-total" (w/get-u32 slot 14) 65571)
+         (w/check "frame idx0-magic" (w/get-u64 slot 6) 5658985537)
+         (w/check "frame idx1" (c-frame-sel slot 65600 1) 1)
+         (w/check "frame idx1-total" (w/get-u32 slot 9) 65571)
+         (w/check "frame idx2" (c-frame-sel slot 65600 2) -1)
+         (w/check "frame short" (c-frame-sel slot 65583 0) -1))))
+
+;; C string list skip and copy.
+(def- cstr-lists () -> str !ffi
+  (let ((body (w/alloc 64)) (dst (w/alloc 128)) (s (w/alloc 16)))
+    (w/lend s "ab")
+    (let ((p1 (c-put-span body 64 0 5 s 2)) (p2 (c-put-span body 64 7 5 s 2)))
+      (let ((sk (c-skip-list body 64 0 2)) (cp (c-copy-list body 64 0 1 dst 128)))
+        (cat (w/check "skip-list pos" sk 14)
+             (w/check "copy-list pos" cp 7)
+             (w/check "copy-list byte0" (w/get-u8 dst 0) 97)
+             (w/check "skip-list long" (c-skip-list body 64 0 3) -1))))))
+
+;; Blob mode 0 accepted case (modes 1 to 3 are in modes below).
+(def- blobs () -> str !ffi
+  (let ((dst (w/alloc 512)) (vals (w/alloc 80)) (s (w/alloc 16)))
+    (w/lend s "hi")
+    (w/put-i64 vals 0 2)
+    (w/put-i64 vals 8 3)
+    (let ((m0 (c-blob dst 512 0 vals s 2)) (boff0 (w/get-i64 vals 16)) (t0 (w/get-u32 dst 8)) (o0 (w/get-u32 dst 12)))
+      (cat (w/check "blob mode0" m0 36)
+           (w/check "blob mode0-off" boff0 26)
+           (w/check "blob mode0-total" t0 40)
+           (w/check "blob mode0-op" o0 2)
+           (w/check "blob bad-mode" (c-blob dst 512 9 vals s 2) -1)
+           (w/check "blob short-mode0" (c-blob dst 30 0 vals s 2) -1)))))
+
+;; Inspect directory and suspect encoders.
+(def- inspects () -> str !ffi
+  (let ((dst (w/alloc 256)) (fn (w/alloc 64)) (vals (w/alloc 24)) (sb (w/alloc 16)))
+    (w/lend fn "a")
+    (w/lend sb "xy")
+    (w/put-i64 vals 0 0)
+    (w/put-i64 vals 8 0)
+    (w/put-i64 vals 16 5)
+    (let ((d1 (c-ins-dir dst 256 fn 64 1 30)) (n1 (w/get-u8 dst 31)) (s1 (c-ins-susp dst 256 vals sb 2)))
+      (cat (w/check "ins-dir len" d1 46)
+           (w/check "ins-dir name" n1 97)
+           (w/check "ins-susp start" s1 31)
+           (w/check "ins-dir over" (c-ins-dir dst 256 fn 64 100 30) -1)))))
+
+;; Op validation.
+(def- check-ops () -> str !ffi
+  (let ((buf (w/alloc 64)) (buf2 (w/alloc 64)) (buf3 (w/alloc 64)))
+    (w/put-u32 buf 0 1364018241)
+    (w/put-u32 buf 12 16)
+    (w/put-u32 buf2 0 1364018241)
+    (w/put-u32 buf2 12 99)
+    (w/put-u32 buf3 0 1364018241)
+    (w/put-u32 buf3 12 50)
+    (cat (w/check "check write-ok" (c-check-op buf 20 0 0 0) 0)
+         (w/check "check write-bad" (c-check-op buf2 20 0 0 0) -1)
+         (w/check "check sync-ok" (c-check-op buf3 20 1 0 0) 50)
+         (w/check "check sync-sealed" (c-check-op buf3 20 1 1 0) -17)
+         (w/check "check short" (c-check-op buf 10 0 0 0) -1))))
+
+;; Encoder modes 2 to 4 and blob modes 1 to 3.
+(def- modes () -> str !ffi
+  (let ((dst (w/alloc 512)) (vals (w/alloc 80)) (s (w/alloc 16)))
+    (w/lend s "hi")
+    (w/put-i64 vals 0 10)
+    (w/put-i64 vals 8 1)
+    (w/put-i64 vals 16 0)
+    (w/put-i64 vals 24 30)
+    (let ((m2 (c-enc-op dst 256 (fx+ (fxshl 7 16) 2) vals s 2)) (m3 (c-enc-op dst 256 (fx+ (fxshl 7 16) 3) vals s 2)) (m4 (c-enc-op dst 256 (fx+ (fxshl 7 16) 4) vals s 2)))
+      (let ((bv (w/alloc 80)))
+        (w/put-i64 bv 0 1)
+        (w/put-i64 bv 8 10)
+        (w/put-i64 bv 16 2)
+        (w/put-i64 bv 24 5)
+        (let* ((b1 (c-blob dst 512 1 bv s 2)) (t1 (w/get-u32 dst 8)) (b2 (c-blob dst 512 2 bv s 2)) (t2 (w/get-u32 dst 8)) (b3 (c-blob dst 512 3 bv s 2)) (t3 (w/get-u32 dst 8)))
+          (cat (w/check "enc-op mode2" m2 46)
+               (w/check "enc-op mode3" m3 73)
+               (w/check "enc-op mode4" m4 46)
+               (w/check "blob mode1" b1 54)
+               (w/check "blob mode1-total" t1 58)
+               (w/check "blob mode2" b2 53)
+               (w/check "blob mode2-total" t2 57)
+               (w/check "blob mode3" b3 70)
+               (w/check "blob mode3-total" t3 74)))))))
+
+;; Guard byte immediately after copy-list written output (at 3) and frame byte at declared total (65577).
+(def- guards () -> str !ffi
+  (let ((body (w/alloc 64))
+        (dst (w/alloc 129))
+        (s (w/alloc 16)))
+    (w/lend s "ab")
+    (w/put-u8 dst 3 90)
+    (let* ((p1 (c-put-span body 64 0 5 s 2))
+           (cp (c-copy-list body 64 0 1 dst 128))
+           (slot (w/alloc 65601)))
+      (w/put-u8 slot 65577 90)
+      (let ((fr (c-frame-sel slot 65601 0)))
+        (cat (w/check "copy-list guard" (w/get-u8 dst 3) 90)
+             (w/check "frame guard" (w/get-u8 slot 65577) 90)
+             (w/check "copy-list byte" (w/get-u8 dst 0) 97))))))
+
+(def xa-cli-main () -> i64 (!io !exec !ffi)
+  (w/finish (cat (readers) (skips) (enc-ops) (frames) (cstr-lists) (blobs) (inspects) (check-ops) (modes) (guards))))

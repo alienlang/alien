@@ -1,0 +1,139 @@
+;;; tests/multi_target/fixtures/win64_db_mobile_adm_core_leaf_s_parity/responses.aln -- ADMR response decoders for win64_db_mobile_adm_core_leaf_s_parity_test.aln.
+;;; Every printed line comes from w/check against a precomputed literal cross-checked against Python (no model is recomputed in the driver).
+;;; Bodies are built with the Mv writers under test and checked for list counts, offsets, and refusal edges.
+
+(import leaf_show :as w)
+
+(extern-c c-put-int "adm_s_put_mv_int" ((dst c-ptr) (dlen i64) (pos i64) (v i64)) -> i64)
+(extern-c c-put-span "adm_s_put_mv_span" ((dst c-ptr) (dlen i64) (pos i64) (tag i64) (s c-ptr) (slen i64)) -> i64)
+(extern-c c-p-create "adm_s_parse_create_resp" ((body c-ptr) (blen i64) (out c-ptr)) -> i64)
+(extern-c c-open-plan "adm_s_open_select_plan" ((body c-ptr) (blen i64) (gen i64) (out c-ptr)) -> i64)
+(extern-c c-p-open-end "adm_s_parse_open_end_resp" ((body c-ptr) (blen i64) (out c-ptr)) -> i64)
+(extern-c c-p-rotate "adm_s_parse_rotate_resp" ((body c-ptr) (blen i64) (out c-ptr)) -> i64)
+(extern-c c-p-write "adm_s_parse_write_resp" ((body c-ptr) (blen i64) (out c-ptr)) -> i64)
+(extern-c c-p-ckpt "adm_s_parse_ckpt_resp" ((body c-ptr) (blen i64) (out c-ptr)) -> i64)
+(extern-c c-p-sync "adm_s_parse_sync_resp" ((body c-ptr) (blen i64) (mode i64) (out c-ptr)) -> i64)
+(extern-c c-p-vec "adm_s_parse_vec_receipt" ((body c-ptr) (blen i64) (mode i64) (out c-ptr)) -> i64)
+(extern-c c-p-inspect "adm_s_parse_inspect_hdr" ((body c-ptr) (blen i64) (skip i64) (out c-ptr)) -> i64)
+(extern-c c-p-chunk "adm_s_parse_ckpt_chunk_resp" ((body c-ptr) (blen i64) (exp i64) (off i64) (max i64) (out c-ptr)) -> i64)
+(extern-c c-open-logs "adm_s_open_logs_into" ((body c-ptr) (blen i64) (pos i64) (out c-ptr) (idx i64)) -> i64)
+(extern-c c-p-pub "adm_s_parse_pub_or_load" ((body c-ptr) (blen i64) (mode i64) (out c-ptr)) -> i64)
+(extern-c c-vec-commit "adm_s_vec_parse_commit" ((segs c-ptr) (slen i64) (sid i64) (body c-ptr) (blen i64) (mode i64) (out c-ptr)) -> i64)
+(extern-c c-p-sel-logs "adm_s_parse_open_select_logs" ((body c-ptr) (blen i64) (pos i64) (out c-ptr)) -> i64)
+(extern-c c-sel-index "adm_s_open_select_index" ((body c-ptr) (blen i64) (segs c-ptr) (slen i64) (ht c-ptr) (v c-ptr) (out c-ptr)) -> i64)
+
+;; Helpers to build list bodies.
+(def- list-hdr ((buf int) (pos i64) (cnt i64)) -> i64 !ffi
+  (progn (w/put-u8 buf pos 7) (w/put-u32 buf (fx+ pos 1) cnt) (fx+ pos 5)))
+
+;; OP-CREATE with a 65536-byte manifest.
+(def- create-resp () -> str !ffi
+  (let ((body (w/alloc 70000))
+        (out (w/alloc 48))
+        (g (w/alloc 8))
+        (m (w/alloc 65536)))
+    (w/lend g "g")
+    (w/put-i64 m 0 0)
+    (let* ((p (list-hdr body 0 5))
+           (p1 (c-put-span body 70000 p 6 g 1))
+           (p2 (c-put-span body 70000 p1 6 g 1))
+           (p3 (c-put-span body 70000 p2 6 m 65536)))
+      (cat (w/check "create ok" (c-p-create body p3 out) 1)
+           (w/check "create m0-n" (w/get-i64 out 40) 65536)
+           (w/check "create short" (c-p-create body 10 out) 0)))))
+
+;; OP-WRITE with a tiny frame.
+(def- write-resp () -> str !ffi
+  (let ((body (w/alloc 64))
+        (out (w/alloc 32))
+        (f (w/alloc 8)))
+    (w/lend f "fr")
+    (let* ((p (list-hdr body 0 3))
+           (p1 (c-put-int body 64 p 42))
+           (p2 (c-put-span body 64 p1 6 f 2)))
+      (w/put-u8 body p2 1)
+      (let ((r (c-p-write body (fx+ p2 1) out)))
+        (cat (w/check "write hdr-len" p 5)
+             (w/check "write lsn" (w/get-i64 out 0) 42)
+             (w/check "write ret" r 1)
+             (w/check "write byte0" (w/get-u8 body 0) 7))))))
+
+;; OP-OPEN-END with narrow manifest.
+(def- open-end () -> str !ffi
+  (let ((body (w/alloc 64))
+        (out (w/alloc 80))
+        (s (w/alloc 8)))
+    (w/lend s "ab")
+    (let* ((p (list-hdr body 0 8))
+           (p1 (c-put-span body 64 p 6 s 2)))
+      (cat (w/check "open-end short" (c-p-open-end body 20 out) 0)))))
+
+;; Vec receipt mode 0 with exact EOF.
+(def- vec-receipt () -> str !ffi
+  (let ((body (w/alloc 64))
+        (out (w/alloc 32))
+        (s (w/alloc 8)))
+    (w/lend s "ve")
+    (let* ((p (list-hdr body 0 3))
+           (p1 (c-put-int body 64 p 1))
+           (p2 (c-put-int body 64 p1 0))
+           (p3 (c-put-span body 64 p2 5 s 2)))
+      (cat (w/check "vec hdr-len" p 5)
+           (w/check "vec mode0-eof" (c-p-vec body p3 0 out) 1)
+           (w/check "vec mode0-trunc" (c-p-vec body (fx- p3 1) 0 out) 0)))))
+
+;; Inspect header with empty lists.
+(def- inspect () -> str !ffi
+  (let ((body (w/alloc 64))
+        (out (w/alloc 72)))
+    (let* ((p (list-hdr body 0 6))
+           (p1 (c-put-int body 64 p 1))
+           (p2 (c-put-int body 64 p1 2)))
+      (w/put-u8 body p2 7)
+      (w/put-u32 body (fx+ p2 1) 0)
+      (let ((oc (c-p-inspect body 64 0 out)))
+        (cat (w/check "inspect short" oc 0))))))
+
+;; Chunk response refusal on short body.
+(def- ckpt-chunk () -> str !ffi
+  (let ((body (w/alloc 64))
+        (out (w/alloc 32))
+        (sp (w/alloc 8)))
+    (w/lend sp "zz")
+    (let* ((p (list-hdr body 0 3))
+           (p1 (c-put-span body 64 p 6 sp 2)))
+      (w/put-u8 body p1 3)
+      (cat (w/check "chunk short" (c-p-chunk body 20 10 0 100 out) 0)))))
+
+;; Open logs into with zero count.
+(def- open-logs () -> str !ffi
+  (let ((body (w/alloc 64)) (out (w/alloc 16)))
+    (list-hdr body 0 0)
+    (cat (w/check "open-logs zero" (c-open-logs body 5 0 out 0) 1)
+         (w/check "open-logs cnt" (w/get-i64 out 0) 0))))
+
+;; Pub or load dispatch.
+(def- pub-load () -> str !ffi
+  (let ((body (w/alloc 64)) (out (w/alloc 16)))
+    (list-hdr body 0 1)
+    (w/put-u8 body 5 7)
+    (w/put-u32 body 6 0)
+    (cat (w/check "pub inner" (c-p-pub body 10 0 out) 1)
+         (w/check "pub cnt" (w/get-i64 out 0) 0)
+         (w/check "pub pos" (w/get-i64 out 8) 10)
+         (w/check "pub bad-mode" (c-p-pub body 10 9 out) 0))))
+
+;; Rotate, checkpoint, sync refuse quickly on short bodies.
+(def- refuse-short () -> str !ffi
+  (let ((body (w/alloc 64)) (out (w/alloc 128)) (segs (w/alloc 64)) (ht (w/alloc 64)) (vv (w/alloc 64)) (sout (w/alloc 64)))
+    (cat (w/check "rotate short" (c-p-rotate body 10 out) -1)
+         (w/check "ckpt short" (c-p-ckpt body 10 out) 0)
+         (w/check "sync short" (c-p-sync body 10 0 out) 0)
+         (w/check "plan short" (c-open-plan body 10 7 out) -1)
+         (w/check "commit short" (c-vec-commit segs 0 1 body 10 0 sout) 0)
+         (w/check "sel-logs short" (c-p-sel-logs body 5 0 sout) 0)
+         (w/check "sel-index empty" (c-sel-index body 0 segs 0 ht vv sout) 1)
+         (w/check "sel-index null" (c-sel-index 0 0 segs 0 ht vv sout) 0))))
+
+(def xa-cli-main () -> i64 (!io !exec !ffi)
+  (w/finish (cat (create-resp) (write-resp) (open-end) (vec-receipt) (inspect) (ckpt-chunk) (open-logs) (pub-load) (refuse-short))))

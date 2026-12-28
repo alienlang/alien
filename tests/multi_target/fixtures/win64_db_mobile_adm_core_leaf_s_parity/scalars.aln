@@ -1,0 +1,232 @@
+;;; tests/multi_target/fixtures/win64_db_mobile_adm_core_leaf_s_parity/scalars.aln -- pure scalars and small encoders for win64_db_mobile_adm_core_leaf_s_parity_test.aln.
+;;; Every printed line comes from w/check against a precomputed literal cross-checked against Python (no model is recomputed in the driver).
+;;; Reference values are Python-derived: FNV-1a offset basis 2166136261 prime 16777619, ADMQ magic 5658985537, log prefix 761753452 suffix 1819108449.
+
+(import leaf_show :as w)
+
+(extern-c c-cstr-eq "adm_s_cstr_eq" ((buf c-ptr) (blen i64) (off i64) (cap i64) (s c-ptr) (slen i64)) -> i64)
+(extern-c c-copy-cstr "adm_s_copy_cstr" ((dst c-ptr) (dlen i64) (off i64) (max-ch i64) (src c-ptr) (slen i64)) -> i64)
+(extern-c c-io-span "adm_s_check_io_span" ((off i64) (n i64)) -> i64)
+(extern-c c-rot-fatal "adm_s_rotate_err_is_fatal" ((st i64)) -> i64)
+(extern-c c-write-hdr "adm_s_admq_write_hdr" ((dst c-ptr) (dlen i64) (total i64) (op i64)) -> i64)
+(extern-c c-p32 "adm_s_p32" ((b c-ptr) (o i64)) -> i64)
+(extern-c c-p64 "adm_s_p64" ((b c-ptr) (o i64)) -> i64)
+(extern-c c-fnv "adm_s_fnv1a" ((buf c-ptr) (blen i64) (off i64) (cap i64) (stop i64)) -> i64)
+(extern-c c-copy-at "adm_s_copy_at" ((dst c-ptr) (dlen i64) (doff i64) (src c-ptr) (slen i64) (n i64)) -> i64)
+(extern-c c-put-int "adm_s_put_mv_int" ((dst c-ptr) (dlen i64) (pos i64) (v i64)) -> i64)
+(extern-c c-put-span "adm_s_put_mv_span" ((dst c-ptr) (dlen i64) (pos i64) (tag i64) (s c-ptr) (slen i64)) -> i64)
+(extern-c c-enc-small "adm_s_admq_enc_small" ((dst c-ptr) (dlen i64) (op i64) (kind i64) (a0 i64) (a1 i64)) -> i64)
+(extern-c c-pow2 "adm_s_next_pow2_cap" ((cur i64) (need i64) (init i64) (max i64)) -> i64)
+(extern-c c-admit "adm_s_admit_check" ((cs i64) (as i64) (ms i64) (cb i64) (ab i64) (budget i64)) -> i64)
+(extern-c c-revoke "adm_s_revoke_plan" ((rpc i64) (rc i64) (strict i64)) -> i64)
+(extern-c c-pk-ok "adm_s_pk_args_ok" ((tid i64) (lo i64) (hi i64) (lim i64) (rng i64)) -> i64)
+(extern-c c-any-nz "adm_s_bytes_any_nonzero" ((buf c-ptr) (blen i64)) -> i64)
+(extern-c c-fmt-log "adm_s_fmt_log_name" ((seq i64) (dst c-ptr) (dlen i64)) -> i64)
+(extern-c c-log-eq "adm_s_log_name_eq" ((fname c-ptr) (flen i64) (seq i64)) -> i64)
+(extern-c c-hex16 "adm_s_hex16_encode" ((rnd8 c-ptr) (rlen i64) (out c-ptr) (olen i64) (pre i64)) -> i64)
+(extern-c c-statvfs "adm_s_statvfs_avail_bytes" ((bavail i64) (frsize i64)) -> i64)
+(extern-c c-seg-pref "adm_s_seg_prefetch_spans" ((ssz i64) (out c-ptr)) -> i64)
+(extern-c c-vec-name-eq "adm_s_vec_name_eq" ((name c-ptr) (nlen i64) (base i64) (cap i64) (wire c-ptr) (off i64) (n i64)) -> i64)
+(extern-c c-vec-cstr-len "adm_s_vec_cstr_len" ((dst c-ptr) (dlen i64) (imp c-ptr)) -> i64)
+
+;; Bounded string equality on the named boundary rows below (see outer header for uncovered limits).
+(def- cstr-eq () -> str !ffi
+  (let ((buf (w/alloc 32)) (s (w/alloc 32)) (s2 (w/alloc 32)) (b2 (w/alloc 32)))
+    (w/lend buf "abc")
+    (w/lend s "abc")
+    (w/lend s2 "abd")
+    (w/lend b2 "abcd")
+    (cat (w/check "cstr-eq match" (c-cstr-eq buf 32 0 32 s 3) 1)
+         (w/check "cstr-eq last-ok" (c-cstr-eq buf 32 0 4 s 3) 1)
+         (w/check "cstr-eq cap-tight" (c-cstr-eq buf 32 0 3 s 3) 0)
+         (w/check "cstr-eq one-off" (c-cstr-eq buf 32 0 32 s2 3) 0)
+         (w/check "cstr-eq extra-byte" (c-cstr-eq b2 32 0 32 s 3) 0)
+         (w/check "cstr-eq off-beyond" (c-cstr-eq buf 32 30 32 s 3) 0)
+         (w/check "cstr-eq empty" (c-cstr-eq buf 32 0 32 s2 0) 0))))
+
+;; Copy bounded string with NUL stop and truncation.
+(def- copy-cstr () -> str !ffi
+  (let ((dst (w/alloc 32))
+        (src (w/alloc 32))
+        (src2 (w/alloc 32)))
+    (w/lend src "hello")
+    (w/lend src2 "hi")
+    (let* ((n1 (c-copy-cstr dst 32 0 10 src 5))
+           (n2 (c-copy-cstr dst 32 2 3 src 5)))
+      (let ((r1 (c-copy-cstr dst 32 32 10 src 5)) (r2 (c-copy-cstr dst 32 29 2 src2 2)))
+        (cat (w/check "copy-cstr full-n" n1 5)
+             (w/check "copy-cstr trunc-n" n2 3)
+             (w/check "copy-cstr trunc-byte" (w/get-u8 dst 3) 101)
+             (w/check "copy-cstr off-beyond" r1 0)
+             (w/check "copy-cstr cap-last" r2 2))))))
+
+;; Overflow-free IO span.
+(def- io-span () -> str !ffi
+  (cat (w/check "io-span zero" (c-io-span 0 0) 1)
+       (w/check "io-span small" (c-io-span 10 20) 1)
+       (w/check "io-span max" (c-io-span 0 9223372036854775807) 1)
+       (w/check "io-span over" (c-io-span 1 9223372036854775807) 0)
+       (w/check "io-span half" (c-io-span 100 9223372036854775700) 1)
+       (w/check "io-span half-over" (c-io-span 108 9223372036854775700) 0)
+       (w/check "io-span neg-off" (c-io-span -1 5) 0)
+       (w/check "io-span neg-n" (c-io-span 5 -1) 0)))
+
+;; Fatal rotation errors.
+(def- rot-fatal () -> str !ffi
+  (cat (w/check "rot-fatal -16" (c-rot-fatal -16) 1)
+       (w/check "rot-fatal -7" (c-rot-fatal -7) 1)
+       (w/check "rot-fatal -13" (c-rot-fatal -13) 1)
+       (w/check "rot-fatal -6" (c-rot-fatal -6) 1)
+       (w/check "rot-fatal -15" (c-rot-fatal -15) 1)
+       (w/check "rot-fatal -9" (c-rot-fatal -9) 1)
+       (w/check "rot-fatal -10" (c-rot-fatal -10) 1)
+       (w/check "rot-fatal -21" (c-rot-fatal -21) 1)
+       (w/check "rot-fatal -14" (c-rot-fatal -14) 1)
+       (w/check "rot-fatal zero" (c-rot-fatal 0) 0)
+       (w/check "rot-fatal gap" (c-rot-fatal -8) 0)))
+
+;; Header and pointer reads.
+(def- hdr-ptr () -> str !ffi
+  (let ((d (w/alloc 32)) (b (w/alloc 32)))
+    (let ((r0 (c-write-hdr d 15 100 2)) (r1 (c-write-hdr d 16 100 2)))
+      (w/lend b "ABCD")
+      (let ((v32 (c-p32 b 0)))
+        (w/put-u64 b 0 72623859790382856)
+        (let ((v64 (c-p64 b 0)))
+          (cat (w/check "hdr short" r0 0)
+               (w/check "hdr exact" r1 1)
+               (w/check "hdr magic" (w/get-u64 d 0) 5658985537)
+               (w/check "hdr total" (w/get-u32 d 8) 100)
+               (w/check "hdr op" (w/get-u32 d 12) 2)
+               (w/check "p32 abcd" v32 1145258561)
+               (w/check "p64 le" v64 72623859790382856)))))))
+
+;; FNV-1a against Python vectors.
+(def- fnv () -> str !ffi
+  (let ((b (w/alloc 16)) (b2 (w/alloc 16)) (b3 (w/alloc 16)))
+    (w/lend b "A")
+    (w/lend b2 "AB")
+    (w/lend b3 "AB")
+    (cat (w/check "fnv empty" (c-fnv b 16 0 0 0) 2166136261)
+         (w/check "fnv A" (c-fnv b 16 0 1 0) 3289118412)
+         (w/check "fnv AB" (c-fnv b2 16 0 2 0) 752165258)
+         (w/check "fnv stop-nul" (c-fnv b3 16 0 3 1) 752165258)
+         (w/check "fnv off-beyond" (c-fnv b 16 20 0 0) 2166136261)
+         (w/check "fnv cap-beyond" (c-fnv b 16 0 20 0) 2166136261))))
+
+;; Copy at.
+(def- copy-at () -> str !ffi
+  (let ((d (w/alloc 32)) (s (w/alloc 32)))
+    (w/lend s "abcdefghij")
+    (let ((r1 (c-copy-at d 32 0 s 10 10)) (r2 (c-copy-at d 32 5 s 10 3)))
+      (let ((b7 (w/get-u8 d 7)) (r3 (c-copy-at d 32 0 s 10 11)) (r4 (c-copy-at d 32 33 s 10 0)) (r5 (c-copy-at d 32 29 s 10 3)))
+        (cat (w/check "copy-at full" r1 10)
+             (w/check "copy-at byte" b7 99)
+             (w/check "copy-at n-beyond" r3 -1)
+             (w/check "copy-at doff-beyond" r4 -1)
+             (w/check "copy-at n-tight" r5 32))))))
+
+;; Mv writers.
+(def- put-mv () -> str !ffi
+  (let ((d (w/alloc 32)) (s (w/alloc 32)))
+    (w/lend s "xy")
+    (let ((r1 (c-put-int d 32 23 305419896)) (r2 (c-put-int d 32 24 1)) (r3 (c-put-span d 32 0 5 s 2)) (r4 (c-put-span d 32 28 5 s 2)))
+      (cat (w/check "put-int last-ok" r1 32)
+           (w/check "put-int tight" r2 -1)
+           (w/check "put-span ok" r3 7)
+           (w/check "put-span tag" (w/get-u8 d 0) 5)
+           (w/check "put-span len" (w/get-u32 d 1) 2)
+           (w/check "put-span tight" r4 -1)))))
+
+;; Small frames.
+(def- enc-small () -> str !ffi
+  (let ((d (w/alloc 64)))
+    (cat (w/check "small kind0" (c-enc-small d 64 7 0 0 0) 17)
+         (w/check "small kind0-total" (w/get-u32 d 8) 21)
+         (w/check "small kind1" (c-enc-small d 64 7 1 123 0) 30)
+         (w/check "small kind1-short" (c-enc-small d 33 7 1 123 0) -1)
+         (w/check "small kind2" (c-enc-small d 64 7 2 11 22) 39)
+         (w/check "small kind2-a0" (w/get-i64 d 22) 11)
+         (w/check "small kind2-a1" (w/get-i64 d 31) 22)
+         (w/check "small kind3" (c-enc-small d 64 7 3 44 1) 40)
+         (w/check "small kind4" (c-enc-small d 64 7 4 55 66) 48)
+         (w/check "small kind5" (c-enc-small d 64 7 5 0 0) 17)
+         (w/check "small kind6" (c-enc-small d 64 7 6 0 0) 41)
+         (w/check "small bad-kind" (c-enc-small d 64 7 7 0 0) -1)
+         (w/check "small short-base" (c-enc-small d 20 7 0 0 0) -1))))
+
+;; Capacity and policy scalars.
+(def- policy-scalars () -> str !ffi
+  (cat (w/check "pow2 exact" (c-pow2 0 16 16 4096) 16)
+       (w/check "pow2 grow-one" (c-pow2 0 17 16 4096) 32)
+       (w/check "pow2 cap" (c-pow2 2048 4096 16 4096) 4096)
+       (w/check "pow2 need-over" (c-pow2 0 4097 16 4096) -1)
+       (w/check "admit ok" (c-admit 0 0 10 5 5 10) 1)
+       (w/check "admit over-budget" (c-admit 0 0 10 5 6 10) 0)
+       (w/check "admit slot-over" (c-admit 11 0 10 0 0 100) 0)
+       (w/check "revoke rpc" (c-revoke 1 0 0) -21)
+       (w/check "revoke ok" (c-revoke 0 0 0) 0)
+       (w/check "revoke retain" (c-revoke 0 5 0) -1)
+       (w/check "pk point-ok" (c-pk-ok 1 2 0 0 0) 1)
+       (w/check "pk range-ok" (c-pk-ok 1 -5 5 10 1) 1)
+       (w/check "pk range-invert" (c-pk-ok 1 5 -5 10 1) 0)))
+
+;; Nonzero, log names, hex, statvfs, segments.
+(def- names-hex () -> str !ffi
+  (let ((z (w/alloc 16)) (z2 (w/alloc 16)) (d (w/alloc 32)) (d2 (w/alloc 32)) (r (w/alloc 8)) (o (w/alloc 32)) (out (w/alloc 40)))
+    (w/put-u8 z 3 7)
+    (w/put-u64 r 0 72623859790382856)
+    (let ((f1 (c-fmt-log 1 d 32)) (f2 (c-fmt-log 42 d2 32)) (e1 (let ((t (w/alloc 32))) (w/lend t "log-1.adml") (c-log-eq t 10 1))))
+      (let ((s1 (c-seg-pref 1000 out)) (h1 (w/get-i64 out 0)) (t1 (w/get-i64 out 16)) (s2 (c-seg-pref 300000 out)) (b2 (w/get-i64 out 24)))
+        (cat (w/check "any one" (c-any-nz z 16) 1)
+             (w/check "any zeros" (c-any-nz z2 16) 0)
+             (w/check "fmt-log 1" f1 10)
+             (w/check "fmt-log 1-digit" (w/get-u8 d 4) 49)
+             (w/check "fmt-log 42" f2 11)
+             (w/check "fmt-log 42-d0" (w/get-u8 d2 4) 52)
+             (w/check "fmt-log 42-d1" (w/get-u8 d2 5) 50)
+             (w/check "log-eq 1" e1 1)
+             (w/check "hex no-prefix" (c-hex16 r 8 o 32 0) 1)
+             (w/check "statvfs small" (c-statvfs 2 3) 6)
+             (w/check "seg-pref small" s1 1)
+             (w/check "seg-pref head" h1 1000)
+             (w/check "seg-pref tail" t1 0)
+             (w/check "seg-pref large" s2 1)
+             (w/check "seg-pref big" b2 1))))))
+
+;; Vector names.
+(def- vec-names () -> str !ffi
+  (let ((name (w/alloc 32)) (wire (w/alloc 32)) (dst (w/alloc 64)) (imp (w/alloc 64)))
+    (w/lend name "vet")
+    (w/lend wire "vet")
+    (w/lend imp "abc")
+    (let ((m1 (c-vec-name-eq name 32 0 32 wire 0 3)) (e1 (c-vec-name-eq name 32 0 32 wire 0 0)))
+      (w/put-u8 wire 2 120)
+      (let ((m2 (c-vec-name-eq name 32 0 32 wire 0 3)) (l1 (c-vec-cstr-len dst 64 imp)) (l2 (c-vec-cstr-len dst 35 imp)))
+        (cat (w/check "vec-name match" m1 1)
+             (w/check "vec-name empty-n" e1 0)
+             (w/check "vec-name mismatch" m2 0)
+             (w/check "vec-cstr-len" l1 3)
+             (w/check "vec-cstr-len short" l2 -1))))))
+
+;; Written-byte digests and guard bytes past output buffers.
+(def- digest-guard () -> str !ffi
+  (let ((r (w/alloc 8)) (ho (w/alloc 33)) (d (w/alloc 65)) (s (w/alloc 32)) (dst (w/alloc 32)) (so (w/alloc 41)))
+    (w/put-u64 r 0 72623859790382856)
+    (w/put-u8 ho 17 90)
+    (w/put-u8 d 17 90)
+    (w/put-u8 so 40 90)
+    (w/lend s "abcdefghij")
+    (let ((h (c-hex16 r 8 ho 32 0)) (e (c-enc-small d 64 7 0 0 0)) (c (c-copy-at dst 32 0 s 10 10)) (sg (c-seg-pref 1000 so)))
+      (cat (w/check "hex byte0" (w/get-u8 ho 0) 48)
+           (w/check "hex byte1" (w/get-u8 ho 1) 56)
+           (w/check "enc magic0" (w/get-u8 d 0) 65)
+           (w/check "enc magic1" (w/get-u8 d 1) 68)
+           (w/check "copy byte9" (w/get-u8 dst 9) 106)
+           (w/check "hex guard" (w/get-u8 ho 17) 90)
+           (w/check "enc guard" (w/get-u8 d 17) 90)
+           (w/check "seg guard" (w/get-u8 so 40) 90)
+           (w/check "statvfs cap" (c-statvfs 1152921504606846975 2) 1152921504606846975)))))
+
+(def xa-cli-main () -> i64 (!io !exec !ffi)
+  (w/finish (cat (cstr-eq) (copy-cstr) (io-span) (rot-fatal) (hdr-ptr) (fnv) (copy-at) (put-mv) (enc-small) (policy-scalars) (names-hex) (vec-names) (digest-guard))))
