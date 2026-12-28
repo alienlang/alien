@@ -1,0 +1,120 @@
+;;; tests/media/studio_suite/support.aln -- Shared parts of the Mobile Media Studio suite.
+;;; Checks, native studio_view queries, step shorthands, and small fixtures that the other modules use.
+(module studio_suite.support
+  (export native chk canon st md ref io el bytes-x range-p errs frame-x argss-of repeat-px opt1 text-refs gif-bytes
+          bmp-bytes out eq-outs copies slice-vec native-bytes)
+
+  (import sjson :as j)
+  (import json :as json)
+  (import web_bridge :as b)
+  (import studio_view :as view)
+
+  ;; Return the studio-json kind number of query name k.
+  (def- kind-of ((k str)) -> i64
+    (cond ((equal k "bytes") 0) ((equal k "plan") 1) ((equal k "frame") 2) ((equal k "format") 3) (t 4)))
+
+  ;; Answer query q of kind k natively, or "" when it is refused.
+  (def native ((k str) (q str)) -> str
+    (let ((pr (json/parse q)))
+      (if (car pr) (view/studio-json (kind-of k) (cdr pr)) (error (cat "bad fixture " q)))))
+
+  ;; Raise naming the failed check unless ok.
+  (def chk ((ok bool) (name str)) -> bool
+    (if ok t (error (cat "[FAIL] studio_suite: " name))))
+
+  ;; Canonical text of JSON text x.
+  (def canon ((x str)) -> str
+    (let ((d (j/decode x))) (if (eq (car d) 'ok) (j/encode (cdr d)) (error (cat "bad JSON " x)))))
+
+  ;; Call export f of studio.mjs over args, binding the result to as.
+  (def st ((as str) (f str) (args (list any))) -> any
+    (b/s-call as (list "st" f) args))
+
+  ;; Call codec method f over args, binding the result to as.
+  (def md ((as str) (f str) (args (list any))) -> any
+    (b/s-call as (list "media" f) args))
+
+  ;; Reference property path p.
+  (def ref ((p (list any))) -> any
+    (b/rp p))
+
+  ;; Reference field k of the shared record io of the current step program.
+  (def io ((k str)) -> any
+    (ref (list "io" k)))
+
+  ;; Reference property k of fake element id.
+  (def el ((id str) (k str)) -> any
+    (ref (list "els" id k)))
+
+  ;; Byte list xs as a Uint8Array expression.
+  (def bytes-x ((xs (list any))) -> any
+    (b/u8 (b/jlist xs)))
+
+  ;; Expression: true when s-try result v is a caught RangeError.
+  (def range-p ((v str)) -> any
+    (b/jinstof (b/ropt (list v "raw")) (b/r "RangeError")))
+
+  ;; Step: call export f of studio.mjs with each argument list of argss and put the error names ("ok" for none) into k.
+  (def errs ((k str) (f str) (argss (list (list any)))) -> any
+    (b/s-sync (append (list (b/s-let "er" (b/jvec))) (err-steps f argss nil) (list (b/s-out k (b/r "er"))))))
+
+  ;; Steps of errs, one try and one push per argument list.
+  (def- err-steps ((f str) (argss (list (list any))) (acc (list any))) -> (list any)
+    (if (null argss)
+      (reverse acc)
+      (err-steps f (cdr argss)
+        (cons (b/s-push "er" (b/jcond (ref (list "z" "ok")) "ok" (ref (list "z" "name"))))
+              (cons (b/s-try "z" (list "st" f) (car argss)) acc)))))
+
+  ;; Pixel frame object with raw fields.
+  (def frame-x ((px any) (w any) (h any) (pf any)) -> any
+    (b/jmap (list (cons "pixels" px) (cons "width" w) (cons "height" h) (cons "pixelFormat" pf))))
+
+  ;; The argument lists f(v) for each v of vs, in front of acc.
+  (def argss-of ((f (fn (any) (list any))) (vs (list any)) (acc (list (list any)))) -> (list (list any))
+    (if (null vs) acc (argss-of f (cdr vs) (cons (f (car vs)) acc))))
+
+  ;; Repeat pixel px n times in front of acc.
+  (def repeat-px ((px (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc (repeat-px px (fx- n 1) (append px acc))))
+
+  ;; Boolean option object {k: v}.
+  (def opt1 ((k str) (v any)) -> any
+    (b/jmap (list (cons k v))))
+
+  ;; References to the frame texts named in ids.
+  (def text-refs ((ids (list str)) (acc (list any))) -> (list any)
+    (if (null ids) (reverse acc) (text-refs (cdr ids) (cons (ref (list "tx" (car ids))) acc))))
+
+  ;; A 2x2 GIF89a (36 bytes).
+  (def gif-bytes () -> (list any)
+    (list 71 73 70 56 57 97 2 0 2 0 128 0 0 16 128 240 240 96 32 44 0 0 0 0 2 0 2 0 0 3 3 8 17 144 0 59))
+
+  ;; A 4x4 24-bit BMP (102 bytes) of BGR pixel (200, 120, 40).
+  (def bmp-bytes () -> (list any)
+    (append (list 66 77 102 0 0 0 0 0 0 0 54 0 0 0 40 0 0 0 4 0 0 0 4 0 0 0 1 0 24 0 0 0 0 0 48 0 0 0)
+            (repeat-px (list 0) 16 (repeat-px (list 200 120 40) 16 nil))))
+
+  ;; Output k of o re-encoded as JSON text ("?" when absent).
+  (def out ((o any) (k str)) -> str
+    (if (and (mapp o) (has o k)) (j/encode (get o k)) "?"))
+
+  ;; Check that output k of o is exactly JSON want.
+  (def- eq-out ((o any) (k str) (want str)) -> bool
+    (chk (equal (out o k) (canon want)) (cat k ": want " want ", got " (out o k))))
+
+  ;; Check (key . JSON) expectations ws against o.
+  (def eq-outs ((o any) (ws (list (pair str str)))) -> bool
+    (if (null ws) t (progn (eq-out o (car (car ws)) (cdr (car ws))) (eq-outs o (cdr ws)))))
+
+  ;; JSON array of n copies of JSON text x.
+  (def copies ((n i64) (x str) (acc (list str))) -> str
+    (if (fx<= n 0) (cat "[" (string-join acc ",") "]") (copies (fx- n 1) x (cons x acc))))
+
+  ;; Copy v[i..n) onto acc.
+  (def slice-vec ((v (vec any)) (i i64) (n i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i n) acc (slice-vec v (fx+ i 1) n (vec-push acc (at v i)))))
+
+  ;; Studio byte text of n.
+  (def native-bytes ((n i64)) -> str
+    (j/jget-str (cdr (j/decode (native "bytes" (cat "{\"n\":" (str n) "}")))) "s" "?")))

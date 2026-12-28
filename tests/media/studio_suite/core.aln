@@ -1,0 +1,411 @@
+;;; tests/media/studio_suite/core.aln -- Steps and checks of studio_core.wasm.
+;;; The view queries, pixel and JPEG segment goldens, span and argument refusals, and trap recovery with allocations
+;;; tracked per instance.
+(module studio_suite.core
+  (export load-steps hook-steps query-steps check-replies golden-steps refusal-steps argument-steps raw-steps
+          fault-steps inst-report check-core)
+
+  (import sh :as sh)
+  (import sjson :as j)
+  (import str :as s)
+  (import web_bridge :as b)
+  (import studio_suite.support :only (native chk canon st ref io bytes-x range-p errs frame-x argss-of repeat-px out
+                                      eq-outs copies))
+
+  ;; Steps importing the bundle in dist: studio.mjs (st), the SDK (sdk), and both Wasm binaries.
+  (def load-steps ((dist str)) -> (list any)
+    (list (b/s-imp "st" (sh/path-join dist "studio.mjs")) (b/s-imp "sdk" (sh/path-join dist "index.mjs"))
+          (b/s-read "mw" (sh/path-join dist "alien_media_full.wasm") "bin")
+          (b/s-read "cw" (sh/path-join dist "studio_core.wasm") "bin")))
+
+  ;; Steps wrapping WebAssembly.Instance. Every studio_core instance gets its own record in io.insts: spans maps each live
+  ;; pointer to its size, late counts frees after the instance trapped, and bad counts frees that match no live span. io
+  ;; also exposes the raw exports of the newest instance (e) and injects one fault each: a trap in the next sc_json query
+  ;; of kind number trap or in alien_wasm_free (trapFree), a wrong pointer from alien_wasm_alloc (force), and a failed
+  ;; instantiation (noInst).
+  (def hook-steps () -> (list any)
+    (let ((call (lambda ((k str)) -> any (b/jinvoke (b/r "e") k (b/r "$args")))))
+      (list
+        (b/s-let "RI" (ref (list "WebAssembly" "Instance")))
+        (b/s-let "io" (b/jmap (list (cons "insts" (b/jvec)) (cons "trap" (b/jf)) (cons "trapFree" (b/jf)) (cons "force" (b/jn))
+                                    (cons "noInst" (b/jf)) (cons "e" (b/jn)))))
+        (b/s-set (list "WebAssembly") "Instance"
+          (b/jfn (list "m" "i")
+            (list (b/s-new "inst" "RI" (list (b/r "m") (b/r "i"))) (b/s-let "e" (ref (list "inst" "exports")))
+                  (b/s-if (b/jin "sc_json" (b/r "e"))
+                    (list (fault "noInst" (b/s-throw "injected instantiation failure" "Error"))
+                          (b/s-let "rec" (b/jmap (list (cons "spans" (b/jmap nil)) (cons "late" 0) (cons "bad" 0)
+                                                       (cons "dead" (b/jf)))))
+                          (b/s-push (list "io" "insts") (b/r "rec")) (b/s-set (list "io") "e" (b/r "e"))
+                          (b/s-def-prop (list "inst") "exports"
+                            (b/jspread
+                              (list (b/r "e")
+                                (b/jmap
+                                  (list (cons "alien_wasm_alloc" (alloc-hook (call "alien_wasm_alloc")))
+                                        (cons "alien_wasm_free" (free-hook (call "alien_wasm_free")))
+                                        (cons "sc_json" (b/jfn (list "p" "n" "kind")
+                                                          (list (b/s-if (b/jeq (b/r "kind") (io "trap"))
+                                                                  (list (b/s-set (list "io") "trap" (b/jf))
+                                                                        (trap-step "injected trap"))))
+                                                          (call "sc_json")))))))))))
+            (b/r "inst"))))))
+
+  ;; Step: when io.k is set, clear it and run step st.
+  (def- fault ((k str) (step any)) -> any
+    (b/s-if (ref (list "io" k)) (list (b/s-set (list "io") k (b/jf)) step)))
+
+  ;; Step: mark the hooked instance as trapped and throw a WebAssembly.RuntimeError.
+  (def- trap-step ((msg str)) -> any
+    (b/s-sync (list (b/s-set (list "rec") "dead" (b/jt))
+                    (b/s-throw-val (b/jconstruct (ref (list "WebAssembly" "RuntimeError")) (b/jlist (list msg)))))))
+
+  ;; Hooked allocator over real call expression real: records the span, or returns io.force once without allocating.
+  (def- alloc-hook ((real any)) -> any
+    (b/jfn (list "n")
+      (list (b/s-if2 (b/jisnull (io "force"))
+              (list (b/s-let "p" real) (b/s-set (list "rec" "spans") (b/r "p") (b/r "n")))
+              (list (b/s-let "p" (io "force")) (b/s-set (list "io") "force" (b/jn)))))
+      (b/r "p")))
+
+  ;; Hooked free over real call expression real: only a live span freed with its own size reaches the real allocator.
+  (def- free-hook ((real any)) -> any
+    (b/jfn (list "p" "n")
+      (list (fault "trapFree" (trap-step "injected free trap"))
+            (b/s-if2 (ref (list "rec" "dead")) (list (b/s-ignore (b/jprop-inc (b/r "rec") "late" 1)))
+              (list (b/s-if2 (b/jeq (ref (list "rec" "spans" (b/r "p"))) (b/r "n"))
+                      (list (b/s-del (list "rec" "spans") (b/r "p")) (b/s-ignore real))
+                      (list (b/s-ignore (b/jprop-inc (b/r "rec") "bad" 1)))))))
+      0))
+
+  ;; Steps asking studio_core.wasm every query of qs ((kind . query) pairs), pushing [reply or null, RangeError] to qr.
+  (def query-steps ((qs (list (pair str str))) (acc (list any))) -> (list any)
+    (if (null qs)
+      (reverse acc)
+      (query-steps (cdr qs)
+        (cons (b/s-push "qr" (b/jlist (list (b/jcond (ref (list "q" "ok")) (ref (list "q" "v")) "refused") (range-p "q"))))
+              (cons (b/s-try "q" (list "st" "studioJson") (list (car (car qs)) (b/jparse (cdr (car qs))))) acc)))))
+
+  ;; Check that each Wasm reply rs[i..] equals the native answer, and that native refusals surface as RangeErrors.
+  (def check-replies ((qs (list (pair str str))) (rs (vec any)) (i i64)) -> bool
+    (if (null qs)
+      (chk (fx= i (len rs)) "wasm query count")
+      (let* ((want (native (car (car qs)) (cdr (car qs)))) (r (at rs i)))
+        (chk (if (equal want "") (and (equal (at r 0) "refused") (j/json-true-p (at r 1)))
+                 (equal (j/encode (at r 0)) (canon want)))
+             (cat "wasm " (car (car qs)) " " (cdr (car qs)) ": got " (j/encode r)))
+        (check-replies (cdr qs) rs (fx+ i 1)))))
+
+  ;; Arguments of core(f, bufs, ints, cap); cap 0 stands for an omitted cap (the export overwrites its first buffer).
+  (def- core-args ((f str) (bufs (list any)) (ints (list any)) (cap i64)) -> (list any)
+    (append (list f (b/jlist bufs) (b/jlist ints)) (if (fx= cap 0) nil (list cap))))
+
+  ;; Step: put core(f, bufs, ints, cap) into output k.
+  (def- gold ((k str) (f str) (bufs (list any)) (ints (list any)) (cap i64)) -> any
+    (b/s-sync (list (st "g" "core" (core-args f bufs ints cap)) (b/s-out k (b/r "g")))))
+
+  ;; Step pushing "range" to bad when core(f, bufs, ints, cap) is refused with a RangeError, else f.
+  (def- refuse ((f str) (bufs (list any)) (ints (list any)) (cap i64)) -> any
+    (b/s-sync (list (b/s-try "z" (list "st" "core") (core-args f bufs ints cap))
+                    (b/s-push "bad" (b/jcond (range-p "z") "range" f)))))
+
+  ;; Values that are not a positive i32, each of which every size argument must refuse.
+  (def- bad-sizes () -> (list any)
+    (list 0 -1 1.5 2147483648 4294967298 (b/jnan) (b/jn) (b/jundef) "2" (b/jt)))
+
+  ;; Pixel, JPEG segment, and XMP goldens through studio_core.wasm.
+  (def golden-steps () -> (list any)
+    (let ((jpg (bytes-x (list 255 216 255 217)))
+          (san (lambda ((k str) (xs (list any)) (mx i64)) -> any (gold k "sc_sanitize_xmp" (list (bytes-x xs)) (list mx) 64))))
+      (list (gold "exif" "sc_inject_jpeg_exif" (list jpg) (list 6) 40)
+            (gold "xmp" "sc_inject_jpeg_xmp" (list jpg (b/utf8 "<x/>")) nil 41)
+            (gold "gray" "sc_to_rgba8" (list (bytes-x (list 10 20 30 40))) (list 2 2 1) 16)
+            (gold "rgb" "sc_to_rgba8" (list (bytes-x (list 255 0 0 0 255 0 0 0 255 128 64 32))) (list 2 2 2) 16)
+            (gold "rgba" "sc_to_rgba8" (list (bytes-x (list 1 2 3 4 5 6 7 8))) (list 1 2 3) 8)
+            (gold "strip" "sc_rgba_to_rgb8" (list (bytes-x (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))) (list 2 2) 12)
+            (gold "nv21-mix" "sc_rgba_to_nv21" (list (bytes-x (append (list 255 255 255 255 0 0 0 255 0 0 255 255)
+                                                                (list 0 255 0 255 10 20 30 255 200 100 50 255)
+                                                                (list 90 0 160 0 255 255 0 0 1 2 3 0)))) (list 3 3) 17)
+            (gold "nv21" "sc_rgba_to_nv21" (list (bytes-x (repeat-px (list 255 0 0 200) 9 nil))) (list 3 3) 17)
+            (st "g2" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 2)) 110592))
+            (st "n1" "core" (list "sc_rgba_to_nv21" (b/jlist (list (b/r "g2"))) (b/jlist (list 192 144)) 41472))
+            (st "n2" "core" (list "sc_rgba_to_nv21" (b/jlist (list (b/jslice (b/r "g2") 0 109252))) (b/jlist (list 191 143))
+                                  41137))
+            (st "n3" "core" (list "sc_rgba_to_rgb8" (b/jlist (list (b/r "g2"))) (b/jlist (list 192 144)) 82944))
+            (b/s-out "convert-px" (b/jlist (list (b/sha256-of (b/r "n1")) (b/sha256-of (b/r "n2")) (b/sha256-of (b/r "n3")))))
+            (gold "exif-min" "sc_inject_jpeg_exif" (list (bytes-x (list 255 216))) (list 6) 38)
+            (gold "xmp-min" "sc_inject_jpeg_xmp" (list (bytes-x (list 255 216)) (b/u8 0)) nil 35)
+            (gold "alpha-none" "sc_preserve_alpha" (list (b/u8 0) (b/u8 0)) nil 0)
+            (st "wide" "core" (list "sc_to_rgba8" (b/jlist (list (b/u8 16384))) (b/jlist (list 16384 1 1)) 65536))
+            (st "tall" "core" (list "sc_to_rgba8" (b/jlist (list (b/u8 16384))) (b/jlist (list 1 16384 1)) 65536))
+            (b/s-out "max-side" (b/jlist (list (b/jlen (b/r "wide")) (b/jlen (b/r "tall")))))
+            (gold "alpha" "sc_preserve_alpha" (list (bytes-x (list 10 20 30 255 1 2 3 255))
+                                                    (bytes-x (list 99 88 77 42 0 0 0 7))) nil 0)
+            (san "san-ctrl" (list 0 32 60 120 47 62 7 32) 512) (san "san-cut" (list 97 98 99 100 101 102) 4)
+            (san "san-ws" (list 194 160 239 187 191 32 226 128 168) 512)
+            (san "san-emoji" (list 240 159 152 128 65 66) 2)
+            (san "san-fit" (list 97 98 99 100) 4) (san "san-utf8" (list 97 195 169 226 130 172 98 99) 3)
+            (gold "json-max" "sc_json" (list (b/utf8 (b/jcat (list "{\"n\":1}" (b/rep " " 65529))))) (list 0) 64)
+            (gold "exif-1" "sc_inject_jpeg_exif" (list jpg) (list 1) 40)
+            (gold "exif-8" "sc_inject_jpeg_exif" (list jpg) (list 8) 40)
+            (gold "xmp-max" "sc_inject_jpeg_xmp" (list jpg (b/u8 65504)) nil 65541)
+            (b/s-out "san-texts" (b/jmap-arr (b/jparse "[null,7,\"\",\"\\u0000  <x:xmpmeta/>\\u0007 \",\"\\u00a0\",\"\\t\\n\\r a \\r\\n\\t\"]") "x"
+                                   (b/jinvoke (b/r "st") "sanitizeXmpPreview" (b/jlist (list (b/r "x"))))))
+            (b/s-out "san-ws-each" (b/jmap-arr (b/jlist (trim-set)) "c" (sanitized-with "c" "a")))
+            (b/s-out "san-not-ws" (b/jmap-arr (b/jlist (trim-neighbors)) "c"
+                                     (b/jeq (sanitized-with "c" "a") (b/jcat (list (chr-of "c") "a" (chr-of "c"))))))
+            (b/s-out "san-cuts" (b/jlist (list (cut-at "\"\\ud83d\\ude00AB\"" 1) (cut-at "\"\\u0800bc\"" 1)
+                                               (cut-at "\"\\u00e9\\u20acx\"" 2)
+                                               (b/jlen (b/jinvoke (b/r "st") "sanitizeXmpPreview"
+                                                         (b/jlist (list (b/rep (b/jparse "\"\\ud83d\\ude00\"") 50) 40)))))))
+            (b/s-let "cc" (b/jvec))
+            (b/s-for "c" 0 128 (list (b/s-push "cc" (b/jlen (b/jinvoke (b/r "st") "sanitizeXmpPreview"
+                                                                (b/jlist (list (b/jcat (list "a" (chr-of "c") "b")))))))))
+            (b/s-out "san-ctl" (b/r "cc"))
+            (st "s1" "sanitizeXmpPreview" (list (b/rep "x" 1048576))) (b/s-out "san-1m" (b/jlen (b/r "s1")))
+            (st "s2" "sanitizeXmpPreview" (list "abc" 65536)) (b/s-out "san-wide" (b/r "s2"))
+            (st "sn" "sanitizeXmpPreview" (list (b/jn))) (b/s-out "san-null" (b/r "sn"))
+            (st "se" "sanitizeXmpPreview" (list (b/jparse "\"\\ud83d\\ude00AB\"") 2)) (b/s-out "san-js" (b/r "se"))
+            (st "sh" "safeXmpPreview" (list (b/jmap (list (cons "totalBytes" 1) (cons "xmpText" (b/rep "x" 1048577))))))
+            (b/s-out "san-huge" (b/r "sh")))))
+
+  ;; Every code point that String.prototype.trim removes, except the ASCII ones.
+  (def- trim-set () -> (list any)
+    (list 160 5760 8192 8193 8194 8195 8196 8197 8198 8199 8200 8201 8202 8232 8233 8239 8287 12288 65279))
+
+  ;; Code points next to the trimmed ones, which stay.
+  (def- trim-neighbors () -> (list any)
+    (list 159 161 224 4096 5759 5761 5776 6158 8191 8203 8223 8224 8231 8234 8238 8240 8286 8288 12287
+          12289 20223 57344 61695 65278 65280))
+
+  ;; Expression: sanitized preview of JSON string text x cut to mx characters.
+  (def- cut-at ((x str) (mx i64)) -> any
+    (b/jinvoke (b/r "st") "sanitizeXmpPreview" (b/jlist (list (b/jparse x) mx))))
+
+  ;; Expression: one-character string of code point variable c.
+  (def- chr-of ((c str)) -> any
+    (b/jinvoke (b/r "String") "fromCodePoint" (b/jlist (list (b/r c)))))
+
+  ;; Expression: sanitized preview of text x between two characters of code point variable c.
+  (def- sanitized-with ((c str) (x str)) -> any
+    (b/jinvoke (b/r "st") "sanitizeXmpPreview" (b/jlist (list (b/jcat (list (chr-of c) x (chr-of c)))))))
+
+  ;; Arguments and buffers studio_core.wasm or its bridge must refuse with a RangeError. An array hole is refused like any
+  ;; other bad element, and an element that changes after its first read reaches Wasm with the value that was checked.
+  (def refusal-steps () -> (list any)
+    (let ((jpg (bytes-x (list 255 216 255 217))) (px4 (bytes-x (list 1 2 3 4))) (px16 (b/u8 16)))
+      (list (b/s-let "bad" (b/jvec))
+            (refuse "sc_inject_jpeg_exif" (list (bytes-x (list 0 1))) (list 6) 38)
+            (refuse "sc_inject_jpeg_exif" (list jpg) (list 9) 40) (refuse "sc_inject_jpeg_exif" (list jpg) (list 0) 40)
+            (refuse "sc_inject_jpeg_exif" (list jpg) (list 4294967302) 40)
+            (refuse "sc_inject_jpeg_exif" (list jpg) (list 6.5) 40) (refuse "sc_inject_jpeg_exif" (list jpg) (list "6") 40)
+            (refuse "sc_inject_jpeg_exif" (list jpg) (list 6) 39)
+            (refuse "sc_inject_jpeg_xmp" (list (bytes-x (list 0 1)) px4) nil 64)
+            (refuse "sc_inject_jpeg_xmp" (list jpg (b/u8 65505)) nil 70000)
+            (refuse "sc_to_rgba8" (list px16) (list 2 2 99) 16) (refuse "sc_to_rgba8" (list px4) (list 2 2 3) 16)
+            (refuse "sc_rgba_to_rgb8" (list px4) (list 2 2) 12) (refuse "sc_rgba_to_nv21" (list px4) (list 2 2) 8)
+            (refuse "sc_rgba_to_nv21" (list px16) (list 0 2) 8) (refuse "sc_preserve_alpha" (list px16 px4) nil 0)
+            (refuse "sc_preserve_alpha" (list (b/u8 6) px16) nil 0) (refuse "sc_gen_sample_rgba" nil (list 3) 110592)
+            (refuse "sc_gen_sample_rgba" nil (list -1) 110592) (refuse "sc_gen_sample_rgba" nil (list 9) 110592)
+            (refuse "sc_gen_sample_rgba" nil (list 0) 98303) (refuse "sc_gen_sample_rgba" nil (list 1) 102399)
+            (refuse "sc_gen_sample_rgba" nil (list 2) 110591) (refuse "sc_sanitize_xmp" (list px4) (list 0) 64)
+            (refuse "sc_sanitize_xmp" (list px4) (list 65537) 64) (refuse "sc_sanitize_xmp" (list (b/utf8 "abcd")) (list 9) 3)
+            (refuse "sc_to_rgba8" (list px16) (list 2 2 3) 15) (refuse "sc_to_rgba8" (list px4) (list 2 2 2) 16)
+            (refuse "sc_to_rgba8" (list (b/u8 3)) (list 2 2 1) 16) (refuse "sc_to_rgba8" (list px16) (list 2 2 0) 16)
+            (refuse "sc_rgba_to_rgb8" (list px16) (list 2 2) 11) (refuse "sc_rgba_to_nv21" (list px16) (list 2 2) 5)
+            (refuse "sc_inject_jpeg_exif" (list (bytes-x (list 255 0))) (list 6) 38)
+            (refuse "sc_inject_jpeg_exif" (list (bytes-x (list 255))) (list 6) 37)
+            (refuse "sc_inject_jpeg_exif" (list (bytes-x (list 0 216))) (list 6) 38)
+            (refuse "sc_inject_jpeg_xmp" (list (bytes-x (list 0 216)) px4) nil 64)
+            (refuse "sc_to_rgba8" (list (b/u8 16385)) (list 16385 1 1) 65540)
+            (refuse "sc_to_rgba8" (list (b/u8 16385)) (list 1 16385 1) 65540)
+            (refuse "sc_inject_jpeg_xmp" (list (bytes-x (list 255 0)) px4) nil 64)
+            (refuse "sc_inject_jpeg_xmp" (list jpg px4) nil 40)
+            (refuse "sc_json" (list px16) (list 0) 4096) (refuse "sc_json" (list (b/utf8 "{}")) (list 5) 4096)
+            (refuse "sc_json" (list (b/utf8 "{}")) (list -1) 4096) (refuse "sc_json" (list (b/utf8 "{\"n\":1}")) (list 0) 8)
+            (refuse "sc_json" (list (b/utf8 (b/jcat (list "{\"n\":1}" (b/rep " " 65530))))) (list 0) 64)
+            (refuse "sc_gen_sample_rgba" nil (list 0) 0) (refuse "sc_abi_version" nil nil 0) (b/s-out "bad" (b/r "bad"))
+            (errs "bad-caps" "core"
+              (argss-of (lambda ((v any)) -> (list any) (list "sc_preserve_alpha" (b/jlist (list (b/u8 8) (b/u8 8))) (b/jvec) v))
+                        (list 0 -4 1.5 2147483648 (b/jnan) (b/jn) (b/jf) (b/jt) "" "8") nil))
+            (errs "bad-type" "core" (list (list "sc_json" (b/jlist (list "text")) (b/jlist (list 0)) 64)
+                                          (list "sc_json" (b/jlist (list (b/jn))) (b/jlist (list 0)) 64)))
+            (b/s-let "hole" (b/jconstruct (b/r "Array") (b/jlist (list 1))))
+            (errs "sparse" "core" (list (list "sc_gen_sample_rgba" (b/jvec) (b/r "hole") 98304)
+                                        (list "sc_json" (b/r "hole") (b/jlist (list 0)) 64)))
+            (b/s-let "reads" (b/jvec)) (b/s-let "live" (b/jlist (list 0)))
+            (b/s-ignore (b/jinvoke (b/r "Object") "defineProperty"
+                          (b/jlist (list (b/r "live") 0
+                                         (b/jmap (list (cons "get" (b/jfn nil (list (b/s-push "reads" 1))
+                                                                     (b/jcond (b/jeq (b/jlen (b/r "reads")) 1) 0 4294967297)))))))))
+            (st "sn" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/r "live") 102400))
+            (b/s-out "snapshot" (b/jlist (list (b/jlen (b/r "sn")) (b/jlen (b/r "reads"))))))))
+
+  ;; Arguments the exported helpers must refuse before any fast path, by error name, and the ones they must accept.
+  (def argument-steps () -> (list any)
+    (let ((px (b/u8 16)) (r (b/r "rgba")))
+      (list (b/s-let "rgba" px)
+            (st "same" "toRgba8" (list (frame-x r 2 2 3))) (st "same2" "applyCameraPreset" (list (b/jn) r 2 2 0))
+            (st "g1" "toRgba8" (list (frame-x (bytes-x (list 9)) 1 1 1)))
+            (st "g4" "toRgba8" (list (frame-x (bytes-x (list 1 2 3 4)) 2 2 1)))
+            (st "g12" "toRgba8" (list (frame-x (bytes-x (list 1 2 3 4 5 6 7 8 9 10 11 12)) 2 2 2)))
+            (st "g1p" "applyCameraPreset" (list (b/jn) (bytes-x (list 1 2 3 4)) 1 1 0))
+            (b/s-out "widened" (b/jlist (list (b/r "g1") (b/r "g4") (b/r "g12") (b/r "g1p"))))
+            (b/s-out "same" (b/jlist (list (b/jeq (b/r "same") r) (b/jeq (b/r "same2") r))))
+            (errs "arg-frame" "toRgba8" (list (list (b/jn)) (list 5) (list (b/jundef)) (list (frame-x "0123456789abcdef" 2 2 3))
+                                              (list (frame-x (b/jmap (list (cons "byteLength" 16))) 2 2 3))
+                                              (list (frame-x (b/i16 (b/jlist (list 1 2 3 4 5 6 7 8))) 2 2 3))
+                                              (list (frame-x (b/jn) 2 2 1))))
+            (errs "arg-short" "toRgba8" (list (list (frame-x (b/u8 15) 2 2 3)) (list (frame-x (b/u8 11) 2 2 2))
+                                              (list (frame-x (b/u8 3) 2 2 1))
+                                              (list (frame-x px 2 2 0)) (list (frame-x px 2 2 4)) (list (frame-x px 2 2 99))
+                                              (list (frame-x px 2 2 "3"))
+                                              (list (frame-x px 2 2 (b/jundef))) (list (frame-x px -2 -2 3))))
+            (errs "arg-w" "toRgba8" (argss-of (lambda ((v any)) -> (list any) (list (frame-x px v 2 3))) (bad-sizes) nil))
+            (errs "arg-h" "toRgba8" (argss-of (lambda ((v any)) -> (list any) (list (frame-x px 2 v 3))) (bad-sizes) nil))
+            (errs "arg-w1" "toRgba8" (argss-of (lambda ((v any)) -> (list any) (list (frame-x px v 2 1))) (bad-sizes) nil))
+            (errs "pre-w" "applyCameraPreset" (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r v 2 0)) (bad-sizes) nil))
+            (errs "pre-h" "applyCameraPreset" (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r 2 v 0)) (bad-sizes) nil))
+            (errs "pre-short" "applyCameraPreset" (list (list (b/jn) (b/u8 15) 2 2 0) (list (b/jn) (b/u8 4) 2 2 1)))
+            (errs "pre-type" "applyCameraPreset" (list (list (b/jn) "0123456789abcdef" 2 2 0) (list (b/jn) (b/jn) 2 2 0)
+                                                       (list (b/jn) (b/jlist (list 1 2 3 4)) 1 1 1)))
+            (errs "pre-id" "applyCameraPreset"
+              (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r 2 2 v))
+                        (list -1 6 1.5 4294967296 "1" "0" (b/jnan) (b/jn) (b/jundef) (b/jf) (b/jsym "bad")) nil))
+            (errs "enc-w" "encodeRgbaFrame" (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r v 2 4 80)) (bad-sizes) nil))
+            (errs "enc-in" "encodeRgbaFrame" (list (list (b/jn) (b/u8 15) 2 2 3 80) (list (b/jn) "0123456789abcdef" 2 2 4 80)))
+            (errs "san-max" "sanitizeXmpPreview" (argss-of (lambda ((v any)) -> (list any) (list "abc" v))
+                                                   (list 0 -1 2.5 65537 4294967297 (b/jnan) (b/jn) "2" (b/bi 2)) nil))
+            (b/s-out "fmt-odd" (b/jmap-arr (b/jlist (list (b/jnan) (b/jinf 1) (b/jinf -1) (b/jundef) (b/jn) "5" (b/bi 5) (b/jt)
+                                                          (b/jlist (list 5)) (b/jconstruct (b/r "Number") (b/jlist (list 5)))))
+                                           "x"
+                                 (b/jinvoke (b/r "st") "fmtBytes" (b/jlist (list (b/r "x")))))))))
+
+  ;; Raw exports with overlapping or null spans: each must return a negative code and leave memory (0, 1, 2, ... after the
+  ;; JPEG markers) untouched.
+  (def raw-steps () -> (list any)
+    (let ((raw (lambda ((f str) (args (list any))) -> any
+                 (b/s-sync (list (b/s-call "rc" (list "e" f) args) (b/s-push "raw" (b/r "rc"))))))
+          (p (b/r "p")))
+      (list (b/s-let "e" (io "e")) (b/s-let "raw" (b/jvec)) (b/s-call "p" (list "e" "alien_wasm_alloc") (list 256))
+            (b/s-new "mem" "Uint8Array" (list (ref (list "e" "memory" "buffer")) p 256))
+            (b/s-for "i" 0 256 (list (b/s-set "mem" (b/r "i") (b/r "i"))))
+            (b/s-call0 (list "mem" "set") (list (b/jlist (list 255 216 255 217))))
+            (raw "sc_inject_jpeg_exif" (list p 4 6 p 64)) (raw "sc_inject_jpeg_xmp" (list p 4 (b/jadd p 8) 4 (b/jadd p 8) 64))
+            (raw "sc_to_rgba8" (list p 4 2 2 1 p 16)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 p 12))
+            (raw "sc_rgba_to_nv21" (list p 16 2 2 p 8)) (raw "sc_preserve_alpha" (list (b/jadd p 4) 8 p 8))
+            (raw "sc_preserve_alpha" (list (b/jadd p 8) 8 p 16)) (raw "sc_inject_jpeg_exif" (list 0 4 6 p 64))
+            (raw "sc_to_rgba8" (list 0 4 2 2 1 p 16)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 0 12))
+            (raw "sc_rgba_to_nv21" (list p 16 2 2 0 8)) (raw "sc_preserve_alpha" (list 0 4 p 4))
+            (raw "sc_gen_sample_rgba" (list 0 0 98304)) (raw "sc_sanitize_xmp" (list 0 4 8 p 64))
+            (raw "sc_json" (list 0 4 0 p 64)) (raw "sc_inject_jpeg_xmp" (list 0 4 p 4 p 64))
+            (raw "sc_inject_jpeg_xmp" (list p 4 0 4 p 64))
+            (raw "sc_inject_jpeg_exif" (list p 4 6 0 64)) (raw "sc_gen_sample_rgba" (list 9 p 256))
+            (raw "sc_rgba_to_nv21" (list (b/jadd p 8) 16 2 2 p 9)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 (b/jadd p 15) 12))
+            (raw "sc_rgba_to_rgb8" (list p 15 2 2 (b/jadd p 16) 12)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 (b/jadd p 16) 11))
+            (raw "sc_rgba_to_nv21" (list p 15 2 2 (b/jadd p 16) 6)) (raw "sc_rgba_to_nv21" (list p 16 2 2 (b/jadd p 16) 5))
+            (raw "sc_to_rgba8" (list p 15 2 2 3 (b/jadd p 16) 16)) (raw "sc_to_rgba8" (list p 16 2 2 3 (b/jadd p 16) 15))
+            (b/s-out "raw" (b/r "raw")) (b/s-out "raw-kept" (b/jslice (b/r "mem") 0 20))
+            (raw "sc_preserve_alpha" (list p 8 p 8)) (raw "sc_preserve_alpha" (list p 0 (b/jadd p 4) 0))
+            (raw "sc_preserve_alpha" (list p 8 (b/jadd p 8) 8)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 (b/jadd p 16) 12))
+            (raw "sc_preserve_alpha" (list (b/jadd p 8) 8 p 8))
+            (raw "sc_rgba_to_nv21" (list p 16 2 2 (b/jadd p 16) 6)) (b/s-out "raw-ok" (b/jslice (b/r "raw") 27 33))
+            (b/s-call0 (list "e" "alien_wasm_free") (list p 256)))))
+
+  ;; Step: call fmtBytes(1536) with fault k set to v, then again, and push [first text or error, second text, instances made].
+  (def- faulted ((k str) (v any)) -> any
+    (b/s-sync
+      (list (b/s-let "m0" (b/jlen (io "insts"))) (b/s-set (list "io") k v) (b/s-try "z" (list "st" "fmtBytes") (list 1536))
+            (st "zz" "fmtBytes" (list 1536))
+            (b/s-push "faults" (b/jlist (list (b/jcond (ref (list "z" "ok")) (ref (list "z" "v")) (ref (list "z" "err")))
+                                              (b/r "zz")
+                                              (b/jsub (b/jlen (io "insts")) (b/r "m0"))))))))
+
+  ;; Injected faults: a trap in the call or in a free replaces the instance, a bad pointer only fails the call, and a trap
+  ;; whose replacement cannot start leaves the core uninitialized until initStudioCore runs again.
+  (def fault-steps () -> (list any)
+    (list (b/s-let "faults" (b/jvec)) (faulted "trap" 0) (faulted "trapFree" (b/jt)) (faulted "force" 0)
+          (faulted "force" (b/jsub (ref (list "io" "e" "memory" "buffer" "byteLength")) 4))
+          (b/s-out "faults" (b/r "faults")) (b/s-set (list "io") "trapFree" (b/jt))
+          (errs "fault-refused" "core" (list (list "sc_json" (b/jlist (list (b/utf8 "[]"))) (b/jlist (list 0)) 64)))
+          (b/s-set (list "io") "trap" 0) (b/s-set (list "io") "noInst" (b/jt)) (b/s-try "t1" (list "st" "fmtBytes") (list 1))
+          (b/s-try "t2" (list "st" "fmtBytes") (list 1)) (st "t3" "initStudioCore" (list (b/r "cm")))
+          (st "t4" "fmtBytes" (list 1))
+          (b/s-out "fault-dead" (b/jlist (list (ref (list "t1" "err")) (ref (list "t2" "err")) (b/r "t3") (b/r "t4"))))))
+
+  ;; Expression: [live spans, frees after the trap, unmatched frees] of every studio_core instance made so far.
+  (def inst-report () -> any
+    (b/jmap-arr (io "insts") "x"
+      (b/jlist (list (b/jlen (b/jkeys (ref (list "x" "spans")))) (ref (list "x" "late")) (ref (list "x" "bad"))))))
+
+  ;; Check the goldens, refusals, raw ABI codes, fault recovery, and allocation balance: an instance that trapped keeps the
+  ;; two spans of its last call and is never freed again, and the final one holds nothing.
+  (def check-core ((o any)) -> bool
+    (eq-outs o
+      (list
+        (cons "uninit" "\"studio_core.wasm not initialized\"")
+        (cons "exif" "[255,216,255,225,0,34,69,120,105,102,0,0,73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0,255,217]")
+        (cons "xmp" (cat "[255,216,255,225,0,35,104,116,116,112,58,47,47,110,115,46,97,100,111,98,101,46,99,111,109,47,120,97,112,"
+                         "47,49,46,48,47,0,60,120,47,62,255,217]"))
+        (cons "gray" "[10,10,10,255,20,20,20,255,30,30,30,255,40,40,40,255]")
+        (cons "rgb" "[255,0,0,255,0,255,0,255,0,0,255,255,128,64,32,255]") (cons "strip" "[1,2,3,5,6,7,9,10,11,13,14,15]")
+        (cons "rgba" "[1,2,3,4,5,6,7,8]") (cons "nv21-mix" "[235,16,41,144,32,123,55,210,18,103,111,143,166,151,100,127,129]")
+        (cons "nv21" "[82,82,82,82,82,82,82,82,82,240,90,240,90,240,90,240,90]") (cons "alpha" "[10,20,30,42,1,2,3,7]")
+        (cons "san-ctrl" "[60,120,47,62]") (cons "san-cut" "[97,98,99,100,46,46,46]") (cons "san-ws" "[78,111,110,101]")
+        (cons "san-emoji" "[240,159,152,128,65,46,46,46]") (cons "san-null" "\"None\"") (cons "san-js" "\"\\ud83d\\ude00A...\"")
+        (cons "san-huge" "\"Preview unavailable\"") (cons "san-1m" "515") (cons "san-wide" "\"abc\"")
+        (cons "san-fit" "[97,98,99,100]") (cons "san-utf8" "[97,195,169,226,130,172,46,46,46]")
+        (cons "san-texts" "[\"None\",\"None\",\"None\",\"<x:xmpmeta/>\",\"None\",\"a\"]")
+        (cons "san-ws-each" (copies 19 "\"a\"" nil))
+        (cons "san-not-ws" (copies 25 "true" nil)) (cons "san-ctl" (ctl-lens 127 nil))
+        (cons "json-max" (byte-json "{\"s\":\"1 B\"}"))
+        (cons "san-cuts" "[\"\\ud83d\\ude00...\",\"\\u0800...\",\"\\u00e9\\u20ac...\",83]") (cons "alpha-none" "[]")
+        (cons "exif-min" "[255,216,255,225,0,34,69,120,105,102,0,0,73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0]")
+        (cons "xmp-min" "[255,216,255,225,0,31,104,116,116,112,58,47,47,110,115,46,97,100,111,98,101,46,99,111,109,47,120,97,112,47,49,46,48,47,0]")
+        (cons "max-side" "[65536,65536]")
+        (cons "convert-px" (cat "[\"2145dfc5de6ea5b1024480b956c025f749501465cd51678cd76e65905452d06b\","
+                                "\"5c20eefbf2fc9556aa3cc92c6c5afca51b5edcabe19834c8346246c99e06eae8\","
+                                "\"282f727aa2a5b5e6166614d80466c08f1340b522337fa6f412f16a283b7c2e73\"]"))
+        (cons "bad" (copies 46 "\"range\"" nil)) (cons "bad-caps" (copies 10 "\"RangeError\"" nil))
+        (cons "bad-type" (copies 2 "\"TypeError\"" nil)) (cons "sparse" "[\"RangeError\",\"TypeError\"]")
+        (cons "snapshot" "[98304,1]")
+        (cons "raw" "[-3,-3,-2,-2,-2,-3,-3,-1,-2,-2,-2,-1,-2,-2,-1,-1,-2,-3,-1,-2,-2,-2,-2,-2,-2,-2,-2]")
+        (cons "raw-kept" "[255,216,255,217,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]") (cons "raw-ok" "[8,0,8,12,8,6]")
+        (cons "faults" (cat "[[\"injected trap\",\"1.5 KiB\",1],[\"injected free trap\",\"1.5 KiB\",1],"
+                            "[\"sc_json: alien_wasm_alloc(10) returned null\",\"1.5 KiB\",0],"
+                            "[\"sc_json: span exceeds linear memory\",\"1.5 KiB\",0]]"))
+        (cons "fault-refused" "[\"RangeError\"]")
+        (cons "fault-dead" "[\"injected trap\",\"studio_core.wasm not initialized\",true,\"1 B\"]")
+        (cons "insts" "[[2,0,0],[2,0,0],[2,0,0],[2,0,0],[0,0,0]]")))
+    (check-arguments o)
+    (chk (and (s/starts-with (out o "exif-1") "[255,216,255,225,0,34,")
+              (s/contains (out o "exif-1") ",0,0,0,1,0,0,0,0,0,0,0,255,217]")
+              (s/contains (out o "exif-8") ",0,0,0,8,0,0,0,0,0,0,0,255,217]") (fx= (len (get o "xmp-max")) 65541))
+         "EXIF orientation 1 and 8 or 65,504-byte XMP segment"))
+
+  ;; Check the error names of refused helper arguments and the accepted ones.
+  (def- check-arguments ((o any)) -> bool
+    (let ((all (lambda ((n i64) (name str)) -> str (copies n (cat "\"" name "\"") nil))))
+      (eq-outs o
+        (list (cons "widened" (cat "[[9,9,9,255],[1,1,1,255,2,2,2,255,3,3,3,255,4,4,4,255],"
+                                   "[1,2,3,255,4,5,6,255,7,8,9,255,10,11,12,255],[1,2,3,4]]"))
+              (cons "same" "[true,true]") (cons "arg-frame" (all 7 "TypeError")) (cons "arg-short" (all 9 "RangeError"))
+              (cons "arg-w" (all 10 "RangeError")) (cons "arg-h" (all 10 "RangeError")) (cons "arg-w1" (all 10 "RangeError"))
+              (cons "pre-w" (all 10 "RangeError")) (cons "pre-h" (all 10 "RangeError")) (cons "pre-short" (all 2 "RangeError"))
+              (cons "pre-type" (all 3 "TypeError")) (cons "pre-id" (all 11 "RangeError")) (cons "enc-w" (all 10 "RangeError"))
+              (cons "enc-in" "[\"RangeError\",\"TypeError\"]") (cons "san-max" (all 9 "RangeError"))
+              (cons "fmt-odd" (all 10 "0 B"))))))
+
+  ;; JSON array of the preview lengths of "a" + c + "b" for code points c = 0..i: a control character other than tab, line
+  ;; feed, and carriage return is removed.
+  (def- ctl-lens ((i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (cat "[" (string-join acc ",") "]")
+      (ctl-lens (fx- i 1) (cons (if (and (or (fx< i 32) (fx= i 127)) (not (or (fx= i 9) (fx= i 10) (fx= i 13)))) "2" "3") acc))))
+
+  ;; JSON array of the bytes of x.
+  (def- byte-json ((x str)) -> str
+    (cat "[" (string-join (byte-strs x (fx- (len x) 1) nil) ",") "]"))
+
+  ;; Decimal texts of bytes x[0..i], in front of acc.
+  (def- byte-strs ((x str) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (byte-strs x (fx- i 1) (cons (str (byte x i)) acc)))))
