@@ -1,0 +1,26 @@
+;;; tests/ml/ffi/cuda_leaves/nccl_host_drivers/nccl_host_driver.aln
+;;; Checks the NCCL, one-shot, host-reduction and 8-GPU leaves inside the production runtime (ext/ml/alien_ml_rt.c), which the suite
+;;; compiles with trapping UBSan: a trap or a failed check ends the process with a status other than 0.
+;;; Usage: nccl_host_driver <bridge table> <seconds a hanging fuzz round may take>
+
+(import bridge_access)
+(import collective_checks)
+(import leaf_checks :only (check-leaves!))
+(import leaf_fuzz)
+(import moe_exec_checks)
+(import nccl_host_kit)
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (let ((av (sys-argv)))
+    (if (= (length av) 3) nil (error "usage: nccl_host_driver <bridge table> <seconds>"))
+    (bridge-load! (nth 1 av))
+    (cells-open!)
+    (check-collectives!)
+    (check-leaves!)
+    (check-moe-exec!)
+    (let ((leaves (fuzz-leaves! (int (nth 2 av)))))
+      (print (cat "W3C_UBSAN_HOST_OK " (wants) " fuzzed=" (str leaves))))
+    (cells-close!)
+    (bridge-unload!)
+    0))

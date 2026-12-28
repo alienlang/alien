@@ -1,20 +1,45 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w3c_nccl_oneshot_8gpu_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, bit-exact parity, adversarial edge-case, nm -u / .so symbol-leak,
-;;; and trapping UBSan host-integration suite for Wave 3 Lane C freestanding Typed Alien-S leaves:
+;;; and host-integration suite for Wave 3 Lane C freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_core_mods/rt_dist_hostred_8gpu_leaves.aln (hr_as_*, s8_as_*)
 ;;;   - ext/ml/kernels/rt_core_mods/rt_dist_oneshot_leaves.aln      (os_as_*)
 ;;;   - ext/ml/kernels/rt_tail_mods/rt_nccl_p2p_leaves.aln (p2p_as_*)
+;;; The host driver is Alien (nccl_host_drivers/); it reaches private state of the production runtime, whose C is built with trapping
+;;; UBSan, by name through tests/ml/w31_pure_drivers/. UBSan does not instrument Alien code, so Memcheck runs the driver too.
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
 (import str :as s)
 (import ml.runtime_build :as rb)
+(import valgrind_support :as vgs)
 (import ml_ffi_test_helpers :only (find-tool))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w3c_nccl_oneshot_8gpu_fs_test FAIL: " msg))))
+
+;; Native --target of this host; an unknown host is an error.
+(def- host-target! () -> str !exec
+  (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond ((equal host "Linux x86_64") "x86-64-linux")
+          ((equal host "Linux aarch64") "aarch64-linux")
+          ((equal host "Darwin arm64") "aarch64-apple-darwin")
+          (t (error (cat "m18_w3c_nccl_oneshot_8gpu_fs_test: no native target for host '" host "'"))))))
+
+;; Runs a build step and returns its stdout.
+(def- build! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv ""))) (chk! (cat what " failed: " (at r 1) (at r 2)) (fx= (at r 0) 0)) (at r 1)))
+
+;; Directory of the host driver, and of the bridge to C state.
+(def- host-dir () -> str "tests/ml/ffi/cuda_leaves/nccl_host_drivers")
+(def- bridge-dir () -> str "tests/ml/w31_pure_drivers")
+
+;; Compiles Typed Alien-S file src into object obj for this host with flags.
+(def- build-als! ((src str) (obj str) (flags (list str))) -> str (!fs-ro !exec)
+  (build! (cat "compile " src)
+          (append (list (find-tool "alien") "--alien-s" "--target" (host-target!) "-O2" "--verify-ir") flags (list "--file" src "--out-obj" obj)))
+  obj)
 
 ;; Builds a freestanding Typed Alien-S leaf object and verifies nm -u is 100% empty.
 (def- build-and-audit-leaf! ((tmp str) (src str) (qdef str) (name str)) -> str (!io !fs !fs-ro !exec)
@@ -91,7 +116,7 @@
       (assert-all-linked! so (cdr syms) def-map))))
 
 ;; Audits one shared library for 0 exported W3C leaf symbols (and when check-linked is true, verifies every leaf
-;; symbol from all 3 member objects is linked into the private shared library first).
+;; symbol from all 3 member objects is linked into the private shared library first, and that the scan sees an export).
 (def- audit-one-so! ((nm str) (darwin-p bool) (so str) (leaf-syms (list str)) (check-linked bool)) -> bool (!io !fs-ro !exec)
   (let* ((_lk (if check-linked
                 (let* ((la (if darwin-p (list nm "-U" so) (list nm "--defined-only" so)))
@@ -104,6 +129,7 @@
          (r (sh/exec-cmd argv ""))
          (_rc (chk! (cat "nm exported symbol scan failed on " so ": " (at r 2)) (fx= (at r 0) 0)))
          (exp-map (lines-to-sym-map (s/split-lines (at r 1)) (map))))
+    (chk! (cat so " must export its probe") (or (not check-linked) (has exp-map (if darwin-p "_w3c_probe" "w3c_probe"))))
     (assert-none-exported! leaf-syms exp-map)
     (print (cat "[OK] " so " exports 0 of " (str (len leaf-syms)) " defined W3C leaf global symbols"))
     t))
@@ -125,12 +151,11 @@
          (_wb (chk! (cat "build w3c archive for private .so audit: " (at wb 2)) (fx= (at wb 0) 0)))
          (liba (sh/path-join adir "libml_w3c_leaves.a"))
          (hide (s/split-lines (s/trim (read-file (cat liba ".hide")))))
-         (stub-c (sh/path-join adir "stub.c"))
+         (probe-o (build-als! (sh/path-join (host-dir) "export_probe.als") (sh/path-join adir "export_probe.o")
+                              (list "--allow-extern-leaf" "hr_as_chunk,os_as_align_sz,p2p_as_align_up_256")))
          (priv-so (sh/path-join adir (if darwin-p "libw3c_audit.dylib" "libw3c_audit.so")))
-         (_ws (write-file stub-c
-                          "extern long hr_as_chunk(long); extern long os_as_align_sz(long,long); extern long p2p_as_align_up_256(long);\n__attribute__((visibility(\"default\"))) long w3c_probe(void){return (long)(hr_as_chunk(65536)>0)+(long)(os_as_align_sz(100,64)==128)+(long)(p2p_as_align_up_256(1)==256);}\n"))
          (force-a (if darwin-p (list (cat "-Wl,-force_load," liba)) (list "-Wl,--whole-archive" liba "-Wl,--no-whole-archive")))
-         (lr (sh/exec-cmd (append (append cc (list "-std=c11" "-O1" "-fPIC" "-shared" "-fvisibility=hidden" stub-c))
+         (lr (sh/exec-cmd (append (append cc (list "-shared" probe-o))
                                   (append force-a (append hide (list "-o" priv-so)))) ""))
          (_lr (chk! (cat "build private w3c audit shared lib: " (at lr 2)) (fx= (at lr 0) 0)))
          (_p (audit-one-so! (str nm) darwin-p priv-so leaf-syms t))
@@ -140,10 +165,8 @@
     (if (fx> (len so) 0) (audit-one-so! (str nm) darwin-p so leaf-syms nil) t)))
 
 ;; Verifies compiling without -DALIEN_ML_HAVE_W3C_LEAVES fails closed with #error (zero silent stubs).
-(def- check-fail-closed-without-flag! ((cc (list str)) (tmp str)) -> bool (!io !fs !exec)
-  (let* ((csrc (sh/path-join tmp "w3c_no_flag.c"))
-         (obj (sh/path-join tmp "w3c_no_flag.o"))
-         (_w (write-file csrc "#include \"ext/ml/alien_ml_rt.c\"\n"))
+(def- check-fail-closed-without-flag! ((cc (list str)) (tmp str)) -> bool (!io !exec)
+  (let* ((obj (sh/path-join tmp "w3c_no_flag.o"))
          (r (sh/exec-cmd (append cc (list "-std=c11" "-I." "-Iext/ml"
                                "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
                                "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
@@ -156,7 +179,7 @@
                                "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                                "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"
                                "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES"
-                               "-c" csrc "-o" obj)) "")))
+                               "-c" "ext/ml/alien_ml_rt.c" "-o" obj)) "")))
     (chk! "build without -DALIEN_ML_HAVE_W3C_LEAVES must fail closed with #error"
           (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_W3C_LEAVES")))
     (print "[OK] Missing -DALIEN_ML_HAVE_W3C_LEAVES fails closed at compile time (#error)")
@@ -510,623 +533,78 @@
       "    (c-free r) (c-free pg) (c-free ids) t))")
     "\n"))
 
-;; C11 trapping UBSan host-integration & bit-exact parity harness across all 4 headers.
-(def- ubsan-harness-src () -> str
-  (string-join
-    (list
-      "#define main rt_daemon_main"
-      "#include \"ext/ml/alien_ml_rt.c\""
-      "/* Leaves that only other leaves call. The runtime headers no longer declare them. */"
-      "extern int64_t p2p_as_uid_is_zero(const uint8_t *, int64_t), p2p_as_dev_ranges_overlap(int64_t, int64_t, int64_t, int64_t), p2p_as_align_up_256(int64_t);"
-      "extern int64_t p2p_as_parse_wire_prec(const uint8_t *, int64_t), p2p_as_wait_slot_has(const uint8_t *, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t p2p_as_wait_slot_add(uint8_t *, int64_t, int64_t, int64_t, int64_t);"
-      "#undef main"
-      "#include <assert.h>"
-      "static uint16_t ref_bf16(uint32_t u) {"
-      "  if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);"
-      "  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);"
-      "}"
-      "static void w3c_seeded_fuzz(void);"
-      "static void w3c_p2p_parity(void);"
-      "static void w3c_moe_mock_test(void);"
-      "int main(void) {"
-      "  w3c_p2p_parity();"
-      "  /* 1. Bit-exact IEEE-754 RNE BF16 parity across 16,384 edge + PRNG bit patterns. */"
-      "  uint32_t rng = 0x9e3779b9u;"
-      "  for (int i = 0; i < 16384; ++i) {"
-      "    rng = rng * 1664525u + 1013904223u;"
-      "    uint32_t u = (i == 0) ? 0u : (i == 1) ? 0x80000000u : (i == 2) ? 0x3f808000u : (i == 3) ? 0x3f818000u :"
-      "                 (i == 4) ? 0x7f800001u : (i == 5) ? 0x7f800000u : (i == 6) ? 0xff800000u : rng;"
-      "    float f = 0.0f; memcpy(&f, &u, 4);"
-      "    assert(rt_hr_f2bf(f) == ref_bf16(u));"
-      "  }"
-      "  /* 2. Bit-exact FNV-1a parity against rt_fx_fnv. */"
-      "  uint8_t fbuf[257];"
-      "  for (size_t i = 0; i < sizeof(fbuf); ++i) fbuf[i] = (uint8_t)((i * 73u + 19u) & 255u);"
-      "  assert((uint64_t)os_as_fnv1a(fbuf, (int64_t)sizeof(fbuf), (int64_t)1469598103934665603ULL) =="
-      "         rt_fx_fnv(fbuf, sizeof(fbuf), 1469598103934665603ULL));"
-      "  /* 3. Bit-exact O(W log W) p2p_as_split_plan parity vs O(W^2) reference insertion sort at W=256. */"
-      "  int32_t kv[2 * 256];"
-      "  for (int i = 0; i < 256; ++i) {"
-      "    rng = rng * 1664525u + 1013904223u;"
-      "    kv[2 * i] = (int32_t)(rng & 3u);"
-      "    kv[2 * i + 1] = (int32_t)((rng >> 2) % 19u) - 9;"
-      "  }"
-      "  int32_t ref_m[256]; int ref_nm = 0;"
-      "  for (int i = 0; i < 256; ++i) if (kv[2 * i] == 2) {"
-      "    int pos = ref_nm++;"
-      "    while (pos > 0) {"
-      "      int pv = ref_m[pos - 1];"
-      "      if (kv[2 * pv + 1] < kv[2 * i + 1] || (kv[2 * pv + 1] == kv[2 * i + 1] && pv < i)) break;"
-      "      ref_m[pos] = pv; --pos;"
-      "    }"
-      "    ref_m[pos] = i;"
-      "  }"
-      "  RtP2pSplitBuf sbuf; memset(&sbuf, 0, sizeof(sbuf));"
-      "  int pr = ref_m[ref_nm / 2];"
-      "  assert(p2p_as_split_plan((const uint8_t *)kv, sizeof(kv), 256LL | ((int64_t)pr << 16), 2, (uint8_t *)&sbuf, sizeof(sbuf)) == 0);"
-      "  assert(sbuf.nm == ref_nm && sbuf.sub_rank == ref_nm / 2 && sbuf.leader_rank == ref_m[0]);"
-      "  for (int i = 0; i < ref_nm; ++i) assert(sbuf.members[i] == ref_m[i]);"
-      "  /* 4. Bit-exact MoE EP-N count planner + 144-span reorder & pack parity (W=8, E=128). */"
-      "  int32_t counts[8][RT_MOE_MAX_EXPERTS + RT_MOE_EP_FIELDS]; memset(counts, 0, sizeof(counts));"
-      "  int32_t hdr[5] = { 128, 64, 256, 2, (int32_t)DT_BF16 };"
-      "  for (int p = 0; p < 8; ++p) {"
-      "    memcpy(counts[p], hdr, sizeof(hdr));"
-      "    for (int e = 0; e < 128; ++e) counts[p][5 + e] = ((p * 7 + e * 3) & 3) + 1;"
-      "  }"
-      "  counts[0][5 + 48] += 10;"
-      "  RtS8MoePlanMeta pm = { 128, 64, 256, 2, (uint32_t)DT_BF16, 8, 3, 128 };"
-      "  int32_t offs[2 * 129]; memset(offs, 0, sizeof(offs));"
-      "  int64_t cap = s8_as_moe_plan_counts((const uint8_t *)counts, sizeof(counts), (const uint8_t *)&pm, sizeof(pm), (uint8_t *)offs, sizeof(offs));"
-      "  assert(cap == 50);"
-      "  RtS8MoeReorderIn rin; memset(&rin, 0, sizeof(rin));"
-      "  rin.a = (RtS8MoeSpanArgs){ 8, 0x100000, 0x200000, 48, 16, cap, 128, 1 };"
-      "  memcpy(rin.local_offsets, offs + 129, 16 * sizeof(int32_t));"
-      "  RtS8MoeReorderBuf rbuf; memset(&rbuf, 0, sizeof(rbuf));"
-      "  int64_t nr = s8_as_moe_reorder_spans((const uint8_t *)&rin, sizeof(rin), (const uint8_t *)counts, sizeof(counts), (uint8_t *)&rbuf, sizeof(rbuf));"
-      "  assert(nr == 135 && rbuf.spans[134].src == UINT64_MAX && rbuf.spans[134].bytes == 10u * 128u);"
-      "  /* 5. Live host C11 wrappers + 64-bit overflow guards under trapping UBSan. */"
-      "  uint64_t hp_ab[2] = {0, 0};"
-      "  assert(hr_as_part(0, (int64_t)(1ULL << 62), 7, 7, (uint8_t *)hp_ab, 16) == 0 && hp_ab[1] == (1ULL << 62));"
-      "  assert(os_as_align_sz((int64_t)UINT64_MAX, 4096) == -1);"
-      "  assert(p2p_as_ar_all_ok(fbuf, sizeof(fbuf), (int64_t)(1ULL << 60), 16) == 0);"
-      "  assert(rt_hr_chunk(1048576u) == 262144u && rt_hr_chunk(16777216u) == 1048576u);"
-      "  assert(rt_os_parse_mask(\"multimem\") == RT_OS_T_MULTIMEM && rt_os_blocks(RT_OS_T_MULTIMEM, 262144u) == 16u);"
-      "  assert(rt_ts_blocks(65536u, 4u) == 4u && p2p_as_dev_ranges_overlap(0x1000, 64, 0x1020, 64));"
-      "  assert(!p2p_as_dev_ranges_overlap(0x1000, 64, 0x1040, 64));"
-      "  RtDistGroup pg; memset(&pg, 0, sizeof(pg)); char ec[64] = {0}, eb[128] = {0};"
-      "  for (uintptr_t s = 1; s <= 16; ++s) {"
-      "    assert(rt_nccl_slot_track_stream(&pg, 0, (CUstream)s, true, ec, eb, sizeof(eb)));"
-      "    assert(rt_nccl_slot_waited_by_stream(&pg, 0, (CUstream)s));"
-      "  }"
-      "  assert(!rt_nccl_slot_track_stream(&pg, 0, (CUstream)17, false, ec, eb, sizeof(eb)));"
-      "  /* 6. Parser strtoll/strtoull leading-whitespace & +/-/-0 parity + R3 H2/H3/H5/M1 regressions. */"
-      "  { int64_t pv = -99;"
-      "    assert(p2p_as_parse_timeout_ms((const uint8_t *)\"  2500\", 6, 30000) == 2500);"
-      "    assert(p2p_as_parse_timeout_ms((const uint8_t *)\"\\t+42\", 4, 30000) == 42);"
-      "    assert(p2p_as_parse_timeout_ms((const uint8_t *)\"  -0\", 4, 30000) == 0);"
-      "    assert(p2p_as_parse_timeout_ms((const uint8_t *)\" -1\", 3, 30000) == 30000);"
-      "    assert(hr_as_parse_u64_bound((const uint8_t *)\"  +1024\", 7, 0, 1LL<<31, (uint8_t *)&pv, 8) == 1 && pv == 1024);"
-      "    assert(hr_as_parse_u64_bound((const uint8_t *)\"\\t-0\", 3, 0, 1LL<<31, (uint8_t *)&pv, 8) == 1 && pv == 0);"
-      "    assert(hr_as_parse_u64_bound((const uint8_t *)\" -1\", 3, 0, 1LL<<31, (uint8_t *)&pv, 8) == 0);"
-      "    assert(hr_as_parse_i64_bound((const uint8_t *)\"  -0\", 4, -1, 100, (uint8_t *)&pv, 8) == 1 && pv == 0);"
-      "    assert(os_as_parse_i64_bound((const uint8_t *)\"\\n +77\", 5, -1, 100, (uint8_t *)&pv, 8) == 1 && pv == 77);"
-      "    assert(hr_as_thread_want((const uint8_t *)\"  +5\", 4, 4, 32) == 5);"
-      "    assert(hr_as_thread_want((const uint8_t *)\"\\t-0\", 3, 4, 32) == 0);"
-      "    uint8_t ho[256]; memset(ho, 0, sizeof(ho));"
-      "    assert(os_as_rec_init(ho, 256, -1, 1, 64, 1) == 0);"
-      "    assert(os_as_rec_init(ho, 256, 0, (int64_t)((1ULL << 48) | 1ULL), 64, 1) == 0);"
-      "    /* H3: s8_as_moe_plan_counts acc>INT32_MAX and eacc>INT32_MAX both return -3 without put-u32! SIGILL. */"
-      "    static int32_t big_cnt[2][133]; memset(big_cnt, 0, sizeof(big_cnt));"
-      "    uint32_t meta8[8] = {1, 2, 16, 4, 0, 2, 0, 4};"
-      "    for (int p = 0; p < 2; ++p) { memcpy(big_cnt[p], meta8, 20); for (int e = 0; e < 4; ++e) big_cnt[p][5 + e] = 1000000000; }"
-      "    uint8_t offs_o[1036];"
-      "    assert(s8_as_moe_plan_counts((const uint8_t *)big_cnt, sizeof(big_cnt), (const uint8_t *)meta8, 32, offs_o, sizeof(offs_o)) == -3);"
-      "    uint32_t meta_e[8] = {1, 2, 16, 2, 0, 2, 0, 2};"
-      "    memset(big_cnt, 0, sizeof(big_cnt));"
-      "    for (int p = 0; p < 2; ++p) { memcpy(big_cnt[p], meta_e, 20); big_cnt[p][5] = 1500000000; }"
-      "    assert(s8_as_moe_plan_counts((const uint8_t *)big_cnt, sizeof(big_cnt), (const uint8_t *)meta_e, 32, offs_o, sizeof(offs_o)) == -3);"
-      "    /* H5: s8_as_moe_reorder_spans & pack_spans w*cap overflow + first+exps wrap. */"
-      "    RtS8MoeSpanArgs oa = {2, 4096, 8192, 0, 1, (int64_t)(1ULL << 62), 16, 0};"
-      "    int32_t bad_offs[3] = {10, 5, 20};"
-      "    assert(s8_as_moe_pack_spans((const uint8_t *)&oa, sizeof(oa), (const uint8_t *)bad_offs, sizeof(bad_offs), (uint8_t *)&rbuf, sizeof(rbuf)) == -1);"
-      "    oa.capacity = 4;"
-      "    assert(s8_as_moe_pack_spans((const uint8_t *)&oa, sizeof(oa), (const uint8_t *)bad_offs, sizeof(bad_offs), (uint8_t *)&rbuf, sizeof(rbuf)) == -1);"
-      "    rin.a.capacity = (int64_t)(1ULL << 62);"
-      "    assert(s8_as_moe_reorder_spans((const uint8_t *)&rin, sizeof(rin), (const uint8_t *)counts, sizeof(counts), (uint8_t *)&rbuf, sizeof(rbuf)) == -1);"
-      "    rin.a.capacity = 4; rin.a.first = INT64_MAX - 5; rin.a.experts = 10;"
-      "    assert(s8_as_moe_reorder_spans((const uint8_t *)&rin, sizeof(rin), (const uint8_t *)counts, sizeof(counts), (uint8_t *)&rbuf, sizeof(rbuf)) == -1);"
-      "    /* M1: p2p_as_comm_plan wire_bf16 stage_bytes overflow guard (INT64_MAX/2). */"
-      "    RtP2pCommIn cin; memset(&cin, 0, sizeof(cin)); cin.kind = 0; cin.world = 2; cin.rank = 0; cin.wire_bf16 = 1; cin.in_h = 1; cin.out_h = 2;"
-      "    RtP2pSlotDesc csl[2]; memset(csl, 0, sizeof(csl));"
-      "    csl[0].present = 1; csl[0].is_cuda = 1; csl[0].dtype = 0; csl[0].numel = (1LL << 62) + 1; csl[0].ptr = 4096; csl[0].nbytes = 16;"
-      "    csl[1] = csl[0]; csl[1].ptr = 8192;"
-      "    RtP2pCommOut cout; memset(&cout, 0, sizeof(cout));"
-      "    assert(p2p_as_comm_plan((const uint8_t *)&cin, sizeof(cin), (const uint8_t *)csl, sizeof(csl), (uint8_t *)&cout, sizeof(cout)) == -26);"
-      "    /* 7. BD9 MoE EP-N micro-op planner differential oracle + negative/NULL/overflow checks. */"
-      "    RtS8MoeOp pops[16], eops[48];"
-      "    int64_t pcfg0[12] = {0, 1, 16, 16, 8, 2, 64, DT_BF16, DT_F32, 128, 32, 0};"
-      "    assert(s8_as_moe_plan_prep(NULL, 96, (uint8_t *)pops, sizeof(pops)) == -1);"
-      "    assert(s8_as_moe_plan_prep((const uint8_t *)pcfg0, 96, (uint8_t *)pops, 64) == -1);"
-      "    assert(s8_as_moe_plan_prep((const uint8_t *)pcfg0, 96, (uint8_t *)pops, sizeof(pops)) == 8);"
-      "    assert(pops[0].op == 2 && pops[1].op == 3 && pops[2].op == 4 && pops[2].b == 32);"
-      "    assert(pops[3].op == 9 && pops[3].d == 0 && pops[4].op == 10 && pops[5].op == 11 && pops[5].a == 2);"
-      "    assert(pops[6].op == 12 && pops[6].a == 1 && pops[7].op == 9 && pops[7].d == 1);"
-      "    int64_t pcfg2[12] = {2, 2, 10, 5, 8, 2, 64, DT_BF16, DT_F32, 128, 32, 0};"
-      "    assert(s8_as_moe_plan_prep((const uint8_t *)pcfg2, 96, (uint8_t *)pops, sizeof(pops)) == 7);"
-      "    assert(pops[0].op == 2 && pops[0].c == 2 && pops[1].op == 1 && pops[1].c == 0);"
-      "    assert(pops[1].f == 0 && pops[1].g == 640 && pops[4].c == 1 && pops[4].f == 640 && pops[5].f == 160);"
-      "    pcfg2[3] = 10; assert(s8_as_moe_plan_prep((const uint8_t *)pcfg2, 96, (uint8_t *)pops, sizeof(pops)) == -1);"
-      "    pcfg2[3] = 5; pcfg2[9] = (1LL << 62);"
-      "    assert(s8_as_moe_plan_prep((const uint8_t *)pcfg2, 96, (uint8_t *)pops, sizeof(pops)) == -1);"
-      "    int64_t ecfg1[12] = {1, 1, 8, 8, 4, 6, 0, 0, 128, 8, 0, 0};"
-      "    assert(s8_as_moe_plan_exec((const uint8_t *)ecfg1, 96, NULL, 0, (uint8_t *)eops, sizeof(eops)) == 8);"
-      "    assert(eops[0].op == 5 && eops[1].op == 6 && eops[3].op == 8 && eops[7].op == 9);"
-      "    ecfg1[2] = 0; ecfg1[4] = 0;"
-      "    assert(s8_as_moe_plan_exec((const uint8_t *)ecfg1, 96, NULL, 0, (uint8_t *)eops, sizeof(eops)) == 1);"
-      "    assert(eops[0].op == 14);"
-      "    int64_t pst[12][6];"
-      "    int64_t nst1 = w8d_s8_epn_pipe_schedule(1, (uint8_t *)pst, sizeof(pst)); assert(nst1 > 0);"
-      "    int64_t ecfg2a[12] = {2, 1, 8, 8, 4, 0, 0, 0, 128, 8, nst1, 0};"
-      "    int64_t ne1 = s8_as_moe_plan_exec((const uint8_t *)ecfg2a, 96, (const uint8_t *)pst, sizeof(pst),"
-      "                                      (uint8_t *)eops, sizeof(eops));"
-      "    assert(ne1 > 10 && ne1 <= 48);"
-      "    int saw_zg = 0; for (int64_t k = 0; k < ne1; ++k) if (eops[k].op == 12 && eops[k].d == 1) saw_zg++;"
-      "    assert(saw_zg == 1);"
-      "    int64_t nst2 = w8d_s8_epn_pipe_schedule(2, (uint8_t *)pst, sizeof(pst)); assert(nst2 == 12);"
-      "    int64_t ecfg2b[12] = {2, 2, 10, 5, 4, 6, 4, 6, 128, 8, nst2, 0};"
-      "    int64_t ne2 = s8_as_moe_plan_exec((const uint8_t *)ecfg2b, 96, (const uint8_t *)pst, sizeof(pst),"
-      "                                      (uint8_t *)eops, sizeof(eops));"
-      "    assert(ne2 > 30 && ne2 <= 48 && eops[ne2 - 1].op == 13 && eops[ne2 - 1].a == 640 && eops[ne2 - 1].b == 640);"
-      "    int saw_wait = 0, saw_acc = 0;"
-      "    for (int64_t k = 0; k < ne2; ++k) {"
-      "      if (eops[k].op == 15) saw_wait++;"
-      "      if (eops[k].op == 12 && eops[k].b == 1) saw_acc++;"
-      "    }"
-      "    assert(saw_wait >= 6 && saw_acc == 1);"
-      "    assert(s8_as_moe_plan_exec((const uint8_t *)ecfg2b, 96, NULL, 0, (uint8_t *)eops, sizeof(eops)) == -1);"
-      "    pst[0][2] = 7;"
-      "    assert(s8_as_moe_plan_exec((const uint8_t *)ecfg2b, 96, (const uint8_t *)pst, sizeof(pst),"
-      "                               (uint8_t *)eops, sizeof(eops)) == -1);"
-      "    w3c_moe_mock_test();"
-      "    w3c_seeded_fuzz(); }"
-      "  printf(\"W3C_UBSAN_HOST_OK\\n\"); return 0;"
-      "}")
-    "\n"))
+;; Assertions of the host driver besides 7 for each allocation it makes fail, and its leaves under fuzz: every defined one.
+(def- host-asserts () -> i64 158564)
+(def- fuzzed-leaves () -> i64 79)
 
-;; Check the W3C -> W8D -> NCCL boundary using actual C records and asymmetric three-rank transfers.
-(def- ubsan-xfers-src () -> str
-  (string-join
-    (list
-      "static int mode, sent, received, groups, inject;"
-      "static ncclResult_t begin_x(void) { assert(!groups); ++groups; return ncclSuccess; }"
-      "static ncclResult_t end_x(void) { assert(groups == 1); ++groups; return ncclSuccess; }"
-      "static ncclResult_t send_x(const void *p, size_t n, ncclDataType_t dt, int to, ncclComm_t c, CUstream s) {"
-      "  assert(c && !s && dt == ncclFloat32 && groups == 1 && sent < 2 && sent == received);"
-      "  assert(to == (mode ? 2*sent : 2-2*sent) && n == (mode == 3 ? 1u+to : 2u));"
-      "  assert((uintptr_t)p == 4096u + (mode == 3 ? 6u : 8u)*to); ++sent; return inject ? 1 : ncclSuccess;"
-      "}"
-      "static ncclResult_t recv_x(void *p, size_t n, ncclDataType_t dt, int from, ncclComm_t c, CUstream s) {"
-      "  assert(c && !s && dt == ncclFloat32 && groups == 1 && sent == received+1);"
-      "  assert(from == 2*received && n == (mode == 3 ? 3u-from : 2u));"
-      "  assert((uintptr_t)p == 8192u + (mode == 3 ? 10u : 8u)*from); ++received; return ncclSuccess;"
-      "}"
-      "static void check_xfers(RtDistGroup *pg) {"
-      "  g_nccl_p2p.ncclGroupStart = begin_x; g_nccl_p2p.ncclGroupEnd = end_x; g_nccl_p2p.ncclSend = send_x; g_nccl_p2p.ncclRecv = recv_x;"
-      "  RtP2pA2avIn q = {{2,3,1,3,0,0,1,1,1,1,2}, {{4096,6,24,DT_F32,1,0,1,1},{8192,6,24,DT_F32,1,0,1,2}}};"
-      "  int64_t r[3] = {3,2,1}, counts[3] = {1,2,3}; RtP2pWire a; RtP2pTransfers plan;"
-      "  for (mode = 0; mode <= 3; ++mode) {"
-      "    if (mode == 2) continue;"
-      "    q.in.kind = mode == 3 ? 3 : 2;"
-      "    /* Simulate a changing caller: writing validation results overwrites the source counts. */"
-      "    memcpy((uint8_t *)&a + 40, counts, 24);"
-      "    int64_t len = p2p_as_async_plan((uint8_t *)&q,sizeof(q),(uint8_t *)&a + 40,24,(uint8_t *)r,24,(uint8_t *)&a,sizeof(a));"
-      "    assert(len == (mode == 3 ? 96 : 0) && a.out.ndt == ncclFloat32 && a.meta[0] == (mode == 3 ? 3u : 1u));"
-      "    if (!mode) a.meta[0] = 0;"
-      "    assert(w8d_p2p_build_a2a_ops((uint8_t *)a.meta,64,(uint8_t *)a.splits,len,(uint8_t *)&plan,sizeof(plan)) == 2);"
-      "    assert(plan.bytes == 8 && plan.src == (mode == 3 ? 4100 : 4104) && plan.dst == (mode == 3 ? 8204 : 8200));"
-      "    for (inject = 0; inject <= 1; ++inject) {"
-      "      groups = sent = received = 0;"
-      "      assert(rt_p2p_xfers(pg,plan.ops,plan.n,a.out.ndt,NULL,mode == 3) == !inject);"
-      "      assert(groups == 2 && sent == (inject ? 1 : 2) && received == (inject ? 0 : 2));"
-      "    }"
-      "  }"
-      "  q.in.kind = 4; q.in.world = 1; q.in.rank = 0; q.slots[0].nbytes = 64;"
-      "  assert(!p2p_as_async_plan((uint8_t *)&q,sizeof(q),NULL,0,NULL,0,(uint8_t *)&a,sizeof(a)) && a.meta[7] == 24);"
-      "}")
-    "\n"))
+;; Number after "name=" in words ws, or -1.
+(def- count-of ((ws (list str)) (name str)) -> i64
+  (cond ((null ws) -1)
+        ((s/starts-with (car ws) (cat name "=")) (or (s/parse-int-strict (sub (car ws) (fx+ (len name) 1) (len (car ws)))) -1))
+        (t (count-of (cdr ws) name))))
 
-;; Compare actual C layouts and widened floor arithmetic. Mock a nonmember's three parent collectives.
-(def- ubsan-p2p-src () -> str
-  (string-join
-    (list
-      "static int votes, reject_peer;"
-      "static ncclResult_t vote(const void *src, void *dst, size_t n, ncclDataType_t dt, ncclComm_t comm, CUstream s) {"
-      "  assert(!s && comm && src == dst); ++votes; int32_t *p = dst;"
-      "  if (votes == 1) { assert(dt == ncclInt32 && n == 2 && p[0] == -1); p[2] = 2; p[3] = 0; }"
-      "  else if (votes == 2) { assert(dt == ncclUint8 && n == 128); memset((uint8_t *)dst + n, 1, n); }"
-      "  else { assert(votes == 3 && dt == ncclInt32 && n == 1 && p[0] == 1); p[1] = !reject_peer; }"
-      "  return ncclSuccess;"
-      "}"
-      "static void w3c_p2p_parity(void) {"
-      "  RtP2pShard rows[256]; RtP2pGather g; int64_t counts[256];"
-      "  for (int w = 1; w <= 256; ++w) {"
-      "    int64_t sizes[] = {0, 1, w-1, w, 2*w+1, INT64_MAX};"
-      "    for (int k = 0; k < 6; ++k) {"
-      "      int64_t n = sizes[k]; int nr = 0;"
-      "      int64_t rc = p2p_as_shards(NULL, 0, w, n, DT_U8, 1, (uint8_t *)rows, sizeof(rows));"
-      "      for (int j = 0; j < w; ++j) {"
-      "        uint64_t lo = (__uint128_t)n*j/w, hi = (__uint128_t)n*(j+1)/w; counts[j] = hi-lo;"
-      "        if (hi > lo) { assert(nr < rc && rows[nr].root == j && rows[nr].offset == lo && rows[nr].count == hi-lo); ++nr; }"
-      "      }"
-      "      assert(rc == nr); RtP2pShard ag[256];"
-      "      assert(p2p_as_shards((uint8_t *)counts, w*8, w, n, DT_U8, 0, (uint8_t *)ag, sizeof(ag)) == nr);"
-      "      assert(!memcmp(ag, rows, nr*sizeof(*rows)));"
-      "    }"
-      "    assert(!p2p_as_gather_geometry(w,w-1,128,DT_I64,(uint8_t *)&g,sizeof(g)));"
-      "    assert(g.offset == 1024u*(w-1) && g.chunk == 1024 && g.numel == w*128 && g.bytes == 1024u*w);"
-      "  }"
-      "  assert(p2p_as_shards(NULL,0,2,INT64_MAX,DT_F32,1,(uint8_t *)rows,sizeof(rows)) == -1);"
-      "  assert(p2p_as_gather_geometry(2,0,INT64_MAX,DT_U8,(uint8_t *)&g,sizeof(g)) == -1);"
-      "  assert(p2p_as_gather_geometry(1,0,INT64_MAX,DT_I64,(uint8_t *)&g,sizeof(g)) == -1);"
-      "  assert(p2p_as_resize(INT64_MAX,-1,-1) == -1 && p2p_as_grace(INT64_MAX,32) == INT64_MAX/5);"
-      "  for (int i = 0; i <= 5001; ++i) {"
-      "    int grace = i < 200 ? i/2 : i/5; assert(p2p_as_grace(i,32) == grace && p2p_as_grace(i,40) == (grace < 5 ? grace : 5));"
-      "  }"
-      "  RtDistGroup *pg = &g_dist_groups[0]; pg->active = pg->is_nccl = true; pg->nccl_comm = (ncclComm_t)pg; pg->world_size = 2;"
-      "  int64_t info[8]; pg->fx_graph_ok = UINT32_MAX;"
-      "  for (int k = 0; k <= 3; ++k) {"
-      "    assert(p2p_as_info((uint8_t *)pg,sizeof(*pg),k,4,5,6,(uint8_t *)info,sizeof(info)) == k);"
-      "    assert(info[k == 0 ? 0 : k == 2 ? 2 : 1] == 2); if (k == 3) assert((uint64_t)info[7] == UINT64_C(0xffffffff00000000));"
-      "  }"
-      "  RtState *st = calloc(1,sizeof(*st)); assert(st); g_nccl_p2p.tried = g_nccl_p2p.p2p_ok = true; g_nccl.ncclAllGather = vote;"
-      "  check_xfers(pg);"
-      "  for (reject_peer = 0; reject_peer < 2; ++reject_peer) {"
-      "    char ec[64] = {0}, eb[256]; int rank, world; votes = 0;"
-      "    assert(rt_nccl_split(st,0,1,-1,0,&rank,&world,ec,eb,sizeof(eb)) == !reject_peer);"
-      "    assert(votes == 3 && rank == -1 && !world && !g_dist_groups[1].active && !st->active_handles);"
-      "    if (reject_peer) assert(!strcmp(ec,\"ERR_DIST_PEER_REJECTED\"));"
-      "  }"
-      "  rt_host_pool_drain(st); free(st); memset(pg,0,sizeof(*pg)); memset(&g_nccl_p2p,0,sizeof(g_nccl_p2p)); g_nccl.ncclAllGather = NULL;"
-      "}")
-    "\n"))
+;; Runs the host driver argv as label; it must finish with the exact number of checks. Each of the 3 layer runs has at least 16
+;; allocations to fail.
+(def- run-host-driver! ((label str) (argv (list str))) -> bool !exec
+  (let* ((r (sh/exec-cmd argv "")) (ws (s/split-ws (at r 1))) (n (count-of ws "failures")))
+    (chk! (cat label " failed (rc " (str (at r 0)) "): " (at r 1) (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) "W3C_UBSAN_HOST_OK")))
+    (chk! (cat label " skipped checks: " (at r 1))
+          (and (fx>= n 48) (fx= (count-of ws "asserts") (fx+ (host-asserts) (fx* 7 n))) (fx= (count-of ws "fuzzed") (fuzzed-leaves))))))
 
-;; Seeded hostile C-ABI fuzz helper covering ALL 76 W3C leaves with SIGILL handler and alarm watchdog.
-(def- ubsan-fuzz-src () -> str
-  (string-join
-    (list
-      "#include <signal.h>"
-      "#include <unistd.h>"
-      "static uint64_t w3c_rng(uint64_t *s) { uint64_t x = *s; x ^= x >> 12; x ^= x << 25; x ^= x >> 27; *s = x; return x * 2685821657736338717ULL; }"
-      "static int64_t w3c_pick(uint64_t *s) {"
-      "  static const uint64_t E[] = {0,1,2,4,8,16,32,48,56,64,80,88,96,128,255,256,65535,65536,0x7fffffffULL,0x80000000ULL,0xffffffffULL,1ULL<<48,1ULL<<62,1ULL<<63,UINT64_MAX-1,UINT64_MAX};"
-      "  uint64_t r = w3c_rng(s); return (r & 1u) ? (int64_t)E[(r >> 1) % (sizeof(E)/sizeof(E[0]))] : (int64_t)r;"
-      "}"
-      "static void w3c_fill(uint64_t *s, uint8_t *p, size_t n) { for (size_t i = 0; i < n; i += 8) { uint64_t v = (w3c_rng(s)&3u)==0 ? (uint64_t)w3c_pick(s) : w3c_rng(s); size_t k = n - i < 8 ? n - i : 8; memcpy(p + i, &v, k); } }"
-      "static void w3c_sig_fail(int sig) { const char m[] = \"W3C_FUZZ_FATAL_SIG\\n\"; (void)write(2, m, sizeof(m)-1); _exit(128 + sig); }"
-      "static void w3c_seeded_fuzz(void) {"
-      "  signal(SIGILL, w3c_sig_fail); signal(SIGALRM, w3c_sig_fail); alarm(20);"
-      "  static uint8_t b[4608], o[4608], w[4608];"
-      "  static const int64_t LENS[] = {-1, INT64_MIN, 0, 1, 7, 20, 48, 56, 64, 88, 96, 216, 256, 1024, 4160};"
-      "  uint64_t seed = 0x3c5eed20261222ULL;"
-      "  for (int it = 0; it < 256; ++it) {"
-      "    w3c_fill(&seed, b, 1024); w3c_fill(&seed, o, 1024); w3c_fill(&seed, w, 1024);"
-      "    int64_t l1 = LENS[w3c_rng(&seed) % 15], l2 = LENS[w3c_rng(&seed) % 15], l3 = LENS[w3c_rng(&seed) % 15];"
-      "    int64_t a = w3c_pick(&seed), c = w3c_pick(&seed), d = w3c_pick(&seed);"
-      "    (void)hr_as_parse_u64_bound(b, l1, a, c, o, l2); (void)hr_as_parse_i64_bound(b, l1, a, c, o, l2);"
-      "    (void)hr_as_cfg_bytes(a, c, d, w3c_pick(&seed), w3c_pick(&seed), w3c_pick(&seed));"
-      "    (void)hr_as_chunk(a); (void)hr_as_offset(a, c, d); (void)hr_as_eligible(b, l1);"
-      "    (void)hr_as_parse_cpulist(b, l1, o, l2, a); (void)hr_as_all_ok(b, l1, a, c); (void)hr_as_shm_name_ok(b, l1);"
-      "    (void)hr_as_part(a, c, d, w3c_pick(&seed), o, l2); (void)hr_as_pipe_chunk(b, l1, o, l2);"
-      "    (void)hr_as_pf_match(b, l1, o, l2); (void)hr_as_thread_want(b, l1, a, c);"
-      "    (void)s8_as_plan_op(b, l1, o, l2, w, l3); (void)s8_as_moe_validate(b, l1, o, l2);"
-      "    (void)s8_as_moe_padded_numel(a, c, d, o, l2); (void)s8_as_moe_plan_counts(b, l1, o, l2, w, l3);"
-      "    (void)s8_as_moe_reorder_spans(b, l1, o, l2, w, l3); (void)s8_as_moe_pack_spans(b, l1, o, l2, w, l3);"
-      "    (void)s8_as_moe_plan_prep((it & 15) == 0 ? NULL : b, l1, (it & 31) == 0 ? NULL : w, l3);"
-      "    (void)s8_as_moe_plan_exec(b, l1, (it & 15) == 0 ? NULL : o, l2, (it & 31) == 0 ? NULL : w, l3);"
-      "    (void)os_as_parse_mask(b, l1); (void)os_as_fnv1a(b, l1, a); (void)os_as_mm_probe_caps(b, l1, o, l2);"
-      "    (void)os_as_cfg_bytes(b, l1); (void)os_as_req_mask(a, c, d, w3c_pick(&seed)); (void)os_as_req_two(b, l1);"
-      "    (void)os_as_engine_default(a, c, d, w3c_pick(&seed), w3c_pick(&seed)); (void)os_as_parse_i64_bound(b, l1, a, c, o, l2);"
-      "    (void)os_as_align_sz(a, c); (void)os_as_chan_geom(a, c, d, o, l2); (void)os_as_build_cands(a, c, o, l2);"
-      "    (void)os_as_fallback_bytes(a, c, d); (void)os_as_rec_init(o, l2, a, c, d, w3c_pick(&seed));"
-      "    (void)os_as_rec_verify(b, l1, a, c, d); (void)os_as_shm_name_ok(b, l1); (void)os_as_mm_nonce_pack(a, c);"
-      "    (void)os_as_mm_nonce_unpack(a, c, o, l2); (void)os_as_mm_match_peer_pid(b, l1, a, c, d);"
-      "    (void)os_as_after_exchange_needed(b, l1); (void)os_as_blocks(a, c); (void)os_as_ts_blocks(a, c);"
-      "    (void)os_as_eligible(b, l1); (void)os_as_twoshot(b, l1, a, c, d); (void)os_as_tmo_ns(a, c); (void)os_as_pg_info_why(a, c, d);"
-      "    (void)p2p_as_parse_timeout_ms(b, l1, a); (void)p2p_as_wait_decision(a, c, d, w3c_pick(&seed), w3c_pick(&seed));"
-      "    (void)p2p_as_ag_validate_counts(b, l1, a, c, o, l2);"
-      "    (void)p2p_as_sendrecv_validate(a, c, d, w3c_pick(&seed), w3c_pick(&seed));"
-      "    (void)p2p_as_split_local_validate(a, c, d, w3c_pick(&seed)); (void)p2p_as_split_plan(b, l1, a, c, o, l2);"
-      "    (void)p2p_as_uid_is_zero(b, l1); (void)p2p_as_find_not_ready(b, l1, a); (void)p2p_as_dev_ranges_overlap(a, c, d, w3c_pick(&seed));"
-      "    (void)p2p_as_align_up_256(a); (void)p2p_as_ar_clamp_geom(a, c, o, l2);"
-      "    (void)p2p_as_ar_agree_check(b, l1, a, o, l2); (void)p2p_as_ar_topo_decide(b, l1, a, o, l2);"
-      "    (void)p2p_as_ar_all_ok(b, l1, a, c); (void)p2p_as_ar_eligible(b, l1); (void)p2p_as_ar_launch_plan(b, l1, o, l2);"
-      "    (void)p2p_as_parse_redop(b, l1); (void)p2p_as_parse_wire_prec(b, l1); (void)p2p_as_cast_grid(a, c, d);"
-      "    (void)p2p_as_wait_slot_has(b, l1, a, c, d); (void)p2p_as_wait_slot_add(o, l2, a, c, d);"
-      "    (void)p2p_as_comm_plan(b, l1, o, l2, w, l3);"
-      "    (void)p2p_as_split_uid(b, l1, a, c, w, l3); (void)p2p_as_gather_geometry(a, c, d, 0, w, l3);"
-      "    (void)p2p_as_shards(b, l1, a, c, 0, d, w, l3); (void)p2p_as_grace(a, c); (void)p2p_as_resize(a, c, d);"
-      "    (void)p2p_as_topo_vote(a, c, d, b, l1); (void)p2p_as_route(w, l3, b, l1, o, l2);"
-      "    (void)p2p_as_info(b, l1, a, c, d, 1, w, l3); (void)p2p_as_track(w, l3, a, c, d);"
-      "    (void)p2p_as_async_plan(b, l1, o, l2, o, l2, w, l3);"
-      "  }"
-      "  alarm(0);"
-      "}")
-    "\n"))
+;; Writes the bridge table of driver binary bin and returns its path. cc compiled the runtime object rt-o with flags, and Darwin's
+;; linker leaves DWARF there.
+(def- write-bridge! ((tmp str) (cc (list str)) (flags (list str)) (bin str) (rt-o str)) -> str (!fs !fs-ro !exec)
+  (let ((macros (sh/path-join tmp "w3c_macros.txt")) (table (sh/path-join tmp "w3c_host.bridge")))
+    (write-file macros (build! "list the runtime's macros" (append cc flags (list "-E" "-dM" "ext/ml/alien_ml_rt.c"))))
+    (build! "bridge table"
+            (list (find-tool "alien-run") "--lib-dir" "lib" "--lib-dir" (bridge-dir) (sh/path-join (bridge-dir) "bridge_table.aln") "nccl-host" bin
+                  (if (equal (host-target!) "aarch64-apple-darwin") rt-o bin) macros table))
+    table))
 
-;; Direct mock-CUDA regression for handle leak on rt_moe_grouped_bwd OOM & 2-chunk grad-accum skip.
-(def- ubsan-moe-mock-src () -> str
-  (string-join
-    (list
-      "static int g_m_aseq = 0, g_m_afail = 0, g_m_live = 0, g_m_s8add = 0;"
-      "static int g_m_cmb_n = 0, g_m_cmb_w[8], g_m_dx_n = 0, g_m_unp_n = 0, g_m_unp_dy[8];"
-      "static int g_m_rbwd_ok = 0, g_m_nseq = 0;"
-      "static int64_t g_m_seqs[16];"
-      "static uintptr_t g_m_ev = 1, g_m_stm = 1;"
-      "static CUresult m_alloc(CUdeviceptr *p, size_t n) {"
-      "  ++g_m_aseq;"
-      "  if (g_m_afail > 0 && g_m_aseq >= g_m_afail) { *p = 0; return (CUresult)2; }"
-      "  void *b = calloc(1, n ? n : 1); if (!b) return (CUresult)2;"
-      "  *p = (CUdeviceptr)(uintptr_t)b; ++g_m_live; return CUDA_SUCCESS;"
-      "}"
-      "static CUresult m_free(CUdeviceptr p) {"
-      "  if (p) { free((void *)(uintptr_t)p); --g_m_live; } return CUDA_SUCCESS;"
-      "}"
-      "static CUresult m_ms8(CUdeviceptr p, unsigned char v, size_t n, CUstream s) {"
-      "  (void)s; if (p && n) memset((void *)(uintptr_t)p, v, n); return CUDA_SUCCESS;"
-      "}"
-      "static CUresult m_ms32(CUdeviceptr p, unsigned v, size_t n, CUstream s) {"
-      "  (void)s; uint32_t *q = (uint32_t *)(uintptr_t)p;"
-      "  for (size_t i = 0; q && i < n; ++i) q[i] = v;"
-      "  return CUDA_SUCCESS;"
-      "}"
-      "static CUresult m_h2d(CUdeviceptr d, const void *s, size_t n) {"
-      "  if (d && s && n) memcpy((void *)(uintptr_t)d, s, n);"
-      "  return CUDA_SUCCESS;"
-      "}"
-      "static CUresult m_h2da(CUdeviceptr d, const void *s, size_t n, CUstream st) {"
-      "  (void)st; return m_h2d(d, s, n);"
-      "}"
-      "static CUresult m_d2h(void *d, CUdeviceptr s, size_t n) {"
-      "  if (d && s && n) memcpy(d, (const void *)(uintptr_t)s, n);"
-      "  return CUDA_SUCCESS;"
-      "}"
-      "static CUresult m_d2ha(void *d, CUdeviceptr s, size_t n, CUstream st) {"
-      "  (void)st; return m_d2h(d, s, n);"
-      "}"
-      "static CUresult m_d2da(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) {"
-      "  (void)st; if (d && s && n) memmove((void *)(uintptr_t)d, (const void *)(uintptr_t)s, n);"
-      "  return CUDA_SUCCESS;"
-      "}"
-      "static CUresult m_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }"
-      "static CUresult m_ev_new(CUevent *e, unsigned fl) { (void)fl; *e = (CUevent)(++g_m_ev); return CUDA_SUCCESS; }"
-      "static CUresult m_ev_del(CUevent e) { (void)e; return CUDA_SUCCESS; }"
-      "static CUresult m_ev_rec(CUevent e, CUstream s) { (void)e; (void)s; return CUDA_SUCCESS; }"
-      "static CUresult m_ev_q(CUevent e) { (void)e; return CUDA_SUCCESS; }"
-      "static CUresult m_st_wait(CUstream s, CUevent e, unsigned f) { (void)s; (void)e; (void)f; return CUDA_SUCCESS; }"
-      "static CUresult m_st_new(CUstream *s, unsigned f) { (void)f; *s = (CUstream)(++g_m_stm); return CUDA_SUCCESS; }"
-      "static CUresult m_st_del(CUstream s) { (void)s; return CUDA_SUCCESS; }"
-      "static CUresult m_unload(CUmodule m) { (void)m; return CUDA_SUCCESS; }"
-      "static CUresult m_launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx,"
-      "                         unsigned by, unsigned bz, unsigned sm, CUstream s, void **a, void **x) {"
-      "  (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)sm; (void)s; (void)x;"
-      "  uintptr_t id = (uintptr_t)fn;"
-      "  if (id == 0x1003u) {"
-      "    int32_t *cnt = (int32_t *)(uintptr_t)(*(uint64_t *)a[0]);"
-      "    int32_t *off = (int32_t *)(uintptr_t)(*(uint64_t *)a[2]);"
-      "    int E = (int)(*(uint32_t *)a[5]), rts = (int)(*(uint32_t *)a[6]);"
-      "    int q = E > 0 ? rts / E : 0, rem = E > 0 ? rts % E : 0, acc = 0;"
-      "    for (int e = 0; e < E; ++e) { int c = q + (e < rem ? 1 : 0); cnt[e] = c; off[e] = acc; acc += c; }"
-      "    if (off) off[E] = acc;"
-      "  } else if (id >= 0x100au && id <= 0x100du) {"
-      "    uint64_t wp = *(uint64_t *)a[2];"
-      "    if (g_m_cmb_n < 8) g_m_cmb_w[g_m_cmb_n++] = (wp != 0u) ? 1 : 0;"
-      "    if (wp == 0u) {"
-      "      uint8_t *op = (uint8_t *)(uintptr_t)(*(uint64_t *)a[3]);"
-      "      uint64_t tok = *(uint64_t *)a[4], dim = *(uint64_t *)a[6];"
-      "      if (op && tok && dim) memset(op, 0x51 + g_m_dx_n, (size_t)(tok * dim * 2u));"
-      "      ++g_m_dx_n;"
-      "    }"
-      "  } else if (id >= 0x100eu && id <= 0x1011u) {"
-      "    const uint8_t *dy = (const uint8_t *)(uintptr_t)(*(uint64_t *)a[0]);"
-      "    uint8_t *dw = (uint8_t *)(uintptr_t)(*(uint64_t *)a[5]);"
-      "    uint64_t rts = *(uint64_t *)a[6];"
-      "    if (g_m_unp_n < 8) g_m_unp_dy[g_m_unp_n] = dy ? (int)dy[0] : -1;"
-      "    if (dw && rts) memset(dw, g_m_unp_n == 0 ? 0xA1 : 0xB2, (size_t)rts * 4u);"
-      "    ++g_m_unp_n;"
-      "  } else if (id == 0x1012u) {"
-      "    const uint8_t *dw = (const uint8_t *)(uintptr_t)(*(uint64_t *)a[4]);"
-      "    uint64_t tok = *(uint64_t *)a[6], k = *(uint64_t *)a[8];"
-      "    if (dw && tok == 5u && k == 2u && g_m_unp_n == 2) {"
-      "      int ok = 1;"
-      "      for (int i = 0; i < 16; ++i) if (dw[i] != 0xA1) ok = 0;"
-      "      for (int i = 16; i < 40; ++i) if (dw[i] != 0xB2) ok = 0;"
-      "      g_m_rbwd_ok = ok;"
-      "    }"
-      "  } else if (id >= 0x2000u && id < 0x2008u) { ++g_m_s8add; }"
-      "  return CUDA_SUCCESS;"
-      "}"
-      "static cublasStatus_t m_math(cublasHandle_t h, cublasMath_t m) {"
-      "  (void)h; (void)m; return CUBLAS_STATUS_SUCCESS;"
-      "}"
-      "static cublasStatus_t m_cstm(cublasHandle_t h, CUstream s) { (void)h; (void)s; return CUBLAS_STATUS_SUCCESS; }"
-      "static cublasStatus_t m_gemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,"
-      "    const void *al, const void *A, cudaDataType_t at, int lda, const void *B, cudaDataType_t bt, int ldb,"
-      "    const void *be, void *C, cudaDataType_t ct, int ldc, cublasComputeType_t comp, cublasGemmAlgo_t algo) {"
-      "  (void)h; (void)ta; (void)tb; (void)m; (void)n; (void)k; (void)al; (void)A; (void)at; (void)lda;"
-      "  (void)B; (void)bt; (void)ldb; (void)be; (void)C; (void)ct; (void)ldc; (void)comp; (void)algo;"
-      "  return CUBLAS_STATUS_SUCCESS;"
-      "}"
-      "static ncclResult_t m_ag(const void *sb, void *rb, size_t cnt, ncclDataType_t dt, ncclComm_t c, CUstream s) {"
-      "  (void)c; (void)s;"
-      "  if (dt == ncclUint8 && cnt == sizeof(DistPreflight) && sb && g_m_nseq < 16) {"
-      "    DistPreflight pf; memcpy(&pf, sb, sizeof(pf)); g_m_seqs[g_m_nseq++] = pf.seq_num;"
-      "  }"
-      "  size_t es = (dt == ncclInt32 || dt == ncclFloat32) ? 4u : (dt == ncclBfloat16 ? 2u : 1u);"
-      "  size_t nb = cnt * es;"
-      "  if (sb && rb && nb) { memcpy(rb, sb, nb); memcpy((uint8_t *)rb + nb, sb, nb); }"
-      "  return ncclSuccess;"
-      "}"
-      "static ncclResult_t m_aerr(ncclComm_t c, ncclResult_t *e) { (void)c; *e = ncclSuccess; return ncclSuccess; }"
-      "static ncclResult_t m_g0(void) { return ncclSuccess; }"
-      "static ncclResult_t m_sr(const void *p, size_t n, ncclDataType_t dt, int peer, ncclComm_t c, CUstream s) {"
-      "  (void)p; (void)n; (void)dt; (void)peer; (void)c; (void)s; return ncclSuccess;"
-      "}"
-      "static ncclResult_t m_rr(void *p, size_t n, ncclDataType_t dt, int peer, ncclComm_t c, CUstream s) {"
-      "  (void)p; (void)n; (void)dt; (void)peer; (void)c; (void)s; return ncclSuccess;"
-      "}"
-      "static void w3c_moe_sweep(RtState *st, RtDistGroup *pg, int pg_id, const uint64_t ins[5],"
-      "                          RtMoeLayerShape s, int ovl, int want_add) {"
-      "  uint64_t outs[5] = {0}; char ec[64] = {0}, eb[256] = {0};"
-      "  int base_h = st->active_handles, base_p = g_m_live;"
-      "  g_m_afail = 0; g_m_aseq = 0; g_m_s8add = 0; g_m_cmb_n = 0; g_m_dx_n = 0;"
-      "  g_m_unp_n = 0; g_m_rbwd_ok = 0; g_m_nseq = 0;"
-      "  if (!rt_moe_epn_exec(st, pg, pg_id, 10, ins, s, 0.01f, ovl, true, outs, ec, eb, sizeof(eb))) {"
-      "    fprintf(stderr, \"moe_sweep fail pg=%d ovl=%d ec=%s eb=%s\\n\", pg_id, ovl, ec, eb); assert(0);"
-      "  }"
-      "  int total_allocs = g_m_aseq;"
-      "  assert(total_allocs >= 16);"
-      "  if (want_add > 0) assert(g_m_s8add == want_add);"
-      "  if (pg && ovl == 0) {"
-      "    assert(g_m_cmb_n == 2 && g_m_cmb_w[0] == 1 && g_m_cmb_w[1] == 0);"
-      "    assert(g_m_unp_n == 1 && g_m_unp_dy[0] == 0xD0);"
-      "    assert(g_m_nseq == 5 && g_m_seqs[0] == 10 && g_m_seqs[1] == 12 && g_m_seqs[2] == 13 &&"
-      "           g_m_seqs[3] == 14 && g_m_seqs[4] == 15);"
-      "  } else if (pg && ovl == 1) {"
-      "    assert(g_m_cmb_n == 4 && g_m_cmb_w[0] == 1 && g_m_cmb_w[1] == 1 && g_m_cmb_w[2] == 0 && g_m_cmb_w[3] == 0);"
-      "    assert(g_m_unp_n == 2 && g_m_unp_dy[0] == 0xD0 && g_m_unp_dy[1] == 0xD2);"
-      "    assert(g_m_rbwd_ok == 1 && g_m_nseq == 2 && g_m_seqs[0] == 10 && g_m_seqs[1] == 11);"
-      "    const uint8_t *dxp = (const uint8_t *)(uintptr_t)rt_lookup_handle(st, outs[1])->dev_ptr;"
-      "    for (int i = 0; i < 2 * 32; ++i) assert(dxp[i] == 0x51);"
-      "    for (int i = 2 * 32; i < 5 * 32; ++i) assert(dxp[i] == 0x52);"
-      "  }"
-      "  for (int i = 0; i < 5; ++i) { assert(outs[i] != 0); rt_moe_drop(st, outs[i]); }"
-      "  rt_cu_pool_drain(st, false, 1, true);"
-      "  assert(st->active_handles == base_h && g_m_live == base_p);"
-      "  for (int k = 1; k <= total_allocs; ++k) {"
-      "    memset(outs, 0, sizeof(outs)); g_m_aseq = 0; g_m_afail = k;"
-      "    bool ok = rt_moe_epn_exec(st, pg, pg_id, 100 + k * 8, ins, s, 0.01f, ovl, true, outs, ec, eb, sizeof(eb));"
-      "    assert(!ok);"
-      "    for (int i = 0; i < 5; ++i) assert(outs[i] == 0);"
-      "    rt_cu_pool_drain(st, false, 1, true);"
-      "    assert(st->active_handles == base_h && g_m_live == base_p);"
-      "    st->poisoned = false; if (pg) { pg->aborted = false; pg->nccl_comm = (ncclComm_t)0x1; }"
-      "  }"
-      "  g_m_afail = 0;"
-      "}"
-      "static void w3c_moe_mock_test(void) {"
-      "  RtState *st = (RtState *)calloc(1, sizeof(*st)); assert(st);"
-      "  st->is_cuda = true; st->handle_seed = 1; st->cu.loaded = true; st->cu.is_mock = true;"
-      "  st->cu.ctx = (CUcontext)0x1; st->cu.stream = (CUstream)0x1;"
-      "  st->cu.cuMemAlloc_v2 = m_alloc; st->cu.cuMemFree_v2 = m_free;"
-      "  st->cu.cuMemsetD8Async = m_ms8; st->cu.cuMemsetD32Async = m_ms32;"
-      "  st->cu.cuMemcpyHtoD_v2 = m_h2d; st->cu.cuMemcpyHtoDAsync_v2 = m_h2da;"
-      "  st->cu.cuMemcpyDtoH_v2 = m_d2h; st->cu.cuMemcpyDtoHAsync_v2 = m_d2ha;"
-      "  st->cu.cuMemcpyDtoDAsync_v2 = m_d2da; st->cu.cuStreamSynchronize = m_sync;"
-      "  st->cu.cuEventCreate = m_ev_new; st->cu.cuEventDestroy_v2 = m_ev_del;"
-      "  st->cu.cuEventRecord = m_ev_rec; st->cu.cuEventSynchronize = m_ev_q;"
-      "  st->cu.cuStreamWaitEvent = m_st_wait; st->cu.cuStreamCreate = m_st_new;"
-      "  st->cu.cuStreamDestroy_v2 = m_st_del; st->cu.cuModuleUnload = m_unload;"
-      "  st->cu.cuLaunchKernel = m_launch; st->cublas.loaded = true;"
-      "  st->cublas.handle = (cublasHandle_t)0x1; st->cublas.cublasGemmEx = m_gemm;"
-      "  st->cublas.cublasSetMathMode = m_math; st->cublas.cublasSetStream_v2 = m_cstm;"
-      "  RtCudaMoe *moe = (RtCudaMoe *)calloc(1, sizeof(*moe)); assert(moe);"
-      "  moe->module = (CUmodule)0x1;"
-      "  for (int i = 0; i < 24; ++i) moe->fn[i] = (CUfunction)(uintptr_t)(0x1000u + (unsigned)i);"
-      "  st->cu.moe = moe;"
-      "  RtScale8Mod *s8 = (RtScale8Mod *)calloc(1, sizeof(*s8)); assert(s8);"
-      "  s8->mod = (CUmodule)0x1; s8->ctx = st->cu.ctx;"
-      "  for (int i = 0; i < 8; ++i) s8->fns[i] = (CUfunction)(uintptr_t)(0x2000u + (unsigned)i);"
-      "  st->scale8_state = s8;"
-      "  RtNcclApi sv_n = g_nccl; RtNcclP2pApi sv_p = g_nccl_p2p; RtDistGroup sv_g = g_dist_groups[0];"
-      "  const void *sv_own = g_rt_reg_owner; g_rt_reg_owner = st;"
-      "  memset(&g_nccl, 0, sizeof(g_nccl)); g_nccl.loaded = true; g_nccl.ncclAllGather = m_ag;"
-      "  g_nccl.ncclCommGetAsyncError = m_aerr; g_nccl.ncclGroupStart = m_g0; g_nccl.ncclGroupEnd = m_g0;"
-      "  g_nccl.ncclSend = m_sr; g_nccl.ncclRecv = m_rr;"
-      "  memset(&g_nccl_p2p, 0, sizeof(g_nccl_p2p)); g_nccl_p2p.tried = true; g_nccl_p2p.p2p_ok = true;"
-      "  g_nccl_p2p.ncclGroupStart = m_g0; g_nccl_p2p.ncclGroupEnd = m_g0;"
-      "  g_nccl_p2p.ncclSend = m_sr; g_nccl_p2p.ncclRecv = m_rr;"
-      "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));"
-      "  g_dist_groups[0].active = true; g_dist_groups[0].is_nccl = true; g_dist_groups[0].owner = st;"
-      "  g_dist_groups[0].world_size = 2; g_dist_groups[0].rank = 0; g_dist_groups[0].timeout_ms = 5000;"
-      "  g_dist_groups[0].nccl_comm = (ncclComm_t)0x1;"
-      "  RtMoeLayerShape s1 = {5, 4, 2, 16, 32};"
-      "  uint64_t ins1[5] = {0}, ins2[5] = {0}; char eb[256] = {0};"
-      "  assert(rt_alloc_slot(st, DT_BF16, 5 * 16, &ins1[0], eb, sizeof(eb)) >= 0);"
-      "  assert(rt_alloc_slot(st, DT_F32, 5 * 4, &ins1[1], eb, sizeof(eb)) >= 0);"
-      "  assert(rt_alloc_slot(st, DT_BF16, 4 * 16 * 64, &ins1[2], eb, sizeof(eb)) >= 0);"
-      "  assert(rt_alloc_slot(st, DT_BF16, 4 * 32 * 16, &ins1[3], eb, sizeof(eb)) >= 0);"
-      "  assert(rt_alloc_slot(st, DT_BF16, 5 * 16, &ins1[4], eb, sizeof(eb)) >= 0);"
-      "  { uint8_t *px = (uint8_t *)(uintptr_t)rt_lookup_handle(st, ins1[0])->dev_ptr;"
-      "    uint8_t *pdy = (uint8_t *)(uintptr_t)rt_lookup_handle(st, ins1[4])->dev_ptr;"
-      "    for (int t = 0; t < 5; ++t) { memset(px + t * 32, 0xC0 + t, 32); memset(pdy + t * 32, 0xD0 + t, 32); } }"
-      "  w3c_moe_sweep(st, NULL, -1, ins1, s1, 0, 0);"
-      "  ins2[0] = ins1[0]; ins2[1] = ins1[1]; ins2[4] = ins1[4];"
-      "  assert(rt_alloc_slot(st, DT_BF16, 2 * 16 * 64, &ins2[2], eb, sizeof(eb)) >= 0);"
-      "  assert(rt_alloc_slot(st, DT_BF16, 2 * 32 * 16, &ins2[3], eb, sizeof(eb)) >= 0);"
-      "  w3c_moe_sweep(st, &g_dist_groups[0], 0, ins2, s1, 0, 0);"
-      "  w3c_moe_sweep(st, &g_dist_groups[0], 0, ins2, s1, 1, 2);"
-      "  /* Exact op-row pins (stage 6 ret_b=200 & fwd-only seq+2) + live fwd-only seq pin. */"
-      "  { RtS8MoeOp fops[48], bops[48]; int64_t pst[12][6];"
-      "    int64_t fcfg[12] = {1, 1, 5, 5, 4, 2, 0, 0, 32, 8, 0, 0};"
-      "    int64_t nf = s8_as_moe_plan_exec((const uint8_t *)fcfg, 96, NULL, 0, (uint8_t *)fops, sizeof(fops));"
-      "    assert(nf == 8 && fops[0].op == 5 && fops[0].a == 128 && fops[0].b == 88 && fops[0].d == 0);"
-      "    assert(fops[1].op == 6 && fops[1].a == 128 && fops[1].b == 136 && fops[1].f == 1);"
-      "    assert(fops[5].op == 6 && fops[5].a == 128 && fops[5].b == 160 && fops[5].f == 2);"
-      "    assert(fops[6].op == 5 && fops[6].a == 160 && fops[6].b == 88 && fops[6].d == 1);"
-      "    assert(fops[7].op == 9 && fops[7].a == 88 && fops[7].b == 1 && fops[7].d == 0);"
-      "    int64_t nst = w8d_s8_epn_pipe_schedule(2, (uint8_t *)pst, sizeof(pst)); assert(nst > 0);"
-      "    int64_t bcfg[12] = {2, 2, 5, 2, 4, 2, 6, 3, 32, 8, nst, 0};"
-      "    int64_t nb = s8_as_moe_plan_exec((const uint8_t *)bcfg, 96, (const uint8_t *)pst, sizeof(pst),"
-      "                                     (uint8_t *)bops, sizeof(bops));"
-      "    int s6_seen = 0, op13_seen = 0;"
-      "    for (int64_t i = 0; i < nb; ++i) {"
-      "      if (bops[i].op == 5 && bops[i].b == 120) { assert(bops[i].a == 200 && bops[i].d == 1); ++s6_seen; }"
-      "      if (bops[i].op == 13) { assert(bops[i].a == 64 && bops[i].b == 96); ++op13_seen; }"
-      "    }"
-      "    assert(s6_seen == 2 && op13_seen == 1);"
-      "    uint64_t fouts[5] = {0}; char fec[64] = {0}, feb[256] = {0};"
-      "    g_m_afail = 0; g_m_aseq = 0; g_m_nseq = 0;"
-      "    assert(rt_moe_epn_exec(st, &g_dist_groups[0], 0, 10, ins2, s1, 0.01f, 0, false,"
-      "                           fouts, fec, feb, sizeof(feb)));"
-      "    assert(g_m_nseq == 3 && g_m_seqs[0] == 10 && g_m_seqs[1] == 11 && g_m_seqs[2] == 12);"
-      "    assert(fouts[0] != 0); rt_moe_drop(st, fouts[0]); rt_cu_pool_drain(st, false, 1, true); }"
-      "  for (int i = 0; i < 5; ++i) rt_moe_drop(st, ins1[i]);"
-      "  rt_moe_drop(st, ins2[2]); rt_moe_drop(st, ins2[3]);"
-      "  rt_cu_pool_drain(st, false, 1, true);"
-      "  rt_cuda_streams_shutdown(st); rt_scale8_shutdown(st); rt_moe_shutdown(st);"
-      "  assert(st->active_handles == 0 && g_m_live == 0);"
-      "  g_dist_groups[0] = sv_g; g_nccl = sv_n; g_nccl_p2p = sv_p; g_rt_reg_owner = sv_own;"
-      "  free(st);"
-      "}")
-    "\n"))
+;; The compiler flags among xs, or with want nil the files among them.
+(def- flags-of ((xs (list str)) (want bool)) -> (list str)
+  (cond ((null xs) nil)
+        ((equal (s/starts-with (car xs) "-") want) (cons (car xs) (flags-of (cdr xs) want)))
+        (t (flags-of (cdr xs) want))))
 
-;; Compiles and runs the trapping UBSan host-integration & bit-exact parity harness.
+;; Builds the production runtime with trapping UBSan, links the host driver to it, and runs the driver natively and under Memcheck.
+;; The runtime is compiled without optimization, so that every private function the driver calls keeps a body of its own, and with
+;; the public API headers, whose ABI facts the bridge table checks.
 (def- run-ubsan-host! ((tmp str) (objs (list str)) (cc (list str))) -> bool (!io !fs !fs-ro !exec)
-  (let* ((ar (find-tool "alien-run"))
-         (w3dir (sh/path-join tmp "w3_all"))
+  (let* ((w3dir (sh/path-join tmp "w3_all"))
          (_mw (sh/mkdir-p w3dir))
-         (wb (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                "--repo" "." "--out-dir" w3dir "--only" "w3") ""))
-         (_wb (chk! (cat "build Wave 3 leaves for UBSan host: " (at wb 2)) (fx= (at wb 0) 0)))
+         (_wb (build! "build Wave 3 leaves for the host driver"
+                      (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--repo" "." "--out-dir" w3dir "--only" "w3")))
          (w2r (rb/emit-ptx-overlays-into "." w3dir "w2only"))
-         (_w2 (chk! (cat "build Wave 2 leaves for UBSan host: " (str (cdr w2r))) (eq (car w2r) 'ok)))
-         (csrc (sh/path-join tmp "w3c_ubsan.c"))
-         (exe (sh/path-join tmp "w3c_ubsan"))
-         (_w (write-file csrc (cat (ubsan-harness-src) "\n" (ubsan-xfers-src) "\n"
-                                   (ubsan-p2p-src) "\n" (ubsan-moe-mock-src) "\n" (ubsan-fuzz-src))))
-         (cr (sh/exec-cmd (append (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                        "-Wall" "-Wextra" "-Werror"
-                                        "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
-                                        "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES" "-I." "-Iext/ml" csrc))
-                                  (append objs (append (list (sh/path-join w3dir "libml_w3_leaves.a"))
-                                                       (append (cdr w2r) (list "-o" exe "-pthread" "-ldl" "-lm"))))) "")))
-    (chk! (cat "UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
-    (let ((rr (sh/exec-cmd (list exe) "")))
-      (chk! (cat "UBSan run failed: " (at rr 1) (at rr 2))
-            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W3C_UBSAN_HOST_OK")))
-      (print "[OK] Trapping UBSan host-integration + bit-exact BF16/FNV/O(W log W) split/MoE parity")
-      t)))
+         (_w2 (chk! (cat "build Wave 2 leaves for the host driver: " (str (cdr w2r))) (eq (car w2r) 'ok)))
+         (rt-o (sh/path-join tmp "w3c_rt.o")) (drv-o (sh/path-join tmp "nccl_host_driver.o")) (exe (sh/path-join tmp "nccl_host_driver"))
+         (flags (append (ch/ubsan-trap-flags)
+                        (list "-std=c11" "-O0" "-I." "-Iext/ml" "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"
+                              "-DALIEN_ML_HAVE_W3D_LEAVES" "-D_GNU_SOURCE=" "-Dmain=rt_daemon_main" "-include" "ext/ml/rt_dlpack.h")
+                        (flags-of (cdr w2r) t)))
+         (_rt (build! "compile alien_ml_rt.c for the host driver"
+                      (append cc flags (list "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra"
+                                             "-Werror" "-Wno-unused-function" "-c" "ext/ml/alien_ml_rt.c" "-o" rt-o))))
+         (br-o (build-als! (sh/path-join (bridge-dir) "c_bridge.als") (sh/path-join tmp "c_bridge.o") (list "--allow-static-mut")))
+         (_drv (build! "compile nccl_host_driver.aln"
+                       (list (find-tool "alien") "--target" (host-target!) "-O2" "--verify-ir" "--lib-dir" "lib" "--lib-dir" (bridge-dir) "--lib-dir"
+                             "tests/ml/ffi/cuda_leaves/w31_pure_drivers" "--lib-dir" (host-dir) "--file" (sh/path-join (host-dir) "nccl_host_driver.aln")
+                             "--out-obj" drv-o)))
+         (_ln (build! "link the host driver"
+                      (append cc (ch/ubsan-trap-flags) (list drv-o br-o rt-o) objs (list (sh/path-join w3dir "libml_w3_leaves.a"))
+                              (flags-of (cdr w2r) nil) (list "-o" exe "-pthread" "-ldl" "-lm"))))
+         (table (write-bridge! tmp cc flags exe rt-o))
+         (vg (sh/which "valgrind")))
+    (run-host-driver! "host driver" (list exe table "20"))
+    (print "[OK] Trapping UBSan host-integration + bit-exact BF16/FNV/O(W log W) split/MoE parity")
+    (if (null vg) (print "[SKIP] Valgrind Memcheck of the host driver: valgrind not found")
+      (progn
+        (run-host-driver! "host driver under Memcheck"
+                          (vgs/valgrind-argv (str vg) tmp
+                                             (list "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all" exe
+                                                   table "0")))
+        (print "[OK] Valgrind Memcheck of the host driver: 0 errors, 0 leaks")))
+    t))
 
 ;; Asserts one command's result: exit 0 when `want` is "", else a failure whose output contains `want`.
 (def- chk-run! ((msg str) (r (tuple i64 str str)) (want str)) -> bool
@@ -1252,7 +730,7 @@
                               (drv-exe (sh/path-join tmp "w3c_drv"))
                               (_w (write-file drv-src (cat (driver-preamble) "\n" (driver-hr-s8-src) "\n" (driver-p2p-plans) "\n" (driver-os-p2p-src) "\n")))
                               (_fc (check-fail-closed-without-flag! cc tmp))
-                              (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
+                              (cr (sh/exec-cmd (list al "--target" (host-target!) "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
                               (_c1 (chk! (cat "compile direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
                               (lr (sh/exec-cmd (append (append cc (list drv-o)) (append objs (list "-o" drv-exe "-lm" "-lpthread"))) "")))
                          (chk! (cat "link direct C-ABI driver: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0))

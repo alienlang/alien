@@ -1,0 +1,95 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/dlrm_probe_drivers/dlrm_probe_cuda.aln
+;;; The 11 CUDA Driver API entry points that the DLRM kernel probe uses, loaded from libcuda.so.1, and native blocks. A call that
+;;; must succeed and does not ends the process with the status given here for its kind. Handles, addresses and sizes are unsigned
+;;; 64-bit values.
+
+(module dlrm_probe_cuda
+  (export Cu cu-open! cu-close! cu-kernel! cu-alloc! cu-free! cu-upload! cu-download! cu-launch cu-wait raw drop! stop!)
+
+  (extern-c x-dlopen "dlopen" ((p c-str) (fl i32)) -> c-ptr)
+  (extern-c x-dlsym "dlsym" ((h c-ptr) (nm c-str)) -> c-ptr)
+  (extern-c x-dlclose "dlclose" ((h c-ptr)) -> i32)
+  (extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-exit "_exit" ((code i32)) -> void)
+
+  ;; Prints why and ends the process with status code: 1 no usable driver, 2 bad usage, PTX file or module, 3 memory, 4 parity,
+  ;; 5 launch, 6 missing trap, 7 good launch refused, 8 unknown trap case.
+  (def stop! ((code i64) (why str)) -> bool (!io !ffi) (print-err (cat "[FAIL] " why)) (x-exit code) nil)
+  ;; Ends the process with status code unless rc is 0.
+  (def- ok0! ((code i64) (what str) (rc i64)) -> bool (!io !ffi) (if (= rc 0) t (stop! code (cat what " failed with status " (str rc)))))
+
+  ;; A host block of exactly n bytes, filled so that a byte nobody wrote is not 0.
+  (def raw ((n i64)) -> int (!io !ffi)
+    (let ((p (x-malloc n))) (if (= p 0) (stop! 3 "out of memory") nil) (x-memset p 90 n)))
+  ;; Frees host blocks.
+  (def drop! ((ps (list int))) -> bool !ffi (if (null ps) t (progn (x-free (car ps)) (drop! (cdr ps)))))
+
+  ;; The library and its entry points by address.
+  (struct Cu (lib int) (init int) (retain int) (current int) (load int) (function int) (alloc int) (free int) (htod int) (dtoh int) (launch-at int)
+             (sync int))
+
+  ;; Opens the library and looks up every entry point before the first call, then makes the primary context of GPU 0 current. RTLD_LAZY
+  ;; is 1.
+  (def cu-open! () -> Cu (!io !ffi)
+    (let ((h (x-dlopen "libcuda.so.1" 1)))
+      (if (= h 0) (stop! 1 "libcuda.so.1 cannot be loaded") nil)
+      (let ((c (make-cu h (entry h "cuInit") (entry h "cuDevicePrimaryCtxRetain") (entry h "cuCtxSetCurrent") (entry h "cuModuleLoadData")
+                        (entry h "cuModuleGetFunction") (entry h "cuMemAlloc_v2") (entry h "cuMemFree_v2") (entry h "cuMemcpyHtoD_v2")
+                        (entry h "cuMemcpyDtoH_v2") (entry h "cuLaunchKernel") (entry h "cuCtxSynchronize"))))
+        (ok0! 1 "cuInit" (call-c-fn (c-fn (u32) -> i32) (cu-init c) 0))
+        (let ((ctx (result! 1 "cuDevicePrimaryCtxRetain" (lambda ((o int)) -> i64 (call-c-fn (c-fn (c-ptr i32) -> i32) (cu-retain c) o 0)))))
+          (ok0! 1 "cuCtxSetCurrent" (call-c-fn (c-fn (c-ptr) -> i32) (cu-current c) ctx)))
+        c)))
+  ;; Address of entry point nm.
+  (def- entry ((h int) (nm str)) -> int (!io !ffi)
+    (let ((p (x-dlsym h nm))) (if (= p 0) (stop! 1 (cat "libcuda.so.1 lacks " nm)) nil) p))
+  ;; Closes the library.
+  (def cu-close! ((c Cu)) -> bool (!io !ffi) (ok0! 1 "dlclose" (x-dlclose (cu-lib c))))
+
+  ;; The handle or address that f stores in the cell it is given, once f has returned 0.
+  (def- result! ((code i64) (what str) (f (fn (int) i64 !ffi))) -> int (!io !ffi)
+    (let* ((cell (raw 8)) (rc (f cell))) (ok0! code what rc) (let ((v (ffi-read-ptr cell 0))) (drop! (list cell)) v)))
+
+  ;; Loads <dir>/<nm>.ptx and returns its kernel nm. The text is passed with its terminator and freed before the kernel is looked up.
+  (def cu-kernel! ((c Cu) (dir str) (nm str)) -> int (!io !ffi !fs-ro !try)
+    (let* ((path (cat dir "/" nm ".ptx")) (got (xa-try (lambda () -> str (read-file path)))) (ptx (if (eq (at got 0) 'ok) (str (at got 1)) "")) (n (len ptx)))
+      (if (= n 0) (stop! 2 (cat "cannot read " path)) nil)
+      (let ((text (raw (+ n 1))))
+        (ffi-write-bytes text n ptx)
+        (ffi-write-u8 text n 0)
+        (let ((m (result! 2 (cat "cuModuleLoadData of " nm) (lambda ((o int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (cu-load c) o text)))))
+          (drop! (list text))
+          (result! 2 (cat "cuModuleGetFunction of " nm) (lambda ((o int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (cu-function c) o m nm)))))))
+
+  ;; Allocates n device bytes.
+  (def cu-alloc! ((c Cu) (n i64)) -> int (!io !ffi)
+    (result! 3 "cuMemAlloc" (lambda ((o int)) -> i64 (call-c-fn (c-fn (c-ptr u64) -> i32) (cu-alloc c) o n))))
+  ;; Frees device blocks.
+  (def cu-free! ((c Cu) (ds (list int))) -> bool (!io !ffi)
+    (if (null ds) t (progn (ok0! 3 "cuMemFree" (call-c-fn (c-fn (u64) -> i32) (cu-free c) (car ds))) (cu-free! c (cdr ds)))))
+  ;; Copies n bytes to the device, and from it.
+  (def cu-upload! ((c Cu) (d int) (h int) (n i64)) -> bool (!io !ffi)
+    (ok0! 3 "cuMemcpyHtoD" (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (cu-htod c) d h n)))
+  (def cu-download! ((c Cu) (h int) (d int) (n i64)) -> bool (!io !ffi)
+    (ok0! 3 "cuMemcpyDtoH" (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (cu-dtoh c) h d n)))
+
+  ;; Puts each of vs in a cell of its own, 8 bytes wide for the first n64 and 4 after, and the cells' addresses at p; returns the cells.
+  (def- cells! ((p int) (n64 i64) (vs (list int))) -> (list int) (!io !ffi)
+    (if (null vs) nil
+      (let ((cell (raw (if (> n64 0) 8 4))))
+        (if (> n64 0) (ffi-write-u64 cell 0 (car vs)) (ffi-write-i32 cell 0 (int32 (car vs))))
+        (ffi-write-ptr p 0 cell)
+        (cons cell (cells! (+ p 8) (- n64 1) (cdr vs))))))
+  ;; A dimension, which is far below 2^31.
+  (def- int32 ((v int)) -> i64 (if (and (fixnump v) (>= v 0) (< v 2147483648)) v (error (cat "dimension out of range: " (str v)))))
+  ;; Status of cuLaunchKernel for grid #(x y z) with bx threads per block; wide arguments are 64-bit, and dims, which follow, 32-bit.
+  (def cu-launch ((c Cu) (f int) (grid (vec i64)) (bx i64) (wide (list int)) (dims (list int))) -> i64 (!io !ffi)
+    (let* ((p (raw (* 8 (+ (length wide) (length dims))))) (cells (cells! p (length wide) (append wide dims)))
+           (rc (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (cu-launch-at c) f (at grid 0) (at grid 1) (at grid 2) bx 1 1 0
+                          0 p 0)))
+      (drop! (cons p cells))
+      rc))
+  ;; Status of cuCtxSynchronize.
+  (def cu-wait ((c Cu)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (cu-sync c))))

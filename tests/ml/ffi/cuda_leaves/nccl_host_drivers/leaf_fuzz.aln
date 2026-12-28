@@ -1,0 +1,94 @@
+;;; tests/ml/ffi/cuda_leaves/nccl_host_drivers/leaf_fuzz.aln
+;;; Calls every leaf of the NCCL, one-shot and 8-GPU leaf objects with random bytes, hostile lengths and extreme numbers. No result
+;;; is checked: a leaf must neither trap nor loop, and the suite sees either as a process that died.
+
+(module leaf_fuzz
+  (import exact_blocks :only (raw zeros drop!))
+  (import nccl_host_kit)
+  (import str :as s)
+  (export fuzz-leaves!)
+
+  (extern-c x-alarm "alarm" ((sec u32)) -> u32)
+
+  ;; One row per call: the leaf, then its arguments. b, o and w are blocks and 1, 2 and 3 random lengths; a, c and d are numbers drawn
+  ;; once per round and ? one drawn for each use; #n is n; bn is block b, or NULL every 16th round, and wn every 32nd.
+  (def- calls () -> (list str)
+    (list
+      "hr_as_parse_u64_bound b 1 a c o 2" "hr_as_parse_i64_bound b 1 a c o 2" "hr_as_cfg_bytes a c d ? ? ?" "hr_as_chunk a"
+      "hr_as_offset a c d" "hr_as_eligible b 1" "hr_as_parse_cpulist b 1 o 2 a" "hr_as_all_ok b 1 a c" "hr_as_shm_name_ok b 1"
+      "hr_as_part a c d ? o 2" "hr_as_pipe_chunk b 1 o 2" "hr_as_pf_match b 1 o 2" "hr_as_thread_want b 1 a c"
+      "s8_as_plan_op b 1 o 2 w 3" "s8_as_moe_validate b 1 o 2" "s8_as_moe_padded_numel a c d o 2" "s8_as_moe_plan_counts b 1 o 2 w 3"
+      "s8_as_moe_reorder_spans b 1 o 2 w 3" "s8_as_moe_pack_spans b 1 o 2 w 3" "s8_as_moe_plan_prep bn 1 wn 3"
+      "s8_as_moe_plan_exec b 1 on 2 wn 3" "os_as_parse_mask b 1" "os_as_fnv1a b 1 a" "os_as_mm_probe_caps b 1 o 2" "os_as_cfg_bytes b 1"
+      "os_as_req_mask a c d ?" "os_as_req_two b 1" "os_as_engine_default a c d ? ?" "os_as_parse_i64_bound b 1 a c o 2" "os_as_align_sz a c"
+      "os_as_chan_geom a c d o 2" "os_as_build_cands a c o 2" "os_as_fallback_bytes a c d" "os_as_rec_init o 2 a c d ?"
+      "os_as_rec_verify b 1 a c d" "os_as_shm_name_ok b 1" "os_as_mm_nonce_pack a c" "os_as_mm_nonce_unpack a c o 2"
+      "os_as_mm_match_peer_pid b 1 a c d" "os_as_after_exchange_needed b 1" "os_as_blocks a c" "os_as_ts_blocks a c" "os_as_eligible b 1"
+      "os_as_twoshot b 1 a c d" "os_as_tmo_ns a c" "os_as_pg_info_why a c d" "p2p_as_parse_timeout_ms b 1 a" "p2p_as_wait_decision a c d ? ?"
+      "p2p_as_ag_validate_counts b 1 a c o 2" "p2p_as_sendrecv_validate a c d ? ?" "p2p_as_split_local_validate a c d ?"
+      "p2p_as_split_plan b 1 a c o 2" "p2p_as_uid_is_zero b 1" "p2p_as_find_not_ready b 1 a" "p2p_as_dev_ranges_overlap a c d ?"
+      "p2p_as_align_up_256 a" "p2p_as_ar_clamp_geom a c o 2" "p2p_as_ar_agree_check b 1 a o 2" "p2p_as_ar_topo_decide b 1 a o 2"
+      "p2p_as_ar_all_ok b 1 a c" "p2p_as_ar_eligible b 1" "p2p_as_ar_launch_plan b 1 o 2" "p2p_as_ar_rmsnorm_plan a c d ? ?"
+      "p2p_as_parse_redop b 1" "p2p_as_parse_wire_prec b 1" "p2p_as_cast_grid a c d" "p2p_as_wait_slot_has b 1 a c d"
+      "p2p_as_wait_slot_add o 2 a c d" "p2p_as_comm_plan b 1 o 2 w 3" "p2p_as_split_uid b 1 a c w 3" "p2p_as_gather_geometry a c d #0 w 3"
+      "p2p_as_shards b 1 a c #0 d w 3" "p2p_as_grace a c" "p2p_as_resize a c d" "p2p_as_topo_vote a c d b 1" "p2p_as_route w 3 b 1 o 2"
+      "p2p_as_info b 1 a c d #1 w 3" "p2p_as_track w 3 a c d" "p2p_as_async_plan b 1 o 2 o 2 w 3"))
+
+  ;; ---- Random numbers: the generator's state is one unsigned word at sd ----
+
+  ;; Next xorshift64* number, unsigned.
+  (def- draw ((sd int)) -> int !ffi
+    (let* ((x0 (ffi-read-u64 sd 0)) (x1 (u64-xor x0 (u64-shr x0 12))) (x2 (u64-xor x1 (u64-shl x1 25))) (x (u64-xor x2 (u64-shr x2 27))))
+      (ffi-write-u64 sd 0 x)
+      (u64* x 2685821657736338717)))
+  ;; Numbers at which checks tend to go wrong.
+  (def- edges () -> (vec int)
+    (vec 0 1 2 4 8 16 32 48 56 64 80 88 96 128 255 256 65535 65536 2147483647 2147483648 4294967295 281474976710656 4611686018427387904
+         9223372036854775808 18446744073709551614 18446744073709551615))
+  ;; One of n choices.
+  (def- choice ((sd int) (n i64)) -> i64 !ffi (small (mod (draw sd) n)))
+  (def- small ((v int)) -> i64 (if (fixnump v) v 0))
+  ;; An edge number or any number.
+  (def- pick ((sd int)) -> int !ffi
+    (let ((r (draw sd))) (if (= (u64-and r 1) 1) (at (edges) (small (mod (u64-shr r 1) (len (edges))))) r)))
+  ;; Block lengths that callers get wrong, as well as good ones.
+  (def- length-of ((sd int)) -> int !ffi (at (vec -1 (int64-min) 0 1 7 20 48 56 64 88 96 216 256 1024 4160) (choice sd 15)))
+  ;; Fills words [i, 128) of p, one in four with an edge number.
+  (def- fill-words! ((sd int) (p int) (i i64)) -> bool !ffi
+    (if (= i 128) t (progn (ffi-write-u64 p (* 8 i) (if (= (choice sd 4) 0) (pick sd) (draw sd))) (fill-words! sd p (+ i 1)))))
+
+  ;; ---- Rounds ----
+
+  ;; Value of argument word a in round i, where env maps the round's names.
+  (def- arg ((sd int) (env (map str int)) (i i64) (a str)) -> int !ffi
+    (cond ((equal a "?") (pick sd))
+          ((equal a "#0") 0)
+          ((equal a "#1") 1)
+          ((or (equal a "bn") (equal a "on")) (if (= (mod i 16) 0) 0 (get env (sub a 0 1))))
+          ((equal a "wn") (if (= (mod i 32) 0) 0 (get env "w")))
+          (t (get env a))))
+  (def- args ((sd int) (env (map str int)) (i i64) (as (list str))) -> (list int) !ffi
+    (if (null as) nil (let ((v (arg sd env i (car as)))) (cons v (args sd env i (cdr as))))))
+  ;; Makes the calls of rows.
+  (def- call-all! ((sd int) (env (map str int)) (i i64) (rows (list (list str)))) -> bool (!io !ffi)
+    (if (null rows) t (progn (leaf (car (car rows)) (args sd env i (cdr (car rows)))) (call-all! sd env i (cdr rows)))))
+
+  ;; Rounds i to 255 on the blocks b, o and w.
+  (def- rounds! ((sd int) (b int) (o int) (w int) (rows (list (list str))) (i i64)) -> bool (!io !ffi)
+    (if (= i 256) t
+      (progn
+        (fill-words! sd b 0) (fill-words! sd o 0) (fill-words! sd w 0)
+        (let* ((l1 (length-of sd)) (l2 (length-of sd)) (l3 (length-of sd)) (a (pick sd)) (c (pick sd)) (d (pick sd)))
+          (call-all! sd (map "b" b "o" o "w" w "1" l1 "2" l2 "3" l3 "a" a "c" c "d" d) i rows))
+        (rounds! sd b o w rows (+ i 1)))))
+  (def- split-rows ((ls (list str))) -> (list (list str)) (if (null ls) nil (cons (s/split-ws (car ls)) (split-rows (cdr ls)))))
+
+  ;; 256 rounds from one seed; returns the number of leaves. SIGALRM ends a round that hangs for more than seconds.
+  (def fuzz-leaves! ((seconds i64)) -> i64 (!io !ffi)
+    (let ((sd (raw 8)) (b (zeros 4608)) (o (zeros 4608)) (w (zeros 4608)))
+      (ffi-write-u64 sd 0 16992871142265378)
+      (x-alarm seconds)
+      (rounds! sd b o w (split-rows (calls)) 0)
+      (x-alarm 0)
+      (drop! (list sd b o w))
+      (length (calls)))))

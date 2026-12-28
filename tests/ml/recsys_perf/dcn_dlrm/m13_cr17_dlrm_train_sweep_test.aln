@@ -1,5 +1,8 @@
 ;;; tests/ml/recsys_perf/dcn_dlrm/m13_cr17_dlrm_train_sweep_test.aln -- CR17-W9 DLRM-V2 vectorized train sweep verification.
 ;;;
+;;; The driver-API probe (dlrm_probe_drivers/) is Alien. Gate 2b runs it on the GPU, and Gate 1d on any Linux host against a strict
+;;; libcuda stand-in.
+;;;
 ;;; Verifies:
 ;;;   * Gate 1a: ml.cuda_dlrm_train_kernels, ml.cuda_dlrm_train_fused, ml.cuda_dlrm_fused compile
 ;;;     under --caps none with 0 !dyn and 0 bra.uni.
@@ -7,10 +10,12 @@
 ;;;     (native sm_90 PTX) for all new & upgraded DLRM training kernels.
 ;;;   * Gate 1c: Large-batch (B=2,100,000) grid & plan compilation (batch on grid.x, gy <= 65535) +
 ;;;     huge-N fallback to LT_GEMM + bias-relu.
+;;;   * Gate 1d: The driver-API probe of Gate 2b on a libcuda stand-in: FP64 parity, 719 traps, injected driver faults, a missing
+;;;     entry point, the exact call trace, and Memcheck.
 ;;;   * Gate 2a: Independent FP64 CPU reference parity across f32/bf16/f16 on direct kernels AND full
 ;;;     compiled training plans for aligned (B=32, nt=8, D=64) and odd (B=17, nt=3, D=13) shapes +
 ;;;     A/B/A bit-exact CUDA-Graph replay.
-;;;   * Gate 2b: NaN propagation (max.NaN.f32) on dlrm-smallk-bias-relu + live C11 CUDA driver-API
+;;;   * Gate 2b: NaN propagation (max.NaN.f32) on dlrm-smallk-bias-relu + live CUDA driver-API
 ;;;     +2B/+4B misaligned-pointer FP64 parity & strict 719 traps (blockDim, grid.x/y/z, short len,
 ;;;     sub-element alignment + OK control) on all 5 new/updated kernels across f32/bf16/f16.
 ;;;   * Gate 2c: Live 719 trap guards (control OK + undersized buffer / bad grid -> ERR_SESSION_POISONED)
@@ -20,6 +25,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import valgrind_support :as vgs)
+(import ml.cabi_harness :as ch)
 (import ml.runtime :as rt)
 (import ml.math_pure :as mp)
 (import ml.cuda_dlrm_fused :as df)
@@ -573,346 +580,166 @@
     (check (cat "finite row broken in smallk " (str d) " v8=" (str v8)) (and (f64= v8 v8) (f64> v8 0.0)))
     t))
 
-;; C11 driver-API probe header: dlopen(libcuda.so.1), f32/bf16/f16 codecs, LCG & FP64 rel_l2 helpers.
-(def- c-probe-hdr () -> str
-  (string-join
-    (list
-      "#include <dlfcn.h>"
-      "#include <math.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "typedef int (*cu_init_fn)(unsigned); typedef int (*cu_pctx_fn)(void**, int); typedef int (*cu_setctx_fn)(void*);"
-      "typedef int (*cu_load_fn)(void**, const void*); typedef int (*cu_getfn_fn)(void**, void*, const char*);"
-      "typedef int (*cu_alloc_fn)(uint64_t*, size_t); typedef int (*cu_free_fn)(uint64_t); typedef int (*cu_sync_fn)(void);"
-      "typedef int (*cu_htod_fn)(uint64_t, const void*, size_t); typedef int (*cu_dtoh_fn)(void*, uint64_t, size_t);"
-      "typedef int (*cu_launch_fn)(void*, unsigned,unsigned,unsigned, unsigned,unsigned,unsigned, unsigned, void*, void**, void**);"
-      "typedef struct { cu_init_fn init; cu_pctx_fn retain; cu_setctx_fn setc; cu_load_fn load; cu_getfn_fn getfn;"
-      "  cu_alloc_fn alloc; cu_free_fn dfree; cu_htod_fn htod; cu_dtoh_fn dtoh; cu_launch_fn launch; cu_sync_fn sync; } Cu;"
-      "static int cu_open(Cu *c) {"
-      "  void *l = dlopen(\"libcuda.so.1\", RTLD_LAZY); if (!l) return 1;"
-      "  c->init=(cu_init_fn)dlsym(l,\"cuInit\"); c->retain=(cu_pctx_fn)dlsym(l,\"cuDevicePrimaryCtxRetain\");"
-      "  c->setc=(cu_setctx_fn)dlsym(l,\"cuCtxSetCurrent\"); c->load=(cu_load_fn)dlsym(l,\"cuModuleLoadData\");"
-      "  c->getfn=(cu_getfn_fn)dlsym(l,\"cuModuleGetFunction\"); c->alloc=(cu_alloc_fn)dlsym(l,\"cuMemAlloc_v2\");"
-      "  c->dfree=(cu_free_fn)dlsym(l,\"cuMemFree_v2\"); c->htod=(cu_htod_fn)dlsym(l,\"cuMemcpyHtoD_v2\");"
-      "  c->dtoh=(cu_dtoh_fn)dlsym(l,\"cuMemcpyDtoH_v2\"); c->launch=(cu_launch_fn)dlsym(l,\"cuLaunchKernel\");"
-      "  c->sync=(cu_sync_fn)dlsym(l,\"cuCtxSynchronize\");"
-      "  void *ctx=NULL; return (c->init(0)||c->retain(&ctx,0)||c->setc(ctx)) ? 1 : 0;"
-      "}"
-      "static void *load_fn(Cu *c, const char *dir, const char *nm) {"
-      "  char p[512]; snprintf(p, sizeof(p), \"%s/%s.ptx\", dir, nm);"
-      "  FILE *f = fopen(p, \"rb\"); if (!f) { fprintf(stderr, \"open %s failed\\n\", p); exit(2); }"
-      "  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);"
-      "  char *buf = malloc((size_t)sz + 1); size_t rd = fread(buf, 1, (size_t)sz, f); buf[rd] = 0; fclose(f);"
-      "  void *mod = NULL, *fn = NULL; int r = c->load(&mod, buf); free(buf);"
-      "  if (r || c->getfn(&fn, mod, nm)) { fprintf(stderr, \"load %s failed r=%d\\n\", nm, r); exit(2); }"
-      "  return fn;"
-      "}"
-      "static uint16_t f32_to_bf16(float x) { uint32_t u; memcpy(&u, &x, 4); return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }"
-      "static float bf16_to_f32(uint16_t h) { uint32_t u = ((uint32_t)h) << 16; float f; memcpy(&f, &u, 4); return f; }"
-      "static uint16_t f32_to_f16(float x) {"
-      "  uint32_t u; memcpy(&u, &x, 4); uint32_t s = (u >> 16) & 0x8000u; int e = (int)((u >> 23) & 0xffu) - 112;"
-      "  uint32_t m = u & 0x7fffffu; if (e <= 0) return (uint16_t)s; if (e >= 31) return (uint16_t)(s | 0x7c00u);"
-      "  return (uint16_t)(s | (((uint32_t)e << 10) + ((m + 0x1000u) >> 13)));"
-      "}"
-      "static float f16_to_f32(uint16_t h) {"
-      "  uint32_t s = ((uint32_t)(h & 0x8000u)) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu, u;"
-      "  if (e == 0) { if (m == 0) u = s; else { int sh = 0; while (!(m & 0x400u)) { m <<= 1; sh++; } u = s | ((uint32_t)(127 - 14 - sh) << 23) | ((m & 0x3ffu) << 13); } }"
-      "  else if (e == 31) u = s | 0x7f800000u | (m << 13); else u = s | ((e + 112u) << 23) | (m << 13);"
-      "  float f; memcpy(&f, &u, 4); return f;"
-      "}"
-      "static void gen_arr(double *a, int n, uint32_t seed, double sc) {"
-      "  uint32_t x = seed; for (int i = 0; i < n; ++i) { x = (x * 1103515245u + 12345u) & 0x7fffffffu; a[i] = sc * (2.0 * ((double)x / 2147483647.0) - 1.0); }"
-      "}"
-      "static uint64_t up_off(Cu *c, const double *a, int n, int dt, uint64_t *raw_out, size_t off) {"
-      "  size_t esz = (dt == 0) ? 4 : 2; size_t nb = (size_t)n * esz; uint64_t p = 0;"
-      "  if (c->alloc(&p, nb + 32)) { exit(3); } *raw_out = p;"
-      "  uint8_t *tmp = malloc(nb);"
-      "  for (int i = 0; i < n; ++i) { if (dt == 0) { float v = (float)a[i]; memcpy(tmp + i * 4, &v, 4); }"
-      "    else { uint16_t h = (dt == 1) ? f32_to_bf16((float)a[i]) : f32_to_f16((float)a[i]); memcpy(tmp + i * 2, &h, 2); } }"
-      "  if (c->htod(p + off, tmp, nb)) { exit(3); } free(tmp); return p + off;"
-      "}"
-      "static void dl_off(Cu *c, uint64_t ptr, int n, int dt, double *out) {"
-      "  size_t esz = (dt == 0) ? 4 : 2; size_t nb = (size_t)n * esz; uint8_t *tmp = malloc(nb);"
-      "  if (c->dtoh(tmp, ptr, nb)) exit(3);"
-      "  for (int i = 0; i < n; ++i) { if (dt == 0) { float v; memcpy(&v, tmp + i * 4, 4); out[i] = v; }"
-      "    else { uint16_t h; memcpy(&h, tmp + i * 2, 2); out[i] = (dt == 1) ? bf16_to_f32(h) : f16_to_f32(h); } }"
-      "  free(tmp);"
-      "}"
-      "static void chk_l2(const char *tag, const double *g, const double *r, int n, int dt) {"
-      "  double d2 = 0.0, r2 = 0.0; for (int i = 0; i < n; ++i) { double d = g[i] - r[i]; d2 += d * d; r2 += r[i] * r[i]; }"
-      "  double err = sqrt(d2 / (r2 > 1e-24 ? r2 : 1e-24)); double tol = (dt == 0) ? 1e-5 : ((dt == 2) ? 2e-2 : 6e-2);"
-      "  if (!(err <= tol)) { fprintf(stderr, \"[FAIL] %s err=%g > tol=%g\\n\", tag, err, tol); exit(4); }"
-      "}")
-    "\n"))
+;; ---------------------------------------------------------------------------
+;; The driver-API probe (dlrm_probe_drivers/): every kernel on misaligned arrays, and bad launches that must trap
+;; ---------------------------------------------------------------------------
 
-;; C11 driver-API probe parity checks: +4B (f32) / +2B (bf16/f16) misaligned ptrs on all 5 kernels vs FP64 ref.
-(def- c-probe-parity () -> str
-  (string-join
-    (list
-      "static void parity_all(Cu *c, const char *dir) {"
-      "  const char *dts[3] = {\"f32\", \"bf16\", \"f16\"};"
-      "  for (int dt = 0; dt < 3; ++dt) {"
-      "    size_t off = (dt == 0) ? 4 : 2; char nm[128];"
-      "    /* 1. dlrm-smallk-bias-relu (+off on x,w,b,y) */"
-      "    { uint32_t B=32, N=32, K=13; double x[32*13], w[32*13], bi[32], ref[32*32], got[32*32];"
-      "      gen_arr(x,32*13,101,0.4); gen_arr(w,32*13,203,0.3); gen_arr(bi,32,307,0.1);"
-      "      for(uint32_t r=0;r<B;++r) for(uint32_t j=0;j<N;++j){ double s=bi[j]; for(uint32_t k=0;k<K;++k) s+=x[r*K+k]*w[j*K+k]; ref[r*N+j]=s>0?s:0; }"
-      "      uint64_t rx,rw,rb,ry, px=up_off(c,x,B*K,dt,&rx,off), pw=up_off(c,w,N*K,dt,&rw,off), pb=up_off(c,bi,N,dt,&rb,off);"
-      "      if(c->alloc(&ry,(size_t)B*N*4+32)) { exit(3); } uint64_t py=ry+off;"
-      "      uint64_t lx=B*K, lw=N*K, lb=N, ly=B*N; void *args[11]={&px,&lx,&pw,&lw,&pb,&lb,&py,&ly,&B,&N,&K};"
-      "      snprintf(nm,sizeof(nm),\"dlrm_smallk_bias_relu_%s\",dts[dt]); void *fn=load_fn(c,dir,nm);"
-      "      if(c->launch(fn,1,1,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
-      "      dl_off(c,py,B*N,dt,got); chk_l2(nm,got,ref,B*N,dt);"
-      "      c->dfree(rx); c->dfree(rw); c->dfree(rb); c->dfree(ry); }"
-      "    /* 2. dlrm-out-bwd-relu-colsum (+off on dt ptrs, +4B on f32 partials) */"
-      "    { uint32_t M=32, N=32, S=2; double dl[32], h[32*32], wo[32], rdz[32*32], rdw[64]={0}, rdb[64]={0}, gdz[32*32], gdw[64], gdb[64];"
-      "      gen_arr(dl,32,401,0.5); gen_arr(h,32*32,503,0.5); gen_arr(wo,32,607,0.4);"
-      "      for(uint32_t r=0;r<M;++r){ uint32_t sp=r/16; for(uint32_t j=0;j<N;++j){ double hv=h[r*N+j], z=hv>0?dl[r]*wo[j]:0; rdz[r*N+j]=z; rdw[sp*N+j]+=dl[r]*hv; rdb[sp*N+j]+=z; } }"
-      "      uint64_t r0,r1,r2,r3,r4,r5, p0=up_off(c,dl,M,dt,&r0,off), p1=up_off(c,h,M*N,dt,&r1,off), p2=up_off(c,wo,N,dt,&r2,off);"
-      "      if(c->alloc(&r3,(size_t)M*N*4+32)||c->alloc(&r4,(size_t)S*N*4+32)||c->alloc(&r5,(size_t)S*N*4+32)) exit(3);"
-      "      uint64_t p3=r3+off, p4=r4+4, p5=r5+4, l0=M, l1=M*N, l2=N, l3=M*N, l4=S*N, l5=S*N;"
-      "      void *args[15]={&p0,&l0,&p1,&l1,&p2,&l2,&p3,&l3,&p4,&l4,&p5,&l5,&M,&N,&S};"
-      "      snprintf(nm,sizeof(nm),\"dlrm_out_bwd_relu_colsum_%s\",dts[dt]); void *fn=load_fn(c,dir,nm);"
-      "      if(c->launch(fn,1,S,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
-      "      dl_off(c,p3,M*N,dt,gdz); dl_off(c,p4,S*N,0,gdw); dl_off(c,p5,S*N,0,gdb);"
-      "      chk_l2(nm,gdz,rdz,M*N,dt); chk_l2(nm,gdw,rdw,S*N,dt); chk_l2(nm,gdb,rdb,S*N,dt);"
-      "      c->dfree(r0); c->dfree(r1); c->dfree(r2); c->dfree(r3); c->dfree(r4); c->dfree(r5); }"
-      "    /* 3. dlrm-relu-bwd-colsum (+off on dx,h,dz, +4B on db_part) */"
-      "    { uint32_t M=32, N=32, S=2; double dx[32*32], h[32*32], rdz[32*32], rdb[64]={0}, gdz[32*32], gdb[64];"
-      "      gen_arr(dx,32*32,701,0.5); gen_arr(h,32*32,709,0.5);"
-      "      for(uint32_t r=0;r<M;++r){ uint32_t sp=r/16; for(uint32_t j=0;j<N;++j){ double z=h[r*N+j]>0?dx[r*N+j]:0; rdz[r*N+j]=z; rdb[sp*N+j]+=z; } }"
-      "      uint64_t r0,r1,r2,r3, p0=up_off(c,dx,M*N,dt,&r0,off), p1=up_off(c,h,M*N,dt,&r1,off);"
-      "      if(c->alloc(&r2,(size_t)M*N*4+32)||c->alloc(&r3,(size_t)S*N*4+32)) exit(3);"
-      "      uint64_t p2=r2+off, p3=r3+4, l0=M*N, l1=M*N, l2=M*N, l3=S*N;"
-      "      void *args[11]={&p0,&l0,&p1,&l1,&p2,&l2,&p3,&l3,&M,&N,&S};"
-      "      snprintf(nm,sizeof(nm),\"dlrm_relu_bwd_colsum_%s\",dts[dt]); void *fn=load_fn(c,dir,nm);"
-      "      if(c->launch(fn,1,S,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
-      "      dl_off(c,p2,M*N,dt,gdz); dl_off(c,p3,S*N,0,gdb); chk_l2(nm,gdz,rdz,M*N,dt); chk_l2(nm,gdb,rdb,S*N,dt);"
-      "      c->dfree(r0); c->dfree(r1); c->dfree(r2); c->dfree(r3); }"
-      "    /* 4. dlrm-dot-interact-concat (+off on dense,sparse,out) */"
-      "    { uint32_t B=8, T=8, D=32, I=72; double dn[8*32], sp[8*8*32], ref[8*72]={0}, got[8*72];"
-      "      gen_arr(dn,8*32,801,0.4); gen_arr(sp,8*8*32,809,0.4);"
-      "      for(uint32_t b=0;b<B;++b){ for(uint32_t j=0;j<D;++j) ref[b*I+j]=dn[b*D+j]; uint32_t p=0;"
-      "        for(uint32_t r=0;r<=T;++r) for(uint32_t q=r+1;q<=T;++q){ double s=0; const double *a=(r==0)?&dn[b*D]:&sp[(b*T+r-1)*D], *v=&sp[(b*T+q-1)*D]; for(uint32_t j=0;j<D;++j) s+=a[j]*v[j]; ref[b*I+D+p++]=s; } }"
-      "      uint64_t r0,r1,r2, p0=up_off(c,dn,B*D,dt,&r0,off), p1=up_off(c,sp,B*T*D,dt,&r1,off);"
-      "      if(c->alloc(&r2,(size_t)B*I*4+32)) { exit(3); } uint64_t p2=r2+off, l0=B*D, l1=B*T*D, l2=B*I;"
-      "      void *args[10]={&p0,&l0,&p1,&l1,&p2,&l2,&B,&T,&D,&I};"
-      "      snprintf(nm,sizeof(nm),\"dlrm_dot_interact_concat_%s_%s_%s\",dts[dt],dts[dt],dts[dt]); void *fn=load_fn(c,dir,nm);"
-      "      if(c->launch(fn,B,1,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
-      "      dl_off(c,p2,B*I,dt,got); chk_l2(nm,got,ref,B*I,dt); c->dfree(r0); c->dfree(r1); c->dfree(r2); }"
-      "    /* 5. dlrm-dot-interact-bwd (+off on dout,dense,sparse,ddense,dsparse) */"
-      "    { uint32_t B=8, T=8, D=32, I=72; double d0[8*72], dn[8*32], sp[8*8*32], rdb[8*32]={0}, rds[8*8*32]={0}, gdb[8*32], gds[8*8*32];"
-      "      gen_arr(d0,8*72,901,0.4); gen_arr(dn,8*32,907,0.4); gen_arr(sp,8*8*32,911,0.4);"
-      "      for(uint32_t b=0;b<B;++b){ for(uint32_t j=0;j<D;++j) rdb[b*D+j]=d0[b*I+j]; uint32_t p=0;"
-      "        for(uint32_t r=0;r<=T;++r) for(uint32_t q=r+1;q<=T;++q){ double g=d0[b*I+D+p++];"
-      "          for(uint32_t j=0;j<D;++j){ if(r==0){ rdb[b*D+j]+=g*sp[(b*T+q-1)*D+j]; rds[(b*T+q-1)*D+j]+=g*dn[b*D+j]; }"
-      "            else { rds[(b*T+r-1)*D+j]+=g*sp[(b*T+q-1)*D+j]; rds[(b*T+q-1)*D+j]+=g*sp[(b*T+r-1)*D+j]; } } } }"
-      "      uint64_t r0,r1,r2,r3,r4, p0=up_off(c,d0,B*I,dt,&r0,off), p1=up_off(c,dn,B*D,dt,&r1,off), p2=up_off(c,sp,B*T*D,dt,&r2,off);"
-      "      if(c->alloc(&r3,(size_t)B*D*4+32)||c->alloc(&r4,(size_t)B*T*D*4+32)) exit(3);"
-      "      uint64_t p3=r3+off, p4=r4+off, l0=B*I, l1=B*D, l2=B*T*D, l3=B*D, l4=B*T*D;"
-      "      void *args[14]={&p0,&l0,&p1,&l1,&p2,&l2,&p3,&l3,&p4,&l4,&B,&T,&D,&I};"
-      "      snprintf(nm,sizeof(nm),\"dlrm_dot_interact_bwd_%s\",dts[dt]); void *fn=load_fn(c,dir,nm);"
-      "      if(c->launch(fn,B,1,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
-      "      dl_off(c,p3,B*D,dt,gdb); dl_off(c,p4,B*T*D,dt,gds); chk_l2(nm,gdb,rdb,B*D,dt); chk_l2(nm,gds,rds,B*T*D,dt);"
-      "      c->dfree(r0); c->dfree(r1); c->dfree(r2); c->dfree(r3); c->dfree(r4); }"
-      "  }"
-      "  printf(\"[OK] driver-api +2B/+4B misaligned FP64 parity: 15/15 kernels pass\\n\");"
-      "}")
-    "\n"))
+;; Directory of the probe's sources.
+(def- probe-dir () -> str "tests/ml/recsys_perf/dcn_dlrm/dlrm_probe_drivers")
 
-;; C11 driver-API extra parity: dlrm-copy-cols pad/unpad (+2B/+4B misaligned & grid-stride) and
-;; dlrm-dot-interact-bwd M=37 > 32 (nt=36, D=32, istr=700) 16-bit/f32 vector d_sym div-path parity.
-(def- c-probe-parity-extra () -> str
-  (string-join
-    (list
-      "static void parity_extra(Cu *c, const char *dir) {"
-      "  const char *dts[3] = {\"f32\", \"bf16\", \"f16\"};"
-      "  for (int dt = 0; dt < 3; ++dt) {"
-      "    size_t off = (dt == 0) ? 4 : 2; char nm[128];"
-      "    snprintf(nm, sizeof(nm), \"dlrm_copy_cols_%s\", dts[dt]); void *fn = load_fn(c, dir, nm);"
-      "    /* 6a. dlrm-copy-cols pad (src_n < dst_n, canary-prefilled dst -> zero-filled pad cols) + misaligned */"
-      "    { uint32_t M=17, SN=13, DN=20; double s[17*13], ref[17*20], got[17*20]; gen_arr(s,17*13,1001+dt,0.5);"
-      "      for(uint32_t r=0;r<M;++r) for(uint32_t j=0;j<DN;++j) ref[r*DN+j]=(j<SN)?s[r*SN+j]:0.0;"
-      "      uint64_t rs, rd, ps=up_off(c,s,M*SN,dt,&rs,off);"
-      "      if(c->alloc(&rd,(size_t)M*DN*4+32)) { exit(3); } uint64_t pd=rd+off;"
-      "      uint8_t *z=malloc((size_t)M*DN*4); memset(z,0x55,(size_t)M*DN*4);"
-      "      if(c->htod(pd,z,(size_t)M*DN*(dt==0?4:2))) { exit(3); } free(z);"
-      "      uint64_t ls=M*SN, ld=M*DN; void *args[7]={&ps,&ls,&pd,&ld,&M,&SN,&DN};"
-      "      if(c->launch(fn,1,1,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
-      "      dl_off(c,pd,M*DN,dt,got); chk_l2(\"copy_cols_pad\",got,ref,M*DN,dt);"
-      "      for(uint32_t r=0;r<M;++r) for(uint32_t j=SN;j<DN;++j) if(got[r*DN+j]!=0.0){ fprintf(stderr,\"pad non-zero\\n\"); exit(4); }"
-      "      c->dfree(rs); c->dfree(rd); }"
-      "    /* 6b. dlrm-copy-cols unpad (src_n > dst_n) + misaligned + multi-trip grid-stride (gx=1, 340>256) */"
-      "    { uint32_t M=27, SN=20, DN=13; double s[27*20], ref[27*13], got[27*13]; gen_arr(s,27*20,1103+dt,0.5);"
-      "      for(uint32_t r=0;r<M;++r) for(uint32_t j=0;j<DN;++j) ref[r*DN+j]=s[r*SN+j];"
-      "      uint64_t rs, rd, ps=up_off(c,s,M*SN,dt,&rs,off);"
-      "      if(c->alloc(&rd,(size_t)M*DN*4+32)) { exit(3); } uint64_t pd=rd+off;"
-      "      uint64_t ls=M*SN, ld=M*DN; void *args[7]={&ps,&ls,&pd,&ld,&M,&SN,&DN};"
-      "      if(c->launch(fn,1,1,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
-      "      dl_off(c,pd,M*DN,dt,got); chk_l2(\"copy_cols_unpad\",got,ref,M*DN,dt);"
-      "      c->dfree(rs); c->dfree(rd); }"
-      "    /* 7. dlrm-dot-interact-bwd M=37 > 32 (T=36, D=32, I=700, aligned) -> vector d_sym div path */"
-      "    { uint32_t B=4, T=36, D=32, I=700; size_t ni=(size_t)B*I, nb=(size_t)B*D, ns=(size_t)B*T*D;"
-      "      double *d0=malloc(ni*8), *dn=malloc(nb*8), *sp=malloc(ns*8), *rdb=calloc(nb,8), *rds=calloc(ns,8);"
-      "      double *gdb=malloc(nb*8), *gds=malloc(ns*8); gen_arr(d0,(int)ni,1201+dt,0.2); gen_arr(dn,(int)nb,1213+dt,0.2); gen_arr(sp,(int)ns,1223+dt,0.2);"
-      "      for(uint32_t b=0;b<B;++b){ for(uint32_t j=0;j<D;++j) rdb[b*D+j]=d0[b*I+j]; uint32_t p=0;"
-      "        for(uint32_t r=0;r<=T;++r) for(uint32_t q=r+1;q<=T;++q){ double g=d0[b*I+D+p++];"
-      "          for(uint32_t j=0;j<D;++j){ if(r==0){ rdb[b*D+j]+=g*sp[(b*T+q-1)*D+j]; rds[(b*T+q-1)*D+j]+=g*dn[b*D+j]; }"
-      "            else { rds[(b*T+r-1)*D+j]+=g*sp[(b*T+q-1)*D+j]; rds[(b*T+q-1)*D+j]+=g*sp[(b*T+r-1)*D+j]; } } } }"
-      "      uint64_t r0,r1,r2,r3,r4, p0=up_off(c,d0,(int)ni,dt,&r0,0), p1=up_off(c,dn,(int)nb,dt,&r1,0), p2=up_off(c,sp,(int)ns,dt,&r2,0);"
-      "      if(c->alloc(&r3,nb*4+32)||c->alloc(&r4,ns*4+32)) exit(3);"
-      "      uint64_t p3=r3, p4=r4, l0=ni, l1=nb, l2=ns, l3=nb, l4=ns;"
-      "      void *args[14]={&p0,&l0,&p1,&l1,&p2,&l2,&p3,&l3,&p4,&l4,&B,&T,&D,&I};"
-      "      snprintf(nm,sizeof(nm),\"dlrm_dot_interact_bwd_%s\",dts[dt]); void *fnb=load_fn(c,dir,nm);"
-      "      if(c->launch(fnb,B,1,1,256,1,1,0,NULL,args,NULL)||c->sync()) exit(5);"
-      "      dl_off(c,p3,(int)nb,dt,gdb); dl_off(c,p4,(int)ns,dt,gds); chk_l2(\"dib_m37_bot\",gdb,rdb,(int)nb,dt); chk_l2(\"dib_m37_emb\",gds,rds,(int)ns,dt);"
-      "      c->dfree(r0); c->dfree(r1); c->dfree(r2); c->dfree(r3); c->dfree(r4);"
-      "      free(d0); free(dn); free(sp); free(rdb); free(rds); free(gdb); free(gds); }"
-      "  }"
-      "  printf(\"[OK] driver-api dlrm-copy-cols pad/unpad + M=37 vector d_sym div-path FP64 parity: 9/9 pass\\n\");"
-      "}")
-    "\n"))
+;; Native --target of this host; an unknown host is an error.
+(def- host-target! () -> str !exec
+  (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond ((equal host "Linux x86_64") "x86-64-linux")
+          ((equal host "Linux aarch64") "aarch64-linux")
+          ((equal host "Darwin arm64") "aarch64-apple-darwin")
+          (t (error (cat "m13_cr17_dlrm_train_sweep_test: no native target for host '" host "'"))))))
 
-;; C11 driver-API probe trap checks: OK control followed by strict rc==0 && sync==719 trap.
-(def- c-probe-traps () -> str
-  (string-join
-    (list
-      "static void expect_719(Cu *c, const char *tag, void *fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, void **args) {"
-      "  int r = c->launch(fn, gx, gy, gz, bx, 1, 1, 0, NULL, args, NULL);"
-      "  int s = (r == 0) ? c->sync() : r;"
-      "  if (r != 0 || s != 719) { fprintf(stderr, \"[FAIL] trap %s expected rc==0 && sync==719, got r=%d s=%d\\n\", tag, r, s); exit(6); }"
-      "}"
-      "static void run_trap(Cu *c, const char *dir, const char *tc) {"
-      "  uint64_t b0=0,b1=0,b2=0,b3=0,b4=0,b5=0;"
-      "  if(c->alloc(&b0,65536)||c->alloc(&b1,65536)||c->alloc(&b2,65536)||c->alloc(&b3,65536)||c->alloc(&b4,65536)||c->alloc(&b5,65536)) exit(3);"
-      "  uint64_t L=16384, LS=1;"
-      "  if (!strncmp(tc, \"sk_\", 3)) {"
-      "    int bf = !strcmp(tc, \"sk_align_bf16\");"
-      "    void *fn = load_fn(c, dir, bf ? \"dlrm_smallk_bias_relu_bf16\" : \"dlrm_smallk_bias_relu_f32\");"
-      "    uint32_t B=64, N=128, K=13; void *ok[11]={&b0,&L,&b1,&L,&b2,&L,&b3,&L,&B,&N,&K};"
-      "    if(c->launch(fn,2,2,1,256,1,1,0,NULL,ok,NULL)||c->sync()) { fprintf(stderr,\"ctrl %s failed\\n\",tc); exit(7); }"
-      "    uint64_t bp = b0 + (bf ? 1 : 2); void *ba[11]={&bp,&L,&b1,&L,&b2,&L,&b3,&L,&B,&N,&K};"
-      "    void *bs[11]={&b0,&L,&b1,&L,&b2,&L,&b3,&LS,&B,&N,&K};"
-      "    if (!strcmp(tc,\"sk_blockdim\")) expect_719(c,tc,fn,2,2,1,128,ok);"
-      "    else if (!strcmp(tc,\"sk_gridx\")) expect_719(c,tc,fn,1,2,1,256,ok);"
-      "    else if (!strcmp(tc,\"sk_gridy\")) expect_719(c,tc,fn,2,1,1,256,ok);"
-      "    else if (!strcmp(tc,\"sk_gridz\")) expect_719(c,tc,fn,2,2,2,256,ok);"
-      "    else if (!strcmp(tc,\"sk_short\")) expect_719(c,tc,fn,2,2,1,256,bs);"
-      "    else expect_719(c,tc,fn,2,2,1,256,ba);"
-      "  } else if (!strncmp(tc, \"ob_\", 3)) {"
-      "    void *fn = load_fn(c, dir, \"dlrm_out_bwd_relu_colsum_bf16\");"
-      "    uint32_t M=32, N=32, S=2; void *ok[15]={&b0,&L,&b1,&L,&b2,&L,&b3,&L,&b4,&L,&b5,&L,&M,&N,&S};"
-      "    if(c->launch(fn,1,2,1,256,1,1,0,NULL,ok,NULL)||c->sync()) exit(7);"
-      "    uint64_t bp = b1 + 1; void *ba[15]={&b0,&L,&bp,&L,&b2,&L,&b3,&L,&b4,&L,&b5,&L,&M,&N,&S};"
-      "    if (!strcmp(tc,\"ob_gridz\")) expect_719(c,tc,fn,1,2,2,256,ok);"
-      "    else if (!strcmp(tc,\"ob_gridy\")) expect_719(c,tc,fn,1,1,1,256,ok);"
-      "    else expect_719(c,tc,fn,1,2,1,256,ba);"
-      "  } else if (!strncmp(tc, \"rb_\", 3)) {"
-      "    void *fn = load_fn(c, dir, \"dlrm_relu_bwd_colsum_f32\");"
-      "    uint32_t M=32, N=32, S=2; void *ok[11]={&b0,&L,&b1,&L,&b2,&L,&b3,&L,&M,&N,&S};"
-      "    if(c->launch(fn,1,2,1,256,1,1,0,NULL,ok,NULL)||c->sync()) exit(7);"
-      "    uint64_t bp = b0 + 2; void *ba[11]={&bp,&L,&b1,&L,&b2,&L,&b3,&L,&M,&N,&S};"
-      "    if (!strcmp(tc,\"rb_gridz\")) expect_719(c,tc,fn,1,2,2,256,ok);"
-      "    else expect_719(c,tc,fn,1,2,1,256,ba);"
-      "  } else if (!strncmp(tc, \"dib_\", 4)) {"
-      "    void *fn = load_fn(c, dir, \"dlrm_dot_interact_bwd_f16\");"
-      "    uint32_t B=4, T=4, D=16, I=32; void *ok[14]={&b0,&L,&b1,&L,&b2,&L,&b3,&L,&b4,&L,&B,&T,&D,&I};"
-      "    if(c->launch(fn,4,1,1,256,1,1,0,NULL,ok,NULL)||c->sync()) exit(7);"
-      "    uint64_t bp = b0 + 1; void *ba[14]={&bp,&L,&b1,&L,&b2,&L,&b3,&L,&b4,&L,&B,&T,&D,&I};"
-      "    if (!strcmp(tc,\"dib_gridy\")) expect_719(c,tc,fn,4,2,1,256,ok);"
-      "    else if (!strcmp(tc,\"dib_gridz\")) expect_719(c,tc,fn,4,1,2,256,ok);"
-      "    else expect_719(c,tc,fn,4,1,1,256,ba);"
-      "  } else if (!strncmp(tc, \"dic_\", 4)) {"
-      "    void *fn = load_fn(c, dir, \"dlrm_dot_interact_concat_bf16_bf16_bf16\");"
-      "    uint32_t B=4, T=4, D=16, I=32; void *ok[10]={&b0,&L,&b1,&L,&b2,&L,&B,&T,&D,&I};"
-      "    if(c->launch(fn,4,1,1,256,1,1,0,NULL,ok,NULL)||c->sync()) exit(7);"
-      "    uint64_t bp = b0 + 1; void *ba[10]={&bp,&L,&b1,&L,&b2,&L,&B,&T,&D,&I};"
-      "    if (!strcmp(tc,\"dic_gridy\")) expect_719(c,tc,fn,4,2,1,256,ok);"
-      "    else if (!strcmp(tc,\"dic_gridz\")) expect_719(c,tc,fn,4,1,2,256,ok);"
-      "    else if (!strcmp(tc,\"dic_gridx\")) expect_719(c,tc,fn,3,1,1,256,ok);"
-      "    else expect_719(c,tc,fn,4,1,1,256,ba);"
-      "  } else if (!strncmp(tc, \"cc_\", 3)) {"
-      "    const char *kn = !strcmp(tc,\"cc_align_bf16\") ? \"dlrm_copy_cols_bf16\" : (!strcmp(tc,\"cc_align_f16\") ? \"dlrm_copy_cols_f16\" : \"dlrm_copy_cols_f32\");"
-      "    void *fn = load_fn(c, dir, kn);"
-      "    uint32_t M=16, SN=13, DN=16; void *ok[7]={&b0,&L,&b1,&L,&M,&SN,&DN};"
-      "    if(c->launch(fn,1,1,1,256,1,1,0,NULL,ok,NULL)||c->sync()) { fprintf(stderr,\"ctrl %s failed\\n\",tc); exit(7); }"
-      "    uint64_t bpa = b0 + (!strcmp(tc,\"cc_align_f32\") ? 2 : 1), bpb = b1 + 1;"
-      "    void *bs0[7]={&b0,&LS,&b1,&L,&M,&SN,&DN}, *bs1[7]={&b0,&L,&b1,&LS,&M,&SN,&DN};"
-      "    void *ba0[7]={&bpa,&L,&b1,&L,&M,&SN,&DN}, *ba1[7]={&b0,&L,&bpb,&L,&M,&SN,&DN};"
-      "    if (!strcmp(tc,\"cc_ntid\")) expect_719(c,tc,fn,1,1,1,128,ok);"
-      "    else if (!strcmp(tc,\"cc_gridx_ovf\")) expect_719(c,tc,fn,16777217u,1,1,256,ok);"
-      "    else if (!strcmp(tc,\"cc_gridy\")) expect_719(c,tc,fn,1,2,1,256,ok);"
-      "    else if (!strcmp(tc,\"cc_gridz\")) expect_719(c,tc,fn,1,1,2,256,ok);"
-      "    else if (!strcmp(tc,\"cc_short_src\")) expect_719(c,tc,fn,1,1,1,256,bs0);"
-      "    else if (!strcmp(tc,\"cc_short_dst\")) expect_719(c,tc,fn,1,1,1,256,bs1);"
-      "    else if (!strcmp(tc,\"cc_align_f16\")) expect_719(c,tc,fn,1,1,1,256,ba1);"
-      "    else expect_719(c,tc,fn,1,1,1,256,ba0);"
-      "  } else { exit(8); }"
-      "}"
-      "int main(int argc, char **argv) {"
-      "  if (argc < 3) { return 2; } Cu c; if (cu_open(&c)) { fprintf(stderr, \"cu_open failed\\n\"); return 1; }"
-      "  if (!strcmp(argv[1], \"--parity\")) { parity_all(&c, argv[2]); parity_extra(&c, argv[2]); return 0; }"
-      "  if (!strcmp(argv[1], \"--trap\") && argc >= 4) { run_trap(&c, argv[2], argv[3]); return 0; }"
-      "  return 2;"
-      "}")
-    "\n"))
+;; Runs a build step.
+(def- build! ((what str) (argv (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd argv ""))) (check (cat what ": " (at r 1) (at r 2)) (fx= (at r 0) 0))))
 
-;; Writes all 15 CR17 PTX modules into pdir for the C11 driver-API probe.
+;; Writes the PTX file of each kernel in ks into pdir for the probe.
 (def- write-probe-ptxs! ((pdir str) (ks (list dt/DlrmTrainKSpec))) -> bool (!fs)
   (if (null ks) t
     (let ((k (car ks)))
       (write-file (sh/path-join pdir (cat (dt/dlrmtrainkspec-name k) ".ptx")) (dt/dlrmtrainkspec-ptx k))
       (write-probe-ptxs! pdir (cdr ks)))))
 
-;; Runs a list of isolated C11 driver-API 719 trap cases.
-(def- run-probe-traps! ((bin str) (pdir str) (cases (list str))) -> bool (!fs-ro !exec !try)
+;; Compiles the probe into pdir, links it with cc, and writes its PTX files; returns the executable.
+(def- build-probe! ((cc (list str)) (pdir str)) -> str (!fs !exec)
+  (let ((obj (sh/path-join pdir "dlrm_probe.o")) (exe (sh/path-join pdir "dlrm_probe")))
+    (write-probe-ptxs! pdir (cr17-ptx-specs "sm_80"))
+    (build! "compile dlrm_probe.aln"
+            (list "build/alien" "--target" (host-target!) "--verify-ir" "-O2" "--lib-dir" "lib" "--lib-dir" (probe-dir) "--file"
+                  (sh/path-join (probe-dir) "dlrm_probe.aln") "--out-obj" obj))
+    (build! "link dlrm_probe" (append cc (list obj "-o" exe "-ldl" "-lm")))
+    exe))
+
+;; Requires that probe result r is a pass with all 39 outputs within tolerance and the 3 zero paddings.
+(def- check-parity-run! ((what str) (r (tuple i64 str str))) -> bool
+  (check (cat what ": rc=" (str (at r 0)) " " (at r 1) (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) "DLRM_PROBE_PARITY_OK")))
+  (check (cat what " must check 42 results: " (at r 1)) (fx= (count-sub (at r 1) "[ok] " 0 0) 42)))
+
+;; The 28 bad launches: block size, grid, array length and alignment of each kernel.
+(def- trap-cases () -> (list str)
+  (list "sk_blockdim" "sk_gridx" "sk_gridy" "sk_gridz" "sk_short" "sk_align_f32" "sk_align_bf16"
+        "ob_gridz" "ob_gridy" "ob_align_bf16" "rb_gridz" "rb_align_f32"
+        "dib_gridy" "dib_gridz" "dib_align_f16" "dic_gridx" "dic_gridy" "dic_gridz" "dic_align_bf16"
+        "cc_ntid" "cc_gridx_ovf" "cc_gridy" "cc_gridz" "cc_short_src" "cc_short_dst"
+        "cc_align_f32" "cc_align_bf16" "cc_align_f16"))
+
+;; Runs each trap case in a process of its own.
+(def- run-probe-traps! ((bin str) (pdir str) (cases (list str))) -> bool !exec
   (if (null cases) t
-    (let* ((tc (car cases))
-           (r (sh/exec-cmd (list bin "--trap" pdir tc) "")))
-      (check (cat "driver-api 719 trap " tc " failed: " (at r 2)) (fx= (at r 0) 0))
+    (let ((r (sh/exec-cmd (list bin "--trap" pdir (car cases)) "")))
+      (check (cat "driver-api 719 trap " (car cases) " failed: " (at r 2)) (fx= (at r 0) 0))
       (run-probe-traps! bin pdir (cdr cases)))))
 
-;; Runs real C11 CUDA driver-API +2B/+4B misaligned FP64 parity & strict 719 traps in a private xa-try temp dir.
-(def- run-driver-probe! () -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((cc
-           (let ((c0 (sh/which "cc")))
-             (cond
-               ((not (null c0)) c0)
-               ((sh/exec-p "/usr/bin/gcc") "/usr/bin/gcc")
-               (t "")))))
-    (if (equal cc "")
-      (progn (print "[SKIP] Gate 2b driver-API probe: cc not found") t)
-      (let* ((pdir (sh/mktemp-dir "alien-cr17-probe"))
-             (r (xa-try
-                  (lambda ()
-                    (write-probe-ptxs! pdir (cr17-ptx-specs "sm_80"))
-                    (let* ((src (cat (c-probe-hdr) "\n" (c-probe-parity) "\n" (c-probe-parity-extra) "\n" (c-probe-traps) "\n"))
-                           (cf (sh/path-join pdir "probe.c"))
-                           (bin (sh/path-join pdir "probe"))
-                           (_w (write-file cf src))
-                           (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" cf "-o" bin "-ldl" "-lm") ""))
-                           (_cc (check (cat "compile driver probe: " (at cr 2)) (fx= (at cr 0) 0)))
-                           (pr (sh/exec-cmd (list bin "--parity" pdir) ""))
-                           (_p (check (cat "driver probe parity: " (at pr 2)) (fx= (at pr 0) 0))))
-                      (run-probe-traps! bin pdir
-                        '("sk_blockdim" "sk_gridx" "sk_gridy" "sk_gridz" "sk_short" "sk_align_f32" "sk_align_bf16"
-                          "ob_gridz" "ob_gridy" "ob_align_bf16" "rb_gridz" "rb_align_f32"
-                          "dib_gridy" "dib_gridz" "dib_align_f16" "dic_gridx" "dic_gridy" "dic_gridz" "dic_align_bf16"
-                          "cc_ntid" "cc_gridx_ovf" "cc_gridy" "cc_gridz" "cc_short_src" "cc_short_dst"
-                          "cc_align_f32" "cc_align_bf16" "cc_align_f16"))
-                      t))))
-             (_rm (sh/rm-rf pdir)))
+;; Applies body to a C compiler command and a fresh directory, which is removed even when body fails; skips what without a compiler.
+(def- with-probe-dir! ((what str) (body (fn ((list str) str) bool (!io !fs !fs-ro !exec !try)))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (ch/cc-command)))
+    (if (null cc) (progn (print (cat "[SKIP] " what ": cc not found")) t)
+      (let* ((pdir (sh/mktemp-dir "alien-cr17-probe")) (r (xa-try (lambda () -> bool (body cc pdir)))) (_rm (sh/rm-rf pdir)))
         (if (eq (at r 0) 'err) (error (str (at r 1))) t)))))
 
-;; Runs Gate 2b across f32/bf16/f16: NaN propagation + real C11 driver-API misaligned parity & 719 traps.
+;; Runs the probe on the GPU: misaligned FP64 parity and strict 719 traps.
+(def- run-driver-probe! () -> bool (!io !fs !fs-ro !exec !try)
+  (with-probe-dir! "Gate 2b driver-API probe"
+    (lambda ((cc (list str)) (pdir str)) -> bool
+      (let ((bin (build-probe! cc pdir)))
+        (check-parity-run! "driver probe parity" (sh/exec-cmd (list bin "--parity" pdir) ""))
+        (run-probe-traps! bin pdir (trap-cases))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1d: the probe without a GPU, against a strict libcuda stand-in
+;; ---------------------------------------------------------------------------
+
+;; Links stand-in object obj into directory dir as libcuda.so.1, under the names of the driver API except those in without. Typed
+;; Alien-S symbols are lower case, so the linker adds the exact names.
+(def- link-stand-in! ((cc (list str)) (obj str) (dir str) (without str)) -> str (!fs !exec)
+  (sh/mkdir-p dir)
+  (build! "link the libcuda stand-in"
+          (append cc (list "-shared" obj "-o" (sh/path-join dir "libcuda.so.1"))
+                  (defsyms (list (cons "cuInit" "cu_init") (cons "cuDevicePrimaryCtxRetain" "cu_retain") (cons "cuCtxSetCurrent" "cu_set_current")
+                                 (cons "cuCtxSynchronize" "cu_wait") (cons "cuMemAlloc_v2" "cu_alloc") (cons "cuMemFree_v2" "cu_free")
+                                 (cons "cuMemcpyHtoD_v2" "cu_upload") (cons "cuMemcpyDtoH_v2" "cu_download") (cons "cuModuleLoadData" "cu_load")
+                                 (cons "cuModuleGetFunction" "cu_function") (cons "cuLaunchKernel" "cu_launch")) without)))
+  dir)
+;; Linker options that define each (name . symbol) of xs but the one called without.
+(def- defsyms ((xs (list (pair str str))) (without str)) -> (list str)
+  (cond ((null xs) nil)
+        ((equal (car (car xs)) without) (defsyms (cdr xs) without))
+        (t (cons (cat "-Wl,--defsym=" (car (car xs)) "=" (cdr (car xs))) (defsyms (cdr xs) without)))))
+
+;; Runs argv with the stand-in of directory lib and its settings.
+(def- exec-stand-in ((lib str) (env (list (pair str (? str)))) (argv (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-env (cons (cons "LD_LIBRARY_PATH" lib) env) argv ""))
+
+;; Little-endian 64-bit number in the last i bytes of b's 8 bytes from off.
+(def- u64-at ((b str) (off i64) (i i64) (acc int)) -> int (if (fx= i 0) acc (u64-at b off (fx- i 1) (+ (* acc 256) (byte b (fx+ off (fx- i 1)))))))
+;; Number of calls recorded in the trace at path, and their digest.
+(def- trace-of ((path str)) -> (pair i64 int) !fs-ro
+  (let* ((b (read-file path)) (n (len b)))
+    (check (cat "stand-in trace " path " has whole records") (and (fx> n 0) (fx= (fxmod n 16) 0)))
+    (cons (fx/ n 16) (u64-at b (fx- n 8) 8 0))))
+
+;; Runs the trap cases on the stand-in; returns their number of calls and their digests combined.
+(def- stand-in-traps! ((bin str) (pdir str) (lib str) (cases (list str)) (calls i64) (acc int)) -> (pair i64 int) (!fs-ro !exec)
+  (if (null cases) (cons calls acc)
+    (let* ((path (sh/path-join pdir "trap.trace")) (r (exec-stand-in lib (list (cons "DLRM_STAND_IN_TRACE" path)) (list bin "--trap" pdir (car cases))))
+           (_ok (check (cat "stand-in trap " (car cases) ": rc=" (str (at r 0)) " " (at r 2)) (fx= (at r 0) 0))) (tr (trace-of path)))
+      (stand-in-traps! bin pdir lib (cdr cases) (fx+ calls (car tr)) (u64-xor (u64* acc 1099511628211) (cdr tr))))))
+
+;; Faults of the stand-in, (fault mode status): the probe must end with this status, as the C program that it replaced did.
+(def- probe-faults () -> (list (tuple i64 str i64))
+  (list (vec 1 "--parity" 4) (vec 2 "--trap" 6) (vec 3 "--parity" 5) (vec 3 "--trap" 7) (vec 4 "--parity" 5) (vec 4 "--trap" 7)
+        (vec 5 "--parity" 4) (vec 6 "--parity" 3) (vec 7 "--parity" 4) (vec 8 "--parity" 3)))
+;; Requires that the probe reports each fault of xs.
+(def- check-faults! ((bin str) (pdir str) (lib str) (xs (list (tuple i64 str i64)))) -> bool !exec
+  (if (null xs) t
+    (let* ((x (car xs)) (r (exec-stand-in lib (list (cons "DLRM_STAND_IN_FAULT" (str (at x 0)))) (list bin (at x 1) pdir "sk_short"))))
+      (check (cat "stand-in fault " (str (at x 0)) " in " (at x 1) ": rc=" (str (at r 0)) ", expected " (str (at x 2)) ": " (at r 2))
+             (and (fx= (at r 0) (at x 2)) (s/contains (at r 2) "[FAIL] ")))
+      (check-faults! bin pdir lib (cdr xs)))))
+
+;; Runs the probe on the stand-in. The digests cover every call with its arguments, uploaded bytes and status. They are those of the
+;; C program that the probe replaced; a kernel that gains a parameter changes them.
+(def- gate1d-stand-in! () -> bool (!io !fs !fs-ro !exec !try)
+  (if (equal (host-target!) "aarch64-apple-darwin") (progn (print "[SKIP] Gate 1d: libcuda stand-in: macOS has no libcuda.so.1") t)
+    (with-probe-dir! "Gate 1d libcuda stand-in"
+      (lambda ((cc (list str)) (pdir str)) -> bool
+        (let* ((bin (build-probe! cc pdir)) (obj (sh/path-join pdir "libcuda_stand_in.o")) (path (sh/path-join pdir "parity.trace"))
+               (_so (build! "compile libcuda_stand_in.als"
+                            (list "build/alien" "--alien-s" "--target" (host-target!) "-O2" "--allow-static-mut" "--allow-fp-simd" "--verify-ir"
+                                  "--allow-extern-leaf" "malloc,free,memcpy,getenv:b1,creat,write:b2" "--file"
+                                  (sh/path-join (probe-dir) "libcuda_stand_in.als") "--out-obj" obj)))
+               (lib (link-stand-in! cc obj (sh/path-join pdir "lib") "")) (cut (link-stand-in! cc obj (sh/path-join pdir "cut") "cuCtxSynchronize"))
+               (vg (sh/which "valgrind")) (run (list bin "--parity" pdir)))
+          (check-parity-run! "stand-in parity" (exec-stand-in lib (list (cons "DLRM_STAND_IN_TRACE" path)) run))
+          (check "stand-in parity: the C program's 375 calls" (equal (trace-of path) (cons 375 16763526767283005389)))
+          (check "stand-in traps: the C program's 420 calls" (equal (stand-in-traps! bin pdir lib (trap-cases) 0 0) (cons 420 8099844203140136642)))
+          (check-faults! bin pdir lib (probe-faults))
+          (let ((r (exec-stand-in cut nil run)))
+            (check (cat "a missing entry point is named: " (at r 2)) (and (fx= (at r 0) 1) (s/contains (at r 2) "libcuda.so.1 lacks cuCtxSynchronize"))))
+          (if (null vg) (print "[SKIP] Gate 1d: Memcheck of the probe: valgrind not found")
+            (progn
+              (check-parity-run! "stand-in parity under Memcheck"
+                                 (exec-stand-in lib nil
+                                                (vgs/valgrind-argv (str vg) pdir
+                                                                   (append (list "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all"
+                                                                                 "--errors-for-leak-kinds=all") run))))
+              (print "[PASS] Gate 1d: Memcheck of the probe: 0 errors, 0 leaks")))
+          (print "[PASS] Gate 1d: driver-API probe on the libcuda stand-in: 39 outputs, 28 traps, 10 faults caught, exact call trace")
+          t)))))
+
+;; Runs Gate 2b across f32/bf16/f16: NaN propagation + real driver-API misaligned parity & 719 traps.
 (def- gate2b-nan-misaligned! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
   (test-nan-smallk! sess 'f32)
   (test-nan-smallk! sess 'bf16)
   (test-nan-smallk! sess 'f16)
   (run-driver-probe!)
-  (print "[PASS] Gate 2b: max.NaN.f32 + live C11 driver-API misaligned/copy-cols/M=37 FP64 parity (24/24) & 28 strict 719 traps")
+  (print "[PASS] Gate 2b: max.NaN.f32 + live driver-API misaligned/copy-cols/M=37 FP64 parity (24/24) & 28 strict 719 traps")
   t)
 
 ;; ---------------------------------------------------------------------------
@@ -1126,6 +953,7 @@
                 (gate1a-caps!)
                 (gate1b-ptxas! dir)
                 (gate1c-large-batch-grid!)
+                (gate1d-stand-in!)
                 (if (and (mh/cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
                   (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
                   (let* ((bin (mh/daemon-bin))

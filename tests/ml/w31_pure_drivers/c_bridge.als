@@ -41,6 +41,12 @@
   (static-set! slide (- (table-ref self 0) (call-leaf word-at (+ p 8))))
   (return (call-leaf word-at p)))
 
+;; Uninstalls the table and returns its address, so that the caller can free it.
+(def bridge_close () -> i64
+  (let ((p i64 (static-get table)))
+    (static-set! table 0)
+    (return p)))
+
 ;; Value of the entry called name (an address is already relocated), or 2^64 - 1.
 (def bridge_k ((name i64)) -> i64
   (let ((rows i64 (static-get table)) (lo i64 0) (hi i64 0))

@@ -1,0 +1,250 @@
+;;; tests/ml/ffi/cuda_leaves/nccl_host_drivers/leaf_checks.aln
+;;; Leaves and their runtime wrappers against independent references: BF16 rounding, FNV-1a, the group split, the MoE count and span
+;;; planners, number parsers, overflow guards, and the MoE micro-op planners.
+
+(module leaf_checks
+  (import bridge_access)
+  (import exact_blocks :only (raw zeros i64s patch! fill! drop!))
+  (import nccl_host_kit)
+  (export check-leaves! op-row-is? schedule!)
+
+  ;; ---- Conversions and hashes ----
+
+  ;; Next number of the 32-bit generator that the numeric checks share.
+  (def- step ((r i64)) -> i64 (fxand (+ (* r 1664525) 1013904223) 4294967295))
+
+  ;; Nearest BF16 of the f32 with bits u, ties to even; a NaN keeps its high payload bits and turns quiet.
+  (def- bf16-of ((u i64)) -> i64
+    (if (> (fxand u 2147483647) 2139095040) (fxior (fxshr u 16) 64) (fxand (fxshr (+ u 32767 (fxand (fxshr u 16) 1)) 16) 65535)))
+  (def- fxior ((a i64) (b i64)) -> i64 (- (+ a b) (fxand a b)))
+
+  ;; rt_hr_f2bf on 7 edge patterns, then on random ones. The argument's register is loaded as a double whose low half holds the f32,
+  ;; because converting a signaling NaN would change its bits.
+  (def- check-bf16! ((f int) (cell int) (r0 i64) (i i64)) -> i64 (!io !ffi)
+    (if (= i 16384) r0
+      (let* ((r (step r0)) (u (if (< i 7) (at (vec 0 2147483648 1065385984 1065451520 2139095041 2139095040 4286578688) i) r)))
+        (ffi-write-u64 cell 0 u)
+        (want! "f32 to BF16" (= (call-c-fn (c-fn (f64) -> u16) f (ffi-read-f64 cell 0)) (bf16-of u)))
+        (check-bf16! f cell r (+ i 1)))))
+
+  ;; 257 bytes of a fixed pattern.
+  (def- pattern! ((p int) (i i64)) -> int !ffi (if (= i 257) p (progn (ffi-write-u8 p i (fxand (+ (* i 73) 19) 255)) (pattern! p (+ i 1)))))
+  ;; FNV-1a of the leaf and of the runtime.
+  (def- check-fnv! ((buf int)) -> bool (!io !ffi)
+    (let* ((seed 1469598103934665603) (h (leaf "os_as_fnv1a" (list buf 257 seed))))
+      (want! "FNV-1a of 257 bytes"
+             (= (if (< h 0) (+ h 18446744073709551616) h) (call-c-fn (c-fn (c-ptr u64 u64) -> u64) (fn-ptr "rt_fx_fnv") buf 257 seed)))))
+
+  ;; ---- Group split ----
+
+  ;; Inserts rank i with key x into ms, a list of (key . rank) in ascending order.
+  (def- insert ((x i64) (i i64) (ms (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null ms) (< x (car (car ms))) (and (= x (car (car ms))) (< i (cdr (car ms))))) (cons (cons x i) ms) (cons (car ms) (insert x i (cdr ms)))))
+  ;; Writes a random color and key for ranks i to 255 at kv and returns the members of color 2 in order.
+  (def- colors! ((kv int) (r0 i64) (i i64) (ms (list (pair i64 i64)))) -> (list (pair i64 i64)) !ffi
+    (if (= i 256) ms
+      (let* ((r (step r0)) (color (fxand r 3)) (x (- (mod (fxshr r 2) 19) 9)))
+        (ffi-write-i32 kv (* 8 i) color) (ffi-write-i32 kv (+ (* 8 i) 4) x)
+        (colors! kv r (+ i 1) (if (= color 2) (insert x i ms) ms)))))
+  ;; Each member of the new group.
+  (def- check-members! ((p int) (i i64) (ms (list (pair i64 i64)))) -> bool (!io !ffi)
+    (if (null ms) t (progn (want! "split: member" (= (ffi-read-i32 p (* 4 i)) (cdr (car ms)))) (check-members! p (+ i 1) (cdr ms)))))
+  ;; p2p_as_split_plan for the middle member of color 2 among 256 ranks.
+  (def- check-split! ((r i64)) -> bool (!io !ffi)
+    (let* ((kv (raw 2048)) (sz (k-small "sizeof(RtP2pSplitBuf)")) (b (out sz)) (ms (colors! kv r 0 nil)) (n (length ms)) (me (cdr (nth (/ n 2) ms))))
+      (want! "split accepted" (= (leaf "p2p_as_split_plan" (list kv 2048 (+ 256 (* me 65536)) 2 b sz)) 0))
+      (want! "split: size, rank and leader"
+             (and (= (sfld b "RtP2pSplitBuf.nm") n) (= (sfld b "RtP2pSplitBuf.sub_rank") (/ n 2)) (= (sfld b "RtP2pSplitBuf.leader_rank") (cdr (car ms)))))
+      (check-members! (+ b (k "RtP2pSplitBuf.members")) 0 ms)
+      (drop! (list kv b))))
+
+  ;; ---- MoE counts and spans ----
+
+  ;; 32-bit words of one row of token counts: a header, then one count per expert.
+  (def- row-words () -> i64 (!io !ffi) (+ (k-small "RT_MOE_MAX_EXPERTS") (k-small "RT_MOE_EP_FIELDS")))
+  ;; Fills row p: header hs, then f of each expert below n, zeros after.
+  (def- count-row! ((p int) (hs (list int)) (n i64) (f (fn (i64) i64))) -> bool (!io !ffi)
+    (fill! p 0 (* 4 (row-words)))
+    (put32! p 0 hs)
+    (put32! p (length hs) (tabulate 0 n f)))
+  (def- tabulate ((i i64) (n i64) (f (fn (i64) i64))) -> (list int) (if (= i n) nil (cons (f i) (tabulate (+ i 1) n f))))
+  ;; Rows [p, w) of the count table.
+  (def- count-rows! ((base int) (p i64) (w i64) (hs (list int)) (n i64) (f (fn (i64 i64) i64))) -> bool (!io !ffi)
+    (if (= p w) t
+      (progn (count-row! (+ base (* 4 p (row-words))) hs n (lambda ((e i64)) -> i64 (f p e))) (count-rows! base (+ p 1) w hs n f))))
+
+  ;; Counts of 8 ranks and 128 experts to offsets, and offsets of rank 3's experts to 135 copy spans; then spans that overflow.
+  (def- check-moe-plans! () -> bool (!io !ffi)
+    (let* ((cn (* 4 8 (row-words))) (counts (raw cn)) (meta (rec-new "RtS8MoePlanMeta" (list 128 64 256 2 (k "DT_BF16") 8 3 128))) (offs (out 1032))
+           (rin-n (k-small "sizeof(RtS8MoeReorderIn)")) (rin (zeros rin-n)) (rb-n (k-small "sizeof(RtS8MoeReorderBuf)")) (rb (out rb-n))
+           (spans! (lambda ((vs (list int))) -> int
+                     (rec! (+ rin (k "RtS8MoeReorderIn.a")) "RtS8MoeSpanArgs" vs)
+                     (leaf "s8_as_moe_reorder_spans" (list rin rin-n counts cn rb rb-n)))))
+      (count-rows! counts 0 8 (list 128 64 256 2 (k "DT_BF16")) 128 (lambda ((p i64) (e i64)) -> i64 (+ (fxand (+ (* p 7) (* e 3)) 3) 1)))
+      (wr! (+ counts 212) 4 (+ (rd (+ counts 212) 4) 10))
+      (want! "MoE counts: capacity" (= (leaf "s8_as_moe_plan_counts" (list counts cn meta (k "sizeof(RtS8MoePlanMeta)") offs 1032)) 50))
+      (ffi-memcpy (+ rin (k "RtS8MoeReorderIn.local_offsets")) (+ offs 516) 64)
+      (want! "MoE spans: number and last span"
+             (and (= (spans! (list 8 1048576 2097152 48 16 50 128 1)) 135) (= (fld rb "RtS8MoeReorderBuf.spans[134].src") 18446744073709551615)
+                  (= (fld rb "RtS8MoeReorderBuf.spans[134].bytes") 1280)))
+      (want! "MoE spans: world times capacity wraps" (= (spans! (list 8 1048576 2097152 48 16 4611686018427387904 128 1)) -1))
+      (want! "MoE spans: first plus experts wraps" (= (spans! (list 8 1048576 2097152 (- (int64-max) 5) 10 4 128 1)) -1))
+      (drop! (list counts meta offs rin rb))))
+
+  ;; Token counts of 2 ranks whose sum leaves 32 bits: over everything, within one expert, and only over rank 0's row, whose parts for
+  ;; each destination and each expert still fit.
+  (def- check-count-overflow! () -> bool (!io !ffi)
+    (let* ((cn (* 8 (row-words))) (counts (raw cn)) (offs (out 1036))
+           (plan (lambda ((n i64) (f (fn (i64 i64) i64))) -> int
+                   (let ((meta (i32s (list 1 2 16 n 0 2 0 n))))
+                     (count-rows! counts 0 2 (list 1 2 16 n 0) n f)
+                     (let ((r (leaf "s8_as_moe_plan_counts" (list counts cn meta 32 offs 1036)))) (drop! (list meta)) r)))))
+      (want! "MoE counts: rank total above 32 bits" (= (plan 4 (lambda ((p i64) (e i64)) -> i64 1000000000)) -3))
+      (want! "MoE counts: expert total above 32 bits" (= (plan 2 (lambda ((p i64) (e i64)) -> i64 (if (= e 0) 1500000000 0))) -3))
+      (more! "MoE counts: row total above 32 bits" (= (plan 4 (lambda ((p i64) (e i64)) -> i64 (if (and (= p 0) (= (mod e 2) 0)) 1200000000 0))) -3))
+      (drop! (list counts offs))))
+
+  ;; s8_as_moe_pack_spans on descending offsets, with a capacity that wraps and with a good one.
+  (def- check-pack! ((capacity int)) -> bool (!io !ffi)
+    (let* ((sz (k-small "sizeof(RtS8MoeReorderBuf)")) (b (out sz)) (a (rec-new "RtS8MoeSpanArgs" (list 2 4096 8192 0 1 capacity 16 0))) (offs (i32s (list 10 5 20))))
+      (want! "MoE pack: refused" (= (leaf "s8_as_moe_pack_spans" (list a (k "sizeof(RtS8MoeSpanArgs)") offs 12 b sz)) -1))
+      (drop! (list b a offs))))
+
+  ;; ---- Wrappers, guards and parsers ----
+
+  ;; Streams 1 to 16 fit the wait list of one group slot, and a 17th does not.
+  (def- check-streams! ((pg int) (ec int) (eb int) (s i64)) -> bool (!io !ffi)
+    (let ((track (lambda ((s i64) (write i64)) -> i64
+                   (call-c-fn (c-fn (c-ptr i32 c-ptr u8 c-ptr c-ptr u64) -> u8) (fn-ptr "rt_nccl_slot_track_stream") pg 0 s write ec eb 128))))
+      (if (= s 17) (want! "wait list is full" (= (track 17 0) 0))
+        (progn
+          (want! "stream tracked" (= (track s 1) 1))
+          (want! "stream waited" (= (call-c-fn (c-fn (c-ptr i32 c-ptr) -> u8) (fn-ptr "rt_nccl_slot_waited_by_stream") pg 0 s) 1))
+          (check-streams! pg ec eb (+ s 1))))))
+
+  ;; Values that wrap, and one call through each runtime wrapper. buf holds 257 bytes.
+  (def- check-guards! ((buf int)) -> bool (!io !ffi)
+    (let* ((ab (out 16)) (two62 4611686018427387904) (pg (zeros (k-small "sizeof(RtDistGroup)"))) (ec (out 64)) (eb (out 128)) (mm (k-small "RT_OS_T_MULTIMEM"))
+           (size (lambda ((nm str) (n int)) -> int (call-c-fn (c-fn (u64) -> u64) (fn-ptr nm) n)))
+           (overlap (lambda ((b0 int)) -> int (leaf "p2p_as_dev_ranges_overlap" (list 4096 64 b0 64)))))
+      (want! "part of 2^62 elements" (and (= (leaf "hr_as_part" (list 0 two62 7 7 ab 16)) 0) (= (ffi-read-u64 ab 8) two62)))
+      (want! "alignment wraps" (= (leaf "os_as_align_sz" (list -1 4096)) -1))
+      (want! "all_ok world times stride wraps" (= (leaf "p2p_as_ar_all_ok" (list buf 257 1152921504606846976 16)) 0))
+      (want! "host chunk sizes" (and (= (size "rt_hr_chunk" 1048576) 262144) (= (size "rt_hr_chunk" 16777216) 1048576)))
+      (want! "multimem mask and blocks"
+             (and (= (call-c-fn (c-fn (c-str) -> u32) (fn-ptr "rt_os_parse_mask") "multimem") mm)
+                  (= (call-c-fn (c-fn (u32 u64) -> u32) (fn-ptr "rt_os_blocks") mm 262144) 16)))
+      (want! "two-shot blocks and overlap" (and (= (call-c-fn (c-fn (u64 u32) -> u32) (fn-ptr "rt_ts_blocks") 65536 4) 4) (not (= (overlap 4128) 0))))
+      (want! "adjacent ranges do not overlap" (= (overlap 4160) 0))
+      (check-streams! pg ec eb 1)
+      (drop! (list ab pg ec eb))))
+
+  ;; One bounded number: leaf nm accepts txt within [lo, hi] and stores v, or refuses it when v is nil.
+  (def- check-number! ((nm str) (txt str) (lo i64) (hi i64) (v (? i64))) -> bool (!io !ffi)
+    (let ((o (out 8)))
+      (want! (cat nm " of '" txt "'")
+             (let ((r (leaf-text nm txt (list lo hi o 8)))) (if (null v) (= r 0) (and (= r 1) (= (ffi-read-i64 o 0) v)))))
+      (drop! (list o))))
+
+  ;; Blanks, signs and minus zero, as strtoll and strtoull read them.
+  (def- check-parsers! () -> bool (!io !ffi)
+    (let ((ms (lambda ((txt str) (v i64)) -> bool (want! (cat "timeout '" txt "'") (= (leaf-text "p2p_as_parse_timeout_ms" txt (list 30000)) v))))
+          (threads (lambda ((txt str) (v i64)) -> bool (want! (cat "threads '" txt "'") (= (leaf-text "hr_as_thread_want" txt (list 4 32)) v))))
+          (two31 2147483648))
+      (ms "  2500" 2500) (ms "\t+42" 42) (ms "  -0" 0) (ms " -1" 30000)
+      (check-number! "hr_as_parse_u64_bound" "  +1024" 0 two31 1024)
+      (check-number! "hr_as_parse_u64_bound" "\t-0" 0 two31 0)
+      (check-number! "hr_as_parse_u64_bound" " -1" 0 two31 nil)
+      (check-number! "hr_as_parse_i64_bound" "  -0" -1 100 0)
+      (check-number! "os_as_parse_i64_bound" "\n +77" -1 100 77)
+      (threads "  +5" 5) (threads "\t-0" 0)))
+
+  ;; Records that os_as_rec_init refuses, and a compressed transfer whose staging bytes wrap.
+  (def- check-refusals! () -> bool (!io !ffi)
+    (let* ((h (zeros 256)) (csz (k-small "sizeof(RtP2pCommIn)")) (cin (rec-new "RtP2pCommIn" (list 0 2 0 0 0 1 0 0 0 1 2)))
+           (ssz (k-small "sizeof(RtP2pSlotDesc)")) (slots (raw (* 2 ssz))) (co (out (k-small "sizeof(RtP2pCommOut)"))))
+      (want! "record of rank -1" (= (leaf "os_as_rec_init" (list h 256 -1 1 64 1)) 0))
+      (want! "record with a wide tag" (= (leaf "os_as_rec_init" (list h 256 0 281474976710657 64 1)) 0))
+      (rec! slots "RtP2pSlotDesc" (list 4096 4611686018427387905 16 0 1 0 1 0))
+      (rec! (+ slots ssz) "RtP2pSlotDesc" (list 8192 4611686018427387905 16 0 1 0 1 0))
+      (want! "staging bytes wrap" (= (leaf "p2p_as_comm_plan" (list cin csz slots (* 2 ssz) co (k "sizeof(RtP2pCommOut)"))) -26))
+      (drop! (list h cin slots co))))
+
+  ;; ---- MoE micro-op planners ----
+
+  ;; True when operation i of ops has the given values; nil matches anything.
+  (def op-row-is? ((ops int) (i i64) (want (map str int))) -> bool (!io !ffi) (fields-are? (idx ops "RtS8MoeOp" i) (map-keys want) want))
+  (def- fields-are? ((p int) (ks (list str)) (want (map str int))) -> bool (!io !ffi)
+    (or (null ks) (and (= (sfld p (cat "RtS8MoeOp." (car ks))) (get want (car ks))) (fields-are? p (cdr ks) want))))
+  ;; Number of the operations [i, n) of ops that have the values of want.
+  (def- count-ops ((ops int) (i i64) (n int) (want (map str int))) -> i64 (!io !ffi)
+    (if (>= i n) 0 (+ (if (op-row-is? ops i want) 1 0) (count-ops ops (+ i 1) n want))))
+  ;; True when the operations from i on have the codes cs.
+  (def- codes-are? ((ops int) (i i64) (cs (list i64))) -> bool (!io !ffi)
+    (or (null cs) (and (op-row-is? ops i (map "op" (car cs))) (codes-are? ops (+ i 1) (cdr cs)))))
+
+  ;; Fills pst, 12 rows of 6 words, with the pipeline schedule of 1 or 2 chunks; returns its number of rows.
+  (def schedule! ((pst int) (chunks i64)) -> int (!io !ffi) (leaf "w8d_s8_epn_pipe_schedule" (list chunks pst 576)))
+
+  ;; Preparation plans without and with overlap, and refused ones.
+  (def- check-prep-plans! () -> bool (!io !ffi)
+    (let* ((sz (* 16 (k-small "sizeof(RtS8MoeOp)"))) (ops (out sz)) (bf (k "DT_BF16")) (f32 (k "DT_F32"))
+           (c0 (i64s (list 0 1 16 16 8 2 64 bf f32 128 32 0))) (c2 (i64s (list 2 2 10 5 8 2 64 bf f32 128 32 0)))
+           (plan (lambda ((cfg int) (n int)) -> int (leaf "s8_as_moe_plan_prep" (list cfg 96 ops n)))))
+      (want! "prep: no configuration" (= (plan 0 sz) -1))
+      (want! "prep: short output" (= (plan c0 64) -1))
+      (want! "prep: 8 operations" (= (plan c0 sz) 8))
+      (want! "prep: operations 0 to 2" (and (codes-are? ops 0 (list 2 3)) (op-row-is? ops 2 (map "op" 4 "b" 32))))
+      (want! "prep: operations 3 to 5" (and (op-row-is? ops 3 (map "op" 9 "d" 0)) (codes-are? ops 4 (list 10 11)) (op-row-is? ops 5 (map "a" 2))))
+      (want! "prep: operations 6 and 7" (and (op-row-is? ops 6 (map "op" 12 "a" 1)) (op-row-is? ops 7 (map "op" 9 "d" 1))))
+      (want! "prep of 2 chunks: 7 operations" (= (plan c2 sz) 7))
+      (want! "prep of 2 chunks: operations 0 and 1" (and (op-row-is? ops 0 (map "op" 2 "c" 2)) (op-row-is? ops 1 (map "op" 1 "c" 0))))
+      (want! "prep of 2 chunks: byte ranges"
+             (and (op-row-is? ops 1 (map "f" 0 "g" 640)) (op-row-is? ops 4 (map "c" 1 "f" 640)) (op-row-is? ops 5 (map "f" 160))))
+      (patch! c2 3 (list 10)) (want! "prep: chunk as long as the batch" (= (plan c2 sz) -1))
+      (patch! c2 3 (list 5)) (patch! c2 9 (list 4611686018427387904)) (want! "prep: row bytes wrap" (= (plan c2 sz) -1))
+      (drop! (list ops c0 c2))))
+
+  ;; Execution plans: one rank, no tokens, one chunk and two chunks in flight, and refused ones.
+  (def- check-exec-plans! () -> bool (!io !ffi)
+    (let* ((sz (* 48 (k-small "sizeof(RtS8MoeOp)"))) (ops (out sz)) (pst (out 576)) (c1 (i64s (list 1 1 8 8 4 6 0 0 128 8 0 0)))
+           (plan (lambda ((cfg int) (p int)) -> int (leaf "s8_as_moe_plan_exec" (list cfg 96 p (if (= p 0) 0 576) ops sz)))))
+      (want! "exec: 8 operations" (= (plan c1 0) 8))
+      (want! "exec: operation codes" (and (codes-are? ops 0 (list 5 6)) (codes-are? ops 3 (list 8)) (codes-are? ops 7 (list 9))))
+      (patch! c1 2 (list 0)) (patch! c1 4 (list 0))
+      (want! "exec: nothing to do" (= (plan c1 0) 1))
+      (want! "exec: the empty operation" (codes-are? ops 0 (list 14)))
+      (let ((n1 (schedule! pst 1)))
+        (want! "schedule of 1 chunk" (> n1 0))
+        (let* ((c2 (i64s (list 2 1 8 8 4 0 0 0 128 8 n1 0))) (n (plan c2 pst)))
+          (want! "exec of 1 chunk: size" (and (> n 10) (<= n 48)))
+          (want! "exec of 1 chunk: one cleared gradient" (= (count-ops ops 0 n (map "op" 12 "d" 1)) 1))
+          (drop! (list c2))))
+      (let ((n2 (schedule! pst 2)))
+        (want! "schedule of 2 chunks" (= n2 12))
+        (let* ((c3 (i64s (list 2 2 10 5 4 6 4 6 128 8 n2 0))) (n (plan c3 pst)))
+          (want! "exec of 2 chunks: size and last operation"
+                 (and (> n 30) (<= n 48) (op-row-is? ops (small (- n 1)) (map "op" 13 "a" 640 "b" 640))))
+          (want! "exec of 2 chunks: waits and accumulation" (and (>= (count-ops ops 0 n (map "op" 15)) 6) (= (count-ops ops 0 n (map "op" 12 "b" 1)) 1)))
+          (want! "exec: no schedule" (= (plan c3 0) -1))
+          (patch! pst 2 (list 7))
+          (want! "exec: schedule names a bad chunk" (= (plan c3 pst) -1))
+          (drop! (list c3))))
+      (drop! (list ops pst c1))))
+  (def- small ((v int)) -> i64 (if (and (fixnump v) (>= v 0)) v 0))
+
+  ;; Runs every check of this module.
+  (def check-leaves! () -> bool (!io !ffi)
+    (let* ((cell (raw 8)) (r (check-bf16! (fn-ptr "rt_hr_f2bf") cell 2654435769 0)) (buf (pattern! (raw 257) 0)))
+      (check-fnv! buf)
+      (check-split! r)
+      (check-moe-plans!)
+      (check-guards! buf)
+      (check-parsers!)
+      (check-count-overflow!)
+      (check-pack! 4611686018427387904)
+      (check-pack! 4)
+      (check-refusals!)
+      (check-prep-plans!)
+      (check-exec-plans!)
+      (drop! (list cell buf)))))

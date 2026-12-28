@@ -1,0 +1,217 @@
+;;; tests/ml/ffi/cuda_leaves/nccl_host_drivers/collective_checks.aln
+;;; NCCL collectives of the runtime (ext/ml/rt_nccl_p2p.h): shard and gather geometry against exact integer arithmetic, and grouped
+;;; transfers and a group split over NCCL entry points that exist only here.
+
+(module collective_checks
+  (import bridge_access)
+  (import exact_blocks :only (raw zeros i64s patch! same? drop!))
+  (import nccl_host_kit)
+  (export check-collectives!)
+
+  (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+
+  ;; State cells: transfer mode, sends, receives and group calls so far, whether sends fail, all-gathers, and whether the peer refuses.
+  (def- mode () -> i64 8)
+  (def- sent () -> i64 9)
+  (def- received () -> i64 10)
+  (def- groups () -> i64 11)
+  (def- inject () -> i64 12)
+  (def- votes () -> i64 13)
+  (def- refuse () -> i64 14)
+
+  ;; ---- Geometry ----
+
+  ;; Checks the shards of n bytes over w ranks from rank j on: rows lists the nonempty ones, counts receives every size. Returns the
+  ;; number of nonempty shards.
+  (def- check-shards! ((rows int) (counts int) (rc int) (w i64) (n int) (j i64) (nr i64)) -> i64 (!io !ffi)
+    (if (= j w) nr
+      (let ((lo (/ (* n j) w)) (hi (/ (* n (+ j 1)) w)))
+        (ffi-write-u64 counts (* 8 j) (- hi lo))
+        (if (= hi lo) (check-shards! rows counts rc w n (+ j 1) nr)
+          (let ((r (idx rows "RtP2pShard" nr)))
+            (want! "nonempty shard: root, offset and count"
+                   (and (< nr rc) (= (sfld r "RtP2pShard.root") j) (= (fld r "RtP2pShard.offset") lo) (= (fld r "RtP2pShard.count") (- hi lo))))
+            (check-shards! rows counts rc w n (+ j 1) (+ nr 1)))))))
+
+  ;; Root shards of n bytes over w ranks, and the same shards from an all-gather's counts.
+  (def- check-size! ((w i64) (n int)) -> bool (!io !ffi)
+    (let* ((sz (* 256 (k-small "sizeof(RtP2pShard)"))) (rows (out sz)) (ag (out sz)) (counts (raw (* 8 w)))
+           (rc (leaf "p2p_as_shards" (list 0 0 w n (k "DT_U8") 1 rows sz))) (nr (check-shards! rows counts rc w n 0 0)))
+      (want! "number of nonempty shards" (= rc nr))
+      (want! "shards from counts: number" (= (leaf "p2p_as_shards" (list counts (* 8 w) w n (k "DT_U8") 0 ag sz)) nr))
+      (want! "shards from counts: rows" (same? ag rows (* nr (k-small "sizeof(RtP2pShard)"))))
+      (drop! (list rows ag counts))))
+
+  ;; Applies check-size! to each size.
+  (def- check-sizes! ((w i64) (ns (list int))) -> bool (!io !ffi) (if (null ns) t (progn (check-size! w (car ns)) (check-sizes! w (cdr ns)))))
+
+  ;; Shard sizes around w, and the gather of 128 64-bit elements per rank, for worlds of w to 256 ranks.
+  (def- check-worlds! ((w i64)) -> bool (!io !ffi)
+    (if (> w 256) t
+      (let* ((sz (k-small "sizeof(RtP2pGather)")) (gp (out sz)))
+        (check-sizes! w (list 0 1 (- w 1) w (+ (* 2 w) 1) (int64-max)))
+        (want! "gather geometry accepted" (= (leaf "p2p_as_gather_geometry" (list w (- w 1) 128 (k "DT_I64") gp sz)) 0))
+        (want! "gather geometry"
+               (and (= (fld gp "RtP2pGather.offset") (* 1024 (- w 1))) (= (fld gp "RtP2pGather.chunk") 1024)
+                    (= (fld gp "RtP2pGather.numel") (* w 128)) (= (fld gp "RtP2pGather.bytes") (* 1024 w))))
+        (drop! (list gp))
+        (check-worlds! (+ w 1)))))
+
+  ;; Sizes that overflow, counts that do not add up, and the grace period of i to 5001 ms.
+  (def- check-limits! () -> bool (!io !ffi)
+    (let* ((sz (* 256 (k-small "sizeof(RtP2pShard)"))) (rows (out sz)) (gs (k-small "sizeof(RtP2pGather)")) (gp (out gs)))
+      (want! "shards of f32 overflow" (= (leaf "p2p_as_shards" (list 0 0 2 (int64-max) (k "DT_F32") 1 rows sz)) -1))
+      (want! "gathered bytes overflow" (= (leaf "p2p_as_gather_geometry" (list 2 0 (int64-max) (k "DT_U8") gp gs)) -1))
+      (want! "gathered chunk overflows" (= (leaf "p2p_as_gather_geometry" (list 1 0 (int64-max) (k "DT_I64") gp gs)) -1))
+      (want! "resize and grace at the limit"
+             (and (= (leaf "p2p_as_resize" (list (int64-max) -1 -1)) -1) (= (leaf "p2p_as_grace" (list (int64-max) 32)) (/ (int64-max) 5))))
+      (let ((counts (i64s (list 3 5))))
+        (more! "counts that sum to less than n" (= (leaf "p2p_as_shards" (list counts 16 2 9 (k "DT_U8") 0 rows sz)) -1))
+        (drop! (list counts rows gp)))
+      (check-grace! 0)))
+  (def- check-grace! ((i i64)) -> bool (!io !ffi)
+    (if (> i 5001) t
+      (let ((ms (if (< i 200) (/ i 2) (/ i 5))))
+        (want! "grace period" (and (= (leaf "p2p_as_grace" (list i 32)) ms) (= (leaf "p2p_as_grace" (list i 40)) (if (< ms 5) ms 5))))
+        (check-grace! (+ i 1)))))
+
+  ;; ---- Grouped transfers ----
+
+  ;; ncclGroupStart and ncclGroupEnd: once each, in this order.
+  (def- group-start () -> i64 (!io !ffi) (want! "group starts once" (= (g (groups)) 0)) (inc! (groups)) 0)
+  (def- group-end () -> i64 (!io !ffi) (want! "group ends once" (= (g (groups)) 1)) (inc! (groups)) 0)
+  ;; Elements exchanged with rank r: 1 to 3 in mode 3, which has asymmetric counts, else 2. f is the count of the smallest rank and d the
+  ;; difference between ranks.
+  (def- amount ((r i64) (f i64) (d i64)) -> i64 !ffi (if (= (g (mode)) 3) (+ f (* d r)) 2))
+  ;; Checks shared by both directions.
+  (def- live-call? ((n int) (dt i64) (comm int) (s int)) -> bool (!io !ffi)
+    (and (not (= comm 0)) (= s 0) (= dt (k "ncclFloat32")) (= (g (groups)) 1)))
+
+  ;; ncclSend of rank 1's part for a peer; it fails when inject is on.
+  (def- send ((p int) (n int) (dt i64) (to i64) (comm int) (s int)) -> i64 (!io !ffi)
+    (let ((i (g (sent))))
+      (want! "send: group open, before its receive" (and (live-call? n dt comm s) (< i 2) (= i (g (received)))))
+      (want! "send: peer and count" (and (= to (if (= (g (mode)) 0) (- 2 (* 2 i)) (* 2 i))) (= n (amount to 1 1))))
+      (want! "send: address" (= p (+ 4096 (* (if (= (g (mode)) 3) 6 8) to))))
+      (inc! (sent))
+      (g (inject))))
+  ;; ncclRecv of a peer's part for rank 1.
+  (def- receive ((p int) (n int) (dt i64) (from i64) (comm int) (s int)) -> i64 (!io !ffi)
+    (let ((i (g (received))))
+      (want! "receive: group open, after its send" (and (live-call? n dt comm s) (= (g (sent)) (+ i 1))))
+      (want! "receive: peer and count" (and (= from (* 2 i)) (= n (amount from 3 -1))))
+      (want! "receive: address" (= p (+ 8192 (* (if (= (g (mode)) 3) 10 8) from))))
+      (inc! (received))
+      0))
+
+  ;; Points the runtime's transfer table at this driver.
+  (def- open-transfers! () -> bool (!io !ffi)
+    (let ((t0 (addr "g_nccl_p2p")))
+      (fld! t0 "g_nccl_p2p.ncclGroupStart" (ffi-callback group-start () -> i32))
+      (fld! t0 "g_nccl_p2p.ncclGroupEnd" (ffi-callback group-end () -> i32))
+      (fld! t0 "g_nccl_p2p.ncclSend" (ffi-callback send ((p c-ptr) (n u64) (dt i32) (to i32) (c c-ptr) (s c-ptr)) -> i32))
+      (fld! t0 "g_nccl_p2p.ncclRecv" (ffi-callback receive ((p c-ptr) (n u64) (dt i32) (from i32) (c c-ptr) (s c-ptr)) -> i32))))
+
+  ;; Runs plan on group pg, first with working sends (i = 0), then with failing ones.
+  (def- run-transfers! ((pg int) (plan int) (dt int) (i i64)) -> bool (!io !ffi)
+    (if (= i 2) t
+      (progn
+        (g! (inject) i) (g! (groups) 0) (g! (sent) 0) (g! (received) 0)
+        (let ((ok (call-c-fn (c-fn (c-ptr c-ptr u64 i32 c-ptr u8) -> u8) (fn-ptr "rt_p2p_xfers") pg (+ plan (k "RtP2pTransfers.ops"))
+                             (fld plan "RtP2pTransfers.n") (word dt) 0 (if (= (g (mode)) 3) 1 0))))
+          (want! "transfers fail only when a send fails" (= ok (- 1 i))))
+        (want! "transfers: calls made" (and (= (g (groups)) 2) (= (g (sent)) (- 2 i)) (= (g (received)) (if (= i 1) 0 2))))
+        (run-transfers! pg plan dt (+ i 1)))))
+  ;; An enumerator as a C int.
+  (def- word ((v int)) -> i64 (if (fixnump v) v (error "enumerator out of range")))
+
+  ;; Plans the exchange of rank 1 of 3 in mode m and runs it. The caller's counts lie in the record that the planner fills, as
+  ;; happens when a caller changes them during the call.
+  (def- check-mode! ((pg int) (q int) (a int) (plan int) (m i64)) -> bool (!io !ffi)
+    (let* ((v (= m 3)) (r (i64s (list 3 2 1))) (sz (k-small "sizeof(RtP2pWire)")))
+      (g! (mode) m)
+      (fld! q "RtP2pA2avIn.in.kind" (if v 3 2))
+      (patch! (+ a 40) 0 (list 1 2 3))
+      (let ((n (leaf "p2p_as_async_plan" (list q (k "sizeof(RtP2pA2avIn)") (+ a 40) 24 r 24 a sz))))
+        (want! "exchange plan: splits, type and kind"
+               (and (= n (if v 96 0)) (= (sfld a "RtP2pWire.out.ndt") (k "ncclFloat32")) (= (fld a "RtP2pWire.meta[0]") (if v 3 1))))
+        (if (= m 0) (fld! a "RtP2pWire.meta[0]" 0) nil)
+        (want! "transfer list: 2 peers"
+               (= (leaf "w8d_p2p_build_a2a_ops" (list (+ a (k "RtP2pWire.meta")) 64 (+ a (k "RtP2pWire.splits")) n plan (k "sizeof(RtP2pTransfers)"))) 2))
+        (want! "transfer list: this rank's own part"
+               (and (= (fld plan "RtP2pTransfers.bytes") 8) (= (fld plan "RtP2pTransfers.src") (if v 4100 4104))
+                    (= (fld plan "RtP2pTransfers.dst") (if v 8204 8200))))
+        (run-transfers! pg plan (fld a "RtP2pWire.out.ndt") 0)
+        (drop! (list r)))))
+
+  ;; Transfers of modes 0, 1 and 3, then the wire size of a one-rank reduction.
+  (def- check-transfers! ((pg int)) -> bool (!io !ffi)
+    (let* ((sz (k-small "sizeof(RtP2pWire)")) (q (zeros (k-small "sizeof(RtP2pA2avIn)"))) (a (out sz)) (plan (out (k-small "sizeof(RtP2pTransfers)"))))
+      (open-transfers!)
+      (rec! (+ q (k "RtP2pA2avIn.in")) "RtP2pCommIn" (list 2 3 1 3 0 0 1 1 1 1 2))
+      (rec! (+ q (k "RtP2pA2avIn.slots[0]")) "RtP2pSlotDesc" (list 4096 6 24 (k "DT_F32") 1 0 1 1))
+      (rec! (+ q (k "RtP2pA2avIn.slots[1]")) "RtP2pSlotDesc" (list 8192 6 24 (k "DT_F32") 1 0 1 2))
+      (check-mode! pg q a plan 0)
+      (check-mode! pg q a plan 1)
+      (check-mode! pg q a plan 3)
+      (fld! q "RtP2pA2avIn.in.kind" 4) (fld! q "RtP2pA2avIn.in.world" 1) (fld! q "RtP2pA2avIn.in.rank" 0) (fld! q "RtP2pA2avIn.slots[0].nbytes" 64)
+      (want! "one-rank reduction" (and (= (leaf "p2p_as_async_plan" (list q (k "sizeof(RtP2pA2avIn)") 0 0 0 0 a sz)) 0) (= (fld a "RtP2pWire.meta[7]") 24)))
+      (drop! (list q a plan))))
+
+  ;; ---- Group split ----
+
+  ;; ncclAllGather as a rank that joins no new group sees it: colors, then the communicator id, then agreement, which the peer may
+  ;; refuse. Each writes the peer's part behind this rank's.
+  (def- vote ((src int) (dst int) (n int) (dt i64) (comm int) (s int)) -> i64 (!io !ffi)
+    (want! "vote: in place on the parent" (and (= s 0) (not (= comm 0)) (= src dst)))
+    (inc! (votes))
+    (let ((i (g (votes))) (word-at (lambda ((j i64)) -> i64 (ffi-read-i32 dst (* 4 j)))))
+      (cond ((= i 1) (want! "vote 1: no color" (and (= dt (k "ncclInt32")) (= n 2) (= (word-at 0) -1))) (ffi-write-i32 dst 8 2) (ffi-write-i32 dst 12 0))
+            ((= i 2) (want! "vote 2: communicator id" (and (= dt (k "ncclUint8")) (= n 128))) (x-memset (+ dst n) 1 n))
+            (t (want! "vote 3: ready" (and (= i 3) (= dt (k "ncclInt32")) (= n 1) (= (word-at 0) 1))) (ffi-write-i32 dst 4 (- 1 (g (refuse))))))
+      0))
+
+  ;; Splits group 0 without joining a new group, first with an agreeing peer (r = 0), then with one that refuses.
+  (def- check-splits! ((st int) (r i64)) -> bool (!io !ffi)
+    (if (= r 2) t
+      (let* ((ec (out 64)) (eb (out 256)) (rank (out 4)) (world (out 4)) (_v (progn (g! (votes) 0) (g! (refuse) r)))
+             (ok (call-c-fn (c-fn (c-ptr i32 i32 i32 i32 c-ptr c-ptr c-ptr c-ptr u64) -> u8) (fn-ptr "rt_nccl_split") st 0 1 -1 0 rank world ec eb
+                            256)))
+        (want! "split fails only when the peer refuses" (= ok (- 1 r)))
+        (want! "split: three votes and no new group"
+               (and (= (g (votes)) 3) (= (ffi-read-i32 rank 0) -1) (= (ffi-read-i32 world 0) 0)
+                    (= (fld (idx (addr "g_dist_groups") "RtDistGroup" 1) "RtDistGroup.active") 0) (= (fld st "RtState.active_handles") 0)))
+        (if (= r 1)
+          (progn (more! "split error texts end" (and (ended? ec 64) (ended? eb 256)))
+                 (want! "split: error code" (equal (ffi-read-cstr ec 64) "ERR_DIST_PEER_REJECTED")))
+          nil)
+        (drop! (list ec eb rank world))
+        (check-splits! st (+ r 1)))))
+
+  ;; Info record of request i to 3, which reports the world size, and in request 3 the group's capability mask.
+  (def- check-info! ((pg int) (i i64)) -> bool (!io !ffi)
+    (if (> i 3) t
+      (let ((info (out 64)))
+        (want! "group info: kind" (= (leaf "p2p_as_info" (list pg (k "sizeof(RtDistGroup)") i 4 5 6 info 64)) i))
+        (want! "group info: world size" (= (ffi-read-u64 info (* 8 (cond ((= i 0) 0) ((= i 2) 2) (t 1)))) 2))
+        (if (= i 3) (want! "group info: capability mask" (= (ffi-read-u64 info 56) 18446744069414584320)) nil)
+        (drop! (list info))
+        (check-info! pg (+ i 1)))))
+
+  ;; Runs every check of this module, and leaves the runtime's groups and tables zeroed.
+  (def check-collectives! () -> bool (!io !ffi)
+    (check-worlds! 1)
+    (check-limits!)
+    (let ((pg (addr "g_dist_groups")) (st (object! "RtState")))
+      (fld! pg "RtDistGroup.active" 1) (fld! pg "RtDistGroup.is_nccl" 1) (fld! pg "RtDistGroup.nccl_comm" pg) (fld! pg "RtDistGroup.world_size" 2)
+      (fld! pg "RtDistGroup.fx_graph_ok" 4294967295)
+      (check-info! pg 0)
+      (fld! (addr "g_nccl_p2p") "g_nccl_p2p.tried" 1) (fld! (addr "g_nccl_p2p") "g_nccl_p2p.p2p_ok" 1)
+      (fld! (addr "g_nccl") "g_nccl.ncclAllGather" (ffi-callback vote ((src c-ptr) (dst c-ptr) (n u64) (dt i32) (c c-ptr) (s c-ptr)) -> i32))
+      (check-transfers! pg)
+      (check-splits! st 0)
+      (call-c-fn (c-fn (c-ptr) -> void) (fn-ptr "rt_host_pool_drain") st)
+      (drop! (list st))
+      (x-memset pg 0 (k "sizeof(RtDistGroup)"))
+      (x-memset (addr "g_nccl_p2p") 0 (k "sizeof(g_nccl_p2p)"))
+      (fld! (addr "g_nccl") "g_nccl.ncclAllGather" 0))))
