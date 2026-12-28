@@ -4,22 +4,19 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root))
+(import bridges.leaf_suite_helpers :only (host-target alien-s-cmd verify-obj-cmd c-cmd plant-once all-p bad in-dir))
 
 ;; Return true only for tool success. Build failures and traps cannot kill a mutant.
 (def- ok ((cmd (list str))) -> bool (!io !exec)
   (let ((r (sh/exec-timeout 60 nil cmd "")))
-    (or (fx= (at r 0) 0)
-        (progn (print-err (cat "[FAIL] AUv3 " (at r 1) (at r 2))) nil))))
+    (or (fx= (at r 0) 0) (bad (cat "[FAIL] AUv3 " (at r 1) (at r 2))))))
 
 ;; Compile and independently bind the strict post-RA audit to the staged object.
 (def- build-leaf ((root str) (dir str) (src str) (target str) (name str) (header str)) -> bool (!io !exec)
-  (let ((obj (sh/path-join dir (cat name ".o")))
-        (mir (sh/path-join dir (cat name ".mir"))))
-    (and (ok (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
-                   "--target" target "--file" src "--out-obj" obj "--emit-mir" mir
-                   "--emit-header" (sh/path-join dir (cat header ".h")) "--emit-struct-defs"))
-         (ok (list (sh/path-join root "build/alien-ir-verify") "--target" target "--strict-unpriv" "--allow-fp-simd"
-                   "--air-file" mir "--obj-file" obj)))))
+  (let ((obj (sh/path-join dir (cat name ".o"))) (mir (sh/path-join dir (cat name ".mir"))))
+    (and (ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir") target src obj
+                          (list "--emit-mir" mir "--emit-header" (sh/path-join dir (cat header ".h")) "--emit-struct-defs")))
+         (ok (verify-obj-cmd root (list "--allow-fp-simd") target mir obj nil)))))
 
 ;; Hosted Alien imports scalar returns, so publish each view's second word through a pointer.
 (def- view-probes () -> str
@@ -30,9 +27,8 @@
        "  (let-mv ((count i64) (n i64)) (call-leaf adsp_s_auv3_param_view desc)\n"
        "    (ptr-put-u64! bytes 0 n)\n    (return count)))\n"))
 
-;; Stand in for calloc, posix_memalign and free in the lifecycle header and the gate's slab code. Blocks come from a
-;; pool that the driver owns. A table holds the address of each live block, so a free of any other address is counted
-;; as bad. A test can also fail the Nth calloc and count the requests that follow it.
+;; Stand in for calloc, posix_memalign and free with a driver-owned pool that tracks live and bad frees.
+;; A test can also fail the Nth calloc and count the requests that follow it.
 (def- pool-probe () -> str
   (cat "(static-i64 pool-next 0)\n(static-i64 pool-fail 0)\n(static-i64 pool-tries 0)\n(static-i64 pool-bad 0)\n"
        "(static-data pool-live (array u64 16) (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) :mut)\n"
@@ -74,17 +70,15 @@
 (def- build-pool ((root str) (dir str) (target str)) -> bool (!io !fs !exec)
   (let ((src (sh/path-join dir "pool.aln")))
     (write-file src (pool-probe))
-    (ok (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--allow-static-mut"
-              "--target" target "--file" src "--out-obj" (sh/path-join dir "pool.o")))))
+    (ok (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir" "--allow-static-mut") target src
+                     (sh/path-join dir "pool.o") nil))))
 
 ;; Link the driver against one object and distinguish success from a reported mismatch.
 (def- compare-leaf ((root str) (dir str) (name str) (mismatch str)) -> bool (!io !exec)
   (let ((bin (sh/path-join dir "compare"))
         (archive (sh/path-join dir "libauv3test.a")))
-    (and (ok (list "ar" "rcs" archive (sh/path-join dir "render.o")
-                   (sh/path-join dir "transfer.o") (sh/path-join dir "machine.o") (sh/path-join dir "gate.o")
-                   (sh/path-join dir "native.o") (sh/path-join dir "core.o") (sh/path-join dir "life.o")
-                   (sh/path-join dir "pool.o")))
+    (and (ok (append (list "ar" "rcs" archive)
+                     (in-dir dir (list "render.o" "transfer.o" "machine.o" "gate.o" "native.o" "core.o" "life.o" "pool.o"))))
          (ok (list (sh/path-join root "build/alien") "--strict-types" "--caps" "io,ffi" "-O2"
                    "--file" (sh/path-join root "tests/audio_rt/bridges/auv3_render_leaf_driver.aln")
                    "--link-exe" bin "--link-dir" dir "--link-lib" "auv3test"))
@@ -95,7 +89,7 @@
                       (s/ends-with (at r 1) "\n1\n")))
              (progn (if (not (equal mismatch ""))
                       (print (cat "[OK] AUv3 mutant " name ": " (car (s/split-lines (at r 1)))))) t)
-             (progn (print-err (cat "[FAIL] AUv3 " name " returned " (str (at r 0)) "\n" (at r 1) (at r 2))) nil))))))
+             (bad (cat "[FAIL] AUv3 " name " returned " (str (at r 0)) "\n" (at r 1) (at r 2))))))))
 
 ;; Each mutation changes exactly one production expression in an isolated source copy.
 (def- mutations () -> (list (vec str))
@@ -143,16 +137,13 @@
 ;; Mutant compilation, verification and linking must all succeed before comparing.
 (def- kill-mutants ((root str) (dir str) (target str) (src str) (object str) (header str)
                     (mismatch str) (faults (list (vec str)))) -> bool (!io !fs !exec)
-  (if (null faults)
-    t
-    (let* ((fault (car faults)) (old (at fault 1)) (new (at fault 2))
-           (i (string-find src old 0)) (path (sh/path-join dir "mutant.aln")))
-      (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0))
-        (progn (print-err (cat "[FAIL] AUv3 mutant anchor " (at fault 0))) nil)
-        (and (progn (write-file path (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src)))) t)
-             (build-leaf root dir path target object header)
-             (compare-leaf root dir (at fault 0) mismatch)
-             (kill-mutants root dir target src object header mismatch (cdr faults)))))))
+  (all-p
+    (lambda ((fault (vec str))) -> bool
+      (let ((path (sh/path-join dir "mutant.aln")))
+        (if-some (changed (plant-once src (at fault 1) (at fault 2)))
+          (progn (write-file path changed)
+                 (and (build-leaf root dir path target object header) (compare-leaf root dir (at fault 0) mismatch)))
+          (bad (cat "[FAIL] AUv3 mutant anchor " (at fault 0)))))) faults))
 
 ;; Audit both leaf modules for every target, retaining the host objects for linking.
 (def- build-pair ((root str) (dir str) (target str) (transfer str) (machine str) (suffix str)) -> bool (!io !exec)
@@ -162,9 +153,8 @@
 ;; Build an independent verifier for fresh audio-only builds.
 (def- ensure-verifier ((root str)) -> bool (!io !fs-ro !exec)
   (or (sh/file-p (sh/path-join root "build/alien-ir-verify"))
-      (and (find-tool "make")
-           (ok (list "make" "-C" root "build/alien-ir-verify")))
-      (progn (print-err "[FAIL] AUv3 independent verifier unavailable") nil)))
+      (and (find-tool "make") (ok (list "make" "-C" root "build/alien-ir-verify")))
+      (bad "[FAIL] AUv3 independent verifier unavailable")))
 
 ;; Cross-target verification stays separate from native execution.
 (def- run-suite ((root str) (target str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -183,16 +173,14 @@
              (build-pair root dir target probed machine "")
              (build-leaf root dir native target "native" "adsp_native_leaf_s")
              (build-leaf root dir core target "core" "adsp_native_core_leaf_s")
-             (ok (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Dposix_memalign=auv3_test_memalign"
-                       "-Dfree=auv3_test_free" "-I" dir "-I" audio
-                       "-c" (sh/path-join audio "native/adsp_gate.c") "-o" (sh/path-join dir "gate.o")))
-             (ok (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" dir "-I" audio
-                       "-c" (sh/path-join audio "apple/adsp_auv3_render_c.c") "-o" (sh/path-join dir "render.o")))
+             (ok (c-cmd "cc" (list "-Dposix_memalign=auv3_test_memalign" "-Dfree=auv3_test_free" "-I" dir "-I" audio
+                                   "-c" (sh/path-join audio "native/adsp_gate.c") "-o" (sh/path-join dir "gate.o"))))
+             (ok (c-cmd "cc" (list "-I" dir "-I" audio "-c" (sh/path-join audio "apple/adsp_auv3_render_c.c")
+                                   "-o" (sh/path-join dir "render.o"))))
              (build-pool root dir target)
              ;; Give the header's inline lifecycle entry points external linkage by compiling the header itself.
-             (ok (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-DADSP_AUV3_INLINE="
-                       "-Dcalloc=auv3_test_calloc" "-Dfree=auv3_test_free" "-I" audio "-x" "c"
-                       "-c" (sh/path-join audio "apple/adsp_auv3.h") "-o" (sh/path-join dir "life.o")))
+             (ok (c-cmd "cc" (list "-DADSP_AUV3_INLINE=" "-Dcalloc=auv3_test_calloc" "-Dfree=auv3_test_free" "-I" audio
+                                   "-x" "c" "-c" (sh/path-join audio "apple/adsp_auv3.h") "-o" (sh/path-join dir "life.o"))))
              (compare-leaf root dir "baseline" "")
              (kill-mutants root dir target (read-file machine) "machine" "adsp_plugin_leaf_s"
                            "AUv3 callback mismatch at case " (callback-mutations))
@@ -208,12 +196,7 @@
 
 ;; Use the standard audio test root and temporary-directory isolation.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
-         (target (cond ((equal host "Linux x86_64") "x86-64-linux")
-                       ((equal host "Linux aarch64") "aarch64-linux")
-                       ((equal host "Darwin arm64") "aarch64-apple-darwin")
-                       (t ""))))
+  (let ((target (host-target t)))
     (if (or (equal target "") (null (find-tool "cc")) (null (find-tool "ar")))
       (progn (print "[SKIP] AUv3 differential: native C linker or supported host not found") 0)
-      (sh/with-temp-dir "auv3-leaves"
-        (lambda ((dir str)) -> i64 (run-suite (repo-root) target dir))))))
+      (sh/with-temp-dir "auv3-leaves" (lambda ((dir str)) -> i64 (run-suite (repo-root) target dir))))))

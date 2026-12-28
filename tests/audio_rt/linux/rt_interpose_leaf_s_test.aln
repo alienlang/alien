@@ -1,44 +1,20 @@
-;;; tests/audio_rt/rt_interpose_leaf_s_test.aln -- Differential parity and mutation kills for the
-;;; interposer dispatch leaves in `ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln`. The suite compiles
-;;; the leaves for the host and for AArch64 under `--alien-s --hidden -O2 --verify-ir`, which runs the
-;;; independent `--strict-unpriv` IR verifier, and audits hidden symbols and undefined references when
-;;; the binutils for that are present. The Alien oracle runs the same flag, boundary and fuzz cases
-;;; against the compiled leaf object and the dispatch functions compiled by standalone
-;;; `adsp_rt_interpose.c`. Ten leaf mutants must fail with the corresponding leaf's exit code.
-;;; The preload probes also catch six C wrapper faults in each build mode.
+;;; tests/audio_rt/linux/rt_interpose_leaf_s_test.aln -- differential parity and mutation kills for the
+;;; interposer dispatch leaves. The suite verifies the leaves for the host and AArch64, audits hidden and
+;;; undefined symbols where binutils exists, runs the same Alien oracle against the leaf object and the
+;;; standalone C dispatch, and catches leaf mutants plus C wrapper faults in each preload mode.
 
 (import sh :as sh)
 (import str :as s)
+(import bridges.leaf_suite_helpers :only (host-target count-text first-missing alien-s-cmd plant! kill-count need! count-p all-p map-l c-cmd each))
 
-;; Fail immediately with a diagnostic message.
-(def- fail ((msg str)) -> i64
-  (error (cat "[FAIL] rt_interpose_leaf_s_test: " msg)))
-
-;; Assert a boolean condition, returning 0 so callers can sequence checks in a progn.
-(def- assert-true ((ok bool) (msg str)) -> i64
-  (if ok 0 (fail msg)))
+;; Assert a boolean condition, returning 0 so callers can sequence checks.
+(def- assert-true ((ok bool) (msg str)) -> i64 (need! ok (cat "[FAIL] rt_interpose_leaf_s_test: " msg)))
 
 ;; Locate the checkout root from ALIEN_AUDIO_RT_ROOT, falling back to the working directory.
 (def- find-root () -> str (!fs-ro !exec)
   (let ((env-root (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
     (if (and (not (null env-root)) (sh/file-p (sh/path-join env-root "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln")))
-      env-root
-      (or (sh/cwd) "."))))
-
-;; Linux host target for --out-obj, or "" on a host the interposer doesn't support.
-(def- host-alien-target () -> str !exec
-  (let* ((ros (sh/exec-cmd (list "uname" "-s") ""))
-         (rm (sh/exec-cmd (list "uname" "-m") ""))
-         (os (if (fx= (at ros 0) 0) (s/trim (at ros 1)) ""))
-         (m (if (fx= (at rm 0) 0) (s/trim (at rm 1)) "")))
-    (cond ((and (equal os "Linux") (equal m "x86_64")) "x86-64-linux")
-          ((and (equal os "Linux") (equal m "aarch64")) "aarch64-linux")
-          (t ""))))
-
-;; Count every occurrence of needle in src at or after from, so mutant anchors can't match twice.
-(def- count-text ((src str) (needle str) (from i64) (n i64)) -> i64
-  (let ((p (string-find src needle from)))
-    (if (fx< p 0) n (count-text src needle (fx+ p 1) (fx+ n 1)))))
+      env-root (or (sh/cwd) "."))))
 
 ;; Expected hidden leaves, in source order.
 (def- leaf-syms () -> (list str)
@@ -47,29 +23,23 @@
         "adsp_rt_ip_chk_route" "adsp_rt_ip_chain_route" "adsp_rt_ip_mremap_fixed"
         "adsp_rt_ip_clock_nanosleep_result"))
 
-;; First symbol in want that body doesn't mention in the form prefix describes, or "".
-(def- first-missing ((body str) (want (list str)) (prefix str) (suffix str)) -> str
-  (cond ((null want) "")
-        ((s/contains body (cat prefix (car want) suffix)) (first-missing body (cdr want) prefix suffix))
-        (t (car want))))
+;; Hidden dispatch definitions in readelf output, or -1 when one escaped into default visibility.
+(def- hidden-count ((lines (list str))) -> i64
+  (let ((leaf (lambda ((l str)) -> bool (s/contains l " adsp_rt_ip_"))))
+    (if (all-p (lambda ((l str)) -> bool
+                 (or (not (leaf l)) (and (s/contains l " GLOBAL ") (s/contains l " HIDDEN ")))) lines)
+      (count-p leaf lines) -1)))
 
-;; Count readelf rows that define an adsp_rt_ip_ symbol with hidden visibility, and flag any that
-;; isn't hidden. Returns the hidden count, or -1 when a leaf escaped into default visibility.
-(def- hidden-count ((lines (list str)) (n i64)) -> i64
-  (cond ((null lines) n)
-        ((not (s/contains (car lines) " adsp_rt_ip_")) (hidden-count (cdr lines) n))
-        ((not (and (s/contains (car lines) " GLOBAL ") (s/contains (car lines) " HIDDEN "))) -1)
-        (t (hidden-count (cdr lines) (fx+ n 1)))))
-
-;; Compile src as Typed Alien-S for target, writing obj and, when hdr isn't "", the generated header.
-;; Returns the exec result so mutants can be compiled through the same flags as production.
+;; Compile src as Typed Alien-S, writing the generated header when `hdr` isn't "".
 (def- compile-leaf ((root str) (src str) (obj str) (target str) (hdr str)) -> (vec any) !exec
-  (let ((base (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
-                    "--target" target "--file" src "--out-obj" obj)))
-    (sh/exec-cmd (if (equal hdr "") base (append base (list "--emit-header" hdr))) "")))
+  (sh/exec-cmd (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir") target src obj
+                            (if (equal hdr "") nil (list "--emit-header" hdr))) ""))
 
-;; Audit one object with nm and readelf when they're present, printing an honest [SKIP] otherwise.
-;; The IR verification above doesn't depend on either tool, so a skip here loses only the ELF readback.
+;; A command result that must have succeeded, with the caller's context for a failure.
+(def- check-run ((r (vec any)) (what str)) -> i64
+  (assert-true (fx= (at r 0) 0) (cat what " failed:\n" (at r 1) (at r 2))))
+
+;; Audit one object with nm and readelf when present, since a skip loses only the ELF readback.
 (def- audit-obj ((obj str) (label str)) -> i64 (!io !exec)
   (let* ((nm (sh/which "nm")) (re (or (sh/which "readelf") (sh/which "llvm-readelf"))))
     (progn
@@ -81,13 +51,12 @@
       (if (null re)
         (print (cat "[SKIP] rt_interpose_leaf_s_test (" label " readelf HIDDEN): readelf not found"))
         (let ((r (sh/exec-cmd (list re "-sW" obj) "")))
-          (assert-true (and (fx= (at r 0) 0) (fx= (hidden-count (s/split-lines (at r 1)) 0) 10)
+          (assert-true (and (fx= (at r 0) 0) (fx= (hidden-count (s/split-lines (at r 1))) 10)
                             (equal (first-missing (at r 1) (leaf-syms) " " "\n") ""))
                        (cat label " doesn't define exactly the 10 hidden dispatch leaves:\n" (at r 1)))))
       0)))
 
-;; Build the Alien program and its lookup adapter as separate link units. The adapter needs
-;; to live in the preload DSO for glibc's RTLD_NEXT lookup to start from that DSO.
+;; Build the Alien program and its lookup adapter as separate link units for RTLD_NEXT.
 (def- compile-driver ((root str) (tdir str) (target str)) -> str (!fs !fs-ro !exec)
   (let* ((src (read-file (sh/path-join root "tests/audio_rt/bridges/rt_interpose_leaf_driver.aln")))
          (marker "\n;;; dlsym adapter link unit\n")
@@ -99,23 +68,19 @@
          (base (list (sh/path-join root "build/alien") "-O2" "--target" target)))
     (write-file driver (sub src 0 split))
     (write-file lookup (sub src (fx+ split (len marker)) (len src)))
-    (let ((r (sh/exec-cmd (append base (list "--caps" "ffi,io" "--file" driver "--out-obj" obj)) "")))
-      (assert-true (fx= (at r 0) 0) (cat "compile Alien driver failed:\n" (at r 1) (at r 2))))
-    (let ((r (sh/exec-cmd (append base (list "--lib" "--lib-prefix" "ip_probe" "--caps" "ffi" "--file" lookup
-                                           "--out-obj" (sh/path-join tdir "lookup.o"))) "")))
-      (assert-true (fx= (at r 0) 0) (cat "compile Alien lookup adapter failed:\n" (at r 1) (at r 2))))
+    (check-run (sh/exec-cmd (append base (list "--caps" "ffi,io" "--file" driver "--out-obj" obj)) "") "compile Alien driver")
+    (check-run (sh/exec-cmd (append base (list "--lib" "--lib-prefix" "ip_probe" "--caps" "ffi" "--file" lookup
+                                               "--out-obj" (sh/path-join tdir "lookup.o"))) "") "compile Alien lookup adapter")
     obj))
 
 ;; Link and run the same oracle against one real dispatch object. A link failure cannot kill a mutant.
 (def- run-oracle-obj ((cc str) (tdir str) (driver str) (tag str) (obj str)) -> (vec any) !exec
   (let* ((bin (sh/path-join tdir tag))
          (r (sh/exec-cmd (list cc "-Wl,-z,defs" driver obj "-ldl" "-pthread" "-o" bin) "")))
-    (assert-true (fx= (at r 0) 0) (cat "link oracle " tag " failed:\n" (at r 1) (at r 2)))
+    (check-run r (cat "link oracle " tag))
     (sh/exec-env (list (cons "ADSP_TEST_PROBE" nil)) (list bin) "")))
 
-;; One-site mutants as (label anchor replacement want-exit). Anchors carry enough context to match a
-;; single site, and the replacements break precedence or a boundary rather than the syntax, so each
-;; mutant still passes --verify-ir and has to be caught by behaviour.
+;; One-site mutants as (label anchor replacement want-exit), each still valid enough to pass --verify-ir.
 (def- mutants () -> (list (vec str))
   (list
     (vec "alloc" "(return (if (or (!= resolving 0) (= has_real 0)) boot real))"
@@ -134,47 +99,34 @@
          "(return (if (!= (bit-or flags fixed_mask) 0) 1 0))" "19")
     (vec "clock" "(return (if (!= err 0) err enosys))" "(return (if (!= err 0) enosys err))" "20")))
 
-;; Compile and run every mutant in rows, requiring each one to fail with its own leaf's exit code.
-(def- run-mutants ((root str) (cc str) (tdir str) (target str) (driver str) (src-txt str) (rows (list (vec str))) (n i64)) -> i64 (!io !fs !exec)
-  (if (null rows)
-    n
-    (let* ((row (car rows)) (label (at row 0)) (anchor (at row 1))
-           (_ (assert-true (fx= (count-text src-txt anchor 0 0) 1)
-                           (cat "mutant " label " anchor doesn't match exactly once")))
-           (msrc (sh/path-join tdir (cat "mutant_" label ".aln")))
-           (mobj (sh/path-join tdir (cat "mutant_" label ".o")))
-           (_2 (write-file msrc (s/replace-all src-txt anchor (at row 2))))
-           (rc (compile-leaf root msrc mobj target "")))
-      (progn
-        (assert-true (fx= (at rc 0) 0) (cat "mutant " label " didn't compile:\n" (at rc 1) (at rc 2)))
-        (let ((rr (run-oracle-obj cc tdir driver (cat "oracle_mutant_" label) mobj)))
+;; Compile and run every mutant, requiring each one to fail with its own leaf's exit code.
+(def- run-mutants ((root str) (cc str) (tdir str) (target str) (driver str) (src-txt str)) -> i64 (!io !fs !exec)
+  (kill-count
+    (lambda ((row (vec str))) -> bool
+      (let ((msrc (sh/path-join tdir (cat "mutant_" (at row 0) ".aln")))
+            (mobj (sh/path-join tdir (cat "mutant_" (at row 0) ".o"))))
+        (write-file msrc (plant! (cat "[FAIL] rt_interpose_leaf_s_test: mutant " (at row 0) " anchor doesn't match exactly once")
+                                 src-txt (at row 1) (at row 2)))
+        (check-run (compile-leaf root msrc mobj target "") (cat "mutant " (at row 0) " compile"))
+        (let ((rr (run-oracle-obj cc tdir driver (cat "oracle_mutant_" (at row 0)) mobj)))
           (assert-true (equal (str (at rr 0)) (at row 3))
-                       (cat "mutant " label " must fail with rc=" (at row 3) ", got rc=" (str (at rr 0)))))
-        (run-mutants root cc tdir target driver src-txt (cdr rows) (fx+ n 1))))))
+                       (cat "mutant " (at row 0) " must fail with rc=" (at row 3) ", got rc=" (str (at rr 0))))
+          t))) (mutants)))
 
-;; Use the same symbol list for object audits and the standalone link.
-(def- globalize-flags ((names (list str)) (args (list str))) -> (list str)
-  (if (null names)
-    args
-    (globalize-flags (cdr names) (cons (cat "--globalize-symbol=" (car names)) args))))
-
-;; Expose just the ten compiled dispatch functions to the Alien driver. Marking inline used makes the
-;; selected compiler emit the actual static bodies from the original TU, on GCC and Clang alike.
-;; Objcopy then changes their binding without changing code.
+;; Expose the ten dispatch functions from the original C bodies, changing binding without changing code.
 (def- run-standalone-mode ((cc str) (objcopy str) (src str) (tdir str) (driver str) (tag str)
                            (flags (list str))) -> i64 !exec
   (let* ((obj (sh/path-join tdir (cat tag ".o")))
-         (base (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC" "-Dinline=__attribute__((used))"))
+         (base (c-cmd cc (list "-O2" "-fPIC" "-Dinline=__attribute__((used))")))
          (r (sh/exec-cmd (append base flags (list "-c" src "-o" obj)) "")))
-    (assert-true (fx= (at r 0) 0) (cat "compile " tag " failed:\n" (at r 1) (at r 2)))
-    (let ((expose (sh/exec-cmd (cons objcopy (globalize-flags (leaf-syms) (list obj))) "")))
-      (assert-true (fx= (at expose 0) 0) (cat "expose " tag " dispatch symbols failed:\n" (at expose 1) (at expose 2))))
+    (check-run r (cat "compile " tag))
+    (check-run (sh/exec-cmd (append (list objcopy) (map-l (lambda ((n str)) -> str (cat "--globalize-symbol=" n)) (leaf-syms))
+                                    (list obj)) "") (cat "expose " tag " dispatch symbols"))
     (let ((out (run-oracle-obj cc tdir driver tag obj)))
       (assert-true (and (fx= (at out 0) 0) (equal (at out 1) "cases=14124\n"))
                    (cat tag " dispatch parity failed rc=" (str (at out 0)) ":\n" (at out 1) (at out 2))))))
 
-;; The original C translation unit must pass the full sweep both plain and with fortify requested.
-;; Without objcopy the static bodies can't be linked, so only these sweeps skip and the rest still runs.
+;; The original C unit must pass the full sweep plain and fortified, skipping only without objcopy.
 (def- run-standalone ((root str) (cc str) (tdir str) (driver str)) -> i64 (!io !exec)
   (let ((objcopy (or (sh/which "objcopy") (sh/which "llvm-objcopy")))
         (src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")))
@@ -208,7 +160,7 @@
          (r (sh/exec-cmd (append base (list src (sh/path-join tdir "lookup.o")
                                            "-ldl" "-pthread" "-o" so)) "")))
     (progn
-      (assert-true (fx= (at r 0) 0) (cat "build preload " tag " failed:\n" (at r 1) (at r 2)))
+      (check-run r (cat "build preload " tag))
       so)))
 
 ;; Apply the preload only inside the test process, with a time limit even on mutated code.
@@ -220,26 +172,21 @@
                       ", got exit " (str (at r 0)) ":\n" (at r 1) (at r 2)))))
 
 ;; Run one fault per library build, so a compile failure or another crash cannot count as a kill.
-(def- run-wrapper-faults ((base (list str)) (tdir str) (bin str) (body str) (mode str) (rows (list (vec str)))) -> i64 (!fs !fs-ro !exec)
-  (if (null rows)
-    0
-    (let* ((row (car rows)) (tag (cat mode "_" (at row 0))) (anchor (at row 1))
-           (mut (sh/path-join tdir (cat tag ".c"))))
-      (progn
-        (assert-true (fx= (count-text body anchor 0 0) 1) (cat tag " anchor must match once"))
-        (write-file mut (s/replace-all body anchor (at row 2)))
+(def- run-wrapper-faults ((base (list str)) (tdir str) (bin str) (body str) (mode str)) -> i64 (!fs !fs-ro !exec)
+  (kill-count
+    (lambda ((row (vec str))) -> bool
+      (let ((tag (cat mode "_" (at row 0))) (mut (sh/path-join tdir (cat mode "_" (at row 0) ".c"))))
+        (write-file mut (plant! (cat "[FAIL] rt_interpose_leaf_s_test: " tag " anchor must match once")
+                                body (at row 1) (at row 2)))
         (check-wrapper bin (build-preload base tdir tag mut) (at row 3) t (at row 4) "")
-        (fx+ 1 (run-wrapper-faults base tdir bin body mode (cdr rows)))))))
+        t)) (wrapper-faults)))
 
-;; Build the unmodified interposer as a shared library in one mode, then replay the same probe
-;; against each single-site fault in that mode.
-;; The flag keeps calls to exported functions in the PLT. Clang inlines them even under -fPIC, and
-;; the planted PLT recursion then can't happen, so no probe could catch it.
+;; Build one preload mode and replay its probes against each fault, keeping exported calls in the PLT.
 (def- check-wrapper-mode ((cc str) (tdir str) (src str) (mode str) (leaf-args (list str))) -> i64 (!fs !fs-ro !exec)
   (let* ((bin (sh/path-join tdir "wrapper_probe"))
-         (base (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC"
+         (base (append (c-cmd cc (list "-O2" "-fPIC"
                              "-fsemantic-interposition" "-shared"
-                             "-D_FORTIFY_SOURCE=2" "-Wl,-z,defs" "-Wl,--wrap=dlsym" "-Wl,--defsym,__wrap_dlsym=ip_probe_lookup" (cat "-I" (sh/dirname src)))
+                             "-D_FORTIFY_SOURCE=2" "-Wl,-z,defs" "-Wl,--wrap=dlsym" "-Wl,--defsym,__wrap_dlsym=ip_probe_lookup" (cat "-I" (sh/dirname src))))
                        leaf-args))
          (so (build-preload base tdir mode src)))
     (progn
@@ -247,10 +194,9 @@
       (check-wrapper bin so "read" t "0" "OK read=4\n")
       (check-wrapper bin so "bounds" t "0" "")
       (check-wrapper bin so "routes" t "0" "")
-      (run-wrapper-faults base tdir bin (read-file src) mode (wrapper-faults)))))
+      (run-wrapper-faults base tdir bin (read-file src) mode))))
 
-;; Layout constants the generated arena header has to carry, and the only ones it may carry. The
-;; interposer pins each against C sizeof or offsetof, so an unlisted layout would go unpinned.
+;; The only layout constants the generated arena header may carry, since each one gets pinned in C.
 (def- arena-layout () -> (list str)
   (list "block_t_SIZEOF 32" "block_t_OFF_size 0" "block_t_OFF_payload 16" "cursor_t_SIZEOF 8" "cursor_t_OFF_used 0"
         "gate_t_SIZEOF 8" "gate_t_OFF_state 0" "report_t_SIZEOF 64" "report_t_OFF_prefix 0" "report_t_OFF_name 20"
@@ -263,14 +209,13 @@
          (rs (compile-leaf root (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln") arena target
                            (sh/path-join tdir "adsp_interpose_s.h")))
          (bin (sh/path-join tdir "wrapper_probe")))
-    (assert-true (fx= (at rs 0) 0) (cat "compile interposer arena leaves failed:\n" (at rs 1) (at rs 2)))
+    (check-run rs "compile interposer arena leaves")
     (let ((hdr (read-file (sh/path-join tdir "adsp_interpose_s.h"))))
       (assert-true (and (equal (first-missing hdr (arena-layout) "#define adsp_ip_" "\n") "")
-                        (fx= (count-text hdr "#define adsp_ip_" 0 0) 11))
+                        (fx= (count-text hdr "#define adsp_ip_") 11))
                    "generated arena header doesn't match the pinned block, cursor, gate and report layouts"))
-    (let ((r (sh/exec-cmd (list cc "-rdynamic" "-Wl,--defsym,fread_unlocked=ip_probe_unlocked"
-                                driver leaf "-ldl" "-o" bin) "")))
-      (assert-true (fx= (at r 0) 0) (cat "link wrapper probe failed:\n" (at r 1) (at r 2))))
+    (check-run (sh/exec-cmd (list cc "-rdynamic" "-Wl,--defsym,fread_unlocked=ip_probe_unlocked" driver leaf "-ldl" "-o" bin) "")
+               "link wrapper probe")
     (let ((linked (check-wrapper-mode cc tdir src "linked" (list "-DADSP_INTERPOSE_USE_S=1" (cat "-I" tdir) arena leaf)))
           (standalone (check-wrapper-mode cc tdir src "standalone" (list "-DADSP_INTERPOSE_STANDALONE=1"))))
       (assert-true (and (fx= linked 6) (fx= standalone 6)) "expected all twelve wrapper faults")
@@ -284,25 +229,24 @@
          (obj (sh/path-join tdir "adsp_rt_interpose_leaf_s.o"))
          (a64-o (sh/path-join tdir "adsp_rt_interpose_leaf_s_a64.o"))
          (hdr (sh/path-join tdir "adsp_rt_interpose_leaf_s.h"))
-         (r1 (compile-leaf root src obj target hdr))
-         (r2 (compile-leaf root src a64-o "aarch64-linux" ""))
-         (r3 (compile-leaf root src (sh/path-join tdir "adsp_rt_interpose_leaf_s_x64.o") "x86-64-linux" "")))
+         (x64-o (sh/path-join tdir "adsp_rt_interpose_leaf_s_x64.o")))
     (progn
-      (assert-true (fx= (at r1 0) 0) (cat "compile dispatch leaves (" target ") failed:\n" (at r1 1) (at r1 2)))
-      (assert-true (fx= (at r2 0) 0) (cat "compile dispatch leaves (aarch64-linux) failed:\n" (at r2 1) (at r2 2)))
-      (assert-true (fx= (at r3 0) 0) (cat "compile dispatch leaves (x86-64-linux) failed:\n" (at r3 1) (at r3 2)))
+      (each (lambda ((d (vec str))) -> bool
+              (progn (check-run (compile-leaf root src (at d 0) (at d 1) (at d 2))
+                                (cat "compile dispatch leaves (" (at d 1) ")")) t))
+            (list (vec obj target hdr) (vec a64-o "aarch64-linux" "") (vec x64-o "x86-64-linux" "")))
       (let ((hdr-txt (read-file hdr)))
         (assert-true (and (equal (first-missing hdr-txt (leaf-syms) "int64_t " "(") "")
-                          (fx= (count-text hdr-txt "int64_t adsp_rt_ip_" 0 0) 10))
+                          (fx= (count-text hdr-txt "int64_t adsp_rt_ip_") 10))
                      "generated header doesn't declare exactly the 10 dispatch leaves"))
-      (audit-obj (sh/path-join tdir "adsp_rt_interpose_leaf_s_x64.o") "x86-64")
+      (audit-obj x64-o "x86-64")
       (audit-obj a64-o "AArch64")
       (let* ((driver (compile-driver root tdir target))
              (rr (run-oracle-obj cc tdir driver "oracle_leaf" obj)))
         (assert-true (and (fx= (at rr 0) 0) (equal (at rr 1) "cases=14124\n"))
                      (cat "dispatch leaf parity failed rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
         (let* ((standalone (run-standalone root cc tdir driver))
-               (killed (run-mutants root cc tdir target driver (read-file src) (mutants) 0)))
+               (killed (run-mutants root cc tdir target driver (read-file src))))
           (assert-true (fx= killed 10) "expected all ten dispatch leaf mutants")
           (check-wrappers root cc tdir target obj driver)
           (print (cat "[OK] rt_interpose_leaf_s_test: 10 dispatch leaves verified on x86-64 and AArch64 "
@@ -315,7 +259,7 @@
 
 ;; Suite entry point: skips cleanly off Linux or without a C compiler, and otherwise runs everything.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((target (host-alien-target))
+  (let* ((target (host-target nil))
          (cc (or (sh/which "clang") (sh/which "gcc") (sh/which "cc"))))
     (cond
       ((equal target "") (progn (print "[SKIP] rt_interpose_leaf_s_test: Linux x86_64 or aarch64 host required") 0))

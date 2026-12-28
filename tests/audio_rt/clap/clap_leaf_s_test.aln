@@ -1,43 +1,27 @@
-;;; tests/audio_rt/clap/clap_leaf_s_test.aln -- CLAP adapter decisions in `ext/audio_rt/clap/adsp_clap_leaf_s.aln`
-;;; against the C loops they replaced, plus the copies Windows builds take from the header.
-;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/clap/clap_leaf_s_test.aln --run main -O2
-;;; The suite compiles the leaves for the host, x86-64-linux and aarch64-linux under `--verify-ir` (whose
-;;; verifier runs the strict unprivileged policy), checks that the objects need no symbols, and links the
-;;; Pure Alien driver `bridges/clap_leaf_s_driver.aln` with the host object and again with the `_WIN32`
-;;; inline copies, which the host C compiler builds from the public header itself. The driver takes its
-;;; references from the adapter's original loops, so a drain that clears a mask early or a prefix scan that
-;;; runs an event in the wrong chunk shows up as a mask or position mismatch rather than a shared assumption.
-;;; Planted faults then change one bound, guard, transition, name or copy at a time in a private
-;;; copy of the leaves or the Windows header, and the driver must reject every copy. Prints [SKIP] without a host
-;;; C compiler. Prints 0 on pass.
+;;; tests/audio_rt/clap/clap_leaf_s_test.aln -- CLAP adapter decisions in `adsp_clap_leaf_s.aln` against the
+;;; C loops they replaced, plus the copies Windows builds take from the header. Objects for the host and both
+;;; Linux architectures verify under `--verify-ir` and need no symbols, the Pure Alien driver checks the host
+;;; object and the `_WIN32` inline copies, and planted faults must make it reject every private copy.
+;;; Prints [SKIP] without a host C compiler, and 0 on pass.
 
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root))
-
-;; Host target for the object the driver links, or "" when this host has no Typed Alien-S target.
-(def- target () -> str !exec
-  (let ((h (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
-    (cond ((equal h "Linux x86_64") "x86-64-linux") ((equal h "Linux aarch64") "aarch64-linux")
-          ((equal h "Darwin arm64") "aarch64-apple-darwin") (t ""))))
+(import bridges.leaf_suite_helpers :only (host-target cmd-ok alien-s-cmd driver-cmd c-cmd plant-once kill-count bad map-l))
 
 ;; Run one command and report its output when it fails, since a build failure isn't a test result.
 (def- ok ((cmd (list str)) (what str)) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd cmd "")))
-    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] clap_leaf_s_test (" what "):\n" (at r 1) (at r 2))) nil))))
+  (cmd-ok (cat "[FAIL] clap_leaf_s_test (" what "):\n") cmd))
 
 ;; Compile one copy of the leaves under the verifier, generating the C header when `hdr` names one.
 (def- compile-leaf ((root str) (src str) (out str) (tgt str) (hdr str)) -> bool (!io !exec)
-  (ok (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt
-                    "--file" src "--out-obj" out)
-              (if (equal hdr "") nil (list "--emit-header" hdr)))
-      (cat "compile leaves for " tgt)))
+  (ok (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir") tgt src out
+                   (if (equal hdr "") nil (list "--emit-header" hdr))) (cat "compile leaves for " tgt)))
 
 ;; The adapter takes note pitch from the plugin leaves, so the driver checks that leaf beside these.
 (def- compile-plugin-leaf ((root str) (dir str) (tgt str)) -> bool (!io !exec)
-  (ok (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt
-            "--file" (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
-            "--out-obj" (sh/path-join dir "plugin.o"))
+  (ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir") tgt
+                   (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln") (sh/path-join dir "plugin.o") nil)
       "compile plugin leaf"))
 
 ;; The leaf objects need no undefined symbols, on either architecture.
@@ -46,38 +30,32 @@
     (progn (print "[SKIP] clap_leaf_s_test (0 UND): nm not found") t)
     (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
       (or (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) ""))
-          (progn (print-err (cat "[FAIL] clap_leaf_s_test: undefined symbols in " obj ": " (at r 1) (at r 2))) nil)))))
+          (bad (cat "[FAIL] clap_leaf_s_test: undefined symbols in " obj ": " (at r 1) (at r 2)))))))
 
 ;; The cases every form of the leaves must complete, so a driver that stops early can't pass.
 (def- all-cases () -> str "cases=197003")
 
 ;; Compile the driver once. Every binary below links this same object.
 (def- compile-driver ((root str) (dir str) (tgt str)) -> bool (!io !exec)
-  (ok (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir"
-            "--caps" "ffi,io" "--target" tgt "--file" (sh/path-join root "tests/audio_rt/bridges/clap_leaf_s_driver.aln")
-            "--out-obj" (sh/path-join dir "driver.o"))
+  (ok (driver-cmd root (list "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io")
+                  tgt (sh/path-join root "tests/audio_rt/bridges/clap_leaf_s_driver.aln") (sh/path-join dir "driver.o"))
       "compile driver"))
 
-;; Compile the header's `_WIN32` copies as they are. Dropping `static inline` on the command line gives
-;; them the leaf objects' symbol names. The include directory is a parameter so a planted fault can use a
-;; private copy of the headers.
+;; Compile the header's `_WIN32` copies as they are, dropping `static inline` for the leaf symbol names.
 (def- compile-copies ((cc str) (inc str) (out str)) -> bool (!io !exec)
-  (ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1" "-Dstatic=" "-Dinline="
-            (cat "-I" inc) "-include" "clap/adsp_clap_adapter.h" "-x" "c" "-c" "/dev/null" "-o" out)
+  (ok (c-cmd cc (list "-O2" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1" "-Dstatic=" "-Dinline=" (cat "-I" inc)
+                      "-include" "clap/adsp_clap_adapter.h" "-x" "c" "-c" "/dev/null" "-o" out))
       "compile _WIN32 header copies"))
 
 ;; The generated leaf header must compile as strict C11 beside the public one, as the adapter includes them.
 (def- header-ok ((cc str) (inc str) (dir str)) -> bool (!io !exec)
-  (ok (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" dir) "-include" "adsp_clap_leaf_s.h"
-            "-include" "clap/adsp_clap_adapter.h" "-fsyntax-only" "-x" "c" "/dev/null")
-      "compile generated header"))
+  (ok (c-cmd cc (list (cat "-I" inc) (cat "-I" dir) "-include" "adsp_clap_leaf_s.h" "-include" "clap/adsp_clap_adapter.h"
+                      "-fsyntax-only" "-x" "c" "/dev/null")) "compile generated header"))
 
-;; Link the driver with one form of the leaves. The header copies carry the plugin pitch leaf themselves,
-;; so only a Typed Alien-S object brings its module along.
+;; Link the driver with one form of the leaves, bringing the plugin module only for a Typed Alien-S object.
 (def- link-driver ((cc str) (dir str) (obj str) (win bool) (bin str)) -> bool (!io !exec)
-  (ok (append (list cc (sh/path-join dir "driver.o") obj)
-              (append (if win nil (list (sh/path-join dir "plugin.o"))) (list "-pthread" "-lm" "-o" bin)))
-      (cat "link driver " bin)))
+  (ok (append (list cc (sh/path-join dir "driver.o") obj) (if win nil (list (sh/path-join dir "plugin.o")))
+              (list "-pthread" "-lm" "-o" bin)) (cat "link driver " bin)))
 
 ;; The value of one string macro in `cc -E -dM` output, or "" when the header doesn't define it.
 (def- macro-text ((lines (list str)) (prefix str)) -> str
@@ -91,23 +69,18 @@
   (let* ((r (sh/exec-cmd (list cc "-std=c11" "-E" "-dM" (cat "-I" (sh/path-join root "ext/audio_rt"))
                                "-include" "clap/adsp_clap_adapter.h" "-x" "c" "/dev/null") ""))
          (lines (s/split-lines (at r 1)))
-         (names (map-names lines (list "AUDIO_PORTS" "NOTE_PORTS" "PARAMS" "STATE"))))
+         (names (map-l (lambda ((n str)) -> str (macro-text lines (cat "#define CLAP_EXT_" n " \"")))
+                       (list "AUDIO_PORTS" "NOTE_PORTS" "PARAMS" "STATE"))))
     (if (and (fx= (at r 0) 0) (null (member "" names)))
       names
       (progn (print-err (cat "[FAIL] clap_leaf_s_test: header extension names:\n" (at r 2))) nil))))
-
-;; Look up each `CLAP_EXT_` name in order.
-(def- map-names ((lines (list str)) (names (list str))) -> (list str)
-  (if (null names)
-    nil
-    (cons (macro-text lines (cat "#define CLAP_EXT_" (car names) " \"")) (map-names lines (cdr names)))))
 
 ;; A live run must finish every case. Faults match the expected failure.
 (def- run-driver ((bin str) (names (list str))) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (cons bin names) "")))
     (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (all-cases)))
       (progn (print (cat "[OK] clap_leaf_s_test (" (s/trim (at r 1)) " in " bin ")")) 0)
-      (progn (print-err (cat "[FAIL] clap_leaf_s_test driver:\n" (at r 1) (at r 2))) 1))))
+      (progn (bad (cat "[FAIL] clap_leaf_s_test driver:\n" (at r 1) (at r 2))) 1))))
 
 ;; Short-slice faults that reach a checked load/store trap in the leaf.
 (def- bounds-trap-p ((name str)) -> bool
@@ -124,16 +97,9 @@
         (if (s/starts-with name "windows-")
           (print (cat "[OK] clap_leaf_s_test (" name " rejected: " (s/trim (at r 2)) ")")))
         t)
-      (progn (print-err (cat "[FAIL] clap_leaf_s_test: fault " name " exit "
-                            (str (at r 0)) ":\n" (at r 1) (at r 2))) nil))))
+      (bad (cat "[FAIL] clap_leaf_s_test: fault " name " exit " (str (at r 0)) ":\n" (at r 1) (at r 2))))))
 
-;; How often `needle` appears in `text`, so a planted fault can't quietly change two places at once.
-(def- count-text ((text str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find text needle pos)))
-    (if (fx< i 0) acc (count-text text needle (fx+ i 1) (fx+ acc 1)))))
-
-;; One planted fault per decision the driver covers: a cap, the drain budget, group sizes and mask
-;; settlement of a voice push, slot and chunk bounds, the velocity and suffix rules, and the classifiers.
+;; One planted fault per decision the driver covers, from caps and drain masks to the classifiers.
 (def- mutants () -> (list (list str))
   (list (list "cap" "(if (< a b) a b)" "(if (< a b) b a)")
         (list "drain-budget" "(field-get VoicePush ring_cap st 0) 16)" "(field-get VoicePush ring_cap st 0) 15)")
@@ -181,26 +147,15 @@
         (list "queue-index" "(shl bucket 8) i" "(shl bucket 8) (- 255 i)")
         (list "assume-sorted" "(set! ordered 0)" "(set! ordered 1)")))
 
-;; Compile and run each fault in turn. A copy that won't compile fails the suite, because only a
-;; driver rejection shows that the cases cover the decision the fault changed.
-(def- run-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (src str) (ms (list (list str))) (killed i64)) -> i64 (!io !fs !exec)
-  (if (null ms)
-    killed
-    (let* ((m (car ms))
-           (name (at m 0))
-           (old (at m 1))
-           (path (sh/path-join dir "mutant.aln"))
-           (obj (sh/path-join dir "mutant.o"))
-           (bin (sh/path-join dir "mutant")))
-      (if (not (fx= (count-text src old 0 0) 1))
-        (progn (print-err (cat "[FAIL] clap_leaf_s_test: fault " name " doesn't name one place in the leaves")) -1)
-        (progn
-          (write-file path (s/replace-all src old (at m 2)))
-          (if (and (compile-leaf root path obj tgt "")
-                (link-driver cc dir obj nil bin)
-                (rejected bin names name tgt))
-            (run-mutants root dir cc tgt names src (cdr ms) (fx+ killed 1))
-            -1))))))
+;; Compile and run each fault in turn, where only a driver rejection counts as a kill.
+(def- run-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (src str) (ms (list (list str)))) -> i64 (!io !fs !exec)
+  (kill-count
+    (lambda ((m (list str))) -> bool
+      (let ((path (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")) (bin (sh/path-join dir "mutant")))
+        (if-some (changed (plant-once src (at m 1) (at m 2)))
+          (progn (write-file path changed)
+                 (and (compile-leaf root path obj tgt "") (link-driver cc dir obj nil bin) (rejected bin names (at m 0) tgt)))
+          (bad (cat "[FAIL] clap_leaf_s_test: fault " (at m 0) " doesn't name one place in the leaves"))))) ms))
 
 ;; Change the pitch calculation and write one byte into each trailing guard, in separate runs.
 (def- win-mutants () -> (list (list str))
@@ -211,25 +166,21 @@
 
 ;; Build each fault from the original header, so a preceding fault cannot mask it.
 (def- run-win-mutants ((inc str) (hdr str) (dir str) (cc str) (tgt str) (names (list str)) (src str)
-                       (ms (list (list str))) (killed i64)) -> i64 (!io !fs !exec)
-  (if (null ms)
-    killed
-    (let* ((m (car ms)) (name (at m 0)) (old (at m 1))
-           (obj (sh/path-join dir "mutant_win32.o")) (bin (sh/path-join dir "mutant_win32")))
-      (if (not (fx= (count-text src old 0 0) 1))
-        (progn (print-err (cat "[FAIL] clap_leaf_s_test: fault " name " doesn't name one place in the header")) -1)
-        (progn
-          (write-file hdr (s/replace-all src old (at m 2)))
-          (if (and (compile-copies cc inc obj) (link-driver cc dir obj t bin) (rejected bin names name tgt))
-            (run-win-mutants inc hdr dir cc tgt names src (cdr ms) (fx+ killed 1))
-            -1))))))
+                       (ms (list (list str)))) -> i64 (!io !fs !exec)
+  (kill-count
+    (lambda ((m (list str))) -> bool
+      (let ((obj (sh/path-join dir "mutant_win32.o")) (bin (sh/path-join dir "mutant_win32")))
+        (if-some (changed (plant-once src (at m 1) (at m 2)))
+          (progn (write-file hdr changed)
+                 (and (compile-copies cc inc obj) (link-driver cc dir obj t bin) (rejected bin names (at m 0) tgt)))
+          (bad (cat "[FAIL] clap_leaf_s_test: fault " (at m 0) " doesn't name one place in the header"))))) ms))
 
 ;; Use a private header tree for the Windows-only faults.
 (def- check-win-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (ms (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (sh/path-join dir "audio_rt"))
          (hdr (sh/path-join inc "clap/adsp_clap_adapter.h")))
     (if (ok (list "cp" "-R" (sh/path-join root "ext/audio_rt") dir) "copy headers")
-      (run-win-mutants inc hdr dir cc tgt names (read-file hdr) ms 0)
+      (run-win-mutants inc hdr dir cc tgt names (read-file hdr) ms)
       -1)))
 
 ;; Compile both architectures, run the driver on the object and on the header copies, then the faults.
@@ -254,7 +205,7 @@
             (r2 (run-driver (sh/path-join dir "driver_win32") names)))
         (if (and (fx= r1 0) (fx= r2 0))
           (let* ((leaf-ms (mutants)) (win-ms (win-mutants))
-                 (leaf-killed (run-mutants root dir cc tgt names (read-file src-p) leaf-ms 0))
+                 (leaf-killed (run-mutants root dir cc tgt names (read-file src-p) leaf-ms))
                  (win-killed (if (fx>= leaf-killed 0) (check-win-mutants root dir cc tgt names win-ms) -1))
                  (killed (if (fx>= win-killed 0) (fx+ leaf-killed win-killed) -1)))
             (if (fx= killed (fx+ (len leaf-ms) (len win-ms)))
@@ -266,7 +217,7 @@
 
 ;; Entry point: 0 on pass, and the runner reads that as the suite's result.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((tgt (target)) (cc (or (find-tool "clang") (find-tool "cc"))))
+  (let ((tgt (host-target t)) (cc (or (find-tool "clang") (find-tool "cc"))))
     (if (or (equal tgt "") (null cc))
       (progn (print "[SKIP] clap_leaf_s_test: no host C compiler or target") 0)
       (sh/with-temp-dir "adsp-clap-leaf" (lambda ((dir str)) -> i64 (run-in (repo-root) dir cc tgt))))))

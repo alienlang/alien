@@ -4,13 +4,11 @@
 (import sh :as sh)
 (import str :as s)
 (import bridges.auv3_objc_leaf_driver :as drv)
+(import bridges.leaf_suite_helpers :only (host-target minos cmd-must alien-s-cmd verify-obj-cmd c-cmd plant! kill-count need! all-p count-p))
 
 ;; Fail on a missing or ambiguous source anchor so each run changes exactly one predicate.
 (def- plant ((source str) (before str) (after str)) -> str
-  (let ((pos (string-find source before 0)))
-    (if (or (< pos 0) (>= (string-find source before (+ pos (len before))) 0))
-      (error (cat "mutant anchor must occur once " before))
-      (s/replace-all source before after))))
+  (plant! (cat "mutant anchor must occur once " before) source before after))
 
 ;; Every mutant must compile, pass strict IR verification, and disagree at the C ABI.
 (def- mutations () -> (list (vec str))
@@ -46,36 +44,18 @@
               "(<= (len dst) span) (< (len src) span)))\n      (return 0))")))
 
 ;; Report tool output and stop if a build or verification subprocess fails.
-(def- run! ((args (list str))) -> i64 (!io !exec)
-  (let ((result (sh/exec-cmd args "")))
-    (if (= (at result 0) 0) 0
-      (error (cat (car args) "\n" (at result 1) (at result 2))))))
+(def- run! ((args (list str))) -> str (!io !exec) (cmd-must (cat (car args) "\n") args))
 
 ;; Compile one exact production or mutated source and audit its MIR against the object.
 (def- compile-leaf ((root str) (dir str) (source str) (target str) (name str)) -> str (!io !exec)
-  (let ((obj (sh/path-join dir (cat name ".o")))
-        (mir (sh/path-join dir (cat name ".mir")))
-        (header (sh/path-join dir "adsp_auv3_objc_leaf_s.h"))
-        (extra (cond ((equal target "aarch64-apple-darwin") (list "--minos" "14.0"))
-                     ((s/starts-with target "aarch64-apple-ios") (list "--minos" "17.0"))
-                     (t nil))))
-    (run! (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
-                        "--ir-verify-bin" (sh/path-join root "build/alien-ir-verify") "--target" target
-                        "--hidden" "--emit-header" header "--emit-mir" mir "--file" source "--out-obj" obj)
-                  extra))
-    (run! (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--allow-fp-simd"
-                        "--target" target "--air-file" mir "--obj-file" obj)
-                  extra))
+  (let ((obj (sh/path-join dir (cat name ".o"))) (mir (sh/path-join dir (cat name ".mir"))))
+    (run! (alien-s-cmd root (list "--allow-fp-simd" "-O2" "--verify-ir" "--ir-verify-bin"
+                                  (sh/path-join root "build/alien-ir-verify") "--hidden")
+                       target source obj
+                       (append (list "--emit-header" (sh/path-join dir "adsp_auv3_objc_leaf_s.h") "--emit-mir" mir)
+                               (minos target))))
+    (run! (verify-obj-cmd root (list "--allow-fp-simd") target mir obj (minos target)))
     obj))
-
-;; Count the C-ABI symbols and require hidden ELF visibility for each one.
-(def- elf-hidden-p ((lines (list str)) (seen i64)) -> bool
-  (cond ((null lines) (fx= seen 10))
-        ((s/contains (car lines) "adsp_s_auv3o_")
-         (if (and (s/contains (car lines) "HIDDEN") (not (s/contains (car lines) "DEFAULT")))
-           (elf-hidden-p (cdr lines) (fx+ seen 1))
-           nil))
-        (t (elf-hidden-p (cdr lines) seen))))
 
 ;; Audit one ELF object for zero undefined symbols and hidden visibility, with honest skips.
 (def- audit-elf ((obj str) (label str)) -> i64 (!io !exec)
@@ -83,13 +63,15 @@
     (if (null nm)
       (print (cat "[SKIP] auv3_objc_leaf_s_test (" label " 0 UND): nm not found"))
       (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
-        (if (or (not (= (at r 0) 0)) (not (equal (s/trim (at r 1)) "")))
-          (error (cat label " has undefined symbols\n" (at r 1) (at r 2))))))
+        (need! (and (= (at r 0) 0) (equal (s/trim (at r 1)) "")) (cat label " has undefined symbols\n" (at r 1) (at r 2)))))
     (if (null re)
       (print (cat "[SKIP] auv3_objc_leaf_s_test (" label " hidden symbols): readelf not found"))
-      (let ((r (sh/exec-cmd (list re "-sW" obj) "")))
-        (if (or (not (= (at r 0) 0)) (not (elf-hidden-p (s/split-lines (at r 1)) 0)))
-          (error (cat label " needs exactly 10 hidden adsp_s_auv3o_ symbols\n" (at r 1) (at r 2))))))
+      (let* ((r (sh/exec-cmd (list re "-sW" obj) "")) (lines (s/split-lines (at r 1)))
+             (leaf (lambda ((l str)) -> bool (s/contains l "adsp_s_auv3o_"))))
+        (need! (and (= (at r 0) 0) (fx= (count-p leaf lines) 10)
+                    (all-p (lambda ((l str)) -> bool
+                             (or (not (leaf l)) (and (s/contains l "HIDDEN") (not (s/contains l "DEFAULT"))))) lines))
+               (cat label " needs exactly 10 hidden adsp_s_auv3o_ symbols\n" (at r 1) (at r 2)))))
     0))
 
 ;; Read a little-endian u32 from a binary string.
@@ -137,15 +119,12 @@
 ;; Audit a Mach-O64 object directly, without needing an Apple toolchain.
 (def- audit-macho ((obj str) (label str)) -> i64 (!fs-ro)
   (let ((b (read-file obj)))
-    (if (or (fx< (len b) 32) (not (fx= (rd-u32 b 0) 4277009103))
-            (not (fx= (macho-find b 32 (rd-u32 b 16)) 10)))
-      (error (cat label " needs Mach-O64 magic, 0 UND, and 10 N_PEXT leaf symbols"))
-      0)))
+    (need! (and (fx>= (len b) 32) (fx= (rd-u32 b 0) 4277009103) (fx= (macho-find b 32 (rd-u32 b 16)) 10))
+           (cat label " needs Mach-O64 magic, 0 UND, and 10 N_PEXT leaf symbols"))))
 
 ;; Build the C caller against the generated layout and exact host object.
 (def- driver-args ((root str) (dir str) (cc str) (driver str) (obj str) (bin str)) -> (list str)
-  (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fno-fast-math"
-        "-I" dir "-I" (sh/path-join root "ext/audio_rt") driver obj "-lm" "-o" bin))
+  (c-cmd cc (list "-O2" "-fno-fast-math" "-I" dir "-I" (sh/path-join root "ext/audio_rt") driver obj "-lm" "-o" bin)))
 
 ;; Link and run the hosted ABI differential.
 (def- exercise ((root str) (dir str) (cc str) (target str) (source str) (driver str)) -> (vec any) (!io !exec)
@@ -166,20 +145,16 @@
       (error (cat "C compiler must reject missing adspauevent_OFF_reserved\n" (at result 1) (at result 2))))))
 
 ;; Rebuild one source mutant per iteration in the private test directory.
-(def- kill-mutants ((root str) (dir str) (cc str) (target str) (source str) (driver str)
-                    (mutants (list (vec str))) (count i64)) -> i64 (!io !fs !exec)
-  (if (null mutants)
-    count
-    (let* ((mutant (car mutants))
-           (path (sh/path-join dir "mutant.aln"))
-           (_ (write-file path (plant source (at mutant 1) (at mutant 2))))
-           (result (exercise root dir cc target path driver)))
-      (if (and (= (at result 0) 42)
-               (s/starts-with (at result 1) (vec-get-or mutant 3 "MISMATCH ")))
-        (progn
+(def- kill-mutants ((root str) (dir str) (cc str) (target str) (source str) (driver str)) -> i64 (!io !fs !exec)
+  (kill-count
+    (lambda ((mutant (vec str))) -> bool
+      (let ((path (sh/path-join dir "mutant.aln")))
+        (write-file path (plant source (at mutant 1) (at mutant 2)))
+        (let ((result (exercise root dir cc target path driver)))
+          (need! (and (= (at result 0) 42) (s/starts-with (at result 1) (vec-get-or mutant 3 "MISMATCH ")))
+                 (cat "Mutant failed to produce a semantic mismatch " (at mutant 0) "\n" (at result 1) (at result 2)))
           (print (cat "[KILLED] " (at mutant 0) " (" (s/trim (at result 1)) ")"))
-          (kill-mutants root dir cc target source driver (cdr mutants) (+ count 1)))
-        (error (cat "Mutant failed to produce a semantic mismatch " (at mutant 0) "\n" (at result 1) (at result 2)))))))
+          t))) (mutations)))
 
 ;; Check the wrapper itself whenever an Apple SDK is present, header and assertions included.
 (def- check-wrapper ((root str) (dir str)) -> i64 (!io !exec)
@@ -206,28 +181,18 @@
     (write-file driver (drv/auv3-objc-driver-c))
     (let* ((result (exercise root dir cc target source driver))
            (output (s/trim (at result 1))))
-      (if (or (not (= (at result 0) 0)) (not (equal output "12914 parity cases")))
-        (error (cat "Clean AUv3 wrapper differential failed\n" output "\n" (at result 2))))
+      (need! (and (= (at result 0) 0) (equal output "12914 parity cases"))
+             (cat "Clean AUv3 wrapper differential failed\n" output "\n" (at result 2)))
       (print "[OK] portable buffer, scratch pointer, and event sizes and offsets match the generated ABI")
       (print (cat "[OK] " output))
       (let* ((contents (read-file source))
-             (kills (kill-mutants root dir cc target contents driver (mutations) 0)))
+             (kills (kill-mutants root dir cc target contents driver)))
         (print (cat "[OK] " (str kills) " semantic mutation kills"))
         (check-reserved-mutant root dir cc target contents driver)))))
 
 ;; The audio runner supplies the checkout when running from a temporary directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((root (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" (or (sh/cwd) ".")))
-         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-         (machine (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-         (target (cond ((and (equal os "Linux") (equal machine "x86_64")) "x86-64-linux")
-                       ((and (equal os "Linux") (equal machine "aarch64")) "aarch64-linux")
-                       ((and (equal os "Darwin") (equal machine "arm64")) "aarch64-apple-darwin")
-                       (t "")))
-         (cc (sh/which "cc")))
-    (cond
-      ((equal target "")
-       (print "[SKIP] auv3_objc_leaf_s_test: x86-64/AArch64 Linux or arm64 macOS required") 0)
-      ((null cc)
-       (print "[SKIP] auv3_objc_leaf_s_test: cc not found") 0)
-      (t (sh/with-temp-dir "adsp-auv3-objc" (lambda (dir) (check-leaf root dir cc target)))))))
+  (let ((root (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" (or (sh/cwd) "."))) (target (host-target t)) (cc (sh/which "cc")))
+    (cond ((equal target "") (print "[SKIP] auv3_objc_leaf_s_test: x86-64/AArch64 Linux or arm64 macOS required") 0)
+          ((null cc) (print "[SKIP] auv3_objc_leaf_s_test: cc not found") 0)
+          (t (sh/with-temp-dir "adsp-auv3-objc" (lambda (dir) (check-leaf root dir cc target)))))))

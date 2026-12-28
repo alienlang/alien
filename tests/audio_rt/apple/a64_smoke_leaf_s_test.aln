@@ -1,17 +1,15 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/audio_rt
-;;; tests/audio_rt/apple/a64_smoke_leaf_s_test.aln -- Typed Alien-S smoke leaves
-;;; (tests/audio_rt/compiler/a64_smoke_s.aln) against the C formulas they replaced, with planted faults
-;;; and object audits for every platform that links them. The differential driver is hosted Alien
-;;; (tests/audio_rt/bridges/a64_smoke_leaf_driver.aln), and it calls every leaf through the callee-saved register
-;;; probe of the library hosts (tests/multi_target/fixtures/leaf_cabi). platform_cert_test.aln runs the smoke driver.
+;;; tests/audio_rt/apple/a64_smoke_leaf_s_test.aln -- Typed Alien-S smoke leaves against the C formulas they
+;;; replaced, with planted faults and object audits for every platform that links them. The hosted Alien
+;;; differential driver calls every leaf through the callee-saved register probe of the library hosts.
 
 (import apple.macho_audit :as ma)
 (import audio_rt_host_helpers :only (find-tool repo-root))
 (import sh :as sh)
 (import str :as s)
+(import bridges.leaf_suite_helpers :only (host-target minos cmd-ok alien-s-cmd verify-obj-cmd driver-cmd c-cmd plant-once all-p map-l fold-l bad))
 
-;; Exported leaves with their C return and parameter types, as the generated header must declare them:
-;; i int64_t, f float, r const uint8_t *, w uint8_t *.
+;; Exported leaves and C types for the generated header: i int64_t, f float, r const uint8_t *, w uint8_t *.
 (def- leaf-types () -> (list (vec str))
   (list (vec "adsp_s_smoke_fill" "i" "wi") (vec "adsp_s_smoke_plan" "i" "wi")
         (vec "adsp_s_smoke_hostile_fpcr" "i" "i") (vec "adsp_s_smoke_hostile_fpsr" "i" "i")
@@ -20,10 +18,6 @@
         (vec "adsp_s_smoke_energy2" "f" "ririi") (vec "adsp_s_smoke_w3_arg" "i" "riri")
         (vec "adsp_s_smoke_bt_arm" "i" "wiii") (vec "adsp_s_smoke_bt_sample" "i" "wiiiri")
         (vec "adsp_s_smoke_bt_more" "i" "rii") (vec "adsp_s_smoke_bt_ok" "i" "ri")))
-
-;; Mach-O names of the exported leaves in `rows`.
-(def- leaf-exports ((rows (list (vec str)))) -> (list str)
-  (if (null rows) nil (cons (cat "_" (at (car rows) 0)) (leaf-exports (cdr rows)))))
 
 ;; Planted faults: name, unique source text, and replacement. Each must compile, verify, and fail.
 (def- faults () -> (list (vec str))
@@ -63,8 +57,7 @@
         (vec "too few hits accepted" "(>= hits 5)" "(>= hits 4)")
         (vec "bad chain accepted" "(= (field-get SmokeBt bad st 0) 0)" "(>= (field-get SmokeBt bad st 0) 0)")))
 
-;; Callee-saved registers on this host, each with the hexadecimal code that clears it: `xor r, r` on x86-64,
-;; `mov xN, #0` or `fmov dN, xzr` on AArch64.
+;; Callee-saved registers on this host, each with the hexadecimal instruction that clears it.
 (def- saved-registers ((x64 bool)) -> (list (vec str))
   (if x64
     (list (vec "rbx" "4831db") (vec "rbp" "4831ed") (vec "r12" "4d31e4") (vec "r13" "4d31ed")
@@ -75,44 +68,31 @@
           (vec "d8" "e803679e") (vec "d9" "e903679e") (vec "d10" "ea03679e") (vec "d11" "eb03679e")
           (vec "d12" "ec03679e") (vec "d13" "ed03679e") (vec "d14" "ee03679e") (vec "d15" "ef03679e"))))
 
-;; Code of adsp_s_smoke_hostile_fpcr up to its return, the return, and the padding after it that a clearing
-;; instruction can take. The planted object still returns the right value, so only the register probe can fail.
+;; Hostile-FPCR code around its return, where a clearing instruction can hide in the padding.
 (def- fpcr-code ((x64 bool)) -> (vec str)
   (if x64 (vec "4889f8480d0000c003" "c3" "662e0f") (vec "000c6ab2" "c0035fd6" "1f2003d5")))
 
 ;; Run one build tool, reporting its output on failure.
-(def- run-ok ((cmd (list str))) -> bool (!exec !io)
-  (let ((r (sh/exec-cmd cmd "")))
-    (if (= (at r 0) 0) t
-      (progn (print-err (cat "[FAIL] " (car cmd) "\n" (at r 1) (at r 2))) nil))))
+(def- run-ok ((cmd (list str))) -> bool (!exec !io) (cmd-ok (cat "[FAIL] " (car cmd) "\n") cmd))
 
-;; Deployment-target flags each Apple target needs.
-(def- minos ((target str)) -> (list str)
-  (cond ((equal target "aarch64-apple-darwin") (list "--minos" "14.0"))
-        ((s/starts-with target "aarch64-apple-ios") (list "--minos" "17.0"))
-        (t nil)))
-
-;; Compile `src` for `target` with the production flags, verify it, and check the object against its MIR.
-;; `vis` is `--hidden`, as shipped, or empty for the driver, which looks the leaves up by name.
+;; Compile `src` with the production flags and check the object against its MIR.
 (def- compile-leaf ((root str) (dir str) (target str) (src str) (obj str) (vis (list str))) -> bool (!exec !io)
   (let ((mir (cat obj ".mir")))
-    (and (run-ok (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2"
-                               "--verify-ir" "--target" target "--file" src "--out-obj" obj "--emit-mir" mir
-                               "--emit-header" (sh/path-join dir "a64_smoke_s.h") "--emit-struct-defs")
-                         (append vis (minos target))))
-         (run-ok (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--allow-fp-simd"
-                               "--target" target "--air-file" mir "--obj-file" obj)
-                         (minos target))))))
+    (and (run-ok (alien-s-cmd root (list "--allow-fp-simd" "-O2" "--verify-ir") target src obj
+                              (append (list "--emit-mir" mir "--emit-header" (sh/path-join dir "a64_smoke_s.h")
+                                            "--emit-struct-defs") vis (minos target))))
+         (run-ok (verify-obj-cmd root (list "--allow-fp-simd") target mir obj (minos target))))))
 
 ;; Compile every shipped target and audit each Mach-O object's symbols and relocations.
 (def- check-targets ((root str) (dir str) (src str) (targets (list str))) -> bool (!exec !io !fs-ro)
-  (if (null targets)
-    (progn (print "[OK] a64_smoke_leaf_s_test: 5 targets verified; 3 Mach-O objects have 0 undefined symbols") t)
-    (let ((obj (sh/path-join dir (cat (car targets) ".o"))))
-      (if (not (compile-leaf root dir (car targets) src obj (list "--hidden"))) nil
-        (let ((bad (if (s/contains (car targets) "apple") (ma/macho-leaf-audit obj (leaf-exports (leaf-types))) "")))
-          (if (equal bad "") (check-targets root dir src (cdr targets))
-            (progn (print-err (cat "[FAIL] " (car targets) ": " bad)) nil)))))))
+  (and (all-p (lambda ((target str)) -> bool
+                (let ((obj (sh/path-join dir (cat target ".o"))))
+                  (and (compile-leaf root dir target src obj (list "--hidden"))
+                       (let ((why (if (s/contains target "apple")
+                                    (ma/macho-leaf-audit obj (map-l (lambda ((r (vec str))) -> str (cat "_" (at r 0)))
+                                                                   (leaf-types))) "")))
+                         (or (equal why "") (bad (cat "[FAIL] " target ": " why))))))) targets)
+       (progn (print "[OK] a64_smoke_leaf_s_test: 5 targets verified; 3 Mach-O objects have 0 undefined symbols") t)))
 
 ;; Index where the C identifier that ends `d` before `end` starts, or `end` when there is none.
 (def- name-start ((d str) (end i64)) -> i64
@@ -120,16 +100,11 @@
     (if (or (= end 0) (< (string-find name-chars (sub d (- end 1) end) 0) 0)) end
       (name-start d (- end 1)))))
 
-;; Type letter of one C declaration such as `const uint8_t *p_base`, or "?". The whole type before the name must match,
-;; without its spaces, so an extra `*` or an array suffix is refused.
+;; Type letter of one C declaration, where the whole type before the name must match exactly.
 (def- type-letter ((decl str)) -> str
   (let* ((d (s/trim decl)) (ty (s/replace-all (sub d 0 (name-start d (len d))) " " "")))
     (cond ((equal ty "constuint8_t*") "r") ((equal ty "uint8_t*") "w")
           ((equal ty "int64_t") "i") ((equal ty "float") "f") (t "?"))))
-
-;; Type letters of the comma-separated parameters `decls`.
-(def- type-letters ((decls (list str)) (acc str)) -> str
-  (if (null decls) acc (type-letters (cdr decls) (cat acc (type-letter (car decls))))))
 
 ;; `(name return parameters)` for each prototype line of the generated header, in order.
 (def- prototypes ((lines (list str)) (acc (list (vec str)))) -> (list (vec str))
@@ -138,30 +113,28 @@
       (prototypes (cdr lines)
                   (if (or (< nm 0) (< open nm) (not (s/ends-with l ");"))) acc
                     (cons (vec (sub l (+ nm 1) open) (type-letter (sub l 0 open))
-                               (type-letters (s/split-str (sub l (+ open 1) (- (len l) 2)) ",") ""))
+                               (fold-l (lambda ((acc str) (d str)) -> str (cat acc (type-letter d))) "" (s/split-str (sub l (+ open 1) (- (len l) 2)) ",")))
                           acc))))))
 
 ;; The C binding includes the generated header, so it must be clean C11 and declare exactly the 14 leaves.
 (def- check-header ((cc str) (header str)) -> bool (!exec !io !fs-ro)
-  (and (run-ok (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" header))
+  (and (run-ok (c-cmd cc (list "-fsyntax-only" "-x" "c" header)))
        (let ((got (prototypes (s/split-lines (read-file header)) nil)))
          (or (equal got (leaf-types))
-             (progn (print-err (cat "[FAIL] generated header prototypes: " (str got))) nil)))))
+             (bad (cat "[FAIL] generated header prototypes: " (str got)))))))
 
 ;; Compile the hosted differential driver once. Every leaf object under test links to it.
 (def- compile-driver ((root str) (dir str) (target str)) -> bool (!exec !io)
-  (run-ok (append (list (sh/path-join root "build/alien") "--strict-types" "-O2" "--verify-ir" "--caps" "ffi,io"
-                        "--target" target "--file" (sh/path-join root "tests/audio_rt/bridges/a64_smoke_leaf_driver.aln")
-                        "--out-obj" (sh/path-join dir "driver.o"))
-                  (minos target))))
+  (run-ok (append (driver-cmd root (list "--strict-types" "-O2" "--verify-ir" "--caps" "ffi,io") target
+                              (sh/path-join root "tests/audio_rt/bridges/a64_smoke_leaf_driver.aln")
+                              (sh/path-join dir "driver.o")) (minos target))))
 
 ;; Assemble the register probe once.
 (def- compile-probe ((root str) (dir str) (cc str) (x64 bool)) -> bool (!exec !io)
   (let ((src (sh/path-join root (cat "tests/multi_target/fixtures/leaf_cabi/" (if x64 "cs_x64.S" "cs_a64.S")))))
     (run-ok (append (list cc "-c" src "-o" (sh/path-join dir "probe.o")) (if x64 nil (list "-DCS_FULL_PROBE"))))))
 
-;; Link the shared driver and probe objects with one leaf object and run the result. `-rdynamic` keeps the leaves
-;; visible to dlsym.
+;; Link the driver and probe with one leaf object and run it, keeping the leaves visible to dlsym.
 (def- run-driver ((cc str) (dir str) (obj str)) -> (vec any) (!exec !io)
   (let ((bin (sh/path-join dir "driver")))
     (if (run-ok (list cc (sh/path-join dir "driver.o") (sh/path-join dir "probe.o") obj "-rdynamic" "-ldl" "-lm"
@@ -170,50 +143,40 @@
       (vec -1 "" "link failed"))))
 
 ;; Require a semantic failure from every planted fault; a build failure or a crash does not count.
-(def- kill-faults ((root str) (dir str) (cc str) (target str) (source str) (rows (list (vec str)))) -> i64
-    (!exec !io !fs)
-  (if (null rows)
-    (progn (print (cat "[OK] a64_smoke_leaf_s_test: " (str (len (faults))) " planted faults caught")) 0)
-    (let* ((row (car rows))
-           (pos (string-find source (at row 1) 0))
-           (src (sh/path-join dir "fault.aln"))
-           (obj (sh/path-join dir "fault.o")))
-      (if (or (< pos 0) (>= (string-find source (at row 1) (+ pos 1)) 0))
-        (progn (print-err (cat "[FAIL] fault text must occur once: " (at row 0))) 1)
-        (progn
-          (write-file src (s/replace-all source (at row 1) (at row 2)))
-          (let ((r (if (compile-leaf root dir target src obj nil) (run-driver cc dir obj) (vec -1 "" "compile failed"))))
-            (if (and (= (at r 0) 1) (s/starts-with (at r 1) "FAIL "))
-              (kill-faults root dir cc target source (cdr rows))
-              (progn (print-err (cat "[FAIL] fault not caught: " (at row 0) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
-                     1))))))))
+(def- kill-faults ((root str) (dir str) (cc str) (target str) (source str)) -> i64 (!exec !io !fs)
+  (if (all-p
+        (lambda ((row (vec str))) -> bool
+          (let ((src (sh/path-join dir "fault.aln")) (obj (sh/path-join dir "fault.o")))
+            (if-some (changed (plant-once source (at row 1) (at row 2)))
+              (progn (write-file src changed)
+                     (let ((r (if (compile-leaf root dir target src obj nil) (run-driver cc dir obj)
+                                (vec -1 "" "compile failed"))))
+                       (or (and (= (at r 0) 1) (s/starts-with (at r 1) "FAIL "))
+                           (bad (cat "[FAIL] fault not caught: " (at row 0) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))))
+              (bad (cat "[FAIL] fault text must occur once: " (at row 0)))))) (faults))
+    (progn (print (cat "[OK] a64_smoke_leaf_s_test: " (str (len (faults))) " planted faults caught")) 0) 1))
 
-;; Plant one instruction that clears a callee-saved register, for each register in `rows`, and require the probe's
-;; own failure. `obj` is the correct host object, and `code` is the leaf code to change, which must occur once.
-(def- kill-clobbers ((dir str) (cc str) (obj str) (code (vec str)) (rows (list (vec str))) (n i64)) -> i64
-    (!exec !io !fs)
-  (if (null rows)
-    (progn (print (cat "[OK] a64_smoke_leaf_s_test: " (str n) " callee-saved register clobbers caught")) 0)
-    (let* ((row (car rows))
-           (old (s/hex-to-bytes (cat (at code 0) (at code 1) (at code 2))))
-           (new (s/hex-to-bytes (cat (at code 0) (at row 1) (at code 1))))
-           (pos (string-find obj old 0))
-           (bad (sh/path-join dir "clobber.o")))
-      (if (or (< pos 0) (>= (string-find obj old (+ pos 1)) 0) (not (= (len old) (len new))))
-        (progn (print-err (cat "[FAIL] code to clobber " (at row 0) " in must occur once")) 1)
-        (progn
-          (write-file bad (s/replace-all obj old new))
-          (let ((r (run-driver cc dir bad)))
-            (if (and (= (at r 0) 1) (equal (s/trim (at r 1)) "FAIL callee-saved state"))
-              (kill-clobbers dir cc obj code (cdr rows) (+ n 1))
-              (progn (print-err (cat "[FAIL] clobber not caught: " (at row 0) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
-                     1))))))))
+;; Plant one clearing instruction per callee-saved register and require the probe's own failure.
+(def- kill-clobbers ((dir str) (cc str) (obj str) (code (vec str)) (rows (list (vec str)))) -> i64 (!exec !io !fs)
+  (if (all-p
+        (lambda ((row (vec str))) -> bool
+          (let* ((old (s/hex-to-bytes (cat (at code 0) (at code 1) (at code 2))))
+                 (new (s/hex-to-bytes (cat (at code 0) (at row 1) (at code 1))))
+                 (bad-obj (sh/path-join dir "clobber.o"))
+                 (changed (if (= (len old) (len new)) (plant-once obj old new) nil)))
+            (if-some (bytes changed)
+              (progn (write-file bad-obj bytes)
+                     (let ((r (run-driver cc dir bad-obj)))
+                       (or (and (= (at r 0) 1) (equal (s/trim (at r 1)) "FAIL callee-saved state"))
+                           (bad (cat "[FAIL] clobber not caught: " (at row 0) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))))
+              (bad (cat "[FAIL] code to clobber " (at row 0) " in must occur once"))))) rows)
+    (progn (print (cat "[OK] a64_smoke_leaf_s_test: " (str (len rows)) " callee-saved register clobbers caught")) 0) 1))
 
 ;; Compile the leaves for the driver, and require the same code as the hidden object that check-targets audited.
 (def- compile-host-leaf ((root str) (dir str) (target str) (src str) (obj str)) -> bool (!exec !io !fs-ro)
   (and (compile-leaf root dir target src obj nil)
        (or (equal (read-file (cat obj ".mir")) (read-file (sh/path-join dir (cat target ".o.mir"))))
-           (progn (print-err "[FAIL] --hidden changed the leaf code") nil))))
+           (bad "[FAIL] --hidden changed the leaf code"))))
 
 ;; Run the driver against the production leaves, then against every fault and every register clobber.
 (def- check-host ((root str) (dir str) (cc str) (target str) (src str)) -> i64 (!exec !io !fs !fs-ro)
@@ -226,25 +189,16 @@
       (let ((r (run-driver cc dir obj)))
         (if (and (= (at r 0) 0) (s/ends-with (s/trim (at r 1)) "fails=0"))
           (progn (print (cat "[OK] a64_smoke_leaf_s_test: " (s/trim (at r 1))))
-                 (if (= (kill-faults root dir cc target (read-file src) (faults)) 0)
-                   (kill-clobbers dir cc (read-file obj) (fpcr-code x64) (saved-registers x64) 0)
+                 (if (= (kill-faults root dir cc target (read-file src)) 0)
+                   (kill-clobbers dir cc (read-file obj) (fpcr-code x64) (saved-registers x64))
                    1))
           (progn (print-err (cat "[FAIL] leaf differential rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) 1))))))
-
-;; Alien target of this host, or "" when the driver cannot run here.
-(def- host-target () -> str !exec
-  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
-    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
-          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
-          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
-          (t ""))))
 
 ;; Audit every target, then run the differential and the planted faults where the host allows.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (repo-root))
          (src (sh/path-join root "tests/audio_rt/compiler/a64_smoke_s.aln"))
-         (target (host-target))
+         (target (host-target t))
          (cc (or (find-tool "clang") (find-tool "cc"))))
     (sh/with-temp-dir "a64-smoke-leaf"
       (lambda ((dir str)) -> i64
