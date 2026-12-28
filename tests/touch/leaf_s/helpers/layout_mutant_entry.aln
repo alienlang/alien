@@ -31,9 +31,9 @@
       (let ((status (ffi-ptr-add p 5024))
             (core-lim (ffi-ptr-add p 5032))
             (cpu-lim (ffi-ptr-add p 5048)))
-        ;; RLIMIT_CPU (0) = 10s soft/hard so looping children cannot outlive a killed parent.
-        (ffi-write-u64 cpu-lim 0 10)
-        (ffi-write-u64 cpu-lim 8 10)
+        ;; RLIMIT_CPU (0) = 60s soft/hard: bounds looping children while covering mutant-7's 2^32 gap-sum iterations.
+        (ffi-write-u64 cpu-lim 0 60)
+        (ffi-write-u64 cpu-lim 8 60)
         (let ((pid (fork-child)))
           (cond ((fx< pid 0) 255)
                 ((fx= pid 0)
