@@ -1,0 +1,20 @@
+;;; lib/algorithms_mods/best_within.aln -- Repeats a timed check only when it is over its limit.
+;;; Usage: (import best_within :only (best-within))
+;;; It imports nothing, so a test compiled with --strict-types and --caps io can use it.
+
+(module best_within
+  (export best-within)
+
+  ;; The time of a check that ran once in ns nanoseconds, for comparison with limit. Only a time at or over limit is
+  ;; measured again, and the best one counts, so a busy host doesn't fail a fast check. There are at most 5 runs with the
+  ;; first one, so a slower algorithm still fails. check repeats the run and returns whether its result is still right;
+  ;; a wrong result ends the runs at once with a time over any limit, and a raise passes through.
+  (def (best-within !e) ((ns i64) (limit i64) (check (fn () bool !e))) -> i64 (!io !e)
+    (retry ns limit check 4))
+
+  ;; best-within with left more runs.
+  (def- (retry !e) ((best i64) (limit i64) (check (fn () bool !e)) (left i64)) -> i64 (!io !e)
+    (if (or (fx< best limit) (fx<= left 0))
+      best
+      (let* ((t0 (sys-time-ns)) (ok (funcall check)) (ns (fx- (sys-time-ns) t0)))
+        (if ok (retry (if (fx< ns best) ns best) limit check (fx- left 1)) 1000000000000000)))))

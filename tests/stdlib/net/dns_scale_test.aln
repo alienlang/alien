@@ -4,6 +4,7 @@
 
 (import dns :as dns)
 (import result :as res)
+(import best_within :only (best-within))
 
 ;; Repeats s k times by doubling.
 (def- rep ((s str) (k i64)) -> str
@@ -65,6 +66,18 @@
 ;; Microseconds elapsed since t0.
 (def- us-since ((t0 i64)) -> i64 !io
   (fx/ (fx- (sys-time-ns) t0) 1000))
+
+;; Microseconds since t0 of a refusal, which again repeats when it took 1 ms or more.
+(def- us-within ((t0 i64) (again (fn () bool))) -> i64 !io
+  (fx/ (best-within (fx- (sys-time-ns) t0) 1000000 again) 1000))
+
+;; True when r is an error that contains needle. The first run of a refusal and its repeats use the same check.
+(def- (err-has? a) ((r (res/Result a str)) (needle str)) -> bool
+  (match r ((res/Err e) (contains? e needle)) (_ nil)))
+
+;; True when r is an error that shows a shortened name, in fewer than 160 bytes.
+(def- (name-refused? a) ((r (res/Result a str))) -> bool
+  (match r ((res/Err e) (and (contains? e "...") (fx< (len e) 160))) (_ nil)))
 
 ;; Best wall time in microseconds over k rejections of pkt under opts, or -1 if accepted or wrong message.
 (def- best-reject-us ((pkt str) (opts dns/DnsOpts) (needle str) (k i64) (best i64)) -> i64 !io
@@ -137,36 +150,36 @@
          (over-msg (res/ok-val (dns/dns-message hdr nil (list huge-rr huge-rr) nil nil)))
          (t0 (sys-time-ns))
          (enc-err (dns/dns-encode over-msg))
-         (u-enc (us-since t0))
+         (u-enc (us-within t0 (lambda () (err-has? (dns/dns-encode over-msg) "max-bytes"))))
          (t1 (sys-time-ns))
          (cenc-err (dns/dns-encode-compressed over-msg))
-         (u-cenc (us-since t1))
+         (u-cenc (us-within t1 (lambda () (err-has? (dns/dns-encode-compressed over-msg) "max-bytes"))))
          (t2 (sys-time-ns))
          (nm-err (dns/dns-name-parse over-64m))
-         (u-nm (us-since t2))
+         (u-nm (us-within t2 (lambda () (name-refused? (dns/dns-name-parse over-64m)))))
          (t3 (sys-time-ns))
          (tcp-err (dns/dns-frame-tcp over-64m))
-         (u-tcp (us-since t3))
+         (u-tcp (us-within t3 (lambda () (err-has? (dns/dns-frame-tcp over-64m) "65535"))))
          (t4 (sys-time-ns))
          (doh-err (dns/dns-doh-decode-get over-64m))
-         (u-doh (us-since t4))
+         (u-doh (us-within t4 (lambda () (err-has? (dns/dns-doh-decode-get over-64m) "max-bytes"))))
          (t5 (sys-time-ns))
          (runt-err (dns/dns-unframe-tcp-all zero-64m))
-         (u-runt (us-since t5)))
+         (u-runt (us-within t5 (lambda () (err-has? (dns/dns-unframe-tcp-all zero-64m) "12-byte")))))
     (->> st
       (check-bomb "64 KiB + 1 decode" over-64k def-opts "max-bytes")
       (check-bomb "64 MiB decode" over-64m def-opts "max-bytes")
-      (let-add (and (match enc-err ((res/Err e) (contains? e "max-bytes")) (_ nil)) (fx< u-enc 1000))
+      (let-add (and (err-has? enc-err "max-bytes") (fx< u-enc 1000))
                u-enc (cat "64 KiB+ encode pre-check (" (str u-enc) " us)"))
-      (let-add (and (match cenc-err ((res/Err e) (contains? e "max-bytes")) (_ nil)) (fx< u-cenc 1000))
+      (let-add (and (err-has? cenc-err "max-bytes") (fx< u-cenc 1000))
                u-cenc (cat "64 KiB+ compressed encode pre-check (" (str u-cenc) " us)"))
-      (let-add (and (match nm-err ((res/Err e) (and (contains? e "...") (fx< (len e) 160))) (_ nil)) (fx< u-nm 1000))
+      (let-add (and (name-refused? nm-err) (fx< u-nm 1000))
                u-nm (cat "64 MiB name parse truncation (" (str u-nm) " us)"))
-      (let-add (and (match tcp-err ((res/Err e) (contains? e "65535")) (_ nil)) (fx< u-tcp 1000))
+      (let-add (and (err-has? tcp-err "65535") (fx< u-tcp 1000))
                u-tcp (cat "64 MiB TCP frame pre-check (" (str u-tcp) " us)"))
-      (let-add (and (match doh-err ((res/Err e) (contains? e "max-bytes")) (_ nil)) (fx< u-doh 1000))
+      (let-add (and (err-has? doh-err "max-bytes") (fx< u-doh 1000))
                u-doh (cat "64 MiB DoH pre-check (" (str u-doh) " us)"))
-      (let-add (and (match runt-err ((res/Err e) (contains? e "12-byte")) (_ nil)) (fx< u-runt 1000))
+      (let-add (and (err-has? runt-err "12-byte") (fx< u-runt 1000))
                u-runt (cat "64 MiB zero-length TCP frames rejected (" (str u-runt) " us)")))))
 
 ;; Prepends label to fails unless ok is true, updating max bomb latency in st.

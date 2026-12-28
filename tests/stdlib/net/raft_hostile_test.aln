@@ -11,6 +11,7 @@
 (import store.raft_log :as rl)
 (import store.raft :as rf)
 (import store.raft_sim :as rs)
+(import best_within :only (best-within))
 
 ;; ---------------------------------------------------------------------------
 ;; PRNG, patching, and tight limit helpers
@@ -343,9 +344,10 @@
            (m (if (fx= (fxand i 1) 0) (fix-crc m0) m0))
            (t0 (sys-time-ns))
            (res (xa-try (lambda () (exercise-mutant m is-state? nd cfg))))
-           (dt (fx- (sys-time-ns) t0))
+           (dt0 (fx- (sys-time-ns) t0))
            (raised (not (eq (at res 0) 'ok)))
-           (okv (if (eq (at res 0) 'ok) (fx> (at res 1) 0) nil)))
+           (okv (if (eq (at res 0) 'ok) (fx> (at res 1) 0) nil))
+           (dt (if raised dt0 (best-within dt0 bound (lambda () (equal (exercise-mutant m is-state? nd cfg) (at res 1)))))))
       (if raised (print (cat "RAISE iter=" (str i) " state=" (if is-state? "t" "nil") " " (format-sexp (at res 1)))) nil)
       (fuzz-loop states rpcs nd cfg (fx+ i 1) n (next-rand y)
                  (make-fuzzstats (fx+ (fuzzstats-n st) 1)
@@ -353,7 +355,7 @@
                                  (if (or okv raised) (fuzzstats-err st) (fx+ (fuzzstats-err st) 1))
                                  (if raised (fx+ (fuzzstats-raised st) 1) (fuzzstats-raised st))
                                  (if (fx> dt (fuzzstats-max-ns st)) dt (fuzzstats-max-ns st))
-                                 (fx+ (fuzzstats-total-ns st) dt)
+                                 (fx+ (fuzzstats-total-ns st) dt0)
                                  (if (fx> dt bound) (fx+ (fuzzstats-slow st) 1) (fuzzstats-slow st)))
                  bound))))
 

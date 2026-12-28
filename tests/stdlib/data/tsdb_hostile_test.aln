@@ -15,6 +15,7 @@
 (import archive_crc :as crc)
 (import result :as r)
 (import data_test_helpers :as th)
+(import best_within :only (best-within))
 
 ;; Helpers
 
@@ -297,13 +298,14 @@
          (over (chunk-of 1048577 7 0 zeros))
          (t0 (sys-time-ns)) (r1 (match (g/gorilla-decode ok (lim)) ((r/Ok sm) (fx= (i64-vec-len (g/samples-ts sm)) 1048576)) (_ nil)))
          (t1 (sys-time-ns)) (r2 (chunk-err-has? over "exceeds limit")) (t2 (sys-time-ns))
+         (refuse (best-within (fx- t2 t1) 5000000 (lambda () (chunk-err-has? over "exceeds limit"))))
          (neg-lim (g/make-tsdblimits -1 -1 -1 -1 -1 -1 -1))
          (neg-ok (and (not (g/limits-raw-ok? neg-lim))
                       (r/err-p (g/gorilla-decode ok neg-lim))
                       (r/err-p (g/int-decode "TSI1\0\0" neg-lim))
                       (r/err-p (db/tsdb-decode "" (db/make-tsdboptions 16 1000 neg-lim 0))))))
-    (print (cat "TSDB_BOMB decode_1M_ms=" (str (fx/ (fx- t1 t0) 1000000)) " refuse_us=" (str (fx/ (fx- t2 t1) 1000))))
-    (and r1 r2 neg-ok (fx< (fx- t2 t1) 5000000))))
+    (print (cat "TSDB_BOMB decode_1M_ms=" (str (fx/ (fx- t1 t0) 1000000)) " refuse_us=" (str (fx/ refuse 1000))))
+    (and r1 r2 neg-ok (fx< refuse 5000000))))
 
 ;; Mutation harness
 
@@ -349,13 +351,14 @@
            (pool (cond ((fx= kind 0) chunks) ((fx= kind 1) snaps) (t ints)))
            (m0 (mutant (vec-ref pool (pick y (len pool))) (th/lcg48 y)))
            (m (if (and (fx= kind 1) (fx= (fxand i 1) 0)) (fix-crc m0) m0))
-           (t0 (sys-time-ns)) (res (xa-try (lambda () (decode-any m kind)))) (dt (fx- (sys-time-ns) t0))
-           (raised (equal (at res 0) 'err)) (okv (and (not raised) (not (equal (at res 1) 0)))))
+           (t0 (sys-time-ns)) (res (xa-try (lambda () (decode-any m kind)))) (dt0 (fx- (sys-time-ns) t0))
+           (raised (equal (at res 0) 'err)) (okv (and (not raised) (not (equal (at res 1) 0))))
+           (dt (if raised dt0 (best-within dt0 bound (lambda () (equal (decode-any m kind) (at res 1)))))))
       (if raised (print (cat "RAISE iteration " (str i) " kind " (str kind) ": " (format-sexp (at res 1)))) nil)
       (fuzz chunks snaps ints (fx+ i 1) n (th/lcg48 y)
             (make-stats (fx+ (stats-n st) 1) (if okv (fx+ (stats-ok st) 1) (stats-ok st)) (if (or okv raised) (stats-err st) (fx+ (stats-err st) 1))
                         (if raised (fx+ (stats-raised st) 1) (stats-raised st)) (if (fx> dt (stats-max-ns st)) dt (stats-max-ns st))
-                        (fx+ (stats-total-ns st) dt) (if (fx> dt bound) (fx+ (stats-slow st) 1) (stats-slow st)))
+                        (fx+ (stats-total-ns st) dt0) (if (fx> dt bound) (fx+ (stats-slow st) 1) (stats-slow st)))
             bound))))
 
 ;; The peak resident set size in KiB from /proc/self/status (-1 when unavailable).

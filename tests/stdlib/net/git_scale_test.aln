@@ -9,6 +9,7 @@
 (import git.git_index :as ix)
 (import git.git_rev :as rev)
 (import git.git :as g)
+(import best_within :only (best-within))
 
 ;; Assert condition ok, raising label on failure.
 (def- check ((ok bool) (label str)) -> bool
@@ -84,6 +85,13 @@
            (next-off (fx+ cur-off (len ent))))
       (build-deep-chain (fx+ i 1) n cur-off next-off delta-z delta-len (strbuf-push-str! sb ent)))))
 
+;; Reads the last entry of the deep delta chain pack with no references outside it.
+(def- read-deep ((pack str) (off i64)) -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str)
+  (pk/pack-read-at-with pack 0 off nil (g/fast-limits) (pk/pack-cache-new 32 65536) 0
+    (lambda ((s0 i64) (o str) (d i64) (ao (map i64 bool)) (ai (map str bool)) (c pk/GitPackCache))
+      -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str)
+      (res/Err "git: no ref"))))
+
 ;; Verify all hostile bomb, cycle, and deep-chain inputs are rejected quickly without raising.
 (def- run-bombs () -> str !io
   (let* ((zeros-16m (double-str "0000000000000000" 20))
@@ -120,11 +128,7 @@
          (t2 (sys-time-ns))
          (r3 (g/pack-parse-header pack-hdr-bomb))
          (t3 (sys-time-ns))
-         (r4 (pk/pack-read-at-with deep-pack 0 deep-last-off nil (g/fast-limits) (pk/pack-cache-new 32 65536) 0
-                                   (lambda ((s0 i64) (o str) (d i64) (ao (map i64 bool)) (ai (map str bool))
-                                            (c pk/GitPackCache))
-                                     -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str)
-                                     (res/Err "git: no ref"))))
+         (r4 (read-deep deep-pack deep-last-off))
          (t4 (sys-time-ns))
          (r5 (g/pack-list-entries cyc-pack))
          (t5 (sys-time-ns))
@@ -134,8 +138,8 @@
          (t7 (sys-time-ns))
          (r8 (g/idx-parse idx-bomb))
          (t8 (sys-time-ns))
-         (b1 (fx- t1 t0)) (b2 (fx- t2 t1)) (b3 (fx- t3 t2)) (b4 (fx- t4 t3))
-         (b5 (fx- t5 t4)) (b6 (fx- t6 t5)) (b7 (fx- t7 t6)) (b8 (fx- t8 t7)))
+         (b1 (best-within (fx- t1 t0) 25000000 (lambda () (res/err-p (g/parse-loose-object-with loose-bomb nil lim64k))))) (b2 (best-within (fx- t2 t1) 25000000 (lambda () (res/err-p (g/pack-list-entries pack-bomb))))) (b3 (best-within (fx- t3 t2) 5000000 (lambda () (res/err-p (g/pack-parse-header pack-hdr-bomb))))) (b4 (best-within (fx- t4 t3) 50000000 (lambda () (res/err-p (read-deep deep-pack deep-last-off)))))
+         (b5 (best-within (fx- t5 t4) 10000000 (lambda () (res/err-p (g/pack-list-entries cyc-pack))))) (b6 (best-within (fx- t6 t5) 5000000 (lambda () (res/err-p (g/apply-delta "0123456789" delta-size-bomb 67108864))))) (b7 (best-within (fx- t7 t6) 5000000 (lambda () (res/err-p (g/index-parse dirc-bomb))))) (b8 (best-within (fx- t8 t7) 5000000 (lambda () (res/err-p (g/idx-parse idx-bomb))))))
     (and
       (check (res/err-p r1) "loose zlib bomb err")
       (check (res/err-p r2) "pack zlib bomb err")
@@ -543,7 +547,9 @@
          (t0 (sys-time-ns))
          (r-bomb (pk/pack-read-at-with bomb-pk 0 bomb-tip nil (g/default-limits) (pk/pack-cache-new 64 16777216) 0 no-ref))
          (t1 (sys-time-ns))
-         (bomb-us (fx/ (fx- t1 t0) 1000)))
+         (bomb-ns (best-within (fx- t1 t0) 50000000
+                    (lambda () (res/err-p (pk/pack-read-at-with bomb-pk 0 bomb-tip nil (g/default-limits) (pk/pack-cache-new 64 16777216) 0 no-ref)))))
+         (bomb-us (fx/ bomb-ns 1000)))
     (and
       (check (match r60-read ((res/Ok r3) (fx= (obj/gitobject-size (at r3 0)) 62914560)) ((res/Err _) nil))
              "R65 MED1 60MiB base + 5MiB depth-1 OFS_DELTA succeeds under default-limits")

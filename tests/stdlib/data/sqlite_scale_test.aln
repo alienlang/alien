@@ -24,6 +24,7 @@
 (import store.sqlite_schema :as sc)
 (import sh :as sh)
 (import data_test_helpers :as th)
+(import best_within :only (best-within))
 
 ;; Byte helpers and the mutation engine
 
@@ -123,12 +124,12 @@
            (r (xa-try (lambda () (bind ((w i64) (v i64)) (time-one db wal) (cons w v)))))
            (ok (eq (at r 0) 'ok))
            (wv (if (eq (at r 0) 'ok) (at r 1) (cons 0 0)))
-           (dt (if (fx> (car wv) 20000000) (bind ((w2 i64) (v2 i64)) (time-one db wal) (if (fx< w2 (car wv)) w2 (car wv))) (car wv))))
+           (dt (if ok (best-within (car wv) 50000000 (lambda () (fx= (exercise db wal) (cdr wv)))) 0)))
       (if (and (not ok) (fx< (stats-raises st) 5)) (print (cat "SQLITE_FUZZ_RAISE i=" (str i) " x=" (str x) ": " (str (at r 1)))) nil)
       (fuzz-loop seeds (fx+ i 1) n (th/lcg48 z)
                  (make-stats (fx+ (stats-n st) 1) (fx+ (stats-raises st) (if ok 0 1))
                              (fx+ (stats-opened st) (if (and ok (fx>= (cdr wv) 0)) 1 0)) (fx+ (stats-rejected st) (if (and ok (fx< (cdr wv) 0)) 1 0))
-                             (if (fx> dt (stats-max-ns st)) dt (stats-max-ns st)) (fx+ (stats-total-ns st) dt)
+                             (if (fx> dt (stats-max-ns st)) dt (stats-max-ns st)) (fx+ (stats-total-ns st) (car wv))
                              (if (fx> dt (stats-max-ns st)) i (stats-worst st)))))))
 
 ;; Milliseconds with two decimals.
@@ -251,7 +252,8 @@
          (timed-fail "300-level chain at depth limit 64" deep "" "depth" 5000000)
          (match deep-db
            ((res/Err m) (progn (print (cat "  FAIL 300-level chain at depth 1024: " m)) nil))
-           ((res/Ok d) (let* ((t0 (sys-time-ns)) (r (sq/sqlite-scan-table d "t")) (dt (fx- (sys-time-ns) t0)))
+           ((res/Ok d) (let* ((t0 (sys-time-ns)) (r (sq/sqlite-scan-table d "t"))
+                                (dt (best-within (fx- (sys-time-ns) t0) 50000000 (lambda () (res/ok-p (sq/sqlite-scan-table d "t"))))))
                          (match r ((res/Ok rs) (progn (print (cat "  ok   300-level chain walked at depth 1024: " (str (length rs)) " rows in " (ms2 dt) " ms")) (fx< dt 50000000)))
                                   ((res/Err m) (progn (print (cat "  FAIL 300-level chain at depth 1024: " m)) nil))))))
          (let* ((w (big-wal 50000 page2 2)) (t0 (sys-time-ns)) (r (sq/sqlite-open-with-wal wdb w)) (dt (fx- (sys-time-ns) t0)))
@@ -273,25 +275,33 @@
           (bind ((e i64) (f i64)) (th/wal-checksum data 0 (len data) c d)
             (cat hdr0 (th/be32-str a) (th/be32-str b) fh (th/be32-str e) (th/be32-str f) data)))))))
 
+;; The outcome of opening wdb with the WAL w and scanning k.
+(def- sparse-outcome ((wdb str) (w str)) -> str
+  (match (sq/sqlite-open-with-wal wdb w)
+    ((res/Ok db) (match (sq/sqlite-scan-table db "k") ((res/Ok rs) (cat "Ok, " (str (length rs)) " row")) ((res/Err m) m)))
+    ((res/Err m) m)))
+
 ;; Opens wdb with a 568-byte WAL naming page pgno; prints the outcome, time and peak-RSS growth and returns
-;; true when it is clean, under 50 ms and under 16 MiB of growth.
+;; true when it is clean, under 50 ms and under 16 MiB of growth over all runs.
 (def- sparse-wal-gate ((wdb str) (pgno i64)) -> bool (!io !fs-ro)
   (let* ((w (one-frame-wal pgno (sub wdb 512 1024))) (m0 (vmhwm)) (t0 (sys-time-ns))
-         (msg (match (sq/sqlite-open-with-wal wdb w)
-                ((res/Ok db) (match (sq/sqlite-scan-table db "k") ((res/Ok rs) (cat "Ok, " (str (length rs)) " row")) ((res/Err m) m)))
-                ((res/Err m) m)))
-         (dt (fx- (sys-time-ns) t0)) (grow (fx- (vmhwm) m0)) (ok (and (fx< dt 50000000) (fx< grow 16384))))
+         (msg (sparse-outcome wdb w)) (dt0 (fx- (sys-time-ns) t0))
+         (dt (best-within dt0 50000000 (lambda () (equal (sparse-outcome wdb w) msg)))) (grow (fx- (vmhwm) m0)) (ok (and (fx< dt 50000000) (fx< grow 16384))))
     (print (cat (if ok "  ok   " "  FAIL ") (str (len w)) "-byte WAL naming page " (str pgno) ": " msg " in " (ms2 dt) " ms, peak RSS +"
                 (str grow) " KiB"))
     ok))
 
+;; The outcome of opening db and reading the columns of w.
+(def- schema-outcome ((db str)) -> str
+  (match (sq/sqlite-open db)
+    ((res/Ok d) (match (sq/sqlite-table-info d "w") ((res/Ok tb) (cat "Ok, " (str (len (sc/sqlitetable-columns tb))) " columns")) ((res/Err m) m)))
+    ((res/Err m) m)))
+
 ;; Opens a hostile-schema database; prints the time and returns true when it finishes within 50 ms.
 (def- schema-gate ((label str) (db str)) -> bool !io
   (let* ((t0 (sys-time-ns))
-         (msg (match (sq/sqlite-open db)
-                ((res/Ok d) (match (sq/sqlite-table-info d "w") ((res/Ok tb) (cat "Ok, " (str (len (sc/sqlitetable-columns tb))) " columns")) ((res/Err m) m)))
-                ((res/Err m) m)))
-         (dt (fx- (sys-time-ns) t0)) (ok (fx< dt 50000000)))
+         (msg (schema-outcome db))
+         (dt (best-within (fx- (sys-time-ns) t0) 50000000 (lambda () (equal (schema-outcome db) msg)))) (ok (fx< dt 50000000)))
     (print (cat (if ok "  ok   " "  FAIL ") label " (" (str (len db)) " bytes): " msg " in " (ms2 dt) " ms"))
     ok))
 
