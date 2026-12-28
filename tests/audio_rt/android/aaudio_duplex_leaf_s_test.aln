@@ -31,15 +31,16 @@
     (list "lost-gap" "(put-u32! ctx 360 1)" "(put-u32! ctx 360 0)")
     (list "short-speaker-zero" "(+ (* ch stride) done) (- frames done)" "(+ (* ch stride) done) (- (- frames done) 1)")
     (list "lost-send-drops" "(atomic-xadd-u64! acct 88 (- done pushed) :relaxed)" "(atomic-xadd-u64! acct 88 0 :relaxed)")
-    (list "capture-only-bound" (dims-guard) "(> cap 255)")
-    (list "unchecked-capture" (dims-guard) "(> (bit-or far (bit-or spk send)) 255)")
-    (list "unchecked-far" (dims-guard) "(> (bit-or cap (bit-or spk send)) 255)")
-    (list "unchecked-speaker" (dims-guard) "(> (bit-or (bit-or cap far) send) 255)")
-    (list "unchecked-send" (dims-guard) "(> (bit-or (bit-or cap far) spk) 255)")
-    (list "wide-bound" (dims-guard) "(> (bit-or (bit-or cap far) (bit-or spk send)) 256)")))
+    (list "capture-only-bound" (dims-guard) "(u> cap 255)")
+    (list "unchecked-capture" (dims-guard) "(u> (bit-or far (bit-or spk send)) 255)")
+    (list "unchecked-far" (dims-guard) "(u> (bit-or cap (bit-or spk send)) 255)")
+    (list "unchecked-speaker" (dims-guard) "(u> (bit-or (bit-or cap far) send) 255)")
+    (list "unchecked-send" (dims-guard) "(u> (bit-or (bit-or cap far) spk) 255)")
+    (list "signed-bound" (dims-guard) "(> (bit-or (bit-or cap far) (bit-or spk send)) 255)")
+    (list "wide-bound" (dims-guard) "(u> (bit-or (bit-or cap far) (bit-or spk send)) 256)")))
 
 ;; The live check that every channel count fits its byte.
-(def- dims-guard () -> str "(> (bit-or (bit-or cap far) (bit-or spk send)) 255)")
+(def- dims-guard () -> str "(u> (bit-or (bit-or cap far) (bit-or spk send)) 255)")
 
 ;; Turn one atomic add at a time into a plain load, add and store. Single-thread parity must still
 ;; pass, so only a lost update in the race can kill these.

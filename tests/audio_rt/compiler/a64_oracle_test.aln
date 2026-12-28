@@ -5,12 +5,13 @@
 ;;; `adsp_w3_synth64`, `adsp_w6_comp_lim` with FLT_MAX/+Inf recovery, `adsp_xf_fb`, `adsp_ping_pong`,
 ;;; `adsp_core_chain` periodic block/control + table_set, `adsp_licm_hyg`, `adsp_edge_f`, plus `adsp_r1_sound`
 ;;; signed-zero/denan/wraparound/SIf/SFor/SLoopExit torture & `adsp_xf_safe` crossfade 2^-101 safe32 flush) via `audio_rt.emit_a64/emit-a64-elf`,
-;;; links the exact freestanding ELF64 `.o` objects with `oracle_a64_neon.c` (AAPCS64 callee-saved `x19..x28`/
+;;; links the exact freestanding ELF64 `.o` objects with an Alien entry emitter (AAPCS64 callee-saved `x19..x28`/
 ;;; `d8..d15`/`sp` sentinel checks on every success & error exit + hostile FPCR/FPSR isolation), runs live under
 ;;; `qemu-aarch64`, and verifies 0-ULP bit-exact outputs & persistent slab words against `audio_rt.sched` (`fused`).
-;;; Prints 0 on pass and preserves explicit `[SKIP]` lines if `clang` or `qemu-aarch64` is absent.
+;;; Prints 0 on pass. The direct oracle needs QEMU; Clang is used only for the C API header audit.
 
 (import result :as res)
+(import bridges.a64_neon_entry :as entry)
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.ir :as ir)
@@ -50,7 +51,7 @@
          (hi (if (fixnump hi-i) hi-i 0)))
     (cat (hex32 hi) (hex32 lo))))
 
-;; Deterministic rational signal matching `fill_clean` in `oracle_a64_neon.c`.
+;; Deterministic rational signal matching the Typed Alien-S oracle.
 (def- clean-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
   (if (fx>= i n) (reverse acc)
     (let* ((m (fx- (fx* 2 (mod (fx+ (fx* (fx+ i off) 5) 1) 16)) 15))
@@ -89,7 +90,7 @@
 (def- ok-st ((pr (pair i64 sc/SchedState)) (lbl str)) -> sc/SchedState
   (if (fx= (car pr) (sc/ADSP-OK)) (cdr pr) (error (cat lbl " failed rc=" (str (car pr))))))
 
-;; ---- Synthetic torture & wave-2 kernels matching `oracle_a64_neon.c` ----
+;; ---- Synthetic torture and wave-2 kernels for the direct oracle ----
 
 ;; `adsp_ops_f`: full-op fused-profile torture covering FMA midpoint `(1+2^-23)*1.5-2^-149`,
 ;; `CvtS(2^62+2^38+1)->f32`, f32/f64/f32x4/f64x2, `pmin`/`pmax` NaN & `-0.0`, `canon`/`flush`/`guard`,
@@ -621,13 +622,15 @@
                  ((res/Err m) (res/Err m))
                  ((res/Ok img2) (apply-all-relas img2 (cdr ss) all pm gm)))))))))))
 
-(def- link-a64-elf ((objs (list str)) (entry-sym str)) -> (res/Result str str)
+(def- link-a64-elf ((objs (list str)) (fault entry/Fault)) -> (res/Result str str)
   (let* ((all (parse-all-objs objs 0 nil))
          (rx-secs (filter-bucket all 0 nil))
          (rw-secs (filter-bucket all 1 nil))
          (bss-secs (filter-bucket all 2 nil))
          (rx-base 4194304) (code-off 4096)
-         (p-rx (place-bucket rx-secs (fx+ rx-base code-off) code-off nil nil (map)))
+         (entry-va (fx+ rx-base code-off))
+         (obj-off (fx+ code-off (entry/entry-size)))
+         (p-rx (place-bucket rx-secs (fx+ rx-base obj-off) obj-off nil nil (map)))
          (rx-end-va (car (car p-rx))) (rx-end-fo (cdr (car p-rx)))
          (rw-va (align-up rx-end-va 65536)) (rw-fo (align-up rx-end-fo 65536))
          (p-rw (place-bucket rw-secs rw-va rw-fo nil nil (cdr (cdr p-rx))))
@@ -635,35 +638,38 @@
          (p-bss (place-bucket bss-secs rw-end-va rw-end-fo t nil (cdr (cdr p-rw))))
          (bss-end-va (car (car p-bss)))
          (pm (cdr (cdr p-bss)))
-         (gm (collect-globals all all pm (map)))
-         (entry (map-get gm entry-sym)))
-    (if (null entry)
-      (res/Err (cat "entry symbol not found: " entry-sym))
-      (let* ((rx-sz (fx- rx-end-va rx-base))
-             (rw-fsz (fx- rw-end-fo rw-fo))
-             (rw-msz (fx- bss-end-va rw-va))
-             (has-rw (fx> rw-msz 0))
-             (nph (if has-rw 2 1))
-             ((sb0 !strbuf) (strbuf-new (fx+ rw-end-fo 1024)))
-             ((sb1 !strbuf) (push-zeros! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-                              (strbuf-push-str! (strbuf-push-byte! sb0 127) "ELF") 2) 1) 1) 9))
-             ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! sb1 2) 183) 1)
-                              entry) 64) 0))
-             ((sb3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16!
-                              (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! sb2 0) 64) 56)
-                                                nph) 0) 0) 0))
-             ((sb4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                              (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! sb3 1) 5)
-                                                                  0) rx-base) rx-base) rx-sz) rx-sz) 65536))
-             ((sb5 !strbuf) (if has-rw
-                              (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                                (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! sb4 1) 6)
-                                                                    rw-fo) rw-va) rw-va) rw-fsz) rw-msz) 65536)
-                              sb4))
-             ((sb6 !strbuf) (emit-placed! sb5 (car (cdr p-rx))))
-             ((sb7 !strbuf) (emit-placed! sb6 (car (cdr p-rw)))))
-        (apply-all-relas (strbuf-to-str sb7) all all pm gm)))))
+         (gm (collect-globals all all pm (map))))
+    (match (entry/emit-entry entry-va gm fault)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok launcher)
+       (let* ((rx-sz (fx- rx-end-va rx-base))
+              (rw-fsz (fx- rw-end-fo rw-fo))
+              (rw-msz (fx- bss-end-va rw-va))
+              (has-rw (fx> rw-msz 0))
+              (nph (if has-rw 2 1))
+              ((sb0 !strbuf) (strbuf-new (fx+ rw-end-fo 1024)))
+              ((sb1 !strbuf) (push-zeros! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                               (strbuf-push-str! (strbuf-push-byte! sb0 127) "ELF") 2) 1) 1) 9))
+              ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                               (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! sb1 2) 183) 1)
+                               entry-va) 64) 0))
+              ((sb3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16!
+                               (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! sb2 0) 64) 56)
+                                                 nph) 0) 0) 0))
+              ((sb4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                               (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! sb3 1) 5)
+                                                                   0) rx-base) rx-base) rx-sz) rx-sz) 65536))
+              ((sb5 !strbuf) (if has-rw
+                               (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                                 (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! sb4 1) 6)
+                                                                     rw-fo) rw-va) rw-va) rw-fsz) rw-msz) 65536)
+                               sb4))
+              (padding (fx- code-off (strbuf-len sb5)))
+              ((padded !strbuf) (push-zeros! sb5 padding))
+              ((with-entry !strbuf) (strbuf-push-str! padded launcher))
+              ((sb6 !strbuf) (emit-placed! with-entry (car (cdr p-rx))))
+              ((sb7 !strbuf) (emit-placed! sb6 (car (cdr p-rw)))))
+         (apply-all-relas (strbuf-to-str sb7) all all pm gm))))))
 
 ;; ---- Golden `audio_rt.sched` (`fused`) reference computation ----
 
@@ -1014,7 +1020,7 @@
                             (append (fmt-f32-chunks "OP_PX_" opxo 0 nil)
                                     (compute-r1-expected p-r1 p-xfs)))))))
 
-;; Emit direct AArch64 ELF64 `.o` bytes, verify Mach-O emission for macOS 14 / iOS 17 / iOS Sim 17, and write C header.
+;; Emit the direct AArch64 ELF64 object, its C API header and a macOS counterpart.
 (def- emit-one-a64 ((tdir str) (p sc/Program)) -> str !fs
   (let ((nm (ir/kernel-name (sc/program-kernel p))))
     (match (c11/emit-c11-header p)
@@ -1026,9 +1032,35 @@
           (match (ea/emit-a64-elf p)
             ((res/Err m) (error (cat "emit-a64-elf(" nm "): " m)))
             ((res/Ok elf-bs)
-             (progn
-               (write-file (sh/path-join tdir (cat nm ".h")) hdr)
-               elf-bs)))))))))
+             (progn (write-file (sh/path-join tdir (cat nm ".h")) hdr) elf-bs)))))))))
+
+;; Preinclude the generated C API headers together, as the old native entry did.
+(def- header-args ((tdir str) (prefixes (list str))) -> (list str)
+  (if (null prefixes) nil
+    (cons "-include" (cons (sh/path-join tdir (cat (car prefixes) ".h"))
+                           (header-args tdir (cdr prefixes))))))
+
+;; Return the first slot name absent from Clang's function declaration dump.
+(def- missing-declaration ((ast str) (names (list str))) -> str
+  (cond ((null names) "")
+        ((s/contains ast (cat " " (car names) " '")) (missing-declaration ast (cdr names)))
+        (t (car names))))
+
+;; Syntax-check the actual C API headers and require all declarations the C launcher referenced.
+(def- check-neon-headers ((root str) (tdir str)) -> str (!io !exec !fs-ro)
+  (if-some (cc (sh/which "clang"))
+    (let* ((prefixes (entry/kernel-prefixes))
+           (r (sh/exec-cmd
+                (append (list cc "--target=aarch64-linux-gnu" "-std=c11" "-ffreestanding" "-Wall" "-Wextra"
+                              "-Werror" "-fsyntax-only" "-Xclang" "-ast-dump"
+                              "-Xclang" "-ast-dump-filter" "-Xclang" "adsp_"
+                              (cat "-I" (sh/path-join root "ext/audio_rt")))
+                        (append (header-args tdir prefixes) (list "-x" "c" "/dev/null"))) ""))
+           (missing (missing-declaration (at r 1) (entry/kernel-symbols prefixes))))
+      (cond ((not (fx= (at r 0) 0)) (cat "clang exited " (str (at r 0)) ": " (at r 2)))
+            ((not (equal missing "")) (cat "missing declaration for " missing))
+            (t "")))
+    (progn (print "[SKIP] a64_oracle_test C API headers: clang not found") "")))
 
 ;; Compare actual `qemu-aarch64` output lines against expected `audio_rt.sched` golden lines (print all mismatches).
 (def- compare-lines ((got (list str)) (want (list str)) (i i64) (errs i64)) -> i64 !io
@@ -1059,40 +1091,28 @@
 (def- pack-u64s ((xs (list i64)) (sb !strbuf)) -> !strbuf
   (if (null xs) sb (pack-u64s (cdr xs) (strbuf-push-u64! sb (car xs)))))
 
-;; Replace the first occurrence of `old` in `text`, or return "" when it doesn't occur.
-(def- replace-once ((text str) (old str) (new str)) -> str
-  (let ((i (string-find text old 0)))
-    (if (fx< i 0) "" (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
-
-;; Compile one copy of the freestanding NEON trampoline.
-(def- compile-neon-c ((cc str) (root str) (tdir str) (src str) (obj str)) -> (tuple i64 str str) !exec
-  (sh/exec-cmd
-    (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-fno-builtin"
-          "-fno-stack-protector" "-fno-unwind-tables" "-fno-asynchronous-unwind-tables"
-          "-ffixed-x18" "-Wall" "-Wextra" "-Werror"
-          (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-          "-c" src "-o" obj) ""))
-
 ;; Compile the Typed Alien-S NEON oracle with one embedded offsets blob.
 (def- compile-neon-s ((root str) (blob str) (obj str)) -> (tuple i64 str str) !exec
   (sh/exec-cmd
-    (list (sh/path-join root "build/alien") "--target" "aarch64-none" "--alien-s"
+    (list (sh/path-join root "build/alien") "--target" "aarch64-linux" "--alien-s"
           "--hidden" "-O2" "--verify-ir" "--allow-syscall"
           "--embed-blob" (cat "a64_neon_offs=" blob)
-          "--file" (sh/path-join root "tests/audio_rt/oracle_a64_neon_s.aln")
+          "--file" (sh/path-join root "tests/audio_rt/oracle_a64_neon_s.als")
           "--out-obj" obj) ""))
 
 ;; Link the trampoline, the Alien oracle and the exact kernel objects, then run them under qemu.
-(def- link-run-neon ((qemu str) (tdir str) (tag str) (o-c str) (o-s str) (objs (list str)))
+(def- link-run-neon ((qemu str) (tdir str) (tag str) (o-s str) (objs (list str)) (fault entry/Fault))
     -> (tuple i64 str str) (!fs !fs-ro !exec)
-  (match (link-a64-elf (cons (read-file o-c) (cons (read-file o-s) objs)) "_start")
+  (match (link-a64-elf (cons (read-file o-s) objs) fault)
     ((res/Err m) (vec -1 "" (cat "link-a64-elf: " m)))
     ((res/Ok bin-bs)
      (let ((bin-p (sh/path-join tdir (cat "oracle_a64_neon_" tag))))
        (progn
          (write-file bin-p bin-bs)
-         (let ((_ch (sh/exec-cmd (list "chmod" "+x" bin-p) "")))
-           (sh/exec-cmd (list qemu bin-p) "")))))))
+         (let ((ch (sh/exec-cmd (list "chmod" "+x" bin-p) "")))
+           (if (fx= (at ch 0) 0)
+             (sh/exec-timeout 60 nil (list qemu bin-p) "")
+             (vec -1 "" (cat "chmod failed: " (at ch 2))))))))))
 
 ;; Require one planted fault to fail with `want` in its output, rather than passing or failing elsewhere.
 (def- expect-neon-fault ((label str) (rr (tuple i64 str str)) (want str)) -> str
@@ -1101,40 +1121,34 @@
     (cat "planted fault " label " wasn't killed as " want " (exit " (str (at rr 0)) "): "
          (at rr 1) (at rr 2))))
 
-;; Plant one fault in a copy of the C trampoline's raw observations and require the Alien oracle to catch it.
-(def- neon-bad-c ((cc str) (qemu str) (root str) (tdir str) (objs (list str)) (o-s str)
-                  (tag str) (old str) (new str) (want str)) -> str (!fs !fs-ro !exec)
-  (let* ((src (sh/path-join tdir (cat tag ".c")))
-         (obj (sh/path-join tdir (cat tag ".o")))
-         (text (replace-once (read-file (sh/path-join root "tests/audio_rt/oracle_a64_neon.c")) old new)))
-    (if (equal text "")
-      (cat "planted fault " tag " found no " old)
-      (progn
-        (write-file src text)
-        (let ((cr (compile-neon-c cc root tdir src obj)))
-          (if (not (fx= (at cr 0) 0))
-            (cat "planted fault " tag " didn't compile: " (at cr 2))
-            (expect-neon-fault tag (link-run-neon qemu tdir tag obj o-s objs) want)))))))
-
 ;; Replace offset `idx` with `v`, which lets one fault use a layout that the kernels never had.
 (def- offs-with ((xs (list i64)) (idx i64) (v i64)) -> (list i64)
   (cond ((null xs) nil)
         ((fx= idx 0) (cons v (cdr xs)))
         (t (cons (car xs) (offs-with (cdr xs) (fx- idx 1) v)))))
 
-;; Four planted faults: clobbered callee-saved registers, a changed FPCR, a changed FPSR, and a
-;; wrong layout offset. Each has to fail through the check that owns it, with that check's own code.
-(def- neon-faults ((cc str) (qemu str) (root str) (tdir str) (objs (list str)) (o-c str) (o-s str)
+;; Each raw register observation must trip the call's own sentinel check.
+(def- register-faults ((qemu str) (tdir str) (objs (list str)) (o-s str)
+                       (faults (list (pair str entry/Fault)))) -> str (!fs !fs-ro !exec)
+  (if (null faults) ""
+    (let* ((case (car faults)) (tag (car case))
+           (err (expect-neon-fault tag (link-run-neon qemu tdir tag o-s objs (cdr case)) "A64_NEON_FAIL 0010")))
+      (if (equal err "") (register-faults qemu tdir objs o-s (cdr faults)) err))))
+
+;; Reject real GPR/FP/SP clobbers, changed FPCR and FPSR observations and a wrong layout offset.
+(def- neon-faults ((qemu str) (root str) (tdir str) (objs (list str)) (o-s str)
                    (offs (list i64))) -> str (!fs !fs-ro !exec)
-  (let* ((e1 (neon-bad-c cc qemu root tdir objs o-s "bad_sent" "*diff_out = diff;"
-                         "*diff_out = diff | 1ull;" "A64_NEON_FAIL 0010"))
+  (let* ((e1 (register-faults qemu tdir objs o-s
+                             (list (cons "bad_gpr" (entry/SavedGpr))
+                                   (cons "bad_fp" (entry/SavedFp))
+                                   (cons "bad_sp" (entry/StackPointer)))))
          (e2 (if (equal e1 "")
-               (neon-bad-c cc qemu root tdir objs o-s "bad_fpcr" "cmd[10] = adsp_a64_read_fpcr();"
-                           "cmd[10] = adsp_a64_read_fpcr() ^ 1ull;" "A64_NEON_FAIL 1023")
+               (expect-neon-fault "bad_fpcr" (link-run-neon qemu tdir "bad_fpcr" o-s objs (entry/Fpcr))
+                                  "A64_NEON_FAIL 1023")
                e1))
          (e3 (if (equal e2 "")
-               (neon-bad-c cc qemu root tdir objs o-s "bad_fpsr" "cmd[12] = adsp_a64_read_fpsr();"
-                           "cmd[12] = adsp_a64_read_fpsr() ^ 1ull;" "A64_NEON_FAIL 2023")
+               (expect-neon-fault "bad_fpsr" (link-run-neon qemu tdir "bad_fpsr" o-s objs (entry/Fpsr))
+                                  "A64_NEON_FAIL 2023")
                e2))
          (blob (sh/path-join tdir "bad_offs.bin"))
          (o-bad (sh/path-join tdir "bad_offs.o"))
@@ -1142,16 +1156,13 @@
          (crs (if (equal e3 "") (compile-neon-s root blob o-bad) (vec 0 "" ""))))
     (cond ((not (equal e3 "")) e3)
           ((not (fx= (at crs 0) 0)) (cat "planted fault bad_offs didn't compile: " (at crs 1) (at crs 2)))
-          (t (expect-neon-fault "bad_offs" (link-run-neon qemu tdir "bad_offs" o-c o-bad objs)
+          (t (expect-neon-fault "bad_offs" (link-run-neon qemu tdir "bad_offs" o-bad objs (entry/Clean))
                                 "A64_NEON_FAIL 0154")))))
 
-;; Run full 17-kernel direct AArch64 NEON live differential oracle under `qemu-aarch64`.
+;; Run full 18-kernel direct AArch64 NEON live differential oracle under `qemu-aarch64`.
 (def- run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cc (sh/which "clang"))
-        (qemu (find-qemu)))
+  (let ((qemu (find-qemu)))
     (cond
-      ((or (null cc) (equal cc ""))
-       (progn (print "[SKIP] a64_oracle_test: clang not found") 0))
       ((null qemu)
        (progn (print "[SKIP] a64_oracle_test: qemu-aarch64 not found") 0))
       (t
@@ -1196,28 +1207,27 @@
                           (emit-one-a64 tdir p-cc) (emit-one-a64 tdir p-lh) (emit-one-a64 tdir p-ed)
                           (emit-one-a64 tdir p-oi) (emit-one-a64 tdir p-om) (emit-one-a64 tdir p-or)
                           (emit-one-a64 tdir p-opx) (emit-one-a64 tdir p-r1) (emit-one-a64 tdir p-xfs)))
-              (o-st (sh/path-join tdir "oracle_a64_neon.o"))
               (o-st-s (sh/path-join tdir "oracle_a64_neon_s.o"))
-              (cr (compile-neon-c cc root tdir (sh/path-join root "tests/audio_rt/oracle_a64_neon.c") o-st))
-              (crs (if (not (fx= (at cr 0) 0)) cr (compile-neon-s root blob o-st-s))))
+              (hdrs (check-neon-headers root tdir))
+              (crs (if (equal hdrs "") (compile-neon-s root blob o-st-s) (vec 0 "" ""))))
          (cond
-           ((not (fx= (at cr 0) 0))
-            (progn (print-err (cat "[FAIL] clang compile oracle_a64_neon.c:\n" (at cr 2))) 1))
+           ((not (equal hdrs ""))
+            (progn (print-err (cat "[FAIL] generated NEON C API headers: " hdrs)) 1))
            ((not (fx= (at crs 0) 0))
-            (progn (print-err (cat "[FAIL] compile oracle_a64_neon_s.aln:\n" (at crs 1) (at crs 2))) 1))
+            (progn (print-err (cat "[FAIL] compile oracle_a64_neon_s.als:\n" (at crs 1) (at crs 2))) 1))
            (t
-            (let* ((rr (link-run-neon qemu tdir "bin" o-st o-st-s objs))
+            (let* ((rr (link-run-neon qemu tdir "bin" o-st-s objs (entry/Clean)))
                    (out (s/trim (at rr 1))))
               (if (not (fx= (at rr 0) 0))
                 (progn (print-err (cat "[FAIL] qemu-aarch64 exited " (str (at rr 0)) ":\n" out "\n" (at rr 2))) 1)
                 (let ((rc (compare-lines (s/split-lines out) expected 0 0)))
                   (if (not (fx= rc 0))
                     rc
-                    (let ((ef (neon-faults cc qemu root tdir objs o-st o-st-s offs)))
+                    (let ((ef (neon-faults qemu root tdir objs o-st-s offs)))
                       (if (not (equal ef ""))
                         (progn (print-err (cat "[FAIL] " ef)) 1)
                         (progn
-                          (print "[OK] a64_oracle (qemu-aarch64): 18 direct AArch64 NEON kernels bit-exact (0 ULP) vs audio_rt.sched + persistent stats/sched/stage + AAPCS64 sentinels + hostile FPCR/FPSR + 4 planted faults killed")
+                          (print "[OK] a64_oracle (qemu-aarch64): 18 direct AArch64 NEON kernels bit-exact (0 ULP) vs audio_rt.sched + persistent stats/sched/stage + AAPCS64 sentinels + hostile FPCR/FPSR + 6 planted faults killed")
                           0))))))))))))))
 
 ;; Main entry point; prints 0 on pass.
