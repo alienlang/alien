@@ -176,8 +176,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `sample_e10_native.o` ([`ampk_sample_s.als`](../ext/ml_mobile/ampk_sample_s.als), greedy and top-k sampling),
   `ampk_ops_speech_s.o` ([`ampk_ops_speech_s.als`](../ext/ml_mobile/ampk_ops_speech_s.als), speech and VAD programs),
   `tok_native.o` ([`lib/ml_mobile_mods/ml_mobile_tok_native.aln`](../lib/ml_mobile_mods/ml_mobile_tok_native.aln), tokenizer leaves), and
-  `whisper_native.o` ([`lib/ml_mobile_mods/ml_mobile_whisper_native.aln`](../lib/ml_mobile_mods/ml_mobile_whisper_native.aln), Whisper control
-  leaves), via [`ext/ml/kernels/build_fs_leaf_obj.aln`](../ext/ml/kernels/build_fs_leaf_obj.aln) `--visibility hidden`
+  `ampk_whisper_s.o` ([`ampk_whisper_s.als`](../ext/ml_mobile/ampk_whisper_s.als), the Whisper META, grammar and
+  `LOGIT_RULES` leaves), via [`ext/ml/kernels/build_fs_leaf_obj.aln`](../ext/ml/kernels/build_fs_leaf_obj.aln) `--visibility hidden`
   and `build/alien --alien-s --hidden -Os --verify-ir`, backed by `build/alien` + `build/alien-ir-verify --strict-unpriv`) with contraction/fast-math off and no LTO. AArch64 hosts pin
   baseline ARMv8-A for every unit and `-march=armv8.2-a+dotprod` for DotProd (`-mcpu=generic` on Apple).
   Cold C units omit asynchronous unwind tables to keep the runtime small, so sampling profilers may show

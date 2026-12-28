@@ -21,7 +21,7 @@
           (cons "ext/ml_mobile/ampk_pool.c" "") (cons "ext/ml_mobile/ampk_open.c" "")
           (cons "ext/ml_mobile/ampk_wasm.c" "")
           (cons "ext/ml_mobile/ampk_wasi.c" "") (cons "ext/ml_mobile/ampk_metal_meta.c" "")
-          (cons "ext/ml_mobile/ampk_whisper.c" "") (cons "ext/ml_mobile/ampk_fenv.c" "")))
+          (cons "ext/ml_mobile/ampk_fenv.c" "")))
 
   ;; The production flags every build uses (the Makefile's MLM_CFLAGS, Section 5.1) plus the include paths.
   (def base-flags () -> (list str) !fs-ro (tc/prod-flags))
@@ -107,8 +107,7 @@
           (hot (mk-flags "" "MLM_UNITS"))
           (mk (read-file "Makefile"))
           (want (list "ampk_tiers" "ampk_cpu" "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run"
-              "ampk_tok" "ampk_pool" "ampk_open" "ampk_wasm" "ampk_wasi" "ampk_metal_meta"
-              "ampk_whisper"))
+              "ampk_tok" "ampk_pool" "ampk_open" "ampk_wasm" "ampk_wasi" "ampk_metal_meta"))
           (rule
               (cat "COLD_F=\"$(MLM_COLD_FLAGS)\"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o"
                    " /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do"

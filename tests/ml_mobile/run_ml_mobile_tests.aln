@@ -224,7 +224,6 @@
 ;; Keep the pure, formatter and size suites in sync for flat freestanding leaves.
 (def- flat-modules () -> (list str)
   (list "lib/ml_mobile_mods/ml_mobile_vision_native.aln"
-        "lib/ml_mobile_mods/ml_mobile_whisper_native.aln"
         "lib/ml_mobile_mods/ml_mobile_tok_native.aln"))
 
 ;; Read a table at a dynamic index so the compiler emits a nonempty .rodata section.
@@ -310,8 +309,7 @@
   (if (null mods)
     fails
     (let* ((m (car mods))
-           (wt (cond ((equal m "lib/ml_mobile_mods/ml_mobile_whisper_native.aln") "xa-mlm-whisper-e9-src")
-                     ((equal m "lib/ml_mobile_mods/ml_mobile_tok_native.aln") "xa-mlm-tok-e9-src") (t nil)))
+           (wt (if (equal m "lib/ml_mobile_mods/ml_mobile_tok_native.aln") "xa-mlm-tok-e9-src" nil))
            (fp (if (equal m "lib/ml_mobile_mods/ml_mobile_vision_native.aln") "xa-mlm-vision-e10-src" nil))
            (caps (cond
                    ((or wt fp) "strict-unpriv")

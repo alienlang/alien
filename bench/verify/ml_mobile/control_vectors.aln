@@ -196,18 +196,18 @@
 
   ;; Each mutation names one unique production expression and the exact observable rejection.
   (def- mutants () -> (list (vec any))
-    (list (vec "EOT" "(if (= tok eot) 6" "(if (= tok eot) 5" 11)
+    (list (vec "EOT" "((= tok eot) 6)" "((= tok eot) 5)" 11)
           (vec "token at vocab" "(>= tok vocab)" "(> tok vocab)" 11)
-          (vec "ignore translate" "(= tok tl)" "(= tok tr)" 11)
-          (vec "grammar stride" "(set! to4 (+ to4 4))" "(set! to4 (+ to4 8))" 22)
-          (vec "blank mask byte" "(shr blank 3)" "(shr blank 2)" 68)
-          (vec "scan disabled" "(> i hdr-len)" "(< i hdr-len)" 3)
-          (vec "skip first timestamp" "(> i hdr-len)" "(> i (+ hdr-len 1))" 3)
-          (vec "history offset" "(ho i64 (shl (- i 1) 2))" "(ho i64 (shl i 2))" 3)
-          (vec "forward history" "(ho i64 (shl (- i 1) 2))" "(ho i64 (shl (+ hdr-len (- tlen i)) 2))" 5)
-          (vec "discard last-ts" "(set! last-ts ht)" "(set! last-ts 0)" 3)
-          (vec "single timestamp" "(>= slen 1)" "(>= slen 2)" 27)
-          (vec "first timestamp equality" "(>= (load-u32 hist h1) fts)" "(> (load-u32 hist h1) fts)" 29)
+          (vec "ignore translate" "(= tok (ptr-load-u32 wm 10))" "(= tok (ptr-load-u32 wm 9))" 11)
+          (vec "grammar stride" "(ptr-load-u32 toks i)" "(ptr-load-u32 toks (* 2 i))" 22)
+          (vec "blank mask bit" "n blank (+ blank 1) 0" "n (+ blank 1) (+ blank 2) 0" 68)
+          (vec "scan disabled" "(while (> i hdr-len)" "(while (< i hdr-len)" 3)
+          (vec "skip first timestamp" "(while (> i hdr-len)" "(while (> i (+ hdr-len 1))" 3)
+          (vec "history offset" "(ptr-load-u32 hist (- i 1))" "(ptr-load-u32 hist i)" 3)
+          (vec "forward history" "(ptr-load-u32 hist (- i 1))" "(ptr-load-u32 hist (+ hdr-len (- tlen i)))" 5)
+          (vec "discard last-ts" "(return ht)" "(return 0)" 3)
+          (vec "single timestamp" "(if (>= slen 1)" "(if (>= slen 2)" 27)
+          (vec "first timestamp equality" "(>= (ptr-load-u32 hist (- tlen 1)) fts)" "(> (ptr-load-u32 hist (- tlen 1)) fts)" 29)
           (vec "rank truncation" "(load-u64 sec (+ me 8))" "(load-u32 sec (+ me 8))" 39)
           (vec "root parent" "(shr (- p 1) 1)" "0" 33)
           (vec "skip left child" "(+ (shl p 1) 1)" "(+ (shl p 1) 2)" 54)
@@ -224,7 +224,9 @@
           (vec "ignore top-p" "(f64-lt top_p 1.0)" "(f64-lt top_p 0.0)" 49)
           (vec "exclusive crossing" "(f64-ge csum top_p)" "(f64-gt csum top_p)" 50)
           (vec "heap tie" "(< id i0)" "(> id i0)" 51)
-          (vec "greedy tie" "(< id g_id)" "(> id g_id)" 44)))
+          (vec "greedy tie" "(< id g_id)" "(> id g_id)" 44)
+          (vec "LOGIT_RULES tentative length" "(= (ptr-load-u32 m c) n)"
+               "(!= (ptr-load-u32 m c) n)" 71)))
 
   ;; Mutate the leaf source only, never the oracle. Always start from pristine bytes.
   (def- kill-all ((dir str) (linker str) (target str) (native str) (driver str) (xs (list (vec any))))
@@ -260,7 +262,8 @@
                         (string-join table " ") ")) (const-table traces (array u32 3) (" (string-join ts " ")
                         ")) (const-table draws (array u32 16) (" (string-join ids " ") "))"))
            (tail (cat "))\n" (if (equal target "aarch64-linux")
-                              (s/replace-all driver "linux-syscall 60" "linux-syscall 93") driver)))
+                              (s/replace-all (s/replace-all driver "linux-syscall 60" "linux-syscall 93")
+                                                "linux-syscall 9 " "linux-syscall 222 ") driver)))
            (suffix (cat prefix results tail))
            (src (cat native suffix)))
       (cond
@@ -270,7 +273,7 @@
         ((equal linker "") (cons t "control Pure/Lean only"))
         ((not (probe dir linker target src 0)) (cons nil "native control replay failed"))
         ((not self) (cons t "native control replay"))
-        ((and (= (len xs) 28) (kill-all dir linker target native suffix xs)
+        ((and (= (len xs) 29) (kill-all dir linker target native suffix xs)
               (reject-projection dir lean pure table linker target (cat native prefix) tail)
               (probe dir linker target src 0))
          (cons t (cat "native control replay: " (str (len xs)) " native kills, 1 projection kill and clean replay")))
@@ -278,7 +281,7 @@
 
   ;; Recompute the source closure in a fixed order with unambiguous fixed-width digest boundaries.
   (def run ((pin str) (host (pair str str)) (self bool)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
-    (let* ((w (source "lib/ml_mobile_mods/ml_mobile_whisper_native.aln")) (b (source "lib/ml_mobile_mods/ml_mobile_tok_native.aln"))
+    (let* ((w (source "ext/ml_mobile/ampk_whisper_s.als")) (b (source "lib/ml_mobile_mods/ml_mobile_tok_native.aln"))
            (samp (source "ext/ml_mobile/ampk_sample_s.als")) (pure (source "bench/verify/ml_mobile/verify_control.aln"))
            (digest (crypto/sha256-hex (cat (crypto/sha256-hex w) (crypto/sha256-hex b)
                                            (crypto/sha256-hex samp) (crypto/sha256-hex pure))))
@@ -293,5 +296,6 @@
                  (if (not (car res)) res
                    (progn (print (cat "[PASS] control Pure/Lean: 154 transitions, 3 traces, "
                                       (str (+ (len (vectors)) (len (extremes)))) " boundaries"))
-                          (native-check dir (cat w "\n" b "\n(def xa-mlm-control-sample-leaves () '(\n" samp "\n))\n")
+                          (native-check dir (cat "(def- xa-mlm-whisper-replay-src () '(" w "\n))\n" b
+                                                 "\n(def- xa-mlm-sample-e10-src () '(\n" samp "\n))\n")
                                         table host self lean pure (cdr res))))))))))))

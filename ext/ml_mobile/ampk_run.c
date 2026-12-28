@@ -1,5 +1,8 @@
 /* AMPK callback, FP environment and error bridge for the model state machines in ampk_run_s.als. */
 #include "ampk_rt_internal.h"
+#if defined(AMPK_SPEECH_STRONG)
+#include "ampk_speech_abi.h"
+#endif
 #if defined(__clang__)
 #define RUN_MINSIZE __attribute__((minsize))
 #else
@@ -119,6 +122,102 @@ AMPK_WEAK int ampk_exec_logit_rules(ampk_model *m, uint32_t t) { (void)m; (void)
 AMPK_WEAK int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t l, float s, uint32_t n) { (void)m; (void)v; (void)l; (void)s; (void)n; return AMPK_ERR_UNSUPPORTED; }
 AMPK_WEAK int ampk_exec_audio_encode(ampk_model *m) { (void)m; return AMPK_ERR_UNSUPPORTED; }
 AMPK_WEAK int ampk_exec_vad_step(ampk_model *m) { (void)m; return AMPK_ERR_UNSUPPORTED; }
+#else
+/* The typed leaf returns a diagnostic index. The public error object is output-only. */
+AMPK_INTERNAL int ampk_whisper_meta_check(ampk_model *m, const uint8_t *tail, uint64_t len, uint64_t raw_len);
+RUN_MINSIZE int ampk_whisper_parse_meta(ampk_model *m, const uint8_t *tail, uint64_t n, ampk_err *e) {
+    static const char errors[] = "Whisper META tail malformed\0Whisper META tail out of bounds\0"
+        "duplicate Whisper META key\0Whisper META key misaligned\0Whisper EOT key must have 1 id\0"
+        "Whisper SOT key must have 1 id\0Whisper PREV key must have 1 id\0Whisper NOTS key must have 1 id\0"
+        "Whisper BLANK key must have 1 id\0Whisper FIRST_TS key must have 1 id\0Whisper SUPPRESS exceeds cap\0"
+        "Whisper TRANSCRIBE key must have 1 id\0Whisper TRANSLATE key must have 1 id\0Whisper LANGUAGES count invalid\0"
+        "Whisper SOLM key must have 1 id\0Whisper PARAMS key must have 3 values\0missing required Whisper META key\0"
+        "partial multilingual Whisper META keys\0Whisper eot/first_ts ordering invalid\0"
+        "Whisper blank token must be a text token\0Whisper control id outside [eot, first_ts)\0"
+        "Whisper task id outside [eot, first_ts)\0Whisper language id outside [eot, first_ts)\0"
+        "Whisper suppress id outside [eot, first_ts)\0Whisper logit-rule params out of range\0"
+        "Whisper non-speech suppression unsupported in v1\0Whisper named token ids collide\0"
+        "Whisper model requires family-4 TOKENIZER\0Whisper model missing META tail keys\0"
+        "Whisper blank token bytes must be single space\0null model";
+    /* Keep the checked slice in range even when the raw length has bit 63 set. */
+    uint64_t len = n > 16777216u ? 16777216u : n;
+    int rc = ampk_whisper_meta_check(m, tail, len, n);
+    if (rc == 0) return AMPK_OK;
+    const char *msg = errors;
+    for (int i = 1; i < rc; i++) {
+        while (*msg) msg++;
+        msg++;
+    }
+    return ampk_set_err(e, rc == 31 ? AMPK_ERR_ARG : AMPK_ERR_FORMAT, msg);
+}
+
+/* Speech and VAD programs. Typed Alien-S can neither call C nor take a leaf's address, so this bridge owns the thread
+ * pool callback, the tier-dispatched GEMM and KV store, and the ops shared with the text and vision executors. */
+typedef struct { uint32_t op, flags, mode, phase, items, floor; int64_t kv; uint64_t kv_size; uint32_t ints[12]; uint64_t views[12]; } ampk_speech_op;
+typedef struct {
+    uint64_t base[4]; uint32_t kind, rows, outs, dim; float floor; uint32_t pad;
+    const float *w, *bias, *x[32]; float *y[32];
+} ampk_speech_tile;
+_Static_assert(sizeof(ampk_speech_op) == 184u && offsetof(ampk_speech_op, kv) == 24u && offsetof(ampk_speech_op, kv_size) == 32u &&
+               offsetof(ampk_speech_op, mode) == 8u && offsetof(ampk_speech_op, phase) == 12u &&
+               offsetof(ampk_speech_op, items) == 16u && offsetof(ampk_speech_op, floor) == 20u &&
+               offsetof(ampk_speech_op, ints) == 40u && offsetof(ampk_speech_op, views) == 88u &&
+               offsetof(ampk_speech_tile, kind) == 32u && offsetof(ampk_speech_tile, rows) == 36u &&
+               offsetof(ampk_speech_tile, outs) == 40u && offsetof(ampk_speech_tile, dim) == 44u &&
+               offsetof(ampk_speech_tile, floor) == 48u && offsetof(ampk_speech_tile, w) == 56u &&
+               offsetof(ampk_speech_tile, y) == 56u + 34u * sizeof(void *) && AMPK_ROWS_ONE == 2 && AMPK_DT_F16 == 1 &&
+               AMPK_OPF_BIAS == 4u && AMPK_OPF_CONV_PAD1 == 16u && AMPK_OPF_PAD_ZERO_R == 16u && AMPK_MEL_MIN_BITS == 0x2EDBE6FFu &&
+               AMPK_STFT_N_FFT == 400u && AMPK_STFT_HOP == 160u && AMPK_OP_RELU == 12 && AMPK_OP_LSTM == 29, "ampk_ops_speech_s ABI");
+AMPK_INTERNAL int64_t ampk_speech_next(void *op, int64_t op_len, const void *meta, const void *plan, const void *mem, const void *ten,
+                                       float *arena, int64_t an, const float *weights, int64_t wn, int64_t index, int64_t vad);
+AMPK_INTERNAL int64_t ampk_speech_task(const void *op, int64_t op_len, void *tile, int64_t tile_len, float *arena, int64_t an,
+                                       const float *weights, int64_t wn, float *scratch, int64_t sn, float *work, int64_t work_n,
+                                       float *twiddles, int64_t tn, int64_t pos, int64_t end);
+typedef struct { ampk_speech_op op; const ampk_model *m; float *arena; int64_t an; const float *weights; int64_t wn; } speech_ctx;
+RUN_MINSIZE static int speech_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
+    const speech_ctx *c = (const speech_ctx *)p; const ampk_model *m = c->m; float work[2400]; ampk_speech_tile t;
+    float *scratch = (float *)(void *)(m->r4_scratch + (uint64_t)tid * m->lay.per_thread_scratch);
+    t.base[0] = (uintptr_t)c->arena; t.base[1] = (uintptr_t)c->weights; t.base[2] = (uintptr_t)scratch; t.base[3] = (uintptr_t)work;
+    if (m->record_sp && m->pool && tid > 0u) m->record_sp(m->pool, tid, (uintptr_t)&work[0]);
+    for (int64_t pos = begin; pos < (int64_t)end;) {
+        int rc = AMPK_OK; t.kind = 0u; t.bias = NULL;
+        pos = ampk_speech_task(&c->op, sizeof(c->op), &t, sizeof(t), c->arena, c->an, c->weights, c->wn, scratch,
+                               (int64_t)(m->lay.per_thread_scratch / 4u), work, 2400, work + 1600, 800, pos, end);
+        if (pos < 0) return (int)-pos;
+        if (t.kind == 1u) rc = ampk_gemm_f32_4x4_tile(m, t.w, t.bias, t.x, t.y, t.rows, 0u, t.outs, t.dim, t.floor);
+        else if (t.kind == 3u) ampk_dot_f32_mt(t.w, t.x, t.rows, t.dim, t.y[0]);
+        else if (t.kind == 2u) for (uint32_t k = 0u; k < t.rows && rc == AMPK_OK; k++) rc = ampk_store_kv_row(m, t.x[k], (uint8_t *)t.y[k], t.dim, t.outs);
+        if (rc != AMPK_OK) return rc;
+    }
+    return AMPK_OK;
+}
+RUN_MINSIZE static int speech_program(const ampk_model *m, uint32_t first, uint32_t count, int vad) {
+    const uint8_t *kv = m->role_ptr[AMPK_ROLE_ENCODER_KV];
+    speech_ctx c = {.m = m, .arena = (float *)(void *)m->r2_static, .an = (int64_t)(ampk_le64(m->memplan_sec + AMPK_MP_REGION) / 4u),
+                    .weights = (const float *)(const void *)m->weights_base, .wn = (int64_t)(m->weights_size / 4u)};
+    c.op.kv = kv ? (int64_t)(kv - m->r2_static) : -1;
+    c.op.kv_size = m->role_size[AMPK_ROLE_ENCODER_KV];
+    for (uint32_t i = 0u; i < count; i++) {
+        c.op.phase = 0u;
+        do {
+            int rc = (int)ampk_speech_next(&c.op, sizeof(c.op), m->pi.meta, m->plan_sec, m->memplan_sec, m->tensors_sec,
+                                           c.arena, c.an, c.weights, c.wn, (int64_t)first + i, vad);
+            if (rc == AMPK_OK && c.op.mode == 3u) {
+                ampk_op_rec r; ampk_decode_op_rec(ampk_plan_ops_base(m) + 64ull * (first + i), &r); rc = ampk_exec_encoder_common_op(m, &r);
+            } else if (rc == AMPK_OK) rc = (c.op.mode == 2u) ? ampk_run_par(m, c.op.items, speech_worker, &c) : speech_worker(&c, 0u, 0u, c.op.items);
+            if (rc != AMPK_OK) return rc;
+        } while (c.op.phase == 1u);
+    }
+    return AMPK_OK;
+}
+RUN_MINSIZE int ampk_exec_audio_encode(ampk_model *m) { return speech_program(m, m->audio_first_op, m->audio_op_count, 0); }
+RUN_MINSIZE int ampk_exec_vad_step(ampk_model *m) { return speech_program(m, m->vad_first_op, m->vad_op_count, 1); }
+RUN_MINSIZE int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n) {
+    const uint8_t *kv = m->role_ptr[AMPK_ROLE_ENCODER_KV]; uint32_t src = ampk_meta32(&m->pi, AMPK_M_T_SRC), dim = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM);
+    uint64_t row = (ampk_meta32(&m->pi, AMPK_M_KV_FORMAT) == AMPK_DT_F16) ? 2ull * dim : 34ull * (dim / 32u);
+    uint64_t head = src * row, side = ampk_meta32(&m->pi, AMPK_M_KV_HEADS) * head;
+    return kv ? ampk_op_kv_attn(m, v, kv, 2u * side, side, head, row, layer, scale, 0u, n, 0, src) : AMPK_ERR_BACKEND;
+}
 #endif
 #if !defined(AMPK_VISION_STRONG)
 AMPK_WEAK int ampk_exec_image_embed(ampk_model *m, const uint8_t *rgb, size_t l, int32_t w, int32_t h, int32_t s, const float **oe, int32_t *od, ampk_err *e) { (void)m; (void)rgb; (void)l; (void)w; (void)h; (void)s; (void)oe; (void)od; return run_fail(e, RUN_NO_VISION); }

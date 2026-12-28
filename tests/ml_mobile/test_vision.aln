@@ -665,7 +665,7 @@
         "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
             "ext/ml_mobile/ampk_run.c"
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
-        "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
+        "ext/ml_mobile/ampk_metal_meta.c"))
 
 ;; The DotProd, I8MM and FP-environment objects every hosted build links, compiled with cc, opt and extra flags:
 ;; (dp i8 fenv) or nil after printing the compiler error.
@@ -808,12 +808,6 @@
 (def- build-hosted-e2e ((cc str) (opt str) (rt-obj str) (dir str) (tag str)) -> (pair bool str) (!io !fs-ro !exec)
   (build-hosted cc opt nil nil rt-obj dir tag))
 
-;; Hosted runtime sources of the standalone vision profile: text, full attention and vision (no speech or Whisper).
-(def- vision-c-srcs ((xs (list str))) -> (list str)
-  (cond ((null xs) nil)
-        ((s/contains (car xs) "ampk_whisper") (vision-c-srcs (cdr xs)))
-        (t (cons (car xs) (vision-c-srcs (cdr xs))))))
-
 ;; Compile each source to an object with precomputed `flags` and -DAMPK_VISION_STRONG=1 alone: objects or nil.
 (def- vision-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str))) -> (? (list str))
     (!io !fs-ro !exec)
@@ -824,16 +818,14 @@
       (if (fx= (at c 0) 0) (vision-objs cc flags (cdr srcs) dir tag (cons o acc)) (progn (print-err (cat
           "[FAIL] vision archive compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
 
-;; Build pure-Alien rt_vision_e2e against a static archive whose ampk_run.o defines AMPK_VISION_STRONG=1 alone (no
-;; AMPK_SPEECH_STRONG): the standalone vision archive (no speech or Whisper objects) or, with-speech, the whole runtime
-;; archived, where only the absence of a weak ampk_full_attn lets archive extraction pull the shared attention: (ok .
-;; path).
+;; Link the vision harness to the standalone vision or full runtime archive and check archive extraction.
 (def- build-vision-archive ((cc str) (arb str) (rt-obj str) (dir str) (tag str) (with-speech bool)) -> (pair bool str)
     (!io !fs-ro !exec)
   (let* ((lib (cat dir (cat "/libampk_" (cat tag ".a"))))
          (bin (cat dir (cat "/vision_" tag)))
          (flags (append (tc/base-flags) (cons "-O2" (tc/host-isa nil))))
-         (objs (vision-objs cc flags (if with-speech (hosted-c-srcs) (vision-c-srcs (hosted-c-srcs))) dir tag nil))
+         (objs (vision-objs cc (if with-speech (cons "-DAMPK_SPEECH_STRONG=1" flags) flags)
+                            (hosted-c-srcs) dir tag nil))
          (aux (if (null objs) nil (aux-objs cc "-O2" nil dir tag)))
          (a (if (or (null objs) (null aux))
               (vec 1 "" "compile failed")
@@ -1148,7 +1140,7 @@
                             "ext/ml_mobile/ampk_ops_vision.c"
                             "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
                             "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
-                            "ext/ml_mobile/ampk_whisper.c" (input-of "a64-bridge")))
+                            (input-of "a64-bridge")))
                 (e10r (if (fx= (at c2b 0) 0)
                         (tc/build-e10-leaves-pfx "aarch64-none" "shipping" dir "via64_") (cons c2b nil)))
                 (c3 (if (fx= (at (car e10r) 0) 0)
@@ -1233,7 +1225,6 @@
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Oz" "-DAMPK_VISION_STRONG=1"))) dir "wv_"
                       nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_full_attn.c" (list "-O2"))) dir "wf_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_whisper.c" (list "-Oz"))) dir "wf_" nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_vision.c" (list "-Oz"))) dir "wf_" nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_wasi.c" (list "-Oz" "-DAMPK_WASI"))) dir "ww_" nil))))
     (if (all-objs-p rs) (car-objs rs nil) nil)))
@@ -1268,10 +1259,10 @@
              (bo (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
              (run-f (car (at-l os 2))) (run-v (car (at-l os 3)))
              (ao (at-l os 4))
-             (so (append (cons (tc/wt-obj "whisper" "wasm32-none" dir) (at-l os 5)) (list (nth 4 e10))))
-             (vo (append (at-l os 6) e-vi)) (wo (at-l os 7))
-             (full (append bo (append ao (append so vo))))
-             (rel-full (append ro (append ao (append so vo))))
+             (so (list (tc/wt-obj "whisper" "wasm32-none" dir) (nth 4 e10)))
+             (vo (append (at-l os 5) e-vi)) (wo (at-l os 6))
+             (full (append (swap-run bo run-f) (append ao (append so vo))))
+             (rel-full (append (swap-run ro run-f) (append ao (append so vo))))
              (vis-s (append bo (append ao vo)))
              (vis-r (append ro (append ao vo)))
              (wasi-ex (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8"))

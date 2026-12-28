@@ -136,7 +136,7 @@
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
           "ext/ml_mobile/ampk_ops_vision.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
-          "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c")))
+          "ext/ml_mobile/ampk_metal_meta.c")))
 
 ;; The ml_mobile rt_runtime_state C sources (includes the pool-audit callback table and its Typed Alien-S leaves).
 (def- mlm-rt-state-srcs ((wd str)) -> (list str)
@@ -197,7 +197,8 @@
        (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                      "--src" src "--visibility" "hidden" "--out" (sh/path-join wd out-name))
                (if (equal qdef "") nil (list "--quoted-def" qdef))
-               (cond ((or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
+               (cond ((equal (sh/basename src) "ampk_whisper_s.als") (list "--optimize-size" "--allow-fp-simd"))
+                     ((or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
                           (equal (sh/basename src) "ampk_xxh64_e11_s.als")) (list "--optimize-size")) (t nil)))
        nil nil 300))
 
@@ -865,7 +866,7 @@
                                                      (sh/path-join wd "mlm_host_e3_native.o")
                                                      (sh/path-join wd "mlm_ampk_ffi_state_s.o")
                                                      (sh/path-join wd "mlm_tok_native.o")
-                                                     (sh/path-join wd "mlm_whisper_native.o")
+                                                     (sh/path-join wd "mlm_ampk_whisper_s.o")
                                                      (sh/path-join wd "mlm_xxh64_native.o")
                                                      (sh/path-join wd "mlm_ampk_run_s.o")
                                                      (sh/path-join wd (cat "mlm_" stem ".o")) (art wd t0 "ampk_fenv.o")
@@ -979,9 +980,9 @@
                                (cons (mlm-fs-leaf-spec wd "ml_mobile tok_native.o build"
                                                        "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src"
                                                        "mlm_tok_native.o")
-                               (cons (mlm-fs-leaf-spec wd "ml_mobile whisper_native.o build"
-                                                       "lib/ml_mobile_mods/ml_mobile_whisper_native.aln" "xa-mlm-whisper-e9-src"
-                                                       "mlm_whisper_native.o")
+                               (cons (mlm-fs-leaf-spec wd "ml_mobile ampk_whisper_s.o build"
+                                                       "ext/ml_mobile/ampk_whisper_s.als" ""
+                                                       "mlm_ampk_whisper_s.o")
                                (mlm-rt-specs wd (mlm-rt-rows)
                                (append (list (mlm-fenv-hostile-spec wd)
                                              (mlm-counters-job wd)

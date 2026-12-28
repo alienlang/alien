@@ -2638,8 +2638,8 @@ MLM_ISA_I8MM := -mcpu=generic -march=armv8.2-a+dotprod+i8mm
 endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
 MLM_UNITS := ampk_tier_neon ampk_tier_wasm ampk_tier_wasm_relaxed ampk_ops_text ampk_ops_full_attn ampk_ops_vision
-# The cold scalar/dispatch, validation, open, pool, state, sampler, tokenizer and Whisper units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_tiers ampk_cpu ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_tok ampk_pool ampk_open ampk_wasm ampk_wasi ampk_metal_meta ampk_whisper
+# The cold scalar/dispatch, validation, open, pool, state, sampler and tokenizer units, built for size (Section 7.1).
+MLM_COLD_UNITS := ampk_tiers ampk_cpu ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_tok ampk_pool ampk_open ampk_wasm ampk_wasi ampk_metal_meta
 # Match the freestanding leaves: cold C adapters return status codes and do not need asynchronous stack traces.
 MLM_COLD_FLAGS := -Oz -fno-asynchronous-unwind-tables
 MLM_TEST_JOBS ?= 4
@@ -2694,10 +2694,10 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) \
 	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) $(MLM_DIR)/ampk_math_e10_s.als \
 	$(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_DIR)/ampk_run_s.als $(MLM_DIR)/ampk_scalar_s.als $(MLM_DIR)/ampk_tier_scalar_s.als \
-	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_ops_speech_s.als \
+	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_whisper_s.als \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
 	$(MLM_FP_QUOTED:%=$(MLM_LEAF_DIR)ml_mobile_%_native.aln) $(MLM_DIR)/ampk_xxh64_e11_s.als \
-	$(MLM_LEAF_DIR)ml_mobile_tok_native.aln $(MLM_LEAF_DIR)ml_mobile_whisper_native.aln \
+	$(MLM_LEAF_DIR)ml_mobile_tok_native.aln \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
@@ -2723,6 +2723,8 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_sample_s.als --out-obj $(MLM_BUILD)/sample_e10_native.o
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_math_e10_s.als --out-obj $(MLM_BUILD)/math_e10_native.o
+	build/alien --alien-s --allow-fp-simd --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_whisper_s.als --out-obj $(MLM_BUILD)/ampk_whisper_s.o
 	for u in $(MLM_FP_QUOTED); do \
 		build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_LEAF_DIR)ml_mobile_$${u}_native.aln \
@@ -2733,7 +2735,6 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_ffi_state.aln $(MLM_WT_TARGET) $(MLM_BUILD)/ampk_ffi_state_s.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	$(call MLM_WT_BUILD,tok,e9)
-	$(call MLM_WT_BUILD,whisper,e9)
 	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_xxh64_e11_s.als \
 		--out-obj $(MLM_BUILD)/xxh64_native.o
@@ -2747,7 +2748,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(MLM_BUILD)/ampk_plan_s.o $(MLM_BUILD)/ampk_run_s.o $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o \
 		$(MLM_BUILD)/ampk_ffi_state_s.o \
 		$(MLM_FP_LEAVES:%=$(MLM_BUILD)/%_e10_native.o) \
-		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/whisper_native.o $(MLM_BUILD)/xxh64_native.o
+		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/ampk_whisper_s.o $(MLM_BUILD)/xxh64_native.o
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
 # (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits, container). MLM_TEST_ARGS=--fast

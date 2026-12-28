@@ -1,4 +1,4 @@
-;;; Shipping integer leaf object audits and Whisper/tokenizer C-ABI differential probes.
+;;; Shipping leaf object audits and Whisper/tokenizer C-ABI differential probes.
 (module mlm_wt
   (import sh :as sh)
   (import str :as s)
@@ -117,11 +117,11 @@
   (def- audit-wasm-opcode-canary ((clang str) (objdump str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
     (if (fx= (len clang) 0)
       (skip "Wasm32 i32.trunc_sat_f32_s negative canary: clang not found")
-      (let* ((src (cat dir "/w32_canary.c"))
-             (obj (cat dir "/w32_canary.o"))
-             (_ (write-file src "int ampk_w32_canary(float x) { return (int)x; }\n"))
+      (let* ((obj (cat dir "/w32_canary.o"))
              (cc (sh/exec-cmd (list clang "--target=wasm32-unknown-unknown" "-mnontrapping-fptoint"
-                                    "-O2" "-c" src "-o" obj) "")))
+                                    "-x" "assembler" "-c" "-" "-o" obj)
+                              (cat ".text\nampk_w32_canary:\n  .functype ampk_w32_canary (f32) -> (i32)\n"
+                                   "  local.get 0\n  i32.trunc_sat_f32_s\n  end_function\n"))))
         (if (fx!= (at cc 0) 0)
           (fail (cat "Wasm32 negative canary compile failed: " (at cc 2)))
           (let* ((dr (sh/exec-cmd (list objdump "-d" obj) "")))
@@ -138,15 +138,14 @@
       (if (fx= (at r 0) 0) (at r 1)
         (error (cat (string-join args " ") ": " (at r 1) (at r 2))))))
 
-  ;; Compile all three adapters with warnings as errors. Only the first two need the SIMD link probe.
+  ;; Compile the run and tokenizer adapters with warnings as errors. Only the tokenizer needs the dead-strip link probe.
   (def- wrappers ((cc str) (flags (list str)) (prefix str)) -> (list str) (!io !exec)
     (let* ((cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-O2" "-Wall" "-Wextra" "-Werror"
                              "-ffp-contract=off" "-c") flags))
-           (tok (cat prefix "-tok.o")) (wh (cat prefix "-whisper.o")))
+           (tok (cat prefix "-tok.o")))
       (checked (append cmd (list "ext/ml_mobile/ampk_run.c" "-o" (cat prefix "-run.o"))))
       (checked (append cmd (list "ext/ml_mobile/ampk_tok.c" "-o" tok)))
-      (checked (append cmd (list "ext/ml_mobile/ampk_whisper.c" "-o" wh)))
-      (list tok wh)))
+      (list tok)))
 
   ;; Build Mach-O ampk_view_s.o providing Lean-verified ampk_view_piece for arm64 or x86_64 dead-strip links.
   (def- macho-view-obj ((dir str) (x bool)) -> str (!io !exec)
@@ -162,8 +161,8 @@
                 "--out-obj" out)))
       out))
 
-  ;; Use the actual shipping C adapters and exported entry points in the dead-strip link; on arm64 also link the
-  ;; stacked E10 math leaf and export _ampk_exec_logit_rules (Darwin-arm64 is the supported macOS libampk.a host).
+  ;; Use the actual shipping tokenizer adapter and its exports in the dead-strip link, with the hidden Whisper entry
+  ;; points as extra roots; on arm64 also link the stacked E10 math leaf.
   (def- macho ((cc str) (ld str) (nm str) (dir str) (arch str)) -> i64 (!io !exec !fs-ro)
     (let* ((x (equal arch "x86_64")) (prefix (cat dir "/" arch)) (out (cat prefix ".dylib"))
            (flags (list (cat "--target=" arch "-apple-macos14") "-ffreestanding" "-fno-stack-protector"))
@@ -177,18 +176,16 @@
                                     "ext/ml_mobile/ampk_math_e10_s.als"
                                     "--out-obj" mp))
                      (list mp))))
-           (xexp (if x nil
-                   (list "-exported_symbol" "_ampk_exec_logit_rules"
-                         "-U" "_bzero" "-U" "_memcpy" "-U" "_ampk_expdiff_row_f32")))
+           (xexp (if x nil (list "-U" "_bzero" "-U" "_memcpy")))
            ;; Use macOS 14 chained fixups even on older LLD; lazy stubs otherwise need libSystem's dyld_stub_binder.
            (cmd (append (list ld "-arch" arch "-platform_version" "macos" "14.0" "14.0" "-dylib" "-dead_strip"
                               "-fixup_chains" "-exported_symbol" "_ampk_tokenize" "-exported_symbol" "_ampk_token_bytes"
-                              "-exported_symbol" "_ampk_whisper_grammar_state")
+                              "-u" "_ampk_whisper_grammar_state" "-u" "_ampk_exec_logit_rules")
                         xexp (list "-o" out wh tok vobj) mobj)))
       (checked (append cmd objs))
       (let ((symbols (checked (list nm out))))
         (if (and (s/contains symbols "_ampk_tokenize") (s/contains symbols "_ampk_whisper_grammar_state")
-                 (or x (s/contains symbols "_ampk_exec_logit_rules"))
+                 (s/contains symbols "_ampk_exec_logit_rules")
                  (or (not x) (and (tc/obj-symtab-hidden-ok-p (read-file tok) t t)
                                   (tc/obj-symtab-hidden-ok-p (read-file wh) t t))))
           (pass (cat "Whisper + tokenizer Mach-O " arch (if x " standalone -dead_strip" " stacked +math -dead_strip")))
@@ -221,7 +218,9 @@
                              "vad" "vad_end" "vad_reset" "vocab")))
         ((equal tag "xxh64") (list (cat p "final") (cat p "init") (cat p "update")))
         ((equal tag "tok") (list (cat p "build_vocab_idx") (cat p "token_span") (cat p "tokenize") (cat p "validate")))
-        (t (list (cat p "grammar_run") (cat p "logit_prep") (cat p "meta_phase1") (cat p "meta_phase2"))))))
+        (t (let ((w (cat (if apple "_" "") "ampk_whisper_")))
+             (append (if (equal tag "whisper") (list (cat (if apple "_" "") "ampk_exec_logit_rules")) nil)
+                     (list (cat w "grammar_accept") (cat w "grammar_state") (cat w "grammar_step") (cat w "meta_check"))))))))
 
   ;; -g counts hidden globals too: visibility alone does not prevent a static link collision.
   (def- check-names ((nm str) (obj str) (tag str) (apple bool)) -> bool (!io !exec)
@@ -245,12 +244,14 @@
 
   ;; Positive and negative visibility canaries on arm64 and x86_64 Mach-O objects.
   (def- macho-vis-canary-one ((cc str) (nm str) (dir str) (arch str)) -> bool (!io !fs !exec)
-    (let* ((src (cat dir "/vis_" arch ".c")) (hid (cat dir "/vis_" arch "_hid.o"))
+    (let* ((hid (cat dir "/vis_" arch "_hid.o"))
            (pub (cat dir "/vis_" arch "_pub.o")) (tgt (cat "--target=" arch "-apple-macos14"))
            (want (list "_ampk_vis_canary")))
-      (write-file src "int ampk_vis_canary(void) { return 0; }\n")
-      (checked (list cc tgt "-ffreestanding" "-O2" "-fvisibility=hidden" "-c" src "-o" hid))
-      (checked (list cc tgt "-ffreestanding" "-O2" "-c" src "-o" pub))
+      (let* ((prefix ".text\n.globl _ampk_vis_canary\n") (body "_ampk_vis_canary:\n  ret\n")
+             (cmd (list cc tgt "-x" "assembler" "-c" "-" "-o"))
+             (a (sh/exec-cmd (append cmd (list hid)) (cat prefix ".private_extern _ampk_vis_canary\n" body)))
+             (b (sh/exec-cmd (append cmd (list pub)) (cat prefix body))))
+        (if (or (fx!= (at a 0) 0) (fx!= (at b 0) 0)) (error (cat (at a 2) (at b 2))) nil))
       (and (check-macho-private-ext nm hid want) (not (check-macho-private-ext nm pub want)))))
 
   ;; Verify non-hidden Mach-O objects are rejected for both arm64 and x86_64.
@@ -283,58 +284,169 @@
             (pass "Mach-O x86_64 WT leaf archive: _ampk_ prefix accepted and ampk_ rejected")
             (fail "Mach-O x86_64 WT leaf archive prefix audit"))))))
 
+  ;; Build the native bridge once for the oracle, shipping, sanitizer and archive links.
+  (def- native-bridge ((src str) (out str)) -> str !exec
+    (checked (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname src) "-O2" "--strict-types"
+                   "--verify-ir" "--caps" "ffi,io" "--target" (tc/host-alien-target) "--file" src "--out-obj" out))
+    out)
+
   ;; Check the actual Makefile archive and pull in the tokenizer through its public API.
-  (def- archive ((cc str) (nm str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((lib (cat dir "/libampk.a")) (src (cat dir "/collision.c")) (exe (cat dir "/collision"))
+  (def- archive ((cc str) (nm str) (dir str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((lib (cat dir "/libampk.a")) (exe (cat dir "/collision"))
            (os (car (tc/host-os-arch))) (apple (apple-os-p os)))
-      (if (not (sh/exists-p lib)) (skip "Whisper + tokenizer: shipped library unavailable")
+      (if (or (equal obj "") (not (sh/exists-p lib))) (skip "Whisper + tokenizer: shipped library or native bridge unavailable")
         (let ((lines (s/split-lines (s/trim (checked (list nm "-Agj" "--defined-only" lib))))))
-          (write-file src (cat "#include \"ampk.h\"\nint tok_emit(int x) { return x + 1; }\n"
-                               "int main(void) { return tok_emit(41)!=42 || "
-                               "ampk_token_bytes(NULL,0,NULL,NULL)!=AMPK_ERR_ARG; }\n"))
-          (checked (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" src lib "-o" exe))
+          (checked (list cc obj lib "-lm" "-o" exe))
           (checked (list exe))
           (if (and (pairp lines) (archive-lines lines (archive-sym-prefix os))
                    (check-names nm (cat dir "/xxh64_native.o") "xxh64" apple)
                    (check-names nm (cat dir "/ampk_run_s.o") "run" apple)
                    (check-names nm (cat dir "/tok_native.o") "tok" apple)
-                   (check-names nm (cat dir "/whisper_native.o") "whisper" apple))
+                   (check-names nm (cat dir "/ampk_whisper_s.o") "whisper" apple))
             (pass "Whisper + tokenizer: libampk.a namespace and tok_emit static link")
             (fail "unexpected shipped globals"))))))
 
   ;; Accept only internal calls emitted by the integer leaf builders.
-  (def- relocs-ok ((ls (list str)) (tgt str)) -> bool
+  (def- relocs-ok ((ls (list str)) (tgt str) (stack bool)) -> bool
     (if (null ls) t
       (let ((ln (s/trim (car ls))))
         (and (or (not (s/starts-with ln "0x"))
-                 (and (equal tgt "aarch64-apple-none")
-                      (or (s/contains ln "ARM64_RELOC_BRANCH26 0 l_xa_")
-                          (s/ends-with ln "ARM64_RELOC_BRANCH26 0 _ampk_whisper_e9_grammar_run")))
-                 (and (equal tgt "wasm32-none") (s/contains ln "R_WASM_FUNCTION_INDEX_LEB ")))
-             (relocs-ok (cdr ls) tgt)))))
+                 (and (equal tgt "aarch64-apple-none") (s/contains ln "ARM64_RELOC_BRANCH26 0 l_xa_"))
+                 (and (equal tgt "wasm32-none") (s/contains ln "R_WASM_FUNCTION_INDEX_LEB "))
+                 (and stack (s/ends-with ln " R_WASM_GLOBAL_INDEX_LEB __stack_pointer")))
+             (relocs-ok (cdr ls) tgt stack)))))
 
-  ;; Feed the full instruction stream, not just mnemonics, to the shared exact-byte-coverage audit.
-  (def- scalar-ok ((od str) (obj str) (x bool) (size i64)) -> bool (!io !exec)
-    (let ((dump (checked (list od "-d" "--disassemble-zeroes" obj))))
-      (tc/disasm-audit-ok-p (s/split-lines dump) x 0 size)))
+  ;; Mach-O's x86 wrapper drops the local handler symbol. Require the same terminal instruction
+  ;; as the already-audited ELF twin. Its offset must agree with the full decoded text size.
+  (def- x64-macho-handler ((ls (list str)) (last str) (prev str)) -> str
+    (if (null ls)
+      (if (and (s/contains last "\tud2") (s/contains prev "\tjmp\t")) last "")
+      (let ((ln (car ls)))
+        (if (s/contains ln "\t") (x64-macho-handler (cdr ls) ln last)
+          (x64-macho-handler (cdr ls) last prev)))))
+
+  ;; Only admit the backend's shared bounds handler and Mach-O ARM64 call-then-trap sequence.
+  ;; Every other trap survives normalization and is rejected by the scalar allowlist.
+  (def- guard-lines ((ls (list str)) (prev str) (macho-tail str) (acc (list str))) -> (list str)
+    (if (null ls) (reverse acc)
+      (let* ((ln (car ls))
+             (handler (or (s/ends-with prev "<rt_prim_oob>:") (s/ends-with prev "<l_xa_0>:")))
+             (xok (and (s/ends-with ln "\tud2") (or handler (equal ln macho-tail))))
+             (aok (or (and handler (s/ends-with ln "\tbrk\t#0x1"))
+                      (and (s/ends-with prev "ARM64_RELOC_BRANCH26\tl_xa_0")
+                           (s/ends-with ln "\tbrk\t#0"))))
+             (out (cond (xok (s/replace-all ln "\tud2" "\tretq"))
+                        (aok (s/replace-all (s/replace-all ln "\tbrk\t#0x1" "\tret") "\tbrk\t#0" "\tret"))
+                        (t ln))))
+        (guard-lines (cdr ls) ln macho-tail
+                     (if (s/contains ln "ARM64_RELOC_BRANCH26") acc (cons out acc))))))
+
+  ;; Preserve the byte coverage of every decoded instruction.
+  (def- scalar-ok ((od str) (obj str) (x bool) (size i64) (trap bool) (twin str)) -> bool (!io !exec)
+    (let* ((ls (s/split-lines (checked (list od (if trap "-dr" "-d") "--disassemble-zeroes" obj))))
+           (tail (if (equal twin "") "" (x64-macho-handler ls "" ""))))
+      (and (or (equal twin "")
+               (let* ((elf (s/split-lines (checked (list od "-d" "--disassemble-zeroes" twin))))
+                      (last (x64-macho-handler elf "" ""))
+                      (a (s/split-char (s/trim tail) 58)) (b (s/split-char (s/trim last) 58)))
+                 (and (not (equal tail "")) (not (equal last "")) (equal (car a) (car b)))))
+           (tc/disasm-audit-ok-p (if trap (guard-lines ls "" tail nil) ls) x 0 size))))
+
+  ;; True when no instruction starts with one of the trap mnemonics; "int" covers int3 and int $n.
+  (def- trap-free-p ((dis str) (traps (list str))) -> bool
+    (or (null traps) (and (not (s/contains dis (cat "\t" (car traps)))) (trap-free-p dis (cdr traps)))))
+
+  ;; Use the same bounds-handler recognizer on the FP object, without requiring integer-only opcodes.
+  (def- native-traps-ok ((od str) (obj str) (twin str)) -> bool (!fs-ro !exec)
+    (let* ((ls (s/split-lines (checked (list od "-dr" "--disassemble-zeroes" obj))))
+           (tail (if (equal twin "") "" (x64-macho-handler ls "" "")))
+           (normalized (string-join (guard-lines ls "" tail nil) "\n")))
+      (and (or (equal twin "")
+               (and (not (equal tail ""))
+                    (let ((elf (x64-macho-handler
+                             (s/split-lines (checked (list od "-d" "--disassemble-zeroes" twin))) "" "")))
+                      (and (not (equal elf ""))
+                           (equal (car (s/split-char (s/trim tail) 58))
+                                  (car (s/split-char (s/trim elf) 58)))))))
+           (trap-free-p normalized (list "ud2" "int" "hlt" "udf" "brk")))))
+
+  ;; Overwrite the first entry of a copy of the actual FP object, keeping its real guard intact.
+  (def- patched-traps-ok ((oc str) (od str) (dir str) (target str) (insn str)) -> bool (!fs !fs-ro !exec)
+    (let* ((obj (cat dir "/whisper-" target ".o")) (raw (cat dir "/" target "-text"))
+           (mutant (cat dir "/" target "-trap.o"))
+           (_extract (checked (list oc "--dump-section" (cat ".text=" raw) obj)))
+           (code (read-file raw)))
+      (write-file raw (cat insn (sub code (len insn) (len code))))
+      (checked (list oc "--update-section" (cat ".text=" raw) obj mutant))
+      (native-traps-ok od mutant "")))
+
+  ;; Reject each planted (name target trap nop). A nop of the same length must pass, so only the trap can fail the audit.
+  (def- shipped-trap-canaries ((oc str) (od str) (dir str) (xs (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null xs) 0
+      (let* ((x (car xs)) (tgt (nth 1 x)) (what (cat (car x) " in shipped Whisper " tgt)))
+        (fx+ (cond
+               ((not (patched-traps-ok oc od dir tgt (nth 3 x))) (fail (cat "trap audit rejected the nop control for " what)))
+               ((patched-traps-ok oc od dir tgt (nth 2 x)) (fail (cat "trap audit accepted planted " what)))
+               (t (pass (cat "trap audit rejected planted " what))))
+             (shipped-trap-canaries oc od dir (cdr xs))))))
+
+  ;; Trap encodings, with the equally long nop that replaces each one in its control.
+  (def- planted-traps () -> (list (list str))
+    (let ((nop (bytes-byte 144)) (x "x86-64-none") (a "aarch64-none"))
+      (list (list "ud2" x (cat (bytes-byte 15) (bytes-byte 11)) (cat nop nop))
+            (list "int3" x (bytes-byte 204) nop)
+            (list "hlt" x (bytes-byte 244) nop)
+            (list "udf #0" a (bytes-u32 0) (bytes-u32 3573751839))
+            (list "brk #0" a (bytes-u32 3558866944) (bytes-u32 3573751839)))))
+
+  ;; Count the Wasm32 traps of a disassembly. Address guards and unreachable ends are both included.
+  (def- wasm-traps ((dis str)) -> i64 (fx- (len (s/split-str dis "\tunreachable")) 1))
+
+  ;; The shipped FP Whisper object has exactly this many unreachable instructions. Lower it when guards are removed.
+  (def- wasm-trap-cap () -> i64 77)
+
+  ;; A missing count means the disassembly was not decoded, so it fails as well.
+  (def- wasm-traps-ok ((dis str)) -> bool
+    (let ((n (wasm-traps dis))) (and (fx> n 0) (fx<= n (wasm-trap-cap)))))
+
+  ;; One more unreachable than the shipped object has must exceed the cap.
+  (def- wasm-trap-canary ((od str) (dir str)) -> i64 (!io !exec)
+    (let ((dis (checked (list od "-d" (cat dir "/whisper-wasm32-none.o")))))
+      (if (and (wasm-traps-ok dis) (not (wasm-traps-ok (cat dis "\n 0: 00 \tunreachable\n"))))
+        (pass (cat "trap audit rejected an extra unreachable in shipped Whisper wasm32-none: cap=" (str (wasm-trap-cap))))
+        (fail "trap audit accepted an extra unreachable in shipped Whisper wasm32-none"))))
+
+  ;; build-whisper must pass the iOS deployment target. The compiler's own default is newer.
+  (def- ios-minos ((ro str) (dir str) (xs (list (pair str str)))) -> i64 (!io !fs-ro !exec)
+    (if (null xs) 0
+      (let* ((tgt (car (car xs))) (obj (cat dir "/whisper-" tgt ".o"))
+             (r (tc/build-whisper "ext/ml_mobile/ampk_whisper_s.als" tgt obj t))
+             (info (if (fx= (at r 0) 0) (s/split-ws (checked (list ro "--macho-version-min" obj)))
+                     (error (cat (at r 1) (at r 2)))))
+             (ok (s/contains (string-join info " ") (cat " Platform: " (cdr (car xs)) " Version: 15.0 "))))
+        (fx+ (if ok (pass (cat "build-whisper " tgt ": minos 15.0")) (fail (cat "build-whisper " tgt ": minos is not 15.0")))
+             (ios-minos ro dir (cdr xs))))))
 
   ;; Each canary is a separate one-instruction object. A broken disassembler must also fail the positive control.
-  (def- canary ((cc str) (od str) (sz str) (dir str) (x bool) (insn str) (want bool)) -> bool (!io !exec !fs-ro)
+  (def- canary ((cc str) (od str) (sz str) (dir str) (x bool) (insn str) (trap bool) (want bool)) -> bool (!io !exec !fs-ro)
     (let* ((obj (cat dir "/instruction.o")) (target (if x "x86_64-none-elf" "aarch64-none-elf"))
            (cmd (list cc (cat "--target=" target) "-c" "-x" "assembler" "-" "-o" obj))
            (r (sh/exec-cmd cmd (cat ".text\n" insn "\n"))))
       (if (fx!= (at r 0) 0) (error (at r 2))
-        (let ((n (llvm-text-bytes sz obj))) (and (fx> n 0) (equal want (scalar-ok od obj x n)))))))
+        (let ((n (llvm-text-bytes sz obj))) (and (fx> n 0) (equal want (scalar-ok od obj x n trap "")))))))
 
   ;; Include vector add (scalar allowlisted mnemonic) as well as scalar FP and x86 packed integer operations.
   (def- canaries ((cc str) (od str) (sz str) (dir str)) -> i64 (!io !exec !fs-ro)
-    (if (and (canary cc od sz dir nil "add w0, w1, w0" t)
-             (canary cc od sz dir nil "add v0.4s, v1.4s, v0.4s" nil)
-             (canary cc od sz dir nil "fneg s0, s0" nil)
-             (canary cc od sz dir t "addl %eax, %ecx" t)
-             (canary cc od sz dir t "paddd %xmm1, %xmm0" nil)
-             (canary cc od sz dir t "fld1" nil))
-      (pass "scalar-integer disassembly: compiled ARM64 and x86-64 FP/SIMD canaries rejected")
+    (if (and (canary cc od sz dir nil "add w0, w1, w0" nil t)
+             (canary cc od sz dir nil "add v0.4s, v1.4s, v0.4s" nil nil)
+             (canary cc od sz dir nil "fneg s0, s0" nil nil)
+             (canary cc od sz dir t "addl %eax, %ecx" nil t)
+             (canary cc od sz dir t "paddd %xmm1, %xmm0" nil nil)
+             (canary cc od sz dir t "fld1" nil nil)
+             (canary cc od sz dir t "ud2" t nil)
+             (canary cc od sz dir nil "brk #0" t nil)
+             (canary cc od sz dir nil "brk #1" t nil))
+      (pass "scalar-integer disassembly: ARM64 and x86-64 FP/SIMD and unconditional brk/ud2 canaries rejected")
       (fail "scalar-integer disassembly controls")))
 
   ;; Wasm retains unreachable address guards; report rather than hide their count.
@@ -346,31 +458,55 @@
                    " cfg_fallback=" (str (cdr (cdr res)))))
         (fail (cat obj ": " (car res))))))
 
-  ;; Audit the same object used by the subsequent link, including the Intel macOS wrapper path.
-  (def- audit ((nm str) (od str) (ro str) (sz str) (dir str) (tag str) (tgt str)) -> i64 (!io !exec !fs-ro)
-    (let* ((obj (tc/wt-obj tag tgt dir)) (apple (s/contains tgt "apple")) (x (s/starts-with tgt "x86-64")))
+  ;; Audit the same object used by the subsequent link, including the Intel macOS wrapper path. Whisper's META, grammar
+  ;; and mask leaves pass the integer audit in an object of their own; the shipping one adds the FP scoring.
+  (def- audit ((nm str) (od str) (ro str) (sz str) (dir str) (tag str) (tgt str)) -> i64 (!io !exec !fs-ro !fs)
+    (let* ((int (equal tag "whisper-int"))
+           (obj (if int
+                  (let* ((src (cat dir "/whisper-int.als"))
+                         (out (cat dir "/whisper-int-" tgt ".o"))
+                         (built (tc/build-whisper src tgt out nil)))
+                    (if (fx= (at built 0) 0) out (error (cat (at built 1) (at built 2)))))
+                  (tc/wt-obj tag tgt dir)))
+           (fp (equal tag "whisper"))
+           (stack (and (or int fp) (equal tgt "wasm32-none")))
+           (undef (s/split-ws (s/trim (checked (list nm "-u" obj)))))
+           (apple (s/contains tgt "apple")) (x (s/starts-with tgt "x86-64")))
       (cond
         ((not (check-names nm obj tag apple)) (fail (cat "unexpected globals in " obj)))
-        ((not (equal (s/trim (checked (list nm "-u" obj))) "")) (fail (cat "undefined symbols in " obj)))
-        ((not (relocs-ok (s/split-lines (checked (list ro "-r" obj))) tgt)) (fail (cat "relocations in " obj)))
-        ((equal tgt "wasm32-none") (wasm-audit od obj tag))
+        ((not (or (null undef) (and stack (equal undef (list "U" "__stack_pointer")))))
+         (fail (cat "unexpected undefined symbols in " obj)))
+        ((not (relocs-ok (s/split-lines (checked (list ro "-r" obj))) tgt stack)) (fail (cat "relocations in " obj)))
+        ((and (equal tgt "wasm32-none") (not fp)) (wasm-audit od obj tag))
         ((and apple (not x) (not (macho-has-subsections obj))) (fail (cat "missing subsections in " obj)))
         ((and apple (not (check-macho-private-ext nm obj (exports tag t))))
          (fail (cat "Mach-O globals not private external in " obj)))
-        ((and (or (not apple) x) (not (tc/obj-symtab-hidden-ok-p (read-file obj) apple x)))
+        ((and (or (not apple) x) (not (equal tgt "wasm32-none")) (not (tc/obj-symtab-hidden-ok-p (read-file obj) apple x)))
          (fail (cat "bad symbol bindings: " obj)))
+        ((and fp (not (equal tgt "wasm32-none"))
+              (not (native-traps-ok od obj (if (and apple x) (cat dir "/whisper-x86-64-none.o") ""))))
+         (fail (cat "unexpected trap in shipped " obj)))
+        ((and fp stack)
+         (let* ((dis (checked (list od "-d" obj))) (n (str (wasm-traps dis))) (cap (str (wasm-trap-cap))))
+           (if (wasm-traps-ok dis)
+             (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " globals, FP/SIMD scoring, no undefined symbols, "
+                        "unreachable=" n " (cap " cap ")"))
+             (fail (cat obj ": unreachable=" n ", expected 1 to " cap)))))
+        (fp (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " globals, FP/SIMD scoring, no undefined symbols, "
+                       "no ud2/int3/hlt/udf/brk outside bounds guards")))
         ;; The model leaves follow pointers stored in ampk_model, so their null checks keep a trap.
         ((equal tag "run") (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " hidden globals, no undefined symbols")))
-        ((not (scalar-ok od obj x (llvm-text-bytes sz obj))) (fail (cat "non-scalar or incomplete: " obj)))
-        (t (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " globals, scalar integer only, no native traps"))))))
+        ((not (scalar-ok od obj x (llvm-text-bytes sz obj) int
+                         (if (and int apple x) (cat dir "/whisper-int-x86-64-none.o") ""))) (fail (cat "non-scalar or incomplete: " obj)))
+        (t (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " globals, scalar integer only, " (if (equal tag "whisper-int") "traps only on NULL or bounds" "no native traps")))))))
 
   ;; ELF, Mach-O (both architectures) and freestanding Wasm32.
-  (def- targets ((nm str) (od str) (ro str) (sz str) (dir str) (ts (list str))) -> i64 (!io !exec !fs-ro)
+  (def- targets ((nm str) (od str) (ro str) (sz str) (dir str) (ts (list str))) -> i64 (!io !exec !fs-ro !fs)
     (if (null ts) 0
-      (let* ((a (audit nm od ro sz dir "tok" (car ts))) (b (audit nm od ro sz dir "whisper" (car ts))))
-        (fx+ (fx+ a b) (fx+ (fx+ (audit nm od ro sz dir "xxh64" (car ts))
-                                 (if (equal (car ts) "x86-64-apple-darwin") 0 (audit nm od ro sz dir "run" (car ts))))
-                            (targets nm od ro sz dir (cdr ts)))))))
+      (let* ((a (audit nm od ro sz dir "tok" (car ts))) (b (audit nm od ro sz dir "whisper-int" (car ts))))
+        (fx+ (fx+ a (fx+ b (audit nm od ro sz dir "whisper" (car ts)))) (fx+ (audit nm od ro sz dir "xxh64" (car ts))
+             (fx+ (if (equal (car ts) "x86-64-apple-darwin") 0 (audit nm od ro sz dir "run" (car ts)))
+                  (targets nm od ro sz dir (cdr ts))))))))
 
   ;; Link each object separately and inspect the live function exports (linear memory is not a function).
   (def- wasm-link ((ld str) (node str) (dir str) (tag str)) -> i64 (!io !fs-ro !exec)
@@ -383,23 +519,33 @@
       (wasm-check node out js (string-join names ","))
       (pass (cat tag " Wasm32: " (str (len names)) " exports, no imports or memory.grow"))))
 
-  ;; Only the memory transport depends on Node. The same request/reply ABI is used by native stdio.
-  (def- wasm-io () -> str
-    (cat "const input=fs.readFileSync(process.argv[2]),mem=Buffer.from(e.memory.buffer),blocks=[];"
-         "for(let i=0;i<input.length;){let n=input.readUInt32LE(i);i+=4;"
-         "if(n<32||n>1048608||i+n>input.length)throw Error('bad frame');"
-         "input.copy(mem,e.request(),i,i+n);i+=n;let k=e.invoke(n),p=e.reply();"
-         "if(!k||p+k>mem.length)throw Error('bad reply');blocks.push(Buffer.from(mem.subarray(p,p+k)));}"
-         "fs.writeFileSync(process.argv[1]+'.bin',Buffer.concat(blocks));"))
+  ;; Run the C runtime and Alien bridge in disjoint regions of shared Wasm memory.
+  (def- wasm-replay ((node str) (runtime str) (bridge str) (input str)) -> str (!io !fs-ro !exec)
+    (if (fx!= 0 (tc/wasm-mem-grow-count (read-file runtime))) (error (cat "memory.grow: " runtime))
+      (checked (list node "-e"
+        (cat "const fs=require('fs'),memory=new WebAssembly.Memory({initial:2048,maximum:2048});"
+             "const load=(path,env)=>new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(path)),{env}).exports;"
+             "const runtime=load(process.argv[1],{memory});"
+             "const e=load(process.argv[2],{...runtime,memory,ampk_tokenize:(m,p,n,...tail)=>runtime.ampk_tokenize(m,p,Number(n),...tail)});"
+             "const input=fs.readFileSync(process.argv[3]),mem=Buffer.from(memory.buffer),blocks=[];"
+             "for(let i=0;i<input.length;){let n=input.readUInt32LE(i);i+=4;"
+             "if(n<32||n>1048608||i+n>input.length)throw Error('bad frame');"
+             "input.copy(mem,e.request(),i,i+n);i+=n;let k=e.invoke(n),p=e.reply();"
+             "if(!k||p+k>mem.length)throw Error('bad reply');blocks.push(Buffer.from(mem.subarray(p,p+k)));}"
+             "fs.writeFileSync(process.argv[1]+'.bin',Buffer.concat(blocks));") runtime bridge input))))
 
-  ;; Compile the same translation units for each arm. Dead-strip unrelated operators from the real expdiff helper.
-  (def- wasm-objs ((cmd (list str)) (srcs (list str)) (out str) (i i64)) -> (list str) (!io !exec)
+  ;; Materialize the exact C reference blob, with Git writing it directly to scratch.
+  (def- extract-c-blob ((git str) (oid str) (out str)) -> str !exec
+    (checked (list "/bin/sh" "-c" "exec \"$1\" cat-file blob \"$2\" > \"$3\"" "_" git oid out))
+    out)
+
+  ;; Compile every requested translation unit for a freestanding or hosted link.
+  (def- c-objs ((cmd (list str)) (srcs (list str)) (out str) (i i64)) -> (list str) (!io !exec)
     (if (null srcs) nil
-      (let ((obj (cat out (str i) ".o")))
+      (let ((obj (cat out "-unit" (str i) ".o")))
         (checked (append cmd (list "-c" (car srcs) "-o" obj)))
-        (cons obj (wasm-objs cmd (cdr srcs) out (fx+ i 1))))))
+        (cons obj (c-objs cmd (cdr srcs) out (fx+ i 1))))))
 
-  ;; Compile the shared Wave E10 binary32 math leaf needed by ampk_whisper.c and ampk_ops_text.c via ampk_math.h.
   (def- math-obj ((tgt str) (dir str)) -> str (!io !fs-ro !exec)
     (let* ((etgt (cond ((equal tgt "x86-64-linux") "x86-64-none")
                        ((equal tgt "aarch64-linux") "aarch64-none")
@@ -412,60 +558,112 @@
 
   ;; Isolate the two implementations so mutable state cannot leak between them.
   (def- arm ((cmd (list str)) (ld str) (node str) (dir str) (mode str) (ref bool)
-             (shared (list str)) (leaves (list str)))
+             (bridge str) (shared (list str)) (leaves (list str)) (old (list str)))
     -> str (!io !exec !fs-ro)
     (let* ((out (cat dir "/" mode (if ref "-base" "-shipping"))) (input (cat dir "/requests"))
-           (prefix (if ref (cat dir "/") "ext/ml_mobile/"))
-           (srcs (list (cat dir "/abi.c") (cat prefix "ampk_tok.c") (cat prefix "ampk_whisper.c")
-                       "ext/ml_mobile/ampk_ops_text.c"))
-           (objs (if ref shared (append shared leaves))))
+           (legacy (if ref (c-objs cmd old (cat out "-reference") 0) nil))
+           (srcs (cons "ext/ml_mobile/ampk_ops_text.c"
+                       (if ref nil (list "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_run.c"))))
+           (objs (append legacy (append shared leaves))))
       (if (equal mode "wasm32")
-        (let ((flags (list ld "--no-entry" "--gc-sections" "--strip-all" "-z" "stack-size=1048576"
-                           "--export=request" "--export=reply" "--export=invoke" "-o" out)))
-          (checked (append flags (wasm-objs cmd srcs out 0) objs))
-          (wasm-check node out (wasm-io) input))
+        (let ((flags (list ld "--no-entry" "--import-memory" "--global-base=67108864" "--gc-sections"
+                           "--strip-all" "-z" "stack-size=1048576" "-o" out
+                           "--export=hx_wasm_buffer" "--export=ampk_validate_tokenizer" "--export=ampk_tok_build_vocab_idx"
+                           "--export=ampk_token_bytes" "--export=ampk_tokenize" "--export=ampk_whisper_parse_meta"
+                           "--export=ampk_whisper_grammar_step" "--export=ampk_whisper_grammar_state"
+                           "--export=ampk_whisper_grammar_accept" "--export=ampk_exec_logit_rules")))
+          (checked (append flags (c-objs (if ref cmd (cons (car cmd) (cons "-DAMPK_SPEECH_STRONG=1" (cdr cmd)))) srcs out 0) objs))
+          (wasm-replay node out bridge input))
         (let ((gc (if (apple-os-p (car (tc/host-os-arch))) "-Wl,-dead_strip" "-Wl,--gc-sections")))
-          (checked (append cmd srcs objs (list gc "-o" out)))
+          (checked (append cmd (if ref nil (list "-DAMPK_SPEECH_STRONG=1")) srcs (cons bridge objs) (list gc "-lm" "-o" out)))
           (checked (list out input (cat out ".bin")))))
       (read-file (cat out ".bin"))))
 
-  ;; Compare every framed result, including masks and partial writes on failures, in Alien.
+  ;; Compare every framed result, including error text and partial writes on failures.
   (def- replay ((cc str) (ld str) (node str) (dir str) (mode str) (flags (list str))
-                (shared (list str)) (leaves (list str)) (ps (list wc/Probe))) -> i64 (!io !exec !fs-ro)
+                (bridge str) (shared (list str)) (leaves (list str)) (ref-leaves (list str))
+                (old (list str)) (ps (list wc/Probe))) -> i64 (!io !exec !fs-ro)
     (let* ((cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-ffp-contract=off" "-ffunction-sections") flags))
-           (a (arm cmd ld node dir mode t shared leaves)) (b (arm cmd ld node dir mode nil shared leaves))
+           (a (arm cmd ld node dir mode t bridge shared ref-leaves old))
+           (b (arm cmd ld node dir mode nil bridge shared leaves old))
            (n (wc/compare-replies ps a b 0 0)))
       (if (fx= n (len ps)) (pass (cat "Whisper + tokenizer " mode " DIFF_OK frames=" (str n)))
         (fail (cat mode " differential")))))
 
-  ;; Pin the exact pre-port blobs (including Lean-verified ampk_view_piece caller), never a moving branch.
-  (def- differential ((cc str) (ld (? str)) (node (? str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  ;; Build each reference leaf from its own pinned baseline source.
+  (def- ref-leaf ((dir str) (host str) (name str) (src str)) -> str (!io !exec)
+    (let* ((out (cat dir "/reference-" name "-" host ".o"))
+           (tgt (cond ((equal host "x86-64-linux") "x86-64-none")
+                      ((equal host "aarch64-linux") "aarch64-none") (t host)))
+           (cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" tgt
+                      "--file" src "--quoted-def" (cat "xa-mlm-" name "-e9-src") "--out-obj" out)))
+      (checked (if (equal host "aarch64-apple-darwin") (append cmd (list "--minos" "14.0")) cmd))
+      out))
+
+  ;; A tokenizer decoder that overwrites the first matching ID must disagree with the pinned oracle.
+  (def- check-tokenizer-oracle ((cc str) (dir str) (host str) (bridge str) (shared (list str))
+                                (shipping (list str)) (reference (list str)) (old (list str)))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat dir "/tokenizer-canary")) (src (cat d "/tok-last.aln"))
+           (body (read-file "lib/ml_mobile_mods/ml_mobile_tok_native.aln"))
+           (mut (s/replace-all body "(if (= (load-u32 byte-tok bto) 4294967295)" "(if (= 1 1)"))
+           (cmd (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-ffp-contract=off" "-ffunction-sections" "-O2")))
+      (if (equal body mut) (fail "tokenizer canary insertion point missing")
+        (progn
+          (sh/mkdir-p d)
+          (write-file src mut)
+          (write-file (cat d "/requests") (wc/encode (wc/duplicate-bytes)))
+          (let* ((want (arm cmd "" "" d "native" t bridge shared reference old))
+                 (leaf (ref-leaf d host "tok" src))
+                 (got (arm cmd "" "" d "native" nil bridge shared (cons leaf (cdr shipping)) old)))
+            (if (and (fx= (wc/duplicate-byte-id want) 65) (fx= (wc/duplicate-byte-id got) 321))
+              (pass "Whisper + tokenizer differential rejected the last-ID mutant for a duplicate byte")
+              (fail "Whisper + tokenizer duplicate-byte oracle canary")))))))
+
+  ;; Pin the exact pre-port blobs, including the Typed Alien-S leaves the C reference calls.
+  (def- differential ((cc str) (ld (? str)) (node (? str)) (dir str) (host-bridge str) (wasm-inputs (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((git (sh/which "git")) (host (tc/host-alien-target))
-           (tok "63ece48645121cdc72380c17b86969288a956f76") (wh "e755c206a4ac04671efad051dd991c7c26867935"))
-      (if (or (not git) (fx!= 0 (at (sh/exec-cmd (list git "cat-file" "-e" tok) "") 0))
-              (fx!= 0 (at (sh/exec-cmd (list git "cat-file" "-e" wh) "") 0)))
-        (skip "Whisper + tokenizer differential: pinned C11 blobs unavailable")
+           (tok "97461ba857efc55aed08117f30d01187ad12474a") (wh "15507c3c4e914da9229b598b7e7934aa73462fbd")
+           (leaf "ac52d3aaeb78077de01a4a00486d20aad2d9e9d5")
+           (tok-leaf "16806fa327da5ea701002887a639b139cb4e0e93"))
+      (if (or (not git) (fx!= 0 (at (sh/exec-cmd (list git "cat-file" "-e" leaf) "") 0)))
+        (skip "Whisper + tokenizer differential: pinned pre-port blobs unavailable")
         (let* ((ps (wc/cases (read-file (cat dir "/tok_cases.bin"))))
-               (objs (if (equal host "") nil (list (tc/wt-obj "tok" host dir) (tc/wt-obj "whisper" host dir))))
-               (hsh (if objs (list (math-obj host dir) (tc/view-obj host dir)) nil))
-               (wsh (if (and ld node) (list (math-obj "wasm32-none" dir) (tc/view-obj "wasm32-none" dir)) nil))
-               (san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
-          (write-file (cat dir "/ampk_tok.c") (checked (list git "cat-file" "blob" tok)))
-          (write-file (cat dir "/ampk_whisper.c") (checked (list git "cat-file" "blob" wh)))
-          (write-file (cat dir "/abi.c") (wc/bridge))
+               (old (list (extract-c-blob git tok (cat dir "/reference-tok.c"))
+                          (extract-c-blob git wh (cat dir "/reference-whisper.c"))))
+               (san (sp/probe-sanitizer-cc 'asan-ubsan nil))
+               (wasm "wasm32-none") (wt-ref (cat dir "/reference-whisper.aln"))
+               (tok-ref (cat dir "/reference-tok.aln")))
+          (write-file wt-ref (checked (list git "cat-file" "blob" leaf)))
+          (write-file tok-ref (checked (list git "cat-file" "blob" tok-leaf)))
           (write-file (cat dir "/requests") (wc/encode ps))
-          (let* ((a (if objs (replay cc "" "" dir "native" (list "-O2") hsh objs ps)
+          (let* ((htok (if (equal host "") nil (list (tc/wt-obj "tok" host dir))))
+                 (hsh (if htok (list (math-obj host dir) (tc/view-obj host dir)) nil))
+                 (hnew (if htok (append htok (list (tc/wt-obj "whisper" host dir))) nil))
+                 (href (if htok (list (ref-leaf dir host "tok" tok-ref) (ref-leaf dir host "whisper" wt-ref)) nil))
+                 (a (if htok (replay cc "" "" dir "native" (list "-O2") host-bridge hsh hnew href old ps)
                       (skip "native differential: unsupported host")))
-                 (b (if (and objs (equal (car san) 'ok))
+                 (b (if (and htok (equal (car san) 'ok))
                       (replay (cdr san) "" "" dir "ASan+UBSan" (cons "-O1" (sp/sanitizer-flags 'asan-ubsan))
-                              hsh objs ps)
+                              host-bridge hsh hnew href old ps)
                       (skip (cat "sanitized differential: " (cdr san)))))
                  (c (if (and ld node)
-                      (replay cc ld node dir "wasm32" (list "--target=wasm32" "-ffreestanding" "-Oz"
-                                                           "-msimd128" "-mbulk-memory")
-                              wsh (list (cat dir "/tok-wasm32-none.o") (cat dir "/whisper-wasm32-none.o")) ps)
+                      (let* ((src (car wasm-inputs)) (bridge (cat dir "/abi.wasm"))
+                             (mem (tc/wasm-mem-obj (cadr wasm-inputs) dir))
+                             (cmd (list cc "--target=wasm32" "-ffreestanding" "-Oz"
+                                        "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-msimd128" "-mbulk-memory"))
+                             (shim (c-objs cmd (cddr wasm-inputs) (cat dir "/wasm-shim") 0)))
+                        (checked (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory"
+                                       "--wasm-min-pages" "128" "--lib-dir" "lib" "--lib-dir" (sh/dirname src)
+                                       "-O2" "--strict-types" "--verify-ir" "--caps" "ffi" "--file" src "--out-obj" bridge))
+                        (replay cc ld node dir "wasm32" (list "--target=wasm32" "-ffreestanding" "-Oz"
+                                                             "-msimd128" "-mbulk-memory") bridge
+                                (append (list mem (math-obj wasm dir) (tc/view-obj wasm dir)) shim)
+                                (list (tc/wt-obj "tok" wasm dir) (tc/wt-obj "whisper" wasm dir))
+                                (list (ref-leaf dir wasm "tok" tok-ref) (ref-leaf dir wasm "whisper" wt-ref)) old ps))
                       (skip "Wasm32 differential: wasm-ld or node not found"))))
-            (fx+ a (fx+ b c)))))))
+            (fx+ (if htok (check-tokenizer-oracle cc dir host host-bridge hsh hnew href old) 0)
+                 (fx+ a (fx+ b c))))))))
 
   ;; Prefer the requested LLVM toolchain when several mutually incompatible versions are installed.
   (def- llvm ((key str) (name str)) -> (? str) (!fs-ro !exec)
@@ -473,20 +671,30 @@
       (if (and (s/starts-with bin "/") (sh/exec-p tool)) tool (tc/find-llvm-bin key name))))
 
   ;; Keep all audits on the builds path and reserve the more expensive replays for --full.
-  (def run ((root str) (full bool) (fixtures str)) -> i64 (!io !fs !fs-ro !exec)
+  (def run ((root str) (full bool) (fixtures str) (host-src str) (wasm-inputs (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((dir (cat root "/wt")) (_ (sh/mkdir-p dir)) (cc (tc/find-llvm-bin "WASM_CC" "clang"))
            (gcc (sh/which "gcc")) (ld (tc/find-wasm-ld)) (node (sh/which "node"))
            (mac (llvm "LD64_LLD" "ld64.lld")) (nm (llvm "LLVM_NM" "llvm-nm"))
            (ar (let ((a (llvm "LLVM_AR" "llvm-ar"))) (if a a (sh/which "ar"))))
            (od (llvm "LLVM_OBJDUMP" "llvm-objdump")) (ro (llvm "LLVM_READOBJ" "llvm-readobj"))
-           (sz (llvm "LLVM_SIZE" "llvm-size")))
+           (sz (llvm "LLVM_SIZE" "llvm-size")) (oc (llvm "LLVM_OBJCOPY" "llvm-objcopy")))
       (if (not (and cc nm od ro sz))
         (skip "Whisper + tokenizer audits: need clang, llvm-nm, llvm-objdump, llvm-readobj and llvm-size")
-        (let* ((ts (list "x86-64-none" "aarch64-none" "aarch64-apple-none" "x86-64-apple-darwin" "wasm32-none"))
+        (let* ((src (read-file "ext/ml_mobile/ampk_whisper_s.als"))
+               (end (string-find src ";; LOGIT_RULES scores." 0))
+               (_int (if (fx> end 0) (write-file (cat dir "/whisper-int.als") (sub src 0 end))
+                       (error "Whisper integer audit boundary missing")))
+               (ts (list "x86-64-none" "aarch64-none" "aarch64-apple-none" "x86-64-apple-darwin" "wasm32-none"))
                (a (targets nm od ro sz dir ts))
-               (b (fx+ (archive cc nm (cat root "/shipped")) (darwin-x64-archive ar nm dir)))
+               (bridge (if (equal (tc/host-alien-target) "") ""
+                         (native-bridge host-src (cat dir "/abi-native.o"))))
+               (b (fx+ (archive cc nm (cat root "/shipped") bridge) (darwin-x64-archive ar nm dir)))
                (c (fx+ (fx+ (canaries cc od sz dir) (audit-wasm-opcode-canary cc od dir))
-                       (macho-vis-canary cc nm dir))))
+                       (macho-vis-canary cc nm dir)))
+               (traps (fx+ (if oc (shipped-trap-canaries oc od dir (planted-traps))
+                             (skip "shipped Whisper trap canaries: llvm-objcopy not found"))
+                           (wasm-trap-canary od dir)))
+               (minos (ios-minos ro dir '(("aarch64-apple-ios" . "ios") ("aarch64-apple-ios-sim" . "iossimulator")))))
           (wrappers cc nil (cat dir "/host"))
           (wrappers cc (list "--target=aarch64-none-elf" "-ffreestanding") (cat dir "/a64"))
           (wrappers cc (list "--target=wasm32" "-ffreestanding" "-msimd128") (cat dir "/wasm"))
@@ -500,5 +708,5 @@
                  (d (if full
                       (progn
                         (checked (list "build/alien-run" "--lib-dir" "lib" fixtures "--emit" dir))
-                        (differential cc ld node dir)) 0)))
-            (fx+ (fx+ a b) (fx+ (fx+ c g) (fx+ m (fx+ w d))))))))))
+                        (differential cc ld node dir bridge wasm-inputs)) 0)))
+            (fx+ (fx+ traps minos) (fx+ (fx+ a b) (fx+ (fx+ c g) (fx+ m (fx+ w d)))))))))))

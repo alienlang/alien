@@ -60,10 +60,6 @@
 (def- a64-attn-units () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_ops_full_attn.c" "-O2" "-march=armv8-a")))
 
-;; Freestanding AArch64 speech & Whisper component (linked into speech and full profiles only).
-(def- a64-speech-units () -> (list (list str))
-  (list (list "ext/ml_mobile/ampk_whisper.c" "-Oz" "-march=armv8-a")))
-
 ;; Freestanding AArch64 vision component (linked into the vision and full profiles only).
 (def- a64-vision-units () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_ops_vision.c" "-O2" "-march=armv8-a")))
@@ -92,10 +88,6 @@
 ;; Freestanding wasm32 shared full-mode attention (linked into the speech, vision and full profiles, never text).
 (def- wasm-attn-units () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_ops_full_attn.c" "-O2")))
-
-;; Freestanding wasm32 speech & Whisper units (linked into speech and full profiles only).
-(def- wasm-speech-units () -> (list (pair str str))
-  (list (cons "ext/ml_mobile/ampk_whisper.c" "-Oz")))
 
 ;; Freestanding wasm32 vision unit (linked into the vision and full profiles only).
 (def- wasm-vision-units () -> (list (pair str str))
@@ -130,10 +122,8 @@
 
 ;; Probe whether clang supports a cross target (`aarch64-linux-gnu` or `wasm32`).
 (def- target-probe-p ((cl str) (tgt str) (dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((src (cat dir (cat "/probe_" (cat tgt ".c"))))
-         (obj (cat src ".o"))
-         (_ (write-file src "int ampk_sz_probe(int x) { return x + 1; }\n"))
-         (c (sh/exec-cmd (list cl (cat "--target=" tgt) "-O2" "-nostdlibinc" "-c" src "-o" obj) "")))
+  (let* ((obj (cat dir "/probe_" tgt ".o"))
+         (c (sh/exec-cmd (list cl (cat "--target=" tgt) "-O2" "-nostdlibinc" "-x" "c" "-c" "/dev/null" "-o" obj) "")))
     (fx= (at c 0) 0)))
 
 ;; Compile one profile's ordered C units. Each platform retains its original flags and diagnostics.
@@ -172,7 +162,7 @@
   (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "--hash-style=gnu" "-o" out) objs)) "")))
     (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) -1)))
 
-;; Compile the four integer leaves once per platform. Only speech and full profiles link Whisper.
+;; Compile the integer and Whisper leaves once per platform. Only speech and full profiles link Whisper.
 (def- build-wt ((dir str) (tag str) (target str) (minos str)) -> (list str) (!exec !fs-ro)
   (list (build-wt-one dir tag target minos "tok") (build-wt-one dir tag target minos "xxh64")
         (build-wt-one dir tag target minos "run") (build-wt-one dir tag target minos "whisper")))
@@ -186,6 +176,7 @@
          (source (cond
                    ((equal name "run") (list "ext/ml_mobile/ampk_run_s.als"))
                    ((equal name "xxh64") (list "ext/ml_mobile/ampk_xxh64_e11_s.als"))
+                   ((equal name "whisper") (list "ext/ml_mobile/ampk_whisper_s.als" "--allow-fp-simd"))
                    (t (list (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))
                             "--quoted-def" (cat "xa-mlm-" name "-e9-src")))))
          (args (append (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir" "--file")
@@ -363,7 +354,7 @@
                      (cons t tot)))))))))
 
 ;; Compile wasm32 freestanding objects with SIMD128 and optional relaxed-SIMD isolation.
-(def- compile-wasm-units ((cl str) (us (list (pair str str))) (relaxed bool) (dir str) (idx i64) (acc (list str)))
+(def- compile-wasm-units ((cl str) (us (list (pair str str))) (relaxed bool) (speech bool) (dir str) (idx i64) (acc (list str)))
   -> (list str) (!io !fs-ro !exec)
   (if (null us)
     (reverse acc)
@@ -373,6 +364,7 @@
                   ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (list "-msimd128" "-mrelaxed-simd"))
                   ((and relaxed (or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")))
                    (list "-msimd128" "-DAMPK_WASM_RELAXED_BUILD"))
+                  ((and speech (s/contains src "ampk_run.c")) (list "-msimd128" "-DAMPK_SPEECH_STRONG=1"))
                   ((s/contains src "ampk_wasi") (list "-msimd128" "-DAMPK_WASI"))
                   (t (list "-msimd128"))))
            (c (sh/exec-cmd (cons cl (append (base-flags)
@@ -380,7 +372,7 @@
                                                           "-ffunction-sections" "-fdata-sections" opt)
                                                     (append xfl (list "-c" src "-o" obj))))) "")))
       (if (fx= (at c 0) 0)
-        (compile-wasm-units cl (cdr us) relaxed dir (fx+ idx 1) (cons obj acc))
+        (compile-wasm-units cl (cdr us) relaxed speech dir (fx+ idx 1) (cons obj acc))
         (progn (print-err (cat "[FAIL] size_report wasm32 compile " (cat src (cat ": " (at c 2))))) nil)))))
 
 ;; Flatten wasm32 component list.
@@ -399,7 +391,7 @@
     0
     (let* ((c (car cs))
            (leaves (component-leaves (car c) (wasm-leaves dir) (cat dir "/piece.wasm.o") wt))
-           (objs (compile-wasm-units cl (cdr c) nil dir idx leaves))
+           (objs (compile-wasm-units cl (cdr c) nil nil dir idx leaves))
            (all-o (if (null objs) nil (append objs (e10-comp-objs e10 (car c)))))
            (out (cat dir (cat "/w32_" (cat (car c) ".wasm"))))
            (l (if (null all-o)
@@ -473,7 +465,7 @@
               (e10 (cdr e10b))
               (all-comps (append (wasm-components)
                                  (list (cons "full-attn" (wasm-attn-units))
-                                       (cons "speech-ops-whisper" (append (wasm-attn-units) (wasm-speech-units)))
+                                       (cons "speech-ops-whisper" (wasm-attn-units))
                                        (cons "vision-ops" (append (wasm-attn-units) (wasm-vision-units))))))
               (view (build-wasm-view "xa-mlm-view-src" (cat dir "/ampk_view_s.o")))
               (ops (build-wasm-view "xa-mlm-ops-src" (cat dir "/ampk_plan_s.o")))
@@ -489,7 +481,7 @@
                         (t (print-err (cat "[FAIL] size_report wasm32 E10 leaves: " (at (car e10b) 2))) 1)))
               (base-us (flatten-wasm (wasm-components)))
               (at-us (append base-us (wasm-attn-units)))
-              (sp-us (append at-us (wasm-speech-units)))
+              (sp-us at-us)
               (vi-us (append at-us (wasm-vision-units)))
               (fu-us (append sp-us (wasm-vision-units)))
               (rel (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os"))
@@ -569,7 +561,7 @@
     (let* ((sp (car specs)) (name (wspec-name sp))
            (speech (or (s/contains name "speech") (s/contains name "full")))
            (leaves (append (wasm-leaves dir) (if speech wt (runtime-int wt))))
-           (objs (compile-wasm-units cl (wspec-us sp) (wspec-rel sp) dir (wspec-idx sp) leaves))
+           (objs (compile-wasm-units cl (wspec-us sp) (wspec-rel sp) speech dir (wspec-idx sp) leaves))
            (all-o (if (null objs) nil (append objs (e10-prof-objs e10 (wspec-prof sp)))))
            (wimp (if (s/starts-with name "wasi_") 2 0))
            (out (cat dir (cat "/ampk_" (cat name ".wasm"))))
@@ -613,7 +605,7 @@
               (e10 (cdr e10b))
               (all-comps (append (a64-components)
                                  (list (cons "full-attn" (a64-attn-units))
-                                       (cons "speech-ops-whisper" (append (a64-attn-units) (a64-speech-units)))
+                                       (cons "speech-ops-whisper" (a64-attn-units))
                                        (cons "vision-ops" (append (a64-attn-units) (a64-vision-units))))))
               (piece (cat dir "/piece.a64.o"))
               (cp (build-fs-leaf-obj "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-tokenize-view-src" "aarch64-none"
@@ -637,12 +629,12 @@
               (f-op (if (fx> op-so-sz 0) 0 1))
               (text-us (flatten-a64 (a64-components)))
               (attn-us (append text-us (a64-attn-units)))
-              (speech-us (append attn-us (a64-speech-units)))
+              (speech-us attn-us)
               (vision-us (append attn-us (a64-vision-units)))
               (full-us (append speech-us (a64-vision-units)))
               (text-objs (compile-a64-units cl text-us dir 100 nil))
-              (speech-objs (compile-a64-units cl speech-us dir 150 nil))
-              (full-objs (compile-a64-units cl full-us dir 200 nil))
+              (speech-objs (compile-native-units cl "a64" "a64" nil speech-us nil t nil dir 150 nil))
+              (full-objs (compile-native-units cl "a64" "a64" nil full-us nil t nil dir 200 nil))
               (vision-objs (compile-a64-units cl vision-us dir 250 nil))
               (landed-text (if (or (null text-objs) (not op-ok)) -1
                              (link-a64-so lld (append op-objs (append (e10-prof-objs e10 "text") text-objs))
@@ -700,7 +692,7 @@
 
 ;; All C11 runtime source files linked into Apple & Android speech profiles.
 (def- shipping-speech-c-units () -> (list (list str))
-  (append (shipping-c-units) (append (a64-attn-units) (a64-speech-units))))
+  (append (shipping-c-units) (a64-attn-units)))
 
 ;; All C11 runtime source files linked into Apple & Android standalone vision profiles (zero speech bytes).
 (def- shipping-vision-c-units () -> (list (list str))
@@ -1014,13 +1006,10 @@
          (ios-probe-ok
            (if (not (equal tag "ios"))
              t
-             (let* ((psrc (cat dir "/ios_min_probe.c"))
-                    (pbin (cat dir "/ios_min_probe"))
-                    (_ (write-file psrc
-                        (cat "#include \"ampk.h\"\nint main(void){ampk_model *m=0;ampk_err"
-                             " e={0,0};return ampk_open_path(\"x\",0,&m,&e);}\n")))
-                    (lp (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" (mlm-include-flag) "-Wl,-dead_strip"
-                                  psrc lib-f "-framework" "Foundation" "-framework" "Metal" "-o" pbin))) ""))
+             (let* ((pbin (cat dir "/ios_min_probe"))
+                    (lp (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Wl,-dead_strip" "-Wl,-u,_ampk_open_path"
+                                  "bench/ml_mobile/apple_footprint_gate.c" lib-f "-framework" "Foundation"
+                                  "-framework" "Metal" "-o" pbin))) ""))
                     (nm (sh/sys-which "nm"))
                     (nr (if (and (fx= (at lp 0) 0) (not (null nm))) (sh/exec-cmd (list nm pbin) "") (vec 1 "" ""))))
                (and (fx= (at lp 0) 0) (fx= (at nr 0) 0) (s/contains (at nr 1) "ampk_apple_is_ios_on_mac"))))))
@@ -1105,9 +1094,9 @@
         (cond ((sh/exec-p p1) p1) ((sh/exec-p p2) p2) (t nil))))))
 
 ;; Compile C units with Android NDK clang.
-(def- compile-android-units ((cl str) (us (list (list str))) (dir str) (idx i64) (acc (list str)))
+(def- compile-android-units ((cl str) (us (list (list str))) (speech bool) (dir str) (idx i64) (acc (list str)))
   -> (list str) (!io !fs-ro !exec)
-  (compile-native-units cl "android" "and" nil us nil nil nil dir idx acc))
+  (compile-native-units cl "android" "and" nil us nil speech nil dir idx acc))
 
 ;; Link, strip, and check 16 KiB LOAD alignment of one Android libampk.so; returns size or -1.
 (def- link-android-so ((acc-cc str) (strip-bin str) (ro-bin str) (jni-obj str) (objs (list str)) (so str))
@@ -1137,10 +1126,10 @@
            (cat "[SKIP] size_report android: ANDROID_NDK_HOME/ANDROID_NDK with"
                 " aarch64-linux-android35-clang, llvm-strip and llvm-readelf not set"))
        (cons 0 1))
-      (t (let* ((t-objs (compile-android-units acc-cc (shipping-c-units) dir 0 nil))
-                (s-objs (compile-android-units acc-cc (shipping-speech-c-units) dir 40 nil))
-                (f-objs (compile-android-units acc-cc (shipping-full-c-units) dir 80 nil))
-                (v-objs (compile-android-units acc-cc (shipping-vision-c-units) dir 120 nil))
+      (t (let* ((t-objs (compile-android-units acc-cc (shipping-c-units) nil dir 0 nil))
+                (s-objs (compile-android-units acc-cc (shipping-speech-c-units) t dir 40 nil))
+                (f-objs (compile-android-units acc-cc (shipping-full-c-units) t dir 80 nil))
+                (v-objs (compile-android-units acc-cc (shipping-vision-c-units) nil dir 120 nil))
                 (fsb (build-fs-native-objs "elf64" "macos" "14.0" dir "android" t))
                 ;; All Android shared profiles need the JNI leaves, but no runtime archive does.
                 (jni-native (cat dir "/jni_native.o"))

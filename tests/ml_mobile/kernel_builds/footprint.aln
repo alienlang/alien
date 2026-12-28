@@ -7,7 +7,7 @@
   (import str :as s)
   (import mlm_test_common :as tc)
   (import kernel_builds.common :only (units base-flags mk-flags skip cold-unit-p file-bytes))
-  (import kernel_builds.wasm :only (wasm-objs-tag wasm-kernel-exports wasm-simd-exports wasm-relaxed-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports))
+  (import kernel_builds.wasm :only (wasm-objs-tag wasm-speech-objs wasm-kernel-exports wasm-simd-exports wasm-relaxed-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports))
 
   ;; Host-sysroot-stubbed Apple/Android glue reserve (Section 7.11, 4,000 B).
   (def- kernel-unlanded-reserve () -> i64 4000)
@@ -25,8 +25,6 @@
 
   (def- core-budget () -> i64 92000)
 
-  ;; Profile unit predicates (speech/Whisper, vision, shared full-mode attention).
-  (def- speech-unit-p ((path str)) -> bool (s/contains path "ampk_whisper"))
 
 
   (def- vision-unit-p ((path str)) -> bool (s/contains path "ampk_ops_vision"))
@@ -35,7 +33,7 @@
   (def- attn-unit-p ((path str)) -> bool (s/contains path "ampk_ops_full_attn"))
 
 
-  (def- profile-unit-p ((path str)) -> bool (or (speech-unit-p path) (vision-unit-p path) (attn-unit-p path)))
+  (def- profile-unit-p ((path str)) -> bool (or (vision-unit-p path) (attn-unit-p path)))
 
   ;; Hosted POSIX units reserved via core-unlanded-reserve (25,500 B; excluded from freestanding AArch64 .so links).
   (def- hosted-unit-p ((path str)) -> bool
@@ -47,10 +45,10 @@
         (s/contains path "ampk_run") (s/contains path "ampk_sample") (s/contains path "ampk_tok")
         (s/contains path "ampk_metal_meta") (hosted-unit-p path)))
 
-  ;; Profile unit filters (kind: 0=hosted, 1=profile, 2=vision, 3=speech, 4=core-or-profile).
+  ;; Profile unit filters (kind: 0=hosted, 1=profile, 2=vision, 3=core-or-profile).
   (def- unit-drop-p ((p str) (k i64)) -> bool
     (cond ((fx= k 0) (hosted-unit-p p)) ((fx= k 1) (profile-unit-p p)) ((fx= k 2) (vision-unit-p p))
-          ((fx= k 3) (speech-unit-p p)) (t (or (core-unit-p p) (profile-unit-p p)))))
+          (t (or (core-unit-p p) (profile-unit-p p)))))
 
   ;; Filter unit list us, removing entries matching unit-drop-p for profile kind k.
   (def- drop-units ((us (list (pair str str))) (k i64)) -> (list (pair str str))
@@ -66,11 +64,8 @@
   ;; Keep speech-profile units (text + speech/Whisper, excluding vision).
   (def- speech-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 2))
 
-  ;; Keep standalone vision-profile units (text + vision, excluding speech).
-  (def- vision-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 3))
-
   ;; Keep text kernel+ops units alone (excluding core, speech, vision, and full-mode attention).
-  (def- kernel-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 4))
+  (def- kernel-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 3))
 
   ;; Sum byte reserves across an unlanded-components association list.
   (def- budget-sum ((cs (list (pair str i64)))) -> i64 (if (null cs) 0 (fx+ (cdr (car cs)) (budget-sum (cdr cs)))))
@@ -116,9 +111,9 @@
            (fsobjs (tc/fs-core-objs fdir)) (base (tc/text-native-objs fdir))
            (e10r (if (fx= (at fsr 0) 0) (tc/build-e10-leaves "aarch64-none" "shipping" fdir) (cons fsr nil)))
            (e10 (cdr e10r)) (fus (fp-units (units)))
-           (objs (fp-objs cl fus dir)) (tobjs (fp-objs cl (text-units fus) dir))
-           (sobjs (fp-objs cl (speech-units fus) dir)) (vobjs (fp-objs cl (vision-units fus) dir))
-           (kobjs (fp-objs cl (kernel-units fus) dir))
+           (objs (fp-objs cl fus dir t)) (tobjs (fp-objs cl (text-units fus) dir nil))
+           (sobjs (fp-objs cl (speech-units fus) dir t)) (vobjs (fp-objs cl fus dir nil))
+           (kobjs (fp-objs cl (kernel-units fus) dir nil))
            (so (cat dir "/libampk-landed.so")) (tso (cat dir "/libampk-text.so")) (vso (cat dir "/libampk-vision.so"))
            (sso (cat dir "/libampk-speech.so")) (kso (cat dir "/libampk-kernels.so")))
       (if (or (not (fx= (at (car e10r) 0) 0)) (null objs) (null tobjs) (null sobjs) (null vobjs) (null kobjs))
@@ -135,19 +130,19 @@
                 (cat (at vl 2) (at kl 2))))))) 1))))))
 
   ;; The -fPIC Linux AArch64 objects of the units, or nil when one fails to compile.
-  (def- fp-objs ((cl str) (us (list (pair str str))) (dir str)) -> (list str) (!io !fs-ro !exec)
+  (def- fp-objs ((cl str) (us (list (pair str str))) (dir str) (speech bool)) -> (list str) (!io !fs-ro !exec)
     (if (null us)
       nil
       (let* ((u (car us))
-             (o (cat dir (cat "/fp-" (cat (sh/basename (car u)) ".o"))))
+             (o (cat dir (cat (if speech "/fp-speech-" "/fp-") (cat (sh/basename (car u)) ".o"))))
              (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math")) ((cold-unit-p (car u)) (mk-flags ""
                  "MLM_COLD_FLAGS")) (t nil)))
              (c (sh/exec-cmd (cons cl (append (base-flags) (append (cons "--target=aarch64-linux-gnu" (a64/unit-isa "aarch64"
                  (cdr u)))
-                                    (append extra (list "-nostdlibinc" "-fPIC" "-c" (car u) "-o" o)))))
+                                    (append extra (if (and speech (s/contains (car u) "ampk_run.c")) (list "-DAMPK_SPEECH_STRONG=1") nil) (list "-nostdlibinc" "-fPIC" "-c" (car u) "-o" o)))))
                              "")))
         (if (fx= (at c 0) 0)
-          (let ((rest (fp-objs cl (cdr us) dir)))
+          (let ((rest (fp-objs cl (cdr us) dir speech)))
             (if (and (null rest) (pairp (cdr us))) nil (cons o rest)))
           (progn (print-err (cat "[FAIL] footprint compile " (cat (car u) (cat ": " (at c 2))))) nil)))))
 
@@ -179,10 +174,10 @@
            (wbase (append flags (tc/runtime-leaves open-src "wasm32-none" dir nil)))
            (wspeech (append wbase (list (tc/wt-obj "whisper" "wasm32-none" dir))))
            (e10 (tc/e10-shipping-objs (cat dir "/e10w"))) (us (units))
-           (vo (wasm-objs-tag (vision-units us) dir tag)) (to (wasm-objs-tag (text-units us) dir tag))
-           (so (wasm-objs-tag (speech-units us) dir tag)) (ko (wasm-objs-tag (kernel-units us) dir tag))
+           (vo (wasm-objs-tag us dir tag)) (to (wasm-objs-tag (text-units us) dir tag))
+           (so (wasm-speech-objs (wasm-objs-tag (speech-units us) dir tag) dir tag)) (ko (wasm-objs-tag (kernel-units us) dir tag))
            (vls (tc/fp-link-wasm wbase (append (wasm-vision-exports) tier-exps) vws vo e10 "vision"))
-           (ls (tc/fp-link-wasm wspeech (append (wasm-exports) tier-exps) ws (wasm-objs-tag us dir tag) e10 "full"))
+           (ls (tc/fp-link-wasm wspeech (append (wasm-exports) tier-exps) ws (wasm-speech-objs (wasm-objs-tag us dir tag) dir tag) e10 "full"))
            (tls (tc/fp-link-wasm wbase (append (wasm-text-exports) tier-exps) tws to e10 "text"))
            (sls (tc/fp-link-wasm wspeech (append (wasm-speech-exports) tier-exps) sws so e10 "speech"))
            (kex (cons "--allow-undefined" (append (wasm-kernel-exports) tier-exps)))

@@ -129,7 +129,7 @@
         (s/contains
           (cat " add addl addq and andl andq bsrq btq call callq cmovaq cmovaeq cmovbq cmovbeq cmoveq cmovgq cmovgeq "
                (cat "cmovlq cmovleq cmovneq cmovnsq cmovsq cmp cmpl cmpq decq divq imulq incq ja jae jb jbe je jg "
-                    (cat "jge jl jle jmp jne jns js lea leaq mov movabsq movb movl movq movsbl movsbq movslq "
+                    (cat "jge jl jle jmp jne jns js lea leal leaq mov movabsq movb movl movq movsbl movsbq movslq "
                          (cat "movswl movswq movw movzbl movzbq movzwl movzwq mulq negq nop nopl nopw notq or "
                               (cat "orl orq popq pushq ret retq rolq rorq salq sarq seta setae setb setbe sete setg setge "
                                    (cat "setl setle setne setns sets shl shll shlq shr shrl shrq sub subl subq "

@@ -1,6 +1,6 @@
 ;;; Wasm kernel compilation, opcode checks and dispatch audits.
 (module kernel_builds.wasm
-  (export wasm-objs-tag run-wasm wasm-kernel-exports wasm-simd-exports wasm-relaxed-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports)
+  (export wasm-objs-tag wasm-speech-objs run-wasm wasm-kernel-exports wasm-simd-exports wasm-relaxed-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports)
 
   (import sh :as sh)
   (import str :as s)
@@ -12,6 +12,15 @@
   (def wasm-objs-tag ((us (list (pair str str))) (dir str) (tag str)) -> (list str)
     (if (null us) nil (cons (cat dir (cat "/w" (cat tag (cat "-" (cat (sh/basename (car (car us))) ".o")))))
         (wasm-objs-tag (cdr us) dir tag))))
+
+  ;; Keep separate bridge objects so text and vision still link the weak speech stubs.
+  (def- speech-run-path ((dir str) (tag str)) -> str
+    (cat dir "/w" tag "-speech-run.o"))
+
+  (def wasm-speech-objs ((objs (list str)) (dir str) (tag str)) -> (list str)
+    (cond ((null objs) nil)
+          ((s/ends-with (car objs) "-ampk_run.c.o") (cons (speech-run-path dir tag) (cdr objs)))
+          (t (cons (car objs) (wasm-speech-objs (cdr objs) dir tag)))))
 
   ;; One wasm32 object path per unit (scalar prototype).
   (def- wasm-objs ((us (list (pair str str))) (dir str)) -> (list str) (wasm-objs-tag us dir ""))
@@ -33,6 +42,12 @@
                      (t extra)))
              (c (sh/exec-cmd (cons cl (append flags (append cold (append uext (list src "-o" (car objs)))))) "")))
         (if (fx= (at c 0) 0) (wasm-compile-var cl flags extra relaxed (cdr us) (cdr objs)) c))))
+
+  ;; Build the full-profile variant with the same tier and cold flags as the plain bridge.
+  (def- compile-speech-run ((cl str) (flags (list str)) (extra (list str)) (dir str) (tag str))
+    -> (vec any) (!io !fs-ro !exec)
+    (wasm-compile-var cl flags (cons "-DAMPK_SPEECH_STRONG=1" extra) nil
+                      (list (cons "ext/ml_mobile/ampk_run.c" "")) (list (speech-run-path dir tag))))
 
   ;; Only the relaxed tier can use 0x113. Even there every other relaxed instruction is forbidden.
   (def- wasm-tier-ok-p ((r (vec i64)) (simd bool) (relaxed bool)) -> bool
@@ -193,15 +208,20 @@
         (skip "wasm32 build: no clang that targets wasm32 (set WASM_CC)")
         (let* ((flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c")))
                (objs (wasm-objs (units) dir))
-               (leaves (tc/runtime-leaves open-src "wasm32-none" dir t))
+               (leaves (tc/runtime-leaves open-src "wasm32-none" dir nil))
                (sobjs (wasm-objs-tag (units) dir "s")) (robjs (wasm-objs-tag (units) dir "r"))
                (c0 (wasm-compile-var cl flags nil nil (units) objs))
                (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") nil (units) sobjs) c0))
-               (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl flags (list "-msimd128") t (units) robjs) c1)))
-          (if (not (fx= (at c2 0) 0))
-            (progn (print-err (cat "[FAIL] wasm32 compile: " (at c2 2))) 1)
+               (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl flags (list "-msimd128") t (units) robjs) c1))
+               (c3 (if (fx= (at c2 0) 0) (compile-speech-run cl flags nil dir "") c2))
+               (c4 (if (fx= (at c3 0) 0) (compile-speech-run cl flags (list "-msimd128") dir "s") c3))
+               (c5 (if (fx= (at c4 0) 0) (compile-speech-run cl flags (list "-msimd128") dir "r") c4)))
+          (if (not (fx= (at c5 0) 0))
+            (progn (print-err (cat "[FAIL] wasm32 compile: " (at c5 2))) 1)
             (progn (print "[PASS] wasm32 freestanding compile of every unit (scalar, SIMD128, Relaxed-SIMD)")
-                   (wasm-link-run cl dir (append leaves objs) (append leaves sobjs) (append leaves robjs)
+                   (wasm-link-run cl dir (append leaves (wasm-speech-objs objs dir ""))
+                                  (append leaves (wasm-speech-objs sobjs dir "s"))
+                                  (append leaves (wasm-speech-objs robjs dir "r"))
                                   harness-src mem-src dispatch-main dispatch-src driver)))))))
 
   ;; The wasm-ld exports of the text kernels' entry points: scalar + dispatch + text ops (+ SIMD/relaxed when present).
@@ -261,10 +281,11 @@
   (def wasm-exports () -> (list str)
     (append (wasm-speech-exports) (vision-entry-exports)))
 
-  ;; The isolation link imports the scalar leaf, so its exports are only required in the full link.
+  ;; The isolation link imports the scalar and Whisper vector leaves. Export their entries only in the full link.
   (def- scalar-isolation-exports ((xs (list str))) -> (list str)
     (cond ((null xs) nil)
-          ((s/ends-with (car xs) "_scalar") (scalar-isolation-exports (cdr xs)))
+          ((or (s/ends-with (car xs) "_scalar") (equal (car xs) "--export=ampk_exec_logit_rules"))
+           (scalar-isolation-exports (cdr xs)))
           (t (cons (car xs) (scalar-isolation-exports (cdr xs))))))
 
   ;; Shared FP leaves explicitly use v128 even for scalar dispatch. Keep the fully resolved all-export link and
@@ -292,7 +313,8 @@
         (skip "wasm32 link: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)")
         (let* ((w0 (cat dir "/ampk.wasm")) (ws (cat dir "/ampk-simd128.wasm")) (wr (cat dir "/ampk-relaxed.wasm"))
                (ewdir (cat dir "/e10w")) (_emk (sh/mkdir-p ewdir))
-               (e10r (tc/build-e10-leaves "wasm32-none" "shipping" ewdir)) (e10w (cdr e10r))
+               (e10r (tc/build-e10-leaves "wasm32-none" "shipping" ewdir))
+               (e10w (append (cdr e10r) (list (tc/wt-obj "whisper" "wasm32-none" dir))))
                (wb (list ld "--no-entry"))
                (l0 (if (fx= (at (car e10r) 0) 0) (tc/fp-link-wasm wb (wasm-exports) w0 objs e10w "full") (car e10r)))
                (ls (if (fx= (at l0 0) 0)

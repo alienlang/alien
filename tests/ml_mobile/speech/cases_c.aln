@@ -86,7 +86,7 @@
                               "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
                               "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
                               "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
-                              "ext/ml_mobile/ampk_whisper.c" (tc/input-from "a64-bridge" inputs)))
+                              (tc/input-from "a64-bridge" inputs)))
                   (e10r (if (fx= (at c2b 0) 0)
                           (tc/build-e10-leaves-pfx "aarch64-none" "speech" dir "spa64_") (cons c2b nil)))
                   (c3 (if (fx= (at (car e10r) 0) 0)
@@ -151,6 +151,7 @@
       (let* ((src (car (car us))) (opt (cdr (car us)))
              (o (cat dir (cat "/wsp_" (cat (sh/basename src) ".o"))))
              (c (sh/exec-cmd (cons cl (append (tc/base-flags)
+                                              (if (s/ends-with src "/ampk_run.c") (list "-DAMPK_SPEECH_STRONG=1") nil)
                                               (list "--target=wasm32-unknown-unknown" "-ffreestanding"
                                                     "-ffunction-sections" "-fdata-sections" opt "-msimd128"
                                                     "-c" src "-o" o))) "")))
@@ -174,8 +175,7 @@
                             (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz") (cons "ext/ml_mobile/ampk_validate.c" "-Oz")
                             (cons "ext/ml_mobile/ampk_plan.c" "-Oz") (cons "ext/ml_mobile/ampk_plan_ops.c" "-Oz")
                             (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
-                            (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_tok.c" "-Oz") (cons "ext/ml_mobile/ampk_ops_full_attn.c" "-O2")
-                            (cons "ext/ml_mobile/ampk_whisper.c" "-Oz")))
+                            (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_tok.c" "-Oz") (cons "ext/ml_mobile/ampk_ops_full_attn.c" "-O2")))
                   (co (wasm-speech-objs cl us dir nil))
                   (cerr (cdr co))
                   (wasm-p (cat dir "/ampk_speech_simd128.wasm"))
@@ -240,7 +240,8 @@
       (cons (reverse acc) nil)
       (let* ((src (car (car us))) (opt (cdr (car us)))
              (o (cat dir (cat "/wspr_" (cat (sh/basename src) ".o"))))
-             (xfl (cond ((s/contains src "relaxed") (list "-mrelaxed-simd"))
+             (xfl (cond ((s/ends-with src "/ampk_run.c") (list "-DAMPK_SPEECH_STRONG=1"))
+                        ((s/contains src "relaxed") (list "-mrelaxed-simd"))
                         ((or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")) (list
                             "-DAMPK_WASM_RELAXED_BUILD"))
                         (t nil)))
