@@ -2306,7 +2306,23 @@
       "tests/media/w5_camera/cases_c_mods/stride_huge.aln"
       "tests/media/web_sdk_suite/observer_mods/bridge_core.aln"
       "tests/media/web_sdk_suite/observer_mods/bridge_security.aln"
-      "tests/media/web_sdk_suite/observer_mods/bridge_traps.aln"))
+      "tests/media/web_sdk_suite/observer_mods/bridge_traps.aln"
+      "tests/game/jni_lifecycle_mods/agdl_records_header.aln"
+      "tests/game/jni_lifecycle_mods/agdl_records_sizes.aln"
+      "tests/game/jni_lifecycle_mods/agdl_records_upload.aln"
+      "tests/game/jni_lifecycle_mods/numeric_parity_bytes.aln"
+      "tests/game/jni_lifecycle_mods/numeric_parity_lights.aln"
+      "tests/game/jni_lifecycle_mods/numeric_parity_lines.aln"
+      "tests/game/jni_lifecycle_mods/numeric_parity_run.aln"
+      "tests/game/jni_lifecycle_mods/numeric_parity_shapes.aln"
+      "tests/game/native_host/native_host_mods/mutants_audit.aln"
+      "tests/game/native_host/native_host_mods/mutants_cmake.aln"
+      "tests/game/native_host/native_host_mods/mutants_faults.aln"
+      "tests/game/native_host/native_host_mods/mutants_stubs.aln"
+      "tests/game/replay_mods/verify_sim_checksums.aln"
+      "tests/game/replay_mods/verify_sim_cursor.aln"
+      "tests/game/replay_mods/verify_sim_invalid.aln"
+      "tests/game/replay_mods/verify_sim_model.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

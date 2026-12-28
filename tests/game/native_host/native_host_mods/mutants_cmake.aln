@@ -1,0 +1,50 @@
+;;; tests/game/native_host/native_host_mods/mutants_cmake.aln -- Android CMake build and the exported symbols of its library.
+
+(module native_host_mods.mutants_cmake
+  (import native_host_mods.env :only (Env Env-wd Env-cc Env-bare))
+  (import native_host_mods.build :only (step w))
+  (import sh :as sh)
+  (import str :as s)
+  (import native_host_mods.mutants_stubs :only (stub-library gles3-names))
+  (export count-lines has-names? check-cmake)
+
+  ;; Number of lines of text that carry needle.
+  (def count-lines ((lines (list str)) (needle str)) -> i64
+    (if (null lines) 0 (fx+ (if (s/contains (car lines) needle) 1 0) (count-lines (cdr lines) needle))))
+
+  ;; True when text carries every name, each behind the same prefix.
+  (def has-names? ((text str) (prefix str) (names (list str))) -> bool
+    (or (null names) (and (s/contains text (cat prefix (car names))) (has-names? text prefix (cdr names)))))
+
+  ;; Build the CMake project with the host compiler, so its Alien rules for the leaves, the bridge, the game
+  ;; and the shared runtime, and its version script, are all used for real. Stub GLESv3 and log libraries stand
+  ;; in for the NDK, because nothing here loads or calls the result.
+  (def check-cmake ((e Env)) -> i64 (!io !fs-ro !exec)
+    (let ((cm (sh/which "cmake"))
+          (re (sh/which "readelf"))
+          (abi (if (equal (Env-bare e) "x86-64-none") "x86_64" "arm64-v8a"))
+          (cwd (or (sh/cwd) ".")))
+      (cond
+        ((or (null cm) (null re))
+         (progn (print "[SKIP] native_host_test CMake build: cmake or readelf not found") 0))
+        ((and (stub-library e "GLESv3" (gles3-names))
+              (stub-library e "log" nil)
+              (step "cmake configure"
+                    (list cm "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" (w e "cm") (cat "-DANDROID_ABI=" abi)
+                          (cat "-DCMAKE_C_COMPILER=" (Env-cc e)) (cat "-DALIEN_COMPILER=" cwd "/build/alien")
+                          (cat "-DCMAKE_SHARED_LINKER_FLAGS=-L" (Env-wd e))))
+              (step "cmake build" (list cm "--build" (w e "cm"))))
+         (let* ((r (sh/exec-cmd (list re "--dyn-syms" "-W" (w e "cm/libalien_game_jni.so")) ""))
+                (out (at r 1))
+                (ok (and (fx= (at r 0) 0)
+                         (fx= (count-lines (s/split-lines out) " Java_") 7)
+                         (has-names? out "Java_org_alienlang_games_AlienGameBridge_"
+                                     (list "nativeBoot" "nativeGlInit" "nativeGlDrawAgdl" "nativeGlDestroy"
+                                           "nativeStepAndRender" "nativeStepWithOvr" "nativeSynthSfxPcm"))
+                         (not (s/contains out "ag_gles3_"))
+                         (not (s/contains out "ag_jni_")))))
+           (if ok
+             (progn (print "[PASS] native_host_test CMake builds the Android library with exactly 7 Java_ exports") 0)
+             (progn (print (cat "[FAIL] native_host_test CMake library symbols:\n" out (at r 2))) 1))))
+        (t 1))))
+)

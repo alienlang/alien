@@ -1,0 +1,42 @@
+;;; tests/game/jni_lifecycle_mods/numeric_parity_shapes.aln -- Huge coordinates, the faint halo limit and disc closure.
+
+(module jni_lifecycle_mods.numeric_parity_shapes
+  (import jni_lifecycle_mods.agdl_records_header :only (wr-hdr))
+  (export check-shapes)
+
+  (extern-c c-parse-agdl "ag_gles3_parse_agdl" ((ren c-ptr) (dl c-ptr) (n u32)) -> i32)
+
+  ;; Check huge coordinates, halo culling and the closed disc.
+  (def check-shapes ((glh int) (buf int) (vp int) (av-off i64)) -> bool !ffi
+    ;; [M1a] Huge coords (65536, +23593060, -23593060 at vw=2): positive exp>=142, negative sign=1 exp>=148
+    (let* ((_ (wr-hdr buf 1 72 2 2))
+           (_ (ffi-write-i32 buf 40 5))
+           (_ (ffi-write-i32 buf 44 1199570944)) (_ (ffi-write-i32 buf 48 0))
+           (_ (ffi-write-i32 buf 52 1270087730)) (_ (ffi-write-i32 buf 56 0))
+           (_ (ffi-write-i32 buf 60 -877395918)) (_ (ffi-write-i32 buf 64 0))
+           (_ (ffi-write-i32 buf 68 -1))
+           (rhuge (c-parse-agdl glh buf 72))
+           (vx0 (ffi-read-u32 vp av-off))
+           (vx1 (ffi-read-u32 vp (fx+ av-off 28)))
+           (vx2 (ffi-read-u32 vp (fx+ av-off 56)))
+           (ok-huge (and (fx= rhuge 3)
+                         (fx= (fxshr vx0 31) 0) (fx>= (fxand (fxshr vx0 23) 255) 142)
+                         (fx= (fxshr vx1 31) 0) (fx>= (fxand (fxshr vx1 23) 255) 148)
+                         (fx= (fxshr vx2 31) 1) (fx>= (fxand (fxshr vx2 23) 255) 148)))
+           ;; [M1b] Halo cull a0=3 (culled) vs a0=4 (emitted 42 verts)
+           (_ (wr-hdr buf 2 96 360 640))
+           (_ (ffi-write-i32 buf 40 8)) (_ (ffi-write-i32 buf 44 1127481344)) (_ (ffi-write-i32 buf 48 1134559232))
+           (_ (ffi-write-i32 buf 52 1082130432)) (_ (ffi-write-i32 buf 56 1101004800)) (_ (ffi-write-i32 buf 60 -253))
+           (_ (ffi-write-i32 buf 68 8)) (_ (ffi-write-i32 buf 72 1127481344)) (_ (ffi-write-i32 buf 76 1134559232))
+           (_ (ffi-write-i32 buf 80 1082130432)) (_ (ffi-write-i32 buf 84 1101004800)) (_ (ffi-write-i32 buf 88 -252))
+           (rhalo (c-parse-agdl glh buf 96))
+           ;; [M1c] Disc 12-seg exact angle-0 closure (seg0 v1 == seg11 v2)
+           (_ (wr-hdr buf 1 64 360 640))
+           (_ (ffi-write-i32 buf 40 3)) (_ (ffi-write-i32 buf 44 1127481344)) (_ (ffi-write-i32 buf 48 1134559232))
+           (_ (ffi-write-i32 buf 52 1112014848)) (_ (ffi-write-i32 buf 56 -1))
+           (rdisc (c-parse-agdl glh buf 64))
+           (ok-disc (and (fx= rdisc 36)
+                         (fx= (ffi-read-u32 vp (fx+ av-off 28)) (ffi-read-u32 vp (fx+ av-off (fx* 35 28))))
+                         (fx= (ffi-read-u32 vp (fx+ av-off 32)) (ffi-read-u32 vp (fx+ (fx* 35 28) (fx+ av-off 4)))))))
+      (and ok-huge (fx= rhalo 42) ok-disc)))
+)

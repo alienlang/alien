@@ -1,0 +1,49 @@
+;;; tests/game/jni_lifecycle_mods/numeric_parity_lines.aln -- Long, short and wide lines around the 0.001 px cutoff.
+
+(module jni_lifecycle_mods.numeric_parity_lines
+  (import jni_lifecycle_mods.agdl_records_header :only (wr-hdr))
+  (import jni_lifecycle_mods.renderer_values :only (f32-bits-near?))
+  (export check-lines)
+
+  (extern-c c-parse-agdl "ag_gles3_parse_agdl" ((ren c-ptr) (dl c-ptr) (n u32)) -> i32)
+
+  ;; Check a long line, the shortest lines around the cutoff and an unclipped wide line.
+  (def check-lines ((glh int) (buf int) (vp int) (av-off i64)) -> bool !ffi
+    ;; [M1d] Long horizontal line 100000 px at y=320 with lw=10 => v0.y ~ +0.015625, v2.y ~ -0.015625
+    (let* ((_ (wr-hdr buf 1 68 360 640))
+           (_ (ffi-write-i32 buf 40 4)) (_ (ffi-write-i32 buf 44 0)) (_ (ffi-write-i32 buf 48 1134559232))
+           (_ (ffi-write-i32 buf 52 1203982336)) (_ (ffi-write-i32 buf 56 1134559232))
+           (_ (ffi-write-i32 buf 60 1092616192)) (_ (ffi-write-i32 buf 64 -1))
+           (rline (c-parse-agdl glh buf 68))
+           (ok-line (and (fx= rline 6)
+                         (f32-bits-near? (ffi-read-u32 vp (fx+ av-off 4)) 1015021568 16384)
+                         (f32-bits-near? (ffi-read-u32 vp (fx+ av-off 60)) 3162505216 16384)))
+           ;; [M5a + R5 M3] 0.001 px cutoff: 0.0005/0.0009999877/10->10.00099945 -> 0 verts; 0.001000009943 -> 6 verts
+           (_ (wr-hdr buf 1 68 360 640))
+           (_ (ffi-write-i32 buf 40 4)) (_ (ffi-write-i32 buf 44 0)) (_ (ffi-write-i32 buf 48 0))
+           (_ (ffi-write-i32 buf 52 973279855)) (_ (ffi-write-i32 buf 56 0))
+           (_ (ffi-write-i32 buf 60 1092616192)) (_ (ffi-write-i32 buf 64 -1))
+           (rshort (c-parse-agdl glh buf 68))
+           (_ (ffi-write-i32 buf 52 981668357))
+           (rbelow (c-parse-agdl glh buf 68))
+           (_ (ffi-write-i32 buf 52 981668548))
+           (rjust (c-parse-agdl glh buf 68))
+           (_ (ffi-write-i32 buf 44 1092616192)) (_ (ffi-write-i32 buf 52 1092617240))
+           (rtrbelow (c-parse-agdl glh buf 68))
+           ;; [R6] C binary32 fl(dx*dx + dy*dy) < 1e-6f edges: 0x2e800000->0x3a83126f (0.000999999989) culls,
+           ;; 0xaec00000->0x3a83126e (0.001000000018) emits the 6-vert quad.
+           (_ (ffi-write-i32 buf 44 780140544)) (_ (ffi-write-i32 buf 52 981668463))
+           (rc32lo (c-parse-agdl glh buf 68))
+           (_ (ffi-write-i32 buf 44 -1363148800)) (_ (ffi-write-i32 buf 52 981668462))
+           (rc32hi (c-parse-agdl glh buf 68))
+           ;; [M5b] Wide line lw=20000 px (0x469c4000 = 1184645120) must NOT clip to 16384 (v0.y = +31.25f = 0x41fa0000 = 1106903040)
+           (_ (wr-hdr buf 1 68 360 640))
+           (_ (ffi-write-i32 buf 40 4)) (_ (ffi-write-i32 buf 44 0)) (_ (ffi-write-i32 buf 48 1134559232))
+           (_ (ffi-write-i32 buf 52 1120403456)) (_ (ffi-write-i32 buf 56 1134559232))
+           (_ (ffi-write-i32 buf 60 1184645120)) (_ (ffi-write-i32 buf 64 -1))
+           (rwide (c-parse-agdl glh buf 68))
+           (ok-wide (and (fx= rwide 6) (f32-bits-near? (ffi-read-u32 vp (fx+ av-off 4)) 1106903040 4096))))
+      (and ok-line
+           (fx= rshort 0) (fx= rbelow 0) (fx= rtrbelow 0) (fx= rjust 6)
+           (fx= rc32lo 0) (fx= rc32hi 6) ok-wide)))
+)

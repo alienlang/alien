@@ -1,0 +1,27 @@
+;;; tests/game/native_host/native_host_mods/mutants_stubs.aln -- Empty shared libraries that stand in for the NDK.
+
+(module native_host_mods.mutants_stubs
+  (import native_host_mods.env :only (Env Env-cc))
+  (import native_host_mods.build :only (step w))
+  (import str :as s)
+  (export defsyms stub-library gles3-names)
+
+  ;; Linker options that define each name at address zero.
+  (def defsyms ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "-Wl,--defsym=" (car names) "=0") (defsyms (cdr names)))))
+
+  ;; Make an empty shared library that exports names, for a link that never calls into it.
+  (def stub-library ((e Env) (name str) (names (list str))) -> bool (!io !exec)
+    (step (cat "stub " name)
+          (append (list (Env-cc e) "-shared" "-x" "assembler" "/dev/null")
+                  (append (defsyms names) (list "-o" (w e (cat "lib" name ".so")))))))
+
+  ;; GLES3 entry points the Android renderer calls. A new one belongs here as well as in the mock driver.
+  (def gles3-names () -> (list str)
+    (s/split-ws (cat "glAttachShader glBindBuffer glBindVertexArray glBlendFunc glBufferData glBufferSubData "
+                     "glClear glClearColor glClearDepthf glCompileShader glCreateProgram glCreateShader glDeleteBuffers "
+                     "glDeleteProgram glDeleteShader glDeleteVertexArrays glDepthFunc glDepthMask glDisable "
+                     "glDrawArrays glEnable glEnableVertexAttribArray glGenBuffers glGenVertexArrays glGetProgramiv "
+                     "glGetShaderiv glGetUniformLocation glLinkProgram glShaderSource glUniform1f glUniform2f "
+                     "glUniform3f glUseProgram glVertexAttribPointer glViewport")))
+)

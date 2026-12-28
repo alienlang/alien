@@ -1,0 +1,41 @@
+;;; tests/game/replay_mods/verify_sim_model.aln -- Toy fixed-step simulation, its digest and the replay headers built from it.
+
+(module replay_mods.verify_sim_model
+  (import result :as res)
+  (import game.replay :as rpl)
+  (export ToySim make-toysim toysim-score toy-step toy-digest sim-and-hash header accepts?)
+
+  ;; Toy deterministic fixed-step simulation state for verifier testing.
+  (struct ToySim (x i64) (y i64) (score i64))
+
+  ;; Pure deterministic step function updating position and score from one InputFrame.
+  (def toy-step ((st ToySim) (f rpl/InputFrame) (tick i64)) -> ToySim
+    (let* ((nx (fx+ (fx/ (fx+ (fx* (toysim-x st) 3) (rpl/inputframe-tx f)) 4) (fxand tick 3)))
+           (ny (fx/ (fx+ (fx* (toysim-y st) 3) (rpl/inputframe-ty f)) 4))
+           (fire (fxand (rpl/inputframe-buttons f) 1))
+           (dash (fxand (fxshr (rpl/inputframe-buttons f) 1) 1))
+           (dscore (fx+ (fx* fire 10) (fx* dash 25))))
+      (make-toysim nx ny (fx+ (toysim-score st) dscore))))
+
+  ;; Pure digest summarizing ToySim state for cross-ISA checksum verification.
+  (def toy-digest ((st ToySim)) -> i64
+    (fx+ (fx* (toysim-x st) 65537) (fx+ (fx* (toysim-y st) 257) (toysim-score st))))
+
+  ;; Run simulation forward over a span list while recording checksum state hash.
+  (def sim-and-hash ((st ToySim) (cur rpl/GhostCursor) (h i64)) -> (pair ToySim i64)
+    (match (rpl/ghost-cursor-sample cur)
+      ((res/None) (cons st h))
+      ((res/Some f)
+       (let* ((tk (rpl/ghostcursor-tick cur))
+              (st1 (toy-step st f tk))
+              (h1 (rpl/replay-state-hash-step h tk f (toy-digest st1))))
+         (sim-and-hash st1 (rpl/ghost-cursor-step cur) h1)))))
+
+  ;; Construct a self-consistent header so tests exercise playback rather than only checksum rejection.
+  (def header ((ticks i64) (score i64) (h i64)) -> rpl/ReplayHeader
+    (rpl/make-replayheader 20261224 4369 ticks score h (rpl/replay-checksum-hex 20261224 4369 ticks score h)))
+
+  ;; Run the same fixed-step verifier for valid and malformed inputs.
+  (def accepts? ((spans (vec rpl/RleSpan)) (hdr rpl/ReplayHeader)) -> bool
+    (res/ok-p (rpl/replay-run-deterministic (make-toysim 1800 4800 0) toy-step toy-digest toysim-score spans hdr)))
+)

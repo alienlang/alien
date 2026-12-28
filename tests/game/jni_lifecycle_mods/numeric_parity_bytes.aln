@@ -1,0 +1,25 @@
+;;; tests/game/jni_lifecycle_mods/numeric_parity_bytes.aln -- Exact f32 value of every color byte.
+
+(module jni_lifecycle_mods.numeric_parity_bytes
+  (import jni_lifecycle_mods.agdl_records_header :only (wr-hdr))
+  (export verify-u8-f32-all256)
+
+  (extern-c c-parse-agdl "ag_gles3_parse_agdl" ((ren c-ptr) (dl c-ptr) (n u32)) -> i32)
+
+  ;; Verify [L1] bit-exact 0-ULP ag_u8_to_f32 for ALL 256 bytes u = 0..255 via op=1 CLEAR RGBA.
+  (def verify-u8-f32-all256 ((glh int) (buf int) (u i64)) -> bool !ffi
+    (if (fx>= u 256)
+      t
+      (let* ((_ (wr-hdr buf 1 48 360 640))
+             (_ (ffi-write-i32 buf 40 1))
+             ;; signed i32 for (u << 24) | 255
+             (rgba-u (fxor (fxshl u 24) 255))
+             (rgba-s (if (fx>= rgba-u 2147483648) (fx- rgba-u 4294967296) rgba-u))
+             (_ (ffi-write-i32 buf 44 rgba-s))
+             (rc (c-parse-agdl glh buf 48))
+             (got (ffi-read-u32 glh 24))
+             (ref (f64->f32-bits (f64/ (f64 u) 255.0))))
+        (if (and (fx= rc 0) (fx= got ref))
+          (verify-u8-f32-all256 glh buf (fx+ u 1))
+          nil))))
+)

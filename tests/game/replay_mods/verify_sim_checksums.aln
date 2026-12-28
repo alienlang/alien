@@ -1,0 +1,59 @@
+;;; tests/game/replay_mods/verify_sim_checksums.aln -- Changed scores, state hashes, checksums and sign bits must be refused.
+
+(module replay_mods.verify_sim_checksums
+  (import result :as res)
+  (import game.replay :as rpl)
+  (import replay_mods.verify_sim_model :only (ToySim make-toysim toysim-score toy-step toy-digest sim-and-hash header accepts?))
+  (export test-deterministic-verify test-sign-bit)
+
+  ;; Test 4: Deterministic replay verification and tamper detection on score/checksum.
+  (def test-deterministic-verify () -> bool
+    (let* ((spans (vec (rpl/make-rlespan 20 1 1000 4000)
+                       (rpl/make-rlespan 15 3 2200 3500)
+                       (rpl/make-rlespan 10 0 1800 5000)))
+           (init (make-toysim 1800 4800 0))
+           (pr (sim-and-hash init (rpl/ghost-cursor-new spans) 0))
+           (fin (car pr))
+           (fhash (cdr pr))
+           (ck (rpl/replay-checksum-hex 20261224 4369 45 (toysim-score fin) fhash))
+           (hdr (rpl/make-replayheader 20261224 4369 45 (toysim-score fin) fhash ck))
+           (bad-score (header 45 (fx+ (toysim-score fin) 1) fhash))
+           (bad-hash (rpl/make-replayheader 20261224 4369 45 (toysim-score fin) 0 ck))
+           (bad-ck (rpl/make-replayheader 20261224 4369 45 (toysim-score fin) fhash "0000000000000000"))
+           (ok-run (rpl/replay-run-deterministic init toy-step toy-digest toysim-score spans hdr))
+           (tampered-s (rpl/replay-run-deterministic init toy-step toy-digest toysim-score spans bad-score))
+           (tampered-c (rpl/replay-run-deterministic init toy-step toy-digest toysim-score spans bad-ck)))
+      (and (equal ck "0920f5995176524b")
+           (equal fin (make-toysim 1826 4914 725))
+           (fx= fhash 603628263978684413)
+           (fx= (rpl/replay-mix-u60 1152921504606846975 0) 1152921496033690002)
+           (not (accepts? spans bad-hash))
+           (not (accepts? spans (header 45 725 0)))
+           (not (accepts? spans (header 44 725 fhash)))
+           (res/ok-p (rpl/replay-verify-checksum hdr))
+           (res/err-p (rpl/replay-verify-checksum bad-ck))
+           (match ok-run
+             ((res/Ok st) (equal st fin))
+             ((res/Err _) nil))
+           (res/err-p tampered-s)
+           (res/err-p tampered-c))))
+
+  ;; Keep score and state fixed while varying only the sign bit of the state digest.
+  (def- signed-digest ((st ToySim)) -> i64
+    (fx+ -1152921504606846976 (toysim-score st)))
+
+  ;; The top bit of a signed fixnum must influence both header and per-tick checksums.
+  (def test-sign-bit () -> bool
+    (let* ((lo -1152921504606846976)
+           (f (rpl/make-inputframe 0 0 0))
+           (spans (vec (rpl/make-rlespan 1 0 0 0)))
+           (init (make-toysim 0 0 0))
+           (h (rpl/replay-state-hash-step 0 0 f 0))
+           (ck (rpl/replay-checksum-hex 0 0 1 0 h))
+           (hdr (rpl/make-replayheader 0 0 1 0 h ck)))
+      (and (res/ok-p (rpl/replay-run-deterministic init toy-step toysim-score toysim-score spans hdr))
+           (res/err-p (rpl/replay-run-deterministic init toy-step signed-digest toysim-score spans hdr))
+           (res/err-p (rpl/replay-verify-checksum (rpl/make-replayheader lo 0 1 0 h ck)))
+           (res/err-p (rpl/replay-verify-checksum (rpl/make-replayheader 0 lo 1 0 h ck)))
+           (res/err-p (rpl/replay-verify-checksum (rpl/make-replayheader 0 0 1 lo h ck))))))
+)
