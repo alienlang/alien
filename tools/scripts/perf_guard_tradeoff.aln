@@ -1357,7 +1357,7 @@
       8
       (let ((tk (lower-ascii r)))
         (cond
-          ((mem-str-p tk (list "gemini-4-neon" "neon")) 1)
+          ((mem-str-p tk (list "gemini-4-neon" "neon" "gemini-4-carbon" "gemini-helium")) 1)
           ((mem-str-p tk (list "claude-opus-5-6" "opus" "claude-opus-5-5")) 2)
           ((mem-str-p tk (list "gpt-6.3-astra" "gpt-6.3-astra-aws" "gpt-6.2-sol" "sol" "gpt-6-luna" "gpt-6.1-sol")) 4)
           (t 0)))))
@@ -1369,7 +1369,7 @@
         (vec pb pb)
         (let ((tk (lower-ascii tok)))
           (cond
-            ((mem-str-p tk (list "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash")) (vec 1 0))
+            ((mem-str-p tk (list "gemini-4-argon" "gemini-3.8-flash")) (vec 1 0))
             ((mem-str-p tk (list "claude-opus-5" "claude-opus-4-8" "claude-opus-4-7"
                                  "claude-sonnet-5-5" "claude-sonnet-5")) (vec 2 0))
             ((equal tk "gpt-5.6-sol") (vec 4 0))

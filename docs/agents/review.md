@@ -6,7 +6,7 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 
 - **Zero Unreviewed Pushes:** NEVER push unreviewed changes to `main`. Self-review never satisfies any review gate.
 - **Four-Family Allowlist (`{Gemini: 1, Claude: 2, OpenAI: 4, Muse: 8}`):**
-  - Designated panel seats: Gemini (`gemini-4-neon`, alias `neon`), Claude (`claude-opus-5-6`, alias `opus`, fallback `claude-opus-5-5`), OpenAI (`gpt-6.2-sol`, alias `sol`, legacy/fallback `gpt-6.3-astra`, `gpt-6.3-astra-aws`, `gpt-6-luna`, `gpt-6.1-sol`) and Muse (strictly the exact literal lowercase token `muse` only; uppercase, suffixed, or unlisted tokens are rejected fail-closed).
+  - Designated panel seats: Gemini (`gemini-4-neon`, alias `neon`, `gemini-4-carbon`, `gemini-helium`), Claude (`claude-opus-5-6`, alias `opus`, fallback `claude-opus-5-5`), OpenAI (`gpt-6.2-sol`, alias `sol`, legacy/fallback `gpt-6.3-astra`, `gpt-6.3-astra-aws`, `gpt-6-luna`, `gpt-6.1-sol`) and Muse (strictly the exact literal lowercase token `muse` only; uppercase, suffixed, or unlisted tokens are rejected fail-closed).
   - Two models from one family never fill two seats and duplicate same-family entries in `Reviewed-By:` are rejected. Syntax requires an ASCII space before `(`, no empty comma fields, no control whitespace, and exact `(0C/0H/0M)` or `(0C/0H/0M/<N>L)` without interior spaces.
 - **Tiered `3 / 2 / 1` Path Classification (Maximum Tier Across Touched Paths, Fail-Closed Default Tier 2):**
   - **Tier 3 (`>= 3` distinct designated panel families, unanimous `0C/0H/0M`):** ALL changes touching `src/`, crypto/TLS/QUIC/Noise/sealing/keychain/auth/security/sandbox/ACR modules (including auth/security `lib/web/` such as `auth.aln`/`oidc.aln`/`mw.aln`/`webhook*.aln`, `lib/secret_mods/webauth*`, and `lib/browser/cors|csp`), `tests/crypto*`, `tests/security*`, `tests/ci/`, `ext/*crypt*`, `ext/*security*`, the Tier 1 burn-down list, `.githooks/`, `.github/`, `tools/ci/`, `Makefile`/`GNUmakefile`, release/packaging/deployer scripts (`install.sh`, `install.ps1`, `packaging/`, `tools/scripts/release/`, `tools/scripts/deploy_oss_playground.aln`), Perf-Guard budgets/ledger/Debt-Bank/GPU/ML guards (`bench/perf_guard/`, `bench/history/perf_guard*`, `tools/scripts/history/bench_history*`, `tools/scripts/check-pure-aln-gpu.aln`, `tools/scripts/ml_guard/`, `tools/scripts/check_pre_push.aln`, `tools/scripts/perf_guard*`, `sync-doc-links.aln`), every file under `bench/verify/` except non-crypto `*.lean` and `*.md` (plus all crypto/TLS/QUIC/keystore/JWT `*.lean` proofs and any `100755` `bench/verify/` file), external GitHub PRs (`--require-3-llm`) and wave consolidations.
@@ -187,7 +187,7 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
    `docs/why-alien-is-fast.md`, the owning `canonical docs/*.md guides`, `bench/<domain>/README.md`, and
    `docs/rendered/`, and pass both `./tools/scripts/update-bench-docs.aln --check` and
    `./tools/scripts/sync-doc-links.aln --check`.
-3. **Universal 3-Frontier-LLM Adversarial Audit + Big-O Gate:** Independent read-only red-team approval (`0C/0H/0M`) from any 3 distinct designated families (`gemini-4-neon`, `claude-opus-5-6`, `gpt-6.2-sol`, `muse`) over the final diff, sealing every valid finding with regression tests and fresh verification.
+3. **Universal 3-Frontier-LLM Adversarial Audit + Big-O Gate:** Independent read-only red-team approval (`0C/0H/0M`) from any 3 distinct designated families (`gemini-4-neon` / `gemini-4-carbon` / `gemini-helium`, `claude-opus-5-6`, `gpt-6.2-sol`, `muse`) over the final diff, sealing every valid finding with regression tests and fresh verification.
 4. **Full Build, Fixed-Point, Test, Proof & Hygiene Gate:** Stage-2 == Stage-3 fixed point (if `src/`
    changed), `make check-perf-guard` green, domain/sanitizer/E2E suites green (honest `[SKIP]` only for
    missing optional tools/hardware), Mobile Safari on iOS Simulator check for web/Wasm demos where
@@ -200,7 +200,7 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
 - **Split Oversized PRs:** Warmly thank contributors whose PR spans unrelated subsystems or exceeds reliable line-by-line review size, explain the reviewability concern, and ask them to split it into focused self-contained PRs.
 - **Full Verification & Tiered Multi-Family Audit on Every New or Updated PR:** Verify locally in an
   isolated worktree (build, tests, `alien-fmt --check`, ASCII, `STRICT_IP_HITS=0`) and run the required
-  panel from the 4-family allowlist (`gemini-4-neon`, `claude-opus-5-6`, `gpt-6.2-sol`, `muse`) checking correctness,
+  panel from the 4-family allowlist (`gemini-4-neon` / `gemini-4-carbon` / `gemini-helium`, `claude-opus-5-6`, `gpt-6.2-sol`, `muse`) checking correctness,
   security, edge cases, Big-O, bloat, test coverage, and Alien coding rules on every new or updated PR.
   Merge (preserving full contributor attribution) only once the required panel approves (`0C/0H/0M`), local
   verification passes, and CI is green.

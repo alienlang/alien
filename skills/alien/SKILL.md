@@ -194,7 +194,7 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
 
 ## 7. Authoritative Reference Map
 
-For 3-LLM reviews, use independent `gemini-4-neon`, `claude-opus-5-6`, and `gpt-6.3-astra` reviewers. See the review playbook below for emergency fallbacks.
+For 3-LLM reviews, use independent Gemini (`gemini-4-neon`, `gemini-4-carbon`, or `gemini-helium`), Claude (`claude-opus-5-6`), OpenAI (`gpt-6.2-sol` / `gpt-6.3-astra`), or Muse (`muse`) reviewers across distinct families. See the review playbook below for emergency fallbacks.
 
 - [Beginner Tutorial](../../docs/tutorial.md) | [Language Guide](../../docs/language-guide.md) | [API & Builtins Reference](../../docs/api-reference.md) | [CLI & Tooling](../../docs/cli-and-tooling.md)
 - [Typed Alien-S](../../docs/alien-s.md) | [Why Alien Is Fast](../../docs/why-alien-is-fast.md) | [Verification & Security](../../docs/verification-and-security.md) | [Multi-Target & C-ABI](../../docs/multi-target.md) | [Alien-Sci](https://github.com/alienlang/alien-sci)

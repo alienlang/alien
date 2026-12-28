@@ -733,7 +733,7 @@
       8
       (let ((lo (ascii-lower tok)))
         (cond
-          ((equal-any-p lo (list "gemini-4-neon" "neon" "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash")) 1)
+          ((equal-any-p lo (list "gemini-4-neon" "neon" "gemini-4-carbon" "gemini-helium" "gemini-4-argon" "gemini-3.8-flash")) 1)
           ((equal-any-p lo (list "claude-opus-5-6" "claude-opus-5-5" "claude-sonnet-5-6" "claude-opus-5"
                                  "claude-opus-4-8" "claude-opus-4-7" "claude-sonnet-5-5" "claude-sonnet-5" "opus")) 2)
           ((equal-any-p lo (list "gpt-6.2-sol" "sol" "gpt-6.1-sol" "gpt-6-luna" "gpt-5.6-sol")) 4)
