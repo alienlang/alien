@@ -1,0 +1,33 @@
+;;; Effect-polymorphic I/O seams. Backends own state, not effectful closures.
+(module ht_io
+  (import ht_abi :as a)
+  (export HybridTbeDriver HybridTbeStore cuda-call store-call fatal? unavailable-driver
+          NoCuda make-NoCuda File make-File File-token File-dev File-ino File-size File-path)
+
+  ;; Each method consumes a receiver and returns its successor, even on an error.
+  ;; `cuda-call` returns (CUresult . value), including capture-state or allocation address.
+  ;; Launch operands are (fn grid-x grid-y grid-z block-x block-y block-z shared stream args),
+  ;; where args are ordered 64-bit ABI cells; scalar C arguments consume their low 32 bits.
+  ;; Asynchronous DMA receives raw pinned host addresses. The coordinator owns their lifetime.
+  (trait (HybridTbeDriver d !e)
+    (cuda-call ((d d) (op sym) (args (vec any))) -> (pair (pair i64 any) d) !e))
+
+  ;; Store operations: open(path,size,readonly), extent(file), pread(file,off,n),
+  ;; pwrite(file,off,bytes), fsync(file), close(file). The reply pair is (Reply . successor).
+  (trait (HybridTbeStore s !e)
+    (store-call ((s s) (op sym) (args (vec any))) -> (pair a/Reply s) !e))
+
+  ;; Identity is by open inode, not the spelling of its path. Anonymous files use nil dev/ino.
+  (struct File (token i64) (dev any) (ino any) (size i64) (path str))
+
+  ;; The centralized fatal set is also checked during resource cleanup.
+  (def fatal? ((rc i64)) -> bool
+    (or (= rc 3) (= rc 4) (= rc 46) (= rc 201) (= rc 214) (= rc 700) (= rc 702)
+        (= rc 709) (= rc 710) (and (>= rc 714) (<= rc 719)) (= rc 803) (= rc 810) (= rc 911) (= rc 999)))
+
+  ;; The CPU runtime never attempts a CUDA operation.
+  (struct NoCuda)
+  (def unavailable-driver () -> NoCuda (make-NoCuda))
+  (impl (HybridTbeDriver NoCuda)
+    (def cuda-call ((d NoCuda) (op sym) (args (vec any))) -> (pair (pair i64 any) NoCuda)
+      (error (cat "CPU hybrid table called CUDA: " (str op))))))
