@@ -993,6 +993,69 @@
                   (peg/pegparseopts-with-limits po (peg/peglimits-with-max-stack-depth (peg/default-peg-limits) 64)))
            ((r/Err _) t) ((r/Ok _) nil)))))
 
+;; True iff stride-4 FastPlan bytecode contains opcode op.
+(def- has-fop? ((code i32-vec) (i i64) (end i64) (op i64)) -> bool
+  (cond ((fx>= i end) nil)
+        ((fx= (fxand (i32-vec-ref code i) 31) op) t)
+        (t (has-fop? code (fx+ i 4) end op))))
+
+;; Verifies peg_opt fast paths: the 64-byte literal merge limit (64 vs 65 B, read from the plan's literals), bit-31
+;; bytes in opt-first-into and leading-guard-into, cut gating, and high-indeg leaf inlining. An overlapping fast span
+;; parses the same either way, so that check reads the plan opcodes. Merging follow sets with different whitespace
+;; would accept a grammar that reparses A at the same offset, so that parse must finish within a small step budget.
+(def- verify-peg-opt-fastpaths? () -> bool
+  (let* ((s32 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (s33 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+         (lit64-src (cat "S <- '" s32 "' '" s32 "' !.\n"))
+         (lit65-src (cat "S <- '" s32 "' '" s33 "' !.\n"))
+         (lits64 (opt/fastplan-lits (must-fastplan (must-compile lit64-src))))
+         (lits65 (opt/fastplan-lits (must-fastplan (must-compile lit65-src))))
+         (hi-src "S <- ('\\x1f' / '\\x3f' / '\\x5f' / '\\x7f' / '\\x9f' / '\\xbf' / '\\xdf' / '\\xff')+ !.\n")
+         (hi-first-src "S <- <s: (('a' / '\\x1f') 'x' / 'b' 'y' / 'c' 'z') !.>\n")
+         (hi-first-g (must-compile hi-first-src))
+         (hi-lg-src "S <- <s: ('\\x1f' 'b')* ('c' / '\\x1f')>\n")
+         (hi-lg-g (must-compile hi-lg-src))
+         (span-ov-src "S <- <s: '\"' ([a-z]+ / 'a' '!')* '\"'>\n")
+         (span-ov-code (opt/fastplan-code (must-fastplan (must-compile span-ov-src))))
+         (span-dj-code (opt/fastplan-code (must-fastplan (must-compile "S <- <s: '\"' ([a-z]+ / 'A' '!')* '\"'>\n"))))
+         (ws-src "S <- ([ \\t]* A)+ !.\nA <- 'a' [ \\n]* 'b' / 'c'\n")
+         (ws-same-src "S <- ('1' A [ \\t]* 'x' / '2' A [ \\t]* 'y') !.\nA <- 'b' ([ \\t]* 'z' A)?\n")
+         (ws-diff-src "S <- '1' O [ \\t]* 'x' / '2' A !.\nA <- O ' ' 'z' A / 'c'\nO <- 'b' ([ \\t]* 'z' A [ \\t]* 'q')?\n")
+         (ws-opts (peg/pegparseopts-with-limits (peg/default-parse-opts)
+                    (peg/peglimits-with-max-steps (peg/default-peg-limits) 100000)))
+         (cut-src "S <- 'k' ^ '1' / 'k' '2'\n")
+         (leaf-src (cat "S <- 'a' L 'b' L 'c' L 'd' L 'e' L 'f' L !.\n" "L <- [0-9]+\n"))
+         (b31 (bytes-byte 31)))
+    (and (fx= (vec-len lits64) 1)
+         (fx= (string-length (vec-ref lits64 0)) 64)
+         (fx= (vec-len lits65) 2)
+         (small-canon? lit64-src (cat s32 s32))
+         (small-canon? lit65-src (cat s32 s33))
+         (small-canon? hi-src (cat b31 (bytes-byte 63) (bytes-byte 95) (bytes-byte 127)
+                                   (bytes-byte 159) (bytes-byte 191) (bytes-byte 223) (bytes-byte 255)))
+         (peg/peg-match? hi-first-g (cat b31 "x"))
+         (small-canon? hi-first-src (cat b31 "x"))
+         (small-canon? hi-first-src "ax")
+         (not (peg/peg-match? hi-first-g (cat b31 "y")))
+         (not (peg/peg-match? hi-first-g b31))
+         (not (peg/peg-match? hi-first-g "bx"))
+         (peg/peg-match? hi-lg-g b31)
+         (small-canon? hi-lg-src b31)
+         (small-canon? hi-lg-src (cat b31 "b" b31))
+         (has-fop? span-dj-code 0 (i32-vec-len span-dj-code) 30)
+         (not (has-fop? span-ov-code 0 (i32-vec-len span-ov-code) 30))
+         (small-canon? span-ov-src "\"ab\"")
+         (small-canon? ws-src "a \nb\tc")
+         (not (null (vm/peggrammar-fast (must-compile ws-same-src))))
+         (small-canon? ws-same-src "1b zb x")
+         (small-canon? ws-diff-src "2b zc")
+         (match (peg/peg-parse-opts (must-compile ws-diff-src) (cat "2" (rep-s "b z" 18) "c") ws-opts)
+           ((r/Ok nd) (fx= (peg/pegnode-end nd) 56)) ((r/Err _) nil))
+         (small-canon? cut-src "k1")
+         (match (peg/peg-parse (must-compile cut-src) "k2") ((r/Err _) t) ((r/Ok _) nil))
+         (peg/peg-match? (must-compile leaf-src) "a1b2c3d4e5f6")
+         (small-canon? leaf-src "a1b2c3d4e5f6"))))
+
 ;; Entry point returning pass marker when all FastPlan optimization and security checks succeed.
 (def main () -> str
   (cond
@@ -1005,4 +1068,5 @@
     ((not (verify-mutant-killers?)) "FAIL: mutant-killers")
     ((not (verify-swar-spans?)) "FAIL: swar-spans")
     ((not (verify-small-logs?)) "FAIL: small-logs")
+    ((not (verify-peg-opt-fastpaths?)) "FAIL: peg-opt-fastpaths")
     (t "PEG_OPT_REGRESS_OK ALL_TESTS_PASSED")))
