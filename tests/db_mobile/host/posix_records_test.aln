@@ -1,387 +1,8 @@
 #!/usr/bin/env alien-run
-;;; Differential checks for the POSIX bounded reads and edition records.
-;;; The deterministic corpus and mutant runner are in Alien. The temporary C caller keeps the
-;;; retired C paths and compares their POSIX trace, outputs, edition state and cache to production.
+;;; Build and run the native differential checks for POSIX bounded reads and edition records.
 
 (import sh :as sh)
 (import str :as s)
-
-;; POSIX observation bridge for the adapter and the retired functions.
-(def- observe-source () -> str
-  (cat
-    "/* POSIX observations are scripted for the bounded-read comparison. Manifest records use real files. */\n"
-    "#define _GNU_SOURCE\n"
-    "#include <sys/stat.h>\n"
-    "#include <sys/wait.h>\n"
-    "#include <signal.h>\n"
-    "#include <unistd.h>\n"
-    "#include <errno.h>\n"
-    "#include <inttypes.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdint.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <string.h>\n"
-    "\n"
-    "typedef struct ReadCase {\n"
-    "    uint64_t cap, max, stat_size, actual_size, fault, options;\n"
-    "} ReadCase;\n"
-    "\n"
-    "typedef struct ReadResult {\n"
-    "    uint64_t size;\n"
-    "    size_t got;\n"
-    "    int status;\n"
-    "    unsigned calls;\n"
-    "    uint64_t trace[96][3];\n"
-    "    uint8_t bytes[1024];\n"
-    "} ReadResult;\n"
-    "\n"
-    "static const ReadCase *read_case;\n"
-    "static ReadResult *read_result;\n"
-    "\n"
-    "static int read_event(uint64_t op, uint64_t offset, uint64_t count) {\n"
-    "    if (read_result->calls == 96) abort();\n"
-    "    unsigned i = read_result->calls++;\n"
-    "    read_result->trace[i][0] = op;\n"
-    "    read_result->trace[i][1] = offset;\n"
-    "    read_result->trace[i][2] = count;\n"
-    "    return read_case->fault == i + 1;\n"
-    "}\n"
-    "\n"
-    "static ssize_t observe_pread(int fd, void *buf, size_t count, off_t off) {\n"
-    "    if (!read_case) return pread(fd, buf, count, off);\n"
-    "    const ReadCase *c = read_case;\n"
-    "    if (read_event(1, off, count)) {\n"
-    "        errno = c->options & 8 ? EINTR : EIO;\n"
-    "        return -1;\n"
-    "    }\n"
-    "    size_t remain = (uint64_t)off < c->actual_size ? c->actual_size - (uint64_t)off : 0;\n"
-    "    if (remain > count) remain = count;\n"
-    "    if ((c->options & 16) && remain > 37) remain = 37;\n"
-    "    memset(buf, 1 + off % 251, remain);\n"
-    "    return (ssize_t)remain;\n"
-    "}\n"
-    "\n"
-    "static int observe_fstat(int fd, struct stat *st) {\n"
-    "    if (!read_case) return fstat(fd, st);\n"
-    "    if (read_event(2, 0, 0)) {\n"
-    "        errno = EIO;\n"
-    "        return -1;\n"
-    "    }\n"
-    "    *st = (struct stat){ .st_mode = read_case->options & 4 ? S_IFDIR : S_IFREG,\n"
-    "                         .st_size = (off_t)read_case->stat_size };\n"
-    "    return 0;\n"
-    "}\n"
-    "\n"
-    "#define pread observe_pread\n"
-    "#define fstat observe_fstat\n"
-    "#include \"adm_store_posix.c\"\n"
-    "\n"
-    "/* The prior C implementation, using the same POSIX observations and codecs. */\n"
-    "static AdmStatus retired_read_bounded(int fd, uint8_t *buf, size_t cap, uint64_t max, uint64_t *size, size_t *got) {\n"
-    "    int err = 0;\n"
-    "    size_t n = 0, more = 0;\n"
-    "    int rc = cap >= 64 && max >= cap ? pread_all(fd, buf, cap, 0, &n, &err) : 0;\n"
-    "    if (rc < 0) return errno_status(18, err);\n"
-    "    if (rc && n && size) *size = n;\n"
-    "    if (!rc || !n) {\n"
-    "        struct stat st;\n"
-    "        uint8_t extra;\n"
-    "        if (fstat(fd, &st)) return ADM_ERR_IO;\n"
-    "        rc = (int)adm_sp_s_read_stat(!size, S_ISREG(st.st_mode), st.st_size, max, cap);\n"
-    "        if (size && rc != ADM_ERR_CORRUPT) *size = st.st_size;\n"
-    "        if (rc < 0) return (AdmStatus)rc;\n"
-    "        if (size) return *size && pread_all(fd, buf, *size, 0, got, NULL) < 0 ? ADM_ERR_IO : ADM_OK;\n"
-    "        if (rc == 1) n = cap + 1;\n"
-    "        else if ((rc = pread_all(fd, buf, cap, 0, &n, NULL)) == 0)\n"
-    "            rc = pread_all(fd, &extra, 1, cap, &more, NULL);\n"
-    "        if (rc < 0) return ADM_ERR_IO;\n"
-    "    }\n"
-    "    if (got) *got = n + more;\n"
-    "    return ADM_OK;\n"
-    "}\n"
-    "\n"
-    "static ReadState retired_read_file_bounded(AdmStore *store, int dir, const char *name, uint8_t *buf, size_t cap, size_t *got) {\n"
-    "    if (got) *got = 0;\n"
-    "    if (fault_should_fail(store, ADM_FAULT_REC_READ, name, NULL)) return READ_UNREADABLE;\n"
-    "    int fd = open_ro_nf(dir, name);\n"
-    "    if (fd < 0) return errno == ENOENT ? READ_ABSENT : READ_UNREADABLE;\n"
-    "    uint64_t max = store && store->faults.fail_op != ADM_FAULT_NONE ? 0 : 512;\n"
-    "    return close_result(fd, retired_read_bounded(fd, buf, cap, max, NULL, got)) == ADM_OK ? READ_OK : READ_UNREADABLE;\n"
-    "}\n"
-    "\n"
-    "static int retired_fast_slot(const EdManPref *p, uint8_t *pay) {\n"
-    "    int win = (p->plan & 2) != 0, oth = p->fd[1 - win];\n"
-    "    uint8_t hdr[32];\n"
-    "    if (pread_all(p->fd[win], pay, ADM_ADMN_SLOT_BYTES, 0, NULL, NULL) ||\n"
-    "        (oth >= 0 && pread_all(oth, hdr, 32, 0, NULL, NULL))) return -1;\n"
-    "    int64_t dec = adm_s_admn_fast_pair_decide(pay, 32, hdr, oth >= 0 ? 32 : 0, oth >= 0);\n"
-    "    if (dec <= 0) return dec < 0 ? -1 : win;\n"
-    "    memcpy(pay, hdr, 32);\n"
-    "    return pread_all(oth, pay + 32, ADM_ADMN_SLOT_BYTES - 32, 32, NULL, NULL) ? -1 : 1 - win;\n"
-    "}\n"
-    "\n"
-    "static bool retired_inspect_record(AdmStore *s, int fd, const char *enc, AdmEdClass *ed, int k, AdmStoreHandle *h,\n"
-    "                           const EdManPref *p) {\n"
-    "    uint8_t buf[512], *slot = k < 3 ? NULL : adm_store_borrow_slot_buf(p ? s : NULL);\n"
-    "    uint8_t *b = slot ? slot + ADM_SLOT_FRAME_HEAD : buf;\n"
-    "    size_t n = slot ? ADM_ADMN_SLOT_BYTES : sizeof(buf);\n"
-    "    ReadState rs = k >= 3 && !slot ? READ_UNREADABLE : p ? READ_OK : retired_read_file_bounded(s, fd, ed_files[k], b, n, &n);\n"
-    "    if (p && slot) k = 3 + retired_fast_slot(p, b);\n"
-    "    if (p && k < 3) rs = READ_ABSENT; /* No winner: discard the speculative buffer and retry both. */\n"
-    "    AdmStatus rc = ADM_ERR_CORRUPT;\n"
-    "    if (rs == READ_OK && (slot ? n == ADM_ADMN_SLOT_BYTES : n <= sizeof(buf))) {\n"
-    "        if (!k) rc = adm_admd_decode(b, n, ed->ed_id, enc, &ed->destroy_rec);\n"
-    "        else if (k == 1) rc = adm_admk_decode(b, n, ed->ed_id, enc, &ed->created_rec);\n"
-    "        else if (k == 2) rc = adm_admt_decode(b, n, ed->ed_id, enc, &ed->stable_rec);\n"
-    "        else rc = adm_admn_slot_header(b, n, k == 3 ? &ed->slot0_hdr : &ed->slot1_hdr);\n"
-    "    }\n"
-    "    int plan = adm_sp_s_record((uint8_t *)ed, sizeof(*ed), p ? k + 2 : k, rs, n, rc == ADM_OK);\n"
-    "    if (slot && h && plan) {\n"
-    "        *(k == 3 ? &h->cached_m0 : &h->cached_m1) = slot;\n"
-    "        *(k == 3 ? &h->cached_m0_len : &h->cached_m1_len) = n;\n"
-    "    } else adm_store_release_slot_buf(s, slot);\n"
-    "    return plan == 1;\n"
-    "}\n"
-    "\n"
-    "\n"
-    "\n"
-  ))
-
-;; Bounded-read and direct leaf comparisons.
-(def- read-source () -> str
-  (cat
-    "#undef pread\n"
-    "#undef fstat\n"
-    "static void observe_read(const ReadCase *c, bool current, ReadResult *r) {\n"
-    "    memset(r, 0, sizeof(*r));\n"
-    "    r->size = 112233;\n"
-    "    r->got = 778899;\n"
-    "    read_case = c;\n"
-    "    read_result = r;\n"
-    "    uint64_t *size = c->options & 1 ? NULL : &r->size;\n"
-    "    size_t *got = c->options & 2 ? NULL : &r->got;\n"
-    "    r->status = (current ? read_bounded : retired_read_bounded)(7, r->bytes, c->cap, c->max, size, got);\n"
-    "    read_case = NULL;\n"
-    "}\n"
-    "\n"
-    "static bool compare_read(const ReadCase *c) {\n"
-    "    ReadResult old, new;\n"
-    "    observe_read(c, false, &old);\n"
-    "    observe_read(c, true, &new);\n"
-    "    return !memcmp(&old, &new, sizeof(old));\n"
-    "}\n"
-    "\n"
-    "/* The normalized stat row has five signed words. Compare all bytes, including the guard words. */\n"
-    "static bool compare_stat(const ReadCase *c) {\n"
-    "    int64_t old[7] = { (int64_t)c->options, 11, 22, 33, 44, 55, 66 }, new[7];\n"
-    "    memcpy(new, old, sizeof(new));\n"
-    "    int64_t len = c->fault == 0 ? 39 : 40;\n"
-    "    bool reg = c->options & 1;\n"
-    "    if (len >= 40) {\n"
-    "        old[0] |= reg ? 24 : 8;\n"
-    "        old[1] = (int64_t)c->cap;\n"
-    "        old[2] = (int64_t)c->max;\n"
-    "        old[3] = (int64_t)c->stat_size;\n"
-    "        old[4] = (int64_t)c->actual_size;\n"
-    "    }\n"
-    "    int64_t rc = adm_sp_s_man_stat((uint8_t *)new, len, reg, c->cap, c->max, c->stat_size, c->actual_size);\n"
-    "    return rc == (len >= 40) && !memcmp(old, new, sizeof(old));\n"
-    "}\n"
-    "\n"
-    "static bool compare_decoder(const ReadCase *c) {\n"
-    "    int k = (int)c->fault - 1;\n"
-    "    int rs = c->options & 3;\n"
-    "    bool slot = c->options & 4;\n"
-    "    uint64_t n = c->stat_size;\n"
-    "    int expect = -1;\n"
-    "    if (rs == READ_OK && k >= 0 && k <= 6) {\n"
-    "        if (k < 3 && !slot && n <= 512) expect = k;\n"
-    "        if (k >= 3 && slot && n == ADM_ADMN_SLOT_BYTES) expect = k > 4 ? k - 2 : k;\n"
-    "    }\n"
-    "    return expect == adm_sp_s_record_decoder(k, rs, n, slot);\n"
-    "}\n"
-    "\n"
-  ))
-
-;; Real edition files exercise both codec dispatch paths and cached slot ownership.
-(def- record-source () -> str
-  (cat
-    "/* Leave a prefix on disk, then kill the writer before it can finish the slot. */\n"
-    "static int crash_write(int fd, const uint8_t *buf, size_t n) {\n"
-    "    pid_t pid = fork();\n"
-    "    if (pid < 0) return -1;\n"
-    "    if (pid == 0) {\n"
-    "        if (write(fd, buf, n) == (ssize_t)n && fsync(fd) == 0) kill(getpid(), SIGKILL);\n"
-    "        _exit(4);\n"
-    "    }\n"
-    "    int status;\n"
-    "    pid_t waited;\n"
-    "    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);\n"
-    "    return waited == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL ? 0 : -1;\n"
-    "}\n"
-    "\n"
-    "static int write_record(int dir, int k, unsigned kind, unsigned generation) {\n"
-    "    uint8_t buf[ADM_ADMN_SLOT_BYTES] = {0};\n"
-    "    size_t n = sizeof(buf);\n"
-    "    const char *id = \"0123456789abcdef\";\n"
-    "    if (unlinkat(dir, ed_files[k], 0) != 0 && errno != ENOENT) return -1;\n"
-    "    if (kind == 0) return 0;\n"
-    "    if (kind == 7) return symlinkat(\"absent\", dir, ed_files[k]);\n"
-    "    if (k < 3) {\n"
-    "        AdmCreationRec a = { .mode = ADM_DUR_MODE_NORMAL, .cls = ADM_DUR_CLASS_TERM, .heap_budget = 1000 };\n"
-    "        AdmDestroyRec d = { .mode = a.mode, .cls = a.cls };\n"
-    "        strcpy(a.ed_id, id);\n"
-    "        strcpy(d.ed_id, id);\n"
-    "        strcpy(a.enc_name, \"db\");\n"
-    "        strcpy(d.enc_name, \"db\");\n"
-    "        AdmStatus rc = k == 0 ? adm_admd_encode(&d, buf, sizeof(buf), &n) :\n"
-    "                       (k == 1 ? adm_admk_encode : adm_admt_encode)(&a, buf, sizeof(buf), &n);\n"
-    "        if (rc != ADM_OK) return -1;\n"
-    "    } else {\n"
-    "        memcpy(buf, \"ADMN\", 4);\n"
-    "        buf[4] = 1;\n"
-    "        buf[8] = (uint8_t)generation;\n"
-    "        buf[16] = ADM_DUR_MODE_NORMAL;\n"
-    "        buf[17] = ADM_DUR_CLASS_TERM;\n"
-    "        buf[20] = 1;\n"
-    "        uint32_t crc = adm_crc32c(buf, n - 4);\n"
-    "        for (unsigned i = 0; i < 4; i++) buf[n - 4 + i] = (uint8_t)(crc >> (8 * i));\n"
-    "    }\n"
-    "    if (kind == 2) n /= 2;\n"
-    "    if (kind == 3) buf[n - 1] ^= 1;\n"
-    "    if (kind == 4) buf[0] ^= 1;\n"
-    "    if (kind == 5) n = 0;\n"
-    "    if (kind == 6 && k < 3) n = 513;\n"
-    "    int fd = openat(dir, ed_files[k], O_WRONLY | O_CREAT | O_EXCL, 0600);\n"
-    "    if (fd < 0) return -1;\n"
-    "    int rc = kind == 8 ? crash_write(fd, buf, n / 2) : write(fd, buf, n) == (ssize_t)n ? 0 : -1;\n"
-    "    return close(fd) == 0 ? rc : -1;\n"
-    "}\n"
-    "\n"
-    "static bool same_cache(const uint8_t *a, size_t na, const uint8_t *b, size_t nb) {\n"
-    "    return na == nb && !!a == !!b && (!a || !memcmp(a + ADM_SLOT_FRAME_HEAD, b + ADM_SLOT_FRAME_HEAD, na));\n"
-    "}\n"
-    "\n"
-    "static bool same_edition(const AdmEdClass *a, const AdmEdClass *b, const AdmStoreHandle *h, const AdmStoreHandle *j) {\n"
-    "    return !memcmp(a, b, sizeof(*a)) &&\n"
-    "           same_cache(h->cached_m0, h->cached_m0_len, j->cached_m0, j->cached_m0_len) &&\n"
-    "           same_cache(h->cached_m1, h->cached_m1_len, j->cached_m1, j->cached_m1_len);\n"
-    "}\n"
-    "\n"
-    "static bool compare_records(int dir, const ReadCase *c) {\n"
-    "    int k = (int)(c->cap % 5);\n"
-    "    bool fast = k >= 3 && (c->options & 1);\n"
-    "    if (fast) k = 3;\n"
-    "    if (write_record(dir, k, c->max % 8, 1) < 0 ||\n"
-    "        (fast && write_record(dir, 4, c->stat_size % 9, 1 + c->actual_size % 7) < 0)) exit(4);\n"
-    "    EdManPref p = { .fd = { -1, -1 }, .idx_sfd = -1, .plan = (c->options & 2) != 0 ? 2 : 0 };\n"
-    "    if (fast) for (int i = 0; i < 2; i++) p.fd[i] = open_ro_nf(dir, ed_files[i + 3]);\n"
-    "    AdmEdClass old, new;\n"
-    "    memset(&old, 0, sizeof(old));\n"
-    "    strcpy(old.ed_id, \"0123456789abcdef\");\n"
-    "    memcpy(&new, &old, sizeof(old));\n"
-    "    AdmStoreHandle a = {0}, b = {0};\n"
-    "    bool x = retired_inspect_record(NULL, dir, \"db\", &old, k, &a, fast ? &p : NULL);\n"
-    "    bool y = inspect_record(NULL, dir, \"db\", &new, k, &b, fast ? &p : NULL);\n"
-    "    bool same = x == y && same_edition(&old, &new, &a, &b);\n"
-    "    if (same && fast && !x) {\n"
-    "        for (int j = 3; j <= 4; j++) {\n"
-    "            bool a_ok = retired_inspect_record(NULL, dir, \"db\", &old, j, &a, NULL);\n"
-    "            bool b_ok = inspect_record(NULL, dir, \"db\", &new, j, &b, NULL);\n"
-    "            same = same && a_ok == b_ok && same_edition(&old, &new, &a, &b);\n"
-    "        }\n"
-    "    }\n"
-    "    if (c->options & 4)\n"
-    "        same = same && !x && old.slot0_valid && !old.slot1_valid &&\n"
-    "               a.cached_m0_len == ADM_ADMN_SLOT_BYTES && a.cached_m1_len == ADM_ADMN_SLOT_BYTES / 2;\n"
-    "    free(a.cached_m0); free(a.cached_m1); free(b.cached_m0); free(b.cached_m1);\n"
-    "    close_fd_p(&p.fd[0]); close_fd_p(&p.fd[1]);\n"
-    "    return same;\n"
-    "}\n"
-    "\n"
-  ))
-
-;; Run the same complete case list against the baseline and every mutant.
-(def- main-source () -> str
-  (cat
-    "int main(int argc, char **argv) {\n"
-    "    if (argc != 3) return 4;\n"
-    "    FILE *input = fopen(argv[1], \"r\");\n"
-    "    int dir = open(argv[2], O_RDONLY | O_DIRECTORY);\n"
-    "    if (!input || dir < 0) return 4;\n"
-    "    unsigned count[4] = {0};\n"
-    "    unsigned kind;\n"
-    "    ReadCase c;\n"
-    "    while (fscanf(input, \"%u %\" SCNu64 \" %\" SCNu64 \" %\" SCNu64 \" %\" SCNu64 \" %\" SCNu64 \" %\" SCNu64,\n"
-    "                  &kind, &c.cap, &c.max, &c.stat_size, &c.actual_size, &c.fault, &c.options) == 7) {\n"
-    "        if (kind >= 4) return 4;\n"
-    "        const char *names[] = { \"bounded read\", \"manifest stat\", \"decoder\", \"record wrapper\" };\n"
-    "        bool same = kind == 0 ? compare_read(&c) : kind == 1 ? compare_stat(&c) :\n"
-    "                    kind == 2 ? compare_decoder(&c) : compare_records(dir, &c);\n"
-    "        if (!same) {\n"
-    "            printf(\"[MISMATCH] %s case %u\\n\", names[kind], count[kind]);\n"
-    "            return 3;\n"
-    "        }\n"
-    "        count[kind]++;\n"
-    "    }\n"
-    "    if (!feof(input) || count[0] != 8192 || count[1] != 1024 || count[2] != 576 || count[3] != 512) return 4;\n"
-    "    fclose(input);\n"
-    "    close(dir);\n"
-    "    puts(\"[PASS] POSIX records: 10304 differential cases\");\n"
-    "    return 0;\n"
-    "}\n"
-  ))
-
-;; One record of unsigned inputs for the C caller.
-(def- row ((fields (list any))) -> str
-  (if (null fields) "\n" (cat (str (car fields)) " " (row (cdr fields)))))
-
-;; One step of a reproducible generator. Every multiplication fits a fixnum.
-(def- next-seed ((seed i64)) -> i64
-  (fxmod (fx* seed 48271) 2147483647))
-
-;; Deliberate edges make syscall order, partial output and size-limit checks observable.
-(def- read-edges () -> (vec str)
-  (vec "0 64 64 0 0 0 0\n"
-       "0 64 64 99 1 0 0\n"
-       "0 64 64 3 0 1 8\n"
-       "0 64 64 3 12 1 0\n"
-       "0 8 9 3 3 0 0\n"
-       "0 8 9 8 9 0 1\n"
-       "0 8 9 9 0 0 1\n"
-       "0 8 9 0 0 0 0\n"
-       "0 8 9 8 9 1 1\n"
-       "0 8 9 10 5 0 0\n"
-       "0 8 9 18446744073709551615 0 0 0\n"
-       "0 64 64 64 63 0 6\n"
-       "0 18446744073709551615 18446744073709551615 8 0 0 0\n"
-       "0 9223372036854775807 9223372036854775807 0 1 0 0\n"
-       "0 8 9 1 1 0 4\n"
-       "0 8 9 9 9 0 0\n"))
-
-;; Randomized bounded reads, normalized stat rows, exhaustive decoder edges and real record files.
-(def- inputs ((kind i64) (i i64) (n i64) (seed i64) (acc (list str))) -> (list str)
-  (if (fx= i n)
-    acc
-    (let* ((a (next-seed seed)) (b (next-seed a)) (c (next-seed b)) (d (next-seed c))
-           (size-edges (vec 0 511 512 513 65535 65536 65537 "18446744073709551615"))
-           (text (cond
-                   ((and (= kind 0) (< i 16)) (at (read-edges) i))
-                   ((= kind 0) (row (list 0 (fxmod a 1025) (fxmod b 1100) (fxmod c 1100) (fxmod d 1025)
-                                          (fxmod (fxshr a 12) 7) (fxmod (fxshr b 12) 32))))
-                   ((= kind 1) (row (list 1 b (fxmod c 5) (if (fx= (fxand a 1) 0) d "18446744073709551615") a
-                                          (fxmod (fxshr b 10) 8) (fxmod c 32))))
-                   ((= kind 2) (row (list 2 0 0 (at size-edges (fxmod i 8)) 0 (fxmod (fx/ i 8) 9) (fx/ i 72))))
-                   (t (row (list 3 (fxmod a 5) (fxmod b 8) (fxmod c 8) (fxmod d 7) 0 (fxmod (fxshr a 9) 4)))))))
-      (inputs kind (fx+ i 1) n d (cons text acc)))))
-
-;; Include both fast-pair winners and a killed writer whose torn alternate needs a slow retry.
-(def- corpus () -> str
-  (let* ((r (inputs 0 0 8192 1223 nil))
-         (s (inputs 1 0 1024 2927 r))
-         (d (inputs 2 0 576 72 s))
-         (p (cons "3 3 1 8 2 0 5\n" (cons "3 3 1 1 2 0 1\n" (cons "3 3 1 1 2 0 3\n" d)))))
-    (string-join (reverse (inputs 3 3 512 3581 p)) "")))
 
 ;; Replace exactly one statement. A missing or ambiguous source fragment cannot count as a kill.
 (def- plant ((src str) (before str) (after str)) -> (? str)
@@ -437,16 +58,29 @@
   (command (append (list alien "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" target "--file" src "--out-obj" obj)
                    extra)))
 
-;; Link the C caller against just the codec and file leaves it can reach.
-(def- link-case ((cc str) (wd str) (core str) (obj str)) -> bool (!io !exec)
-  (command (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-ffunction-sections"
-                 "-fdata-sections" "-Wl,--gc-sections" (cat "-I" core)
-                 (sh/path-join wd "driver.c") obj (sh/path-join wd "codec.o") (sh/path-join wd "core.o") (sh/path-join wd "store.o")
-                 "-pthread" "-o" (sh/path-join wd "driver"))))
+;; Compile production at -O0 and expose just the private functions used by the differential driver.
+;; -O0 is required because the driver calls static functions directly and interposes pread/fstat with -D:
+;; higher optimization lets Clang change static-function ABIs and lets fortified glibc headers wrap pread.
+(def- compile-adapter ((cc str) (objcopy str) (wd str) (core str) (src str)) -> bool (!io !exec)
+  (let ((raw (sh/path-join wd "adapter-local.o")) (out (sh/path-join wd "adapter.o")))
+    (and (command (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                        "-ffunction-sections" "-fdata-sections" "-Dpread=records_pread" "-Dfstat=records_fstat"
+                        (cat "-I" core) "-c" src "-o" raw))
+         (command (list objcopy "--globalize-symbol=read_bounded" "--globalize-symbol=pread_all"
+                        "--globalize-symbol=errno_status" "--globalize-symbol=close_result"
+                        "--globalize-symbol=inspect_record" raw out)))))
+
+;; Relink the unchanged Alien driver with the selected production objects.
+(def- link-case ((cc str) (wd str) (obj str)) -> bool (!io !exec)
+  (command (list cc "-Wl,--gc-sections" (sh/path-join wd "driver.o") (sh/path-join wd "shim.o")
+                 (sh/path-join wd "adapter.o") obj (sh/path-join wd "codec.o") (sh/path-join wd "core.o")
+                 (sh/path-join wd "store.o") "-pthread" "-lm" "-o" (sh/path-join wd "driver"))))
 
 ;; The first comparison must exit with its own mismatch status and diagnostic, never a build error or a crash.
-(def- observe ((wd str) (expect str)) -> bool (!io !exec)
-  (let* ((r (sh/exec-cmd (list (sh/path-join wd "driver") (sh/path-join wd "inputs") (sh/path-join wd "files")) ""))
+(def- observe ((wd str) (target str) (expect str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list "env" (cat "POSIX_RECORDS_DIR=" (sh/path-join wd "files"))
+                                          (cat "POSIX_RECORDS_ARCH=" (if (equal target "aarch64-linux") "aarch64" "x86_64"))
+                                          (sh/path-join wd "driver")) ""))
          (out (s/trim (at r 1)))
          (ok (if (equal expect "")
                (and (fx= (at r 0) 0) (equal out "[PASS] POSIX records: 10304 differential cases"))
@@ -456,7 +90,7 @@
     ok))
 
 ;; Every mutant gets a fresh build from a single independent replacement.
-(def- mutations ((cc str) (alien str) (target str) (wd str) (core str) (src str) (faults (list (vec str)))
+(def- mutations ((cc str) (objcopy str) (alien str) (target str) (wd str) (core str) (src str) (faults (list (vec str)))
                 (is-leaf bool) (n i64)) -> i64 (!io !fs !exec)
   (if (null faults) n
     (let* ((fault (car faults)) (m (plant src (at fault 1) (at fault 2)))
@@ -465,20 +99,18 @@
       (if (and m
                (if is-leaf
                  (progn (write-file leaf-src m) (leaf alien target leaf-src obj nil))
-                 (progn (write-file adapter m) t))
-               (link-case cc wd core obj) (observe wd (at fault 0)))
-        (mutations cc alien target wd core src (cdr faults) is-leaf (fx+ 1 n))
+                 (progn (write-file adapter m) (compile-adapter cc objcopy wd core adapter)))
+               (link-case cc wd obj) (observe wd target (at fault 0)))
+        (mutations cc objcopy alien target wd core src (cdr faults) is-leaf (fx+ 1 n))
         (progn (print-err (cat "[FAIL] POSIX record mutant survived or was invalid: " (at fault 2))) -1)))))
 
 ;; The unmodified production build must pass before any planted fault can be credited.
-(def- run ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run ((root str) (wd str) (cc str) (objcopy str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((core (sh/path-join root "ext/db_mobile/core")) (alien (sh/path-join root "build/alien"))
          (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
          (target (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
          (prior (sh/path-join core "adm_store_posix.c")) (source (sh/path-join core "adm_store_posix_leaf_s.aln"))
          (obj (sh/path-join wd "posix.o")) (_d (sh/mkdir-p (sh/path-join wd "files"))))
-    (write-file (sh/path-join wd "driver.c") (cat (observe-source) (read-source) (record-source) (main-source)))
-    (write-file (sh/path-join wd "inputs") (corpus))
     (cond
       ((not (and (leaf alien target source obj nil)
                  (leaf alien target (sh/path-join core "adm_codec_s.als") (sh/path-join wd "codec.o")
@@ -487,10 +119,18 @@
                        (sh/path-join wd "core.o") nil)
                  (leaf alien target (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                        (sh/path-join wd "store.o") nil)
-                 (link-case cc wd core obj) (observe wd "")))
+                 (compile-adapter cc objcopy wd core prior)
+                 (command (list cc "-std=c11" "-O2" (cat "-I" core) "-c"
+                                (sh/path-join root "tests/db_mobile/c_core/adm_test_posix_shim.c")
+                                "-o" (sh/path-join wd "shim.o")))
+                 (command (list alien "-O2" "--strict-types" "--verify-ir" "--target" target "--caps" "ffi,io,try"
+                                "--lib-dir" (sh/path-join root "tests/db_mobile/c_core")
+                                "--file" (sh/path-join root "tests/db_mobile/host/posix_records_driver.aln")
+                                "--out-obj" (sh/path-join wd "driver.o")))
+                 (link-case cc wd obj) (observe wd target "")))
        (print-err "[FAIL] POSIX records differential baseline") 1)
-      (t (let* ((l (mutations cc alien target wd core (read-file source) (leaf-faults) t 0))
-                (a (mutations cc alien target wd core (read-file prior) (adapter-faults) nil 0)))
+      (t (let* ((l (mutations cc objcopy alien target wd core (read-file source) (leaf-faults) t 0))
+                (a (mutations cc objcopy alien target wd core (read-file prior) (adapter-faults) nil 0)))
            (if (and (fx= l (len (leaf-faults))) (fx= a (len (adapter-faults))))
              (progn (print (cat "[PASS] POSIX records: " (str l) " leaf and " (str a) " adapter faults caught")) 0)
              1))))))
@@ -501,10 +141,12 @@
          (root (checkout (or (if script (sh/dirname script) (sh/cwd)) "")))
          (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
          (cc (sh/sys-which "cc"))
+         (objcopy (or (sh/sys-which "objcopy") (sh/sys-which "llvm-objcopy")))
          (rc (cond
                ((equal root "") (print-err "[FAIL] POSIX records: checkout not found") 1)
                ((not (equal os "Linux")) (print "[SKIP] POSIX records: Linux required") 0)
                ((null cc) (print "[SKIP] POSIX records: C compiler required") 0)
-               (t (sh/with-temp-dir "db-mobile-posix-records" (lambda ((wd str)) (run root wd cc)))))))
+               ((null objcopy) (print "[SKIP] POSIX records: objcopy or llvm-objcopy required") 0)
+               (t (sh/with-temp-dir "db-mobile-posix-records" (lambda ((wd str)) (run root wd cc objcopy)))))))
     (print rc)
     rc))

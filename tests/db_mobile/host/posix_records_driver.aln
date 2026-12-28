@@ -1,0 +1,406 @@
+;;; Native differential driver for the bounded-read and edition record adapter.
+
+(import adm_abi :only (abi-const abi-off abi-size))
+(import adm_test_ffi :as tf)
+
+(extern-c read-bounded "read_bounded" ((fd i32) (buf c-ptr) (cap u64) (max u64) (size c-ptr) (got c-ptr)) -> i32)
+(extern-c pread-all "pread_all" ((fd i32) (buf c-ptr) (size u64) (off u64) (got c-ptr) (err c-ptr)) -> i32)
+(extern-c errno-status "errno_status" ((site i64) (errno i32)) -> i32)
+(extern-c close-result "close_result" ((fd i32) (rc i32)) -> i32)
+(extern-c inspect-record "inspect_record"
+  ((st c-ptr) (fd i32) (name c-str) (ed c-ptr) (kind i32) (handle c-ptr) (pref c-ptr)) -> bool)
+(extern-c pread-real "pread" ((fd i32) (buf c-ptr) (size u64) (off i64)) -> i64)
+(extern-c fstat-real "fstat" ((fd i32) (st c-ptr)) -> i32)
+(extern-c errno-address "__errno_location" () -> c-ptr)
+(extern-c symlink-at "symlinkat" ((target c-str) (dir i32) (name c-str)) -> i32)
+(extern-c fork-child "fork" () -> i32)
+(extern-c exit-child "_exit" ((status i32)) -> void)
+(extern-c write-real "write" ((fd i32) (buf c-ptr) (size u64)) -> i64)
+(extern-c fsync-real "fsync" ((fd i32)) -> i32)
+(extern-c process-id "getpid" () -> i32)
+
+(extern-c read-stat "adm_sp_s_read_stat" ((unknown i64) (regular i64) (size i64) (max i64) (cap i64)) -> i64)
+(extern-c man-stat "adm_sp_s_man_stat"
+  ((row c-ptr) (n i64) (regular i64) (dev u64) (ino u64) (secs u64) (nsecs i64)) -> i64)
+(extern-c record-decoder "adm_sp_s_record_decoder" ((kind i64) (rs i64) (n u64) (slot i64)) -> i64)
+(extern-c record-plan "adm_sp_s_record" ((ed c-ptr) (n i64) (kind i64) (rs i64) (size i64) (ok i64)) -> i64)
+(extern-c fast-compare "adm_s_admn_fast_pair_decide" ((a c-ptr) (n i64) (b c-ptr) (m i64) (has i64)) -> i64)
+(extern-c borrow-slot "adm_store_borrow_slot_buf" ((st c-ptr)) -> c-ptr)
+(extern-c decode-slot "adm_admn_slot_header" ((buf c-ptr) (n u64) (out c-ptr)) -> i32)
+(extern-c decode-destroy "adm_admd_decode" ((buf c-ptr) (n u64) (id c-str) (name c-str) (out c-ptr)) -> i32)
+(extern-c decode-created "adm_admk_decode" ((buf c-ptr) (n u64) (id c-str) (name c-str) (out c-ptr)) -> i32)
+(extern-c decode-stable "adm_admt_decode" ((buf c-ptr) (n u64) (id c-str) (name c-str) (out c-ptr)) -> i32)
+(extern-c encode-destroy "adm_admd_encode" ((rec c-ptr) (out c-ptr) (cap u64) (n c-ptr)) -> i32)
+(extern-c encode-created "adm_admk_encode" ((rec c-ptr) (out c-ptr) (cap u64) (n c-ptr)) -> i32)
+(extern-c encode-stable "adm_admt_encode" ((rec c-ptr) (out c-ptr) (cap u64) (n c-ptr)) -> i32)
+
+(struct ReadInput (cap int) (max int) (size int) (actual i64) (fault i64) (options i64))
+
+;; Check optional output pointers and scripted POSIX outcomes.
+(def- option? ((c ReadInput) (mask i64)) -> bool (not (fx= (fxand (ReadInput-options c) mask) 0)))
+
+;; Each observation contains two outputs, a status, an event count, 96 trace triples and all 1024 data bytes.
+(def- result-size () -> i64 3352)
+(def- result-bytes ((r int)) -> int !ffi (ffi-ptr-add r 2328))
+
+;; A callback trap must end the run, because the C caller would otherwise read it as an I/O error.
+;; This covers trace overflow, a refused offset and any unexpected error in the callback body.
+(def- callback-guard ((body (fn () i64 !ffi))) -> i64 (!ffi !io !try)
+  (let ((r (xa-try body)))
+    (if (eq (at r 0) 'ok)
+      (at r 1)
+      (progn (print-err (cat "[FAIL] POSIX records callback: " (str (at r 1)))) (exit-child 5) 0))))
+
+;; Record the complete operation before injecting its one-based fault. Offset and count keep all
+;; 64 bits, so a request for INT64_MAX bytes cannot hide behind the 61-bit fixnum range.
+(def- read-event ((r int) (op i64) (off int) (size int)) -> bool !ffi
+  (let ((i (ffi-read-u32 r 20)))
+    (if (fx>= i 96) (error "POSIX records trace is full"))
+    (let ((at (fx+ 24 (fx* 24 i))))
+      (ffi-write-i64 r at op)
+      (ffi-write-u64 r (fx+ at 8) off)
+      (ffi-write-u64 r (fx+ at 16) size))
+    (ffi-write-i32 r 20 (fx+ i 1))
+    (fx= (tf/i64-of (tf/word 2)) (fx+ i 1))))
+
+;; Interpose only the adapter's calls. Real edition reads still use the real descriptor.
+;; A scripted negative offset is refused before the trace, the fault and any copy.
+(def- observed-pread ((fd i64) (buf int) (size int) (off int)) -> i64 !ffi
+  (let ((r (tf/word 1)))
+    (cond ((= r 0) (pread-real fd buf size off))
+          ((< off 0) (error "POSIX records pread offset is negative"))
+          ((read-event r 1 off size)
+           (ffi-write-i32 (errno-address) 0 (if (fx= (fxand (tf/i64-of (tf/word 3)) 8) 0) 5 4))
+           -1)
+          (t (let* ((actual (tf/i64-of (tf/word 5)))
+                    (remaining (if (< off actual) (- actual off) 0))
+                    (asked (if (< remaining size) remaining size))
+                    (count (if (and (> asked 37) (not (fx= (fxand (tf/i64-of (tf/word 3)) 16) 0))) 37 asked))
+                    (n (if (fixnump count) count (error "POSIX records pread count is not a fixnum"))))
+               (tf/mem-set buf (tf/i64-of (+ 1 (mod off 251))) n)
+               n)))))
+
+;; The count is size_t and the offset is off_t, which is why neither one uses a fixnum here.
+(def- records-pread ((fd i64) (buf int) (size int) (off int)) -> i64 (!ffi !io !try)
+  (callback-guard (lambda () -> i64 (observed-pread fd buf size off))))
+(export-c "records_pread" records-pread ((fd i32) (buf c-ptr) (size u64) (off i64)) -> i64 :on-error -2)
+
+;; Write the host stat layout only on a successful observation.
+(def- observed-fstat ((fd i64) (st int)) -> i64 !ffi
+  (let ((r (tf/word 1)))
+    (cond ((= r 0) (fstat-real fd st))
+          ((read-event r 2 0 0) (ffi-write-i32 (errno-address) 0 5) -1)
+          (t
+           (let* ((host (tf/i64-of (tf/word 6)))
+                  (mode (if (fx= (fxand (tf/i64-of (tf/word 3)) 4) 0) (abi-const "S_IFREG") (abi-const "S_IFDIR"))))
+             (tf/mem-set st 0 (at (abi-size "struct stat") host))
+             (ffi-write-i32 st (at (abi-off "struct stat" "st_mode") host) mode)
+             (ffi-write-u64 st (at (abi-off "struct stat" "st_size") host) (tf/word 7))
+             0)))))
+;; The retired path calls observed-fstat directly, where an uncaught trap already ends the run.
+(def- records-fstat ((fd i64) (st int)) -> i64 (!ffi !io !try)
+  (callback-guard (lambda () -> i64 (observed-fstat fd st))))
+(export-c "records_fstat" records-fstat ((fd i32) (st c-ptr)) -> i32 :on-error -2)
+
+;; The retired stat branch writes the size except on corruption, then implements the returned read action.
+(def- retired-stat ((fd i64) (buf int) (cap int) (max int) (size int) (got int) (tmp int)) -> i64 !ffi
+  (if (not (fx= (observed-fstat fd tmp) 0))
+    -16
+    (let* ((st-size (ffi-read-i64 tmp 48))
+           (mode (ffi-read-i32 tmp (at (abi-off "struct stat" "st_mode") (tf/i64-of (tf/word 6)))))
+           (reg (if (fx= (fxand mode 61440) (abi-const "S_IFREG")) 1 0))
+           (plan (read-stat (if (= size 0) 1 0) reg st-size max cap)))
+      (if (and (not (= size 0)) (not (fx= plan -6))) (ffi-write-i64 size 0 st-size))
+      (cond ((fx< plan 0) plan)
+            ((not (= size 0))
+             (if (and (not (= st-size 0)) (fx< (pread-all fd buf st-size 0 got 0) 0)) -16 0))
+            ((fx= plan 1)
+             (if (not (= got 0)) (ffi-write-u64 got 0 (+ cap 1)))
+             0)
+            (t (let* ((more (ffi-ptr-add tmp 8))
+                      (_ (ffi-write-i64 more 0 0))
+                      (rc (pread-all fd buf cap 0 tmp 0))
+                      (end (if (fx= rc 0) (pread-all fd (ffi-ptr-add tmp 16) 1 cap more 0) rc)))
+                 (cond ((fx< end 0) -16)
+                       (t (if (not (= got 0)) (ffi-write-u64 got 0 (+ (ffi-read-u64 tmp 0) (ffi-read-u64 more 0))))
+                          0))))))))
+
+;; Retired sequence for probing short reads. The POSIX loop and errno map are shared with production.
+(def- retired-read ((fd i64) (buf int) (cap int) (max int) (size int) (got int) (tmp int)) -> i64 !ffi
+  (tf/mem-set tmp 0 144)
+  (let* ((err (ffi-ptr-add tmp 8))
+         (rc (if (and (>= cap 64) (>= max cap)) (pread-all fd buf cap 0 tmp err) 0))
+         (n (ffi-read-u64 tmp 0)))
+    (cond ((fx< rc 0) (errno-status 18 (ffi-read-i32 err 0)))
+          ((and (not (fx= rc 0)) (not (= n 0)))
+           (if (not (= size 0)) (ffi-write-u64 size 0 n))
+           (if (not (= got 0)) (ffi-write-u64 got 0 n))
+           0)
+          (t (retired-stat fd buf cap max size got tmp)))))
+
+;; Compare both return statuses, output fields, syscall traces and all buffer bytes.
+(def- observe-read ((c ReadInput) (r int) (tmp int) (current bool)) -> i64 !ffi
+  (tf/mem-set r 0 (result-size))
+  (ffi-write-i64 r 0 112233)
+  (ffi-write-i64 r 8 778899)
+  (tf/set-word! 1 r)
+  (tf/set-word! 2 (ReadInput-fault c))
+  (tf/set-word! 3 (ReadInput-options c))
+  (tf/set-word! 5 (ReadInput-actual c))
+  (tf/set-word! 7 (ReadInput-size c))
+  (let* ((size (if (option? c 1) 0 r))
+         (got (if (option? c 2) 0 (ffi-ptr-add r 8)))
+         (rc (if current (read-bounded 7 (result-bytes r) (ReadInput-cap c) (ReadInput-max c) size got)
+               (retired-read 7 (result-bytes r) (ReadInput-cap c) (ReadInput-max c) size got tmp))))
+    (tf/set-word! 1 0)
+    (ffi-write-i32 r 16 rc)
+    rc))
+
+;; Compare all seven normalized stat words, including the untouched guard words.
+(def- compare-stat ((c ReadInput) (out int)) -> bool !ffi
+  (let* ((n (if (fx= (ReadInput-fault c) 0) 39 40))
+         (reg (if (option? c 1) 1 0))
+         (flags (ReadInput-options c)))
+    (ffi-write-i64 out 0 flags) (ffi-write-i64 out 8 11) (ffi-write-i64 out 16 22)
+    (ffi-write-i64 out 24 33) (ffi-write-i64 out 32 44) (ffi-write-i64 out 40 55) (ffi-write-i64 out 48 66)
+    (and (fx= (man-stat out n reg (ReadInput-cap c) (ReadInput-max c) (ReadInput-size c) (ReadInput-actual c)) (if (fx= n 39) 0 1))
+         (fx= (ffi-read-i64 out 0) (if (fx= n 39) flags (fxor flags (if (fx= reg 1) 24 8))))
+         (= (ffi-read-i64 out 8) (if (fx= n 39) 11 (ReadInput-cap c)))
+         (= (ffi-read-i64 out 16) (if (fx= n 39) 22 (ReadInput-max c)))
+         (= (ffi-read-u64 out 24) (if (fx= n 39) 33 (ReadInput-size c)))
+         (= (ffi-read-i64 out 32) (if (fx= n 39) 44 (ReadInput-actual c)))
+         (fx= (ffi-read-i64 out 40) 55) (fx= (ffi-read-i64 out 48) 66))))
+
+;; Validate the entire decoder input grid against its independent range and length predicates.
+(def- compare-decoder ((c ReadInput)) -> bool !ffi
+  (let* ((k (fx- (ReadInput-fault c) 1)) (rs (fxand (ReadInput-options c) 3))
+         (slot (option? c 4)) (n (ReadInput-size c))
+         (expect (cond ((and (fx= rs 1) (fx>= k 0) (fx< k 3) (not slot) (<= n 512)) k)
+                       ((and (fx= rs 1) (fx>= k 3) (fx<= k 6) slot (= n 65536)) (if (fx> k 4) (fx- k 2) k))
+                       (t -1))))
+    (fx= (record-decoder k rs n (if slot 1 0)) expect)))
+
+;; File names follow the record leaf's dispatch order.
+(def- record-name ((k i64)) -> str (at (vec ".destroying" ".created" ".stable" "manifest.0" "manifest.1") k))
+(def- edition-id () -> str "0123456789abcdef")
+
+;; Keep the writer's real partial write, fsync and SIGKILL, then check the exact wait status.
+(def- crash-write ((fd i64) (buf int) (n i64) (status int)) -> bool !ffi
+  (let ((pid (fork-child)))
+    (cond ((fx< pid 0) nil)
+          ((fx= pid 0)
+           (if (and (fx= (write-real fd buf n) n) (fx= (fsync-real fd) 0))
+             (tf/kill-child (process-id)))
+           (exit-child 4)
+           nil)
+          (t (and (fx= (tf/waitpid-eintr pid status) pid) (tf/killed-p (ffi-read-i32 status 0)))))))
+
+;; Encode a marker through its production codec into the prezeroed fixture buffer.
+(def- encode-marker ((k i64) (rec int) (buf int) (out int)) -> i64 !ffi
+  (tf/mem-set rec 0 (abi-size "AdmCreationRec"))
+  (ffi-write-u8 rec 0 1) (ffi-write-u8 rec 1 1)
+  (if (fx= k 0)
+    (progn
+      (tf/write-cstr-at rec (abi-off "AdmDestroyRec" "ed_id") (edition-id))
+      (tf/write-cstr-at rec (abi-off "AdmDestroyRec" "enc_name") "db")
+      (encode-destroy rec buf 65536 out))
+    (progn
+      (ffi-write-i64 rec (abi-off "AdmCreationRec" "heap_budget") 1000)
+      (tf/write-cstr-at rec (abi-off "AdmCreationRec" "ed_id") (edition-id))
+      (tf/write-cstr-at rec (abi-off "AdmCreationRec" "enc_name") "db")
+      (if (fx= k 1) (encode-created rec buf 65536 out) (encode-stable rec buf 65536 out)))))
+
+;; Materialize the valid, corrupt, oversized, missing, symlink and torn-file forms used by the corpus.
+(def- write-record ((dir i64) (k i64) (kind i64) (gen i64) (buf int) (tmp int)) -> bool !ffi
+  (let* ((name (record-name k)) (unlinked (tf/unlinkat-p dir name nil)))
+    (cond ((and (not (fx= unlinked 0)) (not (fx= (tf/errno) (tf/enoent)))) nil)
+          ((fx= kind 0) t)
+          ((fx= kind 7) (fx= (symlink-at "absent" dir name) 0))
+          (t
+           (tf/mem-set buf 0 65536)
+           (let ((rc (if (fx< k 3) (encode-marker k (ffi-ptr-add tmp 8) buf tmp)
+                       (progn (tf/make-valid-slot buf gen 1 1 1) (ffi-write-i64 tmp 0 65536) 0))))
+             (if (not (fx= rc 0)) nil
+               (let* ((full (ffi-read-i64 tmp 0))
+                      (n (cond ((fx= kind 2) (fx/ full 2)) ((fx= kind 5) 0)
+                               ((and (fx= kind 6) (fx< k 3)) 513) (t full)))
+                      (flip (cond ((fx= kind 3) (fx- n 1)) ((fx= kind 4) 0) (t -1)))
+                      (fd (tf/fd-openat dir name (tf/o-create-excl-wr) 384)))
+                 (cond ((fx< fd 0) nil)
+                       (t (if (fx>= flip 0) (ffi-write-u8 buf flip (fxxor 1 (ffi-read-u8 buf flip))))
+                          (let ((ok (if (fx= kind 8) (crash-write fd buf (fx/ n 2) tmp) (fx= (write-real fd buf n) n))))
+                            (and (fx= (tf/fd-close fd) 0) ok)))))))))))
+
+;; Retired fast-pair route. Read the other tail only when its header beats the guessed winner.
+(def- retired-fast-slot ((pref int) (payload int) (head int)) -> i64 !ffi
+  (let* ((win (if (fx= (fxand (ffi-read-i64 pref 96) 2) 0) 0 1))
+         (fd (ffi-read-i32 pref (fx* 4 win)))
+         (other (ffi-read-i32 pref (fx* 4 (fx- 1 win)))))
+    (cond ((or (not (fx= (pread-all fd payload 65536 0 0 0) 0))
+               (and (fx>= other 0) (not (fx= (pread-all other head 32 0 0 0) 0)))) -1)
+          (t (let ((decision (fast-compare payload 32 head (if (fx>= other 0) 32 0) (if (fx>= other 0) 1 0))))
+               (cond ((fx< decision 0) -1)
+                     ((fx= decision 0) win)
+                     (t (tf/mem-copy payload head 32)
+                        (if (fx= (pread-all other (ffi-ptr-add payload 32) 65504 32 0 0) 0) (fx- 1 win) -1))))))))
+
+;; The retired file reader for the unfaulted store. Keep absent and unreadable distinct.
+(def- retired-file ((dir i64) (k i64) (buf int) (cap i64) (got int) (tmp int)) -> i64 !ffi
+  (ffi-write-i64 got 0 0)
+  (let ((fd (tf/fd-openat dir (record-name k) (tf/o-rdonly-nofollow) 0)))
+    (cond ((fx< fd 0) (if (fx= (tf/errno) (tf/enoent)) 0 2))
+          ((fx= (close-result fd (retired-read fd buf cap 512 0 got tmp)) 0) 1)
+          (t 2))))
+
+;; Dispatch the old decoder by the caller's chosen kind.
+(def- retired-decode ((ed int) (k i64) (buf int) (n i64)) -> i64 !ffi
+  (cond ((fx= k 0) (decode-destroy buf n (edition-id) "db" (ffi-ptr-add ed 23)))
+        ((fx= k 1) (decode-created buf n (edition-id) "db" (ffi-ptr-add ed 288)))
+        ((fx= k 2) (decode-stable buf n (edition-id) "db" (ffi-ptr-add ed 576)))
+        (t (decode-slot buf n (ffi-ptr-add ed (if (fx= k 3) 864 896))))))
+
+;; Legacy inspect loop using the same codecs and state leaf, with independent request routing and ownership.
+(def- retired-inspect ((dir i64) (ed int) (k i64) (h int) (p int) (tmp int)) -> bool !ffi
+  (let* ((slot (if (fx< k 3) 0 (borrow-slot 0)))
+         (b (if (= slot 0) (ffi-ptr-add tmp 152) (ffi-ptr-add slot 32)))
+         (got (ffi-ptr-add tmp 144)) (cap (if (= slot 0) 512 65536))
+         (_ (ffi-write-i64 got 0 cap))
+         (read-state (cond ((and (fx>= k 3) (= slot 0)) 2)
+                           ((not (= p 0)) 1)
+                           (t (retired-file dir k b cap got tmp))))
+         (kind (if (and (not (= p 0)) (not (= slot 0))) (fx+ 3 (retired-fast-slot p b tmp)) k))
+         (rs (if (and (not (= p 0)) (fx< kind 3)) 0 read-state))
+         (n (ffi-read-i64 got 0))
+         (ok (and (fx= rs 1) (if (= slot 0) (fx<= n 512) (fx= n 65536)) (fx= (retired-decode ed kind b n) 0)))
+         (plan (record-plan ed (abi-size "AdmEdClass") (if (= p 0) kind (fx+ kind 2)) rs n (if ok 1 0))))
+    (if (and (not (= slot 0)) (not (fx= plan 0)))
+      (let ((at (if (fx= kind 3) (abi-off "AdmStoreHandle" "cached_m0") (abi-off "AdmStoreHandle" "cached_m1"))))
+        (ffi-write-ptr h at slot)
+        (ffi-write-i64 h (fx+ at 8) n))
+      (tf/xfree slot))
+    (fx= plan 1)))
+
+;; Compare cache presence, length and complete payloads independently of allocation addresses.
+(def- same-cache ((h int) (j int) (at i64)) -> bool !ffi
+  (let ((a (ffi-read-ptr h at)) (b (ffi-read-ptr j at))
+        (n (ffi-read-i64 h (fx+ at 8))) (m (ffi-read-i64 j (fx+ at 8))))
+    (and (fx= n m) (if (= a 0) (= b 0)
+                     (and (not (= b 0)) (tf/mem-eq (ffi-ptr-add a 32) (ffi-ptr-add b 32) n))))))
+
+;; Compare all edition bytes and both retained slots after one inspection.
+(def- same-edition ((a int) (b int) (h int) (j int)) -> bool !ffi
+  (and (tf/mem-eq a b (abi-size "AdmEdClass"))
+       (same-cache h j (abi-off "AdmStoreHandle" "cached_m0"))
+       (same-cache h j (abi-off "AdmStoreHandle" "cached_m1"))))
+
+;; Exercise fast winner, failed speculation, slow retry and torn alternate cache ownership.
+(def- compare-record ((dir i64) (c ReadInput) (buf int) (tmp int) (a int) (b int) (h int) (j int) (pref int)) -> i64 !ffi
+  (let* ((initial (tf/i64-of (ReadInput-cap c))) (fast (and (>= initial 3) (option? c 1))) (k (if fast 3 initial)))
+    (if (not (and (write-record dir k (tf/i64-of (ReadInput-max c)) 1 buf tmp)
+                  (or (not fast) (write-record dir 4 (fxmod (tf/i64-of (ReadInput-size c)) 9) (fx+ 1 (ReadInput-actual c)) buf tmp))))
+      4
+      (let* ((p (if fast pref 0)) (ed-bytes (abi-size "AdmEdClass")) (handle-bytes (abi-size "AdmStoreHandle"))
+             (fd0 (if fast (tf/fd-openat dir (record-name 3) (tf/o-rdonly-nofollow) 0) -1))
+             (fd1 (if fast (tf/fd-openat dir (record-name 4) (tf/o-rdonly-nofollow) 0) -1)))
+        (ffi-write-i32 pref 0 fd0) (ffi-write-i32 pref 4 fd1) (ffi-write-i32 pref 8 -1)
+        (ffi-write-i64 pref 96 (if (option? c 2) 2 0))
+        (tf/mem-set a 0 ed-bytes) (tf/write-cstr-at a 4 (edition-id)) (tf/mem-copy b a ed-bytes)
+        (tf/mem-set h 0 handle-bytes) (tf/mem-set j 0 handle-bytes)
+        (let* ((old (retired-inspect dir a k h p tmp))
+               (new (inspect-record 0 dir "db" b k j p))
+               (same (and (equal old new) (same-edition a b h j)
+                          (or (not fast) old (check-slow dir a b h j tmp 3))
+                          (or (not (option? c 4))
+                              (and (not old) (fx= (ffi-read-u8 a 857) 1) (fx= (ffi-read-u8 a 888) 0)
+                                   (fx= (ffi-read-i64 h (abi-off "AdmStoreHandle" "cached_m0_len")) 65536)
+                                   (fx= (ffi-read-i64 h (abi-off "AdmStoreHandle" "cached_m1_len")) 32768))))))
+          (tf/xfree (ffi-read-ptr h (abi-off "AdmStoreHandle" "cached_m0")))
+          (tf/xfree (ffi-read-ptr h (abi-off "AdmStoreHandle" "cached_m1")))
+          (tf/xfree (ffi-read-ptr j (abi-off "AdmStoreHandle" "cached_m0")))
+          (tf/xfree (ffi-read-ptr j (abi-off "AdmStoreHandle" "cached_m1")))
+          (if (fx>= fd0 0) (tf/fd-close fd0)) (if (fx>= fd1 0) (tf/fd-close fd1))
+          (if same 0 3))))))
+
+;; After a failed guess, retry the two slots on both paths in the same order.
+(def- check-slow ((dir i64) (a int) (b int) (h int) (j int) (tmp int) (k i64)) -> bool !ffi
+  (or (fx= k 5)
+      (let* ((old (retired-inspect dir a k h 0 tmp)) (new (inspect-record 0 dir "db" b k j 0))
+             (same (and (equal old new) (same-edition a b h j))))
+        (and (check-slow dir a b h j tmp (fx+ k 1)) same))))
+
+;; One step of the deterministic fixture generator.
+(def- next-seed ((seed i64)) -> i64 (fxmod (fx* seed 48271) 2147483647))
+
+;; Read edges cover short output, EINTR/EIO, unsigned maximum and the signed offset limit.
+(def- read-edge ((i i64)) -> ReadInput
+  (at (vec (make-ReadInput 64 64 0 0 0 0) (make-ReadInput 64 64 99 1 0 0)
+           (make-ReadInput 64 64 3 0 1 8) (make-ReadInput 64 64 3 12 1 0)
+           (make-ReadInput 8 9 3 3 0 0) (make-ReadInput 8 9 8 9 0 1) (make-ReadInput 8 9 9 0 0 1)
+           (make-ReadInput 8 9 0 0 0 0) (make-ReadInput 8 9 8 9 1 1) (make-ReadInput 8 9 10 5 0 0)
+           (make-ReadInput 8 9 18446744073709551615 0 0 0) (make-ReadInput 64 64 64 63 0 6)
+           (make-ReadInput 18446744073709551615 18446744073709551615 8 0 0 0)
+           (make-ReadInput 9223372036854775807 9223372036854775807 0 1 0 0)
+           (make-ReadInput 8 9 1 1 0 4) (make-ReadInput 8 9 9 9 0 0)) i))
+
+;; Retain the original per-group seed, order and exhaustive decoder grid.
+(def- input ((group i64) (i i64) (a i64) (b i64) (c i64) (d i64)) -> ReadInput
+  (cond
+    ((fx= group 0)
+     (if (fx< i 16) (read-edge i)
+       (make-ReadInput (fxmod a 1025) (fxmod b 1100) (fxmod c 1100) (fxmod d 1025) (fxmod (fxshr a 12) 7) (fxmod (fxshr b 12) 32))))
+    ((fx= group 1)
+     (make-ReadInput b (fxmod c 5) (if (fx= (fxand a 1) 0) d 18446744073709551615) a (fxmod (fxshr b 10) 8) (fxmod c 32)))
+    ((fx= group 2)
+     (make-ReadInput 0 0 (at (vec 0 511 512 513 65535 65536 65537 18446744073709551615) (fxmod i 8)) 0 (fxmod (fx/ i 8) 9) (fx/ i 72)))
+    ((fx< i 3)
+     (at (vec (make-ReadInput 3 1 1 2 0 3) (make-ReadInput 3 1 1 2 0 1) (make-ReadInput 3 1 8 2 0 5)) i))
+    (t (make-ReadInput (fxmod a 5) (fxmod b 8) (fxmod c 8) (fxmod d 7) 0 (fxmod (fxshr a 9) 4)))))
+
+;; Allocate the scratch once, then reuse it for each case and mutant run.
+;; The buffer holds 64 KiB, scratch 664 bytes, two edition rows and handles, and the 104-byte manifest preference.
+(def- compare-case ((group i64) (c ReadInput) (dir i64) (mem int)) -> i64 !ffi
+  (let ((tmp (ffi-ptr-add mem 65536)))
+    (cond
+      ((fx= group 0)
+       (let ((r (ffi-ptr-add mem (result-size))))
+         (observe-read c mem tmp nil)
+         (observe-read c r tmp t)
+         (if (tf/mem-eq mem r (result-size)) 0 3)))
+      ((fx= group 1) (if (compare-stat c tmp) 0 3))
+      ((fx= group 2) (if (compare-decoder c) 0 3))
+      (t (let* ((a (ffi-ptr-add tmp 664)) (b (ffi-ptr-add a (abi-size "AdmEdClass")))
+                (h (ffi-ptr-add b (abi-size "AdmEdClass"))) (j (ffi-ptr-add h (abi-size "AdmStoreHandle")))
+                (p (ffi-ptr-add j (abi-size "AdmStoreHandle"))))
+           (compare-record dir c mem tmp a b h j p))))))
+
+;; Only a semantic mismatch exits with status 3 and the stable group and case diagnostic.
+(def- run-group ((group i64) (i i64) (end i64) (seed i64) (dir i64) (mem int)) -> i64 (!ffi !io)
+  (if (fx= i end) 0
+    (let* ((a (next-seed seed)) (b (next-seed a)) (c (next-seed b)) (d (next-seed c))
+           (rc (compare-case group (input group i a b c d) dir mem)))
+      (cond
+        ((fx= rc 0) (run-group group (fx+ i 1) end (if (and (fx= group 3) (fx< i 3)) seed d) dir mem))
+        ((fx= rc 3)
+         (print (cat "[MISMATCH] " (at (vec "bounded read" "manifest stat" "decoder" "record wrapper") group) " case " (str i)))
+         3)
+        (t 4)))))
+
+;; Run the full corpus against a single build of the production implementation.
+(def- run ((mem int) (dir i64)) -> i64 (!ffi !io)
+  (tf/set-word! 6 (if (equal (tf/read-cstr (tf/getenv "POSIX_RECORDS_ARCH") 16) "aarch64") 1 0))
+  (let* ((r (run-group 0 0 8192 1223 dir mem))
+         (s (if (fx= r 0) (run-group 1 0 1024 2927 dir mem) r))
+         (d (if (fx= s 0) (run-group 2 0 576 72 dir mem) s))
+         (p (if (fx= d 0) (run-group 3 0 512 3581 dir mem) d)))
+    (if (fx= p 0) (print "[PASS] POSIX records: 10304 differential cases"))
+    p))
+
+;; The runner gives each process an isolated directory for real edition writes.
+(def main () -> i64 (!ffi !io)
+  (let* ((path (tf/getenv "POSIX_RECORDS_DIR"))
+         (dir (if (= path 0) -1 (tf/fd-open (tf/read-cstr path 4096) (tf/o-rdonly-dir))))
+         (mem (tf/xalloc (+ 65536 664 (* 2 (abi-size "AdmEdClass")) (* 2 (abi-size "AdmStoreHandle")) 104)))
+         (rc (if (and (fx>= dir 0) (not (= mem 0))) (run mem dir) 4)))
+    (if (fx>= dir 0) (tf/fd-close dir))
+    (tf/xfree mem)
+    rc))
