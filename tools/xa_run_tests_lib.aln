@@ -1311,6 +1311,16 @@
       "tests/game/game_core_mods/step_frames_draw_frames.aln"
       "tests/game/game_core_mods/step_frames_draw_guards.aln"
       "tests/game/game_core_mods/step_frames_draw_worlds.aln"
+      "tests/media/jpeg_enc/cases_highres_mods/m1h_contracts.aln"
+      "tests/media/jpeg_enc/cases_highres_mods/m1h_large.aln"
+      "tests/media/jpeg_thumb/scaled_mods/fallbacks_budgets_decode.aln"
+      "tests/media/jpeg_thumb/scaled_mods/fallbacks_budgets_exif.aln"
+      "tests/media/jpeg_thumb/scaled_mods/fallbacks_budgets_limits.aln"
+      "tests/media/meta_mods/adversarial_hardening.aln"
+      "tests/media/meta_mods/adversarial_png.aln"
+      "tests/media/runner/suites_mods/native_modes_execution.aln"
+      "tests/media/runner/suites_mods/native_modes_frozen.aln"
+      "tests/media/runner/suites_mods/native_modes_suite.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

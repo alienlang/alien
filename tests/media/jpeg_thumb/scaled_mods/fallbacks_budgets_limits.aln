@@ -1,0 +1,41 @@
+;;; tests/media/jpeg_thumb/scaled_mods/fallbacks_budgets_limits.aln -- Composed PNG, JPEG, and WebP thumbnail admission budgets.
+
+(module jpeg_thumb.scaled_mods.fallbacks_budgets_limits
+  (export test-composed-budgets)
+  (import image :as img)
+  (import png :as png)
+  (import webp_lossless :as wll)
+  (import webp_vp8_enc :as vp8e)
+  (import media_tile :as mt)
+  (import jpeg_thumb.jpeg_seg_helpers :only (unwrap-ok check-frame-dims jpg-sof))
+  (import jpeg_thumb.fixtures :only (check-errs! run-cases! jpg-stream fill-pattern!
+                                     make-test-jpeg build-custom-sof-jpeg))
+
+  ;; Tests composed PNG, 4:2:2 JPEG, WebP budgets, 8000x6000 gray 16 MiB peak reject, and max-work=919 exhaustion.
+  (def test-composed-budgets () -> i64 (!io)
+    (let* ((lim (mt/tile-default-limits))
+           (pix3 (fill-pattern! 32 24 3 0 0 (u8-vec-make (fx* 32 (fx* 24 3)) 0)))
+           (im3 (unwrap-ok (img/image-make 32 24 3 8 pix3) "im3"))
+           (png-b (unwrap-ok (png/png-encode im3) "png-enc"))
+           (j422 (build-custom-sof-jpeg 192 32 24 3 2 1 1 1 1 1))
+           (vp8-b (unwrap-ok (vp8e/webp-encode-vp8 im3 75) "vp8-enc"))
+           (im4 (unwrap-ok (img/image-make 32 24 4 8 (u8-vec-make (fx* 32 (fx* 24 4)) 200)) "im4"))
+           (vp8l-b (unwrap-ok (wll/webp-lossless-encode im4) "vp8l-enc"))
+           (lim-tight (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 1024 536870912 nil))
+           ;; 8000x6000 gray JPEG at 4000x3000: 12 MB plane + 12 MB output = 24 MB > 16 MiB MUST be rejected before decode!
+           (j8k-hdr (jpg-stream (jpg-sof 192 8000 6000 '(1 1 17 0))))
+           ;; Composed work-budget exhaustion (max-work=919) must reject JPEG thumbnail decode cleanly!
+           (lim-w919 (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 919 nil)))
+      (run-cases! check-frame-dims
+        ((unwrap-ok (mt/media-decode-thumbnail png-b 8 8 t lim) "png thumb") 8 6 "png thumb 8x6")
+        ((unwrap-ok (mt/media-decode-thumbnail vp8-b 8 8 t lim) "vp8 thumb") 8 6 "vp8 thumb 8x6")
+        ((unwrap-ok (mt/media-decode-thumbnail vp8l-b 8 8 t lim) "vp8l thumb") 8 6 "vp8l thumb 8x6"))
+      (check-errs!
+        ((mt/media-decode-thumbnail png-b 8 8 t lim-tight) "png tight budget rejected")
+        ((mt/media-decode-thumbnail j422 8 8 t lim-tight) "422 tight budget rejected")
+        ((mt/media-decode-thumbnail vp8-b 8 8 t lim-tight) "vp8 tight budget rejected")
+        ((mt/media-decode-thumbnail vp8l-b 8 8 t lim-tight) "vp8l tight budget rejected")
+        ((mt/media-decode-thumbnail j8k-hdr 4000 3000 t lim) "8000x6000 gray @4000x3000 rejected under 16 MiB")
+        ((mt/media-decode-thumbnail (make-test-jpeg 16 16 3 'y420) 8 8 t lim-w919) "max-work=919 work budget exhausted")))
+    0)
+)

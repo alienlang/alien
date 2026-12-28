@@ -1,0 +1,74 @@
+;;; tests/media/runner/suites_mods/native_modes_suite.aln -- Native mode matrix, suite orchestration, and outcome agreement.
+
+(module runner.suites_mods.native_modes_suite
+  (export suite-budgeted? run-one-suite)
+  (import sh :as sh)
+  (import runner.support :only (clear-media-step! words))
+  (import runner.suites_mods.record_fields :only (stem uval))
+  (import runner.suites_mods.native_modes_execution :only (presubmit-s run-mode))
+  (import runner.suites_mods.native_modes_frozen :only (frozen-mismatch))
+
+  ;; True when suite row s carries the 60 s presubmit deadline in this tier (see run-one-suite).
+  (def suite-budgeted? ((s (list str)) (full bool)) -> bool
+    (and (not full) (if (member (nth 1 s) (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK" "MEDIA_JPEG_MUTANTS_OK")) t nil)))
+
+  ;; Mode name, label, and compiler flags of a tier.
+  (def- modes ((full bool)) -> (list (list str))
+    (if full
+      (list (list "o2" "-O2" "-O2") (list "o1" "-O1" "-O1") (list "o1gc" "-O1 GC64K" "-O1 --gc-size 65536")
+            (list "o2gc" "-O2 GC64K" "-O2 --gc-size 65536"))
+      (list (list "o2" "-O2" "-O2") (list "o2gc" "-O2 GC64K" "-O2 --gc-size 65536"))))
+
+  ;; Runs every x86-64 mode, then AArch64 in the full tier; the transcript must match the first (x86-64 -O2) mode. In
+  ;; the fast tier a mutant suite's modes, builds included, share one wall-clock deadline: the 60 s presubmit budget of
+  ;; Section 7.3 for its codec.
+  (def run-one-suite ((alien str) (tmp str) (file str) (marker str) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((_ (sh/mkdir-p tmp))
+           (start (sys-time-ns))
+           (budgeted (and (not full) (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK" "MEDIA_JPEG_MUTANTS_OK"))))
+           (deadline (if budgeted (fx+ start (fx* (uval (presubmit-s) 0 0) 1000000000)) 0))
+           (is-mut (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK" "MEDIA_JPEG_MUTANTS_OK")))
+           (has-full (or is-mut (equal marker "MEDIA_WEBP_VP8_OK")))
+           (entry (if (and full has-full) "main-full" "main"))
+           (results (mode-results alien tmp file marker entry (modes full) full deadline nil))
+           (qemu (sh/find-qemu-aarch64))
+           (a64 (cond ((not full) nil)
+                      ((null qemu) (progn (print (cat "[SKIP] " (stem file) " aarch64 -O2 (qemu-aarch64): qemu-aarch64 not found")) nil))
+                      (t (list (run-mode alien tmp file marker entry (list "a64" "aarch64 -O2 (qemu-aarch64)" "") (list qemu)
+                                         (list "-O2" "--target" "aarch64-linux") t 0)))))
+           (all (append results a64))
+           (ms (fx/ (fx- (sys-time-ns) start) 1000000))
+           (budget (cond ((not budgeted) 0)
+                         ((fx> ms (fx* 1000 (uval (presubmit-s) 0 0)))
+                          (progn (print (cat "[FAIL] " (stem file) ": the fast modes took " (str ms) " ms with their builds, over the " (presubmit-s) " s presubmit budget")) 1))
+                         (t (progn (print (cat "[PASS] " (stem file) ": the fast modes took " (str ms) " ms with their builds, within the " (presubmit-s) " s presubmit budget")) 0))))
+           (fails (+ budget (count-fails all 0)))
+           (ref (nth 1 (car all)))
+           (diverged (transcript-diverged all ref))
+           (frozen (if (not is-mut) "" (frozen-mismatch marker full all)))
+           (rc (cond
+                 ((> fails 0) 1)
+                 (diverged (progn (print (cat "[FAIL] " (stem file) ": per-input transcripts differ across modes or targets")) 1))
+                 ((fx> (len frozen) 0) (progn (print (cat "[FAIL] " (stem file) ": " frozen)) 1))
+                 (t (progn (print (cat "[PASS] " (stem file) ": " (str (length all)) " mode(s) agree on transcript "
+                                       (if (fx> (len ref) 0) ref "(none)")))
+                           (print (cat "MEDIA_SUITE_OK " (stem file) " " (if full "full" "fast")))
+                           0)))))
+      (progn (clear-media-step! (stem file)) rc)))
+
+  ;; Runs one suite in one build mode and collects its records.
+  (def- mode-results ((alien str) (tmp str) (file str) (marker str) (entry str) (ms (list (list str))) (tier-full bool) (deadline i64)
+                      (acc (list (list str)))) -> (list (list str)) (!io !fs !fs-ro !exec)
+    (if (null ms)
+      (reverse acc)
+      (mode-results alien tmp file marker entry (cdr ms) tier-full deadline
+                    (cons (run-mode alien tmp file marker entry (car ms) nil (words (nth 2 (car ms)) 0 nil) tier-full deadline) acc))))
+
+  ;; Counts failed suite results.
+  (def- count-fails ((rs (list (list str))) (n i64)) -> i64
+    (if (null rs) n (count-fails (cdr rs) (if (equal (nth 0 (car rs)) "0") n (+ n 1)))))
+
+  ;; True when some mode reported a transcript different from ref.
+  (def- transcript-diverged ((rs (list (list str))) (ref str)) -> bool
+    (cond ((null rs) nil) ((not (equal (nth 1 (car rs)) ref)) t) (t (transcript-diverged (cdr rs) ref))))
+)

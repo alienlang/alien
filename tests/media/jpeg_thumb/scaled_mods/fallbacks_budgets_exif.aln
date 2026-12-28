@@ -1,0 +1,50 @@
+;;; tests/media/jpeg_thumb/scaled_mods/fallbacks_budgets_exif.aln -- JPEG thumbnail EXIF orientation and marker-work bounds.
+
+(module jpeg_thumb.scaled_mods.fallbacks_budgets_exif
+  (export test-exif-orientations)
+  (import jpeg :as jpg)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-work-err check-frame-dims rep-str jpg-seg))
+  (import jpeg_thumb.fixtures :only (inject-jpeg-exif make-test-jpeg))
+
+  ;; Tests all 8 EXIF orientations plus asymmetric 8x32 orient-6 under asymmetric TileLimits (max-img-w=8, max-img-h=32).
+  (def test-exif-orientations () -> i64 (!io)
+    (test-ori-loop (make-test-jpeg 32 16 3 'y420) (mt/tile-default-limits) 1)
+    (let* ((tagged (inject-jpeg-exif (make-test-jpeg 8 32 3 'y420) 6))
+           (empty (jpg-seg 219 ""))
+           (prefix (cat (sub tagged 0 2) (rep-str empty 255 (strbuf-new 1020))))
+           (rest (sub tagged 2 (len tagged)))
+           (at-limit (cat prefix rest))
+           (past-limit (cat prefix empty (rep-str (cat (jpg-seg 196 "") (jpg-seg 224 "") (jpg-seg 254 "")) 8 (strbuf-new 96)) rest))
+           (bulk-edge (fx+ 1030 (fx* 257 (jpg/jpeg-marker-work))))
+           (work (fx+ bulk-edge (fx+ 970 (fx* 16 (jpg/jpeg-marker-work)))))
+           (a (unwrap-ok (jpg/jpeg-probe-sof-layout-work at-limit 16384 16384 work) "EXIF at segment 256"))
+           (b (unwrap-ok (jpg/jpeg-probe-sof-layout-work past-limit 16384 16384 work) "EXIF after segment 256")))
+      (check (fx= (jpg/jpegsoflayout-orientation (car a)) 6) "EXIF at segment 256 is read")
+      (check (fx= (jpg/jpegsoflayout-orientation (car b)) 1) "EXIF after segment 256 is ignored")
+      (check (fx= (fx- (cdr a) (cdr b)) (fx+ 100 (fx* 2 (jpg/jpeg-marker-work)))) "bulk empties cost bytes and dispatched empties also cost work")
+      (check-work-err (jpg/jpeg-probe-sof-layout-work past-limit 16384 16384 bulk-edge) "empty segments stop at the work limit"))
+    ;; Asymmetric source limits: 8x32 stored JPEG with EXIF orient 6, TileLimits max-img-w=8, max-img-h=32
+    (let* ((j8x32 (inject-jpeg-exif (make-test-jpeg 8 32 3 'y420) 6))
+           (lim-asym (mt/make-tilelimits 67108864 8 32 16777216 16777216 16777216 536870912 nil))
+           (tr (unwrap-ok (mt/media-decode-thumbnail-meta j8x32 32 8 t lim-asym) "asym 8x32 orient-6")))
+      (check (and (fx= (mf/frame-width (mt/thumbresult-frame tr)) 32)
+                  (fx= (mf/frame-height (mt/thumbresult-frame tr)) 8)
+                  (fx= (mt/thumbresult-orientation tr) 6)
+                  (mt/thumbresult-orient-applied tr))
+             "asym 8x32 orient-6 produces 32x8 with orientation=6"))
+    0)
+
+  ;; Loops orientations 1..8 checking displayed thumbnail dimensions (swapped for 5..8 when auto-orient=t).
+  (def- test-ori-loop ((base str) (lim mt/TileLimits) (ori i64)) -> i64 (!io)
+    (if (fx> ori 8)
+      0
+      (let* ((j (inject-jpeg-exif base ori))
+             (ta (unwrap-ok (mt/media-decode-thumbnail j 8 8 t lim) (cat "ori auto " (str ori))))
+             (tr (unwrap-ok (mt/media-decode-thumbnail j 8 8 nil lim) (cat "ori raw " (str ori))))
+             (swap (and (fx>= ori 5) (fx<= ori 8))))
+        (check-frame-dims ta (if swap 4 8) (if swap 8 4) (cat "ori auto dims " (str ori)))
+        (check-frame-dims tr 8 4 (cat "ori raw dims " (str ori)))
+        (test-ori-loop base lim (fx+ ori 1)))))
+)
