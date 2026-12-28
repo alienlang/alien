@@ -7,7 +7,8 @@
 ;;; bulk mode (pager-nowal: a crash recovers the last checkpoint, and a crash inside a checkpoint, injected with strace,
 ;;; replays its WAL group whole), with pager_mmap reopen checksum parity, db.pager_schema inline rows at the 63 / 64
 ;;; / 65 byte inline-overflow boundary, the type-checked fresh-batch fast path, and index queries whose candidates share a
-;;; prefix (stored values compared in every layout, damaged and forged records left out).
+;;; prefix (stored values compared in every layout, damaged and forged records left out), and the stable key order of
+;;; pager-batch-order on every sort path, digit boundary and too-wide key spread.
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/storage/w13_pager_ceilings_test.aln --run main
 
 (import db.pager :as pg)
@@ -777,7 +778,87 @@
 (def- bytes-reverse4 ((s str)) -> str (cat (bytes-byte (byte s 3)) (bytes-byte (byte s 2)) (bytes-byte (byte s 1)) (bytes-byte (byte s 0))))
 
 ;; ---------------------------------------------------------------------------
-;; 8. Driver
+;; 8. Batch order (pager-batch-order)
+;; ---------------------------------------------------------------------------
+
+;; Seeded keys of shape sh for i .. n - 1, all in base .. base + top: 0 random, 1 descending, 2 few distinct values,
+;; 3 ascending but for the last key; keys 0 and n - 1 are the maximum and the minimum, so the spread is exactly top.
+(def- order-keys ((v !i64-vec) (i i64) (n i64) (sh i64) (base i64) (top i64) (seed i64)) -> !i64-vec
+  (if (fx>= i n)
+    (i64-vec-set (i64-vec-set v 0 (fx+ base top)) (fx- n 1) base)
+    (let* ((r (fxxor (rnd (fx+ seed i) 4294967296) (fxshl (rnd (fx+ seed (fx+ i 500009)) 268435456) 30)))
+           (k (cond
+                ((fx= sh 0) (fxand r top))
+                ((fx= sh 1) (fx- top (if (fx< i top) i top)))
+                ((fx= sh 2) (fx- top (fxand top (fxand r 3))))
+                (t (if (fx< i top) i top)))))
+      (order-keys (i64-vec-set v i (fx+ base k)) (fx+ i 1) n sh base top seed))))
+
+;; True when ord[i ..] lists keys in ascending order, equal keys by ascending index. Strict steps in (key, index) over
+;; n in-range indices make ord a permutation, so exactly one order passes.
+(def- order-ok ((keys i64-vec) (ord i64-vec) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (let ((b (i64-vec-ref ord i)))
+        (and (fx>= b 0) (fx< b n)
+             (or (fx= i 0)
+                 (let* ((a (i64-vec-ref ord (fx- i 1))) (ka (i64-vec-ref keys a)) (kb (i64-vec-ref keys b)))
+                   (or (fx< ka kb) (and (fx= ka kb) (fx< a b)))))
+             (order-ok keys ord (fx+ i 1) n)))))
+
+;; Bits of x >= 0.
+(def- bits ((x i64) (b i64)) -> i64 (if (fx= x 0) b (bits (fxshr x 1) (fx+ b 1))))
+
+;; Failures over the four shapes for n keys spread over kb bits: an ordered result while the spread and the index fit 59
+;; bits together, else the empty vector. The first and the largest spread of kb bits are both tried.
+(def- order-shapes ((sh i64) (n i64) (kb i64) (bad i64)) -> i64
+  (if (fx= sh 8)
+    bad
+    (let* ((lowest (fxshl 1 (fx- kb 1)))
+           (top (if (fx< sh 4) (fx- (fx* 2 lowest) 1) lowest))
+           (base (if (fx= (fxand sh 1) 0) -5 (fx- 0 (fxshr top 1))))
+           (keys (order-keys (i64-vec-make n 0) 0 n (fxand sh 3) base top (fx+ (fx* n 977) (fx+ (fx* kb 31) sh))))
+           (ord (wb/pager-batch-order keys))
+           (want (if (fx> (fx+ kb (bits n 0)) 59) 0 n)))
+      (order-shapes (fx+ sh 1) n kb (if (and (fx= (i64-vec-len ord) want) (order-ok keys ord 0 want)) bad (fx+ bad 1))))))
+
+;; Failures over every spread of kb .. 57 bits for n keys.
+(def- order-spreads ((n i64) (kb i64) (bad i64)) -> i64
+  (if (fx> kb 57) bad (order-spreads n (fx+ kb 1) (order-shapes 0 n kb bad))))
+
+;; Failures over batch sizes on both sides of the insertion sort, the radix digit choice and the index bit widths.
+(def- order-sizes ((ns (list i64)) (bad i64)) -> i64
+  (if (null ns) bad (order-sizes (cdr ns) (order-spreads (car ns) 1 bad))))
+
+;; Store the list ks into v from index i.
+(def- fill-keys ((v !i64-vec) (i i64) (ks (list i64))) -> !i64-vec
+  (if (null ks) v (fill-keys (i64-vec-set v i (car ks)) (fx+ i 1) (cdr ks))))
+
+;; Elements 0 .. i of o as a list in front of acc.
+(def- ord-list ((o i64-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (ord-list o (fx- i 1) (cons (i64-vec-ref o i) acc))))
+
+;; True when pager-batch-order of the keys ks is want.
+(def- order-is ((ks (list i64)) (want (list i64))) -> bool
+  (let ((o (wb/pager-batch-order (fill-keys (i64-vec-make (len ks) 0) 0 ks))))
+    (equal (ord-list o (fx- (i64-vec-len o) 1) nil) want)))
+
+;; Every sort path of pager-batch-order gives the one stable key order; empty and one-key batches, ascending batches (the
+;; identity at any spread) and keys on and past +-2^58 behave as documented.
+(def- batch-order-paths () -> bool !io
+  (let* ((lim 288230376151711744)
+         (a (chk "batch order: sizes and spreads"
+              (fx= (order-sizes (list 2 3 7 15 16 31 32 33 63 64 127 200 255 256 257 511 512 513 767 768 769 1024 1500) 0) 0)))
+         (b (chk "batch order: empty, single, ascending and repeated keys"
+              (and (order-is nil nil) (order-is (list 9) (list 0)) (order-is (list 9 9 9) (list 0 1 2))
+                   (order-is (list -1152921504606846976 0 1152921504606846975) (list 0 1 2)))))
+         (c (chk "batch order: keys at and past 2^58"
+              (and (order-is (list lim (fx- lim 9) lim) (list 1 0 2))
+                   (order-is (list (fx+ 9 (fx- 0 lim)) (fx- 0 lim)) (list 1 0))
+                   (order-is (list (fx+ lim 1) (fx- lim 9)) nil) (order-is (list (fx- 9 lim) (fx- -1 lim)) nil)))))
+    (and a b c)))
+
+;; ---------------------------------------------------------------------------
+;; 9. Driver
 ;; ---------------------------------------------------------------------------
 
 ;; Run every case in a fresh scratch directory (removed afterwards) and report; --w13-child / --w13-sync-child / --w13-stage-eio run a strace child.
@@ -812,9 +893,10 @@
                       (g (and (mins-short-reject dir) (wb-cap-bounds dir) (wb-stage-scan-eio dir)
                               (wb-stage-scan-bigint-reject dir)))
                       (h (and (shared-prefix-case dir 0) (shared-prefix-case dir 1) (shared-prefix-case dir 2)
-                              (shared-prefix-case dir 3) (forged-candidates dir))))
-                 (and a b c d e f g h))))
+                              (shared-prefix-case dir 3) (forged-candidates dir)))
+                      (i (batch-order-paths)))
+                 (and a b c d e f g h i))))
          (_rm (if (fx> (len dir) 0) (sys-exec (list "rm" "-rf" "--" dir) "") nil)))
     (if ok
-      (let ((_ (print "[PASS] w13_pager_ceilings_test: write buffer (interleaved, bounded, crash, replay, markers, torn tail, stage-scan EIO), streaming builder WAL / no-WAL, mins bounds, mmap parity, inline boundary, shared-prefix index queries"))) 0)
+      (let ((_ (print "[PASS] w13_pager_ceilings_test: write buffer (interleaved, bounded, crash, replay, markers, torn tail, stage-scan EIO), streaming builder WAL / no-WAL, mins bounds, mmap parity, inline boundary, shared-prefix index queries, batch order"))) 0)
       (error "w13_pager_ceilings_test failed"))))

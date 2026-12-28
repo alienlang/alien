@@ -4,7 +4,8 @@
 ;;; (cache-hot) leaf, skip the root-to-leaf descent and merge into it in one pass. pager-batch-order computes that
 ;;; order with a stable LSD radix sort over the keys' offset from the batch minimum: each element is packed as
 ;;; (key - min) * 2^ib + index, adaptive 10-bit or 11-bit digit passes run over the key bits only, and the indices come
-;;; back in key order with equal keys kept in batch order (so the last put of a repeated key still wins). The CRC32C page seal and
+;;; back in key order with equal keys kept in batch order (so the last put of a repeated key still wins). Batches of up to
+;;; 15 keys, or 31 keys spread over more than 8 bits, take a stable insertion sort instead. The CRC32C page seal and
 ;;; validation, layout checks, meta page codec, positional read / write helpers and recovery scans after it are the
 ;;; pure (or fd-only) parts of db.pager, moved here unchanged to keep pager.aln under its file cap, as are the
 ;;; sealed frame image builder, the directory fsync, write-buffer sizing and the recovery scan for buffered puts, and
@@ -21,6 +22,10 @@
   ;; Read proven-fixnum word i of i64-vec v without cold BigInt-boxing fallback.
   (defmacro rd-fx (v i) `(fx+ (i64-vec-ref ,v ,i) 0))
 
+  ;; Bin count x as an i32: every count is at most n < 2^31, so the mask never changes it and only spares the range
+  ;; check of the i32-vec store.
+  (defmacro cnt32 (x) `(fxand ,x 2147483647))
+
   ;; Single-pass min and max of keys[i..n) returned as (lo . hi).
   (def- key-minmax ((keys i64-vec) (i i64) (n i64) (lo i64) (hi i64)) -> (pair i64 i64)
     (if (fx>= i n)
@@ -32,83 +37,60 @@
   (def- bit-len ((x i64) (b i64)) -> i64
     (if (fx= x 0) b (bit-len (fxshr x 1) (fx+ b 1))))
 
-  ;; Pack element i as (keys[i] - lo) * 2^ib + i into w[i..n) (4x unrolled).
+  ;; Pack element i as (keys[i] - lo) * 2^ib + i into w[i..n).
   (def- pack ((w !i64-vec) (keys i64-vec) (i i64) (n i64) (lo i64) (ib i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((w0 (fxor (fxshl (fx- (rd-fx keys i) lo) ib) i))
-              (w1 (fxor (fxshl (fx- (rd-fx keys (fx+ i 1)) lo) ib) (fx+ i 1)))
-              (w2 (fxor (fxshl (fx- (rd-fx keys (fx+ i 2)) lo) ib) (fx+ i 2)))
-              (w3 (fxor (fxshl (fx- (rd-fx keys (fx+ i 3)) lo) ib) (fx+ i 3))))
-         (pack (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set w i w0) (fx+ i 1) w1) (fx+ i 2) w2) (fx+ i 3) w3)
-               keys (fx+ i 4) n lo ib)))
-      ((fx< i n) (pack (i64-vec-set w i (fxor (fxshl (fx- (rd-fx keys i) lo) ib) i)) keys (fx+ i 1) n lo ib))
-      (t w)))
+    (if (fx>= i n) w (pack (i64-vec-set w i (fxor (fxshl (fx- (rd-fx keys i) lo) ib) i)) keys (fx+ i 1) n lo ib)))
 
-  ;; Count 10-bit digit (w >> sh) & 1023 of src[i..n) into L1D-resident 4 KiB !i32-vec cnt (2 passes up to 2^20!).
+  ;; Exclusive prefix sums over the bins cnt[i..m).
+  (def- prefix ((cnt !i32-vec) (i i64) (m i64) (acc i64)) -> !i32-vec
+    (if (fx>= i m) cnt
+      (let ((c (i32-vec-ref cnt i)))
+        (prefix (i32-vec-set cnt i (cnt32 acc)) (fx+ i 1) m (fx+ acc c)))))
+
+  ;; Count the 10-bit digit (w >> sh) & 1023 of every word src[i..n) into cnt.
   (def- hist10 ((src &i64-vec) (cnt !i32-vec) (i i64) (n i64) (sh i64)) -> !i32-vec
     (if (fx>= i n) cnt
       (let ((g (fxand (fxshr (rd-fx src i) sh) 1023)))
-        (hist10 src (i32-vec-set cnt g (fx+ (i32-vec-ref cnt g) 1)) (fx+ i 1) n sh))))
+        (hist10 src (i32-vec-set cnt g (cnt32 (fx+ (i32-vec-ref cnt g) 1))) (fx+ i 1) n sh))))
 
-  ;; Exclusive prefix sums over 1024-bin !i32-vec cnt[i..1024).
-  (def- prefix10 ((cnt !i32-vec) (i i64) (acc i64)) -> !i32-vec
-    (if (fx>= i 1024) cnt
-      (let ((c (i32-vec-ref cnt i)))
-        (prefix10 (i32-vec-set cnt i acc) (fx+ i 1) (fx+ acc c)))))
-
-  ;; Stable 10-bit scatter of src[i..n) into dst using !i32-vec cnt.
-  (def- scatter10 ((src &i64-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
+  ;; Stable 10-bit scatter of src[i..n) into dst using !i32-vec cnt, storing the bits of each word that km keeps.
+  (def- scatter10 ((src &i64-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (n i64) (sh i64) (km i64)) -> !i64-vec
     (if (fx>= i n) dst
       (let* ((w (rd-fx src i)) (g (fxand (fxshr w sh) 1023)) (p (i32-vec-ref cnt g)))
-        (scatter10 src (i32-vec-set cnt g (fx+ p 1)) (i64-vec-set dst p w) (fx+ i 1) n sh))))
+        (scatter10 src (i32-vec-set cnt g (cnt32 (fx+ p 1))) (i64-vec-set dst p (fxand w km)) (fx+ i 1) n sh km))))
 
-  ;; Ping-pong stable 10-bit radix passes for medium batches (4 KiB hist fits 8x in L1D, 2 passes up to 1M keys!).
-  (def- passes10 ((src !i64-vec) (dst !i64-vec) (n i64) (sh i64) (top i64)) -> !i64-vec
-    (if (fx>= sh top) src
-      (let* (((c0 !i32-vec) (hist10 src (i32-vec-make 1024 0) 0 n sh))
-             ((c1 !i32-vec) (prefix10 c0 0 0))
-             ((d1 !i64-vec) (scatter10 src c1 dst 0 n sh))
-             (sh1 (fx+ sh 10)))
-        (if (fx>= sh1 top) d1 (passes10 d1 src n sh1 top)))))
-
-  ;; Count 11-bit digit (w >> sh) & 2047 of src[i..n) into 8 KiB !i32-vec cnt (half L1D footprint of i64-vec!).
+  ;; Count the 11-bit digit (w >> sh) & 2047 of every word src[i..n) into cnt.
   (def- hist11 ((src &i64-vec) (cnt !i32-vec) (i i64) (n i64) (sh i64)) -> !i32-vec
     (if (fx>= i n) cnt
       (let ((g (fxand (fxshr (rd-fx src i) sh) 2047)))
-        (hist11 src (i32-vec-set cnt g (fx+ (i32-vec-ref cnt g) 1)) (fx+ i 1) n sh))))
+        (hist11 src (i32-vec-set cnt g (cnt32 (fx+ (i32-vec-ref cnt g) 1))) (fx+ i 1) n sh))))
 
-  ;; Exclusive prefix sums over 2048-bin !i32-vec cnt[i..2048).
-  (def- prefix11 ((cnt !i32-vec) (i i64) (acc i64)) -> !i32-vec
-    (if (fx>= i 2048) cnt
-      (let ((c (i32-vec-ref cnt i)))
-        (prefix11 (i32-vec-set cnt i acc) (fx+ i 1) (fx+ acc c)))))
-
-  ;; Stable 11-bit scatter of src[i..n) into dst using !i32-vec cnt.
-  (def- scatter11 ((src &i64-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
+  ;; Stable 11-bit scatter of src[i..n) into dst using !i32-vec cnt, storing the bits of each word that km keeps.
+  (def- scatter11 ((src &i64-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (n i64) (sh i64) (km i64)) -> !i64-vec
     (if (fx>= i n) dst
       (let* ((w (rd-fx src i)) (g (fxand (fxshr w sh) 2047)) (p (i32-vec-ref cnt g)))
-        (scatter11 src (i32-vec-set cnt g (fx+ p 1)) (i64-vec-set dst p w) (fx+ i 1) n sh))))
+        (scatter11 src (i32-vec-set cnt g (cnt32 (fx+ p 1))) (i64-vec-set dst p (fxand w km)) (fx+ i 1) n sh km))))
 
-  ;; Ping-pong stable 11-bit radix passes using 8 KiB !i32-vec histogram (for n > 4096 or kb > 20, n < 2^31).
-  (def- passes11 ((src !i64-vec) (dst !i64-vec) (n i64) (sh i64) (top i64)) -> !i64-vec
-    (if (fx>= sh top) src
-      (let* (((c0 !i32-vec) (hist11 src (i32-vec-make 2048 0) 0 n sh))
-             ((c1 !i32-vec) (prefix11 c0 0 0))
-             ((d1 !i64-vec) (scatter11 src c1 dst 0 n sh))
-             (sh1 (fx+ sh 11)))
-        (if (fx>= sh1 top) d1 (passes11 d1 src n sh1 top)))))
+  ;; Ping-pong stable radix passes with digits of d = 10 or 11 bits over bits sh..top-1 (at least one). The last pass has
+  ;; only 2^(top - sh) bins in use and leaves just the index bits im (it has its own prefix call: the scatter loops
+  ;; compile without ownership tests that way).
+  (def- passes ((src !i64-vec) (dst !i64-vec) (n i64) (sh i64) (top i64) (d i64) (im i64)) -> !i64-vec
+    (let* ((sh1 (fx+ sh d)) (last (fx>= sh1 top)) (km (if last im -1))
+           ((c0 !i32-vec) (if (fx= d 11) (hist11 src (i32-vec-make 2048 0) 0 n sh) (hist10 src (i32-vec-make 1024 0) 0 n sh)))
+           ((c1 !i32-vec) (if last (prefix c0 0 (fxshl 1 (fx- top sh)) 0) (prefix c0 0 (fxshl 1 d) 0)))
+           ((d1 !i64-vec) (if (fx= d 11) (scatter11 src c1 dst 0 n sh km) (scatter10 src c1 dst 0 n sh km))))
+      (if last d1 (passes d1 src n sh1 top d im))))
 
-  ;; Store the index bits (mask m) of the packed words src[i..n) in place into src (4x unrolled).
-  (def- unpack-inplace ((src !i64-vec) (i i64) (n i64) (m i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let ((v0 (fxand (rd-fx src i) m)) (v1 (fxand (rd-fx src (fx+ i 1)) m))
-             (v2 (fxand (rd-fx src (fx+ i 2)) m)) (v3 (fxand (rd-fx src (fx+ i 3)) m)))
-         (unpack-inplace (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set src i v0) (fx+ i 1) v1) (fx+ i 2) v2) (fx+ i 3) v3)
-                         (fx+ i 4) n m)))
-      ((fx< i n) (unpack-inplace (i64-vec-set src i (fxand (rd-fx src i) m)) (fx+ i 1) n m))
-      (t src)))
+  ;; Shift the sorted indices ord[..j) whose key is above k (the key of index i) up by one slot and store i below them.
+  (def- insert-ix ((ord !i64-vec) (keys i64-vec) (j i64) (i i64) (k i64)) -> !i64-vec
+    (let ((p (if (fx> j 0) (rd-fx ord (fx- j 1)) -1)))
+      (if (and (fx>= p 0) (fx> (rd-fx keys p) k))
+        (insert-ix (i64-vec-set ord j p) keys (fx- j 1) i k)
+        (i64-vec-set ord j i))))
+
+  ;; Stable insertion sort of the indices i..n-1 into ord[..i) (short batches only: at most n^2 / 2 moves).
+  (def- insert-order ((ord !i64-vec) (keys i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) ord (insert-order (insert-ix ord keys i i (rd-fx keys i)) keys (fx+ i 1) n)))
 
   ;; Batch indices 0..n-1 in ascending key order, equal keys in index order (stable), for n = len keys >= 1 fixnum
   ;; keys (the identity, without sorting, when they already ascend). Returns an empty vector when (key - min) and the index do not fit one fixnum together (keys spread over
@@ -137,24 +119,30 @@
       ((fx< i n) (iota (i64-vec-set v i i) (fx+ i 1) n))
       (t v)))
 
-  ;; pager-batch-order of unsorted keys: adaptive 10-bit (n<=4096, kb<=20) / 11-bit !i32-vec radix sort.
+  ;; Estimated cost, in histogram bins, of radix passes with d-bit digits over kb >= 1 key bits of n words: a pass over
+  ;; one word costs about as much as 5 bins, every pass but the last has 2^d bins and the last has the bins left over.
+  (def- radix-cost ((n i64) (kb i64) (d i64)) -> i64
+    (let ((f (fx/ (fx- kb 1) d)))
+      (fx+ (fx* f (fx+ (fx* n 5) (fxshl 1 d))) (fxshl 1 (fx- kb (fx* f d))))))
+
+  ;; pager-batch-order of unsorted keys (so n >= 2 and max > min). An insertion sort is cheapest below 32 keys, or below
+  ;; 16 when the keys spread over at most 8 bits (tested on ib, so the radix loops keep the code they get for any n).
+  ;; Else radix passes run with the cheaper digit width.
   (def- radix-order ((keys i64-vec)) -> i64-vec
     (let* ((n (i64-vec-len keys))
-           (k0 (if (fx> n 0) (rd-fx keys 0) 0))
-           (mm (if (fx> n 0) (key-minmax keys 1 n k0 k0) (cons 0 0)))
+           (k0 (rd-fx keys 0))
+           (mm (key-minmax keys 1 n k0 k0))
            (lo (car mm))
            (hi (cdr mm))
            (ib (bit-len n 0)))
-      (if (or (fx= n 0) (fx>= n 2147483647) (fx< lo -288230376151711744) (fx> hi 288230376151711744))
+      (if (or (fx>= n 2147483647) (fx< lo -288230376151711744) (fx> hi 288230376151711744))
         (i64-vec-make 0 0)
         (let ((kb (bit-len (fx- hi lo) 0)))
-          (if (fx> (fx+ kb ib) 59)
-            (i64-vec-make 0 0)
-            (let* (((w0 !i64-vec) (pack (i64-vec-make n 0) keys 0 n lo ib))
-                   ((ws !i64-vec) (if (and (fx<= n 4096) (fx<= kb 20))
-                                    (passes10 w0 (i64-vec-make n 0) n ib (fx+ ib kb))
-                                    (passes11 w0 (i64-vec-make n 0) n ib (fx+ ib kb)))))
-              (unpack-inplace ws 0 n (fx- (fxshl 1 ib) 1))))))))
+          (cond
+            ((fx> (fx+ kb ib) 59) (i64-vec-make 0 0))
+            ((fx< ib (if (fx> kb 8) 6 5)) (insert-order (i64-vec-make n 0) keys 0 n))
+            (t (passes (pack (i64-vec-make n 0) keys 0 n lo ib) (i64-vec-make n 0) n ib (fx+ ib kb)
+                       (if (fx< (radix-cost n kb 11) (radix-cost n kb 10)) 11 10) (fx- (fxshl 1 ib) 1))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure page/meta codecs and positional I/O helpers of db.pager
