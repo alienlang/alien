@@ -1,0 +1,433 @@
+;;; ext/ml/rt_aln/dist/dist_nccl_4d_p2p.aln -- Grouped asynchronous NCCL send/recv of the Pure-Alien ML runtime.
+;;;
+;;; One verb: NCCL_P2P_ASYNC pg wait_eid done_eid n_ops (s|r peer handle)...
+;;; It runs 1 to 4 sends and receives inside one ncclGroupStart/ncclGroupEnd on the comm lane of process group pg. The lane
+;;; first waits for CUDA event wait_eid and then records done_eid; event 0 means none. The host never blocks. Pipeline
+;;; schedules (1F1B and interleaved 1F1B) use it for up to four simultaneous exchanges with their neighbour stages.
+;;;
+;;; This module holds the checks, their order and the call sequence, and calls no driver itself. The runtime's state type
+;;; implements the trait P2pDriver, and its instance decides the effects: a mock is pure and a driver may use FFI. No
+;;; closure is stored, so a program can link this module next to the PTX emitters.
+;;;
+;;; Checks, order, codes and messages are those of rt_cuda_4d_parallel.h, with two additions that only refuse more: a
+;;; tensor with elements whose bytes do not lie in 1..2^64-1, and a receive buffer that shares bytes with another operation
+;;; of the group. The C runtime compares slots, so it misses two views of one buffer. The wire layer's part is here too: a
+;;; poisoned session refuses the verb before its arguments are read, and a request that poisons the session reports that.
+;;;
+;;; Fatal errors. A CUresult after which the CUDA context is lost poisons the session here, even when the driver did not,
+;;; and so does a failed join of pending uploads with any CUresult. The poison flag is read after every step, and once it is
+;;; set the request makes no further driver call: no transfer, no group end, no abort, no fence and no event record. A
+;;; session that is poisoned inside ncclGroupStart therefore leaves the group open, and the communicator is neither aborted
+;;; nor destroyed. This is deliberate: ncclGroupEnd would launch on the lost context, and no other NCCL or CUDA call is safe
+;;; either.
+;;;
+;;; NCCL keeps the open group per host thread, not per session. Another session on that thread would nest in it: its own
+;;; group end would launch nothing and still return success. So this module reports the open group with p2p-poison!, and the
+;;; driver must then refuse all NCCL work of every session on that thread (see the poison contract of P2pDriver). The
+;;; process must be replaced, and its exit frees the group and the communicator. Peers see the failure through their own
+;;; timeout or abort.
+;;;
+;;; A reply is (ok . payload) or (err code . message). Handles, addresses, event ids, peers and counts are exact integers
+;;; of any size, because an address can exceed the 61-bit fixnum range.
+
+(module dist_nccl_4d_p2p
+  (import str :as s)
+  (export P2pDriver p2p-poisoned-p p2p-cuda-p p2p-capturing-p p2p-mock-p p2p-can-wait-p p2p-group p2p-event p2p-poison! p2p-streams!
+          p2p-symbols! p2p-slot! p2p-lane! p2p-wait-event! p2p-lane-advance! p2p-lane-mark! p2p-group-start! p2p-send! p2p-recv!
+          p2p-group-end! p2p-abort! p2p-lane-done! p2p-record-event! p2p-event-recorded!
+          P2pGroup make-p2pgroup p2pgroup-p p2pgroup-rank p2pgroup-world p2pgroup-comm p2pgroup-nccl p2pgroup-aborted
+          P2pSlot make-p2pslot p2pslot-p p2pslot-dtype p2pslot-numel p2pslot-addr p2pslot-cuda
+          P2pOp make-p2pop p2pop-p p2pop-recv p2pop-peer p2pop-handle
+          P2pRequest make-p2prequest p2prequest-p p2prequest-pg p2prequest-wait p2prequest-done p2prequest-ops
+          dist-nccl-4d-p2p-max-ops dist-nccl-4d-p2p-verb-names dist-nccl-4d-p2p-parse dist-nccl-4d-p2p-run!
+          dist-nccl-4d-p2p-try-dispatch)
+
+  ;; ---- runtime interface ----
+
+  ;; A live process group. comm is the NCCL communicator, or 0. nccl is true for an NCCL group while the library is loaded.
+  (struct P2pGroup (rank int) (world int) (comm int) (nccl bool) (aborted bool))
+
+  ;; A live tensor slot: runtime dtype code, element count, device address, and whether it is in CUDA memory.
+  (struct P2pSlot (dtype int) (numel int) (addr int) (cuda bool))
+
+  ;; The runtime as this module sees it. A step returns its value with the next runtime state, a query only its value.
+  ;; Driver steps return the raw CUresult or ncclResult_t, where 0 is success.
+  ;;
+  ;; Poison contract. This module calls p2p-poison! when a step reports a fatal CUresult (see fatal-p) and when the join of
+  ;; p2p-streams! fails with any CUresult. The driver need not have set the flag itself. An instance must set it on its own
+  ;; only for what this module cannot see: an error inside a step that returns no CUresult (p2p-symbols!, p2p-slot!,
+  ;; p2p-lane-advance!, p2p-lane-mark!, p2p-abort!, p2p-lane-done!, p2p-event-recorded!), or a fatal CUDA error behind an
+  ;; ncclResult_t, whose codes are a different set and are never read as a CUresult. After any step that leaves
+  ;; p2p-poisoned-p true, no further step is called, even if an NCCL group is open (see the top of this file).
+  ;;
+  ;; Thread taint. (p2p-poison! d t) says that an NCCL group is open on the calling host thread and will never be ended. From
+  ;; then on that thread is tainted, and an instance MUST refuse all further NCCL work on it, for every session and every
+  ;; verb, until the process exits: p2p-poisoned-p must be true for each session that runs on the thread, including one that
+  ;; is created later, and no NCCL function may be called there, not even to destroy a communicator. The taint is therefore
+  ;; state of the thread and not of the session. An instance may taint the whole process instead, and must do so if its
+  ;; sessions can move between threads. Without this rule a second session nests in the open group and reports success for
+  ;; transfers that never start.
+  (trait (P2pDriver rt !e)
+    ;; Session queries: poisoned, or on a tainted host thread; CUDA backend with a loaded driver; CUDA Graph capture open;
+    ;; mock driver; cuStreamWaitEvent resolved.
+    (p2p-poisoned-p ((d rt)) -> bool !e)
+    (p2p-cuda-p ((d rt)) -> bool !e)
+    (p2p-capturing-p ((d rt)) -> bool !e)
+    (p2p-mock-p ((d rt)) -> bool !e)
+    (p2p-can-wait-p ((d rt)) -> bool !e)
+    ;; The active group pg of this session, or nil. pg is always in 0..15.
+    (p2p-group ((d rt) (pg int)) -> (? P2pGroup) !e)
+    ;; The CUDA event of id eid, or 0 for an id that is not in use. eid is always in 1..63.
+    (p2p-event ((d rt) (eid int)) -> int !e)
+    ;; Marks the session poisoned for good, and also taints the calling host thread when group-open is true (see above). It
+    ;; makes no driver call. With group-open nil it is called only on a session that is not poisoned yet. With group-open
+    ;; true it is called once, right after the step that poisoned the session.
+    (p2p-poison! ((d rt) (group-open bool)) -> rt !e)
+    ;; Creates the stream pool on first use and joins pending default-stream uploads. nil, or an error that says which of the
+    ;; two failed: (setup status code . message) or (join status code . message), where status is the CUresult behind the
+    ;; error, or 0 when there is none. A setup error poisons the session only when status is fatal. A join error always does,
+    ;; because a failed fence leaves unknown work behind, and the C runtime does the same.
+    (p2p-streams! ((d rt)) -> (pair any rt) !e)
+    ;; Resolves the optional NCCL entry points once. True when send, recv, group start and group end are all there.
+    (p2p-symbols! ((d rt)) -> (pair bool rt) !e)
+    ;; The live tensor of a handle, stamped as used in this compute epoch, or nil. The handle is never 0.
+    (p2p-slot! ((d rt) (handle int)) -> (pair (? P2pSlot) rt) !e)
+    ;; The comm lane of a group, created on first use: (ok . stream) or (err status code . message), with status as above. A
+    ;; fatal status poisons the session.
+    (p2p-lane! ((d rt) (pg int)) -> (pair any rt) !e)
+    ;; cuStreamWaitEvent.
+    (p2p-wait-event! ((d rt) (stream int) (event int)) -> (pair int rt) !e)
+    ;; Counts one operation on the session's and on the lane's sequence number.
+    (p2p-lane-advance! ((d rt) (pg int)) -> rt !e)
+    ;; Marks a lane that shares the common comm stream as in use by group pg, before the launch.
+    (p2p-lane-mark! ((d rt) (pg int) (stream int)) -> rt !e)
+    ;; ncclGroupStart, ncclSend, ncclRecv and ncclGroupEnd. count is in elements, dtype is an ncclDataType_t.
+    (p2p-group-start! ((d rt)) -> (pair int rt) !e)
+    (p2p-send! ((d rt) (addr int) (count int) (dtype int) (peer int) (comm int) (stream int)) -> (pair int rt) !e)
+    (p2p-recv! ((d rt) (addr int) (count int) (dtype int) (peer int) (comm int) (stream int)) -> (pair int rt) !e)
+    (p2p-group-end! ((d rt)) -> (pair int rt) !e)
+    ;; Marks group pg aborted, closes its ring sockets, aborts its communicator and forgets it.
+    (p2p-abort! ((d rt) (pg int)) -> rt !e)
+    ;; Fences the work marked on stream, after the launch and also after a failed one.
+    (p2p-lane-done! ((d rt) (stream int)) -> rt !e)
+    ;; cuEventRecord.
+    (p2p-record-event! ((d rt) (event int) (stream int)) -> (pair int rt) !e)
+    ;; Notes that event id eid has been recorded.
+    (p2p-event-recorded! ((d rt) (eid int)) -> rt !e))
+
+  ;; ---- request ----
+
+  ;; One operation of a group: a receive into handle from peer, or a send of handle to peer.
+  (struct P2pOp (recv bool) (peer int) (handle int))
+
+  ;; One parsed request. Event id 0 means no event.
+  (struct P2pRequest (pg int) (wait int) (done int) (ops (list P2pOp)))
+
+  ;; An operation whose tensor has passed every check. dtype is an ncclDataType_t.
+  (struct Xfer (op P2pOp) (addr int) (count int) (bytes int) (dtype int))
+
+  ;; Most operations in one group (RT_4D_P2P_MAX_OPS).
+  (def dist-nccl-4d-p2p-max-ops () -> i64 4)
+
+  ;; Verbs of this module.
+  (def dist-nccl-4d-p2p-verb-names () -> (list str) '("NCCL_P2P_ASYNC"))
+
+  ;; Builds an error reply.
+  (def- fail ((code str) (msg str)) -> (pair sym any) (cons 'err (cons code msg)))
+
+  ;; Builds the reply to a bad argument.
+  (def- bad ((msg str)) -> (pair sym any) (fail "ERR_INVALID_ARG" msg))
+
+  ;; True for an error reply.
+  (def- err-p ((r (pair sym any))) -> bool (eq (car r) 'err))
+
+  ;; Drops leading zeros but keeps the last character, so a digit limit cannot reject a padded number. Linear time.
+  (def- unpad ((tok str) (i i64)) -> str
+    (if (and (fx< (fx+ i 1) (len tok)) (fx= (byte tok i) 48)) (unpad tok (fx+ i 1)) (sub tok i (len tok))))
+
+  ;; Parses an unsigned 64-bit decimal of ASCII digits, or returns nil. More than 20 digits are refused before the
+  ;; conversion, whose time is quadratic in their number.
+  (def- parse-u64 ((tok str)) -> (? int)
+    (let* ((digits (unpad tok 0)) (v (if (fx> (len digits) 20) nil (s/parse-uint digits))))
+      (if (or (null v) (> v 18446744073709551615)) nil v)))
+
+  ;; Parses a C int: ASCII digits with an optional minus sign, or returns nil.
+  (def- parse-c-int ((tok str)) -> (? int)
+    (let* ((neg (string-eq-at tok 0 "-")) (v (parse-u64 (if neg (sub tok 1 (len tok)) tok))))
+      (cond ((null v) nil) (neg (if (> v 2147483648) nil (- 0 v))) ((> v 2147483647) nil) (t v))))
+
+  ;; Parses the (dir peer handle) triples that are left. toks holds a whole number of triples.
+  (def- parse-ops ((toks (list str)) (acc (list P2pOp))) -> (pair sym any)
+    (if (null toks)
+      (cons 'ok (reverse acc))
+      (let ((dir (car toks)))
+        (if (not (or (equal dir "s") (equal dir "r")))
+          (fail "ERR_PARSE" "NCCL_P2P_ASYNC dir must be 's' or 'r'")
+          (let ((peer (parse-c-int (nth 1 toks))) (h (parse-u64 (nth 2 toks))))
+            (if (or (null peer) (null h))
+              (fail "ERR_PARSE" "NCCL_P2P_ASYNC invalid peer or handle")
+              (parse-ops (cdr (cdr (cdr toks))) (cons (make-p2pop (equal dir "r") peer h) acc))))))))
+
+  ;; Parses the tokens after the verb into (ok . P2pRequest), or an ERR_PARSE reply.
+  (def dist-nccl-4d-p2p-parse ((args (list str))) -> (pair sym any)
+    (let ((usage (fail "ERR_PARSE" "NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)...")) (argc (length args)))
+      (if (fx< argc 4)
+        usage
+        (let ((pg (parse-c-int (nth 0 args))) (wait (parse-c-int (nth 1 args))) (done (parse-c-int (nth 2 args)))
+              (n (parse-c-int (nth 3 args))))
+          (if (or (null pg) (null wait) (null done) (null n) (< n 1) (> n (dist-nccl-4d-p2p-max-ops))
+                  (not (= argc (+ 4 (* 3 n)))))
+            usage
+            (let ((ops (parse-ops (cdr (cdr (cdr (cdr args)))) nil)))
+              (if (err-p ops) ops (cons 'ok (make-p2prequest pg wait done (cdr ops))))))))))
+
+  ;; ---- checks ----
+
+  ;; Maps a runtime dtype code (0..9) to its ncclDataType_t, or nil. NCCL has no bool (6).
+  (def- nccl-dtype ((dt int)) -> (? int)
+    (cond ((= dt 0) 7) ((= dt 1) 8) ((= dt 2) 2) ((= dt 3) 3) ((= dt 4) 4) ((= dt 5) 5) ((= dt 7) 6) ((= dt 8) 9) ((= dt 9) 1)
+          (t nil)))
+
+  ;; Bytes of one element of an ncclDataType_t that nccl-dtype returns.
+  (def- nccl-size ((ndt int)) -> int
+    (cond ((= ndt 1) 1) ((or (= ndt 6) (= ndt 9)) 2) ((or (= ndt 2) (= ndt 3) (= ndt 7)) 4) (t 8)))
+
+  ;; The CUDA event of an id: 0 for id 0, and nil for an id that is out of range or not in use.
+  (def- (event-of rt !e :where (P2pDriver rt !e)) ((d rt) (eid int)) -> (? int) !e
+    (cond ((= eid 0) 0)
+          ((or (< eid 1) (> eid 63)) nil)
+          (t (let ((ev (p2p-event d eid))) (if (= ev 0) nil ev)))))
+
+  ;; True when a and b may not be in one group: one of them receives, and they name the same tensor or share a byte. A
+  ;; transfer of 0 bytes shares none.
+  (def- clash-p ((a Xfer) (b Xfer)) -> bool
+    (let ((oa (xfer-op a)) (ob (xfer-op b)))
+      (and (or (p2pop-recv oa) (p2pop-recv ob))
+           (or (= (p2pop-handle oa) (p2pop-handle ob))
+               (and (> (xfer-bytes a) 0) (> (xfer-bytes b) 0) (< (xfer-addr a) (+ (xfer-addr b) (xfer-bytes b)))
+                    (< (xfer-addr b) (+ (xfer-addr a) (xfer-bytes a))))))))
+
+  ;; True when x clashes with one of xs.
+  (def- any-clash-p ((x Xfer) (xs (list Xfer))) -> bool
+    (and (not (null xs)) (or (clash-p x (car xs)) (any-clash-p x (cdr xs)))))
+
+  ;; Checks the tensor of operation i against the operations before it (seen) and returns (ok . Xfer) or an error.
+  (def- check-slot ((op P2pOp) (i i64) (slot (? P2pSlot)) (seen (list Xfer))) -> (pair sym any)
+    (cond
+      ((null slot) (fail "ERR_STALE_HANDLE" (cat "NCCL_P2P_ASYNC stale handle at op " (str i))))
+      ((not (p2pslot-cuda slot)) (bad "NCCL_P2P_ASYNC requires CUDA slots"))
+      (t
+       (let ((ndt (nccl-dtype (p2pslot-dtype slot))) (addr (p2pslot-addr slot)) (n (p2pslot-numel slot)))
+         (if (null ndt)
+           (bad "NCCL_P2P_ASYNC unsupported NCCL dtype")
+           (let ((x (make-xfer op addr n (* n (nccl-size ndt)) ndt)))
+             (cond
+               ((and (> n 0) (= addr 0)) (bad (cat "NCCL_P2P_ASYNC null device address at op " (str i))))
+               ((and (> n 0) (or (< addr 0) (> (+ addr (xfer-bytes x)) 18446744073709551616)))
+                (bad (cat "NCCL_P2P_ASYNC device address range exceeds 64 bits at op " (str i))))
+               ((any-clash-p x seen) (bad "NCCL_P2P_ASYNC recv slot aliases another op in same group"))
+               (t (cons 'ok x)))))))))
+
+  ;; Looks a handle up. A handle outside 1..2^64-1 names no tensor and never reaches the runtime. The typed entry can hold
+  ;; one, because its handles are not parsed.
+  (def- (find-slot! rt !e :where (P2pDriver rt !e)) ((d rt) (h int)) -> (pair (? P2pSlot) rt) !e
+    (if (or (< h 1) (> h 18446744073709551615)) (cons nil d) (p2p-slot! d h)))
+
+  ;; Checks the operations that are left, in order. Returns ((ok . transfers) . runtime) or (error . runtime).
+  (def- (check-ops rt !e :where (P2pDriver rt !e)) ((d rt) (g P2pGroup) (ops (list P2pOp)) (i i64) (seen (list Xfer)))
+    -> (pair any rt) !e
+    (if (null ops)
+      (cons (cons 'ok (reverse seen)) d)
+      (let* ((op (car ops)) (peer (p2pop-peer op)) (rank (p2pgroup-rank g)) (world (p2pgroup-world g)))
+        (if (or (< peer 0) (>= peer world) (= peer rank))
+          (cons (bad (cat "NCCL_P2P_ASYNC invalid dir/peer at op " (str i) " (peer=" (str peer) " rank=" (str rank) " world="
+                          (str world) ")"))
+                d)
+          (let* ((found (find-slot! d (p2pop-handle op))) (d1 (cdr found))
+                 (r (if (p2p-poisoned-p d1) (cut) (check-slot op i (car found) seen))))
+            (if (err-p r) (cons r d1) (check-ops d1 g (cdr ops) (fx+ i 1) (cons (cdr r) seen))))))))
+
+  ;; ---- poison ----
+
+  ;; Reply of a request that stops because one of its steps poisoned the session without an error of its own.
+  (def- cut () -> (pair sym any) (fail "ERR_SESSION_POISONED" "CUDA stream synchronization failed; session poisoned"))
+
+  ;; True for a CUresult after which the context or the device is lost, so that every later CUDA call is unsafe:
+  ;; NOT_INITIALIZED 3, DEINITIALIZED 4, INVALID_CONTEXT 201, ECC_UNCORRECTABLE 214, NVLINK_UNCORRECTABLE 220, CONTAINED 226,
+  ;; ILLEGAL_ADDRESS 700, LAUNCH_TIMEOUT 702, CONTEXT_IS_DESTROYED 709, ASSERT 710, HARDWARE_STACK_ERROR 714,
+  ;; ILLEGAL_INSTRUCTION 715, MISALIGNED_ADDRESS 716, INVALID_ADDRESS_SPACE 717, INVALID_PC 718, LAUNCH_FAILED 719,
+  ;; TENSOR_MEMORY_LEAK 721, SYSTEM_DRIVER_MISMATCH 803, MPS_CLIENT_TERMINATED 810 and UNKNOWN 999.
+  ;; UNKNOWN 999 is fatal on purpose, as in vlm_cuda_ffi.aln: this is stricter than the C runtime, which does not poison the
+  ;; session when an event call fails.
+  (def- fatal-p ((status int)) -> bool
+    (or (and (>= status 714) (<= status 719))
+        (not (null (member status '(3 4 201 214 220 226 700 702 709 710 721 803 810 999))))))
+
+  ;; Poisons a session outside a group, unless the driver has done so already.
+  (def- (poison-once! rt !e :where (P2pDriver rt !e)) ((d rt)) -> rt !e (if (p2p-poisoned-p d) d (p2p-poison! d nil)))
+
+  ;; Pairs an error reply with the runtime, which a fatal CUresult poisons.
+  (def- (cuda-fail rt !e :where (P2pDriver rt !e)) ((status int) (reply any) (d rt)) -> (pair any rt) !e
+    (cons reply (if (fatal-p status) (poison-once! d) d)))
+
+  ;; Handles an error of p2p-streams!. Only a setup error with a harmless CUresult leaves the session usable.
+  (def- (streams-fail rt !e :where (P2pDriver rt !e)) ((e any) (d rt)) -> (pair any rt) !e
+    (let ((reply (cons 'err (cdr (cdr e)))))
+      (if (eq (car e) 'setup) (cuda-fail (car (cdr e)) reply d) (cons reply (poison-once! d)))))
+
+  ;; ---- launch ----
+
+  ;; Enqueues every transfer that has elements. Like the C runtime it goes on after a failure, because the group must
+  ;; still be closed, but it stops when the session is poisoned. The value is true when all calls succeeded.
+  (def- (post-all! rt !e :where (P2pDriver rt !e)) ((d rt) (comm int) (stream int) (xs (list Xfer)) (ok bool))
+    -> (pair bool rt) !e
+    (cond
+      ((null xs) (cons ok d))
+      ((not (> (xfer-count (car xs)) 0)) (post-all! d comm stream (cdr xs) ok))
+      (t
+       (let* ((x (car xs)) (op (xfer-op x))
+              (r (if (p2pop-recv op)
+                   (p2p-recv! d (xfer-addr x) (xfer-count x) (xfer-dtype x) (p2pop-peer op) comm stream)
+                   (p2p-send! d (xfer-addr x) (xfer-count x) (xfer-dtype x) (p2pop-peer op) comm stream))))
+         (post-all! (cdr r) comm stream (if (p2p-poisoned-p (cdr r)) nil (cdr xs)) (and ok (= (car r) 0)))))))
+
+  ;; Runs the transfers in one NCCL group. A group that has started is ended unless the session is poisoned: then it stays
+  ;; open, and the driver is told to taint the host thread. A failed ncclGroupStart opens no group. The value is true when
+  ;; all calls succeeded.
+  (def- (post-group! rt !e :where (P2pDriver rt !e)) ((d rt) (comm int) (stream int) (xs (list Xfer))) -> (pair bool rt) !e
+    (let ((start (p2p-group-start! d)))
+      (if (not (= (car start) 0))
+        (cons nil (cdr start))
+        (let ((sent (post-all! (cdr start) comm stream (if (p2p-poisoned-p (cdr start)) nil xs) t)))
+          (if (p2p-poisoned-p (cdr sent))
+            (cons (car sent) (p2p-poison! (cdr sent) t))
+            (let ((end (p2p-group-end! (cdr sent)))) (cons (and (car sent) (= (car end) 0)) (cdr end))))))))
+
+  ;; True when a transfer has elements.
+  (def- any-data-p ((xs (list Xfer))) -> bool
+    (and (not (null xs)) (or (> (xfer-count (car xs)) 0) (any-data-p (cdr xs)))))
+
+  ;; Marks the lane and runs the group. Transfers without any elements need no group, and the lane stays unmarked.
+  (def- (post-data! rt !e :where (P2pDriver rt !e)) ((d rt) (pg int) (comm int) (stream int) (xs (list Xfer)))
+    -> (pair bool rt) !e
+    (if (not (any-data-p xs))
+      (cons t d)
+      (let ((d1 (p2p-lane-mark! d pg stream))) (if (p2p-poisoned-p d1) (cons t d1) (post-group! d1 comm stream xs)))))
+
+  ;; Fences the lane and records the done event on it. A lost fence means that the event would not order anything, so it is
+  ;; not recorded then.
+  (def- (finish! rt !e :where (P2pDriver rt !e)) ((d rt) (eid int) (ev int) (stream int)) -> (pair any rt) !e
+    (let ((d1 (p2p-lane-done! d stream)))
+      (cond
+        ((p2p-poisoned-p d1) (cons (cut) d1))
+        ((= ev 0) (cons (cons 'ok "") d1))
+        (t
+         (let* ((r (p2p-record-event! d1 ev stream)) (status (car r)) (d2 (cdr r)))
+           (cond
+             ((not (= status 0)) (cuda-fail status (fail "ERR_CUDA" (cat "cuEventRecord failed: " (str status))) d2))
+             ((p2p-poisoned-p d2) (cons (cut) d2))
+             (t (cons (cons 'ok "") (p2p-event-recorded! d2 eid)))))))))
+
+  ;; Counts the operation, runs the group and finishes the lane. After a failure the communicator is aborted, because its
+  ;; peers can no longer match this group. Calls before the failure may have queued work, so the lane is fenced as well,
+  ;; which the C runtime does in its dispatch chain. A poisoned session gets neither the abort nor the fence.
+  (def- (launch! rt !e :where (P2pDriver rt !e)) ((d rt) (q P2pRequest) (g P2pGroup) (ev int) (stream int) (xs (list Xfer)))
+    -> (pair any rt) !e
+    (let* ((pg (p2prequest-pg q)) (d1 (p2p-lane-advance! d pg)))
+      (if (p2p-poisoned-p d1)
+        (cons (cut) d1)
+        (let* ((r (post-data! d1 pg (p2pgroup-comm g) stream xs)) (d2 (cdr r)) (poisoned (p2p-poisoned-p d2))
+               (lost (fail "ERR_DIST_NCCL" "NCCL_P2P_ASYNC grouped send/recv failed")))
+          (cond
+            ((car r) (if poisoned (cons (cut) d2) (finish! d2 (p2prequest-done q) ev stream)))
+            (poisoned (cons lost d2))
+            (t (let ((d3 (p2p-abort! d2 pg))) (cons lost (if (p2p-poisoned-p d3) d3 (p2p-lane-done! d3 stream))))))))))
+
+  ;; Makes the lane wait for event ev. The value is nil, or the error reply. Only a mock driver may lack the entry point.
+  (def- (wait! rt !e :where (P2pDriver rt !e)) ((d rt) (stream int) (ev int)) -> (pair any rt) !e
+    (cond
+      ((= ev 0) (cons nil d))
+      ((not (p2p-can-wait-p d))
+       (cons (if (p2p-mock-p d) nil (fail "ERR_UNSUPPORTED" "cuStreamWaitEvent not available")) d))
+      (t
+       (let* ((r (p2p-wait-event! d stream ev)) (status (car r)) (d1 (cdr r)))
+         (cond
+           ((not (= status 0)) (cuda-fail status (fail "ERR_CUDA" (cat "cuStreamWaitEvent failed: " (str status))) d1))
+           ((p2p-poisoned-p d1) (cons (cut) d1))
+           (t (cons nil d1)))))))
+
+  ;; Opens the lane, orders it after the wait event and launches. Stream 0 is the default stream and never a lane.
+  (def- (enqueue! rt !e :where (P2pDriver rt !e)) ((d rt) (q P2pRequest) (g P2pGroup) (wev int) (dev int) (xs (list Xfer)))
+    -> (pair any rt) !e
+    (let* ((lane (p2p-lane! d (p2prequest-pg q))) (r (car lane)) (d1 (cdr lane)))
+      (cond
+        ((err-p r) (cuda-fail (car (cdr r)) (cons 'err (cdr (cdr r))) d1))
+        ((p2p-poisoned-p d1) (cons (cut) d1))
+        ((= (cdr r) 0) (cons (fail "ERR_CUDA" "stream creation failed: 0") d1))
+        (t
+         (let ((w (wait! d1 (cdr r) wev)))
+           (if (null (car w)) (launch! (cdr w) q g dev (cdr r) xs) w))))))
+
+  ;; Checks the events and the operations, then enqueues the group.
+  (def- (check-args! rt !e :where (P2pDriver rt !e)) ((d rt) (q P2pRequest) (g P2pGroup)) -> (pair any rt) !e
+    (let* ((wid (p2prequest-wait q)) (did (p2prequest-done q)) (wev (event-of d wid)))
+      (if (null wev)
+        (cons (bad (cat "invalid wait event id: " (str wid))) d)
+        (let ((dev (event-of d did)))
+          (if (null dev)
+            (cons (bad (cat "invalid done event id: " (str did))) d)
+            (let ((r (check-ops d g (p2prequest-ops q) 0 nil)))
+              (if (err-p (car r)) r (enqueue! (cdr r) q g wev dev (cdr (car r))))))))))
+
+  ;; Checks the process group and the NCCL entry points.
+  (def- (check-group! rt !e :where (P2pDriver rt !e)) ((d rt) (q P2pRequest)) -> (pair any rt) !e
+    (let* ((pg (p2prequest-pg q)) (g (if (and (>= pg 0) (< pg 16)) (p2p-group d pg) nil)))
+      (cond
+        ((null g) (cons (bad (cat "invalid or inactive pg_id " (str pg))) d))
+        ((p2pgroup-aborted g) (cons (fail "ERR_DIST_GROUP_ABORTED" (cat "process group " (str pg) " is aborted")) d))
+        ((or (not (p2pgroup-nccl g)) (= (p2pgroup-comm g) 0))
+         (cons (bad "NCCL_P2P_ASYNC requires an active nccl process group") d))
+        (t
+         (let* ((r (p2p-symbols! d)) (d1 (cdr r)))
+           (cond
+             ((p2p-poisoned-p d1) (cons (cut) d1))
+             ((car r) (check-args! d1 q g))
+             (t (cons (fail "ERR_UNSUPPORTED" "NCCL P2P symbols unavailable for NCCL_P2P_ASYNC") d1))))))))
+
+  ;; Checks the session, then the group, and runs the request.
+  (def- (start! rt !e :where (P2pDriver rt !e)) ((d rt) (q P2pRequest)) -> (pair any rt) !e
+    (let ((n (length (p2prequest-ops q))))
+      (cond
+        ((not (p2p-cuda-p d)) (cons (fail "ERR_UNSUPPORTED" "NCCL_P2P_ASYNC requires a CUDA session") d))
+        ((p2p-capturing-p d) (cons (fail "ERR_CAPTURE" "NCCL_P2P_ASYNC is not allowed during CUDA Graph capture") d))
+        ((or (fx< n 1) (fx> n (dist-nccl-4d-p2p-max-ops)))
+         (cons (bad (cat "NCCL_P2P_ASYNC supports 1.." (str (dist-nccl-4d-p2p-max-ops)) " ops")) d))
+        (t
+         (let* ((r (p2p-streams! d)) (e (car r)) (d1 (cdr r)))
+           (cond
+             ((not (null e)) (streams-fail e d1))
+             ((p2p-poisoned-p d1) (cons (cut) d1))
+             (t (check-group! d1 q))))))))
+
+  ;; Reports a session that this request poisoned: the code changes even after a success, and an error keeps its message.
+  (def- (settle rt !e :where (P2pDriver rt !e)) ((r (pair any rt))) -> (pair any rt) !e
+    (if (p2p-poisoned-p (cdr r))
+      (cons (if (err-p (car r)) (fail "ERR_SESSION_POISONED" (cdr (cdr (car r)))) (cut)) (cdr r))
+      r))
+
+  ;; Reply of a session that was poisoned before the request.
+  (def- dead () -> (pair sym any) (fail "ERR_SESSION_POISONED" "session is poisoned"))
+
+  ;; Runs one typed request and returns (reply . runtime). A poisoned session refuses it before anything else.
+  (def (dist-nccl-4d-p2p-run! rt !e :where (P2pDriver rt !e)) ((d rt) (q P2pRequest)) -> (pair any rt) !e
+    (if (p2p-poisoned-p d) (cons (dead) d) (settle (start! d q))))
+
+  ;; Runs one wire request, where args are the tokens after the verb. Returns nil for the verb of another module, else
+  ;; (reply . runtime). A poisoned session refuses the verb before its arguments are read.
+  (def (dist-nccl-4d-p2p-try-dispatch rt !e :where (P2pDriver rt !e)) ((d rt) (verb str) (args (list str)))
+    -> (? (pair any rt)) !e
+    (cond
+      ((not (equal verb "NCCL_P2P_ASYNC")) nil)
+      ((p2p-poisoned-p d) (cons (dead) d))
+      (t (let ((q (dist-nccl-4d-p2p-parse args))) (if (err-p q) (cons q d) (settle (start! d (cdr q))))))))
+)
