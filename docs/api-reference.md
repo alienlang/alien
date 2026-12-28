@@ -2054,7 +2054,14 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
     `mldsa-sign-expanded-deterministic` and `mldsa-verify-expanded` do not make a key checked, because they recheck
     only the rank or parameter set and the sizes of the key fields, not the ranges of the key coefficients or
     whether the fields agree with each other, so pass them only keys returned by `mlkem{512,768,1024}-expand-{ek,dk}`,
-    `mldsa-expand-sk` or `mldsa-expand-pk`.
+    `mldsa-expand-sk` or `mldsa-expand-pk`. For `mlkem{512,768,1024}-expand-dk`, validation performs the FIPS 203
+    Section 7.3 decapsulation-key length and `H(ek)` hash checks, the FIPS 203 Section 7.2 `< q` coefficient range
+    check on the embedded `ek` (`t-hat`), and (as an Alien addition beyond FIPS 203 Section 7.3) the `< q` coefficient
+    range check on `dk_pke` (`s-hat`), so `decapskey-ekey` returns an `EncapsKey` built from that validated embedded
+    `ek`. `mlkem{512,768,1024}-expand-dk` does not perform an algebraic consistency check between `s-hat` and the
+    embedded `ek` (not required by FIPS 203 Section 7.3); consequently, a decapsulation key whose `s-hat` does not match
+    the embedded `ek` is accepted by `expand-dk`, and decapsulation returns the implicit-rejection secret without an
+    error whenever re-encryption does not match the ciphertext.
   - **Outside the range:** The AVX2 code returns without writing and portable code computes the same result. Control flow, and so timing, can then depend on the input, so keep secret lanes in range. `--ct-check` [does not check the range](cryptography.md#3-known-side-channel-gaps-explicitly-tracked--actively-being-closed).
   - **`ALIEN_NO_HW_PQC=1`:** Forces portable code in standalone Linux executables (`--bin`). x86-64 programs linked from an object file (`--lib`, `--out-obj`, `--link-exe`, `--link-shared`) do not read it. They can still use the AVX2 leaf when the CPU supports it. AArch64 programs linked from one always use portable code.
 - **[`i64-vec-pqmul`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L1204):**

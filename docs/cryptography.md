@@ -554,7 +554,14 @@ Alien's built-in primitives are **not** FIPS 140-3, FIPS 140-2, or Common Criter
     `mldsa-sign-expanded-deterministic` and `mldsa-verify-expanded` do not make a key checked, because they recheck
     only the rank or parameter set and the sizes of the key fields, not the ranges of the key coefficients or
     whether the fields agree with each other, so pass them only keys returned by `mlkem{512,768,1024}-expand-{ek,dk}`,
-    `mldsa-expand-sk` or `mldsa-expand-pk`.
+    `mldsa-expand-sk` or `mldsa-expand-pk`. For `mlkem{512,768,1024}-expand-dk`, validation performs the FIPS 203
+    Section 7.3 decapsulation-key length and `H(ek)` hash checks, the FIPS 203 Section 7.2 `< q` coefficient range
+    check on the embedded `ek` (`t-hat`), and (as an Alien addition beyond FIPS 203 Section 7.3) the `< q` coefficient
+    range check on `dk_pke` (`s-hat`), so `decapskey-ekey` returns an `EncapsKey` built from that validated embedded
+    `ek`. `mlkem{512,768,1024}-expand-dk` does not perform an algebraic consistency check between `s-hat` and the
+    embedded `ek` (not required by FIPS 203 Section 7.3); consequently, a decapsulation key whose `s-hat` does not match
+    the embedded `ek` is accepted by `expand-dk`, and decapsulation returns the implicit-rejection secret without an
+    error whenever re-encryption does not match the ciphertext.
   - These bounds for `crypto_mlkem` and `crypto_mldsa` inputs were derived by hand.
     [`pq_range_gate_test.aln`](../tests/crypto/constant_time/pq_range_gate_test.aln) (`35` checks) runs both libraries with
     the out-of-range exits turned into traps.

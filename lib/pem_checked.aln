@@ -1003,11 +1003,11 @@
   ;; 7. Private Keys: the same format, for secret input
   ;; The validator above runs on a copy of the block whose data characters are all replaced by 'A'. It then sees the
   ;; labels, line breaks, padding and invalid bytes. The real body goes through the codec for secrets in
-  ;; lib/algorithms_mods/base64.aln, which also checks the unused bits. Written so that branches and memory addresses do
-  ;; not depend on the key. The trace test in ct_trace_test.aln runs both functions as AArch64 code under qemu-aarch64
-  ;; at -O2 and -Os on five keys, and compares the executed blocks. The static check in crypto_ct_audit_test.aln covers
-  ;; the Base64 codec and base64-ct-blank only: it reads compiler dumps at -O1 and -O2 for x86-64 and AArch64, which are
-  ;; close to but not the same as the shipped code. This is no guarantee about timing.
+  ;; lib/algorithms_mods/base64_ct.aln (re-exported by base64.aln), which also checks the unused bits. Written so that
+  ;; branches and memory addresses do not depend on the key. The trace test in ct_trace_test.aln runs both functions as
+  ;; AArch64 code under qemu-aarch64 at -O2 and -Os on five keys, and compares the executed blocks. The static check in
+  ;; crypto_ct_audit_test.aln covers the Base64 codec and base64-ct-blank only: it reads compiler dumps at -O1 and -O2
+  ;; for x86-64 and AArch64, which are close to but not the same as the shipped code. This is no guarantee about timing.
 
   ;; Copy buf[i..end) to out from position o on.
   (def- copy-span ((buf &u8-vec) (i i64) (end i64) (out !u8-vec) (o i64)) -> !u8-vec

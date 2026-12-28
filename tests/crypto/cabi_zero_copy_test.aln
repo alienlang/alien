@@ -241,6 +241,8 @@
   (not (null (member mn (list "br" "blr" "braa" "braaz" "brab" "brabz" "blraa" "blraaz" "blrab" "blrabz")))))
 
 ;; True when lowercased mnemonic `mn` is a direct conditional branch or call taking a target label.
+;; Covers ARMv8 branches and FEAT_HBC `bc.<cond>`; does not include ARMv9.6 FEAT_CMPBR `cb<cc>` (`cbeq`/`cbgt`), which
+;; Alien's AArch64 encoder (`src/be/a64/xa_be_a64.aln`) does not emit.
 (def- a64-direct-branch-p ((mn str)) -> bool
   (or (equal mn "bl") (equal mn "cbz") (equal mn "cbnz") (equal mn "tbz") (equal mn "tbnz")
       (and (fx> (len mn) 2) (fx= (byte mn 0) 98) (fx= (byte mn 1) 46))
