@@ -1,0 +1,1284 @@
+;;; tests/ml/rt_aln/core/p3_core_leaf_replacements_test.aln
+;;; Phase 3 pure Alien core coverage, by legacy test:
+;;; - m12_rt_daemon_freshness_test: The linter rejecting tests that start an
+;;;   old prebuilt daemon stays in that test.
+;;; - m15_wave3_fs_leaves_test (fs = freestanding): Pure Vulkan and SPIR-V
+;;;   invariants are covered here. Serving state
+;;;   machine, Vulkan runtime slots/transfers, embedding ids, pack_info, mock
+;;;   cuBLAS/CUDA probes, leaf-builder refusals, and the m13 [SKIP] relay count
+;;;   stay in legacy/other suites until separately covered. The accept verdict
+;;;   for all emitted Vulkan kernels is also checked by the Vulkan/Metal suite.
+;;; - m7_mixed_prec_test: Pure scaling, unscaling, loss widening and backoff
+;;;   are covered here. Half-precision GEMM/BMM, the UBSan ABI check, bf16
+;;;   training and TCP/NCCL reductions stay in legacy/integration suites.
+;;; Codec, path guard, runtime build fingerprint and grammar PTX checks are separate.
+;;; This change deletes no legacy tests and does not by itself authorize
+;;; deleting any of those three suites. No legacy leaf or C source is compiled.
+;;;
+;;; Run from the repo root, e.g.:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/kernels \
+;;;     --lib-dir ext/ml/rt_aln [--lib-dir <topic subdirs>] \
+;;;     --file tests/ml/rt_aln/core/p3_core_leaf_replacements_test.aln \
+;;;     --link-exe <bin> --link-lib dl --link-lib pthread --link-lib m && <bin>
+;;; Discovered as tests/ml/rt_aln/core/p3_core_leaf_replacements_test.aln by
+;;; tests/ml/run_ml_tests.aln rt_aln (compiled, not alien-run).
+
+(import builder.runtime_build_pure :as rb)
+(import cpu.bf16 :as bf)
+(import cpu.fp8 :as fp8)
+(import cpu.rt_iface :as rt)
+(import emit_grammar :as gram)
+(import emit_vulkan_spirv :as sp)
+(import io.path_guard :as pg)
+(import ml.bin_codec :as bc)
+(import ml.mixed_precision :as mp)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
+(import submods_vk_core :as c)
+
+(extern-c os-setenv "setenv" ((key c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c os-unsetenv "unsetenv" ((key c-str)) -> i32)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-openat "openat" ((parent i32) (path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-dup3 "dup3" ((src i32) (dst i32) (flags i32)) -> i32)
+
+;; Stops the suite with a diagnostic when a check fails.
+(def- check ((label str) (good bool)) -> bool
+  (if good t (error (cat "p3 core leaf replacements: " label))))
+
+;; Stops the suite when two values differ, showing both.
+(def- check-eq ((label str) (want any) (got any)) -> bool
+  (if (equal want got) t
+    (error (cat "p3 core leaf replacements: " label "; want "
+                (format-sexp want) "; got " (format-sexp got)))))
+
+;; True when evaluating the thunk raises an error instead of returning.
+(def- raises? ((thunk (fn () any (!try)))) -> bool (!try)
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Hex digit scan loop backing hex64?.
+(def- hex64-go ((v str) (i i64)) -> bool
+  (cond
+    ((fx>= i 64) t)
+    ((let ((b (byte v i)))
+       (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))))
+     (hex64-go v (fx+ i 1)))
+    (t nil)))
+
+;; True when the input is 64 lowercase hex digits.
+(def- hex64? ((v str)) -> bool
+  (if (fx= (len v) 64) (hex64-go v 0) nil))
+
+;; Negates a finite f64 without a negative literal.
+(def- neg ((x f64)) -> f64 (num/f64-neg x))
+
+;; ---------------------------------------------------------------------------
+;; Mixed-precision conversion and rounding (m7 replacement surface)
+;; ---------------------------------------------------------------------------
+
+;; Golden (narrow word, exact widened binary64 word) from IEEE sign/exponent/fraction
+;; fields. Include both signed zeros, signed infinities, and subnormal boundaries.
+(def- narrow-goldens ((kind sym)) -> (list any)
+  (cond
+    ((eq kind 'f16)
+     '((0 0) (32768 9223372036854775808) (15872 4609434218613702656)
+       (48384 13831680355561635840) (1 4499096027743125504) (1024 4544132024016830464)
+       (31743 4679235614791434240) (31744 9218868437227405312) (64512 18442240474082181120)))
+    ((eq kind 'bf16)
+     '((0 0) (32768 9223372036854775808) (16320 4609434218613702656)
+       (49056 13831680355561635840) (1 4008203668359741440) (127 4039658497007157248)
+       (32640 9218868437227405312) (65408 18442240474082181120)))
+    (t
+     '((0 0) (2147483648 9223372036854775808) (1069547520 4609434218613702656)
+       (3214934016 13831680355561635840) (1 3936146074321813504) (8388607 4039728864677593088)
+       (2139095040 9218868437227405312) (4286578688 18442240474082181120)))))
+
+;; Selects one codec without using its output to manufacture the oracle.
+(def- narrow-encode ((kind sym) (x f64)) -> i64
+  (cond ((eq kind 'f16) (bc/f16-to-bits x)) ((eq kind 'bf16) (bc/bf16-to-bits x)) (t (bc/f32-to-bits x))))
+
+;; Selects the inverse codec so results can be tested with the VM bitcast.
+(def- narrow-decode ((kind sym) (word i64)) -> f64
+  (cond ((eq kind 'f16) (bc/bits-to-f16 word)) ((eq kind 'bf16) (bc/bits-to-bf16 word)) (t (bc/bits-to-f32 word))))
+
+;; Encode from raw binary64 bits and decode to raw binary64 bits, independently.
+(def- check-narrow ((kind sym) (rows (list any))) -> bool
+  (if (null rows) t
+    (let* ((row (car rows)) (word (car row)) (wide (cadr row)) (label (cat (str kind) " " (str word))))
+      (check-eq (cat label " encode") word (narrow-encode kind (bits->f64 wide)))
+      (check-eq (cat label " decode bits") wide (f64->bits (narrow-decode kind word)))
+      (check-narrow kind (cdr rows)))))
+
+;; Check canonical NaN encoding and each decoder's documented binary64 NaN.
+(def- check-narrow-nan ((kind sym) (code i64) (wide int)) -> bool
+  (check-eq (cat (str kind) " canonical NaN encode") code
+    (narrow-encode kind (bits->f64 18444492273895866369)))
+  (check-eq (cat (str kind) " NaN decode bits") wide (f64->bits (narrow-decode kind (fx+ code 1)))))
+
+;; Exact RNE boundaries: retained mantissa even/odd, then a single sticky bit.
+(def- check-rne ((kind sym) (classes (list any))) -> bool
+  (if (null classes) t
+    (let* ((row (car classes)) (low (car row)) (mid (f64->bits (cadr row)))
+           (hi (fx+ low 1)) (name (cat (str kind) " rounding at " (str low))))
+      (check-eq (cat name " below") low (narrow-encode kind (bits->f64 (u64- mid 1))))
+      (check-eq (cat name " tie") (if (fx= (fxand low 1) 0) low hi) (narrow-encode kind (cadr row)))
+      (check-eq (cat name " sticky") hi (narrow-encode kind (bits->f64 (u64+ mid 1))))
+      (check-rne kind (cdr classes)))))
+
+;; Test the exact halfway values around 1.0 and at underflow/overflow.
+(def- check-narrow-rounding () -> bool
+  (check-rne 'f16 '((15360 1.00048828125) (15361 1.00146484375)
+                   (0 0.0000000298023223876953125) (31743 65520.0)))
+  (check-rne 'bf16 (list '(16256 1.00390625) '(16257 1.01171875)
+                    (list 0 (bits->f64 4003700068732370944))))
+  (check-rne 'f32 '((1065353216 1.000000059604644775390625) (1065353217 1.000000178813934326171875))))
+
+;; Binary64 goldens use independent full words plus the codec's (lo32 . hi32) wire representation.
+(def- f64-goldens () -> (list any)
+  '((0 0 0) (9223372036854775808 0 2147483648) (4609434218613702656 0 1073217536)
+    (13831680355561635840 0 3220439040) (1 1 0) (4503599627370495 4294967295 1048575)
+    (9223372036854775809 1 2147483648) (9218868437227405312 0 2146435072)
+    (18442240474082181120 0 4293918720) (9221120237041090560 0 2146959360)))
+
+;; Checks both directions without feeding one codec's output to its inverse.
+(def- check-f64-goldens ((rows (list any))) -> bool
+  (if (null rows) t
+    (let* ((r (car rows)) (bits (car r)) (limbs (cons (cadr r) (at r 2))))
+      (check-eq (cat "f64 encode " (str bits)) limbs (bc/f64-to-bits (bits->f64 bits)))
+      (check-eq (cat "f64 decode " (str bits)) bits (f64->bits (bc/bits-to-f64 limbs)))
+      (check-f64-goldens (cdr rows)))))
+
+;; Checks exact single-step ULP distances and the overflow sentinel.
+(def- check-ulp () -> bool
+  (let ((next-f32 (bc/bits-to-f32 (fx+ (bc/f32-to-bits 1.0) 1)))
+        (b (bc/f64-to-bits 1.0)))
+    (progn
+      (check-eq "f32 ulp zero" 0 (bc/f32-ulp-diff 1.0 1.0))
+      (check-eq "f32 ulp one step" 1 (bc/f32-ulp-diff 1.0 next-f32))
+      (check-eq "f32 ulp sign change" 2130706432 (bc/f32-ulp-diff 1.0 (neg 1.0)))
+      (check-eq "f32 ulp nan" -1 (bc/f32-ulp-diff 1.0 (f64/ 0.0 0.0)))
+      (check-eq "f32 ulp inf same" 0 (bc/f32-ulp-diff (f64/ 1.0 0.0) (f64/ 1.0 0.0)))
+      (check-eq "f32 ulp inf mismatch" -1 (bc/f32-ulp-diff (f64/ 1.0 0.0) (f64/ (neg 1.0) 0.0)))
+      (check-eq "f64 ulp zero" 0 (bc/f64-ulp-diff 1.0 1.0))
+      (check-eq "f64 ulp one step" 1
+        (bc/f64-ulp-diff 1.0 (bc/bits-to-f64 (cons 1 (cdr b)))))
+      (check-eq "f64 ulp huge gap" -1 (bc/f64-ulp-diff 0.0 1.0))
+      (check-eq "f64 ulp nan" -1 (bc/f64-ulp-diff (f64/ 0.0 0.0) 1.0))
+      t)))
+
+;; Checks the single-rounded f32 fused multiply-add against exact references.
+(def- check-fma () -> bool
+  (let ((nn (bc/f32-fma (num/f64-nan) 1.0 1.0))
+        (zz (bc/f32-fma (f64/ 1.0 0.0) 0.0 1.0)))
+    (progn
+      (check-eq "fma small ints" 10.0 (bc/f32-fma 2.0 3.0 4.0))
+      (check-eq "fma dyadic" 1.5 (bc/f32-fma 0.5 2.0 0.5))
+      ;; (1 + 2^-12)^2 is exactly a binary32 midpoint. Adding 2^-54 is
+      ;; lost by rounding to binary64 first, but decides the binary32 result.
+      (check-eq "fma sticky addend rounds only once" 4607184618360143872
+        (f64->bits (bc/f32-fma 1.000244140625 1.000244140625 (bits->f64 4363988038922010624))))
+      (check "fma nan propagates" (not (f64= nn nn)))
+      (check "fma inf times zero is nan" (not (f64= zz zz)))
+      (check "fma keeps negative zero"
+      (and (f64= (bc/f32-fma (neg 0.0) 1.0 (neg 0.0)) 0.0)
+           (f64< (f64/ 1.0 (bc/f32-fma (neg 0.0) 1.0 (neg 0.0))) 0.0)))
+      (check "fma keeps positive zero"
+      (and (f64= (bc/f32-fma 0.0 1.0 0.0) 0.0)
+           (f64< 0.0 (f64/ 1.0 (bc/f32-fma 0.0 1.0 0.0)))))
+      t)))
+
+;; Makes an independent byte fixture without going through the codec packer.
+(def- fixture-u8 ((raw str)) -> u8-vec (u8-vec-copy-str (u8-vec-make (len raw) 0) 0 raw))
+
+;; Check scalar little-endian encoders and decoders separately against literal bytes.
+(def- check-pack () -> bool (!try)
+  (let* ((word (s/hex-to-bytes "78563412"))
+         (long (s/hex-to-bytes "7856341221436587"))
+         (raw32 (s/hex-to-bytes "0000803f0000008001000000"))
+         (raw64 (s/hex-to-bytes "000000000000f03f00000000000000800100000000000000"))
+         (xs (bc/unpack-f32-vec-le (fixture-u8 raw32)))
+         (ys (bc/unpack-f64-vec-le (fixture-u8 raw64))))
+    (check-eq "pack u32 exact bytes" word (bc/u8-vec-to-bytes (bc/pack-u32-le 305419896)))
+    (check-eq "unpack u32 literal bytes" 305419896 (bc/unpack-u32-le (fixture-u8 word) 0))
+    (check-eq "pack u64 exact bytes" long (bc/u8-vec-to-bytes (bc/pack-u64-le (cons 305419896 2271560481))))
+    (check-eq "unpack u64 literal bytes" (cons 305419896 2271560481) (bc/unpack-u64-le (fixture-u8 long) 0))
+    (check-eq "pack f32 scalar lanes" raw32
+      (bc/u8-vec-to-bytes (bc/pack-f32-vec-le (f32-vec-from-list (list 1.0 (neg 0.0) (bits->f64 3936146074321813504))))))
+    (check-eq "pack f64 scalar lanes" raw64
+      (bc/u8-vec-to-bytes (bc/pack-f64-vec-le (f64-vec-from-list (list 1.0 (neg 0.0) (bits->f64 1))))))
+    (check-eq "unpack f32 scalar lanes" '(4607182418800017408 9223372036854775808 3936146074321813504)
+      (list (f64->bits (f32-vec-ref xs 0)) (f64->bits (f32-vec-ref xs 1)) (f64->bits (f32-vec-ref xs 2))))
+    (check-eq "unpack f64 scalar lanes" '(4607182418800017408 9223372036854775808 1)
+      (list (f64->bits (f64-vec-ref ys 0)) (f64->bits (f64-vec-ref ys 1)) (f64->bits (f64-vec-ref ys 2))))
+    (check "unpack f32 rejects short length" (raises? (lambda () (bc/unpack-f32-vec-le (u8-vec-make 3 0)))))
+    (check "unpack f64 rejects short length" (raises? (lambda () (bc/unpack-f64-vec-le (fixture-u8 word)))))))
+
+;; Use different bit patterns on each side of the codecs' 16 KiB copy boundary.
+(def- check-bulk-pack () -> bool
+  (let* ((raw32 (cat (s/repeat (s/hex-to-bytes "0000c03f0000a0bf0000008001000000") 1024)
+                    (s/hex-to-bytes "00000040000000c0000000000000807f")))
+         (raw64 (cat (s/repeat (s/hex-to-bytes "000000000000f83f000000000000f4bf00000000000000800100000000000000") 512)
+                    (s/hex-to-bytes "000000000000004000000000000000c00000000000000000000000000000f07f")))
+         ;; Replace lane 2047 with a payload NaN. Pack canonicalizes; unpack preserves the bits.
+         (before-nan (sub raw64 0 16376)) (after-nan (sub raw64 16384 (len raw64)))
+         (raw-nan (cat before-nan (s/hex-to-bytes "420000000000f87f") after-nan))
+         (canonical (cat before-nan (s/hex-to-bytes "000000000000f87f") after-nan))
+         (xs (bytes-to-f32-vec raw32 0 4100))
+         (ys (bytes-to-f64-vec raw64 0 2052))
+         (ns (bytes-to-f64-vec raw-nan 0 2052))
+         (out32 (bc/unpack-f32-vec-le (fixture-u8 raw32)))
+         (out64 (bc/unpack-f64-vec-le (fixture-u8 raw-nan))))
+    (check "f32 bulk pack exact LE bytes" (equal raw32 (bc/u8-vec-to-bytes (bc/pack-f32-vec-le xs))))
+    (check "f64 bulk pack exact LE bytes" (equal raw64 (bc/u8-vec-to-bytes (bc/pack-f64-vec-le ys))))
+    (check "f64 long pack canonicalizes a payload NaN" (equal canonical (bc/u8-vec-to-bytes (bc/pack-f64-vec-le ns))))
+    (check-eq "f32 bulk unpack lanes" 4100 (len out32))
+    (check-eq "f64 bulk unpack lanes" 2052 (len out64))
+    (check-bulk-lanes out32 out64 0)))
+
+;; Decode is checked with native f64 bitcasts and literal values, never by repacking.
+(def- check-bulk-lanes ((xs f32-vec) (ys f64-vec) (i i64)) -> bool
+  (if (fx= i 4100) t
+    (let* ((j (fxand i 3)) (tail #(4611686018427387904 13835058055282163712 0 9218868437227405312))
+           (a (if (fx>= i 4096) tail #(4609434218613702656 13831680355561635840 9223372036854775808 3936146074321813504)))
+           (b (if (fx>= i 2048) tail #(4609434218613702656 13831680355561635840 9223372036854775808 1))))
+      (check-eq "f32 bulk unpack bits" (at a j) (f64->bits (f32-vec-ref xs i)))
+      (if (fx< i 2052)
+        (check-eq "f64 bulk unpack bits (including the NaN payload)"
+          (if (fx= i 2047) 9221120237041090626 (at b j)) (f64->bits (f64-vec-ref ys i))) nil)
+      (check-bulk-lanes xs ys (fx+ i 1)))))
+
+;; Raw binary32 RNE cases: even tie and both neighbors, then an odd tie.
+;; test_cpu_bf16.aln also exercises these through the registered runtime cast.
+(def- bf16-helper-cases () -> (list any)
+  '((0 0) (2147483648 32768) (1065353216 16256) (1073741824 16384)
+    (1065385983 16256) (1065385984 16256) (1065385985 16257) (1065451520 16258)
+    (2139095040 32640) (4286578688 65408) (2139095041 32704) (2143289344 32704)))
+
+;; Checks helper narrowing, widening and the signed-zero/sNaN widening.
+(def- check-bf16-helper ((xs (list any))) -> bool
+  (if (null xs) t
+    (let ((v (car xs)))
+      (check-eq (cat "bf16 helper narrow " (str (car v))) (cadr v) (bf/f32-bits-to-bf16 (car v)))
+      (check-eq (cat "bf16 helper widen " (str (cadr v))) (fx* (cadr v) 65536) (bf/bf16-to-f32-bits (cadr v)))
+      (check-bf16-helper (cdr xs)))))
+
+;; Exhausts every 16-bit BF16 encoding through the widen/narrow roundtrip.
+(def- check-bf16-exhaustive ((x i64)) -> bool
+  (if (fx= x 65536) t
+    (let* ((frac (fxand x 127))
+           (quiet (if (and (fx= (fxand x 32640) 32640) (fx> frac 0) (fx< frac 64)) (fx+ x 64) x))
+           (w (bf/bf16-to-f32-bits x)))
+      (check-eq "bf16 widen bits" (fx* x 65536) w)
+      (check-eq "bf16 narrow bits" quiet (bf/f32-bits-to-bf16 w))
+      (check-bf16-exhaustive (fx+ x 1)))))
+
+;; Powers of two by exact repeated doubling or halving.
+(def- pow2 ((e i64) (acc f64)) -> f64
+  (cond
+    ((fx= e 0) acc)
+    ((fx< e 0) (pow2 (fx+ e 1) (f64* acc 0.5)))
+    (t (pow2 (fx- e 1) (f64* acc 2.0)))))
+
+;; Exact finite magnitude of one FP8 code from the format formula.
+(def- reference-magnitude ((mag i64) (e5 bool)) -> f64
+  (let* ((radix (if e5 4 8))
+         (bias (if e5 15 7))
+         (exp (fx/ mag radix))
+         (mantissa (f64/ (f64 (fxmod mag radix)) (f64 radix))))
+    (if (fx= exp 0)
+      (pow2 (fx- 1 bias) mantissa)
+      (pow2 (fx- exp bias) (f64+ 1.0 mantissa)))))
+
+;; Selects the encoder under test without dispatching through the runtime.
+(def- fp8-encode ((x f64) (e5 bool)) -> i64
+  (if e5 (fp8/encode-e5m2 x) (fp8/encode-e4m3 x)))
+
+;; Selects the decoder under test without dispatching through the runtime.
+(def- fp8-decode ((code i64) (e5 bool)) -> f64
+  (if e5 (fp8/decode-e5m2 code) (fp8/decode-e4m3 code)))
+
+;; Injects the FP64 sign bit, including for zero, Infinity and NaN inputs.
+(def- fp8-signed ((x f64) (neg bool)) -> f64
+  (if neg (bits->f64 (u64-or (f64->bits x) 9223372036854775808)) x))
+
+;; Classifies every FP8 byte and checks the exact roundtrip to the canonical byte.
+(def- check-fp8-codes ((i i64) (e5 bool)) -> bool
+  (if (fx= i 256) t
+    (let* ((mag (fxand i 127))
+           (nan (fx> mag (if e5 124 126)))
+           (inf (and e5 (fx= mag 124)))
+           (neg (fx>= i 128))
+           (x (fp8-decode i e5))
+           (want (if (and e5 nan) (if neg 254 126) i))
+           (where (cat (if e5 "E5M2 byte " "E4M3FN byte ") (str i))))
+      (check (cat where " sign") (u64= (u64-shr (f64->bits x) 63) (if neg 1 0)))
+      (check (cat where " decode")
+        (cond
+          (nan (not (f64= x x)))
+          (inf (u64= (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
+          (t (f64= x (fp8-signed (reference-magnitude mag e5) neg)))))
+      (check (cat where " roundtrip") (fx= (fp8-encode x e5) want))
+      (check-fp8-codes (fx+ i 1) e5))))
+
+;; Probes the exact midpoint and both neighboring values, with both signs.
+(def- check-fp8-boundary ((low i64) (mid f64) (e5 bool) (neg bool)) -> bool
+  (let* ((sign (if neg 128 0))
+         (lo (fx+ sign low))
+         (hi (fx+ lo 1))
+         (bits (f64->bits mid))
+         (where (cat (if e5 "E5M2 " "E4M3FN ") "boundary " (str lo))))
+    (check (cat where " below") (fx= (fp8-encode (fp8-signed (bits->f64 (u64- bits 1)) neg) e5) lo))
+    (check (cat where " tie") (fx= (fp8-encode (fp8-signed mid neg) e5) (if (fx= (fxand low 1) 0) lo hi)))
+    (check (cat where " above") (fx= (fp8-encode (fp8-signed (bits->f64 (u64+ bits 1)) neg) e5) hi))
+    t))
+
+;; Sweeps every midpoint of the finite range with both signs.
+(def- check-fp8-midpoints ((i i64) (top i64) (e5 bool)) -> bool
+  (if (fx= i top) t
+    (let ((mid (f64* 0.5 (f64+ (reference-magnitude i e5) (reference-magnitude (fx+ i 1) e5)))))
+      (check-fp8-boundary i mid e5 nil)
+      (check-fp8-boundary i mid e5 t)
+      (check-fp8-midpoints (fx+ i 1) top e5))))
+
+;; Pins the hand-computed endpoint bytes and the overflow policy.
+(def- check-fp8-spots () -> bool
+  (progn
+    (check-eq "e4m3 one" 56 (fp8-encode 1.0 nil)) (check-eq "e4m3 neg one" 184 (fp8-encode (neg 1.0) nil))
+    (check-eq "e4m3 half" 48 (fp8-encode 0.5 nil)) (check-eq "e4m3 two" 64 (fp8-encode 2.0 nil))
+    (check-eq "e4m3 1.5" 60 (fp8-encode 1.5 nil)) (check-eq "e4m3 1.125" 57 (fp8-encode 1.125 nil))
+    (check-eq "e4m3 zero" 0 (fp8-encode 0.0 nil)) (check-eq "e4m3 max" 126 (fp8-encode 448.0 nil))
+    (check-eq "e4m3 saturates 465" 126 (fp8-encode 465.0 nil))
+    (check-eq "e4m3 saturates 500" 126 (fp8-encode 500.0 nil))
+    (check-eq "e4m3 saturates" 126 (fp8-encode 10000000000.0 nil))
+    (check-eq "e4m3 inf saturates" 126 (fp8-encode (f64/ 1.0 0.0) nil))
+    (check-eq "e4m3 nan" 255 (fp8-encode (f64/ 0.0 0.0) nil))
+    (check-eq "e4m3 decode one" 1.0 (fp8-decode 56 nil))
+    (check-eq "e4m3 decode max" 448.0 (fp8-decode 126 nil))
+    (check "e4m3 nan is unordered" (not (f64= (fp8-decode 127 nil) (fp8-decode 127 nil))))
+    (check-eq "e5m2 one" 60 (fp8-encode 1.0 t)) (check-eq "e5m2 neg one" 188 (fp8-encode (neg 1.0) t))
+    (check-eq "e5m2 half" 56 (fp8-encode 0.5 t)) (check-eq "e5m2 two" 64 (fp8-encode 2.0 t))
+    (check-eq "e5m2 1.5" 62 (fp8-encode 1.5 t)) (check-eq "e5m2 1.25" 61 (fp8-encode 1.25 t))
+    (check-eq "e5m2 max" 123 (fp8-encode 57344.0 t))
+    (check-eq "e5m2 inf" 124 (fp8-encode (f64/ 1.0 0.0) t))
+    (check-eq "e5m2 nan" 254 (fp8-encode (f64/ 0.0 0.0) t))
+    (check-eq "e5m2 overflow" 124 (fp8-encode 10000000000.0 t))
+    ;; The virtual upper neighbor of 57344 is 65536, so the halfway even result is infinity.
+    (check-fp8-boundary 123 61440.0 t nil)
+    (check-fp8-boundary 123 61440.0 t t)
+    (check-eq "e5m2 decode one" 1.0 (fp8-decode 60 t))
+    (check-eq "e5m2 decode max" 57344.0 (fp8-decode 123 t))
+    (check "e5m2 decode inf" (f64= (fp8-decode 124 t) (f64/ 1.0 0.0)))
+    (check "e5m2 nan is unordered" (not (f64= (fp8-decode 126 t) (fp8-decode 126 t))))
+    (check-eq "e4m3 tie to even" 56 (fp8-encode 1.0625 nil))
+    (check-eq "e5m2 tie to even" 60 (fp8-encode 1.125 t))
+    t))
+
+;; Checks the ml.num finite/infinite helpers the codecs build on.
+(def- check-nums () -> bool
+  (progn
+    (check "num finite small" (num/f64-finite-p 1.0))
+    (check "num finite zero" (num/f64-finite-p 0.0))
+    (check "num nan not finite" (not (num/f64-finite-p (num/f64-nan))))
+    (check "num inf not finite" (not (num/f64-finite-p (num/f64-inf))))
+    (check "num ninf not finite" (not (num/f64-finite-p (num/f64-ninf))))
+    (check "num nan predicate" (num/f64-nan-p (num/f64-nan)))
+    (check "num inf predicate" (num/f64-inf-p (num/f64-inf)))
+    (check-eq "num f32 round" 1.5 (num/f32-round 1.5))
+    (check "num f32 round overflow" (not (num/f64-finite-p (num/f32-round (f64* 4.0 (bc/bits-to-f32 2139095039))))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; GradScaler and autocast (m7 replacement surface)
+;; ---------------------------------------------------------------------------
+
+;; Checks GradScaler initialization clamps and invalid initial scales.
+(def- check-scaler-init () -> bool (!try)
+  (progn
+    (check-eq "scaler init" 128.0 (mp/gradscaler-scale (mp/grad-scaler-init 128.0)))
+    (check-eq "scaler init clamp low" 1.0 (mp/gradscaler-scale (mp/grad-scaler-init 0.5)))
+    (check-eq "scaler init clamp high" 16777216.0 (mp/gradscaler-scale (mp/grad-scaler-init 10000000000.0)))
+    (check-eq "scaler defaults" 2000 (mp/gradscaler-growth-interval (mp/grad-scaler-init 128.0)))
+    (check "scaler rejects zero" (raises? (lambda () (mp/grad-scaler-init 0.0))))
+    (check "scaler rejects negative" (raises? (lambda () (mp/grad-scaler-init (neg 1.0)))))
+    (check "scaler rejects nan" (raises? (lambda () (mp/grad-scaler-init (num/f64-nan)))))
+    (check "scaler rejects inf" (raises? (lambda () (mp/grad-scaler-init (num/f64-inf)))))
+    t))
+
+;; Checks growth, backoff, both clamps and the 1e308 overflow guard.
+(def- check-scaler-update () -> bool (!try)
+  (let* ((s0 (mp/make-gradscaler 64.0 2.0 0.5 3 0 1.0 1024.0))
+         (s1 (mp/grad-scaler-update s0 nil))
+         (s2 (mp/grad-scaler-update s1 nil))
+         (s3 (mp/grad-scaler-update s2 nil))
+         (bad (mp/make-gradscaler (num/f64-nan) 2.0 0.5 3 0 1.0 1024.0)))
+    (progn
+      (check-eq "growth step one" 64.0 (mp/gradscaler-scale s1)) (check-eq "good steps one" 1 (mp/gradscaler-good-steps s1))
+      (check-eq "growth step two" 64.0 (mp/gradscaler-scale s2)) (check-eq "good steps two" 2 (mp/gradscaler-good-steps s2))
+      (check-eq "growth step three" 128.0 (mp/gradscaler-scale s3)) (check-eq "good steps reset" 0 (mp/gradscaler-good-steps s3))
+      (check-backoff s2 (num/f64-nan) "NaN")
+      (check-backoff s2 (num/f64-inf) "Inf")
+      (check-eq "clamp min"
+        1.0 (mp/gradscaler-scale (mp/grad-scaler-update (mp/make-gradscaler 1.0 2.0 0.5 2 0 1.0 4.0) t)))
+      (let* ((start (mp/make-gradscaler 3.0 2.0 0.5 1 0 1.0 4.0))
+             (capped (mp/grad-scaler-update start nil)))
+        (check-eq "growth crossing cap" 4.0 (mp/gradscaler-scale capped))
+        (check-eq "growth at cap" 4.0 (mp/gradscaler-scale (mp/grad-scaler-update capped nil))))
+      ;; The start fits in f32; growth exceeds f32 but fits the configured cap.
+      (let ((grown (mp/grad-scaler-update (mp/make-gradscaler 2.0e38 2.0 0.5 1 0 1.0 1.0e39) nil)))
+        (check-eq "growth clips at largest finite f32" 3.4028234663852886e38 (mp/gradscaler-scale grown)))
+      (let ((huge (mp/grad-scaler-update (mp/make-gradscaler 1.0e308 2.0 0.5 1 0 1.0 1.0e308) nil)))
+        (check "huge growth stays finite" (num/f64-finite-p (mp/gradscaler-scale huge))))
+      (check "update rejects nan scale" (raises? (lambda () (mp/grad-scaler-update bad nil))))
+      (check "update rejects zero growth interval"
+        (raises? (lambda () (mp/grad-scaler-update (mp/make-gradscaler 1.0 2.0 0.5 0 0 1.0 4.0) nil))))
+      t)))
+
+;; A non-finite gradient must reset a nonzero growth counter, not just leave zero unchanged.
+(def- check-backoff ((sc mp/GradScaler) (bad f64) (label str)) -> bool
+  (let ((next (mp/grad-scaler-update sc (mp/grad-scaler-has-nonfinite-p (list (list 1.0 bad))))))
+    (check-eq (cat label " backoff scale") 32.0 (mp/gradscaler-scale next))
+    (check-eq (cat label " backoff resets steps") 0 (mp/gradscaler-good-steps next))
+    (check-eq (cat label " next finite step does not regrow") 32.0
+      (mp/gradscaler-scale (mp/grad-scaler-update next nil)))))
+
+;; Checks non-finite detection across lists, maps, vectors and host vectors.
+(def- check-scaler-scan () -> bool
+  (progn
+    (check "finite lists" (null (mp/grad-scaler-has-nonfinite-p (list (list 1.0 -2.0) (list 0.5)))))
+    (check "inf in lists" (mp/grad-scaler-has-nonfinite-p (list (list 1.0) (list (num/f64-inf)))))
+    (check "ninf in lists" (mp/grad-scaler-has-nonfinite-p (list (list (num/f64-ninf) 1.0))))
+    (check "nan in lists" (mp/grad-scaler-has-nonfinite-p (list (list 1.0) (list (num/f64-nan) 2.0))))
+    (check "finite map" (null (mp/grad-scaler-has-nonfinite-p (put (put (map) "w" (list 1.0)) "b" (vec 0.0 3.5)))))
+    (check "inf in map" (mp/grad-scaler-has-nonfinite-p (put (put (map) "w" (list 1.0)) "b" (list (num/f64-inf)))))
+    (check "nan in vec" (mp/grad-scaler-has-nonfinite-p (vec 1.0 (num/f64-nan) 2.0)))
+    (check "nan in f64 vec" (mp/grad-scaler-has-nonfinite-p (f64-vec-from-list (list 1.0 (num/f64-nan)))))
+    (check "inf in f32 vec" (mp/grad-scaler-has-nonfinite-p (list (f32-vec-from-list (list (num/f64-inf) 2.0)))))
+    (check "finite f32 vec" (null (mp/grad-scaler-has-nonfinite-p (f32-vec-from-list (list 0.0 1.0)))))
+    t))
+
+;; Checks loss scaling, gradient unscaling and the f16 widening rule.
+(def- check-scaler-values () -> bool (!try)
+  (let* ((sc (mp/grad-scaler-init 128.0))
+         (loss (ten/tensor-full (quote ()) (quote f32) 2.5))
+         (g (ten/tensor-from-f32-list (quote (4)) (quote (128.0 -256.0 64.0 32.0))))
+         (unscaled (mp/grad-scaler-unscale-grads sc (put (map) "w" g)))
+         (gback (get unscaled "w"))
+         (f16loss (ten/tensor-full (quote ()) (quote f16) 0.25))
+         (f16sc (mp/grad-scaler-init 65536.0))
+         (dead (mp/make-gradscaler 0.0 2.0 0.5 2000 0 1.0 16777216.0)))
+    (progn
+      (check-eq "scaled loss" (quote (320.0)) (ten/tensor-to-list (mp/grad-scaler-scale-loss sc loss)))
+      (check-eq "unscaled grads" (quote (1.0 -2.0 0.5 0.25)) (ten/tensor-to-list gback))
+      (check-eq "f16 scaled loss" (quote (16384.0)) (ten/tensor-to-list (mp/grad-scaler-scale-loss f16sc f16loss)))
+      (check "scale loss rejects dead scale" (raises? (lambda () (mp/grad-scaler-scale-loss dead loss))))
+      t)))
+
+;; Test low-precision inputs whose exact f32 results are not representable in the source format.
+(def- check-scaler-widening () -> bool
+  (let* ((sc (mp/grad-scaler-init 10000000.0))
+         (f16g (ten/tensor-full '(1) 'f16 0.125))
+         (bf16g (ten/tensor-full '(1) 'bf16 1.1754943508222875e-38))
+         (out (mp/grad-scaler-unscale-grads sc (put (put (map) "f16" f16g) "bf16" bf16g)))
+         (a (get out "f16")) (b (get out "bf16"))
+         (loss (mp/grad-scaler-scale-loss sc (ten/tensor-full '() 'bf16 1.125))))
+    (check-eq "f16 gradient dtype" 'f32 (ten/tensor-dtype a))
+    (check-eq "bf16 gradient dtype" 'f32 (ten/tensor-dtype b))
+    ;; 0.125 times the rounded binary32 reciprocal of 1e7 is binary32 0x3256bf95.
+    (check-eq "f16 gradient widens before underflow" 4488637415694532608
+      (f64->bits (car (ten/tensor-to-list a))))
+    ;; 2^-126 / 1e7 rounds to the smallest positive binary32 subnormal, 2^-149.
+    (check-eq "bf16 gradient widens before underflow" 3936146074321813504
+      (f64->bits (car (ten/tensor-to-list b))))
+    (check-eq "scaled bf16 loss dtype" 'f32 (ten/tensor-dtype loss))
+    (check-eq "bf16 loss widens before scaling" '(11250000.0) (ten/tensor-to-list loss))))
+
+;; Checks autocast policies, the cast pair and exact bf16 linear results with and without bias.
+(def- check-autocast () -> bool (!try)
+  (let* ((bp (mp/make-bf16-policy))
+         (fp (mp/make-f16-policy))
+         (f32t (ten/tensor-full (quote (2)) (quote f32) 1.0))
+         (ints (ten/tensor-from-i64-list (quote (2)) (quote (7 -3))))
+         (x (ten/tensor-from-f32-list '(1 2) '(0.1 1.00400625)))
+         (w (ten/tensor-from-f32-list '(2 2) '(1.0 0.0 0.0 1.00400625)))
+         (bad (mp/make-autocastpolicy (quote f32) nil)))
+    (progn
+      (check-eq "bf16 policy dtype" (quote bf16) (mp/autocastpolicy-compute-dtype bp))
+      (check-eq "f16 policy dtype" (quote f16) (mp/autocastpolicy-compute-dtype fp))
+      (check "policy keeps softmax" (member (quote softmax) (mp/autocastpolicy-keep-fp32-ops bp)))
+      (check "policy keeps rmsnorm" (member (quote rmsnorm) (mp/autocastpolicy-keep-fp32-ops bp)))
+      (check "policy keeps cross-entropy" (member (quote cross-entropy) (mp/autocastpolicy-keep-fp32-ops bp)))
+      (check-eq "cast in to bf16" (quote bf16) (ten/tensor-dtype (mp/autocast-cast-in bp f32t)))
+      (check-eq "cast out to f32" (quote f32) (ten/tensor-dtype (mp/autocast-cast-out (mp/autocast-cast-in bp f32t))))
+      (check-eq "cast in keeps int" (quote i64) (ten/tensor-dtype (mp/autocast-cast-in bp ints)))
+      (check "cast rejects bad policy" (raises? (lambda () (mp/autocast-cast-in bad f32t))))
+      ;; BF16 rounds 0.1 to 205/2048 and both factors of lane 1 to 129/128.
+      ;; Their product rounds to 130/128 before the bias is added in f32.
+      (let ((y (mp/autocast-linear bp x w nil)))
+        (check-eq "autocast unbiased result dtype" 'f32 (ten/tensor-dtype y))
+        (check-eq "autocast linear uses bf16 rounding" '(0.10009765625 1.015625) (ten/tensor-to-list y)))
+      (let* ((bias (ten/tensor-from-f32-list '(2) '(1.0009765625 -0.5009765625)))
+             (y (mp/autocast-linear bp x w bias)))
+        (check-eq "autocast biased result dtype" 'f32 (ten/tensor-dtype y))
+        (check-eq "autocast bias retained at f32 precision" '(1.10107421875 0.5146484375) (ten/tensor-to-list y)))
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Filesystem safety
+;; ---------------------------------------------------------------------------
+
+;; Lexical path validation: bounds, separators and control bytes.
+(def- check-path-validate () -> bool
+  (progn
+    (check "validate simple" (pg/path-validate "data.bin"))
+    (check "validate nested" (pg/path-validate "a/b/c.txt"))
+    (check "validate double slash" (pg/path-validate "a//b"))
+    (check "validate dotted name" (pg/path-validate "a.../b..c"))
+    (check "validate space" (pg/path-validate "my file.bin"))
+    (check "validate 255 component" (pg/path-validate (s/repeat "a" 255)))
+    (check "validate 4095 bytes" (pg/path-validate (cat (s/repeat "a/" 2047) "b")))
+    (check "reject empty" (not (pg/path-validate "")))
+    (check "reject parent" (not (pg/path-validate "../x")))
+    (check "reject inner parent" (not (pg/path-validate "a/../b")))
+    (check "reject parent leaf" (not (pg/path-validate "a/..")))
+    (check "reject trailing slash" (not (pg/path-validate "a/")))
+    (check "reject trailing dot" (not (pg/path-validate "a/.")))
+    (check "reject dot" (not (pg/path-validate ".")))
+    (check "reject control" (not (pg/path-validate (cat "a" (bytes-byte 31) "b"))))
+    (check "reject del" (not (pg/path-validate (cat "a" (bytes-byte 127) "b"))))
+    (check "reject 256 component" (not (pg/path-validate (s/repeat "a" 256))))
+    (check "reject 4096 bytes" (not (pg/path-validate (cat (s/repeat "a/" 2047) "ab"))))
+    (check "reject 4097 bytes" (not (pg/path-validate (cat (s/repeat "a/" 2048) "b"))))
+    t))
+
+;; Runs the shell command, expecting rc 0, and returns its stdout.
+(def- run-ok! ((argv (list str))) -> str (!io !fs !fs-ro !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "fixture command failed: " (car argv) ": " (at r 1) (at r 2))))))
+
+;; Writes one fixture file, creating parent directories as needed.
+(def- put-file ((root str) (rel str) (content str)) -> str (!fs)
+  (let ((path (sh/path-join root rel)))
+    (if (sh/mkdir-p (sh/dirname path)) (progn (write-file path content) path)
+      (error (cat "cannot create fixture for " path)))))
+
+;; Returns (leaf . is-regular), or nil when the guard refuses the candidate.
+(def- confine-info ((path str) (sess str) (roots (list str))) -> any (!ffi !try)
+  (let ((r (pg/path-confine path sess roots)))
+    (if (eq (car r) (quote ok))
+      (let* ((ref (cdr r))
+             (info (cons (pg/pathref-leaf ref) (pg/path-is-regular-file ref))))
+        (pg/path-close! ref)
+        info)
+      nil)))
+
+;; Confines and returns the leaf name of the accepted candidate.
+(def- confine-leaf ((path str) (sess str) (roots (list str))) -> str (!ffi !try)
+  (let ((info (confine-info path sess roots)))
+    (if (null info) (error (cat "confine refused " path)) (car info))))
+
+;; Counts open descriptors so leaked parent fds cannot hide.
+(def- fd-count () -> i64 (!fs-ro !try)
+  (let ((entries (sys-readdir "/proc/self/fd")))
+    (check "cannot enumerate /proc/self/fd" (pairp entries))
+    (length entries)))
+
+;; Writes bytes into an open descriptor and requires all of them to land.
+(def- write-fd! ((fd i64) (data str)) -> bool (!ffi)
+  (let ((p (ffi-alloc-buf (len data))))
+    (progn
+      (ffi-write-bytes p (len data) data)
+      (let ((n (c-write fd p (len data))))
+        (ffi-free-buf p (len data))
+        (fx= n (len data))))))
+
+;; Checks the confined lookup rules on real fixture paths.
+(def- check-confine ((tmp str)) -> bool (!io !fs !fs-ro !exec !ffi !try)
+  (let* ((root (sh/path-join tmp "root"))
+         (ignore-root (sh/mkdir-p root))
+         (good (put-file root "data.bin" "hello"))
+         (ignore-deep (put-file root "sub/deep.bin" "world"))
+         (outside (put-file tmp "root-other/data.bin" "outside"))
+         (reserved (put-file root "b_123.bin" "reserved"))
+         (link (sh/path-join root "link"))
+         (leaf-link (sh/path-join root "leaf"))
+         (fifo (sh/path-join root "fifo"))
+         (ignore-ln (run-ok! (list "ln" "-s" "--" "sub" link)))
+         (ignore-leaf (run-ok! (list "ln" "-s" "--" "data.bin" leaf-link)))
+         (ignore-fifo (run-ok! (list "mkfifo" "--" fifo)))
+         (before (fd-count)))
+    (progn
+      (check-eq "confine regular leaf" "data.bin"
+        (car (confine-info good "" (list root))))
+      (check-eq "confine nested leaf" "deep.bin"
+        (car (confine-info (sh/path-join root "sub/deep.bin") "" (list root))))
+      (check "regular file check" (cdr (confine-info good "" (list root))))
+      (check "missing leaf is not regular" (not (cdr (confine-info (sh/path-join root "absent.bin") "" (list root)))))
+      (check "refuse reserved bulk" (null (confine-info (sh/path-join root "bulk-x.bin") "" (list root))))
+      (check "refuse reserved b_ name" (null (confine-info reserved "" (list root))))
+      (check "refuse reserved sock" (null (confine-info (sh/path-join root "rt.sock") "" (list root))))
+      (check "refuse reserved shm" (null (confine-info (sh/path-join root "rpc.shm") "" (list root))))
+      (check "refuse dot leaf" (null (confine-info (sh/path-join root ".hidden") "" (list root))))
+      (check "refuse dot parent" (null (confine-info (sh/path-join root ".cfg/x") "" (list root))))
+      (check "refuse session leaf" (null (confine-info (sh/path-join root "alien-ml-x") "" (list root))))
+      (check "refuse parent symlink" (null (confine-info (sh/path-join link "deep.bin") "" (list root))))
+      (check "refuse leaf symlink" (null (confine-info leaf-link "" (list root))))
+      (check "refuse fifo" (null (confine-info fifo "" (list root))))
+      (check-eq "outside file opens under its own real root" "data.bin"
+        (confine-leaf outside "" (list (sh/dirname outside))))
+      (check "refuse existing file outside roots, even with a common prefix"
+        (null (confine-info outside "" (list root))))
+      (check "refuse root itself" (null (confine-info root "" (list root))))
+      (check "refuse relative without session" (null (confine-info "data.bin" "" nil)))
+      (check-eq "relative under session" "data.bin" (confine-leaf "data.bin" root nil))
+      (check "refuse parent escape" (null (confine-info (sh/path-join root "../data.bin") "" (list root))))
+      (check "no fd leak in confine" (fx= before (fd-count)))
+      t)))
+
+;; True when any entry in the directory carries the stage suffix.
+(def- stray-stage? ((entries (list any))) -> bool
+  (cond
+    ((null entries) nil)
+    ((s/contains (str (car entries)) ".alien-ml-tmp-") t)
+    (t (stray-stage? (cdr entries)))))
+
+;; Restore an override exactly, distinguishing an empty value from an unset one.
+(def- set-env! ((key str) (value (? str))) -> bool !ffi
+  (check (cat "set or restore " key)
+    (fx= 0 (if (null value) (os-unsetenv key) (os-setenv key value 1)))))
+
+;; Finds the descriptor pinned to the fixture directory. No guard internals are exported for tests.
+(def- pinned-dir-fd ((path str) (names (list str))) -> i64 (!fs-ro !try)
+  (if (null names) (error "staged write did not pin its parent directory")
+    (let ((name (car names)))
+      (if (equal path (sys-readlink (cat "/proc/self/fd/" name))) (s/parse-pos-int name)
+        (pinned-dir-fd path (cdr names))))))
+
+;; A Linux O_PATH fd supports statx/renameat but not fsync. Replacing just the pinned
+;; directory fd isolates the post-rename sync failure without changing production code.
+(def- check-publish-durability ((tmp str)) -> bool (!fs-ro !exec !ffi !try)
+  (let* ((parent (or (sh/realpath-existing tmp) (error "could not resolve durability fixture directory")))
+         (staged (pg/path-guard-open-write-tmp "durable.bin"))
+         (temp (if (eq (car staged) 'ok) (cdr staged) (error "could not stage durability fixture")))
+         ;; /proc/self/fd uses a canonical path even when TMPDIR adds a slash.
+         (dir (pinned-dir-fd parent (sys-readdir "/proc/self/fd")))
+         ;; O_PATH | O_DIRECTORY | O_CLOEXEC
+         (unfsyncable (c-openat -100 tmp 2686976 0)))
+    (check "open O_PATH directory" (fx>= unfsyncable 0))
+    (check-eq "inject directory fsync failure" dir (c-dup3 unfsyncable dir 524288))
+    (pg/path-guard-close-fd! unfsyncable)
+    (check "write durability stage" (write-fd! (pg/pathtemp-fd temp) "published but not synced"))
+    (let ((r (pg/path-guard-publish-tmp! temp)))
+      (check-eq "directory fsync failure is reported" 'err (car r))
+      (check-eq "directory fsync status" "ERR_DURABILITY" (rt/rterr-code (cdr r))))
+    (check-eq "rename happened before failing directory sync" "published but not synced"
+      (read-file (sh/path-join tmp "durable.bin")))
+    (check "directory sync failure consumes stage" (not (stray-stage? (sys-readdir tmp))))))
+
+;; Checks the staged write, publish, read-back and discard flows plus fd hygiene.
+(def- check-stage ((tmp str) (before i64)) -> bool (!fs-ro !exec !ffi !try)
+  (let* ((staged (pg/path-guard-open-write-tmp "new.bin"))
+         (temp (if (eq (car staged) (quote ok)) (cdr staged) (error "stage refused new.bin")))
+         (wrote (write-fd! (pg/pathtemp-fd temp) "staged bytes")))
+    (progn
+      (check "write the stage fully" wrote)
+      (check-eq "staged size" 12 (pg/path-guard-fd-size (pg/pathtemp-fd temp)))
+      (check-eq "publish the stage" (quote ok) (car (pg/path-guard-publish-tmp! temp)))
+      (check "published file exists" (sh/file-p (sh/path-join tmp "new.bin")))
+      (check "published bytes match" (equal (read-file (sh/path-join tmp "new.bin")) "staged bytes"))
+      (let ((r (pg/path-guard-open-read "new.bin"))
+            (sees (sys-readdir tmp)))
+        (check "guarded read opens" (eq (car r) (quote ok)))
+        (check-eq "guarded read size" 12 (pg/path-guard-fd-size (cdr r)))
+        (check-eq "guarded read bytes" "staged bytes" (fd-pread (cdr r) 12 0))
+        (pg/path-guard-close-fd! (cdr r))
+        (check "no stray stage left" (not (stray-stage? sees))))
+      (let ((second (pg/path-guard-open-write-tmp "new.bin"))
+            (again (pg/path-guard-open-write-tmp "discard.bin")))
+        (check "overwrite stage opens" (eq (car second) (quote ok)))
+        (check "discard stage opens" (eq (car again) (quote ok)))
+        (check-eq "discard the stage" 0 (pg/path-discard-temp! (cdr again)))
+        (check "discarded file absent" (not (sh/file-p (sh/path-join tmp "discard.bin"))))
+        (write-fd! (pg/pathtemp-fd (cdr second)) "v2")
+        (check-eq "publish overwrite" (quote ok) (car (pg/path-guard-publish-tmp! (cdr second))))
+        (check "overwrite bytes match" (equal (read-file (sh/path-join tmp "new.bin")) "v2")))
+      (check "reserved stage refused" (eq (car (pg/path-guard-open-write-tmp "bulk-x.bin")) 'err))
+      (check "reserved b_ stage refused" (eq (car (pg/path-guard-open-write-tmp "b_123.bin")) 'err))
+      (check "dot stage refused" (eq (car (pg/path-guard-open-write-tmp ".hidden")) 'err))
+      (check "check-write regular" (eq (car (pg/path-guard-check-write "new.bin")) 'ok))
+      (check-publish-durability tmp)
+      (check "no fd leak in stage" (fx= before (fd-count))))))
+
+;; Restore the calling environment even when a fixture assertion raises.
+(def- check-configured-stage ((tmp str) (before i64)) -> bool (!fs-ro !exec !ffi !try)
+  (let* ((key "ALIEN_ML_IO_ROOT") (prior (sh/getenv key)))
+    (unwind-protect (progn (set-env! key tmp) (check-stage tmp before))
+      (set-env! key prior))))
+
+;; ---------------------------------------------------------------------------
+;; Daemon build fingerprint (separate from the m12 test's linter)
+;; ---------------------------------------------------------------------------
+
+;; The fingerprint for a root with tiny stamps as the toolchain bytes.
+(def- fresh-key ((root str)) -> str (!fs-ro !exec)
+  (rb/build-fingerprint root (sh/path-join root "driver") (sh/path-join root "compiler")))
+
+;; Populates a root with one byte per input path, in the given order.
+(def- fresh-fill ((root str) (rows (list (pair str str)))) -> bool (!fs)
+  (if (null rows) t
+    (progn (put-file root (caar rows) (cdar rows)) (fresh-fill root (cdr rows)))))
+
+;; Assigns the same single byte to every input path.
+(def- fresh-rows ((paths (list str))) -> (list (pair str str))
+  (if (null paths) nil (cons (cons (car paths) "a") (fresh-rows (cdr paths)))))
+
+;; Checks that exactly the wanted subset changes the key by one byte each.
+(def- fresh-mutations ((root str) (base str) (paths (list str)) (changes bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null paths) t
+    (progn
+      (put-file root (car paths) "b")
+      (check (cat "one-byte edit in " (car paths))
+        (eq changes (not (equal base (fresh-key root)))))
+      (put-file root (car paths) "a")
+      (fresh-mutations root base (cdr paths) changes))))
+
+;; An added source changes the manifest. Hard links are regular inputs; the
+;; builder must refuse symlink sources rather than silently follow or omit them.
+(def- check-fresh-links ((root str) (base str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((target (put-file tmp "external-source" "a"))
+         (linked (sh/path-join root "lib/ptx_mods/added.aln")))
+    (run-ok! (list "ln" "--" target linked))
+    (let ((added (fresh-key root)))
+      (check "adding a hard-linked source changes the key" (not (equal added base)))
+      (write-file target "b")
+      (check "hash includes hard-linked source bytes" (not (equal added (fresh-key root))))
+      (check "remove test source" (sys-unlink linked))
+      (check-eq "removing the added source restores the key" base (fresh-key root)))
+    (run-ok! (list "ln" "-s" "--" target linked))
+    (let ((result (xa-try (lambda () (fresh-key root)))))
+      (check "symlink source is explicitly refused, not skipped"
+        (and (eq (at result 0) 'err) (s/contains (str (at result 1)) "nonregular source"))))
+    (check "remove symlink fixture" (sys-unlink linked))))
+
+;; A stamped codegen setting changes the compiler fingerprint; CC does not own
+;; this recipe and the public fingerprint receives already-selected tools.
+(def- check-fresh-env ((root str)) -> bool (!fs-ro !exec !ffi !try)
+  (let* ((names '("ALIEN_A64_LSE" "CC")) (prior (sh/getenv-many names)))
+    (unwind-protect
+      (progn
+        (set-env! "ALIEN_A64_LSE" "0")
+        (let ((off (fresh-key root)))
+          (set-env! "ALIEN_A64_LSE" "1")
+          (let ((on (fresh-key root)))
+            (check "ALIEN_A64_LSE changes the key" (not (equal off on)))
+            (set-env! "CC" "unused-cc")
+            (check-eq "unused CC does not change the key" on (fresh-key root)))))
+      (set-env! "ALIEN_A64_LSE" (get prior "ALIEN_A64_LSE"))
+      (set-env! "CC" (get prior "CC")))))
+
+;; Without the filename length prefix, one filename can absorb an entire
+;; manifest record separator and produce the same bytes as two source records.
+(def- check-fresh-name-framing ((tmp str)) -> bool (!fs !fs-ro !exec)
+  (let* ((a (sh/path-join tmp "two-sources")) (b (sh/path-join tmp "one-source"))
+         (first "ext/ml/rt_aln/a.aln") (second "ext/ml/rt_aln/b.aln")
+         (joined (cat first ":" (s/bytes-to-hex (sha256 "a")) "\n" second))
+         (common (fresh-rows '("driver" "compiler" "lib/TOPIC-FOLDERS" "ext/ml/kernels/emit_root.aln"))))
+    (fresh-fill a (cons (cons first "a") (cons (cons second "b") common)))
+    (fresh-fill b (cons (cons joined "b") common))
+    (check "fingerprint length-delimits source filenames" (not (equal (fresh-key a) (fresh-key b))))))
+
+;; Checks freshness coverage: included bytes move the key, ignored ones do not.
+(def- check-freshness ((tmp str)) -> bool (!io !fs !fs-ro !exec !ffi !try)
+  (let* ((a (sh/path-join tmp "fa"))
+         (b (sh/path-join tmp "fb"))
+         (yes (list "ext/ml/rt_aln/root.aln" "ext/ml/rt_aln/nested/deep.two.als"
+                    "ext/ml/kernels/emit_root.aln" "lib/TOPIC-FOLDERS"
+                    "lib/ml/fixture.aln" "lib/ptx_mods/fixture.aln" "lib/binary_mods/nested/fixture.als"
+                    "driver" "compiler"))
+         (no (list "ext/ml/alien_ml_rt.c" "ext/ml/rt_aln/nested/legacy.h"
+                   "lib/notes.txt" "lib/browser/unrelated.aln"))
+         (rows (fresh-rows (append yes no))))
+    (progn
+      (fresh-fill a rows)
+      (fresh-fill b (reverse rows))
+      (let ((base (fresh-key a)))
+        (check "fingerprint is 64 hex digits" (hex64? base))
+        (check "fingerprint stable across roots and order"
+          (and (equal base (fresh-key a)) (equal base (fresh-key b))))
+        (fresh-mutations a base yes t)
+        (fresh-mutations a base no nil)
+        (check-fresh-links a base tmp)
+        (check-fresh-env a)
+        (check "renaming an input moves the key"
+          (and (sys-rename (sh/path-join a (car yes)) (sh/path-join a "ext/ml/rt_aln/moved.aln"))
+               (not (equal base (fresh-key a)))))
+        (let ((renamed (fresh-key a)))
+          (put-file a "ext/ml/rt_aln/wire/legacy_leaves.aln" "leaf body")
+          (check "legacy leaf bodies never enter the key" (equal renamed (fresh-key a)))))
+      (let ((legacy (sh/path-join tmp "legacy")))
+        (fresh-fill legacy (list (cons "ext/ml/alien_ml_rt.c" "legacy body")))
+        (let ((r (rb/build-daemon legacy nil)))
+          (check "legacy-only tree has no pure entry point"
+            (and (eq (car r) (quote err)) (s/contains (cdr r) "missing Pure Alien entry point"))))
+        (check "sanitizer builds are refused without a fallback"
+          (eq (car (rb/build-daemon a t)) (quote no-sanitizer))))
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Vulkan pure decisions (m15 replacement surface)
+;; ---------------------------------------------------------------------------
+
+;; Little-endian words as a byte string.
+(def- words ((xs (list i64))) -> str (bytes-concat (word-strs xs)))
+
+;; Strings of the words.
+(def- word-strs ((xs (list i64))) -> (list str)
+  (if (null xs) nil (cons (bytes-u32 (car xs)) (word-strs (cdr xs)))))
+
+;; One VkExtensionProperties record.
+(def- ext-rec ((name str)) -> str (cat name (s/repeat (bytes-byte 0) (fx- 260 (len name)))))
+
+;; A limits record with the given push constant size, invocations and shared memory.
+(def- limits ((pc i64) (inv i64) (sx i64) (sy i64) (shared i64)) -> str
+  (let ((z (lambda ((n i64)) -> str (s/repeat (bytes-byte 0) n))))
+    (cat (z 28) (words (list 1000 pc 4096)) (z 176) (words (list shared 0 70000 8 inv sx sy 64)) (z 256))))
+
+;; Khronos LP64 size, sType (or -1), and field offsets. Pin the descriptor
+;; and push-constant records first, plus the rest of the compute driver ABI.
+(def- vk-layout-rows () -> (list any)
+  '(("VkPipelineLayoutCreateInfo" 48 30 "setLayoutCount" 20 "pSetLayouts" 24
+     "pushConstantRangeCount" 32 "pPushConstantRanges" 40)
+    ("VkDescriptorSetLayoutCreateInfo" 32 32 "bindingCount" 20 "pBindings" 24)
+    ("VkDescriptorSetLayoutBinding" 24 -1 "binding" 0 "descriptorType" 4 "descriptorCount" 8 "stageFlags" 12 "pImmutableSamplers" 16)
+    ("VkPushConstantRange" 12 -1 "stageFlags" 0 "offset" 4 "size" 8)
+    ("VkDescriptorPoolCreateInfo" 40 33 "maxSets" 20 "poolSizeCount" 24 "pPoolSizes" 32)
+    ("VkDescriptorSetAllocateInfo" 40 34 "descriptorPool" 16 "descriptorSetCount" 24 "pSetLayouts" 32)
+    ("VkDescriptorPoolSize" 8 -1 "type" 0 "descriptorCount" 4)
+    ("VkDescriptorBufferInfo" 24 -1 "buffer" 0 "offset" 8 "range" 16)
+    ("VkWriteDescriptorSet" 64 35 "dstSet" 16 "dstBinding" 24 "dstArrayElement" 28 "descriptorCount" 32
+     "descriptorType" 36 "pImageInfo" 40 "pBufferInfo" 48 "pTexelBufferView" 56)
+    ("VkApplicationInfo" 48 0 "pApplicationName" 16 "applicationVersion" 24 "pEngineName" 32 "engineVersion" 40 "apiVersion" 44)
+    ("VkInstanceCreateInfo" 64 1 "flags" 16 "pApplicationInfo" 24 "enabledLayerCount" 32 "ppEnabledLayerNames" 40
+     "enabledExtensionCount" 48 "ppEnabledExtensionNames" 56)
+    ("VkDeviceQueueCreateInfo" 40 2 "flags" 16 "queueFamilyIndex" 20 "queueCount" 24 "pQueuePriorities" 32)
+    ("VkDeviceCreateInfo" 72 3 "flags" 16 "queueCreateInfoCount" 20 "pQueueCreateInfos" 24 "enabledLayerCount" 32
+     "ppEnabledLayerNames" 40 "enabledExtensionCount" 48 "ppEnabledExtensionNames" 56 "pEnabledFeatures" 64)
+    ("VkSubmitInfo" 72 4 "waitSemaphoreCount" 16 "pWaitSemaphores" 24 "pWaitDstStageMask" 32 "commandBufferCount" 40
+     "pCommandBuffers" 48 "signalSemaphoreCount" 56 "pSignalSemaphores" 64)
+    ("VkMemoryAllocateInfo" 32 5 "allocationSize" 16 "memoryTypeIndex" 24)
+    ("VkFenceCreateInfo" 24 8 "flags" 16)
+    ("VkBufferCreateInfo" 56 12 "flags" 16 "size" 24 "usage" 32 "sharingMode" 36 "queueFamilyIndexCount" 40 "pQueueFamilyIndices" 48)
+    ("VkShaderModuleCreateInfo" 40 16 "flags" 16 "codeSize" 24 "pCode" 32)
+    ("VkPipelineShaderStageCreateInfo" 48 18 "flags" 16 "stage" 20 "module" 24 "pName" 32 "pSpecializationInfo" 40)
+    ("VkComputePipelineCreateInfo" 96 29 "flags" 16 "stage" 24 "layout" 72 "basePipelineHandle" 80 "basePipelineIndex" 88)
+    ("VkCommandPoolCreateInfo" 24 39 "flags" 16 "queueFamilyIndex" 20)
+    ("VkCommandBufferAllocateInfo" 32 40 "commandPool" 16 "level" 24 "commandBufferCount" 28)
+    ("VkCommandBufferBeginInfo" 32 42 "flags" 16 "pInheritanceInfo" 24)
+    ("VkMemoryBarrier" 24 46 "srcAccessMask" 16 "dstAccessMask" 20)
+    ("VkMemoryRequirements" 24 -1 "size" 0 "alignment" 8 "memoryTypeBits" 16)
+    ("VkExtensionProperties" 260 -1 "extensionName" 0 "specVersion" 256)
+    ("VkQueueFamilyProperties" 24 -1 "queueFlags" 0 "queueCount" 4 "timestampValidBits" 8 "minImageTransferGranularity" 12)
+    ("VkMemoryType" 8 -1 "propertyFlags" 0 "heapIndex" 4)
+    ("VkMemoryHeap" 16 -1 "size" 0 "flags" 8)
+    ("VkPhysicalDeviceMemoryProperties" 520 -1 "memoryTypeCount" 0 "memoryTypes" 4 "memoryHeapCount" 260 "memoryHeaps" 264)
+    ("VkPhysicalDeviceLimits" 504 -1 "maxStorageBufferRange" 28 "maxPushConstantsSize" 32 "maxMemoryAllocationCount" 36
+     "maxComputeSharedMemorySize" 216 "maxComputeWorkGroupCount" 220 "maxComputeWorkGroupInvocations" 232
+     "maxComputeWorkGroupSize" 236 "minMemoryMapAlignment" 304 "timestampPeriod" 424)
+    ("VkPhysicalDeviceProperties" 824 -1 "apiVersion" 0 "driverVersion" 4 "vendorID" 8 "deviceID" 12 "deviceType" 16
+     "deviceName" 20 "pipelineCacheUUID" 276 "limits" 296 "sparseProperties" 800)))
+
+;; Verifies field offsets and scalar bytes packed at those independent offsets.
+(def- check-vk-fields ((name str) (fields (list any))) -> bool
+  (if (null fields) t
+    (let ((f (car fields)) (off (cadr fields)))
+      (check-eq (cat name "." f " offset") off (c/vk-off name f))
+      (if (or (member f '("extensionName" "deviceName" "pipelineCacheUUID" "limits" "memoryTypes" "memoryHeaps"))
+              (and (equal f "stage") (equal name "VkComputePipelineCreateInfo"))) nil
+        (check-eq (cat name "." f " packed") 77 (bytes-u32-at (c/vk-pack name (list f 77)) off)))
+      (check-vk-fields name (cddr fields)))))
+
+;; Checks both layout size and actual packed records, not just the registry entries.
+(def- check-vk-layouts ((rows (list any))) -> bool
+  (if (null rows) t
+    (let* ((r (car rows)) (name (car r)) (size (cadr r)) (tag (at r 2)) (raw (c/vk-pack name nil)))
+      (check-eq (cat name " size") size (c/vk-size name))
+      (check-eq (cat name " packed size") size (len raw))
+      (check-eq (cat name " sType or zero") (if (fx< tag 0) 0 tag) (bytes-u32-at raw 0))
+      (check-vk-fields name (cdr (cddr r)))
+      (check-vk-layouts (cdr rows)))))
+
+;; Checks extension, family, memory, score, limits and buffer-size decisions.
+(def- check-vk-select () -> bool
+  (let ((exts (cat (ext-rec "VK_KHR_a") (ext-rec "VK_KHR_ab") (ext-rec (s/repeat "x" 256)))))
+    (progn
+      (check "extension found" (c/vk-has-ext exts 3 "VK_KHR_ab"))
+      (check "extension prefix is not a match" (not (c/vk-has-ext exts 3 "VK_KHR_")))
+      (check "extension past the count" (not (c/vk-has-ext exts 1 "VK_KHR_ab")))
+      (check "count past the records" (not (c/vk-has-ext exts 9 "VK_KHR_zz")))
+      (check-eq "first compute family" 2 (c/vk-compute-family (words (quote (1 1 0 0 0 0 2 0 0 0 0 0 6 4 0 0 0 0))) 3))
+      (check-eq "no compute family" nil (c/vk-compute-family (words (quote (1 1 0 0 0 0))) 1))
+      (check-eq "cached memory wins" 2 (c/vk-pick-memory (cat (words (list 3)) (words (quote (1 0 6 0 14 0))) (s/repeat (bytes-byte 0) 260))))
+      (check-eq "coherent memory" 1 (c/vk-pick-memory (cat (words (list 2)) (words (quote (1 0 6 0 14 0))) (s/repeat (bytes-byte 0) 260))))
+      (check-eq "no coherent memory" nil (c/vk-pick-memory (cat (words (list 2)) (words (quote (1 0 2 0))) (s/repeat (bytes-byte 0) 260))))
+      (check-eq "device ranks"
+        (list (c/vk-dev-score 4198400 2 0 0) (c/vk-dev-score 4198400 1 0 0) (c/vk-dev-score 4198400 3 0 0)
+              (c/vk-dev-score 4198400 4 0 0) (c/vk-dev-score 4198400 0 0 0) (c/vk-dev-score 4198399 2 0 0))
+        (quote (5 4 3 2 1 0)))
+      (check-eq "limits and caps" (vec 4096 65535 65535) (c/vk-check-limits (limits 40 256 64 16 2048)))
+      (check "limits below the minimum"
+        (and (null (c/vk-check-limits (limits 39 256 64 16 2048)))
+             (null (c/vk-check-limits (limits 40 255 64 16 2048)))
+             (null (c/vk-check-limits (limits 40 256 63 16 2048)))
+             (null (c/vk-check-limits (limits 40 256 64 15 2048)))
+             (null (c/vk-check-limits (limits 40 256 64 16 2047)))))
+      (check-eq "buffer sizes" (list (c/vk-buf-size 0 99) (c/vk-buf-size 1 99) (c/vk-buf-size 16 99)
+                                     (c/vk-buf-size 17 99) (c/vk-buf-size 97 99) (c/vk-buf-size -1 99))
+        (list 16 16 16 32 nil nil))
+      (check-eq "device names" (list (c/parse-device-name "cpu") (c/parse-device-name "vulkan:0") (c/parse-device-name "metal:2147483647"))
+        (list (cons "cpu" 0) (cons "vulkan" 0) (cons "metal" 2147483647)))
+      (check-eq "sanitized name" "A_b_c_~" (c/sanitize-device-name "A b=c\t~"))
+      t)))
+
+;; Plans one Vulkan op or reports its status code.
+(def- vplan ((k i64) (h any) (lb any) (p (list i64))) -> any
+  (let ((r (c/vk-plan k h lb lb (apply vec (append p (list 0 0 0 0 0 0 0 0 0))) 100 7)))
+    (if (fx= (car r) 0) (list (c/vkplan-pcs (cdr r)) (c/vkplan-gx (cdr r)) (c/vkplan-gy (cdr r))) (car r))))
+
+;; Runs fresh planner rows against the 15-kernel table.
+(def- check-vk-plans () -> bool
+  (progn
+    (check-eq "vk add" (list (quote (65)) 2 1) (vplan 0 (vec 1 2 3) (vec 260 260 260) (quote (65))))
+    (check-eq "vk add aliased" '((1) 1 1) (vplan 0 #(1 1 1) #(4 4 4) '(1)))
+    (check-eq "vk swiglu" '((65) 2 1) (vplan 1 #(1 2 3) #(260 260 260) '(65)))
+    (check-eq "vk rmsnorm" '((2 3 9 1) 2 1) (vplan 2 #(1 2 3) #(24 12 24) '(2 3 9)))
+    (check-eq "vk rmsnorm weights alias output" -2 (vplan 2 #(1 3 3) #(24 24 24) '(2 3 9)))
+    (check-eq "vk softmax" '((2 3) 2 1) (vplan 3 #(1 1) #(24 24) '(2 3)))
+    (check-eq "vk rope" '((2 2 4 1) 1 1) (vplan 4 #(1 2 3 1) #(32 16 16 32) '(2 2 4 5)))
+    (check-eq "vk rope odd width" -2 (vplan 4 #(1 2 3 4) #(99 99 99 99) '(1 1 3)))
+    (check-eq "vk add short" -2 (vplan 0 (vec 1 2 3) (vec 8 4 8) (quote (2))))
+    (check-eq "vk add huge" -7 (vplan 0 (vec 1 2 3) (vec 8 8 8) (quote (2147483648))))
+    (check-eq "vk group cap" (list (quote (12800)) 100 1) (vplan 0 (vec 1 2 3) (vec 99999 99999 99999) (quote (12800))))
+    (check-eq "vk gemm" (list (quote (34 34 15 1 0)) 3 3) (vplan 5 (vec 1 2 3) (vec 2040 2040 4624) (quote (34 34 15 1 0))))
+    (check-eq "vk gemm alias" -2 (vplan 5 (vec 1 2 2) (vec 99 99 99) (quote (1 1 1))))
+    (check-eq "vk gemv" '((2 3 1) 2 1) (vplan 6 #(1 2 3) #(12 24 8) '(2 3 1)))
+    (check-eq "vk q8 gemv" '((2 3) 2 1) (vplan 7 #(1 2 3 4) #(12 6 8 8) '(2 3)))
+    (check-eq "vk embedding i64 plan" '((2 2 3 2) 1 1) (vplan 8 #(1 2 3) #(24 16 16) '(2 2 3 2)))
+    (check-eq "vk q4 gemv" '((2 4 2) 2 1) (vplan 9 #(1 2 3 4) #(16 4 16 8) '(2 4 2)))
+    ;; K is even and divisible by 3, so only the odd group size should reject these.
+    (check-eq "vk q4 gemv odd group" -2 (vplan 9 #(1 2 3 4) #(99 99 99 99) '(1 6 3)))
+    (check-eq "vk sdpa" (list (quote (6 2 1 2 3 3 8 2 7 1)) 6 1) (vplan 10 (vec 1 2 3 4) (vec 48 64 64 48) (quote (1 2 1 3 3 8 2 7 1))))
+    ;; Give Q, K, V and output enough bytes; only the head ratio is invalid.
+    (check-eq "vk sdpa KV heads must divide query heads"
+      -2 (vplan 10 #(1 2 3 4) #(72 128 128 72) '(1 3 2 3 3 8 2 7 1)))
+    (check-eq "vk cast to f16" '((3) 1 1) (vplan 11 #(1 2) #(12 8) '(3)))
+    (check-eq "vk cast to f32" '((3) 1 1) (vplan 12 #(1 2) #(8 12) '(3)))
+    (check-eq "vk copy" (list (quote (2 2 1 0 5 1 1 7 2)) 1 1) (vplan 13 (vec 1 2) (vec 40 44) (quote (2 2 1 0 5 1 1 7 2))))
+    (check-eq "vk copy overlap" -2 (vplan 13 (vec 1 2) (vec 99 99) (quote (1 2 2 0 0 2 0 0 1))))
+    (check-eq "vk q4 gemm" '((2 2 4 2) 4 1) (vplan 14 #(1 2 3 4) #(32 4 16 16) '(2 2 4 2)))
+    (check-eq "vk q4 gemm odd group" -2 (vplan 14 #(1 2 3 4) #(99 99 99 99) '(2 2 6 3)))
+    (check-eq "vk unknown kernel" -2 (vplan 15 (vec 1 2 3) (vec 9 9 9) (quote (1))))
+    (check-eq "vk add negative" -2 (vplan 0 (vec 1 2 3) (vec 9 9 9) (quote (-1))))
+    t))
+
+;; Verifier verdict for a module, with nil reported as accepted.
+(def- verdict ((tab i64-vec) (w i64-vec)) -> str
+  (or (c/spv-verify w tab) "accepted"))
+
+;; Header of a crafted SPIR-V module: magic, version, generator, bound, schema.
+(def- header ((magic i64) (version i64) (schema i64)) -> i64-vec
+  (i64-vec-from-list (list magic version 0 6 schema)))
+
+;; Computes instruction length from the SPIR-V instruction header.
+(def- spv-wc ((w i64-vec) (a i64)) -> i64 (fxshr (at w a) 16))
+
+;; Finds an opcode (and optional operand/value) on instruction boundaries, or -1.
+(def- spv-find ((w i64-vec) (a i64) (op i64) (i i64) (value i64)) -> i64
+  (if (fx>= a (len w)) -1
+    (let ((wc (spv-wc w a)))
+      (if (and (fx= (fxand (at w a) 65535) op)
+               (or (fx= i 0) (and (fx< i wc) (fx= (at w (fx+ a i)) value)))) a
+        (spv-find w (fx+ a wc) op i value)))))
+
+;; A required instruction must actually occur in the emitted module.
+(def- spv-require ((w i64-vec) (op i64) (i i64) (value i64)) -> i64
+  (let ((a (spv-find w 5 op i value)))
+    (if (fx>= a 5) a (error (cat "missing SPIR-V instruction: " (str (list op i value)))))))
+
+;; Resolves the decoration by both kind and decorated id, not instruction order.
+(def- spv-binding-set ((w i64-vec) (a i64) (id i64)) -> i64
+  (let ((p (spv-find w a 71 2 34)))
+    (cond ((fx< p 5) -1)
+          ((fx= id (at w (fx+ p 1))) (at w (fx+ p 3)))
+          (t (spv-binding-set w (fx+ p (spv-wc w p)) id)))))
+
+;; Checks each binding's storage class, set index and element type.
+(def- check-spv-bindings ((w i64-vec) (a i64) (n i64) (packed i64) (seen i64)) -> bool
+  (let ((p (spv-find w a 71 2 33)))
+    (if (fx< p 5) (check-eq "shader bindings are exactly 0 through n-1" (fx- (fxshl 1 n) 1) seen)
+      (let* ((id (at w (fx+ p 1))) (slot (at w (fx+ p 3)))
+             (v (spv-require w 59 2 id)) (ptr (spv-require w 32 1 (at w (fx+ v 1))))
+             (block (spv-require w 30 1 (at w (fx+ ptr 3))))
+             (arr (spv-require w 29 1 (at w (fx+ block 2))))
+             (scalar (spv-require w (if (fx= slot packed) 21 22) 1 (at w (fx+ arr 2)))))
+        (check "shader binding index in range" (and (fx>= slot 0) (fx< slot n)))
+        (check-eq "shader has no duplicate binding" 0 (fxand seen (fxshl 1 slot)))
+        (check-eq "shader descriptor set" 0 (spv-binding-set w 5 id))
+        (check-eq "shader binding storage class" 12 (at w (fx+ v 3)))
+        (check-eq "shader binding element width" 32 (at w (fx+ scalar 2)))
+        (check-spv-bindings w (fx+ p (spv-wc w p)) n packed (fxor seen (fxshl 1 slot)))))))
+
+;; The expected push members each have one Offset decoration at successive 4-byte offsets.
+(def- check-spv-offsets ((w i64-vec) (a i64) (id i64) (n i64) (seen i64)) -> bool
+  (let ((p (spv-find w a 72 1 id)))
+    (cond
+      ((fx< p 5) (check-eq "all push members decorated" (fx- (fxshl 1 n) 1) seen))
+      ((fx= (at w (fx+ p 3)) 35)
+       (let ((member (at w (fx+ p 2))))
+         (check "push member in range" (and (fx>= member 0) (fx< member n)))
+         (check-eq "no duplicate push offset" 0 (fxand seen (fxshl 1 member)))
+         (check-eq "shader push byte offset" (fx* member 4) (at w (fx+ p 4)))
+         (check-spv-offsets w (fx+ p (spv-wc w p)) id n (fxor seen (fxshl 1 member)))))
+      (t (check-spv-offsets w (fx+ p (spv-wc w p)) id n seen)))))
+
+;; The push constant variable points to the struct whose ABI is checked below.
+(def- spv-push-struct ((w i64-vec)) -> i64
+  (let* ((v (spv-require w 59 3 9)) (ptr (spv-require w 32 1 (at w (fx+ v 1)))))
+    (spv-require w 30 1 (at w (fx+ ptr 3)))))
+
+;; Bound is one past the highest result id allocated by the emitter.
+(def- spv-max-result ((w i64-vec) (tab i64-vec) (a i64) (highest i64)) -> i64
+  (if (fx>= a (len w)) highest
+    (let* ((m (at tab (fxand (at w a) 65535)))
+           (id (if (fx= (fxand m 32) 0) 0 (at w (fx+ a (if (fx= (fxand m 16) 0) 1 2))))))
+      (spv-max-result w tab (fx+ a (spv-wc w a)) (if (fx> id highest) id highest)))))
+
+;; Literal expected storage binding count, packed binding index and push-word count by kernel id.
+(def- spv-layout-rows () -> (list any)
+  '((3 -1 1) (3 -1 1) (3 -1 4) (2 -1 2) (4 -1 4) (3 -1 5) (3 -1 3) (4 1 2)
+    (3 1 4) (4 1 3) (4 -1 10) (2 1 1) (2 0 1) (2 -1 9) (4 1 4)))
+
+;; Every real emitted shader must verify and agree with the expected driver ABI.
+(def- check-spv-kernels ((tab i64-vec) (k i64) (rows (list any))) -> bool
+  (if (null rows) t
+    (let* ((row (car rows)) (n (car row)) (packed (cadr row)) (npc (at row 2))
+           (host (c/vk-kernel k)) (w (i64-vec-from-list (sp/emit-spv-kernel k))))
+      (check-eq (cat "emitted shader " (str k) " verifier verdict") "accepted" (verdict tab w))
+      (check-eq "shader id bound" (fx+ 1 (spv-max-result w tab 5 0)) (at w 3))
+      (check-eq "host binding count" n (c/vkkernel-nbind host))
+      (check-eq "host packed binding" packed (c/vkkernel-u32-binding host))
+      (check-eq "host push words" npc (c/vkkernel-pc-words host))
+      (check-spv-bindings w 5 n packed 0)
+      (let ((st (spv-push-struct w)))
+        (check-eq "shader push member count" npc (fx- (spv-wc w st) 2))
+        (check-spv-offsets w 5 (at w (fx+ st 1)) npc 0))
+      (check-spv-kernels tab (fx+ k 1) (cdr rows)))))
+
+;; Flip one field at a time on an otherwise accepted emitted shader.
+(def- check-spv-faults ((tab i64-vec)) -> bool
+  (let* ((w (i64-vec-from-list (sp/emit-spv-kernel 0))) (bound (at w 3))
+         (load (spv-require w 61 0 0)) (binding (spv-require w 71 2 33))
+         (builtin (spv-require w 71 2 11)))
+    (check-eq "spv missing id bound" "word 3: bad id bound" (verdict tab (put w 3 0)))
+    (check "spv too-low id bound rejects a real result"
+      (s/ends-with (verdict tab (put w 3 (fx- bound 1))) "result id out of bound"))
+    ;; Increase the bound to isolate an undefined, but in-range, operand.
+    (check "spv undefined SSA load operand"
+      (s/ends-with (verdict tab (put (put w 3 (fx+ bound 1)) (fx+ load 3) bound)) "operand id never defined"))
+    (check "spv out-of-bound SSA operand"
+      (s/ends-with (verdict tab (put w (fx+ load 3) bound)) "operand id out of bound"))
+    (check "spv missing descriptor binding"
+      (s/ends-with (verdict tab (put w (fx+ binding 2) 24)) "SSBO missing DescriptorSet/Binding"))
+    (check "spv missing input interface decoration"
+      (s/ends-with (verdict tab (put w (fx+ builtin 2) 24)) "Input variable without BuiltIn"))))
+
+;; Pins malformed headers and instruction framing, then tests all real kernels and faults.
+(def- check-spv () -> bool
+  (let ((tab (c/spv-op-table)))
+    (progn
+      (check-eq "spv table size" 256 (len tab))
+      (check-eq "spv empty module" "word 0: module shorter than header"
+        (verdict tab (i64-vec-from-list nil)))
+      (check-eq "spv short module" "word 0: module shorter than header"
+        (verdict tab (i64-vec-from-list (list 119734787 65536))))
+      (check "spv bad magic" (s/ends-with (verdict tab (header 1 65536 0)) "bad magic"))
+      (check "spv wrong version" (s/ends-with (verdict tab (header 119734787 66304 0)) "not SPIR-V 1.0"))
+      (check "spv reserved schema" (s/ends-with (verdict tab (header 119734787 65536 1)) "reserved schema word not 0"))
+      (check "spv needs a memory model" (s/ends-with (verdict tab (header 119734787 65536 0)) "exactly one OpMemoryModel required"))
+      (check "spv zero-word instruction"
+        (s/ends-with (verdict tab (i64-vec-from-list (list 119734787 65536 0 6 0 0)))
+                     "bad instruction word count"))
+      ;; OpCapability declares two words, but its operand is missing.
+      (check-eq "spv instruction extends past module end" "word 5: bad instruction word count"
+        (verdict tab (i64-vec-from-list '(119734787 65536 0 6 0 131089))))
+      (check "spv unknown opcode"
+        (s/ends-with (verdict tab (i64-vec-from-list (list 119734787 65536 0 6 0 131132 0)))
+                     "unsupported opcode"))
+      (let ((rows (spv-layout-rows)))
+        (check-eq "15 Vulkan kernels" 15 (c/vk-kernel-count))
+        (check-eq "one interface golden per kernel" 15 (length rows))
+        (check-spv-kernels tab 0 rows))
+      (check-spv-faults tab))))
+
+;; ---------------------------------------------------------------------------
+;; Grammar PTX emission
+;; ---------------------------------------------------------------------------
+
+;; Isolates one entry body so another kernel cannot satisfy its instruction assertions.
+(def- grammar-body ((ptx str) (name str)) -> str
+  (let ((entry (s/index-of ptx (cat ".entry " name "("))))
+    (check (cat "grammar entry " name) (fx>= entry 0))
+    (let* ((tail (sub ptx entry (len ptx))) (begin (s/index-of tail "\n{\n")) (end (s/index-of tail "\n}\n")))
+      (check (cat "grammar body " name) (and (fx>= begin 0) (fx> end begin)))
+      (sub tail (fx+ begin 2) (fx+ end 1)))))
+
+;; Looks for exact whole instruction lines, contiguous where branch/data flow matters.
+(def- ptx-block ((label str) (body str) (lines (list str))) -> bool
+  (check label (s/contains body (cat "\n" (string-join lines "\n") "\n"))))
+
+;; The zero nibble path broadcasts -Inf; its branch skips the mixed-nibble path.
+(def- check-grammar-broadcast ((body str) (bits str)) -> bool
+  (ptx-block "grammar all-disallowed vector branch and store" body
+    (list "setp.eq.u32 %tp0, %vru14, 0;" "@!%tp0 bra L_12;"
+          (cat "mov.u32 %tru0, " bits ";") (cat "mov.u32 %tru1, " bits ";")
+          (cat "mov.u32 %tru2, " bits ";") (cat "mov.u32 %tru3, " bits ";")
+          "st.global.v4.u32 [%vrdu11], {%tru0, %tru1, %tru2, %tru3};" "bra L_13;" "L_12:")))
+
+;; Vector groups select a mask word and a 4-bit or 8-bit field within it.
+(def- check-grammar-vector-mask ((body str) (word-shift str) (group-mask str) (bit-shift str) (field-mask str)) -> bool
+  (ptx-block "grammar vector mask word and field extraction" body
+    (list (cat "shr.b64 %trdu0, %vrdu10, " word-shift ";") "shl.b64 %trdu1, %trdu0, 2;"
+          "add.u64 %trdu2, %vrdu6, %trdu1;" "ld.global.nc.u32 %tru0, [%trdu2];" "mov.u32 %vru12, %tru0;"
+          "cvt.u32.u64 %tru0, %vrdu10;" (cat "and.b32 %tru1, %tru0, " group-mask ";")
+          (cat "shl.b32 %tru2, %tru1, " bit-shift ";") "mov.u32 %vru13, %tru2;"
+          "shr.b32 %tru0, %vru12, %vru13;" (cat "and.b32 %tru1, %tru0, " field-mask ";")
+          "mov.u32 %vru14, %tru1;")))
+
+;; The scalar tail indexes the word by token / 32 and stores only for a zero bit.
+(def- check-grammar-tail ((body str) (shift str) (mask str) (store str)) -> bool
+  (ptx-block "grammar tail mask word, bit and predicated store" body
+    (list "L_14:" "setp.lt.u64 %tp0, %vrdu13, %vrdu12;" "@!%tp0 bra L_15;"
+          "shr.b64 %trdu0, %vrdu13, 5;" "shl.b64 %trdu1, %trdu0, 2;"
+          "add.u64 %trdu2, %vrdu6, %trdu1;" "ld.global.nc.u32 %tru0, [%trdu2];" "mov.u32 %vru15, %tru0;"
+          "cvt.u32.u64 %tru0, %vrdu13;" "and.b32 %tru1, %tru0, 31;" "shr.b32 %tru2, %vru15, %tru1;"
+          "and.b32 %tru3, %tru2, 1;" "mov.u32 %vru16, %tru3;" "setp.eq.u32 %tp0, %vru16, 0;"
+          (cat "shl.b64 %trdu0, %vrdu13, " shift ";") "add.u64 %trdu1, %vrdu5, %trdu0;" mask store
+          "add.u64 %trdu0, %vrdu13, %vrdu8;" "mov.u64 %vrdu13, %trdu0;" "bra L_14;" "L_15:")))
+
+;; The f32 mixed-nibble case selects each old lane or the exact 0xff800000 bit pattern.
+(def- check-grammar-f32 ((body str)) -> bool
+  (check-grammar-vector-mask body "3" "7" "2" "15")
+  (check-grammar-broadcast body "4286578688")
+  (ptx-block "grammar f32 per-lane mask and vector store" body
+    '("L_12:" "ld.global.v4.u32 {%vru8, %vru9, %vru10, %vru11}, [%vrdu11];"
+      "and.b32 %tru0, %vru14, 1;" "setp.ne.u32 %tp0, %tru0, 0;" "selp.u32 %tru1, %vru8, 4286578688, %tp0;" "mov.u32 %vru8, %tru1;"
+      "and.b32 %tru0, %vru14, 2;" "setp.ne.u32 %tp0, %tru0, 0;" "selp.u32 %tru1, %vru9, 4286578688, %tp0;" "mov.u32 %vru9, %tru1;"
+      "and.b32 %tru0, %vru14, 4;" "setp.ne.u32 %tp0, %tru0, 0;" "selp.u32 %tru1, %vru10, 4286578688, %tp0;" "mov.u32 %vru10, %tru1;"
+      "and.b32 %tru0, %vru14, 8;" "setp.ne.u32 %tp0, %tru0, 0;" "selp.u32 %tru1, %vru11, 4286578688, %tp0;" "mov.u32 %vru11, %tru1;"
+      "st.global.v4.u32 [%vrdu11], {%vru8, %vru9, %vru10, %vru11};" "L_13:"))
+  (check-grammar-tail body "2" "mov.u32 %tru0, 4286578688;" "@%tp0 st.global.u32 [%trdu1], %tru0;"))
+
+;; Collects the actual select instructions, in order, from the packed mask kernel.
+(def- ptx-selects ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((line (car lines)))
+      (ptx-selects (cdr lines) (if (s/starts-with line "selp.u32 ") (cons line acc) acc)))))
+
+;; Checks all eight packed bf16 selects, including the shifted 0xff80 high lane.
+(def- check-grammar-bf16 ((body str)) -> bool
+  (check-grammar-vector-mask body "2" "3" "3" "255")
+  ;; The broadcast word is 0xff80ff80; individually selected halves are 0xff80 and 0xff800000.
+  (check-grammar-broadcast body "4286644096")
+  (let ((selects (ptx-selects (s/split-lines body) nil)))
+    (check-eq "grammar bf16 packed lane selects"
+      '("selp.u32 %tru2, %tru1, 65408, %tp0;" "selp.u32 %tru5, %tru4, 4286578688, %tp1;"
+        "selp.u32 %tru10, %tru9, 65408, %tp2;" "selp.u32 %tru14, %tru13, 4286578688, %tp3;"
+        "selp.u32 %tru19, %tru18, 65408, %tp4;" "selp.u32 %tru23, %tru22, 4286578688, %tp5;"
+        "selp.u32 %tru28, %tru27, 65408, %tp6;" "selp.u32 %tru32, %tru31, 4286578688, %tp7;")
+      selects))
+  (ptx-block "grammar bf16 mixed-nibble vector store" body
+    '("or.b32 %tru33, %tru28, %tru32;" "st.global.v4.u32 [%vrdu11], {%tru6, %tru15, %tru24, %tru33};" "L_13:"))
+  (check-grammar-tail body "1" "mov.u16 %trhu0, 65408;" "@%tp0 st.global.u16 [%trdu1], %trhu0;"))
+
+;; Check state advance's range branch and feed's bounded history/step stores.
+(def- check-grammar-state ((advance str) (feed str)) -> bool
+  (ptx-block "grammar advance current-state bounds" advance
+    '("setp.lt.s32 %tp0, %vr1, 0;" "mov.b32 %tru0, %vr1;" "setp.ge.u32 %tp1, %tru0, %vru2;"
+      "or.pred %tp2, %tp0, %tp1;" "@!%tp2 bra L_5;" "@!%vp1 bra L_6;" "mov.b32 %trb0, 1;"
+      "atom.global.or.b32 %trb1, [%vrdu4], %trb0;" "L_6:" "ret;" "L_5:"))
+  (ptx-block "grammar advance token bounds" advance
+    '("setp.lt.s32 %tp0, %vr2, 0;" "mov.b32 %tru0, %vr2;" "setp.ge.u32 %tp1, %tru0, %vru1;"
+      "or.pred %tp2, %tp0, %tp1;" "@!%tp2 bra L_7;" "@!%vp1 bra L_8;" "mov.b32 %trb0, 2;"
+      "atom.global.or.b32 %trb1, [%vrdu4], %trb0;" "L_8:" "ret;" "L_7:"))
+  (ptx-block "grammar advance next-state bounds and store" advance
+    '("setp.lt.s32 %tp0, %vr3, 0;" "mov.b32 %tru0, %vr3;" "setp.ge.u32 %tp1, %tru0, %vru2;"
+      "or.pred %tp2, %tp0, %tp1;" "@!%tp2 bra L_9;" "@!%vp1 bra L_10;" "mov.b32 %trb0, 4;"
+      "atom.global.or.b32 %trb1, [%vrdu4], %trb0;" "L_10:" "ret;" "L_9:" "st.global.s32 [%vrdu6], %vr3;"))
+  (ptx-block "grammar feed bounded history store" feed
+    '("setp.lt.u32 %tp2, %vru3, %vru1;" "and.pred %tp3, %tp1, %tp2;" "@!%tp3 bra L_1;"
+      "mul.wide.u32 %trdu0, %vru3, %vru0;" "cvt.u64.u32 %trdu1, %vru2;" "add.u64 %trdu2, %trdu0, %trdu1;"
+      "shl.b64 %trdu3, %trdu2, 2;" "mov.u64 %vrdu7, %trdu3;" "add.u64 %trdu0, %vrdu3, %vrdu7;"
+      "st.global.s32 [%trdu0], %vr0;" "L_1:"))
+  (ptx-block "grammar feed first thread alone updates step" feed
+    '("bar.sync 0;" "setp.eq.u32 %tp0, %vru2, 0;" "and.pred %tp1, %tp0, %vp0;"
+      "add.u32 %tru0, %vru3, 1;" "@%tp1 st.global.u32 [%vrdu4], %tru0;")))
+
+;; Checks the four grammar kernels, sm_80 targeting and the emitted instructions.
+(def- check-grammar () -> bool
+  (let ((ptx (gram/emit-grammar-ptx))
+        (again (gram/emit-grammar-ptx))
+        (res (gram/emit-grammar-ptx-result))
+        (hdr (gram/emit-grammar-ptx-header)))
+    (progn
+      (check-eq "grammar emit result" (quote ok) (car res))
+      (check "grammar emission is deterministic" (equal ptx again))
+      (check "grammar output is substantial" (fx> (len ptx) 1000))
+      (check "grammar targets sm_80" (s/contains ptx ".target sm_80"))
+      (check "grammar has no locals" (not (s/contains ptx ".local")))
+      (check-grammar-f32 (grammar-body ptx "grammar_apply_mask_f32"))
+      (check-grammar-bf16 (grammar-body ptx "grammar_apply_mask_bf16"))
+      (check-grammar-state (grammar-body ptx "grammar_advance_state") (grammar-body ptx "grammar_decode_feed"))
+      (check-eq "grammar kernel count" 4 (length (gram/grammar-kernels)))
+      (check "grammar header guard" (s/contains hdr "#ifndef ALIEN_ML_RT_CUDA_GRAMMAR_PTX_H"))
+      t)))
+
+;; Runs every section in dependency order under one temp tree.
+(def main () -> i64 (!io !fs !fs-ro !exec !ffi !try)
+  (let ((before (fd-count)))
+    (check-narrow 'f16 (narrow-goldens 'f16))
+    (check-narrow 'bf16 (narrow-goldens 'bf16))
+    (check-narrow 'f32 (narrow-goldens 'f32))
+    (check-narrow-nan 'f16 32256 18444492273895866368)
+    (check-narrow-nan 'bf16 32704 18444492273895866368)
+    (check-narrow-nan 'f32 2143289344 9221120237041090560)
+    (check-f64-goldens (f64-goldens))
+    (print "[PASS] f16, bf16, f32 and f64 independent bit goldens")
+    (check-narrow-rounding) (print "[PASS] codec RNE ties, sticky bits and range boundaries")
+    (check-ulp) (print "[PASS] ulp distances")
+    (check-fma) (print "[PASS] f32 fma")
+    (check-pack) (check-bulk-pack) (print "[PASS] scalar and bulk little-endian packing")
+    (check-bf16-helper (bf16-helper-cases)) (print "[PASS] cpu bf16 helper tables")
+    (check-bf16-exhaustive 0) (print "[PASS] cpu bf16 exhaustive roundtrip")
+    (check-fp8-codes 0 nil) (check-fp8-codes 0 t) (print "[PASS] fp8 all bytes")
+    (check-fp8-midpoints 0 126 nil) (check-fp8-midpoints 0 123 t)
+    (print "[PASS] fp8 rounding midpoints")
+    (check-fp8-spots) (print "[PASS] fp8 endpoint bytes")
+    (check-nums) (print "[PASS] ml.num helpers")
+    (check-scaler-init) (check-scaler-update) (check-scaler-scan) (check-scaler-values) (check-scaler-widening)
+    (print "[PASS] grad scaler")
+    (check-autocast) (print "[PASS] autocast policy and linear")
+    (check-path-validate) (print "[PASS] path-validate lexical bounds")
+    (sh/with-temp-dir "p3core"
+      (lambda ((tmp str))
+        (check-confine tmp) (print "[PASS] path-confine fixtures")
+        (check-configured-stage tmp before) (print "[PASS] staged write, publish and directory sync failure")
+        (check-freshness tmp) (check-fresh-name-framing tmp) (print "[PASS] daemon freshness key")))
+    (check-vk-layouts (vk-layout-rows)) (print "[PASS] 32 Vulkan ABI layouts")
+    (check-vk-select) (print "[PASS] vulkan selection")
+    (check-vk-plans) (print "[PASS] Vulkan planner cases for 15 kernels and selected rejections")
+    (check-spv) (print "[PASS] all 15 emitted SPIR-V interfaces and verifier faults")
+    (check-grammar) (print "[PASS] exact grammar PTX mask, branch and store instructions")
+    (check "file descriptors leaked" (fx= before (fd-count)))
+    (print "P3_CORE_LEAF_REPLACEMENTS_PASSED")
+    0))
