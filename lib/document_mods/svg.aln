@@ -834,7 +834,11 @@
                                (oh (svgviewport-h vp))
                                (vbw (svgviewport-vbw vp))
                                (vbh (svgviewport-vbh vp))
-                               (vmat (svgviewport-mat vp))
+                               ;; Root transform acts outside viewBox, with the same finite-product fallback as children.
+                               (vmat0 (svgviewport-mat vp))
+                               (xf-raw (attr-get attrs "transform"))
+                               (prod (if (null xf-raw) vmat0 (m/mat-mul (sp/svg-parse-transform xf-raw) vmat0)))
+                               (vmat (if (m/mat-finite? prod) prod vmat0))
                                (rlim (to-raster-limits lim))
                                (raw-defs (collect-defs kids 0 nil (svglimits-max-depth lim) (svglimits-max-defs lim)
                                                        (make-map) 0)))

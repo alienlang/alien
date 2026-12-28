@@ -6,7 +6,7 @@
   (import raster_path :as rp)
   (import svg_parse :as sp)
   (import svg :as svg)
-  (import media_stdlib_helpers :only (assert!))
+  (import media_stdlib_helpers :only (assert! rep-str))
   (import raster.common :only (bytes-hex-loop canvas-sha256-hex))
 
   ;; Captures every result, including the full error with its location.
@@ -31,9 +31,59 @@
     (let ((src "<svg width='16' height='16'>\n<g transform='skewX(20)'>\n<path d='M 2 3 L 9 6 Q 10 2 8 8 Z'/>\n<!-- \xc3\xa9 -->\n</g>\n</svg>"))
       (svg-damage-digest src 0 (len src) (svg/svg-default-limits) (strbuf-new 8192))))
 
-  ;; Exercises exact and exceeded byte, node, and line-command limits.
+  ;; Root SVG transforms act outside viewBox and compose with descendant CTMs, including singular/overflow cases.
+  (def- test-root-transforms () -> bool
+    (let* ((lim (svg/svg-default-limits))
+           (head "<svg width='16' height='16' viewBox='0 0 8 8'")
+           (rect "<rect width='1' height='1' fill='red'/>")
+           (base (svg-result-text (cat head ">" rect "</svg>") lim))
+           (blank (svg-result-text (cat head "></svg>") lim))
+           (shift (svg-result-text (cat head "><rect x='2' y='1' width='1' height='1' fill='red'/></svg>") lim)))
+      (assert! (equal (svg-result-text (cat head " transform='translate(4 2)'>" rect "</svg>") lim) shift)
+               "root translate acts outside viewBox")
+      (assert! (equal (svg-result-text (cat head " transform='translate(4 2)'><g transform='scale(2)'>" rect "</g></svg>") lim)
+                       (svg-result-text (cat head "><rect x='2' y='1' width='2' height='2' fill='red'/></svg>") lim))
+               "root, viewBox and descendant transform order")
+      (assert! (equal (svg-result-text (cat head " transform='scale(2) translate(1)'>" rect "</svg>") lim)
+                       (svg-result-text (cat head "><rect x='1' width='2' height='2' fill='red'/></svg>") lim))
+               "root transform list composition order")
+      (assert! (equal (svg-result-text (cat head " transform='scale(0)'>" rect "</svg>") lim) blank)
+               "singular root transform suppresses shape")
+      (assert! (equal (svg-result-text (cat head " transform='matrix(1e308 0 0 1e308 0 0)'>" rect "</svg>") lim) base)
+               "non-finite root product preserves finite viewport")
+      (assert! (equal (svg-result-text (cat head " transform='translate(4,bad)'>" rect "</svg>") lim) base)
+               "malformed root transform does not apply partial args")
+      (assert! (equal (svg-result-text (cat head "><g transform='translate(4,bad)'>" rect "</g></svg>") lim) base)
+               "malformed child transform does not apply partial args")))
+
+  ;; XML entities never expand, unsupported use references never recurse, and scripts/URLs remain inert raster input.
+  ;; This is a renderer boundary check, not a claim that the original SVG text is safe for browser embedding.
+  (def- test-svg-hostile-boundaries () -> bool
+    (let* ((lim (svg/svg-default-limits))
+           (blank (svg-result-text "<svg width='8' height='8'/>" lim))
+           (base (svg-result-text "<svg width='8' height='8'><rect width='4' height='4' fill='red'/></svg>" lim))
+           (active (cat "<svg width='8' height='8' onload='alert(1)'><script>alert(1)</script>"
+                        "<use href='javascript:alert(1)'/><a href='javascript:alert(1)'>"
+                        "<rect width='4' height='4' fill='red' onclick='alert(1)'/></a></svg>"))
+           (cycle "<svg width='8' height='8'><defs><g id='a'><use href='#a'/><use href='#a'/></g></defs><use href='#a'/></svg>")
+           (bomb "<!DOCTYPE svg [<!ENTITY a 'ha'><!ENTITY b '&a;&a;'><!ENTITY c '&b;&b;'>]><svg width='8' height='8'>&c;</svg>")
+           (deep (cat "<svg width='8' height='8'>" (rep-str "<svg>" 300) (rep-str "</svg>" 300) "</svg>")))
+      (assert! (equal (svg-result-text active lim) base) "scripts, events and external hrefs are inert")
+      (assert! (equal (svg-result-text cycle lim) blank) "unsupported use cycle is not expanded")
+      (assert! (match (svg/svg-render bomb) ((res/Err e) (fx>= (string-find e "DOCTYPE declarations are disallowed" 0) 0)) (_ nil))
+               "entity expansion bomb is rejected before expansion")
+      (assert! (match (svg/svg-render deep) ((res/Err _) t) (_ nil)) "deep nested SVG rejects at XML depth cap")
+      (assert! (equal (svg-result-text "<svg width='8' height='8' viewBox='0 0 0 8'/>" lim)
+                       "svg: invalid viewBox dimensions") "zero viewBox width")
+      (assert! (equal (svg-result-text "<svg width='8' height='8' viewBox='0 0 8 -1'/>" lim)
+                       "svg: invalid viewBox dimensions") "negative viewBox height")
+      (assert! (null (sp/svg-parse-color "url(javascript:alert(1))")) "paint URLs only accept local fragments")))
+
+  ;; Exercises exact and exceeded byte, node, and line-command limits alongside root and hostile boundaries.
   (def test-svg-resource-boundaries () -> bool
-    (let* ((d "M 2 3 L 9 6 12 8 Z")
+    (let* ((_root (test-root-transforms))
+           (_hostile (test-svg-hostile-boundaries))
+           (d "M 2 3 L 9 6 12 8 Z")
            (src (cat "<svg width='16' height='16'>\n<path d='" (cat d "'/>\n</svg>")))
            (n (len src))
            (exact (svg-result-text src (svg/svg-limits n 4 7 16 16 256 4 16 8)))
