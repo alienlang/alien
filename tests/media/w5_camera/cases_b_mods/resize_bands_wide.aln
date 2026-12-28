@@ -1,0 +1,31 @@
+;;; tests/media/w5_camera/cases_b_mods/resize_bands_wide.aln -- Wide-panorama parallel band cap checks.
+
+(module w5_camera.cases_b_mods.resize_bands_wide
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_yuv :as myuv)
+  (import media_pipeline :as mp)
+  (import media_par :as mpar)
+  (import w5_camera.common :as h)
+  (export test-wide-par)
+
+  ;; Tests wide-panorama par-default-bands against the <1 MiB parallel band transfer cap (including 65536x200 ceiling rounding).
+  (def test-wide-par ((errs (list str))) -> (list str)
+    (let* ((fl-wide (mf/frame-limits 262144 16384 67108864 268435456))
+           (pl (mf/pipeline-default-limits))
+           (b-wide (mpar/par-default-bands 131072 17 4))
+           (sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601) (res/None) nil (mp/NoResize)))
+           (e1 (match (mf/frame-make-packed 131072 17 'rgba8 (u8-vec-make (fx* 131072 (fx* 17 4)) 42) fl-wide)
+                 ((res/Err _) (h/chk nil "wide-par-src" errs))
+                 ((res/Ok fw)
+                  (h/chk (and (fx= b-wide 17)
+                            (fx= (mpar/par-default-bands 131064 17 4) 17)
+                            (fx= (mpar/par-default-bands 1920 1080 4) 16)
+                            (fx= (mpar/par-default-bands 65536 200 4) 67)
+                            (res/ok-p (mpar/par-run fw sp fl-wide pl)))
+                       "wide-panorama-par-default-bands-1mib-cap" errs)))))
+      (match (mf/frame-make-packed 65536 200 'rgba8 (u8-vec-make (fx* 65536 (fx* 200 4)) 19) fl-wide)
+        ((res/Err _) (h/chk nil "wide-par-65536x200-src" e1))
+        ((res/Ok fw2)
+         (h/chk (res/ok-p (mpar/par-run fw2 sp fl-wide pl))
+              "wide-panorama-65536x200-ceil-round-par-run" e1))))))

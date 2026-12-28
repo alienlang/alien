@@ -1,0 +1,58 @@
+;;; tests/media/wasm_web_sdk_mods/studio_dist_html.aln -- HTML comment stripping and static markup checks for generated Studio index.html.
+
+(module wasm_web_sdk_mods.studio_dist_html
+  (export studio-index-verdict)
+  (import str :as s)
+
+  ;; Count non-overlapping occurrences of `needle` in `hay` starting at byte `from`.
+  (def- count-substr ((hay str) (needle str) (from i64) (n i64)) -> i64
+    (let ((i (string-find hay needle from)))
+      (if (fx< i 0) n (count-substr hay needle (fx+ i (len needle)) (fx+ n 1)))))
+
+  ;; True when every byte of `x` from index `i` is 7-bit ASCII.
+  (def- all-ascii-from ((x str) (i i64)) -> bool
+    (cond ((fx>= i (len x)) t) ((fx> (byte x i) 127) nil) (t (all-ascii-from x (fx+ i 1)))))
+
+  ;; First element id in `ids` with no `id="..."` attribute in `html`, or "" when all are present.
+  (def- first-missing-id ((html str) (ids (list str))) -> str
+    (cond ((null ids) "") ((not (s/contains html (cat "id=\"" (car ids) "\""))) (car ids))
+          (t (first-missing-id html (cdr ids)))))
+
+  ;; Strip all `<!-- ... -->` HTML comments; returns `(cons t active-html)` or `(cons nil "")` on unclosed comment.
+  (def- strip-html-comments ((html str) (pos i64) (acc (list str))) -> (pair bool str)
+    (let ((i (string-find html "<!--" pos)))
+      (if (fx< i 0)
+        (cons t (string-join (reverse (cons (substring html pos (len html)) acc)) ""))
+        (let ((j (string-find html "-->" (fx+ i 4))))
+          (if (fx< j 0)
+            (cons nil "")
+            (strip-html-comments html (fx+ j 3) (cons (substring html pos i) acc)))))))
+
+  ;; Pure verdict on a generated Studio <OUT_DIR>/index.html: "" when valid, else the first failure reason.
+  ;; Strips HTML comments first so commented-out <script>/<link> tags or DOM ids can never satisfy checks.
+  (def studio-index-verdict ((html str)) -> str
+    (let ((st (strip-html-comments html 0 nil)))
+      (if (not (car st))
+        "unclosed HTML comment"
+        (let* ((active (cdr st))
+               (missing (first-missing-id active
+                                          (list "wasm-status" "probe-badge" "latency-badge"
+                                                "file-input" "drop-zone" "preview-canvas"
+                                                "meta-source" "meta-dims" "thumb-detail"
+                                                "crop-detail" "auto-orient-toggle" "meta-xmp-preview"
+                                                "encode-format" "quality-slider"
+                                                "encode-btn" "download-btn" "enc-bytes" "error-banner"))))
+          (cond
+            ((not (s/starts-with html "<!DOCTYPE html>\n")) "missing <!DOCTYPE html> prologue")
+            ((not (all-ascii-from html 0)) "non-ASCII byte in markup")
+            ((fx> (len missing) 0) (cat "missing DOM id " missing))
+            ((not (fx= (count-substr active "<script" 0 0) 1)) "expected exactly one active <script> tag")
+            ((or (s/contains active "<template") (s/contains active "<noscript") (s/contains active "<textarea"))
+             "inert container in markup")
+            ((not (s/contains active "<script type=\"module\" src=\"./studio.mjs\"></script>\n</body>"))
+             "entry script not direct child before </body>")
+            ((not (s/contains active "<link rel=\"stylesheet\" href=\"./studio.css\">"))
+             "missing active ./studio.css stylesheet")
+            ((or (s/contains active "http:") (s/contains active "https:") (s/contains active "=\"//"))
+             "external URL in markup")
+            (t "")))))))

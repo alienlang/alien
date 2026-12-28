@@ -1,161 +1,17 @@
 ;;; JPEG 512-page admission, soak and decode-only isolation checks for Wasm32 parity.
 
 (module wasm_parity.jpeg
-  (import sh :as sh)
-  (import str :as s)
-  (import wasm_parity.probes :only (gate-sum))
-  (import wasm_parity.transport :only (wasi-probe-src web-probe-src run-native-probe build-wasm-strict
-            any-engine-ok? run-on-engines finish-check))
+  (import wasm_parity.jpeg_mods.admission_512 :as admission_512)
+  (import wasm_parity.jpeg_mods.soak20 :as soak20)
+  (import wasm_parity.jpeg_mods.isolation :as isolation)
   (export run-jpeg-w10-512-checks run-jpeg-w10-soak20 run-jpeg-dec-isolation-check)
 
-  ;; Pure Alien helper injected into 512-page JPEG decode probes to synthesize minimal valid Baseline/Progressive JPEGs.
-  (def- jpeg-synth-prelude () -> str
-    (cat "(def- jb2 ((hi i64) (lo i64)) -> str (cat (bytes-byte hi) (bytes-byte lo)))\n"
-         "(def- j-mk-synth ((w i64) (h i64) (hv1 i64) (prog bool) (scan-n i64)) -> str\n"
-         "  (let* ((dqt (cat (jb2 255 219) (jb2 0 67) (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 1) 0 64)))\n"
-         "         (sof (cat (jb2 255 (if prog 194 192)) (jb2 0 17) (bytes-byte 8)\n"
-         "                   (jb2 (fxand (fxshr h 8) 255) (fxand h 255)) (jb2 (fxand (fxshr w 8) 255) (fxand w 255))\n"
-         "                   (bytes-byte 3) (bytes-byte 1) (bytes-byte hv1) (bytes-byte 0)\n"
-         "                   (bytes-byte 2) (bytes-byte 17) (bytes-byte 0) (bytes-byte 3) (bytes-byte 17) (bytes-byte 0)))\n"
-         "         (z15 (bytes-from-tvec (u8-vec-make 15 0) 0 15))\n"
-         "         (dht-dc (cat (jb2 255 196) (jb2 0 20) (bytes-byte 0) (bytes-byte 1) z15 (bytes-byte 0)))\n"
-         "         (dht-ac (if prog \"\" (cat (jb2 255 196) (jb2 0 20) (bytes-byte 16) (bytes-byte 1) z15 (bytes-byte 0))))\n"
-         "         (sos (cat (jb2 255 218) (jb2 0 12) (bytes-byte 3) (jb2 1 0) (jb2 2 0) (jb2 3 0)\n"
-         "                   (bytes-byte 0) (bytes-byte (if prog 0 63)) (bytes-byte 0)))\n"
-         "         (dat (if (fx> scan-n 0) (bytes-from-tvec (u8-vec-make scan-n 0) 0 scan-n) \"\")))\n"
-         "    (cat (jb2 255 216) dqt sof dht-dc dht-ac sos dat (jb2 255 217))))\n"))
-
-  ;; Runs one fresh-instance --wasm-max-pages 512 (32 MiB) JPEG probe on native + Node + Bun.
-  (def- run-jpeg-512-case ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))
-                           (tag str) (imps str) (expr str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((wasi-src (sh/path-join tmp (cat tag "_nat.aln")))
-           (web-src (sh/path-join tmp (cat tag "_web.aln")))
-           (wasm (sh/path-join tmp (cat tag "_web.wasm")))
-           (_ (write-file wasi-src (wasi-probe-src tag imps expr)))
-           (_ (write-file web-src (web-probe-src tag imps expr)))
-           (nat (run-native-probe alien tmp tag wasi-src))
-           (b (build-wasm-strict alien "wasm32-web" "512" "ffi" web-src wasm (list "-O2"))))
-      (cond
-        ((fx= (len nat) 0) (progn (print (cat "[FAIL] jpeg 512p native ref " tag " failed")) 1))
-        ((not (= (at b 0) 0)) (progn (print (cat "[FAIL] jpeg 512p build " tag ": " (s/trim (cat (at b 2) (at b 1))))) 1))
-        ((not (any-engine-ok? node-st bun-st))
-         (progn (print (cat "[SKIP] jpeg 512p " tag ": no node/bun runtime found")) 0))
-        (t
-         (finish-check
-           (run-on-engines node-st bun-st (list js "wasm32-web" wasm nat "512") "jpeg 512p " (cat " " tag) nil)
-           (cat "[PASS] jpeg 512p " tag ": " nat))))))
-
-  ;; Builds a synthetic 512-page JPEG decode expression checking input cap, dimensions, and decoded pixel SHA-256.
-  (def- jpeg-512-dec-expr ((dims-args str)) -> str
-    (cat "(let* ((raw (j-mk-synth " dims-args ")) "
-         "(_ (if (fx> (len raw) 1048576) (error \"in-cap\") 0)) "
-         "(opts (jd/jpeg-opts (img/image-limits 4096 4096 8388608 3145728) nil))) "
-         "(match (jd/jpeg-decode-opts raw opts) ((res/Err e) (error e)) "
-         "((res/Ok d) (let* ((im (jd/jpegdecoded-image d)) (b (img/image-bytes im))) "
-         "(cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b))))))))"))
-
   ;; Runs all 5 tight 512-page (32 MiB) JPEG decode & encode admission checks per Wave 10 Addendum Section 5.5.
-  (def run-jpeg-w10-512-checks ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((dec-imps (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n" (jpeg-synth-prelude)))
-           (e-ref (cat "(let* ((o3m (jd/jpeg-opts (img/image-limits 4096 4096 8388608 3145728) nil)) "
-                       "(o32 (jd/jpeg-opts (img/image-limits 4096 4096 8388608 33554432) nil)) "
-                       "(chk-e (lambda ((r (res/Result jd/JpegDecoded str)) (want str)) "
-                       "(match r ((res/Ok _) (error (cat \"expected-err:\" want))) "
-                       "((res/Err e) (if (equal e want) e (error (cat \"wrong-err:got=\" e \" want=\" want))))))) "
-                       "(r1 (chk-e (jd/jpeg-decode-opts (j-mk-synth 2048 2040 17 nil 0) o3m) \"jpeg: image: decoded byte size exceeds limit\")) "
-                       "(r2 (chk-e (jd/jpeg-decode-opts (j-mk-synth 4096 4096 17 nil 0) o32) \"jpeg: image: pixel count exceeds limit\")) "
-                       "(r3 (chk-e (jd/jpeg-decode-opts (j-mk-synth 3000 2500 17 t 0) o32) \"jpeg: frame working buffers exceed memory limit\"))) "
-                       "(cat r1 \"|\" r2 \"|\" r3))"))
-           (enc-imps (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n(import jpeg_enc :as je)\n"
-                          "(def- je-rng ((s i64)) -> i64\n"
-                          "  (let* ((a (fxxor s (fxshr s 12))) (b (fxxor a (fxshl (fxand a 562949953421311) 11))) (c (fxxor b (fxshr b 27))))\n"
-                          "    (fxand (fx+ (fx* c 2685821) 1) 1152921504606846975)))\n"
-                          "(def- je-fill ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec\n"
-                          "  (if (fx>= i n) v (let ((ns (je-rng s))) (je-fill (u8-vec-set v i (fxand ns 255)) (fx+ i 1) n ns))))\n"
-                          "(def- je-grad ((v !u8-vec) (i i64) (n i64)) -> u8-vec\n"
-                          "  (if (fx>= i n) v (je-grad (u8-vec-set v i (fxand (fx+ 64 (fxshr i 5)) 255)) (fx+ i 1) n)))\n"))
-           (e-enc-ok (cat "(let* ((im (match (img/image-make 640 480 3 8 (je-grad (u8-vec-make 921600 0) 0 921600)) ((res/Ok x) x) ((res/Err e) (error e)))) "
-                          "(opts (je/jpeg-enc-opts 75 'y420 nil 0 4194304))) "
-                          "(match (je/jpeg-encode-opts im opts) ((res/Err e) (error e)) "
-                          "((res/Ok jpg) (match (jd/jpeg-decode jpg) ((res/Err e) (error e)) "
-                          "((res/Ok d) (let* ((o (jd/jpegdecoded-image d)) (b (img/image-bytes o))) "
-                          "(if (and (fx= (img/image-width o) 640) (fx= (img/image-height o) 480)) "
-                          "(cat (str (len jpg)) \":\" (psha jpg) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b)))) "
-                          "(error \"rt-dims\"))))))))"))
-           (e-enc-ref (cat "(let* ((im (match (img/image-make 64 64 3 8 (je-fill (u8-vec-make 12288 0) 0 12288 20261210)) ((res/Ok x) x) ((res/Err e) (error e)))) "
-                           "(opts (je/jpeg-enc-opts 95 'y444 nil 0 1024))) "
-                           "(match (je/jpeg-encode-opts im opts) ((res/Ok _) (error \"expected-err\")) "
-                           "((res/Err e) (if (equal e \"jpeg: encoded output exceeds max-output-bytes\") e (error e)))))")))
-      (gate-sum 0
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_base_1024x960" dec-imps (jpeg-512-dec-expr "1024 960 17 nil 11520")))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_prog_720x640" dec-imps (jpeg-512-dec-expr "720 640 34 t 1350")))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_dec_refusals" dec-imps e-ref))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_enc_640x480" enc-imps e-enc-ok))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_enc_refusal" enc-imps e-enc-ref)))))
+  (def run-jpeg-w10-512-checks ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec) (admission_512/run-jpeg-w10-512-checks alien tmp js node-st bun-st))
 
   ;; Runs the standard 4096-page 20-call same-instance JPEG decode+encode soak on Node and Bun (Section 5.5).
-  (def run-jpeg-w10-soak20 ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((src (sh/path-join tmp "jpeg_soak20_web.aln"))
-           (wasm (sh/path-join tmp "jpeg_soak20_web.wasm"))
-           (sjs (sh/path-join tmp "run_jpeg_soak20.js"))
-           (_ (write-file src
-                (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n(import jpeg_enc :as je)\n"
-                     "(def- fill-s ((v !u8-vec) (i i64) (n i64) (k i64)) -> u8-vec\n"
-                     "  (if (fx>= i n) v (fill-s (u8-vec-set v i (fxand (fx+ (fx* i 3) (fx* k 17)) 255)) (fx+ i 1) n k)))\n"
-                     "(def jpeg-soak-step ((k i64)) -> i64\n"
-                     "  (let* ((im (match (img/image-make 128 96 3 8 (fill-s (u8-vec-make 36864 0) 0 36864 k)) ((res/Ok x) x) ((res/Err _) (error \"im\"))))\n"
-                     "         (opts (je/jpeg-enc-opts 75 'y420 (fx= (fxand k 1) 1) 0 262144)))\n"
-                     "    (match (je/jpeg-encode-opts im opts)\n"
-                     "      ((res/Err _) -1)\n"
-                     "      ((res/Ok jpg)\n"
-                     "       (match (jd/jpeg-decode jpg)\n"
-                     "         ((res/Err _) -2)\n"
-                     "         ((res/Ok d) (let ((o (jd/jpegdecoded-image d))) (if (and (fx= (img/image-width o) 128) (fx= (img/image-height o) 96)) 0 -3))))))))\n"
-                     "(export-c \"jpeg_soak_step\" jpeg-soak-step ((k i64)) -> i64)\n"
-                     "(def main () -> i64 0)\n")))
-           (_ (write-file sjs
-                (cat "const fs = require('fs');\n"
-                     "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
-                     "const inst = new WebAssembly.Instance(mod, {});\n"
-                     "const ex = inst.exports, mem = ex.memory;\n"
-                     "for (let k = 0; k < 20; k++) {\n"
-                     "  const rc = ex.jpeg_soak_step(BigInt(k));\n"
-                     "  if (rc !== 0n) { console.error('soak iter ' + k + ' rc=' + rc); process.exit(1); }\n"
-                     "  if (typeof ex.alien_exit_code === 'function' && ex.alien_exit_code() !== 0) { console.error('soak exit_code'); process.exit(1); }\n"
-                     "  if (typeof ex.alien_last_error === 'function' && ex.alien_last_error() !== 0) { console.error('soak last_error'); process.exit(1); }\n"
-                     "  if (mem.buffer.byteLength > 4096 * 65536) { console.error('soak >4096 pages'); process.exit(1); }\n"
-                     "}\n"
-                     "console.log('JPEG_SOAK20_OK pages=' + (mem.buffer.byteLength / 65536));\n")))
-           (b (build-wasm-strict alien "wasm32-web" "4096" "ffi" src wasm (list "-O2"))))
-      (cond
-        ((not (= (at b 0) 0)) (progn (print (cat "[FAIL] jpeg soak20 build: " (s/trim (cat (at b 2) (at b 1))))) 1))
-        ((not (any-engine-ok? node-st bun-st))
-         (progn (print "[SKIP] jpeg 4096p 20-call soak: no node/bun runtime found") 0))
-        (t
-         (finish-check
-           (run-on-engines node-st bun-st (list sjs wasm) "jpeg soak20 " "" nil)
-           "[PASS] wasm32 4096-page 20-call same-instance JPEG decode+encode soak")))))
+  (def run-jpeg-w10-soak20 ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec) (soak20/run-jpeg-w10-soak20 alien tmp node-st bun-st))
 
   ;; Verifies unstripped decode-only Wasm32 modules (jpeg_decode, media_decode) contain 0 jpeg_enc / jpeg_fdct symbols,
   ;; while unstripped jpeg_encode positively contains them (proving the name-section check is non-vacuous).
-  (def run-jpeg-dec-isolation-check ((tmp str)) -> i64 (!io !fs-ro)
-    (let* ((rd (lambda ((nm str)) (let ((p (sh/path-join tmp nm))) (if (sh/file-p p) (read-file p) ""))))
-           (b-dec (rd "p_jpeg_decode_wasm32-web_simd.wasm"))
-           (b-md (rd "p_media_decode_wasm32-web_simd.wasm"))
-           (b-enc (rd "p_jpeg_encode_wasm32-web_simd.wasm"))
-           (has-enc? (lambda ((b str))
-                       (or (s/contains b "jpeg_enc") (s/contains b "jpeg_fdct")
-                           (s/contains b "jpeg-enc") (s/contains b "fdct-islow")
-                           (s/contains b "jpeg_enc_geom")))))
-      (cond
-        ((or (fx= (len b-dec) 0) (fx= (len b-md) 0) (fx= (len b-enc) 0))
-         (progn (print "[FAIL] wasm32 decode-only isolation check: missing unstripped wasm probe artifact") 1))
-        ((not (and (s/contains b-dec "jpeg-decode") (s/contains b-enc "jpeg-encode")))
-         (progn (print "[FAIL] wasm32 decode-only isolation check: unstripped name section missing expected symbols") 1))
-        ((not (has-enc? b-enc))
-         (progn (print "[FAIL] wasm32 decode-only isolation check: encoder witness did not contain jpeg_enc/jpeg_fdct symbols") 1))
-        ((has-enc? b-dec)
-         (progn (print "[FAIL] wasm32 decode-only isolation check: jpeg_decode wasm leaked jpeg_enc/jpeg_fdct symbols") 1))
-        ((has-enc? b-md)
-         (progn (print "[FAIL] wasm32 decode-only isolation check: media_decode wasm leaked jpeg_enc/jpeg_fdct symbols") 1))
-        (t (progn (print "[PASS] wasm32 unstripped decode-only symbol isolation: 0 jpeg_enc/jpeg_fdct symbols in jpeg_decode & media_decode") 0))))))
+  (def run-jpeg-dec-isolation-check ((tmp str)) -> i64 (!io !fs-ro) (isolation/run-jpeg-dec-isolation-check tmp)))

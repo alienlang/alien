@@ -1,0 +1,50 @@
+;;; tests/media/wasm_parity/jpeg_mods/soak20.aln -- 4096-page 20-call same-instance JPEG decode+encode soak check.
+
+(module wasm_parity.jpeg_mods.soak20
+  (import sh :as sh)
+  (import str :as s)
+  (import wasm_parity.transport :only (build-wasm-strict any-engine-ok? run-on-engines finish-check))
+  (export run-jpeg-w10-soak20)
+
+  ;; Runs the standard 4096-page 20-call same-instance JPEG decode+encode soak on Node and Bun (Section 5.5).
+  (def run-jpeg-w10-soak20 ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (sh/path-join tmp "jpeg_soak20_web.aln"))
+           (wasm (sh/path-join tmp "jpeg_soak20_web.wasm"))
+           (sjs (sh/path-join tmp "run_jpeg_soak20.js"))
+           (_ (write-file src
+                (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n(import jpeg_enc :as je)\n"
+                     "(def- fill-s ((v !u8-vec) (i i64) (n i64) (k i64)) -> u8-vec\n"
+                     "  (if (fx>= i n) v (fill-s (u8-vec-set v i (fxand (fx+ (fx* i 3) (fx* k 17)) 255)) (fx+ i 1) n k)))\n"
+                     "(def jpeg-soak-step ((k i64)) -> i64\n"
+                     "  (let* ((im (match (img/image-make 128 96 3 8 (fill-s (u8-vec-make 36864 0) 0 36864 k)) ((res/Ok x) x) ((res/Err _) (error \"im\"))))\n"
+                     "         (opts (je/jpeg-enc-opts 75 'y420 (fx= (fxand k 1) 1) 0 262144)))\n"
+                     "    (match (je/jpeg-encode-opts im opts)\n"
+                     "      ((res/Err _) -1)\n"
+                     "      ((res/Ok jpg)\n"
+                     "       (match (jd/jpeg-decode jpg)\n"
+                     "         ((res/Err _) -2)\n"
+                     "         ((res/Ok d) (let ((o (jd/jpegdecoded-image d))) (if (and (fx= (img/image-width o) 128) (fx= (img/image-height o) 96)) 0 -3))))))))\n"
+                     "(export-c \"jpeg_soak_step\" jpeg-soak-step ((k i64)) -> i64)\n"
+                     "(def main () -> i64 0)\n")))
+           (_ (write-file sjs
+                (cat "const fs = require('fs');\n"
+                     "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                     "const inst = new WebAssembly.Instance(mod, {});\n"
+                     "const ex = inst.exports, mem = ex.memory;\n"
+                     "for (let k = 0; k < 20; k++) {\n"
+                     "  const rc = ex.jpeg_soak_step(BigInt(k));\n"
+                     "  if (rc !== 0n) { console.error('soak iter ' + k + ' rc=' + rc); process.exit(1); }\n"
+                     "  if (typeof ex.alien_exit_code === 'function' && ex.alien_exit_code() !== 0) { console.error('soak exit_code'); process.exit(1); }\n"
+                     "  if (typeof ex.alien_last_error === 'function' && ex.alien_last_error() !== 0) { console.error('soak last_error'); process.exit(1); }\n"
+                     "  if (mem.buffer.byteLength > 4096 * 65536) { console.error('soak >4096 pages'); process.exit(1); }\n"
+                     "}\n"
+                     "console.log('JPEG_SOAK20_OK pages=' + (mem.buffer.byteLength / 65536));\n")))
+           (b (build-wasm-strict alien "wasm32-web" "4096" "ffi" src wasm (list "-O2"))))
+      (cond
+        ((not (= (at b 0) 0)) (progn (print (cat "[FAIL] jpeg soak20 build: " (s/trim (cat (at b 2) (at b 1))))) 1))
+        ((not (any-engine-ok? node-st bun-st))
+         (progn (print "[SKIP] jpeg 4096p 20-call soak: no node/bun runtime found") 0))
+        (t
+         (finish-check
+           (run-on-engines node-st bun-st (list sjs wasm) "jpeg soak20 " "" nil)
+           "[PASS] wasm32 4096-page 20-call same-instance JPEG decode+encode soak"))))))

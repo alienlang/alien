@@ -1,0 +1,78 @@
+;;; tests/media/webp/webp_rows_budgets_mods/rules.aln -- Exact memory/work budget rules and token partition charges for WebP thumbnails.
+
+(module webp_rows_budgets_mods.rules
+  (import media_tile :as mt)
+  (import webp_vp8_enc :as vp8e)
+  (import webp_rows_common
+    :only (check unwrap bits bits-str stream ll-head chunk riff vp8x bytes-of err-of limits thumb
+                 refused one-colour plain tiles))
+  (import webp_rows_lossy :only (lossy slow-tokens noise parts-frame flat))
+  (import webp_rows_budgets_mods.limits_vp8 :only (grouped))
+  (export test-budget-rules)
+
+  ;; The n x n thumbnail of s needs exactly mem bytes and work units.
+  (def- exact ((msg str) (s str) (n i64) (mem i64) (work i64)) -> i64 (!io)
+    (progn
+      (check (equal (err-of (thumb s n (limits mem work))) "ok") (cat msg ": the exact budgets are enough: " (err-of (thumb s n (limits mem work)))))
+      (check (equal (err-of (thumb s n (limits (fx- mem 4) work))) "tile: working memory budget exceeded") (cat msg ": four bytes less are not"))
+      (check (equal (err-of (thumb s n (limits mem (fx- work 1)))) "tile: work budget exceeded") (cat msg ": one unit less is not"))))
+
+  ;; The file s needs work units for its 256 x 256 thumbnail within mem bytes; decoding may still fail.
+  (def- charged ((msg str) (s str) (mem i64) (work i64)) -> i64 (!io)
+    (let ((e (err-of (thumb s 256 (limits mem work)))))
+      (check (not (equal e "tile: work budget exceeded")) (cat msg ": the work is enough: " e))
+      (refused s (limits mem (fx- work 1)) "tile: work budget exceeded" msg)))
+
+  ;; Bytes of the only token partition of the plain lossy file s.
+  (def- tokens-len ((s str)) -> i64 (fx- (fx- (bytes-u32-at s 16) 10) (fxshr (fxand (bytes-u32-at s 20) 16777215) 5)))
+
+  ;; An ALPH chunk of one value, whose only cost besides the pixels is one prefix group.
+  (def- alpha-colour ((w i64) (h i64)) -> str (chunk "ALPH" (cat (bytes-byte 1) (bits-str (one-colour 77 0 0 (bits 0 3 nil))))))
+
+  ;; Eight token partitions, the last starting with byte 255: with eight macroblock rows it carries one and costs 480 units more per
+  ;; byte, with one row it is never read even when empty.
+  (def- test-partitions () -> i64 (!io)
+    (let* ((z (flat 40 0)) (v (u8-vec-make 1 128)) (seven (list z z z z z z z)) (f (lambda ((w i64) (h i64) (t8 str)) -> str (riff (chunk "VP8 " (parts-frame w h v 3 (append seven (list t8)))))))
+           (a (funcall f 128 128 (cat (bytes-byte 255) z))) (b (funcall f 128 16 (bytes-byte 255))) (c (funcall f 128 16 (bytes-byte 0)))
+           (d (funcall f 128 16 "")) (row-mem (fx+ (fx+ 65536 (fx* 32 18)) (fx+ 128 12288)))
+           (base (lambda ((s str) (px i64) (out i64)) -> i64 (fx+ (fx+ (fx* 4 px) (fx* 64 out)) (fx* 32 (bytes-u32-at s 16))))))
+      (let* ((mem (fx+ (fx+ 65536 (fx* 32 32)) (fx+ 1024 12288))) (work (fx+ (funcall base a 16384 256) (fx* 480 41))) (e (err-of (thumb a 16 (limits mem work)))))
+        (check (not (equal e "tile: work budget exceeded")) (cat "a slow partition in use, enough work: " e))
+        (check (equal (err-of (thumb a 16 (limits mem (fx- work 1)))) "tile: work budget exceeded") "a slow partition in use"))
+      (exact "an unused partition" b 16 row-mem (funcall base b 2048 32))
+      (exact "an empty last partition" d 16 row-mem (funcall base d 2048 32))
+      (let ((want (bytes-of (mt/thumbresult-frame (unwrap (thumb c 16 (mt/tile-default-limits)) "unused 0")))))
+        (check (equal (bytes-of (mt/thumbresult-frame (unwrap (thumb b 16 (mt/tile-default-limits)) "unused 255"))) want) "an unused partition does not matter")
+        (check (equal (bytes-of (mt/thumbresult-frame (unwrap (thumb d 16 (mt/tile-default-limits)) "empty last partition"))) want) "an empty last partition does not matter"))))
+
+  ;; The budgets are exact. Memory: 64 KiB, the output, 32 bytes per output column and row; lossless: ring, rows, tile images, 128 words
+  ;; per prefix group and its table entries, in words of 4 bytes; lossy: 1,536 bytes per macroblock column. Alpha adds one byte per
+  ;; output pixel. Work: 16 per output byte, 8 per lossless, 4 per lossy and 4 per alpha pixel, 32 per byte of the lossy picture (512 in a token
+  ;; partition that starts with byte 255 and carries a row), and for each prefix group 40 * (1,088 + color cache) + 4,096 and 3 per table entry.
+  (def test-budget-rules () -> i64 (!io)
+    (let* ((fixed (fx+ 65536 (fx* 32 448))) (out (fx* 256 192)) (lossy-s (lossy 640 480 40 30 0)) (vp8 (sub lossy-s 12 (len lossy-s)))
+           (raw (riff (cat (vp8x 16 640 480) (chunk "ALPH" (cat (bytes-byte 0) (noise 0 9 (u8-vec-make 307200 0)))) vp8)))
+           (lossy-work (fx+ (fx+ (fx* 64 out) (fx* 4 307200)) (fx* 32 (bytes-u32-at lossy-s 16)))))
+      (exact "tile images" (plain 4000 3000 (tiles 1 3 0 (tiles 0 4 0 (ll-head 4000 3000)))) 256
+             (fx+ (fx+ fixed (fx* 4 out)) (fxshl (fx+ (fx+ (fx+ 1052552 16000) (fx+ 2051 16000)) (fx+ (fx+ (fx* 500 375) (fx* 250 188)) (fx+ 4106 128))) 2))
+             (fx+ (fx+ 96000000 (fx* 64 out)) (fx* 3 47616)))
+      (exact "prefix groups" (grouped 4000 3000 9) 256
+             (fx+ (fx+ fixed (fx* 4 out)) (fxshl (fx+ (fx+ (fx+ 1052552 16000) (fx+ 2051 16000)) (fx+ (fx+ (fx* 500 375) 2053) 1280)) 2))
+             (fx+ (fx+ 96000000 (fx* 64 out)) (fx* 11 47616)))
+      (exact "prefix tables" (riff (chunk "VP8L" (stream "" 0 300 200 2 5 (ll-head 300 200)))) 30
+             (fx+ (fx+ 65536 (fx+ (fx* 32 50) 2400)) (fxshl (fx+ (fx+ 60000 (fx+ 2051 1200)) (fx+ 128 1024)) 2))
+             (fx+ (fx+ 480000 (fx* 16 2400)) (fx+ 47616 3072)))
+      (exact "lossy" lossy-s 256 (fx+ (fx+ fixed (fx* 4 out)) (fx* 1536 40)) lossy-work)
+      (let ((slow-work (fx+ lossy-work (fx* 480 (tokens-len lossy-s)))) (la (alpha-colour 640 480)) (vf (sub (slow-tokens lossy-s) 12 (len lossy-s))))
+        (charged "tokens for the slow bit reader" (slow-tokens lossy-s) 1048576 slow-work)
+        ;; The tables of the alpha plane and the slow bytes do not share their units.
+        (charged "alpha tables and slow tokens" (riff (cat (vp8x 16 640 480) la vf)) 4194304 (fx+ slow-work (fx+ 47616 (fx* 4 307200))))
+        ;; A picture that fits as a whole pays for its bytes, too.
+        (refused (slow-tokens lossy-s) (limits 16777216 (fx- (fx* 480 (tokens-len lossy-s)) 1)) "tile: work budget exceeded" "slow tokens of a small picture"))
+      (let ((s (unwrap (vp8e/webp-encode-vp8-u8 (u8-vec-copy-str (u8-vec-make 9216 0) 0 (noise 0 77 (u8-vec-make 9216 0))) 64 48 3 100) "encode noise")))
+        (refused s (limits 16777216 (fx- (fx* 32 (bytes-u32-at s 16)) 1)) "tile: work budget exceeded" "bytes of a small picture")
+        (check (equal (err-of (thumb s 32 (limits 16777216 (fx+ 400000 (fx* 32 (bytes-u32-at s 16)))))) "ok") "a small picture that pays for its bytes"))
+      (test-partitions)
+      (exact "raw alpha" raw 256 (fx+ (fx+ fixed (fx* 5 out)) (fx* 1536 40)) (fx+ lossy-work (fx* 4 307200)))
+      (exact "lossless alpha" (riff (cat (vp8x 16 640 480) (alpha-colour 640 480) vp8)) 256
+             (fx+ (fx+ fixed (fx* 5 out)) (fxshl (fx+ 307200 (fx+ 2051 (fx+ 2560 128))) 2)) (fx+ lossy-work (fx+ 47616 (fx* 4 307200)))))))

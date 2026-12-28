@@ -1,0 +1,82 @@
+;;; tests/media/w5_camera/cases_b_mods/resize_bands_core.aln -- Area resize, intermediate admission, and band invariance checks.
+
+(module w5_camera.cases_b_mods.resize_bands_core
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_yuv :as myuv)
+  (import media_lut :as mlut)
+  (import media_resize :as mres)
+  (import media_pipeline :as mp)
+  (import media_par :as mpar)
+  (import w5_camera.common :as h)
+  (import w5_camera.cases_a :as a)
+  (import w5_camera.cases_b_mods.resize_bands_guards :as rbg)
+  (export test-resize-and-bands)
+
+  ;; Runs area resize, oversized intermediate rejection, band invariance, rgb8 preservation, and totality guard checks.
+  (def test-resize-and-bands ((errs (list str))) -> (list str)
+    (let* ((fl (mf/frame-default-limits))
+           (pl (mf/pipeline-default-limits))
+           ;; 1) Area 32768x1 half-black/half-white -> 1x1 must equal 128 (round(127.5) = 128)
+           (bw (a/fill-half-bw! (u8-vec-make 32768 0) 0))
+           (e0
+            (match (mf/frame-make-packed 32768 1 'gray8 bw (mf/frame-limits 65536 16 65536 65536))
+              ((res/Err _) (h/chk nil "area-32k-src" errs))
+              ((res/Ok fbw)
+               (match (mres/resize-frame fbw 1 1 (mres/ResizeArea) (mf/frame-limits 65536 16 65536 65536) pl)
+                 ((res/Err _) (h/chk nil "area-32k-run" errs))
+                 ((res/Ok out)
+                  (h/chk (fx= (u8-vec-ref (mf/frame-buffer out 0) 0) 128) "area-32k-half-bw-128" errs))))))
+           ;; 2) Oversized intermediate behind small valid output: 1024x100000 -> 1024x1 gray8
+           ;;    band_h_elems = 100000 * 1024 * 1 = 102,400,000 -> 4*elems = 409.6 MiB > 256 MiB!
+           (e1 (h/chk (h/err-eq? (mres/resize-admit 1024 100000 1024 1 1 (mres/ResizeArea) 1 nil
+                                                (mf/frame-limits 1048576 1048576 1073741824 8589934592)
+                                                pl (mf/pipelinelimits-max-work pl))
+                             "media: resize intermediate exceeds 256 MiB single-vector limit")
+                    "resize-oversized-intermediate-reject" e0))
+           ;; 3) Band invariance across B=1, 2, 7, 16, serial media_pipeline, and parallel media_par
+           ;;    on 160x130 NV21 with full G5-style pipeline (OrderGradeThenResize AND OrderResizeThenGrade)
+           (ybuf (h/synth-u8 (fx* 160 130) 99))
+           (vubuf (h/synth-u8 (fx* 160 65) 101))
+           (e2
+            (match (mf/frame-make 160 130 'nv21 (h/u8v2 ybuf vubuf)
+                                  (vec (mf/plane-make 0 0 160 1 160 130 1)
+                                       (mf/plane-make 1 0 160 2 80 65 2)) fl)
+              ((res/Err _) (h/chk nil "band-nv21-src" e1))
+              ((res/Ok fnv)
+               (let* ((st-wf (match (mp/preset-stages "warm-film" 77) ((res/Ok s) s) ((res/Err _) nil)))
+                      (sp-gtr (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                            (res/Some (mlut/lut-g5-reference-33)) st-wf
+                                            (mp/DoResize 97 127 (mres/ResizeArea))))
+                      (sp-rtg (mp/pipe-spec (mp/OrderResizeThenGrade) (myuv/YuvLibyuvBt601)
+                                            (res/Some (mlut/lut-g5-reference-33)) st-wf
+                                            (mp/DoResize 97 127 (mres/ResizeBilinear))))
+                      (r1 (mp/pipeline-run-bands fnv sp-gtr 1 fl pl))
+                      (r2 (mp/pipeline-run-bands fnv sp-gtr 2 fl pl))
+                      (r7 (mp/pipeline-run-bands fnv sp-gtr 7 fl pl))
+                      (r16 (mp/pipeline-run-bands fnv sp-gtr 16 fl pl))
+                      (rp (mpar/par-run-bands fnv sp-gtr 16 fl pl))
+                      (rp0 (mpar/par-run-bands fnv sp-gtr 0 fl pl))
+                      (rp126 (mpar/par-run-bands fnv sp-gtr 126 fl pl))
+                      (rp127 (mpar/par-run-bands fnv sp-gtr 127 fl pl))
+                      (rp-over (mpar/par-run-bands fnv (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601) (res/None) nil (mp/DoResize 4 5 (mres/ResizeArea))) 6 fl pl))
+                      (rtg1 (mp/pipeline-run-bands fnv sp-rtg 1 fl pl))
+                      (rtgp (mpar/par-run-bands fnv sp-rtg 7 fl pl)))
+                 (match r1
+                   ((res/Err msg) (h/chk nil (cat "band-r1-err:" msg) e1))
+                   ((res/Ok f1)
+                    (let ((ok-all
+                           (and (match r2 ((res/Ok f2) (mf/frame-equal? f1 f2)) ((res/Err _) nil))
+                                (match r7 ((res/Ok f7) (mf/frame-equal? f1 f7)) ((res/Err _) nil))
+                                (match r16 ((res/Ok f16) (mf/frame-equal? f1 f16)) ((res/Err _) nil))
+                                (match rp ((res/Ok fp) (mf/frame-equal? f1 fp)) ((res/Err _) nil))
+                                (match rp126 ((res/Ok f126) (mf/frame-equal? f1 f126)) ((res/Err _) nil))
+                                (h/err-eq? rp0 "media: invalid parallel band count")
+                                (h/err-eq? rp127 "media: invalid parallel band count")
+                                (h/err-eq? rp-over "media: invalid parallel band count")
+                                (match rtg1
+                                  ((res/Ok g1)
+                                   (match rtgp ((res/Ok gp) (mf/frame-equal? g1 gp)) ((res/Err _) nil)))
+                                  ((res/Err _) nil)))))
+                      (h/chk ok-all "band-invariance-and-par-bounds" e1)))))))))
+      (rbg/test-rgb8-and-totality e2 fl pl))))

@@ -1,0 +1,30 @@
+;;; tests/media/wasm_parity/jpeg_mods/isolation.aln -- Unstripped decode-only Wasm32 symbol isolation check for JPEG.
+
+(module wasm_parity.jpeg_mods.isolation
+  (import sh :as sh)
+  (import str :as s)
+  (export run-jpeg-dec-isolation-check)
+
+  ;; Verifies unstripped decode-only Wasm32 modules (jpeg_decode, media_decode) contain 0 jpeg_enc / jpeg_fdct symbols,
+  ;; while unstripped jpeg_encode positively contains them (proving the name-section check is non-vacuous).
+  (def run-jpeg-dec-isolation-check ((tmp str)) -> i64 (!io !fs-ro)
+    (let* ((rd (lambda ((nm str)) (let ((p (sh/path-join tmp nm))) (if (sh/file-p p) (read-file p) ""))))
+           (b-dec (rd "p_jpeg_decode_wasm32-web_simd.wasm"))
+           (b-md (rd "p_media_decode_wasm32-web_simd.wasm"))
+           (b-enc (rd "p_jpeg_encode_wasm32-web_simd.wasm"))
+           (has-enc? (lambda ((b str))
+                       (or (s/contains b "jpeg_enc") (s/contains b "jpeg_fdct")
+                           (s/contains b "jpeg-enc") (s/contains b "fdct-islow")
+                           (s/contains b "jpeg_enc_geom")))))
+      (cond
+        ((or (fx= (len b-dec) 0) (fx= (len b-md) 0) (fx= (len b-enc) 0))
+         (progn (print "[FAIL] wasm32 decode-only isolation check: missing unstripped wasm probe artifact") 1))
+        ((not (and (s/contains b-dec "jpeg-decode") (s/contains b-enc "jpeg-encode")))
+         (progn (print "[FAIL] wasm32 decode-only isolation check: unstripped name section missing expected symbols") 1))
+        ((not (has-enc? b-enc))
+         (progn (print "[FAIL] wasm32 decode-only isolation check: encoder witness did not contain jpeg_enc/jpeg_fdct symbols") 1))
+        ((has-enc? b-dec)
+         (progn (print "[FAIL] wasm32 decode-only isolation check: jpeg_decode wasm leaked jpeg_enc/jpeg_fdct symbols") 1))
+        ((has-enc? b-md)
+         (progn (print "[FAIL] wasm32 decode-only isolation check: media_decode wasm leaked jpeg_enc/jpeg_fdct symbols") 1))
+        (t (progn (print "[PASS] wasm32 unstripped decode-only symbol isolation: 0 jpeg_enc/jpeg_fdct symbols in jpeg_decode & media_decode") 0))))))
