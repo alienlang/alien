@@ -7,7 +7,11 @@
 
 (module dwarf_reader
   (import str :as s)
-  (export Image load-image image-syms Mark mark-value mark-size dwarf-new Dwarf const-of addrs-of tls-of size-of field-of scalar-of)
+  (export Image load-image image-syms Mark mark-value mark-size dwarf-new Dwarf const-of
+          addrs-of tls-of size-of field-of scalar-of ;; For readers of whole types and
+          prototypes: a unit, its entries by file offset, their attributes. Unit unit-base
+          root-type Die die-at die-tag die-kids die-next past-kids num with? ref die-name bare
+          dims type-size)
 
   ;; Named byte ranges of one image and its symbol table, without the names that several private symbols share.
   (struct Image (bytes str) (sects (map str (pair i64 i64))) (syms (map str Mark)))

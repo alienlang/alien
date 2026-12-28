@@ -1,0 +1,18 @@
+;;; Writes module w50_c for the runtime that w3b_leaves.aln describes.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers bind_runtime.aln <linked runtime>
+;;;        <macro list> <compile target> <output file>
+
+(import str :as s)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+(import cuda_leaves.w50_pure_drivers.c_bindings :as b)
+(import cuda_leaves.w50_pure_drivers.w3b_leaves :as names)
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((av (cdr (sys-argv))))
+    (write-file (nth 3 av)
+      (b/runtime-source (d/dwarf-new (d/load-image (nth 0 av)))
+                        (m/read-macros (s/split-lines (read-file (nth 1 av))) (map)) (nth 2 av)
+                        (names/w3b-structs) (names/w3b-constants) (names/w3b-functions)))
+    0))

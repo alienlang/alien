@@ -1,0 +1,49 @@
+;;; What the cuBLASLt drivers use, by name: the 84 leaves of the cuBLAS, cuBLASLt, FP8 and FP4 modules, with b for a byte
+;;; slice and i for an int64_t, and the structs, constants and static functions of the runtime.
+
+(module cuda_leaves.w50_pure_drivers.w3b_leaves
+  (export w3b-leaves w3b-structs w3b-constants w3b-functions)
+
+  ;; Name and parameters of each leaf.
+  (def w3b-leaves () -> (list any)
+    '(("cb_as_stream_ws_find" "bii") ("cb_as_slots_overlap" "bb") ("cb_as_plan_op" "bbb") ("lt_as_ep_info" "i")
+      ("lt_as_parse_epilogue" "b") ("lt_as_parse_tune_min_hits" "b") ("lt_as_parse_budget_ns" "b")
+      ("lt_as_parse_scratch_cap" "b") ("lt_as_cold_buckets_off" "b") ("lt_as_sm_ge_100" "b") ("lt_as_confirm_reserve_ns" "i")
+      ("lt_as_parse_handle_off" "bb") ("lt_as_resolve_view_off" "bib") ("lt_as_dev_overlap" "iiii")
+      ("lt_as_exec_validate" "bbb") ("lt_as_desc_geom" "bb") ("lt_as_transpose_bytes" "b") ("lt_as_tmp_bytes_checked" "ii")
+      ("lt_as_cgraph_scratch_layout" "bib") ("lt_as_silu_plan" "bib") ("lt_as_f16_acc_plan" "bbib") ("lt_as_select_plan" "bib")
+      ("lt_as_plain_tune_cfg" "iiiib") ("lt_as_plain_budget_ns" "i") ("lt_as_fp32_reduce_splits" "iii")
+      ("lt_as_median_u32" "bi") ("lt_as_m_bucket" "i") ("lt_as_key_eq" "bb") ("lt_as_cache_lookup" "bbb")
+      ("lt_as_merge_heuristics" "bbb") ("lt_as_bucket_sibling" "bb") ("lt_as_family_find" "bb") ("lt_as_family_warm_m" "iii")
+      ("lt_as_tbkt_of" "i") ("lt_as_tbkt_remove" "bi") ("lt_as_tbkt_push" "biii") ("lt_as_tbkt_pick_gid" "bbii")
+      ("lt_as_scratch_grow_cap" "ii") ("lt_as_spare_target" "bii") ("lt_as_slot_fits" "iiiii") ("lt_as_pack_key" "b")
+      ("lt_as_find_entry" "bbbi") ("lt_as_touch_sibling" "bbi") ("lt_as_touch_family" "bbi") ("lt_as_family_next" "bbi")
+      ("lt_as_family_commit" "bibi") ("lt_as_pending_layout" "bbiib") ("lt_as_scratch_slots" "biibb")
+      ("lt_as_append_heuristics" "biibib") ("lt_as_cache_fallback" "bbii") ("lt_as_plain_action" "bii")
+      ("lt_as_plain_search" "bbib") ("lt_as_trial_plan" "bibbb") ("lt_as_trial_step" "bi") ("lt_as_query_count" "ii")
+      ("lt_as_matmul_retry" "iiii") ("lt_as_tune_now" "iiiii") ("lt_as_wire_tokens" "bi") ("lt_as_wire_token" "bbi")
+      ("fp8_as_dtype_info" "i") ("fp8_as_epi_info" "i") ("fp8_as_qgemm_valid" "iii") ("fp8_as_scratch_cap" "i")
+      ("fp8_as_find_u64" "biii") ("fp8_as_cache_lookup" "bbb") ("fp8_as_aux_grid" "bb") ("fp8_as_post_desc_flags" "biii")
+      ("fp8_as_post_args" "biib") ("fp8_as_plan_gemm" "bb") ("fp8_as_tune_plan" "iiiib") ("fp8_as_topk_insert" "biii")
+      ("fp8_as_top4_ensure" "bii") ("fp8_as_median3_u32" "iii") ("fp8_as_sort4_u32" "b") ("fp4_as_verb_id" "bi")
+      ("fp4_as_parse_mode" "b") ("fp4_as_cache_lookup" "bbb") ("fp4_as_tune_cfg" "iiiib") ("fp4_as_top4_insert" "biii")
+      ("fp4_as_top4_ensure" "bii") ("fp4_as_median3_u32" "iii") ("fp4_as_plan_op" "bbb") ("fp4_as_kernel_args" "iibb")
+      ("fp4_as_kernel_launch" "bbbib")))
+
+  ;; Structs of the runtime, each with those inside it.
+  (def w3b-structs () -> (list str)
+    '("RtState" "struct RtCublasLt" "RtFp8LtEngine" "RtFp8Trial" "RtFp8TunePlan" "RtLtCacheMeta" "RtLtPlainCfg" "RtLtSelReq"
+      "RtLtSelPlan"
+      "RtLtCgScratch" "RtLtExecReq" "RtLtExecOut" "RtFp4ArgsDesc" "RtFp4SlotDesc" "RtFp4PlanDesc" "RtCbArgsDesc" "RtCbPlanDesc"))
+
+  ;; Enumerators and integer macros of the runtime.
+  (def w3b-constants () -> (list str)
+    '("DT_BF16" "DT_F16" "DT_F32" "DT_U8" "RT_FP8_LT_TUNE_BUDGET_NS" "RT_LT_BGRADA" "RT_LT_BGRADB" "RT_LT_BIAS" "RT_LT_DGELU_BGRAD"
+      "RT_LT_NONE" "RT_LT_PLAIN_MAX_BUDGET_NS" "RT_LT_SILU_BIAS" "RT_LT_TUNE_SETTLED"))
+
+  ;; Static functions of the runtime.
+  (def w3b-functions () -> (list str)
+    '("rt_fp8_duel" "rt_fp8_search" "rt_fp8_tune_entry" "rt_lt_search_plain" "rt_lt_tune_plain" "rt_lt_monotonic_ns"
+      "rt_lt_plain_lookup"
+      "rt_lt_cache_lookup" "rt_lt_merge_heuristics" "rt_lt_m_bucket" "rt_lt_tbkt_push" "rt_lt_parse_epilogue_ex" "rt_fp4_pack_slot"
+      "rt_lt_f16_acc_try")))

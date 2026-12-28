@@ -1,0 +1,194 @@
+;;; A strict stand-in for the CUDA and cuBLASLt calls of the tuners, with a planned time for each algorithm and a clock that
+;;; can be simulated. Every device address and handle it gives out has the ARM64 tag 0xb4 in its top byte, so code that reads
+;;; one as signed or uses one as a host pointer fails. Each callback checks the handles it gets back; a wrong one ends the
+;;; driver with status 97.
+
+(module cuda_leaves.w50_pure_drivers.lt_mock
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (export tag ref set! single near? reset! times! duel! heuristics! sample-ids sample-reps simulate! session!
+          expect-operands!
+          event-start event-stop stream workspace scratch-buffer t0)
+
+  (extern-c c-clock "clock_gettime" ((id i32) (ts c-ptr)) -> i32)
+
+  ;; Device address or handle number n.
+  (def tag ((n i64)) -> int (+ 12970366926827028480 n))
+  ;; The event that starts a timed window.
+  (def event-start () -> int (tag 257))
+  ;; The event that ends it.
+  (def event-stop () -> int (tag 258))
+  ;; The stream of the session.
+  (def stream () -> int (tag 513))
+  ;; Its cuBLASLt workspace.
+  (def workspace () -> int (tag 8192))
+  ;; What an allocation returns.
+  (def scratch-buffer () -> int (tag 16384))
+  ;; The cuBLASLt handle.
+  (def- library () -> int (tag 514))
+  ;; When a simulated clock starts, in nanoseconds.
+  (def t0 () -> i64 10000000000)
+
+  ;; Names of the counters and settings, which live in the tallies of driver_state.als so that callbacks reach them. Times
+  ;; are float bits. tables is a block with ms[16], duel-ms[16], ids[512] and reps[512], and heuristics the driver's list.
+  (def- slot-of ((name any)) -> i64
+    (index name '(tables heuristics timed warmups syncs in-window window-reps last-id fail-id fail-seq fail-status poison-seq
+                  over-seq over-ms
+                  duel-after drift n-heuristics clock-per-launch jump-seq jump-ns warmup-jump-at warmup-jump-ns sync-jump-ns
+                  clock-on clock-fails
+                  clock want-a want-b want-d) 0))
+
+  ;; Position of name in xs.
+  (def- index ((name any) (xs (list any)) (i i64)) -> i64
+    (cond ((null xs) (error (cat "lt_mock: no counter " (str name)))) ((eq (car xs) name) i) (t (index name (cdr xs) (fx+ i 1)))))
+
+  ;; (ref name): a counter.
+  (defmacro ref (name) `(k/tally ,(slot-of name)))
+
+  ;; (set! name v ...): stores values in counters.
+  (defmacro set! (&rest xs) (cons 'progn (stores xs)))
+
+  ;; The stores of set!.
+  (def- stores ((xs (list any))) -> (list any)
+    (if (null xs) nil (cons (list 'k/tally! (slot-of (car xs)) (nth 1 xs)) (stores (cdr (cdr xs))))))
+
+  ;; x rounded to a float.
+  (def single ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; Whether two floats differ by less than the float tol.
+  (def near? ((a f64) (b f64) (tol f64)) -> bool (f64< (k/magnitude (single (f64- a (single b)))) (single tol)))
+
+  ;; Clears the mock: no sample fails, jumps or is replaced, and the clock is the real one.
+  (def reset! () -> i64 !ffi
+    (k/fill-byte! (ref tables) 0 4224)
+    (set! timed 0 warmups 0 syncs 0 in-window 0 window-reps 0 last-id 0 fail-id -1 fail-seq -1 fail-status 15 poison-seq -1 over-seq
+          -1 over-ms 0
+          duel-after 9999 drift 0 n-heuristics 0 clock-per-launch 0 jump-seq -1 jump-ns 0 warmup-jump-at -1 warmup-jump-ns 0
+          sync-jump-ns 0
+          clock-on 0 clock-fails 0 clock 0)
+    0)
+
+  ;; Stores the floats ms from element i of the tables on.
+  (def- store-ms! ((i i64) (ms (list f64))) -> i64 !ffi
+    (if (null ms) 0 (progn (k/f32! (ref tables) i (car ms)) (store-ms! (fx+ i 1) (cdr ms)))))
+
+  ;; Resets the mock and plans a time in milliseconds for each algorithm.
+  (def times! ((ms (list f64))) -> i64 !ffi (progn (reset!) (store-ms! 0 ms)))
+
+  ;; Plans other times from sample number n on.
+  (def duel! ((n i64) (ms (list f64))) -> i64 !ffi (progn (set! duel-after n) (store-ms! 16 ms)))
+
+  ;; The heuristics that the driver reports: (algorithm . workspace bytes).
+  (def heuristics! ((xs (list any))) -> i64 !ffi (progn (set! n-heuristics (len xs)) (store-heuristics! 0 xs)))
+
+  ;; Stores them from number i on.
+  (def- store-heuristics! ((i i64) (xs (list any))) -> i64 !ffi
+    (if (null xs) 0
+      (progn
+        (c/fill! (k/fill-byte! (+ (ref heuristics) (fx* i (c/size "RtLtHeuristic"))) 0 (c/size "RtLtHeuristic")) "RtLtHeuristic"
+                 "algo.data[0]" (car (car xs)) "workspace_size" (cdr (car xs)))
+        (store-heuristics! (fx+ i 1) (cdr xs)))))
+
+  ;; The values of table words i to n - 1.
+  (def- table-words ((i i64) (n i64)) -> (list i64) !ffi
+    (if (fx>= i n) nil (cons (k/i32-at (ref tables) i) (table-words (fx+ i 1) n))))
+  ;; Algorithms of samples i to n - 1.
+  (def sample-ids ((i i64) (n i64)) -> (list i64) !ffi (table-words (fx+ 32 i) (fx+ 32 n)))
+  ;; Launches in each of those samples.
+  (def sample-reps ((i i64) (n i64)) -> (list i64) !ffi (table-words (fx+ 544 i) (fx+ 544 n)))
+
+  ;; Starts the simulated clock at t0.
+  (def simulate! () -> i64 !ffi (progn (set! clock-on 1 clock (t0)) 0))
+
+  ;; The planned time of algorithm id for the next sample.
+  (def- planned-ms ((id i64)) -> f64 !ffi
+    (let ((duel (ffi-read-f32 (ref tables) (fx* 4 (fx+ 16 id)))))
+      (if (and (>= (ref timed) (ref duel-after)) (f64< 0.0 duel)) duel (ffi-read-f32 (ref tables) (fx* 4 id)))))
+
+  ;; clock_gettime of the runtime.
+  (def- on-clock ((id i64) (ts int)) -> i64 !ffi
+    (cond
+      ((= (ref clock-fails) 1) -1)
+      ((= (ref clock-on) 0) (c-clock id ts))
+      (t (ffi-write-i64 ts 0 (/ (ref clock) 1000000000)) (ffi-write-i64 ts 8 (mod (ref clock) 1000000000)) 0)))
+  (export-c "w50_clock_gettime" on-clock ((id i32) (ts c-ptr)) -> i32)
+
+  ;; Opens a window at the start event and closes it at the stop event.
+  (def- on-record ((ev int) (s int)) -> i64 !ffi
+    (k/hook-chk! "recorded event and stream" (and (or (= ev (event-start)) (= ev (event-stop))) (= s (stream))))
+    (if (= ev (event-start)) (set! in-window 1 window-reps 0) (set! in-window 0))
+    0)
+
+  ;; Waits for the stop event.
+  (def- on-event-sync ((ev int)) -> i64 !ffi (progn (k/hook-chk! "synchronized event" (= ev (event-stop))) 0))
+
+  ;; Drains the stream, which can take until a planned time.
+  (def- on-stream-sync ((s int)) -> i64 !ffi
+    (k/hook-chk! "synchronized stream" (= s (stream)))
+    (set! syncs (+ (ref syncs) 1))
+    (if (= (ref sync-jump-ns) 0) nil (set! clock (ref sync-jump-ns)))
+    0)
+
+  ;; Queries an event. The session is lost before a planned sample.
+  (def- on-query ((ev int)) -> i64 !ffi
+    (k/hook-chk! "queried event" (or (= ev (event-start)) (= ev (event-stop))))
+    (if (= ev (event-start)) (set! in-window 0) nil)
+    (if (= (ref poison-seq) (ref timed)) 700 0))
+
+  ;; Reports the planned time of the window, and notes its algorithm and number of launches.
+  (def- on-elapsed ((ms int) (start int) (stop int)) -> i64 !ffi
+    (k/hook-chk! "timed events" (and (= start (event-start)) (= stop (event-stop))))
+    (let* ((n (k/low32 (ref timed))) (id (k/low32 (ref last-id))) (reps (k/low32 (ref window-reps)))
+           (f (lambda ((i i64)) -> f64 (f64 i)))
+           (base (planned-ms id)) (one (single (f64+ base (single (f64* (f32-bits->f64 (k/low32 (ref drift))) (f n)))))))
+      (if (fx< n 512)
+        (progn (ffi-write-i32 (ref tables) (fx+ 128 (fx* 4 n)) id) (ffi-write-i32 (ref tables) (fx+ 2176 (fx* 4 n)) reps)) nil)
+      (set! timed (fx+ n 1))
+      (if (= (ref jump-seq) n) (set! clock (ref jump-ns)) nil)
+      (if (= (ref over-seq) n) (ffi-write-i32 ms 0 (k/low32 (ref over-ms)))
+          (ffi-write-f32 ms 0 (single (f64* one (f (if (fx= reps 0) 1 reps))))))
+      0))
+
+  ;; Allocates the temporary output.
+  (def- on-alloc ((p int) (_n int)) -> i64 !ffi (progn (ffi-write-u64 p 0 (scratch-buffer)) 0))
+  ;; Frees it.
+  (def- on-free ((p int)) -> i64 !ffi (progn (k/hook-chk! "freed buffer" (= p (scratch-buffer))) 0))
+
+  ;; One product. It can fail for an algorithm or in one timed sample, and moves a simulated clock.
+  (def- on-matmul ((h int) (_op int) (_alpha int) (a int) (_la int) (b int) (_lb int) (_beta int) (_c int) (_lc int) (d int)
+                   (_ld int) (algo int)
+                   (ws int) (n int) (s int)) -> int !ffi
+    (k/hook-chk! "product handles" (and (= h (library)) (= s (stream)) (or (= ws (workspace)) (and (= n 0) (= ws 0)))))
+    (k/hook-chk! "product operands" (and (= a (tag (k/low32 (ref want-a)))) (= b (tag (k/low32 (ref want-b))))
+                                         (= d (tag (k/low32 (ref want-d))))))
+    (let* ((id (k/low32 (ffi-read-u64 algo 0))) (timed (= (ref in-window) 1)) (ms (planned-ms id)))
+      (set! last-id id)
+      (if timed (set! window-reps (+ (ref window-reps) 1)) (set! warmups (+ (ref warmups) 1)))
+      (if (and (= (ref clock-per-launch) 1) (f64< 0.0 ms)) (set! clock (+ (ref clock) (f64->int (f64+ (f64* ms 1000000.0) 0.5))))
+          nil)
+      (if (and (not timed) (= (ref warmup-jump-at) (ref warmups))) (set! clock (ref warmup-jump-ns)) nil)
+      (let ((this (and timed (= (ref fail-seq) (ref timed)))))
+        (if this (set! fail-seq -1) nil)
+        (if (or this (= (ref fail-id) id)) (ref fail-status) 0))))
+
+  ;; Reports the planned heuristics, at most cap of them.
+  (def- on-heuristic ((h int) (_op int) (_a int) (_b int) (_c int) (_d int) (_pref int) (cap i64) (out int) (n int)) -> i64 !ffi
+    (k/hook-chk! "heuristic handle" (= h (library)))
+    (let ((m (let ((m (k/low32 (ref n-heuristics)))) (if (fx< m cap) m cap))))
+      (k/copy! out (ref heuristics) (fx* m (c/size "RtLtHeuristic")))
+      (ffi-write-i32 n 0 m)
+      0))
+
+  ;; Numbers of the operand addresses that every product must get.
+  (def expect-operands! ((a i64) (b i64) (d i64)) -> i64 !ffi (progn (set! want-a a want-b b want-d d) 0))
+
+  ;; Makes the tables in the current scope and returns (session . cuBLASLt state) with every callback in place.
+  (def session! () -> (pair int int) !ffi
+    (set! tables (k/zbuf 4224) heuristics (k/zbuf (fx* 16 (c/size "RtLtHeuristic"))))
+    (reset!)
+    (let* ((lt (c/hooks! (c/new "struct RtCublasLt" "handle" (library)) "struct RtCublasLt" "matmul" on-matmul "heuristic"
+                         on-heuristic "event_query" on-query))
+           (st (c/new "RtState" "cublaslt" lt "cu.stream" (stream) "cu.has_batch_events" 1)))
+      (c/hooks! st "RtState" "cu.cuEventRecord" on-record "cu.cuEventSynchronize" on-event-sync "cu.cuEventElapsedTime" on-elapsed
+                "cu.cuStreamSynchronize" on-stream-sync "cu.cuMemAlloc_v2" on-alloc "cu.cuMemFree_v2" on-free)
+      (cons st lt))))

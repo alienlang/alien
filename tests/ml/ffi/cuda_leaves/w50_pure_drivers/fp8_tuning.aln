@@ -1,0 +1,182 @@
+;;; The FP8 tuner of rt_cublaslt_fp8.h against planned times: the order of a duel, the hurdles a candidate must clear, and
+;;; what stays when time or the driver fails.
+
+(module cuda_leaves.w50_pure_drivers.fp8_tuning
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w50_pure_drivers.lt_mock :as m)
+  (import w50_leaves :as l)
+  (import w50_c :as rt)
+  (export check-fp8-tuning)
+
+  (extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+
+  ;; The session, the engine, a cache entry, a trial, and the tuning plans of a 4096 and an 8192 cube.
+  (struct Fp8 (st int) (eng int) (hit int) (trial int) (small int) (large int))
+
+  ;; A deadline that a real clock does not reach here.
+  (def- far () -> int !ffi (+ (rt/rt_lt_monotonic_ns) 60000000000))
+  ;; The end of the tuning budget on the simulated clock.
+  (def- budget-end () -> i64 (fx+ (m/t0) (c/enum "RT_FP8_LT_TUNE_BUDGET_NS")))
+
+  ;; The tuning plan of an n cube.
+  (def- cube-plan ((n i64)) -> int !ffi
+    (let ((p (c/new "RtFp8TunePlan"))) (k/chk! "cube can be tuned" (= (l/fp8_as_tune_plan n n n 14 p) 1)) p))
+
+  ;; A trial with six algorithms whose operands are tagged device addresses.
+  (def- setup () -> Fp8 !ffi
+    (let* ((st (car (m/session!))) (eng (c/new "RtFp8LtEngine" "ev_start" (m/event-start) "ev_stop" (m/event-stop) "has_hw_fp8" 1))
+           (hit (c/new "RtFp8CacheEntry"))
+           (trial (c/new "RtFp8Trial" "st" st "eng" eng "hit" hit "alpha" 1.0 "stream" (m/stream) "a" (m/tag 4096) "b" (m/tag 6144)
+                         "d" (m/scratch-buffer))))
+      (m/expect-operands! 4096 6144 16384)
+      (k/times (i 0 6) (c/put! (c/at trial "RtFp8Trial.hs" i) "RtLtHeuristic.algo.data[0]" i))
+      (make-fp8 st eng hit trial (cube-plan 4096) (cube-plan 8192))))
+
+  ;; Gain of algorithm i over base.
+  (def- duel ((f Fp8) (base i64) (i i64) (reps i64) (deadline int)) -> f64 !ffi (rt/rt_fp8_duel (fp8-trial f) base i reps deadline))
+
+  ;; Checks that a duel has no score.
+  (def- no-score! ((msg str) (f Fp8) (base i64) (i i64) (reps i64) (deadline int)) -> bool !ffi
+    (k/chk! msg (f64= (duel f base i reps deadline) 0.0)))
+
+  ;; Checks which of the first n algorithms a search picks.
+  (def- picks! ((msg str) (f Fp8) (plan int) (n i64) (want i64)) -> bool !ffi
+    (let ((got (rt/rt_fp8_search (fp8-trial f) plan n))) (k/chk! (cat msg ": " (str got)) (fx= got want))))
+
+  ;; Checks the numbers of warmups and timed samples.
+  (def- work! ((msg str) (warmups i64) (timed i64)) -> bool !ffi
+    (k/chk! (cat msg ", work done") (and (= (m/ref warmups) warmups) (= (m/ref timed) timed))))
+
+  ;; A duel runs A-B-B-A twice, so linear drift cancels, and trims one outlier. It has no score after a bad argument, a
+  ;; failed sample, a time that is no positive normal number, or its deadline.
+  (def- check-duels ((f Fp8)) -> bool !ffi
+    (m/times! '(10.0 10.0))
+    (m/set! drift (f64->f32-bits 2.5))
+    (k/chk! "drift cancels" (m/near? (duel f 0 1 6 (far)) 1.0 1.0e-5))
+    (work! "drift" 0 8)
+    (k/chk! "A-B-B-A order" (and (equal (m/sample-ids 0 8) '(0 1 1 0 0 1 1 0)) (equal (m/sample-reps 0 8) '(6 6 6 6 6 6 6 6))))
+    (m/times! '(10.0 9.0))
+    (m/set! over-seq 0 over-ms (f64->f32-bits 9999.0))
+    (k/chk! "outlier trimmed" (m/near? (duel f 0 1 4 (far)) (f64/ 10.0 9.0) 1.0e-5))
+    (k/each (r (list (list 0 0 (far)) (list 0 -3 (far)) (list -1 4 (far)) (list 0 4 0) (list 0 4 1)))
+      (no-score! (cat "bad duel " (str r)) f (nth 0 r) 1 (nth 1 r) (nth 2 r)))
+    (k/times (i 0 8) (m/times! '(10.0 8.0)) (m/set! fail-seq i) (no-score! "partial duel" f 0 1 2 (far)))
+    (k/each ((bits i64) (list 2143289344 2139095040 3212836864 0 1))
+      (m/times! '(10.0 8.0))
+      (m/set! over-seq 3 over-ms bits)
+      (no-score! (cat "time with bits " (str bits)) f 0 1 24 (far)))
+    (m/times! '(2.5e38 2.5e38))
+    (k/chk! "sums past the float range" (m/near? (duel f 0 1 1 (far)) 1.0 1.0e-5)))
+
+  ;; Checks which algorithm a search picks for a small shape with times ms, and duel times from sample number at on. A small
+  ;; shape is warmed up first.
+  (def- small-search! ((f Fp8) (ms (list f64)) (at i64) (duel (list f64)) (want i64)) -> bool !ffi
+    (m/times! ms)
+    (m/duel! at duel)
+    (picks! (cat "small search " (str ms)) f (fp8-small f) (len ms) want)
+    (k/chk! "small shape prewarms" (and (= (m/ref syncs) 1) (>= (m/ref warmups) 10))))
+
+  ;; The same for a large shape, with the number of samples that show who took part in a duel.
+  (def- large-search! ((f Fp8) (ms (list f64)) (at i64) (duel (list f64)) (want i64) (samples i64)) -> bool !ffi
+    (m/times! ms)
+    (m/duel! at duel)
+    (picks! (cat "large search " (str ms)) f (fp8-large f) (len ms) want)
+    (k/chk! "large shape samples" (= (m/ref timed) samples)))
+
+  ;; A small shape needs a gain of 1.002 and a large one 1.003. A failed baseline leaves the best of the others.
+  (def- check-searches ((f Fp8)) -> bool !ffi
+    (small-search! f '(10.0 9.985 10.0) 9999 nil 0)
+    (small-search! f '(10.0 9.975) 9999 nil 1)
+    (small-search! f '(10.0 9.95 9.95) 9999 nil 1)
+    (small-search! f '(10.0 9.5 9.6) 3 '(10.0 9.5 9.0) 2)
+    (large-search! f '(10.0 9.975) 9999 nil 0 10)
+    (large-search! f '(10.0 10.04 9.976) 9999 nil 0 11)
+    (large-search! f '(10.0 10.01) 2 '(10.0 9.90) 1 10)
+    (m/times! '(0.0 10.0 9.0))
+    (m/set! fail-id 0)
+    (picks! "failed baseline" f (fp8-large f) 3 2)
+    (m/reset!)
+    (m/set! fail-seq 0 fail-id 0)
+    (picks! "all failed" f (fp8-large f) 1 -1))
+
+  ;; Restarts the simulated clock with these times.
+  (def- simulate! ((ms (list f64))) -> i64 !ffi (progn (m/times! ms) (m/simulate!)))
+
+  ;; At the exact end of the budget a search stops at once. It returns the first algorithm only after a timed sample of it.
+  (def- check-search-deadlines ((f Fp8)) -> bool !ffi
+    (let ((large (fp8-large f)))
+      (k/chk! "tuning budget" (= (c/enum "RT_FP8_LT_TUNE_BUDGET_NS") 750000000))
+      (simulate! '(10.0 5.0))
+      (m/set! sync-jump-ns (budget-end))
+      (picks! "expired in the prewarm sync" f large 3 -1)
+      (work! "expired in the prewarm sync" 4 0)
+      (k/each ((n i64) '(1 5))
+        (simulate! '(10.0 5.0))
+        (m/set! warmup-jump-at n warmup-jump-ns (budget-end))
+        (picks! "expired in a warmup" f large 3 -1)
+        (work! "expired in a warmup" n 0))
+      (simulate! '(10.0 5.0))
+      (m/set! jump-seq 0 jump-ns (budget-end))
+      (picks! "expired after one sample" f large 3 0)
+      (k/chk! "one sample" (= (m/ref timed) 1))
+      (m/reset!)
+      (m/set! clock-fails 1)
+      (picks! "clock failure" f large 3 -1)
+      (work! "clock failure" 0 0)
+      (simulate! '(10.0 10.05))
+      (m/duel! 2 '(10.0 9.0))
+      (picks! "candidate 1.005 times slower" f large 2 0)
+      (k/chk! "it does not duel" (= (m/ref timed) 2))))
+
+  ;; The last sample of a duel must end before the deadline. Subnormal times and a gain past the float range have no score.
+  (def- check-duel-limits ((f Fp8)) -> bool !ffi
+    (let ((end (fx+ (m/t0) 100000000)))
+      (simulate! '(10.0 8.0))
+      (m/set! jump-seq 7 jump-ns end)
+      (no-score! "late last sample" f 0 1 4 end)
+      (k/chk! "all eight samples ran" (= (m/ref timed) 8))
+      (k/each ((bits i64) '(1 4194304))
+        (simulate! '(10.0 8.0))
+        (m/set! over-seq 0 over-ms bits)
+        (no-score! "subnormal time" f 0 1 1 (budget-end)))
+      (simulate! (list (f32-bits->f64 2139095039) (f32-bits->f64 8388608)))
+      (no-score! "gain past the float range" f 0 1 1 (budget-end))))
+
+  ;; Tunes a cached entry with algorithm 0 and 128 bytes of workspace, which must stay as it is.
+  (def- incumbent-stays! ((msg str) (f Fp8)) -> bool !ffi
+    (let ((hit (k/fill-byte! (fp8-hit f) 0 (c/size "RtFp8CacheEntry"))))
+      (c/fill! hit "RtFp8CacheEntry" "key.m" 8192 "key.n" 8192 "key.k" 8192 "key.c_cu_dt" 14 "key.d_cu_dt" 14 "ws_bytes" 128
+               "algo.data[1]" 77)
+      (rt/rt_fp8_tune_entry (fp8-st f) (fp8-eng f) (m/stream) (c/new "RtFp8StreamSlot" "workspace" (m/workspace)) hit (m/tag 4096)
+                            (m/tag 6144) 1.0)
+      (k/chk! (cat msg " keeps the incumbent")
+        (and (= (c/get hit "RtFp8CacheEntry.tuned") 1) (= (c/get hit "RtFp8CacheEntry.algo.data[0]") 0)
+             (= (c/get hit "RtFp8CacheEntry.algo.data[1]") 77)
+             (= (c/get hit "RtFp8CacheEntry.ws_bytes") 128)))))
+
+  ;; The fresh heuristics rank algorithm 1 first. Neither an expired prewarm nor a sample of another algorithm may adopt it.
+  (def- check-entries ((f Fp8)) -> bool !ffi
+    (k/chk! "tuning enabled" (fx= (c-setenv "ALIEN_ML_FP8_LT_AUTOTUNE" "1" 1) 0))
+    (simulate! '(10.0 5.0))
+    (m/heuristics! '((1 . 64) (0 . 128)))
+    (m/set! sync-jump-ns (budget-end))
+    (incumbent-stays! "expired prewarm" f)
+    (work! "expired prewarm" 4 0)
+    (k/chk! "first heuristic warmed" (= (m/ref last-id) 1))
+    (simulate! '(0.0 0.0 5.0))
+    (m/heuristics! '((1 . 64) (2 . 256)))
+    (m/set! fail-id 1 jump-seq 0 jump-ns (budget-end))
+    (incumbent-stays! "sample of another algorithm" f)
+    (work! "sample of another algorithm" 6 1)
+    (k/chk! "the other algorithm was timed" (equal (m/sample-ids 0 1) '(2))))
+
+  ;; Every group.
+  (def check-fp8-tuning () -> bool !ffi
+    (k/scope
+      (let ((f (setup)))
+        (check-duels f)
+        (check-searches f)
+        (check-search-deadlines f)
+        (check-duel-limits f)
+        (check-entries f)))))

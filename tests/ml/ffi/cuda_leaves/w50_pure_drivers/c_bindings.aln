@@ -1,0 +1,211 @@
+;;; Writes the module w50_c, through which a driver reaches the C structs and static functions of the runtime.
+;;;
+;;; Offsets, sizes and function types come from the DWARF 4 of the linked runtime (dwarf_reader.aln), and constants from its
+;;; enumerators and the preprocessor's list of macros (c_macros.aln), so nothing about the C side is copied by hand. A type,
+;;; member, constant or function that is missing, damaged or out of range is an error that names it. c_struct.aln has the
+;;; macros that use the rows, and c_bindings_selftest.aln checks the errors.
+;;; Needs --lib-dir tests/ml/ffi and --lib-dir tests/ml/w31_pure_drivers.
+
+(module cuda_leaves.w50_pure_drivers.c_bindings
+  (import str :as s)
+  (import dwarf_reader :as d)
+  (import c_macros :as m)
+  (import cuda_leaves.w50_pure_drivers.leaf_bindings :only (bound param-names))
+  (export runtime-source struct-rows constant-rows fns-source)
+
+  ;; Runs f, and puts what in front of its error.
+  (def- about ((what str) (f (fn () any !try))) -> any !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (error (cat what ": " (str (at r 1)))))))
+
+  ;; v as an offset, size or count.
+  (def- small ((v int) (what str)) -> i64
+    (if (and (fixnump v) (>= v 0)) v (error (cat what " is " (str v) ", which is not in 0 .. 2^60 - 1"))))
+
+  ;; The children with this tag among the entries from i on.
+  (def- entries ((u d/Unit) (i i64) (tag i64)) -> (list d/Die)
+    (let* ((e (d/die-at u i)) (k (d/die-tag e)))
+      (if (fx= k 0) nil (let ((rest (entries u (d/past-kids u e) tag))) (if (fx= k tag) (cons e rest) rest)))))
+
+  ;; The children of e with this tag.
+  (def- children ((u d/Unit) (e d/Die) (tag i64)) -> (list d/Die) (if (d/die-kids e) (entries u (d/die-next e) tag) nil))
+
+  ;; True for a struct or union.
+  (def- record? ((e d/Die)) -> bool (or (fx= (d/die-tag e) 19) (fx= (d/die-tag e) 23)))
+
+  ;; The name a record goes by in the rows: the first typedef on the way to it from entry i, or its tag.
+  (def- record-key ((u d/Unit) (i i64)) -> str
+    (let* ((e (d/die-at u i)) (nm (d/die-name u e)))
+      (cond ((fx= (d/die-tag e) 22) nm) ((not (record? e)) (record-key u (d/ref e 73))) ((equal nm "") (cat "@" (str i)))
+            (t (cat "struct " nm)))))
+
+  ;; Kind of base type e, from its size and DWARF encoding.
+  (def- base-kind ((e d/Die)) -> any
+    (let ((r (assoc (list (d/num e 62) (d/num e 11))
+                    '(((2 1) . bool) ((4 4) . f32) ((4 8) . f64) ((5 1) . i8) ((6 1) . i8) ((5 2) . i16) ((5 4) . i32) ((5 8) . i64)
+                      ((7 1) . u8) ((8 1) . u8) ((7 2) . u16) ((7 4) . u32) ((7 8) . u64)))))
+      (if (null r) 'other (cdr r))))
+
+  ;; Kind of the type at i: void, a scalar symbol, ptr, (struct key offset), (array kind n) or, when calls is true,
+  ;; (fn (result parameter ...)) for a function pointer.
+  (def- kind ((u d/Unit) (i i64) (calls bool)) -> any
+    (let* ((j (d/bare u i)) (e (if (fx= j 0) nil (d/die-at u j))) (ty (if (null e) 0 (d/ref e 73)))
+           (tag (if (null e) 0 (d/die-tag e))))
+      (cond
+        ((null e) 'void)
+        ((fx= tag 36) (base-kind e))
+        ((fx= tag 4) (cond ((not (fx= ty 0)) (kind u ty nil)) ((equal (d/num e 11) 4) 'u32) (t 'other)))
+        ((fx= tag 15) (let ((f (if (or (not calls) (fx= ty 0)) nil (d/die-at u ty))))
+                        (if (and (not (null f)) (fx= (d/die-tag f) 21)) (list 'fn (signature u f)) 'ptr)))
+        ((record? e) (list 'struct (record-key u i) j))
+        ((fx= tag 1) (let ((_size (d/type-size u j))) (list 'array (kind u ty calls) (elements (d/dims u e)))))
+        (t (error (cat "type with DWARF tag " (str tag)))))))
+
+  ;; Number of elements of an array with these dimensions.
+  (def- elements ((ns (list int))) -> int (if (null ns) 1 (* (car ns) (elements (cdr ns)))))
+
+  ;; Result kind and parameter kinds of a function or function type.
+  (def- signature ((u d/Unit) (e d/Die)) -> (list any) (cons (kind u (d/ref e 73) nil) (kinds u (children u e 5))))
+
+  ;; Kinds of the parameters xs.
+  (def- kinds ((u d/Unit) (xs (list d/Die))) -> (list any)
+    (if (null xs) nil (cons (kind u (d/ref (car xs) 73) nil) (kinds u (cdr xs)))))
+
+  ;; Offset of member e. Only a union may leave it out. A bit field has none that a row could state.
+  (def- offset-of ((e d/Die) (union bool)) -> i64
+    (let ((v (d/num e 56))) (if (or union (not (null v)) (d/with? e 13)) (small (or v 0) "the offset") (error "no offset"))))
+
+  ;; Rows (name offset kind) of the members xs of record e, with those of unnamed members in their place.
+  (def- member-rows ((u d/Unit) (e d/Die) (xs (list d/Die)) (base i64)) -> (list any) !try
+    (if (null xs) nil
+      (let* ((x (car xs)) (nm (d/die-name u x))
+             (rows (about (if (equal nm "") "unnamed member" (cat "member " nm))
+                     (lambda () -> any
+                             (let ((at (fx+ base (offset-of x (fx= (d/die-tag e) 23)))) (inner (d/bare u (d/ref x 73))))
+                               (if (equal nm "") (let ((r (d/die-at u inner))) (member-rows u r (children u r 13) at))
+                                 (list (list nm at (if (d/with? x 13) 'other (kind u (d/ref x 73) t))))))))))
+        (append rows (member-rows u e (cdr xs) base)))))
+
+  ;; Records inside the kinds of the member rows, as (key unit . offset).
+  (def- inner-records ((u d/Unit) (rows (list any))) -> (list any)
+    (if (null rows) nil
+      (let* ((k (nth 2 (car rows))) (e (if (and (pairp k) (eq (car k) 'array)) (nth 1 k) k)) (rest (inner-records u (cdr rows))))
+        (if (and (pairp e) (eq (car e) 'struct)) (cons (cons (nth 1 e) (cons u (nth 2 e))) rest) rest))))
+
+  ;; Rows (key size member ...) for the records todo and all records inside them. done has the offset of each finished one.
+  (def- record-rows ((todo (list any)) (done (map str i64)) (acc (list any))) -> (list any) !try
+    (if (null todo) (reverse acc)
+      (let* ((key (car (car todo))) (u (car (cdr (car todo)))) (j (d/bare u (cdr (cdr (car todo)))))
+             (old (map-get-or done key nil)))
+        (cond
+          ((null old)
+           (let ((row (about key (lambda () -> any
+                                         (let ((e (d/die-at u j)))
+                                           (cons (small (d/type-size u j) "the size") (member-rows u e (children u e 13) 0)))))))
+             (record-rows (append (inner-records u (cdr row)) (cdr todo)) (put done key j) (cons (cons key row) acc))))
+          ((fx= old j) (record-rows (cdr todo) done acc))
+          (t (error (cat "two different types are called " key)))))))
+
+  ;; Unit and entry of record key.
+  (def- root ((x d/Dwarf) (key str)) -> any !try
+    (about key (lambda () -> any (or (d/root-type x key) (error "the runtime defines no such type")))))
+
+  ;; The records keys as (key unit . offset).
+  (def- roots ((x d/Dwarf) (keys (list str))) -> (list any) !try
+    (if (null keys) nil (cons (cons (car keys) (root x (car keys))) (roots x (cdr keys)))))
+
+  ;; Rows for the records keys and all records inside them.
+  (def struct-rows ((x d/Dwarf) (keys (list str))) -> (list any) !try (record-rows (roots x keys) (map) nil))
+
+  ;; Rows (name . value) for the constants names, each a macro of ms or an enumerator.
+  (def constant-rows ((x d/Dwarf) (ms (map str str)) (names (list str))) -> (list any) !try
+    (if (null names) nil
+      (let ((v (about (cat "constant " (car names))
+                 (lambda () -> any
+                   (let ((v (m/macro-int ms (lambda ((n str)) -> (? int) (d/const-of x n)) (car names))))
+                     (cond ((null v) (error "no enumerator or macro with an integer value"))
+                           ((not (fixnump v)) (error (cat "its value " (str v) " is not below 2^60")))
+                           (t v)))))))
+        (cons (cons (car names) v) (constant-rows x ms (cdr names))))))
+
+  ;; FFI type of a kind.
+  (def- ffi-type ((k any)) -> str
+    (cond
+      ((or (eq k 'ptr) (pairp k)) "c-ptr")
+      ((not (null (member k '(void bool i32 u32 i64 u64 f32 f64)))) (str k))
+      (t (error (cat "no FFI type for " (str k))))))
+
+  ;; "(name type)" for each name and kind.
+  (def- typed ((names (list str)) (ks (list any))) -> (list str)
+    (if (null ks) nil (cons (cat "(" (car names) " " (ffi-type (car ks)) ")") (typed (cdr names) (cdr ks)))))
+
+  ;; Words of a struct kind.
+  (def- words ((u d/Unit) (k any)) -> i64 (fx/ (fx+ (small (d/type-size u (nth 2 k)) "the size") 7) 8))
+
+  ;; Reads the n words of the struct at p from word i on.
+  (def- word-reads ((p str) (i i64) (n i64)) -> (list str)
+    (if (fx>= i n) nil (cons (cat "(ffi-read-u64 " p " " (str (fx* 8 i)) ")") (word-reads p (fx+ i 1) n))))
+
+  ;; The integer arguments that x86-64 passes in registers, or the ones on the stack in order. A struct of more than two
+  ;; words goes on the stack whole. left is the number of free registers.
+  (def- placed ((u d/Unit) (names (list str)) (ks (list any)) (left i64) (stack bool)) -> (list str)
+    (if (null ks) (if stack nil (spare left))
+      (let* ((k (car ks)) (big (and (pairp k) (eq (car k) 'struct))) (reg (and (not big) (fx> left 0)))
+             (rest (placed u (cdr names) (cdr ks) (if reg (fx- left 1) left) stack)))
+        (cond
+          (big (if stack (append (word-reads (car names) 0 (words u k)) rest) rest))
+          ((eq reg stack) rest)
+          (t (cons (car names) rest))))))
+
+  ;; n zeros, which keep unused registers from taking words that belong on the stack.
+  (def- spare ((n i64)) -> (list str) (if (fx<= n 0) nil (cons "0" (spare (fx- n 1)))))
+
+  ;; "(xN u64)" for each argument, for a call that passes plain words.
+  (def- word-params ((xs (list str)) (i i64)) -> (list str)
+    (if (null xs) nil (cons (cat "(x" (str i) " u64)") (word-params (cdr xs) (fx+ i 1)))))
+
+  ;; The arguments as words: a C bool parameter becomes 0 or 1.
+  (def- map-plain ((args (list str)) (ks (list any)) (names (list str))) -> (list str)
+    (cond
+      ((null ks) args)
+      ((eq (car ks) 'bool) (map-plain (replaced args (car names) (cat "(if " (car names) " 1 0)")) (cdr ks) (cdr names)))
+      (t (map-plain args (cdr ks) (cdr names)))))
+
+  ;; xs with every a replaced by b.
+  (def- replaced ((xs (list str)) (a str) (b str)) -> (list str)
+    (if (null xs) nil (cons (if (equal (car xs) a) b (car xs)) (replaced (cdr xs) a b))))
+
+  ;; The struct kinds of ks.
+  (def- structs-of ((ks (list any))) -> (list any)
+    (cond ((null ks) nil) ((and (pairp (car ks)) (eq (car (car ks)) 'struct)) ks) (t (structs-of (cdr ks)))))
+
+  ;; The function nm among the entries from i on.
+  (def- function-from ((u d/Unit) (i i64) (nm str)) -> d/Die
+    (let ((e (d/die-at u i)))
+      (cond
+        ((fx= (d/die-tag e) 0) (error "the runtime defines no such function"))
+        ((and (fx= (d/die-tag e) 46) (d/with? e 3) (equal (d/die-name u e) nm)) e)
+        (t (function-from u (d/past-kids u e) nm)))))
+
+  ;; The binding of function nm of unit u. One that takes a struct by value gets its address here: AArch64 passes exactly
+  ;; that, and on x86-64 the words of the struct go on the stack, behind six integer registers.
+  (def- fn-source ((u d/Unit) (x86 bool) (nm str)) -> str !try
+    (about (cat "function " nm)
+      (lambda () -> any
+        (let* ((sig (signature u (function-from u (d/die-next (d/die-at u (fx+ (d/unit-base u) 11))) nm))) (ks (cdr sig))
+               (names (param-names ks 0)) (sym (cat "w50_" nm)) (ret (ffi-type (car sig))) (types (typed names ks)))
+          (if (or (not x86) (null (structs-of ks))) (bound nm sym names types ret names)
+            (let ((args (append (placed u names ks 6 nil) (placed u names ks 6 t))))
+              (bound nm sym names (word-params args 0) ret (map-plain args ks names))))))))
+
+  ;; The bindings of the functions fns of the unit that defines record key.
+  (def fns-source ((x d/Dwarf) (key str) (x86 bool) (fns (list str))) -> str !try
+    (if (null fns) "" (cat (fn-source (car (root x key)) x86 (car fns)) (fns-source x key x86 (cdr fns)))))
+
+  ;; Text of module w50_c for the runtime with DWARF index x and macros ms: rows for the records structs and the constants,
+  ;; and bindings for the functions fns, whose symbols are called w50_name. The unit that defines the first record has them.
+  (def runtime-source ((x d/Dwarf) (ms (map str str)) (target str) (structs (list str)) (constants (list str))
+                       (fns (list str))) -> str !try
+    (cat "(module w50_c\n(export struct-rows constant-rows " (string-join fns " ") ")\n"
+         "(def struct-rows () -> any '" (str (struct-rows x structs)) ")\n"
+         "(def constant-rows () -> any '" (str (constant-rows x ms constants)) ")\n"
+         (fns-source x (car structs) (s/starts-with target "x86-64") fns) ")\n")))

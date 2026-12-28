@@ -1,0 +1,210 @@
+;;; The leaves that run timed trials and keep the cuBLASLt tables, on the structs the runtime really uses.
+
+(module cuda_leaves.w50_pure_drivers.lt_tables
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w50_pure_drivers.lt_mock :only (tag))
+  (import w50_leaves :as l)
+  (import w50_c :as rt)
+  (export check-tables key!)
+
+  ;; n copies of x before the rest.
+  (def- copies ((n i64) (xs (list i64)) (rest (list i64))) -> (list i64)
+    (if (fx<= n 0) rest (append xs (copies (fx- n 1) xs rest))))
+
+  ;; The steps of a trial: a clock check, the warmups, then for each sample a clock check, the start event, the launches,
+  ;; another clock check when plain, the stop event, the wait and the time.
+  (def- trial-steps ((plain bool) (warmups i64) (samples i64) (reps i64)) -> (list i64)
+    (cons 1 (copies warmups '(2 3) (copies samples (append '(2 4) (copies reps '(3) (if plain '(5 6 7 8) '(6 7 8)))) nil))))
+
+  ;; A copy of the trial state.
+  (def- trial-copy ((st int)) -> int !ffi (k/copy! (k/buf 56) st 56))
+
+  ;; Checks one step and every failure that can follow it, then the rest. inflight tells whether work is queued.
+  (def- check-steps ((st int) (steps (list i64)) (plain bool) (inflight bool) (sample i64)) -> bool !ffi
+    (if (null steps) (k/chk! "trial ends once" (and (= (l/lt_as_trial_step st 0) 9) (= (l/lt_as_trial_step st 0) 0)))
+      (let* ((op (car steps)) (clock (or (fx= op 1) (fx= op 2) (fx= op 5))))
+        (k/chk! "trial step" (and (= (l/lt_as_trial_step st 0) op) (= (k/w st 5) sample)))
+        (k/chk! "failed step" (= (l/lt_as_trial_step (trial-copy st) -1)
+                                 (cond ((not clock) (if plain -1 -2)) ((and (not plain) inflight) -3) (t 0))))
+        (if (or (fx= op 3) (fx= op 7) (fx= op 8))
+          (k/chk! "refused step" (= (l/lt_as_trial_step (trial-copy st) (if (fx= op 3) 15 1)) (if (or plain (fx= op 7)) 0 -2))) nil)
+        (if (and (not plain) (fx= op 8) (fx= sample 0)) (k/chk! "pruned candidate" (= (l/lt_as_trial_step (trial-copy st) 2) 0))
+            nil)
+        (check-steps st (cdr steps) plain (cond ((fx= op 3) t) ((fx= op 7) nil) (t inflight))
+                     (if (fx= op 8) (fx+ sample 1) sample)))))
+
+  ;; Every trial shape with a failure injected at each step, and malformed states.
+  (def- check-trials () -> bool !ffi
+    (k/each (plain (list nil t))
+      (k/times (w 0 3)
+        (k/each ((n i64) '(1 2 3 5))
+          (k/times (r 1 5)
+            (k/scope (check-steps (k/i64s (list w n r (if plain 1 0) 0 0 0)) (trial-steps plain w n r) plain nil 0))))))
+    (let ((bad (k/i64s '(0 5 1 0 7 5 0))))
+      (k/chk! "malformed trials"
+        (and (= (l/lt_as_trial_step bad 0) 0) (= (l/raw_lt_as_trial_step 0 56 0) 0) (= (l/raw_lt_as_trial_step bad 55 0) 0)))))
+
+  ;; Bit b of f.
+  (def- bit ((f i64) (b i64)) -> i64 (fxand (fxshr f b) 1))
+
+  ;; What a finished tuning run stores, for all flags, results and earlier tries: bit 0 has a deterministic algorithm, bit 1
+  ;; prefers classic, bits 2 and 3 need workspace, and bit 4 is a deterministic session.
+  (def- check-plain-action () -> bool !ffi
+    (k/times (f 0 32)
+      (k/each ((r i64) '(-1 0 1 2))
+        (k/times (tries 0 5)
+          (k/scope
+            (let* ((det (fx= (bit f 4) 1)) (use (and det (fx= (bit f 0) 1))) (ws (bit f (if use 3 2)))
+                   (e (c/new "RtLtEntry" "has_det_algo" (bit f 0) "prefer_classic" (bit f 1) "workspace_size" (fxand f 4)
+                             "det_workspace_size" (fxand f 8)
+                             "tune_tries" tries)))
+              (k/chk! "plain action"
+                (= (l/lt_as_plain_action e (if det 1 0) r) (fx+ (if det 0 (bit f 1)) (fx+ (fx* 2 ws) (if use 4 0)))))
+              (k/chk! "tuning tries"
+                (and (= (c/get e "RtLtEntry.tune_tries") (if (fx= r 2) (fx+ tries 1) tries))
+                     (= (c/get e "RtLtEntry.tune_done") (if (or (fx= r 0) (and (fx= r 2) (fx>= tries 2))) 1 0))))))))))
+
+  ;; A cuBLASLt key of these sizes and type, with no epilogue.
+  (def key! ((m i64) (n i64) (kk i64) (dtype i64)) -> int !ffi
+    (c/new "RtLtKey" "m" m "n" n "k" kk "dtype" dtype "ep" (c/enum "RT_LT_NONE")))
+
+  ;; Packed row strides for all transposes and given strides, and which slots hold a whole number of 256-byte rows.
+  (def- check-keys () -> bool !ffi
+    (k/times (f 0 32)
+      (let ((key (key! 13 29 11 (c/enum "DT_BF16"))))
+        (c/fill! key "RtLtKey" "ta" (bit f 0) "tb" (bit f 1) "lda" (if (fx= (bit f 2) 1) 88 0) "ldb" (if (fx= (bit f 3) 1) 77 0)
+                 "ldc" (if (fx= (bit f 4) 1) 66 0))
+        (k/chk! "packed key"
+          (and (not (= (l/lt_as_pack_key key) 0)) (= (c/get key "RtLtKey.lda")
+                                                     (cond ((fx= (bit f 2) 1) 88) ((fx= (bit f 0) 1) 13) (t 11)))
+               (= (c/get key "RtLtKey.ldb") (cond ((fx= (bit f 3) 1) 77) ((fx= (bit f 1) 1) 11) (t 29)))
+               (= (c/get key "RtLtKey.ldc") (if (fx= (bit f 4) 1) 66 29))))))
+    (k/times (i 0 1025)
+      (k/times (j 0 4)
+        (k/chk! "slot fits"
+          (= (l/lt_as_slot_fits i 8 7 (if (fx= (fxand j 1) 1) 7 8) (if (fx>= j 2) 8 9))
+             (if (and (fx> i 0) (fx= (fxand i 255) 0) (fx= j 3)) 1 0)))))
+    (k/chk! "key without memory" (= (l/raw_lt_as_pack_key 0 48) 0)))
+
+  ;; Lookups in both caches and the family table of a cuBLASLt state. Returns the family that holds the key.
+  (def- check-lookups ((lt int) (key int)) -> int !ffi
+    (let* ((victim (k/zbuf 8)) (plain (c/at lt "struct RtCublasLt.plain_entries")) (e19 (c/at lt "struct RtCublasLt.entries" 19))
+           (store! (lambda ((e int) (used i64)) -> int (progn (k/copy! (c/at e "RtLtEntry.key") key 48)
+                                                              (c/fill! e "RtLtEntry" "used" used))))
+           (meta (lambda ((dm i64) (dlda i64)) -> int
+                   (let* ((p (c/new "RtLtCacheMeta")) (q (k/copy! (c/at p "RtLtCacheMeta.key") key 48)))
+                     (c/fill! q "RtLtKey" "m" (fx+ 13 dm) "lda" (fx+ 11 dlda)) p)))
+           (touch (lambda ((p int) (now i64)) -> int
+                    (l/raw_lt_as_touch_family (c/at lt "struct RtCublasLt.fam") (c/size "struct RtCublasLt.fam") p (k/size p)
+                                              now))))
+      (k/chk! "plain miss" (and (= (rt/rt_lt_plain_lookup lt key victim) 0) (= (ffi-read-ptr victim 0) plain)))
+      (store! plain 9)
+      (c/put! lt "struct RtCublasLt.n_plain_entries" 1)
+      (k/chk! "plain hit" (= (rt/rt_lt_plain_lookup lt key victim) plain))
+      (c/fill! (store! e19 1) "RtLtEntry" "op" 1)
+      (k/chk! "cache hit" (= (rt/rt_lt_cache_lookup lt key victim) e19))
+      (let ((p (meta 1 0)))
+        (k/chk! "sibling touched"
+          (and (= (l/raw_lt_as_touch_sibling (c/at lt "struct RtCublasLt.entries") (c/size "struct RtCublasLt.entries") p (k/size p)
+                                             42) 19)
+               (= (c/get e19 "RtLtEntry.used") 42))))
+      (let* ((ix (k/signed32 (touch (meta 1 0) 5))) (_in (k/chk! "family slot" (and (fx>= ix 0) (fx< ix 32))))
+             (fam (c/at lt "struct RtCublasLt.fam" ix)))
+        (c/put! fam "RtLtFamily.tried" 1)
+        (k/chk! "family found again"
+          (and (= (touch (meta 10 1) 6) ix) (= (c/get fam "RtLtFamily.tried") 1) (= (c/get fam "RtLtFamily.used") 6)))
+        fam)))
+
+  ;; The lowest bit that is not set in mask, or 17.
+  (def- first-clear ((mask i64) (b i64)) -> i64
+    (if (or (fx= b 17) (fx= (fxand (fxshr mask b) 1) 0)) b (first-clear mask (fx+ b 1))))
+
+  ;; The next size bucket of a family, for every set of buckets tried so far.
+  (def- check-buckets ((fam int) (key int)) -> bool !ffi
+    (let ((probe (k/buf 48)) (n (c/size "RtLtFamily")) (f16 (c/enum "DT_F16")) (f32 (c/enum "DT_F32")))
+      (k/times (mask 0 131072)
+        (let ((b (first-clear mask 0)) (ta (fxand mask 1)))
+          (c/put! fam "RtLtFamily.tried" mask)
+          (c/fill! (k/copy! probe key 48) "RtLtKey" "ta" ta "dtype" (if (fx= (fxand mask 2) 0) f32 f16))
+          (let ((x (l/raw_lt_as_family_next fam n probe 48 (fxand mask 4))))
+            (if (fx= b 17) (k/chk! "all buckets tried" (= x -1))
+              (k/chk! "next bucket"
+                (and (= x (fx+ b (if (fx= (fxand mask 6) 6) 1024 256))) (= (c/get probe "RtLtKey.m") (fxshl 1 b))
+                     (= (c/get probe "RtLtKey.lda") (if (fx= ta 1) (fxshl 1 b) 11))
+                     (= (c/get fam "RtLtFamily.tried") (fxor mask (fxshl 1 b)))))))))))
+
+  ;; Four heuristics: one that failed, one with too much workspace, one with just enough and one with none. Algorithms are
+  ;; filled with 42 and 43.
+  (def- choices () -> int !ffi
+    (let* ((h (k/zbuf (fx* 4 (c/size "RtLtHeuristic")))) (limit 33554432)
+           (row (lambda ((i i64)) -> int (+ h (fx* i (c/size "RtLtHeuristic"))))))
+      (c/put! (row 0) "RtLtHeuristic.state" 1)
+      (c/put! (row 1) "RtLtHeuristic.workspace_size" (fx+ limit 1))
+      (c/put! (k/fill-byte! (row 2) 42 64) "RtLtHeuristic.workspace_size" limit)
+      (k/fill-byte! (row 3) 43 64)
+      h))
+
+  ;; Which of the choices a family, an entry and a merge keep.
+  (def- check-choices ((fam int)) -> bool !ffi
+    (let* ((h (choices)) (h2 (+ h 192)) (h3 (+ h 288)) (n (c/size "RtLtFamily")) (e (c/new "RtLtEntry"))
+           (merged (k/copy! (k/zbuf 384) h2 96)) (count (k/i32s '(1))))
+      (c/put! fam "RtLtFamily.warmed" 131071)
+      (k/chk! "bucket past the end" (= (l/raw_lt_as_family_commit fam n 17 h 384 4) 0))
+      (k/times (b 0 17)
+        (k/chk! "bucket without a choice" (= (l/raw_lt_as_family_commit fam n b h 384 2) 0))
+        (k/chk! "bucket takes its choice"
+          (and (not (= (l/raw_lt_as_family_commit fam n b h 384 4) 0)) (k/same-bytes? (c/at fam "RtLtFamily.algo" b) h2 64))))
+      (k/chk! "family complete" (and (= (c/get fam "RtLtFamily.have") 131071) (= (c/get fam "RtLtFamily.warmed") 0)))
+      (k/chk! "choice without workspace"
+        (and (not (= (l/lt_as_cache_fallback e h 0 4) 0)) (= (c/get e "RtLtEntry.has_no_workspace_algo") 1)
+             (k/same-bytes? (c/at e "RtLtEntry.no_workspace_algo") h3 64)))
+      (rt/rt_lt_merge_heuristics merged count 4 h 4)
+      (k/chk! "merged choices" (and (fx= (k/i32-at count 0) 3) (k/same-bytes? (+ merged 192) h3 96)))))
+
+  ;; Scratch of the entries that a captured graph still needs, and the slots inside it. The last base is a tagged address.
+  (def- check-pending ((lt int) (key int)) -> bool !ffi
+    (let* ((ids (k/zbuf 8)) (w (c/new "RtLtCgScratch")) (rows (k/zbuf 96))
+           (id! (lambda ((i i64) (v i64)) -> nil (ffi-write-u16 ids (fx* 2 i) v)))
+           (slots (lambda ((a int) (d int)) -> int (l/lt_as_scratch_slots key a d w rows))))
+      (id! 1 19) (id! 2 256) (id! 3 19)
+      (let ((plan (l/raw_lt_as_pending_layout (c/at lt "struct RtCublasLt.entries") (c/size "struct RtCublasLt.entries") ids 8 4
+                                              4096 w (k/size w))))
+        (k/chk! "pending entries" (and (= (mod plan 65536) 2) (fx= (ffi-read-u16 ids 0) 19) (fx= (ffi-read-u16 ids 2) 19)))
+        (k/chk! "pending bytes" (= (/ plan 65536) (c/get w "RtLtCgScratch.total"))))
+      (k/chk! "scratch slots" (and (not (= (slots 4096 4096) 0)) (k/same-words? rows '(4096 143 512)) (= (k/w rows 3) 4608)
+                                   (= (k/w rows 4) 319)))
+      (k/chk! "scratch past the end" (= (slots -256 4096) 0))
+      (k/chk! "scratch too small" (= (slots 4096 512) 0))
+      (k/chk! "tagged scratch slots"
+        (and (not (= (slots (- (tag 4096) 18446744073709551616) 4096) 0)) (= (ffi-read-u64 rows 0) (tag 4096))
+             (= (ffi-read-u64 rows 24) (tag 4608))))))
+
+  ;; The search configuration on sm_100, and options that turn trials on and off.
+  (def- check-search-options () -> bool !ffi
+    (let* ((key (key! 512 512 512 (c/enum "DT_BF16"))) (arch (k/bytes-of "sm_100")) (cfg (c/new "RtLtPlainCfg"))
+           (sp (c/new "RtLtSelPlan")) (one (k/bytes-of "1"))
+           (ten (k/bytes-of "10")) (none (k/buf 0)) (req (c/new "RtLtSelReq" "count" 2 "scratch_cap" 16777216)))
+      (k/copy! (c/at req "RtLtSelReq.key") key 48)
+      (k/chk! "search on sm_100"
+        (and (not (= (l/lt_as_plain_search key arch 0 cfg) 0)) (= (c/get cfg "RtLtPlainCfg.skip_classic") 1)
+             (= (c/get cfg "RtLtPlainCfg.batch_reps") 4)))
+      (l/lt_as_trial_plan req 0 ten one sp)
+      (k/chk! "trials on" (and (= (c/get req "RtLtSelReq.flags") 48) (= (c/get req "RtLtSelReq.env_budget_ns") 10000000)))
+      (l/lt_as_trial_plan req 0 none ten sp)
+      (k/chk! "trials off" (= (c/get req "RtLtSelReq.flags") 0))
+      (k/chk! "search without a key" (= (l/raw_lt_as_plain_search 0 48 arch 6 0 cfg (k/size cfg)) 0))))
+
+  ;; Every group.
+  (def check-tables () -> bool !ffi
+    (k/scope (check-trials))
+    (check-plain-action)
+    (k/scope (check-keys))
+    (k/scope
+      (let* ((lt (c/new "struct RtCublasLt")) (key (key! 13 29 11 (c/enum "DT_BF16"))))
+        (l/lt_as_pack_key key)
+        (let ((fam (check-lookups lt key)))
+          (check-buckets fam key)
+          (check-choices fam)
+          (check-pending lt key))))
+    (k/scope (check-search-options))))
