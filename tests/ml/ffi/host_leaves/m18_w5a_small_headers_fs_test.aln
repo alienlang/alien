@@ -62,10 +62,11 @@
   (let* ((fake-repo (sh/path-join tmp "fake_repo"))
          (fake-k (sh/path-join fake-repo "ext/ml/kernels"))
          (fake-out (sh/path-join tmp "fake_out"))
-         (_m1 (sh/mkdir-p fake-k))
+         (fake-t (sh/path-join fake-k "rt_tail_mods"))
+         (_m1 (sh/mkdir-p fake-t))
          (_m2 (sh/mkdir-p fake-out))
          (_c0 (sh/exec-cmd (list "cp" "ext/ml/kernels/build_fs_leaf_obj.aln" fake-k) ""))
-         (_c1 (sh/exec-cmd (list "cp" "ext/ml/kernels/w5a_cuda_plan_leaves.aln" fake-k) ""))
+         (_c1 (sh/exec-cmd (list "cp" "ext/ml/kernels/rt_tail_mods/w5a_cuda_plan_leaves.aln" fake-t) ""))
          (_c2 (sh/exec-cmd (list "cp" "ext/ml/kernels/w5a_llama3_dist_leaves.aln" fake-k) ""))
          ;; Deliberately omit w5a_metal_dw_recsys_leaves.aln to prove fail-closed 'err behavior.
          (res (rb/build-w5a-leaves fake-repo fake-out)))
@@ -492,7 +493,7 @@
          (md-want (list "w5a_md_metal_sdpa_auto_split" "w5a_md_metal_copy3d_check"
                         "w5a_md_metal_embed_ids_ok" "w5a_md_ffi_dw_config"
                         "w5a_md_ffi_dw_validate_norm_rows"))
-         (a1 (build-and-audit-one-leaf! ar al cp vf "ext/ml/kernels/w5a_cuda_plan_leaves.aln"
+         (a1 (build-and-audit-one-leaf! ar al cp vf "ext/ml/kernels/rt_tail_mods/w5a_cuda_plan_leaves.aln"
                                         "xa-w5a-cuda-plan-leaves-src" cp-o (sh/path-join tmp "cp_a64.o") cp-want))
          (a2 (if (car a1)
                (build-and-audit-one-leaf! ar al cp vf "ext/ml/kernels/w5a_llama3_dist_leaves.aln"

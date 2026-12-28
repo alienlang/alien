@@ -411,13 +411,17 @@
       (if (and (mp/topic-p (car es)) (sys-lstat p)) p (topic-twin kdir file (cdr es))))))
 
 ;; Path of leaf source name in the kernel directory kdir or in one of its topic folders. Returns the direct path when
-;; there is no such file, so the caller reports it. Raises on a symlink or on two files with that name. Module lookup lets
-;; a direct file win over a topic file with the same extension, so that pair is refused here.
+;; there is no such file, so the caller reports it. Raises on a symlink, on two files with that name, or when the only file
+;; has the other extension. Module lookup lets a direct file win over a topic file with the same extension, so that pair is
+;; refused here.
 (def- leaf-source ((kdir str) (name str)) -> str !fs-ro
   (let* ((rel (mp/locate-in kdir name))
          (src (sh/path-join kdir rel))
          (twin (if (and (equal (mp/flat-path rel) rel) (sys-lstat src)) (topic-twin kdir rel (sys-readdir kdir)) nil)))
-    (if twin (error (cat "Module error: two files hold the same module: " src " and " twin)) src)))
+    (cond
+      (twin (error (cat "Module error: two files hold the same module: " src " and " twin)))
+      ((equal (sh/basename rel) name) src)
+      (t (error (cat "Module error: leaf source is not " name ": " src))))))
 
 ;; Refuse non-regular siblings even on a warm W3A archive hit.
 (def- w3a-part-sha ((dir str) (name str)) -> str !fs-ro

@@ -5,9 +5,9 @@
 ;;; freestanding Typed Alien-S leaf modules (--strict-unpriv, --visibility hidden, 0 UND):
 ;;;   1. ext/ml/kernels/rt_cuda_mods/rt_sampling_leaves.aln     (ext/ml/rt_cuda_sampling.h)
 ;;;   2. ext/ml/kernels/rt_ann_leaves.aln          (ext/ml/rt_cuda_ann.h)
-;;;   3. ext/ml/kernels/rt_whisper_leaves.aln      (ext/ml/rt_cuda_whisper.h)
+;;;   3. ext/ml/kernels/rt_tail_mods/rt_whisper_leaves.aln (ext/ml/rt_cuda_whisper.h)
 ;;;   4. ext/ml/kernels/rt_w8a8_leaves.aln         (ext/ml/rt_cuda_w8a8.h)
-;;;   5. ext/ml/kernels/rt_llama3_leaves.aln       (ext/ml/rt_cuda_llama3.h)
+;;;   5. ext/ml/kernels/rt_tail_mods/rt_llama3_leaves.aln (ext/ml/rt_cuda_llama3.h)
 ;;;   6. ext/ml/kernels/rt_cuda_mods/rt_hstu_prefix_leaves.aln  (ext/ml/rt_cuda_hstu_prefix.h)
 
 (import sh :as sh)
@@ -25,9 +25,9 @@
 (def- w4b-leaf-specs () -> (list (list str))
   (list (list "rt_cuda_mods/rt_sampling_leaves.aln" "xa-w4b-sampling-leaves-src" "rt_sampling_leaves.o")
         (list "rt_ann_leaves.aln" "xa-w4b-ann-leaves-src" "rt_ann_leaves.o")
-        (list "rt_whisper_leaves.aln" "xa-w4b-whisper-leaves-src" "rt_whisper_leaves.o")
+        (list "rt_tail_mods/rt_whisper_leaves.aln" "xa-w4b-whisper-leaves-src" "rt_whisper_leaves.o")
         (list "rt_w8a8_leaves.aln" "xa-w4b-w8a8-leaves-src" "rt_w8a8_leaves.o")
-        (list "rt_llama3_leaves.aln" "xa-w4b-llama3-leaves-src" "rt_llama3_leaves.o")
+        (list "rt_tail_mods/rt_llama3_leaves.aln" "xa-w4b-llama3-leaves-src" "rt_llama3_leaves.o")
         (list "rt_cuda_mods/rt_hstu_prefix_leaves.aln" "xa-w4b-hstu-prefix-leaves-src" "rt_hstu_prefix_leaves.o")))
 
 ;; Parses nm output lines to extract defined global symbol names (accepts T or t for Darwin Mach-O private externs).

@@ -4,7 +4,7 @@
 ;;; adversarial edge-case regressions, nm -u / .so full-global leak audit, fail-closed #error checks,
 ;;; and Clang UBSan host-integration suite for Wave 2H freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_common_leaves.aln (cmn_as_*)
-;;;   - ext/ml/kernels/rt_dist_leaves.aln (dist_as_*)
+;;;   - ext/ml/kernels/rt_tail_mods/rt_dist_leaves.aln (dist_as_*)
 ;;;   - ext/ml/kernels/rt_dist_shm_dma_leaves.aln (dma_as_*)
 ;;;   - ext/ml/kernels/rt_dist_graph_leaves.aln (dg_as_*)
 
@@ -767,7 +767,7 @@
                                        "xa-cmn-layout-src,xa-cmn-core-src,xa-cmn-parse-src,xa-cmn-fp16-src,xa-cmn-lowp-src,xa-cmn-crc-png-src,xa-cmn-sha-k-src,xa-cmn-sha-ops-src,xa-cmn-pool-src"
                                        (sh/path-join tmp "rt_common_leaves.o")))
                               (dist-o (wa/build-leaf!
-                                        "ext/ml/kernels/rt_dist_leaves.aln"
+                                        "ext/ml/kernels/rt_tail_mods/rt_dist_leaves.aln"
                                         "xa-dist-layout-src,xa-dist-core-src,xa-dist-ring-src,xa-dist-fault-src,xa-dist-wire-src,xa-dist-plan-src,xa-dist-plan-b-src"
                                         (sh/path-join tmp "rt_dist_leaves.o")))
                               (dma-o (wa/build-leaf!

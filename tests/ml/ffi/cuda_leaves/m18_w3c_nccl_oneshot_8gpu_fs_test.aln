@@ -4,7 +4,7 @@
 ;;; and trapping UBSan host-integration suite for Wave 3 Lane C freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_dist_hostred_8gpu_leaves.aln (hr_as_*, s8_as_*)
 ;;;   - ext/ml/kernels/rt_dist_oneshot_leaves.aln      (os_as_*)
-;;;   - ext/ml/kernels/rt_nccl_p2p_leaves.aln          (p2p_as_*)
+;;;   - ext/ml/kernels/rt_tail_mods/rt_nccl_p2p_leaves.aln (p2p_as_*)
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
@@ -1128,12 +1128,109 @@
       (print "[OK] Trapping UBSan host-integration + bit-exact BF16/FNV/O(W log W) split/MoE parity")
       t)))
 
+;; Asserts one command's result: exit 0 when `want` is "", else a failure whose output contains `want`.
+(def- chk-run! ((msg str) (r (tuple i64 str str)) (want str)) -> bool
+  (let ((out (cat (at r 1) (at r 2))))
+    (chk! (cat msg ": rc=" (str (at r 0)) " " out)
+          (if (equal want "") (fx= (at r 0) 0) (and (not (fx= (at r 0) 0)) (s/contains out want))))))
+
+;; Copies each path in `rels` from checkout directory `from` into the same place below `to`.
+(def- cp-tree! ((from str) (to str) (rels (list str))) -> bool (!fs !exec)
+  (if (null rels) t
+    (let ((dst (sh/path-join to (car rels))))
+      (chk! (cat "copy " (car rels)) (and (sh/mkdir-p (sh/dirname dst)) (sh/cp-file (sh/path-join from (car rels)) dst)))
+      (cp-tree! from to (cdr rels)))))
+
+;; Links each named tool of this checkout into directory `to`.
+(def- link-tools! ((to str) (names (list str))) -> bool (!fs-ro !exec)
+  (if (null names) t
+    (let ((r (sh/exec-cmd (list "ln" "-s" (str (sh/realpath (find-tool (car names)))) (sh/path-join to (car names))) "")))
+      (chk! (cat "link " (car names)) (fx= (at r 0) 0))
+      (link-tools! to (cdr names)))))
+
+;; Environment of every make run here: unsets the variables through which a caller could pass flags such as -B.
+(def- make-env () -> (list (pair str (? str)))
+  (list (cons "MAKEFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MAKELEVEL" nil)))
+
+;; Builds leaf object `leaf` with the root Makefile in checkout `sb`: always when `force`, else only when it is out of date.
+;; `-o` keeps make from rebuilding the toolchain, or the leaf on its account.
+(def- make-leaf! ((sb str) (leaf str) (force bool)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-env (make-env)
+               (append (list "make" "-C" sb "-f" (str (sh/realpath "Makefile")) "-o" "Makefile" "-o" "build/alien" "-o" "build/alien-run"
+                             "-o" "build/alien-compiler" "-o" "build/alien-ir-verify" (cat "ext/ml/build/" leaf ".o"))
+                       (if force (list "-B") nil)) ""))
+
+;; Asserts that all three Makefile leaf recipes end as `want` says.
+(def- chk-makes! ((msg str) (sb str) (want str)) -> bool (!fs-ro !exec)
+  (chk-run! (cat msg " (common recipe)") (make-leaf! sb "rt_dist_leaves" t) want)
+  (chk-run! (cat msg " (AWQ recipe)") (make-leaf! sb "rt_w2g_awq_leaves" t) want)
+  (chk-run! (cat msg " (Wave 3 recipe)") (make-leaf! sb "rt_nccl_p2p_leaves" t) want))
+
+;; Makefile guards once topic folder `mods` of checkout `sb` is a link to `real`. The guard is part of the leaf recipe, so
+;; it covers rebuilds, like the source checks that were there before: make runs no recipe for an object that is up to date.
+;; A changed source makes the object out of date, so a plain make without -B then refuses the link too.
+(def- check-make-links! ((sb str) (mods str) (real str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((src (sh/path-join real "rt_dist_leaves.aln")))
+    (chk-makes! "make -B with a symlinked topic folder" sb "symlinked or missing leaf source refused")
+    (chk-run! "make without -B, link, same source: nothing to rebuild" (make-leaf! sb "rt_dist_leaves" nil) "")
+    (write-file src (cat (read-file src) "\n;; changed\n"))
+    (chk-run! "make without -B, link, changed source" (make-leaf! sb "rt_dist_leaves" nil) "symlinked or missing leaf source refused")
+    (chk! "restore topic folder" (and (sys-unlink mods) (sys-rename real mods)))
+    (chk-run! "make without -B, real folder, changed source" (make-leaf! sb "rt_dist_leaves" nil) "")
+    (print "[OK] Topic folder Makefile guards cover rebuilds: symlinked folder refused by three recipes with -B, and without -B once a source changes")
+    t))
+
+;; Topic folder guards of both leaf builders and, when make is installed, of the Makefile leaf recipes. Works in a small
+;; checkout below `tmp`, and pairs every refusal with a build that succeeds without the fault.
+(def- check-topic-guards! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((sb (sh/path-join (str (sh/realpath tmp)) "topic_sb"))
+         (k (sh/path-join sb "ext/ml/kernels"))
+         (mods (sh/path-join k "rt_tail_mods"))
+         (out (sh/path-join sb "out"))
+         (p2p "rt_nccl_p2p_leaves.aln")
+         (flat (sh/path-join k p2p))
+         (flat-als (sh/path-join k "rt_nccl_p2p_leaves.als"))
+         (ar (find-tool "alien-run"))
+         (tools (list "--alien" (find-tool "alien") "--verifier" (find-tool "alien-ir-verify")))
+         (w3c (append (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--repo" sb "--out-dir" out "--only" "w3c") tools))
+         (real (sh/path-join sb "real_mods"))
+         ;; Looks make up as make-leaf! does: fixed system folders first, then the absolute folders on PATH.
+         (make-p (fx= (at (sh/exec-env (make-env) (list "make" "--version") "") 0) 0))
+         (batch (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--repo-root" sb "--batch" "w3c" "--out-dir" out) tools))
+         (_cp (cp-tree! "." sb (list "lib/sh.aln" "lib/str.aln" "lib/devtools/mod_path.aln" "ext/ml/kernels/TOPIC-FOLDERS"
+                                     "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                     "ext/ml/kernels/rt_w3_common_leaves.aln" "ext/ml/kernels/rt_dist_hostred_8gpu_leaves.aln"
+                                     "ext/ml/kernels/rt_dist_oneshot_leaves.aln" "ext/ml/kernels/rt_tail_mods/rt_nccl_p2p_leaves.aln"
+                                     "ext/ml/kernels/rt_tail_mods/rt_dist_leaves.aln" "ext/ml/kernels/rt_tail_mods/rt_w2g_awq_leaves.aln")))
+         (_mk (chk! "mkdir sandbox" (and (sh/mkdir-p out) (sh/mkdir-p (sh/path-join sb "build")))))
+         (_ln (link-tools! (sh/path-join sb "build") (list "alien" "alien-run" "alien-compiler" "alien-ir-verify"))))
+    ;; A stale flat copy must not win over the topic folder file, even over a warm archive, and an .als file is not the leaf.
+    (chk-run! "topic leaf by name" (sh/exec-cmd w3c "") "")
+    (chk! "add flat copy" (sh/cp-file (sh/path-join mods p2p) flat))
+    (chk-run! "flat and topic leaf" (sh/exec-cmd w3c "") "two files hold the same module")
+    (chk! "rename flat copy" (sys-rename flat flat-als))
+    (chk-run! "flat .als and topic .aln" (sh/exec-cmd w3c "") "two files hold the same module")
+    (chk! "remove topic copy" (sys-rename (sh/path-join mods p2p) (sh/path-join sb p2p)))
+    (chk-run! "only .als" (sh/exec-cmd w3c "") "leaf source is not rt_nccl_p2p_leaves.aln")
+    (chk! "restore topic copy" (sys-rename (sh/path-join sb p2p) (sh/path-join mods p2p)))
+    (sys-unlink flat-als)
+    ;; A symlinked topic folder stops batch builds, even over a warm object, and every make rebuild.
+    (chk-run! "batch with a real topic folder" (sh/exec-cmd batch "") "")
+    (if make-p (chk-makes! "make -B with a real topic folder" sb "") t)
+    (chk! "move topic folder" (sys-rename mods real))
+    (chk-run! "link topic folder" (sh/exec-cmd (list "ln" "-s" real mods) "") "")
+    (chk-run! "batch with a symlinked topic folder" (sh/exec-cmd batch "") "symlinked ancestor directory refused")
+    (print "[OK] Topic folder builder guards: duplicate leaf, .als leaf, symlinked folder in batch builds")
+    (if make-p (check-make-links! sb mods real)
+      (progn (print "[SKIP] Topic folder Makefile guards: make not found") t))))
+
 ;; Main entrypoint: builds & audits all 3 W3C leaves, runs direct Pure-Alien C-ABI driver and trapping UBSan host test.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "m18_w3c_fs_"))
          (_chk (chk! "mktemp-dir failed" (stringp tmp)))
          (tr (xa-try (lambda () -> i64
-                       (let* ((hr8-o (build-and-audit-leaf!
+                       (let* ((_tg (check-topic-guards! tmp))
+                              (hr8-o (build-and-audit-leaf!
                                        tmp "ext/ml/kernels/rt_dist_hostred_8gpu_leaves.aln"
                                        "xa-w3-parse-i64-src,xa-hr8-layout-src,xa-hr-core-src,xa-s8-util-src,xa-s8-ops-src,xa-s8-moe-src"
                                        "rt_dist_hostred_8gpu_leaves.o"))
@@ -1142,7 +1239,7 @@
                                       "xa-w3-parse-i64-src,xa-os-layout-src,xa-os-cfg-src,xa-os-setup-src,xa-os-sched-src"
                                       "rt_dist_oneshot_leaves.o"))
                               (p2p-o (build-and-audit-leaf!
-                                       tmp "ext/ml/kernels/rt_nccl_p2p_leaves.aln"
+                                       tmp "ext/ml/kernels/rt_tail_mods/rt_nccl_p2p_leaves.aln"
                                        "xa-p2p-layout-src,xa-p2p-core-src,xa-p2p-ar-src,xa-p2p-comm-src"
                                        "rt_nccl_p2p_leaves.o"))
                               (objs (list hr8-o os-o p2p-o))

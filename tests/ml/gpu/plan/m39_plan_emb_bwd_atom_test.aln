@@ -101,7 +101,7 @@
          (src (sh/path-join tmp "leaf_cases.aln")) (obj (sh/path-join tmp "leaf_cases.o"))
          (exe (sh/path-join tmp "leaf_cases")))
     (run! (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                "--src" "ext/ml/kernels/w5a_cuda_plan_leaves.aln"
+                "--src" "ext/ml/kernels/rt_tail_mods/w5a_cuda_plan_leaves.aln"
                 "--quoted-def" "xa-w5a-cuda-plan-leaves-src"
                 "--visibility" "hidden" "--out" leaf))
     (check! "no undefined symbols" (equal (s/trim (run! (list "nm" "-u" leaf))) ""))

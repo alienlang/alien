@@ -1101,7 +1101,7 @@
         "ext/media_mobile/android/build_aar.aln" "ext/db_mobile/Package.swift" "tests/db/embed_c_abi_test.aln" "tests/db_mobile/abi_shell_test.aln" "tests/ml_mobile/test_abi_pins.aln"
         "tests/audio_rt/native_shim_test.aln" "tests/audio_rt/native_leaf_s_test.aln" "tests/db/vector/vector_oob_test.aln" "tests/touch/unit/test_inc_compile.aln"
         "tests/mvc/mvc_core_test.aln" "tests/game/native_host/android_driver.aln" "tests/game/native_host/native_host_test.aln" "tests/media/jni_fault_test.aln" "ext/ml/rt_dist.h"
-        "ext/ml/kernels/rt_dist_leaves.aln" "ext/ml/rt_cuda_kernels.h" "ext/ml/kernels/rt_cuda_kernels_leaves.aln" "ext/ml/rt_safetensors.h" "ext/touch/core/am_aot_rt.h"
+        "ext/ml/kernels/rt_tail_mods/rt_dist_leaves.aln" "ext/ml/rt_cuda_kernels.h" "ext/ml/kernels/rt_cuda_kernels_leaves.aln" "ext/ml/rt_safetensors.h" "ext/touch/core/am_aot_rt.h"
         "tests/media/memcheck/support.aln" "tests/ml_mobile/test_bench_protocol.aln"))
 
 ;; Return the first held file that is listed or is not Tier 2, or "".
