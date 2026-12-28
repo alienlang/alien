@@ -1,0 +1,92 @@
+;;; tests/db_mobile/playground/pages_scenarios_bridge_checks.aln -- Checks of the integrity, bridge, C-ABI and OPFS
+;;; outputs, with the native reference for the 140 KiB embedding.
+
+(module playground.pages_scenarios_bridge_checks
+  (import sjson :as j)
+  (import playground.pages_steps :only (is-int ov va))
+  (import str :as s)
+  (import playground.pages_scenarios_kit :only (numf same-json code-is))
+  (export checks-bridge)
+
+  ;; True when every decoded code of JSON array v from index i on is protocol-error.
+  (def- all-protocol-p ((v any) (i i64)) -> bool
+    (cond
+      ((fx>= i (len v)) t)
+      ((not (equal (at v i) "protocol-error")) nil)
+      (t (all-protocol-p v (fx+ i 1)))))
+
+  ;; FNV-1a 32-bit step over byte c (JS Math.imul(h ^ c, 16777619) >>> 0 parity).
+  (def- fnv-step ((h i64) (c i64)) -> i64
+    (fxand (fx* (fxxor h c) 16777619) 4294967295))
+
+  ;; Add trigram (c0, c1, c2) seen cnt times into lanes 16..31 of v (the core's hashed trigram channel).
+  (def- add-tri ((v !f64-vec) (c0 i64) (c1 i64) (c2 i64) (cnt f64)) -> !f64-vec
+    (let* ((h (fnv-step (fnv-step (fnv-step 2166136261 c0) c1) c2))
+           (lane (fx+ 16 (fxand h 15))))
+      (f64-vec-set v lane (f64+ (f64-vec-ref v lane) (f64* (if (fx= (fxand h 16) 0) -0.45 0.45) cnt)))))
+
+  ;; Sum of squares of v[i..32) accumulated left to right (JS reduce parity).
+  (def- l2-from ((v f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx>= i 32) acc (l2-from v (fx+ i 1) (f64+ acc (f64* (f64-vec-ref v i) (f64-vec-ref v i))))))
+
+  ;; True when decoded embedding e matches the reference lanes v scaled by inv and rounded to 1e-6 from lane i.
+  (def- ref-match ((e any) (v f64-vec) (inv f64) (i i64)) -> bool
+    (cond
+      ((fx>= i 32) t)
+      ((not (f64= (numf (va e i)) (f64/ (f64-floor (f64+ (f64* (f64* (f64-vec-ref v i) inv) 1000000.0) 0.5)) 1000000.0)))
+        nil)
+      (t (ref-match e v inv (fx+ i 1)))))
+
+  ;; True when e is the core embedding of 'a' x 140,000 (one unbroken token: " aa", 139,998 x "aaa", "aa ").
+  (def- embed-ref-ok ((e any)) -> bool
+    (let* (((v0 !f64-vec) (f64-vec-make 32 0.0))
+           (v1 (add-tri (add-tri (add-tri v0 32 97 97 1.0) 97 97 97 139998.0) 97 97 32 1.0)))
+      (and (vecp e) (fx= (len e) 32) (ref-match e v1 (f64/ 1.0 (f64sqrt (l2-from v1 0 0.0))) 0))))
+
+  ;; True when decoded unit vector e has squared L2 norm within 1e-4 of 1.
+  (def- unit-l2-p ((e any) (i i64) (acc f64)) -> bool
+    (if (or (not (vecp e)) (fx>= i (len e)))
+      (and (vecp e) (f64< (f64- acc 1.0) 0.0001) (f64> (f64- acc 1.0) -0.0001))
+      (unit-l2-p e (fx+ i 1) (f64+ acc (f64* (numf (va e i)) (numf (va e i)))))))
+
+  ;; True when decoded byte list f[i..i+len bs) equals bs.
+  (def- bytes-at ((f any) (i i64) (bs (list i64))) -> bool
+    (cond
+      ((null bs) t)
+      ((not (is-int (va f i) (car bs))) nil)
+      (t (bytes-at f (fx+ i 1) (cdr bs)))))
+
+  ;; Integrity, bridge, C-ABI, and OPFS checks over decoded outputs o.
+  (def checks-bridge ((o any)) -> (list any)
+    (let ((ie "integrity-error")
+          (fr (ov o "frame")))
+      (list
+        (cons "sha"
+              (and (j/json-true-p (ov o "sha_full")) (j/json-true-p (ov o "sha_seal")) (j/json-true-p (ov o "sha_core"))))
+            (cons "cut" (and (code-is o "cut_full" ie) (code-is o "cut_seal" ie) (code-is o "cut_core" ie)))
+            (cons "zero-sha"
+                  (and (code-is o "z_full" ie) (code-is o "z_seal" ie) (code-is o "z_core" ie) (code-is o "nometa" ie)))
+            (cons "pre-verify"
+                  (and (code-is o "badbytes" ie) (j/json-false-p (ov o "has0")) (j/json-true-p (ov o "toctou"))
+                                    (j/json-true-p (ov o "has1")) (code-is o "loaded-bad" ie)))
+            (cons "manifest" (and (j/json-false-p (ov o "vm-ok")) (j/json-true-p (ov o "vm-bad"))))
+            (cons "build-tree" (let ((rv (ov o "refused")))
+                                 (and (vecp rv) (fx= (len rv) 15) (all-protocol-p rv 0))))
+            (cons "fetch" (equal (j/encode (ov o "fetch-int"))
+                                 (cat "[\"integrity-error\",\"integrity-error\",true,"
+                                      "\"integrity-error\",\"integrity-error\"]")))
+            (cons "empty-src" (equal (j/encode (ov o "empty-src"))
+                                     (cat "[\"bad-argument\",\"unsupported-profile\",\"integrity-error\","
+                                          "\"integrity-error\"]")))
+            (cons "revive" (equal (j/encode (ov o "rb")) "[\"string\",\"bigint\",42,\"object\",1]"))
+            (cons "embed" (and (unit-l2-p (ov o "e1") 0 0.0) (embed-ref-ok (ov o "e2"))
+                               (same-json (va (ov o "e34") 0) (va (ov o "e34") 1))))
+            (cons "admc"
+                  (and (vecp fr) (fx= (len fr) 68) (bytes-at fr 0 (list 65 68 77 67))
+                       (bytes-at fr 8 (list 7 0 0 0 0 0 0 128))))
+            (cons "hex" (and (stringp (ov o "hex")) (s/contains (ov o "hex") "41 44 4d 43") (stringp (ov o "hexbig"))
+                             (s/contains (ov o "hexbig") "(+99968 more authenticated bytes)")
+                             (code-is o "view" "bad-argument")))
+            (cons "c-abi" (and (equal (j/encode (ov o "abi")) "[0,4]") (is-int (ov o "u1") -1) (is-int (ov o "u2") -1)
+                               (is-int (ov o "u3") -1) (is-int (ov o "canary") 40) (is-int (ov o "leak") -1)))
+            (cons "opfs" (equal (j/encode (ov o "opfs")) "[12800,100,200,90,0]"))))))

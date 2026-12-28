@@ -1,0 +1,129 @@
+;;; tests/db_mobile/query/r2_p2_vector_search.aln -- Filtered planner regimes, heap against mapped parity, and the
+;;; delete, rebuild and memory budget rules of mapped shards.
+
+(module r2_p2_vector_search
+  (import result :as res)
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vseg)
+  (import db_mobile.vector_seg_view :as vsv)
+  (import r2_p2_vector_kit :only (with-ok fixture-ok first-failure vec-error-p cases-pass-p mk-vec-loop mk-corpus
+                                  open-view hits-bit-eq-p build-score-map shared-bits-eq-p mk-range-map
+                                  top-ten-parity-p))
+  (export test-planner-bridge-and-600x384-parity test-lifecycle-budget-and-1000x128)
+
+  ;; Insert `n` entries from corpus into a heap `VecSidecar` (tail-rec).
+  (def- put-corpus-loop ((vs vc/VecSidecar) (pks (vec i64)) (raws (vec (vec f64))) (toks (vec vc/VecToken))
+                         (i i64) (n i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+    (if (fx>= i n)
+      (res/Ok vs)
+      (match (vc/vec-put vs (vec-ref pks i) (vec-ref raws i) (vec-ref toks i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok vs1) (put-corpus-loop vs1 pks raws toks (fx+ i 1) n)))))
+
+  ;; For the exact plan compare every hit. For beam plans compare score bits of shared PKs.
+  (def- filtered-plan-p ((vs vc/VecSidecar) (q (vec f64)) (allowed i64) (ordered bool)) -> bool
+    (let ((filter (mk-range-map 1 allowed (map))))
+      (with-ok ((ann (vc/vec-search vs q 5 32 nil filter))
+                (exact (vc/vec-search vs q 5 32 t filter)))
+        (and (fx= (len ann) 5)
+             (if ordered (hits-bit-eq-p ann exact) (shared-bits-eq-p ann (build-score-map exact (map))))))))
+
+  ;; Test 4: 3-regime filtered planner (Plans 0/1/2/3), tombstoned bridge-node traversal, & 600x384 VecSidecar exact parity.
+  (def test-planner-bridge-and-600x384-parity () -> i64
+    (let ((dim 384) (n 600))
+      (bind (pks raws toks s1) (mk-corpus n dim 77777)
+        (let* ((q (car (mk-vec-loop 0 dim 5 s1 (vec-make dim 0.0))))
+               ;; Build heap VecSidecar (600 <= vec-shard-cap-for-dim(384)=668 -> 1 ShardHeap!)
+               (vs-h0 (fixture-ok (vc/vec-sidecar-new (vc/MetricCosine) dim 67108864) "h0"))
+               (vs-h1 (fixture-ok (put-corpus-loop vs-h0 pks raws toks 0 n) "h1"))
+               (vs-heap (vc/vec-promote-delta vs-h1))
+               ;; Encode single shard as ADMH v1 and reopen as ShardMapped!
+               (admh (fixture-ok (vseg/admv-encode-shard 1 1 (vc/MetricCosine) dim
+                                                    (car (vc/vec-sidecar-shards vs-heap))
+                                                    (vc/vec-sidecar-tokens vs-heap)) "enc600"))
+               (vw (fixture-ok (open-view admh t nil "vec-import-1-1") "vw600"))
+               (vs-map (fixture-ok (vc/vec-sidecar-from-mapped-view vw 1048576) "map600"))
+               (exact (vc/vec-search vs-map q 10 64 t nil))
+               (exact-par (top-ten-parity-p (vc/vec-search vs-heap q 10 64 t nil) exact))
+               ;; ANN top-10: compare the score bits of all shared PKs.
+               (ann-par (with-ok ((heap (vc/vec-search vs-heap q 10 64 nil nil))
+                                  (mapped (vc/vec-search vs-map q 10 64 nil nil)))
+                          (and (fx= (len mapped) 10) (shared-bits-eq-p mapped (build-score-map heap (map))))))
+               ;; Plans 0 through 3 allow 0, 6, 90 and 360 PKs, respectively.
+               (f0 (with-ok ((hits (vc/vec-search vs-map q 5 32 nil (map)))) (null hits)))
+               ;; Hide both the entry point and top hit and require 10 other live results.
+               (br-ok (with-ok ((hits exact)
+                                (ep (vsv/vseg-read-node-pk vw (vsv/vsegheader-entry-point (vsv/vectorsegview-hdr vw)))))
+                        (and (not (null hits))
+                             (let* ((top (vc/vechit-pk (car hits)))
+                                    (deleted (vc/vec-delete (vc/vec-delete vs-map ep) top)))
+                               (with-ok ((ann (vc/vec-search deleted q 10 64 nil nil)))
+                                 (let ((scores (build-score-map ann (map))))
+                                   (and (fx= (len ann) 10) (not (has scores ep)) (not (has scores top))))))))))
+          (first-failure (list exact-par ann-par f0 (filtered-plan-p vs-map q 6 t)
+                               (filtered-plan-p vs-map q 90 nil) (filtered-plan-p vs-map q 360 nil) br-ok) 1)))))
+
+  ;; Distinguish absent values from failed reads on the same live or deleted PK.
+  (def- present-p ((vs vc/VecSidecar) (pk i64) (want bool)) -> bool
+    (with-ok ((v (vc/vec-sidecar-get vs pk))) (equal (not (null v)) want)))
+
+  ;; Test 5: Exact-max-bytes zero-growth delete/incarnation, host-mapped vs heap-backed accounting, rebuild & 1000x128 parity.
+  (def test-lifecycle-budget-and-1000x128 () -> i64
+    (let ((dim 128) (n 1000))
+      (bind (pks raws toks s1) (mk-corpus n dim 99991)
+        (let* ((idx (fixture-ok (vseg/admv-index-build 1 1 (vc/MetricCosine) dim 16 64 pks raws toks) "ix1000"))
+               (admh (vseg/admv-encode idx))
+               (eb (ext-bytes-from-str admh))
+               (vw-m (fixture-ok (vsv/admh-open-view-ext eb t nil "vec-import-5-1") "vw-m"))
+               (vw-h (fixture-ok (vsv/admh-open-view-ext eb nil nil "") "vw-h"))
+               ;; Fixed metadata bytes for 1000 nodes: 4000 + 125 + 1024 = 5149 B; heap-backed adds ~630 KiB!
+               (tight-mb 8192)
+               (vs-m (fixture-ok (vc/vec-sidecar-from-mapped-view vw-m tight-mb) "vs-m"))
+               ;; Identical heap-backed view MUST be rejected under tight-mb!
+               (heap-rej (vec-error-p (vc/vec-sidecar-from-mapped-view vw-h tight-mb) 5))
+               ;; Exact-admission-limit delete & row-incarnation test (0 bytes headroom!):
+               (exact-mb (vc/vec-sidecar-est-bytes vs-m))
+               (vs-ex (fixture-ok (vc/vec-sidecar-from-mapped-view vw-m exact-mb) "vs-ex"))
+               (vs-ex1 (vc/vec-delete vs-ex 42))
+               (vs-ex2 (vc/vec-delete vs-ex1 42))
+               (vs-ex3 (vc/vec-on-row-incarnation vs-ex2 43 t nil (vc/make-vectoken 43 129)))
+               (vs-ex4 (vc/vec-on-row-incarnation vs-ex3 43 t nil (vc/make-vectoken 999 0)))
+               (vs-ex5 (vc/vec-on-row-incarnation vs-ex4 44 nil nil (vc/make-vectoken 44 132)))
+               ;; Original vs-ex still has pk=42 live (pure persistence!), est-bytes had ZERO growth!
+               (zero-growth-ok (and (fx= (vc/vec-sidecar-est-bytes vs-ex5) exact-mb)
+                                    (cases-pass-p
+                                      (list (cons vs-ex 1000) (cons vs-ex1 999) (cons vs-ex2 999)
+                                            (cons vs-ex3 999) (cons vs-ex4 998) (cons vs-ex5 997))
+                                      (lambda ((row (pair vc/VecSidecar i64))) -> bool
+                                        (fx= (vc/vec-sidecar-live-count (car row)) (cdr row))))
+                                    (present-p vs-ex 42 t)
+                                    (present-p vs-ex5 42 nil)
+                                    (present-p vs-ex3 43 t)
+                                    (present-p vs-ex4 43 nil)
+                                    (present-p vs-ex5 44 nil)))
+               ;; Rebuild of ShardMapped under tight-mb fails atomically with VecCapacityExceeded!
+               (reb-fail (vec-error-p (vc/vec-rebuild-shards-checked vs-m t) 5))
+               ;; Rebuild with sufficient max-bytes materializes into heap shards split at vec-shard-cap-for-dim(128)=1927!
+               (vs-big (fixture-ok (vc/vec-sidecar-from-mapped-view vw-m 67108864) "vs-big"))
+               (reb-ok (with-ok ((pr (vc/vec-rebuild-shards-checked (vc/vec-delete vs-big 10) t)))
+                         (and (equal (cdr pr) "vec-import-5-1")
+                              (not (vc/vec-sidecar-has-mapped-p (car pr)))
+                              (fx= (vc/vec-sidecar-live-count (car pr)) 999)
+                              (present-p (car pr) 10 nil))))
+               ;; 1000x128 exact & ANN parity: ShardMapped vs AdmvIndex AND vs heap-backed VectorSegView!
+               (q (car (mk-vec-loop 0 dim 7 s1 (vec-make dim 0.0))))
+               (vs-hv (fixture-ok (vc/vec-sidecar-from-mapped-view vw-h 67108864) "vs-hv"))
+               (par-1000 (and (top-ten-parity-p (vseg/admv-search idx q 10 64 t nil)
+                                               (vc/vec-search vs-big q 10 64 t nil))
+                              (top-ten-parity-p (vc/vec-search vs-big q 10 64 nil nil)
+                                               (vc/vec-search vs-hv q 10 64 nil nil))))
+               ;; vec-put replacement on mapped PK keeps single-live-PK invariant & vec-promote-delta keeps ShardMapped!
+               (vs-rep (fixture-ok (vc/vec-put vs-big 5 q (vc/make-vectoken 777 1)) "rep"))
+               (vs-pro (vc/vec-promote-delta vs-rep))
+               (rep-ok (and (fx= (vc/vec-sidecar-live-count vs-rep) 1000)
+                            (fx= (vc/vec-sidecar-delta-count vs-rep) 1)
+                            (vc/vec-sidecar-has-mapped-p vs-pro)
+                            (fx= (vc/vec-sidecar-shard-count vs-pro) 2)
+                            (fx= (vc/vec-sidecar-live-count vs-pro) 1000))))
+          (first-failure (list heap-rej zero-growth-ok reb-fail reb-ok par-1000
+                         rep-ok) 1))))))

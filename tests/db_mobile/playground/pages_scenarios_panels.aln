@@ -1,0 +1,165 @@
+;;; tests/db_mobile/playground/pages_scenarios_panels.aln -- Steps for the live panels: search, notes, bulk sync,
+;;; scaling, bench, reopen, coalescing and lane exhaustion.
+
+(module playground.pages_scenarios_panels
+  (import playground.pages_steps :only (arr bi bind-step call-step cb db-error ex ex2 ja jq jqs out-code ref rf-opt
+                                        s-out step try-step))
+  (import playground.pages_scenarios_kit :only (s-out-x small-boot s-ctrl inv var-is))
+  (export dsl-search dsl-notes dsl-bulk dsl-scale-bench dsl-reopen dsl-coalesce dsl-max-lanes)
+
+  ;; Boot 1,000 docs + 256 HNSW vectors (seal stays unloaded), run all 5 BM25 chips, and all 3 Panel 2 modes.
+  (def dsl-search () -> (list str)
+    (list (s-ctrl "ctrl" "")
+          (call-step "boot" (list "ctrl" "boot") "{\"initialDocs\":1000,\"initialVecDocs\":256}")
+          (s-out "boot"
+                 (arr (ref "boot" "docCount") (ref "boot" "vecCount") (ref "ctrl" "sealLoadedBytes")))
+          (step "each" (jq "q") (ja (jqs (list "al" "wasm" "sync" "encrypt" "vector") nil)) (arr (call-step "r" (list "ctrl" "searchBm25") (ref "q") (bi "6")) (s-out-x (ex2 "cat" (jq "chip-") (ref "q"))
+                                              (arr (ex "len" (ref "r" "hits")) (ref "r" "latencyMs")))))
+          (step "each" (jq "m") (ja (jqs (list "bm25" "vector" "hybrid") nil)) (arr (call-step "r" (list "ctrl" "searchVectorOrHybrid") (jq "offline encrypted sync") (ref "m") (bi "5")) (s-out-x (ex2 "cat" (jq "mode-") (ref "m"))
+                                              (ex "len" (ref "r" "hits")))))))
+
+  ;; Try a rejected note add (w, title expr, body expr), emitting its code and message under k.
+  (def- reject-note ((k str) (w str) (title str) (body str)) -> (list str)
+    (list (try-step k (list "ctrl" "addReplicaNote") (jq w) title body) (out-code k k)
+          (s-out (cat k "-msg") (rf-opt (list k "raw" "message") t))))
+
+  ;; Panel 3: UTF-8 / Unicode-whitespace / >128 KiB rejections without PK burn, then single-flight sync coalescing.
+  (def dsl-notes () -> (list str)
+    (let ((lanes (arr (ref "ctrl" "nextNotePkA") (ref "ctrl" "nextNotePkB"))))
+      (append (list (s-out "pk-before" lanes))
+              (reject-note "rj1" "A" (ex2 "rep" "\"\\u6f22\"" "100") (jq "valid body"))
+              (reject-note "rj2" "A" "\"\\u00a0\\ufeff\\u3000\"" (jq "valid body"))
+              (reject-note "rj3" "A" (ex2 "rep" (jq "a") "140000") (jq "valid body"))
+              (reject-note "rj4" "B" (jq "valid title") (ex2 "rep" "\"\\u6f22\"" "180"))
+              (list (s-out "pk-after" lanes)
+                    (call-step "" (list "ctrl" "addReplicaNote") (jq "A") (jq "Mobile Offline Draft") (jq "Written on Replica A while offline"))
+                    (call-step "" (list "ctrl" "addReplicaNote") (jq "B") (jq "Desktop Review Note") (jq "Written on Replica B while offline"))
+                    (call-step "" (list "ctrl" "editReplicaNote") (jq "A") (bi "1") (jq "Updated checklist body on Replica A"))
+                    (bind-step "seq0" (ref "ctrl" "syncPassSeq"))
+                    (step "all" (jq "sy") (arr (inv "ctrl" "syncReplicas" nil) (inv "ctrl" "syncReplicas" nil)))
+                    (s-out "coalesce-pass"
+                           (arr (ref "seq0") (ref "ctrl" "syncPassSeq") (ex2 "eq" (ref "sy" "0" "passId") (ref "sy" "1" "passId")) (ex2 "eq" (ref "sy" "0") (ref "sy" "1"))))
+                    (s-out "coalesce" (arr (ref "sy" "0" "converged") (ref "sy" "1" "converged") (ex "len" (ref "sy" "0" "notesA"))))
+                    (s-out "coalesce-a" (ref "sy" "0" "notesA"))
+                    (s-out "coalesce-b" (ref "sy" "0" "notesB"))))))
+
+  ;; Add bulk note #i (loop var) to replica w and push its pk onto env array arr.
+  (def- bulk-add ((w str) (arr str)) -> (list str)
+    (list (call-step "ra" (list "ctrl" "addReplicaNote") (jq w) (ex2 "cat" (jq (cat "Bulk " w " #")) (ref "i")) (ex2 "cat" (jq (cat "Payload " w " ")) (ref "i")))
+          (step "push" (jq arr) (ref "ra" "pk"))))
+
+  ;; Panel 3: 140 bulk notes (>64-row cursor pages, disjoint parity lanes), then a 1-round paused pass and its resume.
+  (def dsl-bulk () -> (list str)
+    (list (bind-step "pa" "[]") (bind-step "pb" "[]")
+          (step "for" (jq "i") "0" "70" (ja (append (bulk-add "A" "pa") (bulk-add "B" "pb"))))
+          (s-out "lanes" (arr (ref "pa") (ref "pb")))
+          (step "set" (arr (jq "ctrl")) (jq "listReplicaNotes") (ex2 "throw" (jq "injected listing failure") (jq "")))
+          (try-step "s0" (list "ctrl" "syncReplicas") (cat "{\"maxRounds\":1,\"roundBudget\":" (bi "1") "}"))
+          (step "del" (arr (jq "ctrl")) (jq "listReplicaNotes"))
+          (s-out "paused0" (arr (rf-opt (list "s0" "err") t) (ref "ctrl" "_pausedPassId")))
+          (call-step "s1" (list "ctrl" "syncReplicas") (cat "{\"maxRounds\":1,\"roundBudget\":" (bi "1") "}"))
+          (s-out "paused" (arr (ref "s1" "paused") (ref "s1" "status") (ref "s1" "passId")))
+          (call-step "s2" (list "ctrl" "syncReplicas") (cat "{\"maxRounds\":128,\"roundBudget\":" (bi "16") "}"))
+          (s-out "resumed"
+                 (arr (ref "s2" "passId") (ref "s2" "converged") (ex "len" (ref "s2" "notesA"))))
+          (s-out "resumed-a" (ref "s2" "notesA")) (s-out "resumed-b" (ref "s2" "notesB"))))
+
+  ;; Scale to 10,000 docs with instant search, then the bench bounds guard and a matched-query bench.
+  (def dsl-scale-bench () -> (list str)
+    (list (call-step "sc" (list "ctrl" "scaleCorpusTo") "10000")
+          (call-step "w" (list "ctrl" "searchBm25") (jq "wasm") (bi "6"))
+          (s-out "scale" (arr (ref "sc" "docCount") (ex "len" (ref "w" "hits"))))
+          (try-step "b0" (list "ctrl" "runMicroBenchmark") "0") (out-code "bench0" "b0")
+          (try-step "b1" (list "ctrl" "runMicroBenchmark") "5000") (out-code "bench5000" "b1")
+          (call-step "bn" (list "ctrl" "runMicroBenchmark") "5" (jq "offline encrypted sync"))
+          (s-out "bench"
+                 (arr (ref "bn" "query") (ref "bn" "bm25Ms") (ref "bn" "vecMs") (ref "bn" "rrfMs")))
+          (step "start" (jq "bp") (ja (jqs (list "ctrl" "runMicroBenchmark") nil)) "[200]")
+          (call-step "" (list "ctrl" "resetPlayground") (small-boot))
+          (step "try_await" (jq "br") (ref "bp"))
+          (s-out "bench-reset" (arr (ref "br" "ok") (rf-opt (list "br" "raw" "code") t)))
+          (call-step "" (list "ctrl" "dispose"))))
+
+  ;; Non-destructive reopen over one in-memory provider: persisted note, recovered parity lanes, and Reset Data.
+  (def dsl-reopen () -> (list str)
+    (let* ((pv ",\"inMemoryProvider\":{\"$r\":\"prov\"}")
+           (pk-100 (ex2 "eq" (ref "n" "pk") (bi "100")))
+           (titled (ex2 "eq" (ref "n" "title") (jq "Persisted Across Reload")))
+           (found (ex "some" (arr (ref "l2") (jq "n") (ex2 "and" pk-100 titled)))))
+      (list (call-step "prov" (list "app" "createInMemoryOpfsProvider"))
+            (s-ctrl "c1" pv) (call-step "" (list "c1" "boot") (small-boot))
+            (call-step "n1" (list "c1" "addReplicaNote") (jq "A") (jq "Persisted Across Reload") (jq "Survives page refresh"))
+            (call-step "" (list "c1" "dispose"))
+            (s-ctrl "c2" pv) (call-step "b2" (list "c2" "boot") (small-boot))
+            (call-step "l2" (list "c2" "listReplicaNotes") (jq "A"))
+            (s-out "reopen" (arr (ref "n1" "pk") (ref "b2" "docCount") found (ref "c2" "nextNotePkA") (ref "c2" "nextNotePkB")))
+            (call-step "n2" (list "c2" "addReplicaNote") (jq "A") (jq "After Reload Note") (jq "No PK collision"))
+            (try-step "rbad" (list "c2" "resetPlayground") "{\"initialDocs\":1.5,\"initialVecDocs\":16}")
+            (call-step "lk" (list "c2" "listReplicaNotes") (jq "A"))
+            (s-out "reset-bad" (arr (rf-opt (list "rbad" "raw" "code") t) (ex "len" (ref "lk")) (ex "not" (ref "c2" "catalogDb" "closed")) (ex "not" (ref "c2" "repA" "closed")) (ex "not" (ref "c2" "repB" "closed"))))
+            (call-step "r2" (list "c2" "resetPlayground") (small-boot))
+            (call-step "l3" (list "c2" "listReplicaNotes") (jq "A"))
+            (s-out "reset" (arr (ref "n2" "pk") (ref "r2" "docCount") (ex "len" (ref "l3"))))
+            (call-step "" (list "c2" "dispose")))))
+
+  ;; Concurrent scaleCorpusTo coalescing and the scale-vs-reset race (the reset cancels the scale).
+  (def dsl-coalesce () -> (list str)
+    (list (s-ctrl "c3" "") (call-step "" (list "c3" "boot") (small-boot))
+          (step "all" (jq "sc") (arr (inv "c3" "scaleCorpusTo" (list "600")) (inv "c3" "scaleCorpusTo" (list "600"))))
+          (step "all" (jq "rr") (arr (inv "c3" "scaleCorpusTo" (list "1600")) (inv "c3" "resetPlayground" (list (small-boot)))))
+          (call-step "w3" (list "c3" "searchBm25") (jq "wasm") (bi "4"))
+          (s-out "coalesce-scale"
+                 (arr (ref "sc" "0" "docCount") (ref "sc" "1" "docCount") (ref "rr" "1" "docCount") (ref "c3" "docCount") (ref "rr" "0" "cancelled") (ex "len" (ref "w3" "hits"))))
+          (call-step "" (list "c3" "dispose"))))
+
+  ;; Form ops for the note-add action script on controller c4: the body input holds a lone UTF-16 surrogate, the
+  ;; offline toggle is on (no auto-sync), and the remaining DOM ops are no-ops.
+  (def- surrogate-form-ops () -> str
+    (let ((noop (cb nil nil nil "null" nil))
+          (input (ex "cond" (arr (var-is (list "op" "id") "rep-a-title") (jq "Surrogate note") "\"x\\ud83d\""))))
+      (cat "{\"val\":" (cb nil (list "op") nil input nil) ",\"chk\":" (cb nil (list "op") nil "true" nil)
+           ",\"show\":" noop ",\"setv\":" noop ",\"enable\":" noop ",\"notes\":" (cb t nil nil "null" nil)
+           ",\"call\":" (cb t (list "op") (list (call-step "" (list "c4" "addReplicaNote") (ref "op" "w") (ref "op" "t") (ref "op" "b")))
+                              "{}" nil)
+           "}")))
+
+  ;; Lane exhaustion at the i61 maximum (2^60 - 2 on Replica A, 2^60 - 1 on Replica B) and an out-of-range edit pk.
+  (def dsl-max-lanes () -> (list str)
+    (list (s-ctrl "c4" "") (call-step "" (list "c4" "boot") (small-boot))
+          (try-step "sform" (list "app" "runPlan") (jq "act") "{\"a\":\"add\",\"x\":\"A\",\"y\":null}" (surrogate-form-ops) "{\"by\":{}}" "null" "true")
+          (call-step "sl" (list "c4" "listReplicaNotes") (jq "A"))
+          (s-out "surrogate" (arr (ref "sform" "ok") (ex "some" (arr (ref "sl") (jq "n") (ex2 "eq" (ref "n" "body") "\"x\\ufffd\"")))))
+          (step "set" (arr (jq "c4")) (jq "nextNotePkA") (bi "1152921504606846974"))
+          (call-step "m1" (list "c4" "addReplicaNote") (jq "A") (jq "Max A") (jq "lane top"))
+          (try-step "m2" (list "c4" "addReplicaNote") (jq "A") (jq "Past A") (jq "exhausted"))
+          (step "set" (arr (jq "c4")) (jq "nextNotePkB") (bi "1152921504606846975"))
+          (call-step "m3" (list "c4" "addReplicaNote") (jq "B") (jq "Max B") (jq "lane top"))
+          (try-step "m4" (list "c4" "editReplicaNote") (jq "A") (bi "4611686018427387904") (jq "x"))
+          (s-out "max-lane"
+                 (arr (ref "m1" "pk") (ex "isNull" (ref "c4" "nextNotePkA")) (rf-opt (list "m2" "raw" "code") t) (ref "m3" "pk") (ex "isNull" (ref "c4" "nextNotePkB")) (rf-opt (list "m4" "raw" "code") t)))
+          (try-step "m5" (list "c4" "editReplicaNote") (jq "A") "true" (jq "x"))
+          (try-step "m6" (list "c4" "searchBm25") (jq "wasm") (bi "0"))
+          (step "set" (arr (jq "c4")) (jq "syncClockMs") (ex "inf" "1"))
+          (try-step "m7" (list "c4" "addReplicaNote") (jq "B") (jq "Clock") (jq "infinite"))
+          (call-step "nb0" (list "c4" "listReplicaNotes") (jq "B"))
+          (bind-step "lb0" (ref "c4" "nextNotePkB"))
+          (bind-step "ck0" (ref "c4" "syncClockMs"))
+          (try-step "mc1" (list "c4" "addReplicaNote") (jq "C") (jq "Wrong replica") (jq "rejected"))
+          (try-step "mc2" (list "c4" "editReplicaNote") (jq "C") (ref "nb0" "0" "pk") (jq "rejected"))
+          (try-step "mc3" (list "c4" "addReplicaNote") (ex2 "new" (ref "String") "[\"A\"]") (jq "Boxed") (jq "x"))
+          (call-step "nb1" (list "c4" "listReplicaNotes") (jq "B"))
+          (s-out "replica-c" (arr (rf-opt (list "mc1" "raw" "code") t) (rf-opt (list "mc2" "raw" "code") t) (rf-opt (list "mc3" "raw" "code") t) (ex2 "eq" (ref "nb0" "length") (ref "nb1" "length")) (ex2 "eq" (ref "lb0") (ref "c4" "nextNotePkB")) (ex2 "eq" (ref "ck0") (ref "c4" "syncClockMs"))))
+          (step "set" (arr (jq "c4") (jq "catalogDb")) (jq "maintain") (cb t nil (list (step "throw_val" (db-error "io-error" "injected flush"))) "null" nil))
+          (try-step "sf1" (list "c4" "scaleCorpusTo") "1040")
+          (bind-step "sf1n" (arr (ref "c4" "docCount") (ref "c4" "_unflushed")))
+          (step "del" (arr (jq "c4") (jq "catalogDb")) (jq "maintain"))
+          (call-step "sf2" (list "c4" "scaleCorpusTo") "1040")
+          (s-out "flush-retry"
+                 (arr (rf-opt (list "sf1" "raw" "code") t) (ref "sf1n" "0") (ref "sf1n" "1") (ref "sf2" "docCount") (ref "c4" "_unflushed") (ref "sf2" "cancelled")))
+          (try-step "m8" (list "c4" "scaleCorpusTo") "-1")
+          (step "set" (arr (jq "c4")) (jq "syncClockMs") (bi "6000"))
+          (step "start" (jq "sp") (ja (jqs (list "c4" "syncReplicas") nil)) "[]")
+          (try-step "m9" (list "c4" "syncReplicas") "{\"maxRounds\":1.5}")
+          (step "await" (jq "") (ref "sp"))
+          (s-out "strict-args" (arr (rf-opt (list "m5" "raw" "code") t) (rf-opt (list "m6" "raw" "code") t) (rf-opt (list "m7" "raw" "code") t) (rf-opt (list "m8" "raw" "code") t) (rf-opt (list "m9" "raw" "code") t)))
+          (call-step "" (list "c4" "dispose")))))

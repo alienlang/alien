@@ -1,0 +1,88 @@
+;;; tests/db_mobile/playground/pages_scenarios_panel_checks.aln -- Checks of the live panel outputs.
+
+(module playground.pages_scenarios_panel_checks
+  (import sjson :as j)
+  (import playground.pages_steps :only (is-int is-str ov va))
+  (import str :as s)
+  (import playground.pages_scenarios_kit :only (numf same-json code-is))
+  (export checks-panels)
+
+  ;; True when every decoded pk in xs[i..) has parity par and is new to seen, accumulating into seen.
+  (def- lanes-ok ((xs any) (i i64) (par i64) (seen any)) -> any
+    (cond
+      ((or (null seen) (not (vecp xs)) (fx>= i (len xs))) seen)
+      ((not (and (fixnump (va xs i)) (fx= (fxmod (va xs i) 2) par) (not (has seen (str (va xs i)))))) nil)
+      (t (lanes-ok xs (fx+ i 1) par (put seen (str (va xs i)) t)))))
+
+  ;; True when decoded x is a finite JSON number >= 0 (null, NaN, and negative latencies are rejected).
+  (def- finite-ms-p ((x any)) -> bool
+    (let ((v (numf x)))
+      (and (f64= v v) (f64= (f64- v v) 0.0) (not (f64< v 0.0)))))
+
+  ;; True when the coalesced syncs [seq-before, seq-after, same passId, same result] ran exactly one underlying pass.
+  (def- coalesce-pass-ok ((cp any)) -> bool
+    (and (fixnump (va cp 0)) (is-int (va cp 1) (fx+ (if (fixnump (va cp 0)) (va cp 0) 0) 1))
+         (j/json-true-p (va cp 2)) (j/json-true-p (va cp 3))))
+
+  ;; True when output k is a [hits, finite latency >= 0] pair with at least one hit.
+  (def- chip-ok ((o any) (k str)) -> bool
+    (and (fixnump (va (ov o k) 0)) (fx>= (va (ov o k) 0) 1) (finite-ms-p (va (ov o k) 1))))
+
+  ;; True when note-rejection output k carries invalid-input and a message containing needle.
+  (def- reject-ok ((o any) (k str) (needle str)) -> bool
+    (and (code-is o k "invalid-input") (stringp (ov o (cat k "-msg"))) (s/contains (ov o (cat k "-msg")) needle)))
+
+  ;; Live panel checks over decoded outputs o.
+  (def checks-panels ((o any)) -> (list any)
+    (let ((pz (ov o "paused"))
+          (rs (ov o "resumed"))
+          (bn (ov o "bench")))
+      (list (cons "boot" (equal (j/encode (ov o "boot")) "[1000,256,0]"))
+            (cons "chips"
+                  (and (chip-ok o "chip-al") (chip-ok o "chip-wasm") (chip-ok o "chip-sync") (chip-ok o "chip-encrypt")
+                               (chip-ok o "chip-vector")))
+            (cons "modes" (and (fixnump (ov o "mode-bm25")) (fx>= (ov o "mode-bm25") 1) (fx<= (ov o "mode-bm25") 5)
+                               (is-int (ov o "mode-vector") 5) (is-int (ov o "mode-hybrid") 5)))
+            (cons "utf8" (and (reject-ok o "rj1" "UTF-8 bytes") (reject-ok o "rj2" "empty") (reject-ok o "rj3" "140000 B")
+                              (reject-ok o "rj4" "UTF-8 bytes") (same-json (ov o "pk-before") (ov o "pk-after"))))
+            (cons "coalesce"
+                  (and (equal (j/encode (ov o "coalesce")) "[true,true,5]") (coalesce-pass-ok (ov o "coalesce-pass"))
+                                  (same-json (ov o "coalesce-a") (ov o "coalesce-b"))))
+            (cons "lanes" (let ((s1 (lanes-ok (va (ov o "lanes") 0) 0 0 (make-map))))
+                            (and (not (null s1)) (fx= (len (va (ov o "lanes") 0)) 70)
+                                 (let ((s2 (lanes-ok (va (ov o "lanes") 1) 0 1 s1)))
+                                      (and (not (null s2)) (fx= (len (map-keys s2)) 140))))))
+            (cons "pause" (and (j/json-true-p (va pz 0)) (is-str (va pz 1) "paused") (fixnump (va pz 2))
+                               (is-str (va (ov o "paused0") 0) "injected listing failure")
+                               (same-json (va (ov o "paused0") 1) (va pz 2))
+                               (is-int (va rs 0) (if (fixnump (va pz 2)) (va pz 2) -1)) (j/json-true-p (va rs 1))
+                               (is-int (va rs 2) 145)
+                               (same-json (ov o "resumed-a") (ov o "resumed-b"))))
+            (cons "scale" (equal (j/encode (ov o "scale")) "[10000,6]"))
+            (cons "bench" (and (code-is o "bench0" "bad-argument") (code-is o "bench5000" "bad-argument")
+                               (is-str (va bn 0) "offline encrypted sync") (finite-ms-p (va bn 1)) (finite-ms-p (va bn 2))
+                               (finite-ms-p (va bn 3))))
+            (cons "strict-args" (equal (j/encode (ov o "strict-args"))
+                                       (cat "[\"bad-argument\",\"bad-argument\",\"capacity-exceeded\",\"bad-argument\","
+                                            "\"bad-argument\"]")))
+            (cons "reset-bad" (equal (j/encode (ov o "reset-bad")) "[\"bad-argument\",4,true,true,true]"))
+            (cons "replica-c" (equal (j/encode (ov o "replica-c"))
+                                     "[\"bad-argument\",\"bad-argument\",\"bad-argument\",true,true,true]"))
+            (cons "surrogate" (equal (j/encode (ov o "surrogate")) "[true,true]"))
+            (cons "flush-retry" (equal (j/encode (ov o "flush-retry")) "[\"io-error\",1040,1000,1040,0,false]"))
+            (cons "bench-reset" (and (j/json-false-p (va (ov o "bench-reset") 0)) (stringp (va (ov o "bench-reset") 1))))
+            (cons "max-lane" (equal (j/encode (ov o "max-lane"))
+                                    (cat
+                                      "[\"1152921504606846974\",true,\"capacity-exceeded\",\"1152921504606846975\",true,"
+                                         "\"bad-argument\"]")))
+            (cons "reopen" (let ((ro (ov o "reopen")))
+                             (and (is-int (va ro 0) 100) (is-int (va ro 1) 40) (j/json-true-p (va ro 2))
+                                  (fixnump (va ro 3)) (fx> (va ro 3) 100) (fx= (fxmod (va ro 3) 2) 0)
+                                  (fixnump (va ro 4)) (fx> (va ro 4) 100) (fx= (fxmod (va ro 4) 2) 1))))
+            (cons "reset"
+                  (let ((rz (ov o "reset")))
+                       (and (fixnump (va rz 0)) (not (fx= (va rz 0) 100)) (is-int (va rz 1) 40) (is-int (va rz 2) 2))))
+            (cons "scale-race" (let ((cs (ov o "coalesce-scale")))
+                                 (and (is-int (va cs 0) 600) (is-int (va cs 1) 600) (is-int (va cs 2) 40)
+                                      (is-int (va cs 3) 40)
+                                      (j/json-true-p (va cs 4)) (fixnump (va cs 5)) (fx>= (va cs 5) 1))))))))

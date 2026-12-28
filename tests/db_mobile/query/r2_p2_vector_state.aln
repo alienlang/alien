@@ -1,0 +1,77 @@
+;;; tests/db_mobile/query/r2_p2_vector_state.aln -- FullState fixtures: legacy import and export requests, snapshot
+;;; reopen, and readers of their replies.
+
+(module r2_p2_vector_state
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vseg)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_full :as fstep)
+  (import r2_p2_vector_kit :only (with-ok))
+  (export mk-ready-full full-call import-vector export-vector reopen-vector reopen-status export-bytes legacy-admv
+          admv-count-p bound-admh-p)
+
+  ;; Create a READY state with the PK and vector columns used by legacy actions.
+  (def mk-ready-full () -> fstep/FullState
+    (let* ((st0 (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+           (c1 (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvBool nil) (pr/MvBool nil)
+                               (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+           (c2 (pr/MvList (vec (pr/MvInt 2) (pr/MvStr "v") (pr/MvInt 3) (pr/MvBool nil) (pr/MvBool t)
+                               (pr/MvInt 256) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+           (tbl (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "items") (pr/MvInt 1) (pr/MvStr "id")
+                                (pr/MvInt 0) (pr/MvInt 0) (pr/MvList (vec c1 c2)))))
+           (body (pr/MvList (vec (pr/MvList (vec tbl)) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-NONE))
+                                 (pr/MvInt 0) (pr/MvInt 33554432) (pr/MvInt 65536)
+                                 (pr/MvInt 1) (pr/MvBytes "12345678") (pr/MvInt 1))))
+           (req (res/result-unwrap-or (pr/admq-encode (pr/OP-CREATE) body) "")))
+      (fstep/fullstepout-state (fstep/full-step-raw st0 req))))
+
+  ;; Execute one ADMQ request on FullState and return `(new-state . (status . body))`.
+  (def full-call ((st fstep/FullState) (op i64) (body pr/Mv)) -> (pair fstep/FullState (pair i64 pr/Mv))
+    (let* ((req (res/result-unwrap-or (pr/admq-encode op body) ""))
+           (out (fstep/full-step-raw st req)))
+      (match (pr/admr-decode (fstep/fullstepout-resp out) (pr/ADMP-MAX-HEAP-BYTES))
+        ((res/Ok msg) (cons (fstep/fullstepout-state out) (cons (pr/msg-code msg) (pr/msg-body msg))))
+        ((res/Err _) (cons (fstep/fullstepout-state out) (cons -1 (pr/MvNull)))))))
+
+  ;; Import with the legacy action 26 wire format, 4 MiB budget and table 1.
+  (def import-vector ((st fstep/FullState) (sid i64) (raw str)) -> (pair fstep/FullState (pair i64 pr/Mv))
+    (full-call st (pr/OP-MAINTAIN)
+      (pr/MvList (vec (pr/MvInt 26) (pr/MvInt sid) (pr/MvInt 4194304) (pr/MvBytes raw) (pr/MvInt 1)))))
+
+  ;; Legacy action 25 exports either ADMH or the inline ADMV fallback.
+  (def export-vector ((st fstep/FullState) (sid i64)) -> (pair fstep/FullState (pair i64 pr/Mv))
+    (full-call st (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 25) (pr/MvInt sid)))))
+
+  ;; Reopen from snapshot bytes, preserving the raw response for error checks.
+  (def reopen-vector ((st fstep/FullState) (sid i64) (tid i64) (cap i64)
+                       (dirty bool) (id str) (raw str) (cert bool)) -> fstep/FullStepOut
+    (fstep/full-vec-reopen-ext st sid tid cap dirty id (ext-bytes-from-str raw) cert))
+
+  ;; Decode a response's exact status, preserving malformed replies as -1.
+  (def reopen-status ((out fstep/FullStepOut)) -> i64
+    (match (pr/admr-decode (fstep/fullstepout-resp out) (pr/ADMP-MAX-HEAP-BYTES))
+      ((res/Ok m) (pr/msg-code m)) ((res/Err _) -1)))
+
+  ;; Read the first bytes value from a legacy export response while preserving a missing body.
+  (def export-bytes ((reply pr/Mv)) -> (? str)
+    (let ((xs (sc/mv-as-list reply)))
+      (if (null xs) nil (sc/mv-as-bytes (vec-ref xs 0)))))
+
+  ;; Require a successful legacy response with ADMV bytes.
+  (def legacy-admv ((reply (pair i64 pr/Mv))) -> (? str)
+    (let ((raw (export-bytes (cdr reply))))
+      (if (and (fx= (car reply) 0) (not (null raw)) (equal (sub raw 0 4) "ADMV")) raw nil)))
+
+  ;; Require an exact entry count when decoding a VecSidecar snapshot.
+  (def admv-count-p ((raw (? str)) (count i64)) -> bool
+    (and (not (null raw))
+         (with-ok ((dec (vc/vec-seg-decode raw))) (fx= (len (cdr (cdr dec))) count))))
+
+  ;; Require both rewritten header fields and a successful eager decode.
+  (def bound-admh-p ((raw str) (tid i64) (cid i64)) -> bool
+    (with-ok ((hdr (vseg/admv-peek-header raw)))
+      (and (fx= (vseg/admvheader-tid hdr) tid) (fx= (vseg/admvheader-col-id hdr) cid)
+           (res/ok-p (vseg/admv-decode raw))))))

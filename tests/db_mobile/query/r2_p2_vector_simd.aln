@@ -1,0 +1,158 @@
+;;; tests/db_mobile/query/r2_p2_vector_simd.aln -- SIMD distance leaves, the certified-lane gate, exact rescoring and
+;;; equal-distance PK ties.
+
+(module r2_p2_vector_simd
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vseg)
+  (import db_mobile.vector_seg_view :as vsv)
+  (import r2_p2_vector_kit :only (with-ok fixture-ok first-failure int-error-p cases-pass-p mk-corpus open-view
+                                  ordinal-pks))
+  (import r2_p2_vector_graphs :only (push-f32-list mk-near-tie-bad-branch-admh mk-equal-dist-tie-admh mk-tie-pk-vec
+                                     mk-near-orth-tie-admh mk-rescore-margin-admh))
+  (export test-p21b-simd-leaves-and-gates)
+
+  ;; Fill `n` deterministic f32 lanes into a strbuf for P2-1b leaf tests (tail-rec).
+  (def- fill-f32-sb-t ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (fill-f32-sb-t (fx+ i 1) n (strbuf-push-f32! sb (f64/ (f64 (fx- (fxmod (fx* i 37) 201) 100)) 50.0)))))
+
+  ;; Fill `n` deterministic f32 lanes into an `f32-vec` for P2-1b leaf tests (tail-rec).
+  (def- fill-f32-vec-t ((i i64) (n i64) (v !f32-vec)) -> f32-vec
+    (if (fx>= i n) v
+      (fill-f32-vec-t (fx+ i 1) n (f32-vec-set v i (f64/ (f64 (fx- (fxmod (fx* i 29) 199) 99)) 50.0)))))
+
+  ;; Fill the six row IDs used by the 4+2 batch tail fixture.
+  (def- batch-ids ((i i64) (ids !i32-vec)) -> i32-vec
+    (if (fx= i 6) ids (batch-ids (fx+ i 1) (i32-vec-set ids i i))))
+
+  ;; Check exact-bit behavior of `ext-bytes-f32-{dot,l2}-at` across unaligned offsets, dims, subnormals, and cancellation (pure).
+  (def- check-p21b-leaf-edge-cases () -> bool
+    (let* ((raw-f (fill-f32-sb-t 0 384 (strbuf-new 1600)))
+           (q (fill-f32-vec-t 0 384 (f32-vec-make 384 0.0)))
+           (eb0 (ext-bytes-from-str raw-f))
+           (eb1 (ext-bytes-from-str (cat "A" raw-f)))
+           (eb3 (ext-bytes-from-str (cat "ABC" raw-f)))
+           (eb7 (ext-bytes-from-str (cat "ABCDEFG" raw-f)))
+           (ok-z (and (f64= (ext-bytes-f32-dot-at eb0 0 q 0) 0.0)
+                      (f64= (ext-bytes-f32-l2-at eb0 0 q 0) 0.0)
+                      (f64= (ext-bytes-f32-dot-at eb1 1 q 0) 0.0)))
+           (ok-unaligned
+             (and (cases-pass-p (list (cons eb1 1) (cons eb3 3) (cons eb7 7))
+                    (lambda ((row (pair ext-bytes i64))) -> bool
+                      (and (f64= (ext-bytes-f32-dot-at (car row) (cdr row) q 384) (ext-bytes-f32-dot-at eb0 0 q 384))
+                           (f64= (ext-bytes-f32-l2-at (car row) (cdr row) q 384) (ext-bytes-f32-l2-at eb0 0 q 384)))))
+                  (f64= (ext-bytes-f32-dot-at eb1 1 q 1) (ext-bytes-f32-dot-at eb0 0 q 1))
+                  (f64= (ext-bytes-f32-dot-at eb3 3 q 15) (ext-bytes-f32-dot-at eb0 0 q 15))
+                  (f64= (ext-bytes-f32-l2-at eb7 7 q 65) (ext-bytes-f32-l2-at eb0 0 q 65))))
+           (spec-s (strbuf-to-str (push-f32-list (strbuf-new 16) (list 1.0 -1.0 -0.0 1.0e-40))))
+           (eb-sp (ext-bytes-from-str spec-s))
+           (q-sp (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 4 0.0) 0 1.0) 1 1.0) 2 0.0) 3 1.0))
+           (ok-sp (and (f64< (f64-abs-t (ext-bytes-f32-dot-at eb-sp 0 q-sp 4)) 1.0e-38)
+                       (f64< (f64-abs-t (f64- (ext-bytes-f32-l2-at eb-sp 0 q-sp 2) 4.0)) 1.0e-6)))
+           ;; Verify `ext-bytes-f32-dot-batch` (copying & FBIP, unaligned base_off=3, cnt=0, stride=0, 6 rows across 4+2 tail).
+           (ids-b (batch-ids 0 (i32-vec-make 6 0)))
+           (out-shared (f64-vec-make 6 77.0))
+           (out-copy (ext-bytes-f32-dot-batch q eb3 3 64 64 ids-b 0 6 out-shared))
+           ((out-fbip !f64-vec) (ext-bytes-f32-dot-batch q eb3 3 64 64 ids-b 0 6 (f64-vec-make 6 99.0)))
+           (out-zero (ext-bytes-f32-dot-batch q eb0 0 64 64 ids-b 0 0 (f64-vec-make 2 55.0)))
+           (out-s0 (ext-bytes-f32-dot-batch q eb1 1 64 0 ids-b 0 2 (f64-vec-make 2 0.0)))
+           (d0 (ext-bytes-f32-dot-at eb0 0 q 64))
+           (d5 (ext-bytes-f32-dot-at eb0 (fx* 5 256) q 64))
+           (ok-batch
+             (and (f64= (f64-vec-ref out-shared 0) 77.0)
+                  (f64< (f64-abs-t (f64- (f64-vec-ref out-copy 0) d0)) 1.0e-4)
+                  (f64< (f64-abs-t (f64- (f64-vec-ref out-copy 5) d5)) 1.0e-4)
+                  (f64= (f64-vec-ref out-fbip 0) (f64-vec-ref out-copy 0))
+                  (f64= (f64-vec-ref out-fbip 5) (f64-vec-ref out-copy 5))
+                  (f64= (f64-vec-ref out-zero 0) 55.0)
+                  (f64= (f64-vec-ref out-s0 0) (f64-vec-ref out-s0 1))
+                  (f64< (f64-abs-t (f64- (f64-vec-ref out-s0 0) d0)) 1.0e-4))))
+      (and ok-z ok-unaligned ok-sp ok-batch)))
+
+  ;; Absolute value helper for test checks.
+  (def- f64-abs-t ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Check a successful singleton hit's exact PK, then the case-specific score predicate.
+  (def- winner-p ((raw str) (id str) (q f32-vec) (tombs i64) (ef i64) (score-p (fn (f64) bool))) -> bool
+    (let ((view (fixture-ok (open-view raw nil t id) id)))
+      (with-ok ((hits (vsv/vseg-search view (u8-vec-make tombs 0) 0 q 1 ef nil nil)))
+        (and (fx= (len hits) 1) (fx= (car (car hits)) 1) (score-p (cdr (car hits)))))))
+
+  ;; The equal-distance cosine fixtures have exactly zero distance.
+  (def- zero-score-p ((score f64)) -> bool (f64= score 0.0))
+
+  ;; Preserve the PK-only tie check for the near-orthogonal fixture.
+  (def- any-score-p ((_score f64)) -> bool t)
+
+  ;; Verify Wave P2-1b `maxheap-rescore-exact` preserves exact top-1 winner under L2 high-scale f32 rounding and IP cancellation.
+  (def- check-p21b-rescore-l2-ip () -> bool
+    (let* ((dim 64)
+           ;; L2: vw (PK=1) exact=10000001152.0 vs vl exact=10000001296.0 (f32 SIMD rounds vw UP to 10000002048.0).
+           (q-l2 (f32-vec-make dim 0.0))
+           (vw-l2 (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 32 24.0) 16 24.0))
+           (vl-l2 (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 1 36.0))
+           (vf-l2 (f32-vec-set (f32-vec-make dim 0.0) 0 200000.0))
+           ;; IP: vw (PK=1) exact=-400.0 vs vl exact=-200.0 (f32 SIMD cancels +1e10/+400/-1e10 to 0.0).
+           (q-ip (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 1 1.0) 32 100000.0) 16 100000.0))
+           (vw-ip (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 32 0.004) 16 -100000.0))
+           (vl-ip (f32-vec-set (f32-vec-make dim 0.0) 1 200.0))
+           (vf-ip (f32-vec-set (f32-vec-make dim 0.0) 1 -1000.0))
+           (admh-l2 (mk-rescore-margin-admh 0 vw-l2 vl-l2 vf-l2))
+           (admh-ip (mk-rescore-margin-admh 2 vw-ip vl-ip vf-ip)))
+      (and (winner-p admh-l2 "l2-rs" q-l2 10 16 (lambda ((x f64)) -> bool (f64= x 10000001152.0)))
+           (winner-p admh-ip "ip-rs" q-ip 10 16 (lambda ((x f64)) -> bool (f64< x -399.0))))))
+
+  ;; Group 7: Wave P2-1b SIMD leaves (`ext-bytes-f32-{dot,l2}-at`, `ext-bytes-f32-dot-batch`), strict `lanes-certified`
+  ;; gate, near-tie bad-branch fixture, exact rescoring parity across Cosine/L2/IP, and equal-distance PK tie regressions.
+  (def test-p21b-simd-leaves-and-gates () -> i64
+    (let* ((ok-leaves (check-p21b-leaf-edge-cases))
+           ;; 7b. Near-tie bad-branch fixture: default P2-1a opens and rejects deterministically on query visiting u2;
+           ;; certified P2-1b (`certify-lanes = t`) rejects upfront on open!
+           (nt-bytes (mk-near-tie-bad-branch-admh))
+           (nt-eb (ext-bytes-from-str nt-bytes))
+           (ok-nt-cert (int-error-p (vsv/admh-open-view-ext nt-eb nil t "") (vsv/VSEG-ERR-BAD-SEG)))
+           (ok-nt-p21a (with-ok ((vw (vsv/admh-open-view-ext nt-eb nil nil "")))
+                         (int-error-p (vsv/vseg-search vw (u8-vec-make 2 0) 0 (f32-vec-make 1 1.0) 1 2 nil nil) (vsv/VSEG-ERR-BAD-SEG))))
+           ;; 7c. Certified Cosine (unfiltered P2-1b native beam) exact-rescore bit-identity vs `vseg-scalar-dist` & exact=t.
+           (n 120) (dim 64)
+           (ok-cos-p21b
+             (bind (pks vecs toks _s1)
+                   (mk-corpus n dim 13579)
+               (let* ((idx (fixture-ok (vseg/admv-index-build 1 1 (vc/MetricCosine) dim 8 32 pks vecs toks) "p21b-cos-idx"))
+                      (admh (vseg/admv-encode idx))
+                      (vw-c (fixture-ok (open-view admh nil t "p21b-cos") "p21b-cos-open"))
+                      (vw-u (fixture-ok (open-view admh nil nil "p21a-cos") "p21a-cos-open"))
+                      (qv (fixture-ok (vc/vec-validate-and-canon (vc/MetricCosine) dim (vec-ref vecs 7)) "qv"))
+                      (ov (u8-vec-make (fxshr (fx+ n 7) 3) 0)))
+                 (with-ok ((hc (vsv/vseg-search vw-c ov 0 qv 10 32 nil nil))
+                           (hu (vsv/vseg-search vw-u ov 0 qv 10 32 nil nil))
+                           (he (vsv/vseg-search vw-c ov 0 qv 10 32 t nil))
+                           (heu (vsv/vseg-search vw-u ov 0 qv 10 32 t nil)))
+                   (and (fx= (len hc) 10) (not (null he)) (not (null hu))
+                        (fx= (car (car hc)) (car (car he)))
+                        (equal (f64->bits (cdr (car hc))) (f64->bits (cdr (car he))))
+                        (equal (f64->bits (cdr (car hc))) (f64->bits (cdr (car hu))))
+                        (equal he heu))))))
+           ;; Two-hop equal-distance tie: PK 10 -> 20 -> 1 with k=1 and ef=1.
+           (pks10 (vec-set (vec-set (vec-set (mk-tie-pk-vec 10 2 1) 0 10) 1 20) 2 1))
+           (one (f32-vec-make 1 1.0))
+           (ok-tie10 (winner-p (mk-equal-dist-tie-admh pks10 (list 1) t) "t10" one 2 1 zero-score-p))
+           ;; Rescore beyond k+4: among ordinals 1..15 the last has the smallest PK.
+           (pks80 (mk-tie-pk-vec 80 15 1))
+           (ok-tie80 (winner-p (mk-equal-dist-tie-admh pks80 (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) nil)
+                               "t80" one 10 16 zero-score-p))
+           ;; 7f. Seed vs batch key consistency on near-orthogonal `[-2^-60, 1.0]` identical vectors.
+           (pks-no (vec-set (vec-set (mk-tie-pk-vec 10 1 1) 0 10) 1 1))
+           (q-no (f32-vec-set (f32-vec-make 2 0.0) 0 1.0))
+           (ok-no (winner-p (mk-near-orth-tie-admh pks-no) "no10" q-no 2 1 any-score-p))
+           ;; 7h. Valid vseg-search with ef > 4096 (16,400 nodes -> plan 3 beam) must fall back cleanly, not trap in rt_prim_oob.
+           (pk-ef (ordinal-pks 0 1 (vec-make 16400 0)))
+           (ok-ef4097 (winner-p (mk-equal-dist-tie-admh pk-ef (list 1) nil) "ef4097" one 2050 4097 zero-score-p))
+           ;; 7i. Out-of-bounds dim on exported vec-scalar-dist and vseg-scalar-dist returns 0.0 without OOB panic.
+           (fv2 (f32-vec-make 2 1.0))
+           (ok-dist-oob (and (f64= (vc/vec-scalar-dist (vc/MetricL2) 100 fv2 fv2) 0.0)
+                             (f64= (vc/vec-scalar-dist (vc/MetricIP) -1 fv2 fv2) 0.0)
+                             (f64= (vsv/vseg-scalar-dist 0 100 fv2 fv2) 0.0)
+                             (f64= (vsv/vseg-scalar-dist 2 -1 fv2 fv2) 0.0))))
+      (first-failure (list ok-leaves ok-nt-cert ok-nt-p21a ok-cos-p21b ok-tie10
+                         ok-tie80 ok-no (check-p21b-rescore-l2-ip) ok-ef4097 ok-dist-oob) 1))))

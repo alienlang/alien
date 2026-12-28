@@ -1,0 +1,90 @@
+;;; tests/db_mobile/step/sql_migrate_fixtures.aln -- Tables, seeded engines and SQL case checks that the topics of
+;;; sql_migrate_test.aln share.
+
+(module step.sql_migrate_fixtures
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sql_migrate :as sm)
+  (export expect col local-table put-row mk-test-tables commit-ops mk-seeded-engine as-int need-ok commit-staged
+          create error-code-p query-rows-p sql-count-p sql-error-p sql-counts-p sql-errors-p)
+
+  ;; Match the expected shape and fail the test for every other result.
+  (defmacro expect (pattern value body)
+    `(match ,value (,pattern ,body) (_ nil)))
+  ;; Fixture columns have no default.
+  (def col ((name str) (ty sym) (nullable bool)) -> dbt/ColDef
+    (dbt/make-coldef name ty nullable ""))
+  ;; All SQL fixtures are local tables at schema version 1.
+  (def local-table ((id i64) (name str) (pk str) (ids (vec i64))
+                     (cols (list dbt/ColDef)) (limits (vec val/ColLimit))) -> val/MobileTable
+    (val/make-mobiletable (dbt/make-tableschema id name 1 pk cols nil 'local) ids limits (val/SyncLocal) nil 0))
+  ;; Build a single INSERT with its integer primary key in column 0.
+  (defmacro put-row (tid pk &rest values)
+    `(cd/OpPut ,tid (dbt/make-dbrow ,pk (vec (dbt/DbInt ,pk) ,@values))))
+  ;; Build a 2-table list of MobileTables (`users` tid=1, `orders` tid=2) for relational SQL + migration tests.
+  (def mk-test-tables () -> (list val/MobileTable)
+    (list (local-table 1 "users" "id" (vec 1 2 3)
+            (list (col "id" 'i64 nil) (col "region" 'str nil) (col "tier" 'str nil))
+            (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-bytes 32)))
+          (local-table 2 "orders" "oid" (vec 1 2 3)
+            (list (col "oid" 'i64 nil) (col "uid" 'i64 nil) (col "amount" 'i64 nil))
+            (vec (val/col-limit-none) (val/col-limit-none) (val/col-limit-none)))))
+  ;; Stage + append + flush one batch of WriteOps onto an open Engine.
+  (def commit-ops ((eng en/Engine) (ops (list cd/WriteOp))) -> en/Engine
+    (commit-staged (need-ok (en/eng-stage-write eng ops 16777216) "stage failed") "append failed" "flush failed"))
+  ;; Create an initialized, seeded 2-table Engine (3 users, 5 orders).
+  (def mk-seeded-engine () -> en/Engine
+    (let* ((ts (mk-test-tables))
+           (e0 (en/createresult-engine (create ts 1 2 "SALT0001" "eng-create")))
+           (ops (list (put-row 1 1 (dbt/DbText "us") (dbt/DbText "pro"))
+                      (put-row 1 2 (dbt/DbText "us") (dbt/DbText "free"))
+                      (put-row 1 3 (dbt/DbText "eu") (dbt/DbText "pro"))
+                      (put-row 2 10 (dbt/DbInt 1) (dbt/DbInt 100))
+                      (put-row 2 11 (dbt/DbInt 1) (dbt/DbInt 250))
+                      (put-row 2 12 (dbt/DbInt 2) (dbt/DbInt 40))
+                      (put-row 2 13 (dbt/DbInt 3) (dbt/DbInt 300))
+                      (put-row 2 14 (dbt/DbInt 3) (dbt/DbInt 50)))))
+      (commit-ops e0 ops)))
+  ;; Extract i64 from DbInt or -999.
+  (def as-int ((v dbt/DbVal)) -> i64
+    (match v ((dbt/DbInt x) x) (_ -999)))
+  ;; Make fixture setup failures report the operation that failed.
+  (def (need-ok a b) ((r (res/Result a b)) (message str)) -> a
+    (match r ((res/Ok x) x) ((res/Err _) (error message))))
+  ;; A staged write or migration is visible after append and flush.
+  (def commit-staged ((sr en/StageResult) (append-msg str) (flush-msg str)) -> en/Engine
+    (let* ((lsn (en/stageresult-lsn sr))
+           (appended (need-ok (en/eng-on-append-ok (en/stageresult-engine sr) lsn) append-msg)))
+      (need-ok (en/eng-on-flush-ok appended lsn) flush-msg)))
+  ;; Common creation options, with table capacity, version and salt supplied per fixture.
+  (def create ((ts (list val/MobileTable)) (version i64) (capacity i64) (salt str) (message str)) -> en/CreateResult
+    (need-ok (en/eng-create ts version capacity 2 16777216 0 7 salt) message))
+  ;; Require the same exact positive error code at every call site.
+  (defmacro error-code-p (want result code)
+    `(let ((want# ,want))
+       (and (fx> want# 0) (expect (res/Err err#) ,result (fx= (,code err#) want#)))))
+  ;; Execute a query and check its returned rows only on success.
+  (defmacro query-rows-p (snap sql rows check)
+    `(expect (res/Ok result#) (sm/sql-exec-snap ,snap ,sql 1000)
+       (let ((,rows (sm/sqlresult-rows result#))) ,check)))
+  ;; A successful query must return the expected number of rows.
+  (def sql-count-p ((snap en/DbSnap) (sql str) (budget i64) (want i64)) -> bool
+    (expect (res/Ok r) (sm/sql-exec-snap snap sql budget) (fx= (len (sm/sqlresult-rows r)) want)))
+  ;; A rejected query must return the expected error code.
+  (def sql-error-p ((snap en/DbSnap) (sql str) (budget i64) (want i64)) -> bool
+    (error-code-p want (sm/sql-exec-snap snap sql budget) sm/sql-err-code))
+  ;; Run a nonempty SQL fixture table, stopping at the first mismatch.
+  (def- sql-cases-p ((snap en/DbSnap) (budget i64) (cases (list (pair str i64)))
+                     (check (fn (en/DbSnap str i64 i64) bool))) -> bool
+    (and (not (null cases))
+         (check snap (car (car cases)) budget (cdr (car cases)))
+         (or (null (cdr cases)) (sql-cases-p snap budget (cdr cases) check))))
+  ;; Check (SQL . expected row count) cases with the same snapshot and budget.
+  (def sql-counts-p ((snap en/DbSnap) (budget i64) (cases (list (pair str i64)))) -> bool
+    (sql-cases-p snap budget cases sql-count-p))
+  ;; Check (SQL . expected error code) cases with the same snapshot and budget.
+  (def sql-errors-p ((snap en/DbSnap) (budget i64) (cases (list (pair str i64)))) -> bool
+    (sql-cases-p snap budget cases sql-error-p)))

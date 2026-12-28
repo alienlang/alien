@@ -1,0 +1,125 @@
+;;; tests/db_mobile/query/r2_p2_vector_kit.aln -- Checked bindings, generated corpora, CRC-repairing byte patches and
+;;; hit comparisons that the vector topics share.
+
+(module r2_p2_vector_kit
+  (import result :as res)
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vseg)
+  (import db_mobile.vector_seg_view :as vsv)
+  (export with-ok fixture-ok first-failure int-error-p vec-error-p cases-pass-p mk-vec-loop mk-corpus with-crc
+          patch-crc patch-u32-crc open-view build-small-admh hits-bit-eq-p build-score-map shared-bits-eq-p
+          mk-range-map top-ten-parity-p ordinal-pks)
+
+  ;; Bind successful results in order, failing the current check on the first error.
+  (defmacro with-ok (bindings body)
+    (if (null bindings) body
+      `(match ,(cadr (car bindings))
+         ((res/Ok ,(car (car bindings))) (with-ok ,(cdr bindings) ,body))
+         ((res/Err _) nil))))
+
+  ;; Report fixture setup failures with the label of the failed operation.
+  (defmacro fixture-ok (expr label)
+    `(match ,expr ((res/Ok value#) value#) ((res/Err _) (error ,label))))
+
+  ;; Keep the original numbered failure result for each row in a test group.
+  (def first-failure ((checks (list bool)) (code i64)) -> i64
+    (cond ((null checks) 0) ((car checks) (first-failure (cdr checks) (fx+ code 1))) (t code)))
+
+  ;; Match a numeric error exactly without dropping unexpected successes.
+  (def (int-error-p a) ((r (res/Result a i64)) (want i64)) -> bool
+    (match r ((res/Err e) (fx= e want)) ((res/Ok _) nil)))
+
+  ;; Require an exact VecErr code on the error path.
+  (def (vec-error-p a) ((r (res/Result a vc/VecErr)) (want i64)) -> bool
+    (match r ((res/Err e) (fx= (vc/vec-err-code e) want)) ((res/Ok _) nil)))
+
+  ;; A named predicate for data rows rejects an empty fixture list.
+  (def (cases-pass-p a) ((rows (list a)) (check (fn (a) bool))) -> bool
+    (and (not (null rows)) (cases-pass-loop rows check)))
+
+  ;; Check each row in order.
+  (def- (cases-pass-loop a) ((rows (list a)) (check (fn (a) bool))) -> bool
+    (or (null rows) (and (check (car rows)) (cases-pass-loop (cdr rows) check))))
+
+  ;; Deterministic 30-bit LCG step.
+  (def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 1073741823))
+
+  ;; Build a deterministic dim-dimensional f64 vector with cluster bias (tail-rec).
+  (def mk-vec-loop ((i i64) (dim i64) (cid i64) (seed i64) (out (!vec f64))) -> (pair (vec f64) i64)
+    (if (fx>= i dim)
+      (cons out seed)
+      (let* ((s1 (lcg seed))
+             (v (f64- (f64/ (f64 (fxmod s1 2001)) 1000.0) 1.0))
+             (b (if (fx= (fxmod i 16) (fxmod cid 16)) 2.5 0.0)))
+        (mk-vec-loop (fx+ i 1) dim cid s1 (vec-set out i (f64+ b v))))))
+
+  ;; Build a corpus of `n` vectors of dimension `dim` (tail-rec).
+  (def- mk-corpus-loop ((i i64) (n i64) (dim i64) (seed i64)
+                        (pks (!vec i64)) (vs (!vec (vec f64))) (toks (!vec vc/VecToken)))
+      -> (values (vec i64) (vec (vec f64)) (vec vc/VecToken) i64)
+    (if (fx>= i n)
+      (values pks vs toks seed)
+      (let* ((pr0 (mk-vec-loop 0 dim (fxmod i 32) seed (vec-make dim 0.0)))
+             (pk (fx+ i 1)))
+        (mk-corpus-loop (fx+ i 1) n dim (cdr pr0) (vec-set pks i pk)
+                        (vec-set vs i (car pr0)) (vec-set toks i (vc/make-vectoken pk (fx* pk 3)))))))
+
+  ;; Allocate the corpus buffers once for all sized fixtures.
+  (def mk-corpus ((n i64) (dim i64) (seed i64)) -> (values (vec i64) (vec (vec f64)) (vec vc/VecToken) i64)
+    (mk-corpus-loop 0 n dim seed (vec-make n 0) (vec-make n (vec-make dim 0.0)) (vec-make n (vc/make-vectoken 0 0))))
+
+  ;; Append a CRC32C footer to a crafted snapshot body.
+  (def with-crc ((body str)) -> str
+    (let ((n (len body)))
+      (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ n 4)) body) (bytes-crc32c body 0 n)))))
+
+  ;; Replace bytes at an offset and repair the trailing CRC so structural checks see the mutation.
+  (def patch-crc ((raw str) (off i64) (patch str)) -> str
+    (with-crc (cat (sub raw 0 off) patch (sub raw (fx+ off (len patch)) (fx- (len raw) 4)))))
+
+  ;; Mutate one word in a snapshot, preserving the rest of the body.
+  (def patch-u32-crc ((raw str) (off i64) (val i64)) -> str
+    (patch-crc raw off (bytes-u32 val)))
+
+  ;; Open inline or host-mapped snapshot bytes under the requested certification policy.
+  (def open-view ((raw str) (mapped bool) (cert bool) (id str)) -> (res/Result vsv/VectorSegView i64)
+    (vsv/admh-open-view-ext (ext-bytes-from-str raw) mapped cert id))
+
+  ;; Generate the same deterministic corpus for each encoded ADMH format.
+  (def build-small-admh ((metric vc/VecMetric) (dim i64) (n i64) (as-f64 bool)) -> str
+    (bind (pks vs toks _s) (mk-corpus n dim 12345)
+      (let ((ix (fixture-ok (vseg/admv-index-build 1 1 metric dim 4 32 pks vs toks) "build-small-admh")))
+        (if as-f64 (vseg/admv-encode-f64 ix) (vseg/admv-encode ix)))))
+
+  ;; Compare both complete PK sequences and every score bit.
+  (def hits-bit-eq-p ((a (list vc/VecHit)) (b (list vc/VecHit))) -> bool
+    (if (null a) (null b)
+      (and (not (null b)) (fx= (vc/vechit-pk (car a)) (vc/vechit-pk (car b)))
+           (= (f64->bits (vc/vechit-score (car a))) (f64->bits (vc/vechit-score (car b))))
+           (hits-bit-eq-p (cdr a) (cdr b)))))
+
+  ;; Index reference scores by PK.
+  (def build-score-map ((xs (list vc/VecHit)) (acc (map i64 int))) -> (map i64 int)
+    (if (null xs) acc
+      (build-score-map (cdr xs) (put acc (vc/vechit-pk (car xs)) (f64->bits (vc/vechit-score (car xs)))))))
+
+  ;; Require equal score bits for each hit that also occurs in the reference.
+  (def shared-bits-eq-p ((xs (list vc/VecHit)) (refm (map i64 int))) -> bool
+    (if (null xs) t
+      (let* ((hit (car xs)) (bits (f64->bits (vc/vechit-score hit))))
+        (and (= bits (get-or refm (vc/vechit-pk hit) bits)) (shared-bits-eq-p (cdr xs) refm)))))
+
+  ;; Build a map of PKs `lo..hi` for filter testing (tail-rec).
+  (def mk-range-map ((lo i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx> lo hi) acc (mk-range-map (fx+ lo 1) hi (put acc lo t))))
+
+  ;; Compare full top-10 results and reject an error from either search.
+  (def top-ten-parity-p ((a (res/Result (list vc/VecHit) vc/VecErr))
+                         (b (res/Result (list vc/VecHit) vc/VecErr))) -> bool
+    (with-ok ((left a) (right b))
+      (and (fx= (len left) 10) (hits-bit-eq-p left right))))
+
+  ;; Fill PKs with an ascending range starting at base.
+  (def ordinal-pks ((i i64) (base i64) (pks (!vec i64))) -> (vec i64)
+    (if (fx>= i (vec-len pks)) pks
+      (ordinal-pks (fx+ i 1) base (vec-set pks i (fx+ base i))))))

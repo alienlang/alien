@@ -1,0 +1,187 @@
+;;; tests/db_mobile/step/sql_migrate_joins.aln -- Hash joins, multi-column GROUP BY, aggregates, literals and NULL
+;;; semantics of the SQL adapter.
+
+(module step.sql_migrate_joins
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sql_migrate :as sm)
+  (import step.sql_migrate_fixtures :only (expect col local-table put-row mk-test-tables commit-ops mk-seeded-engine
+                                           as-int need-ok create query-rows-p sql-count-p sql-error-p sql-counts-p
+                                           sql-errors-p))
+  (import step.sql_migrate_plans :only (apply-legacy one-step nullable-column reopen-for-migration))
+  (export g2-sql-join-groupby g4-sql-join-lit-regress)
+
+  ;; Extract str from DbText or "".
+  (def- as-txt ((v dbt/DbVal)) -> str
+    (match v ((dbt/DbText s) s) (_ "")))
+  ;; Compare row ordering and the complete tuple at the inclusive cap, including duplicate right keys.
+  (def- join-order-and-cap-p ((snap en/DbSnap)) -> bool
+    (and
+      (expect (res/Ok rows) (sm/join-tables-equi snap 1 0 2 1 5)
+        (equal rows
+          (list (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro") (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 100))
+                (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro") (dbt/DbInt 11) (dbt/DbInt 1) (dbt/DbInt 250))
+                (vec (dbt/DbInt 2) (dbt/DbText "us") (dbt/DbText "free") (dbt/DbInt 12) (dbt/DbInt 2) (dbt/DbInt 40))
+                (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro") (dbt/DbInt 13) (dbt/DbInt 3) (dbt/DbInt 300))
+                (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro") (dbt/DbInt 14) (dbt/DbInt 3) (dbt/DbInt 50)))))
+      ;; Both inputs fit in four rows, but joining users to users by tier produces five.
+      (expect (res/Err (sm/SqlBudgetExceeded)) (sm/join-tables-equi snap 1 2 1 2 4) t)))
+  ;; A join fixture with a single variable-type key column.
+  (def- key-table ((id i64) (name str) (ty sym) (limit val/ColLimit)) -> val/MobileTable
+    (local-table id name "id" (vec 1 2) (list (col "id" 'i64 nil) (col "k" ty nil))
+                 (vec (val/col-limit-none) limit)))
+  ;; Cover integer 0 join keys, cross-type non-matches (int 1 vs text "1" and real 1.0),
+  ;; unknown-table precedence over max-rows 0, and first-row key preservation on -0.0 vs 0.0.
+  (def- join-keys-and-errors-p ((snap en/DbSnap)) -> bool
+    (let* ((unlimited (val/col-limit-none))
+           (t1 (key-table 10 "l" 'i64 unlimited)) (t2 (key-table 11 "r" 'i64 unlimited))
+           (t3 (key-table 12 "rt" 'str (val/col-limit-bytes 32))) (t4 (key-table 13 "rf" 'f64 unlimited))
+           (e0 (en/createresult-engine (create (list t1 t2 t3 t4) 1 2 "SALT0002" "eng-create-jk")))
+           (e1 (commit-ops e0
+                 (list (put-row 10 1 (dbt/DbInt 0))
+                       (put-row 10 2 (dbt/DbInt 1))
+                       (put-row 11 10 (dbt/DbInt 0))
+                       (put-row 12 20 (dbt/DbText "1"))
+                       (put-row 13 30 (dbt/DbReal 1.0)))))
+           (ks (en/engine-pub-snap e1))
+           (zero-ok (expect (res/Ok rows) (sm/join-tables-equi ks 10 1 11 1 10)
+                      (equal rows (list (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbInt 10) (dbt/DbInt 0))))))
+           (no-txt (expect (res/Ok rows) (sm/join-tables-equi ks 10 1 12 1 10) (null rows)))
+           (no-real (expect (res/Ok rows) (sm/join-tables-equi ks 10 1 13 1 10) (null rows)))
+           (unk-before-cap (expect (res/Err (sm/SqlUnknownTable)) (sm/join-tables-equi snap 999 0 2 1 0) t))
+           (negz-first
+             (let ((grs (sm/group-rows-multi (list (vec (dbt/DbReal -0.0)) (vec (dbt/DbReal 0.0)))
+                                             (list 0) (list (sm/SqlAggCount -1)))))
+               (and (fx= (len grs) 1)
+                    (expect (dbt/DbReal f) (vec-ref (sm/sqlgrouprow-keys (car grs)) 0) (f64< (f64/ 1.0 f) 0.0))))))
+      (and zero-ok no-txt no-real unk-before-cap negz-first)))
+  ;; Check the integer columns starting at the supplied index.
+  (def- row-ints-p ((row (vec dbt/DbVal)) (col i64) (values (list i64))) -> bool
+    (and (not (null values))
+         (fx= (as-int (vec-ref row col)) (car values))
+         (or (null (cdr values)) (row-ints-p row (fx+ col 1) (cdr values)))))
+
+  ;;; Group 2: Multi-table hash INNER EQUI-JOIN + multi-column GROUP BY + ORDER BY + LIMIT via SQL adapter.
+  (def g2-sql-join-groupby () -> bool
+    (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
+           (ro-mig (reopen-for-migration (mk-test-tables)))
+           (note (nullable-column 1 "note" 4 'str (val/col-limit-bytes 64)))
+           (plan (one-step 2 "add_note" note))
+           (migrated (need-ok (apply-legacy ro-mig plan) "mig-null"))
+           (note-snap (en/engine-pub-snap (sm/migplanresult-eng migrated)))
+           (sep (bytes-byte 31))
+           (rc1 (vec (dbt/DbText (cat "x" sep "T:y")) (dbt/DbText "z")))
+           (rc2 (vec (dbt/DbText "x") (dbt/DbText (cat "y" sep "T:z"))))
+           (bigs (list (vec (dbt/DbInt 1000000000000000000)) (vec (dbt/DbInt 1000000000000000000)))))
+      (and (join-order-and-cap-p snap) (join-keys-and-errors-p snap)
+           ;; The two matching pro groups each have COUNT=2 and SUM=350. LIMIT drops the free group.
+           (query-rows-p snap
+             (cat "SELECT users.region, users.tier, COUNT(*), SUM(orders.amount) FROM users"
+                  " INNER JOIN orders ON users.id = orders.uid WHERE orders.amount >= 40"
+                  " GROUP BY users.region, users.tier ORDER BY SUM(orders.amount) DESC LIMIT 2") rows
+             (and (fx= (len rows) 2)
+                  (row-ints-p (car rows) 2 (list 2 350))
+                  (row-ints-p (cadr rows) 2 (list 2 350))))
+           (query-rows-p snap "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders" rows
+             (and (fx= (len rows) 1) (row-ints-p (car rows) 0 (list 5 740 40 300))))
+           ;; Without GROUP BY, aggregates over no matching row still give one row. With it, there is no group.
+           (query-rows-p snap "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders WHERE amount > 1000" rows
+             (equal rows (list (vec (dbt/DbInt 0) (dbt/DbNull) (dbt/DbNull) (dbt/DbNull)))))
+           (sql-count-p snap "SELECT uid, COUNT(*) FROM orders WHERE amount > 1000 GROUP BY uid" 1000 0)
+           (query-rows-p snap "SELECT id, region FROM users WHERE tier = 'pro' ORDER BY id ASC LIMIT 1;" rows
+             (and (fx= (len rows) 1) (fx= (as-int (vec-ref (car rows) 0)) 1)
+                  (equal (as-txt (vec-ref (car rows) 1)) "us")))
+           ;; GROUP BY retains the SELECT projection order and rejects ungrouped columns.
+           (query-rows-p snap "SELECT COUNT(*), users.region FROM users GROUP BY users.region ORDER BY COUNT(*) DESC" rows
+             (and (fx= (len rows) 2) (fx= (vec-len (car rows)) 2)
+                  (fx= (as-int (vec-ref (car rows) 0)) 2) (equal (as-txt (vec-ref (car rows) 1)) "us")))
+           (query-rows-p snap "SELECT COUNT(*) FROM users GROUP BY users.region ORDER BY COUNT(*) DESC" rows
+             (and (fx= (len rows) 2) (fx= (vec-len (car rows)) 1) (fx= (as-int (vec-ref (car rows) 0)) 2)))
+           (sql-error-p snap "SELECT users.tier, COUNT(*) FROM users GROUP BY users.region" 1000 5)
+           (sql-counts-p note-snap 1000
+             (list (cons "SELECT id FROM users WHERE note = NULL" 0)
+                   (cons "SELECT id FROM users WHERE note IS NULL" 1)
+                   (cons "SELECT id FROM users WHERE note IS NOT NULL" 0)))
+           (sql-errors-p snap 1000
+             (list (cons "DROP TABLE users" 1) (cons "SELECT x FROM nope" 2) (cons "SELECT nope FROM users" 3)
+                   (cons "SELECT id FROM users WHERE tier = 'unterminated" 1)
+                   (cons "SELECT *, id FROM users ORDER BY id ASC LIMIT 1" 5)))
+           ;; Group keys must stay distinct even when key values contain the separator.
+           (fx= (len (sm/group-rows-multi (list rc1 rc2) (list 0 1) (list (sm/SqlAggCount -1)))) 2)
+           (expect (dbt/DbReal sum)
+             (vec-ref (sm/sqlgrouprow-aggs (car (sm/group-rows-multi bigs nil (list (sm/SqlAggSum 0))))) 0)
+             (f64= sum 2.0e18))
+           (sql-errors-p snap 1000
+             (list (cons "SELECT id FROM users WHERE id > 9999999999999999999" 5)
+                   (cons "SELECT id FROM users LIMIT 99999999999999999999" 5)))
+           (sql-count-p snap "SELECT id FROM users WHERE id > -1152921504606846976" 1000 3)
+           (sql-errors-p snap 1000
+             (list (cons "SELECT id FROM users WHERE id == 1" 1)
+                   (cons "SELECT id FROM users; DROP TABLE users" 1)))
+           (sql-error-p snap "SELECT id FROM users" 0 4))))
+  ;; A one-row query must return the expected first value.
+  (def- sql-first-p ((snap en/DbSnap) (sql str) (want dbt/DbVal)) -> bool
+    (query-rows-p snap sql rows (and (fx= (len rows) 1) (equal (vec-ref (car rows) 0) want))))
+
+  ;;; Group 4: Regressions for reversed JOIN ON, SQL '' quote escapes, decimal real literals, and real NULL 3VL.
+  (def g4-sql-join-lit-regress () -> bool
+    (let* ((it (local-table 1 "items" "id" (vec 1 2 3)
+                 (list (col "id" 'i64 nil) (col "name" 'str nil) (col "score" 'f64 t))
+                 (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-none))))
+           (tt (local-table 2 "tags" "tid" (vec 1 2)
+                 (list (col "tid" 'i64 nil) (col "score" 'f64 t))
+                 (vec (val/col-limit-none) (val/col-limit-none))))
+           (e1 (en/createresult-engine (create (list it tt) 1 2 "SALT0004" "eng-create g4")))
+           (e2 (commit-ops e1
+                 (list (put-row 1 1 (dbt/DbText "O'Reilly") (dbt/DbReal 1.5))
+                       (put-row 1 2 (dbt/DbText "plain") (dbt/DbReal -0.25))
+                       (put-row 1 3 (dbt/DbText "null-item") (dbt/DbNull))
+                       (put-row 2 10 (dbt/DbReal 1.5))
+                       (put-row 2 11 (dbt/DbNull)))))
+           (snap (en/engine-pub-snap e2))
+           ;; 1. NULL never joins with NULL; finite score=1.5 joins -> 1 row.
+           (join-ok-cases (sql-counts-p snap 1000
+             (list (cons "SELECT id, tid FROM items JOIN tags ON items.score = tags.score" 1)
+                   ;; 2. Reversed JOIN ON table order (tags.score = items.score) resolves cleanly.
+                   (cons "SELECT id, tid FROM items JOIN tags ON tags.score = items.score" 1)
+                   ;; 3. Decimal real comparisons in WHERE respect 3-valued NULL semantics.
+                   (cons "SELECT id FROM items WHERE score < 10.0" 2)
+                   (cons "SELECT id FROM items WHERE score > -10.0" 2)
+                   (cons "SELECT id FROM items WHERE score != 1.5" 1)
+                   (cons "SELECT id FROM items WHERE score IS NULL" 1))))
+           ;; 4. SQL '' escaped single quotes inside '...' string literals.
+           (esc-quote (sql-first-p snap "SELECT id FROM items WHERE name = 'O''Reilly'" (dbt/DbInt 1)))
+           ;; 5. Negative/positive decimal float literals in WHERE; malformed floats fail closed with SqlBadExpr (5).
+           (neg-real (sql-first-p snap "SELECT id FROM items WHERE score = -0.25" (dbt/DbInt 2)))
+           (bad-expr-cases (sql-errors-p snap 1000
+             (list (cons "SELECT id FROM items WHERE score = 1.2.3" 5)
+                   (cons "SELECT id FROM items WHERE score = .5" 5)
+                   (cons "SELECT id FROM items WHERE score = 1." 5)
+                   ;; 6. LIMIT -0 fails closed with SqlBadExpr (5).
+                   (cons "SELECT id FROM items LIMIT -0" 5)
+                   ;; 7. Invalid UTF-8 string literal in WHERE fails closed with SqlBadExpr (5).
+                   (cons (cat "SELECT id FROM items WHERE name = '" (bytes-byte 255) "'") 5)
+                   ;; 8. Ambiguous unqualified column in JOIN (both items & tags have score) fails closed with SqlBadExpr (5).
+                   (cons "SELECT score FROM items JOIN tags ON items.score = tags.score" 5)
+                   (cons "SELECT id FROM items JOIN tags ON items.score = tags.score WHERE score = 1.5" 5)
+                   (cons "SELECT COUNT(*) FROM items JOIN tags ON items.score = tags.score GROUP BY score" 5)
+                   (cons "SELECT items.score, tags.score FROM items JOIN tags ON items.score = tags.score ORDER BY score" 5))))
+           ;; 9. Direct group-rows-multi ignores NaN in SUM/MIN/MAX and canonicalizes -0.0 to +0.0.
+           (nan-v (f64/ 0.0 0.0))
+           (neg0-v (f64- 0.0 0.0))
+           (nan-rows (list (vec (dbt/DbInt 1) (dbt/DbReal 1.5))
+                           (vec (dbt/DbInt 1) (dbt/DbReal nan-v))
+                           (vec (dbt/DbInt 1) (dbt/DbReal 3.5))))
+           (nan-grs (sm/group-rows-multi nan-rows (list 0) (list (sm/SqlAggSum 1) (sm/SqlAggMin 1) (sm/SqlAggMax 1))))
+           (nan-ok (let ((ag (sm/sqlgrouprow-aggs (car nan-grs))))
+                     (and (equal (vec-ref ag 0) (dbt/DbReal 5.0))
+                          (equal (vec-ref ag 1) (dbt/DbReal 1.5))
+                          (equal (vec-ref ag 2) (dbt/DbReal 3.5)))))
+           (neg0-rows (list (vec (dbt/DbInt 1) (dbt/DbReal neg0-v))
+                            (vec (dbt/DbInt 1) (dbt/DbReal neg0-v))))
+           (neg0-grs (sm/group-rows-multi neg0-rows (list 0) (list (sm/SqlAggSum 1))))
+           (neg0-ok (expect (dbt/DbReal r) (vec-ref (sm/sqlgrouprow-aggs (car neg0-grs)) 0)
+                      (and (f64= r 0.0) (= (f64->bits r) 0)))))
+      (and join-ok-cases esc-quote neg-real bad-expr-cases nan-ok neg0-ok))))
