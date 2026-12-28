@@ -76,6 +76,51 @@
 ;; Turn the static checks off, with a definition for what replaces them.
 (def- no-lint () -> (vec str) (vec (lint) "(let ((claims (public-theorems body)))\n      (join-all (list" "(let ((claims (public-theorems body)))\n      (at (vec nil claims) 0) (ignore-all (list"))
 
+;; Edits that add a claim to the H3 suite, with definitions in front of it, and let the fault h3-04 refute it.
+(def- h3-claim ((defs str) (claim str) (proof str) (refute str)) -> (list (vec str))
+  (list (vec (h3-proof) "/-! ## Representation bridge"
+             (cat defs "theorem odd_claim (ft : Int64) (valid response : Bool) (h : forbidden ft.toInt) :\n    " claim " := " proof "\n\n/-! ## Representation bridge"))
+        (vec (acr-list) "(\"forbidden_frame_code\" \"h 5 true true (by decide)\"))"
+             (cat "(\"forbidden_frame_code\" \"h 5 true true (by decide)\")\n    (\"odd_claim\" \"" refute "\"))"))))
+;; Statement of forbidden_frame_code, with its code for most frames as given.
+(def- h3-code ((other str)) -> str (cat "(frameError ft valid response).toInt = (if ft.toInt = 5 /\\ response = true then 264 else " other ")"))
+;; Message of the audit about an instance.
+(def- unlisted ((form str)) -> str (cat "uses an instance that is not in the list of bind_gate.aln: " form))
+;; Probe with a claim that a fault refutes, and with a second part that only holds with the instance it brings along.
+(def- own-instance ((id str) (defs str) (part str) (proof str) (form str)) -> Probe
+  (make-Probe id (acr "AcrH3FrameExtracted")
+    (h3-claim defs (cat "(" (h3-code "261") ") /\\ (" part ")") (cat "And.intro (forbidden_frame_code ft valid response h) (" proof ")") "(h 5 true true (by decide)).1")
+    (list "clean control" (unlisted form))))
+;; Probe with one more premise in front of the H2 bridge about two arrays.
+(def- size-premise ((id str) (premise str)) -> Probe
+  (let ((head "private theorem entry_size_bridge (name val : Array UInt8) "))
+    (make-Probe id (acr "AcrH2FlowExtracted") (list (vec "bench/verify/acr/AcrH2FlowProof.lean" head (cat head "(_no : " premise ") ")))
+      (list "clean control" "no compiled representation bridge for acr_h2_hpack_hpack_entry_size"))))
+;; Lean text of an order on Nat in which all numbers are equal.
+(def- all-equal () -> str "Ord.on inferInstance (fun _ => (0 : Nat))")
+
+;; Attacks with an instance that gives an operator or a number another meaning. Apart from the instance each of them is in
+;; order: Lean accepts the proof, and a fault refutes the claim. The instance is made by its constructor, by the copy of one
+;; that Lean compiles, from an order on other values, in a helper, under an alias of the class, or comes as a variable.
+(def- instance-probes () -> (list Probe)
+  (list
+    (own-instance "claim-own-less-than" "" "@LT.lt Nat (LT.mk (fun _ _ => True)) 5 0" "trivial" "(LT.mk Nat _)")
+    (own-instance "claim-own-plus" "" "@HAdd.hAdd Nat Nat Nat (HAdd.mk (fun _ _ => 5)) 1 1 = 5" "rfl" "(HAdd.mk Nat Nat Nat _)")
+    (own-instance "claim-own-times" "" "@HMul.hMul Nat Nat Nat (HMul.mk (fun _ _ => 5)) 1 1 = 5" "rfl" "(HMul.mk Nat Nat Nat _)")
+    ;; This one reads as if the error code were 999.
+    (make-Probe "claim-own-numeral" (acr "AcrH3FrameExtracted")
+      (h3-claim "" (h3-code "@OfNat.ofNat Int 999 (OfNat.mk 261)") "forbidden_frame_code ft valid response h" "h 5 true true (by decide)")
+      (list "clean control" (unlisted "(OfNat.mk Int _ _)")))
+    (own-instance "claim-own-order" "" (cat "@LE.le Nat (@Ord.toLE Nat (" (all-equal) ")) 5 0") "rfl" "(Ord.toLE Nat _)")
+    (own-instance "claim-own-instance-in-helper" "def low : Prop := @LE.le Nat (LE.mk (fun _ _ => True)) 5 0\n\n" "low" "trivial" "(LE.mk Nat _)")
+    (own-instance "claim-flat-constructor" "" "(5 : Nat) < @OfNat.ofNat Nat 0 (OfNat.mk._flat_ctor 6)" "Nat.lt_succ_self _" "(OfNat.mk._flat_ctor Nat _ _)")
+    (own-instance "claim-alias-of-class" (cat "abbrev Order := LE Nat\nabbrev loose : Order := @Ord.toLE Nat (" (all-equal) ")\n\n")
+      "@LE.le Nat loose 5 0" "rfl" "AcrH3FrameProof.loose")
+    (own-instance "claim-instance-variable" "" "forall [i : LE Nat] (_ : @LE.le Nat i 5 0), @LE.le Nat i 5 0" "fun e => e" "variable (LE Nat)")
+    (size-premise "bridge-own-less-than" "@LT.lt Nat (LT.mk (fun _ _ => False)) name.size 1073741824")
+    (size-premise "bridge-flat-constructor" "@LT.lt Nat (LT.mk._flat_ctor (fun _ _ => False)) name.size 1073741824")
+    (size-premise "bridge-own-order" (cat "@LT.lt Nat (@Ord.toLT Nat (" (all-equal) ")) name.size 1073741824"))))
+
 ;; Attacks that the static checks stop before Lean runs.
 (def- static-probes () -> (list Probe)
   (list
@@ -602,7 +647,7 @@
 ;; Run from the repository root. Fails closed without Lean.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv))) (only (bg/flag args "--only")) (jn (s/parse-pos-int (bg/flag args "--jobs"))) (asked (bg/flag args "--lean"))
-         (lean (if (equal asked "") (or (sh/find-lean) "") asked)) (ps (select (append (static-probes) (append (source-probes) (lean-probes lean))) only nil)))
+         (lean (if (equal asked "") (or (sh/find-lean) "") asked)) (ps (select (append (static-probes) (append (instance-probes) (append (source-probes) (lean-probes lean)))) only nil)))
     (cond
       ((member "--callers" args) (run-callers))
       ((member "--requests" args) (check-requests))
