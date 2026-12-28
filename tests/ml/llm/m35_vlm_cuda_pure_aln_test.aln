@@ -107,16 +107,17 @@
       "#include <unistd.h>"
       "#include \"alien_vlm_cuda.h\""
       "extern void vlm_mock_reset(void);"
-      "extern int g_vlm_mock_fail_h2d;"
-      "extern int g_vlm_mock_fail_sync_rc;"
-      "extern int g_vlm_mock_fail_pop_rc;"
-      "extern int g_vlm_mock_fail_ptr_attr_rc;"
-      "extern int g_vlm_mock_vmm_active;"
-      "extern uint64_t g_vlm_mock_vmm_base;"
-      "extern size_t g_vlm_mock_vmm_size;"
-      "extern unsigned long long g_vlm_mock_vmm_access_start;"
-      "extern unsigned long long g_vlm_mock_vmm_access_next;"
-      "extern int g_vlm_mock_launch_count;"
+      "extern void vlm_mock_set_fail_h2d(int v);"
+      "extern void vlm_mock_set_fail_sync_rc(int v);"
+      "extern void vlm_mock_set_fail_pop_rc(int v);"
+      "extern void vlm_mock_set_fail_ptr_attr_rc(int v);"
+      "extern void vlm_mock_set_vmm_active(int v);"
+      "extern void vlm_mock_set_vmm_base(uint64_t v);"
+      "extern void vlm_mock_set_vmm_size(uint64_t v);"
+      "extern void vlm_mock_set_vmm_access_start(uint64_t v);"
+      "extern void vlm_mock_set_vmm_access_next(uint64_t v);"
+      "extern void vlm_mock_set_launch_count(int v);"
+      "extern int vlm_mock_launch_count(void);"
       "extern int cuCtxSetCurrent(void *ctx);"
       "#define C(cond, m) do { if (!(cond)) { fprintf(stderr, \"FAIL %s:%d\\n\", m, __LINE__); return 1; } } while (0)"
       "static VlmModelConfig qcfg(void) {"
@@ -233,8 +234,8 @@
       "  VlmMediaDesc md_ok = {VLM_MEDIA_IMAGE,28,28,28,28,1,1.0f,0};"
       "  VlmBufSpan sp_rgb = {rgb, sizeof(rgb), VLM_MEM_HOST, 0}, sp_vis = {vis_out, sizeof(vis_out), VLM_MEM_HOST, 0};"
       "  VlmEncodeRequest ereq = {1, 0, &md_ok, &sp_rgb, &sp_vis}; VlmVisManifest vman;"
-      "  g_vlm_mock_launch_count = 0;"
-      "  C(vlm_engine_encode_images(e, &ereq, &vman, &err)==VLM_OK && g_vlm_mock_launch_count > 0 && vman.vis_epoch > 0, \"encode ok\");"
+      "  vlm_mock_set_launch_count(0);"
+      "  C(vlm_engine_encode_images(e, &ereq, &vman, &err)==VLM_OK && vlm_mock_launch_count() > 0 && vman.vis_epoch > 0, \"encode ok\");"
       "  /* C1 isolation test: preset Qwen7B bounds where ONLY max_input_rgb_bytes can reject */"
       "  VlmModelConfig c_c1 = qcfg(); c_c1.max_patches=16384; c_c1.max_vis=4096;"
       "  c_c1.max_input_rgb_bytes=67108864; c_c1.max_horiz_bytes=25165824; c_c1.max_resized_bytes=20971520;"
@@ -246,25 +247,30 @@
       "  vlm_engine_destroy(e_c1);"
       "  /* H1 fail-closed host span query: sticky 719 -> CONTEXT_LOST, OOM 2 -> CUDA/poison */"
       "  VlmEngine *e_h1 = NULL; C(vlm_engine_create(0, &c, &pl, &e_h1, &err)==VLM_OK && vlm_engine_load_model_dir(e_h1, td, &err)==VLM_OK, \"h1 setup\");"
-      "  g_vlm_mock_fail_ptr_attr_rc = 719;"
+      "  vlm_mock_set_fail_ptr_attr_rc(719);"
       "  C(vlm_engine_encode_images(e_h1, &ereq, &vman, &err)==VLM_ERR_CONTEXT_LOST, \"H1 host span sticky 719\");"
       "  vlm_mock_reset(); vlm_engine_destroy(e_h1); e_h1 = NULL;"
       "  C(vlm_engine_create(0, &c, &pl, &e_h1, &err)==VLM_OK && vlm_engine_load_model_dir(e_h1, td, &err)==VLM_OK, \"h1b setup\");"
-      "  g_vlm_mock_fail_ptr_attr_rc = 2;"
+      "  vlm_mock_set_fail_ptr_attr_rc(2);"
       "  C(vlm_engine_encode_images(e_h1, &ereq, &vman, &err)==VLM_ERR_CUDA, \"H1 host span OOM fail-closed\");"
       "  vlm_mock_reset(); vlm_engine_destroy(e_h1);"
       "  /* VMM writable output rejected, VMM PROT_READ-only rejected, VMM PROT_READWRITE RO input accepted */"
-      "  g_vlm_mock_vmm_active = 1; g_vlm_mock_vmm_base = 0x7000000000ULL; g_vlm_mock_vmm_size = 8ULL<<20;"
-      "  g_vlm_mock_vmm_access_start = 1ULL; g_vlm_mock_vmm_access_next = 1ULL;"
+      "  vlm_mock_set_vmm_active(1); vlm_mock_set_vmm_base(0x7000000000ULL); vlm_mock_set_vmm_size(8ULL<<20);"
+      "  vlm_mock_set_vmm_access_start(1ULL); vlm_mock_set_vmm_access_next(1ULL);"
       "  VlmBufSpan sp_vmm_ro = {(void*)0x7000000000ULL, sizeof(rgb), VLM_MEM_DEVICE, 0};"
       "  VlmBufSpan sp_vmm_wr = {(void*)0x7000000000ULL, sizeof(vis_out), VLM_MEM_DEVICE, 0};"
       "  VlmEncodeRequest ereq_vmm_wr = {1, 0, &md_ok, &sp_rgb, &sp_vmm_wr};"
       "  C(vlm_engine_encode_images(e, &ereq_vmm_wr, &vman, &err)==VLM_ERR_UNSUPPORTED, \"vmm writable reject\");"
       "  VlmEncodeRequest ereq_vmm_ro = {1, 0, &md_ok, &sp_vmm_ro, &sp_vis};"
       "  C(vlm_engine_encode_images(e, &ereq_vmm_ro, &vman, &err)==VLM_ERR_INVALID_ARG, \"vmm no rw reject\");"
-      "  g_vlm_mock_vmm_access_start = 3ULL; g_vlm_mock_vmm_access_next = 3ULL;"
+      "  vlm_mock_set_vmm_access_start(3ULL); vlm_mock_set_vmm_access_next(3ULL);"
       "  C(vlm_engine_encode_images(e, &ereq_vmm_ro, &vman, &err)==VLM_OK, \"vmm rw input accept\");"
-      "  g_vlm_mock_vmm_active = 0;"
+      "  vlm_mock_set_vmm_active(1); vlm_mock_set_vmm_base(0xFFFFFFFFFFE00000ULL); vlm_mock_set_vmm_size(0x1FFFF0ULL);"
+      "  vlm_mock_set_vmm_access_start(3ULL); vlm_mock_set_vmm_access_next(3ULL);"
+      "  VlmBufSpan sp_vmm_hi = {(void*)0xFFFFFFFFFFE00000ULL, sizeof(rgb), VLM_MEM_DEVICE, 0};"
+      "  VlmEncodeRequest ereq_vmm_hi = {1, 0, &md_ok, &sp_vmm_hi, &sp_vis};"
+      "  C(vlm_engine_encode_images(e, &ereq_vmm_hi, &vman, &err)==VLM_OK, \"vmm near UINT64_MAX accept\");"
+      "  vlm_mock_set_vmm_active(0);"
       "  /* seq_alloc + prefill + decode (R=0, R=2, OOB token) + reload retirement */"
       "  VlmSeqHandle s0, s1, badh;"
       "  C(vlm_seq_alloc(e, 64, 7ULL, &s0, &err)==VLM_OK && vlm_seq_alloc(e, 64, 8ULL, &s1, &err)==VLM_OK, \"alloc s0/s1\");"
@@ -296,20 +302,20 @@
       "  uint64_t ob = 0; C(vlm_engine_required_encode_bytes(e, 2, mds, &ob, &err)==VLM_OK && ob==2u*256u*2u, \"req bytes\");"
       "  C(vlm_engine_load_safetensors(e, &wm, &err)==VLM_OK, \"reload manifest\");"
       "  /* 5. H2D non-sticky -> CUDA+quarantine; H2D sticky 700 -> CONTEXT_LOST+quarantine; pop 719 -> CONTEXT_LOST; sticky codes */"
-      "  g_vlm_mock_fail_h2d = 1;"
+      "  vlm_mock_set_fail_h2d(1);"
       "  C(vlm_engine_encode_images(e, &ereq, &vman, &err)==VLM_ERR_CUDA && err.dma_state==VLM_DMA_UNPROVEN_QUARANTINE, \"h2d quar\");"
       "  vlm_mock_reset(); vlm_engine_destroy(e); e = NULL;"
       "  C(vlm_engine_create(0, &c, &pl, &e, &err)==VLM_OK && vlm_engine_load_model_dir(e, td, &err)==VLM_OK, \"create for h2d 700\");"
-      "  g_vlm_mock_fail_h2d = 700;"
+      "  vlm_mock_set_fail_h2d(700);"
       "  C(vlm_engine_encode_images(e, &ereq, &vman, &err)==VLM_ERR_CONTEXT_LOST && err.dma_state==VLM_DMA_UNPROVEN_QUARANTINE, \"h2d sticky 700\");"
       "  vlm_mock_reset(); vlm_engine_destroy(e); e = NULL;"
       "  C(vlm_engine_create(0, &c, &pl, &e, &err)==VLM_OK, \"create for pop test\");"
-      "  cuCtxSetCurrent(NULL); g_vlm_mock_fail_pop_rc = 719;"
+      "  cuCtxSetCurrent(NULL); vlm_mock_set_fail_pop_rc(719);"
       "  C(vlm_engine_load_safetensors(e, &wm, &err)==VLM_ERR_CONTEXT_LOST, \"pop sticky 719\");"
       "  vlm_mock_reset(); vlm_engine_destroy(e); e = NULL;"
       "  int sticky_codes[5] = {719, 702, 717, 718, 201};"
       "  for (int i = 0; i < 5; ++i) {"
-      "    vlm_mock_reset(); g_vlm_mock_fail_sync_rc = sticky_codes[i]; VlmEngine *e2 = NULL;"
+      "    vlm_mock_reset(); vlm_mock_set_fail_sync_rc(sticky_codes[i]); VlmEngine *e2 = NULL;"
       "    C(vlm_engine_create(0, &c, &pl, &e2, &err)==VLM_ERR_CONTEXT_LOST && err.dma_state==VLM_DMA_UNPROVEN_QUARANTINE, \"sticky code\");"
       "  }"
       "  vlm_mock_reset(); vlm_engine_destroy(NULL);"
@@ -322,6 +328,8 @@
   (let* ((leaves-o (sh/path-join dir "vlm_arena_leaves.o"))
          (eng-o (sh/path-join dir "vlm_engine.o"))
          (mock-so (sh/path-join dir "libvlm_mock_drv.so"))
+         (mock-o (sh/path-join dir "vlm_cuda_mocks.o"))
+         (mock-st-o (sh/path-join dir "vlm_cuda_mocks_state.o"))
          (so-path (sh/path-join dir "libalien_vlm_cuda.so"))
          (t-src (sh/path-join dir "test_vlm_abi.c"))
          (t-bin (sh/path-join dir "test_vlm_abi"))
@@ -347,10 +355,17 @@
                   (list (cons "ASAN_OPTIONS" "detect_leaks=0:halt_on_error=1")
                         (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))))
          (san-note (progn (print (if (null san-f) "[m35] sanitizers=OFF (probe failed)" "[m35] sanitizers=ON (ASan+UBSan fatal)")) 0))
-         (r2 (sh/exec-timeout 60 nil
-               (append (list cc "-std=c++17" "-O1" "-g" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror")
-                       (append san-f (list "-Ibench/verify/vlm/mock_cuda" "-Ibench/verify/vlm"
-                                           "bench/verify/vlm/vlm_cuda_mocks.cpp" "-o" mock-so))) ""))
+         (r2a (sh/exec-timeout 60 nil
+                (list alien "--file" "bench/verify/vlm/vlm_cuda_mocks_state.als"
+                      "--out-obj" mock-st-o "--allow-static-mut" "--verify-ir") ""))
+         (r2b (sh/exec-timeout 60 nil
+                (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "vlmmock_"
+                      "--out-obj" mock-o "--file" "bench/verify/vlm/vlm_cuda_mocks.aln") ""))
+         (r2 (if (and (fx= (at r2a 0) 0) (fx= (at r2b 0) 0))
+               (sh/exec-timeout 60 nil
+                 (append (list cc "-shared")
+                         (append san-f (list mock-o mock-st-o "-lpthread" "-ldl" "-lm" "-o" mock-so))) "")
+               (vec 1 "" (cat (at r2a 2) (at r2b 2)))))
          (r3 (sh/exec-timeout 60 nil
                (list cc "-shared" "-Wl,-z,nodelete" "-Wl,--version-script=ext/ml/vlm/vlm_exports.map"
                      eng-o leaves-o mock-so (cat "-Wl,-rpath," dir) "-lstdc++" "-lpthread" "-ldl" "-lm" "-o" so-path) "")))
@@ -379,7 +394,33 @@
                  rc0))
            (rr (if (fx= (at rb 0) 0) (sh/exec-timeout 60 san-e (list t-bin work-d) "") (vec 1 "" (at rb 2)))))
       (check! (cat "build test_vlm_abi: " (at rb 2)) (fx= (at rb 0) 0))
-      (check! (cat "run test_vlm_abi: " (at rr 1) (at rr 2)) (and (fx= (at rr 0) 0) (has? (at rr 1) "MOCK_VLM_ABI_PASS"))))))
+      (check! (cat "run test_vlm_abi: " (at rr 1) (at rr 2)) (and (fx= (at rr 0) 0) (has? (at rr 1) "MOCK_VLM_ABI_PASS")))
+      (let* ((drv-o (sh/path-join dir "vlm_mock_regression.o"))
+             (drv-bin (sh/path-join dir "vlm_mock_regression"))
+             (rd0 (sh/exec-timeout 60 nil
+                    (list alien "-O2" "--file" "tests/ml/llm/vlm_mock_regression.aln" "--out-obj" drv-o) ""))
+             (rd1 (if (fx= (at rd0 0) 0)
+                    (sh/exec-timeout 60 nil
+                      (append (list cc) (append san-f (list drv-o mock-so (cat "-Wl,-rpath," dir)
+                                                            "-lpthread" "-ldl" "-lm" "-o" drv-bin))) "")
+                    rd0))
+             (rd2 (if (fx= (at rd1 0) 0) (sh/exec-timeout 60 san-e (list drv-bin) "") (vec 1 "" (at rd1 2)))))
+        (check! (cat "build vlm_mock_regression: " (at rd1 2)) (fx= (at rd1 0) 0))
+        (check! (cat "high-u64 mock regression: " (at rd2 1) (at rd2 2))
+                (and (fx= (at rd2 0) 0) (has? (at rd2 1) "VLM_MOCK_HIGH_U64_OK")))
+        (if (null san-f)
+          (print "[SKIP] mock scalar out-pointer sanitizer modes: sanitizer probe failed")
+          (check-asan-modes drv-bin san-e (list "asan-alloc-short" "asan-device-short"
+                                                 "asan-device-oob" "asan-device-uaf")))))))
+
+;; Checks every bad scalar out-pointer mode aborts inside AddressSanitizer.
+(def- check-asan-modes ((drv-bin str) (san-e any) (modes (list str))) -> bool (!io !fs-ro !exec)
+  (if (null modes) t
+    (let ((r (sh/exec-timeout 60 san-e (list drv-bin (car modes)) "")))
+      (check! (cat "sanitizer must abort " (car modes) ": " (at r 1) (at r 2))
+              (and (not (fx= (at r 0) 0)) (not (has? (at r 1) "NO_ABORT"))
+                   (has? (at r 2) "AddressSanitizer")))
+      (check-asan-modes drv-bin san-e (cdr modes)))))
 
 ;; Entrypoint executing all Wave 3C Pure-Alien AlienVLM verification checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

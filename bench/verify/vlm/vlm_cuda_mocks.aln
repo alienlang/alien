@@ -1,0 +1,443 @@
+;;; vlm_cuda_mocks.aln -- GPU-free mock CUDA Driver API, cuBLASLt, and
+;;; h100_cu_driver shim for AlienVLM host whitebox verification.
+;;;
+;;; The engine in ext/ml/vlm/ declares these symbols with extern-c, so this
+;;; module exports the same exact names and widths and the mock needs no
+;;; CUDA headers at all. Device memory is zeroed host memory. Bulk copies go
+;;; through libc memmove, and scalar out-pointers probe their exact 4- or
+;;; 8-byte width through libc memset before the store, so AddressSanitizer
+;;; interceptors catch undersized cells, out-of-bounds writes, and
+;;; use-after-free on every output span. Handles are opaque nonzero
+;;; constants the engine only compares, never dereferences.
+;;;
+;;; Fault injection and all 64-bit range logic live in
+;;; vlm_cuda_mocks_state.als, since hosted Alien has no mutable globals and
+;;; its i64 is only 61 bits wide. This module passes full-width int values
+;;; across u64 declarations without narrowing them. Tests drive the state
+;;; through vlm_mock_reset and the
+;;; vlm_mock_set_* accessors below. The old --wrap=pread EINTR arm is gone
+;;; because nothing ever defined VLM_MOCK_WRAP_PREAD or wrapped pread.
+;;;
+;;; Build with --lib and a distinct --lib-prefix, then link the object with
+;;; vlm_cuda_mocks_state.o. run_vlm_host_gates.aln and the m35 test show how.
+
+(extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+(extern-c x-memmove "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c x-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c x-state-get "vlm_mock_state_get" ((idx i64)) -> u64)
+(extern-c x-state-set "vlm_mock_state_set" ((idx i64) (v u64)) -> i64)
+(extern-c x-state-get32 "vlm_mock_state_get32" ((idx i64)) -> i64)
+(extern-c x-state-reset "vlm_mock_state_reset" () -> i64)
+(extern-c x-vmm-contains "vlm_mock_vmm_contains" ((ptr u64)) -> i64)
+(extern-c x-vmm-attr-rc "vlm_mock_vmm_attr_rc" ((attr i64)) -> i64)
+(extern-c x-vmm-attr-width "vlm_mock_vmm_attr_width" ((attr i64)) -> i64)
+(extern-c x-vmm-attr-value "vlm_mock_vmm_attr_value" ((attr i64)) -> u64)
+(extern-c x-vmm-access "vlm_mock_vmm_access" () -> u64)
+(extern-c x-count-launch "vlm_mock_count_launch" () -> u64)
+
+;; The one mock context handle. The state module starts slot 0 here too.
+(def- CTX () -> i64 1048576)
+
+;; Reads control slot idx at full 64-bit width from the Alien-S state module.
+(def- st ((idx i64)) -> int !ffi (x-state-get idx))
+
+;; Reads a signed 32-bit control slot, which state keeps as its low 32 bits.
+(def- st32 ((idx i64)) -> i64 !ffi
+  (x-state-get32 idx))
+
+;; Writes full-width v into control slot idx and returns 0.
+(def- st! ((idx i64) (v int)) -> i64 !ffi (x-state-set idx v))
+
+;; Writes a signed 32-bit control as its low 32 bits.
+(def- st32! ((idx i64) (v i64)) -> i64 !ffi
+  (st! idx (if (fx< v 0) (+ v 4294967296) v)))
+
+;; Probes all 8 output bytes through libc, then stores v. The memset gives
+;; AddressSanitizer the same undersized, out-of-bounds, and use-after-free
+;; checks the instrumented C mock had on scalar out-pointers.
+(def- out-u64! ((o int) (v int)) -> i64 !ffi
+  (x-memset o 0 8)
+  (ffi-write-u64 o 0 v)
+  0)
+
+;; Probes all 4 output bytes through libc, then stores v.
+(def- out-i32! ((o int) (v i64)) -> i64 !ffi
+  (x-memset o 0 4)
+  (ffi-write-i32 o 0 v)
+  0)
+
+;; Probes all 4 output bytes through libc, then stores the float v.
+(def- out-f32! ((o int) (v f64)) -> i64 !ffi
+  (x-memset o 0 4)
+  (ffi-write-f32 o 0 v)
+  0)
+
+;; Stores a zeroed allocation of n bytes (at least one) through out.
+;; A null out fails with CUDA_ERROR_INVALID_VALUE and a failed calloc with 2.
+(def- alloc-into ((out int) (n int)) -> i64 !ffi
+  (if (= out 0) 1
+    (let ((p (x-calloc 1 (if (= n 0) 1 n))))
+      (out-u64! out p)
+      (if (= p 0) 2 0))))
+
+;; Copies n bytes when the span and both pointers are real, then returns 0.
+(def- copy-bytes ((dst int) (src int) (n int)) -> i64 !ffi
+  (if (and (not (= n 0)) (not (= dst 0)) (not (= src 0))) (x-memmove dst src n))
+  0)
+
+;; Writes an opaque handle through out when out is real, then returns 0.
+(def- put-handle ((out int) (v i64)) -> i64 !ffi
+  (if (not (= out 0)) (out-u64! out v))
+  0)
+
+;; Resets the current context and clears every injected fault.
+(def mock-reset () -> i64 !ffi (x-state-reset))
+(export-c "vlm_mock_reset" mock-reset () -> void)
+
+;; Sets the code host-to-device copies fail with. Zero lets them run.
+(def mock-set-fail-h2d ((v i64)) -> i64 !ffi (st32! 1 v))
+(export-c "vlm_mock_set_fail_h2d" mock-set-fail-h2d ((v i32)) -> void)
+
+;; Makes device property queries fail when v is nonzero.
+(def mock-set-fail-dev-props ((v i64)) -> i64 !ffi (st32! 2 v))
+(export-c "vlm_mock_set_fail_dev_props" mock-set-fail-dev-props ((v i32)) -> void)
+
+;; Sets the code stream synchronization returns.
+(def mock-set-fail-sync ((v i64)) -> i64 !ffi (st32! 10 v))
+(export-c "vlm_mock_set_fail_sync_rc" mock-set-fail-sync ((v i32)) -> void)
+
+;; Sets the code context pop returns.
+(def mock-set-fail-pop ((v i64)) -> i64 !ffi (st32! 11 v))
+(export-c "vlm_mock_set_fail_pop_rc" mock-set-fail-pop ((v i32)) -> void)
+
+;; Sets the code pointer-attribute queries return.
+(def mock-set-fail-ptr-attr ((v i64)) -> i64 !ffi (st32! 12 v))
+(export-c "vlm_mock_set_fail_ptr_attr_rc" mock-set-fail-ptr-attr ((v i32)) -> void)
+
+;; Turns the synthetic virtual-memory range on or off.
+(def mock-set-vmm-active ((v i64)) -> i64 !ffi (st32! 3 v))
+(export-c "vlm_mock_set_vmm_active" mock-set-vmm-active ((v i32)) -> void)
+
+;; Sets the base address of the synthetic virtual-memory range.
+(def mock-set-vmm-base ((v int)) -> i64 !ffi (st! 4 v))
+(export-c "vlm_mock_set_vmm_base" mock-set-vmm-base ((v u64)) -> void)
+
+;; Sets the size of the synthetic virtual-memory range.
+(def mock-set-vmm-size ((v int)) -> i64 !ffi (st! 5 v))
+(export-c "vlm_mock_set_vmm_size" mock-set-vmm-size ((v u64)) -> void)
+
+;; Sets the reported virtual-memory allocation granularity.
+(def mock-set-vmm-gran ((v int)) -> i64 !ffi (st! 6 v))
+(export-c "vlm_mock_set_vmm_gran" mock-set-vmm-gran ((v u64)) -> void)
+
+;; Sets the access flags the first virtual-memory query reports.
+(def mock-set-vmm-access-start ((v int)) -> i64 !ffi (st! 7 v))
+(export-c "vlm_mock_set_vmm_access_start" mock-set-vmm-access-start ((v u64)) -> void)
+
+;; Sets the access flags later virtual-memory queries report.
+(def mock-set-vmm-access-next ((v int)) -> i64 !ffi (st! 8 v))
+(export-c "vlm_mock_set_vmm_access_next" mock-set-vmm-access-next ((v u64)) -> void)
+
+;; Sets the kernel launch count, usually back to zero before an encode.
+(def mock-set-launch-count ((v i64)) -> i64 !ffi (st32! 13 v))
+(export-c "vlm_mock_set_launch_count" mock-set-launch-count ((v i32)) -> void)
+
+;; Returns how many kernel launches the engine has asked for.
+(def mock-launch-count () -> i64 !ffi (st32 13))
+(export-c "vlm_mock_launch_count" mock-launch-count () -> i32 :on-error -1)
+
+;; Mock cuInit always succeeds.
+(def m-cuinit ((flags i64)) -> i64 !ffi
+  0)
+(export-c "cuInit" m-cuinit ((flags u32)) -> i32 :on-error 1)
+
+;; Mock cuDeviceGet echoes the ordinal unless device props are failing.
+(def m-cudeviceget ((dev int) (ord i64)) -> i64 !ffi
+  (if (or (not (= (st 2) 0)) (fx< ord 0) (= dev 0)) 101 (progn (out-i32! dev ord) 0)))
+(export-c "cuDeviceGet" m-cudeviceget ((dev c-ptr) (ord i32)) -> i32 :on-error 1)
+
+;; Mock cuDeviceGetAttribute reports sm_80, 108 SMs, and 166912 B shared memory.
+(def m-cudevicegetattribute ((pi int) (attr i64) (dev i64)) -> i64 !ffi
+  (if (or (not (= (st 2) 0)) (fx< dev 0) (= pi 0)) 101
+    (progn (out-i32! pi (cond ((fx= attr 75) 8) ((fx= attr 76) 0) ((fx= attr 16) 108) ((fx= attr 97) 166912) (t 0))) 0)))
+(export-c "cuDeviceGetAttribute" m-cudevicegetattribute ((pi c-ptr) (attr i32) (dev i32)) -> i32 :on-error 1)
+
+;; Mock cuDeviceTotalMem_v2 reports 80 GiB.
+(def m-cudevicetotalmem-v2 ((bytes int) (dev i64)) -> i64 !ffi
+  (if (or (not (= (st 2) 0)) (fx< dev 0) (= bytes 0)) 101 (progn (out-u64! bytes 85899345920) 0)))
+(export-c "cuDeviceTotalMem_v2" m-cudevicetotalmem-v2 ((bytes c-ptr) (dev i32)) -> i32 :on-error 1)
+
+;; Mock primary-context retain hands out the one mock context.
+(def m-cudeviceprimaryctxretain ((pctx int) (dev i64)) -> i64 !ffi
+  (if (or (fx< dev 0) (= pctx 0)) 101 (progn (out-u64! pctx (CTX)) 0)))
+(export-c "cuDevicePrimaryCtxRetain" m-cudeviceprimaryctxretain ((pctx c-ptr) (dev i32)) -> i32 :on-error 1)
+
+;; Mock primary-context release rejects only a negative device.
+(def m-cudeviceprimaryctxrelease-v2 ((dev i64)) -> i64 !ffi
+  (if (fx>= dev 0) 0 101))
+(export-c "cuDevicePrimaryCtxRelease_v2" m-cudeviceprimaryctxrelease-v2 ((dev i32)) -> i32 :on-error 1)
+
+;; Mock cuCtxGetCurrent returns the tracked current context.
+(def m-cuctxgetcurrent ((pctx int)) -> i64 !ffi
+  (progn (if (not (= pctx 0)) (out-u64! pctx (st 0))) 0))
+(export-c "cuCtxGetCurrent" m-cuctxgetcurrent ((pctx c-ptr)) -> i32 :on-error 1)
+
+;; Mock cuCtxSetCurrent tracks ctx, including null.
+(def m-cuctxsetcurrent ((ctx int)) -> i64 !ffi
+  (progn (st! 0 ctx) 0))
+(export-c "cuCtxSetCurrent" m-cuctxsetcurrent ((ctx c-ptr)) -> i32 :on-error 1)
+
+;; Mock context push tracks ctx. There is no stack, as in the C++ mock.
+(def m-cuctxpushcurrent-v2 ((ctx int)) -> i64 !ffi
+  (progn (st! 0 ctx) 0))
+(export-c "cuCtxPushCurrent_v2" m-cuctxpushcurrent-v2 ((ctx c-ptr)) -> i32 :on-error 1)
+
+;; Mock context pop can inject a sticky failure before writing the old context.
+(def m-cuctxpopcurrent-v2 ((pctx int)) -> i64 !ffi
+  (if (not (fx= (st32 11) 0)) (st32 11) (progn (if (not (= pctx 0)) (out-u64! pctx (st 0))) 0)))
+(export-c "cuCtxPopCurrent_v2" m-cuctxpopcurrent-v2 ((pctx c-ptr)) -> i32 :on-error 1)
+
+;; Mock device allocation is a zeroed host allocation, so copies stay sanitizer-checked.
+(def m-cumemalloc-v2 ((dptr int) (n int)) -> i64 !ffi
+  (alloc-into dptr n))
+(export-c "cuMemAlloc_v2" m-cumemalloc-v2 ((dptr c-ptr) (n u64)) -> i32 :on-error 1)
+
+;; Mock device free releases the host allocation.
+(def m-cumemfree-v2 ((dptr int)) -> i64 !ffi
+  (progn (if (not (= dptr 0)) (x-free dptr)) 0))
+(export-c "cuMemFree_v2" m-cumemfree-v2 ((dptr u64)) -> i32 :on-error 1)
+
+;; Mock pinned-host allocation shares the device allocator.
+(def m-cumemhostalloc ((pp int) (n int) (fl i64)) -> i64 !ffi
+  (alloc-into pp n))
+(export-c "cuMemHostAlloc" m-cumemhostalloc ((pp c-ptr) (n u64) (fl u32)) -> i32 :on-error 1)
+
+;; Mock pinned-host free.
+(def m-cumemfreehost ((p int)) -> i64 !ffi
+  (progn (if (not (= p 0)) (x-free p)) 0))
+(export-c "cuMemFreeHost" m-cumemfreehost ((p c-ptr)) -> i32 :on-error 1)
+
+;; Mock H2D copy can inject a failure without touching the destination.
+(def m-cumemcpyhtodasync-v2 ((dst int) (src int) (n int) (s int)) -> i64 !ffi
+  (if (not (fx= (st32 1) 0)) (st32 1) (copy-bytes dst src n)))
+(export-c "cuMemcpyHtoDAsync_v2" m-cumemcpyhtodasync-v2 ((dst u64) (src c-ptr) (n u64) (s c-ptr)) -> i32 :on-error 1)
+
+;; Mock D2H copy.
+(def m-cumemcpydtohasync-v2 ((dst int) (src int) (n int) (s int)) -> i64 !ffi
+  (copy-bytes dst src n))
+(export-c "cuMemcpyDtoHAsync_v2" m-cumemcpydtohasync-v2 ((dst c-ptr) (src u64) (n u64) (s c-ptr)) -> i32 :on-error 1)
+
+;; Mock D2D copy.
+(def m-cumemcpydtodasync-v2 ((dst int) (src int) (n int) (s int)) -> i64 !ffi
+  (copy-bytes dst src n))
+(export-c "cuMemcpyDtoDAsync_v2" m-cumemcpydtodasync-v2 ((dst u64) (src u64) (n u64) (s c-ptr)) -> i32 :on-error 1)
+
+;; Mock byte memset. The engine declares the value u32, so the mock takes its low byte.
+(def m-cumemsetd8async ((dst int) (v i64) (n int) (s int)) -> i64 !ffi
+  (progn (if (and (not (= n 0)) (not (= dst 0))) (x-memset dst (fxand v 255) n)) 0))
+(export-c "cuMemsetD8Async" m-cumemsetd8async ((dst u64) (v u32) (n u64) (s c-ptr)) -> i32 :on-error 1)
+
+;; Mock 2D copy does nothing, as the C++ mock did.
+(def m-cumemcpy2dasync-v2 ((pcopy int) (s int)) -> i64 !ffi
+  0)
+(export-c "cuMemcpy2DAsync_v2" m-cumemcpy2dasync-v2 ((pcopy c-ptr) (s c-ptr)) -> i32 :on-error 1)
+
+;; Mock stream create hands out the one stream handle.
+(def m-custreamcreate ((ps int) (fl i64)) -> i64 !ffi
+  (put-handle ps 1048592))
+(export-c "cuStreamCreate" m-custreamcreate ((ps c-ptr) (fl u32)) -> i32 :on-error 1)
+
+;; Mock stream destroy.
+(def m-custreamdestroy-v2 ((s int)) -> i64 !ffi
+  0)
+(export-c "cuStreamDestroy_v2" m-custreamdestroy-v2 ((s c-ptr)) -> i32 :on-error 1)
+
+;; Mock stream sync returns the injected sticky code, or 0.
+(def m-custreamsynchronize ((s int)) -> i64 !ffi
+  (st32 10))
+(export-c "cuStreamSynchronize" m-custreamsynchronize ((s c-ptr)) -> i32 :on-error 1)
+
+;; Mock streams never report capture in progress.
+(def m-custreamiscapturing ((s int) (o int)) -> i64 !ffi
+  (progn (if (not (= o 0)) (out-i32! o 0)) 0))
+(export-c "cuStreamIsCapturing" m-custreamiscapturing ((s c-ptr) (o c-ptr)) -> i32 :on-error 1)
+
+;; Mock capture begin.
+(def m-custreambegincapture-v2 ((s int) (m i64)) -> i64 !ffi
+  0)
+(export-c "cuStreamBeginCapture_v2" m-custreambegincapture-v2 ((s c-ptr) (m i32)) -> i32 :on-error 1)
+
+;; Mock capture end hands out the graph handle.
+(def m-custreamendcapture ((s int) (g int)) -> i64 !ffi
+  (put-handle g 1048608))
+(export-c "cuStreamEndCapture" m-custreamendcapture ((s c-ptr) (g c-ptr)) -> i32 :on-error 1)
+
+;; Mock graph instantiate hands out the exec handle.
+(def m-cugraphinstantiatewithflags ((ge int) (g int) (fl int)) -> i64 !ffi
+  (put-handle ge 1048624))
+(export-c "cuGraphInstantiateWithFlags" m-cugraphinstantiatewithflags ((ge c-ptr) (g c-ptr) (fl u64)) -> i32 :on-error 1)
+
+;; Mock graph upload.
+(def m-cugraphupload ((ge int) (s int)) -> i64 !ffi
+  0)
+(export-c "cuGraphUpload" m-cugraphupload ((ge c-ptr) (s c-ptr)) -> i32 :on-error 1)
+
+;; Mock graph launch. It does not count as a kernel launch.
+(def m-cugraphlaunch ((ge int) (s int)) -> i64 !ffi
+  0)
+(export-c "cuGraphLaunch" m-cugraphlaunch ((ge c-ptr) (s c-ptr)) -> i32 :on-error 1)
+
+;; Mock graph-exec destroy.
+(def m-cugraphexecdestroy ((ge int)) -> i64 !ffi
+  0)
+(export-c "cuGraphExecDestroy" m-cugraphexecdestroy ((ge c-ptr)) -> i32 :on-error 1)
+
+;; Mock graph destroy.
+(def m-cugraphdestroy ((g int)) -> i64 !ffi
+  0)
+(export-c "cuGraphDestroy" m-cugraphdestroy ((g c-ptr)) -> i32 :on-error 1)
+
+;; Mock event create hands out the one event handle.
+(def m-cueventcreate ((e int) (fl i64)) -> i64 !ffi
+  (put-handle e 1048640))
+(export-c "cuEventCreate" m-cueventcreate ((e c-ptr) (fl u32)) -> i32 :on-error 1)
+
+;; Mock event destroy.
+(def m-cueventdestroy-v2 ((e int)) -> i64 !ffi
+  0)
+(export-c "cuEventDestroy_v2" m-cueventdestroy-v2 ((e c-ptr)) -> i32 :on-error 1)
+
+;; Mock event record.
+(def m-cueventrecord ((e int) (s int)) -> i64 !ffi
+  0)
+(export-c "cuEventRecord" m-cueventrecord ((e c-ptr) (s c-ptr)) -> i32 :on-error 1)
+
+;; Mock event sync.
+(def m-cueventsynchronize ((e int)) -> i64 !ffi
+  0)
+(export-c "cuEventSynchronize" m-cueventsynchronize ((e c-ptr)) -> i32 :on-error 1)
+
+;; Mock elapsed time is always zero milliseconds.
+(def m-cueventelapsedtime ((ms int) (a int) (b int)) -> i64 !ffi
+  (progn (if (not (= ms 0)) (out-f32! ms 0.0)) 0))
+(export-c "cuEventElapsedTime" m-cueventelapsedtime ((ms c-ptr) (a c-ptr) (b c-ptr)) -> i32 :on-error 1)
+
+;; Mock pointer attributes answer only inside the synthetic VMM range.
+;; Memory type is device (2), the device is 0, managed is 0, and context plus pool queries fail closed.
+(def m-cupointergetattribute ((data int) (attr i64) (ptr int)) -> i64 !ffi
+  (cond
+    ((= data 0) 1)
+    ((not (fx= (st32 12) 0)) (st32 12))
+    ((fx= (x-vmm-contains ptr) 1)
+     (let ((w (x-vmm-attr-width attr)))
+       (cond
+         ((fx= w 4) (out-i32! data (x-vmm-attr-value attr)))
+         ((fx= w 8) (out-u64! data (x-vmm-attr-value attr))))
+       (x-vmm-attr-rc attr)))
+    (t 1)))
+(export-c "cuPointerGetAttribute" m-cupointergetattribute ((data c-ptr) (attr i32) (ptr u64)) -> i32 :on-error 1)
+
+;; Mock address range claims 1 GiB from the pointer itself.
+(def m-cumemgetaddressrange-v2 ((pbase int) (psize int) (dptr int)) -> i64 !ffi
+  (progn (if (not (= pbase 0)) (out-u64! pbase dptr)) (if (not (= psize 0)) (out-u64! psize 1073741824)) 0))
+(export-c "cuMemGetAddressRange_v2" m-cumemgetaddressrange-v2 ((pbase c-ptr) (psize c-ptr) (dptr u64)) -> i32 :on-error 1)
+
+;; Mock pool access is read-write. Flags are a C enum here, so the mock writes 4 bytes.
+(def m-cumempoolgetaccess ((flags int) (pool int) (loc int)) -> i64 !ffi
+  (progn (if (not (= flags 0)) (out-i32! flags 3)) 0))
+(export-c "cuMemPoolGetAccess" m-cumempoolgetaccess ((flags c-ptr) (pool c-ptr) (loc c-ptr)) -> i32 :on-error 1)
+
+;; Mock VMM granularity, 2 MiB unless a test moves it.
+(def m-cumemgetallocationgranularity ((gran int) (prop int) (opt i64)) -> i64 !ffi
+  (progn (if (not (= gran 0)) (out-u64! gran (st 6))) 0))
+(export-c "cuMemGetAllocationGranularity" m-cumemgetallocationgranularity ((gran c-ptr) (prop c-ptr) (opt i32)) -> i32 :on-error 1)
+
+;; Mock VMM access gives the first-call flags once, then the later flags.
+;; A null flags pointer does not advance the call count, matching the C++ short-circuit.
+(def m-cumemgetaccess ((flags int) (loc int) (ptr int)) -> i64 !ffi
+  (progn
+    (if (not (= flags 0))
+      (out-u64! flags (x-vmm-access)))
+    0))
+(export-c "cuMemGetAccess" m-cumemgetaccess ((flags c-ptr) (loc c-ptr) (ptr u64)) -> i32 :on-error 1)
+
+;; Mock tensor-map encode zeroes the 128-byte opaque map.
+(def m-cutensormapencodetiled ((tmap int) (dt i64) (rk i64) (ga int) (gd int) (gs int) (bd int) (es int) (il i64) (sw i64) (l2 i64) (oob i64)) -> i64 !ffi
+  (progn (if (not (= tmap 0)) (x-memset tmap 0 128)) 0))
+(export-c "cuTensorMapEncodeTiled" m-cutensormapencodetiled ((tmap c-ptr) (dt i32) (rk u32) (ga c-ptr) (gd c-ptr) (gs c-ptr) (bd c-ptr) (es c-ptr) (il i32) (sw i32) (l2 i32) (oob i32)) -> i32 :on-error 1)
+
+;; Mock module pin accepts any nonempty PTX text. The pointer stays raw, so large PTX is never copied.
+(def m-h100-cu-pin-mod ((mod-id i64) (ptx int) (s int)) -> i64 !ffi
+  (if (and (not (= ptx 0)) (not (fx= (ffi-read-u8 ptx 0) 0))) mod-id -1))
+(export-c "h100_cu_pin_mod" m-h100-cu-pin-mod ((mod-id i32) (ptx c-ptr) (s c-ptr)) -> i64 :on-error -1)
+
+;; Mock launch counts every call and rejects a nonpositive module token.
+(def m-h100-cu-launch ((tok int) (f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (pp int)) -> i64 !ffi
+  (progn (x-count-launch) (if (> tok 0) 0 -1)))
+(export-c "h100_cu_launch" m-h100-cu-launch ((tok int) (f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (s c-ptr) (pp c-ptr)) -> i32 :on-error -1)
+
+;; Mock cuBLASLt version, 12.8.1.
+(def m-cublasltgetversion () -> int !ffi
+  120801)
+(export-c "cublasLtGetVersion" m-cublasltgetversion () -> u64 :on-error 0)
+
+;; Mock cuBLASLt create hands out the shared Lt handle.
+(def m-cublasltcreate ((o int)) -> i64 !ffi
+  (put-handle o 1048656))
+(export-c "cublasLtCreate" m-cublasltcreate ((o c-ptr)) -> i32 :on-error 1)
+
+;; Mock cuBLASLt destroy.
+(def m-cublasltdestroy ((o int)) -> i64 !ffi
+  0)
+(export-c "cublasLtDestroy" m-cublasltdestroy ((o c-ptr)) -> i32 :on-error 1)
+
+;; Mock matmul descriptor shares the Lt handle.
+(def m-cublasltmatmuldesccreate ((d int) (c i64) (s i64)) -> i64 !ffi
+  (put-handle d 1048656))
+(export-c "cublasLtMatmulDescCreate" m-cublasltmatmuldesccreate ((d c-ptr) (c i32) (s i32)) -> i32 :on-error 1)
+
+;; Mock matmul-descriptor destroy.
+(def m-cublasltmatmuldescdestroy ((d int)) -> i64 !ffi
+  0)
+(export-c "cublasLtMatmulDescDestroy" m-cublasltmatmuldescdestroy ((d c-ptr)) -> i32 :on-error 1)
+
+;; Mock descriptor attributes are accepted and dropped.
+(def m-cublasltmatmuldescsetattribute ((d int) (a i64) (b int) (sz int)) -> i64 !ffi
+  0)
+(export-c "cublasLtMatmulDescSetAttribute" m-cublasltmatmuldescsetattribute ((d c-ptr) (a i32) (b c-ptr) (sz u64)) -> i32 :on-error 1)
+
+;; Mock matrix layout shares the Lt handle.
+(def m-cublasltmatrixlayoutcreate ((l int) (t i64) (r int) (c int) (ld int)) -> i64 !ffi
+  (put-handle l 1048656))
+(export-c "cublasLtMatrixLayoutCreate" m-cublasltmatrixlayoutcreate ((l c-ptr) (t i32) (r u64) (c u64) (ld i64)) -> i32 :on-error 1)
+
+;; Mock layout destroy.
+(def m-cublasltmatrixlayoutdestroy ((l int)) -> i64 !ffi
+  0)
+(export-c "cublasLtMatrixLayoutDestroy" m-cublasltmatrixlayoutdestroy ((l c-ptr)) -> i32 :on-error 1)
+
+;; Mock preference shares the Lt handle.
+(def m-cublasltmatmulpreferencecreate ((p int)) -> i64 !ffi
+  (put-handle p 1048656))
+(export-c "cublasLtMatmulPreferenceCreate" m-cublasltmatmulpreferencecreate ((p c-ptr)) -> i32 :on-error 1)
+
+;; Mock preference destroy.
+(def m-cublasltmatmulpreferencedestroy ((p int)) -> i64 !ffi
+  0)
+(export-c "cublasLtMatmulPreferenceDestroy" m-cublasltmatmulpreferencedestroy ((p c-ptr)) -> i32 :on-error 1)
+
+;; Mock preference attributes are accepted and dropped.
+(def m-cublasltmatmulpreferencesetattribute ((p int) (a i64) (b int) (sz int)) -> i64 !ffi
+  0)
+(export-c "cublasLtMatmulPreferenceSetAttribute" m-cublasltmatmulpreferencesetattribute ((p c-ptr) (a i32) (b c-ptr) (sz u64)) -> i32 :on-error 1)
+
+;; Mock heuristic zeroes one 96-byte result and reports one algorithm.
+(def m-cublasltmatmulalgogetheuristic ((o int) (op int) (a int) (b int) (c int) (d int) (p int) (req i64) (arr int) (ret int)) -> i64 !ffi
+  (progn (if (and (not (= arr 0)) (fx> req 0)) (x-memset arr 0 96)) (if (not (= ret 0)) (out-i32! ret 1)) 0))
+(export-c "cublasLtMatmulAlgoGetHeuristic" m-cublasltmatmulalgogetheuristic ((o c-ptr) (op c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (p c-ptr) (req i32) (arr c-ptr) (ret c-ptr)) -> i32 :on-error 1)
+
+;; Mock matmul computes nothing, so host tests check control flow and not numerics.
+(def m-cublasltmatmul ((o int) (op int) (al int) (a int) (ad int) (b int) (bd int) (be int) (c int) (cd int) (d int) (dd int) (algo int) (ws int) (wssz int) (s int)) -> i64 !ffi
+  0)
+(export-c "cublasLtMatmul" m-cublasltmatmul ((o c-ptr) (op c-ptr) (al c-ptr) (a c-ptr) (ad c-ptr) (b c-ptr) (bd c-ptr) (be c-ptr) (c c-ptr) (cd c-ptr) (d c-ptr) (dd c-ptr) (algo c-ptr) (ws c-ptr) (wssz u64) (s c-ptr)) -> i32 :on-error 1)

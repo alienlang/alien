@@ -1,0 +1,128 @@
+;;; vlm_mock_regression.aln -- High-u64 and sanitizer regression driver for
+;;; the Pure-Alien VLM mock CUDA driver. The m35 test links and runs it.
+;;;
+;;; With no argument the driver checks exact 64-bit values at 2^60,
+;;; 2^63-1, 2^63, and 2^64-1, plus a range ending just below UINT64_MAX.
+;;; The asan-* modes deliberately hand the mock a bad scalar out-pointer.
+;;; A sanitizer build must abort inside the libc probe, so reaching the
+;;; end of one of those modes is a failure the caller reports.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c mock-reset "vlm_mock_reset" () -> void)
+(extern-c set-active "vlm_mock_set_vmm_active" ((v i32)) -> void)
+(extern-c set-base "vlm_mock_set_vmm_base" ((v u64)) -> void)
+(extern-c set-size "vlm_mock_set_vmm_size" ((v u64)) -> void)
+(extern-c set-gran "vlm_mock_set_vmm_gran" ((v u64)) -> void)
+(extern-c set-acc0 "vlm_mock_set_vmm_access_start" ((v u64)) -> void)
+(extern-c set-acc1 "vlm_mock_set_vmm_access_next" ((v u64)) -> void)
+(extern-c cu-alloc "cuMemAlloc_v2" ((o c-ptr) (n u64)) -> i32)
+(extern-c cu-dev-get "cuDeviceGet" ((o c-ptr) (ord i32)) -> i32)
+(extern-c cu-ptr-attr "cuPointerGetAttribute" ((o c-ptr) (a i32) (p u64)) -> i32)
+(extern-c cu-gran "cuMemGetAllocationGranularity" ((o c-ptr) (p c-ptr) (opt i32)) -> i32)
+(extern-c cu-access "cuMemGetAccess" ((o c-ptr) (l c-ptr) (p u64)) -> i32)
+(extern-c cu-ctx-set "cuCtxSetCurrent" ((c c-ptr)) -> i32)
+(extern-c cu-ctx-get "cuCtxGetCurrent" ((o c-ptr)) -> i32)
+
+;; Fails with msg when ok is nil.
+(def- check! ((ok bool) (msg str)) -> bool !io
+  (if ok t (error (cat "FAIL: " msg))))
+
+;; Allocates a zeroed 16-byte output cell.
+(def- cell () -> int !ffi (c-calloc 1 16))
+
+;; Reads attribute a for ptr and returns (rc . u64 value).
+(def- attr ((a i64) (ptr int)) -> (pair i64 int) !ffi
+  (let* ((o (cell))
+         (rc (cu-ptr-attr o a ptr))
+         (v (ffi-read-u64 o 0)))
+    (c-free o)
+    (cons rc v)))
+
+;; Checks granularity and both access-flag slots keep v exactly.
+(def- check-flags ((v int)) -> bool (!io !ffi)
+  (mock-reset)
+  (set-gran v)
+  (set-acc0 v)
+  (set-acc1 v)
+  (let* ((o (cell))
+         (r0 (cu-gran o 0 0))
+         (g (ffi-read-u64 o 0))
+         (r1 (cu-access o 0 0))
+         (a0 (ffi-read-u64 o 0))
+         (r2 (cu-access o 0 0))
+         (a1 (ffi-read-u64 o 0)))
+    (c-free o)
+    (check! (and (fx= r0 0) (fx= r1 0) (fx= r2 0) (= g v) (= a0 v) (= a1 v))
+            (cat "granularity/access exact at " (str v)))))
+
+;; Checks a range at base with size answers its exact start and size.
+(def- check-range ((base int) (size int) (ptr int)) -> bool (!io !ffi)
+  (mock-reset)
+  (set-active 1)
+  (set-base base)
+  (set-size size)
+  (let ((a11 (attr 11 ptr))
+        (a12 (attr 12 ptr))
+        (a2 (attr 2 ptr)))
+    (check! (and (fx= (car a11) 0) (= (cdr a11) base)
+                 (fx= (car a12) 0) (= (cdr a12) size)
+                 (fx= (car a2) 0) (= (cdr a2) 2))
+            (cat "range exact at base " (cat (str base) (cat " size " (str size)))))))
+
+;; Checks one boundary value as flags, as a range size, and as a context.
+(def- check-value ((v int)) -> bool (!io !ffi)
+  (check-flags v)
+  (check-range 0 v 16)
+  (mock-reset)
+  (cu-ctx-set v)
+  (let* ((o (cell))
+         (rc (cu-ctx-get o))
+         (g (ffi-read-u64 o 0)))
+    (c-free o)
+    (check! (and (fx= rc 0) (= g v)) (cat "context exact at " (str v)))))
+
+;; Runs every high-u64 check, including C wraparound at the very top.
+;; The high range is base 0xFFFFFFFFFFE00000 with size 0x1FFFF0.
+(def- run-high () -> i64 (!io !ffi)
+  (check-value 1152921504606846976)
+  (check-value 9223372036854775807)
+  (check-value 9223372036854775808)
+  (check-value 18446744073709551615)
+  (check-range 1152921504606846976 2097152 1152921504606846992)
+  (check-range 9223372036854775807 2097152 9223372036854775823)
+  (check-range 9223372036854775808 2097152 9223372036854775824)
+  (check-range 18446744073707454464 2097136 18446744073707454480)
+  (mock-reset)
+  (set-active 1)
+  (set-base 18446744073709551615)
+  (set-size 2097152)
+  (check! (fx= (car (attr 2 18446744073709551615)) 1)
+          "base at UINT64_MAX wraps its end like C, so nothing is inside")
+  (mock-reset)
+  (print "VLM_MOCK_HIGH_U64_OK")
+  0)
+
+;; Entrypoint: high-u64 checks by default, one bad out-pointer per asan mode.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (args (if (null av) nil (cdr av)))
+         (mode (if (null args) "high" (car args))))
+    (mock-reset)
+    (cond
+      ((equal mode "asan-alloc-short")
+       (cu-alloc (c-calloc 1 4) 64)
+       (print "NO_ABORT") 3)
+      ((equal mode "asan-device-short")
+       (cu-dev-get (c-calloc 1 2) 0)
+       (print "NO_ABORT") 3)
+      ((equal mode "asan-device-oob")
+       (let ((b (c-calloc 1 8)))
+         (cu-dev-get (+ b 8) 0))
+       (print "NO_ABORT") 3)
+      ((equal mode "asan-device-uaf")
+       (let ((b (c-calloc 1 8)))
+         (c-free b)
+         (cu-dev-get b 0))
+       (print "NO_ABORT") 3)
+      (t (run-high)))))

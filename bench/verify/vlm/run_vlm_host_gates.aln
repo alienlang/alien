@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/vlm/run_vlm_host_gates.aln -- GPU-free AlienVLM Pure-Alien FFI C-ABI and gate_z runner.
-;;; Invoked by `make verify-vlm` (zero nvcc, zero .cu compilation, pure-OSS Driver/cuBLASLt mocks).
+;;; Invoked by `make verify-vlm` (zero nvcc, zero .cu compilation, Pure-Alien Driver/cuBLASLt mocks).
 
 (import sh :as sh)
 (import str :as s)
@@ -132,20 +132,25 @@
          (al (let ((v (env-or-empty "ALIEN"))) (if (equal v "") "./build/alien" v)))
          (eng-o (sh/path-join dir "vlm_engine.o"))
          (mock-o (sh/path-join dir "vlm_cuda_mocks.o"))
+         (mock-st-o (sh/path-join dir "vlm_cuda_mocks_state.o"))
          (r0 (run-step "build Pure-Alien vlm_engine.o" nil
                        (list al "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "vlm_"
                              "--lib-dir" "ext/ml/vlm" "--lib-dir" "lib"
                              "--out-obj" eng-o "--file" "ext/ml/vlm/vlm_engine.aln")))
-         (r1 (if (fx= r0 0)
-               (run-step "compile vlm_cuda_mocks.cpp" nil
-                         (list cc "-std=c++17" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror"
-                               "-Ibench/verify/vlm/mock_cuda" "-Ibench/verify/vlm"
-                               "-c" "bench/verify/vlm/vlm_cuda_mocks.cpp" "-o" mock-o))
+         (r1a (if (fx= r0 0)
+                (run-step "build vlm_cuda_mocks_state.als" nil
+                          (list al "--file" "bench/verify/vlm/vlm_cuda_mocks_state.als"
+                                "--out-obj" mock-st-o "--allow-static-mut" "--verify-ir"))
+                1))
+         (r1 (if (fx= r1a 0)
+               (run-step "build Pure-Alien vlm_cuda_mocks.aln" nil
+                         (list al "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "vlmmock_"
+                               "--out-obj" mock-o "--file" "bench/verify/vlm/vlm_cuda_mocks.aln"))
                1)))
     (if (fx= r1 0)
       (run-step "link mock libalien_vlm_cuda.so" nil
                 (append (list cc "-shared" "-Wl,-z,nodelete" "-Wl,--version-script=ext/ml/vlm/vlm_exports.map")
-                        (append ldx (list eng-o leaves-o mock-o "-lstdc++" "-lpthread" "-ldl" "-lm" "-o" so-out))))
+                        (append ldx (list eng-o leaves-o mock-o mock-st-o "-lstdc++" "-lpthread" "-ldl" "-lm" "-o" so-out))))
       1)))
 
 ;; Runs live C-ABI FFI whitebox driver (normal + --wrap=malloc OOM) against Pure-Alien libalien_vlm_cuda.so.
