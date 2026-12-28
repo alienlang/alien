@@ -1,92 +1,27 @@
-;;; tests/media/sdk_c_driver/context.aln -- DriverCtx guards and canaries, AMM_TESTING hooks, condvar
-;;; rendezvous, and the four foreign pthread slots of sdk_c_driver.aln.
+;;; DriverCtx lifecycle and AMM_TESTING hooks, with public guard and thread entry points.
 
 (module sdk_c_driver.context
   (export redzone-off redzone-bytes redzone-byte slot-cap asan-addr-poisoned-p write-canary canary-ok-p redzone-ok-p
           poison-all-guards init-driver-ctx fini-driver-ctx b-fail-meta-slot b-set-hooks b-sync checked-slot-index
           b-thread b-msg)
-  (import sdk_c_driver.support :only (chk zalloc free-all fill cstr u8@ u64@ ptr@ u8! ptr! u64!))
+  (import sdk_c_driver.support :only (chk zalloc free-all fill u8@ ptr@ u8! ptr!))
+  (import sdk_c_driver.context_mods.guards :as guards)
+  (import sdk_c_driver.context_mods.guards :only (check-canary))
+  (import sdk_c_driver.context_mods.threads :as threads)
 
-  (extern-c c-abort "abort" () -> void)
   (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
   (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
   (extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
   (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
   (extern-c c-mutex-init "pthread_mutex_init" ((mu c-ptr) (attr c-ptr)) -> i32)
   (extern-c c-mutex-destroy "pthread_mutex_destroy" ((mu c-ptr)) -> i32)
-  (extern-c c-mutex-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
-  (extern-c c-mutex-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
   (extern-c c-cond-init "pthread_cond_init" ((cv c-ptr) (attr c-ptr)) -> i32)
   (extern-c c-cond-destroy "pthread_cond_destroy" ((cv c-ptr)) -> i32)
-  (extern-c c-cond-broadcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
-  (extern-c c-cond-wait "pthread_cond_wait" ((cv c-ptr) (mu c-ptr)) -> i32)
-  (extern-c c-pthread-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
-  (extern-c c-pthread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
-  (extern-c c-pthread-cancel "pthread_cancel" ((th u64)) -> i32)
   (extern-c ctx-ptr-set "sdkb_ctx_ptr_set" ((p i64)) -> i64)
   (extern-c ctx-ptr-get "sdkb_ctx_ptr_get" () -> i64)
   (extern-c sdkb-lib-init "sdkb_alien_lib_init" () -> i32)
   (extern-c sdkb-lib-detach "sdkb_alien_lib_thread_detach" () -> i32)
   (extern-c sdkb-lib-shutdown "sdkb_alien_lib_shutdown" () -> i32)
-
-  ;; Non-zero 16-byte canary guard pattern placed between DriverCtx header and Slot[0..3], plus a 64-byte 0xA5
-  ;; trailing redzone at offset 2648..2711 (all poisoned under ASan and verified on teardown).
-  (def- canary-w0 () -> i64 745976197794407770)
-  (def- canary-w1 () -> i64 970311681834555244)
-  (def redzone-off () -> i64 2648)
-  (def redzone-bytes () -> i64 64)
-  (def redzone-byte () -> i64 165)
-  (def slot-cap () -> i64 4)
-  (def- slot-bytes () -> i64 560)
-
-  ;; Optional ASan manual redzone poisoning/unpoisoning and address-poison query helpers (no-op / false outside ASan).
-  (def- asan-poison ((ctx int) (p int) (n i64)) -> i64 !ffi
-    (let ((fn (ptr@ ctx 296)))
-      (if (ffi-ptr-null? fn) 0 (progn (call-c-fn (c-fn (c-ptr u64) -> void) fn p n) 0))))
-
-  (def- asan-unpoison ((ctx int) (p int) (n i64)) -> i64 !ffi
-    (let ((fn (ptr@ ctx 304)))
-      (if (ffi-ptr-null? fn) 0 (progn (call-c-fn (c-fn (c-ptr u64) -> void) fn p n) 0))))
-
-  (def asan-addr-poisoned-p ((ctx int) (p int)) -> bool !ffi
-    (let ((fn (ptr@ ctx 312)))
-      (and (not (ffi-ptr-null? fn)) (not (= (call-c-fn (c-fn (c-ptr) -> i32) fn p) 0)))))
-
-  ;; Writes the 16-byte canary guard at ctx + off.
-  (def write-canary ((ctx int) (off i64)) -> i64 !ffi
-    (progn (ffi-write-i64 ctx off (canary-w0)) (ffi-write-i64 ctx (fx+ off 8) (canary-w1)) 0))
-
-  ;; True when the 16-byte canary guard at ctx + off is intact.
-  (def canary-ok-p ((ctx int) (off i64)) -> bool !ffi
-    (and (= (ffi-read-i64 ctx off) (canary-w0)) (= (ffi-read-i64 ctx (fx+ off 8)) (canary-w1))))
-
-  ;; Verifies the 16-byte canary guard at ctx + off (aborts on corruption).
-  (def- check-canary ((ctx int) (off i64) (tag str)) -> i64 (!io !ffi)
-    (chk (canary-ok-p ctx off) (cat "DriverCtx canary " tag)))
-
-  ;; True when every byte in ctx[off+i .. off+n) equals the 0xA5 trailing redzone canary.
-  (def redzone-ok-p ((ctx int) (off i64) (i i64) (n i64)) -> bool !ffi
-    (cond
-      ((fx>= i n) t)
-      ((fx= (u8@ ctx (fx+ off i)) (redzone-byte))
-       (redzone-ok-p ctx off (fx+ i 1) n))
-      (t nil)))
-
-  ;; Poisons (when mode=1) or unpoisons (when mode=0) all 5 internal 16-byte guards and the 64-byte trailing redzone.
-  (def poison-all-guards ((ctx int) (mode i64)) -> i64 !ffi
-    (if (fx= mode 1)
-      (progn (asan-poison ctx (ffi-ptr-add ctx 328) 16)
-             (asan-poison ctx (ffi-ptr-add ctx 904) 16)
-             (asan-poison ctx (ffi-ptr-add ctx 1480) 16)
-             (asan-poison ctx (ffi-ptr-add ctx 2056) 16)
-             (asan-poison ctx (ffi-ptr-add ctx 2632) 16)
-             (asan-poison ctx (ffi-ptr-add ctx (redzone-off)) (redzone-bytes)))
-      (progn (asan-unpoison ctx (ffi-ptr-add ctx 328) 16)
-             (asan-unpoison ctx (ffi-ptr-add ctx 904) 16)
-             (asan-unpoison ctx (ffi-ptr-add ctx 1480) 16)
-             (asan-unpoison ctx (ffi-ptr-add ctx 2056) 16)
-             (asan-unpoison ctx (ffi-ptr-add ctx 2632) 16)
-             (asan-unpoison ctx (ffi-ptr-add ctx (redzone-off)) (redzone-bytes)))))
 
   ;; Initializes DriverCtx (2648 B + 64 B trailing redzone = 2712 B): mutex/condvar, dlsym handles + optional ASan
   ;; hooks, profile/testing/host flags, 4 slots, 5 internal 16-byte guards (328/904/1480/2056/2632), and 64 B 0xA5
@@ -180,103 +115,55 @@
         nil)
       (fx+ prof (fx* testing 16))))
 
-  ;; Wait loop for b-sync on DriverCtx's shared mutex/condvar.
-  (def- b-sync-wait ((ctx int) (op i64) (need i64)) -> i64 !ffi
-    (let ((reached (ffi-read-i32 ctx 244))
-          (released (ffi-read-i32 ctx 248))
-          (count (ffi-read-i32 ctx 240)))
-      (if (or (and (fx= op 1) (fx= released 0))
-              (and (fx= op 2) (fx= reached 0))
-              (and (fx= op 4) (fx< count need)))
-        (progn
-          (if (not (fx= (c-cond-wait (ffi-ptr-add ctx 128) ctx) 0)) (c-abort) nil)
-          (b-sync-wait ctx op need))
-        0)))
+  ;; Returns the trailing redzone offset.
+  (def redzone-off () -> i64
+    (guards/redzone-off))
 
-  ;; Main-thread synchronization helper matching sdk_c_worker.aln's do-sync over DriverCtx.
+  ;; Returns the trailing redzone length.
+  (def redzone-bytes () -> i64
+    (guards/redzone-bytes))
+
+  ;; Returns the trailing redzone fill byte.
+  (def redzone-byte () -> i64
+    (guards/redzone-byte))
+
+  ;; Returns the number of foreign-thread slots.
+  (def slot-cap () -> i64
+    (threads/slot-cap))
+
+  ;; Reports whether ASan marks the address poisoned.
+  (def asan-addr-poisoned-p ((ctx int) (p int)) -> bool !ffi
+    (guards/asan-addr-poisoned-p ctx p))
+
+  ;; Writes the internal guard at the given context offset.
+  (def write-canary ((ctx int) (off i64)) -> i64 !ffi
+    (guards/write-canary ctx off))
+
+  ;; Checks the internal guard at the given context offset.
+  (def canary-ok-p ((ctx int) (off i64)) -> bool !ffi
+    (guards/canary-ok-p ctx off))
+
+  ;; Checks the trailing redzone bytes.
+  (def redzone-ok-p ((ctx int) (off i64) (i i64) (n i64)) -> bool !ffi
+    (guards/redzone-ok-p ctx off i n))
+
+  ;; Applies or removes ASan poison for all guards.
+  (def poison-all-guards ((ctx int) (mode i64)) -> i64 !ffi
+    (guards/poison-all-guards ctx mode))
+
+  ;; Rendezvous with the worker or hook on the shared condition variable.
   (def b-sync ((op i64) (need i64)) -> i64 !ffi
-    (let ((ctx (ctx-ptr-get)))
-      (if (not (fx= (c-mutex-lock ctx) 0)) (c-abort) nil)
-      (cond
-        ((fx= op 0)
-         (progn (ffi-write-i32 ctx 240 0) (ffi-write-i32 ctx 244 0) (ffi-write-i32 ctx 248 0)))
-        ((fx= op 1) (ffi-write-i32 ctx 244 1))
-        ((fx= op 3) (ffi-write-i32 ctx 248 1))
-        ((fx= op 4) (ffi-write-i32 ctx 240 (fx+ (ffi-read-i32 ctx 240) 1)))
-        (t nil))
-      (if (and (or (fx= op 1) (fx= op 3) (fx= op 4))
-               (not (fx= (c-cond-broadcast (ffi-ptr-add ctx 128)) 0)))
-        (c-abort)
-        nil)
-      (b-sync-wait ctx op need)
-      (if (not (fx= (c-mutex-unlock ctx) 0)) (c-abort) nil)
-      0))
+    (threads/b-sync op need))
 
-  ;; Checked slot index guard: verifies 0 <= i < 4 and returns the Slot pointer, aborting immediately on OOB or
-  ;; ASan-poisoned address.
-  (def- slot-ptr ((ctx int) (i i64)) -> int !ffi
-    (if (or (fx< i 0) (fx>= i (slot-cap)))
-      (progn (c-abort) 0)
-      (let ((s (ffi-ptr-add ctx (fx+ 344 (fx* i 576)))))
-        (if (or (asan-addr-poisoned-p ctx s) (asan-addr-poisoned-p ctx (ffi-ptr-add s (fx- (slot-bytes) 1))))
-          (progn (c-abort) 0)
-          s))))
-
-  ;; Checked slot-field bounds + ASan poison guard for [off .. off + sz) inside a 560-byte Slot.
-  (def- slot-check-range ((ctx int) (s int) (off i64) (sz i64)) -> i64 !ffi
-    (if (or (fx< off 0) (fx< sz 1) (fx> (fx+ off sz) (slot-bytes))
-            (asan-addr-poisoned-p ctx (ffi-ptr-add s off))
-            (asan-addr-poisoned-p ctx (ffi-ptr-add s (fx- (fx+ off sz) 1))))
-      (progn (c-abort) -1)
-      0))
-
-  ;; Bounds- and ASan-checked slot field accessors.
-  (def- slot-i32@ ((ctx int) (s int) (off i64)) -> i64 !ffi
-    (progn (slot-check-range ctx s off 4) (ffi-read-i32 s off)))
-  (def- slot-u64@ ((ctx int) (s int) (off i64)) -> int !ffi
-    (progn (slot-check-range ctx s off 8) (u64@ s off)))
-  (def- slot-i32! ((ctx int) (s int) (off i64) (v i64)) -> i64 !ffi
-    (progn (slot-check-range ctx s off 4) (ffi-write-i32 s off v) 0))
-  (def- slot-ptr! ((ctx int) (s int) (off i64) (v int)) -> i64 !ffi
-    (progn (slot-check-range ctx s off 8) (ptr! s off v) 0))
-  (def- slot-u64! ((ctx int) (s int) (off i64) (v int)) -> i64 !ffi
-    (progn (slot-check-range ctx s off 8) (u64! s off v) 0))
-
-  ;; Non-aborting slot-index bounds check used by --neg-oob-check to prove OOB indices are rejected cleanly.
+  ;; Checks a slot index without aborting.
   (def checked-slot-index ((i i64)) -> i64 !io
-    (if (or (fx< i 0) (fx>= i (slot-cap)))
-      (progn (print-err (cat "NEG_OOB_BOUNDS_CAUGHT: slot index " (str i) " out of [0.." (str (slot-cap)) ")")) -1)
-      i))
+    (threads/checked-slot-index i))
 
-  ;; Manages the 4 foreign-pthread worker slots: action 0=spawn, 1=join, 2=cancel, 3=rc.
+  ;; Dispatches an operation on a foreign-thread slot.
   (def b-thread ((action i64) (i i64) (op i64) (in int) (n int) (barrier i64)) -> i64 !ffi
-    (let* ((ctx (ctx-ptr-get))
-           (s (slot-ptr ctx i))
-           (st (slot-i32@ ctx s 32)))
-      (cond
-        ((fx= action 2) (if (fx= st 1) (c-pthread-cancel (slot-u64@ ctx s 0)) -1))
-        ((fx= action 1)
-         (if (or (not (fx= st 1)) (not (fx= (c-pthread-join (slot-u64@ ctx s 0) 0) 0)))
-           -1
-           (progn (slot-i32! ctx s 32 2) 0)))
-        ((or (fx= st 1) (not (fx= action 0)))
-         (if (and (fx= st 2) (fx= action 3)) (slot-i32@ ctx s 36) -1))
-        (t
-         (slot-check-range ctx s 0 (slot-bytes))
-         (ffi-memset s 0 (slot-bytes))
-         (slot-ptr! ctx s 8 in)
-         (slot-u64! ctx s 16 n)
-         (slot-i32! ctx s 24 op)
-         (slot-i32! ctx s 28 barrier)
-         (slot-i32! ctx s 36 -1)
-         (let ((ok (if (fx= (c-pthread-create s 0 (ptr@ ctx 280) s) 0) 1 0)))
-           (slot-i32! ctx s 32 ok)
-           (if (fx= ok 1) 0 -1))))))
+    (threads/b-thread action i op in n barrier))
 
-  ;; Saved TLS error diagnostic of joined slot i, or "" when inactive.
+  ;; Reads the saved diagnostic for a joined slot.
   (def b-msg ((i i64)) -> str !ffi
-    (let* ((ctx (ctx-ptr-get))
-           (s (slot-ptr ctx i)))
-      (if (fx= (slot-i32@ ctx s 32) 2)
-        (progn (slot-check-range ctx s 40 512) (cstr (ffi-ptr-add s 40)))
-        ""))))
+    (threads/b-msg i))
+)

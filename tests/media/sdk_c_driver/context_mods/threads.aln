@@ -1,0 +1,120 @@
+;;; DriverCtx condition-variable rendezvous and foreign pthread worker slots.
+
+(module sdk_c_driver.context_mods.threads
+  (export slot-cap b-sync checked-slot-index b-thread b-msg)
+  (import sdk_c_driver.support :only (cstr ptr@ u64@ ptr! u64!))
+  (import sdk_c_driver.context_mods.guards :only (asan-addr-poisoned-p))
+
+  (extern-c c-abort "abort" () -> void)
+  (extern-c c-mutex-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+  (extern-c c-mutex-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+  (extern-c c-cond-broadcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
+  (extern-c c-cond-wait "pthread_cond_wait" ((cv c-ptr) (mu c-ptr)) -> i32)
+  (extern-c c-pthread-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+  (extern-c c-pthread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+  (extern-c c-pthread-cancel "pthread_cancel" ((th u64)) -> i32)
+
+  (def slot-cap () -> i64 4)
+  (def- slot-bytes () -> i64 560)
+
+  ;; Wait loop for b-sync on DriverCtx's shared mutex/condvar.
+  (def- b-sync-wait ((ctx int) (op i64) (need i64)) -> i64 !ffi
+    (let ((reached (ffi-read-i32 ctx 244))
+          (released (ffi-read-i32 ctx 248))
+          (count (ffi-read-i32 ctx 240)))
+      (if (or (and (fx= op 1) (fx= released 0))
+              (and (fx= op 2) (fx= reached 0))
+              (and (fx= op 4) (fx< count need)))
+        (progn
+          (if (not (fx= (c-cond-wait (ffi-ptr-add ctx 128) ctx) 0)) (c-abort) nil)
+          (b-sync-wait ctx op need))
+        0)))
+
+  ;; Main-thread synchronization helper matching sdk_c_worker.aln's do-sync over DriverCtx.
+  (def b-sync ((op i64) (need i64)) -> i64 !ffi
+    (let ((ctx (ctx-ptr-get)))
+      (if (not (fx= (c-mutex-lock ctx) 0)) (c-abort) nil)
+      (cond
+        ((fx= op 0)
+         (progn (ffi-write-i32 ctx 240 0) (ffi-write-i32 ctx 244 0) (ffi-write-i32 ctx 248 0)))
+        ((fx= op 1) (ffi-write-i32 ctx 244 1))
+        ((fx= op 3) (ffi-write-i32 ctx 248 1))
+        ((fx= op 4) (ffi-write-i32 ctx 240 (fx+ (ffi-read-i32 ctx 240) 1)))
+        (t nil))
+      (if (and (or (fx= op 1) (fx= op 3) (fx= op 4))
+               (not (fx= (c-cond-broadcast (ffi-ptr-add ctx 128)) 0)))
+        (c-abort)
+        nil)
+      (b-sync-wait ctx op need)
+      (if (not (fx= (c-mutex-unlock ctx) 0)) (c-abort) nil)
+      0))
+
+  ;; Checked slot index guard: verifies 0 <= i < 4 and returns the Slot pointer, aborting immediately on OOB or
+  ;; ASan-poisoned address.
+  (def- slot-ptr ((ctx int) (i i64)) -> int !ffi
+    (if (or (fx< i 0) (fx>= i (slot-cap)))
+      (progn (c-abort) 0)
+      (let ((s (ffi-ptr-add ctx (fx+ 344 (fx* i 576)))))
+        (if (or (asan-addr-poisoned-p ctx s) (asan-addr-poisoned-p ctx (ffi-ptr-add s (fx- (slot-bytes) 1))))
+          (progn (c-abort) 0)
+          s))))
+
+  ;; Checked slot-field bounds + ASan poison guard for [off .. off + sz) inside a 560-byte Slot.
+  (def- slot-check-range ((ctx int) (s int) (off i64) (sz i64)) -> i64 !ffi
+    (if (or (fx< off 0) (fx< sz 1) (fx> (fx+ off sz) (slot-bytes))
+            (asan-addr-poisoned-p ctx (ffi-ptr-add s off))
+            (asan-addr-poisoned-p ctx (ffi-ptr-add s (fx- (fx+ off sz) 1))))
+      (progn (c-abort) -1)
+      0))
+
+  ;; Bounds- and ASan-checked slot field accessors.
+  (def- slot-i32@ ((ctx int) (s int) (off i64)) -> i64 !ffi
+    (progn (slot-check-range ctx s off 4) (ffi-read-i32 s off)))
+  (def- slot-u64@ ((ctx int) (s int) (off i64)) -> int !ffi
+    (progn (slot-check-range ctx s off 8) (u64@ s off)))
+  (def- slot-i32! ((ctx int) (s int) (off i64) (v i64)) -> i64 !ffi
+    (progn (slot-check-range ctx s off 4) (ffi-write-i32 s off v) 0))
+  (def- slot-ptr! ((ctx int) (s int) (off i64) (v int)) -> i64 !ffi
+    (progn (slot-check-range ctx s off 8) (ptr! s off v) 0))
+  (def- slot-u64! ((ctx int) (s int) (off i64) (v int)) -> i64 !ffi
+    (progn (slot-check-range ctx s off 8) (u64! s off v) 0))
+
+  ;; Non-aborting slot-index bounds check used by --neg-oob-check to prove OOB indices are rejected cleanly.
+  (def checked-slot-index ((i i64)) -> i64 !io
+    (if (or (fx< i 0) (fx>= i (slot-cap)))
+      (progn (print-err (cat "NEG_OOB_BOUNDS_CAUGHT: slot index " (str i) " out of [0.." (str (slot-cap)) ")")) -1)
+      i))
+
+  ;; Manages the 4 foreign-pthread worker slots: action 0=spawn, 1=join, 2=cancel, 3=rc.
+  (def b-thread ((action i64) (i i64) (op i64) (in int) (n int) (barrier i64)) -> i64 !ffi
+    (let* ((ctx (ctx-ptr-get))
+           (s (slot-ptr ctx i))
+           (st (slot-i32@ ctx s 32)))
+      (cond
+        ((fx= action 2) (if (fx= st 1) (c-pthread-cancel (slot-u64@ ctx s 0)) -1))
+        ((fx= action 1)
+         (if (or (not (fx= st 1)) (not (fx= (c-pthread-join (slot-u64@ ctx s 0) 0) 0)))
+           -1
+           (progn (slot-i32! ctx s 32 2) 0)))
+        ((or (fx= st 1) (not (fx= action 0)))
+         (if (and (fx= st 2) (fx= action 3)) (slot-i32@ ctx s 36) -1))
+        (t
+         (slot-check-range ctx s 0 (slot-bytes))
+         (ffi-memset s 0 (slot-bytes))
+         (slot-ptr! ctx s 8 in)
+         (slot-u64! ctx s 16 n)
+         (slot-i32! ctx s 24 op)
+         (slot-i32! ctx s 28 barrier)
+         (slot-i32! ctx s 36 -1)
+         (let ((ok (if (fx= (c-pthread-create s 0 (ptr@ ctx 280) s) 0) 1 0)))
+           (slot-i32! ctx s 32 ok)
+           (if (fx= ok 1) 0 -1))))))
+
+  ;; Saved TLS error diagnostic of joined slot i, or "" when inactive.
+  (def b-msg ((i i64)) -> str !ffi
+    (let* ((ctx (ctx-ptr-get))
+           (s (slot-ptr ctx i)))
+      (if (fx= (slot-i32@ ctx s 32) 2)
+        (progn (slot-check-range ctx s 40 512) (cstr (ffi-ptr-add s 40)))
+        "")))
+)

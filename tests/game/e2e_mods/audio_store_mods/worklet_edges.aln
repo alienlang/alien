@@ -1,0 +1,55 @@
+;;; AudioWorklet timer, patch, and invalid allocator scenarios.
+
+(module e2e_mods.audio_store_mods.worklet_edges
+  (import game_bridge :as b)
+  (export bad-alloc-steps worklet-timer-steps)
+
+  ;; Instantiate a web core module whose allocator answers each bad pointer in turn: the loader returns null, and the
+  ;; AudioWorklet reports an error instead of sequencing at that address.
+  (def bad-alloc-steps () -> (list any)
+    (let ((bad-inst (b/jafn (list "m" "i")
+            (list (b/s-call "in" "realInst" (list (b/r "m") (b/r "i")))
+                  (b/s-let "x" (b/r "in"))
+                  (b/s-if (b/jin "ag_wc_syn_tick" (b/rp (list "in" "exports")))
+                    (list (b/s-mut "x" (b/jmap (list (cons "exports" (b/jspread (list (b/rp (list "in" "exports"))
+                      (b/jmap (list (cons "alien_wasm_alloc" (b/jfn nil nil (b/r "badPtr"))))))))))))))
+            (b/r "x"))))
+      (list
+        (b/s-let "realInst" (b/rp (list "WebAssembly" "instantiate")))
+        (b/s-let "badAlloc" (b/jvec))
+        (b/s-each "badPtr" (b/jlist (list 0 1028 -8))
+          (list
+            (b/s-call "wcBad" (list "gs" "loadWebCoreWith") (list (b/jmap (list (cons "instantiateFn" bad-inst)))))
+            (b/s-new "procBad" "Reg" nil)
+            (b/s-let "sent" (b/jvec))
+            (b/s-set (list "procBad" "port") "postMessage" (b/jfn (list "m") (list (b/s-push "sent" (b/jcat (list (b/rp (list "m" "type")) " " (b/ropt (list "m" "message")))))) (b/jundef)))
+            (b/s-try-blk
+              (list (b/s-set "WebAssembly" "instantiate" bad-inst)
+                    (b/s-call0 (list "procBad" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list
+                      (cons "type" "init") (cons "module" (b/r "sfxMod")) (cons "core" (b/r "coreMod"))))))))))
+              "" nil (list (b/s-set "WebAssembly" "instantiate" (b/r "realInst"))))
+            (b/s-push "badAlloc" (b/jlist (list (b/r "wcBad") (b/rp (list "procBad" "ready")) (b/r "sent"))))))
+        (b/s-set "out" "badAlloc" (b/jstr (b/r "badAlloc"))))))
+
+  ;; Post message fields to the AudioWorklet processor and store the parameter changes it makes, then those of n blocks.
+  (def- worklet-params ((name str) (fields (list any)) (n i64)) -> (list any)
+    (list (b/s-set "ids" "length" 0)
+          (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap fields))))))
+          (b/s-for "k" 0 n (list (b/s-call0 (list "proc" "process") (list (b/jvec) (b/jlist (list (b/jlist (list (b/r "oL") (b/r "oR")))))))))
+          (b/s-set "out" name (b/jstr (b/r "ids")))))
+
+  ;; Timers and patches of the AudioWorklet processor: the cue and shimmer voices end within 83 blocks, music starts its
+  ;; first step in the next one, and patch fields that are not numbers change nothing.
+  (def worklet-timer-steps () -> (list any)
+    (append (worklet-params "wkRelease" (list (cons "type" "gain") (cons "value" 0)) 83)
+      (append (worklet-params "wkArp" (list (cons "type" "music") (cons "enabled" (b/jt))) 1)
+        (append (worklet-params "wkBadPatch" (list (cons "type" "synth_patch") (cons "patch" (b/jmap (list
+                  (cons "bpm" (b/jn)) (cons "cutoff" "0.9") (cons "resonance" (b/jt)) (cons "transpose" (b/jlist (list 5)))
+                  (cons "subGain" (b/jn)))))) 0)
+          (append (list (b/s-new "wkSt" (list "global" "Float64Array")
+                          (list (b/rp (list "proc" "core" "memory" "buffer")) (b/jadd (b/rp (list "proc" "seq")) 96) 5))
+                        (b/s-new "wkCopy" "Array" nil)
+                        (b/s-each "v" (b/r "wkSt") (list (b/s-push "wkCopy" (b/r "v"))))
+                        (b/s-set "out" "wkPatchState" (b/jstr (b/r "wkCopy"))))
+            (worklet-params "wkPatch" (list (cons "type" "synth_patch") (cons "patch" (b/jmap (list (cons "cutoff" 0.5) (cons "resonance" 0.25))))) 0))))))
+)
