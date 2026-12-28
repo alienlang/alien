@@ -1,1383 +1,16 @@
 #!/usr/bin/env alien-run
 ;;; C-ABI traces of the runtime around its Typed Alien-S leaves, and the leaves on their own.
 ;;;
-;;; One observation program runs against the C runtime from before the port and against the current one, with the bytecode
-;;; VM and as an AOT-only host. A second program calls each leaf next to a C reference of the code it replaced, natively,
-;;; under Node on Wasm32 and under QEMU on AArch64. Planted faults then show which observation catches what.
+;;; One observation program, pure_drivers/runtime_probe.aln, runs against the C runtime from before the port and against
+;;; the current one, with the bytecode VM and as an AOT-only host. A second one calls each leaf over the cases of
+;;; runtime_leaf_cases.als, whose pins come from the C code the leaves replaced, natively, under Node on Wasm32 and under
+;;; QEMU on AArch64. Planted faults then show which observation catches what.
 (import sh :as sh)
 (import str :as s)
 (import touch_native_support :as native)
 
-;; Set up the C ABI probe and its deterministic trace.
-(def- probe-preamble () -> str
-  (cat
-       "#include <stdio.h>\n"
-       "#include <stdlib.h>\n"
-       "#include <string.h>\n"
-       "#include <pthread.h>\n"
-       "#include RUNTIME_SOURCE\n"
-       "\n"
-       "static uint32_t seed = UINT32_C(0x480b531f);\n"
-       "static uint64_t digest;\n"
-       "static AmApp *app;\n"
-       "\n"
-       "static uint32_t random_word(void) {\n"
-       "    seed ^= seed << 13;\n"
-       "    seed ^= seed >> 17;\n"
-       "    seed ^= seed << 5;\n"
-       "    return seed;\n"
-       "}\n"
-       "\n"
-       "static void mark(uint64_t x) {\n"
-       "    digest = (digest ^ x) * UINT64_C(0x100000001b3);\n"
-       "}\n"
-       "\n"
-       "static void bytes(const void *p, size_t n) {\n"
-       "    const unsigned char *b = p;\n"
-       "    for (size_t i = 0; i < n; ++i) mark(b[i]);\n"
-       "}\n"
-       "\n"
-       "static void report(const char *name) {\n"
-       "    printf(\"%s %016llx\\n\", name, (unsigned long long)digest);\n"
-       "    digest = 0;\n"
-       "}\n"
-       "\n"))
-
-;; Exercise begin, abort, commit, slot changes, tokens, and effect acknowledgement.
-(def- probe-lifecycle () -> str
-  (cat
-       "static void phase(void) {\n"
-       "    for (unsigned i = 0; i < 4096; ++i) {\n"
-       "        const uint32_t r = random_word();\n"
-       "        app->code_active = 0;\n"
-       "        app->code[0].loaded = true;\n"
-       "        app->code[1].loaded = true;\n"
-       "        app->state_active = r & 1U;\n"
-       "        app->old_active = (r >> 1) & 1U;\n"
-       "        app->tree_active = (r >> 2) & 1U;\n"
-       "        app->has_tree = (r >> 3) & 1U;\n"
-       "        app->force_full_reset = (r >> 4) & 1U;\n"
-       "        app->unacked_effects = (r >> 5) & 1U;\n"
-       "        app->committed_code_epoch = random_word();\n"
-       "        app->committed_view_epoch = random_word();\n"
-       "        app->committed_frame_seq = random_word();\n"
-       "        app->committed_measure_env_gen = random_word();\n"
-       "        app->committed_vp = (AmViewport){16, 25, 1, 3, 16, 2, 4, 9};\n"
-       "        app->committed_state = am_val_from_i59(random_word());\n"
-       "        app->next_effect_id = random_word();\n"
-       "        if (i % 13U == 0) app->next_token = UINT64_MAX;\n"
-       "        app->pending_async_count = i % (AM_PENDING_ASYNC_MAX + 1U);\n"
-       "        for (uint32_t k = 0; k < app->pending_async_count; ++k)\n"
-       "            app->pending_async[k] = (AmAsyncSlot){AM_EV_TIMER, {1, 2, 3}, k + 1U};\n"
-       "        app->old_gen[app->old_active].used = (r & 255U) * 8U;\n"
-       "        mark(am_app_guard_turn(app));\n"
-       "        mark(am_turn_begin(app, i % 97U ? (AmTurnKind)(r % 4U) : (AmTurnKind)-1));\n"
-       "        AmTurn *t = &app->turn;\n"
-       "        bytes(t, offsetof(AmTurn, ef));\n"
-       "        mark(app->next_token);\n"
-       "        uint32_t id = i % 259U;\n"
-       "        mark(async_committed(app, AM_EV_TIMER, id));\n"
-       "        mark(async_remove(t, AM_EV_TIMER, id));\n"
-       "        mark(async_remove(t, AM_EV_TIMER, id));\n"
-       "        t->tree_changed = (r >> 7) & 1U;\n"
-       "        t->state_changed = (r >> 8) & 1U;\n"
-       "        t->compacted = (r >> 9) & 1U;\n"
-       "        t->is_full_reset = (r >> 10) & 1U;\n"
-       "        t->staged_code_slot = (r >> 11) & 1U;\n"
-       "        t->effect_count = (r >> 12) & 1U;\n"
-       "        t->record_mismatch = (r >> 13) & 1U;\n"
-       "        t->mismatch_epoch = random_word();\n"
-       "        t->mismatch_seq = random_word();\n"
-       "        t->staged_code_epoch++;\n"
-       "        t->staged_view_epoch++;\n"
-       "        t->staged_frame_seq++;\n"
-       "        t->measure_env_gen++;\n"
-       "        t->staged_next_effect_id++;\n"
-       "        t->staged_state = am_val_from_i59(random_word());\n"
-       "        t->vp.keyboard_bot++;\n"
-       "        app->staged_effect_len = 97;\n"
-       "        app->turn_state = r & 64U ? AM_TURN_PATCH : AM_TURN_MEASURE;\n"
-       "        mark(am_app_guard_turn(app));\n"
-       "        mark(am_app_commit(app, t->token ^ 1));\n"
-       "        mark(am_app_abort(app, t->token ^ 1, AM_ABORT_HOST_RESET));\n"
-       "        mark(am_app_abort(app, t->token, 0));\n"
-       "        if ((r & 64U) && i % 3U == 0) mark(am_app_commit(app, t->token));\n"
-       "        else mark(am_app_abort(app, t->token, i % 2U ? AM_ABORT_HOST_RESET : AM_ABORT_VALIDATION));\n"
-       "        mark(am_app_commit(app, t->token));\n"
-       "        const uint8_t *out = NULL;\n"
-       "        uint32_t len = 0;\n"
-       "        mark(am_app_read_effects(app, NULL, &len));\n"
-       "        mark(am_app_read_effects(app, &out, &len));\n"
-       "        mark(out == app->effect_buf);\n"
-       "        mark(len);\n"
-       "        mark(app->code[0].loaded | (app->code[1].loaded << 1));\n"
-       "        bytes(&app->code_active, offsetof(AmApp, turn_state) + sizeof(AmTurnState) - offsetof(AmApp, code_active));\n"
-       "        bytes(t, offsetof(AmTurn, ef));\n"
-       "        mark(app->old_gen[app->old_active].used);\n"
-       "        mark(app->ctx.code_slot == &app->code[app->code_active]);\n"
-       "        mark(app->ctx.depth);\n"
-       "        mark(am_app_ack_effects(app));\n"
-       "    }\n"
-       "    report(\"lifecycle\");\n"
-       "}\n"
-       "\n"))
-
-;; Exercise tree, binding, and staged indexes with collisions and duplicate keys.
-(def- probe-tables () -> str
-  (cat
-       "static void tables(void) {\n"
-       "    uint8_t *tree = app->tree_buf[0];\n"
-       "    AmTreeHdr *hdr = am_tree_hdr(tree);\n"
-       "    AmTNode *nodes = am_tree_nodes(tree);\n"
-       "    for (unsigned i = 0; i < 4096; ++i) {\n"
-       "        am_arena_reset(&app->scratch);\n"
-       "        hdr->node_count = random_word() % 65;\n"
-       "        for (uint32_t j = 0; j < hdr->node_count; ++j) {\n"
-       "            nodes[j].kind = j % 3U ? AM_VIEW_LAZY_LIST : AM_VIEW_TEXT_FIELD;\n"
-       "            nodes[j].list_id = (random_word() % 18) * 256U;\n"
-       "            nodes[j].node_id = j * 2048U + 1;\n"
-       "        }\n"
-       "        uint32_t *h = NULL, cap = 0;\n"
-       "        mark(am_index_old_lists(app, i % 19U ? tree : NULL, &h, &cap));\n"
-       "        mark(cap);\n"
-       "        for (uint32_t k = 0; k < 20; ++k) mark(am_old_list(tree, h, cap, k * 256));\n"
-       "        NodeIdx ix = {0};\n"
-       "        app->tree_active = 0;\n"
-       "        mark(nidx_build(app, &ix));\n"
-       "        for (uint32_t k = 0; k < 66; ++k) {\n"
-       "            const AmTNode *found = nidx_find(&ix, k * 2048U + 1);\n"
-       "            mark(found ? 1 + (uint32_t)(found - nodes) : 0);\n"
-       "        }\n"
-       "        AmTBind *binds = (void *)(nodes + 65);\n"
-       "        nodes[0].extra_off = (uint32_t)((uint8_t *)binds - tree);\n"
-       "        nodes[0].prop_count = 0;\n"
-       "        nodes[0].bind_count = i % 9;\n"
-       "        for (uint32_t k = 0; k < nodes[0].bind_count; ++k)\n"
-       "            binds[k] = (AmTBind){(uint8_t)(k % 4U), {0, 0, 0}, 100U + k};\n"
-       "        mark(tnode_binding(tree, &nodes[0], i % 5U));\n"
-       "        int kind = i % 3;\n"
-       "        uint32_t nr = random_word() % 25;\n"
-       "        app->turn.staged_scroll_count = app->turn.staged_sv_count = app->turn.staged_edit_count = nr;\n"
-       "        for (uint32_t k = 0; k < nr; ++k) {\n"
-       "            uint32_t key = (random_word() % 17U) * 128U;\n"
-       "            app->staged_scroll[k].list_id = key;\n"
-       "            app->staged_sv[k].old_node_id = key;\n"
-       "            app->staged_edit[k].old_node_id = key;\n"
-       "        }\n"
-       "        mark(am_staged_ht_build(app, kind, &h, &cap));\n"
-       "        mark(cap);\n"
-       "        for (uint32_t k = 0; k < 18; ++k) mark(am_staged_ht_find(app, h, cap, kind, k * 128U));\n"
-       "        h = NULL;\n"
-       "        uint32_t *slot = am_staged_ht_slot(app, &h, 16, kind, 0);\n"
-       "        mark(slot ? (uint32_t)(slot - h) : 999U);\n"
-       "        if (slot) {\n"
-       "            *slot = 1;\n"
-       "            mark(am_staged_ht_find(app, h, 16, kind, 0));\n"
-       "        }\n"
-       "        uint32_t big[] = {0, 4, 5, 9, 1048576, UINT32_C(0x20000000), UINT32_C(0x20000001), UINT32_C(0x40000000)};\n"
-       "        if (i < sizeof(big) / sizeof(big[0])) {\n"
-       "            mark(am_alloc_ht32(&app->scratch, big[i], &cap) != NULL);\n"
-       "            mark(cap);\n"
-       "        }\n"
-       "    }\n"
-       "    report(\"tables\");\n"
-       "}\n"
-       "\n"))
-
-;; Check measurement replies, wrapping IDs, bounds, and error precedence.
-(def- probe-measure () -> str
-  (cat
-       "static void measures(void) {\n"
-       "    uint8_t reply[AM_AMMR_HDR_SIZE + 12 * AM_MAX_MEASURE_BATCH];\n"
-       "    for (unsigned i = 0; i < 4096; ++i) {\n"
-       "        uint32_t count = i % 63 == 0 ? 512 : i % 17;\n"
-       "        uint32_t first = i % 3 == 0 ? UINT32_MAX - 4U : random_word();\n"
-       "        app->mreq_count = count;\n"
-       "        app->turn.measure_round = random_word();\n"
-       "        app->turn.measure_env_gen = random_word();\n"
-       "        app->turn.token = 17;\n"
-       "        app->turn_state = AM_TURN_MEASURE;\n"
-       "        size_t len = AM_AMMR_HDR_SIZE + 12U * count;\n"
-       "        am_ammr_write_header(reply, len, (uint16_t)app->turn.measure_round, 17, app->turn.measure_env_gen, count);\n"
-       "        for (uint32_t j = 0; j < count; ++j) {\n"
-       "            app->mreqs[j].req_id = first + j;\n"
-       "            app->mreqs[j].answered = 23;\n"
-       "            uint8_t *p = reply + AM_AMMR_HDR_SIZE + j * 12U;\n"
-       "            am_wr_u32(p, first + count - j - 1U);\n"
-       "            am_wr_u32(p + 4, random_word() & AM_Q4_COORD_MAX);\n"
-       "            am_wr_u32(p + 8, random_word() & AM_Q4_COORD_MAX);\n"
-       "        }\n"
-       "        if (count > 0) {\n"
-       "            uint8_t *p = reply + AM_AMMR_HDR_SIZE + (count - 1U) * 12U;\n"
-       "            switch (i % 9) {\n"
-       "                case 1: am_wr_u32(p + 4, UINT32_MAX); break;\n"
-       "                case 2: am_wr_u32(p + 8, AM_Q4_COORD_MAX + 1U); break;\n"
-       "                case 3: am_wr_u32(p, first - 1U); break;\n"
-       "                case 4: if (count > 1) am_wr_u32(p, first + 1U); break;\n"
-       "                case 5: app->mreqs[0].req_id += 2U; break;\n"
-       "                case 6: am_wr_u32(reply + 16, app->turn.measure_env_gen ^ 1U); break;\n"
-       "                case 7: reply[6] ^= 1U; break;\n"
-       "                case 8: reply[8] ^= 1U; break;\n"
-       "                default: break;\n"
-       "            }\n"
-       "        }\n"
-       "        AmMeasureEnvelope m = {0};\n"
-       "        AmPatchEnvelope p = {0};\n"
-       "        memset(&p, 0x4b, sizeof p);\n"
-       "        mark(am_app_provide_measures(app, 0, reply, len, &p, &m));\n"
-       "        mark(am_app_provide_measures(app, 17, NULL, len, &p, &m));\n"
-       "        mark(am_app_provide_measures(app, 17, reply, len, NULL, &m));\n"
-       "        mark(am_app_provide_measures(app, 17, reply, len, &p, NULL));\n"
-       "        mark(am_app_provide_measures(app, 17, reply, len - 1, &p, &m));\n"
-       "        mark(p.patch_len);\n"
-       "        mark(measures_validate(app, 17, reply, len));\n"
-       "        for (uint32_t j = 0; j < count; ++j) mark(app->mreqs[j].answered);\n"
-       "    }\n"
-       "    app->turn_state = AM_TURN_IDLE;\n"
-       "    report(\"measures\");\n"
-       "}\n"
-       "\n"))
-
-;; Drive the in-place scroll path and compare its patches and committed tree fields.
-(def- probe-scroll () -> str
-  (cat
-       "static void scroll(void) {\n"
-       "    for (unsigned i = 0; i < 4096; ++i) {\n"
-       "        const uint32_t r = random_word();\n"
-       "        app->tree_active = 0;\n"
-       "        app->has_tree = true;\n"
-       "        app->force_full_reset = false;\n"
-       "        app->committed_view_epoch = 51;\n"
-       "        app->committed_frame_seq = i % 19U ? i : AM_ROLLOVER_LIMIT - 1U;\n"
-       "        app->mcache_env_gen = 7;\n"
-       "        app->committed_measure_env_gen = i % 17U ? 7U : 6U;\n"
-       "        am_turn_begin(app, AM_TK_STEP);\n"
-       "        AmTurn *t = &app->turn;\n"
-       "        t->want_full_reset = i % 29 == 0;\n"
-       "        t->consumed_count = i % 23 == 0;\n"
-       "        t->staged_edit_count = i % 31 == 0;\n"
-       "        t->effect_count = i % 37 == 0;\n"
-       "        bool sv = r & 1U;\n"
-       "        t->staged_scroll_count = !sv;\n"
-       "        t->staged_sv_count = sv;\n"
-       "        int64_t at = 256 + (r >> 1) % 64;\n"
-       "        int64_t raw = i % 11U == 0 ? 4000 : at;\n"
-       "        /* The sample names the second lazy list now and then, so taking either one of two lists shows. */\n"
-       "        app->staged_scroll[0] = (AmStagedScroll){i % 26U ? 11 : 12, raw, -512 + (int32_t)(r % 8),\n"
-       "                                               i % 7U ? r % 413U : UINT32_MAX, 3};\n"
-       "        app->staged_sv[0] = (AmStagedSv){55, raw};\n"
-       "        AmTreeHdr *h = am_tree_hdr(app->tree_buf[0]);\n"
-       "        AmTNode *n = am_tree_nodes(app->tree_buf[0]);\n"
-       "        h->node_count = i % 13 == 0 ? 2 : 1;\n"
-       "        memset(n, 0, 2 * sizeof(*n));\n"
-       "        n[0] = (AmTNode){.kind = sv ? AM_VIEW_SCROLL_VIEW : AM_VIEW_LAZY_LIST, .node_id = 55,\n"
-       "                         .list_id = 11, .eff_scroll = at, .max_scroll = 383,\n"
-       "                         .velocity = i % 5U ? -512 : INT32_MIN, .last_sample_seq = 29,\n"
-       "                         .scroll_gen = i % 3U ? 4U : AM_ROLLOVER_LIMIT - 1U,\n"
-       "                         .first_idx = 2, .end_idx = 6, .item_h = i % 47U ? 128 : 0,\n"
-       "                         .h = 256, .total_items = 24, .content_h = 3072};\n"
-       "        if (i % 41U == 0) n[0].req_jump_seq = 1;\n"
-       "        if (i % 43U == 0) n[0].flags = AM_TN_NEW_JUMP;\n"
-       "        if (i % 53U == 0) n[0].list_id += 5;\n"
-       "        n[1] = n[0];\n"
-       "        n[1].kind = AM_VIEW_LAZY_LIST;\n"
-       "        n[1].list_id = 12;\n"
-       "        n[1].node_id = 56;\n"
-       "        if (sv) n[1].velocity = 1;\n"
-       "        AmPatchEnvelope p = {0};\n"
-       "        int rc = -77;\n"
-       "        bool fast = try_fast_intra_window_scroll(app, &p, &rc);\n"
-       "        mark(fast);\n"
-       "        mark(rc);\n"
-       "        mark(t->fast_scroll_state);\n"
-       "        if (fast) {\n"
-       "            bytes(p.patch_bytes, p.patch_len);\n"
-       "            mark(am_app_commit(app, p.pending_token));\n"
-       "        } else am_turn_rollback(app);\n"
-       "        mark(n[0].eff_scroll);\n"
-       "        mark(n[0].velocity);\n"
-       "        mark(n[0].scroll_gen);\n"
-       "        mark(n[0].last_sample_seq);\n"
-       "    }\n"
-       "    report(\"scroll\");\n"
-       "}\n"
-       "\n"))
-
-;; Provide AOT callbacks and drive UI events through the staging adapter.
-(def- probe-dispatch () -> str
-  (cat
-       "static int view(AmExecCtx *ctx, AmVal state, AmVal *out) {\n"
-       "    (void)state; (void)out;\n"
-       "    mark(ctx->app->turn.want_full_reset);\n"
-       "    return AM_ERR_CANCELLED;\n"
-       "}\n"
-       "\n"
-       "static int update(AmExecCtx *ctx, AmVal state, AmVal event, AmVal *out) {\n"
-       "    (void)ctx; (void)state; (void)event; (void)out;\n"
-       "    mark(0xace);\n"
-       "    return AM_ERR_UNAVAILABLE;\n"
-       "}\n"
-       "\n"
-       "static void dispatch(void) {\n"
-       "    const AmAotVTable vt = {.fn_view = view, .fn_update = update};\n"
-       "    const uint8_t kinds[] = {AM_EV_TEXT_CHANGE, AM_EV_SCROLL, AM_EV_REFRESH, AM_EV_NATIVE_EVENT, AM_EV_TAP};\n"
-       "    const uint8_t views[] = {AM_VIEW_TEXT_FIELD, AM_VIEW_LAZY_LIST, AM_VIEW_SCROLL_VIEW, AM_VIEW_NATIVE};\n"
-       "    const uint32_t revs[] = {0, 1, 2, 3, 4, 100, AM_ROLLOVER_LIMIT - 2U, AM_ROLLOVER_LIMIT, UINT32_MAX - 1U};\n"
-       "    app->code_active = 0;\n"
-       "    app->code[0].loaded = true;\n"
-       "    app->code[0].is_aot = true;\n"
-       "    app->code[0].aot = &vt;\n"
-       "    app->profile = AM_PROFILE_UI_V1;\n"
-       "    for (unsigned i = 0; i < 4096; ++i) {\n"
-       "        uint32_t word = random_word();\n"
-       "        am_turn_begin(app, AM_TK_STEP);\n"
-       "        NodeIdx ix = {.ev_cap = 16};\n"
-       "        AmTNode n = {.node_id = 56, .kind = views[word % sizeof views], .field_id = 23,\n"
-       "                     .list_id = 33, .scroll_gen = 99, .last_host_rev = (word >> 8) & 3U, .last_sample_seq = 1};\n"
-       "        AmEvRec e = {.kind = kinds[(word >> 3) % sizeof kinds], .arg0 = 11, .arg2 = -19,\n"
-       "                     .arg4_u = i % 11U ? 99U : 100U, .str = (const uint8_t *)\"touch\", .str_len = 5};\n"
-       "        AmVal state = AM_NIL;\n"
-       "        for (uint32_t j = 0; j < 8; ++j) {\n"
-       "            e.arg1_u = revs[(word + j) % (sizeof revs / sizeof revs[0])];\n"
-       "            e.aux_seq = (word >> j) % 21;\n"
-       "            e.arg0 += e.aux_seq;\n"
-       "            bool fire = ((word >> (j + 16U)) & 1U) != 0;\n"
-       "            mark(process_ui_event(app, &ix, &n, &e, fire, &state));\n"
-       "        }\n"
-       "        AmTurn *t = &app->turn;\n"
-       "        mark(t->staged_edit_count);\n"
-       "        mark(t->staged_scroll_count);\n"
-       "        mark(t->staged_sv_count);\n"
-       "        mark(t->scroll_ack_count);\n"
-       "        mark(t->text_rev_count);\n"
-       "        for (uint32_t j = 0; j < t->staged_edit_count; ++j) {\n"
-       "            const uint8_t *text = NULL;\n"
-       "            uint32_t nbytes = 0;\n"
-       "            AmStagedEdit *edit = &app->staged_edit[j];\n"
-       "            mark(edit->old_node_id);\n"
-       "            mark(edit->field_id);\n"
-       "            mark(edit->rev);\n"
-       "            mark(am_val_get_str(&app->ctx, edit->text, &text, &nbytes));\n"
-       "            bytes(text, nbytes);\n"
-       "        }\n"
-       "        for (uint32_t j = 0; j < t->staged_scroll_count; ++j) {\n"
-       "            AmStagedScroll *sl = &app->staged_scroll[j];\n"
-       "            mark(sl->list_id); mark(sl->scroll_y); mark(sl->velocity); mark(sl->sample_seq); mark(sl->origin_gen);\n"
-       "        }\n"
-       "        for (uint32_t j = 0; j < t->staged_sv_count; ++j) {\n"
-       "            mark(app->staged_sv[j].old_node_id);\n"
-       "            mark(app->staged_sv[j].scroll_y);\n"
-       "        }\n"
-       "        bytes(app->scroll_acks, t->scroll_ack_count * sizeof(AmScrollAckReceipt));\n"
-       "        bytes(app->text_revs, t->text_rev_count * sizeof(AmTextRevReceipt));\n"
-       "        am_turn_rollback(app);\n"
-       "    }\n"
-       "    report(\"dispatch\");\n"
-       "}\n"
-       "\n"))
-
-;; Encode host batches and exercise the public step API.
-(def- probe-batches () -> str
-  (cat
-       "static size_t event(uint8_t *p, uint8_t kind, uint32_t when, uint32_t aux, uint32_t epoch) {\n"
-       "    memset(p, 0, AM_AMEV_REC_HDR_SIZE + 1);\n"
-       "    p[0] = kind;\n"
-       "    am_wr_u32(p + 12, when);\n"
-       "    am_wr_u32(p + 32, epoch);\n"
-       "    am_wr_u32(p + 40, aux);\n"
-       "    if (kind == AM_EV_VIEWPORT) {\n"
-       "        am_wr_u32(p + 16, 16);\n"
-       "        am_wr_u32(p + 24, 6400);\n"
-       "        am_wr_u32(p + 28, 3200);\n"
-       "    }\n"
-       "    if (kind == AM_EV_TIMER) am_wr_u32(p + 24, 5);\n"
-       "    if (kind == AM_EV_DEEP_LINK) {\n"
-       "        p[2] = 1;\n"
-       "        p[44] = '/';\n"
-       "        return 45;\n"
-       "    }\n"
-       "    return 44;\n"
-       "}\n"
-       "\n"
-       "static void batches(void) {\n"
-       "    const AmAotVTable vt = {.fn_view = view, .fn_update = update};\n"
-       "    const uint8_t kinds[] = {AM_EV_TIMER, AM_EV_VIEWPORT, AM_EV_INSETS, AM_EV_LIFECYCLE,\n"
-       "                             AM_EV_DEEP_LINK, AM_EV_NAV_POP, AM_EV_EFFECT_RESULT, AM_EV_TAP};\n"
-       "    for (unsigned i = 0; i < 4096; ++i) {\n"
-       "        uint32_t r = random_word(), count = (r >> 8) % 3;\n"
-       "        uint32_t epoch = r & 4U ? 17 : 18, seq = r & 8U ? 12 : 13;\n"
-       "        uint16_t flags = r & 3U;\n"
-       "        app->profile = (r >> 14) % 3;\n"
-       "        app->code_active = 0;\n"
-       "        app->code[0].loaded = true;\n"
-       "        app->code[0].is_aot = true;\n"
-       "        app->code[0].aot = &vt;\n"
-       "        app->tree_active = 0;\n"
-       "        app->has_tree = (r >> 4) & 1U;\n"
-       "        app->next_view_epoch = AM_ROLLOVER_LIMIT;\n"
-       "        app->committed_view_epoch = 17;\n"
-       "        app->committed_frame_seq = 12;\n"
-       "        app->committed_code_epoch = 23;\n"
-       "        app->has_mismatch = (r >> 5) & 1U;\n"
-       "        app->last_mismatch_epoch = epoch;\n"
-       "        app->last_mismatch_seq = seq;\n"
-       "        app->pending_async_count = 1;\n"
-       "        app->pending_async[0] = (AmAsyncSlot){AM_EV_TIMER, {0, 0, 0}, 5};\n"
-       "        am_tree_hdr(app->tree_buf[0])->node_count = 0;\n"
-       "        uint8_t packet[AM_AMEV_HDR_SIZE + 2 * (AM_AMEV_REC_HDR_SIZE + 1)] = {0};\n"
-       "        am_wr_u32(packet, AM_MAGIC_AMEV);\n"
-       "        am_wr_u16(packet + 4, AM_PROTO_VERSION);\n"
-       "        am_wr_u16(packet + 6, flags);\n"
-       "        am_wr_u32(packet + 8, epoch);\n"
-       "        am_wr_u32(packet + 12, seq);\n"
-       "        am_wr_u32(packet + 16, count);\n"
-       "        size_t n = AM_AMEV_HDR_SIZE;\n"
-       "        for (uint32_t j = 0; j < count; ++j) {\n"
-       "            uint8_t kind = count == 2 && i % 3U ? (j == 0 ? AM_EV_VIEWPORT : AM_EV_INSETS)\n"
-       "                                               : kinds[random_word() % sizeof(kinds)];\n"
-       "            uint32_t aux = kind == AM_EV_VIEWPORT || kind == AM_EV_INSETS ? 7 + (j && i % 5 == 0) : 0;\n"
-       "            n += event(packet + n, kind, 111 + (j && i % 7 == 0), aux, (r & 64U) ? 23 : 17);\n"
-       "        }\n"
-       "        AmPatchEnvelope p;\n"
-       "        AmMeasureEnvelope m;\n"
-       "        int rc = am_app_step(app, packet, n, &p, &m);\n"
-       "        mark(rc);\n"
-       "        mark(p.patch_len);\n"
-       "        mark(p.consumed_count);\n"
-       "        mark(app->turn_state);\n"
-       "        if (rc == AM_STATUS_PATCH_PENDING) {\n"
-       "            bytes(p.patch_bytes, p.patch_len);\n"
-       "            mark(p.consumed_async[0].id);\n"
-       "            mark(am_app_abort(app, p.pending_token, AM_ABORT_VALIDATION));\n"
-       "        }\n"
-       "        mark(am_app_step(app, packet, n, NULL, &m));\n"
-       "        mark(am_app_step(app, packet, n, &p, NULL));\n"
-       "    }\n"
-       "    report(\"batches\");\n"
-       "}\n"
-       "\n"))
-
-;; A small AOT app with text to measure, controls, a scroll view and a lazy list.
-(def- probe-screen () -> str
-  (cat
-       "static const uint8_t int_schema[] = {0, 0, 2};\n"
-       "static int64_t held;\n"
-       "\n"
-       "static AmVal num(int64_t x) { return am_val_from_i59(x); }\n"
-       "\n"
-       "static AmVal pair_vec(AmExecCtx *ctx, int64_t key, AmVal val, int *err) {\n"
-       "    AmVal p = am_rt_mk_pair(ctx, num(key), val, err);\n"
-       "    return am_rt_mk_vec(ctx, &p, 1, err);\n"
-       "}\n"
-       "\n"
-       "/* One view of the given kind. A positive height fixes the height. */\n"
-       "static AmVal element(AmExecCtx *ctx, int kind, int64_t key, AmVal props, AmVal binds, AmVal kids, int64_t h, AmVal extra, int *err) {\n"
-       "    AmVal s[17];\n"
-       "    for (int i = 0; i < 17; ++i) s[i] = num(0);\n"
-       "    s[0] = s[1] = s[13] = num(-1);\n"
-       "    s[3] = s[5] = num(AM_Q4_COORD_MAX);\n"
-       "    s[12] = num(1); s[14] = num(3); s[16] = num(255);\n"
-       "    if (h > 0) { s[1] = num(h); s[12] = num(0); }\n"
-       "    AmVal a[7] = {num(kind), num(key), props, binds, kids, am_rt_mk_vec(ctx, s, 17, err), extra};\n"
-       "    return am_rt_mk_vnode(ctx, a, 7, err);\n"
-       "}\n"
-       "\n"
-       "static AmVal label(AmExecCtx *ctx, int64_t key, const char *head, int64_t n, int *err) {\n"
-       "    AmVal text = am_rt_str_cat(ctx, am_rt_mk_str(ctx, (const uint8_t *)head, (uint32_t)strlen(head), err), am_rt_str_from_int(ctx, n, err), err);\n"
-       "    return element(ctx, AM_VIEW_TEXT, key, pair_vec(ctx, AM_PROP_TEXT, text, err), AM_NIL, AM_NIL, 0, AM_NIL, err);\n"
-       "}\n"
-       "\n"
-       "static int screen_init(AmExecCtx *ctx, AmVal *out) { (void)ctx; *out = num(0); return AM_OK; }\n"
-       "\n"
-       "/* Text to measure, a button, a field, a scroll view and a lazy list, all bound. The list leaves with bit 7 of the state. */\n"
-       "static int screen(AmExecCtx *ctx, AmVal state, AmVal *out) {\n"
-       "    int err = 0;\n"
-       "    int64_t n = am_val_to_i59(state), row[7] = {33, 50, 128, 1, 1, 0, 0};\n"
-       "    AmVal e[7], kids[5], tall = label(ctx, 1, \"tall \", n >> 4, &err);\n"
-       "    for (int i = 0; i < 7; ++i) e[i] = num(row[i]);\n"
-       "    kids[0] = label(ctx, 1, \"count \", n, &err);\n"
-       "    kids[1] = element(ctx, AM_VIEW_BUTTON, 2, AM_NIL, pair_vec(ctx, AM_EV_TAP, num(7), &err), AM_NIL, 320, AM_NIL, &err);\n"
-       "    kids[2] = element(ctx, AM_VIEW_TEXT_FIELD, 3, pair_vec(ctx, AM_PROP_FIELD_ID, num(23), &err),\n"
-       "                      pair_vec(ctx, AM_EV_TEXT_CHANGE, num(8), &err), AM_NIL, 320, AM_NIL, &err);\n"
-       "    kids[3] = element(ctx, AM_VIEW_SCROLL_VIEW, 4, AM_NIL, (n & 64) ? pair_vec(ctx, AM_EV_SCROLL, num(9), &err) : AM_NIL,\n"
-       "                      am_rt_mk_vec(ctx, &tall, 1, &err), 200, AM_NIL, &err);\n"
-       "    kids[4] = element(ctx, AM_VIEW_LAZY_LIST, 5, AM_NIL, (n & 32) ? pair_vec(ctx, AM_EV_SCROLL, num(10), &err) : AM_NIL, AM_NIL, 640,\n"
-       "                      am_rt_mk_vec(ctx, e, 7, &err), &err);\n"
-       "    AmVal all = am_rt_mk_vec(ctx, kids, (n & 128) ? 4 : 5, &err);\n"
-       "    *out = element(ctx, AM_VIEW_VSTACK, 0, AM_NIL, AM_NIL, all, 0, AM_NIL, &err);\n"
-       "    return err;\n"
-       "}\n"
-       "\n"
-       "static int screen_row(AmExecCtx *ctx, AmVal state, int64_t list, int64_t row, AmVal *out) {\n"
-       "    int err = 0;\n"
-       "    (void)state; (void)list;\n"
-       "    *out = label(ctx, row, \"row \", row, &err);\n"
-       "    return err;\n"
-       "}\n"
-       "\n"
-       "/* Trace every field of the event. Scrolls keep the state, some events fail, and one in four starts a timer. */\n"
-       "static int screen_update(AmExecCtx *ctx, AmVal state, AmVal event, AmVal *out) {\n"
-       "    int err = 0;\n"
-       "    const uint8_t *text = NULL;\n"
-       "    uint32_t len = 0, kind = am_rt_struct_tag_of(ctx, event, &err) & 0xffffU;\n"
-       "    for (uint32_t i = 0; i < 7; ++i) mark(am_rt_struct_get(ctx, event, i, &err));\n"
-       "    if (am_val_get_str(ctx, am_rt_struct_get(ctx, event, 7, &err), &text, &len)) bytes(text, len);\n"
-       "    mark(kind);\n"
-       "    if (++held % 61 == 0) return AM_ERR_CANCELLED;\n"
-       "    AmVal effects = AM_NIL, next = kind == AM_EV_SCROLL && held % 8 != 0 ? state : num(am_val_to_i59(state) + 1);\n"
-       "    if (held % 4 == 0) {\n"
-       "        AmVal fx = am_rt_mk_effect(ctx, held % 8 == 0 ? AM_EFF_TIMER : AM_EFF_LOG, am_rt_mk_str(ctx, (const uint8_t *)\"100\", 3, &err), &err);\n"
-       "        effects = am_rt_mk_vec(ctx, &fx, 1, &err);\n"
-       "    }\n"
-       "    *out = am_rt_mk_pair(ctx, next, effects, &err);\n"
-       "    return err;\n"
-       "}\n"
-       "\n"))
-
-;; Run whole turns of that app: events, measurement rounds, patches, commits, aborts and effects.
-(def- probe-turns () -> str
-  (cat
-       "/* One random event, or a resize, mostly fit for its target and with current epochs. A timer may name\n"
-       " * an effect that only this batch can issue. */\n"
-       "static size_t screen_event(uint8_t *p, bool resize) {\n"
-       "    static const uint8_t kinds[] = {AM_EV_VIEWPORT, AM_EV_TAP, AM_EV_TAP, AM_EV_TEXT_CHANGE, AM_EV_SCROLL, AM_EV_SCROLL, AM_EV_SCROLL, AM_EV_NAV_POP,\n"
-       "                                    AM_EV_TIMER, AM_EV_TIMER, AM_EV_EFFECT_RESULT, AM_EV_SWIPE, AM_EV_REFRESH, AM_EV_DEEP_LINK, AM_EV_LIFECYCLE};\n"
-       "    static uint32_t clock_ms, sample, rev;\n"
-       "    uint32_t r = random_word();\n"
-       "    uint8_t kind = resize ? AM_EV_VIEWPORT : kinds[r % sizeof kinds];\n"
-       "    memset(p, 0, AM_AMEV_REC_HDR_SIZE + 4);\n"
-       "    const AmTreeHdr *h = am_tree_hdr(app->tree_buf[app->tree_active]);\n"
-       "    const AmTNode *n = am_tree_nodes(app->tree_buf[app->tree_active]);\n"
-       "    uint32_t count = app->has_tree ? h->node_count : 0;\n"
-       "    uint8_t want = kind == AM_EV_TAP ? AM_VIEW_BUTTON : kind == AM_EV_TEXT_CHANGE ? AM_VIEW_TEXT_FIELD : r & 256U ? AM_VIEW_SCROLL_VIEW : AM_VIEW_LAZY_LIST;\n"
-       "    for (uint32_t i = 0; i < count; ++i) {\n"
-       "        if (n[i].kind != want) continue;\n"
-       "        am_wr_u32(p + 4, n[i].node_id);\n"
-       "        am_wr_u32(p + 8, r % 11U == 0 ? 99 : tnode_binding(app->tree_buf[app->tree_active], &n[i], kind));\n"
-       "        if (kind == AM_EV_SCROLL) {\n"
-       "            int64_t y = n[i].eff_scroll + (int64_t)((r >> 12) % 48U) - (r & 512U ? 8 : 40) + (r % 13U == 0 ? 900 : 0);\n"
-       "            am_wr_u64(p + 16, (uint64_t)y);\n"
-       "            am_wr_u32(p + 28, r & 1024U ? 0 : (r >> 11) % 1024U);\n"
-       "            am_wr_u32(p + 36, r % 17U ? n[i].scroll_gen : 77);\n"
-       "            am_wr_u32(p + 40, r % 19U ? ++sample : 0);\n"
-       "        }\n"
-       "    }\n"
-       "    p[0] = kind;\n"
-       "    am_wr_u32(p + 12, ++clock_ms);\n"
-       "    bool code = kind == AM_EV_TIMER || kind == AM_EV_EFFECT_RESULT || kind == AM_EV_DEEP_LINK || kind == AM_EV_LIFECYCLE;\n"
-       "    am_wr_u32(p + 32, (code ? app->committed_code_epoch : app->committed_view_epoch) + (r % 23U == 0));\n"
-       "    if (kind == AM_EV_VIEWPORT) {\n"
-       "        am_wr_u64(p + 16, 48);\n"
-       "        am_wr_u32(p + 24, 6400 + 16 * (r % 3U));\n"
-       "        am_wr_u32(p + 28, 3200);\n"
-       "        am_wr_u32(p + 40, app->committed_measure_env_gen + 1U);\n"
-       "        am_wr_u32(p + 4, 0); am_wr_u32(p + 8, 0); am_wr_u32(p + 32, 0); am_wr_u32(p + 36, 0);\n"
-       "    }\n"
-       "    if (kind == AM_EV_TIMER)\n"
-       "        am_wr_u32(p + 24, app->pending_async_count && r % 7U < 5U ? app->pending_async[r % app->pending_async_count].id : app->next_effect_id);\n"
-       "    if (kind == AM_EV_TEXT_CHANGE) am_wr_u32(p + 24, rev += 2);\n"
-       "    if (kind == AM_EV_TEXT_CHANGE || kind == AM_EV_DEEP_LINK) { am_wr_u16(p + 2, 2); p[44] = '/'; p[45] = (uint8_t)('a' + r % 26U); }\n"
-       "    return AM_AMEV_REC_HDR_SIZE + am_rd_u16(p + 2);\n"
-       "}\n"
-       "\n"
-       "/* Answer every request in reverse order after two replies that must fail. */\n"
-       "static int answer(AmPatchEnvelope *p, AmMeasureEnvelope *m) {\n"
-       "    static uint8_t reply[AM_AMMR_HDR_SIZE + 12 * AM_MAX_MEASURE_BATCH];\n"
-       "    uint32_t n = app->mreq_count;\n"
-       "    size_t len = AM_AMMR_HDR_SIZE + 12U * (size_t)n;\n"
-       "    uint64_t token = m->pending_token;\n"
-       "    bytes(m->ammq_bytes, m->ammq_len);\n"
-       "    am_ammr_write_header(reply, len, m->round, token, m->measure_env_gen, n);\n"
-       "    for (uint32_t i = 0; i < n; ++i) {\n"
-       "        const AmMReq *q = &app->mreqs[n - 1U - i];\n"
-       "        am_wr_u32(reply + AM_AMMR_HDR_SIZE + 12U * i, q->req_id);\n"
-       "        am_wr_u32(reply + AM_AMMR_HDR_SIZE + 12U * i + 4U, 100U * q->text_len);\n"
-       "        am_wr_u32(reply + AM_AMMR_HDR_SIZE + 12U * i + 8U, 256U + q->text_len);\n"
-       "    }\n"
-       "    mark(am_app_provide_measures(app, token + 1U, reply, len, p, m));\n"
-       "    am_wr_u32(reply + AM_AMMR_HDR_SIZE + 4U, AM_Q4_COORD_MAX + 1U);\n"
-       "    mark(am_app_provide_measures(app, token, reply, len, p, m));\n"
-       "    am_wr_u32(reply + AM_AMMR_HDR_SIZE + 4U, n == 1U ? AM_Q4_COORD_MAX : 500U);\n"
-       "    return am_app_provide_measures(app, token, reply, len, p, m);\n"
-       "}\n"
-       "\n"
-       "/* Whole turns through the public API: events, measurement rounds, patches, commits, aborts and effects. */\n"
-       "static int turns(void) {\n"
-       "    const AmAotVTable vt = {.abi_version = 1, .cap_mask = AM_CAP_TIMER | AM_CAP_LOG, .schema_hash = am_schema_hash(int_schema, 3), .schema_desc = int_schema,\n"
-       "                            .schema_desc_len = 3, .fn_init = screen_init, .fn_update = screen_update, .fn_view = screen, .fn_render_row = screen_row};\n"
-       "    uint32_t seen[4] = {0, 0, 0, 0};\n"
-       "    app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, vt.cap_mask, &AM_SLAB_COMPACT);\n"
-       "    if (!app || am_app_register_aot(app, &vt) != AM_OK) return 1;\n"
-       "    for (uint32_t i = 0; i < 6000; ++i) {\n"
-       "        uint8_t packet[AM_AMEV_HDR_SIZE + 4 * (AM_AMEV_REC_HDR_SIZE + 4)] = {0};\n"
-       "        uint32_t r = random_word(), count = i == 0 ? 0 : 1U + (r & 3U) % 3U;\n"
-       "        size_t len = AM_AMEV_HDR_SIZE;\n"
-       "        am_wr_u32(packet, AM_MAGIC_AMEV);\n"
-       "        am_wr_u16(packet + 4, AM_PROTO_VERSION);\n"
-       "        bool reset = r % 29U == 0;\n"
-       "        am_wr_u16(packet + 6, (uint16_t)(reset ? AM_EV_FLAG_REQUEST_RESET : r % 31U == 0 ? AM_EV_FLAG_QUARANTINE_ASYNC : 0));\n"
-       "        am_wr_u32(packet + 8, app->committed_view_epoch + (r % 37U == 0 || (reset && (r & 512U))));\n"
-       "        am_wr_u32(packet + 12, app->committed_frame_seq);\n"
-       "        am_wr_u32(packet + 16, count);\n"
-       "        for (uint32_t k = 0; k < count; ++k) len += screen_event(packet + len, reset && k == 0);\n"
-       "        AmPatchEnvelope p;\n"
-       "        AmMeasureEnvelope m;\n"
-       "        int rc = am_app_step(app, packet, len, &p, &m);\n"
-       "        while (rc == AM_STATUS_MEASURE_PENDING) { seen[0]++; mark((uint64_t)rc); rc = answer(&p, &m); }\n"
-       "        mark((uint64_t)rc);\n"
-       "        mark(app->turn.fast_scroll_state);\n"
-       "        if (rc == AM_STATUS_PATCH_PENDING) {\n"
-       "            seen[1]++;\n"
-       "            seen[2] += app->turn.fast_scroll_state >= 2U;\n"
-       "            seen[3] += p.consumed_count;\n"
-       "            am_ammr_write_header(packet, AM_AMMR_HDR_SIZE, 0, p.pending_token, p.measure_env_gen, 0);\n"
-       "            AmPatchEnvelope none;\n"
-       "            mark((uint64_t)am_app_provide_measures(app, p.pending_token, packet, AM_AMMR_HDR_SIZE, &none, &m));\n"
-       "            bytes(p.patch_bytes, p.patch_len);\n"
-       "            for (uint32_t k = 0; k < p.consumed_count; ++k) mark(p.consumed_async[k].id);\n"
-       "            bytes(p.committed_text_revs, p.committed_text_rev_count * sizeof(AmTextRevReceipt));\n"
-       "            bytes(p.committed_scroll_acks, p.committed_scroll_ack_count * sizeof(AmScrollAckReceipt));\n"
-       "            mark((uint64_t)(r % 7U ? am_app_commit(app, p.pending_token) : am_app_abort(app, p.pending_token, AM_ABORT_VALIDATION)));\n"
-       "        }\n"
-       "        const uint8_t *fx = NULL;\n"
-       "        uint32_t nfx = 0;\n"
-       "        mark((uint64_t)am_app_read_effects(app, &fx, &nfx));\n"
-       "        bytes(fx, nfx);\n"
-       "        am_app_ack_effects(app);\n"
-       "        bytes(&app->code_active, offsetof(AmApp, turn_state) + sizeof(AmTurnState) - offsetof(AmApp, code_active));\n"
-       "    }\n"
-       "    am_app_destroy(app);\n"
-       "    app = NULL;\n"
-       "    report(\"turns\");\n"
-       "    /* The counts show in the trace that the corpus reaches every kind of turn. */\n"
-       "    printf(\"measured %u patched %u in-place %u completed %u\\n\", seen[0], seen[1], seen[2], seen[3]);\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"))
-
-;; Check nulls, thread ownership, and refused table sizes before tracing the corpus.
-(def- probe-main () -> str
-  (cat
-       "static void *foreign(void *out) {\n"
-       "    *(int *)out = am_app_ack_effects(app);\n"
-       "    return NULL;\n"
-       "}\n"
-       "\n"
-       "static int admission(void) {\n"
-       "    int rc = 0;\n"
-       "    pthread_t child;\n"
-       "    if (am_app_commit(NULL, 1) != AM_ERR_INVALID ||\n"
-       "        am_app_abort(NULL, 1, AM_ABORT_VALIDATION) != AM_ERR_INVALID ||\n"
-       "        am_app_step(app, NULL, 0, NULL, NULL) != AM_ERR_INVALID ||\n"
-       "        pthread_create(&child, NULL, foreign, &rc) || pthread_join(child, NULL) ||\n"
-       "        rc != AM_ERR_WRONG_THREAD || am_app_enter(app) != AM_OK) return 1;\n"
-       "    rc = am_app_ack_effects(app);\n"
-       "    am_app_leave(app);\n"
-       "    return rc != AM_ERR_BUSY;\n"
-       "}\n"
-       "\n"
-       "#ifdef RUNTIME_LEAF_TEST\n"
-       "/* Counts whose doubled value wrapped at 32 bits in C. */\n"
-       "static int refused_tables(void) {\n"
-       "    const uint32_t big[] = {UINT32_C(0x40000001), UINT32_C(0x80000000), UINT32_C(0x80000001), UINT32_C(0xC0000000), UINT32_MAX};\n"
-       "    for (size_t i = 0; i < sizeof big / sizeof big[0]; ++i) {\n"
-       "        uint32_t cap = 7;\n"
-       "        if (am_alloc_ht32(&app->scratch, big[i], &cap) != NULL || cap != 0) return 1;\n"
-       "    }\n"
-       "    return 0;\n"
-       "}\n"
-       "#endif\n"
-       "\n"
-       "int main(void) {\n"
-       "    app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NONE, &AM_SLAB_WIDGET);\n"
-       "    if (!app || admission()) return 2;\n"
-       "#ifdef RUNTIME_LEAF_TEST\n"
-       "    if (refused_tables()) return 3;\n"
-       "#endif\n"
-       "    phase();\n"
-       "    tables();\n"
-       "    measures();\n"
-       "    scroll();\n"
-       "    dispatch();\n"
-       "    batches();\n"
-       "    am_app_destroy(app);\n"
-       "    return turns() ? 4 : 0;\n"
-       "}\n"))
-
-;; Generate the C translation unit around the chosen runtime source.
-(def- probe-source () -> str
-  (cat (probe-preamble) (probe-lifecycle) (probe-tables) (probe-measure) (probe-scroll) (probe-dispatch) (probe-batches)
-       (probe-screen) (probe-turns) (probe-main)))
-
-;; Leaf declarations, random inputs and the committed view. The program also builds without a C library.
-(def- leaf-preamble () -> str
-  (cat
-       "#include \"am_runtime.h\"\n"
-       "\n"
-       "int64_t am_core_s_batch_route(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t);\n"
-       "int64_t am_core_s_async(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);\n"
-       "int64_t am_core_s_table_cap(int64_t, int64_t);\n"
-       "int64_t am_core_s_measure_replies(uint8_t *, int64_t, const uint8_t *, int64_t);\n"
-       "int64_t am_core_s_turn_begin(uint8_t *, int64_t, uint8_t *, int64_t, int64_t);\n"
-       "int64_t am_core_s_turn_guard(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, uint64_t, int64_t);\n"
-       "int64_t am_core_s_turn_commit(uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, const uint8_t *, int64_t);\n"
-       "int64_t am_core_s_turn_finish(uint8_t *, int64_t, uint8_t *, int64_t);\n"
-       "int64_t am_core_s_scroll_candidate(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t);\n"
-       "int64_t am_core_s_scroll_window(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t *);\n"
-       "int64_t am_core_s_event_route(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t);\n"
-       "\n"
-       "void *memcpy(void *, const void *, size_t);\n"
-       "void *memset(void *, int, size_t);\n"
-       "#ifndef CASES_HOST\n"
-       "void *memcpy(void *d, const void *s, size_t n) {\n"
-       "    for (size_t i = 0; i < n; ++i) ((uint8_t *)d)[i] = ((const uint8_t *)s)[i];\n"
-       "    return d;\n"
-       "}\n"
-       "void *memset(void *d, int v, size_t n) {\n"
-       "    for (size_t i = 0; i < n; ++i) ((uint8_t *)d)[i] = (uint8_t)v;\n"
-       "    return d;\n"
-       "}\n"
-       "#endif\n"
-       "\n"
-       "/* The leaf runs on app, the reference on ref, and untouched holds the input. */\n"
-       "static AmApp app, ref, untouched;\n"
-       "static uint64_t rng;\n"
-       "\n"
-       "#define VIEW(a) ((uint8_t *)&(a).code_active)\n"
-       "#define VLEN 2172\n"
-       "#define TURN(a) ((uint8_t *)&(a).turn)\n"
-       "#define TLEN ((int64_t)offsetof(AmTurn, ef))\n"
-       "#define NEED(x) do { if (!(x)) return 1; } while (0)\n"
-       "/* The call x passes a null pointer where p belongs. */\n"
-       "#define NULLED(p, n, x) do { mirror(p, n); NEED(x); } while (0)\n"
-       "\n"
-       "static uint32_t rnd(void) {\n"
-       "    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;\n"
-       "    return (uint32_t)(rng >> 20);\n"
-       "}\n"
-       "static uint32_t below(uint32_t n) { return rnd() % n; }\n"
-       "static bool one_in(uint32_t n) { return below(n) == 0; }\n"
-       "static uint32_t pick(const uint32_t *v, uint32_t n) { return v[below(n)]; }\n"
-       "#define PICK(...) pick((const uint32_t[]){__VA_ARGS__}, sizeof((const uint32_t[]){__VA_ARGS__}) / 4)\n"
-       "static uint32_t word(void) {\n"
-       "    return one_in(3) ? PICK(0, 1, 2, UINT32_MAX, 0x7fffffff, 0x80000000, AM_ROLLOVER_LIMIT - 1U, AM_ROLLOVER_LIMIT) : rnd();\n"
-       "}\n"
-       "/* Address zero is readable on Wasm32. The link puts the unused deep end of the stack there. With valid input in that\n"
-       " * place, a leaf without its null check succeeds. */\n"
-       "static void mirror(const void *p, size_t n) {\n"
-       "#ifdef __wasm__\n"
-       "    volatile uintptr_t zero = 0;\n"
-       "    for (size_t i = 0; i < n; ++i) ((volatile uint8_t *)zero)[i] = ((const uint8_t *)p)[i];\n"
-       "#else\n"
-       "    (void)p; (void)n;\n"
-       "#endif\n"
-       "}\n"
-       "static bool same(const void *a, const void *b, size_t n) {\n"
-       "    const uint8_t *x = a, *y = b;\n"
-       "    for (size_t i = 0; i < n; ++i) if (x[i] != y[i]) return false;\n"
-       "    return true;\n"
-       "}\n"
-       "\n"
-       "/* Random committed fields and turn, with equal copies in ref and untouched. */\n"
-       "static void fill(void) {\n"
-       "    uint8_t *v = VIEW(app), *t = TURN(app);\n"
-       "    for (int64_t i = 0; i < VLEN; i += 4) { uint32_t w = word(); memcpy(v + i, &w, 4); }\n"
-       "    for (int64_t i = 0; i < TLEN; i += 4) { uint32_t w = word(); memcpy(t + i, &w, 4); }\n"
-       "    app.has_tree = below(2); app.force_full_reset = below(2); app.unacked_effects = below(2); app.has_mismatch = below(2);\n"
-       "    app.profile = (uint8_t)below(4);\n"
-       "    app.turn_state = (AmTurnState)below(4);\n"
-       "    app.turn.is_full_reset = below(2); app.turn.want_full_reset = below(2); app.turn.state_changed = below(2);\n"
-       "    app.turn.compacted = below(2); app.turn.tree_changed = below(2); app.turn.has_old_tree = below(2);\n"
-       "    app.turn.record_mismatch = below(2); app.turn.fast_scroll_state = (uint8_t)PICK(0, 1, 2, 3, 200);\n"
-       "}\n"
-       "static void settle(void) {\n"
-       "    memcpy(VIEW(ref), VIEW(app), VLEN); memcpy(VIEW(untouched), VIEW(app), VLEN);\n"
-       "    memcpy(TURN(ref), TURN(app), (size_t)TLEN); memcpy(TURN(untouched), TURN(app), (size_t)TLEN);\n"
-       "}\n"
-       "static bool agrees(const AmApp *b) {\n"
-       "    return same(VIEW(app), &b->code_active, VLEN) && same(TURN(app), &b->turn, (size_t)TLEN);\n"
-       "}\n"))
-
-;; Batch classification next to its C reference.
-(def- leaf-batches () -> str
-  (cat
-       "\n"
-       "static AmEvHdr hdr;\n"
-       "static AmEvRec recs[AM_MAX_EVENTS_PER_BATCH];\n"
-       "\n"
-       "/* Batch classification as step_inner did it in C. */\n"
-       "static int64_t ref_batch(void) {\n"
-       "    bool req_reset = (hdr.flags & AM_EV_FLAG_REQUEST_RESET) != 0U, quar = (hdr.flags & AM_EV_FLAG_QUARANTINE_ASYNC) != 0U;\n"
-       "    bool in_sync = hdr.view_epoch == app.committed_view_epoch && hdr.last_applied_frame_seq == app.committed_frame_seq;\n"
-       "    bool has_vp = false, has_insets = false, has_dl = false;\n"
-       "    if (hdr.event_count > AM_MAX_EVENTS_PER_BATCH) return -1;\n"
-       "    for (uint32_t i = 0; i < hdr.event_count; ++i) {\n"
-       "        uint8_t k = recs[i].kind;\n"
-       "        if (k == AM_EV_VIEWPORT) has_vp = true;\n"
-       "        else if (k == AM_EV_INSETS) has_insets = true;\n"
-       "        else if (k == AM_EV_DEEP_LINK || k == AM_EV_LIFECYCLE) has_dl = true;\n"
-       "    }\n"
-       "    if (has_dl && (hdr.event_count != 1U || hdr.flags != 0U || !app.has_tree || !in_sync ||\n"
-       "                   recs[0].arg3_u != app.committed_code_epoch)) return -1;\n"
-       "    bool pair = (app.profile == AM_PROFILE_WAVE3_V1 && (!app.has_tree || has_vp || has_insets)) ||\n"
-       "                (app.profile == AM_PROFILE_UI_V1 && has_insets);\n"
-       "    if (pair && (quar || hdr.event_count != 2U || recs[0].kind != AM_EV_VIEWPORT || recs[1].kind != AM_EV_INSETS ||\n"
-       "                 recs[0].aux_seq != recs[1].aux_seq || recs[0].timestamp_ms != recs[1].timestamp_ms)) return -1;\n"
-       "    if (quar) return hdr.event_count == 1U ? 2 : -1;\n"
-       "    if (req_reset && in_sync && hdr.event_count == 0U && app.has_tree) return 3;\n"
-       "    if (!in_sync && app.has_tree && !(req_reset && has_vp))\n"
-       "        return app.has_mismatch && app.last_mismatch_epoch == hdr.view_epoch &&\n"
-       "               app.last_mismatch_seq == hdr.last_applied_frame_seq ? 5 : 4;\n"
-       "    return (pair ? 1 : 0) + (in_sync || !app.has_tree ? 8 : 0) + (req_reset ? 16 : 0);\n"
-       "}\n"
-       "\n"
-       "static int64_t batch_leaf(void) {\n"
-       "    return am_core_s_batch_route(VIEW(app), VLEN, (const uint8_t *)&hdr, sizeof hdr, (const uint8_t *)recs, sizeof recs);\n"
-       "}\n"
-       "\n"
-       "static int batches(void) {\n"
-       "    const uint8_t *v = VIEW(app), *h = (const uint8_t *)&hdr, *r = (const uint8_t *)recs;\n"
-       "    for (uint32_t i = 0; i < 40000; ++i) {\n"
-       "        bool pair = one_in(2);\n"
-       "        app.profile = (uint8_t)below(4); app.has_tree = !one_in(3); app.has_mismatch = below(2);\n"
-       "        app.committed_view_epoch = 17; app.committed_frame_seq = 12; app.committed_code_epoch = 23;\n"
-       "        app.last_mismatch_epoch = 17 + below(2); app.last_mismatch_seq = 12 + below(2);\n"
-       "        hdr = (AmEvHdr){(uint16_t)(one_in(20) ? 4U + below(4) : below(4)), 17 + one_in(3), 12 + one_in(3),\n"
-       "                        pair ? 2U : one_in(200) ? 1000U + below(26) : below(4)};\n"
-       "        for (uint32_t k = 0; k < hdr.event_count && k < AM_MAX_EVENTS_PER_BATCH; ++k) {\n"
-       "            uint8_t kind = (uint8_t)(hdr.event_count > 4U && !one_in(700) ? AM_EV_TAP : one_in(12) ? 64U + below(24) : below(24));\n"
-       "            if (pair && !one_in(12)) kind = k == 0 ? AM_EV_VIEWPORT : AM_EV_INSETS;\n"
-       "            recs[k] = (AmEvRec){.kind = kind, .timestamp_ms = 4 + one_in(8), .aux_seq = 7 + one_in(8), .arg3_u = 23 + one_in(8)};\n"
-       "        }\n"
-       "        NEED(batch_leaf() == ref_batch());\n"
-       "    }\n"
-       "    hdr = (AmEvHdr){0, 17, 12, 1};\n"
-       "    recs[0] = (AmEvRec){.kind = AM_EV_TAP};\n"
-       "    app.profile = AM_PROFILE_UI_V1;\n"
-       "    NEED(batch_leaf() == ref_batch() && ref_batch() >= 0);\n"
-       "    NEED(am_core_s_batch_route(v, 2148, h, 16, r, 65536) == ref_batch() && am_core_s_batch_route(v, VLEN, h, 16, r, 65535) == -1);\n"
-       "    NULLED(v, VLEN, am_core_s_batch_route(NULL, VLEN, h, 16, r, sizeof recs) == -1);\n"
-       "    NULLED(h, 16, am_core_s_batch_route(v, VLEN, NULL, 16, r, sizeof recs) == -1);\n"
-       "    NULLED(r, 64, am_core_s_batch_route(v, VLEN, h, 16, NULL, sizeof recs) == -1);\n"
-       "    NEED(am_core_s_batch_route(v, 2147, h, 16, r, sizeof recs) == -1);\n"
-       "    NEED(am_core_s_batch_route(v, VLEN, h, 15, r, sizeof recs) == -1);\n"
-       "    hdr.event_count = AM_MAX_EVENTS_PER_BATCH + 1U;\n"
-       "    NEED(batch_leaf() == -1);\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"))
-
-;; Completion lookup and table capacities.
-(def- leaf-queues () -> str
-  (cat
-       "/* The committed lookup and the staged retirement as two C loops. */\n"
-       "static int64_t ref_async(AmAsyncSlot *s, uint32_t count, uint8_t kind, uint32_t id, bool retire) {\n"
-       "    for (uint32_t i = 0; i < count; ++i) {\n"
-       "        if (s[i].kind == kind && s[i].id == id) {\n"
-       "            if (retire) for (uint32_t j = i + 1U; j < count; ++j) s[j - 1U] = s[j];\n"
-       "            return i;\n"
-       "        }\n"
-       "    }\n"
-       "    return -1;\n"
-       "}\n"
-       "\n"
-       "static int completions(void) {\n"
-       "    static AmAsyncSlot a[AM_PENDING_ASYNC_MAX], b[AM_PENDING_ASYNC_MAX];\n"
-       "    for (uint32_t i = 0; i < 20000; ++i) {\n"
-       "        uint32_t count = one_in(16) ? AM_PENDING_ASYNC_MAX - below(2) : below(9), base = word();\n"
-       "        for (uint32_t k = 0; k < AM_PENDING_ASYNC_MAX; ++k)\n"
-       "            if (k < count + 2U) a[k] = b[k] = (AmAsyncSlot){(uint8_t)(8 + below(2)), {(uint8_t)rnd(), 2, (uint8_t)rnd()}, base + below(count + 2U)};\n"
-       "        uint8_t kind = (uint8_t)(7 + below(3));\n"
-       "        uint32_t id = base + below(count + 3U);\n"
-       "        bool retire = below(2);\n"
-       "        NEED(am_core_s_async((uint8_t *)a, sizeof a, count, kind, id, retire) == ref_async(b, count, kind, id, retire));\n"
-       "        NEED(same(a, b, sizeof a));\n"
-       "    }\n"
-       "    a[0] = (AmAsyncSlot){8, {0}, 1};\n"
-       "    NULLED(a, sizeof a, am_core_s_async(NULL, sizeof a, 1, 8, 1, 1) == -1);\n"
-       "    NEED(am_core_s_async((uint8_t *)a, 2047, 1, 8, 1, 1) == -1);\n"
-       "    NEED(am_core_s_async((uint8_t *)a, sizeof a, 257, 8, 1, 1) == -1 && am_core_s_async((uint8_t *)a, sizeof a, -1, 8, 1, 1) == -1);\n"
-       "    NEED(am_core_s_async((uint8_t *)a, sizeof a, 1, 8, 1, 0) == 0);\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"
-       "/* Exact capacities, also where the C doubling loop wrapped at 32 bits. */\n"
-       "static int capacities(void) {\n"
-       "    static const struct { int64_t count, cap8, cap16; } want[] = {\n"
-       "        {0, 8, 16}, {1, 8, 16}, {4, 8, 16}, {5, 16, 16}, {8, 16, 16}, {9, 32, 32}, {512, 1024, 1024}, {513, 2048, 2048},\n"
-       "        {0x20000000, 0x40000000, 0x40000000}, {0x20000001, 0x80000000, 0x80000000}, {0x3fffffff, 0x80000000, 0x80000000},\n"
-       "        {0x40000000, 0x80000000, 0x80000000}, {0x40000001, 0, 0}, {0x7fffffff, 0, 0}, {0x80000000, 0, 0}, {0x80000001, 0, 0},\n"
-       "        {0xC0000000, 0, 0}, {0xFFFFFFFF, 0, 0}, {0x100000000, 0, 0}, {0x100000001, 0, 0}, {INT64_MAX, 0, 0}, {INT64_MIN, 0, 0},\n"
-       "        {INT64_MIN + 1, 0, 0}, {-1, 0, 0}};\n"
-       "    for (size_t i = 0; i < sizeof want / sizeof want[0]; ++i)\n"
-       "        NEED(am_core_s_table_cap(want[i].count, 8) == want[i].cap8 && am_core_s_table_cap(want[i].count, 16) == want[i].cap16);\n"
-       "    for (uint32_t i = 0; i < 40000; ++i) {\n"
-       "        uint32_t n = i < 5000 ? i : (rnd() >> below(32)) & 0x3fffffffU, lo = below(2) ? 8U : 16U, cap = lo;\n"
-       "        while (cap < n * 2U) cap <<= 1;\n"
-       "        NEED(am_core_s_table_cap(n, lo) == cap);\n"
-       "    }\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"))
-
-;; Measurement replies next to their C reference.
-(def- leaf-replies () -> str
-  (cat
-       "/* Reply validation as measures_validate did it in C. */\n"
-       "static int64_t ref_replies(AmMReq *q, uint32_t count, const uint8_t *r) {\n"
-       "    int64_t rc = 0;\n"
-       "    for (uint32_t i = 0; i < count; ++i) q[i].answered = 0;\n"
-       "    uint32_t first = count > 0U ? q[0].req_id : 0U;\n"
-       "    for (uint32_t i = 0; i < count && rc == 0; ++i) {\n"
-       "        const uint8_t *p = r + AM_AMMR_HDR_SIZE + 12U * (size_t)i;\n"
-       "        uint32_t id = am_rd_u32(p), k = id - first;\n"
-       "        int32_t w = am_rd_i32(p + 4), h = am_rd_i32(p + 8);\n"
-       "        if (k >= count || q[k].req_id != id || q[k].answered != 0U || w < 0 || w > AM_Q4_COORD_MAX || h < 0 || h > AM_Q4_COORD_MAX) rc = -1;\n"
-       "        else q[k].answered = 1U;\n"
-       "    }\n"
-       "    for (uint32_t i = 0; i < count; ++i) q[i].answered = 0;\n"
-       "    return rc;\n"
-       "}\n"
-       "\n"
-       "static int replies(void) {\n"
-       "    static AmMReq a[AM_MAX_MEASURE_BATCH + 1], b[AM_MAX_MEASURE_BATCH + 1];\n"
-       "    static uint8_t r[AM_AMMR_HDR_SIZE + 12 * (AM_MAX_MEASURE_BATCH + 1)];\n"
-       "    for (uint32_t i = 0; i < 20000; ++i) {\n"
-       "        uint32_t count = one_in(400) ? AM_MAX_MEASURE_BATCH : below(9), first = one_in(3) ? UINT32_MAX - below(6) : rnd(), turn = rnd();\n"
-       "        am_wr_u32(r + 20, count);\n"
-       "        for (uint32_t k = 0; k < count; ++k) {\n"
-       "            uint8_t *p = r + AM_AMMR_HDR_SIZE + 12U * k;\n"
-       "            a[k] = (AmMReq){.req_id = first + k, .font_id = 3, .text_off = rnd(), .hash = (uint64_t)rnd() << 32 | rnd(), .answered = word()};\n"
-       "            am_wr_u32(p, first + (k + turn % count) % count);\n"
-       "            am_wr_u32(p + 4, one_in(6) ? AM_Q4_COORD_MAX : rnd() & AM_Q4_COORD_MAX);\n"
-       "            am_wr_u32(p + 8, one_in(6) ? AM_Q4_COORD_MAX : rnd() & AM_Q4_COORD_MAX);\n"
-       "        }\n"
-       "        if (count > 0U && one_in(2)) {\n"
-       "            uint32_t k = below(count);\n"
-       "            uint8_t *p = r + AM_AMMR_HDR_SIZE + 12U * k;\n"
-       "            uint32_t bad = PICK(AM_Q4_COORD_MAX + 1U, UINT32_MAX, 0x80000000U, 0x40000000U, 0x20000001U);\n"
-       "            switch (below(5)) {\n"
-       "                case 0: am_wr_u32(p + 4, bad); break;\n"
-       "                case 1: am_wr_u32(p + 8, bad); break;\n"
-       "                case 2: am_wr_u32(p, first + below(count)); break;\n"
-       "                case 3: am_wr_u32(p, first + (one_in(2) ? count : UINT32_MAX)); break;\n"
-       "                default: a[k].req_id += 1U + below(2); break;\n"
-       "            }\n"
-       "        }\n"
-       "        memcpy(b, a, sizeof(a[0]) * count);\n"
-       "        NEED(am_core_s_measure_replies((uint8_t *)a, (int64_t)(count * sizeof(a[0])), r, AM_AMMR_HDR_SIZE + 12 * (int64_t)count) == ref_replies(b, count, r));\n"
-       "        NEED(same(a, b, sizeof(a[0]) * count));\n"
-       "    }\n"
-       "    /* The largest width and height are valid, and one more is not. */\n"
-       "    for (uint32_t k = 0; k < 4; ++k) {\n"
-       "        a[0] = (AmMReq){.req_id = 9, .answered = 5};\n"
-       "        am_wr_u32(r + 20, 1); am_wr_u32(r + 24, 9);\n"
-       "        am_wr_u32(r + 28, 536870911U + (k & 1U)); am_wr_u32(r + 32, 536870911U + (k >> 1));\n"
-       "        NEED(am_core_s_measure_replies((uint8_t *)a, 40, r, 36) == (k == 0 ? 0 : -1) && a[0].answered == 0);\n"
-       "    }\n"
-       "    am_wr_u32(r + 28, 1); am_wr_u32(r + 32, 1);\n"
-       "    a[0].answered = 5;\n"
-       "    NULLED(a, 40, am_core_s_measure_replies(NULL, 40, r, 36) == -1);\n"
-       "    NULLED(r, 36, am_core_s_measure_replies((uint8_t *)a, 40, NULL, 36) == -1);\n"
-       "    NEED(am_core_s_measure_replies((uint8_t *)a, 39, r, 36) == -1 && am_core_s_measure_replies((uint8_t *)a, 80, r, 36) == -1);\n"
-       "    NEED(am_core_s_measure_replies((uint8_t *)a, 40, r, 35) == -1 && am_core_s_measure_replies((uint8_t *)a, 40, r, 23) == -1 && a[0].answered == 5);\n"
-       "    /* Every ID and size of a batch past the limit is right, so only the count can refuse it. */\n"
-       "    am_wr_u32(r + 20, AM_MAX_MEASURE_BATCH + 1U);\n"
-       "    for (uint32_t k = 0; k <= AM_MAX_MEASURE_BATCH; ++k) {\n"
-       "        a[k] = (AmMReq){.req_id = 9 + k};\n"
-       "        am_wr_u32(r + 24 + 12U * k, 9 + k); am_wr_u32(r + 28 + 12U * k, 1); am_wr_u32(r + 32 + 12U * k, 1);\n"
-       "    }\n"
-       "    NEED(am_core_s_measure_replies((uint8_t *)a, sizeof a, r, sizeof r) == -1);\n"
-       "    return 0;\n"
-       "}\n"))
-
-;; Turn staging and transition guards.
-(def- leaf-stages () -> str
-  (cat
-       "\n"
-       "/* The fields am_turn_begin staged in C besides the records that C still copies. */\n"
-       "static void ref_begin(AmApp *a, uint32_t kind) {\n"
-       "    AmTurn *t = &a->turn;\n"
-       "    memcpy(&t->kind, &kind, sizeof kind);\n"
-       "    t->token = a->next_token++;\n"
-       "    if (a->next_token == 0U) a->next_token = 1U;\n"
-       "    t->staged_code_slot = a->code_active; t->staged_code_epoch = a->committed_code_epoch;\n"
-       "    t->staged_view_epoch = a->committed_view_epoch; t->staged_frame_seq = a->committed_frame_seq;\n"
-       "    t->staged_state = a->committed_state; t->view_root = AM_NIL;\n"
-       "    t->staged_next_effect_id = a->next_effect_id; t->pending_async_count = a->pending_async_count;\n"
-       "    t->has_old_tree = a->has_tree; t->want_full_reset = a->force_full_reset || !a->has_tree;\n"
-       "    t->next_req_id = 1;\n"
-       "}\n"
-       "\n"
-       "static int begins(void) {\n"
-       "    for (uint32_t i = 0; i < 6000; ++i) {\n"
-       "        fill();\n"
-       "        app.pending_async_count = one_in(8) ? 256 : below(257);\n"
-       "        app.next_token = one_in(3) ? UINT64_MAX - below(2) : ((uint64_t)word() << 32 | word());\n"
-       "        settle();\n"
-       "        /* Like the C enum store, a kind of -1 keeps its low 32 bits. */\n"
-       "        int64_t kind = one_in(8) ? (int64_t)PICK(0, 7) - 1 : below(4);\n"
-       "        if (one_in(8)) kind |= (int64_t)1 << 40;\n"
-       "        ref_begin(&ref, (uint32_t)kind);\n"
-       "        NEED(am_core_s_turn_begin(VIEW(app), VLEN, TURN(app), TLEN, kind) == 0 && agrees(&ref));\n"
-       "    }\n"
-       "    fill(); app.pending_async_count = 0; settle(); ref_begin(&ref, 0);\n"
-       "    NEED(am_core_s_turn_begin(VIEW(app), 2168, TURN(app), 2216 + (int64_t)sizeof(size_t), 0) == 0 && agrees(&ref));\n"
-       "    settle();\n"
-       "    NULLED(VIEW(app), VLEN, am_core_s_turn_begin(NULL, VLEN, TURN(app), TLEN, 0) == -1);\n"
-       "    NULLED(TURN(app), (size_t)TLEN, am_core_s_turn_begin(VIEW(app), VLEN, NULL, TLEN, 0) == -1);\n"
-       "    NEED(am_core_s_turn_begin(VIEW(app), 2167, TURN(app), TLEN, 0) == -1 && am_core_s_turn_begin(VIEW(app), VLEN, TURN(app), 2215 + (int64_t)sizeof(size_t), 0) == -1);\n"
-       "    NEED(agrees(&untouched));\n"
-       "    app.pending_async_count = 257; settle();\n"
-       "    NEED(am_core_s_turn_begin(VIEW(app), VLEN, TURN(app), TLEN, 0) == -1 && agrees(&untouched));\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"
-       "/* The state, token and slot checks of the C entry points. */\n"
-       "static int64_t ref_guard(int64_t op, uint64_t token, int64_t mode) {\n"
-       "    const AmTurn *t = &app.turn;\n"
-       "    if (op == 0) return app.turn_state != AM_TURN_IDLE ? AM_ERR_PENDING : app.unacked_effects ? AM_ERR_EFFECTS_PENDING : AM_OK;\n"
-       "    if (op == 1) return app.turn_state != AM_TURN_MEASURE || token == 0U || token != t->token ? -1 : 0;\n"
-       "    if (op == 2) return app.turn_state != AM_TURN_PATCH || token == 0U || token != t->token ||\n"
-       "                        (mode && t->staged_code_slot != app.code_active) ? -1 : 0;\n"
-       "    if (op == 3) return (app.turn_state != AM_TURN_MEASURE && app.turn_state != AM_TURN_PATCH) || token == 0U || token != t->token ||\n"
-       "                        (mode != AM_ABORT_VALIDATION && mode != AM_ABORT_HOST_RESET) ? -1 : 0;\n"
-       "    return -1;\n"
-       "}\n"
-       "\n"
-       "static int guards(void) {\n"
-       "    for (uint32_t i = 0; i < 40000; ++i) {\n"
-       "        app.turn_state = (AmTurnState)below(4); app.unacked_effects = below(2);\n"
-       "        app.code_active = below(2); app.turn.staged_code_slot = below(2);\n"
-       "        app.turn.token = one_in(8) ? 0 : 5 + ((uint64_t)below(2) << 32);\n"
-       "        uint64_t token = one_in(8) ? 0 : 5 + ((uint64_t)below(2) << 32) + one_in(9);\n"
-       "        int64_t op = below(5), mode = op == 1 ? 0 : (int64_t)below(5) - 1;\n"
-       "        NEED(am_core_s_turn_guard(VIEW(app), VLEN, TURN(app), TLEN, op, token, mode) == ref_guard(op, token, mode));\n"
-       "    }\n"
-       "    /* A commit that changes the code slot passes, unless the build is AOT-only. */\n"
-       "    app.turn_state = AM_TURN_PATCH; app.turn.token = 5; app.code_active = 0; app.turn.staged_code_slot = 1;\n"
-       "    NEED(am_core_s_turn_guard(VIEW(app), VLEN, TURN(app), TLEN, 2, 5, 0) == 0 && am_core_s_turn_guard(VIEW(app), VLEN, TURN(app), TLEN, 2, 5, 1) == -1);\n"
-       "    NEED(am_core_s_turn_guard(VIEW(app), VLEN, TURN(app), 40, 2, 5, 0) == 0);\n"
-       "    NULLED(VIEW(app), VLEN, am_core_s_turn_guard(NULL, VLEN, TURN(app), TLEN, 2, 5, 0) == -1);\n"
-       "    NULLED(TURN(app), (size_t)TLEN, am_core_s_turn_guard(VIEW(app), VLEN, NULL, TLEN, 2, 5, 0) == -1);\n"
-       "    NEED(am_core_s_turn_guard(VIEW(app), 2171, TURN(app), TLEN, 2, 5, 0) == -1 && am_core_s_turn_guard(VIEW(app), VLEN, TURN(app), 39, 2, 5, 0) == -1);\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"))
-
-;; Turn commit and rollback. A refused commit must change nothing.
-(def- leaf-commits () -> str
-  (cat
-       "/* The commit of the turn fields as am_app_commit did it in C. The caller still copies the viewport and the queue. */\n"
-       "static void ref_commit(AmApp *a, AmTNode *n, const AmStagedScroll *s) {\n"
-       "    const AmTurn *t = &a->turn;\n"
-       "    if (t->tree_changed) {\n"
-       "        if (t->fast_scroll_state >= 2U) {\n"
-       "            n->eff_scroll = s->scroll_y;\n"
-       "            if (t->fast_scroll_state == 2U) { n->velocity = s->velocity; n->last_sample_seq = s->sample_seq; n->scroll_gen = s->origin_gen; }\n"
-       "        } else {\n"
-       "            a->tree_active ^= 1U;\n"
-       "        }\n"
-       "        a->has_tree = true;\n"
-       "        a->committed_view_epoch = t->staged_view_epoch; a->committed_frame_seq = t->staged_frame_seq;\n"
-       "        if (t->is_full_reset) a->force_full_reset = false;\n"
-       "    }\n"
-       "    if (t->state_changed) { a->state_active ^= 1U; a->committed_state = t->staged_state; }\n"
-       "    if (t->compacted) a->old_active ^= 1U;\n"
-       "    a->code_active = t->staged_code_slot; a->committed_code_epoch = t->staged_code_epoch;\n"
-       "    a->pending_async_count = t->pending_async_count; a->next_effect_id = t->staged_next_effect_id;\n"
-       "    if (t->record_mismatch) { a->has_mismatch = true; a->last_mismatch_epoch = t->mismatch_epoch; a->last_mismatch_seq = t->mismatch_seq; }\n"
-       "    a->effect_len = t->effect_count > 0U ? a->staged_effect_len : 0U;\n"
-       "    if (t->effect_count > 0U) a->unacked_effects = true;\n"
-       "    a->turn.token = 0; a->turn_state = AM_TURN_IDLE;\n"
-       "}\n"
-       "\n"
-       "static AmTNode node, seen, model;\n"
-       "static AmStagedScroll scroll;\n"
-       "\n"
-       "/* An in-place scroll without a usable node or sample must fail before it stores anything. */\n"
-       "static bool refuses(int64_t alen, int64_t tlen, uint8_t *n, int64_t nlen, const uint8_t *s, int64_t slen) {\n"
-       "    uint8_t *v = alen ? VIEW(app) : NULL, *t = tlen ? TURN(app) : NULL;\n"
-       "    uint32_t gen = app.committed_measure_env_gen;\n"
-       "    if (v == NULL) mirror(VIEW(app), VLEN);\n"
-       "    else if (t == NULL) mirror(TURN(app), (size_t)TLEN);\n"
-       "    else if (n == NULL) mirror(&node, sizeof node);\n"
-       "    else if (s == NULL) mirror(&scroll, sizeof scroll);\n"
-       "    return am_core_s_turn_commit(v, alen ? alen : VLEN, t, tlen ? tlen : TLEN, n, nlen, s, slen) == -1 &&\n"
-       "           app.committed_measure_env_gen == gen && agrees(&untouched) && same(&node, &seen, sizeof node);\n"
-       "}\n"
-       "\n"
-       "static int commits(void) {\n"
-       "    uint8_t *n = (uint8_t *)&node;\n"
-       "    const uint8_t *s = (const uint8_t *)&scroll;\n"
-       "    for (uint32_t i = 0; i < 12000; ++i) {\n"
-       "        fill();\n"
-       "        if (one_in(2)) app.turn.effect_count = 0;\n"
-       "        settle();\n"
-       "        for (uint32_t k = 0; k < sizeof node; k += 4) { uint32_t w = rnd(); memcpy((uint8_t *)&node + k, &w, 4); }\n"
-       "        seen = model = node;\n"
-       "        scroll = (AmStagedScroll){rnd(), (int64_t)((uint64_t)rnd() << 32 | rnd()), (int32_t)(rnd() >> 1), rnd(), rnd()};\n"
-       "        bool in_place = app.turn.tree_changed && app.turn.fast_scroll_state >= 2U;\n"
-       "        ref_commit(&ref, &model, &scroll);\n"
-       "        /* The runtime passes no node unless the scroll is applied in place. */\n"
-       "        NEED(am_core_s_turn_commit(VIEW(app), VLEN, TURN(app), TLEN, in_place ? n : NULL, in_place ? (int64_t)sizeof node : 0, s, sizeof scroll) == 0);\n"
-       "        NEED(agrees(&ref) && same(&node, &model, sizeof node));\n"
-       "    }\n"
-       "    for (uint32_t fast = 2; fast < 4; ++fast) {\n"
-       "        fill();\n"
-       "        app.turn.tree_changed = true; app.turn.fast_scroll_state = (uint8_t)fast; app.turn.measure_env_gen = app.committed_measure_env_gen + 1U;\n"
-       "        settle(); seen = node;\n"
-       "        NEED(refuses(VLEN, TLEN, NULL, 0, s, sizeof scroll) && refuses(VLEN, TLEN, NULL, sizeof node, s, sizeof scroll));\n"
-       "        NEED(refuses(VLEN, TLEN, n, 111, s, sizeof scroll) && refuses(VLEN, TLEN, n, -1, s, sizeof scroll));\n"
-       "        NEED(refuses(VLEN, TLEN, n, sizeof node, NULL, sizeof scroll) && refuses(VLEN, TLEN, n, sizeof node, NULL, 0));\n"
-       "        NEED(refuses(VLEN, TLEN, n, sizeof node, s, 27) && refuses(0, TLEN, n, sizeof node, s, sizeof scroll));\n"
-       "        NEED(refuses(VLEN, 0, n, sizeof node, s, sizeof scroll) && refuses(2171, TLEN, n, sizeof node, s, sizeof scroll));\n"
-       "        NEED(refuses(VLEN, 2227 + (int64_t)sizeof(size_t), n, sizeof node, s, sizeof scroll));\n"
-       "        NEED(am_core_s_turn_commit(VIEW(app), VLEN, TURN(app), 2228 + (int64_t)sizeof(size_t), n, 112, s, 28) == 0);\n"
-       "        NEED(app.committed_view_epoch == app.turn.staged_view_epoch && node.eff_scroll == scroll.scroll_y);\n"
-       "    }\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"
-       "static int finishes(void) {\n"
-       "    for (uint32_t i = 0; i < 4000; ++i) {\n"
-       "        fill(); settle();\n"
-       "        ref.turn.state_changed = ref.turn.compacted = false; ref.staged_effect_len = 0;\n"
-       "        ref.turn.token = 0; ref.turn_state = AM_TURN_IDLE;\n"
-       "        NEED(am_core_s_turn_finish(VIEW(app), VLEN, TURN(app), TLEN) == 0 && agrees(&ref));\n"
-       "    }\n"
-       "    fill(); app.turn_state = AM_TURN_PATCH; app.turn.token = 9; settle();\n"
-       "    NULLED(VIEW(app), VLEN, am_core_s_turn_finish(NULL, VLEN, TURN(app), TLEN) == -1);\n"
-       "    NULLED(TURN(app), (size_t)TLEN, am_core_s_turn_finish(VIEW(app), VLEN, NULL, TLEN) == -1);\n"
-       "    NEED(am_core_s_turn_finish(VIEW(app), 2171, TURN(app), TLEN) == -1 && am_core_s_turn_finish(VIEW(app), VLEN, TURN(app), 19) == -1);\n"
-       "    NEED(agrees(&untouched) && am_core_s_turn_finish(VIEW(app), VLEN, TURN(app), 20) == 0 && app.turn_state == AM_TURN_IDLE);\n"
-       "    return 0;\n"
-       "}\n"))
-
-;; Choice of the in-place scroll target.
-(def- leaf-candidates () -> str
-  (cat
-       "\n"
-       "static uint64_t tree_words[(64 + 6 * sizeof(AmTNode)) / 8];\n"
-       "\n"
-       "/* The admission checks and node scan of the C scroll fast path. */\n"
-       "static int64_t ref_candidate(const AmTreeHdr *h, const AmTNode *cn, uint32_t sv_id, uint32_t cache_gen) {\n"
-       "    const AmTurn *t = &app.turn;\n"
-       "    if (t->want_full_reset || (t->staged_scroll_count + t->staged_sv_count) != 1U ||\n"
-       "        (t->staged_edit_count | t->effect_count | t->consumed_count) != 0U || cache_gen != t->measure_env_gen ||\n"
-       "        app.committed_frame_seq + 1U >= AM_ROLLOVER_LIMIT) return -1;\n"
-       "    bool is_sv = t->staged_sv_count != 0U;\n"
-       "    int64_t at = -1;\n"
-       "    for (uint32_t i = 0; i < h->node_count; ++i) {\n"
-       "        const AmTNode *c = &cn[i];\n"
-       "        if (c->kind != AM_VIEW_SCROLL_VIEW && c->kind != AM_VIEW_LAZY_LIST) continue;\n"
-       "        if (c->req_jump_seq > c->jump_seq || (c->flags & AM_TN_NEW_JUMP) != 0U) return -1;\n"
-       "        if (c->kind == AM_VIEW_SCROLL_VIEW) {\n"
-       "            if (is_sv && c->node_id == sv_id) at = i;\n"
-       "        } else if (is_sv) {\n"
-       "            if (c->velocity != 0) return -1;\n"
-       "        } else {\n"
-       "            if (at >= 0) return -1;\n"
-       "            at = i;\n"
-       "        }\n"
-       "    }\n"
-       "    return at;\n"
-       "}\n"
-       "\n"
-       "static int candidates(void) {\n"
-       "    uint8_t *tree = (uint8_t *)tree_words;\n"
-       "    AmTreeHdr *h = (AmTreeHdr *)(void *)tree;\n"
-       "    AmTNode *n = (AmTNode *)(void *)(tree + 64);\n"
-       "    AmTurn *t = &app.turn;\n"
-       "    for (uint32_t i = 0; i < 60000; ++i) {\n"
-       "        t->want_full_reset = one_in(24); t->staged_scroll_count = below(2); t->staged_sv_count = 1U - t->staged_scroll_count;\n"
-       "        if (one_in(16)) t->staged_scroll_count = PICK(0, 1, 2, 0x100);\n"
-       "        if (one_in(24)) { t->staged_sv_count = UINT32_MAX; t->staged_scroll_count = 2; }\n"
-       "        t->staged_edit_count = one_in(24) ? word() : 0; t->effect_count = one_in(24) ? word() : 0; t->consumed_count = one_in(24) ? word() : 0;\n"
-       "        t->measure_env_gen = 7;\n"
-       "        app.committed_frame_seq = one_in(8) ? PICK(AM_ROLLOVER_LIMIT - 2U, AM_ROLLOVER_LIMIT - 1U, AM_ROLLOVER_LIMIT, UINT32_MAX) : below(99);\n"
-       "        h->node_count = below(7);\n"
-       "        for (uint32_t k = 0; k < h->node_count; ++k)\n"
-       "            n[k] = (AmTNode){.kind = (uint8_t)PICK(0, 4, 4, 8, 8, 9, 10, 0x18), .node_id = 50 + below(3), .list_id = 70 + k,\n"
-       "                             .jump_seq = 5, .req_jump_seq = one_in(12) ? 6 + below(2) : 4 + below(2),\n"
-       "                             .flags = (uint8_t)(one_in(16) ? 4 + below(4) : below(4)), .velocity = one_in(6) ? (int32_t)PICK(1, 0x1000000, UINT32_MAX) : 0};\n"
-       "        uint32_t id = 50 + below(3), gen = 7 + one_in(24);\n"
-       "        int64_t len = 64 + (int64_t)h->node_count * 144;\n"
-       "        NEED(am_core_s_scroll_candidate(TURN(app), TLEN, tree, len, id, gen, app.committed_frame_seq) == ref_candidate(h, n, id, gen));\n"
-       "    }\n"
-       "    /* With one lazy list it is the target. With two that have their own IDs, neither is. */\n"
-       "    memset(tree, 0, sizeof tree_words);\n"
-       "    t->want_full_reset = false; t->staged_scroll_count = 1; t->staged_sv_count = t->staged_edit_count = t->effect_count = t->consumed_count = 0;\n"
-       "    h->node_count = 3;\n"
-       "    n[0] = (AmTNode){.kind = AM_VIEW_TEXT, .node_id = 50}; n[1] = (AmTNode){.kind = AM_VIEW_LAZY_LIST, .node_id = 51, .list_id = 70};\n"
-       "    n[2] = (AmTNode){.kind = AM_VIEW_BOX, .node_id = 52, .list_id = 71};\n"
-       "    int64_t len = 64 + 3 * 144;\n"
-       "    NEED(am_core_s_scroll_candidate(TURN(app), TLEN, tree, len, 0, 7, 3) == 1);\n"
-       "    n[2].kind = AM_VIEW_LAZY_LIST;\n"
-       "    NEED(am_core_s_scroll_candidate(TURN(app), TLEN, tree, len, 0, 7, 3) == -1);\n"
-       "    n[2].kind = AM_VIEW_BOX;\n"
-       "    NEED(am_core_s_scroll_candidate(TURN(app), 2204 + (int64_t)sizeof(size_t), tree, len, 0, 7, 3) == 1);\n"
-       "    NULLED(TURN(app), (size_t)TLEN, am_core_s_scroll_candidate(NULL, TLEN, tree, len, 0, 7, 3) == -1);\n"
-       "    NULLED(tree, (size_t)len, am_core_s_scroll_candidate(TURN(app), TLEN, NULL, len, 0, 7, 3) == -1);\n"
-       "    NEED(am_core_s_scroll_candidate(TURN(app), 2203 + (int64_t)sizeof(size_t), tree, len, 0, 7, 3) == -1);\n"
-       "    NEED(am_core_s_scroll_candidate(TURN(app), TLEN, tree, 63, 0, 7, 3) == -1 && am_core_s_scroll_candidate(TURN(app), TLEN, tree, len - 1, 0, 7, 3) == -1);\n"
-       "    h->node_count = 0;\n"
-       "    t->staged_scroll_count = 0; t->staged_sv_count = 1;\n"
-       "    NEED(am_core_s_scroll_candidate(TURN(app), TLEN, tree, 64, 0, 7, 3) == -1);\n"
-       "    NEED(am_core_s_scroll_candidate(TURN(app), TLEN, tree, 7, 0, 7, 3) == -1);\n"
-       "    h->node_count = UINT32_MAX;\n"
-       "    NEED(am_core_s_scroll_candidate(TURN(app), TLEN, tree, sizeof tree_words, 0, 7, 3) == -1);\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"))
-
-;; In-place scroll windows.
-(def- leaf-windows () -> str
-  (cat
-       "/* The clamp, window, velocity and generation checks of the C scroll fast path. */\n"
-       "static int64_t ref_window(const AmTNode *o, const AmStagedScroll *ss, int64_t raw, bool is_sv, int64_t *out) {\n"
-       "    int64_t clamped = raw < 0 ? 0 : raw > o->max_scroll ? o->max_scroll : raw;\n"
-       "    out[0] = clamped;\n"
-       "    if (is_sv) return 1;\n"
-       "    if (o->list_id != ss->list_id) return 0;\n"
-       "    int64_t nv = ss->velocity < 0 ? -(int64_t)ss->velocity : (int64_t)ss->velocity;\n"
-       "    int64_t ov = o->velocity < 0 ? -(int64_t)o->velocity : (int64_t)o->velocity;\n"
-       "    if ((uint64_t)nv / 256U != (uint64_t)ov / 256U) return 0;\n"
-       "    if (o->total_items > 0U && o->h > 0) {\n"
-       "        if (o->item_h <= 0) return 0;\n"
-       "        uint64_t ih = (uint64_t)o->item_h, vh = (uint64_t)o->h, tot = o->total_items, oc = (uint64_t)o->eff_scroll, nc = (uint64_t)clamped;\n"
-       "        if (nc / ih != oc / ih) return 0;\n"
-       "        uint64_t ove = (oc + vh + ih - 1U) / ih, nve = (nc + vh + ih - 1U) / ih;\n"
-       "        if ((ove > tot ? tot : ove) != (nve > tot ? tot : nve)) return 0;\n"
-       "    }\n"
-       "    bool bumped = clamped < raw || ss->sample_seq >= AM_ROLLOVER_LIMIT;\n"
-       "    uint32_t next = o->scroll_gen + (bumped ? 1U : 0U);\n"
-       "    if (next >= AM_ROLLOVER_LIMIT) return 0;\n"
-       "    out[1] = next; out[2] = bumped ? 0 : ss->sample_seq;\n"
-       "    return 1;\n"
-       "}\n"
-       "\n"
-       "static int64_t window(int64_t raw, bool is_sv, int64_t *out) {\n"
-       "    return am_core_s_scroll_window((const uint8_t *)&node, sizeof node, (const uint8_t *)&scroll, sizeof scroll, raw, is_sv, out);\n"
-       "}\n"
-       "\n"
-       "/* One directed window case with rows of 10 in a viewport of 15. */\n"
-       "static bool shows(int64_t from, int64_t to, uint32_t total, int32_t item_h, int32_t v0, int32_t v1, int64_t rc) {\n"
-       "    int64_t out[3] = {-9, -9, -9};\n"
-       "    node = (AmTNode){.list_id = 11, .h = 15, .total_items = total, .item_h = item_h, .scroll_gen = 4, .velocity = v0, .eff_scroll = from, .max_scroll = 90};\n"
-       "    scroll = (AmStagedScroll){.list_id = 11, .velocity = v1, .sample_seq = 6};\n"
-       "    return window(to, false, out) == rc && (rc == 0 || (out[0] == (to < 0 ? 0 : to) && out[1] == 4 && out[2] == 6));\n"
-       "}\n"
-       "\n"
-       "static int windows(void) {\n"
-       "    int64_t a[3], b[3];\n"
-       "    for (uint32_t i = 0; i < 120000; ++i) {\n"
-       "        int32_t v = (int32_t)PICK(0, 0xffffffff, 255, 256, 511, 512, 513, 767, 768, 0x7fffffff, 0x80000000, 0xffffff00, 0xfffffe00, 0xfffffe01, 0xfffffd00);\n"
-       "        node = (AmTNode){.list_id = 11, .h = (int32_t)PICK(0, 1, 15, 20, 0xffffffff), .total_items = below(12), .item_h = (int32_t)PICK(0, 1, 7, 10, 10, 10, 0xfffffff6, 0xffffffff, 0x80000000),\n"
-       "                         .scroll_gen = one_in(6) ? AM_ROLLOVER_LIMIT - below(3) : 4, .velocity = v, .eff_scroll = below(100), .max_scroll = below(100)};\n"
-       "        scroll = (AmStagedScroll){.list_id = 11 + one_in(16), .velocity = one_in(4) ? (int32_t)PICK(0, 0xffffffff, 256, 512, 0x80000000, 0xffffff01) : v,\n"
-       "                                  .sample_seq = one_in(6) ? AM_ROLLOVER_LIMIT - 1U + below(3) : below(400)};\n"
-       "        if (one_in(12)) node.max_scroll = -(int64_t)below(30);\n"
-       "        if (one_in(12)) node.eff_scroll = -(int64_t)below(30);\n"
-       "        if (one_in(30)) { node.eff_scroll = INT64_MAX - below(30); node.max_scroll = INT64_MAX; }\n"
-       "        int64_t raw = one_in(3) ? node.eff_scroll + below(5) : (int64_t)below(140) - 20;\n"
-       "        if (one_in(40)) raw = one_in(2) ? INT64_MIN : INT64_MAX;\n"
-       "        bool sv = one_in(6);\n"
-       "        a[0] = a[1] = a[2] = b[0] = b[1] = b[2] = -9;\n"
-       "        int64_t rc = ref_window(&node, &scroll, raw, sv, b);\n"
-       "        NEED(window(raw, sv, a) == rc && (rc == 0 || same(a, b, sizeof a)));\n"
-       "    }\n"
-       "    /* First visible row, last visible row, the end clamped to the total, item heights and velocity bands. */\n"
-       "    NEED(shows(42, 44, 20, 10, 0, 0, 1) && shows(39, 41, 20, 10, 0, 0, 0) && shows(44, 46, 20, 10, 0, 0, 0));\n"
-       "    NEED(shows(44, 46, 6, 10, 0, 0, 1) && shows(44, 46, 5, 10, 0, 0, 1) && shows(44, 46, 7, 10, 0, 0, 0) && shows(39, 40, 5, 10, 0, 0, 0));\n"
-       "    NEED(shows(42, 42, 20, -10, 0, 0, 0) && shows(42, 42, 20, 0, 0, 0, 0) && shows(42, 42, 20, INT32_MIN, 0, 0, 0));\n"
-       "    NEED(shows(42, 44, 20, 10, 255, 256, 0) && shows(42, 44, 20, 10, 512, 767, 1) && shows(42, 44, 20, 10, 512, 768, 0) && shows(42, 44, 20, 10, -300, 300, 1));\n"
-       "    /* A negative offset clamps to zero without a new generation, for lists and scroll views. */\n"
-       "    NEED(shows(3, -1, 20, 10, 0, 0, 1) && shows(3, INT64_MIN, 20, 10, 0, 0, 1));\n"
-       "    a[0] = a[1] = a[2] = -9;\n"
-       "    NEED(window(-7, true, a) == 1 && a[0] == 0 && window(91, true, a) == 1 && a[0] == 90 && a[1] == -9 && a[2] == -9);\n"
-       "    a[0] = -9;\n"
-       "    NEED(window(1, true, NULL) == 0);\n"
-       "    NULLED(&node, sizeof node, am_core_s_scroll_window(NULL, sizeof node, (const uint8_t *)&scroll, sizeof scroll, 1, 1, a) == 0);\n"
-       "    NULLED(&scroll, sizeof scroll, am_core_s_scroll_window((const uint8_t *)&node, sizeof node, NULL, sizeof scroll, 1, 1, a) == 0);\n"
-       "    NEED(am_core_s_scroll_window((const uint8_t *)&node, 119, (const uint8_t *)&scroll, sizeof scroll, 1, 1, a) == 0);\n"
-       "    NEED(am_core_s_scroll_window((const uint8_t *)&node, sizeof node, (const uint8_t *)&scroll, 23, 1, 1, a) == 0 && a[0] == -9);\n"
-       "    NEED(am_core_s_scroll_window((const uint8_t *)&node, 120, (const uint8_t *)&scroll, 24, 1, 1, a) == 1 && a[0] == 1);\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"))
-
-;; Event dispatch, and the entry point of each target. The exit code is the number of the failing leaf.
-(def- leaf-events () -> str
-  (cat
-       "/* Event dispatch as process_event ordered it in C. */\n"
-       "static int64_t ref_event(const AmEvRec *r, bool allow_ui) {\n"
-       "    uint8_t last = app.profile == AM_PROFILE_LEGACY_V1 ? AM_EV_KIND_MAX : app.profile == AM_PROFILE_WAVE3_V1 ? AM_EV_KIND_MAX_WAVE3 : AM_EV_LIFECYCLE;\n"
-       "    if (r->kind == 0 || r->kind == 10 || r->kind > last) return -1;\n"
-       "    switch (r->kind) {\n"
-       "        case AM_EV_VIEWPORT: return 1;\n"
-       "        case AM_EV_INSETS: return -1;\n"
-       "        case AM_EV_DEEP_LINK:\n"
-       "        case AM_EV_LIFECYCLE: return !app.has_tree || !allow_ui || r->arg3_u != app.committed_code_epoch ? -1 : 2;\n"
-       "        case AM_EV_TIMER:\n"
-       "        case AM_EV_EFFECT_RESULT: return r->arg3_u != app.committed_code_epoch ? 0 : 3;\n"
-       "        default: break;\n"
-       "    }\n"
-       "    if (!allow_ui || r->arg3_u != app.committed_view_epoch) return 0;\n"
-       "    if (r->kind == AM_EV_NAV_POP) return 2;\n"
-       "    return app.has_tree ? 4 : 0;\n"
-       "}\n"
-       "\n"
-       "static int events(void) {\n"
-       "    const uint8_t *v = VIEW(app), *r = (const uint8_t *)&recs[0];\n"
-       "    app.committed_code_epoch = 23; app.committed_view_epoch = 17;\n"
-       "    for (uint32_t kind = 0; kind < 256; ++kind)\n"
-       "        for (uint32_t k = 0; k < 48; ++k) {\n"
-       "            app.has_tree = k & 1U;\n"
-       "            app.profile = (uint8_t)(k >> 4);\n"
-       "            recs[0] = (AmEvRec){.kind = (uint8_t)kind, .arg3_u = (const uint32_t[]){17, 23, 0, 0x80000017U}[(k >> 2) & 3U]};\n"
-       "            NEED(am_core_s_event_route(v, VLEN, r, offsetof(AmEvRec, str), (k >> 1) & 1U) == ref_event(&recs[0], (k >> 1) & 1U));\n"
-       "        }\n"
-       "    /* Deep links and lifecycle events need UI admission. */\n"
-       "    app.has_tree = true;\n"
-       "    for (uint32_t k = 0; k < 2; ++k) {\n"
-       "        recs[0] = (AmEvRec){.kind = k ? AM_EV_LIFECYCLE : AM_EV_DEEP_LINK, .arg3_u = 23};\n"
-       "        NEED(am_core_s_event_route(v, VLEN, r, 56, 0) == -1 && am_core_s_event_route(v, VLEN, r, 56, 1) == 2);\n"
-       "    }\n"
-       "    NULLED(v, VLEN, am_core_s_event_route(NULL, VLEN, r, 56, 1) == -1);\n"
-       "    NULLED(r, 56, am_core_s_event_route(v, VLEN, NULL, 56, 1) == -1);\n"
-       "    NEED(am_core_s_event_route(v, 32, r, 48, 1) == 2 && am_core_s_event_route(v, 31, r, 56, 1) == -1 && am_core_s_event_route(v, VLEN, r, 47, 1) == -1);\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"
-       "/* 0, or the number of the first leaf whose family fails. */\n"
-       "static int check(void) {\n"
-       "    int (*const family[])(void) = {batches, completions, capacities, replies, begins, guards, commits, finishes, candidates, windows, events};\n"
-       "    for (int i = 0; i < 11; ++i) {\n"
-       "        rng = 88172645463325252ULL + (uint64_t)i;\n"
-       "        memset(VIEW(app), 0, VLEN); memset(TURN(app), 0, (size_t)TLEN);\n"
-       "        if (family[i]() != 0) return i + 1;\n"
-       "    }\n"
-       "    return 0;\n"
-       "}\n"
-       "\n"
-       "#if defined(CASES_HOST)\n"
-       "int main(void) { return check(); }\n"
-       "#elif defined(__wasm__)\n"
-       "__attribute__((export_name(\"run\"))) int run(void) { return check(); }\n"
-       "#else\n"
-       "_Noreturn void _start(void) {\n"
-       "    register long status __asm__(\"x0\") = check();\n"
-       "    register long nr __asm__(\"x8\") = 93;\n"
-       "    __asm__ volatile(\"svc #0\" : : \"r\"(status), \"r\"(nr) : \"memory\");\n"
-       "    __builtin_unreachable();\n"
-       "}\n"
-       "#endif\n"))
-
-;; Generate the program that runs every leaf family.
-(def- leaf-driver () -> str
-  (cat (leaf-preamble) (leaf-batches) (leaf-queues) (leaf-replies) (leaf-stages) (leaf-commits) (leaf-candidates)
-       (leaf-windows) (leaf-events)))
+;; Where the drivers and their support leaves live.
+(def- drivers () -> str "tests/touch/leaf_s/pure_drivers")
 
 ;; Treat a tool failure as an invalid test run, including when planting a fault.
 (def- run-ok ((label str) (args (list str))) -> str !exec
@@ -1398,22 +31,57 @@
                    (append (list cc "-O2" "-std=c11" "-Iext/touch/core") (append defs (list "-c" (car paths) "-o" obj))))))
          (cons obj (common-objs cc dir defs (cdr paths)))))))
 
-;; Compile a core leaf source with the verifier on.
-(def- build-leaf ((target str) (opt str) (src str) (obj str)) -> str !exec
-  (run-ok "compile verified core leaves"
-    (list "build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir" "--file" src "--out-obj" obj)))
+;; Compile Typed Alien-S with the verifier on.
+(def- build-leaf ((target str) (opt str) (src str) (obj str) (extra (list str))) -> str !exec
+  (run-ok (cat "compile verified leaves of " (sh/basename src))
+    (append (list "build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir" "--file" src "--out-obj" obj) extra)))
 
-;; Connect the same observation program to either the old or current runtime. The trace does not depend on `opt`, so
-;; planted faults compile without optimization.
+;; Compile a driver with the host module of one directory: native processes or Wasm32.
+(def- build-driver ((name str) (side str) (flags (list str)) (obj str)) -> str !exec
+  (run-ok (cat "compile " name " for " side)
+    (append (list "build/alien" "-O2" "--strict-types" "--caps" "ffi,io" "--lib-dir" (cat (drivers) "/" side)) flags
+            (list "--file" (cat (drivers) "/" name ".aln") "--out-obj" obj)))
+  obj)
+
+;; The runtime functions that the observation program calls although am_runtime.c keeps them static.
+(def- internals () -> (list str)
+  (list "async_committed" "async_remove" "nidx_build" "nidx_find" "tnode_binding" "measures_validate"
+        "try_fast_intra_window_scroll" "process_ui_event"))
+
+;; Whether the line defines one of these static functions.
+(def- internal-line? ((line str) (names (list str))) -> bool
+  (cond ((null names) nil)
+        ((and (s/contains line "static ") (or (s/contains line (cat " " (car names) "(")) (s/contains line (cat "*" (car names) "("))))
+         t)
+        (t (internal-line? line (cdr names)))))
+
+;; Give those functions external linkage in a private copy of the runtime. All of them must be there.
+(def- expose-loop ((lines (list str)) (n i64) (out (list str))) -> str
+  (cond
+    ((null lines) (if (= n (len (internals))) (string-join (reverse out) "\n") (error (cat "exposed " (str n) " runtime functions"))))
+    ((internal-line? (car lines) (internals))
+     (expose-loop (cdr lines) (+ n 1) (cons (s/replace-all (car lines) "static " "") out)))
+    (t (expose-loop (cdr lines) n (cons (car lines) out)))))
+(def- expose ((source str)) -> str (expose-loop (s/split-lines source) 0 nil))
+
+;; Compile the observation program and the leaves that do its memory work. Its header has their view of the C structs.
+(def- probe-objs ((dir str)) -> (list str) !exec
+  (let ((support (cat dir "/probe_support.o")) (host (native/dbm-host-alien-target)))
+    (build-leaf host "-O2" (cat (drivers) "/runtime_probe.als") support
+      (list "--emit-header" (cat dir "/probe_support.h") "--allow-static-mut" "--allow-extern-object"
+            "AM_SLAB_WIDGET:1:1:linker,AM_SLAB_COMPACT:1:1:linker,am_app_ack_effects:1:1:linker"))
+    (list (build-driver "runtime_probe" "native" (list "--target" host) (cat dir "/probe.o")) support)))
+
+;; Connect the observation program to either the old or the current runtime, and return the command that runs it. The
+;; trace does not depend on `opt`, so planted faults compile without optimization.
 (def- build-probe ((cc str) (opt str) (dir str) (defs (list str)) (common (list str)) (runtime str) (leaf str) (current bool))
-  -> str (!fs !exec)
-  (let ((tu (cat dir "/probe.c")) (bin (cat dir "/probe")))
-    (write-file tu (cat "#define RUNTIME_SOURCE \"" runtime "\"\n" (probe-source)))
-    (run-ok "link runtime probe"
-      (append (list cc opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/touch/core")
-        (if current (cons "-DRUNTIME_LEAF_TEST" defs) defs)
-        (list tu leaf) common (list "-o" bin)))
-    bin))
+  -> (list str) (!fs !exec)
+  (let ((src (cat dir "/runtime_under_test.c")) (obj (cat dir "/runtime_under_test.o")) (bin (cat dir "/probe")))
+    (write-file src (expose runtime))
+    (run-ok "compile the runtime"
+      (append (list cc opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/touch/core") defs (list "-c" src "-o" obj)))
+    (run-ok "link the runtime probe" (append (list cc "-pthread" obj leaf) common (list "-o" bin)))
+    (if current (list bin "current") (list bin))))
 
 ;; The trace of the original C runtime, for source exports and shallow clones. An AOT-only host refuses commits that
 ;; change the code slot, so its lifecycle differs.
@@ -1433,13 +101,12 @@
   (let* ((base "8c59a84a9d9b3515caf22b60b5965a098975d680")
          (r (sh/exec-cmd (list "git" "show" (cat base ":ext/touch/core/am_runtime.c")) "")))
     (if (= (at r 0) 0)
-      (let ((runtime (cat dir "/original.c")) (src (cat dir "/original.aln")) (obj (cat dir "/original.o")))
-        (write-file runtime (at r 1))
+      (let ((src (cat dir "/original.aln")) (obj (cat dir "/original.o")))
         (write-file src (run-ok "read historical core leaves" (list "git" "show" (cat base ":lib/touch/am_core_leaf_s.aln"))))
-        (build-leaf (native/dbm-host-alien-target) "-O2" src obj)
-        (run-ok "historical C runtime" (list (build-probe cc "-O2" dir defs common runtime obj nil))))
+        (build-leaf (native/dbm-host-alien-target) "-O2" src obj nil)
+        (run-ok "historical C runtime" (build-probe cc "-O2" dir defs common (at r 1) obj nil)))
       (progn (print "[INFO] Git baseline unavailable. Using the recorded trace of the original C runtime.")
-             (expected-trace (not (null defs))))))) 
+             (expected-trace (not (null defs)))))))
 
 ;; Faults in the C adapter: label, AOT-only build, the trace line that must change, and one exact source fragment with
 ;; its replacement. A crash or an invalid build does not count as detection.
@@ -1552,10 +219,9 @@
     ((null cases) 0)
     ((not (equal (at (car cases) 1) (not (null defs)))) (check-adapter-faults cc dir defs common leaf source oracle (cdr cases)))
     (t
-     (let* ((case (car cases)) (label (at case 0)) (line (at case 2)) (src (cat dir "/mutant.c"))
-            (_ (write-file src (plant source (at case 3) (at case 4) label)))
-            (bin (build-probe cc "-O0" dir defs common src leaf t))
-            (lines (s/split-lines (run-ok label (append (isolation) (list bin))))))
+     (let* ((case (car cases)) (label (at case 0)) (line (at case 2))
+            (run (build-probe cc "-O0" dir defs common (plant source (at case 3) (at case 4) label) leaf t))
+            (lines (s/split-lines (run-ok label (append (isolation) run)))))
        (if (or (not (= (len lines) (len oracle))) (equal (at lines line) (at oracle line)))
          (error (cat "planted fault was not detected by its trace: " label))
          (progn
@@ -1563,15 +229,13 @@
            (+ 1 (check-adapter-faults cc dir defs common leaf source oracle (cdr cases)))))))))
 
 ;; Compare the original and current C entry points on the same inputs in one build, then plant its adapter faults.
-(def- check-build ((cc str) (dir str) (aot bool) (isolated bool)) -> i64 (!fs !fs-ro !exec !io)
-  (let* ((source (read-file "ext/touch/core/am_runtime.c"))
-         (runtime (cat dir "/current.c")) (leaf (cat dir "/am_core_leaf_s.o"))
+(def- check-build ((cc str) (dir str) (aot bool) (isolated bool) (probe (list str))) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((source (read-file "ext/touch/core/am_runtime.c")) (leaf (cat dir "/am_core_leaf_s.o"))
          (defs (if aot (list "-DALIEN_TOUCH_AOT_ONLY") nil))
          (deps (native/core-link dir))
-         (common (common-objs cc dir defs (if aot (native/aot-only-srcs deps) deps)))
+         (common (append probe (common-objs cc dir defs (if aot (native/aot-only-srcs deps) deps))))
          (old (baseline cc dir defs common))
-         (_ (write-file runtime source))
-         (now (run-ok "current runtime" (list (build-probe cc "-O2" dir defs common runtime leaf t))))
+         (now (run-ok "current runtime" (build-probe cc "-O2" dir defs common source leaf t)))
          (name (if aot "AOT-only" "VM")))
     (if (or (not (equal old (expected-trace aot))) (not (equal now old)))
       (error (cat name " runtime trace mismatch\nOriginal C:\n" old "Current runtime:\n" now))
@@ -1583,28 +247,63 @@
             0)
           (progn (print (cat "[SKIP] " name " runtime mutation execution: PID namespace unavailable")) 1))))))
 
-;; Compile the leaf program for one target.
-(def- driver-obj ((cc str) (dir str) (name str) (flags (list str))) -> str (!fs !exec)
-  (let ((src (cat dir "/leaves.c")) (obj (cat dir "/leaves_" name ".o")))
-    (write-file src (leaf-driver))
-    (run-ok (cat "compile leaf program for " name)
-      (append (cons cc flags) (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-c" src "-o" obj)))
-    obj))
+;; "struct offset name" for every field in clang's record layouts, and "struct sizeof N" for every struct, in lower case.
+;; Fields of nested structs are indented deeper and left out.
+(def- c-layouts ((lines (list str)) (name str) (out (map str bool))) -> (map str bool)
+  (if (null lines) out
+    (let* ((line (car lines)) (bar (s/index-of line " | ")) (off (if (< bar 0) "" (s/trim (sub line 0 bar))))
+           (what (if (< bar 0) "" (sub line (+ bar 3) (len line)))) (size (s/index-of what "[sizeof=")))
+      (cond
+        ((< bar 0) (c-layouts (cdr lines) name out))
+        ((= size 0) (c-layouts (cdr lines) name (put out (cat name " sizeof " (sub what 8 (s/index-of what ","))) t)))
+        ((not (s/starts-with what " ")) (c-layouts (cdr lines) (string-downcase (last-word what)) out))
+        ((and (s/starts-with what "  ") (not (s/starts-with what "   ")))
+         (c-layouts (cdr lines) name (put out (cat name " " off " " (last-word what)) t)))
+        (t (c-layouts (cdr lines) name out))))))
 
-;; Link one core leaf source to the leaf program and return the exit code of the run.
-(def- leaf-exit ((dir str) (target str) (opt str) (src str) (link (list str)) (run (list str))) -> i64 !exec
-  (let ((obj (cat dir "/leaf_under_test.o")) (bin (cat dir "/leaf_under_test.bin")))
-    (build-leaf target opt src obj)
+;; What follows the last space.
+(def- last-word ((text str)) -> str
+  (sub text (+ (s/last-index-of text " ") 1) (len text)))
+
+;; Check each layout macro of the emitted header against that set, and return how many there are.
+(def- match-layouts ((lines (list str)) (known (map str bool)) (n i64)) -> i64
+  (if (null lines) n
+    (let* ((words (s/split-str (car lines) " ")) (name (if (= (len words) 3) (nth 1 words) ""))
+           (off (s/index-of name "_OFF_")) (size (s/index-of name "_SIZEOF"))
+           (row (cond ((>= off 0) (cat (sub name 0 off) " " (nth 2 words) " " (sub name (+ off 5) (len name))))
+                      ((>= size 0) (cat (sub name 0 size) " sizeof " (nth 2 words)))
+                      (t ""))))
+      (cond ((equal row "") (match-layouts (cdr lines) known n))
+            ((has known row) (match-layouts (cdr lines) known (+ n 1)))
+            (t (error (cat "runtime_probe.als disagrees with am_runtime.h: " row)))))))
+
+;; The 12 structs that runtime_probe.als declares must have the compiler's layout. runtime_probe.aln reads the envelopes,
+;; the AOT table and the node index at literal offsets, which only the traces check.
+(def- check-layouts ((dir str)) -> i64 (!fs-ro !exec !io)
+  (let ((clang (sh/which "clang")))
+    (if (null clang)
+      (progn (print "[SKIP] Runtime struct layouts: clang not found") 1)
+      (let* ((dump (run-ok "C record layouts"
+                     (list clang "-std=c11" "-fsyntax-only" "-Iext/touch/core" "-Xclang" "-fdump-record-layouts"
+                           "ext/touch/core/am_runtime.c")))
+             (n (match-layouts (s/split-lines (read-file (cat dir "/probe_support.h"))) (c-layouts (s/split-lines dump) "" (map)) 0)))
+        (if (< n 200) (error (cat "only " (str n) " struct layout macros")) nil)
+        (print (cat "[PASS] " (str n) " struct sizes and field offsets of the observation program match am_runtime.h"))
+        0))))
+
+;; Link the core leaf source with its cases to the leaf program and return the exit code of the run.
+(def- leaf-exit ((dir str) (target str) (opt str) (source str) (link (list str)) (run (list str))) -> i64 (!fs !fs-ro !exec)
+  (let ((src (cat dir "/leaf_under_test.als")) (obj (cat dir "/leaf_under_test.o")) (bin (cat dir "/leaf_under_test.bin")))
+    (write-file src (cat source "\n" (read-file (cat (drivers) "/runtime_leaf_cases.als"))))
+    (build-leaf target opt src obj nil)
     (run-ok "link leaf program" (append link (list obj "-o" bin)))
     (at (sh/exec-timeout 90 nil (append run (list bin)) "") 0)))
 
 ;; Every planted leaf fault must fail in its own family.
 (def- check-leaf-faults ((dir str) (target str) (source str) (link (list str)) (run (list str)) (cases (list (tuple str i64 str str))))
-  -> i64 (!fs !exec !io)
+  -> i64 (!fs !fs-ro !exec !io)
   (if (null cases) 0
-    (let* ((case (car cases)) (src (cat dir "/mutant.aln"))
-           (_ (write-file src (plant source (at case 2) (at case 3) (at case 0))))
-           (rc (leaf-exit dir target "-O2" src link run)))
+    (let* ((case (car cases)) (rc (leaf-exit dir target "-O2" (plant source (at case 2) (at case 3) (at case 0)) link run)))
       (if (not (= rc (at case 1)))
         (error (cat "planted fault was not detected by leaf " (str (at case 1)) ", exit " (str rc) ": " (at case 0)))
         (progn
@@ -1614,43 +313,57 @@
 ;; Run every leaf family at both optimization levels, then the planted faults.
 (def- check-leaves ((dir str) (target str) (link (list str)) (run (list str)) (cases (list (tuple str i64 str str))))
   -> i64 (!fs !fs-ro !exec !io)
-  (let* ((path "lib/touch/am_core_leaf_s.aln")
-         (fast (leaf-exit dir target "-O2" path link run)) (small (leaf-exit dir target "-Os" path link run)))
+  (let* ((source (read-file "lib/touch/am_core_leaf_s.aln"))
+         (fast (leaf-exit dir target "-O2" source link run)) (small (leaf-exit dir target "-Os" source link run)))
     (if (not (= (+ fast small) 0))
-      (error (cat "core leaf differs from its C reference on " target ": leaf " (str fast) " at -O2, " (str small) " at -Os"))
+      (error (cat "core leaf differs from its pins on " target ": leaf " (str fast) " at -O2, " (str small) " at -Os"))
       (progn
-        (print (cat "[PASS] 11 runtime leaves matched their C references on " target " at -O2 and -Os"))
+        (print (cat "[PASS] 11 runtime leaves matched the pins of their C references on " target " at -O2 and -Os"))
         (if (null cases) nil
-          (print (cat "[PASS] " target " leaves detected " (str (check-leaf-faults dir target (read-file path) link run cases))
+          (print (cat "[PASS] " target " leaves detected " (str (check-leaf-faults dir target source link run cases))
                       " planted faults")))
         0))))
 
-;; Run the leaf program under Node on Wasm32 and under QEMU on AArch64.
+;; A linker that comes with clang, or one on PATH.
+(def- find-linker ((name str)) -> (? str) (!fs-ro !exec)
+  (let* ((clang (sh/which "clang")) (tool (if (null clang) nil (native/find-clang-tool clang name))))
+    (if (null tool) (sh/which name) tool)))
+
+;; Run the leaf program under Node on Wasm32 and under QEMU on AArch64. The Wasm stack starts at address 0, which its
+;; cases need. The AArch64 program enters main directly and calls Linux without a libc.
 (def- check-cross ((dir str)) -> i64 (!fs !fs-ro !exec !io)
-  (let* ((clang (sh/sys-which "clang")) (node (sh/sys-which "node")) (qemu (sh/find-qemu-aarch64))
-         (wld (if clang (native/find-clang-tool clang "wasm-ld") nil)) (ld (if clang (native/find-clang-tool clang "ld.lld") nil))
-         (free (list "-ffreestanding" "-fno-builtin" "-DAM_NO_HOST_ALLOC"))
+  (let* ((node (sh/which "node")) (qemu (sh/find-qemu-aarch64)) (wld (find-linker "wasm-ld")) (ld (find-linker "ld.lld"))
+         (wasm-flags (list "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc")) (a64 "aarch64-linux")
+         (memory (cat dir "/wasm_memory.o")) (process (cat dir "/a64_process.o"))
          (js (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
                   "process.exit(new WebAssembly.Instance(m, {}).exports.run());")))
-    (+ (if (or (null clang) (null wld) (null node))
-         (progn (print "[SKIP] Runtime leaves on Wasm32: clang, wasm-ld or node not found") 1)
-         (check-leaves dir "wasm32-none"
-           (list wld "--no-entry" "--gc-sections" "--stack-first" (driver-obj clang dir "wasm32" (cons "--target=wasm32" free)))
-           (list node "-e" js) (null-faults)))
-       (if (or (null clang) (null ld) (null qemu))
-         (progn (print "[SKIP] Runtime leaves on AArch64: clang, ld.lld or qemu-aarch64 not found") 1)
-         (check-leaves dir "aarch64-linux"
-           (list ld "-static" "--gc-sections" (driver-obj clang dir "aarch64" (cons "--target=aarch64-linux-gnu" free)))
-           (list qemu) nil)))))
+    (+ (if (or (null wld) (null node))
+         (progn (print "[SKIP] Runtime leaves on Wasm32: wasm-ld or node not found") 1)
+         (progn
+           (build-leaf "wasm32-none" "-Os" (cat (drivers) "/wasm/wasm_memory.als") memory (list "--allow-static-mut"))
+           (check-leaves dir "wasm32-none"
+             (list wld "--no-entry" "--gc-sections" "--fatal-warnings" "--stack-first" "--initial-memory=1048576"
+                   (build-driver "runtime_leaf_driver" "wasm" wasm-flags (cat dir "/leaves_wasm32.o")) memory)
+             (list node "-e" js) (null-faults))))
+       (if (or (null ld) (null qemu))
+         (progn (print "[SKIP] Runtime leaves on AArch64: ld.lld or qemu-aarch64 not found") 1)
+         (progn
+           (build-leaf a64 "-Os" (cat (drivers) "/native/a64_process.als") process (list "--allow-syscall"))
+           (check-leaves dir a64
+             (list ld "-static" "--gc-sections" "-e" "main"
+                   (build-driver "runtime_leaf_driver" "native" (list "--target" a64) (cat dir "/leaves_aarch64.o")) process)
+             (list qemu) nil))))))
 
 ;; Trace both runtime builds, then run the leaves on every target this host can execute.
 (def- run-suite ((cc str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
   (let* ((isolated (= (at (sh/exec-cmd (append (isolation) (list "/bin/true")) "") 0) 0))
-         (vm (check-build cc dir nil isolated)) (aot (check-build cc dir t isolated))
-         (host (check-leaves dir (native/dbm-host-alien-target)
-                 (list cc (driver-obj cc dir "host" (list "-DCASES_HOST"))) nil (leaf-faults)))
+         (host-target (native/dbm-host-alien-target)) (probe (probe-objs dir)) (layouts (check-layouts dir))
+         (vm (check-build cc dir nil isolated probe)) (aot (check-build cc dir t isolated probe))
+         (host (check-leaves dir host-target
+                 (list cc (build-driver "runtime_leaf_driver" "native" (list "--target" host-target) (cat dir "/leaves_host.o")))
+                 nil (leaf-faults)))
          (cross (check-cross dir)))
-    (print (if (> (+ vm aot host cross) 0) "[PASSED-WITH-SKIPS] test_runtime_leaf_s" "[PASS] test_runtime_leaf_s"))
+    (print (if (> (+ layouts vm aot host cross) 0) "[PASSED-WITH-SKIPS] test_runtime_leaf_s" "[PASS] test_runtime_leaf_s"))
     0))
 
 ;; Execute in a fresh directory, including when the consolidated runner is sharded.

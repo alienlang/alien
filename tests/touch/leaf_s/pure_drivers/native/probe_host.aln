@@ -1,0 +1,26 @@
+;;; What the drivers in this directory need from a native process: libc memory, exit and a line of diagnostics. In the
+;;; AArch64 programs, which link no libc, a64_process.als provides these functions.
+(module probe_host
+  (export alloc release pointer-bytes address-at report quit)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-exit "exit" ((status i32)) -> void)
+
+  ;; A block of n bytes with nothing after it, so a sanitizer sees any access past its end.
+  (def alloc ((n i64)) -> i64 !ffi
+    (let ((p (c-malloc n))) (if (= p 0) (error "out of memory") p)))
+  (def release ((p i64)) -> i64 !ffi (progn (c-free p) 0))
+
+  ;; Bytes of a C pointer.
+  (def pointer-bytes () -> i64 8)
+
+  ;; An address that ffi-write-i64 stored at p + at.
+  (def address-at ((p i64) (at i64)) -> i64 !ffi (ffi-read-i64-fx p at))
+
+  ;; Print the digest at `at`, which differs from its pin.
+  (def report ((what str) (k i64) (at i64)) -> i64 (!ffi !io)
+    (progn (print (cat what " " (str k) ": digest " (str (ffi-read-u64 at 0)))) 0))
+
+  ;; End the process.
+  (def quit ((status i64)) -> i64 !ffi (progn (c-exit status) status)))

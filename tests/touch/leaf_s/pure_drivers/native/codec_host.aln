@@ -1,0 +1,47 @@
+;;; Codec calls whose C types depend on the target: size_t arguments, 64-bit extremes and the effect parser, which only
+;;; hosts have. A size of -1 is SIZE_MAX.
+(module codec_host
+  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length has-effect-parser)
+
+  (extern-c c-decode "am_amev_decode_profile"
+    ((profile u32) (buf c-ptr) (n i64) (hdr c-ptr) (recs c-ptr) (max u32)) -> i32)
+  (extern-c c-effects "am_amef_parse_header" ((buf c-ptr) (n i64) (epoch c-ptr) (count c-ptr)) -> i32)
+  (extern-c c-replies "am_ammr_parse_header"
+    ((buf c-ptr) (n i64) (round c-ptr) (token c-ptr) (gen c-ptr) (count c-ptr)) -> i32)
+  (extern-c c-patch "am_ambp_parse_header"
+    ((buf c-ptr) (n i64) (flags c-ptr) (epoch c-ptr) (seq c-ptr) (count c-ptr)) -> i32)
+  (extern-c c-window "am_pw_list_window"
+    ((w c-ptr) (id u32) (list u32) (total u32) (first u32) (end u32) (item i32) (content i64) (origin i64)
+     (restore i64) (gen u32) (jump u32)) -> void)
+  (extern-c c-scroll-to "am_pw_scroll_to" ((w c-ptr) (id u32) (target i64) (jump u32)) -> void)
+  (extern-c c-event "am_codec_s_event"
+    ((w c-ptr) (wn i64) (r c-ptr) (rn i64) (profile i64) (text i64)) -> i64)
+
+  (extern-c c-route "am_deep_link_route_valid" ((s c-ptr) (n u32)) -> bool)
+  (extern-c c-name "am_ascii_id_valid" ((s c-ptr) (n u32) (max u32)) -> bool)
+  (extern-c c-nul "am_bytes_have_nul" ((s c-ptr) (n u32)) -> bool)
+
+  ;; Whether n bytes are a route, a name of at most `max` bytes, or hold a NUL.
+  (def route? ((s i64) (n i64)) -> bool !ffi (c-route s n))
+  (def name? ((s i64) (n i64) (max i64)) -> bool !ffi (c-name s n max))
+  (def nul? ((s i64) (n i64)) -> bool !ffi (c-nul s n))
+
+  (def decode ((profile i64) (buf i64) (n i64) (hdr i64) (recs i64) (max i64)) -> i64 !ffi
+    (c-decode profile buf n hdr recs max))
+  (def has-effect-parser () -> bool t)
+  (def parse-effects ((buf i64) (n i64) (epoch i64) (count i64)) -> i64 !ffi (c-effects buf n epoch count))
+  (def parse-replies ((buf i64) (n i64) (round i64) (token i64) (gen i64) (count i64)) -> i64 !ffi
+    (c-replies buf n round token gen count))
+  (def parse-patch ((buf i64) (n i64) (flags i64) (epoch i64) (seq i64) (count i64)) -> i64 !ffi
+    (c-patch buf n flags epoch seq count))
+
+  ;; Patch records 13 and 14, whose offsets are the 64-bit extremes.
+  (def wide-record ((w i64) (k i64)) -> i64 !ffi
+    (progn
+      (if (fx= k 13)
+        (c-window w 14 15 16 17 18 -19 -9223372036854775808 -1 9223372036854775807 20 21)
+        (c-scroll-to w 22 -9223372036854775808 23))
+      0))
+
+  ;; Decode a record whose length is the lowest 64-bit integer.
+  (def lowest-length ((w i64) (r i64)) -> i64 !ffi (c-event w -9223372036854775808 r 64 2 7)))

@@ -1,582 +1,16 @@
 #!/usr/bin/env alien-run
-;;; Audit am_codec_leaf_s on 8 targets (ABI, --emit-header parity, verifiers), then compare the linked leaves with a
-;;; C11 transliteration of the replaced decoder and byte grammars, plus patch and header fixtures. No git history is needed.
+;;; Audit am_codec_leaf_s on 8 targets (ABI, --emit-header parity, verifiers), then run am_codec.c with the linked leaves
+;;; against pinned digests of the replaced decoder and byte grammars, plus spelled out patch and header bytes. The
+;;; programs under pure_drivers/ are Alien on every target, and no git history is needed.
 (import ml.cabi_harness :as ch)
 (import sh)
 (import str :as s)
 (import leaf_obj_audit :as oa)
 
-;; C11 transliteration of the replaced byte grammars: the byte-level half of the reference oracle.
-(def- oracle-bytes () -> str
-  (cat "#include \"am_runtime.h\"\n"
-       "bool ref_id(const uint8_t *s, uint32_t len, uint32_t max_len) {\n"
-       "    if (s == NULL || len == 0U || len > max_len) return false;\n"
-       "    for (uint32_t i = 0; i < len; ++i) {\n"
-       "        uint8_t c = s[i];\n"
-       "        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))\n"
-       "            return false;\n"
-       "    }\n"
-       "    return true;\n"
-       "}\n"
-       "bool ref_nul(const uint8_t *s, uint32_t len) {\n"
-       "    for (uint32_t i = 0; s != NULL && i < len; ++i) if (s[i] == 0U) return true;\n"
-       "    return false;\n"
-       "}\n"
-       "bool ref_route(const uint8_t *s, uint32_t len) {\n"
-       "    if (s == NULL || len == 0U || len > 2048U || s[0] != '/') return false;\n"
-       "    uint32_t start = 1U;\n"
-       "    for (uint32_t i = 1U; i < len; ++i) {\n"
-       "        uint8_t c = s[i];\n"
-       "        if (c == '/') {\n"
-       "            if (i == start) return false;\n"
-       "            start = i + 1U;\n"
-       "        } else if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||\n"
-       "                     c == '_' || c == '-')) return false;\n"
-       "    }\n"
-       "    return len == 1U || start != len;\n"
-       "}\n"
-       "int ref_effect(const uint8_t *s, uint32_t len) {\n"
-       "    if (s == NULL || len == 0U) return AM_ERR_INVALID;\n"
-       "    uint32_t lf = 0;\n"
-       "    while (lf < len && s[lf] != '\\n') ++lf;\n"
-       "    if (lf == len || !ref_id(s, lf, AM_NATIVE_EFF_SVC_MAX)) return AM_ERR_INVALID;\n"
-       "    const uint8_t *body = s + lf + 1U;\n"
-       "    uint32_t n = len - lf - 1U;\n"
-       "    if (n > AM_NATIVE_EFF_BODY_MAX || ref_nul(body, n)) return AM_ERR_INVALID;\n"
-       "    return am_utf8_valid(body, n) ? AM_OK : AM_ERR_UTF8;\n"
-       "}\n"))
+;; Where the drivers and their support leaves live.
+(def- drivers () -> str "tests/touch/leaf_s/pure_drivers")
 
-;; The replaced per-record admission switch, including status precedence.
-(def- oracle-record () -> str
-  (cat "#define Q4(v) ((v) >= AM_Q4_COORD_MIN && (v) <= AM_Q4_COORD_MAX)\n"
-       "#define NN(v) ((v) >= 0 && (v) <= AM_Q4_COORD_MAX)\n"
-       "#define SEQ (r->aux_seq >= 1U && r->aux_seq < AM_ROLLOVER_LIMIT)\n"
-       "#define PHASE (r->arg4_u <= (uint32_t)AM_GEST_PHASE_CANCEL)\n"
-       "#define REST0 (r->arg4_u == 0U && r->str_len == 0U)\n"
-       "static int ref_record(uint32_t profile, const AmEvRec *r) {\n"
-       "    uint8_t k = r->kind;\n"
-       "    if (!am_profile_event_admitted(profile, k) || !am_i_mob_in_range(r->arg0)) return AM_ERR_INVALID;\n"
-       "    if (r->str_len != 0U && k != AM_EV_TEXT_CHANGE && k != AM_EV_EFFECT_RESULT && k != AM_EV_DEEP_LINK &&\n"
-       "        k != AM_EV_NATIVE_EVENT) return AM_ERR_INVALID;\n"
-       "    if (!am_utf8_valid(r->str, r->str_len)) return AM_ERR_UTF8;\n"
-       "    if (k != AM_EV_SCROLL && k != AM_EV_VIEWPORT && k != AM_EV_INSETS && r->aux_seq != 0U)\n"
-       "        return AM_ERR_INVALID;\n"
-       "    bool bound = r->target_node_id != 0U && r->handler_id != 0U;\n"
-       "    bool global = r->target_node_id == 0U && r->handler_id == 0U;\n"
-       "    bool strict = profile != AM_PROFILE_LEGACY_V1, ok = true;\n"
-       "    int64_t x = r->arg0, y = r->arg2;\n"
-       "    switch (k) {\n"
-       "    case AM_EV_VIEWPORT:\n"
-       "        ok = global && x >= AM_SCALE_Q4_MIN && x <= AM_SCALE_Q4_MAX && NN(r->arg1) && NN(r->arg2) &&\n"
-       "             NN(r->arg3) && NN(r->arg4) && SEQ;\n"
-       "        break;\n"
-       "    case AM_EV_SCROLL:\n"
-       "        ok = x >= 0 && x <= (int64_t)AM_MAX_LAZY_TOTAL * (int64_t)AM_LAZY_ITEM_H_MAX &&\n"
-       "             r->arg1 >= 0 && Q4(y);\n"
-       "        break;\n"
-       "    case AM_EV_TOGGLE: ok = r->arg1 == 0 || r->arg1 == 1; break;\n"
-       "    case AM_EV_PINCH: ok = bound && x >= 16 && x <= 4096 && Q4(r->arg1) && Q4(y) && PHASE; break;\n"
-       "    case AM_EV_PAN: ok = bound && Q4(x) && Q4(y) && PHASE; break;\n"
-       "    case AM_EV_DOUBLE_TAP: ok = bound && Q4(x) && Q4(y) && r->arg1_u == 0U && r->arg4_u == 0U; break;\n"
-       "    case AM_EV_NATIVE_EVENT:\n"
-       "        ok = bound && x >= INT32_MIN && x <= INT32_MAX && r->arg4_u == 0U &&\n"
-       "             r->str_len <= AM_NATIVE_EVENT_STR_MAX && !ref_nul(r->str, r->str_len);\n"
-       "        break;\n"
-       "    case AM_EV_LIFECYCLE:\n"
-       "        ok = global && x >= AM_LIFECYCLE_FOREGROUND && x <= AM_LIFECYCLE_THEME_DARK && r->arg1_u == 0U &&\n"
-       "             y == 0 && REST0;\n"
-       "        break;\n"
-       "    case AM_EV_LONG_PRESS: ok = !strict || (bound && x == 0 && r->arg1_u == 0U && y == 0 && REST0); break;\n"
-       "    case AM_EV_NAV_POP:\n"
-       "        ok = !strict || (global && x == 0 && y == 0 && REST0 && r->arg1 >= 0 &&\n"
-       "                         r->arg1 < (int32_t)AM_MAX_PRESENT_DEPTH);\n"
-       "        break;\n"
-       "    case AM_EV_TIMER: case AM_EV_EFFECT_RESULT: ok = !strict || global; break;\n"
-       "    case AM_EV_SWIPE: {\n"
-       "        if (!bound || r->arg1 < 1 || r->arg1 > 4 || !Q4(x) || !Q4(y) || r->arg4_u < 1U || r->arg4_u > 500U ||\n"
-       "            r->str_len != 0U) return AM_ERR_INVALID;\n"
-       "        int64_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;\n"
-       "        int64_t hi = ax > ay ? ax : ay, lo = ax < ay ? ax : ay;\n"
-       "        ok = hi >= 768 && hi >= 2 * lo &&\n"
-       "             (r->arg1 == 1 ? ax >= ay && x < 0 : r->arg1 == 2 ? ax >= ay && x > 0 :\n"
-       "              r->arg1 == 3 ? ay >= ax && y < 0 : ay >= ax && y > 0);\n"
-       "        break;\n"
-       "    }\n"
-       "    case AM_EV_REFRESH:\n"
-       "        ok = bound && x >= 1024 && x <= AM_Q4_COORD_MAX && r->arg1 == 0 && y == 0 && REST0;\n"
-       "        break;\n"
-       "    case AM_EV_INSETS:\n"
-       "        ok = global && x == 0 && NN(r->arg1) && NN(r->arg2) && NN(r->arg3) && REST0 && SEQ;\n"
-       "        break;\n"
-       "    case AM_EV_DEEP_LINK:\n"
-       "        ok = global && x == 0 && r->arg1_u == 0U && y == 0 && r->arg4_u == 0U &&\n"
-       "             ref_route(r->str, r->str_len);\n"
-       "        break;\n"
-       "    default: break;\n"
-       "    }\n"
-       "    return ok ? AM_OK : AM_ERR_INVALID;\n"
-       "}\n"))
-
-;; The replaced framing loop, kept so partial header and record writes are compared byte for byte.
-(def- oracle-decode () -> str
-  (cat "int ref_decode(uint32_t profile, const uint8_t *buf, size_t len, AmEvHdr *hdr, AmEvRec *recs,\n"
-       "               uint32_t max_recs) {\n"
-       "    if (!am_profile_valid(profile) || buf == NULL || hdr == NULL || len < AM_AMEV_HDR_SIZE ||\n"
-       "        len > AM_EVENT_BUF_MAX_BYTES || am_rd_u32(buf) != AM_MAGIC_AMEV ||\n"
-       "        am_rd_u16(buf + 4) != AM_PROTO_VERSION) return AM_ERR_INVALID;\n"
-       "    uint16_t flags = am_rd_u16(buf + 6);\n"
-       "    if ((flags & (uint16_t)~(AM_EV_FLAG_REQUEST_RESET | AM_EV_FLAG_QUARANTINE_ASYNC)) != 0U)\n"
-       "        return AM_ERR_INVALID;\n"
-       "    hdr->flags = flags;\n"
-       "    hdr->view_epoch = am_rd_u32(buf + 8);\n"
-       "    hdr->last_applied_frame_seq = am_rd_u32(buf + 12);\n"
-       "    hdr->event_count = am_rd_u32(buf + 16);\n"
-       "    uint32_t count = hdr->event_count;\n"
-       "    if (count > AM_MAX_EVENTS_PER_BATCH || count > max_recs || (count != 0U && recs == NULL) ||\n"
-       "        count > (len - AM_AMEV_HDR_SIZE) / AM_AMEV_REC_HDR_SIZE) return AM_ERR_INVALID;\n"
-       "    size_t pos = AM_AMEV_HDR_SIZE;\n"
-       "    for (uint32_t i = 0; i < count; ++i) {\n"
-       "        if (len - pos < AM_AMEV_REC_HDR_SIZE) return AM_ERR_INVALID;\n"
-       "        const uint8_t *p = buf + pos;\n"
-       "        AmEvRec *r = &recs[i];\n"
-       "        r->kind = p[0];\n"
-       "        if (p[1] != 0U) return AM_ERR_INVALID;\n"
-       "        r->str_len = am_rd_u16(p + 2);\n"
-       "        r->target_node_id = am_rd_u32(p + 4);\n"
-       "        r->handler_id = am_rd_u32(p + 8);\n"
-       "        r->timestamp_ms = am_rd_u32(p + 12);\n"
-       "        r->arg0 = am_rd_i64(p + 16);\n"
-       "        r->arg1_u = am_rd_u32(p + 24);\n"
-       "        r->arg1 = am_u32_to_i32(r->arg1_u);\n"
-       "        r->arg2 = am_rd_i32(p + 28);\n"
-       "        r->arg3_u = am_rd_u32(p + 32);\n"
-       "        r->arg3 = am_u32_to_i32(r->arg3_u);\n"
-       "        r->arg4_u = am_rd_u32(p + 36);\n"
-       "        r->arg4 = am_u32_to_i32(r->arg4_u);\n"
-       "        r->aux_seq = am_rd_u32(p + 40);\n"
-       "        pos += AM_AMEV_REC_HDR_SIZE;\n"
-       "        if (len - pos < (size_t)r->str_len) return AM_ERR_INVALID;\n"
-       "        r->str = buf + pos;\n"
-       "        pos += r->str_len;\n"
-       "        int rc = ref_record(profile, r);\n"
-       "        if (rc != AM_OK) return rc;\n"
-       "    }\n"
-       "    return pos == len ? AM_OK : AM_ERR_INVALID;\n"
-       "}\n"))
-
-;; Minimal C ABI fixture: compare status and all output bytes, even on partial decode failure.
-(def- fixture-prefix () -> str
-  (cat "#include \"am_runtime.h\"\n"
-       "int ref_decode(uint32_t, const uint8_t *, size_t, AmEvHdr *, AmEvRec *, uint32_t);\n"
-       "bool ref_route(const uint8_t *, uint32_t);\n"
-       "bool ref_id(const uint8_t *, uint32_t, uint32_t);\n"
-       "bool ref_nul(const uint8_t *, uint32_t);\n"
-       "int ref_effect(const uint8_t *, uint32_t);\n"
-       "int64_t am_codec_s_event(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t);\n"
-       "int64_t am_codec_s_scan(const uint8_t *, int64_t, int64_t, int64_t);\n"
-       "int64_t am_codec_t_seed(uint8_t *, int64_t, int64_t);\n"
-       "int64_t am_codec_t_pw(uint8_t *, int64_t, int64_t);\n"
-       "int64_t am_codec_t_packet(uint8_t *, int64_t, int64_t);\n"
-       "enum { FIXED = AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE, MISMATCH = 42 };\n"
-       "static uint8_t wire[FIXED + UINT16_MAX + 1];\n"
-       "static int same(uint32_t profile, const uint8_t *w, size_t len, uint32_t capacity) {\n"
-       "    AmEvHdr ha, hb;\n"
-       "    AmEvRec ra[2], rb[2];\n"
-       "    am_memset(&ha, 0xa5, sizeof ha);\n"
-       "    am_memset(&hb, 0xa5, sizeof hb);\n"
-       "    am_memset(ra, 0xa5, sizeof ra);\n"
-       "    am_memset(rb, 0xa5, sizeof rb);\n"
-       "    int a = am_amev_decode_profile(profile, w, len, &ha, capacity ? ra : NULL, capacity);\n"
-       "    int b = ref_decode(profile, w, len, &hb, capacity ? rb : NULL, capacity);\n"
-       "    return a == b && !am_memcmp(&ha, &hb, sizeof ha) && !am_memcmp(ra, rb, sizeof ra);\n"
-       "}\n"
-       "static uint32_t seed(uint8_t kind) { return (uint32_t)am_codec_t_seed(wire, sizeof wire, kind); }\n"))
-
-;; Exercise each field at the shared wire boundaries, not just randomly rejected packets.
-(def- fixture-events () -> str
-  (cat "static int fields(void) {\n"
-       "    static const int64_t edges[] = {\n"
-       "        INT64_MIN, INT64_MAX, -(1LL << 58) - 1, -(1LL << 58), (1LL << 58) - 1, 1LL << 58,\n"
-       "        -2147483649LL, -2147483648LL, -2147483647LL, 2147483646, 2147483647, 2147483648LL,\n"
-       "        -536870913, -536870912, -536870911, 536870910, 536870911, 536870912,\n"
-       "        -769, -768, -767, -385, -384, -383, -1, 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17,\n"
-       "        127, 128, 129, 383, 384, 385, 499, 500, 501, 767, 768, 769, 1023, 1024, 1025,\n"
-       "        4095, 4096, 4097, 1099511627775LL, 1099511627776LL, 1099511627777LL,\n"
-       "        4294967038LL, 4294967039LL, 4294967040LL, 4294967041LL, 4294967295LL\n"
-       "    };\n"
-       "    uint8_t *r = wire + AM_AMEV_HDR_SIZE;\n"
-       "    for (uint32_t profile = 0; profile <= 3; ++profile) {\n"
-       "        for (uint32_t kind = 0; kind <= UINT8_MAX; ++kind) {\n"
-       "            uint32_t n = seed((uint8_t)kind);\n"
-       "            if (!same(profile, wire, n, 2)) return MISMATCH;\n"
-       "            if (kind > AM_EV_LIFECYCLE) continue;\n"
-       "            for (uint32_t cut = 0; cut < n; ++cut)\n"
-       "                if (!same(profile, wire, cut, 2)) return MISMATCH;\n"
-       "            if (!same(profile, wire, n + 1, 2) || !same(profile, wire, n, 0)) return MISMATCH;\n"
-       "            for (size_t j = 0; j < sizeof edges / sizeof edges[0]; ++j) {\n"
-       "                for (uint32_t off = 4; off <= 40; off += off == 16 ? 8 : 4) {\n"
-       "                    seed((uint8_t)kind);\n"
-       "                    if (off == 16) am_wr_u64(r + off, (uint64_t)edges[j]);\n"
-       "                    else am_wr_u32(r + off, (uint32_t)edges[j]);\n"
-       "                    if (!same(profile, wire, n, 2)) return MISMATCH;\n"
-       "                }\n"
-       "            }\n"
-       "        }\n"
-       "    }\n"
-       "    static const int32_t xy[] = {-769, -768, -767, -385, -384, -383, 0, 383, 384, 385, 767, 768, 769};\n"
-       "    for (size_t x = 0; x < sizeof xy / sizeof xy[0]; ++x) {\n"
-       "        for (size_t y = 0; y < sizeof xy / sizeof xy[0]; ++y) {\n"
-       "            seed(AM_EV_SWIPE);\n"
-       "            am_wr_u64(r + 16, (uint64_t)(int64_t)xy[x]);\n"
-       "            am_wr_u32(r + 28, (uint32_t)xy[y]);\n"
-       "            for (uint32_t dir = 0; dir <= 5; ++dir) {\n"
-       "                am_wr_u32(r + 24, dir);\n"
-       "                if (!same(AM_PROFILE_UI_V1, wire, FIXED, 2)) return MISMATCH;\n"
-       "            }\n"
-       "        }\n"
-       "    }\n"
-       "    seed(AM_EV_SWIPE);\n"
-       "    am_wr_u64(r + 16, 0);\n"
-       "    am_wr_u32(r + 24, 4);\n"
-       "    am_wr_u32(r + 28, UINT32_C(536870912));\n"
-       "    if (!same(AM_PROFILE_UI_V1, wire, FIXED, 2)) return MISMATCH;\n"
-       "    return 0;\n"
-       "}\n"))
-
-;; Exhaust byte classes at multiple positions, then exercise length limits, UTF-8 and NUL precedence.
-(def- fixture-strings () -> str
-  (cat "static int bytes(void) {\n"
-       "    if (am_deep_link_route_valid(NULL, UINT32_MAX) || am_ascii_id_valid(NULL, 1, 1) ||\n"
-       "        am_bytes_have_nul(NULL, UINT32_MAX)) return MISMATCH;\n"
-       "    for (uint32_t i = 0; i <= UINT8_MAX; ++i) {\n"
-       "        for (uint32_t j = 0; j <= UINT8_MAX; ++j) {\n"
-       "            uint8_t k[] = {'/', (uint8_t)i, (uint8_t)j};\n"
-       "            for (uint32_t n = 0; n <= sizeof k; ++n) {\n"
-       "                if (am_deep_link_route_valid(k, n) != ref_route(k, n) ||\n"
-       "                    am_ascii_id_valid(k + 1, n ? n - 1 : 0, 2) != ref_id(k + 1, n ? n - 1 : 0, 2) ||\n"
-       "                    am_bytes_have_nul(k, n) != ref_nul(k, n)) return MISMATCH;\n"
-       "            }\n"
-       "            uint8_t e[] = {(uint8_t)i, '\\n', (uint8_t)j};\n"
-       "            if (am_eff_native_validate_payload(e, sizeof e) != ref_effect(e, sizeof e)) return MISMATCH;\n"
-       "        }\n"
-       "    }\n"
-       "    for (uint32_t kind = AM_EV_DEEP_LINK; kind <= AM_EV_NATIVE_EVENT; kind += 4) {\n"
-       "        seed((uint8_t)kind);\n"
-       "        am_memset(wire + FIXED, 'x', 4097);\n"
-       "        if (kind == AM_EV_DEEP_LINK) wire[FIXED] = '/';\n"
-       "        for (uint32_t n = 0; n <= 4097; ++n) {\n"
-       "            am_wr_u16(wire + AM_AMEV_HDR_SIZE + 2, (uint16_t)n);\n"
-       "            uint8_t *z = wire + FIXED + n - (n != 0U), last = *z;\n"
-       "            if (!same(AM_PROFILE_UI_V1, wire, FIXED + n, 2)) return MISMATCH;\n"
-       "            *z = 0;\n"
-       "            if (!same(AM_PROFILE_UI_V1, wire, FIXED + n, 2)) return MISMATCH;\n"
-       "            *z = last;\n"
-       "        }\n"
-       "        for (uint32_t b = 0; b <= UINT8_MAX; ++b) {\n"
-       "            wire[FIXED + 1] = (uint8_t)b;\n"
-       "            am_wr_u16(wire + AM_AMEV_HDR_SIZE + 2, 2);\n"
-       "            if (!same(AM_PROFILE_UI_V1, wire, FIXED + 2, 2)) return MISMATCH;\n"
-       "        }\n"
-       "    }\n"
-       "    am_memset(wire, 'a', sizeof wire);\n"
-       "    wire[AM_NATIVE_EFF_SVC_MAX] = '\\n';\n"
-       "    for (uint32_t n = 0; n <= AM_NATIVE_EFF_SVC_MAX + AM_NATIVE_EFF_BODY_MAX + 2; ++n) {\n"
-       "        if (am_eff_native_validate_payload(wire, n) != ref_effect(wire, n)) return MISMATCH;\n"
-       "    }\n"
-       "    wire[AM_NATIVE_EFF_SVC_MAX] = 'a';\n"
-       "    wire[AM_NATIVE_EFF_SVC_MAX + 1] = '\\n';\n"
-       "    size_t over = AM_NATIVE_EFF_SVC_MAX + 3;\n"
-       "    if (am_eff_native_validate_payload(wire, over) != ref_effect(wire, over)) return MISMATCH;\n"
-       "    return 0;\n"
-       "}\n"))
-
-;; Text and record faults together, across two records: bad UTF-8 wins, then the first bad record stops the batch.
-(def- fixture-packets () -> str
-  (cat "static int packets(void) {\n"
-       "    for (uint32_t k = 0; k < 3012; ++k) {\n"
-       "        int64_t n = am_codec_t_packet(wire, sizeof wire, k);\n"
-       "        if (!same(k / 20 % 3, wire, (size_t)n, 2)) return MISMATCH;\n"
-       "    }\n"
-       "    return 0;\n"
-       "}\n"))
-
-;; The decoder never passes these shapes, so call the leaf directly: null and short spans are invalid, and the text is
-;; left to the caller, since this NATIVE_EVENT holds only NULs.
-(def- fixture-guards () -> str
-  (cat "static int guards(void) {\n"
-       "    AmEvRec e, keep;\n"
-       "    uint8_t *r = (uint8_t *)&e;\n"
-       "    const uint8_t *w = wire + AM_AMEV_HDR_SIZE;\n"
-       "    seed(AM_EV_NATIVE_EVENT);\n"
-       "    am_wr_u16(wire + AM_AMEV_HDR_SIZE + 2, 3);\n"
-       "    am_memset(&e, 0xa5, sizeof e);\n"
-       "    keep = e;\n"
-       "    if (am_codec_s_event(w, 43, r, 64, 2, 7) != 65536 || am_codec_s_event(w, 47, r, 63, 2, 7) != 65536 ||\n"
-       "        am_codec_s_event(NULL, 47, r, 64, 2, 7) != 65536 || am_codec_s_event(w, 47, NULL, 64, 2, 7) != 65536 ||\n"
-       "        am_codec_s_event(w, INT64_MIN, r, 64, 2, 7) != 65536 || am_memcmp(&e, &keep, sizeof e)) return MISMATCH;\n"
-       "    if (am_codec_s_event(w, 46, r, 64, 2, 7) != 65536 || e.str != keep.str) return MISMATCH;\n"
-       "    if (am_codec_s_event(w, 47, r, 64, 2, 7) != 3 || (uintptr_t)e.str != 7U) return MISMATCH;\n"
-       "    wire[AM_AMEV_HDR_SIZE + 40] = 1;\n"
-       "    if (am_codec_s_event(w, 47, r, 64, 2, 7) != 65539) return MISMATCH;\n"
-       "    return am_codec_s_scan((const uint8_t *)\"a\", 1, 1, 3) == 0 ? 0 : MISMATCH;\n"
-       "}\n"))
-
-;; Every patch record against its field-by-field Alien-S wire form, across capacities and writer states.
-(def- fixture-writers () -> str
-  (cat "static const uint8_t pw_s[] = \"hello\\0world-\\xff\";\n"
-       "static void pw_op(AmPw *w, int k, const uint8_t *s) {\n"
-       "    switch (k) {\n"
-       "    case 1: am_pw_create(w, 0x11223344, 0xab); break;\n"
-       "    case 2: am_pw_set_root(w, 0xdeadbeef); break;\n"
-       "    case 3: am_pw_present_begin(w, 7, 999); break;\n"
-       "    case 4: am_pw_remove_child(w, 1, UINT32_MAX); break;\n"
-       "    case 5: am_pw_destroy(w, 42); break;\n"
-       "    case 6: am_pw_move_child(w, 3, 4, 0x80000000U); break;\n"
-       "    case 7: am_pw_insert_child(w, 5, 6, 7); break;\n"
-       "    case 8: am_pw_set_i32(w, 9, 0xbeef, INT32_MIN); break;\n"
-       "    case 9: am_pw_set_str(w, 10, 0x1234, s, 13); break;\n"
-       "    case 10: am_pw_unset(w, 11, 0xffff); break;\n"
-       "    case 11: am_pw_bind(w, 12, 0x7f, 0x89abcdefU); break;\n"
-       "    case 12: am_pw_frame(w, 13, -1, INT32_MIN, INT32_MAX, 0x1234567); break;\n"
-       "    case 13: am_pw_list_window(w, 14, 15, 16, 17, 18, -19, INT64_MIN, -1, INT64_MAX, 20, 21); break;\n"
-       "    case 14: am_pw_scroll_to(w, 22, INT64_MIN, 23); break;\n"
-       "    case 15: am_pw_scroll_restore(w, 24, -1234567890123LL, 25); break;\n"
-       "    default: am_pw_present_entry(w, 26, 27, 3, s, 13); break;\n"
-       "    }\n"
-       "}\n"
-       "static int writers(void) {\n"
-       "    uint8_t want[512], got[512], blank[512];\n"
-       "    am_memset(blank, 0xa5, sizeof blank);\n"
-       "    for (int k = 1; k <= 16; ++k) {\n"
-       "        am_memset(want, 0xa5, sizeof want);\n"
-       "        uint32_t n = (uint32_t)am_codec_t_pw(want + 20, sizeof want - 20, k), is_op = k < 16;\n"
-       "        for (uint32_t cap = 0; cap < 180; ++cap) for (int trial = 0; trial < 6; ++trial) {\n"
-       "            am_memset(got, 0xa5, sizeof got);\n"
-       "            AmPw w; am_pw_begin(&w, got, cap, trial == 1 || trial == 3);\n"
-       "            if (trial == 2) w.ops = 65536;\n"
-       "            if (trial == 3) w.ops = 0xffffff00U, w.len = UINT32_MAX - 1;\n"
-       "            if (trial == 4) w.overflow = true;\n"
-       "            pw_op(&w, k, trial == 5 ? NULL : pw_s);\n"
-       "            bool fits = trial != 1 && trial != 3 && trial != 4 && 20 + n <= cap &&\n"
-       "                        !(trial == 2 && is_op) && !(trial == 5 && (k == 9 || k == 16));\n"
-       "            if (am_memcmp(got, fits ? want : blank, sizeof got)) return MISMATCH;\n"
-       "            if (trial == 0 && (w.len != (fits ? 20 + n : 20) || w.ops != (fits ? is_op : 0) || w.overflow != !fits)) return MISMATCH;\n"
-       "            if (trial == 1 && (w.len != 20 + n || w.ops != is_op || w.overflow != (20 + n > cap))) return MISMATCH;\n"
-       "            if (trial == 2 && (w.ops != 65536 || w.len != (fits ? 20 + n : 20))) return MISMATCH;\n"
-       "            if (trial == 3 && (w.len != UINT32_MAX || w.ops != 0xffffff00U + is_op || !w.overflow)) return MISMATCH;\n"
-       "            if (trial == 4 && (w.len != 20 || w.ops != 0)) return MISMATCH;\n"
-       "            if (trial == 5 && (k == 9 || k == 16) && (w.len != 20 || !w.overflow)) return MISMATCH;\n"
-       "        }\n"
-       "    }\n"
-       "    /* A corrupt length past cap used to wrap the unsigned room check and write out of bounds. */\n"
-       "    AmPw w; am_pw_begin(&w, got, 32, false); w.len = 100; am_pw_create(&w, 1, 2);\n"
-       "    if (!w.overflow || w.len != 100) return MISMATCH;\n"
-       "    am_pw_present_entry(NULL, 1, 2, 3, pw_s, 3); am_pw_set_str(NULL, 1, 2, pw_s, 3);\n"
-       "    /* Every record in one packet, at the exact size and one byte short, plus the header. */\n"
-       "    am_memset(want, 0xa5, sizeof want);\n"
-       "    uint32_t at = 20;\n"
-       "    for (int k = 1; k <= 16; ++k) at += (uint32_t)am_codec_t_pw(want + at, sizeof want - at, k);\n"
-       "    for (uint32_t cap = at - 1; cap <= at; ++cap) {\n"
-       "        am_memset(got, 0xa5, sizeof got); am_pw_begin(&w, got, cap, false);\n"
-       "        for (int k = 1; k <= 16; ++k) pw_op(&w, k, pw_s);\n"
-       "        am_pw_finish(&w, 1, 0x11223344, 0x55667788);\n"
-       "        if (cap == at && (w.overflow || w.len != at || w.ops != 15 || am_rd_u32(got) != AM_MAGIC_AMBP ||\n"
-       "                          am_rd_u16(got + 4) != 1 || am_rd_u16(got + 6) != 1 || am_rd_u32(got + 8) != 0x11223344U ||\n"
-       "                          am_rd_u32(got + 12) != 0x55667788U || am_rd_u32(got + 16) != 15 ||\n"
-       "                          am_memcmp(got + 20, want + 20, sizeof got - 20))) return MISMATCH;\n"
-       "        if (cap < at && !w.overflow) return MISMATCH;\n"
-       "    }\n"
-       "    return 0;\n"
-       "}\n"))
-
-;; Isolate counting limits, corrupt buffers and begin/finish guards from record packing.
-(def- fixture-writer-guards () -> str
-  (cat "static int writer_guards(void) {\n"
-       "    uint8_t buf[64], blank[64];\n"
-       "    AmPw w;\n"
-       "    am_memset(buf, 0xa5, sizeof buf); am_memset(blank, 0xa5, sizeof blank);\n"
-       "    am_pw_begin(&w, buf, AM_AMBP_HDR_SIZE - 1, false);\n"
-       "    am_pw_finish(&w, 0, 1, 2);\n"
-       "    if (!w.overflow || w.len != AM_AMBP_HDR_SIZE || w.ops || am_memcmp(buf, blank, sizeof buf)) return MISMATCH;\n"
-       "    am_pw_begin(&w, NULL, sizeof buf, false);\n"
-       "    if (!w.overflow) return MISMATCH;\n"
-       "    /* Zero offset lets the fixture observe state changes before any store through a null pointer. */\n"
-       "    w.len = 0; w.overflow = false;\n"
-       "    am_pw_create(&w, 1, 2);\n"
-       "    if (!w.overflow || w.len || w.ops) return MISMATCH;\n"
-       "    am_pw_begin(&w, NULL, sizeof buf, true);\n"
-       "    am_pw_create(&w, 1, 2);\n"
-       "    if (w.overflow || w.len != AM_AMBP_HDR_SIZE + 6 || w.ops != 1) return MISMATCH;\n"
-       "    const uint32_t limits[] = {65536, UINT32_MAX};\n"
-       "    for (unsigned i = 0; i < sizeof limits / sizeof *limits; ++i) {\n"
-       "        am_pw_begin(&w, buf, sizeof buf, true); w.ops = limits[i];\n"
-       "        am_pw_create(&w, 1, 2);\n"
-       "        if (!w.overflow || w.len != AM_AMBP_HDR_SIZE + 6 || w.ops != (i ? UINT32_MAX : 65537)) return MISMATCH;\n"
-       "    }\n"
-       "    am_pw_begin(&w, buf, sizeof buf, true);\n"
-       "    am_pw_finish(&w, 0, 1, 2);\n"
-       "    if (w.overflow || am_memcmp(buf, blank, sizeof buf)) return MISMATCH;\n"
-       "    am_pw_set_str(&w, 1, 2, NULL, 1);\n"
-       "    if (!w.overflow || w.len != AM_AMBP_HDR_SIZE || w.ops) return MISMATCH;\n"
-       "    am_pw_begin(&w, buf, sizeof buf, true);\n"
-       "    am_pw_present_entry(&w, 1, 2, 3, NULL, 1);\n"
-       "    if (!w.overflow || w.len != AM_AMBP_HDR_SIZE || w.ops) return MISMATCH;\n"
-       "    return 0;\n"
-       "}\n"))
-
-;; Check both variable-width records at zero and the full u16 length, with exact and short capacity.
-(def- fixture-writer-payloads () -> str
-  (cat "static int writer_payloads(void) {\n"
-       "    static uint8_t buf[AM_AMBP_HDR_SIZE + 11 + UINT16_MAX + 1], payload[UINT16_MAX];\n"
-       "    for (uint32_t i = 0; i < sizeof payload; ++i) payload[i] = (uint8_t)(i * 17U + 5U);\n"
-       "    for (unsigned entry = 0; entry < 2; ++entry) {\n"
-       "        static const uint8_t str[] = {AM_BP_SET_PROP_STR, 1, 0, 0, 0, 2, 0};\n"
-       "        static const uint8_t present[] = {1, 0, 0, 0, 2, 0, 0, 0, 3};\n"
-       "        uint32_t prefix = entry ? sizeof present : sizeof str;\n"
-       "        for (unsigned full = 0; full < 2; ++full) {\n"
-       "            uint16_t n = full ? UINT16_MAX : 0;\n"
-       "            uint32_t used = AM_AMBP_HDR_SIZE + prefix + 2 + n;\n"
-       "            for (unsigned short_by = 0; short_by < 2; ++short_by) {\n"
-       "                AmPw w; am_memset(buf, 0xa5, sizeof buf);\n"
-       "                am_pw_begin(&w, buf, used - short_by, false);\n"
-       "                if (entry) am_pw_present_entry(&w, 1, 2, 3, full ? payload : NULL, n);\n"
-       "                else am_pw_set_str(&w, 1, 2, full ? payload : NULL, n);\n"
-       "                uint8_t *record = buf + AM_AMBP_HDR_SIZE;\n"
-       "                if (short_by) {\n"
-       "                    if (!w.overflow || w.len != AM_AMBP_HDR_SIZE || w.ops || record[0] != 0xa5) return MISMATCH;\n"
-       "                } else if (w.overflow || w.len != used || w.ops != !entry || buf[used] != 0xa5 ||\n"
-       "                           am_memcmp(record, entry ? present : str, prefix) || am_rd_u16(record + prefix) != n ||\n"
-       "                           (full && am_memcmp(record + prefix + 2, payload, n))) return MISMATCH;\n"
-       "            }\n"
-       "        }\n"
-       "    }\n"
-       "    return 0;\n"
-       "}\n"))
-
-;; Shared effect and measure headers, then exact-size parser truncations and null outputs.
-(def- fixture-headers () -> str
-  (cat "static int headers(void) {\n"
-       "    uint8_t b[128];\n"
-       "    /* Effect and measure writers share the header copy with the patch writer. */\n"
-       "    for (uint32_t cap = 0; cap < 80; ++cap) {\n"
-       "        am_memset(b, 0xa5, sizeof b); AmEfWriter e; am_amef_begin(&e, b, cap);\n"
-       "        int rc = am_amef_add(&e, 0x11223344, 6, pw_s, 13);\n"
-       "        if (rc != (cap >= 37 ? 0 : AM_ERR_EFFECT_CAP) || e.len != (cap >= 37 ? 37U : 16U)) return MISMATCH;\n"
-       "        am_amef_finish(&e, 0xdead);\n"
-       "        if (cap >= 37 && (am_rd_u32(b) != AM_MAGIC_AMEF || am_rd_u16(b + 4) != 1 || am_rd_u32(b + 8) != 0xdead ||\n"
-       "                          am_rd_u32(b + 12) != 1 || am_rd_u32(b + 16) != 0x11223344U || b[20] != 6 || b[21] ||\n"
-       "                          am_rd_u16(b + 22) != 13 || am_memcmp(b + 24, pw_s, 13))) return MISMATCH;\n"
-       "    }\n"
-       "    AmEfWriter e; am_amef_begin(&e, b, sizeof b);\n"
-       "    if (am_amef_add(&e, 1, 1, NULL, 3) != AM_ERR_EFFECT_CAP || am_amef_add(&e, 1, 1, pw_s, 65536) != AM_ERR_EFFECT_CAP)\n"
-       "        return MISMATCH;\n"
-       "    e.count = 256; if (am_amef_add(&e, 1, 1, pw_s, 1) != AM_ERR_EFFECT_CAP) return MISMATCH;\n"
-       "#ifndef __wasm__\n"
-       "    /* The host effect parser gets every truncation of an exact-size packet, plus each null output. */\n"
-       "    am_amef_begin(&e, b, sizeof b); am_amef_add(&e, 7, 6, pw_s, 13); am_amef_finish(&e, 0xdead);\n"
-       "    for (uint32_t len = 0; len <= 40; ++len) {\n"
-       "        uint8_t p[len ? len : 1]; am_memcpy(p, b, len); uint32_t ep = 9, ct = 9;\n"
-       "        if ((am_amef_parse_header(p, len, &ep, &ct) == 0) != (len == 37)) return MISMATCH;\n"
-       "    }\n"
-       "    uint32_t ep, ct;\n"
-       "    if (am_amef_parse_header(NULL, 37, &ep, &ct) == 0 || am_amef_parse_header(b, 37, NULL, &ct) == 0 ||\n"
-       "        am_amef_parse_header(b, 37, &ep, NULL) == 0) return MISMATCH;\n"
-       "#endif\n"
-       "    if (am_ammq_write_header(NULL, 1, 2, 3, 4) != AM_ERR_INVALID ||\n"
-       "        am_ammq_write_header(b, 0xbeef, 0x1122334455667788ULL, 3, 4) != 24 || am_rd_u32(b) != AM_MAGIC_AMMQ ||\n"
-       "        am_rd_u16(b + 6) != 0xbeef || am_rd_u64(b + 8) != 0x1122334455667788ULL || am_rd_u32(b + 20) != 4)\n"
-       "        return MISMATCH;\n"
-       "    /* Parsers at every truncation: fields only appear once the whole header is present, and the\n"
-       "       flags a later check rejects still reach the caller. Exact-size buffers run under the sanitizers. */\n"
-       "    for (int kind = 0; kind < 3; ++kind) {\n"
-       "        am_memset(b, 0x33, sizeof b);\n"
-       "        am_wr_u32(b, kind == 0 ? AM_MAGIC_AMMR : kind == 1 ? AM_MAGIC_AMBP : AM_MAGIC_AMST); b[4] = 1; b[5] = 0;\n"
-       "        if (kind == 0) { am_wr_u16(b + 6, 0x1234); am_wr_u64(b + 8, 99); am_wr_u32(b + 16, 7); am_wr_u32(b + 20, 3); }\n"
-       "        if (kind == 1) { am_wr_u16(b + 6, 1); am_wr_u32(b + 8, 9); am_wr_u32(b + 12, 10); am_wr_u32(b + 16, 4); }\n"
-       "        if (kind == 2) { am_memset(b + 6, 0, 2); am_memset(b + 20, 0, 3); am_wr_u32(b + 16, 3); am_wr_u64(b + 8, am_schema_hash(b + 20, 3)); }\n"
-       "        uint32_t full = kind == 0 ? 60 : kind == 1 ? 28 : 23;\n"
-       "        for (uint32_t len = 0; len <= 80; ++len) {\n"
-       "            uint8_t p[len ? len : 1]; am_memcpy(p, b, len);\n"
-       "            uint16_t r = 0xaaaa; uint64_t t = 9; uint32_t g = 9, c = 9, o = 9; const uint8_t *d = NULL;\n"
-       "            int rc = kind == 0 ? am_ammr_parse_header(p, len, &r, &t, &g, &c)\n"
-       "                     : kind == 1 ? am_ambp_parse_header(p, len, &r, &g, &c, &o)\n"
-       "                                 : am_amst_header(p, len, &t, &d, &g, &c);\n"
-       "            bool ok = kind == 2 ? len >= full : kind == 0 ? len == full : len >= full;\n"
-       "            if (kind == 1 && len > AM_PATCH_BUF_BYTES) ok = false;\n"
-       "            if ((rc == 0) != ok) return MISMATCH;\n"
-       "            if (len < (kind == 0 ? 24U : 20U) && (r != 0xaaaa || t != 9)) return MISMATCH;\n"
-       "        }\n"
-       "        uint16_t r; uint64_t t; uint32_t g, c, o; const uint8_t *d;\n"
-       "        if (kind == 0 && (am_ammr_parse_header(NULL, 24, &r, &t, &g, &c) == 0 || am_ammr_parse_header(b, 24, NULL, &t, &g, &c) == 0 ||\n"
-       "                          am_ammr_parse_header(b, 24, &r, NULL, &g, &c) == 0 || am_ammr_parse_header(b, 24, &r, &t, NULL, &c) == 0 ||\n"
-       "                          am_ammr_parse_header(b, 24, &r, &t, &g, NULL) == 0)) return MISMATCH;\n"
-       "        if (kind == 1 && (am_ambp_parse_header(NULL, 20, &r, &g, &c, &o) == 0 || am_ambp_parse_header(b, 20, NULL, &g, &c, &o) == 0 ||\n"
-       "                          am_ambp_parse_header(b, 20, &r, NULL, &c, &o) == 0 || am_ambp_parse_header(b, 20, &r, &g, NULL, &o) == 0 ||\n"
-       "                          am_ambp_parse_header(b, 20, &r, &g, &c, NULL) == 0)) return MISMATCH;\n"
-       "        if (kind == 2 && (am_amst_header(NULL, 20, &t, &d, &g, &c) == 0 || am_amst_header(b, 20, NULL, &d, &g, &c) == 0 ||\n"
-       "                          am_amst_header(b, 20, &t, NULL, &g, &c) == 0 || am_amst_header(b, 20, &t, &d, NULL, &c) == 0 ||\n"
-       "                          am_amst_header(b, 20, &t, &d, &g, NULL) == 0)) return MISMATCH;\n"
-       "    }\n"
-       "    /* Bad flags: AMBP still reports them, the others write nothing. */\n"
-       "    uint16_t r = 0xaaaa; uint32_t g = 9, c = 9, o = 9;\n"
-       "    am_wr_u32(b, AM_MAGIC_AMBP); am_wr_u16(b + 6, 2);\n"
-       "    return am_ambp_parse_header(b, 28, &r, &g, &c, &o) == AM_ERR_INVALID && r == 2 && g == 9 ? 0 : MISMATCH;\n"
-       "}\n"))
-
-;; Reproducible, biased packet mutations reach both framing failures and validated records.
-(def- fixture-fuzz () -> str
-  (cat "static uint32_t rng = UINT32_C(0x794b3a5d);\n"
-       "static uint32_t next(void) {\n"
-       "    rng ^= rng << 13;\n"
-       "    rng ^= rng >> 17;\n"
-       "    rng ^= rng << 5;\n"
-       "    return rng;\n"
-       "}\n"
-       "static int fuzz(void) {\n"
-       "    for (uint32_t i = 0; i < 20000; ++i) {\n"
-       "        uint32_t n = seed((uint8_t)(1 + next() % AM_EV_LIFECYCLE));\n"
-       "        if (i & 1) {\n"
-       "            am_wr_u32(wire + 16, 2);\n"
-       "            am_memcpy(wire + n, wire + AM_AMEV_HDR_SIZE, n - AM_AMEV_HDR_SIZE);\n"
-       "            n += n - AM_AMEV_HDR_SIZE;\n"
-       "        }\n"
-       "        uint32_t profile = next() % 3;\n"
-       "        for (uint32_t j = 0; j < (i & 7); ++j) {\n"
-       "            uint32_t off = next() % n;\n"
-       "            wire[off] ^= (uint8_t)next();\n"
-       "        }\n"
-       "        if (i & 4) n = next() % (n + 1);\n"
-       "        if (!same(profile, wire, n, 2)) return MISMATCH;\n"
-       "    }\n"
-       "    seed(AM_EV_TAP);\n"
-       "    am_wr_u32(wire + 16, UINT32_MAX);\n"
-       "    return same(2, wire, FIXED, 2) && same(2, wire, SIZE_MAX, 2) && same(2, NULL, 0, 2) ? 0 : MISMATCH;\n"
-       "}\n"
-       "int main(void) {\n"
-       "    int rc = writer_guards();\n"
-       "    if (!rc) rc = writer_payloads();\n"
-       "    if (!rc) rc = writers();\n"
-       "    if (!rc) rc = headers();\n"
-       "    if (!rc) rc = fields();\n"
-       "    if (!rc) rc = bytes();\n"
-       "    if (!rc) rc = packets();\n"
-       "    if (!rc) rc = fuzz();\n"
-       "    if (!rc) rc = guards();\n"
-       "    return rc;\n"
-       "}\n"
-       "#ifdef CODEC_QEMU\n"
-       "_Noreturn void _start(void) {\n"
-       "    register long status __asm__(\"x0\") = main();\n"
-       "    register long nr __asm__(\"x8\") = 93;\n"
-       "    __asm__ volatile(\"svc #0\" : : \"r\"(status), \"r\"(nr) : \"memory\");\n"
-       "    __builtin_unreachable();\n"
-       "}\n"
-       "#endif\n"
-       "#ifdef CODEC_WASM\n"
-       "__attribute__((export_name(\"run\"))) int run(void) { return main(); }\n"
-       "#endif\n"))
-
-;; One leaf invariant per replacement. Every mutant must compile and return the comparator's exact status.
+;; One leaf invariant per replacement. Every mutant must compile and make the driver exit with its mismatch status.
 (def- mutants () -> (list (tuple str str))
   (list (vec "mask 0x2042" "mask 0x204a")
         (vec "mask 0x388)" "mask 0x380)")
@@ -687,7 +121,7 @@
                              "--file" src "--out-obj" obj) extra))
   (if (oa/outputs-written (list obj)) t (error (cat "codec compiler did not write " obj))))
 
-;; Compile the candidate, oracle and fixture independently with the same warnings and profile.
+;; Compile C sources with the same warnings and profile.
 (def- cc-objs-loop ((cc (list str)) (dir str) (flags (list str)) (paths (list str)) (out (list str)))
   -> (list str) (!exec !fs-ro)
   (if (null paths) (reverse out)
@@ -697,73 +131,106 @@
                          (list "-c" p "-o" o)))
       (cc-objs-loop cc dir flags (cdr paths) (cons o out)))))
 
-;; Build once per profile, keeping the candidate object first for the C mutation checks.
-(def- cc-objs ((cc (list str)) (dir str) (out str) (target str) (flags (list str))) -> (list str) (!exec !fs !fs-ro)
-  (if (not (sh/mkdir-p out)) (error (cat "cannot create codec output directory: " out)) nil)
-  (let ((cases (cat out "/cases.o")) (core (cat out "/core.o")))
-    (leaf "tests/touch/leaf_s/codec_cases.als" cases target "-Os" nil)
-    (leaf "lib/touch/am_core_leaf_s.aln" core target "-Os" nil)
-    (append (cc-objs-loop cc out flags (list "ext/touch/core/am_codec.c" (cat dir "/oracle.c")
-                                            (cat dir "/fixture.c")) nil)
-            (list cases core))))
+;; Compile the driver with the host module of one directory: native processes or Wasm32.
+(def- driver ((side str) (flags (list str)) (obj str)) -> str (!exec !fs-ro)
+  (oa/need-absent (list obj))
+  (exact 0 (cat "codec driver for " side)
+    (append (list "build/alien" "-O2" "--strict-types" "--caps" "ffi,io" "--lib-dir" (cat (drivers) "/" side)) flags
+            (list "--file" (cat (drivers) "/codec_driver.aln") "--out-obj" obj)))
+  (if (oa/outputs-written (list obj)) obj (error (cat "codec driver was not written: " obj))))
 
-;; Node runs the same fixture, oracle and am_codec.c against the wasm32 leaf.
+;; Everything but am_codec.c and the leaf under test: packets, byte work, the core leaves and the driver.
+(def- support-objs ((out str) (target str)) -> (list str) (!exec !fs !fs-ro)
+  (if (not (sh/mkdir-p out)) (error (cat "cannot create codec output directory: " out)) nil)
+  (let ((cases (cat out "/cases.o")) (probe (cat out "/probe.o")) (core (cat out "/core.o"))
+        (drv (cat out "/driver.o")))
+    (leaf "tests/touch/leaf_s/codec_cases.als" cases target "-Os" nil)
+    (leaf (cat (drivers) "/codec_probe.als") probe target "-Os" nil)
+    (leaf "lib/touch/am_core_leaf_s.aln" core target "-Os" nil)
+    (if (equal target "wasm32-none")
+      (driver "wasm" (list "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc") drv)
+      (driver "native" (list "--target" target) drv))
+    (list cases probe core drv)))
+
+;; Build once per profile, keeping the candidate object first for the C mutation checks.
+(def- cc-objs ((cc (list str)) (out str) (flags (list str)) (support (list str))) -> (list str) (!exec !fs !fs-ro)
+  (if (not (sh/mkdir-p out)) (error (cat "cannot create codec output directory: " out)) nil)
+  (append (cc-objs-loop cc out flags (list "ext/touch/core/am_codec.c") nil) support))
+
+;; Node runs the same driver and am_codec.c against the wasm32 leaf. It makes the calls that take 64-bit extremes.
 (def- wasm-check ((cc (list str)) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
   (let ((wld (oa/find-tool "wasm-ld")) (node (oa/find-tool "node")))
     (if (or (null wld) (null node))
       (progn (print "[SKIP] codec Wasm32 parity: wasm-ld or node not found") 1)
-      (let* ((flags (list "--target=wasm32" "-ffreestanding" "-fno-builtin" "-DCODEC_WASM" "-O2"))
-             (out (cat dir "/wasm")) (objs (cc-objs cc dir out "wasm32-none" flags))
-             (obj (cat out "/leaf.o")) (mod (cat out "/codec.wasm"))
+      (let* ((out (cat dir "/wasm")) (support (support-objs out "wasm32-none"))
+             (objs (cc-objs cc out (list "--target=wasm32" "-ffreestanding" "-fno-builtin" "-O2") support))
+             (obj (cat out "/leaf.o")) (mem (cat out "/memory.o")) (mod (cat out "/codec.wasm"))
              (js (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
-                      "process.exit(new WebAssembly.Instance(m, {}).exports.run());\n")))
+                      "const low = -(2n ** 63n), high = 2n ** 63n - 1n; let e;\n"
+                      "const env = {\n"
+                      "  probe_wide_record: (w, k) => (k === 13\n"
+                      "    ? e.am_pw_list_window(w, 14, 15, 16, 17, 18, -19, low, -1n, high, 20, 21)\n"
+                      "    : e.am_pw_scroll_to(w, 22, low, 23), 0),\n"
+                      "  probe_lowest_length: (w, r) => Number(e.am_codec_s_event(w, low, r, 64n, 2n, 7n)) };\n"
+                      "e = new WebAssembly.Instance(m, { env }).exports;\n"
+                      "process.exit(e.run());\n")))
         (leaf source obj "wasm32-none" "-Os" nil)
-        (exact 0 "codec Wasm32 link" (append (list wld "--no-entry" "--gc-sections" obj "-o" mod) objs))
+        (leaf (cat (drivers) "/wasm/wasm_memory.als") mem "wasm32-none" "-Os" (list "--allow-static-mut"))
+        (exact 0 "codec Wasm32 link"
+          (append (list wld "--no-entry" "--gc-sections" "--fatal-warnings" "--allow-undefined" "--initial-memory=2097152"
+                        "--export=am_pw_list_window" "--export=am_pw_scroll_to" "--export=am_codec_s_event" obj mem "-o" mod)
+                  objs))
         (exact 0 "Wasm32 parity" (list node "-e" js mod))
-        (print "[PASS] codec Wasm32 (node) differential parity")
+        (print "[PASS] codec Wasm32 (node) pinned parity")
         0))))
 
-;; The single-line leaf prototypes declared in `text`.
+;; The single-line leaf prototypes declared in `text`. Calls are indented.
 (def- protos ((lines (list str))) -> (list str)
   (cond ((null lines) nil)
-        ((s/starts-with (car lines) "int64_t am_codec_s_") (cons (car lines) (protos (cdr lines))))
+        ((and (s/contains (car lines) " am_codec_s_") (s/ends-with (car lines) ");") (not (s/starts-with (car lines) " ")))
+         (cons (car lines) (protos (cdr lines))))
         (t (protos (cdr lines)))))
 
-;; Calls through default-visibility declarations would need a PLT slot unless the leaf object itself hides them.
-(def- so-check ((cc (list str)) (dir str) (obj str)) -> i64 (!exec !fs !fs-ro !io)
-  (let ((re (oa/find-tool "readelf")) (so (cat dir "/codec.so")) (uses (cat dir "/uses.c")))
+;; Calls through declarations of default visibility would need a PLT slot unless the leaf object itself hides them.
+(def- so-check ((cc (list str)) (dir str) (target str) (source str)) -> i64 (!exec !fs !fs-ro !io)
+  (let ((re (oa/find-tool "readelf")) (so (cat dir "/codec.so")) (uses (cat dir "/uses.o")) (obj (cat dir "/hidden.o")))
     (if (null re)
       (progn (print "[SKIP] codec shared-object visibility: readelf not found") 1)
       (progn
-        (write-file uses (cat "#include <stdint.h>\n"
-                              (s/join-nonempty (protos (s/split-lines (read-file "ext/touch/core/am_codec.c"))) "\n")
-                              "\nint64_t am_uses(const uint8_t *p, int64_t n) {\n"
-                              "    return am_codec_s_scan(p, n, n, 0) + am_codec_s_event(p, n, 0, 0, 2, 0);\n}\n"))
-        (exact 0 "codec .so link" (append cc (list "-shared" "-fPIC" "-O2" uses obj "-o" so)))
+        (leaf source obj target "-Os" (list "--emit-leaf-sigs"))
+        (exact 0 "codec leaf caller"
+          (list "build/alien" "--alien-s" "--verify-ir" "--allow-extern-leaf" "am_codec_s_scan,am_codec_s_event" "--target"
+                target "-O2" "--file" (cat (drivers) "/shared_caller.als") "--out-obj" uses))
+        (exact 0 "codec .so link" (append cc (list "-shared" uses obj "-o" so)))
+        (if (not (s/contains (exact 0 "readelf --dyn-syms" (list re "-W" "--dyn-syms" so)) "am_probe_uses"))
+          (error "the codec leaf caller is missing from the shared object") nil)
         (if (or (s/contains (exact 0 "readelf -rW" (list re "-rW" so)) "am_codec_s_")
                 (s/contains (exact 0 "readelf --dyn-syms" (list re "-W" "--dyn-syms" so)) "am_codec_s_"))
           (error "codec leaf needs a dynamic relocation or is exported from the shared object")
           (progn (print "[PASS] codec .so: 0 PLT/JUMP_SLOT and 0 exported am_codec_s_*") 0))))))
 
-;; Link only tested codec entrypoints so the fixture does not require unrelated engine code.
+;; Link only tested codec entrypoints so the driver does not require unrelated engine code.
 (def- link-run ((linker (list str)) (objs (list str)) (obj str) (bin str) (launcher (list str))
                 (rc i64) (label str)) -> str (!exec !fs-ro)
   (exact 0 "codec link" (append linker (list obj "-o" bin) objs))
   (exact rc label (append launcher (list bin))))
 
-;; AArch64 uses a static runner with only an exit syscall, so no target sysroot is needed.
+;; AArch64 enters main directly and calls Linux without a libc, so no target sysroot is needed.
 (def- qemu-check ((cc (list str)) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
   (let ((qemu (sh/find-qemu-aarch64)) (ld (oa/find-tool "ld.lld")))
     (if (or (null qemu) (null ld))
       (progn (print (cat "[SKIP] codec AArch64: " (if (null qemu) "qemu-aarch64" "ld.lld") " not found")) 1)
-      (let* ((flags (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-DCODEC_QEMU" "-Os" "-fPIC"))
-             (out (cat dir "/qemu")) (objs (cc-objs cc dir out "aarch64-linux" flags)) (obj (cat out "/leaf.o")))
+      (let* ((out (cat dir "/qemu")) (support (support-objs out "aarch64-linux")) (obj (cat out "/leaf.o"))
+             (process (cat out "/process.o"))
+             (objs (cc-objs cc out (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-Os" "-fPIC") support)))
         (leaf source obj "aarch64-linux" "-Os" nil)
-        (link-run (list ld "-static" "--gc-sections") objs obj (cat out "/codec-test") (list qemu) 0 "QEMU parity")
-        (print "[PASS] codec QEMU AArch64 differential parity")
+        (leaf (cat (drivers) "/native/a64_process.als") process "aarch64-linux" "-Os" (list "--allow-syscall"))
+        (link-run (list ld "-static" "--gc-sections" "-e" "main" process) objs obj (cat out "/codec-test") (list qemu) 0
+          "QEMU parity")
+        (print "[PASS] codec QEMU AArch64 pinned parity")
         0))))
 
-;; Stop on the first survivor. A compiler or linker failure is not an oracle mismatch.
+;; Stop on the first survivor. A compiler or linker failure is not a mismatch.
 (def- check-mutants ((target str) (dir str) (src str) (linker (list str)) (objs (list str))
                      (cases (list (tuple str str))) (index i64)) -> i64 (!fs !fs-ro !exec)
   (if (null cases) 0
@@ -774,7 +241,7 @@
       (link-run linker objs m-obj (cat stem ".bin") nil 42 (cat "mutant " (at m 0)))
       (check-mutants target dir src linker objs (cdr cases) (+ index 1)))))
 
-;; Use the same fixture and exact mismatch exit for one C mutation at a time.
+;; Use the same driver and exact mismatch exit for one C mutation at a time.
 (def- check-c-mutants ((cc (list str)) (dir str) (src str) (linker (list str)) (objs (list str))
                        (leaf-obj str) (cases (list (tuple str str))) (index i64)) -> i64 (!fs !fs-ro !exec)
   (if (null cases) 0
@@ -784,36 +251,38 @@
         (link-run linker m-objs leaf-obj (cat stem ".bin") nil 42 (cat "C mutant " (at m 0))))
       (check-c-mutants cc dir src linker objs leaf-obj (cdr cases) (+ index 1)))))
 
-;; Retain trapping UBSan when the host lacks a working ASan runtime.
-(def- san-check ((cc (list str)) (dir str) (target str) (obj str)) -> i64 (!exec !fs !fs-ro !io)
-  (let* ((out (cat dir "/san"))
-         (asan (ch/asan-ubsan-flags cc (cat dir "/san_probe.c") (cat dir "/san_probe")))
-         (san (or asan (ch/ubsan-trap-flags)))
-         (label (if asan "ASan/UBSan" "trapping UBSan")))
-    (if (null asan) (print "[SKIP] codec ASan: working runtime not found") nil)
-    (link-run (append cc (list "-Wl,--gc-sections") san)
-              (cc-objs cc dir out target (append (list "-O1" "-fPIC") san))
-              obj (cat out "/codec-test") nil 0 label)
-    (print (cat "[PASS] codec " label))
-    (if asan 0 1)))
+;; A clang without a working sanitizer runtime is a missing optional tool, so report a counted skip. An empty program,
+;; which must link and run, shows whether it works.
+(def- san-check ((cc (list str)) (dir str) (target str) (obj str) (support (list str))) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((out (cat dir "/san")) (empty (cat dir "/empty.o")) (bin (cat dir "/san_probe"))
+         (asan (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer")))
+    (write-file (cat dir "/empty.als") "(def empty () -> i64 (return 0))\n")
+    (leaf (cat dir "/empty.als") empty target "-Os" nil)
+    (let* ((has-asan (and (= (at (sh/exec-cmd (append cc asan (list empty "-Wl,--defsym=main=empty" "-o" bin)) "") 0) 0)
+                          (= (at (sh/exec-cmd (list bin) "") 0) 0)))
+           (san (if has-asan asan (ch/ubsan-trap-flags)))
+           (label (if has-asan "ASan/UBSan" "trapping UBSan")))
+      (if (not has-asan) (print "[SKIP] codec ASan: working runtime not found") nil)
+      (link-run (append cc (list "-Wl,--gc-sections") san)
+                (cc-objs cc out (append (list "-O1" "-fPIC") san) support)
+                obj (cat out "/codec-test") nil 0 label)
+      (print (cat "[PASS] codec " label))
+      (if has-asan 0 1))))
 
 ;; Run host parity, optional memory tools, and exact-status mutants in the foreground.
-(def- run-fixture ((cc (list str)) (clang (list str)) (san-cc (list str)) (target str) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
-  (let* ((o2 (cat dir "/host-O2")) (os (cat dir "/host-Os"))
+(def- run-drivers ((cc (list str)) (clang (list str)) (san-cc (list str)) (target str) (dir str) (source str))
+  -> i64 (!exec !fs !fs-ro !io)
+  (let* ((o2 (cat dir "/host-O2")) (os (cat dir "/host-Os")) (support (support-objs (cat dir "/host") target))
          (obj (cat os "/leaf.o")) (bin (cat os "/codec-test"))
          (linker (append cc (list "-Wl,--gc-sections"))) (vg (sh/which "valgrind"))
          (cases (mutants)) (c-cases (c-mutants)))
-    (write-file (cat dir "/oracle.c") (cat (oracle-bytes) (oracle-record) (oracle-decode)))
-    (write-file (cat dir "/fixture.c")
-                (cat (fixture-prefix) (fixture-events) (fixture-strings) (fixture-packets) (fixture-guards) (fixture-writers)
-                     (fixture-writer-guards) (fixture-writer-payloads) (fixture-headers) (fixture-fuzz)))
-    (let ((objs (cc-objs cc dir o2 target (list "-O2" "-fPIC"))) (o2-obj (cat o2 "/leaf.o")))
+    (let ((objs (cc-objs cc o2 (list "-O2" "-fPIC") support)) (o2-obj (cat o2 "/leaf.o")))
       (leaf source o2-obj target "-O2" nil)
       (link-run linker objs o2-obj (cat o2 "/codec-test") nil 0 "host -O2 parity"))
-    (let* ((objs (cc-objs cc dir os target (list "-Os" "-fPIC"))) (src (read-file source))
+    (let* ((objs (cc-objs cc os (list "-Os" "-fPIC") support)) (src (read-file source))
            (_ (leaf source obj target "-Os" nil))
            (_ (link-run linker objs obj bin nil 0 "host -Os parity"))
-           (so-skips (so-check cc dir obj)))
+           (so-skips (so-check cc dir target source)))
       (if (null vg) (print "[SKIP] codec memory check: valgrind not found")
         (exact 0 "Valgrind parity" (list vg "--quiet" "--error-exitcode=44" "--leak-check=full"
                                        "--errors-for-leak-kinds=all" bin)))
@@ -822,7 +291,7 @@
       (print (cat "[PASS] codec host -O2/-Os; " (str (len cases)) " Alien-S and "
                   (str (len c-cases)) " C exact-exit mutants"))
       (if (not (null vg)) (print "[PASS] codec Valgrind"))
-      (+ so-skips (if (null vg) 1 0) (san-check san-cc dir target obj)
+      (+ so-skips (if (null vg) 1 0) (san-check san-cc dir target obj support)
          (if (null clang)
            (progn
              (print "[SKIP] codec AArch64 and Wasm32 parity: clang not found")
@@ -848,24 +317,38 @@
 (def- prefixed ((pre str) (names (list str))) -> (list str)
   (if (null names) nil (cons (cat pre (car names)) (prefixed pre (cdr names)))))
 
-;; Pin every emitted struct-layout macro to the C struct am_codec.c passes to the leaf.
-(def- layout-pins ((prefix str) (type str) (fields (list str))) -> str
-  (if (null fields) ""
-    (cat "_Static_assert(" prefix "_OFF_" (car fields) " == offsetof(" type ", " (car fields) "), \""
-         (car fields) "\");\n" (layout-pins prefix type (cdr fields)))))
+;; The fields clang lists for the C record AmEvRec as "offset name", then "sizeof N". `inside` is set within its layout.
+(def- c-layout ((lines (list str)) (inside bool)) -> (list str)
+  (if (null lines) nil
+    (let* ((line (car lines)) (bar (s/index-of line " | ")) (off (if (< bar 0) "" (s/trim (sub line 0 bar))))
+           (what (if (< bar 0) "" (s/trim (sub line (+ bar 3) (len line))))) (size (s/index-of what "[sizeof=")))
+      (cond
+        ((not inside) (c-layout (cdr lines) (and (equal off "0") (equal what "AmEvRec"))))
+        ((= size 0) (list (cat "sizeof " (sub what 8 (s/index-of what ",")))))
+        (t (cons (cat off " " (last-word what)) (c-layout (cdr lines) t)))))))
 
-;; C11 sees each target's emitted header beside am_runtime.h; -include also type-checks am_codec.c's prototypes.
-(def- header-check ((cc (list str)) (dir str) (hdr str) (triple str)) -> str (!exec !fs !fs-ro)
-  (let ((tu (cat dir "/pin.c"))
-        (base (append cc (list (cat "--target=" triple) "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                    "-fsyntax-only" "-Iext/touch/core" "-include" hdr))))
-    (write-file tu (cat "#include \"am_runtime.h\"\n"
-                        "_Static_assert(amcodecevent_SIZEOF == sizeof(AmEvRec), \"size\");\n"
-                        (layout-pins "amcodecevent" "AmEvRec"
-                                     (list "kind" "str_len" "target_node_id" "handler_id" "timestamp_ms" "arg0"
-                                           "arg1" "arg2" "arg3" "arg4" "arg1_u" "arg3_u" "arg4_u" "aux_seq" "str"))))
-    (exact 0 (cat "header pins " triple) (append base (list tu)))
-    (exact 0 (cat "header vs am_codec.c " triple) (append base (list "ext/touch/core/am_codec.c")))))
+;; What follows the last space.
+(def- last-word ((text str)) -> str
+  (sub text (+ (s/last-index-of text " ") 1) (len text)))
+
+;; The same list from the layout macros of the emitted header.
+(def- header-layout ((lines (list str)) (size str)) -> (list str)
+  (if (null lines) (list size)
+    (let* ((words (s/split-str (car lines) " ")) (name (if (= (len words) 3) (nth 1 words) "")))
+      (cond ((equal name "amcodecevent_SIZEOF") (header-layout (cdr lines) (cat "sizeof " (nth 2 words))))
+            ((s/starts-with name "amcodecevent_OFF_")
+             (cons (cat (nth 2 words) " " (sub name 17 (len name))) (header-layout (cdr lines) size)))
+            (t (header-layout (cdr lines) size))))))
+
+;; am_codec.c must agree with each target's emitted header: -include type-checks its prototypes, and clang's own layout
+;; of the record it passes to the leaf must be the layout in the header.
+(def- header-check ((cc (list str)) (hdr str) (triple str)) -> str (!exec !fs !fs-ro)
+  (let* ((dump (exact 0 (cat "header vs am_codec.c " triple)
+                 (append cc (list (cat "--target=" triple) "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
+                       "-Iext/touch/core" "-Xclang" "-fdump-record-layouts" "-include" hdr "ext/touch/core/am_codec.c"))))
+         (got (c-layout (s/split-lines dump) nil)) (want (header-layout (s/split-lines (read-file hdr)) "")))
+    (if (and (= (len want) 16) (equal got want)) ""
+      (error (cat "record layout " triple ": C has " (string-join got ", ") "; the header has " (string-join want ", "))))))
 
 ;; Count llvm-readobj --syms records naming a leaf and those marked hidden, as "found hidden".
 (def- visibility ((lines (list str)) (open bool) (found i64) (hidden i64)) -> str
@@ -926,7 +409,7 @@
       (error (cat tag ": --emit-header prototype count: " (str (len hdr-protos)))) nil)
     (if (not (equal hdr-protos (protos c-src)))
       (error (cat tag ": --emit-header prototypes differ from am_codec.c")) nil)
-    (header-check cc dir hdr (at sp 1))
+    (header-check cc hdr (at sp 1))
     (if (s/starts-with tgt "aarch64") (reg-scan (cat tag " x18/x28 scan") objdump obj) 0)
     (if (equal tgt "wasm32-none")
       (exact 0 (cat tag " verify-wasm-fs") (list "build/alien-ir-verify" "--target" tgt "--strict-unpriv"
@@ -981,7 +464,7 @@
                                (progn (print "[SKIP] codec 8-target ABI audit: clang not found") 1)
                                (abi-check clang dir source)))
                         (san-cc (or (ch/compiler-command "ALIEN_ML_SAN_CC" nil) (ch/ubsan-cc-command)))
-                        (skips (+ abi (run-fixture cc clang san-cc target dir source))))
+                        (skips (+ abi (run-drivers cc clang san-cc target dir source))))
                    (print (if (= skips 0) "[PASS] codec leaf parity" "[PASS-WITH-SKIPS] codec leaf parity"))
                    0)))))
     0))

@@ -1,0 +1,531 @@
+;;; Drives am_codec.c and its leaves on every target that can run them: patch, effect and measure writers against spelled
+;;; out bytes, header parsers at every truncation, and the event decoder and byte grammars against pinned digests.
+;;; codec_cases.als writes the packets and codec_probe.als does the byte work. The exit code is 0, or 42 for a mismatch.
+(import probe_host :only (alloc release pointer-bytes address-at report quit))
+(import codec_host :only (decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length
+                          has-effect-parser))
+
+;; Test support.
+(extern-c c-seed "am_codec_t_seed" ((b c-ptr) (n i64) (kind i64)) -> i64)
+(extern-c c-record "am_codec_t_pw" ((b c-ptr) (n i64) (k i64)) -> i64)
+(extern-c c-packet "am_codec_t_packet" ((b c-ptr) (n i64) (k i64)) -> i64)
+(extern-c c-mix "am_probe_mix" ((g c-ptr) (gn i64) (v i64)) -> i64)
+(extern-c c-seed-rng "am_probe_seed" ((g c-ptr) (gn i64) (v i64)) -> i64)
+(extern-c c-start "am_probe_start" ((g c-ptr) (gn i64)) -> i64)
+(extern-c c-pinned "am_probe_pinned" ((g c-ptr) (gn i64) (k i64)) -> i64)
+(extern-c c-fill "am_probe_fill" ((s c-ptr) (n i64) (v i64)) -> i64)
+(extern-c c-copy "am_probe_copy" ((s c-ptr) (n i64) (b c-ptr) (bn i64)) -> i64)
+(extern-c c-same "am_probe_same" ((s c-ptr) (n i64) (b c-ptr) (bn i64)) -> i64)
+(extern-c c-ramp "am_probe_ramp" ((s c-ptr) (n i64)) -> i64)
+(extern-c c-decoded "am_probe_decoded"
+  ((g c-ptr) (gn i64) (hdr c-ptr) (hn i64) (recs c-ptr) (rn i64) (packet i64) (rc i64) (word i64)) -> i64)
+(extern-c c-edge "am_probe_edge" ((rec c-ptr) (n i64) (at i64) (j i64)) -> i64)
+(extern-c c-swipe "am_probe_swipe" ((rec c-ptr) (n i64) (i i64)) -> i64)
+(extern-c c-next "am_probe_next" ((g c-ptr) (gn i64)) -> i64)
+(extern-c c-fuzz "am_probe_fuzz" ((g c-ptr) (gn i64) (packet c-ptr) (pn i64) (n i64) (i i64)) -> i64)
+(extern-c c-header "am_probe_header" ((b c-ptr) (n i64) (kind i64)) -> i64)
+
+;; am_codec.c and am_codec_leaf_s.aln.
+(extern-c c-event "am_codec_s_event"
+  ((w c-ptr) (wn i64) (r c-ptr) (rn i64) (profile i64) (text i64)) -> i64)
+(extern-c c-scan "am_codec_s_scan" ((s c-ptr) (n i64) (limit i64) (mode i64)) -> i64)
+(extern-c c-payload "am_eff_native_validate_payload" ((s c-ptr) (n u32)) -> i32)
+(extern-c c-begin "am_pw_begin" ((w c-ptr) (buf c-ptr) (cap u32) (count-only bool)) -> void)
+(extern-c c-finish "am_pw_finish" ((w c-ptr) (flags u32) (epoch u32) (seq u32)) -> void)
+(extern-c c-create "am_pw_create" ((w c-ptr) (id u32) (kind u32)) -> void)
+(extern-c c-set-root "am_pw_set_root" ((w c-ptr) (id u32)) -> void)
+(extern-c c-present "am_pw_present_begin" ((w c-ptr) (depth u32) (titles u32)) -> void)
+(extern-c c-entry "am_pw_present_entry"
+  ((w c-ptr) (screen u32) (root u32) (kind u32) (title c-ptr) (n u32)) -> void)
+(extern-c c-remove "am_pw_remove_child" ((w c-ptr) (parent u32) (child u32)) -> void)
+(extern-c c-destroy "am_pw_destroy" ((w c-ptr) (id u32)) -> void)
+(extern-c c-move "am_pw_move_child" ((w c-ptr) (parent u32) (child u32) (index u32)) -> void)
+(extern-c c-insert "am_pw_insert_child" ((w c-ptr) (parent u32) (child u32) (index u32)) -> void)
+(extern-c c-set-i32 "am_pw_set_i32" ((w c-ptr) (id u32) (prop u32) (v i32)) -> void)
+(extern-c c-set-str "am_pw_set_str" ((w c-ptr) (id u32) (prop u32) (s c-ptr) (n u32)) -> void)
+(extern-c c-unset "am_pw_unset" ((w c-ptr) (id u32) (prop u32)) -> void)
+(extern-c c-bind "am_pw_bind" ((w c-ptr) (id u32) (kind u32) (handler u32)) -> void)
+(extern-c c-frame "am_pw_frame" ((w c-ptr) (id u32) (x i32) (y i32) (wq i32) (hq i32)) -> void)
+(extern-c c-restore "am_pw_scroll_restore" ((w c-ptr) (id u32) (at i64) (jump u32)) -> void)
+(extern-c c-ef-begin "am_amef_begin" ((e c-ptr) (buf c-ptr) (cap u32)) -> void)
+(extern-c c-ef-add "am_amef_add" ((e c-ptr) (id u32) (kind u32) (s c-ptr) (n u32)) -> i32)
+(extern-c c-ef-finish "am_amef_finish" ((e c-ptr) (epoch u32)) -> void)
+(extern-c c-query "am_ammq_write_header" ((b c-ptr) (round u32) (token i64) (gen u32) (count u32)) -> i32)
+(extern-c c-state "am_amst_header"
+  ((b c-ptr) (n u32) (hash c-ptr) (desc c-ptr) (desc-len c-ptr) (values c-ptr)) -> i32)
+
+;; 0 for a check that holds, 42 for one that does not.
+(def- must ((ok bool)) -> i64 (if ok 0 42))
+
+;; Remainder of two numbers that are not negative.
+(def- rem ((a i64) (b i64)) -> i64 (fx- a (fx* (fx/ a b) b)))
+
+;; Low 32 bits of v as a signed number, and stores of any 32-bit word.
+(def- low32 ((v i64)) -> i64 (fx- (fxand (fx+ (fxand v 4294967295) 2147483648) 4294967295) 2147483648))
+(def- put32 ((p i64) (at i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 p at (low32 v)) 0))
+
+;;; Patch writer. AmPw holds a pointer, then cap, len and ops, then the two flags.
+
+(def- pw-len ((w i64)) -> i64 !ffi (ffi-read-u32 w (fx+ (pointer-bytes) 4)))
+(def- pw-ops ((w i64)) -> i64 !ffi (ffi-read-u32 w (fx+ (pointer-bytes) 8)))
+(def- pw-overflow ((w i64)) -> bool !ffi (not (fx= (ffi-read-u8 w (fx+ (pointer-bytes) 13)) 0)))
+(def- pw-len! ((w i64) (v i64)) -> i64 !ffi (put32 w (fx+ (pointer-bytes) 4) v))
+(def- pw-ops! ((w i64) (v i64)) -> i64 !ffi (put32 w (fx+ (pointer-bytes) 8) v))
+(def- pw-overflow! ((w i64) (v i64)) -> i64 !ffi (progn (ffi-write-u8 w (fx+ (pointer-bytes) 13) v) 0))
+
+;; Whether the writer holds this length, operation count and overflow flag.
+(def- pw-is ((w i64) (n i64) (ops i64) (over bool)) -> bool !ffi
+  (and (fx= (pw-len w) n) (fx= (pw-ops w) ops) (if (pw-overflow w) over (not over))))
+
+;; Append record k with the arguments of am_codec_t_pw. s holds 13 bytes with a NUL and a high byte.
+(def- append-record ((w i64) (k i64) (s i64)) -> i64 !ffi
+  (cond
+    ((fx= k 1) (c-create w 287454020 171) 0)
+    ((fx= k 2) (c-set-root w 3735928559) 0)
+    ((fx= k 3) (c-present w 7 999) 0)
+    ((fx= k 4) (c-remove w 1 4294967295) 0)
+    ((fx= k 5) (c-destroy w 42) 0)
+    ((fx= k 6) (c-move w 3 4 2147483648) 0)
+    ((fx= k 7) (c-insert w 5 6 7) 0)
+    ((fx= k 8) (c-set-i32 w 9 48879 -2147483648) 0)
+    ((fx= k 9) (c-set-str w 10 4660 s 13) 0)
+    ((fx= k 10) (c-unset w 11 65535) 0)
+    ((fx= k 11) (c-bind w 12 127 2309737967) 0)
+    ((fx= k 12) (c-frame w 13 -1 -2147483648 2147483647 19088743) 0)
+    ((fx< k 15) (wide-record w k))
+    ((fx= k 15) (c-restore w 24 -1234567890123 25) 0)
+    (t (c-entry w 26 27 3 s 13) 0)))
+
+;; Count limits, broken buffers, and begin and finish guards. Buffers start out filled with 165, which is 0xa5.
+(def- writer-guards ((w i64) (buf i64) (blank i64)) -> i64 !ffi
+  (c-fill buf 64 165) (c-fill blank 64 165)
+  (c-begin w buf 19 nil)
+  (c-finish w 0 1 2)
+  (let* ((small (and (pw-is w 20 0 t) (fx= (c-same buf 64 blank 64) 1)))
+         ;; At offset zero a store through a null pointer would only follow a changed state.
+         (null (progn (c-begin w 0 64 nil) (pw-overflow w)))
+         (refused (progn (pw-len! w 0) (pw-overflow! w 0) (c-create w 1 2) (pw-is w 0 0 t)))
+         (counted (progn (c-begin w 0 64 t) (c-create w 1 2) (pw-is w 26 1 nil)))
+         (last-op (progn (c-begin w buf 64 t) (pw-ops! w 65536) (c-create w 1 2) (pw-is w 26 65537 t)))
+         (max-ops (progn (c-begin w buf 64 t) (pw-ops! w 4294967295) (c-create w 1 2) (pw-is w 26 4294967295 t)))
+         (dry (progn (c-begin w buf 64 t) (c-finish w 0 1 2) (and (not (pw-overflow w)) (fx= (c-same buf 64 blank 64) 1))))
+         (no-text (progn (c-set-str w 1 2 0 1) (pw-is w 20 0 t)))
+         (no-title (progn (c-begin w buf 64 t) (c-entry w 1 2 3 0 1) (pw-is w 20 0 t))))
+    (must (and small null refused counted last-op max-ops dry no-text no-title))))
+
+;; One variable-width record, a string property or a presentation entry, with n bytes of text, in a buffer that fits it
+;; or is one byte short.
+(def- payload-case ((w i64) (buf i64) (text i64) (entry bool) (n i64) (short i64)) -> i64 !ffi
+  (let* ((prefix (if entry 9 7)) (used (fx+ (fx+ 22 prefix) n)) (rec (fx+ buf 20)) (s (if (fx= n 0) 0 text)))
+    (c-fill buf 65567 165)
+    (c-begin w buf (fx- used short) nil)
+    (if entry (c-entry w 1 2 3 s n) (c-set-str w 1 2 s n))
+    (must
+      (if (fx= short 1)
+        (and (pw-is w 20 0 t) (fx= (ffi-read-u8 rec 0) 165))
+        (and (pw-is w used (if entry 0 1) nil) (fx= (ffi-read-u8 buf used) 165) (fx= (ffi-read-u16 rec prefix) n)
+             (if entry
+               (and (fx= (ffi-read-u32 rec 0) 1) (fx= (ffi-read-u32 rec 4) 2) (fx= (ffi-read-u8 rec 8) 3))
+               (and (fx= (ffi-read-u8 rec 0) 9) (fx= (ffi-read-u32 rec 1) 1) (fx= (ffi-read-u16 rec 5) 2)))
+             (or (fx= n 0) (fx= (c-same (fx+ (fx+ rec prefix) 2) n text n) 1)))))))
+
+;; Both records with no text and with 65,535 bytes.
+(def- writer-payloads ((w i64) (k i64) (buf i64) (text i64)) -> i64 !ffi
+  (if (fx= k 8) 0
+    (let ((rc (payload-case w buf text (fx> (fxand k 4) 0) (if (fx> (fxand k 2) 0) 65535 0) (fxand k 1))))
+      (if (fx= rc 0) (writer-payloads w (fx+ k 1) buf text) rc))))
+
+;; Record k, whose n expected bytes lie at want + 20, in a buffer of cap bytes. Trials: plain, counting, at the
+;; operation limit, counting near the 32-bit limits, after an overflow, and without text.
+(def- record-case ((w i64) (k i64) (n i64) (cap i64) (trial i64) (want i64) (got i64) (blank i64)) -> i64 !ffi
+  (let* ((is-op (if (fx< k 16) 1 0)) (texts (or (fx= k 9) (fx= k 16))) (end (fx+ 20 n))
+         (counting (or (fx= trial 1) (fx= trial 3)))
+         (fits (and (not counting) (not (fx= trial 4)) (fx<= end cap) (not (and (fx= trial 2) (fx= is-op 1)))
+                    (not (and (fx= trial 5) texts)))))
+    (c-fill got 512 165)
+    (c-begin w got cap counting)
+    (if (fx= trial 2) (pw-ops! w 65536) 0)
+    (if (fx= trial 3) (progn (pw-ops! w 4294967040) (pw-len! w 4294967294)) 0)
+    (if (fx= trial 4) (pw-overflow! w 1) 0)
+    (append-record w k (if (fx= trial 5) 0 (fx+ want 512)))
+    (must
+      (and (fx= (c-same got 512 (if fits want blank) 512) 1)
+           (cond
+             ((fx= trial 0) (pw-is w (if fits end 20) (if fits is-op 0) (not fits)))
+             ((fx= trial 1) (pw-is w end is-op (fx> end cap)))
+             ((fx= trial 2) (and (fx= (pw-ops w) 65536) (fx= (pw-len w) (if fits end 20))))
+             ((fx= trial 3) (pw-is w 4294967295 (fx+ 4294967040 is-op) t))
+             ((fx= trial 4) (and (fx= (pw-len w) 20) (fx= (pw-ops w) 0)))
+             (t (or (not texts) (and (fx= (pw-len w) 20) (pw-overflow w)))))))))
+
+;; Record k in every buffer below 180 bytes and every trial.
+(def- record-cases ((w i64) (k i64) (n i64) (i i64) (want i64) (got i64) (blank i64)) -> i64 !ffi
+  (if (fx= i 1080) 0
+    (let ((rc (record-case w k n (fx/ i 6) (rem i 6) want got blank)))
+      (if (fx= rc 0) (record-cases w k n (fx+ i 1) want got blank) rc))))
+(def- records ((w i64) (k i64) (want i64) (got i64) (blank i64)) -> i64 !ffi
+  (if (fx> k 16) 0
+    (progn
+      (c-fill want 512 165)
+      (let ((rc (record-cases w k (c-record (fx+ want 20) 492 k) 0 want got blank)))
+        (if (fx= rc 0) (records w (fx+ k 1) want got blank) rc)))))
+
+;; Expected bytes of all records in a row from `at` on, and the same through the writer.
+(def- expect-all ((want i64) (at i64) (k i64)) -> i64 !ffi
+  (if (fx> k 16) at (expect-all want (fx+ at (c-record (fx+ want at) (fx- 512 at) k)) (fx+ k 1))))
+(def- append-all ((w i64) (k i64) (s i64)) -> i64 !ffi
+  (if (fx> k 16) 0 (progn (append-record w k s) (append-all w (fx+ k 1) s))))
+
+;; Every record in one packet of at most cap bytes, behind its header.
+(def- whole-packet ((w i64) (cap i64) (got i64) (s i64)) -> i64 !ffi
+  (c-fill got 512 165)
+  (c-begin w got cap nil)
+  (append-all w 1 s)
+  (c-finish w 1 287454020 1432778632)
+  0)
+
+;; Every patch record, a corrupt length, missing writers, and one packet that holds every record.
+(def- writers ((w i64) (want i64) (got i64) (blank i64)) -> i64 !ffi
+  (c-fill blank 512 165)
+  ;; Record 9 carries the text all records use. Keep a copy behind the expected bytes.
+  (c-record want 512 9)
+  (c-copy (fx+ want 512) 13 (fx+ want 9) 13)
+  (let ((rc (records w 1 want got blank)) (s (fx+ want 512)))
+    (if (not (fx= rc 0)) rc
+      (progn
+        ;; A corrupt length past cap must not wrap the room check.
+        (c-begin w got 32 nil)
+        (pw-len! w 100)
+        (c-create w 1 2)
+        (let ((corrupt (pw-is w 100 0 t)))
+          (c-entry 0 1 2 3 s 3)
+          (c-set-str 0 1 2 s 3)
+          (c-fill want 512 165)
+          (let* ((end (expect-all want 20 1))
+                 (short (progn (whole-packet w (fx- end 1) got s) (pw-overflow w))))
+            (whole-packet w end got s)
+            (must
+              (and corrupt short (pw-is w end 15 nil) (fx= (ffi-read-u32 got 0) 1346522433) (fx= (ffi-read-u16 got 4) 1)
+                   (fx= (ffi-read-u16 got 6) 1) (fx= (ffi-read-u32 got 8) 287454020)
+                   (fx= (ffi-read-u32 got 12) 1432778632) (fx= (ffi-read-u32 got 16) 15)
+                   (fx= (c-same (fx+ got 20) 492 (fx+ want 20) 492) 1)))))))))
+
+;;; Effect and measure headers. AmEfWriter holds a pointer, then cap, len and count.
+
+(def- ef-len ((e i64)) -> i64 !ffi (ffi-read-u32 e (fx+ (pointer-bytes) 4)))
+
+;; One effect with 13 bytes of text in a buffer of cap bytes, for every cap below 80. It needs 37.
+(def- effects ((e i64) (b i64) (s i64) (cap i64)) -> i64 !ffi
+  (if (fx= cap 80) 0
+    (progn
+      (c-fill b 128 165)
+      (c-ef-begin e b cap)
+      (let* ((rc (c-ef-add e 287454020 6 s 13)) (n (ef-len e)))
+        (c-ef-finish e 57005)
+        (if (if (fx< cap 37)
+              (and (fx= rc -19) (fx= n 16))
+              (and (fx= rc 0) (fx= n 37) (fx= (ffi-read-u32 b 0) 1178946881) (fx= (ffi-read-u16 b 4) 1)
+                   (fx= (ffi-read-u32 b 8) 57005) (fx= (ffi-read-u32 b 12) 1) (fx= (ffi-read-u32 b 16) 287454020)
+                   (fx= (ffi-read-u8 b 20) 6) (fx= (ffi-read-u8 b 21) 0) (fx= (ffi-read-u16 b 22) 13)
+                   (fx= (c-same (fx+ b 24) 13 s 13) 1)))
+          (effects e b s (fx+ cap 1))
+          42)))))
+
+;; A block that holds exactly the first n bytes of b.
+(def- exact-copy ((b i64) (n i64)) -> i64 !ffi
+  (let ((p (alloc (if (fx= n 0) 1 n)))) (c-copy p n b n) p))
+
+;; The effect parser on every truncation of a 37-byte packet.
+(def- effect-prefixes ((b i64) (o i64) (n i64)) -> i64 !ffi
+  (if (fx> n 40) 0
+    (let* ((p (exact-copy b n)) (rc (parse-effects p n o (fx+ o 4))))
+      (release p)
+      (if (if (fx= rc 0) (fx= n 37) (not (fx= n 37))) (effect-prefixes b o (fx+ n 1)) 42))))
+
+;; Missing text, text and counts past their limits, then the parser, where the target has one.
+(def- effect-limits ((e i64) (b i64) (o i64) (s i64)) -> i64 !ffi
+  (c-ef-begin e b 128)
+  (let* ((no-text (c-ef-add e 1 1 0 3)) (long-text (c-ef-add e 1 1 s 65536))
+         (full (progn (put32 e (fx+ (pointer-bytes) 8) 256) (c-ef-add e 1 1 s 1))))
+    (cond
+      ((not (and (fx= no-text -19) (fx= long-text -19) (fx= full -19))) 42)
+      ((not (has-effect-parser)) 0)
+      (t
+       (c-ef-begin e b 128)
+       (c-ef-add e 7 6 s 13)
+       (c-ef-finish e 57005)
+       (if (or (fx= (parse-effects 0 37 o (fx+ o 4)) 0) (fx= (parse-effects b 37 0 (fx+ o 4)) 0)
+               (fx= (parse-effects b 37 o 0) 0)) 42
+         (effect-prefixes b o 0))))))
+
+;; Output i of a parser, `at` bytes into o, or null when it is the skipped one.
+(def- output ((o i64) (skip i64) (i i64) (at i64)) -> i64 (if (fx= i skip) 0 (fx+ o at)))
+
+;; Parse a header of this kind: 0 AMMR, 1 AMBP and 2 AMST. The outputs at o are a u16, a u64 at 8, u32s at 16, 20 and 24
+;; and a pointer at 32. Output `skip`, from 0 on, is null.
+(def- parse-header ((kind i64) (p i64) (n i64) (o i64) (skip i64)) -> i64 !ffi
+  (cond
+    ((fx= kind 0) (parse-replies p n (output o skip 0 0) (output o skip 1 8) (output o skip 2 16) (output o skip 3 20)))
+    ((fx= kind 1) (parse-patch p n (output o skip 0 0) (output o skip 1 16) (output o skip 2 20) (output o skip 3 24)))
+    (t (c-state p n (output o skip 0 8) (output o skip 1 32) (output o skip 2 16) (output o skip 3 20)))))
+
+;; Outputs that no parser has touched.
+(def- fresh-outputs ((o i64)) -> i64 !ffi
+  (ffi-write-u16 o 0 43690)
+  (ffi-write-i64 o 8 9)
+  (put32 o 16 9)
+  (put32 o 20 9)
+  (put32 o 24 9))
+
+;; Every truncation and some longer inputs. Outputs only appear once the whole header is there. AMMR is exact, and the
+;; others may have more data behind them.
+(def- header-prefixes ((kind i64) (b i64) (full i64) (o i64) (n i64)) -> i64 !ffi
+  (if (fx> n 80) 0
+    (let ((p (exact-copy b n)))
+      (fresh-outputs o)
+      (let ((rc (parse-header kind p n o -1)) (ok (if (fx= kind 0) (fx= n full) (fx>= n full))))
+        (release p)
+        (if (and (if (fx= rc 0) ok (not ok))
+                 (or (fx>= n (if (fx= kind 0) 24 20))
+                     (and (fx= (ffi-read-u16 o 0) 43690) (fx= (ffi-read-u32 o 8) 9) (fx= (ffi-read-u32 o 12) 0))))
+          (header-prefixes kind b full o (fx+ n 1))
+          42)))))
+
+;; A null input, then each null output, of a header that is itself complete.
+(def- null-outputs ((kind i64) (b i64) (o i64) (skip i64)) -> bool !ffi
+  (or (fx= skip 4)
+      (and (not (fx= (parse-header kind b (if (fx= kind 0) 24 20) o skip) 0)) (null-outputs kind b o (fx+ skip 1)))))
+(def- parsers ((kind i64) (b i64) (o i64)) -> i64 !ffi
+  (if (fx= kind 3) 0
+    (let ((rc (header-prefixes kind b (c-header b 128 kind) o 0)))
+      (cond ((not (fx= rc 0)) rc)
+            ((fx= (parse-header kind 0 (if (fx= kind 0) 24 20) o -1) 0) 42)
+            ((null-outputs kind b o 0) (parsers (fx+ kind 1) b o))
+            (t 42)))))
+
+;; The measure query header for a token whose low half is 0x55667788. Its high half must be `high`.
+(def- query-token ((b i64) (token i64) (high i64)) -> bool !ffi
+  (c-fill b 24 165)
+  (and (fx= (c-query b 48879 token 3 4) 24) (fx= (ffi-read-u32 b 0) 1364020545) (fx= (ffi-read-u16 b 6) 48879)
+       (fx= (ffi-read-u32 b 8) 1432778632) (fx= (ffi-read-u32 b 12) high) (fx= (ffi-read-u32 b 16) 3)
+       (fx= (ffi-read-u32 b 20) 4)))
+
+;; The measure query header with the four highest token bits clear and set, every parser, and AMBP flags that a later
+;; check rejects but the caller still sees.
+(def- headers ((e i64) (b i64) (o i64) (s i64)) -> i64 !ffi
+  (let* ((r1 (effects e b s 0)) (r2 (if (fx= r1 0) (effect-limits e b o s) r1)))
+    (cond
+      ((not (fx= r2 0)) r2)
+      ((not (and (fx= (c-query 0 1 2 3 4) -1) (query-token b 81684111829661576 19018564)
+                 (query-token b -1071237392777185400 4045550404)))
+       42)
+      (t
+       (let ((rc (parsers 0 b o)))
+         (if (not (fx= rc 0)) rc
+           (progn
+             (c-header b 128 1)
+             (ffi-write-u16 b 6 2)
+             (fresh-outputs o)
+             (must (and (fx= (parse-header 1 b 28 o -1) -1) (fx= (ffi-read-u16 o 0) 2) (fx= (ffi-read-u32 o 16) 9))))))))))
+
+;;; Event decoder. The state s holds four addresses: g, a header, two records and a packet of up to 65,600 bytes, each in
+;;; a block of its own.
+
+(def- state-g ((s i64)) -> i64 !ffi (address-at s 0))
+(def- state-hdr ((s i64)) -> i64 !ffi (address-at s 8))
+(def- state-recs ((s i64)) -> i64 !ffi (address-at s 16))
+(def- wire ((s i64)) -> i64 !ffi (address-at s 24))
+
+;; Decode n bytes at `packet` into blank outputs, fold what came out into the digest and return the status.
+(def- judge-at ((s i64) (profile i64) (packet i64) (n i64) (max i64)) -> i64 !ffi
+  (c-fill (state-hdr s) 16 165)
+  (c-fill (state-recs s) 128 165)
+  (let ((rc (decode profile packet n (state-hdr s) (if (fx= max 0) 0 (state-recs s)) max)))
+    (c-decoded (state-g s) 16 (state-hdr s) 16 (state-recs s) 128 (wire s) rc (pointer-bytes))
+    rc))
+(def- judge ((s i64) (profile i64) (n i64) (max i64)) -> i64 !ffi (judge-at s profile (wire s) n max))
+(def- seed ((s i64) (kind i64)) -> i64 !ffi (c-seed (wire s) 65600 kind))
+(def- mix ((s i64) (v i64)) -> i64 !ffi (c-mix (state-g s) 16 v))
+
+;; Start the digest of a family, and 0 when it ends on pin k.
+(def- start ((s i64)) -> i64 !ffi (c-start (state-g s) 16))
+(def- pinned ((s i64) (k i64)) -> i64 (!ffi !io)
+  (if (fx= (c-pinned (state-g s) 16 k) 1) 0
+    (progn (report "codec family" k (fx+ (state-g s) 8)) 42)))
+
+;; Every truncation of the packet.
+(def- cuts ((s i64) (profile i64) (n i64) (cut i64)) -> i64 !ffi
+  (if (fx= cut n) 0 (progn (judge s profile cut 2) (cuts s profile n (fx+ cut 1)))))
+
+;; Each edge in each field: target, handler, time, arg0, arg1 to arg4 and aux_seq.
+(def- edges ((s i64) (profile i64) (kind i64) (n i64) (at i64) (j i64)) -> i64 !ffi
+  (cond ((fx= j 63) 0)
+        ((fx> at 40) (edges s profile kind n 4 (fx+ j 1)))
+        (t
+         (seed s kind)
+         (c-edge (fx+ (wire s) 20) 44 at j)
+         (judge s profile n 2)
+         (edges s profile kind n (fx+ at (if (fx= at 16) 8 4)) j))))
+
+;; All 256 kinds in one profile. Return the kinds whose valid record was admitted, as bits.
+(def- kinds ((s i64) (profile i64) (kind i64) (admitted i64)) -> i64 !ffi
+  (if (fx= kind 256) admitted
+    (let* ((n (seed s kind)) (rc (judge s profile n 2)))
+      (if (fx> kind 19) 0
+        (progn (cuts s profile n 0) (judge s profile (fx+ n 1) 2) (judge s profile n 0) (edges s profile kind n 4 0)))
+      (kinds s profile (fx+ kind 1) (if (fx= rc 0) (fxxor admitted (fxshl 1 (fxand kind 31))) admitted)))))
+
+;; 1 to 4: profile 0 admits kinds 1 to 9, profile 1 also 11 to 14 and profile 2 also 15 to 19. There is no profile 3.
+(def- fields ((s i64) (profile i64)) -> i64 (!ffi !io)
+  (if (fx= profile 4) 0
+    (progn
+      (start s)
+      (let ((admitted (kinds s profile 0 0))
+            (want (cond ((fx= profile 0) 1022) ((fx= profile 1) 31742) ((fx= profile 2) 1047550) (t 0))))
+        (if (not (fx= admitted want)) 42
+          (let ((rc (pinned s (fx+ profile 1)))) (if (fx= rc 0) (fields s (fx+ profile 1)) rc)))))))
+
+;; 5: swipes around the 768 threshold and its 2:1 rule in every direction, then one step down of a full coordinate.
+(def- swipe-loop ((s i64) (i i64)) -> i64 !ffi
+  (if (fx= i 1015) 0
+    (progn (seed s 11) (c-swipe (fx+ (wire s) 20) 44 i) (judge s 2 64 2) (swipe-loop s (fx+ i 1)))))
+(def- swipes ((s i64)) -> i64 (!ffi !io) (start s) (swipe-loop s 0) (pinned s 5))
+
+;; One bit per answer, and how often a check holds.
+(def- bit ((ok bool)) -> i64 (if ok 1 0))
+
+;; Answers for the texts "/ij" and "ij" at every length up to 3, and for the effect "i\nj", with i and j any byte. `sums`
+;; counts whole routes, two-byte names and effects, 20 bits each.
+(def- texts ((s i64) (b i64) (i i64) (sums i64)) -> i64 !ffi
+  (if (fx= i 65536) sums
+    (let ((x (fxshr i 8)) (y (fxand i 255)))
+      (ffi-write-u8 b 0 47) (ffi-write-u8 b 1 x) (ffi-write-u8 b 2 y)
+      (let* ((r3 (bit (route? b 3))) (n2 (bit (name? (fx+ b 1) 2 2)))
+             (routes (fx+ (bit (route? b 0)) (fx+ (fx* 2 (bit (route? b 1))) (fx+ (fx* 4 (bit (route? b 2))) (fx* 8 r3)))))
+             (names (fx+ (bit (name? (fx+ b 1) 0 2)) (fx+ (fx* 2 (bit (name? (fx+ b 1) 1 2))) (fx* 4 n2))))
+             (nuls (fx+ (bit (nul? b 0)) (fx+ (fx* 2 (bit (nul? b 1))) (fx+ (fx* 4 (bit (nul? b 2))) (fx* 8 (bit (nul? b 3))))))))
+        (ffi-write-u8 b 0 x) (ffi-write-u8 b 1 10)
+        (let ((effect (c-payload b 3)))
+          (mix s (fx+ (fx+ routes (fx* 16 names)) (fx+ (fx* 256 nuls) (fx* 4096 (fx+ effect 32)))))
+          (texts s b (fx+ i 1) (fx+ sums (fx+ r3 (fx+ (fxshl n2 20) (fxshl (bit (fx= effect 0)) 40))))))))))
+
+;; 6: 64 bytes may form a route segment and 39 a name. An effect needs such a name and any ASCII byte but NUL.
+(def- byte-classes ((s i64) (b i64)) -> i64 (!ffi !io)
+  (start s)
+  (cond
+    ((or (route? 0 4294967295) (name? 0 1 1) (nul? 0 4294967295)) 42)
+    ((fx= (texts s b 0 0) (fx+ 4096 (fx+ (fxshl 1521 20) (fxshl 4953 40))))
+     (pinned s 6))
+    (t 42)))
+
+;; Texts of n bytes on, up to one past the longest, each also with a NUL as its last byte.
+(def- lengths ((s i64) (n i64)) -> i64 !ffi
+  (if (fx> n 4097) 0
+    (let* ((last (fx+ (wire s) (if (fx= n 0) 64 (fx+ 63 n)))) (keep (ffi-read-u8 last 0)))
+      (ffi-write-u16 (wire s) 22 n)
+      (judge s 2 (fx+ 64 n) 2)
+      (ffi-write-u8 last 0 0)
+      (judge s 2 (fx+ 64 n) 2)
+      (ffi-write-u8 last 0 keep)
+      (lengths s (fx+ n 1)))))
+(def- second-bytes ((s i64) (v i64)) -> i64 !ffi
+  (if (fx= v 256) 0 (progn (ffi-write-u8 (wire s) 65 v) (judge s 2 66 2) (second-bytes s (fx+ v 1)))))
+
+;; 7 and 8: a deep link and a native event with texts of every length, then of two bytes with any second one.
+(def- event-texts ((s i64) (kind i64) (first i64) (k i64)) -> i64 (!ffi !io)
+  (start s)
+  (seed s kind)
+  (c-fill (fx+ (wire s) 64) 4097 120)
+  (ffi-write-u8 (wire s) 64 first)
+  (lengths s 0)
+  (ffi-write-u16 (wire s) 22 2)
+  (second-bytes s 0)
+  (pinned s k))
+
+;; 9: effect payloads with a name of 64 bytes and a body up to one past 8,192, then a name of 65.
+(def- payload-lengths ((s i64) (n i64)) -> i64 !ffi
+  (if (fx> n 8258) 0 (progn (mix s (c-payload (wire s) n)) (payload-lengths s (fx+ n 1)))))
+(def- payloads ((s i64)) -> i64 (!ffi !io)
+  (start s)
+  (c-fill (wire s) 65600 97)
+  (ffi-write-u8 (wire s) 64 10)
+  (payload-lengths s 0)
+  (let ((longest (c-payload (wire s) 8257)) (over (c-payload (wire s) 8258)))
+    (ffi-write-u8 (wire s) 64 97)
+    (ffi-write-u8 (wire s) 65 10)
+    (if (and (fx= longest 0) (fx= over -1) (fx= (c-payload (wire s) 67) -1)) (pinned s 9) 42)))
+
+;; 10: text and record faults together, across two records. Bad UTF-8 wins, then the first bad record.
+(def- packet-loop ((s i64) (k i64)) -> i64 !ffi
+  (if (fx= k 3012) 0
+    (let ((n (c-packet (wire s) 65600 k))) (judge s (rem (fx/ k 20) 3) n 2) (packet-loop s (fx+ k 1)))))
+(def- packets ((s i64)) -> i64 (!ffi !io) (start s) (packet-loop s 0) (pinned s 10))
+
+;; 11: mutated packets, then a count, a size and a pointer that cannot be right.
+(def- fuzz-loop ((s i64) (i i64)) -> i64 !ffi
+  (if (fx= i 20000) 0
+    (let* ((n (seed s (fx+ 1 (rem (c-next (state-g s) 16) 19)))) (r (c-fuzz (state-g s) 16 (wire s) 65600 n i)))
+      (judge s (fxshr r 32) (fxand r 4294967295) 2)
+      (fuzz-loop s (fx+ i 1)))))
+(def- fuzz ((s i64)) -> i64 (!ffi !io)
+  (start s)
+  (c-seed-rng (state-g s) 16 2034973277)
+  (fuzz-loop s 0)
+  (seed s 2)
+  (put32 (wire s) 16 4294967295)
+  (let* ((count (judge s 2 64 2)) (size (judge s 2 -1 2)) (null (judge-at s 2 0 0 2)))
+    (if (and (fx= count -1) (fx= size -1) (fx= null -1)) (pinned s 11) 42)))
+
+;; Shapes the decoder never passes to the leaf: null and short spans are invalid and store nothing. The text is left to
+;; the caller, since this native event holds only NULs.
+(def- leaf-guards ((s i64) (blank i64)) -> i64 !ffi
+  (let ((w (fx+ (wire s) 20)) (r (state-recs s)))
+    (seed s 18)
+    (ffi-write-u16 (wire s) 22 3)
+    (c-fill r 64 165)
+    (c-fill blank 64 165)
+    (let* ((refused (and (fx= (c-event w 43 r 64 2 7) 65536) (fx= (c-event w 47 r 63 2 7) 65536) (fx= (c-event 0 47 r 64 2 7) 65536)
+                         (fx= (c-event w 47 0 64 2 7) 65536) (fx= (lowest-length w r) 65536) (fx= (c-same r 64 blank 64) 1)))
+           (cut (and (fx= (c-event w 46 r 64 2 7) 65536) (fx= (c-same (fx+ r 56) 8 (fx+ blank 56) 8) 1)))
+           (whole (and (fx= (c-event w 47 r 64 2 7) 3) (fx= (ffi-read-u32 r 56) 7)
+                       ;; The high half of a 64-bit pointer, or the padding after a 32-bit one.
+                       (fx= (ffi-read-u32 r 60) (if (fx= (pointer-bytes) 8) 0 2779096485))))
+           (aux (progn (ffi-write-u8 w 40 1) (fx= (c-event w 47 r 64 2 7) 65539)))
+           (mode (progn (ffi-write-u8 blank 0 97) (fx= (c-scan blank 1 1 3) 0))))
+      (must (and refused cut whole aux mode)))))
+
+;; Writers and headers, in blocks that end where their buffers do.
+(def- run-writers () -> i64 !ffi
+  (let* ((w (alloc 24)) (small (alloc 64)) (blank (alloc 512)) (want (alloc 525)) (got (alloc 512))
+         (text (alloc 65535)) (long (alloc 65567)) (b (alloc 128)) (o (alloc 40)))
+    (c-ramp text 65535)
+    (let* ((r1 (writer-guards w small blank)) (r2 (if (fx= r1 0) (writer-payloads w 0 long text) r1))
+           (r3 (if (fx= r2 0) (writers w want got blank) r2)) (r4 (if (fx= r3 0) (headers w b o (fx+ want 512)) r3)))
+      (release w) (release small) (release blank) (release want) (release got) (release text) (release long) (release b)
+      (release o)
+      r4)))
+
+;; The decoder families, until one fails.
+(def- run-family ((s i64) (b i64) (k i64)) -> i64 (!ffi !io)
+  (let ((rc (cond ((fx= k 0) (fields s 0))
+                  ((fx= k 1) (swipes s))
+                  ((fx= k 2) (byte-classes s b))
+                  ((fx= k 3) (event-texts s 14 47 7))
+                  ((fx= k 4) (event-texts s 18 120 8))
+                  ((fx= k 5) (payloads s))
+                  ((fx= k 6) (packets s))
+                  ((fx= k 7) (fuzz s))
+                  (t (leaf-guards s b)))))
+    (if (or (fx= k 8) (not (fx= rc 0))) rc (run-family s b (fx+ k 1)))))
+(def- run-decoder () -> i64 (!ffi !io)
+  (let* ((s (alloc 32)) (g (alloc 16)) (hdr (alloc 16)) (recs (alloc 128)) (packet (alloc 65600)) (b (alloc 64)))
+    (ffi-write-i64 s 0 g) (ffi-write-i64 s 8 hdr) (ffi-write-i64 s 16 recs) (ffi-write-i64 s 24 packet)
+    (let ((rc (run-family s b 0)))
+      (release s) (release g) (release hdr) (release recs) (release packet) (release b)
+      rc)))
+
+(def run () -> i64 (!ffi !io) (let ((rc (run-writers))) (if (fx= rc 0) (run-decoder) rc)))
+
+;; Node calls run, and a native process main.
+(export-c "run" run () -> i32)
+(def main () -> i64 (!ffi !io) (quit (run)))
