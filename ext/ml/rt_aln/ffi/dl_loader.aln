@@ -1,0 +1,218 @@
+;;; ext/ml/rt_aln/ffi/dl_loader.aln -- Shared-library loading and raw C memory for the pure Alien ML runtime.
+;;; Opens libraries such as libcuda, cuBLASLt and NCCL at run time, so that the runtime starts without them.
+;;; Handles, symbols and C pointers are plain i64 addresses, and 0 is NULL. Call a symbol with call-c-fn.
+;;; Link with: build/alien --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file app.aln --link-exe app --link-lib dl
+
+(module ffi.dl_loader
+  (export RTLD-LAZY-LOCAL
+          dl-open-first dl-sym dl-sym-req dl-close dl-last-error
+          c-alloc c-calloc c-realloc c-free c-alloc-cstr c-strlen
+          c-read-ptr c-write-ptr! c-read-u32 c-write-u32! c-read-i32 c-write-i32!
+          c-read-i64 c-read-i64-fx c-write-i64! c-read-f32 c-write-f32! c-read-f64 c-write-f64!
+          c-memcpy! c-memmove! c-memset!)
+  (import core.error :only (rt-ok rt-err ERR-INVALID-ARG ERR-NOT-FOUND))
+
+  ;; POSIX dynamic loader and C heap
+
+  (extern-c libc-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c libc-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c libc-dlclose "dlclose" ((handle c-ptr)) -> i32)
+  (extern-c libc-dlerror "dlerror" () -> c-ptr)
+  (extern-c libc-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c libc-calloc "calloc" ((count u64) (sz u64)) -> c-ptr)
+  (extern-c libc-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+  (extern-c libc-free "free" ((p c-ptr)) -> void)
+  (extern-c libc-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c libc-memmove "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c libc-memset "memset" ((dst c-ptr) (val i32) (n u64)) -> c-ptr)
+  (extern-c libc-strlen "strlen" ((s c-ptr)) -> u64)
+
+  ;; Library loading
+
+  ;; dlopen flags RTLD_LAZY | RTLD_LOCAL: bind functions on first use and keep the symbols private to the handle.
+  (def RTLD-LAZY-LOCAL () -> i64 1)
+
+  ;; True when s holds a NUL byte, which would cut the C string short. String literals have no NUL escape: "\0" is "0".
+  (def- has-nul-p ((s str)) -> bool
+    (fx>= (bytes-find-byte s 0 0) 0))
+
+  ;; True when s can name a library or symbol. dlopen("") would return the main program instead of failing.
+  (def- c-name-p ((s str)) -> bool
+    (and (fx> (len s) 0) (not (has-nul-p s))))
+
+  ;; Returns and clears this thread's pending loader error, or "" when there is none.
+  (def dl-last-error () -> str !ffi
+    (let ((msg (ffi-read-cstr (libc-dlerror) 65536)))
+      (if (stringp msg) msg "")))
+
+  ;; Adds the reason for one failed candidate to the reasons so far.
+  (def- add-why ((whys str) (why str)) -> str
+    (if (fx= (len whys) 0) why (cat whys "; " why)))
+
+  ;; Tries each candidate in order and gathers why each one failed.
+  (def- open-loop ((candidates (list str)) (flags i64) (whys str)) -> (pair sym any) !ffi
+    (cond
+      ((null candidates) (rt-err (ERR-NOT-FOUND) (cat "dlopen: " whys)))
+      ((not (c-name-p (car candidates)))
+       (rt-err (ERR-INVALID-ARG) "dl-open-first: library name is empty or holds a NUL byte"))
+      (t (let ((handle (libc-dlopen (car candidates) flags)))
+           (if (fx= handle 0)
+             (open-loop (cdr candidates) flags (add-why whys (dl-last-error)))
+             (rt-ok handle))))))
+
+  ;; Opens the first library of candidates that loads: (ok . handle), or (err . RtErr) with the dlerror text of every
+  ;; candidate, because a library that exists but lacks a dependency would else hide behind the last missing name.
+  ;; flags must fit a C int that is not negative.
+  (def dl-open-first ((candidates (list str)) (flags i64)) -> (pair sym any) !ffi
+    (cond
+      ((or (fx< flags 0) (fx> flags 2147483647))
+       (rt-err (ERR-INVALID-ARG) (cat "dl-open-first: flags out of range: " (str flags))))
+      ((null candidates) (rt-err (ERR-INVALID-ARG) "dl-open-first: no candidate libraries"))
+      (t (open-loop candidates flags ""))))
+
+  ;; Returns the address of name in handle, or 0 if missing. A 0 handle finds nothing: C would search the whole process.
+  (def dl-sym ((handle i64) (name str)) -> i64 !ffi
+    (if (or (fx= handle 0) (not (c-name-p name)))
+      0
+      (progn (dl-last-error)
+             (libc-dlsym handle name))))
+
+  ;; Like dl-sym, but returns (ok . address), or (err . RtErr) with the dlerror text.
+  (def dl-sym-req ((handle i64) (name str)) -> (pair sym any) !ffi
+    (cond
+      ((fx= handle 0) (rt-err (ERR-INVALID-ARG) (cat "dl-sym-req: NULL library handle for " name)))
+      ((not (c-name-p name)) (rt-err (ERR-INVALID-ARG) "dl-sym-req: symbol name is empty or holds a NUL byte"))
+      (t (let ((addr (dl-sym handle name)))
+           (if (fx= addr 0)
+             (let ((why (dl-last-error)))
+               (rt-err (ERR-NOT-FOUND) (cat "dlsym " name ": " (if (fx= (len why) 0) "symbol is NULL" why))))
+             (rt-ok addr))))))
+
+  ;; Drops one reference to a library; does nothing for a 0 handle.
+  (def dl-close ((handle i64)) -> nil !ffi
+    (if (fx= handle 0) nil (progn (libc-dlclose handle) nil)))
+
+  ;; C heap. Allocators return 0 for a negative size or when memory runs out, and a unique pointer for size 0.
+
+  ;; Size to request from C, where size 0 may return NULL.
+  (def- at-least-1 ((n i64)) -> i64
+    (if (fx< n 1) 1 n))
+
+  ;; Allocates nbytes of uninitialized memory.
+  (def c-alloc ((nbytes i64)) -> i64 !ffi
+    (if (fx< nbytes 0) 0 (libc-malloc (at-least-1 nbytes))))
+
+  ;; Allocates count zeroed elements of sz bytes; calloc itself rejects a product that overflows.
+  (def c-calloc ((count i64) (sz i64)) -> i64 !ffi
+    (cond
+      ((or (fx< count 0) (fx< sz 0)) 0)
+      ((or (fx= count 0) (fx= sz 0)) (libc-calloc 1 1))
+      (t (libc-calloc count sz))))
+
+  ;; Resizes a block. When it returns 0, the old block is still valid and still owned by the caller.
+  (def c-realloc ((ptr i64) (nbytes i64)) -> i64 !ffi
+    (if (fx< nbytes 0) 0 (libc-realloc ptr (at-least-1 nbytes))))
+
+  ;; Frees a block from the allocators above; does nothing for 0.
+  (def c-free ((ptr i64)) -> nil !ffi
+    (libc-free ptr))
+
+  ;; Copies s into a new NUL-terminated C string that the caller frees with c-free. Raises if s holds a NUL byte.
+  (def c-alloc-cstr ((s str)) -> i64 !ffi
+    (if (has-nul-p s)
+      (error "c-alloc-cstr: string holds a NUL byte")
+      (let* ((n (len s))
+             (p (c-alloc (fx+ n 1))))
+        (if (fx= p 0)
+          0
+          (progn (ffi-write-bytes p n s)
+                 (ffi-write-u8 p n 0)
+                 p)))))
+
+  ;; Length in bytes of the C string at ptr, or 0 for NULL.
+  (def c-strlen ((ptr i64)) -> int !ffi
+    (if (fx= ptr 0) 0 (libc-strlen ptr)))
+
+  ;; Scalar access at byte offset off from p. Every access raises on a NULL p.
+
+  ;; Reads a pointer; raises when the word is outside the i64 fixnum range, so garbage is not used as an address.
+  (def c-read-ptr ((p i64) (off i64)) -> i64 !ffi
+    (ffi-read-i64-fx p off))
+
+  ;; Writes a pointer.
+  (def c-write-ptr! ((p i64) (off i64) (val i64)) -> nil !ffi
+    (ffi-write-ptr p off val))
+
+  ;; Reads a uint32_t.
+  (def c-read-u32 ((p i64) (off i64)) -> i64 !ffi
+    (ffi-read-u32 p off))
+
+  ;; Writes a uint32_t and raises outside 0..2^32-1. ffi-write-i32 stores either signedness, so check the range here.
+  (def c-write-u32! ((p i64) (off i64) (val i64)) -> nil !ffi
+    (if (and (fx>= val 0) (fx<= val 4294967295))
+      (ffi-write-i32 p off val)
+      (error (cat "c-write-u32!: value out of range: " (str val)))))
+
+  ;; Reads an int32_t.
+  (def c-read-i32 ((p i64) (off i64)) -> i64 !ffi
+    (ffi-read-i32 p off))
+
+  ;; Writes an int32_t and raises outside -2^31..2^31-1.
+  (def c-write-i32! ((p i64) (off i64) (val i64)) -> nil !ffi
+    (if (and (fx>= val -2147483648) (fx<= val 2147483647))
+      (ffi-write-i32 p off val)
+      (error (cat "c-write-i32!: value out of range: " (str val)))))
+
+  ;; Reads any int64_t exactly. The result has type int; use c-read-i64-fx where fx arithmetic needs an i64.
+  (def c-read-i64 ((p i64) (off i64)) -> int !ffi
+    (ffi-read-i64 p off))
+
+  ;; Reads an int64_t size, count or handle as an i64; raises outside -2^60..2^60-1.
+  (def c-read-i64-fx ((p i64) (off i64)) -> i64 !ffi
+    (ffi-read-i64-fx p off))
+
+  ;; Writes any int64_t.
+  (def c-write-i64! ((p i64) (off i64) (val int)) -> nil !ffi
+    (ffi-write-i64 p off val))
+
+  ;; Reads a float, widened to f64.
+  (def c-read-f32 ((p i64) (off i64)) -> f64 !ffi
+    (ffi-read-f32 p off))
+
+  ;; Writes val rounded to float.
+  (def c-write-f32! ((p i64) (off i64) (val f64)) -> nil !ffi
+    (ffi-write-f32 p off val))
+
+  ;; Reads a double.
+  (def c-read-f64 ((p i64) (off i64)) -> f64 !ffi
+    (ffi-read-f64 p off))
+
+  ;; Writes a double.
+  (def c-write-f64! ((p i64) (off i64) (val f64)) -> nil !ffi
+    (ffi-write-f64 p off val))
+
+  ;; Block operations. A NULL pointer is allowed only when n is 0, and a negative n raises.
+
+  ;; Raises when a block of n bytes cannot start at p.
+  (def- check-block ((who str) (p i64) (n i64)) -> nil
+    (cond
+      ((fx< n 0) (error (cat who ": negative size " (str n))))
+      ((and (fx= p 0) (fx> n 0)) (error (cat who ": NULL pointer")))
+      (t nil)))
+
+  ;; Copies n bytes between blocks that do not overlap.
+  (def c-memcpy! ((dst i64) (src i64) (n i64)) -> nil !ffi
+    (check-block "c-memcpy!" dst n)
+    (check-block "c-memcpy!" src n)
+    (if (fx= n 0) nil (progn (libc-memcpy dst src n) nil)))
+
+  ;; Copies n bytes between blocks that may overlap.
+  (def c-memmove! ((dst i64) (src i64) (n i64)) -> nil !ffi
+    (check-block "c-memmove!" dst n)
+    (check-block "c-memmove!" src n)
+    (if (fx= n 0) nil (progn (libc-memmove dst src n) nil)))
+
+  ;; Sets n bytes to the low byte of val.
+  (def c-memset! ((dst i64) (val i64) (n i64)) -> nil !ffi
+    (check-block "c-memset!" dst n)
+    (if (fx= n 0) nil (progn (libc-memset dst val n) nil))))

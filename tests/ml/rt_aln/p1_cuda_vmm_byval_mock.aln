@@ -1,0 +1,27 @@
+;;; tests/ml/rt_aln/p1_cuda_vmm_byval_mock.aln -- Mock driver library for p1_ffi_cuda_vmm_test.aln.
+;;; Its two IPC open calls take the 64-byte handle by value, as in cuda.h. The compiler derives where the bytes arrive
+;;; from the C struct, so this checks the convention that ffi.cuda_vmm_ipc writes by hand.
+;;; Build: build/alien -O2 --lib --freestanding --caps ffi --link-shared <out.so> --file <this file>
+
+;; Whether the bytes at h from i on are the test handle, byte i of which is (37 * i + 11) mod 256.
+(def- handle-ok? ((h int) (i i64)) -> bool !ffi
+  (cond
+    ((fx= i 64) t)
+    ((fx= (ffi-read-u8 h i) (fxand (fx+ (fx* 37 i) 11) 255)) (handle-ok? h (fx+ i 1)))
+    (t nil)))
+
+;; Stores base + flags at out for the test handle, and refuses any other with CUDA_ERROR_INVALID_HANDLE.
+(def- open-at ((out int) (h int) (flags i64) (base i64)) -> i64 !ffi
+  (if (handle-ok? h 0) (progn (ffi-write-u64 out 0 (fx+ base flags)) 0) 400))
+
+;; The two versions of the memory call and the event call, told apart by their base.
+(def open-mem-v2 ((out int) (h int) (flags i64)) -> i64 !ffi (open-at out h flags 2097152))
+(def open-mem-v1 ((out int) (h int) (flags i64)) -> i64 !ffi (open-at out h flags 1048576))
+(def open-event ((out int) (h int)) -> i64 !ffi (open-at out h 0 3145728))
+
+(export-c "cuIpcOpenMemHandle_v2" open-mem-v2
+  ((out c-ptr) (h (c-struct "CUipcMemHandle" (a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (i u64))) (flags u32)) -> i32)
+(export-c "cuIpcOpenMemHandle" open-mem-v1
+  ((out c-ptr) (h (c-struct "CUipcMemHandle" (a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (i u64))) (flags u32)) -> i32)
+(export-c "cuIpcOpenEventHandle" open-event
+  ((out c-ptr) (h (c-struct "CUipcEventHandle" (a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (i u64)))) -> i32)

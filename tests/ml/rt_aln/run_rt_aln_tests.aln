@@ -1,0 +1,222 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/rt_aln/run_rt_aln_tests.aln -- Builds and runs every p1_*_test.aln of the pure Alien ML runtime
+;;; (ext/ml/rt_aln). The tests call dlopen and take C callbacks, so each is linked as a native executable. No GPU needed.
+;;; Usage, from the repository root:
+;;;   build/alien-run --lib-dir lib tests/ml/rt_aln/run_rt_aln_tests.aln [--jobs 1..16] [--mode all|o1|o2|o1gc] [NAME...]
+;;; NAME picks tests, such as p1_ffi_dl_test. ALIEN_ML_FAST=1 leaves -O1 out of all. A test passes when it exits with 0,
+;;; prints no failure line, and its last line is its own pass banner: for p1_x_test either "[PASS] p1_x: ... 0 failed", or
+;;; a first word P1_X or P1_X_TEST followed by _PASSED, _PASS or _OK. One more program, all_pr1a_modules, imports every module of
+;;; ext/ml/rt_aln, because modules that work alone can still clash in one program. A test that declares a whole-suite skip counts as one.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Options: jobs, modes, test names (nil for every test), and an error message or "".
+(struct Opts (jobs i64) (modes (list str)) (names (list str)) (err str))
+
+;; One executable: its label, test name, mode and path.
+(struct Exe (label str) (name str) (mode str) (path str))
+
+(def- test-dir () -> str "tests/ml/rt_aln")
+
+;; Modes behind a --mode value, or nil when it is unknown.
+(def- modes-of ((mode str)) -> (list str) (!io !exec)
+  (cond
+    ((equal mode "all") (if (equal (or (sh/getenv "ALIEN_ML_FAST") "") "1") (list "o2" "o1gc") (list "o1" "o2" "o1gc")))
+    ((not (null (member mode (list "o1" "o2" "o1gc")))) (list mode))
+    (t nil)))
+
+;; Compiler flags of a mode.
+(def- mode-flags ((mode str)) -> (list str)
+  (cond ((equal mode "o1") (list "-O1")) ((equal mode "o2") (list "-O2")) (t (list "-O1" "--gc-size" "65536"))))
+
+;; Parses the arguments that follow the script name.
+(def- parse-args ((av (list str)) (o Opts)) -> Opts (!io !exec)
+  (cond
+    ((null av) (opts-with-names o (reverse (opts-names o))))
+    ((and (equal (car av) "--jobs") (pairp (cdr av)))
+     (let ((v (s/parse-int-strict (cadr av))))
+       (if (and (fixnump v) (fx>= v 1) (fx<= v 16))
+         (parse-args (cddr av) (opts-with-jobs o v))
+         (opts-with-err o (cat "invalid --jobs (must be 1..16): " (cadr av))))))
+    ((and (equal (car av) "--mode") (pairp (cdr av)))
+     (let ((modes (modes-of (cadr av))))
+       (if (null modes)
+         (opts-with-err o (cat "invalid --mode: " (cadr av)))
+         (parse-args (cddr av) (opts-with-modes o modes)))))
+    ((s/starts-with (car av) "-") (opts-with-err o (cat "unknown or incomplete option: " (car av))))
+    (t (parse-args (cdr av) (opts-with-names o (cons (car av) (opts-names o)))))))
+
+;; Names of the test files among the entries of the test directory.
+(def- pick-tests ((files (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null files) (s/sort-strings acc))
+    ((and (or (s/starts-with (car files) "p1_core_") (s/starts-with (car files) "p1_ffi_")) (s/ends-with (car files) "_test.aln"))
+     (pick-tests (cdr files) (cons (sub (car files) 0 (fx- (len (car files)) 4)) acc)))
+    (t (pick-tests (cdr files) acc))))
+
+;; First name that is no test, or "".
+(def- unknown-name ((names (list str)) (all (list str))) -> str
+  (cond ((null names) "") ((null (member (car names) all)) (car names)) (t (unknown-name (cdr names) all))))
+
+;; Source file of a test. all_pr1a_modules is generated.
+(def- source-of ((name str) (tmp str)) -> str
+  (if (equal name "all_pr1a_modules") (sh/path-join tmp "all_pr1a_modules.aln") (cat (test-dir) "/" name ".aln")))
+
+;; Every test in every mode.
+(def- exes-of ((names (list str)) (modes (list str)) (tmp str)) -> (list Exe)
+  (if (null names) nil (append (exes-in-modes (car names) modes tmp) (exes-of (cdr names) modes tmp))))
+(def- exes-in-modes ((name str) (modes (list str)) (tmp str)) -> (list Exe)
+  (if (null modes)
+    nil
+    (let ((label (cat name " [" (car modes) "]")))
+      (cons (make-exe label name (car modes) (sh/path-join tmp (cat name "." (car modes))))
+            (exes-in-modes name (cdr modes) tmp)))))
+
+;; Exact list of PR-1A modules checked together for cross-module clashes.
+(def- pr1a-modules () -> (list str)
+  (list "core.context" "core.device" "core.error" "core.kernel_launch" "core.mem_pool"
+        "core.ptx_module" "core.tensor_table" "ffi.cuda_driver" "ffi.cuda_vmm_ipc" "ffi.dl_loader"))
+
+;; Program that imports every module in mods.
+(def- all-modules-src ((mods (list str)) (acc str)) -> str
+  (if (null mods)
+    (let ((n (fx- (len (s/split-str acc "(import ")) 1)))
+      (cat acc "(def main () -> i64 !io (progn (print \"" (if (fx> n 0) "ALL_PR1A_MODULES_PASSED" "ALL_PR1A_MODULES_FAILED")
+           " modules=" (str n) "\") 0))\n"))
+    (all-modules-src (cdr mods) (cat acc "(import " (car mods) " :as m" (str (len acc)) ")\n"))))
+
+;; Environment of every child: the compiler for tests that build a mock library, under both names that they read.
+(def- child-env ((alien str)) -> (list (pair str str))
+  (list (cons "ALIEN" alien) (cons "ALIEN_BIN" alien)))
+
+;; Jobs for sh/run-parallel, as #(id argv env cwd timeout).
+(def- build-specs ((exes (list Exe)) (alien str) (env (list (pair str str))) (tmp str)) -> (list any)
+  (if (null exes)
+    nil
+    (let ((x (car exes)))
+      (cons (vec (exe-label x)
+                 (append (cons alien (mode-flags (exe-mode x)))
+                         (list "--caps" "all" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln" "--file"
+                               (source-of (exe-name x) tmp) "--link-exe" (exe-path x) "--link-lib" "dl"
+                               "--link-lib" "pthread" "--link-lib" "m"))
+                 env nil 600)
+            (build-specs (cdr exes) alien env tmp)))))
+(def- run-specs ((exes (list Exe)) (env (list (pair str str)))) -> (list any)
+  (if (null exes)
+    nil
+    (cons (vec (exe-label (car exes)) (list (exe-path (car exes))) env nil 600) (run-specs (cdr exes) env))))
+
+;; Last line of xs that is not blank, or "".
+(def- last-line ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (last-line (cdr xs) (if (equal (s/trim (car xs)) "") acc (s/trim (car xs))))))
+
+;; Prints the [SKIP] lines of a passed test, which the calling runner counts.
+(def- print-skips ((xs (list str))) -> nil !io
+  (cond ((null xs) nil)
+        ((s/starts-with (s/trim (car xs)) "[SKIP]") (print (car xs)) (print-skips (cdr xs)))
+        (t (print-skips (cdr xs)))))
+
+;; s with the ASCII letters a-z in upper case.
+(def- upper ((s str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len s))
+    (string-join (reverse acc) "")
+    (let ((b (byte s i)))
+      (upper s (fx+ i 1) (cons (bytes-byte (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b)) acc)))))
+
+;; True when last, the last line of test name, is the pass banner of that test. The banner must name the test, so that
+;; a line such as BYPASS or the banner of another program does not count.
+(def- pass-banner? ((name str) (last str)) -> bool
+  (let* ((stem (if (s/ends-with name "_test") (sub name 0 (fx- (len name) 5)) name))
+         (up (upper stem 0 nil))
+         (blank (string-find last " " 0))
+         (word (if (fx< blank 0) last (sub last 0 blank))))
+    (or (and (s/starts-with last (cat "[PASS] " stem ": ")) (s/ends-with last " 0 failed"))
+        (not (null (member word (list (cat up "_PASSED") (cat up "_PASS") (cat up "_OK") (cat up "_TEST_PASSED")
+                                      (cat up "_TEST_PASS") (cat up "_TEST_OK"))))))))
+
+;; True when job result r of a phase, #(label status stdout stderr ms), is a success. A build only needs exit status 0.
+(def- job-ok? ((phase str) (r any)) -> bool
+  (let ((out (cat (at r 2) (at r 3)))
+        (label (at r 0)))
+    (and (fx= (at r 1) 0)
+         (or (not (equal phase "run"))
+             (and (null (tk/fail-lines out))
+                  (or (tk/has-skip-suite out)
+                      (pass-banner? (sub label 0 (string-find label " [" 0)) (last-line (s/split-lines (at r 2)) ""))))))))
+
+;; Number of (stdout . pass?) rows that job-ok? gets wrong for a run of p1_x_test that exits with 0.
+(def- wrong-verdicts ((rows (list (pair str bool))) (wrong i64)) -> i64 !io
+  (if (null rows)
+    wrong
+    (let ((good (equal (job-ok? "run" (vec "p1_x_test [o2]" 0 (car (car rows)) "" 1)) (cdr (car rows)))))
+      (if good nil (print (cat "[FAIL] runner: wrong verdict for the output " (format-sexp (car (car rows))))))
+      (wrong-verdicts (cdr rows) (if good wrong (fx+ wrong 1))))))
+
+;; Checks the runner's own rule before it judges any test: outputs without the banner must fail.
+(def- check-runner () -> i64 !io
+  (wrong-verdicts
+    (list (cons "[PASS] p1_x: 3 checks passed, 0 failed\n" t) (cons "note\nP1_X_TEST_PASSED\n\n" t) (cons "P1_X_OK 3\n" t)
+          (cons "[SKIP-SUITE] p1_x: no device\n" t)
+          (cons "BYPASS\n" nil) (cons "" nil) (cons "PASS\n" nil) (cons "all passed\n" nil) (cons "OTHER_OK\n" nil)
+          (cons "P1_Y_TEST_PASSED\n" nil) (cons "[PASS] p1_x: 3 checks passed, 10 failed\n" nil)
+          (cons "[PASS] p1_x: one check\n" nil) (cons "P1_X_TEST_PASSED\nBYPASS\n" nil)
+          (cons "[FAIL] a\nP1_X_TEST_PASSED\n" nil))
+    0))
+
+;; Prints one line per finished job and returns how many failed. A build passes with exit status 0 and prints nothing.
+(def- report ((phase str) (results (list any)) (failed i64)) -> i64 !io
+  (if (null results)
+    failed
+    (let* ((r (car results))
+           (label (cat phase " " (at r 0)))
+           (out (cat (at r 2) (at r 3)))
+           (last (last-line (s/split-lines (at r 2)) ""))
+           (run? (equal phase "run"))
+           (skip? (and run? (tk/has-skip-suite out)))
+           (ok (job-ok? phase r)))
+      (cond
+        ((and ok skip?) (print-skips (s/split-lines out)))
+        ((not ok) (print (cat "[FAIL] " label ": exit status " (str (at r 1)) "\n" out)))
+        (run? (print (cat "[PASS] " (at r 0) " (" (str (at r 4)) " ms): " last))
+              (print-skips (s/split-lines out)))
+        (t nil))
+      (report phase (cdr results) (if ok failed (fx+ failed 1))))))
+
+;; Builds all executables and then runs them. Runs nothing when a build fails, because a test may be missing then.
+(def- run-all! ((names (list str)) (o Opts) (alien str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_w (write-file (source-of "all_pr1a_modules" tmp) (all-modules-src (pr1a-modules) "")))
+         (exes (exes-of names (opts-modes o) tmp))
+         (env (child-env alien))
+         (bad-builds (report "build" (sh/run-parallel (opts-jobs o) (build-specs exes alien env tmp)) 0))
+         (failed (fx+ (check-runner)
+                      (if (fx= bad-builds 0) (report "run" (sh/run-parallel (opts-jobs o) (run-specs exes env)) 0) bad-builds))))
+    (print (cat (str (len names)) " tests, " (str (len exes)) " executables, " (str failed) " failed"))
+    (if (fx= failed 0) (progn (print "RT_ALN_TESTS_PASSED") 0) 1)))
+
+;; True on Linux with glibc's libraries, which the tests open by name.
+(def- linux? () -> bool !exec
+  (let ((r (sh/exec-cmd (list "uname" "-s") ""))) (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Linux"))))
+
+;; The compiler: ALIEN_BIN or ALIEN when set, else build/alien.
+(def- alien-path () -> str (!io !fs-ro !exec)
+  (let* ((a (or (sh/getenv "ALIEN_BIN") "")) (b (or (sh/getenv "ALIEN") "")))
+    (cond ((fx> (len a) 0) a) ((fx> (len b) 0) b) (t "build/alien"))))
+
+;; Entry point: 0 when every test passed or the host cannot run them, 1 after a failure, 2 for bad arguments.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((av (sys-argv))
+         (n (sh/nproc))
+         (o (parse-args (if (pairp av) (cdr av) nil) (make-opts (cond ((fx> n 8) 8) ((fx< n 1) 1) (t n)) (modes-of "all") nil "")))
+         (all (if (sh/dir-p (test-dir)) (pick-tests (sys-readdir (test-dir)) (list "all_pr1a_modules")) nil))
+         (names (if (null (opts-names o)) all (opts-names o)))
+         (alien (alien-path)))
+    (cond
+      ((not (equal (opts-err o) "")) (print-err (opts-err o)) 2)
+      ((or (null all) (null (cdr all))) (print-err (cat "no tests in " (test-dir) "; run this from the repository root")) 2)
+      ((not (equal (unknown-name names all) "")) (print-err (cat "no such test: " (unknown-name names all))) 2)
+      ((not (linux?)) (tk/skip-suite! "rt_aln" "needs Linux with glibc") 0)
+      ((and (null (sh/which "cc")) (null (sh/which "gcc")) (null (sh/which "clang")))
+       (tk/skip-suite! "rt_aln" "cc/gcc/clang not found") 0)
+      (t (sh/with-temp-dir "rt_aln_tests_" (lambda (tmp) (run-all! names o alien tmp)))))))

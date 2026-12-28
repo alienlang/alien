@@ -1,0 +1,540 @@
+;;; tests/ml/rt_aln/p1_ffi_cuda_vmm_test.aln -- ffi.cuda_vmm_ipc against a mock driver made of C callbacks. Needs no GPU.
+;;;
+;;; Each callback has the C signature of cuda.h and logs its arguments as text, with structs and arrays read from memory.
+;;; Every call of the module runs with a driver that succeeds, that returns an error, and that lacks the symbol.
+;;; Not checked: a real driver.
+;;;
+;;; Run from the repository root (tests/ml/rt_aln/run_rt_aln_tests.aln does this):
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --link-exe /tmp/p1_ffi_cuda_vmm_test \
+;;;     --link-lib dl --link-lib pthread --link-lib m --file tests/ml/rt_aln/p1_ffi_cuda_vmm_test.aln
+;;;   /tmp/p1_ffi_cuda_vmm_test
+
+(import core.error :as e)
+(import ffi.cuda_vmm_ipc :as v)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+
+;; A call to check: symbol, function of the api, value on success, and the logged call.
+(struct (Row !e) (sym str) (run (fn (v/VmmApi) (pair sym any) !e)) (want any) (log str))
+;; A call that must fail with ERR_INVALID_ARG: message, function of the api.
+(struct (Bad !e) (msg str) (run (fn (v/VmmApi) (pair sym any) !e)))
+
+;; ---- Mock driver. Its state is in environment variables, which callbacks can reach ----
+
+;; Sets and reads a variable; an unset one reads as "".
+(def- put-var ((name str) (value str)) -> nil !ffi (progn (c-setenv name value 1) nil))
+(def- var ((name str)) -> str !ffi (or (ffi-read-cstr (c-getenv name) 1048576) ""))
+
+;; CUresult that the mocks return, and the value that they hand out.
+(def- mock-rc () -> i64 !ffi (int (var "P1_MOCK_RC")))
+(def- mock-out () -> int !ffi (int (var "P1_MOCK_OUT")))
+
+;; Prepares the next calls and empties the log.
+(def- arm ((rc i64) (out int)) -> nil !ffi
+  (put-var "P1_MOCK_RC" (str rc))
+  (put-var "P1_MOCK_OUT" (str out))
+  (put-var "P1_MOCK_LOG" ""))
+
+;; Logs a call and returns the CUresult.
+(def- note ((name str) (args (list any))) -> i64 !ffi
+  (let ((old (var "P1_MOCK_LOG")))
+    (put-var "P1_MOCK_LOG" (cat old (if (equal old "") "" "; ") (string-join (cons name (strs args nil)) " ")))
+    (mock-rc)))
+
+;; Shows every element.
+(def- strs ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Like note, and writes the armed value at out when the call succeeds.
+(def- give ((name str) (out int) (args (list any))) -> i64 !ffi
+  (let ((rc (note name args)))
+    (if (fx= rc 0) (ffi-write-u64 out 0 (mock-out)) nil)
+    rc))
+
+;; The same for an int. The value "none" makes a driver that reports success and writes nothing.
+(def- give-int ((name str) (out int) (args (list any))) -> i64 !ffi
+  (let ((rc (note name args)))
+    (if (and (fx= rc 0) (not (equal (var "P1_MOCK_OUT") "none"))) (ffi-write-i32 out 0 (mock-out)) nil)
+    rc))
+
+;; Byte i of the test handle, which covers 0 and bytes above 127. p1_cuda_vmm_byval_mock.aln has the same formula.
+(def- handle-byte ((i i64)) -> i64 (fxand (fx+ (fx* 37 i) 11) 255))
+(def- handle-from ((i i64) (acc (list str))) -> str
+  (if (fx< i 0) (string-join acc "") (handle-from (fx- i 1) (cons (bytes-byte (handle-byte i)) acc))))
+(def- handle64 () -> str (handle-from 63 nil))
+
+;; Shows 64 bytes as "H" if they are the test handle.
+(def- show64 ((x str)) -> str (if (equal x (handle64)) "H" (s/bytes-to-hex x)))
+
+;; Writes the test handle at out when the call succeeds.
+(def- give-handle ((name str) (out int) (args (list any))) -> i64 !ffi
+  (let ((rc (note name args)))
+    (if (fx= rc 0) (ffi-write-bytes out 64 (handle64)) nil)
+    rc))
+
+;; n numbers at p of the given width, as "[a,b]".
+(def- nums ((p int) (width i64) (n i64) (acc (list str))) -> str !ffi
+  (if (fx= n 0)
+    (cat "[" (string-join acc ",") "]")
+    (let ((off (fx* width (fx- n 1))))
+      (nums p width (fx- n 1) (cons (str (if (fx= width 8) (ffi-read-u64 p off) (ffi-read-u32 p off))) acc)))))
+
+;; The IPC calls without a struct argument.
+(def m-ipc-get ((out int) (addr int)) -> i64 !ffi (give-handle "cuIpcGetMemHandle" out (list addr)))
+(def m-ipc-close ((addr int)) -> i64 !ffi (note "cuIpcCloseMemHandle" (list addr)))
+(def m-ipc-get-ev ((out int) (ev int)) -> i64 !ffi (give-handle "cuIpcGetEventHandle" out (list ev)))
+
+;; Joins the eight words of a struct that came by value.
+(def- words ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int)) -> str
+  (cat (bytes-u64 a) (bytes-u64 b) (bytes-u64 c) (bytes-u64 d) (bytes-u64 e) (bytes-u64 f) (bytes-u64 g) (bytes-u64 h)))
+
+;; The IPC open calls as x86-64 sees them: r2..r5 are registers that hold no argument.
+(def m-open-mem-x64 ((out int) (flags i64) (_r2 int) (_r3 int) (_r4 int) (_r5 int)
+                     (a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int)) -> i64 !ffi
+  (give "cuIpcOpenMemHandle" out (list (show64 (words a b c d e f g h)) flags)))
+(def m-open-ev-x64 ((out int) (_r1 i64) (_r2 int) (_r3 int) (_r4 int) (_r5 int)
+                    (a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int)) -> i64 !ffi
+  (give "cuIpcOpenEventHandle" out (list (show64 (words a b c d e f g h)))))
+;; The same as AArch64 sees them.
+(def m-open-mem-a64 ((out int) (h int) (flags i64)) -> i64 !ffi
+  (give "cuIpcOpenMemHandle" out (list (show64 (ffi-read-str h 64)) flags)))
+(def m-open-ev-a64 ((out int) (h int)) -> i64 !ffi
+  (give "cuIpcOpenEventHandle" out (list (show64 (ffi-read-str h 64)))))
+
+;; CUmemAllocationProp: type, handle types, location type and id, metadata pointer, then the allocation flags.
+(def- show-prop ((p int)) -> str !ffi
+  (string-join (strs (list (ffi-read-i32 p 0) (ffi-read-i32 p 4) (ffi-read-i32 p 8) (ffi-read-i32 p 12) (ffi-read-ptr p 16)
+                           (ffi-read-u8 p 24) (ffi-read-u8 p 25) (ffi-read-u16 p 26) (ffi-read-u32 p 28)) nil) ","))
+
+;; Virtual memory. An export writes a handle or a descriptor, and an import reads one.
+(def m-gran ((out int) (prop int) (opt i64)) -> i64 !ffi (give "cuMemGetAllocationGranularity" out (list (show-prop prop) opt)))
+(def m-reserve ((out int) (n int) (align int) (hint int) (flags int)) -> i64 !ffi
+  (give "cuMemAddressReserve" out (list n align hint flags)))
+(def m-addr-free ((addr int) (n int)) -> i64 !ffi (note "cuMemAddressFree" (list addr n)))
+(def m-create ((out int) (n int) (prop int) (flags int)) -> i64 !ffi (give "cuMemCreate" out (list n (show-prop prop) flags)))
+(def m-release ((h int)) -> i64 !ffi (note "cuMemRelease" (list h)))
+(def m-map ((addr int) (n int) (off int) (h int) (flags int)) -> i64 !ffi (note "cuMemMap" (list addr n off h flags)))
+(def m-unmap ((addr int) (n int)) -> i64 !ffi (note "cuMemUnmap" (list addr n)))
+(def m-access ((addr int) (n int) (desc int) (count i64)) -> i64 !ffi
+  (note "cuMemSetAccess" (list addr n (nums desc 4 (fx* 3 count) nil) count)))
+(def m-export ((out int) (h int) (type i64) (flags int)) -> i64 !ffi
+  (if (fx= type 8)
+    (give-handle "cuMemExportToShareableHandle" out (list h type flags))
+    (give-int "cuMemExportToShareableHandle" out (list h type flags))))
+(def m-import ((out int) (os int) (type i64)) -> i64 !ffi
+  (give "cuMemImportFromShareableHandle" out (list (if (fx= type 8) (show64 (ffi-read-str os 64)) os) type)))
+
+;; CUmulticastObjectProp: devices, padding, size, handle types, flags.
+(def- show-mc ((p int)) -> str !ffi
+  (string-join (strs (list (ffi-read-u32 p 0) (ffi-read-u32 p 4) (ffi-read-u64 p 8) (ffi-read-u64 p 16) (ffi-read-u64 p 24)) nil) ","))
+
+;; Multicast.
+(def m-mc-create ((out int) (prop int)) -> i64 !ffi (give "cuMulticastCreate" out (list (show-mc prop))))
+(def m-mc-add ((h int) (dev i64)) -> i64 !ffi (note "cuMulticastAddDevice" (list h dev)))
+(def m-mc-bind ((h int) (off int) (mem int) (moff int) (n int) (flags int)) -> i64 !ffi
+  (note "cuMulticastBindMem" (list h off mem moff n flags)))
+(def m-mc-unbind ((h int) (dev i64) (off int) (n int)) -> i64 !ffi (note "cuMulticastUnbind" (list h dev off n)))
+(def m-mc-gran ((out int) (prop int) (opt i64)) -> i64 !ffi (give "cuMulticastGetGranularity" out (list (show-mc prop) opt)))
+
+;; Peer access.
+(def m-can ((out int) (dev i64) (peer i64)) -> i64 !ffi (give-int "cuDeviceCanAccessPeer" out (list dev peer)))
+(def m-p2p ((out int) (attr i64) (src i64) (dst i64)) -> i64 !ffi (give-int "cuDeviceGetP2PAttribute" out (list attr src dst)))
+(def m-enable ((ctx int) (flags i64)) -> i64 !ffi (note "cuCtxEnablePeerAccess" (list ctx flags)))
+(def m-disable ((ctx int)) -> i64 !ffi (note "cuCtxDisablePeerAccess" (list ctx)))
+(def m-copy ((dst int) (dctx int) (src int) (sctx int) (n int) (stream int)) -> i64 !ffi
+  (note "cuMemcpyPeerAsync" (list dst dctx src sctx n stream)))
+;; Writes the test handle twice as the map, and logs the alignment of its address.
+(def m-tmap ((out int) (dtype i64) (rank i64) (addr int) (dims int) (strides int) (box int) (es int)
+             (il i64) (sw i64) (l2 i64) (oob i64)) -> i64 !ffi
+  (let ((rc (note "cuTensorMapEncodeTiled"
+                  (list (mod out 64) dtype rank addr (nums dims 8 rank nil) (nums strides 8 (fx- rank 1) nil) (nums box 4 rank nil)
+                        (nums es 4 rank nil) il sw l2 oob))))
+    (if (fx= rc 0) (ffi-write-bytes out 128 (cat (handle64) (handle64))) nil)
+    rc))
+
+;; Entry points of IPC and of virtual memory. x64 selects how the two open calls receive their handle.
+(def- syms-a ((x64 bool)) -> (map str int) !ffi
+  (map "cuIpcGetMemHandle" (ffi-callback m-ipc-get ((o c-ptr) (a u64)) -> i32)
+       "cuIpcOpenMemHandle"
+       (if x64
+         (ffi-callback m-open-mem-x64 ((o c-ptr) (n u32) (r2 u64) (r3 u64) (r4 u64) (r5 u64) (a u64) (b u64) (c u64) (d u64)
+                                       (e u64) (f u64) (g u64) (h u64)) -> i32)
+         (ffi-callback m-open-mem-a64 ((o c-ptr) (h c-ptr) (n u32)) -> i32))
+       "cuIpcCloseMemHandle" (ffi-callback m-ipc-close ((a u64)) -> i32)
+       "cuIpcGetEventHandle" (ffi-callback m-ipc-get-ev ((o c-ptr) (a c-ptr)) -> i32)
+       "cuIpcOpenEventHandle"
+       (if x64
+         (ffi-callback m-open-ev-x64 ((o c-ptr) (r1 u32) (r2 u64) (r3 u64) (r4 u64) (r5 u64) (a u64) (b u64) (c u64) (d u64)
+                                      (e u64) (f u64) (g u64) (h u64)) -> i32)
+         (ffi-callback m-open-ev-a64 ((o c-ptr) (h c-ptr)) -> i32))
+       "cuMemGetAllocationGranularity" (ffi-callback m-gran ((o c-ptr) (p c-ptr) (n i32)) -> i32)
+       "cuMemAddressReserve" (ffi-callback m-reserve ((o c-ptr) (n u64) (a u64) (h u64) (f u64)) -> i32)
+       "cuMemAddressFree" (ffi-callback m-addr-free ((a u64) (n u64)) -> i32)
+       "cuMemCreate" (ffi-callback m-create ((o c-ptr) (n u64) (p c-ptr) (f u64)) -> i32)
+       "cuMemRelease" (ffi-callback m-release ((h u64)) -> i32)
+       "cuMemMap" (ffi-callback m-map ((a u64) (n u64) (o u64) (h u64) (f u64)) -> i32)
+       "cuMemUnmap" (ffi-callback m-unmap ((a u64) (n u64)) -> i32)
+       "cuMemSetAccess" (ffi-callback m-access ((a u64) (n u64) (d c-ptr) (c i64)) -> i32)
+       "cuMemExportToShareableHandle" (ffi-callback m-export ((o c-ptr) (h u64) (y i32) (f u64)) -> i32)
+       "cuMemImportFromShareableHandle" (ffi-callback m-import ((o c-ptr) (h c-ptr) (y i32)) -> i32)))
+
+;; Adds the entry points of multicast, peer access and tensor maps.
+(def- syms-all ((x64 bool)) -> (map str int) !ffi
+  (->> (list (cons "cuMulticastCreate" (ffi-callback m-mc-create ((o c-ptr) (p c-ptr)) -> i32))
+             (cons "cuMulticastAddDevice" (ffi-callback m-mc-add ((h u64) (d i32)) -> i32))
+             (cons "cuMulticastBindMem" (ffi-callback m-mc-bind ((h u64) (o u64) (m u64) (p u64) (n u64) (f u64)) -> i32))
+             (cons "cuMulticastUnbind" (ffi-callback m-mc-unbind ((h u64) (d i32) (o u64) (n u64)) -> i32))
+             (cons "cuMulticastGetGranularity" (ffi-callback m-mc-gran ((o c-ptr) (p c-ptr) (n i32)) -> i32))
+             (cons "cuDeviceCanAccessPeer" (ffi-callback m-can ((o c-ptr) (d i32) (p i32)) -> i32))
+             (cons "cuDeviceGetP2PAttribute" (ffi-callback m-p2p ((o c-ptr) (a i32) (s i32) (d i32)) -> i32))
+             (cons "cuCtxEnablePeerAccess" (ffi-callback m-enable ((c c-ptr) (f u32)) -> i32))
+             (cons "cuCtxDisablePeerAccess" (ffi-callback m-disable ((c c-ptr)) -> i32))
+             (cons "cuMemcpyPeerAsync"
+                   (ffi-callback m-copy ((d u64) (dc c-ptr) (s u64) (sc c-ptr) (n u64) (st c-ptr)) -> i32))
+             (cons "cuTensorMapEncodeTiled"
+                   (ffi-callback m-tmap ((o c-ptr) (d i32) (r u32) (a c-ptr) (dm c-ptr) (sd c-ptr) (b c-ptr) (es c-ptr)
+                                         (i i32) (w i32) (l i32) (f i32)) -> i32)))
+    (put-all (syms-a x64))))
+
+;; Adds the pairs kvs to m.
+(def- put-all ((m (map str int)) (kvs (list any))) -> (map str int)
+  (if (null kvs) m (put-all (map-put m (car (car kvs)) (cdr (car kvs))) (cdr kvs))))
+
+;; ---- Calls ----
+
+;; A device address above 4 GiB, a size and a handle: a truncated argument would change them.
+(def- va () -> i64 140187732541440)
+(def- mib2 () -> i64 2097152)
+(def- hnd () -> i64 94107518337024)
+;; What the mocks hand out.
+(def- made () -> i64 140737488289792)
+
+;; A struct of each kind, with a different value in every field.
+(def- prop () -> v/AllocProp (v/make-AllocProp 3 9 1 1 258))
+(def- mc () -> v/MulticastProp (v/make-MulticastProp 8 8589934592 8))
+(def- tmap () -> v/TensorMap
+  (v/make-TensorMap 9 (va) '(4294967296 128 3) '(256 32768) '(64 32 1) '(1 2 1) 0 3 2 1))
+
+;; Rows of IPC and of virtual memory.
+(def- rows-a () -> (list (Row !ffi)) !ffi
+  (list
+    (make-Row "cuIpcGetMemHandle" (lambda (a) (v/cu-ipc-get-mem-handle a (va))) (handle64) "cuIpcGetMemHandle 140187732541440")
+    (make-Row "cuIpcOpenMemHandle" (lambda (a) (v/cu-ipc-open-mem-handle a (handle64) (v/IPC-LAZY-PEER-ACCESS))) (made)
+              "cuIpcOpenMemHandle H 1")
+    (make-Row "cuIpcCloseMemHandle" (lambda (a) (v/cu-ipc-close-mem-handle a (va))) nil "cuIpcCloseMemHandle 140187732541440")
+    (make-Row "cuIpcGetEventHandle" (lambda (a) (v/cu-ipc-get-event-handle a (hnd))) (handle64)
+              "cuIpcGetEventHandle 94107518337024")
+    (make-Row "cuIpcOpenEventHandle" (lambda (a) (v/cu-ipc-open-event-handle a (handle64))) (made) "cuIpcOpenEventHandle H")
+    (make-Row "cuMemGetAllocationGranularity" (lambda (a) (v/cu-mem-get-allocation-granularity a (prop) nil)) (made)
+              "cuMemGetAllocationGranularity 1,9,1,3,0,1,1,258,0 0")
+    (make-Row "cuMemGetAllocationGranularity"
+              (lambda (a) (v/cu-mem-get-allocation-granularity a (v/alloc-prop 0 (v/HANDLE-NONE)) t)) (made)
+              "cuMemGetAllocationGranularity 1,0,1,0,0,0,0,0,0 1")
+    (make-Row "cuMemAddressReserve" (lambda (a) (v/cu-mem-address-reserve a 8589934592 (mib2) (va))) (made)
+              "cuMemAddressReserve 8589934592 2097152 140187732541440 0")
+    (make-Row "cuMemAddressFree" (lambda (a) (v/cu-mem-address-free a (va) 8589934592)) nil
+              "cuMemAddressFree 140187732541440 8589934592")
+    (make-Row "cuMemCreate" (lambda (a) (v/cu-mem-create a 8589934592 (v/alloc-prop 5 (v/HANDLE-POSIX-FD)))) (made)
+              "cuMemCreate 8589934592 1,1,1,5,0,0,0,0,0 0")
+    (make-Row "cuMemRelease" (lambda (a) (v/cu-mem-release a (hnd))) nil "cuMemRelease 94107518337024")
+    (make-Row "cuMemMap" (lambda (a) (v/cu-mem-map a (va) (mib2) 4194304 (hnd))) nil
+              "cuMemMap 140187732541440 2097152 4194304 94107518337024 0")
+    (make-Row "cuMemUnmap" (lambda (a) (v/cu-mem-unmap a (va) (mib2))) nil "cuMemUnmap 140187732541440 2097152")
+    (make-Row "cuMemSetAccess"
+              (lambda (a) (v/cu-mem-set-access a (va) (mib2) (list (cons 2 (v/PROT-READWRITE)) (cons 7 (v/PROT-READ)))))
+              nil "cuMemSetAccess 140187732541440 2097152 [1,2,3,1,7,1] 2")
+    (make-Row "cuMemExportToShareableHandle" (lambda (a) (v/cu-mem-export-to-shareable-handle a (hnd) (v/HANDLE-FABRIC)))
+              (handle64) "cuMemExportToShareableHandle 94107518337024 8 0")
+    (make-Row "cuMemImportFromShareableHandle" (lambda (a) (v/cu-mem-import-from-shareable-handle a (handle64))) (made)
+              "cuMemImportFromShareableHandle H 8")
+    (make-Row "cuMemImportFromShareableHandle" (lambda (a) (v/cu-mem-import-from-shareable-handle a 17)) (made)
+              "cuMemImportFromShareableHandle 17 1")
+    ;; Descriptor 0 is valid and travels as a null pointer.
+    (make-Row "cuMemImportFromShareableHandle" (lambda (a) (v/cu-mem-import-from-shareable-handle a 0)) (made)
+              "cuMemImportFromShareableHandle 0 1")))
+
+;; Rows of multicast, peer access and tensor maps.
+(def- rows-b () -> (list (Row !ffi)) !ffi
+  (list
+    (make-Row "cuMulticastCreate" (lambda (a) (v/cu-multicast-create a (mc))) (made) "cuMulticastCreate 8,0,8589934592,8,0")
+    (make-Row "cuMulticastAddDevice" (lambda (a) (v/cu-multicast-add-device a (hnd) 7)) nil "cuMulticastAddDevice 94107518337024 7")
+    (make-Row "cuMulticastBindMem" (lambda (a) (v/cu-multicast-bind-mem a (hnd) 4096 (va) 8192 (mib2))) nil
+              "cuMulticastBindMem 94107518337024 4096 140187732541440 8192 2097152 0")
+    (make-Row "cuMulticastUnbind" (lambda (a) (v/cu-multicast-unbind a (hnd) 6 4096 (mib2))) nil
+              "cuMulticastUnbind 94107518337024 6 4096 2097152")
+    (make-Row "cuMulticastGetGranularity" (lambda (a) (v/cu-multicast-get-granularity a (mc) nil)) (made)
+              "cuMulticastGetGranularity 8,0,8589934592,8,0 0")
+    (make-Row "cuMulticastGetGranularity" (lambda (a) (v/cu-multicast-get-granularity a (mc) t)) (made)
+              "cuMulticastGetGranularity 8,0,8589934592,8,0 1")
+    (make-Row "cuCtxEnablePeerAccess" (lambda (a) (v/cu-ctx-enable-peer-access a (hnd))) nil "cuCtxEnablePeerAccess 94107518337024 0")
+    (make-Row "cuCtxDisablePeerAccess" (lambda (a) (v/cu-ctx-disable-peer-access a (hnd))) nil "cuCtxDisablePeerAccess 94107518337024")
+    (make-Row "cuMemcpyPeerAsync" (lambda (a) (v/cu-memcpy-peer-async a (va) (hnd) (made) 4096 8589934592 0)) nil
+              "cuMemcpyPeerAsync 140187732541440 94107518337024 140737488289792 4096 8589934592 0")
+    (make-Row "cuTensorMapEncodeTiled" (lambda (a) (v/cu-tensor-map-encode-tiled a (tmap))) (cat (handle64) (handle64))
+              "cuTensorMapEncodeTiled 0 9 3 140187732541440 [4294967296,128,3] [256,32768] [64,32,1] [1,2,1] 0 3 2 1")
+    (make-Row "cuTensorMapEncodeTiled"
+              (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 (va) '(1 2 3 4 5) '(16 32 48 64) '(5 4 3 2 1) '(1 1 1 1 1) 0 0 0 0)))
+              (cat (handle64) (handle64))
+              "cuTensorMapEncodeTiled 0 0 5 140187732541440 [1,2,3,4,5] [16,32,48,64] [5,4,3,2,1] [1,1,1,1,1] 0 0 0 0")))
+
+;; Calls that return an int through a pointer; the mocks hand out 1.
+(def- int-rows () -> (list (Row !ffi)) !ffi
+  (list
+    (make-Row "cuDeviceCanAccessPeer" (lambda (a) (v/cu-device-can-access-peer a 2 7)) t "cuDeviceCanAccessPeer 2 7")
+    (make-Row "cuDeviceGetP2PAttribute" (lambda (a) (v/cu-device-get-p2p-attribute a 3 2 7)) 1 "cuDeviceGetP2PAttribute 3 2 7")
+    (make-Row "cuMemExportToShareableHandle" (lambda (a) (v/cu-mem-export-to-shareable-handle a (hnd) (v/HANDLE-POSIX-FD))) 1
+              "cuMemExportToShareableHandle 94107518337024 1 0")))
+
+;; ---- Checks ----
+
+;; Fails with both values unless they are equal; returns the number of checks passed.
+(def- same ((what str) (got any) (want any) (n i64)) -> i64
+  (if (equal got want)
+    (fx+ n 1)
+    (error (cat "p1_ffi_cuda_vmm: " what "\n  got:  " (format-sexp got) "\n  want: " (format-sexp want)))))
+
+;; Shows a result: a success as its value, an error as "<code>: <message>".
+(def- show ((r (pair sym any))) -> any
+  (if (e/rt-ok? r) (list 'ok (cdr r)) (cat (e/rt-err-code r) ": " (e/rt-err-msg r))))
+
+;; Runs one row with a driver that succeeds, that fails in three ways, and that lacks the symbol.
+(def- check-row ((syms (map str int)) (out int) (row (Row !ffi)) (n i64)) -> i64 !ffi
+  (let* ((name (Row-sym row))
+         (api (v/cu-vmm-from-syms syms))
+         (_1 (arm 0 out))
+         (n1 (same name (show (funcall (Row-run row) api)) (list 'ok (Row-want row)) n))
+         (n2 (same (cat name " arguments") (var "P1_MOCK_LOG") (Row-log row) n1))
+         (_2 (arm 801 out))
+         (n3 (same (cat name " refused") (show (funcall (Row-run row) api))
+                   (cat "ERR_CUDA: " name " returned 801 CUDA_ERROR_NOT_SUPPORTED") n2))
+         (_3 (arm 2 out))
+         (n4 (same (cat name " out of memory") (show (funcall (Row-run row) api))
+                   (cat "ERR_OOM: " name " returned 2 CUDA_ERROR_OUT_OF_MEMORY") n3))
+         (_4 (arm 100 out))
+         (n5 (same (cat name " without a device") (show (funcall (Row-run row) api))
+                   (cat "ERR_NO_CUDA: " name " returned 100 CUDA_ERROR_NO_DEVICE") n4))
+         (_5 (arm 0 out))
+         (n6 (same (cat name " missing") (show (funcall (Row-run row) (v/cu-vmm-from-syms (map-del syms name))))
+                   (cat "ERR_UNSUPPORTED: " name " is not in this CUDA driver") n5)))
+    (same (cat name " missing, calls") (var "P1_MOCK_LOG") "" n6)))
+
+;; Runs every row.
+(def- check-rows ((syms (map str int)) (out int) (rows (list (Row !ffi))) (n i64)) -> i64 !ffi
+  (if (null rows) n (check-rows syms out (cdr rows) (check-row syms out (car rows) n))))
+
+;; Whether every symbol of the module has a row.
+(def- covered? ((names (list str)) (rows (list (Row !ffi)))) -> bool
+  (or (null names) (and (has-row? (car names) rows) (covered? (cdr names) rows))))
+(def- has-row? ((name str) (rows (list (Row !ffi)))) -> bool
+  (and (not (null rows)) (or (equal name (Row-sym (car rows))) (has-row? name (cdr rows)))))
+
+;; Calls whose arguments no driver may see, with the message of each.
+(def- bad-calls () -> (list (Bad !ffi)) !ffi
+  (list
+    (make-Bad "cuIpcOpenMemHandle: a handle has 64 bytes, not 63" (lambda (a) (v/cu-ipc-open-mem-handle a (sub (handle64) 0 63) 0)))
+    (make-Bad "cuIpcOpenEventHandle: a handle has 64 bytes, not 65" (lambda (a) (v/cu-ipc-open-event-handle a (cat (handle64) "x"))))
+    (make-Bad "cuIpcOpenMemHandle: flags = 4294967296 is out of range" (lambda (a) (v/cu-ipc-open-mem-handle a (handle64) 4294967296)))
+    (make-Bad "cuIpcGetMemHandle: addr = 0 is out of range" (lambda (a) (v/cu-ipc-get-mem-handle a 0)))
+    (make-Bad "cuMemRelease: handle = 18446744073709551616 is out of range" (lambda (a) (v/cu-mem-release a 18446744073709551616)))
+    (make-Bad "cuMemRelease: handle = -1 is out of range" (lambda (a) (v/cu-mem-release a -1)))
+    (make-Bad "cuMemAddressReserve: size = 0 is out of range" (lambda (a) (v/cu-mem-address-reserve a 0 0 0)))
+    (make-Bad "cuMemAddressReserve: align = -1 is out of range" (lambda (a) (v/cu-mem-address-reserve a 1 -1 0)))
+    (make-Bad "cuMemCreate: dev = 2147483648 is out of range" (lambda (a) (v/cu-mem-create a 1 (v/alloc-prop 2147483648 0))))
+    (make-Bad "cuMemCreate: usage = 65536 is out of range" (lambda (a) (v/cu-mem-create a 1 (v/make-AllocProp 0 0 0 0 65536))))
+    (make-Bad "cuMemCreate: rdma = 256 is out of range" (lambda (a) (v/cu-mem-create a 1 (v/make-AllocProp 0 0 0 256 0))))
+    (make-Bad "cuMemMap: handle = 0 is out of range" (lambda (a) (v/cu-mem-map a 1 1 0 0)))
+    (make-Bad "cuMemSetAccess: number of devices = 0 is out of range" (lambda (a) (v/cu-mem-set-access a 1 1 nil)))
+    (make-Bad "cuMemSetAccess: device = -1 is out of range" (lambda (a) (v/cu-mem-set-access a 1 1 (list (cons -1 3)))))
+    (make-Bad "cuMemExportToShareableHandle: unknown handle type 2" (lambda (a) (v/cu-mem-export-to-shareable-handle a 1 2)))
+    (make-Bad "cuMemImportFromShareableHandle: needs a file descriptor or a str of 64 bytes"
+              (lambda (a) (v/cu-mem-import-from-shareable-handle a -1)))
+    (make-Bad "cuMemImportFromShareableHandle: needs a file descriptor or a str of 64 bytes"
+              (lambda (a) (v/cu-mem-import-from-shareable-handle a "short")))
+    (make-Bad "cuMulticastCreate: devices = 0 is out of range" (lambda (a) (v/cu-multicast-create a (v/make-MulticastProp 0 1 0))))
+    (make-Bad "cuDeviceCanAccessPeer: peer = -1 is out of range" (lambda (a) (v/cu-device-can-access-peer a 0 -1)))
+    (make-Bad "cuTensorMapEncodeTiled: box = 4294967296 is out of range"
+              (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1) nil '(4294967296) '(1) 0 0 0 0))))
+    (make-Bad "cuTensorMapEncodeTiled: dims, strides, box and elem-strides do not agree on a rank of 1 to 5"
+              (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16 16) '(1 1) '(1 1) 0 0 0 0))))
+    (make-Bad "cuTensorMapEncodeTiled: dims, strides, box and elem-strides do not agree on a rank of 1 to 5"
+              (lambda (a) (v/cu-tensor-map-encode-tiled a
+                        (v/make-TensorMap 0 1 '(1 1 1 1 1 1) '(16 16 16 16 16) '(1 1 1 1 1 1) '(1 1 1 1 1 1) 0 0 0 0))))))
+
+;; Runs every bad call, and checks that no mock was called.
+(def- check-bad ((api v/VmmApi) (calls (list (Bad !ffi))) (n i64)) -> i64 !ffi
+  (if (null calls)
+    (same "calls with bad arguments" (var "P1_MOCK_LOG") "" n)
+    (check-bad api (cdr calls)
+      (same "bad argument" (show (funcall (Bad-run (car calls)) api)) (cat "ERR_INVALID_ARG: " (Bad-msg (car calls))) n))))
+
+;; Values that the driver reports as success but that the caller could not use, and handles that use all 64 bits, which
+;; must come back whole so that the caller can release them.
+(def- check-unusable ((api v/VmmApi) (n i64)) -> i64 !ffi
+  (let* ((_1 (arm 0 0))
+         (n1 (same "null handle" (show (v/cu-mem-create api 4096 (v/alloc-prop 0 0)))
+                   "ERR_INTERNAL: cuMemCreate succeeded but returned 0" n))
+         (n2 (check-wide api '(1152921504606846975 1152921504606846976 9223372036854775808 18446744073709551615) n1))
+         (_3 (arm 0 -1))
+         (n3 (same "no descriptor" (show (v/cu-mem-export-to-shareable-handle api 1 (v/HANDLE-POSIX-FD)))
+                   "ERR_INTERNAL: cuMemExportToShareableHandle succeeded without a descriptor" n2))
+         (_4 (put-var "P1_MOCK_OUT" "none"))
+         (n4 (same "descriptor not written" (e/rt-err-code (v/cu-mem-export-to-shareable-handle api 1 (v/HANDLE-POSIX-FD)))
+                   "ERR_INTERNAL" n3))
+         (_5 (arm 0 0)))
+    (same "no peer access" (show (v/cu-device-can-access-peer api 0 1)) (list 'ok nil) n4)))
+
+;; Takes each of hs as an address and as a handle from the driver, maps one at the other and releases both.
+(def- check-wide ((api v/VmmApi) (hs (list int)) (n i64)) -> i64 !ffi
+  (if (null hs)
+    n
+    (let* ((h (car hs))
+           (x (str h))
+           (_1 (arm 0 h))
+           (n1 (same "wide handle" (show (v/cu-mem-create api 4096 (v/alloc-prop 0 0))) (list 'ok h) n))
+           (n2 (same "wide address" (show (v/cu-mem-address-reserve api 4096 0 h)) (list 'ok h) n1))
+           (n3 (same "wide IPC address" (show (v/cu-ipc-open-mem-handle api (handle64) 0)) (list 'ok h) n2))
+           (_2 (arm 0 0))
+           (rs (list (v/cu-mem-map api h 4096 0 h) (v/cu-mem-unmap api h 4096) (v/cu-mem-release api h)
+                     (v/cu-mem-address-free api h 4096) (v/cu-ipc-close-mem-handle api h))))
+      (->> n3
+        (same "use and release of a wide handle"
+          rs
+          (list (cons 'ok nil) (cons 'ok nil) (cons 'ok nil) (cons 'ok nil) (cons 'ok nil)))
+        (same "a wide handle reaches the driver whole"
+          (var "P1_MOCK_LOG")
+          (cat "cuMemMap " x " 4096 0 " x " 0; cuMemUnmap " x " 4096; cuMemRelease " x "; cuMemAddressFree " x
+               " 4096; cuIpcCloseMemHandle " x))
+        (check-wide api (cdr hs))))))
+
+;; Reserves, maps, sets access and gives everything back, each step with what the previous one returned.
+(def- check-sequence ((api v/VmmApi) (n i64)) -> i64 !ffi
+  (let* ((p (v/alloc-prop 1 (v/HANDLE-NONE)))
+         (_1 (arm 0 (mib2)))
+         (g (e/rt-val (v/cu-mem-get-allocation-granularity api p nil)))
+         (_2 (put-var "P1_MOCK_OUT" "77"))
+         (h (e/rt-val (v/cu-mem-create api (fx* 2 g) p)))
+         (_3 (put-var "P1_MOCK_OUT" (str (va))))
+         (a (e/rt-val (v/cu-mem-address-reserve api (fx* 2 g) g 0)))
+         (_4 (e/rt-val (v/cu-mem-map api a (fx* 2 g) 0 h)))
+         (_5 (e/rt-val (v/cu-mem-set-access api a (fx* 2 g) (list (cons 1 (v/PROT-READWRITE))))))
+         (_6 (e/rt-val (v/cu-mem-unmap api a (fx* 2 g))))
+         (_7 (e/rt-val (v/cu-mem-release api h)))
+         (_8 (e/rt-val (v/cu-mem-address-free api a (fx* 2 g)))))
+    (same "virtual memory sequence" (var "P1_MOCK_LOG")
+          (string-join '("cuMemGetAllocationGranularity 1,0,1,1,0,0,0,0,0 0" "cuMemCreate 4194304 1,0,1,1,0,0,0,0,0 0"
+                         "cuMemAddressReserve 4194304 2097152 0 0" "cuMemMap 140187732541440 4194304 0 77 0"
+                         "cuMemSetAccess 140187732541440 4194304 [1,1,3] 1" "cuMemUnmap 140187732541440 4194304"
+                         "cuMemRelease 77" "cuMemAddressFree 140187732541440 4194304") "; ")
+          n)))
+
+;; Passes x as every size, alignment, offset and extent of the calls that take one.
+(def- size-calls ((api v/VmmApi) (x int)) -> (list any) !ffi
+  (let ((p (v/alloc-prop 0 (v/HANDLE-NONE)))
+        (m (v/make-MulticastProp 1 x 0)))
+    (list (v/cu-mem-address-reserve api x x 0) (v/cu-mem-create api x p) (v/cu-mem-map api 1 x x 1) (v/cu-mem-unmap api 1 x)
+          (v/cu-mem-set-access api 1 x (list (cons 0 (v/PROT-READWRITE)))) (v/cu-mem-address-free api 1 x)
+          (v/cu-multicast-create api m) (v/cu-multicast-get-granularity api m nil) (v/cu-multicast-bind-mem api 1 x 1 x x)
+          (v/cu-multicast-unbind api 1 0 x x) (v/cu-memcpy-peer-async api 1 1 1 1 x 0)
+          (v/cu-tensor-map-encode-tiled api (v/make-TensorMap 0 1 (list x x) (list x) '(1 1) '(1 1) 0 0 0 0)))))
+
+;; What the driver sees of these calls.
+(def- size-log ((x str)) -> str
+  (string-join (list (cat "cuMemAddressReserve " x " " x " 0 0") (cat "cuMemCreate " x " 1,0,1,0,0,0,0,0,0 0")
+                     (cat "cuMemMap 1 " x " " x " 1 0") (cat "cuMemUnmap 1 " x) (cat "cuMemSetAccess 1 " x " [1,0,3] 1")
+                     (cat "cuMemAddressFree 1 " x) (cat "cuMulticastCreate 1,0," x ",0,0")
+                     (cat "cuMulticastGetGranularity 1,0," x ",0,0 0") (cat "cuMulticastBindMem 1 " x " 1 " x " " x " 0")
+                     (cat "cuMulticastUnbind 1 0 " x " " x) (cat "cuMemcpyPeerAsync 1 1 1 1 " x " 0")
+                     (cat "cuTensorMapEncodeTiled 0 0 2 1 [" x "," x "] [" x "] [1,1] [1,1] 0 0 0 0")) "; "))
+
+;; "ok" or the error code of each result.
+(def- codes ((rs (list any)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (codes (cdr rs) (cons (if (e/rt-ok? (car rs)) "ok" (e/rt-err-code (car rs))) acc))))
+;; A list of n copies of x, in order. Short hand for one expected result of n calls.
+(def- copies ((x str) (n i64)) -> (list str) (if (fx= n 0) nil (cons x (copies x (fx- n 1)))))
+
+;; Uses each granularity gs that the driver reports, from 2^60 on, as a size. It must reach the driver whole.
+(def- check-large-sizes ((api v/VmmApi) (gs (list int)) (n i64)) -> i64 !ffi
+  (if (null gs)
+    n
+    (let* ((_1 (arm 0 (car gs)))
+           (g (e/rt-val (v/cu-mem-get-allocation-granularity api (v/alloc-prop 0 (v/HANDLE-NONE)) nil)))
+           (n1 (same "large granularity" g (car gs) n))
+           (_2 (arm 0 4096)))
+      (->> n1
+        (same (cat "calls with size " (str g))
+          (codes (size-calls api g) nil)
+          (copies "ok" 12))
+        (same "a large size reaches the driver whole"
+          (var "P1_MOCK_LOG")
+          (size-log (str g)))
+        (check-large-sizes api (cdr gs))))))
+
+;; Sizes that no u64 holds are refused before the driver is called.
+(def- check-refused-sizes ((api v/VmmApi) (xs (list int)) (n i64)) -> i64 !ffi
+  (if (null xs)
+    n
+    (let ((_ (arm 0 4096)))
+      (->> n
+        (same (cat "calls with size " (str (car xs)))
+          (codes (size-calls api (car xs)) nil)
+          (copies "ERR_INVALID_ARG" 12))
+        (same "a refused size does not reach the driver" (var "P1_MOCK_LOG") "")
+        (check-refused-sizes api (cdr xs))))))
+
+;; Loading: a missing library, a library without any symbol, and a library handle of the caller.
+(def- check-open ((n i64)) -> i64 !ffi
+  (let* ((none (v/cu-vmm-open "libp1-no-such-driver.so.1"))
+         (n1 (same "missing library" (e/rt-err-code none) "ERR_NO_CUDA" n))
+         (n2 (same "dlerror text" (s/contains (e/rt-err-msg none) "libp1-no-such-driver.so.1: cannot open") t n1))
+         (api (e/rt-val (v/cu-vmm-open "libc.so.6")))
+         (n3 (same "library without the symbols" (v/cu-vmm-missing api (v/ALL-SYMS)) (v/ALL-SYMS) n2))
+         (n4 (same "null library handle" (e/rt-err-code (v/cu-vmm-from-lib 0)) "ERR_INVALID_ARG" n3))
+         (bad-path "ERR_INVALID_ARG: cu-vmm-open: library path is empty or holds a NUL byte")
+         (n5 (same "empty path does not open the main program" (show (v/cu-vmm-open "")) bad-path n4))
+         (n6 (same "path with a NUL byte" (show (v/cu-vmm-open (cat "libc.so.6" (bytes-byte 0) "x"))) bad-path n5)))
+    (same "close" (show (v/cu-vmm-close api)) (list 'ok nil) n6)))
+
+;; Opens handles through a library whose functions take a C struct by value.
+(def- check-by-value ((so str) (n i64)) -> i64 !ffi
+  (let* ((api (e/rt-val (v/cu-vmm-open so)))
+         (bad (cat (sub (handle64) 0 63) "x"))
+         (n1 (same "by value: missing symbols" (v/cu-vmm-missing api (v/IPC-SYMS))
+                   '("cuIpcGetMemHandle" "cuIpcCloseMemHandle" "cuIpcGetEventHandle") n))
+         (n2 (same "by value: cuIpcOpenMemHandle_v2 comes first" (show (v/cu-ipc-open-mem-handle api (handle64) 0)) (list 'ok 2097152) n1))
+         (n3 (same "by value: flags" (show (v/cu-ipc-open-mem-handle api (handle64) 9)) (list 'ok 2097161) n2))
+         (n4 (same "by value: event" (show (v/cu-ipc-open-event-handle api (handle64))) (list 'ok 3145728) n3))
+         (n5 (same "by value: last byte" (show (v/cu-ipc-open-mem-handle api bad 0))
+                   "ERR_CUDA: cuIpcOpenMemHandle returned 400 CUDA_ERROR_INVALID_HANDLE" n4))
+         (n6 (same "borrowed library" (show (v/cu-ipc-open-event-handle (e/rt-val (v/cu-vmm-from-lib (c-dlopen so 2))) (handle64)))
+                   (list 'ok 3145728) n5)))
+    (same "by value: close" (show (v/cu-vmm-close api)) (list 'ok nil) n6)))
+
+;; Builds the library of check-by-value in dir with the compiler of the suite.
+(def- build-by-value ((dir str)) -> str !exec
+  (let* ((so (sh/path-join dir "libp1_byval_mock.so"))
+         (env (sh/getenv "ALIEN_BIN"))
+         (r (sh/exec-cmd (list (if (and (stringp env) (not (equal env ""))) env "build/alien") "-O2" "--lib" "--freestanding"
+                               "--caps" "ffi" "--link-shared" so "--file" "tests/ml/rt_aln/p1_cuda_vmm_byval_mock.aln") "")))
+    (if (fx= (at r 0) 0) so (error (cat "p1_ffi_cuda_vmm: cannot build the by-value mock: " (at r 1) (at r 2))))))
+
+;; Runs all checks from the repository root.
+(def main () -> i64 (!ffi !io !fs !fs-ro !exec !try)
+  (let* ((x64 (not (equal (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "aarch64")))
+         (syms (syms-all x64))
+         (api (v/cu-vmm-from-syms syms))
+         (all (append (rows-a) (append (rows-b) (int-rows))))
+         (n0 (same "symbols without a row" (covered? (v/ALL-SYMS) all) t 0))
+         (n1 (same "missing symbols of the mock" (v/cu-vmm-missing api (v/ALL-SYMS)) nil n0))
+         (n2 (->> n1 (check-rows syms (made) (rows-a)) (check-rows syms (made) (rows-b)) (check-rows syms 1 (int-rows))))
+         (_ (arm 0 (made)))
+         (n3 (->> n2 (check-bad api (bad-calls)) (check-unusable api) (check-sequence api)
+                  (check-large-sizes api '(1152921504606846976 2305843009213693952 18446744073709551615))
+                  (check-refused-sizes api '(18446744073709551616 1329227995784915872903807060280344576 -1)) (check-open)))
+         (n4 (sh/with-temp-dir "p1_vmm_" (lambda (dir) (check-by-value (build-by-value dir) n3)))))
+    (print (cat "symbols: " (str (length (v/ALL-SYMS))) ", checks passed: " (str n4)))
+    (print "P1_FFI_CUDA_VMM_TEST_OK")
+    0))

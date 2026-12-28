@@ -1,0 +1,190 @@
+;;; ext/ml/rt_aln/core/ptx_module.aln -- Per-session cache of CUDA modules and kernel functions.
+;;;
+;;; PTX comes from Alien emitters through a thunk, which runs only when the module is not cached. The driver
+;;; entry points are raw C function pointers (dlsym results), called in place with call-c-fn:
+;;;   load-fn    cuModuleLoadDataEx(CUmodule *out, const void *image, unsigned n, CUjit_option *, void **)
+;;;   get-fn-fn  cuModuleGetFunction(CUfunction *out, CUmodule mod, const char *name)
+;;;   unload-fn  cuModuleUnload(CUmodule mod)
+;;;
+;;; Alien values are immutable, so every operation returns a PtxStep: the cache to use from now on, and the
+;;; result, (ok . handle) or (err . RtErr). Keep the returned cache after an error too: a failed function lookup
+;;; may have loaded a module.
+
+(module core.ptx_module
+  (export PtxCache PtxStep ptxstep-cache ptxstep-res
+          ptx-cache-new ptx-cache-mod-count ptx-cache-fn-count ptx-cache-orphan-count
+          ptx-get-or-load! ptx-get-fn! ptx-unload-all!)
+  (import internal_util :only (has-nul-byte-loop))
+  (import core.error :as e)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Modules by module key, functions by "module key:function name", and orphans by handle, each with its module key.
+  ;; An orphan is a module that the driver refused to unload and that may still be loaded. Keying the orphans by handle
+  ;; lets a load drop one handle without scanning the others. No lookup returns an orphan; ptx-unload-all! tries it again.
+  (struct PtxCache
+    (mods (map str i64))
+    (fns (map str i64))
+    (orphans (map i64 str)))
+
+  ;; The cache after an operation, and the handle or the error of that operation.
+  (struct PtxStep
+    (cache PtxCache)
+    (res (pair sym any)))
+
+  ;; An empty cache. Use one per session, because handles belong to one CUDA context.
+  (def ptx-cache-new () -> PtxCache
+    (make-ptxcache (make-map) (make-map) (make-map)))
+
+  ;; Number of loaded modules.
+  (def ptx-cache-mod-count ((cache PtxCache)) -> i64
+    (map-len (ptxcache-mods cache)))
+
+  ;; Number of resolved functions.
+  (def ptx-cache-fn-count ((cache PtxCache)) -> i64
+    (map-len (ptxcache-fns cache)))
+
+  ;; Number of refused modules that may still be loaded.
+  (def ptx-cache-orphan-count ((cache PtxCache)) -> i64
+    (map-len (ptxcache-orphans cache)))
+
+  ;; True when s contains a NUL byte, which would cut a C string short.
+  (def- has-nul? ((s str)) -> bool
+    (has-nul-byte-loop s 0 (len s)))
+
+  ;; A step that fails and leaves the cache as it is.
+  (def- step-err ((cache PtxCache) (code str) (msg str)) -> PtxStep
+    (make-ptxstep cache (e/rt-err code msg)))
+
+  ;; Judges a driver call that returns a handle: rc must be 0 and the handle must not be NULL.
+  (def- handle-result ((what str) (key str) (rc i64) (h int)) -> (pair sym any)
+    (cond
+      ((not (fx= rc 0)) (e/rt-err (e/cuda-rc-code rc) (cat what " failed for " key ": CUresult " (str rc))))
+      ((not (fixnump h)) (e/rt-err (e/ERR-CUDA) (cat what " returned an invalid handle for " key)))
+      ((fx= h 0) (e/rt-err (e/ERR-CUDA) (cat what " returned NULL for " key)))
+      (t (e/rt-ok h))))
+
+  ;; Loads one PTX image. The out cell starts as NULL, so a driver that never writes it is caught.
+  (def- load-image! ((key str) (ptx str) (load-fn i64)) -> (pair sym any) !ffi
+    (let ((cell (c-malloc 8)))
+      (if (fx= cell 0)
+        (e/rt-err (e/ERR-OOM) "ptx-get-or-load!: out of host memory")
+        (progn
+          (ffi-write-i64 cell 0 0)
+          (let* ((rc (call-c-fn (c-fn (ptr c-str u32 ptr ptr) -> i32) load-fn cell ptx 0 0 0))
+                 (h (ffi-read-ptr cell 0)))
+            (c-free cell)
+            (handle-result "cuModuleLoadDataEx" key rc h))))))
+
+  ;; Resolves one function of a loaded module.
+  (def- find-function! ((cu-mod i64) (key str) (fn-name str) (get-fn-fn i64)) -> (pair sym any) !ffi
+    (let ((cell (c-malloc 8)))
+      (if (fx= cell 0)
+        (e/rt-err (e/ERR-OOM) "ptx-get-fn!: out of host memory")
+        (progn
+          (ffi-write-i64 cell 0 0)
+          (let* ((rc (call-c-fn (c-fn (ptr ptr c-str) -> i32) get-fn-fn cell cu-mod fn-name))
+                 (h (ffi-read-ptr cell 0)))
+            (c-free cell)
+            (handle-result "cuModuleGetFunction" key rc h))))))
+
+  ;; Caches new module h under key. When the driver hands out the handle of an orphan again, the orphan is gone, and a
+  ;; second unload of its handle would hit the new module. One map deletion drops that handle, however many orphans
+  ;; there are, so loads do not get slower as orphans pile up.
+  (def- add-module ((cache PtxCache) (key str) (h i64)) -> PtxCache
+    (make-ptxcache (map-put (ptxcache-mods cache) key h) (ptxcache-fns cache) (map-del (ptxcache-orphans cache) h)))
+
+  ;; Returns the module of mod-key, loading the PTX of ptx-thunk on the first use. A failed load is not cached,
+  ;; so the next call runs the thunk again.
+  (def (ptx-get-or-load! !e) ((cache PtxCache) (mod-key str) (ptx-thunk (fn () str !e)) (load-fn i64))
+      -> PtxStep (!ffi !e)
+    (let ((hit (map-get-or (ptxcache-mods cache) mod-key 0)))
+      (cond
+        ((not (fx= hit 0)) (make-ptxstep cache (e/rt-ok hit)))
+        ((fx= (len mod-key) 0) (step-err cache (e/ERR-INVALID-ARG) "ptx-get-or-load!: empty module key"))
+        ((fx<= load-fn 0) (step-err cache (e/ERR-NO-CUDA) "ptx-get-or-load!: cuModuleLoadDataEx is not resolved"))
+        (t
+         (let ((ptx (ptx-thunk)))
+           (cond
+             ((fx= (len ptx) 0) (step-err cache (e/ERR-INVALID-ARG) (cat "ptx-get-or-load!: empty PTX for " mod-key)))
+             ((has-nul? ptx) (step-err cache (e/ERR-INVALID-ARG) (cat "ptx-get-or-load!: NUL byte in the PTX of " mod-key)))
+             (t
+              (let ((r (load-image! mod-key ptx load-fn)))
+                (if (e/rt-ok? r)
+                  (make-ptxstep (add-module cache mod-key (cdr r)) r)
+                  (make-ptxstep cache r))))))))))
+
+  ;; Looks fn-name up in the module of `step` and caches it under key.
+  (def- add-function! ((step PtxStep) (key str) (fn-name str) (get-fn-fn i64)) -> PtxStep !ffi
+    (if (not (e/rt-ok? (ptxstep-res step)))
+      step
+      (let* ((cache (ptxstep-cache step))
+             (r (find-function! (cdr (ptxstep-res step)) key fn-name get-fn-fn)))
+        (if (e/rt-ok? r)
+          (make-ptxstep (ptxcache-with-fns cache (map-put (ptxcache-fns cache) key (cdr r))) r)
+          (make-ptxstep cache r)))))
+
+  ;; Returns function fn-name of module mod-key, loading the module first when it is not cached. A PTX name has
+  ;; no ':', so the last ':' of a key always separates the module key from the name.
+  (def (ptx-get-fn! !e) ((cache PtxCache) (mod-key str) (ptx-thunk (fn () str !e)) (fn-name str)
+                         (load-fn i64) (get-fn-fn i64)) -> PtxStep (!ffi !e)
+    (let* ((key (cat mod-key ":" fn-name))
+           (hit (map-get-or (ptxcache-fns cache) key 0)))
+      (cond
+        ((or (fx= (len fn-name) 0) (has-nul? fn-name) (fx>= (string-find fn-name ":" 0) 0))
+         (step-err cache (e/ERR-INVALID-ARG) (cat "ptx-get-fn!: invalid function name for module " mod-key)))
+        ((not (fx= hit 0)) (make-ptxstep cache (e/rt-ok hit)))
+        ((fx<= get-fn-fn 0) (step-err cache (e/ERR-NO-CUDA) "ptx-get-fn!: cuModuleGetFunction is not resolved"))
+        (t (add-function! (ptx-get-or-load! cache mod-key ptx-thunk load-fn) key fn-name get-fn-fn)))))
+
+  ;; Puts (key . handle) of each key in front of acc, so that the last key comes first.
+  (def- mod-records ((keys (list str)) (mods (map str i64)) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null keys)
+      acc
+      (mod-records (cdr keys) mods (cons (cons (car keys) (map-get-or mods (car keys) 0)) acc))))
+
+  ;; Puts (module key . handle) of each handle in front of acc, so that the last handle comes first.
+  (def- orphan-records ((handles (list i64)) (orphans (map i64 str)) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null handles)
+      acc
+      (orphan-records (cdr handles) orphans (cons (cons (map-get-or orphans (car handles) "") (car handles)) acc))))
+
+  ;; True when rc proves that a module handle is gone: CUDA is not initialized (3) or is deinitialized (4), the handle is
+  ;; invalid (400), or its context is destroyed (709). Such a handle must not stay for a retry, because the driver may
+  ;; hand its number to a live module of another session. Every other failure keeps the module. An invalid context
+  ;; (201), for example, can only mean that no context is current, while the module stays loaded in its own context.
+  (def- handle-gone? ((rc i64)) -> bool
+    (or (fx= rc 3) (fx= rc 4) (fx= rc 400) (fx= rc 709)))
+
+  ;; Unloads the modules of todo, one call per handle, going on after an error. Kept holds only the refused modules that
+  ;; may still be loaded, by handle; a handle that the driver proves gone is reported and dropped. The result is the
+  ;; number unloaded or the first error. The new cache has only orphans, so a later lookup never returns a refused handle.
+  (def- unload-loop! ((todo (list (pair str i64))) (unload-fn i64) (n i64) (seen (map i64 bool)) (kept (map i64 str))
+                      (bad (? (pair sym any)))) -> PtxStep !ffi
+    (if (null todo)
+      (make-ptxstep (make-ptxcache (make-map) (make-map) kept) (if (null bad) (e/rt-ok n) bad))
+      (let ((rec (car todo)))
+        (if (map-has seen (cdr rec))
+          (unload-loop! (cdr todo) unload-fn n seen kept bad)
+          (let* ((rc (call-c-fn (c-fn (ptr) -> i32) unload-fn (cdr rec)))
+                 (seen (map-put seen (cdr rec) t))
+                 (bad (if (or (fx= rc 0) (not (null bad))) bad (handle-result "cuModuleUnload" (car rec) rc 0))))
+            (cond
+              ((fx= rc 0) (unload-loop! (cdr todo) unload-fn (fx+ n 1) seen kept bad))
+              ((handle-gone? rc) (unload-loop! (cdr todo) unload-fn n seen kept bad))
+              (t (unload-loop! (cdr todo) unload-fn n seen (map-put kept (cdr rec) (car rec)) bad))))))))
+
+  ;; Unloads every module and every orphan: (ok . number). A module that the driver refused to unload becomes an orphan of
+  ;; the new cache when it may still be loaded: the next call tries it again, and the next use of its key loads a new
+  ;; module. A handle that the driver proves gone is reported in the error and is not kept. An unresolved unload-fn
+  ;; unloads nothing and keeps the whole cache.
+  (def ptx-unload-all! ((cache PtxCache) (unload-fn i64)) -> PtxStep !ffi
+    (let* ((mods (ptxcache-mods cache))
+           (orphans (ptxcache-orphans cache))
+           (todo (mod-records (reverse (map-keys mods)) mods
+                              (orphan-records (reverse (map-keys orphans)) orphans nil))))
+      (cond
+        ((null todo) (make-ptxstep (ptx-cache-new) (e/rt-ok 0)))
+        ((fx<= unload-fn 0) (step-err cache (e/ERR-NO-CUDA) "ptx-unload-all!: cuModuleUnload is not resolved"))
+        (t (unload-loop! todo unload-fn 0 (make-map) (make-map) nil))))))

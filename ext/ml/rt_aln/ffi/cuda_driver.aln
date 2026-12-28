@@ -1,0 +1,818 @@
+;;; ext/ml/rt_aln/ffi/cuda_driver.aln -- CUDA Driver API (libcuda.so.1) over dlopen/dlsym and call-c-fn, with no C shim
+;;; and no link-time CUDA dependency.
+;;;
+;;; cu-load! resolves every symbol of sym-rows into a CuApi, and each wrapper calls one entry of that table. A wrapper
+;;; takes the api first, then the driver's own arguments in C order without the out-pointers, and returns (ok . value)
+;;; or (err . RtErr) of core.error. Handles, device pointers and host pointers are plain integers. Codes of RtErr:
+;;;   ERR_NO_CUDA         the driver is not loaded, or it reports no device (100)
+;;;   ERR_CUDA_INIT_FAIL  libcuda was found but cannot be loaded, or lacks a required symbol
+;;;   ERR_UNSUPPORTED     this driver version lacks an optional symbol
+;;;   ERR_INVALID_ARG     an argument does not fit its C type; the driver was not called
+;;;   ERR_OOM             the driver (2) or the host is out of memory
+;;;   ERR_CUDA            any other CUresult, given by number and name in the message
+;;;
+;;; IPC, multicast and virtual memory calls are in ffi.cuda_vmm_ipc.
+
+(module ffi.cuda_driver
+  (export CuApi cuapi-p cuapi-handle cuapi-is-mock cu-null-api cu-symbol-names CU-TENSOR-MAP-BYTES
+          ;; Loader.
+          cu-load! cu-load-path! cu-load-from-handle cu-load-with cu-unload! cu-loaded? cu-available?
+          ;; Raw results and entry points, for the custody modules of core.
+          cu-rc-err cu-err-rc cu-fn-module-load cu-fn-module-get-fn cu-fn-module-unload cu-fn-launch cu-fn-launch-ex
+          ;; Driver, devices and errors.
+          cu-init cu-driver-version cu-device-count cu-device-get cu-device-name cu-device-total-mem cu-device-attr
+          cu-device-pci-bus-id cu-device-uuid cu-device-p2p-attr cu-device-can-access-peer cu-error-name cu-error-string
+          ;; Contexts.
+          cu-primary-ctx-retain cu-primary-ctx-release cu-primary-ctx-state cu-ctx-set-current cu-ctx-get-current
+          cu-ctx-push cu-ctx-pop cu-ctx-sync cu-ctx-get-device cu-ctx-id cu-ctx-stream-priority-range
+          cu-ctx-enable-peer-access
+          ;; Memory.
+          cu-mem-alloc cu-mem-free cu-mem-alloc-host cu-mem-host-alloc cu-mem-free-host cu-mem-host-register
+          cu-mem-host-unregister cu-mem-host-device-ptr cu-mem-alloc-async cu-mem-free-async cu-mem-get-info
+          cu-pointer-attr cu-device-default-mempool cu-mempool-set-attr cu-mempool-get-attr cu-mempool-trim-to
+          ;; Copies and fills.
+          cu-memcpy-h2d cu-memcpy-d2h cu-memcpy-d2d cu-memcpy-h2d-async cu-memcpy-d2h-async cu-memcpy-d2d-async
+          cu-memcpy-2d-async cu-memcpy-batch-async cu-memset-d8 cu-memset-d16 cu-memset-d32 cu-memset-d8-async
+          cu-memset-d16-async cu-memset-d32-async
+          ;; Streams and events.
+          cu-stream-create cu-stream-create-prio cu-stream-destroy cu-stream-sync cu-stream-query cu-stream-ctx
+          cu-stream-wait-event cu-stream-wait-value64 cu-stream-write-value64 cu-event-create cu-event-destroy
+          cu-event-record cu-event-record-flags cu-event-sync cu-event-query cu-event-elapsed-ms
+          ;; Modules, libraries and launches.
+          cu-module-load-data cu-module-load-data-ex cu-module-unload cu-module-get-fn cu-library-load-data
+          cu-library-unload cu-library-get-kernel cu-kernel-set-attr cu-func-set-attr cu-func-get-attr
+          cu-func-param-info cu-kernel-param-info cu-launch-kernel cu-launch-kernel-ex cu-tensor-map-encode-tiled
+          ;; Graph capture and replay.
+          cu-stream-begin-capture cu-stream-end-capture cu-stream-is-capturing cu-stream-capture-info
+          cu-stream-update-capture-deps cu-thread-exchange-capture-mode cu-graph-instantiate cu-graph-launch
+          cu-graph-exec-update cu-graph-exec-destroy cu-graph-destroy cu-graph-get-nodes cu-graph-node-type
+          cu-graph-kernel-node-get cu-graph-exec-kernel-node-set cu-graph-memcpy-node-get cu-graph-exec-memcpy-node-set
+          cu-graph-memset-node-get cu-graph-exec-memset-node-set)
+
+  (import core.error :only (rt-ok rt-err rt-ok? rt-err-code rt-err-msg cuda-rc-code ERR-INVALID-ARG ERR-NO-CUDA ERR-CUDA
+                            ERR-OOM ERR-CUDA-INIT-FAIL ERR-UNSUPPORTED))
+
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlerror "dlerror" () -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((handle c-ptr)) -> i32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Loaded driver. fns holds one C function pointer per row of sym-rows, 0 where the driver lacks it; owned tells
+  ;; whether cu-unload! may close handle.
+  (struct CuApi (handle int) (owned bool) (is-mock bool) (loaded bool) (fns i64-vec))
+
+  ;; ---- Symbol table -------------------------------------------------------------------------------------------------
+
+  ;; Rows (symbol need fallback): need is req or opt, and fallback is an older name with the same C signature. The
+  ;; macros below turn a symbol into its row number at compile time, so this list is the only place that fixes the
+  ;; order. Names are strings because the reader folds the case of Alien symbols.
+  (def- sym-rows () -> (list (list any))
+    '(("cuInit" req) ("cuDriverGetVersion" opt) ("cuDeviceGetCount" opt) ("cuDeviceGet" req)
+      ("cuDeviceGetName" opt) ("cuDeviceTotalMem_v2" opt) ("cuDeviceGetAttribute" opt)
+      ("cuDeviceGetPCIBusId" opt) ("cuDeviceGetUuid_v2" opt "cuDeviceGetUuid") ("cuDeviceGetP2PAttribute" opt)
+      ("cuDeviceCanAccessPeer" opt) ("cuGetErrorName" opt) ("cuGetErrorString" opt)
+      ("cuDevicePrimaryCtxRetain" req) ("cuDevicePrimaryCtxRelease_v2" req "cuDevicePrimaryCtxRelease")
+      ("cuDevicePrimaryCtxGetState" opt) ("cuCtxSetCurrent" req) ("cuCtxGetCurrent" opt)
+      ("cuCtxPushCurrent_v2" opt "cuCtxPushCurrent") ("cuCtxPopCurrent_v2" opt "cuCtxPopCurrent")
+      ("cuCtxSynchronize" opt) ("cuCtxGetDevice" opt) ("cuCtxGetId" opt) ("cuCtxGetStreamPriorityRange" opt)
+      ("cuCtxEnablePeerAccess" opt) ("cuMemAlloc_v2" req) ("cuMemFree_v2" req) ("cuMemAllocHost_v2" opt)
+      ("cuMemHostAlloc" opt) ("cuMemFreeHost" opt) ("cuMemHostRegister_v2" opt) ("cuMemHostUnregister" opt)
+      ("cuMemHostGetDevicePointer_v2" opt) ("cuMemAllocAsync" opt) ("cuMemFreeAsync" opt)
+      ("cuMemGetInfo_v2" opt) ("cuPointerGetAttribute" opt) ("cuDeviceGetDefaultMemPool" opt)
+      ("cuMemPoolSetAttribute" opt) ("cuMemPoolGetAttribute" opt) ("cuMemPoolTrimTo" opt)
+      ("cuMemcpyHtoD_v2" req) ("cuMemcpyDtoH_v2" req) ("cuMemcpyDtoD_v2" opt) ("cuMemcpyHtoDAsync_v2" opt)
+      ("cuMemcpyDtoHAsync_v2" opt) ("cuMemcpyDtoDAsync_v2" opt) ("cuMemcpy2DAsync_v2" opt)
+      ("cuMemcpyBatchAsync_v2" opt) ("cuMemsetD8_v2" opt) ("cuMemsetD16_v2" opt) ("cuMemsetD32_v2" opt)
+      ("cuMemsetD8Async" req) ("cuMemsetD16Async" opt) ("cuMemsetD32Async" req) ("cuStreamCreate" req)
+      ("cuStreamCreateWithPriority" opt) ("cuStreamDestroy_v2" req) ("cuStreamSynchronize" req)
+      ("cuStreamQuery" opt) ("cuStreamGetCtx" opt) ("cuStreamWaitEvent" opt)
+      ("cuStreamWaitValue64_v2" opt "cuStreamWaitValue64")
+      ("cuStreamWriteValue64_v2" opt "cuStreamWriteValue64") ("cuEventCreate" req) ("cuEventDestroy_v2" req)
+      ("cuEventRecord" req) ("cuEventRecordWithFlags" opt) ("cuEventSynchronize" req) ("cuEventQuery" opt)
+      ("cuEventElapsedTime" opt) ("cuModuleLoadData" opt) ("cuModuleLoadDataEx" req) ("cuModuleUnload" req)
+      ("cuModuleGetFunction" req) ("cuLibraryLoadData" opt) ("cuLibraryUnload" opt) ("cuLibraryGetKernel" opt)
+      ("cuKernelSetAttribute" opt) ("cuFuncSetAttribute" opt) ("cuFuncGetAttribute" opt)
+      ("cuFuncGetParamInfo" opt) ("cuKernelGetParamInfo" opt) ("cuLaunchKernel" req) ("cuLaunchKernelEx" opt)
+      ("cuTensorMapEncodeTiled" opt) ("cuStreamBeginCapture_v2" opt) ("cuStreamEndCapture" opt)
+      ("cuStreamIsCapturing" opt) ("cuStreamGetCaptureInfo_v2" opt) ("cuStreamUpdateCaptureDependencies" opt)
+      ("cuThreadExchangeStreamCaptureMode" opt) ("cuGraphInstantiateWithFlags" opt)
+      ("cuGraphInstantiate_v2" opt) ("cuGraphLaunch" opt) ("cuGraphExecUpdate_v2" opt)
+      ("cuGraphExecDestroy" opt) ("cuGraphDestroy" opt) ("cuGraphGetNodes" opt) ("cuGraphNodeGetType" opt)
+      ("cuGraphKernelNodeGetParams_v2" opt) ("cuGraphExecKernelNodeSetParams_v2" opt)
+      ("cuGraphMemcpyNodeGetParams" opt) ("cuGraphExecMemcpyNodeSetParams" opt)
+      ("cuGraphMemsetNodeGetParams" opt) ("cuGraphExecMemsetNodeSetParams" opt)))
+
+  ;; (name required? fallback-or-nil) of every row, for tests and diagnostics.
+  (def cu-symbol-names () -> (list any) (rows-info (sym-rows) nil))
+
+  ;; Loop of cu-symbol-names.
+  (def- rows-info ((rows (list (list any))) (acc (list any))) -> (list any)
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows)) (alt (cdr (cdr r))))
+        (rows-info (cdr rows)
+                   (cons (list (car r) (eq (nth 1 r) 'req) (if (null alt) nil (car alt))) acc)))))
+
+  ;; Row number of a symbol. Runs at compile time, where an unknown name stops the build.
+  (def- row-ix (name rows i)
+    (cond ((null rows) (error (cat "cuda_driver: no row for " name)))
+          ((equal (car (car rows)) name) i)
+          (t (row-ix name (cdr rows) (fx+ i 1)))))
+
+  ;; ---- Results and argument checks ----------------------------------------------------------------------------------
+
+  ;; Range tests for the C parameter types. call-c-fn would trap on a misfit; the wrappers return ERR_INVALID_ARG.
+  (def- u64? ((x int)) -> bool (and (>= x 0) (<= x 18446744073709551615)))
+  (def- u32? ((x int)) -> bool (and (>= x 0) (<= x 4294967295)))
+  (def- u16? ((x int)) -> bool (and (>= x 0) (<= x 65535)))
+  (def- u8? ((x int)) -> bool (and (>= x 0) (<= x 255)))
+  (def- i32? ((x int)) -> bool (and (>= x -2147483648) (<= x 2147483647)))
+  ;; bytes-byte because string literals have no escape for NUL.
+  (def- cstr? ((s str)) -> bool (fx< (string-find s (bytes-byte 0) 0) 0))
+
+  ;; Compile-time: tests for the arguments that are plain variables, in signature order. Literals, expressions and the
+  ;; out-buffer variable skip are the wrapper's own and need none.
+  (def- arg-tests (sig args skip acc)
+    (if (null sig)
+      (reverse acc)
+      (let* ((a (car args))
+             (ty (car sig))
+             (f (cond ((or (eq ty 'c-ptr) (eq ty 'u64)) 'u64?) ((eq ty 'i32) 'i32?) ((eq ty 'u32) 'u32?)
+                      ((eq ty 'c-str) 'cstr?) ((eq ty 'u8) 'u8?) ((eq ty 'u16) 'u16?)
+                      (t (error (cat "cuda_driver: no test for " (symbol-to-string ty)))))))
+        (arg-tests (cdr sig) (cdr args) skip
+                   (if (and (symbolp a) (not (eq a skip))) (cons (list f a) acc) acc)))))
+
+  ;; Error of a call whose symbol is absent: a driver that was never loaded, or one that is too old.
+  (def- no-sym ((api CuApi) (name str)) -> (pair sym any)
+    (if (cuapi-loaded api)
+      (rt-err (ERR-UNSUPPORTED) (cat "this CUDA driver has no " name))
+      (rt-err (ERR-NO-CUDA) (cat name ": CUDA driver not loaded"))))
+
+  ;; Error of a call with an argument that does not fit its C type.
+  (def- bad-arg ((name str)) -> (pair sym any)
+    (rt-err (ERR-INVALID-ARG) (cat name ": argument out of range for its C type")))
+
+  ;; Function pointer of a symbol, 0 when absent.
+  (defmacro fn-ptr (api name)
+    `(i64-vec-ref (cuapi-fns ,api) ,(row-ix name (sym-rows) 0)))
+
+  ;; Checks the arguments, calls the symbol with rc bound to its CUresult, and evaluates body.
+  (defmacro cu-rc (api name rc body sig &rest args)
+    `(let ((fp# (fn-ptr ,api ,name)))
+       (cond ((= fp# 0) (no-sym ,api ,name))
+             ((not (and t ,@(arg-tests sig args nil nil))) (bad-arg ,name))
+             (t (let ((,rc (call-c-fn (c-fn ,sig -> i32) fp# ,@args))) ,body)))))
+
+  ;; Call without an out-pointer: (ok . nil) on success.
+  (defmacro cu-void (api name sig &rest args)
+    `(cu-rc ,api ,name rc# (if (fx= rc# 0) (rt-ok nil) (cu-rc-err ,api ,name rc#)) ,sig ,@args))
+
+  ;; Call that writes into a zeroed host buffer: out is (var bytes), and result is evaluated on success, before the
+  ;; buffer is released.
+  (defmacro cu-out (api name out result sig &rest args)
+    `(let ((fp# (fn-ptr ,api ,name)))
+       (cond ((= fp# 0) (no-sym ,api ,name))
+             ((not (and t ,@(arg-tests sig args (car out) nil))) (bad-arg ,name))
+             (t (let ((,(car out) (c-calloc 1 ,(nth 1 out))))
+                  (if (= ,(car out) 0)
+                    (rt-err (ERR-OOM) ,(cat name ": host allocation failed"))
+                    (let* ((rc# (call-c-fn (c-fn ,sig -> i32) fp# ,@args))
+                           (res# (if (fx= rc# 0) ,result (cu-rc-err ,api ,name rc#))))
+                      (c-free ,(car out))
+                      res#)))))))
+
+  ;; Call that creates an object: (ok . handle), and an error if the driver reports success with a null handle.
+  (defmacro cu-new (api name out sig &rest args)
+    `(cu-out ,api ,name (,out 8) (new-handle ,name ,out) ,sig ,@args))
+
+  ;; Result of cu-new, with the handle in the cell at p.
+  (def- new-handle ((name str) (p int)) -> (pair sym any) !ffi
+    (let ((h (ffi-read-u64 p 0)))
+      (if (= h 0) (rt-err (ERR-CUDA) (cat name " succeeded but returned a null handle")) (rt-ok h))))
+
+  ;; ---- Driver errors ------------------------------------------------------------------------------------------------
+
+  ;; Text that cuGetErrorName or cuGetErrorString (function pointer fp) gives for rc, or "" when it has none.
+  (def- err-text ((fp int) (rc i64)) -> str !ffi
+    (let ((p (if (= fp 0) 0 (c-calloc 1 8))))
+      (if (= p 0)
+        ""
+        (let* ((r (call-c-fn (c-fn (i32 c-ptr) -> i32) fp rc p))
+               (s (if (fx= r 0) (ffi-read-cstr (ffi-read-ptr p 0) 4096) nil)))
+          (c-free p)
+          (if (stringp s) s "")))))
+
+  ;; Error for the nonzero CUresult rc of symbol name: its number, and its name when the driver knows it.
+  (def- cu-rc-err ((api CuApi) (name str) (rc i64)) -> (pair sym any) !ffi
+    (let ((en (err-text (fn-ptr api "cuGetErrorName") rc)))
+      (rt-err (cuda-rc-code rc)
+            (cat name " failed: " (str rc) (if (equal en "") "" (cat " (" en ")"))))))
+
+  ;; CUresult behind the result r of a wrapper: 0 on success. Reads the number that cu-rc-err put into the message. An
+  ;; error that never reached the driver counts as INVALID_VALUE (1), OUT_OF_MEMORY (2), NOT_INITIALIZED (3) or
+  ;; NOT_SUPPORTED (801), and any other one as UNKNOWN (999).
+  (def cu-err-rc ((r (pair sym any))) -> i64
+    (let* ((msg (rt-err-msg r))
+           (code (rt-err-code r))
+           (at-rc (string-find msg " failed: " 0))
+           (rc (if (fx< at-rc 0) 0 (digits-at msg (fx+ at-rc 9) 0))))
+      (cond ((rt-ok? r) 0)
+            ((fx> rc 0) rc)
+            ((equal code (ERR-INVALID-ARG)) 1)
+            ((equal code (ERR-OOM)) 2)
+            ((equal code (ERR-NO-CUDA)) 3)
+            ((equal code (ERR-UNSUPPORTED)) 801)
+            (t 999))))
+
+  ;; Value of the decimal digits of s from byte i on, at most 9 digits. 0 without digits.
+  (def- digits-at ((s str) (i i64) (acc i64)) -> i64
+    (let ((d (if (fx< i (len s)) (fx- (byte s i) 48) -1)))
+      (if (or (fx< d 0) (fx> d 9) (fx> acc 99999999)) acc (digits-at s (fx+ i 1) (fx+ (fx* acc 10) d)))))
+
+  ;; C function pointers that core.ptx_module and core.kernel_launch call in place, 0 when the driver lacks one.
+  (def cu-fn-module-load ((api CuApi)) -> i64 (fn-ptr api "cuModuleLoadDataEx"))
+  (def cu-fn-module-get-fn ((api CuApi)) -> i64 (fn-ptr api "cuModuleGetFunction"))
+  (def cu-fn-module-unload ((api CuApi)) -> i64 (fn-ptr api "cuModuleUnload"))
+  (def cu-fn-launch ((api CuApi)) -> i64 (fn-ptr api "cuLaunchKernel"))
+  (def cu-fn-launch-ex ((api CuApi)) -> i64 (fn-ptr api "cuLaunchKernelEx"))
+
+  ;; Result of the two calls below, with the address of the driver's text in the cell at p.
+  (def- text-res ((name str) (p int)) -> (pair sym any) !ffi
+    (let ((s (ffi-read-cstr (ffi-read-ptr p 0) 4096)))
+      (if (stringp s) (rt-ok s) (rt-err (ERR-CUDA) (cat name " succeeded but returned no text")))))
+
+  ;; Symbolic name of a CUresult, such as CUDA_ERROR_OUT_OF_MEMORY. The driver refuses a code that it does not know,
+  ;; usually with INVALID_VALUE (1), and that refusal is the error of this call.
+  (def cu-error-name ((api CuApi) (rc i64)) -> (pair sym any) !ffi
+    (cu-out api "cuGetErrorName" (p 8) (text-res "cuGetErrorName" p) (i32 c-ptr) rc p))
+
+  ;; The driver's description of a CUresult. Fails like cu-error-name.
+  (def cu-error-string ((api CuApi) (rc i64)) -> (pair sym any) !ffi
+    (cu-out api "cuGetErrorString" (p 8) (text-res "cuGetErrorString" p) (i32 c-ptr) rc p))
+
+  ;; ---- Loader -------------------------------------------------------------------------------------------------------
+
+  ;; Api of a session without CUDA: every wrapper answers ERR_NO_CUDA.
+  (def cu-null-api () -> CuApi (make-cuapi 0 nil nil nil (i64-vec-make (len (sym-rows)) 0)))
+
+  ;; Address of a row's symbol, or of its fallback, or 0.
+  (def- (find-row !e) ((lookup (fn (str) int !e)) (row any)) -> int !e
+    (let ((p (lookup (car row))))
+      (if (and (= p 0) (not (null (cdr (cdr row))))) (lookup (nth 2 row)) p)))
+
+  ;; Resolves rows in order. Returns (ok . reversed pointers), or (err . name) at the first missing required symbol.
+  (def- (find-rows !e) ((lookup (fn (str) int !e)) (rows any) (acc (list int))) -> (pair sym any) !e
+    (if (null rows)
+      (rt-ok acc)
+      (let ((p (find-row lookup (car rows))))
+        (if (and (= p 0) (eq (nth 1 (car rows)) 'req))
+          (cons 'err (car (car rows)))
+          (find-rows lookup (cdr rows) (cons p acc))))))
+
+  ;; Builds an api from any name -> address function. handle is only stored, and cu-unload! closes it if owned.
+  (def (cu-load-with !e) ((lookup (fn (str) int !e)) (handle int) (owned bool) (is-mock bool)) -> (pair sym any) !e
+    (let ((r (find-rows lookup (sym-rows) nil)))
+      (if (rt-ok? r)
+        (rt-ok (make-cuapi handle owned is-mock t (i64-vec-from-list (reverse (cdr r)))))
+        (rt-err (ERR-CUDA-INIT-FAIL) (cat "libcuda lacks the required symbol " (cdr r))))))
+
+  ;; Builds an api from a dlopen handle that the caller keeps and closes.
+  (def cu-load-from-handle ((handle int)) -> (pair sym any) !ffi
+    (if (= handle 0)
+      (rt-err (ERR-NO-CUDA) "null libcuda handle")
+      (cu-load-with (lambda (name) (c-dlsym handle name)) handle nil nil)))
+
+  ;; True for the two loader messages (glibc, musl) that say libcuda.so.1 itself is absent. Anything else, such as a
+  ;; missing dependency of libcuda or an unreadable file, is a broken installation.
+  (def- absent? ((msg str)) -> bool
+    (or (equal msg "libcuda.so.1: cannot open shared object file: No such file or directory")
+        (equal msg "Error loading shared library libcuda.so.1: No such file or directory")))
+
+  ;; Opens a driver library by path or soname (RTLD_NOW) and builds an api that owns it. dlopen("") would return the main
+  ;; program, so an empty path is refused.
+  (def cu-load-path! ((path str) (is-mock bool)) -> (pair sym any) !ffi
+    (if (or (equal path "") (not (cstr? path)))
+      (rt-err (ERR-INVALID-ARG) "cu-load-path!: library path is empty or holds a NUL byte")
+      (let ((h (c-dlopen path 2)))
+        (if (= h 0)
+          (let* ((e (ffi-read-cstr (c-dlerror) 4096)) (msg (if (stringp e) e "unknown")))
+            (rt-err (if (absent? msg) (ERR-NO-CUDA) (ERR-CUDA-INIT-FAIL)) (cat "dlopen(" path ") failed: " msg)))
+          (let ((r (cu-load-with (lambda (name) (c-dlsym h name)) h t is-mock)))
+            (if (rt-ok? r) nil (c-dlclose h))
+            r)))))
+
+  ;; Value of an environment variable, or "" when unset.
+  (def- env-str ((name str)) -> str !ffi
+    (let ((v (ffi-read-cstr (c-getenv name) 4096))) (if (stringp v) v "")))
+
+  ;; Loads libcuda.so.1, or the test library in ALIEN_ML_CUDA_LIB if ALIEN_ML_ALLOW_MOCK is 1. Does not call cuInit.
+  (def cu-load! () -> (pair sym any) !ffi
+    (let ((mock (if (equal (env-str "ALIEN_ML_ALLOW_MOCK") "1") (env-str "ALIEN_ML_CUDA_LIB") "")))
+      (if (equal mock "") (cu-load-path! "libcuda.so.1" nil) (cu-load-path! mock t))))
+
+  ;; Closes a library that cu-load! or cu-load-path! opened. The api and its copies must not be used afterwards.
+  (def cu-unload! ((api CuApi)) -> (pair sym any) !ffi
+    (if (and (cuapi-owned api) (not (fx= (c-dlclose (cuapi-handle api)) 0)))
+      (rt-err (ERR-CUDA) "dlclose(libcuda) failed")
+      (rt-ok nil)))
+
+  ;; True when a driver is loaded, whether or not it has a device.
+  (def cu-loaded? ((api CuApi)) -> bool (cuapi-loaded api))
+
+  ;; True when the driver is loaded, initializes and has at least one device.
+  (def cu-available? ((api CuApi)) -> bool !ffi
+    (and (cuapi-loaded api)
+         (rt-ok? (cu-init api 0))
+         (let ((n (cu-device-count api))) (and (rt-ok? n) (> (cdr n) 0)))))
+
+  ;; ---- Driver and devices -------------------------------------------------------------------------------------------
+
+  ;; Initializes the driver. flags must be 0.
+  (def cu-init ((api CuApi) (flags i64)) -> (pair sym any) !ffi
+    (cu-void api "cuInit" (u32) flags))
+
+  ;; Highest CUDA version of the driver, 1000 * major + 10 * minor.
+  (def cu-driver-version ((api CuApi)) -> (pair sym any) !ffi
+    (cu-out api "cuDriverGetVersion" (p 8) (rt-ok (ffi-read-i32 p 0)) (c-ptr) p))
+
+  ;; Number of visible devices.
+  (def cu-device-count ((api CuApi)) -> (pair sym any) !ffi
+    (cu-out api "cuDeviceGetCount" (p 8) (rt-ok (ffi-read-i32 p 0)) (c-ptr) p))
+
+  ;; Device handle of an ordinal. 0 is a valid handle.
+  (def cu-device-get ((api CuApi) (ordinal i64)) -> (pair sym any) !ffi
+    (cu-out api "cuDeviceGet" (p 8) (rt-ok (ffi-read-i32 p 0)) (c-ptr i32) p ordinal))
+
+  ;; Device name, cut to 255 bytes.
+  (def cu-device-name ((api CuApi) (dev i64)) -> (pair sym any) !ffi
+    (cu-out api "cuDeviceGetName" (p 256) (rt-ok (ffi-read-cstr p 256)) (c-ptr i32 i32) p 255 dev))
+
+  ;; Device memory in bytes.
+  (def cu-device-total-mem ((api CuApi) (dev i64)) -> (pair sym any) !ffi
+    (cu-out api "cuDeviceTotalMem_v2" (p 8) (rt-ok (ffi-read-u64 p 0)) (c-ptr i32) p dev))
+
+  ;; Value of a CUdevice_attribute.
+  (def cu-device-attr ((api CuApi) (attr i64) (dev i64)) -> (pair sym any) !ffi
+    (cu-out api "cuDeviceGetAttribute" (p 8) (rt-ok (ffi-read-i32 p 0)) (c-ptr i32 i32) p attr dev))
+
+  ;; PCI bus id such as 0000:3b:00.0.
+  (def cu-device-pci-bus-id ((api CuApi) (dev i64)) -> (pair sym any) !ffi
+    (cu-out api "cuDeviceGetPCIBusId" (p 64) (rt-ok (ffi-read-cstr p 64)) (c-ptr i32 i32) p 63 dev))
+
+  ;; Device UUID as 16 raw bytes.
+  (def cu-device-uuid ((api CuApi) (dev i64)) -> (pair sym any) !ffi
+    (cu-out api "cuDeviceGetUuid_v2" (p 16) (rt-ok (ffi-read-str p 16)) (c-ptr i32) p dev))
+
+  ;; Value of a CUdevice_P2PAttribute between two devices.
+  (def cu-device-p2p-attr ((api CuApi) (attr i64) (src i64) (dst i64)) -> (pair sym any) !ffi
+    (cu-out api "cuDeviceGetP2PAttribute" (p 8) (rt-ok (ffi-read-i32 p 0)) (c-ptr i32 i32 i32) p attr src dst))
+
+  ;; Whether contexts on dev can access memory of peer directly.
+  (def cu-device-can-access-peer ((api CuApi) (dev i64) (peer i64)) -> (pair sym any) !ffi
+    (cu-out api "cuDeviceCanAccessPeer" (p 8) (rt-ok (not (fx= (ffi-read-i32 p 0) 0))) (c-ptr i32 i32) p dev peer))
+
+  ;; ---- Contexts -----------------------------------------------------------------------------------------------------
+
+  ;; Retains the primary context of a device.
+  (def cu-primary-ctx-retain ((api CuApi) (dev i64)) -> (pair sym any) !ffi
+    (cu-new api "cuDevicePrimaryCtxRetain" p (c-ptr i32) p dev))
+
+  ;; Drops one retain of the primary context.
+  (def cu-primary-ctx-release ((api CuApi) (dev i64)) -> (pair sym any) !ffi
+    (cu-void api "cuDevicePrimaryCtxRelease_v2" (i32) dev))
+
+  ;; (flags . active?) of the primary context.
+  (def cu-primary-ctx-state ((api CuApi) (dev i64)) -> (pair sym any) !ffi
+    (cu-out api "cuDevicePrimaryCtxGetState" (p 8)
+            (rt-ok (cons (ffi-read-u32 p 0) (not (fx= (ffi-read-i32 p 4) 0))))
+            (i32 c-ptr c-ptr) dev p (ffi-ptr-add p 4)))
+
+  ;; Binds a context to the calling thread, or unbinds the current one when ctx is 0.
+  (def cu-ctx-set-current ((api CuApi) (ctx int)) -> (pair sym any) !ffi
+    (cu-void api "cuCtxSetCurrent" (c-ptr) ctx))
+
+  ;; Context of the calling thread, 0 if none.
+  (def cu-ctx-get-current ((api CuApi)) -> (pair sym any) !ffi
+    (cu-out api "cuCtxGetCurrent" (p 8) (rt-ok (ffi-read-u64 p 0)) (c-ptr) p))
+
+  ;; Pushes a context on the calling thread's stack.
+  (def cu-ctx-push ((api CuApi) (ctx int)) -> (pair sym any) !ffi
+    (cu-void api "cuCtxPushCurrent_v2" (c-ptr) ctx))
+
+  ;; Pops and returns the calling thread's context.
+  (def cu-ctx-pop ((api CuApi)) -> (pair sym any) !ffi
+    (cu-out api "cuCtxPopCurrent_v2" (p 8) (rt-ok (ffi-read-u64 p 0)) (c-ptr) p))
+
+  ;; Waits for all work of the current context.
+  (def cu-ctx-sync ((api CuApi)) -> (pair sym any) !ffi
+    (cu-void api "cuCtxSynchronize" ()))
+
+  ;; Device of the current context.
+  (def cu-ctx-get-device ((api CuApi)) -> (pair sym any) !ffi
+    (cu-out api "cuCtxGetDevice" (p 8) (rt-ok (ffi-read-i32 p 0)) (c-ptr) p))
+
+  ;; Process-wide id of a context, never reused.
+  (def cu-ctx-id ((api CuApi) (ctx int)) -> (pair sym any) !ffi
+    (cu-out api "cuCtxGetId" (p 8) (rt-ok (ffi-read-u64 p 0)) (c-ptr c-ptr) ctx p))
+
+  ;; (least . greatest) stream priority. Smaller numbers run first.
+  (def cu-ctx-stream-priority-range ((api CuApi)) -> (pair sym any) !ffi
+    (cu-out api "cuCtxGetStreamPriorityRange" (p 8) (rt-ok (cons (ffi-read-i32 p 0) (ffi-read-i32 p 4)))
+            (c-ptr c-ptr) p (ffi-ptr-add p 4)))
+
+  ;; Lets the current context access memory of peer-ctx. flags must be 0.
+  (def cu-ctx-enable-peer-access ((api CuApi) (peer-ctx int) (flags i64)) -> (pair sym any) !ffi
+    (cu-void api "cuCtxEnablePeerAccess" (c-ptr u32) peer-ctx flags))
+
+  ;; ---- Memory -------------------------------------------------------------------------------------------------------
+
+  ;; Allocates device memory.
+  (def cu-mem-alloc ((api CuApi) (nbytes int)) -> (pair sym any) !ffi
+    (cu-new api "cuMemAlloc_v2" p (c-ptr u64) p nbytes))
+
+  ;; Frees device memory.
+  (def cu-mem-free ((api CuApi) (dptr int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemFree_v2" (u64) dptr))
+
+  ;; Allocates page-locked host memory. Drivers without cuMemAllocHost_v2 get cuMemHostAlloc with no flags, its equal.
+  (def cu-mem-alloc-host ((api CuApi) (nbytes int)) -> (pair sym any) !ffi
+    (if (and (= (fn-ptr api "cuMemAllocHost_v2") 0) (not (= (fn-ptr api "cuMemHostAlloc") 0)))
+      (cu-mem-host-alloc api nbytes 0)
+      (cu-new api "cuMemAllocHost_v2" p (c-ptr u64) p nbytes)))
+
+  ;; Allocates page-locked host memory with CU_MEMHOSTALLOC_* flags.
+  (def cu-mem-host-alloc ((api CuApi) (nbytes int) (flags i64)) -> (pair sym any) !ffi
+    (cu-new api "cuMemHostAlloc" p (c-ptr u64 u32) p nbytes flags))
+
+  ;; Frees page-locked host memory of either allocator.
+  (def cu-mem-free-host ((api CuApi) (hptr int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemFreeHost" (c-ptr) hptr))
+
+  ;; Page-locks existing host memory with CU_MEMHOSTREGISTER_* flags.
+  (def cu-mem-host-register ((api CuApi) (hptr int) (nbytes int) (flags i64)) -> (pair sym any) !ffi
+    (cu-void api "cuMemHostRegister_v2" (c-ptr u64 u32) hptr nbytes flags))
+
+  ;; Undoes cu-mem-host-register.
+  (def cu-mem-host-unregister ((api CuApi) (hptr int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemHostUnregister" (c-ptr) hptr))
+
+  ;; Device address of mapped page-locked host memory. flags must be 0.
+  (def cu-mem-host-device-ptr ((api CuApi) (hptr int) (flags i64)) -> (pair sym any) !ffi
+    (cu-new api "cuMemHostGetDevicePointer_v2" p (c-ptr c-ptr u32) p hptr flags))
+
+  ;; Allocates device memory from the device's pool, in stream order.
+  (def cu-mem-alloc-async ((api CuApi) (nbytes int) (stream int)) -> (pair sym any) !ffi
+    (cu-new api "cuMemAllocAsync" p (c-ptr u64 c-ptr) p nbytes stream))
+
+  ;; Returns device memory to its pool, in stream order.
+  (def cu-mem-free-async ((api CuApi) (dptr int) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemFreeAsync" (u64 c-ptr) dptr stream))
+
+  ;; (free . total) device memory in bytes.
+  (def cu-mem-get-info ((api CuApi)) -> (pair sym any) !ffi
+    (cu-out api "cuMemGetInfo_v2" (p 16) (rt-ok (cons (ffi-read-u64 p 0) (ffi-read-u64 p 8)))
+            (c-ptr c-ptr) p (ffi-ptr-add p 8)))
+
+  ;; Value of a CUpointer_attribute of at most 8 bytes. DEVICE_ORDINAL (9) is the signed one. The buffer has room for
+  ;; every attribute, since P2P_TOKENS writes 16 bytes.
+  (def cu-pointer-attr ((api CuApi) (attr i64) (dptr int)) -> (pair sym any) !ffi
+    (cu-out api "cuPointerGetAttribute" (p 64) (rt-ok (if (fx= attr 9) (ffi-read-i32 p 0) (ffi-read-u64 p 0)))
+            (c-ptr i32 u64) p attr dptr))
+
+  ;; Default memory pool of a device.
+  (def cu-device-default-mempool ((api CuApi) (dev i64)) -> (pair sym any) !ffi
+    (cu-new api "cuDeviceGetDefaultMemPool" p (c-ptr i32) p dev))
+
+  ;; Sets a CUmemPool_attribute. The three reuse switches (1 to 3) are C ints, the byte counts are 64-bit. The zeroed
+  ;; 8-byte cell serves both on a little-endian host.
+  (def cu-mempool-set-attr ((api CuApi) (pool int) (attr i64) (val int)) -> (pair sym any) !ffi
+    (if (or (not (u64? val)) (and (fx<= attr 3) (not (i32? val))))
+      (bad-arg "cuMemPoolSetAttribute")
+      (cu-out api "cuMemPoolSetAttribute" (p 8) (rt-ok nil) (c-ptr i32 c-ptr) pool attr
+              (progn (ffi-write-u64 p 0 val) p))))
+
+  ;; Value of a CUmemPool_attribute.
+  (def cu-mempool-get-attr ((api CuApi) (pool int) (attr i64)) -> (pair sym any) !ffi
+    (cu-out api "cuMemPoolGetAttribute" (p 8) (rt-ok (ffi-read-u64 p 0)) (c-ptr i32 c-ptr) pool attr p))
+
+  ;; Releases unused pool memory until at most keep bytes stay reserved.
+  (def cu-mempool-trim-to ((api CuApi) (pool int) (keep int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemPoolTrimTo" (c-ptr u64) pool keep))
+
+  ;; ---- Copies and fills ---------------------------------------------------------------------------------------------
+
+  ;; Copies host memory to the device.
+  (def cu-memcpy-h2d ((api CuApi) (dst int) (src int) (nbytes int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemcpyHtoD_v2" (u64 c-ptr u64) dst src nbytes))
+
+  ;; Copies device memory to the host and waits for it.
+  (def cu-memcpy-d2h ((api CuApi) (dst int) (src int) (nbytes int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemcpyDtoH_v2" (c-ptr u64 u64) dst src nbytes))
+
+  ;; Copies device memory to device memory.
+  (def cu-memcpy-d2d ((api CuApi) (dst int) (src int) (nbytes int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemcpyDtoD_v2" (u64 u64 u64) dst src nbytes))
+
+  ;; Host to device in stream order. src must stay valid until the copy has run.
+  (def cu-memcpy-h2d-async ((api CuApi) (dst int) (src int) (nbytes int) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemcpyHtoDAsync_v2" (u64 c-ptr u64 c-ptr) dst src nbytes stream))
+
+  ;; Device to host in stream order. dst must stay valid until the copy has run.
+  (def cu-memcpy-d2h-async ((api CuApi) (dst int) (src int) (nbytes int) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemcpyDtoHAsync_v2" (c-ptr u64 u64 c-ptr) dst src nbytes stream))
+
+  ;; Device to device in stream order.
+  (def cu-memcpy-d2d-async ((api CuApi) (dst int) (src int) (nbytes int) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemcpyDtoDAsync_v2" (u64 u64 u64 c-ptr) dst src nbytes stream))
+
+  ;; Pitched copy described by a CUDA_MEMCPY2D at copy.
+  (def cu-memcpy-2d-async ((api CuApi) (copy int) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemcpy2DAsync_v2" (c-ptr c-ptr) copy stream))
+
+  ;; n copies from the C arrays dsts, srcs and sizes, with nattrs CUmemcpyAttributes that start at the indices in idxs.
+  (def cu-memcpy-batch-async ((api CuApi) (dsts int) (srcs int) (sizes int) (n int) (attrs int) (idxs int) (nattrs int)
+                              (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemcpyBatchAsync_v2" (c-ptr c-ptr c-ptr u64 c-ptr c-ptr u64 c-ptr)
+             dsts srcs sizes n attrs idxs nattrs stream))
+
+  ;; Fills n bytes.
+  (def cu-memset-d8 ((api CuApi) (dst int) (val i64) (n int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemsetD8_v2" (u64 u8 u64) dst val n))
+
+  ;; Fills n 16-bit words.
+  (def cu-memset-d16 ((api CuApi) (dst int) (val i64) (n int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemsetD16_v2" (u64 u16 u64) dst val n))
+
+  ;; Fills n 32-bit words.
+  (def cu-memset-d32 ((api CuApi) (dst int) (val i64) (n int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemsetD32_v2" (u64 u32 u64) dst val n))
+
+  ;; Fills n bytes in stream order.
+  (def cu-memset-d8-async ((api CuApi) (dst int) (val i64) (n int) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemsetD8Async" (u64 u8 u64 c-ptr) dst val n stream))
+
+  ;; Fills n 16-bit words in stream order.
+  (def cu-memset-d16-async ((api CuApi) (dst int) (val i64) (n int) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemsetD16Async" (u64 u16 u64 c-ptr) dst val n stream))
+
+  ;; Fills n 32-bit words in stream order.
+  (def cu-memset-d32-async ((api CuApi) (dst int) (val i64) (n int) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuMemsetD32Async" (u64 u32 u64 c-ptr) dst val n stream))
+
+  ;; ---- Streams and events -------------------------------------------------------------------------------------------
+
+  ;; Creates a stream with CU_STREAM_* flags.
+  (def cu-stream-create ((api CuApi) (flags i64)) -> (pair sym any) !ffi
+    (cu-new api "cuStreamCreate" p (c-ptr u32) p flags))
+
+  ;; Creates a stream with a priority, clamped by the driver to cu-ctx-stream-priority-range.
+  (def cu-stream-create-prio ((api CuApi) (flags i64) (prio i64)) -> (pair sym any) !ffi
+    (cu-new api "cuStreamCreateWithPriority" p (c-ptr u32 i32) p flags prio))
+
+  ;; Destroys a stream. Work already queued still completes.
+  (def cu-stream-destroy ((api CuApi) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuStreamDestroy_v2" (c-ptr) stream))
+
+  ;; Waits for all work of a stream.
+  (def cu-stream-sync ((api CuApi) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuStreamSynchronize" (c-ptr) stream))
+
+  ;; Whether a stream has finished. NOT_READY (600) is (ok . nil), not an error.
+  (def cu-stream-query ((api CuApi) (stream int)) -> (pair sym any) !ffi
+    (cu-rc api "cuStreamQuery" rc (ready-res api "cuStreamQuery" rc) (c-ptr) stream))
+
+  ;; Context of a stream.
+  (def cu-stream-ctx ((api CuApi) (stream int)) -> (pair sym any) !ffi
+    (cu-out api "cuStreamGetCtx" (p 8) (rt-ok (ffi-read-u64 p 0)) (c-ptr c-ptr) stream p))
+
+  ;; Makes later work of a stream wait for an event.
+  (def cu-stream-wait-event ((api CuApi) (stream int) (event int) (flags i64)) -> (pair sym any) !ffi
+    (cu-void api "cuStreamWaitEvent" (c-ptr c-ptr u32) stream event flags))
+
+  ;; Makes later work of a stream wait until the 64-bit word at addr meets val.
+  (def cu-stream-wait-value64 ((api CuApi) (stream int) (addr int) (val int) (flags i64)) -> (pair sym any) !ffi
+    (cu-void api "cuStreamWaitValue64_v2" (c-ptr u64 u64 u32) stream addr val flags))
+
+  ;; Writes val to the 64-bit word at addr in stream order.
+  (def cu-stream-write-value64 ((api CuApi) (stream int) (addr int) (val int) (flags i64)) -> (pair sym any) !ffi
+    (cu-void api "cuStreamWriteValue64_v2" (c-ptr u64 u64 u32) stream addr val flags))
+
+  ;; Creates an event with CU_EVENT_* flags.
+  (def cu-event-create ((api CuApi) (flags i64)) -> (pair sym any) !ffi
+    (cu-new api "cuEventCreate" p (c-ptr u32) p flags))
+
+  ;; Destroys an event.
+  (def cu-event-destroy ((api CuApi) (event int)) -> (pair sym any) !ffi
+    (cu-void api "cuEventDestroy_v2" (c-ptr) event))
+
+  ;; Records an event at the end of a stream.
+  (def cu-event-record ((api CuApi) (event int) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuEventRecord" (c-ptr c-ptr) event stream))
+
+  ;; Records an event with CU_EVENT_RECORD_* flags.
+  (def cu-event-record-flags ((api CuApi) (event int) (stream int) (flags i64)) -> (pair sym any) !ffi
+    (cu-void api "cuEventRecordWithFlags" (c-ptr c-ptr u32) event stream flags))
+
+  ;; Waits for an event.
+  (def cu-event-sync ((api CuApi) (event int)) -> (pair sym any) !ffi
+    (cu-void api "cuEventSynchronize" (c-ptr) event))
+
+  ;; Whether an event has happened. NOT_READY (600) is (ok . nil), not an error.
+  (def cu-event-query ((api CuApi) (event int)) -> (pair sym any) !ffi
+    (cu-rc api "cuEventQuery" rc (ready-res api "cuEventQuery" rc) (c-ptr) event))
+
+  ;; Milliseconds between two recorded events, as f64.
+  (def cu-event-elapsed-ms ((api CuApi) (start int) (end int)) -> (pair sym any) !ffi
+    (cu-out api "cuEventElapsedTime" (p 8) (rt-ok (ffi-read-f32 p 0)) (c-ptr c-ptr c-ptr) p start end))
+
+  ;; Result of the two query calls.
+  (def- ready-res ((api CuApi) (name str) (rc i64)) -> (pair sym any) !ffi
+    (cond ((fx= rc 0) (rt-ok t)) ((fx= rc 600) (rt-ok nil)) (t (cu-rc-err api name rc))))
+
+  ;; ---- Modules, libraries and launches ------------------------------------------------------------------------------
+
+  ;; Loads PTX text, or an image (PTX, cubin or fatbin) at a host address. Drivers without cuModuleLoadData get
+  ;; cuModuleLoadDataEx with no options, its equal.
+  (def cu-module-load-data ((api CuApi) (image (or str int))) -> (pair sym any) !ffi
+    (cond ((= (fn-ptr api "cuModuleLoadData") 0) (cu-module-load-data-ex api image 0 0 0))
+          ((stringp image) (cu-new api "cuModuleLoadData" p (c-ptr c-str) p image))
+          (t (cu-new api "cuModuleLoadData" p (c-ptr c-ptr) p image))))
+
+  ;; Like cu-module-load-data, with nopts JIT options in the C arrays opts (CUjit_option) and vals (void *).
+  (def cu-module-load-data-ex ((api CuApi) (image (or str int)) (nopts i64) (opts int) (vals int))
+      -> (pair sym any) !ffi
+    (if (stringp image)
+      (cu-new api "cuModuleLoadDataEx" p (c-ptr c-str u32 c-ptr c-ptr) p image nopts opts vals)
+      (cu-new api "cuModuleLoadDataEx" p (c-ptr c-ptr u32 c-ptr c-ptr) p image nopts opts vals)))
+
+  ;; Unloads a module.
+  (def cu-module-unload ((api CuApi) (module int)) -> (pair sym any) !ffi
+    (cu-void api "cuModuleUnload" (c-ptr) module))
+
+  ;; Function of a module by name.
+  (def cu-module-get-fn ((api CuApi) (module int) (name str)) -> (pair sym any) !ffi
+    (cu-new api "cuModuleGetFunction" p (c-ptr c-ptr c-str) p module name))
+
+  ;; Loads an image as a context-independent library, with JIT and library options in C arrays.
+  (def cu-library-load-data ((api CuApi) (image int) (jit-opts int) (jit-vals int) (njit i64)
+                             (lib-opts int) (lib-vals int) (nlib i64)) -> (pair sym any) !ffi
+    (cu-new api "cuLibraryLoadData" p (c-ptr c-ptr c-ptr c-ptr u32 c-ptr c-ptr u32)
+            p image jit-opts jit-vals njit lib-opts lib-vals nlib))
+
+  ;; Unloads a library.
+  (def cu-library-unload ((api CuApi) (lib int)) -> (pair sym any) !ffi
+    (cu-void api "cuLibraryUnload" (c-ptr) lib))
+
+  ;; Kernel of a library by name. A kernel can be launched like a function.
+  (def cu-library-get-kernel ((api CuApi) (lib int) (name str)) -> (pair sym any) !ffi
+    (cu-new api "cuLibraryGetKernel" p (c-ptr c-ptr c-str) p lib name))
+
+  ;; Sets a CUfunction_attribute of a library kernel on one device.
+  (def cu-kernel-set-attr ((api CuApi) (attr i64) (val i64) (kernel int) (dev i64)) -> (pair sym any) !ffi
+    (cu-void api "cuKernelSetAttribute" (i32 i32 c-ptr i32) attr val kernel dev))
+
+  ;; Sets a CUfunction_attribute, such as MAX_DYNAMIC_SHARED_SIZE_BYTES (8).
+  (def cu-func-set-attr ((api CuApi) (f int) (attr i64) (val i64)) -> (pair sym any) !ffi
+    (cu-void api "cuFuncSetAttribute" (c-ptr i32 i32) f attr val))
+
+  ;; Value of a CUfunction_attribute.
+  (def cu-func-get-attr ((api CuApi) (attr i64) (f int)) -> (pair sym any) !ffi
+    (cu-out api "cuFuncGetAttribute" (p 8) (rt-ok (ffi-read-i32 p 0)) (c-ptr i32 c-ptr) p attr f))
+
+  ;; (offset . size) of a function's parameter. The driver reports an error for an index past the last one.
+  (def cu-func-param-info ((api CuApi) (f int) (index int)) -> (pair sym any) !ffi
+    (cu-out api "cuFuncGetParamInfo" (p 16) (rt-ok (cons (ffi-read-u64 p 0) (ffi-read-u64 p 8)))
+            (c-ptr u64 c-ptr c-ptr) f index p (ffi-ptr-add p 8)))
+
+  ;; (offset . size) of a library kernel's parameter.
+  (def cu-kernel-param-info ((api CuApi) (kernel int) (index int)) -> (pair sym any) !ffi
+    (cu-out api "cuKernelGetParamInfo" (p 16) (rt-ok (cons (ffi-read-u64 p 0) (ffi-read-u64 p 8)))
+            (c-ptr u64 c-ptr c-ptr) kernel index p (ffi-ptr-add p 8)))
+
+  ;; Launches a function on a grid of gx * gy * gz blocks of bx * by * bz threads, with smem bytes of dynamic shared
+  ;; memory. params is a C array of pointers to the arguments, extra the alternative packed form or 0.
+  (def cu-launch-kernel ((api CuApi) (f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64)
+                         (stream int) (params int) (extra int)) -> (pair sym any) !ffi
+    (cu-void api "cuLaunchKernel" (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr)
+             f gx gy gz bx by bz smem stream params extra))
+
+  ;; Launches with the CUlaunchConfig at config, which adds launch attributes such as cluster dimensions.
+  (def cu-launch-kernel-ex ((api CuApi) (config int) (f int) (params int) (extra int)) -> (pair sym any) !ffi
+    (cu-void api "cuLaunchKernelEx" (c-ptr c-ptr c-ptr c-ptr) config f params extra))
+
+  ;; Bytes of a CUtensorMap, which the driver fills completely. cuda.h declares 16 64-bit words, aligned to 64 bytes.
+  (def CU-TENSOR-MAP-BYTES () -> i64 128)
+
+  ;; Encodes a TMA tensor map into the CU-TENSOR-MAP-BYTES bytes at tmap. A tmap that is null or not 64-byte aligned is
+  ;; ERR_INVALID_ARG. gdim, gstride (u64) and box, estride (u32) are C arrays with rank, rank - 1, rank and rank entries.
+  (def cu-tensor-map-encode-tiled ((api CuApi) (tmap int) (dtype i64) (rank i64) (gaddr int) (gdim int) (gstride int)
+                                   (box int) (estride int) (interleave i64) (swizzle i64) (l2-promo i64) (oob i64))
+      -> (pair sym any) !ffi
+    (if (and (cuapi-loaded api) (or (<= tmap 0) (not (= (mod tmap 64) 0))))
+      (rt-err (ERR-INVALID-ARG) "cuTensorMapEncodeTiled: the tensor map must be 128 bytes at a 64-byte aligned address")
+      (cu-void api "cuTensorMapEncodeTiled" (c-ptr i32 u32 c-ptr c-ptr c-ptr c-ptr c-ptr i32 i32 i32 i32)
+               tmap dtype rank gaddr gdim gstride box estride interleave swizzle l2-promo oob)))
+
+  ;; ---- Graph capture and replay -------------------------------------------------------------------------------------
+
+  ;; Starts capturing a stream: mode 0 is global, 1 thread local, 2 relaxed.
+  (def cu-stream-begin-capture ((api CuApi) (stream int) (mode i64)) -> (pair sym any) !ffi
+    (cu-void api "cuStreamBeginCapture_v2" (c-ptr i32) stream mode))
+
+  ;; Ends a capture and returns its graph.
+  (def cu-stream-end-capture ((api CuApi) (stream int)) -> (pair sym any) !ffi
+    (cu-new api "cuStreamEndCapture" p (c-ptr c-ptr) stream p))
+
+  ;; Whether a stream is capturing. STREAM_CAPTURE_IMPLICIT (906) means yes. An invalidated capture (status 2) counts
+  ;; too, because it still has to be ended.
+  (def cu-stream-is-capturing ((api CuApi) (stream int)) -> (pair sym any) !ffi
+    (let ((p (c-calloc 1 8)))
+      (if (= p 0)
+        (rt-err (ERR-OOM) "cuStreamIsCapturing: host allocation failed")
+        (let ((res (cu-rc api "cuStreamIsCapturing" rc
+                          (cond ((fx= rc 0) (rt-ok (not (fx= (ffi-read-i32 p 0) 0))))
+                                ((fx= rc 906) (rt-ok t))
+                                (t (cu-rc-err api "cuStreamIsCapturing" rc)))
+                          (c-ptr c-ptr) stream p)))
+          (c-free p)
+          res))))
+
+  ;; #(status id graph deps ndeps) of a capture. deps is a driver-owned C array, valid until the capture changes.
+  (def cu-stream-capture-info ((api CuApi) (stream int)) -> (pair sym any) !ffi
+    (cu-out api "cuStreamGetCaptureInfo_v2" (p 40)
+            (rt-ok (vec (ffi-read-i32 p 0) (ffi-read-u64 p 8) (ffi-read-u64 p 16) (ffi-read-u64 p 24) (ffi-read-u64 p 32)))
+            (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr)
+            stream p (ffi-ptr-add p 8) (ffi-ptr-add p 16) (ffi-ptr-add p 24) (ffi-ptr-add p 32)))
+
+  ;; Replaces (flags 1) or extends (flags 0) the nodes that the next captured call depends on.
+  (def cu-stream-update-capture-deps ((api CuApi) (stream int) (deps int) (n int) (flags i64)) -> (pair sym any) !ffi
+    (cu-void api "cuStreamUpdateCaptureDependencies" (c-ptr c-ptr u64 u32) stream deps n flags))
+
+  ;; Sets the calling thread's capture mode and returns the previous one.
+  (def cu-thread-exchange-capture-mode ((api CuApi) (mode i64)) -> (pair sym any) !ffi
+    (if (not (i32? mode))
+      (bad-arg "cuThreadExchangeStreamCaptureMode")
+      (cu-out api "cuThreadExchangeStreamCaptureMode" (p 8) (rt-ok (ffi-read-i32 p 0)) (c-ptr)
+              (progn (ffi-write-i32 p 0 mode) p))))
+
+  ;; Makes a graph executable. Without flags, drivers before CUDA 11.4 get cuGraphInstantiate_v2 with no error buffers.
+  (def cu-graph-instantiate ((api CuApi) (graph int) (flags int)) -> (pair sym any) !ffi
+    (if (and (= flags 0) (= (fn-ptr api "cuGraphInstantiateWithFlags") 0)
+             (not (= (fn-ptr api "cuGraphInstantiate_v2") 0)))
+      (cu-new api "cuGraphInstantiate_v2" p (c-ptr c-ptr c-ptr c-ptr u64) p graph 0 0 0)
+      (cu-new api "cuGraphInstantiateWithFlags" p (c-ptr c-ptr u64) p graph flags)))
+
+  ;; Runs an executable graph in stream order.
+  (def cu-graph-launch ((api CuApi) (exec int) (stream int)) -> (pair sym any) !ffi
+    (cu-void api "cuGraphLaunch" (c-ptr c-ptr) exec stream))
+
+  ;; Gives an executable graph the parameters of a graph with the same topology.
+  (def cu-graph-exec-update ((api CuApi) (exec int) (graph int)) -> (pair sym any) !ffi
+    (cu-out api "cuGraphExecUpdate_v2" (p 24) (rt-ok nil) (c-ptr c-ptr c-ptr) exec graph p))
+
+  ;; Destroys an executable graph.
+  (def cu-graph-exec-destroy ((api CuApi) (exec int)) -> (pair sym any) !ffi
+    (cu-void api "cuGraphExecDestroy" (c-ptr) exec))
+
+  ;; Destroys a graph.
+  (def cu-graph-destroy ((api CuApi) (graph int)) -> (pair sym any) !ffi
+    (cu-void api "cuGraphDestroy" (c-ptr) graph))
+
+  ;; Writes up to cap node handles to the C array nodes and returns how many. With nodes 0, returns the node count.
+  (def cu-graph-get-nodes ((api CuApi) (graph int) (nodes int) (cap int)) -> (pair sym any) !ffi
+    (if (not (u64? cap))
+      (bad-arg "cuGraphGetNodes")
+      (cu-out api "cuGraphGetNodes" (p 8) (rt-ok (ffi-read-u64 p 0)) (c-ptr c-ptr c-ptr) graph nodes
+              (progn (ffi-write-u64 p 0 cap) p))))
+
+  ;; CUgraphNodeType of a node.
+  (def cu-graph-node-type ((api CuApi) (node int)) -> (pair sym any) !ffi
+    (cu-out api "cuGraphNodeGetType" (p 8) (rt-ok (ffi-read-i32 p 0)) (c-ptr c-ptr) node p))
+
+  ;; Reads a kernel node into the CUDA_KERNEL_NODE_PARAMS_v2 at params.
+  (def cu-graph-kernel-node-get ((api CuApi) (node int) (params int)) -> (pair sym any) !ffi
+    (cu-void api "cuGraphKernelNodeGetParams_v2" (c-ptr c-ptr) node params))
+
+  ;; Changes a kernel node of an executable graph.
+  (def cu-graph-exec-kernel-node-set ((api CuApi) (exec int) (node int) (params int)) -> (pair sym any) !ffi
+    (cu-void api "cuGraphExecKernelNodeSetParams_v2" (c-ptr c-ptr c-ptr) exec node params))
+
+  ;; Reads a copy node into the CUDA_MEMCPY3D at params.
+  (def cu-graph-memcpy-node-get ((api CuApi) (node int) (params int)) -> (pair sym any) !ffi
+    (cu-void api "cuGraphMemcpyNodeGetParams" (c-ptr c-ptr) node params))
+
+  ;; Changes a copy node of an executable graph.
+  (def cu-graph-exec-memcpy-node-set ((api CuApi) (exec int) (node int) (params int) (ctx int)) -> (pair sym any) !ffi
+    (cu-void api "cuGraphExecMemcpyNodeSetParams" (c-ptr c-ptr c-ptr c-ptr) exec node params ctx))
+
+  ;; Reads a fill node into the CUDA_MEMSET_NODE_PARAMS at params.
+  (def cu-graph-memset-node-get ((api CuApi) (node int) (params int)) -> (pair sym any) !ffi
+    (cu-void api "cuGraphMemsetNodeGetParams" (c-ptr c-ptr) node params))
+
+  ;; Changes a fill node of an executable graph.
+  (def cu-graph-exec-memset-node-set ((api CuApi) (exec int) (node int) (params int) (ctx int)) -> (pair sym any) !ffi
+    (cu-void api "cuGraphExecMemsetNodeSetParams" (c-ptr c-ptr c-ptr c-ptr) exec node params ctx)))

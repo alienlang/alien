@@ -1,0 +1,902 @@
+;;; tests/ml/rt_aln/p1_core_tensor_test.aln -- Native test of the pure Alien ML runtime memory pools and tensor table.
+;;; Runs on any host with a C library. Device memory is a mock that hands out made-up addresses and never touches them.
+;;; Exits 0 only when every check passes.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --link-exe /tmp/p1_core_tensor \
+;;;          --file tests/ml/rt_aln/p1_core_tensor_test.aln && /tmp/p1_core_tensor
+
+(import str :as s)
+(import core.error :as e)
+(import core.mem_pool :as mp)
+(import core.tensor_table :as tt)
+
+(extern-c x-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c x-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c x-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+;;; Harness: C word 0 counts passed checks and word 1 failed ones
+
+;; Counts a check and prints it when it failed.
+(def- chk ((c i64) (ok bool) (label str)) -> nil (!io !ffi)
+  (let ((off (if ok 0 8)))
+    (ffi-write-i64 c off (fx+ (ffi-read-i64-fx c off) 1))
+    (if ok nil (print (cat "[FAIL] " label)))))
+
+;; True when r is (ok . want).
+(def- ok-is ((r (pair sym any)) (want any)) -> bool
+  (and (e/rt-ok? r) (equal (e/rt-val r) want)))
+
+;; True when r is an error with the given code whose message contains want.
+(def- err-is ((r (pair sym any)) (code str) (want str)) -> bool
+  (and (not (e/rt-ok? r)) (equal (e/rt-err-code r) code) (s/contains (e/rt-err-msg r) want)))
+
+;; The i64 value of a success result.
+(def- val-i64 ((r (pair sym any))) -> i64
+  (let (((v i64) (e/rt-val r)))
+    v))
+
+;;; Mock device allocator
+
+;; Callback that allocates from mock m. A macro, because a closure with effects cannot be a let value.
+(defmacro from-mock (m)
+  `(lambda (n#) (mock-alloc ,m n#)))
+
+;; Callback that frees to mock m.
+(defmacro to-mock (m)
+  `(lambda (q#) (mock-free ,m q#)))
+
+(def- M-NEXT () -> i64 0)
+(def- M-LIVE () -> i64 8)
+(def- M-ROOM () -> i64 16)
+(def- M-FREES () -> i64 24)
+(def- M-FAIL-FREES () -> i64 32)
+(def- M-LAST-SIZE () -> i64 40)
+(def- M-LAST-FREED () -> i64 48)
+(def- M-TRIES () -> i64 56)
+
+;; Creates a mock device with room for a number of blocks.
+(def- mock-new ((room i64)) -> i64 !ffi
+  (let ((m (val-i64 (mp/host-mem-alloc 64))))
+    (mp/host-mem-zero! m 64)
+    (ffi-write-i64 m (M-NEXT) 70368744177664)
+    (ffi-write-i64 m (M-ROOM) room)
+    m))
+
+;; Reads a mock counter.
+(def- mget ((m i64) (off i64)) -> i64 !ffi
+  (ffi-read-i64-fx m off))
+
+;; Mock cuMemAlloc: addresses 2 MiB apart, and ERR_OOM when the device is full.
+(def- mock-alloc ((m i64) (n i64)) -> (pair sym any) !ffi
+  (ffi-write-i64 m (M-TRIES) (fx+ (mget m (M-TRIES)) 1))
+  (if (fx>= (mget m (M-LIVE)) (mget m (M-ROOM)))
+    (e/rt-err (e/ERR-OOM) "mock device full")
+    (let ((ptr (mget m (M-NEXT))))
+      (ffi-write-i64 m (M-NEXT) (fx+ ptr 2097152))
+      (ffi-write-i64 m (M-LIVE) (fx+ (mget m (M-LIVE)) 1))
+      (ffi-write-i64 m (M-LAST-SIZE) n)
+      (e/rt-ok ptr))))
+
+;; Mock cuMemFree. While M-FAIL-FREES is set it refuses, like a device that is still busy.
+(def- mock-free ((m i64) (ptr i64)) -> (pair sym any) !ffi
+  (if (fx> (mget m (M-FAIL-FREES)) 0)
+    (e/rt-err (e/ERR-CUDA) "mock device busy")
+    (progn
+      (ffi-write-i64 m (M-FREES) (fx+ (mget m (M-FREES)) 1))
+      (ffi-write-i64 m (M-LIVE) (fx- (mget m (M-LIVE)) 1))
+      (ffi-write-i64 m (M-LAST-FREED) ptr)
+      (e/rt-ok nil))))
+
+;; Turns failing frees on or off.
+(def- mock-busy! ((m i64) (busy bool)) -> nil !ffi
+  (ffi-write-i64 m (M-FAIL-FREES) (if busy 1 0)))
+
+;; Pool allocation from the mock.
+(def- dalloc ((p mp/MemPool) (m i64) (stream i64) (n i64)) -> (pair sym any) !ffi
+  (mp/pool-alloc! p stream n (from-mock m) (to-mock m)))
+
+;; Pool free to the mock.
+(def- dfree ((p mp/MemPool) (m i64) (ptr i64)) -> (pair sym any) !ffi
+  (mp/pool-free! p ptr (to-mock m)))
+
+;; Pool trim to the mock.
+(def- dtrim ((p mp/MemPool) (m i64) (target i64)) -> (pair sym any) !ffi
+  (mp/pool-trim! p target (to-mock m)))
+
+;; Destroys a pool on the mock.
+(def- ddestroy ((p mp/MemPool) (m i64)) -> (pair sym any) !ffi
+  (mp/pool-destroy! p (to-mock m)))
+
+;; Frees every block in ptrs, then checks that the pool can be destroyed and that the device holds only left blocks.
+(def- close-pool ((c i64) (p mp/MemPool) (m i64) (ptrs (list i64)) (left i64)) -> nil (!io !ffi)
+  (if (null ptrs)
+    (progn (chk c (and (ok-is (ddestroy p m) nil) (fx= (mget m (M-LIVE)) left)) "close the pool")
+           (mp/host-mem-free m)
+           nil)
+    (progn (chk c (ok-is (dfree p m (car ptrs)) nil) "free before closing the pool")
+           (close-pool c p m (cdr ptrs) left))))
+
+;; Current pool counters.
+(def- pstats ((p mp/MemPool)) -> mp/PoolStats !ffi
+  (e/rt-val (mp/pool-stats p)))
+
+;; True when a pool has these active and idle byte counts.
+(def- bytes-are ((p mp/MemPool) (active i64) (pooled i64)) -> bool !ffi
+  (let ((st (pstats p)))
+    (and (fx= (mp/poolstats-active-bytes st) active) (fx= (mp/poolstats-pooled-bytes st) pooled))))
+
+;;; Tensor table
+
+;; Codes, wire names and sizes of all dtypes, as in RtDtype.
+(def- dtype-rows () -> (list (tuple i64 str i64))
+  (list (vec (tt/DT-F32) "f32" 4) (vec (tt/DT-F64) "f64" 8) (vec (tt/DT-I32) "i32" 4) (vec (tt/DT-U32) "u32" 4)
+        (vec (tt/DT-I64) "i64" 8) (vec (tt/DT-U64) "u64" 8) (vec (tt/DT-BOOL) "bool" 1)
+        (vec (tt/DT-F16) "f16" 2) (vec (tt/DT-BF16) "bf16" 2) (vec (tt/DT-U8) "u8" 1)))
+
+;; Builds n bytes that differ from their neighbors and depend on seed.
+(def- pattern ((n i64) (seed i64) (acc (list str))) -> str
+  (if (fx= n 0)
+    (string-join acc "")
+    (pattern (fx- n 1) seed (cons (bytes-byte (fxand (fx+ (fx* n 37) seed) 255)) acc))))
+
+;; Builds n zero bytes.
+(def- zeros ((n i64) (acc (list str))) -> str
+  (if (fx= n 0) (string-join acc "") (zeros (fx- n 1) (cons (bytes-byte 0) acc))))
+
+;; Allocates a zeroed host tensor from plain host memory.
+(def- halloc ((tbl tt/TensorTable) (dt i64) (shape (list i64))) -> (pair sym any) !ffi
+  (tt/tensor-alloc! tbl dt shape nil mp/host-mem-alloc))
+
+;; Frees a host tensor to plain host memory.
+(def- hfree ((tbl tt/TensorTable) (h i64)) -> (pair sym any) !ffi
+  (tt/tensor-free! tbl h mp/host-mem-free))
+
+;; Checks one dtype and a write, read and free of a 3x5 tensor of it. 15 is odd, so 2-byte types need padding.
+(def- test-dtype ((c i64) (tbl tt/TensorTable) (row (tuple i64 str i64)) (index i64)) -> nil (!io !ffi)
+  (let* ((dt (at row 0))
+         (name (at row 1))
+         (n (fx* 15 (at row 2)))
+         (bs (pattern n dt nil))
+         (h (val-i64 (halloc tbl dt (list 3 5))))
+         (slot (e/rt-val (tt/tensor-get tbl h))))
+    (chk c (and (fx= dt index) (fx= (tt/dtype-size dt) (at row 2)) (fx= (tt/dtype-from-str name) dt)
+                (equal (tt/dtype-to-str dt) name))
+         (cat "dtype " name))
+    (chk c (and (tt/tensorslot-p slot) (fx= (tt/tensorslot-handle slot) h) (fx= (tt/tensorslot-dtype slot) dt)
+                (fx= (tt/tensorslot-numel slot) 15) (fx= (tt/tensorslot-nbytes slot) n)
+                (equal (tt/tensorslot-shape slot) (list 3 5)) (not (tt/tensorslot-is-cuda slot))
+                (fx> (tt/tensorslot-host-ptr slot) 0) (fx= (fxand (tt/tensorslot-host-ptr slot) 63) 0)
+                (fx= (tt/tensorslot-dev-ptr slot) 0) (not (tt/tensorslot-pinned slot)))
+         (cat "tensor-get fields " name))
+    (chk c (ok-is (tt/tensor-read-bytes tbl h) (zeros n nil)) (cat "new tensor is zero " name))
+    (chk c (and (ok-is (tt/tensor-write-bytes! tbl h bs) nil) (ok-is (tt/tensor-read-bytes tbl h) bs))
+         (cat "write and read " name))
+    (chk c (and (err-is (tt/tensor-write-bytes! tbl h (sub bs 1 n)) "ERR_INVALID_ARG" "bytes, expected")
+                (err-is (tt/tensor-write-bytes! tbl h (cat bs "x")) "ERR_INVALID_ARG" "bytes, expected")
+                (ok-is (tt/tensor-read-bytes tbl h) bs))
+         (cat "wrong write size " name))
+    (chk c (ok-is (hfree tbl h) nil) (cat "free " name))))
+
+;; Runs test-dtype on every row.
+(def- each-dtype ((c i64) (tbl tt/TensorTable) (rows (list (tuple i64 str i64))) (index i64)) -> i64 (!io !ffi)
+  (if (null rows)
+    index
+    (progn (test-dtype c tbl (car rows) index)
+           (each-dtype c tbl (cdr rows) (fx+ index 1)))))
+
+;; Checks the ten dtypes and unknown names and codes.
+(def- test-dtypes ((c i64) (tbl tt/TensorTable)) -> nil (!io !ffi)
+  (chk c (fx= (each-dtype c tbl (dtype-rows) 0) 10) "ten dtypes")
+  (chk c (and (fx= (tt/dtype-from-str "") -1) (fx= (tt/dtype-from-str "F32") -1) (fx= (tt/dtype-from-str "f32 ") -1)
+              (fx= (tt/dtype-from-str "f8") -1) (fx= (tt/dtype-size -1) 0) (fx= (tt/dtype-size 10) 0)
+              (equal (tt/dtype-to-str 10) "") (equal (tt/dtype-to-str -1) ""))
+       "unknown dtypes")
+  (chk c (and (err-is (halloc tbl 10 (list 2)) "ERR_DTYPE" "10") (err-is (halloc tbl -1 (list 2)) "ERR_DTYPE" "-1")
+              (err-is (tt/tensor-alloc-from-bytes! tbl 10 (list 1) "x") "ERR_DTYPE" "10"))
+       "alloc rejects unknown dtypes"))
+
+;; A list of n ones.
+(def- ones ((n i64)) -> (list i64)
+  (if (fx= n 0) nil (cons 1 (ones (fx- n 1)))))
+
+;; Checks element counts, overflow at the exact limit and bad dimensions.
+(def- test-shapes ((c i64) (tbl tt/TensorTable)) -> nil (!io !ffi)
+  (let ((p59 576460752303423488)
+        (mx 1152921504606846975))
+    (chk c (and (ok-is (tt/shape-numel nil) 1) (ok-is (tt/shape-numel (list 7)) 7)
+                (ok-is (tt/shape-numel (list 2 3 4)) 24) (ok-is (tt/shape-numel (list 5 0 3)) 0))
+         "shape-numel")
+    (chk c (and (ok-is (tt/shape-numel (list mx)) mx) (ok-is (tt/shape-numel (list 1 mx 1)) mx)
+                (ok-is (tt/shape-numel (list 1073741824 536870912)) p59)
+                (err-is (tt/shape-numel (list p59 2)) "ERR_SHAPE" "overflow")
+                (err-is (tt/shape-numel (list 2 p59)) "ERR_SHAPE" "overflow")
+                (err-is (tt/shape-numel (list 4294967296 4294967296)) "ERR_SHAPE" "overflow")
+                (err-is (tt/shape-numel (list mx mx mx)) "ERR_SHAPE" "overflow"))
+         "shape-numel at the limit")
+    (chk c (and (err-is (tt/shape-numel (list 0 p59 4)) "ERR_SHAPE" "overflow")
+                (err-is (tt/shape-numel (list p59 4 0)) "ERR_SHAPE" "overflow"))
+         "overflow next to a zero dimension")
+    (chk c (and (err-is (tt/shape-numel (list 2 -3)) "ERR_SHAPE" "-3")
+                (err-is (tt/shape-numel (list 0 -1)) "ERR_SHAPE" "-1"))
+         "negative dimension")
+    (chk c (and (ok-is (tt/shape-numel (ones 16)) 1) (err-is (tt/shape-numel (ones 17)) "ERR_SHAPE" "16 dimensions"))
+         "rank limit")
+    (chk c (and (err-is (halloc tbl (tt/DT-F64) (list 144115188075855872)) "ERR_SHAPE" "byte size overflow")
+                (err-is (halloc tbl (tt/DT-F16) (list p59)) "ERR_SHAPE" "byte size overflow")
+                (err-is (halloc tbl (tt/DT-U8) (list mx)) "ERR_OOM" "")
+                (err-is (halloc tbl (tt/DT-F32) (list 2 p59)) "ERR_SHAPE" "overflow")
+                (err-is (tt/tensor-alloc-from-bytes! tbl (tt/DT-F32) (list 2 p59) "") "ERR_SHAPE" "overflow"))
+         "alloc rejects overflowing sizes")
+    (chk c (and (ok-is (mp/bytes-mul 0 mx) 0) (ok-is (mp/bytes-mul mx 0) 0) (ok-is (mp/bytes-mul mx 1) mx)
+                (ok-is (mp/bytes-mul 1 mx) mx) (err-is (mp/bytes-mul 2 p59) "ERR_INVALID_ARG" "overflow")
+                (err-is (mp/bytes-mul -1 0) "ERR_INVALID_ARG" "negative") (err-is (mp/bytes-mul 0 -1) "ERR_INVALID_ARG"
+                                                                                  "negative"))
+         "bytes-mul")))
+
+;; True when every operation on handle h reports a stale handle.
+(def- all-stale-p ((tbl tt/TensorTable) (h i64)) -> bool !ffi
+  (and (err-is (tt/tensor-get tbl h) "ERR_STALE_HANDLE" "stale handle")
+       (err-is (tt/tensor-read-bytes tbl h) "ERR_STALE_HANDLE" "stale handle")
+       (err-is (tt/tensor-write-bytes! tbl h "abcd") "ERR_STALE_HANDLE" "stale handle")
+       (err-is (tt/tensor-pin! tbl h) "ERR_STALE_HANDLE" "stale handle")
+       (err-is (tt/tensor-unpin! tbl h) "ERR_STALE_HANDLE" "stale handle")
+       (err-is (hfree tbl h) "ERR_STALE_HANDLE" "stale handle")))
+
+;; Checks the handle layout, stale and forged handles, and a double free after the slot has a new owner.
+(def- test-handles ((c i64)) -> nil (!io !ffi)
+  (let* ((tbl (e/rt-val (tt/tensor-table-new 1000)))
+         (a (val-i64 (tt/tensor-alloc-from-bytes! tbl (tt/DT-U8) (list 4) "aaaa")))
+         (b (val-i64 (tt/tensor-alloc-from-bytes! tbl (tt/DT-U8) (list 4) "bbbb"))))
+    (chk c (and (fx= a (fxshl 1001 20)) (fx= b (fx+ (fxshl 1002 20) 1))) "handle is (seed + gen) << 20 | slot")
+    (chk c (ok-is (hfree tbl a) nil) "first free")
+    (chk c (all-stale-p tbl a) "freed handle is stale")
+    (let ((a2 (val-i64 (tt/tensor-alloc-from-bytes! tbl (tt/DT-U8) (list 4) "cccc"))))
+      (chk c (and (fx= (fxand a2 1048575) (fxand a 1048575)) (not (fx= a2 a))) "slot is reused with a new handle")
+      (chk c (all-stale-p tbl a) "old handle of a reused slot is stale")
+      (chk c (and (all-stale-p tbl 0) (all-stale-p tbl -1) (all-stale-p tbl (fx- 0 a2))
+                  (all-stale-p tbl (fx+ a2 1048576))
+                  (all-stale-p tbl (fx+ a2 1)) (all-stale-p tbl (fx+ a2 9)) (all-stale-p tbl 1152921504606846975))
+           "forged handles")
+      (chk c (and (ok-is (tt/tensor-read-bytes tbl a2) "cccc") (ok-is (tt/tensor-read-bytes tbl b) "bbbb"))
+           "bad handles leave other tensors alone"))
+    (chk c (err-is (tt/tensor-table-destroy! tbl) "ERR_INVALID_ARG" "2 tensors") "destroy refuses live tensors")
+    (chk c (and (ok-is (tt/tensor-free-all! tbl mp/host-mem-free) 2) (all-stale-p tbl b)
+                (ok-is (tt/tensor-free-all! tbl mp/host-mem-free) 0) (ok-is (tt/tensor-table-destroy! tbl) nil))
+         "free-all and destroy"))
+  (let* ((tbl (e/rt-val (tt/tensor-table-new -1)))
+         (h (val-i64 (halloc tbl (tt/DT-U8) (list 1)))))
+    (chk c (and (fx> h 0) (ok-is (tt/tensor-read-bytes tbl h) (bytes-byte 0)))
+         "a full-width seed gives positive handles")
+    (hfree tbl h)
+    (tt/tensor-table-destroy! tbl)))
+
+;; Checks nested pins, refusal of a pinned free, and the pinned count.
+(def- test-pins ((c i64) (tbl tt/TensorTable)) -> nil (!io !ffi)
+  (let ((h (val-i64 (halloc tbl (tt/DT-I32) (list 2)))))
+    (chk c (err-is (tt/tensor-unpin! tbl h) "ERR_INVALID_ARG" "not pinned") "unpin without pin")
+    (chk c (and (ok-is (tt/tensor-pin! tbl h) nil) (ok-is (tt/tensor-pin! tbl h) nil)
+                (tt/tensorslot-pinned (e/rt-val (tt/tensor-get tbl h)))
+                (fx= (tt/tensorstats-pinned (e/rt-val (tt/tensor-stats tbl))) 1))
+         "two pins count one tensor")
+    (chk c (err-is (hfree tbl h) "ERR_INVALID_ARG" "is pinned") "free of a pinned tensor")
+    (chk c (and (ok-is (tt/tensor-unpin! tbl h) nil) (err-is (hfree tbl h) "ERR_INVALID_ARG" "is pinned"))
+         "one pin left")
+    (chk c (and (ok-is (tt/tensor-unpin! tbl h) nil) (not (tt/tensorslot-pinned (e/rt-val (tt/tensor-get tbl h))))
+                (fx= (tt/tensorstats-pinned (e/rt-val (tt/tensor-stats tbl))) 0) (ok-is (hfree tbl h) nil))
+         "free after the last unpin")))
+
+;; Checks that the spare element of an odd bf16 tensor is zero. Fills and frees a block first, because the C library
+;; usually hands the same block out again.
+(def- test-spare ((c i64) (tbl tt/TensorTable)) -> nil (!io !ffi)
+  (let ((dirty (val-i64 (mp/host-mem-alloc 64))))
+    (ffi-memset dirty 255 64)
+    (mp/host-mem-free dirty)
+    (let* ((h (val-i64 (tt/tensor-alloc-from-bytes! tbl (tt/DT-BF16) (list 21) (pattern 42 0 nil))))
+           (ptr (tt/tensorslot-host-ptr (e/rt-val (tt/tensor-get tbl h)))))
+      (chk c (fx= (ffi-read-u16 ptr 42) 0) "odd bf16 tensor has a zero spare element")
+      (hfree tbl h)
+      nil)))
+
+;; Checks tensors made from bytes, whose memory the table owns, and tensors without elements.
+(def- test-from-bytes ((c i64) (tbl tt/TensorTable)) -> nil (!io !ffi)
+  (let* ((m (mock-new 1))
+         (h (val-i64 (tt/tensor-alloc-from-bytes! tbl (tt/DT-BF16) (list 3) "abcdef")))
+         (z (val-i64 (tt/tensor-alloc-from-bytes! tbl (tt/DT-F32) (list 4 0) "")))
+         (zslot (e/rt-val (tt/tensor-get tbl z)))
+         (z2 (val-i64 (tt/tensor-alloc! tbl (tt/DT-F32) (list 0) t (from-mock m))))
+         (sc (val-i64 (tt/tensor-alloc-from-bytes! tbl (tt/DT-F64) nil "12345678"))))
+    (chk c (ok-is (tt/tensor-read-bytes tbl h) "abcdef") "tensor from bytes")
+    (chk c (and (err-is (tt/tensor-alloc-from-bytes! tbl (tt/DT-F32) (list 2) "1234567") "ERR_INVALID_ARG"
+                        "7 bytes, expected 8")
+                (err-is (tt/tensor-alloc-from-bytes! tbl (tt/DT-F32) (list 2) "123456789") "ERR_INVALID_ARG" "9 bytes"))
+         "from-bytes length mismatch")
+    (chk c (and (ok-is (tt/tensor-read-bytes tbl sc) "12345678")
+                (null (tt/tensorslot-shape (e/rt-val (tt/tensor-get tbl sc)))))
+         "scalar tensor")
+    (chk c (and (ok-is (tt/tensor-read-bytes tbl z) "") (ok-is (tt/tensor-write-bytes! tbl z "") nil)
+                (fx= (tt/tensorslot-host-ptr zslot) 0) (equal (tt/tensorslot-shape zslot) (list 4 0))
+                (fx= (mget m (M-TRIES)) 0))
+         "empty tensor needs no memory")
+    (chk c (and (ok-is (tt/tensor-free! tbl h (to-mock m)) nil) (ok-is (tt/tensor-free! tbl z (to-mock m)) nil)
+                (ok-is (tt/tensor-free! tbl z2 (to-mock m)) nil) (ok-is (tt/tensor-free! tbl sc (to-mock m)) nil)
+                (fx= (mget m (M-FREES)) 0))
+         "free-fn is not called for table memory")
+    (mp/host-mem-free m)))
+
+;; Checks that a size which leaves no room for the spare element below 2^60 never reaches alloc-fn. The spare 2 bytes of
+;; 2^59 - 1 elements would make it 2^60, which wraps to a negative size.
+(def- test-spare-overflow ((c i64) (tbl tt/TensorTable)) -> nil (!io !ffi)
+  (let ((m (mock-new 10))
+        (odd 576460752303423487))
+    (chk c (and (err-is (tt/tensor-alloc! tbl (tt/DT-F16) (list odd) t (from-mock m)) "ERR_SHAPE" "byte size overflow")
+                (err-is (tt/tensor-alloc! tbl (tt/DT-BF16) (list 1 odd) t (from-mock m)) "ERR_SHAPE" "byte size overflow")
+                (err-is (tt/tensor-alloc! tbl (tt/DT-F16) (list odd) nil (from-mock m)) "ERR_SHAPE" "byte size overflow")
+                (err-is (tt/tensor-alloc-from-bytes! tbl (tt/DT-F16) (list odd) "") "ERR_SHAPE" "byte size overflow")
+                (fx= (mget m (M-TRIES)) 0))
+         "a padded size of 2^60 does not reach the allocator")
+    (let ((a (val-i64 (tt/tensor-alloc! tbl (tt/DT-F16) (list (fx- odd 1)) t (from-mock m))))
+          (a-size (mget m (M-LAST-SIZE))))
+      (tt/tensor-free! tbl a (to-mock m))
+      (let ((b (val-i64 (tt/tensor-alloc! tbl (tt/DT-BF16) (list (fx- odd 2)) t (from-mock m)))))
+        (chk c (and (fx= a-size 1152921504606846972) (fx= (mget m (M-LAST-SIZE)) 1152921504606846972))
+             "the largest sizes of 2-byte tensors still do")
+        (tt/tensor-free! tbl b (to-mock m))))
+    (mp/host-mem-free m)))
+
+;; Checks tensors in a mapping. The pages are read-only, so a table that writes to them, even to a spare element, dies
+;; here, and the C library aborts on a free of their addresses.
+(def- test-mmap ((c i64)) -> nil (!io !ffi)
+  (let* ((tbl (e/rt-val (tt/tensor-table-new 31)))
+         (m (mock-new 1))
+         (page (x-mmap 0 4096 3 34 -1 0))
+         (bs (pattern 4096 5 nil))
+         (_0 (ffi-write-bytes page 4096 bs))
+         (_1 (x-mprotect page 4096 1))
+         (a (val-i64 (tt/tensor-adopt-mmap! tbl (tt/DT-F32) (list 2 8) page)))
+         (b (val-i64 (tt/tensor-adopt-mmap! tbl (tt/DT-BF16) (list 7) (fx+ page 64))))
+         (d (val-i64 (tt/tensor-adopt-mmap! tbl (tt/DT-U8) (list 4096) page)))
+         (slot (e/rt-val (tt/tensor-get tbl b))))
+    (chk c (and (fx= (tt/tensorslot-host-ptr slot) (fx+ page 64)) (tt/tensorslot-is-mmap slot) (not (tt/tensorslot-is-cuda slot))
+                (fx= (tt/tensorslot-nbytes slot) 14) (fx= (tt/tensorslot-dev-ptr slot) 0)
+                (fx= (tt/tensorstats-host-bytes (e/rt-val (tt/tensor-stats tbl))) 4174))
+         "a mapped tensor is a view of the mapping")
+    (chk c (and (ok-is (tt/tensor-read-bytes tbl a) (sub bs 0 64)) (ok-is (tt/tensor-read-bytes tbl b) (sub bs 64 78)))
+         "a mapped tensor reads the mapping")
+    (chk c (and (err-is (tt/tensor-write-bytes! tbl a (zeros 64 nil)) "ERR_INVALID_ARG" "mapped file")
+                (err-is (tt/tensor-write-bytes! tbl b "short") "ERR_INVALID_ARG" "mapped file")
+                (ok-is (tt/tensor-read-bytes tbl d) bs))
+         "a write to a mapped tensor is refused and changes nothing")
+    (chk c (and (err-is (tt/tensor-adopt-mmap! tbl (tt/DT-F32) (list 1) 0) "ERR_INVALID_ARG" "NULL pointer")
+                (err-is (tt/tensor-adopt-mmap! tbl 10 (list 1) page) "ERR_DTYPE" "10")
+                (fx= (tt/tensorstats-live (e/rt-val (tt/tensor-stats tbl))) 3))
+         "bad mapped tensors")
+    (chk c (and (ok-is (tt/tensor-free! tbl a (to-mock m)) nil) (ok-is (hfree tbl b) nil)
+                (err-is (hfree tbl a) "ERR_STALE_HANDLE" "stale") (ok-is (tt/tensor-read-bytes tbl d) bs))
+         "free of a mapped tensor leaves the mapping to other tensors")
+    (chk c (and (ok-is (tt/tensor-free-all! tbl (to-mock m)) 1) (fx= (mget m (M-FREES)) 0) (equal (ffi-read-str page 4096) bs)
+                (fx= (tt/tensorstats-host-bytes (e/rt-val (tt/tensor-stats tbl))) 0))
+         "no free releases the mapping or calls free-fn")
+    (chk c (and (ok-is (tt/tensor-table-destroy! tbl) nil) (equal (ffi-read-str page 4096) bs) (fx= (x-munmap page 4096) 0))
+         "the mapping outlives the table")
+    (mp/host-mem-free m)))
+
+;; Checks device tensors and what happens when a callback fails or raises.
+(def- test-callbacks ((c i64)) -> nil (!io !ffi !try)
+  (let* ((tbl (e/rt-val (tt/tensor-table-new 5)))
+         (m (mock-new 2))
+         (a (val-i64 (tt/tensor-alloc! tbl (tt/DT-F16) (list 7) t (from-mock m))))
+         (slot (e/rt-val (tt/tensor-get tbl a)))
+         (odd (mget m (M-LAST-SIZE)))
+         (b (val-i64 (tt/tensor-alloc! tbl (tt/DT-F32) (list 7) t (from-mock m)))))
+    (chk c (and (tt/tensorslot-is-cuda slot) (fx= (tt/tensorslot-dev-ptr slot) 70368744177664)
+                (fx= (tt/tensorslot-host-ptr slot) 0)
+                (fx= (tt/tensorslot-nbytes slot) 14) (fx= odd 16) (fx= (mget m (M-LAST-SIZE)) 28))
+         "device tensor")
+    (chk c (and (err-is (tt/tensor-read-bytes tbl a) "ERR_INVALID_ARG" "device memory")
+                (err-is (tt/tensor-write-bytes! tbl a (pattern 14 0 nil)) "ERR_INVALID_ARG" "device memory"))
+         "no direct access to device memory")
+    (chk c (and (err-is (tt/tensor-alloc! tbl (tt/DT-F32) (list 1) t (from-mock m)) "ERR_OOM" "mock device full")
+                (err-is (tt/tensor-alloc! tbl (tt/DT-F32) (list 1) t (lambda (n) (e/rt-ok 0))) "ERR_INTERNAL" "NULL")
+                (fx= (tt/tensorstats-live (e/rt-val (tt/tensor-stats tbl))) 2))
+         "failed allocation adds no tensor")
+    (let ((next (val-i64 (halloc tbl (tt/DT-U8) (list 1)))))
+      (chk c (and (fx= (fxand next 1048575) 2) (ok-is (hfree tbl next) nil)) "failed allocation gives its slot back"))
+    (mock-busy! m t)
+    (chk c (and (err-is (tt/tensor-free! tbl a (to-mock m)) "ERR_CUDA" "busy") (e/rt-ok? (tt/tensor-get tbl a)))
+         "failed free keeps the tensor")
+    (tt/tensor-pin! tbl b)
+    (chk c (and (err-is (tt/tensor-free-all! tbl (to-mock m)) "ERR_CUDA" "busy")
+                (tt/tensorslot-pinned (e/rt-val (tt/tensor-get tbl b))))
+         "failed free-all keeps the tensors")
+    (mock-busy! m nil)
+    (let ((r (xa-try (lambda () (tt/tensor-free! tbl a (lambda (q) (error "driver trap")))))))
+      (chk c (and (eq (at r 0) 'err) (err-is (tt/tensor-free! tbl a (to-mock m)) "ERR_STALE_HANDLE" ""))
+           "no second free after a trap"))
+    (let ((st (e/rt-val (tt/tensor-stats tbl))))
+      (chk c (and (fx= (tt/tensorstats-live st) 1) (fx= (tt/tensorstats-dev-bytes st) 28)
+                  (fx= (tt/tensorstats-host-bytes st) 0)
+                  (fx= (tt/tensorstats-peak-bytes st) 43)
+                  (fx= (tt/tensorstats-allocs st) 3))
+           "byte totals"))
+    (chk c (and (ok-is (tt/tensor-free-all! tbl (to-mock m)) 1)
+                (fx= (tt/tensorstats-pinned (e/rt-val (tt/tensor-stats tbl))) 0)
+                (fx= (mget m (M-FREES)) 1))
+         "free-all frees a pinned tensor")
+    (chk c (ok-is (tt/tensor-table-destroy! tbl) nil) "destroy after a trap")
+    (mp/host-mem-free m)))
+
+;; Creates tensors k..n-1, each with 8 bytes that depend on k, and returns their handles, newest first.
+(def- make-many ((tbl tt/TensorTable) (k i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx= k n)
+    acc
+    (make-many tbl (fx+ k 1) n
+      (cons (val-i64 (tt/tensor-alloc-from-bytes! tbl (tt/DT-U8) (list 2 4) (pattern 8 k nil))) acc))))
+
+;; True when handles, the newest first and number k-1, still hold their bytes and shape.
+(def- many-ok-p ((tbl tt/TensorTable) (hs (list i64)) (k i64)) -> bool !ffi
+  (cond
+    ((null hs) t)
+    ((and (ok-is (tt/tensor-read-bytes tbl (car hs)) (pattern 8 (fx- k 1) nil))
+          (equal (tt/tensorslot-shape (e/rt-val (tt/tensor-get tbl (car hs)))) (list 2 4)))
+     (many-ok-p tbl (cdr hs) (fx- k 1)))
+    (t nil)))
+
+;; True when no handle in hs is live.
+(def- none-live-p ((tbl tt/TensorTable) (hs (list i64))) -> bool !ffi
+  (cond ((null hs) t) ((e/rt-ok? (tt/tensor-get tbl (car hs))) nil) (t (none-live-p tbl (cdr hs)))))
+
+;; Checks that the table grows past its first 64 slots and that no handle returns in a second round.
+(def- test-growth ((c i64)) -> nil (!io !ffi)
+  (let* ((tbl (e/rt-val (tt/tensor-table-new 77)))
+         (hs (make-many tbl 0 500 nil)))
+    (chk c (many-ok-p tbl hs 500) "500 tensors keep their data")
+    (chk c (ok-is (tt/tensor-free-all! tbl mp/host-mem-free) 500) "free 500 tensors")
+    (let ((hs2 (make-many tbl 0 500 nil)))
+      (chk c (and (none-live-p tbl hs) (many-ok-p tbl hs2 500)) "second round reuses slots but no handle"))
+    (chk c (ok-is (tt/tensor-free-all! tbl mp/host-mem-free) 500) "free the second round")
+    (tt/tensor-table-destroy! tbl)))
+
+;;; Memory pools
+
+;; Checks block sizes: never below the request, always aligned, and with bounded waste.
+(def- round-ok-p ((n i64) (min-block i64)) -> bool
+  (let ((sz (mp/pool-round-size n min-block)))
+    (cond
+      ((fx= n 0) t)
+      ((and (fx>= sz n) (fx= (fxmod sz min-block) 0) (or (fx< (fx- sz n) min-block) (fx<= (fx* 4 (fx- sz n)) n))
+            (fx= (mp/pool-round-size sz min-block) sz))
+       (round-ok-p (fx- n 1) min-block))
+      (t nil))))
+
+;; Checks reuse, isolation between streams, bad frees and counters.
+(def- test-pool-reuse ((c i64)) -> nil (!io !ffi)
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 0)))
+         (a (val-i64 (dalloc p m 11 1000)))
+         (b (val-i64 (dalloc p m 22 1000))))
+    (chk c (and (round-ok-p 9000 64) (round-ok-p 9000 512) (fx= (mp/pool-round-size 0 64) 64)
+                (fx= (mp/pool-round-size 1048576 512) 1048576) (fx= (mp/pool-round-size 1048577 512) 1114112))
+         "pool-round-size")
+    (chk c (and (fx= (mget m (M-LAST-SIZE)) 1024) (bytes-are p 2048 0)) "allocations are active")
+    (chk c (and (ok-is (dfree p m a) nil) (bytes-are p 1024 1024) (fx= (mget m (M-FREES)) 0)) "free keeps the block")
+    (chk c (and (err-is (dfree p m a) "ERR_INVALID_ARG" "already free")
+                (err-is (dfree p m 4096) "ERR_NOT_FOUND" "not from this pool")
+                (err-is (dfree p m 0) "ERR_NOT_FOUND" "") (err-is (dfree p m -64) "ERR_NOT_FOUND"
+                                                                  "") (bytes-are p 1024 1024))
+         "bad frees")
+    (let ((d (val-i64 (dalloc p m 22 1000)))
+          (e1 (val-i64 (dalloc p m 11 512))))
+      (chk c (not (fx= d a)) "another stream does not get the block")
+      (chk c (and (not (fx= e1 a)) (bytes-are p 2560 1024)) "a much larger block is not used")
+      (chk c (ok-is (dalloc p m 11 1024) a) "the same stream gets the block back")
+      (let ((st (pstats p)))
+        (chk c (and (fx= (mp/poolstats-hits st) 1) (fx= (mp/poolstats-misses st) 4) (fx= (mp/poolstats-allocs st) 5)
+                    (fx= (mp/poolstats-active-blocks st) 4) (fx= (mp/poolstats-pooled-blocks st)
+                                                                 0) (fx= (mp/poolstats-peak-bytes st) 3584)
+                    (fx= (mp/poolstats-evictions st) 0) (fx= (mp/poolstats-cap-bytes st) 0))
+             "pool-stats"))
+      (chk c (and (err-is (dalloc p m 11 -1) "ERR_INVALID_ARG" "negative")
+                  (err-is (dalloc p m 11 140737488355329) "ERR_OOM" "2^47")
+                  (err-is (mp/dev-pool-new -1) "ERR_INVALID_ARG" "negative cap"))
+           "bad sizes")
+      (chk c (err-is (ddestroy p m) "ERR_INVALID_ARG" "4 blocks") "destroy refuses blocks in use")
+      (chk c (err-is (mp/host-pool-alloc! p 8) "ERR_INVALID_ARG" "not a host pool") "host calls need a host pool")
+      (chk c (err-is (mp/host-pool-free! p b) "ERR_INVALID_ARG" "not a host pool") "host free needs a host pool")
+      (close-pool c p m (list a b d e1) 0))))
+
+;; Checks best fit among large blocks of one bin: 1.3 MiB, 1.4 MiB and 1.45 MiB share a bin.
+(def- test-pool-large ((c i64)) -> nil (!io !ffi)
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 0)))
+         (small (val-i64 (dalloc p m 1 1376256)))
+         (big (val-i64 (dalloc p m 1 1507328)))
+         (mid (val-i64 (dalloc p m 1 1441792))))
+    (dfree p m small)
+    (dfree p m big)
+    (dfree p m mid)
+    (chk c (and (ok-is (dalloc p m 1 1441792) mid) (ok-is (dalloc p m 1 1441792) big))
+         "exact size first, then the next larger")
+    (let ((more (val-i64 (dalloc p m 1 1441792))))
+      (chk c (not (fx= more small)) "never a smaller block")
+      (chk c (ok-is (dalloc p m 1 1376256) small) "the smaller block is still idle")
+      (close-pool c p m (list small big mid more) 0))))
+
+;; Checks the idle cap, eviction from the oldest block on, oversized blocks and pool-trim!.
+(def- test-pool-cap ((c i64)) -> nil (!io !ffi)
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 4096)))
+         (a (val-i64 (dalloc p m 1 1024)))
+         (b (val-i64 (dalloc p m 1 1024)))
+         (d (val-i64 (dalloc p m 2 1024)))
+         (f (val-i64 (dalloc p m 1 1024)))
+         (g (val-i64 (dalloc p m 1 1024)))
+         (big (val-i64 (dalloc p m 1 5000))))
+    (dfree p m b)
+    (dfree p m a)
+    (dfree p m d)
+    (dfree p m f)
+    (chk c (and (fx= (mp/pool-cap-bytes p) 4096) (fx= (mget m (M-FREES)) 0)
+                (fx= (mp/poolstats-pooled-bytes (pstats p)) 4096))
+         "a full pool at its cap")
+    (dfree p m g)
+    (chk c (and (fx= (mget m (M-FREES)) 2) (fx= (mget m (M-LAST-FREED)) a)
+                (fx= (mp/poolstats-pooled-bytes (pstats p)) 3072))
+         "above the cap the oldest blocks go, down to 3/4")
+    (dfree p m big)
+    (chk c (and (fx= (mget m (M-LAST-FREED)) big) (fx= (mp/poolstats-pooled-bytes (pstats p)) 3072))
+         "a block above the cap is not kept")
+    (chk c (err-is (dfree p m b) "ERR_NOT_FOUND" "") "an evicted block is unknown")
+    (chk c (and (ok-is (dtrim p m 2047) 2048) (fx= (mget m (M-LAST-FREED)) f) (bytes-are p 0 1024))
+         "pool-trim! to a target")
+    (chk c (and (err-is (dtrim p m -1) "ERR_INVALID_ARG" "negative") (ok-is (dtrim p m 1024) 0)) "pool-trim! arguments")
+    (chk c (and (ok-is (dalloc p m 1 1024) g) (ok-is (dfree p m g) nil)) "a trimmed pool still works")
+    (chk c (and (ok-is (mp/pool-set-cap! p 512 (to-mock m)) 1024) (fx= (mp/pool-cap-bytes p) 512) (bytes-are p 0 0)
+                (err-is (mp/pool-set-cap! p -1 (to-mock m)) "ERR_INVALID_ARG" "negative cap"))
+         "pool-set-cap! trims at once")
+    (chk c (and (fx= (mget m (M-LIVE)) 0) (fx= (mp/poolstats-evictions (pstats p)) 6)
+                (ok-is (ddestroy p m) nil))
+         "all device memory released")
+    (mp/host-mem-free m)))
+
+;; Allocates and frees one block n times on a stream.
+(def- churn ((p mp/MemPool) (m i64) (stream i64) (n i64)) -> nil !ffi
+  (if (fx= n 0)
+    nil
+    (progn (dfree p m (val-i64 (dalloc p m stream 512)))
+           (churn p m stream (fx- n 1)))))
+
+;; Checks that a device that refuses frees loses no block, order or count.
+(def- test-pool-busy ((c i64)) -> nil (!io !ffi)
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 1024)))
+         (a (val-i64 (dalloc p m 1 1024)))
+         (b (val-i64 (dalloc p m 1 1024)))
+         (big (val-i64 (dalloc p m 1 4096))))
+    (dfree p m a)
+    (mock-busy! m t)
+    (chk c (and (ok-is (dfree p m b) nil) (ok-is (dfree p m big) nil) (bytes-are p 0 6144) (fx= (mget m (M-FREES)) 0))
+         "a busy device keeps blocks idle")
+    (chk c (and (err-is (dtrim p m 0) "ERR_CUDA" "busy") (bytes-are p 0 6144)) "failed trim keeps the blocks")
+    (let ((x (val-i64 (dalloc p m 1 512))))
+      (chk c (err-is (dtrim p m 0) "ERR_CUDA" "busy") "failed trim with a block in use")
+      (mock-busy! m nil)
+      (chk c (and (ok-is (dtrim p m 5120) 1024) (fx= (mget m (M-LAST-FREED)) a)) "a failed trim keeps the order of age")
+      (chk c (err-is (mp/pool-drop-stream! p 1 (to-mock m)) "ERR_INVALID_ARG" "1 blocks in use")
+           "a failed trim keeps the count of the stream")
+      (close-pool c p m (list x) 0))))
+
+;; Checks that the pool waits after a failed eviction before it tries again, and what happens when free-fn raises.
+(def- test-pool-backoff ((c i64)) -> nil (!io !ffi !try)
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 1024)))
+         (a (val-i64 (dalloc p m 1 1024)))
+         (b (val-i64 (dalloc p m 1 1024))))
+    (dfree p m a)
+    (mock-busy! m t)
+    (dfree p m b)
+    (dfree p m (val-i64 (dalloc p m 1 1024)))
+    (mock-busy! m nil)
+    (churn p m 9 63)
+    (chk c (fx= (mget m (M-FREES)) 0) "after a failure the pool waits")
+    (churn p m 9 2)
+    (chk c (fx<= (mp/poolstats-pooled-bytes (pstats p)) 1024) "then it returns below the cap")
+    (chk c (and (fx= (mget m (M-LIVE)) (mp/poolstats-pooled-blocks (pstats p))) (e/rt-ok? (dtrim p m 0))
+                (fx= (mget m (M-LIVE)) 0))
+         "no block was lost")
+    (let ((d (val-i64 (dalloc p m 1 1024))))
+      (dfree p m d)
+      (let* ((r (xa-try (lambda () (mp/pool-trim! p 0 (lambda (q) (error "driver trap"))))))
+             (e1 (val-i64 (dalloc p m 1 1024))))
+        (chk c (and (eq (at r 0) 'err) (not (fx= e1 d)) (err-is (dfree p m d) "ERR_INVALID_ARG" "already free"))
+             "a block whose free raised is not handed out again")
+        (dfree p m e1)
+        (chk c (ok-is (mp/pool-drop-stream! p 1 (to-mock m)) nil) "that block does not keep its stream")
+        (close-pool c p m nil 1)))))
+
+;; Checks that a full device makes the pool release idle blocks and retry once.
+(def- test-pool-oom ((c i64)) -> nil (!io !ffi)
+  (let* ((m (mock-new 3))
+         (p (e/rt-val (mp/dev-pool-new 0)))
+         (a (val-i64 (dalloc p m 1 1024)))
+         (b (val-i64 (dalloc p m 2 2048)))
+         (d (val-i64 (dalloc p m 3 4096))))
+    (chk c (and (err-is (dalloc p m 1 512) "ERR_OOM" "mock device full") (fx= (mget m (M-TRIES)) 4)
+                (fx= (mp/poolstats-oom-flushes (pstats p)) 0))
+         "no retry without idle blocks")
+    (dfree p m a)
+    (dfree p m b)
+    (let ((got (val-i64 (dalloc p m 5 8192))))
+      (chk c (and (fx= (mget m (M-FREES)) 2) (bytes-are p 12288 0) (fx= (mp/poolstats-oom-flushes (pstats p)) 1))
+           "a full device releases idle blocks")
+      (let ((x (val-i64 (dalloc p m 6 512))))
+        (chk c (fx= (mget m (M-LIVE)) 3) "the device has room for a third block")
+        (dfree p m d)
+        (mock-busy! m t)
+        (let ((tries (mget m (M-TRIES))))
+          (chk c (and (err-is (dalloc p m 6 512) "ERR_OOM" "mock device full") (bytes-are p 8704 4096)
+                      (fx= (mget m (M-TRIES)) (fx+ tries 1)))
+               "failed release keeps the OOM error"))
+        (mock-busy! m nil)
+        (chk c (and (err-is (mp/pool-alloc! p 7 64 (lambda (n) (e/rt-err (e/ERR-CUDA) "lost")) (to-mock m)) "ERR_CUDA"
+                            "lost")
+                    (bytes-are p 8704 4096))
+             "other errors do not release blocks")
+        (chk c (and (err-is (mp/pool-alloc! p 7 64 (lambda (n) (e/rt-ok 0)) (to-mock m)) "ERR_INTERNAL" "NULL")
+                    (err-is (mp/pool-alloc! p 7 64 (lambda (n) (e/rt-ok d)) (to-mock m)) "ERR_INTERNAL" "still in use"))
+             "bad allocator results")
+        (close-pool c p m (list got x) 0)))))
+
+;; Scratch workspace from the mock.
+(def- dscratch ((p mp/MemPool) (m i64) (stream i64) (n i64)) -> (pair sym any) !ffi
+  (mp/scratch-acquire! p stream n (from-mock m) (to-mock m)))
+
+;; Allocates one block on each of the streams k..n-1.
+(def- fill-streams ((p mp/MemPool) (m i64) (k i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx= k n) acc (fill-streams p m (fx+ k 1) n (cons (val-i64 (dalloc p m k 64)) acc))))
+
+;; Checks workspaces, stream removal and the stream limit.
+(def- test-scratch ((c i64)) -> nil (!io !ffi)
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 0)))
+         (w (val-i64 (dscratch p m 1 1000)))
+         (v (val-i64 (dscratch p m 2 1000))))
+    (chk c (and (not (fx= w v)) (ok-is (dscratch p m 1 1024) w) (ok-is (dscratch p m 1 0) w)
+                (err-is (dscratch p m 1 -1) "ERR_INVALID_ARG" "")
+                (fx= (mp/poolstats-scratch-bytes (pstats p)) 2048))
+         "one workspace per stream")
+    (chk c (err-is (dfree p m w) "ERR_INVALID_ARG" "scratch") "pool-free! refuses a workspace")
+    (let ((w2 (val-i64 (dscratch p m 1 5000))))
+      (chk c (and (not (fx= w2 w)) (bytes-are p 6144 1024) (fx= (mp/poolstats-scratch-bytes (pstats p)) 6144)
+                  (ok-is (dalloc p m 1 1024) w))
+           "growth returns the old workspace to its stream")
+      (chk c (err-is (mp/pool-drop-stream! p 1 (to-mock m)) "ERR_INVALID_ARG" "1 blocks in use")
+           "a stream with live blocks stays")
+      (dfree p m w)
+      (chk c (and (ok-is (mp/pool-drop-stream! p 1 (to-mock m)) nil) (fx= (mget m (M-FREES)) 2) (bytes-are p 1024 0))
+           "pool-drop-stream!"))
+    (chk c (and (ok-is (mp/scratch-release! p 2 (to-mock m)) nil) (bytes-are p 0 1024)
+                (fx= (mp/poolstats-scratch-bytes (pstats p)) 0)
+                (ok-is (mp/scratch-release! p 2 (to-mock m)) nil) (ok-is (mp/pool-drop-stream! p 999 (to-mock m))
+                                                                         nil) (ok-is (dalloc p m 2 1024) v))
+         "scratch-release!")
+    (let ((blocks (fill-streams p m 100 163 nil)))
+      (chk c (err-is (dalloc p m 163 64) "ERR_INVALID_ARG" "too many streams") "stream limit")
+      (dfree p m v)
+      (chk c (and (ok-is (mp/pool-drop-stream! p 2 (to-mock m)) nil) (e/rt-ok? (dscratch p m 163 64)))
+           "a dropped stream makes room")
+      (close-pool c p m blocks 0))))
+
+;; Checks that a workspace which grows is never lost when the old one cannot be freed. Both are above the cap, so the old
+;; one goes straight to free-fn.
+(def- test-scratch-faults ((c i64)) -> nil (!io !ffi !try)
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 1024)))
+         (_0 (val-i64 (dscratch p m 1 4096)))
+         (_1 (mock-busy! m t))
+         (w2 (val-i64 (dscratch p m 1 8192)))
+         (tries (mget m (M-TRIES))))
+    (chk c (and (ok-is (dscratch p m 1 8192) w2) (fx= (mget m (M-TRIES)) tries) (bytes-are p 8192 4096)
+                (fx= (mp/poolstats-scratch-bytes (pstats p)) 8192))
+         "growth keeps the new workspace when the old one cannot be freed")
+    (mock-busy! m nil)
+    (close-pool c p m nil 0))
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 1024)))
+         (w1 (val-i64 (dscratch p m 1 4096)))
+         (r (xa-try (lambda () (mp/scratch-acquire! p 1 8192 (from-mock m) (lambda (q) (error "driver trap"))))))
+         (tries (mget m (M-TRIES)))
+         (w2 (val-i64 (dscratch p m 1 8192))))
+    (chk c (and (eq (at r 0) 'err) (not (fx= w2 w1)) (fx= (mget m (M-TRIES)) tries) (fx= tries 2) (bytes-are p 8192 0)
+                (fx= (mp/poolstats-scratch-bytes (pstats p)) 8192))
+         "after a trap the stream owns the new workspace")
+    (chk c (ok-is (mp/pool-drop-stream! p 1 (to-mock m)) nil) "and can be dropped")
+    (close-pool c p m nil 1)))
+
+;; Allocates and frees one block on stream 7 and drops the stream, n times.
+(def- drop-rounds ((p mp/MemPool) (m i64) (n i64)) -> nil !ffi
+  (if (fx= n 0)
+    nil
+    (progn (dfree p m (val-i64 (dalloc p m 7 512)))
+           (mp/pool-drop-stream! p 7 (to-mock m))
+           (drop-rounds p m (fx- n 1)))))
+
+;; Fewest nanoseconds that 1000 drop rounds took in n tries.
+(def- drop-ns ((p mp/MemPool) (m i64) (n i64) (best i64)) -> i64 (!io !ffi)
+  (if (fx= n 0)
+    best
+    (let ((t0 (sys-time-ns)))
+      (drop-rounds p m 1000)
+      (let ((ns (fx- (sys-time-ns) t0)))
+        (drop-ns p m (fx- n 1) (if (or (fx< best 0) (fx< ns best)) ns best))))))
+
+;; Allocates n blocks on stream 1.
+(def- take-many ((p mp/MemPool) (m i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx= n 0) acc (take-many p m (fx- n 1) (cons (val-i64 (dalloc p m 1 512)) acc))))
+(def- free-many ((p mp/MemPool) (m i64) (ptrs (list i64))) -> nil !ffi
+  (if (null ptrs) nil (progn (dfree p m (car ptrs)) (free-many p m (cdr ptrs)))))
+
+;; Checks that pool-drop-stream! evicts the stream's blocks of every size and no others, and that its time does not
+;; depend on the idle blocks of other streams. A walk over all 30000 of them took 12 times the limit.
+(def- test-drop-stream ((c i64)) -> nil (!io !ffi)
+  (let* ((m (mock-new 100000))
+         (p (e/rt-val (mp/dev-pool-new 0)))
+         (other (val-i64 (dalloc p m 1 4096)))
+         (xs (list (val-i64 (dalloc p m 7 512)) (val-i64 (dalloc p m 7 512)) (val-i64 (dalloc p m 7 4096))
+                   (val-i64 (dalloc p m 7 3000000)))))
+    (dfree p m other)
+    (free-many p m xs)
+    (mock-busy! m t)
+    (chk c (err-is (mp/pool-drop-stream! p 7 (to-mock m)) "ERR_CUDA" "busy") "a stream stays when its blocks cannot be freed")
+    (mock-busy! m nil)
+    (chk c (and (ok-is (mp/pool-drop-stream! p 7 (to-mock m)) nil) (fx= (mget m (M-FREES)) 4) (bytes-are p 0 4096)
+                (ok-is (dalloc p m 1 4096) other))
+         "a dropped stream loses its idle blocks of every size and no others")
+    (let ((alone (drop-ns p m 3 -1)))
+      (free-many p m (take-many p m 30000 nil))
+      (let ((crowded (drop-ns p m 3 -1)))
+        (chk c (fx< crowded (fx+ (fx* 8 alone) 20000000))
+             (cat "1000 stream drops took " (str crowded) " ns next to 30000 idle blocks, and " (str alone) " ns alone"))))
+    (close-pool c p m (list other) 0)))
+
+;; Trims one 512-byte block at a time and checks that the pool evicts exactly ptrs, in this order.
+(def- evicts-in-order ((p mp/MemPool) (m i64) (ptrs (list i64))) -> bool !ffi
+  (if (null ptrs)
+    (fx= (mp/poolstats-pooled-blocks (pstats p)) 0)
+    (and (ok-is (dtrim p m (fx- (mp/poolstats-pooled-bytes (pstats p)) 512)) 512) (fx= (mget m (M-LAST-FREED)) (car ptrs))
+         (evicts-in-order p m (cdr ptrs)))))
+
+;; Checks that a failed pool-drop-stream! leaves the order of eviction as it was. The blocks of streams are freed in
+;; order, and the drop of stream 7 fails at its newest block.
+(def- drop-order-ok ((c i64) (streams (list i64)) (label str)) -> nil (!io !ffi)
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 0)))
+         (ptrs (alloc-on p m streams nil)))
+    (free-many p m ptrs)
+    (mock-busy! m t)
+    (chk c (and (err-is (mp/pool-drop-stream! p 7 (to-mock m)) "ERR_CUDA" "busy")
+                (err-is (mp/pool-drop-stream! p 7 (to-mock m)) "ERR_CUDA" "busy")
+                (fx= (mp/poolstats-pooled-blocks (pstats p)) (length streams)))
+         (cat label ": the drop fails and loses no block"))
+    (mock-busy! m nil)
+    (chk c (evicts-in-order p m ptrs) (cat label ": the oldest block still goes first"))
+    (close-pool c p m nil 0)))
+
+;; Allocates one 512-byte block on each stream.
+(def- alloc-on ((p mp/MemPool) (m i64) (streams (list i64)) (acc (list i64))) -> (list i64) !ffi
+  (if (null streams) (reverse acc) (alloc-on p m (cdr streams) (cons (val-i64 (dalloc p m (car streams) 512)) acc))))
+
+;; Checks the order with the failed block at the new end, in the middle and at the old end of the age list, and alone.
+(def- test-drop-order ((c i64)) -> nil (!io !ffi)
+  (drop-order-ok c '(7 8 7) "failed drop of the newest block")
+  (drop-order-ok c '(7 8 7 8 9) "failed drop of a middle block")
+  (drop-order-ok c '(7 8 9) "failed drop of the oldest block")
+  (drop-order-ok c '(7) "failed drop of the only block"))
+
+;;; Random test on real host memory. A block holds its own address at both ends while it is in use.
+
+;; Next value of a 31-bit linear congruential generator.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Frees block (ptr . size) and reports whether both marks survived.
+(def- free-marked ((p mp/MemPool) (blk (pair i64 i64))) -> bool !ffi
+  (let ((ptr (car blk)))
+    (and (fx= (ffi-read-i64-fx ptr 0) ptr) (fx= (ffi-read-i64-fx ptr (fx- (cdr blk) 8)) ptr)
+         (e/rt-ok? (mp/host-pool-free! p ptr)))))
+
+;; Allocates and marks a block of n bytes.
+(def- alloc-marked ((p mp/MemPool) (n i64)) -> (pair i64 i64) !ffi
+  (let ((ptr (val-i64 (mp/host-pool-alloc! p n))))
+    (ffi-write-i64 ptr 0 ptr)
+    (ffi-write-i64 ptr (fx- n 8) ptr)
+    (cons ptr n)))
+
+;; Runs n random steps on 200 places and returns how many checks failed. A step frees the block of a place, or allocates
+;; one there: mostly small, sometimes up to 3 MiB.
+(def- random-steps ((p mp/MemPool) (live (vec any)) (x i64) (n i64) (bad i64)) -> (pair (vec any) i64) !ffi
+  (if (fx= n 0)
+    (cons live bad)
+    (let* ((i (fxmod (fxshr x 8) 200))
+           (blk (at live i))
+           (x2 (lcg x))
+           (size (fx+ 16 (fxmod x2 (if (fx= (fxand (fxshr x 20) 15) 0) 3000000 5000))))
+           (ok (or (null blk) (free-marked p blk)))
+           (fits (fx<= (mp/poolstats-pooled-bytes (pstats p)) 8388608))
+           (next (put live i (if (null blk) (alloc-marked p size) nil))))
+      (random-steps p next (lcg x2) (fx- n 1) (if (and ok fits) bad (fx+ bad 1))))))
+
+;; Frees all places from i on and returns how many checks failed.
+(def- free-places ((p mp/MemPool) (live (vec any)) (i i64) (bad i64)) -> i64 !ffi
+  (cond
+    ((fx= i (len live)) bad)
+    ((or (null (at live i)) (free-marked p (at live i))) (free-places p live (fx+ i 1) bad))
+    (t (free-places p live (fx+ i 1) (fx+ bad 1)))))
+
+;; Checks that random use never gives one block to two owners, exceeds the cap or loses count.
+(def- test-random ((c i64)) -> nil (!io !ffi)
+  (let* ((p (e/rt-val (mp/host-pool-new 8388608)))
+         (res (random-steps p (vec-make 200 nil) 12345 40000 0))
+         (bad (free-places p (car res) 0 (cdr res)))
+         (st (pstats p)))
+    (chk c (fx= bad 0) (cat "random pool use, failures: " (str bad)))
+    (chk c (and (fx= (mp/poolstats-active-bytes st) 0) (fx= (mp/poolstats-active-blocks st) 0)
+                (fx> (mp/poolstats-hits st) 1000)
+                (fx> (mp/poolstats-evictions st) 100)
+                (fx= (fx- (mp/poolstats-misses st) (mp/poolstats-evictions st)) (mp/poolstats-pooled-blocks st)))
+         (cat "random pool totals " (format-sexp st)))
+    (chk c (ok-is (mp/pool-destroy! p mp/host-mem-free) nil) "destroy the random pool")))
+
+;; Checks a tensor table on top of a pool, as the runtime uses them: old pool data never shows in a new tensor.
+(def- test-pooled-tensors ((c i64)) -> nil (!io !ffi)
+  (let* ((tbl (e/rt-val (tt/tensor-table-new 9)))
+         (p (e/rt-val (mp/host-pool-new 65536)))
+         (a (val-i64 (tt/tensor-alloc! tbl (tt/DT-F32) (list 25) nil (lambda (n) (mp/host-pool-alloc! p n)))))
+         (ptr (tt/tensorslot-host-ptr (e/rt-val (tt/tensor-get tbl a)))))
+    (tt/tensor-write-bytes! tbl a (pattern 100 3 nil))
+    (chk c (ok-is (tt/tensor-free! tbl a (lambda (q) (mp/host-pool-free! p q))) nil) "free a tensor to the pool")
+    (let ((b (val-i64 (tt/tensor-alloc! tbl (tt/DT-F32) (list 5 5) nil (lambda (n) (mp/host-pool-alloc! p n))))))
+      (chk c (and (fx= (tt/tensorslot-host-ptr (e/rt-val (tt/tensor-get tbl b))) ptr)
+                  (ok-is (tt/tensor-read-bytes tbl b) (zeros 100 nil)))
+           "a reused block is zeroed"))
+    (chk c (and (ok-is (tt/tensor-free-all! tbl (lambda (q) (mp/host-pool-free! p q))) 1)
+                (ok-is (tt/tensor-table-destroy! tbl) nil) (ok-is (mp/pool-destroy! p mp/host-mem-free) nil))
+         "tear down table, then pool")
+    (let* ((p2 (e/rt-val (mp/host-pool-new 0)))
+           (big (val-i64 (mp/host-pool-alloc! p2 20000000))))
+      (chk c (and (ok-is (mp/host-pool-free! p2 big) nil) (bytes-are p2 0 0))
+           "the host pool keeps no block above 16 MiB")
+      (mp/pool-destroy! p2 mp/host-mem-free))))
+
+;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
+(def main () -> i64 (!io !ffi !try)
+  (let ((c (val-i64 (mp/host-mem-alloc 16)))
+        (tbl (e/rt-val (tt/tensor-table-new 123456789))))
+    (mp/host-mem-zero! c 16)
+    (test-dtypes c tbl)
+    (test-shapes c tbl)
+    (test-handles c)
+    (test-pins c tbl)
+    (test-spare c tbl)
+    (test-from-bytes c tbl)
+    (test-spare-overflow c tbl)
+    (chk c (ok-is (tt/tensor-table-destroy! tbl) nil) "shared table is empty")
+    (test-mmap c)
+    (test-callbacks c)
+    (test-growth c)
+    (test-pool-reuse c)
+    (test-pool-large c)
+    (test-pool-cap c)
+    (test-pool-busy c)
+    (test-pool-backoff c)
+    (test-pool-oom c)
+    (test-scratch c)
+    (test-scratch-faults c)
+    (test-drop-stream c)
+    (test-drop-order c)
+    (test-random c)
+    (test-pooled-tensors c)
+    (let ((passed (ffi-read-i64-fx c 0))
+          (failed (ffi-read-i64-fx c 8)))
+      (mp/host-mem-free c)
+      (print (cat (if (fx= failed 0) "[PASS]" "[FAIL]") " p1_core_tensor: " (str passed) " checks passed, "
+                  (str failed) " failed"))
+      (if (fx= failed 0) 0 1))))
