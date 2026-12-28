@@ -213,7 +213,7 @@ bench/media/run.aln --self-test                           # offline parser check
   - a fixture that differs from its manifest row (every outcome, the full Wuffs digest of an accepted Wuffs decode, the file's SHA-256);
   - a scored or acceptance input that is not both-accept, or a scored decode whose Alien or C geometry is not its frozen row;
   - an unlisted split, a split where only one side rejects on the limits, or a cap refusal of an input Alien decodes.
-- **Fault tests:** [`fault_tests.aln`](fault_tests.aln) and [`c/fault_asan.c`](c/fault_asan.c) assert the classified outcome of each precedence path.
+- **Fault tests:** [`fault_tests.aln`](fault_tests.aln) and [`fault_asan.aln`](fault_asan.aln) assert the classified outcome of each precedence path.
   - A cap refusal of exactly the 1,083,392-byte ARGB cache.
   - An injected NULL through libwebp's malloc hook, and separately through its calloc hook, each naming the hook that failed.
   - An injected NULL at each allocation of the diagnostic group probe.
@@ -237,11 +237,12 @@ bench/media/run.aln --self-test                           # offline parser check
 ## Files
 
 - [`run.aln`](run.aln): dependencies, fixtures, parity, oracle job, telemetry, timed rounds, results, and golden regeneration (`--golden`).
-- [`alien_arm.aln`](alien_arm.aln), [`c/wuffs_arm.c`](c/wuffs_arm.c): timed arms.
-- [`media_arms.aln`](media_arms.aln), built by [`arms_build.aln`](arms_build.aln) with [`c/media_arms.c`](c/media_arms.c): the libpng, libwebp and libjpeg-turbo arms, and [`yuv_arm.aln`](yuv_arm.aln) does the same for libyuv. The driver, fixtures and JPEG evaluation run in Alien, while the C file keeps the timed decode and encode loops that are being measured.
+- [`alien_arm.aln`](alien_arm.aln): the Alien timed arm.
+- [`wuffs_arm.aln`](wuffs_arm.aln), built by [`arms_build.aln`](arms_build.aln) with [`c/wuffs_arm.c`](c/wuffs_arm.c): the Wuffs arm, whose header-only decoder and timed loop stay in C.
+- [`media_arms.aln`](media_arms.aln), built by [`arms_build.aln`](arms_build.aln) with [`c/media_arms.c`](c/media_arms.c): the libpng, libwebp and libjpeg-turbo arms, and [`yuv_arm.aln`](yuv_arm.aln) does the same for libyuv. The drivers, the libyuv input frame, the fixtures and the JPEG evaluation run in Alien, while the C files keep the timed loops that are being measured. [`arm_args.aln`](arm_args.aln) reads their decimal arguments, and the build selects [`jpeg_simd/`](jpeg_simd/jpeg_simd_probe.aln) or [`jpeg_scalar/`](jpeg_scalar/jpeg_simd_probe.aln) for libjpeg-turbo's SIMD answer, so no other library in the process can supply it.
 - [`oracle.aln`](oracle.aln), [`oracle_core.aln`](oracle_core.aln), [`c/oracle.c`](c/oracle.c), [`classify.aln`](classify.aln), [`divergences.manifest`](divergences.manifest), [`gen_divergences.aln`](gen_divergences.aln), [`divergences/`](divergences/): the oracle job.
-- [`c/alloc_hooks.c`](c/alloc_hooks.c), [`fault_tests.aln`](fault_tests.aln), [`c/fault_asan.c`](c/fault_asan.c), [`c/fault_arm.c`](c/fault_arm.c): allocation signals and fault tests, including the linker wraps that inject a libpng warning into the suite's own copy of the arms.
-- [`vp8_portable_oracle.aln`](vp8_portable_oracle.aln), [`c/vp8_portable_oracle.c`](c/vp8_portable_oracle.c): the SIMD-disabled VP8 oracle and its layout checks.
+- [`c/alloc_hooks.c`](c/alloc_hooks.c), [`fault_tests.aln`](fault_tests.aln), [`fault_asan.aln`](fault_asan.aln), [`c/fault_arm.c`](c/fault_arm.c): allocation signals and fault tests, including the linker wraps that inject a libpng warning into the suite's own copy of the arms.
+- [`vp8_portable_oracle.aln`](vp8_portable_oracle.aln), [`vp8_abi.aln`](vp8_abi.aln): the SIMD-disabled VP8 oracle and the libwebp layouts its build checks against the pinned headers.
 - [`golden_gen.aln`](golden_gen.aln), built by [`golden_build.aln`](golden_build.aln) with [`c/golden_gen.c`](c/golden_gen.c): the golden vectors of `tests/data/media/`, the acceptance set, and the prefix-group vectors.
 - [`gen_fixtures.aln`](gen_fixtures.aln), [`fixtures.manifest`](fixtures.manifest): the scored fixtures.
 - [`gen_charts.aln`](gen_charts.aln): the cards under `docs/assets/bench/media/` and the `BENCH:MEDIA` block; `--check` runs in the media test runner.

@@ -1,0 +1,81 @@
+;;; bench/media/vp8_abi.aln -- Offsets, sizes and constants of libwebp's public decoder and demux structs that
+;;; vp8_portable_oracle.aln addresses through typed FFI. The oracle names them only through the macros below, and
+;;; w8_oracle.aln asserts these same tables against the pinned webp/decode.h and webp/demux.h before it links
+;;; anything, so a library upgrade which moves a field fails the build rather than quietly reading the wrong bytes.
+;;; The layouts are the 64-bit ones. An unknown name is a compile error.
+
+(module vp8_abi
+  (export off-of size-of const-of abi-facts)
+
+  ;; One field with its offset.
+  (struct Field (owner str) (name str) (off i64))
+  (type Named (pair str i64))
+
+  ;; Every field the oracle touches, plus the anchors around them: a moved output or options block would move
+  ;; every field inside it, and the nested offsets below are what the oracle adds to those anchors.
+  (def- fields () -> (list Field)
+    (list (make-field "WebPDecoderConfig" "output" 40)
+          (make-field "WebPDecoderConfig" "options" 160)
+          (make-field "WebPDecBuffer" "colorspace" 0)
+          (make-field "WebPDecBuffer" "width" 4)
+          (make-field "WebPDecBuffer" "height" 8)
+          (make-field "WebPDecBuffer" "u" 16)
+          (make-field "WebPRGBABuffer" "rgba" 0)
+          (make-field "WebPDecoderOptions" "no_fancy_upsampling" 4)
+          (make-field "WebPDecoderOptions" "dithering_strength" 44)
+          (make-field "WebPDecoderOptions" "alpha_dithering_strength" 52)
+          (make-field "WebPAnimDecoderOptions" "color_mode" 0)
+          (make-field "WebPAnimDecoderOptions" "use_threads" 4)
+          (make-field "WebPAnimInfo" "canvas_width" 0)
+          (make-field "WebPAnimInfo" "canvas_height" 4)
+          (make-field "WebPAnimInfo" "loop_count" 8)
+          (make-field "WebPAnimInfo" "bgcolor" 12)
+          (make-field "WebPAnimInfo" "frame_count" 16)
+          (make-field "WebPData" "bytes" 0)
+          (make-field "WebPData" "size" 8)))
+
+  ;; Sizes of the structs the oracle allocates, and of the blocks nested inside them.
+  (def- sizes () -> (list Named)
+    (list (cons "WebPDecoderConfig" 240) (cons "WebPBitstreamFeatures" 40) (cons "WebPDecBuffer" 120)
+          (cons "WebPRGBABuffer" 24) (cons "WebPDecoderOptions" 76) (cons "WebPAnimDecoderOptions" 36)
+          (cons "WebPAnimInfo" 36) (cons "WebPData" 16)))
+
+  ;; Constants of webp/decode.h and webp/demux.h, ABI versions included: the Internal entry points take one.
+  (def- constants () -> (list Named)
+    (list (cons "MODE_RGBA" 1) (cons "VP8_STATUS_OK" 0)
+          (cons "WEBP_DECODER_ABI_VERSION" 528) (cons "WEBP_DEMUX_ABI_VERSION" 263)))
+
+  ;; Offset of a field among xs.
+  (def- offset ((struct str) (name str) (xs (list Field))) -> i64
+    (cond
+      ((null xs) (error (cat "vp8_abi: no matching field " name " of " struct)))
+      ((and (equal (field-owner (car xs)) struct) (equal (field-name (car xs)) name)) (field-off (car xs)))
+      (t (offset struct name (cdr xs)))))
+
+  ;; Number of name among xs.
+  (def- number ((name str) (xs (list Named))) -> i64
+    (cond
+      ((null xs) (error (cat "vp8_abi: no entry for " name)))
+      ((equal (car (car xs)) name) (cdr (car xs)))
+      (t (number name (cdr xs)))))
+
+  ;; Offset of a field.
+  (defmacro off-of (struct name) (offset struct name (fields)))
+
+  ;; Size of a struct.
+  (defmacro size-of (struct) (number struct (sizes)))
+  ;; Value of a constant.
+  (defmacro const-of (name) (number name (constants)))
+
+  ;; C conditions that hold iff the tables are right, for the static assertions w8_oracle.aln compiles.
+  (def- field-facts ((xs (list Field))) -> (list str)
+    (if (null xs)
+      nil
+      (cons (cat "offsetof(" (field-owner (car xs)) ", " (field-name (car xs)) ") == " (str (field-off (car xs))))
+            (field-facts (cdr xs)))))
+  ;; One fact for each named number.
+  (def- number-facts ((before str) (after str) (xs (list Named))) -> (list str)
+    (if (null xs) nil (cons (cat before (car (car xs)) after (str (cdr (car xs)))) (number-facts before after (cdr xs)))))
+  ;; Every layout and constant fact of these tables.
+  (def abi-facts () -> (list str)
+    (append (field-facts (fields)) (append (number-facts "sizeof(" ") == " (sizes)) (number-facts "" " == " (constants))))))

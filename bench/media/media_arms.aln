@@ -24,6 +24,8 @@
 ;;; crosses the boundary.
 
 (import golden_abi :as a)
+(import arm_args :as aa)
+(import jpeg_simd_probe :as probe)
 
 ;; libc and libwebp's public encoder. The name of a pointer parameter stands for its C type in golden_build.aln,
 ;; which compiles a prototype for each declaration below against the headers.
@@ -59,7 +61,6 @@
 (extern-c m-png-write-warning "media_arms_png_write_warning" () -> c-ptr)
 (extern-c m-timed-bytes "media_arms_timed_bytes" () -> i64)
 (extern-c m-fmt-fixed "media_arms_fmt_fixed" ((fmt-buf c-ptr) (x f64) (places i32)) -> void)
-(extern-c m-jpeg-simd "media_arms_jpeg_simd" () -> i32)
 (extern-c m-webp-config-preset "media_arms_webp_config_preset" ((cfg-mut c-ptr) (preset i32) (quality f32)) -> i32)
 (extern-c m-webp-picture-init "media_arms_webp_picture_init" ((pic c-ptr)) -> i32)
 (extern-c m-webp-memory-write "media_arms_webp_memory_write" () -> c-ptr)
@@ -174,31 +175,12 @@
   (need (write-blob-ok path p n) path))
 
 ;; ------------------------------------------------------------------------------------------------ arguments
-;; True for the whitespace strtol skips before a number.
-(def- space-p ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
-;; The first index at or after i that is not whitespace.
-(def- skip-space ((s str) (i i64)) -> i64
-  (if (and (fx< i (len s)) (space-p (byte s i))) (skip-space s (fx+ i 1)) i))
-
-;; The digits from i on as a magnitude, held above every limit here once it passes them, with the index they end at.
-;; Holding it is what keeps a hundred-digit argument an out-of-range one instead of an overflow.
-(def- digits ((s str) (i i64) (acc i64)) -> (pair i64 i64)
-  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
-    (digits s (fx+ i 1) (if (fx> acc 100000000) acc (fx+ (fx* acc 10) (fx- (byte s i) 48))))
-    (cons acc i)))
-
 ;; One decimal argument in lo..hi, read the way strtol read it: leading whitespace, an optional sign, at least one
 ;; digit, and nothing after the digits.
 (def- parse-int-range ((s str) (lo i64) (hi i64) (name str)) -> i64 (!io !ffi)
   (need (fx> (len s) 0) (cat "invalid " name ": empty"))
-  (let* ((i0 (skip-space s 0))
-         (sign (cond ((and (fx< i0 (len s)) (fx= (byte s i0) 45)) -1)
-                     ((and (fx< i0 (len s)) (fx= (byte s i0) 43)) 1)
-                     (t 0)))
-         (i1 (if (fx= sign 0) i0 (fx+ i0 1)))
-         (got (digits s i1 0))
-         (v (fx* (if (fx< sign 0) -1 1) (car got))))
-    (need (and (fx> (cdr got) i1) (fx= (cdr got) (len s)) (fx>= v lo) (fx<= v hi))
+  (let* ((got (aa/scan-int s)) (v (aa/scan-value got)))
+    (need (and (fx> (aa/scan-end got) (aa/scan-digits-at got)) (fx= (aa/scan-end got) (len s)) (fx>= v lo) (fx<= v hi))
           (cat "invalid " name " '" s "' (expected " (str lo) ".." (str hi) ")"))
     v))
 
@@ -766,7 +748,7 @@
       ((and (fx= n 2) (equal mode "prep-report")) (prep-report (nth 1 args)))
       ((and (fx= n 2) (equal mode "mkflat")) (mkflat (nth 1 args)))
       ((and (fx= n 1) (equal mode "jpeg-simd-check"))
-       (progn (print (cat "simd=" (if (fx= (m-jpeg-simd) 0) "0" "1"))) 0))
+       (progn (print (cat "simd=" (if (probe/jpeg-simd) "1" "0"))) 0))
       ((and (or (fx= n 3) (fx= n 4)) (equal mode "dec-png")) (dec-mode args 0))
       ((and (or (fx= n 6) (fx= n 7)) (equal mode "enc-png")) (enc-png-mode args))
       ((and (or (fx= n 3) (fx= n 4)) (equal mode "dec-webp")) (dec-mode args 1))

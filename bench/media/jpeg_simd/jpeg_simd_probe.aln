@@ -1,0 +1,19 @@
+;;; bench/media/jpeg_simd/jpeg_simd_probe.aln -- libjpeg-turbo's SIMD probes for a build that has them.
+;;;
+;;; arms_build.aln puts this directory on the library path only when the caller built libjpeg-turbo with SIMD, and
+;;; jpeg_scalar/ otherwise. The probes are declared directly, so the link fails if the archive doesn't define them
+;;; and no other library in the process can answer for the pinned one. That matters here, because the result
+;;; governs whether a run's numbers may be published.
+
+(module jpeg_simd_probe
+  (export jpeg-simd)
+
+  (extern-c can-idct "jsimd_can_idct_islow" () -> i32)
+  (extern-c can-ycc "jsimd_can_ycc_rgb" () -> i32)
+  (extern-c can-fdct "jsimd_can_fdct_islow" () -> i32)
+  (extern-c can-rgb "jsimd_can_rgb_ycc" () -> i32)
+
+  ;; True when libjpeg-turbo's SIMD paths are all usable in this build.
+  (def jpeg-simd () -> bool !ffi
+    (and (not (fx= (can-idct) 0)) (not (fx= (can-ycc) 0))
+         (not (fx= (can-fdct) 0)) (not (fx= (can-rgb) 0)))))

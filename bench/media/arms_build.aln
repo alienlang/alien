@@ -1,45 +1,63 @@
-;;; bench/media/arms_build.aln -- Builds the media arms: checks bench/media/media_arms.aln and bench/media/yuv_arm.aln
+;;; bench/media/arms_build.aln -- Builds the media arms: checks media_arms.aln, yuv_arm.aln and wuffs_arm.aln
 ;;; against the pinned headers through golden_build.aln, then compiles each driver and links it with its C boundary
 ;;; file and the libraries the caller built.
 ;;;
 ;;; The C boundary files get exactly the flags the C programs got, because they hold the timed loops: -O3 for the
-;;; scored arms, the sanitizer flags for the sanitized one, and MEDIA_JPEG_SIMD only when the caller found the SIMD
-;;; assembly usable. The Alien drivers around those loops aren't timed, so they build the same way in both flavors
-;;; and the sanitized link leaves them uninstrumented, which is also what the golden generator does with its
-;;; runtime.
+;;; scored arms and the sanitizer flags for the sanitized one. The Alien drivers around those loops aren't timed,
+;;; so they build the same way in both flavors and the sanitized link leaves them uninstrumented, which is also
+;;; what the golden generator does with its runtime.
 
 (module arms_build
   (import sh :as sh)
   (import golden_build :as gbuild)
-  (export build-media-arms build-yuv-arm)
+  (export build-media-arms build-yuv-arm build-wuffs-arm)
 
   ;; Include flags for a boundary file: the allocation hooks beside it and the installed public headers.
   (def- includes ((prefix str)) -> (list str)
     (list "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))))
 
-  ;; Checks the arms against the headers, compiles the driver, and links it into out against libs. cflags and
-  ;; defines are the caller's, in the order its recipe records them.
-  (def build-media-arms ((root str) (cc str) (alien str) (prefix str) (cflags (list str)) (defines (list str))
+  ;; Checks the arms against the headers, compiles the driver, and links it into out against libs. cflags are the
+  ;; caller's, in the order its recipe records them. simd says whether the caller built libjpeg-turbo with SIMD,
+  ;; and it selects the probe module by library path: jpeg_simd/ declares the four probes, so the link fails when
+  ;; the archive doesn't define them, while jpeg_scalar/ names no symbol at all. Nothing is looked up at runtime,
+  ;; so a shared library in the process can't answer for the pinned archive.
+  (def build-media-arms ((root str) (cc str) (alien str) (prefix str) (cflags (list str)) (simd bool)
                          (libs (list str)) (out str))
       -> str (!fs !fs-ro !exec !try)
-    (gbuild/check-boundary root cc alien defines (includes prefix) "media_arms.c" "bench/media/media_arms.aln")
-    (gbuild/build-into root (list alien "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib" "--file"
-                                  "bench/media/media_arms.aln" "--out-obj" (cat out ".o"))
-                       (cat out ".o"))
-    (gbuild/build-into root (append (append (cons cc cflags)
-                                            (append defines (append (list "-std=c11") (includes prefix))))
-                                    (append (list "bench/media/c/media_arms.c" (cat out ".o") "-o" out) libs))
-                       out))
+    (let ((dirs (list "lib" (if simd "bench/media/jpeg_simd" "bench/media/jpeg_scalar"))))
+      (gbuild/check-boundary root cc alien nil (includes prefix) dirs "media_arms.c" "bench/media/media_arms.aln")
+      (gbuild/build-into root (list alien "--strict-types" "-O2" "--verify-ir" "--lib-dir" (nth 0 dirs)
+                                    "--lib-dir" (nth 1 dirs) "--file" "bench/media/media_arms.aln"
+                                    "--out-obj" (cat out ".o"))
+                         (cat out ".o"))
+      (gbuild/build-into root (append (append (cons cc cflags)
+                                              (append (list "-std=c11") (includes prefix)))
+                                      (append (list "bench/media/c/media_arms.c" (cat out ".o") "-o" out) libs))
+                         out)))
 
   ;; The same build for the libyuv arm, whose boundary also needs libyuv's own headers. prefix is here for the
   ;; checked tables, which name zlib, libpng and libwebp types whether or not this arm uses them.
   (def build-yuv-arm ((root str) (cc str) (alien str) (prefix str) (deps str) (libs (list str)) (out str)) -> str
       (!fs !fs-ro !exec !try)
     (let ((inc (append (includes prefix) (list (cat "-I" (sh/path-join deps "libyuv/include"))))))
-      (gbuild/check-boundary root cc alien nil inc "yuv_arm.c" "bench/media/yuv_arm.aln")
+      (gbuild/check-boundary root cc alien nil inc (list "lib") "yuv_arm.c" "bench/media/yuv_arm.aln")
       (gbuild/build-into root (list alien "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib" "--file"
                                     "bench/media/yuv_arm.aln" "--out-obj" (cat out ".o"))
                          (cat out ".o"))
       (gbuild/build-into root (append (append (list cc "-O3" "-std=c11") (list "-Ibench/media/c" (cat "-I" (sh/path-join deps "libyuv/include"))))
                                       (append (list "bench/media/c/yuv_arm.c" (cat out ".o") "-o" out) libs))
+                         out)))
+
+  ;; The same build for the Wuffs arm, whose boundary compiles the pinned header-only decoder through
+  ;; WUFFS_SOURCE and keeps the warning silence the C program was built with. cflags are the caller's, so the
+  ;; sanitized arm instruments the decoder and leaves the driver alone.
+  (def build-wuffs-arm ((root str) (cc str) (alien str) (prefix str) (deps str) (cflags (list str)) (out str)) -> str
+      (!fs !fs-ro !exec !try)
+    (let ((defines (list (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\""))))
+      (gbuild/check-boundary root cc alien (cons "-w" defines) (includes prefix) (list "lib") "wuffs_arm.c" "bench/media/wuffs_arm.aln")
+      (gbuild/build-into root (list alien "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib" "--file"
+                                    "bench/media/wuffs_arm.aln" "--out-obj" (cat out ".o"))
+                         (cat out ".o"))
+      (gbuild/build-into root (append (append (cons cc cflags) (append (list "-std=c11" "-w") defines))
+                                      (list "bench/media/c/wuffs_arm.c" (cat out ".o") "-o" out))
                          out))))

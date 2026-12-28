@@ -515,10 +515,8 @@
       (if (sh/file-p a) nil (error "bench/media: the sanitized arms need the Alien arm the plain build makes first"))
       (build-into (tools-root t0) (list (tools-alien t0) "-O2" "--lib-dir" "lib" "--file" "bench/media/alien_arm.aln" "--bin" a) a))
     (abuild/build-media-arms (tools-root t0) cc (tools-alien t0) prefix cflags
-                             (if (and (not san) (w10o/jpeg-simd-available)) (list "-DMEDIA_JPEG_SIMD=1") nil)
-                             (c-libs prefix) c)
-    (build-into (tools-root t0) (append (cons cc cflags) (list "-std=c11" "-w" (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"")
-                                                         "bench/media/c/wuffs_arm.c" "-o" w)) w)
+                             (and (not san) (w10o/jpeg-simd-available)) (c-libs prefix) c)
+    (abuild/build-wuffs-arm (tools-root t0) cc (tools-alien t0) prefix deps cflags w)
     (make-arms a c w (if san "" (build-yuv-arm t0 deps prefix cc bin prebuilt-only)) (if san (asan-env) nil) (if san "sanitized" "plain"))))
 
 ;; The pinned libyuv commit (design Section 2; LIBYUV_VERSION 1990). Its archive endpoint returns different bytes on
@@ -1116,7 +1114,8 @@
                                                            (sh/path-join root "bench/media/divergences/warn_heavy_phys.png"))))
                       (fault-line "trnsbound" (cstep (list fbin "trnsbound" png)))))
          (asan (sh/path-join dir "fault_asan"))
-         (_ (build-into root (append (cons scc (san-flags)) (list "bench/media/c/fault_asan.c" "-o" asan)) asan))
+         (_ (w8o/build-oracle-obj root (tools-alien t0) "bench/media/fault_asan.aln" (cat asan ".o")))
+         (_ (build-into root (append (cons scc (san-flags)) (list (cat asan ".o") "-o" asan)) asan))
          (ar (san-run (list asan)))
          (pscap (production-scap t0 deps prefix fprefix ob dir cap-webp)))
     (if (and (fx> (len (san-verdict ar "fault_asan")) 0) (s/contains (at ar 2) "requested allocation size"))

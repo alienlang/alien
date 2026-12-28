@@ -1,9 +1,10 @@
 ;;; bench/media/w8_oracle.aln -- Wave 8 SIMD-disabled portable-C VP8 / ALPH / ANIM differential oracle shard.
 
 (module w8_oracle
-  (export build-oracle-obj build-w8-portable-oracle run-w8-oracle arm-sizes-ok frozen-raster-bytes pair-value vec-pairs)
+  (export build-oracle-obj build-w8-portable-oracle check-vp8-binary run-w8-oracle arm-sizes-ok frozen-raster-bytes pair-value vec-pairs)
   (import str :as s)
   (import sh :as sh)
+  (import vp8_abi :as vabi)
 
   ;; Runs argv in dir, aborting on nonzero exit, returning trimmed stdout.
   (def- run-step ((dir str) (argv (list str))) -> str (!exec !try)
@@ -21,8 +22,58 @@
                                 "--file" file "--out-obj" obj))
            (if (sh/file-p obj) obj (error (cat "bench/media: the build exited 0 without writing " obj)))))
 
+  ;; One static assertion for every fact in vp8_abi.aln.
+  (def- assertions ((facts (list str))) -> str
+    (if (null facts) "" (cat "_Static_assert(" (car facts) ", \"" (car facts) "\");\n" (assertions (cdr facts)))))
+
+  ;; Checks the layouts vp8_portable_oracle.aln assumes against the pinned public headers, the way golden_build.aln
+  ;; checks the generator and the arms. A field that moved fails here rather than reading the wrong bytes.
+  (def- check-vp8-abi ((root str) (cc str) (src str)) -> str (!exec !try)
+    (let ((r (sh/exec-in-dir root nil (list cc "-std=c11" "-Wall" "-Wextra" "-DWEBP_DISABLE_SIMD"
+                                           (cat "-I" (sh/path-join src "src")) "-fsyntax-only" "-x" "c" "-")
+                            (cat "#include <stddef.h>\n#include <stdint.h>\n#include \"webp/decode.h\"\n"
+                                 "#include \"webp/demux.h\"\n" (assertions (vabi/abi-facts))))))
+      (if (fx= (at r 0) 0)
+        (at r 1)
+        (error (cat "w8_oracle: vp8_abi.aln doesn't match the pinned libwebp headers:\n" (at r 1) (at r 2))))))
+
+  ;; A tool on the path, or the build ends: the binary check below isn't optional.
+  (def- need-tool ((name str)) -> str (!fs-ro !exec !try)
+    (let ((p (sh/which name)))
+      (if (null p) (error (cat "w8_oracle: " name " not found, so the VP8 oracle binary can't be checked")) p)))
+
+  ;; True when an nm line defines name as a global data symbol.
+  (def- defines-data ((lines (list str)) (name str)) -> bool
+    (cond ((null lines) nil)
+          ((let ((ws (s/split-ws (car lines))))
+             (and (fx= (length ws) 3) (equal (nth 2 ws) name)
+                  (or (equal (nth 1 ws) "B") (equal (nth 1 ws) "D") (equal (nth 1 ws) "G"))))
+           t)
+          (t (defines-data (cdr lines) name))))
+
+  ;; True when a dynamic section names a shared libwebp.
+  (def- needs-webp ((lines (list str))) -> bool
+    (cond ((null lines) nil)
+          ((and (s/contains (car lines) "(NEEDED)") (s/contains (car lines) "webp")) t)
+          (t (needs-webp (cdr lines)))))
+
+  ;; The linked oracle has to carry the only VP8GetCPUInfo dlsym can find. The symbol must be defined in the
+  ;; binary's dynamic table, which a hidden archive symbol never is however the link asks for it, and no shared
+  ;; libwebp may be linked, which would put a second copy in the process for the lookup to land on.
+  (def check-vp8-binary ((root str) (bin str)) -> str (!fs-ro !exec !try)
+    (let* ((dyn (run-step root (list (need-tool "nm") "-D" "--defined-only" bin)))
+           (needed (run-step root (list (need-tool "readelf") "-d" bin))))
+      (cond ((not (defines-data (s/split-lines dyn) "VP8GetCPUInfo"))
+             (error (cat "w8_oracle: " bin " doesn't define and export VP8GetCPUInfo, so clearing it by dlsym "
+                         "wouldn't clear the pinned decoder's copy")))
+            ((needs-webp (s/split-lines needed))
+             (error (cat "w8_oracle: " bin " links a shared libwebp, so dlsym could find its VP8GetCPUInfo "
+                         "instead of the pinned archive's")))
+            (t bin))))
+
   ;; Builds SIMD-disabled libwebp-1.6.0 (libwebp.a + libwebpdemux.a + libsharpyuv.a with -DWEBP_DISABLE_SIMD),
-  ;; then links the Alien oracle and its small C boundary against it into out-bin.
+  ;; checks vp8_abi.aln against its headers, then links the Alien oracle against it into out-bin. The link exports
+  ;; VP8GetCPUInfo, because typed FFI names functions rather than globals and the oracle clears that one by dlsym.
   (def build-w8-portable-oracle ((root str) (deps str) (cc str) (cmake str) (out-bin str)) -> str (!io !fs !fs-ro !exec !try)
     (let* ((src (sh/path-join deps "libwebp-1.6.0"))
            (bdir (sh/path-join deps "w8-nosimd-b"))
@@ -43,16 +94,16 @@
                                "-DWEBP_BUILD_WEBPINFO=OFF" "-DWEBP_BUILD_WEBPMUX=OFF" "-DWEBP_BUILD_EXTRAS=OFF"))
           (run-step root (list cmake "--build" bdir "--target" "webp" "webpdemux" "-j" "4"))))
       (sh/rm-rf out-bin)
+      (check-vp8-abi root cc src)
       (build-oracle-obj root (let ((a (sh/getenv "ALIEN")))
                                (if (and (stringp a) (fx> (len a) 0)) a (sh/path-join root "build/alien")))
                         "bench/media/vp8_portable_oracle.aln" (cat out-bin ".o"))
       (run-step root (append (list cc "-O2" "-std=c11" "-DWEBP_DISABLE_SIMD"
-                                   "-Ibench/media/c" (cat "-I" (sh/path-join src "src"))
-                                   "bench/media/c/vp8_portable_oracle.c" (cat out-bin ".o")
-                                   "bench/media/c/alloc_hooks.c" "-o" out-bin
+                                   "-Wl,--export-dynamic-symbol=VP8GetCPUInfo"
+                                   (cat out-bin ".o") "bench/media/c/alloc_hooks.c" "-o" out-bin
                                    libd libw)
-                             (if (sh/file-p libs) (list libs "-lm") (list "-lm"))))
-      out-bin))
+                             (if (sh/file-p libs) (list libs "-lm" "-ldl") (list "-lm" "-ldl"))))
+      (check-vp8-binary root out-bin)))
 
   ;; Strips matching outer double quotes from Alien --call main printed output.
   (def- unquote ((x str)) -> str

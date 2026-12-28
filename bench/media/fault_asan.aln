@@ -1,0 +1,17 @@
+;;; bench/media/fault_asan.aln -- sanitized allocator-abort fault test of the oracle harness (design Section 9.1).
+;;;
+;;; run.aln links this object with the sanitizer compiler and runs it with ASAN_OPTIONS=allocator_may_return_null=0 and
+;;; max_allocation_size_mb=1400: the request above that limit must abort the process (nonzero status and an
+;;; AddressSanitizer report), which the parent classifies as a harness failure, never as a codec rejection. The
+;;; sanitizer intercepts malloc itself, so the caller doesn't need instrumentation, just as the sanitized oracle and
+;;; arms already link their uninstrumented Alien drivers against it.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Requests 1500 MiB and reports what came back, which only happens when the sanitizer doesn't abort first.
+(def main () -> i64 (!io !ffi)
+  (let ((p (c-malloc 1572864000)))
+    (print (cat "allocator returned " (if (= p 0) "NULL" "memory")))
+    (c-free p)
+    0))

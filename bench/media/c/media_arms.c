@@ -11,8 +11,8 @@
 //   fall inside the timer, so they stay here too.
 // - libpng's setjmp sequences that the timed loops do not already cover: the explicit fixture writer and the flat
 //   image, which is written row by row so its raster never exists in this process.
-// - The static inline functions and macros that are not symbols Alien can call, libjpeg-turbo's SIMD probes, and
-//   printf's exact fixed-point rounding for the JPEG evaluation.
+// - The static inline functions and macros that are not symbols Alien can call, and printf's exact fixed-point
+//   rounding for the JPEG evaluation. libjpeg-turbo's SIMD probes are symbols, so the driver declares them when the build has them.
 //
 // Decodes apply Alien's effective limits before any allocation sized by the image: PNG 16384 x 16384, 268,435,456
 // pixels, 1 GiB (libpng from IHDR and tRNS after png_read_info, with the predicted row size asserted after
@@ -714,20 +714,4 @@ uint64_t *media_time_enc_jpeg(const unsigned char *px, int w, int h, int ch, int
   strcpy(meta, "-");
   timed_bytes = (int64_t)sz;
   return t;
-}
-
-#ifdef MEDIA_JPEG_SIMD
-extern int jsimd_can_idct_islow(void);
-extern int jsimd_can_ycc_rgb(void);
-extern int jsimd_can_fdct_islow(void);
-extern int jsimd_can_rgb_ycc(void);
-#endif
-
-// True when libjpeg-turbo's SIMD paths are all usable in this build.
-int media_arms_jpeg_simd(void) {
-#ifdef MEDIA_JPEG_SIMD
-  return jsimd_can_idct_islow() && jsimd_can_ycc_rgb() && jsimd_can_fdct_islow() && jsimd_can_rgb_ycc();
-#else
-  return 0;
-#endif
 }
