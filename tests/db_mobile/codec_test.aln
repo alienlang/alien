@@ -1,7 +1,5 @@
-;;; Pure tests for lib/db_mobile/codec.aln (ADSC v1 complete stored schema, ADMW v1 write batches, ADMM v1 migrate
-;;; frames, ADRS v1 row checkpoints with embedded ADSC + strict ordering, true -0.0 canonicalization & raw -0.0
-;;; rejection, symmetric tid <= 2^31-1 bounds, strict RFC 3629 UTF-8 boundaries, and checked u60 math).
-;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
+;;; Pure tests for lib/db_mobile/codec.aln: ADSC, ADMW, ADMM and ADRS, signed-zero and UTF-8 boundaries,
+;;; chunk packing and checked u60 math. Prints 0, else the first failing group.
 
 (import result :as res)
 (import db.types :as dbt)
@@ -10,43 +8,50 @@
 (import db_mobile.scalar :as sc)
 (import db_mobile.codec :as cd)
 
-;; Fail-closed assertion helper.
-(def- chk ((_name str) (ok bool)) -> bool ok)
-
 ;; Extract CodecErr code (0 when Ok).
 (def- (err-code a) ((r (res/Result a cd/CodecErr))) -> i64
   (match r ((res/Ok _) 0) ((res/Err e) (cd/codec-err-code e))))
+
+;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
+(def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
+  (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
+
+;; True iff check passes for every row of a test table, in order.
+(def- (all-of a !e) ((rows (list a)) (check (fn (a) bool !e))) -> bool !e
+  (or (null rows) (and (check (car rows)) (all-of (cdr rows) check))))
+
+;; True iff a result failed with exactly the given error code (0 means it succeeded).
+(def- (err= a) ((r (res/Result a cd/CodecErr)) (code i64)) -> bool (fx= (err-code r) code))
+
+;; Check a successful result's value, or nil when it failed.
+(def- (ok-with a e !f) ((r (res/Result a e)) (check (fn (a) bool !f))) -> bool !f
+  (match r ((res/Ok x) (check x)) ((res/Err _) nil)))
 
 ;; Unwrap str Result or "".
 (def- ok-str ((r (res/Result str cd/CodecErr))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
 
 ;; Build a synced MobileTable with id tid, name tname, 2 columns (id:i64, title:str<=64), and 1 index.
 (def- mk-synced-tbl ((tid i64) (tname str) (gran val/SyncGran) (sm sym)) -> val/MobileTable
-  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
-         (c1 (dbt/make-coldef "title" 'str t ""))
-         (ix (dbt/make-indexdef "idx_title" "title" t))
-         (mi (val/make-mobileindex ix nil 1))
-         (sc (dbt/make-tableschema tid tname 1 "id" (list c0 c1) (list ix) sm))
-         (cids (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
-         (lims (vec-set (vec-set (vec-make 2 (val/col-limit-none)) 0 (val/col-limit-int-range -1000 1000000))
-                        1 (val/col-limit-bytes 64))))
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil "")) (c1 (dbt/make-coldef "title" 'str t ""))
+         (ix (dbt/make-indexdef "idx_title" "title" t)) (mi (val/make-mobileindex ix nil 1))
+         (sc (dbt/make-tableschema tid tname 1 "id" (list c0 c1) (list ix) sm)) (cids (vec-set (vec 1 0) 1 2))
+         (lims (vec-set (vec (val/col-limit-int-range -1000 1000000) (val/col-limit-none)) 1 (val/col-limit-bytes 64))))
     (val/make-mobiletable sc cids lims gran (list mi) 1)))
 
 ;; Build a local MobileTable with id tid, name tname, and 5 scalar column types.
 (def- mk-local-tbl ((tid i64) (tname str)) -> val/MobileTable
-  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
-         (c1 (dbt/make-coldef "score" 'f64 nil ""))
-         (c2 (dbt/make-coldef "flag" 'bool nil ""))
-         (c3 (dbt/make-coldef "note" 'str t ""))
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil "")) (c1 (dbt/make-coldef "score" 'f64 nil ""))
+         (c2 (dbt/make-coldef "flag" 'bool nil "")) (c3 (dbt/make-coldef "note" 'str t ""))
          (c4 (dbt/make-coldef "blob" 'bytes t ""))
          (sc (dbt/make-tableschema tid tname 1 "id" (list c0 c1 c2 c3 c4) nil 'local))
-         (cids (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 5 0) 0 1) 1 2) 2 3) 3 4) 4 5))
-         (lims (vec-set (vec-make 5 (val/col-limit-none)) 3 (val/col-limit-bytes 128))))
+         (cids (vec-set (vec-set (vec-set (vec-set (vec 1 0 0 0 0) 1 2) 2 3) 3 4) 4 5))
+         (lims (vec (val/col-limit-none) (val/col-limit-none) (val/col-limit-none) (val/col-limit-bytes 128)
+                    (val/col-limit-none))))
     (val/make-mobiletable sc cids lims (val/SyncLocal) nil 0)))
 
 ;; Build a 2-column row.
 (def- mk-row2 ((pk i64) (s str)) -> dbt/DbRow
-  (dbt/make-dbrow pk (vec-set (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 (dbt/DbText s))))
+  (dbt/make-dbrow pk (vec-set (vec (dbt/DbInt pk) (dbt/DbNull)) 1 (dbt/DbText s))))
 
 ;; Build a list of n OpDel operations (100% tail-recursive) for batch-limit tests.
 (def- mk-dels ((n i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
@@ -57,8 +62,7 @@
   (if (fx<= n 0) (strbuf-to-str sb) (rep-str pat (fx- n 1) (strbuf-push-str! sb pat))))
 
 ;; Replace one byte at idx in s.
-(def- set-b ((s str) (idx i64) (v i64)) -> str
-  (cat (sub s 0 idx) (cat (bytes-byte v) (sub s (fx+ idx 1) (len s)))))
+(def- set-b ((s str) (idx i64) (v i64)) -> str (cat (sub s 0 idx) (cat (bytes-byte v) (sub s (fx+ idx 1) (len s)))))
 
 ;; Build a single-op ADMW Put payload holding one DbText column with raw bytes s (bypassing encoder UTF-8 check).
 (def- raw-text-admw ((s str)) -> str
@@ -70,14 +74,10 @@
 
 ;; Group 1: ADSC v1 complete schema round-trip (local + synced), canonical sorting, distinct local bytes, rejections.
 (def- g-adsc () -> bool
-  (let* ((t1 (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell))
-         (t2a (mk-local-tbl 2 "cache_a"))
-         (t2b (mk-local-tbl 2 "cache_b"))
-         (b1 (ok-str (cd/adsc-encode 1 (list t2a t1))))
-         (b1-sorted (ok-str (cd/adsc-encode 1 (list t1 t2a))))
-         (b2 (ok-str (cd/adsc-encode 1 (list t1 t2b))))
-         (b-one (ok-str (cd/adsc-encode 1 (list t1))))
-         (t1-body (sub b-one 14 (len b-one)))
+  (let* ((t1 (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell)) (t2a (mk-local-tbl 2 "cache_a"))
+         (t2b (mk-local-tbl 2 "cache_b")) (b1 (ok-str (cd/adsc-encode 1 (list t2a t1))))
+         (b1-sorted (ok-str (cd/adsc-encode 1 (list t1 t2a)))) (b2 (ok-str (cd/adsc-encode 1 (list t1 t2b))))
+         (b-one (ok-str (cd/adsc-encode 1 (list t1)))) (t1-body (sub b-one 14 (len b-one)))
          (b-dup-tid (cat (set-b (sub b-one 0 14) 12 2) (cat t1-body t1-body)))
          ;; Mutate col 0 flags in b-one from 2 (has-int-range) to 6 (bit2 set, preserving int-range layout):
          ;; hdr(14)+tid(4)+name(7)+tver(4)+pk(4)+gran(1)+ext(2)+nc(2)+cid(4)+cname(4)+ty(1)+null(1) = offset 48!
@@ -85,81 +85,48 @@
          ;; Mutate index `ordered` byte near end of b-one (len - 6) to 2 (invalid bool):
          (b-bad-idx (set-b b-one (fx- (len b-one) 6) 2))
          ;; Syntactically valid ADSC whose schema fails val/schema-fingerprint (duplicate table name across tid 1 & 2):
-         (t1-dupname (cat (sub b-one 0 12)
-                          (cat (bytes-byte 2) (cat (bytes-byte 0)
-                            (cat t1-body (set-b t1-body 0 2)))))))
-    (and (chk "CodecErr codes, messages, checked u60 math & decimal formatting"
-              (and (fx= (cd/codec-err-code (cd/CodecBadArg)) 1)
-                   (fx= (cd/codec-err-code (cd/CodecSchemaErr)) 2)
-                   (fx= (cd/codec-err-code (cd/CodecBadPayload)) 3)
-                   (fx> (len (cd/codec-err-msg (cd/CodecBadPayload))) 5)
-                   (equal (cd/u60-to-dec 0) "0")
-                   (equal (cd/u60-to-dec (dbt/DB-U60-MAX)) "1152921504606846975")
-                   (fx= (cd/add-u60 (dbt/DB-U60-MAX) 1) -1)
-                   (fx= (cd/add-u60 -1 5) -1)
-                   (fx= (cd/mul-u60 (dbt/DB-U60-MAX) 2) -1)
-                   (fx= (cd/mul-u60 0 (dbt/DB-U60-MAX)) 0)
-                   (fx= (cd/mul-u60 100 17) 1700)))
-         (chk "ADSC v1 canonical sort, distinct local table bytes, and byte-exact round-trip"
-              (and (equal b1 b1-sorted)
-                   (not (equal b1 b2))
-                   (match (cd/adsc-decode b1)
-                     ((res/Err _) nil)
-                     ((res/Ok sc)
-                      (and (fx= (cd/adscpayload-schema-version sc) 1)
-                           (fx= (len (cd/adscpayload-tables sc)) 2)
-                           (equal (ok-str (cd/adsc-encode 1 (cd/adscpayload-tables sc))) b1))))))
-         (chk "ADSC v1 rejects bad schema-ver, bad magic/ver/flags/idx, dup tids, trailing, invalid schema (2)"
-              (and (fx= (err-code (cd/adsc-encode 0 (list t1))) 1)
-                   (fx= (err-code (cd/adsc-decode "short")) 3)
-                   (fx= (err-code (cd/adsc-decode (cat "BADS" (sub b1 4 (len b1))))) 3)
-                   (fx= (err-code (cd/adsc-decode (set-b b1 4 2))) 3)
-                   (fx= (err-code (cd/adsc-decode (cat b1 "X"))) 3)
-                   (fx= (err-code (cd/adsc-decode b-dup-tid)) 3)
-                   (fx= (err-code (cd/adsc-decode b-bad-flag)) 3)
-                   (fx= (err-code (cd/adsc-decode b-bad-idx)) 3)
-                   (fx= (err-code (cd/adsc-decode t1-dupname)) 2))))))
+         (t1-dupname (cat (sub b-one 0 12) (cat (bytes-byte 2) (cat (bytes-byte 0) (cat t1-body (set-b t1-body 0 2)))))))
+    (and (fx= (cd/codec-err-code (cd/CodecBadArg)) 1) (fx= (cd/codec-err-code (cd/CodecSchemaErr)) 2)
+         (fx= (cd/codec-err-code (cd/CodecBadPayload)) 3) (fx> (len (cd/codec-err-msg (cd/CodecBadPayload))) 5)
+         (equal (cd/u60-to-dec 0) "0") (equal (cd/u60-to-dec (dbt/DB-U60-MAX)) "1152921504606846975")
+         (fx= (cd/add-u60 (dbt/DB-U60-MAX) 1) -1) (fx= (cd/add-u60 -1 5) -1) (fx= (cd/mul-u60 (dbt/DB-U60-MAX) 2) -1)
+         (fx= (cd/mul-u60 0 (dbt/DB-U60-MAX)) 0) (fx= (cd/mul-u60 100 17) 1700) (equal b1 b1-sorted)
+         (not (equal b1 b2))
+         (ok-with (cd/adsc-decode b1)
+           (lambda (sc) (and (fx= (cd/adscpayload-schema-version sc) 1) (fx= (len (cd/adscpayload-tables sc)) 2)
+                             (equal (ok-str (cd/adsc-encode 1 (cd/adscpayload-tables sc))) b1))))
+         (err= (cd/adsc-encode 0 (list t1)) 1) (err= (cd/adsc-decode "short") 3)
+         (err= (cd/adsc-decode (cat "BADS" (sub b1 4 (len b1)))) 3) (err= (cd/adsc-decode (set-b b1 4 2)) 3)
+         (err= (cd/adsc-decode (cat b1 "X")) 3) (err= (cd/adsc-decode b-dup-tid) 3)
+         (err= (cd/adsc-decode b-bad-flag) 3) (err= (cd/adsc-decode b-bad-idx) 3) (err= (cd/adsc-decode t1-dupname) 2))))
 
 ;; Group 2: ADMW v1 round-trip, true -0.0 canonicalization + raw -0.0 rejection, MAX-WRITE-BATCH-ROWS, symmetric tid,
 ;; standalone encoder NaN/UTF-8 rejection, and strict RFC 3629 UTF-8 decoder boundary coverage.
 (def- g-admw () -> bool
-  (let* ((neg-zero (f64* -1.0 0.0))
-         (nan-val (f64/ 0.0 0.0))
+  (let* ((neg-zero (f64* -1.0 0.0)) (nan-val (f64/ 0.0 0.0))
          (neg0-raw (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) neg-zero)))
-         (vs (vec-set (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 6 (dbt/DbNull))
-                                                                    0 (dbt/DbInt (dbt/DB-I61-MIN)))
-                                                          1 (dbt/DbReal neg-zero))
-                                                 2 (dbt/DbBool t))
-                                        3 (dbt/DbText "hello"))
-                               4 (dbt/DbBytes "raw"))
-                      5 (dbt/DbNull)))
-         (r (dbt/make-dbrow -7 vs))
-         (ops (list (cd/OpPut 1 r) (cd/OpDel 1 -7)))
-         (enc (ok-str (cd/admw-encode ops)))
-         (r-f (dbt/make-dbrow 1 (vec-set (vec-make 1 (dbt/DbNull)) 0 (dbt/DbReal neg-zero))))
+         (vs (vec-set (vec-set (vec-set (vec-set (vec-set (vec (dbt/DbInt (dbt/DB-I61-MIN)) (dbt/DbNull) (dbt/DbNull)
+                                                               (dbt/DbNull) (dbt/DbNull) (dbt/DbNull)) 1
+                                                          (dbt/DbReal neg-zero)) 2 (dbt/DbBool t)) 3
+                                        (dbt/DbText "hello")) 4 (dbt/DbBytes "raw")) 5 (dbt/DbNull)))
+         (r (dbt/make-dbrow -7 vs)) (ops (list (cd/OpPut 1 r) (cd/OpDel 1 -7))) (enc (ok-str (cd/admw-encode ops)))
+         (r-f (dbt/make-dbrow 1 (vec (dbt/DbReal neg-zero))))
          (enc-f (ok-str (cd/admw-encode (list (cd/OpPut 1 r-f)))))
          ;; High byte of IEEE-754 f64 in enc-f is at offset 35: canonicalized +0.0 has 0x00, mutated -0.0 has 0x80!
-         (enc-neg0 (set-b enc-f 35 128))
-         (enc-nan (set-b (set-b enc-f 35 127) 34 248))
-         (r-b (dbt/make-dbrow 1 (vec-set (vec-make 1 (dbt/DbNull)) 0 (dbt/DbBool t))))
-         (enc-b (ok-str (cd/admw-encode (list (cd/OpPut 1 r-b)))))
-         (enc-badbool (set-b enc-b 28 2))
-         (r-i (dbt/make-dbrow 1 (vec-set (vec-make 1 (dbt/DbNull)) 0 (dbt/DbInt 1))))
-         (enc-i (ok-str (cd/admw-encode (list (cd/OpPut 1 r-i)))))
-         (enc-badi61 (set-b enc-i 35 64))
-         (enc-d (ok-str (cd/admw-encode (list (cd/OpDel 1 42)))))
-         (enc-badtag (set-b enc-d 12 9))
-         (enc-tid0 (set-b enc-d 13 0))
-         (enc-put-tid0 (set-b enc-f 13 0))
+         (enc-neg0 (set-b enc-f 35 128)) (enc-nan (set-b (set-b enc-f 35 127) 34 248))
+         (r-b (dbt/make-dbrow 1 (vec (dbt/DbBool t)))) (enc-b (ok-str (cd/admw-encode (list (cd/OpPut 1 r-b)))))
+         (enc-badbool (set-b enc-b 28 2)) (r-i (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))
+         (enc-i (ok-str (cd/admw-encode (list (cd/OpPut 1 r-i))))) (enc-badi61 (set-b enc-i 35 64))
+         (enc-d (ok-str (cd/admw-encode (list (cd/OpDel 1 42))))) (enc-badtag (set-b enc-d 12 9))
+         (enc-tid0 (set-b enc-d 13 0)) (enc-put-tid0 (set-b enc-f 13 0))
          ;; tid = 2147483648 (0x80000000 > 2^31-1) on BOTH OpDel and OpPut -> must be rejected symmetrically!
-         (enc-del-tidhi (set-b enc-d 16 128))
-         (enc-put-tidhi (set-b enc-f 16 128))
+         (enc-del-tidhi (set-b enc-d 16 128)) (enc-put-tidhi (set-b enc-f 16 128))
          ;; 10,001 OpDel raw wire buffer to kill MAX-WRITE-BATCH-ROWS check inside admw-decode!
          (one-del (sub enc-d 12 (len enc-d)))
-         (dec-over10k (let* (((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 140000)
-                                                                                                 "ADMW") 1) 10001)))
-                        (rep-str one-del 10001 s0)))
-         (ops-over (mk-dels (fx+ (val/MAX-WRITE-BATCH-ROWS) 1) nil))
+         (dec-over10k (let* (((s0 !strbuf)
+                              (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 140000) "ADMW") 1)
+                                10001)))
+                        (rep-str one-del 10001 s0))) (ops-over (mk-dels (fx+ (val/MAX-WRITE-BATCH-ROWS) 1) nil))
          ;; Malformed UTF-8 boundary sequences: overlong 2B (C0 AF), overlong 3B (E0 80 AF), surrogate (ED A0 80),
          ;; bad 3B cont3 (E2 82 41), overlong 4B (F0 80 80 AF), >U+10FFFF (F4 90 80 80), bad 4B cont4 (F0 90 80 41):
          (u-ov2 (cat (bytes-byte 192) (bytes-byte 175)))
@@ -169,125 +136,72 @@
          (u-ov4 (cat (bytes-byte 240) (cat (bytes-byte 128) (cat (bytes-byte 128) (bytes-byte 175)))))
          (u-hi4 (cat (bytes-byte 244) (cat (bytes-byte 144) (cat (bytes-byte 128) (bytes-byte 128)))))
          (u-4c4 (cat (bytes-byte 240) (cat (bytes-byte 144) (cat (bytes-byte 128) (bytes-byte 65)))))
-         (bad-nan-row (dbt/make-dbrow 1 (vec-set (vec-make 1 (dbt/DbNull)) 0 (dbt/DbReal nan-val))))
-         (bad-utf8-row (dbt/make-dbrow 1 (vec-set (vec-make 1 (dbt/DbNull)) 0 (dbt/DbText u-sur)))))
-    (and (chk "ADMW v1 round-trip truly canonicalizes -0.0 (input sign bit 0x80 -> encoded byte 0x00)"
-              (and (fx= (char-code-at neg0-raw 7) 128)
-                   (fx= (char-code-at enc-f 35) 0)
-                   (match (cd/admw-decode enc)
-                     ((res/Err _) nil)
-                     ((res/Ok dec)
-                      (and (fx= (len dec) 2) (equal (ok-str (cd/admw-encode dec)) enc))))))
-         (chk "ADMW v1 encoder rejects empty, >10k ops, tid=0/tid>2^31-1, NaN, and invalid UTF-8"
-              (and (fx= (err-code (cd/admw-encode nil)) 1)
-                   (fx= (err-code (cd/admw-encode ops-over)) 1)
-                   (fx= (err-code (cd/admw-encode (list (cd/OpDel 0 1)))) 1)
-                   (fx= (err-code (cd/admw-encode (list (cd/OpDel 2147483648 1)))) 1)
-                   (fx= (err-code (cd/admw-encode (list (cd/OpPut 1 bad-nan-row)))) 1)
-                   (fx= (err-code (cd/admw-encode (list (cd/OpPut 1 bad-utf8-row)))) 1)))
-         (chk "ADMW v1 decoder rejects >10k ops, tid>2^31-1, -0.0, NaN, bad UTF-8 boundaries, bool, i61, trailing"
-              (and (fx= (err-code (cd/admw-decode "short")) 3)
-                   (fx= (err-code (cd/admw-decode (cat "BADW" (sub enc 4 (len enc))))) 3)
-                   (fx= (err-code (cd/admw-decode (set-b enc 4 2))) 3)
-                   (fx= (err-code (cd/admw-decode (set-b enc 8 0))) 3)
-                   (fx= (err-code (cd/admw-decode (set-b enc 8 99))) 3)
-                   (fx= (err-code (cd/admw-decode dec-over10k)) 3)
-                   (fx= (err-code (cd/admw-decode (cat enc "X"))) 3)
-                   (fx= (err-code (cd/admw-decode (sub enc 0 (fx- (len enc) 1)))) 3)
-                   (fx= (err-code (cd/admw-decode enc-neg0)) 3)
-                   (fx= (err-code (cd/admw-decode enc-nan)) 3)
-                   (fx= (err-code (cd/admw-decode enc-badbool)) 3)
-                   (fx= (err-code (cd/admw-decode enc-badi61)) 3)
-                   (fx= (err-code (cd/admw-decode enc-badtag)) 3)
-                   (fx= (err-code (cd/admw-decode enc-tid0)) 3)
-                   (fx= (err-code (cd/admw-decode enc-put-tid0)) 3)
-                   (fx= (err-code (cd/admw-decode enc-del-tidhi)) 3)
-                   (fx= (err-code (cd/admw-decode enc-put-tidhi)) 3)
-                   (fx= (err-code (cd/admw-decode (raw-text-admw u-ov2))) 3)
-                   (fx= (err-code (cd/admw-decode (raw-text-admw u-ov3))) 3)
-                   (fx= (err-code (cd/admw-decode (raw-text-admw u-sur))) 3)
-                   (fx= (err-code (cd/admw-decode (raw-text-admw u-3c3))) 3)
-                   (fx= (err-code (cd/admw-decode (raw-text-admw u-ov4))) 3)
-                   (fx= (err-code (cd/admw-decode (raw-text-admw u-hi4))) 3)
-                   (fx= (err-code (cd/admw-decode (raw-text-admw u-4c4))) 3)
-                   (fx= (err-code (cd/admw-decode (set-b enc-f 25 0))) 3)
-                   (fx= (err-code (cd/admw-decode (set-b (set-b enc-f 25 1) 26 1))) 3))))))
+         (bad-nan-row (dbt/make-dbrow 1 (vec (dbt/DbReal nan-val))))
+         (bad-utf8-row (dbt/make-dbrow 1 (vec (dbt/DbText u-sur)))))
+    (and (fx= (char-code-at neg0-raw 7) 128) (fx= (char-code-at enc-f 35) 0)
+         (ok-with (cd/admw-decode enc)
+           (lambda (dec) (and (fx= (len dec) 2) (equal (ok-str (cd/admw-encode dec)) enc))))
+         (err= (cd/admw-encode nil) 1) (err= (cd/admw-encode ops-over) 1)
+         (all-of (list (cd/OpDel 0 1) (cd/OpDel 2147483648 1) (cd/OpPut 1 bad-nan-row) (cd/OpPut 1 bad-utf8-row))
+           (lambda (row) (err= (cd/admw-encode (list row)) 1)))
+         (all-of (list "short" dec-over10k enc-neg0 enc-nan enc-badbool enc-badi61 enc-badtag enc-tid0 enc-put-tid0
+                       enc-del-tidhi enc-put-tidhi) (lambda (row) (err= (cd/admw-decode row) 3)))
+         (all-of (list (cat "BADW" (sub enc 4 (len enc))) (set-b enc 4 2) (set-b enc 8 0) (set-b enc 8 99)
+                       (cat enc "X") (sub enc 0 (fx- (len enc) 1)) (set-b enc-f 25 0) (set-b (set-b enc-f 25 1) 26 1))
+           (lambda (row) (err= (cd/admw-decode row) 3)))
+         (all-of (list u-ov2 u-ov3 u-sur u-3c3 u-ov4 u-hi4 u-4c4)
+           (lambda (row) (err= (cd/admw-decode (raw-text-admw row)) 3))))))
 
 ;; Group 3: ADMM v1 migrate payload and ADRS v1 checkpoint payload (embedded ADSC + strict tid/pk ordering).
 (def- g-admm-adrs () -> bool
-  (let* ((t1 (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell))
-         (t2 (mk-synced-tbl 2 "tasks" (val/SyncRow) 'row))
-         (adsc (ok-str (cd/adsc-encode 2 (list t1 t2))))
-         (admm (ok-str (cd/admm-encode t 1 adsc)))
-         (r1 (mk-row2 10 "alpha"))
-         (r2 (mk-row2 20 "beta"))
+  (let* ((t1 (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell)) (t2 (mk-synced-tbl 2 "tasks" (val/SyncRow) 'row))
+         (adsc (ok-str (cd/adsc-encode 2 (list t1 t2)))) (admm (ok-str (cd/admm-encode t 1 adsc)))
+         (r1 (mk-row2 10 "alpha")) (r2 (mk-row2 20 "beta"))
          (trs (list (cd/make-adrstablerows 1 (list r1 r2)) (cd/make-adrstablerows 2 nil)))
          (adrs (ok-str (cd/adrs-encode adsc trs)))
          ;; Hand-craft duplicate-PK, descending-PK, duplicate-tid, descending-tid, and unknown-tid ADRS payloads:
          (adrs-1r (ok-str (cd/adrs-encode adsc (list (cd/make-adrstablerows 1 (list r1))))))
          (adrs-2r (ok-str (cd/adrs-encode adsc (list (cd/make-adrstablerows 1 (list r2))))))
-         (rows-off (fx+ (fx+ 12 (len adsc)) 12))
-         (row1-b (sub adrs-1r rows-off (len adrs-1r)))
+         (rows-off (fx+ (fx+ 12 (len adsc)) 12)) (row1-b (sub adrs-1r rows-off (len adrs-1r)))
          (row2-b (sub adrs-2r rows-off (len adrs-2r)))
          (adrs-duppk (cat (set-b (sub adrs-1r 0 rows-off) (fx- rows-off 4) 2) (cat row1-b row1-b)))
          (adrs-descpk (cat (set-b (sub adrs-1r 0 rows-off) (fx- rows-off 4) 2) (cat row2-b row1-b)))
-         (t-off (fx+ (fx+ 12 (len adsc)) 4))
-         (tbl1-b (sub adrs-1r t-off (len adrs-1r)))
+         (t-off (fx+ (fx+ 12 (len adsc)) 4)) (tbl1-b (sub adrs-1r t-off (len adrs-1r)))
          (adrs-t2 (ok-str (cd/adrs-encode adsc (list (cd/make-adrstablerows 2 nil)))))
          (tbl2-b (sub adrs-t2 t-off (len adrs-t2)))
          (adrs-duptid (cat (set-b (sub adrs-1r 0 t-off) (fx- t-off 4) 2) (cat tbl1-b tbl1-b)))
          (adrs-desctid (cat (set-b (sub adrs-1r 0 t-off) (fx- t-off 4) 2) (cat tbl2-b tbl1-b)))
          (adrs-unktid (set-b adrs-t2 t-off 9)))
-    (and (chk "ADMM v1 round-trip and malformed/invalid-ADSC rejections"
-              (and (match (cd/admm-decode admm)
-                     ((res/Err _) nil)
-                     ((res/Ok m)
-                      (and (cd/admmpayload-rebuild-flag m)
-                           (fx= (cd/admmpayload-target-tid m) 1)
-                           (equal (cd/admmpayload-schema-bytes m) adsc))))
-                   (fx= (err-code (cd/admm-encode nil 0 adsc)) 1)
-                   (fx= (err-code (cd/admm-encode nil 1 "NOT-VALID-ADSC-BYTES")) 3)
-                   (fx= (err-code (cd/admm-decode "short")) 3)
-                   (fx= (err-code (cd/admm-decode (cat "BADM" (sub admm 4 (len admm))))) 3)
-                   (fx= (err-code (cd/admm-decode (set-b admm 8 2))) 3)
-                   (fx= (err-code (cd/admm-decode (set-b admm 9 1))) 3)))
-         (chk "ADRS v1 round-trip + dup/descending/unknown tid & pk + invalid-ADSC rejections"
-              (and (match (cd/adrs-decode adrs)
-                     ((res/Err _) nil)
-                     ((res/Ok p)
-                      (and (equal (cd/adrspayload-schema-bytes p) adsc)
-                           (fx= (len (cd/adrspayload-table-rows p)) 2)
-                           (equal (ok-str (cd/adrs-encode adsc (cd/adrspayload-table-rows p))) adrs))))
-                   (fx= (err-code (cd/adrs-encode "INVALID-ADSC-BYTES-HERE" nil)) 3)
-                   (fx= (err-code (cd/adrs-encode adsc (list (cd/make-adrstablerows 9 nil)))) 1)
-                   (fx= (err-code (cd/adrs-encode adsc (list (cd/make-adrstablerows 2 nil)
-                                                             (cd/make-adrstablerows 1 nil)))) 1)
-                   (fx= (err-code (cd/adrs-encode adsc (list (cd/make-adrstablerows 1 (list r2 r1))))) 1)
-                   (fx= (err-code (cd/adrs-encode adsc (list (cd/make-adrstablerows 1 (list r1 r1))))) 1)
-                   (fx= (err-code (cd/adrs-decode adrs-duppk)) 3)
-                   (fx= (err-code (cd/adrs-decode adrs-descpk)) 3)
-                   (fx= (err-code (cd/adrs-decode adrs-duptid)) 3)
-                   (fx= (err-code (cd/adrs-decode adrs-desctid)) 3)
-                   (fx= (err-code (cd/adrs-decode adrs-unktid)) 3)
-                   (fx= (err-code (cd/adrs-decode (cat adrs "X"))) 3)
-                   (fx= (err-code (cd/adrs-decode (cat "BADR" (sub adrs 4 (len adrs))))) 3))))))
+    (and (ok-with (cd/admm-decode admm)
+           (lambda (m) (and (cd/admmpayload-rebuild-flag m) (fx= (cd/admmpayload-target-tid m) 1)
+                            (equal (cd/admmpayload-schema-bytes m) adsc)))) (err= (cd/admm-encode nil 0 adsc) 1)
+         (err= (cd/admm-encode nil 1 "NOT-VALID-ADSC-BYTES") 3) (err= (cd/admm-decode "short") 3)
+         (err= (cd/admm-decode (cat "BADM" (sub admm 4 (len admm)))) 3) (err= (cd/admm-decode (set-b admm 8 2)) 3)
+         (err= (cd/admm-decode (set-b admm 9 1)) 3)
+         (ok-with (cd/adrs-decode adrs)
+           (lambda (p) (and (equal (cd/adrspayload-schema-bytes p) adsc) (fx= (len (cd/adrspayload-table-rows p)) 2)
+                            (equal (ok-str (cd/adrs-encode adsc (cd/adrspayload-table-rows p))) adrs))))
+         (err= (cd/adrs-encode "INVALID-ADSC-BYTES-HERE" nil) 3)
+         (all-of (list (list (cd/make-adrstablerows 9 nil))
+                       (list (cd/make-adrstablerows 2 nil) (cd/make-adrstablerows 1 nil))
+                       (list (cd/make-adrstablerows 1 (list r2 r1))) (list (cd/make-adrstablerows 1 (list r1 r1))))
+           (lambda (row) (err= (cd/adrs-encode adsc row) 1)))
+         (all-of (list adrs-duppk adrs-descpk adrs-duptid adrs-desctid adrs-unktid)
+           (lambda (row) (err= (cd/adrs-decode row) 3))) (err= (cd/adrs-decode (cat adrs "X")) 3)
+         (err= (cd/adrs-decode (cat "BADR" (sub adrs 4 (len adrs)))) 3))))
 
 ;; Group 4: fast-validate-row-enc-bytes equivalence (+0.0/-0.0/UTF-8) & PackedChunk density/64 KiB bounds.
 (def- g-fast-val-and-chunks () -> bool
-  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
-         (c1 (dbt/make-coldef "body" 'str nil ""))
-         (c2 (dbt/make-coldef "score" 'f64 nil ""))
-         (cols (list c0 c1 c2))
-         (sc (dbt/make-tableschema 1 "mix" 1 "id" cols nil 'local))
-         (cids (vec 1 2 3))
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil "")) (c1 (dbt/make-coldef "body" 'str nil ""))
+         (c2 (dbt/make-coldef "score" 'f64 nil "")) (cols (list c0 c1 c2))
+         (sc (dbt/make-tableschema 1 "mix" 1 "id" cols nil 'local)) (cids (vec 1 2 3))
          (lims (vec (val/col-limit-none) (val/col-limit-bytes 16384) (val/col-limit-none)))
-         (mt (val/make-mobiletable sc cids lims (val/SyncLocal) nil 0))
-         (base (val/ROW-HEADER-BYTES))
+         (mt (val/make-mobiletable sc cids lims (val/SyncLocal) nil 0)) (base (val/ROW-HEADER-BYTES))
          (r-pos0 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "hello") (dbt/DbReal 0.0))))
          (r-neg0 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "hello") (dbt/DbReal (f64- 0.0 0.0)))))
-         (r-neg0-real (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "hello") (dbt/DbReal (bits->f64 9223372036854775808)))))
-         (utf8-ok (cat "ascii-" (cat (bytes-byte 195) (bytes-byte 169))))
-         (utf8-bad (cat "ascii-" (bytes-byte 255)))
+         (r-neg0-real
+           (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "hello") (dbt/DbReal (bits->f64 9223372036854775808)))))
+         (utf8-ok (cat "ascii-" (cat (bytes-byte 195) (bytes-byte 169)))) (utf8-bad (cat "ascii-" (bytes-byte 255)))
          (r-uok (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText utf8-ok) (dbt/DbReal 1.5))))
          (r-ubad (dbt/make-dbrow 4 (vec (dbt/DbInt 4) (dbt/DbText utf8-bad) (dbt/DbReal 1.5))))
          (r-pkbad (dbt/make-dbrow 5 (vec (dbt/DbInt 99) (dbt/DbText "ok") (dbt/DbReal 1.5))))
@@ -297,158 +211,100 @@
          (sz-ubad (cd/fast-validate-row-enc-bytes cols lims 0 "id" 3 base r-ubad))
          (sz-pkbad (cd/fast-validate-row-enc-bytes cols lims 0 "id" 3 base r-pkbad))
          ;; Build chunks: 7 rows (below CHUNK-PACK-MIN-ROWS=8), 8 small rows, 8 x 10 KiB rows (> 64 KiB cap).
-         (cv7 (let* ((v (vec-make 64 nil))
-                     (v (vec-set v 0 r-pos0)) (v (vec-set v 1 r-pos0)) (v (vec-set v 2 r-pos0))
+         (cv7 (let* ((v (vec-make 64 nil)) (v (vec-set v 0 r-pos0)) (v (vec-set v 1 r-pos0)) (v (vec-set v 2 r-pos0))
                      (v (vec-set v 3 r-pos0)) (v (vec-set v 4 r-pos0)) (v (vec-set v 5 r-pos0)))
-                (vec-set v 6 r-pos0)))
-         (cv8 (vec-set cv7 7 r-pos0))
-         (big-s
-           (let* ((s100 (cat "01234567890123456789012345678901234567890123456789"
-                             "01234567890123456789012345678901234567890123456789"))
-                  (s1k (cat s100 (cat s100 (cat s100 (cat s100 (cat s100 (cat s100 (cat s100 (cat s100 (cat s100 s100)))))))))))
-             (cat s1k (cat s1k (cat s1k (cat s1k (cat s1k (cat s1k (cat s1k (cat s1k (cat s1k s1k)))))))))))
+                (vec-set v 6 r-pos0))) (cv8 (vec-set cv7 7 r-pos0))
+         (big-s (let* ((s100 (cat "01234567890123456789012345678901234567890123456789"
+                                  "01234567890123456789012345678901234567890123456789"))
+                       (s1k (cat s100 (cat s100 (cat s100 (cat s100 (cat s100 (cat s100 (cat s100 (cat s100
+                                                                                                       (cat s100 s100)))))))))))
+                  (cat s1k (cat s1k (cat s1k (cat s1k (cat s1k (cat s1k (cat s1k (cat s1k (cat s1k s1k)))))))))))
          (r-big (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbText big-s) (dbt/DbReal 0.0))))
-         (cv-big (let* ((v (vec-make 64 nil))
-                        (v (vec-set v 0 r-big)) (v (vec-set v 1 r-big)) (v (vec-set v 2 r-big))
+         (cv-big (let* ((v (vec-make 64 nil)) (v (vec-set v 0 r-big)) (v (vec-set v 1 r-big)) (v (vec-set v 2 r-big))
                         (v (vec-set v 3 r-big)) (v (vec-set v 4 r-big)) (v (vec-set v 5 r-big))
                         (v (vec-set v 6 r-big)))
-                   (vec-set v 7 r-big)))
-         (pc7 (cd/pack-chunk-mv cv7))
-         (pc8 (cd/pack-chunk-mv cv8))
+                   (vec-set v 7 r-big))) (pc7 (cd/pack-chunk-mv cv7)) (pc8 (cd/pack-chunk-mv cv8))
          (pc-big (cd/pack-chunk-mv cv-big)))
-    (and (chk "fast-validate-row-enc-bytes handles +0.0 fast, -0.0 fallback, UTF-8 offset & errors"
-              (and (fx= sz-pos0 (val/row-encoded-size mt r-pos0))
-                   (fx= sz-neg0 -2)
-                   (fx= sz-uok (val/row-encoded-size mt r-uok))
-                   (fx= sz-ubad -1)
-                   (fx= sz-pkbad -1)
-                   (match (val/validate-row-checked mt 0 r-ubad) ((res/Err _) t) (_ nil))
-                   (match (val/validate-row-checked mt 0 r-pkbad) ((res/Err _) t) (_ nil))
-                   (match (val/validate-row-checked mt 0 r-neg0) ((res/Ok _) t) (_ nil))))
-         (chk "pack-chunk-mv enforces dense >= 8 threshold, exact size, and 64 KiB cap"
-              (and (null pc7)
-                   (not (null pc8))
-                   (fx= (len (cd/packedchunk-data pc8)) (fx* 8 (cd/row-mv-wire-size r-pos0)))
-                   (null pc-big)))
-         (chk "flush-dirty-chunks monotone zero-HAMT fast path matches non-monotone fallback"
-              (let* ((d0 (put (put (put (put (put (put (put (put (map) 0 r-pos0) 1 r-pos0) 2 r-pos0) 3 r-pos0)
-                                        4 r-pos0) 5 r-pos0) 6 r-pos0) 7 r-pos0))
-                     (d1 (put (put (put (put (put (put (put (put d0 64 r-pos0) 65 r-pos0) 66 r-pos0) 67 r-pos0)
-                                        68 r-pos0) 69 r-pos0) 70 r-pos0) 71 r-pos0))
-                     (mono (list 71 70 69 68 67 66 65 64 7 6 5 4 3 2 1 0))
-                     (shuf (list 3 70 0 65 7 64 1 71 4 68 2 66 5 69 6 67)))
-                (bind (c1 p1 b1 s1) (cd/flush-dirty-chunks d1 (map) (map) 0 mono)
-                  (bind (c2 p2 b2 s2) (cd/flush-dirty-chunks d1 (map) (map) 0 shuf)
-                    (and (fx= b1 b2) (fx= s1 s2) (fx> b1 0)
-                         (equal c1 c2) (equal p1 p2))))))
-         (chk "adml-write-frame-parts + disjoint split/materialize/lookup parity"
-              (let* ((ops (list (cd/OpPut 1 r-pos0) (cd/OpDel 1 99)))
-                     (full-ok (match (cd/admw-encode ops)
-                                ((res/Ok admw)
-                                 (match (lg/adml-frame-encode "SALT0001" (lg/ADML-OP-WRITE) 7 admw)
-                                   ((res/Ok ref-f)
-                                    (match (cd/adml-write-frame-parts "SALT0001" 7 ops 1048576)
-                                      ((res/Ok pr) (equal ref-f (cat (car pr) (bytes-u32 (cdr pr)))))
-                                      (_ nil)))
-                                   (_ nil)))
-                                (_ nil)))
-                     (rm (put (put (put (put (put (put (put (put (put (put (map) -5 r-pos0) 0 r-pos0) 1 r-pos0)
-                                                  2 r-pos0) 3 r-pos0) 4 r-pos0) 5 r-pos0) 6 r-pos0)
-                                   7 r-pos0) 200 r-pos0)))
-                (bind (sp chs chb) (cd/split-map-to-chunks-charged rm)
-                  (and full-ok
-                       (fx= (map-len chs) 1)
-                       (fx= (map-len sp) 2)
-                       (has sp -5) (has sp 200) (not (has sp 0))
-                       (fx= chb (cd/CHUNK-VEC-BYTES))
-                       (cd/delta-has sp chs -5) (cd/delta-has sp chs 3) (cd/delta-has sp chs 200)
-                       (not (cd/delta-has sp chs 99))
-                       (equal (cd/materialize-delta-map sp chs) rm))))))))
+    (and (fx= sz-pos0 (val/row-encoded-size mt r-pos0)) (fx= sz-neg0 -2) (fx= sz-uok (val/row-encoded-size mt r-uok))
+         (fx= sz-ubad -1) (fx= sz-pkbad -1) (match (val/validate-row-checked mt 0 r-ubad) ((res/Err _) t) (_ nil))
+         (match (val/validate-row-checked mt 0 r-pkbad) ((res/Err _) t) (_ nil))
+         (ok-with (val/validate-row-checked mt 0 r-neg0) (lambda (_) t)) (null pc7) (not (null pc8))
+         (fx= (len (cd/packedchunk-data pc8)) (fx* 8 (cd/row-mv-wire-size r-pos0))) (null pc-big)
+         (let* ((d0 (put (put (put (put (put (put (put (put (map) 0 r-pos0) 1 r-pos0) 2 r-pos0) 3 r-pos0) 4 r-pos0) 5
+                                   r-pos0) 6 r-pos0) 7 r-pos0))
+                (d1 (put (put (put (put (put (put (put (put d0 64 r-pos0) 65 r-pos0) 66 r-pos0) 67 r-pos0) 68 r-pos0)
+                                   69 r-pos0) 70 r-pos0) 71 r-pos0))
+                (mono (list 71 70 69 68 67 66 65 64 7 6 5 4 3 2 1 0))
+                (shuf (list 3 70 0 65 7 64 1 71 4 68 2 66 5 69 6 67)))
+           (bind (c1 p1 b1 s1) (cd/flush-dirty-chunks d1 (map) (map) 0 mono)
+                 (bind (c2 p2 b2 s2) (cd/flush-dirty-chunks d1 (map) (map) 0 shuf)
+                       (and (fx= b1 b2) (fx= s1 s2) (fx> b1 0) (equal c1 c2) (equal p1 p2)))))
+         (let* ((ops (list (cd/OpPut 1 r-pos0) (cd/OpDel 1 99)))
+                (full-ok (ok-with (cd/admw-encode ops)
+                           (lambda (admw)
+                             (ok-with (lg/adml-frame-encode "SALT0001" (lg/ADML-OP-WRITE) 7 admw)
+                               (lambda (ref-f)
+                                 (ok-with (cd/adml-write-frame-parts "SALT0001" 7 ops 1048576)
+                                   (lambda (pr) (equal ref-f (cat (car pr) (bytes-u32 (cdr pr)))))))))))
+                (rm (put (put (put (put (put (put (put (put (put (put (map) -5 r-pos0) 0 r-pos0) 1 r-pos0) 2 r-pos0) 3
+                                                  r-pos0) 4 r-pos0) 5 r-pos0) 6 r-pos0) 7 r-pos0) 200 r-pos0)))
+           (bind (sp chs chb) (cd/split-map-to-chunks-charged rm)
+                 (and full-ok (fx= (map-len chs) 1) (fx= (map-len sp) 2) (has sp -5) (has sp 200) (not (has sp 0))
+                      (fx= chb (cd/CHUNK-VEC-BYTES)) (cd/delta-has sp chs -5) (cd/delta-has sp chs 3)
+                      (cd/delta-has sp chs 200) (not (cd/delta-has sp chs 99))
+                      (equal (cd/materialize-delta-map sp chs) rm)))))))
 
 ;; 24-byte string of 0x7F (highest ASCII) with the byte at p replaced by hi (p = 24 leaves it all ASCII).
 (def- span-probe ((p i64) (hi i64) (k i64) (sb !strbuf)) -> str
-  (if (fx>= k 24)
-    (strbuf-to-str sb)
-    (span-probe p hi (fx+ k 1) (strbuf-push-byte! sb (if (fx= k p) hi 127)))))
+  (if (fx>= k 24) (strbuf-to-str sb) (span-probe p hi (fx+ k 1) (strbuf-push-byte! sb (if (fx= k p) hi 127)))))
 
 ;; Every span [i,end) of s is ASCII exactly when the high byte at p lies outside it.
 (def- span-sweep ((s str) (p i64) (i i64) (end i64)) -> bool
-  (cond
-    ((fx> i 24) t)
+  (cond ((fx> i 24) t)
     ((fx> end 24) (span-sweep s p (fx+ i 1) (fx+ i 1)))
-    (t (and (equal (sc/dbm-ascii-span-p s i end) (or (fx< p i) (fx>= p end)))
-            (span-sweep s p i (fx+ end 1))))))
+    (t (and (equal (sc/dbm-ascii-span-p s i end) (or (fx< p i) (fx>= p end))) (span-sweep s p i (fx+ end 1))))))
 
 ;; All high-byte positions across empty, short and word-boundary spans.
 (def- ascii-spans-ok ((p i64)) -> bool
-  (or (fx> p 24)
-      (and (span-sweep (span-probe p 128 0 (strbuf-new 24)) p 0 0)
-           (span-sweep (span-probe p 255 0 (strbuf-new 24)) p 0 0)
-           (ascii-spans-ok (fx+ p 1)))))
+  (or (fx> p 24) (and (span-sweep (span-probe p 128 0 (strbuf-new 24)) p 0 0)
+                      (span-sweep (span-probe p 255 0 (strbuf-new 24)) p 0 0) (ascii-spans-ok (fx+ p 1)))))
 
 ;; Check both sides of the finder threshold with high bytes inside and past the slice.
 (def- long-ascii-spans-ok () -> bool
-  (let* ((word "abcdefghijklmnop") (half (cat word word))
-         (ascii (cat half half)) (bad (bytes-byte 255))
+  (let* ((word "abcdefghijklmnop") (half (cat word word)) (ascii (cat half half)) (bad (bytes-byte 255))
          (suffix (cat "a" ascii bad half half))
          (split (cat "a" ascii (bytes-byte 195) (bytes-byte 169) bad half half)))
-    (and (sc/dbm-ascii-span-p suffix 0 64)
-         (sc/dbm-ascii-span-p suffix 0 65)
-         (not (sc/dbm-ascii-span-p suffix 0 66))
-         (sc/dbm-ascii-span-p split 0 65)
-         (not (sc/dbm-utf8-range-p split 0 66))
-         (sc/dbm-utf8-range-p split 0 67)
+    (and (sc/dbm-ascii-span-p suffix 0 64) (sc/dbm-ascii-span-p suffix 0 65) (not (sc/dbm-ascii-span-p suffix 0 66))
+         (sc/dbm-ascii-span-p split 0 65) (not (sc/dbm-utf8-range-p split 0 66)) (sc/dbm-utf8-range-p split 0 67)
          (not (sc/dbm-utf8-range-p split 0 68)))))
 
 ;; Every possible top byte: only sign-extended i61 values may decode, including at unaligned offsets.
 (def- i61-high-bytes-ok ((hi i64) (lo i64) (tail str)) -> bool
-  (if (fx= hi 256)
-    t
-    (let* ((valid (or (fx< hi 16) (fx>= hi 240)))
-           (raw (cat "x" tail (bytes-byte hi) "suffix")))
-      (bind (n ok) (cd/read-i61 raw 1)
-        (and (equal valid ok)
-             (fx= n (if valid (fx+ lo (fx* (if (fx< hi 16) hi (fx- hi 256)) 72057594037927936)) 0))
-             (i61-high-bytes-ok (fx+ hi 1) lo tail))))))
-
-;; Check signed writes against an independent little-endian integer primitive.
-(def- i61-writes-ok ((xs (list i64))) -> bool
-  (or (null xs)
-      (and (equal (strbuf-to-str (cd/push-i61! (strbuf-new 8) (car xs))) (bytes-u64 (car xs)))
-           (i61-writes-ok (cdr xs)))))
+  (or (fx= hi 256)
+      (let* ((valid (or (fx< hi 16) (fx>= hi 240)))
+             (raw (cat "x" tail (bytes-byte hi) "suffix")))
+        (bind (n ok) (cd/read-i61 raw 1)
+              (and (equal valid ok)
+                   (fx= n (if valid (fx+ lo (fx* (if (fx< hi 16) hi (fx- hi 256)) 72057594037927936)) 0))
+                   (i61-high-bytes-ok (fx+ hi 1) lo tail))))))
 
 ;; Group 5: 61-bit fixnum wraparound and negative/OOB offset guards on codec and scalar range validators.
 (def- g-bounds-wrap-guards () -> bool
   (let ((fxmax 1152921504606846975))
     (and (not (cd/adsm-v2-chunks-valid-p "abcdefgh" (fx- fxmax 3) 8 1))
-         (not (cd/adsm-v2-chunks-valid-p "abcdefgh" -4 8 1))
-         (not (cd/adsm-v2-chunks-valid-p "abcdefgh" 0 100 1))
-         (res/err-p (cd/dec-row-vals "abcdefgh" (fx- fxmax 1) 8))
-         (res/err-p (cd/dec-row-vals "abcdefgh" -2 8))
-         (res/err-p (cd/dec-row-vals "abcdefgh" 0 100))
-         (not (sc/dbm-utf8-range-p "abcd" -1 4))
-         (not (sc/dbm-utf8-range-p "abcd" 0 100))
-         (not (sc/dbm-utf8-range-p "abcd" 3 1))
-         (sc/dbm-utf8-range-p "abcd" 0 4)
-         (ascii-spans-ok 0)
-         (long-ascii-spans-ok)
-         (sc/dbm-ascii-span-p "" 0 0)
+         (not (cd/adsm-v2-chunks-valid-p "abcdefgh" -4 8 1)) (not (cd/adsm-v2-chunks-valid-p "abcdefgh" 0 100 1))
+         (res/err-p (cd/dec-row-vals "abcdefgh" (fx- fxmax 1) 8)) (res/err-p (cd/dec-row-vals "abcdefgh" -2 8))
+         (res/err-p (cd/dec-row-vals "abcdefgh" 0 100)) (not (sc/dbm-utf8-range-p "abcd" -1 4))
+         (not (sc/dbm-utf8-range-p "abcd" 0 100)) (not (sc/dbm-utf8-range-p "abcd" 3 1))
+         (sc/dbm-utf8-range-p "abcd" 0 4) (ascii-spans-ok 0) (long-ascii-spans-ok) (sc/dbm-ascii-span-p "" 0 0)
          (i61-high-bytes-ok 0 12345678901234567 (sub (bytes-u64 12345678901234567) 0 7))
-         (i61-writes-ok (list (dbt/DB-I61-MIN) -8589934593 -1 0 4294967297 fxmax))
+         (all-of (list (dbt/DB-I61-MIN) -8589934593 -1 0 4294967297 fxmax)
+           (lambda (n) (equal (strbuf-to-str (cd/push-i61! (strbuf-new 8) n)) (bytes-u64 n))))
          (equal (strbuf-to-str (cd/push-u16! (strbuf-new 2) -258)) (sub (bytes-u64 -258) 0 2))
          (fx= (cd/u16-at (bytes-u32 16909060) 1) 515)
-         (bind (_ ok1) (cd/read-i61 "abc" 0) (not ok1))
-         (bind (_ ok2) (cd/read-i61 "12345678" -1) (not ok2))
-         (bind (_ ok3) (cd/read-i61 "12345678" 1) (not ok3))
-         (bind (_ ok4) (cd/read-i61 "12345678" fxmax) (not ok4))
+         (bind (_ ok1) (cd/read-i61 "abc" 0) (not ok1)) (bind (_ ok2) (cd/read-i61 "12345678" -1) (not ok2))
+         (bind (_ ok3) (cd/read-i61 "12345678" 1) (not ok3)) (bind (_ ok4) (cd/read-i61 "12345678" fxmax) (not ok4))
          (bind (v5 ok5) (cd/read-i61 (cat (bytes-u32 42) (bytes-u32 0)) 0) (and ok5 (fx= v5 42))))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
-(def main () -> i64
-  (cond
-    ((not (g-adsc)) 1)
-    ((not (g-admw)) 2)
-    ((not (g-admm-adrs)) 3)
-    ((not (g-fast-val-and-chunks)) 4)
-    ((not (g-bounds-wrap-guards)) 5)
-    (t 0)))
+(def main () -> i64 (run-groups (list g-adsc g-admw g-admm-adrs g-fast-val-and-chunks g-bounds-wrap-guards) 1))
