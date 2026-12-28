@@ -9,6 +9,8 @@
 ;;; Calls fail because no key slot is free for new keys, because the keys were wiped, or because a callback raises. A test
 ;;; process brings about the first with slots of its own. The reader half of a duplex handoff is the exception: when it raises,
 ;;; it wipes its keys but leaves the socket to the writer. Successful calls must keep both. All connections are loopback.
+;;; The last cases run the HTTPS servers of lib/web/tls_split.aln and lib/acr_http.aln with handlers that raise, plain,
+;;; after key updates, and partway through a stream, and stop each server with one idle connection.
 ;;;
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/tls_socket_leak_test.aln
 ;;; It rebuilds itself with --acr at -O1 and -O2 and runs each binary.
@@ -18,6 +20,9 @@
 (import acr_net :as net)
 (import acr_tls :as tls)
 (import acr_tls_crypto :as tc)
+(import acr_http :as http)
+(import web.tls_split :as tsplit)
+(import web.types :as wt)
 
 ;; Raise with label unless ok.
 (def- check ((ok bool) (label str)) -> bool
@@ -564,7 +569,492 @@
     (tls/acr-https-stop srv) (pause 300)
     5))
 
-;; ---- 7. Entry point ----
+;; ---- 7. HTTPS servers whose handlers raise ----
+
+;; Wait up to tries x 20 ms until a case has left the descriptors and key slots it found. A stream gate learns
+;; that its connection actor ended a moment after the client sees the socket close, so this gives it that moment.
+(def- same-soon ((h0 Held) (what str) (tries i64)) -> bool (!fs-ro !actors)
+  (if (or (and (fx= (open-fds) (held-fds h0)) (fx= (slots-now h0) 0)) (fx<= tries 0))
+    (same h0 what)
+    (progn (pause 20) (same-soon h0 what (fx- tries 1)))))
+
+;; Read a client connection until close_notify or the end of the socket, closing it either way.
+(def- web-read-end ((c tls/TLSConnection) (acc str)) -> str !io
+  (let ((rd (tls/acr-tls-read c 5000)))
+    (cond ((null rd) acc)
+          ((eq (cdr rd) 'eof) (tls/acr-tls-close (car rd)) acc)
+          ((stringp (cdr rd)) (web-read-end (car rd) (cat acc (cdr rd))))
+          (t (tls/acr-tls-close (car rd)) acc))))
+
+;; Send wire on a fresh pinned connection to port and return everything the server sends back.
+(def- web-ask ((e Env) (port i64) (wire str)) -> str (!io !fs-ro)
+  (let* ((c (need (tls/acr-tls-connect-pinned "127.0.0.1" port (env-pin e) 5000) "client"))
+         (c1 (need (tls/acr-tls-write c wire) "request")))
+    (web-read-end c1 "")))
+
+;; One GET request for path, closing the connection after it.
+(def- web-get ((path str)) -> str (cat "GET " path " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+
+;; True iff wire is a 200 response carrying body.
+(def- web-ok-p ((wire str) (body str)) -> bool
+  (and (fx>= (string-find wire "200" 0) 0) (fx>= (string-find wire body 0) 0)))
+
+;; n requests whose handler raises. The server sends no record for any of them and closes each socket.
+(def- web-bad ((e Env) (port i64) (n i64)) -> bool (!io !fs-ro)
+  (or (fx<= n 0) (and (equal (web-ask e port (web-get "/bad")) "") (web-bad e port (fx- n 1)))))
+
+;; A good keep-alive request, then a KeyUpdate and a request whose handler raises. The keys current when
+;; the handler raises are not the ones the connection started with.
+(def- web-keep-alive-bad ((e Env) (port i64)) -> bool (!io !fs-ro)
+  (let* ((c (need (tls/acr-tls-connect-pinned "127.0.0.1" port (env-pin e) 5000) "client"))
+         (c1 (need (tls/acr-tls-write c "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n") "request"))
+         (rd (need (tls/acr-tls-read c1 5000) "response"))
+         (c2 (need (tls/acr-tls-key-update (car rd) t) "key update"))
+         (c3 (need (tls/acr-tls-write c2 (web-get "/bad")) "second request")))
+    (and (stringp (cdr rd)) (web-ok-p (cdr rd) "ok") (equal (web-read-end c3 "") ""))))
+
+;; A request head, then a KeyUpdate and the body it promised, to a handler that raises. The body read
+;; returns a newer state than the head read did.
+(def- web-body-bad ((e Env) (port i64)) -> bool (!io !fs-ro !actors)
+  (let* ((c (need (tls/acr-tls-connect-pinned "127.0.0.1" port (env-pin e) 5000) "client"))
+         (c1 (need (tls/acr-tls-write c "POST /bad HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\n") "head"))
+         (_p (pause 50))
+         (c2 (need (tls/acr-tls-key-update c1 t) "key update"))
+         (c3 (need (tls/acr-tls-write c2 "body") "body")))
+    (equal (web-read-end c3 "") "")))
+
+;; A request head, then a KeyUpdate and the body it promised, to a streamed handler. The stream gate takes
+;; the body read's newer state, so the keys it holds after the update are not the ones the connection started with.
+(def- web-body-stream ((e Env) (port i64) (path str) (want str) (absent str)) -> bool (!io !fs-ro !actors)
+  (let* ((c (need (tls/acr-tls-connect-pinned "127.0.0.1" port (env-pin e) 5000) "client"))
+         (c1 (need (tls/acr-tls-write c (cat "POST " path " HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")) "head"))
+         (_p (pause 50))
+         (c2 (need (tls/acr-tls-key-update c1 t) "key update"))
+         (c3 (need (tls/acr-tls-write c2 "body") "body"))
+         (wire (web-read-end c3 "")))
+    (and (fx>= (string-find wire want 0) 0) (fx< (string-find wire absent 0) 0))))
+
+;; A keep-alive request, then a KeyUpdate and a streamed request on the same connection. The second read
+;; returns a newer state than the first, which the stream gate then holds.
+(def- web-keep-alive-stream ((e Env) (port i64)) -> bool (!io !fs-ro)
+  (let* ((c (need (tls/acr-tls-connect-pinned "127.0.0.1" port (env-pin e) 5000) "client"))
+         (c1 (need (tls/acr-tls-write c "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n") "request"))
+         (rd (need (tls/acr-tls-read c1 5000) "response"))
+         (c2 (need (tls/acr-tls-key-update (car rd) t) "key update"))
+         (c3 (need (tls/acr-tls-write c2 "GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") "stream request"))
+         (wire (web-read-end c3 "")))
+    (and (stringp (cdr rd)) (web-ok-p (cdr rd) "ok") (fx>= (string-find wire "streamed" 0) 0))))
+
+;; An Expect: 100-continue head held until the server answers 100, then the body and the final answer.
+(def- web-expect-handshake ((e Env) (port i64)) -> bool (!io !fs-ro)
+  (let* ((c (need (tls/acr-tls-connect-pinned "127.0.0.1" port (env-pin e) 5000) "client"))
+         (c1 (need (tls/acr-tls-write c "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n") "head"))
+         (rd (need (tls/acr-tls-read c1 5000) "100 continue"))
+         (c2 (need (tls/acr-tls-write (car rd) "body") "body"))
+         (wire (web-read-end c2 "")))
+    (and (stringp (cdr rd)) (fx>= (string-find (cdr rd) "100" 0) 0) (web-ok-p wire "ok"))))
+
+;; An Expect: 100-continue head and body together: neither server may lose the request or its keys.
+(def- web-expect-together ((e Env) (port i64)) -> bool (!io !fs-ro)
+  (web-ok-p (web-ask e port "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nExpect: 100-continue\r\nConnection: close\r\n\r\nbody") "ok"))
+
+;; A client whose one keep-alive request was answered, so the server actor waits for its socket.
+(def- web-idle ((e Env) (port i64)) -> tls/TLSConnection (!io !fs-ro)
+  (let* ((c (need (tls/acr-tls-connect-pinned "127.0.0.1" port (env-pin e) 5000) "client"))
+         (c1 (need (tls/acr-tls-write c "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n") "request"))
+         (rd (need (tls/acr-tls-read c1 5000) "response")))
+    (check (and (stringp (cdr rd)) (web-ok-p (cdr rd) "ok")) "idle: answer")
+    (car rd)))
+
+;; True once n key slots created since h0 are in use, waiting up to tries x 20 ms for that.
+(def- slots-soon ((h0 Held) (n i64) (tries i64)) -> bool !actors
+  (cond ((fx= (slots-now h0) n) t) ((fx<= tries 0) nil) (t (pause 20) (slots-soon h0 n (fx- tries 1)))))
+
+;; n idle keep-alive clients on port, as a list.
+(def- web-idle-many ((e Env) (port i64) (n i64) (acc (list tls/TLSConnection))) -> (list tls/TLSConnection) (!io !fs-ro)
+  (if (fx<= n 0) acc (web-idle-many e port (fx- n 1) (cons (web-idle e port) acc))))
+
+;; Close every connection in cs; returns the count.
+(def- close-many ((cs (list tls/TLSConnection)) (n i64)) -> i64 (!io !fs-ro)
+  (if (null cs) n (close-many (cdr cs) (fx+ n (if (tls/acr-tls-close (car cs)) 1 0)))))
+
+;; The cases both HTTPS servers share, each leaving no descriptor or key slot behind.
+(def- web-server-cases ((e Env) (port i64) (h0 Held) (name str)) -> i64 (!io !fs-ro !actors)
+  (check (web-ok-p (web-ask e port (web-get "/")) "ok") (cat name ": answer")) (same-soon h0 (cat name ": answer") 250)
+  (check (web-bad e port 6) (cat name ": handler raises, no record follows"))
+  (same-soon h0 (cat name ": handler raises") 250)
+  (check (web-ok-p (web-ask e port (web-get "/")) "ok") (cat name ": answer after handlers raised"))
+  (same-soon h0 (cat name ": answer after handlers raised") 250)
+  (check (web-keep-alive-bad e port) (cat name ": keep-alive, key update, handler raises"))
+  (same-soon h0 (cat name ": keep-alive, key update, handler raises") 250)
+  (check (web-body-bad e port) (cat name ": key update in the body, handler raises"))
+  (same-soon h0 (cat name ": key update in the body, handler raises") 250)
+  (check (web-expect-together e port) (cat name ": expect together, answer"))
+  (same-soon h0 (cat name ": expect together, answer") 250)
+  6)
+
+;; web.tls_split over HTTP/1.1: a handler that raises ends its connection and wipes its keys.
+(def- tls-split-cases ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                       (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                         (if (equal (wt/webreq-path req) "/bad") (error "handler") (wt/resp-text 200 "ok"))))
+                ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split start: " m)))))
+         (h0 (held-now)) (n (web-server-cases e (tsplit/tls-web-server-port srv) h0 "tls_split"))
+         (_exp (check (web-expect-handshake e (tsplit/tls-web-server-port srv)) "tls_split: expect handshake")) (_exp0 (same-soon h0 "tls_split: expect handshake" 250))
+         (c (web-idle e (tsplit/tls-web-server-port srv))))
+    (pause 200)
+    (check (fx= (slots-now h0) 8) "tls_split idle: both ends hold keys")
+    (check (not (tsplit/tls-web-server-stop-deadline srv (fx+ (net/acr-monotonic-ns) 5000000000))) "tls_split idle: stop is not clean")
+    (check (slots-soon h0 4 250) "tls_split idle: the stop left only the client's keys")
+    (tls/acr-tls-close c)
+    (check (slots-soon h0 0 250) "tls_split idle: no key is left")
+    (fx+ n 2)))
+
+;; One backlog write on the gate for the late-done case.
+(def- acr-backlog-aux ((st http/HttpStreamHandle)) -> sym (!io !actors)
+  (http/acr-http-stream-chunk st (tc/zero-bytes 5000))
+  'done)
+
+;; Spawn n backlog actors on st.
+(def- acr-backlog-spawn ((st http/HttpStreamHandle) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0) t (progn (spawn (lambda () (acr-backlog-aux st)) nil) (acr-backlog-spawn st (fx- n 1)))))
+
+;; Supervisor flooding the gate with backlog chunks right before the end.
+(def- acr-backlog-supervisor ((st http/HttpStreamHandle)) -> sym (!io !actors)
+  (acr-backlog-spawn st 4000)
+  'done)
+
+;; Handler of the acr_http cases: plain replies, a handler that raises, and streams that finish, stop
+;; partway, or give way to a plain reply.
+(def- web-handler ((req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
+  (let ((path (get req ':path)) (hdrs (map "content-type" "text/plain")))
+    (cond
+      ((equal path "/bad") (error "handler"))
+      ((equal path "/stream") (let ((st (http/acr-http-stream-start req 200 hdrs)))
+                                (http/acr-http-stream-chunk st "streamed") (http/acr-http-stream-end st)))
+      ((equal path "/stream-bad") (let ((st (http/acr-http-stream-start req 200 hdrs)))
+                                    (http/acr-http-stream-chunk st "part") (error "handler")))
+      ((equal path "/stream-done-bad") (let ((st (http/acr-http-stream-start req 200 hdrs)))
+                                         (http/acr-http-stream-chunk st "part")
+                                         (http/acr-http-stream-end st) (error "handler")))
+      ((equal path "/stream-plain") (let ((st (http/acr-http-stream-start req 200 hdrs)))
+                                      (http/acr-http-stream-chunk st "part") (http/acr-http-text 200 "plain-after-stream")))
+      ((equal path "/late-backlog") (let ((st (http/acr-http-stream-start req 200 hdrs)))
+                                      (http/acr-http-stream-chunk st "streamed")
+                                      (spawn (lambda () (acr-backlog-supervisor st)) nil)
+                                      (http/acr-http-stream-end st)))
+      (t (http/acr-http-text 200 "ok")))))
+
+;; One streamed case: the client keeps the records sent before the end, and nothing is left behind.
+(def- web-stream-case ((e Env) (port i64) (h0 Held) (path str) (want str) (absent str)) -> i64 (!io !fs-ro !actors)
+  (let ((wire (web-ask e port (web-get path))) (what (cat "acr_https " path)))
+    (check (and (fx>= (string-find wire want 0) 0) (fx< (string-find wire absent 0) 0)) (cat what ": wire " wire))
+    (same-soon h0 what 250)
+    1))
+
+;; acr-https-serve: the shared cases, plus streams whose state only the stream gate knows.
+(def- acr-https-cases ((e Env)) -> i64 (!io !fs-ro !actors)
+  (let* ((srv (http/acr-https-serve-opts 0 (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (web-handler req))
+                (env-cert e) (env-key e) (map ':accept-poll-ms 50 ':read-timeout-ms 4000 ':write-timeout-ms 4000)))
+         (port (http/acr-http-port srv)) (h0 (held-now))
+         (n (total (list (web-server-cases e port h0 "acr_https")
+                         (web-stream-case e port h0 "/stream" "streamed" "plain-after-stream")
+                         (web-stream-case e port h0 "/stream-bad" "part" "plain-after-stream")
+                         (web-stream-case e port h0 "/stream-done-bad" "part" "plain-after-stream")
+                         (web-stream-case e port h0 "/stream-plain" "part" "plain-after-stream")
+                         (let ((ok (web-body-stream e port "/stream" "streamed" "plain-after-stream")))
+                           (check ok "acr_https /stream after a key update") (same-soon h0 "acr_https /stream after a key update" 250) 1)
+                         (let ((ok (web-body-stream e port "/stream-plain" "part" "plain-after-stream")))
+                           (check ok "acr_https key update, unfinished stream aborted") (same-soon h0 "acr_https key update, unfinished stream aborted" 250) 1)
+                         (let ((ok (web-keep-alive-stream e port)))
+                           (check ok "acr_https key update before a streamed request") (same-soon h0 "acr_https key update before a streamed request" 250) 1))))
+         (c (web-idle e port)))
+    (pause 200)
+    (check (fx= (slots-now h0) 8) "acr_https idle: both ends hold keys")
+    (http/acr-http-stop srv)
+    (check (slots-soon h0 4 250) "acr_https idle: the stop left only the client's keys")
+    (tls/acr-tls-close c)
+    (check (slots-soon h0 0 250) "acr_https idle: no key is left")
+    (fx+ n 1)))
+
+;; Stop a tls_split server while a handler is blocked for 5 s: the 3 s stop must finish within the short grace,
+;; not wait for the inner deadline, so the busy handler cannot stretch the stop to 2,750 ms.
+(def- tls-split-busy-stop ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                       (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                         (if (equal (wt/webreq-path req) "/busy")
+                             (let ((w (recv-match ((:after 5000) (wt/resp-text 200 "slow"))))) w)
+                             (wt/resp-text 200 "ok"))))
+                ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split busy start: " m)))))
+         (h0 (held-now)) (port (tsplit/tls-web-server-port srv))
+         (c (need (tls/acr-tls-connect-pinned "127.0.0.1" port (env-pin e) 5000) "busy client"))
+         (c1 (need (tls/acr-tls-write c (web-get "/busy")) "busy request")))
+    (pause 300)
+    (let* ((t0 (net/acr-monotonic-ns))
+           (_okb (tsplit/tls-web-server-stop-deadline srv (fx+ (net/acr-monotonic-ns) 3000000000)))
+           (elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+           (_xb (tls/acr-tls-close c1)))
+      (check (fx< elapsed-ms 500) (cat "tls_split busy stop took " (str elapsed-ms) " ms"))
+      (pause 300)
+      (check (fx= (slots-now h0) 0) "tls_split busy stop: no key is left")
+      1)))
+
+;; 16 idle tls_split keep-alive connections under a 250 ms stop: the dedicated 200 ms wipe grace must
+;; wake every actor so the stop leaves only the 16 client connections' keys.
+(def- tls-split-idle-many-short ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                       (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split idle-many start: " m)))))
+         (port (tsplit/tls-web-server-port srv)) (h0 (held-now))
+         (cs (web-idle-many e port 16 nil)))
+    (pause 200)
+    (check (fx= (slots-now h0) 128) "tls_split idle many: both ends hold keys")
+    (tsplit/tls-web-server-stop-deadline srv (fx+ (net/acr-monotonic-ns) 250000000))
+    (check (slots-soon h0 64 250) "tls_split idle many: the stop left only the clients' keys")
+    (close-many cs 0)
+    (check (slots-soon h0 0 250) "tls_split idle many: no key is left")
+    1))
+
+;; One idle tls_split connection under a 250 ms and then a 300 ms stop: both leave no server keys.
+(def- tls-split-idle-short ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                       (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split idle-short start: " m)))))
+         (h0 (held-now)) (c (web-idle e (tsplit/tls-web-server-port srv))))
+    (pause 200)
+    (tsplit/tls-web-server-stop-deadline srv (fx+ (net/acr-monotonic-ns) 250000000))
+    (check (slots-soon h0 4 250) "tls_split idle short 250: only the client keys")
+    (tls/acr-tls-close c)
+    (check (slots-soon h0 0 250) "tls_split idle short 250: no key is left")
+    (let* ((srv2 (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                        (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                 ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split idle-short2 start: " m)))))
+           (c2 (web-idle e (tsplit/tls-web-server-port srv2))))
+      (pause 200)
+      (tsplit/tls-web-server-stop-deadline srv2 (fx+ (net/acr-monotonic-ns) 300000000))
+      (check (slots-soon h0 4 250) "tls_split idle short 300: only the client keys")
+      (tls/acr-tls-close c2)
+      (check (slots-soon h0 0 250) "tls_split idle short 300: no key is left")
+      2)))
+
+;; 16 idle acr_https keep-alive connections: closing sockets first and draining lets every actor wipe
+;; its own keys, which an immediate kill would skip.
+(def- acr-https-idle-many ((e Env)) -> i64 (!io !fs-ro !actors)
+  (let* ((srv (http/acr-https-serve-opts 0 (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (web-handler req))
+                (env-cert e) (env-key e) (map ':accept-poll-ms 50 ':read-timeout-ms 4000 ':write-timeout-ms 4000)))
+         (port (http/acr-http-port srv)) (h0 (held-now)) (cs (web-idle-many e port 16 nil)))
+    (pause 200)
+    (check (fx= (slots-now h0) 128) "acr_https idle many: both ends hold keys")
+    (http/acr-http-stop srv)
+    (check (slots-soon h0 64 250) "acr_https idle many: the stop left only the clients' keys")
+    (close-many cs 0)
+    (check (slots-soon h0 0 250) "acr_https idle many: no key is left")
+    1))
+
+;; Relay server flight back while holding the client's last flight until told: a handshake that needs
+;; over the wipe grace but well under the stop deadline.
+(def- tls-relay-answers ((s i64) (c i64) (n i64)) -> str !io
+  (let* ((a (net/acr-tcp-read-opt s 65536 30)) (_w (if (or (null a) (equal a "")) nil (net/acr-tcp-write-opt c a 2000)))
+         (b (net/acr-tcp-read-opt c 65536 30)))
+    (cond ((not (or (null b) (equal b ""))) b) ((fx= n 0) "") (t (tls-relay-answers s c (fx- n 1))))))
+
+;; Forward server data to the client until the server ends.
+(def- tls-relay-forward ((s i64) (c i64) (n i64)) -> bool !io
+  (if (fx<= n 0) t
+    (let ((a (net/acr-tcp-read-opt s 65536 3000)))
+      (cond ((or (null a) (equal a "")) t)
+            (t (net/acr-tcp-write-opt c a 2000) (tls-relay-forward s c (fx- n 1)))))))
+
+;; TCP relay holding the client's last handshake message; reports its pid to me when ready.
+(def- tls-relay ((l i64) (port i64) (me (pid (pid sym)))) -> (pid sym) (!io !actors)
+  (spawn (lambda ()
+           (let* ((c (or (net/acr-tcp-accept-opt l 5000) -1)) (s (or (net/acr-tcp-connect-opt "127.0.0.1" port 2000) -1))
+                  (hello (or (net/acr-tcp-read-opt c 65536 5000) "")))
+             (net/acr-tcp-write-opt s hello 2000)
+             (let ((last (tls-relay-answers s c 100)))
+               (send me (self))
+               (recv-match ('go t) ((:after 5000) nil))
+               (net/acr-tcp-write-opt s last 2000)
+               (tls-relay-forward s c 100)
+               (net/acr-tcp-close c)
+               (net/acr-tcp-close s)))) nil))
+
+;; TCP relay holding the client's last handshake message then forwarding both ways after the hold, so an
+;; admitted H1 request can still be answered and seen.
+(def- tls-relay-bidi ((l i64) (port i64) (me (pid (pid sym)))) -> (pid sym) (!io !actors)
+  (spawn (lambda ()
+           (let* ((c (or (net/acr-tcp-accept-opt l 5000) -1)) (s (or (net/acr-tcp-connect-opt "127.0.0.1" port 2000) -1))
+                  (hello (or (net/acr-tcp-read-opt c 65536 5000) "")))
+             (net/acr-tcp-write-opt s hello 2000)
+             (let ((last (tls-relay-answers s c 100)))
+               (send me (self))
+               (recv-match ('go t) ((:after 5000) nil))
+               (net/acr-tcp-write-opt s last 2000)
+               (spawn (lambda () (tls-relay-forward c s 100)) nil)
+               (tls-relay-forward s c 100)
+               (net/acr-tcp-close c)
+               (net/acr-tcp-close s)))) nil))
+
+;; A handshake held past the wipe grace but ending well within a 3 s stop completes cleanly and the stop is clean.
+(def- tls-split-slow-handshake ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                       (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split slow start: " m)))))
+         (h0 (held-now)) ((me (pid (pid sym))) (self)) ((out (pid bool)) (self))
+         (lp (need (net/acr-tcp-listen-opt 0) "relay listener"))
+         (r (tls-relay (car lp) (tsplit/tls-web-server-port srv) me))
+         (c (tls/acr-tls-connect-opts "127.0.0.1" (cdr lp) "localhost"
+              (map 'pin (env-pin e) 'alpn "http/1.1" 'groups "x25519" 'timeout-ms "10000"))))
+    (check (not (null c)) "slow handshake: client connected through relay")
+    (check (equal (recv-match (p p) ((:after 5000) nil)) r) "slow handshake: relay holds the last message")
+    (spawn (lambda () (send out (tsplit/tls-web-server-stop-deadline srv (fx+ (net/acr-monotonic-ns) 3000000000)))) nil)
+    (pause 500)
+    (send r 'go)
+    (check (equal (recv-match (b b) ((:after 5000) nil)) t) "slow handshake: 3 s stop is clean")
+    (if (null c) nil (tls/acr-tls-close c))
+    (net/acr-tcp-close (car lp))
+    (check (slots-soon h0 0 250) "slow handshake: no key is left")
+    1))
+
+;; A slow handshake beside an idle HTTP/1.1 connection under a 3 s stop: the handshake uses the inner
+;; deadline past the 200 ms wipe grace and completes cleanly while the idle connection wipes.
+(def- tls-split-slow-handshake-idle ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                       (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split slow+idle start: " m)))))
+         (h0 (held-now)) ((me (pid (pid sym))) (self)) ((out (pid bool)) (self))
+         (lp (need (net/acr-tcp-listen-opt 0) "relay listener"))
+         (r (tls-relay (car lp) (tsplit/tls-web-server-port srv) me))
+         (c (tls/acr-tls-connect-opts "127.0.0.1" (cdr lp) "localhost"
+              (map 'pin (env-pin e) 'alpn "http/1.1" 'groups "x25519" 'timeout-ms "10000")))
+         (idle (web-idle e (tsplit/tls-web-server-port srv))))
+    (check (not (null c)) "slow+idle: client connected through relay")
+    (check (equal (recv-match (p p) ((:after 5000) nil)) r) "slow+idle: relay holds the last message")
+    (pause 200)
+    (spawn (lambda () (send out (tsplit/tls-web-server-stop-deadline srv (fx+ (net/acr-monotonic-ns) 3000000000)))) nil)
+    (pause 500)
+    (send r 'go)
+    (check (not (equal (recv-match (b b) ((:after 5000) nil)) t)) "slow+idle: 3 s stop sees the idle close")
+    (let ((rd (tls/acr-tls-read (need c "slow+idle client") 5000)))
+      (check (and (not (null rd)) (eq (cdr rd) 'eof)) "slow+idle: handshake close_notify")
+      (if (null rd) nil (tls/acr-tls-close (car rd))))
+    (net/acr-tcp-close (car lp)) (tls/acr-tls-close idle)
+    (check (slots-soon h0 0 250) "slow+idle: no key is left")
+    1))
+
+;; Legacy stop with both an idle and a busy HTTP/1.1 connection: idle wipes, busy is killed at grace.
+(def- tls-split-legacy-idle-busy ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                       (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                         (if (equal (wt/webreq-path req) "/busy")
+                             (let ((w (recv-match ((:after 5000) (wt/resp-text 200 "slow"))))) w)
+                             (wt/resp-text 200 "ok"))))
+                ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split legacy start: " m)))))
+         (h0 (held-now)) (port (tsplit/tls-web-server-port srv))
+         (idle (web-idle e port))
+         (bc (need (tls/acr-tls-connect-pinned "127.0.0.1" port (env-pin e) 5000) "busy client"))
+         (bc1 (need (tls/acr-tls-write bc (web-get "/busy")) "busy request")))
+    (pause 300)
+    (let ((t0 (net/acr-monotonic-ns)))
+      (tsplit/tls-web-server-stop srv)
+      (tls/acr-tls-close idle) (tls/acr-tls-close bc1)
+      (check (slots-soon h0 0 250) "legacy idle+busy: no key is left")
+      (let ((elapsed (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+        (check (fx< elapsed 600) (cat "legacy idle+busy stop took " (str elapsed) " ms"))
+        1))))
+
+;; A slow handshake beside an idle HTTP/1.1 connection under legacy stop: the handshake survives the
+;; 200 ms wipe grace and finishes cleanly while the idle connection wipes. Killing every actor at grace
+;; would kill the handshake, so the client would not read a clean close_notify.
+(def- tls-split-legacy-slow-handshake-idle ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                       (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split legacy slow+idle start: " m)))))
+         (h0 (held-now)) ((me (pid (pid sym))) (self))
+         (lp (need (net/acr-tcp-listen-opt 0) "relay listener"))
+         (r (tls-relay (car lp) (tsplit/tls-web-server-port srv) me))
+         (c (tls/acr-tls-connect-opts "127.0.0.1" (cdr lp) "localhost"
+              (map 'pin (env-pin e) 'alpn "http/1.1" 'groups "x25519" 'timeout-ms "10000")))
+         (idle (web-idle e (tsplit/tls-web-server-port srv))))
+    (check (not (null c)) "legacy slow+idle: client connected through relay")
+    (check (equal (recv-match (p p) ((:after 5000) nil)) r) "legacy slow+idle: relay holds the last message")
+    (pause 200)
+    (tsplit/tls-web-server-stop srv)
+    (pause 800)
+    (send r 'go)
+    (let ((rd (tls/acr-tls-read (need c "legacy slow+idle client") 5000)))
+      (check (and (not (null rd)) (eq (cdr rd) 'eof)) "legacy slow+idle: handshake close_notify")
+      (if (null rd) nil (tls/acr-tls-close (car rd))))
+    (net/acr-tcp-close (car lp)) (tls/acr-tls-close idle)
+    (check (slots-soon h0 0 250) "legacy slow+idle: no key is left")
+    1))
+
+;; A handshake completing during legacy graced drain beside an idle HTTP/1.1 connection is rejected,
+;; not admitted as a live H1 actor, and leaves no keys. Admitting a late H1 would answer the request.
+(def- tls-split-legacy-late-h1 ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                       (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split legacy late-h1 start: " m)))))
+         (h0 (held-now)) ((me (pid (pid sym))) (self))
+         (lp (need (net/acr-tcp-listen-opt 0) "relay listener"))
+         (r (tls-relay-bidi (car lp) (tsplit/tls-web-server-port srv) me))
+         (c (tls/acr-tls-connect-opts "127.0.0.1" (cdr lp) "localhost"
+              (map 'pin (env-pin e) 'alpn "http/1.1" 'groups "x25519" 'timeout-ms "10000")))
+         (idle (web-idle e (tsplit/tls-web-server-port srv))))
+    (check (not (null c)) "legacy late h1: client connected through relay")
+    (check (equal (recv-match (p p) ((:after 5000) nil)) r) "legacy late h1: relay holds the last message")
+    (pause 200)
+    (tsplit/tls-web-server-stop srv)
+    (pause 600)
+    (send r 'go)
+    (pause 300)
+    (let ((w (tls/acr-tls-write (need c "legacy late h1 client") "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")))
+      (check (equal (if (null w) "" (web-read-end w "")) "") "legacy late h1: not admitted"))
+    (if (null c) nil (tls/acr-tls-close c))
+    (tls/acr-tls-close idle)
+    (net/acr-tcp-close (car lp))
+    (check (slots-soon h0 0 250) "legacy late h1: no key is left")
+    1))
+
+;; A late HTTP/1.1 connection arriving while draining is not admitted and leaves no keys.
+(def- tls-split-late-h1 ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((srv (match (tsplit/tls-web-server-start 0 1 (env-cert e) (env-key e)
+                       (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                ((res/Ok s) s) ((res/Err m) (error (cat "tls_socket_leak_test FAIL: tls_split late-h1 start: " m)))))
+         (h0 (held-now)) ((me (pid (pid sym))) (self)) ((out (pid bool)) (self))
+         (lp (need (net/acr-tcp-listen-opt 0) "relay listener")))
+    (spawn (lambda () (send out (tsplit/tls-web-server-stop-deadline srv (fx+ (net/acr-monotonic-ns) 3000000000)))) nil)
+    (pause 100)
+    (let* ((r (tls-relay (car lp) (tsplit/tls-web-server-port srv) me))
+           (c (tls/acr-tls-connect-opts "127.0.0.1" (cdr lp) "localhost"
+                (map 'pin (env-pin e) 'alpn "http/1.1" 'groups "x25519" 'timeout-ms "10000"))))
+      (check (not (null c)) "late h1: client connected through relay")
+      (check (equal (recv-match (p p) ((:after 5000) nil)) r) "late h1: relay holds the last message")
+      (pause 500)
+      (send r 'go)
+      (check (equal (recv-match (b b) ((:after 5000) nil)) t) "late h1: 3 s stop is clean")
+      (let ((w (tls/acr-tls-write (need c "late h1 client") "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")))
+        (check (equal (if (null w) "" (web-read-end w "")) "") "late h1: not admitted"))
+      (if (null c) nil (tls/acr-tls-close c))
+      (net/acr-tcp-close (car lp))
+      (check (slots-soon h0 0 250) "late h1: no key is left")
+      1)))
+
+;; Late gate done after a KeyUpdate: a 5 ms write timeout plus a supervisor backlog on the same gate
+;; keeps the gate draining when the close times out; dropping that late done would keep its keys.
+(def- acr-late-backlog ((e Env)) -> i64 (!io !fs-ro !actors)
+  (let* ((srv (http/acr-https-serve-opts 0 (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (web-handler req))
+                (env-cert e) (env-key e) (map ':accept-poll-ms 50 ':read-timeout-ms 4000 ':write-timeout-ms 5)))
+         (port (http/acr-http-port srv)) (h0 (held-now))
+         (ok (web-body-stream e port "/late-backlog" "streamed" "plain-after-stream")))
+    (check ok "acr late backlog: streamed")
+    (check (slots-soon h0 0 250) "acr late backlog: no key is left")
+    (http/acr-http-stop srv)
+    (pause 300)
+    (check (slots-soon h0 0 250) "acr late backlog: still no key is left")
+    1))
+
+;; ---- 8. Entry point ----
 
 ;; All cases in this process. The first connection opens the runtime's own descriptors.
 (def- run-all () -> i64 (!io !fs-ro !actors !try)
@@ -580,12 +1070,13 @@
                           (duplex-nil e nil nil) (duplex-nil e t nil) (duplex-nil e t t) (half-close e) (duplex-writer e)
                           (abort-read e) (abort-write e) (abort-duplex e) (abort-duplex-scrubbed-tx e)
                           (abort-idle e) (handoff-abort e) (handoff-abort-duplex e) (handoff-close-abort e)
-                          (handoff-close-abort-duplex e) (handoff-duplex-stale-live e) (handoff-duplex-wrong-lane-live e) (handoff-halves-live e) (handoff-duplex-halves-closed e) (handoff-halves-closed e) (https-cases e) (good e)))))
+                          (handoff-close-abort-duplex e) (handoff-duplex-stale-live e) (handoff-duplex-wrong-lane-live e) (handoff-halves-live e) (handoff-duplex-halves-closed e) (handoff-halves-closed e) (https-cases e)
+                          (tls-split-cases e) (acr-https-cases e) (tls-split-busy-stop e) (tls-split-idle-many-short e) (tls-split-idle-short e) (acr-https-idle-many e) (tls-split-slow-handshake e) (tls-split-slow-handshake-idle e) (tls-split-legacy-idle-busy e) (tls-split-legacy-late-h1 e) (tls-split-legacy-slow-handshake-idle e) (tls-split-late-h1 e) (acr-late-backlog e) (good e)))))
       (print (cat "TLS_SOCKET_LEAK_OK " (str n) " cases"))
       0)))
 
 ;; Marker with the full count. Update it when cases change.
-(def- marker () -> str "TLS_SOCKET_LEAK_OK 72 cases")
+(def- marker () -> str "TLS_SOCKET_LEAK_OK 106 cases")
 
 ;; Build this file with the actor runtime at one optimization level and run it.
 (def- run-level ((dir str) (opt str)) -> bool (!io !fs-ro !exec)

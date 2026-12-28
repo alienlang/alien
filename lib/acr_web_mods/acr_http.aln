@@ -294,7 +294,7 @@
       ;; A full mailbox drops the owner's down notice; the command that filled it is processed first, so this
       ;; check after every command still sees the exit and the gate never outlives its connection.
       (if (not (__acr_rt_pid_alive owner))
-        (tls-gate-owner-down me used)
+        (tls-gate-owner-down me conn used)
         (recv-match
           ((TlsGateClaim r e n c wire k)
            (if (and (eq st 'idle) (fx= e epoch) (equal r owner))
@@ -325,16 +325,25 @@
               (send r (TlsGateReply me e n 'done conn ka))
               (tls-gate-loop owner (fx+ epoch 1) 'idle nil nil used))
              (t
+              ;; An unfinished stream is the gate's alone, so the gate wipes its keys before answering.
+              (tls-gate-release conn)
               (send r (TlsGateReply me e n 'abort nil nil))
               (tls-gate-loop owner epoch 'dead nil nil used))))
           ((list 'down p _) :when (equal p owner)
-           (tls-gate-owner-down me used))
+           (tls-gate-owner-down me conn used))
           (_
            (tls-gate-loop owner epoch st conn ka used))))))
 
-  ;; The gate's connection actor exited: a gate that never streamed exits at once (no producer can hold one of
-  ;; its handles); one that streamed lingers 500 ms first.
-  (def- tls-gate-owner-down ((me (pid TlsGateCmd)) (used bool)) -> sym (!io !actors)
+  ;; Release the state a gate holds, if any. It is current unless the socket is closed already, and
+  ;; either way its keys are wiped and no record is sent.
+  (def- tls-gate-release ((conn (? tls/TLSConnection))) -> bool !io
+    (if (null conn) nil (tls/acr-tls-release-unspent conn)))
+
+  ;; The gate's connection actor exited, however it ended: the gate first releases any stream state it
+  ;; still holds, since nobody else knows it. A gate that never streamed then exits at once (no producer
+  ;; can hold one of its handles); one that streamed lingers 500 ms first.
+  (def- tls-gate-owner-down ((me (pid TlsGateCmd)) (conn (? tls/TLSConnection)) (used bool)) -> sym (!io !actors)
+    (tls-gate-release conn)
     (if used (tls-gate-linger me (fx+ (sys-time-ns) 500000000)) 'owner-down))
 
   ;; Linger until deadline-ns, failing every command (queued ones first) so a late producer returns at once; the
@@ -398,7 +407,8 @@
 
   ;; Send cmd, keyed by key and nonce, to gate and wait up to wait-ms (1 ms to one day) for its reply; a gate that
   ;; already exited answers 'gone at once. A timeout aborts the connection by closing raw-fd, which fails any
-  ;; blocked gate write at once, then collects that late reply.
+  ;; blocked gate write at once, then collects that late reply. Whoever drops a newest state wipes it: a late
+  ;; 'done' carries the gate's newest connection after any KeyUpdate, so release it before returning the timeout.
   (def- tls-gate-request ((gate (pid TlsGateCmd)) (cmd TlsGateCmd) (key i64) (nonce i64) (wait-ms i64) (raw-fd i64))
                          -> GateRes (!io !actors)
     (if (not (__acr_rt_pid_alive gate))
@@ -409,8 +419,9 @@
         (if (eq (at res 0) 'timeout)
           (progn
             (net/acr-tcp-close raw-fd)
-            (tls-gate-await gate key nonce 1 (fx+ (sys-time-ns) 1000000000))
-            res)
+            (let ((late (tls-gate-await gate key nonce 1 (fx+ (sys-time-ns) 1000000000))))
+              (if-some (lc (at late 1)) (tls/acr-tls-release-unspent lc) nil)
+              res))
           res))))
 
   ;; Write one chunk (finish nil) or the terminator (finish t) of HTTPS stream st through its gate, from the
@@ -1096,6 +1107,14 @@
         (sup/exit-actor cpid 'kill)
         (reaper-kill-all active (cdr pids)))))
 
+  ;; Close every active connection socket (when fd >= 0), which wakes an actor that waits for its socket
+  ;; so it can release what it owns itself.
+  (def- (reaper-close-all m) ((active (map (pid m) i64)) (pids (list (pid m)))) -> bool !io
+    (if (null pids) t
+      (let ((cfd (get active (car pids))))
+        (if (fx>= cfd 0) (net/acr-tcp-close cfd) nil)
+        (reaper-close-all active (cdr pids)))))
+
   ;; Wait for 'down from every killed plain-HTTP connection actor (or deadline), closing any late accepted sockets.
   (def- reaper-await-downs ((active (map (pid HttpConnMsg) i64)) (deadline-ns i64)) -> bool (!io !actors)
     (if (fx= (len active) 0)
@@ -1420,124 +1439,122 @@
       (tls-gate-request gate (TlsGateClose me epoch nonce) epoch nonce
         (if (fx> tmo 0) tmo 15000) (tls-conn-fd c1))))
 
-  ;; Serves sequential keep-alive requests over one TLS 1.3 connection. Streamed replies close their gate epoch to
-  ;; recover the final TLSConnection; plain replies write directly on c1 (whose single-owner runtime epoch fails closed
-  ;; if a stream claimed it, settling the gate on failure). Returns the TLSConnection for close_notify, or nil.
+  ;; One served HTTPS request #(more conn buf gate epoch): more asks for another request on conn.
+  (type HttpsStep (tuple bool (? tls/TLSConnection) str (? (pid TlsGateCmd)) i64))
+
+  ;; End an HTTPS connection on conn, if there is one: close_notify, then a brief linger over input
+  ;; still in flight, which arrives within moments after a response.
+  (def- https-finish ((cfd i64) (conn (? tls/TLSConnection))) -> HttpsStep !io
+    (if (null conn) nil (progn (tls/acr-tls-close-notify conn) (linger-drain cfd 20)))
+    (vec nil nil "" nil 0))
+
+  ;; Serve the request rr, which was read into its last field c1, or answer the error it reports.
+  ;; Streamed replies close their gate epoch to recover the final TLSConnection; plain replies write
+  ;; directly on c1, whose single-owner runtime epoch fails closed if a stream claimed it, settling
+  ;; the gate on failure. A connection that ends here is finished here, so no live state comes back.
+  (def- (https-serve-one v !e) ((cfd i64) (rr (tuple sym str (? HttpParseReq) str tls/TLSConnection))
+                                 (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg) (rem-reqs i64)
+                                 (gate0 (? (pid TlsGateCmd))) (epoch i64)) -> HttpsStep (!io !actors !e)
+    (let ((req0 (at rr 2))
+          (c1 (at rr 4)))
+      (if (or (not (eq (at rr 0) 'ok)) (null req0))
+        (let ((tag (at rr 0)) (head (equal (at rr 3) "HEAD")))
+          (https-finish cfd
+            (cond
+              ((eq tag 'too-large) (tls-write-http-response c1 (acr-http-text 431 "Request Header Fields Too Large") nil head))
+              ((eq tag 'body-too-large) (tls-write-http-response c1 (acr-http-text 413 "Content Too Large") nil head))
+              ((eq tag 'bad-request) (tls-write-http-response c1 (acr-http-text 400 "Bad Request") nil head))
+              (t c1))))
+        (match req0
+          ((record (:keep-alive req-ka) (:method method) &open)
+            (let* (((me (pid TlsGateAns)) (self))
+                   (gate (if-some (g gate0) g (tls-gate-spawn me)))
+                   (next-buf (at rr 3))
+                   (ka (and req-ka (fx> rem-reqs 1)))
+                   (req (https-bind-req req0 ka me gate epoch))
+                   (head-p (equal method "HEAD"))
+                   (resp (handler req))
+                   (streamed (and (mapp resp) (not (null (get resp ':streamed))))))
+              (if streamed
+                ;; Streamed response marker: ask gate for final TLSConnection and advance its epoch.
+                (let ((closed (https-close-gate me gate epoch cfg c1)))
+                  (if (and (eq (at closed 0) 'done) (not (null (at closed 1))))
+                    (if (and ka (at closed 2) (not (null (get resp ':keep-alive))))
+                      (vec t (at closed 1) next-buf gate (fx+ epoch 1))
+                      (https-finish cfd (at closed 1)))
+                    (vec nil nil "" nil 0)))
+                ;; Plain or invalid response: c1's single-owner runtime epoch fails closed if handler claimed a stream.
+                (let* ((valid (mapp resp)) (s0 (if valid (get resp ':status) 200))
+                       (status (cond ((not valid) 500) ((and (fixnump s0) (fx>= s0 100) (fx<= s0 999)) s0) (t 200)))
+                       (h0 (if valid (get resp ':headers) nil))
+                       (hdrs (cond ((not valid) (map "content-type" "text/plain; charset=utf-8"))
+                                   ((mapp h0) (coerce-resp-hdrs h0)) (t (map))))
+                       (b0 (if valid (get resp ':body) ""))
+                       (body (cond ((not valid) "Invalid Handler Response") ((stringp b0) b0) (t "")))
+                       (ka2 (and valid ka (not (status-interim-p status)) (not (hdrs-closes-conn-p hdrs)))))
+                  (cond
+                    (ka2
+                     (let ((c2 (tls-write-http-response-parts c1 status hdrs body t head-p)))
+                       (if (not (null c2)) (vec t c2 next-buf gate epoch)
+                         (let ((closed (https-close-gate me gate epoch cfg c1)))
+                           (https-finish cfd (if (eq (at closed 0) 'done) (at closed 1) nil))))))
+                    ((tls-write-http-response-parts-close c1 status hdrs body head-p)
+                     (linger-drain cfd 20) (vec nil nil "" nil 0))
+                    (t (let ((closed (https-close-gate me gate epoch cfg c1)))
+                         (https-finish cfd (if (eq (at closed 0) 'done) (at closed 1) nil)))))))))))))
+
+  ;; Serves sequential keep-alive requests over one TLS 1.3 connection. Cleanup names the state each
+  ;; request was read into, since a KeyUpdate in that read replaced keys, and the next request runs
+  ;; outside it, so keep-alive nests no scopes. A handler that raised leaves that state current unless
+  ;; its stream gate holds a newer one, which the gate releases when this actor ends; no record follows.
   (def- (https-conn-serve-loop v !e) ((cfd i64) (conn tls/TLSConnection) (buf str)
                                       (handler (fn (HttpReq) (map sym v) !e))
-                                      (cfg HttpCfg) (rem-reqs i64) (gate0 (? (pid TlsGateCmd))) (epoch i64)) -> (? tls/TLSConnection) (!io !actors !e)
+                                      (cfg HttpCfg) (rem-reqs i64) (gate0 (? (pid TlsGateCmd))) (epoch i64)) -> bool (!io !actors !e)
     (if (fx<= rem-reqs 0)
-      conn
+      (progn (https-finish cfd conn) t)
       (let* ((rr (tls-read-http-request conn buf cfg))
-             (req0 (at rr 2))
-             (c1 (at rr 4)))
-        (if (or (not (eq (at rr 0) 'ok)) (null req0))
-          (let ((tag (at rr 0)) (head (equal (at rr 3) "HEAD")))
-            (cond
-              ((eq tag 'too-large)
-               (tls-write-http-response c1 (acr-http-text 431 "Request Header Fields Too Large") nil head))
-              ((eq tag 'body-too-large)
-               (tls-write-http-response c1 (acr-http-text 413 "Content Too Large") nil head))
-              ((eq tag 'bad-request)
-               (tls-write-http-response c1 (acr-http-text 400 "Bad Request") nil head))
-              (t c1)))
-          (match req0
-            ((record (:keep-alive req-ka) (:method method) &open)
-              (let* (((me (pid TlsGateAns)) (self))
-                     (gate (if-some (g gate0) g (tls-gate-spawn me)))
-                     (next-buf (at rr 3))
-                     (ka (and req-ka (fx> rem-reqs 1)))
-                     (req (https-bind-req req0 ka me gate epoch))
-                     (head-p (equal method "HEAD"))
-                     (resp (handler req))
-                     (streamed (and (mapp resp) (not (null (get resp ':streamed))))))
-                (if streamed
-                  ;; Streamed response marker: ask gate for final TLSConnection and advance its epoch.
-                  (let ((closed (https-close-gate me gate epoch cfg c1)))
-                    (if (eq (at closed 0) 'done)
-                      (when-some (cf (at closed 1))
-                        (if (and ka (at closed 2) (not (null (get resp ':keep-alive))))
-                          (https-conn-serve-loop cfd cf next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1))
-                          cf))
-                      nil))
-                  ;; Plain or invalid response: c1's single-owner runtime epoch fails closed if handler claimed a stream.
-                  (let* ((valid (mapp resp))
-                         (s0 (if valid (get resp ':status) 200))
-                         (status
-                           (cond
-                             ((not valid) 500)
-                             ((and (fixnump s0) (fx>= s0 100) (fx<= s0 999))
-                              s0)
-                             (t 200)))
-                         (h0 (if valid (get resp ':headers) nil))
-                         (hdrs
-                           (cond
-                             ((not valid)
-                              (map "content-type" "text/plain; charset=utf-8"))
-                             ((mapp h0) (coerce-resp-hdrs h0))
-                             (t (map))))
-                         (b0 (if valid (get resp ':body) ""))
-                         (body
-                           (cond
-                             ((not valid) "Invalid Handler Response")
-                             ((stringp b0) b0)
-                             (t "")))
-                         (ka2 (and valid ka (not (status-interim-p status)) (not (hdrs-closes-conn-p hdrs)))))
-                    (cond
-                      (ka2
-                       (let ((c2 (tls-write-http-response-parts c1 status hdrs body t head-p)))
-                         (if-some (cf c2)
-                           (https-conn-serve-loop cfd cf next-buf handler cfg (fx- rem-reqs 1) gate epoch)
-                           (let ((closed (https-close-gate me gate epoch cfg c1)))
-                             (if (eq (at closed 0) 'done) (at closed 1) nil)))))
-                      ((tls-write-http-response-parts-close c1 status hdrs body head-p)
-                       (progn (linger-drain cfd 20) nil))
-                      (t
-                       (let ((closed (https-close-gate me gate epoch cfg c1)))
-                         (if (eq (at closed 0) 'done) (at closed 1) nil)))))))))))))
+             (step (unwind-protect (https-serve-one cfd rr handler cfg rem-reqs gate0 epoch)
+                     (tls/acr-tls-release-unspent (at rr 4))))
+             (next (at step 1)))
+        (if (and (at step 0) (not (null next)))
+          (https-conn-serve-loop cfd next (at step 2) handler cfg (fx- rem-reqs 1) (at step 3) (at step 4))
+          t))))
 
   ;; Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
   ;; already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
-  ;; keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
+  ;; keep-alive requests, closes, and notifies the reaper.
   (def- (https-conn-actor v !e) ((cfd i64) (tcfg (? tls/TLSServerCfg))
                                  (handler (fn (HttpReq) (map sym v) !e))
                                  (cfg HttpCfg) (hs-tmo i64) (reaper (pid HttpsReaperMsg))) -> sym (!io !fs-ro !actors !e)
     (if-some
       (conn (when-some (tc tcfg) (tls/acr-tls-accept-fd-opts cfd tc hs-tmo)))
-      (progn
-        (when-some (final-conn (https-conn-serve-loop cfd conn "" handler cfg
-                                 (get cfg ':max-keep-alive-requests) nil 1))
-          ;; Input still in flight after the response arrives within moments; close_notify ends the client's wait.
-          (tls/acr-tls-close-notify final-conn)
-          (linger-drain cfd 20))
-        (net/acr-tcp-close cfd)
-        (send reaper (cons 'closed (cons (self) nil)))
-        'ok)
+      (unwind-protect
+        (progn
+          (https-conn-serve-loop cfd conn "" handler cfg (get cfg ':max-keep-alive-requests) nil 1)
+          (net/acr-tcp-close cfd)
+          (send reaper (cons 'closed (cons (self) nil)))
+          'ok)
+        (tls/acr-tls-release-unspent conn))
       (progn
         (net/acr-tcp-close cfd)
         (send reaper (cons 'closed (cons (self) nil)))
         'bad-handshake)))
 
-  ;; Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late accepted sockets.
-  (def- https-reaper-await-downs ((active (map (pid HttpConnMsg) i64)) (deadline-ns i64)) -> bool (!io !actors)
-    (if (fx= (len active) 0)
-      t
-      (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
-        (if (fx<= rem-ms 0)
-          nil
-          (when-some (got (recv-timeout rem-ms))
+  ;; Wait for 'down from HTTPS connection actors until deadline-ns, closing any late accepted sockets,
+  ;; and return the actors still there.
+  (def- https-reaper-await-downs ((active (map (pid HttpConnMsg) i64)) (deadline-ns i64)) -> (map (pid HttpConnMsg) i64) (!io !actors)
+    (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
+      (if (or (fx= (len active) 0) (fx<= rem-ms 0)) active
+        (let ((got (recv-timeout rem-ms)))
+          (if (null got) active
             (let ((msg (cdr got)))
               (cond
                 ((and (pairp msg) (eq (car msg) 'down))
                  (let ((cpid (nth 1 msg)))
-                   (https-reaper-await-downs
-                     (if (and (pidp cpid) (has active cpid)) (del active cpid) active)
-                     deadline-ns)))
+                   (https-reaper-await-downs (if (and (pidp cpid) (has active cpid)) (del active cpid) active) deadline-ns)))
                 ((and (pairp msg) (eq (car msg) 'accept-fd))
-                 (net/acr-tcp-close (nth 1 msg))
-                 (https-reaper-await-downs active deadline-ns))
-                (t
-                 (https-reaper-await-downs active deadline-ns)))))))))
+                 (net/acr-tcp-close (nth 1 msg)) (https-reaper-await-downs active deadline-ns))
+                (t (https-reaper-await-downs active deadline-ns)))))))))
 
   ;; Connection spawner & crash-cleanup reaper for HTTPS connections. Tracks only raw TCP fds (never TLS seq state),
   ;; so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
@@ -1573,8 +1590,12 @@
            (send (nth 2 msg) (list 'reaper-drained reaper-self))
            (https-reaper-loop tcfg handler cfg hs-tmo reaper-self next early t)))
         ((and (pairp msg) (eq (car msg) 'stop))
-         (reaper-kill-all active (map-keys active))
-         (https-reaper-await-downs active (+ (sys-time-ns) 2000000000))
+         ;; Sockets first: an actor that waits for one wakes and wipes its keys, which nobody else knows.
+         ;; Only an actor still there after that, stuck in its handler, is killed.
+         (reaper-close-all active (map-keys active))
+         (let ((left (https-reaper-await-downs active (+ (sys-time-ns) 250000000))))
+           (reaper-kill-all left (map-keys left))
+           (https-reaper-await-downs left (+ (sys-time-ns) 2000000000)))
          (send (nth 1 msg) (list 'reaper-stopped reaper-self))
          'stopped)
         ((and (pairp msg) (or (eq (car msg) 'drained) (eq (car msg) 'accepting)))
