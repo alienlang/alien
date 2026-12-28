@@ -576,12 +576,17 @@
     (list (math-obj tgt dir) (tc/view-obj tgt dir)
           (tc/leaf-obj "ext/ml_mobile/text/ampk_ops_text_s.als" tgt dir (list "--allow-fp-simd"))))
 
+  ;; Constants that only the pinned reference blobs still read. No shipping header declares them.
+  (def- reference-defs () -> (list str)
+    (list "-DAMPK_WHISPER_MAX_SUPPRESS=128u" "-DAMPK_META_K_WHISPER_EOT=5u" "-DAMPK_META_K_WHISPER_PARAMS=16u"
+          "-DAMPK_WPG_START=0u"))
+
   ;; Isolate the two implementations so mutable state cannot leak between them.
   (def- arm ((cmd (list str)) (ld str) (node str) (dir str) (mode str) (ref bool)
              (bridge str) (shared (list str)) (leaves (list str)) (old (list str)))
     -> str (!io !exec !fs-ro)
     (let* ((out (cat dir "/" mode (if ref "-base" "-shipping"))) (input (cat dir "/requests"))
-           (legacy (if ref (c-objs cmd old (cat out "-reference") 0) nil))
+           (legacy (if ref (c-objs (append cmd (reference-defs)) old (cat out "-reference") 0) nil))
            (srcs (cons "ext/ml_mobile/ampk_ops_text.c"
                        (if ref nil (list "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_run.c"))))
            (objs (append legacy (append shared leaves))))
