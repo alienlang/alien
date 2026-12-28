@@ -1,36 +1,40 @@
-/* ext/audio_rt/native/adsp_swap_rack.c -- Thin C11 vtable boundary; Typed Alien-S leaves own the
- * hot-swap validation, state, blend, and telemetry (zero RT heap/locks). */
 #if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)
-#define ADSP_WIN32_INLINE_LEAVES 1 /* This shim's own leaves; a COFF object would replace them. */
+#define ADSP_WIN32_INLINE_LEAVES 1
 #endif
 #include "adsp_swap_rack.h"
 #if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
 #include <adsp_native_leaf_s.h>
 #include <adsp_native_core_leaf_s.h>
 #endif
-
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "adsp_swap_rack requires a little-endian target"
 #endif
 #include <stdlib.h>
 #include <string.h>
-
 #define ADSP_PAUSE_NS 50000000ull
 #define RACK_SLICE (uint8_t *)r, sizeof(*r)
-#define SLOT(f, o) ADSP_OFFSET(swap_slot, f, o)
-#define RACK(f, o) ADSP_OFFSET(swap_rack, f, o)
-
-_Static_assert(sizeof(struct adsp_swap_slot) == 192 && sizeof(struct adsp_swap_rack) == 496 && _Alignof(struct adsp_swap_rack) == 8 &&
-  SLOT(slab, 144) && SLOT(slab_cap_bytes, 156) && SLOT(slab_align, 160) && SLOT(sample_rate, 168) && SLOT(initialized, 184) &&
-  RACK(max_frames, 384) && RACK(ch_in, 388) && RACK(ch_out, 392) && RACK(xfade_buf, 400) && RACK(xfade_ptrs, 408) &&
-  RACK(active_idx, 416) && RACK(swap_state, 420) && RACK(gen, 424) && RACK(req_xfade_frames, 428) && RACK(ctrl_active_idx, 432) &&
-  RACK(standby_ready, 436) && RACK(failed, 440) && RACK(xfade_total, 444) && RACK(xfade_pos, 448) && RACK(prod_gate, 452) &&
-  RACK(swaps_completed, 456) && RACK(swap_errors, 464) && RACK(xfade_samples_rendered, 472) && RACK(process_calls, 480) &&
-  RACK(process_errors, 488) && ADSP_SWAP_IDLE == 0u && ADSP_SWAP_PENDING == 1u && ADSP_SWAP_CROSSFADING == 2u &&
+#if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
+#define PIN(c, a, n) ((c) == (a) && (a) == (n))
+#else
+#define PIN(c, a, n) ((c) == (n))
+#endif
+#define OFF(t, a, f, n) && PIN(offsetof(struct adsp_##t, f), a##_OFF_##f, n)
+#define SLOT(f, n) OFF(swap_slot, adspswapslot, f, n)
+#define RACK(f, n) OFF(swap_rack, adspswaprack, f, n)
+_Static_assert(PIN(sizeof(struct adsp_swap_slot), adspswapslot_SIZEOF, 192)
+  SLOT(vt, 0) SLOT(slab, 144) SLOT(slab_bytes, 152) SLOT(slab_cap_bytes, 156) SLOT(slab_align, 160)
+  SLOT(mlocked, 164) SLOT(sample_rate, 168) SLOT(max_frames, 172) SLOT(ch_in, 176) SLOT(ch_out, 180) SLOT(initialized, 184),
+  "swap_slot ABI mismatch");
+_Static_assert(PIN(sizeof(struct adsp_swap_rack), adspswaprack_SIZEOF, 496)
+  RACK(slots, 0) RACK(max_frames, 384) RACK(ch_in, 388) RACK(ch_out, 392) RACK(xfade_buf, 400)
+  RACK(xfade_ptrs, 408) RACK(active_idx, 416) RACK(swap_state, 420) RACK(gen, 424) RACK(req_xfade_frames, 428)
+  RACK(ctrl_active_idx, 432) RACK(standby_ready, 436) RACK(failed, 440) RACK(xfade_total, 444)
+  RACK(xfade_pos, 448) RACK(prod_gate, 452) RACK(swaps_completed, 456) RACK(swap_errors, 464)
+  RACK(xfade_samples_rendered, 472) RACK(process_calls, 480) RACK(process_errors, 488) &&
+  _Alignof(struct adsp_swap_rack) == 8 && ADSP_SWAP_IDLE == 0u && ADSP_SWAP_PENDING == 1u && ADSP_SWAP_CROSSFADING == 2u &&
   ADSP_SWAP_DONE == 3u && ADSP_SWAP_MAX_CHANNELS == 256u && ADSP_SWAP_MAX_XFADE_SECS == 10u &&
   ADSP_SWAP_MAX_XFADE_FRAMES == 16777216u && ADSP_OK == 0 && ADSP_ERR_ARG == -2 && ADSP_ERR_FULL == -3 &&
-  ADSP_ERR_RATE == -6 && ADSP_SWAP_ERR_TIMEOUT == -7, "struct adsp_swap_rack ABI layout/constant mismatch");
-
+  ADSP_ERR_RATE == -6 && ADSP_SWAP_ERR_TIMEOUT == -7, "swap rack ABI mismatch");
 static void adsp_swap_move_outs(float *const *outs, float *const *srcs, uint32_t ch_out, uint32_t frames) {
   if (!outs || frames == 0u) return;
   for (uint32_t c = 0u; c < ch_out; c++)

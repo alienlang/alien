@@ -4,39 +4,41 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { webcrypto } from "node:crypto";
-import { createAdspWorklet, detectVariant } from "../../ext/audio_rt/web/adsp_main.mjs";
-import { createAdspProcessorClass } from "../../ext/audio_rt/web/adsp_processor.mjs";
-import { makePortPair } from "./web_worklet_shim.mjs";
-if (!globalThis.crypto || !globalThis.crypto.subtle) globalThis.crypto = webcrypto;
+import { detectVariant, sha256Hex } from "../../ext/audio_rt/web/adsp_main.mjs";
+import { FakeCtx, loadBundle, makeWorklet, readJson, stereo } from "./web_worklet_shim.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const WEB_DIR = path.join(REPO_ROOT, "ext/audio_rt/web");
 const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8", ".wasm": "application/wasm" };
-const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const cfg = readJson(process.argv[2]);
 const isoHdrs = (iso, ct) => ({ "Cache-Control": "no-store", ...(ct ? { "Content-Type": ct } : {}), ...(iso ? { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp", "Cross-Origin-Resource-Policy": "same-origin" } : {}) });
-const listen = (fn) => new Promise((res, rej) => { const s = http.createServer(fn); s.on("error", rej); s.listen(0, "127.0.0.1", () => res({ server: s, port: s.address().port })); });
+async function listen(page, handle) {
+  const server = http.createServer(handle).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return { server, url: `http://127.0.0.1:${server.address().port}/${page}` };
+}
 
 function startBundleServer(spec, iso) {
   const html = fs.readFileSync(cfg.certHtmlPath, "utf8").replace("__ADSP_MODE__", JSON.stringify(iso ? "shared" : "unshared")), routes = new Map();
   for (const [k, e] of Object.entries(spec)) { routes.set(`/bundles/${k}.manifest.json`, e.manifest); routes.set(`/bundles/${k}.shared.wasm`, e.shared); routes.set(`/bundles/${k}.unshared.wasm`, e.unshared); }
-  return listen((req, res) => {
+  return listen("cert.html", (req, res) => {
     const u = (req.url || "/").split("?")[0];
     if (u === "/" || u === "/cert.html") { res.writeHead(200, isoHdrs(iso, MIME[".html"])); return res.end(html); }
     const fp = u.startsWith("/web/") ? path.join(WEB_DIR, path.basename(u)) : routes.get(u) || null;
     if (!fp || !fs.existsSync(fp)) { res.writeHead(404); return res.end("not found"); }
     res.writeHead(200, isoHdrs(iso, MIME[path.extname(fp)] || "application/octet-stream")); res.end(fs.readFileSync(fp));
-  }).then((s) => ({ ...s, url: `http://127.0.0.1:${s.port}/cert.html` }));
+  });
 }
 function startStudioServer(studioDir, iso) {
   const root = fs.realpathSync(studioDir);
-  return listen((req, res) => {
+  return listen("index.html", (req, res) => {
     const u = (req.url || "/").split("?")[0], rel = u === "/" ? "index.html" : u.replace(/^\/+/, "");
     if (!rel || rel.includes("..") || rel.includes("/") || rel.includes("\\")) { res.writeHead(400); return res.end("bad"); }
     const fp = path.join(root, rel); let st; try { st = fs.lstatSync(fp); } catch { res.writeHead(404); return res.end("not found"); }
     if (!st.isFile()) { res.writeHead(403); return res.end("forbidden"); }
     res.writeHead(200, isoHdrs(iso, MIME[path.extname(rel)])); setTimeout(() => res.end(fs.readFileSync(fp)), rel === "studio_app.mjs" ? 500 : 0); // Early clicks are lost.
-  }).then((s) => ({ ...s, url: `http://127.0.0.1:${s.port}/index.html` }));
+  });
 }
 
 async function runHeadlessContract(spec) {
@@ -46,49 +48,44 @@ async function runHeadlessContract(spec) {
     fs.copyFileSync(path.join(REPO_ROOT, "examples/audio_rt/studio/web/studio_app.mjs"), path.join(tmpDir, "studio_app.mjs"));
     if (cfg.studioCoreWasmPath) fs.copyFileSync(cfg.studioCoreWasmPath, path.join(tmpDir, "studio_core.wasm"));
     const studio = await import(pathToFileURL(path.join(tmpDir, "studio_app.mjs")).href);
-    let nextPort = null;
-    const ProcCls = createAdspProcessorClass(class { constructor() { this.port = nextPort; } }, () => 48000, () => 0);
-    const fakeCtx = { renderQuantumSize: 128, createGain: () => ({ connect() {}, disconnect() {} }) };
     const pump = () => new Promise((r) => setTimeout(r, 0));
-    const xn = Float32Array.from(cfg.eqNoise), n = xn.length, variants = {};
-    const loadB = (k) => [JSON.parse(fs.readFileSync(spec[k].manifest, "utf8")), new Uint8Array(fs.readFileSync(spec[k].shared)), new Uint8Array(fs.readFileSync(spec[k].unshared))];
+    const xn = Float32Array.from(cfg.eqNoise), variants = {}, ctx = new FakeCtx();
+    const [gain, gain64, biquad, synth] = ["gain_mix", "gain_mix_64", "biquad8", "synth64"].map((key) => loadBundle(spec[key]));
     for (const fv of ["shared", "unshared"]) {
       const procNames = [];
-      const makeNode = (_c, name, opts) => {
+      const options = { crossOriginIsolated: fv === "shared", forceVariant: fv, createWorkletNode(c, name, opts) {
         procNames.push(name);
-        const [mp, pp] = makePortPair(); nextPort = pp;
-        const proc = new ProcCls({ processorOptions: opts.processorOptions }); nextPort = null;
-        return { port: mp, proc, connect() {}, disconnect() {}, addEventListener() {} };
-      };
-      const mkW = (k, ex = {}) => { const [m, s, u] = loadB(k); return createAdspWorklet(fakeCtx, m, { wasmShared: s, wasmUnshared: u }, { crossOriginIsolated: fv === "shared", forceVariant: fv, createWorkletNode: makeNode, ...ex }); };
-      const [, gmS, gmU] = loadB("gain_mix"), picked = detectVariant(gmS, gmU, { crossOriginIsolated: fv === "shared", forceVariant: fv });
-      const gmH = await mkW("gain_mix", { setupParams: [{ id: 0, value: 0.5 }, { id: 1, value: 0.25 }] });
-      const gmHasIn = Boolean(gmH.inputGains?.[0]), out0 = [new Float32Array(128), new Float32Array(128)];
-      gmH.node.proc.process([[new Float32Array(128).fill(0.5), new Float32Array(128).fill(0.5)]], [out0]);
+        return c.createWorkletNode(name, opts);
+      } };
+      const mkW = (bundle, extra) => makeWorklet(ctx, bundle, { ...options, ...extra });
+      const picked = detectVariant(gain.wasmShared, gain.wasmUnshared, options);
+      const gmH = await mkW(gain, { setupParams: [{ id: 0, value: 0.5 }, { id: 1, value: 0.25 }] });
+      const gmHasIn = Boolean(gmH.inputGains?.[0]), out0 = stereo();
+      gmH.node.processor.process([stereo(0.5)], [out0]);
       const gmOut = [out0[0][0], out0[1][0]]; await gmH.retire();
-      const bqH = await mkW("biquad8");
+      const bqH = await mkW(biquad);
       const brc = studio.sendBankUpdate(bqH, 0, studio.buildEqBank(48000, new Float32Array([3, 2, 1, 0, -1, 1, 2, 3])));
-      bqH.node.proc.process([[new Float32Array(128).fill(0.1), new Float32Array(128).fill(0.1)]], [[new Float32Array(128), new Float32Array(128)]]);
+      bqH.node.processor.process([stereo(0.1)], [stereo()]);
       await bqH.retire();
-      const runEq = async (h, x) => { const y = new Float32Array(x.length); for (let o = 0; o < x.length; o += 128) { const xi = x.subarray(o, o + 128), out = [new Float32Array(128), new Float32Array(128)]; h.node.proc.process([[xi, xi]], [out]); y.set(out[0], o); await pump(); } return y; };
-      const eqH = await mkW("biquad8", studio.studioBundleOptions("biquad8", loadB("biquad8")[0], 48000, "hall", new Float32Array(8)));
+      const runEq = async (h, x) => { const y = new Float32Array(x.length); for (let o = 0; o < x.length; o += 128) { const xi = x.subarray(o, o + 128), out = stereo(); h.node.processor.process([[xi, xi]], [out]); y.set(out[0], o); await pump(); } return y; };
+      const eqH = await mkW(biquad, studio.studioBundleOptions("biquad8", biquad.manifest, 48000, "hall", new Float32Array(8)));
       const yFlat = Array.from(await runEq(eqH, xn));
       const eqBank = Array.from(studio.buildEqBank(48000, new Float32Array([6, -6, 3, -3, 6, -6, 3, -3])));
       const eqAdm = Array.from({ length: 8 }, (_, s) => Boolean(studio.biquadSectionAdmissible(eqBank.slice(s * 5, s * 5 + 5))));
       const eqRc = studio.sendBankUpdate(eqH, 0, Float32Array.from(eqBank));
       await runEq(eqH, new Float32Array(2048));
       const yEq = Array.from(await runEq(eqH, xn)); await eqH.retire();
-      const synH = await mkW("synth64");
+      const synH = await mkW(synth);
       const prc = studio.sendParamEvents(synH, [{ target: 0, value: 261.63 / 48000, offset: 0 }, { target: 64, value: 0.8, offset: 0 }]);
-      synH.node.proc.process([], [[new Float32Array(128), new Float32Array(128)]]); await synH.retire();
-      const synB = await mkW("synth64", studio.studioBundleOptions("synth64", loadB("synth64")[0], 48000));
-      const peakOf = async (h, q) => { let pk = 0; for (let k = 0; k < q; k++) { const o = [new Float32Array(128), new Float32Array(128)]; h.node.proc.process([], [o]); for (let i = 0; i < 128; i++) pk = Math.max(pk, Math.abs(o[0][i]), Math.abs(o[1][i])); await pump(); } return pk; };
+      synH.node.processor.process([], [stereo()]); await synH.retire();
+      const synB = await mkW(synth, studio.studioBundleOptions("synth64", synth.manifest, 48000));
+      const peakOf = async (h, q) => { let pk = 0; for (let k = 0; k < q; k++) { const o = stereo(); h.node.processor.process([], [o]); for (let i = 0; i < 128; i++) pk = Math.max(pk, Math.abs(o[0][i]), Math.abs(o[1][i])); await pump(); } return pk; };
       const pkBoot = await peakOf(synB, 32);
       studio.sendParamEvents(synB, [{ target: 5, value: 440 / 48000, offset: 0 }, { target: 69, value: 0.8, offset: 0 }]);
       const pkNote = await peakOf(synB, 32); await synB.retire();
-      const [m64, s64, u64] = loadB("gain_mix_64");
+      const { manifest: m64, wasmShared: s64, wasmUnshared: u64 } = gain64;
       let rej64 = false, rej64Msg = "";
-      try { await createAdspWorklet(fakeCtx, m64, { wasmShared: s64, wasmUnshared: u64 }, { crossOriginIsolated: fv === "shared", forceVariant: fv, createWorkletNode: makeNode }); }
+      try { await mkW(gain64); }
       catch (e) { rej64 = true; rej64Msg = String(e?.message || e); }
       variants[fv] = { procNames, picked: picked?.variant || "", gmHasIn, gmOut, brc, yFlat, eqBank, eqAdm, eqRc, yEq, prc, pkBoot, pkNote, rej64, rej64Msg, fix64: [m64?.max_frames ?? null, Array.from(s64.slice(0, 4)), Array.from(u64.slice(0, 4))] };
     }
@@ -160,18 +157,17 @@ async function runChromeCdp(chromeBin, urls, studioUrls) {
 const servers = [], urls = [], studioUrls = [];
 let spec = null, srvIso = null, srvStd = null, stuIso = null, stuStd = null;
 try {
-  if (cfg.specPath) { spec = JSON.parse(fs.readFileSync(cfg.specPath, "utf8")); [srvIso, srvStd] = await Promise.all([startBundleServer(spec, true), startBundleServer(spec, false)]); servers.push(srvIso.server, srvStd.server); urls.push(srvIso.url, srvStd.url); }
+  if (cfg.specPath) { spec = readJson(cfg.specPath); [srvIso, srvStd] = await Promise.all([startBundleServer(spec, true), startBundleServer(spec, false)]); servers.push(srvIso.server, srvStd.server); urls.push(srvIso.url, srvStd.url); }
   if (cfg.studioDir) { [stuIso, stuStd] = await Promise.all([startStudioServer(cfg.studioDir, true), startStudioServer(cfg.studioDir, false)]); servers.push(stuIso.server, stuStd.server); studioUrls.push({ mode: "unshared", url: stuStd.url }, { mode: "shared", url: stuIso.url }); }
   if (cfg.selfCheck) {
     const out = {};
     if (srvIso && srvStd) {
-      const [r1, r2, rw] = await Promise.all([fetch(srvIso.url), fetch(srvStd.url), fetch(`http://127.0.0.1:${srvIso.port}/web/adsp_processor.mjs`)]);
+      const [r1, r2, rw] = await Promise.all([fetch(srvIso.url), fetch(srvStd.url), fetch(new URL("/web/adsp_processor.mjs", srvIso.url))]);
       out.bundle = { isoCoop: r1.headers.get("cross-origin-opener-policy") || "", isoCoep: r1.headers.get("cross-origin-embedder-policy") || "", stdCoop: r2.headers.get("cross-origin-opener-policy") || "", webOk: rw.ok, htmlIso: await r1.text(), contract: await runHeadlessContract(spec) };
     }
     if (stuStd && stuIso) {
-      const shaHex = async (u8) => Array.from(new Uint8Array(await webcrypto.subtle.digest("SHA-256", u8)), (x) => x.toString(16).padStart(2, "0")).join("");
-      const [rH, rI, rM] = await Promise.all([fetch(stuStd.url), fetch(stuIso.url), fetch(`http://127.0.0.1:${stuStd.port}/studio_manifest.json`)]);
-      const checks = await Promise.all((cfg.studioFetchList || []).map(async (f) => { const r = await fetch(`http://127.0.0.1:${stuStd.port}/${f}`), b = new Uint8Array(await r.arrayBuffer()); return [r.ok, Array.from(b.slice(0, 4)), await shaHex(b)]; }));
+      const [rH, rI, rM] = await Promise.all([fetch(stuStd.url), fetch(stuIso.url), fetch(new URL("/studio_manifest.json", stuStd.url))]);
+      const checks = await Promise.all((cfg.studioFetchList || []).map(async (f) => { const r = await fetch(new URL(`./${f}`, stuStd.url)), b = new Uint8Array(await r.arrayBuffer()); return [r.ok, Array.from(b.slice(0, 4)), await sha256Hex(b)]; }));
       out.studio = { htmlOk: rH.ok, html: await rH.text(), manifestOk: rM.ok, manifestText: await rM.text(), isoCoop: rI.headers.get("cross-origin-opener-policy") || "", isoCoep: rI.headers.get("cross-origin-embedder-policy") || "", checks };
     }
     process.stdout.write(JSON.stringify(out) + "\n");

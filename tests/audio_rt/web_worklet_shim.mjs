@@ -8,12 +8,20 @@ import { createAdspWorklet } from "../../ext/audio_rt/web/adsp_main.mjs";
 
 if (!globalThis.crypto || !globalThis.crypto.subtle) globalThis.crypto = webcrypto;
 const engine = typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`;
-const loadB = (e) => ({ manifest: JSON.parse(fs.readFileSync(e.manifest, "utf8")), wasmUnshared: new Uint8Array(fs.readFileSync(e.unshared)), wasmShared: new Uint8Array(fs.readFileSync(e.shared)) });
+export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+export const loadBundle = ({ manifest, unshared, shared }) =>
+  ({ manifest: readJson(manifest), wasmUnshared: new Uint8Array(fs.readFileSync(unshared)), wasmShared: new Uint8Array(fs.readFileSync(shared)) });
+const makeNode = (ctx, name, opts) => ctx.createWorkletNode(name, opts);
+export const makeWorklet = (ctx, { manifest, ...artifacts }, options) =>
+  createAdspWorklet(ctx, manifest, artifacts, { createWorkletNode: makeNode, ...options });
 const flushMt = async (n = 10) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
 const catchStr = async (fn) => { try { await fn(); return ""; } catch (e) { return String(e); } };
 const f32a = (n, v = 0) => new Float32Array(n).fill(v);
+export const stereo = (value) => [f32a(128, value), f32a(128, value)];
+const unshared = { forceVariant: "unshared" };
+const shared = { crossOriginIsolated: true, forceVariant: "shared" };
 
-export function makePortPair() {
+function makePortPair() {
   let closed = false;
   const mk = (other) => {
     const q = []; let hd = 0, h = null, sch = false;
@@ -45,20 +53,18 @@ class FakeNode {
   _addIn(s, oi, ii) { this.incoming.set(ii, { src: s, outIdx: oi }); } _remIn(s, ii) { if (this.incoming.get(ii)?.src === s) this.incoming.delete(ii); }
 }
 
-class FakeCtx {
+export class FakeCtx {
   constructor(sr = 48000, rq = 128, log = null) { this.sampleRate = sr; this.renderQuantumSize = rq; this.currentFrame = 0; this.state = "running"; this.lastCreatedNode = null; this._log = log; }
   createGain() { return new FakeNode("gain", this._log); }
   createChannelSplitter(n) { const x = new FakeNode("splitter", this._log); x.n = n; return x; }
   createChannelMerger(n) { const x = new FakeNode("merger", this._log); x.n = n; return x; }
   createMediaStreamSource(st) { const x = new FakeNode("media", this._log); x.stream = st; x.track = st.tracks[0]; return x; }
   createConstantSource() { const x = new FakeNode("const", this._log); x.offset = { value: 1 }; x.started = x.stopped = false; x.start = () => { x.started = true; this._log?.push("const.start"); }; x.stop = () => { x.stopped = true; this._log?.push("const.stop"); }; return x; }
-  createWorkletNode(_n, opts, { rejectModuleClone = false, throwOther = null, deferDispose = null, dropDispose = false } = {}) {
-    if (throwOther) throw throwOther;
+  createWorkletNode(_n, opts, { rejectModuleClone = false, deferDispose = null, dropDispose = false } = {}) {
     if (rejectModuleClone && opts.processorOptions?.wasmModule) { const e = new Error("cannot clone WebAssembly.Module"); e.name = "DataCloneError"; throw e; }
     const [mp, wp] = makePortPair(), ProcCls = createAdspProcessorClass(class { constructor() { this.port = wp; } }, () => this.sampleRate, () => this.currentFrame), proc = new ProcCls(opts);
     if (dropDispose || deferDispose) { const orig = wp.onmessage; wp.onmessage = (ev) => ev.data?.type === "dispose" ? (deferDispose && (deferDispose.release = () => orig(ev))) : orig(ev); }
-    const node = new FakeNode("worklet", this._log);
-    Object.assign(node, { port: mp, opts, processor: proc, incomingByBus: new Map() });
+    const node = Object.assign(new FakeNode("worklet", this._log), { port: mp, opts, processor: proc, incomingByBus: new Map() });
     node._addIn = (s, oi, ii) => { if (!node.incomingByBus.has(ii)) node.incomingByBus.set(ii, []); node.incomingByBus.get(ii).push({ src: s, outIdx: oi }); };
     node._remIn = (s, ii) => { const a = node.incomingByBus.get(ii); if (a) node.incomingByBus.set(ii, a.filter((e) => e.src !== s)); };
     return (this.lastCreatedNode = node);
@@ -76,32 +82,31 @@ const natPush = (ex, man, evs) => { const dv = new DataView(ex.memory.buffer), m
 const hydrateB = (b) => b.map((e) => e === null ? null : { ...e, value: e.value === "__NAN__" ? Number.NaN : e.value === "__BIGINT__" ? 1n : e.value });
 
 async function runFunctional(spec, cases) {
-  const [bGain, bGainR7, bGain64, bBiq, bWhole, bSynth, bTwoBus, bDuplex] = ["gain_mix", "gain_mix_r7", "gain_mix_64", "biquad8", "whole_bank", "synth64", "two_bus", "duplex"].map((k) => loadB(spec[k]));
-  const mkN = (c, n, o) => c.createWorkletNode(n, o);
-  const mkW = (ctx, b, ex = {}) => createAdspWorklet(ctx, b.manifest, { wasmShared: b.wasmShared, wasmUnshared: b.wasmUnshared }, { createWorkletNode: mkN, ...ex });
+  const [bGain, bGainR7, bGain64, bBiq, bWhole, bSynth, bTwoBus, bDuplex] = ["gain_mix", "gain_mix_r7", "gain_mix_64", "biquad8", "whole_bank", "synth64", "two_bus", "duplex"].map((k) => loadBundle(spec[k]));
 
   // 1. Startup fail-closed
   const ctx1 = new FakeCtx(), tampered = bGain.wasmUnshared.slice(); tampered[tampered.length - 1] ^= 1;
-  const errSha = await catchStr(() => createAdspWorklet(ctx1, bGain.manifest, { wasmUnshared: tampered }, { forceVariant: "unshared", createWorkletNode: mkN }));
-  const mutBuf = bGain.wasmUnshared.slice(), pMut = createAdspWorklet(ctx1, bGain.manifest, { wasmUnshared: mutBuf }, { forceVariant: "unshared", createWorkletNode: (c, n, o) => c.createWorkletNode(n, o, { rejectModuleClone: true }) });
-  mutBuf.fill(0); const hMut = await pMut, mutVar = hMut.variant; await hMut.retire();
+  const errSha = await catchStr(() => makeWorklet(ctx1, { manifest: bGain.manifest, wasmUnshared: tampered }, unshared));
+  const mutBundle = { ...bGain, wasmUnshared: bGain.wasmUnshared.slice() };
+  const pMut = makeWorklet(ctx1, mutBundle, { ...unshared, createWorkletNode: (c, n, o) => c.createWorkletNode(n, o, { rejectModuleClone: true }) });
+  mutBundle.wasmUnshared.fill(0); const hMut = await pMut, mutVar = hMut.variant; await hMut.retire();
   const badMan = structuredClone(bGain.manifest); badMan.artifacts.wasm_unshared.sha256 = bGainR7.manifest.artifacts.wasm_unshared.sha256;
-  const errLayout = await catchStr(() => createAdspWorklet(ctx1, badMan, { wasmUnshared: bGainR7.wasmUnshared }, { forceVariant: "unshared", createWorkletNode: mkN }));
+  const errLayout = await catchStr(() => makeWorklet(ctx1, { ...bGainR7, manifest: badMan }, unshared));
   const failPortClosed = ctx1.lastCreatedNode.port.isClosed, mutErrs = [];
   for (const fn of [(m) => { m.wasm_offsets.io_in[0] += 4; }, (m) => { m.wasm_offsets.table_stage[0] += 4; m.tables[0].stage_offset += 4; }, (m) => { m.wasm_offsets.bank_stage[0] += 8; }, (m) => { m.wasm_offsets.ring = m.wasm_offsets.io_in[0]; }, (m) => { m.header_offsets.prod = 132; }]) {
     const mb = structuredClone(bWhole.manifest); fn(mb);
-    mutErrs.push(await catchStr(() => createAdspWorklet(ctx1, mb, { wasmUnshared: bWhole.wasmUnshared }, { forceVariant: "unshared", createWorkletNode: mkN })));
+    mutErrs.push(await catchStr(() => makeWorklet(ctx1, { ...bWhole, manifest: mb }, unshared)));
   }
-  const errQ64 = await catchStr(() => mkW(ctx1, bGain64, { forceVariant: "unshared", renderQuantumSize: 64 }));
-  const [mp0, wp0] = makePortPair(), P0 = createAdspProcessorClass(class { constructor() { this.port = wp0; } }, () => 12345, () => 0);
-  const bp0 = new P0({ processorOptions: { manifest: bGain.manifest, variant: "unshared", wasmBytes: bGain.wasmUnshared, renderQuantumSize: 128 } }), sOut = [[f32a(128, 9), f32a(128, 9)]];
-  const badSr = [bp0.process([], sOut, {}), sOut[0][0][0]]; mp0.close();
+  const errQ64 = await catchStr(() => makeWorklet(ctx1, bGain64, { ...unshared, renderQuantumSize: 64 }));
+  const badRateOpts = { manifest: bGain.manifest, variant: "unshared", wasmBytes: bGain.wasmUnshared, renderQuantumSize: 128 };
+  const badRateNode = new FakeCtx(12345).createWorkletNode("", { processorOptions: badRateOpts });
+  const sOut = [stereo(9)], badSr = [badRateNode.processor.process([], sOut, {}), sOut[0][0][0]]; badRateNode.port.close();
   let otherCalls = 0;
-  const errOther = await catchStr(() => mkW(ctx1, bGain, { forceVariant: "unshared", createWorkletNode: (c, n, o) => { otherCalls++; const e = new Error("NotSupported"); e.name = "NotSupportedError"; return c.createWorkletNode(n, o, { throwOther: e }); } }));
+  const errOther = await catchStr(() => makeWorklet(ctx1, bGain, { ...unshared, createWorkletNode: () => { otherCalls++; const e = new Error("NotSupported"); e.name = "NotSupportedError"; throw e; } }));
   const g1 = { errSha, mutVar, errLayout, failPortClosed, mutErrs, errQ64, badSr, otherCalls, errOther };
 
   // 2. _applySetup & 3. Synth64 / Two-bus
-  const ctx2 = new FakeCtx(), hGood = await mkW(ctx2, bWhole, { forceVariant: "unshared", setupTables: [{ id: 0, values: f32a(16, 0.5) }], setupBanks: [{ id: 0, coeffs: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0] }] });
+  const ctx2 = new FakeCtx(), hGood = await makeWorklet(ctx2, bWhole, { ...unshared, setupTables: [{ id: 0, values: f32a(16, 0.5) }], setupBanks: [{ id: 0, coeffs: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0] }] });
   const goodVar = hGood.variant; await hGood.retire();
   const [mp2, wp2] = makePortPair(), msgs2 = []; mp2.onmessage = (ev) => msgs2.push(ev.data);
   const P2 = createAdspProcessorClass(class { constructor() { this.port = wp2; } }, () => 48000, () => 0);
@@ -110,44 +115,44 @@ async function runFunctional(spec, cases) {
   new P2({ processorOptions: { manifest: bGain.manifest, variant: "unshared", wasmBytes: bGain.wasmUnshared, renderQuantumSize: 128, setupParams: [{ id: 4294967296, value: 0.25 }] } });
   await flushMt(); const aliasMsgs = msgs2.map((x) => [x.type, x.code || ""]); mp2.close();
   const g2 = { goodVar, overTbl, aliasMsgs };
-  const ctx3 = new FakeCtx(), hSyn = await mkW(ctx3, bSynth, { crossOriginIsolated: true });
+  const ctx3 = new FakeCtx(), hSyn = await makeWorklet(ctx3, bSynth, { crossOriginIsolated: true });
   const synIn = [hSyn.node.opts.numberOfInputs, "channelCount" in hSyn.node.opts, hSyn.inputGains.length];
-  const sOut3 = [[f32a(128), f32a(128)]]; hSyn.node.processor.process([], sOut3, {});
+  const sOut3 = [stereo()]; hSyn.node.processor.process([], sOut3, {});
   const synOut = Array.from(sOut3[0][0]); await hSyn.retire();
-  const h2b = await mkW(ctx3, bTwoBus, { forceVariant: "unshared" }), twoCh = [h2b.inputGains[0].channelCount, h2b.inputGains[1].channelCount];
+  const h2b = await makeWorklet(ctx3, bTwoBus, unshared), twoCh = [h2b.inputGains[0].channelCount, h2b.inputGains[1].channelCount];
   const out2 = [[f32a(128)], Array.from({ length: 6 }, () => f32a(128))];
   h2b.node.processor.process([[f32a(128, 1)], Array.from({ length: 6 }, (_, c) => f32a(128, c + 2))], out2, {});
   const twoVals = [out2[0][0][0], ...out2[1].map((a) => a[0])]; await h2b.retire();
-  const errBus = await catchStr(() => mkW(ctx3, bTwoBus, { forceVariant: "unshared", busLayout: { inputs: [{ kind: "audio", width: 7 }], outputs: [{ kind: "audio", width: 7 }] } }));
+  const errBus = await catchStr(() => makeWorklet(ctx3, bTwoBus, { ...unshared, busLayout: { inputs: [{ kind: "audio", width: 7 }], outputs: [{ kind: "audio", width: 7 }] } }));
   const g3 = { synIn, synOut, twoCh, twoVals, errBus };
 
   // 4. SharedRingProducer vs Wasm differential conformance (batches authored in Pure Alien!)
-  const ctx4 = new FakeCtx(), hJs = await mkW(ctx4, bBiq, { crossOriginIsolated: true, forceVariant: "shared" });
+  const ctx4 = new FakeCtx(), hJs = await makeWorklet(ctx4, bBiq, shared);
   const exNat = new WebAssembly.Instance(new WebAssembly.Module(bBiq.wasmUnshared)).exports, natBiqInit = exNat.init(48000);
   const diffBiq = cases.biqBatches.map((b) => { const hb = hydrateB(b); return [hJs.producer.pushBatch(hb), natPush(exNat, bBiq.manifest, hb)]; });
   const rOff = bBiq.manifest.wasm_offsets.ring, snap0 = new Uint8Array(hJs.node.processor._memBuf.slice(rOff, rOff + 192));
   const rcNull = hJs.producer.pushBatch(hydrateB(cases.nullBatch)), rcBig = hJs.producer.pushBatch(hydrateB(cases.bigBatch));
   const snap1 = new Uint8Array(hJs.node.processor._memBuf.slice(rOff, rOff + 192));
   const slabSnaps = [Array.from(snap0), Array.from(snap1)]; await hJs.retire();
-  const hW = await mkW(ctx4, bWhole, { crossOriginIsolated: true, forceVariant: "shared" });
+  const hW = await makeWorklet(ctx4, bWhole, shared);
   const exW = new WebAssembly.Instance(new WebAssembly.Module(bWhole.wasmUnshared)).exports, natWInit = exW.init(48000);
   const oneS = hydrateB(cases.wholeOne), fullW = hydrateB(cases.wholeFull);
   const wholePart = [hW.producer.pushBatch(oneS), natPush(exW, bWhole.manifest, oneS)], wholeFull = [hW.producer.pushBatch(fullW), natPush(exW, bWhole.manifest, fullW)];
   const wOut = [[f32a(128)]]; hW.node.processor.process([[f32a(128, 1)]], wOut, {}); const wholeVal = wOut[0][0][0]; await hW.retire();
-  const hg = await mkW(ctx4, bGain, { crossOriginIsolated: true, forceVariant: "shared" }), exG = new WebAssembly.Instance(new WebAssembly.Module(bGain.wasmUnshared)).exports; exG.init(48000);
+  const hg = await makeWorklet(ctx4, bGain, shared), exG = new WebAssembly.Instance(new WebAssembly.Module(bGain.wasmUnshared)).exports; exG.init(48000);
   const pg3 = hydrateB(cases.pg3), pg1 = hydrateB(cases.pg1);
   const diffPg3 = [hg.producer.pushBatch(pg3), natPush(exG, bGain.manifest, pg3)], diffPg1 = [hg.producer.pushBatch(pg1), natPush(exG, bGain.manifest, pg1)];
-  const gOut = [[f32a(128), f32a(128)]]; hg.node.processor.process([[f32a(128, 1), f32a(128, 1)]], gOut, {});
+  const gOut = [stereo()]; hg.node.processor.process([stereo(1)], gOut, {});
   const pgVals = [gOut[0][0][2], gOut[0][1][2]]; hg.producer.stop(); const stopPos = hg.producer.position(); await hg.retire();
   const g4 = { natBiqInit, diffBiq, rcNull, rcBig, slabSnaps, natWInit, wholePart, wholeFull, wholeVal, diffPg3, diffPg1, pgVals, stopPos };
 
   // 5. Unshared single-grant & 6. Retirement
   const errNan = await catchStr(() => new UnsharedGrantProducer({}, bGain.manifest, { maxQueuedUnits: NaN })), errInf = await catchStr(() => new UnsharedGrantProducer({}, bGain.manifest, { maxQueuedUnits: Infinity }));
-  const ctx5 = new FakeCtx(), hu = await mkW(ctx5, bGain, { forceVariant: "unshared", maxQueuedUnits: 2 }); await flushMt();
+  const ctx5 = new FakeCtx(), hu = await makeWorklet(ctx5, bGain, { ...unshared, maxQueuedUnits: 2 }); await flushMt();
   const initG = [hu.producer.grantsReceived, hu.producer.hasGrant], rcPgEnq = hu.producer.enqueueUnit(hydrateB(cases.unshPg)); await flushMt();
   const lead200 = [hu.node.processor._lead, hu.producer.grantsReceived], origP = hu.node.processor._ex.process;
   hu.node.processor._ex = { ...hu.node.processor._ex, process: () => -2 };
-  const in1 = [[f32a(128, 1), f32a(128, 1)]], out1 = [[f32a(128, 9), f32a(128, 9)]]; hu.node.processor.process(in1, out1, {});
+  const in1 = [stereo(1)], out1 = [stereo(9)]; hu.node.processor.process(in1, out1, {});
   const kernRej = [hu.node.processor.kernelErrors, hu.node.processor._lead, out1[0][0][0]]; hu.node.processor._ex = { ...hu.node.processor._ex, process: origP };
   const rcEnq2 = hu.producer.enqueueUnit([{ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, offset: 0, group: 0, value: 0.75 }]); await flushMt();
   const raisedSt = hu.node.processor.raisedStamps; hu.node.processor.process(in1, out1, {}); hu.node.processor.process(in1, out1, {});
@@ -167,29 +172,29 @@ async function runFunctional(spec, cases) {
   const grantDepleted = hu.producer.hasGrant, gBeforeDrain = hu.producer.grantsReceived, u3 = hydrateB(cases.unshU3);
   const qRcs = [hu.producer.enqueueUnit(u3), hu.producer.enqueueUnit(u3), hu.producer.enqueueUnit(u3), hu.producer.droppedUnits];
   hu.node.processor.process(in1, out1, {}); await flushMt(); const drainGrants = [gBeforeDrain, hu.producer.grantsReceived]; await hu.retire();
-  const huMax = await mkW(ctx5, bGain, { forceVariant: "unshared" }); await flushMt();
+  const huMax = await makeWorklet(ctx5, bGain, unshared); await flushMt();
   const opM = huMax.node.processor._ex.ring_push_n; let okMaxCalls = 0;
   huMax.node.processor._ex = { ...huMax.node.processor._ex, ring_push_n: (n) => { okMaxCalls++; return opM(n); } };
   huMax.node.port.postMessage({ type: "answer", events: hydrateB(cases.okMaxRel) }); await flushMt();
   const okMax = [okMaxCalls, huMax.node.processor._lead]; await huMax.retire();
   const g5 = { maxRelOffset: MAX_REL_OFFSET, badRegrantNoMut, badPushCalls, okMax, errNan, errInf, initG, rcPgEnq, lead200, kernRej, rcEnq2, raisedSt, unshVals, badRegrants, pushFailLead, wrapVals, grantDepleted, qRcs, drainGrants };
 
-  const ctx6 = new FakeCtx(), hr = await mkW(ctx6, bGain, { forceVariant: "unshared" }), pr = hr.node.processor, out6 = [[f32a(128), f32a(128)]];
-  pr.process([[f32a(128, 0.5), f32a(128, 0.5)]], out6, {}); ctx6.currentFrame += 128; const snapR = new Uint8Array(pr._memBuf.slice(0));
+  const ctx6 = new FakeCtx(), hr = await makeWorklet(ctx6, bGain, unshared), pr = hr.node.processor, out6 = [stereo()];
+  pr.process([stereo(0.5)], out6, {}); ctx6.currentFrame += 128; const snapR = new Uint8Array(pr._memBuf.slice(0));
   setTimeout(() => { ctx6.currentFrame += 128; }, 2);
   const [r1, r2] = await Promise.all([hr.retire({ runProbe: true, probeIntervalMs: 10 }), hr.retire({ runProbe: true, probeIntervalMs: 10 })]);
   const postAck = [pr.process([], out6, {}), pr.postDisposeProcessCalls];
   const memR = new Uint8Array(pr._memBuf), slabZeroDiff = snapR.every((v, i) => v === memR[i]);
-  const hSusp = await mkW(ctx6, bGain, { forceVariant: "unshared" }), rSusp = await hSusp.retire({ runProbe: true, probeIntervalMs: 5 });
-  const hInv = await mkW(ctx6, bGain, { forceVariant: "unshared" }), invP = hInv.node.processor, invSnap = new Uint8Array(invP._memBuf.slice(0));
+  const hSusp = await makeWorklet(ctx6, bGain, unshared), rSusp = await hSusp.retire({ runProbe: true, probeIntervalMs: 5 });
+  const hInv = await makeWorklet(ctx6, bGain, unshared), invP = hInv.node.processor, invSnap = new Uint8Array(invP._memBuf.slice(0));
   setTimeout(() => { invP.process([], out6, {}); }, 2); const rInv = await hInv.retire({ runProbe: true, probeIntervalMs: 12 });
   const invMem = new Uint8Array(invP._memBuf), invSlabUnch = invSnap.every((v, i) => v === invMem[i]);
-  const hDrop = await mkW(ctx6, bGain, { forceVariant: "unshared", createWorkletNode: (c, n, o) => c.createWorkletNode(n, o, { dropDispose: true }) }), rDrop = await hDrop.retire({ timeoutMs: 25 });
+  const hDrop = await makeWorklet(ctx6, bGain, { ...unshared, createWorkletNode: (c, n, o) => c.createWorkletNode(n, o, { dropDispose: true }) }), rDrop = await hDrop.retire({ timeoutMs: 25 });
   const g6 = { sfSame: r1 === r2, sf: [r1.ok, r1.acked, r1.probe.status], postAck, slabZeroDiff, susp: [rSusp.ok, rSusp.probe.status], inv: [rInv.ok, rInv.probe.status, invP.kernelCalls, invSlabUnch], drop: [rDrop.ok, hDrop.retainedOnTimeout, hDrop.node !== null] };
 
   // 7. Section 8.5 Capture-Generation Controller
   const log = [], ctx7 = new FakeCtx(48000, 128, log); let genExh = 0;
-  const mkDup = (ex = {}) => mkW(ctx7, bDuplex, { forceVariant: "unshared", createMediaStream: (t) => ({ tracks: [t] }), onGenerationExhausted: () => { genExh++; }, createWorkletNode: (c, n, o) => c.createWorkletNode(n, o, ex.nodeOpts || {}), ...ex });
+  const mkDup = (ex = {}) => makeWorklet(ctx7, bDuplex, { ...unshared, createMediaStream: (t) => ({ tracks: [t] }), onGenerationExhausted: () => { genExh++; }, createWorkletNode: (c, n, o) => c.createWorkletNode(n, o, ex.nodeOpts || {}), ...ex });
   const runDup = (nd, cm = null, fv = 0.5) => { const o = [[f32a(128)], [f32a(128)]]; nd.processor.process([renderCap(cm ?? (nd.incomingByBus.get(0) || []).map((e) => e.src), 1, 128), [f32a(128, fv)]], o, {}); return { spk: o[0][0], val: o[1][0] }; };
   const h0 = await mkDup(); log.length = 0; h0.captureController.attach(new FakeTrack(0, {}, log));
   const logStart = [...log];
@@ -229,10 +234,9 @@ async function runFunctional(spec, cases) {
 }
 
 async function runGc(spec, variant, quanta, inject) {
-  const b = loadB(spec.gain_mix), ctx = new FakeCtx();
-  const h = await createAdspWorklet(ctx, b.manifest, { wasmShared: b.wasmShared, wasmUnshared: b.wasmUnshared }, { crossOriginIsolated: variant === "shared", forceVariant: variant, createWorkletNode: (c, n, o) => c.createWorkletNode(n, o) });
+  const h = await makeWorklet(new FakeCtx(), loadBundle(spec.gain_mix), { crossOriginIsolated: variant === "shared", forceVariant: variant });
   await flushMt();
-  const proc = h.node.processor, ins = [[f32a(128, 0.5), f32a(128, -0.25)]], outs = [[f32a(128), f32a(128)]], p = {};
+  const proc = h.node.processor, ins = [[f32a(128, 0.5), f32a(128, -0.25)]], outs = [stereo()], p = {};
   for (let i = 0; i < 5000; i++) proc.process(ins, outs, p);
   let sink = null; for (let i = 0; i < 40000; i++) sink = new Float32Array(64);
   const sinkLen = sink?.length ?? null; sink = null;
@@ -244,7 +248,7 @@ async function runGc(spec, variant, quanta, inject) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [, , mode, specPath, arg4, arg5] = process.argv, spec = JSON.parse(fs.readFileSync(specPath, "utf8"));
+  const [, , mode, specPath, arg4, arg5] = process.argv, spec = readJson(specPath);
   if (mode === "--functional") await runFunctional(spec, JSON.parse(fs.readFileSync(0, "utf8")));
   else if (mode === "--gc-gate") await runGc(spec, arg4 || "shared", parseInt(arg5 || "1000000", 10), false);
   else if (mode === "--gc-neg") await runGc(spec, "shared", 60000, true);

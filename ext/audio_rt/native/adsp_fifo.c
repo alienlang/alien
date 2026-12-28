@@ -1,25 +1,26 @@
-/* ext/audio_rt/native/adsp_fifo.c -- Thin C11 wrapper; Typed Alien-S plans the SPSC ring and its
- * occupancy, while samples stay ordinary memcpy here so ThreadSanitizer instruments them. */
+/* Keep FIFO sample copies in C for ThreadSanitizer. */
 #if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)
-#define ADSP_WIN32_INLINE_LEAVES 1 /* This shim's own leaves; a COFF object would replace them. */
+#define ADSP_WIN32_INLINE_LEAVES 1
 #endif
 #include "adsp_fifo.h"
 #if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
 #include <adsp_native_leaf_s.h>
 #include <adsp_native_core_leaf_s.h>
 #endif
-
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "adsp_fifo requires a little-endian target"
 #endif
 #include <string.h>
-
-#define FIFO_OFF(field, off) (offsetof(struct adsp_spsc_fifo, field) == (off))
 #define FIFO_SLICE (uint8_t *)f, sizeof(*f)
-_Static_assert(sizeof(struct adsp_spsc_fifo) == 384 && _Alignof(struct adsp_spsc_fifo) == 128 &&
-  FIFO_OFF(buf, 0) && FIFO_OFF(cap_frames, 8) && FIFO_OFF(chans, 12) && FIFO_OFF(mask, 16) &&
-  FIFO_OFF(wr_idx, 128) && FIFO_OFF(rd_idx, 256),
-               "struct adsp_spsc_fifo ABI layout mismatch");
+#if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
+#define FIFO_ABI(c, a, n) ((c) == (a) && (a) == (n))
+#else
+#define FIFO_ABI(c, a, n) ((c) == (n))
+#endif
+#define F(f, n) && FIFO_ABI(offsetof(struct adsp_spsc_fifo, f), adspspscfifo_OFF_##f, n)
+_Static_assert(FIFO_ABI(sizeof(struct adsp_spsc_fifo), adspspscfifo_SIZEOF, 384) && _Alignof(struct adsp_spsc_fifo) == 128
+  F(buf, 0) F(cap_frames, 8) F(chans, 12) F(mask, 16) F(wr_idx, 128) F(rd_idx, 256), "FIFO ABI mismatch");
+#undef F
 
 int adsp_fifo_init(struct adsp_spsc_fifo *f, float *backing, uint32_t cap_frames, uint32_t chans) {
   if (!f || adsp_s_fifo_init(FIFO_SLICE, (int64_t)(uintptr_t)backing, cap_frames, chans) != 0) return -1;

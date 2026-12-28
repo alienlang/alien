@@ -1,10 +1,8 @@
-/* ext/audio_rt/native/adsp_gate.c -- Thin OS C11 boundary for clock, sleep and allocation;
- * stats, admission, backoff, validation and prefault are Alien-S leaves. */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
 #if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)
-#define ADSP_WIN32_INLINE_LEAVES 1 /* A COFF object would replace these. */
+#define ADSP_WIN32_INLINE_LEAVES 1
 #endif
 #include "adsp_gate.h"
 #if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
@@ -27,11 +25,23 @@
 #include <sys/mman.h>
 #include <time.h>
 #endif
+#define SIZE(t, a) sizeof(struct adsp_##t) == a##_SIZEOF
+#define STAT(f) && ADSP_OFFSET(shim_stats, f, adspshimstats_OFF_##f)
+#define VT(f) && ADSP_OFFSET(kernel_vtable, f, adspkernelvtable_OFF_##f)
 _Static_assert(sizeof(struct adsp_shim_stats) == 96 && _Alignof(struct adsp_shim_stats) == 8 &&
   ADSP_OFFSET(shim_stats, min_callback_frames, 88) && ADSP_OFFSET(shim_stats, max_callback_frames, 92) &&
   sizeof(struct adsp_kernel_vtable) == 144 && sizeof(struct adsp_gate) == 12 && sizeof(struct adsp_producer_gate) == 4 &&
-  ADSP_ABI_VERSION_V1 == 1u && ADSP_KERNEL_MAX_FRAMES_CEIL == 4096u && ADSP_DEFAULT_H_MAX == 4096u,
-               "adsp_gate ABI layout/constant mismatch");
+  ADSP_ABI_VERSION_V1 == 1u && ADSP_KERNEL_MAX_FRAMES_CEIL == 4096u && ADSP_DEFAULT_H_MAX == 4096u
+#if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
+  && SIZE(shim_stats, adspshimstats) STAT(callbacks_admitted) STAT(callbacks_rejected_unready) STAT(callbacks_rejected_closed)
+  STAT(callbacks_rejected_held) STAT(callbacks_oversized) STAT(callbacks_bad_buffers) STAT(chunk_errors) STAT(ts_discontinuities)
+  STAT(gap_frames_marked) STAT(frames_rendered) STAT(restarts) STAT(min_callback_frames) STAT(max_callback_frames)
+  && SIZE(kernel_vtable, adspkernelvtable) VT(abi_version) VT(layout_hash) VT(slab_bytes) VT(slab_align) VT(max_frames) VT(channels_in) VT(channels_out)
+  VT(latency_frames) VT(ring_capacity) VT(init) VT(param_set) VT(table_set) VT(bank_set) VT(prefault)
+  VT(position) VT(ring_push_n) VT(process) VT(process_interleaved)
+  && SIZE(producer_gate, adspproducergate) && ADSP_OFFSET(producer_gate, word, adspproducergate_OFF_word)
+#endif
+  , "adsp_gate ABI mismatch");
 void adsp_shim_stats_init(struct adsp_shim_stats *st) { if (st) adsp_s_shim_stats_init((uint8_t *)st, sizeof(*st)); }
 void adsp_shim_stats_record_frames(struct adsp_shim_stats *st, uint32_t frames) { if (st) adsp_s_core_stats_record((uint8_t *)st, sizeof(*st), frames); }
 uint64_t adsp_monotonic_ns(void) {
