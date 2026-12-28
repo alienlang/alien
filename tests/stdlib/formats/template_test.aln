@@ -159,6 +159,69 @@
       (check (error? (tpl/tpl-opts 1 2 3 4.0 5 nil) "integer limits") "float option")
       (check (error? (tpl/tpl-opts 1 2 3 4 5 'true) "boolean") "invalid strict option"))))
 
+;; Pins exact BigInt clamping far beyond i64, scalar len values, and hostile delimiters.
+(def- hostile-tests () -> (list str)
+  (let ((d (tpl/tpl-default-opts)))
+    (list
+      (check (let ((a (res/result-unwrap-or
+                      (tpl/tpl-opts 1267650600228229401496703205376 1267650600228229401496703205376
+                        1267650600228229401496703205376 1267650600228229401496703205376
+                        1267650600228229401496703205376 nil) d)))
+               (and (fx= (tpl/tplopts-max-template-bytes a) 16777216)
+                 (fx= (tpl/tplopts-max-output-bytes a) 67108864) (fx= (tpl/tplopts-max-depth a) 256)
+                 (fx= (tpl/tplopts-max-steps a) 2000000) (fx= (tpl/tplopts-max-partial-depth a) 64)))
+        "huge BigInt ceilings")
+      (check (let ((b (res/result-unwrap-or
+                      (tpl/tpl-opts -1267650600228229401496703205376 -1267650600228229401496703205376
+                        -1267650600228229401496703205376 -1267650600228229401496703205376
+                        -1267650600228229401496703205376 nil) d)))
+               (and (fx= (tpl/tplopts-max-template-bytes b) 0) (fx= (tpl/tplopts-max-output-bytes b) 0)
+                 (fx= (tpl/tplopts-max-depth b) 0) (fx= (tpl/tplopts-max-steps b) 0)
+                 (fx= (tpl/tplopts-max-partial-depth b) 0)))
+        "huge negative BigInt floors")
+      (render-check "{{int|len}}" (tpl/TMap (map "int" (tpl/tpl-int -42))) "3")
+      (render-check "{{zero|len}}" (tpl/TMap (map "zero" (tpl/tpl-int 0))) "1")
+      (render-check "{{min|len}}" (tpl/TMap (map "min" (tpl/tpl-int -1152921504606846976))) "20")
+      (render-check "{{max|len}}" (tpl/TMap (map "max" (tpl/tpl-int 1152921504606846975))) "19")
+      (render-check "{{n99|len}}" (tpl/TMap (map "n99" (tpl/tpl-int 99))) "2")
+      (render-check "{{n100|len}}" (tpl/TMap (map "n100" (tpl/tpl-int 100))) "3")
+      (render-check "{{nm100|len}}" (tpl/TMap (map "nm100" (tpl/tpl-int -100))) "4")
+      (check (output? (render-with "{{n100|len}}" (tpl/TMap (map "n100" (tpl/tpl-int 100))) (limits 100 64 8 4 4 nil) (map)) "3") "TInt len fits in 4 steps")
+      (check (error? (render-with "{{n100|len}}" (tpl/TMap (map "n100" (tpl/tpl-int 100))) (limits 100 64 8 3 4 nil) (map)) "render step budget") "TInt len needs 4 steps")
+      (render-check "{{t|len}}/{{f|len}}" (tpl/TMap (map "t" (tpl/tpl-bool t) "f" (tpl/tpl-bool nil))) "4/5")
+      (render-check "{{x|len}}" (tpl/TMap (map "x" (tpl/tpl-float 2.5))) "3")
+      (render-check "{{s|len}}" (tpl/TMap (map "s" (tpl/TStr "a"))) "1")
+      (render-check "{{n|len}}" (tpl/TMap (map "n" (tpl/tpl-null))) "0")
+      (check (error? (tpl/tpl-compile "{{") "unclosed tag") "unclosed open")
+      (check (error? (tpl/tpl-compile "{{{") "unclosed tag") "unclosed triple")
+      (check (error? (tpl/tpl-compile "{{x") "unclosed tag") "unclosed tag body")
+      (check (error? (tpl/tpl-compile "a{{! x") "unclosed tag") "unclosed comment")
+      (check (error? (tpl/tpl-compile "{{x|}}") "unknown filter") "empty filter segment")
+      (check (error? (tpl/tpl-compile "{{x||upper}}") "unknown filter") "double pipe")
+      (check (error? (tpl/tpl-compile "{{x|default:a|b}}") "unknown filter") "pipe in default")
+      (check (error? (tpl/tpl-compile "{{x|truncate:1x}}") "invalid truncate") "truncate suffix")
+      (check (error? (tpl/tpl-compile "{{a..b}}") "invalid path") "empty path component")
+      (check (error? (tpl/tpl-compile "{{>a/b}}") "invalid partial") "slash partial name")
+      (check (error? (tpl/tpl-compile "{{#if x}}{{/x}}") "mismatched block close") "if close mismatch")
+      (check (error? (tpl/tpl-compile "{{^if x}}") "invalid path") "inverted if rejected")
+      (check (output? (tpl/tpl-render-str "{{.}}" (tpl/TStr (cat "a" (bytes-byte 0) "b")))
+               (cat "a" (bytes-byte 0) "b")) "NUL in text")
+      (check (output? (tpl/tpl-render-str "{{.|attr}}" (tpl/TStr (cat "a" (bytes-byte 0) "b")))
+               "a&#xfffd;b") "NUL in attr")
+      (check (output? (tpl/tpl-render-str "{{{.}}}" (tpl/TStr (cat "a" (bytes-byte 0) "b")))
+               (cat "a" (bytes-byte 0) "b")) "NUL raw")
+      (check (error? (tpl/tpl-render-str "{{.|safe_url}}" (tpl/TStr "http://")) "unsafe URL") "empty authority")
+      (check (error? (tpl/tpl-render-str "{{.|safe_url}}" (tpl/TStr "//a")) "unsafe URL") "protocol relative")
+      (check (error? (tpl/tpl-render-str "{{.|safe_url}}" (tpl/TStr "http://a b")) "unsafe URL") "space in url")
+      (check (error? (tpl/tpl-render-str "{{.|safe_url}}" (tpl/TStr "http:///")) "unsafe URL") "authority slash")
+      (check (error? (tpl/tpl-render-str "{{.|safe_url}}" (tpl/TStr "https://#a")) "unsafe URL") "authority fragment")
+      (let* ((pre (rep-tpl-s "a" 1023 (strbuf-new 1024))) (suf (rep-tpl-s "b" 1024 (strbuf-new 1024)))
+             (inp (cat pre "<" suf "&")) (wan (cat pre "&lt;" suf "&amp;")))
+        (check (output? (tpl/tpl-render-str "{{.}}" (tpl/TStr inp)) wan) "1024 boundary escape"))
+      (let* ((lt (rep-tpl-s "<" 1025 (strbuf-new 2048))) (ltw (rep-tpl-s "&lt;" 1025 (strbuf-new 8192))))
+        (check (output? (tpl/tpl-render-str "{{.}}" (tpl/TStr lt)) ltw) "1025 dense escapes"))
+      )))
+
 ;; Creates large inputs with logarithmically many doublings.
 (def- double ((s str) (n i64)) -> str (if (fx= n 0) s (double (cat s s) (fx- n 1))))
 
@@ -393,7 +456,7 @@
 
 ;; Test process reports the same marker without using any capabilities.
 (def main () -> str
-  (let ((bad (failures (append (core-tests) (filter-tests) (partial-tests) (clamping-tests)
+  (let ((bad (failures (append (core-tests) (filter-tests) (partial-tests) (clamping-tests) (hostile-tests)
                          (small-budget-tests) (truncate-budget-tests) (depth-tests) (size-tests) (wasm-stack-tests)
                          (json-edge-tests) (json-int-and-budget-tests)
                          (list (xss-vectors 0))
