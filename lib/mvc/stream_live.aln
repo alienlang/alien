@@ -117,7 +117,7 @@
   ;; True iff record r binds (uid, sid, epoch, tenant).
   (def- rec-binds-p ((r ms/StreamLiveRecord) (uid i64) (sid str) (ep i64) (tenant str)) -> bool
     (and (fx= (ms/streamliverecord-uid r) uid) (ct/ct-eq (ms/streamliverecord-sid r) sid)
-         (fx= (ms/streamliverecord-auth-epoch r) ep) (equal (ms/streamliverecord-tenant-id r) tenant)))
+         (fx= (ms/streamliverecord-auth-epoch r) ep) (ct/ct-eq (ms/streamliverecord-tenant-id r) tenant)))
 
   ;; LaneRec of ch when its record is 'active, else nil.
   (def- active-rec ((ls LaneSt) (ch str)) -> (? LaneRec)
@@ -390,7 +390,7 @@
     (let ((lr (get (lanest-recs ls) ch)))
       (cond
         ((null lr) (safe-tell reply (ms/LsTombstoneAck cs ch inst 'quiesced)) ls)
-        ((not (equal (ms/streamliverecord-inst (lanerec-rec lr)) inst)) (safe-tell reply (ms/LsTombstoneAck cs ch inst 'refused)) ls)
+        ((not (ct/ct-eq (ms/streamliverecord-inst (lanerec-rec lr)) inst)) (safe-tell reply (ms/LsTombstoneAck cs ch inst 'refused)) ls)
         (t
          (let* ((active (eq (ms/streamliverecord-state (lanerec-rec lr)) 'active))
                 (ls1 (if active (lane-retire ls ch lr) (lane-requiesce ls (lanerec-quiesce lr))))
@@ -419,7 +419,7 @@
   (def- drop-chan-grants ((ls LaneSt) (ks (list str)) (ch str)) -> LaneSt
     (if (null ks) ls
       (let* ((tok (car ks)) (gm (ms/brokerst-grants (lanest-b ls))) (g (get gm tok)))
-        (if (and (not (null g)) (equal (ms/streamattachgrant-channel g) ch))
+        (if (and (not (null g)) (ct/ct-eq (ms/streamattachgrant-channel g) ch))
           (drop-chan-grants
             (grant-cnt-add (lanest-with-gten (lanest-with-b ls (ms/brokerst-with-grants (lanest-b ls) (del gm tok)))
                                              (del (lanest-gten ls) tok))
@@ -533,7 +533,7 @@
 
   ;; True iff every op of ops is on channel ch.
   (def- ops-on-p ((ops (list mt/StreamOp)) (ch str)) -> bool
-    (cond ((null ops) t) ((equal (mt/streamop-channel (car ops)) ch) (ops-on-p (cdr ops) ch)) (t nil)))
+    (cond ((null ops) t) ((ct/ct-eq (mt/streamop-channel (car ops)) ch) (ops-on-p (cdr ops) ch)) (t nil)))
 
   ;; Shell clock estimate in Unix seconds: the latest now-u seen in a mint, attach or prune plus the monotonic time since.
   (def- lane-now-u ((ls LaneSt)) -> i64 !io
@@ -850,12 +850,13 @@
         (recv-match ((ms/LiveLaneAck _ c st) :when (fx= c cs) st) ((:after (ms-left deadline-ns)) 'timeout)))))
 
   ;; LsLaneProbe: (highest dequeued call-seq . stored answer) of ch's record, (-1 . 'gone) once pruned, nil on timeout
-  ;; or when the lane cannot be sent to.
+  ;; or when the lane cannot be sent to. The channel guard checks stringp first so a malformed LiveLaneAck whose
+  ;; channel is nil or a number is skipped quietly (as equal did) instead of throwing in ct/ct-eq.
   (def stream-live-probe ((lane ms/StreamLiveLane) (ch str) (cs i64) (deadline-ns i64)) -> (? (pair i64 sym)) (!io !actors !try)
     (let (((rep (pid ms/StreamReply)) (self)))
       (drain-lane-replies)
       (if (not (safe-tell lane (ms/LsLaneProbe ch cs rep))) nil
-        (recv-match ((ms/LiveLaneAck c q st) :when (equal c ch) (cons q st)) ((:after (ms-left deadline-ns)) nil)))))
+        (recv-match ((ms/LiveLaneAck c q st) :when (and (stringp c) (ct/ct-eq c ch)) (cons q st)) ((:after (ms-left deadline-ns)) nil)))))
 
   ;; The StreamBrokerOpts the live lane was enabled with (nil on timeout or when the lane cannot be sent to).
   (def stream-live-opts ((lane ms/StreamLiveLane) (timeout-ms i64)) -> (? ms/StreamBrokerOpts) (!io !actors !try)

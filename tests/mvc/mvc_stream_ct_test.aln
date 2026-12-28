@@ -1,0 +1,1163 @@
+#!/usr/bin/env alien-run
+;;; tests/mvc/mvc_stream_ct_test.aln -- static and output check of the secret comparisons in lib/mvc/stream.aln
+;;; (grant binding of session IDs and lv: channels, revoked session checks) and lib/mvc/stream_live.aln
+;;; (record binding of session IDs, tenancy, incarnation and channel names, plus the lane probe).
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/mvc/mvc_stream_ct_test.aln
+;;; alien-ir-verify --ct-check reads the compiler dumps of fixed minimal comparison models for x86-64 and
+;;; AArch64 at -O1 and -O2, plus the real lib/ct.aln. The models are fixed minimal shapes of the shipped
+;;; secret comparisons (string parameters, public verdict); they do not cut expressions from the shipped
+;;; texts and do not compile a whole application. A module must be the only form of its file, and each name
+;;; must have one definition in it, at its top level. Call heads are counted only in call position, skipping
+;;; quote, binders, parameters and pattern positions; A bare name in an argument or as a result may be counted as a call, and names such as data or type can hide what follows them in the same list. So this scan can be wrong in both directions; it is a guard against accidental changes, not a proof. A local binder that shadows a pinned
+;;; operand is refused. Any quasiquote, unquote or unquote-splicing in the shipped files fails closed.
+;;; Secret: session IDs, the tag part of lv: channels, the tenancy string (which for anonymous sessions
+;;; carries the session ID), and the incarnation name. Grant tokens are map keys and are not compared
+;;; with a string test here.
+;;; Public: all lengths, the verdict of each comparison, which part of a binding differs, uid, epoch,
+;;; sequence numbers, times, the mount name, the "lv:" prefix, host and origin header values, the HTTP
+;;; method, query key names, policy flags and the empty-channel sentinel.
+;;; Module stream_compare holds fixed minimal models (grant-binds, rec-binds, inst-eq, chan-eq) with the
+;;; same secret parameters and public verdicts as the shipped comparisons. In the fixture eq-public stands
+;;; for ct-eq: it stores both texts and answers with a public verdict that the compiler cannot fold, so
+;;; branching on the verdict stays public. The shipped ct-eq itself (lib/ct.aln) is also checked directly
+;;; from its file. A second copy replaces each eq-public call with equal, which must be reported for
+;;; each function at both levels (Level A and Level B), at both -O1 and -O2.
+;;; The source inventory below checks that each audited shipped comparison site uses ct/ct-eq and catches
+;;; accidental regressions back to equal. It is not an adversarial dead-branch or hidden-helper evasion
+;;; check. It covers rec-binds-p (session ID and tenancy), lane-tombstone incarnation, drop-chan-grants
+;;; channel, ops-on-p channel, stream-live-probe channel, grant-binds-p session ID and channel,
+;;; revoke-matches and wait-matches-p session IDs, and live-grants session ID (lib/mvc/stream.aln:380).
+;;; stream-live-probe guards its channel with (and (stringp c) (ct/ct-eq c ch)) so a malformed LiveLaneAck
+;;; whose channel is nil or a number is skipped quietly as equal did, instead of throwing in ct/ct-eq. The
+;;; regression test below sends raw malformed acks (nil and integer channels, built as vectors carrying the
+;;; LiveLaneAck tag so the typed constructor does not reject them) followed by a valid ack and proves the
+;;; probe returns the valid reply. The unguarded comparison throws "Runtime type error" on those values.
+;;; Out of scope and still open: lib/mvc/live_core.aln livebinding-same-p and lib/mvc/live.aln probe guards
+;;; at the two LiveLaneAck sites, which keep their equal form and are not checked here.
+;;; Without the verifier, the extraction tests, the source scan and the output comparison still run.
+;;; Standalone without build/alien-ir-verify, build/alien-compiler or build/alien this test prints
+;;; [PASS-WITH-SKIPS] with skipped=N (per missing tool) instead of its marker; make test-mvc builds all three, so there a skip
+;;; is a failure.
+;;; Not checked: map lookups of grants by token and of revoked session IDs, cookie and header parsers,
+;;; the random source that makes tokens, and comparisons in other modules such as lib/mvc/controller.aln
+;;; and lib/mvc/live_registry.aln.
+;;; Scope: a pass is about dumps at -O1 and -O2 of the fixed minimal models and lib/ct.aln, -Os is not
+;;; covered, and it is no guarantee about timing.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Replacement of one form by another: (from . to).
+(type swap (pair any any))
+;; One string equality call head with its arguments.
+(type head-hit (tuple sym any))
+
+;; == 1. Definitions of the shipped modules ==
+
+;; Body of a def-like form after its name, params and type/effects tail, or nil.
+(def- defined ((f any)) -> any
+  (if (and (pairp f) (member (car f) '(def def- defun defun-local defmacro struct data type)) (pairp (cdr f)))
+    (if (pairp (car (cdr f))) (car (car (cdr f))) (car (cdr f)))
+    nil))
+
+;; Number of definitions of name in x, nested ones too, added to n. Vectors are recursed into.
+(def- defs-in ((x any) (name sym) (n i64)) -> i64
+  (cond ((vecp x) (defs-in-vec x name 0 n))
+        ((not (pairp x)) n)
+        (t (defs-in (cdr x) name (defs-in (car x) name (if (eq (defined x) name) (fx+ n 1) n))))))
+
+;; Definitions of name in vec v from index i, added to n.
+(def- defs-in-vec ((v any) (name sym) (i i64) (n i64)) -> i64
+  (if (fx>= i (len v)) n (defs-in-vec v name (fx+ i 1) (defs-in (at v i) name n))))
+
+;; The definition of name among the forms fs, or nil.
+(def- pick ((fs any) (name sym)) -> any
+  (cond ((not (pairp fs)) nil) ((eq (defined (car fs)) name) (car fs)) (t (pick (cdr fs) name))))
+
+;; Number of (import module :as alias) forms of alias among fs, added to n; those of another module count twice.
+(def- imports-of ((fs any) (alias sym) (module sym) (n i64)) -> i64
+  (if (not (pairp fs)) n
+    (let ((f (car fs)))
+      (imports-of (cdr fs) alias module
+        (if (and (pairp f) (eq (car f) 'import) (member alias (cdr f))) (fx+ n (if (equal f (list 'import module ':as alias)) 1 2)) n)))))
+
+;; The one top-level definition of name with a head of heads in the only module of text, or nil.
+(def- shipped ((text str) (module sym) (heads (list sym)) (name sym)) -> any
+  (let* ((r (try-parse-lisp text)) (fs (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (if (or (not (pairp fs)) (not (null (cdr fs))) (not (pairp (car fs))) (not (eq (car (car fs)) 'module))
+            (not (eq (car (cdr (car fs))) module)) (not (fx= (defs-in (car fs) name 0) 1)))
+      nil
+      (let ((d (pick (cdr (cdr (car fs))) name))) (if (and (pairp d) (member (car d) heads)) d nil)))))
+
+;; shipped, or an error that names the missing definition.
+(def- need ((text str) (module sym) (heads (list sym)) (name sym)) -> any
+  (or (shipped text module heads name)
+      (error (cat "mvc_stream_ct_test: not exactly one top-level definition of " (str name) " in " (str module)))))
+
+;; Number of forms equal to from in x, added to n. Vectors are recursed into.
+(def- uses ((x any) (from any) (n i64)) -> i64
+  (cond ((equal x from) (fx+ n 1)) ((pairp x) (uses (cdr x) from (uses (car x) from n))) ((vecp x) (uses-vec x from 0 n)) (t n)))
+
+;; Occurrences of from in vec v from index i, added to n.
+(def- uses-vec ((v any) (from any) (i i64) (n i64)) -> i64
+  (if (fx>= i (len v)) n (uses-vec v from (fx+ i 1) (uses (at v i) from n))))
+
+;; x with each form equal to from replaced by to. Vectors are mapped element by element.
+(def- swap-all ((x any) (from any) (to any)) -> any
+  (cond ((equal x from) to) ((pairp x) (cons (swap-all (car x) from to) (swap-all (cdr x) from to))) ((vecp x) (apply vec (swap-vec-list x from to 0 nil))) (t x)))
+
+;; Swapped elements of vec v from index i as a list in order.
+(def- swap-vec-list ((v any) (from any) (to any) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i (len v)) (reverse acc)
+    (swap-vec-list v from to (fx+ i 1) (cons (swap-all (at v i) from to) acc))))
+
+;; x with the form of w replaced, which must occur once.
+(def- swap-once ((x any) (w swap)) -> any
+  (if (fx= (uses x (car w) 0) 1) (swap-all x (car w) (cdr w))
+    (error (cat "mvc_stream_ct_test: not exactly one " (format-sexp (car w)) " in " (str (car (cdr x)))))))
+
+;; x with the names of xs replaced wherever they are.
+(def- rename ((x any) (xs (list swap))) -> any
+  (if (null xs) x (rename (swap-all x (car (car xs)) (cdr (car xs))) (cdr xs))))
+
+;; True iff x contains any quasiquote, unquote or unquote-splicing form (nested depth is not needed
+;; to fail closed). Literal vectors are recursed into like lists and dotted pairs.
+(def- has-quasi-p ((x any)) -> bool
+  (cond ((and (pairp x) (member (car x) '(quasiquote unquote unquote-splicing))) t)
+        ((vecp x) (vec-has-quasi-p x 0))
+        ((not (pairp x)) nil)
+        (t (or (has-quasi-p (car x)) (has-quasi-p (cdr x))))))
+
+;; True iff any element of vec v from index i holds a quasiquote form.
+(def- vec-has-quasi-p ((v any) (i i64)) -> bool
+  (cond ((fx>= i (len v)) nil)
+        ((has-quasi-p (at v i)) t)
+        (t (vec-has-quasi-p v (fx+ i 1)))))
+
+;; == 2. Call heads only: quote, binders, parameters and patterns do not count ==
+;; A bare name in an argument or as a result may be counted as a call, and names such as data or type can hide what follows them in the same list. So this scan can be wrong in both directions; it is a guard against accidental changes, not a proof.
+
+;; True iff h is a string equality head under audit.
+(def- eq-head-p ((h any)) -> bool
+  (and (symbolp h) (member h '(equal = str-eq string-eq-at ct/ct-eq crypto/ct-eq))))
+
+;; Noise is a quote form: its contents are data.
+(def- quote-p ((x any)) -> bool (and (pairp x) (eq (car x) 'quote)))
+
+;; The params of a (def name ((a T) ...) ...) or (def name (a ...) ...) form, or nil.
+(def- def-params ((d any)) -> any
+  (let* ((rest (cdr d)) (first (car rest)) (second (if (pairp (cdr rest)) (cadr rest) nil)))
+    (cond ((pairp first) first)
+          ((and (pairp (cdr rest)) (pairp second)) second)
+          (t nil))))
+
+;; Binders in a param spec such as ((a str) (b i64)) or (a b): the symbols before each type.
+(def- param-bindings ((ps any) (acc (list sym))) -> (list sym)
+  (if (not (pairp ps)) acc
+    (let ((p (car ps)))
+      (if (pairp p) (param-bindings (cdr ps) (cons (car p) acc))
+        (param-bindings (cdr ps) (cons p acc))))))
+
+;; Elements of xs after the -> marker, or nil.
+(def- after-arrow ((xs any)) -> any
+  (cond ((not (pairp xs)) nil) ((eq (car xs) '->) (cdr xs)) (t (after-arrow (cdr xs)))))
+
+;; Elements of xs after the : return-type marker of a defun, or nil.
+(def- after-colon ((xs any)) -> any
+  (cond ((not (pairp xs)) nil) ((eq (car xs) ':) (cdr xs)) (t (after-colon (cdr xs)))))
+
+;; Body of a def after its return type and effects: skip the return type and any !effect.
+;; Untyped defs without -> hold their body right after the parameters, which are never scanned.
+(def- def-body ((d any)) -> any
+  (if (and (pairp d) (member (car d) '(defun defun-local)))
+    (let* ((tail (after-colon (cdr d))) (ret-tail (if (pairp tail) (cdr tail) (cdr (cdr (cdr d))))))
+      (skip-effects ret-tail))
+    (let* ((tail (after-arrow (cdr d))) (ret-tail (if (pairp tail) (cdr tail) (cdr (cdr (cdr d))))))
+      (skip-effects ret-tail))))
+
+;; Skip !effect symbols at the head of xs.
+(def- skip-effects ((xs any)) -> any
+  (if (and (pairp xs) (symbolp (car xs)) (s/starts-with (str (car xs)) "!")) (skip-effects (cdr xs)) xs))
+
+;; Every binder name introduced in x: def names and params, let values, lambda params. Call heads
+;; are not binders, so (equal a b) contributes no binder here. Vectors are recursed into.
+(def- binders-in ((x any) (acc (list sym))) -> (list sym)
+  (cond ((vecp x) (binders-vec x 0 acc))
+        ((not (pairp x)) acc)
+        ((quote-p x) acc)
+        ((and (member (car x) '(def def- defun defun-local defmacro)) (pairp (cdr x)))
+         (binders-in (def-body x) acc))
+        ((member (car x) '(let let*))
+         (binders-in (cdr x) (let-bindings (car (cdr x)) acc)))
+        ((member (car x) '(bind))
+         (binders-in (cdr x) (let-bindings (car (cdr x)) acc)))
+        ((member (car x) '(lambda fn))
+         (binders-in (cdr (cdr x)) (param-bindings (car (cdr x)) acc)))
+        ((eq (car x) 'match)
+         (match-bindings (cdr (cdr x)) (binders-in (car (cdr x)) acc)))
+        ((eq (car x) 'recv-match)
+         (match-bindings (cdr x) acc))
+        ((member (car x) '(data struct type module import export progn cond and or if)) (binders-in (cdr x) (binders-in (car x) acc)))
+        (t (binders-in (cdr x) (binders-in (car x) acc)))))
+
+;; True iff pat is an (:after <expr>) clause head: an executing expression, never a pattern.
+(def- after-p ((pat any)) -> bool (and (pairp pat) (eq (car pat) ':after)))
+
+;; Binders of each match clause pattern and body, added to acc. Names inside an :after expression
+;; are never binders; the expression and body are walked as code.
+(def- match-bindings ((clauses any) (acc (list sym))) -> (list sym)
+  (if (not (pairp clauses)) acc
+    (let* ((clause (car clauses)) (pat (car clause)) (rest (cdr clause))
+           (body (if (and (pairp rest) (eq (car rest) ':when)) (cdr (cdr rest)) rest))
+           (acc0 (if (after-p pat) (binders-in (cadr pat) acc) (pattern-symbols pat acc)))
+           (acc1 (binders-in body acc0)))
+      (match-bindings (cdr clauses) (if (and (pairp rest) (eq (car rest) ':when)) (binders-in (cadr rest) acc1) acc1)))))
+
+;; Pattern binder symbols in pat: lowercase variables, skipping constructors, keywords,
+;; types, wildcards and quoted data.
+(def- pattern-symbols ((pat any) (acc (list sym))) -> (list sym)
+  (cond ((quote-p pat) acc)
+        ((vecp pat) (pattern-vec pat 0 acc))
+        ((symbolp pat) (if (pattern-binder-p pat) (cons pat acc) acc))
+        ((not (pairp pat)) acc)
+        ((and (pairp pat) (eq (car pat) '?)) acc)
+        (t (let ((acc1 (if (and (pairp pat) (symbolp (car pat)) (pattern-binder-p (car pat))) (cons (car pat) acc) acc)))
+             (pattern-symbols (cdr pat) (if (pairp pat) (pattern-symbols (car pat) acc1) acc1))))))
+
+;; True iff symbol s is a pattern variable.
+(def- pattern-binder-p ((s sym)) -> bool
+  (let* ((tx (str s)) (c (if (fx= (len tx) 0) 0 (byte tx 0))))
+    (and (not (eq s '_)) (not (fx= c 58)) (fx>= c 97) (fx<= c 122) (not (s/contains tx "/")) (not (eq s 'list)) (not (eq s 'cons)) (not (eq s 'vec)))))
+
+;; Pattern symbols in each element of vec v from index i, added to acc.
+(def- pattern-vec ((v any) (i i64) (acc (list sym))) -> (list sym)
+  (if (fx>= i (len v)) acc (pattern-vec v (fx+ i 1) (pattern-symbols (at v i) acc))))
+
+;; Binders of a let binding list ((v val) ...) including typed ((v T) val) forms and bare symbols
+;; of a bind: the first symbols.
+(def- let-bindings ((bs any) (acc (list sym))) -> (list sym)
+  (cond ((symbolp bs) (cons bs acc))
+        ((not (pairp bs)) acc)
+        ((symbolp (car bs)) (let-bindings (cdr bs) (cons (car bs) acc)))
+        ((pairp (car bs)) (let-bindings (cdr bs) (cons (if (pairp (car (car bs))) (car (car (car bs))) (car (car bs))) acc)))
+        (t (let-bindings (cdr bs) acc))))
+
+;; Binders in each element of literal vec v from index i, added to acc.
+(def- binders-vec ((v any) (i i64) (acc (list sym))) -> (list sym)
+  (if (fx>= i (len v)) acc (binders-vec v (fx+ i 1) (binders-in (at v i) acc))))
+
+;; A pinned operand name shadowed by a binder in body: true iff some binder is pinned.
+(def- shadowed-p ((body any) (pinned (list sym))) -> bool
+  (let ((bs (binders-in body nil)))
+    (shadowed-loop bs pinned)))
+
+;; True iff some binder in bs is in pinned.
+(def- shadowed-loop ((bs (list sym)) (pinned (list sym))) -> bool
+  (cond
+    ((null bs) nil)
+    ((member (car bs) pinned) t)
+    (t (shadowed-loop (cdr bs) pinned))))
+
+;; Call heads of hs in x, walking only call position. A compound form is a call when its head is a
+;; symbol; its arguments are expressions. Quote, binders, parameters and pattern symbols are data
+;; and never count, so this recurses into cdr arguments but never treats a parameter name as a head.
+;; A bare name in an argument or as a result may be counted as a call, and names such as data or type can hide what follows them in the same list. So this scan can be wrong in both directions; it is a guard against accidental changes, not a proof.
+;; Lambda parameters are never walked: only the lambda body is walked. Quasiquoted content is data.
+(def- call-heads ((x any) (hs (list sym)) (acc (list head-hit))) -> (list head-hit)
+  (call-heads-q x hs 0 acc))
+
+;; Walk with quasiquote depth q (only quasiquote nests; quote never changes it). Literal vectors
+;; are data here: equal inside #(equal a b) is not a call (has-quasi-p still recurses into them).
+(def- call-heads-q ((x any) (hs (list sym)) (q i64) (acc (list head-hit))) -> (list head-hit)
+  (cond ((vecp x) acc)
+        ((not (pairp x)) acc)
+        ((fx> q 0) (cond ((and (pairp x) (eq (car x) 'quasiquote)) (call-heads-q (cdr x) hs (fx+ q 1) acc))
+                          ((and (pairp x) (or (eq (car x) 'unquote) (eq (car x) 'unquote-splicing))) (call-heads-q (cdr x) hs (fx- q 1) acc))
+                          (t (call-heads-q (cdr x) hs q (call-heads-q (car x) hs q acc)))))
+        ((quote-p x) acc)
+        ((and (pairp x) (eq (car x) 'quasiquote)) (call-heads-q (cdr x) hs 1 acc))
+        ((member (car x) hs) (call-heads-args (cdr x) hs q (cons (vec (car x) (cdr x)) acc)))
+        ((member (car x) '(def def- defun defun-local defmacro)) (call-heads-body x hs q acc))
+        ((member (car x) '(let let*)) (call-heads-let x hs q acc))
+        ((member (car x) '(bind)) (call-heads-let x hs q acc))
+        ((member (car x) '(lambda fn)) (call-heads-q (cdr (cdr x)) hs q acc))
+        ((member (car x) '(data struct type module import export)) acc)
+        ((eq (car x) 'match) (call-heads-match (cdr x) hs q acc))
+        ((eq (car x) 'recv-match) (call-heads-clauses (cdr x) hs q acc))
+        (t (call-heads-q (cdr x) hs q (call-heads-q (car x) hs q acc)))))
+
+;; Walk the match scrutinee as an expression, then each clause body and :when guard,
+;; skipping the patterns themselves.
+(def- call-heads-match ((xs any) (hs (list sym)) (q i64) (acc (list head-hit))) -> (list head-hit)
+  (if (not (pairp xs)) acc
+    (call-heads-clauses (cdr xs) hs q (call-heads-q (car xs) hs q acc))))
+
+;; Walk match clauses: patterns are skipped, bodies and :when guards are walked, and an
+;; :after expression is walked as code. Body forms are walked one by one so a bare symbol
+;; result never becomes a call head.
+(def- call-heads-clauses ((clauses any) (hs (list sym)) (q i64) (acc (list head-hit))) -> (list head-hit)
+  (if (not (pairp clauses)) acc
+    (let* ((clause (car clauses)) (pat (car clause)) (rest (cdr clause))
+           (body (if (and (pairp rest) (eq (car rest) ':when)) (cdr (cdr rest)) rest))
+           (acc0 (if (after-p pat) (call-heads-q (cadr pat) hs q acc) acc))
+           (acc1 (call-heads-args body hs q acc0)))
+      (call-heads-clauses (cdr clauses) hs q (if (and (pairp rest) (eq (car rest) ':when)) (call-heads-q (cadr rest) hs q acc1) acc1)))))
+
+;; Walk argument expressions of a counted call.
+(def- call-heads-args ((args any) (hs (list sym)) (q i64) (acc (list head-hit))) -> (list head-hit)
+  (if (not (pairp args)) acc
+    (call-heads-args (cdr args) hs q (call-heads-q (car args) hs q acc))))
+
+;; Walk only the body of a def, skipping its name, params and type/effects tail before the body.
+;; Explicitly walks each body form: a bare symbol body of equal never becomes a call head.
+(def- call-heads-body ((d any) (hs (list sym)) (q i64) (acc (list head-hit))) -> (list head-hit)
+  (call-heads-args (def-body d) hs q acc))
+
+;; Walk let binding values and body, skipping binder names.
+(def- call-heads-let ((x any) (hs (list sym)) (q i64) (acc (list head-hit))) -> (list head-hit)
+  (call-heads-q (cdr (cdr x)) hs q (let-values (car (cdr x)) hs q acc)))
+
+;; Walk the value of each let binding, skipping the binder symbol itself.
+(def- let-values ((bs any) (hs (list sym)) (q i64) (acc (list head-hit))) -> (list head-hit)
+  (if (not (pairp bs)) acc
+    (let ((b (car bs)))
+      (if (pairp b) (let-values (cdr bs) hs q (call-heads-q (cdr b) hs q acc))
+        (let-values (cdr bs) hs q acc)))))
+
+;; True iff t occurs as a subform of x (a pinned operand mentioned anywhere in an argument).
+;; Vectors are recursed into like lists.
+(def- mentions-p ((x any) (t any)) -> bool
+  (cond ((equal x t) t) ((pairp x) (or (mentions-p (car x) t) (mentions-p (cdr x) t))) ((vecp x) (mentions-vec-p x t 0)) (t nil)))
+
+;; True iff t occurs in any element of vec v from index i.
+(def- mentions-vec-p ((v any) (t any) (i i64)) -> bool
+  (cond ((fx>= i (len v)) nil) ((mentions-p (at v i) t) t) (t (mentions-vec-p v t (fx+ i 1)))))
+
+;; True iff any of names occurs as a subform of args.
+(def- mentions-any-p ((args any) (names (list sym))) -> bool
+  (cond
+    ((null names) nil)
+    ((mentions-p args (car names)) t)
+    (t (mentions-any-p args (cdr names)))))
+
+;; Leaky heads: equal, = or string-eq/string-at calls on pinned names in x, except against "".
+(def- leaky-heads ((x any) (pinned (list sym)) (acc (list str))) -> (list str)
+  (let ((hits (call-heads x '(equal = str-eq string-eq-at) nil)))
+    (leaky-hits hits pinned acc)))
+
+;; Fold hits into leaky renderings.
+(def- leaky-hits ((hits (list head-hit)) (pinned (list sym)) (acc (list str))) -> (list str)
+  (if (null hits) acc
+    (let* ((h (at (car hits) 0)) (args (at (car hits) 1)))
+      (if (and (mentions-any-p args pinned) (not (member "" args)) (not (member (quote ()) args)))
+        (leaky-hits (cdr hits) pinned (cons (format-sexp (cons h args)) acc))
+        (leaky-hits (cdr hits) pinned acc)))))
+
+;; == 3. Fixed minimal comparison models ==
+
+;; Sources: 0 = stream, 1 = stream_live.
+(def- sources () -> (list (pair sym str))
+  (list (cons 'mvc.stream "lib/mvc/stream.aln") (cons 'mvc.stream_live "lib/mvc/stream_live.aln")))
+
+;; Fixed minimal models: stored keeps a text in the program and gives a public zero, eq-public
+;; compares publicly, so branching on the verdict stays public.
+(def- stubs () -> str
+  (cat "  (def- stored ((s str)) -> i64 (fx- (len (strbuf-to-str (strbuf-push-str! (strbuf-new (len s)) s))) (len s)))\n"
+       "  (def- eq-public ((a str) (b str)) -> bool (fx= (fx+ (stored a) (stored b)) 0))\n"
+       "  (def grant-binds ((sid str) (ch str) (sid2 str) (ch2 str) (n i64)) -> bool (and (eq-public sid sid2) (eq-public ch ch2)))\n"
+       "  (def rec-binds ((sid str) (tenant str) (sid2 str) (tenant2 str) (n i64)) -> bool (and (eq-public sid sid2) (eq-public tenant tenant2)))\n"
+       "  (def inst-eq ((a str) (b str)) -> bool (eq-public a b))\n"
+       "  (def chan-eq ((a str) (b str)) -> bool (eq-public a b))\n"))
+
+;; The fixture module. It holds fixed minimal models of the shipped secret comparisons over eq-public;
+;; the shipped texts themselves are checked by the source inventory, not compiled here.
+(def- compare-text ((leaky bool)) -> str
+  (if leaky
+    (cat "(module stream_compare\n  (export grant-binds rec-binds inst-eq chan-eq)\n"
+         "  (def- stored ((s str)) -> i64 (fx- (len (strbuf-to-str (strbuf-push-str! (strbuf-new (len s)) s))) (len s)))\n"
+         "  (def- eq-public ((a str) (b str)) -> bool (fx= (fx+ (stored a) (stored b)) 0))\n"
+         "  (def grant-binds ((sid str) (ch str) (sid2 str) (ch2 str) (n i64)) -> bool (and (equal sid sid2) (equal ch ch2)))\n"
+         "  (def rec-binds ((sid str) (tenant str) (sid2 str) (tenant2 str) (n i64)) -> bool (and (equal sid sid2) (equal tenant tenant2)))\n"
+         "  (def inst-eq ((a str) (b str)) -> bool (equal a b))\n"
+         "  (def chan-eq ((a str) (b str)) -> bool (equal a b))\n)\n")
+    (cat "(module stream_compare\n  (export grant-binds rec-binds inst-eq chan-eq)\n" (stubs) ")\n")))
+
+;; Program that keeps the checked functions alive.
+(def- driver () -> str
+  (cat "(import stream_compare :as c)\n(import ct :as ct)\n"
+       "(def xa-cli-main () -> i64 !io\n  (let* ((k (str (sys-argv))) (n (len k)))\n"
+       "    (print (c/grant-binds k k k k n)) (print (c/rec-binds k k k k n)) (print (c/inst-eq k k)) (print (c/chan-eq k k)) (print (ct/ct-eq k k)) 0))\n"))
+
+;; The functions with a comparison that has a leaking copy, and their secret parameters.
+(def- leak-specs () -> (list str)
+  (list "stream_compare/grant-binds:0s,1s,2s,3s" "stream_compare/rec-binds:0s,1s,2s,3s"
+        "stream_compare/inst-eq:0s,1s" "stream_compare/chan-eq:0s,1s"))
+
+;; The functions that must pass in both copies.
+(def- clean-specs () -> (list str) (list "ct/ct-eq:0s,1s"))
+
+;; == 4. Tests of the sources ==
+
+;; Print one verdict line; 1 when it failed.
+(def- report ((ok bool) (what str) (out str)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") what (if ok "" (cat "\n" out)))) (if ok 0 1)))
+
+;; Texts of a module m with a definition of f: (text, true iff shipped may take f from it).
+(def- samples () -> (list (tuple str bool))
+  (list (vec "(module m (def- g () 1) (def- f () 1))" t) (vec "(module m (def (f a) ((x a)) -> a x))" t)
+        (vec "(module m (def- f () 1) (def- f () 2))" nil) (vec "(module m (def- F () 1) (def f () 2))" nil)
+        (vec "(module m (def- f () 1) (defmacro f () 2))" nil) (vec "(module m (def- f () 1) (progn (def f () 2)))" nil)
+        (vec "(module m (def- f () 1)) (def- f () 2)" nil) (vec "(def- f () 2) (module m (def- f () 1))" nil)
+        (vec "(module m (progn (def- f () 1)))" nil) (vec "(module n (def- f () 1))" nil) (vec "(module m (def- f () 1)" nil)
+        (vec "(module m (def- g () 1)) ; (def- f () 1)" nil) (vec "(module m (def- g () \"(def- f () 1)\"))" nil)
+        (vec "(module m (defmacro f () 1))" nil)))
+
+;; The samples that shipped gets wrong, one per line.
+(def- wrong-samples ((xs (list (tuple str bool)))) -> str
+  (if (null xs) ""
+    (cat (if (eq (null (shipped (at (car xs) 0) 'm '(def def-) 'f)) (at (car xs) 1)) (cat (at (car xs) 0) "\n") "") (wrong-samples (cdr xs)))))
+
+;; Pinned secret operands of grant-binds-p.
+(def- pinned-grant () -> (list sym) (list 'g 'rq 'sid 'channel 'tenant 'inst 'ch))
+
+;; Pinned secret operands of rec-binds-p.
+(def- pinned-rec () -> (list sym) (list 'r 'sid 'tenant 'inst 'ch 'channel))
+
+;; Call-head self-tests: (form, expected equal-like heads, expected ct heads).
+(def- head-samples () -> (list (tuple str i64 i64))
+  (list (vec "(module m (def- f ((a str)) -> bool (equal a b)))" 1 0)
+        (vec "(module m (def- f ((a str)) -> bool (ct/ct-eq a b)))" 0 1)
+        (vec "(module m (def- f ((a str)) -> bool (quote (equal a b))))" 0 0)
+        (vec "(module m (def- f ((equal str)) -> bool t))" 0 0)
+        (vec "(module m (def- f ((a str)) -> bool (let ((equal 1)) (equal a b))))" 1 0)
+        (vec "(module m (def- f ((a str)) -> bool (let ((x (equal a b))) t)))" 1 0)
+        (vec "(module m (def- f ((a str)) -> bool (lambda ((s str)) (equal a s))))" 1 0)
+        (vec "(module m (def- f ((a str)) -> bool (foo equal a)))" 1 0)
+        (vec "(module m (def- f ((a str)) -> bool (let ((x 1)) equal)))" 1 0)))
+
+;; The head samples that the counter gets wrong, one per line.
+(def- wrong-head-samples ((xs (list (tuple str i64 i64)))) -> str
+  (if (null xs) ""
+    (let* ((r (try-parse-lisp (at (car xs) 0))) (fs (if (eq (at r 0) 'ok) (at r 1) nil))
+           (d (if (pairp fs) (pick (cdr (cdr (car fs))) 'f) nil))
+           (e (len (call-heads d '(equal = str-eq string-eq-at) nil)))
+           (c (len (call-heads d '(ct/ct-eq crypto/ct-eq) nil))))
+      (cat (if (and (fx= e (at (car xs) 1)) (fx= c (at (car xs) 2))) "" (cat (at (car xs) 0) " counts eq=" (str e) " ct=" (str c) "\n"))
+           (wrong-head-samples (cdr xs))))))
+
+;; AST scanner self-tests for every binding form: untyped defun, typed let, pattern bind, lambda
+;; params, quote inside quasiquote, literal vectors, and local shadowing. Each sample is (form,
+;; equal-heads, ct-heads, shadowed?) where the counts come from the same scanner the shipped audit uses.
+(def- ast-samples () -> (list (tuple str i64 i64 bool))
+  (list (vec "(module m (defun f (x) (equal x y)))" 1 0 nil)
+        (vec "(module m (defun f (x) : bool (ct/ct-eq x y)))" 0 1 nil)
+        (vec "(module m (def- f ((a str)) -> bool (let (((a str) \"x\")) (equal a y))))" 1 0 t)
+        (vec "(module m (def- f ((a str)) -> bool (bind (((a str) \"x\")) (equal a y))))" 1 0 t)
+        (vec "(module m (def- f ((a str)) -> bool (lambda ((equal str)) t)))" 0 0 t)
+        (vec "(module m (def- f ((a str)) -> bool (quasiquote (quote (equal a b)))))" 0 0 nil)
+        (vec "(module m (def- f ((a str)) -> bool #(1 (quasiquote (equal a b)))))" 0 0 nil)
+        (vec "(module m (def- f ((a str)) -> bool #(1 (equal a b))))" 0 0 nil)
+        (vec "(module m (def- f ((a str)) -> bool (bind (a) (equal a y))))" 1 0 t)
+        (vec "(module m (def- f ((a str)) -> bool (bind a (equal a y))))" 1 0 t)
+        (vec "(module m (def- f ((a str)) -> bool (match x ((res/Ok a) (equal a y)))))" 1 0 t)
+        (vec "(module m (def- f ((a str)) -> bool (recv-match ((res/Ok a) (equal a y)))))" 1 0 t)
+        (vec "(module m (def- f ((a str)) -> bool (recv-match ((res/Ok x) (ct/ct-eq a x)))))" 0 1 t)
+        (vec "(module m (def- f ((a str)) -> bool (recv-match ((:after (equal a b)) equal))))" 1 0 nil)
+        (vec "(module m (def f (equal) equal))" 0 0 nil)
+        (vec "(module m (def f (x) (equal x y)))" 1 0 nil)
+        (vec "(module m (def- f ((a str)) -> bool (let ((x (equal a b))) t)))" 1 0 t)
+        (vec "(module m (def- f ((a str)) -> bool (let ((a 1)) t)))" 0 0 t)))
+
+;; Failures of the literal-vector quasiquote probes: a vector holding a quasiquote is rejected by
+;; has-quasi-p, a plain vector passes cleanly.
+(def- quasi-vec-bad () -> str
+  (let* ((r1 (try-parse-lisp "#(1 (quasiquote (unquote x)))")) (v1 (car (at r1 1)))
+         (r2 (try-parse-lisp "#(1 (2 3))")) (v2 (car (at r2 1))))
+    (cat (if (has-quasi-p v1) "" "vec quasiquote not rejected\n")
+         (if (null (has-quasi-p v2)) "" "clean vec rejected\n"))))
+
+;; The AST samples the scanner gets wrong, one per line.
+(def- wrong-ast-samples ((xs (list (tuple str i64 i64 bool)))) -> str
+  (if (null xs) ""
+    (let* ((r (try-parse-lisp (at (car xs) 0))) (fs (if (eq (at r 0) 'ok) (at r 1) nil))
+           (d (if (pairp fs) (pick (cdr (cdr (car fs))) 'f) nil))
+           (e (len (call-heads d '(equal = str-eq string-eq-at) nil)))
+           (c (len (call-heads d '(ct/ct-eq crypto/ct-eq) nil)))
+           (sh (shadowed-p d (list 'a 'x 'equal))))
+      (cat (if (and (fx= e (at (car xs) 1)) (fx= c (at (car xs) 2)) (eq sh (at (car xs) 3))) "" (cat (at (car xs) 0) " counts eq=" (str e) " ct=" (str c) " sh=" (str sh) "\n"))
+           (wrong-ast-samples (cdr xs))))))
+
+;; Exact shipped secret comparisons that must each occur exactly once in their function.
+;; Each entry is (source-file, module, fname, call-form).
+(def- exact-forms () -> (list (tuple str sym sym any))
+  (list (vec "lib/mvc/stream.aln" 'mvc.stream 'live-grants '(ct/ct-eq s sid))
+        (vec "lib/mvc/stream.aln" 'mvc.stream 'grant-binds-p '(ct/ct-eq (streamattachgrant-sid g) (streamattachreq-sid rq)))
+        (vec "lib/mvc/stream.aln" 'mvc.stream 'grant-binds-p '(ct/ct-eq (streamattachgrant-channel g) (streamattachreq-channel rq)))
+        (vec "lib/mvc/stream.aln" 'mvc.stream 'revoke-matches '(ct/ct-eq (streamsub-sid sb) rsid))
+        (vec "lib/mvc/stream.aln" 'mvc.stream 'wait-matches-p '(ct/ct-eq (revwaitsub-sid w) rsid))
+        (vec "lib/mvc/stream_live.aln" 'mvc.stream_live 'rec-binds-p '(ct/ct-eq (ms/streamliverecord-sid r) sid))
+        (vec "lib/mvc/stream_live.aln" 'mvc.stream_live 'rec-binds-p '(ct/ct-eq (ms/streamliverecord-tenant-id r) tenant))
+        (vec "lib/mvc/stream_live.aln" 'mvc.stream_live 'lane-tombstone '(ct/ct-eq (ms/streamliverecord-inst (lanerec-rec lr)) inst))
+        (vec "lib/mvc/stream_live.aln" 'mvc.stream_live 'drop-chan-grants '(ct/ct-eq (ms/streamattachgrant-channel g) ch))
+        (vec "lib/mvc/stream_live.aln" 'mvc.stream_live 'ops-on-p '(ct/ct-eq (mt/streamop-channel (car ops)) ch))
+        (vec "lib/mvc/stream_live.aln" 'mvc.stream_live 'stream-live-probe '(ct/ct-eq c ch))))
+
+;; Failures of the exact-form checks, one per line. An accidental flip back to equal changes these
+;; counts and fails here. This is not an adversarial dead-branch or hidden-helper evasion check.
+(def- exact-faults ((xs (list (tuple str sym sym any)))) -> str !fs-ro
+  (if (null xs) ""
+    (let* ((x (car xs)) (text (read-file (at x 0))) (d (need text (at x 1) '(def def-) (at x 2)))
+           (n (uses d (at x 3) 0))
+           (bad (if (fx= n 1) "" (cat (at x 0) " " (str (at x 2)) " holds " (str n) " of " (format-sexp (at x 3)) " (want 1)\n"))))
+      (cat bad (exact-faults (cdr xs))))))
+
+;; The leaky calls of a source file, plus its ct import count when that is not one. Scans every
+;; audited function of the file, not only the small helper.
+(def- source-faults ((src (pair sym str)) (pinned (list sym))) -> (list str) !fs-ro
+  (let* ((text (read-file (cdr src))) (r (try-parse-lisp text)))
+    (if (not (eq (at r 0) 'ok)) (list (cat (cdr src) " does not parse"))
+      (let* ((mod (car (at r 1)))
+             (imports (if (fx= (imports-of mod 'ct 'ct 0) 1) nil (list (cat (cdr src) " does not import ct as ct once"))))
+             (quasi (if (has-quasi-p mod) (list (cat (cdr src) " holds a quasiquote, unquote or unquote-splicing")) nil))
+             (names (if (eq (car src) 'mvc.stream) (list 'live-grants 'grant-binds-p 'revoke-matches 'wait-matches-p)
+                          (list 'rec-binds-p 'lane-tombstone 'drop-chan-grants 'ops-on-p 'stream-live-probe)))
+             (scanned (scan-names text (car src) names pinned nil)))
+        (append imports (append quasi scanned))))))
+
+;; Scan each name for leaky equal heads, missing ct heads and pinned shadowing.
+(def- scan-names ((text str) (module sym) (names (list sym)) (pinned (list sym)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names) acc
+    (let* ((d (need text module '(def def-) (car names))) (pinned1 (pinned-of module (car names)))
+           (leak (leaky-heads d pinned1 nil))
+           (leak1 (leak-shows (src-name module (car names)) leak))
+           (ct (len (call-heads d '(ct/ct-eq crypto/ct-eq) nil)))
+           (ct1 (if (fx= ct 0) (list (cat (str module) "/" (str (car names)) " holds no ct/ct-eq call")) nil))
+           (sh (if (shadowed-p d pinned1) (list (cat (str module) "/" (str (car names)) " shadows a pinned operand")) nil)))
+      (scan-names text module (cdr names) pinned (append (append leak1 ct1) (append sh acc))))))
+
+;; Render leaky heads with their location.
+(def- leak-shows ((where str) (leak (list str))) -> (list str)
+  (if (null leak) nil (cons (cat where " leaky: " (car leak)) (leak-shows where (cdr leak)))))
+
+;; Location of a scanned name.
+(def- src-name ((module sym) (name sym)) -> str (cat (str module) "/" (str name)))
+
+;; Pinned operands for each source.
+(def- pinned-for ((src (pair sym str))) -> (list sym)
+  (if (eq (car src) 'mvc.stream) (pinned-grant) (pinned-rec)))
+
+;; Pinned secret operands of one audited function (channel names are pinned only where they are
+;; compared as secrets, not where they key a map).
+(def- pinned-of ((module sym) (name sym)) -> (list sym)
+  (cond
+    ((and (eq module 'mvc.stream) (eq name 'live-grants)) (list 'sid))
+    ((and (eq module 'mvc.stream) (eq name 'revoke-matches)) (list 'rsid))
+    ((and (eq module 'mvc.stream) (eq name 'wait-matches-p)) (list 'rsid))
+    ((and (eq module 'mvc.stream) (eq name 'grant-binds-p)) (pinned-grant))
+    (t (pinned-rec))))
+
+;; Failures of the tests that need no verifier.
+(def- check-sources () -> i64 (!io !fs-ro)
+  (let* ((bad (wrong-samples (samples)))
+         (hbad (wrong-head-samples (head-samples)))
+         (abad (wrong-ast-samples (ast-samples)))
+         (qbad (quasi-vec-bad))
+         (exact (exact-faults (exact-forms)))
+         (s0 (nth 0 (sources))) (s1 (nth 1 (sources)))
+         (f0 (source-faults s0 (pinned-for s0))) (f1 (source-faults s1 (pinned-for s1)))
+         (f (append f0 f1)))
+    (fx+ (report (equal bad "") "definitions are taken only from a single top-level definition in a single module" bad)
+         (fx+ (report (equal hbad "") "call heads are counted only in call position, skipping quote into data" hbad)
+              (fx+ (report (equal abad "") "AST scanner handles defun, typed let, bind, lambda params, quote in quasiquote, literal vectors and shadowing" abad)
+                   (fx+ (report (equal qbad "") "literal vectors are scanned for quasiquote" qbad)
+                        (fx+ (report (equal exact "") "every shipped secret comparison occurs exactly once in its function" exact)
+                             (report (null f) "no equal or = on a pinned session, tenancy, incarnation or channel operand in stream and stream_live" (string-join f "\n")))))))))
+
+;; == 5. The static check ==
+
+;; "--ct-check spec" pairs.
+(def- ct-args ((xs (list str))) -> (list str) (if (null xs) nil (cons "--ct-check" (cons (car xs) (ct-args (cdr xs))))))
+
+;; Run the verifier with the modules in dir/lib for arch: (exit code . output).
+(def- verify ((ivf str) (comp str) (dir str) (lib str) (arch str) (xs (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/driver.aln")
+                                      "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib") (ct-args xs)) nil)))
+    (cons (at r 0) (cat "\n" (at r 1) (at r 2)))))
+
+;; Number of times x occurs in s, added to n.
+(def- hits ((s str) (x str) (i i64) (n i64)) -> i64
+  (let ((k (string-find s x i))) (if (fx< k 0) n (hits s x (fx+ k (len x)) (fx+ n 1)))))
+
+;; The report of spec at tag with this verdict at both levels, up to the next one; "" when there is none or a second one.
+(def- row ((out str) (verdict str) (tag str) (spec str)) -> str
+  (let* ((low (if (equal verdict "PASS") "pass" "fail"))
+         (head (cat "\nCT-CHECK " verdict " [" tag "] " spec " levelA=" low " levelB=" low " ")) (k (string-find out head 0)))
+    (if (or (fx< k 0) (fx>= (string-find out head (fx+ k 1)) 0)) ""
+      (let ((e (string-find out "\nCT-CHECK " (fx+ k 1)))) (sub out k (if (fx< e 0) (len out) e))))))
+
+;; Is c one of the characters that may follow rt_ in a helper name.
+(def- rt-char-p ((c i64)) -> bool (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+
+;; Characters of s[i..e) as a string.
+(def- rt-text ((s str) (i i64) (e i64)) -> str (sub s i e))
+
+;; All rt_ tokens in s, one per occurrence, before acc. No phrase is assumed: the token is just
+;; the maximal rt_ plus word characters after it, with a non-word boundary before rt_.
+(def- rt-tokens ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find s "rt_" i)))
+    (cond
+      ((fx< k 0) acc)
+      ((or (fx= k 0) (not (rt-char-p (byte s (fx- k 1)))))
+       (rt-tokens s (fx+ k 1) (cons (rt-token-at s k) acc)))
+      (t (rt-tokens s (fx+ k 1) acc)))))
+
+;; The rt_ token starting at k (must start with rt_).
+(def- rt-token-at ((s str) (k i64)) -> str (rt-token-end s (fx+ k 3) (len s) (sub s k (fx+ k 3))))
+
+;; Keep extending the token while word characters follow, added to acc0.
+(def- rt-token-end ((s str) (i i64) (n i64) (acc0 str)) -> str
+  (if (or (fx>= i n) (not (rt-char-p (byte s i)))) acc0
+    (rt-token-end s (fx+ i 1) n (cat acc0 (sub s i (fx+ i 1))))))
+
+;; Lines of s that name a violation, without assuming any phrase after the marker.
+(def- violation-lines ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find s "violation:" i)))
+    (if (fx< k 0) acc
+      (let* ((e (string-find s "\n" k)) (e1 (if (fx< e 0) (len s) e)) (line (sub s k e1)))
+        (violation-lines s (fx+ e1 1) (cons line acc))))))
+
+;; The rt_ set of a row: tokens on its violation lines only, deduplicated, in order of first
+;; appearance reversed for the equality test below.
+(def- row-tokens ((row str)) -> (list str) (rt-tokens (string-join (violation-lines row 0 nil) "\n") 0 nil))
+
+;; True iff a and b hold the same rt_ tokens as sets (order free, duplicates free).
+(def- same-set-p ((a (list str)) (b (list str))) -> bool
+  (and (fx= (dedup-len a 0) (dedup-len b 0)) (all-in a b) (all-in b a)))
+
+;; Number of distinct tokens in xs, added to n.
+(def- dedup-len ((xs (list str)) (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((member (car xs) (cdr xs)) (dedup-len (cdr xs) n))
+    (t (dedup-len (cdr xs) (fx+ n 1)))))
+
+;; True iff every token of xs occurs in ys.
+(def- all-in ((xs (list str)) (ys (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((member (car xs) ys) (all-in (cdr xs) ys))
+    (t nil)))
+
+;; True iff row names an unaudited runtime helper in a violation line: every rt_ token on a
+;; violation line is one of the two known helpers, and there is at least one such line.
+(def- unaudited-calls-named-p ((row str)) -> bool
+  (let* ((ls (violation-lines row 0 nil)) (ts (row-tokens row)))
+    (and (not (null ls)) (not (null ts)) (all-in ts (list "rt_b_str_eq" "rt_b_equal")) (fx> (hits row "violation:" 0 0) 0))))
+
+;; Every violation line in row followed by a non-empty class line: the class text is the run after
+;; "class:" on the next line, trimmed, and must be non-empty. Returns the list of class texts.
+(def- class-texts ((row str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find row "violation:" i)))
+    (if (fx< k 0) acc
+      (let* ((e (string-find row "\n" k)) (e1 (if (fx< e 0) (len row) e))
+             (nb (string-find row "\n" (fx+ e1 1)))
+             (nb1 (if (fx< nb 0) (len row) nb))
+             (next-line (if (fx< e 0) "" (sub row (fx+ e1 1) nb1)))
+             (c (string-find next-line "class:" 0))
+             (ct (if (fx< c 0) "" (trim-class (sub next-line (fx+ c 6) (len next-line))))))
+        (class-texts row (fx+ e1 1) (cons ct acc))))))
+
+;; Trim ASCII whitespace (bytes <= 32) from both ends.
+(def- trim-class ((s str)) -> str (trim-class-r (trim-class-l s)))
+
+;; Trim leading ASCII whitespace.
+(def- trim-class-l ((s str)) -> str
+  (if (or (fx= (len s) 0) (not (fx<= (byte s 0) 32))) s (trim-class-l (sub s 1 (len s)))))
+
+;; Trim trailing ASCII whitespace.
+(def- trim-class-r ((s str)) -> str
+  (if (or (fx= (len s) 0) (not (fx<= (byte s (fx- (len s) 1)) 32))) s (trim-class-r (sub s 0 (fx- (len s) 1)))))
+
+;; True iff every class text is non-empty.
+(def- classes-ok-p ((xs (list str))) -> bool
+  (cond ((null xs) t) ((equal (car xs) "") nil) (t (classes-ok-p (cdr xs)))))
+
+;; Class head of one class text: the run before the first semicolon, trimmed.
+(def- class-head-of ((ct str)) -> str
+  (let ((k (string-find ct ";" 0))) (trim-class (if (fx< k 0) ct (sub ct 0 k)))))
+
+;; Class heads of every violation line in row, in violation order.
+(def- class-heads ((row str)) -> (list str) (reverse (class-heads-in (class-texts row 0 nil) nil)))
+
+;; Heads of cts (which class-texts returns reversed), in order, over indices from the end.
+(def- class-heads-in ((cts (list str)) (acc (list str))) -> (list str)
+  (if (null cts) acc
+    (class-heads-in (cdr cts) (append acc (list (class-head-of (car cts)))))))
+
+;; Expected ordered class heads of a FAIL row for the spec: two compares give a secret branch
+;; between the two unaudited calls, plus the closing unmodeled line; one compare omits those.
+(def- expected-heads ((spec str)) -> (list str)
+  (cond
+    ((s/contains spec "grant-binds") (list "unaudited call" "secret branch" "unaudited call" "unaudited call" "unmodeled (fail closed)"))
+    ((s/contains spec "rec-binds") (list "unaudited call" "secret branch" "unaudited call" "unaudited call" "unmodeled (fail closed)"))
+    ((s/contains spec "inst-eq") (list "unaudited call" "unaudited call" "unmodeled (fail closed)"))
+    ((s/contains spec "chan-eq") (list "unaudited call" "unaudited call" "unmodeled (fail closed)"))
+    (t nil)))
+
+;; True iff row is a PASS row with no violation line at all.
+(def- pass-clean-p ((row str)) -> bool (and (fx= (hits row "violation:" 0 0) 0) (null (row-tokens row))))
+
+;; True iff every rt-naming violation line in ls names exactly rt_b_str_eq and nothing else;
+;; violation lines without any rt token (secret branch and similar) are ignored here.
+(def- viol-rt-ok-p ((ls (list str))) -> bool
+  (cond ((null ls) t)
+        ((null (rt-tokens (car ls) 0 nil)) (viol-rt-ok-p (cdr ls)))
+        ((same-set-p (rt-tokens (car ls) 0 nil) (list "rt_b_str_eq")) (viol-rt-ok-p (cdr ls)))
+        (t nil)))
+
+;; True iff row holds a Level A and a Level B violation line that each name rt_b_str_eq.
+(def- has-both-rt-p ((ls (list str))) -> bool
+  (and (has-level-rt-p ls "violation: [A]") (has-level-rt-p ls "violation: [B]")))
+
+;; True iff some line in ls starts its marker at mark and names rt_b_str_eq.
+(def- has-level-rt-p ((ls (list str)) (mark str)) -> bool
+  (cond ((null ls) nil)
+        ((and (fx> (hits (car ls) mark 0 0) 0) (same-set-p (rt-tokens (car ls) 0 nil) (list "rt_b_str_eq"))) t)
+        (t (has-level-rt-p (cdr ls) mark))))
+
+;; The row of spec at tag verdict is strictly clean: exactly one row of the expected verdict, no
+;; row of the opposite verdict for the same spec and tag, every class non-empty. Clean rows have
+;; zero violation lines and zero rt tokens; planted-leak rows hold both levels with the exact
+;; expected class sequence and every rt-naming line naming rt_b_str_eq.
+(def- row-ok-p ((out str) (verdict str) (tag str) (spec str) (want (list str)) (leaky bool)) -> bool
+  (let* ((r (row out verdict tag spec))
+         (opp (row out (if leaky "PASS" "FAIL") tag spec))
+         (cts (class-texts r 0 nil))
+         (has-viol (fx> (hits r "violation:" 0 0) 0)))
+    (and (not (equal r ""))
+      (equal opp "")
+      (classes-ok-p cts)
+      (same-set-p (row-tokens r) want)
+      (if leaky
+        (and (equal verdict "FAIL") (has-both-rt-p (violation-lines r 0 nil)) (viol-rt-ok-p (violation-lines r 0 nil)) (equal (class-heads r) (expected-heads spec)))
+        (and (equal verdict "PASS") (not has-viol) (pass-clean-p r))))))
+
+;; Those of specs without the expected report at tag, one per line.
+(def- missing ((out str) (tag str) (specs (list str)) (leaky bool)) -> str
+  (if (null specs) ""
+    (let* ((spec (car specs)) (want (if leaky (list "rt_b_str_eq") nil)) (verdict (if leaky "FAIL" "PASS")))
+      (cat (if (row-ok-p out verdict tag spec want leaky) "" (cat "[" tag "] " spec "\n")) (missing out tag (cdr specs) leaky)))))
+
+;; missing at -O1 and at -O2; the tags of AArch64 start with a64-.
+(def- missing-both ((out str) (arch str) (specs (list str)) (leaky bool)) -> str
+  (let ((pre (if (equal arch "aarch64") "a64-" "")))
+    (cat (missing out (cat pre "O1") specs leaky) (missing out (cat pre "O2") specs leaky))))
+
+;; Every CT-CHECK PASS or FAIL row of out, split once on the row markers. The SUMMARY line is not
+;; a verdict row and is not returned.
+(def- parse-ct-rows ((out str)) -> (list str) (rows-from out 0 nil))
+
+;; Rows from index i, prepended by the earliest first.
+(def- rows-from ((out str) (i i64) (acc (list str))) -> (list str)
+  (let* ((kp (string-find out "\nCT-CHECK PASS [" i))
+         (kf (string-find out "\nCT-CHECK FAIL [" i))
+         (k
+           (cond
+             ((fx< kp 0) kf)
+             ((fx< kf 0) kp)
+             ((fx< kp kf) kp)
+             (t kf))))
+    (if (fx< k 0) (reverse acc)
+      (let* ((e (string-find out "\nCT-CHECK " (fx+ k 1)))
+             (r (sub out k (if (fx< e 0) (len out) e))))
+        (rows-from out (fx+ k 1) (cons r acc))))))
+
+;; Key of one row: (verdict tag spec) vectors, or nil when the header is malformed or the levels disagree.
+(def- row-key ((r str)) -> any
+  (let* ((he (string-find r "\n" 1))
+         (hd (if (fx< he 0) (sub r 1 (len r)) (sub r 1 he)))
+         (tag (row-tag hd (fx+ (string-find hd "[" 0) 1)))
+         (spec (row-spec hd tag))
+         (qq (string-find hd "CT-CHECK PASS [" 0)))
+    (if (fx>= qq 0)
+      (if (and (not (equal tag "")) (not (equal spec "")) (row-levels-ok hd "PASS")) (vec "PASS" tag spec) nil)
+      (let ((ww (string-find hd "CT-CHECK FAIL [" 0)))
+        (if (and (fx>= ww 0)
+              (not (equal tag ""))
+              (not (equal spec ""))
+              (row-levels-ok hd "FAIL"))
+          (vec "FAIL" tag spec)
+          nil)))))
+
+(def- row-tag ((head str) (i i64)) -> str
+  (let ((k (string-find head "]" i))) (if (fx< k 0) "" (sub head i k))))
+
+;; Spec of head for tag, between the tag bracket and the first space.
+(def- row-spec ((head str) (tag str)) -> str
+  (let* ((i (fx+ (fx+ (string-find head (cat "[" tag "] ") 0) (len tag)) 3))
+         (k (string-find head " " i)))
+    (if (or (fx< i 0) (fx< k 0)) "" (sub head i k))))
+
+;; True iff head declares the same level for A and B, matching the verdict.
+(def- row-levels-ok ((head str) (v str)) -> bool
+  (let* ((low (if (equal v "PASS") "pass" "fail"))
+         (want (cat "levelA=" low " levelB=" low " ")))
+    (fx> (string-find head want 0) 0)))
+
+;; Lines of out split on newlines, in order, keeping a trailing line with no newline.
+(def- out-lines ((out str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find out "\n" i)))
+    (if (fx< k 0) (if (fx< i (len out)) (reverse (cons (sub out i (len out)) acc)) (reverse acc))
+      (out-lines out (fx+ k 1) (cons (sub out i k) acc)))))
+
+;; Opt flag of a tag.
+(def- opt-of-tag ((tag str)) -> str (if (fx>= (string-find tag "O1" 0) 0) "-O1" "-O2"))
+
+;; Function of a spec, up to the first colon.
+(def- fn-of-spec ((spec str)) -> str
+  (let ((k (string-find spec ":" 0))) (if (fx< k 0) spec (sub spec 0 k))))
+
+;; Number of secret parameters of spec, from its colon-separated param list.
+(def- spec-nparams ((spec str)) -> i64
+  (let* ((k (string-find spec ":" 0)) (ps (if (fx< k 0) "" (sub spec (fx+ k 1) (len spec)))))
+    (if (equal ps "") 0 (fx+ (hits ps "," 0 0) 1))))
+
+;; secret= value of spec: #i:str per secret parameter, in order.
+(def- secret-of-spec ((spec str)) -> str (secret-of-n (spec-nparams spec) 0 ""))
+
+;; Secret list for n params from index i, added to acc.
+(def- secret-of-n ((n i64) (i i64) (acc str)) -> str
+  (if (fx>= i n) acc (secret-of-n n (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (cat "#" (str i) ":str")))))
+
+;; The full expected CT-CHECK line of key (verdict/tag/spec) for arch, single spaces throughout.
+(def- expected-line ((key any) (arch str)) -> str
+  (let* ((v (at key 0)) (tag (at key 1)) (spec (at key 2)) (low (if (equal v "PASS") "pass" "fail")))
+    (cat "CT-CHECK " v " [" tag "] " spec " levelA=" low " levelB=" low " isa=" arch " opt=" (opt-of-tag tag) " fn=" (fn-of-spec spec) " secret=" (secret-of-spec spec))))
+
+;; Full expected lines of expected keys for arch.
+(def- expected-lines ((expected (list any)) (arch str) (acc (list str))) -> (list str)
+  (if (null expected) acc (expected-lines (cdr expected) arch (cons (expected-line (car expected) arch) acc))))
+
+;; Trimmed non-empty CT-CHECK lines of raw lines, each trimmed once.
+(def- trimmed-ct-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (cond ((null lines) acc)
+        (t (let ((tline (trim-class (car lines))))
+             (if (or (equal tline "") (not (s/starts-with tline "CT-CHECK")))
+               (trimmed-ct-lines (cdr lines) acc)
+               (trimmed-ct-lines (cdr lines) (cons tline acc)))))))
+
+;; Count of lines equal to summary, on the trimmed lines.
+(def- count-summary ((lines (list str)) (summary str) (n i64)) -> i64
+  (cond ((null lines) n) ((equal (car lines) summary) (count-summary (cdr lines) summary (fx+ n 1))) (t (count-summary (cdr lines) summary n))))
+
+;; Lines of xs with every occurrence of s removed.
+(def- without-line ((xs (list str)) (s str)) -> (list str)
+  (cond ((null xs) nil)
+        ((equal (car xs) s) (without-line (cdr xs) s))
+        (t (cons (car xs) (without-line (cdr xs) s)))))
+
+;; Number of times s occurs in xs, added to n.
+(def- count-line-in ((xs (list str)) (s str) (n i64)) -> i64
+  (cond ((null xs) n) ((equal (car xs) s) (count-line-in (cdr xs) s (fx+ n 1))) (t (count-line-in (cdr xs) s n))))
+
+;; True iff a and b hold the same lines with the same multiplicities.
+(def- lines-same-set ((a (list str)) (b (list str))) -> bool
+  (cond ((null a) (null b))
+        (t (and (fx> (count-line-in b (car a) 0) 0) (fx= (count-line-in a (car a) 0) (count-line-in b (car a) 0)) (lines-same-set (without-line a (car a)) (without-line b (car a)))))))
+
+;; True iff every trimmed CT-CHECK line of out is an expected full line or exactly one summary.
+(def- exact-lines-ok ((out str) (expected (list any)) (arch str) (summary str)) -> bool
+  (let* ((ct (trimmed-ct-lines (out-lines out 0 nil) nil)) (want (expected-lines expected arch nil)))
+    (and (fx= (count-summary ct summary 0) 1) (lines-same-set (without-line ct summary) want))))
+
+;; True iff out holds exactly the rows of expected (a list of (verdict tag spec) vectors) for arch
+;; with the exact summary line: same count, each expected key once, no extra, duplicate, unknown
+;; or malformed CT-CHECK lines, and every trimmed line exactly equal to its full expected line.
+(def- whole-output-ok ((out str) (expected (list any)) (arch str) (summary str)) -> bool
+  (let ((rows (parse-ct-rows out)))
+    (and (whole-keys-ok (keys-of rows nil) expected) (exact-lines-ok out expected arch summary))))
+
+;; Keys of rows, or nil entry when any row is malformed.
+(def- keys-of ((rows (list str)) (acc (list any))) -> (list any)
+  (if (null rows) acc (keys-of (cdr rows) (cons (row-key (car rows)) acc))))
+
+;; True iff keys is exactly expected as multisets with no nil.
+(def- whole-keys-ok ((keys (list any)) (expected (list any))) -> bool
+  (and (fx= (len keys) (len expected)) (whole-no-nil keys) (whole-same-set keys expected)))
+
+;; True iff no key is nil.
+(def- whole-no-nil ((keys (list any))) -> bool
+  (cond ((null keys) t) ((null (car keys)) nil) (t (whole-no-nil (cdr keys)))))
+
+;; True iff keys and expected hold the same keys with the same multiplicities.
+(def- whole-same-set ((keys (list any)) (expected (list any))) -> bool
+  (cond ((null keys) (null expected))
+        (t (and (fx> (count-key (car keys) keys) 0) (fx> (count-key (car keys) expected) 0) (whole-same-set (remove-key keys (car keys)) (remove-key expected (car keys)))))))
+
+;; Number of times key occurs in keys.
+(def- count-key ((key any) (keys (list any))) -> i64 (count-key-in keys key 0))
+
+;; Count from the head of keys, added to n.
+(def- count-key-in ((keys (list any)) (key any) (n i64)) -> i64
+  (cond ((null keys) n) ((equal (car keys) key) (count-key-in (cdr keys) key (fx+ n 1))) (t (count-key-in (cdr keys) key n))))
+
+;; Keys with the first occurrence of key removed.
+(def- remove-key ((keys (list any)) (key any)) -> (list any)
+  (cond ((null keys) nil) ((equal (car keys) key) (cdr keys)) (t (cons (car keys) (remove-key (cdr keys) key)))))
+
+;; Expected whole-output rows for check-arch: verdict of each spec at each tag.
+(def- tags-for ((arch str)) -> (list str)
+  (if (equal arch "aarch64") (list "a64-O1" "a64-O2") (list "O1" "O2")))
+
+;; Verdict list of length of specs, each entry v.
+(def- verdicts-for ((specs (list str)) (v str)) -> (list str)
+  (if (null specs) nil (cons v (verdicts-for (cdr specs) v))))
+
+;; Verdicts for all specs: clean specs PASS, leak specs FAIL.
+(def- verdicts-mixed ((clean (list str)) (leak (list str))) -> (list str)
+  (append (verdicts-for clean "PASS") (verdicts-for leak "FAIL")))
+
+;; Expected keys for specs with the verdict of list vs, one per tag.
+(def- expected-for ((specs (list str)) (vs (list str)) (tags (list str)) (acc (list any))) -> (list any)
+  (if (null specs) acc
+    (expected-for (cdr specs) (cdr vs) tags (expected-one-tag (car specs) (car vs) tags acc))))
+
+;; One key per tag for a spec with verdict v.
+(def- expected-one-tag ((spec str) (v str) (tags (list str)) (acc (list any))) -> (list any)
+  (if (null tags) acc (expected-one-tag spec v (cdr tags) (cons (vec v (car tags) spec) acc))))
+
+;; Parser self-tests: synthetic verifier output with known rows and tokens.
+(def- self-tests () -> i64 (!io)
+  (let* ((good (cat "\nCT-CHECK PASS [O1] ct/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=ct/ct-eq secret=#0:str,#1:str\n"
+                    "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n"
+                    "  violation: [A] stream_compare/grant-binds: block body_0: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                    "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                    "  violation: [A] stream_compare/grant-binds: block body_0: secret branch condition (br c10)\n"
+                    "  class: secret branch; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq; if it only builds the returned verdict, pass --ct-declassify <fn>\n"
+                    "  violation: [A] stream_compare/grant-binds: block an_5: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                    "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                    "  violation: [B] stream_compare/grant-binds (xfn_1): call to unaudited runtime helper rt_b_str_eq (fail closed)\n"
+                    "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                    "  violation: [B] xfn_1: never returns under the parameter kind spec (spec letter does not match the parameter's runtime type guard?) (fail closed)\n"
+                    "  class: unmodeled (fail closed); hint: the verifier cannot model this code; simplify it or check a smaller function\n"
+                    "\nCT-CHECK SUMMARY FAIL: 1 of 2 checks passed, 1 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+         (pass-with-viol (cat "\nCT-CHECK PASS [O1] ct/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=ct/ct-eq secret=#0:str,#1:str\n"
+                              "  violation: [A] ct/ct-eq: block body_0: secret branch\n"
+                              "  class: secret branch; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq; if it only builds the returned verdict, pass --ct-declassify <fn>\n"))
+         (missing-o2 (cat "\nCT-CHECK PASS [O1] ct/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=ct/ct-eq secret=#0:str,#1:str\n"))
+         (empty-class (cat "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n"
+                           "  violation: [A] f: block b: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                           "  class: \n"))
+         (mixed (cat "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n"
+                     "  violation: [A] f: block b: secret branch condition (br c0)\n"
+                     "  class: secret branch; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq; if it only builds the returned verdict, pass --ct-declassify <fn>\n"
+                     "  violation: [B] f: block b: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                     "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                     "  violation: [C] f: block b: secret branch condition (br c1)\n"
+                     "  class: secret branch; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq; if it only builds the returned verdict, pass --ct-declassify <fn>\n"))
+         (fake-rt (cat "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n"
+                       "  violation: [A] f: call to report_b_str_eq with secret input\n"
+                       "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"))
+         (missing-b (cat "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n"
+                         "  violation: [A] f: block b: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                         "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"))
+         (wrong-helper (cat "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n"
+                             "  violation: [A] f: block b: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                             "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                             "  violation: [B] f (xfn_1): call to unaudited runtime helper rt_b_equal (fail closed)\n"
+                             "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"))
+         (both (cat "\nCT-CHECK PASS [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n"
+                    "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n"
+                    "  violation: [A] f: block b: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                    "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                    "  violation: [B] f (xfn_1): call to unaudited runtime helper rt_b_str_eq (fail closed)\n"
+                    "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"))
+         (extra-fail (cat good "\nCT-CHECK FAIL [O1] stream_compare/cobble:0s,1s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/cobble secret=#0:str,#1:str\n"
+                          "  violation: [A] f: block b: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                          "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                          "  violation: [B] f (xfn_1): call to unaudited runtime helper rt_b_str_eq (fail closed)\n"
+                          "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"))
+         (dup-fail (cat good good))
+         (level-mismatch (cat "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=pass isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n"
+                              "  violation: [A] f: block b: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                              "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                              "  violation: [B] f (xfn_1): call to unaudited runtime helper rt_b_str_eq (fail closed)\n"
+                              "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"))
+         (extra-nonrt (cat "\nCT-CHECK FAIL [O1] stream_compare/inst-eq:0s,1s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/inst-eq secret=#0:str,#1:str\n"
+                           "  violation: [A] f: block b: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                           "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                           "  violation: [B] f (xfn_1): call to unaudited runtime helper rt_b_str_eq (fail closed)\n"
+                           "  class: unaudited call; hint: pass only public values to this builtin or helper, or use a constant-time alternative\n"
+                           "  violation: [B] xfn_1: never returns under the parameter kind spec (spec letter does not match the parameter's runtime type guard?) (fail closed)\n"
+                           "  class: unmodeled (fail closed); hint: the verifier cannot model this code; simplify it or check a smaller function\n"
+                           "  violation: [B] f: block b: secret branch condition (br c9)\n"
+                           "  class: secret branch; hint: replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq; if it only builds the returned verdict, pass --ct-declassify <fn>\n"))
+         (expected-good (list (vec "PASS" "O1" "ct/ct-eq:0s,1s") (vec "FAIL" "O1" "stream_compare/grant-binds:0s,1s,2s,3s")))
+         (good-summary "CT-CHECK SUMMARY FAIL: 1 of 2 checks passed, 1 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")
+         (summary-both (cat good "\nCT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+         (bad-spacing (cat good "\nCT-CHECK FAIL  [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n"))
+         (ct-error (cat good "\nCT-CHECK ERROR: verifier could not run\n"))
+         (bad-isa (cat "\nCT-CHECK PASS [O1] ct/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=ct/ct-eq secret=#0:str,#1:str\n" "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=ppc64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n" "\n" good-summary "\n"))
+         (bad-opt (cat "\nCT-CHECK PASS [O1] ct/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=ct/ct-eq secret=#0:str,#1:str\n" "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O3 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n" "\n" good-summary "\n"))
+         (bad-fn (cat "\nCT-CHECK PASS [O1] ct/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=ct/ct-eq secret=#0:str,#1:str\n" "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/cobble secret=#0:str,#1:str\n" "\n" good-summary "\n"))
+         (tail-summary-no-nl (cat good "CT-CHECK SUMMARY FAIL"))
+         (tail-error-no-nl (cat good "CT-CHECK ERROR: verifier could not run"))
+         (secret-none (cat "\nCT-CHECK PASS [O1] ct/ct-eq:0s,1s levelA=pass levelB=pass isa=x86-64 opt=-O1 fn=ct/ct-eq secret=none\n" "\nCT-CHECK FAIL [O1] stream_compare/grant-binds:0s,1s,2s,3s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=stream_compare/grant-binds secret=#0:str,#1:str,#2:str,#3:str\n" "\n" good-summary "\n"))
+         (indent-summary (cat good "\n  " good-summary "\n"))
+         (indent-pass (cat good "\n  CT-CHECK SUMMARY PASS: 2 of 2 checks passed, 0 failed (isa=x86-64, -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n"))
+         (tab-summary (cat good "\n\t" good-summary "\n"))
+         (crlf-summary (cat good "\r\n" good-summary "\r\n"))
+         (trailing-tab (cat good "\n" good-summary "\t\n"))
+         (r1 (row good "PASS" "O1" "ct/ct-eq:0s,1s")) (r2 (row good "FAIL" "O1" "stream_compare/grant-binds:0s,1s,2s,3s"))
+         (t1 (row-tokens r1)) (t2 (row-tokens r2))
+         (bad (cat (if (and (same-set-p t2 (list "rt_b_str_eq")) (unaudited-calls-named-p r2)) "" "rt extraction failed\n")
+                   (if (same-set-p t1 nil) "" "pass row tokens not empty\n")
+                   (if (same-set-p (list "rt_b_str_eq" "rt_b_equal") (list "rt_b_equal" "rt_b_str_eq")) "" "set equality failed\n")
+                   (if (not (same-set-p (list "rt_b_str_eq" "rt_b_equal") (list "rt_b_str_eq"))) "" "extra token not caught\n")
+                   (if (same-set-p (row-tokens (row fake-rt "FAIL" "O1" "stream_compare/grant-binds:0s,1s,2s,3s")) nil) "" "report_b_str_eq matched rt_b_str_eq\n")
+                   (if (not (row-ok-p pass-with-viol "PASS" "O1" "ct/ct-eq:0s,1s" nil nil)) "" "PASS row with violation passed\n")
+                   (if (not (row-ok-p missing-o2 "PASS" "O2" "ct/ct-eq:0s,1s" nil nil)) "" "missing O2 row passed\n")
+                   (if (not (row-ok-p empty-class "FAIL" "O1" "stream_compare/grant-binds:0s,1s,2s,3s" (list "rt_b_str_eq") t)) "" "empty class passed\n")
+                   (if (not (row-ok-p mixed "FAIL" "O1" "stream_compare/grant-binds:0s,1s,2s,3s" (list "rt_b_str_eq") t)) "" "mixed good-plus-bad row passed as leaky\n")
+                   (if (not (row-ok-p mixed "FAIL" "O1" "stream_compare/grant-binds:0s,1s,2s,3s" nil nil)) "" "mixed good-plus-bad row passed as clean\n")
+                   (if (not (row-ok-p missing-b "FAIL" "O1" "stream_compare/grant-binds:0s,1s,2s,3s" (list "rt_b_str_eq") t)) "" "missing Level B passed\n")
+                   (if (not (row-ok-p wrong-helper "FAIL" "O1" "stream_compare/grant-binds:0s,1s,2s,3s" (list "rt_b_str_eq") t)) "" "wrong helper at one level passed\n")
+                   (if (not (row-ok-p both "PASS" "O1" "stream_compare/grant-binds:0s,1s,2s,3s" nil nil)) "" "PASS beside FAIL passed as clean\n")
+                   (if (not (row-ok-p both "FAIL" "O1" "stream_compare/grant-binds:0s,1s,2s,3s" (list "rt_b_str_eq") t)) "" "FAIL beside PASS passed as leaky\n")
+                   (if (whole-output-ok good expected-good "x86-64" good-summary) "" "good whole output rejected\n")
+                   (if (not (whole-output-ok extra-fail expected-good "x86-64" good-summary)) "" "extra FAIL row passed whole-output\n")
+                   (if (not (whole-output-ok dup-fail expected-good "x86-64" good-summary)) "" "duplicate FAIL row passed whole-output\n")
+                   (if (not (whole-output-ok level-mismatch (list (vec "FAIL" "O1" "stream_compare/grant-binds:0s,1s,2s,3s")) "x86-64" good-summary)) "" "level mismatch passed whole-output\n")
+                   (if (not (row-ok-p extra-nonrt "FAIL" "O1" "stream_compare/inst-eq:0s,1s" (list "rt_b_str_eq") t)) "" "extra non-rt violation passed\n")
+                   (if (not (whole-output-ok summary-both expected-good "x86-64" good-summary)) "" "extra SUMMARY line passed\n")
+                   (if (not (whole-output-ok bad-spacing expected-good "x86-64" good-summary)) "" "two-space row passed\n")
+                   (if (not (whole-output-ok ct-error expected-good "x86-64" good-summary)) "" "CT-CHECK ERROR line passed\n")
+                   (if (not (whole-output-ok bad-isa expected-good "x86-64" good-summary)) "" "wrong isa passed\n")
+                   (if (not (whole-output-ok bad-opt expected-good "x86-64" good-summary)) "" "wrong opt passed\n")
+                   (if (not (whole-output-ok bad-fn expected-good "x86-64" good-summary)) "" "wrong fn passed\n")
+                   (if (not (whole-output-ok tail-summary-no-nl expected-good "x86-64" good-summary)) "" "trailing SUMMARY FAIL without newline passed\n")
+                   (if (not (whole-output-ok tail-error-no-nl expected-good "x86-64" good-summary)) "" "trailing CT-CHECK ERROR without newline passed\n")
+                   (if (not (whole-output-ok secret-none expected-good "x86-64" good-summary)) "" "secret=none row passed\n")
+                   (if (not (whole-output-ok indent-summary expected-good "x86-64" good-summary)) "" "indented second SUMMARY passed\n")
+                   (if (not (whole-output-ok indent-pass expected-good "x86-64" good-summary)) "" "indented SUMMARY PASS line passed\n")
+                   (if (not (whole-output-ok tab-summary expected-good "x86-64" good-summary)) "" "tab-indented SUMMARY passed\n")
+                   (if (not (whole-output-ok crlf-summary expected-good "x86-64" good-summary)) "" "CR-padded SUMMARY passed\n")
+                   (if (not (whole-output-ok trailing-tab expected-good "x86-64" good-summary)) "" "trailing-tab SUMMARY passed\n"))))
+    (report (equal bad "") "parser takes rt_ tokens from violation lines with exact set equality and per-line class checks" bad)))
+
+;; Failures on one target: the shipped comparisons pass, and each planted equal is reported with exit code 1.
+(def- check-arch ((ivf str) (comp str) (dir str) (arch str)) -> i64 (!io !exec)
+  (let* ((all (append (clean-specs) (leak-specs))) (n (str (fx* 2 (len all)))) (tail (cat " (" arch ", -O1 and -O2)"))
+         (tags (tags-for arch)) (pass-vs (verdicts-for all "PASS"))
+         (mixed-vs (verdicts-mixed (clean-specs) (leak-specs)))
+         (ea (expected-for all pass-vs tags nil)) (eb (expected-for all mixed-vs tags nil))
+         (sum-a (cat "CT-CHECK SUMMARY PASS: " n " of " n " checks passed, 0 failed (isa=" arch ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)"))
+         (sum-b (cat "CT-CHECK SUMMARY FAIL: " (str (fx* 2 (len (clean-specs)))) " of " n " checks passed, " (str (fx* 2 (len (leak-specs)))) " failed (isa=" arch ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)"))
+         (a (verify ivf comp dir "lib" arch all)) (ma (missing-both (cdr a) arch all nil))
+         (wa (whole-output-ok (cdr a) ea arch sum-a))
+         (b (verify ivf comp dir "leak" arch all))
+         (mb (cat (missing-both (cdr b) arch (leak-specs) t) (missing-both (cdr b) arch (clean-specs) nil)))
+         (wb (whole-output-ok (cdr b) eb arch sum-b)))
+    (fx+ (report (and (fx= (car a) 0) (equal ma "") wa (s/contains (cdr a) (cat "\nCT-CHECK SUMMARY PASS: " n " of " n " checks passed, 0 failed ")))
+                 (cat n " checks" tail) (cat "exit " (str (car a)) "\n" ma (cdr a)))
+         (report (and (fx= (car b) 1) (equal mb "") wb
+                      (s/contains (cdr b) (cat "\nCT-CHECK SUMMARY FAIL: " (str (fx* 2 (len (clean-specs)))) " of " n " checks passed, " (str (fx* 2 (len (leak-specs)))) " failed ")))
+                 (cat (str (len (leak-specs))) " functions with a planted equal reported" tail) (cat "exit " (str (car b)) "\n" mb (cdr b))))))
+
+;; Write the fixture module to dir/lib.
+(def- write-module ((dir str) (lib str) (leaky bool)) -> i64 (!fs !fs-ro)
+  (let ((d (cat dir "/" lib))) (sh/mkdir-p d) (write-file (cat d "/stream_compare.aln") (compare-text leaky)) 0))
+
+;; == 6. Output comparison at -O1 and -O2 ==
+
+;; Driver that compares the shipped comparison with equal at every byte of a base text.
+(def- parity-driver () -> str
+  (cat "(import ct :as ct)\n"
+       "(def- flip ((s str) (i i64)) -> str (cat (sub s 0 i) (if (fx= (byte s i) 65) \"B\" \"A\") (sub s (fx+ i 1) (len s))))\n"
+       "(def- all-flips ((s str) (i i64)) -> bool\n"
+       "  (if (fx>= i (len s)) t\n"
+       "    (and (not (ct/ct-eq s (flip s i))) (not (equal s (flip s i))) (all-flips s (fx+ i 1)))))\n"
+       "(def- guarded ((a (? str)) (b (? str))) -> bool (and (not (null a)) (not (null b)) (ct/ct-eq a b)))\n"
+       "(def- lens () -> (list i64) (list 0 1 2 3 7 15 16 17 31 32 33 63 64))\n"
+       "(def- fill ((n i64) (seed i64)) -> str (fill-it 0 n seed (strbuf-new n)))\n"
+       "(def- fill-it ((i i64) (n i64) (seed i64) (out !strbuf)) -> str\n"
+       "  (if (fx>= i n) (strbuf-to-str out) (fill-it (fx+ i 1) n seed (strbuf-push-byte! out (fxand (fx+ (fx* i (fx+ seed 31)) (fx* n (fx+ seed 17))) 255)))))\n"
+       "(def- twiddle ((s str) (i i64)) -> str (cat (sub s 0 i) (if (fx= (byte s i) 65) \"B\" \"A\") (sub s (fx+ i 1) (len s))))\n"
+       "(def- lens-ok ((ns (list i64)) (seed i64)) -> bool\n"
+       "  (if (null ns) t\n"
+       "    (let* ((n (car ns)) (s (fill n seed)))\n"
+       "      (and (ct/ct-eq s s) (equal s s)\n"
+       "           (if (fx= n 0) t (and (not (ct/ct-eq s (twiddle s 0))) (not (equal s (twiddle s 0))) (not (ct/ct-eq s (twiddle s (fx- n 1)))) (not (equal s (twiddle s (fx- n 1))))))\n"
+       "           (if (fx< n 2) t (and (not (ct/ct-eq s (twiddle s (fx/ n 2)))) (not (equal s (twiddle s (fx/ n 2))))))\n"
+       "           (if (fx= n 0) t (if (fx= n 1) (not (ct/ct-eq s \"\")) (not (ct/ct-eq s (sub s 0 (fx- n 1))))))\n"
+       "           (lens-ok (cdr ns) seed)))))\n"
+       "(def- cases () -> bool\n"
+       "  (let ((a \"0123456789abcdef0123456789abcdef\"))\n"
+       "    (and (ct/ct-eq a a) (equal a a) (all-flips a 0)\n"
+       "         (ct/ct-eq \"\" \"\") (equal \"\" \"\") (not (ct/ct-eq \"\" \"a\")) (not (equal \"\" \"a\"))\n"
+       "         (not (ct/ct-eq \"abc\" \"abcd\")) (not (equal \"abc\" \"abcd\")) (not (ct/ct-eq \"abcd\" \"abc\"))\n"
+       "         (not (ct/ct-eq \"abc\" \"ab\")) (ct/ct-eq \"\\u00e9\" \"\\u00e9\")\n"
+       "         (equal (guarded nil \"x\") (equal nil \"x\")) (equal (guarded \"x\" nil) (equal \"x\" nil))\n"
+       "         (not (equal 1 \"x\")) (not (stringp 1))\n"
+       "         (lens-ok (lens) 0) (lens-ok (lens) 7))))\n"
+       "(def xa-cli-main () -> i64 !io (if (cases) (progn (print \"PARITY_OK\") 0) (progn (print \"PARITY_FAIL\") 1)))\n"))
+
+;; Run a command with a limit of ten minutes: (exit code . output).
+(def- run ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list "timeout" "-k" "5" "600") argv) nil))) (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Build the output comparison for one target and level and run it: 1 unless it passes.
+(def- check-parity ((alien str) (dir str) (target str) (level str)) -> i64 (!io !exec)
+  (let* ((bin (cat dir "/parity-" target level))
+         (b (run (list alien "--strict-types" level "--target" target "--lib-dir" "lib" "--file" (cat dir "/parity.aln") "--bin" bin)))
+         (r (if (fx= (car b) 0) (run (list bin "--call" "xa-cli-main")) b)))
+    (report (and (fx= (car r) 0) (s/contains (cdr r) "PARITY_OK")) (cat "same result (" target ", " level ")") (cdr r))))
+
+;; The output comparison on x86-64 at -O1 and -O2.
+(def- check-parity-both ((alien str) (dir str)) -> i64 (!io !exec)
+  (fx+ (check-parity alien dir "x86-64-linux" "-O1") (check-parity alien dir "x86-64-linux" "-O2")))
+
+;; Malformed probe driver: fake lane sends raw nil/integer channel acks then a valid ack.
+(def- m3-driver () -> str
+  (cat "(import mvc.stream :as ms)\n(import mvc.stream_live :as msl)\n(import acr_net :as net)\n"
+       "(def- fake-once ((n i64)) -> bool (!io !actors !try)\n"
+       "  (recv-match\n"
+       "    ((ms/LsLaneProbe ch cs reply)\n"
+       "      (progn (let ((tag (vec-ref (ms/LiveLaneAck \"x\" 0 'x) 0)))\n"
+       "         (send reply (vec tag nil cs 'bad)) (send reply (vec tag 42 cs 'bad2)))\n"
+       "         (send reply (ms/LiveLaneAck \"lv:probe:ok\" cs 'ok)) t))\n"
+       "    ((:after 2000) nil)))\n"
+       "(def xa-cli-main () -> i64 (!io !actors !try)\n"
+       "  (let* (((lane (pid ms/StreamCmd)) (spawn (lambda () -> bool (fake-once 0)) nil)) (dl (fx+ (net/acr-monotonic-ns) 5000000000)) (res (msl/stream-live-probe lane \"lv:probe:ok\" 77 dl)))\n"
+       "    (if (equal res '(77 . ok)) (progn (print \"M3_OK\") 0) (progn (print (cat \"M3_FAIL \" (str res))) 1))))\n"))
+
+;; Build and run the malformed probe on x86-64 at -O2: 1 unless it prints M3_OK.
+(def- check-m3 ((alien str) (dir str)) -> i64 (!io !exec)
+  (let* ((bin (cat dir "/m3bin"))
+         (b (run (list alien "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (cat dir "/m3.aln") "--bin" bin)))
+         (r (if (fx= (car b) 0) (run (list bin "--call" "xa-cli-main")) b)))
+    (report (and (fx= (car r) 0) (s/contains (cdr r) "M3_OK")) "malformed LiveLaneAck regression (nil and integer channels skipped, valid returned)" (cdr r))))
+
+;; Build the fixture in a temporary directory and run the static check.
+;; Test the sources, then build the copies in a temporary directory and check both targets. Without the tools a direct run
+;; prints [PASS-WITH-SKIPS] with skipped=N and exits with 0; run_mvc_tests.aln requires the final marker, so there it is a failure.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler"))
+        (alien (sh/realpath-existing "build/alien")) (bad0 (check-sources)) (bad1 (self-tests)))
+    (cond
+      ((not (fx= bad0 0)) 1)
+      ((not (fx= bad1 0)) 1)
+      (t
+       (sh/with-temp-dir "mvc-stream-ct"
+         (lambda ((dir str)) -> i64
+           (let* ((_m (write-module dir "lib" nil)) (_l (write-module dir "leak" t)) (_d (write-file (cat dir "/driver.aln") (driver)))
+                  (_p (write-file (cat dir "/parity.aln") (parity-driver))) (_m3 (write-file (cat dir "/m3.aln") (m3-driver)))
+                  (skips (fx+ (if (or (null ivf) (not (sh/safe-exe-p ivf))) 1 0) (fx+ (if (or (null comp) (not (sh/safe-exe-p comp))) 1 0) (if (null alien) 1 0))))
+                  (badp (if (null alien) 0 (fx+ (check-parity-both alien dir) (check-m3 alien dir)))))
+             (if (fx> skips 0)
+               (progn (if (null ivf) (print "[SKIP] mvc_stream_ct_test: build/alien-ir-verify missing") (if (not (sh/safe-exe-p ivf)) (print "[SKIP] mvc_stream_ct_test: build/alien-ir-verify not safe to run") nil))
+                      (if (null comp) (print "[SKIP] mvc_stream_ct_test: build/alien-compiler missing") (if (not (sh/safe-exe-p comp)) (print "[SKIP] mvc_stream_ct_test: build/alien-compiler not safe to run") nil))
+                      (if (null alien) (print "[SKIP] mvc_stream_ct_test: build/alien missing") nil)
+                      (if (fx= badp 0) (progn (print (cat "[PASS-WITH-SKIPS] mvc_stream_ct_test: some checks did not run (skipped=" (str skips) ")")) (if (not (fx= badp 0)) 1 0)) (progn (print "[FAIL] mvc_stream_ct_test parity or malformed probe") 1)))
+               (let ((bad (fx+ badp (fx+ (check-arch ivf comp dir "x86-64") (check-arch ivf comp dir "aarch64")))))
+                 (if (fx= bad 0) (progn (print "MVC_STREAM_CT_PASSED") 0) 1))))))))))
