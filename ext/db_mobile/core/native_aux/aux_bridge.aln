@@ -1,0 +1,54 @@
+;;; AlienTouch `touch.bridge.db.v1` hint validation for the mobile database core.
+;;;
+;;; Staged Pure-Alien module exercised by the scripted native auxiliary suite.
+;;; adm_core.c owns production execution.
+;;;
+;;; This is the Pure Alien home of `adm_bridge_validate_store_id`, the query-tag validator
+;;; behind it, and `adm_bridge_emit_hint`. Those three were already split between a Typed
+;;; Alien-S codec and a six-line C wrapper, so the work here is mostly to keep the two
+;;; alphabets from drifting. A store id is the bridge subset of a database name, and the
+;;; library validator already owns that rule. A query tag admits three more bytes, because
+;;; it names a query rather than a directory, and it refuses `..` so a tag can never read
+;;; as a path step. Both are pure byte checks over C strings, which means a NUL ends the
+;;; argument and no byte above ASCII ever passes, valid UTF-8 included.
+(module aux_bridge
+  (export bridge-validate-store-id bridge-query-tag-valid-p bridge-emit-hint)
+
+  (import aux_obs :as aux)
+  (import db_mobile.validate :as val)
+
+  ;; AdmStatus for a store id: 0 when it is 1 to 64 bytes of letters, digits, `_`, or `-`,
+  ;; and ADM_ERR_BAD_ARG for anything else, including a missing id.
+  (def bridge-validate-store-id ((store-id (? str))) -> i64
+    (if (and (not (null store-id)) (val/bridge-db-name-valid-p (aux/aux-cstr store-id))) 0 -1))
+
+  ;; True iff byte c belongs in a query tag: letters, digits, `.`, `_`, `:`, or `-`.
+  (def- query-tag-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+        (fx= c 45) (fx= c 46) (fx= c 58) (fx= c 95)))
+
+  ;; True iff s[i..n) is tag bytes with no two dots in a row, where prev byte precedes i.
+  ;; A single leading or trailing dot is fine; only the pair is a traversal shape.
+  (def- query-tag-from ((s str) (i i64) (n i64) (prev i64)) -> bool
+    (or (fx>= i n)
+        (let ((c (char-code-at s i)))
+          (and (query-tag-byte-p c) (not (and (fx= c 46) (fx= prev 46)))
+               (query-tag-from s (fx+ i 1) n c)))))
+
+  ;; True iff the tag is 1 to 64 tag bytes without `..`.
+  (def bridge-query-tag-valid-p ((query-tag (? str))) -> bool
+    (if (null query-tag)
+      nil
+      (let* ((s (aux/aux-cstr query-tag)) (n (len s)))
+        (and (fx>= n 1) (fx<= n 64) (query-tag-from s 0 n 0)))))
+
+  ;; Emit one live hint after validating both names, or ADM_ERR_BAD_ARG without calling
+  ;; anything. A missing callback is not an error; the hint is best effort by design, and
+  ;; the generation passes through unchecked because the bridge only compares it.
+  (def (bridge-emit-hint !e) ((store-id (? str)) (query-tag (? str)) (gen i64)
+                              (cb (? (fn (str str i64) i64 !e)))) -> i64 !e
+    (cond ((or (not (fx= (bridge-validate-store-id store-id) 0))
+               (not (bridge-query-tag-valid-p query-tag)) (null store-id) (null query-tag))
+           -1)
+          ((null cb) 0)
+          (t (let ((_ (cb (aux/aux-cstr store-id) (aux/aux-cstr query-tag) gen))) 0)))))

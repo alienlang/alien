@@ -1,0 +1,338 @@
+;;; !io hosts record actual callback order on stdout for the runner to compare with its oracle.
+
+(import aux_obs :as aux)
+(import aux_sync :as sy)
+(import aux_vec :as vc)
+(import native_aux_fixtures :as fx)
+
+;; Emit one event without ending the case's line.
+(def- trace-call ((event str)) -> bool !io
+  (write-stdout (cat " " event)))
+
+;; Extract the parameter names from typed callback formals during macro expansion.
+(def- trace-param-names ((args (list (list sym)))) -> (list sym)
+  (if (null args) nil (cons (car (car args)) (trace-param-names (cdr args)))))
+
+;; Give each field a module-local dispatcher that keeps its effect parameter visible to
+;; the compiler. The logging lambda can then call the pure specialization of that dispatcher.
+(def- trace-dispatcher-name ((getter sym)) -> sym
+  (let ((name (str getter))) (sym (cat "dispatch-" (sub name (fx+ (string-find name "/" 0) 1) (len name))))))
+
+;; Generate an effect-polymorphic dispatcher for each callback in the host declaration.
+(def- trace-dispatchers (host-type fields)
+  (if (null fields) nil
+    (let* ((field (car fields)) (getter (nth 0 field)) (params (nth 2 field))
+           (result (nth 3 field)) (dispatch (trace-dispatcher-name getter)))
+      (cons `(def- (,dispatch !e) ((h (,host-type !e)) ,@params) -> ,result !e
+               (funcall (,getter h) ,@(trace-param-names params)))
+            (trace-dispatchers host-type (cdr fields))))))
+
+;; Wrap every scripted callback with a trace line prefix.
+(def- trace-wrappers (fields)
+  (if (null fields) nil
+    (let* ((field (car fields)) (dispatch (trace-dispatcher-name (nth 0 field)))
+           (event (nth 1 field)) (params (nth 2 field)) (result (nth 3 field)))
+      (cons `(lambda ,params -> ,result
+               (progn (trace-call ,event) (,dispatch h ,@(trace-param-names params))))
+            (trace-wrappers (cdr fields))))))
+
+;; Define a host adapter that keeps the scripted answers and adds an ordered trace.
+(defmacro def-traced-host (name host-type ctor &rest fields)
+  `(progn
+     ,@(trace-dispatchers host-type fields)
+     (def- ,name ((h (,host-type !pure))) -> (,host-type !io) !io
+       (,ctor ,@(trace-wrappers fields)))))
+
+;; Decode the notification's wire LSN, including both 32-bit words.
+(def- request-lsn ((req str)) -> str
+  (let ((lsn (aux/aux-mv-int req 21)))
+    (if (null lsn) "invalid" (str (car lsn)))))
+
+;; Identify the outbound opcode and the LSN carried by publication requests.
+(def- request-event ((req str)) -> str
+  (let ((op (bytes-u32-at req 12)))
+    (case op
+      (64 (cat "OP-PERSISTED(" (request-lsn req) ")"))
+      (65 (cat "OP-FLUSHED(" (request-lsn req) ")"))
+      (66 "OP-PERSIST-FAILED")
+      (else (cat "send-engine(" (str op) ")")))))
+
+;; Trace the sync callbacks, including publication and failure notifications.
+(def-traced-host trace-sync sy/SyncHost sy/make-synchost
+    (sy/synchost-materialize "materialize" ((s sy/SyncState)) (pair sy/SyncState (pair i64 i64)))
+    (sy/synchost-rotate (cat "rotate(" (str seq) ")") ((s sy/SyncState) (seq i64)) (pair sy/SyncState i64))
+    (sy/synchost-send-engine (request-event req) ((s sy/SyncState) (req str)) (pair i64 str))
+    (sy/synchost-append-log
+      (cat "append-log(" (str seq) "," (str lsn) "," (if (equal b "sealed-frame") b (fx/payload-summary b)) ")")
+      ((seq i64) (lsn i64) (b str)) i64)
+    (sy/synchost-flush-log (cat "flush-log(" (str seq) ")") ((seq i64)) (pair i64 i64))
+    (sy/synchost-file-size (cat "file-size(" name ")") ((name str)) (? i64))
+    (sy/synchost-durability-lost (cat "durability-lost(" (str lo) "," (str hi) ")") ((lo i64) (hi i64)) i64)
+    (sy/synchost-seal-frame
+      (cat "seal-frame(" (str (sy/syncstate-active-log-seq s)) "," (str (sy/syncstate-active-log-offset s))
+           "," (str lsn) "," (fx/payload-summary b) ")")
+      ((s sy/SyncState) (lsn i64) (b str)) (pair i64 str))
+    (sy/synchost-alloc-ok (cat "alloc-ok(" (str n) ")") ((n i64)) bool))
+
+;; Trace the vector callbacks, including descriptor cleanup, reservation release and revocation.
+(def-traced-host trace-vec vc/VecHost vc/make-vechost
+    (vc/vechost-materialize "materialize" ((s vc/VecState)) (pair vc/VecState i64))
+    (vc/vechost-jetsam-available "jetsam-available" () i64)
+    (vc/vechost-open-and-stage
+      (cat "open-and-stage(" path "," (if copy "copy" "in-place") "," (str seq) "," (str id) ")")
+      ((s vc/VecState) (path str) (copy bool) (seq i64) (id i64)) vc/VecStage)
+    (vc/vechost-close-fd (cat "close-fd(" (str fd) ")") ((fd i64)) i64)
+    (vc/vechost-unlink-staged (cat "unlink-staged(" name ")") ((name str)) i64)
+    (vc/vechost-alloc-ok (cat "alloc-ok(" (str n) ")") ((n i64)) bool)
+    (vc/vechost-read-heap (cat "read-heap(" (str fd) "," (str n) ")") ((fd i64) (n i64)) (? str))
+    (vc/vechost-va-reserve (cat "va-reserve(" (str n) ")") ((n i64)) (pair i64 i64))
+    (vc/vechost-va-release (cat "va-release(" (str res) ")") ((res i64)) i64)
+    (vc/vechost-mmap-file (cat "mmap-file(" (str fd) "," (str n) ")") ((fd i64) (n i64)) (pair i64 i64))
+    (vc/vechost-register-ext (cat "register-ext(" (str base) "," (str n) "," (str inc) "," (str res) ")")
+      ((base i64) (n i64) (inc i64) (res i64)) i64)
+    (vc/vechost-munmap (cat "munmap(" (str base) "," (str n) ")") ((base i64) (n i64)) bool)
+    (vc/vechost-va-quarantine (cat "va-quarantine(" (str res) "," (str lo) "," (str hi) ")")
+      ((res i64) (lo i64) (hi i64)) i64)
+    (vc/vechost-mark-unmap-quar "mark-unmap-quar" () i64)
+    (vc/vechost-page-size "page-size" () i64)
+    (vc/vechost-revoke (cat "revoke(" (str tok) "," (if worker "worker" "caller") ")")
+      ((tok i64) (worker bool)) (pair i64 i64))
+    (vc/vechost-vec-ext-supported "vec-ext-supported" () bool)
+    ;; Every external reopen must consume its pending binding successfully (bind=1 in the oracle).
+    (vc/vechost-vec-reopen-ext
+      (let ((bound (vc/vec-consume-pending-bind (vc/vecstate-pending-bind s) tok (vc/vecstate-incarnation s) meta)))
+        (cat "vec-reopen-ext(" (str tok) "," (fx/payload-summary meta) ",bind=" (str (cdr bound)) ")"))
+      ((s vc/VecState) (meta str) (tok i64)) vc/VecEngineReply)
+    (vc/vechost-vec-op
+      (cat "vec-op(" (str mode) "," (str id) "," (fx/payload-summary meta) "," (fx/payload-summary heap) ")")
+      ((s vc/VecState) (mode i64) (id i64) (meta str) (heap str)) vc/VecEngineReply)
+    (vc/vechost-serve-vec
+      (cat "serve-vec(" (str op) "," (fx/payload-summary b) "," (str n) "," (fx/payload-summary meta) "," (str arg) ")")
+      ((s vc/VecState) (op i64) (b str) (n i64) (meta str) (arg i64)) (pair i64 i64))
+    (vc/vechost-read-engine (cat "read-engine(" (str n) ")") ((s vc/VecState) (n i64)) vc/VecEngineReply)
+    (vc/vechost-export-preflight (cat "export-preflight(" path ")") ((s vc/VecState) (path str)) vc/VecStage)
+    (vc/vechost-export-engine (cat "export-engine(" (str id) "," (str cap) ")")
+      ((s vc/VecState) (id i64) (cap i64)) vc/VecEngineReply)
+    (vc/vechost-export-commit (cat "export-commit(" (str fd) "," leaf "," (fx/payload-summary b) ")")
+      ((fd i64) (leaf str) (b str)) i64))
+
+;; Run one sync path and end its trace with the public status.
+(def- sync-case ((label str) (h (sy/SyncHost !pure)) (s sy/SyncState) (op i64) (cap i64)) -> bool !io
+  (write-stdout label)
+  (let (((host (sy/SyncHost !io)) (trace-sync h)))
+    (write-stdout (cat " => " (str (sy/syncresult-status (sy/db-sync-step-durable host s (fx/sync-req op) cap t))) "\n"))))
+
+;; Override the initial reply and notification statuses before wrapping the host.
+(def- sync-reply ((raw str) (persisted i64) (flushed i64)) -> (sy/SyncHost !pure)
+  (sy/synchost-with-send-engine (fx/sync-host)
+    (lambda ((_s sy/SyncState) (req str)) -> (pair i64 str) (fx/sync-answer raw persisted flushed req))))
+
+;; Exercise append, notification, flush, loss, refusal, rotation and delivery ordering.
+(def- sync-cases () -> bool !io
+  (let* ((s (sy/syncstate-with-next-log-seq
+              (sy/syncstate-with-active-log-name (sy/syncstate-with-active-log-seq (sy/sync-state-new) 7) "log-7.adml")
+              8))
+         (old (sy/syncstate-with-flushed-lsn (sy/syncstate-with-appended-lsn s 10) 4))
+         (sealed (sy/syncstate-with-sealed old t))
+         (mismatch (fx/log-frame 4294967307))
+         (short (fx/rep 65 15))
+         (raw (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) t)))
+         (h (sync-reply raw 0 0))
+         (append-fail (sy/synchost-with-append-log h (lambda ((_q i64) (_lsn i64) (_b str)) -> i64 -16)))
+         (flush-fail (sy/synchost-with-flush-log h (lambda ((_q i64)) -> (pair i64 i64) (cons -16 0))))
+         (full (sy/synchost-with-file-size (sync-reply (fx/admr-null 109) 0 0)
+                 (lambda ((_name str)) -> (? i64) 8388608))))
+    (sync-case "sync/append" (fx/sync-host) s 51 4096)
+    (sync-case "sync/flush" h old 51 4096)
+    (sync-case "sync/none" h (sy/syncstate-with-dur-mode old 0) 51 4096)
+    (sync-case "sync/full" (sync-reply (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) nil)) 0 0)
+               (sy/syncstate-with-dur-mode old 2) 51 4096)
+    (sync-case "sync/persisted-status" (sync-reply raw 110 0) old 51 4096)
+    (sync-case "sync/flushed-status" (sync-reply raw 0 914) old 51 4096)
+    (sync-case "sync/append-fail" append-fail old 51 4096)
+    (sync-case "sync/append-fail-without-loss" append-fail s 51 4096)
+    (sync-case "sync/flush-fail" flush-fail old 51 4096)
+    (sync-case "sync/rotate" full old 51 4096)
+    (sync-case "sync/rotate-flush-fail"
+               (sy/synchost-with-flush-log full (lambda ((_q i64)) -> (pair i64 i64) (cons -16 0))) old 51 4096)
+    (sync-case "sync/materialize" h (sy/syncstate-with-open-end-deferred s t) 51 4096)
+    (sync-case "sync/park" h s 51 10)
+    (sync-case "sync/negative-cap" h s 51 -1)
+    (sync-case "sync/lsn-mismatch"
+               (sync-reply (fx/admr 0 (fx/group-body 11 mismatch nil)) 0 0) sealed 48 4096)
+    (sync-case "sync/short-sealed"
+               (sync-reply (fx/admr 0 (fx/group-body 11 short nil)) 0 0) sealed 48 4096)
+    (sync-case "sync/unsealed-lsn-mismatch"
+               (sync-reply (fx/admr 0 (fx/sync-body 11 mismatch nil)) 0 0) old 51 4096)
+    (sync-case "sync/short-unsealed"
+               (sync-reply (fx/admr 0 (fx/sync-body 11 short nil)) 0 0) old 51 4096)
+    (sync-case "sync/empty-engine-reply" (sync-reply "" 0 0) s 51 4096)
+    (sync-case "sync/persisted-rpc"
+               (sy/synchost-with-send-engine h (lambda ((_s sy/SyncState) (req str)) -> (pair i64 str)
+                 (if (fx= (bytes-u32-at req 12) 64) (cons -14 "") (fx/sync-answer raw 0 0 req))))
+               s 51 4096)
+    (sync-case "sync/no-frame" (sync-reply (fx/admr 0 (fx/sync-body 11 "" t)) 0 0) s 51 4096)
+    (sync-case "sync/sealed" (sync-reply (fx/admr 0 (fx/group-body 11 (fx/log-frame 11) nil)) 0 0)
+               (sy/syncstate-with-sealed s t) 48 4096)))
+
+;; Finish a vector trace with its public status and the remaining shell reservation.
+(def- trace-vec-result ((r vc/VecResult)) -> bool !io
+  (write-stdout (cat " => " (str (vc/vecresult-status r)) " reserved="
+                     (str (vc/vecstate-shell-reserved (vc/vecresult-state r))) "\n")))
+
+;; Run a traced reopen, passing the result to cases that also assert the retained state.
+(def- reopen-case ((label str) (h (vc/VecHost !pure)) (s vc/VecState) (max i64) (flags i64)) -> vc/VecResult !io
+  (write-stdout label)
+  (let* (((host (vc/VecHost !io)) (trace-vec h))
+         (r (vc/db-vec-reopen-file host s 3 2 "in.admh" max flags)))
+    (trace-vec-result r)
+    r))
+
+;; Control the stage result while deliberately preserving a supplied name for in-place opens.
+(def- with-stage ((h (vc/VecHost !pure)) (size i64) (name str)) -> (vc/VecHost !pure)
+  (vc/vechost-with-open-and-stage h
+    (lambda ((_s vc/VecState) (_path str) (_copy bool) (_seq i64) (_sid i64)) -> vc/VecStage
+      (vc/make-vecstage 0 9 size name))))
+
+;; Control the external engine reply to distinguish aborts, traps and transport failures.
+(def- with-ext ((h (vc/VecHost !pure)) (reply vc/VecEngineReply)) -> (vc/VecHost !pure)
+  (vc/vechost-with-vec-reopen-ext h
+    (lambda ((_s vc/VecState) (_meta str) (_tok i64)) -> vc/VecEngineReply reply)))
+
+;; Exercise mapping, fallback and revocation. An unknown outcome keeps the token and stage.
+(def- mapping-cases () -> bool !io
+  (let* ((s (vc/vec-state-new))
+         (h (fx/vec-host))
+         (enomem (vc/vechost-with-mmap-file h (lambda ((_fd i64) (_n i64)) -> (pair i64 i64) (cons 0 12))))
+         (eio (vc/vechost-with-mmap-file h (lambda ((_fd i64) (_n i64)) -> (pair i64 i64) (cons 0 5))))
+         (no-reg (vc/vechost-with-register-ext h (lambda ((_base i64) (_n i64) (_inc i64) (_res i64)) -> i64 0)))
+         (quarantine (vc/vechost-with-munmap no-reg (lambda ((_base i64) (_n i64)) -> bool nil)))
+         (abort (with-ext h (fx/vec-reply (fx/admr-null 908))))
+         (stuck (vc/vechost-with-revoke abort (lambda ((_tok i64) (_worker bool)) -> (pair i64 i64) (cons 0 -13))))
+         (rpc (with-ext (with-stage h 100 (cat "stage" (bytes-byte 0) (fx/rep 65 100)))
+                        (vc/make-vecenginereply -14 t -15 nil ""))))
+    (reopen-case "vec/mapped" h s 100 0)
+    (reopen-case "vec/unsupported" (vc/vechost-with-vec-ext-supported h (lambda () -> bool nil)) s 100 0)
+    (reopen-case "vec/reserve-fail" (vc/vechost-with-va-reserve h (lambda ((_n i64)) -> (pair i64 i64) (cons -1 0)))
+                 s 100 0)
+    (reopen-case "vec/enomem" enomem s 100 0)
+    (reopen-case "vec/eio" eio s 100 0)
+    (reopen-case "vec/in-place-eio" eio s 100 1)
+    (reopen-case "vec/empty-stage-eio" (with-stage eio 100 "") s 100 0)
+    (reopen-case "vec/register-fail" no-reg s 100 0)
+    (reopen-case "vec/quarantine" quarantine s 100 0)
+    (reopen-case "vec/abort" abort s 100 0)
+    (reopen-case "vec/abort-stuck" stuck s 100 0)
+    (reopen-case "vec/abi-abort" (with-ext h (vc/make-vecenginereply 0 t -15 nil "")) s 100 0)
+    (let ((empty (with-ext h (fx/vec-reply (fx/vec-receipt 0 0 "")))))
+      (reopen-case "vec/empty-map" empty s 100 0)
+      (reopen-case "vec/empty-map-stuck"
+                   (vc/vechost-with-revoke empty (lambda ((_tok i64) (_worker bool)) -> (pair i64 i64) (cons -14 0)))
+                   s 100 0))
+    (reopen-case "vec/abort-in-place" abort s 100 1)
+    (reopen-case "vec/trap" (with-ext h (vc/make-vecenginereply 0 t 0 t "")) s 100 0)
+    (reopen-case "vec/bad-receipt" (with-ext h (fx/vec-reply "bad")) s 100 0)
+    (let* ((r (reopen-case "vec/rpc-unknown" rpc s 100 0))
+           (rows (vc/vecstate-mapped (vc/vecresult-state r))))
+      (and (not (null rows)) (fx= (vc/vecmapped-tok (car rows)) 77)
+           (equal (vc/vecmapped-stage (car rows)) "stage")))))
+
+;; Exercise heap cleanup on every exit and check both U60 accounting guards independently.
+(def- heap-cases () -> bool !io
+  (let* ((s (vc/vecstate-with-shell-reserved (vc/vecstate-with-mmap-active (vc/vec-state-new) nil) 23))
+         (unlimited (vc/vecstate-with-reserved-bytes s 0))
+         (h (fx/vec-host))
+         (max (aux/AUX-U60-MAX))
+         (no-alloc (vc/vechost-with-alloc-ok h (lambda ((_n i64)) -> bool nil)))
+         (no-read (vc/vechost-with-read-heap h (lambda ((_fd i64) (_n i64)) -> (? str) nil)))
+         (no-admit (vc/vechost-with-jetsam-available h (lambda () -> i64 0)))
+         (rpc (vc/vechost-with-vec-op h
+                (lambda ((_s vc/VecState) (_m i64) (_id i64) (_meta str) (_b str)) -> vc/VecEngineReply
+                  (vc/make-vecenginereply -14 t 0 nil "")))))
+    (reopen-case "vec/heap" h s 100 0)
+    (reopen-case "vec/in-place-heap" h s 100 1)
+    (reopen-case "vec/empty-stage-heap" (with-stage h 100 "") s 100 0)
+    (let ((serve (vc/vecstate-with-use-r1 s nil)))
+      (reopen-case "vec/serve" h serve 100 0)
+      (reopen-case "vec/serve-hint-fail"
+                   (vc/vechost-with-serve-vec h
+                     (lambda ((_s vc/VecState) (_op i64) (_b str) (_n i64) (_m str) (_a i64)) -> (pair i64 i64)
+                       (cons 0 20)))
+                   serve 100 0)
+      (reopen-case "vec/serve-read-fail"
+                   (vc/vechost-with-read-engine h
+                     (lambda ((_s vc/VecState) (_n i64)) -> vc/VecEngineReply
+                       (vc/make-vecenginereply -14 t 0 nil "")))
+                   serve 100 0))
+    (reopen-case "vec/heap-rpc" rpc s 100 0)
+    (reopen-case "vec/heap-oom" no-alloc s 100 0)
+    (reopen-case "vec/heap-read-fail" no-read s 100 0)
+    (reopen-case "vec/heap-admission" no-admit s 100 0)
+    (reopen-case "vec/heap-oversize" h s 99 0)
+    (reopen-case "vec/heap-peak-overflow" (with-stage no-alloc max "stage") s max 0)
+    (let* ((r (reopen-case "vec/heap-retained-overflow" h (vc/vecstate-with-heap-retained unlimited max) 100 0))
+           (e (reopen-case "vec/heap-extra-overflow" h (vc/vecstate-with-heap-extra unlimited max) 100 0))
+           (rs (vc/vecresult-state r))
+           (es (vc/vecresult-state e)))
+      (and (null (vc/vecstate-heap rs)) (null (vc/vecstate-heap es))
+           (fx= (vc/vecstate-heap-retained rs) max) (fx= (vc/vecstate-heap-extra es) max)
+           (fx= (vc/vecstate-shell-reserved rs) 23) (fx= (vc/vecstate-shell-reserved es) 23)))))
+
+;; Drive a named retirement through rebuild or drop and trace its cleanup.
+(def- retirement-case ((label str) (h (vc/VecHost !pure)) (kind i64) (rebuild bool)) -> bool !io
+  (write-stdout label)
+  (let* ((row (vc/make-vecmapped kind "old" "old.admh" 3 80 55))
+         (s (vc/vecstate-with-mapped-cap (vc/vecstate-with-mapped (vc/vec-state-new) (list row)) 8))
+         (host (trace-vec
+                 (vc/vechost-with-vec-op h
+                   (lambda ((_s vc/VecState) (_mode i64) (_id i64) (_m str) (_b str)) -> vc/VecEngineReply
+                     (fx/vec-reply (if rebuild (fx/vec-receipt 2 9 "old") (fx/vec-drop-receipt "old")))))))
+         (r (if rebuild (vc/db-vec-rebuild host s 3) (vc/db-vec-drop host s 3))))
+    (trace-vec-result r)))
+
+;; Trace one export from destination preflight to descriptor close.
+(def- export-case ((label str) (h (vc/VecHost !pure))) -> bool !io
+  (write-stdout label)
+  (trace-vec-result (vc/db-vec-export-file (trace-vec h) (vc/vec-state-new) 17 "out.admh")))
+
+;; Exercise destination preparation, allocation, retries, output validation and close.
+(def- export-cases ((h (vc/VecHost !pure))) -> bool !io
+  (export-case "vec/export" h)
+  (export-case "vec/export-destination"
+               (vc/vechost-with-export-preflight h
+                 (lambda ((_s vc/VecState) (_p str)) -> vc/VecStage (vc/make-vecstage -1 -1 0 ""))))
+  (export-case "vec/export-oom" (vc/vechost-with-alloc-ok h (lambda ((_n i64)) -> bool nil)))
+  (export-case "vec/export-rpc"
+               (vc/vechost-with-export-engine h
+                 (lambda ((_s vc/VecState) (_id i64) (_cap i64)) -> vc/VecEngineReply
+                   (vc/make-vecenginereply -14 t 0 nil ""))))
+  (export-case "vec/export-resize"
+               (vc/vechost-with-export-engine h
+                 (lambda ((_s vc/VecState) (_id i64) (cap i64)) -> vc/VecEngineReply
+                   (if (fx= cap 4194304)
+                     (vc/make-vecenginereply 0 t -5000064 nil "")
+                     (vc/make-vecenginereply 0 t 84 nil (fx/rep 66 84))))))
+  (export-case "vec/export-repeated-resize"
+               (vc/vechost-with-export-engine h
+                 (lambda ((_s vc/VecState) (_id i64) (_cap i64)) -> vc/VecEngineReply
+                   (vc/make-vecenginereply 0 t -5000064 nil ""))))
+  (export-case "vec/export-commit-fail"
+               (vc/vechost-with-export-commit h (lambda ((_fd i64) (_name str) (_b str)) -> i64 -16)))
+  (export-case "vec/export-short"
+               (vc/vechost-with-export-engine h
+                 (lambda ((_s vc/VecState) (_id i64) (_cap i64)) -> vc/VecEngineReply
+                   (vc/make-vecenginereply 0 t 85 nil (fx/rep 66 84))))))
+
+;; Run both !io host specializations on native and WASI.
+(def xa-cli-main () -> i64 !io
+  (sync-cases)
+  (let* ((mapped (mapping-cases))
+         (heap (heap-cases))
+         (h (fx/vec-host)))
+    (retirement-case "vec/rebuild-retire" h 1 t)
+    (retirement-case "vec/drop-retire-in-place" h 2 nil)
+    (retirement-case "vec/rebuild-retire-stuck"
+                     (vc/vechost-with-revoke h (lambda ((_tok i64) (_worker bool)) -> (pair i64 i64) (cons 0 -13)))
+                     1 t)
+    (export-cases h)
+    (if (and mapped heap (fx= (fxor 1 1) 1) (fx= (fxxor 1 1) 0)) 0 1)))

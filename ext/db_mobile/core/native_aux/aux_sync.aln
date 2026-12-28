@@ -1,0 +1,392 @@
+;;; Durable sync orchestration for the mobile database core, without the sealed envelope.
+;;;
+;;; Staged Pure-Alien module exercised by the scripted native auxiliary suite.
+;;; adm_core.c owns production execution.
+;;;
+;;; `adm_db_sync_step_durable` is three lines in C, but they select the sync half of
+;;; `db_exec_durable`, and that half is where the care lives. The original reply stays
+;;; owned across log publication, a storage-full answer earns exactly one rotation and
+;;; one retry, a sync with no frame is a no-op rather than a bad record, and an undersized
+;;; caller buffer parks the reply for the next read instead of losing it. The planner
+;;; leaves for all of that are already Typed Alien-S; this module carries the same rules
+;;; over Alien values and calls the engine, the store, rotation, and deferred open-end
+;;; materialization through one host record.
+;;;
+;;; Reply wiping for sealed databases is an open cutover item. The public path refuses sealed
+;;; pass and step requests,
+;;; and a sealed group request still produces a frame the sealed lane has to wrap, so the
+;;; host offers that one hook and this module never touches keys or envelopes. Sync cursor
+;;; and LSN persistence ride inside the engine's frame; the core's part is appending that
+;;; frame before it publishes the LSN, which is the order kept below.
+(module aux_sync
+  (export
+    SyncState make-syncstate syncstate-direct-owner syncstate-sealed syncstate-lifecycle
+    syncstate-thread-started syncstate-engine-handle syncstate-open-end-deferred syncstate-dur-mode
+    syncstate-writable syncstate-active-log-seq syncstate-active-log-name syncstate-active-log-offset
+    syncstate-next-log-seq syncstate-appended-lsn syncstate-flushed-lsn syncstate-pending
+    syncstate-with-direct-owner syncstate-with-sealed syncstate-with-lifecycle
+    syncstate-with-thread-started syncstate-with-engine-handle syncstate-with-open-end-deferred
+    syncstate-with-dur-mode syncstate-with-writable syncstate-with-active-log-seq
+    syncstate-with-active-log-name syncstate-with-active-log-offset syncstate-with-next-log-seq
+    syncstate-with-appended-lsn syncstate-with-flushed-lsn syncstate-with-pending sync-state-new
+    SyncHost make-synchost synchost-materialize synchost-rotate synchost-send-engine
+    synchost-append-log synchost-flush-log synchost-file-size synchost-durability-lost
+    synchost-seal-frame synchost-alloc-ok
+    synchost-with-materialize synchost-with-rotate synchost-with-send-engine synchost-with-append-log
+    synchost-with-flush-log synchost-with-file-size synchost-with-durability-lost synchost-with-seal-frame
+    synchost-with-alloc-ok
+    SyncResult make-syncresult syncresult-state syncresult-status syncresult-out syncresult-out-len
+    SyncFrame make-syncframe syncframe-lsn syncframe-bytes syncframe-flush
+    sync-small-request sync-admr-status-reply sync-pass-request sync-step-request
+    sync-parse-response sync-flush-locked db-sync-step-durable)
+
+  (import aux_obs :as aux)
+
+  ;; The handle fields durable sync reads or moves. Lifecycle uses the C state numbers, so
+  ;; only 0 is live, and pending is the reply an undersized caller buffer could not take.
+  (struct SyncState
+    (direct-owner bool) (sealed bool) (lifecycle i64) (thread-started bool) (engine-handle i64)
+    (open-end-deferred bool) (dur-mode i64) (writable bool) (active-log-seq i64)
+    (active-log-name str) (active-log-offset i64) (next-log-seq i64) (appended-lsn i64)
+    (flushed-lsn i64) (pending (? str)))
+
+  ;; A live, unsealed, normal-durability handle on log 1. Tests and adapters adjust the
+  ;; fields their scenario cares about with the generated updaters.
+  (def sync-state-new () -> SyncState
+    (make-syncstate t nil 0 t 1 nil 1 t 1 "log-1.adml" 36 2 0 0 nil))
+
+  ;; Effects the surrounding core owns. Materialize returns its status plus any ADMR status
+  ;; it wants delivered verbatim, rotate receives the sequence this module already claimed,
+  ;; and send-engine returns a transport status beside the reply bytes. Flush-log reports
+  ;; the store's own flushed LSN, since the target is the largest of three candidates.
+  (struct (SyncHost !e)
+    (materialize (fn (SyncState) (pair SyncState (pair i64 i64)) !e))
+    (rotate (fn (SyncState i64) (pair SyncState i64) !e))
+    (send-engine (fn (SyncState str) (pair i64 str) !e))
+    (append-log (fn (i64 i64 str) i64 !e))
+    (flush-log (fn (i64) (pair i64 i64) !e))
+    (file-size (fn (str) (? i64) !e))
+    (durability-lost (fn (i64 i64) i64 !e))
+    (seal-frame (fn (SyncState i64 str) (pair i64 str) !e))
+    (alloc-ok (fn (i64) bool !e)))
+
+  ;; What a public call leaves behind: the newest state, an AdmStatus, the bytes that fit
+  ;; the caller's buffer, and the length the caller needed either way.
+  (struct SyncResult (state SyncState) (status i64) (out (? str)) (out-len i64))
+
+  ;; The persistence tail of a sync reply: the LSN, the log frame carrying the cursor and
+  ;; register changes, and whether the engine asked for a flush before publication.
+  (struct SyncFrame (lsn i64) (bytes str) (flush bool))
+
+  ;; A framed message: magic, version, total length, code, body, and the trailing CRC32C.
+  (def- frame-message ((magic str) (code i64) (body str)) -> str
+    (let* ((total (fx+ (fx+ 16 (len body)) 4))
+           ((sb !strbuf)
+            (strbuf-push-str!
+              (strbuf-push-u32!
+                (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new total) magic) 1) total)
+                (fxand code 4294967295))
+              body))
+           (pre (strbuf-to-str sb)))
+      (cat pre (bytes-u32 (bytes-crc32c pre 0 (len pre))))))
+
+  ;; One MvInt.
+  (def- mv-int-bytes ((v i64)) -> str
+    (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte! (strbuf-new 9) 3) v)))
+
+  ;; One tagged span.
+  (def- mv-span-bytes ((tag i64) (s str)) -> str
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! (strbuf-new (fx+ 5 (len s))) tag)
+                                                      (len s))
+                                     s)))
+
+  ;; A list header for cnt elements.
+  (def- mv-list-head ((cnt i64)) -> str
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 5) 7) cnt)))
+
+  ;; The small storage notifications sync sends: kind 0 carries MvNull (persist failed),
+  ;; kind 1 carries [a0] (a persisted or flushed LSN), and kind 5 is the canonical
+  ;; 21-byte ADMR error whose status rides where an opcode would.
+  (def sync-small-request ((op i64) (kind i64) (a0 i64)) -> (? str)
+    (cond ((fx= kind 0) (frame-message "ADMQ" op (bytes-byte 0)))
+          ((fx= kind 1) (frame-message "ADMQ" op (cat (mv-list-head 1) (mv-int-bytes a0))))
+          ((fx= kind 5) (frame-message "ADMR" op (bytes-byte 0)))
+          (t nil)))
+
+  ;; The exact ADMR error a deferred materialization delivers for status 914 or 110.
+  (def sync-admr-status-reply ((status i64)) -> str
+    (let ((r (sync-small-request status 5 0))) (if (null r) "" r)))
+
+  ;; An OP-SYNC-PASS request, [peer, pass-id, budget], inside the capacity the C framing
+  ;; reserves. A peer that cannot fit a 16 MiB request gets no frame at all.
+  (def sync-pass-request ((peer str) (pass-id i64) (budget i64)) -> (? str)
+    (if (fx> (len peer) 16777168)
+      nil
+      (frame-message "ADMQ" 50
+                     (cat (mv-list-head 3) (cat (mv-span-bytes 5 peer)
+                                                 (cat (mv-int-bytes pass-id) (mv-int-bytes budget)))))))
+
+  ;; An OP-SYNC-STEP request, [role, peer, wire bytes, physical time, row budget]. The peer
+  ;; and payload share the bound the capacity planner checks before either length is added.
+  (def sync-step-request ((role i64) (peer str) (wire str) (pt-ms i64) (max-rows i64)) -> (? str)
+    (if (or (fx> (len peer) 16777154) (fx> (len wire) (fx- 16777154 (len peer))))
+      nil
+      (frame-message "ADMQ" 51
+                     (cat (mv-list-head 5)
+                          (cat (mv-int-bytes role)
+                               (cat (mv-span-bytes 5 peer)
+                                    (cat (mv-span-bytes 6 wire)
+                                         (cat (mv-int-bytes pt-ms) (mv-int-bytes max-rows)))))))))
+
+  ;; The persistence tail after the fields a mode skips, or nil when any piece is malformed.
+  ;; Trailing bytes do not matter, because the C parser never asks for the end of the body.
+  (def- sync-tail ((body str) (pos i64)) -> (? SyncFrame)
+    (let ((lsn (aux/aux-mv-int body pos)))
+      (if (null lsn)
+        nil
+        (let ((frame (aux/aux-mv-span body (cdr lsn) 6)))
+          (if (null frame)
+            nil
+            (let ((flush (aux/aux-mv-bool body (cdr frame))))
+              (if (null flush) nil (make-syncframe (car lsn) (car frame) (fx= (car flush) 1)))))))))
+
+  ;; Parse a sync reply body. Create and join (mode 0) lead with a group id the core drops,
+  ;; while pass and step (mode 1) lead with three values only the caller cares about, so
+  ;; those three skip by shape rather than by meaning.
+  (def sync-parse-response ((body str) (mode i64)) -> (? SyncFrame)
+    (cond ((fx= mode 0)
+           (if (not (fx= (aux/aux-mv-list-count body 0) 4))
+             nil
+             (let ((first (aux/aux-mv-int body 5))) (if (null first) nil (sync-tail body (cdr first))))))
+          ((fx= mode 1)
+           (if (not (fx= (aux/aux-mv-list-count body 0) 6))
+             nil
+             (let ((pos (aux/aux-mv-skip body (aux/aux-mv-skip body (aux/aux-mv-skip body 5)))))
+               (if (fx< pos 0) nil (sync-tail body pos)))))
+          (t nil)))
+
+  ;; ADM_ERR_POISONED for a lifecycle that is not live, UNSUPPORTED_PLATFORM when the engine
+  ;; thread or handle is missing, and 0 otherwise.
+  (def- sync-check-live ((s SyncState)) -> i64
+    (cond ((not (fx= (syncstate-lifecycle s) 0)) -13)
+          ((or (not (syncstate-thread-started s)) (fx< (syncstate-engine-handle s) 1)) -12)
+          (t 0)))
+
+  ;; Send raw bytes and verify the ADMR framing of the answer. A transport failure passes
+  ;; through untouched, and only an unverifiable reply becomes BAD_RECORD.
+  (def- (sync-send !e) ((host (SyncHost !e)) (s SyncState) (req str)) -> (pair i64 (pair str (? aux/AdmrReply))) !e
+    (let ((sent (funcall (synchost-send-engine host) s req)))
+      (if (not (fx= (car sent) 0))
+        (cons (car sent) (cons (cdr sent) nil))
+        (let ((reply (aux/aux-parse-admr-header (cdr sent))))
+          (cons (if (null reply) -2 0) (cons (cdr sent) reply))))))
+
+  ;; Send one small notification and return its transport status with the verified reply.
+  (def- (sync-send-small !e) ((host (SyncHost !e)) (s SyncState) (op i64) (kind i64) (a0 i64))
+      -> (pair i64 (pair str (? aux/AdmrReply))) !e
+    (let ((req (sync-small-request op kind a0)))
+      (if (null req) (cons -11 (cons "" nil)) (sync-send host s req))))
+
+  ;; The ADMR status inside a send result, or 999 when no reply verified.
+  (def- send-status ((r (pair i64 (pair str (? aux/AdmrReply))))) -> i64
+    (let ((reply (cdr (cdr r)))) (if (null reply) 999 (aux/admrreply-status reply))))
+
+  ;; Tell the engine persistence failed, ignoring whatever it answers.
+  (def- (sync-notify-failed !e) ((host (SyncHost !e)) (s SyncState)) -> i64 !e
+    (if (fx< (syncstate-engine-handle s) 1) 0 (car (sync-send-small host s 66 0 0))))
+
+  ;; Report a lost LSN interval to the host when the interval is real.
+  (def- (sync-report-loss !e) ((host (SyncHost !e)) (from i64) (to i64)) -> i64 !e
+    (if (fx> from to) 0 (funcall (synchost-durability-lost host) from to)))
+
+  ;; The largest of three LSN candidates, which is how a flush target is chosen.
+  (def- max3 ((a i64) (b i64) (c i64)) -> i64
+    (let ((m (if (fx> a b) a b))) (if (fx> m c) m c)))
+
+  ;; Flush the active log up to cap-lsn. On failure the engine hears about it first (when
+  ;; notify is set), the host hears about the interval that was appended but never flushed,
+  ;; and the answer is DURABILITY_LOST rather than the store's own status.
+  (def- (sync-flush-active !e) ((host (SyncHost !e)) (s SyncState) (cap-lsn i64) (notify bool))
+      -> (pair SyncState (pair i64 i64)) !e
+    (let ((r (funcall (synchost-flush-log host) (syncstate-active-log-seq s))))
+      (if (not (fx= (car r) 0))
+        (let* ((_n (if notify (sync-notify-failed host s) 0))
+               (_l (if (fx< (syncstate-flushed-lsn s) (syncstate-appended-lsn s))
+                     (sync-report-loss host (fx+ (syncstate-flushed-lsn s) 1) (syncstate-appended-lsn s))
+                     0)))
+          (cons s (cons -15 0)))
+        (cons s (cons 0 (max3 cap-lsn (cdr r) (syncstate-flushed-lsn s)))))))
+
+  ;; Flush whatever is appended and publish the target, returning the state with a status
+  ;; and the flushed LSN a caller would read. Nothing to flush still answers, with 0 in
+  ;; durability mode none and the standing flushed LSN otherwise.
+  (def (sync-flush-locked !e) ((host (SyncHost !e)) (s SyncState)) -> (pair SyncState (pair i64 i64)) !e
+    (let ((live (sync-check-live s)))
+      (cond ((not (fx= live 0)) (cons s (cons live 0)))
+            ((or (fx= (syncstate-dur-mode s) 0)
+                 (fx<= (syncstate-appended-lsn s) (syncstate-flushed-lsn s)))
+             (cons s (cons 0 (if (fx= (syncstate-dur-mode s) 0) 0 (syncstate-flushed-lsn s)))))
+            (t (let ((flushed (sync-flush-active host s (syncstate-appended-lsn s) t)))
+                 (if (not (fx= (car (cdr flushed)) 0))
+                   flushed
+                   (let* ((tgt (cdr (cdr flushed)))
+                          (sent (sync-send-small host s 65 1 tgt)))
+                     (cond ((not (fx= (car sent) 0)) (cons s (cons (car sent) 0)))
+                           ((not (fx= (send-status sent) 0))
+                            (cons s (cons (aux/aux-map-admr-status (send-status sent)) 0)))
+                           (t (cons (syncstate-with-flushed-lsn s tgt) (cons 0 tgt)))))))))))
+
+  ;; True iff the active log has reached the 8 MiB rotation threshold. A sealed handle
+  ;; knows its offset without asking, but a small sealed log still asks the store.
+  (def- (sync-needs-rotation !e) ((host (SyncHost !e)) (s SyncState)) -> bool !e
+    (and (syncstate-writable s)
+         (or (and (syncstate-sealed s) (fx>= (syncstate-active-log-offset s) 8388608))
+             (let ((size (funcall (synchost-file-size host) (syncstate-active-log-name s))))
+               (and (not (null size)) (fx>= size 8388608))))))
+
+  ;; Rotate once: flush first when durability wants it, claim the next sequence (the claim
+  ;; stands even when rotation fails), then let the host run the rotation itself.
+  (def- (sync-rotate !e) ((host (SyncHost !e)) (s SyncState)) -> (pair SyncState i64) !e
+    (if (not (syncstate-writable s))
+      (cons s -8)
+      (let ((flushed (if (and (not (fx= (syncstate-dur-mode s) 0))
+                              (fx> (syncstate-appended-lsn s) (syncstate-flushed-lsn s)))
+                       (sync-flush-locked host s)
+                       (cons s (cons 0 0)))))
+        (if (not (fx= (car (cdr flushed)) 0))
+          (cons (car flushed) (car (cdr flushed)))
+          (let* ((s1 (car flushed))
+                 (seq (if (fx> (syncstate-next-log-seq s1) (syncstate-active-log-seq s1))
+                        (syncstate-next-log-seq s1)
+                        (fx+ (syncstate-active-log-seq s1) 1))))
+            (funcall (synchost-rotate host) (syncstate-with-next-log-seq s1 (fx+ seq 1)) seq))))))
+
+  ;; Publish an appended LSN, flushing between the persisted and flushed notifications when
+  ;; the durability mode or the engine's own flag asks for it. Sync never requests an
+  ;; explicit flush, and a nonzero ADMR status maps instead of publishing anything further.
+  (def- (sync-publish !e) ((host (SyncHost !e)) (s SyncState) (lsn i64) (flush-first bool))
+      -> (pair SyncState i64) !e
+    (let ((sent (sync-send-small host s 64 1 lsn)))
+      (cond ((not (fx= (car sent) 0)) (cons s (car sent)))
+            ((not (and (fx= (send-status sent) 0) (not (fx= (syncstate-dur-mode s) 0))
+                       (or (fx= (syncstate-dur-mode s) 2) flush-first)))
+             (cons s (aux/aux-map-admr-status (send-status sent))))
+            (t (let ((flushed (sync-flush-active host s lsn t)))
+                 (if (not (fx= (car (cdr flushed)) 0))
+                   (cons s (car (cdr flushed)))
+                   (let* ((tgt (cdr (cdr flushed)))
+                          (next (sync-send-small host s 65 1 lsn)))
+                     (cond ((not (fx= (car next) 0)) (cons s (car next)))
+                           ((fx= (send-status next) 0)
+                            (cons (syncstate-with-flushed-lsn s tgt) 0))
+                           (t (cons s (aux/aux-map-admr-status (send-status next))))))))))))
+
+  ;; Append one sync frame and publish it. As in C, unsealed bytes go straight to the store.
+  ;; Sealed frames must pass length and embedded LSN checks before wrapping. Any append
+  ;; failure notifies the engine and reports the standing unflushed interval.
+  (def- (sync-append !e) ((host (SyncHost !e)) (s SyncState) (frame SyncFrame)) -> (pair SyncState i64) !e
+    (let* ((bytes (syncframe-bytes frame))
+           (lsn (syncframe-lsn frame))
+           (wrapped (cond ((not (syncstate-sealed s)) (cons 0 bytes))
+                          ((or (fx< (len bytes) 24) (fx> (bytes-u32-at bytes 0) 16777216)
+                               (not (fx= (fx+ (bytes-u32-at bytes 0) 24) (len bytes)))
+                               (not (fx= (bytes-u32-at bytes 8) (fxand lsn 4294967295)))
+                               (not (fx= (bytes-u32-at bytes 12) (fxshr lsn 32))))
+                           (cons -2 ""))
+                          (t (funcall (synchost-seal-frame host) s lsn bytes))))
+           (st (if (fx= (car wrapped) 0)
+                 (funcall (synchost-append-log host) (syncstate-active-log-seq s) lsn (cdr wrapped))
+                 (car wrapped))))
+      (if (not (fx= st 0))
+        (let* ((_n (sync-notify-failed host s))
+               (_l (if (and (not (fx= (syncstate-dur-mode s) 0))
+                            (fx< (syncstate-flushed-lsn s) (syncstate-appended-lsn s)))
+                     (sync-report-loss host (fx+ (syncstate-flushed-lsn s) 1) (syncstate-appended-lsn s))
+                     0)))
+          (cons s st))
+        (let* ((s1 (if (syncstate-sealed s)
+                     (syncstate-with-active-log-offset
+                       s (fx+ (syncstate-active-log-offset s) (len (cdr wrapped))))
+                     s))
+               (s2 (if (fx> lsn (syncstate-appended-lsn s1))
+                     (syncstate-with-appended-lsn s1 lsn)
+                     s1)))
+          (sync-publish host s2 lsn (syncframe-flush frame))))))
+
+  ;; Deliver a reply, parking it when the caller's buffer is short. The parked copy needs
+  ;; its own allocation, and the required length comes back whether that copy happened.
+  (def- (sync-deliver !e) ((host (SyncHost !e)) (s SyncState) (src str) (cap i64)) -> SyncResult !e
+    (let ((cleared (syncstate-with-pending s nil)))
+      (if (fx> (len src) cap)
+        (make-syncresult (if (and (fx> (len src) 0) (funcall (synchost-alloc-ok host) (len src)))
+                           (syncstate-with-pending cleared src)
+                           cleared)
+                         -11 nil (len src))
+        (make-syncresult cleared 0 src (len src)))))
+
+  ;; True iff a rotation failure is fatal enough to replace the storage-full reply.
+  (def- sync-rotate-fatal-p ((st i64)) -> bool
+    (or (fx= st -16) (fx= st -7) (fx= st -13) (fx= st -6) (fx= st -15) (fx= st -9)
+        (fx= st -10) (fx= st -21) (fx= st -14)))
+
+  ;; One durable attempt, with attempt 1 meaning rotation already had its chance.
+  (def- (sync-attempt !e) ((host (SyncHost !e)) (s SyncState) (op i64) (req str) (cap i64) (attempt i64))
+      -> SyncResult !e
+    (let ((sent (sync-send host s req)))
+      (if (not (fx= (car sent) 0))
+        (make-syncresult s (car sent) nil 0)
+        (let* ((raw (car (cdr sent)))
+               (reply (cdr (cdr sent)))
+               (status (if (null reply) 999 (aux/admrreply-status reply)))
+               (body (if (null reply) "" (aux/admrreply-body reply))))
+          (cond
+            ((and (fx= attempt 0) (fx= status 109) (sync-needs-rotation host s))
+             (let* ((rotated (sync-rotate host s)) (rc (cdr rotated)) (s1 (car rotated)))
+               (cond ((or (fx> rc 0) (fx< rc -2147483648)) (make-syncresult s1 -1 nil 0))
+                     ((fx= rc 0) (sync-attempt host s1 op req cap 1))
+                     ((sync-rotate-fatal-p rc) (make-syncresult s1 rc nil 0))
+                     (t (sync-deliver host s1 raw cap)))))
+            ((or (not (fx= status 0)) (fx= op 52)) (sync-deliver host s raw cap))
+            (t (let ((frame (sync-parse-response body (if (fx<= op 49) 0 1))))
+                 (cond ((null frame) (make-syncresult s -2 nil 0))
+                       ((or (fx< (len body) 1) (fx> (len body) 4194284)) (make-syncresult s -1 nil 0))
+                       ((or (fx<= (syncframe-lsn frame) 0) (fx= (len (syncframe-bytes frame)) 0))
+                        (sync-deliver host s raw cap))
+                       (t (let ((appended (sync-append host s frame)))
+                            (if (fx= (cdr appended) 0)
+                              (sync-deliver host (car appended) raw cap)
+                              (make-syncresult (car appended) (cdr appended) nil 0))))))))))))
+
+  ;; True iff the request framing verifies, which is the only thing that wakes a deferred
+  ;; open-end before the engine sees the request. A bad CRC goes to the engine as it is.
+  (def- sync-framing-ok-p ((req str)) -> bool
+    (let ((n (len req)))
+      (and (fx>= n 21) (string-eq-at req 0 "ADMQ") (fx= (bytes-u32-at req 4) 1)
+           (fx= (bytes-u32-at req 8) n)
+           (fx= (bytes-u32-at req (fx- n 4)) (bytes-crc32c req 0 (fx- n 4))))))
+
+  ;; Run one public sync request durably, which is `adm_db_sync_step_durable` over values.
+  ;; resp-present carries the C buffer pointer, so a missing buffer with a nonzero capacity
+  ;; is a bad argument while a missing buffer with no capacity parks the reply.
+  (def (db-sync-step-durable !e) ((host (SyncHost !e)) (state (? SyncState)) (req (? str))
+                                  (resp-cap i64) (resp-present bool)) -> SyncResult !e
+    (cond
+      ((or (null state) (null req) (fx< resp-cap 0) (and (not resp-present) (not (fx= resp-cap 0)))
+           (fx< (len req) 21) (fx> (len req) 16777216))
+       (make-syncresult (if (null state) (sync-state-new) state) -1 nil 0))
+      ((not (syncstate-direct-owner state)) (make-syncresult state -5 nil 0))
+      (t
+       (let ((op (if (string-eq-at req 0 "ADMQ") (bytes-u32-at req 12) -1)))
+         (cond ((or (fx< op 48) (fx> op 52)) (make-syncresult state -1 nil 0))
+               ((and (syncstate-sealed state) (or (fx= op 50) (fx= op 51)))
+                (make-syncresult state -17 nil 0))
+               ((not (fx= (sync-check-live state) 0))
+                (make-syncresult state (sync-check-live state) nil 0))
+               ((and (syncstate-open-end-deferred state) (sync-framing-ok-p req))
+                (let* ((mat (funcall (synchost-materialize host) state))
+                       (s1 (car mat)) (st (car (cdr mat))) (admr (cdr (cdr mat))))
+                  (cond ((and (not (fx= st 0)) (or (fx= admr 914) (fx= admr 110)))
+                         (sync-deliver host s1 (sync-admr-status-reply admr) resp-cap))
+                        ((not (fx= st 0)) (make-syncresult s1 st nil 0))
+                        (t (sync-attempt host (syncstate-with-pending s1 nil) op req resp-cap 0)))))
+               (t (sync-attempt host (syncstate-with-pending state nil) op req resp-cap 0))))))))

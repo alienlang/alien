@@ -1114,9 +1114,21 @@
       "tests/touch/unit/wave1a_mods/hardening.aln"
     ))
 
+  ;; Native auxiliary staged core modules and tests for formatter check.
+  (def- xrt-fmt-check-test-files-native-aux () -> (list str)
+    (list
+      "ext/db_mobile/core/native_aux/aux_bridge.aln"
+      "ext/db_mobile/core/native_aux/aux_obs.aln"
+      "ext/db_mobile/core/native_aux/aux_sync.aln"
+      "ext/db_mobile/core/native_aux/aux_vec.aln"
+      "tests/db_mobile/native_aux/native_aux_effect_cases.aln"
+      "tests/db_mobile/native_aux/native_aux_effect_test.aln"
+      "tests/db_mobile/native_aux/native_aux_fixtures.aln"
+      "tests/db_mobile/native_aux/native_aux_parity_test.aln"))
+
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)
-    (append (xrt-fmt-check-test-files-01) (append (xrt-fmt-check-test-files-02) (append (xrt-fmt-check-test-files-03) (append (xrt-fmt-check-test-files-04) (append (xrt-fmt-check-test-files-05) (append (xrt-fmt-check-test-files-06) (append (xrt-fmt-check-test-files-07) (append (xrt-fmt-check-test-files-08) (append (xrt-fmt-check-test-files-09) (append (xrt-fmt-check-test-files-10) (append (xrt-fmt-check-test-files-11) (append (xrt-fmt-check-test-files-12) (xrt-fmt-check-test-files-13))))))))))))))
+    (append (xrt-fmt-check-test-files-01) (append (xrt-fmt-check-test-files-02) (append (xrt-fmt-check-test-files-03) (append (xrt-fmt-check-test-files-04) (append (xrt-fmt-check-test-files-05) (append (xrt-fmt-check-test-files-06) (append (xrt-fmt-check-test-files-07) (append (xrt-fmt-check-test-files-08) (append (xrt-fmt-check-test-files-09) (append (xrt-fmt-check-test-files-10) (append (xrt-fmt-check-test-files-11) (append (xrt-fmt-check-test-files-12) (append (xrt-fmt-check-test-files-13) (xrt-fmt-check-test-files-native-aux)))))))))))))))
 
   ;; Use the shared library package dispatcher for selector-based jobs.
   (def- pkg-job ((label str) (selectors (list str))) -> XrtLibJobSpec

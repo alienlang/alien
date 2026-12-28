@@ -1,0 +1,142 @@
+;;; Shared wire frames and scripted host defaults for the native auxiliary tests.
+(module native_aux_fixtures
+  (export rep payload-summary mv-int mv-span mv-list frame admr admr-null log-frame sync-body group-body sync-req sync-answer sync-sender sync-host vec-receipt vec-drop-receipt vec-reply vec-host)
+  (import aux_sync :as sy)
+  (import aux_vec :as vc)
+
+  ;; Repeat byte b n times by doubling.
+  (def rep ((b i64) (n i64)) -> str
+    (cond ((fx<= n 0) "")
+          ((fx= (fxand n 1) 1) (cat (rep b (fx- n 1)) (bytes-byte b)))
+          (t (let ((h (rep b (fxshr n 1)))) (cat h h)))))
+
+  ;; Keep binary callback arguments readable and on one line.
+  (def payload-summary ((bytes str)) -> str
+    (cat (str (len bytes)) ":" (str (bytes-crc32c bytes 0 (len bytes)))))
+
+  ;; One MvInt.
+  (def mv-int ((v i64)) -> str (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte! (strbuf-new 9) 3) v)))
+
+  ;; One tagged span.
+  (def mv-span ((tag i64) (s str)) -> str
+    (strbuf-to-str
+      (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! (strbuf-new (fx+ 5 (len s))) tag) (len s)) s)))
+
+  ;; A list header.
+  (def mv-list ((n i64)) -> str (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 5) 7) n)))
+
+  ;; A framed ADMQ or ADMR message with a correct CRC.
+  (def frame ((magic str) (code i64) (body str)) -> str
+    (let* ((total (fx+ (fx+ 16 (len body)) 4))
+           ((sb !strbuf)
+            (strbuf-push-str!
+              (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new total) magic) 1)
+                                                  total)
+                                code)
+              body))
+           (pre (strbuf-to-str sb)))
+      (cat pre (bytes-u32 (bytes-crc32c pre 0 (len pre))))))
+
+  ;; An ADMR reply.
+  (def admr ((status i64) (body str)) -> str (frame "ADMR" status body))
+
+  ;; An ADMR reply whose body is MvNull.
+  (def admr-null ((status i64)) -> str (admr status (bytes-byte 0)))
+
+  ;; A four-byte payload and 24-byte log envelope carrying lsn in bytes 8 through 15.
+  (def log-frame ((lsn i64)) -> str
+    (strbuf-to-str (strbuf-push-str!
+                     (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 28) 4) 0) lsn)
+                     (rep 65 12))))
+
+  ;; A sync pass or step reply body carrying one log frame.
+  (def sync-body ((lsn i64) (bytes str) (flush bool)) -> str
+    (cat (mv-list 6)
+         (cat (bytes-byte 0)
+              (cat (bytes-byte 0)
+                   (cat (bytes-byte 0)
+                        (cat (mv-int lsn) (cat (mv-span 6 bytes) (bytes-byte (if flush 2 1)))))))))
+
+  ;; A sync create or join reply body.
+  (def group-body ((lsn i64) (bytes str) (flush bool)) -> str
+    (cat (mv-list 4) (cat (mv-int 44) (cat (mv-int lsn) (cat (mv-span 6 bytes) (bytes-byte (if flush 2 1)))))))
+
+  ;; A well-formed sync request for one opcode.
+  (def sync-req ((op i64)) -> str (frame "ADMQ" op (bytes-byte 0)))
+
+  ;; Answer notifications from the status table and everything else with main.
+  (def sync-answer ((main str) (persisted i64) (flushed i64) (req str)) -> (pair i64 str)
+    (let ((op (bytes-u32-at req 12)))
+      (cons 0 (cond ((fx= op 64) (admr-null persisted))
+                    ((fx= op 65) (admr-null flushed))
+                    ((fx= op 66) (admr-null 0))
+                    (t main)))))
+
+  ;; Build a pure sender for tests that replace the host's default.
+  (def sync-sender ((main str) (persisted i64) (flushed i64))
+      -> (fn (sy/SyncState str) (pair i64 str) !pure)
+    (lambda ((_s sy/SyncState) (req str)) -> (pair i64 str) (sync-answer main persisted flushed req)))
+
+  ;; A sync host whose defaults succeed, ready for one field at a time to change.
+  (def sync-host () -> (sy/SyncHost !pure)
+    (sy/make-synchost
+      (lambda ((s sy/SyncState)) -> (pair sy/SyncState (pair i64 i64))
+        (cons (sy/syncstate-with-open-end-deferred s nil) (cons 0 0)))
+      (lambda ((s sy/SyncState) (seq i64)) -> (pair sy/SyncState i64)
+        (cons (sy/syncstate-with-active-log-name (sy/syncstate-with-active-log-seq s seq)
+                                                 (cat "log-" (cat (str seq) ".adml")))
+              0))
+      (lambda ((_s sy/SyncState) (req str)) -> (pair i64 str)
+        (sync-answer (admr 0 (sync-body 5 (log-frame 5) nil)) 0 0 req))
+      (lambda ((_seq i64) (_lsn i64) (_bytes str)) -> i64 0)
+      (lambda ((_seq i64)) -> (pair i64 i64) (cons 0 0))
+      (lambda ((_name str)) -> (? i64) nil)
+      (lambda ((_from i64) (_to i64)) -> i64 0)
+      (lambda ((_s sy/SyncState) (_lsn i64) (_bytes str)) -> (pair i64 str) (cons 0 "sealed-frame"))
+      (lambda ((_n i64)) -> bool t)))
+
+  ;; A reopen or rebuild receipt in wire counter order.
+  (def vec-receipt ((a i64) (b i64) (retired str)) -> str
+    (admr 0 (cat (mv-list 3) (cat (mv-int a) (cat (mv-int b) (mv-span 5 retired))))))
+
+  ;; A drop receipt.
+  (def vec-drop-receipt ((retired str)) -> str
+    (admr 0 (cat (mv-list 2) (cat (bytes-byte 2) (mv-span 5 retired)))))
+
+  ;; An engine reply carrying exact bytes.
+  (def vec-reply ((bytes str)) -> vc/VecEngineReply (vc/make-vecenginereply 0 t (len bytes) nil bytes))
+
+  ;; A vector host whose mapping, heap, engine, and export defaults all succeed.
+  (def vec-host () -> (vc/VecHost !pure)
+    (vc/make-vechost
+      (lambda ((s vc/VecState)) -> (pair vc/VecState i64) (cons (vc/vecstate-with-open-deferred s nil) 0))
+      (lambda () -> i64 1073741824)
+      (lambda ((_s vc/VecState) (_path str) (_copy bool) (_seq i64) (_sid i64)) -> vc/VecStage
+        (vc/make-vecstage 0 9 100 "imp-0-3.admh"))
+      (lambda ((_fd i64)) -> i64 0)
+      (lambda ((_name str)) -> i64 0)
+      (lambda ((_n i64)) -> bool t)
+      (lambda ((_fd i64) (n i64)) -> (? str) (rep 65 n))
+      (lambda ((_n i64)) -> (pair i64 i64) (cons 0 31))
+      (lambda ((_res i64)) -> i64 0)
+      (lambda ((_fd i64) (_n i64)) -> (pair i64 i64) (cons 4096 0))
+      (lambda ((_base i64) (_n i64) (_tag i64) (_res i64)) -> i64 77)
+      (lambda ((_base i64) (_n i64)) -> bool t)
+      (lambda ((_res i64) (_lo i64) (_hi i64)) -> i64 0)
+      (lambda () -> i64 0)
+      (lambda () -> i64 4096)
+      (lambda ((_tok i64) (_worker bool)) -> (pair i64 i64) (cons 0 0))
+      (lambda () -> bool t)
+      (lambda ((_s vc/VecState) (_meta str) (_tok i64)) -> vc/VecEngineReply
+        (vec-reply (vec-receipt 5 1 "")))
+      (lambda ((_s vc/VecState) (mode i64) (_sid i64) (_meta str) (_heap str)) -> vc/VecEngineReply
+        (vec-reply (cond ((fx= mode 0) (vec-receipt 5 1 ""))
+                         ((fx= mode 1) (vec-receipt 2 9 ""))
+                         (t (vec-drop-receipt "")))))
+      (lambda ((_s vc/VecState) (_op i64) (_bytes str) (_n i64) (_meta str) (_arg i64)) -> (pair i64 i64)
+        (cons 0 (len (vec-receipt 5 1 ""))))
+      (lambda ((_s vc/VecState) (_cap i64)) -> vc/VecEngineReply (vec-reply (vec-receipt 5 1 "")))
+      (lambda ((_s vc/VecState) (_path str)) -> vc/VecStage (vc/make-vecstage 0 12 0 "out.admh"))
+      (lambda ((_s vc/VecState) (_sid i64) (_cap i64)) -> vc/VecEngineReply
+        (vc/make-vecenginereply 0 t 84 nil (rep 66 84)))
+      (lambda ((_pfd i64) (_leaf str) (_bytes str)) -> i64 0))))

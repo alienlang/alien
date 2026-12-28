@@ -1,0 +1,391 @@
+;;; Core auxiliary state tables for the mobile database: the obsolete-file observer set,
+;;; the whole-edition unmap quarantine, and the ADMR cursor both tables share with the
+;;; vector and sync orchestration.
+;;;
+;;; Staged Pure-Alien module exercised by the scripted native auxiliary suite.
+;;; adm_core.c owns production execution.
+;;;
+;;; This module is the Pure Alien home of `obs_set_free`, `obs_set_reindex`, `obs_set_add`,
+;;; `obs_set_add_mv_list`, `unmap_quarantine_mark`, `unmap_quarantine_is_edition_blocked`,
+;;; and `db_mark_unmap_quar` from the C core. The C code already delegates the hashing,
+;;; name, and quarantine-table leaves to Typed Alien-S, so the rules below restate those
+;;; leaves over ordinary Alien values rather than over strided C rows. Capacities stay
+;;; visible in the values because growth order is observable: the observer hash index
+;;; grows before the duplicate probe, and a quarantine that has overflowed blocks every
+;;; edition from then on.
+;;;
+;;; A state value is also the lock token. Callers thread the newest value through and
+;;; never reuse a stale one, which is what `op_mu` and the process quarantine mutex do
+;;; for the C rows. Strings that stand for C strings stop at their first NUL.
+(module aux_obs
+  (export
+    AUX-OK AUX-ERR-BAD-ARG AUX-ERR-BAD-RECORD AUX-ERR-NOT-FOUND AUX-ERR-EXISTS AUX-ERR-LOCKED
+    AUX-ERR-CORRUPT AUX-ERR-PERSIST-FAILED AUX-ERR-DURABILITY-UNAVAILABLE AUX-ERR-DURABILITY-DEGRADED
+    AUX-ERR-QUOTA-FULL AUX-ERR-CAPACITY-EXCEEDED AUX-ERR-UNSUPPORTED-PLATFORM AUX-ERR-POISONED
+    AUX-ERR-UNKNOWN-OUTCOME AUX-ERR-DURABILITY-LOST AUX-ERR-IO AUX-ERR-UNSUPPORTED-PROFILE
+    AUX-ERR-BUSY AUX-ERR-UNMAP-FAILED AUX-U60-MAX
+    aux-cstr aux-next-pow2-cap aux-map-admr-status aux-map-vec-status aux-map-abi-err
+    AdmrReply make-admrreply admrreply-status admrreply-body aux-parse-admr-header
+    aux-mv-list-count aux-mv-int aux-mv-bool aux-mv-span aux-mv-skip
+    ObsSet make-obsset obsset-items obsset-cap obsset-ht-cap obs-set-new obs-set-count
+    obs-set-free obs-set-reindex obs-set-add obs-set-add-mv-list
+    QuarTable make-quartable quartable-entries quartable-overflow quar-table-new
+    unmap-quarantine-mark unmap-quarantine-is-edition-blocked
+    QuarState make-quarstate quarstate-process quarstate-store quarstate-fallback
+    QuarHandle make-quarhandle quarhandle-enc-name quarhandle-ed-id quarhandle-has-store
+    db-mark-unmap-quar)
+
+  ;; AdmStatus success (0), matching the public C enum.
+  (def AUX-OK () -> i64 0)
+  ;; AdmStatus for an invalid argument.
+  (def AUX-ERR-BAD-ARG () -> i64 -1)
+  ;; AdmStatus for a malformed record or reply.
+  (def AUX-ERR-BAD-RECORD () -> i64 -2)
+  ;; AdmStatus for a missing database, file, or shard.
+  (def AUX-ERR-NOT-FOUND () -> i64 -3)
+  ;; AdmStatus for a name that already exists.
+  (def AUX-ERR-EXISTS () -> i64 -4)
+  ;; AdmStatus for a lock or a direct handle used off its owner thread.
+  (def AUX-ERR-LOCKED () -> i64 -5)
+  ;; AdmStatus for stored bytes that are provably damaged.
+  (def AUX-ERR-CORRUPT () -> i64 -6)
+  ;; AdmStatus for a durability barrier that failed.
+  (def AUX-ERR-PERSIST-FAILED () -> i64 -7)
+  ;; AdmStatus for durability the store cannot provide.
+  (def AUX-ERR-DURABILITY-UNAVAILABLE () -> i64 -8)
+  ;; AdmStatus for reduced durability.
+  (def AUX-ERR-DURABILITY-DEGRADED () -> i64 -9)
+  ;; AdmStatus for a full storage quota.
+  (def AUX-ERR-QUOTA-FULL () -> i64 -10)
+  ;; AdmStatus for an admission, buffer, or table that has no room.
+  (def AUX-ERR-CAPACITY-EXCEEDED () -> i64 -11)
+  ;; AdmStatus for a facility this platform build lacks.
+  (def AUX-ERR-UNSUPPORTED-PLATFORM () -> i64 -12)
+  ;; AdmStatus for a handle that is no longer live.
+  (def AUX-ERR-POISONED () -> i64 -13)
+  ;; AdmStatus for an operation whose commit cannot be proved either way.
+  (def AUX-ERR-UNKNOWN-OUTCOME () -> i64 -14)
+  ;; AdmStatus for flushed log frames that were lost.
+  (def AUX-ERR-DURABILITY-LOST () -> i64 -15)
+  ;; AdmStatus for an unexpected operating system failure.
+  (def AUX-ERR-IO () -> i64 -16)
+  ;; AdmStatus for a profile that does not include the facility.
+  (def AUX-ERR-UNSUPPORTED-PROFILE () -> i64 -17)
+  ;; AdmStatus for work that conflicts with an operation already in flight.
+  (def AUX-ERR-BUSY () -> i64 -20)
+  ;; AdmStatus for a mapping that could not be revoked safely.
+  (def AUX-ERR-UNMAP-FAILED () -> i64 -21)
+  ;; Largest unsigned value a 61-bit Alien integer and the wire formats share (2^60 - 1).
+  (def AUX-U60-MAX () -> i64 1152921504606846975)
+
+  ;; Cut s at its first NUL, which is how every C string crossing this boundary reads.
+  (def aux-cstr ((s str)) -> str
+    (let ((end (string-find s (bytes-byte 0) 0)))
+      (if (fx< end 0) s (sub s 0 end))))
+
+  ;; Overflow-free power-of-two capacity of at least `need`, capped at `max-cap`, or -1.
+  ;; A capacity that already fits comes back unchanged, even when it is not a power of two.
+  (def aux-next-pow2-cap ((cur i64) (need i64) (init i64) (max-cap i64)) -> i64
+    (cond ((or (fx< cur 0) (fx< need 0) (fx<= init 0) (fx<= max-cap 0) (fx> need max-cap)) -1)
+          ((fx<= need cur) cur)
+          (t (let ((n (pow2-grow (if (fx> cur 0) cur init) need (fxshr max-cap 1) max-cap)))
+               (if (fx> n max-cap) max-cap n)))))
+
+  ;; Double n until it reaches need, jumping straight to max-cap once doubling would pass it.
+  (def- pow2-grow ((n i64) (need i64) (half i64) (max-cap i64)) -> i64
+    (cond ((fx>= n need) n) ((fx> n half) max-cap) (t (pow2-grow (fxshl n 1) need half max-cap))))
+
+  ;; Map an ADMR error status to an AdmStatus. Only a status that proves bad stored bytes
+  ;; becomes CORRUPT, because an app may delete a database on that answer; an unlisted
+  ;; status is a reply this host cannot read.
+  (def aux-map-admr-status ((c i64)) -> i64
+    (cond
+      ((fx= c 0) 0)
+      ((and (fx>= c 101) (fx<= c 115))
+       (cond ((or (fx= c 101) (fx= c 102) (fx= c 104)) -1)
+             ((fx= c 103) -3)
+             ((fx= c 105) -13)
+             ((fx<= c 108) -20)
+             ((fx= c 110) -10)
+             ((fx= c 112) -6)
+             ((fx= c 114) -2)
+             ((fx= c 115) -17)
+             (t -11)))
+      ((and (fx>= c 201) (fx<= c 207)) (cond ((fx<= c 202) -1) ((fx<= c 205) -11) ((fx= c 206) -20) (t -6)))
+      ((and (fx>= c 401) (fx<= c 412)) (cond ((fx= c 401) -1) ((or (fx= c 410) (fx= c 412)) -11) (t -6)))
+      ((and (fx>= c 501) (fx<= c 516)) (cond ((fx= c 515) -10) ((fx= c 516) -11) (t -1)))
+      ((and (fx>= c 651) (fx<= c 663)) (if (fx= c 651) -1 -6))
+      ((and (fx>= c 701) (fx<= c 706)) (cond ((fx<= c 704) -1) ((fx= c 705) -11) (t -6)))
+      ((or (fx= c 1) (fx= c 14)) -11)
+      ((or (fx= c 901) (fx= c 902) (fx= c 908)) -1)
+      ((fx= c 903) -5)
+      ((or (fx= c 904) (fx= c 910)) -17)
+      ((fx= c 905) -8)
+      ((fx= c 909) -13)
+      ((fx= c 911) -4)
+      ((fx= c 912) -3)
+      ((fx= c 913) -20)
+      ((fx= c 914) -6)
+      (t -2)))
+
+  ;; Map a vector receipt status, whose admission and missing-shard answers differ from the
+  ;; general table before every other status falls through to it.
+  (def aux-map-vec-status ((c i64)) -> i64
+    (cond ((fx= c 1) -11) ((or (fx= c 103) (fx= c 908)) -3) ((fx= c 106) -1) (t (aux-map-admr-status c))))
+
+  ;; Map an engine ABI error to an AdmStatus, with IO for a code the ABI never defines.
+  (def aux-map-abi-err ((c i64)) -> i64
+    (cond ((or (fx= c -1) (fx= c -2) (fx= c -4)) -1)
+          ((fx= c -5) -2)
+          ((or (fx= c -6) (fx= c -8)) -5)
+          ((or (fx= c -7) (fx= c -11)) -13)
+          ((or (fx= c -9) (fx= c -12) (fx= c -13)) -11)
+          ((fx= c -10) -3)
+          ((fx= c -14) -6)
+          (t -16)))
+
+  ;; A verified ADMR reply split into its status and the body between header and CRC.
+  (struct AdmrReply (status i64) (body str))
+
+  ;; Verify ADMR v1 framing the way `parse_admr_header` does: 21 bytes to 4 MiB, the magic,
+  ;; version 1, a total that matches the span, and the trailing CRC32C. The body and the
+  ;; status range stay unchecked here, because each caller rejects them in its own way.
+  (def aux-parse-admr-header ((resp str)) -> (? AdmrReply)
+    (let ((n (len resp)))
+      (if (or (fx< n 21) (fx> n 4194304) (not (string-eq-at resp 0 "ADMR"))
+              (not (fx= (bytes-u32-at resp 4) 1)) (not (fx= (bytes-u32-at resp 8) n))
+              (not (fx= (bytes-u32-at resp (fx- n 4)) (bytes-crc32c resp 0 (fx- n 4)))))
+        nil
+        (make-admrreply (bytes-u32-at resp 12) (sub resp 16 (fx- n 4))))))
+
+  ;; Element count of the MvList at body[pos..), or -1 when the header does not fit.
+  (def aux-mv-list-count ((body str) (pos i64)) -> i64
+    (if (or (fx< pos 0) (fx< (len body) 5) (fx> pos (fx- (len body) 5)) (not (fx= (char-code-at body pos) 7)))
+      -1
+      (bytes-u32-at body (fx+ pos 1))))
+
+  ;; The MvInt at body[pos..) with the offset after it. A word outside the signed 61-bit
+  ;; wire domain is malformed here rather than a wrapped C int64.
+  (def aux-mv-int ((body str) (pos i64)) -> (? (pair i64 i64))
+    (if (or (fx< pos 0) (fx< (len body) 9) (fx> pos (fx- (len body) 9)) (not (fx= (char-code-at body pos) 3)))
+      nil
+      (let* ((lo (bytes-u32-at body (fx+ pos 1)))
+             (hi (bytes-u32-at body (fx+ pos 5)))
+             (top (fxand hi 4026531840)))
+        (cond ((fx= top 0) (cons (fxor lo (fxshl hi 32)) (fx+ pos 9)))
+              ((fx= top 4026531840)
+               (cons (fx+ -1152921504606846976 (fxor lo (fxshl (fxand hi 268435455) 32))) (fx+ pos 9)))
+              (t nil)))))
+
+  ;; The MvBool at body[pos..) as 0 or 1, with the offset after it.
+  (def aux-mv-bool ((body str) (pos i64)) -> (? (pair i64 i64))
+    (if (or (fx< pos 0) (fx>= pos (len body)))
+      nil
+      (let ((tag (char-code-at body pos)))
+        (if (or (fx= tag 1) (fx= tag 2)) (cons (if (fx= tag 2) 1 0) (fx+ pos 1)) nil))))
+
+  ;; The tagged span at body[pos..) with the offset after it. Tag 262 is the leaves'
+  ;; optional form, MvNull or MvBytes, and MvNull reads as the empty span.
+  (def aux-mv-span ((body str) (pos i64) (tag i64)) -> (? (pair str i64))
+    (let ((n (len body)))
+      (cond ((or (fx< pos 0) (fx>= pos n)) nil)
+            ((and (fx= tag 262) (fx= (char-code-at body pos) 0)) (cons "" (fx+ pos 1)))
+            ((or (not (fx= (char-code-at body pos) (if (fx= tag 262) 6 tag))) (fx< n 5) (fx> pos (fx- n 5))) nil)
+            (t (let ((size (bytes-u32-at body (fx+ pos 1))))
+                 (if (fx> size (fx- n (fx+ pos 5)))
+                   nil
+                   (cons (sub body (fx+ pos 5) (fx+ (fx+ pos 5) size)) (fx+ (fx+ pos 5) size))))))))
+
+  ;; Skip one Mv value at body[pos..), returning the offset after it or -1.
+  (def aux-mv-skip ((body str) (pos i64)) -> i64
+    (let ((n (len body)))
+      (if (fx> n 16777216)
+        -1
+        (mv-skip-from body n pos 1 0 (i64-vec-make 16 0)))))
+
+  ;; Walk siblings in one loop with one fixed stack for the pending counts of enclosing lists.
+  (def- mv-skip-from ((body str) (n i64) (pos i64) (left i64) (depth i64) (parents !i64-vec)) -> i64
+    (cond
+      ((fx= left 0)
+       (if (fx= depth 0) pos
+         (let ((level (fx- depth 1)))
+           (mv-skip-from body n pos (i64-vec-ref parents level) level parents))))
+      ((or (fx< pos 0) (fx>= pos n)) -1)
+      (t
+       (let ((tag (char-code-at body pos)) (p (fx+ pos 1)) (rest (fx- left 1)))
+         (cond ((fx> tag 7) -1)
+               ((fx<= tag 2) (mv-skip-from body n p rest depth parents))
+               ((fx<= tag 4)
+                (if (fx< (fx- n p) 8) -1 (mv-skip-from body n (fx+ p 8) rest depth parents)))
+               ((fx< (fx- n p) 4) -1)
+               (t (let ((cnt (bytes-u32-at body p)) (q (fx+ p 4)))
+                    (cond ((fx> cnt (fx- n q)) -1)
+                          ((not (fx= tag 7)) (mv-skip-from body n (fx+ q cnt) rest depth parents))
+                          ((fx= cnt 0) (mv-skip-from body n q rest depth parents))
+                          ((fx>= depth 16) -1)
+                          (t (mv-skip-from body n q cnt (fx+ depth 1) (i64-vec-set parents depth rest)))))))))))
+
+  ;; Keep names newest first for constant-time insertion. The HAMT tracks membership
+  ;; independently of the logical C row and hash capacities.
+  (struct ObsSetRows (rev-items (list str)) (index (map str bool)) (count i64) (cap i64) (ht-cap i64))
+  (type ObsSet ObsSetRows)
+
+  ;; Build the index and stored rows in one pass over a provided list in insertion order.
+  (def- obs-index-rows ((items (list str)) (s ObsSet)) -> ObsSet
+    (if (null items)
+      s
+      (let ((name (aux-cstr (car items))))
+        (obs-index-rows (cdr items)
+                        (make-obssetrows (cons name (obssetrows-rev-items s))
+                                         (put (obssetrows-index s) name t) (fx+ (obssetrows-count s) 1)
+                                         (obssetrows-cap s) (obssetrows-ht-cap s))))))
+
+  ;; Construct a set from rows in insertion order and the two logical capacities.
+  (def make-obsset ((items (list str)) (cap i64) (ht-cap i64)) -> ObsSet
+    (obs-index-rows items (make-obssetrows nil (make-map) 0 cap ht-cap)))
+
+  ;; An observer set with no names and no allocation yet.
+  (def obs-set-new () -> ObsSet (make-obssetrows nil (make-map) 0 0 0))
+
+  ;; Names in insertion order, as in the C rows.
+  (def obsset-items ((s ObsSet)) -> (list str) (reverse (obssetrows-rev-items s)))
+
+  ;; Capacity of the C row array.
+  (def obsset-cap ((s ObsSet)) -> i64 (obssetrows-cap s))
+
+  ;; Capacity of the C hash table, which grows before duplicate probes.
+  (def obsset-ht-cap ((s ObsSet)) -> i64 (obssetrows-ht-cap s))
+
+  ;; How many names the set holds.
+  (def obs-set-count ((s ObsSet)) -> i64 (obssetrows-count s))
+
+  ;; Release every name and both allocations, which leaves the empty set.
+  (def obs-set-free ((_s ObsSet)) -> ObsSet (obs-set-new))
+
+  ;; Inserts maintain the index over C-string names, including across logical growth.
+  (def obs-set-reindex ((s ObsSet)) -> ObsSet s)
+
+  ;; Add name to the set and report whether the set accepted it. A missing, empty, or
+  ;; 64-byte name is a successful no-op, and so is a duplicate, though the hash index may
+  ;; already have grown for the probe. A capacity the table cannot reach reports failure
+  ;; with the growth that did happen kept in the returned set.
+  (def obs-set-add ((s ObsSet) (name (? str))) -> (pair ObsSet bool)
+    (if (or (null name) (fx= (len name) 0) (fx>= (len name) 64))
+      (cons s t)
+      (let* ((cnt (obs-set-count s))
+             (need (fx* (fx+ cnt 1) 2))
+             (ht (obsset-ht-cap s))
+             (nht (if (or (fx= ht 0) (fx> need ht))
+                    (if (fx<= need 536870912) (aux-next-pow2-cap ht need 128 536870912) -1)
+                    ht)))
+        (if (fx<= nht 0)
+          (cons s nil)
+          (let* ((grown (if (fx= nht ht) s (obssetrows-with-ht-cap s nht)))
+                 (stored (aux-cstr name))
+                 (index (obssetrows-index s)))
+            ;; A probe containing a NUL never matches a row under the C comparison.
+            (if (and (fx= (len stored) (len name)) (has index stored))
+              (cons grown t)
+              (let ((ncap (if (fx>= cnt (obsset-cap s))
+                            (aux-next-pow2-cap (obsset-cap s) (fx+ cnt 1) 64 2147483647)
+                            (obsset-cap s))))
+                (if (fx<= ncap 0)
+                  (cons grown nil)
+                  (cons (make-obssetrows (cons stored (obssetrows-rev-items s)) (put index stored t) (fx+ cnt 1) ncap nht) t)))))))))
+
+  ;; Add cnt obsolete names from body[pos..) and return the set with an AdmStatus. Strict
+  ;; callers get BAD_RECORD for a malformed element and CAPACITY when the set cannot grow,
+  ;; while a 64-byte span only ends a non-strict walk quietly and is skipped otherwise.
+  (def obs-set-add-mv-list ((s ObsSet) (body str) (pos i64) (cnt i64) (strict bool)) -> (pair ObsSet i64)
+    (obs-add-mv-from s body pos cnt strict))
+
+  ;; C callers pass NUL-free strings. Normalize embedded NULs here immediately with aux-cstr.
+  ;; Strict OOM (-11) in Pure Alien covers only table capacity exhaustion.
+  (def- obs-add-mv-from ((s ObsSet) (body str) (pos i64) (cnt i64) (strict bool)) -> (pair ObsSet i64)
+    (let ((n (len body)))
+      (cond
+        ((fx<= cnt 0) (cons s 0))
+        ((or (fx< pos 0) (fx< n 5) (fx> pos (fx- n 5)) (not (fx= (char-code-at body pos) 5)))
+         (cons s (if strict -2 0)))
+        (t
+         (let* ((start (fx+ pos 5)) (size (bytes-u32-at body (fx+ pos 1))) (next (fx+ start size)))
+           (cond
+             ((fx> size (fx- n start)) (cons s (if strict -2 0)))
+             ((fx>= size 64)
+              (if strict (obs-add-mv-from s body next (fx- cnt 1) strict) (cons s 0)))
+             (t (let* ((name (aux-cstr (sub body start next)))
+                       (added (obs-set-add s name)))
+                  (if (and (not (cdr added)) strict)
+                    (cons (car added) -11)
+                    (obs-add-mv-from (car added) body next (fx- cnt 1) strict))))))))))
+
+  ;; Sixty-four quarantined (encoded name, edition id) pairs at most, plus the latch that
+  ;; a sixty-fifth distinct pair sets.
+  (struct QuarTable (entries (list (pair str str))) (overflow bool))
+
+  ;; A quarantine that blocks nothing.
+  (def quar-table-new () -> QuarTable (make-quartable nil nil))
+
+  ;; True iff the exact pair sits in entries. A full-width argument cannot match, because
+  ;; the C comparison needs room for the terminator, so an overlong name re-inserts its
+  ;; truncation every time it is marked.
+  (def- quar-present-p ((xs (list (pair str str))) (enc str) (ed str)) -> bool
+    (and (fx<= (len enc) 240) (fx<= (len ed) 16) (not (null xs))
+         (or (and (equal (car (car xs)) enc) (equal (cdr (car xs)) ed))
+             (quar-present-p (cdr xs) enc ed))))
+
+  ;; The first n bytes of s, or s itself when it is shorter.
+  (def- quar-trunc ((s str) (n i64)) -> str (if (fx> (len s) n) (sub s 0 n) s))
+
+  ;; Block one edition, truncating the encoded name to 240 bytes and the id to 16 the way
+  ;; the C rows do. Missing or empty arguments change nothing, a pair already present
+  ;; changes nothing, and a distinct pair for a full table latches overflow instead.
+  (def unmap-quarantine-mark ((tab QuarTable) (enc-name (? str)) (ed-id (? str))) -> QuarTable
+    (if (or (quartable-overflow tab) (null enc-name) (null ed-id))
+      tab
+      (let ((enc (aux-cstr enc-name)) (ed (aux-cstr ed-id)))
+        (cond ((or (fx= (len enc) 0) (fx= (len ed) 0)) tab)
+              ((quar-present-p (quartable-entries tab) enc ed) tab)
+              ((fx>= (len (quartable-entries tab)) 64) (make-quartable (quartable-entries tab) t))
+              (t (make-quartable
+                   (reverse (cons (cons (quar-trunc enc 240) (quar-trunc ed 16))
+                                  (reverse (quartable-entries tab))))
+                   nil))))))
+
+  ;; True iff any entry carries enc and, when ed is present, that edition too.
+  (def- quar-blocked-p ((xs (list (pair str str))) (enc str) (ed (? str))) -> bool
+    (and (fx<= (len enc) 240) (or (null ed) (fx<= (len ed) 16)) (not (null xs))
+         (or (and (equal (car (car xs)) enc) (or (null ed) (equal (cdr (car xs)) ed)))
+             (quar-blocked-p (cdr xs) enc ed))))
+
+  ;; Whether unmap failure blocks this edition. Overflow blocks everything, a missing
+  ;; name or an empty id blocks nothing, and a missing id asks about any edition of the
+  ;; name, which is what destroy needs.
+  (def unmap-quarantine-is-edition-blocked ((tab QuarTable) (enc-name (? str)) (ed-id (? str))) -> bool
+    (cond ((quartable-overflow tab) t)
+          ((null enc-name) nil)
+          ((and (not (null ed-id)) (fx= (len (aux-cstr ed-id)) 0)) nil)
+          (t (quar-blocked-p (quartable-entries tab) (aux-cstr enc-name)
+                             (if (null ed-id) nil (aux-cstr ed-id))))))
+
+  ;; The process quarantine and the two store quarantines a handle might belong to. A nil
+  ;; store is a store pointer that was never set, not an empty table.
+  (struct QuarState (process QuarTable) (store (? QuarTable)) (fallback (? QuarTable)))
+
+  ;; What a store handle contributes to a quarantine mark: its names, and whether it
+  ;; carries its own store rather than falling back to the shell's.
+  (struct QuarHandle (enc-name str) (ed-id str) (has-store bool))
+
+  ;; Mark a handle's edition in the process table and in its store, which is the fallback
+  ;; store only when the handle has none. No handle marks nothing.
+  (def db-mark-unmap-quar ((state QuarState) (h (? QuarHandle))) -> QuarState
+    (if (null h)
+      state
+      (let* ((enc (quarhandle-enc-name h))
+             (ed (quarhandle-ed-id h))
+             (proc (unmap-quarantine-mark (quarstate-process state) enc ed))
+             (own (quarstate-store state))
+             (fb (quarstate-fallback state)))
+        (if (and (quarhandle-has-store h) (not (null own)))
+          (make-quarstate proc (unmap-quarantine-mark own enc ed) fb)
+          (make-quarstate proc own (if (null fb) nil (unmap-quarantine-mark fb enc ed))))))))
