@@ -1,0 +1,75 @@
+;;; tests/stdlib/media/raster_hostile/crafted_mods/hostile_inputs.aln -- Crafted hostile SVG, RasterLimits, and TrueType inputs.
+
+(module raster_hostile.crafted_mods.hostile_inputs
+  (export test-crafted-hostile)
+  (import result :as res)
+  (import raster :as r)
+  (import ttf :as ttf)
+  (import svg_parse :as sp)
+  (import svg :as svg)
+  (import media_stdlib_helpers :only (push-be16 push-be32 rep-str))
+  (import raster_hostile.fixtures :only (build-sfnt valid-head valid-hhea valid-cmap
+    cyclic-compound-ttf no-raise! is-err?))
+
+  ;; Tests all crafted hostile SVG, RasterLimits, and TrueType inputs.
+  (def test-crafted-hostile () -> bool !try
+    (let ((lim (svg/svg-default-limits))
+          (deep-g (cat "<svg width=\"32\" height=\"32\">"
+                       (cat (rep-str "<g>" 10000) (cat "<rect width=\"10\" height=\"10\"/>"
+                                                          (cat (rep-str "</g>" 10000) "</svg>")))))
+          (cyc-defs (cat "<svg width=\"32\" height=\"32\"><defs>"
+                         "<linearGradient id=\"a\" href=\"#b\"/>"
+                         "<linearGradient id=\"b\" href=\"#a\"/>"
+                         "<linearGradient id=\"self\" href=\"#self\"/>"
+                         "</defs><rect width=\"32\" height=\"32\" fill=\"url(#a)\"/>"
+                         "<rect width=\"32\" height=\"32\" fill=\"url(#self)\"/>"
+                         "<rect width=\"32\" height=\"32\" fill=\"url(#missing)\"/></svg>"))
+          (nan-svg "<svg width=\"32\" height=\"32\"><path d=\"M NaN Inf L 1e400 -1e400 A 0 0 0 1 1 20 20 A 1e30 1e30 45 1 1 10 10 Z\" fill=\"red\" stroke=\"blue\" stroke-width=\"1e9\" stroke-dasharray=\"0.0001 0.0001\"/></svg>")
+          (huge-vb "<svg width=\"9999999\" height=\"9999999\" viewBox=\"0 0 9999999 9999999\"><rect width=\"10\" height=\"10\"/></svg>")
+          (neg-vb "<svg width=\"32\" height=\"32\" viewBox=\"0 0 -10 10\"><rect width=\"10\" height=\"10\"/></svg>")
+          (zero-arc "<svg width=\"32\" height=\"32\"><path d=\"M 5 5 A 0 0 0 1 1 25 25 M 10 10 A 10 10 0 1 1 10 10\" stroke=\"black\"/></svg>")
+          (huge-dash "<svg width=\"32\" height=\"32\"><line x1=\"0\" y1=\"10\" x2=\"1000000\" y2=\"10\" stroke=\"black\" stroke-width=\"2\" stroke-dasharray=\"0.001,0.001\"/></svg>")
+          (cyc-ttf (cyclic-compound-ttf))
+          (big-ng-ttf (build-sfnt (list (cons "cmap" (valid-cmap)) (cons "glyf" "1234")
+                                        (cons "head" (valid-head 0)) (cons "hhea" (valid-hhea 1))
+                                        (cons "hmtx" "1234") (cons "loca" "1234")
+                                        (cons "maxp" (strbuf-to-str (push-be16 (push-be32 (strbuf-new 8) 65536) 65000))))))
+          (oob-loca-ttf (build-sfnt (list (cons "cmap" (valid-cmap)) (cons "glyf" "1234")
+                                          (cons "head" (valid-head 1)) (cons "hhea" (valid-hhea 2))
+                                          (cons "hmtx" "12345678")
+                                          (cons "loca" (strbuf-to-str (push-be32 (push-be32 (push-be32 (strbuf-new 12) 0) 99999) 100000)))
+                                          (cons "maxp" (strbuf-to-str (push-be16 (push-be32 (strbuf-new 8) 65536) 2)))))))
+      (and
+        (no-raise! "10k nested <g>" (lambda () -> bool (is-err? (svg/svg-render-opts deep-g 0 0 lim nil))))
+        (no-raise! "cyclic defs/url(#a)" (lambda () -> bool (match (svg/svg-render-opts cyc-defs 0 0 lim nil) ((res/Ok _) t) ((res/Err _) t))))
+        (no-raise! "NaN/Inf/huge stroke-width" (lambda () -> bool (match (svg/svg-render-opts nan-svg 0 0 lim nil) ((res/Ok _) t) ((res/Err _) t))))
+        (no-raise! "huge viewBox/dims rejected" (lambda () -> bool (is-err? (svg/svg-render-opts huge-vb 0 0 lim nil))))
+        (no-raise! "negative viewBox rejected" (lambda () -> bool (is-err? (svg/svg-render-opts neg-vb 0 0 lim nil))))
+        (no-raise! "0-radius and coincident arcs" (lambda () -> bool (match (svg/svg-render-opts zero-arc 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))))
+        (no-raise! "hostile tiny dash-array bounded" (lambda () -> bool (match (svg/svg-render-opts huge-dash 0 0 lim nil) ((res/Ok _) t) ((res/Err _) t))))
+        (no-raise! "hostile named-color table tail OOB and delimiter injection"
+          (lambda () -> bool
+            (and (null (sp/svg-parse-color "yellowgreen=9acd32;"))
+                 (null (sp/svg-parse-color "YellowGreen=9ACD32;"))
+                 (null (sp/svg-parse-color "red=ff0000;blue"))
+                 (null (sp/svg-parse-color "aqua=00ffff;aquamarine"))
+                 (null (sp/svg-parse-color "whitesmoke=f5f5f5;yellow"))
+                 (match (svg/svg-render-opts "<svg width='8' height='8'><rect width='8' height='8' fill='yellowgreen=9acd32;'/></svg>" 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))
+                 (match (svg/svg-render-opts "<svg width='8' height='8'><rect width='8' height='8' fill='YellowGreen=9ACD32;'/></svg>" 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))
+                 (match (svg/svg-render-opts "<svg width='8' height='8'><rect width='8' height='8' fill='red=ff0000;blue'/></svg>" 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil)))))
+        (no-raise! "RasterLimits huge dims" (lambda () -> bool (is-err? (r/canvas-new-limits 999999 999999 (r/raster-default-limits)))))
+        (no-raise! "RasterLimits NaN coord" (lambda () -> bool (is-err? (r/path-flatten-edges (r/path-line (r/path-empty) (f64 "nan") 0.0 10.0 10.0) 0.15 (r/raster-default-limits)))))
+        (no-raise! "TTF huge numGlyphs" (lambda () -> bool (is-err? (ttf/ttf-parse big-ng-ttf))))
+        (no-raise! "TTF cyclic compound glyph"
+          (lambda () -> bool
+            (match (ttf/ttf-parse cyc-ttf)
+              ((res/Err _) t)
+              ((res/Ok f) (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 16.0))))))
+        (no-raise! "TTF OOB loca"
+          (lambda () -> bool
+            (match (ttf/ttf-parse oob-loca-ttf)
+              ((res/Err _) t)
+              ((res/Ok f) (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 16.0))))))
+        (no-raise! "TTF OTTO rejected" (lambda () -> bool (is-err? (ttf/ttf-parse "OTTO0123456789abcdef"))))
+        (no-raise! "TTF empty rejected" (lambda () -> bool (is-err? (ttf/ttf-parse "")))))))
+)

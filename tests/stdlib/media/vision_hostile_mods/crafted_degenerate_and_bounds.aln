@@ -1,0 +1,61 @@
+;;; tests/stdlib/media/vision_hostile_mods/crafted_degenerate_and_bounds.aln -- Degenerate-shape smoke checks and conv strip bounds.
+
+(module vision_hostile_mods.crafted_degenerate_and_bounds
+  (import vision.vision :as vis)
+  (import vision.vision_conv :as vconv)
+  (import media_stdlib_helpers :only (is-err?))
+  (import vision_hostile_mods.support :only (assert! is-ok?))
+  (export test-degenerate-valid test-conv-strip-bounds)
+
+  ;; Runs every public operation on a degenerate-shape valid image (1x1, 1x100, 100x1) verifying 0 raises and Ok results.
+  (def test-degenerate-valid ((g vis/GrayImg) (tag str)) -> bool !try
+    (let* ((w (vis/grayimg-w g)) (h (vis/grayimg-h g))
+           (id-a (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0)))
+           (id-h (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)))
+           (tr (xa-try
+                 (lambda () -> bool
+                   (assert! (is-ok? (vis/vision-gaussian-blur g 2.5 'clamp)) (cat tag " gauss clamp"))
+                   (assert! (is-ok? (vis/vision-gaussian-blur g 2.5 'reflect)) (cat tag " gauss reflect"))
+                   (assert! (is-ok? (vis/vision-gaussian-blur g 2.5 'zero)) (cat tag " gauss zero"))
+                   (assert! (is-ok? (vis/vision-box-blur g 4 'clamp)) (cat tag " box clamp"))
+                   (assert! (is-ok? (vis/vision-box-blur g 4 'reflect)) (cat tag " box reflect"))
+                   (assert! (is-ok? (vis/vision-box-blur g 4 'zero)) (cat tag " box zero"))
+                   (assert! (is-ok? (vis/vision-sobel g)) (cat tag " sobel"))
+                   (assert! (is-ok? (vis/vision-scharr g)) (cat tag " scharr"))
+                   (assert! (is-ok? (vis/vision-canny g 1.2 20.0 60.0)) (cat tag " canny"))
+                   (assert! (is-ok? (vis/vision-bilateral g 2 2.0 20.0)) (cat tag " bilateral"))
+                   (assert! (is-ok? (vis/vision-median g 1)) (cat tag " median 1"))
+                   (assert! (is-ok? (vis/vision-median g 2)) (cat tag " median 2"))
+                   (assert! (is-ok? (vis/vision-resize g 1 1 'lanczos3)) (cat tag " resize 1x1"))
+                   (assert! (is-ok? (vis/vision-resize g (fx+ w 3) (fx+ h 2) 'bicubic)) (cat tag " resize up"))
+                   (assert! (is-ok? (vis/vision-resize g w h 'nearest)) (cat tag " resize nn"))
+                   (assert! (is-ok? (vis/vision-warp-affine g id-a w h 'clamp)) (cat tag " affine"))
+                   (assert! (is-ok? (vis/vision-warp-perspective g id-h w h 'zero)) (cat tag " persp"))
+                   (assert! (is-ok? (vis/vision-histogram g)) (cat tag " hist"))
+                   (assert! (is-ok? (vis/vision-hist-eq g)) (cat tag " hist-eq"))
+                   (assert! (is-ok? (vis/vision-otsu-threshold g)) (cat tag " otsu"))
+                   (assert! (is-ok? (vis/vision-erode g 3)) (cat tag " erode"))
+                   (assert! (is-ok? (vis/vision-dilate g 3)) (cat tag " dilate"))
+                   (assert! (is-ok? (vis/vision-open g 2)) (cat tag " open"))
+                   (assert! (is-ok? (vis/vision-close g 2)) (cat tag " close"))
+                   (assert! (is-ok? (vis/vision-connected-components g 4)) (cat tag " cc4"))
+                   (assert! (is-ok? (vis/vision-connected-components g 8)) (cat tag " cc8"))
+                   (assert! (is-ok? (vis/vision-harris-corners g 1.0 0.04 0.0)) (cat tag " harris"))
+                   (assert! (is-ok? (vis/vision-fast9-corners g 10 t)) (cat tag " fast9"))
+                   (assert! (is-ok? (vis/vision-match-template g g)) (cat tag " template"))
+                   t))))
+      (if (eq (at tr 0) 'ok) t (error (cat "unexpected raise on " (cat tag (cat ": " (str (at tr 1)))))))))
+
+  ;; Regression checks for vision.vision_conv strip vector-ceiling and 61-bit wraparound bounds.
+  (def test-conv-strip-bounds () -> bool
+    (let* ((col (f64-vec-make 1000 0.0))
+           (cols (vec-make 100000 col))
+           (c4 (f64-vec-make 4 0.0)))
+      (and (assert! (is-err? (vconv/vision-gauss-cols-to-rows-f64 cols 100000 0 1000 (f64-vec-make 1 1.0) 0 'clamp))
+                    "gauss-cols-to-rows rejects sh*cw > 33554432")
+           (assert! (is-err? (vconv/vision-gauss-cols-to-rows-f64 (vec c4 c4 c4) 1 -1152921504606846976 -1152921504606846975
+                                                                  (f64-vec-make 2 0.5) 1 'clamp))
+                    "gauss-cols-to-rows rejects extreme y0/y1 wraparound")
+           (assert! (is-err? (vconv/vision-hpass-cols-f64 (vec c4) 33554433 4 (f64-vec-make 1 1.0)))
+                    "hpass-cols rejects cw exceeding vector cap"))))
+)
