@@ -1,0 +1,198 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux parity suite for four previously uncovered pure-Alien modules:
+;;;   1. query.graphql_limits (all 7 exports: sat-cap, s+, s*, imin, imax, clamp-limit, int-sat; 2^53-1 saturation)
+;;;   2. webp_lossless_geom (all 9 exports: VP8L dims, subsample, tile index, color cache, palette, huff)
+;;;   3. webp_riff_geom (all 4 exports: chunk advance, step fit, VP8X canvas, ANMF budget)
+;;;   4. webp_anim_enc_geom (all 6 exports: canvas, rectangle, duration, cumulative duration, frame budget, chunk size)
+;;; Each fixture prints the value the library gave under its own label and runs every check before exiting, so a
+;;; fault on either target fails its named check. Expected values come from Python (exact integer arithmetic),
+;;; which shares no code with these modules and is not needed to run this suite. Every label must appear exactly
+;;; once: the suite enforces the exact line count, the exact label set, and byte-identical transcripts for
+;;; Linux -O1 against Linux -O2 and Windows -O1 and -O2. No live networking and no file I/O inside the fixtures.
+;;; Coverage: all 26 exports are exercised, clamp-limit is checked with integers, floats, a string and BigInts,
+;;; and the R2 review's 18 anim-dims/rect/cum/budget rules plus the other M2..M7 cases each have a case here.
+;;; Five conjuncts have no isolated case because they are mathematically implied by the other guards:
+;;; anim-dims-ok? mw >= 1, mh >= 1 and mpx >= 1 follow from 1 <= cw <= mw, 1 <= ch <= mh and cw <= mpx / ch, and
+;;; anim-rect-ok? cw >= 1 and ch >= 1 follow from 0 <= x <= cw - 1 and 0 <= y <= ch - 1.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_webp_geom_graphql_limits_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, shares the compilers, checks objects, programs and their DLLs, and
+;;; stops Wine. Leave WINEPREFIX unset, so that the suite gets a prefix of its own.
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite and lines each prints before `complete`.
+(def- programs () -> (list (pair str i64))
+  (list (cons "graphql_fix" 49) (cons "lossless_fix" 67) (cons "riff_fix" 44) (cons "anim_fix" 65)))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Expected labels of one program, sorted for the once-only check.
+(def- labels-of ((name str)) -> (list str)
+  (cond
+    ((equal name "graphql_fix")
+     (s/sort-strings (list "sat-cap.value" "splus.small-exact" "splus.at-cap-exact" "splus.one-over-cap"
+       "splus.below-cap-exact" "splus.over-cap-saturates" "splus.zero" "splus.cap-plus-zero" "splus.exact-0990"
+       "smul.small-exact" "smul.exact-capminus1" "smul.one-over-saturates" "smul.zero-left" "smul.zero-right"
+       "smul.zero-both" "smul.cap-times-1" "smul.one-times-cap" "smul.cap-times-2" "smul.cap-plus-2" "imin.less"
+       "imin.greater" "imin.equal" "imin.negative" "imax.less" "imax.greater" "imax.equal" "imax.negative"
+       "clamp.zero" "clamp.one" "clamp.below-ceiling" "clamp.at-ceiling" "clamp.one-over-ceiling"
+       "clamp.negative" "clamp.at-cap" "clamp.f64-fraction" "clamp.f64-whole" "clamp.str" "clamp.bigint-over"
+       "clamp.bigint-negative" "intsat.zero" "intsat.small" "intsat.below-cap" "intsat.at-cap-exact"
+       "intsat.one-over-saturates" "intsat.over-long-saturates" "intsat.mid-start" "intsat.at-end"
+       "intsat.empty" "intsat.past-end")))
+    ((equal name "lossless_fix")
+     (s/sort-strings (list "dims.minimal-1x1" "dims.w-max-raw" "dims.h-max-raw" "dims.max-w-at" "dims.max-h-at"
+       "dims.max-px-at" "dims.max-bytes-at" "dims.w-raw-over" "dims.h-raw-over" "dims.w-negative"
+       "dims.h-negative" "dims.max-w-over" "dims.max-h-over" "dims.max-px-over" "dims.max-bytes-over"
+       "dims.w-raw-over-caller" "dims.h-raw-over-caller" "dims.unequal-h-over" "dims.unequal-w-over"
+       "dims.minimal-bytes-at" "subsample.dim-1" "subsample.16-no-shift" "subsample.16-shift4"
+       "subsample.17-shift4" "subsample.max-shift1" "subsample.bits-max" "subsample.dim-zero"
+       "subsample.bits-negative" "subsample.bits-over" "subsample.dim-negative" "tile.origin" "tile.no-shift"
+       "tile.shifted" "tile.large" "tile.shifted-unequal" "cc.bits-0" "cc.bits-1" "cc.bits-11" "cc.bits-12"
+       "cc.size-0" "cc.size-1" "cc.size-11" "cc.size-12" "cc.hash-bits-0" "cc.hash-bits-12" "cc.hash-zero-1"
+       "cc.hash-zero-11" "cc.hash-ones-11" "cc.hash-known-4" "cc.hash-3347-11" "pal.negative" "pal.0"
+       "pal.255" "pal.256" "pal.xbits-0" "pal.xbits-1" "pal.xbits-2" "pal.xbits-3" "pal.xbits-4" "pal.xbits-5"
+       "pal.xbits-16" "pal.xbits-17" "pal.xbits-255" "huff.negative" "huff.0" "huff.15" "huff.16")))
+    ((equal name "riff_fix")
+     (s/sort-strings (list "next.empty" "next.odd-1" "next.even-2" "next.mid-odd" "next.odd-7" "next.nonzero-pos"
+       "step.exact-empty" "step.exact-odd" "step.one-short" "step.pos-after-end" "step.payload-at-half"
+       "step.payload-over-half" "step.end-over-u32" "step.end-negative" "step.pos-negative"
+       "step.payload-negative" "step.pos-inside" "canvas.minimal" "canvas.max-raw" "canvas.raw-over"
+       "canvas.raw-negative" "canvas.max-w-at" "canvas.max-w-over" "canvas.max-h-at" "canvas.max-h-over"
+       "canvas.max-px-at" "canvas.max-px-over" "canvas.max-bytes-at" "canvas.max-bytes-over"
+       "canvas.raw-over-caller" "canvas.raw-h-negative" "canvas.raw-h-over" "canvas.px-over-u32"
+       "canvas.unequal-over" "anmf.header-under" "anmf.header-at" "anmf.payload-at" "anmf.payload-over"
+       "anmf.count-at" "anmf.count-over" "anmf.count-negative" "anmf.unlimited" "anmf.zero-max"
+       "anmf.count-above")))
+    ((equal name "anim_fix")
+     (s/sort-strings (list "dims.valid" "dims.pixels-over" "dims.mw-at" "dims.mw-under" "dims.mw-over-limit"
+       "dims.cw-over-mw" "dims.ch-over-mh" "dims.mpx-over-limit" "dims.mh-over-limit" "dims.cw-zero"
+       "dims.ch-zero" "dims.at-limit" "dims.unequal-pixels-over" "rect.full-canvas" "rect.x-odd" "rect.y-odd"
+       "rect.x-at-end" "rect.w-over" "rect.h-over" "rect.cw-over-limit" "rect.x-negative" "rect.ch-over-limit"
+       "rect.y-negative" "rect.w-zero" "rect.h-zero" "rect.at-limit" "rect.w-over-canvas" "rect.h-over-canvas"
+       "dur.zero" "dur.at" "dur.over" "dur.negative" "cum.exact" "cum.over-by-1" "cum.at-max-zero"
+       "cum.over-max" "cum.dur-max" "cum.dur-over" "cum.negative" "cum.dur-negative" "budget.valid"
+       "budget.idx-at" "budget.idx-over" "budget.fpx-at" "budget.fpx-over" "budget.fbytes-at"
+       "budget.fbytes-over" "budget.mf-zero" "budget.mf-at" "budget.mf-over" "budget.mob-over"
+       "budget.idx-negative" "budget.mcpx-over" "budget.cpx-negative" "budget.fpx-zero" "budget.mob-zero"
+       "budget.cbytes-negative" "budget.fbytes-negative" "budget.fpx-over-small" "budget.fbytes-over-small"
+       "size.empty" "size.odd-1" "size.even-2" "size.odd-5" "size.even-6")))
+    (t nil)))
+
+;; Label of one transcript line, the word before its first space.
+(def- first-word ((line str)) -> str
+  (let ((sp (string-find line " " 0)))
+    (if (fx< sp 0) line (sub line 0 sp))))
+
+;; Labels of every check line of out, without the closing `complete` line.
+(def- actual-labels ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (first-word (car lines)) (actual-labels (cdr lines)))))
+
+;; First k elements of xs, in order.
+(def- take-lines ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-lines (cdr xs) (fx- k 1)))))
+
+;; True when out has exactly the expected labels, each once, and no other line. It prints both sets otherwise.
+(def- labels-once? ((out str) (name str)) -> bool !io
+  (let* ((ls (s/split-str out "\n")) (n (len ls)) (body (actual-labels (take-lines ls (fx- n 2)))) (got (s/sort-strings body)) (want (labels-of name)))
+    (if (equal got want) t
+      (progn (print (cat "    want labels " (str want) " but got " (str got))) nil))))
+
+;; True when out ends with `complete` and has exactly want lines before it. It prints a wrong number.
+(def- known-lines? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; Tampering controls on one output: changed copies and one byte more must be refused.
+(def- check-changed ((st (list i64)) (b h/Build) (out str)) -> (list i64) !io
+  (tally3-check st (cat (h/label b) " is refused when its output is changed")
+    (and (h/tampering-refused? out) (not (h/same? out (cat out "x"))))))
+
+;; Keep the complete outputs of the Linux -O1 programs, whose checks have all passed, by title. An empty
+;; output is a failed run, not a reference, so it is never stored; its later comparisons then fail closed.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (out (clean-output b (car rs))) (want (lines-of (programs) (h/title b)))
+           (s1 (tally3-check st (cat (h/label b) " gives the known answers and all of its lines") (and (known-lines? out want) (labels-once? out (h/title b)))))
+           (st2 (check-changed s1 b out)))
+      (references st2 (cdr bs) (cdr rs) (if (equal out "") refs (put refs (h/title b) out))))))
+
+;; Every other build must print the bytes of its reference. A missing reference fails; no fallback value is compared.
+(def- compare-one ((st (list i64)) (b h/Build) (out str) (refs (map str str))) -> (list i64) !io
+  (let ((key (h/title b)))
+    (if (has refs key)
+      (let* ((want (get refs key)) (s1 (tally3-check st (cat (h/label b) " prints the same bytes") (h/same? want out)))
+             (s2 (tally3-check s1 (cat (h/label b) " checks every label once") (labels-once? out key))))
+        (check-changed s2 b out))
+      (tally3-check st (cat (h/label b) " has its Linux -O1 reference") nil))))
+
+;; Print the bytes of each build against its reference.
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st (comparisons (compare-one st (car bs) (clean-output (car bs) (car rs)) refs) (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run the Windows programs under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (comparisons linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile all 16 builds through the shared ALIEN_MT_JOBS compiler pool.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (names-of (programs))) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins))) (fix "tests/multi_target/fixtures/win64_webp_geom_graphql_limits_parity")
+         (built (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (comparisons (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Fail closed on --no-skip and refuse a caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_webp_geom_graphql_limits_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_webp_geom_graphql_limits_parity: unset WINEPREFIX for private Wine cleanup") 1)))

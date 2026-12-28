@@ -1,0 +1,102 @@
+;;; VP8L geometry of webp_lossless_geom: minus-1 dimensions, subsampling, tile index, color cache, palette and
+;;; Huffman length. Expected values come from Python models of RFC 9649 Sections 3.5 and 3.6.
+(import webp_lossless_geom :as l)
+(import w :as w)
+
+;; Minimal and maximal minus-1 dimensions inside generous caps.
+(def- dims-accepted () -> i64 (!io !try)
+  (w/total (list
+    (w/check "dims.minimal-1x1" "t" (lambda () -> str (str (l/vp8l-dims-ok? 0 0 16384 16384 268435456 1073741824))))
+    (w/check "dims.w-max-raw" "t" (lambda () -> str (str (l/vp8l-dims-ok? 16383 0 16384 16384 268435456 1073741824))))
+    (w/check "dims.h-max-raw" "t" (lambda () -> str (str (l/vp8l-dims-ok? 0 16383 16384 16384 268435456 1073741824))))
+    (w/check "dims.max-w-at" "t" (lambda () -> str (str (l/vp8l-dims-ok? 10 10 11 16384 1000000 1000000))))
+    (w/check "dims.max-h-at" "t" (lambda () -> str (str (l/vp8l-dims-ok? 10 10 16384 11 1000000 1000000))))
+    (w/check "dims.max-px-at" "t" (lambda () -> str (str (l/vp8l-dims-ok? 10 10 16384 16384 121 1000000))))
+    (w/check "dims.max-bytes-at" "t" (lambda () -> str (str (l/vp8l-dims-ok? 10 10 16384 16384 1000000 484)))))))
+
+;; Each refusal breaks exactly one rule; the last accepted value stands beside it.
+(def- dims-refused () -> i64 (!io !try)
+  (w/total (list
+    (w/check "dims.w-raw-over" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 16384 0 16384 16384 268435456 1073741824))))
+    (w/check "dims.h-raw-over" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 0 16384 16384 16384 268435456 1073741824))))
+    (w/check "dims.w-negative" "nil" (lambda () -> str (str (l/vp8l-dims-ok? -1 0 16384 16384 268435456 1073741824))))
+    (w/check "dims.h-negative" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 0 -1 16384 16384 268435456 1073741824))))
+    (w/check "dims.max-w-over" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 10 10 10 16384 1000000 1000000))))
+    (w/check "dims.max-h-over" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 10 10 16384 10 1000000 1000000))))
+    (w/check "dims.max-px-over" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 10 10 16384 16384 120 1000000))))
+    (w/check "dims.max-bytes-over" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 10 10 16384 16384 1000000 483))))
+    (w/check "dims.w-raw-over-caller" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 16384 0 20000 1 20000 100000))))
+    (w/check "dims.h-raw-over-caller" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 0 16384 1 20000 20000 100000))))
+    (w/check "dims.unequal-h-over" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 0 99 16384 16384 50 1000000))))
+    (w/check "dims.unequal-w-over" "nil" (lambda () -> str (str (l/vp8l-dims-ok? 99 0 16384 16384 50 1000000))))
+    (w/check "dims.minimal-bytes-at" "t" (lambda () -> str (str (l/vp8l-dims-ok? 0 0 16384 16384 1000 4)))))))
+
+;; Ceil of dimension over the shift, with the first and last shift bits and the three refusals.
+(def- subsamples () -> i64 (!io !try)
+  (w/total (list
+    (w/check "subsample.dim-1" "1" (lambda () -> str (str (l/vp8l-subsample-size 1 0))))
+    (w/check "subsample.16-no-shift" "16" (lambda () -> str (str (l/vp8l-subsample-size 16 0))))
+    (w/check "subsample.16-shift4" "1" (lambda () -> str (str (l/vp8l-subsample-size 16 4))))
+    (w/check "subsample.17-shift4" "2" (lambda () -> str (str (l/vp8l-subsample-size 17 4))))
+    (w/check "subsample.max-shift1" "8192" (lambda () -> str (str (l/vp8l-subsample-size 16384 1))))
+    (w/check "subsample.bits-max" "1" (lambda () -> str (str (l/vp8l-subsample-size 10 15))))
+    (w/check "subsample.dim-zero" "0" (lambda () -> str (str (l/vp8l-subsample-size 0 0))))
+    (w/check "subsample.bits-negative" "0" (lambda () -> str (str (l/vp8l-subsample-size 10 -1))))
+    (w/check "subsample.bits-over" "0" (lambda () -> str (str (l/vp8l-subsample-size 10 16))))
+    (w/check "subsample.dim-negative" "0" (lambda () -> str (str (l/vp8l-subsample-size -5 0)))))))
+
+;; Flat row-major index of a subsampled tile at and without shifts.
+(def- tiles () -> i64 (!io !try)
+  (w/total (list
+    (w/check "tile.origin" "0" (lambda () -> str (str (l/vp8l-tile-index 0 0 0 10))))
+    (w/check "tile.no-shift" "37" (lambda () -> str (str (l/vp8l-tile-index 7 3 0 10))))
+    (w/check "tile.shifted" "5" (lambda () -> str (str (l/vp8l-tile-index 8 8 3 4))))
+    (w/check "tile.large" "4095" (lambda () -> str (str (l/vp8l-tile-index 255 255 2 64))))
+    (w/check "tile.shifted-unequal" "9" (lambda () -> str (str (l/vp8l-tile-index 8 16 3 4)))))))
+
+;; Color-cache width 1..11, entry counts 2^bits, and the hash at valid and invalid widths.
+(def- caches () -> i64 (!io !try)
+  (w/total (list
+    (w/check "cc.bits-0" "nil" (lambda () -> str (str (l/vp8l-color-cache-bits-ok? 0))))
+    (w/check "cc.bits-1" "t" (lambda () -> str (str (l/vp8l-color-cache-bits-ok? 1))))
+    (w/check "cc.bits-11" "t" (lambda () -> str (str (l/vp8l-color-cache-bits-ok? 11))))
+    (w/check "cc.bits-12" "nil" (lambda () -> str (str (l/vp8l-color-cache-bits-ok? 12))))
+    (w/check "cc.size-0" "0" (lambda () -> str (str (l/vp8l-color-cache-size 0))))
+    (w/check "cc.size-1" "2" (lambda () -> str (str (l/vp8l-color-cache-size 1))))
+    (w/check "cc.size-11" "2048" (lambda () -> str (str (l/vp8l-color-cache-size 11))))
+    (w/check "cc.size-12" "0" (lambda () -> str (str (l/vp8l-color-cache-size 12))))
+    (w/check "cc.hash-bits-0" "0" (lambda () -> str (str (l/vp8l-color-cache-hash 305419896 0))))
+    (w/check "cc.hash-bits-12" "0" (lambda () -> str (str (l/vp8l-color-cache-hash 305419896 12))))
+    (w/check "cc.hash-zero-1" "0" (lambda () -> str (str (l/vp8l-color-cache-hash 0 1))))
+    (w/check "cc.hash-zero-11" "0" (lambda () -> str (str (l/vp8l-color-cache-hash 0 11))))
+    (w/check "cc.hash-ones-11" "1806" (lambda () -> str (str (l/vp8l-color-cache-hash 4294967295 11))))
+    (w/check "cc.hash-known-4" "8" (lambda () -> str (str (l/vp8l-color-cache-hash 305419896 4))))
+    (w/check "cc.hash-3347-11" "1980" (lambda () -> str (str (l/vp8l-color-cache-hash 3347 11)))))))
+
+;; Palette size minus one in 0..255, and the bundling shift at each threshold and its next value.
+(def- palettes () -> i64 (!io !try)
+  (w/total (list
+    (w/check "pal.negative" "nil" (lambda () -> str (str (l/vp8l-palette-size-ok? -1))))
+    (w/check "pal.0" "t" (lambda () -> str (str (l/vp8l-palette-size-ok? 0))))
+    (w/check "pal.255" "t" (lambda () -> str (str (l/vp8l-palette-size-ok? 255))))
+    (w/check "pal.256" "nil" (lambda () -> str (str (l/vp8l-palette-size-ok? 256))))
+    (w/check "pal.xbits-0" "3" (lambda () -> str (str (l/vp8l-palette-xbits 0))))
+    (w/check "pal.xbits-1" "3" (lambda () -> str (str (l/vp8l-palette-xbits 1))))
+    (w/check "pal.xbits-2" "3" (lambda () -> str (str (l/vp8l-palette-xbits 2))))
+    (w/check "pal.xbits-3" "2" (lambda () -> str (str (l/vp8l-palette-xbits 3))))
+    (w/check "pal.xbits-4" "2" (lambda () -> str (str (l/vp8l-palette-xbits 4))))
+    (w/check "pal.xbits-5" "1" (lambda () -> str (str (l/vp8l-palette-xbits 5))))
+    (w/check "pal.xbits-16" "1" (lambda () -> str (str (l/vp8l-palette-xbits 16))))
+    (w/check "pal.xbits-17" "0" (lambda () -> str (str (l/vp8l-palette-xbits 17))))
+    (w/check "pal.xbits-255" "0" (lambda () -> str (str (l/vp8l-palette-xbits 255)))))))
+
+;; Canonical Huffman code length in 0..15 at both ends and one past each.
+(def- huffs () -> i64 (!io !try)
+  (w/total (list
+    (w/check "huff.negative" "nil" (lambda () -> str (str (l/vp8l-huff-len-ok? -1))))
+    (w/check "huff.0" "t" (lambda () -> str (str (l/vp8l-huff-len-ok? 0))))
+    (w/check "huff.15" "t" (lambda () -> str (str (l/vp8l-huff-len-ok? 15))))
+    (w/check "huff.16" "nil" (lambda () -> str (str (l/vp8l-huff-len-ok? 16)))))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (w/finish (w/total (list (dims-accepted) (dims-refused) (subsamples) (tiles) (caches) (palettes) (huffs)))))
