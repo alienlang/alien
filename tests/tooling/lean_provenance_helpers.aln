@@ -29,7 +29,7 @@
       (check label ok (cat "rc=" (str rc) " (want " (str want-rc) "), missing '" want-sub "', out=" (s/trim out)))))
 
   ;; Run an Alien script inside workdir with custom env pairs (zero PATH dependency).
-  (def run-aln-env ((root str) (workdir str) (env (list (pair str str))) (script-rel str) (args (list str))) (!exec)
+  (def run-aln-env ((root str) (workdir str) (env (list (pair str (? str)))) (script-rel str) (args (list str))) (!exec)
     (let ((arun (sh/path-join root "build/alien-run"))
           (ldir (sh/path-join root "lib"))
           (sc (sh/path-join root script-rel)))

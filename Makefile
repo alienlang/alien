@@ -5675,7 +5675,7 @@ audit-proof-value: build/alien-compiler build/alien build/alien-run
 	@build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln
 
 # Check the working tree as well as the committed range. CI sets PRE_PUSH_BASE to the event base.
-verify-provenance: build/alien-compiler build/alien build/alien-run
+verify-provenance: build/alien-compiler build/alien build/alien-run build/alien-fmt
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln; \
 	build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean; \

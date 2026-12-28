@@ -3929,11 +3929,14 @@
     (if (null suffixes) acc (c-diff-specs (cdr suffixes) (cons (cat ":(glob,icase)**/*" (car suffixes)) acc))))
 
   ;; Compare all C-family paths in both trees, so Git sees destinations and unrelated paths cannot take a match.
-  ;; Clear inherited Git pathspec env vars so :(glob,icase) always applies, and fail closed on any Git warning.
+  ;; Clear inherited Git pathspec env vars so :(glob,icase) always applies, silence only the GIT_GRAFT_FILE deprecation
+  ;; hint (hooks force GIT_GRAFT_FILE=/dev/null, and comparing two fixed commits is unaffected by grafts), and keep
+  ;; any other Git stderr fatal.
   (def- c-rename-sources ((root str) (base str) (head str)) -> (? (map str bool)) !exec
     (let* ((cmd (list "env" "-u" "GIT_LITERAL_PATHSPECS" "-u" "GIT_NOGLOB_PATHSPECS"
                       "-u" "GIT_GLOB_PATHSPECS" "-u" "GIT_ICASE_PATHSPECS"
-                      "git" "-C" root "diff" "--no-ext-diff" "--no-textconv" "--find-renames"
+                      "git" "-c" "advice.graftFileDeprecated=false"
+                      "-C" root "diff" "--no-ext-diff" "--no-textconv" "--find-renames"
                       "--name-status" "--diff-filter=R" "-z" base head "--"))
            (r (sh/exec-cmd (append cmd (c-diff-specs (c-family-suffixes) nil)) "")))
       (if (and (fx= (at r 0) 0) (equal (at r 2) ""))
