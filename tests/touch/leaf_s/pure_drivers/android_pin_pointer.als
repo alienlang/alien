@@ -1,0 +1,36 @@
+;;; PIC callback addresses stay native pointer bits, never tagged fixnums or copied C layouts.
+(extern-data dp_find)
+(extern-data dp_exc)
+(extern-data dp_ref)
+(extern-data dp_del)
+(extern-data dp_dell)
+(extern-data dp_inst)
+(extern-data dp_same)
+(extern-data dp_slen)
+(extern-data dp_gets)
+(extern-data dp_len)
+(extern-data dp_pin)
+(extern-data dp_unpin)
+(extern-data dp_getb)
+(extern-data dp_setb)
+(extern-data dp_setl)
+(extern-data dp_getl)
+(extern-data dp_newl)
+(extern-data dp_elem)
+(extern-data dp_relem)
+
+;; Preserve pointer bits even when the low byte resembles a tagged runtime value.
+(def dp_pointer_identity ((address i64)) -> i64 (return address))
+
+;; The published shim slot chooses a real exported callback address, with no address arithmetic.
+(def dp_fn_address ((slot i64)) -> i64
+  (return (cond ((= slot 0) (extern-addr dp_find)) ((= slot 2) (extern-addr dp_exc))
+                ((= slot 3) (extern-addr dp_ref)) ((= slot 4) (extern-addr dp_del))
+                ((= slot 5) (extern-addr dp_dell)) ((= slot 6) (extern-addr dp_inst))
+                ((= slot 7) (extern-addr dp_same)) ((= slot 8) (extern-addr dp_slen))
+                ((= slot 11) (extern-addr dp_gets)) ((= slot 12) (extern-addr dp_len))
+                ((= slot 13) (extern-addr dp_pin)) ((= slot 14) (extern-addr dp_unpin))
+                ((= slot 15) (extern-addr dp_getb)) ((= slot 17) (extern-addr dp_setb))
+                ((= slot 19) (extern-addr dp_setl)) ((= slot 20) (extern-addr dp_getl))
+                ((= slot 21) (extern-addr dp_newl)) ((= slot 22) (extern-addr dp_elem))
+                ((= slot 23) (extern-addr dp_relem)) (t 0))))

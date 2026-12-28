@@ -1,0 +1,294 @@
+;;; Exact-size, direct-pin mock JVM for the live Pure Alien production JNI bridge.
+(extern-c malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c free "free" ((p c-ptr)) -> void)
+(extern-c memset "memset" ((p c-ptr) (b i32) (n u64)) -> c-ptr)
+(extern-c memcpy "memcpy" ((p c-ptr) (q c-ptr) (n u64)) -> c-ptr)
+(extern-c quit "exit" ((code i32)) -> void)
+(extern-c fn-address "dp_fn_address" ((id i64)) -> c-ptr)
+(extern-c pointer-identity "dp_pointer_identity" ((p c-ptr)) -> c-ptr)
+(extern-c leaf "am_and_s_call" ((op i64) (a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64)
+                               (alen i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)) -> i64)
+(extern-c jni "Java_com_alien_touch_AlienJniBridge_nativeLeafCall"
+  ((env c-ptr) (cls c-ptr) (op i32) (a c-ptr) (off i32) (n i32) (b c-ptr) (c c-ptr)
+   (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)) -> i64)
+(extern-c amev "Java_com_alien_touch_AlienJniBridge_nativeLeafAmev"
+  ((env c-ptr) (cls c-ptr) (mode i32) (dst c-ptr) (src c-ptr) (f0 i64) (f1 i64) (f2 i64) (f3 i64)
+   (f4 i64) (f5 i64) (f6 i64) (f7 i64) (f8 i64) (f9 i64) (f10 i64) (f11 i64) (f12 i64)) -> i32)
+
+;; Every block is exactly its advertised size, so Memcheck can see the first byte past it.
+(def- alloc ((n i64)) -> int !ffi
+  (let ((p (malloc n))) (if (= p 0) (error "direct-pin allocation failed") (progn (memset p 0 n) p))))
+
+;; All records are private mock data, not copied production struct layouts. The last word counts outstanding element loans.
+(def- arr ((kind i64) (n i64) (data int)) -> int !ffi
+  (let ((p (alloc 56))) (ffi-write-i64 p 0 kind) (ffi-write-i64 p 8 n) (ffi-write-i64 p 16 data) p))
+
+;; The environment carries a mock function table and separate counters, not a disguised data pointer.
+(def- state ((env int)) -> int !ffi (ffi-read-i64 env 8))
+(def- get ((env int) (off i64)) -> int !ffi (ffi-read-i64 (state env) off))
+(def- put ((env int) (off i64) (n int)) -> i64 !ffi (progn (ffi-write-i64 (state env) off n) 0))
+(def- inc ((env int) (off i64)) -> i64 !ffi (put env off (+ (get env off) 1)))
+(def- data ((a int)) -> int !ffi (ffi-read-i64 a 16))
+(def- z ((a int)) -> i64 !ffi (progn (memset (ffi-ptr-add a 24) 0 24) 0))
+(def- rin ((a int)) -> i64 !ffi (ffi-read-i64-fx a 32))
+(def- rout ((a int)) -> i64 !ffi (ffi-read-i64-fx a 40))
+(def- pins ((a int)) -> i64 !ffi (ffi-read-i64-fx a 24))
+
+;; Elements are lent in place. A return must name the array's own storage, use mode 0 or JNI_ABORT (JNI_COMMIT keeps the
+;; loan), and match an outstanding loan; anything else stops the driver at its own exit.
+(def- lend ((a int)) -> int !ffi (ffi-write-i64 a 48 (+ (ffi-read-i64-fx a 48) 1)) (data a))
+(def- give-back ((a int) (p int) (mode i64)) -> i64 (!ffi !io)
+  (ck (= p (data a)) 37) (ck (or (= mode 0) (= mode 2)) 38) (ck (> (ffi-read-i64-fx a 48) 0) 39)
+  (ffi-write-i64 a 48 (- (ffi-read-i64-fx a 48) 1)) 0)
+
+;; These callbacks model pinning in place: JNI_ABORT cannot undo a write to this pointer.
+(def m-exc ((e int)) -> i64 !ffi (ffi-read-i64-fx (state e) 0))
+(def m-len ((e int) (a int)) -> i64 !ffi (ffi-read-i64-fx a 8))
+(def m-pin ((e int) (a int) (copy int)) -> int !ffi
+  (if (not (= copy 0)) (ffi-write-u8 copy 0 0))
+  (inc e 8) (ffi-write-i64 a 24 (+ (pins a) 1)) (lend a))
+(def m-unpin ((e int) (a int) (p int) (mode i64)) -> i64 (!ffi !io) (give-back a p mode))
+(def m-find ((e int) (name int)) -> int !ffi
+  (let ((b (ffi-read-u8 name 1))) (cond ((= b 66) 1) ((= b 74) 2) (t 3))))
+(def m-ref ((e int) (a int)) -> int a)
+(def m-del ((e int) (a int)) -> i64 0)
+(def m-inst ((e int) (a int) (cls int)) -> i64 !ffi (if (= (ffi-read-i64 a 0) cls) 1 0))
+(def m-same ((e int) (a int) (b int)) -> i64 (if (= a b) 1 0))
+(def m-slen ((e int) (a int)) -> i64 0)
+(def m-gets ((e int) (a int) (off i64) (n i64) (p int)) -> i64 0)
+
+;; Record exact byte transfers independently of the production staging decision.
+(def- xfer ((a int) (off i64) (n i64) (size i64) (p int) (set bool)) -> i64 !ffi
+  (let ((q (ffi-ptr-add (data a) (* off size))) (bytes (* n size)) (field (if set 40 32)))
+    (if set (memcpy q p bytes) (memcpy p q bytes))
+    (ffi-write-i64 a field (+ (ffi-read-i64 a field) bytes)) 0))
+(def m-getb ((e int) (a int) (off i64) (n i64) (p int)) -> i64 !ffi (xfer a off n 1 p nil))
+(def m-setb ((e int) (a int) (off i64) (n i64) (p int)) -> i64 !ffi (xfer a off n 1 p t))
+(def m-getl ((e int) (a int) (off i64) (n i64) (p int)) -> i64 !ffi (xfer a off n 8 p nil))
+(def m-setl ((e int) (a int) (off i64) (n i64) (p int)) -> i64 !ffi (xfer a off n 8 p t))
+
+;; Count allocation attempts before fault injection; allocate the exact requested long-array extent.
+(def m-newl ((e int) (n i64)) -> int !ffi
+  (inc e 24)
+  (if (= (get e 32) 1) 0
+    (let ((a (arr 2 n (alloc (* 8 n)))))
+      (if (= (get e 32) 2) (progn (put e 0 1) (put e 48 a))) a)))
+(def m-elem ((e int) (a int) (copy int)) -> int !ffi
+  (if (not (= copy 0)) (ffi-write-u8 copy 0 0)) (inc e 56) (lend a))
+(def m-relem ((e int) (a int) (p int) (mode i64)) -> i64 (!ffi !io) (give-back a p mode) (inc e 64))
+
+;; Snapshot deletion facts before freeing both exact heap blocks, including the exception-pending local ref.
+(def m-dell ((e int) (a int)) -> i64 !ffi
+  (inc e 16) (put e 40 a)
+  (if (> a 3) (progn (put e 72 (pins a)) (free (data a)) (free a))) 0)
+
+;; Translate the old mock callback IDs to the fixed JNI 1.6 table slots used by the live bridge.
+(def- jni-slot ((id i64)) -> i64
+  (cond ((= id 0) 6) ((= id 2) 228) ((= id 3) 21) ((= id 4) 22) ((= id 5) 23)
+        ((= id 6) 32) ((= id 7) 24) ((= id 8) 164) ((= id 11) 220) ((= id 12) 171)
+        ((= id 13) 184) ((= id 14) 192) ((= id 15) 200) ((= id 17) 208) ((= id 19) 212)
+        ((= id 20) 204) ((= id 21) 180) ((= id 22) 188) ((= id 23) 196) (t (error "unknown JNI callback"))))
+
+;; A one-word callback pointer conversion is an Alien ABI boundary, not generated C glue.
+(def- table ((env int) (at i64) (fn int)) -> i64 !ffi
+  (progn (ffi-write-i64 (ffi-read-i64 env 0) (* 8 (jni-slot at)) fn) 0))
+
+;; Allocate the full JNI 1.6 table; callback addresses come from the independent mock, not production layouts.
+(def- environment () -> int !ffi
+  (let ((e (alloc 16)))
+    (ffi-write-i64 e 0 (alloc 1872)) (ffi-write-i64 e 8 (alloc 80))
+    (table e 0 (fn-address 0)) (table e 2 (fn-address 2)) (table e 3 (fn-address 3))
+    (table e 4 (fn-address 4)) (table e 5 (fn-address 5)) (table e 6 (fn-address 6))
+    (table e 7 (fn-address 7)) (table e 8 (fn-address 8)) (table e 11 (fn-address 11))
+    (table e 12 (fn-address 12)) (table e 13 (fn-address 13)) (table e 14 (fn-address 14))
+    (table e 15 (fn-address 15)) (table e 17 (fn-address 17)) (table e 19 (fn-address 19))
+    (table e 20 (fn-address 20)) (table e 21 (fn-address 21)) (table e 22 (fn-address 22))
+    (table e 23 (fn-address 23)) e))
+
+(export-c "dp_find" m-find ((e c-ptr) (n c-ptr)) -> c-ptr)
+(export-c "dp_exc" m-exc ((e c-ptr)) -> i32)
+(export-c "dp_ref" m-ref ((e c-ptr) (a c-ptr)) -> c-ptr)
+(export-c "dp_del" m-del ((e c-ptr) (a c-ptr)) -> void)
+(export-c "dp_dell" m-dell ((e c-ptr) (a c-ptr)) -> void)
+(export-c "dp_inst" m-inst ((e c-ptr) (a c-ptr) (c c-ptr)) -> i32)
+(export-c "dp_same" m-same ((e c-ptr) (a c-ptr) (b c-ptr)) -> i32)
+(export-c "dp_slen" m-slen ((e c-ptr) (a c-ptr)) -> i32)
+(export-c "dp_gets" m-gets ((e c-ptr) (a c-ptr) (o i32) (n i32) (p c-ptr)) -> void)
+(export-c "dp_len" m-len ((e c-ptr) (a c-ptr)) -> i32)
+(export-c "dp_pin" m-pin ((e c-ptr) (a c-ptr) (c c-ptr)) -> c-ptr)
+(export-c "dp_unpin" m-unpin ((e c-ptr) (a c-ptr) (p c-ptr) (m i32)) -> void)
+(export-c "dp_getb" m-getb ((e c-ptr) (a c-ptr) (o i32) (n i32) (p c-ptr)) -> void)
+(export-c "dp_setb" m-setb ((e c-ptr) (a c-ptr) (o i32) (n i32) (p c-ptr)) -> void)
+(export-c "dp_setl" m-setl ((e c-ptr) (a c-ptr) (o i32) (n i32) (p c-ptr)) -> void)
+(export-c "dp_getl" m-getl ((e c-ptr) (a c-ptr) (o i32) (n i32) (p c-ptr)) -> void)
+(export-c "dp_newl" m-newl ((e c-ptr) (n i32)) -> c-ptr)
+(export-c "dp_elem" m-elem ((e c-ptr) (a c-ptr) (c c-ptr)) -> c-ptr)
+(export-c "dp_relem" m-relem ((e c-ptr) (a c-ptr) (p c-ptr) (m i32)) -> void)
+
+;; Poison all non-matching output bytes, not just the first word.
+(def- fill ((p int) (n i64)) -> i64 !ffi (progn (memset p 90 n) 0))
+(def- same-loop ((p int) (n i64) (i i64)) -> bool !ffi
+  (or (= i n) (and (= (ffi-read-u8 p i) 90) (same-loop p n (+ i 1)))))
+(def- same ((p int) (n i64)) -> bool !ffi (same-loop p n 0))
+(def- le ((p int) (off i64) (v i64) (n i64)) -> i64 !ffi
+  (cond ((= n 2) (progn (ffi-write-u16 p off v) 0)) ((= n 4) (progn (ffi-write-i32 p off v) 0))
+        (t (progn (ffi-write-i64 p off v) 0))))
+(def- word ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (* 8 i)))
+(def- call ((e int) (op i64) (a int) (n i64) (b int) (c int) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64 !ffi
+  (jni e 0 op a 0 n b c s0 s1 s2 s3 0 0))
+
+;; Every fault retains its original numeric exit; signal deaths and arbitrary nonzero outcomes cannot pass.
+(def- ck ((ok bool) (k i64)) -> i64 (!ffi !io)
+  (if ok 0 (progn (print-err (cat "DIRECT PIN FAIL " (str k))) (quit k) k)))
+
+;; AMEF, AMBP and AMMQ late rejects prove that direct pinning would corrupt caller-owned output.
+(def- wire ((e int) (q int) (qa int) (recs int) (ra int) (big int) (tp int) (r int) (mr int) (mc int)) -> i64 (!ffi !io)
+  (memset q 0 64)
+  (le q 0 1178946881 4) (le q 4 1 2) (le q 8 7 4) (le q 12 2 4)
+  (le q 16 1 4) (le q 20 1 2) (le q 22 4 2) (le q 24 1735289200 4)
+  (le q 28 2 4) (le q 32 1 2) (le q 34 100 2)
+  (fill recs 40)
+  (ck (and (= (leaf 1 q 40 recs 40 0 0 40 0 0 0 0 0 0) -7) (not (same recs 40))) 1)
+  (fill recs 40)
+  (ck (and (= (call e 1 qa 40 ra 0 0 0 0 0) -7) (same recs 40) (= (pins ra) 0) (= (rin ra) 40) (= (rout ra) 0)) 2)
+  (le q 12 1 4) (z ra)
+  (ck (and (= (call e 1 qa 28 ra 0 0 0 0 0) 1) (= (word recs 0) 7) (= (word recs 1) 1)
+           (same (ffi-ptr-add recs 24) 16) (= (pins ra) 0) (= (rin ra) 24) (= (rout ra) 24)) 3)
+  (memset q 0 64)
+  (le q 0 1346522433 4) (le q 4 1 2) (le q 6 1 2) (le q 8 7 4) (le q 12 1 4) (le q 16 1 4)
+  (le q 20 2 2) (le q 21 5 4)
+  (fill big 524288)
+  (ck (and (= (leaf 2 q 26 big 524288 0 0 26 0 16 0 0 0 0) -281) (not (same big 40))) 8)
+  (fill big 524288)
+  (ck (and (= (call e 2 qa 26 tp 0 0 16 0 0) -281) (same big 524288) (= (pins tp) 0) (= (rin tp) 104) (= (rout tp) 0)) 9)
+  (z tp)
+  (ck (and (= (call e 2 qa 25 tp 0 0 16 0 0) 1) (= (word big 0) 1) (= (word big 1) 7) (= (word big 2) 1)
+           (= (word big 3) 1) (= (word big 4) 21474836482) (same (ffi-ptr-add big 40) 524248)
+           (= (get e 24) 0) (= (pins tp) 0) (= (rin tp) 104) (= (rout tp) 104)) 10)
+  (memset q 0 64)
+  (le q 0 1364020545 4) (le q 4 1 2) (le q 6 3 2) (le q 8 9 8) (le q 16 2 4) (le q 20 1 4) (le q 42 50 2)
+  (fill r 6168) (fill big 524288) (ffi-write-i64 qa 8 44)
+  (ck (and (= (call e 4 qa 44 mr mc 9 3 2 2) -9) (same r 6168) (same big 524288)
+           (= (pins mr) 0) (= (pins mc) 0) (= (rin mr) 36) (= (rin mc) 24) (= (rout mr) 0) (= (rout mc) 0)) 4)
+  (le q 42 0 2) (z mr) (z mc)
+  (ck (and (= (call e 4 qa 44 mr mc 9 3 2 2) 1) (= (ffi-read-u8 r 0) 65) (same (ffi-ptr-add r 36) 6132)
+           (= (word big 0) 188978561024) (same (ffi-ptr-add big 24) 524264) (= (get e 24) 0)
+           (= (rout mr) 36) (= (rout mc) 24) (= (pins mr) 0) (= (pins mc) 0)) 5)
+  (le q 20 512 4)
+  (ck (= (leaf 4 q 44 r 6168 big 12288 44 9 3 2 2 0 0) -8) 11)
+  (fill r 6168) (fill big 524288) (z mr) (z mc)
+  (ck (and (= (call e 4 qa 44 mr mc 9 3 2 2) -8) (same r 6168) (same big 524288)
+           (= (get e 24) 0) (= (pins mr) 0) (= (pins mc) 0) (= (rout mr) 0) (= (rout mc) 0)) 12) 0)
+
+;; Construct the complete 512-record measurement packet without changing the output capacities.
+(def- records ((pk int) (i i64)) -> i64 !ffi
+  (if (= i 512) 0 (progn (le pk (+ 24 (* 20 i)) (+ i 1) 4) (records pk (+ i 1)))))
+
+;; Header-decided rejects do not allocate or touch input/output, even when every allocation would fail.
+(def- rejects ((e int) (q int) (qa int) (pk int) (pa int) (r int) (mr int) (mc int) (big int) (tp int)) -> i64 (!ffi !io)
+  (let ((p0 (get e 8)) (r0 (arr 1 0 r)) (c0 (arr 2 0 big)))
+    (put e 32 1)
+    (ck (and (= (m-newl e 1) 0) (= (get e 24) 1)) 32) (put e 24 0)
+    (ck (and (= (leaf 4 q 44 r 0 big 12288 44 9 3 2 2 0 0) -6)
+             (= (leaf 4 q 44 r 6168 big 0 44 9 3 2 2 0 0) -7)) 22)
+    (z mr) (z mc) (z qa)
+    (ck (and (= (call e 4 qa 44 r0 mc 9 3 2 2) -6) (= (call e 4 qa 44 0 mc 9 3 2 2) -6)
+             (= (call e 4 qa 44 mr c0 9 3 2 2) -7) (= (call e 4 qa 44 mr 0 9 3 2 2) -7)
+             (= (get e 8) p0) (= (pins qa) 0) (= (+ (rin mr) (rin mc) (rout mr) (rout mc)) 0) (= (get e 24) 0)) 23)
+    (free r0) (free c0)
+    (ffi-write-i64 mr 8 100)
+    (ck (and (= (call e 4 qa 44 mr mc 9 3 2 2) -6) (= (get e 8) p0) (= (+ (rin mr) (rin mc)) 0) (= (get e 24) 0)) 13)
+    (ffi-write-i64 mr 8 6168)
+    (memset pk 0 140040)
+    (le pk 0 1364020545 4) (le pk 4 1 2) (le pk 6 3 2) (le pk 8 9 8) (le pk 16 2 4) (le pk 20 512 4)
+    (records pk 0) (fill r 6168) (fill big 524288)
+    (ck (and (= (call e 4 pa 10264 mr mc 8 3 2 2) -4) (= (call e 4 pa 10264 mr mc 9 4 2 2) -4)
+             (= (call e 4 pa 10264 mr mc 9 3 3 2) -5) (= (call e 4 pa 10264 mr mc 9 3 2 3) -5)
+             (= (get e 8) p0) (= (pins pa) 0) (= (+ (rin mr) (rin mc)) 0)
+             (same r 6168) (same big 524288) (= (get e 24) 0)) 24)
+    (le pk 0 1364020544 4)
+    (ck (and (= (call e 4 pa 44 mr mc 9 3 2 2) -2) (= (get e 8) p0) (= (get e 24) 0)) 17)
+    (le pk 0 1364020545 4)
+    (ck (and (= (call e 4 pa 10264 mr mc 9 3 2 2) 512) (= (ffi-read-u8 r 0) 65)
+             (= (word big 0) 188978561025) (= (word big 1533) 44083544326656)
+             (same (ffi-ptr-add big 12288) 8192) (= (get e 24) 0) (= (pins mr) 0) (= (pins mc) 0)
+             (= (rout mr) 6168) (= (rout mc) 12288)) 14)
+    (memset pk 0 140040)
+    (le pk 0 1346522433 4) (le pk 4 1 2) (le pk 6 1 2) (le pk 8 1 4) (le pk 12 1 4) (le pk 16 65536 4)
+    (fill big 524288) (z tp) (z pa)
+    (let ((p1 (get e 8)))
+    (ck (and (= (call e 2 pa 140040 tp 0 0 15 0 0) -1) (= (call e 2 pa 140040 tp 0 0 16 5 0) -7)
+             (= (get e 8) p1) (= (get e 24) 0)) 18)
+    (ck (and (= (call e 2 pa 140040 tp 0 0 16 0 0) -1) (= (get e 8) p1) (= (get e 24) 1)) 33) (put e 24 0)
+    (le pk 6 2 2) (ck (= (call e 2 pa 140040 tp 0 0 16 0 0) -5) 25)
+    (le pk 6 0 2) (ck (= (call e 2 pa 140040 tp 0 0 16 0 0) -8) 26)
+    (le pk 6 1 2) (le pk 16 70000 4)
+    (ck (and (= (call e 2 pa 140040 tp 0 0 16 0 0) -6) (= (get e 8) p1) (= (pins pa) 0) (= (pins tp) 0)
+             (= (+ (rin tp) (rout tp)) 0) (= (get e 24) 0) (same big 524288)) 27)
+    (le pk 16 65536 4) (z tp) (z pa)
+    (ck (and (= (call e 8 pa 140040 tp 0 15 0 0 0) -1) (same big 524288) (= (+ (rin tp) (rout tp)) 0)) 34)
+    (ck (and (= (call e 8 pa 140040 tp 0 16 0 0 0) 65536) (= (word big 0) 1) (= (word big 1) 1)
+             (= (word big 2) 1) (= (word big 3) 65536) (same (ffi-ptr-add big 32) 524256)
+             (= (get e 8) p1) (= (pins pa) 0) (= (rin pa) 48) (= (pins tp) 0)
+             (= (rin tp) 32) (= (rout tp) 32) (= (get e 24) 0)) 35)
+    (put e 32 0) 0)))
+
+;; Build all 300 tape operations and check every packed output word, not merely its header.
+(def- ops ((pk int) (i i64)) -> i64 !ffi
+  (if (= i 300) 0 (progn (ffi-write-u8 pk (+ 20 (* 5 i)) 2) (le pk (+ 21 (* 5 i)) (+ i 1) 4) (ops pk (+ i 1)))))
+(def- tape ((big int) (i i64)) -> i64 (!ffi !io)
+  (if (= i 300) 0 (progn (ck (= (word big (+ 4 i)) (+ 2 (* (+ i 1) 4294967296))) 30) (tape big (+ i 1)))))
+
+;; Allocation failure, pending exception, late failure and success preserve exact attempt/release/deletion counts.
+(def- heap ((e int) (pk int) (pa int) (big int) (tp int)) -> i64 (!ffi !io)
+  (let ((p0 (get e 8)) (d0 (get e 16)))
+    (memset pk 0 140040)
+    (le pk 0 1346522433 4) (le pk 4 1 2) (le pk 6 1 2) (le pk 8 7 4) (le pk 12 1 4) (le pk 16 300 4)
+    (ops pk 0) (fill big 524288) (z tp) (put e 32 1)
+    (ck (and (= (call e 2 pa 1520 tp 0 0 16 0 0) -1) (= (get e 8) p0) (= (get e 16) d0)
+             (= (get e 24) 1) (= (rin tp) 0) (same big 524288)) 19)
+    (put e 32 2)
+    (ck (and (= (call e 2 pa 1520 tp 0 0 16 0 0) -1) (= (get e 0) 1) (= (get e 8) p0)
+             (= (get e 16) (+ d0 1)) (= (get e 40) (get e 48)) (= (get e 72) 0)
+             (= (get e 56) 0) (= (get e 24) 2) (= (rin tp) 0) (same big 524288)) 20)
+    (put e 32 0) (put e 0 0)
+    (ck (and (= (call e 2 pa 1521 tp 0 0 16 0 0) -76825) (same big 524288) (= (get e 24) 3)
+             (= (get e 56) 1) (= (get e 64) 1) (= (pins tp) 0) (= (rin tp) 21632) (= (rout tp) 0)) 28)
+    (ck (and (= (call e 2 pa 1520 tp 0 0 16 0 0) 300) (= (word big 0) 1) (= (word big 1) 7)
+             (= (word big 2) 1) (= (word big 3) 300) (= (get e 24) 4) (= (get e 56) 2)
+             (= (get e 64) 2) (= (get e 16) (+ d0 3)) (= (pins tp) 0) (= (rout tp) 21632)) 29)
+    (tape big 0) (ck (same (ffi-ptr-add big 2432) 521856) 31) 0))
+
+;; Fixed ledger and same-object rejects must leave the complete caller allocation poisoned.
+(def- aliases ((e int) (big int) (recs int) (ra int) (r int) (mr int)) -> i64 (!ffi !io)
+  (let ((p0 (get e 8)) (n0 (get e 24)) (il (arr 2 1641 big)) (sl (arr 2 23 big)) (a (arr 2 16 big)))
+    (fill big 524288)
+    (ck (and (= (leaf 9 0 0 big 13128 0 0 0 0 0 0 0 0 0) -1)
+             (= (leaf 12 recs 40 big 184 0 0 5 1 0 0 0 0 0) -1) (same big 524288)) 15)
+    (ck (and (= (call e 9 0 0 il 0 0 0 0 0) -1) (= (call e 12 ra 5 sl 0 1 0 0 0) -1)
+             (same big 524288) (= (get e 8) p0) (= (get e 24) n0) (= (+ (rin il) (rin sl)) 0)) 16)
+    (fill r 6168) (fill big 128)
+    (ck (and (= (amev e 0 1 mr mr 0 0 0 0 0 0 0 0 0 0 0 0 0) -6232) (same r 6168)) 6)
+    (ck (and (= (amev e 0 0 mr mr 0 0 0 0 0 0 0 0 0 0 0 0 0) -1) (same r 6168)) 21)
+    (ck (and (= (call e 17 a 16 a 0 0 0 0 0) -1) (same big 128) (= (get e 8) p0)) 7)
+    (free il) (free sl) (free a) 0))
+
+;; A live pointer whose low byte is 0xb4 must round-trip without tagged-value decoding.
+(def- pointer-safety () -> i64 (!ffi !io)
+  (let* ((p (alloc 256)) (off (mod (+ (- 180 (mod p 256)) 256) 256))
+         (q (ffi-ptr-add p off)) (r (pointer-identity q)))
+    (ck (and (= q r) (= (mod q 256) 180)) 36) (ffi-write-u8 r 0 180)
+    (ck (= (ffi-read-u8 p off) 180) 36) (free p) 0))
+
+;; The environment and all caller arrays are released on the baseline; planted faults terminate at their own check.
+(def main () -> i64 (!ffi !io)
+  (pointer-safety)
+  (let* ((e (environment)) (big (alloc 524288)) (r (alloc 6168)) (pk (alloc 140040)) (q (alloc 64)) (recs (alloc 40))
+         (qa (arr 1 40 q)) (ra (arr 2 5 recs)) (mr (arr 1 6168 r)) (mc (arr 2 1536 big))
+         (tp (arr 2 65536 big)) (pa (arr 1 140040 pk)))
+    (wire e q qa recs ra big tp r mr mc) (rejects e q qa pk pa r mr mc big tp) (heap e pk pa big tp)
+    (aliases e big recs ra r mr)
+    (free qa) (free ra) (free mr) (free mc) (free tp) (free pa)
+    (free big) (free r) (free pk) (free q) (free recs)
+    (free (ffi-read-i64 e 0)) (free (state e)) (free e)
+    (print "[OK] direct-pin JNI harness") (quit 0) 0))

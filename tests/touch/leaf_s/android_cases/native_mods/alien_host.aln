@@ -1,0 +1,65 @@
+;;; Additional independent Pure Alien tracking and exact-allocation JNI cases beside the full Android host harness.
+(module android_cases.native_mods.alien_host
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (import android_cases.common)
+  (import android_cases.native_mods.host :only (probe-san))
+  (import android_leaf_s_helpers :as alh)
+  (import android_helpers_mods.direct_pin :as pin)
+  (export run-host-checks)
+
+  ;; Compile the hosted entry and zero-GC independent oracle once, without emitting any C test source.
+  (def- build-support ((root str) (wd str) (target str)) -> (tuple i64 str str) !exec
+    (let* ((alien (cat root "/build/alien")) (drivers (cat root "/tests/touch/leaf_s/pure_drivers/"))
+           (d (sh/exec-cmd (list alien "--no-macro-cache" "--strict-types" "--caps" "ffi,io" "--target" target
+                                "-O2" "--file" (cat drivers "android_unit_driver.aln") "--out-obj" (cat wd "/android_driver.o")) "")))
+      (if (= (at d 0) 0)
+        (sh/exec-cmd (list alien "--alien-s" "--allow-static-mut" "--target" target "-O2"
+                          "--file" (cat drivers "android_track_cases.als") "--out-obj" (cat wd "/android_track.o")) "") d)))
+
+  ;; A small live caller supplements the existing shared-symbol audit without changing its case objects.
+  (def- check-shared ((root str) (cc str) (re str) (wd str) (obj str) (target str)) -> i64 (!io !exec !fs-ro)
+    (let* ((uses (cat wd "/shared.o")) (so (cat wd "/libuse_leaf_extra.so"))
+           (c (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--target" target
+                                "--file" (cat root "/tests/touch/leaf_s/pure_drivers/android_shared.als") "--out-obj" uses) ""))
+           (l (if (= (at c 0) 0)
+                (sh/exec-cmd (list cc "-shared" "-nostdlib" uses obj "-o" so) "") c))
+           (ds (if (= (at l 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") l))
+           (rl (if (= (at ds 0) 0) (sh/exec-cmd (list re "-rW" so) "") ds)))
+      (gate! (and (= (at rl 0) 0) (not (s/contains (at ds 1) "am_and_s_")) (s/contains (at ds 1) "use_leaf")
+                  (not (s/contains (at rl 1) "JUMP_SLOT")))
+             "(independent shared .so: 0 exported am_and_s_*, 0 JUMP_SLOT)" (cat (at ds 1) (at rl 1) (at rl 2)))))
+
+  ;; Link identical oracle objects for ordinary and sanitizer runs; all expected values stay in Alien.
+  (def- link-run ((cc str) (wd str) (obj str) (bin str) (flags (list str))) -> (tuple i64 str str) !exec
+    (let ((l (sh/exec-cmd (append (list cc) flags (list (cat wd "/android_driver.o") (cat wd "/android_track.o") obj "-o" bin)) "")))
+      (if (= (at l 0) 0) (sh/exec-cmd (list bin) "") l)))
+
+  ;; Accept only exit 0 with the oracle's own [OK] line and nothing on stderr.
+  (def- unit-ok? ((r (tuple i64 str str))) -> bool
+    (and (= (at r 0) 0) (s/starts-with (at r 1) "[OK] test_android_leaf_s") (= (len (s/split-lines (s/trim (at r 1)))) 1)
+         (equal (at r 2) "")))
+
+  ;; Preserve every existing host gate and add independent tracking, Memcheck, sanitizer and direct-pin checks. The leaf is
+  ;; the wd/hdr.o that the suite already compiled with signature companions, so extern-leaf declarations are checked at link.
+  (def run-host-checks ((root str) (wd str) (re str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (or (alh/find-tool "clang") (alh/find-tool "gcc"))))
+      (if (null cc) (log-skip "(independent host checks): linker driver not found")
+        (let* ((obj (cat wd "/hdr.o")) (bin (cat wd "/unit_extra_o2"))
+               (vg (sh/which "valgrind")) (san? (probe-san cc wd (list "-fsanitize=address,undefined")))
+               (flags (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+               (c (build-support root wd target)))
+          (chain-ok!
+            (gate! (= (at c 0) 0) "(independent Alien unit support)" (cat (at c 1) (at c 2)))
+            (check-shared root cc re wd obj target)
+            (let ((r (link-run cc wd obj bin nil)))
+              (gate! (unit-ok? r) "(O2 independent million-case tracking/scroll + staging matrix, linked leaf signatures)" (cat (at r 1) (at r 2))))
+            (if (null vg) (log-skip "(independent Valgrind): valgrind not found")
+              (let ((r (sh/exec-cmd (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "--leak-check=full" "-q" bin)) "")))
+                (gate! (unit-ok? r) "(independent Valgrind Memcheck: 0 errors, 0 leaks)" (cat (at r 1) (at r 2)))))
+            (if (not san?) (log-skip "(independent ASan + UBSan): sanitizer runtime unavailable")
+              (let ((r (link-run cc wd obj (cat wd "/unit_extra_san") flags)))
+                (gate! (unit-ok? r) "(independent ASan + UBSan linkage/run)" (cat (at r 1) (at r 2)))))
+            (pin/check-direct-pin cc root wd target obj san?))))))
+)

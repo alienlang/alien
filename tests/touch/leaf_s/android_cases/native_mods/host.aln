@@ -10,7 +10,7 @@
   (import android_cases.programs :as pg)
   (import android_cases.common)
   (import android_cases.native_mods.elf_wrapper :only (check-header-parity))
-  (export run-host-checks)
+  (export run-host-checks probe-san)
 
   ;; Link program kind in wd with extra flags and inputs, run it through the wrapper pre, and require check code 0.
   (def- passes ((cc str) (wd str) (kind str) (sigs (list str)) (label str) (extra (list str)) (pre (list str))) -> i64 (!io !exec)
@@ -24,7 +24,7 @@
       (gate! (= (at r 0) 0) "(emitted header: C11, -Werror)" (cat "test_android_leaf_s emitted header: " (at r 2)))))
 
   ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
-  (def- probe-san ((cc str) (wd str) (flags (list str))) -> bool !exec
+  (def probe-san ((cc str) (wd str) (flags (list str))) -> bool !exec
     (let ((bin (sh/path-join wd "san_probe")))
       (and (= (at (sh/exec-cmd (append (list cc "-x" "c" "-") (append flags (list "-o" bin))) "int main(void) { return 0; }\n") 0) 0)
            (= (at (sh/exec-cmd (list bin) "") 0) 0))))
