@@ -2532,7 +2532,18 @@
       "tests/game/jni_lifecycle_mods/boot_and_step_faults.aln"
       "tests/game/v10_wasm_simd/self_test_mods/frame_cases_activity.aln"
       "tests/game/v10_wasm_simd/self_test_mods/frame_cases_f64x2.aln"
-      "tests/game/v10_wasm_simd/self_test_mods/frame_cases_module.aln"))
+      "tests/game/v10_wasm_simd/self_test_mods/frame_cases_module.aln"
+      "tests/stdlib/media/jpeg_checked_mods/errors_bounds.aln"
+      "tests/stdlib/media/jpeg_checked_mods/errors_framing.aln"
+      "tests/stdlib/media/jpeg_checked_mods/errors_sof.aln"
+      "tests/stdlib/media/vision_regress_mods/suite_paths.aln"
+      "tests/stdlib/media/vision_regress_mods/suite_review.aln"
+      "tests/stdlib/media/vision_regress_mods/windows_definitions.aln"
+      "tests/stdlib/media/vision_regress_mods/windows_sweeps.aln"
+      "tests/stdlib/media/vision_regress_mods/windows_wide.aln"
+      "tests/stdlib/media/wav_checked_mods/validation_errors_bounds.aln"
+      "tests/stdlib/media/wav_checked_mods/validation_errors_fmt.aln"
+      "tests/stdlib/media/wav_checked_mods/validation_errors_framing.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)

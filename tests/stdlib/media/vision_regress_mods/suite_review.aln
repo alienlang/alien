@@ -1,0 +1,26 @@
+;;; tests/stdlib/media/vision_regress_mods/suite_review.aln -- Runs the review, Gaussian, Harris and parallel parity regressions in order.
+
+(module vision_regress_mods.suite_review
+  (export run-review-checks)
+  (import vision_regress.review :only (test-h1 test-m2 test-m3 test-lows test-persp-and-bilateral
+          test-wasm-no-tail-call-stack test-strip-ranges-61bit test-hsv-large-hue-and-strip-bounds
+          test-ncc-const-patch-and-lab-overflow))
+  (import vision_regress.gaussian_harris :only (test-f64-buf-extreme-and-negzero test-harris-column-tiling test-harris-flat-fast-path test-harris-nonflat-r512-multitile))
+  (import vision_regress.parallel :only (test-par-scale-parity))
+
+  ;; Run the review findings, then the Gaussian, Harris and parallel parity checks; each raises on failure.
+  (def run-review-checks () -> bool
+    (test-h1)
+    (test-m2)
+    (test-m3)
+    (test-lows)
+    (test-persp-and-bilateral)
+    (test-wasm-no-tail-call-stack)
+    (test-strip-ranges-61bit)
+    (test-hsv-large-hue-and-strip-bounds)
+    (test-ncc-const-patch-and-lab-overflow)
+    (test-f64-buf-extreme-and-negzero)
+    (test-harris-column-tiling)
+    (test-harris-flat-fast-path)
+    (test-harris-nonflat-r512-multitile)
+    (test-par-scale-parity)))

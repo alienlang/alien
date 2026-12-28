@@ -1,0 +1,31 @@
+;;; tests/stdlib/media/vision_regress_mods/windows_sweeps.aln -- Parallel strips against the sequential filters, and the run of all window sweeps.
+
+(module vision_regress_mods.windows_sweeps
+  (export test-windows)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ok-g))
+  (import vision_regress_mods.patterns :only (kind-img))
+  (import vision_regress_mods.windows_definitions :only (window-sweep))
+  (import vision_regress_mods.windows_wide :only (wide-radius-sweep))
+
+  ;; Parallel morphology of g equals the sequential one for radii below, at and above the strip height.
+  (def- morph-par-sweep ((g vis/GrayImg) (rs (list i64))) -> bool
+    (or (null rs)
+        (let ((r (car rs)))
+          (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g r) "seq") (ok-g (vis/vision-erode-par g r) "par")) "erode seq == par by radius")
+          (assert! (vis/vision-gray-equal? (ok-g (vis/vision-dilate g r) "seq") (ok-g (vis/vision-dilate-par g r) "par")) "dilate seq == par by radius")
+          (morph-par-sweep g (cdr rs)))))
+
+  ;; Fills d with rows of w pixels, each one darker than the row above it.
+  (def- darken ((d !u8-vec) (w i64) (i i64)) -> u8-vec
+    (if (fx>= i (u8-vec-len d)) d (darken (u8-vec-set d i (fx- 250 (fx/ i w))) w (fx+ i 1))))
+
+  ;; Runs the window sweeps. The strips of the parallel form are at least one radius tall, 45 being the largest radius that
+  ;; still leaves four of them. Wide windows over noise nearly all have the same extremes, so rows that darken downwards
+  ;; follow: there the extremes are the first and last row of each window, and a strip that reads one row too few shows.
+  ;; Radii from 255 on sit on both sides of the powers of two where a window needs one more pass.
+  (def test-windows () -> bool
+    (window-sweep 0)
+    (morph-par-sweep (kind-img 190 181 0) '(1 2 15 45 60 61 90 200))
+    (morph-par-sweep (vis/make-grayimg 190 181 (darken (u8-vec-make 34390 0) 190 0)) '(1 2 15 44 45 46))
+    (wide-radius-sweep '(255 256 511 512 1023 1024))))

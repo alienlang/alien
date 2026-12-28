@@ -1,0 +1,56 @@
+;;; tests/stdlib/media/vision_regress_mods/windows_definitions.aln -- Every filter pixel against its definition around the eight-pixel step.
+
+(module vision_regress_mods.windows_definitions
+  (export window-sweep)
+  (import vision.vision :as vis)
+  (import vision.vision_core :as vc0)
+  (import vision_regress.common :only (assert! ok-g))
+  (import vision_regress_mods.patterns :only (kind-img px-at))
+
+  ;; Folds the window of radius r around (x, y) into acc: op 0 is the minimum, 1 the maximum, and op >= 2 counts the pixels
+  ;; below op - 2.
+  (def- window-fold ((g vis/GrayImg) (x i64) (y i64) (r i64) (op i64) (dy i64) (dx i64) (acc i64)) -> i64
+    (cond
+      ((fx> dy r) acc)
+      ((fx> dx r) (window-fold g x y r op (fx+ dy 1) (fx- 0 r) acc))
+      (t (let ((v (px-at g (fx+ x dx) (fx+ y dy))))
+           (window-fold g x y r op dy (fx+ dx 1)
+             (case op ((0) (vc0/min-i64 acc v)) ((1) (vc0/max-i64 acc v)) (else (if (fx< v (fx- op 2)) (fx+ acc 1) acc))))))))
+
+  ;; Bilateral average at (x, y) by its definition, in raster order.
+  (def- bilateral-ref ((g vis/GrayImg) (x i64) (y i64) (r i64) (ss f64) (sr f64) (dy i64) (dx i64) (ws f64) (vs f64)) -> i64
+    (cond
+      ((fx> dy r) (vc0/safe-round-u8 (f64/ vs ws)))
+      ((fx> dx r) (bilateral-ref g x y r ss sr (fx+ dy 1) (fx- 0 r) ws vs))
+      (t (let* ((v (px-at g (fx+ x dx) (fx+ y dy))) (d (f64 (fx- v (px-at g x y))))
+                (wt (f64* (vc0/f64-exp (f64* (f64 (fx+ (fx* dx dx) (fx* dy dy))) (f64/ -0.5 (f64* ss ss))))
+                          (vc0/f64-exp (f64* (f64* d d) (f64/ -0.5 (f64* sr sr)))))))
+           (bilateral-ref g x y r ss sr dy (fx+ dx 1) (f64+ ws wt) (f64+ vs (f64* wt (f64 v))))))))
+
+  ;; Compares every pixel of the erosion, dilation, median and bilateral filter of g with their definitions. A median m has
+  ;; at most half of the window below it and more than half below m + 1.
+  (def- window-check ((g vis/GrayImg) (r i64) (er vis/GrayImg) (di vis/GrayImg) (md vis/GrayImg) (bi vis/GrayImg) (x i64) (y i64)) -> bool
+    (cond
+      ((fx>= y (vis/grayimg-h g)) t)
+      ((fx>= x (vis/grayimg-w g)) (window-check g r er di md bi 0 (fx+ y 1)))
+      (t (let* ((lo (fx- 0 r)) (k (fx+ (fx* 2 r) 1)) (half (fx/ (fx* k k) 2)) (m (px-at md x y)))
+           (assert! (fx= (px-at er x y) (window-fold g x y r 0 lo lo 255)) "erosion is the window minimum")
+           (assert! (fx= (px-at di x y) (window-fold g x y r 1 lo lo 0)) "dilation is the window maximum")
+           (assert! (and (fx<= (window-fold g x y r (fx+ m 2) lo lo 0) half) (fx> (window-fold g x y r (fx+ m 3) lo lo 0) half))
+                    "median splits the window")
+           (assert! (or (fx> r 3) (fx= (px-at bi x y) (bilateral-ref g x y r 1.5 30.0 lo lo 0.0 0.0))) "bilateral is the weighted mean")
+           (window-check g r er di md bi (fx+ x 1) y)))))
+
+  ;; Runs the window checks for one size, kind and radius.
+  (def- window-case ((w i64) (h i64) (k i64) (r i64)) -> bool
+    (let ((g (kind-img w h k)))
+      (window-check g r (ok-g (vis/vision-erode g r) "erode") (ok-g (vis/vision-dilate g r) "dilate") (ok-g (vis/vision-median g r) "median")
+        (if (fx> r 3) g (ok-g (vis/vision-bilateral g r 1.5 30.0) "bilateral")) 0 0)))
+
+  ;; Sweeps widths and heights on both sides of the eight-pixel step, of the four-pixel sideways median and of the radius.
+  (def window-sweep ((i i64)) -> bool
+    (if (fx>= i 56) t
+      (let ((w (at (vec 1 2 3 4 7 8 9 17) (fxand i 7))) (h (at (vec 1 2 5 8 11 3 24) (fx/ i 8))))
+        (window-case w h (fxand i 3) (fx+ 1 (fxmod i 3)))
+        (window-case w h (fxand (fx+ i 1) 3) (at (vec 4 7 8 20) (fxand (fx+ i (fx/ i 8)) 3)))
+        (window-sweep (fx+ i 1))))))

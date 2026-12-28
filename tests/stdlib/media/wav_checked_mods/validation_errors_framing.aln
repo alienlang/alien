@@ -1,0 +1,53 @@
+;;; tests/stdlib/media/wav_checked_mods/validation_errors_framing.aln -- Error codes -2 to -4 for the RIFF header, chunk framing and chunk order.
+
+(module wav_checked_mods.validation_errors_framing
+  (export check-framing-errors)
+  (import wav_checked :as wav)
+  (import wav_checked_mods.fixtures
+    :only (set-le32 copy-bytes u8-zeros u8-fill mk-fcc make-fmt16 build-wav val-def sample-pcm16-wav check-magic-flips))
+
+  ;; True when bad headers, chunk sizes, padding and chunk order return their exact codes.
+  (def check-framing-errors () -> bool
+    (let* ((ok (sample-pcm16-wav))
+           (f16 (make-fmt16 1 2 44100 176400 4 16))
+           (f8 (make-fmt16 1 1 8000 8000 1 8))
+           (d16 (u8-fill 16 1))
+           ;; -2: riff_size < 4, riff_size > avail; minimal 12-byte RIFF/WAVE (riff_size == 4 -> -4)
+           (rsize-3 (set-le32 (copy-bytes (u8-vec-make 60 0) 0 ok 0 60) 4 3))
+           (rsize-big (set-le32 (copy-bytes (u8-vec-make 60 0) 0 ok 0 60) 4 53))
+           (min-riff12 (set-le32 (set-le32 (set-le32 (u8-vec-make 12 0) 0 1179011410) 4 4) 8 1163280727))
+           ;; -3: truncated 3-byte chunk tail inside riff_end, payload overflow, unpadded odd EOF
+           (w-tail (let* (((b !u8-vec) (copy-bytes (u8-vec-make 63 0) 0 ok 0 60)))
+                     (set-le32 b 4 55)))
+           (w-ck-ovf (set-le32 (copy-bytes (u8-vec-make 60 0) 0 ok 0 60) 40 17))
+           ;; Unpadded odd-size final data chunk (3 bytes PCM8, riff_size = 4 + 24 + 8 + 3 = 39, total = 47)
+           (w-odd-padded (build-wav (list (cons 544501094 f8) (cons 1635017060 (u8-fill 3 7)))))
+           (w-odd-unpadded (let* (((b !u8-vec) (copy-bytes (u8-vec-make 47 0) 0 w-odd-padded 0 47)))
+                             (set-le32 b 4 39)))
+           ;; -4: duplicate fmt, fmt after data, data before fmt, duplicate data, missing fmt, missing data
+           (dup-fmt (build-wav (list (cons 544501094 f16) (cons 544501094 f16) (cons 1635017060 d16))))
+           (fmt-after-data (build-wav (list (cons 1635017060 d16) (cons 544501094 f16))))
+           (dup-data (build-wav (list (cons 544501094 f16) (cons 1635017060 d16) (cons 1635017060 d16))))
+           (no-fmt (build-wav (list (cons (mk-fcc 74 85 78 75) (u8-zeros 4)))))
+           (no-data (build-wav (list (cons 544501094 f16)))))
+      (and
+        ;; -2 bad RIFF/WAVE header or truncated riff_size; minimal 12-byte RIFF/WAVE (riff_size == 4 -> -4)
+        (fx= (val-def (u8-vec-make 0 0) 0) -2)
+        (fx= (val-def (u8-vec-make 11 0) 0) -2)
+        (check-magic-flips ok 0)
+        (fx= (val-def rsize-3 0) -2)
+        (fx= (val-def rsize-big 0) -2)
+        (wav/wav-has-riff-wave? min-riff12 0 12)
+        (fx= (val-def min-riff12 0) -4)
+        ;; -3 malformed chunk framing & odd-size pad policy
+        (fx= (val-def w-tail 0) -3)
+        (fx= (val-def w-ck-ovf 0) -3)
+        (fx= (val-def w-odd-padded 0) 48)
+        (fx= (val-def w-odd-unpadded 0) -3)
+        (fx= (val-def w-odd-unpadded 2) 47)
+        ;; -4 chunk structure/ordering errors
+        (fx= (val-def dup-fmt 0) -4)
+        (fx= (val-def fmt-after-data 0) -4)
+        (fx= (val-def dup-data 0) -4)
+        (fx= (val-def no-fmt 0) -4)
+        (fx= (val-def no-data 0) -4)))))

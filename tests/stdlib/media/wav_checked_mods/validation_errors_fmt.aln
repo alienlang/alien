@@ -1,0 +1,56 @@
+;;; tests/stdlib/media/wav_checked_mods/validation_errors_fmt.aln -- Error codes -5 and -6 for fmt fields and their consistency.
+
+(module wav_checked_mods.validation_errors_fmt
+  (export check-fmt-errors)
+  (import wav_checked :as wav)
+  (import wav_checked_mods.fixtures
+    :only (u8-zeros u8-fill make-fmt16 make-fmt18 make-fmt-ext build-wav val-def sample-pcm16-wav))
+
+  ;; True when bad fmt tags, sizes, extensible fields and inconsistent rates return their exact codes.
+  (def check-fmt-errors () -> bool
+    (let* ((ok (sample-pcm16-wav))
+           (d16 (u8-fill 16 1))
+           ;; -5: bad tag, bad fmt size, bad cbSize, bad bits, bad extensible fields/GUID
+           (bad-tag (build-wav (list (cons 544501094 (make-fmt16 2 2 44100 176400 4 16)) (cons 1635017060 d16))))
+           (bad-f15 (build-wav (list (cons 544501094 (u8-zeros 15)) (cons 1635017060 d16))))
+           (bad-f17 (build-wav (list (cons 544501094 (u8-zeros 17)) (cons 1635017060 d16))))
+           (bad-cb18 (build-wav (list (cons 544501094 (make-fmt18 1 1 16000 16 2)) (cons 1635017060 d16))))
+           (bad-pcm64 (build-wav (list (cons 544501094 (make-fmt16 1 1 48000 384000 8 64)) (cons 1635017060 d16))))
+           (bad-flt16 (build-wav (list (cons 544501094 (make-fmt16 3 1 48000 96000 2 16)) (cons 1635017060 d16))))
+           (bad-ext-cb (build-wav (list (cons 544501094 (make-fmt-ext 2 48000 24 20 24 1 1048576 2852126848 1905997824))
+                                        (cons 1635017060 (u8-zeros 12)))))
+           (bad-ext-vb0 (build-wav (list (cons 544501094 (make-fmt-ext 2 48000 24 22 0 1 1048576 2852126848 1905997824))
+                                         (cons 1635017060 (u8-zeros 12)))))
+           (bad-ext-vb25 (build-wav (list (cons 544501094 (make-fmt-ext 2 48000 24 22 25 1 1048576 2852126848 1905997824))
+                                          (cons 1635017060 (u8-zeros 12)))))
+           (bad-ext-guid (build-wav (list (cons 544501094 (make-fmt-ext 2 48000 24 22 24 1 1048576 2852126848 1905997825))
+                                          (cons 1635017060 (u8-zeros 12)))))
+           (bad-ext-f16 (build-wav (list (cons 544501094 (make-fmt-ext 2 48000 16 22 16 3 1048576 2852126848 1905997824))
+                                         (cons 1635017060 (u8-zeros 16)))))
+           ;; -6: CVE channel/rate/blockAlign/avgBytesPerSec consistency
+           (ch0 (build-wav (list (cons 544501094 (make-fmt16 1 0 44100 0 0 16)) (cons 1635017060 d16))))
+           (rate0 (build-wav (list (cons 544501094 (make-fmt16 1 2 0 0 4 16)) (cons 1635017060 d16))))
+           (bad-align0 (build-wav (list (cons 544501094 (make-fmt16 1 2 44100 176400 0 16)) (cons 1635017060 d16))))
+           (bad-align5 (build-wav (list (cons 544501094 (make-fmt16 1 2 44100 176400 5 16)) (cons 1635017060 d16))))
+           (bad-avg (build-wav (list (cons 544501094 (make-fmt16 1 2 44100 176401 4 16)) (cons 1635017060 d16)))))
+      (and
+        ;; -5 fmt format tag / size / bits / extensible errors
+        (fx= (val-def bad-tag 0) -5)
+        (fx= (val-def bad-f15 0) -5)
+        (fx= (val-def bad-f17 0) -5)
+        (fx= (val-def bad-cb18 0) -5)
+        (fx= (val-def bad-pcm64 0) -5)
+        (fx= (val-def bad-flt16 0) -5)
+        (fx= (val-def bad-ext-cb 0) -5)
+        (fx= (val-def bad-ext-vb0 0) -5)
+        (fx= (val-def bad-ext-vb25 0) -5)
+        (fx= (val-def bad-ext-guid 0) -5)
+        (fx= (val-def bad-ext-f16 0) -5)
+        ;; -6 CVE channel/rate/blockAlign/avgBytesPerSec consistency
+        (fx= (val-def ch0 0) -6)
+        (fx= (wav/wav-validate ok 0 60 0 1 768000 1000 4096 64) -6)
+        (fx= (val-def rate0 0) -6)
+        (fx= (wav/wav-validate ok 0 60 0 64 44099 1000 4096 64) -6)
+        (fx= (val-def bad-align0 0) -6)
+        (fx= (val-def bad-align5 0) -6)
+        (fx= (val-def bad-avg 0) -6)))))
