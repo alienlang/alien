@@ -1,0 +1,145 @@
+;;; Pure-Alien CUDA pretraining fused-ops runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_pretrain.h stays in use until daemon wiring.
+(module pretrain_embedding
+  (import pretrain_driver)
+  (import pretrain_state)
+  (import pretrain_ready)
+  (import pretrain_wire)
+  (import pretrain_ops :only (skip ptrs))
+  (export hist-push! lazy! hist-steps! hist-reset! hist-replay!)
+
+  ;; Tracker entries are keyed by generation-tagged history handle, not by an address or view offset.
+  (struct History (state int) (cap int) (steps int))
+  (def- hsteps ((h any)) -> int (if h (history-steps h) 0))
+  (def- history-limit ((s str)) -> int (bounded s 2 1048576))
+  (def- dim ((s str)) -> int (bounded s 1 1073741824))
+  (def- ge-zero? ((v f64)) -> bool (or (f64> v 0.0) (f64= v 0.0)))
+  (def- ptr ((xs (list View)) (i int)) -> str (le64 (view-address (pt-nth i xs))))
+
+  ;; No eager readback while capturing. Read two individual 4-byte values after stream synchronization.
+  (def- (hist-bounds! d !e :where (PtDriver d !e))
+    ((drv d) (vs (list View)) (idx int) (max-hist int) (positive bool)) -> any !e
+    (if (or (> (cap-seq drv) 0) (pt-get drv 'mock) (pt-get drv 'no-history-readback)) nil
+      (progn
+        (take-result (cuda! drv (SyncStream (current-stream drv)) "ERR_CUDA"))
+        (let* ((p (view-address (pt-nth idx vs))) (h (view-address (pt-nth (+ idx 1) vs)))
+               (cur (take-result (cuda! drv (ReadDevice p 4) "ERR_CUDA")))
+               (base (take-result (cuda! drv (ReadDevice h 4) "ERR_CUDA"))))
+          (require! (and (stringp cur) (= (len cur) 4) (stringp base) (= (len base) 4)) "ERR_CUDA")
+          (let* ((v (f32-bits->f64 (word32 cur))) (b (word32 base)))
+            (require! (and (ge-zero? v) (f64< v 2147483648.0) (< b 2147483648)) "ERR_INVALID_ARG")
+            (let ((rel (- (f64->int v) b)))
+              (require! (and (>= rel (if positive 1 0)) (< rel max-hist)) "ERR_INVALID_ARG")))))))
+
+  ;; Capture counts are published independently of eager progress. A graph may use only one history/state pair.
+  (def (hist-push! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (catch-return
+      (let* ((vs (take-result (xf-views drv ts 2))) (lr (scalar (nth 2 ts))) (wd (scalar (nth 3 ts)))
+             (mh (history-limit (nth 4 ts))) (decay (f64- 1.0 (f64* lr wd))) (nh (* 4 mh)))
+        (require! (and (ge-zero? lr) (ge-zero? wd) (f32-ok? decay)) "ERR_PARSE")
+        (take-result (require-views vs (list (list t 1 4) (list t 1 nh))))
+        (require! (aligned? (nth 1 vs) 16) "ERR_INVALID_ARG")
+        (take-result (disjoint vs (list 4 nh) '(1) nil))
+        (take-result (prepare-runtime! drv))
+        (let* ((seq (cap-seq drv)) (sh (view-handle (car vs))) (hh (view-handle (nth 1 vs)))
+               (capture (> seq 0)) (key (if capture 'pt-graph-hist 'pt-history)) (tbl (state-map drv key))
+               (idx (if capture seq hh)) (entry (get tbl idx)) (h (if capture (cdr entry) entry)) (steps (hsteps h)))
+          (if capture
+            (require! (or (= steps 0) (and (= (car entry) hh) (= (history-state h) sh) (= (history-cap h) mh))) "ERR_INVALID_ARG")
+            (progn
+              (require! (or h (< (len (map-keys tbl)) 16)) "ERR_OOM")
+              (if (null h) (pt-put drv key (put tbl idx (make-history 0 0 0))) nil)
+              (hist-bounds! drv vs 0 mh t)))
+          (require! (< steps (- mh 1)) "ERR_INVALID_ARG")
+          (take-result (launch! drv "alien_pt_emb_hist_push" 1 32 0 (append (ptrs vs) (list (float32 decay) (le32 mh)))))
+          (let ((next (make-history sh mh (+ steps 1))))
+            (pt-put drv key (put tbl idx (if capture (cons hh next) next))))
+          (ok nil)))))
+
+  ;; Lazy embedding variants share the Adam parameters, but only step takes a gradient and max_norm.
+  (def (lazy! d !e :where (PtDriver d !e)) ((drv d) (ts (list str)) (op int)) -> PtResult !e
+    (catch-return
+      (let* ((step (= op 2)) (flush (= op 3)) (n (cond (step 8) (flush 7) (t 10)))
+             (vs (take-result (xf-views drv ts n))) (s (skip ts n))
+             (m (if flush 0 (dim (car s)))) (shape (if flush s (cdr s)))
+             (cols (dim (car shape))) (v (dim (nth 1 shape)))
+             (lr (if step (scalar (nth 2 shape)) 0.0)) (wd (if step (scalar (nth 3 shape)) 0.0))
+             (hp (skip shape (if step 4 2))) (b1 (scalar (car hp))) (b2 (scalar (nth 1 hp)))
+             (eps (scalar (nth 2 hp))) (mh (if step 0 (history-limit (nth 3 hp))))
+             (norm (if step (scalar (nth 3 hp)) 0.0)) (decay (f64- 1.0 (f64* lr wd))))
+        (require! (and (ge-zero? b1) (f64< b1 1.0) (ge-zero? b2) (f64< b2 1.0)
+                    (ge-zero? eps) (f32-ok? eps) (or (not step)
+                      (and (ge-zero? lr) (ge-zero? wd) (f32-ok? decay) (ge-zero? norm) (f32-ok? norm)))) "ERR_PARSE")
+        (take-result (lazy-validation vs op m cols v mh))
+        (take-result (prepare-runtime! drv))
+        (if step nil (hist-bounds! drv vs (if flush 5 8) mh nil))
+        (let ((adam (list (float32 (f64- 1.0 b1)) (float32 b2) (float32 eps))))
+          (cond (step (launch! drv "alien_pt_emb_lazy_step" (imin m 432) 256 0
+                        (append (ptrs vs) (args32 (list m cols v))
+                          (list (float32 decay) (car adam) (nth 1 adam) (float32 (f64- 1.0 b2)) (nth 2 adam) (float32 norm)))))
+            (flush (flush! drv vs cols v mh adam))
+            (t (catchup! drv vs m cols v mh adam)))))))
+
+  ;; These are storage bounds of all possible indexed accesses, not the number of lanes launched.
+  (def- lazy-validation ((vs (list View)) (op int) (m int) (d int) (v int) (mh int)) -> PtResult
+    (catch-return
+      (let* ((vd (* v d)) (mp1 (+ m 1)) (nw (ceil-div v 32)) (nh (* 4 mh))
+             (spec (case op
+               ((1) (list (list t 1 vd) (list t 1 vd) (list t 1 vd) (list nil 2 vd) (list t 8 m)
+                      (list t 4 nw) (list t 4 mp1) (list t 4 v) (list t 1 4) (list t 1 nh)))
+               ((2) (list (list t 1 vd) (list t 1 vd) (list t 1 vd) (list t 1 vd) (list nil 2 vd)
+                      (list t 4 mp1) (list t 4 v) (list t 1 4)))
+               (else (list (list t 1 vd) (list t 1 vd) (list t 1 vd) (list nil 2 vd)
+                       (list t 4 v) (list t 1 4) (list t 1 nh)))))
+             (outs (case op ((1) '(0 1 2 3 5 6 7)) ((2) '(0 2 3 4 6)) (else '(0 1 2 3 4 6)))))
+        (take-result (require-views vs spec))
+        (require! (or (= op 2) (aligned? (pt-nth (if (= op 1) 9 6) vs) 16)) "ERR_INVALID_ARG")
+        (disjoint vs (sizes spec) outs nil))))
+  (def- sizes ((ss (list any))) -> (list int) (if ss (cons (nth 2 (car ss)) (sizes (cdr ss))) nil))
+
+  ;; Dedup clears the active-ID bits, zeroes uniq[0], marks unique IDs, then updates their rows.
+  (def- (catchup! d !e :where (PtDriver d !e))
+    ((drv d) (vs (list View)) (m int) (cols int) (v int) (mh int) (adam (list str))) -> PtResult !e
+    (let ((gx (imin (ceil-div m 256) 64)) (shape (args32 (list m v))))
+      (take-result (launch! drv "alien_pt_emb_dedup_clear" gx 256 0 (append (list (ptr vs 5) (ptr vs 6)) shape)))
+      (require! (not (pt-get drv 'no-memset-d32)) "ERR_CUDA")
+      (take-result (cuda! drv (MemsetAsync (view-address (nth 6 vs)) 0 1 4 (current-stream drv)) "ERR_CUDA"))
+      (take-result (launch! drv "alien_pt_emb_dedup_mark" gx 256 0 (append (list (ptr vs 4) (ptr vs 5) (ptr vs 6)) shape)))
+      (launch! drv "alien_pt_emb_lazy_catchup" (imin m 432) 256 0
+        (append (list (ptr vs 0) (ptr vs 1) (ptr vs 2) (ptr vs 3)) (ptrs (skip vs 6))
+          (args32 (list m cols v)) adam (list (le32 mh))))))
+  (def- (flush! d !e :where (PtDriver d !e))
+    ((drv d) (vs (list View)) (cols int) (v int) (mh int) (adam (list str))) -> PtResult !e
+    (take-result (launch! drv "alien_pt_emb_lazy_flush" (imin v 432) 256 0
+      (append (ptrs vs) (args32 (list cols v)) adam (list (le32 mh)))))
+    (take-result (launch! drv "alien_pt_emb_hist_rebase" 1 32 0 (list (ptr vs 5) (ptr vs 6) (le32 mh))))
+    (let* ((seq (cap-seq drv)) (hh (view-handle (nth 6 vs))))
+      (if (> seq 0)
+        (let* ((g (state-map drv 'pt-graph-hist)) (entry (get g seq)))
+          (if (and entry (= (car entry) hh))
+            (pt-put drv 'pt-graph-hist (put g seq (cons hh (history-with-steps (cdr entry) 0)))) nil))
+        (hist-reset! drv hh nil)))
+    (ok nil))
+
+  ;; Router calls reset on slot retirement or I/O, and replay to check/commit a graph's tracked increment.
+  (def (hist-reset! d !e :where (PtDriver d !e)) ((drv d) (h int) (remove bool)) -> any !e
+    (let ((tbl (state-map drv 'pt-history)))
+      (pt-put drv 'pt-history (reset-entries tbl (map-keys tbl) h remove))))
+  (def- reset-entries ((tbl any) (keys (list any)) (h int) (remove bool)) -> any
+    (if (null keys) tbl
+      (let* ((k (car keys)) (entry (get tbl k))
+             (next (if (or (= h k) (= h (history-state entry)))
+                       (if remove (del tbl k) (put tbl k (history-with-steps entry 0))) tbl)))
+        (reset-entries next (cdr keys) h remove))))
+  (def (hist-replay! d !e :where (PtDriver d !e)) ((drv d) (seq int) (repeat int) (commit bool)) -> PtResult !e
+    (let* ((entry (get (state-map drv 'pt-graph-hist) seq)) (p (cdr entry)) (n (* (hsteps p) repeat)))
+      (cond ((or (null entry) (<= (hsteps p) 0)) (ok nil))
+        ((<= repeat 0) (reject "ERR_INVALID_ARG"))
+        (t (let* ((key (car entry)) (tbl (state-map drv 'pt-history)) (h (get tbl key)) (total (+ (hsteps h) n)))
+          (cond ((and (null h) (>= (len (map-keys tbl)) 16)) (reject "ERR_OOM"))
+            ((>= total (history-cap p)) (reject "ERR_INVALID_ARG"))
+            (t (if commit (pt-put drv 'pt-history (put tbl key (history-with-steps p total))) nil) (ok nil))))))))
+  (def (hist-steps! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (let* ((r (xf-views drv ts 1)) (v (if (good? r) (car (ptresult-value r)) nil)))
+      (if (and v (view-present? v)) (ok (str (hsteps (get (state-map drv 'pt-history) (view-handle v)))))
+        (reject "ERR_INVALID_ARG")))))

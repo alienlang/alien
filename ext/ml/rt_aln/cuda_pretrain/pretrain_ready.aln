@@ -1,0 +1,21 @@
+;;; Pure-Alien CUDA pretraining fused-ops runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_pretrain.h stays in use until daemon wiring.
+(module pretrain_ready
+  (import pretrain_driver)
+  (import pretrain_state :as core)
+  (import pretrain_stream)
+  (import pretrain_lt)
+  (export prepare-runtime!)
+
+  ;; Match the C cold path's best-effort physical aux and cuBLASLt workspace warm-up.
+  ;; A CUDA-fatal result is never best-effort: it must stop this verb before it launches.
+  (def (prepare-runtime! d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (let ((r (core/prepare! drv)))
+      (if (and (good? r) (ptresult-value r) (not (pt-get drv 'mock)))
+        (let ((aux (ensure-aux! drv)))
+          (cond ((pt-get drv 'pt-poison) aux)
+            ((not (good? aux)) r)
+            (t (let ((lt (lt-open! drv)))
+                 (if (not (good? lt)) r
+                   (let ((ws (lt-workspace! drv (ptresult-value aux))))
+                     (if (pt-get drv 'pt-poison) ws r))))))) r))))

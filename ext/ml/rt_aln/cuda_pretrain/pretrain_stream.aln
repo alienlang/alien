@@ -1,0 +1,101 @@
+;;; Pure-Alien CUDA pretraining fused-ops runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_pretrain.h stays in use until daemon wiring.
+(module pretrain_stream
+  (import pretrain_driver)
+  (import pretrain_state)
+  (import pretrain_lt :only (lt-stream-free!))
+  (export ensure-aux! stream-fork! stream-use! stream-join! stream-free! teardown-stream!)
+
+  ;; Publish each successfully created handle so teardown or a later ensure can recover partial progress.
+  (def- (ensure-event! d !e :where (PtDriver d !e)) ((drv d) (key sym)) -> any !e
+    (or (pt-get drv key)
+      (let ((id (take-result (cuda! drv (CreateEvent 2) "ERR_CUDA"))))
+        (require! (valid-id? id) "ERR_CUDA")
+        (let ((e (make-ptevent id))) (pt-put drv key e) e))))
+  (def (ensure-aux! d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (catch-return
+      (let ((stream (pt-get drv 'pt-aux)) (e1 (pt-get drv 'pt-fork-event)) (e2 (pt-get drv 'pt-join-event)))
+        (cond ((or (not (pt-get drv 'loaded)) (pt-get drv 'mock)) (reject "ERR_UNSUPPORTED"))
+          ((and stream e1 e2) (ok stream))
+          ((> (cap-seq drv) 0) (refusal))
+          ((pt-get drv 'no-aux) (reject "ERR_UNSUPPORTED"))
+          (t (let ((s (if stream stream
+                    (let ((id (take-result (cuda! drv (CreateStream 1) "ERR_CUDA"))))
+                      (require! (valid-id? id) "ERR_CUDA")
+                      (let ((a (make-ptstream id))) (pt-put drv 'pt-aux a) a)))))
+               (ensure-event! drv 'pt-fork-event)
+               (ensure-event! drv 'pt-join-event)
+               (ok s)))))))
+
+  ;; The compute stream records the fork event and the auxiliary stream waits on it.
+  (def (stream-fork! d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (catch-return
+      (let* ((aux (take-result (ensure-aux! drv))) (s (current-stream drv)) (e (pt-get drv 'pt-fork-event)))
+        (require! (and (null (pt-get drv 'pt-aux-saved))
+                    (= (ptstream-id s) (ptstream-id (default-stream drv)))) "ERR_INVALID_ARG")
+        (take-result (cuda! drv (RecordEvent e s) "ERR_CUDA"))
+        (take-result (cuda! drv (WaitEvent aux e 0) "ERR_CUDA"))
+        (pt-put drv 'pt-aux-saved s)
+        (ok nil))))
+
+  ;; The selected stream also controls subsequent classic cuBLAS calls.
+  (def- (rebind! d !e :where (PtDriver d !e)) ((drv d) (s PtStream)) -> PtResult !e
+    (if (pt-get drv 'classic-blas) (blas! drv (BlasStream s)) (ok nil)))
+  (def (stream-use! d !e :where (PtDriver d !e)) ((drv d) (w int)) -> PtResult !e
+    (catch-return
+      (let ((saved (pt-get drv 'pt-aux-saved)))
+        (require! (not (null saved)) "ERR_INVALID_ARG")
+        (let ((s (if (= w 1) (pt-get drv 'pt-aux) saved)))
+          (take-result (rebind! drv s))
+          (pt-put drv 'stream s)
+          (ok nil)))))
+
+  ;; Restore compute even on failure, retaining the first error and poisoning an unordered eager session.
+  (def (stream-join! d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (catch-return
+      (let ((saved (pt-get drv 'pt-aux-saved)))
+        (require! (not (null saved)) "ERR_INVALID_ARG")
+        (let* ((e (pt-get drv 'pt-join-event)) (r (cuda! drv (RecordEvent e (pt-get drv 'pt-aux)) "ERR_CUDA"))
+               (w (if (good? r) (cuda! drv (WaitEvent saved e 0) "ERR_CUDA") r)))
+          (pt-put drv 'stream saved)
+          (let* ((b (rebind! drv saved)) (first (if (good? w) b w)))
+            (pt-put drv 'pt-aux-saved nil)
+            (if (and (not (good? first)) (= (cap-seq drv) 0) (not (pt-get drv 'pt-poison)))
+              (pt-put drv 'pt-poison (ptresult-status first)) nil)
+            (if (pt-get drv 'pt-poison)
+              (make-ptresult "ERR_SESSION_POISONED" (pt-get drv 'pt-poison) nil) first))))))
+
+  ;; STREAM_FREE in the C order: drain, leave the stream if it is selected, drop its workspace, destroy it.
+  (def (stream-free! d !e :where (PtDriver d !e)) ((drv d) (s PtStream)) -> PtResult !e
+    (catch-return
+      (if (or (> (cap-seq drv) 0) (pt-get drv 'capture-stuck)) (return-val (refusal)) nil)
+      ;; A failed drain leaves queued work unordered, even for an otherwise nonfatal CUDA error.
+      (let ((drain (cuda! drv (SyncStream s) "ERR_CUDA")))
+        (if (not (good? drain))
+          (progn (pt-put drv 'pt-poison (ptresult-status drain))
+            (return-val (make-ptresult "ERR_SESSION_POISONED" (ptresult-status drain) nil))) nil))
+      (if (= (ptstream-id s) (ptstream-id (current-stream drv)))
+        (let ((dflt (default-stream drv)))
+          (take-result (rebind! drv dflt))
+          (pt-put drv 'stream dflt)) nil)
+      (lt-stream-free! drv s)
+      (cuda! drv (DestroyStream s) "ERR_CUDA")))
+
+  ;; Release only adapter resources owned by this module, after context quiescence.
+  (def (teardown-stream! d !e :where (PtDriver d !e)) ((drv d) (first PtResult)) -> PtResult !e
+    (let ((a (pt-get drv 'pt-aux)) (f (pt-get drv 'pt-fork-event)) (j (pt-get drv 'pt-join-event))
+          (saved (pt-get drv 'pt-aux-saved)))
+      (if a (pt-put drv 'stream (or saved (default-stream drv))) nil)
+      (pt-put drv 'pt-aux-saved nil)
+      (pt-put drv 'pt-aux nil)
+      (pt-put drv 'pt-fork-event nil)
+      (pt-put drv 'pt-join-event nil)
+      ;; cuBLAS must leave the auxiliary stream before that stream is destroyed.
+      (let* ((b (if (and a (not (pt-get drv 'pt-poison))) (rebind! drv (current-stream drv)) (ok nil)))
+             (r0 (if (good? first) b first))
+             (r (if j (release! drv (DestroyEvent j) r0) r0))
+             (s (if f (release! drv (DestroyEvent f) r) r)))
+        (if a (release! drv (DestroyStream a) s) s))))
+  (def- (release! d !e :where (PtDriver d !e)) ((drv d) (op PtCuda) (old PtResult)) -> PtResult !e
+    (if (pt-get drv 'pt-poison) old
+      (let ((r (cuda! drv op "ERR_CUDA"))) (if (good? old) r old)))))

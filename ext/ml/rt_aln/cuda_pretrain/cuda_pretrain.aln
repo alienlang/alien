@@ -1,0 +1,102 @@
+;;; Pure-Alien CUDA pretraining fused-ops runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_pretrain.h stays in use until daemon wiring.
+(module cuda_pretrain
+  (import pretrain_driver)
+  (import pretrain_state)
+  (import pretrain_ops)
+  (import pretrain_embedding)
+  (import pretrain_lt)
+  (import pretrain_stream)
+  (import pretrain_ready)
+  (export pretrain-dispatch! pretrain-teardown! pretrain-stream-free! pretrain-graph-freed! pretrain-verbs PtLane make-ptlane)
+
+  ;; Session group registry: an existing group can be inactive for NCCL or permanently aborted.
+  (struct PtLane (group PtGroup) (nccl bool) (aborted bool))
+
+  ;; Arity excludes request ID, context ID and verb. PT_AR_RANGE alone has optional trailing event IDs.
+  (def pretrain-verbs () -> (list any)
+    '(("PT_LT_GEMM" 13 13) ("PT_LN_BWD" 11 11) ("PT_NORM_EXPORT" 2 2) ("PT_NORM_DUMMY" 3 3)
+      ("PT_SUMSQ" 3 3) ("PT_INIT" 10 10) ("PT_ROPE_TABLE" 5 5) ("PT_COPY" 3 3)
+      ("PT_NORM_BWD" 13 13) ("PT_XENT" 8 8) ("PT_AR_RANGE" 5 7) ("PT_RESOURCES" 0 0)
+      ("PT_PREPARE" 0 0) ("PT_STREAM_FORK" 0 0) ("PT_STREAM_USE" 1 1) ("PT_STREAM_JOIN" 0 0)
+      ("PT_ROPE_GQA_FWD" 11 11) ("PT_ROPE_GQA_BWD" 11 11) ("PT_EMB_HIST_PUSH" 5 5)
+      ("PT_EMB_LAZY_CATCHUP" 17 17) ("PT_EMB_LAZY_STEP" 17 17) ("PT_EMB_LAZY_FLUSH" 13 13)
+      ("PT_EMB_HIST_STEPS" 1 1)))
+  (def- signature ((verb str) (table (list any))) -> any
+    (cond ((null table) nil) ((equal (car (car table)) verb) (car table)) (t (signature verb (cdr table)))))
+
+  ;; Return nil for verbs outside this subrouter, PtResult otherwise. Only argument tokens are passed here.
+  (def (pretrain-dispatch! d !e :where (PtDriver d !e)) ((drv d) (verb str) (ts (list str))) -> any !e
+    (let ((sig (signature verb (pretrain-verbs))) (n (len ts)))
+      (cond ((null sig) nil)
+        ((pt-get drv 'pt-poison) (make-ptresult "ERR_SESSION_POISONED" (pt-get drv 'pt-poison) nil))
+        ((or (< n (nth 1 sig)) (> n (nth 2 sig))) (reject "ERR_PARSE"))
+        ((pt-get drv 'capture-stuck) (refusal))
+        (t (route! drv verb ts)))))
+  (def- (route! d !e :where (PtDriver d !e)) ((drv d) (verb str) (ts (list str))) -> PtResult !e
+    (cond ((equal verb "PT_LT_GEMM") (lt-gemm! drv ts))
+      ((equal verb "PT_LN_BWD") (backward! drv ts t))
+      ((equal verb "PT_NORM_EXPORT") (norm! drv ts nil))
+      ((equal verb "PT_NORM_DUMMY") (norm! drv ts t))
+      ((equal verb "PT_SUMSQ") (sumsq! drv ts))
+      ((equal verb "PT_INIT") (init! drv ts))
+      ((equal verb "PT_ROPE_TABLE") (rope-table! drv ts))
+      ((equal verb "PT_COPY") (copy! drv ts))
+      ((equal verb "PT_NORM_BWD") (backward! drv ts nil))
+      ((equal verb "PT_XENT") (xent! drv ts))
+      ((equal verb "PT_AR_RANGE") (allreduce! drv ts))
+      ((equal verb "PT_RESOURCES") (resources drv))
+      ((equal verb "PT_PREPARE") (let ((r (prepare-runtime! drv))) (if (good? r) (ok nil) r)))
+      ((equal verb "PT_STREAM_FORK") (stream-fork! drv))
+      ((equal verb "PT_STREAM_USE") (catch-return (stream-use! drv (bounded (car ts) 0 1))))
+      ((equal verb "PT_STREAM_JOIN") (stream-join! drv))
+      ((equal verb "PT_ROPE_GQA_FWD") (rope-gqa! drv ts nil))
+      ((equal verb "PT_ROPE_GQA_BWD") (rope-gqa! drv ts t))
+      ((equal verb "PT_EMB_HIST_PUSH") (hist-push! drv ts))
+      ((equal verb "PT_EMB_LAZY_CATCHUP") (lazy! drv ts 1))
+      ((equal verb "PT_EMB_LAZY_STEP") (lazy! drv ts 2))
+      ((equal verb "PT_EMB_LAZY_FLUSH") (lazy! drv ts 3))
+      ((equal verb "PT_EMB_HIST_STEPS") (hist-steps! drv ts))
+      (t (error "unreachable pretrain verb"))))
+
+  ;; The all-reduce is always queued on the group's lane. Stream 0 joins it in both directions.
+  (def- (allreduce! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (catch-return
+      (if (> (cap-seq drv) 0) (return-val (refusal)) nil)
+      (let* ((gid (bounded (nth 0 ts) -2147483648 2147483647)) (n (bounded (nth 2 ts) 0 9223372036854775807))
+             (sid (bounded (nth 4 ts) 0 1)) (w (if (>= (len ts) 6) (bounded (nth 5 ts) 0 2147483647) 0))
+             (done (if (= (len ts) 7) (bounded (nth 6 ts) 0 2147483647) 0))
+             (vs (take-result (xf-views drv (cdr ts) 1))) (x (car vs)) (op (reduction (nth 3 ts))))
+        (take-result (require-views vs (list (list t 3 n))))
+        (require! (not (null op)) "ERR_INVALID_ARG")
+        (let ((lane (get (state-map drv 'groups) gid)))
+          (require! (not (null lane)) "ERR_INVALID_ARG")
+          (require! (not (ptlane-aborted lane)) "ERR_DIST_GROUP_ABORTED")
+          (require! (and (ptlane-nccl lane) (valid-id? (ptgroup-id (ptlane-group lane)))) "ERR_INVALID_ARG")
+          (if (and (= n 0) (= w 0) (= done 0)) (ok nil)
+            (pt-transport drv (Allreduce (ptlane-group lane) (view-address x) n (view-dtype x) op w done (= sid 0) (current-stream drv))))))))
+  (def- reduction ((s str)) -> any
+    (cond ((equal s "sum") 'sum) ((equal s "prod") 'prod) ((equal s "min") 'min)
+      ((equal s "max") 'max) ((or (equal s "avg") (equal s "mean")) 'avg) (t nil)))
+
+  ;; Counts are the daemon's live resources, not just objects allocated by pretraining.
+  (def- (resource d !e :where (PtDriver d !e)) ((drv d) (key sym)) -> int !e
+    (let ((x (pt-get drv key))) (if x x 0)))
+  (def- (resources d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (ok (cat "slots=" (str (resource drv 'live-slot-count)) " graphs=" (str (resource drv 'live-graph-count))
+          " events=" (str (resource drv 'live-event-count)) " lists=" (str (resource drv 'live-list-count))
+          " groups=" (str (resource drv 'live-group-count)) " epoch=" (str (resource drv 'epoch-depth)))))
+
+  ;; Router hooks: STREAM_FREE for a user stream, and graph discard after it left 'live-graphs.
+  (def (pretrain-stream-free! d !e :where (PtDriver d !e)) ((drv d) (s PtStream)) -> PtResult !e
+    (stream-free! drv s))
+  (def (pretrain-graph-freed! d !e :where (PtDriver d !e)) ((drv d)) -> any !e (lt-reap! drv))
+
+  ;; The router quiesces the session before teardown. A refused capture retains ownership for a later retry.
+  (def (pretrain-teardown! d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (cond ((or (> (cap-seq drv) 0) (pt-get drv 'capture-stuck)) (refusal))
+      (t (let* ((p (pt-get drv 'pt-poison)) (first (if p (make-ptresult "ERR_SESSION_POISONED" p nil) (ok nil)))
+                (core (teardown-core! drv first)) (lt (teardown-lt! drv core)))
+           (pt-put drv 'pt-history (map))
+           (pt-put drv 'pt-graph-hist (map))
+           (teardown-stream! drv lt))))))
