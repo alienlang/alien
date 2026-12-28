@@ -905,6 +905,8 @@
       (cat ps (hfr 2 5 (rq "GET" "/fast/even"))) 1)
     (srv-expect-goaway-raw port "H6 request on a stream below the last one -> GOAWAY(PROTOCOL_ERROR)"
       (cat ps (hfr 5 5 (rq "GET" "/fast/up")) (hfr 3 5 (rq "GET" "/fast/down"))) 1)
+    (srv-expect-goaway-raw port "H6 a stream that was open and reset opens again -> GOAWAY(PROTOCOL_ERROR)"
+      (cat ps (hfr 5 4 (rq "POST" "/fast/a")) (h2/acr-h2-frame-rst-stream 5 8) (hfr 5 4 (rq "POST" "/fast/b"))) 1)
     (srv-expect-goaway-raw port "H6 second request on a finished stream -> GOAWAY(PROTOCOL_ERROR)"
       (cat ps (hfr 5 5 (rq "GET" "/slow")) (h2/acr-h2-frame-rst-stream 5 8) (hfr 5 5 (rq "GET" "/fast/again"))) 1)
     (srv-expect-goaway-raw port "H6 RST_STREAM on idle stream -> GOAWAY(PROTOCOL_ERROR)"
