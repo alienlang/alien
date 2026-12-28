@@ -1,0 +1,35 @@
+;;; tests/stdlib/media/png/palette_mods/pal8_checks.aln -- palette-8 index thresholds, odd widths, lazy unfilter and encoder round trips.
+
+(module png.palette_mods.pal8_checks
+  (export check-pal8-thresholds test-m3b-pal8-and-enc-regressions)
+  (import png_geom :as pg)
+  (import png.palette_mods.pal8_rows :only (mk-pal8-mixed-rows check-pal8-parity check-pal8-threshold-lanes
+                                         check-pal8-odd-widths))
+  (import png.palette_mods.enc_patterns :only (check-enc-rt))
+
+  ;; Covers every palette size, two seven-byte loads, a scalar tail, and out-of-span bytes.
+  (def check-pal8-thresholds ((pn i64)) -> bool
+    (if (fx= pn 256)
+      (pg/palette-span-valid? (u8-vec-make 18 255) 2 17 pn)
+      (let (((row !u8-vec) (u8-vec-fill (u8-vec-make 18 255) 2 15 (fx- pn 1))))
+        (and (pg/palette-span-valid? row 2 17 pn)
+             (check-pal8-threshold-lanes row pn 2)
+             (check-pal8-thresholds (fx+ pn 1))))))
+
+  ;; Verifies Wave M3B regressions: Pal8 odd widths 1..33 + tRNS + all 5 filters, ui840-like multi-flush lazy-ubuf
+  ;; transition (ft=0 flush -> filtered flush), and all choose-adaptive-mode PNG encoder paths with 0-diff roundtrip.
+  (def test-m3b-pal8-and-enc-regressions () -> bool
+    (let* ((rows-ft0 (mk-pal8-mixed-rows 840 180 248 180 0 0 (strbuf-new (fx* 180 841))))
+           ;; Rows 0..159 are ft=0 (exceeding 128 KiB first flush!), rows 160..179 use filters 0..4 (lazy ubuf upgrade!).
+           (rows-mix (mk-pal8-mixed-rows 840 180 256 160 0 0 (strbuf-new (fx* 180 841)))))
+      (and (check-pal8-odd-widths (list 1 2 3 5 7 8 9 15 16 17 23 31 32 33))
+           (check-pal8-parity 840 180 248 nil rows-ft0)
+           (check-pal8-parity 840 180 248 t rows-ft0)
+           (check-pal8-parity 840 180 256 nil rows-mix)
+           (check-pal8-parity 840 180 256 t rows-mix)
+           (check-enc-rt 96 72 3 0)
+           (check-enc-rt 96 72 3 1)
+           (check-enc-rt 96 72 3 2)
+           (check-enc-rt 96 72 4 2)
+           (check-enc-rt 96 72 1 2)
+           (check-enc-rt 96 72 3 3)))))

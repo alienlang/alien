@@ -1194,6 +1194,17 @@
       "tests/stdlib/media/png/decode_val_mods/review_regressions.aln"
       "tests/stdlib/media/png/decode_val_mods/security_rejections.aln"
       "tests/stdlib/media/png/decode_val_mods/subbyte_trns_meta.aln"
+      "tests/stdlib/media/audio_regress/bounds_mods/cuesheet.aln"
+      "tests/stdlib/media/audio_regress/bounds_mods/frames_and_rf64.aln"
+      "tests/stdlib/media/gif_webp/vp8l_w4b_mods/alloc_cases.aln"
+      "tests/stdlib/media/gif_webp/vp8l_w4b_mods/images.aln"
+      "tests/stdlib/media/gif_webp/vp8l_w4b_mods/regressions.aln"
+      "tests/stdlib/media/png/palette_mods/pal8_checks.aln"
+      "tests/stdlib/media/png/palette_mods/plte_final_pixel.aln"
+      "tests/stdlib/media/png/palette_mods/tiny_malformed.aln"
+      "tests/stdlib/media/png/parallel_mods/images.aln"
+      "tests/stdlib/media/png/parallel_mods/parity.aln"
+      "tests/stdlib/media/png/parallel_mods/suite.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

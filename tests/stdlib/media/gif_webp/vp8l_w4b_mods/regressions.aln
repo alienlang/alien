@@ -1,0 +1,61 @@
+;;; tests/stdlib/media/gif_webp/vp8l_w4b_mods/regressions.aln -- VP8L encoder budget regressions and the ordered W4B-D check driver.
+
+(module gif_webp.vp8l_w4b_mods.regressions
+  (export vp8l-w4b-d-regressions)
+  (import image_codec :as c)
+  (import webp_pixels :as wp)
+  (import webp_lossless :as webp)
+  (import webp_encode_huff :as weh)
+  (import gif_webp.common :only (budget-err? first-fail mk-img))
+  (import gif_webp.vp8l_w4b_mods.images :only (find-fib-colliding argb->rgba-u32 fill-collide-rgba!))
+  (import gif_webp.vp8l_w4b_mods.match_cache :only (check-w4b-match-all check-w4b-cache-tile-tag))
+  (import gif_webp.vp8l_w4b_mods.predictors :only (check-w4b-pred-widths))
+  (import gif_webp.vp8l_w4b_mods.round_trips :only (check-vp8l-tight-match-cap check-vp8l-large-stack-safe))
+
+  ;; Fills a 64x64 literal token stream with 4 distinct quadrant colors so Meta-Huffman streaming opens 4 clusters.
+  (def- fill-meta-quad-toks! ((ta !i32-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) ta
+      (let* ((q (fxor (if (fx>= (fxand i 63) 32) 1 0) (if (fx>= (fxshr i 6) 32) 2 0)))
+             (px (cond ((fx= q 0) (wp/pack-argb 127 10 20 30)) ((fx= q 1) (wp/pack-argb 127 200 40 50))
+                       ((fx= q 2) (wp/pack-argb 127 30 210 60)) (t (wp/pack-argb 127 40 50 220)))))
+        (fill-meta-quad-toks! (i32-vec-set ta i px) (fx+ i 1) n))))
+
+  ;; Verifies consolidate-clusters! and meta-flush-tx! fail closed before work on tight budgets,
+  ;; sim-cc-loop! debits full match pixel span, and palette/Branch-B/pred-tiles fail closed before post-exhaustion allocs.
+  (def- check-w4b-budget-regressions () -> bool
+    (let* ((lut (weh/log2-mant-lut))
+           (ta (fill-meta-quad-toks! (i32-vec-make 4096 0) 0 4096))
+           (tb (i32-vec-make 4096 0))
+           ;; Tight budget 19380 leaves 500 after streaming -> consolidate-clusters! must fail closed (< 1344).
+           (mr-tight (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 19380))
+           ;; Budget 6081 exhausts inside meta-flush-tx! on band 0 tile 1 (rem1 = -1343); empty LUT traps any best-cluster! call.
+           (mr-flush (weh/build-meta-huff-opts "" ta tb 4096 64 64 0 5 1 6081))
+           (mr-full (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 10000000))
+           ;; 4096x1 flat image: budget 37000 passes preflight & LZ77, then exhausts during sim-cc-loop! match span!
+           (flat-lim (c/codec-limits 16384 16384 16777216 67108864 67108864 2048 524288))
+           (flat-im (mk-img 4096 1 (u8-vec-make 16384 77)))
+           ;; Colliding-palette 64x64 tight budgets exercising encode-palette, run-validated/Branch-B, and pred-tiles!.
+           (cols (apply vec (find-fib-colliding 0 1 3 nil)))
+           (c0 (argb->rgba-u32 (at cols 0))) (c1 (argb->rgba-u32 (at cols 1))) (c2 (argb->rgba-u32 (at cols 2)))
+           (im-pal3 (mk-img 64 64 (fill-collide-rgba! c0 c1 c2 nil 0 4096 (u8-vec-make 16384 0))))
+           (im-abort (mk-img 64 64 (fill-collide-rgba! c0 c1 c2 t 0 4096 (u8-vec-make 16384 0)))))
+      (and (fx= (weh/metares-k mr-tight) -1) (fx<= (weh/metares-rem mr-tight) 0)
+           (fx= (weh/metares-k mr-flush) -1) (fx= (weh/metares-rem mr-flush) -1343)
+           (fx>= (weh/metares-k mr-full) 1) (fx< (weh/metares-rem mr-full) (fx- 10000000 18880))
+           (budget-err? (webp/webp-lossless-encode-with-opts flat-im (webp/webp-encode-opts 1 nil t 0 37000) flat-lim))
+           (budget-err? (webp/webp-lossless-encode-with-opts im-pal3 (webp/webp-encode-opts 2 t t 0 20480) flat-lim))
+           (budget-err? (webp/webp-lossless-encode-with-opts im-abort (webp/webp-encode-opts 1 t t 0 20480) flat-lim))
+           (budget-err? (webp/webp-lossless-encode-with-opts im-abort (webp/webp-encode-opts 3 nil t 0 77824) flat-lim)))))
+
+  ;; Runs all W4B-D targeted regressions: 4x match copy (dist 1..5 x len 1..17 x cache), cache-hit 2-token tile boundary
+  ;; (kind 0/1/2) + bit-30 tag clearing, predictor width sweep 1..17, and consolidation/sim-cc budget regressions.
+  (def vp8l-w4b-d-regressions () -> str
+    (first-fail "OK"
+      ("match-all" (check-w4b-match-all 1))
+      ("cache-tile-0" (check-w4b-cache-tile-tag 0))
+      ("cache-tile-1" (check-w4b-cache-tile-tag 1))
+      ("cache-tile-2" (check-w4b-cache-tile-tag 2))
+      ("pred-widths" (check-w4b-pred-widths 1))
+      ("budget-regressions" (check-w4b-budget-regressions))
+      ("tight-match-cap" (check-vp8l-tight-match-cap))
+      ("large-stack-safe" (check-vp8l-large-stack-safe)))))

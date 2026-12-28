@@ -1,0 +1,53 @@
+;;; tests/stdlib/media/png/parallel_mods/parity.aln -- PNG single-image, batch and first-error parity loops over thread counts.
+
+(module png.parallel_mods.parity
+  (export png-enc-par-eq? png-batch-par-loop png-err-par-loop)
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+
+  ;; Checks png-encode-opts-par bit-exact parity against ref over thread counts ts.
+  (def- png-enc-par-loop ((im img/Image) (lv i64) (fm sym) (ref str) (ts (list i64))) -> bool
+    (if (null ts) t
+      (match (png/png-encode-opts-par im lv fm (car ts))
+        ((res/Ok got) (if (equal got ref) (png-enc-par-loop im lv fm ref (cdr ts)) nil))
+        ((res/Err _) nil))))
+
+  ;; Checks png-encode-opts-par bit-exact parity against png-encode-opts across T=1,2,3,4,8,16.
+  (def png-enc-par-eq? ((im img/Image) (lv i64) (fm sym)) -> bool
+    (match (png/png-encode-opts im lv fm)
+      ((res/Err _) nil)
+      ((res/Ok ref) (png-enc-par-loop im lv fm ref (list 1 2 3 4 8 16)))))
+
+  ;; Checks batch PNG encode/decode parity across thread counts ts.
+  (def png-batch-par-loop ((b2 (vec img/Image)) (b3 (vec img/Image)) (b10 (vec img/Image))
+                            (e10-ref (vec str)) (im1 img/Image) (im-big img/Image) (im-16 img/Image)
+                            (ts (list i64))) -> bool
+    (if (null ts) t
+      (let* ((t1 (car ts))
+             (eo (match (png/png-encode-batch-par (vec) t1) ((res/Ok v) (fx= (vec-len v) 0)) ((res/Err _) nil)))
+             (e2 (match (png/png-encode-batch-par b2 t1)
+                   ((res/Ok v) (and (fx= (vec-len v) 2)
+                                    (equal (vec-ref v 0) (vec-ref e10-ref 1))
+                                    (equal (vec-ref v 1) (vec-ref e10-ref 2))))
+                   ((res/Err _) nil)))
+             (e3 (match (png/png-encode-batch-par b3 t1)
+                   ((res/Ok v) (and (fx= (vec-len v) 3) (equal (vec-ref v 2) (vec-ref e10-ref 3))))
+                   ((res/Err _) nil)))
+             (e10 (match (png/png-encode-batch-par b10 t1) ((res/Ok v) (equal v e10-ref)) ((res/Err _) nil)))
+             (d10 (match (png/png-decode-image-batch-par e10-ref t1)
+                    ((res/Ok v) (and (fx= (vec-len v) 10)
+                                     (img/image-equal? (vec-ref v 0) im1)
+                                     (img/image-equal? (vec-ref v 2) im-big)
+                                     (img/image-equal? (vec-ref v 3) im-16)
+                                     (img/image-equal? (vec-ref v 9) (vec-ref b10 9))))
+                    ((res/Err _) nil))))
+        (if (and eo e2 e3 e10 d10) (png-batch-par-loop b2 b3 b10 e10-ref im1 im-big im-16 (cdr ts)) nil))))
+
+  ;; Checks dual-error-order exactness on PNG decode batches across thread counts ts.
+  (def png-err-par-loop ((ev1 (vec str)) (ev2 (vec str)) (e1 str) (e2 str) (ts (list i64))) -> bool
+    (if (null ts) t
+      (let* ((t1 (car ts))
+             (m1 (match (png/png-decode-batch-par ev1 t1) ((res/Err e) (equal e e1)) ((res/Ok _) nil)))
+             (m2 (match (png/png-decode-batch-par ev2 t1) ((res/Err e) (equal e e2)) ((res/Ok _) nil))))
+        (if (and m1 m2) (png-err-par-loop ev1 ev2 e1 e2 (cdr ts)) nil)))))

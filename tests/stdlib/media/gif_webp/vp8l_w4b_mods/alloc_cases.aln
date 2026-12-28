@@ -1,0 +1,39 @@
+;;; tests/stdlib/media/gif_webp/vp8l_w4b_mods/alloc_cases.aln -- work-budget allocation probe and single-thread batch error-order fixture.
+
+(module gif_webp.vp8l_w4b_mods.alloc_cases
+  (export alloc-case seq1-batch seq1-err-ok?)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_lossless :as webp)
+  (import webp :as wa)
+  (import gif_webp.common :only (hex))
+
+  ;; Runs one encode that must fail closed with the work-budget error (allocation probes for tests/run_pkg_test.aln).
+  (def alloc-case ((im img/Image) (preset i64) (pal bool) (mw i64)) -> str
+    (match (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts preset pal t 0 mw)
+                                                (c/codec-limits 16384 16384 16777216 67108864 67108864 2048 524288))
+      ((res/Err e) (if (equal e "webp: encode work budget exceeded") "WEBP_ALLOC_CASE_OK" e))
+      ((res/Ok _) "WEBP_ALLOC_CASE_UNEXPECTED_OK")))
+
+  ;; Appends k copies of chunk s to affine !strbuf sb (tail-recursive).
+  (def- rep-chunk! ((sb !strbuf) (s str) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (rep-chunk! (strbuf-push-str! sb s) s (fx- k 1))))
+
+  ;; Builds a 64-item batch: one truncated VP8L followed by 63 references to a 2,048-frame WebP animation.
+  (def seq1-batch () -> (vec str)
+    (let* ((bad (cat "RIFF" (hex "12000000") "WEBPVP8L" (hex "050000002f0000000000")))
+           (anmf (cat "ANMF" (hex "1800000000000000000000000000000000000000") "VP8L" (hex "00000000")))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-new 66000)
+                                           (cat "RIFF" (hex "24000100")
+                                                "WEBPVP8X" (hex "0a00000002000000000000000000")
+                                                "ANIM" (hex "06000000000000000000"))))
+           (anim (strbuf-to-str (rep-chunk! sb anmf 2048)))
+           (v (vec-make 64 anim)))
+      (vec-set v 0 bad)))
+
+  ;; Checks that single-thread batch decode returns the exact error on input 0 without parsing later headers.
+  (def seq1-err-ok? ((xs (vec str)) (th i64)) -> bool
+    (match (wa/webp-decode-batch-par xs th)
+      ((res/Err e) (equal e "webp: truncated transform list"))
+      ((res/Ok _) nil))))

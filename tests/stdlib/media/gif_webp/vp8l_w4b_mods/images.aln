@@ -1,0 +1,48 @@
+;;; tests/stdlib/media/gif_webp/vp8l_w4b_mods/images.aln -- colliding-palette and photo-like RGBA images for the VP8L budget checks.
+
+(module gif_webp.vp8l_w4b_mods.images
+  (export find-fib-colliding argb->rgba-u32 fill-collide-rgba! fill-photo-rgba! collide-512 photo-256)
+  (import image :as img)
+  (import webp_encode :as we)
+  (import gif_webp.common :only (mk-img rgb32))
+
+  ;; Finds k ARGB colors hashing to the same Fibonacci palette bucket b for collision budget regressions.
+  (def find-fib-colliding ((b i64) (x i64) (need i64) (acc (list i64))) -> (list i64)
+    (if (fx<= need 0) (reverse acc)
+      (let ((argb (fxor -16777216 x)))
+        (if (fx= (we/fib-hash-bucket argb) b)
+          (find-fib-colliding b (fx+ x 1) (fx- need 1) (cons argb acc))
+          (find-fib-colliding b (fx+ x 1) need acc)))))
+
+  ;; Converts packed ARGB word to little-endian RGBA u32 for u8-vec-set-u32.
+  (def argb->rgba-u32 ((argb i64)) -> i64
+    (rgb32 (fxand (fxshr argb 16) 255) (fxand (fxshr argb 8) 255) (fxand argb 255)))
+
+  ;; Fills an n-pixel RGBA8 image with 3 colliding palette colors (optional 254 unique tail colors to force Branch B abort).
+  (def fill-collide-rgba! ((c0 i64) (c1 i64) (c2 i64) (abort? bool) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let ((px (cond ((fx= i 0) c0) ((fx= i 1) c1)
+                      ((or (not abort?) (fx< i (fx- n 254))) c2)
+                      (t (argb->rgba-u32 (fxor -16777216 (fx+ 1000000 (fx- i (fx- n 254)))))))))
+        (fill-collide-rgba! c0 c1 c2 abort? (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+  ;; Fills an n-pixel RGBA8 photo-like image: gradient plus LCG noise and repeated blocks (predictor, LZ77, color cache).
+  (def fill-photo-rgba! ((i i64) (w i64) (n i64) (s i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let* ((s1 (fxand (fx+ (fx* s 69069) 1) 4294967295))
+             (x (fxmod i w)) (y (fx/ i w)) (nz (fxand (fxshr s1 13) 7))
+             (blk (fx= (fxand (fxshr x 4) 3) (fxand (fxshr y 4) 3)))
+             (r (fxand (fx+ (fx* x 2) (if blk 0 nz)) 255))
+             (g (fxand (fx+ (fx* y 3) (if blk 0 (fxand nz 3))) 255))
+             (b (fxand (fx+ x y) 255)))
+        (fill-photo-rgba! (fx+ i 1) w n s1 (u8-vec-set-u32 out (fxshl i 2) (rgb32 r g b))))))
+
+  ;; 512x512 colliding-palette image, optionally with the 254-color unique tail that aborts the palette scan.
+  (def collide-512 ((abort? bool)) -> img/Image
+    (let ((cols (apply vec (find-fib-colliding 0 1 3 nil))))
+      (mk-img 512 512 (fill-collide-rgba! (argb->rgba-u32 (at cols 0)) (argb->rgba-u32 (at cols 1))
+                                          (argb->rgba-u32 (at cols 2)) abort? 0 262144 (u8-vec-make 1048576 0)))))
+
+  ;; 256x256 photo-like image.
+  (def photo-256 () -> img/Image
+    (mk-img 256 256 (fill-photo-rgba! 0 256 65536 99 (u8-vec-make 262144 0)))))
