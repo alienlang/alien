@@ -1,4 +1,4 @@
-/* LP64 Android JNI boundary. Link the hidden leaves of lib/ml_mobile/jni_native.aln and ampk_jni_s.als alongside libampk.a. */
+/* LP64 Android JNI boundary. Link the hidden leaves of ext/ml_mobile/ampk_jni_s.als and ampk_jni_s.als alongside libampk.a. */
 #include <jni.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -15,7 +15,7 @@ _Static_assert(sizeof(ampk_sampling) == 48 && offsetof(ampk_sampling, temperatur
 
 enum { INSTALL, ACQUIRE, CLOSE, RELEASE };
 /* Operation * CAUSES + cause is the row of a diagnostic in ampk_jni_s.als. The first six operations are also the buffer
- * checks of jni_native.aln. PREFILL, VAD and everything from AUDIO to RESET return a status, the others a value. */
+ * checks of ampk_jni_s.als. PREFILL, VAD and everything from AUDIO to RESET return a status, the others a value. */
 enum { TOKENIZE, PREFILL, LOGITS, BYTES, IMAGE, VAD, SAMPLE, AUDIO, VAD_RESET, APPEND, RESET, OPEN, HANDLE };
 enum { ARGUMENT, BUFFER, FAILED, NO_RESULT, FULL, CAUSES };
 _Static_assert(VAD == 5 && AUDIO == 7 && RESET == 10 && (HANDLE + 1) * CAUSES == 65, "order shared with the leaves");
@@ -77,7 +77,7 @@ static __attribute__((noinline)) int finish(jlong h, int rc, int text, const cha
 }
 
 /* Shared path of every operation on an open model: check, acquire, call, copy out, finish. Each entry point passes a constant
- * op, so inlining leaves it only its own checks and call. `out` is the buffer that jni_native.aln treats as primary: the
+ * op, so inlining leaves it only its own checks and call. `out` is the buffer that ampk_jni_s.als treats as primary: the
  * destination, or the only input of prefill and audio. */
 static inline __attribute__((always_inline)) jint run(JNIEnv *env, int op, jlong h, jobject in, jobject out,
                                                       jint a, jint b, jint c, const ampk_sampling *s) {

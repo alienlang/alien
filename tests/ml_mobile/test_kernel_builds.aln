@@ -41,8 +41,8 @@
         (cons "wasm-harness" (list "tests/ml_mobile/harness/harness_wasm.c"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))
         (cons "tok-fixtures" (list "tests/ml_mobile/test_tokenizer.aln"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
-        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
+        (cons "open-native" (list "ext/ml_mobile/ampk_open_fits_s.als"))
+        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))))
 
 ;; The one file of a single-file group; a group with any other count is an error.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))

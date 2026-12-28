@@ -33,12 +33,12 @@
       (if (null sp)
         (vec 1 "" (cat "unsupported freestanding target: " tgt))
         (let ((args (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                          "--src" src "--quoted-def" qdef "--target" (nth 0 sp) "--format" (nth 1 sp)
+                          "--src" src "--target" (nth 0 sp) "--format" (nth 1 sp)
                           "--visibility" "hidden" "--platform" (nth 2 sp) "--minos" (nth 3 sp) "--out" out)))
-          (sh/exec-cmd (cond
+          (sh/exec-cmd (append (cond
                          ((or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
-                              (equal qdef "xa-mlm-xxh64-e11-src")) (append args (list "--optimize-size")))
-                         (t args)) "")))))
+                              (equal (sh/basename src) "ampk_xxh64_e11_s.als")) (append args (list "--optimize-size")))
+                         (t args)) (if (equal qdef "") nil (list "--quoted-def" qdef))) "")))))
 
   ;; Exercise the same size-optimized, IR-verified validator objects as the shipping Wasm open.
   (def- validator-obj ((tgt str) (dir str) (unit str) (root str)) -> str !exec
@@ -110,8 +110,8 @@
   (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec
     (let* ((obj (cat dir "/layout-" tgt ".o"))
            (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--verify-ir" "-Os" "--target" tgt
-                                 "--file" src "--quoted-def"
-                                 (if (equal tgt "wasm32-none") "xa-mlm-wasm-src" "xa-mlm-layout-src")
+                                 "--file" (sh/path-join (sh/dirname src)
+                                   (if (equal tgt "wasm32-none") "ampk_open_wasm_s.als" "ampk_open_layout_s.als"))
                                  "--out-obj" obj) "")))
       (if (fx= (at r 0) 0) obj (error (cat "slab layout " tgt ": " (at r 1) (at r 2))))))
 
@@ -141,7 +141,7 @@
   (def- e10-specs-for ((prof str)) -> (list (list str))
     (let ((sc (list "ext/ml_mobile/ampk_scalar_s.als" "" "ampk_scalar_s.o"))
           (sm (list "ext/ml_mobile/ampk_sample_s.als" "" "sample_e10_native.o"))
-          (ma (list "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math_e10_native.o"))
+          (ma (list "ext/ml_mobile/ampk_math_e10_s.als" "" "math_e10_native.o"))
           (vi (list "lib/ml_mobile_mods/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision_e10_native.o"))
           (sp (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "ampk_ops_speech_s.o")))
       (cond
@@ -213,16 +213,17 @@
 
   ;; Match the archive flags, including the ELF wrapper for Intel macOS.
   (def- build-wt ((name str) (tgt str) (obj str)) -> (vec any) (!io !fs-ro !exec)
-    (let* ((run (equal name "run"))
-           (src (if run "ext/ml_mobile/ampk_run_s.als" (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))))
-           (q (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")))
+    (let* ((src (cond ((equal name "run") "ext/ml_mobile/ampk_run_s.als")
+                      ((equal name "xxh64") "ext/ml_mobile/ampk_xxh64_e11_s.als")
+                      (t (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln")))))
+           (q (if (or (equal name "run") (equal name "xxh64")) "" (cat "xa-mlm-" name "-e9-src")))
            (spec (open-leaf-spec tgt))
            (target (cond ((null spec) tgt) ((equal (cadr spec) "elf64") (car spec)) (t tgt)))
            (flags (if (and (pairp spec) (equal (cadr spec) "macho64")) (list "--minos" (nth 3 spec)) nil)))
       (if (equal tgt "x86-64-apple-darwin")
         (build-open-leaf-one src q tgt obj)
         (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
-                                   "--file" src "--out-obj" obj) (if run nil (list "--quoted-def" q)) flags) ""))))
+                                   "--file" src "--out-obj" obj) (if (equal q "") nil (list "--quoted-def" q)) flags) ""))))
 
   ;; Standalone links must not silently fall back to an earlier object's bytes on compiler failure.
   (def wt-obj ((name str) (tgt str) (dir str)) -> str (!io !fs-ro !exec)
@@ -253,25 +254,25 @@
 
   ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
   (def build-metal-native-obj ((src str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
-    (build-open-leaf-one src "xa-mlm-metal-meta-src" tgt out))
+    (build-open-leaf-one src "" tgt out))
 
   ;; Compile freestanding Typed Alien-S metal_e3_native.o (portable) or metal_apple_e3_native.o (Apple probes/ops).
   (def build-metal-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
-    (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" tgt out))
+    (build-open-leaf-one "ext/ml_mobile/ampk_metal_e3_s.als" "" tgt out))
 
   ;; Build the Apple-only Metal probes separately from the portable metadata leaf.
   (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
-    (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" tgt out))
+    (build-open-leaf-one "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als" "" tgt out))
 
   ;; Compile only the eleven core portable freestanding Typed Alien-S native objects into dir for target tgt.
   (def build-fs-core-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
-    (let* ((r1 (build-open-leaf-one src "xa-mlm-open-fits-src" tgt (cat dir "/open_native_fits.o")))
+    (let* ((r1 (build-open-leaf-one src "" tgt (cat dir "/open_native_fits.o")))
            (r2 (if (fx= (at r1 0) 0)
-                 (build-open-leaf-one src "xa-mlm-open-proc-src" tgt (cat dir "/open_native_proc.o")) r1))
+                 (build-open-leaf-one (sh/path-join (sh/dirname src) "ampk_open_proc_s.als") "" tgt (cat dir "/open_native_proc.o")) r1))
            (r3 (if (fx= (at r2 0) 0) (build-metal-native-obj msrc tgt (cat dir "/metal_meta_native.o")) r2))
            (r4 (if (fx= (at r3 0) 0) (build-metal-e3-obj tgt (cat dir "/metal_e3_native.o")) r3))
            (r5 (if (fx= (at r4 0) 0)
-                 (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
+                 (build-open-leaf-one "ext/ml_mobile/ampk_host_e3_s.als" ""
                    tgt (cat dir "/host_e3_native.o")) r4))
            (r6 (if (fx= (at r5 0) 0)
                  (build-open-leaf-one "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" tgt (cat dir "/ampk_view_s.o"))

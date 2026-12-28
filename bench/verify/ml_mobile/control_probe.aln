@@ -264,6 +264,6 @@
 
 ;; Use the complete native modules, including their private callees.
 (def xa-mlm-control-src ()
-  (append (xa-mlm-whisper-e9-src) (xa-mlm-tok-e9-src) (xa-mlm-sample-e10-src)
+  (append (xa-mlm-whisper-e9-src) (xa-mlm-tok-e9-src) (xa-mlm-control-sample-leaves)
           (xa-mlm-expected) (xa-mlm-control-wh) (xa-mlm-control-tok) (xa-mlm-control-sample)
           (xa-mlm-control-entry)))

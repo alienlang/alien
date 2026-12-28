@@ -165,10 +165,10 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make ml-mobile-runtime`:** Builds the [on-device ML runtime](designs/ml/alien-ml-mobile-design.md)'s executor archive
   (`build/ml_mobile/libampk.a`, the `full` profile: C11 text + speech + vision units sharing `ampk_ops_full_attn.c`,
   with `-DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1` on the cold units, plus freestanding Typed Alien-S
-  `open_native_fits.o` and `open_native_proc.o` ([`lib/ml_mobile/open_native.aln`](../lib/ml_mobile/open_native.aln)),
-  `metal_meta_native.o` ([`lib/ml_mobile/metal_native.aln`](../lib/ml_mobile/metal_native.aln)), `metal_e3_native.o`
-  ([`lib/ml_mobile_mods/ml_mobile_metal_native.aln`](../lib/ml_mobile_mods/ml_mobile_metal_native.aln)), `host_e3_native.o`
-  ([`lib/ml_mobile_mods/ml_mobile_host_native.aln`](../lib/ml_mobile_mods/ml_mobile_host_native.aln)), `ampk_view_s.o`
+  `open_native_fits.o` and `open_native_proc.o` ([`ext/ml_mobile/ampk_open_fits_s.als`](../ext/ml_mobile/ampk_open_fits_s.als)),
+  `metal_meta_native.o` ([`ext/ml_mobile/ampk_metal_meta_leaf_s.als`](../ext/ml_mobile/ampk_metal_meta_leaf_s.als)), `metal_e3_native.o`
+  ([`ext/ml_mobile/ampk_metal_e3_s.als`](../ext/ml_mobile/ampk_metal_e3_s.als)), `host_e3_native.o`
+  ([`ext/ml_mobile/ampk_host_e3_s.als`](../ext/ml_mobile/ampk_host_e3_s.als)), `ampk_view_s.o`
   ([`ext/ml_mobile/ampk_view_s.aln`](../ext/ml_mobile/ampk_view_s.aln), tensor storage, PLAN views and MEMPLAN),
   `ampk_plan_s.o` ([`ext/ml_mobile/ampk_plan_s.aln`](../ext/ml_mobile/ampk_plan_s.aln), operation checks and workspace),
   `ampk_run_s.o` ([`ampk_run_s.als`](../ext/ml_mobile/ampk_run_s.als), model state machines),

@@ -54,7 +54,7 @@ _Static_assert(sizeof(void *) == 8u && sizeof(ampk_budget_info) == 88u && P(ampk
                AMPK_FILE_LIMIT == (1ull << 40) && sizeof(uint32_t[4]) == 16u && sizeof(uint64_t[4]) == 32u, "open_native & host_native LP64 ABI pin");
 #undef P
 static pthread_mutex_t g_ledger_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_ledger[2 + 3 * 64]; /* reserved, reserved_cg, then the slots of open_native.aln */
+static uint64_t g_ledger[2 + 3 * 64]; /* reserved, reserved_cg, then the slots of ampk_open_fits_s.als */
 static struct { ampk_avail_hook_fn fn; void *ctx; } g_hooks[2]; /* 0=avail, 1=cgroup */
 AMPK_NOINLINE void set_hook_locked(int i, ampk_avail_hook_fn fn, void *ctx) { pthread_mutex_lock(&g_ledger_mu); g_hooks[i].fn = fn; g_hooks[i].ctx = ctx; pthread_mutex_unlock(&g_ledger_mu); }
 void ampk_test_set_avail_hook(ampk_avail_hook_fn fn, void *c) { set_hook_locked(0, fn, c); }

@@ -1,5 +1,5 @@
 ;;; examples/ml_mobile/android/ampk_jni_s.als -- Diagnostics that the Android JNI bridge (ampk_jni.c) raises itself.
-;;; Freestanding and hidden. Link it with the bridge and lib/ml_mobile/jni_native.aln, never into libampk.a.
+;;; Freestanding and hidden. Link it with the bridge and ext/ml_mobile/ampk_jni_s.als, never into libampk.a.
 
 ;; Every distinct diagnostic, each closed by a newline. The leading newline is the empty text.
 (const-bytes AMPK_JNI_TEXTS "

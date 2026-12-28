@@ -1,6 +1,6 @@
 ;;; ext/ml/kernels/build_fs_leaf_obj.aln -- Atomic, fail-closed builder for freestanding Typed Alien-S leaf objects.
 ;;;
-;;; Compiles a freestanding Typed Alien-S `--quoted-def` module (`x86-64-none` or `aarch64-none`) into a
+;;; Compiles a standalone or quoted freestanding Typed Alien-S module (`x86-64-none` or `aarch64-none`) into a
 ;;; temporary object + MIR pair, unconditionally gates the MIR with `alien-ir-verify --strict-unpriv`
 ;;; (failing closed and cleaning up on any error so a rejected `.o` is never published), verifies zero
 ;;; relocations and zero undefined symbols in the emitted ELF64 object, and publishes either ELF64 (Linux)
@@ -8,10 +8,11 @@
 ;;;
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln \
-;;;     --src <file.aln> --quoted-def <def> --out <out.o> \
+;;;     --file <file.als> --out <out.o> \
 ;;;     [--alien <path>] [--verifier <path>] [--target <x86-64-none|aarch64-none>] \
 ;;;     [--format <auto|elf64|macho64>] [--visibility <default|hidden>] \
 ;;;     [--platform <macos|ios|iossim>] [--minos <major[.minor[.patch]]>] [--allow-fp-simd]
+;;; --src is also accepted for standalone files. Legacy quoted sources use --src <file.aln> --quoted-def <def>.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -489,7 +490,7 @@
 ;; CLI parsing & atomic build/verify orchestration
 ;; ---------------------------------------------------------------------------
 
-;; Parses CLI flags (--src, --quoted-def, --out, --prelude, --stamp-key, --batch, --batch-w2, --w5a-all, --out-dir, --repo-root/--repo, --archive,
+;; Parses CLI flags (--file/--src, --quoted-def, --out, --prelude, --stamp-key, --batch, --batch-w2, --w5a-all, --out-dir, --repo-root/--repo, --archive,
 ;; --alien, --compiler, --verifier, --target/--fs-target, --format, --visibility, --platform, --minos, --allow-fp-simd,
 ;; --optimize-size (single leaf; default cache key), --cache, --no-cache).
 (def- parse-args ((av (list str)) (opts (map str str))) -> (map str str)
@@ -508,7 +509,7 @@
          (let ((v (car (cdr av)))
                (rest (cdr (cdr av))))
            (cond
-             ((or (equal k "--src") (equal k "--quoted-def") (equal k "--out")
+             ((or (equal k "--file") (equal k "--src") (equal k "--quoted-def") (equal k "--out")
                   (equal k "--prelude") (equal k "--stamp-key") (equal k "--emit-header")
                   (equal k "--batch") (equal k "--batch-w2") (equal k "--out-dir")
                   (equal k "--repo-root") (equal k "--repo") (equal k "--archive")
@@ -517,6 +518,7 @@
                   (equal k "--platform") (equal k "--minos"))
               (let ((nk (cond ((equal k "--fs-target") "--target")
                               ((equal k "--repo") "--repo-root")
+                              ((equal k "--file") "--src")
                               (t k))))
                 (parse-args rest (put opts nk v))))
              (t (error (cat "build_fs_leaf_obj: unknown option " k))))))))))
@@ -842,9 +844,11 @@
          (r1 (sh/exec-cmd (append (list alien "--compiler" comp "--target" tgt opt)
                                   (append fp-flags
                                           (append hdr-flags
-                                                  (list "--file" eff-src "--quoted-def" qdef "--trap-mode" "inline"
-                                                        "--out-obj" tmp-elf "--emit-mir" tmp-mir
-                                                        "--verify-ir" "--ir-verify-bin" verifier)))) "")))
+                                                  (append (list "--file" eff-src "--trap-mode" "inline"
+                                                                "--out-obj" tmp-elf "--emit-mir" tmp-mir
+                                                                "--verify-ir" "--ir-verify-bin" verifier)
+                                                          (if (equal qdef "") (list "--alien-s")
+                                                            (list "--quoted-def" qdef)))))) "")))
     (if (not (fx= (at r1 0) 0))
       (progn
         (sys-unlink tmp-elf) (sys-unlink tmp-mir)
@@ -952,6 +956,15 @@
   (if (fx< (string-find text ";; @fs-prelude:" 0) 0) seen
     (collect-prelude-groups (s/split-lines text) seen)))
 
+;; The standalone AMPK host leaf retains the reviewed slot definition. The
+;; hosted FFI state object now supplies that symbol.
+(def- ampk-host-forms ((forms (list any)) (out (list str))) -> str
+  (if (null forms) (string-join (reverse out) "\n")
+    (let ((form (car forms)))
+      (ampk-host-forms (cdr forms)
+        (if (and (pairp form) (eq (car form) 'def) (eq (cadr form) 'ampk_ffi_e3_slot_op))
+          out (cons (str form) out))))))
+
 ;; Compiles, --strict-unpriv verifies, audits ELF64/Mach-O, and atomically publishes one leaf object + SHA-256 sidecar.
 ;; Reuses an existing regular out file ONLY when its sidecar cryptographically matches inputs, output bytes, and minos.
 (def- build-one-leaf! ((repo str) (src str) (qdef-raw str) (out str) (prelude-opt str) (stamp-key str)
@@ -962,7 +975,9 @@
   (if (not (reg-stat-p (sys-lstat src)))
     (error (cat "build_fs_leaf_obj: missing or symlinked freestanding leaf source refused: " src)))
   (let* ((bundle (equal qdef-raw "w3a"))
-         (src-data (if bundle (w3a-source src) (read-file src)))
+         (ampk-host (equal (sh/basename src) "ampk_host_e3_s.als"))
+         (raw-source (if bundle (w3a-source src) (read-file src)))
+         (src-data (if ampk-host (ampk-host-forms (parse-lisp raw-source) nil) raw-source))
          (imports (prelude-groups src-data nil))
          (explicit (fx> (len prelude-opt) 0))
          (prelude (if (or explicit (null imports)) prelude-opt
@@ -973,7 +988,7 @@
                  (error (cat "build_fs_leaf_obj: missing or symlinked leaf prelude: " prelude)) t))
          (pre-text (if has-pre (read-file prelude) ""))
          (groups (reverse (if explicit (prelude-groups pre-text imports) imports)))
-         (qdef (resolve-quoted-def src src-data (if bundle "auto" qdef-raw)))
+         (qdef (if (equal qdef-raw "") "" (resolve-quoted-def src src-data (if bundle "auto" qdef-raw))))
          (eff-qdef (cat (if explicit "xa-w3-common-src," "")
                         (if (null groups) "" (cat "xa-ml-" (string-join groups "-src,xa-ml-") "-src,")) qdef))
          (sc-path (cat out ".sha256"))
@@ -989,7 +1004,7 @@
       (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
              (sp (if (s/contains src-data ";; @fs-helpers:")
                    (splice-fs-helpers-lines (s/split-lines src-data) nil nil) (cons nil src-data)))
-             (need-tmp (or has-pre bundle (car sp)))
+             (need-tmp (or has-pre bundle ampk-host (car sp)))
              (tmp-src (cat out ".tmp." tok ".src.aln"))
              (eff-text (if has-pre (cat pre-text "\n" (cdr sp)) (cdr sp)))
              (eff-src (if need-tmp
@@ -1895,8 +1910,10 @@
             (out (map-get-or opts "--out" ""))
             (prelude (map-get-or opts "--prelude" ""))
             (stamp-key (map-get-or opts "--stamp-key" "")))
-        (if (or (fx= (len src) 0) (fx= (len qdef) 0) (fx= (len out) 0))
-          (error "usage: build_fs_leaf_obj.aln --src <file> --quoted-def <def> --out <out.o>"))
+        (if (or (fx= (len src) 0) (fx= (len out) 0)
+                (and (equal qdef "")
+                     (or (not (s/ends-with src ".als")) (not (equal prelude "")))))
+          (error "usage: build_fs_leaf_obj.aln --file <file.als> --out <out.o> (or --src <file.aln> --quoted-def <def> --out <out.o>)"))
         (refuse-symlink-kernel-tree! repo)
         (build-one-leaf! repo src qdef out prelude stamp-key alien comp verifier tgt fmt hidden allow-fp-simd
                          plat-id minos-opt minos-u32 (if size-opt (cat meta-key ":-Os") meta-key)

@@ -77,9 +77,10 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
   - 12 hidden zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32):
     - 8 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
-      - `open_native_{fits,proc}.o` and `metal_meta_native.o` from `lib/ml_mobile/{open,metal}_native.aln`.
-      - `metal_e3_native.o`, `host_e3_native.o` and Apple `metal_apple_e3_native.o` from
-        `lib/ml_mobile_{host,metal}_native.aln`.
+      - `open_native_{fits,proc}.o` and `metal_meta_native.o` from `ampk_open_{fits,proc}_s.als` and
+        `ampk_metal_meta_leaf_s.als` in `ext/ml_mobile/`.
+      - `metal_e3_native.o` and `host_e3_native.o` from `ampk_{metal,host}_e3_s.als` in the same directory.
+        Apple `metal_apple_e3_native.o` uses `ext/ml_mobile/metal/ampk_metal_apple_e3_s.als`.
       - `ampk_view_s.o` from `ext/ml_mobile/ampk_view_s.aln`: header padding, section table and META
         (`ampk_view_prefix`, `ampk_view_tail`), tokenizer piece boundaries (`ampk_view_piece`),
         tensor spans and storage (`ampk_view_tensors`), PLAN records (`ampk_view_plan`),
@@ -91,8 +92,8 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
     - 4 built directly via `build/alien --alien-s --hidden -Os --verify-ir` on Linux ELF, Apple Silicon Darwin
       (`Darwin-arm64`), and Wasm32 (Intel macOS runtime archives are excluded while FP/SIMD leaves target
       Apple Silicon Mach-O):
-      - `xxh64_native.o` from `lib/ml_mobile_mods/ml_mobile_xxh64_native.aln` (seed-zero streaming package and KV hashes).
-        `ampk_run.c` passes disjoint lane and buffer slices of the 80-byte state to the update leaf.
+      - `xxh64_native.o` from `ext/ml_mobile/ampk_xxh64_e11_s.als` (seed-zero streaming package and KV hashes).
+        `ampk_run.c` pins the 80-byte state and passes disjoint lane and buffer slices to the update leaf.
         Split stripes and complete input stripes use the same four-lane loop. Finalization is read-only.
       - `ampk_run_s.o` from `ext/ml_mobile/ampk_run_s.als`: role binding, prefill chunks and commits, sampling and
         reset admission, audio and VAD state, and the read-only accessors. `ampk_run.c` keeps the reader, token and

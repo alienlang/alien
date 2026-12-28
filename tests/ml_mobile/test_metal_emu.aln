@@ -21,8 +21,8 @@
         (cons "emu-aln" (list "tests/ml_mobile/msl/rt_msl_cpu_emu.aln"))
         (cons "ftz-aln" (list "tests/ml_mobile/msl/rt_msl_ftz_emu.aln"))
         (cons "mxcsr-aln" (list "tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
-        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
+        (cons "open-native" (list "ext/ml_mobile/ampk_open_fits_s.als"))
+        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))

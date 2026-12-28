@@ -23,8 +23,8 @@
   (list (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "timing" (list "examples/ml_mobile/web/timing.html"))
         (cons "driver" (list "tests/ml_mobile/harness/wasm_protocol_shim.mjs"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
-        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
+        (cons "open-native" (list "ext/ml_mobile/ampk_open_fits_s.als"))
+        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))

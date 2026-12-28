@@ -290,7 +290,7 @@
             (fc/xfree s2c) (fc/xfree s2) (fc/xfree spfx) (fc/xfree sbuf) (fc/xfree tab)
             res)))))
 
-  ;; Test 12: Direct freestanding metal_native.aln & Wave E3 leaf boundaries + hook regressions.
+  ;; Test 12: Direct freestanding ampk_metal_meta_leaf_s.als & Wave E3 leaf boundaries + hook regressions.
   (def test-leaf-boundaries-and-regressions ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !ffi)
     (let ((ok (and (check-leaf-str-and-entry) (check-leaf-budget-plan-bufs)
                    (check-qual-table-rows sp) (pr/check-e3-metal-probe-and-views sp)
