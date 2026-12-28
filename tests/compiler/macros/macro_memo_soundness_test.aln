@@ -1,0 +1,121 @@
+;;; Layer-A structural memo soundness. Compiled with the compiler by the macro suite, never imported by user code.
+;;; Only the negative refinement scan is memoized; macro calls, their bindings and gensyms always expand normally.
+
+;; Fail closed with the regression name and exact failed invariant.
+(def- mms-check (ok msg)
+  (if ok t (error (cat "macro memo soundness: " msg))))
+
+;; Independent un-memoized pre-B pipeline retained solely as the differential test oracle.
+(def- mms-plain-pre (forms00 nodelim)
+  (let* ((forms0 (xa-ref-desugar forms00))
+         (_pre (xa-mod-chk-privs-pre forms0))
+         (need (xa-tr-needs-p forms0))
+         (pa (if need (xa-tr-pass-a forms0 (xa-trat-refined-seed forms00)) nil))
+         (forms (xa-expand-type-aliases-lim (if need (car pa) forms0) nil nodelim))
+         (stbl0 (xa-trat-mac-assoc-map pa (xa-mac-collect-structs forms nil)))
+         (stbl (if (> nodelim 0) (xa-avl-put "__sbx_nodelim" nodelim stbl0) stbl0))
+         (res0 (let ((rf (xa-nt-rw-forms forms stbl0)))
+                 (xa-mac-expand-top-loop rf stbl (cons 1 (cons 'lazy rf)) nil))))
+    (list res0 pa stbl)))
+
+;; Compare complete expanded syntax and packed executable bytes, not merely printed values.
+(def- mms-parity (forms) (!jit !io !fs !try)
+  (let* ((input (xa-expand-program forms))
+         (cached (xa-expand-macros-body input 0))
+         (plain (xa-expand-macros-post-b (mms-plain-pre input 0) 0)))
+    (mms-check (equal cached plain) "memo changed expanded syntax")
+    (mms-check (equal (xa-compile-air-m4b-elf-packed cached) (xa-compile-air-m4b-elf-packed plain))
+      "memo changed executable bytes")
+    cached))
+
+;; A hit retains the exact immutable form; changed syntax, foreign environments and refined syntax miss.
+(def- mms-structural ()
+  (let* ((forms '((def f (x) (->> x (+ 1)))))
+         (plan (xa-mac-ref-plan forms))
+         (refined '((type positive (i64 n (> n 0))) (def f ((x positive)) x)))
+         (rplan (xa-mac-ref-plan refined))
+         (foreign '((__xa_type_meta "positive" 0 nil i64 (refine (n (> n 0))))))
+         (foreign-forms '((def f ((x positive)) x)))
+         (fplan (xa-mac-ref-plan foreign-forms))
+         (changed '((type natural (i64 n (>= n 0))) (def g ((x natural)) x))))
+    (mms-check (and (cdr plan) (eq (car plan) forms)) "refinement-free syntax did not produce a memo hit")
+    (mms-check (equal (xa-mac-ref-aliases forms nil 0 plan) (xa-expand-type-aliases-lim forms nil 0)) "hit differs")
+    (mms-check (null (cdr rplan)) "refined syntax was marked reusable")
+    (mms-check (equal (xa-mac-ref-aliases refined nil 0 (cons refined nil)) (xa-expand-type-aliases-lim refined nil 0))
+      "negative refinement plan reused stale metadata")
+    (mms-check (equal (xa-mac-ref-aliases changed nil 0 plan) (xa-expand-type-aliases-lim changed nil 0))
+      "changed program reused stale metadata")
+    (mms-check (equal (xa-mac-ref-aliases foreign-forms foreign 0 fplan) (xa-expand-type-aliases-lim foreign-forms foreign 0))
+      "foreign interface reused stale metadata")
+    (mms-check (equal (xa-expand-macros-pre-b refined 0) (mms-plain-pre refined 0)) "refined fallback differs")
+    t))
+
+;; Repeated deterministic user calls remain equal, while their structural pass can reuse its verified negative scan.
+(def- mms-pure () (!jit !io !fs !try)
+  (let* ((forms '((defmacro plus-one (x) `(+ ,x 1))
+                  (def f () (list (plus-one 7) (plus-one 7) (plus-one 7)))))
+         (expanded (mms-parity forms)))
+    (mms-check (equal (nth 3 (car expanded)) '(list (+ 7 1) (+ 7 1) (+ 7 1))) "pure invocation parity")
+    t))
+
+;; Auto-gensym is the native defmacro gensym operation: identical calls must have distinct generated bindings.
+(def- mms-gensym () (!jit !io !fs !try)
+  (let* ((forms '((defmacro fresh (x) `(let ((tmp# ,x)) (+ tmp# 1)))
+                  (def f () (list (fresh 7) (fresh 7)))))
+         (expanded (xa-expand-program forms))
+         (body (nth 3 (car expanded)))
+         (a (car (car (nth 1 (nth 1 body)))))
+         (b (car (car (nth 1 (nth 2 body))))))
+    (mms-check (and (symbolp a) (symbolp b) (not (equal a b))) "gensym freshness or collision")
+    (mms-parity forms)
+    t))
+
+;; A local function binding takes precedence over a same-named macro even beside an ordinary macro call.
+(def- mms-shadow () (!jit !io !fs !try)
+  (let* ((forms '((defmacro choose (x) `(+ ,x 1))
+                  (def f () (list (choose 2) (let ((choose (lambda (x) (+ x 40)))) (choose 2))))))
+         (expanded (mms-parity forms))
+         (local (nth 2 (nth 3 (car expanded)))))
+    (mms-check (equal (nth 2 local) '(choose 2)) "local let binding lost to macro")
+    t))
+
+;; Find a module-qualified function body without assuming where privacy or type metadata is emitted.
+(def- mms-body (forms name)
+  (cond ((null forms) (error (cat "macro memo missing function: " name)))
+        ((and (pairp (car forms)) (symbolp (nth 1 (car forms))) (equal (str (nth 1 (car forms))) name))
+         (nth 3 (car forms)))
+        (t (mms-body (cdr forms) name))))
+
+;; Same bare macro names in separate modules and redefined modules in later compilations never share results.
+(def- mms-modules () (!jit !io !fs !try)
+  (let* ((one '((module left (export f) (defmacro bump (x) `(+ ,x 1)) (def f () (bump 2)))
+                (module right (export f) (defmacro bump (x) `(+ ,x 10)) (def f () (bump 2)))))
+         (two '((module left (export f) (defmacro bump (x) `(+ ,x 100)) (def f () (bump 2)))))
+         (a (mms-parity one))
+         (b (mms-parity two))
+         (again (mms-parity one)))
+    (mms-check (equal a again) "later module redefinition contaminated earlier compilation")
+    (mms-check (not (equal a b)) "module redefinition returned stale expansion")
+    (mms-check (equal (mms-body a "left/f") '(+ 2 1)) "left module macro changed")
+    (mms-check (equal (mms-body a "right/f") '(+ 2 10)) "cross-module macro names collided")
+    (mms-check (equal (mms-body b "left/f") '(+ 2 100)) "redefined module returned stale expansion")
+    t))
+
+;; Effects cannot become memoized expansions: the existing sandbox rejects I/O and mutation before execution.
+(def- mms-effects () (!jit !try)
+  (let* ((_io (mms-check (null (xa-fev-build-env-raw '((defmacro bad () (sys-time-ns))) nil nil))
+                "I/O macro admitted by pure static verifier"))
+         (_mut (mms-check (null (xa-fev-build-env-raw '((defmacro bad (x) (setq x 9) x)) nil nil))
+                 "mutable macro admitted by pure static verifier"))
+         (io (xa-try (lambda () (xa-expand-program '((defmacro bad () (sys-time-ns)) (def f () (bad)))))))
+         (mut (xa-try (lambda () (xa-expand-program '((defmacro bad (x) (setq x 9) x) (def f () (bad 1))))))))
+    (mms-check (eq (at io 0) 'err) "I/O macro unexpectedly admitted")
+    (mms-check (eq (at mut 0) 'err) "mutable macro unexpectedly admitted")
+    t))
+
+;; Permanent gate for metadata hits/misses, pure calls, fresh gensyms, lexical/module isolation and exact bytes.
+(def macro-memo-soundness-selftest () (!jit !io !fs !try)
+  (let ((_a (mms-structural)) (_b (mms-pure)) (_c (mms-gensym))
+        (_d (mms-shadow)) (_e (mms-modules)) (_f (mms-effects)))
+    (print "[PASS] macro_memo_soundness_test: structural hits/misses, pure parity, gensym, shadowing, redefinition, effects, exact ELF bytes")
+    0))

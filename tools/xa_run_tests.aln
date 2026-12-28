@@ -2046,11 +2046,11 @@
       (xrt-temp-aln-jobs (cdr specs) repo need-cd env-s
         (cons (xrt-mk-job 'temp-cmd (at sp 0) "" (vec repo need-cd (at sp 1) (xrt-aln-script repo (at sp 2) nil) env-s)) acc)))))
 
-;; Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
+;; Build Wave 1 jobs; the macro runner compiles and executes "tests/compiler/macros/macro_memo_soundness_test.aln".
 (def- xrt-wave1-core-tail-jobs ((repo str) (need-cd bool) (env-s any)) -> (list xrt-job)
-  (xrt-temp-aln-jobs
+  (cons (xrt-mk-job 'temp-cmd "umac-image-binding-memo-selftest" "" (vec repo need-cd "umacimg" (xrt-aln-script repo "tests/compiler/run_umac_batch_image_test.aln" (list "--case" "tests/compiler/macros/macro_memo_soundness_test.aln")) env-s)) (xrt-temp-aln-jobs
     (list
-      #("umac-batch-image-selftest" "umacimg" "tests/compiler/run_umac_batch_image_test.aln") #("w13-rodata-mask-bce-nhr" "w13bce" "tests/compiler/loops/w13_rodata_mask_bce_nhr_test.aln")
+      #("w13-rodata-mask-bce-nhr" "w13bce" "tests/compiler/loops/w13_rodata_mask_bce_nhr_test.aln")
       #("w14-bmi2-bzhi-dsb-sub" "w14bzhi" "tests/compiler/codegen/w14_bmi2_bzhi_dsb_sub_test.aln")
       #("w16-cnt-bce-uiv2" "w16bce" "tests/compiler/loops/w16_cnt_bce_uiv2_test.aln")
       #("zstd-wasm-a64-parity" "zwa64" "tests/zstd_wasm_a64_parity_test.aln")
@@ -2123,7 +2123,7 @@
       #("lean-typed-native" "leantnat" "tests/lean_typed/typed_native_test.aln")
       #("lean-typed-loop-wf" "leantlwf" "tests/lean_typed/loop_wf_test.aln")
       #("p0-acsp-valbits-w4g" "p0acspw4g" "tests/multi_target/codegen/p0_acsp_valbits_w4g_test.aln"))
-    repo need-cd env-s nil))
+    repo need-cd env-s nil)))
 
 ;; Build Wave 1 tool self-test, stage0, sanitizer, fuzz, format, hygiene, and doc-link check jobs.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files) (!io !fs-ro !exec !try)

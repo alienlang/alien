@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/compiler/run_umac_batch_image_test.aln -- Make-free compiler-host runner for the per-wave macro image
 ;;; reuse regression (`tests/compiler/selftest/umac_batch_image_cases.aln`) and the direct expansion of macros inside
-;;; binding forms (`tests/compiler/selftest/umac_binding_forms_cases.aln`).
+;;; binding forms (`tests/compiler/selftest/umac_binding_forms_cases.aln`) and Layer-A macro memo soundness.
 ;;; Usage: ./tests/compiler/run_umac_batch_image_test.aln [work-dir]
 
 (import sh :as sh)
@@ -25,12 +25,13 @@
       (if (fx= (at r 0) 0) (run-selftests bin (cdr names)) (at r 0)))))
 
 ;; Compile build/xa_compiler_all.aln + both case files with build/alien-compiler and run the self-tests.
-(def- run-in-dir (work) (!io !fs !exec)
+(def- run-in-dir (work case-file) (!io !fs !exec)
   (let* ((all-src (sh/path-join work "umac_batch_all.aln"))
          (out-bin (sh/path-join work "alien-umac-batch-test"))
          (src (cat (read-file "build/xa_compiler_all.aln") "\n"
                    (read-file "tests/compiler/selftest/umac_batch_image_cases.aln") "\n"
-                   (read-file "tests/compiler/selftest/umac_binding_forms_cases.aln") "\n"))
+                   (read-file "tests/compiler/selftest/umac_binding_forms_cases.aln") "\n"
+                   (read-file case-file) "\n"))
          (_w (write-file all-src src))
          (cres (sh/exec-cmd
                  (list "build/alien-compiler" "--call" (host-elf-fn)
@@ -41,15 +42,18 @@
         (if (fx> (len (at cres 1)) 0) (print (at cres 1)) nil)
         (if (fx> (len (at cres 2)) 0) (print-err (at cres 2)) nil)
         (at cres 0))
-      (run-selftests out-bin '("umac-batch-image-selftest" "umac-binding-forms-selftest")))))
+      (run-selftests out-bin '("macro-memo-soundness-selftest" "umac-batch-image-selftest" "umac-binding-forms-selftest")))))
 
 ;; Entry point: reuse an explicit work-dir argument (with or without `--`) or a private auto-cleaned temp dir.
 (def xa-cli-main () (!io !fs !exec !try !dyn)
   (let* ((a0 (cdr (sys-argv)))
-         (args (if (and (pairp a0) (equal (car a0) "--")) (cdr a0) a0))
+         (args0 (if (and (pairp a0) (equal (car a0) "--")) (cdr a0) a0))
+         (has-case (and (pairp args0) (equal (car args0) "--case") (pairp (cdr args0))))
+         (case-file (if has-case (nth 1 args0) "tests/compiler/macros/macro_memo_soundness_test.aln"))
+         (args (if has-case (cdr (cdr args0)) args0))
          (w (if (and (pairp args) (stringp (car args)) (fx> (len (car args)) 0)) (car args) nil)))
     (if (not (null w))
       (if (sh/mkdir-p w)
-        (run-in-dir w)
+        (run-in-dir w case-file)
         (progn (print-err (cat "FAIL: cannot create work-dir: " w)) 1))
-      (sh/with-temp-dir "umac_batch_image" (lambda (td) (run-in-dir td))))))
+      (sh/with-temp-dir "umac_batch_image" (lambda (td) (run-in-dir td case-file))))))

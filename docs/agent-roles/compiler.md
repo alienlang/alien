@@ -34,6 +34,11 @@ Port callers with [shipped capabilities](../alien-s.md#current-capabilities-and-
 
 ## Cache Controls
 
+- Layer-A macro expansion keeps one verified refinement-free syntax plan within its pre-B pass. Only the exact
+  immutable program with no foreign interface and no intervening trait rewrite reuses that structural scan.
+  Refined syntax and other programs take the ordinary path. No user macro result, gensym or binding is cached;
+  `make test-umac-batch-image` compares the ordinary pipeline's syntax and exact executable bytes.
+
 - Templates and renders share `<git-common-dir>/alien-derived-cache`: atomic publication, verified `.sha256` sidecars, whole template sets and renderer eviction. Use `ALIEN_DERIVED_CACHE` to move it, `make clean-cache` to clear it. Bypass with `ALIEN_NO_DERIVED_CACHE=1`, `ALIEN_SCRIPT_NO_CACHE=1`, `render-src.aln --no-derived-cache` or `NO_CACHE=1` for make. `make templates-check` and `render-src.aln --force` always bypass it.
 - `alien --file --run` keeps finished executables under `<derived-cache>/run`. Move it with `--cache-dir` or `ALIEN_RUN_CACHE_DIR`; bypass with `--no-cache` or `ALIEN_NO_CACHE=1`. A new CLI option must join the hashed or the neutral list in [`xa_cli_run_cache.aln`](../../tools/alien_cli/xa_cli_run_cache.aln), else it turns this cache off.
 - Cache pure private module macros and whole-program expansions under `<derived-cache>/macros`. Override with `ALIEN_MACRO_CACHE`. Disable via `--no-macro-cache` or `ALIEN_NO_MACRO_CACHE=1`. Prefer compact private macros to hand unrolling.

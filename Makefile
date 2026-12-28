@@ -5453,10 +5453,11 @@ air-m4b-selftest: build/alien-compiler build/alien-compiler-selftest build/alien
 # macros inside if-some, when-some, if-match, when-match and record patterns need no sandbox image at all.
 .PHONY: test-umac-batch-image
 test-umac-batch-image: build/alien-umac-batch-test
+	build/alien-umac-batch-test --call macro-memo-soundness-selftest
 	build/alien-umac-batch-test --call umac-batch-image-selftest
 	build/alien-umac-batch-test --call umac-binding-forms-selftest
 
-UMAC_CASES := tests/compiler/selftest/umac_batch_image_cases.aln tests/compiler/selftest/umac_binding_forms_cases.aln
+UMAC_CASES := tests/compiler/selftest/umac_batch_image_cases.aln tests/compiler/selftest/umac_binding_forms_cases.aln tests/compiler/macros/macro_memo_soundness_test.aln
 build/alien-umac-batch-test: build/xa_compiler_all.aln $(UMAC_CASES) $(compiler-prereq) | build
 	@set -eu; tmp=$$(mktemp -d build/.umac-batch.XXXXXX); trap 'rm -rf "$$tmp"' EXIT; \
 	cat build/xa_compiler_all.aln $(UMAC_CASES) > "$$tmp/all.aln"; \
