@@ -1160,7 +1160,110 @@
              (win64-block-returns-p insns pc-map (at (at insns i-enosys) 0) "$-38" t)
              (check-win64-fd-mkdirat-cfg insns pc-map i-nul i-g0 i-md i-enosys))))))
 
-;; Verify Win64 COFF disassembly text (normalized for both GNU objdump and LLVM llvm-objdump).
+;; Every x86-64 general register name, as `#(full-register shift mask)`: where in the 64-bit register its bits are.
+(def- x64-reg-table () -> (map str (vec any))
+  (x64-reg-rows (map)
+    '("%rax %eax %ax %al %ah" "%rbx %ebx %bx %bl %bh" "%rcx %ecx %cx %cl %ch" "%rdx %edx %dx %dl %dh"
+      "%rsi %esi %si %sil" "%rdi %edi %di %dil" "%rbp %ebp %bp %bpl" "%rsp %esp %sp %spl"
+      "%r8 %r8d %r8w %r8b" "%r9 %r9d %r9w %r9b" "%r10 %r10d %r10w %r10b" "%r11 %r11d %r11w %r11b"
+      "%r12 %r12d %r12w %r12b" "%r13 %r13d %r13w %r13b" "%r14 %r14d %r14w %r14b" "%r15 %r15d %r15w %r15b")))
+
+;; Add `rows` (names of one register: 64, 32, 16 and low 8 bits, then bits 8 to 15 if they have a name) to `m`.
+(def- x64-reg-rows ((m (map str (vec any))) (rows (list str))) -> (map str (vec any))
+  (if (null rows)
+    m
+    (let* ((ns (s/split-ws (car rows))) (full (car ns)) (m1 (put (put m full (vec full 0 -1)) (nth 1 ns) (vec full 0 4294967295)))
+           (m2 (put (put m1 (nth 2 ns) (vec full 0 65535)) (nth 3 ns) (vec full 0 255))))
+      (x64-reg-rows (if (fx> (len ns) 4) (put m2 (nth 4 ns) (vec full 8 255)) m2) (cdr rows)))))
+
+;; Value of operand `op` (`$imm`, or a register that `regs` knows) above its shift, not yet masked, or nil.
+(def- x64-src ((op str) (names (map str (vec any))) (regs (map str i64))) -> (? i64)
+  (if (s/starts-with op "$")
+    (string-to-number (sub op 1 (len op)))
+    (let* ((r (get names op)) (v (if (null r) nil (get regs (at r 0))))) (if (null v) nil (fxshr v (at r 1))))))
+
+;; Run `insns` from `i` on register values `regs` up to the first call of `sym`: the registers there, or nil when the
+;; code returns first, reads an unknown value, or holds an instruction outside the few that this models. That includes
+;; writes to 8 or 16 bits and any `%` operand that `names` lacks. A 32-bit write clears the upper half. `zf` is the zero
+;; flag, nil while unknown.
+(def- x64-run-to-call ((insns (vec any)) (pc-map (map str i64)) (names (map str (vec any))) (sym str) (i i64)
+                       (regs (map str i64)) (zf (? i64)) (steps i64)) -> (? (map str i64))
+  (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx<= steps 0))
+    nil
+    (let* ((ins (at insns i)) (m (at ins 1)) (a (insn-op ins 0)) (b (insn-op ins 1)) (r (get names b))
+           (d (if (null r) "" (at r 0))) (w (if (null r) 0 (at r 2))) (wide (or (fx= w -1) (fx= w 4294967295)))
+           (av (x64-src a names regs)) (dv (x64-src b names regs)) (known (and (not (null av)) (not (null dv))))
+           (x (if (null av) 0 (fxand av w))) (y (if (null dv) 0 (fxand dv w)))
+           (go (lambda ((n i64) (rs (map str i64)) (z (? i64))) -> (? (map str i64))
+                 (x64-run-to-call insns pc-map names sym n rs z (fx- steps 1))))
+           (put-zf (lambda ((v i64)) -> (? (map str i64)) (funcall go (fx+ i 1) (put regs d v) (if (fx= v 0) 1 0)))))
+      (cond
+        ((or (and (s/starts-with a "%") (null (get names a))) (and (s/starts-with b "%") (null r))) nil)
+        ((equal m "call") (if (equal (op-call-sym a) sym) regs nil))
+        ((equal m "nop") (funcall go (fx+ i 1) regs zf))
+        ((and (equal m "push") (equal b "") (not (null (get regs "%rsp")))
+              (or (and (s/starts-with a "$") (not (null av))) (and (not (null (get names a))) (fx= (at (get names a) 2) -1))))
+         (funcall go (fx+ i 1) (put regs "%rsp" (fx- (get regs "%rsp") 8)) zf))
+        ((and (or (equal m "je") (equal m "jne")) (not (null zf)))
+         (funcall go (if (equal (equal m "je") (equal zf 1)) (pc-idx pc-map (op-branch-pc a)) (fx+ i 1)) regs zf))
+        ((null r) nil)
+        ((and (equal m "mov") wide) (funcall go (fx+ i 1) (if (null av) (del regs d) (put regs d x)) zf))
+        ((and (equal m "xor") (equal a b) wide) (funcall put-zf 0))
+        ((not known) nil)
+        ((equal m "cmp") (funcall go (fx+ i 1) regs (if (fx= x y) 1 0)))
+        ((equal m "test") (funcall go (fx+ i 1) regs (if (fx= (fxand x y) 0) 1 0)))
+        ((and (equal m "and") wide) (funcall put-zf (fxand x y)))
+        ((and (equal m "or") wide) (funcall put-zf (fxor x y)))
+        ((and (equal m "sub") wide) (funcall put-zf (fxand (fx- y x) w)))
+        (t nil)))))
+
+;; Kernel open flags of set `k` (bit `i` picks row `i` of `rows`) as `(kernel . pal)`, or-ed onto `acc`.
+(def- win64-flag-sets ((rows (list (pair i64 i64))) (k i64) (acc (pair i64 i64))) -> (pair i64 i64)
+  (cond
+    ((null rows) acc)
+    (t (win64-flag-sets (cdr rows) (fxshr k 1)
+         (if (fx= (fxand k 1) 0) acc (cons (fxor (car acc) (car (car rows))) (fxor (cdr acc) (cdr (car rows)))))))))
+
+;; True when `rt_pal_sys_openat(-100, path, flags, mode)` reaches `rt_pal_open(path, pal-flags, mode)` with the right
+;; arguments for each access mode and each set of the 7 flags that it translates and the 2 that it may ignore
+;; (O_NOCTTY and O_CLOEXEC): 3 * 512 runs of the disassembled code. The path is above 4 GiB, so a 32-bit copy changes
+;; it, and the stack and frame pointers start at distinct nonzero values, so mixing one into an argument shows.
+(def- win64-open-flags-p ((insns (vec any)) (pc-map (map str i64)) (names (map str (vec any))) (k i64)) -> bool
+  (if (fx>= k 1536)
+    t
+    (let* ((mode (fxmod k 3))
+           (fl (win64-flag-sets '((64 . 4) (512 . 8) (1024 . 16) (128 . 32) (131072 . 64) (65536 . 128) (2048 . 256) (256 . 0) (524288 . 0))
+                 (fx/ k 3) (cons mode mode)))
+           (rs (x64-run-to-call insns pc-map names "rt_pal_open" 0
+                 (map "%rdi" -100 "%rsi" 5000000003 "%rdx" (car fl) "%rcx" 420 "%rsp" 30064836608 "%rbp" 30064902144) nil 200)))
+      (and (not (null rs)) (equal (get rs "%rdi") 5000000003) (equal (get rs "%rsi") (cdr fl)) (equal (get rs "%rdx") 420)
+           (win64-open-flags-p insns pc-map names (fx+ k 1))))))
+
+;; `win64-open-flags-p` on `rt_pal_sys_openat` disassembly `fn` with the instructions `pre`, last one first, put in front.
+(def- win64-open-with-p ((fn str) (names (map str (vec any))) (pre (list str))) -> bool
+  (if (null pre)
+    (let ((p (parse-disasm fn nil))) (win64-open-flags-p (at p 0) (at p 1) names 0))
+    (win64-open-with-p (cat "f0: 90 " (car pre) "\n" fn) names (cdr pre))))
+
+;; The flag check accepts `fn` as it is and behind moves and compares that keep its arguments, and rejects it when the
+;; path (`%rsi` at entry) loses bits through a register alias, takes in a stack address, or passes through a register
+;; name that does not exist.
+(def- win64-open-check-p ((fn str)) -> bool
+  (let* ((names (x64-reg-table)) (ok-p (lambda ((pre (list str))) -> bool (win64-open-with-p fn names (reverse pre)))))
+    (and (funcall ok-p nil)
+         (funcall ok-p '("mov %rsi,%r8" "xor %esi,%esi" "mov %r8,%rsi" "mov $4660,%r9d" "cmp $52,%r9b" "jne dead"
+                         "mov $4660,%eax" "cmp $18,%ah" "jne dead"))
+         (not (funcall ok-p '("mov %rsi,%r8" "xor %r8d,%r8d" "mov %r8,%rsi")))
+         (not (funcall ok-p '("mov %rsi,%r8" "mov $0,%r8b" "mov %r8,%rsi")))
+         (not (funcall ok-p '("or %rsp,%rsi")))
+         (not (funcall ok-p '("or %rbp,%rsi")))
+         (not (funcall ok-p '("mov %esi,%eax" "mov %eax,%esi")))
+         (not (funcall ok-p '("mov %rsi,%r16" "mov %r16,%rsi")))
+         (not (funcall ok-p '("push %bp"))))))
+
+;; Verify Win64 COFF disassembly text (normalized for both GNU objdump and LLVM llvm-objdump). `fd-open` and `fd-openat`
+;; refuse only unknown flag bits and directory descriptors, so `rt_pal_sys_openat` must translate every known flag:
+;; O_CREAT, O_TRUNC, O_APPEND, O_EXCL, O_NOFOLLOW, O_DIRECTORY and O_NONBLOCK. A flag it missed would be dropped.
 (def- check-win64-disasm-text ((dis str)) -> bool
   (let* ((p-app (parse-disasm (disasm-fn-slice dis "rt_b_append_file") nil))
          (p-pal (parse-disasm (disasm-fn-slice dis "rt_pal_sys_openat") nil))
@@ -1176,19 +1279,18 @@
          (i-pal-open (find-x64-call pal-i 0 (vec-len pal-i) "rt_pal_open"))
          (ok-pal (and (fx< (find-insn-range pal-i 0 (vec-len pal-i) "test" "$-526148" "") 0)
                       (fx< (find-insn-range pal-i 0 (vec-len pal-i) "test" "$-525892" "") 0)
+                      (win64-open-check-p (disasm-fn-slice dis "rt_pal_sys_openat"))
                       (win64-guard-before-p p-pal 0 "cmp" "$-100" "%rdi" "jne" "$-38" nil i-pal-open)))
          (open-i (at p-open 0))
          (i-open-pal (find-x64-call open-i 0 (vec-len open-i) "rt_pal_sys_openat"))
-         (ok-open (and (win64-guard-before-p p-open 0 "test" "$-1024" "" "jne" "$-38" t i-open-pal)
-                       (win64-guard-before-p p-open 0 "test" "$-525892" "" "jne" "$-38" t i-open-pal)))
+         (ok-open (win64-guard-before-p p-open 0 "test" "$-1024" "" "jne" "$-38" t i-open-pal))
          (oat-i (at p-openat 0))
          (i-w1f (find-x64-call oat-i 0 (vec-len oat-i) "rt_w1f_flags"))
          (i-oat-pal (find-x64-call oat-i 0 (vec-len oat-i) "rt_pal_sys_openat"))
          (ok-openat (and (fx>= i-w1f 0)
                          (win64-guard-before-p p-openat 0 "cmp" "$2147483647" "" "ja" "$-9" t i-w1f)
                          (win64-guard-before-p p-openat 0 "test" "$-1024" "" "jne" "$-22" t i-w1f)
-                         (win64-guard-before-p p-openat i-w1f "cmp" "$-100" "" "jne" "$-38" t i-oat-pal)
-                         (win64-guard-before-p p-openat i-w1f "test" "$-525892" "" "jne" "$-38" t i-oat-pal)))
+                         (win64-guard-before-p p-openat i-w1f "cmp" "$-100" "" "jne" "$-38" t i-oat-pal)))
          (p-fsat (parse-disasm (disasm-fn-slice dis "rt_b_fd_fstatat") nil))
          (fsat-i (at p-fsat 0))
          (i-fsat-pal (find-x64-call fsat-i 0 (vec-len fsat-i) "rt_pal_sys_fstatat"))

@@ -71,6 +71,18 @@
 (defmacro fs-write! (path &rest lines)
   (list 'write-file path (cons 'fs-lines! lines)))
 
+;; Host C compiler path: `sys-exec` resolves bare names in the system directories only, not on PATH.
+(def- fs-host-cc () -> (? str) (!fs-ro !exec)
+  (or (sh/which "clang") (sh/which "gcc") (sh/which "cc")))
+
+;; Links C driver `src` with object `obj` (built with result `rf`) into `bin` and runs it. Without a C compiler `cc` only
+;; the object build is checked, with a visible `[SKIP]` for `what`.
+(def- fs-link-run ((cc (? str)) (what str) rf (src str) (obj str) (bin str)) (!io !exec)
+  (cond
+    ((not (fx= (at rf 0) 0)) rf)
+    ((null cc) (progn (print (cat "[SKIP] " what ": C compiler not found")) rf))
+    (t (let ((rc (sh/exec-cmd (list cc "-O2" src obj "-o" bin) ""))) (if (fx= (at rc 0) 0) (sh/exec-cmd (list bin) "") rc)))))
+
 ;; True when subprocess result `r` exited with status 0.
 (def- fs-ok-p ((r any)) -> bool
   (fx= (at r 0) 0))
@@ -600,9 +612,10 @@
                               "  if (low3_br(0, 0) != 127 || low3_br(1, 0) != 303 || low3_br(2, 1) != 300 || low3_br(8, 0) != 119) return 7;"
                               "  return 0;"
                               "}")))
-         (rc (if (fx= (at rf 0) 0) (sh/exec-cmd (list "clang" "-O2" f-c f-o "-o" f-bin) "") rf))
-         (rx (if (fx= (at rc 0) 0) (sh/exec-cmd (list f-bin) "") rc))
-         (e2 (report-check (fx= (at rx 0) 0) "[PASS] Cycle 4 x86-64 freestanding untag 61-bit boundary, Rule 6b shared-cmp & low3-br sound"
+         (cc (fs-host-cc)) (rx (fs-link-run cc "Cycle 4 x86-64 freestanding execution" rf f-c f-o f-bin))
+         (e2 (report-check (fx= (at rx 0) 0)
+           (if (null cc) "[PASS] Cycle 4 x86-64 freestanding object (build only)"
+             "[PASS] Cycle 4 x86-64 freestanding untag 61-bit boundary, Rule 6b shared-cmp & low3-br sound")
            (cat "[FAIL] Cycle 4 x86-64 freestanding check rc=" (str (at rx 0)) " " (at rx 2))))
          (e2a (run-c4-a64-low3-check work f-lib))
          (rw (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" f-waln "--out-obj" f-w) ""))
@@ -2411,8 +2424,7 @@
                               "  if (mc_dep_a(-2000) != 1000 || mc_dep_a(-1000) != 1000 || mc_dep_a(1000) != 1000 || mc_dep_a(1500) != 750 || mc_dep_a(lo) != 1000 || mc_dep_a(3000) != 0) return 10;"
                               "  if (nz_alien_last_error() != 0) return 8;"
                               "  return 0;\n}")))
-         (rc (if (fx= (at rf 0) 0) (sh/exec-cmd (list "clang" "-O2" f-c f-o "-o" f-bin) "") rf))
-         (rx (if (fx= (at rc 0) 0) (sh/exec-cmd (list f-bin) "") rc))
+         (cc (fs-host-cc)) (rx (fs-link-run cc "Swing 152B x86-64 execution" rf f-c f-o f-bin))
          (rd (if (fx= (at rf 0) 0) (sh/exec-cmd (list "objdump" "-d" f-o) "") rf))
          (has-imul (and (fx= (at rd 0) 0)
                         (or (s/contains (at rd 1) "imul   $0x21") (s/contains (at rd 1) "imulq\t$0x21"))))
@@ -2435,7 +2447,9 @@
                                "if (!trapped || !em.startsWith('LispError: ') || !em.includes('61-bit i64 range')) process.exit(8);"
                                "if (e.peep_pin(70n, 2000n) !== 495n || e.alien_last_error() !== 0) process.exit(9);")))
          (rn (if (fx= (at rw 0) 0) (sh/exec-cmd (list "node" f-js f-w) "") rw)))
-    (report-check (and (fx= (at rx 0) 0) has-imul (fx= (at rn 0) 0)) "[PASS] Swing 152B nnz/peephole regressions: nz-sel + nz-xor + nz-six + peep-pin(imul $0x21) + swap-pin + Wasm32 LispError prefix (x64+w32)"
+    (report-check (and (fx= (at rx 0) 0) has-imul (fx= (at rn 0) 0))
+      (cat "[PASS] Swing 152B nnz/peephole regressions: nz-sel + nz-xor + nz-six + peep-pin(imul $0x21) + swap-pin + Wasm32 LispError prefix "
+           (if (null cc) "(x64 build only+w32)" "(x64+w32)"))
       (cat "[FAIL] Swing 152B nnz/peephole regressions: x64=" (str (at rx 0)) " imul=" (str has-imul) " w32=" (str (at rn 0)) " " (at rn 2)))))
 
 ;; Verify CPUID-gated SSE4.1 f64-floor/ceil/trunc matches ALIEN_NO_SSE41=1 SSE2 fallback bit-for-bit across
@@ -3128,9 +3142,27 @@
       (cat "[FAIL] soft-nursery small-start regression: out=" want " MINOR=" (str m2)
                         " MAJOR=" (str j2)))))
 
+;; CPUs that this process and its children may run on, as the runtime's pool counts them (`sched_getaffinity`), or 1 when
+;; unknown. `nproc` does not fit: it obeys OMP_NUM_THREADS and OMP_THREAD_LIMIT, and `nproc --all` ignores the CPU mask.
+(def- fs-allowed-cpus () -> i64 !fs-ro
+  (let* ((s (if (null (sys-stat "/proc/self/status")) "" (read-file "/proc/self/status")))
+         (key "\nCpus_allowed:\t") (p (string-find s key 0)) (n (if (fx< p 0) 0 (count-mask-bits s (fx+ p (len key)) 0))))
+    (if (fx> n 0) n 1)))
+
+;; Set bits of the comma-separated hex mask that starts at `i` in `s` and ends with its line, added to `acc`.
+(def- count-mask-bits ((s str) (i i64) (acc i64)) -> i64
+  (if (or (fx>= i (len s)) (fx= (byte s i) 10))
+    acc
+    (let ((d (string-find "0123456789abcdef" (sub s i (fx+ i 1)) 0)))
+      (count-mask-bits s (fx+ i 1) (if (fx< d 0) acc (fx+ acc (fx- (byte "0112122312232334" d) 48)))))))
+
 ;; Regression test for par-let 128 KiB soft worker nursery, scale-invariant pre-GC lift + adaptive doubling on
 ;; medium-buffer deep-stack churn, serial fallback (ALIEN_POOL_MAX_WORKERS=1), and mutant-killing young-bitmap
 ;; (weak-sym-dirty==1) + old-gen (weak-sym-dirty==2) symbol freeze in rt_w2p_enter_multicore.
+;; The caller's MINOR excludes the arms it runs on the scratch heap, so those nurseries show in TRUE_PEAK_LIVE, the
+;; bytes that survived their largest collection: about 82% of the nursery at the first one in a `build-live` arm. Later
+;; ones leave no trace, because that collection jumps the nursery to 2 MiB: the 1.93 MiB that a high-survival arm
+;; allocates fits there, but would collect again in 1.5 MiB.
 (def- run-par-worker-nursery-sym-regress-tests ((work string)) -> i64 (!io !fs !exec)
   (let* ((f-y (cat work "/par_nursery_young.aln")) (b-y1 (cat work "/par_nursery_young_o1"))
          (b-y2 (cat work "/par_nursery_young_o2")) (b-ya (cat work "/par_nursery_young_a64"))
@@ -3178,16 +3210,21 @@
                   "  (if (fx<= i 0) acc"
                   "    (rep (fx- i 1) (fx+ acc (par-let ((a (deep 400 1)) (b (deep 400 2)) (c (deep 400 3)) (d (deep 400 4)))"
                   "                              (fx+ (fx+ a b) (fx+ c d)))))))"
-                  "(def xa-cli-main () -> i64 !io (print (if (fx> (rep 25 0) 0) \"PAR_MED_OK\" \"PAR_MED_FAIL\")) 0)"))
+                  "(def- build-live ((n i64) (acc (list f64-vec))) -> i64"
+                  "  (if (fx<= n 0) (len acc) (build-live (fx- n 1) (cons (f64-vec-make 4 (f64 n)) acc))))"
+                  "(def- probe ((k i64)) -> i64 (fx+ (deep 400 k) (fx+ (deep 400 k) (build-live 14000 nil))))"
+                  "(def xa-cli-main () -> i64 !io"
+                  "  (let ((n (par-let ((a (probe 1)) (b (probe 2)) (c (probe 3)) (d (probe 4))) (fx+ (fx+ a b) (fx+ c d)))))"
+                  "    (print (if (and (fx> n 59200) (fx> (rep 25 0) 0)) \"PAR_MED_OK\" \"PAR_MED_FAIL\")) 0))"))
          (src-h (fs-lines!
                   "(def- build-live ((n i64) (acc (list f64-vec))) -> i64"
                   "  (if (fx<= n 0) (len acc) (build-live (fx- n 1) (cons (f64-vec-make 4 (f64 n)) acc))))"
                   "(def- rep-hi ((i i64) (acc i64)) -> i64"
                   "  (if (fx<= i 0) acc"
-                  "    (rep-hi (fx- i 1) (fx+ acc (par-let ((a (build-live 14000 nil)) (b (build-live 14000 nil))"
-                  "                                         (c (build-live 14000 nil)) (d (build-live 14000 nil)))"
+                  "    (rep-hi (fx- i 1) (fx+ acc (par-let ((a (build-live 23000 nil)) (b (build-live 23000 nil))"
+                  "                                         (c (build-live 23000 nil)) (d (build-live 23000 nil)))"
                   "                                 (fx+ (fx+ a b) (fx+ c d)))))))"
-                  "(def xa-cli-main () -> i64 !io (print (if (fx= (rep-hi 10 0) 560000) \"PAR_HI_OK\" \"PAR_HI_FAIL\")) 0)"))
+                  "(def xa-cli-main () -> i64 !io (print (if (fx= (rep-hi 10 0) 920000) \"PAR_HI_OK\" \"PAR_HI_FAIL\")) 0)"))
          (_ (write-file f-y src-y)) (_ (write-file f-o src-o)) (_ (write-file f-m src-m)) (_ (write-file f-h src-h))
          (c1 (sh/exec-cmd (list "build/alien" "-O1" "--verify-ir" "--file" f-y "--out-elf" b-y1) ""))
          (c2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-y "--out-elf" b-y2) ""))
@@ -3195,9 +3232,7 @@
          (co (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-o "--out-elf" b-o2) ""))
          (cm (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-m "--out-elf" b-m2) ""))
          (ch (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-h "--out-elf" b-h2) ""))
-         (ncpu-res (sh/exec-cmd (list "nproc") ""))
-         (ncpu-s (if (fx= (at ncpu-res 0) 0) (s/trim (at ncpu-res 1)) ""))
-         (ncpus (let ((n (parse-gc-stat-dig ncpu-s 0 (len ncpu-s) 0 nil))) (if (fx> n 0) n 1)))
+         (ncpus (fs-allowed-cpus))
          (x1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-y1) "") c1))
          (x2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" "ALIEN_POOL_MAX_WORKERS=4" b-y2) "") c2))
          (xs (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_POOL_MAX_WORKERS=1" b-y2) "") c2))
@@ -3232,15 +3267,19 @@
                     (tnl (if (fx>= tpos 0) (string-find dtxt "\n" (fx+ tpos 1)) -1))
                     (tline (if (fx> tnl tpos) (sub dtxt (fx+ tpos 1) tnl) "")))
                (and (fx>= cpos 0) (fx>= jpos 0) (fx>= (string-find tline "mov    $0x7,%eax" 0) 0)))))
-         (m2 (parse-gc-stat (at x2 2) "MINOR="))
+         (m2 (parse-gc-stat (at x2 2) "MINOR=")) (p2 (parse-gc-stat (at x2 2) " PEAK_LIVE="))
+         (t2 (parse-gc-stat (at x2 2) "TRUE_PEAK_LIVE="))
          (mo (parse-gc-stat (at xo 2) "MINOR="))
          (jo (parse-gc-stat (at xo 2) "MAJOR="))
-         (mm (parse-gc-stat (at xm 2) "MINOR="))
-         (mh (parse-gc-stat (at xh 2) "MINOR="))
+         (tm (parse-gc-stat (at xm 2) "TRUE_PEAK_LIVE="))
+         (th (parse-gc-stat (at xh 2) "TRUE_PEAK_LIVE="))
          (a64-ok (if a64-ran (and (fx= (at xa 0) 0) (equal (s/trim (at xa 1)) "PAR_YOUNG_OK")) t))
+         ;; young: 640 KiB of churn per arm collects on the scratch heap. hi: the first collection runs at 128 KiB and
+         ;; no later one keeps more. med: 80 medium buffers have grown the nursery past 512 KiB.
          (par-gc-ok (if (fx>= ncpus 2)
-                      (and (fx>= m2 4) (fx>= mo 1) (fx>= jo 1) (fx>= mm 0) (fx<= mm 250) (fx>= mh 1) (fx<= mh 2))
-                      (and (fx>= mo 1) (fx>= jo 0) (fx>= mm 0) (fx>= mh 0))))
+                      (and (fx>= m2 1) (fx>= p2 0) (fx> t2 p2) (fx>= mo 1) (fx>= jo 1) (fx>= tm 524288)
+                           (fx>= th 98304) (fx<= th 131072))
+                      (and (fx>= m2 1) (fx>= mo 1) (fx>= jo 0) (fx>= tm 0) (fx>= th 0))))
          (ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at ca 0) 0) (fx= (at co 0) 0) (fx= (at cm 0) 0) (fx= (at ch 0) 0)
                   (fx= (at x1 0) 0) (fx= (at x2 0) 0) (fx= (at xs 0) 0) (fx= (at x6 0) 0)
                   (fx= (at xo 0) 0) (fx= (at xm 0) 0) (fx= (at xh 0) 0)
@@ -3250,11 +3289,11 @@
                   (equal (s/trim (at xh 1)) "PAR_HI_OK")
                   a64-ok dec-cut-ok par-gc-ok)))
     (report-check ok (cat "[PASS] par-worker 128 KiB soft-nursery & bitmap/old sym-freeze regression: MINOR=" (str m2)
-                    " old=(" (str mo) "," (str jo) ") med_MINOR=" (str mm) " hi_MINOR=" (str mh)
+                    " young_TPL=" (str t2) " old=(" (str mo) "," (str jo) ") med_TPL=" (str tm) " hi_TPL=" (str th)
                     (if a64-ran " (+a64)" " (+a64-build-only)"))
       (cat "[FAIL] par-worker 128 KiB soft-nursery & sym-freeze regression: y=" (s/trim (at x2 1))
                         " s=" (s/trim (at xs 1)) " o=" (s/trim (at xo 1)) " m=" (s/trim (at xm 1)) " h=" (s/trim (at xh 1))
-                        " MINOR=" (str m2) " old=(" (str mo) "," (str jo) ") med_MINOR=" (str mm) " hi_MINOR=" (str mh)
+                        " MINOR=" (str m2) " young_TPL=" (str t2) " old=(" (str mo) "," (str jo) ") med_TPL=" (str tm) " hi_TPL=" (str th)
                         " dec=" (if dec-cut-ok "ok" "bad")))))
 
 ;; Regression test for ALIEN_MAX_HEAP clamping in rt_w1s_nursery_soft0 and rt_w1s_nursery_unsoft:
