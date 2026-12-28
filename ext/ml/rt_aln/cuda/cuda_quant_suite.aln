@@ -1,0 +1,989 @@
+;;; ext/ml/rt_aln/cuda/cuda_quant_suite.aln -- Pure-Alien planners and handlers of the on-GPU quantizer and pruning suite
+;;; (QS_*) and of the NVFP4 and Gemma-4 kernels (NVFP4_*, G4_*) of the CUDA quant runtime.
+;;;
+;;; Planners are pure and follow the check order of the C runtime. The blocked Cholesky inverse and GPTQ interleave
+;;; kernels with cuBLAS products. The NVFP4 double buffer keeps its events and flags in session state.
+
+(module cuda_quant_suite
+  (import cuda_quant_core)
+  (import ml.math_pure :as mp)
+  (export qs-verb-names qs-dispatch qs-kernel-names nv-verb-names nv-dispatch nv-kernel-names)
+
+  ;; ---- quantizer and pruning suite ----
+
+  ;; Grid cap the CUDA driver imposes on x.
+  (def- grid-x-max () 2147483647)
+  ;; Refusal shorthand.
+  (def- pe ((id any)) -> any (plan-err id))
+  ;; Tensor fit check by index.
+  (def- qfit ((s any) (i any) (dt any) (need any) (al any)) -> any (fits? (a s i) dt need al))
+  ;; True when slots[i] overlaps a neighbour in [lo, hi), skipping one index.
+  (def- qov-range ((s any) (i any) (lo any) (hi any) (skip any)) -> any
+    (if (>= lo hi) nil
+      (or (and (not (= lo i)) (not (= lo skip)) (overlap-pair? s i lo))
+          (qov-range s i (+ lo 1) hi skip))))
+  ;; Blocked Cholesky strip width.
+  (def- chol-strip ((n any) (hinv any)) -> any
+    (cond
+      ((< n 1024) n)
+      (hinv (/ (+ n 7) 8))
+      (t (/ (+ n 3) 4))))
+
+  ;; Quant-suite kernel entries in module order, matching emit_quant_suite.
+  (def qs-kernel-names () -> any
+    (list "qs_accum_l2_sq_bf16" "qs_col_sqrt_f32" "qs_wanda_24_bf16" "qs_wanda_24_f16"
+          "qs_sp24_apply_lora_bf16" "qs_sp24_mask_grad_bf16" "qs_sp24_mask_grad_f32"
+          "qs_diag_sum_f32" "qs_hessian_damp_f32" "qs_chol_panel_64" "qs_chol_trsm_right_64"
+          "qs_set_eye_f32" "qs_trsm_left_lower_64" "qs_transpose_f32" "qs_bf16_to_f32"
+          "qs_gptq_block128" "qs_quant_w4_rtn_bf16" "qs_awq_compute_scales" "qs_awq_apply_weight_bf16"
+          "qs_awq_fold_norm_bf16" "qs_quant_mxfp4_bf16" "qs_tensor_amax_bf16" "qs_nvfp4_set_s2"
+          "qs_quant_nvfp4_bf16" "qs_mxfp4_gemv_m1_bf16" "qs_mxfp4_gemv_m8_bf16"
+          "qs_mxfp4_gemm_m16_bf16" "qs_mxfp4_gemm_m32_bf16" "qs_eval_logits" "qs_kl_distill_bwd"))
+  ;; QS verbs: name, tensors, integers, float kind, optional mask, op.
+  (def- qs-verbs () -> any
+    (list (list "QS_PREPARE" 0 0 0 0 0) (list "QS_ACCUM_L2_SQ" 2 2 0 0 1)
+          (list "QS_COL_SQRT" 2 1 2 0 2)
+          (list "QS_WANDA_24_PRUNE_COMPRESS" 4 2 0 0 3) (list "QS_SP24_APPLY_LORA" 5 3 1 0 4)
+          (list "QS_SP24_MASK_GRAD" 2 2 0 0 5) (list "QS_HESSIAN_ACCUM" 2 2 0 0 6)
+          (list "QS_HESSIAN_CHOLESKY_INV" 2 1 5 0 7) (list "QS_GPTQ_COL_UPDATE" 5 4 0 0 8)
+          (list "QS_GPTQ_QUANT_W4" 4 4 0 2 9) (list "QS_AWQ_SCALE_WEIGHT" 4 2 3 0 10)
+          (list "QS_AWQ_FOLD_NORM" 3 1 0 0 11) (list "QS_QUANT_MXFP4" 3 2 0 0 12)
+          (list "QS_QUANT_NVFP4" 4 2 0 0 13) (list "QS_MXFP4_GEMV_BF16" 5 3 0 8 14)
+          (list "QS_EVAL_LOGITS" 4 2 0 0 15) (list "QS_KL_DISTILL_BWD" 5 2 4 0 16)))
+  ;; Verb names this family owns.
+  (def qs-verb-names () -> any (verb-names (qs-verbs)))
+  ;; Plan record: kernel, grid, block, scratch sizes, aux words.
+  (def- qplan ((fn any) (gx any) (gy any) (bx any) (sa any) (sb any) (a0 any) (a1 any) (a2 any)) -> any
+    (list 'qs fn gx gy bx sa sb a0 a1 a2))
+  ;; Plain plan.
+  (def- qp ((fn any) (gx any) (bx any)) -> any (qplan fn gx 1 bx 0 0 0 0 0))
+
+  ;; QS calibration and 2:4 planners, ops 1 to 5.
+  (def- qs-plan-cal ((op any) (s any) (p any)) -> any
+    (catch-return
+      (let ((d0 (a p 0)) (d1 (if (> (len p) 1) (a p 1) 0)) (d2 (if (> (len p) 2) (a p 2) 0)))
+        (if (= op 1)
+          (return-val
+            (if (or (< d0 1) (< d1 1) (not (prod-ok? d0 d1)) (not (qfit s 0 8 (* d0 d1) 2))
+                    (not (qfit s 1 0 d1 4)) (overlap-pair? s 0 1)) (pe 1)
+              (qp 0 (/ (+ d1 31) 32) 256))) nil)
+        (if (= op 2)
+          (return-val
+            (if (or (< d0 1) (not (qfit s 0 0 d0 4)) (not (qfit s 1 0 d0 4))
+                    (and (not (same? s 0 1)) (overlap-pair? s 0 1))) (pe 1)
+              (qp 1 (/ (+ d0 255) 256) 256))) nil)
+        (if (or (< d0 1) (< d1 32) (not (= (u64-and d1 31) 0))) (return-val (pe 1)) nil)
+        (let* ((npad (* (/ (+ d0 15) 16) 16)) (nm (* (/ npad 2) (/ d1 16)))
+               (nk (* d0 d1)) (nc (* d0 (/ d1 2))) (gx (/ (+ nm 255) 256)))
+          (if (or (not (prod-ok? d0 d1)) (> gx (grid-x-max))) (return-val (pe 1)) nil)
+          (cond
+            ((= op 3)
+             (let ((wdt (dt-of s 0)))
+               (if (or (and (not (= wdt 8)) (not (= wdt 7))) (not (qfit s 0 wdt nk 16))
+                       (not (qfit s 1 0 d1 16)) (not (qfit s 2 wdt nc 16))
+                       (not (qfit s 3 3 nm 4)) (qov-range s 2 0 4 -1) (qov-range s 3 0 4 -1))
+                 (pe 1) (qp (if (= wdt 7) 3 2) gx 256))))
+            ((= op 4)
+             (if (or (< d2 1) (> d2 256) (not (qfit s 0 8 nc 16)) (not (qfit s 1 3 nm 4))
+                     (not (qfit s 2 8 (* d2 d1) 2)) (not (qfit s 3 8 (* d0 d2) 2))
+                     (not (qfit s 4 8 nc 16))
+                     (qov-range s 4 0 4 (if (same? s 4 0) 0 -1))) (pe 1) (qp 4 gx 256)))
+            (t (let ((gdt (dt-of s 1)))
+                 (if (or (and (not (= gdt 8)) (not (= gdt 0))) (not (qfit s 0 3 nm 4))
+                         (not (qfit s 1 gdt nk 4)) (overlap-pair? s 0 1))
+                   (pe 1) (qp (if (= gdt 0) 6 5) gx 256)))))))))
+
+  ;; QS Hessian, Cholesky and GPTQ planners, ops 6 to 9.
+  (def- qs-plan-hess ((op any) (s any) (p any)) -> any
+    (catch-return
+      (let ((d0 (a p 0))
+            (d1 (if (> (len p) 1) (a p 1) 0))
+            (d2 (if (> (len p) 2) (a p 2) 0))
+            (d3 (if (> (len p) 3) (a p 3) 0)))
+        (if (= op 6)
+          (return-val (if (or (< d0 1) (< d1 1) (not (qfit s 0 8 (* d0 d1) 4))
+                              (not (qfit s 1 0 (* d1 d1) 4)) (overlap-pair? s 0 1)) (pe 1)
+                        (qplan -1 0 0 0 0 0 0 0 0))) nil)
+        (if (= op 7)
+          (return-val
+            (if (or (< d0 1) (> d0 32768) (not (qfit s 0 0 (* d0 d0) 4))
+                    (not (qfit s 1 0 (* d0 d0) 4)) (overlap-pair? s 0 1)) (pe 1)
+              (qplan -1 0 0 0 (* d0 d0 4) (* d0 d0 4) (/ (+ (* d0 d0) 255) 256)
+                     (/ (+ d0 31) 32) 0))) nil)
+        (if (or (< d0 1) (< d1 128) (not (= (u64-and d1 127) 0)) (< d3 0) (> d3 12))
+          (return-val (pe 1)) nil)
+        (let ((nk (* d0 d1))
+              (kk (* d1 d1))
+              (nc (* d0 (/ d1 8)))
+              (ns (* d0 (/ d1 128))))
+          (cond
+            ((= op 8)
+             (if (or (< d2 0) (not (= (u64-and d2 127) 0)) (> (+ d2 128) d1)
+                     (not (qfit s 0 0 nk 16)) (not (qfit s 1 0 kk 16)) (not (qfit s 2 3 nc 4))
+                     (not (qfit s 3 0 ns 4)) (not (qfit s 4 0 (* d0 128) 4)) (overlap-pair? s 0 1)
+                     (qov-range s 2 0 5 -1) (qov-range s 3 0 5 -1) (qov-range s 4 0 5 -1))
+               (pe 1) (qp 15 (/ (+ d0 3) 4) 128)))
+            ((or (not (= d2 128)) (not (qfit s 0 8 nk 8))
+                 (and (present? s 1) (not (qfit s 1 0 kk 16)))
+                 (not (qfit s 2 3 nc 4)) (not (qfit s 3 0 ns 4))
+                 (qov-range s 2 0 4 -1) (qov-range s 3 0 4 -1))
+             (pe 1))
+            ((not (present? s 1))
+             (let ((gx (/ (+ ns 7) 8))) (if (> gx (grid-x-max)) (pe 1) (qp 16 gx 256))))
+            (t
+             (let ((gx (/ (+ nk 255) 256)))
+               (if (> gx (grid-x-max)) (pe 1)
+                 (qplan 14 gx 1 256 (* nk 4) (* d0 512) nk (/ (+ d0 3) 4) 0)))))))))
+
+  ;; QS AWQ, FP4 and GEMV planners, ops 10 to 14.
+  (def- qs-plan-fp4 ((op any) (s any) (p any)) -> any
+    (catch-return
+      (let ((d0 (a p 0))
+            (d1 (if (> (len p) 1) (a p 1) 0))
+            (d2 (if (> (len p) 2) (a p 2) 0)))
+        (cond
+          ((= op 10)
+           (let* ((nk (* d0 d1)) (gx (/ (+ nk 255) 256)))
+             (if (or (< d0 1) (< d1 1) (> gx (grid-x-max)) (not (qfit s 0 8 nk 2))
+                     (not (qfit s 1 0 d1 4)) (not (qfit s 2 8 nk 2)) (not (qfit s 3 0 d1 4))
+                     (qov-range s 2 0 4 (if (same? s 2 0) 0 -1)) (qov-range s 3 0 4 -1))
+               (pe 1) (qplan 18 gx 1 256 (* d1 4) 0 0 0 0))))
+          ((= op 11)
+           (if (or (< d0 1) (not (qfit s 0 8 d0 2)) (not (qfit s 1 0 d0 4))
+                   (not (qfit s 2 8 d0 2)) (overlap-pair? s 2 1) (and (not (same? s 2 0)) (overlap-pair? s 2 0)))
+             (pe 1) (qp 19 (/ (+ d0 255) 256) 256)))
+          ((= op 12)
+           (let ((gx (/ (+ (* d0 (/ d1 32)) 7) 8)))
+             (if (or (< d0 1) (< d1 32) (not (= (u64-and d1 31) 0)) (> gx (grid-x-max))
+                     (not (qfit s 0 8 (* d0 d1) 16)) (not (qfit s 1 9 (* d0 (/ d1 2)) 16))
+                     (not (qfit s 2 9 (* d0 (/ d1 32)) 1))
+                     (qov-range s 1 0 3 -1) (qov-range s 2 0 3 -1)) (pe 1) (qp 20 gx 256))))
+          ((= op 13)
+           (let ((gx (/ (+ (* d0 (/ d1 16)) 15) 16)))
+             (if (or (< d0 1) (< d1 16) (not (= (u64-and d1 15) 0)) (> gx (grid-x-max))
+                     (not (qfit s 0 8 (* d0 d1) 16)) (not (qfit s 1 9 (* d0 (/ d1 2)) 8))
+                     (not (qfit s 2 9 (* d0 (/ d1 16)) 1)) (not (qfit s 3 0 1 4))
+                     (qov-range s 1 0 4 -1) (qov-range s 2 0 4 -1) (qov-range s 3 0 4 -1))
+               (pe 1) (qplan 23 gx 1 256 0 0 (* d0 d1) 0 0))))
+          (t
+           (if (or (< d0 1) (> d0 64) (< d1 1) (< d2 32) (not (= (u64-and d2 31) 0))
+                   (and (> d0 8) (or (not (= (u64-and d2 63) 0)) (not (= (u64-and d1 7) 0)))))
+             (return-val (pe 1)) nil)
+           (cond
+             ((or (not (qfit s 0 8 (* d0 d2) 16)) (not (qfit s 1 9 (* d1 (/ d2 2)) 16))
+                  (not (qfit s 2 9 (* d1 (/ d2 32)) 1)) (not (qfit s 4 8 (* d0 d1) 2))
+                  (and (present? s 3) (not (qfit s 3 8 (* d0 d1) 2)))
+                  (qov-range s 4 0 4 (if (same? s 3 4) 3 -1)))
+              (pe 1))
+             ((= d0 1) (qp 24 (/ (+ d1 3) 4) 128))
+             ((<= d0 8) (qp 25 (/ (+ d1 3) 4) 128))
+             ((<= d0 16) (qp 26 (/ (+ d1 31) 32) 128))
+             (t (qplan 27 (/ (+ d1 31) 32) (/ (+ d0 31) 32) 128 0 0 0 0 0))))))))
+
+  ;; QS eval and KL planners, ops 15 and 16.
+  (def- qs-plan-eval ((op any) (s any) (p any) (n-valid any)) -> any
+    (let ((tt (a p 0)) (vv (a p 1)) (dt0 (dt-of s 0)) (dt1 (dt-of s 1)))
+      (if (or (< tt 1) (< vv 1) (and (not (= dt0 0)) (not (= dt0 8)))
+              (and (not (= dt1 0)) (not (= dt1 8)))) (pe 1)
+        (let ((tv (* tt vv)))
+          (if (= op 15)
+            (if (or (> tt 1073741823) (not (qfit s 0 dt0 tv 2)) (not (qfit s 1 dt1 tv 2))
+                    (not (qfit s 2 2 tt 4)) (not (qfit s 3 0 (* tt 4) 4))
+                    (qov-range s 3 0 3 -1)) (pe 1)
+              (qplan 28 tt 1 256 0 0 (if (= dt0 0) 1 0) (if (= dt1 0) 1 0) 0))
+            (let ((dt3 (dt-of s 3)))
+              (if (or (< n-valid 1) (and (not (= dt3 0)) (not (= dt3 8)))
+                      (not (qfit s 0 dt0 tv 2)) (not (qfit s 1 dt1 tv 2))
+                      (not (qfit s 2 2 tt 4)) (not (qfit s 3 dt3 tv 2))
+                      (not (qfit s 4 0 tt 4)) (and (same? s 3 0) (not (= dt3 dt0)))
+                      (qov-range s 3 0 5 (if (same? s 3 0) 0 -1)) (qov-range s 4 0 3 -1))
+                (pe 1)
+                (qplan 29 tt 1 256 0 0 (if (= dt0 0) 1 0) (if (= dt1 0) 1 0)
+                       (if (= dt3 0) 1 0)))))))))
+
+  ;; Support gate of both families: a real device that reports compute capability 8 or newer.
+  (def- (cc8? rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (and (ask st 'is-cuda) (ask st 'loaded) (not (ask st 'is-mock))
+         (let ((major (ask st 'cc-major))) (and (not (null major)) (>= major 8)))))
+  ;; Loads the quant-suite module and its 64 bytes of scalar scratch.
+  (def- (qs-ensure rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (let ((cold (rterr "ERR_INVALID_ARG" "call QS_PREPARE before capture")))
+      (cond
+        ((not (null (sub-get st "qs-small"))) (okay))
+        (t (let* ((e (ensure-module! st "quant-suite" (qs-kernel-names) cold))
+                  (r (if (err-p e) e (ws-grow! st "qs-small" 64 64 cold))))
+             (cond
+               ((err-p e) e)
+               ((err-p r) (if (refused? r cold) r (rterr "ERR_OOM" "quant suite scalar scratch alloc failed")))
+               (t (okay))))))))
+  ;; Address of the scalar scratch: the diagonal sum at 0, the Cholesky flag at 8, the tensor maximum at 16.
+  (def- (qs-small rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e (car (sub-get st "qs-small")))
+  ;; Both scratch buffers as (ok . (a b)), refusing growth during any capture.
+  (def- (qs-scratch rt !e :where (QuantDriver rt !e)) ((st rt) (need-a any) (need-b any)) -> any !e
+    (let* ((cold (rterr "ERR_CAPTURE" "quant suite scratch realloc disallowed in capture"))
+           (ra (ws-grow! st "qs-a" need-a need-a cold)))
+      (if (err-p ra) (if (refused? ra cold) ra (rterr "ERR_OOM" "scratch_a alloc"))
+        (let ((rb (ws-grow! st "qs-b" need-b need-b cold)))
+          (if (err-p rb) (if (refused? rb cold) rb (rterr "ERR_OOM" "scratch_b alloc"))
+            (cons 'ok (list (cdr ra) (cdr rb))))))))
+  ;; One quant-suite launch by kernel index.
+  (def- (qs-launch1 rt !e :where (QuantDriver rt !e)) ((st rt) (fn any) (gx any) (gy any) (bx any) (params any)) -> any !e
+    (let ((name (a (qs-kernel-names) fn)))
+      (launch! st "quant-suite" (launch name (list gx gy 1) (list bx 1 1) 0 params) (rt-stream st)
+               (cat "quant suite " name " failed: ") "")))
+  ;; SGEMM through the core cuBLAS handle, TF32 only where the caller allows it.
+  (def- (qs-sgemm rt !e :where (QuantDriver rt !e)) ((st rt) (oa any) (ob any) (m any) (n any) (k any) (al any) (A any) (lda any)
+                  (B any) (ldb any) (bt any) (C any) (ldc any) (msg any)) -> any !e
+    (drv! st 'sgemm (list oa ob m n k al A lda B ldb bt C ldc nil (rt-stream st)) msg))
+
+  ;; Trailing SGEMM strips of one Cholesky panel.
+  (def- (chol-strips rt !e :where (QuantDriver rt !e)) ((st rt) (pL21 any) (pA22 any) (K any) (nb any) (rem any) (stp any) (s0 any)) -> any !e
+    (if (>= s0 rem) (okay)
+      (let* ((nr (if (< (- rem s0) stp) (- rem s0) stp))
+             (r (qs-sgemm st 'T 'N (+ s0 nr) nr nb -1.0 pL21 K (+ pL21 (* s0 K 4)) K 1.0
+                          (+ pA22 (* s0 K 4)) K "chol trailing SGEMM failed")))
+        (if (err-p r) r (chol-strips st pL21 pA22 K nb rem stp (+ s0 stp))))))
+  ;; Blocked Cholesky panels.
+  (def- (chol-panels rt !e :where (QuantDriver rt !e)) ((st rt) (pA any) (K any) (pf any) (k0 any)) -> any !e
+    (if (>= k0 K)
+      (okay)
+      (let* ((nb (if (< (- K k0) 64) (- K k0) 64))
+             (r (qs-launch1 st 9 1 1 64 (list (raw-ptr-w pA) (u32-w K) (u32-w k0) (raw-ptr-w pf)))))
+        (cond
+          ((err-p r) r)
+          ((>= (+ k0 nb) K) (chol-panels st pA K pf (+ k0 64)))
+          (t
+           (let* ((rem (- K (+ k0 nb)))
+                  (r2 (qs-launch1 st 10 (/ (+ rem 63) 64) 1 64
+                                  (list (raw-ptr-w pA) (u32-w K) (u32-w k0))))
+                  (pL21 (+ pA (* (+ (* (+ k0 nb) K) k0) 4)))
+                  (pA22 (+ pA (* (+ (* (+ k0 nb) K) (+ k0 nb)) 4)))
+                  (r3 (if (err-p r2) r2 (chol-strips st pL21 pA22 K nb rem (chol-strip rem nil) 0))))
+             (if (err-p r3) r3 (chol-panels st pA K pf (+ k0 64)))))))))
+  ;; Blocked Cholesky of the matrix at pA. The result is (ok . t) when the flag of the panels says positive definite.
+  (def- (qs-cholesky rt !e :where (QuantDriver rt !e)) ((st rt) (pA any) (K any)) -> any !e
+    (let* ((pf (+ (qs-small st) 8)) (r (drv! st 'htod-u32 (list pf (list 0) (rt-stream st)) "chol flag"))
+           (r2 (if (err-p r) r (chol-panels st pA K pf 0))))
+      (if (err-p r2) r2
+        (let* ((r3 (drv! st 'stream-sync (list (rt-stream st)) "chol readback"))
+               (zf (if (err-p r3) nil (read-words st 'dtoh-u32 pf 1))))
+          (if (null zf) (rterr "ERR_CUDA" "chol readback") (cons 'ok (= (car zf) 0)))))))
+
+  ;; Up to six damping attempts, each four times the last. The result is (ok . t) once H is positive definite.
+  (def- (hess-attempts rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (K any) (gx any) (pL any) (small any) (damp any) (att any)) -> any !e
+    (if (>= att 6)
+      (cons 'ok nil)
+      (let ((r (qs-launch1 st 8 gx 1 256
+                 (list (ptr-w (a s 0)) (raw-ptr-w pL) (raw-ptr-w small) (u32-w K) (f32-w damp)))))
+        (if (err-p r)
+          r
+          (let ((c (qs-cholesky st pL K)))
+            (cond
+              ((err-p c) c)
+              ((cdr c) c)
+              (t (hess-attempts st s K gx pL small (* damp 4.0) (+ att 1)))))))))
+  ;; Triangular-solve panels for L inverse.
+  (def- (hess-trsm rt !e :where (QuantDriver rt !e)) ((st rt) (pL any) (pX any) (K any) (k0 any)) -> any !e
+    (if (>= k0 K)
+      (okay)
+      (let* ((nb (if (< (- K k0) 64) (- K k0) 64))
+             (ncols (+ k0 nb))
+             (r (qs-launch1 st 12 (/ (+ ncols 63) 64) 1 64
+                            (list (raw-ptr-w pL) (raw-ptr-w pX) (u32-w K) (u32-w k0)))))
+        (cond
+          ((err-p r) r)
+          ((>= ncols K) (hess-trsm st pL pX K (+ k0 64)))
+          (t
+           (let ((r2 (qs-sgemm st 'N 'N ncols (- K ncols) nb -1.0 (+ pX (* k0 K 4)) K
+                               (+ pL (* (+ (* ncols K) k0) 4)) K 1.0 (+ pX (* ncols K 4)) K
+                               "L_inv trailing SGEMM failed")))
+             (if (err-p r2) r2 (hess-trsm st pL pX K (+ k0 64)))))))))
+  ;; H inverse strips.
+  (def- (hess-strips rt !e :where (QuantDriver rt !e)) ((st rt) (pL any) (pX any) (K any) (strip any) (r0 any)) -> any !e
+    (if (>= r0 K) (okay)
+      (let* ((nr (if (< (- K r0) strip) (- K r0) strip))
+             (r (qs-sgemm st 'N 'T (+ r0 nr) nr (- K r0) 1.0 (+ pX (* r0 K 4)) K
+                          (+ pX (* (+ (* r0 K) r0) 4)) K 0.0 (+ pL (* r0 K 4)) K "H_inv SGEMM failed")))
+        (if (err-p r) r (hess-strips st pL pX K strip (+ r0 strip))))))
+  ;; L inverse, then H inverse and its Cholesky factor, after damping made H positive definite in pL.
+  (def- (hess-factor rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (plan any) (K any) (pL any) (pX any)) -> any !e
+    (let* ((r1 (qs-launch1 st 11 (a plan 7) 1 256 (list (raw-ptr-w pX) (u32-w K))))
+           (r2 (if (err-p r1) r1 (hess-trsm st pL pX K 0)))
+           (r3 (if (err-p r2) r2 (hess-strips st pL pX K (chol-strip K t) 0)))
+           (c (if (err-p r3) r3 (qs-cholesky st pL K))))
+      (cond
+        ((err-p c) c)
+        ((not (cdr c)) (rterr "ERR_INTERNAL" "QS_HESSIAN_CHOLESKY_INV: H_inv Cholesky failed"))
+        (t (qs-launch1 st 13 (a plan 8) (a plan 8) 256 (list (raw-ptr-w pL) (ptr-w (a s 1)) (u32-w K)))))))
+  ;; QS_HESSIAN_CHOLESKY_INV H U K damp: U is the upper Cholesky factor of the damped inverse.
+  (def- (qs-hessian-inv rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (p any) (fl any) (plan any)) -> any !e
+    (cond
+      ((rt-capturing? st) (rterr "ERR_INVALID_ARG" "QS_HESSIAN_CHOLESKY_INV outside capture"))
+      ((not (ask st 'cublas-init)) (rterr "ERR_UNSUPPORTED" "QS_HESSIAN_CHOLESKY_INV requires cuBLAS"))
+      (t (let* ((e (qs-ensure st)) (ws (if (err-p e) e (qs-scratch st (a plan 5) (a plan 6)))))
+           (if (err-p ws) ws
+             (let* ((K (a p 0)) (pL (a (cdr ws) 0)) (pX (a (cdr ws) 1)) (small (qs-small st))
+                    (r (qs-launch1 st 7 1 1 256 (list (ptr-w (a s 0)) (raw-ptr-w small) (u32-w K))))
+                    (att (if (err-p r) r
+                           (hess-attempts st s K (a plan 7) pL small (if (f32-pos? fl) (f32-round fl) (f32-round 0.0001)) 0))))
+               (cond
+                 ((err-p att) att)
+                 ((not (cdr att)) (rterr "ERR_INTERNAL" "QS_HESSIAN_CHOLESKY_INV: not positive definite"))
+                 (t (hess-factor st s plan K pL pX)))))))))
+  ;; GPTQ column blocks with trailing updates.
+  (def- (gptq-blocks rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (p any) (plan any) (pww any) (peb any) (col any)) -> any !e
+    (if (>= col (a p 1))
+      (okay)
+      (let ((r (qs-launch1 st 15 (a plan 8) 1 128
+                 (list (raw-ptr-w pww) (ptr-w (a s 1)) (ptr-w (a s 2)) (ptr-w (a s 3))
+                       (raw-ptr-w peb) (u32-w (a p 0)) (u32-w (a p 1)) (u32-w col)
+                       (u32-w (a p 3))))))
+        (cond
+          ((err-p r) r)
+          ((>= (+ col 128) (a p 1))
+           (gptq-blocks st s p plan pww peb (+ col 128)))
+          (t
+           (let ((r2 (qs-sgemm st 'N 'N (- (a p 1) (+ col 128)) (a p 0) 128 -1.0
+                               (+ (dev s 1) (* (+ (* col (a p 1)) (+ col 128)) 4)) (a p 1)
+                               peb 128 1.0 (+ pww (* (+ col 128) 4)) (a p 1)
+                               "QS_GPTQ_QUANT_W4 trailing SGEMM failed")))
+             (if (err-p r2) r2 (gptq-blocks st s p plan pww peb (+ col 128)))))))))
+  ;; QS_GPTQ_QUANT_W4, with the round-to-nearest kernel when there is no Hessian factor.
+  (def- (qs-gptq rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (p any) (plan any)) -> any !e
+    (let ((e (qs-ensure st)))
+      (cond
+        ((err-p e) e)
+        ((not (present? s 1))
+         (qs-launch1 st 16 (a plan 2) 1 256
+                     (list (ptr-w (a s 0)) (ptr-w (a s 2)) (ptr-w (a s 3)) (u32-w (a p 0)) (u32-w (a p 1)))))
+        ((not (ask st 'cublas-init)) (rterr "ERR_UNSUPPORTED" "QS_GPTQ_QUANT_W4 requires cuBLAS"))
+        (t (let ((ws (qs-scratch st (a plan 5) (a plan 6))))
+             (if (err-p ws) ws
+               (let ((r (qs-launch1 st 14 (a plan 2) 1 256
+                          (list (ptr-w (a s 0)) (raw-ptr-w (a (cdr ws) 0)) (u64-w (a plan 7))))))
+                 (if (err-p r) r (gptq-blocks st s p plan (a (cdr ws) 0) (a (cdr ws) 1) 0)))))))))
+
+  ;; Integer parameters of a verb. The 2:4 kernels (ops 3 to 5) declare them signed, the others unsigned.
+  (def- qs-int-words ((op any) (p any)) -> any
+    (if (null p) nil (cons (if (and (>= op 3) (<= op 5)) (i32-w (car p)) (u32-w (car p))) (qs-int-words op (cdr p)))))
+  ;; Loads the module, then submits the launches of ops 1 to 5, 8 and 10 to 16 after what they need.
+  (def- (qs-submit rt !e :where (QuantDriver rt !e)) ((st rt) (op any) (s any) (p any) (fl any) (n-valid any) (plan any)) -> any !e
+    (let* ((e (qs-ensure st))
+           (ws (cond ((err-p e) e) ((= op 10) (qs-scratch st (a plan 5) 0)) (t (cons 'ok (list 0 0)))))
+           (r (cond
+                ((err-p ws) ws)
+                ((= op 13) (drv! st 'memset-d32-async (list (+ (qs-small st) 16) 0 1 (rt-stream st)) "memset"))
+                ((= op 14) (service st 'capture-slots (list (handles-of s))))
+                (t ws))))
+      (if (err-p r) r
+        (let* ((w (append (ptrs-of s (len s)) (append (qs-int-words op p)
+                          (list (f32-w fl)
+                                (cond ((= op 10) (raw-ptr-w (a (cdr ws) 0)))
+                                      ((= op 13) (raw-ptr-w (+ (qs-small st) 16)))
+                                      ((= op 16) (f32-w (/ 1.0 (f32-round (f64 n-valid)))))
+                                      (t (u32-w 0)))
+                                (if (= op 13) (u64-w (a plan 7)) (u32-w (a plan 7)))
+                                (u32-w (a plan 8)) (u32-w (a plan 9))))))
+               (pre (qs-prologue st op w)))
+          (if (err-p pre) pre
+            (qs-launch1 st (a plan 1) (a plan 2) (a plan 3) (a plan 4) (pick-words w (qs-param-idxs op p))))))))
+  ;; Scale prologues for AWQ and NVFP4 quantization.
+  (def- (qs-prologue rt !e :where (QuantDriver rt !e)) ((st rt) (op any) (w any)) -> any !e
+    (cond
+      ((= op 10) (qs-launch1 st 17 1 1 256 (pick-words w (list 1 7 3 5 6))))
+      ((= op 13)
+       (let ((r (qs-launch1 st 21 256 1 256 (pick-words w (list 0 7 8)))))
+         (if (err-p r) r (qs-launch1 st 22 1 1 1 (pick-words w (list 7 3))))))
+      (t (okay))))
+  ;; PTX parameter order for the main QS launch.
+  (def- qs-param-idxs ((op any) (p any)) -> any
+    (cond ((or (= op 1) (= op 2) (= op 5) (= op 11)) (list 0 1 2 3))
+          ((or (= op 3) (= op 13)) (list 0 1 2 3 4 5))
+          ((or (= op 4) (= op 8)) (list 0 1 2 3 4 5 6 7 8))
+          ((= op 10) (list 0 7 2 4 5))
+          ((= op 12) (list 0 1 2 3 4))
+          ((= op 14) (if (= (a p 0) 1) (list 0 1 2 3 4 6 7) (list 0 1 2 3 4 5 6 7)))
+          ((= op 15) (list 0 1 2 3 4 5 8 9))
+          (t (list 0 1 2 3 4 5 6 9 10 11 7 8))))
+  ;; Float argument rounded to f32 when it lies in the range of its kind, else nil. Kind 1 allows any finite value.
+  (def- qs-float ((kind any) (s any)) -> any
+    (let ((v (parse-f64-strict s)))
+      (if (or (null v) (not (f32-finite? v))) nil
+        (let ((f (f32-round v)))
+          (if (and (not (= kind 1))
+                   (or (< f 0.0) (and (> kind 2) (> f (nth-or (list 2.0 1.0 10.0) (- kind 3) 0.0))))) nil f)))))
+  ;; Parses, plans and runs one kernel verb.
+  (def- (qs-exec rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (args any) (row any)) -> any !e
+    (let* ((ns (a row 1)) (ni (a row 2)) (kind (a row 3)) (op (a row 5))
+           (s (slots-of st args ns (a row 4))) (p (ints-of args ns ni))
+           (fl (if (= kind 0) 0.0 (qs-float kind (a args (+ ns ni)))))
+           (n-valid (if (= kind 4) (parse-i32 (a args (+ ns ni 1))) 0)))
+      (if (or (null s) (null p) (null fl) (null n-valid))
+        (rterr "ERR_INVALID_ARG" (if (or (= op 7) (= op 9)) (cat verb ": bad args") verb))
+        (let ((plan (cond ((<= op 5) (qs-plan-cal op s p))
+                          ((<= op 9) (qs-plan-hess op s p))
+                          ((<= op 14) (qs-plan-fp4 op s p))
+                          (t (qs-plan-eval op s p n-valid)))))
+          (cond
+            ((eq (car plan) 'plan-err)
+             (rterr "ERR_INVALID_ARG" (cat verb ": invalid args, dtype, alignment, shape, or alias")))
+            ((= op 6)
+             (if (not (ask st 'cublas-gemm-ex-init)) (rterr "ERR_UNSUPPORTED" "QS_HESSIAN_ACCUM requires cuBLAS GemmEx")
+               (drv! st 'hessian-accum (list (dev s 0) (dev s 1) (a p 0) (a p 1) (rt-stream st)) "QS_HESSIAN_ACCUM failed")))
+            ((= op 7) (qs-hessian-inv st s p fl plan))
+            ((= op 9) (qs-gptq st s p plan))
+            (t (qs-submit st op s p fl n-valid plan)))))))
+  ;; Runs one QS verb.
+  (def (qs-dispatch rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let* ((row (verb-row (qs-verbs) verb)) (kind (a row 3))
+           (nargs (+ (a row 1) (a row 2) (cond ((= kind 0) 0) ((= kind 4) 2) (t 1)))))
+      (cond
+        ((not (cc8? st)) (rterr "ERR_UNSUPPORTED" "QS requires sm_80+ CUDA"))
+        ((not (= (len args) nargs)) (rterr "ERR_PARSE" (cat verb " expects " (str nargs) " args")))
+        ((= (a row 5) 0)
+         (let ((e (qs-ensure st))) (if (err-p e) e (let () (ask st 'cublas-init) (cons 'ok "ready")))))
+        (t (qs-exec st verb args row)))))
+
+  ;; ---- NVFP4 and Gemma-4 ----
+
+  ;; NVFP4 fit check: natural element alignment plus the kernel's extra demand.
+  (def- nfit ((s any) (i any) (dt any) (need any) (al any)) -> any
+    (and (qfit s i dt need al) (aligned? (dev s i) (dtype-size dt))))
+
+  ;; NVFP4 and G4 kernel entries, matching emit_nvfp4.
+  (def nv-kernel-names () -> any
+    (list "nvfp4_dequant_bf16" "nvfp4_gemv_m1_bf16" "nvfp4_gemv_m4_bf16" "nvfp4_gemv_m8_bf16"
+          "nvfp4_gemm_m16_bf16" "nvfp4_gemm_m32_bf16" "nvfp4_gemm_m64_bf16"
+          "nvfp4_gemm_m16_bn8_bf16" "nvfp4_gemm_m32_bn8_bf16" "nvfp4_gemm_m64_bn8_bf16"
+          "nvfp4_gemv_m1_gu_geglu_bf16" "nvfp4_gemv_m4_gu_geglu_bf16"
+          "nvfp4_gu_geglu_m16_bf16" "nvfp4_gu_geglu_m32_bf16" "nvfp4_gu_geglu_m64_bf16"
+          "nvfp4_gemm_splitk_m16_bf16" "nvfp4_gemm_splitk_m32_bf16" "nvfp4_gemm_splitk_m64_bf16"
+          "nvfp4_splitk_reduce_bf16" "g4_embed_scale_bf16" "g4_rmsnorm_bf16"
+          "g4_post_norm_res_bf16" "g4_post_norm_res_rmsnorm_bf16" "g4_geglu_bf16"
+          "g4_softcap_bf16_to_f32" "g4_softcap_f32" "g4_softcap_bf16"
+          "g4_qk_norm_rope_kv_d256_bf16" "g4_qk_norm_rope_kv_d512_bf16"
+          "g4_qk_norm_rope_kv_d256_fp8" "g4_qk_norm_rope_kv_d512_fp8"
+          "g4_attn_prefill_d256_bf16" "g4_attn_prefill_d512_bf16"
+          "g4_attn_prefill_d256_fp8" "g4_attn_prefill_d512_fp8"
+          "g4_attn_decode_d256_bf16" "g4_attn_decode_d512_bf16"
+          "g4_attn_decode_d256_fp8" "g4_attn_decode_d512_fp8" "g4_attn_decode_reduce"
+          "g4_step_inc_i32" "g4_argmax_bf16" "g4_argmax_f32" "g4_kv_copy_ring"
+          "g4_slice_last_bf16" "g4_bf16_gemv_m1"))
+  ;; NVFP4/G4 verbs with wire arity, in dispatch order.
+  (def- nv-verbs () -> any
+    (list (list "NVFP4_PREPARE" 0) (list "NVFP4_DEQUANT_BF16" 6) (list "NVFP4_GEMV_BF16" 9)
+          (list "NVFP4_GEMM_BF16" 9) (list "G4_EMBED_SCALE" 6) (list "G4_RMSNORM" 6)
+          (list "G4_POST_NORM_RES" 8) (list "G4_GEGLU" 5) (list "G4_SOFTCAP" 5)
+          (list "G4_ROPE_TABLE" 6) (list "G4_QK_NORM_ROPE_KV" 21) (list "G4_ATTN_PREFILL" 13)
+          (list "G4_ATTN_DECODE" 16) (list "G4_STEP_INC" 2) (list "G4_ARGMAX" 4)
+          (list "G4_KV_COPY_RING" 8) (list "G4_SLICE_LAST_BF16" 5)
+          (list "NVFP4_GATE_UP_GEGLU_BF16" 11) (list "NVFP4_GEMM_SPLITK_BF16" 11)
+          (list "G4_POST_NORM_RES_RMSNORM" 10) (list "NVFP4_DEQ_ASYNC" 7)
+          (list "NVFP4_DEQ_WAIT" 1) (list "NVFP4_DEQ_MARK" 1) (list "NVFP4_DEQ_SYNC" 0)
+          (list "G4_BF16_GEMV_M1" 5)))
+  ;; Verb names this family owns.
+  (def nv-verb-names () -> any (verb-names (nv-verbs)))
+  ;; Plan: kernel, grid, block, shared memory, second launch, aux words.
+  (def- nplan ((fn any) (gx any) (gy any) (gz any) (bx any) (smem any) (fn2 any) (gx2 any)
+               (bx2 any) (a0 any) (a1 any)) -> any
+    (list 'nv fn gx gy gz bx smem fn2 gx2 bx2 a0 a1))
+  ;; Single-launch plan.
+  (def- np ((fn any) (gx any) (gy any) (bx any)) -> any (nplan fn gx gy 1 bx 0 -1 0 0 0 0))
+  ;; Single-launch plan with one aux word.
+  (def- npa ((fn any) (gx any) (gy any) (bx any) (a0 any)) -> any
+    (nplan fn gx gy 1 bx 0 -1 0 0 a0 0))
+
+  ;; NVFP4 dequant planner.
+  (def- nv-plan-dequant ((s any) (p any)) -> any
+    (let ((n (a p 0)) (k (a p 1)))
+      (if (or (< n 1) (< k 16) (not (= (u64-and k 15) 0)) (not (nfit s 0 9 (* n (/ k 2)) 8))
+              (not (nfit s 1 9 (* n (/ k 16)) 1)) (not (nfit s 2 0 1 4))
+              (not (nfit s 3 8 (* n k) 16)) (qov-range s 3 0 3 -1)
+              (> (/ (+ (* n (/ k 16)) 255) 256) (grid-x-max))) (pe 1)
+        (np 0 (/ (+ (* n (/ k 16)) 255) 256) 1 256))))
+  ;; NVFP4 matmul planner; gemm? separates GEMM (M to 64) from GEMV (M to 8).
+  (def- nv-plan-matmul ((s any) (p any) (gemm any)) -> any
+    (catch-return
+      (let ((m (a p 0))
+            (n (a p 1))
+            (k (a p 2)))
+        (if (or (< m 1) (> m (if gemm 64 8)) (< n 1) (< k 16) (not (= (u64-and k 15) 0))
+                (and (> m 8) (or (not (= (u64-and k 63) 0)) (not (= (u64-and n 7) 0)))))
+          (return-val (pe 1)) nil)
+        (if (or (not (nfit s 0 8 (* m k) 16)) (not (nfit s 1 9 (* n (/ k 2)) 8))
+                (not (nfit s 2 9 (* n (/ k 16)) (if (> m 8) 4 1))) (not (nfit s 3 0 1 4))
+                (not (nfit s 5 8 (* m n) 2)) (and (present? s 4) (not (nfit s 4 8 (* m n) 2)))
+                (qov-range s 5 0 4 -1) (and (present? s 4) (not (same? s 4 5)) (overlap-pair? s 5 4)))
+          (return-val (pe 1)) nil)
+        (if (= m 1) (return-val (npa 1 (/ (+ n 3) 4) 1 128 1)) nil)
+        (if (<= m 4) (return-val (np 2 (/ (+ n 3) 4) 1 128)) nil)
+        (if (and (<= m 8) (or (not gemm) (not (= (u64-and k 63) 0))
+                              (not (= (u64-and n 7) 0)) (not (= (u64-and (dev s 2) 3) 0))))
+          (return-val (np 3 (/ (+ n 3) 4) 1 128)) nil)
+        (let* ((bn8 (and (< n 10240) (>= k 1024) (= (u64-and k 255) 0)))
+               (bm
+                 (cond
+                   ((<= m 16) 16)
+                   ((<= m 32) 32)
+                   (t 64))))
+          (np (if bn8 (if (<= m 16) 7 (if (<= m 32) 8 9)) (if (<= m 16) 4 (if (<= m 32) 5 6)))
+              (if bn8 (/ (+ n 7) 8) (/ (+ n 31) 32)) (/ (+ m (- bm 1)) bm) 128)))))
+  ;; Gate/up GEGLU planner.
+  (def- nv-plan-gate ((s any) (p any)) -> any
+    (catch-return
+      (let ((m (a p 0))
+            (n (a p 1))
+            (k (a p 2)))
+        (if (or (< m 1) (> m 64) (< n 1) (< k 16) (not (= (u64-and k 15) 0))
+                (and (> m 4) (or (not (= (u64-and k 63) 0)) (not (= (u64-and n 7) 0)))))
+          (return-val (pe 1)) nil)
+        (let ((wal (if (> m 4) 16 8))
+              (sal (if (> m 4) 4 1)))
+          (if (or (not (nfit s 0 8 (* m k) 16)) (not (nfit s 1 9 (* n (/ k 2)) wal))
+                  (not (nfit s 2 9 (* n (/ k 16)) sal)) (not (nfit s 3 0 1 4))
+                  (not (nfit s 4 9 (* n (/ k 2)) wal)) (not (nfit s 5 9 (* n (/ k 16)) sal))
+                  (not (nfit s 6 0 1 4)) (not (nfit s 7 8 (* m n) (if (> m 4) 4 2)))
+                  (qov-range s 7 0 7 -1)) (return-val (pe 1)) nil)
+          (cond
+            ((= m 1) (np 10 (/ (+ n 7) 8) 1 128))
+            ((<= m 4) (np 11 (/ (+ n 3) 4) 1 128))
+            (t
+             (let ((bm
+                     (cond
+                       ((<= m 16) 16)
+                       ((<= m 32) 32)
+                       (t 64))))
+               (np (if (<= m 16) 12 (if (<= m 32) 13 14))
+                   (/ (+ n 31) 32) (/ (+ m (- bm 1)) bm) 128))))))))
+  ;; Split-K GEMM planner with its reduce.
+  (def- nv-plan-splitk ((s any) (p any)) -> any
+    (catch-return
+      (let* ((m (a p 0))
+             (n (a p 1))
+             (k (a p 2))
+             (sp0 (a p 3))
+             (sp (if (> sp0 (/ (+ k 127) 128)) (/ (+ k 127) 128) sp0)))
+        (if (or (< m 1) (> m 64) (< n 8) (not (= (u64-and n 7) 0)) (< k 64)
+                (not (= (u64-and k 63) 0)) (< sp0 1) (> sp0 32)) (return-val (pe 1)) nil)
+        (if (or (not (nfit s 0 8 (* m k) 16)) (not (nfit s 1 9 (* n (/ k 2)) 16))
+                (not (nfit s 2 9 (* n (/ k 16)) 4)) (not (nfit s 3 0 1 4))
+                (not (nfit s 5 0 (* sp m n) 4)) (not (nfit s 6 8 (* m n) 4))
+                (and (present? s 4) (not (nfit s 4 8 (* m n) 4)))
+                (qov-range s 5 0 7 -1) (qov-range s 6 0 4 -1)
+                (and (present? s 4) (not (same? s 4 6)) (overlap-pair? s 6 4))) (return-val (pe 1)) nil)
+        (let ((bm
+                (cond
+                  ((<= m 16) 16)
+                  ((<= m 32) 32)
+                  (t 64))))
+          (nplan (if (<= m 16) 15 (if (<= m 32) 16 17)) (/ (+ n 63) 64)
+                 (/ (+ m (- bm 1)) bm) sp 256 0 18 (/ (+ (/ (+ (* m n) 1) 2) 255) 256)
+                 256 sp (* m n))))))
+  ;; G4 elementwise and norm planners by op.
+  (def- nv-plan-g4 ((op any) (s any) (p any)) -> any
+    (catch-return
+      (let ((d0 (a p 0)) (d1 (if (> (len p) 1) (a p 1) 0)) (d2 (if (> (len p) 2) (a p 2) 0)))
+        (cond
+          ((= op 3)
+           (if (or (< d0 1) (> d0 65535) (< d1 1) (not (nfit s 0 2 d0 4))
+                   (null (a s 1)) (not (= (dt-of s 1) 8)) (< (num s 1) d1)
+                   (not (= (int-mod (num s 1) d1) 0)) (> (/ (num s 1) d1) 2147483647)
+                   (not (= (u64-and (dev s 1) 1) 0))
+                   (not (nfit s 2 8 (* d0 d1) 2)) (qov-range s 2 0 2 -1)
+                   (and (= (u64-and d1 7) 0)
+                        (not (= (u64-and (u64-or (dev s 1) (dev s 2)) 15) 0)))) (pe 1)
+             (npa 19 (/ (+ (/ (+ d1 7) 8) 255) 256) d0 256 (/ (num s 1) d1))))
+          ((or (= op 4) (= op 5) (= op 18)) (nv-plan-norms op s d0 d1))
+          ((= op 8)
+           (if (or (< d0 1) (> d0 262144) (< d1 2) (not (= (u64-and d1 1) 0)) (> d1 2048)
+                   (not (nfit s 0 8 (* d0 d1) 2)) (not (nfit s 1 8 (* d0 d1) 2)) (overlap-pair? s 0 1))
+             (pe 1) (npa -1 0 0 0 (* d0 d1))))
+          ((= op 6)
+           (let* ((n (* d0 d1)) (por (u64-or (u64-or (dev s 0) (dev s 1)) (dev s 2)))
+                  (vn (if (and (= (u64-and n 7) 0) (= (u64-and por 15) 0)) (/ n 8) (/ (+ n 1) 2))))
+             (if (or (< d0 1) (< d1 1) (not (nfit s 0 8 n 2)) (not (nfit s 1 8 n 2))
+                     (not (nfit s 2 8 n 2)) (and (not (same? s 2 0)) (overlap-pair? s 2 0))
+                     (and (not (same? s 2 1)) (overlap-pair? s 2 1))
+                     (and (>= n 2) (not (= (u64-and por 3) 0))) (> (/ (+ vn 255) 256) (grid-x-max)))
+               (pe 1) (npa 23 (/ (+ vn 255) 256) 1 256 n))))
+          ((= op 7)
+           (let ((n (* d0 d1)) (ldt (dt-of s 0)) (odt (dt-of s 1)))
+             (if (or (< d0 1) (< d1 1) (and (not (= ldt 8)) (not (= ldt 0)))
+                     (and (not (= odt 8)) (not (= odt 0))) (and (= ldt 0) (= odt 8))
+                     (not (nfit s 0 ldt n 1)) (not (nfit s 1 odt n 1))
+                     (and (not (same? s 1 0)) (overlap-pair? s 1 0))) (pe 1)
+               (npa (if (= ldt 0) 25 (if (= odt 0) 24 26)) (/ (+ n 255) 256) 1 256 n))))
+          ((= op 12)
+           (if (or (< d0 1) (not (nfit s 0 2 d0 4))) (pe 1) (np 40 (/ (+ d0 63) 64) 1 64)))
+          ((= op 13)
+           (let ((ldt (dt-of s 0)))
+             (if (or (< d0 1) (< d1 1) (and (not (= ldt 8)) (not (= ldt 0)))
+                     (not (nfit s 0 ldt (* d0 d1) 1)) (not (nfit s 1 2 d0 4)) (overlap-pair? s 0 1))
+               (pe 1) (np (if (= ldt 8) 41 42) d0 1 256))))
+          ((= op 15)
+           (if (or (< d0 1) (< d1 1) (< d2 1) (not (nfit s 0 8 (* d0 d1 d2) 2))
+                   (not (nfit s 1 8 (* d0 d2) 2)) (overlap-pair? s 0 1)) (pe 1)
+             (np 44 (/ (+ (* d0 d2) 255) 256) 1 256)))
+          ((= op 19)
+           (if (or (< d0 1) (< d1 8) (not (= (u64-and d1 7) 0)) (not (nfit s 0 8 d1 16))
+                   (not (nfit s 1 8 (* d0 d1) 16)) (not (nfit s 2 8 d0 2))
+                   (qov-range s 2 0 2 -1)) (pe 1) (np 45 (/ (+ d0 3) 4) 1 128)))
+          (t (nv-plan-ring s p))))))
+  ;; Norm planners shared by three G4 verbs.
+  (def- nv-plan-norms ((op any) (s any) (m any) (d any)) -> any
+    (let ((md (* m d)))
+      (cond
+        ((or (< m 1) (< d 1)) (pe 1))
+        ((= op 4)
+         (if (or (not (nfit s 0 8 md 2)) (not (nfit s 2 8 md 2))
+                 (and (present? s 1) (not (nfit s 1 8 d 2)))
+                 (and (not (same? s 2 0)) (overlap-pair? s 2 0)) (and (present? s 1) (overlap-pair? s 2 1)))
+           (pe 1) (np 20 m 1 256)))
+        ((= op 5)
+         (if (or (not (nfit s 0 8 md 2)) (not (nfit s 1 8 d 2)) (not (nfit s 2 8 md 2))
+                 (not (nfit s 4 8 md 2)) (and (present? s 3) (not (nfit s 3 8 1 2)))
+                 (overlap-pair? s 4 0) (overlap-pair? s 4 1) (and (not (same? s 2 4)) (overlap-pair? s 4 2))
+                 (and (present? s 3) (overlap-pair? s 4 3))) (pe 1) (np 21 m 1 256)))
+        (t
+         (if (or (not (nfit s 0 8 md 2)) (not (nfit s 1 8 d 2)) (not (nfit s 2 8 md 2))
+                 (not (nfit s 4 8 d 2)) (not (nfit s 5 8 md 2)) (not (nfit s 6 8 md 2))
+                 (and (present? s 3) (not (nfit s 3 8 1 2))) (overlap-pair? s 5 6)
+                 (qov-range s 5 0 5 (if (same? s 2 5) 2 -1)) (qov-range s 6 0 5 -1))
+           (pe 1) (np 22 m 1 256))))))
+  ;; Ring KV copy planner.
+  (def- nv-plan-ring ((s any) (p any)) -> any
+    (let* ((b (a p 0)) (h (a p 1)) (sq (a p 2)) (kc (a p 3)) (dim (a p 4)) (fp8 (a p 5))
+           (dt (if (= fp8 1) 9 8)) (eb (if (= fp8 1) 1 2)) (nc (if (< sq kc) sq kc))
+           (words (/ (* b h nc dim eb) 4)))
+      (if (or (< b 1) (< h 1) (< sq 1) (< kc 1) (and (not (= dim 256)) (not (= dim 512)))
+              (and (not (= fp8 0)) (not (= fp8 1)))
+              (not (nfit s 0 dt (* b h sq dim) 4)) (not (nfit s 1 dt (* b h kc dim) 4))
+              (overlap-pair? s 0 1)) (pe 1)
+        (npa 43 (/ (+ words 255) 256) 1 256 eb))))
+  ;; QK norm, rope and KV write planner.
+  (def- nv-plan-qk ((s any) (p any)) -> any
+    (catch-return
+      (let ((b (a p 0)) (sq (a p 1)) (hq (a p 2)) (hkv (a p 3)) (dim (a p 4)) (qo (a p 5))
+            (ko (a p 6)) (vo (a p 7)) (qs (a p 8)) (kc (a p 9)) (fp8 (a p 10)))
+        (if (or (< b 1) (< sq 1) (< hq 1) (< hkv 1) (not (= (int-mod hq hkv) 0))
+                (and (not (= dim 256)) (not (= dim 512))) (< qo 0) (< ko 0) (< vo 0) (< kc 1)
+                (and (not (= fp8 0)) (not (= fp8 1))) (< qs dim)) (return-val (pe 1)) nil)
+        (if (or (> (+ qo (* hq dim)) qs) (> (+ ko (* hkv dim)) qs) (> (+ vo (* hkv dim)) qs)
+                (not (nfit s 0 8 (* b sq qs) 2)) (not (nfit s 1 8 (* b sq hq dim) 2))
+                (not (nfit s 2 8 dim 2)) (not (nfit s 3 8 dim 2)) (not (nfit s 4 8 dim 2))
+                (not (nfit s 5 8 dim 2)) (not (= (num s 4) (num s 5)))
+                (not (= (int-mod (num s 4) dim) 0))
+                (not (nfit s 6 (if (= fp8 1) 9 8) (* b hkv kc dim) 1))
+                (not (nfit s 7 (if (= fp8 1) 9 8) (* b hkv kc dim) 1))
+                (and (present? s 8) (not (nfit s 8 2 b 4)))
+                (qov-range s 1 0 9 -1) (qov-range s 6 0 9 -1) (qov-range s 7 0 9 -1)
+                (> (* b sq) (grid-x-max)) (> (+ hq hkv) 65535)) (return-val (pe 1)) nil)
+        (npa (if (= dim 256) (if (= fp8 1) 29 27) (if (= fp8 1) 30 28))
+             (* b sq) (+ hq hkv) 32 (/ (num s 4) dim)))))
+  ;; Prefill and decode attention planners.
+  (def- nv-plan-attn ((op any) (s any) (p any)) -> any
+    (if (= op 10)
+      (let* ((b (a p 0)) (sq (a p 1)) (hq (a p 2)) (hkv (a p 3)) (dim (a p 4)) (kc (a p 5))
+             (win (a p 6)) (fp8 (a p 7)) (dt (if (= fp8 1) 9 8)))
+        (if (or (< b 1) (< sq 1) (< hq 1) (< hkv 1) (not (= (int-mod hq hkv) 0))
+                (and (not (= dim 256)) (not (= dim 512))) (< kc sq) (< win 0)
+                (and (not (= fp8 0)) (not (= fp8 1))) (> (* b hq) 65535)
+                (not (nfit s 0 8 (* b sq hq dim) 16)) (not (nfit s 3 8 (* b sq hq dim) 16))
+                (not (nfit s 1 dt (* b hkv kc dim) (if (= fp8 1) 1 16)))
+                (not (nfit s 2 dt (* b hkv kc dim) (if (= fp8 1) 1 16)))
+                (qov-range s 3 0 3 -1)) (pe 1)
+          (let ((bm (if (= fp8 0) (if (= dim 256) 64 32) 16)))
+            (nplan (if (= dim 256) (if (= fp8 1) 33 31) (if (= fp8 1) 34 32))
+                   (/ (+ sq (- bm 1)) bm) (* b hq) 1 128
+                   (if (= fp8 0) (if (= dim 256) 50688 74752) 0) -1 0 0 0 0))))
+      (let* ((b (a p 0)) (hq (a p 1)) (hkv (a p 2)) (dim (a p 3)) (kc (a p 4)) (win (a p 5))
+             (fp8 (a p 6)) (sp (a p 7)) (dt (if (= fp8 1) 9 8)))
+        (if (or (< b 1) (< hq 1) (< hkv 1) (not (= (int-mod hq hkv) 0))
+                (and (not (= dim 256)) (not (= dim 512))) (< kc 1) (< win 0)
+                (and (not (= fp8 0)) (not (= fp8 1))) (< sp 1) (> sp 256) (> (/ hq hkv) 8)
+                (not (nfit s 0 8 (* b hq dim) 16)) (not (nfit s 6 8 (* b hq dim) 16))
+                (not (nfit s 1 dt (* b hkv kc dim) (if (= fp8 1) 4 16)))
+                (not (nfit s 2 dt (* b hkv kc dim) (if (= fp8 1) 4 16)))
+                (not (nfit s 3 2 b 4)) (qov-range s 6 0 4 -1)
+                (and (> sp 1) (or (not (nfit s 4 0 (* b hq sp dim) 4))
+                                  (not (nfit s 5 0 (* b hq sp 2) 4))
+                                  (qov-range s 4 0 7 -1) (qov-range s 5 0 7 -1)))) (pe 1)
+          (nplan (if (= dim 256) (if (= fp8 1) 37 35) (if (= fp8 1) 38 36))
+                 (* b hkv) sp 1 (* (/ hq hkv) 32) 0 (if (> sp 1) 39 -1)
+                 (if (> sp 1) (* b hq) 0) (if (> sp 1) 256 0) 0 0)))))
+
+  ;; Loads the NVFP4 module. The FlashAttention-2 prefill kernels need their dynamic shared memory allowed first, so a
+  ;; refused limit fails the load and leaves the module unready. The carveout is only a preference. No attribute changes during a
+  ;; capture, not even during one that the caller started.
+  (def- (nv-ensure rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (if (not (null (sub-get st "nvfp4"))) (okay)
+      (let ((busy (capture-err st (rterr "ERR_CAPTURE" "NVFP4 module is cold; call NVFP4_PREPARE before CUDA Graph capture"))))
+        (if (not (null busy)) busy (nv-load st)))))
+  ;; Resolves the NVFP4 kernels and sets their attributes.
+  (def- (nv-load rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (let* ((r (resolve-all st "nvfp4" (nv-kernel-names))) (r1 (if (err-p r) r (nv-smem st "g4_attn_prefill_d256_bf16" 50688)))
+           (r2 (if (err-p r1) r1 (nv-smem st "g4_attn_prefill_d512_bf16" 74752))))
+      (if (err-p r2) r2
+        (let ()
+          (drv st 'func-attr (list "nvfp4" "g4_attn_prefill_d256_bf16" "carveout" 100))
+          (drv st 'func-attr (list "nvfp4" "g4_attn_prefill_d512_bf16" "carveout" 100))
+          (sub-put! st "nvfp4" t)
+          (settled st (okay))))))
+  ;; Allows a kernel its dynamic shared memory.
+  (def- (nv-smem rt !e :where (QuantDriver rt !e)) ((st rt) (name any) (bytes any)) -> any !e
+    (drv! st 'func-attr (list "nvfp4" name "max-dynamic-shared" bytes) "NVFP4 FA2 cuFuncSetAttribute failed"))
+  ;; Creates the stream or event behind key once.
+  (def- (nv-object rt !e :where (QuantDriver rt !e)) ((st rt) (key any) (op any) (flags any) (msg any)) -> any !e
+    (let ((cur (sub-get st key)))
+      (if (not (null cur)) (cons 'ok cur)
+        (let ((r (service st op (list flags))))
+          (if (and (ok-p r) (u64? (cdr r)) (> (cdr r) 0))
+            (let () (sub-put! st key (cdr r)) r)
+            (rterr "ERR_CUDA" msg))))))
+  ;; Key of the event or flag what in double-buffer slot 0 or 1.
+  (def- nv-key ((what any) (slot any)) -> any (cat "nv-" what "-" (str slot)))
+  ;; Creates the auxiliary stream and the six events of the double buffer, outside any capture.
+  (def- (nv-aux rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (if (not (null (sub-get st "nv-aux-ready"))) (okay)
+      (let* ((busy (capture-err st (rterr "ERR_CAPTURE" "NVFP4 aux stream is cold; call NVFP4_PREPARE before capture")))
+             (r (if (not (null busy)) busy (nv-object st "nv-stream" 'stream-create 1 "NVFP4 aux cuStreamCreate failed")))
+             (r0 (if (err-p r) r (nv-events st 0))) (r1 (if (err-p r0) r0 (nv-events st 1))))
+        (if (err-p r1) r1 (let () (sub-put! st "nv-aux-ready" t) (okay))))))
+  ;; Creates the three events of one slot.
+  (def- (nv-events rt !e :where (QuantDriver rt !e)) ((st rt) (slot any)) -> any !e
+    (let* ((r1 (nv-object st (nv-key "deq" slot) 'event-create 2 "NVFP4 cuEventCreate deq failed"))
+           (r2 (if (err-p r1) r1 (nv-object st (nv-key "gemm" slot) 'event-create 2 "NVFP4 cuEventCreate gemm failed"))))
+      (if (err-p r2) r2
+        (nv-object st (nv-key "main" slot) 'event-create 2 "NVFP4 cuEventCreate main_ready failed"))))
+  ;; One NVFP4 launch by kernel index.
+  (def- (nv-launch1 rt !e :where (QuantDriver rt !e)) ((st rt) (fn any) (gx any) (gy any) (gz any) (bx any) (smem any) (stream any) (params any)) -> any !e
+    (launch! st "nvfp4" (launch (a (nv-kernel-names) fn) (list gx gy gz) (list bx 1 1) smem params) stream
+             (cat "NVFP4 kernel " (str fn) " launch failed: ") ""))
+  ;; Launch from a plan.
+  (def- (nv-launch-plan rt !e :where (QuantDriver rt !e)) ((st rt) (pl any) (stream any) (params any)) -> any !e
+    (nv-launch1 st (a pl 1) (a pl 2) (a pl 3) (a pl 4) (a pl 5) (a pl 6) stream params))
+  ;; u32 parameters from selected integers.
+  (def- u32s ((p any) (idxs any)) -> any
+    (if (null idxs) nil (cons (u32-w (a p (car idxs))) (u32s p (cdr idxs)))))
+
+  ;; bf16 bits of every cos and sin row, mirrored from half width to full width, as (cos sin) lists in position order.
+  (def- rope-rows ((pos any) (mpn any) (inv any) (cs any) (ss any)) -> any
+    (if (= pos mpn) (list (reverse cs) (reverse ss))
+      (let* ((r1 (rope-row inv pos cs ss)) (r2 (rope-row inv pos (car r1) (a r1 1))))
+        (rope-rows (+ pos 1) mpn inv (car r2) (a r2 1)))))
+  ;; One half-width rope row in front of the reversed lists. The C runtime also rounds to f32 before bf16.
+  (def- rope-row ((inv any) (pos any) (cs any) (ss any)) -> any
+    (if (null inv) (list cs ss)
+      (let ((ang (* (f64 pos) (car inv))))
+        (rope-row (cdr inv) pos (cons (f32->bf16-bits (f64->f32-bits (mp/cos ang))) cs)
+                  (cons (f32->bf16-bits (f64->f32-bits (mp/sin ang))) ss)))))
+  ;; Inverse frequencies, zero past the partial-rotary cut.
+  (def- rope-inv ((i any) (half any) (angles any) (theta any) (dim any) (acc any)) -> any
+    (if (= i half) (reverse acc)
+      (rope-inv (+ i 1) half angles theta dim
+                (cons (if (< i angles) (/ 1.0 (mp/pow theta (/ (* 2.0 (f64 i)) (f64 dim)))) 0.0) acc))))
+  ;; Both rope tables. Only the first partial * dim / 2 frequencies rotate.
+  (def- rope-table ((mpn any) (dim any) (theta any) (partial any)) -> any
+    (let* ((half (/ dim 2)) (angles (f64->int (f64-trunc (* partial (f64 dim) 0.5)))))
+      (rope-rows 0 mpn (rope-inv 0 half (if (> angles half) half angles) theta dim nil) nil nil)))
+  ;; G4_ROPE_TABLE cos sin max_pos head_dim theta partial: built on the host, then uploaded.
+  (def- (nv-rope-table rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (if (rt-capturing? st) (rterr "ERR_CAPTURE" "G4_ROPE_TABLE is synchronous")
+      (let ((s (slots-of st args 2 0)) (p (ints-of args 2 2)) (theta (parse-f64-strict (a args 4)))
+            (partial (parse-f64-strict (a args 5))))
+        (cond
+          ((or (null s) (null p) (null theta) (null partial) (not (> theta 0.0)) (not (> partial 0.0)) (> partial 1.0))
+           (rterr "ERR_INVALID_ARG" "G4_ROPE_TABLE expects cos sin max_pos head_dim theta partial"))
+          ((eq (car (nv-plan-g4 8 s p)) 'plan-err)
+           (rterr "ERR_INVALID_ARG" "G4_ROPE_TABLE: invalid args, dtype, size, alignment or alias"))
+          (t (let* ((rows (rope-table (a p 0) (a p 1) theta partial))
+                    (r1 (drv st 'htod-u16 (list (dev s 0) (a rows 0) (rt-stream st))))
+                    (r2 (if (cu-bad? r1) r1 (drv st 'htod-u16 (list (dev s 1) (a rows 1) (rt-stream st))))))
+               (if (cu-bad? r2) (rterr "ERR_CUDA" (cat "G4_ROPE_TABLE HtoD copy failed: " (str r2))) (okay))))))))
+
+  ;; Parses and plans one NVFP4 verb; returns (ok (slots ints plan)) or an error.
+  (def- (nv-prep rt !e :where (QuantDriver rt !e)) ((st rt) (op any) (args any) (ns any) (opt any) (ni any) (tag any) (gemm any)) -> any !e
+    (let* ((s (slots-of st args ns opt)) (p (ints-of args ns ni)))
+      (if (or (null s) (null p)) (rterr "ERR_INVALID_ARG" (if (= op 2) tag (cat tag ": invalid arguments")))
+        (let ((pl (cond ((= op 1) (nv-plan-dequant s p))
+                        ((= op 2) (nv-plan-matmul s p gemm))
+                        ((= op 9) (nv-plan-qk s p))
+                        ((or (= op 10) (= op 11)) (nv-plan-attn op s p))
+                        ((= op 16) (nv-plan-gate s p))
+                        ((= op 17) (nv-plan-splitk s p))
+                        (t (nv-plan-g4 op s p)))))
+          (if (eq (car pl) 'plan-err)
+            (rterr "ERR_INVALID_ARG" (cat tag ": invalid args, dtype, size, alignment or alias"))
+            (let ((e (nv-ensure st)))
+              (if (err-p e) e (cons 'ok (list s p pl)))))))))
+  ;; Float argument with the C positivity gate.
+  (def- nv-float ((args any) (i any) (pos any) (msg any)) -> any
+    (let ((v (parse-f64-strict (a args i))))
+      (if (or (null v) (not (f32-finite? v)) (and pos (not (f32-pos? v))))
+        (rterr "ERR_INVALID_ARG" msg) (cons 'ok v))))
+
+  ;; Simple NVFP4/G4 verbs driven by one table row.
+  (def- (nv-simple rt !e :where (QuantDriver rt !e)) ((st rt) (args any) (spec any)) -> any !e
+    (let* ((op (a spec 0)) (fidx (a spec 5))
+           (fl (if (< fidx 0) (cons 'ok 0.0) (nv-float args fidx (a spec 6) (a spec 7))))
+           (r (if (err-p fl) fl (nv-prep st op args (a spec 1) (a spec 2) (a spec 3) (a spec 4) nil))))
+      (if (err-p r) r
+        (let ((s (a (cdr r) 0)) (p (a (cdr r) 1)) (pl (a (cdr r) 2)))
+          (nv-launch-plan st pl (rt-stream st) (nv-params op s p pl (cdr fl)))))))
+  ;; PTX parameters for the simple verbs.
+  (def- nv-params ((op any) (s any) (p any) (pl any) (fl any)) -> any
+    (cond
+      ((= op 1) (append (ptrs-of s 4) (u32s p (list 0 1))))
+      ((= op 3) (append (ptrs-of s 3) (append (u32s p (list 0 1)) (list (u32-w (a pl 10)) (f32-w fl)))))
+      ((= op 4) (append (ptrs-of s 3) (append (u32s p (list 0 1)) (list (f32-w fl)))))
+      ((= op 5) (append (ptrs-of s 5) (append (u32s p (list 0 1)) (list (f32-w fl)))))
+      ((= op 18) (append (ptrs-of s 7) (append (u32s p (list 0 1)) (list (f32-w fl)))))
+      ((= op 6) (append (ptrs-of s 3) (list (u64-w (a pl 10)))))
+      ((= op 7) (append (ptrs-of s 2) (list (u64-w (a pl 10)) (f32-w fl))))
+      ((= op 9) (append (ptrs-of s 9)
+                        (append (u32s p (list 0 1 2 3 5 6 7 8 9))
+                                (list (u32-w (a pl 10)) (f32-w fl)))))
+      ((= op 10) (append (ptrs-of s 4) (append (u32s p (list 0 1 2 3 5 6)) (list (f32-w fl)))))
+      ((= op 12) (append (ptrs-of s 1) (u32s p (list 0))))
+      ((= op 13) (append (ptrs-of s 2) (u32s p (list 0 1))))
+      ((= op 14) (append (ptrs-of s 2) (append (u32s p (list 0 1 2 3 4)) (list (u32-w (a pl 10))))))
+      ((= op 15) (append (ptrs-of s 2) (u32s p (list 0 1 2))))
+      ((= op 16) (append (ptrs-of s 8) (u32s p (if (= (a p 0) 1) (list 1 2) (list 0 1 2)))))
+      (t (append (ptrs-of s 3) (u32s p (list 0 1))))))
+
+  ;; Orders the auxiliary stream after the work of the main stream and after the last GEMM on this slot.
+  (def- (nv-deq-order rt !e :where (QuantDriver rt !e)) ((st rt) (aux any) (slot any)) -> any !e
+    (let* ((ready (sub-get st (nv-key "main" slot)))
+           (r1 (drv! st 'event-record (list ready (rt-stream st)) "DEQ_ASYNC main sync"))
+           (r2 (if (err-p r1) r1 (drv! st 'stream-wait-event (list aux ready 0) "DEQ_ASYNC main sync"))))
+      (if (or (err-p r2) (null (sub-get st (nv-key "gemm-rec" slot)))) r2
+        (drv! st 'stream-wait-event (list aux (sub-get st (nv-key "gemm" slot)) 0) "DEQ_ASYNC gemm sync"))))
+  ;; Records the dequantization that runs on the auxiliary stream, so that NVFP4_DEQ_WAIT can wait for it. Work without a record
+  ;; would be lost to every later wait, so a failed record drains the stream here, and a failed drain poisons the session.
+  (def- (nv-deq-record rt !e :where (QuantDriver rt !e)) ((st rt) (aux any) (slot any)) -> any !e
+    (let ((r (drv! st 'event-record (list (sub-get st (nv-key "deq" slot)) aux) "DEQ_ASYNC record")))
+      (cond
+        ((ok-p r) (sub-put! st (nv-key "deq-rec" slot) t))
+        ((cu-bad? (drv st 'stream-sync (list aux))) (ask st 'poison))
+        (t nil))
+      r))
+  ;; NVFP4_DEQ_ASYNC blocks scales gscale out N K slot: dequantizes on the auxiliary stream.
+  (def- (nv-deq-async rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let ((s (slots-of st args 4 0)) (p (ints-of args 4 2)) (slot (parse-i32 (a args 6))))
+      (cond
+        ((rt-capturing? st) (rterr "ERR_CAPTURE" "NVFP4_DEQ_ASYNC outside capture"))
+        ((or (null s) (null p) (null slot) (< slot 0) (> slot 1)) (rterr "ERR_INVALID_ARG" "NVFP4_DEQ_ASYNC: bad args"))
+        (t (let ((pl (nv-plan-dequant s p)))
+             (if (eq (car pl) 'plan-err)
+               (rterr "ERR_INVALID_ARG" "NVFP4_DEQ_ASYNC: invalid args, dtype, size, alignment or alias")
+               (let* ((e (nv-ensure st)) (e2 (if (err-p e) e (nv-aux st))) (aux (sub-get st "nv-stream"))
+                      (r (if (err-p e2) e2 (nv-deq-order st aux slot)))
+                      (r2 (if (err-p r) r (nv-launch-plan st pl aux (nv-params 1 s p pl 0.0)))))
+                 (if (err-p r2) r2 (nv-deq-record st aux slot)))))))))
+  ;; NVFP4_DEQ_WAIT slot: the main stream waits for a dequantization that was recorded.
+  (def- (nv-deq-wait rt !e :where (QuantDriver rt !e)) ((st rt) (slot any)) -> any !e
+    (if (null (sub-get st (nv-key "deq-rec" slot))) (okay)
+      (let ((r (drv st 'stream-wait-event (list (rt-stream st) (sub-get st (nv-key "deq" slot)) 0))))
+        (if (cu-bad? r) (rterr "ERR_CUDA" (cat "DEQ_WAIT failed: " (str r))) (okay)))))
+  ;; NVFP4_DEQ_MARK slot: records that the main stream still reads this slot.
+  (def- (nv-deq-mark rt !e :where (QuantDriver rt !e)) ((st rt) (slot any)) -> any !e
+    (let* ((e (nv-aux st))
+           (r (if (err-p e) e (drv! st 'event-record (list (sub-get st (nv-key "gemm" slot)) (rt-stream st)) "DEQ_MARK record"))))
+      (if (ok-p r) (sub-put! st (nv-key "gemm-rec" slot) t) nil)
+      r))
+  ;; NVFP4_DEQ_WAIT and NVFP4_DEQ_MARK.
+  (def- (nv-deq-slot rt !e :where (QuantDriver rt !e)) ((st rt) (wait any) (args any)) -> any !e
+    (let ((slot (parse-i32 (car args))))
+      (cond
+        ((rt-capturing? st) (rterr "ERR_CAPTURE" "NVFP4_DEQ_WAIT/MARK outside capture"))
+        ((or (null slot) (< slot 0) (> slot 1)) (rterr "ERR_INVALID_ARG" "expects slot(0|1)"))
+        (wait (nv-deq-wait st slot))
+        (t (nv-deq-mark st slot)))))
+  ;; NVFP4_DEQ_SYNC: drains the auxiliary stream and forgets both recorded dequantizations. The first failure ends it and keeps
+  ;; both records, so that a later call waits for them again.
+  (def- (nv-deq-sync rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (let ((aux (sub-get st "nv-stream")))
+      (cond
+        ((rt-capturing? st) (rterr "ERR_CAPTURE" "NVFP4_DEQ_SYNC outside capture"))
+        ((null aux) (okay))
+        (t (let* ((r0 (nv-deq-wait st 0)) (r1 (if (err-p r0) r0 (nv-deq-wait st 1)))
+                  (r (if (err-p r1) r1 (drv! st 'stream-sync (list aux) "DEQ_SYNC failed"))))
+             (if (ok-p r) (let () (sub-put! st (nv-key "deq-rec" 0) nil) (sub-put! st (nv-key "deq-rec" 1) nil)) nil)
+             r)))))
+
+  ;; NVFP4_GEMV_BF16 and NVFP4_GEMM_BF16. One row first tries the cuBLASLt FP4 fast path.
+  (def- (nv-matmul rt !e :where (QuantDriver rt !e)) ((st rt) (args any) (gemm any)) -> any !e
+    (let ((r (nv-prep st 2 args 6 16 3 "NVFP4 matmul" gemm)))
+      (if (err-p r) r
+        (let* ((s (a (cdr r) 0)) (p (a (cdr r) 1)) (pl (a (cdr r) 2)) (one (= (a p 0) 1))
+               (fast (if one
+                       (maybe-service st 'fp4-gemv-m1-fast
+                                 (list (dev s 0) (dev s 1) (dev s 2) (dev s 3) (dev s 4) (dev s 5) (a p 1) (a p 2) (rt-stream st)))
+                       nil)))
+          (cond
+            ((null fast) (nv-launch-plan st pl (rt-stream st) (append (ptrs-of s 6) (u32s p (if one (list 1 2) (list 0 1 2))))))
+            ((err-p fast) fast)
+            (t (okay)))))))
+  ;; Split-K GEMM plus reduce.
+  (def- (nv-splitk rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let ((r (nv-prep st 17 args 7 16 4 "NVFP4_GEMM_SPLITK_BF16" nil)))
+      (if (err-p r) r
+        (let* ((s (a (cdr r) 0)) (p (a (cdr r) 1)) (pl (a (cdr r) 2))
+               (r1 (nv-launch-plan st pl (rt-stream st)
+                     (append (list (ptr-w (a s 0)) (ptr-w (a s 1)) (ptr-w (a s 2))
+                                   (ptr-w (a s 3)) (ptr-w (a s 5)))
+                             (append (u32s p (list 0 1 2)) (list (u32-w (a pl 10))))))))
+          (if (err-p r1) r1
+            (nv-launch1 st (a pl 7) (a pl 8) 1 1 (a pl 9) 0 (rt-stream st)
+                        (list (ptr-w (a s 5)) (ptr-w (a s 4)) (ptr-w (a s 6))
+                              (u64-w (a pl 11)) (u32-w (a pl 10)))))))))
+  ;; Decode attention plus optional split reduce.
+  (def- (nv-decode rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (catch-return
+      (let ((fl (nv-float args 15 nil "G4_ATTN_DECODE: bad scale")))
+        (if (err-p fl) (return-val fl) nil)
+        (let ((r (nv-prep st 11 args 7 48 8 "G4_ATTN_DECODE" nil)))
+          (if (err-p r) (return-val r) nil)
+          (let* ((s (a (cdr r) 0)) (p (a (cdr r) 1)) (pl (a (cdr r) 2))
+                 (r1 (nv-launch-plan st pl (rt-stream st)
+                       (append (ptrs-of s 7)
+                               (append (u32s p (list 0 1 2 4 5 7)) (list (f32-w (cdr fl))))))))
+            (if (or (err-p r1) (< (a pl 7) 0)) r1
+              (nv-launch1 st (a pl 7) (a pl 8) 1 1 (a pl 9) 0 (rt-stream st)
+                          (append (list (ptr-w (a s 4)) (ptr-w (a s 5)) (ptr-w (a s 6)))
+                                  (u32s p (list 0 1 3 7))))))))))
+  ;; Simple verb specs by dispatch index: op, tensors, optional, ints, tag, float index, positive, message.
+  (def- nv-simple-specs () -> any
+    (list nil
+      (list 1 4 0 2 "NVFP4_DEQUANT" -1 nil "") nil nil
+      (list 3 3 0 2 "G4_EMBED_SCALE" 5 nil "G4_EMBED_SCALE: bad scale")
+      (list 4 3 2 2 "G4_RMSNORM" 5 t "G4_RMSNORM: bad eps")
+      (list 5 5 8 2 "G4_POST_NORM_RES" 7 t "G4_POST_NORM_RES: bad eps")
+      (list 6 3 0 2 "G4_GEGLU" -1 nil "")
+      (list 7 2 0 2 "G4_SOFTCAP" 4 t "G4_SOFTCAP: bad cap") nil
+      (list 9 9 256 11 "G4_QK_NORM_ROPE_KV" 20 t "G4_QK_NORM_ROPE_KV: bad eps")
+      (list 10 4 0 8 "G4_ATTN_PREFILL" 12 nil "G4_ATTN_PREFILL: bad scale") nil
+      (list 12 1 0 1 "G4_STEP_INC" -1 nil "") (list 13 2 0 2 "G4_ARGMAX" -1 nil "")
+      (list 14 2 0 6 "G4_KV_COPY_RING" -1 nil "") (list 15 2 0 3 "G4_SLICE_LAST_BF16" -1 nil "")
+      (list 16 8 0 3 "NVFP4_GATE_UP_GEGLU" -1 nil "") nil
+      (list 18 7 8 2 "G4_POST_NORM_RES_RMSNORM" 9 t "G4_POST_NORM_RES_RMSNORM: bad eps")
+      nil nil nil nil (list 19 3 0 2 "G4_BF16_GEMV_M1" -1 nil "")))
+  ;; Position of a verb in the table.
+  (def- verb-index ((xs any) (name any) (i any)) -> any
+    (if (equal (car (car xs)) name) i (verb-index (cdr xs) name (+ i 1))))
+  ;; Runs one NVFP4 or G4 verb.
+  (def (nv-dispatch rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let ((nargs (a (verb-row (nv-verbs) verb) 1)) (vi (verb-index (nv-verbs) verb 0)))
+      (cond
+        ((not (= (len args) nargs)) (rterr "ERR_PARSE" (cat verb " expects " (str nargs) " args")))
+        ((not (cc8? st)) (rterr "ERR_UNSUPPORTED" "NVFP4/G4 requires sm_80+ CUDA"))
+        (t (case vi
+             (0 (let ((e (nv-ensure st))) (if (err-p e) e (nv-aux st))))
+             ((2 3) (nv-matmul st args (= vi 3)))
+             (9 (nv-rope-table st args))
+             (12 (nv-decode st args))
+             (18 (nv-splitk st args))
+             (20 (nv-deq-async st args))
+             ((21 22) (nv-deq-slot st (= vi 21) args))
+             (23 (nv-deq-sync st))
+             (else (nv-simple st args (a (nv-simple-specs) vi)))))))))

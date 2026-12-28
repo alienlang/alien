@@ -1,0 +1,969 @@
+;;; ext/ml/rt_aln/cuda/cuda_quant_awq.aln -- Pure-Alien AWQ and GPTQ verbs of the CUDA quant runtime: repacking into the
+;;; W4 turbo layout, streaming safetensors loads, the asymmetric W4 GEMM and the QK-norm KV writer.
+;;;
+;;; Formats. AWQ: qweight [K, N/8], qzeros [K/128, N/8], scales [K/128, N]. GPTQ: qweight [K/8, N], qzeros [K/g, N/8]
+;;; with an optional +1 bias, scales [K/g, N] and an optional g_idx [K], whose stable sort by group is the permutation.
+;;;
+;;; A safetensors record of the core is the list (rank shape dtype element-size shard begin end data-offset map-length name).
+;;; st-read checks the range against the map and returns i32 or u32 integers, or f64 values for kind f64.
+
+(module cuda_quant_awq
+  (import cuda_quant_core)
+  (import cuda_quant_families)
+  (import str :as s)
+  (export awq-verb-names awq-dispatch awq-kernel-names slot-off range-ov?)
+
+  ;; ---- operands ----
+
+  ;; Token "handle" or "handle+offset" as (tensor offset), nil for a malformed token or 'bad for a stale tensor or an
+  ;; offset past its end. A plain 0 is (nil 0) when zero is allowed.
+  (def (slot-off rt !e :where (QuantDriver rt !e)) ((st rt) (tok any) (allow-zero any)) -> any !e
+    (let* ((n (if (stringp tok) (len tok) 0)) (plus (if (= n 0) -1 (string-find tok "+" 0)))
+           (h (arg-u64 (if (< plus 0) tok (substring tok 0 plus))))
+           (off (if (< plus 0) 0 (arg-u64 (substring tok (+ plus 1) n)))))
+      (cond
+        ((or (null h) (null off) (= plus 0) (>= plus 32)) nil)
+        ((= h 0) (if (and allow-zero (< plus 0)) (list nil 0) 'bad))
+        (t (let ((x (tensor-of st h))) (if (or (null x) (> off (tensorslot-numel x))) 'bad (list x off)))))))
+  ;; True when two (address bytes) ranges intersect. nonexact allows a range that is exactly the other one.
+  (def range-ov? ((x any) (y any) (nonexact any)) -> any
+    (and (not (null x)) (not (null y)) (> (a x 1) 0) (> (a y 1) 0)
+         (< (a x 0) (+ (a y 0) (a y 1))) (< (a y 0) (+ (a x 0) (a x 1)))
+         (not (and nonexact (= (a x 0) (a y 0)) (= (a x 1) (a y 1))))))
+  ;; AWQ/GPTQ kernel entries, matching emit_awq_gptq.
+  (def- awq-kernel-names () -> any
+    (list "awq_repack_qweight" "awq_repack_scales_zeros" "gptq_repack_qweight"
+          "gptq_repack_scales_zeros" "awq_permute_x" "awq_w4_dequant" "awq_x_gsum_bf16"
+          "awq_w4_gemv_m1" "awq_w4_gemm_m16" "awq_w4_gemm_m32" "awq_w4_gemm_m64"
+          "awq_w4_gemm_f32" "awq_qknorm_rope_kv_write_fp8"))
+  ;; Presence, dtype and room.
+  (def- afit ((s any) (i any) (dt any) (need any)) -> any
+    (and (present? s i) (= (dt-of s i) dt) (room? (a s i) 0 need)))
+  ;; Exact numel too.
+  (def- afit-eq ((s any) (i any) (dt any) (need any)) -> any
+    (and (afit s i dt need) (= (num s i) need)))
+  ;; Address range of a whole tensor, or nil.
+  (def- whole ((s any) (i any)) -> any (if (present? s i) (list (dev s i) (tensorslot-nbytes (a s i))) nil))
+  ;; True when a range intersects one of the tensors at idxs.
+  (def- conflicts? ((s any) (range any) (idxs any)) -> any
+    (if (null idxs) nil (or (range-ov? range (whole s (car idxs)) nil) (conflicts? s range (cdr idxs)))))
+  ;; True when any of the tensors at outs intersects a later one or one of the first nin.
+  (def- outputs-ov? ((s any) (outs any) (nin any)) -> any
+    (if (null outs) nil
+      (or (conflicts? s (whole s (car outs)) (append (range-list 0 nin) (cdr outs))) (outputs-ov? s (cdr outs) nin))))
+  ;; Index range.
+  (def- range-list ((lo any) (n any)) -> any
+    (if (= n 0) nil (cons lo (range-list (+ lo 1) (- n 1)))))
+  ;; Packed W4T words.
+  (def- w4t-words2 ((n any) (k any)) -> any (* (/ (+ n 15) 16) 16 (/ k 8)))
+  ;; Scale dtype code.
+  (def- scale-code ((dt any)) -> any (cond ((= dt 0) 0) ((= dt 8) 1) ((= dt 7) 2) (t -1)))
+  ;; Launch policy for M, N, K and requested splits: -1 invalid, 0 the SM count decides, 1 no split.
+  (def- split-policy ((m any) (n any) (k any) (sp any)) -> any
+    (cond
+      ((or (< m 1) (> m 1048576) (< n 8) (not (= (u64-and n 7) 0)) (< k 128) (not (= (u64-and k 127) 0))
+           (< sp 0) (> sp (/ k 128)) (> sp 65535)) -1)
+      ((or (= m 1) (> m 64)) 1)
+      (t 0)))
+  ;; Ceiling of target / ctas, with the split that the kernels prefer for a square of 64 tiles by 16 groups.
+  (def- wave-splits ((target any) (ctas any) (groups any)) -> any
+    (if (and (= groups 16) (= ctas 64)) 4 (ceil-div target ctas)))
+  ;; True when a last, less than half full wave of tiles follows two or more full ones.
+  (def- ragged-wave? ((ctas any) (sms any) (groups any)) -> any
+    (let ((rem (int-mod ctas (* 2 sms)))) (and (>= ctas (* 2 sms)) (> rem 0) (< rem (/ sms 2)) (>= groups 16))))
+  ;; Splits for M up to 16, before the cap by groups.
+  (def- small-splits ((m any) (ctas any) (groups any) (sms any)) -> any
+    (cond
+      ((>= groups 48)
+       (cond ((<= ctas 64) (if (>= groups 128) (if (<= m 8) 6 10) (/ (* 4 sms) ctas)))
+             ((<= ctas (* 2 sms)) (if (<= m 8) 8 6))
+             ((< ctas (* 3 sms)) 4)
+             (t 1)))
+      ((< ctas (/ (* 7 sms) 4)) (wave-splits (/ (* 7 sms) 4) ctas groups))
+      ((ragged-wave? ctas sms groups) (if (>= groups 32) 3 2))
+      (t 1)))
+  ;; Splits for M from 17 to 64, before the cap by groups.
+  (def- large-splits ((m any) (ctas any) (groups any) (sms any)) -> any
+    (let ((few (<= m 32))
+          (target (/ (* 7 sms) 4)))
+      (cond
+        ((< ctas target)
+         (let* ((s0 (wave-splits target ctas groups))
+                (s1 (if (and few (>= groups 128) (<= ctas 64) (< s0 8)) 8 s0)))
+           (if (and few (>= groups 48) (> ctas 64) (<= ctas (* 2 sms)) (< s1 4)) 4 s1)))
+        ((and few (>= groups 48) (>= ctas (* 2 sms)) (< ctas (* 3 sms))) 4)
+        ((ragged-wave? ctas sms groups) 2)
+        (t 1))))
+  ;; Wave-balanced default K split of the W4 GEMM for 1 < M <= 64 on a device with sms SMs, as the Llama-3 engine has it.
+  (def- default-splits ((m any) (n any) (k any) (sms any)) -> any
+    (let* ((ctas (ceil-div n 128)) (groups (/ k 128)) (half (if (> (/ groups 2) 0) (/ groups 2) 1))
+           (sp (if (<= m 16) (small-splits m ctas groups sms) (large-splits m ctas groups sms)))
+           (most (if (and (<= m 16) (>= groups 16)) (/ groups 4) half))
+           (capped (if (> sp most) most sp)))
+      (cond ((> capped 16) 16) ((< capped 1) 1) (t capped))))
+
+  ;; ---- session gates and scratch ----
+
+  ;; Loads the AWQ module.
+  (def- (awq-ensure rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (ensure-module! st "awq-gptq" (awq-kernel-names)
+      (rterr "ERR_CAPTURE" "AWQ kernels must be loaded before CUDA Graph capture (call AWQ_PREPARE)")))
+  ;; One AWQ launch by kernel index.
+  (def- (awq-launch rt !e :where (QuantDriver rt !e)) ((st rt) (fn any) (gx any) (gy any) (gz any) (bx any) (params any)) -> any !e
+    (let ((name (a (awq-kernel-names) fn)))
+      (launch! st "awq-gptq" (launch name (list gx gy gz) (list bx 1 1) 0 params) (rt-stream st)
+               (cat name " launch failed (CUresult=") ")")))
+  ;; Gate for session-wide scratch: a stream fault poisons the session, and only a graph of this runtime may use scratch
+  ;; during capture.
+  (def- (awq-ready rt !e :where (QuantDriver rt !e)) ((st rt) (graph-ok any) (verb any)) -> any !e
+    (let ((cap (ask st 'capture-state)))
+      (if (or (null cap) (< cap 0)) (ask st 'poison) nil)
+      (cond ((rt-poisoned? st) (rterr "ERR_SESSION_POISONED" (cat verb ": CUDA session is poisoned")))
+            ((and (> cap 0) (not (and graph-ok (rt-capturing? st) (> (ask st 'capturing-gid) 0))))
+             (rterr "ERR_CAPTURE" (cat verb ": scratch is unavailable during this stream capture")))
+            (t (okay)))))
+  ;; Joins every stream that may still use session scratch. The join also retires recorded NVFP4 dequantizations.
+  (def- (awq-join rt !e :where (QuantDriver rt !e)) ((st rt) (verb any)) -> any !e
+    (let ((r (awq-ready st nil verb)))
+      (cond
+        ((err-p r) r)
+        ((cu-bad? (ask st 'join-streams))
+         (rterr (if (rt-poisoned? st) "ERR_SESSION_POISONED" "ERR_DIST_TIMEOUT") (cat verb ": scratch stream join failed")))
+        (t (let ()
+             (if (null (sub-get st "nv-stream")) nil
+               (let () (sub-put! st "nv-deq-rec-0" nil) (sub-put! st "nv-deq-rec-1" nil)))
+             (okay))))))
+  ;; Session-wide scratch buffer. ERR_DIST_TIMEOUT says that the old buffer could not be drained and stays.
+  (def- (awq-scratch rt !e :where (QuantDriver rt !e)) ((st rt) (key any) (need any) (verb any)) -> any !e
+    (let* ((cold (rterr "ERR_CAPTURE" (cat verb ": scratch is unavailable during this stream capture"))) (r (ws-grow! st key need need cold)))
+      (cond
+        ((or (ok-p r) (refused? r cold)) r)
+        ((rt-poisoned? st) (rterr "ERR_SESSION_POISONED" (cat verb ": CUDA session is poisoned")))
+        ((equal (rterr-code (cdr r)) "ERR_DIST_TIMEOUT") (rterr "ERR_DIST_TIMEOUT" (cat verb ": scratch stream sync failed")))
+        (t (rterr "ERR_OOM" (cat verb ": scratch device buffer allocation failed"))))))
+  ;; Releases the buffers that exist. The first failure ends it, and what is not free yet stays with the session.
+  (def- (awq-release rt !e :where (QuantDriver rt !e)) ((st rt) (keys any)) -> any !e
+    (cond
+      ((null keys) (okay))
+      ((null (sub-get st (car keys))) (awq-release st (cdr keys)))
+      (t (let ((r (ws-release! st (car keys))))
+           (if (err-p r) (rterr (rterr-code (cdr r)) "AWQ_TRIM_SCRATCH: scratch release failed") (awq-release st (cdr keys)))))))
+  ;; True when a scratch buffer exists.
+  (def- (awq-any-scratch rt !e :where (QuantDriver rt !e)) ((st rt) (keys any)) -> any !e
+    (if (null keys) nil (or (not (null (sub-get st (car keys)))) (awq-any-scratch st (cdr keys)))))
+  ;; AWQ_TRIM_SCRATCH: frees the session scratch after joining its users.
+  (def- (awq-trim rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (let ((keys (list "awq-qw" "awq-qz" "awq-sc" "awq-xperm")) (r (awq-ready st nil "AWQ_TRIM_SCRATCH")))
+      (cond
+        ((err-p r) r)
+        ((not (awq-any-scratch st keys)) (okay))
+        (t (let ((j (awq-join st "AWQ_TRIM_SCRATCH"))) (if (err-p j) j (awq-release st keys)))))))
+
+  ;; ---- GPTQ permutations ----
+
+  ;; Places column i of each code g at 128 * g plus its rank inside the group. The codes are the rest of g_idx from i on.
+  ;; Returns (ok identity? . permutation), or -1 for a code out of range and -2 for a group with more than 128 columns.
+  (def- place-codes ((gi list) (i i64) (groups i64) (counts !i64-vec) (perm !i64-vec) (ident bool)) -> any
+    (if (null gi) (cons 'ok (cons ident perm))
+      (let ((g (car gi)))
+        (cond
+          ((not (and (fixnump g) (fx>= g 0) (fx< g groups))) -1)
+          (t (let ((c (i64-vec-ref counts g)))
+               (if (fx>= c 128) -2
+                 (place-codes (cdr gi) (fx+ i 1) groups (put counts g (fx+ c 1)) (put perm (fx+ (fx* g 128) c) i)
+                              (and ident (fx= g (/ i 128)))))))))))
+  ;; Permutation of K columns from g_idx. K groups of 128 with no group overfull are all full, so the count of codes
+  ;; decides the -3 of the C builder.
+  (def- build-perm ((gi any) (k any)) -> any
+    (if (not (= (len gi) k)) -3
+      (place-codes gi 0 (/ k 128) (i64-vec-make (/ k 128) 0) (i64-vec-make k 0) t)))
+  ;; True when a later g_idx puts every permuted column into the group that the first one gave it.
+  (def- perm-matches? ((perm i64-vec) (gi i64-vec) (i i64)) -> bool
+    (or (fx= i (len perm))
+        (and (fx= (i64-vec-ref gi (i64-vec-ref perm i)) (/ i 128)) (perm-matches? perm gi (fx+ i 1)))))
+  ;; True when every code is a group index. perm-matches? needs codes that fit its vector.
+  (def- codes-ok? ((gi list) (groups i64)) -> bool
+    (or (null gi) (and (fixnump (car gi)) (fx>= (car gi) 0) (fx< (car gi) groups) (codes-ok? (cdr gi) groups))))
+  ;; Elements 0 to i of a vector on top of acc.
+  (def- vec-list ((v i64-vec) (i i64) (acc list)) -> list (if (fx< i 0) acc (vec-list v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+  ;; Identity permutation from i on.
+  (def- ident-from ((i any) (k any) (acc any)) -> any (if (< k i) acc (ident-from i (- k 1) (cons k acc))))
+  ;; Reads one g_idx: nil for none, (tensor) of the device or (file record) of a checkpoint. Returns (ok . codes) or an error.
+  (def- (read-codes rt !e :where (QuantDriver rt !e)) ((st rt) (src any) (k any)) -> any !e
+    (cond
+      ((null src) (cons 'ok nil))
+      ((null (cdr src))
+       (let ((r (read-words st 'dtoh-i32 (tensorslot-dev-ptr (car src)) k)))
+         (if (null r) (rterr "ERR_CUDA" "GPTQ g_idx readback failed") (cons 'ok r))))
+      (t (let* ((x (a src 1)) (r (service st 'st-read (list (car src) x (+ (st-data x) (st-begin x)) (* k 4) 'i32))))
+           (if (or (err-p r) (values? (cdr r) k 'int)) r (rterr "ERR_IO" "GPTQ g_idx read failed"))))))
+  ;; One permutation for all sources, as (ok identity? . permutation). A source without g_idx means identity.
+  (def- (perm-batch rt !e :where (QuantDriver rt !e)) ((st rt) (srcs any) (k any) (first any) (acc any)) -> any !e
+    (if (null srcs) (cons 'ok acc)
+      (let ((r (read-codes st (car srcs) k)))
+        (cond
+          ((err-p r) r)
+          (first
+           (let ((b (if (null (cdr r)) (cons 'ok (cons t (i64-vec-from-list (ident-from 0 (- k 1) nil)))) (build-perm (cdr r) k))))
+             (if (integerp b) (rterr "ERR_INVALID_ARG" (cat "GPTQ g_idx invalid (" (str b) ")"))
+               (perm-batch st (cdr srcs) k nil (cdr b)))))
+          ((if (null (cdr r)) (car acc)
+             (and (= (len (cdr r)) k) (codes-ok? (cdr r) (/ k 128)) (perm-matches? (cdr acc) (i64-vec-from-list (cdr r)) 0)))
+           (perm-batch st (cdr srcs) k nil acc))
+          (t (rterr "ERR_INVALID_ARG" "AWQ_LOAD_SAFETENSORS_GPTQ: inconsistent g_idx permutations"))))))
+  ;; True when any source has a g_idx.
+  (def- any-source? ((srcs any)) -> any (if (null srcs) nil (or (not (null (car srcs))) (any-source? (cdr srcs)))))
+  ;; Uploads a permutation and drains the stream. A failed drain poisons the session, because the copy may still run. The
+  ;; status 900 of a refused wait is no exception there: the temporary buffer stays allocated with the session.
+  (def- (perm-upload rt !e :where (QuantDriver rt !e)) ((st rt) (dst any) (perm any)) -> any !e
+    (let ((r (drv! st 'htod-i32 (list dst (vec-list perm (- (len perm) 1) nil) (rt-stream st)) "GPTQ perm upload failed")))
+      (cond
+        ((err-p r) r)
+        ((cu-bad? (drv st 'stream-sync (list (rt-stream st))))
+         (let () (ask st 'poison) (rterr "ERR_CUDA" "GPTQ perm upload failed")))
+        (t (okay)))))
+  ;; Builds, checks and uploads the batch permutation. Returns (ok . (kernel address, temporary address)), where 0 means
+  ;; identity and no temporary. An explicit output also receives an identity, but the kernels then skip the lookup.
+  (def- (perm-prep rt !e :where (QuantDriver rt !e)) ((st rt) (srcs any) (pout any) (k any) (temp-ok any)) -> any !e
+    (if (and (not (any-source? srcs)) (null pout)) (cons 'ok (list 0 0))
+      (let ((b (perm-batch st srcs k t nil)))
+        (cond
+          ((err-p b) b)
+          ((not (null pout))
+           (let ((u (perm-upload st (tensorslot-dev-ptr pout) (cddr b))))
+             (if (err-p u) u (cons 'ok (list (if (cadr b) 0 (tensorslot-dev-ptr pout)) 0)))))
+          ((cadr b) (cons 'ok (list 0 0)))
+          ((not temp-ok)
+           (rterr "ERR_INVALID_ARG" "AWQ_LOAD_SAFETENSORS_GPTQ: non-identity g_idx requires perm_out slot"))
+          (t (perm-temp st (cddr b) k))))))
+  ;; Uploads a permutation to temporary memory, which awq-repack releases after its kernels.
+  (def- (perm-temp rt !e :where (QuantDriver rt !e)) ((st rt) (perm any) (k any)) -> any !e
+    (let ((m (ws-acquire! st "awq-tmp-perm" (* k 4))))
+      (if (err-p m) (rterr (if (rt-poisoned? st) "ERR_SESSION_POISONED" "ERR_OOM") "GPTQ temp perm alloc failed")
+        (let ((u (perm-upload st (cdr m) perm)))
+          (cond
+            ((ok-p u) (cons 'ok (list (cdr m) (cdr m))))
+            ((rt-poisoned? st) u)
+            (t (let () (ws-release! st "awq-tmp-perm") u)))))))
+
+  ;; ---- repack ----
+
+  ;; Repack validation; returns (sdt groups ntot gx1 gx2) or nil.
+  (def- repack-validate ((gptq any) (s any) (n any) (k any) (gsz any) (zbias any) (roff any)) -> any
+    (catch-return
+      (if (or (< n 8) (not (= (u64-and n 7) 0)) (< k 128) (not (= (u64-and k 127) 0))
+              (not (= gsz 128)) (< roff 0) (not (= (u64-and roff 7) 0))
+              (and gptq (not (= zbias 0)) (not (= zbias 1)))) (return-val nil) nil)
+      (let* ((sdt (scale-code (dt-of s 2))) (g (/ k 128)) (tot (+ roff n))
+             (pk (if gptq 4 3)))
+        (if (or (< sdt 0) (and (not gptq) (> g 65535)) (> tot 4294967295)) (return-val nil) nil)
+        (if (or (and (not (= (dt-of s 0) 2)) (not (= (dt-of s 0) 3)))
+                (not (afit s 0 (dt-of s 0) (if gptq (* (/ k 8) n) (* k (/ n 8)))))
+                (and (not (= (dt-of s 1) 2)) (not (= (dt-of s 1) 3)))
+                (not (afit s 1 (dt-of s 1) (* g (/ n 8))))
+                (not (afit s 2 (dt-of s 2) (* g n)))
+                (not (afit s pk 3 (w4t-words2 tot k)))
+                (not (afit s (+ pk 1) 0 (* tot g))) (not (afit s (+ pk 2) 9 (* tot g)))
+                (not (= (u64-and (dev s pk) 15) 0))
+                (and gptq (present? s 3) (not (afit s 3 2 k)))
+                (and gptq (present? s 7) (not (afit s 7 2 k)))) (return-val nil) nil)
+        (let ((ntot (/ (num s (+ pk 1)) g)))
+          (if (or (not (= (* ntot g) (num s (+ pk 1)))) (> tot ntot)
+                  (not (afit s (+ pk 1) 0 (+ (* (- g 1) ntot) tot)))
+                  (not (afit s (+ pk 2) 9 (+ (* (- g 1) ntot) tot)))
+                  (> ntot 4294967295) (outputs-ov? s (range-list pk (if gptq 4 3)) pk)) (return-val nil) nil)
+          (list sdt g ntot (if gptq (/ (+ (* (/ n 8) g) 7) 8) (/ (+ (/ n 8) 7) 8))
+                (/ (+ (* g n) 255) 256))))))
+  ;; Two repack launches; only the parameter lists differ by format.
+  (def- (repack-pair rt !e :where (QuantDriver rt !e)) ((st rt) (gptq any) (src any) (perm any) (dst any) (n any) (k any)
+                     (g any) (total any) (row any) (sdt any) (bias any) (gx1 any) (gx2 any)) -> any !e
+    (if (or (< g 1) (> g 33554431) (and (not gptq) (> g 65535))
+            (< gx1 1) (> gx1 2147483647) (< gx2 1) (> gx2 2147483647))
+      (rterr "ERR_INVALID_ARG" "AWQ repack: launch grid overflow")
+      (let* ((fn (if gptq 2 0))
+             (weight (if gptq
+                       (list (raw-ptr-w (a src 0)) (raw-ptr-w perm) (raw-ptr-w (a dst 0))
+                             (u32-w n) (u32-w k) (u32-w row))
+                       (list (raw-ptr-w (a src 0)) (raw-ptr-w (a dst 0))
+                             (u32-w n) (u32-w k) (u32-w row))))
+             (scale (append (list (raw-ptr-w (a src 1)) (raw-ptr-w (a src 2)) (u32-w sdt)
+                                  (raw-ptr-w (a dst 1)) (raw-ptr-w (a dst 2)) (u32-w n) (u32-w g))
+                            (if gptq (list (u32-w bias) (u32-w total) (u32-w row))
+                              (list (u32-w total) (u32-w row)))))
+             (r (awq-launch st fn gx1 (if gptq 1 g) 1 256 weight)))
+        (if (err-p r) r (awq-launch st (+ fn 1) gx2 1 1 256 scale)))))
+  ;; Frees the temporary permutation after its kernels. A failed drain abandons it with the poisoned session, and one that is
+  ;; only refused leaves it with the driver, whose next request under its key takes it over.
+  (def- (repack-cleanup rt !e :where (QuantDriver rt !e)) ((st rt) (rc any) (verb any)) -> any !e
+    (let ((r (if (cu-bad? (drv st 'stream-sync (list (rt-stream st)))) (let () (ask st 'poison) (rterr "ERR_SESSION_POISONED" ""))
+               (ws-release! st "awq-tmp-perm"))))
+      (if (or (ok-p r) (err-p rc)) rc (rterr (rterr-code (cdr r)) (cat verb ": temporary permutation release failed")))))
+  ;; AWQ_REPACK_AWQ qw qz sc packed sc_out z_out N K g row_off, and AWQ_REPACK_GPTQ qw qz sc g_idx? packed sc_out z_out
+  ;; perm_out? N K g zbias row_off.
+  (def- (awq-repack rt !e :where (QuantDriver rt !e)) ((st rt) (gptq any) (args any)) -> any !e
+    (let* ((verb (if gptq "AWQ_REPACK_GPTQ" "AWQ_REPACK_AWQ")) (ns (if gptq 8 6)) (pk (if gptq 4 3))
+           (ready (if (rt-capturing? st) (rterr "ERR_CAPTURE" (cat verb " is not allowed during CUDA Graph capture"))
+                    (awq-ready st nil verb)))
+           (s (if (err-p ready) nil (slots-of st args ns (if gptq 136 0)))) (p (ints-of args ns (if gptq 5 4)))
+           (zbias (if gptq (a p 3) 0)) (roff (if gptq (a p 4) (a p 3)))
+           (pl (if (or (null s) (null p)) nil (repack-validate gptq s (a p 0) (a p 1) (a p 2) zbias roff))))
+      (cond
+        ((err-p ready) ready)
+        ((or (null s) (null p))
+         (rterr "ERR_INVALID_ARG"
+                (if gptq "AWQ_REPACK_GPTQ expects qw qz sc g_idx|0 packed sc_out z_out perm_out|0 N(%8) K(%128) g(128) zbias(0|1) row_off(%8)"
+                  "AWQ_REPACK_AWQ expects qw qz sc packed sc_out z_out N(%8) K(%128) g(128) row_off(%8)")))
+        ((null pl) (rterr "ERR_INVALID_ARG" (cat verb ": invalid shape/dtype/alignment/aliasing")))
+        (t (let* ((e (awq-ensure st))
+                  (perm (cond ((err-p e) e)
+                              (gptq (perm-prep st (list (if (present? s 3) (list (a s 3)) nil)) (a s 7) (a p 1) t))
+                              (t (cons 'ok (list 0 0))))))
+             (if (err-p perm) perm
+               (let ((rc (repack-pair st gptq (list (dev s 0) (dev s 1) (dev s 2)) (a (cdr perm) 0)
+                                      (list (dev s pk) (dev s (+ pk 1)) (dev s (+ pk 2)))
+                                      (a p 0) (a p 1) (a pl 1) (a pl 2) roff (a pl 0) zbias (a pl 3) (a pl 4))))
+                 (if (= (a (cdr perm) 1) 0) rc (repack-cleanup st rc verb)))))))))
+
+  ;; ---- W4 GEMM ----
+
+  ;; Tensors x packed scales zeros perm? residual? out ws? sem? xgsum? as (tensors offsets), or nil. x, residual and out
+  ;; may carry an element offset for a zero-copy micro-batch.
+  (def- (awq-gemm-slots rt !e :where (QuantDriver rt !e)) ((st rt) (args any) (i any) (s any) (o any)) -> any !e
+    (if (= i 10) (list (reverse s) (reverse o))
+      (let* ((opt (not (= (u64-and 944 (u64-shl 1 i)) 0)))
+             (x (if (= (u64-and 97 (u64-shl 1 i)) 0)
+                  (let ((y (arg-tensor st (car args) opt))) (if (eq y 'bad) 'bad (list y 0)))
+                  (slot-off st (car args) opt))))
+        (if (or (null x) (eq x 'bad)
+                (and (not (null (car x))) (not (operand? (car x) t))))
+          nil
+          (awq-gemm-slots st (cdr args) (+ i 1) (cons (car x) s) (cons (a x 1) o))))))
+  ;; Splits that take effect: 1 for f32 input, one row or more than 64 rows. A default split without room for its
+  ;; workspace falls back to 1, a requested one does not.
+  (def- gemm-splits ((s any) (in32 any) (m any) (mn any) (cells any) (want any) (default any)) -> any
+    (let ((sp (cond ((or (= in32 1) (= m 1) (> m 64)) 1) ((not (= want 0)) want) (t default))))
+      (if (and (> sp 1) (= want 0) (not (gemm-ws-ok? s (* sp mn) cells))) 1 sp)))
+  ;; True when the split workspace and the semaphores fit.
+  (def- gemm-ws-ok? ((s any) (need any) (cells any)) -> any
+    (and (afit s 7 0 need) (or (afit s 8 3 cells) (afit s 8 2 cells))))
+  ;; True when the low bits of an address under mask are 0.
+  (def- low0? ((p any) (mask any)) -> any (= (u64-and p mask) 0))
+  ;; Shape, dtype and alignment of the GEMM operands. px, pr and po are the addresses with their offsets.
+  (def- gemm-fits? ((s any) (offs any) (m any) (n any) (k any) (in32 any) (out32 any) (sp any) (cells any)
+                    (px any) (pr any) (po any)) -> any
+    (let* ((g (/ k 128)) (mn (* m n)) (bf (= in32 0)) (many (> m 1)))
+      (and (room? (a s 0) (a offs 0) (* m k))
+           (afit-eq s 1 3 (w4t-words2 n k)) (afit-eq s 2 0 (* n g)) (afit-eq s 3 9 (* n g))
+           (or (not (present? s 4)) (and (afit s 4 2 k) (low0? (dev s 4) 3)))
+           (or (not (present? s 5))
+               (and (= (dt-of s 5) 8) (room? (a s 5) (a offs 5) mn) (low0? pr (if (and bf many) 3 1))))
+           (room? (a s 6) (a offs 6) mn)
+           (low0? (dev s 1) 15) (low0? (dev s 2) 3)
+           (low0? px (cond ((not bf) 3) ((present? s 4) 1) (many 15) (t 7)))
+           (low0? po (if (or (= out32 1) (and bf many)) 3 1))
+           (or (not bf) (and (afit s 9 0 (* m g)) (low0? (dev s 9) 3)))
+           (or (= sp 1) (and (gemm-ws-ok? s (* sp mn) cells) (low0? (dev s 7) 3) (low0? (dev s 8) 3))))))
+  ;; True when a GEMM output or scratch range intersects something it may not. A bf16 output may be the residual itself.
+  (def- gemm-aliased? ((s any) (out any) (x any) (res any) (out32 any) (sp any)) -> any
+    (or (range-ov? out x nil) (conflicts? s out (list 1 2 3 4 7 8 9))
+        (and (present? s 5) (or (= out32 1) (not (= (car res) (car out)))) (range-ov? out res nil))
+        (conflicts? s (whole s 9) (list 0 1 2 3 4 5 7 8))
+        (and (> sp 1)
+             (or (conflicts? s (whole s 7) (list 0 1 2 3 4 5 8)) (conflicts? s (whole s 8) (list 0 1 2 3 4 5))))))
+  ;; GEMM plan (splits ctas ztiles semaphores kernel m*g m*k in32 out32 px pr po), or nil.
+  (def- gemm-validate ((s any) (offs any) (p any) (default any)) -> any
+    (let* ((m (a p 0)) (n (a p 1)) (k (a p 2)) (in32 (if (= (dt-of s 0) 0) 1 0)) (out32 (if (= (dt-of s 6) 0) 1 0))
+           (x-es (if (= in32 1) 4 2)) (o-es (if (= out32 1) 4 2)) (mn (* m n))
+           (ctas (ceil-div n 128)) (ztiles (if (> m 64) (ceil-div m 64) 1)) (cells (* ctas ztiles))
+           (sp (gemm-splits s in32 m mn cells (a p 3) default))
+           (px (+ (dev s 0) (* (a offs 0) x-es))) (pr (if (present? s 5) (+ (dev s 5) (* (a offs 5) 2)) 0))
+           (po (+ (dev s 6) (* (a offs 6) o-es))))
+      (if (or (and (= in32 0) (not (= (dt-of s 0) 8))) (and (= out32 0) (not (= (dt-of s 6) 8)))
+              (not (gemm-fits? s offs m n k in32 out32 sp cells px pr po))
+              (gemm-aliased? s (list po (* mn o-es)) (list px (* m k x-es)) (list pr (* mn 2)) out32 sp)
+              (and (= in32 1) (> m 65535)))
+        nil
+        (list sp ctas ztiles (if (> sp 1) cells 0)
+              (cond ((= in32 1) 11) ((= m 1) 7) ((<= m 16) 8) ((<= m 32) 9) (t 10))
+              (* m (/ k 128)) (* m k) in32 out32 px pr po))))
+  ;; Main GEMM parameters by kernel: tensor-core with splits, f32 with M, or the one-row kernel.
+  (def- gemm-params ((s any) (pl any) (px any) (m any) (n any) (k any)) -> any
+    (let ((base (list (raw-ptr-w px) (ptr-w (a s 1)) (ptr-w (a s 2)) (ptr-w (a s 3)))) (fn (a pl 4)) (split (> (car pl) 1))
+          (res-out (list (raw-ptr-w (a pl 10)) (raw-ptr-w (a pl 11)))) (o32 (u32-w (a pl 8))))
+      (cond
+        ((= fn 11) (append base (append res-out (list (u32-w m) (u32-w n) (u32-w k) o32))))
+        ((= fn 7) (append base (append res-out (list (u32-w n) (u32-w k) o32))))
+        (t (append base (append (cons (ptr-w (a s 9)) res-out)
+                                (list (raw-ptr-w (if split (dev s 7) 0)) (raw-ptr-w (if split (dev s 8) 0))
+                                      (u32-w m) (u32-w n) (u32-w k) o32 (u32-w (car pl)))))))))
+  ;; Group sums, semaphores and the main kernel on the activations at px.
+  (def- (gemm-kernels rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (p any) (pl any) (px any)) -> any !e
+    (let* ((m (a p 0)) (n (a p 1)) (k (a p 2)) (fn (a pl 4)) (tensor (and (>= fn 8) (<= fn 10)))
+           (r1 (if tensor
+                 (awq-launch st 6 (ceil-div (a pl 5) 8) 1 1 256 (list (raw-ptr-w px) (ptr-w (a s 9)) (u32-w m) (u32-w k)))
+                 (okay)))
+           (r2 (if (or (err-p r1) (= (a pl 3) 0)) r1
+                 (drv! st 'memset-d32-async (list (dev s 8) 0 (a pl 3) (rt-stream st))
+                       "AWQ_W4_GEMM: zeroing split-K semaphore failed"))))
+      (cond
+        ((err-p r2) r2)
+        (tensor (awq-launch st fn (a pl 1) (car pl) (a pl 2) 256 (gemm-params s pl px m n k)))
+        (t (awq-launch st fn (/ n 8) m 1 128 (gemm-params s pl px m n k))))))
+  ;; Permutes the activations into graph scratch while capturing, else into session scratch. Returns (ok . address).
+  (def- (awq-permute rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (p any) (pl any)) -> any !e
+    (let* ((bytes (* (a pl 6) (if (= (a pl 7) 1) 4 2))) (ready (awq-ready st t "AWQ_W4_GEMM"))
+           (dst (cond
+                  ((err-p ready) ready)
+                  ((rt-capturing? st)
+                   (let ((x (service st 'capture-stream-ws (list bytes))))
+                     (if (and (ok-p x) (u64? (cdr x)) (> (cdr x) 0)) x
+                       (rterr (if (rt-poisoned? st) "ERR_SESSION_POISONED" "ERR_OOM") "AWQ_W4_GEMM: graph scratch allocation failed"))))
+                  (t (let ((j (if (ask st 'side-stream) (awq-join st "AWQ_W4_GEMM") (okay))))
+                       (if (err-p j) j (awq-scratch st "awq-xperm" bytes "AWQ_W4_GEMM"))))))
+           (r (if (err-p dst) dst
+                (awq-launch st 4 (ceil-div (a pl 6) 256) 1 1 256
+                            (list (raw-ptr-w (a pl 9)) (raw-ptr-w (cdr dst)) (ptr-w (a s 4)) (u32-w (a p 0)) (u32-w (a p 2))
+                                  (u32-w (a pl 7)))))))
+      (if (err-p r) r dst)))
+  ;; Runs a planned GEMM. A permuted call on a side stream drains it, so that nobody overwrites the shared scratch.
+  (def- (gemm-run rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (p any) (pl any)) -> any !e
+    (if (not (present? s 4)) (gemm-kernels st s p pl (a pl 9))
+      (let ((x (awq-permute st s p pl)))
+        (if (err-p x) x
+          (let ((rc (gemm-kernels st s p pl (cdr x))))
+            (if (and (not (rt-capturing? st)) (ask st 'side-stream) (cu-bad? (drv st 'stream-sync (list (rt-stream st)))))
+              (let () (ask st 'poison) (if (err-p rc) rc (rterr "ERR_CUDA" "AWQ_W4_GEMM: sync failed")))
+              rc))))))
+  ;; AWQ_W4_GEMM x packed scales zeros perm? residual? out ws? sem? xgsum? M N K splits.
+  (def- (awq-gemm rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((p (ints-of args 10 4)) (policy (if (null p) -1 (split-policy (a p 0) (a p 1) (a p 2) (a p 3))))
+           (r (if (< policy 0) nil (awq-gemm-slots st args 0 nil nil))))
+      (cond
+        ((< policy 0)
+         (rterr "ERR_INVALID_ARG" "AWQ_W4_GEMM expects x pk sc zr perm|0 res|0 out ws|0 sem|0 xgsum|0 M N(%8) K(%128) splits"))
+        ((null r) (rterr "ERR_STALE_HANDLE" "AWQ_W4_GEMM: invalid handle"))
+        (t (let* ((s (car r))
+                  (default (if (or (not (= (a p 3) 0)) (= policy 1) (= (dt-of s 0) 0)) 1
+                             (default-splits (a p 0) (a p 1) (a p 2) (rt-sms st))))
+                  (pl (gemm-validate s (a r 1) p default)))
+             (if (null pl) (rterr "ERR_INVALID_ARG" "AWQ_W4_GEMM: invalid shape/dtype/alignment/aliasing")
+               (let ((e (awq-ensure st))) (if (err-p e) e (gemm-run st s p pl)))))))))
+  ;; AWQ_PLAN M N K: replies with splits, workspace, semaphore and group-sum element counts.
+  (def- (awq-plan rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((p (ints-of args 0 3)) (policy (if (null p) -1 (split-policy (a p 0) (a p 1) (a p 2) 0))))
+      (if (< policy 0) (rterr "ERR_INVALID_ARG" "AWQ_PLAN expects M>=1 N(%8) K(%128)")
+        (let* ((m (a p 0)) (n (a p 1)) (k (a p 2)) (ctas (ceil-div n 128))
+               (sp (if (= policy 1) 1 (default-splits m n k (rt-sms st)))))
+          (cons 'ok (cat (str sp) " " (str (if (> sp 1) (* sp m n) 1)) " " (str ctas) " " (str (* m (/ k 128)))))))))
+
+  ;; AWQ_W4_DEQUANT packed scales zeros perm? out N K.
+  (def- (awq-dequant rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((s (slots-of st args 5 8)) (p (ints-of args 5 2)) (n (a p 0)) (k (a p 1)) (odt (dt-of s 4)))
+      (cond
+        ((or (null s) (null p)) (rterr "ERR_INVALID_ARG" "AWQ_W4_DEQUANT expects pk sc zr perm|0 out N(%8) K(%128)"))
+        ((or (< n 8) (not (low0? n 7)) (< k 128) (not (low0? k 127)) (and (not (= odt 0)) (not (= odt 8)))
+             (not (afit-eq s 0 3 (w4t-words2 n k))) (not (afit-eq s 1 0 (* n (/ k 128)))) (not (afit-eq s 2 9 (* n (/ k 128))))
+             (and (present? s 3) (not (afit s 3 2 k))) (not (afit s 4 odt (* n k)))
+             (not (low0? (dev s 0) 15)) (not (low0? (dev s 4) 15)) (conflicts? s (whole s 4) (list 0 1 2 3)))
+         (rterr "ERR_INVALID_ARG" "AWQ_W4_DEQUANT: buffer shape/dtype/alignment/aliasing error"))
+        (t (let ((e (awq-ensure st)))
+             (if (err-p e) e
+               (awq-launch st 5 (ceil-div (* (/ n 8) (/ k 128)) 8) 1 1 256
+                           (append (ptrs-of s 5) (list (u32-w n) (u32-w k) (u32-w (if (= odt 0) 1 0)))))))))))
+  ;; Block count of the KV caches for valid QK-norm operands, or nil. The caches hold whole blocks of be codes.
+  (def- qknorm-blocks ((s any) (p any)) -> any
+    (let* ((b (a p 0)) (hq (a p 1)) (hkv (a p 2)) (d (a p 3)) (bs (a p 4)) (be (* hkv bs d)) (kc (num s 7)) (dt (dt-of s 9)))
+      (if (or (< b 1) (> b 1048576) (< hq 1) (> hq 1024) (< hkv 1) (> hkv 1024) (and (not (= d 64)) (not (= d 128)))
+              (< bs 1) (> bs 1024)
+              (not (afit s 0 8 (* b (+ hq (* 2 hkv)) d))) (not (afit s 1 8 d)) (not (afit s 2 8 d))
+              (not (afit s 3 0 (* b (/ d 2)))) (not (afit s 4 0 (* b (/ d 2)))) (not (afit s 5 2 b))
+              (not (afit s 6 8 (* b hq d))) (<= kc 0) (not (= (int-mod kc be) 0)) (not (afit-eq s 7 9 kc)) (not (afit-eq s 8 9 kc))
+              (not (= dt (dt-of s 10))) (and (not (= dt 7)) (not (= dt 0))))
+        nil
+        (let ((sc (* (/ kc be) hkv bs)))
+          (if (or (not (afit-eq s 9 dt sc)) (not (afit-eq s 10 dt sc)) (> (* (/ kc be) bs) 2147483647)
+                  (outputs-ov? s (range-list 6 5) 6))
+            nil (/ kc be))))))
+  ;; AWQ_QKNORM_ROPE_KV_WRITE_FP8 qkv qnorm knorm cos sin slots q_out k_cache v_cache k_scale v_scale B Hq Hkv D bs eps.
+  (def- (awq-qknorm rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let ((s (slots-of st args 11 0)) (p (ints-of args 11 5)) (eps (parse-f64-strict (a args 16))))
+      (if (or (null s) (null p) (null eps)) (rterr "ERR_INVALID_ARG" "AWQ_QKNORM_ROPE_KV_WRITE_FP8: bad args")
+        (let ((nblk (if (f32-nonneg? eps) (qknorm-blocks s p) nil)))
+          (if (null nblk) (rterr "ERR_INVALID_ARG" "AWQ_QKNORM_ROPE_KV_WRITE_FP8: dtype/shape/aliasing mismatch")
+            (let ((e (awq-ensure st)))
+              (if (err-p e) e
+                (awq-launch st 12 (ceil-div (* (a p 0) (+ (a p 1) (* 2 (a p 2)))) 4) 1 1 128
+                            (append (words-of s p nil)
+                                    (list (u32-w (* nblk (a p 4))) (u32-w (if (= (dt-of s 9) 7) 1 0)) (f32-w eps)))))))))))
+
+  ;; ---- safetensors ----
+
+  ;; Rank of a record.
+  (def- st-rank ((x any)) -> any (a x 0))
+  ;; Shape element i of a record.
+  (def- st-dim ((x any) (i any)) -> any (a (a x 1) i))
+  ;; Dtype code.
+  (def- st-dt ((x any)) -> any (a x 2))
+  ;; Bytes of one element.
+  (def- st-es ((x any)) -> any (a x 3))
+  ;; First byte, counted from the data start of the shard.
+  (def- st-begin ((x any)) -> any (a x 5))
+  ;; End of the bytes, counted from there too.
+  (def- st-end ((x any)) -> any (a x 6))
+  ;; Data start in the shard.
+  (def- st-data ((x any)) -> any (a x 7))
+  ;; Stored bytes of a record.
+  (def- st-bytes ((x any)) -> any (- (st-end x) (st-begin x)))
+  ;; Usage errors of a loader by mode (kind 0) and batch errors by st-batch code (kind 1).
+  (def- st-err ((kind any) (code any)) -> any
+    (rterr "ERR_INVALID_ARG"
+      (if (= kind 0)
+        (cond ((= code 3) "AWQ_LOAD_SAFETENSORS_AWQ_SLICED expects fid pk so zo 128 tok1 [..tok8]")
+              ((= code 1) "AWQ_LOAD_SAFETENSORS_GPTQ expects fid pk so zo perm|0 128 zbias(0|1) prefix...")
+              (t "AWQ_LOAD_SAFETENSORS_AWQ expects fid pk so zo 128 prefix..."))
+        (cond ((= code -2) "AWQ_LOAD: mismatched K or invalid projection dimensions")
+              ((= code -3) "AWQ_LOAD: output geometry or launch grid overflow")
+              (t "AWQ_LOAD: destination buffer too small or wrong dtype")))))
+  ;; Projection token as (prefix sliced? r0 nr c0 nc), or nil. The prefix is percent-decoded, and "@r0:nr:c0:nc" after the
+  ;; last at sign selects a slice.
+  (def- parse-sym-tok ((tok any)) -> any
+    (let* ((at (last-at tok (- (len tok) 1))) (n (if (< at 0) (len tok) at))
+           (pfx (if (or (= n 0) (>= n 512)) nil (pct-decode tok 0 n (strbuf-new 64))))
+           (vs (if (< at 0) (list 0 0 0 0) (map-u64 (s/split-char (substring tok (+ at 1) (len tok)) 58)))))
+      (if (or (null pfx) (not (= (len vs) 4)) (not (null (member nil vs)))) nil
+        (cons pfx (cons (>= at 0) vs)))))
+  ;; Last at sign.
+  (def- last-at ((s any) (i any)) -> any
+    (cond
+      ((< i 0) -1)
+      ((= (byte s i) 64) i)
+      (t (last-at s (- i 1)))))
+  ;; Percent-decodes s from i to n onto acc. A decoded NUL or a bad escape is nil.
+  (def- pct-decode ((s str) (i i64) (n i64) (acc !strbuf)) -> any
+    (cond
+      ((fx>= i n) (strbuf-to-str acc))
+      ((not (fx= (byte s i) 37)) (pct-decode s (fx+ i 1) n (strbuf-push-byte! acc (byte s i))))
+      ((fx> (fx+ i 3) n) nil)
+      (t (let ((h (hexval (byte s (fx+ i 1)))) (l (hexval (byte s (fx+ i 2)))))
+           (if (or (fx< h 0) (fx< l 0) (fx= (fx+ h l) 0)) nil
+             (pct-decode s (fx+ i 3) n (strbuf-push-byte! acc (fx+ (fx* h 16) l))))))))
+  ;; Value of a hex digit, or -1.
+  (def- hexval ((c i64)) -> i64
+    (cond ((and (>= c 48) (<= c 57)) (- c 48))
+          ((and (>= c 65) (<= c 70)) (- c 55))
+          ((and (>= c 97) (<= c 102)) (- c 87))
+          (t -1)))
+  ;; Unsigned integers, nil for a bad one.
+  (def- map-u64 ((xs any)) -> any
+    (if (null xs) nil (cons (arg-u64 (car xs)) (map-u64 (cdr xs)))))
+  ;; Records of one projection as (ok . (qweight qzeros scales g_idx?)). g_idx is optional and only read when wanted.
+  (def- (st-triplet rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (pfx any) (want-g any)) -> any !e
+    (if (>= (len pfx) 552) (rterr "ERR_INVALID_ARG" "AWQ_LOAD: tensor prefix too long")
+      (let ((w (drv st 'st-lookup (list f (cat pfx ".qweight")))) (z (drv st 'st-lookup (list f (cat pfx ".qzeros"))))
+            (sc (drv st 'st-lookup (list f (cat pfx ".scales"))))
+            (g (if want-g (drv st 'st-lookup (list f (cat pfx ".g_idx"))) nil)))
+        (cond
+          ((or (null w) (null z) (null sc)) (rterr "ERR_NOT_FOUND" (cat "AWQ_LOAD: missing qweight/qzeros/scales for " (clip pfx 200))))
+          ((not (and (st-record? w) (st-record? z) (st-record? sc) (or (null g) (st-record? g))))
+           (rterr "ERR_INTERNAL" (cat "AWQ_LOAD: malformed tensor record for " (clip pfx 200))))
+          (t (cons 'ok (list w z sc g)))))))
+  ;; True when a record has its ten fields, a shape of its rank and an ordered byte range.
+  (def- st-record? ((x any)) -> any
+    (and (pairp x) (integerp (car x)) (values? (a x 1) (car x) 'int) (values? (slice-list x 2 7) 7 'int) (<= (st-begin x) (st-end x)) (stringp (a x 9))))
+  ;; First n bytes of s.
+  (def- clip ((s any) (n any)) -> any (if (> (len s) n) (substring s 0 n) s))
+  ;; g_idx metadata coverage.
+  (def- gidx-ok? ((t any) (c0 any) (nc any) (whole any)) -> any
+    (or (null t)
+        (let ((n (st-dim t 0)) (bytes (st-bytes t)))
+          (and (= (st-rank t) 1) (= (st-dt t) 2) (= (int-mod bytes 4) 0) (= (/ bytes 4) n)
+               (<= c0 n) (<= nc (- n c0)) (or (not whole) (= n nc))))))
+  ;; Geometry of a triplet: (rows cols nr nc) of the projection and its slice, or nil. A nonzero exp-n or exp-k is required.
+  (def- st-geometry ((ts any) (gptq any) (tok any) (exp-n any) (exp-k any)) -> any
+    (let* ((w (a ts 0)) (z (a ts 1)) (sc (a ts 2)) (rank2 (and (= (st-rank w) 2) (= (st-rank z) 2) (= (st-rank sc) 2))))
+      (if (or (not rank2) (null (member (st-dt w) (list 2 3))) (null (member (st-dt z) (list 2 3))) (< (scale-code (st-dt sc)) 0))
+        nil
+        (let* ((kf (* (st-dim w 0) (if gptq 8 1))) (nf (* (st-dim w 1) (if gptq 1 8))) (gf (/ kf 128)) (sliced (a tok 1))
+               (r0 (if sliced (a tok 2) 0)) (nr (if sliced (a tok 3) nf)) (c0 (if sliced (a tok 4) 0)) (nc (if sliced (a tok 5) kf)))
+          (if (or (< kf 128) (not (= (int-mod kf 128) 0)) (< nf 8) (not (= (int-mod nf 8) 0))
+                  (not (= (st-dim z 0) gf)) (not (= (st-dim z 1) (/ nf 8))) (not (= (st-dim sc 0) gf)) (not (= (st-dim sc 1) nf))
+                  (and (> exp-n 0) (not (= nf exp-n))) (and (> exp-k 0) (not (= kf exp-k)))
+                  (< nr 8) (not (= (int-mod nr 8) 0)) (not (= (int-mod r0 8) 0))
+                  (< nc 128) (not (= (int-mod nc 128) 0)) (not (= (int-mod c0 128) 0)) (> (+ r0 nr) nf) (> (+ c0 nc) kf))
+            nil
+            (list r0 nr c0 nc))))))
+  ;; Upload sizes (qweight qzeros scales) of a projection: whole tensors for modes 0 and 1, packed slices for mode 3 and
+  ;; nothing for mode 2, which transposes scales on the host.
+  (def- proj-bytes ((mode any) (ts any) (g any)) -> any
+    (let ((nr (a g 1)) (nc (a g 3)))
+      (cond
+        ((< mode 2) (list (st-bytes (a ts 0)) (st-bytes (a ts 1)) (st-bytes (a ts 2))))
+        ((= mode 2) (list 0 0 0))
+        (t (list (* nc (/ nr 2)) (* (/ nc 128) (/ nr 2)) (* (/ nc 128) nr (st-es (a ts 2))))))))
+  ;; Rows of one stored tensor under the slice g, as (row-bytes copy-bytes column-bytes offset rows whole? columns), or nil.
+  ;; kind is 0 for qweight, 1 for qzeros and 2 for scales.
+  (def- storage-plan ((kind any) (gptq any) (g any) (x any)) -> any
+    (let* ((width (st-dim x 1)) (es (st-es x)) (packed (or (= kind 1) (and (= kind 0) (not gptq))))
+           (per-row (cond ((> kind 0) 128) (gptq 8) (t 1)))
+           (cols (if packed (/ (a g 1) 8) (a g 1))) (col (if packed (/ (a g 0) 8) (a g 0)))
+           (off (+ (st-data x) (st-begin x) (* (/ (a g 2) per-row) width es))))
+      (if (or (> (+ col cols) width) (> off 18446744073709551615) (and (not (= es 4)) (or (not (= kind 2)) (not (= es 2))))) nil
+        (list (* width es) (* cols es) (* col es) off (/ (a g 3) per-row) (= cols width) cols))))
+  ;; Batch plan over items: (rows K groups scratch-bytes scale-bytes packed-words launches), or the code of an st-err.
+  ;; dst is (packed scales zeros? perm?).
+  (def- st-batch ((items any) (mode any) (dst any)) -> any
+    (let* ((k (a (a (car items) 1) 3)) (tot (sum-rows items k 0)) (g (/ k 128)) (sc (* (if (< tot 0) 0 tot) g))
+           (pk (w4t-words2 (if (< tot 0) 0 tot) k)))
+      (cond
+        ((< tot 0) -2)
+        ((or (> g 65535) (> tot 4294967280) (and (= mode 2) (not (= (int-mod tot 16) 0))) (and (= mode 3) (> sc 549755813632))) -3)
+        ((or (not (afit dst 0 3 pk)) (not (afit dst 1 0 sc)) (and (not (= mode 2)) (not (afit dst 2 9 sc)))
+             (and (= mode 1) (present? dst 3) (not (afit dst 3 2 k)))) -4)
+        (t (list tot k g (max-bytes items (list 0 0 0)) (* sc 4) pk (batch-rows items mode g 0 nil))))))
+  ;; Total rows of the items, or -1 when one has another K.
+  (def- sum-rows ((items any) (k any) (acc any)) -> any
+    (cond ((null items) acc)
+          ((not (= (a (a (car items) 1) 3) k)) -1)
+          (t (sum-rows (cdr items) k (+ acc (a (a (car items) 1) 1))))))
+  ;; Largest qweight, qzeros and scales upload.
+  (def- max-bytes ((items any) (acc any)) -> any
+    (if (null items) acc
+      (let ((b (a (car items) 2)))
+        (max-bytes (cdr items) (list (max2 (a acc 0) (a b 0)) (max2 (a acc 1) (a b 1)) (max2 (a acc 2) (a b 2)))))))
+  ;; Larger of two integers.
+  (def- max2 ((x any) (y any)) -> any (if (> x y) x y))
+  ;; Row offset, both repack grids and row count of each item.
+  (def- batch-rows ((items any) (mode any) (g any) (roff any) (acc any)) -> any
+    (if (null items) (reverse acc)
+      (let ((n (a (a (car items) 1) 1)))
+        (batch-rows (cdr items) mode g (+ roff n)
+                    (cons (list roff (ceil-div (* (/ n 8) (if (or (= mode 1) (= mode 2)) g 1)) 8) (ceil-div (* n g) 256) n) acc)))))
+  ;; One item (records (r0 nr c0 nc) bytes) per token.
+  (def- (st-items rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (f any) (toks any) (acc any)) -> any !e
+    (if (null toks) (cons 'ok (reverse acc))
+      (let ((tok (if (>= mode 2) (parse-sym-tok (car toks)) (list (car toks) nil 0 0 0 0))) (gptq (or (= mode 1) (= mode 2))))
+        (if (null tok) (rterr "ERR_INVALID_ARG" "AWQ_LOAD: invalid projection token")
+          (let ((tri (st-triplet st f (car tok) gptq)))
+            (if (err-p tri) tri
+              (let ((g (st-geometry (cdr tri) gptq tok 0 0)))
+                (if (null g)
+                  (rterr "ERR_INVALID_ARG" (cat "AWQ_LOAD: bad rank/dtype/shape/slice for " (clip (car tok) 160)))
+                  (st-items st mode f (cdr toks) (cons (list (cdr tri) g (proj-bytes mode (cdr tri) g)) acc))))))))))
+  ;; True when every g_idx of the items covers its columns.
+  (def- items-gidx-ok? ((items any) (whole any)) -> any
+    (or (null items)
+        (let ((g (a (car items) 1)))
+          (and (gidx-ok? (a (car (car items)) 3) (a g 2) (a g 3) whole) (items-gidx-ok? (cdr items) whole)))))
+  ;; Checks destinations before the module load and the file lookups, then plans the batch. mode is 0 AWQ, 1 GPTQ,
+  ;; 2 symmetric GPTQ and 3 sliced AWQ. Returns (ok . (items plan)).
+  (def- (st-prepare rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (f any) (toks any) (gsz any) (zbias any) (dst any)) -> any !e
+    (cond
+      ((or (and (not (= mode 2)) (not (= gsz 128))) (and (= mode 1) (not (= zbias 0)) (not (= zbias 1)))) (st-err 0 mode))
+      ((or (not (low0? (dev dst 0) 15)) (and (= mode 3) (not (low0? (dev dst 1) 3))) (outputs-ov? dst (list 0 1 2 3) 0))
+       (rterr "ERR_INVALID_ARG" "AWQ_LOAD: overlapping or misaligned destination slots"))
+      (t (let* ((e (awq-ensure st)) (items (if (err-p e) e (st-items st mode f toks nil)))
+                (plan (if (err-p items) nil (st-batch (cdr items) mode dst))))
+           (cond
+             ((err-p items) items)
+             ((integerp plan) (st-err 1 plan))
+             ((and (= mode 1) (not (items-gidx-ok? (cdr items) t)))
+              (rterr "ERR_INVALID_ARG" "AWQ_LOAD_SAFETENSORS_GPTQ: bad g_idx shape/dtype"))
+             ((and (= mode 2) (not (items-gidx-ok? (cdr items) nil)))
+              (rterr "ERR_INVALID_ARG" "SYMGPTQ: invalid g_idx tensor"))
+             (t (cons 'ok (list (cdr items) plan))))))))
+  ;; Entry gate of the loaders. Returns (ok . file), with nil for an unknown file id.
+  (def- (st-enter rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (short any) (fid any)) -> any !e
+    (cond
+      ((rt-capturing? st)
+       (rterr "ERR_CAPTURE" (cat verb (if short " outside capture" " is not allowed during CUDA Graph capture"))))
+      ((not (sm80? st))
+       (rterr "ERR_UNSUPPORTED" (cat verb (if short " requires sm_80+ CUDA" " requires an sm_80+ CUDA device"))))
+      (t (let ((r (awq-ready st nil verb)))
+           (if (err-p r) r (cons 'ok (if (null fid) nil (drv st 'st-file (list fid)))))))))
+  ;; Claims the upload scratch. A side stream first joins its earlier users, and a load that ends with a drain retires
+  ;; earlier staged transfers, so that a pending one later belongs to this load. A failed wait for those poisons the session.
+  (def- (awq-begin rt !e :where (QuantDriver rt !e)) ((st rt) (drains any) (verb any)) -> any !e
+    (let* ((side (ask st 'side-stream)) (j (if side (awq-join st verb) (okay))))
+      (sub-put! st "awq-queued" nil)
+      (cond
+        ((err-p j) j)
+        ((and (or side drains) (cu-bad? (ask st 'st-wait-bufs)))
+         (rterr (if (rt-poisoned? st) "ERR_SESSION_POISONED" "ERR_DIST_TIMEOUT") (cat verb ": staged upload event sync failed")))
+        (t (okay)))))
+  ;; Notes that a load queued device work, unless the step failed before that.
+  (def- (queued! rt !e :where (QuantDriver rt !e)) ((st rt) (r any)) -> any !e (if (ok-p r) (let () (sub-put! st "awq-queued" t) r) r))
+  ;; Loader tail: drains the work this load queued, because the upload scratch is session-wide. A failed drain poisons the
+  ;; session. A load that was refused before it queued anything neither drains nor poisons.
+  (def- (awq-finish rt !e :where (QuantDriver rt !e)) ((st rt) (rc any) (verb any)) -> any !e
+    (if (and (or (ok-p rc) (sub-get st "awq-queued") (equal (rterr-code (cdr rc)) "ERR_CUDA"))
+             (cu-bad? (drv st 'stream-sync (list (rt-stream st)))))
+      (let () (ask st 'poison) (if (ok-p rc) (rterr "ERR_CUDA" (cat verb ": sync failed")) rc))
+      rc))
+
+  ;; ---- device-side loads ----
+
+  ;; Uploads the stored rows of one record to dst: a whole tensor in one piece, a slice row by row.
+  (def- (st-send rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (x any) (pl any) (dst any)) -> any !e
+    (queued! st
+      (if (a pl 5)
+        (service st 'st-upload (list f x (a pl 3) (* (a pl 4) (a pl 1)) dst (rt-stream st)))
+        (service st 'st-upload-strided
+                 (list f x (a pl 3) (a pl 4) (car pl) (a pl 2) (a pl 1) (a pl 1) dst (rt-stream st))))))
+  ;; Uploads the three records of an item. rows holds their storage plans, or nil to send each record as it is stored.
+  (def- (load-uploads rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (ts any) (rows any) (src any)) -> any !e
+    (if (null src) (okay)
+      (let* ((x (car ts))
+             (r (if (null rows)
+                  (queued! st (service st 'st-upload (list f x (+ (st-data x) (st-begin x)) (st-bytes x) (car src) (rt-stream st))))
+                  (queued! st (service st 'st-upload-strided
+                    (let ((pl (car rows)))
+                      (list f x (a pl 3) (a pl 4) (car pl) (a pl 2) (a pl 1) (a pl 1) (car src) (rt-stream st))))))))
+        (if (err-p r) r (load-uploads st f (cdr ts) (cdr rows) (cdr src))))))
+  ;; Uploads and repacks the items in order. Returns (result . finished items).
+  (def- (load-projs rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (f any) (items any) (rows any) (plan any) (launches any) (src any) (dst any) (perm any) (zbias any) (done any)) -> any !e
+    (if (null items) (cons (okay) done)
+      (let* ((ts (car (car items))) (q (car launches)) (up (load-uploads st f ts (car rows) src))
+             (r (if (err-p up) up
+                  (queued! st
+                    (repack-pair st (= mode 1) src perm dst (a q 3) (a plan 1) (a plan 2) (a plan 0) (a q 0)
+                                 (scale-code (st-dt (a ts 2))) zbias (a q 1) (a q 2))))))
+        (if (err-p r) (cons r done)
+          (load-projs st mode f (cdr items) (cdr rows) plan (cdr launches) src dst perm zbias (+ done 1))))))
+  ;; Storage plans of all sliced items, or 'bad when an offset leaves the shard address range.
+  (def- slice-rows ((items any)) -> any
+    (if (null items) nil
+      (let* ((ts (car (car items))) (g (a (car items) 1)) (rest (slice-rows (cdr items)))
+             (row (list (storage-plan 0 nil g (a ts 0)) (storage-plan 1 nil g (a ts 1)) (storage-plan 2 nil g (a ts 2)))))
+        (if (or (eq rest 'bad) (not (null (member nil row)))) 'bad (cons row rest)))))
+  ;; g_idx sources of the items for perm-prep.
+  (def- gidx-sources ((f any) (items any)) -> any
+    (if (null items) nil
+      (cons (let ((x (a (car (car items)) 3))) (if (null x) nil (list f x))) (gidx-sources f (cdr items)))))
+  ;; Runs a planned load after its scratch is claimed.
+  (def- (awq-load-run rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (verb any) (f any) (items any) (plan any) (dst any) (zbias any) (rows any)) -> any !e
+    (let* ((b (awq-begin st (= mode 3) verb)) (need (a plan 3)) (lv "AWQ_LOAD_SAFETENSORS")
+           (qw (if (err-p b) b (awq-scratch st "awq-qw" (a need 0) lv)))
+           (qz (if (err-p qw) qw (awq-scratch st "awq-qz" (a need 1) lv)))
+           (sc (if (err-p qz) qz (awq-scratch st "awq-sc" (a need 2) lv)))
+           (perm (cond ((err-p sc) sc)
+                       ((= mode 1) (perm-prep st (gidx-sources f items) (a dst 3) (a plan 1) nil))
+                       (t (cons 'ok (list 0 0))))))
+      (if (err-p perm) perm
+        (let* ((r (load-projs st mode f items rows plan (a plan 6) (list (cdr qw) (cdr qz) (cdr sc))
+                              (list (dev dst 0) (dev dst 1) (dev dst 2)) (a (cdr perm) 0) zbias 0))
+               (rc (if (or (= mode 3) (ask st 'side-stream)) (awq-finish st (car r) verb) (car r))))
+          (if (or (ok-p rc) (and (not (= mode 3)) (not (rt-poisoned? st)))) (drv st 'st-count (list (* 3 (cdr r)))) nil)
+          rc))))
+  ;; AWQ_LOAD_SAFETENSORS_AWQ (mode 0), _SLICED (3): fid packed scales zeros 128 prefix..., and _GPTQ (1): fid packed scales
+  ;; zeros perm? 128 zbias prefix...
+  (def- (awq-load rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (args any)) -> any !e
+    (let* ((verb (if (= mode 3) "AWQ_LOAD_SAFETENSORS_AWQ_SLICED" "AWQ_LOAD_SAFETENSORS"))
+           (from (if (= mode 1) 7 5)) (np (- (len args) from))
+           (ent (st-enter st verb (= mode 3) (if (< np 1) nil (car args)))) (f (if (err-p ent) nil (cdr ent)))
+           (d3 (if (or (null f) (> np 8)) nil (slots-of st (slice-list args 1 3) 3 0)))
+           (pout (if (and (= mode 1) (not (null d3))) (slots-of st (slice-list args 4 1) 1 1) (list nil)))
+           (p (if (= mode 1) (ints-of args 5 2) (ints-of args 4 1))) (zbias (if (= mode 1) (a p 1) 0)))
+      (cond
+        ((err-p ent) ent)
+        ((null d3)
+         (if (= mode 3) (st-err 0 mode)
+           (rterr "ERR_INVALID_ARG" "AWQ_LOAD_SAFETENSORS: invalid fid/destinations/prefix count")))
+        ((or (null pout) (null p)) (st-err 0 mode))
+        (t (let* ((dst (append d3 pout)) (prep (st-prepare st mode f (slice-list args from np) (car p) zbias dst))
+                  (rows (if (or (err-p prep) (not (= mode 3))) nil (slice-rows (cadr prep)))))
+             (cond
+               ((err-p prep) prep)
+               ((eq rows 'bad) (rterr "ERR_INVALID_ARG" "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: shard offset overflow"))
+               (t (awq-load-run st mode verb f (cadr prep) (a (cdr prep) 1) dst zbias rows))))))))
+
+  ;; ---- symmetric GPTQ ----
+
+  ;; Reads row g of a stored slice through the core as a list of the kind's values.
+  (def- (sym-row rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (x any) (pl any) (g any) (kind any) (what any)) -> any !e
+    (let ((r (service st 'st-read (list f x (+ (a pl 3) (* g (car pl)) (a pl 2)) (a pl 1) kind))))
+      (if (or (err-p r) (not (values? (cdr r) (a pl 6) (if (eq kind 'f64) 'f64 'int)))) (rterr "ERR_IO" (cat "SYMGPTQ: " what " read failed")) r)))
+  ;; Checks that every zero point of rows g on is 7, which the kernels read as 8.
+  (def- (sym-qzeros rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (x any) (pl any) (g any)) -> any !e
+    (if (= g (a pl 4)) (okay)
+      (let* ((r (sym-row st f x pl g 'u32 "qzeros")) (bad (if (err-p r) nil (first-bad-zero (cdr r)))))
+        (cond ((err-p r) r)
+              ((not (null bad))
+               (rterr "ERR_INVALID_ARG" (cat "SYMGPTQ: non-symmetric qzeros " (hex8 bad) " (expected 0x77777777)")))
+              (t (sym-qzeros st f x pl (+ g 1)))))))
+  ;; First word that is not 0x77777777, or nil.
+  (def- first-bad-zero ((xs any)) -> any
+    (cond ((null xs) nil) ((not (= (car xs) 2004318071)) (car xs)) (t (first-bad-zero (cdr xs)))))
+  ;; 0x%08x formatting.
+  (def- hex8 ((v any)) -> any (cat "0x" (hex-digits v 8)))
+  ;; Hex digits.
+  (def- hex-digits ((v any) (n any)) -> any
+    (if (= n 0) ""
+      (cat (hex-digits (u64-shr v 4) (- n 1))
+           (nth-or (list "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "a" "b" "c" "d" "e" "f") (u64-and v 15) ""))))
+  ;; Scale rows g on as f32 bits, in reverse on top of rows.
+  (def- (sym-scales rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (x any) (pl any) (g any) (rows any)) -> any !e
+    (if (= g (a pl 4)) (cons 'ok rows)
+      (let ((r (sym-row st f x pl g 'f64 "scales")))
+        (cond ((err-p r) r)
+              ((not (all-finite? (cdr r))) (rterr "ERR_INVALID_ARG" "SYMGPTQ: non-finite scale"))
+              (t (sym-scales st f x pl (+ g 1) (cons (f32-bits-list (cdr r)) rows)))))))
+  ;; True when every value is finite as f32.
+  (def- all-finite? ((xs any)) -> any (or (null xs) (and (f32-finite? (car xs)) (all-finite? (cdr xs)))))
+  ;; f32 bits of each value.
+  (def- f32-bits-list ((xs any)) -> any (if (null xs) nil (cons (f64->f32-bits (car xs)) (f32-bits-list (cdr xs)))))
+  ;; Transposes group rows given in reverse and appends the result, in reverse, to acc: [G, nr] becomes [nr, G].
+  (def- transpose-onto ((rows any) (acc any)) -> any
+    (if (null (car rows)) acc (transpose-onto (tails rows) (append (heads rows) acc))))
+  ;; First element of each row.
+  (def- heads ((rows any)) -> any (if (null rows) nil (cons (car (car rows)) (heads (cdr rows)))))
+  ;; Each row without its first element.
+  (def- tails ((rows any)) -> any (if (null rows) nil (cons (cdr (car rows)) (tails (cdr rows)))))
+  ;; True when the codes are the identity from column c on.
+  (def- sym-gidx? ((gi any) (c any)) -> any (or (null gi) (and (= (car gi) (/ c 128)) (sym-gidx? (cdr gi) (+ c 1)))))
+  ;; Checks the optional g_idx of a symmetric projection.
+  (def- (sym-order rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (x any) (c0 any) (nc any)) -> any !e
+    (if (null x) (okay)
+      (let ((chk (service st 'st-check-size (list f x))))
+        (cond
+          ((err-p chk) chk)
+          ((not (gidx-ok? x c0 nc nil)) (rterr "ERR_INVALID_ARG" "SYMGPTQ: invalid g_idx tensor"))
+          (t (let ((r (service st 'st-read (list f x (+ (st-data x) (st-begin x) (* c0 4)) (* nc 4) 'i32))))
+               (cond
+                 ((or (err-p r) (not (values? (cdr r) nc 'int))) (rterr "ERR_IO" "SYMGPTQ: g_idx read failed"))
+                 ((not (sym-gidx? (cdr r) c0))
+                  (rterr "ERR_INVALID_ARG" "SYMGPTQ: desc_act / non-identity g_idx not supported"))
+                 (t (okay)))))))))
+  ;; Host part of one symmetric projection: zero points, then g_idx, then scales. Returns (ok . scales), the reversed f32
+  ;; bits of [nr, G] on top of acc.
+  (def- (sym-host rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (ts any) (g any) (acc any)) -> any !e
+    (let* ((zp (storage-plan 1 t g (a ts 1))) (sp (storage-plan 2 t g (a ts 2)))
+           (r1 (service st 'st-check-size (list f (a ts 1))))
+           (r2 (cond ((err-p r1) r1) ((null zp) (rterr "ERR_INVALID_ARG" "SYMGPTQ: qzeros size overflow"))
+                     (t (sym-qzeros st f (a ts 1) zp 0))))
+           (r3 (if (err-p r2) r2 (sym-order st f (a ts 3) (a g 2) (a g 3))))
+           (r4 (if (err-p r3) r3 (service st 'st-check-size (list f (a ts 2)))))
+           (r5 (cond ((err-p r4) r4) ((null sp) (rterr "ERR_INVALID_ARG" "SYMGPTQ: scales size overflow"))
+                     (t (sym-scales st f (a ts 2) sp 0 nil)))))
+      (if (err-p r5) r5 (cons 'ok (transpose-onto (cdr r5) acc)))))
+  ;; One symmetric projection: checks it on the host, uploads the weights and repacks them at (dst, row-off).
+  (def- (sym-exec rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (ts any) (g any) (dst any) (row-off any) (acc any)) -> any !e
+    (let* ((h (sym-host st f ts g acc)) (pl (storage-plan 0 t g (a ts 0))) (nr (a g 1)) (nc (a g 3)))
+      (cond
+        ((err-p h) h)
+        ((or (null pl) (> nc 8388480)) (rterr "ERR_INVALID_ARG" "SYMGPTQ: qweight slice size/grid overflow"))
+        (t (let* ((ws (awq-scratch st "awq-qw" (* (a pl 4) (a pl 1)) "SYMGPTQ"))
+                  (up (if (err-p ws) ws (st-send st f (a ts 0) pl (cdr ws))))
+                  (r (if (err-p up) up
+                       (queued! st
+                         (awq-launch st 2 (ceil-div (* (/ nr 8) (/ nc 128)) 8) 1 1 256
+                                     (list (raw-ptr-w (cdr ws)) (raw-ptr-w 0) (raw-ptr-w dst) (u32-w nr) (u32-w nc) (u32-w row-off)))))))
+             (if (err-p r) r h))))))
+  ;; Symmetric items in order. Returns (ok . reversed scales).
+  (def- (sym-projs rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (items any) (launches any) (dst any) (acc any)) -> any !e
+    (if (null items) (cons 'ok acc)
+      (let ((r (sym-exec st f (car (car items)) (a (car items) 1) dst (car (car launches)) acc)))
+        (if (err-p r) r (sym-projs st f (cdr items) (cdr launches) dst (cdr r))))))
+  ;; Uploads reversed f32 bits.
+  (def- (send-scales rt !e :where (QuantDriver rt !e)) ((st rt) (dst any) (bits any) (msg any)) -> any !e
+    (queued! st (drv! st 'htod-f32 (list dst (reverse bits) (rt-stream st)) msg)))
+  ;; AWQ_LOAD_SYMGPTQ_W4 fid packed scales token1 [... token8].
+  (def- (awq-sym-w4 rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((verb "AWQ_LOAD_SYMGPTQ_W4") (np (- (len args) 3)) (ent (st-enter st verb t (if (< np 1) nil (car args))))
+           (f (if (err-p ent) nil (cdr ent))) (d2 (if (or (null f) (> np 8)) nil (slots-of st (slice-list args 1 2) 2 0)))
+           (dst (append d2 (list nil nil))))
+      (cond
+        ((err-p ent) ent)
+        ((null d2) (rterr "ERR_INVALID_ARG" "AWQ_LOAD_SYMGPTQ_W4 expects fid packed scales tok1 [..tok8]"))
+        (t (let* ((prep (st-prepare st 2 f (slice-list args 3 np) 128 0 dst)) (b (if (err-p prep) prep (awq-begin st t verb))))
+             (if (err-p b) b
+               (let* ((r (sym-projs st f (cadr prep) (a (a (cdr prep) 1) 6) (dev dst 0) nil))
+                      (sent (if (err-p r) r (send-scales st (dev dst 1) (cdr r) "AWQ_LOAD_SYMGPTQ_W4: scale upload failed")))
+                      (rc (awq-finish st sent verb)))
+                 (if (ok-p rc) (drv st 'st-count (list (* np 3))) nil)
+                 rc)))))))
+  ;; Geometry of a MoE load as (gate/up words, down words) per expert, or nil. p is layer E e0 I i0 I_full D.
+  (def- moe-plan ((dst any) (p any)) -> any
+    (let ((layer (a p 0)) (e (a p 1)) (e0 (a p 2)) (i (a p 3)) (i0 (a p 4)) (ifull (a p 5)) (d (a p 6)))
+      (if (or (< layer 0) (< e 1) (> e 256) (< e0 0) (> e0 4096) (< i 128) (not (low0? i 127)) (< i0 0) (not (low0? i0 127))
+              (< ifull 128) (not (low0? ifull 127)) (> (+ i0 i) ifull) (< d 128) (not (low0? d 127))
+              (> (* 2 i) 4294967295)) nil
+        (let ((guw (w4t-words2 (* 2 i) d)) (dnw (w4t-words2 d i)))
+          (if (or (not (afit dst 0 3 (* e guw))) (not (afit dst 1 0 (* e 2 i (/ d 128)))) (not (afit dst 2 3 (* e dnw)))
+                  (not (afit dst 3 0 (* e d (/ i 128)))) (not (low0? (dev dst 0) 15)) (not (low0? (dev dst 2) 15))
+                  (outputs-ov? dst (list 0 1 2 3) 0)) nil
+            (list guw dnw))))))
+  ;; Gate, up and down (k = 0 to 2) of the experts from e on. gu and dn are the reversed scales so far.
+  (def- (moe-projs rt !e :where (QuantDriver rt !e)) ((st rt) (f any) (dst any) (p any) (words any) (e any) (k any) (gu any) (dn any)) -> any !e
+    (cond
+      ((= e (a p 1)) (cons 'ok (list gu dn)))
+      ((= k 3) (moe-projs st f dst p words (+ e 1) 0 gu dn))
+      (t (let* ((down (= k 2)) (i (a p 3)) (i0 (a p 4)) (d (a p 6))
+                (pfx (cat "model.layers." (str (car p)) ".mlp.experts." (str (+ (a p 2) e)) "."
+                          (nth-or (list "gate_proj" "up_proj" "down_proj") k "")))
+                (tri (st-triplet st f pfx t))
+                (g (if (err-p tri) nil
+                     (st-geometry (cdr tri) t (list pfx nil 0 0 0 0) (if down d (a p 5)) (if down (a p 5) d)))))
+           (cond
+             ((err-p tri) tri)
+             ((null g) (rterr "ERR_INVALID_ARG" (cat "SYMGPTQ: bad rank/dtype/shape for " (clip pfx 200))))
+             (t (let ((r (sym-exec st f (cdr tri) (if down (list 0 d i0 i) (list i0 i 0 d))
+                                   (+ (dev dst (if down 2 0)) (* e (a words (if down 1 0)) 4)) (if down 0 (* k i)) (if down dn gu))))
+                  (cond ((err-p r) r)
+                        (down (moe-projs st f dst p words e 3 gu (cdr r)))
+                        (t (moe-projs st f dst p words e (+ k 1) (cdr r) dn))))))))))
+  ;; AWQ_LOAD_SYMGPTQ_MOE_W4 fid layer E e0 I i0 I_full D gate_up_packed gate_up_scales down_packed down_scales.
+  (def- (awq-sym-moe rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((verb "AWQ_LOAD_SYMGPTQ_MOE_W4") (ent (st-enter st verb t (car args))) (f (if (err-p ent) nil (cdr ent)))
+           (p (ints-of args 1 7)) (dst (if (null f) nil (slots-of st (slice-list args 8 4) 4 0)))
+           (words (if (or (null p) (null dst)) nil (moe-plan dst p))) (msg "AWQ_LOAD_SYMGPTQ_MOE_W4: scale upload failed"))
+      (cond
+        ((err-p ent) ent)
+        ((or (null p) (null dst))
+         (rterr "ERR_INVALID_ARG" "AWQ_LOAD_SYMGPTQ_MOE_W4 expects fid layer E e0 I i0 If D pgu sgu pdn sdn"))
+        ((null words) (rterr "ERR_INVALID_ARG" "AWQ_LOAD_SYMGPTQ_MOE_W4: geometry/buffer/alignment mismatch"))
+        (t (let* ((e (awq-ensure st)) (b (if (err-p e) e (awq-begin st t verb))))
+             (if (err-p b) b
+               (let* ((r (moe-projs st f dst p words 0 0 nil nil))
+                      (s1 (if (err-p r) r (send-scales st (dev dst 1) (cadr r) msg)))
+                      (s2 (if (err-p s1) s1 (send-scales st (dev dst 3) (a (cdr r) 1) msg)))
+                      (rc (awq-finish st s2 verb)))
+                 (if (ok-p rc) (drv st 'st-count (list (* (a p 1) 9))) nil)
+                 rc)))))))
+
+  ;; ---- dispatch ----
+
+  ;; AWQ verbs: name, fixed arity or -1, id.
+  (def- awq-verbs () -> any
+    (list (list "AWQ_PREPARE" 0 1) (list "AWQ_PLAN" 3 2)
+          (list "AWQ_REPACK_AWQ" 10 3) (list "AWQ_REPACK_GPTQ" 13 4)
+          (list "AWQ_LOAD_SAFETENSORS_AWQ" -1 5)
+          (list "AWQ_LOAD_SAFETENSORS_AWQ_SLICED" -1 6)
+          (list "AWQ_LOAD_SAFETENSORS_GPTQ" -1 7)
+          (list "AWQ_LOAD_SYMGPTQ_W4" -1 8) (list "AWQ_LOAD_SYMGPTQ_MOE_W4" 12 9)
+          (list "AWQ_W4_GEMM" 14 10) (list "AWQ_W4_DEQUANT" 7 11)
+          (list "AWQ_QKNORM_ROPE_KV_WRITE_FP8" 17 12) (list "AWQ_TRIM_SCRATCH" 0 13)))
+  ;; Verb names this family owns.
+  (def awq-verb-names () -> any (verb-names (awq-verbs)))
+  ;; AWQ_PREPARE: loads the AWQ kernels, those of the Llama-3 and Qwen3-MoE engines behind the same layout, and W4 turbo.
+  (def- (awq-prepare rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (let* ((e (awq-ensure st)) (x (if (err-p e) e (service st 'ensure-sibling-modules (list (list "llama3" "qwen3-moe"))))))
+      (if (err-p x) x (w4t-ensure st))))
+  ;; Runs one AWQ verb.
+  (def (awq-dispatch rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let* ((row (verb-row (awq-verbs) verb)) (want (a row 1)))
+      (cond
+        ((not (sm80? st)) (rterr "ERR_UNSUPPORTED" "AWQ/GPTQ kernels require an sm_80+ NVIDIA CUDA device"))
+        ((and (>= want 0) (not (= (len args) want))) (rterr "ERR_PARSE" (cat verb " expects " (str want) " args")))
+        (t (case (a row 2)
+             (1 (awq-prepare st))
+             (2 (awq-plan st args))
+             ((3 4) (awq-repack st (= (a row 2) 4) args))
+             (5 (awq-load st 0 args))
+             (6 (awq-load st 3 args))
+             (7 (awq-load st 1 args))
+             (8 (awq-sym-w4 st args))
+             (9 (awq-sym-moe st args))
+             (10 (awq-gemm st args))
+             (11 (awq-dequant st args))
+             (12 (awq-qknorm st args))
+             (else (awq-trim st))))))))
