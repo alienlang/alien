@@ -22,6 +22,7 @@
   ;; (entry bytes . entry count term) for each table.
   (data Row
     (Const (name str) (value i64))
+    (Product (name str) (lhs i64) (rhs i64) (value i64))
     (Size (ty str) (bytes i64))
     (Field (ty str) (path str) (off i64) (width i64))
     (FieldTypes (ty str) (fields (list str)) (field-ty str))
@@ -504,6 +505,8 @@
   (def- bound-rows () -> (list Row)
     (list (MaxSize "ampk_xxh64_state" 80) (MaxAlign "ampk_xxh64_state" 8) (MaxAlign "ampk_fenv_saved" 8)
           (MaxAlign "ampk_model" 8) (Nonzero "AMPK_METAL_MSL_LEN") (LittleEndian)
+          ;; SLAB_SPAN in ampk_wasm.c and grow-slab in ampk_wasm_s.als stop one page below 4 GiB.
+          (Product "Wasm32 slab top" 65535 65536 4294901760)
           (Capacity 1064976 16 (list (cons 64 (str (ad/tensor-count-max))) (cons 16 (str (ad/span-count-max)))))
           (Capacity 6291600 16 (list (cons 16 (str (ad/program-count-max))) (cons 32 "65536")
                                      (cons 64 "65536")))
@@ -574,6 +577,8 @@
   (def- render-row ((r Row) (lang str)) -> str
     (match r
       ((Const name v) (cat name " == " (str v)))
+      ((Product name lhs rhs v)
+       (cat "(/* " name " */ " (str lhs) "ull * " (str rhs) "ull) == " (str v)))
       ((Size ty n) (cat "sizeof(" ty ") == " (str n)))
       ((Field ty path off w)
        (cat "offsetof(" ty ", " path ") == " (str off) " && sizeof(((" ty " *)0)->" path ") == " (str w)))

@@ -128,6 +128,15 @@
   (def- policies ((rt Session)) -> bool !exec
     (let* ((h (Session-h rt)) (b (Session-ctl rt)) (p (Session-stage rt)) (n (Session-size rt))
            (bad (put (options) "metalProfilePolicy" 2)) (end (fx- (call h (vec "memoryBytes")) 32)))
+      ;; The Cold C ABI accepts null capacity pointers, and only writes one word for a nonnull pointer.
+      (let ((cap (fx+ b 256)))
+        (call h (vec "store" (fx+ cap 4) 165))
+        (expect h (vec "wasm" "wasm_ctl_buf" 0) b)
+        (expect h (vec "wasm" "wasm_ctl_buf" cap) b)
+        (expect h (vec "words" cap 2) (vec 16384 165))
+        (expect h (vec "wasm" "wasm_image_ingress" 0) 0)
+        (expect h (vec "wasm" "wasm_image_ingress" cap) 0)
+        (expect h (vec "words" cap 2) (vec 0 165)))
       (call h (vec "stage" 0 0 1152))
       (expect h (vec "_writeOpts" (map) 0) b)
       (begin rt p n 1)
@@ -151,6 +160,57 @@
       (expect h (vec "_writeOpts" (put (options) "forceTier" "nonexistent")) b)
       (begin rt p n 4)
       (expect h (vec "_writeOpts" (options)) b)))
+
+  ;; The test-only SIMD link retains both native file entry points without changing shipping exports.
+  ;; Invalid policy takes precedence over unsupported, and neither entry point may touch the model output.
+  (def- file-open-guards ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt)) (out (fx+ b 228)) (ep (fx+ b 64))
+           (sentinel 2779096485)
+           (msg "use ampk_wasi_open_fd or ampk_wasm_open_begin on WebAssembly"))
+      (expect h (vec "_writeOpts" (put (options) "metalProfilePolicy" 2)) b)
+      (call h (vec "store" out sentinel))
+      (expect h (vec "wasm" "open_fd" -1 b out ep) 1)
+      (expect-err h ep 1 "unknown metal_profile_policy")
+      (expect h (vec "u32" out) sentinel)
+      (expect h (vec "wasm" "open_path" 0 b out ep) 1)
+      (expect-err h ep 1 "unknown metal_profile_policy")
+      (expect h (vec "u32" out) sentinel)
+      (expect h (vec "wasm" "open_fd" -1 b 0 0) 1)
+      (expect h (vec "wasm" "open_path" 0 b 0 0) 1)
+      (expect h (vec "_writeOpts" (put (options) "metalProfilePolicy" 1)) b)
+      (expect h (vec "wasm" "open_fd" -1 b out ep) 4)
+      (expect-err h ep 4 msg)
+      (expect h (vec "u32" out) sentinel)
+      (expect h (vec "wasm" "open_path" 0 b out ep) 4)
+      (expect-err h ep 4 msg)
+      (expect h (vec "u32" out) sentinel)
+      (expect h (vec "wasm" "open_fd" -1 0 out 0) 4)
+      (expect h (vec "u32" out) sentinel)
+      (expect h (vec "wasm" "open_path" 0 0 out 0) 4)
+      (expect h (vec "u32" out) sentinel)
+      (expect h (vec "wasm" "open_fd" -1 0 0 ep) 4)
+      (expect-err h ep 4 msg)
+      (expect h (vec "wasm" "open_path" 0 0 0 ep) 4)
+      (expect-err h ep 4 msg)
+      (expect h (vec "wasm" "open_fd" -1 0 0 0) 4)
+      (expect h (vec "wasm" "open_path" 0 0 0 0) 4)
+      (expect h (vec "_writeOpts" (options)) b)))
+
+  ;; A failing finish with NULL err returns normally and leaves address zero untouched. A successful begin
+  ;; must preserve both words of a caller's previous error, not just leave its code unchanged.
+  (def- error-record-guards ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt)) (ep (fx+ b 64))
+           (sentinels (vec 2779096485 1515870810)))
+      (call h (vec "store" 0 (at sentinels 0)))
+      (call h (vec "store" 4 (at sentinels 1)))
+      (expect h (vec "wasm" "wasm_open_finish" 0 (map "i64" (Session-size rt)) (fx+ b 228) 0) 1)
+      (expect h (vec "words" 0 2) sentinels)
+      (call h (vec "store" ep (at sentinels 0)))
+      (call h (vec "store" (fx+ ep 4) (at sentinels 1)))
+      (let ((g (generation rt)))
+        (expect h (vec "words" ep 2) sentinels)
+        (call h (vec "wasm" "wasm_open_abort" g)))
+      t))
 
   ;; Start a valid generation and snapshot its id before issuing any stale requests.
   (def- generation ((rt Session)) -> i64 !exec
@@ -514,6 +574,9 @@
   (def- exercise ((h i64) (ws str) (want str)) -> (pair i64 str) (!exec !fs !fs-ro)
     (pointer-guards h)
     (let* ((tier (features h)) (sizes (call h (vec "sizes")))
+           (rt (start h ws "simd128" (at sizes 0)))
+           (_files (file-open-guards rt))
+           (_errors (error-record-guards rt))
            (_grow (growth-guards (start h "simd" "simd128" (at sizes 0)) ws))
            (_retained (retained-zeroing (start h "simd" "simd128" (at sizes 0))))
            (simd (browser h "simd128" sizes want))

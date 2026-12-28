@@ -105,6 +105,10 @@
         "--export=ampk_decode" "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_tokenize"
         "--export=ampk_token_bytes" "--export=ampk_verify_hash" "--export=ampk_metal_active_profile"))
 
+;; Keep native file-open exports only in a test module; shipping link/import/size audits stay unchanged.
+(def- protocol-exports () -> (list str)
+  (append (wasm-exports) (list "--export=ampk_open_fd" "--export=ampk_open_path")))
+
 ;; Deterministic positive F32 factors for rope_freqs.weight / norm weights.
 (def- make-f32-pos ((n i64) (seed i64) (acc (list str))) -> str
   (if (fx<= n 0)
@@ -369,7 +373,14 @@
           (vec leaf "(put-u64! cursors (* 8 request) (+ cursor n))"
                "(put-u64! cursors (* 8 request) (+ cursor (- n 1)))")
           (vec leaf "(if (= gen (static-get pending)) (static-set! pending 0))"
-               "(if (!= gen (static-get pending)) (static-set! pending 0))"))))
+               "(if (!= gen (static-get pending)) (static-set! pending 0))")
+          (vec leaf "(return (call-leaf fail 4 (offsetof Diagnostic use_wasi)))" "(return 0)")
+          (vec leaf "(let ((v i64 (call-leaf policy o)))\n    (if (!= v 0) (return v))\n    (return (call-leaf fail 4"
+               "(let ((v i64 0))\n    (if (!= v 0) (return v))\n    (return (call-leaf fail 4")
+          (vec leaf "(return (call-leaf ampk_open_fd -1 o out e))" "(return 0)")
+          (vec leaf "(if (not (ptr-null? e))" "(if (ptr-null? e)")
+          (vec leaf "(if (= v 0) (return 0))"
+               "(if (= v 0) (progn (ptr-put-u32! e 0 0) (ptr-put-u32! e 1 0) (return 0)))"))))
 
 ;; Keep the unmutated objects in their original order.
 (def- replace-obj ((objs (list str)) (suffix str) (obj str)) -> (list str)
@@ -538,6 +549,7 @@
              (c-s (compiled-objects (sh/run-parallel jobs (compile-specs cl simd f-fl nil jobs-dir "s")) nil))
              (c-r (compiled-objects (sh/run-parallel jobs relaxed) nil))
              (ws (cat dir "/ampk_text_simd128.wasm"))
+             (wf (cat dir "/ampk_protocol_test.wasm"))
              (wr (cat dir "/ampk_text_relaxed.wasm"))
              (ww (cat dir "/ampk_wasi_text.wasm"))
              (lbase (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
@@ -559,9 +571,12 @@
                                   (append (append (wasm-exports) (list "--export=ampk_wasi_open_fd"
                                       "--export=ampk_wasi_load_image_rgb8"))
                                                          (append (list "-o" ww) s-objs)))) "")
-                   lr)))
-        (if (not (fx= (at lw 0) 0))
-          (progn (print-err (cat "[FAIL] wasm build/link: " (at lw 2))) 1)
+                   lr))
+             (lf (if (fx= (at lw 0) 0)
+                   (sh/exec-cmd (cons ld (append lbase (protocol-exports) (list "-o" wf) s-objs)) "")
+                   lw)))
+        (if (not (fx= (at lf 0) 0))
+          (progn (print-err (cat "[FAIL] wasm build/link: " (at lf 2))) 1)
           (let* ((f-mg (fx+ (check-wasm-imports ws wr ww) (check-single-mem-grow ws wr ww)))
                  (l-res (build-llama-fixture dir))
                  (vp (cat dir "/wasm_vision.ampk"))
@@ -597,16 +612,16 @@
                                (if (fx= (at r 0) 0)
                                  (progn (print "[PASS] wasm loader _writeOpts getter evaluation order") 0)
                                  (progn (print-err (cat "[FAIL] wasm loader _writeOpts order: " (at r 2))) 1)))))
-                     (f-nd (run-js-engine "node" nd ws wr ww (cdr l-res) (cdr nh) vp ep))
-                     (f-bn (run-js-engine "bun" (sh/which "bun") ws wr ww (cdr l-res) (cdr nh) vp ep))
+                     (f-nd (run-js-engine "node" nd wf wr ww (cdr l-res) (cdr nh) vp ep))
+                     (f-bn (run-js-engine "bun" (sh/which "bun") wf wr ww (cdr l-res) (cdr nh) vp ep))
                      (mut (if (or (null nd) (not (fx= (tc/fails-of f-nd) 0)))
                             (tc/skip "wasm caller mutants: passing Node protocol required")
-                            (let* ((base (append lbase (wasm-exports)))
+                            (let* ((base (append lbase (protocol-exports)))
                                    (margs (list wr ww (cdr l-res) (cdr nh) vp ep))
-                                   (gate (run-open-jobs "canary" jobs jobs-dir ws cl ld base s-objs margs
+                                   (gate (run-open-jobs "canary" jobs jobs-dir wf cl ld base s-objs margs
                                                           (len (gate-canaries)) "kill-gate canaries")))
                               (if (fx= gate 0)
-                                (run-open-jobs "mutant" jobs jobs-dir ws cl ld base s-objs margs
+                                (run-open-jobs "mutant" jobs jobs-dir wf cl ld base s-objs margs
                                                (len (open-faults)) "caller mutants killed")
                                 gate))))
                      (tot (fx+ (fx+ mut (xh/wasm dir cl ld)) (fx+ (fx+ f-art f-go) (fx+ f-mg (fx+ f-nd f-bn)))))
