@@ -1,13 +1,13 @@
 ;;; piece-sha256 is SHA-256 of the four concatenated lowercase SHA-256 strings
 ;;; (normalized LF, no separators): whisper, tok, sample, verify_control.
-;;; ext/ml_mobile/ampk_whisper_s.als 262b479c9fd22bc99276c10357302e76125fdf06b23d724a2c3d5d9bded54ac2
+;;; ext/ml_mobile/ampk_whisper_s.als 4bc762219c8f250e8b8599726bba8730c430f4f069e77b86158b981fa2055714
 ;;; ext/ml_mobile/leaves/ampk_tok_e9_s.als ca0ead94e10303c149f52bf1c424bd5442e7c965e23c310696bef48cab64ac12
 ;;; ext/ml_mobile/ampk_sample_s.als e51657c233ef13046b4d02571d563038150ade114f27c79e186b3c324b1469a3
 ;;; bench/verify/ml_mobile/verify_control.aln d23d22227b5d2e01dce45fe10504033f96c47ceb7dedd59867d5b11ec26c2346
 (ml-mobile-pin
   (lean-version "4.36.0")
   (prefix-sha256 "e586ac6b21ed2748ba89a02d9df940dbe46c197411ab901815d41f6c19833bae")
-  (piece-sha256 "2851fd70e5553bbaa203962027cf1d2108eea012d0c5f7b454990acc0058ff05")
+  (piece-sha256 "73fffbb641efc14251f9606d9f24649ab8ceb30a72a34e51853f1c4dc40354ac")
   (lean-file "bench/verify/ml_mobile/MlMobileControlProofs.lean")
   (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
   (pinned-constants
