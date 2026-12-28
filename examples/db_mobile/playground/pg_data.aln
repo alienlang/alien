@@ -5,7 +5,7 @@
 
 (module pg_data
   (export catalog-ops-json replica-seeds-json schema-json pg-recover-pk-lane-a pg-sync-next-budget
-          pg-sync-status-code median-f64-vec jbig)
+          pg-sync-status-code median-f64-vec jbig row-insert-json)
   (import pg_fmt)
 
   ;; One catalog document entry (flagship or synthetic).
@@ -117,13 +117,17 @@
                                " note-" id1 ".")
                           (fx- 900 (fxmod idx 850))))))
 
-  ;; Serialize one catalog insert op {kind, tableId, row: {pk, values: [pk, title, category, summary, popularity]}}.
+  ;; Serialize a table-1 insert with the primary key as the first value.
+  (def row-insert-json ((pk i64) (columns (list str))) -> str
+    (let ((key (jbig pk)))
+      (cat "{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":" key ",\"values\":["
+           (join-c (cons key columns)) "]}}")))
+
+  ;; Serialize one catalog insert with quoted document fields.
   (def- catalog-op-json ((idx i64) (d FlagshipDoc)) -> str
-    (let ((pk (jbig (fx+ idx 1))))
-      (cat "{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":" pk ",\"values\":["
-           (join-c (list pk (jq (flagshipdoc-title d)) (jq (flagshipdoc-category d)) (jq (flagshipdoc-summary d))
-                         (jbig (flagshipdoc-pop d))))
-           "]}}")))
+    (row-insert-json (fx+ idx 1)
+                     (list (jq (flagshipdoc-title d)) (jq (flagshipdoc-category d))
+                           (jq (flagshipdoc-summary d)) (jbig (flagshipdoc-pop d)))))
 
   ;; Append comma-separated catalog insert ops for documents idx..end-1 (first = start) into sb in O(total) time.
   (def- catalog-ops-loop! ((sb !strbuf) (idx i64) (start i64) (end i64) (fl (vec FlagshipDoc)) (pf (vec str))
@@ -144,10 +148,9 @@
                                               (corpus-topics) (corpus-categories) (corpus-blurbs))))
         (strbuf-to-str (strbuf-push-byte! s1 93)))))
 
-  ;; Serialize one replica note insert op with columns [pk, title, body, author].
+  ;; Serialize one replica note insert with its title, body, and author.
   (def- seed-op ((pk i64) (title str) (body str) (author str)) -> str
-    (cat "{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":" (jbig pk) ",\"values\":["
-         (join-c (list (jbig pk) (jq title) (jq body) (jq author))) "]}}"))
+    (row-insert-json pk (list (jq title) (jq body) (jq author))))
 
   ;; Serialize the deterministic initial seed note ops for Replica A (which=0) or Replica B (which=1), else "".
   (def replica-seeds-json ((which i64)) -> str

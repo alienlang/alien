@@ -8,14 +8,12 @@
   (import pg_fmt)
   (import pg_layout)
 
-  ;; Build class members for the preset controls xs (ids "<pfx><x>"), highlighting the one matching active (kind 0 =
-  ;; Panel 1 query chips, 1 = Panel 2 mode buttons).
-  (def- class-members ((xs (list str)) (pfx str) (active str) (kind i64) (acc (list str))) -> (list str)
+  ;; Highlight the selected control in the patch's reverse preset order.
+  (def- class-members ((xs (list str)) (mode bool) (active str) (acc (list str))) -> (list str)
     (if (null xs)
       acc
       (let ((x (car xs)))
-        (class-members (cdr xs) pfx active kind
-                       (cons (kt (cat pfx x) (if (fx= kind 0) (chip-class x active) (mode-class x active))) acc)))))
+        (class-members (cdr xs) mode active (cons (kt (preset-id mode x) (preset-class mode x active)) acc)))))
 
   ;; Format one telemetry slot: "--" when absent, skipped when null, else the formatted latency.
   (def- (tm-member a) ((tm a) (k str) (id str)) -> str
@@ -156,6 +154,10 @@
                    (t "OFF (0 B)"))))
       (list (kt "p4-seal-bytes" sz-s) (kt "p4-module-badge" badge) (kt "t-seal-status" tele))))
 
+  ;; Disable or enable all three form controls.
+  (def- seal-disabled ((off bool)) -> (list str)
+    (list (kb "seal-secret-input" off) (kb "btn-seal-write" off) (kb "btn-tamper-test" off)))
+
   ;; Build the Panel 4 seal patch: toggle and control state, size/badge text, result fields, and footprint bars.
   (def- (seal-view a) ((m a)) -> str
     (let* ((on (jtrue m "on"))
@@ -173,33 +175,30 @@
       (vj (list (sec "t" (append base res off tamper (tel-members m)))
                 (sec "c" (list (kt "p4-module-badge" (if on "pill pill-ready" "pill pill-info"))))
                 (sec "h" (list (kb "seal-controls" (not on)) (kb "seal-off-note" on)))
-                (sec "d" (list (kb "seal-secret-input" (not on)) (kb "btn-seal-write" (not on))
-                               (kb "btn-tamper-test" (not on))))
+                (sec "d" (seal-disabled (not on)))
                 (sec "k" (list (kb "seal-toggle" on))) (sec "n" (list (footprint-member m on)))))))
 
-  ;; Build the Panel 1 BM25 result patch: query echo, top-k count, latency, result list, and the preset chip matching
-  ;; the query highlighted.
+  ;; Build the common result patch around the panel's specific text and active preset.
+  (def- (search-view a) ((m a) (mode bool) (active str) (score str) (text (list str))) -> str
+    (let ((panel (if mode "p2" "p1"))
+          (presets (if mode (p2-modes) (p1-chips))))
+      (vj (list (sec "t" (append text (list (kt (cat panel "-latency") (format-latency-str (jnum m "latencyMs"))))
+                                (tel-members m)))
+                (sec "c" (class-members presets mode active nil))
+                (sec "n" (list (kn (cat panel "-results") (results-nodes m score))))))))
+
+  ;; Build the BM25 result patch with a query echo and hit count.
   (def- (p1-view a) ((m a)) -> str
     (let ((q (jstr m "query")))
-      (vj (list (sec "t" (append (list (kt "p1-query-echo" (if (equal q "") "(empty)" (cat "\"" q "\"")))
-                                       (kt "p1-hit-count" (jstr m "totalReturned"))
-                                       (kt "p1-latency" (format-latency-str (jnum m "latencyMs"))))
-                                 (tel-members m)))
-                (sec "c" (class-members (p1-chips) "chip-" q 0 nil))
-                (sec "n" (list (kn "p1-results" (results-nodes m "BM25"))))))))
+      (search-view m nil q "BM25"
+                   (list (kt "p1-query-echo" (if (equal q "") "(empty)" (cat "\"" q "\"")))
+                         (kt "p1-hit-count" (jstr m "totalReturned"))))))
 
-  ;; Build the Panel 2 result patch for mode bm25, vector, or hybrid ("" for unknown modes): mode label, latency,
-  ;; result list, and the active mode button.
+  ;; Build the ranking-mode patch only for recognized modes.
   (def- (p2-view a) ((m a)) -> str
     (let* ((mode (jstr m "mode"))
-           (score (cond ((equal mode "bm25") "BM25") ((equal mode "vector") "HNSW") (t "RRF"))))
-      (if (not (or (equal mode "bm25") (equal mode "vector") (equal mode "hybrid")))
-        ""
-        (vj (list (sec "t" (append (list (kt "p2-mode-label" (mode-label mode))
-                                         (kt "p2-latency" (format-latency-str (jnum m "latencyMs"))))
-                                   (tel-members m)))
-                  (sec "c" (class-members (p2-modes) "mode-" mode 1 nil))
-                  (sec "n" (list (kn "p2-results" (results-nodes m score)))))))))
+           (score (cond ((equal mode "bm25") "BM25") ((equal mode "vector") "HNSW") ((equal mode "hybrid") "RRF") (t ""))))
+      (if (equal score "") "" (search-view m t mode score (list (kt "p2-mode-label" (mode-label mode)))))))
 
   ;; Format a replica note count label ("1 note" / "N notes").
   (def- note-count-str ((n i64)) -> str
@@ -296,22 +295,14 @@
                                                       (cat (format-bytes-str (f64 raw))
                                                            " raw (gz unavailable)"))))))))))
 
-  ;; Return the busy (on) label for a button id, or "" when the button keeps its label while busy.
-  (def- busy-on-label ((id str)) -> str
+  ;; Return the label for the button's busy or restored state, or "" to keep its label.
+  (def- busy-label ((id str) (on bool) (paused bool)) -> str
     (cond
-      ((equal id "btn-sync-replicas") "Syncing...")
-      ((equal id "btn-scale-10k") "Seeding 10,000...")
-      ((equal id "btn-reset-playground") "Resetting...")
-      ((equal id "btn-run-bench") "Running 20x...")
-      (t "")))
-
-  ;; Return the restored (off) label for a button id given paused-sync state, or "" to keep the label.
-  (def- busy-off-label ((id str) (paused bool)) -> str
-    (cond
-      ((equal id "btn-sync-replicas") (if paused "Resume Sync (ADMC v1)" "Sync Replicas (ADMC v1)"))
-      ((equal id "btn-scale-10k") "Seed 10,000 Docs")
-      ((equal id "btn-reset-playground") "Reset Data")
-      ((equal id "btn-run-bench") "Run Live Bench")
+      ((equal id "btn-sync-replicas")
+       (cond (on "Syncing...") (paused "Resume Sync (ADMC v1)") (t "Sync Replicas (ADMC v1)")))
+      ((equal id "btn-scale-10k") (if on "Seeding 10,000..." "Seed 10,000 Docs"))
+      ((equal id "btn-reset-playground") (if on "Resetting..." "Reset Data"))
+      ((equal id "btn-run-bench") (if on "Running 20x..." "Run Live Bench"))
       (t "")))
 
   ;; Build disabled-state members for a busy transition of button id (companion controls included).
@@ -321,7 +312,7 @@
        (list (kb id on) (kb "btn-run-bench" on) (kb "btn-scale-10k" (or on full))))
       ((equal id "seal-toggle")
        (if on
-         (list (kb id t) (kb "seal-secret-input" t) (kb "btn-seal-write" t) (kb "btn-tamper-test" t))
+         (cons (kb id t) (seal-disabled t))
          (list (kb id nil))))
       ((equal id "btn-scale-10k") (list (kb id (or on full))))
       ((or (equal id "btn-seal-write") (equal id "btn-tamper-test")) (list (kb id (or on (not seal)))))
@@ -332,7 +323,7 @@
   (def- (busy-view a) ((m a)) -> str
     (let* ((id (jstr m "id"))
            (on (jtrue m "on"))
-           (lbl (if on (busy-on-label id) (busy-off-label id (jtrue m "paused")))))
+           (lbl (busy-label id on (jtrue m "paused"))))
       (if (and (not on) (jtrue m "keep") (equal id "btn-scale-10k"))
         (vj nil)
         (vj (list (sec "t" (if (equal lbl "") nil (list (kt id lbl))))

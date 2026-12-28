@@ -3,7 +3,7 @@
 ;;; nodes whose interactive controls carry the action ids dispatched back through playground_app.mjs.
 
 (module pg_layout
-  (export layout-view p1-chips p2-modes mode-label chip-class mode-class preset-ids)
+  (export layout-view p1-chips p2-modes mode-label chip-class mode-class preset-ids preset-id preset-class)
   (import pg_fmt)
 
   ;; Return the Panel 1 preset search queries (chip ids are "chip-<query>", click actions "p1:<query>").
@@ -35,20 +35,24 @@
   (def mode-class ((m str) (active str)) -> str
     (if (equal m active) "btn mode-btn active" "btn mode-btn"))
 
-  ;; Serialize the Panel 1 query chips for qs (the chip matching active is highlighted).
-  (def- query-chips ((qs (list str)) (active str) (acc (list str))) -> (list str)
-    (if (null qs)
-      (reverse acc)
-      (let ((q (car qs)))
-        (query-chips (cdr qs) active (cons (vchip (cat "chip-" q) (chip-class q active) (cat "p1:" q) q) acc)))))
+  ;; Return a search preset control's id and class for its panel.
+  (def preset-id ((mode bool) (key str)) -> str
+    (cat (if mode "mode-" "chip-") key))
 
-  ;; Serialize the Panel 2 mode buttons for ms (the button matching active is highlighted).
-  (def- mode-buttons ((ms (list str)) (active str) (acc (list str))) -> (list str)
-    (if (null ms)
+  ;; Choose the panel's CSS class with the matching preset highlighted.
+  (def preset-class ((mode bool) (key str) (active str)) -> str
+    (if mode (mode-class key active) (chip-class key active)))
+
+  ;; Build preset buttons or their ids in the same order.
+  (def- presets ((keys (list str)) (active str) (mode bool) (ids-only bool) (acc (list str))) -> (list str)
+    (if (null keys)
       (reverse acc)
-      (let ((m (car ms)))
-        (mode-buttons (cdr ms) active (cons (vchip (cat "mode-" m) (mode-class m active) (cat "mode:" m) (mode-label m))
-                                            acc)))))
+      (let* ((key (car keys))
+             (id (preset-id mode key))
+             (node (if ids-only id
+                     (vbtn id (preset-class mode key active) "button" (if mode (mode-label key) key)
+                           (cat (if mode "mode:" "p1:") key)))))
+        (presets (cdr keys) active mode ids-only (cons node acc)))))
 
   ;; Serialize the Panel 2 semantic preset chips numbered from i.
   (def- hybrid-chips ((ps (list (list str))) (i i64) (acc (list str))) -> (list str)
@@ -56,27 +60,20 @@
       (reverse acc)
       (let ((p (car ps)))
         (hybrid-chips (cdr ps) (fx+ i 1)
-                      (cons (vchip (cat "hchip-" (str i)) "chip hybrid-chip" (cat "p2:" (car p)) (car (cdr p))) acc)))))
-
-  ;; Prepend pfx to each string of xs (order preserved).
-  (def- prefix-all ((pfx str) (xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc) (prefix-all pfx (cdr xs) (cons (cat pfx (car xs)) acc))))
+                      (cons (vbtn (cat "hchip-" (str i)) "chip hybrid-chip" "button" (cadr p) (cat "p2:" (car p))) acc)))))
 
   ;; Return the ids of every preset chip and mode button (all stay disabled until boot completes).
   (def preset-ids () -> (list str)
-    (append (prefix-all "chip-" (p1-chips) nil) (prefix-all "mode-" (p2-modes) nil) (list "hchip-1" "hchip-2" "hchip-3")))
+    (append (presets (p1-chips) "" nil t nil) (presets (p2-modes) "" t t nil)
+            (list "hchip-1" "hchip-2" "hchip-3")))
 
   ;; Serialize a disabled button with id, class, button type, label, and action id act ("" for form submit buttons).
   (def- vbtn ((id str) (cls str) (type str) (txt str) (act str)) -> str
     (vnode "button" cls (list (kt "type" type) (kt "id" id) (kt "disabled" "")) txt nil act ""))
 
-  ;; Serialize a disabled preset chip button with id, class, label, and click action id act.
-  (def- vchip ((id str) (cls str) (act str) (txt str)) -> str
-    (vbtn id cls "button" txt act))
-
   ;; Serialize a visually hidden accessibility label for control id.
   (def- vsr ((for-id str) (txt str)) -> str
-    (cat "{\"g\":\"label\",\"c\":\"sr-only\",\"at\":{\"for\":" (jq for-id) "},\"t\":" (jq txt) "}"))
+    (vnode "label" "sr-only" (list (kt "for" for-id)) txt nil "" ""))
 
   ;; Serialize a disabled text input with id, type, placeholder, and extra attribute members; a non-empty act is
   ;; dispatched on every input event.
@@ -116,7 +113,7 @@
                                (list (vleaf "h1" "" "AlienDB Mobile Playground")
                                      (vleaf "p" "subtitle" (cat "Live zero-import Wasm32 database: BM25 prefix search, HNSW "
                                                                 "vector ANN, Merkle CRDT sync & ADME v1 seal"))))))
-               (vel "div" "header-badges" (list (kt "aria-live" "polite"))
+               (vel "div" "header-badges" (live nil)
                     (list (vid "span" "pill pill-loading" "boot-status" "Booting Wasm32...")
                           (vid "span" "pill pill-info" "storage-badge" "Probing Storage..."))))))
 
@@ -135,6 +132,21 @@
       ((null parts) (vel "p" "card-desc" nil (reverse acc)))
       (t (vdesc (cdr parts) (not code) (cons (if code (vel "code" "" nil (list (vtx (car parts)))) (vtx (car parts))) acc)))))
 
+  ;; Give each live result or metric container the same announcement policy.
+  (def- live ((attrs (list str))) -> (list str)
+    (append attrs (list (kt "aria-live" "polite"))))
+
+  ;; Serialize a labeled search control with browser completion and spellcheck disabled.
+  (def- search-field ((id str) (label str) (hint str) (initial str) (action str)) -> str
+    (vel "div" "search-row" nil
+         (list (vsr id label) (vinput id "search" hint
+                                     (list (kt "value" initial) (kt "autocomplete" "off") (kt "spellcheck" "false"))
+                                     action))))
+
+  ;; Serialize a live result list with its initial loading message.
+  (def- search-results ((id str) (message str)) -> str
+    (vel "ul" "result-list" (live (list (kt "id" id))) (list (vleaf "li" "result-empty" message))))
+
   ;; Serialize Panel 1 (instant keystroke BM25 search).
   (def- layout-panel1 () -> str
     (vel "section" "card" (list (kt "aria-labelledby" "p1-heading"))
@@ -142,17 +154,14 @@
                            (vel "div" "head-actions" nil (list (vbtn "btn-scale-10k" "btn btn-accent" "button" "Seed 10,000 Docs" "scale"))))
                (vdesc (list "Every keystroke runs live " "pref12" " prefix + BM25 search inside " "profile_full.wasm" ".")
                       nil nil)
-               (vel "div" "search-row" nil
-                    (list (vsr "search-input" "Search catalog")
-                          (vinput "search-input" "search" "Type to search (e.g. al, wasm, sync, encrypt, vector)..."
-                                  (list (kt "value" "al") (kt "autocomplete" "off") (kt "spellcheck" "false")) "p1")))
+               (search-field "search-input" "Search catalog"
+                             "Type to search (e.g. al, wasm, sync, encrypt, vector)..." "al" "p1")
                (vel "div" "chip-row" (list (kt "role" "group") (kt "aria-label" "Sample search queries"))
-                    (query-chips (p1-chips) "al" nil))
-               (vel "div" "metric-bar" (list (kt "aria-live" "polite"))
+                    (presets (p1-chips) "al" nil nil nil))
+               (vel "div" "metric-bar" (live nil)
                     (list (vmetric "Query: " "p1-query-echo" "" "\"al\"") (vmetric "Top-k: " "p1-hit-count" "" "0")
                           (vmetric "Latency: " "p1-latency" "mono" "--")))
-               (vel "ul" "result-list" (list (kt "id" "p1-results") (kt "aria-live" "polite"))
-                    (list (vleaf "li" "result-empty" "Seeding 1,000 catalog docs..."))))))
+               (search-results "p1-results" "Seeding 1,000 catalog docs..."))))
 
   ;; Serialize Panel 2 (HNSW vector and hybrid RRF search).
   (def- layout-panel2 () -> str
@@ -161,20 +170,16 @@
                            (vid "span" "pill pill-info" "p2-vec-count" "32-dim HNSW"))
                (vdesc (list "Compare pure lexical BM25, 32-dim cosine HNSW vector ANN, and Reciprocal Rank Fusion (RRF).")
                       nil nil)
-               (vel "div" "search-row" nil
-                    (list (vsr "hybrid-input" "Semantic or hybrid query")
-                          (vinput "hybrid-input" "search" "Enter semantic query..."
-                                  (list (kt "value" "offline encrypted sync") (kt "autocomplete" "off")
-                                        (kt "spellcheck" "false")) "p2")))
+               (search-field "hybrid-input" "Semantic or hybrid query"
+                             "Enter semantic query..." "offline encrypted sync" "p2")
                (vel "div" "mode-toggle" (list (kt "role" "group") (kt "aria-label" "Search ranking mode"))
-                    (mode-buttons (p2-modes) "hybrid" nil))
+                    (presets (p2-modes) "hybrid" t nil nil))
                (vel "div" "chip-row" (list (kt "role" "group") (kt "aria-label" "Semantic presets"))
                     (hybrid-chips (p2-presets) 1 nil))
-               (vel "div" "metric-bar" (list (kt "aria-live" "polite"))
+               (vel "div" "metric-bar" (live nil)
                     (list (vmetric "Mode: " "p2-mode-label" "" "Hybrid RRF")
                           (vmetric "Top-5 Latency: " "p2-latency" "mono" "--")))
-               (vel "ul" "result-list" (list (kt "id" "p2-results") (kt "aria-live" "polite"))
-                    (list (vleaf "li" "result-empty" "Indexing 32-dim HNSW shards..."))))))
+               (search-results "p2-results" "Indexing 32-dim HNSW shards..."))))
 
   ;; Serialize one replica box (note form and list) for replica letter w with lowercase key k and replica id rid.
   (def- layout-replica ((w str) (k str) (rid str)) -> str
@@ -205,7 +210,7 @@
                (vdesc (list (cat "Edit notes independently on Replica A and Replica B, then run live cell-level CRDT "
                                  "Merkle reconciliation."))
                       nil nil)
-               (vel "div" "sync-stats" (list (kt "aria-live" "polite"))
+               (vel "div" "sync-stats" (live nil)
                     (list (vtile "stat-pill" "" "State" "p3-state" "" "Diverged")
                           (vtile "stat-pill" "" "Wire Bytes" "p3-wire" "mono" "0 B")
                           (vtile "stat-pill" "" "Rounds" "p3-rounds" "mono" "0")
@@ -224,7 +229,7 @@
                                (list (vbtn "btn-seal-write" "btn btn-primary" "submit" "Write & Seal Demo Record" "")
                                      (vbtn "btn-tamper-test" "btn btn-danger" "button" "Test Tamper Rejection" "tamper"))))
                     "write" "submit")
-               (vel "div" "seal-details" (list (kt "aria-live" "polite"))
+               (vel "div" "seal-details" (live nil)
                     (list (vtile "detail-row" "detail-k" "profile_seal.wasm" "p4-seal-bytes" "mono" "0 B")
                           (vtile "detail-row" "detail-k" "Authenticated manifestGeneration" "p4-manifest-gen" "mono" "--")
                           (vtile "detail-row" "detail-k" "Decrypted Readback" "p4-readback" "" "--")
