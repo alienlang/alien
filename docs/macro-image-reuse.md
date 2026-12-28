@@ -32,6 +32,14 @@ Cache propagation is strictly pure-functional and zero-mutation:
 A cache hit requires the same architecture, host-symbol bindings and typechecking flags. No capabilities are added
 to the sandbox. Non-cached JIT links skip all streamability scans and host-binding merges.
 
+## In-process compilation
+
+The runtime refuses every sandbox call inside another sandbox or inside `xa-try`, including the host probe that decides
+whether a wave is sealed. The in-process compiler (`xa-umac-run-pass-try-mpm`: JIT, daemon and module cache builds)
+therefore guards only host-side work with `xa-try`. `xa-umac-bundle-forms` assembles the source there without touching
+the sandbox. `xa-umac-cache-bundle` and `xa-umac-exec-batches` run after the guard returns. A program that wraps the
+whole compile, or its own `xa-jit-sandbox` call, in `xa-try` still gets the refusal.
+
 ## Relocation
 
 On x86-64, the scratch compiler keeps external references deferred during streaming assembly when a cache package is
@@ -46,7 +54,7 @@ and uses its original linker at a changed mapping. No address-stability assumpti
 `bench/verify/alien_macro_proofs.lean` is a design model, not an extraction of this runtime adapter. Its batch
 isolation, adaptive OOM splitting, determinism, fuel and hygiene statements still describe the unchanged walker
 and scheduler. `xa-umac-run-batch`, `xa-umac-fast-exec-wave` and `xa-umac-run-pass-core-gm-ords` are unchanged;
-`xa-umac-build-bundle` and `xa-umac-exec-batches` update their production pins in `bench/verify/core_diff_pins.sexp`
+`xa-umac-build-bundle`, `xa-umac-bundle-forms` and `xa-umac-exec-batches` update their production pins in `bench/verify/core_diff_pins.sexp`
 (with `xa-umac-cache-bundle` and `xa-umac-bundle-advance` listed in `bench/verify/core_diff_pins.aln`). This change
 does not claim that the model proves machine-code relocation or the host cache channel.
 
@@ -56,7 +64,10 @@ sandbox executor, exact emitted ELF chunks, gensym IDs and fuel accounting. It a
 proves original bundle descriptors are never mutated, compares relocated image bytes and exports with ordinary
 assembly across both stable and changed near/far layouts on x86-64 (cleanly skipping that x64-only subcheck on
 AArch64 hosts), and checks warm-image fuel exhaustion, OOM, recovery, capability denial and forged descriptors
-(including forged closure tokens).
+(including forged closure tokens). It also runs a sandbox wave through the in-process pass, checks that a caller's own
+`xa-try` around it is refused without affecting the next wave, and checks that `nth` past the end of a list expands on
+the host exactly as in the sandbox. `tests/regress/mac/hygiene_and_splicing/mac_sandbox_wave_in_process_ok.aln` covers
+the same path end to end.
 
 `tests/regress/sol/sandbox_and_limits/sol_r13_w2sb_user_hook_immut.aln` verifies that a standalone user program
 defining custom `xa-jit-compile-sandbox` and `xa-jit-compile-sandbox-image` hooks returning 2-element or

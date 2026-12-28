@@ -2403,13 +2403,18 @@
         (xa-umac-jit-sandbox-plain (at forms0 1) hosts jitvbase caps))
       (xa-umac-jit-sandbox-plain forms0 hosts jitvbase caps))))
 
-;; Materialize the sandbox bundle `(helpers + compiled macros + walker)` lazily only when the direct host fast path
-;; cannot handle a wave (e.g., complex helpers, shadowed builtins, errors, or fuel/depth fallbacks).
-(def- xa-umac-build-bundle (ready helpers privmap hasauth authcounts pre-mset ral) !jit
+;; Assemble the plain sandbox bundle `(helpers + compiled macros + walker)`. Pure, so it may run inside `xa-try`, where
+;; the host probe of `xa-umac-cache-bundle` may not (the runtime refuses every sandbox call there).
+(def- xa-umac-bundle-forms (ready helpers privmap hasauth authcounts pre-mset ral)
   (let* ((cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil ral))
          (mac-fns (car cr-macs))
          (walker (xa-std-parse-lisp (xa-umac-walker-src))))
-    (xa-umac-cache-bundle (xa-append-fast helpers (xa-append-fast mac-fns walker)))))
+    (xa-append-fast helpers (xa-append-fast mac-fns walker))))
+
+;; Materialize and seal the sandbox bundle lazily only when the direct host fast path cannot handle a wave (e.g., complex
+;; helpers, shadowed builtins, errors, or fuel/depth fallbacks). Never call it inside `xa-try`.
+(def- xa-umac-build-bundle (ready helpers privmap hasauth authcounts pre-mset ral) !jit
+  (xa-umac-cache-bundle (xa-umac-bundle-forms ready helpers privmap hasauth authcounts pre-mset ral)))
 
 ;; Plan one macro-expansion wave lazily (deferring `xa-umac-walker-src` parsing and full bundle assembly unless sandbox
 ;; fallback runs); returns `(t . (ready helpers skel work rset privmap hasauth authcounts pre-mset mmod-al ral defids-map forms2 rmeta))`
@@ -2550,11 +2555,11 @@
                        (cons nil (if (stringp (at stry 1)) (at stry 1) (format-sexp (at stry 1))))
                        (xa-umac-run-pass-try-mpm (at stry 1) (nth 1 fast) (+ pass-num 1) hset2 (nth 4 fast) seen2 imp-unqual mpm-allowed)))
                    (let ((btry (xa-try (lambda ()
-                                         (xa-umac-build-bundle ready helpers (nth 5 pi) (nth 6 pi) (nth 7 pi) (nth 8 pi) (nth 10 pi))))))
+                                         (xa-umac-bundle-forms ready helpers (nth 5 pi) (nth 6 pi) (nth 7 pi) (nth 8 pi) (nth 10 pi))))))
                      (if (not (equal (at btry 0) 'ok))
                        (cons nil (if (stringp (at btry 1)) (at btry 1) (format-sexp (at btry 1))))
                        (let* ((smgs (xa-umac-mg-uniq-loop (list forms) nil nil))
-                              (bres (xa-umac-exec-batches (at btry 1) work start-id 0 nil t 512 left rset smgs)))
+                              (bres (xa-umac-exec-batches (xa-umac-cache-bundle (at btry 1)) work start-id 0 nil t 512 left rset smgs)))
                          (if (null (car bres))
                            bres
                            (let* ((bo (cdr bres))
