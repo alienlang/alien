@@ -1068,6 +1068,62 @@
                                        (list (cd/OpPut 2 (mk-row2 1 "0123456789")))))))
       (and (fx= (len es) 3) (sparse-all es)))))
 
+;; One row (id i64, n i64 with limit lim, x f64) as an ADRS v2 payload.
+(def- bounds-row ((adsc str)) -> str
+  (ok-str (rsv/row-seg-encode-v2 adsc
+            (list (cd/make-adrstablerows 3 (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbReal 0.0)))))))))
+
+;; Schema of bounds-row.
+(def- bounds-schema ((lim val/ColLimit)) -> str
+  (let ((cols (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "n" 'i64 nil "") (dbt/make-coldef "x" 'f64 nil "")))
+        (none (val/col-limit-none)))
+    (ok-str (cd/adsc-encode 1 (list (val/make-mobiletable (dbt/make-tableschema 3 "bounds" 1 "id" cols nil 'local)
+                                                          (vec 1 2 3) (vec none lim none) (val/SyncLocal) nil 0))))))
+
+;; Put the 64-bit word hi:lo at offset off of the row (12 is n, 21 is x). The point read and both merges, with and without a
+;; delta row, must all keep it when valid, or all report a bad payload. The words are raw because some of them are no i61.
+(def- bound-p ((lim val/ColLimit) (off i64) (hi i64) (lo i64) (valid bool)) -> bool
+  (check-steps
+    ((:let* (adsc (bounds-schema lim)) (v2 (bounds-row adsc)))
+     ((res/Ok vw0) (rsv/row-seg-open-view v2))
+     (:let* (td (rsv/row-seg-find-table vw0 3))
+            (o0 (if (null td) 0 (rsv/rowsegtabledir-data-start td)))
+            (o1 (if (null td) 0 (rsv/rowsegtabledir-data-end td)))
+            (raw (patch-u32 (patch-u32 v2 (fx+ o0 off) lo) (fx+ o0 (fx+ off 4)) hi)))
+     ((res/Ok vw) (rsv/row-seg-open-view raw)))
+    (let* ((row2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 0) (dbt/DbReal 0.0))))
+           (got (rsv/row-seg-encode-get-at-span vw 3 1 o0 o1 (vv/vv-cache-new 1)))
+           (same (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 3 vw (map) (map)))))
+           (more (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 3 vw (put (map) 2 row2) (map)))))
+           (word (sub raw (fx+ o0 off) (fx+ o0 (fx+ off 8)))))
+      (if valid
+        ;; The reply has 25 bytes before the columns, where the stored row has 2. Reopen the streaming merge too.
+        (and (equal (sub (ok-str got) (fx+ off 23) (fx+ off 31)) word)
+             (equal (ok-str same) raw)
+             (check-steps
+               (((res/Ok mbytes) more)
+                ((res/Ok mvw) (rsv/row-seg-open-view mbytes))
+                (:let* (mtd (rsv/row-seg-find-table mvw 3))
+                       (mo0 (if (null mtd) 0 (rsv/rowsegtabledir-data-start mtd)))
+                       (mo1 (if (null mtd) 0 (rsv/rowsegtabledir-data-end mtd)))))
+               (and (equal (sub mbytes (fx+ mo0 off) (fx+ mo0 (fx+ off 8))) word)
+                    (match (rsv/row-seg-get mvw 3 2) ((res/Ok r) (equal r row2)) (_ nil)))))
+        (and (fx= (cd-err-code got) 3) (fx= (cd-err-code same) 3) (fx= (cd-err-code more) 3))))))
+
+;; Group 23: both raw-row encoders accept the ends of the i61 range and of the column range, refuse one step beyond, and refuse -0.0.
+(def- g-raw-bounds () -> bool
+  (let ((none (val/col-limit-none)) (lim (val/col-limit-int-range -5 9)) (ones 4294967295))
+    (and (bound-p none 12 4026531840 0 t)       ; -2^60
+         (bound-p none 12 4026531839 ones nil)  ; -2^60 - 1
+         (bound-p none 12 268435455 ones t)     ; 2^60 - 1
+         (bound-p none 12 268435456 0 nil)      ; 2^60
+         (bound-p lim 12 ones 4294967291 t)     ; the minimum, -5
+         (bound-p lim 12 ones 4294967290 nil)   ; -6
+         (bound-p lim 12 0 9 t)                 ; the maximum, 9
+         (bound-p lim 12 0 10 nil)              ; 10
+         (bound-p none 21 0 0 t)                ; 0.0
+         (bound-p none 21 2147483648 0 nil))))  ; -0.0
+
 ;; Return 0 when all RowSegView test groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1093,4 +1149,5 @@
     ((not (wide-first-ok)) 20)
     ((not (g-unknown-directory-table)) 21)
     ((not (g-lazy-duplicate-keys)) 22)
+    ((not (g-raw-bounds)) 23)
     (t 0)))

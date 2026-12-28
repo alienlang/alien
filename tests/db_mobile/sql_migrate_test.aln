@@ -475,6 +475,10 @@
                 (row-ints-p (cadr rows) 2 (list 2 350))))
          (query-rows-p snap "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders" rows
            (and (fx= (len rows) 1) (row-ints-p (car rows) 0 (list 5 740 40 300))))
+         ;; Without GROUP BY, aggregates over no matching row still give one row. With it, there is no group.
+         (query-rows-p snap "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders WHERE amount > 1000" rows
+           (equal rows (list (vec (dbt/DbInt 0) (dbt/DbNull) (dbt/DbNull) (dbt/DbNull)))))
+         (sql-count-p snap "SELECT uid, COUNT(*) FROM orders WHERE amount > 1000 GROUP BY uid" 1000 0)
          (query-rows-p snap "SELECT id, region FROM users WHERE tier = 'pro' ORDER BY id ASC LIMIT 1;" rows
            (and (fx= (len rows) 1) (fx= (as-int (vec-ref (car rows) 0)) 1)
                 (equal (as-txt (vec-ref (car rows) 1)) "us")))
