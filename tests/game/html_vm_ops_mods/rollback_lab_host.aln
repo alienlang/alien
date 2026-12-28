@@ -1,0 +1,17 @@
+;;; tests/game/html_vm_ops_mods/rollback_lab_host.aln -- Fake game host module source for the rollback-lab page.
+
+(module html_vm_ops_mods.rollback_lab_host
+  (export fake-host-source)
+  (import sh :as sh)
+
+  ;; JS source of a host whose slow tick clicks Reset while it is still in flight.
+  (def fake-host-source () -> str !fs-ro
+    (cat "export { webCore } from '" (or (sh/cwd) ".") "/build/games-site/assets/game_share.mjs';\n"
+         "const st = globalThis.__w9lab; export function encodeAgin() { return new Uint8Array(16); }\n"
+         "export class AlienGameHost { constructor() { this.state = 7; this.tick = 0; }\n"
+         "  async boot() { await new Promise((r) => setTimeout(r, 2)); this.state = 7; this.tick = 0; st.boots++; return true; }\n"
+         "  snapshot() { const b = new Uint8Array(68), d = new DataView(b.buffer); d.setUint32(0, this.state); d.setUint32(4, this.tick); return b; }\n"
+         "  restore(s) { const d = new DataView(s.buffer, s.byteOffset); this.state = d.getUint32(0); this.tick = d.getUint32(4); return 0; }\n"
+         "  async stepAndRender(a) { if (st.slow) { st.slow = false; setTimeout(() => st.fire('btn-reset', 'click'), 1); await new Promise((r) => setTimeout(r, 20)); }\n"
+         "    this.state = Math.imul(this.state ^ (a.keysDown | 0) ^ (a.ptrX | 0), 16777619) >>> 0; this.tick++; st.steps++; return { tick: this.tick }; }\n"
+         "  render() {} }\n")))

@@ -1,0 +1,42 @@
+;;; tests/game/e2e_mods/html_vm_init_harness_build.aln -- Builds mkHarness from the fake DOM, clock, action and page context parts.
+
+(module e2e_mods.html_vm_init_harness_build
+  (export html-vm-init-steps)
+  (import game_bridge :as b)
+  (import e2e_mods.html_vm_init_actors :only (mk-fake-worker-ctor mk-fake-host-ctor))
+  (import e2e_mods.html_vm_init_context :only (html-vm-context))
+  (import e2e_mods.html_vm_init_harness_dom :only (add-listener-fn element-fn))
+  (import e2e_mods.html_vm_init_harness_clock :only (clock-steps))
+  (import e2e_mods.html_vm_init_harness_actions :only (action-steps))
+
+  ;; Build reusable init steps defining `mkHarness(body, opts)` for FakeDOM/FakeWorker VM scenarios.
+  (def html-vm-init-steps () -> (list any)
+    (let* ((noop (b/jfn nil nil (b/jundef)))
+           (add-l (add-listener-fn))
+           (mk-el-fn (element-fn noop add-l))
+           (fake-worker-ctor (mk-fake-worker-ctor))
+           (fake-host-ctor (mk-fake-host-ctor noop)))
+      (list
+        (b/s-let "mkHarness"
+          (b/jafn (list "body" "opts")
+            (append
+              (list
+                (b/s-if (b/jnot (b/r "opts")) (list (b/s-mut "opts" (b/jmap nil))))
+                (b/s-let "now" 0) (b/s-let "tid" 0)
+                (b/s-new "timers" "Map" nil)
+                (b/s-let "rafs" (b/jvec)) (b/s-let "workers" (b/jvec))
+                (b/s-let "els" (b/jmap nil)) (b/s-let "hosts" (b/jvec))
+                (b/s-let "presetBtn" (b/jmap (list
+                  (cons "dataset" (b/jmap (list (cons "preset" (b/rp (list "opts" "preset"))))))
+                  (cons "listeners" (b/jmap nil)) (cons "addEventListener" add-l))))
+                (b/s-let "el" mk-el-fn))
+              (append (clock-steps)
+                (append (action-steps)
+                  (list
+                    (b/s-let "ctx" (html-vm-context noop fake-worker-ctor fake-host-ctor))
+                    (b/s-mk "" "vm_run" (b/jmap (list (cons "code" (b/r "body")) (cons "ctx" (b/r "ctx")) (cons "filename" "page.js"))))
+                    (b/s-call0 "flush" nil)))))
+            (b/jmap (list (cons "el" (b/r "el")) (cons "workers" (b/r "workers")) (cons "hosts" (b/r "hosts"))
+                          (cons "advance" (b/r "advance")) (cons "frame" (b/r "frame")) (cons "click" (b/r "click"))
+                          (cons "flush" (b/r "flush")) (cons "clickPreset" (b/r "clickPreset"))
+                          (cons "cid" (b/r "cid")) (cons "runs" (b/r "runs"))))))))))

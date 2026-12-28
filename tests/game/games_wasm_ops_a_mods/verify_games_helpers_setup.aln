@@ -1,0 +1,22 @@
+;;; tests/game/games_wasm_ops_a_mods/verify_games_helpers_setup.aln -- Host module imports and the shared livec engine for verify_game.
+
+(module games_wasm_ops_a_mods.verify_games_helpers_setup
+  (export host-setup-steps)
+  (import game_bridge :as b)
+
+  ;; Import the host, share and mutator modules and define getLivec, which reuses one engine per path.
+  (def host-setup-steps () -> (list any)
+    (list
+      (b/s-imp "gh" "ext/game/web/alien_game_host.mjs")
+      (b/s-imp "gs" "ext/game/web/game_share.mjs")
+      (b/s-imp "mw" "ext/game/web/game_mutator_worker.mjs")
+      (b/s-let "sharedLivec" (b/jn)) (b/s-let "sharedLivecPath" (b/jn)) (b/s-let "sharedLivecInitVer" 0)
+      (b/s-let "getLivec" (b/jafn (list "p")
+        (list (b/s-if (b/jor (list (b/jnot (b/r "sharedLivec")) (b/jne (b/r "sharedLivecPath") (b/r "p"))))
+                (list (b/s-new "lv" (list "mw" "AgmpLiveEngine") nil)
+                      (b/s-read "lb" (b/r "p") "bin")
+                      (b/s-call "iv" (list "lv" "init") (list (b/r "lb")))
+                      (b/s-mut "sharedLivec" (b/r "lv"))
+                      (b/s-mut "sharedLivecPath" (b/r "p"))
+                      (b/s-mut "sharedLivecInitVer" (b/r "iv")))))
+        (b/r "sharedLivec"))))))

@@ -1,0 +1,45 @@
+;;; tests/game/games_wasm_ops_a_mods/verify_games_helpers_frames.aln -- Snapshot hash and AGDL command counter for verify_game.
+
+(module games_wasm_ops_a_mods.verify_games_helpers_frames
+  (export fnv1a-step count-ops-step)
+  (import game_bridge :as b)
+
+  ;; Define fnv1a, the 32-bit hash of a byte buffer as eight hex digits.
+  (def fnv1a-step () -> (vec any)
+    (b/s-let "fnv1a" (b/jfn (list "b")
+      (list (b/s-let "h" 2166136261)
+            (b/s-for "i" 0 (b/jlen (b/r "b"))
+              (list (b/s-call "hm" (list "Math" "imul") (list (b/jbitxor (b/r "h") (b/rp (list "b" (b/r "i")))) 16777619))
+                    (b/s-mut "h" (b/jushr (b/r "hm") 0))))
+            (b/s-call "hs" (list "h" "toString") (list 16))
+            (b/s-call "hp" (list "hs" "padStart") (list 8 "0")))
+      (b/r "hp"))))
+
+  ;; Define countOps, which walks the AGDL commands of a frame and counts each opcode.
+  (def count-ops-step () -> (vec any)
+    (b/s-let "countOps" (b/jfn (list "f")
+      (list (b/s-let "c" (b/jmap nil)) (b/s-let "dv" (b/rp (list "f" "dv")))
+            (b/s-let "off" 40) (b/s-let "z16" 0)
+            (b/s-call "end" (list "Math" "min") (list (b/rp (list "f" "totalBytes")) (b/rp (list "dv" "byteLength"))))
+            (b/s-let "go" (b/jt))
+            (b/s-while (b/jand (list (b/r "go") (b/jle (b/jadd (b/r "off") 4) (b/r "end"))))
+              (list
+                (b/s-call "hd" (list "dv" "getUint32") (list (b/r "off") (b/jt)))
+                (b/s-let "op" (b/jbitand (b/r "hd") 255))
+                (b/s-set "c" (b/r "op") (b/jadd (b/jor (list (b/rp (list "c" (b/r "op"))) 0)) 1))
+                (b/s-if (b/jand (list (b/jeq (b/r "op") 5) (b/jgt (b/jbitand (b/jushr (b/r "hd") 16) 65535) 0)))
+                  (list (b/s-inc "z16" 1)))
+                (b/s-if2 (b/jeq (b/r "op") 1) (list (b/s-mut "off" (b/jadd (b/r "off") 8)))
+                  (list (b/s-if2 (b/jor (list (b/jeq (b/r "op") 2) (b/jeq (b/r "op") 4) (b/jeq (b/r "op") 8)))
+                          (list (b/s-mut "off" (b/jadd (b/r "off") 28)))
+                          (list (b/s-if2 (b/jeq (b/r "op") 3) (list (b/s-mut "off" (b/jadd (b/r "off") 24)))
+                            (list (b/s-if2 (b/jeq (b/r "op") 5) (list (b/s-mut "off" (b/jadd (b/r "off") 32)))
+                              (list (b/s-if2 (b/jeq (b/r "op") 6)
+                                      (list (b/s-let "sl" (b/jbitand (b/jadd (b/jbitand (b/jushr (b/r "hd") 16) 65535) 3) -4))
+                                            (b/s-mut "off" (b/jadd (b/r "off") (b/jadd 24 (b/r "sl")))))
+                                      (list (b/s-if2 (b/jor (list (b/jeq (b/r "op") 7) (b/jeq (b/r "op") 10) (b/jeq (b/r "op") 12)))
+                                              (list (b/s-mut "off" (b/jadd (b/r "off") 20)))
+                                              (list (b/s-if2 (b/jeq (b/r "op") 9) (list (b/s-mut "off" (b/jadd (b/r "off") 36)))
+                                                (list (b/s-if2 (b/jeq (b/r "op") 11) (list (b/s-mut "off" (b/jadd (b/r "off") 12)))
+                                                  (list (b/s-mut "go" (b/jf)))))))))))))))))))))
+      (b/jmap (list (cons "counts" (b/r "c")) (cons "z16" (b/r "z16"))))))))

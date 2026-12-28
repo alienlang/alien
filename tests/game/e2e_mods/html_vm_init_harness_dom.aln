@@ -1,0 +1,33 @@
+;;; tests/game/e2e_mods/html_vm_init_harness_dom.aln -- Fake DOM elements and their event listeners for HTML VM tests.
+
+(module e2e_mods.html_vm_init_harness_dom
+  (export add-listener-fn element-fn)
+  (import game_bridge :as b)
+
+  ;; Build addEventListener, which appends the handler to the listeners of its element.
+  (def add-listener-fn () -> (map str any)
+    (b/jfn (list "t" "f")
+      (list (b/s-if (b/jnot (b/rp (list "$this" "listeners" (b/r "t"))))
+                    (list (b/s-set (list "$this" "listeners") (b/r "t") (b/jvec))))
+            (b/s-push (list "$this" "listeners" (b/r "t")) (b/r "f")))
+      (b/jundef)))
+
+  ;; Build el(id), which creates a fake element on first use and returns the same one later.
+  (def element-fn ((noop any) (add-l any)) -> (map str any)
+    (b/jfn (list "id")
+      (list (b/s-if (b/jnot (b/rp (list "els" (b/r "id"))))
+              (list (b/s-set "els" (b/r "id")
+                      (b/jmap (list
+                        (cons "id" (b/r "id")) (cons "textContent" "") (cons "value" "")
+                        (cons "hidden" (b/jt)) (cons "innerHTML" "") (cons "className" "")
+                        (cons "listeners" (b/jmap nil)) (cons "style" (b/jmap nil))
+                        (cons "prepend" noop) (cons "childNodes" (b/jvec))
+                        (cons "classList" (b/jmap (list (cons "add" noop) (cons "remove" noop) (cons "toggle" noop))))
+                        (cons "addEventListener" add-l) (cons "appendChild" noop)
+                        (cons "querySelectorAll" (b/jfn (list "s") nil
+                          (b/jcond (b/jand (list (b/rp (list "opts" "preset")) (b/jeq (b/r "s") "[data-preset]")))
+                                   (b/jlist (list (b/r "presetBtn"))) (b/jvec))))
+                        (cons "getBoundingClientRect" (b/jfn nil nil
+                          (b/jmap (list (cons "left" 0) (cons "top" 0) (cons "width" 360) (cons "height" 640)))))
+                        (cons "getContext" (b/jfn nil nil (b/jn)))))))))
+      (b/rp (list "els" (b/r "id"))))))

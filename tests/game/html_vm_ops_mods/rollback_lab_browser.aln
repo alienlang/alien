@@ -1,0 +1,39 @@
+;;; tests/game/html_vm_ops_mods/rollback_lab_browser.aln -- Fake browser globals for the rollback-lab page.
+
+(module html_vm_ops_mods.rollback_lab_browser
+  (export fake-browser-steps)
+  (import game_bridge :as b)
+
+  ;; Install the document, window, location, animation frame, fetch and RTC stubs the page uses.
+  (def fake-browser-steps () -> (list any)
+    (list
+      (b/s-new "els" "Map" nil)
+      (b/s-set "global" "document" (b/jmap (list (cons "getElementById" (b/jfn (list "id")
+        (list (b/s-call "has" (list "els" "has") (list (b/r "id")))
+              (b/s-if (b/jnot (b/r "has"))
+                (list (b/s-call0 (list "els" "set") (list (b/r "id") (b/jmap (list
+                  (cons "id" (b/r "id"))
+                  (cons "value" (b/jcond (b/jeq (b/r "id") "game-select") "plasma_rift"
+                                  (b/jcond (b/jinc (b/r "id") "slider") "64" "")))
+                  (cons "textContent" "") (cons "hidden" (b/jt)) (cons "className" "")
+                  (cons "addEventListener" (b/jfn (list "t" "f")
+                    (list (b/s-let "k" (b/jcat (list (b/r "id") ":" (b/r "t"))))
+                          (b/s-call "cur" (list "hMap" "get") (list (b/r "k")))
+                          (b/s-if (b/jnot (b/r "cur")) (list (b/s-mut "cur" (b/jvec))))
+                          (b/s-push "cur" (b/r "f"))
+                          (b/s-call0 (list "hMap" "set") (list (b/r "k") (b/r "cur")))) (b/jundef)))
+                  (cons "getBoundingClientRect" (b/jfn nil nil
+                    (b/jmap (list (cons "left" 0) (cons "top" 0) (cons "width" 360) (cons "height" 640)))))))))))
+              (b/s-call "got" (list "els" "get") (list (b/r "id"))))
+        (b/r "got"))))))
+      (b/s-set "global" "window" (b/jmap (list (cons "addEventListener" (b/jfn nil nil (b/jundef))))))
+      (b/s-set "global" "location" (b/jmap (list (cons "search" ""))))
+      (b/s-set "global" "requestAnimationFrame" (b/jfn (list "cb")
+        (list (b/s-let "r" 0)
+              (b/s-if (b/jnot (b/rp (list "st" "stop")))
+                (list (b/s-call "r" "setTimeout" (list (b/jfn nil (list (b/s-call0 "cb" (list 0))) (b/jundef)) 2)))))
+        (b/r "r")))
+      (b/s-set "global" "fetch" (b/jafn nil nil
+        (b/jmap (list (cons "ok" (b/jt))
+                      (cons "arrayBuffer" (b/jafn nil (list (b/s-new "a8" "ArrayBuffer" (list 8))) (b/r "a8")))))))
+      (b/s-set "global" "RTCPeerConnection" (b/jfn nil nil (b/jundef))))))

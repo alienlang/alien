@@ -1,0 +1,25 @@
+;;; tests/game/e2e_mods/html_vm_init_harness_actions.aln -- Clicks and worker message queries for HTML VM tests.
+
+(module e2e_mods.html_vm_init_harness_actions
+  (export action-steps)
+  (import game_bridge :as b)
+
+  ;; Define click, clickPreset, cid (id of the last compile request) and runs (run requests).
+  (def action-steps () -> (list any)
+    (list
+      (b/s-let "click" (b/jafn (list "id")
+        (list (b/s-call "e" "el" (list (b/r "id")))
+              (b/s-each "fn" (b/jor (list (b/rp (list "e" "listeners" "click")) (b/jvec)))
+                (list (b/s-start "_" "fn" nil)))
+              (b/s-call0 "flush" nil))
+        (b/jundef)))
+      (b/s-let "clickPreset" (b/jafn nil
+        (list (b/s-each "fn" (b/jor (list (b/rp (list "presetBtn" "listeners" "click")) (b/jvec)))
+                (list (b/s-start "_" "fn" nil)))
+              (b/s-call0 "flush" nil))
+        (b/jundef)))
+      (b/s-let "cid" (b/jfn (list "w")
+        (list (b/s-let "cs" (b/jfilter (b/rp (list "w" "sent")) "x" (b/jeq (b/rp (list "x" "type")) "compile"))))
+        (b/rp (list "cs" (b/jsub (b/jlen (b/r "cs")) 1) "id"))))
+      (b/s-let "runs" (b/jfn (list "w") nil
+        (b/jfilter (b/rp (list "w" "sent")) "x" (b/jeq (b/rp (list "x" "type")) "run")))))))

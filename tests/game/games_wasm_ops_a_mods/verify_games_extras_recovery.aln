@@ -1,0 +1,48 @@
+;;; tests/game/games_wasm_ops_a_mods/verify_games_extras_recovery.aln -- Hot reload, corrupt restore and fault recovery checks for verify_game.
+
+(module games_wasm_ops_a_mods.verify_games_extras_recovery
+  (export hot-reload-step core-checks-step)
+  (import game_bridge :as b)
+
+  ;; Hot-reload the running game, step it, then recover from a synthetic fault.
+  (def hot-reload-step () -> (vec any)
+    (b/s-if (b/rp (list "c" "vsHotReload"))
+      (list
+        (b/s-call "vhr" (list "h1" "hotReload") (list (b/r "bytes") "vs-v2"))
+        (b/s-call "vfa" (list "h1" "stepAndRender") (list (b/jmap (list
+          (cons "keysDown" 0) (cons "keysPressed" 0) (cons "ptrX" 180) (cons "ptrY" 460)
+          (cons "ptrFlags" 0) (cons "vw" (b/r "vw")) (cons "vh" (b/r "vh")) (cons "touches" (b/jvec)))) 16667))
+        (b/s-call "vrf" (list "h1" "recoverFromFault") (list "synthetic-fault-test"))
+        (b/s-set "res" "vsHrOk" (b/sbool (b/rp (list "vhr" "ok"))))
+        (b/s-set "res" "vsHrTick" (b/jcond (b/r "vfa") (b/ropt (list "vfa" "tick")) -1))
+        (b/s-set "res" "vsRecOk" (b/sbool (b/r "vrf"))))))
+
+  ;; Check short render buffers, a corrupt snapshot, and the halt after too many recoveries.
+  (def core-checks-step () -> (vec any)
+    (b/s-if (b/rp (list "c" "sbCoreChecks"))
+      (list
+        (b/s-call "tiny" (list "h1" "slabs" "alloc") (list "tiny" 16))
+        (b/s-call "rcS" (list "h1" "ex" "ag_render") (list (b/rp (list "tiny" "ptr")) 16))
+        (b/s-call "n1" (list "h1" "ex" "ag_last_needed") nil)
+        (b/s-call "n2" (list "h1" "ex" "ag_last_needed") nil)
+        (b/s-call0 (list "h1" "slabs" "free") (list "tiny"))
+        (b/s-call "sp0" (list "h1" "setParam") (list 0 460.0))
+        (b/s-call "ag0" (list "gh" "encodeAgin") (list (b/jmap (list (cons "vw" (b/r "vw")) (cons "vh" (b/r "vh"))))))
+        (b/s-call "ft" (list "h1" "stepAndRender") (list (b/r "ag0") 16667))
+        (b/s-call "st" (list "h1" "snapshot") nil)
+        (b/s-xor "bs" (b/r "st") -1 255)
+        (b/s-call "crc" (list "h1" "restore") (list (b/r "bs")))
+        (b/s-call "grc" (list "h1" "restore") (list (b/r "st")))
+        (b/s-call "rf" (list "h1" "recoverFromFault") (list "synthetic-fault-1"))
+        (b/s-set "res" "rcSmall" (b/r "rcS")) (b/s-set "res" "need1" (b/r "n1")) (b/s-set "res" "need2" (b/r "n2"))
+        (b/s-set "res" "setParam0" (b/r "sp0")) (b/s-set "res" "tunedGen" (b/rp (list "ft" "mutatorGen")))
+        (b/s-set "res" "tunedSnapLen" (b/rp (list "st" "byteLength")))
+        (b/s-set "res" "corruptRc" (b/r "crc")) (b/s-set "res" "goodRc" (b/r "grc"))
+        (b/s-set "res" "recOk" (b/sbool (b/r "rf"))) (b/s-set "res" "recState" (b/rp (list "h1" "lifecycleState")))
+        (b/s-set "res" "recCnt" (b/rp (list "h1" "totalRecoveries")))
+        (b/s-let "fatal" (b/jf))
+        (b/s-set "h1" "onFatal" (b/jfn nil (list (b/s-mut "fatal" (b/jt))) (b/jundef)))
+        (b/s-for "k" 0 (b/rp (list "gh" "AG_MAX_RECOVERIES"))
+          (list (b/s-call0 (list "h1" "recoverFromFault") (list (b/jcat (list "burst-" (b/r "k")))))))
+        (b/s-set "res" "haltedState" (b/rp (list "h1" "lifecycleState")))
+        (b/s-set "res" "fatalHit" (b/r "fatal"))))))
