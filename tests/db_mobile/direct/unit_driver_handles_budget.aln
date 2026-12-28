@@ -1,0 +1,114 @@
+;;; tests/db_mobile/direct/unit_driver_handles_budget.aln -- Handles, cancels, memory budgets, and statuses.
+
+(module unit_driver_handles_budget
+  (import result :as res)
+  (import direct_state :as ds)
+  (import direct_budget :as bg)
+  (import direct_dispatch :as dd)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import unit_driver_support :only (want make-sim host))
+  (export handles-ok gate-ok budget-ok edge-calls-ok staged-budget-ok)
+
+  ;; ---- Handles, cancels, and memory ----
+
+  ;; Two databases in one table: what happens to one never shows in the other, and no handle comes back.
+  (def handles-ok () -> bool
+    (let* ((a (ds/handles-open (ds/handles-new) "a")) (b (ds/handles-open (car a) "b")) (t0 (car b))
+           (up (ds/handles-update t0 1 "a2")) (bad (ds/handles-poison up 1)) (r1 (ds/handles-get bad 1))
+           (r2 (ds/handles-get bad 2))
+           (d (ds/handles-drain bad)) (again (ds/handles-drain (car d))) (half
+                                                                           (ds/handles-drained (car d)
+                                                                             1)) (c1
+                                                                                   (ds/handles-begin-close half
+                                                                                     1)) (c2
+                                                                                           (ds/handles-begin-close half
+                                                                                             2)) (gone
+                                                                                                   (ds/handles-end-close
+                                                                                                     (car c1) 1)) (new
+                                                                                                                    (ds/handles-open gone "c")))
+      (and (want "handles count from 1" (and (fx= (cdr a) 1) (fx= (cdr b) 2) (fx= (ds/handles-count t0) 2)))
+           (want "update keeps to its handle" (and r1 r2 (equal (ds/handlerow-db r1) "a2")
+                                                (equal (ds/handlerow-db r2) "b")))
+           (want "poison keeps to its handle" (and (fx= (ds/handles-check-live bad 1) -13)
+                                                (fx= (ds/handles-check-live bad 2)
+                                                  0) (fx= (ds/handles-check-live bad 3) -1)))
+           (want "a drain claims live and poisoned handles once"
+             (and (fx= (len (cdr d)) 2) (null (cdr again)) (fx= (ds/handles-check-live (car d) 2) -13)))
+           (want "a close waits for the drain" (and (null (cdr c2)) (not (null (cdr c1)))))
+           (want "a second close is refused" (null (cdr (ds/handles-begin-close (car c1) 1))))
+           (want "a closed handle never comes back" (and (fx= (cdr new) 3) (null (ds/handles-get (car new) 1))
+                                                      (fx= (ds/handles-check-live (car new) 1) -1)))
+           (want "64 databases fit" (fill-ok (ds/handles-new) 64)))))
+
+  ;; Open n more handles, then one too many.
+  (def- fill-ok ((ht (ds/HandleTable str)) (n i64)) -> bool
+    (let ((r (ds/handles-open ht "x"))) (if (fx= n 0) (fx= (cdr r) 0) (and (fx> (cdr r) 0) (fill-ok (car r) (fx- n 1))))))
+
+  ;; A cancel stops only the attempt it was meant for, and never one that is publishing.
+  (def gate-ok () -> bool
+    (let* ((g0 (ds/gate-new)) (c (car (ds/gate-request-cancel g0))) (e (ds/gate-enter-publish c))
+           (retry (ds/gate-enter-publish (car e))) (late (ds/gate-request-cancel (car retry)))
+           (next (ds/gate-leave-publish (car retry))))
+      (and (want "cancel once" (and (cdr (ds/gate-request-cancel g0)) (not (cdr (ds/gate-request-cancel c)))))
+           (want "a cancelled attempt does not publish" (not (cdr e)))
+           (want "the retry publishes" (cdr retry))
+           (want "a publish is not cancelled" (not (cdr late)))
+           (want "the next attempt can be cancelled" (cdr (ds/gate-request-cancel next)))
+           (want "a consumed cancel is gone" (let ((x (ds/gate-consume-cancel c)))
+                                               (and (cdr x) (not (cdr (ds/gate-consume-cancel (car x))))))))))
+
+  ;; A refused reservation changes nothing, and a release can't free more than is held.
+  (def budget-ok () -> bool
+    (let* ((b0 (bg/budget-new 10000000 2 0)) (a (bg/budget-reserve b0 1 6000000 nil))
+           (b (bg/budget-reserve (car a) 1 6000000 nil)) (c (bg/budget-reserve (car b) 1 4000000 nil))
+           (d (bg/budget-reserve (car c) 1 0 nil)) (r (bg/budget-release (car c) 9 99999999)))
+      (and (want "a first database fits" (cdr a))
+           (want "a second one does not" (and (not (cdr b)) (fx= (bg/membudget-bytes (car b)) 6000000)
+                                           (fx= (bg/membudget-slots (car b)) 1)))
+           (want "a smaller one does" (cdr c)) (want "slots run out by themselves" (not (cdr d)))
+           (want "the system's word counts" (not (cdr (bg/budget-reserve b0 1 100 99))))
+           (want "release stops at 0" (and (fx= (bg/membudget-bytes r) 0) (fx= (bg/membudget-slots r) 0)))
+           (want "nothing wraps at 2^60" (and (not (cdr (bg/budget-reserve (car a) 0 1152921504606846975 nil)))
+                                           (null (bg/create-charge 1152921504606846975))
+                                           (res/err-p
+                                             (bg/select-charge 5 1 1 1152921504606846975
+                                               (vec 1 1 1152921504606846975)))))
+           (want "known statuses" (and (fx= (ds/admr->adm 914) -6) (fx= (ds/admr->adm 110) -10)
+                                    (fx= (ds/admr->adm 7777) -2) (fx= (ds/abi->adm -7) -13)
+                                    (fx= (ds/seal->adm -7) -18))))))
+
+  ;; ---- Edges: one value on each side of a comparison ----
+
+  ;; Statuses, budgets, and calls.
+  (def edge-calls-ok () -> bool
+    (let ((freed (bg/budget-release (car (bg/budget-reserve (bg/budget-new 10 4 0) 2 6 nil)) 1 4))
+          (one (bg/budget-new 100 1 0)))
+      (and (want "a failed step never reports success"
+             (equal (list (ds/fail-st 0) (ds/fail-st 5) (ds/fail-st -7)) (list -1 -1 -7)))
+           (want "a gate word keeps both bits"
+             (let ((g (ds/gate-from-word 7))) (and (ds/ckptgate-cancel g) (ds/ckptgate-publish g))))
+           (want "a release frees what it names"
+             (and (fx= (bg/membudget-bytes freed) 2) (fx= (bg/membudget-slots freed) 1)))
+           (want "the last free byte can be used"
+             (and (cdr (bg/budget-reserve one 1 100 100)) (not (cdr (bg/budget-reserve one 1 100 99)))))
+           (want "only override 2 vetoes the shell's mapping"
+             (match (bg/open-policy 0 0 nil t 3 t) ((res/Ok p) (bg/openpolicy-mmap p)) (_ nil)))
+           (want "a sealed database aborts a sync itself, but seals passes and steps"
+             (equal (list (dd/durable-op-status 50 t t nil) (dd/durable-op-status 51 t t nil)
+                      (dd/durable-op-status 52 t t nil)) (list -17 -17 0)))
+           (want "a report to the engine succeeds"
+             (fx= (dh/tell (host (make-sim (map) (map) "" 0 nil nil)) 68 (rp/ask-gen 1)) 0)))))
+
+  ;; A staged open accounts only for the new heap and checks both charges against available OS memory.
+  (def staged-budget-ok () -> bool
+    (let* ((seed (bg/budget-new 200 2 50)) (boot (car (bg/budget-reserve seed 1 60 60)))
+           (refused (bg/budget-reserve-open boot 60 90 149)) (yes (bg/budget-reserve-open boot 60 90 150)))
+      (and (want "budget-new deducts fixed bytes" (fx= (bg/membudget-limit seed) 150))
+           (want "a low OS limit leaves the existing reservation untouched"
+             (and (not (cdr refused)) (fx= (bg/membudget-bytes (car refused)) 60)
+               (fx= (bg/membudget-slots (car refused)) 1)))
+           (want "the OS threshold includes bootstrap, with only the heap added to the ledger"
+             (and (cdr yes) (fx= (bg/membudget-bytes (car yes)) 150) (fx= (bg/membudget-slots (car yes)) 1)))
+           (want "the staged OS threshold cannot wrap"
+             (not (cdr (bg/budget-reserve-open boot 1152921504606846975 1 nil))))))))

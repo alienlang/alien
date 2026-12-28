@@ -1,0 +1,113 @@
+;;; tests/db_mobile/direct/unit_driver_hostile.aln -- Host callbacks and replies that break their contract, overflowing counts, and the active log.
+
+(module unit_driver_hostile
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_state :as ds)
+  (import direct_vector :as vx)
+  (import direct_dispatch :as dd)
+  (import direct_files :as df)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import direct_ckpt :as ck)
+  (import direct_rotate :as rot)
+  (import direct_open :as op)
+  (import unit_driver_support :only (want make-sim sim-with-bad sim-with-st zeros host st-of))
+  (import unit_driver_fixtures :only (seg-bytes man-bytes ckpt-body disk rotate-replies header ml end-reply found))
+  (import unit_driver_checkpoint :only (ckpt-st ckpt-with))
+  (import unit_driver_rotation :only (rotate-st))
+  (import unit_driver_open_files :only (load-st))
+  (export hostile-status-ok hostile-requests-ok overflow-ok active-log-ok)
+
+  ;; An immediate writable open must reject a malformed random callback error as BAD_ARG.
+  (def- bad-open-random-ok ((sealed bool) (bad i64)) -> bool
+    (let* ((sel (rp/make-selectreply 0 9 2 1 8388608 1 40 40 8 (map) 1 41))
+           (p (op/make-openplan sel nil 0 t t nil t t nil))
+           (replies (put (rotate-replies) 4 (found (vec) (vec) (vec))))
+           (io (host (make-sim (map) replies "random" bad nil sealed))))
+      (match (op/open-run io p nil) ((res/Err e) (fx= e -1)) ((res/Ok _) nil))))
+
+  ;; A single bad host callback can return Err(0) or Err(5); both must remain failures.
+  (def hostile-status-ok ((bad i64)) -> bool
+    (let* ((plain (make-sim (disk nil) (rotate-replies) "attach" bad nil nil))
+           (sealed (make-sim (disk t) (rotate-replies) "manifest" bad nil t))
+           (reply (rp/open-end-reply (end-reply (pr/MvBytes (man-bytes)) "log-9.adml")))
+           (w (rot/make-wallog t 8 nil))
+           (a (dd/make-answer 0 "engine" (ml (vec (pr/MvInt 41) (pr/MvBytes "frame") (pr/MvBool nil)))))
+           (d (dd/make-durableio (lambda ((_retry bool)) -> (res/Result dd/Answer i64) (res/Ok a))
+                (lambda () -> bool nil) (lambda () -> i64 0)
+                (lambda ((_f rp/DurableFrame)) -> (res/Result dd/Answer i64) (res/Err bad))))
+           (send-bad (dd/make-durableio (lambda ((_retry bool)) -> (res/Result dd/Answer i64) (res/Err bad))
+                       (lambda () -> bool nil) (lambda () -> i64 0)
+                       (lambda ((_f rp/DurableFrame)) -> (res/Result dd/Answer i64) (error "unexpected append")))))
+      (and (want "invalid attach error status" (fx= (ckpt-with plain (seg-bytes 2) 0) -1))
+           (want "invalid checkpoint seal error status" (fx= (ckpt-st sealed) -1))
+           (want "invalid plaintext writable open random error status" (bad-open-random-ok nil bad))
+           (want "invalid sealed writable open random error status" (bad-open-random-ok t bad))
+           (want "invalid open size, read, or seal error status"
+             (and (fx= (load-st "log-8.adml" (header) 0 t "size" bad) -1)
+                  (fx= (load-st "log-8.adml" (header) 0 t "read" bad) -1)
+                  (fx= (load-st "log-8.adml" (header) 0 t "openlog" bad) -1)))
+           (want "invalid open rotation seal error status"
+             (fx= (st-of (rot/rotate-open (host (sim-with-bad sealed "loghead")) w reply 9)) -1))
+           (want "invalid deferred rotation RPC status poisons immediately"
+             (equal (rotate-st t (sim-with-bad plain "send6")) (cons -1 2)))
+           (want "invalid durable send or append status"
+             (and (fx= (st-of (dd/exec-durable 16 d)) -1) (fx= (st-of (dd/exec-durable 16 send-bad)) -1))))))
+
+  ;; Refuse unsafe replies and unusable salts before they can be used.
+  (def hostile-requests-ok () -> bool
+    (let* ((plain (make-sim (disk nil) (rotate-replies) "send instead" 0 nil nil))
+           (sealed (make-sim (disk t) (rotate-replies) "no checkpoint write" 0 nil t))
+           (r (rp/ckpt-reply (ckpt-body "seg-3-0.adms" (seg-bytes 2) "log-9.adml" (header))))
+           (p (if r (ck/ckpt-plan r t nil nil) nil))
+           (io (host (sim-with-bad plain "no rotation I/O"))) (w (rot/make-wallog t 8 nil))
+           (nul (cat "a/" (zeros 1) "b")) (ok (pr/MvStr "log-7.adml")) (bad (pr/MvStr (cat "log-8" (zeros 1) ".adml"))))
+      (and (want "checkpoint attachment declining a map fails" (fx= (ckpt-with plain (seg-bytes 2) 0) -11))
+           (want "sealed checkpoints reject a new log before writes"
+             (and p (fx= (st-of (ck/ckpt-persist (host sealed) p)) -2)))
+           (want "sequence zero fails before either rotation calls the host"
+             (and (match (rot/rotate-log io w 0) ((res/Err e) (fx= (rot/rotatefail-st e) -1)) (_ nil))
+                  (match (rot/rotate-late io w 0 0) ((res/Err e) (fx= (rot/rotatefail-st e) -1)) (_ nil))))
+           (want "NUL is rejected in paths and engine names"
+             (and (res/none-p (df/path-parts nul)) (res/none-p (rp/short-names (vec (pr/MvStr nul)) 1))))
+           (want "NUL is rejected when a path is split, in its name and in its directory"
+             (and (equal (df/path-split "a/b" 64) (cons "a" "b")) (null (df/path-split nul 64))
+               (null (df/path-split (cat "a/b" (zeros 1)) 64)) (null (df/path-split (cat "a" (zeros 1) "/b") 64))))
+           (want "a published name with NUL ends the list"
+             (and (equal (rp/published-reply (ml (vec (ml (vec ok bad ok))))) (list "log-7.adml"))
+               (null (rp/published-reply (ml (vec (ml (vec (pr/MvStr (zeros 1))))))))))
+           (want "salts must be exactly 24 bytes and nonzero"
+             (let ((salt-len (lambda ((n i64)) -> i64
+                               (st-of (dh/nonzero-salt (host (sim-with-st (sim-with-bad plain "salt length") n)))))))
+               (and (fx= (funcall salt-len 23) -16) (fx= (funcall salt-len 24) 0) (fx= (funcall salt-len 25) -16)))))))
+
+  ;; Cap accounting without wrapping and fail closed when the packed checkpoint generation is exhausted.
+  (def overflow-ok () -> bool
+    (let* ((top 1152921504606846975) (plain (make-sim (map) (map) "credit overflow" 0 nil nil))
+           (g (ds/gate-from-word (fx- top 1))) (end (ds/gate-leave-publish g))
+           (first (vx/vec-heap-record (vx/vec-heap-new) 1 top)))
+      (and (want "an overflowing reclaim credit is skipped"
+             (fx= (dh/reclaim-freed (dh/reclaim-obsolete (host plain) "" (list "log-1.adml" "log-2.adml"))) top))
+           (want "retained bytes do not wrap on a second import, and a replacement still fits"
+             (and first (null (vx/vec-heap-record (car first) 2 1)) (not (null (vx/vec-heap-record (car first) 1 top)))))
+           (want "the last checkpoint generation cannot wrap to the first"
+             (and (fx= (ds/gate-word g) (fx- top 1)) (fx= (ds/gate-word end) top)
+               (not (cdr (ds/gate-request-cancel end))) (not (cdr (ds/gate-consume-cancel end)))
+               (not (cdr (ds/gate-enter-publish end))))))))
+
+  ;; Fill a log ledger in which the active log is the only flushed file.
+  (def- full-ledger ((l df/LogLedger) (n i64)) -> df/LogLedger
+    (if (fx= n 0)
+      l
+      (full-ledger (df/ledger-put l (df/make-ledgerrow n 36 1 (if (fx= n 8) 1 0))) (fx- n 1))))
+
+  ;; Active logs survive both kinds of reclaim. The ledger can still evict a flushed inactive log.
+  (def active-log-ok () -> bool
+    (let* ((s (make-sim (map) (map) "active delete" 0 nil nil))
+           (r (dh/reclaim-obsolete (host s) "log-8.adml" (list "log-8.adml" "log-9.adml")))
+           (l (full-ledger (df/ledger-new) 16)) (claimed (df/ledger-claim l 17 9 36)))
+      (and (want "obsolete reclaim never deletes the active log" (and (fx= (dh/reclaim-freed r) 10) (null (dh/reclaim-kept r))))
+           (want "a full ledger never evicts the active log"
+             (and (null (df/ledger-claim l 17 8 36)) claimed (null (df/ledger-find claimed 8))
+               (df/ledger-find claimed 9) (not (null (df/ledger-find claimed 17)))))))))

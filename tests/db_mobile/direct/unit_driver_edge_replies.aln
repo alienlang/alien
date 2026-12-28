@@ -1,0 +1,84 @@
+;;; tests/db_mobile/direct/unit_driver_edge_replies.aln -- Edges of engine replies and requests, and of the segment index of a select reply.
+
+(module unit_driver_edge_replies
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_reply :as rp)
+  (import unit_driver_support :only (want zeros fill-byte))
+  (import unit_driver_fixtures :only (man-bytes ckpt-body ml))
+  (export edge-replies-ok select-index-ok)
+
+  ;; xs and one more value.
+  (def- more ((xs (vec pr/Mv))) -> pr/Mv (pr/MvList (vec-append xs (vec (pr/MvInt 0)))))
+
+  ;; Manifest choice that lists one segment name of k bytes.
+  (def- select-p ((k i64)) -> bool
+    (let ((i (pr/MvInt 1)))
+      (not (null (rp/select-reply (ml (vec (ml (vec i i i i i i i i)) i i i
+                                        (ml (vec (ml (vec i (pr/MvStr (zeros k)) i i i i i))))
+                                        (ml (vec)))) 7)))))
+
+  ;; Name and header that an open-end reply with these two values still gives.
+  (def- end-text ((nm pr/Mv) (h pr/Mv)) -> (pair str str)
+    (let ((r (rp/open-end-reply (ml (vec (pr/MvBool t) (pr/MvBool nil) (pr/MvInt 0) (pr/MvBytes "m") nm h (pr/MvNull)
+                                      (pr/MvBool t))))))
+      (cons (rp/openendreply-name r) (rp/openendreply-header r))))
+
+  ;; Whether a checkpoint reply may name log ln with a header of k bytes.
+  (def- log-header-p ((ln str) (k i64)) -> bool (not (null (rp/ckpt-reply (ckpt-body "seg-3-0.adms" "" ln (zeros k))))))
+
+  ;; Number of values that an open request with these overrides sends.
+  (def- begin-len ((verify i64) (fmt i64)) -> i64
+    (match (rp/ask-begin 1 t t 1 0 0 verify fmt) ((pr/MvList xs) (len xs)) (_ 0)))
+
+  ;; Values that are missing, extra, or of the wrong kind, and requests of every length.
+  (def edge-replies-ok () -> bool
+    (let* ((b (pr/MvBool t)) (i (pr/MvInt 1)) (y (pr/MvBytes "x")) (s (pr/MvStr "log-9.adml"))
+           (man (pr/MvBytes (man-bytes)))
+           (end (vec b (pr/MvBool nil) i man s y i b)) (real (pr/MvReal 1.5)) (no (ml (vec))))
+      (and (want "a number that is no integer fits only where any value does"
+             (and (rp/create-reply (ml (vec y y man real i))) (null (rp/write-reply (ml (vec real y b))))))
+           (want "a manifest slot has 65536 bytes"
+             (null (rp/create-reply (ml (vec y y (pr/MvBytes (cat (man-bytes) "+")) i i)))))
+           (want "segment names of 63 bytes" (and (select-p 63) (not (select-p 64))))
+           (want "an open-end reply has 8 values"
+             (and (rp/openendreply-ok (rp/open-end-reply (ml end)))
+               (not (rp/openendreply-ok (rp/open-end-reply (more end))))))
+           (want "a broken one keeps what came before"
+             (and (equal (end-text y y) (cons "" "")) (equal (end-text s s) (cons "log-9.adml" ""))))
+           (want "other replies have no extra value"
+             (and (res/err-p (rp/rotate-reply (more (vec s y i i man))))
+               (null (rp/sealed-sync-reply nil (more (vec y b b i i i))))
+               (res/err-p (rp/inspect-reply (more (vec i i no no no b)) t))))
+           (want "a new log has a header of 36 bytes; without one 64 are ignored"
+             (and (log-header-p "log-9.adml" 36) (not (log-header-p "log-9.adml" 37)) (log-header-p "" 64)
+               (not (log-header-p "" 65))))
+           (want "published names of 63 bytes, up to the first bad one"
+             (equal (rp/published-reply
+                      (ml (vec (ml (vec s (pr/MvStr (fill-byte 63 97)) s (pr/MvStr (fill-byte 64 97)) s)))))
+               (list "log-9.adml" (fill-byte 63 97) "log-9.adml")))
+           (want "either override sends both" (equal (list (begin-len 0 0) (begin-len 1 0) (begin-len 0 1)) (list 7 9 9)))
+           (want "suspects keep their order and leave room for the directory"
+             (match (rp/ask-suspects (list (cons 1 "a") (cons 2 "b") (cons 3 "c")) 65)
+               ((pr/MvList (vec _ (pr/MvList (vec _ (pr/MvList (vec (pr/MvInt q) _)) _)) (pr/MvInt room)))
+                (and (fx= q 2) (fx= room 65))) (_ nil))))))
+
+  ;; One segment list row.
+  (def- select-row ((nm str) (n i64)) -> pr/Mv
+    (let ((i (pr/MvInt 2))) (ml (vec i (pr/MvStr nm) (pr/MvInt n) i i i i))))
+
+  ;; Decode a select reply carrying the supplied segment rows and frontier.
+  (def- select-rows ((rows (vec pr/Mv)) (fr i64)) -> (? rp/SelectReply)
+    (let ((i (pr/MvInt 1)))
+      (rp/select-reply (ml (vec (ml (vec i i i i i i (pr/MvInt 0) (pr/MvInt fr))) i i i (ml rows) (ml (vec)))) 7)))
+
+  ;; Rows beyond the cap are validated, and a duplicate in the retained prefix keeps the first value.
+  (def select-index-ok () -> bool
+    (let* ((nm "seg-1-0.adms") (inside (vec-append (vec (select-row nm 84)) (vec-make 447 (select-row nm 85))))
+           (r (select-rows (vec-append inside (vec (select-row "seg-1-1.adms" 86))) 0)))
+      (and (want "select indexes the first 448 rows with first-wins and validates the rest"
+             (and r (equal (get (rp/selectreply-segs r) nm) (cons 2 84))
+               (not (has (rp/selectreply-segs r) "seg-1-1.adms"))
+               (null (select-rows (vec-append inside (vec (pr/MvNull))) 0))))
+           (want "select refuses negative frontiers, including -1"
+             (and (null (select-rows (vec) -1)) (null (select-rows (vec) -2))))))))

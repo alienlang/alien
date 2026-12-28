@@ -1,0 +1,145 @@
+;;; tests/db_mobile/direct/unit_driver_support.aln -- The contract check, filler bytes, and a pure host over simulated files that fails one named call.
+
+(module unit_driver_support
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_host :as dh)
+  (export want Sim make-sim sim-sealed sim-with-files sim-with-replies sim-with-bad sim-with-st sim-with-cancel zeros
+    fill-byte tag untag mapped-as SENT-WHOLE host host-with st-of)
+
+  ;; True, or an error that names the failed contract.
+  (def want ((what str) (ok bool)) -> bool (or ok (error (cat "[FAIL] direct_core contract: " what))))
+
+  ;; ---- A pure host ----
+
+  ;; What the pure host answers: files, replies, and the one call that fails, by name or by name and file. Some names bend
+  ;; an answer instead: "long" reports st as every size, "more" reads a byte too many, "wide" seals too long a log header,
+  ;; "lone" draws bytes that are 0 except for number st, and "route" ends the run at the first file that is mapped or sent.
+  (struct Sim (files (map str str)) (replies (map i64 pr/Mv)) (bad str) (st i64) (cancel bool) (sealed bool))
+
+  ;; Status of call.
+  (def- hit ((s Sim) (call str)) -> i64 (if (equal (sim-bad s) call) (sim-st s) 0))
+
+  ;; Status of call on file nm.
+  (def- hit-at ((s Sim) (call str) (nm str)) -> i64
+    (let ((f (hit s call))) (if (fx= f 0) (hit s (cat call " " nm)) f)))
+
+  ;; n zero bytes.
+  (def zeros ((n i64)) -> str (fill-byte n 0))
+
+  ;; A string of n copies of byte b.
+  (def fill-byte ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+  ;; v, or the failure of call.
+  (def- (give a) ((s Sim) (call str) (v a)) -> (res/Result a i64) (if (equal (sim-bad s) call) (res/Err (sim-st s)) (res/Ok v)))
+
+  ;; Bytes of a file.
+  (def- text ((s Sim) (nm str)) -> str (get-or (sim-files s) nm ""))
+
+  ;; Seal and open by adding and taking off a tag.
+  (def tag ((b str)) -> str (cat "sealed:" b))
+
+  ;; Inverse of tag.
+  (def untag ((b str)) -> str (if (string-eq-at b 0 "sealed:") (sub b 7 (len b)) ""))
+
+  ;; Padded fixture ciphertext opens to the header alone.
+  (def- untag-log ((s Sim) (b str)) -> str
+    (if (equal (sim-bad s) "padded seal") (untag (sub b 0 43)) (untag b)))
+
+  ;; Key of the reply to a directory check: 4 for the first one, else 400 and the number of proofs it brings.
+  (def- inspect-key ((b pr/Mv)) -> i64
+    (match b ((pr/MvList (vec _ (pr/MvList ps) _)) (if (fx= (len ps) 0) 4 (fx+ 400 (len ps)))) (_ 4)))
+
+  ;; Read at most n bytes from b, or simulate an oversized read.
+  (def- sim-read ((s Sim) (b str) (o i64) (n i64)) -> (res/Result str i64)
+    (if (fx< n 0) (error "negative file size reached the read callback") nil)
+    (let ((start (if (fx> o (len b)) (len b) o)) (end (fx+ o n)))
+      (give s "read" (cat (sub b start (if (fx> end (len b)) (len b) end))
+                         (if (or (equal (sim-bad s) "more") (equal (sim-bad s) "overread")) "+" "")))))
+
+  ;; Status that "route" gives a file mapped as kind k for an open or for a checkpoint.
+  (def mapped-as ((k i64) (ckpt bool)) -> i64 (fx- (if ckpt -2000 -1000) k))
+
+  ;; Status that "route" gives a last file of an open whose bytes are sent whole.
+  (def SENT-WHOLE () -> i64 -999)
+
+  ;; Status of a load under "route". Any other load is a fault of the test or of the open.
+  (def- route-load ((s Sim) (b pr/Mv)) -> i64
+    (match b
+      ((pr/MvList (vec _ (pr/MvStr nm) (pr/MvBytes x) (pr/MvBool final)))
+       (if (and final (has (sim-files s) nm) (equal x (text s nm))) (SENT-WHOLE) (error "unexpected load")))
+      (_ (error "unexpected load"))))
+
+  ;; Host over s.
+  (def host ((s Sim)) -> (dh/CoreIo !pure) (host-with s nil))
+
+  ;; Host over s whose readback holds the live secret slot fd open. Wiping a slot succeeds once, so it can stand for a file
+  ;; that must be closed once, without any capability.
+  (def host-with ((s Sim) (fd (? i64))) -> (dh/CoreIo !pure)
+    (dh/make-coreio
+      (lambda ((o i64) (b pr/Mv)) -> dh/Reply
+        (let ((f (hit s (cat "send" (str o)))))
+          (cond
+            ((and (fx= o 5) (equal (sim-bad s) "route")) (dh/Failed (route-load s b)))
+            ((not (equal (sim-bad s) (cat "send" (str o))))
+             (dh/Body (get-or (sim-replies s) (if (fx= o 4) (inspect-key b) o) (pr/MvList (vec (pr/MvInt 40))))))
+            (t (dh/Failed f)))))
+      (lambda ((n i64)) -> (res/Result str i64)
+        (cond
+          ((equal (sim-bad s) "no rotation I/O") (error "unexpected random draw"))
+          ((equal (sim-bad s) "salt length") (res/Ok (cat "x" (zeros (fx- (sim-st s) 1)))))
+          (t (give s "random" (sub (if (equal (sim-bad s) "lone") (cat (zeros (sim-st s)) "x" (zeros 24))
+                                "random bytes, always these") 0 n)))))
+      (lambda ((nm str)) -> (res/Result i64 i64)
+        (cond ((equal (sim-bad s) "long") (res/Ok (sim-st s))) ((has (sim-files s) nm) (give s "size" (len (text s nm))))
+          (t (res/Err -3))))
+      (lambda ((nm str) (o i64) (n i64)) -> (res/Result str i64)
+        (if (equal (sim-bad s) "grow") (error "readback reopened the pathname") (sim-read s (text s nm) o n)))
+      (lambda ((nm str) (_x i64)) -> dh/Small
+        (cond ((equal (sim-bad s) "long") (dh/SmallSize (sim-st s)))
+              ((equal (sim-bad s) "overread") (dh/SmallSize (len (text s nm)))) ((fx= (hit s "small") 0) (dh/SmallAll (text s nm)))
+          (t (dh/SmallFail (sim-st s)))))
+      (lambda ((nm str) (_o i64) (_b str)) -> i64
+        (if (equal (sim-bad s) "no checkpoint write") (error "sealed checkpoint wrote a file") (hit-at s "write" nm)))
+      (lambda ((nm str)) -> i64
+        (if (equal (sim-bad s) "flush blocks slot") -7 (hit-at s "flush" nm))) (lambda ((_nm str))
+                                                                                                        -> i64
+                                                                                                    (hit s "close"))
+      (lambda ((nm str)) -> (res/Result i64 i64)
+        (cond
+          ((equal nm "log-8.adml") (if (equal (sim-bad s) "active delete") (error "active log deleted") (give s "delete" 10)))
+          ((and (equal (sim-bad s) "credit overflow") (equal nm "log-1.adml")) (res/Ok 1152921504606846975))
+          (t (give s "delete" 10)))) (lambda ()
+                                                                              -> i64
+                                                                          (hit s "prepare")) (lambda ((_n i64) (_b str))
+                                                                                                   -> i64
+                                                                                               (if (equal (sim-bad s) "flush blocks slot") (error "manifest write preceded log flush") (hit s "slot")))
+      (lambda ((_nm str) (_n i64) (k i64) (c bool)) -> (res/Result bool i64)
+        (if (equal (sim-bad s) "route") (res/Err (mapped-as k c))
+          (give s "attach" (not (equal (sim-bad s) "send instead")))))
+      (lambda () -> bool (sim-cancel s))
+      (lambda ((nm str)) -> (? (dh/Readback !pure))
+        (if (or (not (has (sim-files s) nm)) (equal (sim-bad s) "size"))
+          nil
+          (let* ((b (text s nm)) (opened (if (equal (sim-bad s) "grow") (cat b "+") b)))
+            (dh/make-readback (len b)
+              (lambda ((off i64) (n i64)) -> (res/Result str i64)
+                (if (or (null fd) (secret-slot-live-p fd)) (sim-read s opened off n)
+                  (error "readback read a closed file")))
+              (lambda () -> i64 (if (or (null fd) (secret-slot-wipe! fd)) 0 (error "readback closed its file twice")))))))
+      (if (not (sim-sealed s))
+        nil
+        (dh/make-sealio (lambda ((_k i64) (_nm str) (b str)) -> (res/Result str i64) (give s "seal" (tag b)))
+          (lambda ((_k i64) (_nm str) (b str)) -> (res/Result str i64) (give s "unseal" (untag b)))
+          (lambda ((_q i64) (first i64) (_x str)) -> (res/Result str i64)
+            (if (and (equal (sim-bad s) "check first LSN") (not (fx= first 41)))
+              (error "sealed log header received the wrong first LSN")
+              (give s "loghead" (cat "0123456789012345678901234567890123456789"
+                                "012345678901234567890123456789012345678901234567890123456789"
+                                (if (equal (sim-bad s) "wide") "+" "")))))
+          (lambda ((b str) (_w dh/LogWindow)) -> (res/Result str i64) (give s "openlog" (untag-log s b)))
+          (lambda ((_q i64) (b str)) -> (res/Result str i64) (give s "suspect" (untag-log s b)))
+          (lambda ((b str) (_s (list dh/LogSalt))) -> (res/Result str i64) (give s "manifest" (tag b)))))))
+
+  ;; Status of a result.
+  (def (st-of a) ((r (res/Result a i64))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) e))))

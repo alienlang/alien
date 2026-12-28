@@ -1,0 +1,97 @@
+;;; tests/db_mobile/direct/leaf_driver_dispatch.aln -- Command admission and completion, and durable writes, against the old leaves.
+
+(module leaf_driver_dispatch
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_dispatch :as dd)
+  (import direct_reply :as rp)
+  (import direct_core_kit :only (buf vp outp lend words wipe small rnd one-of b01 same times))
+  (import leaf_driver_reply_fixtures :only (body-bytes mutant))
+  (export check-calls check-durable)
+
+  (extern-c c-map "adm_s_map_status" ((kind i64) (c i64)) -> i64)
+  (extern-c c-policy "adm_s_core_policy" ((mode i64) (v c-ptr) (out c-ptr)) -> i64)
+  (extern-c c-rpc "adm_s_rpc_plan" ((op i64) (ph i64) (seal i64) (down i64) (trap i64) (owner i64)) -> i64)
+  (extern-c c-durable "adm_s_durable_plan" ((op i64) (ph i64) (rc i64) (bl i64) (v c-ptr)) -> i64)
+  (extern-c c-checkop "adm_s_admq_check_op" ((b c-ptr) (n i64) (mode i64) (sealed i64) (allow i64)) -> i64)
+  (extern-c c-pk "adm_s_pk_args_ok" ((tid i64) (lo i64) (hi i64) (lim i64) (rng i64)) -> i64)
+  (extern-c c-pwrite "adm_s_parse_write_resp" ((b c-ptr) (n i64) (out c-ptr)) -> i64)
+  (extern-c c-psync "adm_s_parse_sync_resp" ((b c-ptr) (n i64) (mode i64) (out c-ptr)) -> i64)
+
+  ;; ---- Dispatch ----
+
+  ;; Kind of host command op.
+  (def- kind-of ((o i64)) -> dd/CallKind
+    (case o ((0) (dd/CallShutdown)) ((5) (dd/CallFused)) ((6 7) (dd/CallPoint)) ((20) (dd/CallSeal))
+      ((21) (dd/CallExtern)) ((22 23 24 25 26) (dd/CallVectorWire))
+      (else (dd/CallPlain))))
+
+  ;; Every command on every transport in every state, at admission and at completion.
+  (def check-calls ((m int)) -> i64 !ffi
+    (times 1560 (lambda ((n i64)) -> i64
+      (let* ((i (fx- n 1)) (o (fxmod i 13)) (cmd (if (fx< o 8) o (fx+ o 12))) (k (fx/ i 13)) (ph (fxmod k 3))
+             (seal (fx- (fxmod (fx/ k 3) 3) 1)) (f (fx/ k 9))
+             (dn (fxand f 1)) (tr (fxand (fxshr f 1) 1)) (ow (fxand (fxshr f 2) 1))
+             (tp (case ph ((0) (dd/OnOwner)) ((1) (dd/OnWorker)) (else (dd/OnServeLoop))))
+             (sr (case seal ((-1) (dd/SealAbsent)) ((0) (dd/SealReady))
+                   (else (dd/SealTrapped)))) (in (format-sexp (list cmd ph seal dn tr ow))))
+        (same m "call-admit" (match (dd/call-admit (kind-of cmd) tp sr (fx= ow 1) (fx= dn 1) (fx= tr 1))
+                               ((res/Ok b) (b01 b)) ((res/Err e) e)) (c-rpc cmd ph seal dn tr ow) in)
+        (same m "call-finish" (dd/call-finish (kind-of cmd) (fx= seal 1) (fx= dn 1) (fx= tr 1))
+          (c-rpc cmd 3 (if (fx= seal 1) 1 0) dn tr 1) in)
+        (let* ((lo (fx- (rnd m 5) 2)) (hi (fx- (rnd m 5) 2)) (lm (fx- (rnd m 3) 1)) (c (fx- (rnd m 6) 1)))
+          (same m "range-args" (b01 (dd/range-args-ok-p lo hi lm)) (c-pk 1 lo hi lm 1) "")
+          (same m "vector-args" (b01 (dd/vector-args-ok-p lo hi lm c))
+            (c-policy 5 (words (vp m) (list 0 lo hi lm c) 0) (outp m)) "")
+          (let ((n2 (one-of m (vec 0 1 3670016 3670017))))
+            (same m "sync-seal-args" (b01 (dd/sync-seal-args-ok-p lo n2 hi lm))
+              (c-policy 5 (words (vp m) (list 1 lo n2 hi lm) 0) (outp m)) ""))))))
+    (times 1000 (lambda ((n i64)) -> i64
+      (let* ((o (fxmod n 90)) (sy (rnd m 2)) (se (rnd m 2)) (al (rnd m 2))
+             (r (c-checkop (lend m 0 (cat "ADMQ" (bytes-u32 1) (bytes-u32 20) (bytes-u32 o) (bytes-u32 0))) 20 sy se
+                  al)))
+        (same m "durable-op-status" (dd/durable-op-status o (fx= sy 1) (fx= se 1) (fx= al 1)) (if (fx> r 0) 0 r)
+          (format-sexp (list o sy se al)))))))
+
+  ;; ---- Durable path ----
+
+  ;; Run the old reply loop: attempt 0 may rotate and try once more.
+  (def- old-durable ((m int) (o i64) (attempt i64) (sts (vec i64)) (body str) (full bool) (rot i64) (app i64)) -> str !ffi
+    (let ((a (c-durable o attempt (at sts attempt) 0 0)))
+      (cond
+        ((and (fx= a 1) full)
+         (let ((r (c-durable o 2 rot 0 0))) (case r ((2) (old-durable m o 1 sts body full rot app))
+                                              ((0) (cat "raw" (str attempt))) (else (str r)))))
+        ((or (fx= a 0) (fx= a 1)) (cat "raw" (str attempt)))
+        ((fx< a 0) (str a))
+        (t (let* ((p (lend m 0 body)) (ok (progn (wipe (outp m) 4)
+                                            (if (fx= a 3) (c-pwrite p (len body) (outp m))
+                                              (c-psync p (len body) (fx- a 4) (outp m)))))
+                  (r (c-durable o 3 ok (len body) (outp m))))
+             (cond ((fx= r 0) (cat "raw" (str attempt))) ((fx< r 0) (str r)) ((fx< app 0) (str app))
+                   ((fx= o 0) "published") ((fx= app 0) (cat "raw" (str attempt))) (t (str (c-map 0 app)))))))))
+
+  ;; One random durable request through both paths. The old plan names a write 0.
+  (def check-durable ((m int)) -> i64 !ffi
+    (let* ((o (one-of m (vec 16 16 48 49 50 51 52)))
+           (sts (vec (one-of m (vec 0 0 109 109 110 914)) (one-of m (vec 0 0 0 109 111)))) (full (fx= (rnd m 3) 0))
+           (rot (one-of m (vec 0 0 -1 -8 -7 -13 -16 -20 5)))
+           (app (one-of m (vec 0 0 -7 -15 105))) (fr
+                                                   (pr/MvBytes
+                                                     (one-of m
+                                                       (vec "" "frame" "frame")))) (l
+                                                                                     (pr/MvInt (fx- (rnd m 4) 1))) (bl
+                                                                                                                     (pr/MvBool t))
+           (v (mutant m (cond ((fx= o 16) (vec l fr bl)) ((fx<= o 49) (vec (pr/MvInt 1) l fr bl))
+                          (t (vec bl bl bl l fr bl))))) (n (words (buf m 5) (list 0) 0))
+           (d (dd/make-durableio (lambda ((_retry bool)) -> (res/Result dd/Answer i64)
+                                   (let ((k (small (ffi-read-i64 n 0)))) (ffi-write-i64 n 0 (fx+ k 1))
+                                     (res/Ok (dd/make-answer (at sts k) (cat "raw" (str k))
+                                               (if (fx= (at sts k) 0) v (pr/MvNull))))))
+                                 (lambda () -> bool full) (lambda () -> i64 rot)
+                                 (lambda ((_f rp/DurableFrame)) -> (res/Result dd/Answer i64)
+                                   (if (fx< app 0) (res/Err app)
+                                     (res/Ok (dd/make-answer app "published" (pr/MvNull))))))))
+      (same m "exec-durable" (match (dd/exec-durable o d) ((res/Ok s) s) ((res/Err e) (str e)))
+            (old-durable m (if (fx= o 16) 0 o) 0 sts (body-bytes v) full rot
+              app) (format-sexp (list o sts full rot app (body-bytes v)))))))

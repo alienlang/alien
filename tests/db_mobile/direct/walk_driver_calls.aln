@@ -1,0 +1,134 @@
+;;; tests/db_mobile/direct/walk_driver_calls.aln -- Every call of the simulated engine, disk, and encryption, noted in the trace of its side.
+
+(module walk_driver_calls
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_host :as dh)
+  (import direct_core_kit :only (small))
+  (import walk_driver_world :only (World world-streams world-replies world-seed world-bad note sum fate plain-call
+    file pad))
+  (export h-send h-random h-size h-read h-small h-write h-flush h-close h-slot h-prepare h-cancelled h-delete h-attach
+    lock-up h-seal h-unseal h-loghead h-openlog h-suspect h-manifest salt-text)
+
+  ;; Send a request. A streamed file comes in pieces of random length, and now and then a reply is cut short or refused.
+  (def h-send ((s int) (w World) (o i64) (body pr/Mv)) -> dh/Reply !ffi
+    (let* ((enc (match (pr/admq-encode o body) ((res/Ok e) e) ((res/Err _) "unencodable")))
+           (r (note s w (cat "send " (str o) " " (sum enc)))) (f (fate w r))
+           (k (if (fx= o 4) (small (ffi-read-i64 s 8)) 0)))
+      (if (fx= o 4) (ffi-write-i64 s 8 (fx+ k 1)) nil)
+      (cond
+        ((and (not (fx= f 0)) (fx= (fxand r 1) 0)) (dh/Refused (at (vec 109 110 914 105 206 913) (fxmod (fxshr r 5) 6))))
+        ((not (fx= f 0)) (dh/Failed f))
+        ((fx= o 71) (piece w body r))
+        (t (dh/Body (get-or (world-replies w) (if (fx= o 4) (fx+ 100 k) o) (pr/MvList (vec (pr/MvInt 41)))))))))
+
+  ;; Next piece of a streamed file.
+  (def- piece ((w World) (body pr/Mv) (r i64)) -> dh/Reply
+    (match body
+      ((pr/MvList (vec (pr/MvStr nm) (pr/MvInt off) _))
+       (let* ((b (get-or (world-streams w) nm "")) (left (fx- (len b) off))
+              (n (if (fx= (fxand r 3) 0) (fx/ (fx+ left 1) 2) left)) (end (fx+ off n)))
+         (dh/Body (pr/MvList (vec (pr/MvBytes (sub b off end))
+                               (pr/MvInt (if (fx= (fxmod r 97) 0) (fx+ (len b) 1) (len b)))
+                               (pr/MvBool (fx= end (len b))))))))
+      (_ (dh/Failed -1))))
+
+  ;; Random bytes, sometimes all zero, and in some worlds always.
+  (def h-random ((s int) (w World) (n i64)) -> (res/Result str i64) !ffi
+    (let* ((r (note s w (cat "random " (str n)))) (f (fate w r)))
+      (if (fx= f 0) (res/Ok (if (or (fx= (fxmod r 11) 0) (fx= (fxmod (world-seed w) 29) 0))
+                              (sub (strbuf-to-str (pad (strbuf-new 24) 3)) 0 n)
+                              (sub (cat (bytes-u32 (fx+ r 1)) "random bytes for salts") 0 n))) (res/Err f))))
+
+  ;; File size.
+  (def h-size ((s int) (w World) (nm str)) -> (res/Result i64 i64) !ffi
+    (let ((f (plain-call s w (cat "size " nm))) (b (file w nm)))
+      (cond ((not (fx= f 0)) (res/Err f)) ((null b) (res/Err -3)) (t (res/Ok (len b))))))
+
+  ;; Positional store read. Native pread_all loops until it fills the request or reaches EOF.
+  (def h-read ((s int) (w World) (nm str) (off i64) (n i64)) -> (res/Result str i64) !ffi
+    (let* ((r (note s w (cat "read " nm " " (str off) " " (str n)))) (f (fate w r)) (b (file w nm)))
+      (cond
+        ((not (fx= f 0)) (res/Err f))
+        ((null b) (res/Err -3))
+        (t (let* ((start (if (fx> off (len b)) (len b) off)) (left (fx- (len b) start))
+                  (k (if (fx< n left) n left)))
+             (res/Ok (sub b start (fx+ start k))))))))
+
+  ;; First read of a file of at most max bytes.
+  (def h-small ((s int) (w World) (nm str) (max i64)) -> dh/Small !ffi
+    (let* ((r (note s w (cat "small " nm " " (str max)))) (f (fate w r)) (b (file w nm)))
+      (cond
+        ((fx= f -20) (dh/SmallBusy)) ((and (not (fx= f 0)) (not (fx= f -11)))
+                                      (dh/SmallFail f)) ((null b) (dh/SmallFail -3))
+        ((fx> (len b) 4096) (dh/SmallSize (len b))) (t (dh/SmallAll b)))))
+
+  ;; Write, flush, close, delete, and the other calls with a status.
+  (def h-write ((s int) (w World) (nm str) (off i64) (b str))
+        -> i64 !ffi (plain-call s w (cat "write " nm " " (str off) " " (sum b))))
+
+  ;; Flush one file.
+  (def h-flush ((s int) (w World) (nm str)) -> i64 !ffi (plain-call s w (cat "flush " nm)))
+
+  ;; Close one file. A failed close has no status in the store.
+  (def h-close ((s int) (w World) (nm str)) -> i64 !ffi (progn (note s w (cat "close " nm)) 0))
+
+  ;; Put a manifest slot.
+  (def h-slot ((s int) (w World) (n i64) (b str)) -> i64 !ffi (plain-call s w (cat "slot " (str n) " " (sum b))))
+
+  ;; Prepare the first write.
+  (def h-prepare ((s int) (w World)) -> i64 !ffi (plain-call s w "prepare"))
+
+  ;; Whether a cancel is pending.
+  (def h-cancelled ((s int) (w World)) -> bool !ffi (let ((r (note s w "cancelled"))) (fx< (fxmod r 200) (world-bad w))))
+
+  ;; Delete one file.
+  (def h-delete ((s int) (w World) (nm str)) -> (res/Result i64 i64) !ffi
+    (let ((f (plain-call s w (cat "delete " nm)))) (if (fx= f 0) (res/Ok (len nm)) (res/Err f))))
+
+  ;; Map one file. Some registrations yield no mapping token.
+  (def h-attach ((s int) (w World) (nm str) (n i64) (kind i64) (ckpt bool)) -> (res/Result bool i64) !ffi
+    (let* ((r (note s w (cat "attach " nm " " (str n) " " (str kind) (if ckpt " checkpoint" "")))) (f (fate w r)))
+      (if (fx= f 0) (res/Ok (not (fx= (fxmod (fxshr r 4) 3) 0))) (res/Err f))))
+
+  ;; Stand-in for encryption: a tag that names everything the real one binds.
+  (def lock-up ((what str) (b str)) -> str (cat "<" what ">" b))
+
+  ;; Inverse of lock-up, or CORRUPT.
+  (def- unlock ((what str) (b str)) -> (res/Result str i64)
+    (let ((h (cat "<" what ">"))) (if (and (fx>= (len b) (len h)) (string-eq-at b 0 h)) (res/Ok (sub b (len h) (len b)))
+                                    (res/Err -6))))
+
+  ;; One encryption call: v unless it fails.
+  (def- seal-call ((s int) (w World) (call str) (v (res/Result str i64))) -> (res/Result str i64) !ffi
+    (let ((f (plain-call s w call))) (if (fx= f 0) v (res/Err f))))
+
+  ;; Seal a segment.
+  (def h-seal ((s int) (w World) (kind i64) (nm str) (b str)) -> (res/Result str i64) !ffi
+    (seal-call s w (cat "seal " (str kind) nm (sum b)) (res/Ok (lock-up (cat (str kind) nm) b))))
+
+  ;; Open a segment.
+  (def h-unseal ((s int) (w World) (kind i64) (nm str) (b str)) -> (res/Result str i64) !ffi
+    (seal-call s w (cat "unseal " (str kind) nm (sum b)) (unlock (cat (str kind) nm) b)))
+
+  ;; Seal a log header, which is 100 bytes long unless the salt says otherwise.
+  (def h-loghead ((s int) (w World) (seq i64) (first i64) (salt str)) -> (res/Result str i64) !ffi
+    (seal-call s w (cat "loghead " (str seq) " " (str first) " " (sum salt))
+      (res/Ok (sub (strbuf-to-str (pad (strbuf-new 104) 13)) 0 (if (fx= (fxmod (crc32c-str 0 salt 0 24) 23) 0) 99 100)))))
+
+  ;; Open a listed log.
+  (def h-openlog ((s int) (w World) (b str) (x dh/LogWindow)) -> (res/Result str i64) !ffi
+    (seal-call s w (cat "openlog " (sum b) (format-sexp x)) (unlock "log" b)))
+
+  ;; Open the header of a suspect log.
+  (def h-suspect ((s int) (w World) (seq i64) (b str)) -> (res/Result str i64) !ffi
+    (seal-call s w (cat "suspect " (str seq) (sum b)) (unlock "sus" b)))
+
+  ;; Seal a manifest with its salts.
+  (def h-manifest ((s int) (w World) (b str) (ss (list dh/LogSalt))) -> (res/Result str i64) !ffi
+    (seal-call s w (cat "manifest " (sum b) (salt-text ss)) (res/Ok (lock-up "man" (sub b 0 64)))))
+
+  ;; Sequence and salt of each log.
+  (def salt-text ((ss (list dh/LogSalt))) -> str
+    (if (null ss) "" (cat " " (str (dh/logsalt-seq (car ss))) "=" (sum (dh/logsalt-salt (car ss)))
+                       (salt-text (cdr ss))))))

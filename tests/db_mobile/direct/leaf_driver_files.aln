@@ -1,0 +1,114 @@
+;;; tests/db_mobile/direct/leaf_driver_files.aln -- Paths, file names, sizes, and headers against the old leaves.
+
+(module leaf_driver_files
+  (import result :as res)
+  (import db_mobile.store :as st)
+  (import db_mobile.recover :as rc)
+  (import direct_files :as df)
+  (import direct_core_kit :only (buf outp out lend wipe small rnd one-of b01 same))
+  (import leaf_driver_reply_fixtures :only (name))
+  (export check-paths check-names check-headers)
+
+  (extern-c c-engname "adm_s_eng_name" ((mode i64) (s c-ptr) (n i64) (d c-ptr) (dn i64)) -> i64)
+  (extern-c c-fmtlog "adm_s_fmt_log_name" ((seq i64) (d c-ptr) (n i64)) -> i64)
+  (extern-c c-norm "adm_s_path_norm_and_contain" ((r c-ptr) (rn i64) (rl i64) (c c-ptr) (cn i64) (cl i64)) -> i64)
+  (extern-c c-comp "adm_s_path_next_comp" ((r c-ptr) (n i64) (pos i64) (out c-ptr)) -> i64)
+  (extern-c c-split "adm_s_path_split_parent" ((p c-ptr) (n i64) (cap i64) (out c-ptr)) -> i64)
+  (extern-c c-rootplan "adm_s_root_dir_plan" ((r c-ptr) (rn i64) (c c-ptr) (cn i64) (out c-ptr)) -> i64)
+  (extern-c c-entry "adm_s_ed_scan_classify_name" ((p c-ptr) (n i64)) -> i64)
+  (extern-c c-spans "adm_s_seg_prefetch_spans" ((n i64) (out c-ptr)) -> i64)
+  (extern-c c-targets "adm_s_adrs_prefetch_targets" ((h c-ptr) (hn i64) (n i64) (out c-ptr)) -> i64)
+  (extern-c c-avail "adm_s_statvfs_avail_bytes" ((b i64) (f i64)) -> i64)
+  (extern-c c-hex "adm_s_hex16_encode" ((r c-ptr) (rn i64) (d c-ptr) (dn i64) (pre i64)) -> i64)
+  (extern-c c-pair "adm_s_admn_fast_pair_decide" ((g c-ptr) (gn i64) (o c-ptr) (on i64) (has i64)) -> i64)
+  (extern-c c-sealhdr "adm_s_adme_log_hdr_valid" ((h c-ptr) (n i64) (crc i64)) -> i64)
+
+  ;; ---- Files ----
+
+  ;; A random path over few characters, so that dots and slashes meet.
+  (def- path ((m int) (n i64)) -> str !ffi (if (fx= n 0) ""
+                                             (cat (one-of m (vec "/" "/" "." "a" "b" "..")) (path m (fx- n 1)))))
+
+  ;; Old answer to splitting rel into names.
+  (def- old-parts ((m int) (rel str) (p int) (pos i64) (acc (list str))) -> (? (list str)) !ffi
+    (let ((r (c-comp p (len rel) pos (outp m))))
+      (case r ((1) (let ((a (small (out m 0))) (n (small (out m 1))))
+                     (old-parts m rel p (small (out m 2)) (cons (sub rel a (fx+ a n)) acc))))
+        ((0) (cons "ok" (reverse acc))) (else (list "bad")))))
+
+  ;; Code of an entry kind in the old classifier.
+  (def- entry-code ((k df/EntryKind)) -> i64
+    (match k ((df/EntryDestroying) 1) ((df/EntryCreated) 2) ((df/EntryStable) 3) ((df/EntryWriteFailed) 4)
+      ((df/EntryStaging) 5) ((df/EntryManifest s) (fx+ 6 s))
+      ((df/EntryFirstLog) 8) ((df/EntryGenesis) 9) ((df/EntryOther) 0)))
+
+  ;; One random path and container.
+  (def check-paths ((m int)) -> i64 !ffi
+    (let* ((r (path m (fx+ 1 (rnd m 8)))) (c (path m (rnd m 4))) (n (len r)) (cn (len c))
+           (p (progn (wipe (buf m 1) 8) (lend m 1 r))) (q (progn (wipe (buf m 2) 8) (lend m 2 c)))
+           (ps (df/path-parts r)))
+      (same m "path-parts" (match ps ((res/None) (list "bad")) ((res/Some xs) (cons "ok" xs))) (old-parts m r p 0 nil) r)
+      (same m "path-split" (df/path-split r 3)
+            (if (fx= (c-split p n 3 (outp m)) 1)
+              (cons (case (small (out m 0)) ((0) ".") ((1) "/") (else (sub r 0 (small (out m 1)))))
+                (sub r (small (out m 2)) n)) nil) r)
+      (same m "path-parent" (df/path-parent r) (if (fx= (c-split p n 0 (outp m)) 1) (sub r 0 (small (out m 0))) nil) r)
+      (let* ((k (c-rootplan p n q cn (outp m))) (x (df/root-plan r c)))
+        (same m "root-plan" (list (df/rootplan-start x) (b01 (df/rootplan-single x)) (drop-slashes (df/rootplan-rest x)))
+              (list (case k ((0) c) ((1) "/") (else ".")) (out m 1)
+                (drop-slashes (sub r (small (out m 0)) n))) (format-sexp (list r c))))
+      (let ((k (c-norm p 64 n q 64 cn)))
+        (same m "path-normalize" (df/path-normalize r c) (if (fx= k 1) (cons (cstr p 0) (cstr q 0)) nil)
+          (format-sexp (list r c))))))
+
+  ;; Names, sizes, and headers.
+  (def check-names ((m int)) -> i64 !ffi
+    (let* ((nm (one-of m (vec (name m) ".destroying" ".created" ".stable" ".write-failed" "vec_staging" "manifest.1"
+                           "log-1.adml" ".stablE" "manifest.3"))) (p (lend m 1 nm)) (sq (rc/parse-log-seq nm)))
+      (same m "entry-kind" (entry-code (df/entry-kind nm)) (c-entry p (len nm)) nm)
+      (same m "engine-file-name-p" (b01 (st/engine-file-name-p nm)) (c-engname 0 p (len nm) 0 0) nm)
+      (same m "parse-log-seq" (if (fx< sq 0) 0 sq) (c-engname 1 p (len nm) 0 0) nm))
+    (let* ((s (one-of m (vec 1 9 10 1152921504606846975 (fx+ 1 (rnd m 100000000))))) (k (c-fmtlog s (buf m 3) 32)))
+      (same m "log name" (cat "log-" (rc/u60-to-dec s) ".adml") (ffi-read-str (buf m 3) k) ""))
+    (let* ((n (one-of m (vec 0 1 4116 65615 65616 65617 69732 262143 262144 (rnd m 70000000)))) (x (df/read-plan n)))
+      (c-spans n (outp m))
+      (same m "read-plan" (list (df/readplan-head x) (df/readplan-tail-off x) (df/readplan-tail x)
+                            (b01 (df/readplan-large x))) (list (out m 0) (out m 1) (out m 2) (out m 3))
+        (format-sexp n)))
+    (let* ((b (one-of m (vec 0 1 1000 1152921504606846975))) (f (one-of m (vec 0 1 512 4096 1048576))))
+      (same m "free-bytes" (df/free-bytes b f) (c-avail b f) (format-sexp (list b f))))
+    (let* ((rb (cat (bytes-u32 (rnd m 2147483647)) (bytes-u32 (rnd m 2147483647)))) (pre (rnd m 2)))
+      (c-hex (lend m 1 rb) 8 (buf m 3) 64 pre)
+      (same m "random-name" (df/random-name (if (fx= pre 1) "ed-" "") rb) (cstr (buf m 3) 0) "")))
+
+  ;; Text at p up to its NUL.
+  (def- cstr ((p int) (n i64)) -> str !ffi (if (fx= (ffi-read-u8 p n) 0) (ffi-read-str p n) (cstr p (fx+ n 1))))
+
+  ;; s without leading slashes.
+  (def- drop-slashes ((s str)) -> str (if (and (fx> (len s) 0) (fx= (at s 0) 47)) (drop-slashes (sub s 1 (len s))) s))
+
+  ;; First 32 bytes of a manifest slot with a random generation and flags.
+  (def- slot-head ((m int)) -> str !ffi
+    (cat (one-of m (vec "ADMN" "ADMN" "ADMN" "ADMX")) (bytes-u32 (one-of m (vec 1 1 1 2))) (bytes-u32 (rnd m 3))
+      (bytes-u32 0) (bytes-u32 (fx* 65536 (one-of m (vec 0 0 1 3)))) "abcdefghijkl"))
+
+  ;; Slot choice, sealed log header, and read-ahead blocks.
+  (def check-headers ((m int)) -> i64 !ffi
+    (let* ((g (slot-head m)) (o (slot-head m)) (has (rnd m 2)))
+      (same m "fast-slot-pick" (match (df/fast-slot-pick g (if (fx= has 1) o nil)) ((df/PickGuess) 0) ((df/PickOther) 1)
+                                 ((df/PickSlow) -1)) (c-pair (lend m 1 g) 32 (lend m 2 o) 32 has)
+        (format-sexp (list g o has)))
+      (let* ((h (sub (cat "ADME" (bytes-u32 (one-of m (vec 66049 66049 66048))) g o "0123456789012345678901234567") 0
+                  96)) (c (crc32c-str 0 h 0 96)) (b (cat h (bytes-u32 (if (fx= (rnd m 3) 0) 5 c)))))
+        (same m "sealed-log-header" (b01 (df/sealed-log-header-ok-p b)) (c-sealhdr (lend m 1 b) 100 c) (format-sexp b)))
+      (let* ((e (lambda () -> str (cat (bytes-u32 1) (bytes-u32 0) (bytes-u32 (one-of m (vec 10 1024 5000 900000)))
+                                    (bytes-u32 (rnd m 9000000)) (bytes-u32 (rnd m 9000000)) (bytes-u32 0))))
+             (b (cat "ADRS" (bytes-u32 2) (bytes-u32 (rnd m 7)) (bytes-u32 (one-of m (vec 24 24 40 20))) (bytes-u32 0)
+                  (bytes-u32 14) (e) (e) (e) (e) (sub "0123456789abcdefghijklmnop" 0 (rnd m 25))))
+             (n (one-of m (vec 65615 65616 200000 8000000))) (k (c-targets (lend m 1 b) (len b) n (outp m))))
+        (same m "middle-blocks" (df/middle-blocks b n) (old-blocks m 0 k) (format-sexp (list n (len b)))))))
+
+  ;; Old read-ahead blocks i..k.
+  (def- old-blocks ((m int) (i i64) (k i64)) -> (list (pair i64 i64)) !ffi
+    (if (fx>= i k) nil (cons (cons (small (out m (fx* 2 i))) (small (out m (fx+ (fx* 2 i) 1))))
+                         (old-blocks m (fx+ i 1) k)))))

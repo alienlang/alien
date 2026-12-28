@@ -1,0 +1,118 @@
+;;; tests/db_mobile/direct/walk_driver_old_rotation.aln -- The request loop of the old rotation walker and its salt tables.
+
+(module walk_driver_old_rotation
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import direct_core_kit :only (buf vp lend words wipe small))
+  (import walk_driver_world :only (World pad))
+  (import walk_driver_calls :only (h-send h-random h-write h-flush h-slot h-prepare h-loghead h-manifest))
+  (import walk_driver_host :only (st-of text-of send-of))
+  (import walk_driver_fixtures :only (body-bytes))
+  (export make-oldrot oldrot-salts oldrot-name oldrot-obsolete put-logs old-rotate)
+
+  (extern-c c-rotate "adm_s_rotate_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+  (extern-c c-flow "adm_s_open_flow_plan" ((mode i64) (b c-ptr) (n i64) (v c-ptr) (out c-ptr)) -> i64)
+  (extern-c c-engname "adm_s_eng_name" ((mode i64) (s c-ptr) (n i64) (d c-ptr) (dn i64)) -> i64)
+  (extern-c c-build "adm_s_seal_build_man_salts" ((logs c-ptr) (ln i64) (seqs c-ptr) (meta c-ptr) (o c-ptr) (on i64)) ->
+    i64)
+  (extern-c c-commit "adm_s_seal_commit_man_salts" ((logs c-ptr) (ln i64) (pairs c-ptr) (pn i64) (seq i64) (first i64))
+    -> i64)
+  (extern-c c-seqs "adm_s_extract_admn_log_seqs" ((b c-ptr) (n i64) (o c-ptr)) -> i64)
+  (extern-c c-protate "adm_s_parse_rotate_resp" ((b c-ptr) (n i64) (out c-ptr)) -> i64)
+  (extern-c c-pend "adm_s_parse_open_end_resp" ((b c-ptr) (n i64) (out c-ptr)) -> i64)
+
+  ;; ---- Rotation ----
+
+  ;; State of the old rotation loop: the reply, and what its requests made so far.
+  (struct OldRot (body str) (nonce str) (salt str) (head str) (salts (list dh/LogSalt)) (sman str) (name str)
+    (obsolete (list str)))
+
+  ;; A nonzero salt, drawn as adm_core.c does.
+  (def- old-salt ((s int) (w World) (n i64)) -> (res/Result str i64) !ffi
+    (if (fx= n 0)
+      (res/Err -16)
+      (match (h-random s w 24)
+        ((res/Err e) (res/Err e))
+        ((res/Ok x) (if (equal x (strbuf-to-str (pad (strbuf-new 24) 3))) (old-salt s w (fx- n 1)) (res/Ok x))))))
+
+  ;; Status and salts.
+  (struct Salted (st i64) (salts (list dh/LogSalt)))
+
+  ;; Salts of the logs in manifest man by the old table leaves, or their status.
+  (def- old-salts ((m int) (man str) (known (list dh/LogSalt)) (new dh/LogSalt)) -> Salted !ffi
+    (let* ((n (c-seqs (lend m 1 man) (len man) (buf m 3))) (logs (buf m 2)) (o (+ (buf m 3) 4096)))
+      (wipe logs 96) (put-logs logs known 0) (ffi-write-bytes o 24 (dh/logsalt-salt new))
+      (let ((r (if (fx< n 1) -2 (c-build logs 768 (buf m 3) (words (vp m) (list (len known) n (dh/logsalt-seq new)) 0) o
+                                  512))))
+        (make-salted r (if (fx< r 0) known (read-salts o 0 r))))))
+
+  ;; Write salts into the old 48-byte rows.
+  (def put-logs ((p int) (ss (list dh/LogSalt)) (i i64)) -> i64 !ffi
+    (if (null ss)
+      0
+      (let ((q (+ p (fx* 48 i))))
+        (words q (list (dh/logsalt-seq (car ss))) 0) (ffi-write-bytes (+ q 8) 24 (dh/logsalt-salt (car ss)))
+        (words (+ q 32) (list (dh/logsalt-first (car ss)) (dh/logsalt-end (car ss))) 0)
+        (put-logs p (cdr ss) (fx+ i 1)))))
+
+  ;; Read n old 32-byte pairs.
+  (def- read-salts ((p int) (i i64) (n i64)) -> (list dh/LogSalt) !ffi
+    (if (fx= i n) nil (let ((q (+ p (fx* 32 i))))
+                        (cons (dh/make-logsalt (small (ffi-read-i64 q 0)) (ffi-read-str (+ q 8) 24) 1 0)
+                          (read-salts p (fx+ i 1) n)))))
+
+  ;; Read n old 48-byte rows.
+  (def- kept-salts ((p int) (i i64) (n i64)) -> (list dh/LogSalt) !ffi
+    (if (fx= i n)
+      nil
+      (let ((q (+ p (fx* 48 i)))) (cons (dh/make-logsalt (small (ffi-read-i64 q 0)) (ffi-read-str (+ q 8) 24)
+                                          (small (ffi-read-i64 q 32)) (small (ffi-read-i64 q 40)))
+                                    (kept-salts p (fx+ i 1) n)))))
+
+  ;; Run the old rotation loop on side s with walker words ws. Returns its status and state.
+  (def old-rotate ((m int) (s int) (w World) (ws int) (mode i64) (known (list dh/LogSalt)) (rc i64) (r OldRot)) ->
+    (pair i64 OldRot) !ffi
+    (let* ((rq (+ ws 512)) (k (c-rotate ws rc rq)) (q (lambda ((i i64)) -> i64 (small (ffi-read-i64 rq (fx* 8 i)))))
+           (put-w (lambda ((i i64) (v i64)) -> i64 (progn (ffi-write-i64 ws (fx* 8 i) v) 0))) (body (oldrot-body r)))
+      (if (not (fx= k 1))
+        (cons k r)
+        (let* ((b (q 2)) (n (q 3)) (span (lambda () -> str (sub body b (fx+ b n))))
+               (slot-at (lambda () -> str (sub body b (fx+ b 65536)))) (go (lambda ((c i64) (r2 OldRot))
+                                                                                 -> (pair i64 OldRot)
+                                                                             (old-rotate m s w ws mode known c r2))))
+          (case (q 0)
+            ((0) (let ((x (h-random s w 8))) (go (st-of x) (oldrot-with-nonce r (text-of x)))))
+            ((1) (let* ((seq (small (ffi-read-i64 ws 24)))
+                        (x (h-send s w (if (fx= mode 0) 70 6)
+                             (if (fx= mode 0) (rp/ask-rotate seq (oldrot-nonce r))
+                               (rp/ask-open-end-late 9 (oldrot-nonce r) 5000))))
+                        (y (send-of x)))
+                   (put-w 5 (match x ((dh/Refused c) c) (_ 0)))
+                   (go (car y) (oldrot-with-body r (if (fx= (car y) 0) (body-bytes (cdr y)) "")))))
+            ((2) (progn (put-w 6 (len body)) (lend m 6 body)
+                   (go (if (fx= mode 0) (c-protate (buf m 6) (len body) (+ ws 160))
+                         (c-pend (buf m 6) (len body) (+ ws 160))) r)))
+            ((3) (go (c-flow 3 (lend m 4 (span)) (q 3) (+ ws 240) (+ ws 304)) r))
+            ((4) (let ((e (c-engname (q 1) (lend m 4 (span)) (q 3) (buf m 3) 64))) (put-w 8 (len (span)))
+                   (go e (oldrot-with-name r (span)))))
+            ((5) (match (sg/admn-slot-header (slot-at))
+                   ((res/Ok h) (progn (put-w 7 (sg/slotheader-generation h)) (go 1 r)))
+                   ((res/Err _) (progn (put-w 7 0) (go 0 r)))))
+            ((6) (go (h-prepare s w) r))
+            ((7) (go (h-write s w (oldrot-name r) 0 (if (fx= (q 1) 0) (span) (oldrot-head r))) r))
+            ((8) (go (h-flush s w (oldrot-name r)) r))
+            ((9) (go (h-slot s w (q 3) (if (fx= (q 1) 0) (slot-at) (oldrot-sman r))) r))
+            ((10) (let ((x (old-salt s w 8))) (go (st-of x) (oldrot-with-salt r (text-of x)))))
+            ((11) (let* ((h (span)) (first (if (fx< (len h) 36) 1 (small (bytes-i64-at h 24))))
+                         (x (h-loghead s w (q 1) first (oldrot-salt r)))) (put-w 13 first) (put-w 9 (len (text-of x)))
+                    (go (st-of x) (oldrot-with-head r (text-of x)))))
+            ((12) (let ((x (old-salts m (slot-at) known (dh/make-logsalt (q 1) (oldrot-salt r) 1 0))))
+                    (go (salted-st x) (oldrot-with-salts r (salted-salts x)))))
+            ((13) (let ((x (h-manifest s w (slot-at) (oldrot-salts r)))) (go (st-of x) (oldrot-with-sman r (text-of x)))))
+            ((14) (progn (c-commit (buf m 2) 768 (+ (buf m 3) 4096) (fx* 32 (q 3)) (q 1) (small (ffi-read-i64 ws 104)))
+                    (go 0 (oldrot-with-salts r (kept-salts (buf m 2) 0 (q 3))))))
+            ((15) (progn (h-send s w 69 (rp/ask-gen (q 1))) (go 0 r)))
+            (else (let ((x (send-of (h-send s w 68 (rp/ask-gen (q 1))))))
+                    (go (car x) (oldrot-with-obsolete r (if (fx= (car x) 0) (rp/published-reply (cdr x)) nil)))))))))))

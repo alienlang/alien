@@ -1,0 +1,83 @@
+;;; tests/db_mobile/direct/unit_driver_dispatch.aln -- Calls, durable writes, locks, ledgers, quarantines, and paths.
+
+(module unit_driver_dispatch
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_vector :as vx)
+  (import direct_dispatch :as dd)
+  (import direct_files :as df)
+  (import direct_reply :as rp)
+  (import unit_driver_support :only (want))
+  (import unit_driver_fixtures :only (ml))
+  (export dispatch-ok durable-retry-ok)
+
+  ;; ---- Dispatch and files ----
+
+  ;; Reply of one durable write whose engine answers status first and then 0.
+  (def- write-st ((op i64) (status i64) (full bool) (rot i64) (lsn i64)) -> str
+    (let* ((body (pr/MvList (vec (pr/MvInt lsn) (pr/MvBytes "frame") (pr/MvBool nil))))
+           (d (dd/make-durableio (lambda ((_retry bool)) -> (res/Result dd/Answer i64)
+                                   (res/Ok (dd/make-answer status "engine" body))) (lambda () -> bool full)
+                (lambda () -> i64 rot) (lambda ((_f rp/DurableFrame)) -> (res/Result dd/Answer i64)
+                                         (res/Ok (dd/make-answer 0 "published" body))))))
+      (match (dd/exec-durable op d) ((res/Ok r) r) ((res/Err e) (str e)))))
+
+  ;; Calls, writes, and store tables.
+  (def dispatch-ok () -> bool
+    (let ((admit (lambda ((k dd/CallKind) (tr dd/Transport) (down bool)) -> i64
+                   (match (dd/call-admit k tr (dd/SealReady) t down nil) ((res/Ok w) (if w 1 0)) ((res/Err e) e)))))
+      (and (want "a write answers with its publish" (equal (write-st 16 0 nil 0 5) "published"))
+        (want "a write without a frame is a bad reply" (equal (write-st 16 0 nil 0 0) "-2"))
+        (want "a refusal is the answer" (equal (write-st 16 914 nil 0 5) "engine"))
+           (want "a full log that can't rotate ends the write"
+             (and (equal (write-st 16 109 t -7 5) "-7") (equal (write-st 16 109 t 1 5) "-1"))) (want "one retry is enough"
+                                                      (equal (write-st 16 109 t 0 5) "engine"))
+           (want "a keyed read waits for traps" (fx= (funcall admit (dd/CallPoint) (dd/OnWorker) nil)
+                                                  1)) (want "a dead engine is an unknown outcome"
+                                                        (fx= (funcall admit (dd/CallPlain) (dd/OnWorker) t) -14))
+           (want "a serve loop has no callbacks" (fx= (funcall admit (dd/CallExtern) (dd/OnServeLoop) nil) -12))
+           (want "locks exclude" (let ((l (df/locks-take (df/locks-new) "db")))
+                                   (and (fx= (cdr (df/locks-take (car l) "db")) -5)
+                                     (fx= (cdr (df/locks-take (car l) "other")) 0)
+                                     (fx= (cdr (df/locks-take (df/locks-release (car l) "db") "db")) 0))))
+           (want "a new log starts with nothing appended"
+             (let* ((l (df/ledger-claim (df/ledger-new) 7 7 36)) (r (if (null l) nil (df/ledger-find l 7))))
+               (and r (fx= (df/ledgerrow-offset r) 36) (fx= (df/ledgerrow-appended r) 0)
+                 (fx= (df/ledgerrow-flushed r) 0))))
+           (want "a full quarantine blocks all" (df/edition-quar-has-p (quar-fill (df/edition-quar-new) 65) "other"
+                                                  "ed")) (want "a quarantine names one edition"
+                                                           (let ((q (quar-fill (df/edition-quar-new) 64)))
+                                                             (and (df/edition-quar-has-p q "db" "e64")
+                                                               (not (df/edition-quar-has-p q "db" "e65"))
+                                                               (df/edition-quar-name-p q "db")
+                                                               (not (df/edition-quar-name-p q "other")))))
+           (want "paths stay inside" (and (null (df/path-normalize "/data/app2" "/data/app"))
+                                       (equal (df/path-normalize "/data/app/x//" "/data/app/")
+                                         (cons "/data/app/x" "/data/app"))
+                                       (res/none-p (df/path-parts "a/../b"))))
+           (want "a mapping has one row" (let* ((r (vx/make-mappedrow (vx/MapSegment) "seg-3-0.adms" "" 0 9 1))
+                                                (m (vx/mapped-add (vx/mapped-new) r))) (and m (null (vx/mapped-add m r))
+                                                                                         (null
+                                                                                           (vx/mapped-add
+                                                                                             (vx/mapped-new)
+                                                                                             (vx/make-mappedrow
+                                                                                               (vx/MapSegment) "x" "" 0
+                                                                                               9 0)))))))))
+
+  ;; Quarantine editions e1 to en of db.
+  (def- quar-fill ((q df/EditionQuar) (n i64)) -> df/EditionQuar
+    (if (fx= n 0) q (quar-fill (df/edition-quar-mark q "db" (cat "e" (str n))) (fx- n 1))))
+
+  ;; A successful rotation resubmits the write and returns the second write's published result.
+  (def durable-retry-ok () -> bool
+    (let* ((body (ml (vec (pr/MvInt 41) (pr/MvBytes "frame") (pr/MvBool nil))))
+           (d (dd/make-durableio
+                (lambda ((retry bool)) -> (res/Result dd/Answer i64)
+                  (if retry (res/Ok (dd/make-answer 0 "second" body)) (res/Ok (dd/make-answer 109 "first" body))))
+                (lambda () -> bool t) (lambda () -> i64 0)
+                (lambda ((f rp/DurableFrame)) -> (res/Result dd/Answer i64)
+                  (if (fx= (rp/durableframe-lsn f) 41)
+                    (res/Ok (dd/make-answer 0 "published" body))
+                    (error "wrong retry frame"))))))
+      (want "durable write retries after rotating"
+        (match (dd/exec-durable 16 d) ((res/Ok b) (equal b "published")) (_ nil))))))

@@ -1,0 +1,61 @@
+;;; tests/db_mobile/direct/walk_driver_rotation.aln -- Random rotations by the direct core and by the old rotation walker.
+
+(module walk_driver_rotation
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_host :as dh)
+  (import direct_rotate :as rot)
+  (import direct_core_kit :only (buf words wipe rnd one-of b01 same))
+  (import walk_driver_world :only (make-world side fresh trace stat))
+  (import walk_driver_calls :only (salt-text))
+  (import walk_driver_host :only (host))
+  (import walk_driver_fixtures :only (manifest genesis-row spoil end-reply log-head))
+  (import walk_driver_old_rotation :only (make-oldrot oldrot-salts oldrot-name oldrot-obsolete old-rotate))
+  (export check-rotate)
+
+  ;; First and last LSN of each log.
+  (def- lsn-text ((ss (list dh/LogSalt))) -> str
+    (if (null ss) "" (cat " " (str (dh/logsalt-first (car ss))) "-" (str (dh/logsalt-end (car ss)))
+                       (lsn-text (cdr ss)))))
+
+  ;; Old and direct verdict codes.
+  (def- verdict-code ((v rot/Verdict)) -> i64 (match v ((rot/Keep) 0) ((rot/Poison) 1) ((rot/PoisonNow) 2)))
+
+  ;; One random rotation of a running (mode 0) or deferred (mode 1) database.
+  (def check-rotate ((m int)) -> i64 !ffi
+    (let* ((mode (rnd m 2)) (sealed (fx= (rnd m 2) 0)) (flush (fx= (rnd m 2) 0))
+           (eight (list (dh/make-logsalt 8 "salt of log number eight" 50 0))) (known
+                                                                                (if (fx= (rnd m 6) 0) eight
+                                                                                  (cons
+                                                                                    (dh/make-logsalt 7
+                                                                                      "salt of log number seven" 41 0)
+                                                                                    eight)))
+           (man (manifest 10 (list (genesis-row)) (one-of m (vec (list 7 8 9) (list 8 9) (list 9) (list 7 9)))
+                  0)) (pub
+                        (pr/MvList (vec (pr/MvList
+                                          (vec (pr/MvStr "log-7.adml")
+                                            (one-of m (vec (pr/MvStr "seg-1-0.adms") (pr/MvInt 1)))
+                                            (pr/MvStr "log-6.adml"))))))
+           (r70 (spoil m (vec (pr/MvStr (one-of m (vec "log-9.adml" "log-9.adml" "log-9.adml" "log-8.adml")))
+                           (pr/MvBytes (log-head)) (pr/MvInt 1) (pr/MvInt 10) (pr/MvBytes man)) 4))
+           (w (make-world (map) (map) (put (put (put (map) 70 r70) 6
+                                             (end-reply m man (fx> (rnd m 9) 0) (fx= (rnd m 9) 0))) 68 pub)
+                (rnd m 100000000)
+                (one-of m (vec 0 0 4 12)) sealed nil)) (ws (buf m 5)))
+      (fresh m) (wipe ws 96) (words ws (list 0 mode (fx+ (b01 sealed) (fx* 2 (b01 flush))) (if (fx= mode 0) 9 0) 9) 0)
+      (let* ((wl (rot/make-wallog flush 9 (if sealed known nil)))
+             (d (if (fx= mode 0) (rot/rotate-log (host m w nil) wl 9) (rot/rotate-late (host m w nil) wl 9 5000)))
+             (o (old-rotate m (side m 1) w ws mode known 0
+                  (make-oldrot "" "" "" "" nil "" ""
+                    nil))) (x (cdr o)) (wd (lambda ((i i64)) -> int (ffi-read-i64 ws (fx* 8 i)))))
+        (same m "rotation calls" (trace (side m 0)) (trace (side m 1)) (cat "walker " (str (car o))))
+        (same m "rotation" (match d
+                             ((res/Err f) (list (rot/rotatefail-st f) (verdict-code (rot/rotatefail-verdict f))
+                                            (rot/rotatefail-admr f)))
+                             ((res/Ok n) (list 0 0 0 (rot/rotated-seq n) (rot/rotated-gen n) (rot/rotated-name n)
+                                           (cat (salt-text (rot/rotated-salts n)) (lsn-text (rot/rotated-salts n)))
+                                           (rot/rotated-obsolete n))))
+              (if (fx= (car o) 0) (list 0 (wd 10) 0 (wd 3) (wd 12) (oldrot-name x)
+                                    (cat (salt-text (oldrot-salts x)) (lsn-text (oldrot-salts x)))
+                                    (oldrot-obsolete x)) (list (car o) (wd 10) (wd 5))) (trace (side m 0)))
+        (stat m 1026 (match d ((res/Ok _) mode) ((res/Err f) (fx+ 2 (verdict-code (rot/rotatefail-verdict f))))))))))

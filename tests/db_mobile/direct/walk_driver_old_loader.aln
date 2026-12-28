@@ -1,0 +1,127 @@
+;;; tests/db_mobile/direct/walk_driver_old_loader.aln -- State of the old open loop, and the request loop of its file loader.
+
+(module walk_driver_old_loader
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.recover :as rc)
+  (import direct_budget :as bg)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import direct_open :as op)
+  (import direct_core_kit :only (buf vp words wipe small b01))
+  (import walk_driver_world :only (World world-sealed))
+  (import walk_driver_calls :only (h-send h-size h-read h-small h-attach h-unseal h-openlog))
+  (import walk_driver_host :only (st-of text-of send-of))
+  (import walk_driver_old_rotation :only (put-logs))
+  (export OldOpen make-oldopen oldopen-body oldopen-msg oldopen-proofs oldopen-obs oldopen-req oldopen-sus oldopen-cur
+    oldopen-nonce oldopen-lsn oldopen-active-bytes oldopen-any oldopen-deferred oldopen-active oldopen-name
+    oldopen-next oldopen-gen oldopen-salts oldopen-freed oldopen-kept oldopen-ckpt oldopen-more oldopen-writable
+    oldopen-fence oldopen-with-body oldopen-with-msg oldopen-with-proofs oldopen-with-obs oldopen-with-req
+    oldopen-with-sus oldopen-with-cur oldopen-with-nonce oldopen-with-lsn oldopen-with-deferred oldopen-with-active
+    oldopen-with-name oldopen-with-next oldopen-with-gen oldopen-with-salts oldopen-with-freed oldopen-with-kept
+    oldopen-with-ckpt oldopen-with-more oldopen-with-writable oldopen-with-fence pick-at add-names reply-names seq-of
+    start-load)
+
+  (extern-c c-load "adm_s_load_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+  (extern-c c-pack-log-window "adm_s_seal_pack_unseal_log_req"
+    ((logs c-ptr) (n i64) (log-count i64) (vals c-ptr) (req c-ptr) (cap i64)) -> i64)
+
+  ;; ---- Open ----
+
+  ;; State of the old open loop. msg is the request that its framed bytes stand for.
+  (struct OldOpen (body pr/Mv) (msg (pair i64 pr/Mv)) (proofs (list (pair i64 str))) (obs (list str)) (req (list str))
+    (sus (list str)) (cur str) (nonce str) (lsn i64) (active-bytes i64) (mapped i64) (any bool)
+    (deferred i64) (active i64) (name str) (next
+                                             i64) (gen
+                                                    i64) (salts
+                                                           (list dh/LogSalt)) (freed
+                                                                                i64) (kept
+                                                                                       (list str)) (ckpt
+                                                                                                     i64) (more
+                                                                                                            bool) (writable bool) (fence bool))
+
+  ;; Element i of xs.
+  (def pick-at ((xs (list str)) (i i64)) -> str (cond ((null xs) (error "missing name")) ((fx= i 0) (car xs))
+                                                   (t (pick-at (cdr xs) (fx- i 1)))))
+
+  ;; True iff x is in xs.
+  (def- member-p ((xs (list str)) (x str)) -> bool (and (not (null xs)) (or (equal (car xs) x) (member-p (cdr xs) x))))
+
+  ;; Add names to a set kept newest first.
+  (def add-names ((xs (list str)) (names (list str)))
+        -> (list str) (cond ((null names) xs) ((or (equal (car names) "") (member-p xs (car names)))
+                                               (add-names xs (cdr names)))
+                        (t (add-names (cons (car names) xs) (cdr names)))))
+
+  ;; First n names of list i of a reply, or none when one is bad.
+  (def reply-names ((body pr/Mv) (i i64) (n i64)) -> (res/Option (list str))
+    (match body ((pr/MvList xs) (match (at xs i) ((pr/MvList ys) (rp/short-names ys n)) (_ (res/None))))
+      (_ (res/None))))
+
+  ;; Sequence in a log name, or 0.
+  (def seq-of ((nm str)) -> i64 (let ((n (rc/parse-log-seq nm))) (if (fx< n 0) 0 n)))
+
+  ;; Decode the native packed seal request for the simulated seal host.
+  (def- old-log-window ((m int) (ss (list dh/LogSalt)) (seq i64) (cut i64) (frontier i64)) -> (? dh/LogWindow) !ffi
+    (let ((logs (buf m 2)) (req (+ (buf m 2) 768)))
+      (wipe logs 96)
+      (put-logs logs ss 0)
+      (if (fx= (c-pack-log-window logs 768 (len ss) (words (vp m) (list seq cut frontier) 0) req 72) 0)
+        nil
+        (dh/make-logwindow (small (ffi-read-i64 req 0)) (ffi-read-str (+ req 8) 24)
+          (small (ffi-read-i64 req 32)) (small (ffi-read-i64 req 40)) (small (ffi-read-i64 req 48))
+          (fx- (small (ffi-read-i64 req 56)) 1) (fx= (bytes-u32-at (ffi-read-str (+ req 64) 4) 0) 1)))))
+
+  ;; Run the old loader for one file. b is the buffer it holds. Returns the state with rc as its status.
+  (def- old-load ((m int) (s int) (w World) (p op/OpenPlan) (sel rp/SelectReply) (nm str) (final bool) (ws int) (rc i64)
+                  (b str) (o OldOpen)) -> (pair i64 OldOpen) !ffi
+    (let* ((rq (+ ws 256)) (k (c-load ws rc rq)) (q (lambda ((i i64)) -> i64 (small (ffi-read-i64 rq (fx* 8 i)))))
+           (kind (small (ffi-read-i64 ws 32))) (size (small (ffi-read-i64 ws 40))) (max (small (ffi-read-i64 ws 24)))
+           (go (lambda ((c i64) (fsz i64) (b2 str) (o2 OldOpen))
+                     -> (pair i64 OldOpen) (progn (ffi-write-i64 ws 40 fsz) (ffi-write-i64 ws 48 (len b2))
+                                             (old-load m s w p sel nm final ws c b2
+                                               o2)))) (log (string-eq-at nm 0 "log-")))
+      (cond
+        ((fx< k 0) (cons k o))
+        ((fx= k 2) (cons 0 (oldopen-with-any o t)))
+        ((fx= k 0)
+         (let* ((r (send-of (h-send s w 5 (rp/ask-load log nm b final))))
+                (o1 (if (and log (fx= (seq-of nm) (rp/selectreply-active sel))) (oldopen-with-active-bytes o (len b))
+                      o)) (l (if (and final (fx= (car r) 0)) (rp/load-reply (cdr r)) nil))
+                (o2 (if (and final (fx= (car r) 0)) (oldopen-with-any o1 nil) o1)))
+           (cons (car r) (if (null l) o2 (oldopen-with-lsn o2 l)))))
+        (t (case (q 0)
+             ((0) (let ((r (h-size s w nm))) (go (st-of r) (match r ((res/Ok n) n) ((res/Err _) size)) b o)))
+             ((1) (let ((r (h-attach s w nm (q 1) (if (and (fx= kind 2) (fx= max 67113060)) 258 kind) nil)))
+                    (match r ((res/Err e) (go e size b o))
+                      ((res/Ok y) (if y (go 1 size b (oldopen-with-mapped o (fx+ 1 (oldopen-mapped o))))
+                                    (go 0 size b o))))))
+             ((2) (match (h-small s w nm max) ((dh/SmallAll x) (go 0 (len x) x o)) ((dh/SmallSize n) (go -11 n b o))
+                    ((dh/SmallBusy) (go -20 size b o)) ((dh/SmallFail f) (go f size b o))))
+             ((3) (let* ((r (if (fx= (q 3) 2) (res/Ok (sub b (q 1) (fx+ (q 1) (q 2)))) (h-read s w nm (q 1) (q 2))))
+                         (x (text-of r)))
+                    (ffi-write-i64 ws 96 (len x))
+                    (go (cond ((not (fx= (st-of r) 0)) (st-of r)) ((equal x "") -6)
+                          (t (car (send-of (h-send s w 9 (rp/ask-load-chunk nm (q 1) (q 4) x)))))) size b o)))
+             ((4) (let* ((r (h-read s w nm 0 size)) (r2 (if (fx= (st-of r) 0) (h-unseal s w kind nm (text-of r)) r))
+                         (x (text-of r2)))
+                    (go (cond ((not (fx= (st-of r2) 0)) (st-of r2))
+                          ((or (fx< (len x) 84) (not (string-eq-at x 0 "ADMS")) (not (fx= (bytes-u32-at x 4) 1))) -6)
+                          (t 0)) size x o)))
+             ((5) (let ((r (h-read s w nm 0 size))) (go (st-of r) size (text-of r) o)))
+             (else (let* ((x (old-log-window m (oldopen-salts o) (seq-of nm) (rp/selectreply-cut sel)
+                               (rp/selectreply-frontier sel))) (r (if (null x) (res/Err -6) (h-openlog s w b x))))
+                     (go (if (fx> (len (text-of r)) 16777216) -6 (st-of r)) size (text-of r) o))))))))
+
+  ;; Start the old loader for file nm.
+  (def start-load ((m int) (s int) (w World) (p op/OpenPlan) (sel rp/SelectReply) (feat i64) (mmap bool) (nm str)
+                    (final bool) (o OldOpen)) -> (pair i64 OldOpen) !ffi
+    (let* ((ws (buf m 7)) (log (string-eq-at nm 0 "log-")) (row (if log nil (get (rp/selectreply-segs sel) nm)))
+           (kind (cond ((equal nm "genesis.adms") 1) ((null row) 0) (t (car row)))) (sl (world-sealed w))
+           (lp (bg/load-policy sl log kind feat)))
+      (wipe ws 64)
+      (words ws (list 0 (fx+ (b01 log) (fx+ (if sl 2 0)
+                                         (if (and mmap (not log) (not sl) (fx< (oldopen-mapped o) 448)
+                                               (or (fx= kind 2) (fx= kind 4))) 4 0))) (if (null row) 0 (cdr row))
+                  (bg/loadpolicy-max-raw lp) kind) 0)
+      (old-load m s w p sel nm final ws 0 "" o))))

@@ -1,0 +1,75 @@
+;;; tests/db_mobile/direct/unit_driver_rotation.aln -- What each failure of a log rotation does to a running and to a deferred database.
+
+(module unit_driver_rotation
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import direct_rotate :as rot)
+  (import unit_driver_support :only (want Sim make-sim sim-with-replies sim-with-bad sim-with-st zeros host))
+  (import unit_driver_fixtures :only (man-bytes rotate-replies ml end-reply))
+  (export rotate-st rotate-ok edge-rotate-ok rotation-contract-ok)
+
+  ;; ---- Rotation ----
+
+  ;; Status and verdict (0 keep, 1 poison, 2 poison at once) of one rotation, or 0 and 0.
+  (def rotate-st ((late bool) (s Sim)) -> (pair i64 i64)
+    (let* ((w (rot/make-wallog t 8 nil)) (r (if late (rot/rotate-late (host s) w 9 5000) (rot/rotate-log (host s) w 9))))
+      (match r
+        ((res/Ok d) (if (and (fx= (rot/rotated-seq d) 9) (fx= (rot/rotated-gen d) 9)
+                          (equal (rot/rotated-obsolete d) (list "log-8.adml"))) (cons 0 0)
+                      (cons 99 0)))
+        ((res/Err f) (cons (rot/rotatefail-st f) (match (rot/rotatefail-verdict f) ((rot/Keep) 0) ((rot/Poison) 1)
+                                                   ((rot/PoisonNow) 2)))))))
+
+  ;; What each failure does to a running and to a deferred database.
+  (def rotate-ok () -> bool
+    (let* ((s (make-sim (map) (rotate-replies) "" 0 nil nil))
+           (f (lambda ((late bool) (call str) (st i64))
+                    -> (pair i64 i64) (rotate-st late (sim-with-st (sim-with-bad s call) st))))
+           (is (lambda ((what str) (r (pair i64 i64)) (st i64) (v i64))
+                     -> bool (want what (and (fx= (car r) st) (fx= (cdr r) v))))))
+      (and (is "a running rotation publishes" (rotate-st nil s) 0 0) (is "a deferred open publishes" (rotate-st t s) 0 0)
+           (is "no nonce, no harm" (funcall f nil "random" -16) -16
+             0) (is "an unreachable engine poisons" (funcall f nil "send70" -20) -13
+                  1) (is "a trapped engine says so itself" (funcall f nil "send70" -14) -14 0)
+           (is "a failed write says so itself" (funcall f nil "write" -7) -7
+             0) (is "an odd write failure poisons" (funcall f nil "write" -1) -13
+                  1) (is "a lost publish poisons" (funcall f nil "send68" -20) -13 2)
+           (is "a deferred open keeps its state until the engine answers" (funcall f t "send6" -20) -20
+             0) (is "and is poisoned after that" (funcall f t "prepare" -7) -7
+                  2) (is "also by the publish" (funcall f t "send68" -14) -14 2)
+           (is "a wrong log poisons" (rotate-st nil
+                                       (sim-with-replies s
+                                         (put (rotate-replies) 70
+                                           (pr/MvList (vec (pr/MvStr "log-8.adml") (pr/MvBytes "h") (pr/MvInt 0)
+                                                        (pr/MvInt 9) (pr/MvBytes (man-bytes))))))) -13
+             1))))
+
+  ;; Rotation of the database whose engine sends manifest man.
+  (def- rotate-man ((late bool) (sealed bool) (man str) (bad str) (st i64)) -> (pair i64 i64)
+    (let* ((m (pr/MvBytes man)) (n "log-9.adml")
+           (r (put (put (rotate-replies) 70 (ml (vec (pr/MvStr n) (pr/MvBytes "header") (pr/MvInt 0) (pr/MvInt 9) m))) 6
+                (end-reply m n))))
+      (rotate-st late (make-sim (map) r bad st nil sealed))))
+
+  ;; Manifests that can't be read, and calls that answer oddly.
+  (def edge-rotate-ok () -> bool
+    (and (want "a sealed rotation publishes" (equal (rotate-man nil t (man-bytes) "" 0) (cons 0 0)))
+         (want "a manifest that can't be sealed poisons" (equal (rotate-man nil t (zeros 65536) "" 0) (cons -13 1)))
+         (want "one that can't be read ends a deferred open" (equal (rotate-man t nil (zeros 65536) "" 0) (cons -2 2)))
+         (want "a sealed log header has 100 bytes" (equal (rotate-man t t (man-bytes) "wide" 0) (cons -6 2)))
+         (want "a positive status is a failure" (equal (rotate-man t nil (man-bytes) "prepare" 5) (cons -1 2)))))
+
+  ;; Rotation stops before publishing its slot when flush fails, and binds the header's first LSN into the salt row.
+  (def rotation-contract-ok () -> bool
+    (let* ((s (make-sim (map) (rotate-replies) "flush blocks slot" 0 nil nil))
+           (sr (make-sim (map) (rotate-replies) "check first LSN" 0 nil t))
+           (reply (rp/open-end-reply (end-reply (pr/MvBytes (man-bytes)) "log-9.adml")))
+           (w (rot/make-wallog t 8 nil)))
+      (and (want "log flush must precede the slot write" (equal (rotate-st nil s) (cons -7 0)))
+           (want "rotation preserves first LSN in the sealed header and salt row"
+             (match (rot/rotate-open (host sr) w reply 9)
+               ((res/Ok r) (let ((salts (rot/rotated-salts r)))
+                             (and salts (fx= (dh/logsalt-first (car salts)) 41))))
+               (_ nil)))))))

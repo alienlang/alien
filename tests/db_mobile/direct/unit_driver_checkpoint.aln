@@ -1,0 +1,49 @@
+;;; tests/db_mobile/direct/unit_driver_checkpoint.aln -- Checkpoints that commit, stop for a cancel, and report each failed call.
+
+(module unit_driver_checkpoint
+  (import result :as res)
+  (import direct_reply :as rp)
+  (import direct_ckpt :as ck)
+  (import unit_driver_support :only (want Sim make-sim sim-sealed sim-with-files sim-with-bad sim-with-st
+    sim-with-cancel zeros tag host))
+  (import unit_driver_fixtures :only (seg-bytes man-bytes ckpt-body disk header))
+  (export ckpt-st ckpt-with ckpt-ok)
+
+  ;; Run one checkpoint on s and return its status.
+  (def ckpt-st ((s Sim)) -> i64 (ckpt-with s (seg-bytes 2) nil))
+
+  ;; Run one checkpoint of row segment b that starts log 9, with that many files mapped (nil when none may be).
+  (def ckpt-with ((s Sim) (b str) (mapped (? i64))) -> i64
+    (let* ((r (rp/ckpt-reply (ckpt-body "seg-3-0.adms" b (if (sim-sealed s) "" "log-9.adml")
+                                    (if (sim-sealed s) "" (header)))))
+           (p (if (null r) nil (ck/ckpt-plan r t mapped nil))))
+      (if (null p) 99 (match (ck/ckpt-persist (host s) p)
+                        ((res/Ok m) (if (equal m (if (sim-sealed s) (tag (man-bytes)) (man-bytes))) 0 98))
+                        ((res/Err e) e)))))
+
+  ;; A checkpoint commits, stops for a cancel, and reports each failed call and damaged file; then a retry commits.
+  (def ckpt-ok () -> bool
+    (let* ((plain (make-sim (disk nil) (map) "" 0 nil nil)) (sealed (make-sim (disk t) (map) "" 0 nil t))
+           (fails (lambda ((s Sim) (call str) (st i64)) -> i64 (ckpt-st (sim-with-st (sim-with-bad s call) st))))
+           (hurt (put (disk nil) "seg-3-0.adms" (cat (sub (seg-bytes 2) 0 149) "!"))))
+      (and (want "a plaintext checkpoint commits" (fx= (ckpt-st plain) 0))
+        (want "a sealed checkpoint commits" (fx= (ckpt-st sealed) 0))
+           (want "a cancel stops it" (and (fx= (ckpt-st (sim-with-cancel plain t)) -20)
+                                       (fx= (ckpt-st (sim-with-cancel sealed t)) -20)))
+           (want "a full disk passes through" (fx= (funcall fails plain "write" -10)
+                                                -10)) (want "a failed flush passes through"
+                                                        (fx= (funcall fails sealed "flush" -7) -7))
+           (want "a new file that does not read back is not corruption"
+             (and (fx= (ckpt-st (sim-with-files plain hurt)) -7) (fx= (ckpt-st (sim-with-files plain (map))) -7)))
+           (want "a sealed file that does not open is" (fx= (ckpt-st (sim-with-files sealed (disk nil))) -6))
+           (want "the wrong key passes through" (fx= (funcall fails sealed "unseal" -19) -19))
+           (want "a positive status never counts as success"
+             (and (fx= (funcall fails plain "write" 5) -1) (fx= (funcall fails plain "flush seg-3-0.adms" 5) -1)
+               (fx= (funcall fails plain "flush log-9.adml" 5) -1) (fx= (funcall fails sealed "flush" 5) -1)))
+           (want "the new log is written and flushed" (and (fx= (funcall fails plain "write log-9.adml" -10) -10)
+                                                        (fx= (funcall fails plain "flush log-9.adml" -7) -7)))
+           (want "a row segment can be mapped, but not below 84 bytes, nor as file 449"
+             (and (fx= (ckpt-with plain (zeros 84) 447) 0) (fx= (ckpt-with plain (zeros 83) 0) -7)
+               (fx= (ckpt-with plain (zeros 84) 448) -11)))
+           (want "a register segment is no row segment"
+             (let ((r (rp/ckpt-reply (ckpt-body "seg-3-1.adms" "" "" "")))) (and r (null (ck/ckpt-plan r t nil nil)))))))))

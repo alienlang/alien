@@ -1,0 +1,111 @@
+;;; tests/db_mobile/direct/unit_driver_open_ends.aln -- The ways an open ends and fails, and the edges of its log frames, windows, and deferral.
+
+(module unit_driver_open_ends
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import direct_open :as op)
+  (import unit_driver_support :only (want make-sim zeros host st-of))
+  (import unit_driver_fixtures :only (rotate-replies frame header))
+  (export open-it open-ok edge-logs-ok)
+
+  ;; Open a database whose engine ends with end. Returns the outcome.
+  (def open-it ((end pr/Mv) (writable bool) (need bool) (bad str) (st i64)) -> (res/Result op/Opened i64)
+    (let* ((sel (rp/make-selectreply 0 9 2 1 8388608 1 40 40 8 (map) 1 41))
+           (names (pr/MvList (vec (pr/MvStr "log-8.adml"))))
+           (in (pr/MvList (vec (pr/MvInt 8) (pr/MvInt 3) (pr/MvList (vec)) names (pr/MvList (vec))
+                            (pr/MvBool nil)))) (s (make-sim (put (map) "log-8.adml" (header))
+                                                    (put (put (rotate-replies) 4 in) 6 end) bad st nil nil)))
+      (op/open-run (host s) (op/make-openplan sel nil 0 writable need t t nil nil) (list "manifest.0" "log-8.adml"))))
+
+  ;; An open-end reply that also asks for a checkpoint.
+  (def- fenced ((end pr/Mv)) -> pr/Mv
+    (match end ((pr/MvList xs) (pr/MvList (put xs 7 (pr/MvBool t)))) (_ (error "open-end reply"))))
+
+  ;; The three ways an open ends, and how it fails.
+  (def open-ok () -> bool
+    (let* ((quiet (pr/MvList (vec (pr/MvBool t) (pr/MvBool nil) (pr/MvInt -1) (pr/MvBytes "") (pr/MvStr "")
+                               (pr/MvBytes "") (pr/MvNull) (pr/MvBool nil))))
+           (ro (pr/MvList (vec (pr/MvBool nil) (pr/MvBool t) (pr/MvInt -1) (pr/MvBytes "") (pr/MvStr "") (pr/MvBytes "")
+                            (pr/MvNull) (pr/MvBool nil))))
+           (now (get-or (rotate-replies) 6 (pr/MvNull)))
+           (fence (lambda ((end pr/Mv)) -> (? (pair bool bool))
+                    (match (open-it end t nil "" 0) ((res/Ok o) (cons (op/opened-writable o) (op/opened-fence o)))
+                      (_ nil)))))
+      (and (want "a writable open asks for the checkpoint its engine needs, and only then"
+             (and (equal (funcall fence (fenced now)) (cons t t)) (equal (funcall fence now) (cons t nil))))
+           (want "a fence keeps an open from waiting with its log" (fx= (st-of (open-it (fenced quiet) t t "" 0)) -2))
+           (want "a degraded open never asks for a checkpoint" (equal (funcall fence (fenced ro)) (cons nil nil)))
+           (want "a clean open waits with its log" (match (open-it quiet t t "" 0)
+                                                     ((res/Ok o)
+                                                      (and (fx= (op/opened-deferred o) 9) (fx= (op/opened-active o) 8)
+                                                        (fx= (op/opened-next-seq o) 10) (op/opened-writable o)
+                                                        (fx= (op/opened-lsn o) 40)
+                                                        (fx= (op/opened-next-ckpt o) 4))) (_ nil)))
+           (want "an open can start its log" (match (open-it now t t "" 0)
+                                               ((res/Ok o)
+                                                (and (fx= (op/opened-deferred o) 0)
+                                                  (equal (op/opened-active-name o) "log-9.adml")
+                                                  (null (op/opened-kept o)) (not (op/opened-more o))))
+                                               (_ nil)))
+           (want "a file that can't be deleted is kept"
+             (match (open-it now t t "delete" -16)
+               ((res/Ok o) (and (equal (op/opened-kept o) (list "log-8.adml")) (op/opened-more o))) (_ nil)))
+           (want "a degraded open is read-only" (match (open-it ro t nil "" 0)
+                                                  ((res/Ok o) (and (not (op/opened-writable o)) (op/opened-degraded o)))
+                                                  (_ nil)))
+           (want "unless the app needs to write" (fx= (st-of (open-it ro t t "" 0)) -8))
+           (want "a writable reply for a read-only store is refused" (fx= (st-of (open-it now nil nil "" 0)) -2))
+           (want "failures pass through" (and (fx= (st-of (open-it now t t "send5" -14)) -14)
+                                           (fx= (st-of (open-it now t t "slot" -7)) -7)))
+           (want "an empty higher log is clean" (op/suspect-log-clean-p (header)))
+           (want "one with a frame is not, wherever it lies"
+             (and (not (op/suspect-log-clean-p (cat (header) (frame))))
+               (not (op/suspect-log-clean-p (cat (header) "xyz" (frame) "tail")))))
+           (want "a cut frame is no frame" (op/suspect-log-clean-p (cat (header) (sub (frame) 0 30)))))))
+
+  ;; ---- Edges of an open ----
+
+  ;; Frame with good checksums around payload p, whatever its operation and LSN are.
+  (def- raw-frame ((o i64) (lsn i64) (p str)) -> str
+    (let* ((h (cat (bytes-u32 (len p)) (bytes-u32 o) (bytes-u32 lsn) (bytes-u32 0)))
+           (hc (crc32c-str (crc32c-str 0 "saltsalt" 0 8) h 0 16)))
+      (cat h (bytes-u32 hc) p (bytes-u32 (crc32c-str hc p 0 (len p))))))
+
+  ;; Whether a log with that frame is clean.
+  (def- raw-clean-p ((o i64) (lsn i64) (p str)) -> bool (op/suspect-log-clean-p (cat (header) (raw-frame o lsn p))))
+
+  ;; Whether an open of generation gen may leave starting log seq to the first write.
+  (def- defer-p ((gen i64) (seq i64)) -> bool
+    (op/open-can-defer-p (op/make-openplan (rp/make-selectreply 0 gen 2 1 8388608 1 40 40 8 (map) 1 41) nil 0 t t t t
+                           nil nil)
+      nil nil seq 40 36 nil))
+
+  ;; Last LSN of the window of log 3 and whether it is recorded, from the last LSN its manifest records and the first one
+  ;; of the next log (-1 for no next log).
+  (def- window-end ((end i64) (next i64)) -> (? (pair i64 bool))
+    (let ((w (op/log-window (cons (dh/make-logsalt 3 "s" 1 end)
+                              (if (fx< next 0) nil (list (dh/make-logsalt 5 "s" next 0))))
+               3 0 0 nil)))
+      (if (null w) nil (cons (dh/logwindow-end w) (dh/logwindow-end-recorded w)))))
+
+  ;; Frames, windows, and deferral.
+  (def edge-logs-ok () -> bool
+    (let ((max 1152921504606846975) (big 3669992))
+      (and (want "operations 1 to 5 from LSN 1 on are frames"
+             (equal (list (raw-clean-p 1 1 "p") (raw-clean-p 5 1 "p") (raw-clean-p 6 1 "p") (raw-clean-p 1 0 "p"))
+               (list nil nil t t)))
+           (want "a frame has at most 3.5 MiB" (and (not (raw-clean-p 1 1 (zeros big)))
+                                                 (raw-clean-p 1 1 (zeros (fx+ big 1)))))
+           (want "a window ends at a recorded LSN"
+             (and (equal (window-end 1 -1) (cons 1 t)) (equal (window-end 0 -1) (cons -1 nil))))
+           (want "or just before the next log"
+             (and (equal (window-end 1 2) (cons 1 t)) (equal (window-end 5 4) (cons 3 nil))
+               (equal (window-end 0 1) (cons 0 nil))
+               (equal (window-end 0 0) (cons 0 nil))))
+           (want "a log that is not listed has no window"
+             (null (op/log-window (list (dh/make-logsalt 3 "s" 1 0) (dh/make-logsalt 5 "s" 9 0)) 4 0 0 nil)))
+           (want "a negative frontier has no log window even in rescue"
+             (null (op/log-window (list (dh/make-logsalt 3 "s" 1 0)) 3 0 -1 t)))
+           (want "a deferred open needs one more generation" (and (defer-p (fx- max 1) max) (not (defer-p max 9))))))))

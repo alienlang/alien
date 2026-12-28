@@ -1,0 +1,75 @@
+;;; tests/db_mobile/direct/unit_driver_fixtures.aln -- Segments, manifests, log headers, and engine replies that the contracts start from.
+
+(module unit_driver_fixtures
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.log :as lg)
+  (import unit_driver_support :only (tag))
+  (export seg-bytes man-bytes ckpt-body ckpt-body-of disk rotate-replies frame header ml end-reply found)
+
+  ;; ---- Checkpoint ----
+
+  ;; Register segment, and row segment with one empty table.
+  (def seg-bytes ((kind i64)) -> str
+    (let ((p (if (fx= kind 3) "registers"
+               (cat "ADRS" (bytes-u32 2) (bytes-u32 1) (bytes-u32 38) (bytes-u32 62) (bytes-u32 14) "ADSC" (bytes-u32 1)
+                 "schema" (bytes-u32 5) (bytes-u32 0) (bytes-u32 0) (bytes-u32 62) (bytes-u32 62) (bytes-u32 66)
+                 (bytes-u32 66)))))
+      (match (sg/adms-encode (sg/make-segheader kind "0123456789abcdef0123456789abcdef" 1 0 0 40 (len p) 3) p)
+        ((res/Ok b) b) ((res/Err e) (error (sg/seg-err-msg e))))))
+
+  ;; Manifest of generation 9 that lists the segments and log 8.
+  (def man-bytes () -> str
+    (let* ((row (lambda ((nm str) (k i64)) -> sg/SegEntry
+                  (let ((b (seg-bytes k))) (sg/make-segentry k nm (len b) (bytes-u32-at b (fx- (len b) 4)) 40 0 0)))))
+      (match (sg/admn-encode (sg/make-manifest 9 2 1 8388608 "0123456789abcdef0123456789abcdef" 1 40 40 9 nil
+                               (list (sg/make-segentry 1 "genesis.adms" 100 5 0 0 0) (row "seg-3-0.adms" 2)
+                                 (row "seg-3-1.adms" 3))
+                                               (list (sg/make-logentry 9 "log-9.adml" "saltsalt" 41 0))))
+        ((res/Ok s) s) ((res/Err e) (error (sg/seg-err-msg e))))))
+
+  ;; Checkpoint reply with row segment nm of bytes b, and log ln with header h.
+  (def ckpt-body ((nm str) (b str) (ln str) (h str)) -> pr/Mv (ckpt-body-of (man-bytes) nm b ln h))
+
+  ;; The same with manifest man.
+  (def ckpt-body-of ((man str) (nm str) (b str) (ln str) (h str)) -> pr/Mv
+    (pr/MvList (vec (pr/MvStr nm) (pr/MvBytes b) (pr/MvInt 0) (pr/MvInt 9) (pr/MvBytes man)
+                 (pr/MvStr "seg-3-1.adms") (pr/MvBytes (seg-bytes 3)) (pr/MvStr ln) (pr/MvBytes h))))
+
+  ;; Disk that holds the segments, sealed or not.
+  (def disk ((sealed bool)) -> (map str str)
+    (let ((f (lambda ((k i64)) -> str (if sealed (tag (seg-bytes k)) (seg-bytes k)))))
+      (put (put (map) "seg-3-0.adms" (funcall f 2)) "seg-3-1.adms" (funcall f 3))))
+
+  ;; Replies of an engine that starts log 9.
+  (def rotate-replies () -> (map i64 pr/Mv)
+    (let ((m (pr/MvBytes (man-bytes))) (h (pr/MvBytes "header")) (n (pr/MvStr "log-9.adml")))
+      (put (put (put (map) 70 (pr/MvList (vec n h (pr/MvInt 0) (pr/MvInt 9) m))) 6
+             (pr/MvList (vec (pr/MvBool t) (pr/MvBool nil) (pr/MvInt 0) m n h (pr/MvNull) (pr/MvBool nil)))) 68
+        (pr/MvList (vec (pr/MvList (vec (pr/MvStr "log-8.adml"))))))))
+
+  ;; ---- Open ----
+
+  ;; An intact frame, which makes a suspect log dirty.
+  (def frame () -> str (match (lg/adml-frame-encode "saltsalt" 1 60 "acknowledged") ((res/Ok b) b)
+                          ((res/Err _) (error "frame"))))
+
+  ;; Header of log 8, which is empty.
+  (def header () -> str (match (lg/adml-header-encode 8 "saltsalt" 41) ((res/Ok b) b) ((res/Err e) (error e))))
+
+  ;; ---- Edges of replies ----
+
+  ;; List body of xs.
+  (def ml ((xs (vec pr/Mv))) -> pr/Mv (pr/MvList xs))
+
+  ;; ---- Edges of a rotation ----
+
+  ;; A writable end of an open that puts manifest man in slot 0 and names log nm.
+  (def end-reply ((man pr/Mv) (nm str)) -> pr/Mv
+    (ml (vec (pr/MvBool t) (pr/MvBool nil) (pr/MvInt 0) man (pr/MvStr nm) (pr/MvBytes (header)) (pr/MvNull)
+          (pr/MvBool nil))))
+
+  ;; First answer to a directory check: obsolete files, files to load, and suspects.
+  (def found ((obs (vec pr/Mv)) (req (vec pr/Mv)) (sus (vec pr/Mv))) -> pr/Mv
+    (ml (vec (pr/MvInt 8) (pr/MvInt 3) (ml obs) (ml req) (ml sus) (pr/MvBool nil)))))

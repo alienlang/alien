@@ -1,0 +1,61 @@
+;;; tests/db_mobile/direct/leaf_driver_select.aln -- Manifest choices and segment lookups against the old leaves.
+
+(module leaf_driver_select
+  (import db_mobile.proto :as pr)
+  (import direct_reply :as rp)
+  (import direct_core_kit :only (buf vp outp out lend words small rnd one-of same))
+  (import leaf_driver_reply_fixtures :only (body-bytes mutant))
+  (export check-select check-select-frontier)
+
+  (extern-c c-select "adm_s_open_select_plan" ((b c-ptr) (n i64) (gen i64) (out c-ptr)) -> i64)
+  (extern-c c-index "adm_s_open_select_index" ((b c-ptr) (n i64) (segs c-ptr) (sn i64) (ht c-ptr) (v c-ptr) (out c-ptr))
+    -> i64)
+  (extern-c c-lookup "adm_s_seal_lookup_seg_meta" ((segs c-ptr) (sn i64) (ht c-ptr) (nm c-ptr) (nn i64) (io c-ptr)) ->
+    i64)
+
+  ;; Compare the manifest choice of one random reply, with a lookup of each segment.
+  (def check-select ((m int)) -> i64 !ffi
+    (let* ((i (lambda ((n i64)) -> pr/Mv (pr/MvInt n)))
+           (seg (lambda ((k i64) (n str) (l i64))
+                      -> pr/Mv (pr/MvList (vec (pr/MvInt k) (pr/MvStr n) (pr/MvInt l) (pr/MvInt 0) (pr/MvInt 0)
+                                            (pr/MvInt 0) (pr/MvInt 0)))))
+           (log (lambda ((f i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt 7) (pr/MvStr "log-7.adml") (pr/MvBytes "saltsalt")
+                                                        (pr/MvInt f) (pr/MvInt 0)))))
+           (n1 (one-of m (vec "seg-3-0.adms" "genesis.adms" "x"))) (l1 (fx- (rnd m 100) 2))
+           (v (mutant m (vec (pr/MvList (vec (i (rnd m 2)) (i (rnd m 4)) (i 2) (i 1) (i 8388608) (i (rnd m 3)) (i 40)
+                                          (i 41))) (pr/MvList (vec)) (i 7) (i 0)
+                             (pr/MvList (if (fx= (rnd m 5) 0) (vec) (vec (seg 2 n1 l1) (seg 3 "seg-3-1.adms" 90))))
+                             (pr/MvList (if (fx= (rnd m 3) 0) (vec (log 4) (log 5)) (vec (log (fx- (rnd m 5) 2))))))))
+           (bb (body-bytes v)) (p (lend m 0 bb)) (o
+                                                   (words (buf m 3) nil
+                                                     0)) (r
+                                                           (c-select p (len bb) 77 o)) (w (lambda ((k i64))
+                                                                                                -> int
+                                                                                            (ffi-read-i64 o (fx* 8 k))))
+           (r2 (if (< r 0) 0 (c-index p (len bb) (buf m 1) (w 11) (buf m 2) (+ o 72)
+                               (outp m)))) (d (rp/select-reply v 77)))
+      (same m "select-reply" (if (null d) nil (list (rp/selectreply-slot d) (rp/selectreply-gen d)
+                                                (rp/selectreply-mode d) (rp/selectreply-cls d) (rp/selectreply-heap d)
+                                                (rp/selectreply-schema d)
+                                                    (rp/selectreply-cut
+                                                      d) (rp/selectreply-frontier
+                                                           d) (rp/selectreply-active
+                                                                d) (rp/selectreply-log-count
+                                                                     d) (rp/selectreply-first-lsn d)))
+            (if (fx= r2 1) (list (w 0) (w 1) (w 2) (w 3) (w 4) (w 5) (w 6) (w 7) (w 8) (out m 1) (out m 2))
+              nil) (format-sexp bb))
+      (if (or (null d) (= (out m 0) 0))
+        0
+        (let* ((nn (one-of m (vec n1 "seg-3-1.adms" "seg-9-9.adms"))) (row (get (rp/selectreply-segs d) nn))
+               (io (words (vp m) (list (out m 0) (out m 4)) 0))
+               (f (c-lookup (buf m 1) (out m 3) (buf m 2) (lend m 4 nn) (len nn) io)))
+          (same m "segment lookup" row (if (fx= f 1) (cons (small (ffi-read-i64 io 0)) (small (ffi-read-i64 io 8))) nil)
+            nn)))))
+
+  ;; The legacy leaf accepts signed frontiers; the direct parser must refuse negatives but still accept zero.
+  (def check-select-frontier ((m int) (fr i64)) -> i64 !ffi
+    (let* ((i (pr/MvInt 1)) (h (pr/MvList (vec i i i i i i (pr/MvInt 0) (pr/MvInt fr))))
+           (empty (pr/MvList (vec))) (v (pr/MvList (vec h empty i i empty empty)))
+           (b (body-bytes v)) (o (outp m)) (r (c-select (lend m 0 b) (len b) 1 o)) (d (rp/select-reply v 1)))
+      (same m "select frontier" (cons (if (null d) nil (rp/selectreply-frontier d)) (if (fx< r 0) nil (out m 7)))
+        (cons (if (fx< fr 0) nil fr) fr) (str fr)))))

@@ -1,0 +1,110 @@
+;;; tests/db_mobile/direct/leaf_driver_state_budget.aln -- Checkpoint gates, status mappings, memory budgets, and policies against the old leaves.
+
+(module leaf_driver_state_budget
+  (import result :as res)
+  (import direct_state :as ds)
+  (import direct_budget :as bg)
+  (import direct_core_kit :only (vp outp out words small rnd one-of b01 same times))
+  (export check-status check-budget)
+
+  (extern-c c-gate "adm_s_ckpt_state_op" ((p c-ptr) (n i64) (mode i64)) -> i64)
+  (extern-c c-fatal "adm_s_rotate_err_is_fatal" ((st i64)) -> i64)
+  (extern-c c-map "adm_s_map_status" ((kind i64) (c i64)) -> i64)
+  (extern-c c-admit "adm_s_admit_check" ((cs i64) (as i64) (ms i64) (cb i64) (ab i64) (mb i64)) -> i64)
+  (extern-c c-policy "adm_s_core_policy" ((mode i64) (v c-ptr) (out c-ptr)) -> i64)
+
+  ;; ---- State ----
+
+  ;; Follow every sequence of depth gate operations from word w and gate g.
+  (def- gate-walk ((m int) (depth i64) (w i64) (g ds/CkptGate) (o i64)) -> i64 !ffi
+    (if (or (fx= depth 0) (fx> o 4))
+      0
+      (let* ((p (words (vp m) (list w) 0)) (r (c-gate p 8 o)) (w2 (small (ffi-read-i64 p 0)))
+             (x (case o
+                  ((0) (cons g (ds/ckptgate-cancel g)))
+                  ((1) (ds/gate-consume-cancel g))
+                  ((2) (ds/gate-enter-publish g))
+                  ((3) (cons (ds/gate-leave-publish g) nil))
+                  (else (ds/gate-request-cancel g)))))
+        (same m "gate" (cons (ds/gate-word (car x)) (b01 (cdr x))) (cons w2 r) (format-sexp (list w o)))
+        (same m "gate word" (ds/gate-word (ds/gate-from-word w2)) w2 "")
+        (gate-walk m (fx- depth 1) w2 (car x) 0)
+        (gate-walk m depth w g (fx+ o 1)))))
+
+  ;; Every status mapping and the fatal set.
+  (def check-status ((m int)) -> i64 !ffi
+    (gate-walk m 6 0 (ds/gate-new) 0)
+    (times 1300 (lambda ((i i64)) -> i64
+      (let* ((c (fx- i 1)) (s (format-sexp c)))
+        (same m "admr->adm" (ds/admr->adm c) (c-map 0 c) s)
+        (same m "vec-admr->adm" (ds/vec-admr->adm c) (c-map 1 c) s)
+        (same m "abi->adm" (ds/abi->adm (fx- 5 c)) (c-map 2 (fx- 5 c)) s)
+        (same m "seal->adm" (ds/seal->adm (fx- 5 c)) (c-map 3 (fx- 5 c)) s)
+        (same m "fatal" (b01 (ds/fatal-status-p (fx- 5 c))) (c-fatal (fx- 5 c)) s)))))
+
+  ;; ---- Budget ----
+
+  ;; Random byte count with the edges of a budget.
+  (def- amount ((m int)) -> i64 !ffi
+    (one-of m (vec 0 1 2359296 8388608 67108864 67108863 67108865 (rnd m 70000000) (rnd m 5000000) 1152921504606846975
+                1152921504606846974)))
+
+  ;; Reservations under pressure, and every charge and policy.
+  (def check-budget ((m int)) -> i64 !ffi
+    (times 20000 (lambda ((_i i64)) -> i64
+      (let* ((cfg (one-of m (vec 0 1 1000 67108864 268435456))) (sl (rnd m 70)) (fixed (one-of m (vec 0 33152 100000)))
+             (b0 (bg/budget-new cfg sl fixed)))
+        (c-policy 0 (words (vp m) (list cfg sl fixed) 0) (outp m))
+        (same m "budget-new" (list (bg/membudget-limit b0) (bg/membudget-max-slots b0) (bg/RUNTIME-BYTES)
+                               (bg/BOOT-BYTES) (bg/DESTROY-BYTES) (bg/DEFAULT-HEAP-BYTES))
+              (list (out m 0) (out m 1) (out m 2) (out m 3) (out m 4) (out m 5)) (format-sexp (list cfg sl fixed)))
+        (pressure m b0 12))))
+    (times 20000 (lambda ((_i i64)) -> i64
+      (let* ((h (amount m)) (c (bg/create-charge h))
+             (r (c-policy 1 (words (vp m) (list h 8388608 2097152 262144) 0) (outp m)))
+             (total (if (fx= r 1) (out m 0) 0))
+             (md (rnd m 3)) (cl (rnd m 3)) (w (vec (rnd m 3) (rnd m 3) (if (fx= (rnd m 4) 0) 7 h))) (ch (amount m))
+             (s (c-policy 2 (words (vp m) (list h md cl (at w 0) (at w 1) (at w 2) ch) 0) (outp m))))
+        ;; The leaf sums in 64 bits. The direct one stops at 2^60 - 1, which no budget can hold.
+        (same m "create-charge" (or c 0) (if (> total 1152921504606846975) 0 total) (format-sexp h))
+        (same m "select-charge" (match (bg/select-charge ch md cl h w) ((res/Ok n) (cons 0 n)) ((res/Err e) (cons e 0)))
+              (cond ((not (fx= s 0)) (cons s 0)) ((> (out m 0) 1152921504606846975) (cons -11 0))
+                (t (cons 0 (out m 0)))) (format-sexp (list ch md cl h w))))))
+    (policy-loop m 0))
+
+  ;; A run of reservations and releases on one ledger. The leaf only decides, so its side keeps the same ledger.
+  (def- pressure ((m int) (b bg/MemBudget) (n i64)) -> i64 !ffi
+    (if (fx= n 0)
+      0
+      (let* ((s (rnd m 3)) (by (amount m)) (r (bg/budget-reserve b s by nil))
+             (old (c-admit (bg/membudget-slots b) s (bg/membudget-max-slots b) (bg/membudget-bytes b) by
+                    (bg/membudget-limit b))))
+        (same m "budget-reserve" (b01 (cdr r)) old (format-sexp (list s by)))
+        (same m "budget-reserve system memory" (b01 (cdr (bg/budget-reserve b s by (fx- by 1)))) 0 "")
+        (pressure m (if (fx= (rnd m 3) 0) (bg/budget-release (car r) (rnd m 3) (amount m)) (car r)) (fx- n 1)))))
+
+  ;; Every open policy and load policy.
+  (def- policy-loop ((m int) (i i64)) -> i64 !ffi
+    (if (fx= i 960)
+      0
+      (let* ((ver (fx- (fxmod i 5) 1)) (fmt (fx- (fxmod (fx/ i 5) 5) 1)) (k (fx/ i 25)) (sl (fxand k 1))
+             (r1 (fxand (fxshr k 1) 1)) (sm (fxand (fxshr k 2) 1)) (ov (fxmod (fxshr k 3) 3))
+             (r (c-policy 3 (words (vp m) (list ver fmt sl r1 ov sm 2097152 262144) 0)
+                  (outp m))) (o (list (out m 0) (out m 1) (out m 2)))
+             (lg (fxand i 1)) (se (fxand (fxshr i 1) 1)) (kd
+                                                           (fxmod (fxshr i 2) 8)) (ft
+                                                                                    (fxshr i 5)) (lp
+                                                                                                   (bg/load-policy
+                                                                                                     (fx= se 1)
+                                                                                                     (fx= lg 1) kd ft)))
+        ;; The old leaf reports the same policy fields but not the read-only request.
+        (same m "open-policy" (match (bg/open-policy ver fmt (fx= sl 1) (fx= r1 1) ov (fx= sm 1))
+                                ((res/Err e) (list e)) ((res/Ok p)
+                                                        (list 0 (bg/openpolicy-charge p) (bg/openpolicy-seg-format p)
+                                                          (b01 (bg/openpolicy-mmap p))
+                                                          (b01 (bg/openpolicy-read-only-requested p)))))
+              (if (fx= r 0) (cons 0 (append o (list (b01 (fx= ver 3))))) (list r)) (format-sexp (list ver i)))
+        (c-policy 4 (words (vp m) (list se lg kd ft) 0) (outp m))
+        (same m "load-policy" (list (b01 (bg/loadpolicy-v2 lp)) (bg/loadpolicy-max-raw lp)) (list (out m 0) (out m 1))
+          (format-sexp i))
+        (policy-loop m (fx+ i 1))))))
