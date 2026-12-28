@@ -1850,13 +1850,215 @@
                  ((res/Err (s/DwErrStepLimit msg)) (equal msg "HashJoin candidate-pair step limit exceeded"))
                  (_ nil))
                "residual semi join meters all candidates")))
+;; One aggregate spec per (operator . column).
+(def- agg-specs ((xs (list (pair p/DwAggOp i64))) (acc (pvec p/DwAggSpec))) -> (pvec p/DwAggSpec)
+  (if (null xs) acc (agg-specs (cdr xs) (pvec-push acc (p/make-dwaggspec (car (car xs)) (cdr (car xs)) nil "a")))))
+
+;; Rows of a result, or ERR and its message.
+(def- agg-res-str ((r (res/Result (list (pvec s/DwVal)) s/DwErr))) -> str
+  (match r ((res/Ok rs) (th/rows-str rs "")) ((res/Err e) (cat "ERR " (s/dw-err-msg e)))))
+
+;; Check SUM, AVG, COUNT, MIN, MAX and COUNT(DISTINCT) of one column of vs without groups.
+(def- expect-col ((vs (list s/DwVal)) (want str)) -> bool
+  (let ((got (agg-res-str (ea/dw-exec-agg-general (vals->rows1 vs nil) (pvec-empty)
+                            (agg-specs (list (cons (p/AggSum) 0) (cons (p/AggAvg) 0) (cons (p/AggCount) 0) (cons (p/AggMin) 0) (cons (p/AggMax) 0)
+                                             (cons (p/AggCountDistinct) 0) (cons (p/AggCountStar) -7)) (pvec-empty))))))
+    (th/ensure (equal got want) (cat "agg column: got " got " want " want))))
+
+;; Check AVG of one column of vs with no other aggregate beside it.
+(def- expect-avg ((vs (list s/DwVal)) (want str)) -> bool
+  (let ((got (agg-res-str (ea/dw-exec-agg-general (vals->rows1 vs nil) (pvec-empty) (agg-specs (list (cons (p/AggAvg) 0)) (pvec-empty))))))
+    (th/ensure (equal got want) (cat "AVG alone: got " got " want " want))))
+
+;; Exact accumulator states of the general engine: families, promotion, NaN, infinities, overflow, NULLs and error texts.
+(def- general-agg-states () -> bool
+  (let* ((i (lambda ((x i64)) -> s/DwVal (s/DwValI64 x))) (f (lambda ((x f64)) -> s/DwVal (s/DwValF64 x)))
+         (d (lambda ((x i64)) -> s/DwVal (s/DwValDec64 x 2))) (nul (s/DwValNull)) (inf (f64/ 1.0 0.0)) (p59 576460752303423488))
+    (and (expect-col nil "[NULL,NULL,0,NULL,NULL,0,0]")
+         (expect-col (list nul nul) "[NULL,NULL,0,NULL,NULL,0,2]")
+         (expect-col (list (funcall i 5) nul (s/DwValI32 -7) (funcall i 5)) "[3,1.0,3,-7,5,2,4]")
+         ;; A 56-bit carry in both directions, and sums at both ends of the 61-bit range.
+         (expect-col (list (funcall i 72057594037927935) (funcall i 1) (funcall i -1)) "[72057594037927935,2.4019198012642644e+16,3,-1,72057594037927935,3,3]")
+         (expect-col (list (funcall i (fx- 0 p59)) (funcall i (fx- 0 p59))) "[-1152921504606846976,-5.764607523034235e+17,2,-576460752303423488,-576460752303423488,1,2]")
+         (expect-col (list (funcall i p59) (funcall i p59)) "ERR overflow: integer SUM exceeds 61-bit fixnum range")
+         ;; Compensated sums keep the small terms, and an integer prefix is promoted exactly.
+         (expect-col (list (funcall f 1e16) (funcall f 1.0) (funcall f -1e16)) "[1.0,0.3333333333333333,3,-1.0e+16,1.0e+16,3,3]")
+         (expect-col (list (funcall i 3) (funcall i 4) (funcall f 0.5) (funcall i 2)) "[9.5,2.375,4,0.5,4,4,4]")
+         (expect-col (list (funcall f 0.5) (funcall i 3) (s/DwValF32 0.5)) "[4.0,1.3333333333333333,3,0.5,3,2,3]")
+         (expect-col (list (funcall f -0.0) (funcall f -0.0)) "[0.0,0.0,2,0.0,0.0,1,2]")
+         ;; Of equal values, MIN and MAX keep the first.
+         (expect-col (list (funcall i 1) (funcall f 1.0)) "[2.0,1.0,2,1,1,1,2]")
+         ;; Infinities, their cancellation, NaN and a finite sum that overflows.
+         (expect-col (list (funcall f 1.0) (funcall f inf) (funcall f 2.0)) "[inf,inf,3,1.0,inf,3,3]")
+         (expect-col (list (funcall f inf) (funcall f 1.0) (funcall f (f64- 0.0 inf))) "[nan,nan,3,-inf,inf,3,3]")
+         (expect-col (list (funcall f (f64- inf inf)) (funcall f 1.0)) "[nan,nan,2,1.0,nan,2,2]")
+         (expect-col (list (funcall f 1.5e308) (funcall f 1.5e308) (funcall f 1.0)) "[inf,inf,3,1.0,1.5e+308,2,3]")
+         ;; Dec64 keeps its scale.
+         (expect-col (list (funcall d 150) (funcall d 250) nul) "[400e-2,2.0,2,150e-2,250e-2,2,3]")
+         (expect-col (list (funcall d 1152921504606846975) (funcall d 1)) "ERR overflow: Dec64 SUM exceeds symmetric domain")
+         ;; -2^60 is a fixnum outside the symmetric Dec64 domain.
+         (expect-col (list (funcall d -1152921504606846975) (funcall d -1)) "ERR overflow: Dec64 SUM exceeds symmetric domain")
+         ;; AVG alone stays exact when the matching SUM is out of range.
+         (expect-avg (list (funcall i p59) (funcall i p59)) "[5.764607523034235e+17]")
+         (expect-avg (list (funcall d p59) (funcall d p59)) "[5.764607523034235e+15]")
+         ;; Every family clash has its own text, and the first failing row decides.
+         (expect-col (list (funcall d 1) (s/DwValDec64 1 3)) "ERR type-error: Dec64 scale mismatch in SUM")
+         (expect-col (list (funcall d 1) (funcall i 1)) "ERR type-error: incompatible SUM state for i64")
+         (expect-col (list (funcall d 1) (s/DwValI32 1)) "ERR type-error: incompatible SUM state for i32")
+         (expect-col (list (funcall i 1) (funcall d 1)) "ERR type-error: incompatible SUM state for Dec64")
+         (expect-col (list (funcall f 1.0) (funcall d 1)) "ERR type-error: cannot mix Dec64 and float in SUM")
+         (expect-col (list (funcall d 1) (funcall f 1.0)) "ERR type-error: cannot mix f64 into decimal SUM")
+         (expect-col (list (funcall d 1) (s/DwValF32 1.0)) "ERR type-error: cannot mix f32 into decimal SUM")
+         (expect-col (list (funcall i 1) (s/DwValStr "x") (funcall d 1)) "ERR type-error: SUM unsupported for non-numeric value")
+         (expect-avg (list (s/DwValBool t)) "ERR type-error: AVG unsupported for non-numeric value"))))
+
+;; Grouped output: canonical key order, group columns of the first row, one DISTINCT set per slot, expressions and bounds.
+(def- general-agg-groups () -> bool
+  (let* ((row (lambda ((k s/DwVal) (n i64) (v i64)) -> (pvec s/DwVal) (pvec-push (pvec-push (pvec-push (pvec-empty) k) (s/DwValI32 n)) (s/DwValI64 v))))
+         (rs (list (funcall row (s/DwValStr "bb") 1 10) (funcall row (s/DwValF64 1.0) 1 20) (funcall row (s/DwValNull) 1 30) (funcall row (s/DwValI64 1) 1 20)
+                   (funcall row (s/DwValStr "a") 2 10) (funcall row (s/DwValNull) 2 30) (funcall row (s/DwValStr "bb") 1 11)))
+         (gc (lambda ((a i64) (b i64)) -> (pvec i64) (pvec-push (pvec-push (pvec-empty) a) b)))
+         (sum1 (p/make-dwaggspec (p/AggSum) -9 (p/ExprBin (p/BinAdd) (p/ExprCol 2) (p/ExprLit (s/DwValI64 1))) "e"))
+         (specs (pvec-push (agg-specs (list (cons (p/AggCountDistinct) 2) (cons (p/AggCountDistinct) 1) (cons (p/AggMax) 2)) (pvec-empty)) sum1))
+         (chk (lambda ((g (pvec i64)) (sp (pvec p/DwAggSpec)) (want str)) -> bool
+                (let ((got (agg-res-str (ea/dw-exec-agg-general rs g sp)))) (th/ensure (equal got want) (cat "agg groups: got " got " want " want))))))
+    (and (funcall chk (pvec-push (pvec-empty) 0) specs "[NULL,1,2,30,62][1.0,1,1,20,42][a,1,1,10,11][bb,2,1,11,23]")
+         (funcall chk (funcall gc 1 0) (agg-specs (list (cons (p/AggCountStar) 0)) (pvec-empty)) "[1,NULL,1][1,1.0,2][1,bb,2][2,NULL,1][2,a,1]")
+         (funcall chk (funcall gc 0 0) (pvec-empty) "[NULL,NULL][1.0,1.0][a,a][bb,bb]")
+         (funcall chk (pvec-empty) (pvec-empty) "[]")
+         ;; COUNT(*) counts every row and never evaluates its expression.
+         (funcall chk (pvec-empty) (pvec-push (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggCountStar) 0 (p/ExprCol 9) "n"))
+                                              (p/make-dwaggspec (p/AggCountStar) 0 (p/ExprLit (s/DwValNull)) "n")) "[7,7]")
+         (funcall chk (funcall gc 0 3) specs "ERR invalid-arg: aggregate or group column index out of bounds")
+         (funcall chk (funcall gc 0 -1) specs "ERR invalid-arg: aggregate or group column index out of bounds")
+         (funcall chk (pvec-empty) (agg-specs (list (cons (p/AggMin) 3)) (pvec-empty)) "ERR invalid-arg: aggregate or group column index out of bounds")
+         (funcall chk (pvec-empty) (agg-specs (list (cons (p/AggCount) -1)) (pvec-empty)) "ERR invalid-arg: aggregate or group column index out of bounds"))))
+
+;; Next state of a small linear congruential generator, and rows of cells chosen by it.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+(def- lcg-rows ((n i64) (x i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (fx<= n 0) acc
+    (let* ((y (lcg x)) (z (lcg y)) (h (fxshr z 9))
+           (cell (lambda ((k i64) (v s/DwVal)) -> s/DwVal (if (fx= (fxmod k 7) 0) (s/DwValNull) v))))
+      (lcg-rows (fx- n 1) z
+        (cons (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (s/DwValI64 n)) (funcall cell h (s/DwValI64 (fxmod (fxshr y 9) 5))))
+                                    (funcall cell (fxshr h 3) (s/DwValStr (str (fxmod (fxshr y 12) 9)))))
+                         (s/DwValF64 (f64/ (f64 (fx- (fxmod h 100003) 50000)) 7.0)))
+              acc)))))
+
+;; Reference aggregate of column c over the rows whose cells 1 and 2 equal those of g, with one plain fold per operator.
+(def- ref-same-group ((a (pvec s/DwVal)) (b (pvec s/DwVal))) -> bool
+  (and (s/dw-val-eq (pvec-ref a 1) (pvec-ref b 1)) (s/dw-val-eq (pvec-ref a 2) (pvec-ref b 2))))
+(def- ref-sum ((rs (list (pvec s/DwVal))) (g (pvec s/DwVal)) (sn s/SafeNeumaier)) -> s/SafeNeumaier
+  (if (null rs) sn (ref-sum (cdr rs) g (if (ref-same-group (car rs) g) (s/dw-sn-add sn (s/dw-val-num-f64 (pvec-ref (car rs) 3))) sn))))
+(def- ref-isum ((rs (list (pvec s/DwVal))) (g (pvec s/DwVal)) (n i64) (lo i64)) -> (pair i64 i64)
+  (cond ((null rs) (cons n lo))
+        ((ref-same-group (car rs) g)
+         (match (pvec-ref (car rs) 0) ((s/DwValI64 x) (ref-isum (cdr rs) g (fx+ n x) (if (or (fx= lo 0) (fx< x lo)) x lo))) (_ (cons -1 -1))))
+        (t (ref-isum (cdr rs) g n lo))))
+(def- ref-count ((rs (list (pvec s/DwVal))) (g (pvec s/DwVal)) (n i64)) -> i64
+  (if (null rs) n (ref-count (cdr rs) g (if (ref-same-group (car rs) g) (fx+ n 1) n))))
+
+;; Cell 2 + j of every group holds aggregate (j + rot) mod 4 of: float SUM of column 3, then SUM, MIN and COUNT(DISTINCT) of column 0,
+;; whose values are unique.
+(def- ref-groups ((all (list (pvec s/DwVal))) (out (list (pvec s/DwVal))) (rot i64) (n i64)) -> bool
+  (if (null out) (fx> n 40)
+    (let* ((o (car out)) (g (pvec-push (pvec-push (pvec-push (pvec-empty) (s/DwValNull)) (pvec-ref o 0)) (pvec-ref o 1)))
+           (im (ref-isum all g 0 0)) (fv (s/dw-sn-finalize (ref-sum all g (s/dw-sn-zero))))
+           (cell (lambda ((k i64)) -> s/DwVal (pvec-ref o (fx+ 2 (fxand (fx- k rot) 3))))))
+      (and (th/ensure (match (funcall cell 0) ((s/DwValF64 x) (if (null fv) nil (equal (f64->bits x) (f64->bits fv)))) (_ nil)) "model float SUM")
+           (th/ensure (s/dw-val-eq (funcall cell 1) (s/DwValI64 (car im))) "model int SUM")
+           (th/ensure (s/dw-val-eq (funcall cell 2) (s/DwValI64 (cdr im))) "model MIN")
+           (th/ensure (s/dw-val-eq (funcall cell 3) (s/DwValI64 (ref-count all g 0))) "model COUNT(DISTINCT)")
+           (ref-groups all (cdr out) rot (fx+ n 1))))))
+
+;; 600 rows in more than 40 groups grow the slot tables several times. Every group must match an independent fold, with each kind of
+;; state in turn in the last slot, which a copy that stops early would lose.
+(def- general-agg-model ((rot i64)) -> bool
+  (if (fx>= rot 4) t
+    (let* ((rs (lcg-rows 600 7 nil)) (gc (pvec-push (pvec-push (pvec-empty) 1) 2))
+           (at (lambda ((j i64)) -> (pair p/DwAggOp i64)
+                 (let ((k (fxand (fx+ j rot) 3)))
+                   (cond ((fx= k 0) (cons (p/AggSum) 3)) ((fx= k 1) (cons (p/AggSum) 0)) ((fx= k 2) (cons (p/AggMin) 0)) (t (cons (p/AggCountDistinct) 0)))))))
+      (match (ea/dw-exec-agg-general rs gc (agg-specs (list (funcall at 0) (funcall at 1) (funcall at 2) (funcall at 3)) (pvec-empty)))
+        ((res/Ok out) (and (ref-groups rs out rot 0) (general-agg-model (fx+ rot 1)))) ((res/Err e) (error (s/dw-err-msg e)))))))
+
+;; Groups 0 to 8 visited twice in order, each with a Dec64 SUM of scale 2. The ninth group grows the slot tables from 8 to 16 slots,
+;; and the second visit then needs the sum and scale of every earlier group, up to the scale in the last word copied.
+(def- dec-growth-rows ((n i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (fx< n 0) acc
+    (dec-growth-rows (fx- n 1) (cons (pvec-push (pvec-push (pvec-empty) (s/DwValI64 (fxmod n 9))) (s/DwValDec64 (fx+ n 1) 2)) acc))))
+(def- general-agg-dec-growth () -> bool
+  (let ((got (agg-res-str (ea/dw-exec-agg-general (dec-growth-rows 17 nil) (pvec-push (pvec-empty) 0)
+                            (agg-specs (list (cons (p/AggSum) 1)) (pvec-empty)))))
+        (want "[0,11e-2][1,13e-2][2,15e-2][3,17e-2][4,19e-2][5,21e-2][6,23e-2][7,25e-2][8,27e-2]"))
+    (th/ensure (equal got want) (cat "Dec64 SUM after growth: got " got " want " want))))
+
+;; Reference order of two rows: the documented meaning of each key flag, then the input position in column 0.
+(def- ref-before ((a (pvec s/DwVal)) (b (pvec s/DwVal)) (ks (list p/DwSortKey))) -> bool
+  (if (null ks) (fx< (s/dw-val-cmp (pvec-ref a 0) (pvec-ref b 0)) 0)
+    (let* ((k (car ks)) (va (pvec-ref a (p/dwsortkey-col k))) (vb (pvec-ref b (p/dwsortkey-col k))) (na (s/dw-val-null-p va)) (nb (s/dw-val-null-p vb)))
+      (cond ((or (and na nb) (s/dw-val-eq va vb)) (ref-before a b (cdr ks)))
+            (na (p/dwsortkey-nulls-first k)) (nb (not (p/dwsortkey-nulls-first k)))
+            (t (eq (fx< (s/dw-val-cmp va vb) 0) (not (p/dwsortkey-desc k))))))))
+(def- ref-insert ((r (pvec s/DwVal)) (xs (list (pvec s/DwVal))) (ks (list p/DwSortKey)) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (or (null xs) (ref-before r (car xs) ks)) (append (reverse acc) (cons r xs)) (ref-insert r (cdr xs) ks (cons (car xs) acc))))
+(def- ref-sort ((rs (list (pvec s/DwVal))) (ks (list p/DwSortKey)) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (null rs) acc (ref-sort (cdr rs) ks (ref-insert (car rs) acc ks nil))))
+
+;; All four flag pairs of two keys against a stable insertion sort for lengths 0 to 40, and three keys of which the last decides.
+(def- sort-model ((m i64)) -> bool
+  (if (fx>= m 16) (sort-lens m 0 (list (p/make-dwsortkey 1 t nil) (p/make-dwsortkey 2 nil t) (p/make-dwsortkey 0 t nil)))
+    (let ((ks (list (p/make-dwsortkey (if (fx= (fxand m 1) 0) 1 -3) (fx> (fxand m 1) 0) (fx> (fxand m 2) 0))
+                    (p/make-dwsortkey 2 (fx> (fxand m 4) 0) (fx> (fxand m 8) 0)))))
+      (and (sort-lens m 0 ks) (sort-model (fx+ m 1))))))
+(def- sort-lens ((m i64) (n i64) (ks (list p/DwSortKey))) -> bool
+  (if (fx> n 40) t
+    (let ((rs (lcg-rows n (fx+ (fx* 977 n) m) nil)))
+      (and (th/ensure (equal (th/rows-str (ea/dw-exec-sort-rows rs (s/dw-pvec-from-list ks)) "") (th/rows-str (ref-sort rs ks nil) ""))
+                      (cat "sort model, keys " (str m) " rows " (str n)))
+           (sort-lens m (fx+ n 1) ks)))))
+
+;; A later key outside the row is only read on a tie, so unique first keys sort without an error. No key keeps the input order.
+(def- sort-edges () -> bool
+  (let* ((rs (lcg-rows 20 3 nil)) (k (lambda ((c i64) (dn bool)) -> p/DwSortKey (p/make-dwsortkey c dn nil)))
+         (srt (lambda ((ks (list p/DwSortKey))) -> str (th/rows-str (ea/dw-exec-sort-rows rs (s/dw-pvec-from-list ks)) ""))))
+    (and (th/ensure (equal (funcall srt (list (funcall k 0 t) (funcall k 9 nil))) (th/rows-str (reverse rs) "")) "unread key outside the row")
+         (th/ensure (equal (funcall srt (list (funcall k 0 t) (funcall k -9 nil) (funcall k 1 nil))) (th/rows-str (reverse rs) "")) "unread negative key")
+         (th/ensure (equal (funcall srt nil) (th/rows-str rs "")) "no sort key"))))
+
+;; Rows (group, amount) whose float sum depends on the order of addition.
+(def- kv-rows ((n i64) (x i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx<= n 0) acc
+    (let* ((y (lcg x)) (h (fxshr y 9)) (m (fxmod h 3)) (v (cond ((fx= m 0) 1e16) ((fx= m 1) -1e16) (t (f64 (fxmod h 1009))))))
+      (kv-rows (fx- n 1) y (pvec-push acc (pvec-push (pvec-push (pvec-empty) (s/DwValI64 (fxmod (fxshr y 5) 37))) (s/DwValF64 v)))))))
+(def- kv-str ((xs (list (pair i64 f64))) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (kv-str (cdr xs) (cons (cat (str (car (car xs))) "=" (str (f64->bits (cdr (car xs)))) " ") acc))))
+
+;; A nursery budget below the smallest hash table selects the sort-merge engine. It must add each group in row order, exactly like
+;; the table engine, for one row, an odd count and several chunks.
+(def- sort-merge-agrees ((ns (list i64))) -> bool
+  (if (null ns) t
+    (let* ((sbbf (s/dw-sbbf-make-table))
+           (sc (th/schema-or-err "kv" (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwF64) nil))))
+           (tbl (c/dw-build-table-from-rows sbbf sc (kv-rows (car ns) 11 (pvec-empty)) 0))
+           (run (lambda ((nb i64)) -> str
+                  (kv-str (ea/dw-exec-radix-group-topn sbbf (s/make-dwexecconfig nb 268435456 50000000 10000000 305419896 t nil 1) tbl 0 1 50) nil)))
+           (want (funcall run 2097152)))
+      (and (th/ensure (fx> (len want) 0) "sort-merge rows") (th/ensure (equal (funcall run 4096) want) (cat "sort-merge engine, rows " (str (car ns))))
+           (sort-merge-agrees (cdr ns))))))
+
+(def- general-agg-and-sort-pins () -> bool
+  (and (sort-merge-agrees (list 1 2 7 501 5000)) (general-agg-states) (general-agg-groups) (general-agg-model 0) (general-agg-dec-growth)
+       (sort-model 0) (sort-edges)))
+
 
 (def main () -> str
   (if (and (absent-bitmap-scan-pins) (validity-count-pin) (single-column-group-pin) (residual-join-pins) (residual-semi-budget-pin)
            (binder) (string-literals) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
            (cd-and-agg-fast-paths) (r615-agg-strdict-regress) (r615-ext-semi-join-regress)
            (r739-db-dw-audit-regress) (r790-dw-oob-wasm-regress) (r850-dw-plan-render-stack-regress)
-           (r1103-dw-codec-and-schema-regress) (csv-dec64-bytes-roundtrip-ok)
+           (r1103-dw-codec-and-schema-regress) (csv-dec64-bytes-roundtrip-ok) (general-agg-and-sort-pins)
            (dec64-canon-key-parity-ok) (dec64-canon-matrix-ok) (iceberg-bf-escapes-ok) (iceberg-codec-pins)
            (mixed-numeric-hash-join-parity) (exact-int-join-keys)
            (asof-fallback-and-scale-pins) (mixed-right-scale-and-negzero-pins)

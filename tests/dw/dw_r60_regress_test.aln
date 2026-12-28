@@ -427,6 +427,17 @@
                     (fx= (u8-vec-len m1) (fxshr (fx+ n 7) 3)))))
       (if ok (check-i32-tails (fx+ n 1)) nil))))
 
+;; Keys (0, c, 1) over two-column rows: once column 0 ties, a column c outside the row must raise. It must neither count as a tie
+;; nor give way to the valid key after it, which would decide the order.
+(def- sort-oob-raises ((n i64) (tie bool) (c i64)) -> bool (!try)
+  (let ((rows (sort-oob-rows n tie nil))
+        (keys (s/dw-pvec-from-list (list (pl/make-dwsortkey 0 nil nil) (pl/make-dwsortkey c t nil) (pl/make-dwsortkey 1 nil nil)))))
+    (match (res/from-try (xa-try (lambda () -> i64 (len (ea/dw-exec-sort-rows rows keys)))))
+      ((res/Ok _) nil) ((res/Err m) (equal m "pvec-ref: index out of bounds")))))
+(def- sort-oob-rows ((n i64) (tie bool) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (fx<= n 0) acc
+    (sort-oob-rows (fx- n 1) tie (cons (s/dw-pvec-from-list (list (s/DwValI64 (if tie (fx/ n 2) n)) (s/DwValI64 n))) acc))))
+
 ;; Group 6: M1c AVX2 vs AArch64 portable parity (tail lanes, 4096/4097 boundary, NaN/Inf/INT64_MIN, OOB mask).
 (def- test-m1c-simd-edges () -> i64 (!io !try)
   (let* ((tails-ok (check-i32-tails 0))
@@ -448,8 +459,10 @@
          (raw64-ok (and (fx= (i64-vec-len (car hr)) 2) (f64= (f64-vec-sum (cdr hr)) 10.0)))
          ;; Unaligned CRC32C slices match exact Castagnoli vector.
          (crc-ok (and (fx= (bytes-crc32c "x123456789y" 1 9) 3808858755)
-                      (fx= (bytes-crc32c "xxxxxxx123456789" 7 9) 3808858755))))
-    (th/check "r60-m1c-simd-edges" (and tails-ok bnd-ok oob-ok raw64-ok crc-ok))))
+                      (fx= (bytes-crc32c "xxxxxxx123456789" 7 9) 3808858755)))
+         (sort-ok (and (sort-oob-raises 3 t 2) (sort-oob-raises 20 t 2) (sort-oob-raises 20 t -3) (not (sort-oob-raises 20 nil 2))
+                       (not (sort-oob-raises 20 t -1)))))
+    (th/check "r60-m1c-simd-edges" (and sort-ok tails-ok bnd-ok oob-ok raw64-ok crc-ok))))
 
 ;; Build a 2-column (k: i64, v: f64) schema for dense stale-zonemap tests.
 (def- kv-sc () -> s/DwSchema
