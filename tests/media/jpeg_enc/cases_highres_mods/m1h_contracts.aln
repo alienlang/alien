@@ -1,0 +1,62 @@
+;;; tests/media/jpeg_enc/cases_highres_mods/m1h_contracts.aln -- u8 JPEG encode parity, contract checks, and M1H test order.
+
+(module jpeg_enc.cases_highres_mods.m1h_contracts
+  (export test-m1h-u8-vec-highres)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_highres_mods.m1h_large :only (m1h-chk-48mp-encode m1h-chk-opt-budget-fallback))
+
+  ;; Verifies bit-exact parity of jpeg-encode-*-u8 against jpeg-encode* for one image geometry.
+  (def- m1h-chk-u8-parity ((w i64) (h i64) (ch i64) (q i64) (tag str)) -> i64
+    (let* ((im (h/make-rand-img w h ch (fx+ (fx* w 97) (fx+ (fx* h 13) ch))))
+           (buf (img/image-bytes im))
+           (ef (match (je/jpeg-encode-fast im q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (eo (match (je/jpeg-encode im q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (uf (match (je/jpeg-encode-fast-u8 buf w h ch q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (uo (match (je/jpeg-encode-u8 buf w h ch q) ((res/Ok s) s) ((res/Err e) (error e))))
+           (sub (if (fx= ch 1) 'gray 'y444))
+           (opts (je/jpeg-enc-opts q sub t 3 67108864))
+           (eop (match (je/jpeg-encode-opts im opts) ((res/Ok s) s) ((res/Err e) (error e))))
+           (uop (match (je/jpeg-encode-u8-opts buf w h ch opts) ((res/Ok s) s) ((res/Err e) (error e)))))
+      (h/chk (equal uf ef) (cat tag " fast-u8 == fast"))
+      (h/chk (equal uo eo) (cat tag " opt-u8 == opt"))
+      (h/chk (equal uop eop) (cat tag " u8-opts == opts"))
+      0))
+
+  ;; Verifies Wave M1H zero-copy u8-vec JPEG encode entrypoints, negative guards, 48 MP RGB8 encode, and opt-tb-budget! fallback.
+  (def test-m1h-u8-vec-highres () -> i64
+    ;; 1) Bit-exact parity across aligned, partial-bottom, odd, and grayscale images.
+    (m1h-chk-u8-parity 64 48 3 75 "m1h rgb 64x48")
+    (m1h-chk-u8-parity 64 56 3 82 "m1h rgb 64x56 partial-bottom")
+    (m1h-chk-u8-parity 37 29 3 80 "m1h rgb 37x29 odd")
+    (m1h-chk-u8-parity 64 48 1 75 "m1h gray 64x48")
+    (m1h-chk-u8-parity 19 13 1 85 "m1h gray 19x13 odd")
+    ;; 2) Negative contract checks (alpha, bad channels, bad dims, length mismatch, bad options, tight output cap).
+    (let ((b4 (u8-vec-make 4 128))
+          (b3 (u8-vec-make 3 128))
+          (d (je/jpeg-enc-default-opts)))
+      (h/chk-err (je/jpeg-encode-u8 b4 1 1 4 75)
+               "jpeg: alpha channel unsupported in JPEG; convert to RGB8 first" "m1h u8 ch=4")
+      (h/chk-err (je/jpeg-encode-u8 b4 2 1 2 75)
+               "jpeg: unsupported colorspace or channel count" "m1h u8 ch=2")
+      (h/chk-err (je/jpeg-encode-u8 b3 0 1 3 75)
+               "jpeg: image dimensions out of range" "m1h u8 w=0")
+      (h/chk-err (je/jpeg-encode-u8 b3 65536 1 3 75)
+               "jpeg: image dimensions out of range" "m1h u8 w=65536")
+      (h/chk-err (je/jpeg-encode-fast-u8 b3 2 2 3 75)
+               "jpeg: image buffer length does not match dimensions" "m1h u8 short len")
+      (h/chk-err (je/jpeg-encode-u8 b3 1 1 3 0)
+               "jpeg: quality out of range (1..100)" "m1h u8 q=0")
+      (h/chk-err (je/jpeg-encode-u8-opts b3 1 1 3 (je/jpegencopts-with-subsampling d 'gray))
+               "jpeg: subsampling incompatible with image channels" "m1h u8 rgb+gray")
+      (let ((hi (img/image-bytes (h/make-rand-img 64 64 3 1215))))
+        (h/chk-err (je/jpeg-encode-u8-opts hi 64 64 3 (je/jpeg-enc-opts 95 'y444 nil 0 1024))
+                 "jpeg: encoded output exceeds max-output-bytes" "m1h u8 tight cap")))
+    ;; 3) 48 MP (8000x6000x3 = 144,000,000 B, 187,500 MCUs) RGB8 encode + 1/8 decode parity.
+    (m1h-chk-48mp-encode)
+    ;; 4) Smooth-top / noisy-band opt-tb-budget! periodic err=3 fallback + 1/8 decode parity.
+    (m1h-chk-opt-budget-fallback)
+    0)
+)

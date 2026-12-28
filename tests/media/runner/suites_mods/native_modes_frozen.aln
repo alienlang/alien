@@ -1,0 +1,34 @@
+;;; tests/media/runner/suites_mods/native_modes_frozen.aln -- Pinned native mutant sets, acceptance counts, and outcome digests.
+
+(module runner.suites_mods.native_modes_frozen
+  (export frozen-mismatch)
+  (import sh :as sh)
+  (import runner.support :only (alien-run terminal-record))
+  (import runner.suites_mods.record_schemas :only (comma-fields))
+  (import runner.suites_mods.record_fields :only (field))
+
+  ;; "" when every mode's presubmit mutant set (and, in the fast tier, Alien's acceptance count) matches the frozen
+  ;; presubmit digest (bench/media/gen_charts.aln --mutant-sets for PNG/WebP, pinned constants for JPEG), else why not.
+  (def frozen-mismatch ((marker str) (full bool) (all (list (list str)))) -> str (!exec)
+    (if (equal marker "MEDIA_JPEG_MUTANTS_OK")
+      (cond
+        ((not (all-field all 2 "d1a7bb8d6e1f04de223eb0f11d7da194e0fc8930a33e30e5f5ea92e64ef50acb"))
+         "the JPEG presubmit mutant set differs from the pinned digest")
+        ((and (not full) (not (all-field all 3 "170")))
+         "Alien's JPEG presubmit acceptances differ from the pinned count")
+        ((not (all-field all 4 "1b2a3714cdc7d5d5b19ddfb9cfa06eabec486f54c11004695f6863fd1a7f0ad8"))
+         "Alien's JPEG presubmit per-input outcomes differ from the pinned digest")
+        (t ""))
+      (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/media/gen_charts.aln" "--mutant-sets") ""))
+             (rec (terminal-record (at r 1)))
+             (want (comma-fields (field rec (if (equal marker "MEDIA_PNG_MUTANTS_OK") "png" "webp")) 0 0 nil)))
+        (cond ((not (and (= (at r 0) 0) (string-eq-at rec 0 "MEDIA_MUTANT_SETS ") (fx= (length want) 3))) "the results validator's frozen mutant sets are unavailable")
+              ((not (all-field all 2 (nth 0 want))) "the presubmit mutant set differs from the results validator's frozen set (regenerate the oracle results)")
+              ((and (not full) (not (all-field all 3 (nth 1 want)))) "Alien's presubmit acceptances differ from the results validator's frozen count (regenerate the oracle results)")
+              ((not (all-field all 4 (nth 2 want))) "Alien's presubmit per-input outcomes differ from the results validator's frozen digest (regenerate the oracle results)")
+              (t "")))))
+
+  ;; True when field k of every mode result is v.
+  (def- all-field ((rs (list (list str))) (k i64) (v str)) -> bool
+    (cond ((null rs) t) ((equal (nth k (car rs)) v) (all-field (cdr rs) k v)) (t nil)))
+)

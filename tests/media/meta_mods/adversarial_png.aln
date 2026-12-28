@@ -1,0 +1,83 @@
+;;; tests/media/meta_mods/adversarial_png.aln -- PNG inflate limits, malformed metadata, and scratch preflight checks.
+
+(module meta_mods.adversarial_png
+  (export test-adversarial-png)
+  (import result :as res)
+  (import deflate :as z)
+  (import media_meta :as mm)
+  (import meta_mods.fixtures :only (chk u32be rep-byte mk-png-chunk mk-png-chunk-bad-crc
+                                  png-insert-after-ihdr mk-icc mk-tiff-orient is-err? mk-empty-dyn-flood-zlib))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test Group 7: Adversarial PNG bombs, empty-block flood, bad CRC, trailing zlib, missing IEND
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a valid 100 MiB (104,857,600 B) zlib bomb from 100 x 1 MiB zero chunks.
+  (def- mk-100m-bomb-go ((z1m str) (k i64) (pb i64) (pc i64) (ad i64) (acc (list str))) -> str
+    (let* ((is-last (fx= k 1))
+           (ch (z/deflate-compress-chunk z1m 1 is-last pb pc))
+           (ad2 (z/adler32-update ad z1m))
+           (acc2 (cons (z/deflatechunk-bytes ch) acc)))
+      (if is-last
+        (cat (cat (bytes-byte 120) (bytes-byte 1)) (cat (bytes-concat (reverse acc2)) (u32be ad2)))
+        (mk-100m-bomb-go z1m (fx- k 1) (z/deflatechunk-pending-bits ch) (z/deflatechunk-pending-cnt ch) ad2 acc2))))
+
+  ;; Tests PNG 100 MiB zlib bomb, empty-dynamic-block flood, bad CRC, trailing zlib bytes, missing IEND, and extract scratch cap.
+  (def test-adversarial-png ((base-png str) (errs (list str))) -> (list str)
+    (let* ((lim (mm/meta-default-limits))
+           (iccp-hdr (cat "ICC" (cat (bytes-byte 0) (bytes-byte 0))))
+           ;; True 100 MiB (104,857,600 B) zlib bomb vs 4 MiB default max-icc-bytes cap
+           (z-100m (mk-100m-bomb-go (rep-byte 0 1048576) 100 0 0 1 nil))
+           (p-bomb (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr z-100m))))
+           (e1 (chk (match (mm/media-extract-meta p-bomb lim)
+                      ((res/Err msg) (equal msg "meta: inflated metadata exceeds limit"))
+                      ((res/Ok _) nil))
+                    "png-iccp-100m-zlib-bomb" errs))
+           ;; Empty-dynamic-block flood: 64 empty dynamic blocks pass; 66 fail with inflate work budget exceeded
+           (p-dyn64 (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr (mk-empty-dyn-flood-zlib 64)))))
+           (p-flood (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr (mk-empty-dyn-flood-zlib 66)))))
+           (e2 (chk (and (match (mm/media-extract-meta p-dyn64 lim)
+                           ((res/Ok m) (equal (mm/mediameta-icc m) ""))
+                           ((res/Err _) nil))
+                         (match (mm/media-extract-meta p-flood lim)
+                           ((res/Err msg) (equal msg "meta: inflate work budget exceeded"))
+                           ((res/Ok _) nil)))
+                    "png-iccp-empty-dyn-flood" e1))
+           ;; Bad CRC on iCCP, eXIf, iTXt
+           (z-small (z/zlib-compress-level (mk-icc 128 "RGB " 9) 1))
+           (p-bad-crc1 (png-insert-after-ihdr base-png (mk-png-chunk-bad-crc "iCCP" (cat iccp-hdr z-small))))
+           (p-bad-crc2 (png-insert-after-ihdr base-png (mk-png-chunk-bad-crc "eXIf" (mk-tiff-orient 1 t))))
+           (itxt-hdr (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))
+           (p-bad-crc3 (png-insert-after-ihdr base-png (mk-png-chunk-bad-crc "iTXt" (cat itxt-hdr "<x/>"))))
+           (e3 (chk (and (is-err? (mm/media-extract-meta p-bad-crc1 lim))
+                         (is-err? (mm/media-extract-meta p-bad-crc2 lim))
+                         (is-err? (mm/media-extract-meta p-bad-crc3 lim)))
+                    "png-bad-crc-reject" e2))
+           ;; Trailing bytes after valid zlib stream in iCCP
+           (p-trail (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr (cat z-small "X")))))
+           (e4 (chk (is-err? (mm/media-extract-meta p-trail lim)) "png-iccp-trailing-zlib" e3))
+           ;; Missing IEND (strip last 12 bytes)
+           (p-no-iend (sub base-png 0 (fx- (len base-png) 12)))
+           (e5 (chk (and (is-err? (mm/media-extract-meta p-no-iend lim))
+                         (is-err? (mm/media-inject-meta p-no-iend (mm/make-mediameta nil nil "<x/>") 'verbatim lim)))
+                    "png-missing-iend" e4))
+           ;; Duplicate iCCP / eXIf / XMP iTXt rejected on extract
+           (iccp-c (mk-png-chunk "iCCP" (cat iccp-hdr z-small)))
+           (exif-c (mk-png-chunk "eXIf" (mk-tiff-orient 1 t)))
+           (xmp-c (mk-png-chunk "iTXt" (cat itxt-hdr "<x/>")))
+           (e6 (chk (and (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat iccp-c iccp-c)) lim))
+                         (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat exif-c exif-c)) lim))
+                         (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat xmp-c xmp-c)) lim)))
+                    "png-duplicate-meta-reject" e5))
+           ;; Extract scratch preflight: zlen + 3*cap + 262144 exact vs 1-under
+           (p-small (png-insert-after-ihdr base-png iccp-c))
+           (cap-s 1024)
+           (zlen-s (fx- (len iccp-c) 17))
+           (wm-ext (fx+ zlen-s (fx+ (fx* 3 cap-s) 262144)))
+           (lim-ext-ok (mm/make-metalimits cap-s 1048576 1048576 67108864 67108864 wm-ext 2147483648))
+           (lim-ext-no (mm/make-metalimits cap-s 1048576 1048576 67108864 67108864 (fx- wm-ext 1) 2147483648))
+           (e7 (chk (and (not (is-err? (mm/media-extract-meta p-small lim-ext-ok)))
+                         (is-err? (mm/media-extract-meta p-small lim-ext-no)))
+                    "png-extract-scratch-exact" e6)))
+      e7))
+)

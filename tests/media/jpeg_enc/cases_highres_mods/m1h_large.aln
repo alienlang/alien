@@ -1,0 +1,84 @@
+;;; tests/media/jpeg_enc/cases_highres_mods/m1h_large.aln -- High-resolution u8 JPEG encode, frame checks, and budget fallback.
+
+(module jpeg_enc.cases_highres_mods.m1h_large
+  (export m1h-chk-48mp-encode m1h-chk-opt-budget-fallback)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_thumb :as jth)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_fast :as c)
+
+  ;; Tiles a reusable pixel block into the high-resolution input buffer.
+  (def- m1h-tile-blk! ((dst !u8-vec) (blk &u8-vec) (blen i64) (off i64) (end i64)) -> u8-vec
+    (if (fx>= off end)
+      dst
+      (let ((n (let ((r (fx- end off))) (if (fx< r blen) r blen))))
+        (m1h-tile-blk! (u8-vec-copy dst off blk 0 n) blk blen (fx+ off n) end))))
+
+  ;; Asserts valid JPEG SOI/EOI framing and SOF0 header dimensions (w, h, nc).
+  (def- m1h-chk-frame ((bs str) (w i64) (h i64) (nc i64) (tag str)) -> i64
+    (h/chk (and (fx>= (len bs) 100) (fx= (byte bs 0) 255) (fx= (byte bs 1) 216)
+              (fx= (byte bs (fx- (len bs) 2)) 255) (fx= (byte bs (fx- (len bs) 1)) 217))
+         (cat tag " SOI/EOI"))
+    (m1h-chk-sof0 bs 0 w h nc tag))
+
+  ;; Verifies 48 MP (8000x6000 = 144,000,000 B, 187,500 MCUs) RGB8 encode across fast-u8, opt-u8, and y444 u8-opts + 1/8 decode parity.
+  (def m1h-chk-48mp-encode () -> i64
+    (let* ((w 8000) (h 6000) (rb (fx* w 3))
+           (row (c/m1g-fill-stress (u8-vec-make rb 0) 0 rb w 3))
+           (buf (m1h-tile-blk! (u8-vec-make (fx* rb h) 0) row rb 0 (fx* rb h)))
+           (jf (match (je/jpeg-encode-fast-u8 buf w h 3 75) ((res/Ok s) s) ((res/Err e) (error (cat "m1h 48mp fast: " e)))))
+           (jo (match (je/jpeg-encode-u8 buf w h 3 75) ((res/Ok s) s) ((res/Err e) (error (cat "m1h 48mp opt: " e)))))
+           (j4 (match (je/jpeg-encode-u8-opts buf w h 3 (je/jpeg-enc-opts 80 'y444 nil 0 67108864))
+                 ((res/Ok s) s) ((res/Err e) (error (cat "m1h 48mp y444: " e)))))
+           (lim (img/image-limits 8192 8192 67108864 268435456))
+           (df (match (jth/jpeg-decode-scaled jf 8 lim) ((res/Ok im) im) ((res/Err e) (error (cat "m1h 48mp dec fast: " e)))))
+           (do (match (jth/jpeg-decode-scaled jo 8 lim) ((res/Ok im) im) ((res/Err e) (error (cat "m1h 48mp dec opt: " e))))))
+      (h/chk (fx< (len jo) (len jf)) "m1h 48mp opt smaller than fast")
+      (m1h-chk-frame jf w h 3 "m1h 48mp fast")
+      (m1h-chk-frame jo w h 3 "m1h 48mp opt")
+      (m1h-chk-frame j4 w h 3 "m1h 48mp y444")
+      (h/chk (and (fx= (img/image-width df) 1000) (fx= (img/image-height df) 750) (fx= (img/image-channels df) 3))
+           "m1h 48mp 1/8 dims")
+      (h/chk (equal (img/image-bytes df) (img/image-bytes do)) "m1h 48mp 1/8 opt==fast decode parity")
+      0))
+
+  ;; Verifies periodic opt-tb-budget! err=3 fallback on smooth-top (rows 0..127), high-entropy Q100 band (rows 128..511), smooth-bottom Gray8.
+  (def m1h-chk-opt-budget-fallback () -> i64
+    (let* ((w 4096) (h 6144)
+           (nblk (h/fill-rand-u8 (u8-vec-make (fx* w 8) 0) 0 (fx* w 8) 1234567))
+           (buf (m1h-tile-blk! (u8-vec-make (fx* w h) 128) nblk (fx* w 8) (fx* w 128) (fx* w 512)))
+           (jf (match (je/jpeg-encode-fast-u8 buf w h 1 100) ((res/Ok s) s) ((res/Err e) (error (cat "m1h err3 fast: " e)))))
+           (jo (match (je/jpeg-encode-u8 buf w h 1 100) ((res/Ok s) s) ((res/Err e) (error (cat "m1h err3 opt: " e)))))
+           (lim (img/image-limits 8192 8192 67108864 268435456))
+           (df (match (jth/jpeg-decode-scaled jf 8 lim) ((res/Ok im) im) ((res/Err e) (error (cat "m1h err3 dec fast: " e)))))
+           (do (match (jth/jpeg-decode-scaled jo 8 lim) ((res/Ok im) im) ((res/Err e) (error (cat "m1h err3 dec opt: " e))))))
+      (h/chk (fx< (len jo) (len jf)) "m1h err3 opt smaller than fast")
+      (m1h-chk-frame jf w h 1 "m1h err3 fast")
+      (m1h-chk-frame jo w h 1 "m1h err3 opt")
+      (h/chk (and (fx= (img/image-width df) 512) (fx= (img/image-height df) 768) (fx= (img/image-channels df) 1))
+           "m1h err3 1/8 dims")
+      (h/chk (equal (img/image-bytes df) (img/image-bytes do)) "m1h err3 1/8 opt==fast decode parity")
+      0))
+
+  ;; Scans JPEG markers to verify SOI, EOI, and SOF0 frame dimensions (w, h, ncomp) without full raster allocation.
+  (def- m1h-chk-sof0 ((bs str) (pos i64) (w i64) (h i64) (nc i64) (tag str)) -> i64
+    (let ((n (len bs)))
+      (cond
+        ((fx>= (fx+ pos 9) n) (error (cat tag ": missing SOF0 marker")))
+        ((not (fx= (byte bs pos) 255)) (error (cat tag ": expected 0xFF marker prefix")))
+        (t (let ((m (byte bs (fx+ pos 1))))
+             (cond
+               ((fx= m 192)
+                (let ((sh (fxor (fxshl (byte bs (fx+ pos 5)) 8) (byte bs (fx+ pos 6))))
+                      (sw (fxor (fxshl (byte bs (fx+ pos 7)) 8) (byte bs (fx+ pos 8))))
+                      (sc (byte bs (fx+ pos 9))))
+                  (h/chk (and (fx= sw w) (fx= sh h) (fx= sc nc))
+                       (cat tag ": SOF0 mismatch got " (str sw) "x" (str sh) " ch=" (str sc)))))
+               ((or (fx= m 216) (fx= m 217) (and (fx>= m 208) (fx<= m 215)))
+                (m1h-chk-sof0 bs (fx+ pos 2) w h nc tag))
+               (t
+                (let ((seg (fxor (fxshl (byte bs (fx+ pos 2)) 8) (byte bs (fx+ pos 3)))))
+                  (m1h-chk-sof0 bs (fx+ pos (fx+ 2 seg)) w h nc tag)))))))))
+)
