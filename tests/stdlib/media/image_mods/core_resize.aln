@@ -1,121 +1,19 @@
 ;;; Image construction and limits plus crop and exact area resize for the image suite.
+;;; The checks live in core_limits.aln and crop_resize.aln; this facade keeps the original exports.
 
 (module image_mods.core_resize
   (export test-image-core test-limits test-crop-resize test-area-exact)
-  (import result :as res)
-  (import image :as img)
-  (import image_mods.fixtures :only (ok-img is-err? is-i64-err? make-rgb copy-sub fill-det-bytes))
+  (import image_mods.core_limits :as limits)
+  (import image_mods.crop_resize :as resize)
 
-  ;; Tests Image constructors, accessors, validation rejections, and chunked multi-strip parity.
-  (def test-image-core () -> bool
-    (let* ((im (make-rgb 6 4))
-           (c0 (copy-sub (img/image-bytes im) 0 (u8-vec-make 36 0) 0 36))
-           (c1 (copy-sub (img/image-bytes im) 36 (u8-vec-make 36 0) 0 36))
-           (cim (ok-img (img/image-make-chunked 6 4 3 8 'rgb (vec c0 c1) 2) "chunked"))
-           (bad-len (is-err? (img/image-make 4 4 3 8 (u8-vec-make 10 0))))
-           (bad-dim (is-err? (img/image-make 0 4 3 8 (u8-vec-make 0 0))))
-           (bad-ch (is-err? (img/image-make 2 2 5 8 (u8-vec-make 20 0))))
-           (bad-d (is-err? (img/image-make 2 2 3 12 (u8-vec-make 12 0))))
-           (bad-cs (is-err? (img/image-make-cs 2 2 3 8 'cmyk (u8-vec-make 12 0))))
-           (bad-ck (is-err? (img/image-make-chunked 6 4 3 8 'rgb (vec c0) 2)))
-           (bad-ck-wrap (is-err? (img/image-make-chunked 288230376151711744 1 4 16 'rgba (vec (u8-vec-make 0 0)) 1)))
-           (bad-ck-rowb (is-err? (img/image-make-chunked 100000000 1 4 8 'rgba (vec (u8-vec-make 0 0)) 1)))
-           (bad-ck-tot (is-err? (img/image-make-chunked 16384 1000000 4 8 'rgba (vec (u8-vec-make 0 0)) 1)))
-           (bad-ck-nr (is-err? (img/image-make-chunked 1024 1000000 4 8 'rgba (vec (u8-vec-make 0 0)) 1000000)))
-           (ck1m (u8-vec-make 1048576 0))
-           (ok-ck-8g (not (is-err? (img/image-make-chunked 1 8589934592 1 8 'gray (vec-make 8192 ck1m) 1048576))))
-           (bad-ck-8g (is-err? (img/image-make-chunked 1 8590983168 1 8 'gray (vec-make 8193 ck1m) 1048576))))
-      (and (img/image-p im)
-           (not (img/image-chunked-p im))
-           (img/image-chunked-p cim)
-           (fx= (img/image-row-bytes im) 18)
-           (fx= (img/image-total-bytes im) 72)
-           (img/image-equal? im cim)
-           (fx= (img/image-byte-at cim 0) (img/image-byte-at im 0))
-           (fx= (img/image-byte-at cim 55) (img/image-byte-at im 55))
-           (fx= (img/image-byte-at cim 72) -1)
-           (fx= (img/image-sample-at cim 4 3 2) (img/image-sample-at im 4 3 2))
-           (fx= (img/image-sample-at im -1 0 0) -1)
-           bad-len bad-dim bad-ch bad-d bad-cs bad-ck bad-ck-wrap bad-ck-rowb bad-ck-tot bad-ck-nr ok-ck-8g bad-ck-8g)))
+  ;; Checks image constructors, accessors and chunked storage.
+  (def test-image-core () -> bool (limits/test-image-core))
 
-  ;; Tests ImageLimits defaults, clamping (including BigInt and negative), and overflow-safe dimension checks.
-  (def test-limits () -> bool
-    (let* ((d (img/image-default-limits))
-           (cl (img/image-limits -5 999999999999999999999999 -100 999999999999999999999999))
-           (sm (img/imagelimits-with-max-bytes (img/imagelimits-with-max-pixels d 100) 200))
-           (ok1 (match (img/image-check-dims 16384 16384 4 8 d) ((res/Ok b) (fx= b 1073741824)) ((res/Err _) nil)))
-           (err-w (is-i64-err? (img/image-check-dims 16385 1 1 8 d)))
-           (err-h (is-i64-err? (img/image-check-dims 1 16385 1 8 d)))
-           (err-px (is-i64-err? (img/image-check-dims 11 10 1 8 sm)))
-           (err-b (is-i64-err? (img/image-check-dims 10 10 3 8 sm)))
-           (err-16 (is-i64-err? (img/image-check-dims 16384 16384 4 16 d))))
-      (and (fx= (img/imagelimits-max-width d) 16384)
-           (fx= (img/imagelimits-max-height d) 16384)
-           (fx= (img/imagelimits-max-pixels d) 268435456)
-           (fx= (img/imagelimits-max-bytes d) 1073741824)
-           (fx= (img/imagelimits-max-width cl) 0)
-           (fx= (img/imagelimits-max-height cl) 1048576)
-           (fx= (img/imagelimits-max-pixels cl) 0)
-           (fx= (img/imagelimits-max-bytes cl) 8589934592)
-           ok1 err-w err-h err-px err-b err-16)))
+  ;; Checks ImageLimits defaults, clamping and dimension checks.
+  (def test-limits () -> bool (limits/test-limits))
 
-  ;; Tests crop, bilinear resize, area resize, and constant-image preservation.
-  (def test-crop-resize () -> bool
-    (let* ((im (make-rgb 16 12))
-           (cr (ok-img (img/image-crop im 3 2 7 5) "crop"))
-           (bad1 (is-err? (img/image-crop im -1 0 4 4)))
-           (bad2 (is-err? (img/image-crop im 10 0 7 4)))
-           (bad3 (is-err? (img/image-crop im 0 0 0 4)))
-           (flat (ok-img (img/image-make 10 8 3 8 (u8-vec-make 240 123)) "flat"))
-           (fb (ok-img (img/image-resize-bilinear flat 5 3) "flat-bilin"))
-           (fa (ok-img (img/image-resize-area flat 4 3) "flat-area"))
-           (fu (ok-img (img/image-resize-area flat 17 13) "flat-area-up"))
-           (rb (ok-img (img/image-resize-bilinear im 7 5) "bilin"))
-           (ra (ok-img (img/image-resize-area im 6 5) "area"))
-           (r16 (ok-img (img/image-resize-bilinear (ok-img (img/image-to-16bit flat) "f16") 4 4) "b16"))
-           (bad-lim (is-err? (img/image-resize-bilinear-opts im 100 100 (img/image-limits 50 50 1000 10000)))))
-      (and (fx= (img/image-width cr) 7)
-           (fx= (img/image-height cr) 5)
-           (fx= (img/image-sample-at cr 0 0 0) (img/image-sample-at im 3 2 0))
-           (fx= (img/image-sample-at cr 6 4 2) (img/image-sample-at im 9 6 2))
-           (fx= (img/image-sample-at fb 2 1 1) 123)
-           (fx= (img/image-sample-at fa 2 1 2) 123)
-           (fx= (img/image-sample-at fu 11 9 0) 123)
-           (fx= (img/image-sample-at r16 2 2 0) (fx* 123 257))
-           (fx= (img/image-width rb) 7)
-           (fx= (img/image-height ra) 5)
-           bad1 bad2 bad3 bad-lim)))
+  ;; Checks crop bounds and bilinear and area resize.
+  (def test-crop-resize () -> bool (resize/test-crop-resize))
 
-  ;; Sets one byte per sample across the chosen test span.
-  (def- fill-sample-bytes ((v !u8-vec) (i i64) (end i64) (step i64) (value i64)) -> u8-vec
-    (if (fx>= i end) v (fill-sample-bytes (u8-vec-set v i value) (fx+ i step) end step value)))
-
-  ;; Tests that area resize rounds the exact area average once. A horizontal pass held at 8 fractional bits
-  ;; turned 511 ones among 1024 pixels into exactly one half, and the final rounding then pushed it to 1.
-  (def test-area-exact () -> bool
-    (let* ((ones (lambda ((k i64)) -> img/Image
-                   (ok-img (img/image-resize-area
-                             (ok-img (img/image-make 1024 1 1 8
-                                                     (fill-sample-bytes (u8-vec-make 1024 0) 0 k 1 1)) "ones") 1 1)
-                           "ones-area")))
-           (row16 (ok-img (img/image-make 1024 1 1 16
-                                           (fill-sample-bytes (u8-vec-make 2048 255) 1 1026 2 254)) "area-16"))
-           (r16 (ok-img (img/image-resize-area row16 1 1) "area-16-r"))
-           (det (ok-img (img/image-make 10 29 3 8 (fill-det-bytes (u8-vec-make 870 0) 0 870)) "area-det"))
-           (r (ok-img (img/image-resize-area det 31 17) "area-det-r"))
-           (id (ok-img (img/image-resize-area det 10 29) "area-id")))
-      (and (fx= (img/image-sample-at (ones 511) 0 0 0) 0)
-           (fx= (img/image-sample-at (ones 512) 0 0 0) 1)
-           (fx= (img/image-sample-at (ones 513) 0 0 0) 1)
-           ;; 513 samples of 65534 and 511 of 65535 average to 65534 + 511/1024.
-           (fx= (img/image-sample-at r16 0 0 0) 65534)
-           ;; Exact rational box-filter values for this pattern, including samples a quantized pass missed by one.
-           (fx= (img/image-sample-at r 15 0 2) 117)
-           (fx= (img/image-sample-at r 3 6 1) 75)
-           (fx= (img/image-sample-at r 9 6 2) 107)
-           (fx= (img/image-sample-at r 15 6 0) 156)
-           (fx= (img/image-sample-at r 15 13 2) 119)
-           (fx= (img/image-sample-at r 0 0 0) 55)
-           (fx= (img/image-sample-at r 30 16 2) 163)
-           (img/image-equal? det id))))
-)
+  ;; Checks that area resize rounds the exact average once.
+  (def test-area-exact () -> bool (resize/test-area-exact)))

@@ -1,0 +1,30 @@
+;;; tests/stdlib/media/png/decode_val_mods/encode_roundtrips.aln -- encoder and decoder round trips across channel counts, depths and filter modes.
+
+(module png.decode_val_mods.encode_roundtrips
+  (export test-encode-roundtrips)
+  (import image :as img)
+  (import png :as png)
+  (import png.common :only (fill-pat ok-dec ok-img ok-str))
+
+  ;; Tests encoder + decoder round-trips across gray/GA/RGB/RGBA (8-bit and 16-bit) and all 6 filter modes.
+  (def test-encode-roundtrips () -> bool
+    (let* ((g8 (ok-img (img/image-make 17 13 1 8 (fill-pat (u8-vec-make 221 0) 0 221)) "g8"))
+           (ga8 (ok-img (img/image-make 11 9 2 8 (fill-pat (u8-vec-make 198 0) 0 198)) "ga8"))
+           (rgb8 (ok-img (img/image-make 19 15 3 8 (fill-pat (u8-vec-make 855 0) 0 855)) "rgb8"))
+           (rgba8 (ok-img (img/image-make 13 11 4 8 (fill-pat (u8-vec-make 572 0) 0 572)) "rgba8"))
+           (rgb16 (ok-img (img/image-to-16bit rgb8) "rgb16"))
+           (rgba16 (ok-img (img/image-to-16bit rgba8) "rgba16"))
+           (rt (lambda ((im img/Image) (lv i64) (fm sym)) -> bool
+                 (let* ((raw (ok-str (png/png-encode-opts im lv fm) "enc"))
+                        (dec (ok-dec (png/png-decode raw) "dec")))
+                   (img/image-equal? im (png/pngdecoded-image dec))))))
+      (and (funcall rt g8 6 'adaptive)
+           (funcall rt ga8 6 'adaptive)
+           (funcall rt rgb8 0 'none)
+           (funcall rt rgb8 1 'sub)
+           (funcall rt rgb8 6 'up)
+           (funcall rt rgb8 6 'avg)
+           (funcall rt rgb8 9 'paeth)
+           (funcall rt rgba8 6 'adaptive)
+           (funcall rt rgb16 6 'paeth)
+           (funcall rt rgba16 6 'adaptive)))))
