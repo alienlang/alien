@@ -1,0 +1,200 @@
+;;; Launches the grouped GEMM of ext/ml/rt_cuda_sm90a_wgmma.h with N = 65 and an output address that is 2 modulo 4, the raw
+;;; jagged attention kernels with bad offsets and null log-sums, and the FP8 codec and jagged product kernels.
+;;; m17_sm90a_wgmma_ffi_test.aln writes the inputs, knows the expected outputs and checks what this program stores.
+;;;
+;;; Arguments: a layout file, the inputs x, w, offsets and initial output, the output, the attention input and its three
+;;; outputs, the codec input and its output, and --mock-verify for a run on the mock driver, which stores nothing.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w36_pure_drivers.c_layout :as c)
+(import w36_pure_drivers.cuda_calls :as g)
+
+(extern-c c-create "alien_ml_ffi_gpu_create" ((backend c-str) (dev i32) (threads i32)) -> c-ptr)
+(extern-c c-destroy "alien_ml_ffi_destroy" ((s c-ptr)) -> i32)
+(extern-c c-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c c-init "c_rt_cuda_sm90a_wgmma_init" ((st c-ptr) (ws c-ptr) (err c-ptr) (n u64)) -> bool)
+(extern-c c-free-state "c_rt_cuda_sm90a_wgmma_free" ((st c-ptr) (ws c-ptr)) -> void)
+(extern-c c-gemm "c_rt_cuda_sm90a_grouped_gemm"
+  ((st c-ptr) (ws c-ptr) (in i32) (out-type i32) (bias-f32 bool) (x u64) (w u64) (offsets u64) (bias u64) (alpha u64) (out u64)
+   (groups i64) (rows i64) (kk i64) (n i64) (scale f32) (inv f32) (epilogue i32)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+
+;; Whether an error text of the runtime means that there is no CUDA here, rather than a broken one.
+(def- no-cuda? ((err str)) -> bool (and (fx>= (len err) 24) (equal (sub err 0 24) "ERR_NO_CUDA UNAVAILABLE:")))
+
+;; The bytes of file path, which must have exactly n, in a block of its own.
+(def- read-exact ((path str) (n i64)) -> int (!ffi !fs-ro)
+  (let ((s (read-file path))) (k/chk! (cat "[FAIL] unaligned probe fixture read failed: " path) (fx= (len s) n)) (k/bytes-of s)))
+
+;; Writes the n bytes at p to file path.
+(def- write-exact! ((path str) (p int) (n i64)) -> any (!ffi !fs) (write-file path (ffi-read-str p n)))
+
+;; A block of n 16-bit words v.
+(def- words16 ((n i64) (v i64)) -> int !ffi
+  (let ((p (k/buf (fx* 2 n)))) (k/times (i 0 n) (ffi-write-u16 p (fx* 2 i) v)) p))
+
+;; A block of n 32-bit words v.
+(def- words32 ((n i64) (v i64)) -> int !ffi (let ((p (k/buf (fx* 4 n)))) (k/times (i 0 n) (k/w32! p i v)) p))
+
+;; Device memory with a copy of the n bytes at p.
+(def- on-device ((s g/Gpu) (p int) (n i64)) -> int !ffi (let ((d (g/alloc! s n))) (g/upload! s d p n) d))
+
+;; Address d + 2, which must be 2 modulo 4.
+(def- off-by-2 ((what str) (d int)) -> int !ffi
+  (k/chk! (cat "[FAIL] expected " what " ptr % 4 == 2") (= (mod (+ d 2) 4) 2))
+  (+ d 2))
+
+;; Decodes 256 codes, encodes all 65,536 BF16 values and 1,031 at an odd half-word, and decodes those again, in one of the
+;; two FP8 formats. at are the places of the four results in out, and seed those of the values that the outputs start with.
+(def- run-codec! ((s g/Gpu) (m int) (fmt str) (in int) (out int) (codes int) (all int) (odd int) (at (list i64)) (seed (list i64)) (live bool))
+    -> bool !ffi
+  (let ((dec (g/function-in s m (cat "alien_fp8_dequant_" fmt "_bf16_sm_80"))) (enc (g/function-in s m (cat "alien_fp8_quant_" fmt "_bf16_sm_80")))
+        (d256 (on-device s (words16 256 4660) 512)) (q65k (on-device s (+ in (car seed)) 65536))
+        (q1031 (on-device s (+ in (nth 1 seed)) 1031)) (d1031 (on-device s (words16 1031 4660) 2062)))
+    (g/launch! s "256 codes" dec 1 256 (list (g/i64p codes) (g/i64p d256) (g/i64p 256) (g/f32p 1.5)))
+    (g/launch! s "65,536 values" enc 32 256 (list (g/i64p all) (g/i64p q65k) (g/i64p 65536) (g/f32p 1.0)))
+    (g/launch! s "1,031 unaligned values" enc 4 256 (list (g/i64p odd) (g/i64p q1031) (g/i64p 1031) (g/f32p 2.0)))
+    (g/launch! s "1,031 codes" dec 4 256 (list (g/i64p q1031) (g/i64p d1031) (g/i64p 1031) (g/f32p 0.5)))
+    (if live
+      (progn (g/sync! s) (g/download! s (+ out (nth 0 at)) d256 512) (g/download! s (+ out (nth 1 at)) q65k 65536)
+             (g/download! s (+ out (nth 2 at)) q1031 1031) (g/download! s (+ out (nth 3 at)) d1031 2062))
+      nil)
+    (k/each (d (list d1031 q1031 q65k d256)) (g/free! s d))))
+
+;; Parameters of the jagged products: x, y, offsets, output, 3 groups, sizes of 8 and the two scales.
+(def- product-args ((x int) (y int) (offsets int) (out int)) -> (list int) !ffi
+  (list (g/i64p x) (g/i64p y) (g/i64p offsets) (g/i64p out) (g/i64p 3) (g/i64p 8) (g/i64p 8) (g/i64p 8) (g/f32p 0.5) (g/f32p 1.0)))
+
+;; Runs kernel nm on x and y into an output of n bytes that starts as the block init, and stores the result at to.
+(def- run-product! ((s g/Gpu) (m int) (nm str) (x int) (y int) (offsets int) (init int) (n i64) (to int) (live bool)) -> bool !ffi
+  (let ((f (g/function-in s m nm)) (d (on-device s init n)))
+    (g/launch! s nm f 3 128 (product-args x y offsets d))
+    (if live (progn (g/sync! s) (g/download! s to d n)) nil)
+    (g/free! s d)))
+
+;; The dense products of both formats and the two jagged ones, with an empty first group.
+(def- run-products! ((s g/Gpu) (m int) (out int) (live bool)) -> bool !ffi
+  (let ((x4 (on-device s (k/dirty 64 56) 64)) (y4 (on-device s (k/dirty 192 48) 192)) (x5 (on-device s (k/dirty 64 60) 64))
+        (y5 (on-device s (k/dirty 192 56) 192)) (offsets (on-device s (k/i32s '(0 0 3 8)) 16)))
+    (run-product! s m "alien_jag_dense_bmm_e4m3_bf16_ty0_b0_none_sm_80" x4 y4 offsets (words16 64 4660) 128 (+ out 138298) live)
+    (run-product! s m "alien_jag_dense_bmm_e5m2_bf16_ty0_b0_none_sm_80" x5 y5 offsets (words16 64 4660) 128 (+ out 138426) live)
+    (run-product! s m "alien_jag_jagged_bmm_e4m3_e5m2_f32_sm_80" x4 x5 offsets (words32 192 305419896) 768 (+ out 138554) live)
+    (run-product! s m "alien_jag_jagged_bmm_e4m3_e4m3_bf16_sm_80" x4 x4 offsets (words16 192 4660) 384 (+ out 139322) live)
+    (k/each (d (list offsets y5 x5 y4 x4)) (g/free! s d))))
+
+;; The FP8 kernels of module m on the input file: both codecs, a negative count that must store nothing, and products.
+(def- run-fp8! ((s g/Gpu) (m int) (in-path str) (out-path str) (live bool)) -> bool (!ffi !fs !fs-ro)
+  (k/scope
+    (let* ((in (read-exact in-path 266526)) (out (k/zbuf 139706)) (codes (on-device s in 256)) (all (on-device s (+ in 256) 131072))
+           (guard (on-device s (k/dirty 16 42) 16)) (raw (on-device s (+ in 131328) 2064)) (odd (off-by-2 "codec" raw)))
+      (run-codec! s m "e4m3" in out codes all odd '(0 1024 132096 134158) '(133392 264464) live)
+      (run-codec! s m "e5m2" in out codes all odd '(512 66560 133127 136220) '(198928 265495) live)
+      (g/launch! s "a negative count" (g/function-in s m "alien_fp8_quant_e4m3_bf16_sm_80") 1 256
+        (list (g/i64p odd) (g/i64p guard) (g/i64p -5) (g/f32p 1.0)))
+      (run-products! s m out live)
+      (if live (progn (g/sync! s) (g/download! s (+ out 138282) guard 16) (write-exact! out-path out 139706)) nil)
+      (k/each (d (list raw guard all codes)) (g/free! s d)))))
+
+;; The tail that all attention kernels share: threads, heads and scale.
+(def- attention-shape ((toks i64) (hq i64) (hk i64)) -> (list int) !ffi
+  (list (g/i64p toks) (g/i64p toks) (g/i64p hq) (g/i64p hk) (g/f32p 0.125)))
+
+;; Forward attention without log-sums. inputs are the addresses of q, k, v and both offset lists.
+(def- run-forward! ((s g/Gpu) (m int) (what str) (gx i64) (inputs (list int)) (o int) (groups i64) (shape (list int))) -> bool !ffi
+  (g/launch! s what (g/function-in s m "alien_jag_attn_fwd_bf16_bf16_d64_sm_80") gx 128
+    (append inputs (append (list (g/i64p o) (g/i64p 0) (g/i64p groups)) (append shape (list (g/f32p 1.0) (g/i32p 1)))))))
+
+;; The parameters for the addresses ds.
+(def- addresses ((ds (list int))) -> (list int) !ffi (if (null ds) nil (cons (g/i64p (car ds)) (addresses (cdr ds)))))
+
+;; Backward attention for q, and for k and v, without log-sums and deltas. inputs are the addresses of q, k, v, the
+;; forward output, two null pointers and both offset lists.
+(def- run-backward! ((s g/Gpu) (m int) (inputs (list int)) (dq int) (dk int) (dv int)) -> bool !ffi
+  (let ((drop (f64/ 1.0 32.0)))
+    (g/launch! s "backward attention for q" (g/function-in s m "alien_jag_attn_bwd_dq_bf16_bf16_bf16_d64_sm_80") 4 128
+      (append (addresses inputs)
+              (append (list (g/i64p dq) (g/i64p 2)) (append (attention-shape 32 2 2) (list (g/f32p drop) (g/f32p 0.125) (g/i32p 3))))))
+    (g/launch! s "backward attention for k and v" (g/function-in s m "alien_jag_attn_bwd_dkv_bf16_bf16_bf16_d64_sm_80") 4 128
+      (append (addresses inputs)
+              (append (list (g/i64p dk) (g/i64p dv) (g/i64p 2))
+                      (append (attention-shape 32 2 2) (list (g/f32p drop) (g/f32p 0.125) (g/f32p drop) (g/i32p 3))))))))
+
+;; Attention and FP8 kernels of the module that the header holds: offsets out of range on a query and an output that are
+;; 2 modulo 4, both backward kernels, and 5 heads on 2, which must store nothing. paths are the attention input, its
+;; three outputs, and the codec input and output. Outputs start as 7.0 guard words around quiet NaNs, as NaNs, and as 3.0.
+(def- run-attention! ((s g/Gpu) (paths (list str)) (live bool)) -> bool (!ffi !fs !fs-ro)
+  (k/scope
+    (let* ((in (read-exact (car paths) 10240)) (fwd (words16 4098 32704)) (bwd (words16 12288 32704)) (kept (words16 5120 16448))
+           (_g (progn (ffi-write-u16 fwd 0 16608) (ffi-write-u16 fwd 8194 16608)))
+           (m (g/load-module! s (g/own-symbol "c_RT_CUDA_JAG_BMM_ATTN_SM80_PTX")))
+           (q-raw (on-device s in 8194)) (kk (on-device s in 8192)) (v (on-device s in 8192)) (o-raw (on-device s fwd 8196))
+           (bad (on-device s (k/i32s '(-5 16 10 999)) 16)) (offsets (on-device s (k/i32s '(0 13 32)) 12))
+           (dq (on-device s bwd 8192)) (dk (on-device s (+ bwd 8192) 8192)) (dv (on-device s (+ bwd 16384) 8192))
+           (q5 (on-device s in 10240)) (k2 (on-device s in 4096)) (one-seq (on-device s (k/i32s '(0 16)) 8)) (shape (on-device s kept 10240))
+           (q (off-by-2 "query" q-raw)) (o (off-by-2 "attention output" o-raw)))
+      (run-forward! s m "forward attention" 6 (addresses (list q kk v bad bad)) o 3 (attention-shape 32 2 2))
+      (run-backward! s m (list q kk v o 0 0 offsets offsets) dq dk dv)
+      (run-forward! s m "attention with 5 heads on 2" 5 (addresses (list q5 k2 k2 one-seq one-seq)) shape 1 (attention-shape 16 5 2))
+      (run-fp8! s m (nth 4 paths) (nth 5 paths) live)
+      (if live
+        (progn
+          (g/sync! s) (g/download! s fwd o-raw 8196) (g/download! s bwd dq 8192) (g/download! s (+ bwd 8192) dk 8192)
+          (g/download! s (+ bwd 16384) dv 8192) (g/download! s kept shape 10240)
+          (write-exact! (nth 1 paths) fwd 8196) (write-exact! (nth 2 paths) bwd 24576) (write-exact! (nth 3 paths) kept 10240))
+        nil)
+      (k/each (d (list shape one-seq k2 q5 dv dk dq offsets bad o-raw v kk q-raw)) (g/free! s d))
+      (g/unload! s m))))
+
+;; The grouped GEMM of two groups, 32 rows, K = 12 and N = 65 into an unaligned output. The WGMMA kernel cannot take that
+;; address, so the fallback must run, exactly once.
+(def- run-gemm! ((l (map str (pair i64 i64))) (s g/Gpu) (ws int) (x int) (w int) (offsets int) (out int)) -> bool !ffi
+  (let* ((st (g/Gpu-st s)) (fb (c/get-field l st "RtState.cu.legacy_gg_fb_launches"))
+         (tma (c/get-field l st "RtState.cu.legacy_gg_tma_launches")) (bf16 (c/const l "RT_SM90_DT_BF16")))
+    (k/chk! "[FAIL] unaligned ggemm launch failed"
+      (fx= (c-gemm st ws bf16 bf16 nil x w offsets 0 0 (off-by-2 "out" out) 2 32 12 65 1.0 1.0 (c/const l "RT_SM90_EP_NONE"))
+           (c/const l "CUDA_SUCCESS")))
+    (k/chk! "[FAIL] expected fallback launch"
+      (and (= (c/get-field l st "RtState.cu.legacy_gg_fb_launches") (+ fb 1)) (= (c/get-field l st "RtState.cu.legacy_gg_tma_launches") tma)))))
+
+;; All launches on the open session s. av are the arguments of the program.
+(def- run-session! ((l (map str (pair i64 i64))) (s g/Gpu) (av (list str)) (live bool)) -> bool (!ffi !fs !fs-ro)
+  (let* ((ws (c/new l "RtSm90WgmmaState")) (err (k/zbuf 256)) (hx (read-exact (nth 2 av) 768)) (hw (read-exact (nth 3 av) 3120))
+         (ho (read-exact (nth 4 av) 12)) (hout (read-exact (nth 5 av) 4164)) (ready (c-init (g/Gpu-st s) ws err 256)))
+    (k/chk! (cat "[FAIL] wgmma_init: " (k/cstr-at err 256)) ready)
+    (let ((x (on-device s hx 768)) (w (on-device s hw 3120)) (offsets (on-device s ho 12)) (out (on-device s hout 4164)))
+      (run-gemm! l s ws x w offsets out)
+      (run-attention! s (cdr (cdr (cdr (cdr (cdr (cdr (cdr av))))))) live)
+      (if live (progn (g/sync! s) (g/download! s hout out 4164) (write-exact! (nth 6 av) hout 4164)) nil)
+      (k/each (d (list out offsets w x)) (g/free! s d))
+      (c-free-state (g/Gpu-st s) ws)
+      t)))
+
+;; Asks the runtime for a CUDA session. True when there is one. False without CUDA, unless the mock must work.
+(def- cuda-here? ((mock bool)) -> bool (!ffi !io)
+  (let ((s (c-create "cuda" 0 1)))
+    (if (= s 0)
+      (let* ((p (c-last-error)) (err (if (= p 0) "(null)" (k/cstr-at p 1024))))
+        (k/chk! (cat "[FAIL] unaligned probe CUDA init failed (not unavailable): " err) (and (not mock) (no-cuda? err)))
+        nil)
+      (k/chk! "session ended" (fx= (c-destroy s) 0)))))
+
+;; The driver library: the mock that the environment names, or the one of the system.
+(def- library-path ((mock bool)) -> str !ffi
+  (if mock (let ((p (c-getenv "ALIEN_ML_CUDA_LIB"))) (if (= p 0) "" (k/cstr-at p 4096))) "libcuda.so.1"))
+
+;; Checks the arguments, then runs on the mock driver or on a GPU. Prints the line that the suite expects.
+(def main () -> i64 (!io !ffi !fs !fs-ro)
+  (let* ((av (sys-argv)) (mock (and (fx> (len av) 13) (equal (nth 13 av) "--mock-verify"))))
+    (k/chk! "is_err_no_cuda self-check"
+      (and (no-cuda? "ERR_NO_CUDA UNAVAILABLE: missing") (not (no-cuda? "ERR_CUDA_INIT_FAIL: /tmp/ERR_NO_CUDA/libcuda.so.1"))))
+    (k/chk! "usage: odd_n_driver <layout> <x> <w> <off> <init> <out> <ja_in> <ja_fwd> <ja_bwd> <ja_gqa> <fp8_in> <fp8_out> [--mock-verify]"
+      (fx>= (len av) 13))
+    (if (not (cuda-here? mock)) (print "[SKIP] live GPU unaligned BF16 grouped-GEMM probe: CUDA unavailable")
+      (let ((l (c/load (nth 1 av))))
+        (k/scope
+          (let ((s (g/open-gpu! l (library-path mock))))
+            (run-session! l s av (not mock))
+            (g/close-gpu! s)))
+        (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+        (print (if mock "[PASS] mock 2B-aligned (ptr%4==2) odd-N=65 BF16 grouped-GEMM + raw jagged-attn guards" "LIVE_ODD_N_DONE 65"))))
+    0))

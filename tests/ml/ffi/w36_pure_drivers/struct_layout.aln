@@ -1,0 +1,190 @@
+;;; Offsets and sizes of C struct members, and the values of enumerators, read from the DWARF text that readelf or
+;;; llvm-dwarfdump prints for an object file. Nothing here knows an offset by heart.
+;;;
+;;; A query is one of
+;;;   "Type.member.member"   the member's offset in Type and its size
+;;;   "sizeof Type"          the size of Type
+;;;   "NAME"                 the value of an enumerator
+;;; and its answer is a line "query|value|size".
+
+(module w36_pure_drivers.struct_layout
+  (import str :as s)
+  (export layout-lines macro-lines)
+
+  ;; One debugging entry. Attributes that it lacks are "".
+  (struct Die (id int) (tag str) (name str) (type str) (bytes str) (at str) (value str))
+
+  ;; Everything a query needs: entries by id, members by the id of their struct, type names, and enumerators.
+  (struct Dump (dies (map int Die)) (members (map int (list Die))) (types (map str int)) (enums (map str str)))
+
+  ;; The value of digit c in a base up to 16, or -1.
+  (def- digit ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          (t -1)))
+
+  ;; The number that the digits of t from i on spell.
+  (def- digits ((t0 str) (i i64) (base i64) (acc int)) -> int
+    (if (fx>= i (len t0)) acc
+      (let ((d (digit (byte t0 i))))
+        (if (or (fx< d 0) (fx>= d base)) (error (cat "struct_layout: not a number: " t0))
+          (digits t0 (fx+ i 1) base (+ (* acc base) d))))))
+
+  ;; The hexadecimal number t0, with or without 0x.
+  (def- hex ((t0 str)) -> int
+    (cond ((equal t0 "") (error "struct_layout: empty number"))
+          ((s/starts-with t0 "0x") (digits t0 2 16 0))
+          (t (digits t0 0 16 0))))
+
+  ;; The number t0 in C notation, without a suffix.
+  (def- number ((t0 str)) -> int
+    (cond ((equal t0 "") (error "struct_layout: a size or offset is missing"))
+          ((s/starts-with t0 "-") (- 0 (number (sub t0 1 (len t0)))))
+          ((s/starts-with t0 "0x") (digits t0 2 16 0))
+          (t (digits t0 0 10 0))))
+
+  ;; Text t0 without the punctuation that both tools put around a value.
+  (def- bare ((t0 str)) -> str
+    (let ((n (len t0)))
+      (cond ((fx= n 0) t0)
+            ((s/contains "(<\"" (sub t0 0 1)) (bare (sub t0 1 n)))
+            ((s/contains ")>\"" (sub t0 (fx- n 1) n)) (bare (sub t0 0 (fx- n 1))))
+            (t t0))))
+
+  ;; The value of the attribute that starts at byte i of line. readelf puts it last, after its form. llvm-dwarfdump
+  ;; puts it first inside its parentheses.
+  (def- attr-value ((line str) (i i64)) -> str
+    (let ((words (s/split-ws (sub line i (len line)))))
+      (cond ((null (cdr words)) "")
+            ((s/starts-with (s/trim line) "<") (bare (car (reverse words))))
+            (t (bare (car (cdr words)))))))
+
+  ;; The id that the type attribute at byte i of line refers to. A tool may print the name of the type after it.
+  (def- type-ref ((line str) (i i64)) -> str
+    (let ((x (string-find line "0x" (string-find line "DW_AT_type" i))))
+      (if (fx< x 0) "" (bare (car (s/split-str (car (s/split-ws (sub line x (len line)))) ">"))))))
+
+  ;; Die d with the attribute on line, if it is one that a query uses.
+  (def- with-attr ((d Die) (line str)) -> Die
+    (let* ((i (string-find line "DW_AT_" 0)) (key (if (fx< i 0) "" (car (s/split-str (car (s/split-ws (sub line i (len line)))) ":")))))
+      (cond
+        ((equal key "DW_AT_name") (make-Die (Die-id d) (Die-tag d) (attr-value line i) (Die-type d) (Die-bytes d) (Die-at d) (Die-value d)))
+        ((equal key "DW_AT_type") (make-Die (Die-id d) (Die-tag d) (Die-name d) (type-ref line i) (Die-bytes d) (Die-at d) (Die-value d)))
+        ((equal key "DW_AT_byte_size") (make-Die (Die-id d) (Die-tag d) (Die-name d) (Die-type d) (attr-value line i) (Die-at d) (Die-value d)))
+        ((equal key "DW_AT_data_member_location")
+         (make-Die (Die-id d) (Die-tag d) (Die-name d) (Die-type d) (Die-bytes d) (attr-value line i) (Die-value d)))
+        ((equal key "DW_AT_const_value")
+         (make-Die (Die-id d) (Die-tag d) (Die-name d) (Die-type d) (Die-bytes d) (Die-at d) (attr-value line i)))
+        (t d))))
+
+  ;; The word that starts at byte i of line.
+  (def- word-at ((line str) (i i64)) -> str (bare (car (s/split-ws (sub line i (len line))))))
+
+  ;; Depth and Die that a line opens, or nil for any other line.
+  (def- opened ((line str)) -> any
+    (let ((g (string-find line "DW_TAG_" 0)) (x (s/trim line)))
+      (cond
+        ((fx< g 0) nil)
+        ((s/starts-with x "<")
+         (let* ((a (string-find x "><" 0)) (b (string-find x ">:" (fx+ a 2))))
+           (cons (number (sub x 1 a)) (make-Die (hex (sub x (fx+ a 2) b)) (word-at line g) "" "" "" "" ""))))
+        (t (cons g (make-Die (hex (sub x 0 (string-find x ":" 0))) (word-at line g) "" "" "" "" ""))))))
+
+  ;; Open entries around a new one at depth k.
+  (def- around ((stack (list any)) (k int)) -> (list any)
+    (if (or (null stack) (< (car (car stack)) k)) stack (around (cdr stack) k)))
+
+  ;; Dump m with the finished Die d, whose parent has the id up.
+  (def- filed ((m Dump) (d Die) (up int)) -> Dump
+    (let ((tag (Die-tag d)) (dies (put (Dump-dies m) (Die-id d) d)))
+      (cond
+        ((equal tag "DW_TAG_member")
+         (make-Dump dies (put (Dump-members m) up (cons d (get-or (Dump-members m) up nil))) (Dump-types m) (Dump-enums m)))
+        ((equal tag "DW_TAG_enumerator")
+         (make-Dump dies (Dump-members m) (Dump-types m) (put (Dump-enums m) (Die-name d) (Die-value d))))
+        ((equal tag "DW_TAG_typedef")
+         (make-Dump dies (Dump-members m) (put (Dump-types m) (Die-name d) (Die-id d)) (Dump-enums m)))
+        (t (make-Dump dies (Dump-members m) (Dump-types m) (Dump-enums m))))))
+
+  ;; Reads the attribute lines after an opening line. Returns the Die and the lines that follow.
+  (def- finished ((d Die) (lines (list str))) -> (pair Die (list str))
+    (if (or (null lines) (fx< (string-find (car lines) "DW_AT_" 0) 0)) (cons d lines)
+      (finished (with-attr d (car lines)) (cdr lines))))
+
+  ;; Reads all entries. stack holds (depth . id) of the open ones.
+  (def- read-dies ((lines (list str)) (stack (list any)) (m Dump)) -> Dump
+    (if (null lines) m
+      (let ((o (opened (car lines))))
+        (if (null o) (read-dies (cdr lines) stack m)
+          (let* ((up (around stack (car o))) (r (finished (cdr o) (cdr lines))) (d (car r)))
+            (read-dies (cdr r) (cons (cons (car o) (Die-id d)) up) (filed m d (if (null up) -1 (cdr (car up))))))))))
+
+  ;; The Die that a type attribute names.
+  (def- type-die ((m Dump) (ref str)) -> Die
+    (let ((d (get-or (Dump-dies m) (hex ref) nil))) (if (null d) (error (cat "struct_layout: no type " ref)) d)))
+
+  ;; The type behind typedefs and qualifiers.
+  (def- plain ((m Dump) (d Die)) -> Die
+    (if (member (Die-tag d) (list "DW_TAG_typedef" "DW_TAG_const_type" "DW_TAG_volatile_type")) (plain m (type-die m (Die-type d))) d))
+
+  ;; Bytes of a value of type d. An array has no size of its own here, and gives 0.
+  (def- bytes-of ((m Dump) (d Die)) -> int
+    (let ((p (plain m d)))
+      (cond ((not (equal (Die-bytes p) "")) (number (Die-bytes p)))
+            ((equal (Die-tag p) "DW_TAG_pointer_type") 8)
+            (t 0))))
+
+  ;; The member called nm among ds.
+  (def- named ((ds (list Die)) (nm str) (query str)) -> Die
+    (cond ((null ds) (error (cat "struct_layout: no member " nm " for " query)))
+          ((equal (Die-name (car ds)) nm) (car ds))
+          (t (named (cdr ds) nm query))))
+
+  ;; Follows the member names path from struct d at offset at.
+  (def- walk ((m Dump) (d Die) (path (list str)) (at int) (query str)) -> str
+    (if (null path) (cat query "|" (str at) "|" (str (bytes-of m d)))
+      (let ((f (named (get-or (Dump-members m) (Die-id (plain m d)) nil) (car path) query)))
+        (walk m (type-die m (Die-type f)) (cdr path) (+ at (number (Die-at f))) query))))
+
+  ;; The typedef nm.
+  (def- typedef ((m Dump) (nm str)) -> Die
+    (let ((id (get-or (Dump-types m) nm nil)))
+      (if (null id) (error (cat "struct_layout: no type " nm)) (get (Dump-dies m) id))))
+
+  ;; The answer to one query.
+  (def- answer ((m Dump) (query str)) -> str
+    (cond
+      ((s/starts-with query "sizeof ") (cat query "|" (str (bytes-of m (typedef m (sub query 7 (len query))))) "|0"))
+      ((s/contains query ".") (let ((p (s/split-str query "."))) (walk m (typedef m (car p)) (cdr p) 0 query)))
+      (t (let ((v (get-or (Dump-enums m) query nil)))
+           (if (null v) (error (cat "struct_layout: no enumerator " query)) (cat query "|" (str (number v)) "|0"))))))
+
+  ;; Answers each of the queries from the text dump.
+  (def layout-lines ((dump str) (queries (list str))) -> (list str)
+    (let ((m (read-dies (s/split-lines dump) nil (make-Dump (map) (map) (map) (map)))))
+      (listed m queries)))
+
+  ;; The answers in order.
+  (def- listed ((m Dump) (queries (list str))) -> (list str)
+    (if (null queries) nil (cons (answer m (car queries)) (listed m (cdr queries)))))
+
+  ;; Text t0 without casts, parentheses and the suffix of an unsigned literal: "((CUresult)-1)" gives "-1".
+  (def- literal ((t0 str)) -> str
+    (let* ((p (s/split-str t0 ")")) (v (last-word p)) (w (if (s/starts-with v "(") (bare v) v)))
+      (if (or (s/ends-with w "u") (s/ends-with w "U")) (sub w 0 (fx- (len w) 1)) w)))
+
+  ;; The last of ws that is not empty.
+  (def- last-word ((ws (list str))) -> str
+    (let ((r (reverse ws))) (cond ((null r) "") ((equal (s/trim (car r)) "") (last-word (reverse (cdr r)))) (t (s/trim (car r))))))
+
+  ;; Finds "#define nm value" in lines.
+  (def- macro-text ((lines (list str)) (nm str)) -> str
+    (cond ((null lines) (error (cat "struct_layout: no macro " nm)))
+          ((s/starts-with (car lines) (cat "#define " nm " ")) (sub (car lines) (fx+ (len nm) 9) (len (car lines))))
+          (t (macro-text (cdr lines) nm))))
+
+  ;; Lines "name|value|0" for integer macros, from the text of cc -dM -E.
+  (def macro-lines ((defines (list str)) (names (list str))) -> (list str)
+    (if (null names) nil
+      (cons (cat (car names) "|" (str (number (literal (macro-text defines (car names))))) "|0") (macro-lines defines (cdr names))))))

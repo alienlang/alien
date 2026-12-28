@@ -1,0 +1,48 @@
+;;; Checks rt_bf16_fenv_rm of ext/ml/rt_cpu_bf16.h where the two floating-point units of x86-64 disagree. The x87 unit
+;;; keeps rounding to nearest, which is what fegetround reports, while SSE takes each of its four modes in turn. The header
+;;; must report the mode of SSE, since the planner that relies on it mirrors double sums. m18_w9a_cpu_bf16_fs_test.aln
+;;; builds this driver with the header object of driver_build.aln, on x86-64 Linux only.
+;;;
+;;; Arguments: a layout file for fenv_t, and "guard" for guard bytes behind the output blocks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w36_pure_drivers.bf16_leaves :as b)
+(import w36_pure_drivers.c_layout :as c)
+
+(extern-c c-getenv "fegetenv" ((env c-ptr)) -> i32)
+(extern-c c-setenv "fesetenv" ((env c-ptr)) -> i32)
+(extern-c c-getround "fegetround" () -> i32)
+(extern-c c-mode "c_rt_bf16_fenv_rm" () -> i64)
+
+;; The unsigned word v with the two bits from bit s on replaced by rc.
+(def- with-mode ((v i64) (s i64) (rc i64)) -> i64 (fx+ (fxand v (fx- 4294967295 (fxshl 3 s))) (fxshl rc s)))
+
+;; One SSE mode: rc is its code in MXCSR and want what the header must report. env is the environment of the start.
+(def- check-mode ((l (map str (pair i64 i64))) (env int) (rc i64) (want i64)) -> bool !ffi
+  (k/scope
+    (let* ((bytes (c/const l "sizeof fenv_t")) (e (k/copy! (k/buf bytes) env bytes)) (o (b/out 88)) (sizes (k/i64s (list 604 453 1024))))
+      (c/set-field! l e "fenv_t.__control_word" (with-mode (k/low32 (c/get-field l e "fenv_t.__control_word")) 10 0))
+      (c/set-field! l e "fenv_t.__mxcsr" (with-mode (k/low32 (c/get-field l e "fenv_t.__mxcsr")) 13 rc))
+      (k/chk! "split the rounding modes" (fx= (c-setenv e) 0))
+      (k/chk! "x87 rounds to nearest" (fx= (c-getround) (c/const l "FE_TONEAREST")))
+      (let ((rm (c-mode)) (rounds (b/sums-round? want)))
+        (k/chk! "mode that the header reports" (fx= rm want))
+        (k/chk! "tie plan" (fx= (b/direct 604 453 1024 8 0 0 7 rm o 88) 1))
+        (k/chk! "tie grid" (= (k/w o 0) (if (fx= rc 0) 7 1)))
+        (if rounds (progn (k/tally! 1 (+ (k/tally 1) 1)) (k/chk! "tie grid of the reference" (= (k/w o 0) (b/ref-grid sizes 8 7)))) t)))))
+
+;; Runs the four modes and restores the environment. The last line counts checks as bf16_parity_driver.aln does.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (l (c/load (nth 1 av))))
+    (b/guard! (and (fx> (len av) 2) (equal (nth 2 av) "guard")))
+    (k/scope
+      (let ((env (k/buf (c/const l "sizeof fenv_t"))))
+        (k/chk! "read the environment" (fx= (c-getenv env) 0))
+        (check-mode l env 0 0)
+        (check-mode l env 2 1)
+        (check-mode l env 1 2)
+        (check-mode l env 3 2)
+        (k/chk! "restore the environment" (fx= (c-setenv env) 0))))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "BF16_FENV_OK checks=" (str (- (k/checks) (k/tally 1))) " reference=" (str (k/tally 1))))
+    0))

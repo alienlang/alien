@@ -1,0 +1,114 @@
+;;; Builds the pure Alien drivers in this directory, and the objects that let them call the static inline functions of the
+;;; C headers in ext/ml/ without a C file.
+;;;
+;;; The compiler reads the headers with -include and an empty source, and is told to keep static functions that nobody
+;;; calls. Its assembly text then gets a global second name, c_NAME, for each function or constant NAME that a driver uses,
+;;; since Alien reserves names that start with rt_ for its own runtime.
+;;; Every function has a section of its own. The linker drops the unused ones, and with them their undefined symbols.
+
+(module w36_pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import w36_pure_drivers.struct_layout :as sl)
+  (export must-run! host-target darwin? header-object! reached-relocations layout-file! build-leaf! build-driver! gc-flag export-flags)
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def must-run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Whether the host is macOS.
+  (def darwin? () -> bool !exec (equal (s/trim (must-run! "uname" (list "uname" "-s"))) "Darwin"))
+
+  ;; The compiler's name for the host.
+  (def host-target () -> str !exec
+    (let* ((arch (s/trim (must-run! "uname" (list "uname" "-m")))) (arm (or (equal arch "aarch64") (equal arch "arm64")))
+           (cpu (cond (arm "aarch64") ((equal arch "x86_64") "x86-64") (t (error (cat "no Alien target for " arch))))))
+      (cat cpu (if (darwin?) "-apple-darwin" "-linux"))))
+
+  ;; Linker flag that drops unused sections.
+  (def gc-flag () -> str !exec (if (darwin?) "-Wl,-dead_strip" "-Wl,--gc-sections"))
+
+  ;; Linker flags that keep the global nm and let dlsym find it in the program itself.
+  (def export-flags ((nm str)) -> (list str) !exec
+    (if (darwin?) (list (cat "-Wl,-u,_" nm)) (list (cat "-Wl,-u," nm) "-Wl,--export-dynamic")))
+
+  ;; Flags that keep unused static functions and constants, each in its own section and with the calling convention of
+  ;; the C ABI. Clang keeps them only without optimization.
+  (def- keep-flags ((cc (list str))) -> (list str) !exec
+    (append (if (s/contains (must-run! "compiler version" (append cc (list "--version"))) "clang")
+              (list "-O0" "-femit-all-decls" "-fkeep-static-consts")
+              (list "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-toplevel-reorder" "-fno-ipa-sra" "-fno-ipa-ra" "-fno-ipa-cp"))
+            (list "-ffunction-sections" "-fdata-sections")))
+
+  ;; Compiler flags that include each of the headers.
+  (def- includes ((headers (list str))) -> (list str)
+    (if (null headers) nil (cons "-include" (cons (car headers) (includes (cdr headers))))))
+
+  ;; Assembly that gives each name a global second name with c_ in front. All symbols have the prefix pre.
+  (def- globals ((names (list str)) (pre str)) -> str
+    (if (null names) ""
+      (let ((new (cat pre "c_" (car names))))
+        (cat "\t.globl " new "\n\t.set " new ", " pre (car names) "\n" (globals (cdr names) pre)))))
+
+  ;; Compiles the headers alone to obj, where each static function or constant of names is also a
+  ;; global symbol c_NAME. Returns obj.
+  (def header-object! ((cc (list str)) (flags (list str)) (headers (list str)) (names (list str)) (obj str)) -> str (!fs !fs-ro !exec)
+    (let ((asm (cat obj ".s")))
+      (must-run! (cat "compile headers for " obj)
+        (append cc (append flags (append (keep-flags cc) (append (includes headers) (list "-S" "-x" "c" "/dev/null" "-o" asm))))))
+      (write-file asm (cat (read-file asm) (globals names (if (darwin?) "_" ""))))
+      (must-run! (cat "assemble " obj) (append cc (list "-c" asm "-o" obj)))
+      obj))
+
+  ;; Linker flags that start from each of the names.
+  (def- roots ((names (list str))) -> (list str) (if (null names) nil (cons (cat "-Wl,-u,c_" (car names)) (roots (cdr names)))))
+
+  ;; Relocations of the code in obj that the functions names reach, one a line, as readelf prints them. ELF only.
+  (def reached-relocations ((cc (list str)) (readelf str) (obj str) (names (list str))) -> str !exec
+    (let ((out (cat obj ".reached.o")))
+      (must-run! (cat "drop unreached code of " obj)
+        (append cc (append (list "-r" "-nostdlib" "-Wl,--gc-sections") (append (roots names) (list obj "-o" out)))))
+      (must-run! "readelf -rW" (list readelf "-rW" out))))
+
+  ;; Command that prints the debugging entries of an object file, or nil.
+  (def- dwarf-command () -> (list str) (!fs-ro !exec)
+    (let ((re (if (darwin?) nil (sh/which "readelf"))) (dd (or (sh/which "llvm-dwarfdump") (if (darwin?) (sh/which "dwarfdump") nil))))
+      (cond ((stringp re) (list (str re) "-W" "--debug-dump=info")) ((stringp dd) (list (str dd) "--debug-info")) (t nil))))
+
+  ;; The answers to queries about the types of the headers, which come with the compiler command from.
+  (def- type-lines ((from (list str)) (tool (list str)) (queries (list str)) (obj str)) -> (list str) !exec
+    (if (null queries) nil
+      (progn
+        (must-run! "compile headers with debugging entries"
+          (append from (list "-w" "-O0" "-g" "-fno-eliminate-unused-debug-types" "-c" "-x" "c" "/dev/null" "-o" obj)))
+        (sl/layout-lines (must-run! "DWARF dump" (append tool (list obj))) queries))))
+
+  ;; Writes the answers to queries about the types of the headers and the values of macros to path, for c_layout.aln.
+  ;; False when there are queries and no tool here can read DWARF.
+  (def layout-file! ((cc (list str)) (flags (list str)) (headers (list str)) (queries (list str)) (macros (list str)) (path str)) -> bool
+      (!io !fs !fs-ro !exec)
+    (let ((tool (dwarf-command)) (from (append cc (append flags (includes headers)))))
+      (if (and (null tool) (not (null queries)))
+        (progn (print (cat "[SKIP] struct layouts: " (if (darwin?) "dwarfdump and llvm-dwarfdump" "readelf and llvm-dwarfdump") " not found")) nil)
+        (let ((defines (s/split-lines (must-run! "list macros" (append from (list "-w" "-dM" "-E" "-x" "c" "/dev/null"))))))
+          (write-file path
+            (string-join (append (type-lines from tool queries (cat path ".o")) (sl/macro-lines defines macros)) "\n"))
+          t))))
+
+  ;; Compiles the Typed Alien-S file src to obj for the host, with the machine code verified. Returns obj.
+  (def build-leaf! ((alien str) (src str) (obj str)) -> str !exec
+    (must-run! (cat "compile " src)
+      (list alien "--target" (host-target) "--allow-static-mut" "-O2" "--verify-ir" "--file" src "--out-obj" obj))
+    obj)
+
+  ;; Links driver name.aln with the objects and flags link. root is the repository. Returns the program, dir/name-tag.
+  (def build-driver! ((alien str) (cc (list str)) (root str) (dir str) (name str) (tag str) (link (list str))) -> str !exec
+    (let* ((exe (sh/path-join dir (cat name "-" tag))) (obj (cat exe ".o")) (leaves (sh/path-join root "tests/ml/runtime_leaves"))
+           (state (build-leaf! alien (sh/path-join leaves "w18_pure_drivers/driver_state.als") (cat exe ".state.o"))))
+      (must-run! (cat "compile " name)
+        (list alien "--target" (host-target) "-O2" "--verify-ir" "--lib-dir" (sh/path-join root "lib") "--lib-dir" leaves
+              "--lib-dir" (sh/path-join root "tests/ml/ffi") "--file" (sh/path-join root (cat "tests/ml/ffi/w36_pure_drivers/" name ".aln"))
+              "--out-obj" obj))
+      (must-run! (cat "link " name) (append cc (append (list obj state) (append link (list "-o" exe "-lm")))))
+      exe)))

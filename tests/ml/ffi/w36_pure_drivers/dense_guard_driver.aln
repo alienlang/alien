@@ -1,0 +1,65 @@
+;;; Checks the host guards of rt_cuda_sm90a_dense_bshd_attn_fwd in ext/ml/rt_cuda_sm90a_wgmma.h: sizes whose work count or
+;;; products would wrap, scales that are not finite, and misaligned addresses must be refused before the first tensor
+;;; map is encoded, and good sizes must get as far as that call. m17_sm90a_wgmma_ffi_test.aln builds and runs it.
+;;;
+;;; Argument: a layout file for the two state structs.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w36_pure_drivers.c_layout :as c)
+
+(extern-c c-attention "c_rt_cuda_sm90a_dense_bshd_attn_fwd"
+  ((st c-ptr) (ws c-ptr) (q u64) (key u64) (v u64) (out u64) (lse u64) (norm u64) (batch i64) (sq i64) (sk i64) (heads i64)
+   (kv-heads i64) (scale f32) (causal i32)) -> i32)
+
+;; A tensor map encoder that counts its calls in tally 0 and refuses all of them with the status in tally 1.
+(def- on-encode ((_map int) (_type i64) (_rank i64) (_addr int) (_dims int) (_strides int) (_box int) (_steps int)
+                 (_interleave i64) (_swizzle i64) (_l2 i64) (_oob i64)) -> i64 !ffi
+  (k/tally! 0 (+ (k/tally 0) 1))
+  (k/signed32 (k/tally 1)))
+
+;; Whether exactly n maps were encoded since the last question.
+(def- encoded? ((n i64)) -> bool !ffi (let ((got (k/tally 0))) (k/tally! 0 0) (= got n)))
+
+;; A session and WGMMA state that look ready on a GPU with 132 processors.
+(def- ready-state ((l (map str (pair i64 i64)))) -> int !ffi
+  (c/fill! l (c/new l "RtSm90WgmmaState")
+    (list (cons "RtSm90WgmmaState.initialized" 1) (cons "RtSm90WgmmaState.has_sm90a" 1) (cons "RtSm90WgmmaState.num_sms" 132)
+          (cons "RtSm90WgmmaState.fn_tmap_encode"
+                (ffi-callback on-encode ((a c-ptr) (b i32) (d u32) (e c-ptr) (f c-ptr) (g c-ptr) (h c-ptr) (i c-ptr) (j i32) (m i32) (n i32) (o i32)) -> i32)))))
+
+;; Whether the function takes the state pair s, addresses o, l and n and the sizes, and returns the status in tally 2,
+;; which it has for a request that it does not take.
+(def- refused! ((s (pair int int)) (what str) (o int) (l int) (n int) (b int) (sq int) (sk int) (h int) (hk int) (scale f64)) -> bool !ffi
+  (k/chk! what (= (c-attention (car s) (cdr s) 65536 131072 196608 o l n b sq sk h hk scale 0) (k/tally 2))))
+
+;; Runs the guards on the state pair s.
+(def- check-guards ((s (pair int int))) -> bool !ffi
+  (let ((o 262144) (l 327680) (n 393216) (scale 0.08838835))
+    (refused! s "1024 by 2097152 queries" o l n 1024 2097152 128 256 1 scale)
+    (k/chk! "no map for wrapped work" (encoded? 0))
+    (refused! s "2^31 - 1 queries" o l n 1 2147483647 128 256 256 scale)
+    (refused! s "2 by 2^30 - 1 queries" o l n 2 1073741823 128 128 128 scale)
+    (k/chk! "no map for sizes at 2^31" (encoded? 0))
+    (refused! s "largest query count, by the encoder" o l n 1 2147483520 128 128 128 scale)
+    (k/chk! "a map for the largest query count" (encoded? 1))
+    (refused! s "2^31 queries" o l n 1 2147483648 128 1 1 scale)
+    (refused! s "2^31 keys" o l n 1 128 2147483648 1 1 scale)
+    (refused! s "10^10 by 10^10 queries" o l n 10000000000 10000000000 128 1 1 scale)
+    (refused! s "NaN scale" o l n 1 128 128 8 1 (k/nan))
+    (refused! s "infinite scale" o l n 1 128 128 8 1 (k/inf))
+    (refused! s "odd output address" (+ o 1) l n 1 128 128 8 1 scale)
+    (refused! s "misaligned log-sum address" o (+ l 2) n 1 128 128 8 1 scale)
+    (refused! s "misaligned norm address" o l (+ n 4) 1 128 128 8 1 scale)
+    (k/chk! "no map for bad scales and addresses" (encoded? 0))
+    (refused! s "plain request, by the encoder" o l n 1 128 128 8 1 scale)
+    (k/chk! "a map for a plain request" (encoded? 1))))
+
+;; Runs the guards on zeroed states, and tells how many checks ran.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((l (c/load (nth 1 (sys-argv)))))
+    (k/tally! 1 (c/const l "RT_SM90_CUDA_EINVAL"))
+    (k/tally! 2 (c/const l "RT_SM90_CUDA_INELIGIBLE"))
+    (k/scope (check-guards (cons (c/new l "RtState") (ready-state l))))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "[PASS] rt_cuda_sm90a_dense_bshd_attn_fwd host guards (nwork wrap, int64 ovf, scale, align): " (str (k/checks)) " checks"))
+    0))

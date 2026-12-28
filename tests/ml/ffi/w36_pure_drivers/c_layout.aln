@@ -1,0 +1,47 @@
+;;; Reads and writes C struct members at the offsets that driver_build.aln found in the DWARF of the headers.
+
+(module w36_pure_drivers.c_layout
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export load const new get-field set-field! fill!)
+
+  ;; Reads a layout file: query to (value . size).
+  (def load ((path str)) -> (map str (pair i64 i64)) !fs-ro (rows (s/split-lines (s/trim (read-file path))) (map)))
+
+  ;; A decimal number, perhaps negative.
+  (def- decimal ((x str)) -> i64
+    (let ((v (s/parse-int-strict x))) (if (fixnump v) v (error (cat "c_layout: not a number: " x)))))
+
+  ;; Adds the lines "query|value|size" to t0.
+  (def- rows ((lines (list str)) (t0 (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (if (null lines) t0
+      (let ((f (s/split-str (car lines) "|")))
+        (rows (cdr lines) (put t0 (nth 0 f) (cons (decimal (nth 1 f)) (decimal (nth 2 f))))))))
+
+  ;; The row of a query, which must be in the file.
+  (def- row ((t0 (map str (pair i64 i64))) (q str)) -> (pair i64 i64)
+    (let ((r (get-or t0 q nil))) (if (null r) (error (cat "c_layout: no row for " q)) r)))
+
+  ;; The value of a C constant.
+  (def const ((t0 (map str (pair i64 i64))) (nm str)) -> i64 (car (row t0 nm)))
+
+  ;; A zeroed block of exactly the size of a type.
+  (def new ((t0 (map str (pair i64 i64))) (type str)) -> int !ffi (k/zbuf (car (row t0 (cat "sizeof " type)))))
+
+  ;; Member q of the struct at p. Four-byte members, such as statuses, are signed. Eight-byte ones are addresses, handles,
+  ;; sizes and counters, so they are unsigned.
+  (def get-field ((t0 (map str (pair i64 i64))) (p int) (q str)) -> int !ffi
+    (let* ((r (row t0 q)) (at (car r)) (size (cdr r)))
+      (cond ((fx= size 1) (ffi-read-u8 p at)) ((fx= size 2) (ffi-read-u16 p at)) ((fx= size 4) (ffi-read-i32 p at))
+            ((fx= size 8) (ffi-read-u64 p at)) (t (error (cat "c_layout: no number: " q))))))
+
+  ;; Stores v in member q of the struct at p.
+  (def set-field! ((t0 (map str (pair i64 i64))) (p int) (q str) (v int)) -> i64 !ffi
+    (let* ((r (row t0 q)) (at (car r)) (size (cdr r)))
+      (cond ((fx= size 1) (ffi-write-u8 p at v)) ((fx= size 2) (ffi-write-u16 p at v)) ((fx= size 4) (ffi-write-i32 p at v))
+            ((fx= size 8) (k/w! (+ p at) 0 v)) (t (error (cat "c_layout: no number: " q))))
+      0))
+
+  ;; Stores each (member . value) of vs in the struct at p.
+  (def fill! ((t0 (map str (pair i64 i64))) (p int) (vs (list (pair str int)))) -> int !ffi
+    (if (null vs) p (progn (set-field! t0 p (car (car vs)) (cdr (car vs))) (fill! t0 p (cdr vs))))))
