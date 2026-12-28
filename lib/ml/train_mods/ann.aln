@@ -1,6 +1,6 @@
 ;;; lib/ml/ann.aln -- Pure ANN index specs, bit-exact reference search, k-means, PQ, and recall metrics
 ;;;
-;;; 100% pure (--caps none). Mirrors the numeric contract of ext/ml/rt_ann_ops.h so the
+;;; 100% pure (--caps none). Mirrors the numeric contract of the runtime ANN_* verbs so the
 ;;; native IVF-Flat / IVF-PQ / flat engine can be checked bit-for-bit at small scale:
 ;;; every distance is one f32 accumulator summed over j = 0..d-1 in order (no FMA),
 ;;; emulated here with exact f64 arithmetic rounded to binary32 after each operation.

@@ -1,6 +1,6 @@
 ;;; lib/ml/cuda_kv_quant.aln -- INT8 & OCP FP8-E4M3FN quantized PagedAttention KV-cache client
 ;;;
-;;; Client wrappers for the built-in PTX 7.1 quantized PagedAttention engine (ext/ml/rt_cuda_kv_quant.h):
+;;; Client wrappers for the built-in PTX 7.1 quantized PagedAttention engine:
 ;;;   PAGED_KV_WRITE_INT8     fused dynamic per-token/per-head INT8 quantization + paged scatter
 ;;;   PAGED_KV_WRITE_FP8      fused dynamic per-token/per-head OCP FP8-E4M3FN quantization + paged scatter
 ;;;   PAGED_ATTN_DECODE_INT8  FlashDecoding split-KV decode with on-the-fly INT8 dequantization (causal / sliding-window)

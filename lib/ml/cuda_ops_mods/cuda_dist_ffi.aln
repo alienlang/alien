@@ -1,5 +1,5 @@
 ;;; lib/ml/cuda_dist_ffi.aln -- Typed in-process FFI client for generic NCCL AllToAll / AllToAllv
-;;; over libalien_ml_rt.so (ext/ml/rt_ffi_dist.h / ext/ml/rt_nccl_p2p.h).
+;;; over libalien_ml_rt.so.
 ;;;
 ;;; Kept separate from pure modules (lib/ml/dmp_shard.aln) so pure callers never pull in
 ;;; transitive (extern-c ...) forms. All calls operate on opaque runtime session and tensor handles.
@@ -16,7 +16,7 @@
           dist-nccl-alltoall! dist-nccl-alltoallv! dist-nccl-comm-wait! dist-nccl-comm-sync!)
   (import internal_util :as _iu)
 
-  ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_dist.h)
+  ;; C ABI imports from libalien_ml_rt.so
 
   (extern-c c-dist-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-dist-free "free" ((p c-ptr)) -> void)

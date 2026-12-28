@@ -1,7 +1,7 @@
 ;;; lib/ml/dyn_emb.aln -- Pure collisionless dynamic hash-table embedding config & reference
 ;;;
 ;;; 100% pure (--caps none, zero !dyn). Provides validated configuration, telemetry structs,
-;;; deterministic Philox-4x32-10 row initialization matching ext/ml/rt_dyn_emb.h bit-for-bit,
+;;; deterministic Philox-4x32-10 row initialization matching the runtime DYN_EMB engine bit-for-bit,
 ;;; and a pure functional reference supporting LRU/LFU eviction and sparse RowWiseAdagrad.
 
 (module ml.dyn_emb
@@ -37,7 +37,7 @@
     (inserts i64)
     (evictions i64))
 
-  ;; Pure functional reference model mirroring ext/ml/rt_dyn_emb.h semantics with O(log cap) eviction.
+  ;; Pure functional reference model mirroring runtime DYN_EMB semantics with O(log cap) eviction.
   (struct DynEmbRef
     (cfg DynEmbConfig)
     (weights (map i64 f32-vec))
@@ -90,7 +90,7 @@
         (bc/bits-to-bf16 (bc/bf16-to-bits fv))
         fv)))
 
-  ;; Computes one Philox-initialized lane value matching de_philox_row in rt_dyn_emb_leaves.aln bit-for-bit.
+  ;; Computes one Philox-initialized lane value matching the runtime DYN_EMB row init (de_philox_row) bit-for-bit.
   (def- init-lane-val ((rnd i64) (scale-f32 f64) (dt sym)) -> f64
     (let* ((u (ph/u32-to-uniform-f32 rnd))
            (two-u (num/f32-round (f64* 2.0 u)))
@@ -122,7 +122,7 @@
              ((v4 !f32-vec) (set-f32-if-lt v3 (fx+ col 3) dim (init-lane-val r3 scale-f32 dt))))
         (init-row-loop v4 id-lo id-hi key-pair scale-f32 dt (fx+ col 4) dim))))
 
-  ;; Deterministically initializes a row vector for signed key matching ext/ml/rt_dyn_emb.h.
+  ;; Deterministically initializes a row vector for signed key matching the runtime DYN_EMB engine.
   (def dyn-emb-init-row ((cfg DynEmbConfig) (key i64)) -> f32-vec
     (let* ((dim (dynembconfig-dim cfg))
            (dt (dynembconfig-dtype cfg))

@@ -18,7 +18,7 @@
 ;;; Decode is one CUDA Graph per engine with the 2 x layers all-reduces captured (one-/two-shot host channel or NCCL,
 ;;; chosen by the runtime from agreed state). Prefill runs eagerly in equal-length chunks with eager all-reduces.
 ;;; Opt-in tcmoe engines (q8-engine-new-tc!, Wave 7) run the expert-local MoE of batched decode (B >= 6) and of prefill
-;;; on the zero-repack tensor-core grouped W4 kernels of ext/ml/rt_cuda_moe_w4_tc.h (DSTC_MOE_GU / DSTC_MOE_DN, the
+;;; on the zero-repack tensor-core grouped W4 kernels (DSTC_MOE_GU / DSTC_MOE_DN, the
 ;;; grouped Q3 contract on the same W4T stacks); B <= 5 decode keeps the direct active-expert kernels.
 
 (module ml.qwen3_tp8

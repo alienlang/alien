@@ -15,8 +15,8 @@
 ;;;   vae    unpack + scale/shift -> conv_in -> mid (resnet, single-head attention, resnet) -> 4 up blocks
 ;;;          (GroupNorm+SiLU -> implicit-GEMM 3x3 conv, 1x1 shortcuts, nearest 2x upsample) ->
 ;;;          GroupNorm+SiLU -> conv_out fused with the RGB8 postprocess.
-;;; The whole image (prep + 4 steps + decode) is one CUDA Graph replayed with a single RPC; kernels live in
-;;; ext/ml/rt_cuda_flux.h (FX_* verbs). Conditioning tensors (T5 prompt embeds, CLIP pooled, initial noise)
+;;; The whole image (prep + 4 steps + decode) is one CUDA Graph replayed with a single RPC over the
+;;; runtime FX_* verbs. Conditioning tensors (T5 prompt embeds, CLIP pooled, initial noise)
 ;;; are loaded from a safetensors file shared with the PyTorch baseline.
 
 (module ml.flux_serve

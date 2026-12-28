@@ -8,7 +8,7 @@
 ;;;   * lw-tc-bwd-dq-ptx-for:  fuses D_row = dot(dO, O) + exact dQ via Tensor Cores, 0 atomics.
 ;;;   * lw-tc-bwd-dkv-ptx-for: exact dK & dV via Tensor Cores over Q/dO tiles, 0 atomics, A2 == A1.
 ;;; ABI contract:
-;;;   * All p_*_len slice parameters are logical element counts (numel), matching rt_plan.h KERNEL_LAUNCH.
+;;;   * All p_*_len slice parameters are logical element counts (numel), matching runtime KERNEL_LAUNCH.
 ;;;   * Input and output buffers must be non-aliasing (guaranteed by PLAN_CREATE fresh ALLOCs; required for
 ;;;     ld.global.nc non-coherent loads).
 ;;;   * Masked/OOB K and V rows are never read from HBM (zero-filled in SMEM -> 0*NaN immune). All-masked

@@ -24,7 +24,7 @@
 ;;;              the same token without gathering logits.
 ;;; Decode is one CUDA Graph per engine with the 2 x layers + 1 all-reduces captured (+ 1 for a vocab-parallel embedding,
 ;;; which kimi_k2_1t_tp8 loads to save the replicated table). Prefill runs eagerly in chunks.
-;;; Opt-in turbo modes (ds-engine-new-opts!, kernels in ext/ml/rt_cuda_mla_fp8.h):
+;;; Opt-in turbo modes (ds-engine-new-opts!, MLA_FP8_* / MLA_* runtime verbs):
 ;;;   kv8        the latent cache in FP8-E4M3 with a per-token power-of-two scale (k_pe stays bf16): 644 instead of
 ;;;              1,152 bytes per token and layer; decode attention decodes c_kv in registers (MLA_FP8_ATTN_DECODE).
 ;;;   turbo      single-prompt prefill in fixed chunks: nl + 1 captured graph segments per chunk (embedding / FFN / norms
@@ -32,7 +32,7 @@
 ;;;              tensor-core grouped kernels (MLA_MOE_*_MMA)), with the variable-length attention core run eagerly
 ;;;              between them on keys / values materialized from the latent cache (MLA_KV_GATHER, two GEMMs,
 ;;;              MLA_PREFILL_ATTN: 320 instead of 1,088 multiply-adds per row, key and head).
-;;;   tcmoe      (ds-engine-new-tc!, ext/ml/rt_cuda_moe_w4_tc.h) the routed experts of batched decode (B >= 6) and of
+;;;   tcmoe      (ds-engine-new-tc!, DSTC_MOE_* verbs) the routed experts of batched decode (B >= 6) and of
 ;;;              prefill on zero-repack tensor-core grouped W4 kernels (DSTC_MOE_GU / DSTC_MOE_DN): the W4T words are
 ;;;              mma A fragments as stored, the expert's tokens the N dimension (8- or 32-token passes per expert).
 
@@ -407,7 +407,7 @@
                                  tt -1 -1 -1 -1 -1 1.0 0.0))
       t))
 
-  ;; Verb v, or its E <= 512 KIMI_ form (rt_cuda_kimi_fp8.h: same arguments) when n experts exceed the 256 of the DS / Q3 kernels (Kimi-K2's 384 routed experts on one rank).
+  ;; Verb v, or its E <= 512 KIMI_ form (same arguments) when n experts exceed the 256 of the DS / Q3 kernels (Kimi-K2's 384 routed experts on one rank).
   (def- wide ((n i64) (v str) (kimi str)) -> str (if (fx> n 256) kimi v))
 
   ;; Routed experts of one MoE layer into dsbufs-part (overwritten): router, DS_ROUTE, EP localize (when the experts
@@ -416,7 +416,7 @@
   ;; Q3's direct gate / up above, then Q3's direct down kernel. The grouped down kernel reads the grouping that Q3's
   ;; grouped gate / up launch builds, so the two grouped kernels always run together. Above 256 experts (router) or
   ;; local experts (expert kernels) the KIMI_ verbs take over with the same arguments. With tc (and I % 128, D % 128,
-  ;; el <= 512) the grouped pairs take DSTC_MOE_GU / DSTC_MOE_DN (rt_cuda_moe_w4_tc.h, E <= 512): tensor cores on the W4
+  ;; el <= 512) the grouped pairs take DSTC_MOE_GU / DSTC_MOE_DN (E <= 512): tensor cores on the W4
   ;; stacks as stored, 8- or 32-token passes per expert by its token count) and the routing DSTC_ROUTE (the same IDs and
   ;; weights bit for bit: K argmax rounds instead of the E^2 ranking).
   (def- moe-experts! ((sess rt/RtSession) (m DsModel) (ly DsLayer) (li i64) (u DsBufs)) -> bool (!io !net !try)
@@ -586,7 +586,7 @@
                     (fx* 2 nl))
       t))
 
-  ;; Allocates n per-layer latent caches of nslots tokens each (zero-filled): bf16 [nslots, 576], or with kv8 an FP8 region of nslots * 644 bytes (rt_cuda_mla_fp8.h: E4M3 c_kv + f32 per-token scale + bf16 k_pe) held as i32.
+  ;; Allocates n per-layer latent caches of nslots tokens each (zero-filled): bf16 [nslots, 576], or with kv8 an FP8 region of nslots * 644 bytes (E4M3 c_kv + f32 per-token scale + bf16 k_pe) held as i32.
   (def- alloc-caches ((sess rt/RtSession) (n i64) (nslots i64) (kv8 bool) (acc (list i64))) -> (list i64) (!io !net !try)
     (if (fx<= n 0) acc
       (alloc-caches sess (fx- n 1) nslots kv8

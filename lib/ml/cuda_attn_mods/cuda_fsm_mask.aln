@@ -1,7 +1,7 @@
 ;;; lib/ml/cuda_fsm_mask.aln -- Pure-Alien portable sm_80 PTX 7.0 kernels for AlienFSM.
 ;;;
 ;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Single source of truth for all 4 AlienFSM
-;;; GPU kernels (retiring ext/ml/fsm/cuda/alien_fsm_mask.cu and bench_gpu_a100.cu):
+;;; GPU kernels:
 ;;;   * alien_fsm_apply_mask_fp32_kernel (4 logits/thread, 128-bit v4.u32, IEEE -Inf 0xFF800000)
 ;;;   * alien_fsm_apply_mask_fp16_kernel (8 logits/thread, 128-bit v4.u32, IEEE -Inf 0xFC00)
 ;;;   * alien_fsm_apply_mask_bf16_kernel (8 logits/thread, 128-bit v4.u32, IEEE -Inf 0xFF80)

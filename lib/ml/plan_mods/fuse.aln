@@ -1350,7 +1350,7 @@
                 (find-pw-clusters-loop ext (cdr nodes) users nmap counts out-set c2 p2 adj2 spans2))
               (find-pw-clusters-loop ext (cdr nodes) users nmap counts out-set claimed pw-map adj window)))))))
 
-  ;; Arguments a daemon KERNEL_LAUNCH accepts (RT_MAX_KERNEL_ARGS in ext/ml/rt_common.h).
+  ;; Arguments a daemon KERNEL_LAUNCH accepts (RT_MAX_KERNEL_ARGS = 64).
   (def- max-kernel-args () -> i64 64)
 
   ;; Grows the cluster seeded at idx (plus CR7 slice stores and producer pulls); returns (c-nodes c-set) with c-nodes in ascending (topological) order.

@@ -1,7 +1,7 @@
 ;;; lib/ml/llama3_lora_serve.aln -- Live multi-LoRA serving for ml.llama3_scheduler (Wave 5 streams 1 / 6)
 ;;;
 ;;; Per-request LoRA adapters inside the batch-invariant serving engine, on the adapter-grouped SV_LORA_PLAN /
-;;; SV_LORA_SGMV kernels of ext/ml/rt_cuda_serve_ext.h:
+;;; SV_LORA_SGMV runtime kernels:
 ;;;   * an adapter pool holds up to A adapters (slot = adapter id 0..A-1, -1 = base model) for q/k/v/o/gate/up/down of
 ;;;     every layer at a pool rank R in {8, 16, 32}; each slot keeps its own rank r <= R (heterogeneous ranks in one
 ;;;     batch, a device rank table) and the kernels only read its r live ranks, and its scaling alpha (lora_alpha / r) is

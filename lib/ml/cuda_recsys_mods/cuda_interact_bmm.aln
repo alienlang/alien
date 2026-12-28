@@ -1,8 +1,8 @@
 ;;; lib/ml/cuda_interact_bmm.aln -- BMM High-F Interaction & Async AllToAll Client
 ;;;
-;;; Wraps the rt_cuda_interact_bmm.h runtime extensions:
+;;; Wraps the BMM interaction and async AllToAll runtime verbs:
 ;;;   - INTERACT_BMM_PREPARE: pre-allocates persistent [B, F, F] scratch before graph capture
-;;;   - INTERACT_BMM_{FWD,BWD}{,_BF16} (renamed from DLRM_INTERACT_BMM_* at Wave 3 integration: that name belongs to W3-A2 rt_cuda_recsys_fast.h): explicit BMM-backed interaction for any F >= 2
+;;;   - INTERACT_BMM_{FWD,BWD}{,_BF16} (distinct from the W3-A2 DLRM_INTERACT_BMM_* verbs): explicit BMM-backed interaction for any F >= 2
 ;;;   - NCCL_ALLTOALL_ASYNC: non-blocking grouped AllToAll on S11 high-priority comm_stream
 ;;;   - SHARDED_UNPACK / SHARDED_PACK_SCALED: single-launch fused f32/bf16 AllToAll pack/unpack
 ;;;   - COPY_2D_SLICE_BF16 (scaled): coalesced 2D slice copy with scale in bf16

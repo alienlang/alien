@@ -2,7 +2,7 @@
 ;;;
 ;;; Opens `alien_ml_rt --device metal` sessions (or `cpu` sessions running the exact FP32
 ;;; host reference of the same verbs), moves tensors in and out of shared MTLBuffers, wraps
-;;; the destination-passing MTL_* device verbs of ext/ml/rt_metal_dispatch.h, and runs a
+;;; the destination-passing MTL_* device verbs of the runtime, and runs a
 ;;; complete Llama-style Transformer (embed, N x [RMSNorm, QKV, RoPE, causal GQA SDPA over a
 ;;; KV cache, O-proj, residual, RMSNorm, SwiGLU FFN, residual], final RMSNorm, LM head) with
 ;;; FP32, FP16, Q8_0 or Q4_G32 weights entirely on the device: only token ids go up and only

@@ -1,6 +1,6 @@
 ;;; lib/ml/alien_quant.aln -- Pure-Alien On-GPU Universal Quantizer & Calibrated Compression Suite
 ;;;
-;;; Provides typed GPU RPC wrappers for ext/ml/rt_cuda_quant_suite.h (`QS_*`) and a unified
+;;; Provides typed GPU RPC wrappers for the runtime `QS_*` quantization suite and a unified
 ;;; 7-format Llama-3 compression, Sparse-LoRA recovery, quality evaluation, throughput benchmark,
 ;;; and safetensors save/reload toolkit:
 ;;;   1. BF16 Dense (reference)

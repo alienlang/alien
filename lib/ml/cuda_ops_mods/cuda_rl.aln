@@ -1,6 +1,6 @@
 ;;; lib/ml/cuda_rl.aln -- Thin RPC wrappers for fused RL post-training & batched W4 decode kernels
 ;;;
-;;; Wraps the stream-ordered, CUDA-Graph-capturable RL_* verbs in ext/ml/rt_cuda_rl.h:
+;;; Wraps the stream-ordered, CUDA-Graph-capturable RL_* runtime verbs:
 ;;;   RL_WARMUP            eagerly loads the RL PTX module before graph capture
 ;;;   RL_LOGPROB_FWD       vectorized per-token log-probabilities log_softmax(logits)[target]
 ;;;   RL_WEIGHTED_XENT_BWD per-token weighted cross-entropy backward (in-place safe, powers DPO)

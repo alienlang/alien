@@ -1,7 +1,7 @@
 ;;; lib/ml/cuda_dcn_prod.aln -- Fused production ranking primitives client (DCNv2 / DIN / multi-task)
 ;;;
-;;; Stream-ordered, CUDA-Graph-capturable wrappers for the alien-ml-rt kernels in
-;;; ext/ml/rt_cuda_dcn_prod.h: DCNv2 (full or low-rank) cross-layer forward/backward with a
+;;; Stream-ordered, CUDA-Graph-capturable wrappers for the alien-ml-rt DCN_PROD kernels:
+;;; DCNv2 (full or low-rank) cross-layer forward/backward with a
 ;;; fused deterministic bias-gradient reduction, K-task masked weighted BCE/focal loss with
 ;;; gradients in one launch, dense feature preprocessing (signed log1p, clamp, affine norm), and
 ;;; DIN target-attention pooling over jagged user histories (forward and backward).

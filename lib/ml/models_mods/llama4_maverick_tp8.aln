@@ -22,8 +22,8 @@
 ;;;   head       vocab-parallel LM head + distributed greedy argmax (DS_ARGMAX_PART / DS_ARGMAX_FINAL).
 ;;; Decode is one CUDA Graph per engine with the 2 x layers + 1 all-reduces captured. Prefill runs eagerly in chunks, or
 ;;; (opt-in turbo, l4-engine-new-opts!) as ONE captured graph per fixed-size chunk: the all-reduces become tiled host-SHM
-;;; collectives (MLA_AR_TILED) and the routed experts run on the tensor-core grouped kernels (MLA_MOE_*_MMA,
-;;; ext/ml/rt_cuda_mla_fp8.h); L4_ATTN reads each row's window from device buffers, so the chunk graph is fixed.
+;;; collectives (MLA_AR_TILED) and the routed experts run on the tensor-core grouped kernels (MLA_MOE_*_MMA);
+;;; L4_ATTN reads each row's window from device buffers, so the chunk graph is fixed.
 
 (module ml.llama4_maverick_tp8
   (import str :as s)

@@ -1,6 +1,5 @@
 ;;; lib/ml/cuda_optim_ffi.aln -- Typed in-process FFI client for AdamClippy V3,
-;;; distributed Shampoo, and indexed RowwiseAdagrad over libalien_ml_rt.so
-;;; (ext/ml/rt_ffi_shampoo.h / ext/ml/rt_cuda_shampoo.h).
+;;; distributed Shampoo, and indexed RowwiseAdagrad over libalien_ml_rt.so.
 ;;;
 ;;; Kept separate from lib/ml/cuda_optim.aln so existing static-ELF / alien-run
 ;;; scripts importing ml.cuda_optim never pull in transitive (extern-c ...) forms.
@@ -40,7 +39,7 @@
           optim-shampoo-step! optim-shampoo-destroy! optim-rowwise-adagrad-step!)
   (import internal_util :as _iu)
 
-  ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_shampoo.h)
+  ;; C ABI imports from libalien_ml_rt.so
 
   (extern-c c-opt-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-opt-free "free" ((p c-ptr)) -> void)
@@ -159,7 +158,7 @@
   (def rowwise-adagrad-opts ((rows i64) (cols i64) (count i64) (lr f64) (eps f64) (wd f64)) -> RowwiseAdagradOpts
     (make-rowwiseadagradopts rows cols count lr eps wd))
 
-  ;; Pure validation helpers (binary32 range & bounds matching rt_cuda_shampoo.h)
+  ;; Pure validation helpers (binary32 range & bounds matching the runtime Shampoo contract)
 
   ;; True when x is finite both as f64 and after rounding to IEEE binary32.
   (def- finite-f32-p ((x f64)) -> bool

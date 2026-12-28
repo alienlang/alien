@@ -1,6 +1,6 @@
 ;;; lib/ml/cuda_optim.aln -- Multi-Tensor Optimizer, Global L2 Grad-Clip & GradScaler GPU Client
 ;;;
-;;; Client for the alien-ml-rt built-in PTX multi-tensor engine (ext/ml/rt_cuda_optim.h).
+;;; Client for the alien-ml-rt built-in PTX multi-tensor optimizer engine.
 ;;; A parameter set (K tensors of any sizes) is packed once into a device descriptor
 ;;; (optim-pack-list!), after which a full optimizer step is:
 ;;;   optim-grad-norm!  1 launch: global L2 norm of unscaled grads + inf/NaN flag + clip coef

@@ -1,6 +1,6 @@
 ;;; lib/ml/cuda_sm90a_wgmma.aln -- Typed in-process FFI client for Hopper sm_90a
 ;;; WGMMA + TMA Fused Jagged Attention (P1) and Persistent Grouped GEMM (P1.5)
-;;; over libalien_ml_rt.so (ext/ml/rt_ffi_sm90a_wgmma.h / ext/ml/rt_cuda_sm90a_wgmma.h).
+;;; over libalien_ml_rt.so.
 ;;;
 ;;; Automatically dispatches sm_90a WGMMA+TMA on Hopper (cc == 9.0 with
 ;;; ALIEN_ML_ENABLE_SM90A_WGMMA=1), sm_89 native FP8/BF16 fallback on Ada/Blackwell,
@@ -39,7 +39,7 @@
           wgmma-prepare! wgmma-jagged-attn-fwd! wgmma-grouped-gemm!)
   (import internal_util :as _iu)
 
-  ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_sm90a_wgmma.h)
+  ;; C ABI imports from libalien_ml_rt.so
 
   (extern-c c-wgmma-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-wgmma-free "free" ((p c-ptr)) -> void)

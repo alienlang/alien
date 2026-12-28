@@ -1,6 +1,5 @@
 ;;; lib/ml/cuda_swish_ln.aln -- Typed in-process FFI client for fused SwishLN / RMSNorm
-;;; + dynamic-amax FP8 quantization over libalien_ml_rt.so
-;;; (ext/ml/rt_ffi_swish_ln.h / ext/ml/rt_cuda_swish_ln.h).
+;;; + dynamic-amax FP8 quantization over libalien_ml_rt.so.
 ;;;
 ;;; Kept separate from pure modules so pure callers never pull in transitive (extern-c ...)
 ;;; forms. All calls operate on opaque runtime session and tensor handles and are strictly
@@ -34,7 +33,7 @@
           swish-ln-prepare! swish-ln-fwd! swish-ln-bwd!)
   (import internal_util :as _iu)
 
-  ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_swish_ln.h)
+  ;; C ABI imports from libalien_ml_rt.so
 
   (extern-c c-sln-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-sln-free "free" ((p c-ptr)) -> void)

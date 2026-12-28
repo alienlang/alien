@@ -1,6 +1,6 @@
 ;;; lib/ml/dist_4gpu.aln -- Multi-GPU (4x A100) distributed helpers over alien-ml-rt NCCL
 ;;;
-;;; Client side of ext/ml/rt_nccl_p2p.h:
+;;; Client wrappers for the runtime NCCL P2P and sub-communicator verbs:
 ;;;   * RPC wrappers for DIST_SEND / DIST_RECV / DIST_SENDRECV (grouped, deadlock-free),
 ;;;     DIST_ALLTOALL, DIST_SPLIT (2D sub-communicators) and DIST_PG_INFO.
 ;;;   * Tensor-level P2P and grouped all-to-all on ml.dist DistGroups.

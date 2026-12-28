@@ -1,7 +1,7 @@
 ;;; lib/ml/bf16_lower.aln -- BF16 / FP16 CAST lowering helpers and mixed-precision RecSys model graphs
 ;;; 100% pure (--caps none). Decides when a graph-level cast between f32 / f64 / bf16 / f16 lowers to the
-;;; daemon's native CAST verb (CPU, eager CUDA, PLAN_RUN and CUDA Graphs all run the bit-exact kernels of
-;;; ext/ml/rt_cuda_cast.h) instead of a generated PTX kernel, and builds full RecSys models (DLRM with a
+;;; daemon's native CAST verb (CPU, eager CUDA, PLAN_RUN and CUDA Graphs all run the runtime's bit-exact
+;;; cast kernels) instead of a generated PTX kernel, and builds full RecSys models (DLRM with a
 ;;; 16-bit TBE table, a multi-task MMoE ranker, and a self-attention session ranker) under one precision
 ;;; switch: 'f32 is the plain FP32 graph (batched stacked-weight MMoE, fast f32 LayerNorm, 2-D flattened session
 ;;; projections), 'bf16 / 'f16 (aliases of 'bf16-pure / 'f16-pure) keep hidden activations in 16-bit with fused

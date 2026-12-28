@@ -1,6 +1,6 @@
 ;;; lib/ml/safetensors.aln -- Zero-copy safetensors loader client and pure-Alien writer
 ;;;
-;;; Client for the native mmap loader in ext/ml/rt_safetensors.h. Every request is
+;;; Client for the runtime safetensors loader (SAFETENSORS_* verbs). Every request is
 ;;; strictly validated in the daemon (header JSON schema, UTF-8, unique names, exact offset
 ;;; tiling, overflow-checked shapes) before any tensor can be read. Uploads stream the file
 ;;; mapping through pinned double buffers straight into VRAM; st-load-quant-w4! quantizes
