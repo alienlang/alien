@@ -12,8 +12,8 @@
   ;; Private unexported admission token confirming a validated FmIndex's fields.
   (struct FmTok (ok i64))
 
-  ;; Unforgeable closure binding every derived FmIndex field to assemble.
-  (type FmSeal (fn (FmKey str i64 Occ i64-vec i32-vec i64-vec i64-vec i64-vec i64-vec u8-vec i64 lim/AutomataLimits) (? FmTok)))
+  ;; Seal borrows the boxed record as a raw vector; fields are compared only by identity, never as lanes.
+  (type FmSeal (fn (FmKey (vec i64)) (? FmTok)))
 
   ;; Physically omit the sentinel from BWT. Caches c8/base-byte/c5/c5-ovf directly to avoid nested Occ guards on hot count.
   (struct FmIndex (bwt str) (primary i64) (rank Occ) (mark i64-vec) (sample i32-vec) (seeds i64-vec)
@@ -33,29 +33,19 @@
   (def- make-fm-seal ((bwt str) (prim i64) (occ Occ) (mk i64-vec) (smp i32-vec) (sd i64-vec)
                       (s5 i64-vec) (c5 i64-vec) (ovf i64-vec) (c8 u8-vec) (bb i64) (l lim/AutomataLimits)) -> FmSeal
     (let ((tok (make-fmtok 1)))
-      (lambda ((k FmKey) (sb str) (sp i64) (so Occ) (sm i64-vec) (ss i32-vec) (sd0 i64-vec)
-               (ss5 i64-vec) (sc5 i64-vec) (sov i64-vec) (sc8 u8-vec) (sbb i64) (sl lim/AutomataLimits)) -> (? FmTok)
-        (if (and (fmkey-p k) (fx= (fmkey-k k) 1) (eq sb bwt) (fx= sp prim) (eq so occ) (eq sm mk) (eq ss smp)
-                 (eq sd0 sd) (eq ss5 s5) (eq sc5 c5) (eq sov ovf) (eq sc8 c8) (fx= sbb bb) (eq sl l))
-          tok nil))))
+      (lambda ((k FmKey) (v (vec i64))) -> (? FmTok)
+        (if (and (fmkey-p k) (fx= (fmkey-k k) 1)
+                 (eq (at v 1) bwt) (eq (at v 2) prim) (eq (at v 3) occ) (eq (at v 4) mk) (eq (at v 5) smp)
+                 (eq (at v 6) sd) (eq (at v 7) s5) (eq (at v 8) c5) (eq (at v 9) ovf) (eq (at v 10) c8)
+                 (eq (at v 11) bb) (eq (at v 12) l)) tok nil))))
 
-  ;; O(1) unforgeable validation of an FmIndex record before indexing or allocating from its fields.
+  ;; Shape-checks the raw record before its seal compares every field with validated backing objects.
   (def- (fm-raw-ok? a) ((idx a)) -> bool
     (if (vecp idx)
-      (let (((v (vec a)) (unsafe-cast idx)))
-        (if (and (fx= (len v) 14) (fmindex-p (unsafe-cast idx))
-                 (stringp (at v 1)) (fixnump (at v 2)) (occ-p (at v 3))
-                 (i64-vecp (at v 4)) (i32-vecp (at v 5)) (i64-vecp (at v 6)) (i64-vecp (at v 7))
-                 (i64-vecp (at v 8)) (i64-vecp (at v 9)) (u8-vecp (at v 10)) (fixnump (at v 11))
-                 (lim/automata-limits-valid? (at v 12)) (functionp (at v 13)))
-          (let* (((sb str) (unsafe-cast (at v 1))) ((sp i64) (unsafe-cast (at v 2)))
-                 ((so Occ) (unsafe-cast (at v 3))) ((sm i64-vec) (unsafe-cast (at v 4)))
-                 ((ss i32-vec) (unsafe-cast (at v 5))) ((sd0 i64-vec) (unsafe-cast (at v 6)))
-                 ((ss5 i64-vec) (unsafe-cast (at v 7))) ((sc5 i64-vec) (unsafe-cast (at v 8)))
-                 ((sov i64-vec) (unsafe-cast (at v 9))) ((sc8 u8-vec) (unsafe-cast (at v 10)))
-                 ((sbb i64) (unsafe-cast (at v 11))) ((sl lim/AutomataLimits) (unsafe-cast (at v 12)))
-                 ((seal FmSeal) (unsafe-cast (at v 13)))
-                 (tok (funcall seal (make-fmkey 1) sb sp so sm ss sd0 ss5 sc5 sov sc8 sbb sl)))
+      (let (((v (vec i64)) (unsafe-cast idx)))
+        (if (and (fx= (len v) 14) (fmindex-p (unsafe-cast idx)) (functionp (at v 13)))
+          (let* (((seal FmSeal) (unsafe-cast (at v 13)))
+                 (tok (funcall seal (make-fmkey 1) v)))
             (fmtok-p tok))
           nil))
       nil))
@@ -744,11 +734,9 @@
                  (ovf-count ovf oi oend pcs 0)
                  0)))))))
 
-  ;; 8-byte count fallback using c5/c8 when alphabet is non-contiguous or w <= 16 (e.g. DNA w == 4).
+  ;; 8-byte count fallback on the sealed index admitted by fm-count-slice (non-contiguous alphabets or w <= 16).
   (def- count8-general ((idx FmIndex) (pat str) (start i64) (end i64)) -> i64
-    (if (not (fm-raw-ok? idx))
-      0
-      (let* ((c8 (fmindex-c8 idx)) (occ (fmindex-rank idx)) (w (occ-width occ))
+    (let* ((c8 (fmindex-c8 idx)) (occ (fmindex-rank idx)) (w (occ-width occ))
              (w0 (bytes-u32-at pat start)) (w1 (bytes-u32-at pat (fx+ start 4)))
              (c0 (u8-vec-ref c8 (fxand w0 255)))
              (c1 (u8-vec-ref c8 (fxand (fxshr w0 8) 255)))
@@ -771,13 +759,11 @@
                 (if (fx= v 0) 0
                   (let ((pcs (fxor 4096 (fxor c0 (fxor (fxshl c1 4) (fxshl c2 8))))))
                     (if (fx> v 0) (swar4-eq13-m v pcs) (c5-count-ovf idx pat start end v pcs sidx-be)))))
-              (count8-s5 idx pat start end (fxor c2 (fxor (fxshl c1 4) (fxshl c0 8))) sidx-be)))))))
+              (count8-s5 idx pat start end (fxor c2 (fxor (fxshl c1 4) (fxshl c0 8))) sidx-be))))))
 
-  ;; Searches pat[start..end) without allocating a slice; empty patterns count all n+1 byte boundaries.
+  ;; Searches a sealed index admitted by fm-count-slice or fm-locate; empty patterns count all n+1 boundaries.
   (def- search-slice ((idx FmIndex) (pat str) (start i64) (end i64)) -> i64
-    (if (not (fm-raw-ok? idx))
-      0
-      (let* ((bwt (fmindex-bwt idx)) (n (len bwt)) (m (fx- end start)))
+    (let* ((bwt (fmindex-bwt idx)) (n (len bwt)) (m (fx- end start)))
         (cond ((or (fx< start 0) (fx> start end) (fx> end (len pat)) (fx> m n)) 0)
               ((fx= m 0) (fxshl (fx+ n 1) 26))
               (t (let* ((occ (fmindex-rank idx)) (bs (occ-bs occ)) (p (fmindex-primary idx))
@@ -790,38 +776,40 @@
                                      (bs64-interval bs (occ-codes8 occ) pat (fx- i 1) (fxor (fxshl p 26) (fx- m 1)) lo hi))
                                     ((fx> (len (occ-masks occ)) 0)
                                      (masked-interval (occ-masks occ) (occ-codes occ) (occ-width occ) p pat start (fx- i 1) lo hi))
-                                    (t (interval (occ-check occ) (occ-offsets occ) (occ-codes occ) (occ-width occ) bwt p pat start (fx- i 1) lo hi))))))))))))
+                                    (t (interval (occ-check occ) (occ-offsets occ) (occ-codes occ) (occ-width occ) bwt p pat start (fx- i 1) lo hi)))))))))))
 
-  ;; Tail-callable count wrapper around search-slice so fm-count-slice stays a zero-frame leaf on the 97.5% hot path.
+  ;; Extracts the count from the checked slice interval without allocating a pair.
   (def- search-count-slice ((idx FmIndex) (pat str) (start i64) (end i64)) -> i64
     (let ((r (search-slice idx pat start end))) (fx- (fxshr r 26) (fxand r 67108863))))
 
-  ;; Exact substring count for pat[start..end) in O(m) time with zero slice allocation.
-  ;; Zero-non-tail-call leaf on the 97.5% inline-cnt<=4 8B c5 path with branchless SWAR 4x13-bit popcnt.
+  ;; Validates the index once before any fast-path field reads, then counts without slice allocation.
+  ;; Eight-byte queries use branchless SWAR counts across four packed 13-bit lanes.
   ;; @opt-hot
   (def fm-count-slice ((idx FmIndex) (pat str) (start i64) (end i64)) -> i64
-    (if (and (fx>= start 0) (fx<= start end) (fx<= end (len pat)) (fx= (fx- end start) 8))
-      (let ((b4 (fmindex-base-byte idx))
-            (c5 (fmindex-c5 idx)))
-        (cond
-          ((and (fx>= b4 0) (fx>= (i64-vec-len c5) 1048576))
-           (let* ((d0 (fx- (bytes-u32-at pat start) b4))
-                  (d1 (fx- (bytes-u32-at pat (fx+ start 4)) b4)))
-             (if (not (fx= (fxand (fxor d0 d1) -252645136) 0)) 0
-               (let* ((q0 (fxand (fxor d0 (fxshr d0 4)) 16711935))
-                      (r0 (fxand (fxor q0 (fxshr q0 8)) 65535))
-                      (q1 (fxand (fxor d1 (fxshr d1 4)) 16711935))
-                      (r1 (fxand (fxor q1 (fxshr q1 8)) 65535))
-                      (w (i64-vec-ref c5 (fxor (fxshl r1 4) (fxshr r0 12)))))
-                 (if (fx= w 0) 0
-                   (let ((pcs (fxor 4096 (fxand r0 4095))))
-                     (if (fx> w 0)
-                       (swar4-eq13-m w pcs)
-                       (c5-count-ovf idx pat start end w pcs -1))))))))
-          ((or (fx> (i64-vec-len c5) 0) (fx> (len (fmindex-seeds5 idx)) 0))
-           (count8-general idx pat start end))
-          (t (search-count-slice idx pat start end))))
-      (search-count-slice idx pat start end)))
+    (cond
+      ((not (fm-raw-ok? idx)) 0)
+      ((and (fx>= start 0) (fx<= start end) (fx<= end (len pat)) (fx= (fx- end start) 8))
+       (let ((b4 (fmindex-base-byte idx))
+             (c5 (fmindex-c5 idx)))
+         (cond
+           ((and (fx>= b4 0) (fx>= (i64-vec-len c5) 1048576))
+            (let* ((d0 (fx- (bytes-u32-at pat start) b4))
+                   (d1 (fx- (bytes-u32-at pat (fx+ start 4)) b4)))
+              (if (not (fx= (fxand (fxor d0 d1) -252645136) 0)) 0
+                (let* ((q0 (fxand (fxor d0 (fxshr d0 4)) 16711935))
+                       (r0 (fxand (fxor q0 (fxshr q0 8)) 65535))
+                       (q1 (fxand (fxor d1 (fxshr d1 4)) 16711935))
+                       (r1 (fxand (fxor q1 (fxshr q1 8)) 65535))
+                       (w (i64-vec-ref c5 (fxor (fxshl r1 4) (fxshr r0 12)))))
+                  (if (fx= w 0) 0
+                    (let ((pcs (fxor 4096 (fxand r0 4095))))
+                      (if (fx> w 0)
+                        (swar4-eq13-m w pcs)
+                        (c5-count-ovf idx pat start end w pcs -1))))))))
+           ((or (fx> (i64-vec-len c5) 0) (fx> (len (fmindex-seeds5 idx)) 0))
+            (count8-general idx pat start end))
+           (t (search-count-slice idx pat start end)))))
+      (t (search-count-slice idx pat start end))))
 
   ;; Exact substring count in O(pattern bytes), with a fixed bound per occurrence lookup.
   (def fm-count ((idx FmIndex) (pat str)) -> i64

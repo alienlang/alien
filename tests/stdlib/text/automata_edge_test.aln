@@ -402,6 +402,14 @@
     (let ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
       (mk-lcg16-gap (fx+ i 1) n ns (strbuf-push-byte! sb (fx+ 65 (fxshl (fxand (fxshr ns 16) 15) 1)))))))
 
+;; Each backing field must remain bound to the seal, even when an eight-byte count would not read it.
+(def- fm-seal-fields ((f fm/FmIndex) (q str) (i i64)) -> bool
+  (if (fx= i 13) t
+    (let ((bad (forge-put f i "invalid")))
+      (and (fx= (fm/fm-count bad q) 0) (fx= (fm/fm-count bad "") 0)
+           (err (fm/fm-locate bad q)) (err (fm/fm-encode bad))
+           (fm-seal-fields f q (fx+ i 1))))))
+
 ;; Verifies seeded5-bs cnt==2 predecessor checks (q==0 slow path and q!=0 fast reject), c5/ovf counts,
 ;; non-contiguous count8-general, tight-limit c5/ovf fallbacks, SWAR borrow guards, and 61-bit wraparound guards.
 (def- fm-slice-wrap () -> bool
@@ -433,7 +441,8 @@
          (fgap (ok (fm/fm-build sgap)))
          (sagap (ok (sa/sa-build sgap)))
          (q-gap (sub sgap 500 508)))
-    (and (check (fx= (fm/fm-count-slice f "banana" mx mn) 0) "fm-count-slice 61-bit wrap m=1")
+    (and (check (fm-seal-fields f5 q-hit 1) "FM seal binds every fast-path backing field")
+         (check (fx= (fm/fm-count-slice f "banana" mx mn) 0) "fm-count-slice 61-bit wrap m=1")
          (check (fx= (fm/fm-count-slice f "banana" mx w8) 0) "fm-count-slice 61-bit wrap m=8")
          (check (fx= (fm/fm-count-slice f "banana" -1 2) 0) "fm-count-slice negative start")
          (check (fx= (fm/fm-count-slice f "banana" 4 2) 0) "fm-count-slice inverted span")
@@ -569,6 +578,8 @@
          (sa-blim (forge-put sa0 3 bad-lim))
          (fm-prim (forge-put fm0 2 999))
          (fm-nprim (forge-put fm0 2 -5))
+         (fm-c5pos (forge-put (forge-put fm0 8 (i64-vec-make 1048576 4096)) 11 1633771873))
+         (fm-type (forge-put fm0 8 "bad"))
          (fm-c5s (forge-put (forge-put fm0 8 (i64-vec-make 10 -5)) 11 1633771873))
          (fm-b58 (forge-put (forge-put fm0 8 (i64-vec-make 1048576 -576460752303423489)) 11 1633771873))
          (fm-ovf (forge-put (forge-put (forge-put fm0 8 (i64-vec-make 1048576
@@ -592,6 +603,10 @@
          (check (err (sa/sa-longest-repeated-substring sa-oob)) "forged sa-lrs oob")
          (check (fx= (fm/fm-count fm-prim "an") 0) "forged fm primary OOB")
          (check (fx= (fm/fm-count fm-nprim "an") 0) "forged fm primary neg")
+         (check (and (fx= (fm/fm-count fm-c5pos "aaaaaaaa") 0)
+                     (fx= (fm/fm-count-slice fm-c5pos "!aaaaaaaa!" 1 9) 0)
+                     (err (fm/fm-locate fm-c5pos "aaaaaaaa")) (err (fm/fm-encode fm-c5pos))) "forged fm positive inline c5")
+         (check (fx= (fm/fm-count fm-type "aaaaaaaa") 0) "forged fm fast-path field type")
          (check (fx= (fm/fm-count fm-c5s "abcdefgh") 0) "forged fm short c5")
          (check (fx= (fm/fm-count fm-b58 "abcdefgh") 0) "forged fm bit-58 c5")
          (check (fx= (fm/fm-count fm-ovf "abcdefgh") 0) "forged fm OOB ovf")
@@ -916,6 +931,68 @@
     (check (and (funcall go (list "abc" "de") 3 5) (not (funcall go (list "abc" "de") 2 5)) (not (funcall go (list "abc" "de") 3 4))
                 (funcall go (th/rep-list "" 257 nil) 3 5) (not (funcall go (th/rep-list "" 258 nil) 3 5))) "AC admission limits")))
 
+;; Builds every one-byte key, with a terminal root, in unsigned byte order.
+(def- fst-alphabet-entries ((i i64) (out (!vec (pair str i64)))) -> (vec (pair str i64))
+  (if (fx= i 256) out
+    (fst-alphabet-entries (fx+ i 1) (vec-set out (fx+ i 1) (cons (bytes-byte i) i)))))
+
+;; A naive dictionary scan pins every exact, prefix and fuzzy result, including byte 255.
+(def- fst-alphabet-queries ((xs (vec (pair str i64))) (f (fst/Fst i64)) (i i64)) -> bool
+  (if (fx= i 256) t
+    (let ((q (bytes-byte i)))
+      (and (match (fst/fst-get f q) ((r/Some v) (fx= v i)) ((r/None) nil))
+           (equal (ok (fst/fst-prefix f q)) (list (cons q i)))
+           (check-fst-queries f xs (list q (cat q q)))
+           (fst-alphabet-queries xs f (fx+ i 1))))))
+
+;; The empty prefix must return every entry exactly once, in dictionary order.
+(def- fst-all-entries ((xs (vec (pair str i64))) (i i64) (hits (list (pair str i64)))) -> bool
+  (if (fx= i (len xs)) (null hits)
+    (and (not (null hits)) (equal (vec-ref xs i) (car hits)) (fst-all-entries xs (fx+ i 1) (cdr hits)))))
+
+;; Dense 256-way edges, sparse two-way gaps, singleton NUL edges and present nil payloads.
+(def- fst-alphabet () -> bool
+  (let* ((xs (fst-alphabet-entries 0 (vec-make 257 (cons "" -1)))) (f (ok (fst/fst-build xs)))
+         (z (bytes-byte 0)) (hi (bytes-byte 255))
+         (sparse (ok (fst/fst-build (vec (cons (cat z z) 1) (cons (cat hi z) 2)))))
+         (present (ok (fst/fst-build (vec (cons "" nil) (cons z nil))))))
+    (check (and (fst-alphabet-queries xs f 0)
+                (fst-all-entries xs 0 (ok (fst/fst-prefix f "")))
+                (check-fst-queries f xs (list "" "abc"))
+                (match (fst/fst-get sparse (cat z z)) ((r/Some v) (fx= v 1)) ((r/None) nil))
+                (match (fst/fst-get sparse (cat hi z)) ((r/Some v) (fx= v 2)) ((r/None) nil))
+                (match (fst/fst-get sparse (cat (bytes-byte 128) z)) ((r/None) t) ((r/Some _) nil))
+                (match (fst/fst-get present z) ((r/Some v) (null v)) ((r/None) nil))
+                (match (fst/fst-get present "x") ((r/None) t) ((r/Some _) nil))) "FST full binary alphabet")))
+
+;; Checks every one-byte corpus, plus exact checkpoint and sampling boundaries, against a naive scan.
+(def- fm-boundary-queries ((s str) (f fm/FmIndex) (g fm/FmIndex) (a sa/SuffixArray) (qs (list str))) -> bool
+  (if (null qs) t
+    (let* ((q (car qs)) (n (scan-count s q 0 0)) (buf (cat "!" q "!")))
+      (and (fx= (fm/fm-count f q) n) (fx= (fm/fm-count g q) n) (fx= (sa/sa-count a q) n)
+           (fx= (fm/fm-count-slice f buf 1 (fx+ 1 (len q))) n)
+           (offsets-ok s q (ok (fm/fm-locate f q)) 0 0)
+           (offsets-ok s q (ok (fm/fm-locate g q)) 0 0)
+           (offsets-ok s q (ok (sa/sa-locate a q)) 0 0)
+           (fm-boundary-queries s f g a (cdr qs))))))
+
+;; Covers NUL and high-bit bytes without using either index as the reference model.
+(def- fm-single-bytes ((i i64)) -> bool
+  (if (fx= i 256) t
+    (let* ((s (bytes-byte i)) (f (ok (fm/fm-build s))) (g (ok (fm/fm-decode (ok (fm/fm-encode f)))))
+           (a (ok (sa/sa-build s))))
+      (and (fm-boundary-queries s f g a (list "" s (cat s s) (bytes-byte (fxand (fx+ i 1) 255))))
+           (fm-single-bytes (fx+ i 1))))))
+
+;; Exact and partial blocks, overlapping queries, no circular matches and overlong queries.
+(def- fm-block-boundaries ((ns (list i64))) -> bool
+  (if (null ns) t
+    (let* ((n (car ns)) (s (th/rep (bytes-byte 0) n)) (f (ok (fm/fm-build s)))
+           (g (ok (fm/fm-decode (ok (fm/fm-encode f))))) (a (ok (sa/sa-build s))))
+      (and (fm-boundary-queries s f g a (list "" (bytes-byte 0) (th/rep (bytes-byte 0) 8)
+                                             (th/rep (bytes-byte 0) 31) s (cat s (bytes-byte 0)) (bytes-byte 255)))
+           (fm-block-boundaries (cdr ns))))))
+
 ;; The marker is emitted only after the entire suite terminates without a raise.
 (def main () -> str
   (if (and (ac-word-dictionary) (ac-word-parallel) (ac-word-widths (list 6 7 8 15 16 17 31 32 33 63 64 65 127 128 129))
@@ -925,7 +1002,9 @@
            (fst-reach-lengths) (fst-fifth-position) (ac-dense-sparse) (ac-admission) (fm-frequent-seed 255 254) (fm-frequent-seed 254 255)
            (fst-zero-bytes "abcdefghij") (fst-zero-bytes "abcdefghijklmnopqrstuvwxyz0123456789")
            (sa-fm-regress) (sa-plcp2-regress) (fm-wasm-stack) (fm-slice-wrap) (fm-low-entropy-route)
-           (trie-hardening) (sa-fm-hardening) (ac-hardening)
+           (trie-hardening) (sa-fm-hardening) (ac-hardening) (fst-alphabet)
+           (check (fm-single-bytes 0) "FM all one-byte corpora")
+           (check (fm-block-boundaries (list 0 31 32 33 63 64 65 255 256 257)) "FM block boundaries")
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz")
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz0123456789")
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz0")
