@@ -54,7 +54,7 @@
   (list
     (vec "json-path-jsonl" "tests/tooling/pkg_test.aln" "stock" "" "ALL_TESTS_PASSED" 0)
     (vec "str-sjson-cli" "tests/core/script_pure_test.aln" "stock" ""
-      "(exp-script-pure-ok str-basic-ok str-fmt-sort-hex-ok sjson-ok cli-ok wave1-sjson-ok wave1-str-ok t16-convert-ok wave1-cli-ok)" 0)
+      "(exp-script-pure-ok str-basic-ok str-fmt-sort-hex-ok sjson-ok sjson-fast-ok cli-ok wave1-sjson-ok wave1-str-ok t16-convert-ok wave1-cli-ok)" 0)
     (vec "regex" "tests/stdlib/text/regex_test.aln" "stock" "" "ALL_TESTS_PASSED <n> checks" 0)
     (vec "unicode" "tests/stdlib/text/unicode_test.aln" "stock-root" "" "ALL_TESTS_PASSED" 0)
     (vec "toml" "tests/stdlib/formats/toml/toml_test.aln" "stock" "" "ALL_TESTS_PASSED (<n> checks)" 0)

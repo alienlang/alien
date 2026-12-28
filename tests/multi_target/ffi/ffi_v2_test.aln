@@ -735,11 +735,9 @@
 (def fv2-chomp (s)
   (if (and (fx> (len s) 0) (fx= (at s (fx- (len s) 1)) 10)) (sub s 0 (fx- (len s) 1)) s))
 
-;; Entry point: run all FFI v2 groups, print the summary, and return 1 on any failure.
-(def fv2-main () (!io !fs !exec !try !dyn)
-  (let* ((tr (sys-exec (list "/usr/bin/mktemp" "-d" "--tmpdir" "fv2_test.XXXXXX") ""))
-         (tmp (fv2-chomp (nth 1 tr)))
-         (_p (print "=== FFI v2 frontend / classifier / lowering / header / tools suite ==="))
+;; Run all FFI v2 groups with their files in directory `tmp`, print the summary, and return 1 on any failure.
+(def fv2-run-groups (tmp) (!io !fs !exec !try !dyn)
+  (let* ((_p (print "=== FFI v2 frontend / classifier / lowering / header / tools suite ==="))
          (s1 (fv2-test-classify (fv2-st0)))
          (s2 (fv2-test-parse s1))
          (s3 (fv2-test-target-arity (fv2-test-callback-flow (fv2-test-analysis s2))))
@@ -750,3 +748,24 @@
          (s8 (fv2-test-mt2-r15 s7)))
     (print (cat "=== FFI v2: PASS=" (str (at s8 0)) " FAIL=" (str (at s8 1)) " SKIP=" (str (at s8 2)) " ==="))
     (if (fx= (at s8 1) 0) 0 1)))
+
+;; Remove directory `tmp`, returning 0, or print why removal failed and return 1.
+(def fv2-remove-tmp (tmp) (!io !exec)
+  (let ((r (sys-exec (list "/usr/bin/rm" "-rf" "--" tmp) "")))
+    (if (fx= (nth 0 r) 0)
+      0
+      (progn (print (cat "  [FAIL] cannot remove the temporary directory " tmp ": " (fv2-chomp (nth 2 r)))) 1))))
+
+;; Entry point: run every group in a fresh temporary directory, which is removed even when a group raises.
+;; Return 1 when a group or the removal fails; an error raised by a group is raised again after the removal.
+(def fv2-main () (!io !fs !exec !try !dyn)
+  (let* ((tr (sys-exec (list "/usr/bin/mktemp" "-d" "--tmpdir" "fv2_test.XXXXXX") ""))
+         (tmp (fv2-chomp (nth 1 tr))))
+    (if (fx= (nth 0 tr) 0)
+      (let* ((r (xa-try (lambda () (fv2-run-groups tmp))))
+             (rm-rc (fv2-remove-tmp tmp)))
+        (cond
+          ((eq (at r 0) 'err) (error (at r 1)))
+          ((fx= (at r 1) 0) rm-rc)
+          (t 1)))
+      (progn (print (cat "  [FAIL] cannot make a temporary directory: " (nth 2 tr))) 1))))
