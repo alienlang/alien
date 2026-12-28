@@ -244,7 +244,7 @@
   (if (null paths)
     nil
     (let* ((cmd (if (xac-host-is-macos-p)
-                  (append (list "/usr/bin/stat" "-L" "-f" "%d:%i:%z:%m:%c:%Xp" "--") paths)
+                  (append (list "/usr/bin/stat" "-L" "-f" "%d:%i:%z:%Fm:%Fc:%Xp" "--") paths)
                   (append (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%y:%z:%f" "--") paths)))
            (ex (sys-exec cmd "")))
       (if (not (fx= (car ex) 0))
@@ -253,12 +253,32 @@
                (lines (xac-stat-split-lines raw 0 (len raw) nil)))
           (if (fx= (len lines) (len paths)) lines nil))))))
 
-;; Stat metadata for large (>256 KiB) compiler binaries capturing device, inode, size, mtime/ctime (ns on Linux), and mode.
+;; Stat metadata for one tool, capturing device, inode, size, mtime/ctime (ns on Linux, sub-second %Fm/%Fc on BSD), and mode.
 (def- xac-macro-compiler-stat-fp ((path str)) -> any (!fs-ro !exec !try)
   (let ((lines (xac-macro-stat-fps (list path))))
     (if (and (pairp lines) (fx> (len (car lines)) 0)) (car lines) nil)))
 
-;; Read a verified private 64-hex cached compiler SHA-256 sidecar, or nil on miss/corruption.
+;; True only when the caller explicitly opts in with `ALIEN_CACHE_PORTABLE=1`. Any other value, set or not, keeps
+;; the local identity, because no inspection of a tool's bytes can show that the tool is standalone rather than a
+;; launcher that reads its own location. Setting the variable is the caller stating that the configured tools do
+;; not invoke binaries or configs beside them, which is what makes content alone sound.
+(def- xac-cache-portable-p () -> bool (!fs-ro !exec !try)
+  (equal (xac-getenv "ALIEN_CACHE_PORTABLE") "1"))
+
+;; The 64-hex local fingerprint every cache context carries by default: the canonical path with the full kernel
+;; stamp `sfp` (device, inode, size, mtime and ctime, and mode), length-prefixed so a path can't blur into the
+;; stamp. Identical launcher bytes in two directories and a folder replaced in place at the same path therefore
+;; derive fresh entries through the path, inode or ctime.
+(def- xac-tool-local-fp ((path str) (sfp str)) -> str
+  (xac-macro-digest (cat "alien-tool-local-v1\n" (str (len path)) ":" path "\n" sfp)))
+
+;; The 64-hex portable fingerprint: the tool's SHA-256 under its own tag, with nothing about where the tool sits.
+;; The tag keeps these entries apart from local ones, so switching modes can never serve an entry the other
+;; mode published.
+(def- xac-tool-portable-fp ((digest str)) -> str
+  (xac-macro-digest (cat "alien-tool-portable-v1\n" digest)))
+
+;; Read a verified private 64-hex tool SHA-256 sidecar, or nil on miss/corruption.
 (def- xac-macro-read-comp-sha ((cf str)) -> any (!fs-ro !try)
   (let ((st (xac-try-lstat cf)))
     (if (and st (fx= (nth 2 st) 33152) (fx= (car st) 64))
@@ -292,7 +312,7 @@
                (t 0))))
       (xac-macro-prune-comp-loop dir (cdr files) keep (fx- excess rm)))))
 
-;; Atomically publish a cached compiler SHA-256 sidecar (mode 0600) and cap total `comp_*.sha256` files at 16.
+;; Atomically publish a cached tool SHA-256 sidecar (mode 0600) and cap total `comp_*.sha256` files at 16.
 (def- xac-macro-publish-comp-sha ((dir str) (cf str) (digest str)) -> nil (!fs !try)
   (let ((id (xac-read-proc-uuid)))
     (if id
@@ -308,39 +328,89 @@
         nil)
       nil)))
 
-;; Hash small compilers/wrappers (<=256 KiB) directly in-process with zero forks; cache full SHA-256 of larger
-;; binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`,
-;; reusing an optional precomputed stat fingerprint `pre-sfp` to avoid duplicate `/usr/bin/stat` forks.
+;; Read `size` bytes from `fd`, looping over short positional reads; nil on an error or an early end.
+(def- xac-read-fd-all ((fd i64) (size i64) (off i64) (acc xac-StrList)) -> any (!fs-ro !try)
+  (if (fx>= off size)
+    (bytes-concat (reverse acc))
+    (let* ((r (xa-try (lambda () (fd-pread fd (fx- size off) off))))
+           (b (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
+      (if (fx> (len b) 0)
+        (xac-read-fd-all fd size (fx+ off (len b)) (cons b acc))
+        nil))))
+
+;; Read a tool through one descriptor, or nil when the inode moves. Its `fstat` must match the stat taken just
+;; before the open, which itself must name the device, inode and size in `sfp`, before and after the read,
+;; so a folder renamed away and back can't pair one tool's identity with another's bytes in a memo.
+(def- xac-read-tool-fd ((path str) (size i64) (sfp str)) -> any (!fs !try)
+  (let* ((st0 (fd-fstatat -100 path 0))
+         (fd (if (and (vecp st0) (fx= (fxand (at st0 3) 61440) 32768) (fx= (at st0 4) size)
+                      (string-eq-at sfp 0 (cat (str (at st0 0)) ":" (str (at st0 1)) ":" (str (at st0 4)) ":")))
+               (fd-open path 384 0)
+               -1)))
+    (if (fx< fd 0)
+      nil
+      (let* ((ok (equal st0 (fd-fstat fd)))
+             (body (if ok (xac-read-fd-all fd size 0 nil) nil))
+             (same (and (stringp body) (equal st0 (fd-fstat fd)) (equal st0 (fd-fstatat -100 path 0))))
+             (_c (fd-close fd)))
+        (if same body nil)))))
+
+;; Hash one tool for portable mode, or nil when its bytes cannot be had. Small tools (<=256 KiB) hash directly,
+;; while larger ones memoize their SHA-256 in a private `comp_*.sha256` sidecar keyed by the canonical path and
+;; the full kernel stamp `sfp`, which names the memo only and never a cache entry. Either way the read goes
+;; through `xac-read-tool-fd`, whose descriptor ties the bytes to the inode `sfp` names. Beyond 256 MiB,
+;; several times the compiler's size, this returns nil rather than reading an unbounded file into memory.
+(def- xac-tool-sha256 ((dir str) (path str) (size i64) (sfp str)) -> any (!fs !exec !try)
+  (cond
+    ((fx> size 268435456) nil)
+    ((fx<= size 262144)
+     (let ((body (xac-read-tool-fd path size sfp)))
+       (if (stringp body)
+         (xac-macro-digest body)
+         nil)))
+    (t
+     (let* ((cf (xac-path-join dir (cat "comp_" (xac-macro-digest (cat "comp-sha-v4\n" path "\n" sfp)) ".sha256")))
+            (hit (xac-macro-read-comp-sha cf)))
+       (if (stringp hit)
+         hit
+         (let ((body (xac-read-tool-fd path size sfp)))
+           (if (stringp body)
+             (let ((h (xac-macro-digest body)))
+               (xac-macro-publish-comp-sha dir cf h)
+               h)
+             nil)))))))
+
+;; Identify one tool as a 64-hex fingerprint, reusing an optional precomputed full kernel stamp `pre-sfp` to avoid
+;; a duplicate `/usr/bin/stat` fork. The stamp is always taken, small wrappers included, because it is the default
+;; identity rather than a fallback for large files. Portable mode hashes the bytes instead, and a tool it cannot
+;; hash, because it is execute-only or oversized, falls back to that same local identity. One closing stat covers
+;; the digest, a memo hit and the fallback alike, and a tool that moved under any of them returns nil, since
+;; neither identity describes what now stands there.
+;; Every caller gets this one rule, which means the module cache is protected exactly as the macro cache is.
+;; `path` must already be canonical.
 (def- xac-macro-compiler-digest-fp ((dir str) (path str) (size i64) (pre-sfp any)) -> any (!fs !exec !try)
   (let ((r (xa-try (lambda ()
-                    (if (fx<= size 262144)
-                      (let ((body (read-file path)))
-                        (if (fx= (len body) size) (xac-macro-digest body) nil))
-                      (let ((sfp (if (and (stringp pre-sfp) (fx> (len pre-sfp) 0))
-                                   pre-sfp
-                                   (xac-macro-compiler-stat-fp path))))
-                        (cond
-                          ((null sfp) nil)
-                          ((fx> size 67108864) (cat "stat:" sfp))
-                          (t
-                           (let* ((cf (xac-path-join dir (cat "comp_" (xac-macro-digest (cat "comp-sha-v1\n" path "\n" sfp)) ".sha256")))
-                                  (hit (xac-macro-read-comp-sha cf)))
-                             (if (stringp hit)
-                               hit
-                               (let ((body (read-file path)))
-                                 (if (and (fx= (len body) size) (equal sfp (xac-macro-compiler-stat-fp path)))
-                                   (let ((h (xac-macro-digest body)))
-                                     (xac-macro-publish-comp-sha dir cf h)
-                                     h)
-                                   nil))))))))))))
+                    (let ((sfp (if (and (stringp pre-sfp) (fx> (len pre-sfp) 0))
+                                 pre-sfp
+                                 (xac-macro-compiler-stat-fp path))))
+                      (cond
+                        ((null sfp) nil)
+                        ((not (xac-cache-portable-p)) (xac-tool-local-fp path sfp))
+                        (t
+                         (let ((h (xac-tool-sha256 dir path size sfp)))
+                           (cond
+                             ((not (equal sfp (xac-macro-compiler-stat-fp path))) nil)
+                             ((stringp h) (xac-tool-portable-fp h))
+                             (t (xac-tool-local-fp path sfp)))))))))))
     (if (eq (at r 0) 'ok) (at r 1) nil)))
 
-;; Compute or load the verified compiler binary SHA-256 digest without a precomputed stat fingerprint.
+;; Identify a tool without a precomputed kernel stamp.
 (def- xac-macro-compiler-digest ((dir str) (path str) (size i64)) -> any (!fs !exec !try)
   (xac-macro-compiler-digest-fp dir path size nil))
 
-;; Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`),
-;; optionally reusing a pre-verified `#(real-path stat-tuple digest)` record to avoid a second `/usr/bin/stat` fork.
+;; Bind both tiers to the compiler's fingerprint and runtime mode, optionally reusing a pre-verified record. That
+;; fingerprint is the canonical path with the full kernel stamp by default, and the content SHA-256 only under
+;; `ALIEN_CACHE_PORTABLE=1`. One that isn't 64 hex means the caller expands without the cache.
 (def- xac-macro-context-with ((opts xac-Opts) (compiler str) (pre-comp any)) -> any (!fs !exec !try)
   (let* ((dir (xac-macro-cache-dir opts))
          (reuse (and dir pre-comp (stringp (at pre-comp 0)) (stringp (at pre-comp 2))
@@ -353,19 +423,24 @@
                    ((xac-stat-regular-p st) (xac-macro-compiler-digest dir path (car st)))
                    (t nil)))
          (mode (if (get opts "acr") "acr" "stock")))
-    (if (and digest (equal st (xac-try-stat path)))
-      (cons dir (format-sexp (list path st digest mode)))
+    (if (and (stringp digest) (fx= (len digest) 64) (xac-macro-hex64-loop digest 0)
+             (equal st (xac-try-stat path)))
+      (cons dir (cat "compiler-tool:" digest "\nmode:" mode))
       nil)))
 
-;; Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
+;; Bind both tiers to the compiler's tool fingerprint and the runtime mode (`acr` vs `stock`).
 ;; Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
 (def- xac-macro-context ((opts xac-Opts) (compiler str)) -> any (!fs !exec !try)
   (xac-macro-context-with opts compiler nil))
 
-;; Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
+;; Key an entry by its kind, the tool context and the exact source bytes, hashed as a whole. The source is the
+;; bundled program or the module input the expander receives, so every transitive dependency the expansion can see
+;; is already in it, and the expansion itself takes no other flag or environment input. The versions move with the
+;; tool context, which retires the old entries instead of risking a collision, while whole-program and
+;; private-module namespaces stay distinct.
 (def- xac-macro-key ((ctx any) (kind str) (src str)) -> str
-  (xac-macro-digest (cat (if (equal kind "prog") "alien-macro-cache-v7\n" "alien-macro-cache-v5\n")
-                         kind "\n" (cdr ctx) "\n" src)))
+  (xac-macro-digest (cat (if (equal kind "prog") "alien-macro-cache-v8\n" "alien-macro-cache-v6\n")
+                         kind "\n" (cdr ctx) "\n" (str (len src)) ":" src)))
 
 ;; Give an entry's payload and sidecar the same basename.
 (def- xac-macro-entry ((ctx any) (kind str) (key str)) -> str
@@ -1543,23 +1618,24 @@
        (let ((ready (if (xac-macro-cache-dac-p) (xac-macro-try-roots (xac-mc-default-roots)) nil)))
          (if (stringp ready) (cons 'ok ready) (cons 'off nil)))))))
 
-;; Compute verified SHA-256 fingerprints for both compiler and CLI self-exe in ONE batched `/usr/bin/stat` call.
+;; Compute verified tool fingerprints for both compiler and CLI self-exe in ONE batched `/usr/bin/stat` call.
+;; Both tools join that call whatever their size, since the full kernel stamp is the default identity.
 ;; Returns `(vec comp-rec self-fp)` where `comp-rec` is `#(comp-real comp-st comp-fp)` or nil.
 (def xac-mc-dual-fps ((mc-dir str) (compiler any)) -> (vec any) (!fs !exec !try)
   (let* ((cpath (if (and (stringp compiler) (fx> (len compiler) 0)) (xac-realpath compiler) nil))
          (spath (xac-mc-self-exe-path nil))
          (cst (if (stringp cpath) (xac-try-stat cpath) nil))
          (sst (if (stringp spath) (xac-try-stat spath) nil))
-         (c-big (and (xac-stat-regular-p cst) (fx> (car cst) 262144)))
-         (s-big (and (xac-stat-regular-p sst) (fx> (car sst) 262144)))
+         (c-reg (xac-stat-regular-p cst))
+         (s-reg (xac-stat-regular-p sst))
          (fps (cond
-                ((and c-big s-big) (xac-macro-stat-fps (list cpath spath)))
-                (c-big (xac-macro-stat-fps (list cpath)))
-                (s-big (xac-macro-stat-fps (list spath)))
+                ((and c-reg s-reg) (xac-macro-stat-fps (list cpath spath)))
+                (c-reg (xac-macro-stat-fps (list cpath)))
+                (s-reg (xac-macro-stat-fps (list spath)))
                 (t nil)))
-         (csfp (if (and c-big (pairp fps)) (car fps) nil))
-         (ssfp (cond ((and c-big s-big (pairp fps) (pairp (cdr fps))) (cadr fps))
-                     ((and (not c-big) s-big (pairp fps)) (car fps))
+         (csfp (if (and c-reg (pairp fps)) (car fps) nil))
+         (ssfp (cond ((and c-reg s-reg (pairp fps) (pairp (cdr fps))) (cadr fps))
+                     ((and (not c-reg) s-reg (pairp fps)) (car fps))
                      (t nil)))
          (cdig (if (xac-stat-regular-p cst) (xac-macro-compiler-digest-fp mc-dir cpath (car cst) csfp) nil))
          (sdig (if (xac-stat-regular-p sst) (xac-macro-compiler-digest-fp mc-dir spath (car sst) ssfp) nil))
@@ -1571,7 +1647,7 @@
                 nil)))
     (vec crec sfp)))
 
-;; Compute a verified compiler binary SHA-256 fingerprint cached inside `mc-dir`, failing closed (nil) on any error.
+;; Compute a verified tool fingerprint, memoizing a portable digest inside `mc-dir` and failing closed (nil) on any error.
 (def xac-mc-comp-fp ((mc-dir str) (compiler any)) -> any (!fs !exec !try)
   (if (not (and (stringp compiler) (fx> (len compiler) 0)))
     nil
@@ -1590,7 +1666,7 @@
       ((and (stringp argv0) (fx> (len argv0) 0)) (xac-realpath argv0))
       (t nil))))
 
-;; Compute the verified SHA-256 fingerprint of the running `alien` CLI driver binary, failing closed (nil) on error.
+;; Compute the verified fingerprint of the running `alien` CLI driver binary, failing closed (nil) on error.
 (def xac-mc-self-fp ((mc-dir str)) -> any (!fs !exec !try)
   (xac-mc-comp-fp mc-dir (xac-mc-self-exe-path nil)))
 

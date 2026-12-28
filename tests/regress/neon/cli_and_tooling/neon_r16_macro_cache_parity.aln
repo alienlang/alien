@@ -2,11 +2,17 @@
 ;; Regression suite for R16 macro-cache soundness (HIGH-1 ambient top-level parity, multi-wave sym guard,
 ;; surviving-defmacro Tier-2 parity, and LOW-1/2 off-center full-binary compiler fingerprint invalidation).
 
-;; Run build/alien with isolated macro-cache environment controls.
+;; Run build/alien with isolated macro-cache environment controls and an exact ALIEN_CACHE_PORTABLE setting.
+;; A nil setting unsets it, so an ambient value in the test runner cannot decide which mode a check covers.
+(def- r16-cli-env ((cache str) (portable any) (args (list str))) -> any !exec
+  (sys-exec (append (append (list "env" "-u" "NO_CACHE" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
+                                  "-u" "ALIEN_SCRIPT_NO_CACHE" "-u" "ALIEN_CACHE_PORTABLE")
+                            (if portable (list (cat "ALIEN_CACHE_PORTABLE=" portable)) nil))
+                    (cons (cat "ALIEN_MACRO_CACHE=" cache) (cons "build/alien" args))) ""))
+
+;; Run build/alien in the default local cache mode.
 (def- r16-cli ((cache str) (args (list str))) -> any !exec
-  (sys-exec (append (list "env" "-u" "NO_CACHE" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
-                          "-u" "ALIEN_SCRIPT_NO_CACHE" (cat "ALIEN_MACRO_CACHE=" cache))
-                    (cons "build/alien" args)) ""))
+  (r16-cli-env cache nil args))
 
 ;; Require subprocess exit 0 and return stdout, else raise with captured diagnostics.
 (def- r16-ok ((r any)) -> str
@@ -26,10 +32,14 @@
                      (string-eq-at name 0 kind) (string-eq-at name (fx- n 4) ".aln"))))
       (r16-entries (cdr names) kind (if hit (cons name acc) acc)))))
 
-;; Compile `src` to `bin` with optional extra CLI flags and return `(bin --call main)` stdout.
-(def- r16-build-run ((cache str) (src str) (bin str) (extra (list str))) -> str !exec
-  (r16-ok (r16-cli cache (append extra (list "--file" src "--bin" bin))))
+;; Compile `src` to `bin` under an exact portable setting, then return `(bin --call main)` stdout.
+(def- r16-build-run-env ((cache str) (portable any) (src str) (bin str) (extra (list str))) -> str !exec
+  (r16-ok (r16-cli-env cache portable (append extra (list "--file" src "--bin" bin))))
   (r16-ok (sys-exec (list bin "--call" "main") "")))
+
+;; Compile `src` to `bin` in the default mode, then return `(bin --call main)` stdout.
+(def- r16-build-run ((cache str) (src str) (bin str) (extra (list str))) -> str !exec
+  (r16-build-run-env cache nil src bin extra))
 
 ;; Verify all 6 CLI modes produce `expected` and identical `--expand-macros` output.
 (def- r16-check-all-modes ((cache str) (xao str) (src str) (tag str) (dir str) (expected str)) -> nil !exec
@@ -263,45 +273,74 @@
                      (string-eq-at name 69 ".sha256"))))
       (r16-comp-entries (cdr names) (if hit (cons name acc) acc)))))
 
-;; Verify LOW-1/2 & MEDIUM-1: off-center byte rewrites invalidate BOTH <=256 KiB direct-hashed wrappers and
-;; >256 KiB sidecar-cached (`comp_*.sha256`) compiler wrappers even with identical size and mtime.
-(def- r16-test-fingerprint ((dir str)) -> nil (!fs !exec)
-  (let* ((wrap1 (cat dir "/wrap-offcenter-144k"))
-         (wrap2 (cat dir "/wrap-offcenter-300k"))
-         (c1 (cat dir "/cache_fp1"))
-         (c2 (cat dir "/cache_fp2"))
+;; Verify one cache mode for LOW-1/2 & MEDIUM-1: rewrites with identical size and mtime invalidate small and
+;; large wrappers alike. Only portable mode hashes a large tool, so only it writes `comp_*.sha256` sidecars.
+(def- r16-fingerprint-mode ((dir str) (tag str) (portable any)) -> nil (!fs !exec)
+  (let* ((want (if (equal portable "1") 1 0))
+         (wrap1 (cat dir "/" tag "-wrap-144k"))
+         (wrap2 (cat dir "/" tag "-wrap-300k"))
+         (c1 (cat dir "/cache_" tag "1"))
+         (c2 (cat dir "/cache_" tag "2"))
          (src (cat dir "/fp_src.aln"))
-         (bin (cat dir "/fp_bin"))
+         (bin (cat dir "/" tag "_bin"))
          (p16k (r16-pad "# pad0123456789\n" 10))
          (p128k (r16-pad "# pad0123456789\n" 13))
          (p256k (r16-pad "# pad0123456789\n" 14))
          (pre (cat "#!/bin/sh\n" p16k "case \"$2\" in xa-expand-program-source|xa-expand-program-source-cacheable) printf '(def main () %s)\\n' "))
          (suf1 (cat " ;; *) exec ./build/alien-compiler \"$@\" ;; esac\n" p128k))
          (suf2 (cat " ;; *) exec ./build/alien-compiler \"$@\" ;; esac\n" p256k)))
-    (write-file src "(defmacro two () `2)\n(def main () (+ 40 (two)))\n")
     (bytes-write-file (cat pre "21" suf1) wrap1 448)
     (r16-ok (sys-exec (list "touch" "-t" "200001010000" wrap1) ""))
     (let ((st (sys-lstat wrap1)))
-      (r16-check (equal (r16-build-run c1 src bin (list "--compiler" wrap1)) "21\n") "144k initial build")
-      (r16-check (null (r16-comp-entries (sys-readdir c1) nil)) "144k wrapper should not write comp_ sidecar")
+      (r16-check (equal (r16-build-run-env c1 portable src bin (list "--compiler" wrap1)) "21\n") (cat tag " 144k initial build"))
+      (r16-check (null (r16-comp-entries (sys-readdir c1) nil)) (cat tag " 144k wrapper should not write comp_ sidecar"))
       (bytes-write-file (cat pre "42" suf1) wrap1 448)
       (r16-ok (sys-exec (list "touch" "-t" "200001010000" wrap1) ""))
-      (r16-check (equal st (sys-lstat wrap1)) "144k stat tuple unexpectedly changed")
-      (r16-check (equal (r16-build-run c1 src bin (list "--compiler" wrap1)) "42\n") "144k rewrite served stale cache")
-      (r16-check (fx= (len (r16-entries (sys-readdir c1) "prog_" nil)) 2) "144k rewrite did not allocate new key"))
+      (r16-check (equal st (sys-lstat wrap1)) (cat tag " 144k stat tuple unexpectedly changed"))
+      (r16-check (equal (r16-build-run-env c1 portable src bin (list "--compiler" wrap1)) "42\n") (cat tag " 144k rewrite served stale cache"))
+      (r16-check (fx= (len (r16-entries (sys-readdir c1) "prog_" nil)) 2) (cat tag " 144k rewrite did not allocate new key")))
     (bytes-write-file (cat pre "21" suf2) wrap2 448)
     (r16-ok (sys-exec (list "touch" "-t" "200001010000" wrap2) ""))
     (let ((st2 (sys-lstat wrap2)))
-      (r16-check (equal (r16-build-run c2 src bin (list "--compiler" wrap2)) "21\n") "300k initial build")
-      (r16-check (fx= (len (r16-comp-entries (sys-readdir c2) nil)) 1) "300k wrapper missing comp_ sidecar")
-      (r16-check (equal (r16-build-run c2 src bin (list "--compiler" wrap2)) "21\n") "300k warm build")
-      (r16-check (fx= (len (r16-comp-entries (sys-readdir c2) nil)) 1) "300k warm build rewrote comp_ sidecar")
+      (r16-check (equal (r16-build-run-env c2 portable src bin (list "--compiler" wrap2)) "21\n") (cat tag " 300k initial build"))
+      (r16-check (fx= (len (r16-comp-entries (sys-readdir c2) nil)) want) (cat tag " 300k wrapper comp_ sidecar count"))
+      (r16-check (equal (r16-build-run-env c2 portable src bin (list "--compiler" wrap2)) "21\n") (cat tag " 300k warm build"))
+      (r16-check (fx= (len (r16-comp-entries (sys-readdir c2) nil)) want) (cat tag " 300k warm build rewrote comp_ sidecar"))
       (bytes-write-file (cat pre "42" suf2) wrap2 448)
       (r16-ok (sys-exec (list "touch" "-t" "200001010000" wrap2) ""))
-      (r16-check (equal st2 (sys-lstat wrap2)) "300k stat tuple unexpectedly changed")
-      (r16-check (equal (r16-build-run c2 src bin (list "--compiler" wrap2)) "42\n") "300k rewrite served stale cache")
-      (r16-check (fx= (len (r16-entries (sys-readdir c2) "prog_" nil)) 2) "300k rewrite did not allocate new key")
-      (r16-check (fx= (len (r16-comp-entries (sys-readdir c2) nil)) 2) "300k rewrite did not update comp_ sidecar"))))
+      (r16-check (equal st2 (sys-lstat wrap2)) (cat tag " 300k stat tuple unexpectedly changed"))
+      (r16-check (equal (r16-build-run-env c2 portable src bin (list "--compiler" wrap2)) "42\n") (cat tag " 300k rewrite served stale cache"))
+      (r16-check (fx= (len (r16-entries (sys-readdir c2) "prog_" nil)) 2) (cat tag " 300k rewrite did not allocate new key"))
+      (r16-check (fx= (len (r16-comp-entries (sys-readdir c2) nil)) (fx* want 2)) (cat tag " 300k rewrite comp_ sidecar count")))))
+
+;; Verify that one launcher hard-linked into two folders keeps two macro entries in a local mode. The inode, size
+;; and timestamps are literally the same file, so only the canonical path can tell the siblings apart.
+(def- r16-hardlink-mode ((dir str) (tag str) (portable any)) -> nil (!fs !exec)
+  (let* ((x (cat dir "/" tag "-x"))
+         (y (cat dir "/" tag "-y"))
+         (cache (cat dir "/cache_" tag))
+         (src (cat dir "/fp_src.aln"))
+         (bin (cat dir "/" tag "_bin"))
+         (fake (lambda (v) (cat "#!/bin/sh\ncase \"$2\" in xa-expand-program-source|xa-expand-program-source-cacheable) printf '(def main () " v ")\\n' ;; *) exec ./build/alien-compiler \"$@\" ;; esac\n"))))
+    (r16-ok (sys-exec (list "mkdir" "-p" "--" x y) ""))
+    (bytes-write-file "#!/bin/sh\nexec \"$(dirname \"$0\")/real-compiler\" \"$@\"\n" (cat x "/alien-compiler") 448)
+    (bytes-write-file (fake "21") (cat x "/real-compiler") 448)
+    (bytes-write-file (fake "42") (cat y "/real-compiler") 448)
+    (r16-ok (sys-exec (list "ln" "--" (cat x "/alien-compiler") (cat y "/alien-compiler")) ""))
+    (r16-check (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" (cat x "/alien-compiler") (cat y "/alien-compiler")) "")) 0)
+               (cat tag " launchers are not one hard-linked file"))
+    (r16-check (equal (r16-build-run-env cache portable src bin (list "--compiler" (cat x "/alien-compiler"))) "21\n") (cat tag " hard-link X"))
+    (r16-check (equal (r16-build-run-env cache portable src bin (list "--compiler" (cat y "/alien-compiler"))) "42\n") (cat tag " hard-link Y served X"))
+    (r16-check (fx= (len (r16-entries (sys-readdir cache) "prog_" nil)) 2) (cat tag " hard-links shared a macro entry"))))
+
+;; The default mode writes no digest sidecar, portable mode keeps the old sidecar counts, and a hard-linked
+;; launcher stays local both when the variable is unset and when it holds 0, since only 1 opts in.
+(def- r16-test-fingerprint ((dir str)) -> nil (!fs !exec)
+  (write-file (cat dir "/fp_src.aln") "(defmacro two () `2)\n(def main () (+ 40 (two)))\n")
+  (r16-fingerprint-mode dir "local" nil)
+  (r16-fingerprint-mode dir "portable" "1")
+  (r16-hardlink-mode dir "hardlink" nil)
+  (r16-hardlink-mode dir "hardlink0" "0"))
 
 ;; Run all R16 macro-cache parity, precision, and compiler-fingerprint checks inside a private 0700 temp directory.
 (def main () -> str (!fs !exec !io !try)

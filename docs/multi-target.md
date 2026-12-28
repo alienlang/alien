@@ -978,7 +978,7 @@ make test-mt
   - **All-target `--mod-cache [dir]`:** Passing `--mod-cache [dir]` (or setting `ALIEN_MOD_CACHE=<dir>`)
     enables a private mode-`0700` content-addressed module frontend (per-module import metadata and parsed
     compiler input forms on `--out-obj` builds) and single-output build cache (verified on Linux ELF, Apple
-    Silicon Mach-O `.o`, and Wasm32 targets). It keys entries on verified CLI and compiler SHA-256 digests,
+    Silicon Mach-O `.o`, and Wasm32 targets). It keys entries on verified CLI and compiler fingerprints, which are the canonical path with the full kernel stamp by default and SHA-256 digests only under `ALIEN_CACHE_PORTABLE=1`, plus
     exact source byte hashes, and a deny-by-default allowlist of output-affecting flags (including `--opt`
     binary and `--opt-laws` content digests), with key-bound SHA-256 integrity checks, atomic staged writes,
     and bounded pruning.
