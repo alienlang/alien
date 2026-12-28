@@ -127,7 +127,11 @@
       "bench/jsonschema/run.aln" "bench/jsonschema/alien_arm.aln" "bench/jsonschema/fixtures.aln"
       "bench/datalog/fixtures.aln" "bench/datalog/datalog_alien.aln" "bench/datalog/run.aln"
       "bench/ann/alien_arm.aln" "bench/ann/run.aln"
-      "bench/textidx/alien_arm.aln" "bench/textidx/run.aln"))
+      "bench/textidx/alien_arm.aln" "bench/textidx/run.aln"
+      "bench/touch/bench_clean_aot_edit.aln"
+      "bench/touch/bench_abi.aln"
+      "bench/touch/bench_abi_s.als"
+      "bench/touch/edit_reload_host.aln"))
 
   ;; Test source formatter manifest, part 1 (plain repository-relative paths only).
   ;; Formatter manifest chunk 01 (kept well below the 150-LOC function cap).

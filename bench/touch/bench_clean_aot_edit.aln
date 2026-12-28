@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; bench/touch/bench_clean_aot_edit.aln -- Bounded Linux 1-line edit rebuild
 ;;; probe comparing:
-;;;   1. Alien AMBC/AMDP incremental compile (touch.inc_compile) + real C11
-;;;      ext/touch/core live am_bc_apply_delta_unverified + am_app_hot_reload_live swap
+;;;   1. Alien AMBC/AMDP incremental compile (touch.inc_compile) + Pure Alien host
+;;;      driving ext/touch/core am_bc_apply_delta_unverified + am_app_hot_reload_live swap
 ;;;   2. Alien Direct ARM64 AOT full clean rebuild (emit_arm64) + perf stat
 ;;;   3. Generated Kotlin 1-line edit under warm Gradle 8.11.1 + Kotlin 2.1.21
 ;;;      daemon (:app:compileDebugKotlin and :app:assembleDebug) with strict
@@ -397,7 +397,7 @@
         (cat "compile " stem))
       (build-reload-leaves dir target (cdr rows) (cons obj objs)))))
 
-;; Build the Alien live-edit verifier once, linking it to the C11 engine under test.
+;; Build the Pure Alien live-edit verifier once, linking it to the C11 engine under test.
 (def- build-reload-verifier ((clang str) (work-dir str)) -> str (!exec !fs !fs-ro !io)
   (let* ((bin-p (cat work-dir "/verify_amdp_reload"))
          (host-o (cat work-dir "/edit_reload_host.o"))
@@ -462,10 +462,12 @@
                                            (if full-poison (list "--full-poison") nil))
                                    (cat id " c11 live AMDP reload"))))
                    (cols (split-byte out 44 0 (len out) 0 nil))
+                   (_ (if (= (len cols) 4) 0 (error "bench_clean_aot_edit: malformed reload host output")))
                    (delta-us (parse-int (nth 0 cols)))
                    (reload-us (parse-int (nth 1 cols)))
                    (rt-tot-us (parse-int (nth 2 cols)))
                    (diff-b (parse-int (nth 3 cols))))
+              (if (> diff-b 20) 0 (error "bench_clean_aot_edit: empty reload diff patch"))
               (print (cat "  [amdp " id "] mode=FAST recompiled_fns=" (str (ic/incstats-recompiled-fns st1))
                           " cold=" (str (timestat-median-us cold-st)) "us inc=" (str (timestat-median-us inc-st))
                           "us noop=" (str (timestat-median-us noop-st)) "us amdp=" (str (len amdp1))
@@ -481,6 +483,7 @@
                    "        \"cold_compile_us\": " (stat-json cold-st) ",\n"
                    "        \"inc_1fn_compile_us\": " (stat-json inc-st) ",\n"
                    "        \"noop_comment_us\": " (stat-json noop-st) ",\n"
+                   "        \"host_driver\": \"pure_alien\",\n"
                    "        \"c11_live_verify\": \"PASS\",\n"
                    "        \"c11_apply_delta_exact\": true,\n"
                    "        \"c11_same_schema_no_reset\": true,\n"
@@ -1155,13 +1158,28 @@
       0
       (error (cat "bench_clean_aot_edit: " (str (at res 1)))))))
 
-;; Exercise the actual C11 engine on both live edits without requiring the Android SDK or Gradle.
+;; Exercise the actual C11 engine on both live edits and negative witnesses without requiring Gradle/SDK.
 (def- live-self-check ((dir str)) -> i64 (!exec !fs !fs-ro !io)
-  (let ((clang (sh/which "clang")))
+  (let* ((env-cc (sh/getenv-or "CLANG" ""))
+         (clang (if (> (len env-cc) 0)
+                  (if (= (byte env-cc 0) 47) (if (sh/exec-p env-cc) env-cc nil) (sh/which env-cc))
+                  (sh/which "clang"))))
     (if (null clang) (progn (print "[SKIP] live edit verifier: clang not found") 0)
-      (let ((bin (build-reload-verifier clang dir)) (ws (all-edit-workloads)))
+      (let* ((_ (must-exec-to 15 (list "mkdir" "-p" dir) "prepare live edit check directory"))
+             (bin (build-reload-verifier clang dir))
+             (ws (all-edit-workloads))
+             (b-p (cat dir "/pulse_feed_base.ambc"))
+             (t-p (cat dir "/pulse_feed_target.ambc"))
+             (d-p (cat dir "/pulse_feed_delta.amdp")))
         (probe-amdp (car ws) dir bin t)
         (probe-amdp (cadr ws) dir bin t)
+        ;; Negative witnesses: wrong baseline text, wrong edited text, and corrupted target must fail closed.
+        (if (= (execresult-status (run-exec-to 20 (list bin b-p t-p d-p "wrong baseline" "PulseEdit 0" "--full-poison"))) 7) 0
+          (error "bench_clean_aot_edit: reload host accepted wrong baseline witness"))
+        (if (= (execresult-status (run-exec-to 20 (list bin b-p t-p d-p "Pulse 0" "wrong edited" "--full-poison"))) 12) 0
+          (error "bench_clean_aot_edit: reload host accepted wrong edited witness"))
+        (if (= (execresult-status (run-exec-to 20 (list bin b-p b-p d-p "Pulse 0" "PulseEdit 0" "--full-poison"))) 4) 0
+          (error "bench_clean_aot_edit: reload host accepted mismatched target bytecode"))
         (print "[PASS] live edit verifier: PulseFeed and AlienPic")
         0))))
 
@@ -1170,7 +1188,11 @@
   (let ((args (cdr (sys-argv))))
     (cond
       ((equal args (list "--self-check")) (edit-self-check))
-      ((equal args (list "--self-check-live")) (sh/with-temp-dir "touch-edit" live-self-check))
+      ((or (equal args (list "--self-check-live")) (equal args (list "--reload-check")))
+       (sh/with-temp-dir "touch-edit" live-self-check))
+      ((and (= (len args) 2) (or (equal (car args) "--self-check-live") (equal (car args) "--reload-check"))
+            (> (len (cadr args)) 0) (= (byte (cadr args) 0) 47))
+       (live-self-check (cadr args)))
       (t (let ((opts (parse-cli args (make-probeopts "" "" "" "all" 5 180 90))))
            (if (equal (probeopts-out-path opts) "")
              (progn (print-err "usage: bench_clean_aot_edit.aln --out FILE [--work DIR] [--bin-dir DIR] [--workload pulse_feed|alienpic|all] [--reps N] or --self-check[-live]") 2)

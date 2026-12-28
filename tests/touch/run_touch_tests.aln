@@ -1014,6 +1014,7 @@
       "bench/touch/engine_probe.aln"
       "bench/touch/engine_stats.aln"
       "bench/touch/bench_aot_arm64.aln"
+      "bench/touch/bench_clean_aot_edit.aln"
       "bench/touch/bench_abi.aln"
       "bench/touch/bench_abi_s.als"
       "bench/touch/edit_reload_host.aln"
