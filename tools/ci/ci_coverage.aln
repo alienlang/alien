@@ -37,7 +37,11 @@
     extract-recipe-script-refs
     extract-test-domains
     check-ci-coverage
-    run-self-test)
+    run-self-test
+    ;; For ci_required.aln.
+    leading-spaces yaml-block-scalar-p unquote-yaml-scalar find-yaml-kv-colon wf-st
+    scan-workflow-yaml join-mk-cont-loop collect-summary-result-map strip-unquoted-comment advance-quote-state
+    split-shell-cmds-loop tokenize-shell-cmd shell-assign-p st-assert st-sum)
 
   ;; ===========================================================================
   ;; Character & Token Helpers
@@ -96,7 +100,7 @@
              (t (unquoted-hash-pos ln (fx+ i 1) n 34))))))))
 
   ;; Strip `#...` comment outside quotes from `ln`.
-  (def- strip-unquoted-comment ((ln str)) -> str
+  (def strip-unquoted-comment ((ln str)) -> str
     (let ((p (unquoted-hash-pos ln 0 (len ln) 0)))
       (if (fx< p (len ln)) (sub ln 0 p) ln)))
 
@@ -186,7 +190,7 @@
         (keep-valid-test-targets (cdr toks) (if (valid-test-target-p t0) (cons t0 acc) acc)))))
 
   ;; O(N) join of physical lines ending in trailing `\` into logical lines via reversed fragments.
-  (def- join-mk-cont-loop ((ls (list str)) (parts (list str)) (in-cont bool) (acc (list str))) -> (list str)
+  (def join-mk-cont-loop ((ls (list str)) (parts (list str)) (in-cont bool) (acc (list str))) -> (list str)
     (if (null ls)
       (reverse (if in-cont (cons (join-space-rev parts) acc) acc))
       (let* ((raw (strip-cr (car ls)))
@@ -334,7 +338,7 @@
   ;; ===========================================================================
 
   ;; Count leading ASCII space bytes on `ln`.
-  (def- leading-spaces ((ln str) (i i64) (n i64)) -> i64
+  (def leading-spaces ((ln str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx= (at ln i) 32)) (leading-spaces ln (fx+ i 1) n) i))
 
   ;; Verify optional chomping/indent modifier chars after `|` or `>` (`[1-9]?[+-]?` or `[+-]?[1-9]?`).
@@ -347,7 +351,7 @@
           nil))))
 
   ;; True when `s` is a YAML block-scalar indicator (`|`, `>`, optionally followed by digit 1..9 and/or `-`/`+`).
-  (def- yaml-block-scalar-p ((s str)) -> bool
+  (def yaml-block-scalar-p ((s str)) -> bool
     (let* ((t0 (s/trim (strip-unquoted-comment s)))
            (n (len t0)))
       (if (or (fx= n 0) (fx> n 3))
@@ -358,7 +362,7 @@
             (yaml-block-mod-ok-p t0 1 n))))))
 
   ;; Unwrap a single- or double-quoted inline YAML string scalar (returning `s` unchanged if unquoted).
-  (def- unquote-yaml-scalar ((s str)) -> str
+  (def unquote-yaml-scalar ((s str)) -> str
     (let* ((tr (s/trim s))
            (n (len tr)))
       (if (and (fx>= n 2)
@@ -389,7 +393,7 @@
                  (or (equal inner "true") (equal inner "TRUE")))))))
 
   ;; Find the YAML mapping key/value split colon (`:` at end of line or followed by space), or -1.
-  (def- find-yaml-kv-colon ((s str) (i i64) (n i64)) -> i64
+  (def find-yaml-kv-colon ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       -1
       (let ((b (at s i)))
@@ -443,7 +447,7 @@
   ;;  13: has-sum (bool)        14: sum-needs (map str bool)
   ;;  15: job-dis-m (map str bool)   16: job-shards (map str (map str i64))
   ;;  17: blocks (list (pair str (list str)))
-  (def- wf-st ((mode i64) (blk-ind i64) (in-jobs bool) (jobs-ind i64) (cur-job str) (job-ind i64)
+  (def wf-st ((mode i64) (blk-ind i64) (in-jobs bool) (jobs-ind i64) (cur-job str) (job-ind i64)
                (in-steps bool) (steps-ind i64) (step-ind i64) (step-dis bool) (step-lines (list str))
                (lctx i64) (lind i64) (has-sum bool) (sum-needs (map str bool))
                (jdis-m (map str bool)) (jsh-m (map str (map str i64)))
@@ -535,7 +539,7 @@
 
   ;; Strict O(N) structural YAML scanner over GitHub Actions workflow lines ->
   ;; `#(job-run-blocks has-summary-bool summary-needs-map job-disabled-map job-shards-map)`.
-  (def- scan-workflow-yaml ((ls (list str)) (st (vec any))) -> (vec any)
+  (def scan-workflow-yaml ((ls (list str)) (st (vec any))) -> (vec any)
     (if (null ls)
       (let ((b1 (flush-step-run (at st 4) (at st 9) (at st 10) (at st 17))))
         (vec (reverse b1) (at st 13) (at st 14) (at st 15) (at st 16)))
@@ -622,7 +626,7 @@
   ;; ===========================================================================
 
   ;; Advance quote state `q` (`0`=none, `39`=single, `34`=double) across `s[i..n)`, returning final quote state.
-  (def- advance-quote-state ((s str) (i i64) (n i64) (q i64)) -> i64
+  (def advance-quote-state ((s str) (i i64) (n i64) (q i64)) -> i64
     (if (fx>= i n)
       q
       (let ((b (at s i)))
@@ -687,7 +691,7 @@
     (if (and (fx< i n) (fx= (at s i) 9)) (strip-leading-tabs s (fx+ i 1) n) (sub s i n)))
 
   ;; Split an unquoted-comment-stripped shell line into `(cmd . sep)` pairs.
-  (def- split-shell-cmds-loop ((s str) (i i64) (n i64) (q i64) (start i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (def split-shell-cmds-loop ((s str) (i i64) (n i64) (q i64) (start i64) (acc (list (pair str str)))) -> (list (pair str str))
     (if (fx>= i n)
       (let ((tail (s/trim (sub s start n))))
         (reverse (if (fx> (len tail) 0) (cons (cons tail "") acc) acc)))
@@ -734,7 +738,7 @@
              (t (scan-shell-word-end s (fx+ i 1) n 34 t))))))))
 
   ;; Tokenize a single shell command into `(list (pair word quoted-p))`.
-  (def- tokenize-shell-cmd ((s str) (i i64) (n i64) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (def tokenize-shell-cmd ((s str) (i i64) (n i64) (acc (list (pair str bool)))) -> (list (pair str bool))
     (cond
       ((fx>= i n) (reverse acc))
       ((hws-p (at s i)) (tokenize-shell-cmd s (fx+ i 1) n acc))
@@ -755,7 +759,7 @@
           nil))))
 
   ;; True when `w` is a shell `NAME=VAL` assignment prefix.
-  (def- shell-assign-p ((w str)) -> bool
+  (def shell-assign-p ((w str)) -> bool
     (let ((eq (s/index-of w "=")))
       (and (fx> eq 0)
            (let ((b0 (at w 0)))
@@ -1068,7 +1072,7 @@
              (scan-summary-lines (cdr ls) (at hd 0) (at hd 1) m1)))))))
 
   ;; Build O(1)-lookup map of all executable `needs.<job>.result` references across `ci-summary` `run:` blocks in O(S).
-  (def- collect-summary-result-map ((blocks (list (pair str (list str)))) (m (map str bool))) -> (map str bool)
+  (def collect-summary-result-map ((blocks (list (pair str (list str)))) (m (map str bool))) -> (map str bool)
     (if (null blocks)
       m
       (let ((blk (car blocks)))
@@ -2222,13 +2226,13 @@
   ;; ===========================================================================
 
   ;; Check one boolean self-test assertion and return updated fail count.
-  (def- st-assert ((ok bool) (msg str) (fails i64)) -> i64 !io
+  (def st-assert ((ok bool) (msg str) (fails i64)) -> i64 !io
     (if ok
       fails
       (progn (print-err (cat "[FAIL] ci_coverage self-test: " msg)) (fx+ fails 1))))
 
   ;; Minimal `ci-summary` rollup block requiring job `jid` in both `needs:` and `needs.<jid>.result`.
-  (def- st-sum ((jid str)) -> str
+  (def st-sum ((jid str)) -> str
     (cat "  ci-summary:\n    needs: [" jid "]\n    steps:\n      - run: test \"${{ needs." jid ".result }}\" = success\n"))
 
   ;; Run all 46 positive and negative mutant self-tests for `ci_coverage`. Returns 0 on pass, >0 fail count on failure.

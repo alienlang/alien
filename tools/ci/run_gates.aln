@@ -1,0 +1,314 @@
+#!/usr/bin/env alien-run
+;;; tools/ci/run_gates.aln -- Run independent CI gates at the same time and report every one of them by name
+;;; Each argument is one gate, `name@SECS: command`, so the workflow text stays the only list of them. Names are lowercase
+;;; letters, digits and dashes. SECS is the time limit of that gate.
+;;; Each command runs under `bash -eo pipefail -c` with a TMPDIR of its own, and what it leaves running is killed. The runner prints a line when a
+;;; gate starts, and its whole output as soon as it ends, so a job that is stopped has already shown every finished gate and
+;;; named the running ones. `alien-run` hands on the stdout of a script only when it ends, so the runner writes to file
+;;; descriptor 3, which the caller must open with `exec 3>&1` on a line before. One line for each gate follows at the end, in the given order. A failed gate never stops another.
+;;; GitHub does not interpret `::command::` lines of a gate, and [SKIP] lines are repeated outside the fold.
+;;; `--budget SECS` refuses the run when its slowest allowed course, every gate taking its whole limit, would take longer.
+;;; Exit code: 0 when every gate passed, 1 when one failed or timed out, 2 for a usage error, which includes a malformed
+;;; gate, a repeated name, an empty list and a gate next to --self-test or --help. No named gate is left out silently.
+;;; Usage: build/alien-run --lib-dir lib tools/ci/run_gates.aln [--jobs N] [--budget SECS] 'NAME@SECS: COMMAND'...
+;;;        build/alien-run --lib-dir lib tools/ci/run_gates.aln --self-test
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(type Gate (tuple str i64 str))
+(type GateRes (tuple i64 str i64 bool))
+
+;; Seconds between the time limit of a gate and the SIGKILL for one that ignores SIGTERM.
+(def- grace () -> i64 5)
+
+;; Declare the command line options. Both numbers are read by `small-num`, because 'pos-int stops at a huge one.
+(def- cli-specs () -> (list any)
+  (list (list "jobs" 'str "-j" "4" "Gates that run at once (1..16; default 4)")
+    (list "budget" 'str nil "99999" "Refuse limits whose slowest course takes longer than this many seconds")))
+
+;; Value of a decimal number from 1 to 99999, or 0 for any other text.
+(def- small-num ((x str)) -> i64
+  (if (and (fx> (len x) 0) (fx<= (len x) 5) (s/digits-p x)) (or (s/parse-int-strict x) 0) 0))
+
+;; True when every byte of `name` from `i` on is a lowercase letter, a digit or a dash.
+(def- name-bytes-ok? ((name str) (i i64)) -> bool
+  (if (fx>= i (len name)) t
+    (let ((c (byte name i)))
+      (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 45)) (name-bytes-ok? name (fx+ i 1))))))
+
+;; Parse gate arguments into `(ok . gates)` in the given order, or `(err . message)` for the first bad one.
+(def- parse-gates ((args (list str)) (seen (map str bool)) (acc (list Gate))) -> (pair sym any)
+  (if (null args)
+    (if (null acc) (cons 'err "no gates given") (cons 'ok (reverse acc)))
+    (let* ((arg (car args)) (colon (string-find arg ": " 0)) (head (if (fx> colon 0) (sub arg 0 colon) ""))
+           (at-sign (string-find head "@" 0)) (name (if (fx> at-sign 0) (sub head 0 at-sign) ""))
+           (secs (if (fx> at-sign 0) (small-num (sub head (fx+ at-sign 1) (len head))) 0))
+           (cmd (if (fx> colon 0) (s/trim (sub arg (fx+ colon 2) (len arg))) "")))
+      (cond
+        ((or (equal name "") (equal cmd "") (fx= secs 0) (not (name-bytes-ok? name 0)))
+         (cons 'err (cat "expected `name@SECS: command`, got: " arg)))
+        ((has seen name) (cons 'err (cat "gate named twice: " name)))
+        (t (parse-gates (cdr args) (put seen name t) (cons (vec name secs cmd) acc)))))))
+
+;; Insert `x` into an ascending list.
+(def- insert-num ((x i64) (xs (list i64)) (seen (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (append (reverse seen) (cons x xs)) (insert-num x (cdr xs) (cons (car xs) seen))))
+
+;; `n` zeros in front of `acc`.
+(def- zeros ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0 acc))))
+
+;; Seconds after which the last gate has ended when each one takes its whole limit. `loads` holds, in ascending order, when
+;; each slot is free. A gate that ends earlier frees its slot earlier, so no other course takes longer.
+(def- slowest ((gates (list Gate)) (loads (list i64)) (worst i64)) -> i64
+  (if (null gates) worst
+    (let ((end (fx+ (car loads) (fx+ (at (car gates) 1) (grace)))))
+      (slowest (cdr gates) (insert-num end (cdr loads) nil) (if (fx> end worst) end worst)))))
+
+;; Shell text that runs command $3 for at most $2 seconds with its output in file $1, then kills whatever it has left running.
+;; A child with a `timeout` or a session of its own is in another process group, so the limit alone would not end it. All of
+;; them carry the mark CI_GATE. The file keeps such a child from holding a pipe open, which would delay every other result.
+(def- supervisor () -> str
+  (cat "exec 3>&-\nenv \"CI_GATE=$1\" timeout -k " (str (grace)) " \"$2\" bash -eo pipefail -c \"$3\" >\"$1\" 2>&1 && rc=0 || rc=$?\n"
+    "for i in 1 2 3 4 5; do\n  p=$(grep -lszxF \"CI_GATE=$1\" /proc/[0-9]*/environ 2>/dev/null | tr -dc '0-9\\n')\n"
+    "  [ -n \"$p\" ] || break\n  kill -KILL $p 2>/dev/null; sleep 0.1\ndone\nexit \"$rc\"\n"))
+
+;; Run one gate and return its exit code, output, duration in ms and whether its time limit ended it.
+(def- run-gate ((g Gate) (root str)) -> GateRes (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/path-join root (at g 0))) (log (sh/path-join root (cat "." (at g 0) ".log"))) (t0 (sys-time-ns))
+         (_ (if (sh/mkdir-p tmp) nil (error (cat "cannot create the private TMPDIR of " (at g 0)))))
+         (r (sh/exec-env (list (cons "TMPDIR" tmp)) (list "/usr/bin/env" "bash" "-c" (supervisor) "gate" log (str (at g 1)) (at g 2)) ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)) (rc (at r 0)))
+    (vec rc (cat (read-file log) (at r 1) (at r 2)) ms (and (or (fx= rc 124) (fx= rc 137)) (fx>= ms (fx* (at g 1) 1000))))))
+
+;; Actor that runs one gate and sends the result, also for an error in the runner itself.
+(def- gate-worker ((parent any) (g Gate) (root str)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (let ((r (xa-try (lambda () (run-gate g root)))))
+    (send parent (vec 'gate-done (at g 0) (if (eq (at r 0) 'ok) (at r 1) (vec 1 (cat "run_gates: " (str (at r 1))) 0 nil))))))
+
+;; Status word of one result.
+(def- status ((r GateRes)) -> str
+  (cond ((at r 3) "[FAIL-TIMEOUT]") ((not (fx= (at r 0) 0)) "[FAIL]") ((null (tk/skip-scan (at r 1))) "[PASS]") (t "[PASS-WITH-SKIPS]")))
+
+;; One line for a result: status, name, exit code of a failure and duration.
+(def- summary-line ((name str) (r GateRes)) -> str
+  (cat (status r) " gate " name (if (fx= (at r 0) 0) "" (cat " rc=" (str (at r 0)))) " (" (str (at r 2)) " ms)"))
+
+;; Text of a gate with the older `##[command]` form broken up, which the log view reads anywhere in a line.
+(def- plain ((text str)) -> str (s/replace-all text "##[" "## ["))
+
+;; Write each line to file descriptor 3 at once.
+(def- say ((lines (list str))) -> i64 (!io !fs)
+  (if (null lines) 0
+    (let* ((text (cat (car lines) "\n")) (n (len text)))
+      (if (fx= (sys-fd-write-bytes 3 text 0 n) n) (say (cdr lines)) (error "run_gates: cannot write to file descriptor 3")))))
+
+;; A line of a gate for a place where GitHub reads commands: `::` is broken up too, twice because one pass leaves a pair in `:::`.
+(def- no-command ((line str)) -> str (s/replace-all (s/replace-all (plain line) "::" ": :") "::" ": :"))
+
+;; Indented lines, in their order.
+(def- indent ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc) (indent (cdr lines) (cons (cat "  " (no-command (car lines))) acc))))
+
+;; The skips of a gate that passed, indented. The output of a failed gate is not folded, so it needs no copy.
+(def- skip-lines ((r GateRes)) -> (list str) (if (fx= (at r 0) 0) (indent (tk/skip-scan (at r 1)) nil) nil))
+
+;; Print the whole output of a gate that has ended, folded when it passed. Between the two token lines GitHub reads no
+;; commands, so the output can neither close the fold nor make an annotation. The token is random, so no gate can print it.
+(def- print-output ((name str) (r GateRes)) -> i64 (!io !fs !fs-ro)
+  (let ((ok (fx= (at r 0) 0)) (line (summary-line name r)) (token (sh/rand-hex 16)))
+    (say (list (if ok (cat "::group::" line) (cat "=== " line " ===")) (cat "::stop-commands::" token) (s/rstrip-nl (plain (at r 1)))
+           (cat "::" token "::") (if ok "::endgroup::" (cat "=== end of " name " ==="))))
+    (say (skip-lines r))))
+
+;; Start the gates in `queue` while a slot is free, print each result when it arrives and return all of them by name.
+;; `running` maps each live worker to its gate. A worker that ends without a result counts as a failed gate.
+(def- pump ((queue (list Gate)) (running (map any str)) (free i64) (root str) (done (map str GateRes))) -> (map str GateRes) (!io !fs !fs-ro !exec !actors !try)
+  (cond
+    ((and (pairp queue) (fx> free 0))
+     (let* ((g (car queue)) (_ (say (list (cat "[RUN] gate " (at g 0) " (limit " (str (at g 1)) " s)")))) (pid (spawn gate-worker (list (self) g root))))
+       (monitor pid)
+       (pump (cdr queue) (put running pid (at g 0)) (fx- free 1) root done)))
+    ((fx= (map-len running) 0) done)
+    (t
+     (let* ((ev (recv-match ((vec 'gate-done name r) (vec name r nil)) ((list 'down pid why) :when (has running pid) (vec (get running pid) (vec 1 (cat "run_gates: worker ended: " (str why)) 0 nil) pid))))
+            (name (at ev 0))
+            (r (at ev 1))
+            (pid (at ev 2)))
+       (if (not (has done name)) (print-output name r) nil)
+       (pump queue (if (null pid) running (del running pid)) (if (null pid) free (fx+ free 1)) root (if (has done name) done (put done name r)))))))
+
+;; One line for each gate in the given order, with its skips.
+(def- summary-lines ((gates (list Gate)) (done (map str GateRes)) (acc (list str))) -> (list str)
+  (if (null gates) acc
+    (let* ((name (at (car gates) 0)) (r (get-or done name (vec 1 "" 0 nil))))
+      (summary-lines (cdr gates) done
+        (append acc (cons (if (has done name) (summary-line name r) (cat "[FAIL] gate " name " has no result")) (skip-lines r)))))))
+
+;; Number of gates that did not pass. A gate without a result did not pass.
+(def- count-fails ((gates (list Gate)) (done (map str GateRes)) (n i64)) -> i64
+  (if (null gates) n
+    (let ((r (get-or done (at (car gates) 0) (vec 1 "" 0 nil)))) (count-fails (cdr gates) done (if (fx= (at r 0) 0) n (fx+ n 1))))))
+
+;; Run the gates, at most `jobs` at once, and return the exit code.
+(def- run-gates ((gates (list Gate)) (jobs i64) (worst i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "ci-gates"
+    (lambda ((root str)) -> i64
+      (let* ((t0 (sys-time-ns)) (n (len gates)) (_ (say (list (cat "=== " (str n) " gates, " (str jobs) " at once, at most " (str worst) " s ==="))))
+             (done (pump gates (make-map) jobs root (make-map))) (fails (count-fails gates done 0)) (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (say (cons "=== CI gate summary ===" (summary-lines gates done nil)))
+        (say (list (cat "=== CI gates: PASS=" (str (fx- n fails)) " FAIL=" (str fails) " of " (str n) " (" (str ms) " ms) ===")))
+        (if (fx= fails 0) 0 1)))))
+
+;; Path of this script.
+(def- script-path () -> str !exec (sh/getenv-or "ALIEN_SCRIPT_PATH" "tools/ci/run_gates.aln"))
+
+;; Command that runs this script with `args` as the workflow does. While it runs, its output is in the file $OUT.
+(def- self-argv ((args (list str))) -> (list str) !exec
+  (append (list "bash" "-c" "OUT=$(mktemp); export OUT RUN_GATES_SELF_TEST=1; exec 3>\"$OUT\"; build/alien-run --lib-dir lib \"$0\" \"$@\" >&3 2>&1; rc=$?; cat \"$OUT\"; rm -f \"$OUT\"; exit $rc" (script-path))
+    args))
+
+;; One `sh/run-parallel` job for each self-test case.
+(def- case-jobs ((cs (list any)) (acc (list any))) -> (list any) !exec
+  (if (null cs) (reverse acc) (case-jobs (cdr cs) (cons (vec (at (car cs) 0) (self-argv (at (car cs) 1)) nil nil 120) acc))))
+
+;; True when `out` holds every one of the texts from `i` on, one after the other.
+(def- in-order? ((out str) (i i64) (wants (list str))) -> bool
+  (or (null wants)
+      (let ((hit (string-find out (car wants) i))) (and (fx>= hit 0) (in-order? out (fx+ hit (len (car wants))) (cdr wants))))))
+
+;; Self-test cases of runs: #(label arguments exit-code texts-in-order text-that-must-not-occur).
+(def- run-cases-list () -> (list any)
+  (list
+    (vec "all gates pass, folded, and a skip is repeated outside the fold" (list "--jobs" "1" "a@20: echo one" "b-2@20: echo '  [SKIP] x: tool not found'") 0
+         (list "[RUN] gate a (limit 20 s)" "::group::[PASS] gate a (" "\none\n" "::endgroup::\n[RUN] gate b-2" "::group::[PASS-WITH-SKIPS] gate b-2 (" "::endgroup::\n  [SKIP] x: tool not found\n"
+               "=== CI gate summary ===\n[PASS] gate a (" "\n[PASS-WITH-SKIPS] gate b-2 (" "\n  [SKIP] x: tool not found\n=== CI gates: PASS=2 FAIL=0 of 2") "=== [")
+    (vec "a skip that is repeated outside the fold holds no command" (list "a@20: echo '[SKIP] ::error::x :::y ##[error]z'") 0
+         (list "\n[SKIP] ::error::x :::y ## [error]z\n" "::endgroup::\n  [SKIP] : :error: :x : : :y ## [error]z\n=== CI gate summary" "\n  [SKIP] : :error: :x : : :y ## [error]z\n=== CI gates") "  [SKIP] ::")
+    (vec "a planted failure fails the run and is not folded, and the gates around it still run and report" (list "--jobs" "1" "a@20: echo first" "bad@20: echo why >&2; exit 7" "z@20: echo last") 1
+         (list "::group::[PASS] gate a (" "first" "\n=== [FAIL] gate bad rc=7 (" "why" "=== end of bad ===" "::group::[PASS] gate z (" "last"
+               "=== CI gate summary ===\n[PASS] gate a (" "\n[FAIL] gate bad rc=7 (" "\n[PASS] gate z (" "PASS=2 FAIL=1 of 3") "::group::[FAIL")
+    (vec "the summary keeps the given order when the gates end in another one" (list "--jobs" "2" "a@20: until grep -q 'PASS. gate b' $OUT; do sleep 0.05; done" "b@20: true") 0
+         (list "::group::[PASS] gate b (" "::group::[PASS] gate a (" "=== CI gate summary ===\n[PASS] gate a (" "\n[PASS] gate b (") "[FAIL")
+    (vec "failures at both ends do not hide a passing gate" (list "--jobs" "2" "first@20: exit 3" "middle@20: echo reached" "last@20: exit 5") 1
+         (list "=== CI gate summary ===\n[FAIL] gate first rc=3" "\n[PASS] gate middle (" "\n[FAIL] gate last rc=5" "PASS=1 FAIL=2 of 3") "::group::[FAIL")
+    (vec "a failure in front of a pipe or a later command counts" (list "p@20: false | cat" "q@20: false; echo go on") 1
+         (list "\n[FAIL] gate p rc=1" "\n[FAIL] gate q rc=1" "PASS=0 FAIL=2 of 2") "go on\n")
+    (vec "a command that does not exist fails" (list "a@20: /no/such/command") 1 (list "[FAIL] gate a rc=127") "[PASS")
+    (vec "a gate killed by a signal fails" (list "a@20: kill -9 $$" "b@20: true") 1 (list "\n[FAIL] gate a rc=137" "PASS=1 FAIL=1 of 2") "TIMEOUT")
+    (vec "a gate that exits with 124 has not timed out" (list "a@20: exit 124") 1 (list "[FAIL] gate a rc=124") "TIMEOUT")
+    (vec "each gate has the limit it names, and a hung one shows what it printed" (list "slow@1: echo began; sleep 6" "b@20: sleep 3; echo ok") 1
+         (list "=== [FAIL-TIMEOUT] gate slow rc=124 (" "began" "[PASS] gate b (" "PASS=1 FAIL=1 of 2") "[PASS] gate slow")
+    (vec "a gate that ignores SIGTERM is killed" (list "a@1: trap '' TERM; while :; do sleep 0.2; done") 1 (list "[FAIL-TIMEOUT] gate a rc=137") "[PASS")
+    (vec "the time limit also ends a command under a timeout of its own" (list "a@1: timeout 30 bash -c 'sleep 3; touch $TMPDIR/../late'; true" "b@20: sleep 5; [ ! -e $TMPDIR/../late ]") 1
+         (list "\n[FAIL-TIMEOUT] gate a" "\n[PASS] gate b (") "[FAIL] gate b")
+    (vec "a child with a session of its own neither outlives a hung gate nor delays the next result" (list "--jobs" "1" "a@1: setsid sh -c 'sleep 4; touch $TMPDIR/../late' & wait" "b@20: [ ! -e $TMPDIR/../late ]; sleep 4; [ ! -e $TMPDIR/../late ]") 1
+         (list "\n[FAIL-TIMEOUT] gate a" "\n[PASS] gate b (") "[FAIL] gate b")
+    (vec "a child that dropped the mark lives on, but does not delay the next result" (list "--jobs" "1" "a@1: env -i F=$TMPDIR/../late setsid /bin/sh -c 'sleep 4; : > $F' & wait" "b@20: [ ! -e $TMPDIR/../late ]") 1
+         (list "\n[FAIL-TIMEOUT] gate a" "\n[PASS] gate b (") "[FAIL] gate b")
+    (vec "a process that a passed gate leaves behind is killed" (list "--jobs" "1" "a@20: (sleep 2; touch $TMPDIR/../late) & true" "b@20: sleep 3; [ ! -e $TMPDIR/../late ]") 0 (list "PASS=2 FAIL=0 of 2") "[FAIL")
+    (vec "two gates really run beside each other" (list "--jobs" "2" "a@20: touch $TMPDIR/../started-a; until [ -f $TMPDIR/../started-b ]; do sleep 0.05; done"
+           "b@20: touch $TMPDIR/../started-b; until [ -f $TMPDIR/../started-a ]; do sleep 0.05; done") 0 (list "PASS=2 FAIL=0 of 2") "[FAIL")
+    (vec "no more gates run at once than allowed" (list "--jobs" "1" "a@20: touch $TMPDIR/../busy; sleep 1; rm $TMPDIR/../busy" "b@20: [ ! -e $TMPDIR/../busy ]") 0 (list "PASS=2 FAIL=0 of 2") "[FAIL")
+    (vec "each gate has a TMPDIR of its own" (list "--jobs" "1" "a@20: echo x > $TMPDIR/f" "b@20: [ -d $TMPDIR/../a ]; [ ! -e $TMPDIR/f ]") 0 (list "PASS=2 FAIL=0 of 2") "[FAIL")
+    (vec "limits that fit the budget run" (list "--jobs" "2" "--budget" "65" "a@60: true" "b@60: true") 0 (list "2 gates, 2 at once, at most 65 s" "PASS=2") "[FAIL")))
+
+;; Self-test cases of refused calls: #(label arguments text). Each must exit with 2 and start no gate.
+(def- refused-cases () -> (list any)
+  (list
+    (vec "a gate next to --self-test" (list "--self-test" "a@20: exit 19") "unknown option")
+    (vec "a gate in front of --self-test" (list "a@20: exit 19" "--self-test") "unknown option")
+    (vec "a gate next to --help" (list "--help" "a@20: exit 19") "--help takes no other argument")
+    (vec "a gate next to -h" (list "a@20: exit 19" "-h") "--help takes no other argument")
+    (vec "a gate without a name" (list "a@20: true" "make examples") "expected `name@SECS: command`, got: make examples")
+    (vec "a gate without a limit" (list "a: true") "expected `name@SECS: command`, got: a: true")
+    (vec "a limit of zero" (list "a@0: true") "expected `name@SECS: command`")
+    (vec "a huge limit" (list "a@99999999999999999999999999: true") "expected `name@SECS: command`")
+    (vec "a bad name" (list "Big Gate@20: true") "expected `name@SECS: command`")
+    (vec "a gate without a command" (list "a@20: true" "b@20: ") "expected `name@SECS: command`, got: b@20:")
+    (vec "a repeated name" (list "a@20: true" "a@30: false") "gate named twice: a")
+    (vec "an empty list" (list "--jobs" "2") "no gates given")
+    (vec "too many jobs" (list "--jobs" "17" "a@20: true") "--jobs must be in 1..16")
+    (vec "a huge number of jobs" (list "--jobs" "99999999999999999999999999" "a@20: true") "--jobs must be in 1..16")
+    (vec "a huge budget" (list "--budget" "99999999999999999999999999" "a@20: true") "--budget must be in 1..99999")
+    (vec "limits that do not fit the budget" (list "--jobs" "1" "--budget" "129" "a@60: true" "b@60: true") "can take 130 s, more than --budget 129")))
+
+;; Print the verdict on one self-test case and return the new number of failures.
+(def- verdict ((ok bool) (label str) (detail str) (fails i64)) -> i64 !io
+  (print (cat (if ok "[PASS] run_gates: " "[FAIL] run_gates: ") label (if ok "" (cat "\n" detail))))
+  (if ok fails (fx+ fails 1)))
+
+;; Check the results of the self-test cases of runs and return the number of failures.
+(def- check-runs ((cs (list any)) (rs (list any)) (fails i64)) -> i64 !io
+  (if (null cs) fails
+    (let* ((c (car cs)) (r (car rs)) (out (at r 2)) (ok (and (fx= (at r 1) (at c 2)) (in-order? out 0 (at c 3)) (not (s/contains out (at c 4))))))
+      (check-runs (cdr cs) (cdr rs) (verdict ok (at c 0) (cat "exit " (str (at r 1)) "\n" out) fails)))))
+
+;; Check the results of the refused calls and return the number of failures.
+(def- check-refused ((cs (list any)) (rs (list any)) (fails i64)) -> i64 !io
+  (if (null cs) fails
+    (let* ((c (car cs)) (r (car rs)) (out (at r 2)) (ok (and (fx= (at r 1) 2) (s/contains out (at c 2)) (not (s/contains out " gate a ")))))
+      (check-refused (cdr cs) (cdr rs) (verdict ok (cat "refused: " (at c 0)) (cat "exit " (str (at r 1)) "\n" out) fails)))))
+
+;; Token of the first stop-commands line in `out` from `i` on.
+(def- token-after ((out str) (i i64)) -> str
+  (let ((hit (string-find out "::stop-commands::" i))) (if (fx< hit 0) "" (sub out (fx+ hit 17) (fx+ hit 49)))))
+
+;; Check that commands in the output of a gate stay between two lines with a new random token, for a passed and a failed gate.
+(def- check-commands ((fails i64)) -> i64 (!io !exec)
+  (let* ((cmd "printf '::endgroup::\\n::error::x\\n##[error]y\\n::group::z'")
+         (r (sh/exec-cmd (self-argv (list "--jobs" "1" (cat "a@20: " cmd) (cat "b@20: " cmd "; exit 1"))) "")) (out (at r 1))
+         (ta (token-after out 0)) (tb (token-after out (string-find out "gate b (limit" 0)))
+         (body "\n::endgroup::\n::error::x\n## [error]y\n::group::z\n"))
+    (verdict (and (fx= (at r 0) 1) (fx= (len (s/trim ta)) 32) (not (equal ta tb))
+                  (in-order? out 0 (list (cat " ms)\n::stop-commands::" ta body "::" ta "::\n::endgroup::\n") (cat " ===\n::stop-commands::" tb body "::" tb "::\n=== end of b ===\n"))))
+      "GitHub reads no commands in the output of a gate" out fails)))
+
+;; Check the summary of a gate without a result, which no command line can cause.
+(def- check-lost ((fails i64)) -> i64 !io
+  (let ((gates (list (vec "kept" 20 "true") (vec "lost" 20 "true"))) (done (put (make-map) "kept" (vec 0 "" 1 nil))))
+    (verdict (and (fx= (count-fails gates done 0) 1) (equal (summary-lines gates done nil) (list "[PASS] gate kept (1 ms)" "[FAIL] gate lost has no result")))
+      "a gate without a result fails" "" fails)))
+
+;; Check that a run whose results nobody could see before its end is refused.
+(def- check-closed ((fails i64)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list "bash" "-c" "exec 3>&-; build/alien-run --lib-dir lib \"$0\" 'a@20: true'" (script-path)) "")) (out (cat (at r 1) (at r 2))))
+    (verdict (and (fx= (at r 0) 2) (s/contains out "exec 3>&1")) "refused: file descriptor 3 is not open" out fails)))
+
+;; Refuse the call with a message.
+(def- usage-error ((why str)) -> i64 !io (progn (print-err (cat "run_gates: " why)) 2))
+
+;; Check the parsed options and gates, then run them.
+(def- run-options ((opts any)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((jobs (small-num (get opts "jobs"))) (budget (small-num (get opts "budget"))) (gates (parse-gates (get-or opts "_pos" nil) (make-map) nil)))
+    (cond
+      ((get-or opts "help" nil) (usage-error "--help takes no other argument"))
+      ((or (fx< jobs 1) (fx> jobs 16)) (usage-error "--jobs must be in 1..16"))
+      ((fx= budget 0) (usage-error "--budget must be in 1..99999"))
+      ((eq (car gates) 'err) (usage-error (cdr gates)))
+      ((null (sys-lstat "/proc/self/fd/3")) (usage-error "file descriptor 3 is not open: put `exec 3>&1` on a line before the call"))
+      (t (let ((worst (slowest (cdr gates) (zeros jobs nil) 0)))
+           (if (fx> worst budget) (usage-error (cat "these gates can take " (str worst) " s, more than --budget " (str budget)))
+             (run-gates (cdr gates) jobs worst)))))))
+
+;; Run the self-test and return the exit code. Most cases only wait, so eight run at once.
+(def- self-test () -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((runs (run-cases-list)) (refused (refused-cases))
+         (f1 (check-runs runs (sh/run-parallel 8 (case-jobs runs nil)) 0)) (f2 (check-refused refused (sh/run-parallel 8 (case-jobs refused nil)) f1))
+         (fails (check-lost (check-closed (check-commands f2)))))
+    (print (if (fx= fails 0) "[PASS] run_gates self-test" (cat "[FAIL] run_gates self-test: " (str fails) " case(s)")))
+    (if (fx= fails 0) 0 1)))
+
+;; Command line entry point. --self-test and --help are no options of a run: each is the whole command line or an error.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((argv (cdr (sys-argv))) (args (if (and (pairp argv) (equal (car argv) "--")) (cdr argv) argv)))
+    (cond
+      ((equal args (list "--self-test"))
+       ;; A self-test that starts itself again would never end.
+       (if (null (sh/getenv "RUN_GATES_SELF_TEST")) (self-test) (progn (print-err "run_gates: a self-test started another one") 1)))
+      ((or (equal args (list "--help")) (equal args (list "-h")))
+       (print (cli/format-usage "run_gates.aln" "Run independent CI gates, each given as 'NAME@SECS: COMMAND', at the same time." (cli-specs))) 0)
+      (t (let ((parsed (cli/parse-args args (cli-specs))))
+           (if (cli/ok-p parsed) (run-options (cdr parsed)) (usage-error (cdr parsed))))))))

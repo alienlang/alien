@@ -9,7 +9,7 @@
   ;; Gate files whose deletion is always rejected, because losing any one of them would silently disable the audit.
   (def- protected-paths () -> (list str)
     (list "tools/ci/ci_test_allowlist.sexp" "tools/ci/check_ci_coverage.aln" "tools/ci/ci_coverage.aln"
-          "lib/devtools/ci_coverage.aln"))
+          "tools/ci/ci_required.aln" "lib/devtools/ci_coverage.aln"))
 
   ;; True when string `p` is an element of `xs`.
   (def- member-p ((p str) (xs (list str))) -> bool
@@ -67,7 +67,7 @@
          (any-trigger-p (list "lib/devtools/ci_coverage.aln"))
          (not (any-trigger-p (list "docs/a.md" "lib/str.aln" "Makefile.local")))
          (null (push-deletion-errs (list "tools/ci/other.aln") nil))
-         (fx= (len (push-deletion-errs (protected-paths) nil)) 4)
+         (fx= (len (push-deletion-errs (protected-paths) nil)) 5)
          (let ((ok "[PASS] check_ci_coverage (staged): targets=1, 0 violations\n"))
            (and (null (gate-errs "staged" 0 ok ""))
                 (fx= (len (gate-errs "staged" 0 "" "")) 1)

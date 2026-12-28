@@ -1,0 +1,268 @@
+;;; tools/ci/ci_required.aln -- Commands that no `test-*` target covers and that a job of multi-target.yml must keep.
+;;; tools/ci/check_ci_coverage.aln runs this beside ci_coverage.aln, whose YAML and shell scanners it uses. Each command in
+;;; `required-commands` must run where its failure fails the job.
+
+(module ci_required
+  (import ci_coverage :as cov)
+  (import str :as s)
+  (export check-required-commands run-required-self-test)
+
+  ;; The NEON harness as a gate. It leaves the id of this run and attempt in m13-linux.ok when both of its marker lines are there.
+  (def- neon-gate () -> str
+    (cat "QEMU_CPU=max build/alien-run --lib-dir lib tests/ml/m13_aarch64_neon_metal_test.aln | tee m13-linux.txt; "
+      "grep -F \"[PASS] qemu-aarch64 live execution\" m13-linux.txt; grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt; "
+      "echo \"$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT\" > m13-linux.ok"))
+
+  ;; The whole script of the later step that fails when the NEON gate did not pass in this run and attempt.
+  (def- neon-check () -> str
+    (cat "set -euo pipefail\n"
+      "if [ \"$(cat m13-linux.ok 2>/dev/null)\" != \"$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT\" ]; then\n"
+      "  echo \"FAIL: the gate neon-sdot did not pass in this run; its output is in the step Core gates\" >&2\n"
+      "  exit 1\n"
+      "fi\n"
+      "grep -F '[PASS] qemu-aarch64 live execution' m13-linux.txt\n"
+      "grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt"))
+
+  ;; Each job with what it must run: one command, or for a text of several lines the whole script of a step without its
+  ;; comments. Deleting one of them from the workflow would otherwise pass every check.
+  (def- required-commands () -> (list (pair str str))
+    (list (cons "core-and-mt" "build/alien-run --lib-dir lib tools/ci/run_gates.aln --self-test")
+      (cons "core-and-mt" "build/alien-test --only 0 --dir src")
+      (cons "core-and-mt" "make air-m2-selftest")
+      (cons "core-and-mt" "make test-umac-batch-image")
+      (cons "core-and-mt" "make examples")
+      (cons "core-and-mt" "make check-test-hygiene")
+      (cons "core-and-mt" "make check-ci-coverage")
+      (cons "core-and-mt" "make check-lean-extraction")
+      (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test")
+      (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/release/test_release_install.aln")
+      (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest")
+      (cons "core-and-mt" "build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 40")
+      (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln -- --jobs \"$(nproc)\" --no-skip")
+      (cons "core-and-mt" (neon-gate))
+      (cons "core-and-mt" (neon-check))))
+
+  ;; True for a blank line or a comment.
+  (def- idle-line-p ((ln str)) -> bool (let ((tr (s/trim ln))) (or (fx= (len tr) 0) (fx= (at tr 0) 35))))
+
+  ;; Lines below `  <jid>:` up to the next line indented as little, or nil without that job.
+  (def- job-lines ((ls (list str)) (jid str) (inside bool) (acc (list str))) -> (list str)
+    (cond
+      ((null ls) (reverse acc))
+      ((not inside) (job-lines (cdr ls) jid (equal (car ls) (cat "  " jid ":")) acc))
+      ((and (not (idle-line-p (car ls))) (fx<= (cov/leading-spaces (car ls) 0 (len (car ls))) 2)) (reverse acc))
+      (t (job-lines (cdr ls) jid t (cons (car ls) acc)))))
+
+  ;; True when a job sets something for all its steps that could keep a failure from counting.
+  (def- job-overrides-p ((ls (list str))) -> bool
+    (and (pairp ls)
+         (or (s/starts-with (car ls) "    defaults") (s/starts-with (car ls) "    env") (s/starts-with (car ls) "    continue-on-error")
+             (job-overrides-p (cdr ls)))))
+
+  ;; Steps of a job, each a list of lines whose first `- ` is blanked out.
+  (def- job-steps ((ls (list str)) (cur (list str)) (acc (list (list str)))) -> (list (list str))
+    (cond
+      ((null ls) (reverse (if (null cur) acc (cons (reverse cur) acc))))
+      ((s/starts-with (car ls) "      - ")
+       (job-steps (cdr ls) (list (cat "        " (sub (car ls) 8 (len (car ls))))) (if (null cur) acc (cons (reverse cur) acc))))
+      (t (job-steps (cdr ls) (if (null cur) nil (cons (car ls) cur)) acc))))
+
+  ;; The one step condition that skips no required command: it holds after a success, and after a failed step too unless the
+  ;; run was cancelled or the toolchain was not unpacked. Without the step `unpack` it still holds after a success.
+  (def- after-failure-if () -> str "${{ success() || (!cancelled() && steps.unpack.outcome == 'success') }}")
+
+  ;; Script of a step that holds only a name, an id, a time limit, `shell: bash`, the condition above and `run:`, or nil. Any
+  ;; other key, such as another `if:`, `env:` or `continue-on-error:`, could skip the step or hide its failure.
+  (def- step-script ((ls (list str)) (in-run bool) (acc (list str))) -> (list str)
+    (if (null ls)
+      (reverse acc)
+      (let* ((ln (car ls)) (n (len ln)) (ind (cov/leading-spaces ln 0 n)) (rest (sub ln ind n))
+             (co (cov/find-yaml-kv-colon rest 0 (len rest))) (key (if (fx> co 0) (sub rest 0 co) ""))
+             (rhs (if (fx> co 0) (s/trim (sub rest (fx+ co 1) (len rest))) "")))
+        (cond
+          ((and in-run (or (fx= (len rest) 0) (fx>= ind 10))) (step-script (cdr ls) t (cons (if (fx>= ind 10) (sub ln 10 n) "") acc)))
+          ((idle-line-p ln) (step-script (cdr ls) nil acc))
+          ((not (fx= ind 8)) nil)
+          ((or (equal key "name") (equal key "id") (equal key "timeout-minutes") (and (equal key "shell") (equal rhs "bash"))
+               (and (equal key "if") (equal rhs (after-failure-if))))
+           (step-script (cdr ls) nil acc))
+          ((and (equal key "run") (equal rhs "|")) (step-script (cdr ls) t acc))
+          ((and (equal key "run") (not (cov/yaml-block-scalar-p rhs))) (step-script (cdr ls) nil (cons (cov/unquote-yaml-scalar rhs) acc)))
+          (t nil)))))
+
+  ;; Words of tokens.
+  (def- tok-words ((toks (list (pair str bool))) (acc (list str))) -> (list str)
+    (if (null toks) (reverse acc) (tok-words (cdr toks) (cons (car (car toks)) acc))))
+
+  ;; True when `name@SECS`, the head of a gate, has a time limit. tools/ci/run_gates.aln refuses a gate without one.
+  (def- limited-p ((head str)) -> bool
+    (let ((i (s/index-of head "@"))) (and (fx> i 0) (s/digits-p (sub head (fx+ i 1) (len head))))))
+
+  ;; True when args of tools/ci/run_gates.aln hold cmd as a quoted `name@SECS: command`, and besides such gates only a job count
+  ;; and a time budget.
+  (def- gate-args-p ((ws (list str)) (cmd str) (hit bool)) -> bool
+    (if (null ws)
+      hit
+      (let* ((w (car ws)) (g (cov/unquote-yaml-scalar w)) (i (s/index-of g ": ")))
+        (cond
+          ((and (not (equal g w)) (fx> i 0) (limited-p (sub g 0 i))) (gate-args-p (cdr ws) cmd (or hit (equal (sub g (fx+ i 2) (len g)) cmd))))
+          ((equal w "--") (gate-args-p (cdr ws) cmd hit))
+          ((and (or (equal w "--jobs") (equal w "--budget")) (pairp (cdr ws))) (gate-args-p (cddr ws) cmd hit))
+          (t nil)))))
+
+  ;; True when the one shell command ln is cmd itself, or a run of tools/ci/run_gates.aln that holds it.
+  (def- runs-command-p ((ln str) (ws (list str)) (cmd str)) -> bool
+    (or (equal ln cmd)
+        (and (s/starts-with ln "build/alien-run --lib-dir lib tools/ci/run_gates.aln ") (gate-args-p (cddr (cddr ws)) cmd nil))))
+
+  ;; True for a command that can come before a required one without skipping it or ending the script's `-e`. This is a short
+  ;; list on purpose: an `echo` or a `timeout` would do no harm either, but each new form needs a look at how it could hide a
+  ;; failure. Put such a line behind the required command or in a step of its own.
+  (def- harmless-p ((ws (list str))) -> bool
+    (let ((w (car ws)))
+      (or (equal w "make") (equal w "mkdir") (s/starts-with w "build/") (and (cov/shell-assign-p w) (null (cdr ws)))
+          (and (equal w "export") (pairp (cdr ws)) (cov/shell-assign-p (cadr ws)))
+          (and (equal w "set") (not (null (member (string-join (cdr ws) " ") '("-e" "-eu" "-o pipefail" "-euo pipefail"))))))))
+
+  ;; True when a script reaches cmd as a command of its own. Every line up to it must be one harmless command, so a branch, a
+  ;; function, an `exit`, `set +e`, a heredoc, `||` or a pipe in front of it or around it does not count.
+  (def- script-runs-p ((ls (list str)) (cmd str)) -> bool
+    (if (null ls)
+      nil
+      (let* ((ln (s/trim (cov/strip-unquoted-comment (car ls)))) (n (len ln)) (segs (cov/split-shell-cmds-loop ln 0 n 0 0 nil))
+             (ws (tok-words (cov/tokenize-shell-cmd ln 0 n nil) nil)))
+        (cond
+          ;; The line that opens the live output of tools/ci/run_gates.aln.
+          ((or (null ws) (equal ln "exec 3>&1")) (script-runs-p (cdr ls) cmd))
+          ((or (not (fx= (cov/advance-quote-state ln 0 n 0) 0)) (not (fx= (length segs) 1)) (not (equal (cdr (car segs)) ""))
+               (s/contains ln "<<") (s/contains ln "MAKEFLAGS") (s/contains ln "MAKEFILES"))
+           nil)
+          ((runs-command-p ln ws cmd) t)
+          ((harmless-p ws) (script-runs-p (cdr ls) cmd))
+          (t nil)))))
+
+  ;; The lines ls without blank ones and comments, joined by line feeds.
+  (def- script-text ((ls (list str)) (acc (list str))) -> str
+    (cond
+      ((null ls) (string-join (reverse acc) "\n"))
+      ((idle-line-p (car ls)) (script-text (cdr ls) acc))
+      (t (script-text (cdr ls) (cons (car ls) acc)))))
+
+  ;; True when one of the steps runs cmd, or has the script cmd when that has several lines.
+  (def- steps-run-p ((steps (list (list str))) (cmd str)) -> bool
+    (and (pairp steps)
+         (let ((script (step-script (car steps) nil nil)))
+           (or (if (s/contains cmd "\n") (equal (script-text script nil) cmd) (script-runs-p (cov/join-mk-cont-loop script nil nil nil) cmd))
+               (steps-run-p (cdr steps) cmd)))))
+
+  ;; The error for a job that does not run cmd, with the forms that count.
+  (def- required-err ((jid str) (cmd str)) -> str
+    (let ((keys "a step that has only the keys name, id, timeout-minutes, shell: bash, run and the `if:` of the later steps of core-and-mt"))
+      (if (s/contains cmd "\n")
+        (cat "job " jid " must have " keys ", with this whole script (comments may differ): " (s/replace-all cmd "\n" " <newline> "))
+        (cat "job " jid " must run `" cmd "` where its failure fails the job: in " keys
+          ", either as a line of its own or as 'name@SECS: " cmd "' for tools/ci/run_gates.aln. Only lines with make, mkdir, build/..., "
+          "export NAME=..., NAME=..., set -e, set -o pipefail or exec 3>&1 may come before it in the script"))))
+
+  ;; One problem for each required command whose job does not run it. A job counts only when it is active and `ci-summary`
+  ;; needs it and checks its result, as `needs`, `sums` and `off` say. The layout is read strictly, as
+  ;; bench/verify/rv_provenance.aln requires it, so an unusual one fails.
+  (def- required-loop ((reqs (list (pair str str))) (ls (list str)) (needs (map str bool)) (sums (map str bool))
+                       (off (map str bool)) (acc (list str))) -> (list str)
+    (if (null reqs)
+      (reverse acc)
+      (let* ((jid (car (car reqs))) (cmd (cdr (car reqs))) (jl (job-lines ls jid nil nil))
+             (ok (and (has needs jid) (has sums jid) (not (has off jid)) (not (has off "ci-summary"))
+                      (not (job-overrides-p jl)) (steps-run-p (job-steps jl nil nil) cmd))))
+        (required-loop (cdr reqs) ls needs sums off
+          (if ok
+            acc
+            (cons (required-err jid cmd) acc))))))
+
+  ;; Problems with the required commands reqs in the workflow yml.
+  (def- required-errs ((yml str) (reqs (list (pair str str)))) -> (list str)
+    (let* ((ls (s/split-lines yml)) (w (cov/scan-workflow-yaml ls (cov/wf-st 0 -1 nil -1 "" -1 nil -1 -1 nil nil 0 -1 nil (map) (map) (map) nil))))
+      (required-loop reqs ls (at w 2) (cov/collect-summary-result-map (at w 0) (map)) (at w 3) nil)))
+
+  ;; Problems with the commands that jobs of multi-target.yml must keep.
+  (def check-required-commands ((yml str)) -> (list str) (required-errs yml (required-commands)))
+
+  ;; Number of rows (label from to want) whose verdict on the workflow with `from` replaced by `to` is not want.
+  (def- required-cases ((rows (list any)) (yml str) (fails i64)) -> i64 !io
+    (if (null rows)
+      fails
+      (let* ((r (car rows)) (from (nth 1 r)) (y (s/replace-all yml from (nth 2 r)))
+             (ok (null (required-errs y (list (cons "j" "make keep-me"))))))
+        (required-cases (cdr rows) yml
+          (cov/st-assert (and (s/contains yml from) (equal ok (nth 3 r))) (cat "required command: " (nth 0 r)) fails)))))
+
+  ;; A step that runs cmd as a gate, or that has the script cmd when that has several lines.
+  (def- st-step ((cmd str)) -> str
+    (cat "      - run: |\n          # note\n          "
+      (if (s/contains cmd "\n") (s/replace-all cmd "\n" "\n          ") (cat "build/alien-run --lib-dir lib tools/ci/run_gates.aln 'g@9: " cmd "'")) "\n"))
+
+  ;; Steps for each of reqs, but not for the one with number skip.
+  (def- st-steps ((reqs (list (pair str str))) (skip i64)) -> str
+    (if (null reqs) "" (cat (if (fx= skip 0) "" (st-step (cdr (car reqs)))) (st-steps (cdr reqs) (fx- skip 1)))))
+
+  ;; Remove each required command and script of core-and-mt from a workflow that has all of them: only the error for that one may come.
+  (def- required-drops ((reqs (list (pair str str))) (left (list (pair str str))) (i i64) (fails i64)) -> i64 !io
+    (if (null left)
+      fails
+      (let ((cmd (cdr (car left))) (yml (cat "jobs:\n  core-and-mt:\n    steps:\n" (st-steps reqs i) (cov/st-sum "core-and-mt"))))
+        (required-drops reqs (cdr left) (fx+ i 1)
+          (cov/st-assert (equal (check-required-commands yml) (list (required-err "core-and-mt" cmd))) (cat "dropped: " cmd) fails)))))
+
+  ;; Number of required texts that hold x.
+  (def- count-reqs ((reqs (list (pair str str))) (x str) (n i64)) -> i64
+    (if (null reqs) n (count-reqs (cdr reqs) x (if (s/contains (cdr (car reqs)) x) (fx+ n 1) n))))
+
+  ;; Self-test of the table: nothing is missing with all of it, each entry is needed, and the NEON harness has its gate and its
+  ;; step, whose script fails when one line of it changes.
+  (def- required-table-test ((fails i64)) -> i64 !io
+    (let* ((reqs (required-commands)) (yml (cat "jobs:\n  core-and-mt:\n    steps:\n" (st-steps reqs -1) (cov/st-sum "core-and-mt")))
+           (f1 (cov/st-assert (null (check-required-commands yml)) "all required commands are there" fails))
+           (f2 (cov/st-assert (fx= (count-reqs reqs "m13-linux.ok" 0) 2) "the NEON gate and the step that checks its result are required" f1))
+           (f3 (cov/st-assert (equal (check-required-commands (s/replace-all yml "  exit 1\n" "  exit 0\n")) (list (required-err "core-and-mt" (neon-check))))
+                 "a NEON check that cannot fail" f2)))
+      (required-drops reqs reqs 0 f3)))
+
+  ;; Self-test of the required commands: forms that count, and ways to drop, skip or mask one.
+  (def run-required-self-test () -> i64 !io
+    (let* ((yml (cat "jobs:\n  j:\n    runs-on: x\n    steps:\n      - name: Gates\n        run: |\n          set -euo pipefail\n          # note\n          build/a --only 0\n          make keep-me\n          make other\n\n      - name: Next\n        run: make next\n\n" (cov/st-sum "j")))
+           (c "          make keep-me\n") (g (lambda ((x str)) -> str (cat "          build/alien-run --lib-dir lib tools/ci/run_gates.aln" x "\n")))
+           (n "      - name: Gates\n")
+           (rows
+             (list (list "plain line" c c t) (list "in the next step" "run: make next" "run: make keep-me" t)
+                   (list "gate argument" c (g " --jobs 4 \\\n            'a@9: make a' \\\n            'k@9: make keep-me'") t)
+                   (list "gate argument with a limit, behind exec 3>&1" c (cat "          exec 3>&1\n" (g " --jobs 4 --budget 99 'a@9: make a' 'k@9: make keep-me'")) t)
+                   (list "after another exec" c "          exec 3>&1 true\n          make keep-me\n" nil)
+                   (list "step that also runs after a failure" n (cat n "        if: " (after-failure-if) "\n") t)
+                   (list "step always" n (cat n "        if: always()\n") nil)
+                   (list "gate argument in double quotes" c (g " -- \"k@9: make keep-me\"") t)
+                   (list "gate without a time limit" c (g " 'k: make keep-me'") nil) (list "gate with an empty limit" c (g " 'k@: make keep-me'") nil)
+                   (list "beside a gate without a limit" c (g " 'a: make a' 'k@9: make keep-me'") nil)
+                   (list "deleted" c "" nil) (list "commented" c "          # make keep-me\n" nil) (list "echoed" c "          echo make keep-me\n" nil)
+                   (list "|| true" c "          make keep-me || true\n" nil) (list "|| echo" c "          make keep-me || echo no\n" nil)
+                   (list "in an && list" c "          make keep-me && echo yes\n" nil) (list "pipe" c "          make keep-me | cat\n" nil)
+                   (list "background" c "          make keep-me &\n" nil) (list "negated" c "          ! make keep-me\n" nil)
+                   (list "dry run" c "          make -n keep-me\n" nil) (list "MAKEFLAGS" c "          export MAKEFLAGS=-n\n          make keep-me\n" nil)
+                   (list "set +e" c "          set +e\n          make keep-me\n" nil) (list "after exit" c "          exit 0\n          make keep-me\n" nil)
+                   (list "in a branch" c "          if test -n \"$X\"; then\n          make keep-me\n          fi\n" nil)
+                   (list "in a function" c "          f() {\n          make keep-me\n          }\n" nil)
+                   (list "in a heredoc" c "          build/a <<E\n          make keep-me\n          E\n" nil)
+                   (list "in a string" c "          build/a \"\n          make keep-me\n          \"\n" nil)
+                   (list "after a continued line" c "          build/a \\\n          make keep-me\n" nil)
+                   (list "gate for another command" c (g " 'k@9: make keep-me-not'") nil) (list "gate name only" c (g " 'make keep-me'") nil)
+                   (list "gate list, not run" c (g " --list 'k@9: make keep-me'") nil) (list "gate runner masked" c (g " 'k@9: make keep-me' || true") nil)
+                   (list "step if" n (cat n "        if: github.event_name == 'push'\n") nil) (list "step continue-on-error" n (cat n "        continue-on-error: true\n") nil)
+                   (list "step env" n (cat n "        env:\n          X: 1\n") nil) (list "step shell without -e" n (cat n "        shell: bash {0}\n") nil)
+                   (list "job defaults" "    runs-on: x\n" "    runs-on: x\n    defaults:\n      run:\n        shell: bash {0}\n" nil)
+                   (list "job continue-on-error" "    runs-on: x\n" "    runs-on: x\n    continue-on-error: ${{ true }}\n" nil)
+                   (list "job if: false" "    runs-on: x\n" "    runs-on: x\n    if: false\n" nil) (list "job renamed" "  j:\n" "  k:\n" nil)
+                   (list "job not needed" "    needs: [j]" "    needs: [k]" nil) (list "result not checked" "needs.j.result" "needs.k.result" nil)))
+           (bad (required-table-test (required-cases rows yml 0))) (total (str (fx+ (length rows) (fx+ 3 (length (required-commands)))))))
+      (if (fx= bad 0)
+        (print (cat "[PASS] required commands self-test: " total "/" total " cases passed"))
+        (print-err (cat "[FAIL] required commands self-test: " (str bad) " of " total " cases failed")))
+      bad)))

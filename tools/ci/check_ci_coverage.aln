@@ -9,12 +9,14 @@
 ;;;   3. Every `tests/<domain>/` directory containing `*.aln` or `*.als` files is exercised by at least one Makefile
 ;;;      `test-*` target (or a runner `.aln`/`.als` script / `build/alien-test` / `build/alien-ir-verify` referenced
 ;;;      by a `test-*` target).
+;;;   4. core-and-mt runs the commands named in ci_required.aln where a failure fails the job.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln [--self-test | --staged | --rev REV]
 
 (import sh :as sh)
 (import str :as s)
 (import ci_coverage :as cov)
+(import ci_required :as req)
 
 ;; Print each diagnostic line with a bullet prefix.
 (def- print-diags ((errs (list str))) -> i64 !io
@@ -95,15 +97,16 @@
               (refs0 (cov/extract-recipe-script-refs all-rec))
               (refs (if (s/contains all-rec "build/alien-test") (cons "tools/xa_run_tests.aln" refs0) refs0))
               (rtexts (load-runner-texts mode rev refs (map)))
-              (res (cov/check-ci-coverage mk-text (cdr r-yml) (cdr r-mir) (cdr r-al) (cdr r-tf) rtexts)))
-         (if (at res 0)
+              (res (cov/check-ci-coverage mk-text (cdr r-yml) (cdr r-mir) (cdr r-al) (cdr r-tf) rtexts))
+              (errs (append (at res 2) (req/check-required-commands (cdr r-yml)))))
+         (if (null errs)
            (progn
              (print (cat "[PASS] check_ci_coverage (" (if (equal mode "rev") rev mode) "): " (at res 1) ", 0 violations"))
              0)
            (progn
              (print-err (cat "[FAIL] check_ci_coverage (" (if (equal mode "rev") rev mode) "): "
-                             (str (len (at res 2))) " violation(s) (" (at res 1) "):"))
-             (print-diags (at res 2)))))))))
+                             (str (len errs)) " violation(s) (" (at res 1) "):"))
+             (print-diags errs))))))))
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
@@ -111,7 +114,7 @@
     (cond
       ((null args) (run-audit "fs" ""))
       ((and (equal (car args) "--self-test") (null (cdr args)))
-       (if (fx= (cov/run-self-test) 0) 0 1))
+       (if (fx= (fx+ (cov/run-self-test) (req/run-required-self-test)) 0) 0 1))
       ((and (equal (car args) "--staged") (null (cdr args)))
        (run-audit "staged" ""))
       ((and (equal (car args) "--rev") (pairp (cdr args)) (null (cddr args)))
