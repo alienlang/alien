@@ -1,0 +1,63 @@
+;;; tests/audio_rt/audio_rt_pool_helpers.aln -- Bounded subprocess pools for effectful tests/audio_rt suites (not a
+;;; suite itself). Suites import it as `(import audio_rt_pool_helpers :only (...))` to run independent commands at once
+;;; while checking and reporting them one by one, in the order they were listed.
+
+(module audio_rt_pool_helpers
+  (export EnvPairs SubJob SubRes Out job job-in out-of pool-run pool-check)
+
+  (import sh :as sh)
+  (import bridges.leaf_suite_helpers :only (map-l))
+
+  ;; A pooled subprocess job and its outcome, as handed to sh/run-parallel, and the (exit stdout stderr) of one command.
+  (type EnvPairs (list (pair str (? str))))
+  (type SubJob (tuple str (list str) (? EnvPairs) (? str) (? i64)))
+  (type SubRes (tuple str i64 str str i64))
+  (type Out (vec any))
+
+  ;; Env `name` as an integer in 1..16; 0 means unset, out of range, or anything but one or two ASCII digits.
+  (def- env-int ((name str)) -> i64 (!fs-ro !exec)
+    (let* ((v (or (sh/getenv name) ""))
+           (digit (lambda ((i i64)) -> i64 (let ((d (fx- (byte v i) 48))) (if (and (fx>= d 0) (fx<= d 9)) d 100))))
+           (n (case (len v) (1 (digit 0)) (2 (fx+ (fx* 10 (digit 0)) (digit 1))) (t 0))))
+      (if (fx<= n 16) n 0)))
+
+  ;; Width of a suite's subprocess pools: AUDIO_RT_SUB_JOBS in 1..16, else 2 when the package runner already runs the
+  ;; suite beside others (ALIEN_AUDIO_RT_JOBS above 1), so several pooled suites never oversubscribe a small CI host,
+  ;; else min(4, nproc).
+  (def- sub-jobs () -> i64 (!fs-ro !exec)
+    (let ((n (env-int "AUDIO_RT_SUB_JOBS")) (c (sh/nproc)))
+      (cond ((fx> n 0) n)
+            ((fx< c 1) 1)
+            ((fx> (env-int "ALIEN_AUDIO_RT_JOBS") 1) (if (fx< c 2) c 2))
+            (t (if (fx> c 4) 4 c)))))
+
+  ;; Job `id` that runs `argv` with `env` added. It has no time limit beyond one inside its own argv.
+  (def job ((id str) (argv (list str)) (env (? EnvPairs))) -> SubJob (vec id argv env nil nil))
+
+  ;; Job `id` that runs `argv` in directory `dir`.
+  (def job-in ((id str) (dir str) (argv (list str))) -> SubJob (vec id argv nil dir nil))
+
+  ;; The (exit stdout stderr) triple of a pooled result, as `sh/exec-cmd` returns it.
+  (def out-of ((r SubRes)) -> Out (vec (at r 1) (at r 2) (at r 3)))
+
+  ;; True when the results name the same jobs in the same order.
+  (def- same-ids ((jobs (list SubJob)) (rs (list SubRes))) -> bool
+    (cond ((null jobs) (null rs))
+          ((null rs) nil)
+          (t (and (equal (at (car jobs) 0) (at (car rs) 0)) (same-ids (cdr jobs) (cdr rs))))))
+
+  ;; Run every job in one bounded pool and return the results in the order of the jobs. Raises an error unless there is
+  ;; exactly one result per job, so no job can go missing. The exit codes are the caller's to judge.
+  (def pool-run ((jobs (list SubJob))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
+    (let (((rs (list SubRes)) (sh/run-parallel (sub-jobs) jobs)))
+      (if (same-ids jobs rs) rs
+          (error (cat "[FAIL] audio_rt pool: want one result for each of " (str (len jobs)) " jobs, got " (str (len rs)))))))
+
+  ;; Check each result against the item it came from, in order.
+  (def- (check-all a) ((check (fn (a Out) i64)) (xs (list a)) (rs (list SubRes))) -> i64
+    (if (null xs) 0 (progn (check (car xs) (out-of (car rs))) (check-all check (cdr xs) (cdr rs)))))
+
+  ;; Run `(mk x)` for every item in one pool, then `(check x out)` in the order of the items. `check` raises an error on
+  ;; failure, so the first bad item is always the one reported, whatever finished first.
+  (def (pool-check a) ((mk (fn (a) SubJob)) (check (fn (a Out) i64)) (xs (list a))) -> i64 (!io !fs-ro !exec !actors !try)
+    (check-all check xs (pool-run (map-l mk xs)))))

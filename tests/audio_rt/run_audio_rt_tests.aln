@@ -60,11 +60,12 @@
         "dsp/vad_parity_test.aln" "dsp/ns_parity_test.aln" "dsp/voice2_parity_test.aln" "dsp/rnn_vad_parity_test.aln"
         "dsp/rnnoise_parity_test.aln" "compiler/fuzz_ir_test.aln"))
 
-;; The slowest suites in CI, longest first (about 188s, 136s and 126s on 4-vCPU runners): they launch ahead of
-;; every other suite so the `--jobs` pool fills with the long jobs first and the tail stays short. Scheduling never
-;; drops or repeats a suite; the manifest checks below still require every *_test.aln to appear exactly here.
+;; The slowest suites in CI, longest first: linux_rt_test hit its 300s limit when it ran its steps one at a time, and the
+;; others took about 188s, 136s and 126s on 4-vCPU runners. They launch ahead of every other suite, so the `--jobs` pool
+;; fills with the long jobs first and the tail stays short. Scheduling never drops or repeats a suite; the manifest
+;; checks below still require every *_test.aln to appear exactly here.
 (def- front-suites () -> (list str)
-  (list "bench_wasm_runner_test.aln" "dsp/rnnoise_test.aln" "compiler/c11_oracle_test.aln"))
+  (list "linux_rt_test.aln" "bench_wasm_runner_test.aln" "dsp/rnnoise_test.aln" "compiler/c11_oracle_test.aln"))
 
 ;; xs without any of the names in drop, preserving order.
 (def- without ((xs (list str)) (drop (list str))) -> (list str)
