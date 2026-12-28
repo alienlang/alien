@@ -1,0 +1,54 @@
+;;; Assertions and host fixtures shared by the CPU replacement suites.
+(module p3_cpu_test_helpers
+  (import cpu.rt_iface :as rt)
+  (import str :as s)
+  (export check same near ok rejects tensor-f32 tensor-bytes slot handle)
+
+  ;; Report the invariant that failed, not just the enclosing test group.
+  (def check ((label str) (pass bool)) -> bool
+    (if pass t (error (cat "FAIL: " label))))
+
+  ;; Compare exact results with readable diagnostics.
+  (def same ((label str) (want any) (got any)) -> bool
+    (check (cat label ": expected " (format-sexp want) ", got " (format-sexp got)) (equal want got)))
+
+  ;; Reject nonfinite values as well as errors outside the absolute tolerance.
+  (def near ((label str) (want f64) (got f64) (tol f64)) -> bool
+    (let ((delta (f64- got want)))
+      (check (cat label ": expected " (str want) ", got " (str got))
+             (and (f64< delta tol) (f64> delta (f64- 0.0 tol))))))
+
+  ;; Unwrap a response, preserving the handler's diagnostic on failure.
+  (def ok ((label str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r)
+      (error (cat "FAIL: " label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+  ;; Pin the error code and, when supplied, the reason that reached it.
+  (def rejects ((label str) (r (pair sym any)) (code str) (reason str)) -> bool
+    (check (cat label ": expected an error") (eq (car r) 'err))
+    (same label code (rt/rterr-code (cdr r)))
+    (check (cat label ": unexpected reason: " (rt/rterr-msg (cdr r)))
+           (s/contains (rt/rterr-msg (cdr r)) reason)))
+
+  ;; Fill only the fixture's known f32 extent, without using the tested kernels.
+  (def- write-f32! ((ptr i64) (off i64) (xs (list f64))) -> i64 !ffi
+    (if (null xs) 0
+      (progn (ffi-write-f32 ptr off (car xs)) (write-f32! ptr (fx+ off 4) (cdr xs)))))
+
+  ;; Allocate and initialize a host tensor without exercising the operation under test.
+  (def tensor-f32 ((st rt/RtState) (shape (list i64)) (xs (list f64))) -> rt/TensorSlot !ffi
+    (let ((x (ok "allocate f32 fixture" (rt/rt-tensor-alloc! st (rt/DT-F32) shape nil))))
+      (same "fixture size" (rt/tensorslot-numel x) (length xs))
+      (write-f32! (rt/tensorslot-host-ptr x) 0 xs)
+      x))
+
+  ;; Upload literal bytes with the public tensor-table API.
+  (def tensor-bytes ((st rt/RtState) (dt i64) (shape (list i64)) (raw str)) -> rt/TensorSlot !ffi
+    (ok "allocate byte fixture" (rt/rt-tensor-alloc-from-bytes! st dt shape raw)))
+
+  ;; Resolve an integer reply handle through the real tensor table.
+  (def slot ((st rt/RtState) (h i64)) -> rt/TensorSlot !ffi
+    (ok "lookup tensor" (rt/rt-tensor-get st h)))
+
+  ;; Represent an input tensor as a handler token.
+  (def handle ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x))))

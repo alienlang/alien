@@ -1,0 +1,149 @@
+;;; Direct CPU coverage for fused math, jagged attention and table-batched embeddings.
+(import cpu.rt_iface :as rt)
+(import cpu.simd_kernels :as simd)
+(import cpu.hstu :as hstu)
+(import cpu.tbe :as tbe)
+(import p3_cpu_test_helpers :as h)
+
+;; Compare every lane, reporting which lane differed and rejecting a NaN as a numeric match.
+(def- lanes ((label str) (ptr i64) (i i64) (want (list f64)) (tol f64)) -> bool !ffi
+  (if (null want) t
+    (progn
+      (h/near (cat label " lane " (str i)) (car want) (ffi-read-f32 ptr (fx* i 4)) tol)
+      (lanes label ptr (fx+ i 1) (cdr want) tol))))
+
+;; Check the result's layout before reading the expected number of lanes.
+(def- tensor-near ((label str) (st rt/RtState) (r (pair sym any)) (shape (list i64)) (want (list f64)) (tol f64)) -> bool !ffi
+  (let ((x (h/slot st (h/ok label r))))
+    (h/same (cat label " shape") shape (rt/tensorslot-shape x))
+    (h/same (cat label " dtype") (rt/DT-F32) (rt/tensorslot-dtype x))
+    (h/same (cat label " number of lanes") (length want) (rt/tensorslot-numel x))
+    (lanes label (rt/tensorslot-host-ptr x) 0 want tol)))
+
+;; Unequal weights and bias distinguish RMS from centered normalization and prove the tail is written.
+(def- norms-and-activations! ((st rt/RtState)) -> bool !ffi
+  (let* ((x (rt/tensorslot-host-ptr (h/tensor-f32 st '(3) '(-1.0 0.0 1.0))))
+         (w (rt/tensorslot-host-ptr (h/tensor-f32 st '(3) '(2.0 3.0 -4.0))))
+         (b (rt/tensorslot-host-ptr (h/tensor-f32 st '(3) '(0.5 -1.0 2.0))))
+         (d (rt/tensorslot-host-ptr (h/tensor-f32 st '(4) '(99.0 99.0 99.0 77.0)))))
+    (h/same "RMSNorm status" 0 (simd/simd-rmsnorm-f32 d x w 3 0.3333333333333333))
+    (lanes "weighted RMSNorm" d 0 '(-2.0 0.0 -4.0 77.0) 1.0e-6)
+    (ffi-write-f32 x 0 2.0) (ffi-write-f32 x 4 3.0) (ffi-write-f32 x 8 4.0)
+    (h/same "LayerNorm status" 0 (simd/simd-layernorm-f32 d x w b 3 0.3333333333333333))
+    (lanes "affine LayerNorm" d 0 '(-1.5 -1.0 -2.0 77.0) 1.0e-6)
+    (ffi-write-f32 x 0 -1.0) (ffi-write-f32 x 4 0.0) (ffi-write-f32 x 8 1.0)
+    (h/same "GELU status" 0 (simd/simd-gelu-f32 d x 3))
+    (lanes "erf GELU" d 0 '(-0.158655253931457 0.0 0.841344746068543 77.0) 1.0e-7)
+    (h/same "SwiGLU status" 0 (simd/simd-swiglu-f32 d x w 3))
+    (lanes "signed SwiGLU" d 0 '(-0.53788284273999 0.0 -2.92423431452002 77.0) 2.0e-7)
+    ;; The two half-split pairs rotate by 90 and 180 degrees; a rejected odd width cannot write.
+    (let* ((r (rt/tensorslot-host-ptr (h/tensor-f32 st '(4) '(1.0 2.0 3.0 4.0))))
+           (c (rt/tensorslot-host-ptr (h/tensor-f32 st '(2) '(0.0 -1.0))))
+           (s (rt/tensorslot-host-ptr (h/tensor-f32 st '(2) '(1.0 0.0)))))
+      (h/same "RoPE status" 0 (simd/simd-rope-f32 d r c s 4))
+      (h/same "odd RoPE width" (simd/KERR-ARG) (simd/simd-rope-f32 d r c s 3))
+      (lanes "half-split RoPE" d 0 '(-3.0 -2.0 1.0 -4.0) 1.0e-7))))
+
+;; Inject NaN/+Inf/-Inf as raw f32 words, and use a canary after every row including the empty row.
+(def- softmax-cases! ((x i64) (y i64) (rows (list any))) -> bool !ffi
+  (if (null rows) t
+    (let* ((row (car rows)) (label (nth 0 row)) (n (nth 1 row)) (special (nth 2 row)) (want (nth 3 row)))
+      (ffi-write-i32 x 8 special)
+      (ffi-write-f32 y (fx* n 4) 77.0)
+      (h/same label 0 (simd/simd-softmax-f32 y x n))
+      (if (eq want 'nan)
+        (let ((a (ffi-read-f32 y 0)) (b (ffi-read-f32 y 4)) (c (ffi-read-f32 y 8)))
+          (h/check label (and (not (f64= a a)) (not (f64= b b)) (not (f64= c c)))))
+        (lanes label y 0 want 1.0e-7))
+      (h/same "softmax canary" 77.0 (ffi-read-f32 y (fx* n 4)))
+      (softmax-cases! x y (cdr rows)))))
+
+;; Test stable subtraction at large logits and extended-real row behavior.
+(def- softmax! ((st rt/RtState)) -> bool !ffi
+  (let ((x (h/tensor-f32 st '(3) '(1000.0 999.0 0.0))) (y (h/tensor-f32 st '(4) '(0.0 0.0 0.0 0.0))))
+    (softmax-cases! (rt/tensorslot-host-ptr x) (rt/tensorslot-host-ptr y)
+      '(("finite tail" 3 0 (0.731058578630005 0.268941421369995 0.0))
+        ("masked -Inf" 3 -8388608 (0.731058578630005 0.268941421369995 0.0))
+        ("visible +Inf" 3 2139095040 nan) ("visible NaN" 3 2143289344 nan) ("empty" 0 0 nil)))))
+
+;; An empty first sequence and a masked NaN triangle must not enter the calculation.
+;; With Q=0 and zero Toeplitz bias, dSiLU/ds=1/2 and repeated bias diagonals add.
+(def- hstu! ((st rt/RtState)) -> bool !ffi
+  (let* ((q (h/handle (h/tensor-f32 st '(3 1 1) '(0.0 0.0 0.0))))
+         (k (h/handle (h/tensor-f32 st '(3 1 1) '(1.0 2.0 3.0))))
+         (v (h/handle (h/tensor-f32 st '(3 1 1) '(2.0 4.0 8.0))))
+         (dy (h/handle (h/tensor-f32 st '(3 1 1) '(1.0 2.0 3.0))))
+         (nan (f32-bits->f64 2143289344))
+         (dense (h/handle (h/tensor-f32 st '(1 1 3 3) (list 1.0 nan nan -1.0 1.0 nan 0.0 -1.0 1.0))))
+         (toe (h/handle (h/tensor-f32 st '(1 5) '(0.0 0.0 0.0 0.0 0.0))))
+         (off (h/tensor-bytes st (rt/DT-I32) '(3) (cat (bytes-u32 0) (bytes-u32 0) (bytes-u32 3))))
+         (prefix (list q k v (h/handle off))))
+    (tensor-near "causal dense HSTU" st
+      (hstu/hstu-fwd-handler st (append prefix (cons dense '("2" "3" "1" "1" "3" "-1" "1" "2" "1" "0" "0"))))
+      '(3 1 1) '(1.462117157 2.386351472 4.772702944) 5.0e-7)
+    (tensor-near "causal Toeplitz HSTU gradient" st
+      (hstu/hstu-bwd-handler st (cons dy (append prefix (cons toe '("2" "3" "1" "1" "3" "1" "1" "2" "1" "0" "0")))))
+      '(14) '(1.0 10.0 51.0  0.0 0.0 0.0  0.0 0.0 0.0  0.0 0.0 17.0 8.0 3.0) 1.0e-7)
+    (ffi-write-i32 (rt/tensorslot-host-ptr off) 4 4)
+    (h/rejects "HSTU decreasing offsets"
+      (hstu/hstu-fwd-handler st (append prefix '("-1" "2" "3" "1" "1" "3" "0" "1" "2" "1" "0" "0")))
+      "ERR_INVALID_ARG" "not monotonic")))
+
+;; The two tables use local indices, repeated rows, signed sample weights and an empty bag.
+(def- pool-modes! ((st rt/RtState) (w str) (csr (list str)) (q4 (pair i64 i64)) (q8 (pair i64 i64)) (rows (list any))) -> bool !ffi
+  (if (null rows) t
+    (let* ((row (car rows)) (mode (car row)) (want (cadr row)))
+      (tensor-near "weighted TBE" st (tbe/tbe-fwd st (cons w (append csr (list "3" mode)))) '(2 2 3) want 1.0e-7)
+      (tensor-near "int4 TBE" st (tbe/tbe-quant-fwd st
+        (cons (str (car q4)) (cons (str (cdr q4)) (append csr (list "3" "4" mode))))) '(2 2 3) want 2.0e-5)
+      (tensor-near "int8 TBE" st (tbe/tbe-quant-fwd st
+        (cons (str (car q8)) (cons (str (cdr q8)) (append csr (list "3" "8" mode))))) '(2 2 3) want 2.0e-5)
+      (pool-modes! st w csr q4 q8 (cdr rows)))))
+
+;; Mixed index widths, batch-major output, odd INT4 width and a full four-visit bag.
+(def- tbe-pool! ((st rt/RtState)) -> bool !ffi
+  (let* ((w (h/handle (h/tensor-f32 st '(4 3) '(0.0 1.0 15.0 -5.0 -2.0 10.0 3.0 4.0 18.0 -2.0 5.0 13.0))))
+         (ro (h/handle (h/tensor-bytes st (rt/DT-I64) '(3) (cat (bytes-u64 0) (bytes-u64 2) (bytes-u64 4)))))
+         (ix (h/tensor-bytes st (rt/DT-I32) '(7) (cat (bytes-u32 1) (bytes-u32 1) (bytes-u32 0) (bytes-u32 1)
+                                                       (bytes-u32 0) (bytes-u32 1) (bytes-u32 1))))
+         (bo (h/handle (h/tensor-bytes st (rt/DT-I64) '(5) (cat (bytes-u64 0) (bytes-u64 4) (bytes-u64 4) (bytes-u64 6) (bytes-u64 7)))))
+         (ps (h/handle (h/tensor-f32 st '(7) '(2.0 -1.0 0.5 -0.5 -2.0 1.0 3.0))))
+         (csr (list ro (h/handle ix) bo ps "2" "2"))
+         (q4 (h/ok "quant pack int4" (tbe/tbe-quant-pack st (list w "4" "3" "4"))))
+         (q8 (h/ok "quant pack int8" (tbe/tbe-quant-pack st (list w "4" "3" "8")))))
+    (pool-modes! st w csr q4 q8
+      '(("0" (-2.5 -0.5 12.5 -8.0 -3.0 -23.0 0.0 0.0 0.0 -6.0 15.0 39.0))
+        ("1" (-0.625 -0.125 3.125 -4.0 -1.5 -11.5 0.0 0.0 0.0 -6.0 15.0 39.0))))
+    (tensor-near "zero-width TBE" st (tbe/tbe-fwd st (cons w (append csr '("0" "1")))) '(2 2 0) nil 1.0e-7)
+    (h/rejects "TBE shape product" (tbe/tbe-fwd st (cons w (append csr '("576460752303423488" "0"))))
+      "ERR_RANGE" "shape overflow")
+    (ffi-write-i32 (rt/tensorslot-host-ptr ix) 16 2)
+    (h/rejects "TBE table-local bound" (tbe/tbe-fwd st (cons w (append csr '("3" "0"))))
+      "ERR_RANGE" "index out of table bounds")))
+
+;; Duplicate mean visits give gradient 2, then decay adds 1. The unused row and both originals stay unchanged.
+(def- tbe-backward! ((st rt/RtState)) -> bool !ffi
+  (let* ((w (h/tensor-f32 st '(2 1) '(2.0 -4.0)))
+         (a (h/tensor-f32 st '(2) '(0.0 9.0)))
+         (d (h/tensor-f32 st '(1 1 1) '(2.0)))
+         (span (h/handle (h/tensor-bytes st (rt/DT-I32) '(2) (cat (bytes-u32 0) (bytes-u32 2)))))
+         (ix (h/handle (h/tensor-bytes st (rt/DT-I32) '(2) (bytes-u64 0))))
+         (args (append (list (h/handle w) (h/handle a) (h/handle d) span ix span)
+                       '("none" "1" "1" "1" "0.5" "1" "0.5" "1" "0")))
+         (r (h/ok "TBE Adagrad" (tbe/tbe-bwd-adagrad st args))))
+    (tensor-near "Adagrad weights" st (rt/ok-val (car r)) '(2 1) '(1.625 -4.0) 1.0e-7)
+    (tensor-near "Adagrad accumulators" st (rt/ok-val (cdr r)) '(2) '(9.0 9.0) 1.0e-7)
+    (lanes "original weights" (rt/tensorslot-host-ptr w) 0 '(2.0 -4.0) 1.0e-7)
+    (lanes "original accumulators" (rt/tensorslot-host-ptr a) 0 '(0.0 9.0) 1.0e-7)))
+
+;; Use only statically named calls to the landed CPU kernels and handlers.
+(def main () -> i64 (!io !ffi)
+  (let ((st (rt/rt-state-new 1)))
+    (norms-and-activations! st)
+    (softmax! st)
+    (hstu! st)
+    (tbe-pool! st)
+    (tbe-backward! st)
+    (rt/rt-state-destroy! st)
+    (print "[PASS] p3 CPU ops: SIMD math, HSTU, TBE")
+    0))

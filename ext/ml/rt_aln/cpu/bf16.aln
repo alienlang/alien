@@ -11,7 +11,8 @@
   (import cpu.rt_iface :as rt)
   (import f32_math :as math)
   (import macros :as m)
-  (export register-bf16-verbs! f32-bits-to-bf16 bf16-to-f32-bits verb-tag tag-name dispatch-tag)
+  (export register-bf16-verbs! f32-bits-to-bf16 bf16-to-f32-bits verb-tag tag-name dispatch-tag
+          wpack-bf16 gemm-packed-bf16)
 
   ;; Narrow binary32, preserving sign and surviving NaN payload bits while quieting NaNs.
   (def f32-bits-to-bf16 ((bits i64)) -> i64
@@ -239,7 +240,7 @@
                     0 (fx* (ceil-units k 1) 128))))
 
   ;; Shape the opaque byte tensor from a checked padded payload size.
-  (def- wpack-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def wpack-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (cpu-call st (fx= (length args) 1)
       (m/let-ok ((src (host-arg st args 0 "weights")))
         (cond
@@ -306,7 +307,7 @@
           (rt/ok-val (rt/tensorslot-handle out))))))
 
   ;; A handle to the pack is sufficient; no dependency on the original weight tensor.
-  (def- gemm-packed-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def gemm-packed-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (cpu-call st (fx= (length args) 2)
       (m/let-ok ((a (host-arg st args 0 "a")) (pack (tensor-arg st args 1 "pack" (rt/DT-U8))))
         (cond

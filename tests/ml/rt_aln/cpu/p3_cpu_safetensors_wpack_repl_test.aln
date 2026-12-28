@@ -1,0 +1,175 @@
+;;; Safetensors boundary checks and BF16 pack lifetime through the landed host modules.
+(import cpu.rt_iface :as rt)
+(import cpu.bf16 :as bf)
+(import io.safetensors :as st)
+(import p3_cpu_test_helpers :as h)
+(import sh :as sh)
+(import str :as s)
+
+;; Resize an isolated fixture using the native Alien file primitives.
+(def- truncate! ((path str) (n i64)) -> bool !fs
+  (let ((fd (fd-open path 2 0)))
+    (h/check "open sparse fixture" (fx>= fd 0))
+    (let ((rc (fd-ftruncate fd n)))
+      (fd-close fd)
+      (h/same "resize sparse fixture" 0 rc))))
+
+;; Keep N=37 and K=3: both the last output panel and the last reduction pair are partial.
+;; Two negative maxima straddle the final panel.
+(def- weight-rows ((r i64) (acc (list f64))) -> (list f64)
+  (if (fx< r 0) acc
+    (let ((a (if (or (fx= r 32) (fx= r 36)) -1.0 (f64 (fx- -2 r)))))
+      (weight-rows (fx- r 1) (cons a (cons 1.0 (cons 2.0 acc)))))))
+
+;; Every result lane is a pinned answer from the row construction, not a dense runtime call.
+(def- check-logits ((p i64) (j i64)) -> bool !ffi
+  (if (fx= j 37) t
+    (let ((want (if (or (fx= j 32) (fx= j 36)) -1.0 (f64 (fx- -2 j)))))
+      (h/same (cat "decode logit bits at " (str j)) (f64->f32-bits want) (ffi-read-u32 p (fx* j 4)))
+      (h/same (cat "second prefill row bits at " (str j))
+        (f64->f32-bits (f64* -2.0 want)) (ffi-read-u32 p (fx* (fx+ j 37) 4)))
+      (check-logits p (fx+ j 1)))))
+
+;; Check the projection feeding greedy selection, not the absent legacy fused plan or KV update.
+(def- bf16-logits! ((state rt/RtState)) -> bool !ffi
+  (let* ((w (h/tensor-f32 state '(37 3) (weight-rows 36 nil)))
+         ;; 1 + 2^-8 is halfway from 1 to the next BF16 value, so rounds to 1.
+         (a (h/tensor-f32 state '(2 3) '(1.00390625 2.0 -1.0 -2.0 -4.0 2.0)))
+         (hp (h/ok "BF16 pack" (bf/wpack-bf16 state (list (h/handle w)))))
+         (pp (h/slot state hp)))
+    (ffi-write-f32 (rt/tensorslot-host-ptr w) 384 100.0)
+    (let ((fresh (h/ok "repack mutated source" (bf/wpack-bf16 state (list (h/handle w)))))
+          (act (h/handle a)))
+      (h/ok "free source" (rt/rt-tensor-free! state (rt/tensorslot-handle w)))
+      (let ((l (h/slot state (h/ok "pack snapshot logits" (bf/gemm-packed-bf16 state (list act (h/handle pp))))))
+            (r (h/slot state (h/ok "repacked logits" (bf/gemm-packed-bf16 state (list act (str fresh)))))))
+        (h/same "logits dtype" (rt/DT-F32) (rt/tensorslot-dtype l))
+        (h/same "logits shape" '(2 37) (rt/tensorslot-shape l))
+        (check-logits (rt/tensorslot-host-ptr l) 0)
+        (h/same "repack sees new row 32" 100.0 (ffi-read-f32 (rt/tensorslot-host-ptr r) 128))))
+    (h/ok "free pack" (rt/rt-tensor-free! state hp))
+    (h/rejects "freed pack rejected" (bf/gemm-packed-bf16 state (list (h/handle a) (str hp))) "ERR_NOT_FOUND" "invalid tensor handle")))
+
+;; Leave the packs live for teardown, as the old bounded registry regression did.
+(def- many-packs! ((state rt/RtState) (w str) (n i64) (last i64)) -> i64 !ffi
+  (if (fx= n 0) last
+    (many-packs! state w (fx- n 1) (h/ok "pack during churn" (bf/wpack-bf16 state (list w))))))
+
+;; Cross the old 8192-pack threshold, checking each prior session's handle is not accepted by the next.
+(def- churn! ((n i64) (prior i64)) -> bool !ffi
+  (let* ((state (rt/rt-state-new 1)) (w (h/tensor-f32 state '(1 1) '(2.0))))
+    (if (fx> prior 0)
+      (h/rejects "cross-session pack" (bf/gemm-packed-bf16 state (list (h/handle w) (str prior)))
+        "ERR_NOT_FOUND" "invalid tensor handle")
+      t)
+    (if (fx= n 0)
+      (let* ((p (h/ok "pack after churn" (bf/wpack-bf16 state (list (h/handle w)))))
+             (out (h/slot state (h/ok "project after churn" (bf/gemm-packed-bf16 state (list (h/handle w) (str p)))))))
+        (h/same "product after churn" 4.0 (ffi-read-f32 (rt/tensorslot-host-ptr out) 0))
+        (h/same "destroy final session" 0 (rt/rt-state-destroy! state)))
+      (let ((last (many-packs! state (h/handle w) 100 0)))
+        (h/same "destroy with live packs" 0 (rt/rt-state-destroy! state))
+        (churn! (fx- n 1) last)))))
+
+;; Write the shortest single-tensor header for each schema boundary.
+(def- member ((name str) (dt str) (shape str) (off str)) -> str
+  (cat "\"" name "\":{\"dtype\":\"" dt "\",\"shape\":" shape ",\"data_offsets\":" off "}"))
+
+;; Require the specific parse refusal, so an earlier unrelated error cannot pass a case.
+(def- malformed! ((rows (list any))) -> bool
+  (if (null rows) t
+    (let* ((r (car rows)) (label (car r)) (header (nth 1 r)) (n (nth 2 r)) (reason (nth 3 r)))
+      (h/rejects label (st/parse-st-header header n) "ERR_INVALID_ARG" reason)
+      (malformed! (cdr rows)))))
+
+;; Strict JSON, exact tiling, and independent limits on tokens, element product and byte size.
+(def- headers! () -> bool
+  (let ((a (member "w" "F32" "[1]" "[0,4]")))
+    (malformed!
+      (list (list "truncated JSON" "{\"w\":{\"dtype\":\"F32\"" 0 "strict RFC 8259")
+            (list "invalid UTF-8" (cat "{" (member (bytes-byte 255) "U8" "[1]" "[0,1]") "}") 1 "strict RFC 8259")
+            (list "duplicate after unescaping" (cat "{" a "," (member "\\u0077" "F32" "[1]" "[4,8]") "}") 8 "duplicate key")
+            (list "metadata type" "{\"__metadata__\":{\"x\":1}}" 0 "values must be strings")
+            (list "gap" (cat "{" a "," (member "x" "F32" "[1]" "[8,12]") "}") 12 "leave a gap")
+            (list "overlap" (cat "{" a "," (member "x" "F32" "[1]" "[0,4]") "}") 4 "overlap")
+            (list "tail" (cat "{" a "}") 8 "unreferenced tail")
+            (list "empty inside extent" (cat "{" a "," (member "x" "F32" "[0]" "[2,2]") "}") 4 "inside another tensor")
+            (list "reversed extent" (cat "{" (member "x" "U8" "[1]" "[4,0]") "}") 4 "outside the data section")
+            (list "extent wider than payload" (cat "{" (member "x" "U8" "[5]" "[0,5]") "}") 4 "outside the data section")
+            (list "dtype width mismatch" (cat "{" (member "x" "F64" "[1]" "[0,4]") "}") 4 "shape needs 8")
+            (list "invalid dtype" (cat "{" (member "x" "F31" "[1]" "[0,4]") "}") 4 "unknown dtype")
+            (list "rank nine" (cat "{" (member "x" "U8" "[1,1,1,1,1,1,1,1,1]" "[0,1]") "}") 1 "rank exceeds 8")
+            (list "negative dimension" (cat "{" (member "x" "U8" "[-1]" "[0,0]") "}") 0 "unsigned integer")
+            (list "2^60 dimension even with a zero" (cat "{" (member "x" "U8" "[0,1152921504606846976]" "[0,0]") "}") 0 "integer overflow")
+            (list "offset wider than u64" (cat "{" (member "x" "U8" "[0]" "[0,18446744073709551616]") "}") 0 "integer overflow")
+            (list "element product" (cat "{" (member "x" "U8" "[4294967296,4294967296]" "[0,0]") "}") 0 "shape product overflows")
+            (list "dtype multiplication" (cat "{" (member "x" "F64" "[144115188075855872]" "[0,0]") "}") 0 "byte size overflows")))
+    (let* ((header (cat "{" (member "later" "BF16" "[2]" "[4,8]") "," a ","
+                        (member "z" "F32" "[4294967296,4294967296,0]" "[8,8]") "}   "))
+           (ts (h/ok "out-of-order extents" (st/parse-st-header header 8)))
+           (z (nth 2 ts)))
+      (h/same "header order is preserved" "later" (st/sttensor-name (car ts)))
+      (h/same "late zero makes a valid empty tensor" 0 (st/sttensor-nbytes z))
+      (h/same "empty shape is preserved" '(4294967296 4294967296 0) (st/sttensor-shape z)))))
+
+;; The file is genuinely long enough for its declared header, without allocating a 64 MiB string.
+(def- framing! ((ctx int) (state rt/RtState) (path str)) -> bool (!ffi !fs)
+  (write-file path (cat (bytes-u64 67108865) "{}"))
+  (h/rejects "truncated declared header" (st/st-open! ctx state (list path)) "ERR_INVALID_ARG" "header length invalid")
+  (truncate! path 67108873)
+  (h/rejects "actual oversized header" (st/st-open! ctx state (list path)) "ERR_INVALID_ARG" "header exceeds the 64 MiB limit")
+  (write-file path (cat (bytes-u32 4294967295) (bytes-u32 4294967295) "{}"))
+  (h/rejects "u64 header length cannot wrap into payload" (st/st-open! ctx state (list path)) "ERR_INVALID_ARG" "header length invalid"))
+
+;; Inspect raw wire bytes as well as loader output so matching writer/loader mistakes do not cancel out.
+(def- round-trip! ((ctx int) (state rt/RtState) (path str)) -> bool (!ffi !fs !fs-ro)
+  (let* ((raw (cat (bytes-u32 2147483648) (bytes-u32 2143294004) (bytes-u32 2139095040) (bytes-u32 3221225472)))
+         (src (h/tensor-bytes state (rt/DT-F32) '(2 2) raw))
+         (empty (h/tensor-bytes state (rt/DT-U8) '(0 5) ""))
+         (name "q%20%22%25")
+         (w (h/ok "begin save" (st/st-save-begin! ctx state (list path)))))
+    (h/ok "save escaped name" (st/st-save-add! ctx state (list w name (h/handle src))))
+    (h/ok "save empty" (st/st-save-add! ctx state (list w "empty" (h/handle empty))))
+    (let* ((n (h/ok "commit save" (st/st-save-commit! ctx state (list w))))
+           (image (read-file path))
+           (hlen (bytes-u64-at image 0))
+           (off (fx+ 8 hlen))
+           (f (car (s/split-ws (h/ok "open saved file" (st/st-open! ctx state (list path))))))
+           (dst (h/tensor-bytes state (rt/DT-F32) '(5) "abcdefghijklmnopqrst"))
+           (loaded (h/slot state (int (h/ok "load by index" (st/st-load! ctx state (list f "#0" "raw")))))))
+      (h/same "saved file size" (str (len image)) n)
+      (h/same "payload alignment" 0 (fxmod off 8))
+      (h/same "file payload preserves NaN and signed zero bits" raw (sub image off (len image)))
+      (h/same "list includes escaped name and empty shape" "2 2 0:q%20%22%25:F32:2x2:16 1:empty:U8:0x5:0"
+              (h/ok "list saved entries" (st/st-list! ctx state (list f "0" "2"))))
+      (h/same "loaded shape" '(2 2) (rt/tensorslot-shape loaded))
+      (h/same "loaded dtype" (rt/DT-F32) (rt/tensorslot-dtype loaded))
+      (h/same "loaded payload" raw (ffi-read-str (rt/tensorslot-host-ptr loaded) 16))
+      (h/ok "load at element 1" (st/st-load-into! ctx state (list f name (h/handle dst) "1")))
+      (h/same "nonzero-load offset" (cat "abcd" raw) (ffi-read-str (rt/tensorslot-host-ptr dst) 20))
+      (truncate! path (fx+ off 8))
+      (h/rejects "short read after open" (st/st-load-into! ctx state (list f name (h/handle dst) "0")) "ERR_IO" "truncated")
+      (h/same "short read left all destination bytes unchanged" (cat "abcd" raw) (ffi-read-str (rt/tensorslot-host-ptr dst) 20))
+      (h/ok "close saved file" (st/st-close! ctx state (list f)))
+      (h/rejects "closed file id" (st/st-load! ctx state (list f "#0" "raw")) "ERR_INVALID_ARG" "file id"))))
+
+;; Use an isolated directory and release the state before its context handle.
+(def- storage! ((dir str)) -> bool (!ffi !fs !fs-ro)
+  (let ((ctx (st/safetensors-context-new!)) (state (rt/rt-state-new 1)))
+    (framing! ctx state (sh/path-join dir "length.safetensors"))
+    (round-trip! ctx state (sh/path-join dir "roundtrip.safetensors"))
+    (h/ok "teardown safetensors" (st/safetensors-teardown! ctx state))
+    (rt/rt-state-destroy! state)
+    (ffi-handle-free ctx)
+    t))
+
+;; Fail before printing the completion marker if any group differs.
+(def main () -> i64 (!io !ffi !fs !fs-ro !exec !try)
+  (headers!)
+  (sh/with-temp-dir-in "/tmp" "cpu-repl-st" storage!)
+  (let ((state (rt/rt-state-new 1)))
+    (bf16-logits! state)
+    (rt/rt-state-destroy! state))
+  (churn! 90 0)
+  (print "[PASS] p3 CPU storage: Safetensors, BF16 packs and logits")
+  0)

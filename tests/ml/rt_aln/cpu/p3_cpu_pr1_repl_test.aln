@@ -1,0 +1,89 @@
+;;; PR1 signal and spatial regressions through the shipped pure tensor evaluator.
+;;; CPU_ISTFT_F64 and the convolution verbs are not registered by the new CPU runtime.
+(import ml.ops :as ops)
+(import ml.tensor :as ten)
+(import p3_cpu_test_helpers :as h)
+(import str :as s)
+
+;; Check the output cardinality before comparing every value to its analytic answer.
+(def- samples ((label str) (want (list f64)) (got (list any)) (tol f64) (i i64)) -> bool
+  (cond
+    ((null want) (h/check (cat label ": extra values") (null got)))
+    ((null got) (error (cat label ": missing values")))
+    (t (h/near (cat label " sample " (str i)) (car want) (car got) tol)
+       (samples label (cdr want) (cdr got) tol (fx+ i 1)))))
+
+;; Call the public constructor and force the op through the pure evaluator, not a reference FFT.
+(def- istft ((re ten/Tensor) (im ten/Tensor) (w ten/Tensor) (hop i64) (center bool) (n i64)) -> (list any)
+  (ten/tensor-to-list (ops/ml-eval-pure (ops/t-istft re im w 4 hop center n))))
+
+;; The two IRFFTs are [1,1,1,1] and [2,1,2,3]. Divide each overlap by sum of squared taps.
+(def- overlap! ((scale f64)) -> bool
+  (let* ((re (ten/tensor-from-f64-list '(2 3) (list (f64* 4.0 scale) 0.0 0.0 (f64* 8.0 scale) 0.0 0.0)))
+         (im (ten/tensor-from-f64-list '(2 3) (list 0.0 0.0 0.0 0.0 (f64* 2.0 scale) 0.0)))
+         (w (ten/tensor-from-f64-list '(4) (list scale (f64* 2.0 scale) (f64* 4.0 scale) (f64* 8.0 scale))))
+         (seam0 (f64/ 6.0 17.0)) (seam1 (f64/ 10.0 68.0)))
+    (samples "iSTFT overlap" (list 1.0 0.5 seam0 seam1 0.5 0.375) (istft re im w 2 nil 0) 1.0e-13 0)
+    (samples "iSTFT centered seam" (list seam0 seam1) (istft re im w 2 t 0) 1.0e-13 0)
+    (samples "iSTFT requested prefix" (list seam0) (istft re im w 2 t 1) 1.0e-13 0)))
+
+;; Opposite large DC terms cancel across frames; they must not discard the small middle frame.
+(def- cancellation! () -> bool
+  (let* ((m 1.7976931348623157e308)
+         (r (ten/tensor-from-f64-list '(3 3) (list m 0.0 0.0 4.0 0.0 0.0 (f64- 0.0 m) 0.0 0.0)))
+         (i (ten/tensor-zeros '(3 3) 'f64))
+         (w (ten/tensor-full '(4) 'f64 1.0))
+         (w2 (ten/tensor-full '(8) 'f64 1.0))
+         (r2 (ten/tensor-from-f64-list '(1 5) '(1.0e-100 0.0 1.0e100 0.0 -2.0e100)))
+         (spread (ten/tensor-to-list (ops/ml-eval-pure (ops/t-istft r2 (ten/tensor-zeros '(1 5) 'f64) w2 8 8 nil 0))))
+         (center (istft r i w 1 t 0)))
+    (samples "iSTFT large cancellation" '(0.3333333333333333 0.3333333333333333) center 1.0e-15 0)
+    (h/near "iSTFT spread bin at t=0" 1.25e-101 (nth 0 spread) 1.0e-114)
+    (h/near "iSTFT spread bin at t=4" 1.25e-101 (nth 4 spread) 1.0e-114)))
+
+;; Reject a window with an uncovered interior sample and a spectrum with a nonfinite value.
+(def- errors! () -> bool !try
+  (let* ((r (ten/tensor-from-f64-list '(1 3) '(4.0 0.0 0.0)))
+         (i (ten/tensor-zeros '(1 3) 'f64))
+         (bad (ten/tensor-from-f64-list '(1 3) (list 4.0 (f64/ 1.0 0.0) 0.0)))
+         (gap (ten/tensor-from-f64-list '(4) '(1.0 0.0 1.0 1.0)))
+         (window (ten/tensor-full '(4) 'f64 1.0))
+         (rg (xa-try (lambda () -> (list any) (istft r i gap 4 nil 0))))
+         (rf (xa-try (lambda () -> (list any) (istft bad i window 4 nil 0)))))
+    (h/check "iSTFT interior NOLA refusal" (and (eq (at rg 0) 'err) (s/contains (str (at rg 1)) "NOLA violated")))
+    (h/check "iSTFT nonfinite spectrum refusal" (and (eq (at rf 0) 'err) (s/contains (str (at rf 1)) "non-finite spectrum")))))
+
+;; A scatter whose four interior contributions differ, then a padding crop with bias.
+(def- convolution! () -> bool
+  (let* ((x (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 2.0 3.0 4.0)))
+         (w (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 -1.0 2.0 3.0)))
+         (b (ten/tensor-from-f64-list '(1) '(0.25)))
+         (out (ops/ml-eval-pure (ops/t-conv-transpose2d x w nil 0 0)))
+         (crop (ops/ml-eval-pure (ops/t-conv-transpose2d x w b 1 1))))
+    (h/same "ConvT2d full shape" '(1 1 3 3) (ten/tensor-shape out))
+    (samples "ConvT2d scatter" '(1.0 1.0 -2.0 5.0 8.0 2.0 6.0 17.0 12.0) (ten/tensor-to-list out) 1.0e-14 0)
+    (h/same "ConvT2d cropped shape" '(1 1 1 1) (ten/tensor-shape crop))
+    (samples "ConvT2d crop and bias" '(8.25) (ten/tensor-to-list crop) 1.0e-14 0)))
+
+;; Equal visible dot products average values. A causal mask hides the first row's large future score.
+(def- attention! () -> bool
+  (let* ((q (ten/tensor-from-f64-list '(1 3 1) '(1.0 0.0 0.0)))
+         (k (ten/tensor-from-f64-list '(1 3 1) '(0.0 1000.0 1000.0)))
+         (v (ten/tensor-from-f64-list '(1 3 2) '(2.0 -1.0 4.0 3.0 8.0 7.0)))
+         (neg (f64/ -1.0 0.0))
+         (bias (ten/tensor-from-f64-list '(1 3 3) (list 0.0 0.0 0.0 neg neg neg 0.0 neg 0.0)))
+         (out (ops/ml-eval-pure (ops/t-sdpa q k v bias t))))
+    (h/same "SDPA shape" '(1 3 2) (ten/tensor-shape out))
+    (samples "causal SDPA with fully masked row" '(2.0 -1.0 0.0 0.0 5.0 3.0)
+      (ten/tensor-to-list out) 1.0e-13 0)))
+
+;; Keep the normal and extreme-scale cases in the same executable test.
+(def main () -> i64 (!io !try)
+  (attention!)
+  (overlap! 1.0)
+  (overlap! (bits->f64 (u64-shl 1623 52)))
+  (cancellation!)
+  (errors!)
+  (convolution!)
+  (print "[PASS] p3 CPU PR1: pure SDPA, iSTFT and transposed convolution")
+  0)

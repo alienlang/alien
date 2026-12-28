@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Native Alien CPU tests now check fused math, HSTU, table-batched embeddings, BF16 packed logits and pack lifetime,
+  Safetensors framing and round trips, and the pure iSTFT and transposed convolution evaluators without C fixtures.
 - CI runs its slowest library suites in halves (`deflate`, `zstd` and four `dw_*` suites) and starts the longest
   suites first, in six `test-lib` shards instead of four. The 22 CPU shards are repacked by measured time. The suite names
   still run every check, and the runner refuses to start when a row would be dropped or repeated. `check-ci-coverage`
