@@ -487,12 +487,21 @@
                            (chk (fx= (at cr 0) 0) (cat "compile studio_core_wasm.aln failed: " (at cr 1) (at cr 2))))
                          t))
                   (chrome (if sc "" (find-chrome)))
+                  (chrome-dir (sh/path-join tdir "chrome-profile"))
+                  (studio-check-dir (sh/path-join tdir "studio-check"))
+                  (chrome-args (vec "--headless=new" "--no-sandbox" "--disable-gpu" "--disable-dev-shm-usage"
+                                    "--no-first-run" "--no-default-browser-check" "--disable-background-networking"
+                                    "--disable-extensions" "--mute-audio" "--remote-debugging-port=0"
+                                    (cat "--user-data-dir=" chrome-dir)
+                                    "--autoplay-policy=no-user-gesture-required" "about:blank"))
                   (xn (if (and sc (not (equal sp ""))) (gen-eq-noise 541 0 4096 (vec-make 4096 0.0)) (vec)))
                   (sinfo (if (not (equal sd "")) (studio-fetch-plan sd) (vec 0 0 nil)))
                   (splan (at sinfo 2))
                   (fnames (plan-names->vec splan 0 (vec-make (len splan) "")))
                   (cfg (j/encode (map "specPath" sp "studioDir" sd "selfCheck" sc "browser" br
                                       "certHtmlPath" ch-path "chromeBin" chrome
+                                      "chromeArgs" chrome-args "chromeProfileDir" chrome-dir
+                                      "studioCheckDir" studio-check-dir
                                       "studioCoreWasmPath" (if (and sc (not (equal sp ""))) core-wasm "")
                                       "eqNoise" xn "studioFetchList" fnames)))
                   (_w2 (write-file cfg-path cfg))
