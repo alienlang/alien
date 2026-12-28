@@ -3,8 +3,8 @@
 ;;;
 ;;; One observation program, pure_drivers/runtime_probe.aln, runs against the C runtime from before the port and against
 ;;; the current one, with the bytecode VM and as an AOT-only host. A second one calls each leaf over the cases of
-;;; runtime_leaf_cases.als, whose pins come from the C code the leaves replaced, natively, under Node on Wasm32 and under
-;;; QEMU on AArch64. Planted faults then show which observation catches what.
+;;; runtime_leaf_cases.als, whose tables cover exact boundaries and whose digests are pinned from the old C code. It runs
+;;; natively, under Node on Wasm32, and under QEMU on AArch64. Planted faults show which observation catches what.
 (import sh :as sh)
 (import str :as s)
 (import touch_native_support :as native)
@@ -315,7 +315,7 @@
   -> i64 (!fs !fs-ro !exec !io)
   (let* ((source (read-file "lib/touch/am_core_leaf_s.aln"))
          (fast (leaf-exit dir target "-O2" source link run)) (small (leaf-exit dir target "-Os" source link run)))
-    (if (not (= (+ fast small) 0))
+    (if (or (not (= fast 0)) (not (= small 0)))
       (error (cat "core leaf differs from its pins on " target ": leaf " (str fast) " at -O2, " (str small) " at -Os"))
       (progn
         (print (cat "[PASS] 11 runtime leaves matched the pins of their C references on " target " at -O2 and -Os"))

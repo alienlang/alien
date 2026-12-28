@@ -1,0 +1,15 @@
+;;; Host-side differential, linked to the same shipped objects as the ABI and sanitizer checks.
+(import reload_delta_oracle :as delta)
+(import reload_walkers :as walkers)
+
+(extern-c c-atoi "atoi" ((s c-str)) -> i32)
+
+;; Keep fixed families and seeded fuzz in the same order for exact mutant attribution.
+(def main () -> i64 (!ffi !io)
+  (let* ((args (cdr (sys-argv))) (n (if (null args) 1000 (c-atoi (car args))))
+         (seed (if (>= (len args) 2) (c-atoi (at args 1)) 0)))
+    (if (or (< n 1) (> n 8000) (< seed 0) (> seed 5)) 91
+      (progn (delta/check-policy)
+             (walkers/check-walkers n (+ 654633252 seed))
+             (delta/check-delta (* 4 n) (+ 881726454 seed))
+             (print (cat "ok " (str n))) 0))))

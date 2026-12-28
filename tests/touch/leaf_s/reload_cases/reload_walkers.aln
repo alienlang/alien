@@ -1,0 +1,199 @@
+;;; Independent AMSD walker oracles. The expected values use immutable byte strings, while the calls below read
+;;; exact-size native copies through the live leaf ABI.
+(module reload_walkers
+  (import reload_fixture :only (native release same short octet rnd poke))
+  (export check-walkers)
+  (extern-c c-name "am_reload_s_skip_name" ((d c-ptr) (n i64) (at i64)) -> i64)
+  (extern-c c-type "am_reload_s_skip_texpr" ((d c-ptr) (n i64) (at i64)) -> i64)
+  (extern-c c-equal "am_reload_s_name_eq" ((d c-ptr) (n i64) (at i64) (s c-ptr) (sn i64)) -> i64)
+  (extern-c c-ctor "am_reload_s_ctor" ((d c-ptr) (n i64) (at i64) (s c-ptr) (sn i64) (h c-ptr) (hn i64)) -> i64)
+  (extern-c c-height "am_reload_s_heights" ((d c-ptr) (n i64) (times c-ptr) (h c-ptr) (hn i64) (s c-ptr) (sn i64)) -> i64)
+  (extern-c c-hash "am_reload_s_hash" ((s c-ptr) (n i64)) -> i64)
+
+  ;; Read a little-endian short after the caller proves two bytes remain.
+  (def- u16 ((d str) (p i64)) -> i64 (+ (byte d p) (* 256 (byte d (+ p 1)))))
+
+  ;; Construct a length-prefixed name.
+  (def- name ((s str)) -> str (cat (short (len s)) s))
+
+  ;; Stop after a valid name or type expression; containers store no immediate type index.
+  (def- name-end ((d str) (p i64)) -> i64
+    (if (or (< p 0) (> (+ p 2) (len d))) -1
+      (let ((end (+ p 2 (u16 d p)))) (if (<= end (len d)) end -1))))
+  (def- type-end ((d str) (p i64) (hops i64)) -> i64
+    (if (or (< p 0) (>= p (len d)) (> hops 80)) -1
+      (let ((tag (byte d p)))
+        (cond ((<= tag 3) (+ p 1)) ((<= tag 5) (type-end d (+ p 1) (+ hops 1)))
+              ((and (= tag 8) (<= (+ p 3) (len d))) (+ p 3)) (t -1)))))
+
+  ;; A name must match all its bytes, including an empty name.
+  (def- matches? ((d str) (p i64) (end i64) (s str)) -> bool
+    (and (>= end 0) (= (- end p 2) (len s)) (equal (sub d (+ p 2) end) s)))
+
+  ;; Interpret a terminated field expression's minimum height; 127 means no finite default.
+  (def- field-height ((d str) (p i64) (hs str)) -> i64
+    (cond ((<= (byte d p) 5) 0)
+          (t (let ((i (u16 d (+ p 1)))) (if (< i (len hs)) (byte hs i) 127)))))
+
+  ;; Read optional field names and complete expressions; the highest field controls the constructor height.
+  (def- fields ((d str) (p i64) (n i64) (named bool) (hs str) (hi i64)) -> (tuple i64 i64)
+    (if (= n 0) (vec p (if (< hi 64) (+ hi 1) 127))
+      (let* ((p0 (if named (name-end d p) p)) (end (type-end d p0 1)))
+        (if (< end 0) (vec -1 127)
+          (let ((h (field-height d p0 hs))) (fields d end (- n 1) named hs (if (> h hi) h hi)))))))
+
+  ;; Constructors sort by height, then number of fields, then declaration order. Named lookups stop at the header.
+  (def- ctors ((d str) (p i64) (i i64) (n i64) (named bool) (hs str) (s (? str)) (best i64)) -> i64
+    (if (= i n) best
+      (let* ((ne (name-end d p)) (fp (+ ne 2)))
+        (if (or (< ne 0) (> fp (len d))) -1
+          (let* ((fc (u16 d ne)) (key (+ (fxshl fc 33) (fxshl i 17) fp)))
+            (if (and s (matches? d p ne s)) key
+              (let* ((row (fields d fp fc named hs 0)) (end (at row 0)) (h (at row 1))
+                     (candidate (+ key (fxshl h 49))))
+                (if (< end 0) -1
+                  (ctors d end (+ i 1) n named hs s
+                    (if (and (null s) (or (= i 0) (and (< h 127) (< candidate best)))) candidate best))))))))))
+
+  ;; Read the constructors of a struct or ADT, never interpreting non-type bytes as headers.
+  (def- ctor ((d str) (p i64) (hs str) (s (? str))) -> i64
+    (cond
+      ((or (< p 0) (>= p (len d))) -1)
+      ((= (byte d p) 6) (ctors d (+ p 1) 0 1 t hs s 0))
+      ((= (byte d p) 7)
+       (let ((ne (name-end d (+ p 1))))
+         (if (or (< ne 0) (> (+ ne 2) (len d))) -1 (ctors d (+ ne 2) 0 (u16 d ne) nil hs s 0))))
+      (t -1)))
+
+  ;; Relax heights in declaration order, leaving unreachable cycles at 127.
+  (def- relax ((d str) (types (list i64)) (all (list i64)) (hs str) (i i64) (passes i64)) -> (tuple i64 str)
+    (cond ((= passes 0) (vec 0 hs))
+          ((null types) (relax d all all hs 0 (- passes 1)))
+          (t (let ((key (ctor d (car types) hs nil)))
+               (if (< key 0) (vec -1 hs)
+                 (let ((h (fxshr key 49)))
+                   (relax d (cdr types) all
+                     (if (and (> key 0) (< h (byte hs i))) (cat (sub hs 0 i) (octet h) (sub hs (+ i 1) (len hs))) hs)
+                     (+ i 1) passes)))))))
+
+  ;; Include empty, prefix-related and long names in the schema and lookup set.
+  (def- names () -> (vec str) (vec "" "a" "b" "ab" "Nil" "Cons" "long_field_name" "long_field_namf"))
+  (def- pick-name ((rng int)) -> str !ffi (name (at (names) (rnd rng 8))))
+
+  ;; Emit containers around either a scalar or a possibly out-of-range type reference.
+  (def- expr ((rng int) (n i64) (types i64)) -> str !ffi
+    (cond ((> n 0) (cat (octet (+ 4 (rnd rng 2))) (expr rng (- n 1) types)))
+          ((< (rnd rng 5) 2) (octet (rnd rng 4)))
+          (t (cat (octet 8) (short (if (= (rnd rng 12) 0) (+ types (rnd rng 3)) (rnd rng types)))))))
+
+  ;; Generate the fields of a constructor and the constructors of a type.
+  (def- gen-fields ((rng int) (n i64) (named bool) (types i64)) -> str !ffi
+    (if (= n 0) "" (cat (if named (pick-name rng) "")
+      (expr rng (if (= (rnd rng 4) 0) (+ 1 (rnd rng 3)) 0) types) (gen-fields rng (- n 1) named types))))
+  (def- gen-ctors ((rng int) (n i64) (named bool) (types i64)) -> str !ffi
+    (if (= n 0) ""
+      (let ((fc (rnd rng 4))) (cat (pick-name rng) (short fc) (gen-fields rng fc named types)
+                                  (gen-ctors rng (- n 1) named types)))))
+
+  ;; Build the schema bytes and retain the independently recorded offset of every type.
+  (def- gen-schema ((rng int) (n i64) (types i64) (b str) (offsets (list i64))) -> (tuple str (list i64)) !ffi
+    (if (= n 0) (vec b (reverse offsets))
+      (let* ((named (= (rnd rng 2) 1)) (nc (if named 1 (rnd rng 5)))
+             (pre (if named (octet 6) (cat (octet 7) (pick-name rng) (short nc)))))
+        (gen-schema rng (- n 1) types (cat b pre (gen-ctors rng nc named types)) (cons (len b) offsets)))))
+
+  ;; Corrupt a few bytes without changing the recorded offsets.
+  (def- damage ((rng int) (d str) (n i64)) -> str !ffi
+    (if (= n 0) d
+      (let* ((p (rnd rng (len d))) (v (rnd rng (if (= (rnd rng 2) 0) 10 256))))
+        (damage rng (poke d p (octet v)) (- n 1)))))
+
+  ;; A portable representation of native u32 offsets and an initial minimum-height vector.
+  (def- offsets-wire ((xs (list i64))) -> str
+    (if (null xs) "" (cat (bytes-u32 (car xs)) (offsets-wire (cdr xs)))))
+  (def- unknown ((n i64)) -> str (if (= n 0) "" (cat (octet 127) (unknown (- n 1)))))
+  (def- random-heights ((rng int) (n i64)) -> str !ffi
+    (if (= n 0) "" (cat (octet (if (= (rnd rng 3) 0) 127 (rnd rng 66))) (random-heights rng (- n 1)))))
+
+  ;; Compare both name-dependent walkers for every supplied name.
+  (def- named-cases ((d str) (p i64) (ne i64) (h str) (raw int) (hs int) (i i64) (n i64)) -> i64 (!ffi !io)
+    (if (= n 8) 0
+      (let* ((s (at (names) n)) (nm (native s)))
+        (same 7 i (c-equal raw (len d) p nm (len s)) (if (matches? d p ne s) 1 0))
+        (same 8 i (c-ctor raw (len d) p nm (len s) hs (len h)) (ctor d p h s))
+        (release nm) (named-cases d p ne h raw hs i (+ n 1)))))
+
+  ;; Walk from two bytes before the schema through two bytes after it, inclusive.
+  (def- each-offset ((d str) (p i64) (h str) (raw int) (hs int) (i i64)) -> i64 (!ffi !io)
+    (if (> p (+ (len d) 2)) 0
+      (let ((ne (name-end d p)))
+        (same 5 i (c-name raw (len d) p) ne)
+        (same 6 i (c-type raw (len d) p) (type-end d p 1))
+        (same 8 i (c-ctor raw (len d) p 0 -1 hs (len h)) (ctor d p h nil))
+        (named-cases d p ne h raw hs i 0) (each-offset d (+ p 1) h raw hs i))))
+
+  ;; Compare both the fixed-point heights and all walkers over the same original malformed or intact bytes.
+  (def- schema-case ((d str) (types (list i64)) (rng int) (i i64)) -> i64 (!ffi !io)
+    (let* ((n (len types)) (init (unknown n)) (want (relax d types types init 0 (if (< n 64) n 64)))
+           (dp (native d)) (tp (native (offsets-wire types))) (hp (native init))
+           (rc (c-height dp (len d) tp hp n 0 -1)))
+      (same 9 i rc (at want 0))
+      (if (and (= rc 0) (not (equal (ffi-read-str hp n) (at want 1)))) (same 9 i 1 0) 0)
+      (if (= (rnd rng 3) 0) (ffi-write-bytes hp n (random-heights rng n))
+        (ffi-write-bytes hp n (at want 1)))
+      (each-offset d -2 (ffi-read-str hp n) dp hp i)
+      (release hp) (release tp) (release dp) 0))
+
+  ;; Construct a chain with either a terminal type or a cycle to its first member.
+  (def- chain ((n i64) (i i64) (tag i64) (d str) (ts (list i64))) -> (tuple str (list i64))
+    (if (= i n) (vec d (reverse ts))
+      (chain n (+ i 1) tag
+        (cat d (octet 6) (name "a") (short 1) (name "a")
+             (cond ((< (+ i 1) n) (cat (octet 8) (short (+ i 1)))) ((= tag 8) (cat (octet 8) (short 0))) (t (octet tag))))
+        (cons (len d) ts))))
+
+  ;; Hash exactly the supplied bytes using the protocol's independent FNV-1a recurrence.
+  (def- fnv ((s str) (i i64) (h i64)) -> i64
+    (if (= i (len s)) h (fnv s (+ i 1) (fxand (* (fxxor h (byte s i)) 16777619) 4294967295))))
+  (def- hash-case ((s str) (i i64)) -> i64 (!ffi !io)
+    (let ((p (native s))) (same 4 i (c-hash p (len s)) (fnv s 0 2166136261)) (release p) 0))
+
+  ;; A named match must not read missing fields. A negative start index checks only the full schema.
+  (def- flat-cases ((s str) (n i64) (h str) (hp int)) -> i64 (!ffi !io)
+    (if (> n (len s)) 0
+      (let* ((text (if (< n 0) s (sub s 0 n))) (p (native text)))
+        (each-offset text -2 h p hp (if (< n 0) n (- n))) (release p)
+        (if (< n 0) 0 (flat-cases s (+ n 1) h hp)))))
+
+  ;; Vary intact and damaged schemas, invalid indices, forward references, and natural cycles.
+  (def- fuzz ((rng int) (i i64) (rounds i64)) -> i64 (!ffi !io)
+    (if (= i rounds) 0
+      (let* ((n (+ 1 (rnd rng 6))) (g (gen-schema rng n n "" nil))
+             (d (if (= (rnd rng 4) 0) (damage rng (at g 0) (+ 1 (rnd rng 3))) (at g 0)))
+             (b (if (= (rnd rng 6) 0) (sub d 0 (rnd rng (+ (len d) 1))) d))
+             (ts (if (= (rnd rng 9) 0) (cons (rnd rng (+ (len b) 3)) (cdr (at g 1))) (at g 1))))
+        (hash-case (sub d 0 (rnd rng (+ 1 (len d)))) i)
+        (schema-case b ts rng i) (fuzz rng (+ i 1) rounds))))
+
+  ;; Keep the directed cases before the random ones so a bad bound is detected even with small checker budgets.
+  (def check-walkers ((rounds i64) (seed i64)) -> i64 (!ffi !io)
+    (let ((rng (ffi-alloc-buf 8)))
+      (ffi-write-i64 rng 0 seed)
+      (same 4 -1 (c-hash 0 0) 2166136261)
+      (hash-case "foobar" -2)
+      (let ((a (chain 70 0 2 "" nil)) (b (chain 3 0 8 "" nil)) (c (chain 1 0 9 "" nil)))
+        (schema-case (at a 0) (at a 1) rng -100) (schema-case (at b 0) (at b 1) rng -103)
+        (schema-case (at c 0) (at c 1) rng -104) (schema-case "" nil rng -105))
+      (let* ((h (octet 1)) (hp (native h)) (adt (cat (octet 7) (name "L"))))
+        (flat-cases (cat adt (short 3) (name "Cons") (short 2) (octet 2) (octet 8) (short 0)
+                        (name "Nil") (short 0) (name "a") (short 0)) -1 h hp)
+        (flat-cases (cat adt (short 2) (name "a") (short 65535) (octet 9) (name "b") (short 0)) 11 h hp)
+        (flat-cases (cat (octet 6) (name "a") (short 65535) (name "b") (octet 9)) 6 h hp)
+        (flat-cases (cat adt (short 1) (name "Cons") (short 2) (octet 8) (short 1) (octet 8) (short 0)) -4 h hp)
+        (release hp))
+      (let ((p (ffi-alloc-buf 90)))
+        (ffi-memset p 4 90) (ffi-write-u8 p 79 0) (ffi-write-u8 p 80 0)
+        (same 6 -1 (c-type p 90 0) 80) (ffi-write-u8 p 79 5)
+        (same 6 -2 (c-type p 90 0) -1) (same 6 -3 (c-type p 90 1) 81)
+        (ffi-free-buf p 90))
+      (fuzz rng 0 rounds) (ffi-free-buf rng 8) 0)))

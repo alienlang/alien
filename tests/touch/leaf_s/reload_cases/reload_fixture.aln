@@ -1,0 +1,31 @@
+;;; Wire fixture and native-call helpers shared by the hosted reload drivers.
+(module reload_fixture
+  (export alloc native release same short octet poke rnd)
+  (extern-c c-alloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Pair every exact native allocation with its libc release.
+  (def release ((p int)) -> i64 !ffi (progn (c-free p) 0))
+  (extern-c c-exit "exit" ((rc i32)) -> void)
+
+  ;; Allocate exactly the input length so memory checkers can see any overread.
+  (def alloc ((n i64)) -> int !ffi
+    (let ((p (c-alloc (if (= n 0) 1 n)))) (if (= p 0) (error "allocate reload fixture") p)))
+  (def native ((s str)) -> int !ffi
+    (let ((p (alloc (len s)))) (if (> (len s) 0) (ffi-write-bytes p (len s) s) nil) p))
+
+  ;; An exact family exit and diagnostic distinguish semantic differences from a crash.
+  (def same ((k i64) (i i64) (got i64) (want i64)) -> i64 (!io !ffi)
+    (if (= got want) 0
+      (progn (print (cat "kind " (str k) " case " (str i) ": got " (str got) ", want " (str want))) (c-exit k) k)))
+
+  ;; Encode small wire fields or replace one field without touching its neighbors.
+  (def short ((v i64)) -> str (sub (bytes-u32 v) 0 2))
+  (def octet ((v i64)) -> str (sub (bytes-u32 v) 0 1))
+  (def poke ((b str) (p i64) (s str)) -> str (cat (sub b 0 p) s (sub b (+ p (len s)) (len b))))
+
+  ;; Xorshift32 keeps the two seeded corpora reproducible across compilers and targets.
+  (def rnd ((rng int) (n i64)) -> i64 !ffi
+    (let* ((a (ffi-read-i64 rng 0)) (b (fxand (fxxor a (fxshl a 13)) 4294967295))
+           (c (fxxor b (fxshr b 17))) (d (fxand (fxxor c (fxshl c 5)) 4294967295)))
+      (ffi-write-i64 rng 0 d) (mod (fxshr d 4) n))))
