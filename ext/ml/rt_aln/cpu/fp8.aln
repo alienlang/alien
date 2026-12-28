@@ -14,7 +14,7 @@
 ;;; A or logical column of B, then by the K block, regardless of storage layout.
 
 (module cpu.fp8
-  (export encode-e4m3 decode-e4m3 encode-e5m2 decode-e5m2 register-fp8-verbs!)
+  (export encode-e4m3 decode-e4m3 encode-e5m2 decode-e5m2 e4m3-decode-table register-fp8-verbs!)
   (import cpu.rt_iface :as rt)
   (import ml.bin_codec :as bc)
 
@@ -59,30 +59,51 @@
                   (if (fx> code limit) limit code))))))
       (fx+ sign mag)))
 
-  ;; Widen normal codes by rebiasing the exponent; subnormals lie on a dyadic grid.
-  (def- decode-fp8 ((code i64) (e5 bool)) -> f64
-    (let* ((sign (fxshl (fxand code 128) 24))
-           (mag (fxand code 127))
-           (bits (cond
-                   ((and e5 (fx>= mag 124)) (if (fx= mag 124) 2139095040 2143289344))
-                   ((and (not e5) (fx= mag 127)) 2143289344)
-                   ((fx< mag (if e5 4 8))
-                    (f64->f32-bits (f64* (f64 mag) (if e5 0.0000152587890625 0.001953125))))
-                   (e5 (fxshl (fx+ mag 448) 21))
-                   (t (fxshl (fx+ mag 960) 20)))))
-      (f32-bits->f64 (fxor sign bits))))
+  ;; Emit 256 little-endian binary32 words as one read-only literal. Generate the
+  ;; words with integers so macro expansion needs no host floating-point operations.
+  (defmacro fp8-decode-table (e5)
+    (let* ((word (lambda (mag)
+                   (cond
+                     ((and e5 (fx>= mag 124)) (if (fx= mag 124) 2139095040 2143289344))
+                     ((and (not e5) (fx= mag 127)) 2143289344)
+                     ((fx= mag 0) 0)
+                     ((fx< mag (if e5 4 8))
+                      ;; A subnormal is mag * 2^-16 (E5M2) or mag * 2^-9 (E4M3FN).
+                      (let ((shift (cond ((fx>= mag 4) 2) ((fx>= mag 2) 1) (t 0))))
+                        (fxor (fxshl (fx+ (if e5 111 118) shift) 23)
+                              (fxshl (fx- mag (fxshl 1 shift)) (fx- 23 shift)))))
+                     (e5 (fxshl (fx+ mag 448) 21))
+                     (t (fxshl (fx+ mag 960) 20)))))
+           (emit (lambda (self code acc)
+                   (if (fx= code 256)
+                     (bytes-concat (reverse acc))
+                     (let ((bits (fxor (fxshl (fxand code 128) 24) (word (fxand code 127)))))
+                       (self self (fx+ code 1)
+                             (cons (cat (bytes-byte (fxand bits 255))
+                                        (bytes-byte (fxand (fxshr bits 8) 255))
+                                        (bytes-byte (fxand (fxshr bits 16) 255))
+                                        (bytes-byte (fxshr bits 24))) acc)))))))
+      (emit emit 0 nil)))
+
+  ;; Static binary32 words, indexed by E4M3FN byte. CPU consumers can load them unboxed.
+  (def e4m3-decode-table () -> str (fp8-decode-table nil))
+
+  ;; Static binary32 words for E5M2, including both infinities and signed quiet NaNs.
+  (def- e5-decode-table () -> str (fp8-decode-table t))
 
   ;; Encode E4M3FN with signed NaN and saturation at +/-448, including infinities.
   (def encode-e4m3 ((x f64)) -> i64 (encode-fp8 x nil))
 
   ;; Decode an E4M3FN byte, preserving both zero and NaN signs.
-  (def decode-e4m3 ((code i64)) -> f64 (decode-fp8 code nil))
+  (def decode-e4m3 ((code i64)) -> f64
+    (bytes-f32-at (e4m3-decode-table) (fxshl (fxand code 255) 2)))
 
   ;; Encode E5M2 with IEEE overflow to infinity and signed canonical quiet NaN.
   (def encode-e5m2 ((x f64)) -> i64 (encode-fp8 x t))
 
   ;; Decode an E5M2 byte, canonicalizing NaN payloads but preserving sign.
-  (def decode-e5m2 ((code i64)) -> f64 (decode-fp8 code t))
+  (def decode-e5m2 ((code i64)) -> f64
+    (bytes-f32-at (e5-decode-table) (fxshl (fxand code 255) 2)))
 
   ;; Unwrap the frozen pair result, returning the original error on failure.
   (defmacro with-ok (binding &rest body)
@@ -213,23 +234,41 @@
         ((not (valid-scales? p 0 (rt/tensorslot-numel slot))) (rt/err-val "ERR_INVALID_ARG" "FP8 scales must be finite and positive"))
         (t (rt/ok-val p)))))
 
-  ;; Apply a single validated multiplier across a contiguous tensor span.
-  (def- convert-range! ((dst i64) (src i64) (i i64) (end i64) (scale f64) (encode bool) (e5 bool) (bf16 bool)) -> i64 !ffi
+  ;; Quantize one contiguous group with its validated divisor.
+  (def- encode-range! ((dst i64) (src i64) (i i64) (end i64) (scale f64) (e5 bool) (bf16 bool)) -> i64 !ffi
     (if (fx= i end)
       0
       (progn
-        (if encode
-          (ffi-write-u8 dst i (encode-fp8 (f64/ (load-float src i bf16) scale) e5))
-          (ffi-write-f32 dst (fx* i 4) (f64* (decode-fp8 (ffi-read-u8 src i) e5) scale)))
-        (convert-range! dst src (fx+ i 1) end scale encode e5 bf16))))
+        (ffi-write-u8 dst i (encode-fp8 (f64/ (load-float src i bf16) scale) e5))
+        (encode-range! dst src (fx+ i 1) end scale e5 bf16))))
+
+  ;; Use the E4M3 literal directly so table loads stay unboxed.
+  (def- decode-e4-range! ((dst i64) (src i64) (i i64) (end i64) (scale f64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (progn
+        (ffi-write-f32 dst (fxshl i 2) (f64* (bytes-f32-at (e4m3-decode-table) (fxshl (ffi-read-u8 src i) 2)) scale))
+        (decode-e4-range! dst src (fx+ i 1) end scale))))
+
+  ;; Use the E5M2 literal directly for the same unboxed load path.
+  (def- decode-e5-range! ((dst i64) (src i64) (i i64) (end i64) (scale f64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (progn
+        (ffi-write-f32 dst (fxshl i 2) (f64* (bytes-f32-at (e5-decode-table) (fxshl (ffi-read-u8 src i) 2)) scale))
+        (decode-e5-range! dst src (fx+ i 1) end scale))))
 
   ;; Fetch each group scale once and reuse it within that group.
   (def- convert-groups! ((dst i64) (src i64) (sc i64) (layout ScaleLayout) (encode bool) (e5 bool) (bf16 bool) (g i64)) -> i64 !ffi
     (if (fx= g (scalelayout-count layout))
       0
-      (let ((base (group-start layout g))
-            (scale (if (fx= sc 0) 1.0 (ffi-read-f32 sc (fx* g 4)))))
-        (convert-range! dst src base (fx+ base (group-size layout g)) scale encode e5 bf16)
+      (let* ((base (group-start layout g))
+             (end (fx+ base (group-size layout g)))
+             (scale (if (fx= sc 0) 1.0 (ffi-read-f32 sc (fx* g 4)))))
+        (cond
+          (encode (encode-range! dst src base end scale e5 bf16))
+          (e5 (decode-e5-range! dst src base end scale))
+          (t (decode-e4-range! dst src base end scale)))
         (convert-groups! dst src sc layout encode e5 bf16 (fx+ g 1)))))
 
   ;; Allocate the converted tensor only after all inputs have been checked.
@@ -287,8 +326,9 @@
   (def- dot-range ((ap i64) (bp i64) (ai i64) (bi i64) (as i64) (bs i64) (left i64) (sum f64)) -> f64 !ffi
     (if (fx= left 0)
       sum
-      (let ((a (decode-fp8 (ffi-read-u8 ap ai) nil))
-            (b (decode-fp8 (ffi-read-u8 bp bi) nil)))
+      (let* ((table (e4m3-decode-table))
+             (a (bytes-f32-at table (fxshl (ffi-read-u8 ap ai) 2)))
+             (b (bytes-f32-at table (fxshl (ffi-read-u8 bp bi) 2))))
         (dot-range ap bp (fx+ ai as) (fx+ bi bs) as bs (fx- left 1) (f64+ sum (f64* a b))))))
 
   ;; Load the block multiplier (or the one tensor-wide multiplier).

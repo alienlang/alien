@@ -157,6 +157,22 @@
                        (f64* -2.0 (f32-round (f64/ 1.0 3.0)))))
            (down e (run e "TBE_FWD" (cons w (append weighted '("3" "1"))))))))
 
+;; Pools three BF16 rows at one width and checks every output column.
+(def- check-bf16-width! ((e Env) (csr (list str)) (weights (list f64)) (want (list f64))) -> bool (!ffi !dyn)
+  (let* ((dim (str (length want)))
+         (args (cons (up! e "bf16" weights) (append csr (list dim "0")))))
+    (check (cat "bf16 sum at width " dim) want (down e (run e "TBE_FWD" args)))))
+
+;; Covers a scalar-only row, exact packed pairs, and packed pairs with a scalar tail.
+(def- check-bf16-widths! ((e Env)) -> bool (!ffi !dyn)
+  (let ((csr (list (up! e "i32" '(0 3)) (up! e "i32" '(0 1 2)) (up! e "i32" '(0 3)) "none" "1" "1")))
+    (check-bf16-width! e csr '(1.0 -2.0 4.0) '(3.0))
+    (check-bf16-width! e csr '(1.0 1.5  -2.0 5.0  4.0 -0.25) '(3.0 6.25))
+    (check-bf16-width! e csr '(1.0 1.5 2.0 5.0  -2.0 5.0 0.5 -1.5  4.0 -0.25 -3.0 0.75)
+                       '(3.0 6.25 -0.5 4.25))
+    (check-bf16-width! e csr '(1.0 1.5 2.0 5.0 3.0  -2.0 5.0 0.5 -1.5 -2.0  4.0 -0.25 -3.0 0.75 0.5)
+                       '(3.0 6.25 -0.5 4.25 1.5))))
+
 ;; Covers formats, index widths, batches without bags, columns or indices, and long scans.
 (def- test-forward! ((e Env)) -> bool (!ffi !dyn)
   (let* ((n 300000)
@@ -165,6 +181,10 @@
          (zeros (up! e "i32" (repeat 0 n nil)))
          (offs (up! e "i64" (iota (fx+ n 1) nil)))
          (empty (up! e "i32" nil)))
+    (check "a fused group reads its own table" '(0.0 0.0 0.0 24.0 26.0 -3.5)
+           (down e (run e "TBE_FWD" (list (up! e "f32" (small-weights)) (up! e "i32" '(0 3 5))
+                                          (up! e "i32" '(0 1 0 1 0)) (up! e "i32" '(0 0 5)) "none" "1" "2" "3" "0"))))
+    (check-bf16-widths! e)
     (check-small-fwd! e "f32" "i64" "i64")
     (check-small-fwd! e "bf16" "i32" "i64")
     (check-small-fwd! e "f16" "i64" "i32")

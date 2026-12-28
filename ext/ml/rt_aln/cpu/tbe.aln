@@ -278,18 +278,44 @@
 
   ;; ---- Bag pooling ----
 
-  ;; Defines a loop adding w * row to an f32 row, specialized to the storage format that load decodes.
-  (defmacro def-add-loop (name load)
-    `(def- ,name ((dst i64) (row i64) (w f64) (d i64) (dim i64)) -> i64 !ffi
-       (if (fx>= d dim)
-         0
-         (progn
-           (f32-set! dst d (f64+ (f32-ref dst d) (f32-round (f64* (,load row d) w))))
-           (,name dst row w (fx+ d 1) dim)))))
+  ;; One independent column update. Keep separate binary32 rounding for the product and the sum.
+  (defmacro add-column! (dst d value w)
+    `(f32-set! ,dst ,d (f64+ (f32-ref ,dst ,d) (f32-round (f64* ,value ,w)))))
 
-  (def-add-loop add-f32! f32-ref)
-  (def-add-loop add-bf16! bf16-ref)
-  (def-add-loop add-f16! f16-ref)
+  ;; Unroll f32 across columns, not indices: each bag still sees the same row order and f32 stores.
+  (def- add-f32! ((dst i64) (row i64) (w f64) (d i64) (dim i64)) -> i64 !ffi
+    (cond
+      ((fx<= d (fx- dim 4))
+       (add-column! dst d (f32-ref row d) w)
+       (add-column! dst (fx+ d 1) (f32-ref row (fx+ d 1)) w)
+       (add-column! dst (fx+ d 2) (f32-ref row (fx+ d 2)) w)
+       (add-column! dst (fx+ d 3) (f32-ref row (fx+ d 3)) w)
+       (add-f32! dst row w (fx+ d 4) dim))
+      ((fx< d dim)
+       (add-column! dst d (f32-ref row d) w)
+       (add-f32! dst row w (fx+ d 1) dim))
+      (t 0)))
+
+  ;; Reuse each packed BF16 pair's load, keeping a scalar tail for odd widths.
+  (def- add-bf16! ((dst i64) (row i64) (w f64) (d i64) (dim i64)) -> i64 !ffi
+    (cond
+      ((fx<= d (fx- dim 2))
+       (let ((bits (ffi-read-u32 row (fxshl d 1))))
+         (add-column! dst d (f32-bits->f64 (fxshl (fxand bits 65535) 16)) w)
+         (add-column! dst (fx+ d 1) (f32-bits->f64 (fxand bits 4294901760)) w)
+         (add-bf16! dst row w (fx+ d 2) dim)))
+      ((fx< d dim)
+       (add-column! dst d (bf16-ref row d) w)
+       0)
+      (t 0)))
+
+  ;; Add a binary16 row using the scalar decoder for every column.
+  (def- add-f16! ((dst i64) (row i64) (w f64) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (progn
+        (add-column! dst d (f16-ref row d) w)
+        (add-f16! dst row w (fx+ d 1) dim))))
 
   ;; Reads code d of a packed row; INT4 keeps even columns in the low nibble.
   (def- code-ref ((nibbles bool) (row i64) (d i64)) -> i64 !ffi
@@ -324,7 +350,8 @@
   (def- add-fp8! ((dst i64) (row i64) (scale f64) (w f64) (d i64) (dim i64)) -> i64 !ffi
     (if (fx>= d dim)
       0
-      (let ((x (f32-round (f64* (fp8/decode-e4m3 (ffi-read-u8 row d)) scale))))
+      (let* ((bits (bytes-u32-at (fp8/e4m3-decode-table) (fxshl (ffi-read-u8 row d) 2)))
+             (x (f32-round (f64* (f32-bits->f64 bits) scale))))
         (f32-set! dst d (f64+ (f32-ref dst d) (f32-round (f64* x w))))
         (add-fp8! dst row scale w (fx+ d 1) dim))))
 
@@ -356,6 +383,38 @@
         (add-row! src (fx+ base (index-ref (csr-indices c) k)) dst (sample-weight c k))
         (add-bag! src c base (fx+ k 1) end dst))))
 
+  ;; Apply the same rounded product and rounded sum as a store/reload between rows.
+  (defmacro sum-column (acc row d w)
+    `(f32-round (f64+ ,acc (f32-round (f64* (f32-ref ,row ,d) ,w)))))
+
+  ;; Fuse four f32 rows without changing the index order or the binary32 rounding points.
+  (def- add-four-f32! ((dst i64) (p0 i64) (p1 i64) (p2 i64) (p3 i64)
+                       (w0 f64) (w1 f64) (w2 f64) (w3 f64) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx= d dim)
+      0
+      (let* ((s0 (sum-column (f32-ref dst d) p0 d w0))
+             (s1 (sum-column s0 p1 d w1))
+             (s2 (sum-column s1 p2 d w2)))
+        (f32-set! dst d (f64+ s2 (f32-round (f64* (f32-ref p3 d) w3))))
+        (add-four-f32! dst p0 p1 p2 p3 w0 w1 w2 w3 (fx+ d 1) dim))))
+
+  ;; Walk full four-index groups with row pointers and sample weights computed once per row.
+  (def- add-f32-bag! ((src RowSource) (c Csr) (base i64) (k i64) (end i64) (dst i64)) -> i64 !ffi
+    (if (fx<= k (fx- end 4))
+      (let* ((ix (csr-indices c))
+             (stride (rowsource-stride src))
+             (p (fx+ (rowsource-data src) (fx* base stride)))
+             (k1 (fx+ k 1)) (k2 (fx+ k 2)) (k3 (fx+ k 3)))
+        (add-four-f32! dst
+                       (fx+ p (fx* stride (index-ref ix k)))
+                       (fx+ p (fx* stride (index-ref ix k1)))
+                       (fx+ p (fx* stride (index-ref ix k2)))
+                       (fx+ p (fx* stride (index-ref ix k3)))
+                       (sample-weight c k) (sample-weight c k1) (sample-weight c k2) (sample-weight c k3)
+                       0 (rowsource-dim src))
+        (add-f32-bag! src c base (fx+ k 4) end dst))
+      (add-bag! src c base k end dst)))
+
   ;; Multiplies an f32 row by s in place.
   (def- scale-row! ((dst i64) (s f64) (d i64) (dim i64)) -> i64 !ffi
     (if (fx>= d dim)
@@ -379,7 +438,10 @@
              (dst (fx+ out (bag-row-offset c tb dim)))
              (factor (bag-factor mean (fx- s1 s0))))
         (if (fx< s0 s1)
-          (add-bag! src c (index-ref (csr-rows c) (fx/ tb (csr-batch c))) s0 s1 dst)
+          (let ((base (index-ref (csr-rows c) (fx/ tb (csr-batch c)))))
+            (if (eq (rowsource-kind src) 'f32)
+              (add-f32-bag! src c base s0 s1 dst)
+              (add-bag! src c base s0 s1 dst)))
           0)
         (if (and (fx< s0 s1) (not (f64= factor 1.0)))
           (scale-row! dst factor 0 dim)
