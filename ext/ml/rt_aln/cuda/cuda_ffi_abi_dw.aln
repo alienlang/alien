@@ -1,0 +1,399 @@
+;;; ext/ml/rt_aln/cuda/cuda_ffi_abi_dw.aln -- Structs of the ALDW batch stream, in-process and native.
+;;;
+;;; RtFfiDwConfig and RtFfiDwBatch of ext/ml/rt_ffi_api.h, and all structs of ext/ml/rt_dw_stream.h. The C names
+;;; rt_dw_shard_hdr_t, rt_dw_source_t, rt_dw_stream_config_t and rt_dw_gpu_slab_t are RtDwShardHdr, RtDwSource,
+;;; RtDwStreamConfig and RtDwGpuSlab here. See cuda_ffi_abi for the memory and layout rules.
+;;;
+;;; Every struct X has layout-X, decode-X, encode-X, read-X and write-X. A refusal by a native struct carries an
+;;; RT_DW_* status, as the rt_dw_* functions return it. rt_dw_source_t crosses the ABI by value, and both
+;;; supported ABIs then pass or return its 32 bytes in memory.
+
+(module cuda_ffi_abi_dw
+  (export RtFfiDwConfig make-RtFfiDwConfig RtFfiDwConfig-p RtFfiDwConfig-batch-size RtFfiDwConfig-d-dense
+          RtFfiDwConfig-n-tables RtFfiDwConfig-n-uhm-seqs RtFfiDwConfig-uhm-max-len RtFfiDwConfig-n-task-labels
+          RtFfiDwConfig-backend RtFfiDwConfig-repeat RtFfiDwConfig-sparse-offset-dtype RtFfiDwConfig-max-sparse-ids
+          RtFfiDwConfig-max-uhm-ids RtFfiDwConfig-max-frame-bytes RtFfiDwConfig-hash-seed layout-RtFfiDwConfig
+          decode-RtFfiDwConfig encode-RtFfiDwConfig check-RtFfiDwConfig read-RtFfiDwConfig write-RtFfiDwConfig
+          check-dw-open dw-table-rows-ok? dw-norm-ok?
+          RtFfiDwBatch make-RtFfiDwBatch RtFfiDwBatch-p RtFfiDwBatch-sequence RtFfiDwBatch-sparse-ids
+          layout-RtFfiDwBatch decode-RtFfiDwBatch encode-RtFfiDwBatch read-RtFfiDwBatch write-RtFfiDwBatch
+          RtDwShardHdr make-RtDwShardHdr RtDwShardHdr-p RtDwShardHdr-magic RtDwShardHdr-version
+          RtDwShardHdr-header-bytes RtDwShardHdr-flags RtDwShardHdr-batch-size RtDwShardHdr-d-dense
+          RtDwShardHdr-n-tables RtDwShardHdr-n-uhm-seqs RtDwShardHdr-uhm-max-len RtDwShardHdr-n-task-labels
+          RtDwShardHdr-n-sparse-ids RtDwShardHdr-n-uhm-ids RtDwShardHdr-frame-bytes RtDwShardHdr-offsets
+          layout-RtDwShardHdr decode-RtDwShardHdr encode-RtDwShardHdr check-RtDwShardHdr read-RtDwShardHdr
+          write-RtDwShardHdr
+          RtDwSource make-RtDwSource RtDwSource-p RtDwSource-read-batch RtDwSource-rewind RtDwSource-close
+          RtDwSource-ctx layout-RtDwSource decode-RtDwSource encode-RtDwSource read-RtDwSource write-RtDwSource
+          RtDwStreamConfig make-RtDwStreamConfig RtDwStreamConfig-p RtDwStreamConfig-batch-size
+          RtDwStreamConfig-d-dense RtDwStreamConfig-n-tables RtDwStreamConfig-n-uhm-seqs
+          RtDwStreamConfig-uhm-max-len RtDwStreamConfig-n-task-labels RtDwStreamConfig-backend
+          RtDwStreamConfig-repeat RtDwStreamConfig-sparse-offset-dtype RtDwStreamConfig-max-sparse-ids
+          RtDwStreamConfig-max-uhm-ids RtDwStreamConfig-max-frame-bytes RtDwStreamConfig-table-rows
+          RtDwStreamConfig-hash-seed RtDwStreamConfig-mean RtDwStreamConfig-inv-std layout-RtDwStreamConfig
+          decode-RtDwStreamConfig encode-RtDwStreamConfig check-RtDwStreamConfig read-RtDwStreamConfig
+          write-RtDwStreamConfig dw-create-status
+          RtDwGpuSlab make-RtDwGpuSlab RtDwGpuSlab-p RtDwGpuSlab-base RtDwGpuSlab-bytes RtDwGpuSlab-sequence
+          RtDwGpuSlab-d-dense-bf16 RtDwGpuSlab-d-sparse-offsets RtDwGpuSlab-d-sparse-ids RtDwGpuSlab-d-uhm-ids
+          RtDwGpuSlab-d-labels RtDwGpuSlab-d-weights RtDwGpuSlab-offsets RtDwGpuSlab-args RtDwGpuSlab-backend
+          layout-RtDwGpuSlab decode-RtDwGpuSlab encode-RtDwGpuSlab check-RtDwGpuSlab read-RtDwGpuSlab
+          write-RtDwGpuSlab)
+  (import result :only (Result Ok Err))
+  (import cuda_ffi_abi)
+  (import cuda_ffi_abi_status
+    :only (RT_DW_OK RT_DW_INVALID RT_DW_FORMAT RT_DW_LIMIT RT_FFI_F32 RT_FFI_I32 RT_FFI_I64 RT_FFI_BF16 dtype-bytes
+           dw-message-error))
+  (import cuda_ffi_abi_tensor
+    :only (RtDlPtrArg RtDlPtrArg-dev-ptr RtDlPtrArg-numel RtDlPtrArg-dtype RtDlPtrArg-flags decode-ptr-args
+           encode-ptr-args))
+
+  ;; ---- Arrays inside the structs ----
+
+  ;; Decodes an array of uint64.
+  (def- decode-u64s ((b str)) -> (list int) (abi-words-of "u64" b))
+
+  ;; Encodes the column starts of a frame header.
+  (def- encode-7-u64s ((vs (list int))) -> (Result str AbiErr) (abi-of-words "u64" "rt_dw_shard_hdr_t.offsets" 7 vs))
+
+  ;; Encodes the column offsets of a slab.
+  (def- encode-6-u64s ((vs (list int))) -> (Result str AbiErr) (abi-of-words "u64" "rt_dw_gpu_slab_t.offsets" 6 vs))
+
+  ;; Encodes the column buffers of a slab.
+  (def- encode-6-ptr-args ((xs (list RtDlPtrArg))) -> (Result str AbiErr)
+    (if (= (len xs) 6)
+      (encode-ptr-args xs)
+      (abi-fail (RT_DW_INVALID)
+        (cat "ERR_INVALID_ARG rt_dw_gpu_slab_t.args needs 6 values, got " (str (len xs))))))
+
+  ;; ---- In-process stream ----
+
+  ;; Stream configuration of alien_ml_ffi_dw_open. Every field is 64 bits wide, also the small ones.
+  (struct RtFfiDwConfig
+    (batch-size int) (d-dense int) (n-tables int) (n-uhm-seqs int) (uhm-max-len int) (n-task-labels int)
+    (backend int) (repeat int) (sparse-offset-dtype int) (max-sparse-ids int) (max-uhm-ids int)
+    (max-frame-bytes int) (hash-seed int))
+
+  ;; Field spec of RtFfiDwConfig.
+  (defmacro RtFfiDwConfig-spec (k &rest v)
+    `(,k RtFfiDwConfig "RtFfiDwConfig" 104 8 ,@v
+     ("batch_size" u64 0) ("d_dense" u64 8) ("n_tables" u64 16) ("n_uhm_seqs" u64 24) ("uhm_max_len" u64 32)
+     ("n_task_labels" u64 40) ("backend" u64 48) ("repeat" u64 56) ("sparse_offset_dtype" u64 64)
+     ("max_sparse_ids" u64 72) ("max_uhm_ids" u64 80) ("max_frame_bytes" u64 88) ("hash_seed" u64 96)))
+
+  ;; Layout table of RtFfiDwConfig.
+  (def layout-RtFfiDwConfig () -> AbiLayout (RtFfiDwConfig-spec abi-layout))
+
+  ;; Decodes the 104 bytes of a RtFfiDwConfig.
+  (def decode-RtFfiDwConfig ((b str)) -> RtFfiDwConfig (RtFfiDwConfig-spec abi-decode b))
+
+  ;; Encodes to 104 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiDwConfig ((v RtFfiDwConfig)) -> (Result str AbiErr) (RtFfiDwConfig-spec abi-encode v))
+
+  ;; Upper bound of one column and of one frame: 64 GiB.
+  (def- max-column () -> int 68719476736)
+
+  ;; Refusal of a stream configuration with RT_DW_* status rc.
+  (def- (config-fail a) ((rc i64)) -> (Result a AbiErr) (Err (dw-message-error 9 rc)))
+
+  ;; True when v is the dtype code of 32-bit or 64-bit sparse offsets.
+  (def- offset-dtype? ((v int)) -> bool (or (= v (RT_FFI_I32)) (= v (RT_FFI_I64))))
+
+  ;; True when v fits uint32.
+  (def- u32? ((v int)) -> bool (abi-fits? "u32" v))
+
+  ;; True when all columns of batches with these dimensions fit. width is the byte size of a sparse offset.
+  ;; Dense values arrive as f32, and 32-bit offsets cannot count more than INT32_MAX IDs.
+  (def- columns-fit? ((batch int) (dense int) (tables int) (seqs int) (seq-len int) (labels int) (width i64)
+                      (max-sparse int) (max-uhm int)) -> bool
+    (and (<= (* batch dense 4) (max-column))
+         (<= (* (+ (* batch tables) 1) width) (max-column))
+         (<= (* max-sparse 8) (max-column))
+         (or (= width 8) (<= max-sparse 2147483647))
+         (<= (* (+ (* batch seqs) 1) 8) (max-column))
+         (<= (* batch seqs seq-len 8) (max-column))
+         (<= (* max-uhm 8) (max-column))
+         (<= (* batch labels 4) (max-column))))
+
+  ;; Checks c as alien_ml_ffi_dw_open does, once every field fits its C type. rows is the count of the table size
+  ;; array and norm that of the normalization array. An invalid field wins over a limit.
+  (def check-dw-open ((c RtFfiDwConfig) (rows int) (norm int)) -> (Result RtFfiDwConfig AbiErr)
+    (abi-ranged (RtFfiDwConfig-spec abi-misfit c)
+      (let ((batch (RtFfiDwConfig-batch-size c)) (dense (RtFfiDwConfig-d-dense c)) (tables (RtFfiDwConfig-n-tables c))
+            (seqs (RtFfiDwConfig-n-uhm-seqs c)) (seq-len (RtFfiDwConfig-uhm-max-len c))
+            (labels (RtFfiDwConfig-n-task-labels c)) (sparse (RtFfiDwConfig-max-sparse-ids c))
+            (uhm (RtFfiDwConfig-max-uhm-ids c)) (frame (RtFfiDwConfig-max-frame-bytes c)))
+        (cond
+          ((not (and (> batch 0) (u32? batch) (u32? dense) (u32? tables) (u32? seqs) (u32? seq-len) (u32? labels)
+                     (<= (RtFfiDwConfig-backend c) 2) (<= (RtFfiDwConfig-repeat c) 1)
+                     (offset-dtype? (RtFfiDwConfig-sparse-offset-dtype c)) (= rows tables) (= norm (* 2 dense))
+                     (or (> tables 0) (= sparse 0)) (or (> seqs 0) (= uhm 0)) (>= frame 120)))
+           (config-fail (RT_DW_INVALID)))
+          ((and (<= frame (max-column))
+                (columns-fit? batch dense tables seqs seq-len labels
+                              (dtype-bytes (RtFfiDwConfig-sparse-offset-dtype c)) sparse uhm))
+           (Ok c))
+          (t (config-fail (RT_DW_LIMIT)))))))
+
+  ;; Checks c for arrays of the matching length.
+  (def check-RtFfiDwConfig ((c RtFfiDwConfig)) -> (Result RtFfiDwConfig AbiErr)
+    (check-dw-open c (RtFfiDwConfig-n-tables c) (* 2 (RtFfiDwConfig-d-dense c))))
+
+  ;; True when every table size lies in [1, INT64_MAX].
+  (def dw-table-rows-ok? ((rows (list int))) -> bool
+    (or (null rows) (and (< 0 (car rows)) (<= (car rows) (i64-max)) (dw-table-rows-ok? (cdr rows)))))
+
+  ;; True when every f64 bit pattern is a number whose magnitude f32 can hold.
+  (def dw-norm-ok? ((norm (list int))) -> bool
+    (or (null norm)
+        (and (abi-fits? "f64" (car norm)) (<= (mod (car norm) 9223372036854775808) 5183643170566569984)
+             (dw-norm-ok? (cdr norm)))))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiDwConfig m !e :where (AbiMemOps m !e)) ((mem m) (p int)) -> (Result RtFfiDwConfig AbiErr) !e
+    (abi-read mem p 104 "ERR_INVALID_ARG ALDW missing open argument" decode-RtFfiDwConfig check-RtFfiDwConfig))
+
+  ;; Writes v to p.
+  (def (write-RtFfiDwConfig m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiDwConfig))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG ALDW missing open argument" v encode-RtFfiDwConfig check-RtFfiDwConfig))
+
+  ;; Result of alien_ml_ffi_dw_next_batch: the batch number and its count of sparse IDs.
+  (struct RtFfiDwBatch
+    (sequence int) (sparse-ids int))
+
+  ;; Field spec of RtFfiDwBatch.
+  (defmacro RtFfiDwBatch-spec (k &rest v)
+    `(,k RtFfiDwBatch "RtFfiDwBatch" 16 8 ,@v
+     ("sequence" u64 0) ("sparse_ids" u64 8)))
+
+  ;; Layout table of RtFfiDwBatch.
+  (def layout-RtFfiDwBatch () -> AbiLayout (RtFfiDwBatch-spec abi-layout))
+
+  ;; Decodes the 16 bytes of a RtFfiDwBatch.
+  (def decode-RtFfiDwBatch ((b str)) -> RtFfiDwBatch (RtFfiDwBatch-spec abi-decode b))
+
+  ;; Encodes to 16 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtFfiDwBatch ((v RtFfiDwBatch)) -> (Result str AbiErr) (RtFfiDwBatch-spec abi-encode v))
+
+  ;; Reads the struct at p.
+  (def (read-RtFfiDwBatch m !e :where (AbiMemOps m !e)) ((mem m) (p int)) -> (Result RtFfiDwBatch AbiErr) !e
+    (abi-read mem p 16 "ERR_INVALID_ARG ALDW expected six targets and batch output" decode-RtFfiDwBatch abi-any))
+
+  ;; Writes v to p.
+  (def (write-RtFfiDwBatch m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtFfiDwBatch)) -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG ALDW expected six targets and batch output" v encode-RtFfiDwBatch abi-any))
+
+  ;; ---- Native stream ----
+
+  ;; Header of one ALDW frame. offsets has the start of each of the seven columns in the frame.
+  (struct RtDwShardHdr
+    (magic int) (version int) (header-bytes int) (flags int) (batch-size int) (d-dense int) (n-tables int)
+    (n-uhm-seqs int) (uhm-max-len int) (n-task-labels int) (n-sparse-ids int) (n-uhm-ids int) (frame-bytes int)
+    (offsets (list int)))
+
+  ;; Field spec of rt_dw_shard_hdr_t.
+  (defmacro RtDwShardHdr-spec (k &rest v)
+    `(,k RtDwShardHdr "rt_dw_shard_hdr_t" 120 8 ,@v
+     ("magic" u32 0) ("version" u32 4) ("header_bytes" u32 8) ("flags" u32 12) ("batch_size" u32 16)
+     ("d_dense" u32 20) ("n_tables" u32 24) ("n_uhm_seqs" u32 28) ("uhm_max_len" u32 32) ("n_task_labels" u32 36)
+     ("n_sparse_ids" u64 40) ("n_uhm_ids" u64 48) ("frame_bytes" u64 56)
+     ("offsets" (via decode-u64s encode-7-u64s 8 56) 64)))
+
+  ;; Layout table of rt_dw_shard_hdr_t.
+  (def layout-RtDwShardHdr () -> AbiLayout (RtDwShardHdr-spec abi-layout))
+
+  ;; Decodes the 120 bytes of a rt_dw_shard_hdr_t.
+  (def decode-RtDwShardHdr ((b str)) -> RtDwShardHdr (RtDwShardHdr-spec abi-decode b))
+
+  ;; Encodes to 120 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDwShardHdr ((v RtDwShardHdr)) -> (Result str AbiErr) (RtDwShardHdr-spec abi-encode v))
+
+  ;; True when the column starts xs ascend from at and end inside the frame.
+  (def- ascending? ((xs (list int)) (at int) (end int)) -> bool
+    (if (null xs) (<= at end) (and (<= at (car xs)) (ascending? (cdr xs) (car xs) end))))
+
+  ;; True when every column from col on has a codec that the decoder knows. The low 3 bits of flags are the tag of
+  ;; col: 0 raw, 1 RLE or 4 bitpack, and bitpack only for the integer columns 1 to 4 (the offsets, the IDs and the
+  ;; lengths). After the last column only bit 24 may be left, which stands for 32-bit offsets.
+  (def- codecs-ok? ((flags int) (col i64)) -> bool
+    (if (= col 7)
+      (or (= flags 0) (= flags 8))
+      (let ((tag (mod flags 8)))
+        (and (or (= tag 0) (= tag 1) (and (= tag 4) (<= 1 col) (<= col 4))) (codecs-ok? (/ flags 8) (+ col 1))))))
+
+  ;; Refuses a header that is no ALDW version 1 frame. The length and content of each column body, and the match
+  ;; with a stream configuration, stay with the decoder.
+  (def check-RtDwShardHdr ((h RtDwShardHdr)) -> (Result RtDwShardHdr AbiErr)
+    (abi-ranged (RtDwShardHdr-spec abi-misfit h)
+      (let ((offs (RtDwShardHdr-offsets h)))
+        (if (and (= (RtDwShardHdr-magic h) 1464093761) (= (RtDwShardHdr-version h) 1)
+                 (= (RtDwShardHdr-header-bytes h) 120)
+                 (codecs-ok? (RtDwShardHdr-flags h) 0)
+                 (= (len offs) 7) (= (car offs) 120) (ascending? (cdr offs) 120 (RtDwShardHdr-frame-bytes h)))
+          (Ok h)
+          (abi-fail (RT_DW_FORMAT) "ERR_FORMAT ALDW malformed frame header")))))
+
+  ;; Reads the struct at p.
+  (def (read-RtDwShardHdr m !e :where (AbiMemOps m !e)) ((mem m) (p int)) -> (Result RtDwShardHdr AbiErr) !e
+    (abi-read mem p 120 "ERR_INVALID_ARG ALDW NULL frame header" decode-RtDwShardHdr check-RtDwShardHdr))
+
+  ;; Writes v to p.
+  (def (write-RtDwShardHdr m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtDwShardHdr)) -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG ALDW NULL frame header" v encode-RtDwShardHdr check-RtDwShardHdr))
+
+  ;; Callbacks of a frame source, as C function pointers, and their context. A failed open returns all zeros.
+  (struct RtDwSource
+    (read-batch int) (rewind int) (close int) (ctx int))
+
+  ;; Field spec of rt_dw_source_t.
+  (defmacro RtDwSource-spec (k &rest v)
+    `(,k RtDwSource "rt_dw_source_t" 32 8 ,@v
+     ("read_batch" ptr 0) ("rewind" ptr 8) ("close" ptr 16) ("ctx" ptr 24)))
+
+  ;; Layout table of rt_dw_source_t.
+  (def layout-RtDwSource () -> AbiLayout (RtDwSource-spec abi-layout))
+
+  ;; Decodes the 32 bytes of a rt_dw_source_t.
+  (def decode-RtDwSource ((b str)) -> RtDwSource (RtDwSource-spec abi-decode b))
+
+  ;; Encodes to 32 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDwSource ((v RtDwSource)) -> (Result str AbiErr) (RtDwSource-spec abi-encode v))
+
+  ;; Reads the struct at p.
+  (def (read-RtDwSource m !e :where (AbiMemOps m !e)) ((mem m) (p int)) -> (Result RtDwSource AbiErr) !e
+    (abi-read mem p 32 "ERR_INVALID_ARG ALDW NULL source" decode-RtDwSource abi-any))
+
+  ;; Writes v to p.
+  (def (write-RtDwSource m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtDwSource)) -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG ALDW NULL source" v encode-RtDwSource abi-any))
+
+  ;; Configuration of rt_dw_stream_create. table-rows, mean and inv-std are addresses of arrays.
+  (struct RtDwStreamConfig
+    (batch-size int) (d-dense int) (n-tables int) (n-uhm-seqs int) (uhm-max-len int) (n-task-labels int)
+    (backend int) (repeat int) (sparse-offset-dtype int) (max-sparse-ids int) (max-uhm-ids int)
+    (max-frame-bytes int) (table-rows int) (hash-seed int) (mean int) (inv-std int))
+
+  ;; Field spec of rt_dw_stream_config_t.
+  (defmacro RtDwStreamConfig-spec (k &rest v)
+    `(,k RtDwStreamConfig "rt_dw_stream_config_t" 96 8 ,@v
+     ("batch_size" u32 0) ("d_dense" u32 4) ("n_tables" u32 8) ("n_uhm_seqs" u32 12) ("uhm_max_len" u32 16)
+     ("n_task_labels" u32 20) ("backend" u32 24) ("repeat" u32 28) ("sparse_offset_dtype" i32 32)
+     ("max_sparse_ids" u64 40) ("max_uhm_ids" u64 48) ("max_frame_bytes" size 56) ("table_rows" ptr 64)
+     ("hash_seed" u64 72) ("mean" ptr 80) ("inv_std" ptr 88)))
+
+  ;; Layout table of rt_dw_stream_config_t.
+  (def layout-RtDwStreamConfig () -> AbiLayout (RtDwStreamConfig-spec abi-layout))
+
+  ;; Decodes the 96 bytes of a rt_dw_stream_config_t.
+  (def decode-RtDwStreamConfig ((b str)) -> RtDwStreamConfig (RtDwStreamConfig-spec abi-decode b))
+
+  ;; Encodes to 96 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDwStreamConfig ((v RtDwStreamConfig)) -> (Result str AbiErr) (RtDwStreamConfig-spec abi-encode v))
+
+  ;; Refuses a configuration that rt_dw_stream_create refuses before it reads the arrays. The status is RT_DW_*.
+  (def check-RtDwStreamConfig ((c RtDwStreamConfig)) -> (Result RtDwStreamConfig AbiErr)
+    (abi-ranged (RtDwStreamConfig-spec abi-misfit c)
+      (let ((dense (RtDwStreamConfig-d-dense c)) (tables (RtDwStreamConfig-n-tables c))
+            (seqs (RtDwStreamConfig-n-uhm-seqs c)) (sparse (RtDwStreamConfig-max-sparse-ids c))
+            (uhm (RtDwStreamConfig-max-uhm-ids c)) (frame (RtDwStreamConfig-max-frame-bytes c)))
+        (cond
+          ((not (and (> (RtDwStreamConfig-batch-size c) 0) (<= (RtDwStreamConfig-backend c) 2)
+                     (<= (RtDwStreamConfig-repeat c) 1) (offset-dtype? (RtDwStreamConfig-sparse-offset-dtype c))
+                     (or (= dense 0) (not (or (= (RtDwStreamConfig-mean c) 0) (= (RtDwStreamConfig-inv-std c) 0))))
+                     (or (= tables 0) (not (= (RtDwStreamConfig-table-rows c) 0)))
+                     (or (> tables 0) (= sparse 0)) (or (> seqs 0) (= uhm 0)) (>= frame 120)))
+           (abi-fail (RT_DW_INVALID) "ERR_INVALID_ARG ALDW invalid stream configuration"))
+          ((and (<= frame (i64-max))
+                (columns-fit? (RtDwStreamConfig-batch-size c) dense tables seqs (RtDwStreamConfig-uhm-max-len c)
+                              (RtDwStreamConfig-n-task-labels c)
+                              (dtype-bytes (RtDwStreamConfig-sparse-offset-dtype c)) sparse uhm))
+           (Ok c))
+          (t (abi-fail (RT_DW_LIMIT) "ERR_TOO_LARGE ALDW invalid stream configuration"))))))
+
+  ;; RT_DW_* status of rt_dw_stream_create for source s and configuration c, before it reads the arrays. A
+  ;; repeated stream needs a rewind callback.
+  (def dw-create-status ((s RtDwSource) (c RtDwStreamConfig)) -> i64
+    (if (or (not (null (RtDwSource-spec abi-misfit s))) (= (RtDwSource-read-batch s) 0)
+            (and (not (= (RtDwStreamConfig-repeat c) 0)) (= (RtDwSource-rewind s) 0)))
+      (RT_DW_INVALID)
+      (match (check-RtDwStreamConfig c) ((Ok _) (RT_DW_OK)) ((Err e) (AbiErr-status e)))))
+
+  ;; Reads the struct at p.
+  (def (read-RtDwStreamConfig m !e :where (AbiMemOps m !e)) ((mem m) (p int)) -> (Result RtDwStreamConfig AbiErr) !e
+    (abi-read mem p 96 "ERR_INVALID_ARG ALDW NULL stream configuration"
+      decode-RtDwStreamConfig check-RtDwStreamConfig))
+
+  ;; Writes v to p.
+  (def (write-RtDwStreamConfig m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtDwStreamConfig))
+       -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG ALDW NULL stream configuration" v
+      encode-RtDwStreamConfig check-RtDwStreamConfig))
+
+  ;; Leased batch of a stream. The six columns are dense, sparse offsets, sparse IDs, history, labels and weights.
+  (struct RtDwGpuSlab
+    (base int) (bytes int) (sequence int) (d-dense-bf16 int) (d-sparse-offsets int) (d-sparse-ids int)
+    (d-uhm-ids int) (d-labels int) (d-weights int) (offsets (list int)) (args (list RtDlPtrArg)) (backend int))
+
+  ;; Field spec of rt_dw_gpu_slab_t.
+  (defmacro RtDwGpuSlab-spec (k &rest v)
+    `(,k RtDwGpuSlab "rt_dw_gpu_slab_t" 272 8 ,@v
+     ("base" u64 0) ("bytes" u64 8) ("sequence" u64 16) ("d_dense_bf16" u64 24) ("d_sparse_offsets" u64 32)
+     ("d_sparse_ids" u64 40) ("d_uhm_ids" u64 48) ("d_labels" u64 56) ("d_weights" u64 64)
+     ("offsets" (via decode-u64s encode-6-u64s 8 48) 72) ("args" (via decode-ptr-args encode-6-ptr-args 8 144) 120)
+     ("backend" u32 264)))
+
+  ;; Layout table of rt_dw_gpu_slab_t.
+  (def layout-RtDwGpuSlab () -> AbiLayout (RtDwGpuSlab-spec abi-layout))
+
+  ;; Decodes the 272 bytes of a rt_dw_gpu_slab_t.
+  (def decode-RtDwGpuSlab ((b str)) -> RtDwGpuSlab (RtDwGpuSlab-spec abi-decode b))
+
+  ;; Encodes to 272 bytes, or refuses a field that does not fit its C type.
+  (def encode-RtDwGpuSlab ((v RtDwGpuSlab)) -> (Result str AbiErr) (RtDwGpuSlab-spec abi-encode v))
+
+  ;; True when v is a multiple of 256.
+  (def- aligned? ((v int)) -> bool (= (mod v 256) 0))
+
+  ;; Checks columns: address, slice offset, buffer and dtype have to describe the same memory, and each slice
+  ;; starts at or after the end of the one before it, at, and ends within the bytes of the slab. An empty column
+  ;; takes no space, so the runtime gives the next one the same offset. A dtype of -1 stands for either width of
+  ;; sparse offsets, a column that always has at least the leading zero.
+  (def- columns-agree? ((base int) (at int) (bytes int) (ptrs (list int)) (offs (list int)) (args (list RtDlPtrArg))
+                        (dtypes (list int))) -> bool
+    (if (null ptrs)
+      (<= at bytes)
+      (let ((a (car args)) (dt (car dtypes)))
+        (and (aligned? (car offs))
+             (<= at (car offs))
+             (= (car ptrs) (+ base (car offs)))
+             (= (car ptrs) (RtDlPtrArg-dev-ptr a))
+             (= (RtDlPtrArg-flags a) 0)
+             (>= (RtDlPtrArg-numel a) (if (= dt -1) 1 0))
+             (if (= dt -1) (offset-dtype? (RtDlPtrArg-dtype a)) (= (RtDlPtrArg-dtype a) dt))
+             (columns-agree? base (+ (car offs) (* (RtDlPtrArg-numel a) (dtype-bytes (RtDlPtrArg-dtype a)))) bytes
+                             (cdr ptrs) (cdr offs) (cdr args) (cdr dtypes))))))
+
+  ;; Refuses a slab that breaks what the header promises: base, bytes and offsets on 256-byte boundaries, ordered
+  ;; disjoint slices inside the slab, one address per column in all three places, no static buffer and a resolved
+  ;; backend.
+  (def check-RtDwGpuSlab ((s RtDwGpuSlab)) -> (Result RtDwGpuSlab AbiErr)
+    (abi-ranged (RtDwGpuSlab-spec abi-misfit s)
+      (if (and (aligned? (RtDwGpuSlab-base s)) (aligned? (RtDwGpuSlab-bytes s)) (> (RtDwGpuSlab-base s) 0)
+               (<= (+ (RtDwGpuSlab-base s) (RtDwGpuSlab-bytes s)) (u64-end))
+               (or (= (RtDwGpuSlab-backend s) 1) (= (RtDwGpuSlab-backend s) 2))
+               (= (len (RtDwGpuSlab-offsets s)) 6) (= (len (RtDwGpuSlab-args s)) 6)
+               (columns-agree? (RtDwGpuSlab-base s) 0 (RtDwGpuSlab-bytes s)
+                 (list (RtDwGpuSlab-d-dense-bf16 s) (RtDwGpuSlab-d-sparse-offsets s) (RtDwGpuSlab-d-sparse-ids s)
+                       (RtDwGpuSlab-d-uhm-ids s) (RtDwGpuSlab-d-labels s) (RtDwGpuSlab-d-weights s))
+                 (RtDwGpuSlab-offsets s) (RtDwGpuSlab-args s)
+                 (list (RT_FFI_BF16) -1 (RT_FFI_I64) (RT_FFI_I64) (RT_FFI_F32) (RT_FFI_F32))))
+        (Ok s)
+        (abi-fail (RT_DW_INVALID) "ERR_INVALID_ARG ALDW inconsistent batch slab"))))
+
+  ;; Reads the slab of a release. C compares only base and sequence with its own lease, so nothing else is checked.
+  (def (read-RtDwGpuSlab m !e :where (AbiMemOps m !e)) ((mem m) (p int)) -> (Result RtDwGpuSlab AbiErr) !e
+    (abi-read mem p 272 "ERR_INVALID_ARG ALDW NULL batch slab" decode-RtDwGpuSlab abi-any))
+
+  ;; Writes the slab of an acquired batch.
+  (def (write-RtDwGpuSlab m !e :where (AbiMemOps m !e)) ((mem m) (p int) (v RtDwGpuSlab)) -> (Result m AbiErr) !e
+    (abi-write mem p "ERR_INVALID_ARG ALDW NULL batch slab" v encode-RtDwGpuSlab check-RtDwGpuSlab)))

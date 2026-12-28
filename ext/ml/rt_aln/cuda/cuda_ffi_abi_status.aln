@@ -1,0 +1,271 @@
+;;; ext/ml/rt_aln/cuda/cuda_ffi_abi_status.aln -- Status codes of the C ABI of libalien_ml_rt.so, and their sources.
+;;;
+;;; Constants keep the names of ext/ml/rt_ffi_api.h and ext/ml/rt_dw_stream.h, so one search finds both sides.
+;;;
+;;; The runtime reports an error as a wire code, a text such as ERR_CUDA. The entry points do not agree on what
+;;; a code means, and callers can see the difference: ERR_INVALID_ARG is RT_FFI_E_RPC from a tensor call that
+;;; parses a daemon reply, but RT_FFI_E_INVAL from a graph call, and only the collectives and quantized matmul
+;;; map ERR_SHAPE. So there is one mapper per C mapper, and each compares the whole code. An unknown code is
+;;; RT_FFI_E_RPC everywhere.
+;;;
+;;; The ALDW stream has its own range, RT_DW_*. Two of its values mean something else as RT_FFI_*: -3 is
+;;; FORMAT there and CLOSED here, and 1 is AGAIN there and SHUTDOWN here. Always convert.
+
+(module cuda_ffi_abi_status
+  (export RT_FFI_OK RT_FFI_SHUTDOWN RT_FFI_DW_AGAIN RT_FFI_DW_EOF RT_FFI_E_INVAL RT_FFI_E_BUSY RT_FFI_E_CLOSED
+          RT_FFI_E_OVERFLOW RT_FFI_E_RPC RT_FFI_E_OOM RT_FFI_E_STALE RT_FFI_E_DTYPE RT_FFI_E_UNSUPPORTED
+          RT_FFI_E_POISONED RT_FFI_E_CUDA RT_FFI_E_INIT
+          RT_DW_OK RT_DW_AGAIN RT_DW_EOF RT_DW_INVALID RT_DW_IO RT_DW_FORMAT RT_DW_LIMIT RT_DW_NOMEM RT_DW_CUDA_ERROR
+          RT_DW_UNAVAILABLE RT_DW_BUSY RT_DW_STOPPED
+          RT_FFI_F32 RT_FFI_F64 RT_FFI_I32 RT_FFI_U32 RT_FFI_I64 RT_FFI_U64 RT_FFI_BOOL RT_FFI_F16 RT_FFI_BF16
+          RT_FFI_U8 RT_FFI_DEVICE_CPU RT_FFI_DEVICE_CUDA dtype-bytes
+          ffi-rpc-code-status ffi-gpu-code-status ffi-dist-code-status ffi-quant-code-status
+          ffi-reply-status ffi-gpu-error shampoo-status-to-ffi shampoo-error
+          dw-status-to-ffi dw-message-error dw-target-error)
+  (import cuda_ffi_abi :only (AbiErr make-AbiErr))
+
+  ;; ---- RT_FFI_* status codes ----
+
+  ;; The call succeeded.
+  (def RT_FFI_OK () -> i64 0)
+  ;; alien_ml_ffi_rpc acknowledged SHUTDOWN, and the session takes no more calls.
+  (def RT_FFI_SHUTDOWN () -> i64 1)
+  ;; dw_next_batch has no batch yet.
+  (def RT_FFI_DW_AGAIN () -> i64 2)
+  ;; dw_next_batch reached the end of the stream.
+  (def RT_FFI_DW_EOF () -> i64 3)
+  ;; An argument is NULL, out of range or malformed.
+  (def RT_FFI_E_INVAL () -> i64 -1)
+  ;; Another runtime is live, or a stream is still leased.
+  (def RT_FFI_E_BUSY () -> i64 -2)
+  ;; The handle names no live session.
+  (def RT_FFI_E_CLOSED () -> i64 -3)
+  ;; A result does not fit the buffer of the caller.
+  (def RT_FFI_E_OVERFLOW () -> i64 -4)
+  ;; The runtime answered with an error that has no code of its own.
+  (def RT_FFI_E_RPC () -> i64 -5)
+  ;; An allocation failed.
+  (def RT_FFI_E_OOM () -> i64 -6)
+  ;; A tensor handle is stale or unknown.
+  (def RT_FFI_E_STALE () -> i64 -7)
+  ;; A dtype is unknown or does not match.
+  (def RT_FFI_E_DTYPE () -> i64 -8)
+  ;; This backend or this moment does not allow the call.
+  (def RT_FFI_E_UNSUPPORTED () -> i64 -9)
+  ;; A CUDA failure poisoned the session, and only destroy helps.
+  (def RT_FFI_E_POISONED () -> i64 -10)
+  ;; A CUDA call failed.
+  (def RT_FFI_E_CUDA () -> i64 -11)
+  ;; The backend, cache directory or session directory did not start.
+  (def RT_FFI_E_INIT () -> i64 -12)
+
+  ;; ---- RT_DW_* status codes ----
+
+  ;; The stream call succeeded.
+  (def RT_DW_OK () -> i64 0)
+  ;; No batch is ready.
+  (def RT_DW_AGAIN () -> i64 1)
+  ;; The source ended at a frame boundary.
+  (def RT_DW_EOF () -> i64 2)
+  ;; An argument or the configuration is invalid.
+  (def RT_DW_INVALID () -> i64 -1)
+  ;; A read or a system call failed.
+  (def RT_DW_IO () -> i64 -2)
+  ;; A frame is malformed.
+  (def RT_DW_FORMAT () -> i64 -3)
+  ;; A size is above a configured or built-in limit.
+  (def RT_DW_LIMIT () -> i64 -4)
+  ;; An allocation failed.
+  (def RT_DW_NOMEM () -> i64 -5)
+  ;; A CUDA call failed.
+  (def RT_DW_CUDA_ERROR () -> i64 -6)
+  ;; The backend is missing.
+  (def RT_DW_UNAVAILABLE () -> i64 -7)
+  ;; A batch lease is still held.
+  (def RT_DW_BUSY () -> i64 -8)
+  ;; The stream was told to stop.
+  (def RT_DW_STOPPED () -> i64 -9)
+
+  ;; ---- Dtype and device codes ----
+
+  ;; IEEE binary32.
+  (def RT_FFI_F32 () -> i64 0)
+  ;; IEEE binary64.
+  (def RT_FFI_F64 () -> i64 1)
+  ;; Signed 32-bit integer.
+  (def RT_FFI_I32 () -> i64 2)
+  ;; Unsigned 32-bit integer.
+  (def RT_FFI_U32 () -> i64 3)
+  ;; Signed 64-bit integer.
+  (def RT_FFI_I64 () -> i64 4)
+  ;; Unsigned 64-bit integer.
+  (def RT_FFI_U64 () -> i64 5)
+  ;; Boolean, one byte each.
+  (def RT_FFI_BOOL () -> i64 6)
+  ;; IEEE binary16.
+  (def RT_FFI_F16 () -> i64 7)
+  ;; bfloat16.
+  (def RT_FFI_BF16 () -> i64 8)
+  ;; Unsigned byte, also the storage of both FP8 formats.
+  (def RT_FFI_U8 () -> i64 9)
+  ;; DLPack device type of host memory.
+  (def RT_FFI_DEVICE_CPU () -> i64 1)
+  ;; DLPack device type of CUDA memory.
+  (def RT_FFI_DEVICE_CUDA () -> i64 2)
+
+  ;; Element size of dtype code dt, or 0 for an unknown code.
+  (def dtype-bytes ((dt int)) -> i64
+    (cond
+      ((or (= dt 6) (= dt 9)) 1)
+      ((or (= dt 7) (= dt 8)) 2)
+      ((or (= dt 0) (= dt 2) (= dt 3)) 4)
+      ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+      (t 0)))
+
+  ;; ---- Wire code to status ----
+
+  ;; Status of a wire code in a daemon reply, for the tensor, plan and attention calls.
+  (def ffi-rpc-code-status ((code str)) -> i64
+    (cond
+      ((equal code "ERR_SESSION_POISONED") (RT_FFI_E_POISONED))
+      ((equal code "ERR_STALE_HANDLE") (RT_FFI_E_STALE))
+      ((equal code "ERR_OOM") (RT_FFI_E_OOM))
+      (t (RT_FFI_E_RPC))))
+
+  ;; Status of a wire code from a CUDA graph, PTX load or EXT_MULTI call (ffi_gpu_code_status in C).
+  (def ffi-gpu-code-status ((code str)) -> i64
+    (cond
+      ((equal code "ERR_INVALID_ARG") (RT_FFI_E_INVAL))
+      ((or (equal code "ERR_UNSUPPORTED") (equal code "ERR_CAPTURE")) (RT_FFI_E_UNSUPPORTED))
+      ((equal code "ERR_CUDA") (RT_FFI_E_CUDA))
+      (t (ffi-rpc-code-status code))))
+
+  ;; Status of a wire code from a quantized matmul, which also knows dtype and shape errors.
+  (def ffi-quant-code-status ((code str)) -> i64
+    (cond
+      ((or (equal code "ERR_DTYPE") (equal code "ERR_BAD_DTYPE")) (RT_FFI_E_DTYPE))
+      ((equal code "ERR_SHAPE") (RT_FFI_E_INVAL))
+      (t (ffi-gpu-code-status code))))
+
+  ;; Status of a wire code from a collective. A poisoned session wins over any code.
+  (def ffi-dist-code-status ((poisoned bool) (code str)) -> i64
+    (cond
+      (poisoned (RT_FFI_E_POISONED))
+      ((equal code "ERR_NO_CUDA") (RT_FFI_E_UNSUPPORTED))
+      ((equal code "ERR_DIST_NCCL") (RT_FFI_E_CUDA))
+      (t (ffi-quant-code-status code))))
+
+  ;; Index of the first byte at or after i that is a space (want) or not a space, or the length of s.
+  (def- scan-space ((s str) (i i64) (want bool)) -> i64
+    (cond
+      ((>= i (len s)) i)
+      ((if want (= (byte s i) 32) (not (= (byte s i) 32))) i)
+      (t (scan-space s (+ i 1) want))))
+
+  ;; Start of the word after the one that holds or follows position i.
+  (def- next-word ((s str) (i i64)) -> i64 (scan-space s (scan-space s i t) nil))
+
+  ;; True when s begins with p.
+  (def- prefix? ((s str) (p str)) -> bool (and (>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+
+  ;; Status of a whole reply line: "OK <id> <payload>" or "ERR <id> <op> <code> <message>". Anything else is
+  ;; RT_FFI_E_RPC.
+  (def ffi-reply-status ((line str)) -> i64
+    (let* ((n (len line)) (s (if (and (> n 0) (= (byte line (- n 1)) 10)) (sub line 0 (- n 1)) line)))
+      (cond
+        ((prefix? s "OK ") (RT_FFI_OK))
+        ((prefix? s "ERR ")
+         (let ((i (next-word s (next-word s 4)))) (ffi-rpc-code-status (sub s i (scan-space s i t)))))
+        (t (RT_FFI_E_RPC)))))
+
+  ;; Refusal of a graph, PTX or EXT_MULTI call: the poisoned code, else code, else fallback, then the message.
+  (def ffi-gpu-error ((poisoned bool) (code str) (fallback str) (msg str)) -> AbiErr
+    (let ((c (cond (poisoned "ERR_SESSION_POISONED") ((= (len code) 0) fallback) (t code))))
+      (make-AbiErr (ffi-gpu-code-status c) (cat c " " msg))))
+
+  ;; ---- Optimizer status ----
+
+  ;; RT_FFI_* of an rt_shampoo_status_t: 0 ok, -1 invalid, -2 memory, -3 unavailable, -4 driver, -5 no convergence.
+  (def shampoo-status-to-ffi ((rc i64)) -> i64
+    (case rc
+      (0 (RT_FFI_OK)) (-1 (RT_FFI_E_INVAL)) (-2 (RT_FFI_E_OOM)) (-3 (RT_FFI_E_UNSUPPORTED)) (-4 (RT_FFI_E_CUDA))
+      (t (RT_FFI_E_RPC))))
+
+  ;; RT_FFI_* status and text of optimizer call op with rt_shampoo_status_t rc. Status 0 is no failure and has no
+  ;; text.
+  (def shampoo-error ((rc i64) (op str)) -> AbiErr
+    (let ((tag (case rc
+                 (-1 "ERR_INVALID_ARG") (-2 "ERR_OOM") (-3 "ERR_UNSUPPORTED_BACKEND") (-4 "ERR_CUDA")
+                 (-5 "ERR_NO_CONVERGENCE") (t "ERR_INTERNAL"))))
+      (make-AbiErr (shampoo-status-to-ffi rc) (if (= rc 0) "" (cat tag " " op ": status " (str rc))))))
+
+  ;; ---- ALDW stream status ----
+
+  ;; RT_FFI_* of an RT_DW_* status. IO, FORMAT and STOPPED have no code of their own.
+  (def dw-status-to-ffi ((rc i64)) -> i64
+    (case rc
+      (0 (RT_FFI_OK)) (1 (RT_FFI_DW_AGAIN)) (2 (RT_FFI_DW_EOF)) (-1 (RT_FFI_E_INVAL)) (-4 (RT_FFI_E_OVERFLOW))
+      (-5 (RT_FFI_E_OOM)) (-6 (RT_FFI_E_CUDA)) (-7 (RT_FFI_E_UNSUPPORTED)) (-8 (RT_FFI_E_BUSY))
+      (t (RT_FFI_E_RPC))))
+
+  ;; Wire code of a failed RT_DW_* status.
+  (def- dw-tag ((rc i64)) -> str
+    (case rc
+      (-1 "ERR_INVALID_ARG") (-3 "ERR_FORMAT") (-4 "ERR_TOO_LARGE") (-5 "ERR_OOM") (-6 "ERR_CUDA")
+      (-7 "ERR_UNSUPPORTED") (-8 "ERR_BUSY") (t "ERR_IO")))
+
+  ;; The step that failed, for the DW_MSG_* id of ext/ml/rt_ffi_dw.h and the ids of its CUDA gate.
+  (def- dw-step ((id i64)) -> str
+    (case id
+      (1 "missing open argument")
+      (2 "session already has an open stream")
+      (3 "stream IDs exhausted")
+      (4 "stream backend does not match the session")
+      (5 "Vulkan sessions are not supported")
+      (6 "allocating stream entry")
+      (7 "expected six targets and batch output")
+      (8 "copying a device batch")
+      (9 "invalid stream configuration")
+      (10 "opening or starting stream")
+      (11 "polling a batch")
+      (12 "releasing a batch")
+      (13 "releasing the last batch")
+      (14 "closing stream")
+      (16 "cannot bind the session context")
+      (17 "wrong current CUDA context")
+      (18 "requires the uncaptured session compute stream")
+      (19 "requires CUDA stream capture query and asynchronous device copies")
+      (20 "could not query CUDA capture state")
+      (t "cannot run during CUDA stream capture")))
+
+  ;; RT_DW_* status of message id. Only the messages 9 to 14 report the status rc of the call before them.
+  (def- dw-step-status ((id i64) (rc i64)) -> i64
+    (cond
+      ((and (<= 9 id) (<= id 14)) rc)
+      (t (case id
+           ((1 7) (RT_DW_INVALID)) (2 (RT_DW_BUSY)) (3 (RT_DW_LIMIT)) (6 (RT_DW_NOMEM))
+           ((8 16 17 20) (RT_DW_CUDA_ERROR)) (t (RT_DW_UNAVAILABLE))))))
+
+  ;; RT_FFI_* status and text of stream message id with RT_DW_* status rc. A status of zero or more is no
+  ;; failure and has no text. A failure without a code of its own shows its number, unless it is FORMAT.
+  (def dw-message-error ((id i64) (rc i64)) -> AbiErr
+    (cond
+      ((= id 0) (make-AbiErr (RT_FFI_OK) ""))
+      ((= id 15) (make-AbiErr (RT_FFI_E_STALE) "ERR_STALE_HANDLE ALDW stream"))
+      (t
+       (let* ((rc2 (dw-step-status id rc)) (st (dw-status-to-ffi rc2)))
+         (make-AbiErr st
+           (cond
+             ((>= st 0) "")
+             ((and (= st (RT_FFI_E_RPC)) (not (= rc2 (RT_DW_FORMAT))))
+              (cat (dw-tag rc2) " ALDW " (dw-step id) " (status " (str rc2) ")"))
+             (t (cat (dw-tag rc2) " ALDW " (dw-step id)))))))))
+
+  ;; Refusal of batch target i, 0 <= i < 6. Kind is 33 stale, 34 dtype, 35 storage, 36 capacity or 37 duplicate.
+  (def dw-target-error ((kind i64) (i i64)) -> AbiErr
+    (case kind
+      (33 (make-AbiErr (RT_FFI_E_STALE) (cat "ERR_STALE_HANDLE ALDW target " (str i))))
+      (34 (make-AbiErr (RT_FFI_E_DTYPE) (cat "ERR_BAD_DTYPE ALDW target " (str i))))
+      (35 (make-AbiErr (RT_FFI_E_UNSUPPORTED) (cat "ERR_UNSUPPORTED ALDW target " (str i) " storage")))
+      (36 (make-AbiErr (RT_FFI_E_OVERFLOW) (cat "ERR_TOO_LARGE ALDW target " (str i) " capacity")))
+      (t (make-AbiErr (RT_FFI_E_INVAL) (cat "ERR_INVALID_ARG duplicate ALDW target " (str i)))))))

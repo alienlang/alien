@@ -1,0 +1,1748 @@
+;;; tests/ml/rt_aln/cuda/cuda_ffi_abi_test.aln -- Tests of the C ABI structs and status codes of libalien_ml_rt.so.
+;;; Runner: alien-run
+;;;
+;;; The numbers in the golden checks come from a C compiler that included ext/ml/rt_ffi_api.h, rt_dlpack.h and
+;;; rt_dw_stream.h. It copied the byte pattern of pattern-byte into each struct and printed sizeof, the alignment,
+;;; and offset, size and value of every scalar in it. The error texts come from calls to the C library.
+;;;
+;;; header-checks-live asks the C compiler of this host about the same headers, so a header change fails here too.
+;;; It pipes one _Static_assert per row to cc -fsyntax-only and writes no file. The current directory must be the
+;;; root of the repository. A host without a C compiler prints [SKIP] for it, and PASSED-WITH-SKIPS at the end.
+;;;
+;;; Pure memory sits at the top of the address space, so every address in those tests is far above 2^62. The last
+;;; tests run the same codec on memory outside the Alien heap.
+
+(import result :only (Result Ok Err))
+(import sh :as sh)
+(import cuda_ffi_abi)
+(import cuda_ffi_abi_status)
+(import cuda_ffi_abi_tensor)
+(import cuda_ffi_abi_ops)
+(import cuda_ffi_abi_dw)
+
+;; ---- Checks ----
+;; A check is "" when it passes and its name when it fails.
+
+;; One check.
+(def- chk ((name str) (ok bool)) -> str (if ok "" name))
+
+;; Checks that got is want and shows both when not.
+(def- same ((name str) (got str) (want str)) -> str
+  (if (equal got want) "" (cat name ": got " got ", want " want)))
+
+;; "OK", or the status and text of a refusal.
+(def- (outcome a) ((r (Result a AbiErr))) -> str
+  (match r ((Ok _) "OK") ((Err e) (cat (str (AbiErr-status e)) " " (AbiErr-text e)))))
+
+;; The value of a success. A refusal ends the test with its text.
+(def- (must a) ((r (Result a AbiErr))) -> a
+  (match r ((Ok v) v) ((Err e) (error (cat "unexpected refusal: " (AbiErr-text e))))))
+
+;; Joins lists of checks.
+(def- join ((xs (list (list str)))) -> (list str) (if (null xs) nil (append (car xs) (join (cdr xs)))))
+
+;; ---- Golden structs ----
+
+;; One scalar inside a C struct: path, signedness, offset, size and its value under the pattern.
+(struct Leaf (path str) (signed bool) (offset i64) (size i64) (want int))
+
+;; Byte i of the pattern, or of its complement.
+(def- pattern-byte ((i i64) (flip bool)) -> i64
+  (let ((b (fxxor (fxxor (fxand (+ (* i 37) 11) 255) (fxand (* (/ i 8) 5) 255)) 128)))
+    (if flip (- 255 b) b)))
+
+;; The first n bytes of the pattern.
+(def- pattern ((n i64) (flip bool) (i i64) (acc str)) -> str
+  (if (= i n) acc (pattern n flip (+ i 1) (cat acc (bytes-byte (pattern-byte i flip))))))
+
+;; The value of leaf x when every bit of the pattern is inverted.
+(def- flipped ((x Leaf)) -> int
+  (cond
+    ((Leaf-signed x) (- -1 (Leaf-want x)))
+    ((= (Leaf-size x) 8) (- 18446744073709551615 (Leaf-want x)))
+    (t (- (fxshl 1 (* 8 (Leaf-size x))) (+ 1 (Leaf-want x))))))
+
+;; Compares the decoded values with the C values.
+(def- value-checks ((name str) (xs (list Leaf)) (got (list int)) (flip bool)) -> (list str)
+  (if (null xs)
+    nil
+    (cons (same (cat name "." (Leaf-path (car xs)) (if flip " flipped" ""))
+                (str (car got))
+                (str (if flip (flipped (car xs)) (Leaf-want (car xs)))))
+          (value-checks name (cdr xs) (cdr got) flip))))
+
+;; Copies the bytes of b that belong to a scalar and zeroes the padding, as the encoder does.
+(def- without-padding ((xs (list Leaf)) (b str) (acc str)) -> str
+  (if (null xs)
+    (cat acc (zero-bytes (- (len b) (len acc))))
+    (let ((o (Leaf-offset (car xs))))
+      (without-padding (cdr xs) b
+        (cat acc (zero-bytes (- o (len acc))) (sub b o (+ o (Leaf-size (car xs)))))))))
+
+;; n zero bytes.
+(def- zero-bytes ((n i64)) -> str (if (= n 0) "" (cat (bytes-byte 0) (zero-bytes (- n 1)))))
+
+;; The first leaf of field name, which may be a scalar, a nested struct or an array.
+(def- first-leaf ((xs (list Leaf)) (name str)) -> (? Leaf)
+  (cond
+    ((null xs) nil)
+    ((or (equal (Leaf-path (car xs)) name)
+         (= (string-find (Leaf-path (car xs)) (cat name ".") 0) 0)
+         (= (string-find (Leaf-path (car xs)) (cat name "[0]") 0) 0))
+     (car xs))
+    (t (first-leaf (cdr xs) name))))
+
+;; Compares the layout table fields with the C offsets. end is where the previous field stops.
+(def- field-checks ((name str) (fs (list AbiField)) (xs (list Leaf))) -> (list str)
+  (if (null fs)
+    nil
+    (let* ((f (car fs)) (x (first-leaf xs (AbiField-name f))))
+      (cons (chk (cat name "." (AbiField-name f) " layout")
+              (and (not (null x))
+                   (= (AbiField-offset f) (Leaf-offset x))
+                   (or (equal (AbiField-kind f) "via")
+                       (and (= (AbiField-size f) (Leaf-size x))
+                            (eq (Leaf-signed x) (= (byte (AbiField-kind f) 0) 105))))))
+            (field-checks name (cdr fs) xs)))))
+
+;; All checks of one struct: table, values, inverted values and both encodings.
+(def- golden-struct ((lay AbiLayout) (name str) (size i64) (align i64) (tops i64) (xs (list Leaf))
+                     (got (list int)) (got2 (list int)) (enc (Result str AbiErr)) (enc2 (Result str AbiErr)))
+    -> (list str)
+  (append
+    (list (same "layout name" (AbiLayout-name lay) name)
+          (same (cat name " size") (str (AbiLayout-size lay)) (str size))
+          (same (cat name " alignment") (str (AbiLayout-align lay)) (str align))
+          (same (cat name " field count") (str (len (AbiLayout-fields lay))) (str tops))
+          (chk (cat name " encoding") (equal (must enc) (without-padding xs (pattern size nil 0 "") "")))
+          (chk (cat name " flipped encoding") (equal (must enc2) (without-padding xs (pattern size t 0 "") ""))))
+    (join (list (field-checks name (AbiLayout-fields lay) xs)
+                (value-checks name xs got nil)
+                (value-checks name xs got2 t)))))
+
+;; Accessor call for one path step, such as "dtype" or "args[2]", on value v of struct s in module m.
+(def- step-form (m s step v)
+  (let* ((b (string-find step "[" 0))
+         (name (hyphens (bytes-ascii-downcase (if (< b 0) step (sub step 0 b))) 0 ""))
+         (call (list (sym (cat "cuda_ffi_abi_" m "/" (bytes-ascii-downcase s) "-" name)) v)))
+    (if (< b 0) call (list 'nth (- (byte step (+ b 1)) 48) call))))
+
+;; Copy of s with hyphens for underscores.
+(def- hyphens (s i acc)
+  (if (= i (len s)) acc
+    (hyphens s (+ i 1) (cat acc (if (= (byte s i) 95) "-" (sub s i (+ i 1)))))))
+
+;; The struct behind a nested path step.
+(def- nested-struct (step)
+  (cond ((equal step "dl_tensor") "RtDLTensor") ((equal step "device") "RtDLDevice")
+        ((equal step "dtype") "RtDLDataType") (t "RtDlPtrArg")))
+
+;; Accessor expression for a whole path.
+(def- path-form (m s path v)
+  (let ((d (string-find path "." 0)))
+    (if (< d 0)
+      (step-form m s path v)
+      (path-form "tensor" (nested-struct (sub path 0 d)) (sub path (+ d 1) (len path))
+                 (step-form m s (sub path 0 d) v)))))
+
+;; Accessor expressions for all leaves.
+(def- value-forms (m s xs v)
+  (if (null xs) nil (cons (path-form m s (car (car xs)) v) (value-forms m s (cdr xs) v))))
+
+;; Constructor expressions for all leaves.
+(def- leaf-forms (xs)
+  (if (null xs)
+    nil
+    (let ((x (car xs)))
+      (cons `(make-Leaf ,(nth 0 x) ,(eq (nth 1 x) 's) ,(nth 2 x) ,(nth 3 x) ,(nth 4 x)) (leaf-forms (cdr xs))))))
+
+;; Name of struct symbol q without a module prefix.
+(def- bare (q) (sub q (+ 1 (bytes-find-byte q 0 47)) (len q)))
+
+;; Checks struct q of module cuda_ffi_abi_m against the C compiler. A leaf is (path s-or-u offset size value).
+(defmacro golden (m q name size align tops &rest xs)
+  (let* ((s (bare (str q))) (fun (lambda (verb) (sym (cat "cuda_ffi_abi_" (str m) "/" verb "-" s)))))
+    `(let ((a# (,(fun "decode") (pattern ,size nil 0 ""))) (b# (,(fun "decode") (pattern ,size t 0 ""))))
+       (golden-struct (,(fun "layout")) ,name ,size ,align ,tops (list ,@(leaf-forms xs))
+         (list ,@(value-forms (str m) s xs `a#)) (list ,@(value-forms (str m) s xs `b#))
+         (,(fun "encode") a#) (,(fun "encode") b#)))))
+
+;; The 9 structs of cuda_ffi_abi_tensor as the C compiler sees them.
+(def- golden-tensor-checks () -> (list str)
+  (join (list
+    (golden tensor RtFfiTensorView "RtFfiTensorView" 64 8 11
+      ("data" u 0 8 10261808130083369099) ("dev_ptr" u 8 8 12940083362201656758)
+      ("handle" u 16 8 15326768114577640145) ("numel" s 24 8 715706858316375820)
+      ("nbytes" u 32 8 4187767848143242303) ("dtype" s 40 4 -612081334) ("elem_bytes" s 44 4 1328027134)
+      ("device_type" s 48 4 -186925467) ("device_id" s 52 4 1615276561) ("read_only" s 56 4 835644288)
+      ("reserved" s 60 4 -2052948204))
+    (golden tensor RtDLDevice "RtDLDevice" 8 4 2
+      ("device_type" s 0 4 -86658933) ("device_id" s 4 4 -1905703905))
+    (golden tensor RtDLDataType "RtDLDataType" 4 2 3
+      ("code" u 0 1 139) ("bits" u 1 1 176) ("lanes" u 2 2 64213))
+    (golden tensor RtDLTensor "RtDLTensor" 48 8 7
+      ("data" u 0 8 10261808130083369099) ("device.device_type" s 8 4 670621110)
+      ("device.device_id" s 12 4 -1282119358) ("ndim" s 16 4 1076824785) ("dtype.code" u 20 1 101)
+      ("dtype.bits" u 21 1 158) ("dtype.lanes" u 22 2 54451) ("shape" u 24 8 715706858316375820)
+      ("strides" u 32 8 4187767848143242303) ("byte_offset" u 40 8 5703833112413495626))
+    (golden tensor RtDLManagedTensor "RtDLManagedTensor" 64 8 3
+      ("dl_tensor.data" u 0 8 10261808130083369099) ("dl_tensor.device.device_type" s 8 4 670621110)
+      ("dl_tensor.device.device_id" s 12 4 -1282119358) ("dl_tensor.ndim" s 16 4 1076824785)
+      ("dl_tensor.dtype.code" u 20 1 101) ("dl_tensor.dtype.bits" u 21 1 158)
+      ("dl_tensor.dtype.lanes" u 22 2 54451) ("dl_tensor.shape" u 24 8 715706858316375820)
+      ("dl_tensor.strides" u 32 8 4187767848143242303) ("dl_tensor.byte_offset" u 40 8 5703833112413495626)
+      ("manager_ctx" u 48 8 6937560007598390885) ("deleter" u 56 8 9629398677983259520))
+    (golden tensor RtDlPtrArg "RtDlPtrArg" 24 8 4
+      ("dev_ptr" u 0 8 10261808130083369099) ("numel" s 8 8 -5506660711507894858) ("dtype" s 16 4 1076824785)
+      ("flags" u 20 4 3568541285))
+    (golden tensor RtDlPlanStats "RtDlPlanStats" 56 8 9
+      ("n_ops" s 0 4 -86658933) ("cgraph_enable" s 4 4 -1905703905) ("cg_captured" s 8 4 670621110)
+      ("cg_disabled" s 12 4 -1282119358) ("cg_captures" u 16 8 15326768114577640145)
+      ("cg_replays" u 24 8 715706858316375820) ("cg_in_copies" u 32 8 4187767848143242303)
+      ("cg_in_skipped" u 40 8 5703833112413495626) ("cg_copy_batches" u 48 8 6937560007598390885))
+    (golden tensor RtDlPlanPatchStats "RtDlPlanPatchStats" 56 8 9
+      ("patch_enable" s 0 4 -86658933) ("patch_live" s 4 4 -1905703905) ("patch_inputs" s 8 4 670621110)
+      ("patch_outputs" s 12 4 -1282119358) ("hits" u 16 8 15326768114577640145)
+      ("fallbacks" u 24 8 715706858316375820) ("d2d_bytes_saved" u 32 8 4187767848143242303)
+      ("node_sets" u 40 8 5703833112413495626) ("released_bytes" u 48 8 6937560007598390885))
+    (golden tensor RtDlPoolStats "RtDlPoolStats" 56 8 7
+      ("pool_bytes" u 0 8 10261808130083369099) ("cap_bytes" u 8 8 12940083362201656758)
+      ("entries" u 16 8 15326768114577640145) ("trims" u 24 8 715706858316375820)
+      ("trimmed_bytes" u 32 8 4187767848143242303) ("evictions" u 40 8 5703833112413495626)
+      ("oom_flushes" u 48 8 6937560007598390885)))))
+
+;; The 8 structs of cuda_ffi_abi_ops as the C compiler sees them.
+(def- golden-ops-checks () -> (list str)
+  (join (list
+    (golden ops RtFfiAdamClippyOpts "RtFfiAdamClippyOpts" 40 8 9
+      ("lr" u 0 4 4208308363) ("beta1" u 4 4 2389263391) ("beta2" u 8 4 670621110) ("eps" u 12 4 3012847938)
+      ("weight_decay" u 16 4 1076824785) ("grad_scale" u 20 4 3568541285) ("gamma1" u 24 4 2101487372)
+      ("gamma2" u 28 4 166638488) ("step" u 32 8 4187767848143242303))
+    (golden ops RtFfiAdamClippyV3Opts "RtFfiAdamClippyV3Opts" 48 8 11
+      ("lr" u 0 4 4208308363) ("beta1" u 4 4 2389263391) ("beta2" u 8 4 670621110) ("eps" u 12 4 3012847938)
+      ("weight_decay" u 16 4 1076824785) ("grad_scale" u 20 4 3568541285) ("gamma1" u 24 4 2101487372)
+      ("gamma2" u 28 4 166638488) ("step" u 32 8 4187767848143242303) ("flags" u 40 4 3682885962)
+      ("reserved" u 44 4 1328027134))
+    (golden ops RtFfiShampooOpts "RtFfiShampooOpts" 28 4 7
+      ("lr" u 0 4 4208308363) ("beta1" u 4 4 2389263391) ("beta2" u 8 4 670621110) ("eps" u 12 4 3012847938)
+      ("weight_decay" u 16 4 1076824785) ("graft" u 20 4 3568541285) ("root_iterations" u 24 4 2101487372))
+    (golden ops RtFfiSwishLnFwdDesc "RtFfiSwishLnFwdDesc" 120 8 17
+      ("x_h" u 0 8 10261808130083369099) ("res_h" u 8 8 12940083362201656758)
+      ("gamma_h" u 16 8 15326768114577640145) ("beta_h" u 24 8 715706858316375820)
+      ("res_out_h" u 32 8 4187767848143242303) ("y_out_h" u 40 8 5703833112413495626)
+      ("y_fp8_h" u 48 8 6937560007598390885) ("mean_h" u 56 8 9629398677983259520)
+      ("rstd_h" u 64 8 16609746528126228707) ("row_scale_h" u 72 8 15851687356908189150)
+      ("global_amax_h" u 80 8 3227927123018084905) ("M" s 88 8 8148924740950187892)
+      ("D" s 96 8 5941682513050709079) ("eps" u 104 4 1134361042) ("fp8_inv_scale" u 108 4 3610250598)
+      ("mode" u 112 4 1816372989) ("reserved" u 116 4 4175376905))
+    (golden ops RtFfiSwishLnBwdDesc "RtFfiSwishLnBwdDesc" 144 8 20
+      ("dy_h" u 0 8 10261808130083369099) ("x_in_h" u 8 8 12940083362201656758)
+      ("gamma_h" u 16 8 15326768114577640145) ("beta_h" u 24 8 715706858316375820)
+      ("mean_h" u 32 8 4187767848143242303) ("rstd_h" u 40 8 5703833112413495626)
+      ("dx_out_h" u 48 8 6937560007598390885) ("dx_e5m2_h" u 56 8 9629398677983259520)
+      ("row_scale_h" u 64 8 16609746528126228707) ("global_amax_h" u 72 8 15851687356908189150)
+      ("dgamma_h" u 80 8 3227927123018084905) ("dbeta_h" u 88 8 8148924740950187892)
+      ("part_dg_h" u 96 8 5941682513050709079) ("part_db_h" u 104 8 15505908249908804050)
+      ("M" s 112 8 -513636816444479747) ("D" s 120 8 -5941700105237806168) ("fp8_inv_scale" u 128 4 704995419)
+      ("mode" u 132 4 1589220559) ("tiles" s 136 4 -148370074) ("reserved" u 140 4 1665448338))
+    (golden ops RtFfiWgmmaJaggedAttnDesc "RtFfiWgmmaJaggedAttnDesc" 128 8 19
+      ("q_h" u 0 8 10261808130083369099) ("k_h" u 8 8 12940083362201656758) ("v_h" u 16 8 15326768114577640145)
+      ("cu_q_h" u 24 8 715706858316375820) ("cu_k_h" u 32 8 4187767848143242303)
+      ("out_h" u 40 8 5703833112413495626) ("lse_h" u 48 8 6937560007598390885) ("B" s 56 8 -8817345395726292096)
+      ("total_q" s 64 8 -1836997545583322909) ("total_k" s 72 8 -2595056716801362466)
+      ("max_q" s 80 8 3227927123018084905) ("H" s 88 8 8148924740950187892) ("H_kv" s 96 8 5941682513050709079)
+      ("head_dim" s 104 4 1134361042) ("mode" u 108 4 3610250598) ("eff_scale" u 112 4 1816372989)
+      ("out_scale" u 116 4 4175376905) ("reserved0" u 120 4 426132392) ("reserved1" u 124 4 2911557436))
+    (golden ops RtFfiWgmmaGroupedGemmDesc "RtFfiWgmmaGroupedGemmDesc" 96 8 14
+      ("x_h" u 0 8 10261808130083369099) ("w_h" u 8 8 12940083362201656758)
+      ("offsets_h" u 16 8 15326768114577640145) ("bias_h" u 24 8 715706858316375820)
+      ("alpha_h" u 32 8 4187767848143242303) ("out_h" u 40 8 5703833112413495626) ("G" s 48 8 6937560007598390885)
+      ("total_M" s 56 8 -8817345395726292096) ("K" s 64 8 -1836997545583322909) ("N" s 72 8 -2595056716801362466)
+      ("ab_scale" u 80 4 3092738601) ("out_inv_scale" u 84 4 751560349) ("epilogue" u 88 4 2243583860)
+      ("reserved" u 92 4 1897319392))
+    (golden ops RtFfiFp8LtGemmDesc "RtFfiFp8LtGemmDesc" 160 8 26
+      ("a_h" u 0 8 10261808130083369099) ("b_h" u 8 8 12940083362201656758) ("c_h" u 16 8 15326768114577640145)
+      ("d_h" u 24 8 715706858316375820) ("bias_h" u 32 8 4187767848143242303)
+      ("scale_a_h" u 40 8 5703833112413495626) ("scale_b_h" u 48 8 6937560007598390885)
+      ("scale_c_h" u 56 8 9629398677983259520) ("scale_d_h" u 64 8 16609746528126228707)
+      ("amax_d_h" u 72 8 15851687356908189150) ("row_amax_d_h" u 80 8 3227927123018084905)
+      ("M" s 88 8 8148924740950187892) ("N" s 96 8 5941682513050709079) ("K" s 104 8 -2940835823800747566)
+      ("alpha" u 112 4 1816372989) ("beta" u 116 4 4175376905) ("a_dtype" u 120 4 426132392)
+      ("b_dtype" u 124 4 2911557436) ("d_dtype" u 128 4 704995419) ("bias_dtype" u 132 4 1589220559)
+      ("epilogue" u 136 4 4146597222) ("scale_mode" u 140 4 1665448338) ("trans_a" u 144 4 2432686593)
+      ("trans_b" u 148 4 73617077) ("fast_accum" u 152 4 2912090076) ("reserved" u 156 4 3644744520)))))
+
+;; The 6 structs of cuda_ffi_abi_dw as the C compiler sees them.
+(def- golden-dw-checks () -> (list str)
+  (join (list
+    (golden dw RtFfiDwConfig "RtFfiDwConfig" 104 8 13
+      ("batch_size" u 0 8 10261808130083369099) ("d_dense" u 8 8 12940083362201656758)
+      ("n_tables" u 16 8 15326768114577640145) ("n_uhm_seqs" u 24 8 715706858316375820)
+      ("uhm_max_len" u 32 8 4187767848143242303) ("n_task_labels" u 40 8 5703833112413495626)
+      ("backend" u 48 8 6937560007598390885) ("repeat" u 56 8 9629398677983259520)
+      ("sparse_offset_dtype" u 64 8 16609746528126228707) ("max_sparse_ids" u 72 8 15851687356908189150)
+      ("max_uhm_ids" u 80 8 3227927123018084905) ("max_frame_bytes" u 88 8 8148924740950187892)
+      ("hash_seed" u 96 8 5941682513050709079))
+    (golden dw RtFfiDwBatch "RtFfiDwBatch" 16 8 2
+      ("sequence" u 0 8 10261808130083369099) ("sparse_ids" u 8 8 12940083362201656758))
+    (golden dw RtDwShardHdr "rt_dw_shard_hdr_t" 120 8 14
+      ("magic" u 0 4 4208308363) ("version" u 4 4 2389263391) ("header_bytes" u 8 4 670621110)
+      ("flags" u 12 4 3012847938) ("batch_size" u 16 4 1076824785) ("d_dense" u 20 4 3568541285)
+      ("n_tables" u 24 4 2101487372) ("n_uhm_seqs" u 28 4 166638488) ("uhm_max_len" u 32 4 2388739135)
+      ("n_task_labels" u 36 4 975040683) ("n_sparse_ids" u 40 8 5703833112413495626)
+      ("n_uhm_ids" u 48 8 6937560007598390885) ("frame_bytes" u 56 8 9629398677983259520)
+      ("offsets[0]" u 64 8 16609746528126228707) ("offsets[1]" u 72 8 15851687356908189150)
+      ("offsets[2]" u 80 8 3227927123018084905) ("offsets[3]" u 88 8 8148924740950187892)
+      ("offsets[4]" u 96 8 5941682513050709079) ("offsets[5]" u 104 8 15505908249908804050)
+      ("offsets[6]" u 112 8 17933107257265071869))
+    (golden dw RtDwSource "rt_dw_source_t" 32 8 4
+      ("read_batch" u 0 8 10261808130083369099) ("rewind" u 8 8 12940083362201656758)
+      ("close" u 16 8 15326768114577640145) ("ctx" u 24 8 715706858316375820))
+    (golden dw RtDwStreamConfig "rt_dw_stream_config_t" 96 8 16
+      ("batch_size" u 0 4 4208308363) ("d_dense" u 4 4 2389263391) ("n_tables" u 8 4 670621110)
+      ("n_uhm_seqs" u 12 4 3012847938) ("uhm_max_len" u 16 4 1076824785) ("n_task_labels" u 20 4 3568541285)
+      ("backend" u 24 4 2101487372) ("repeat" u 28 4 166638488) ("sparse_offset_dtype" s 32 4 -1906228161)
+      ("max_sparse_ids" u 40 8 5703833112413495626) ("max_uhm_ids" u 48 8 6937560007598390885)
+      ("max_frame_bytes" u 56 8 9629398677983259520) ("table_rows" u 64 8 16609746528126228707)
+      ("hash_seed" u 72 8 15851687356908189150) ("mean" u 80 8 3227927123018084905)
+      ("inv_std" u 88 8 8148924740950187892))
+    (golden dw RtDwGpuSlab "rt_dw_gpu_slab_t" 272 8 12
+      ("base" u 0 8 10261808130083369099) ("bytes" u 8 8 12940083362201656758)
+      ("sequence" u 16 8 15326768114577640145) ("d_dense_bf16" u 24 8 715706858316375820)
+      ("d_sparse_offsets" u 32 8 4187767848143242303) ("d_sparse_ids" u 40 8 5703833112413495626)
+      ("d_uhm_ids" u 48 8 6937560007598390885) ("d_labels" u 56 8 9629398677983259520)
+      ("d_weights" u 64 8 16609746528126228707) ("offsets[0]" u 72 8 15851687356908189150)
+      ("offsets[1]" u 80 8 3227927123018084905) ("offsets[2]" u 88 8 8148924740950187892)
+      ("offsets[3]" u 96 8 5941682513050709079) ("offsets[4]" u 104 8 15505908249908804050)
+      ("offsets[5]" u 112 8 17933107257265071869) ("args[0].dev_ptr" u 120 8 12505043968471745448)
+      ("args[0].numel" s 128 8 6825650327740833883) ("args[0].dtype" s 136 4 -148370074)
+      ("args[0].flags" u 140 4 1665448338) ("args[1].dev_ptr" u 144 8 316182940574800385)
+      ("args[1].numel" s 152 8 -2792685555122243620) ("args[1].dtype" s 160 4 2123478223)
+      ("args[1].flags" u 164 4 3404529755) ("args[2].dev_ptr" u 168 8 13824050905235100090)
+      ("args[2].numel" s 176 8 -8018699951537434987) ("args[2].dtype" s 184 4 -518112432)
+      ("args[2].flags" u 188 4 1433579460) ("args[3].dev_ptr" u 192 8 3914046611133368371)
+      ("args[3].numel" s 200 8 805108020500555022) ("args[3].dtype" s 208 4 -2006498791)
+      ("args[3].flags" u 212 4 486266541) ("args[4].dev_ptr" u 216 8 4694716535397838660)
+      ("args[4].numel" s 224 8 7081111016854625383) ("args[4].dtype" s 232 4 332179842)
+      ("args[4].flags" u 236 4 2271239478) ("args[5].dev_ptr" u 240 8 12146034855441069741)
+      ("args[5].numel" s 248 8 -154662338036362248) ("args[5].dtype" s 256 4 1517621291)
+      ("args[5].flags" u 260 4 784983231) ("backend" u 264 4 2270723350)))))
+
+;; ---- Live C headers ----
+
+;; The layout tables of all 23 structs.
+(def- all-layouts () -> (list AbiLayout)
+  (list (layout-RtFfiTensorView) (layout-RtDLDevice) (layout-RtDLDataType) (layout-RtDLTensor)
+        (layout-RtDLManagedTensor) (layout-RtDlPtrArg) (layout-RtDlPlanStats) (layout-RtDlPlanPatchStats)
+        (layout-RtDlPoolStats) (layout-RtFfiAdamClippyOpts) (layout-RtFfiAdamClippyV3Opts) (layout-RtFfiShampooOpts)
+        (layout-RtFfiSwishLnFwdDesc) (layout-RtFfiSwishLnBwdDesc) (layout-RtFfiWgmmaJaggedAttnDesc)
+        (layout-RtFfiWgmmaGroupedGemmDesc) (layout-RtFfiFp8LtGemmDesc) (layout-RtFfiDwConfig) (layout-RtFfiDwBatch)
+        (layout-RtDwShardHdr) (layout-RtDwSource) (layout-RtDwStreamConfig) (layout-RtDwGpuSlab)))
+
+;; One C11 assertion that names its row in the diagnostics.
+(def- c-assert ((row str) (expr str)) -> str (cat "_Static_assert(" expr ", \"row " row "\");\n"))
+
+;; C type of a scalar kind, or "" for a pointer, a nested struct and an array.
+(def- c-type ((k str)) -> str
+  (case k
+    ("u8" "uint8_t") ("u16" "uint16_t") ("u32" "uint32_t") ("i32" "int32_t") ("u64" "uint64_t") ("i64" "int64_t")
+    ("f32" "float") ("f64" "double") ("size" "size_t") (t "")))
+
+;; Assertions for offset, size and type of the fields fs of C struct s.
+(def- field-asserts ((s str) (fs (list AbiField))) -> str
+  (if (null fs)
+    ""
+    (let* ((f (car fs)) (n (AbiField-name f)) (row (cat s "." n)) (get (cat "((" s " *)0)->" n))
+           (ty (c-type (AbiField-kind f))))
+      (cat (c-assert (cat row " offset") (cat "offsetof(" s ", " n ") == " (str (AbiField-offset f))))
+           (c-assert (cat row " size") (cat "sizeof(" get ") == " (str (AbiField-size f))))
+           (if (equal ty "") "" (c-assert (cat row " type") (cat "_Generic(" get ", " ty ": 1, default: 0)")))
+           (field-asserts s (cdr fs))))))
+
+;; Layout table of the struct type of nested field n.
+(def- nested-layout ((n str)) -> AbiLayout
+  (case n
+    ("device" (layout-RtDLDevice)) ("dtype" (layout-RtDLDataType)) ("dl_tensor" (layout-RtDLTensor))
+    ("args" (layout-RtDlPtrArg)) (t (error (cat "no struct type for field " n)))))
+
+;; n copies of initializer s, separated by commas.
+(def- repeated ((n i64) (s str)) -> str (if (= n 1) s (cat s ", " (repeated (- n 1) s))))
+
+;; C initializer of field f with a zero for every scalar in it.
+(def- zero-init ((f AbiField)) -> str
+  (let ((n (AbiField-name f)) (size (AbiField-size f)))
+    (cond
+      ((not (equal (AbiField-kind f) "via")) "0")
+      ((equal n "offsets") (cat "{" (repeated (/ size 8) "0") "}"))
+      (t (let* ((l (nested-layout n)) (one (cat "{" (zero-inits (AbiLayout-fields l)) "}")))
+           (if (equal n "args") (cat "{" (repeated (/ size (AbiLayout-size l)) one) "}") one))))))
+
+;; C initializers of the fields fs, in order.
+(def- zero-inits ((fs (list AbiField))) -> str
+  (if (null fs) "" (cat (zero-init (car fs)) (if (null (cdr fs)) "" ", ") (zero-inits (cdr fs)))))
+
+;; Assertions for size, alignment and fields of the structs. The last one has a positional initializer for every
+;; field of the table, so -Wmissing-field-initializers reports a C field that the table lacks, even when it takes
+;; the place of padding and moves nothing. Covers fixed-size members (a trailing flexible array member is not caught).
+(def- struct-asserts ((ls (list AbiLayout))) -> str
+  (if (null ls)
+    ""
+    (let* ((l (car ls)) (s (AbiLayout-name l)))
+      (cat (c-assert (cat s " size") (cat "sizeof(" s ") == " (str (AbiLayout-size l))))
+           (c-assert (cat s " alignment") (cat "_Alignof(" s ") == " (str (AbiLayout-align l))))
+           (field-asserts s (AbiLayout-fields l))
+           (if (null (AbiLayout-fields l))
+             ""
+             (c-assert (cat s " complete")
+               (cat "sizeof((" s "){" (zero-inits (AbiLayout-fields l)) "}) == " (str (AbiLayout-size l)))))
+           (struct-asserts (cdr ls))))))
+
+;; An assertion per constant that cuda_ffi_abi_status names as in C: its Alien value is the C value.
+(defmacro alien-values (&rest names) `(cat ,@(alien-value-forms names)))
+
+;; The assertion expressions of alien-values. A symbol is lowercase, and every C name here is uppercase.
+(def- alien-value-forms (names)
+  (if (null names)
+    nil
+    (let ((c (bytes-ascii-upcase (bare (str (car names))))))
+      (cons `(c-assert ,c (cat ,c " == " (str (,(car names))))) (alien-value-forms (cdr names))))))
+
+;; Assertions that the C constants names count up from v, or down when step is -1.
+(def- counted ((v i64) (step i64) (names (list str))) -> str
+  (if (null names)
+    ""
+    (cat (c-assert (car names) (cat (car names) " == " (str v))) (counted (+ v step) step (cdr names)))))
+
+;; Assertions for every header constant that the modules have by name or as a number.
+(def- constant-asserts () -> str
+  (cat (alien-values RT_FFI_OK RT_FFI_SHUTDOWN RT_FFI_DW_AGAIN RT_FFI_DW_EOF RT_FFI_E_INVAL RT_FFI_E_BUSY
+                     RT_FFI_E_CLOSED RT_FFI_E_OVERFLOW RT_FFI_E_RPC RT_FFI_E_OOM RT_FFI_E_STALE RT_FFI_E_DTYPE
+                     RT_FFI_E_UNSUPPORTED RT_FFI_E_POISONED RT_FFI_E_CUDA RT_FFI_E_INIT)
+       (alien-values RT_DW_OK RT_DW_AGAIN RT_DW_EOF RT_DW_INVALID RT_DW_IO RT_DW_FORMAT RT_DW_LIMIT RT_DW_NOMEM
+                     RT_DW_CUDA_ERROR RT_DW_UNAVAILABLE RT_DW_BUSY RT_DW_STOPPED)
+       (alien-values RT_FFI_F32 RT_FFI_F64 RT_FFI_I32 RT_FFI_U32 RT_FFI_I64 RT_FFI_U64 RT_FFI_BOOL RT_FFI_F16
+                     RT_FFI_BF16 RT_FFI_U8 RT_FFI_DEVICE_CPU RT_FFI_DEVICE_CUDA)
+       (counted 0 -1 (list "RT_SHAMPOO_OK" "RT_SHAMPOO_INVALID" "RT_SHAMPOO_OOM" "RT_SHAMPOO_UNAVAILABLE"
+                           "RT_SHAMPOO_BACKEND" "RT_SHAMPOO_NO_CONVERGENCE"))
+       (counted 0 1 (list "RT_FFI_SHAMPOO_GRAFT_ADAM" "RT_FFI_SHAMPOO_GRAFT_RMSPROP"))
+       (counted 64 1 (list "RT_FFI_SHAMPOO_MAX_ITERATIONS"))
+       (counted 0 1 (list "RT_FFI_ADAM_CLIPPY_FLAG_NONE" "RT_FFI_ADAM_CLIPPY_FLAG_TENSORWISE"))
+       (counted 0 1 (list "RT_FFI_SWISHLN_SILU_LN" "RT_FFI_SWISHLN_GATED_LN" "RT_FFI_SWISHLN_SILU_RMS"
+                          "RT_FFI_SWISHLN_GATED_RMS"))
+       (counted 0 1 (list "RT_FFI_WGMMA_ATTN_SOFTMAX_FULL" "RT_FFI_WGMMA_ATTN_SOFTMAX_CAUSAL"
+                          "RT_FFI_WGMMA_ATTN_HSTU_FULL" "RT_FFI_WGMMA_ATTN_HSTU_CAUSAL"))
+       (counted 0 1 (list "RT_FFI_WGMMA_EP_NONE" "RT_FFI_WGMMA_EP_RELU" "RT_FFI_WGMMA_EP_SILU" "RT_FFI_WGMMA_EP_GELU"))
+       (counted 0 1 (list "RT_FFI_FP8_DT_E4M3" "RT_FFI_FP8_DT_E5M2" "RT_FFI_FP8_DT_BF16" "RT_FFI_FP8_DT_FP16"
+                          "RT_FFI_FP8_DT_F32"))
+       (counted 0 1 (list "RT_FFI_FP8_EPI_NONE" "RT_FFI_FP8_EPI_BIAS" "RT_FFI_FP8_EPI_RELU" "RT_FFI_FP8_EPI_RELU_BIAS"
+                          "RT_FFI_FP8_EPI_GELU" "RT_FFI_FP8_EPI_GELU_BIAS" "RT_FFI_FP8_EPI_SILU"
+                          "RT_FFI_FP8_EPI_SILU_BIAS"))
+       (counted 0 1 (list "RT_FFI_FP8_SCALE_NONE" "RT_FFI_FP8_SCALE_TENSOR" "RT_FFI_FP8_SCALE_ROWWISE"))
+       (counted 0 1 (list "RT_DW_AUTO" "RT_DW_CPU" "RT_DW_CUDA"))
+       (counted 0 1 (list "RT_DW_DENSE" "RT_DW_SPARSE_OFFSETS" "RT_DW_SPARSE_IDS" "RT_DW_UHM_LENGTHS" "RT_DW_UHM_IDS"
+                          "RT_DW_LABELS" "RT_DW_WEIGHTS" "RT_DW_COLUMNS"))
+       (counted 0 1 (list "RT_DW_ARG_DENSE" "RT_DW_ARG_SPARSE_OFFSETS" "RT_DW_ARG_SPARSE_IDS" "RT_DW_ARG_UHM_IDS"
+                          "RT_DW_ARG_LABELS" "RT_DW_ARG_WEIGHTS" "RT_DW_ARGS"))
+       (counted 6 1 (list "RT_FFI_DW_TARGETS"))
+       (counted 1 1 (list "RT_DLPACK_ARG_STATIC"))
+       (counted (plan-max-io) 1 (list "RT_FFI_MULTI_MAX"))
+       (c-assert "magic" "RT_DW_MAGIC == 1464093761u && RT_DW_VERSION == 1 && RT_DW_HEADER_BYTES == 120")
+       (c-assert "codecs" "RT_DW_RAW == 0 && RT_DW_RLE == 1 && RT_DW_BITPACK == 4 && RT_DW_CODEC(6, 7) == 7u << 18")
+       (c-assert "offset flag" "RT_DW_OFFSET_I32 == 8u << 21")))
+
+;; The headers. rt_cuda_shampoo.h has the optimizer statuses. It wants to know that its leaf objects get linked, and
+;; it defines static functions that nothing calls here.
+(def- c-includes () -> str
+  (cat "#include \"rt_ffi_api.h\"\n#include \"rt_dlpack.h\"\n#include \"rt_dw_stream.h\"\n#include <stddef.h>\n"
+       "#define ALIEN_ML_HAVE_W4A_LEAVES\n#define ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES\n"
+       "#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wunused-function\"\n"
+       "#include \"rt_cuda_shampoo.h\"\n#pragma GCC diagnostic pop\n"))
+
+;; Compiles the assertions for layouts ls against the headers; returns #(status stdout stderr).
+(def- compile-asserts ((cc str) (ls (list AbiLayout))) -> any !exec
+  (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Werror=missing-field-initializers" "-Iext/ml"
+                     "-fsyntax-only" "-x" "c" "-")
+    (cat (c-includes) (struct-asserts ls) (constant-asserts))))
+
+;; A table that is wrong on purpose, and the text that the compiler has to print for it.
+(struct Drift (said str) (layout AbiLayout))
+
+;; Fields fs with the one called name replaced by f.
+(def- swap-field ((fs (list AbiField)) (f AbiField)) -> (list AbiField)
+  (cond ((null fs) (error (cat "no field " (AbiField-name f))))
+        ((equal (AbiField-name (car fs)) (AbiField-name f)) (cons f (cdr fs)))
+        (t (cons (car fs) (swap-field (cdr fs) f)))))
+
+;; Layout l with field f in place of the one of that name.
+(def- with-field ((l AbiLayout) (f AbiField)) -> AbiLayout
+  (make-AbiLayout (AbiLayout-name l) (AbiLayout-size l) (AbiLayout-align l) (swap-field (AbiLayout-fields l) f)))
+
+;; Fields fs without the one called name.
+(def- without-field ((fs (list AbiField)) (name str)) -> (list AbiField)
+  (cond ((null fs) (error (cat "no field " name)))
+        ((equal (AbiField-name (car fs)) name) (cdr fs))
+        (t (cons (car fs) (without-field (cdr fs) name)))))
+
+;; One wrong row per kind of assertion and header. backend is the last field of its struct and shares its 8 bytes
+;; with padding, so only the initializer shows that the table lacks it.
+(def- drifts () -> (list Drift)
+  (list
+    (make-Drift "row RtFfiTensorView size" (make-AbiLayout "RtFfiTensorView" 72 8 nil))
+    (make-Drift "row RtDLDataType alignment" (make-AbiLayout "RtDLDataType" 4 4 nil))
+    (make-Drift "row rt_dw_shard_hdr_t.flags offset"
+      (with-field (layout-RtDwShardHdr) (make-AbiField "flags" "u32" 8 4)))
+    (make-Drift "row rt_dw_gpu_slab_t.offsets size"
+      (with-field (layout-RtDwGpuSlab) (make-AbiField "offsets" "via" 72 56)))
+    (make-Drift "row RtDlPtrArg.numel type" (with-field (layout-RtDlPtrArg) (make-AbiField "numel" "u64" 8 8)))
+    (make-Drift "row RtFfiSwishLnBwdDesc.tiles type"
+      (with-field (layout-RtFfiSwishLnBwdDesc) (make-AbiField "tiles" "u32" 136 4)))
+    (make-Drift "missing-field-initializers"
+      (make-AbiLayout "rt_dw_gpu_slab_t" 272 8 (without-field (AbiLayout-fields (layout-RtDwGpuSlab)) "backend")))))
+
+;; Checks that cc rejects every wrong table for the right reason.
+(def- drift-checks ((cc str) (ds (list Drift))) -> (list str) !exec
+  (if (null ds)
+    nil
+    (let* ((d (car ds)) (r (compile-asserts cc (list (Drift-layout d)))))
+      (cons (chk (cat "C compiler rejects a wrong table: " (Drift-said d))
+              (and (not (= (at r 0) 0)) (>= (string-find (at r 2) (Drift-said d) 0) 0)))
+            (drift-checks cc (cdr ds))))))
+
+;; First C compiler of this host among names, or nil.
+(def- find-cc ((names (list str))) -> (? str) (!fs-ro !exec)
+  (if (null names) nil (let ((p (sh/which (car names)))) (if (null p) (find-cc (cdr names)) p))))
+
+;; Checks all 23 layout tables and the constants against the real headers with C compiler cc, or skips without one.
+(def- header-checks-live ((cc (? str))) -> (list str) (!io !exec)
+  (if (null cc)
+    (progn (print "[SKIP] C header check: cc, gcc or clang not found") nil)
+    (let ((r (compile-asserts cc (all-layouts))))
+      (cons (same "struct count" (str (len (all-layouts))) "23")
+            (cons (if (= (at r 0) 0) "" (cat "layout tables or constants do not match the C headers:\n" (at r 2)))
+                  (drift-checks cc (drifts)))))))
+
+;; ---- Byte edits ----
+
+;; First address of the pure test memory, 4096 bytes below 2^64.
+(def- top () -> int 18446744073709547520)
+
+;; A field edit by C offset, independent of the codec: size bytes at offset get the low bytes of v.
+(struct Edit (offset i64) (size i64) (v int))
+
+;; Applies edits to b.
+(def- edit ((b str) (es (list Edit))) -> str
+  (if (null es)
+    b
+    (let* ((e (car es)) (o (Edit-offset e)) (n (Edit-size e)))
+      (edit (cat (sub b 0 o) (sub (bytes-u64 (Edit-v e)) 0 n) (sub b (+ o n) (len b))) (cdr es)))))
+
+;; Edit of a 32-bit field.
+(def- e4 ((o i64) (v int)) -> Edit (make-Edit o 4 v))
+;; Edit of a 64-bit field.
+(def- e8 ((o i64) (v int)) -> Edit (make-Edit o 8 v))
+
+;; A refusal or acceptance: the edits to a valid struct and the expected outcome.
+(struct Case (edits (list Edit)) (want str))
+
+;; Reads base with the edits of every case through read, and compares the outcomes.
+(def- run-cases ((name str) (base str) (read (fn (AbiBytes int) str)) (cs (list Case))) -> (list str)
+  (if (null cs)
+    nil
+    (cons (same (cat name " case " (str (len cs)) " from the end")
+                (read (make-AbiBytes (top) (edit base (Case-edits (car cs)))) (top))
+                (Case-want (car cs)))
+          (run-cases name base read (cdr cs)))))
+
+;; Shorthand for a case.
+(def- c ((want str) (es (list Edit))) -> Case (make-Case es want))
+
+;; ---- Descriptor rules ----
+
+;; SwishLN forward: every rule, its order and its limits.
+(def- swish-fwd-checks () -> (list str)
+  (let ((bad (lambda ((n i64)) -> str
+               (cat (if (= n 4) "-1 ERR_SHAPE" "-1 ERR_INVALID_ARG") " swish_ln_fwd invalid descriptor (" (str n)
+                    ")"))))
+    (run-cases "swish fwd" (edit (zero-bytes 120) (list (e8 88 3) (e8 96 5) (e4 104 925353388)))
+      (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiSwishLnFwdDesc m p)))
+      (list (c "OK" nil)
+            (c "OK" (list (e8 88 0) (e8 96 0) (e4 112 3) (e4 108 2147483648)))
+            (c "OK" (list (e4 104 2139095039)))
+            (c (bad 1) (list (e4 116 1) (e4 112 4)))
+            (c (bad 2) (list (e4 112 4) (e8 88 -1)))
+            (c (bad 2) (list (e4 112 -1)))
+            (c (bad 3) (list (e8 88 -1)))
+            (c (bad 3) (list (e8 96 -1))) (c (bad 3) (list (e8 96 -9223372036854775808)))
+            (c "OK" (list (e8 88 9223372036854775807) (e8 96 1)))
+            (c (bad 4) (list (e8 88 4611686018427387904) (e8 96 2) (e4 104 0)))
+            (c (bad 5) (list (e4 104 0) (e4 108 2143289344)))
+            (c (bad 5) (list (e4 104 2147483648)))
+            (c (bad 5) (list (e4 104 2139095040)))
+            (c (bad 5) (list (e4 104 2139095041)))
+            (c "OK" (list (e4 104 1) (e4 108 2139095039)))
+            (c (bad 6) (list (e4 108 2139095040)))
+            (c (bad 6) (list (e4 108 3212836864)))
+            (c (bad 6) (list (e4 108 4290772992)))))))
+
+;; SwishLN backward: every rule and the automatic number of partial sums.
+(def- swish-bwd-checks () -> (list str)
+  (let* ((bad (lambda ((n i64)) -> str
+                (cat (if (or (= n 4) (= n 7)) "-1 ERR_SHAPE" "-1 ERR_INVALID_ARG")
+                     " swish_ln_bwd invalid descriptor ("
+                     (str n) ")")))
+         (base (edit (zero-bytes 144) (list (e8 112 3) (e8 120 5))))
+         (tiles (lambda ((m int) (n int)) -> str
+                  (str (swish-tiles (decode-RtFfiSwishLnBwdDesc (edit base (list (e8 112 m) (e4 136 n)))))))))
+    (append
+      (run-cases "swish bwd" base (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiSwishLnBwdDesc m p)))
+        (list (c "OK" nil) (c "OK" (list (e8 120 0) (e4 132 3)))
+              (c (bad 1) (list (e4 140 1) (e4 132 4)))
+              (c (bad 2) (list (e4 132 4)))
+              (c (bad 3) (list (e8 112 -1)))
+              (c (bad 3) (list (e8 120 -1)))
+              (c (bad 4) (list (e8 112 4611686018427387904) (e8 120 2)))
+              (c (bad 5) (list (e4 128 2139095040)))
+              (c (bad 6) (list (e4 136 -1)))
+              (c (bad 6) (list (e4 136 65536)))
+              (c "OK" (list (e4 136 65535)))
+              (c (bad 7) (list (e4 136 3) (e8 112 1) (e8 120 4611686018427387904)))
+              (c (bad 7) (list (e8 112 0) (e8 120 9223372036854775807) (e4 136 2)))
+              (c "OK" (list (e8 112 1) (e8 120 9223372036854775807)))))
+      (list (same "auto tiles 0" (tiles 0 0) "1") (same "auto tiles 8" (tiles 8 0) "1")
+            (same "auto tiles 9" (tiles 9 0) "2") (same "auto tiles 248" (tiles 248 0) "31")
+            (same "auto tiles 249" (tiles 249 0) "32") (same "auto tiles 2^62" (tiles 4611686018427387904 0) "32")
+            (same "given tiles" (tiles 9 77) "77")))))
+
+;; Jagged attention: every rule and its limits.
+(def- attn-checks () -> (list str)
+  (let ((bad (lambda ((n i64)) -> str
+               (cat (if (>= n 6) "-1 ERR_SHAPE" "-1 ERR_INVALID_ARG") " wgmma_jagged_attn_fwd invalid descriptor ("
+                    (str n) ")"))))
+    (run-cases "attention"
+      (edit (zero-bytes 128) (list (e8 56 2) (e8 64 10) (e8 72 12) (e8 80 6) (e8 88 8) (e8 96 4) (e4 104 128)
+                                   (e4 112 1065353216) (e4 116 1065353216)))
+      (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiWgmmaJaggedAttnDesc m p)))
+      (list (c "OK" nil)
+            (c "OK" (list (e8 56 0) (e8 72 0) (e8 80 0))) (c "OK" (list (e8 88 1) (e8 96 1)))
+            (c "OK" (list (e4 112 4286578687)))
+            (c "OK" (list (e4 104 64))) (c "OK" (list (e4 104 192))) (c "OK" (list (e4 104 256) (e4 108 3)))
+            (c (bad 1) (list (e4 120 1) (e4 104 0)))
+            (c (bad 1) (list (e4 124 1)))
+            (c (bad 2) (list (e4 104 65) (e4 108 4)))
+            (c (bad 2) (list (e4 104 -64)))
+            (c (bad 3) (list (e4 108 4) (e8 56 -1)))
+            (c (bad 4) (list (e8 56 -1))) (c (bad 4) (list (e8 64 -1))) (c (bad 4) (list (e8 72 -1)))
+            (c (bad 4) (list (e8 80 -1))) (c (bad 4) (list (e8 88 0))) (c (bad 4) (list (e8 96 0)))
+            (c (bad 4) (list (e8 88 6) (e4 112 2139095040)))
+            (c (bad 5) (list (e4 112 2139095040) (e8 56 9223372036854775807)))
+            (c (bad 5) (list (e4 116 4286578689)))
+            (c (bad 6) (list (e8 56 9223372036854775807)))
+            (c (bad 6) (list (e8 88 144115188075855872)))
+            (c (bad 6) (list (e8 88 144115188075855872) (e8 96 144115188075855872)))
+            (c (bad 6) (list (e8 64 9007199254740992)))
+            (c (bad 6) (list (e8 72 18014398509481984)))
+            (c "OK" (list (e8 64 9007199254740991) (e8 72 18014398509481983)))
+            (c "OK" (list (e8 80 4194240)))
+            (c (bad 7) (list (e8 80 4194241)))
+            (c (bad 7) (list (e8 80 4194241) (e8 56 1) (e8 64 1)))
+            (c "OK" (list (e8 80 4194241) (e8 64 0)))
+            (c "OK" (list (e8 80 4194241) (e8 56 0)))
+            (c "OK" (list (e8 56 268435456) (e8 80 0)))
+            (c (bad 7) (list (e8 56 268435456) (e8 80 1)))
+            (c "OK" (list (e8 56 2147483647) (e8 88 1) (e8 96 1)))
+            (c "OK" (list (e8 56 268435455)))
+            (c (bad 7) (list (e8 56 268435456)))))))
+
+;; Grouped GEMM: every rule and its limits.
+(def- gemm-checks () -> (list str)
+  (let ((bad (lambda ((n i64)) -> str
+               (cat (if (= n 5) "-1 ERR_SHAPE" "-1 ERR_INVALID_ARG") " wgmma_grouped_gemm invalid descriptor ("
+                    (str n)
+                    ")"))))
+    (run-cases "grouped gemm" (edit (zero-bytes 96) (list (e8 48 2) (e8 56 3) (e8 64 4) (e8 72 5)))
+      (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiWgmmaGroupedGemmDesc m p)))
+      (list (c "OK" nil) (c "OK" (list (e8 48 0) (e8 56 0) (e8 64 0) (e8 72 0) (e4 88 3)))
+            (c (bad 1) (list (e4 92 1) (e4 88 4))) (c (bad 2) (list (e4 88 4) (e8 48 -1)))
+            (c (bad 3) (list (e8 48 -1))) (c (bad 3) (list (e8 56 -1))) (c (bad 3) (list (e8 64 -1)))
+            (c (bad 3) (list (e8 72 -1) (e4 80 2139095040)))
+            (c (bad 4) (list (e4 80 2143289344))) (c (bad 4) (list (e4 84 4286578688)))
+            (c (bad 5) (list (e8 48 9223372036854775807) (e8 72 0)))
+            (c "OK" (list (e8 48 9223372036854775806) (e8 72 1) (e8 64 1)))
+            (c (bad 5) (list (e8 56 4611686018427387904) (e8 72 1)))
+            (c (bad 5) (list (e8 48 4611686018427387904) (e8 64 0)))
+            (c (bad 5) (list (e8 56 4611686018427387904) (e8 64 1)))
+            (c (bad 5) (list (e8 56 0) (e8 48 1152921504606846976)))))))
+
+;; FP8 GEMM: all fourteen reasons with their statuses, texts and order.
+(def- fp8-checks () -> (list str)
+  (let ((bad (lambda ((n i64) (epi i64) (mode i64)) -> str
+               (cat "-1 ERR_INVALID_ARG fp8_lt_gemm_ex invalid descriptor (" (str n) ": epi=" (str epi) " scale_mode="
+                    (str mode) ")")))
+        (dtype (lambda ((n i64) (which str)) -> str
+                 (cat "-8 ERR_DTYPE fp8_lt_gemm_ex invalid dtype (" (str n) ": " which ")")))
+        (shape (lambda ((which str)) -> str
+                 (cat "-1 ERR_SHAPE fp8_lt_gemm_ex invalid dimensions or overflow (-3: " which ")"))))
+    (run-cases "fp8 gemm" (edit (zero-bytes 160) (list (e8 88 2) (e8 96 3) (e8 104 4) (e4 112 1065353216) (e4 148 1)))
+      (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiFp8LtGemmDesc m p)))
+      (list (c "OK" nil)
+            (c "OK" (list (e8 88 2147483647) (e8 96 2147483647) (e8 104 2147483647)))
+            (c "OK" (list (e8 88 1) (e4 144 1) (e4 152 1))) (c "OK" (list (e4 128 2))) (c "OK" (list (e4 128 4)))
+            (c (dtype -5 "a=0 b=2 d=0 bias=0") (list (e4 124 2)))
+            (c (bad -1 0 0) (list (e4 156 1) (e4 144 2)))
+            (c (bad -2 0 0) (list (e4 144 2) (e8 88 0))) (c (bad -2 0 0) (list (e4 148 2)))
+            (c (bad -2 0 0) (list (e4 152 2)))
+            (c (shape "M=0 N=3 K=4") (list (e8 88 0) (e4 112 2139095040)))
+            (c (shape "M=2 N=-1 K=4") (list (e8 96 -1)))
+            (c (shape "M=2 N=3 K=2147483648") (list (e8 104 2147483648)))
+            (c (shape "M=9223372036854775807 N=3 K=4") (list (e8 88 9223372036854775807)))
+            (c (bad -4 0 0) (list (e4 112 2139095040) (e4 120 2))) (c (bad -4 0 0) (list (e4 116 4290772992)))
+            (c (dtype -5 "a=2 b=0 d=0 bias=0") (list (e4 120 2)))
+            (c (dtype -5 "a=0 b=4294967295 d=0 bias=0") (list (e4 124 -1)))
+            (c (dtype -6 "a=1 b=1 d=5 bias=0") (list (e4 120 1) (e4 124 1) (e4 128 5)))
+            (c "OK" (list (e4 120 1))) (c "OK" (list (e4 124 1)))
+            (c (dtype -7 "a=0 b=0 d=5 bias=0") (list (e4 128 5) (e4 136 8)))
+            (c (bad -8 8 3) (list (e4 136 8) (e4 140 3)))
+            (c (bad -9 7 3) (list (e4 136 7) (e4 140 3)))
+            (c (dtype -10 "a=0 b=0 d=4 bias=1") (list (e4 128 4) (e4 136 1) (e4 132 1)))
+            (c (dtype -10 "a=0 b=0 d=0 bias=5") (list (e4 136 7) (e4 132 5)))
+            (c "OK" (list (e4 136 3) (e4 132 2) (e8 32 9))) (c "OK" (list (e4 136 5) (e4 132 4)))
+            (c (bad -11 6 0) (list (e4 136 6) (e8 32 9) (e8 40 9)))
+            (c (bad -12 0 0) (list (e8 40 9))) (c (bad -12 0 0) (list (e8 48 9)))
+            (c "OK" (list (e8 40 9) (e8 48 9) (e4 140 1)))
+            (c (bad -13 0 2) (list (e4 140 2) (e4 128 2) (e8 56 9)))
+            (c (bad -13 0 0) (list (e4 128 4) (e8 64 9))) (c "OK" (list (e4 128 1) (e8 64 9)))
+            (c (bad -14 0 0) (list (e8 16 9))) (c (bad -14 0 0) (list (e8 56 9)))
+            (c (bad -14 0 0) (list (e8 16 9) (e4 116 2147483648)))
+            (c "OK" (list (e8 16 9) (e8 56 9) (e4 116 3212836864)))))))
+
+;; AdamClippy and Shampoo options: every rule, with NaN, infinity, subnormal and negative zero operands.
+(def- optimizer-checks () -> (list str)
+  (let* ((half 1056964608) (one 1065353216) (inf 2139095040) (nan 2143289344) (neg0 2147483648)
+         (bad (lambda ((op str)) -> str
+                (cat "-1 ERR_INVALID_ARG " op
+                     ": invalid hyperparameters or flags (check step>=1, lr/wd/grad_scale/gamma>=0, "
+                     "0<=beta1<1, 0<=beta2<=1, eps>0, finite, reserved==0)")))
+         (b1 (bad "adam_clippy_step")) (b3 (bad "adam_clippy_v3_step"))
+         (graft "-1 ERR_INVALID_ARG shampoo_step: unknown graft mode")
+         (hyper "-1 ERR_INVALID_ARG shampoo_step: invalid hyperparameters or changed beta/graft")
+         (base (edit (zero-bytes 48) (list (e4 0 half) (e4 4 half) (e4 8 half) (e4 12 half) (e8 32 1)))))
+    (join (list
+      (run-cases "adam" (sub base 0 40)
+        (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiAdamClippyOpts m p)))
+        (list (c "OK" nil) (c "OK" (list (e8 32 -1))) (c b1 (list (e8 32 0)))
+              (c b1 (list (e4 0 nan))) (c b1 (list (e4 0 inf))) (c b1 (list (e4 0 3204448256)))
+              (c "OK" (list (e4 0 neg0) (e4 4 neg0) (e4 8 neg0) (e4 16 neg0) (e4 20 neg0) (e4 24 neg0) (e4 28 neg0)))
+              (c b1 (list (e4 4 one))) (c "OK" (list (e4 4 1065353215))) (c b1 (list (e4 4 3204448256)))
+              (c "OK" (list (e4 8 one))) (c b1 (list (e4 8 1065353217))) (c b1 (list (e4 8 nan)))
+              (c b1 (list (e4 12 0))) (c b1 (list (e4 12 neg0))) (c "OK" (list (e4 12 1))) (c b1 (list (e4 12 inf)))
+              (c b1 (list (e4 16 nan))) (c b1 (list (e4 20 nan))) (c b1 (list (e4 24 inf)))
+              (c b1 (list (e4 28 2147483649)))
+              (c b1 (list (e4 0 1602224128) (e4 16 1602224128))) (c "OK" (list (e4 0 1602224128) (e4 16 1593835520)))
+              (c b1 (list (e4 0 2139095039) (e4 16 1065353217))) (c "OK" (list (e4 0 2139095039) (e4 16 one)))))
+      (run-cases "adam v3" base (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiAdamClippyV3Opts m p)))
+        (list (c "OK" nil) (c "OK" (list (e4 40 1))) (c b3 (list (e4 40 2))) (c b3 (list (e4 44 1)))
+              (c b3 (list (e8 32 0))) (c b3 (list (e4 28 nan)))))
+      (run-cases "shampoo" (edit (zero-bytes 28) (list (e4 0 half) (e4 12 half)))
+        (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiShampooOpts m p)))
+        (list (c "OK" nil) (c "OK" (list (e4 20 1) (e4 24 64))) (c graft (list (e4 20 2) (e4 24 65)))
+              (c hyper (list (e4 24 65))) (c hyper (list (e4 8 one))) (c "OK" (list (e4 8 1065353215)))
+              (c hyper (list (e4 4 one))) (c hyper (list (e4 12 0))) (c hyper (list (e4 16 nan)))
+              (c hyper (list (e4 0 nan)))))))))
+
+;; Tensor views that contradict themselves are refused on both sides of the ABI.
+(def- view-checks () -> (list str)
+  (let ((bad "-1 ERR_INVALID_ARG inconsistent tensor view"))
+    (run-cases "tensor view"
+      (edit (zero-bytes 64) (list (e8 0 4096) (e8 16 77) (e8 24 3) (e8 32 12) (e4 44 4) (e4 48 1)))
+      (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiTensorView m p)))
+      (list (c "OK" nil) (c "OK" (list (e4 56 1))) (c "OK" (list (e8 24 0) (e8 32 0)))
+            (c "OK" (list (e8 0 0) (e8 8 -4096) (e4 48 2) (e4 52 7)))
+            (c "-8 ERR_BAD_DTYPE unknown dtype" (list (e4 40 10)))
+            (c "-8 ERR_BAD_DTYPE unknown dtype" (list (e4 40 -1)))
+            (c bad (list (e4 44 8))) (c bad (list (e8 24 -1))) (c bad (list (e8 32 11))) (c bad (list (e4 48 3)))
+            (c bad (list (e8 8 4096))) (c bad (list (e4 48 2))) (c bad (list (e4 52 -1))) (c bad (list (e4 56 2)))
+            (c bad (list (e4 60 1)))))))
+
+;; ---- DLPack ----
+
+;; Outcome of the import checks for a tensor of dtype (code bits lanes) with these pointers and arrays.
+(def- import-outcome ((ty RtDLDataType) (nd int) (data int) (shape int) (strides int) (off int) (dims (list int))
+                      (steps (list int))) -> str
+  (let ((x (make-RtDLTensor data (make-RtDLDevice 1 0) nd ty shape strides off)))
+    (match (dl-tensor-extent x dims steps)
+      ((Err e) (cat (str (AbiErr-status e)) " " (AbiErr-text e)))
+      ((Ok e) (match (dl-tensor-address x e)
+                ((Err e2) (cat (str (AbiErr-status e2)) " " (AbiErr-text e2)))
+                ((Ok a) (cat (str (DlExtent-dtype e)) " " (str (DlExtent-numel e)) " " (str a))))))))
+
+;; Every dtype code survives the trip through its DLPack type.
+(def- dtype-trips ((dt i64)) -> (list str)
+  (if (> dt 9)
+    nil
+    (cons (chk (cat "DLPack dtype " (str dt))
+            (match (dl-dtype-of dt)
+              (nil nil)
+              (d (and (= (dtype-of-dl d) dt) (= (RtDLDataType-bits d) (* 8 (dtype-bytes dt)))))))
+          (dtype-trips (+ dt 1)))))
+
+;; The DLPack types of dtypes dt to 9 as text.
+(def- dl-types ((dt i64)) -> str
+  (if (> dt 9)
+    ""
+    (cat (match (dl-dtype-of dt)
+           (nil "none")
+           (d (cat (str (RtDLDataType-code d)) ":" (str (RtDLDataType-bits d)) ":" (str (RtDLDataType-lanes d)))))
+         " " (dl-types (+ dt 1)))))
+
+;; Import refusals in C order, with their statuses.
+(def- dlpack-checks () -> (list str)
+  (let* ((f32 (make-RtDLDataType 2 32 1)) (i64-min -9223372036854775808)
+         (imp (lambda ((nd int) (data int) (strides int) (off int) (dims (list int)) (steps (list int))) -> str
+                (import-outcome f32 nd data 64 strides off dims steps))))
+    (append (dtype-trips 0) (list
+      (same "DLPack types" (dl-types -1)
+            "none 2:32:1 2:64:1 0:32:1 1:32:1 0:64:1 1:64:1 6:8:1 2:16:1 4:16:1 1:8:1 ")
+      (chk "no DLPack type for dtype 10" (null (dl-dtype-of 10)))
+      (same "dtype of vector lanes" (str (dtype-of-dl (make-RtDLDataType 2 32 4))) "-1")
+      (same "import rank 8" (imp 8 4096 0 0 (list 1 1 1 1 1 1 1 1) nil) "0 1 4096")
+      (same "import largest" (imp 2 4096 0 0 (list 9223372036854775807 1) nil) "0 9223372036854775807 4096")
+      (same "import dimension -1" (imp 1 4096 0 0 (list -1) nil)
+            "-1 ERR_INVALID_ARG negative or overflowing DLPack shape")
+      (same "import -1 before zero" (imp 2 4096 0 0 (list -1 0) nil)
+            "-1 ERR_INVALID_ARG negative or overflowing DLPack shape")
+      (chk "rank -1" (not (dl-rank-ok? (make-RtDLTensor 0 (make-RtDLDevice 1 0) -1 f32 64 0 0))))
+      (same "import short strides" (imp 2 4096 8 0 (list 2 3) (list 1))
+            "-9 ERR_UNSUPPORTED non-contiguous DLPack tensor")
+      (same "import 2x3" (imp 2 4096 0 8 (list 2 3) nil) "0 6 4104")
+      (same "import scalar" (import-outcome f32 0 4096 0 0 0 nil nil) "0 1 4096")
+      (same "import empty NULL" (imp 2 0 0 0 (list 0 3) nil) "0 0 0")
+      (same "import row-major" (imp 3 4096 8 0 (list 2 1 3) (list 3 99 1)) "0 6 4096")
+      (same "import empty strided" (imp 2 4096 8 0 (list 0 3) (list 9 9)) "0 0 4096")
+      (same "import stride INT64_MAX" (imp 2 4096 8 0 (list 1 3) (list 9223372036854775807 1)) "0 3 4096")
+      (same "import stride INT64_MIN" (imp 2 4096 8 0 (list 1 3) (list i64-min 1)) "0 3 4096")
+      (same "import empty stride limits" (imp 2 4096 8 0 (list 0 3) (list 9223372036854775807 i64-min)) "0 0 4096")
+      (same "import stride 2^63" (imp 2 4096 8 0 (list 1 3) (list 9223372036854775808 1))
+            "-1 ERR_INVALID_ARG RtDLTensor.strides element 9223372036854775808 does not fit i64")
+      (same "import stride below INT64_MIN" (imp 2 4096 8 0 (list 3 1) (list 1 -9223372036854775809))
+            "-1 ERR_INVALID_ARG RtDLTensor.strides element -9223372036854775809 does not fit i64")
+      (same "import empty stride 2^63" (imp 2 4096 8 0 (list 0 3) (list 3 9223372036854775808))
+            "-1 ERR_INVALID_ARG RtDLTensor.strides element 9223372036854775808 does not fit i64")
+      (same "import empty stride below INT64_MIN" (imp 2 4096 8 0 (list 0 3) (list -9223372036854775809 1))
+            "-1 ERR_INVALID_ARG RtDLTensor.strides element -9223372036854775809 does not fit i64")
+      (same "import ndim 9" (imp 9 4096 0 0 (list 1 1 1 1 1 1 1 1 1) nil)
+            "-1 ERR_INVALID_ARG invalid DLPack ndim or shape")
+      (same "import ndim -1" (imp -1 4096 0 0 nil nil) "-1 ERR_INVALID_ARG invalid DLPack ndim or shape")
+      (same "import NULL shape" (import-outcome f32 1 4096 0 0 0 (list 1) nil)
+            "-1 ERR_INVALID_ARG invalid DLPack ndim or shape")
+      (same "import lanes" (import-outcome (make-RtDLDataType 2 32 2) 1 4096 64 0 0 (list -1) nil)
+            "-8 ERR_BAD_DTYPE unsupported DLPack dtype")
+      (same "import i8" (import-outcome (make-RtDLDataType 0 8 1) 1 4096 64 0 0 (list 1) nil)
+            "-8 ERR_BAD_DTYPE unsupported DLPack dtype")
+      (same "import negative dim" (imp 1 4096 0 0 (list i64-min) nil)
+            "-1 ERR_INVALID_ARG negative or overflowing DLPack shape")
+      (same "import overflow before zero" (imp 3 4096 0 0 (list 4611686018427387904 2 0) nil)
+            "-1 ERR_INVALID_ARG negative or overflowing DLPack shape")
+      (same "import zero before overflow" (imp 3 4096 0 0 (list 0 4611686018427387904 2) nil) "0 0 4096")
+      (same "import strided" (imp 2 4096 8 0 (list 2 3) (list 4 1)) "-9 ERR_UNSUPPORTED non-contiguous DLPack tensor")
+      (same "import column-major" (imp 2 4096 8 0 (list 2 3) (list 1 2))
+            "-9 ERR_UNSUPPORTED non-contiguous DLPack tensor")
+      (same "import NULL data" (imp 1 0 0 8 (list 1) nil) "-1 ERR_INVALID_ARG NULL DLPack data pointer")
+      (same "import offset wraps" (imp 1 18446744073709551612 0 4 (list 1) nil)
+            "-1 ERR_INVALID_ARG DLPack byte_offset overflow")
+      (same "import high address" (imp 1 18446744073709551608 0 4 (list 1) nil) "0 1 18446744073709551612")
+      (same "import misaligned" (imp 1 4096 0 2 (list 1) nil) "-1 ERR_INVALID_ARG misaligned DLPack data pointer")))))
+
+;; n copies of x before acc.
+(def- (times a) ((n i64) (x a) (acc (list a))) -> (list a) (if (= n 0) acc (times (- n 1) x (cons x acc))))
+
+;; Plan buffers: the reason, name and index of the first bad entry.
+(def- plan-buffer-checks () -> (list str)
+  (let* ((good (make-RtDlPtrArg 4096 10 0 1))
+         (try (lambda ((a RtDlPtrArg)) -> str (outcome (check-ptr-args "input" (list good a good)))))
+         (xs (list good (make-RtDlPtrArg 18446744073709551552 7 5 0)))
+         (io (make-AbiBytes 4096 (must (abi-of-words "u64" "room" 12291 (times 12291 0 nil)))))
+         (mem (must (write-ptr-args (make-AbiBytes (top) (zero-bytes 64)) (+ (top) 8) xs "output"))))
+    (list
+      (same "plan buffer" (try good) "OK")
+      (same "plan empty NULL" (try (make-RtDlPtrArg 0 0 0 0)) "OK")
+      (same "plan 64 GiB" (try (make-RtDlPtrArg 4096 17179869184 0 0)) "OK")
+      (same "plan dtype" (try (make-RtDlPtrArg 4096 1 10 0)) "-1 ERR_INVALID_ARG bad input[1] dtype or numel")
+      (same "plan negative dtype" (try (make-RtDlPtrArg 4096 1 -1 0))
+            "-1 ERR_INVALID_ARG bad input[1] dtype or numel")
+      (same "plan negative numel" (try (make-RtDlPtrArg 4096 -1 0 0))
+            "-1 ERR_INVALID_ARG bad input[1] dtype or numel")
+      (same "plan numel -1 byte" (try (make-RtDlPtrArg 4096 -1 9 0)) "-1 ERR_INVALID_ARG bad input[1] dtype or numel")
+      (same "plan one byte too large" (try (make-RtDlPtrArg 4096 68719476737 9 0))
+            "-1 ERR_INVALID_ARG input[1] byte size overflow")
+      (same "plan too large" (try (make-RtDlPtrArg 4096 17179869185 0 0))
+            "-1 ERR_INVALID_ARG input[1] byte size overflow")
+      (same "plan NULL" (try (make-RtDlPtrArg 0 1 0 0)) "-1 ERR_INVALID_ARG NULL pointer on input[1]")
+      (same "plan misaligned" (try (make-RtDlPtrArg 4098 1 0 0)) "-1 ERR_INVALID_ARG misaligned pointer on input[1]")
+      (same "plan u8 anywhere" (try (make-RtDlPtrArg 4099 1 9 0)) "OK")
+      (same "plan range" (try (make-RtDlPtrArg 18446744073709551608 2 0 0))
+            "-1 ERR_INVALID_ARG address range overflow on input[1]")
+      (same "plan range fits" (try (make-RtDlPtrArg 18446744073709551608 1 0 0)) "OK")
+      (chk "plan array trip" (equal (must (read-ptr-args mem (+ (top) 8) 2 "output")) xs))
+      (chk "plan array neighbors" (and (equal (sub (AbiBytes-bytes mem) 0 8) (zero-bytes 8))
+                                       (equal (sub (AbiBytes-bytes mem) 56 64) (zero-bytes 8))))
+      (chk "plan array second" (equal (must (read-ptr-args mem (+ (top) 32) 1 "output")) (cdr xs)))
+      (same "plan count" (outcome (read-ptr-args mem (top) -1 "input"))
+            "-1 ERR_INVALID_ARG plan IO count out of range")
+      (same "plan count 4097" (outcome (read-ptr-args mem 0 4097 "input"))
+            "-1 ERR_INVALID_ARG plan IO count out of range")
+      (same "plan count 4096" (outcome (read-ptr-args mem 0 4096 "input"))
+            "-1 ERR_INVALID_ARG NULL inputs or outputs array")
+      (same "plan check 4096" (outcome (check-ptr-args "input" (times 4096 good nil))) "OK")
+      (same "plan check 4097" (outcome (check-ptr-args "input" (times 4097 good nil)))
+            "-1 ERR_INVALID_ARG plan IO count out of range")
+      (same "plan write 4096" (outcome (write-ptr-args io 4096 (times 4096 good nil) "input")) "OK")
+      (chk "plan trip 4096"
+           (equal (must (read-ptr-args (must (write-ptr-args io 4096 (times 4096 good nil) "input")) 4096 4096 "input"))
+                  (times 4096 good nil)))
+      (same "plan write 4097" (outcome (write-ptr-args io 4096 (times 4097 good nil) "input"))
+            "-1 ERR_INVALID_ARG plan IO count out of range")
+      (same "plan write 4097 bad entries"
+            (outcome (write-ptr-args io 0 (times 4097 (make-RtDlPtrArg 0 1 0 0) nil) "input"))
+            "-1 ERR_INVALID_ARG plan IO count out of range")
+      (same "plan write empty" (outcome (write-ptr-args io 0 nil "input")) "OK")
+      (same "plan array empty" (outcome (read-ptr-args mem 0 0 "input")) "OK")
+      (same "plan array NULL" (outcome (read-ptr-args mem 0 1 "input"))
+            "-1 ERR_INVALID_ARG NULL inputs or outputs array")
+      (same "plan write NULL" (outcome (write-ptr-args mem 0 xs "input"))
+            "-1 ERR_INVALID_ARG NULL inputs or outputs array")
+      (same "plan write bad" (outcome (write-ptr-args mem (top) (list (make-RtDlPtrArg 0 1 0 0)) "output"))
+            "-1 ERR_INVALID_ARG NULL pointer on output[0]"))))
+
+;; ---- ALDW structs ----
+
+;; The configuration of alien_ml_ffi_dw_open: all fields, both statuses and every limit.
+(def- dw-config-checks () -> (list str)
+  (let* ((inv "-1 ERR_INVALID_ARG ALDW invalid stream configuration")
+         (lim "-4 ERR_TOO_LARGE ALDW invalid stream configuration")
+         (base (edit (zero-bytes 104)
+                 (list (e8 0 4) (e8 8 3) (e8 16 2) (e8 24 1) (e8 32 5) (e8 40 1) (e8 64 2) (e8 72 9) (e8 80 9)
+                       (e8 88 120))))
+         (cfg (decode-RtFfiDwConfig base)))
+    (append
+      (run-cases "dw config" base (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiDwConfig m p)))
+        (list (c "OK" nil) (c "OK" (list (e8 48 2) (e8 56 1) (e8 64 4) (e8 96 -1)))
+              (c inv (list (e8 0 0))) (c inv (list (e8 0 4294967296))) (c inv (list (e8 8 4294967296)))
+              (c inv (list (e8 16 4294967296))) (c inv (list (e8 24 4294967296))) (c inv (list (e8 32 4294967296)))
+              (c inv (list (e8 40 4294967296))) (c inv (list (e8 48 3))) (c inv (list (e8 56 2)))
+              (c inv (list (e8 64 3))) (c inv (list (e8 64 0))) (c inv (list (e8 88 119))) (c inv (list (e8 16 0)))
+              (c inv (list (e8 24 0)))
+              (c "OK" (list (e8 16 0) (e8 72 0) (e8 24 0) (e8 80 0))) (c "OK" (list (e8 0 1) (e8 16 1)))
+              (c inv (list (e8 88 -1) (e8 48 3)))
+              (c "OK" (list (e8 88 68719476736))) (c lim (list (e8 88 68719476737))) (c lim (list (e8 88 -1)))
+              (c "OK" (list (e8 72 2147483647))) (c lim (list (e8 72 2147483648)))
+              (c "OK" (list (e8 72 8589934592) (e8 64 4))) (c lim (list (e8 72 8589934593) (e8 64 4)))
+              (c "OK" (list (e8 80 8589934592))) (c lim (list (e8 80 8589934593)))
+              (c "OK" (list (e8 0 8) (e8 8 2147483648))) (c "OK" (list (e8 0 8) (e8 40 2147483648)))
+              (c "OK" (list (e8 0 131071) (e8 16 131073))) (c lim (list (e8 0 8) (e8 16 2147483648)))
+              (c "OK" (list (e8 0 161) (e8 16 53353631) (e8 64 4)))
+              (c lim (list (e8 0 8) (e8 16 1073741824) (e8 64 4)))
+              (c "OK" (list (e8 0 161) (e8 24 53353631) (e8 32 0)))
+              (c lim (list (e8 0 8) (e8 24 1073741824) (e8 32 0)))
+              (c "OK" (list (e8 0 2) (e8 24 2147483648) (e8 32 2)))
+              (c lim (list (e8 0 1) (e8 24 2863311531) (e8 32 3) (e8 80 1)))
+              (c "OK" (list (e8 8 4294967295))) (c lim (list (e8 0 5) (e8 8 4294967295)))
+              (c "OK" (list (e8 40 4294967295))) (c lim (list (e8 0 5) (e8 40 4294967295)))
+              (c "OK" (list (e8 16 4294967295))) (c lim (list (e8 0 5) (e8 16 4294967295)))
+              (c "OK" (list (e8 0 2) (e8 16 4294967295) (e8 64 4)))
+              (c lim (list (e8 0 3) (e8 16 4294967295) (e8 64 4)))
+              (c "OK" (list (e8 0 1) (e8 24 4294967295) (e8 32 2)))
+              (c lim (list (e8 0 2) (e8 24 4294967295) (e8 32 2)))
+              (c lim (list (e8 0 3) (e8 24 4294967295) (e8 32 0)))))
+      (list
+        (same "dw rows count" (outcome (check-dw-open cfg 1 6)) inv)
+        (same "dw norm count" (outcome (check-dw-open cfg 2 3)) inv)
+        (same "dw counts" (outcome (check-dw-open cfg 2 6)) "OK")
+        (chk "dw rows" (dw-table-rows-ok? (list 1 9223372036854775807)))
+        (chk "dw rows zero" (not (dw-table-rows-ok? (list 1 0))))
+        (chk "dw rows high" (not (dw-table-rows-ok? (list 9223372036854775808))))
+        (chk "dw norm" (dw-norm-ok? (list 0 9223372036854775808 1 5183643170566569984 14407015207421345792)))
+        (chk "dw norm above FLT_MAX" (not (dw-norm-ok? (list 5183643170566569985))))
+        (chk "dw norm infinity" (not (dw-norm-ok? (list 18442240474082181120))))
+        (chk "dw norm NaN" (not (dw-norm-ok? (list 0 9221120237041090560))))))))
+
+;; The native configuration, its source and RT_DW_* statuses.
+(def- dw-native-config-checks () -> (list str)
+  (let* ((inv "-1 ERR_INVALID_ARG ALDW invalid stream configuration")
+         (lim "-4 ERR_TOO_LARGE ALDW invalid stream configuration")
+         (base (edit (zero-bytes 96)
+                 (list (e4 0 4) (e4 4 3) (e4 8 2) (e4 12 1) (e4 16 5) (e4 20 1) (e4 32 2) (e8 40 9) (e8 48 9)
+                       (e8 56 120)
+                       (e8 64 4096) (e8 80 8192) (e8 88 -4096))))
+         (cfg (decode-RtDwStreamConfig base)) (loop (decode-RtDwStreamConfig (edit base (list (e4 28 1)))))
+         (big (decode-RtDwStreamConfig (edit base (list (e8 56 -1))))))
+    (append
+      (run-cases "native config" base (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtDwStreamConfig m p)))
+        (list (c "OK" nil) (c "OK" (list (e4 24 2) (e4 28 1) (e4 32 4) (e8 56 9223372036854775807)))
+              (c "OK" (list (e4 36 -1))) (c "OK" (list (e4 0 1) (e4 8 1))) (c "OK" (list (e4 12 0) (e8 48 0)))
+              (c inv (list (e4 12 0) (e8 48 1)))
+              (c inv (list (e4 0 0))) (c inv (list (e4 24 3))) (c inv (list (e4 28 2))) (c inv (list (e4 32 3)))
+              (c inv (list (e4 32 -2))) (c inv (list (e8 64 0))) (c inv (list (e8 80 0))) (c inv (list (e8 88 0)))
+              (c "OK" (list (e8 80 0) (e8 88 0) (e4 4 0))) (c "OK" (list (e8 64 0) (e4 8 0) (e8 40 0)))
+              (c inv (list (e4 8 0))) (c inv (list (e4 12 0))) (c inv (list (e8 56 119)))
+              (c lim (list (e8 56 -1))) (c lim (list (e8 40 2147483648))) (c lim (list (e8 48 8589934593)))
+              (c lim (list (e4 0 -1) (e4 4 5)))))
+      (list
+        (chk "create" (= (dw-create-status (make-RtDwSource 1 0 0 0) cfg) (RT_DW_OK)))
+        (chk "create without read" (= (dw-create-status (make-RtDwSource 0 1 1 1) cfg) (RT_DW_INVALID)))
+        (chk "create repeat without rewind" (= (dw-create-status (make-RtDwSource 1 0 1 1) loop) (RT_DW_INVALID)))
+        (chk "create repeat" (= (dw-create-status (make-RtDwSource 1 2 0 0) loop) (RT_DW_OK)))
+        (chk "create limit" (= (dw-create-status (make-RtDwSource 1 0 0 0) big) (RT_DW_LIMIT)))))))
+
+;; Edit of column start i in a frame header.
+(def- starts ((i i64) (v int)) -> Edit (e8 (+ 64 (* 8 i)) v))
+
+;; The bytes of a valid frame header with raw columns.
+(def- header-bytes () -> str
+  (edit (zero-bytes 120)
+    (list (e4 0 1464093761) (e4 4 1) (e4 8 120) (e8 56 200) (starts 0 120) (starts 1 120) (starts 2 130)
+          (starts 3 140) (starts 4 150) (starts 5 160) (starts 6 200))))
+
+;; Cases for codec tag i mod 8 in column i / 8, where every other column is raw. The digits of a column are the tags
+;; that rt_dw_stream.h gives it: bitpack is 4 and integer-only, and columns 0, 5 and 6 are f32.
+(def- codec-cases ((i i64)) -> (list Case)
+  (if (= i 56)
+    nil
+    (let* ((col (/ i 8)) (tag (mod i 8)) (known (nth col (list "01" "014" "014" "014" "014" "01" "01"))))
+      (cons (c (if (>= (string-find known (str tag) 0) 0) "OK" "-3 ERR_FORMAT ALDW malformed frame header")
+               (list (e4 12 (fxshl tag (* 3 col)))))
+            (codec-cases (+ i 1))))))
+
+;; Codec tags: every tag in every column, all columns at once, and the flag for 32-bit offsets beside them.
+(def- codec-checks () -> (list str)
+  (let ((bad "-3 ERR_FORMAT ALDW malformed frame header")
+        (read (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtDwShardHdr m p)))))
+    (append
+      (run-cases "codec tag" (header-bytes) read (codec-cases 0))
+      (run-cases "codec tags" (header-bytes) read
+        (list (c "OK" (list (e4 12 16777216)))   ; 32-bit offsets
+              (c "OK" (list (e4 12 299593)))     ; RLE everywhere
+              (c "OK" (list (e4 12 18720)))      ; bitpack in all four integer columns
+              (c "OK" (list (e4 12 17090849)))   ; RLE floats, bitpack integers, 32-bit offsets
+              (c bad (list (e4 12 16777218)))    ; reserved tag 2 beside a valid flag
+              (c bad (list (e4 12 1198372)))     ; bitpack everywhere
+              (c bad (list (e4 12 16777220)))    ; bitpack of the dense floats
+              (c bad (list (e4 12 -1))))))))
+
+;; Frame headers: magic, version, flags and column order.
+(def- header-checks () -> (list str)
+  (let ((bad "-3 ERR_FORMAT ALDW malformed frame header"))
+    (run-cases "frame header" (header-bytes)
+      (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtDwShardHdr m p)))
+      (list (c "OK" nil) (c bad (list (e4 12 18874367))) (c bad (list (e4 12 2097152)))
+            (c bad (list (e4 12 8388608)))
+            (c bad (list (e4 12 33554432))) (c bad (list (e4 0 1464093760))) (c bad (list (e4 4 2)))
+            (c bad (list (e4 8 128))) (c bad (list (starts 0 119))) (c bad (list (starts 0 121)))
+            (c bad (list (starts 1 119)))
+            (c bad (list (starts 3 151))) (c bad (list (starts 6 159))) (c bad (list (e8 56 199)))
+            (c bad (list (starts 6 -1)))))))
+
+;; A slab at base with these column offsets and buffers. Its column addresses are 256 bytes apart.
+(def- slab-of ((base int) (offs (list int)) (args (list RtDlPtrArg))) -> RtDwGpuSlab
+  (make-RtDwGpuSlab base 1536 18446744073709551615 base (+ base 256) (+ base 512) (+ base 768) (+ base 1024)
+                    (+ base 1280) offs args 2))
+
+;; A valid slab at base with n elements in every column.
+(def- slab ((base int) (n int)) -> RtDwGpuSlab
+  (let ((arg (lambda ((i i64) (dt i64)) -> RtDlPtrArg (make-RtDlPtrArg (+ base (* 256 i)) n dt 0))))
+    (slab-of base (list 0 256 512 768 1024 1280) (list (arg 0 8) (arg 1 2) (arg 2 4) (arg 3 4) (arg 4 0) (arg 5 0)))))
+
+;; Slabs: a write checks every promise of the header, and a read for a release takes any bytes.
+(def- slab-checks () -> (list str)
+  (let* ((s (slab 9223372036854775808 7)) (b (must (encode-RtDwGpuSlab s)))
+         (bad "-1 ERR_INVALID_ARG ALDW inconsistent batch slab")
+         (put (lambda ((m AbiBytes) (p int)) -> str
+                (outcome (write-RtDwGpuSlab m p (decode-RtDwGpuSlab (mem-load m p 272)))))))
+    (append
+      (run-cases "slab" b put
+        (list (c "OK" nil) (c "OK" (list (e4 264 1) (e4 160 4))) (c "OK" (list (e8 128 0)))
+              (c bad (list (e4 264 0))) (c bad (list (e4 264 3))) (c bad (list (e8 0 9223372036854775872)))
+              (c bad (list (e8 8 1500))) (c bad (list (e8 24 0))) (c bad (list (e8 64 0))) (c bad (list (e8 72 256)))
+              (c bad (list (e8 112 0))) (c bad (list (e8 120 256))) (c bad (list (e8 240 1)))
+              (c bad (list (e8 128 -1)))
+              (c bad (list (e4 136 0))) (c bad (list (e4 160 8))) (c bad (list (e4 140 1)))
+              (c bad (list (e4 256 1)))))
+      (list
+        (same "slab release" (outcome (read-RtDwGpuSlab (make-AbiBytes 4096 (pattern 272 nil 0 "")) 4096)) "OK")
+        (same "header offsets"
+              (outcome (encode-RtDwShardHdr (make-RtDwShardHdr 0 0 0 0 0 0 0 0 0 0 0 0 0 (list 1))))
+              "-1 ERR_INVALID_ARG rt_dw_shard_hdr_t.offsets needs 7 values, got 1")
+        (same "slab short offsets" (outcome (encode-RtDwGpuSlab (slab-of 0 (list 1 2 3 4 5) (RtDwGpuSlab-args s))))
+              "-1 ERR_INVALID_ARG rt_dw_gpu_slab_t.offsets needs 6 values, got 5")
+        (same "slab short args" (outcome (encode-RtDwGpuSlab (slab-of 0 (RtDwGpuSlab-offsets s) nil)))
+              "-1 ERR_INVALID_ARG rt_dw_gpu_slab_t.args needs 6 values, got 0")))))
+
+;; Edits that move the six slices of a slab at base to offsets offs, in all three places that name them.
+(def- slices-at ((base int) (offs (list int)) (i i64)) -> (list Edit)
+  (if (null offs)
+    nil
+    (let ((p (+ base (car offs))))
+      (append (list (e8 (+ 24 (* 8 i)) p) (e8 (+ 72 (* 8 i)) (car offs)) (e8 (+ 120 (* 24 i)) p))
+              (slices-at base (cdr offs) (+ i 1))))))
+
+;; Edits that give the six slices of a slab ns elements.
+(def- counts ((ns (list int)) (i i64)) -> (list Edit)
+  (if (null ns) nil (cons (e8 (+ 128 (* 24 i)) (car ns)) (counts (cdr ns) (+ i 1)))))
+
+;; Slab slices are ordered, disjoint and inside the slab. An empty column shares its offset with the next one, which
+;; is how the runtime lays out a stream without dense values or labels.
+(def- slice-checks () -> (list str)
+  (let* ((base 9223372036854775808) (b (must (encode-RtDwGpuSlab (slab base 7))))
+         (bad "-1 ERR_INVALID_ARG ALDW inconsistent batch slab")
+         (at-offs (lambda ((o (list int))) -> (list Edit) (slices-at base o 0)))
+         (sized (lambda ((ns (list int))) -> (list Edit) (counts ns 0)))
+         (zeros (list 0 0 0 0 0 0)) (even (list 0 256 512 768 1024 1280)))
+    (run-cases "slab slices" b
+      (lambda ((m AbiBytes) (p int)) -> str (outcome (write-RtDwGpuSlab m p (decode-RtDwGpuSlab (mem-load m p 272)))))
+      (list (c "OK" (at-offs even))
+            (c bad (at-offs zeros))
+            (c bad (append (at-offs zeros) (sized zeros)))
+            (c bad (append (at-offs zeros) (sized (list 0 1 0 0 0 0))))
+            (c bad (at-offs (list 1280 1024 768 512 256 0)))
+            (c bad (append (at-offs (list 1280 1024 768 512 256 0)) (sized (list 0 1 0 0 0 0))))
+            (c bad (at-offs (list 0 512 256 768 1024 1280)))
+            (c bad (at-offs (list 0 256 256 768 1024 1280)))
+            (c bad (at-offs (list 0 256 512 768 1280 1024)))
+            (c "OK" (sized (list 128 64 32 32 64 64)))
+            (c bad (sized (list 129 64 32 32 64 64))) (c bad (sized (list 128 65 32 32 64 64)))
+            (c bad (sized (list 128 64 33 32 64 64))) (c bad (sized (list 128 64 32 33 64 64)))
+            (c bad (sized (list 128 64 32 32 65 64))) (c bad (sized (list 128 64 32 32 64 65)))
+            (c bad (cons (e4 160 4) (sized (list 128 33 32 32 64 64))))
+            (c bad (sized (list 7 7 7 7 7 9223372036854775807)))
+            (c bad (list (e8 8 1280))) (c bad (list (e8 8 0)))
+            (c bad (at-offs (list 0 256 512 768 1024 1536)))
+            (c "OK" (cons (e8 8 256) (append (at-offs (list 0 0 256 256 256 256)) (sized (list 0 1 0 0 0 0)))))
+            (c "OK" (cons (e8 8 1024) (append (at-offs (list 0 256 512 768 1024 1024)) (sized (list 7 7 7 7 0 0)))))
+            (c bad (cons (e8 8 1280) (append (at-offs (list 0 256 512 768 1024 1536)) (sized (list 7 7 7 7 7 0)))))
+            (c bad (sized (list 7 0 7 7 7 7)))
+            (c bad (cons (e8 0 0) (slices-at 0 even 0)))
+            (c "OK" (cons (e8 0 18446744073709550080) (slices-at 18446744073709550080 even 0)))
+            (c bad (cons (e8 0 18446744073709550080) (cons (e8 8 1792) (slices-at 18446744073709550080 even 0))))))))
+
+;; ---- Values that C cannot hold ----
+
+;; The f32 predicates are false outside [0, 2^32), and so are the other checks of bare numbers.
+(def- predicate-checks () -> (list str)
+  (let ((three (lambda ((u int)) -> str (str (list (f32-finite? u) (f32-nonneg? u) (f32-positive? u)))))
+        (x (lambda ((data int) (shape int) (steps int) (off int)) -> RtDLTensor
+             (make-RtDLTensor data (make-RtDLDevice 1 0) 1 (make-RtDLDataType 2 32 1) shape steps off))))
+    (list
+      (same "f32 -1" (three -1) "(nil nil nil)")
+      (same "f32 -2^31" (three -2147483648) "(nil nil nil)")
+      (same "f32 -2^32" (three -4294967296) "(nil nil nil)")
+      (same "f32 2^32" (three 4294967296) "(nil nil nil)")
+      (same "f32 2^64" (three (u64-end)) "(nil nil nil)")
+      (same "f32 zero" (three 0) "(t t nil)")
+      (same "f32 negative zero" (three 2147483648) "(t t nil)")
+      (same "f32 one" (three 1065353216) "(t t t)")
+      (same "f32 -FLT_MAX" (three 4286578687) "(t nil nil)")
+      (same "f32 -infinity" (three 4286578688) "(nil nil nil)")
+      (same "f32 last NaN" (three 4294967295) "(nil nil nil)")
+      (chk "norm -1" (not (dw-norm-ok? (list -1))))
+      (chk "norm -2^63" (not (dw-norm-ok? (list -9223372036854775808))))
+      (chk "norm 2^64" (not (dw-norm-ok? (list (u64-end)))))
+      (chk "rows -1" (not (dw-table-rows-ok? (list -1))))
+      (chk "rank shape -1" (not (dl-rank-ok? (x 4096 -1 0 0))))
+      (same "extent strides -1" (outcome (dl-tensor-extent (x 4096 64 -1 0) (list 1) (list 1)))
+            "-1 ERR_INVALID_ARG RtDLTensor.strides -1 does not fit ptr")
+      (same "extent dimension 2^63" (outcome (dl-tensor-extent (x 4096 64 0 0) (list 9223372036854775808) nil))
+            "-1 ERR_INVALID_ARG negative or overflowing DLPack shape")
+      (same "extent dimension 2^63 after zero"
+            (outcome (dl-tensor-extent
+                       (make-RtDLTensor 4096 (make-RtDLDevice 1 0) 2 (make-RtDLDataType 2 32 1) 64 0 0)
+                       (list 0 9223372036854775808) nil))
+            "-1 ERR_INVALID_ARG negative or overflowing DLPack shape")
+      (same "address data -4096" (outcome (dl-tensor-address (x -4096 64 0 8192) (make-DlExtent 0 1)))
+            "-1 ERR_INVALID_ARG RtDLTensor.data -4096 does not fit ptr")
+      (same "address offset -4" (outcome (dl-tensor-address (x 4096 64 0 -4) (make-DlExtent 0 1)))
+            "-1 ERR_INVALID_ARG RtDLTensor.byte_offset -4 does not fit u64"))))
+
+;; Smallest value of a scalar kind.
+(def- kind-low ((k str)) -> int (case k ("i32" -2147483648) ("i64" -9223372036854775808) (t 0)))
+
+;; Largest value of a scalar kind.
+(def- kind-high ((k str)) -> int
+  (case k ("i32" 2147483647) (("u32" "f32") 4294967295) ("i64" 9223372036854775807) (t 18446744073709551615)))
+
+;; n zeros with v at index i.
+(def- one-hot ((n i64) (i i64) (v int)) -> (list int)
+  (if (= n 0) nil (cons (if (= i 0) v 0) (one-hot (- n 1) (- i 1) v))))
+
+;; Checks that check refuses one below and one above the range of each field from fs on, field i of n.
+(def- misfit-loop ((s str) (fs (list AbiField)) (n i64) (i i64) (check (fn ((list int)) str))) -> (list str)
+  (if (null fs)
+    nil
+    (let* ((k (AbiField-kind (car fs))) (row (cat s "." (AbiField-name (car fs))))
+           (one (lambda ((v int)) -> str
+                  (same (cat "check of " row " " (str v)) (check (one-hot n i v))
+                        (cat "-1 ERR_INVALID_ARG " row " " (str v) " does not fit " k)))))
+      (cons (one (- (kind-low k) 1))
+            (cons (one (+ (kind-high k) 1)) (misfit-loop s (cdr fs) n (+ i 1) check))))))
+
+;; Expressions for the elements i to n of the list expression xs.
+(def- nth-forms (xs i n) (if (= i n) nil (cons (list 'nth i xs) (nth-forms xs (+ i 1) n))))
+
+;; Range checks of check-S for struct S of module cuda_ffi_abi_m with n scalar fields.
+(defmacro misfits (m q n)
+  (let* ((s (bare (str q))) (fun (lambda (verb) (sym (cat "cuda_ffi_abi_" (str m) "/" verb "-" s)))))
+    `(let ((l# (,(fun "layout"))))
+       (cons (same "field count" (str (len (AbiLayout-fields l#))) (str ,n))
+         (misfit-loop (AbiLayout-name l#) (AbiLayout-fields l#) ,n 0
+           (lambda ((v# (list int))) -> str (outcome (,(fun "check") (,(fun "make") ,@(nth-forms `v# 0 n))))))))))
+
+;; Every check-X of a struct with scalar fields refuses a value that the C field cannot hold.
+(def- misfit-checks () -> (list str)
+  (join (list (misfits tensor RtFfiTensorView 11) (misfits ops RtFfiAdamClippyOpts 9)
+              (misfits ops RtFfiAdamClippyV3Opts 11) (misfits ops RtFfiShampooOpts 7)
+              (misfits ops RtFfiSwishLnFwdDesc 17) (misfits ops RtFfiSwishLnBwdDesc 20)
+              (misfits ops RtFfiWgmmaJaggedAttnDesc 19) (misfits ops RtFfiWgmmaGroupedGemmDesc 14)
+              (misfits ops RtFfiFp8LtGemmDesc 26) (misfits dw RtFfiDwConfig 13) (misfits dw RtDwStreamConfig 16))))
+
+;; The same for structs with arrays, plan buffers and stream sources.
+(def- list-misfit-checks () -> (list str)
+  (let* ((arg (lambda ((p int) (n int) (dt int) (fl int)) -> str
+                (outcome (check-ptr-args "input" (list (make-RtDlPtrArg p n dt fl))))))
+         (hdr (lambda ((flags int) (o int)) -> str
+                (outcome (check-RtDwShardHdr
+                           (make-RtDwShardHdr 1464093761 1 120 flags 0 0 0 0 0 0 0 0 200
+                             (list 120 120 120 120 120 120 o))))))
+         (s (slab 4096 7)) (offs (RtDwGpuSlab-offsets s)) (args (RtDwGpuSlab-args s))
+         (slab2 (lambda ((base int) (os (list int)) (as (list RtDlPtrArg))) -> str
+                  (outcome (check-RtDwGpuSlab (slab-of base os as)))))
+         (cfg (decode-RtDwStreamConfig (edit (zero-bytes 96) (list (e4 0 1) (e4 32 2) (e8 56 120))))))
+    (list
+      (same "buffer address -1" (arg -1 0 0 0) "-1 ERR_INVALID_ARG RtDlPtrArg.dev_ptr -1 does not fit u64")
+      (same "buffer address 2^64" (arg (u64-end) 0 0 0)
+            "-1 ERR_INVALID_ARG RtDlPtrArg.dev_ptr 18446744073709551616 does not fit u64")
+      (same "buffer flags -1" (arg 4096 1 0 -1) "-1 ERR_INVALID_ARG RtDlPtrArg.flags -1 does not fit u32")
+      (same "buffer flags 2^32" (arg 4096 1 0 4294967296)
+            "-1 ERR_INVALID_ARG RtDlPtrArg.flags 4294967296 does not fit u32")
+      (same "header" (hdr 0 200) "OK")
+      (same "header flags -1" (hdr -1 200) "-1 ERR_INVALID_ARG rt_dw_shard_hdr_t.flags -1 does not fit u32")
+      (same "header flags 2^32" (hdr 4294967296 200)
+            "-1 ERR_INVALID_ARG rt_dw_shard_hdr_t.flags 4294967296 does not fit u32")
+      (same "header offset 2^64" (hdr 0 (u64-end))
+            "-1 ERR_INVALID_ARG rt_dw_shard_hdr_t.offsets 18446744073709551616 does not fit u64")
+      (same "slab" (slab2 4096 offs args) "OK")
+      (same "slab base -4096" (slab2 -4096 offs args)
+            "-1 ERR_INVALID_ARG rt_dw_gpu_slab_t.base -4096 does not fit u64")
+      (same "slab offset -256" (slab2 4096 (cons -256 (cdr offs)) args)
+            "-1 ERR_INVALID_ARG rt_dw_gpu_slab_t.offsets -256 does not fit u64")
+      (same "slab argument" (slab2 4096 offs (cons (make-RtDlPtrArg 4096 1 8 -1) (cdr args)))
+            "-1 ERR_INVALID_ARG RtDlPtrArg.flags -1 does not fit u32")
+      (same "source" (str (dw-create-status (make-RtDwSource 1 0 0 0) cfg)) "0")
+      (same "source read -1" (str (dw-create-status (make-RtDwSource -1 0 0 0) cfg)) "-1")
+      (same "source context 2^64" (str (dw-create-status (make-RtDwSource 1 0 0 (u64-end)) cfg)) "-1"))))
+
+;; ---- Lengths ----
+
+;; The error that f raises, or "no error".
+(def- raised ((f (fn () any))) -> str !try
+  (let ((r (xa-try f))) (if (eq (at r 0) 'err) (str (at r 1)) "no error")))
+
+;; Checks that decoding one byte too few and one too many raises, for struct S of module cuda_ffi_abi_m.
+(defmacro lengths (m q)
+  (let* ((s (bare (str q))) (fun (lambda (verb) (sym (cat "cuda_ffi_abi_" (str m) "/" verb "-" s)))))
+    `(let* ((l# (,(fun "layout"))) (n# (AbiLayout-size l#)) (name# (AbiLayout-name l#))
+            (one# (lambda ((k# i64)) -> str
+                    (raised (lambda () -> any (,(fun "decode") (zero-bytes k#)))))))
+       (list (same (cat name# " exact") (one# n#) "no error")
+             (same (cat name# " short") (one# (- n# 1))
+                   (cat "abi: " name# " needs " (str n#) " bytes, got " (str (- n# 1))))
+             (same (cat name# " long") (one# (+ n# 1))
+                   (cat "abi: " name# " needs " (str n#) " bytes, got " (str (+ n# 1))))))))
+
+;; A decoder takes exactly one struct, and a list decoder a whole number of elements.
+(def- length-checks () -> (list str) !try
+  (join (list
+    (lengths tensor RtFfiTensorView) (lengths tensor RtDLDevice) (lengths tensor RtDLDataType)
+    (lengths tensor RtDLTensor) (lengths tensor RtDLManagedTensor) (lengths tensor RtDlPtrArg)
+    (lengths tensor RtDlPlanStats) (lengths tensor RtDlPlanPatchStats) (lengths tensor RtDlPoolStats)
+    (lengths ops RtFfiAdamClippyOpts) (lengths ops RtFfiAdamClippyV3Opts) (lengths ops RtFfiShampooOpts)
+    (lengths ops RtFfiSwishLnFwdDesc) (lengths ops RtFfiSwishLnBwdDesc) (lengths ops RtFfiWgmmaJaggedAttnDesc)
+    (lengths ops RtFfiWgmmaGroupedGemmDesc) (lengths ops RtFfiFp8LtGemmDesc) (lengths dw RtFfiDwConfig)
+    (lengths dw RtFfiDwBatch) (lengths dw RtDwShardHdr) (lengths dw RtDwSource) (lengths dw RtDwStreamConfig)
+    (lengths dw RtDwGpuSlab)
+    (list
+      (same "slab without its padding" (raised (lambda () -> any (decode-RtDwGpuSlab (zero-bytes 268))))
+            "abi: rt_dw_gpu_slab_t needs 272 bytes, got 268")
+      (same "no buffers" (str (decode-ptr-args "")) "nil")
+      (same "two buffers" (str (len (decode-ptr-args (zero-bytes 48)))) "2")
+      (same "buffers of 47 bytes" (raised (lambda () -> any (decode-ptr-args (zero-bytes 47))))
+            "abi: an array of RtDlPtrArg needs a multiple of 24 bytes, got 47")
+      (same "buffers of 1 byte" (raised (lambda () -> any (decode-ptr-args "x")))
+            "abi: an array of RtDlPtrArg needs a multiple of 24 bytes, got 1")
+      (same "u64 words of 12 bytes" (raised (lambda () -> any (abi-words-of "u64" (zero-bytes 12))))
+            "abi: an array of u64 needs a multiple of 8 bytes, got 12")
+      (same "i32 words of 7 bytes" (raised (lambda () -> any (abi-words-of "i32" (zero-bytes 7))))
+            "abi: an array of i32 needs a multiple of 4 bytes, got 7")))))
+
+;; ---- Memory, NULL pointers and ranges ----
+
+;; Every reader and writer refuses NULL with the text of its C entry point, before it touches memory.
+(def- null-checks () -> (list str)
+  (let* ((m (make-AbiBytes 0 (zero-bytes 512))) (z (zero-bytes 272)) (out "-1 ERR_INVALID_ARG NULL out")
+         (mt (decode-RtDLManagedTensor (sub z 0 64))) (batch (make-RtFfiDwBatch 1 2)))
+    (list
+      (same "NULL view" (outcome (read-RtFfiTensorView m 0)) "-1 ERR_INVALID_ARG NULL view")
+      (same "NULL view write" (outcome (write-RtFfiTensorView m 0 (decode-RtFfiTensorView (sub z 0 64))))
+            "-1 ERR_INVALID_ARG NULL view")
+      (same "NULL managed tensor" (outcome (read-RtDLManagedTensor m 0)) "-1 ERR_INVALID_ARG NULL mt or out_h")
+      (same "NULL managed tensor write" (outcome (write-RtDLManagedTensor m 0 mt))
+            "-1 ERR_INVALID_ARG NULL mt or out_h")
+      (same "NULL plan stats" (outcome (read-RtDlPlanStats m 0)) out)
+      (same "NULL plan stats write" (outcome (write-RtDlPlanStats m 0 (decode-RtDlPlanStats (sub z 0 56)))) out)
+      (same "NULL patch stats" (outcome (write-RtDlPlanPatchStats m 0 (decode-RtDlPlanPatchStats (sub z 0 56)))) out)
+      (same "NULL pool stats" (outcome (write-RtDlPoolStats m 0 (decode-RtDlPoolStats (sub z 0 56)))) out)
+      (same "NULL adam" (outcome (read-RtFfiAdamClippyOpts m 0)) "-1 ERR_INVALID_ARG adam_clippy_step: NULL opts")
+      (same "NULL adam v3" (outcome (read-RtFfiAdamClippyV3Opts m 0))
+            "-1 ERR_INVALID_ARG adam_clippy_v3_step: NULL opts")
+      (same "NULL shampoo" (outcome (read-RtFfiShampooOpts m 0)) "-1 ERR_INVALID_ARG shampoo_step: NULL opts")
+      (same "NULL swish fwd" (outcome (read-RtFfiSwishLnFwdDesc m 0)) "-1 ERR_INVALID_ARG swish_ln_fwd NULL desc")
+      (same "NULL swish bwd" (outcome (read-RtFfiSwishLnBwdDesc m 0)) "-1 ERR_INVALID_ARG swish_ln_bwd NULL desc")
+      (same "NULL attention" (outcome (read-RtFfiWgmmaJaggedAttnDesc m 0))
+            "-1 ERR_INVALID_ARG wgmma_jagged_attn_fwd NULL desc")
+      (same "NULL gemm" (outcome (read-RtFfiWgmmaGroupedGemmDesc m 0))
+            "-1 ERR_INVALID_ARG wgmma_grouped_gemm NULL desc")
+      (same "NULL fp8" (outcome (read-RtFfiFp8LtGemmDesc m 0)) "-1 ERR_INVALID_ARG fp8_lt_gemm_ex NULL desc")
+      (same "NULL dw config" (outcome (read-RtFfiDwConfig m 0)) "-1 ERR_INVALID_ARG ALDW missing open argument")
+      (same "NULL dw batch" (outcome (write-RtFfiDwBatch m 0 batch))
+            "-1 ERR_INVALID_ARG ALDW expected six targets and batch output")
+      (same "NULL dw batch read" (outcome (read-RtFfiDwBatch m 0))
+            "-1 ERR_INVALID_ARG ALDW expected six targets and batch output")
+      (same "NULL patch stats read" (outcome (read-RtDlPlanPatchStats m 0)) out)
+      (same "NULL pool stats read" (outcome (read-RtDlPoolStats m 0)) out)
+      (same "NULL adam write" (outcome (write-RtFfiAdamClippyOpts m 0 (decode-RtFfiAdamClippyOpts (sub z 0 40))))
+            "-1 ERR_INVALID_ARG adam_clippy_step: NULL opts")
+      (same "NULL adam v3 write" (outcome (write-RtFfiAdamClippyV3Opts m 0
+                                                                       (decode-RtFfiAdamClippyV3Opts (sub z 0 48))))
+            "-1 ERR_INVALID_ARG adam_clippy_v3_step: NULL opts")
+      (same "NULL shampoo write" (outcome (write-RtFfiShampooOpts m 0 (decode-RtFfiShampooOpts (sub z 0 28))))
+            "-1 ERR_INVALID_ARG shampoo_step: NULL opts")
+      (same "NULL swish fwd write" (outcome (write-RtFfiSwishLnFwdDesc m 0
+                                                                       (decode-RtFfiSwishLnFwdDesc (sub z 0 120))))
+            "-1 ERR_INVALID_ARG swish_ln_fwd NULL desc")
+      (same "NULL swish bwd write" (outcome (write-RtFfiSwishLnBwdDesc m 0
+                                                                       (decode-RtFfiSwishLnBwdDesc (sub z 0 144))))
+            "-1 ERR_INVALID_ARG swish_ln_bwd NULL desc")
+      (same "NULL attention write"
+            (outcome (write-RtFfiWgmmaJaggedAttnDesc m 0 (decode-RtFfiWgmmaJaggedAttnDesc (sub z 0 128))))
+            "-1 ERR_INVALID_ARG wgmma_jagged_attn_fwd NULL desc")
+      (same "NULL gemm write"
+            (outcome (write-RtFfiWgmmaGroupedGemmDesc m 0 (decode-RtFfiWgmmaGroupedGemmDesc (sub z 0 96))))
+            "-1 ERR_INVALID_ARG wgmma_grouped_gemm NULL desc")
+      (same "NULL fp8 write" (outcome (write-RtFfiFp8LtGemmDesc m 0 (decode-RtFfiFp8LtGemmDesc (sub z 0 160))))
+            "-1 ERR_INVALID_ARG fp8_lt_gemm_ex NULL desc")
+      (same "NULL dw config write" (outcome (write-RtFfiDwConfig m 0 (decode-RtFfiDwConfig (sub z 0 104))))
+            "-1 ERR_INVALID_ARG ALDW missing open argument")
+      (same "NULL source write" (outcome (write-RtDwSource m 0 (decode-RtDwSource (sub z 0 32))))
+            "-1 ERR_INVALID_ARG ALDW NULL source")
+      (same "NULL native config write" (outcome (write-RtDwStreamConfig m 0 (decode-RtDwStreamConfig (sub z 0 96))))
+            "-1 ERR_INVALID_ARG ALDW NULL stream configuration")
+      (same "NULL header write" (outcome (write-RtDwShardHdr m 0 (decode-RtDwShardHdr (sub z 0 120))))
+            "-1 ERR_INVALID_ARG ALDW NULL frame header")
+      (same "NULL slab write" (outcome (write-RtDwGpuSlab m 0 (decode-RtDwGpuSlab z)))
+            "-1 ERR_INVALID_ARG ALDW NULL batch slab")
+      (same "NULL source" (outcome (read-RtDwSource m 0)) "-1 ERR_INVALID_ARG ALDW NULL source")
+      (same "NULL native config" (outcome (read-RtDwStreamConfig m 0))
+            "-1 ERR_INVALID_ARG ALDW NULL stream configuration")
+      (same "NULL header" (outcome (read-RtDwShardHdr m 0)) "-1 ERR_INVALID_ARG ALDW NULL frame header")
+      (same "NULL slab" (outcome (read-RtDwGpuSlab m 0)) "-1 ERR_INVALID_ARG ALDW NULL batch slab")
+      (same "NULL word" (outcome (abi-read-word m 0 "u64" "ERR_INVALID_ARG NULL out_h"))
+            "-1 ERR_INVALID_ARG NULL out_h")
+      (same "NULL word write" (outcome (abi-write-word m 0 "u64" 1 "ERR_INVALID_ARG NULL out_h"))
+            "-1 ERR_INVALID_ARG NULL out_h"))))
+
+;; Addresses outside the 64-bit space, spans that run past its end, and the last valid span.
+(def- address-checks () -> (list str)
+  (let* ((m (make-AbiBytes (top) (zero-bytes 4096))) (last (- (u64-end) 16))
+         (b (make-RtFfiDwBatch 18446744073709551615 5)))
+    (list
+      (same "address -1" (outcome (read-RtFfiDwBatch m -1))
+            "-1 ERR_INVALID_ARG 16 bytes at -1 leave the address space")
+      (same "negative address" (outcome (read-RtFfiDwBatch m -16))
+            "-1 ERR_INVALID_ARG 16 bytes at -16 leave the address space")
+      (same "address 2^64" (outcome (read-RtFfiDwBatch m (u64-end)))
+            "-1 ERR_INVALID_ARG 16 bytes at 18446744073709551616 leave the address space")
+      (same "span past the end" (outcome (write-RtFfiDwBatch m (+ last 8) b))
+            "-1 ERR_INVALID_ARG 16 bytes at 18446744073709551608 leave the address space")
+      (chk "last span" (equal (must (read-RtFfiDwBatch (must (write-RtFfiDwBatch m last b)) last)) b))
+      (same "negative count" (outcome (abi-read-words m (top) "i64" -1 "NULL"))
+            "-1 ERR_INVALID_ARG negative element count -1")
+      (same "huge count" (outcome (abi-read-words m (top) "i64" 9223372036854775807 "NULL"))
+            "-4 ERR_TOO_LARGE 73786976294838206456 bytes do not fit one transfer")
+      (same "large count" (outcome (abi-read-words m 4096 "f32" 67108865 "NULL"))
+            "-4 ERR_TOO_LARGE 268435460 bytes do not fit one transfer")
+      (same "no words at NULL" (outcome (abi-read-words m 0 "i64" 0 "NULL")) "OK")
+      (same "no words to NULL" (outcome (abi-write-words m 0 "i64" nil "NULL")) "OK")
+      (same "words at NULL" (outcome (abi-read-words m 0 "i64" 2 "NULL splits")) "-1 NULL splits"))))
+
+;; n zero bytes at address 4096.
+(def- room ((n i64)) -> AbiBytes (make-AbiBytes 4096 (zero-bytes n)))
+
+;; The structs without rules survive a write and a read in a memory of exactly their size.
+(def- exact-size-checks () -> (list str)
+  (let* ((bits (lambda ((n i64)) -> str (pattern n nil 0 "")))
+         (mt (decode-RtDLManagedTensor (bits 64))) (ps (decode-RtDlPlanStats (bits 56)))
+         (pp (decode-RtDlPlanPatchStats (bits 56))) (pl (decode-RtDlPoolStats (bits 56)))
+         (src (decode-RtDwSource (bits 32))) (b (decode-RtFfiDwBatch (bits 16))) (s (slab 4096 3)))
+    (list
+      (chk "managed tensor trip"
+           (equal (must (read-RtDLManagedTensor (must (write-RtDLManagedTensor (room 64) 4096 mt)) 4096)) mt))
+      (chk "plan stats trip" (equal (must (read-RtDlPlanStats (must (write-RtDlPlanStats (room 56) 4096 ps)) 4096))
+                                    ps))
+      (chk "patch stats trip"
+           (equal (must (read-RtDlPlanPatchStats (must (write-RtDlPlanPatchStats (room 56) 4096 pp)) 4096)) pp))
+      (chk "pool stats trip" (equal (must (read-RtDlPoolStats (must (write-RtDlPoolStats (room 56) 4096 pl)) 4096))
+                                    pl))
+      (chk "source trip" (equal (must (read-RtDwSource (must (write-RtDwSource (room 32) 4096 src)) 4096)) src))
+      (chk "batch trip" (equal (must (read-RtFfiDwBatch (must (write-RtFfiDwBatch (room 16) 4096 b)) 4096)) b))
+      (chk "slab trip" (equal (must (read-RtDwGpuSlab (must (write-RtDwGpuSlab (room 272) 4096 s)) 4096)) s)))))
+
+;; The error of a load of n bytes at p from 16 bytes at 4096, or "" when it succeeds.
+(def- load-error ((p int) (n i64)) -> str !try
+  (let ((r (xa-try (lambda () -> str (outcome (abi-load (room 16) p n "NULL"))))))
+    (str (at r 1))))
+
+;; Loads through the trait itself, without the checks of abi-load.
+(def- raw-load ((p int) (n i64)) -> str (mem-load (room 16) p n))
+
+;; The pure memory raises on an access outside its bytes, and one transfer has at most 256 MiB.
+(def- outside-checks () -> (list str) !try
+  (list
+    (same "whole memory" (load-error 4096 16) "OK")
+    (same "load -4" (load-error 4096 -4) "-1 ERR_INVALID_ARG negative byte count -4")
+    (same "load -4 inside" (load-error 4104 -4) "-1 ERR_INVALID_ARG negative byte count -4")
+    (same "load least" (load-error 4104 -1152921504606846976)
+          "-1 ERR_INVALID_ARG negative byte count -1152921504606846976")
+    (same "load NULL -4" (load-error 0 -4) "-1 NULL")
+    (same "load nothing" (load-error 4096 0) "OK")
+    (same "raw load -4" (raised (lambda () -> any (raw-load 4104 -4)))
+          "abi: access to -4 bytes at 4104 is outside the byte memory")
+    (same "store past the end" (outcome (abi-store (room 16) (- (u64-end) 4) (zero-bytes 8) "NULL"))
+          "-1 ERR_INVALID_ARG 8 bytes at 18446744073709551612 leave the address space")
+    (same "store at -1" (outcome (abi-store (room 16) -1 "x" "NULL"))
+          "-1 ERR_INVALID_ARG 1 bytes at -1 leave the address space")
+    (same "below" (load-error 4095 1) "abi: access to 1 bytes at 4095 is outside the byte memory")
+    (same "above" (load-error 4097 16) "abi: access to 16 bytes at 4097 is outside the byte memory")
+    (same "far above" (load-error 9223372036854775808 1)
+          "abi: access to 1 bytes at 9223372036854775808 is outside the byte memory")
+    (same "unknown kind" (str (at (xa-try (lambda () -> str (outcome (abi-scalar "u46" "x" 1)))) 1))
+          "abi: unknown word kind u46")
+    (same "unknown array kind" (str (at (xa-try
+                                          (lambda () -> str
+                                                  (outcome (abi-read-words (room 16) 4096 "i46" 1 "NULL")))) 1))
+          "abi: unknown word kind i46")
+    (chk "slab reads its padding"
+         (eq (at (xa-try (lambda () -> str (outcome (read-RtDwGpuSlab (room 271) 4096)))) 0) 'err))
+    (same "largest transfer" (load-error 4096 268435456)
+          "abi: access to 268435456 bytes at 4096 is outside the byte memory")
+    (same "too large a transfer" (load-error 4096 268435457)
+          "-4 ERR_TOO_LARGE 268435457 bytes do not fit one transfer")))
+
+;; Byte size of a scalar kind in C.
+(def- kind-size ((k str)) -> i64
+  (case k ("u8" 1) ("u16" 2) (("u32" "i32" "f32") 4) (t 8)))
+
+;; The scalar of kind k that b consists of. abi-words-of covers only the kinds of 4 and 8 bytes.
+(def- scalar-value ((k str) (b str)) -> int
+  (if (< (len b) 4) (bytes-u32-at (cat b (zero-bytes 4)) 0) (car (abi-words-of k b))))
+
+;; Checks a scalar kind at lo and hi, its smallest and largest value, and one past both.
+(def- range-checks ((kind str) (lo int) (hi int)) -> (list str)
+  (let* ((k (fresh kind))
+         (ok (lambda ((v int)) -> bool
+               (match (abi-scalar k "x" v)
+                 ((Err _) nil)
+                 ((Ok b) (and (= (len b) (kind-size kind)) (= (scalar-value kind b) v))))))
+         (no (lambda ((v int)) -> str (outcome (abi-scalar k "x" v)))))
+    (list (chk (cat k " lowest") (ok lo)) (chk (cat k " highest") (ok hi))
+          (same (cat k " below") (no (- lo 1)) (cat "-1 ERR_INVALID_ARG x " (str (- lo 1)) " does not fit " k))
+          (same (cat k " above") (no (+ hi 1)) (cat "-1 ERR_INVALID_ARG x " (str (+ hi 1)) " does not fit " k)))))
+
+;; No encoder wraps a value, and a refused write leaves memory as it was.
+(def- encode-range-checks () -> (list str)
+  (let* ((m (make-AbiBytes 4096 (zero-bytes 256))) (u64-max 18446744073709551615)
+         (view (lambda ((h int) (reserved int)) -> RtFfiTensorView
+                       (make-RtFfiTensorView 4096 0 h 1 4 0 4 1 0 0 reserved))))
+    (append
+      (join (list (range-checks "u8" 0 255) (range-checks "u16" 0 65535) (range-checks "u32" 0 4294967295)
+                  (range-checks "f32" 0 4294967295) (range-checks "i32" -2147483648 2147483647)
+                  (range-checks "u64" 0 u64-max) (range-checks "ptr" 0 u64-max) (range-checks "size" 0 u64-max)
+                  (range-checks "f64" 0 u64-max) (range-checks "i64" -9223372036854775808 9223372036854775807)))
+      (list
+        (same "field range" (outcome (write-RtFfiTensorView m 4096 (view (+ u64-max 1) 0)))
+              "-1 ERR_INVALID_ARG RtFfiTensorView.handle 18446744073709551616 does not fit u64")
+        (same "field rule" (outcome (write-RtFfiTensorView m 4096 (view 1 1)))
+              "-1 ERR_INVALID_ARG inconsistent tensor view")
+        (same "nested range"
+              (outcome (encode-RtDLTensor (make-RtDLTensor 1 (make-RtDLDevice 1 0) 1 (make-RtDLDataType 2 256 1) 1 0
+                                                           0)))
+              "-1 ERR_INVALID_ARG RtDLDataType.bits 256 does not fit u8")
+        (chk "view trip"
+             (equal (must (read-RtFfiTensorView (must (write-RtFfiTensorView m 4160 (view u64-max 0))) 4160))
+                    (view u64-max 0)))))))
+
+;; Word arrays keep every bit: f32 and f64 NaN payloads, infinities, subnormals, both zeros and int64 extremes.
+(def- word-checks () -> (list str)
+  (let* ((m (make-AbiBytes (top) (zero-bytes 256)))
+         (trip (lambda ((kind str) (vs (list int))) -> bool
+                 (let* ((k (fresh kind)) (m2 (must (abi-write-words m (+ (top) 8) k vs "NULL"))))
+                   (and (equal (must (abi-read-words m2 (+ (top) 8) k (len vs) "NULL")) vs)
+                        (= (len (AbiBytes-bytes m2)) 256)
+                        (equal (sub (AbiBytes-bytes m2) 0 8) (zero-bytes 8))
+                        (equal (sub (AbiBytes-bytes m2) 88 256) (zero-bytes 168))))))
+         (f64s (list 0 9223372036854775808 1 4503599627370495 4607182418800017408 9218868437227405312
+                     18442240474082181120 9218868437227405313 9221120237041090561 18446744073709551615))
+         (f32s (list 0 2147483648 1 8388607 1065353216 2139095040 4286578688 2139095041 2143289345 4294967295)))
+    (list
+      (chk "f64 words" (trip "f64" f64s)) (chk "f32 words" (trip "f32" f32s))
+      (chk "i64 words" (trip "i64" (list 0 -1 -9223372036854775808 9223372036854775807 1152921504606846976
+                                         -1152921504606846977)))
+      (chk "u64 words" (trip "u64" (list 0 1152921504606846976 4611686018427387904 18446744073709551615)))
+      (chk "i32 words" (trip "i32" (list 0 -1 -2147483648 2147483647)))
+      (chk "u32 words" (trip "u32" (list 4294967295 7)))
+      (chk "f64 value" (equal (f64->bits (bits->f64 (car (cdr f64s)))) 9223372036854775808))
+      (same "word out-parameter"
+            (str (must (abi-read-word (must (abi-write-word m (top) "i32" -12 "NULL")) (top) "i32" "NULL"))) "-12")
+      (same "word range" (outcome (abi-write-words m (top) "i32" (list 1 2147483648) "NULL"))
+            "-1 ERR_INVALID_ARG array element 2147483648 does not fit i32")
+      (same "word count" (outcome (abi-of-words "u64" "splits" 3 (list 1)))
+            "-1 ERR_INVALID_ARG splits needs 3 values, got 1"))))
+
+;; ---- Status codes ----
+
+;; Codes of the headers, in declaration order.
+(def- constant-checks () -> (list str)
+  (list
+    (same "RT_FFI codes"
+      (str (list (RT_FFI_OK) (RT_FFI_SHUTDOWN) (RT_FFI_DW_AGAIN) (RT_FFI_DW_EOF) (RT_FFI_E_INVAL) (RT_FFI_E_BUSY)
+                 (RT_FFI_E_CLOSED) (RT_FFI_E_OVERFLOW) (RT_FFI_E_RPC) (RT_FFI_E_OOM) (RT_FFI_E_STALE) (RT_FFI_E_DTYPE)
+                 (RT_FFI_E_UNSUPPORTED) (RT_FFI_E_POISONED) (RT_FFI_E_CUDA) (RT_FFI_E_INIT)))
+      "(0 1 2 3 -1 -2 -3 -4 -5 -6 -7 -8 -9 -10 -11 -12)")
+    (same "RT_DW codes"
+      (str (list (RT_DW_OK) (RT_DW_AGAIN) (RT_DW_EOF) (RT_DW_INVALID) (RT_DW_IO) (RT_DW_FORMAT) (RT_DW_LIMIT)
+                 (RT_DW_NOMEM)
+                 (RT_DW_CUDA_ERROR) (RT_DW_UNAVAILABLE) (RT_DW_BUSY) (RT_DW_STOPPED)))
+      "(0 1 2 -1 -2 -3 -4 -5 -6 -7 -8 -9)")
+    (same "dtype codes"
+      (str (list (RT_FFI_F32) (RT_FFI_F64) (RT_FFI_I32) (RT_FFI_U32) (RT_FFI_I64) (RT_FFI_U64) (RT_FFI_BOOL)
+                 (RT_FFI_F16)
+                 (RT_FFI_BF16) (RT_FFI_U8) (RT_FFI_DEVICE_CPU) (RT_FFI_DEVICE_CUDA)))
+      "(0 1 2 3 4 5 6 7 8 9 1 2)")
+    (same "dtype sizes"
+      (str (list (dtype-bytes -1) (dtype-bytes 0) (dtype-bytes 1) (dtype-bytes 2) (dtype-bytes 3) (dtype-bytes 4)
+                 (dtype-bytes 5) (dtype-bytes 6) (dtype-bytes 7) (dtype-bytes 8) (dtype-bytes 9) (dtype-bytes 10)))
+      "(0 4 8 4 4 8 8 1 2 2 1 0)")))
+
+;; A copy of s that shares no storage with a literal, as a code that arrives from C memory.
+(def- fresh ((s str)) -> str (sub (cat "[" s "]") 1 (+ 1 (len s))))
+
+;; A wire code and its status in a reply, a graph call, a quantized matmul and a collective.
+(struct Wire (code str) (rpc i64) (gpu i64) (quant i64) (dist i64))
+
+;; Compares all wire code mappers.
+(def- wire-loop ((xs (list Wire))) -> (list str)
+  (if (null xs)
+    nil
+    (let* ((x (car xs)) (w (fresh (Wire-code x))))
+      (cons (same (cat "wire code " w)
+                  (str (list (ffi-rpc-code-status w) (ffi-gpu-code-status w) (ffi-quant-code-status w)
+                             (ffi-dist-code-status nil w) (ffi-dist-code-status t w)
+                             (ffi-reply-status (cat "ERR 7 -1 " w " some text\n"))))
+                  (str (list (Wire-rpc x) (Wire-gpu x) (Wire-quant x) (Wire-dist x) -10 (Wire-rpc x))))
+            (wire-loop (cdr xs))))))
+
+;; Every wire code with a status of its own, codes without one, and near misses.
+(def- wire-checks () -> (list str)
+  (append
+    (wire-loop (list
+      (make-Wire "ERR_SESSION_POISONED" -10 -10 -10 -10) (make-Wire "ERR_STALE_HANDLE" -7 -7 -7 -7)
+      (make-Wire "ERR_OOM" -6 -6 -6 -6) (make-Wire "ERR_INVALID_ARG" -5 -1 -1 -1)
+      (make-Wire "ERR_UNSUPPORTED" -5 -9 -9 -9)
+      (make-Wire "ERR_CAPTURE" -5 -9 -9 -9) (make-Wire "ERR_CUDA" -5 -11 -11 -11) (make-Wire "ERR_DTYPE" -5 -5 -8 -8)
+      (make-Wire "ERR_BAD_DTYPE" -5 -5 -8 -8) (make-Wire "ERR_SHAPE" -5 -5 -1 -1)
+      (make-Wire "ERR_NO_CUDA" -5 -5 -5 -9)
+      (make-Wire "ERR_DIST_NCCL" -5 -5 -5 -11) (make-Wire "ERR_DIST_TIMEOUT" -5 -5 -5 -5)
+      (make-Wire "ERR_INTERNAL" -5 -5 -5 -5)
+      (make-Wire "ERR_PARSE" -5 -5 -5 -5) (make-Wire "ERR_IO" -5 -5 -5 -5) (make-Wire "ERR_TOO_LARGE" -5 -5 -5 -5)
+      (make-Wire "ERR_UNSUPPORTED_BACKEND" -5 -5 -5 -5) (make-Wire "ERR_CUDA_INIT_FAIL" -5 -5 -5 -5)
+      (make-Wire "ERR_OO" -5 -5 -5 -5) (make-Wire "ERR_OOMX" -5 -5 -5 -5) (make-Wire "err_oom" -5 -5 -5 -5)
+      (make-Wire "" -5 -5 -5 -5)))
+    (list
+      (same "reply statuses"
+        (str (list (ffi-reply-status "OK 1 5\n") (ffi-reply-status "OK ") (ffi-reply-status "OK")
+                   (ffi-reply-status "OKAY 1")
+                   (ffi-reply-status "") (ffi-reply-status "\n") (ffi-reply-status "ERR ")
+                   (ffi-reply-status "ERR 1 2")
+                   (ffi-reply-status "ERR 1 2 ERR_OOM\n") (ffi-reply-status "ERR 1  2   ERR_STALE_HANDLE  x")
+                   (ffi-reply-status "ERR 1 ERR_OOM x") (ffi-reply-status "ERR  2 ERR_OOM")))
+        "(0 0 -5 -5 -5 -5 -5 -5 -6 -7 -5 -6)")
+      (same "graph error" (outcome (Err (ffi-gpu-error nil "ERR_CAPTURE" "ERR_CUDA" "busy"))) "-9 ERR_CAPTURE busy")
+      (same "graph fallback" (outcome (Err (ffi-gpu-error nil (fresh "") "ERR_CUDA" "busy"))) "-11 ERR_CUDA busy")
+      (same "graph poisoned" (outcome (Err (ffi-gpu-error t "ERR_OOM" "ERR_CUDA" "busy")))
+            "-10 ERR_SESSION_POISONED busy")
+      (same "shampoo statuses"
+        (str (list (shampoo-status-to-ffi 0) (shampoo-status-to-ffi -1) (shampoo-status-to-ffi -2)
+                   (shampoo-status-to-ffi -3)
+                   (shampoo-status-to-ffi -4) (shampoo-status-to-ffi -5) (shampoo-status-to-ffi 1)))
+        "(0 -1 -6 -9 -11 -5 -5)")
+      (same "shampoo 0" (outcome (Err (shampoo-error 0 "op"))) "0 ")
+      (same "shampoo -1" (outcome (Err (shampoo-error -1 "op"))) "-1 ERR_INVALID_ARG op: status -1")
+      (same "shampoo -2" (outcome (Err (shampoo-error -2 "op"))) "-6 ERR_OOM op: status -2")
+      (same "shampoo -3" (outcome (Err (shampoo-error -3 "op"))) "-9 ERR_UNSUPPORTED_BACKEND op: status -3")
+      (same "shampoo -4" (outcome (Err (shampoo-error -4 "op"))) "-11 ERR_CUDA op: status -4")
+      (same "shampoo -5" (outcome (Err (shampoo-error -5 "op"))) "-5 ERR_NO_CONVERGENCE op: status -5")
+      (same "shampoo -6" (outcome (Err (shampoo-error -6 "op"))) "-5 ERR_INTERNAL op: status -6"))))
+
+;; Stream message id with RT_DW_* status rc, and what C reports for it.
+(struct Dw (id i64) (rc i64) (want str))
+
+;; Compares stream messages.
+(def- dw-loop ((xs (list Dw))) -> (list str)
+  (if (null xs)
+    nil
+    (let ((x (car xs)))
+      (cons (same (cat "stream message " (str (Dw-id x)) " " (str (Dw-rc x)))
+                  (outcome (Err (dw-message-error (Dw-id x) (Dw-rc x))))
+                  (Dw-want x))
+            (dw-loop (cdr xs))))))
+
+;; Every RT_DW_* status, every message and every batch target refusal.
+(def- dw-status-checks () -> (list str)
+  (append
+    (dw-loop (list
+      (make-Dw 0 -1 "0 ")
+      (make-Dw 1 0 "-1 ERR_INVALID_ARG ALDW missing open argument")
+      (make-Dw 2 0 "-2 ERR_BUSY ALDW session already has an open stream")
+      (make-Dw 3 0 "-4 ERR_TOO_LARGE ALDW stream IDs exhausted")
+      (make-Dw 4 0 "-9 ERR_UNSUPPORTED ALDW stream backend does not match the session")
+      (make-Dw 5 0 "-9 ERR_UNSUPPORTED ALDW Vulkan sessions are not supported")
+      (make-Dw 6 0 "-6 ERR_OOM ALDW allocating stream entry")
+      (make-Dw 7 0 "-1 ERR_INVALID_ARG ALDW expected six targets and batch output")
+      (make-Dw 8 0 "-11 ERR_CUDA ALDW copying a device batch")
+      (make-Dw 9 -6 "-11 ERR_CUDA ALDW invalid stream configuration")
+      (make-Dw 10 -2 "-5 ERR_IO ALDW opening or starting stream (status -2)")
+      (make-Dw 11 -10 "-5 ERR_IO ALDW polling a batch (status -10)")
+      (make-Dw 11 -9 "-5 ERR_IO ALDW polling a batch (status -9)")
+      (make-Dw 11 -8 "-2 ERR_BUSY ALDW polling a batch")
+      (make-Dw 11 -7 "-9 ERR_UNSUPPORTED ALDW polling a batch")
+      (make-Dw 11 -6 "-11 ERR_CUDA ALDW polling a batch")
+      (make-Dw 11 -5 "-6 ERR_OOM ALDW polling a batch")
+      (make-Dw 11 -4 "-4 ERR_TOO_LARGE ALDW polling a batch")
+      (make-Dw 11 -3 "-5 ERR_FORMAT ALDW polling a batch")
+      (make-Dw 11 -2 "-5 ERR_IO ALDW polling a batch (status -2)")
+      (make-Dw 11 -1 "-1 ERR_INVALID_ARG ALDW polling a batch")
+      (make-Dw 11 0 "0 ") (make-Dw 11 1 "2 ") (make-Dw 11 2 "3 ")
+      (make-Dw 11 3 "-5 ERR_IO ALDW polling a batch (status 3)")
+      (make-Dw 12 -6 "-11 ERR_CUDA ALDW releasing a batch")
+      (make-Dw 13 -6 "-11 ERR_CUDA ALDW releasing the last batch")
+      (make-Dw 14 -8 "-2 ERR_BUSY ALDW closing stream")
+      (make-Dw 15 0 "-7 ERR_STALE_HANDLE ALDW stream")
+      (make-Dw 16 0 "-11 ERR_CUDA ALDW cannot bind the session context")
+      (make-Dw 17 0 "-11 ERR_CUDA ALDW wrong current CUDA context")
+      (make-Dw 18 0 "-9 ERR_UNSUPPORTED ALDW requires the uncaptured session compute stream")
+      (make-Dw 19 0 "-9 ERR_UNSUPPORTED ALDW requires CUDA stream capture query and asynchronous device copies")
+      (make-Dw 20 0 "-11 ERR_CUDA ALDW could not query CUDA capture state")
+      (make-Dw 21 0 "-9 ERR_UNSUPPORTED ALDW cannot run during CUDA stream capture")))
+    (list
+      (same "stream statuses"
+        (str (list (dw-status-to-ffi (RT_DW_OK)) (dw-status-to-ffi (RT_DW_AGAIN)) (dw-status-to-ffi (RT_DW_EOF))
+                   (dw-status-to-ffi (RT_DW_INVALID)) (dw-status-to-ffi (RT_DW_IO)) (dw-status-to-ffi (RT_DW_FORMAT))
+                   (dw-status-to-ffi (RT_DW_LIMIT)) (dw-status-to-ffi (RT_DW_NOMEM))
+                   (dw-status-to-ffi (RT_DW_CUDA_ERROR))
+                   (dw-status-to-ffi (RT_DW_UNAVAILABLE)) (dw-status-to-ffi (RT_DW_BUSY))
+                   (dw-status-to-ffi (RT_DW_STOPPED))
+                   (dw-status-to-ffi 3) (dw-status-to-ffi -10)))
+        "(0 2 3 -1 -5 -5 -4 -6 -11 -9 -2 -5 -5 -5)")
+      (same "target 33" (outcome (Err (dw-target-error 33 1))) "-7 ERR_STALE_HANDLE ALDW target 1")
+      (same "target 34" (outcome (Err (dw-target-error 34 2))) "-8 ERR_BAD_DTYPE ALDW target 2")
+      (same "target 35" (outcome (Err (dw-target-error 35 3))) "-9 ERR_UNSUPPORTED ALDW target 3 storage")
+      (same "target 36" (outcome (Err (dw-target-error 36 4))) "-4 ERR_TOO_LARGE ALDW target 4 capacity")
+      (same "target 37" (outcome (Err (dw-target-error 37 5))) "-1 ERR_INVALID_ARG duplicate ALDW target 5"))))
+
+;; ---- Process memory ----
+
+;; Runs the codec on the 512 bytes at p. Guard bytes around each struct must survive.
+(def- heap-at ((p int)) -> (list str) !ffi
+  (let* ((m (make-AbiFfi)) (s (slab 4611686018427387904 9))
+         (batch (make-RtFfiDwBatch 18446744073709551615 4611686018427387904)))
+    (ffi-memset p 170 512)
+    (let* ((w1 (outcome (write-RtDwGpuSlab m (+ p 8) s)))
+           (r1 (equal (must (read-RtDwGpuSlab m (+ p 8))) s))
+           (guards (and (= (ffi-read-u8 p 7) 170) (= (ffi-read-u8 p 280) 170)))
+           (raw (list (ffi-read-u64 p 8) (ffi-read-u64 p 24) (ffi-read-i64 p (+ 8 224)) (ffi-read-i32 p (+ 8 160))
+                      (ffi-read-u8 p 276)))
+           (w2 (outcome (write-RtFfiDwBatch m (+ p 288) batch)))
+           (r2 (list (ffi-read-u64 p 288) (ffi-read-u64 p 296) (ffi-read-u8 p 304)))
+           (refused (outcome (write-RtFfiDwBatch m (+ p 320) (make-RtFfiDwBatch -1 0))))
+           (kept (ffi-read-u8 p 320))
+           (words (list 9218868437227405313 9223372036854775808 1 4607182418800017408)))
+      (ffi-write-f32 p 400 0.5)
+      (ffi-write-f64 p 408 -2.5)
+      (abi-write-words m (+ p 336) "f64" words "NULL")
+      (list
+        (same "heap slab write" w1 "OK") (chk "heap slab trip" r1) (chk "heap guards" guards)
+        (same "heap slab bytes" (str raw) "(4611686018427387904 18446744073709551615 9 2 0)")
+        (same "heap batch write" w2 "OK") (same "heap batch bytes" (str r2)
+                                                "(18446744073709551615 4611686018427387904 170)")
+        (same "heap refusal" refused "-1 ERR_INVALID_ARG RtFfiDwBatch.sequence -1 does not fit u64")
+        (same "heap untouched" (str kept) "170")
+        (chk "heap f64 words" (equal (must (abi-read-words m (+ p 336) "f64" 4 "NULL")) words))
+        (chk "heap f32 bits" (= (must (abi-read-word m (+ p 400) "f32" "NULL")) (f64->f32-bits 0.5)))
+        (chk "heap f64 bits" (= (must (abi-read-word m (+ p 408) "f64" "NULL")) (f64->bits -2.5)))
+        (same "unaligned write" (outcome (write-RtFfiDwBatch m (+ p 433) batch)) "OK")
+        (chk "unaligned trip" (equal (must (read-RtFfiDwBatch m (+ p 433))) batch))
+        (same "unaligned bytes" (str (list (ffi-read-u8 p 432) (ffi-read-u8 p 433) (ffi-read-u8 p 449)))
+              "(170 255 170)")
+        (same "heap load -4" (outcome (abi-load m p -4 "NULL")) "-1 ERR_INVALID_ARG negative byte count -4")
+        (same "heap load least" (outcome (abi-load m p -1152921504606846976 "NULL"))
+              "-1 ERR_INVALID_ARG negative byte count -1152921504606846976")
+        (same "heap load NULL -4" (outcome (abi-load m 0 -4 "NULL")) "-1 NULL")
+        (same "heap load nothing" (outcome (abi-load m p 0 "NULL")) "OK")
+        (same "heap load past the end" (outcome (abi-load m (- (u64-end) 4) 8 "NULL"))
+              "-1 ERR_INVALID_ARG 8 bytes at 18446744073709551612 leave the address space")
+        (same "heap load too large" (outcome (abi-load m p 268435457 "NULL"))
+              "-4 ERR_TOO_LARGE 268435457 bytes do not fit one transfer")
+        (same "heap store past the end" (outcome (abi-store m (- (u64-end) 4) (zero-bytes 8) "NULL"))
+              "-1 ERR_INVALID_ARG 8 bytes at 18446744073709551612 leave the address space")
+        (same "heap store at -1" (outcome (abi-store m -1 "x" "NULL"))
+              "-1 ERR_INVALID_ARG 1 bytes at -1 leave the address space")
+        (same "heap words -4" (outcome (abi-read-words m p "i64" -4 "NULL"))
+              "-1 ERR_INVALID_ARG negative element count -4")
+        (same "heap NULL" (outcome (read-RtFfiFp8LtGemmDesc m 0)) "-1 ERR_INVALID_ARG fp8_lt_gemm_ex NULL desc")))))
+
+;; Allocates the test block, runs heap-at and frees the block.
+(def- heap-checks () -> (list str) !ffi
+  (let* ((p (ffi-alloc-buf 512)) (r (heap-at p))) (ffi-free-buf p 512) r))
+
+;; ---- Main ----
+
+;; The names of failed checks.
+(def- failures ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "") (failures (cdr xs))) (t (cons (car xs) (failures (cdr xs))))))
+
+;; Prints one line per failure.
+(def- print-all ((xs (list str))) -> i64 !io (if (null xs) 0
+                                                 (progn (print (cat "FAIL " (car xs))) (print-all (cdr xs)))))
+
+;; Runs all groups and prints one result line, which says so when the C header check did not run.
+(def xa-cli-main () -> i64 (!io !ffi !try !exec !fs-ro)
+  (let* ((cc (find-cc (list "cc" "gcc" "clang")))
+         (all (join (list (heap-checks) (outside-checks) (length-checks) (header-checks-live cc) (golden-tensor-checks)
+                          (golden-ops-checks) (golden-dw-checks) (swish-fwd-checks) (swish-bwd-checks) (attn-checks)
+                          (gemm-checks) (fp8-checks) (optimizer-checks) (view-checks) (dlpack-checks)
+                          (plan-buffer-checks) (dw-config-checks) (dw-native-config-checks) (header-checks)
+                          (codec-checks) (slab-checks) (slice-checks) (predicate-checks) (misfit-checks)
+                          (list-misfit-checks) (null-checks) (address-checks) (exact-size-checks)
+                          (encode-range-checks) (word-checks) (constant-checks) (wire-checks) (dw-status-checks))))
+         (bad (failures all)))
+    (print-all bad)
+    (if (null bad)
+      (progn (print (cat (if (null cc) "PASSED-WITH-SKIPS" "PASS") " cuda_ffi_abi_test (" (str (len all)) " checks)"))
+             0)
+      (progn (print (cat "FAIL cuda_ffi_abi_test (" (str (len bad)) " of " (str (len all)) " checks)")) 1))))
