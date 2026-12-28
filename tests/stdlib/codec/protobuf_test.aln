@@ -284,7 +284,11 @@ message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid =
          ("reject 10th byte 0x7f" "ffffffffffffffffff7f" "ERR")
          ("reject truncated varint" "8080" "ERR")
          ("reject empty varint" "" "ERR")))
-      (th/ck "decode offset out of range" (err? (pb/pb-decode-varint "x" 2)))
+      (th/ck "decode offset out of range"
+        (equal (pb/pb-decode-varint "x" 2) (res/Err "protobuf: offset out of range")))
+      (th/ck "decode at end pos==len"
+        (and (equal (pb/pb-decode-varint "" 0) (res/Err "protobuf: truncated input"))
+             (equal (pb/pb-decode-varint "x" 1) (res/Err "protobuf: truncated input"))))
       (th/ck "tag 1/0" (equal (rhex (pb/pb-encode-tag 1 0)) "08"))
       (th/ck "tag max field/5" (equal (rhex (pb/pb-encode-tag 536870911 5)) "fdffffff0f"))
       (th/ck "tag field 0 rejected" (err? (pb/pb-encode-tag 0 0)))
@@ -908,7 +912,14 @@ message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid =
     (th/ck "oneof members" (and (equal (fsum s "t.All" "os") "9/1/-//0/0") (equal (fsum s "t.All" "oi64") "3/1/-//0/0")))
     (th/ck "enum lookups"
       (and (equal (pb/pb-enum-name s "t.E" -1) (res/Some "ENEG")) (equal (pb/pb-enum-name s "t.E" 9) (res/None))
-           (equal (pb/pb-enum-value s "t.E" "E1") (res/Some 1))))
+           (equal (pb/pb-enum-value s "t.E" "E1") (res/Some 1))
+           (match (pb/pb-schema-parse "syntax = \"proto3\"; enum B { Z = 0; MAX = 2147483647; MIN = -2147483648; }")
+             ((res/Ok sb)
+              (and (equal (pb/pb-enum-name sb "B" 2147483647) (res/Some "MAX"))
+                   (equal (pb/pb-enum-name sb "B" -2147483648) (res/Some "MIN"))
+                   (equal (pb/pb-enum-name sb "B" 2147483648) (res/None))
+                   (equal (pb/pb-enum-name sb "B" -2147483649) (res/None))))
+             (_ nil))))
     (th/ck "kind names" (equal (list (pb/pb-kind-name 17) (pb/pb-kind-name 11) (pb/pb-kind-name 99)) (list "sint32" "message" "unknown")))
     (th/ck "hex and octal field numbers"
       (equal (ok-let* nil ((s2 (pb/pb-schema-parse "message A { int32 a = 0x10; int32 b = 010; }")))
@@ -2054,6 +2065,35 @@ message M { bool b = 8; string s = 9; repeated uint32 pu = 12; repeated uint32 u
       (t-wire-tape-swar-cyclic pad260)
       (t-wire-tape-plan-forged pad260))))
 
+;; Pins the public type identity of the protobuf facade: data constructors work as
+;; match pattern heads, and every *-p predicate returns nil (never a type error)
+;; on a non-member such as 42, whatever the underlying shard layout.
+(def- t-type-identity ((tl th/Tally)) -> th/Tally
+  (let ((v (pb/PbInt 121)) (w (pb/WVarint (pb/pb-u64 0 7))))
+    (->> tl
+      (th/ck "data pattern heads"
+        (and (= (match v ((pb/PbInt n) n) (_ -1)) 121)
+             (equal (match w ((pb/WVarint u) (pb/pb-u64-to-udec u)) (_ "?")) "7")
+             (= (match (pb/PbStr "x") ((pb/PbStr s) (len s)) ((pb/PbInt n) n) (_ -1)) 1)))
+      (th/ck "predicates nil on 42"
+        (and (not (pb/pbval-p 42)) (not (pb/pbwire-p 42)) (not (pb/pbu64-p 42))
+             (not (pb/pbopts-p 42)) (not (pb/pbmsg-p 42)) (not (pb/pbfield-p 42))
+             (not (pb/pbfielddef-p 42)) (not (pb/pbschema-p 42))))
+      (th/ck "schema predicates true on values"
+        (match (pb/pb-schema-parse "syntax = \"proto3\"; message M { int32 a = 1; }")
+          ((res/Ok sc) (and (pb/pbschema-p sc) (not (null (pb/pb-schema-fields sc "M")))
+                            (pb/pbfielddef-p (car (pb/pb-schema-fields sc "M")))))
+          (_ nil)))
+      (th/ck "predicates true on values"
+        (and (pb/pbval-p v) (pb/pbwire-p w) (pb/pbu64-p (pb/pb-u64 1 2))
+             (pb/pbopts-p (pb/pb-default-opts))))
+      (th/ck "struct match heads native"
+        (and (= (match (pb/pb-u64 3 4) ((pb/PbU64 hi lo) (+ hi lo)) (_ -1)) 7)
+             (= (match (pb/pb-default-opts) ((pb/PbOpts b d f r g) (if (and (= b 67108864) (= d 100) (= f 500000) (not r) (not g)) 1 0)) (_ 0)) 1)))
+      (th/ck "struct printed tags native"
+        (and (equal (str (pb/pb-u64 1 2)) "#(__struct_data.protobuf/pbu64 1 2)")
+             (equal (str (pb/pb-default-opts)) "#(__struct_data.protobuf/pbopts 67108864 100 500000 nil nil)"))))))
+
 ;; Runs all protobuf unit, conformance, tape, and text-format regression suites.
 (def main () -> str
   (match (pb/pb-schema-parse (schema-text))
@@ -2087,7 +2127,8 @@ message M { bool b = 8; string s = 9; repeated uint32 pu = 12; repeated uint32 u
                   (t-tape-text-bounds)
                   (t-tape-text-forged-guards)
                   (t-proto-checked-wire)
-                  (t-wire-tape-regressions))))
+                  (t-wire-tape-regressions)
+                  (t-type-identity))))
        (if (null (th/tally-fails tl))
          (cat "ALL_TESTS_PASSED (" (str (th/tally-n tl)) " checks)")
          (error (cat "protobuf_test failed (" (str (length (th/tally-fails tl))) "/" (str (th/tally-n tl)) "):\n"

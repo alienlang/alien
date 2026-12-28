@@ -1,0 +1,93 @@
+;;; lib/data/protobuf_mods/pb_schema.aln -- Protobuf schema accessors, field resolution, and size helpers.
+;;;
+;;; Internal leaf sub-module imported by `data.protobuf`. Holds the schema-guided
+;;; lookups (field/message/enum resolution) and the encoded-size helpers that only touch
+;;; grammar types (PbFieldDef, PbMsgDef, PbSchema, PbEnumDef) and low-level wire/fast
+;;; helpers (never a PbMsg/PbVal data value, which stays in the facade).
+;;; Exact `def-` to `def` cross-shard promotions for facade use: field-at, list-c,
+;;; list-body-of, bad-val, find-msg.
+
+(module data.protobuf_mods.pb_schema
+  (export field-at list-c list-body-of bad-val find-msg
+          pb-schema-parse pb-schema-message-names pb-schema-enum-names pb-schema-fields
+          pb-enum-name pb-enum-value)
+
+  (import result :as res)
+  (import data.protobuf_wire)
+  (import data.protobuf_grammar :as pg)
+  (import data.protobuf_grammar :only (parse-raw build-schema PbMsgDef pbmsgdef-name pbmsgdef-fields
+          pbmsgdef-order pbmsgdef-index PbEnumDef pbenumdef-values pbenumdef-names
+          pbschema-msgs pbschema-enums))
+  (import data.protobuf_fast :only (dense-get))
+
+  ;; Re-exported schema types (defined in protobuf_grammar).
+  (type PbFieldDef pg/PbFieldDef)
+  (type PbSchema pg/PbSchema)
+
+  ;; Resolves small field numbers from their schema-time dense prefix.
+  (def field-at ((md PbMsgDef) (n i64)) -> (? PbFieldDef) (dense-get (pbmsgdef-fields md) (pbmsgdef-index md) n))
+
+  ;; Tag size of each element record of repeated field fd when written unpacked.
+  (def- elem-tag ((fd PbFieldDef)) -> i64
+    (tag-size (pg/pbfielddef-num fd) (if (fx= (pg/pbfielddef-kind fd) 11) 2 (kind-wire (pg/pbfielddef-kind fd)))))
+
+  ;; True when repeated field fd is written as one packed record.
+  (def- packed-field? ((fd PbFieldDef)) -> bool
+    (and (pg/pbfielddef-packed fd) (not (fx= (pg/pbfielddef-kind fd) 11))))
+
+  ;; Encoded size of repeated field fd holding n elements whose element sizes sum to b.
+  (def list-c ((fd PbFieldDef) (n i64) (b i64)) -> i64
+    (cond
+      ((fx= n 0) 0)
+      ((fx>= b 72057594037927936) 72057594037927936)
+      ((packed-field? fd) (len-c (tag-size (pg/pbfielddef-num fd) 2) b))
+      (t (sat+ b (fx* (if (fx> n 1000000000000) 1000000000000 n) (elem-tag fd))))))
+
+  ;; Inverse of list-c: the element size sum b of a repeated field with n elements and encoded size c.
+  (def list-body-of ((fd PbFieldDef) (n i64) (c i64)) -> i64
+    (cond
+      ((fx= n 0) 0)
+      ((fx>= c 72057594037927936) 72057594037927936)
+      ((packed-field? fd) (unlen (fx- c (tag-size (pg/pbfielddef-num fd) 2)) 1))
+      (t (fx- c (fx* n (elem-tag fd))))))
+
+  ;; Message definition for a type name (a leading dot is ignored), or nil.
+  (def find-msg ((schema PbSchema) (tn str)) -> (? PbMsgDef)
+    (map-get (pbschema-msgs schema) (if (and (fx> (len tn) 0) (fx= (byte tn 0) 46)) (sub tn 1 (len tn)) tn)))
+
+  ;; Error text for a value that does not fit its field.
+  (def bad-val ((md PbMsgDef) (fd PbFieldDef)) -> str
+    (cat "protobuf: invalid value for " (clip (pbmsgdef-name md)) "." (clip (pg/pbfielddef-name fd)) " ("
+         (if (fx= (pg/pbfielddef-kind fd) 11) (clip (pg/pbfielddef-type-name fd)) (kind-name (pg/pbfielddef-kind fd))) ")"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Schema: a proto3 subset of the .proto language (resolution lives in protobuf_grammar)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses proto3 schema text: package, messages (nested), enums, oneofs, maps, optional, packed and reserved.
+  (def pb-schema-parse ((text str)) -> (res/Result PbSchema str)
+    (match (parse-raw text) ((res/Err e) (res/Err e)) ((res/Ok st) (build-schema st))))
+  ;; Full names of the schema's message types, sorted.
+  (def pb-schema-message-names ((schema PbSchema)) -> (list str) (map-keys (pbschema-msgs schema)))
+  ;; Full names of the schema's enum types, sorted.
+  (def pb-schema-enum-names ((schema PbSchema)) -> (list str) (map-keys (pbschema-enums schema)))
+  ;; Field definitions of a message type in ascending field-number order (nil for an unknown type).
+  (def pb-schema-fields ((schema PbSchema) (tn str)) -> (list PbFieldDef)
+    (let ((md (find-msg schema tn))) (if (null md) nil (fields-of md (pbmsgdef-order md) nil))))
+  ;; Field definitions for the given numbers, in order.
+  (def- fields-of ((md PbMsgDef) (nums (list i64)) (acc (list PbFieldDef))) -> (list PbFieldDef)
+    (if (null nums) (reverse acc)
+      (let ((fd (field-at md (car nums)))) (fields-of md (cdr nums) (if (null fd) acc (cons fd acc))))))
+  ;; Enum definition for a type name (a leading dot is ignored), or nil.
+  (def- find-enum ((schema PbSchema) (tn str)) -> (? PbEnumDef)
+    (map-get (pbschema-enums schema) (if (and (fx> (len tn) 0) (fx= (byte tn 0) 46)) (sub tn 1 (len tn)) tn)))
+  ;; Name of enum value n (any value; non-integers and numbers outside int32 give None) of enum type tn.
+  (def (pb-enum-name a) ((schema PbSchema) (tn str) (n a)) -> (res/Option str)
+    (let ((ed (find-enum schema tn)))
+      (if (or (null ed) (not (numberp n)) (< (int n) -2147483648) (> (int n) 2147483647)) (res/None)
+        (let ((nm (map-get (pbenumdef-values ed) (int n)))) (if (null nm) (res/None) (res/Some nm))))))
+  ;; Number of enum value name of enum type tn (a leading dot is ignored), or None.
+  (def pb-enum-value ((schema PbSchema) (tn str) (name str)) -> (res/Option i64)
+    (let ((ed (find-enum schema tn)))
+      (if (null ed) (res/None)
+        (let ((v (map-get (pbenumdef-names ed) name))) (if (null v) (res/None) (res/Some v)))))))
