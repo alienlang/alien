@@ -1,7 +1,7 @@
 ;;; Wasm32 AMPK slab accounting, two-stage open protocol, synchronous open driver and RGB8 ingress.
 ;;;
-;;; Alien-S cannot call C on wasm32-none, so ampk_wasm.c performs effects and this module decides them.
-;;; tests/ml_mobile/mlm_abi_pins.aln pins every C offset used below.
+;;; This module owns the import-free C ABI and storage. ampk_wasm.c retains only linked C validator and indirect
+;;; callback effects, which wasm32-none Alien-S cannot call. tests/ml_mobile/mlm_abi_pins.aln pins every C offset.
 ;;; A verdict is 0 for success or `code | text offset << 4`. Negative values ask the adapter for an effect:
 ;;;   -1 query size, -2 read n bytes at off into buf, -3 probe one byte at off, -4 compute the budget (kind 0) or
 ;;;   begin, -5 write, -6 return the last C status, -7 validate the loaded structure.
@@ -13,8 +13,8 @@
   ;; Image model and dimension-output addresses.
   (model usize) (out_w usize) (out_h usize))
 
-(static-buf ampk_wasm_s_ctl 16384 :align 64 :export)
-(static-buf ampk_wasm_s_text 4096 :align 64 :export)
+(static-buf control 16384 :align 64)
+(static-buf messages 4096 :align 64)
 ;; The public read plan (3080 bytes), then one slab destination per request.
 (static-buf ampk_wasm_s_plan 4104 :align 8 :export)
 (static-buf cursors 1024 :align 8)
@@ -98,7 +98,7 @@
   (rgb8_header u8)
   (rgb8_payload u8))
 
-;; Each message has a stable run-time address in ampk_wasm_s_text.
+;; Each message has a stable run-time address in the messages buffer.
 (const-bytes diagnostic-text "unknown metal_profile_policy
 use ampk_wasi_open_fd or ampk_wasm_open_begin on WebAssembly
 invalid wasm32 package size
@@ -162,9 +162,25 @@ truncated RGB8 payload read
           (set! msg (- msg 1))
           (set! start (+ i 1))))
       (set! i (+ i 1)))
-    (if (= (at ampk_wasm_s_text start) 0)
-      (call-leaf move-bytes ampk_wasm_s_text start diagnostic-text start (- i start)))
+    (if (= (at messages start) 0)
+      (call-leaf move-bytes messages start diagnostic-text start (- i start)))
     (return (bit-or code (shl start 4)))))
+
+;; Decode a protocol verdict without clearing a caller's previous error on success. A nonzero verdict names a
+;; stable zero-terminated diagnostic in this module, with a four-bit status code.
+(def ampk_wasm_s_end ((e (ptr u32 mut)) (v i64)) -> i32
+  (if (= v 0) (return 0))
+  (let ((code i64 (bit-and v 15)))
+    (if (not (ptr-null? e))
+      (progn
+        (ptr-put-u32! e 0 code)
+        (ptr-put-u32! e 1 (+ (static-addr messages) (shr v 4)))))
+    (return code)))
+
+;; The control buffer has a stable address below the slab on every open, abort and close.
+(def ampk_wasm_ctl_buf ((cap (ptr u32 mut))) -> c-ptr
+  (if (not (ptr-null? cap)) (ptr-put-u32! cap 0 16384))
+  (return (static-addr control)))
 
 ;; ---- Linear memory ----
 
@@ -198,7 +214,7 @@ truncated RGB8 payload read
   (return 0))
 
 ;; Native file entry points have no Wasm implementation.
-(def ampk_wasm_s_unsupported ((o (ptr u32))) -> i64
+(def- unsupported ((o (ptr u32))) -> i64
   (let ((v i64 (call-leaf policy o)))
     (if (!= v 0) (return v))
     (return (call-leaf fail 4 (offsetof Diagnostic use_wasi)))))
@@ -394,7 +410,7 @@ truncated RGB8 payload read
   (return 0))
 
 ;; Publish the model, which starts the slab, after every request has been read in full.
-(def ampk_wasm_s_finish ((gen usize) (size u64) (out (ptr u32 mut))) -> i64
+(def- ampk_wasm_s_finish ((gen usize) (size u64) (out (ptr u32 mut))) -> i64
   (if (or (ptr-null? out) (= gen 0) (!= gen (static-get pending)))
     (return (call-leaf fail 1 (offsetof Diagnostic stale_generation))))
   (if (= (call-leaf below-slab (ptr-addr out) 4) 0)
@@ -417,19 +433,31 @@ truncated RGB8 payload read
   (return 0))
 
 ;; Only its own handle closes the open model. Its pages stay retained.
-(def ampk_wasm_s_close ((m (ptr u8))) -> i64
-  (if (= (ptr-addr m) (static-get open-model)) (static-set! open-model 0))
-  (return 0))
+(def ampk_close ((m (ptr u8))) -> void
+  (if (= (ptr-addr m) (static-get open-model)) (static-set! open-model 0)))
 
-;; Return the open vision model's ingress pointer and capacity, or zero for both.
-(def ampk_wasm_s_ingress ((slab (slice u8)) (cap (ptr u32 mut))) -> c-ptr
+;; Return the open vision model's ingress pointer and capacity, or zero for both. Do not touch slab memory when no
+;; model is open, including before the first grow. The model fields are pinned in mlm_abi_pins.aln.
+(def ampk_wasm_image_ingress ((cap (ptr u32 mut))) -> c-ptr
   (let ((n i64 0) (ptr i64 0))
     (if (!= (static-get open-model) 0)
-      (progn
-        (set! n (call-leaf get-32 slab 3508))
-        (set! ptr (call-leaf get-32 slab 3504))))
+      (let-mv ((m (ptr u32 mut)) (_z i64)) (call-leaf as-words (static-get open-model))
+        (set! n (ptr-load-u32 m 877))
+        (set! ptr (ptr-load-u32 m 876))))
     (if (not (ptr-null? cap)) (ptr-put-u32! cap 0 n))
     (return ptr)))
+
+;; Public C signatures use 32-bit status and void, while the protocol verdict remains a 64-bit packed diagnostic.
+(def ampk_wasm_open_finish ((gen u32) (size u64) (out (ptr u32 mut)) (e (ptr u32 mut))) -> i32
+  (return (call-leaf ampk_wasm_s_end e (call-leaf ampk_wasm_s_finish gen size out))))
+(def ampk_wasm_open_abort ((gen u32)) -> void (call-leaf ampk_wasm_s_abort gen))
+
+;; Native file entry points always report unsupported, but still validate the Metal policy first. They leave out
+;; untouched, just like the reader adapter; no host import is required for either entry point.
+(def ampk_open_fd ((fd i32) (o (ptr u32)) (out (ptr u32 mut)) (e (ptr u32 mut))) -> i32
+  (return (call-leaf ampk_wasm_s_end e (call-leaf unsupported o))))
+(def ampk_open_path ((path (ptr u8)) (o (ptr u32)) (out (ptr u32 mut)) (e (ptr u32 mut))) -> i32
+  (return (call-leaf ampk_open_fd -1 o out e)))
 
 ;; ---- Synchronous driver ----
 

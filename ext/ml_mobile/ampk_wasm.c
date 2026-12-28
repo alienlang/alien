@@ -1,27 +1,18 @@
-/* AMPK Wasm32 C ABI adapter (Sections 7.5, 7.6, 7.9). Cold (-Oz). ampk_wasm_s.als owns the open protocol, slab, model
- * setup, synchronous driver and error text. This file runs the C validators and caller callbacks that it asks for.
- * It also has the WASI preview1 adapter, which imports fd_filestat_get and fd_pread. A browser module must link with
- * --gc-sections and an explicit export list, not --export-all. Otherwise it keeps the adapter and both imports. */
+/* AMPK Wasm32 validator and callback boundary (Sections 7.5, 7.6, 7.9). Cold (-Oz).
+ * runtime/ampk_wasm_s.als owns the protocol, control buffer and diagnostics. Wasm32 Alien-S cannot yet
+ * call linked C validators or indirect reader callbacks. tests/ml_mobile/mlm_abi_pins.aln pins the shared ABI.
+ * The WASI preview1 adapter imports fd_filestat_get and fd_pread. Browser modules must link with
+ * --gc-sections and an explicit export list, not --export-all, to discard the adapter and both imports. */
 #include "ampk_rt_internal.h"
 #if defined(__wasm__)
-#define P(T, f, o, s) (offsetof(T, f) == (o) && sizeof(((const T *)0)->f) == (s))
-_Static_assert(sizeof(ampk_section)==32 && P(ampk_section, kind, 0u, 4u) &&
-    P(ampk_section, offset, 8u, 8u) && P(ampk_section, size, 16u, 8u) &&
-    AMPK_WASM_MAX_READS==128 && AMPK_WASM_MAX_REQ_BYTES==67108864 &&
-    sizeof(ampk_wasm_read_req)==24 && P(ampk_wasm_read_req, id, 0u, 4u) &&
-    P(ampk_wasm_read_req, stage, 4u, 4u) && P(ampk_wasm_read_req, offset, 8u, 8u) &&
-    P(ampk_wasm_read_req, length, 16u, 8u) && AMPK_WASM_STAGE_STRUCT==1 &&
-    AMPK_WASM_STAGE_GAP==2 && AMPK_WASM_STAGE_OPTIONAL==3 && AMPK_WASM_STAGE_WEIGHTS==4 && AMPK_PREFIX_BYTES==1152 &&
-    AMPK_META_PREFIX_BYTES==512 && AMPK_SLOTS==16 && P(ampk_wasm_reads, count, 0u, 4u) &&
-    P(ampk_wasm_reads, structural_count, 4u, 4u) && P(ampk_wasm_reads, reqs, 8u, 3072u) &&
-    65535ull*65536ull==4294901760ull, "ampk_open_reads ABI");
-#undef P
 AMPK_INTERNAL int64_t ampk_open_reads(const uint8_t *sec_base, int64_t sec_len, const uint8_t *lay_base,
     int64_t lay_len, uint8_t *out_base, int64_t out_len, uint8_t *dst_base, int64_t dst_len);
 typedef struct { ampk_prefix_info pi; ampk_layout lay; ampk_budget_info b; const ampk_tier *tier; } wasm_prep;
 _Static_assert(sizeof(ampk_open_opts) == 56 && sizeof(ampk_model) == 3656 && offsetof(wasm_prep, tier) == 960, "ABI");
-extern uint8_t ampk_wasm_s_ctl[16384], ampk_wasm_s_plan[4104], ampk_wasm_s_text[4096];
+extern uint8_t ampk_wasm_s_plan[4104];
+/* C reserves sparse BSS; Alien-S Wasm objects currently materialize static-buf zeros and cap them at 4 MiB. */
 static _Alignas(64) uint8_t g_stage[AMPK_WASM_STAGE_BYTES];
+uint8_t *ampk_wasm_stage(void) { return g_stage; }
 #define SLAB ((uint8_t *)(uintptr_t)ampk_wasm_initial_extent())
 #define SLAB_SPAN SLAB, (int64_t)(65535ull * 65536u - ampk_wasm_initial_extent())
 #define BYTES(p) (uint8_t *)(p), sizeof(*(p))
@@ -29,25 +20,21 @@ __attribute__((weak)) void *memcpy(void *d, const void *s, size_t n) { ampk_wasm
 __attribute__((weak)) void *memmove(void *d, const void *s, size_t n) { ampk_wasm_s_move(d, n, s, n); return d; }
 __attribute__((weak)) void *memset(void *d, int v, size_t n) { ampk_wasm_s_fill(d, n, v); return d; }
 __attribute__((weak)) int memcmp(const void *a, const void *b, size_t n) { return ampk_wasm_s_compare(a, n, b, n); }
-static int end(ampk_err *e, int64_t v) { return v ? ampk_set_err(e, v & 15, (const char *)ampk_wasm_s_text + (v >> 4)) : AMPK_OK; }
-uint8_t *ampk_wasm_stage(void) { return g_stage; }
-uint8_t *ampk_wasm_ctl_buf(uint32_t *cap) { if (cap) *cap = sizeof(ampk_wasm_s_ctl); return ampk_wasm_s_ctl; }
-uint8_t *ampk_wasm_image_ingress(uint32_t *cap) { return ampk_wasm_s_ingress(SLAB_SPAN, cap); }
 /* Size one package. begin also starts its open, and then out receives the read plan instead of the budget. */
 static int admit(int begin, const uint8_t *prefix, uint32_t n, uint64_t size, const ampk_open_opts *o, void *out,
                  uint32_t *gen, ampk_err *e) {
     wasm_prep p;
     ampk_diag d;
-    int rc = end(e, ampk_wasm_s_admit(begin, prefix, n, size, (uint32_t *)o, out, gen, (uint32_t *)e));
+    int rc = ampk_wasm_s_end(e, ampk_wasm_s_admit(begin, prefix, n, size, (uint32_t *)o, out, gen, (uint32_t *)e));
     if (rc) return rc;
     p.tier = o && o->force_tier ? ampk_find_tier(o->force_tier) : ampk_select_tier(ampk_cpu_detect());
-    rc = end(e, ampk_wasm_s_prefix(p.tier && ampk_tier_supported(p.tier, ampk_cpu_detect()),
+    rc = ampk_wasm_s_end(e, ampk_wasm_s_prefix(p.tier && ampk_tier_supported(p.tier, ampk_cpu_detect()),
                                    ampk_validate_prefix(prefix, size, 0, &p.pi, &d)));
     if (rc || (rc = ampk_compute_layout(&p.pi, o, (sizeof(ampk_model) + 63u) & ~63u, ampk_wasm_retained_bytes(),
                                         &p.lay, begin ? &p.b : out, e)) || !begin) return rc;
     int64_t planned = ampk_open_reads((uint8_t *)p.pi.sec, p.pi.count * sizeof(ampk_section), BYTES(&p.lay),
                                       ampk_wasm_s_plan, 3080, ampk_wasm_s_plan + 3080, 1024);
-    return end(e, ampk_wasm_s_begin(planned, size, prefix, n, (uint32_t *)o, BYTES(&p), SLAB_SPAN, out, 3080, gen));
+    return ampk_wasm_s_end(e, ampk_wasm_s_begin(planned, size, prefix, n, (uint32_t *)o, BYTES(&p), SLAB_SPAN, out, 3080, gen));
 }
 int ampk_wasm_budget_prefix(const uint8_t *prefix, uint32_t prefix_len, uint64_t file_size, const ampk_open_opts *o,
                             ampk_budget_info *out, ampk_err *e) {
@@ -59,22 +46,17 @@ int ampk_wasm_open_begin(const uint8_t *prefix, uint32_t prefix_len, uint64_t fi
 }
 int ampk_wasm_open_write(uint32_t generation, uint32_t request, uint32_t offset, uint32_t len, ampk_err *e) {
     int64_t v = ampk_wasm_s_write(generation, request, offset, len, g_stage, sizeof(g_stage), SLAB_SPAN);
-    if (v >= 0) return end(e, v);
+    if (v >= 0) return ampk_wasm_s_end(e, v);
     ampk_model *m = (ampk_model *)(void *)SLAB;
     uint64_t meta_end = m->pi.sec[0].offset + m->pi.sec[0].size;
     int rc = meta_end <= AMPK_PREFIX_BYTES ? AMPK_OK :
         ampk_validate_meta_tail(m->meta_sec + AMPK_META_PREFIX_BYTES, meta_end - AMPK_PREFIX_BYTES,
                                 ampk_meta32(&m->pi, AMPK_M_VOCAB), ampk_meta32(&m->pi, AMPK_M_MODEL_KIND), e);
     if (!rc) rc = ampk_validate_loaded_sections(m, SLAB + m->lay.r1_off, meta_end, e);
-    if (!rc) rc = end(e, ampk_wasm_s_bulk(SLAB_SPAN));
+    if (!rc) rc = ampk_wasm_s_end(e, ampk_wasm_s_bulk(SLAB_SPAN));
     if (!rc) rc = ampk_init_roles(m, e);
     return ampk_wasm_s_settle(generation, rc);
 }
-int ampk_wasm_open_finish(uint32_t generation, uint64_t final_length, ampk_model **out, ampk_err *e) {
-    return end(e, ampk_wasm_s_finish(generation, final_length, (uint32_t *)(void *)out));
-}
-void ampk_wasm_open_abort(uint32_t generation) { ampk_wasm_s_abort(generation); }
-void ampk_close(ampk_model *m) { ampk_wasm_s_close((uint8_t *)m); }
 /* Perform the effects of one synchronous budget, open or image load. The leaf chooses each from the last status. */
 int ampk_wasm_run(struct ampk_wasm_io *io, const ampk_reader *r, const ampk_open_opts *o, void *out, ampk_err *e,
     ampk_wasm_step_fn *step) {
@@ -87,7 +69,7 @@ int ampk_wasm_run(struct ampk_wasm_io *io, const ampk_reader *r, const ampk_open
                             io->kind ? ampk_wasm_s_plan : out, &io->gen, e); break;
         case -5: rc = ampk_wasm_open_write(io->gen, io->req, io->pos, io->n, e); break;
         case -6: return rc;
-        default: return end(e, op);
+        default: return ampk_wasm_s_end(e, op);
     }
 }
 int ampk_budget(const ampk_reader *r, const ampk_open_opts *o, ampk_budget_info *out, ampk_err *e) {
@@ -96,12 +78,6 @@ int ampk_budget(const ampk_reader *r, const ampk_open_opts *o, ampk_budget_info 
 }
 int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
     return ampk_wasm_run(&(ampk_wasm_io){.kind = 1, .buf = (size_t)g_stage}, r, o, out, e, ampk_wasm_s_step);
-}
-int ampk_open_fd(int fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
-    return (void)fd, (void)out, end(e, ampk_wasm_s_unsupported((uint32_t *)o));
-}
-int ampk_open_path(const char *path, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
-    return (void)path, ampk_open_fd(-1, o, out, e);
 }
 #define WASI(n) __attribute__((import_module("wasi_snapshot_preview1"), import_name(n))) extern
 WASI("fd_filestat_get") uint32_t wasi_fd_filestat_get(int32_t fd, uint8_t *record);
