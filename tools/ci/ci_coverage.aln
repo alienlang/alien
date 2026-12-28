@@ -41,7 +41,8 @@
     ;; For ci_required.aln.
     split-hws strip-unquoted-comment strip-grouped-amp join-mk-cont-loop find-mk-rule-colon mk-directive-line-p mk-define-start-p
     mk-conditional-depth leading-spaces find-yaml-kv-colon yaml-block-scalar-p unquote-yaml-scalar wf-st scan-workflow-yaml
-    collect-summary-result-map advance-quote-state split-shell-cmds-loop tokenize-shell-cmd shell-assign-p target-char-p st-assert st-sum)
+    collect-summary-result-map advance-quote-state split-shell-cmds-loop tokenize-shell-cmd shell-assign-p target-char-p st-assert st-sum
+    check-parts-once job-pin-errs whole-job-text)
 
   ;; ===========================================================================
   ;; Character & Token Helpers
@@ -1632,7 +1633,7 @@
     (if (fx>= k n) nil (cons (cat (str k) "/" (str n)) (shard-labels (fx+ k 1) n))))
 
   ;; Report every part in `want` that `got` does not count exactly once.
-  (def- check-parts-once ((tgt str) (want (list str)) (got (map str i64)) (errs (list str))) -> (list str)
+  (def check-parts-once ((tgt str) (want (list str)) (got (map str i64)) (errs (list str))) -> (list str)
     (if (null want)
       errs
       (let ((c (get-or got (car want) 0)))
@@ -2128,9 +2129,10 @@
           ((and (pairp (car jobs)) (equal (cdr (car (car jobs))) key)) (job-text (cdr jobs) key (cat acc (line-texts (car jobs) (strbuf-new 65536)))))
           (t (job-text (cdr jobs) key acc))))
 
-  ;; Text of the job `linux-domain-suites` of the workflow `yml`: its key line up to, not including, the next job key.
-  (def- shard-job-text ((yml str)) -> str
-    (job-text (cut-entries (number-lines (s/split-char yml 10) 1 nil) 2 nil nil) "  linux-domain-suites:" ""))
+  ;; Text of the job `jid` of the workflow `yml`: its key line up to, not including, the next job key.
+  (def whole-job-text ((yml str) (jid str)) -> str
+    (job-text (cut-entries (number-lines (s/split-char yml 10) 1 nil) 2 nil nil) (cat "  " jid ":") ""))
+  (def- shard-job-text ((yml str)) -> str (whole-job-text yml "linux-domain-suites"))
 
   ;; Text of `sb` followed by the bytes `bs`.
   (def- bytes-text ((bs (list i64)) (sb !strbuf)) -> str
@@ -2150,14 +2152,15 @@
   (def- hidden-break-p ((yml str)) -> bool
     (or (s/contains yml "\r") (s/contains yml (nel)) (s/contains yml (ls)) (s/contains yml (ps))))
 
-  ;; Check that the job `linux-domain-suites` of `yml` has one of the accepted digests `pins`.
-  (def- check-job-pin ((yml str) (pins (list str))) -> (list str)
-    (let* ((txt (shard-job-text yml)) (h (crypto/sha256-hex txt)))
-      (cond ((hidden-break-p yml) (list "the workflow has a carriage return or a Unicode line break, which could hide a key of the job linux-domain-suites"))
-            ((s/contains yml "linux-domain-suites\":") (list "the job linux-domain-suites has a second, quoted key"))
-            ((equal txt "") (list "the job linux-domain-suites is missing: it must run every shard of test-lib and test-ml-cpu"))
+  ;; Check that the job `jid` of `yml`, which runs `what`, has one of the accepted digests `pins`.
+  (def job-pin-errs ((yml str) (jid str) (what str) (pins (list str))) -> (list str)
+    (let* ((txt (whole-job-text yml jid)) (h (crypto/sha256-hex txt)))
+      (cond ((hidden-break-p yml) (list (cat "the workflow has a carriage return or a Unicode line break, which could hide a key of the job " jid)))
+            ((s/contains yml (cat jid "\":")) (list (cat "the job " jid " has a second, quoted key")))
+            ((equal txt "") (list (cat "the job " jid " is missing: it must run every shard of " what)))
             ((list-has-str-p h pins) nil)
-            (t (list (cat "the job linux-domain-suites changed: check that every shard still runs whole, then set the pin to " h))))))
+            (t (list (cat "the job " jid " changed: check that every shard still runs whole, then set the pin to " h))))))
+  (def- check-job-pin ((yml str) (pins (list str))) -> (list str) (job-pin-errs yml "linux-domain-suites" "test-lib and test-ml-cpu" pins))
 
   ;; Check the sharded suites of one workflow copy, prefixing its `path` to every error. A workflow that names the pinned job
   ;; is checked even when the Makefile has neither suite, so renaming both targets cannot switch the pin off.

@@ -2890,7 +2890,7 @@
 
   ;; True iff a foreign job-level `name:` cannot forge `Lean Provenance Ratchet & Extraction Gate` in either layout:
   ;; forbids block scalars, `provenance ratchet`, arbitrary `${{ ... }}`, and restricts `${{ matrix.shard }}` strictly
-  ;; to the 3 known sharded jobs with an exact single-key numeric `matrix.shard` block.
+  ;; to the 4 known sharded jobs with an exact single-key numeric `matrix.shard` block.
   (def- foreign-job-name-ok-p ((ln str) (v str) (job-es (list any))) -> bool
     (and (not (s/starts-with v "|")) (not (s/starts-with v ">"))
          (not (s/contains (lower v 0 nil) "provenance ratchet"))
