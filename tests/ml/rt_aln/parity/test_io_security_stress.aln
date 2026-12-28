@@ -1,0 +1,522 @@
+;;; Native CPU IO regression suite, auto-discovered by tests/ml/run_ml_tests.aln rt_aln.
+;;; All fixtures are small and private; no model files, external peers or GPU are needed.
+(import cpu.rt_iface :as rt)
+(import io.bulk_io :as bulk)
+(import io.checkpoint :as ckpt)
+(import io.dlpack :as dl)
+(import io.path_guard :as pg)
+(import io.register :as io)
+(import io.safetensors :as st)
+(import io.tokenizer_io :as tok)
+(import io.wire_codec :as wire)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c os-setenv "setenv" ((key c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c os-unsetenv "unsetenv" ((key c-str)) -> i32)
+(extern-c os-chdir "chdir" ((path c-str)) -> i32)
+(extern-c os-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+(extern-c os-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c os-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c os-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c os-shm-unlink "shm_unlink" ((name c-str)) -> i32)
+
+;; All calls use the combined production registry, including the planned executors.
+(struct Session (reg rt/VerbRegistry) (state rt/RtState) (tok tok/TokenizerIo))
+
+;; Stop the linked executable with a diagnostic when an invariant fails.
+(def- check! ((pass bool) (label str)) -> bool
+  (if pass t (error label)))
+
+;; Preserve the structured diagnostic when a positive control fails.
+(def- value! ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Count a rejection only when both its result tag and exact error code match.
+(def- refused! ((r (pair sym any)) (code str) (label str)) -> i64
+  (cond
+    ((not (eq (car r) 'err))
+     (error (cat label ": expected " code ", got success")))
+    ((and (equal (rt/rterr-code (cdr r)) code) (fx> (len (rt/rterr-msg (cdr r))) 0))
+     1)
+    (t
+     (error (cat label ": expected " code ", got " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r)))))))
+
+;; Pin the rejection site when different guards share the same wire code.
+(def- refused-because! ((r (pair sym any)) (code str) (msg str) (label str)) -> i64
+  (let ((n (refused! r code label)))
+    (check! (equal (rt/rterr-msg (cdr r)) msg) (cat label ": got " (rt/rterr-msg (cdr r))))
+    n))
+
+;; Keep the tokenizer snapshot so a successful load can feed later commands.
+(def- tokenizer-call! ((e Session) (verb str) (args (list str)))
+  -> (pair tok/TokenizerIo (pair sym any)) (!ffi !dyn !fs !fs-ro !try)
+  (let* ((state (session-state e)) (reply (rt/verb-dispatch (session-reg e) state verb args)))
+    (if (eq (car reply) 'err) (cons (session-tok e) reply)
+      (tok/run-tokenizer-io! (session-tok e) state (cdr reply)))))
+
+;; Execute rather than just inspect the plans produced by the filesystem verbs.
+(def- call! ((e Session) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn !fs !fs-ro !io !try)
+  (if (s/starts-with verb "TOK_") (cdr (tokenizer-call! e verb args))
+    (let* ((state (session-state e)) (reply (rt/verb-dispatch (session-reg e) state verb args)))
+      (cond
+        ((eq (car reply) 'err) reply)
+        ((s/starts-with verb "BULK_") (bulk/run-bulk-io! state (cdr reply)))
+        ((s/starts-with verb "CKPT_") (ckpt/run-checkpoint! state (cdr reply)))
+        (t reply)))))
+
+;; Require success before interpreting a returned handle or byte count.
+(def- ok! ((e Session) (verb str) (args (list str))) -> any (!ffi !dyn !fs !fs-ro !io !try)
+  (value! (call! e verb args) verb))
+
+;; Each row names one production verb and supplies its actual wire arguments.
+(def- reject-rows! ((e Session) (rows (list (list str))) (code str) (label str) (count i64))
+  -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (if (null rows) count
+    (let* ((row (car rows)) (verb (car row))
+           (n (refused! (call! e verb (cdr row)) code (cat label " / " verb))))
+      (reject-rows! e (cdr rows) code label (fx+ count n)))))
+
+;; Keep descriptor checks in process so a later teardown cannot conceal an earlier leak.
+(def- fd-count () -> i64 !fs-ro
+  (let ((entries (sys-readdir "/proc/self/fd")))
+    (check! (pairp entries) "cannot enumerate /proc/self/fd")
+    (length entries)))
+
+;; Walk the DLPack descriptor lease ledger without changing the state or reaping entries.
+(def- loan-count ((p int) (n i64)) -> i64 !ffi
+  (if (= p 0) n
+    (progn
+      (check! (fx< n 256) "DLPack ledger exceeds its entry cap")
+      (loan-count (ffi-read-ptr p 0) (fx+ n 1)))))
+
+;; Read the frozen RtState live-slot count (+8) and DLPack ledger head (+192).
+(def- live-counts ((e Session)) -> (pair i64 i64) !ffi
+  (let ((raw (rt/rtstate-raw (session-state e))))
+    (cons (ffi-read-i64-fx raw 8) (loan-count (ffi-read-ptr raw 192) 0))))
+
+;; Allocate the test tensor with recognizable bytes so failed writes cannot pass silently.
+(def- tensor! ((e Session) (dtype i64) (shape (list i64)) (data str)) -> str !ffi
+  (str (rt/tensorslot-handle (value! (rt/rt-tensor-alloc-from-bytes! (session-state e) dtype shape data) "allocate fixture"))))
+
+;; Fetch actual destination bytes rather than relying on a successful status.
+(def- slot-bytes ((e Session) (handle str)) -> str !ffi
+  (let ((slot (value! (rt/rt-tensor-get (session-state e) (int handle)) "get fixture tensor")))
+    (ffi-read-str (rt/tensorslot-host-ptr slot) (rt/tensorslot-nbytes slot))))
+
+;; Drop temporary outputs before taking the next resource snapshot.
+(def- free-tensor! ((e Session) (handle str)) -> any !ffi
+  (value! (rt/rt-tensor-free! (session-state e) (int handle)) "free fixture tensor"))
+
+;; Include both tokenizer inputs, all checkpoint readers, and the safetensors aliases.
+(def- file-rows ((p str) (f str) (h str)) -> (list (list str))
+  (list (list "ST_OPEN" p) (list "ST_OPEN_INDEX" p) (list "ST_SAVE_BEGIN" p)
+        (list "SAFETENSORS_OPEN" p) (list "SAFETENSORS_OPEN_INDEX" p) (list "SAFETENSORS_SAVE_BEGIN" p)
+        (list "GGUF_OPEN" p) (list "GGUF_SAVE" p "weight" f)
+        (list "NPY_INFO" p) (list "NPY_LOAD" p) (list "NPY_SAVE" p h)
+        (list "NPZ_LIST" p) (list "NPZ_LOAD" p "weight") (list "NPZ_SAVE" p "weight" h)
+        (list "CKPT_LOAD" p) (list "CKPT_VERIFY" p) (list "CKPT_MANIFEST" p) (list "CKPT_SAVE" p "1" "0" "" h)
+        (list "TOK_LOAD_TIKTOKEN" p) (list "TOK_LOAD_BPE" p "merges.txt") (list "TOK_LOAD_BPE" "vocab.json" p)
+        (list "BULK_FILE_READ" h p "0") (list "BULK_FILE_WRITE" h p "0")))
+
+;; Each path row supplies a human-readable name separate from its possibly binary path.
+(def- reject-paths! ((e Session) (cases (list (list str))) (f str) (h str) (count i64))
+  -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (if (null cases) count
+    (let* ((row (car cases)) (label (car row)) (path (nth 1 row)) (code (nth 2 row))
+           (n (reject-rows! e (file-rows path f h) code label 0)))
+      (reject-paths! e (cdr cases) f h (fx+ count n)))))
+
+;; Share path fixtures across verbs; symlinks only point at a disposable sibling test file.
+(def- path-fixtures! ((top str) (root str)) -> bool (!ffi !fs)
+  (check! (fx= (os-mkdir (cat root "/alien-ml-data") 448) 0) "mkdir reserved directory")
+  (check! (fx= (os-mkdir (cat root "/nested") 448) 0) "mkdir nested directory")
+  (write-file (cat top "/outside") "untouched")
+  (check! (fx= (os-symlink (cat top "/outside") (cat root "/link")) 0) "create leaf symlink")
+  (check! (fx= (os-symlink top (cat root "/dirlink")) 0) "create parent symlink")
+  (check! (fx= (os-mkfifo (cat root "/pipe") 384) 0) "create test FIFO")
+  (write-file (cat root "/bulk-test.bin") "reserved")
+  (write-file (cat root "/rt.sock") "reserved")
+  (write-file (cat root "/alien-ml-data/leaf") "reserved")
+  (write-file (cat root "/vocab.json") "{\"a\":0}")
+  (write-file (cat root "/merges.txt") "#version: 0.2\n")
+  t)
+
+;; Linux policy checks the destination leaf, not the write bits of its parent directory.
+(def- write-controls! ((e Session) (root str) (h str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try !exec)
+  (let* ((group (cat root "/group")) (world (cat root "/world")) (path (sh/mktemp-file "/tmp" "io-stress"))
+         (tmp (if (stringp path) path (error "allocate output directly in /tmp"))))
+    (unwind-protect
+      (progn
+        (check! (and (fx= (os-mkdir group 448) 0) (fx= (os-chmod group 504) 0)) "make 0770 parent")
+        (check! (and (fx= (os-mkdir world 448) 0) (fx= (os-chmod world 511) 0)) "make 0777 fixture")
+        (ok! e "NPY_SAVE" (list "group/own.npy" h))
+        (ok! e "NPY_SAVE" (list "world/own.npy" h))
+        (ok! e "NPY_SAVE" (list tmp h))
+        (check! (and (sys-lstat (cat group "/own.npy")) (sys-lstat (cat world "/own.npy"))
+                     (fx= (get (ok! e "NPY_INFO" (list tmp)) "nbytes") 4)) "missing permitted output")
+        (refused! (pg/path-guard-check-write world) "ERR_IO" "directory is not a replaceable leaf"))
+      (sys-unlink tmp))))
+
+;; A delayed save must validate its destination again when the writer commits.
+(def- deferred-save! ((e Session) (root str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((id (ok! e "ST_SAVE_BEGIN" (list "deferred.st"))) (path (cat root "/deferred.st"))
+         (before (fd-count)))
+    (check! (fx= (os-mkfifo path 384) 0) "replace deferred save destination with FIFO")
+    (let ((n (refused! (call! e "SAFETENSORS_SAVE_COMMIT" (list id)) "ERR_IO" "deferred save destination")))
+      (check! (and (fx= (fd-count) before) (fx= (fxand (nth 2 (sys-lstat path)) 61440) 4096))
+              "failed save leaked a descriptor or changed the FIFO")
+      n)))
+
+;; Check the configured and unconfigured paths, then ensure no protected file changed.
+(def- paths! ((e Session) (top str) (root str) (f str) (h str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try !exec)
+  (path-fixtures! top root)
+  (let* ((before (fd-count))
+         (cases (list (list "symlink leaf" "link" "ERR_IO") (list "symlink parent" "dirlink/outside" "ERR_IO")
+                      (list "FIFO" "pipe" "ERR_IO") (list "nested traversal" "nested/../vocab.json" "ERR_INVALID_ARG")
+                      (list "embedded NUL" (cat "vocab.json" (bytes-byte 0) "suffix") "ERR_INVALID_ARG")
+                      (list "reserved bulk leaf" "bulk-test.bin" "ERR_INVALID_ARG")
+                      (list "reserved socket leaf" (cat root "/rt.sock") "ERR_INVALID_ARG")
+                      (list "reserved directory" "alien-ml-data/leaf" "ERR_INVALID_ARG")))
+         (rejected (reject-paths! e cases f h 0)))
+    (check! (fx= (fd-count) before) "path rejections leaked descriptors")
+    (check! (equal (read-file (cat top "/outside")) "untouched") "symlink referent changed")
+    (check! (and (equal (read-file (cat root "/bulk-test.bin")) "reserved")
+                 (equal (read-file (cat root "/rt.sock")) "reserved")
+                 (equal (read-file (cat root "/alien-ml-data/leaf")) "reserved")) "reserved file changed")
+    (let ((writes (write-controls! e root h)) (deferred (deferred-save! e root)) (cwd (sys-getcwd)))
+      (check! (fx= (os-unsetenv "ALIEN_ML_IO_ROOT") 0) "clear session root")
+      (unwind-protect
+        (progn
+          (check! (fx= (os-chdir root) 0) "use fixture as working directory")
+          (fx+ (fx+ rejected writes) (fx+ deferred
+            (reject-rows! e (file-rows "vocab.json" f h) "ERR_INVALID_ARG" "no session root" 0))))
+        (check! (and (fx= (os-chdir cwd) 0) (fx= (os-setenv "ALIEN_ML_IO_ROOT" root 1) 0))
+                "restore working directory and session root")))))
+
+;; ZIP local records use two-byte little-endian version and extra lengths.
+(def- le16 ((n i64)) -> str
+  (sub (bytes-u32 n) 0 2))
+
+;; Use the writer's single-member archive and add a ZIP64 local size extra. The short form
+;; drops just the second size word while keeping the enclosing ZIP extents consistent.
+(def- local-zip64 ((z str) (short? bool)) -> str
+  (let* ((end (fx- (len z) 22)) (central (bytes-u32-at z (fx+ end 16)))
+         (data (fx+ 30 (bytes-u16-at z 26))) (size (bytes-u64 (bytes-u32-at z 22)))
+         (extra (cat (le16 1) (le16 16) size (if short? "" size))))
+    (cat (sub z 0 4) (le16 45) (sub z 6 18) (bytes-u32 4294967295) (bytes-u32 4294967295)
+         (sub z 26 28) (le16 (len extra)) (sub z 30 data) extra
+         (sub z data (fx+ end 16)) (bytes-u32 (fx+ central (len extra))) (sub z (fx+ end 20) (len z)))))
+
+;; Frame a small safetensors header independently of the writer's shape checks.
+(def- st-image ((header str) (data str)) -> str
+  (cat (bytes-u64 (len header)) header data))
+
+;; Derive tiny on-disk fixtures from the production writers, then remove bytes or alter signatures.
+(def- format-fixtures! ((e Session) (root str) (f str) (h str)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (let ((id (ok! e "ST_SAVE_BEGIN" (list "good.st"))))
+    (ok! e "ST_SAVE_ADD" (list id "weight" f))
+    (ok! e "ST_SAVE_COMMIT" (list id)))
+  (ok! e "GGUF_SAVE" (list "good.gguf" "weight" f))
+  (ok! e "NPY_SAVE" (list "good.npy" h))
+  (ok! e "NPZ_SAVE" (list "good.npz" "weight" h))
+  (ok! e "CKPT_SAVE" (list "good.ckpt" "1" "0" "" h))
+  (let ((g (read-file (cat root "/good.gguf"))) (c (read-file (cat root "/good.ckpt"))))
+    (write-file (cat root "/bad-magic.gguf") (cat "NOPE" (sub g 4 (len g))))
+    (write-file (cat root "/bad-version.gguf") (cat (sub g 0 4) (bytes-u32 99) (sub g 8 (len g))))
+    (write-file (cat root "/bad.ckpt") (cat (sub c 0 (fx- (len c) 1)) "!")))
+  (write-file (cat root "/short.st") (sub (read-file (cat root "/good.st")) 0 9))
+  (write-file (cat root "/negative-length.st") (cat (s/repeat (bytes-byte 255) 8) "{}"))
+  (write-file (cat root "/large-shape.st")
+    (st-image "{\"x\":{\"dtype\":\"F32\",\"shape\":[4611686018427387904],\"data_offsets\":[0,4]}}" "data"))
+  (write-file (cat root "/overlap.st")
+    (st-image (cat "{\"x\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},"
+                   "\"y\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[1,3]}}") "abc"))
+  ;; The index prefix has a real shard and tensor; only the trailing text makes it invalid.
+  (write-file (cat root "/bad-index.json") "{\"weight_map\":{\"weight\":\"good.st\"}} trailing")
+  ;; A NaN in the first whole group safely stops quantization if the modulo guard is removed.
+  (write-file (cat root "/partial-group.st")
+    (st-image "{\"weight\":{\"dtype\":\"F32\",\"shape\":[1,34],\"data_offsets\":[0,136]}}"
+      (cat (bytes-u32 2143289344) (s/repeat (bytes-byte 0) 132))))
+  (write-file (cat root "/short.npy") (sub (read-file (cat root "/good.npy")) 0 8))
+  (let ((z (read-file (cat root "/good.npz"))))
+    (write-file (cat root "/short.npz") (sub z 0 (fx- (len z) 1)))
+    (write-file (cat root "/wide.npz") (local-zip64 z nil))
+    (write-file (cat root "/short-wide.npz") (local-zip64 z t))
+    (check! (equal (ok! e "NPZ_LIST" (list "wide.npz")) (list "weight")) "valid ZIP64 control"))
+  (write-file (cat root "/good.ranks") "YQ== 9\n")
+  (write-file (cat root "/bad.ranks") "@Q== 0\n")
+  (write-file (cat root "/bad-vocab.json") "{\"a\":0,}")
+  (write-file (cat root "/short.bin") "x")
+  (write-file (cat root "/empty.bin") "")
+  t)
+
+;; Exercise the checkpoint reader and verifier on the same image that seeded the CRC fault.
+(def- checkpoint-control! ((e Session)) -> any (!ffi !dyn !fs !fs-ro !io !try)
+  (check! (eq (ok! e "CKPT_VERIFY" (list "good.ckpt")) t) "verify valid checkpoint")
+  (let* ((loaded (ok! e "CKPT_LOAD" (list "good.ckpt"))) (handles (get loaded "handles")))
+    (check! (and (fx= (length handles) 1) (fx= (get loaded "step") 1)) "restored checkpoint metadata")
+    (let ((h (str (car handles))))
+      (check! (equal (slot-bytes e h) "keep") "restored checkpoint bytes")
+      (free-tensor! e h))))
+
+;; Load a ranked vocabulary, carry its new session snapshot, then round-trip a token.
+(def- tokenizer-control! ((e Session)) -> any (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((r (tokenizer-call! e "TOK_LOAD_TIKTOKEN" (list "good.ranks")))
+         (id (str (value! (cdr r) "TOK_LOAD_TIKTOKEN")))
+         (live (make-session (session-reg e) (session-state e) (car r)))
+         (encoded (ok! live "TOK_ENCODE" (list id "i32" "a"))) (h (str (get encoded "handle"))))
+    (check! (and (fx= (get encoded "count") 1) (equal (slot-bytes live h) (bytes-u32 9))) "encoded ranked token")
+    (check! (equal (ok! live "TOK_DECODE" (list id h)) "a") "decoded ranked token")
+    (ok! live "TOK_CLOSE" (list id))
+    (free-tensor! live h)))
+
+;; Check both the file image and the bytes read into a different destination.
+(def- bulk-control! ((e Session) (h str) (root str)) -> any (!ffi !dyn !fs !fs-ro !io !try)
+  (let ((dst (tensor! e (rt/DT-U8) (list 4) "dest")) (file "roundtrip.bin"))
+    (check! (fx= (ok! e "BULK_FILE_WRITE" (list h file "0")) 4) "bulk write byte count")
+    (check! (equal (read-file (cat root "/" file)) "keep") "bulk file bytes")
+    (check! (fx= (ok! e "BULK_FILE_READ" (list dst file "0")) 4) "bulk read byte count")
+    (check! (equal (slot-bytes e dst) "keep") "bulk read destination bytes")
+    (free-tensor! e dst)))
+
+;; Run failed parses on the same state; exact diagnostics distinguish syntax from later validation.
+(def- parse-round! ((e Session) (h str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (->>
+    (+ (refused-because! (call! e "SAFETENSORS_OPEN_INDEX" (list "bad-index.json"))
+         "ERR_INVALID_ARG" "index is not strict RFC 8259 JSON" "safetensors index syntax")
+       (refused-because! (call! e "TOK_LOAD_TIKTOKEN" (list "bad.ranks"))
+         "ERR_TOKENIZER_FORMAT" "invalid tiktoken base64" "tokenizer base64 syntax")
+       (refused-because! (call! e "TOK_LOAD_BPE" (list "bad-vocab.json" "merges.txt"))
+         "ERR_TOKENIZER_FORMAT" "expected a nonempty GPT-2 vocab JSON object within limits" "tokenizer vocab syntax"))
+    (reject-rows! e (list (list "ST_OPEN" "short.st") (list "ST_OPEN" "negative-length.st")
+                         (list "ST_OPEN" "large-shape.st") (list "ST_OPEN" "overlap.st"))
+                 "ERR_INVALID_ARG" "safetensors format")
+    (reject-rows! e
+      (list (list "GGUF_OPEN" "bad-magic.gguf") (list "GGUF_OPEN" "bad-version.gguf"))
+      "ERR_GGUF_FORMAT"
+      "GGUF signature")
+    (reject-rows! e
+      (list (list "NPY_INFO" "short.npy") (list "NPY_LOAD" "short.npy")
+           (list "NPZ_LIST" "short.npz") (list "NPZ_LOAD" "short.npz" "weight")
+           (list "NPZ_LIST" "short-wide.npz") (list "NPZ_LOAD" "short-wide.npz" "weight"))
+      "ERR_FORMAT"
+      "truncated NumPy file")
+    (reject-rows! e
+      (list (list "CKPT_VERIFY" "bad.ckpt") (list "CKPT_LOAD" "bad.ckpt"))
+      "ERR_CHECKSUM"
+      "checkpoint payload")
+    (reject-rows! e
+      (list (list "BULK_FILE_READ" h "short.bin" "0") (list "BULK_FILE_READ" h "empty.bin" "0"))
+      "ERR_IO"
+      "short bulk transfer")))
+
+;; Inspect resources before teardown can conceal a leak from an unsuccessful parse.
+(def- checked-parse-round! ((e Session) (h str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((fds (fd-count)) (live (live-counts e)) (n (parse-round! e h)))
+    (check! (fx= (fd-count) fds) "parser rejection leaked a descriptor")
+    (check! (equal (live-counts e) live) "parser rejection changed live slot or DLPack lease count")
+    (check! (equal (slot-bytes e h) "keep") "short bulk transfer changed its destination")
+    n))
+
+;; Repeat enough times to exceed the safetensors open-file cap if failures consume slots.
+(def- parse-loop! ((e Session) (h str) (left i64) (count i64)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (if (fx= left 0) count
+    (parse-loop! e h (fx- left 1) (fx+ count (checked-parse-round! e h)))))
+
+;; Allocate distinct exact-size outputs so destination validation cannot mask the geometry guards.
+(def- w4! ((e Session)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((full "ST_LOAD_QUANT_W4") (slice "SAFETENSORS_LOAD_QUANT_W4_SLICE")
+         (f (car (s/split-ws (ok! e "ST_OPEN" (list "good.st")))))
+         (partial (car (s/split-ws (ok! e "ST_OPEN" (list "partial-group.st")))))
+         (p (tensor! e (rt/DT-U32) (list 256) (s/repeat "p" 1024)))
+         (c (tensor! e (rt/DT-U8) (list 16) (s/repeat "c" 16)))
+         (w (tensor! e (rt/DT-U8) (list 17) (s/repeat "w" 17)))
+         (s1 (tensor! e (rt/DT-F32) (list 1) "scal"))
+         (s2 (tensor! e (rt/DT-F32) (list 2) "scales!!"))
+         ;; 16 divides K=32, so only the group whitelist should reject it.
+         (group (refused-because! (call! e full (list f p s2 c "16" "weight")) "ERR_INVALID_ARG"
+                   "invalid group or tensor count for SAFETENSORS_LOAD_QUANT_W4" "W4 group guard"))
+         ;; The requested width fits a group, but its last column falls outside the source.
+         (window (refused-because! (call! e slice (list f c s1 "32" "0" "1" "1" "32" "weight")) "ERR_INVALID_ARG"
+                    "invalid W4 slice geometry" "W4 window guard"))
+         ;; The window fits the source and the output sizes, but K=34 leaves a partial group.
+         (modulo (refused-because! (call! e slice (list partial w s1 "32" "0" "1" "0" "34" "weight")) "ERR_INVALID_ARG"
+                    "invalid W4 slice geometry" "W4 modulo guard")))
+    (check! (and (equal (slot-bytes e p) (s/repeat "p" 1024)) (equal (slot-bytes e c) (s/repeat "c" 16))
+                 (equal (slot-bytes e w) (s/repeat "w" 17)) (equal (slot-bytes e s1) "scal")
+                 (equal (slot-bytes e s2) "scales!!")) "failed W4 load touched a destination")
+    (ok! e full (list f p s1 c "32" "weight"))
+    (let* ((zero (bytes-byte 0))
+           (lane (cat (bytes-u32 2290649224) (s/repeat zero 12)))
+           (expected (cat (s/repeat lane 4) (s/repeat zero 960))))
+      (check! (and (equal (slot-bytes e p) expected) (equal (slot-bytes e c) (s/repeat (bytes-byte 136) 16))
+                   (equal (slot-bytes e s1) (bytes-u32 0))) "valid W4 packed codes, raw codes and scale"))
+    (ok! e "ST_CLOSE" (list partial))
+    (ok! e "ST_CLOSE" (list f))
+    (free-tensor! e s2)
+    (free-tensor! e s1)
+    (free-tensor! e w)
+    (free-tensor! e c)
+    (free-tensor! e p)
+    (fx+ group (fx+ window modulo))))
+
+;; Use 33 elements so even an unchecked block division would demand the full 18-byte payload.
+(def- numeric-bounds! ((e Session) (root str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((w4 (w4! e)) (packed (tensor! e (rt/DT-U8) (list 18) (s/repeat "p" 18)))
+         (good (read-file (cat root "/good.gguf")))
+         (gg (refused! (call! e "GGUF_SAVE" (list "good.gguf" "--quant" "weight" packed "q4_0" "33"))
+                "ERR_INVALID_ARG" "q4_0 block alignment"))
+         (shape (refused! (wire/parse-shape-strict "4611686018427387904") "ERR_SHAPE" "shape exceeds fixnum range"))
+         (header (refused! (st/parse-st-header "{\"x\":{\"dtype\":\"U8\",\"shape\":[-1],\"data_offsets\":[0,1]}}" 1)
+                   "ERR_INVALID_ARG" "negative safetensors dimension")))
+    (check! (equal (read-file (cat root "/good.gguf")) good) "failed GGUF save replaced a valid file")
+    (free-tensor! e packed)
+    (fx+ (fx+ w4 gg) (fx+ shape header))))
+
+;; Validate framed bytes through the registered encoder and decoder, including a CRC failure.
+(def- wire! ((e Session)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((raw (ok! e "WIRE_FRAME_ENCODE" (list "1" "2" "PING" "abc"))) (end (len raw))
+         (frame (ok! e "WIRE_FRAME_DECODE" (list raw)))
+         (flipped (cat (sub raw 0 (fx- end 1)) (bytes-byte (fxxor 1 (byte raw (fx- end 1)))))))
+    (check! (equal (wire/wireframe-payload frame) "abc") "valid wire payload")
+    (fx+ (refused! (call! e "WIRE_FRAME_DECODE" (list flipped)) "ERR_CRC" "bad frame CRC")
+         (reject-rows! e (list (list "WIRE_FRAME_DECODE" (sub raw 0 (fx- end 1)))
+                               (list "WIRE_FRAME_DECODE" (cat raw "x")))
+                       "ERR_FRAME" "wire extent" 0))))
+
+;; A released export and a released view cannot be used again; active exports are shareable.
+(def- dlpack-round! ((e Session) (peer Session) (h str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((state (session-state e)) (live (live-counts e)) (id (str (ok! e "DLPACK_EXPORT" (list h "1.0"))))
+         (view (ok! e "DLPACK_IMPORT" (list id))) (v (str (rt/tensorslot-handle view)))
+         (second (ok! e "DLPACK_IMPORT" (list id))) (v2 (str (rt/tensorslot-handle second)))
+         (foreign (refused! (call! peer "DLPACK_IMPORT" (list id)) "ERR_NOT_FOUND" "peer export ID"))
+         (busy (refused! (dl/dlpack-free-tensor! state (int h)) "ERR_BUSY" "live DLPack loan")))
+    (check! (equal (live-counts e) (cons (fx+ (car live) 2) (fx+ (cdr live) 3))) "track two DLPack views and three leases")
+    (check! (and (not (equal v v2)) (equal (slot-bytes e v) "keep")) "live DLPack views have distinct IDs")
+    (ok! e "DLPACK_RELEASE" (list id))
+    (ok! e "DLPACK_RELEASE" (list v))
+    (check! (equal (slot-bytes e v2) "keep") "second loan remains live after release of the first")
+    (ok! e "DLPACK_RELEASE" (list v2))
+    (reject-rows! e (list (list "DLPACK_IMPORT" id) (list "DLPACK_RELEASE" id) (list "DLPACK_RELEASE" v))
+                  "ERR_NOT_FOUND" "retired DLPack IDs" (fx+ foreign busy))))
+
+;; Retire the POSIX name independently of either session and then close both attachment IDs.
+(def- shm-round! ((e Session) (peer Session) (h str) (name str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((before (fd-count)) (id (str (ok! e "SHM_CREATE" (list name "4")))))
+    (unwind-protect
+      (let* ((copy (str (ok! peer "SHM_ATTACH" (list name))))
+             (pre (refused! (call! peer "SHM_IMPORT" (list copy)) "ERR_IO" "unpublished object"))
+             (foreign (refused! (call! peer "SHM_IMPORT" (list id)) "ERR_NOT_FOUND" "foreign mapping ID")))
+        (ok! e "SHM_EXPORT" (list id h))
+        (ok! e "SHM_UNLINK" (list name))
+        (let* ((missing (refused! (call! peer "SHM_ATTACH" (list name)) "ERR_IO" "unlinked object"))
+               (got (ok! peer "SHM_IMPORT" (list copy))) (handle (rt/tensorslot-handle got)))
+          (check! (equal (slot-bytes peer (str handle)) "keep") "attached mapping survives unlink")
+          (value! (rt/rt-tensor-free! (session-state peer) handle) "free SHM copy")
+          (ok! e "SHM_CLOSE" (list id))
+          (ok! peer "SHM_CLOSE" (list copy))
+          (let ((stale (refused! (call! peer "SHM_CLOSE" (list copy)) "ERR_NOT_FOUND" "retired attachment")))
+            (check! (and (fx= (fd-count) before) (null (sys-lstat (cat "/dev/shm" name)))) "SHM round leaked resources")
+            (fx+ (fx+ pre foreign) (fx+ missing stale)))))
+      (os-shm-unlink name))))
+
+;; Check both sessions after every transport round, before any session is torn down.
+(def- transport-round! ((e Session) (peer Session) (h str) (name str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((live (live-counts e)) (peer-live (live-counts peer))
+         (a (dlpack-round! e peer h)) (b (shm-round! e peer h name)))
+    (check! (equal (live-counts e) live) "transport changed producer slot or DLPack lease count")
+    (check! (equal (live-counts peer) peer-live) "transport changed peer slot or DLPack lease count")
+    (fx+ a b)))
+
+;; Recreate the same test-owned name to exercise cleanup and fresh session ID allocation.
+(def- transport-loop! ((e Session) (peer Session) (h str) (name str) (left i64) (count i64))
+  -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (if (fx= left 0) count
+    (transport-loop! e peer h name (fx- left 1) (fx+ count (transport-round! e peer h name)))))
+
+;; Model a producer leaving a truncated test object. The name is owned by this fixture.
+(def- truncate-shm! ((name str)) -> bool (!fs !fs-ro !try)
+  (let ((fd (fd-open (cat "/dev/shm" name) 2 0)))
+    (check! (fx>= fd 0) "open test SHM for truncation")
+    (unwind-protect
+      (check! (fx= (fd-ftruncate fd 0) 0) "truncate test SHM")
+      (fd-close fd))))
+
+;; Teardown must close live descriptors even when session dispatch is shut down.
+(def- poisoned! ((peer Session) (name str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((state (session-state peer)) (before (fd-count)) (id (ok! peer "SHM_CREATE" (list name "4"))))
+    (unwind-protect
+      (progn
+        (ok! peer "ST_OPEN" (list "good.st"))
+        (ok! peer "GGUF_OPEN" (list "good.gguf"))
+        (let ((h (tensor! peer (rt/DT-U8) (list 4) "keep")))
+          (check! (fx= (ok! peer "SHM_EXPORT" (list (str id) h)) 4) "publish tensor before truncating SHM")
+          (free-tensor! peer h))
+        (truncate-shm! name)
+        (let ((attach (refused! (call! peer "SHM_ATTACH" (list name)) "ERR_IO" "attach truncated SHM"))
+              (imported (refused-because! (call! peer "SHM_IMPORT" (list (str id))) "ERR_IO"
+                          "shared memory size changed" "import truncated SHM")))
+          (ok! peer "SHM_UNLINK" (list name))
+          (check! (fx= (fd-count) (fx+ before 3)) "three live descriptors before poison")
+          (rt/rt-set-poisoned! state)
+          (let ((n (refused! (call! peer "SHM_CLOSE" (list (str id))) "ERR_SESSION_POISONED" "poisoned session")))
+            (value! (io/io-teardown-all! state) "teardown poisoned session")
+            (value! (io/io-teardown-all! state) "repeat poisoned teardown")
+            (check! (and (fx= (fd-count) before) (null (sys-lstat (cat "/dev/shm" name)))) "poisoned teardown leaked resources")
+            (fx+ (fx+ attach imported) n))))
+      (os-shm-unlink name))))
+
+;; A registration collision must leave the incoming registry unchanged.
+(def- registration! () -> i64 (!ffi !dyn !try)
+  (let* ((reg (rt/verb-register! (rt/verb-registry-new) "SAFETENSORS_OPEN_INDEX" nil))
+         (attempt (xa-try (lambda () (io/register-io-verbs! reg)))))
+    (check! (and (eq (at attempt 0) 'err) (equal (rt/verb-names reg) (list "SAFETENSORS_OPEN_INDEX"))) "registration collision")
+    1))
+
+;; Own both runtime states until all checks finish, including when a case fails.
+(def- suite! ((top str)) -> (pair i64 i64) (!ffi !dyn !fs !fs-ro !io !try !exec)
+  (let* ((root (cat top "/session")) (name (cat "/alien_ml_io_stress_" (sub top (fx- (len top) 6) (len top))))
+         (base (fd-count)) (collisions (registration!)) (reg (io/register-io-verbs! (rt/verb-registry-new)))
+         (state (rt/rt-state-new 1)) (peer-state (rt/rt-state-new 1))
+         (e (make-session reg state (tok/tokenizer-io-new))) (peer (make-session reg peer-state (tok/tokenizer-io-new)))
+         (n (unwind-protect
+              (progn
+                (check! (fx= (os-mkdir root 448) 0) "make session directory")
+                (check! (fx= (os-setenv "ALIEN_ML_IO_ROOT" root 1) 0) "set session root")
+                (let* ((f (tensor! e (rt/DT-F32) (list 1 32) (s/repeat (bytes-byte 0) 128)))
+                       (h (tensor! e (rt/DT-U8) (list 4) "keep")) (paths (paths! e top root f h)))
+                  (format-fixtures! e root f h)
+                  (let ((live (live-counts e)) (peer-live (live-counts peer)))
+                    (checkpoint-control! e)
+                    (tokenizer-control! e)
+                    (bulk-control! e h root)
+                    (let* ((parses (checked-parse-round! e h)) (parse-total (parse-loop! e h 31 parses))
+                           (bounds (numeric-bounds! e root)) (frames (wire! e))
+                           (no-pointer (refused! (dl/dlpack-import-native! state 0 8 nil) "ERR_INVALID_ARG" "null native descriptor"))
+                           (transport (transport-round! e peer h name))
+                           (transport-total (transport-loop! e peer h name 31 transport)) (poison (poisoned! peer name))
+                           (once (+ paths bounds frames no-pointer poison collisions)))
+                      (check! (equal (live-counts e) live) "producer counts did not return to baseline")
+                      (check! (equal (live-counts peer) peer-live) "peer counts did not return to baseline")
+                      (check! (fx= parse-total (fx* 32 parses)) "parse replay count")
+                      (check! (fx= transport-total (fx* 32 transport)) "transport replay count")
+                      (cons (+ once parses transport) (+ once parse-total transport-total))))))
+              (let ((a (io/io-teardown-all! peer-state)) (b (io/io-teardown-all! state)))
+                (value! a "peer IO teardown")
+                (value! b "producer IO teardown")
+                (rt/rt-state-destroy! peer-state)
+                (rt/rt-state-destroy! state)))))
+    (check! (fx= (fd-count) base) "suite leaked a descriptor")
+    n))
+
+;; Print a pass marker only after all fixture and state cleanup has succeeded.
+(def main () -> i64 (!ffi !dyn !fs !fs-ro !io !try !exec)
+  (let* ((counts (sh/with-temp-dir-in "/tmp" "io-stress" suite!))
+         (distinct (car counts)) (total (cdr counts)))
+    (check! (fx= distinct 251) (cat "unexpected distinct rejection count: " (str distinct)))
+    (check! (fx= total 1119) (cat "unexpected replayed rejection count: " (str total)))
+    (print (cat "[PASS] IO security stress: " (str distinct) " distinct rejection checks, "
+                (str total) " total rejection checks including replays"))
+    0))
