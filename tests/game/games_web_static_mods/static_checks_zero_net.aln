@@ -1,0 +1,18 @@
+;;; tests/game/games_web_static_mods/static_checks_zero_net.aln -- Zero-outbound-network static check for game_mutator_worker.mjs.
+
+(module games_web_static_mods.static_checks_zero_net
+  (import games_web_static_mods.static_checks_net_scan :only
+    (has-call-pattern has-new-pattern has-send-beacon))
+  (import games_web_static_mods.support :only (chk))
+  (export check-worker-zero-net)
+
+  ;; Check game_mutator_worker.mjs has zero outbound network API calls (whitespace/newline-aware).
+  (def check-worker-zero-net () -> bool !fs-ro
+    (let ((src (read-file "ext/game/web/game_mutator_worker.mjs")))
+      (chk (not (has-call-pattern src "fetch" 0)) "game_mutator_worker.mjs must not call fetch()")
+      (chk (not (has-new-pattern src "XMLHttpRequest" 0)) "game_mutator_worker.mjs must not invoke new XMLHttpRequest")
+      (chk (not (has-new-pattern src "WebSocket" 0)) "game_mutator_worker.mjs must not invoke new WebSocket")
+      (chk (not (has-new-pattern src "EventSource" 0)) "game_mutator_worker.mjs must not invoke new EventSource")
+      (chk (not (has-call-pattern src "importScripts" 0)) "game_mutator_worker.mjs must not invoke importScripts()")
+      (chk (not (has-send-beacon src 0)) "game_mutator_worker.mjs must not invoke navigator.sendBeacon")))
+)

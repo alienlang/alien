@@ -1,0 +1,40 @@
+;;; tests/game/replay_mods/hex_edges_fields.aln -- Replay hex byte roundtrip and frame/span field range checks.
+
+(module replay_mods.hex_edges_fields
+  (import result :as res)
+  (import game.replay :as rpl)
+  (export test-hex-bytes test-field-edges)
+
+  ;; Every byte value encodes to its two lowercase digits in all six record positions and decodes back.
+  (def test-hex-bytes ((v i64)) -> bool
+    (if (fx>= v 256)
+      t
+      (let* ((digits "0123456789abcdef")
+             (hh (cat (sub digits (fxshr v 4) (fx+ (fxshr v 4) 1)) (sub digits (fxand v 15) (fx+ (fxand v 15) 1))))
+             (w (fxor v (fxshl (fxxor v 255) 8)))
+             (hn (cat (sub digits (fxshr (fxxor v 255) 4) (fx+ (fxshr (fxxor v 255) 4) 1))
+                      (sub digits (fxand (fxxor v 255) 15) (fx+ (fxand (fxxor v 255) 15) 1))))
+             (spans (vec (rpl/make-rlespan (if (fx= v 0) 1 v) (fxxor v 255) w w))))
+        (match (rpl/replay-encode-hex spans)
+          ((res/Err _) nil)
+          ((res/Ok hx)
+           (and (equal hx (cat (if (fx= v 0) "01" hh) hn hh hn hh hn))
+                (equal (rpl/replay-decode-hex hx) (res/Ok spans))
+                (test-hex-bytes (fx+ v 1))))))))
+
+  ;; True when ok? accepts 1 and hi but rejects every value past either end of [0, hi].
+  (def- field-edges? ((ok? (fn (i64) bool)) (hi i64)) -> bool
+    (and (ok? hi) (ok? 1) (not (ok? (fx+ hi 1))) (not (ok? -1)) (not (ok? 1152921504606846975))
+         (not (ok? -1152921504606846976)) (not (ok? (fx* (fx+ hi 1) 256)))))
+
+  ;; Range checks on every frame and span field, including the smallest and largest fixnums.
+  (def test-field-edges () -> bool
+    (and (field-edges? (lambda ((x i64)) -> bool (rpl/input-frame-valid? (rpl/make-inputframe x 0 0))) 255)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/input-frame-valid? (rpl/make-inputframe 0 x 0))) 65535)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/input-frame-valid? (rpl/make-inputframe 0 0 x))) 65535)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/rle-span-valid? (rpl/make-rlespan x 0 0 0))) 255)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/rle-span-valid? (rpl/make-rlespan 1 x 0 0))) 255)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/rle-span-valid? (rpl/make-rlespan 1 0 x 0))) 65535)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/rle-span-valid? (rpl/make-rlespan 1 0 0 x))) 65535)
+         (not (rpl/rle-span-valid? (rpl/make-rlespan 0 1 1 1)))))
+)

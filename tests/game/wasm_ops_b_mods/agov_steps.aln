@@ -1,0 +1,31 @@
+;;; tests/game/wasm_ops_b_mods/agov_steps.aln -- AGOV parameter-override staging and packet encoding steps.
+
+(module wasm_ops_b_mods.agov_steps
+  (import game_bridge :as b)
+  (import wasm_ops_b_mods.common :only (hex-words))
+  (export subsystems-agov-steps)
+
+  ;; Encode params64 over a staging buffer full of 7.5 and compare with the packet whose first value words are given.
+  (def- agov-case ((params any) (words (list i64))) -> (list any)
+    (list
+      (b/s-new "dirty" (list "global" "Float64Array") (list (b/rp (list "gh" "webCore" "ex" "memory" "buffer")) (b/rp (list "gh" "webCore" "bufPtr")) 256))
+      (b/s-call0 (list "dirty" "fill") (list 7.5))
+      (b/s-call "agov" (list "gh" "encodeAgovParamsOnly") (list 5 params))
+      (b/s-new "want" (list "global" "Uint8Array") (list 528))
+      (b/s-call0 (list "want" "set") (list (b/hex (hex-words (append (list 1448036161 65537 5 0) words) ""))))
+      (b/s-push "agovOk" (b/jbufeq (b/r "agov") (b/r "want")))))
+
+  ;; Override packets from short, long and mixed arrays: missing, extra and non-number values never reach the packet.
+  (def subsystems-agov-steps () -> (list any)
+    (append
+      (list (b/s-let "agovOk" (b/jvec)) (b/s-new "long" "Array" (list 65)) (b/s-call0 (list "long" "fill") (list 1.5)))
+      (append (agov-case (b/jlist (list 1.5 2.5)) (list 0 1073217536 0 1074003968))
+        (append (agov-case (b/r "long") (repeat-words 64 nil))
+          (append (agov-case (b/jlist (list "3" (b/jn) (b/jt) (b/jnan) (b/jinf 1) 2.5)) (list 0 0 0 0 0 0 0 0 0 0 0 1074003968))
+            (append (agov-case (b/jundef) nil)
+              (list (b/s-set "out" "agovOk" (b/jstr (b/r "agovOk"))))))))))
+
+  ;; Words of n values 1.5.
+  (def- repeat-words ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc (repeat-words (fx- n 1) (cons 0 (cons 1073217536 acc)))))
+)

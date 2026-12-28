@@ -1,0 +1,23 @@
+;;; tests/game/games_web_static_mods/static_checks_budgets.aln -- Gzip-9 size budget checks for web host, web core, and audio SFX Wasm.
+
+(module games_web_static_mods.static_checks_budgets
+  (import deflate :as z)
+  (import games_web_static_mods.support :only (chk))
+  (export check-size-budgets)
+
+  ;; Return gzip level-9 compressed byte length of file at path.
+  (def- file-gz9-len ((path str)) -> i64 !fs-ro
+    (len (z/gzip-compress-level (read-file path) 9)))
+
+  ;; Check gzip-9 budgets for alien_game_host.mjs (<= 12 KiB), adsp_game_sfx.unshared.wasm (<= 16 KiB raw / <= 6 KiB gz9)
+  ;; and the web core (<= 15 KiB, which also catches a kernel that pulls the GC runtime in).
+  (def check-size-budgets () -> bool !fs-ro
+    (let* ((host-gz (file-gz9-len "ext/game/web/alien_game_host.mjs"))
+           (core-gz (file-gz9-len "build/games/alien_games_web_core.wasm"))
+           (sfx-raw (len (read-file "build/games/adsp_game_sfx.unshared.wasm")))
+           (sfx-gz (file-gz9-len "build/games/adsp_game_sfx.unshared.wasm")))
+      (chk (fx<= host-gz 12288) (cat "alien_game_host.mjs gz9 exceeded 12 KiB: " (str host-gz)))
+      (chk (fx<= core-gz 15360) (cat "alien_games_web_core.wasm gz9 exceeded 15 KiB: " (str core-gz)))
+      (chk (and (fx<= sfx-raw 16384) (fx<= sfx-gz 6144))
+           (cat "adsp_game_sfx size budget: raw=" (str sfx-raw) " gz9=" (str sfx-gz)))))
+)
