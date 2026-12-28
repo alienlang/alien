@@ -1,0 +1,2591 @@
+;;; ext/ml/rt_aln/cpu/compat_paged_fused_emb.aln -- Legacy wire forms of 24 paged, fused, embedding and HSTU verbs
+;;;
+;;; Existing clients send these exact names, argument orders and scalar spellings, and match on these error codes.
+;;; Each handler takes the tokens after the verb. A handle is a plain integer, or h:<integer> as in batch lines.
+;;; "x?" is an optional handle: none, and for CPU_ verbs also 0. Unless noted a verb returns one new handle.
+;;;
+;;;   KV_POOL_ALLOC f32 blocks kv_heads block_size head_dim
+;;;   KV_POOL_APPLY k_pool v_pool copies n_copies k_new v_new slot_map n_tokens       (empty reply)
+;;;   PAGED_ATTN q k_pool v_pool block_table q_lens seq_lens B heads kv_heads max_blocks causal scale
+;;;   CPU_ROPE_NEOX_FWD | CPU_ROPE_NEOX_BWD x B H S D pos_off base
+;;;   CPU_LINEAR_BIAS x w b? M N K                CPU_SUM_SQ_F64 x
+;;;   CPU_ADAMW_M m g norm? max_norm beta1        CPU_ADAMW_V v g norm? max_norm beta2
+;;;   CPU_ADAMW_PARAM p m v lr bc1 bc2 eps keep
+;;;   CPU_WPACK f32|bf16|q8_vnni|q8_0|q4_g32 w scales? n k
+;;;   CPU_POOL_PIN idle
+;;;   CPU_QD_PACK_FILE ggml_q8_0|ggml_q4_0 path offset n k heads scales_out
+;;;   CPU_LLAMA_VERIFY_F32 desc meta kv M [strict]
+;;;   CPU_LLAMA_SPEC_RUN desc meta k_draft max_new
+;;;   EMBEDDING_BAG table values offsets weights? V B D mode
+;;;   EMBEDDING_BAG_BWD grad values offsets weights? V B D mode
+;;;   ROWWISE_ADAGRAD_STATE w g sum V D wd        ROWWISE_ADAGRAD_PARAM w g sum V D lr wd eps
+;;;   TBE_MMAP_OPEN path dtype numel [0|1|writable=0|writable=1]
+;;;   TBE_MMAP_CLOSE handle                       (empty reply; releases a borrowed file mapping)
+;;;   JAGGED_TO_PADDED dtype values offsets B max_len D pad
+;;;   PADDED_TO_JAGGED dense offsets B max_len D L
+;;;   HSTU_ATTN_FWD q k v offsets bias? B L H D max_s bias_code scale norm causal
+;;;   HSTU_ATTN_BWD dout q k v offsets bias? ... as forward ...                      (packed [dQ|dK|dV|dBias])
+;;;
+;;; KV pool and weight pack metadata live in unused shape words, keyed by the tensor's own handle. File mappings
+;;; instead belong to a per-session ledger independent of slot reuse. Run compat-pfe-open!, the file verbs and
+;;; compat-pfe-teardown! on the same thread. Call teardown before rt-state-destroy!, even if the tensor slots were
+;;; already freed.
+;;;
+;;; Only KV_POOL_APPLY, CPU_QD_PACK_FILE and the CPU_LLAMA_ verbs write to a tensor that already exists. They refuse a
+;;; borrowed one, whose memory may be read-only, and they refuse to write bytes that another operand covers, wherever
+;;; the two tensors start. Any verb may read a borrowed tensor, and an empty one needs no memory.
+;;;
+;;; compat-pfe-open! binds a state to its session directory under the rule compat-io-open! has for the IO verbs, so each
+;;; session in a process has a directory of its own. A transport that serves both modules calls both. Relative paths
+;;; need a session directory. Absolute paths may also lie under /tmp, $TMPDIR, $ALIEN_ML_PATH_ROOTS or the roots passed
+;;; to compat-pfe-open!. $ALIEN_ML_IO_ROOT, which would hold for the whole process, is not read. Every path goes through
+;;; io.path_guard, which follows no symlink and opens only regular files.
+
+(module cpu.compat_paged_fused_emb
+  (export register-compat-paged-fused-emb-verbs! compat-pfe-call compat-pfe-open! compat-pfe-teardown!
+          compat-pfe-kv-pool? compat-pfe-mapped? compat-pfe-paged-total compat-pfe-roots)
+  (import cpu.bf16 :as bf)
+  (import cpu.rt_iface :as rt)
+  (import cpu.simd_kernels :as simd)
+  (import io.bulk_io :as bulk)
+  (import io.path_guard :as pg)
+  (import macros :as m)
+  (import ml.math_pure :as math)
+  (import str :as s)
+
+  ;; Modules that bind one C symbol must agree on its signature, so these match the other rt_aln modules.
+  (extern-c c-newlocale "newlocale" ((mask i32) (locale c-str) (base c-ptr)) -> c-ptr)
+  (extern-c c-freelocale "freelocale" ((loc c-ptr)) -> void)
+  (extern-c c-strtof-l "strtof_l" ((s c-ptr) (end c-ptr) (loc c-ptr)) -> f32)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c c-msync "msync" ((addr c-ptr) (n u64) (flags i32)) -> i32)
+  (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (advice i32)) -> i32)
+  (extern-c c-openat "openat" ((fd i32) (name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-statx "statx" ((fd i32) (name c-str) (flags i32) (mask u32) (out c-ptr)) -> i32)
+  (extern-c c-fallocate "posix_fallocate" ((fd i32) (off i64) (n i64)) -> i32)
+  (extern-c c-geteuid "geteuid" () -> u32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-usleep "usleep" ((us u32)) -> i32)
+  (extern-c c-clock "clock_gettime" ((id i32) (out c-ptr)) -> i32)
+  (extern-c c-getaffinity "sched_getaffinity" ((pid i32) (n u64) (mask c-ptr)) -> i32)
+  (extern-c c-setaffinity "sched_setaffinity" ((pid i32) (n u64) (mask c-ptr)) -> i32)
+
+  (type Reply (pair sym any))
+
+  ;; ---- Sizes, scalars and memory ----
+
+  ;; Largest size or count this module computes with, also the largest fixnum.
+  (def- MAX-FX () -> i64 1152921504606846975)
+
+  ;; Largest tensor the wire protocol lets a client create: 64 GiB.
+  (def- MAX-TENSOR-BYTES () -> i64 68719476736)
+
+  ;; Product of two sizes, or -1 when either is negative or the product is not a fixnum.
+  (def- mul ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) -1)
+      ((or (fx= a 0) (fx= b 0)) 0)
+      ((fx> a (fx/ (MAX-FX) b)) -1)
+      (t (fx* a b))))
+
+  ;; Sum of two sizes under the same rule, so -1 carries through a chain.
+  (def- add ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> a (fx- (MAX-FX) b))) -1 (fx+ a b)))
+
+  ;; Smaller and larger of two integers.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx< a b) b a))
+
+  ;; Blocks of size b needed for n >= 0 items.
+  (def- blocks ((n i64) (b i64)) -> i64 (if (fx= n 0) 0 (fx+ (fx/ (fx- n 1) b) 1)))
+
+  ;; IEEE special values and tests on bits, which never trap on a NaN.
+  (def- NAN () -> f64 (bits->f64 9221120237041090560))
+  (def- INF () -> f64 (bits->f64 9218868437227405312))
+  (def- abs-bits ((x f64)) -> int (u64-and (f64->bits x) 9223372036854775807))
+  (def- finite? ((x f64)) -> bool (u64< (abs-bits x) 9218868437227405312))
+  (def- nan? ((x f64)) -> bool (u64> (abs-bits x) 9218868437227405312))
+  (def- neg-inf? ((x f64)) -> bool (u64= (f64->bits x) 18442240474082181120))
+
+  ;; Rounds to the precision that arithmetic in dtype dt keeps; only f64 stays wide.
+  (def- rnd ((dt i64) (x f64)) -> f64 (if (fx= dt 1) x (f32-round x)))
+
+  ;; Element access by index. Every caller has checked the index against the tensor's element count.
+  (def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+  (def- f32! ((p i64) (i i64) (x f64)) -> i64 !ffi (ffi-write-f32 p (fx* i 4) x) 0)
+  (def- f64@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f64 p (fx* i 8)))
+  (def- f64! ((p i64) (i i64) (x f64)) -> i64 !ffi (ffi-write-f64 p (fx* i 8) x) 0)
+  (def- i32@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-i32 p (fx* i 4)))
+
+  ;; Reads an i64. A value that is not a fixnum saturates, so hostile data fails range checks instead of trapping.
+  (def- i64@ ((p i64) (i i64)) -> i64 !ffi
+    (let ((hi (ffi-read-i32 p (fx+ (fx* i 8) 4))))
+      (cond
+        ((fx>= hi 268435456) (MAX-FX))
+        ((fx< hi -268435456) (fx- 0 (MAX-FX)))
+        (t (fx+ (fx* hi 4294967296) (ffi-read-u32 p (fx* i 8)))))))
+
+  ;; Reads element i of an i32 (dt 2) or i64 index tensor.
+  (def- idx@ ((p i64) (dt i64) (i i64)) -> i64 !ffi
+    (if (fx= dt 2) (i32@ p i) (i64@ p i)))
+
+  ;; Reads a floating element widened to f64.
+  (def- num@ ((p i64) (dt i64) (i i64)) -> f64 !ffi
+    (cond
+      ((fx= dt 0) (f32@ p i))
+      ((fx= dt 1) (f64@ p i))
+      ((fx= dt 7) (f16-bits->f32 (ffi-read-u16 p (fx* i 2))))
+      (t (f32-bits->f64 (bf/bf16-to-f32-bits (ffi-read-u16 p (fx* i 2)))))))
+
+  ;; Stores a floating element, rounding once to nearest even.
+  (def- num! ((p i64) (dt i64) (i i64) (x f64)) -> i64 !ffi
+    (cond
+      ((fx= dt 0) (f32! p i x))
+      ((fx= dt 1) (f64! p i x))
+      ((fx= dt 7) (ffi-write-u16 p (fx* i 2) (f32->f16-bits x)))
+      (t (ffi-write-u16 p (fx* i 2) (bf/f32-bits-to-bf16 (f64->f32-bits x)))))
+    0)
+
+  ;; ---- Numeric kernels ----
+
+  ;; Products of two f32 values are exact in f64, so the fused steps on f32 inputs give the same bits on every target.
+
+  ;; Adds products i.. of two f32 vectors to s in order.
+  (def- dot-tail ((x i64) (y i64) (i i64) (n i64) (s f64)) -> f64 !ffi
+    (if (fx>= i n) s (dot-tail x y (fx+ i 1) n (f64-fma (f32@ x i) (f32@ y i) s))))
+
+  ;; Dots one row x with eight consecutive rows from w, span bytes apart, each summed in order, and stores the eight
+  ;; results. o walks the rows in bytes. Eight sums keep two fused units busy.
+  (def- dot-rows8! ((x i64) (w0 i64) (w4 i64) (span i64) (out i64) (o i64) (end i64)
+                    (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> i64 !ffi
+    (if (fx>= o end)
+      (progn (f32! out 0 s0) (f32! out 1 s1) (f32! out 2 s2) (f32! out 3 s3) (f32! out 4 s4) (f32! out 5 s5) (f32! out 6 s6) (f32! out 7 s7))
+      (let* ((v (ffi-read-f32 x o)) (o1 (fx+ o span)) (o2 (fx+ o1 span)) (o3 (fx+ o2 span)))
+        (dot-rows8! x w0 w4 span out (fx+ o 4) end
+                    (f64-fma v (ffi-read-f32 w0 o) s0) (f64-fma v (ffi-read-f32 w0 o1) s1)
+                    (f64-fma v (ffi-read-f32 w0 o2) s2) (f64-fma v (ffi-read-f32 w0 o3) s3)
+                    (f64-fma v (ffi-read-f32 w4 o) s4) (f64-fma v (ffi-read-f32 w4 o1) s5)
+                    (f64-fma v (ffi-read-f32 w4 o2) s6) (f64-fma v (ffi-read-f32 w4 o3) s7)))))
+
+  ;; out[j] = x . w[j] for rows j..n of width k. Each sum is rounded once.
+  (def- matmul-row! ((x i64) (w i64) (out i64) (j i64) (n i64) (k i64)) -> i64 !ffi
+    (let ((row (fx+ w (fx* (fx* j k) 4))))
+      (cond
+        ((fx>= j n) 0)
+        ((fx>= (fx- n j) 8)
+         (dot-rows8! x row (fx+ row (fx* k 16)) (fx* k 4) (fx+ out (fx* j 4)) 0 (fx* k 4) 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+         (matmul-row! x w out (fx+ j 8) n k))
+        (t (f32! out j (dot-tail x row 0 k 0.0)) (matmul-row! x w out (fx+ j 1) n k)))))
+
+  ;; out[m, n] = x[m, k] times the transpose of w[n, k], for rows i... simd-gemm-f32 gives the same bits, but it packs
+  ;; all of w on each call, which makes the one-row products of a decode about seven times slower.
+  (def- matmul-f32! ((x i64) (w i64) (out i64) (i i64) (m i64) (n i64) (k i64)) -> i64 !ffi
+    (if (fx>= i m) 0
+      (progn
+        (matmul-row! (fx+ x (fx* (fx* i k) 4)) w (fx+ out (fx* (fx* i n) 4)) 0 n k)
+        (matmul-f32! x w out (fx+ i 1) m n k))))
+
+  ;; ---- Replies, allocation and scratch ----
+
+  ;; A wire error.
+  (def- fail ((code str) (msg str)) -> Reply (rt/err-val code msg))
+
+  ;; Allocates a zeroed output within the wire size limit, reporting failure under the verb family's code.
+  (def- alloc! ((st rt/RtState) (dt i64) (shape (list i64)) (code str)) -> Reply !ffi
+    (let ((bytes (mul (rt/shape-numel shape) (rt/dtype-size dt))))
+      (if (or (fx< bytes 0) (fx> bytes (MAX-TENSOR-BYTES)))
+        (fail code "tensor exceeds the 64 GiB slot limit")
+        (let ((r (rt/rt-tensor-alloc! st dt shape nil)))
+          (if (eq (car r) 'ok) r (fail code (rt/rterr-msg (cdr r))))))))
+
+  ;; Ends a verb with the handle of its output.
+  (def- done ((slot rt/TensorSlot)) -> Reply (rt/ok-val (rt/tensorslot-handle slot)))
+
+  ;; Binds name to zeroed scratch of the given size for the body, and frees it afterwards. body must not trap.
+  (defmacro with-scratch (binding &rest body)
+    `(let* ((bytes# ,(nth 2 binding))
+            (got# (cond ((fx< bytes# 0) (fail "" "")) ((fx= bytes# 0) (rt/ok-val 0))
+                        (t (rt/rt-host-alloc! ,(nth 1 binding) bytes#)))))
+       (if (eq (car got#) 'err)
+         (fail ,(nth 3 binding) "scratch allocation failed")
+         (let* ((,(nth 0 binding) (cdr got#))
+                (out# (progn ,@body)))
+           (rt/rt-host-free! ,(nth 1 binding) (cdr got#))
+           out#))))
+
+  ;; Shorthand for a slot's storage pointer, dtype and element count; an absent optional tensor has pointer 0.
+  (def- ptr ((x any)) -> i64 (if (null x) 0 (rt/tensorslot-host-ptr x)))
+  (def- dt-of ((x rt/TensorSlot)) -> i64 (rt/tensorslot-dtype x))
+  (def- numel ((x rt/TensorSlot)) -> i64 (rt/tensorslot-numel x))
+
+  ;; True when a tensor has this dtype and exactly this many elements.
+  (def- is? ((x rt/TensorSlot) (dt i64) (n i64)) -> bool (and (fx= (dt-of x) dt) (fx= (numel x) n)))
+
+  ;; True for the dtypes of index and offset tensors, and for f32 or f64.
+  (def- index-dt? ((dt i64)) -> bool (or (fx= dt 2) (fx= dt 4)))
+  (def- real-dt? ((dt i64)) -> bool (or (fx= dt 0) (fx= dt 1)))
+
+  ;; ---- Overlapping operands ----
+
+  ;; A borrowed tensor can start anywhere in another tensor's memory, so operands are compared as byte ranges. A call
+  ;; lists both edges of every range [start, start + bytes) as four times the address plus a kind: 0 ends a write,
+  ;; 1 ends a read, 2 starts a read, 3 starts a write. Once sorted, ends come before starts at one address, so ranges
+  ;; that only touch don't overlap.
+
+  ;; One past the largest address compared, 2^57. No user address is that large, and four times it is a fixnum.
+  (def- MAX-ADDR () -> i64 144115188075855872)
+
+  ;; Adds the range of an operand. Absent and empty operands cover no bytes. A range past MAX-ADDR counts as a write
+  ;; that overlaps itself, so the call is refused.
+  (def- touch ((edges (list i64)) (x (? rt/TensorSlot)) (write bool)) -> (list i64)
+    (let ((n (if (null x) 0 (rt/tensorslot-nbytes x))) (p (ptr x)))
+      (cond
+        ((fx<= n 0) edges)
+        ((or (fx< p 0) (fx> p (fx- (MAX-ADDR) n))) (cons 3 (cons 3 edges)))
+        (t (cons (fx+ (fx* p 4) (if write 3 2)) (cons (fx+ (fx* (fx+ p n) 4) (if write 0 1)) edges))))))
+
+  ;; Adds operands that are only read.
+  (def- touch-reads ((edges (list i64)) (xs (list (? rt/TensorSlot)))) -> (list i64)
+    (if (null xs) edges (touch-reads (touch edges (car xs) nil) (cdr xs))))
+
+  ;; Walks sorted edges with the number of open reads and writes. A write must open alone, and a read beside no write.
+  (def- edges-ok? ((edges (list i64)) (reads i64) (writes i64)) -> bool
+    (if (null edges) t
+      (case (fxand (car edges) 3)
+        (0 (edges-ok? (cdr edges) reads (fx- writes 1)))
+        (1 (edges-ok? (cdr edges) (fx- reads 1) writes))
+        (2 (and (fx= writes 0) (edges-ok? (cdr edges) (fx+ reads 1) writes)))
+        (else (and (fx= reads 0) (fx= writes 0) (edges-ok? (cdr edges) reads 1))))))
+
+  ;; True when no written range shares a byte with another range. O(n log n) for n operands.
+  (def- separate? ((edges (list i64))) -> bool (edges-ok? (s/sort-i64s edges) 0 0))
+
+  ;; ---- Records about a tensor ----
+
+  ;; What a record says. A pack stores PACK plus its format number.
+  (def- KV-POOL () -> i64 1)
+  (def- PACK () -> i64 16)
+
+  ;; The slot array is separate from the session header and may move when the table grows.
+  (def- slot-array ((raw int)) -> int !ffi (ffi-read-ptr raw 64))
+
+  ;; One past the highest initialized slot index.
+  (def- slot-limit ((raw int)) -> i64 !ffi (ffi-read-i64-fx raw 104))
+
+  ;; Byte offset of slot i in the slot array. Shape words are at +64..+127.
+  (def- slot-off ((i i64)) -> i64 (fx* i 144))
+
+  ;; Array offset of a live handle, or -1, by probing cpu.rt_iface's table of (handle index) pairs from position pos.
+  (def- probe-slot ((table int) (h i64) (pos i64) (mask i64) (steps i64)) -> i64 !ffi
+    (let ((k (ffi-read-i64-fx table (fx* pos 16))))
+      (cond
+        ((or (fx= k 0) (fx> steps mask)) -1)
+        ((fx= k h) (slot-off (ffi-read-i64-fx table (fx+ (fx* pos 16) 8))))
+        (t (probe-slot table h (fxand (fx+ pos 1) mask) mask (fx+ steps 1))))))
+
+  ;; Array offset of a live handle, or -1, in constant expected time. The hash is the one cpu.rt_iface files handles by.
+  (def- find-slot ((raw int) (h i64)) -> i64 !ffi
+    (let* ((mask (fx- (ffi-read-i64-fx raw 80) 1)) (y (fx* (fxand (fxxor h (fxshr h 16)) 268435455) 2654435761)))
+      (if (fx<= h 0) -1 (probe-slot (ffi-read-ptr raw 72) h (fxand (fxxor y (fxshr y 16)) mask) mask 0))))
+
+  ;; Kind recorded at a table offset, or 0. The record names its own handle, which exposes a leftover of a freed slot.
+  (def- kind-at ((raw int) (o i64)) -> i64 !ffi
+    (if (and (fx<= (ffi-read-i64-fx raw (fx+ o 48)) 4)
+             (fx= (ffi-read-i64-fx raw (fx+ o 112)) (ffi-read-i64-fx raw o)))
+      (ffi-read-i64-fx raw (fx+ o 120))
+      0))
+
+  ;; Kind of a live tensor, or 0 for an ordinary one.
+  (def- kind-of ((st rt/RtState) (x rt/TensorSlot)) -> i64 !ffi
+    (let* ((raw (rt/rtstate-raw st)) (o (find-slot raw (rt/tensorslot-handle x))))
+      (if (fx< o 0) 0 (kind-at (slot-array raw) o))))
+
+  ;; True for a tensor that KV_POOL_ALLOC made. Only the KV and attention verbs may write to one.
+  (def compat-pfe-kv-pool? ((st rt/RtState) (x rt/TensorSlot)) -> bool !ffi (fx= (kind-of st x) (KV-POOL)))
+
+  ;; Records a kind for tensor h of rank <= 3, with up to three words that only packs use. A KV pool has rank 4 and
+  ;; passes zero words, which leave its shape alone.
+  (def- mark! ((st rt/RtState) (h i64) (kind i64) (words (list i64))) -> i64 !ffi
+    (let* ((raw (rt/rtstate-raw st)) (slots (slot-array raw)) (o (find-slot raw h)))
+      (if (null words) 0
+        (progn
+          (ffi-write-i64 slots (fx+ o 88) (nth 0 words))
+          (ffi-write-i64 slots (fx+ o 96) (nth 1 words))
+          (ffi-write-i64 slots (fx+ o 104) (nth 2 words))))
+      (ffi-write-i64 slots (fx+ o 112) h)
+      (ffi-write-i64 slots (fx+ o 120) kind)
+      0))
+
+  ;; Format of the newest live pack of weight w as an [n, k] matrix, or 0. The record holds (n k w).
+  (def- pack-format ((raw int) (w i64) (n i64) (k i64) (i i64) (cap i64) (newest i64) (fmt i64)) -> i64 !ffi
+    (if (fx>= i cap) fmt
+      (let* ((o (slot-off i)) (h (ffi-read-i64-fx raw o))
+             (kind (if (fx= (fxand (ffi-read-i64-fx raw (fx+ o 56)) 1) 1) (kind-at raw o) 0)))
+        (if (and (fx> kind (PACK)) (fx> h newest) (fx= (ffi-read-i64-fx raw (fx+ o 104)) w))
+          (pack-format raw w n k (fx+ i 1) cap h
+                       (if (and (fx= (ffi-read-i64-fx raw (fx+ o 88)) n) (fx= (ffi-read-i64-fx raw (fx+ o 96)) k))
+                         (fx- kind (PACK)) 0))
+          (pack-format raw w n k (fx+ i 1) cap newest fmt)))))
+
+  ;; Geometry of a KV pool: storage, blocks, heads, positions per block and head width.
+  (struct Pool (ptr i64) (blocks i64) (heads i64) (bsz i64) (dim i64))
+
+  ;; Views a tensor as a KV pool, or nil when KV_POOL_ALLOC did not make it.
+  (def- pool-of ((st rt/RtState) (x rt/TensorSlot)) -> (? Pool) !ffi
+    (if (compat-pfe-kv-pool? st x)
+      (let ((d (rt/tensorslot-shape x))) (make-pool (ptr x) (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d)))
+      nil))
+
+  ;; True when two pools have the same geometry.
+  (def- same-pool? ((a Pool) (b Pool)) -> bool
+    (and (fx= (pool-blocks a) (pool-blocks b)) (fx= (pool-heads a) (pool-heads b))
+         (fx= (pool-bsz a) (pool-bsz b)) (fx= (pool-dim a) (pool-dim b))))
+
+  ;; ---- Tokens ----
+
+  ;; First position at or after i that is not a decimal digit.
+  (def- digits-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-end s (fx+ i 1)) i))
+
+  ;; First nonzero digit from i, keeping at least one digit.
+  (def- skip-zeros ((s str) (i i64)) -> i64
+    (if (and (fx< (fx+ i 1) (len s)) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1)) i))
+
+  ;; Unsigned decimal from position i to the end, or nil when malformed or above limit.
+  (def- tok-uint ((s str) (i i64) (limit int)) -> (? int)
+    (if (or (fx>= i (len s)) (not (fx= (digits-end s i) (len s)))) nil
+      (let ((j (skip-zeros s i)))
+        (if (fx> (fx- (len s) j) 20) nil
+          (let ((v (int (sub s j (len s))))) (if (> v limit) nil v))))))
+
+  ;; Signed 64-bit decimal, or nil. Only a minus sign is accepted.
+  (def- tok-big ((s str)) -> (? int)
+    (if (and (fx> (len s) 0) (fx= (byte s 0) 45))
+      (let ((v (tok-uint s 1 9223372036854775808))) (if (null v) nil (- 0 v)))
+      (tok-uint s 0 9223372036854775807)))
+
+  ;; Signed 64-bit decimal saturated to a fixnum, or nil when malformed. Saturated values fail later range checks.
+  (def- tok-int ((s str)) -> (? i64)
+    (let ((v (tok-big s)))
+      (cond
+        ((null v) nil)
+        ((fixnump v) v)
+        ((> v 0) (MAX-FX))
+        (t (fx- 0 (MAX-FX))))))
+
+  ;; Handle token with an optional h: prefix, or -1 when malformed. A handle may be any unsigned 64-bit integer. One
+  ;; that isn't a fixnum reads as the largest fixnum, which is stale: no session reaches it, and 0 could mean "none".
+  (def- tok-handle ((s str)) -> i64
+    (let ((v (tok-uint s (if (s/starts-with s "h:") 2 0) 18446744073709551615)))
+      (cond ((null v) -1) ((fixnump v) v) (t (MAX-FX)))))
+
+  ;; Folds hex digits i..n, or returns nil on any other character.
+  (def- tok-hex ((s str) (i i64) (n i64) (acc int)) -> (? int)
+    (if (fx= i n) acc
+      (let* ((c (fxor (byte s i) 32))
+             (d (cond ((and (fx>= c 48) (fx<= c 57) (fx< (byte s i) 58)) (fx- c 48))
+                      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                      (t -1))))
+        (if (fx< d 0) nil (tok-hex s (fx+ i 1) n (+ (* acc 16) d))))))
+
+  ;; Position after an optional sign at i.
+  (def- skip-sign ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i))
+
+  ;; True for a complete decimal number with optional fraction and exponent.
+  (def- decimal? ((s str)) -> bool
+    (let* ((n (len s)) (a (skip-sign s 0)) (b (digits-end s a))
+           (dot (and (fx< b n) (fx= (byte s b) 46)))
+           (c (if dot (digits-end s (fx+ b 1)) b))
+           (digits (fx+ (fx- b a) (if dot (fx- c (fx+ b 1)) 0))))
+      (and (fx> digits 0)
+           (or (fx= c n)
+               (and (fx= (fxor (byte s c) 32) 101)
+                    (let ((e (skip-sign s (fx+ c 1)))) (and (fx< e n) (fx= (digits-end s e) n))))))))
+
+  ;; True when a decimal has a nonzero digit before its exponent, so a zero result means underflow.
+  (def- nonzero-mantissa? ((s str) (i i64)) -> bool
+    (cond
+      ((or (fx>= i (len s)) (fx= (fxor (byte s i) 32) 101)) nil)
+      ((and (fx>= (byte s i) 49) (fx<= (byte s i) 57)) t)
+      (t (nonzero-mantissa? s (fx+ i 1)))))
+
+  ;; Rounds a valid decimal to f32 once, in the C locale whatever the process locale is. nil means no memory.
+  (def- decimal->f32 ((s str)) -> (? f64) !ffi
+    (let* ((n (len s)) (buf (ffi-alloc-buf (fx+ n 1))) (loc (if (= buf 0) 0 (c-newlocale 2 "C" 0)))) ; LC_NUMERIC_MASK
+      (if (= buf 0) nil
+        (progn
+          (ffi-write-bytes buf n s)
+          (ffi-write-u8 buf n 0)
+          (let ((v (if (= loc 0) nil (c-strtof-l buf 0 loc))))
+            (if (= loc 0) 0 (c-freelocale loc))
+            (ffi-free-buf buf (fx+ n 1))
+            v)))))
+
+  ;; Float scalar for f64 (wide) or f32: a decimal in range, inf, nan, or 0x with every hex digit of the bits.
+  (def- tok-float ((s str) (wide bool)) -> (? f64) !ffi
+    (let* ((n (len s)) (word (string-downcase (sub s (skip-sign s 0) n)))
+           (bits (if (and (fx= n (if wide 18 10)) (s/starts-with word "0x") (fx= (byte s 0) 48)) (tok-hex s 2 n 0) nil)))
+      (cond
+        ((not (null bits)) (if wide (bits->f64 bits) (f32-bits->f64 bits)))
+        ((or (equal word "inf") (equal word "infinity")) (if (fx= (byte s 0) 45) (f64- 0.0 (INF)) (INF)))
+        ((equal word "nan") (NAN))
+        ((not (decimal? s)) nil)
+        (t (let ((v (if wide
+                      (let ((r (rt/arg-f64 (list s) 0 "scalar"))) (if (eq (car r) 'ok) (cdr r) nil))
+                      (decimal->f32 s))))
+             (if (or (null v) (not (finite? v)) (and (f64= v 0.0) (nonzero-mantissa? s 0))) nil v))))))
+
+  ;; A dtype by its canonical wire name only, or -1.
+  (def- tok-dtype ((s str)) -> i64
+    (let ((dt (rt/dtype-from-str s))) (if (and (fx>= dt 0) (equal (rt/dtype-to-str dt) s)) dt -1)))
+
+  ;; ---- Argument lists ----
+
+  ;; Parsed arguments by class, each in wire order. An absent optional tensor is nil. pad holds raw element bits.
+  (struct Args (refs (list any)) (ints (list i64)) (reals (list f64)) (pad int))
+
+  ;; Refuses a poisoned session before any argument is looked at.
+  (def- live-session ((st rt/RtState)) -> Reply !ffi
+    (if (rt/rt-poisoned? st) (fail "ERR_SESSION_POISONED" "session is poisoned") (rt/ok-val 0)))
+
+  ;; Live host tensor behind a handle, or nil.
+  (def- live ((st rt/RtState) (h i64)) -> (? rt/TensorSlot) !ffi
+    (if (fx<= h 0) nil
+      (let ((r (rt/rt-tensor-get st h))) (if (eq (car r) 'ok) (cdr r) nil))))
+
+  ;; Refuses file mappings in verbs that legacy sessions never let read one.
+  (def- not-mapped ((st rt/RtState) (x rt/TensorSlot)) -> Reply !ffi
+    (if (compat-pfe-mapped? st x)
+      (fail "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+      (rt/ok-val x)))
+
+  ;; Resolves the handles of a compute verb: r is required, o also accepts none. Other classes are skipped.
+  (def- resolve ((st rt/RtState) (sig str) (args (list str)) (i i64) (acc (list any))) -> Reply !ffi
+    (if (null args) (rt/ok-val (reverse acc))
+      (let ((c (byte sig i)))
+        (cond
+          ((and (fx= c 111) (equal (car args) "none")) (resolve st sig (cdr args) (fx+ i 1) (cons nil acc)))
+          ((or (fx= c 114) (fx= c 111))
+           (let ((x (live st (tok-handle (car args)))))
+             (if (null x) (fail "ERR_STALE_HANDLE" "stale handle")
+               (m/let-ok ((_ (not-mapped st x))) (resolve st sig (cdr args) (fx+ i 1) (cons x acc))))))
+          (t (resolve st sig (cdr args) (fx+ i 1) acc))))))
+
+  ;; True when every handle token is well formed. A malformed one is an error even next to a stale handle.
+  (def- refs-ok? ((sig str) (args (list str)) (i i64)) -> bool
+    (or (null args)
+        (let ((c (byte sig i)))
+          (and (or (not (or (fx= c 114) (fx= c 111)))
+                   (and (fx= c 111) (equal (car args) "none"))
+                   (fx>= (tok-handle (car args)) 0))
+               (refs-ok? sig (cdr args) (fx+ i 1))))))
+
+  ;; Collects integers: i is any integer, b is 0 or 1. Returns nil when one is malformed.
+  (def- scan-ints ((sig str) (args (list str)) (i i64) (acc (list i64))) -> (? (list i64))
+    (if (null args) (cons 0 (reverse acc))
+      (let* ((c (byte sig i)) (int? (or (fx= c 105) (fx= c 98))) (v (if int? (tok-int (car args)) 0)))
+        (cond
+          ((or (null v) (and (fx= c 98) (not (or (fx= v 0) (fx= v 1))))) nil)
+          (t (scan-ints sig (cdr args) (fx+ i 1) (if int? (cons v acc) acc)))))))
+
+  ;; Collects floats: d is f64, s is f32. The leading 0.0 tells an empty list from a malformed scalar.
+  (def- scan-reals ((sig str) (args (list str)) (i i64) (acc (list f64))) -> (? (list f64)) !ffi
+    (if (null args) (cons 0.0 (reverse acc))
+      (let* ((c (byte sig i)) (real? (or (fx= c 100) (fx= c 115))) (v (if real? (tok-float (car args) (fx= c 100)) 0.0)))
+        (if (null v) nil (scan-reals sig (cdr args) (fx+ i 1) (if real? (cons v acc) acc))))))
+
+  ;; Parses a compute verb. Errors rank as arity, handle syntax, stale handles, integers, then floats. All but stale
+  ;; handles read "bad <verb> args", under the verb's own code except for handle syntax.
+  (def- compute-args ((st rt/RtState) (verb str) (code str) (sig str) (args (list str))) -> Reply !ffi
+    (let ((bad (cat "bad " verb " args")))
+      (m/let-ok ((_ (live-session st)))
+        (cond
+          ((not (fx= (length args) (len sig))) (fail code bad))
+          ((not (refs-ok? sig args 0)) (fail "ERR_PARSE" bad))
+          (t (m/let-ok ((refs (resolve st sig args 0 nil)))
+               (let ((ints (scan-ints sig args 0 nil)))
+                 (if (null ints) (fail code bad)
+                   (let ((reals (scan-reals sig args 0 nil)))
+                     (if (null reals) (fail code bad)
+                       (rt/ok-val (make-args refs (cdr ints) (cdr reals) 0))))))))))))
+
+  ;; An error of a CPU_ verb, whose messages start with the verb.
+  (def- cfail ((verb str) (code str) (msg str)) -> Reply (fail code (cat verb ": " msg)))
+
+  ;; Shorthand for the most common CPU_ code.
+  (def- cbad ((verb str) (msg str)) -> Reply (cfail verb "ERR_INVALID_ARG" msg))
+
+  ;; Resolves one CPU_ handle; z marks an optional one, spelled 0 or none.
+  (def- fused-ref ((st rt/RtState) (tok str) (optional bool)) -> Reply !ffi
+    (if (and optional (or (equal tok "0") (equal tok "none"))) (rt/ok-val nil)
+      (let ((h (tok-handle tok)))
+        (if (fx< h 0) (fail "ERR_PARSE" "invalid handle integer")
+          (let ((x (live st h))) (if (null x) (fail "ERR_STALE_HANDLE" "stale handle") (not-mapped st x)))))))
+
+  ;; Parses CPU_ arguments left to right, stopping at the first error. r and z are handles, n is an integer >= 0,
+  ;; p an integer >= 1, d an f64, and w a word the verb reads itself.
+  (def- fused-scan ((st rt/RtState) (verb str) (sig str) (args (list str)) (i i64)
+                    (refs (list any)) (ints (list i64)) (reals (list f64))) -> Reply !ffi
+    (if (null args) (rt/ok-val (make-args (reverse refs) (reverse ints) (reverse reals) 0))
+      (let ((c (byte sig i)) (tok (car args)))
+        (cond
+          ((or (fx= c 114) (fx= c 122))
+           (m/let-ok ((x (fused-ref st tok (fx= c 122))))
+             (fused-scan st verb sig (cdr args) (fx+ i 1) (cons x refs) ints reals)))
+          ((or (fx= c 110) (fx= c 112))
+           (let ((v (tok-int tok)))
+             (cond
+               ((null v) (cfail verb "ERR_PARSE" "bad integer argument"))
+               ((fx< v (if (fx= c 112) 1 0)) (cbad verb "integer argument out of range"))
+               (t (fused-scan st verb sig (cdr args) (fx+ i 1) refs (cons v ints) reals)))))
+          ((fx= c 100)
+           (let ((v (tok-float tok t)))
+             (if (null v) (cfail verb "ERR_PARSE" "bad float argument")
+               (fused-scan st verb sig (cdr args) (fx+ i 1) refs ints (cons v reals)))))
+          (t (fused-scan st verb sig (cdr args) (fx+ i 1) refs ints reals))))))
+
+  ;; Checks session, backend and arity of a CPU_ verb. sig covers the longest form, and least is the shortest.
+  (def- fused-open ((st rt/RtState) (verb str) (sig str) (least i64) (args (list str))) -> Reply !ffi
+    (m/let-ok ((_ (live-session st)))
+      (cond
+        ((rt/rt-is-cuda st) (cbad verb "CPU fused ops are not supported on the CUDA backend"))
+        ((or (fx< (length args) least) (fx> (length args) (len sig)))
+         (fail "ERR_PARSE" (cat verb " expects " (str least) " args")))
+        (t (rt/ok-val 0)))))
+
+  ;; Parses a CPU_ verb of fixed arity.
+  (def- fused-args ((st rt/RtState) (verb str) (sig str) (args (list str))) -> Reply !ffi
+    (m/let-ok ((_ (fused-open st verb sig (len sig) args))) (fused-scan st verb sig args 0 nil nil nil)))
+
+  ;; ---- KV pools ----
+
+  ;; Integers of a control verb, or nil when one is malformed; the leading 0 marks success.
+  (def- all-ints ((args (list str)) (acc (list i64))) -> (? (list i64))
+    (if (null args) (cons 0 (reverse acc))
+      (let ((v (tok-int (car args)))) (if (null v) nil (all-ints (cdr args) (cons v acc))))))
+
+  ;; Creates a zeroed pool shaped [blocks, kv_heads, block_size, head_dim].
+  (def- kv-pool-alloc ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((_ (live-session st)))
+      (let* ((ok (fx= (length args) 5)) (dt (if ok (tok-dtype (car args)) -1)) (xs (if ok (all-ints (cdr args) nil) nil)))
+        (if (or (fx< dt 0) (null xs)) (fail "BAD_ARGS" "bad KV_POOL_ALLOC args")
+          (let* ((shape (cdr xs)) (bsz (nth 2 shape)))
+            (cond
+              ((rt/rt-is-cuda st) (fail "UNSUPPORTED_BACKEND" "KV_POOL_ALLOC is CPU-only"))
+              ((not (fx= dt 0)) (fail "BAD_DTYPE" "KV_POOL_ALLOC requires f32 dtype"))
+              ((or (fx< (nth 0 shape) 1) (fx< (nth 1 shape) 1) (fx< (nth 3 shape) 1))
+               (fail "BAD_ARGS" "KV_POOL_ALLOC dims must be >= 1"))
+              ((or (fx< bsz 1) (fx> bsz 64) (not (fx= (fxand bsz (fx- bsz 1)) 0)))
+               (fail "BAD_ARGS" "block_size must be power of 2 in {1..64}"))
+              ((fx< (rt/shape-numel shape) 0) (fail "OVERFLOW" "KV_POOL_ALLOC size overflow"))
+              ((fx> (rt/shape-numel shape) (fx/ (MAX-TENSOR-BYTES) 4))
+               (fail "OVERFLOW" "KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES"))
+              (t (m/let-ok ((out (alloc! st 0 shape "OOM")))
+                   (mark! st (rt/tensorslot-handle out) (KV-POOL) nil)
+                   (done out)))))))))
+
+  ;; Checks (src dst valid) triples: 0 ok, 1 out of range or src = dst, 2 repeated dst, 3 a dst that is also a src.
+  (def- check-copies ((p i64) (i i64) (n i64) (nblk i64) (bsz i64) (srcs (map i64 bool)) (dsts (map i64 bool))
+                      (cross bool)) -> i64 !ffi
+    (if (fx= i n) (if cross 3 0)
+      (let ((src (i32@ p (fx* i 3))) (dst (i32@ p (fx+ (fx* i 3) 1))) (valid (i32@ p (fx+ (fx* i 3) 2))))
+        (cond
+          ((or (fx< src 0) (fx>= src nblk) (fx< dst 0) (fx>= dst nblk) (fx= src dst) (fx< valid 0) (fx> valid bsz)) 1)
+          ((map-has dsts dst) 2)
+          (t (check-copies p (fx+ i 1) n nblk bsz (map-put srcs src t) (map-put dsts dst t)
+                           (or cross (map-has dsts src) (map-has srcs dst))))))))
+
+  ;; Checks (block offset) pairs: 0 ok, 1 out of range, 2 a position written twice.
+  (def- check-writes ((p i64) (i i64) (n i64) (nblk i64) (bsz i64) (seen (map i64 bool))) -> i64 !ffi
+    (if (fx= i n) 0
+      (let* ((blk (i32@ p (fx* i 2))) (off (i32@ p (fx+ (fx* i 2) 1))) (at (fx+ (fx* blk bsz) off)))
+        (cond
+          ((or (fx< blk 0) (fx>= blk nblk) (fx< off 0) (fx>= off bsz)) 1)
+          ((map-has seen at) 2)
+          (t (check-writes p (fx+ i 1) n nblk bsz (map-put seen at t)))))))
+
+  ;; Validates the copy list and returns its pointer, or 0 for an empty list.
+  (def- copy-list ((st rt/RtState) (k rt/TensorSlot) (v rt/TensorSlot) (pool Pool) (h i64) (n i64)) -> Reply !ffi
+    (if (fx= n 0)
+      (if (fx= h 0) (rt/ok-val 0) (fail "BAD_ARGS" "copy_ops_h must be 0 when num_copies == 0"))
+      (let ((c (live st h)))
+        (cond
+          ((null c) (fail "BAD_HANDLE" "invalid copy_ops handle"))
+          ((not (separate? (touch (touch (touch nil k t) v t) c nil))) (fail "ALIAS_ERR" "copy_ops aliases KV pool"))
+          ((not (fx= (dt-of c) 2)) (fail "BAD_DTYPE" "copy_ops must be i32"))
+          ((fx< (mul n 3) 0) (fail "OVERFLOW" "num_copies*3 overflow"))
+          ((not (fx= (numel c) (fx* n 3))) (fail "BAD_SHAPE" "copy_ops numel != num_copies*3"))
+          (t (case (check-copies (ptr c) 0 n (pool-blocks pool) (pool-bsz pool) (map) (map) nil)
+               (0 (rt/ok-val (ptr c)))
+               (1 (fail "BAD_ARGS" "copy_op out of range or src == dst"))
+               (2 (fail "ALIAS_ERR" "duplicate dst_blk in copy_ops"))
+               (else (fail "ALIAS_ERR" "copy_ops dst_set intersects src_set"))))))))
+
+  ;; Validates the token writes and returns the pointers (k_new v_new slot_map).
+  (def- write-list ((st rt/RtState) (k rt/TensorSlot) (v rt/TensorSlot) (pool Pool) (hs (list i64)) (n i64)) -> Reply !ffi
+    (if (fx= n 0)
+      (if (and (fx= (nth 0 hs) 0) (fx= (nth 1 hs) 0) (fx= (nth 2 hs) 0)) (rt/ok-val (list 0 0 0))
+        (fail "BAD_ARGS" "k_new/v_new/slot_map must be 0 when num_tokens == 0"))
+      (let ((kn (live st (nth 0 hs))) (vn (live st (nth 1 hs))) (sm (live st (nth 2 hs)))
+            (rows (mul n (mul (pool-heads pool) (pool-dim pool)))))
+        (cond
+          ((or (null kn) (null vn) (null sm)) (fail "BAD_HANDLE" "invalid k_new/v_new/slot_map handle"))
+          ((not (separate? (touch-reads (touch (touch nil k t) v t) (list kn vn sm)))) (fail "ALIAS_ERR" "input aliases KV pool"))
+          ((not (and (fx= (dt-of kn) 0) (fx= (dt-of vn) 0) (fx= (dt-of sm) 2)))
+           (fail "BAD_DTYPE" "k_new/v_new must be f32 and slot_map i32"))
+          ((or (fx< rows 0) (fx< (mul n 2) 0)) (fail "OVERFLOW" "KV_POOL_APPLY token shape overflow"))
+          ((not (and (fx= (numel kn) rows) (fx= (numel vn) rows) (fx= (numel sm) (fx* n 2))))
+           (fail "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch"))
+          (t (case (check-writes (ptr sm) 0 n (pool-blocks pool) (pool-bsz pool) (map))
+               (0 (rt/ok-val (list (ptr kn) (ptr vn) (ptr sm))))
+               (1 (fail "BAD_ARGS" "slot_map (phys_blk, slot_off) out of bounds"))
+               (else (fail "ALIAS_ERR" "duplicate (phys_blk, slot_off) in slot_map"))))))))
+
+  ;; Copies the first valid positions of each head from block src to dst and clears the rest of the block.
+  (def- copy-block! ((p Pool) (src i64) (dst i64) (valid i64) (h i64)) -> i64 !ffi
+    (if (fx= h (pool-heads p)) 0
+      (let* ((row (fx* (pool-dim p) 4)) (span (fx* (pool-bsz p) row)) (keep (fx* valid row))
+             (from (fx+ (pool-ptr p) (fx* (fx+ (fx* src (pool-heads p)) h) span)))
+             (to (fx+ (pool-ptr p) (fx* (fx+ (fx* dst (pool-heads p)) h) span))))
+        (rt/rt-memcpy to from keep)
+        (rt/rt-memset (fx+ to keep) 0 (fx- span keep))
+        (copy-block! p src dst valid (fx+ h 1)))))
+
+  ;; Applies every validated copy to one pool.
+  (def- copy-blocks! ((p Pool) (ops i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn
+        (copy-block! p (i32@ ops (fx* i 3)) (i32@ ops (fx+ (fx* i 3) 1)) (i32@ ops (fx+ (fx* i 3) 2)) 0)
+        (copy-blocks! p ops (fx+ i 1) n))))
+
+  ;; Writes head rows h.. of one token, stored consecutively at src, to position off of block blk.
+  (def- put-token! ((p Pool) (src i64) (blk i64) (off i64) (h i64)) -> i64 !ffi
+    (if (fx= h (pool-heads p)) 0
+      (let ((row (fx* (pool-dim p) 4)))
+        (rt/rt-memcpy (fx+ (pool-ptr p) (fx* (fx+ (fx* (fx+ (fx* blk (pool-heads p)) h) (pool-bsz p)) off) row))
+                      (fx+ src (fx* h row)) row)
+        (put-token! p src blk off (fx+ h 1)))))
+
+  ;; Writes every validated token to one pool.
+  (def- put-tokens! ((p Pool) (src i64) (slots i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn
+        (put-token! p (fx+ src (fx* i (fx* (fx* (pool-heads p) (pool-dim p)) 4)))
+                    (i32@ slots (fx* i 2)) (i32@ slots (fx+ (fx* i 2) 1)) 0)
+        (put-tokens! p src slots (fx+ i 1) n))))
+
+  ;; Parses handle tokens, with -1 for each malformed one.
+  (def- handles ((xs (list str))) -> (list i64)
+    (if (null xs) nil (cons (tok-handle (car xs)) (handles (cdr xs)))))
+
+  ;; True when any of these handles is a file mapping.
+  (def- any-mapped? ((st rt/RtState) (hs (list i64))) -> bool !ffi
+    (and (not (null hs))
+         (let ((x (live st (car hs))))
+           (or (and (not (null x)) (eq (car (not-mapped st x)) 'err)) (any-mapped? st (cdr hs))))))
+
+  ;; Refuses to write into a pool whose memory belongs to someone else.
+  (def- borrowed-pool ((verb str)) -> Reply (fail "ERR_INVALID_ARG" (cat verb " cannot write to a borrowed KV pool")))
+
+  ;; Applies block copies, then token writes. Everything is checked first, so an error changes neither pool.
+  (def- kv-pool-apply ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((_ (live-session st)))
+      (let* ((ok (fx= (length args) 8))
+             (hs (if ok (handles (list (nth 0 args) (nth 1 args) (nth 2 args) (nth 4 args) (nth 5 args) (nth 6 args)))
+                   (list -1)))
+             (nc (if ok (tok-int (nth 3 args)) nil)) (nt (if ok (tok-int (nth 7 args)) nil)))
+        (cond
+          ((or (member -1 hs) (null nc) (null nt)) (fail "BAD_ARGS" "bad KV_POOL_APPLY args"))
+          ((any-mapped? st hs)
+           (fail "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD"))
+          ((rt/rt-is-cuda st) (fail "UNSUPPORTED_BACKEND" "KV_POOL_APPLY is CPU-only"))
+          ((or (fx< nc 0) (fx< nt 0)) (fail "BAD_ARGS" "num_copies and num_tokens must be >= 0"))
+          (t
+           (let* ((k (live st (nth 0 hs))) (v (live st (nth 1 hs))))
+             (if (or (null k) (null v)) (fail "BAD_HANDLE" "invalid k_pool or v_pool handle")
+               (let ((kp (pool-of st k)) (vp (pool-of st v)))
+                 (cond
+                   ((or (null kp) (null vp)) (fail "BAD_ARGS" "handles must be KV_POOL_ALLOC pools"))
+                   ((not (separate? (touch (touch nil k t) v t))) (fail "ALIAS_ERR" "k_pool and v_pool must be distinct"))
+                   ((or (rt/tensorslot-borrowed k) (rt/tensorslot-borrowed v)) (borrowed-pool "KV_POOL_APPLY"))
+                   ((not (same-pool? kp vp)) (fail "BAD_SHAPE" "k_pool and v_pool metadata mismatch"))
+                   (t (m/let-ok ((ops (copy-list st k v kp (nth 2 hs) nc))
+                                 (new (write-list st k v kp (cdr (cdr (cdr hs))) nt)))
+                        (copy-blocks! kp ops 0 nc)
+                        (copy-blocks! vp ops 0 nc)
+                        (put-tokens! kp (nth 0 new) (nth 2 new) 0 nt)
+                        (put-tokens! vp (nth 1 new) (nth 2 new) 0 nt)
+                        (rt/ok-val ""))))))))))))
+
+  ;; ---- Paged attention ----
+
+  ;; Shared state of one attention call. acc is an f64 row of head width.
+  (struct Paged (k Pool) (v Pool) (scale f64) (acc i64))
+
+  ;; Copies n f32 values into the f64 accumulator.
+  (def- acc-load! ((acc i64) (v i64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx= j n) 0 (progn (f64! acc j (f32@ v j)) (acc-load! acc v (fx+ j 1) n))))
+
+  ;; acc = acc * alpha + p * v.
+  (def- acc-blend! ((acc i64) (v i64) (alpha f64) (p f64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx= j n) 0
+      (progn
+        (f64! acc j (f64+ (f64* (f64@ acc j) alpha) (f64* p (f32@ v j))))
+        (acc-blend! acc v alpha p (fx+ j 1) n))))
+
+  ;; Online softmax over key positions pos.. of one query head. m is the largest score so far and total the weight
+  ;; sum relative to it. A score of -inf masks its key, and any other nonfinite score makes the result NaN.
+  (def- paged-scan! ((c Paged) (q i64) (row i64) (head i64) (pos i64) (end i64) (m f64) (total f64)) -> f64 !ffi
+    (if (fx= pos end) total
+      (let* ((k (paged-k c)) (d (pool-dim k)) (bsz (pool-bsz k))
+             (at (fx* (fx* (fx+ (fx* (fx+ (fx* (i32@ row (fx/ pos bsz)) (pool-heads k)) head) bsz) (fxmod pos bsz)) d) 4))
+             (x (f64* (simd/simd-dot-f32 q (fx+ (pool-ptr k) at) d) (paged-scale c)))
+             (v (fx+ (pool-ptr (paged-v c)) at)) (acc (paged-acc c)))
+        (cond
+          ((neg-inf? x) (paged-scan! c q row head (fx+ pos 1) end m total))
+          ((not (finite? x)) (NAN))
+          ((f64= total 0.0) (acc-load! acc v 0 d) (paged-scan! c q row head (fx+ pos 1) end x 1.0))
+          (t (let* ((top (if (f64> x m) x m)) (alpha (math/exp (f64- m top))) (p (math/exp (f64- x top))))
+               (acc-blend! acc v alpha p 0 d)
+               (paged-scan! c q row head (fx+ pos 1) end top (f64+ (f64* total alpha) p))))))))
+
+  ;; Stores acc / total, or fills the row when no key took part (0) or a score was not a number (NaN).
+  (def- acc-store! ((acc i64) (out i64) (total f64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx= j n) 0
+      (progn
+        (f32! out j (if (nan? total) total (if (f64= total 0.0) 0.0 (f64/ (f64@ acc j) total))))
+        (acc-store! acc out total (fx+ j 1) n))))
+
+  ;; Attends one token's query heads h..heads to the first end positions named by a block-table row. Consecutive
+  ;; query heads share a K/V head.
+  (def- paged-heads! ((c Paged) (q i64) (out i64) (row i64) (h i64) (heads i64) (end i64)) -> i64 !ffi
+    (if (fx= h heads) 0
+      (let* ((k (paged-k c)) (d (pool-dim k)) (at (fx* (fx* h d) 4))
+             (total (paged-scan! c (fx+ q at) row (fx/ h (fx/ heads (pool-heads k))) 0 end 0.0 0.0)))
+        (acc-store! (paged-acc c) (fx+ out at) total 0 d)
+        (paged-heads! c q out row (fx+ h 1) heads end))))
+
+  ;; Runs tokens i..count of a sequence whose last query sits at position seq - 1. Returns the next token's offset.
+  (def- paged-tokens! ((c Paged) (q i64) (out i64) (row i64) (heads i64) (i i64) (count i64) (seq i64) (causal bool)
+                       (at i64)) -> i64 !ffi
+    (if (fx= i count) at
+      (progn
+        (paged-heads! c (fx+ q at) (fx+ out at) row 0 heads (if causal (fx+ (fx+ (fx- seq count) i) 1) seq))
+        (paged-tokens! c q out row heads (fx+ i 1) count seq causal
+                       (fx+ at (fx* (fx* heads (pool-dim (paged-k c))) 4))))))
+
+  ;; Runs sequences b.. of a ragged batch, whose tokens are packed back to back.
+  (def- paged-seqs! ((c Paged) (q i64) (out i64) (table i64) (width i64) (qlens i64) (slens i64) (heads i64)
+                     (causal bool) (b i64) (n i64) (at i64)) -> i64 !ffi
+    (if (fx= b n) 0
+      (paged-seqs! c q out table width qlens slens heads causal (fx+ b 1) n
+                   (paged-tokens! c q out (fx+ table (fx* (fx* b width) 4)) heads 0 (i32@ qlens b) (i32@ slens b) causal at))))
+
+  ;; True when the first n entries of a block-table row name real blocks.
+  (def- table-ok? ((row i64) (i i64) (n i64) (nblk i64)) -> bool !ffi
+    (or (fx= i n) (and (fx>= (i32@ row i) 0) (fx< (i32@ row i) nblk) (table-ok? row (fx+ i 1) n nblk))))
+
+  ;; Adds the query counts of sequences b.. to total, checking lengths and block-table rows. nblk and bsz are the pool's
+  ;; blocks and positions per block. Returns -1 for a bad length, -2 for a bad block, or -3 when the sum passes the
+  ;; largest fixnum. Tests start from a large total, because no table that fits in memory reaches the limit.
+  (def compat-pfe-paged-total ((nblk i64) (bsz i64) (table i64) (width i64) (qlens i64) (slens i64) (b i64) (n i64)
+                               (total i64)) -> i64 !ffi
+    (if (fx= b n) total
+      (let* ((q (i32@ qlens b)) (seq (i32@ slens b)) (sum (add total q)))
+        (cond
+          ((or (fx< q 1) (fx< seq q) (fx> seq (mul width bsz))) -1)
+          ((fx< sum 0) -3)
+          ((not (table-ok? (fx+ table (fx* (fx* b width) 4)) 0 (blocks seq bsz) nblk)) -2)
+          (t (compat-pfe-paged-total nblk bsz table width qlens slens (fx+ b 1) n sum))))))
+
+  ;; Attention of [tokens, heads, dim] queries over paged K/V, with grouped heads and a ragged batch.
+  (def- paged-attn ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((a (compute-args st "PAGED_ATTN" "BAD_ARGS" "rrrrrriiiiis" args)))
+      (let* ((refs (args-refs a)) (ints (args-ints a)) (scale (car (args-reals a)))
+             (q (nth 0 refs)) (bt (nth 3 refs)) (ql (nth 4 refs)) (sl (nth 5 refs))
+             (n (nth 0 ints)) (heads (nth 1 ints)) (nk (nth 2 ints)) (width (nth 3 ints)) (causal (nth 4 ints))
+             (k (pool-of st (nth 1 refs))) (v (pool-of st (nth 2 refs))))
+        (cond
+          ((rt/rt-is-cuda st) (fail "UNSUPPORTED_BACKEND" "PAGED_ATTN is CPU-only"))
+          ((or (null k) (null v)) (fail "BAD_ARGS" "k_pool and v_pool must be KV_POOL_ALLOC slots"))
+          ((not (and (fx= (dt-of q) 0) (fx= (dt-of bt) 2) (fx= (dt-of ql) 2) (fx= (dt-of sl) 2)))
+           (fail "BAD_DTYPE" "PAGED_ATTN expects f32 Q/K/V and i32 metadata"))
+          ((not (same-pool? k v)) (fail "BAD_SHAPE" "k_pool and v_pool metadata mismatch"))
+          ((not (finite? scale)) (fail "NON_FINITE" "PAGED_ATTN scale must be finite"))
+          ((or (fx< n 1) (fx< heads 1) (fx< nk 1) (not (fx= (fxmod heads nk) 0)) (not (fx= nk (pool-heads k)))
+               (fx< width 1) (fx< causal 0) (fx> causal 1) (not (f64> scale 0.0)))
+           (fail "BAD_ARGS" "invalid PAGED_ATTN parameters"))
+          ((or (fx< (mul n width) 0) (fx< (mul width (pool-bsz k)) 0))
+           (fail "OVERFLOW" "PAGED_ATTN block_table size overflow"))
+          ((not (and (fx= (numel ql) n) (fx= (numel sl) n) (fx= (numel bt) (fx* n width))))
+           (fail "BAD_SHAPE" "PAGED_ATTN metadata shape mismatch"))
+          (t
+           (let* ((total (compat-pfe-paged-total (pool-blocks k) (pool-bsz k) (ptr bt) width (ptr ql) (ptr sl) 0 n 0)) (d (pool-dim k))
+                  (size (mul (mul total heads) d)))
+             (cond
+               ((fx= total -1) (fail "BAD_ARGS" "invalid q_lens/seq_lens entry"))
+               ((fx= total -2) (fail "BAD_ARGS" "in-range block_table entry out of bounds"))
+               ((fx= total -3) (fail "OVERFLOW" "total_tokens overflow"))
+               ((fx< size 0) (fail "OVERFLOW" "PAGED_ATTN Q/output numel overflow"))
+               ((not (fx= (numel q) size)) (fail "BAD_SHAPE" "Q numel != total_tokens * n_heads * head_dim"))
+               (t (with-scratch (acc st (mul d 8) "OOM")
+                    (m/let-ok ((out (alloc! st 0 (list total heads d) "OOM")))
+                      (paged-seqs! (make-paged k v scale acc) (ptr q) (ptr out) (ptr bt) width (ptr ql) (ptr sl)
+                                   heads (fx= causal 1) 0 n 0)
+                      (done out)))))))))))
+
+  ;; ---- Fused transformer and optimizer verbs ----
+
+  ;; Fills cos and sin tables for S positions by half pairs. The narrow form rounds the exponent, frequency and
+  ;; angle to f32 the way a composition of f32 operations would.
+  (def- rope-table! ((cos-t i64) (sin-t i64) (wide bool) (base f64) (d i64) (half i64) (pos i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let* ((dt (if wide 1 0)) (row (fx/ i half)) (k (f64 (fxmod i half))) (pow2 (fx= (fxand d (fx- d 1)) 0))
+             (e (if pow2 (rnd dt (f64* k (rnd dt (f64/ -2.0 (f64 d)))))
+                  (rnd dt (f64/ (rnd dt (f64* k -2.0)) (f64 d)))))
+             (freq (rnd dt (math/pow (rnd dt base) e)))
+             (angle (rnd dt (f64* (rnd dt (f64+ (rnd dt (f64 row)) (rnd dt (f64 pos)))) freq))))
+        (f64! cos-t i (rnd dt (math/cos angle)))
+        (f64! sin-t i (rnd dt (math/sin angle)))
+        (rope-table! cos-t sin-t wide base d half pos (fx+ i 1) n))))
+
+  ;; Rotates pairs (i, half + i) of one row; sign -1.0 applies the inverse. adt is the arithmetic precision.
+  (def- rope-row! ((x i64) (out i64) (dt i64) (adt i64) (cos-t i64) (sin-t i64) (sign f64) (at i64) (half i64) (i i64)) -> i64 !ffi
+    (if (fx= i half) 0
+      (let* ((a (num@ x dt (fx+ at i))) (b (num@ x dt (fx+ (fx+ at half) i)))
+             (c (f64@ cos-t i)) (sn (f64* sign (f64@ sin-t i))))
+        (num! out dt (fx+ at i) (f64- (rnd adt (f64* a c)) (rnd adt (f64* b sn))))
+        (num! out dt (fx+ (fx+ at half) i) (f64+ (rnd adt (f64* a sn)) (rnd adt (f64* b c))))
+        (rope-row! x out dt adt cos-t sin-t sign at half (fx+ i 1)))))
+
+  ;; Rotates rows r.., whose positions repeat every seq rows.
+  (def- rope-rows! ((x i64) (out i64) (dt i64) (adt i64) (table i64) (sign f64) (seq i64) (half i64) (r i64) (rows i64)) -> i64 !ffi
+    (if (fx= r rows) 0
+      (let ((cos-t (fx+ table (fx* (fx* (fxmod r seq) half) 8))))
+        (rope-row! x out dt adt cos-t (fx+ cos-t (fx* (fx* seq half) 8)) sign (fx* (fx* r half) 2) half 0)
+        (rope-rows! x out dt adt table sign seq half (fx+ r 1) rows))))
+
+  ;; Half-split rotary embedding of [B, H, S, D], or its transpose for the backward pass.
+  (def- rope ((st rt/RtState) (verb str) (args (list str)) (sign f64)) -> Reply !ffi
+    (m/let-ok ((a (fused-args st verb "rnnnpnd" args)))
+      (let* ((x (car (args-refs a))) (ints (args-ints a)) (base (car (args-reals a))) (dt (dt-of x))
+             (seq (nth 2 ints)) (d (nth 3 ints)) (pos (nth 4 ints)) (half (fx/ d 2))
+             (rows (mul (mul (nth 0 ints) (nth 1 ints)) seq)) (n (mul rows d)) (table (mul seq half)))
+        (cond
+          ((not (fx= (fxand d 1) 0)) (cbad verb "head dimension D must be positive and even"))
+          ((not (and (finite? base) (f64> base 0.0))) (cbad verb "base must be positive and finite"))
+          ((or (fx> pos 9007199254740991) (fx> seq (fx- 9007199254740992 pos)))
+           (cbad verb "positions must be exactly representable in f64"))
+          ((not (real-dt? dt)) (cbad verb "requires f32 or f64 tensors"))
+          ((or (fx< n 0) (and (fx> rows 0) (fx< (mul table 16) 0))) (cbad verb "shape overflow"))
+          ((not (fx= (numel x) n)) (cbad verb "operand numel does not match shape"))
+          (t
+           (let ((wide (or (fx= dt 1) (fx> (fx+ pos seq) 16777217) (f64< base (bits->f64 4039728865751334912))
+                           (f64> base 3.4028234663852886e38))))
+             (with-scratch (tab st (if (fx= rows 0) 0 (fx* table 16)) "ERR_OOM")
+               (m/let-ok ((out (alloc! st dt (rt/tensorslot-shape x) "ERR_OOM")))
+                 (if (fx= rows 0) 0
+                   (progn
+                     (rope-table! tab (fx+ tab (fx* table 8)) wide base d half pos 0 table)
+                     (rope-rows! (ptr x) (ptr out) dt (if wide 1 0) tab sign seq half 0 rows)))
+                 (done out)))))))))
+
+  ;; out[m, n] = x[m] . w[n] in f64, for cells i.. in row order.
+  (def- matmul-f64! ((x i64) (w i64) (out i64) (n i64) (k i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (progn
+        (f64! out i (simd/simd-dot-f64 (fx+ x (fx* (fx* (fx/ i n) k) 8)) (fx+ w (fx* (fx* (fxmod i n) k) 8)) k))
+        (matmul-f64! x w out n k (fx+ i 1) end))))
+
+  ;; Adds bias[column] to every cell.
+  (def- add-bias! ((out i64) (dt i64) (b i64) (n i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (progn
+        (num! out dt i (f64+ (num@ out dt i) (num@ b dt (fxmod i n))))
+        (add-bias! out dt b n (fx+ i 1) end))))
+
+  ;; x[M, K] times the transpose of w[N, K], plus an optional bias[N].
+  (def- linear-bias ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((a (fused-args st "CPU_LINEAR_BIAS" "rrznnn" args)))
+      (let* ((verb "CPU_LINEAR_BIAS") (refs (args-refs a)) (ints (args-ints a))
+             (x (nth 0 refs)) (w (nth 1 refs)) (b (nth 2 refs)) (dt (dt-of x))
+             (m (nth 0 ints)) (n (nth 1 ints)) (k (nth 2 ints)) (mk (mul m k)) (nk (mul n k)) (mn (mul m n)))
+        (cond
+          ((or (not (real-dt? dt)) (not (real-dt? (dt-of w)))) (cbad verb "requires f32 or f64 tensors"))
+          ((not (fx= (dt-of w) dt)) (cbad verb "operand dtypes must match"))
+          ((or (fx< mk 0) (fx< nk 0) (fx< mn 0)) (cbad verb "shape overflow"))
+          ((not (and (fx= (numel x) mk) (fx= (numel w) nk))) (cbad verb "operand numel does not match shape"))
+          ((and (not (null b)) (not (real-dt? (dt-of b)))) (cbad verb "requires f32 or f64 tensors"))
+          ((and (not (null b)) (not (fx= (dt-of b) dt))) (cbad verb "operand dtypes must match"))
+          ((and (not (null b)) (not (fx= (numel b) n))) (cbad verb "operand numel does not match shape"))
+          (t
+           (m/let-ok ((out (alloc! st dt (list m n) "ERR_OOM")))
+             (cond
+               ((or (fx= mn 0) (fx= k 0)) 0)
+               ((fx= dt 1) (matmul-f64! (ptr x) (ptr w) (ptr out) n k 0 mn))
+               (t (matmul-f32! (ptr x) (ptr w) (ptr out) 0 m n k)))
+             (if (null b) 0 (add-bias! (ptr out) dt (ptr b) n 0 mn))
+             (done out)))))))
+
+  ;; Sums fixed 8192-element chunks, so the rounding does not depend on how a caller might split the work.
+  (def- sum-sq-from ((x i64) (dt i64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx= i n) acc
+      (let* ((c (imin 8192 (fx- n i))) (p (fx+ x (fx* i (rt/dtype-size dt)))))
+        (sum-sq-from x dt (fx+ i c) n (f64+ acc (if (fx= dt 0) (simd/simd-dot-f32 p p c) (simd/simd-dot-f64 p p c)))))))
+
+  ;; Sum of squares as a one-element f64 tensor.
+  (def- sum-sq ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((a (fused-args st "CPU_SUM_SQ_F64" "r" args)))
+      (let ((x (car (args-refs a))))
+        (if (not (real-dt? (dt-of x))) (cbad "CPU_SUM_SQ_F64" "requires f32 or f64 tensors")
+          (m/let-ok ((out (alloc! st 1 (list 1) "ERR_OOM")))
+            (f64! (ptr out) 0 (sum-sq-from (ptr x) (dt-of x) 0 (numel x) 0.0))
+            (done out))))))
+
+  ;; One moment update per element: beta * m + (1 - beta) * g, or with g squared.
+  (def- moment! ((mv i64) (g i64) (out i64) (dt i64) (second bool) (clip bool) (coef f64) (b f64) (ob f64)
+                 (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let* ((g0 (num@ g dt i)) (ge (if clip (rnd dt (f64* g0 coef)) g0)) (p (rnd dt (f64* ob ge)))
+             (step (if second (rnd dt (f64* p ge)) p)))
+        (num! out dt i (f64+ (rnd dt (f64* b (num@ mv dt i))) step))
+        (moment! mv g out dt second clip coef b ob (fx+ i 1) n))))
+
+  ;; First or second AdamW moment, with g scaled by min(1, max_norm / (norm + 1e-6)) when a norm is given.
+  (def- adamw-moment ((st rt/RtState) (verb str) (args (list str)) (second bool)) -> Reply !ffi
+    (m/let-ok ((a (fused-args st verb "rrzdd" args)))
+      (let* ((refs (args-refs a)) (mv (nth 0 refs)) (g (nth 1 refs)) (norm (nth 2 refs)) (dt (dt-of g))
+             (max-norm (nth 0 (args-reals a))) (beta (nth 1 (args-reals a))) (clip (not (null norm))))
+        (cond
+          ((or (not (real-dt? dt)) (not (real-dt? (dt-of mv)))) (cbad verb "requires f32 or f64 tensors"))
+          ((not (fx= (dt-of mv) dt)) (cbad verb "operand dtypes must match"))
+          ((not (fx= (numel mv) (numel g))) (cbad verb "operand numel does not match shape"))
+          ((and clip (not (and (real-dt? (dt-of norm)) (fx= (numel norm) 1))))
+           (cbad verb "scalar operand must be a numel-1 f32/f64 tensor"))
+          ((and clip (or (nan? max-norm) (f64< max-norm 0.0))) (cbad verb "max_norm must be non-negative"))
+          (t
+           (let* ((r (if (or (not clip) (not (finite? max-norm))) 1.0
+                       (f64/ max-norm (f64+ (num@ (ptr norm) (dt-of norm) 0) 0.000001))))
+                  (coef (if (or (nan? r) (f64< r 1.0)) r 1.0)))
+             (m/let-ok ((out (alloc! st dt (rt/tensorslot-shape g) "ERR_OOM")))
+               (moment! (ptr mv) (ptr g) (ptr out) dt second clip coef (rnd dt beta) (rnd dt (f64- 1.0 beta)) 0 (numel g))
+               (done out))))))))
+
+  ;; Scalars of the AdamW parameter step, already rounded to the tensor's precision.
+  (struct Adam (lr f64) (bc1 f64) (root-bc2 f64) (eps f64) (keep f64))
+
+  ;; p * keep - lr * ((m / bc1) / (sqrt(v) / sqrt(bc2) + eps)), rounding after every operation.
+  (def- adam-step! ((p i64) (m1 i64) (v i64) (out i64) (dt i64) (c Adam) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let* ((mh (rnd dt (f64/ (num@ m1 dt i) (adam-bc1 c))))
+             (den (rnd dt (f64+ (rnd dt (f64/ (rnd dt (f64sqrt (num@ v dt i))) (adam-root-bc2 c))) (adam-eps c)))))
+        (num! out dt i (f64- (rnd dt (f64* (num@ p dt i) (adam-keep c))) (rnd dt (f64* (adam-lr c) (rnd dt (f64/ mh den))))))
+        (adam-step! p m1 v out dt c (fx+ i 1) n))))
+
+  ;; AdamW parameter step from moments that the caller has already updated.
+  (def- adamw-param ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((a (fused-args st "CPU_ADAMW_PARAM" "rrrddddd" args)))
+      (let* ((verb "CPU_ADAMW_PARAM") (refs (args-refs a)) (c (args-reals a))
+             (p (nth 0 refs)) (m1 (nth 1 refs)) (v (nth 2 refs)) (dt (dt-of p)) (n (numel p)))
+        (cond
+          ((not (and (real-dt? dt) (real-dt? (dt-of m1)))) (cbad verb "requires f32 or f64 tensors"))
+          ((not (fx= (dt-of m1) dt)) (cbad verb "operand dtypes must match"))
+          ((not (fx= (numel m1) n)) (cbad verb "operand numel does not match shape"))
+          ((not (real-dt? (dt-of v))) (cbad verb "requires f32 or f64 tensors"))
+          ((not (fx= (dt-of v) dt)) (cbad verb "operand dtypes must match"))
+          ((not (fx= (numel v) n)) (cbad verb "operand numel does not match shape"))
+          (t (m/let-ok ((out (alloc! st dt (rt/tensorslot-shape p) "ERR_OOM")))
+               (adam-step! (ptr p) (ptr m1) (ptr v) (ptr out) dt
+                           (make-adam (rnd dt (nth 0 c)) (rnd dt (nth 1 c)) (rnd dt (f64sqrt (rnd dt (nth 2 c))))
+                                      (rnd dt (nth 3 c)) (rnd dt (nth 4 c))) 0 n)
+               (done out)))))))
+
+  ;; ---- Weight packs ----
+
+  ;; Position of weight cell (row, col) in a pack, in elements of the format. Rows are grouped into panels.
+  ;;   f32, q8_0: [panel of 32][col][row]            bf16: [panel of 32][col pair][row][2]
+  ;;   q8_vnni:   [panel of 16][col quad][row][4]
+  (def- pack-cell ((fmt i64) (row i64) (col i64) (k i64)) -> i64
+    (case fmt
+      (2 (fx+ (fx+ (fx* (fx+ (fx* (fx/ row 32) (blocks k 2)) (fx/ col 2)) 64) (fx* (fxmod row 32) 2)) (fxmod col 2)))
+      (3 (fx+ (fx+ (fx* (fx+ (fx* (fx/ row 16) (blocks k 4)) (fx/ col 4)) 64) (fx* (fxmod row 16) 4)) (fxmod col 4)))
+      (else (fx+ (fx* (fx+ (fx* (fx/ row 32) k) col) 32) (fxmod row 32)))))
+
+  ;; Packs cells i.. of an [n, k] f32, bf16 or 8-bit weight. q8_vnni stores codes offset by 128.
+  (def- pack-cells! ((fmt i64) (w i64) (out i64) (k i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let ((at (pack-cell fmt (fx/ i k) (fxmod i k) k)))
+        (case fmt
+          (1 (ffi-write-i32 out (fx* at 4) (i32@ w i)))
+          (2 (ffi-write-u16 out (fx* at 2) (bf/f32-bits-to-bf16 (ffi-read-u32 w (fx* i 4)))))
+          (3 (ffi-write-u8 out at (fxxor (ffi-read-u8 w i) 128)))
+          (else (ffi-write-u8 out at (ffi-read-u8 w i))))
+        (pack-cells! fmt w out k (fx+ i 1) end))))
+
+  ;; Code of column col in a 4-bit row, whose bytes hold an even column in the low half.
+  (def- nibble ((row i64) (col i64)) -> i64 !ffi
+    (let ((b (ffi-read-u8 row (fx/ col 2)))) (if (fx= (fxand col 1) 0) (fxand b 15) (fxshr b 4))))
+
+  ;; Packs bytes i.. of a 4-bit weight as [panel of 16][8 columns][row][4]; byte j pairs columns j and j + 4.
+  (def- pack-nibbles! ((w i64) (out i64) (k i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let* ((half (fx/ k 2)) (row (fx/ i half)) (b (fxmod i half)) (group (fx/ b 4)) (j (fxmod b 4))
+             (src (fx+ w (fx* row half))) (col (fx+ (fx* group 8) j)))
+        (ffi-write-u8 out (fx+ (fx+ (fx* (fx+ (fx* (fx/ row 16) (fx/ k 8)) group) 64) (fx* (fxmod row 16) 4)) j)
+                      (fx+ (nibble src col) (fx* (nibble src (fx+ col 4)) 16)))
+        (pack-nibbles! w out k (fx+ i 1) end))))
+
+  ;; Packs group scales i.. as [panel of 16][group][row].
+  (def- pack-scales! ((s i64) (out i64) (groups i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let ((row (fx/ i groups)))
+        (f32! out (fx+ (fx* (fx+ (fx* (fx/ row 16) groups) (fxmod i groups)) 16) (fxmod row 16)) (f32@ s i))
+        (pack-scales! s out groups (fx+ i 1) end))))
+
+  ;; Bytes of a pack with rows padded to whole panels, or -1 on overflow.
+  (def- pack-bytes ((fmt i64) (n i64) (k i64)) -> i64
+    (let ((n32 (mul (blocks n 32) 32)) (n16 (mul (blocks n 16) 16)))
+      (case fmt
+        (1 (mul (mul n32 k) 4))
+        (2 (mul (mul n32 (blocks k 2)) 4))
+        (3 (mul (mul n16 (blocks k 4)) 4))
+        (4 (add (mul n16 (fx/ k 2)) (mul n16 (fx/ k 8))))
+        (else (mul n32 k)))))
+
+  ;; Number of a pack format name, or 0.
+  (def- pack-name ((s str)) -> i64 (case s ("f32" 1) ("bf16" 2) ("q8_vnni" 3) ("q4_g32" 4) ("q8_0" 5) (else 0)))
+
+  ;; Builds the panel layout of a weight as a u8 tensor and records which weight it came from. The layout is the one
+  ;; legacy sessions build, on every CPU. No Pure-Alien product reads a pack, so results never change precision.
+  (def- wpack ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (let ((verb "CPU_WPACK"))
+      (m/let-ok ((_ (fused-open st verb "wrzpp" 5 args)))
+        (let ((fmt (pack-name (car args))))
+          (if (fx= fmt 0) (cfail verb "ERR_PARSE" "format must be f32, bf16, q8_vnni, q8_0 or q4_g32")
+            (m/let-ok ((a (fused-scan st verb "wrzpp" args 0 nil nil nil)))
+              (let* ((w (nth 0 (args-refs a))) (sc (nth 1 (args-refs a))) (n (nth 0 (args-ints a))) (k (nth 1 (args-ints a)))
+                     (nk (mul n k)) (bytes (pack-bytes fmt n k)))
+                (cond
+                  ((fx< nk 0) (cbad verb "shape overflow"))
+                  ((not (eq (fx>= fmt 3) (not (null sc)))) (cbad verb "scales are required exactly for quantized formats"))
+                  ((and (fx<= fmt 2) (not (is? w 0 nk))) (cbad verb "f32/bf16 packs need an [n, k] f32 weight"))
+                  ((and (or (fx= fmt 3) (fx= fmt 5)) (not (and (is? w 9 nk) (is? sc 0 n))))
+                   (cbad verb "q8_vnni / q8_0 packs need q8_0 weights [n, k] and scales [n]"))
+                  ((and (fx= fmt 4) (not (and (fx= (fxmod k 32) 0) (is? w 9 (fx/ nk 2)) (is? sc 0 (fx/ nk 32)))))
+                   (cbad verb "q4_g32 packs need q4_g32 weights [n, k/2] and scales [n, k/32]"))
+                  ((and (fx>= fmt 3) (fx> k 65536)) (cbad verb "quantized packs need k <= 65536"))
+                  ((fx< bytes 0) (cbad verb "pack size overflow"))
+                  (t (m/let-ok ((out (alloc! st 9 (list bytes) "ERR_OOM")))
+                       (case fmt
+                         (4 (let ((codes (fx* (fx* (blocks n 16) 8) k)))
+                              (rt/rt-memset (ptr out) 136 codes)
+                              (pack-nibbles! (ptr w) (ptr out) k 0 (fx/ nk 2))
+                              (pack-scales! (ptr sc) (fx+ (ptr out) codes) (fx/ k 32) 0 (fx/ nk 32))))
+                         (else
+                          (rt/rt-memset (ptr out) (if (fx= fmt 3) 128 0) bytes)
+                          (pack-cells! fmt (ptr w) (ptr out) k 0 nk)))
+                       (mark! st (rt/tensorslot-handle out) (fx+ (PACK) fmt) (list n k (rt/tensorslot-handle w)))
+                       (done out)))))))))))
+
+  ;; ---- Files ----
+
+  ;; True when a path is nonempty and free of control bytes.
+  (def- path-text? ((s str) (i i64)) -> bool
+    (if (fx= i (len s)) (fx> i 0) (and (fx>= (byte s i) 32) (not (fx= (byte s i) 127)) (path-text? s (fx+ i 1)))))
+
+  ;; A mapped file. The mapping outlives its borrowed slot if the caller frees the slot directly.
+  (struct MmapFile (base i64) (bytes i64) (writable bool))
+
+  ;; What a state remembers: its session directory or "", the extra roots, and the files it has mapped by handle.
+  (struct PfeSession (root str) (roots (list str)) (maps (map i64 MmapFile)))
+
+  ;; Header word with the session's thread-local handle, or 0, in bytes 192..511, which cpu.rt_iface reserves for
+  ;; siblings. Others there hold 192 (io.dlpack), 200 (io.shm), 336 (io.register) and 352 (io.compat_arrow_ckpt_bulk).
+  (def- session-word () -> i64 344)
+
+  ;; The state's session, an empty one if it has none yet, or nil if it belongs to another thread.
+  (def- session-of ((st rt/RtState)) -> (? PfeSession) !ffi
+    (let ((h (ffi-read-i64-fx (rt/rtstate-raw st) (session-word))))
+      (if (fx= h 0) (make-pfesession "" nil (map))
+        (let ((ses (ffi-handle-get h))) (if (pfesession-p ses) ses nil)))))
+
+  ;; Stores the session, or gives its handle back once it holds nothing. Only the first store can fail, for want of a
+  ;; free handle.
+  (def- save-session! ((st rt/RtState) (ses PfeSession)) -> bool !ffi
+    (let* ((raw (rt/rtstate-raw st)) (h (ffi-read-i64-fx raw (session-word)))
+           (idle (and (equal (pfesession-root ses) "") (fx= (map-len (pfesession-maps ses)) 0))))
+      (cond
+        ((and idle (fx= h 0)) t)
+        (idle (ffi-handle-free h) (ffi-write-i64 raw (session-word) 0) t)
+        ((not (fx= h 0)) (ffi-handle-set h ses) t)
+        (t (let ((new (ffi-handle-new ses))) (if (fx= new 0) nil (progn (ffi-write-i64 raw (session-word) new) t)))))))
+
+  ;; The error for a session that session-of can't reach.
+  (def- wrong-thread () -> Reply (fail "ERR_INTERNAL" "file verbs of one state must run on one thread"))
+
+  ;; Binds a state to its session directory, an absolute path without symlinks, and allows more roots. A state keeps
+  ;; its directory until compat-pfe-teardown!.
+  (def compat-pfe-open! ((st rt/RtState) (root str) (roots (list str))) -> Reply !ffi
+    (let ((ses (session-of st)) (probe (pg/path-confine "probe" root nil)))
+      (if (eq (car probe) 'ok) (pg/path-close! (cdr probe)) 0)
+      (cond
+        ((null ses) (wrong-thread))
+        ((not (equal (pfesession-root ses) "")) (fail "ERR_INVALID_ARG" "the state already has a session directory"))
+        ((eq (car probe) 'err) (fail "ERR_INVALID_ARG" "the session directory must be an absolute path to a real directory"))
+        ((save-session! st (make-pfesession root roots (pfesession-maps ses))) (rt/ok-val 0))
+        (t (fail "ERR_OOM" "no free handle for the session")))))
+
+  ;; An environment variable, or "" when unset.
+  (def- env ((name str)) -> str !ffi
+    (let ((v (ffi-read-cstr (c-getenv name) 1048576))) (if (null v) "" v)))
+
+  ;; The absolute entries of a root list, at most n of them.
+  (def- absolute-roots ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((or (null xs) (fx= n 0)) (reverse acc))
+      ((s/starts-with (car xs) "/") (absolute-roots (cdr xs) (fx- n 1) (cons (car xs) acc)))
+      (t (absolute-roots (cdr xs) n acc))))
+
+  ;; Where absolute paths of a session may lie besides its directory: its own roots, then at most 16 out of /tmp, $TMPDIR
+  ;; and the entries of $ALIEN_ML_PATH_ROOTS. The IO verbs use the same list.
+  (def compat-pfe-roots ((roots (list str))) -> (list str) !ffi
+    (append roots (absolute-roots (cons "/tmp" (cons (env "TMPDIR") (s/split-char (env "ALIEN_ML_PATH_ROOTS") 58))) 16 nil)))
+
+  ;; Opens a client's file for reading. A path outside the session's roots is ERR_INVALID_ARG. Every other failure is
+  ;; ERR_IO with the verb's own message.
+  (def- open-client-file ((st rt/RtState) (path str) (msg str)) -> Reply !ffi
+    (let ((ses (session-of st)))
+      (if (null ses) (wrong-thread)
+        (let ((r (pg/path-confine path (pfesession-root ses) (compat-pfe-roots (pfesession-roots ses)))))
+          (cond
+            ((eq (car r) 'ok)
+             (let ((fd (pg/path-open-regular (cdr r))))
+               (pg/path-close! (cdr r))
+               (if (eq (car fd) 'err) (fail "ERR_IO" msg) fd)))
+            ((equal (rt/rterr-code (cdr r)) "ERR_IO") (fail "ERR_IO" msg))
+            (t r))))))
+
+  ;; Owner of an open file, or -1. 4096 is AT_EMPTY_PATH and 8 is STATX_UID.
+  (def- owner-of ((fd i64)) -> i64 !ffi
+    (let ((buf (ffi-alloc-buf 256)))
+      (if (= buf 0) -1
+        (let ((uid (if (and (fx= (c-statx fd "" 4096 8 buf) 0) (fx= (fxand (ffi-read-u32 buf 0) 8) 8)) (ffi-read-u32 buf 20) -1)))
+          (ffi-free-buf buf 256)
+          uid))))
+
+  ;; Block layout of the two ggml formats: q8 is true for 8-bit codes. nb is blocks per row and np panels of 16 rows,
+  ;; rounded up to a pair.
+  (struct Ggml (q8 bool) (nb i64) (np i64))
+
+  ;; Geometry of an [n, k] ggml weight with k a multiple of 32.
+  (def- ggml-of ((q8 bool) (n i64) (k i64)) -> Ggml
+    (let ((p (blocks n 16))) (make-ggml q8 (fx/ k 32) (fx+ p (fxand p 1)))))
+
+  ;; Bytes of one block's codes for a panel of 16 rows, and of one stored block with its f16 scale.
+  (def- panel-bytes ((g Ggml)) -> i64 (if (ggml-q8 g) 512 256))
+  (def- block-bytes ((g Ggml)) -> i64 (if (ggml-q8 g) 34 18))
+
+  ;; Index of (row, block) among 16-row panel blocks. Panels are interleaved in pairs, block by block.
+  (def- ggml-at ((g Ggml) (row i64) (b i64)) -> i64
+    (let ((p (fx/ row 16))) (fx+ (fx* (fx+ (fx* (fx/ p 2) (ggml-nb g)) b) 2) (fxand p 1))))
+
+  ;; File row that belongs in packed row r. Files permute Q and K rows per head for interleaved rotary pairs.
+  (def- file-row ((r i64) (n i64) (heads i64)) -> i64
+    (if (fx= heads 0) r
+      (let* ((hd (fx/ n heads)) (half (fx/ hd 2)) (rem (fxmod r hd)))
+        (fx+ (fx- r rem) (if (fx< rem half) (fx* rem 2) (fx+ (fx* (fx- rem half) 2) 1))))))
+
+  ;; Writes one row's codes i.. of block b, four bytes per group. 8-bit codes gain an offset of 128.
+  (def- put-codes! ((dst i64) (codes i64) (flip i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn
+        (ffi-write-u8 dst (fx+ (fx* (fx/ i 4) 64) (fxmod i 4)) (fxxor (ffi-read-u8 codes i) flip))
+        (put-codes! dst codes flip (fx+ i 1) n))))
+
+  ;; Scatters blocks b.. of one file row into the panels. Returns false at a nonfinite scale.
+  (def- put-blocks! ((g Ggml) (raw i64) (w i64) (sc i64) (row i64) (b i64)) -> bool !ffi
+    (if (fx= b (ggml-nb g)) t
+      (let* ((blk (fx+ raw (fx* b (block-bytes g)))) (at (ggml-at g row b)) (lane (fxmod row 16))
+             (h (fx+ (ffi-read-u8 blk 0) (fx* (ffi-read-u8 blk 1) 256))))
+        (ffi-write-u16 sc (fx* (fx+ (fx* at 16) lane) 2) h)
+        (put-codes! (fx+ w (fx+ (fx* at (panel-bytes g)) (fx* lane 4))) (fx+ blk 2) (if (ggml-q8 g) 128 0) 0 (fx- (block-bytes g) 2))
+        (and (not (fx= (fxand h 31744) 31744)) (put-blocks! g raw w sc row (fx+ b 1))))))
+
+  ;; Reads and packs rows r.. through a one-row buffer. Returns 0, 1 when the file ends early, or 2 for a bad scale.
+  (def- pack-rows! ((g Ggml) (fd i64) (off i64) (n i64) (heads i64) (buf i64) (w i64) (sc i64) (r i64)) -> i64 !ffi
+    (let ((row (fx* (ggml-nb g) (block-bytes g))))
+      (cond
+        ((fx= r n) 0)
+        ((not (bulk/pread-native-exact! fd buf (fx+ off (fx* (file-row r n heads) row)) row)) 1)
+        ((not (put-blocks! g buf w sc r 0)) 2)
+        (t (pack-rows! g fd off n heads buf w sc (fx+ r 1))))))
+
+  ;; Packs an open file. Scales are staged, so the caller's scale tensor changes only on success.
+  (def- pack-open-file ((st rt/RtState) (g Ggml) (fd i64) (off i64) (n i64) (heads i64) (sc rt/TensorSlot)) -> Reply !ffi
+    (let ((size (pg/path-guard-fd-size fd)) (raw (fx* n (fx* (ggml-nb g) (block-bytes g)))) (sbytes (fx* (numel sc) 2)))
+      (if (or (fx> off size) (fx> raw (fx- size off)))
+        (fail "BAD_ARGS" "CPU_QD_PACK_FILE range/path rejected")
+        (with-scratch (tmp st (add sbytes (fx* (ggml-nb g) (block-bytes g))) "OOM")
+          (m/let-ok ((out (alloc! st 9 (list (fx* (fx* (ggml-np g) (ggml-nb g)) (panel-bytes g))) "OOM")))
+            (rt/rt-memset (ptr out) (if (ggml-q8 g) 128 136) (rt/tensorslot-nbytes out))
+            (let ((rc (pack-rows! g fd off n heads (fx+ tmp sbytes) (ptr out) tmp 0)))
+              (if (fx= rc 0)
+                (progn (rt/rt-memcpy (ptr sc) tmp sbytes) (done out))
+                (progn
+                  (rt/rt-tensor-free! st (rt/tensorslot-handle out))
+                  (if (fx= rc 1) (fail "IO_ERROR" "CPU_QD_PACK_FILE source truncated during read")
+                    (fail "NON_FINITE" "Inf or NaN fp16 scale in CPU_QD_PACK_FILE source"))))))))))
+
+  ;; Packs a block-quantized weight straight from a model file, returning codes and filling the f16 scale tensor.
+  (def- qd-pack-file ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((a (fused-args st "CPU_QD_PACK_FILE" "wwnppnr" args)))
+      (let* ((path (nth 1 args)) (sc (car (args-refs a))) (ints (args-ints a)) (off (nth 0 ints)) (n (nth 1 ints)) (k (nth 2 ints))
+             (heads (nth 3 ints)) (q8 (equal (car args) "ggml_q8_0")) (g (ggml-of q8 n k))
+             (raw (mul n (mul (ggml-nb g) (block-bytes g)))) (cells (mul (ggml-np g) (ggml-nb g))))
+        (cond
+          ((not (path-text? path 0)) (fail "BAD_ARGS" "CPU_QD_PACK_FILE needs valid path and offset >= 0"))
+          ((or (not (fx= (dt-of sc) 7)) (fx= (numel sc) 0) (rt/tensorslot-borrowed sc)) (fail "BAD_DTYPE" "CPU_QD_PACK_FILE scale slot must be writable f16"))
+          ((not (or q8 (equal (car args) "ggml_q4_0"))) (fail "BAD_ARGS" "CPU_QD_PACK_FILE invalid args/shape/overflow"))
+          ((not (fx= (fxmod k 32) 0)) (fail "BAD_SHAPE" "CPU_QD_PACK_FILE invalid args/shape/overflow"))
+          ((and (fx> heads 0) (or (fx> heads n) (not (fx= (fxmod n heads) 0)) (not (fx= (fxmod (fx/ n heads) 2) 0))))
+           (fail "BAD_ARGS" "CPU_QD_PACK_FILE invalid args/shape/overflow"))
+          ((or (fx< raw 0) (fx> raw (MAX-TENSOR-BYTES)) (fx< (mul cells 512) 0)
+               (fx> (mul cells (panel-bytes g)) (MAX-TENSOR-BYTES)))
+           (fail "OVERFLOW" "CPU_QD_PACK_FILE invalid args/shape/overflow"))
+          ((not (fx= (numel sc) (fx* cells 16))) (fail "BAD_SHAPE" "CPU_QD_PACK_FILE scale slot numel mismatch"))
+          (t (let ((f (open-client-file st path "CPU_QD_PACK_FILE cannot open its source")))
+               (if (eq (car f) 'err)
+                 (fail (case (rt/rterr-code (cdr f)) ("ERR_IO" "IO_ERROR") ("ERR_INVALID_ARG" "BAD_ARGS") (else (rt/rterr-code (cdr f))))
+                       (rt/rterr-msg (cdr f)))
+                 (let ((r (pack-open-file st g (cdr f) off n heads sc))) (pg/path-guard-close-fd! (cdr f)) r))))))))
+
+  ;; True for a tensor that TBE_MMAP_OPEN mapped from a file. Other borrowed owners are not TBE mappings. Fail closed
+  ;; for borrowed slots if the ledger is inaccessible.
+  (def compat-pfe-mapped? ((st rt/RtState) (x rt/TensorSlot)) -> bool !ffi
+    (and (rt/tensorslot-borrowed x)
+         (let ((ses (session-of st))) (or (null ses) (map-has (pfesession-maps ses) (rt/tensorslot-handle x))))))
+
+  ;; Maps a regular file at a kernel-chosen address. Read-only is PROT_READ; both modes use MAP_SHARED.
+  (def- map-file ((fd i64) (n i64) (writable bool)) -> i64 !ffi
+    (let ((p (c-mmap 0 n (if writable 3 1) 1 fd 0)))
+      (cond
+        ((or (= p -1) (= p 18446744073709551615)) 0)
+        ((= p 0) (c-munmap p n) 0)
+        (t (c-madvise p n 1) p))))
+
+  ;; Allocates blocks for a writable map. Filesystems without support answer EOPNOTSUPP or EINVAL, which is fine.
+  (def- reserve-blocks? ((fd i64) (n i64)) -> bool !ffi
+    (let ((rc (c-fallocate fd 0 n))) (or (fx= rc 0) (fx= rc 95) (fx= rc 22))))
+
+  ;; Publishes the pointer and borrowed bit together. Any failed publication unmaps the new region.
+  (def- adopt-map! ((st rt/RtState) (dt i64) (p i64) (n i64) (bytes i64) (writable bool)) -> Reply !ffi
+    (let* ((ses (session-of st)) (r (if (null ses) (wrong-thread) (rt/rt-tensor-alloc-borrowed! st dt (list n) p))))
+      (cond
+        ((null ses) (c-munmap p bytes) r)
+        ((eq (car r) 'err) (c-munmap p bytes) (fail "ERR_OOM" (rt/rterr-msg (cdr r))))
+        (t (let ((h (rt/tensorslot-handle (cdr r))))
+             (if (save-session! st (pfesession-with-maps ses (map-put (pfesession-maps ses) h (make-mmapfile p bytes writable))))
+               (rt/ok-val h)
+               (progn
+                 (rt/rt-tensor-free! st h)
+                 (c-munmap p bytes)
+                 (fail "ERR_OOM" "no free handle for the TBE mmap ledger"))))))))
+
+  ;; Flushes writable mappings as legacy FREE did, then unmaps. A failed unmap leaves the record for retry.
+  (def- close-map! ((st rt/RtState) (h i64)) -> Reply !ffi
+    (let ((ses (session-of st)))
+      (cond
+        ((null ses) (wrong-thread))
+        ((not (map-has (pfesession-maps ses) h)) (fail "ERR_STALE_HANDLE" "stale TBE mmap handle"))
+        (t (let* ((maps (pfesession-maps ses)) (entry (map-get maps h)) (base (mmapfile-base entry)) (bytes (mmapfile-bytes entry)))
+             (if (mmapfile-writable entry) (c-msync base bytes 4) 0)
+             (if (not (fx= (c-munmap base bytes) 0)) (fail "ERR_IO" "TBE_MMAP_CLOSE munmap failed")
+               (progn
+                 (rt/rt-tensor-free! st h)
+                 (save-session! st (pfesession-with-maps ses (map-del maps h)))
+                 (rt/ok-val ""))))))))
+
+  ;; Visits every mapping even if an earlier unmap fails; retains the first error.
+  (def- close-maps! ((st rt/RtState) (ids (list i64)) (first Reply)) -> Reply !ffi
+    (if (null ids) first
+      (let ((r (close-map! st (car ids))))
+        (close-maps! st (cdr ids) (if (eq (car first) 'err) first r)))))
+
+  ;; Unmaps every file and forgets the session directory, even for poisoned sessions. If an unmap fails, both stay for a
+  ;; retry. Repeated calls are safe.
+  (def compat-pfe-teardown! ((st rt/RtState)) -> Reply !ffi
+    (let ((ses (session-of st)))
+      (if (null ses) (wrong-thread)
+        (let ((r (close-maps! st (map-keys (pfesession-maps ses)) (rt/ok-val ""))))
+          (if (eq (car r) 'ok) (save-session! st (make-pfesession "" nil (map))) nil)
+          r))))
+
+  ;; Invalidates one mapped tensor without unlinking the backing file.
+  (def- tbe-mmap-close ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((_ (live-session st)))
+      (let ((h (if (fx= (length args) 1) (tok-handle (car args)) -1)))
+        (if (fx< h 0) (fail "ERR_PARSE" "TBE_MMAP_CLOSE expects one tensor handle")
+          (close-map! st h)))))
+
+  ;; Checks an open table file and maps it. A writable map needs a second, writable descriptor for the same file,
+  ;; which comes from the guarded one, so the path is never looked up again.
+  (def- map-table ((st rt/RtState) (fd i64) (dt i64) (n i64) (bytes i64) (writable bool)) -> Reply !ffi
+    (let ((size (pg/path-guard-fd-size fd)))
+      (cond
+        ((fx< size 0) (fail "ERR_IO" "TBE_MMAP_OPEN fstat failed"))
+        ((and writable (not (fx= (owner-of fd) (c-geteuid))))
+         (fail "ERR_INVALID_ARG" "refusing to replace an existing non-regular, symlinked or foreign-owned file"))
+        ((fx< size bytes) (fail "ERR_INVALID_ARG" "TBE_MMAP_OPEN file smaller than requested numel * dtype_size"))
+        (t
+         (let ((wfd (if writable (c-openat -100 (cat "/proc/self/fd/" (str fd)) 524290 0) fd)))
+           (if (fx< wfd 0) (fail "ERR_IO" "TBE_MMAP_OPEN failed to open file")
+             (let* ((backed (or (not writable) (reserve-blocks? wfd bytes))) (p (if backed (map-file wfd bytes writable) 0)))
+               (if writable (pg/path-guard-close-fd! wfd) 0)
+               (cond
+                 ((not backed)
+                  (fail "ERR_IO" "TBE_MMAP_OPEN posix_fallocate failed (insufficient disk space or I/O error)"))
+                 ((= p 0) (fail "ERR_IO" "TBE_MMAP_OPEN mmap failed"))
+                 (t (adopt-map! st dt p n bytes writable))))))))))
+
+  ;; Opens a table file as a tensor without copying it. Writes through a writable map reach the file.
+  (def- tbe-mmap-open ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((_ (live-session st)))
+      (let* ((argc (length args)) (ok (or (fx= argc 3) (fx= argc 4))) (path (if ok (car args) ""))
+             (dt (if ok (tok-dtype (nth 1 args)) -1)) (n (if ok (tok-int (nth 2 args)) nil)) (flag (if (fx= argc 4) (nth 3 args) "0"))
+             (writable (or (equal flag "1") (equal flag "writable=1"))))
+        (cond
+          ((not ok) (fail "ERR_PARSE" "TBE_MMAP_OPEN expects 3 or 4 args: <path> <dtype> <numel> [writable=0|1]"))
+          ((or (fx< dt 0) (null n)) (fail "ERR_PARSE" "bad TBE_MMAP_OPEN dtype or numel"))
+          ((not (or writable (equal flag "0") (equal flag "writable=0"))) (fail "ERR_PARSE" "bad TBE_MMAP_OPEN writable flag"))
+          ((rt/rt-is-cuda st) (fail "ERR_INVALID_ARG" "TBE_MMAP_OPEN not supported on CUDA backend"))
+          ((or (equal path "") (not (member dt (list 0 7 8 9))) (fx<= n 0))
+           (fail "ERR_INVALID_ARG" "invalid TBE_MMAP_OPEN args (require non-empty path, f32/bf16/f16/u8, numel > 0)"))
+          ((not (path-text? path 0)) (fail "ERR_INVALID_ARG" "TBE_MMAP_OPEN path contains control byte"))
+          ((or (fx< (mul n 4) 0) (fx> (fx* n (rt/dtype-size dt)) (MAX-TENSOR-BYTES)))
+           (fail "ERR_INVALID_ARG" "TBE_MMAP_OPEN byte size overflow or exceeds limit"))
+          (t (m/let-ok ((fd (open-client-file st path "TBE_MMAP_OPEN failed to open file")))
+               (let ((r (map-table st fd dt n (fx* n (rt/dtype-size dt)) writable))) (pg/path-guard-close-fd! fd) r)))))))
+
+  ;; ---- Thread placement ----
+
+  ;; Adds up idle and I/O-wait ticks for each "cpuN" line of the kernel's statistics.
+  (def- idle-ticks ((lines (list str)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null lines) acc
+      (let* ((f (s/split-char (car lines) 32)) (name (car f))
+             (cpu (if (and (s/starts-with name "cpu") (fx>= (length f) 6)) (tok-int (sub name 3 (len name))) nil))
+             (idle (if (null cpu) nil (tok-int (nth 4 f)))) (wait (if (null cpu) nil (tok-int (nth 5 f)))))
+        (idle-ticks (cdr lines) (if (or (null cpu) (null idle) (null wait)) acc (map-put acc cpu (fx+ idle wait)))))))
+
+  ;; Reads up to n bytes from an open file at off, stopping at its end, and returns the byte count.
+  (def- read-some! ((fd i64) (dst i64) (off i64) (n i64)) -> i64 !ffi
+    (let ((got (if (fx= off n) 0 (c-pread fd (fx+ dst off) (fx- n off) off))))
+      (if (fx> got 0) (read-some! fd dst (fx+ off got) n) off)))
+
+  ;; Opens the kernel's statistics, or returns -1.
+  (def- open-stat () -> i64 !ffi
+    (let ((ref (pg/path-confine "/proc/stat" "" (list "/proc"))))
+      (if (eq (car ref) 'err) -1
+        (let ((fd (pg/path-open-regular (cdr ref)))) (pg/path-close! (cdr ref)) (if (eq (car fd) 'ok) (cdr fd) -1)))))
+
+  ;; Samples idle ticks per CPU; an unreadable file gives an empty map.
+  (def- sample-idle ((st rt/RtState)) -> (map i64 i64) !ffi
+    (let ((mem (rt/rt-host-alloc! st 4194304)))
+      (if (eq (car mem) 'err) (map)
+        (let* ((buf (cdr mem)) (fd (open-stat)) (n (if (fx>= fd 0) (read-some! fd buf 0 4194303) 0))
+               (text (ffi-read-cstr buf (fx+ n 1))))
+          (if (fx>= fd 0) (pg/path-guard-close-fd! fd) 0)
+          (rt/rt-host-free! st buf)
+          (idle-ticks (s/split-char (if (null text) "" text) 10) (map))))))
+
+  ;; CPUs in a 128-byte affinity mask, in descending order.
+  (def- mask-cpus ((mask i64) (c i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx= c 1024) acc
+      (mask-cpus mask (fx+ c 1) (if (fx= (fxand (fxshr (ffi-read-u8 mask (fx/ c 8)) (fxmod c 8)) 1) 1) (cons c acc) acc))))
+
+  ;; The CPU that gained the most idle ticks between two samples; the last of equals wins.
+  (def- idlest ((cpus (list i64)) (a (map i64 i64)) (b (map i64 i64)) (best i64) (gain i64)) -> i64
+    (if (null cpus) best
+      (let ((g (fx- (map-get-or b (car cpus) 0) (map-get-or a (car cpus) 0))))
+        (if (fx>= g gain) (idlest (cdr cpus) a b (car cpus) g) (idlest (cdr cpus) a b best gain)))))
+
+  ;; Copies a list without one element.
+  (def- without ((xs (list i64)) (x i64)) -> (list i64)
+    (cond ((null xs) nil) ((fx= (car xs) x) (cdr xs)) (t (cons (car xs) (without (cdr xs) x)))))
+
+  ;; Picks the n idlest CPUs, most idle first.
+  (def- pick-cpus ((cpus (list i64)) (a (map i64 i64)) (b (map i64 i64)) (n i64)) -> (list i64)
+    (if (fx= n 0) nil
+      (let ((c (idlest cpus a b (car cpus) 0))) (cons c (pick-cpus (without cpus c) a b (fx- n 1))))))
+
+  ;; Sets the mask bits of the chosen CPUs.
+  (def- set-cpus! ((mask i64) (cpus (list i64))) -> i64 !ffi
+    (if (null cpus) 0
+      (let ((at (fx/ (car cpus) 8)))
+        (ffi-write-u8 mask at (fxor (ffi-read-u8 mask at) (fxshl 1 (fxmod (car cpus) 8))))
+        (set-cpus! mask (cdr cpus)))))
+
+  ;; Stores an integer list as i64 elements.
+  (def- put-ints! ((p i64) (xs (list i64)) (i i64)) -> i64 !ffi
+    (if (null xs) 0 (progn (ffi-write-i64 p (fx* i 8) (car xs)) (put-ints! p (cdr xs) (fx+ i 1)))))
+
+  ;; Restricts the calling thread to one idle CPU per session thread and returns those CPUs, or an empty tensor when
+  ;; placement is unavailable. Worker threads start later and inherit the set, so the kernel may still move a worker
+  ;; within it. A second call chooses among the CPUs of the first.
+  (def- pool-pin ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((_ (fused-open st "CPU_POOL_PIN" "w" 1 args)))
+      (if (not (equal (car args) "idle")) (cfail "CPU_POOL_PIN" "ERR_PARSE" "mode must be idle")
+        (with-scratch (mask st 128 "ERR_OOM")
+          (let* ((n (imax 1 (rt/rt-num-threads st))) (rc (c-getaffinity 0 128 mask)) (cpus (if (fx>= rc 0) (mask-cpus mask 0 nil) nil))
+                 (a (if (fx>= (length cpus) n) (sample-idle st) (map))) (_w (if (null (map-keys a)) 0 (c-usleep 100000)))
+                 (b (if (null (map-keys a)) a (sample-idle st)))
+                 (chosen (if (null (map-keys b)) nil (pick-cpus cpus a b n))))
+            (rt/rt-memset mask 0 128)
+            (set-cpus! mask chosen)
+            ;; The reply comes first, so a failed verb leaves the thread where it was.
+            (m/let-ok ((out (alloc! st 4 (list (length chosen)) "ERR_OOM")))
+              (if (or (null chosen) (fx= (c-setaffinity 0 128 mask) 0)) (put-ints! (ptr out) chosen 0)
+                (rt/rt-memset (ptr out) 255 (rt/tensorslot-nbytes out)))
+              (done out)))))))
+
+  ;; ---- Llama models ----
+
+  ;; One projection matrix. kind: 0 f32 rows, 1 packed ggml q8_0, 2 packed ggml q4_0, 3 q4_g32 rows, 4 f16 rows,
+  ;; 5 int8 rows. w holds the weights and s the scales, if any.
+  (struct Proj (kind i64) (w i64) (s i64))
+
+  ;; Weights and KV pools of one layer; n1 and n2 are the RMSNorm weights before attention and before the MLP.
+  (struct Layer (n1 i64) (q Proj) (k Proj) (v Proj) (o Proj) (n2 i64) (gate Proj) (up Proj) (down Proj) (kp Pool) (vp Pool))
+
+  ;; Sizes shared by a model's tensors: width, MLP width, heads, KV heads, head width, vocabulary, positions covered
+  ;; by the rotary tables, and positions per KV block.
+  (struct Dims (d i64) (ff i64) (nh i64) (nk i64) (hd i64) (v i64) (npos i64) (bsz i64))
+
+  ;; A whole model. table is its KV block table.
+  (struct Model (dims Dims) (eps f64) (scale f64) (emb i64) (fnorm i64) (lm Proj) (cos i64) (sin i64) (table i64) (layers (list Layer)))
+
+  ;; f32 activation buffers for up to M rows, an f64 attention row, and one row of quantized activations.
+  (struct Work (x i64) (h i64) (r i64) (q i64) (att i64) (k i64) (v i64) (gate i64) (up i64) (logits i64) (acc i64) (qa i64))
+
+  ;; Width of a K or V row.
+  (def- kv-width ((g Dims)) -> i64 (fx* (dims-nk g) (dims-hd g)))
+
+  ;; Bytes that work-at needs for m rows, or -1 on overflow.
+  (def- work-bytes ((g Dims) (m i64)) -> i64
+    (let ((d (dims-d g)) (ff (dims-ff g)))
+      (add (mul m (mul 4 (add (add (mul 5 d) (mul 2 (kv-width g))) (add (mul 2 ff) (dims-v g)))))
+           (mul 8 (add (dims-hd g) (add 1 (imax d ff)))))))
+
+  ;; Carves the buffers out of one block. The f64 parts come first to stay aligned.
+  (def- work-at ((p i64) (g Dims) (m i64)) -> Work
+    (let* ((d (dims-d g)) (qa (fx+ p (fx* (dims-hd g) 8))) (x (fx+ qa (fx* (fx+ (imax d (dims-ff g)) 1) 8))) (md (fx* (fx* m d) 4))
+           (mk (fx* (fx* m (kv-width g)) 4)) (mf (fx* (fx* m (dims-ff g)) 4)) (k (fx+ x (fx* 5 md))) (gate (fx+ k (fx* 2 mk))))
+      (make-work x (fx+ x md) (fx+ x (fx* 2 md)) (fx+ x (fx* 3 md)) (fx+ x (fx* 4 md)) k (fx+ k mk) gate (fx+ gate mf)
+                 (fx+ gate (fx* 2 mf)) p qa)))
+
+  ;; Largest magnitude among 32 activations, or -1.0 when one is not finite.
+  (def- block-peak ((a i64) (i i64) (peak f64)) -> f64 !ffi
+    (if (fx= i 32) peak
+      (let ((x (f32@ a i)))
+        (if (not (finite? x)) -1.0 (let ((v (bits->f64 (abs-bits x)))) (block-peak a (fx+ i 1) (if (f64> v peak) v peak)))))))
+
+  ;; Quantizes 32 activations to integers in [-127, 127], ties to even, by adding and removing 1.5 * 2^52.
+  (def- block-codes! ((a i64) (qa i64) (inv f64) (i i64)) -> i64 !ffi
+    (if (fx= i 32) 0
+      (let ((q (f64->int (f64- (f64+ (f32-round (f64* (f32@ a i) inv)) 6755399441055744.0) 6755399441055744.0))))
+        (ffi-write-i32 qa (fx* i 4) (imin 127 (imax -127 q)))
+        (block-codes! a qa inv (fx+ i 1)))))
+
+  ;; Quantizes blocks b.. of a row into i32 codes at qa, with f32 block scales behind all codes. Returns false when an
+  ;; activation or a scale is not finite.
+  (def- quant-row! ((a i64) (qa i64) (b i64) (nb i64)) -> bool !ffi
+    (if (fx= b nb) t
+      (let* ((src (fx+ a (fx* b 128))) (peak (block-peak src 0 0.0)) (h (f32->f16-bits (f32-round (f64/ peak 127.0)))))
+        (if (or (f64< peak 0.0) (fx= (fxand h 31744) 31744)) nil
+          (progn
+            (f32! (fx+ qa (fx* nb 128)) b (f16-bits->f32 h))
+            (block-codes! src (fx+ qa (fx* b 128)) (if (fx= h 0) 0.0 (f32-round (f64/ 127.0 peak))) 0)
+            (quant-row! a qa (fx+ b 1) nb))))))
+
+  ;; Integer dot of one packed block row with 32 activation codes.
+  (def- ggml-dot ((q8 bool) (w i64) (qa i64) (i i64) (acc i64)) -> i64 !ffi
+    (if (fx= i (if q8 32 16)) acc
+      (let ((b (ffi-read-u8 w (fx+ (fx* (fx/ i 4) 64) (fxmod i 4)))))
+        (ggml-dot q8 w qa (fx+ i 1)
+                  (fx+ acc (if q8 (fx* (fx- b 128) (i32@ qa i))
+                             (fx+ (fx* (fx- (fxand b 15) 8) (i32@ qa i)) (fx* (fx- (fxshr b 4) 8) (i32@ qa (fx+ i 16))))))))))
+
+  ;; One output of a ggml projection: block dots scaled by weight and activation scale, summed in f32.
+  (def- ggml-cell ((g Ggml) (p Proj) (qa i64) (row i64) (b i64) (acc f64)) -> f64 !ffi
+    (if (fx= b (ggml-nb g)) acc
+      (let* ((at (ggml-at g row b)) (lane (fxmod row 16))
+             (dot (ggml-dot (ggml-q8 g) (fx+ (proj-w p) (fx+ (fx* at (panel-bytes g)) (fx* lane 4))) (fx+ qa (fx* b 128)) 0 0))
+             (scale (f32-round (f64* (num@ (proj-s p) 7 (fx+ (fx* at 16) lane)) (f32@ (fx+ qa (fx* (ggml-nb g) 128)) b)))))
+        (ggml-cell g p qa row (fx+ b 1) (f32-round (f64+ acc (f32-round (f64* (f64 dot) scale))))))))
+
+  ;; Dot of f32 activations with a row of q4_g32, f16 or int8 weights, starting at column j.
+  (def- row-dot ((p Proj) (a i64) (row i64) (j i64) (k i64) (acc f64)) -> f64 !ffi
+    (if (fx= j k) acc
+      (row-dot p a row (fx+ j 1) k
+               (f64+ acc (f64* (f32@ a j)
+                               (case (proj-kind p)
+                                 (3 (f64* (f64 (fx- (nibble (fx+ (proj-w p) (fx* row (fx/ k 2))) j) 8))
+                                          (f32@ (proj-s p) (fx+ (fx* row (fx/ k 32)) (fx/ j 32)))))
+                                 (4 (num@ (proj-w p) 7 (fx+ (fx* row k) j)))
+                                 (else (let ((b (ffi-read-u8 (proj-w p) (fx+ (fx* row k) j)))) (f64 (if (fx> b 127) (fx- b 256) b))))))))))
+
+  ;; Fills outputs i.. of one activation row for any kind but f32.
+  (def- project-row! ((p Proj) (g Ggml) (a i64) (qa i64) (out i64) (n i64) (k i64) (i i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn
+        (f32! out i (case (proj-kind p)
+                      ((1 2) (ggml-cell g p qa i 0 0.0))
+                      (5 (f64* (f32-round (row-dot p a i 0 k 0.0)) (f32@ (proj-s p) i)))
+                      (else (row-dot p a i 0 k 0.0))))
+        (project-row! p g a qa out n k (fx+ i 1)))))
+
+  ;; out[m, n] = in[m, k] times the transpose of a projection. Returns false when quantization fails.
+  (def- project! ((p Proj) (in i64) (out i64) (m i64) (n i64) (k i64) (qa i64)) -> bool !ffi
+    (cond
+      ((fx= m 0) t)
+      ((fx= (proj-kind p) 0) (matmul-f32! in (proj-w p) out 0 m n k) t)
+      ((and (or (fx= (proj-kind p) 1) (fx= (proj-kind p) 2)) (not (quant-row! in qa 0 (fx/ k 32)))) nil)
+      (t (project-row! p (ggml-of (fx= (proj-kind p) 1) n k) in qa out n k 0)
+         (project! p (fx+ in (fx* k 4)) (fx+ out (fx* n 4)) (fx- m 1) n k qa))))
+
+  ;; out[i] = x[i] * scale * w[i], rounding twice.
+  (def- scale-by! ((x i64) (w i64) (out i64) (scale f64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn (f32! out i (f64* (f32-round (f64* (f32@ x i) scale)) (f32@ w i))) (scale-by! x w out scale (fx+ i 1) n))))
+
+  ;; RMSNorm of m rows of width d.
+  (def- norm-rows! ((x i64) (w i64) (out i64) (d i64) (eps f64) (m i64)) -> i64 !ffi
+    (if (fx= m 0) 0
+      (let* ((mean (f32-round (f64* (f32-round (simd/simd-dot-f32 x x d)) (f32-round (f64/ 1.0 (f64 d))))))
+             (scale (f32-round (f64/ 1.0 (f32-round (f64sqrt (f32-round (f64+ mean eps))))))))
+        (scale-by! x w out scale 0 d)
+        (norm-rows! (fx+ x (fx* d 4)) w (fx+ out (fx* d 4)) d eps (fx- m 1)))))
+
+  ;; Rotates the pairs of one head in place. A table row holds the head's cosines and sines for both halves.
+  (def- spin-head! ((p i64) (cos-r i64) (sin-r i64) (half i64) (i i64)) -> i64 !ffi
+    (if (fx= i half) 0
+      (let ((a (f32@ p i)) (b (f32@ p (fx+ half i))))
+        (f32! p i (f64+ (f64* a (f64@ cos-r i)) (f64* b (f64@ sin-r i))))
+        (f32! p (fx+ half i) (f64+ (f64* b (f64@ cos-r (fx+ half i))) (f64* a (f64@ sin-r (fx+ half i)))))
+        (spin-head! p cos-r sin-r half (fx+ i 1)))))
+
+  ;; Rotates n consecutive heads at one position.
+  (def- spin-heads! ((mo Model) (p i64) (pos i64) (n i64)) -> i64 !ffi
+    (if (fx= n 0) 0
+      (let* ((hd (dims-hd (model-dims mo))) (at (fx* (fx* pos hd) 8)))
+        (spin-head! p (fx+ (model-cos mo) at) (fx+ (model-sin mo) at) (fx/ hd 2) 0)
+        (spin-heads! mo (fx+ p (fx* hd 4)) pos (fx- n 1)))))
+
+  ;; Rotates K rows and stores K and V rows r.. at their positions.
+  (def- store-kv! ((mo Model) (l Layer) (w Work) (pos i64) (r i64) (m i64)) -> i64 !ffi
+    (if (fx= r m) 0
+      (let* ((g (model-dims mo)) (at (fx* (fx* r (kv-width g)) 4)) (p (fx+ pos r)) (bsz (dims-bsz g))
+             (blk (i32@ (model-table mo) (fx/ p bsz))) (k (fx+ (work-k w) at)))
+        (spin-heads! mo k p (dims-nk g))
+        (put-token! (layer-kp l) k blk (fxmod p bsz) 0)
+        (put-token! (layer-vp l) (fx+ (work-v w) at) blk (fxmod p bsz) 0)
+        (store-kv! mo l w pos (fx+ r 1) m))))
+
+  ;; Attends rows r.. to every position up to their own.
+  (def- attend! ((mo Model) (l Layer) (w Work) (pos i64) (r i64) (m i64)) -> i64 !ffi
+    (if (fx= r m) 0
+      (let* ((g (model-dims mo)) (at (fx* (fx* r (dims-d g)) 4)) (q (fx+ (work-q w) at)) (p (fx+ pos r)))
+        (spin-heads! mo q p (dims-nh g))
+        (paged-heads! (make-paged (layer-kp l) (layer-vp l) (model-scale mo) (work-acc w)) q (fx+ (work-att w) at)
+                      (model-table mo) 0 (dims-nh g) (fx+ p 1))
+        (attend! mo l w pos (fx+ r 1) m))))
+
+  ;; Runs layers in order on m rows at positions pos... h holds the normalized input of the next layer. With quiet set
+  ;; the last layer only stores its K and V, for callers that need no logits.
+  (def- run-layers! ((mo Model) (w Work) (ls (list Layer)) (pos i64) (m i64) (quiet bool)) -> bool !ffi
+    (if (null ls) t
+      (let* ((l (car ls)) (g (model-dims mo)) (d (dims-d g)) (ff (dims-ff g)) (kw (kv-width g)) (qa (work-qa w))
+             (h (work-h w)) (md (fx* m d)) (last (null (cdr ls))))
+        (and (project! (layer-q l) h (work-q w) m d d qa)
+             (project! (layer-k l) h (work-k w) m kw d qa)
+             (project! (layer-v l) h (work-v w) m kw d qa)
+             (progn (store-kv! mo l w pos 0 m) t)
+             (or (and quiet last)
+                 (and (progn (attend! mo l w pos 0 m) t)
+                      (project! (layer-o l) (work-att w) (work-r w) m d d qa)
+                      (progn
+                        (simd/simd-axpy-f32 (work-r w) 1.0 (work-x w) md)
+                        (norm-rows! (work-r w) (layer-n2 l) h d (model-eps mo) m)
+                        t)
+                      (project! (layer-gate l) h (work-gate w) m ff d qa)
+                      (project! (layer-up l) h (work-up w) m ff d qa)
+                      (progn (simd/simd-swiglu-f32 (work-gate w) (work-gate w) (work-up w) (fx* m ff)) t)
+                      (project! (layer-down l) (work-gate w) (work-x w) m d ff qa)
+                      (progn
+                        (simd/simd-axpy-f32 (work-x w) 1.0 (work-r w) md)
+                        (norm-rows! (work-x w) (if last (model-fnorm mo) (layer-n1 (cadr ls))) h d (model-eps mo) m)
+                        t)
+                      (run-layers! mo w (cdr ls) pos m quiet)))))))
+
+  ;; Copies the embedding rows of tokens into x.
+  (def- embed! ((mo Model) (x i64) (toks (list i64))) -> i64 !ffi
+    (if (null toks) 0
+      (let ((row (fx* (dims-d (model-dims mo)) 4)))
+        (rt/rt-memcpy x (fx+ (model-emb mo) (fx* (car toks) row)) row)
+        (embed! mo (fx+ x row) (cdr toks)))))
+
+  ;; Runs consecutive tokens from position pos, appending to the KV pools and leaving one logit row per token unless
+  ;; quiet. Returns false when a quantized projection saw a nonfinite value.
+  (def- forward! ((mo Model) (w Work) (toks (list i64)) (pos i64) (quiet bool)) -> bool !ffi
+    (let* ((g (model-dims mo)) (m (length toks)))
+      (embed! mo (work-x w) toks)
+      (norm-rows! (work-x w) (layer-n1 (car (model-layers mo))) (work-h w) (dims-d g) (model-eps mo) m)
+      (and (run-layers! mo w (model-layers mo) pos m quiet)
+           (or quiet (project! (model-lm mo) (work-h w) (work-logits w) m (dims-v g) (dims-d g) (work-qa w))))))
+
+  ;; Lowest index of the largest logit with the f32 logit sum, or index -1 when a logit or the sum is not finite.
+  (def- probe ((p i64) (i i64) (n i64) (best i64) (top f64) (sum f64)) -> (pair i64 f64) !ffi
+    (if (fx= i n) (cons (if (finite? (f32-round sum)) best -1) (f32-round sum))
+      (let ((x (f32@ p i)))
+        (cond
+          ((not (finite? x)) (cons -1 (NAN)))
+          ((or (fx< best 0) (f64> x top)) (probe p (fx+ i 1) n i x (f64+ sum x)))
+          (t (probe p (fx+ i 1) n best top (f64+ sum x)))))))
+
+  ;; Greedy token of logit row r, or -1.
+  (def- greedy ((mo Model) (w Work) (r i64)) -> i64 !ffi
+    (let ((v (dims-v (model-dims mo)))) (car (probe (fx+ (work-logits w) (fx* (fx* r v) 4)) 0 v -1 0.0 0.0))))
+
+  ;; ---- Llama descriptors ----
+
+  ;; Storage of an ordinary tensor with this dtype and element count, or 0.
+  (def- weight ((st rt/RtState) (h i64) (dt i64) (n i64)) -> i64 !ffi
+    (let ((x (live st h)))
+      (if (or (null x) (not (is? x dt n)) (fx= n 0) (compat-pfe-mapped? st x) (compat-pfe-kv-pool? st x)) 0
+        (ptr x))))
+
+  ;; Reads sizes from descriptor word at: layers, d, ff, heads, KV heads, head width, vocabulary, positions, table
+  ;; width, block size, and the f32 bits of eps and the attention scale.
+  (def- dims-at ((p i64) (at i64)) -> Dims !ffi
+    (make-dims (i64@ p (fx+ at 1)) (i64@ p (fx+ at 2)) (i64@ p (fx+ at 3)) (i64@ p (fx+ at 4)) (i64@ p (fx+ at 5)) (i64@ p (fx+ at 6))
+               (i64@ p (fx+ at 7)) (i64@ p (fx+ at 9))))
+
+  ;; True when n is in [lo, 2^31).
+  (def- i32-from? ((n i64) (lo i64)) -> bool (and (fx>= n lo) (fx<= n 2147483647)))
+
+  ;; True for sizes a model can have. Every product of two of them is then far from overflow.
+  (def- dims-ok? ((g Dims)) -> bool
+    (let ((d (dims-d g)) (hd (dims-hd g)) (nh (dims-nh g)) (nk (dims-nk g)))
+      (and (i32-from? d 1) (i32-from? (dims-ff g) 1) (i32-from? nh 1) (i32-from? nk 1) (i32-from? hd 2) (fx= (fxmod hd 2) 0)
+           (fx= (fxmod nh nk) 0) (fx= (mul nh hd) d) (fx>= (dims-v g) 1) (fx<= (dims-v g) 16777216)
+           (i32-from? (dims-npos g) 1) (fx>= (dims-bsz g) 1) (fx<= (dims-bsz g) 64)
+           (fx>= (mul d d) 0) (fx>= (mul (dims-ff g) d) 0) (fx>= (mul (dims-npos g) hd) 0))))
+
+  ;; Low f32 of a descriptor word.
+  (def- word-f32 ((p i64) (i i64)) -> f64 !ffi (f32-bits->f64 (ffi-read-u32 p (fx* i 8))))
+
+  ;; True when eps is finite and not negative, and the attention scale is finite and positive.
+  (def- scalars-ok? ((p i64) (at i64)) -> bool !ffi
+    (let ((eps (word-f32 p (fx+ at 10))) (scale (word-f32 p (fx+ at 11))))
+      (and (finite? eps) (not (f64< eps 0.0)) (finite? scale) (f64> scale 0.0))))
+
+  ;; Checks handles i.. of n in a KV list: 0 ok, 1 not positive, 2 repeated or already used. used grows into the
+  ;; second result, so a draft's pools can be checked against the target's.
+  (def- pools-distinct ((kv i64) (i i64) (n i64) (used (map i64 bool))) -> (pair i64 (map i64 bool)) !ffi
+    (if (fx= i n) (cons 0 used)
+      (let ((h (i64@ kv i)))
+        (cond ((fx<= h 0) (cons 1 used)) ((map-has used h) (cons 2 used)) (t (pools-distinct kv (fx+ i 1) n (map-put used h t)))))))
+
+  ;; K and V pools of a layer when both fit the model, or nil.
+  (def- layer-pools ((st rt/RtState) (kv i64) (g Dims)) -> (? (pair Pool Pool)) !ffi
+    (let* ((k (live st (i64@ kv 0))) (v (live st (i64@ kv 1))) (kp (if (null k) nil (pool-of st k))) (vp (if (null v) nil (pool-of st v))))
+      (if (and (not (null kp)) (not (null vp)) (same-pool? kp vp) (fx= (pool-heads kp) (dims-nk g)) (fx= (pool-bsz kp) (dims-bsz g))
+               (fx= (pool-dim kp) (dims-hd g)))
+        (cons kp vp) nil)))
+
+  ;; True when a weight carries a live pack in a format other than f32.
+  (def- repacked? ((st rt/RtState) (h i64) (n i64) (k i64)) -> bool !ffi
+    (let ((raw (rt/rtstate-raw st))) (fx> (pack-format (slot-array raw) h n k 0 (slot-limit raw) 0 0) 1)))
+
+  ;; Resolves f32 layers i.. from nine handles each: norm1 q k v o norm2 gate up down.
+  (def- target-layers ((st rt/RtState) (verb str) (p i64) (kv i64) (g Dims) (strict bool) (i i64) (n i64) (acc (list Layer))) -> Reply !ffi
+    (if (fx= i n) (rt/ok-val (reverse acc))
+      (let* ((at (fx* i 9)) (d (dims-d g)) (ff (dims-ff g)) (kw (kv-width g)) (dd (fx* d d)) (fd (fx* ff d))
+             (h (lambda ((j i64)) (i64@ p (fx+ at j)))) (n1 (weight st (h 0) 0 d)) (n2 (weight st (h 5) 0 d))
+             (q (weight st (h 1) 0 dd)) (k (weight st (h 2) 0 (fx* kw d))) (v (weight st (h 3) 0 (fx* kw d))) (o (weight st (h 4) 0 dd))
+             (gt (weight st (h 6) 0 fd)) (up (weight st (h 7) 0 fd)) (dn (weight st (h 8) 0 fd))
+             (pools (layer-pools st (fx+ kv (fx* i 16)) g)))
+        (cond
+          ((or (member 0 (list n1 n2 q k v o gt up dn)) (null pools)) (fail "BAD_HANDLE" (cat "invalid layer/KV" (if (equal verb "CPU_LLAMA_SPEC_RUN") "" " handle") " in " verb)))
+          ((and strict (or (repacked? st (h 1) d d) (repacked? st (h 2) kw d) (repacked? st (h 3) kw d) (repacked? st (h 4) d d)
+                           (repacked? st (h 6) ff d) (repacked? st (h 7) ff d) (repacked? st (h 8) d ff)))
+           (fail "WPACK_ACTIVE" (cat verb " strict: non-f32 weight pack")))
+          (t (target-layers st verb p kv g strict (fx+ i 1) n
+                            (cons (make-layer n1 (make-proj 0 q 0) (make-proj 0 k 0) (make-proj 0 v 0) (make-proj 0 o 0) n2
+                                              (make-proj 0 gt 0) (make-proj 0 up 0) (make-proj 0 dn 0) (car pools) (cdr pools))
+                                  acc)))))))
+
+  ;; Adds the tensors named by descriptor words i..end. Words that name no live tensor are not operands.
+  (def- touch-words ((st rt/RtState) (edges (list i64)) (p i64) (i i64) (end i64) (write bool)) -> (list i64) !ffi
+    (if (fx= i end) edges (touch-words st (touch edges (live st (i64@ p i)) write) p (fx+ i 1) end write)))
+
+  ;; True when a handle in words i..end names a borrowed tensor.
+  (def- any-borrowed? ((st rt/RtState) (p i64) (i i64) (end i64)) -> bool !ffi
+    (and (fx< i end)
+         (let ((x (live st (i64@ p i)))) (or (and (not (null x)) (rt/tensorslot-borrowed x)) (any-borrowed? st p (fx+ i 1) end)))))
+
+  ;; Checks the memory of a model run: it writes the n pools listed at kv and reads everything in edges.
+  (def- pools-writable ((st rt/RtState) (verb str) (edges (list i64)) (kv i64) (n i64)) -> Reply !ffi
+    (cond
+      ((any-borrowed? st kv 0 n) (borrowed-pool verb))
+      ((separate? (touch-words st edges kv 0 n t)) (rt/ok-val 0))
+      (t (fail "BAD_ARGS" (cat verb " KV pool overlaps another operand")))))
+
+  ;; Resolves the f32 model at descriptor word at, whose handles from word 12 are emb norm lm_head cos sin. pools is
+  ;; the verdict on all KV handles, which ranks between the model's own handles and its layers.
+  (def- target-model ((st rt/RtState) (verb str) (p i64) (at i64) (kv i64) (table i64) (strict bool) (pools Reply)) -> Reply !ffi
+    (let* ((g (dims-at p at)) (vd (fx* (dims-v g) (dims-d g))) (ph (fx* (dims-npos g) (dims-hd g)))
+           (emb (weight st (i64@ p (fx+ at 12)) 0 vd)) (nrm (weight st (i64@ p (fx+ at 13)) 0 (dims-d g)))
+           (lm (weight st (i64@ p (fx+ at 14)) 0 vd)) (cs (weight st (i64@ p (fx+ at 15)) 1 ph)) (sn (weight st (i64@ p (fx+ at 16)) 1 ph)))
+      (cond
+        ((member 0 (list emb nrm lm cs sn)) (fail "BAD_HANDLE" (cat "invalid model handle in " verb)))
+        ((and strict (repacked? st (i64@ p (fx+ at 14)) (dims-v g) (dims-d g)))
+         (fail "WPACK_ACTIVE" (cat verb " strict: non-f32 lm_head pack")))
+        (t (m/let-ok ((_ pools) (ls (target-layers st verb (fx+ p (fx* (fx+ at 17) 8)) kv g strict 0 (i64@ p at) nil)))
+             (rt/ok-val (make-model g (word-f32 p (fx+ at 10)) (word-f32 p (fx+ at 11)) emb nrm (make-proj 0 lm 0) cs sn table ls)))))))
+
+  ;; Smallest pool of a model in blocks.
+  (def- fewest-blocks ((ls (list Layer)) (acc i64)) -> i64
+    (if (null ls) acc (fewest-blocks (cdr ls) (imin acc (pool-blocks (layer-kp (car ls)))))))
+
+  ;; Collects table entries i.. as a set, or returns nil on a repeat.
+  (def- page-set ((table i64) (i i64) (end i64) (acc (map i64 bool))) -> (? (map i64 bool)) !ffi
+    (cond ((fx= i end) acc) ((map-has acc (i32@ table i)) nil) (t (page-set table (fx+ i 1) end (map-put acc (i32@ table i) t)))))
+
+  ;; True when none of entries i.. is in the set.
+  (def- none-in? ((table i64) (i i64) (end i64) (pages (map i64 bool))) -> bool !ffi
+    (or (fx= i end) (and (not (map-has pages (i32@ table i))) (none-in? table (fx+ i 1) end pages))))
+
+  ;; True when positions [start, end) can be written: the table reaches them, every block up to them exists, and no
+  ;; block about to be written appears twice or holds an earlier position.
+  (def- writable-span? ((table i64) (width i64) (bsz i64) (start i64) (end i64) (nblk i64)) -> bool !ffi
+    (let ((first (fx/ start bsz)) (stop (blocks end bsz)))
+      (and (fx<= stop width) (table-ok? table 0 stop nblk)
+           (or (fx= start end)
+               (let ((pages (page-set table first stop (map)))) (and (not (null pages)) (none-in? table 0 first pages)))))))
+
+  ;; Reads n i32 values as a list.
+  (def- i32-list ((p i64) (i i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx= i 0) acc (i32-list p (fx- i 1) (cons (i32@ p (fx- i 1)) acc))))
+
+  ;; Checks rows r.. of verify metadata: tokens in range, consecutive positions, and slots that agree with the table.
+  (def- verify-rows-ok? ((p i64) (m i64) (g Dims) (r i64)) -> bool !ffi
+    (or (fx= r m)
+        (let ((tok (i32@ p r)) (pos (i32@ p (fx+ m r))) (slot (fx+ (fx* m 2) (fx* r 2))))
+          (and (fx>= tok 0) (fx< tok (dims-v g)) (fx= pos (fx+ (i32@ p m) r))
+               (fx= (i32@ p slot) (i32@ p (fx+ (fx* m 4) (fx/ pos (dims-bsz g)))))
+               (fx= (i32@ p (fx+ slot 1)) (fxmod pos (dims-bsz g))) (verify-rows-ok? p m g (fx+ r 1))))))
+
+  ;; Stores [-argmax, logit sum] for rows r.., or two NaNs for a row with a nonfinite logit.
+  (def- store-probes! ((mo Model) (w Work) (out i64) (r i64) (m i64)) -> i64 !ffi
+    (if (fx= r m) 0
+      (let* ((v (dims-v (model-dims mo))) (res (probe (fx+ (work-logits w) (fx* (fx* r v) 4)) 0 v -1 0.0 0.0)) (bad (fx< (car res) 0)))
+        (f32! out (fx* r 2) (if bad (NAN) (f64* -1.0 (f64 (car res)))))
+        (f32! out (fx+ (fx* r 2) 1) (if bad (NAN) (cdr res)))
+        (store-probes! mo w out (fx+ r 1) m))))
+
+  ;; Runs M tokens through an f32 model and returns [2 * M] probes. meta holds tokens[M], positions[M], KV slots[2M]
+  ;; and the block table. strict refuses weights that legacy sessions would read from a lower-precision pack.
+  (def- llama-verify ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (let ((verb "CPU_LLAMA_VERIFY_F32"))
+      (m/let-ok ((_ (fused-open st verb "rrrpn" 4 args)) (a (fused-scan st verb "rrrpn" args 0 nil nil nil)))
+        (let* ((refs (args-refs a)) (ints (args-ints a)) (desc (nth 0 refs)) (meta (nth 1 refs)) (kv (nth 2 refs)) (m (car ints))
+               (strict (if (null (cdr ints)) 0 (cadr ints))) (p (ptr desc)) (mp (ptr meta)))
+          (cond
+            ((fx> strict 1) (fail "BAD_ARGS" "CPU_LLAMA_VERIFY_F32 strict must be 0 or 1"))
+            ((not (and (fx= (dt-of desc) 4) (fx= (dt-of meta) 2) (fx= (dt-of kv) 4) (fx<= m 16)))
+             (fail "BAD_ARGS" "invalid CPU_LLAMA_VERIFY_F32 inputs"))
+            ((fx< (numel desc) 17) (fail "BAD_SHAPE" "invalid CPU_LLAMA_VERIFY_F32 geometry or metadata"))
+            (t
+             (let* ((g (dims-at p 0)) (nl (i64@ p 0)) (width (i64@ p 8)))
+               (cond
+                 ((or (fx< nl 1) (fx> nl 512) (not (fx= (numel desc) (fx+ 17 (fx* 9 nl)))) (not (fx= (numel kv) (fx* 2 nl)))
+                      (not (dims-ok? g)) (not (i32-from? width 1)) (not (fx= (numel meta) (fx+ (fx* 4 m) width))))
+                  (fail "BAD_SHAPE" "invalid CPU_LLAMA_VERIFY_F32 geometry or metadata"))
+                 ((not (scalars-ok? p 0)) (fail "BAD_ARGS" "invalid CPU_LLAMA_VERIFY_F32 geometry or metadata"))
+                 (t
+                  (m/let-ok ((mo (target-model st verb p 0 (ptr kv) (fx+ mp (fx* m 16)) (fx= strict 1)
+                                               (pool-check (car (pools-distinct (ptr kv) 0 (fx* 2 nl) (map))) "duplicate"))))
+                    (let ((pos (i32@ mp m)))
+                      (if (not (and (fx>= pos 0) (fx<= pos (fx- (dims-npos g) m)) (fx<= (blocks (fx+ pos m) (dims-bsz g)) width)
+                                    (verify-rows-ok? mp m g 0)
+                                    (writable-span? (model-table mo) width (dims-bsz g) pos (fx+ pos m) (fewest-blocks (model-layers mo) (MAX-FX)))))
+                        (fail "BAD_ARGS" "CPU_LLAMA_VERIFY_F32 metadata or block out of range")
+                        (with-scratch (ws st (work-bytes g m) "OOM")
+                          (m/let-ok ((_o (pools-writable st verb (touch-words st (touch-reads nil refs) p 12 (numel desc) nil) (ptr kv) (fx* 2 nl)))
+                                     (out (alloc! st 0 (list (fx* 2 m)) "OOM")))
+                            (let ((w (work-at ws g m)))
+                              (if (forward! mo w (i32-list mp m nil) pos nil)
+                                (progn (store-probes! mo w (ptr out) 0 m) (done out))
+                                (progn (rt/rt-tensor-free! st (rt/tensorslot-handle out)) (fail "OOM" "CPU_LLAMA_VERIFY_F32 workspace"))))))))))))))))))
+
+  ;; Turns a pools-distinct code into its error.
+  (def- pool-check ((code i64) (what str)) -> Reply
+    (case code
+      (0 (rt/ok-val 0))
+      (1 (fail "BAD_HANDLE" (cat "bad or " what " KV pool")))
+      (else (fail "BAD_ARGS" (cat "bad or " what " KV pool")))))
+
+  ;; ---- Speculative decoding ----
+
+  ;; Resolves one quantized draft matrix from its weight and scale handles. mode is a Proj kind from 1 to 3.
+  (def- quant-weight ((st rt/RtState) (mode i64) (p i64) (at i64) (n i64) (k i64)) -> (? Proj) !ffi
+    (let* ((g (ggml-of (fx= mode 1) n k)) (cells (mul (ggml-np g) (ggml-nb g))) (g32 (fx= mode 3))
+           (w (weight st (i64@ p at) 9 (if g32 (mul n (fx/ k 2)) (mul cells (panel-bytes g)))))
+           (sc (weight st (i64@ p (fx+ at 1)) (if g32 0 7) (if g32 (mul n (fx/ k 32)) (mul cells 16)))))
+      (if (or (fx= w 0) (fx= sc 0)) nil (make-proj mode w sc))))
+
+  ;; Resolves draft layers i.. from sixteen handles each, in the order of target-layers with a scale after each matrix.
+  (def- draft-layers ((st rt/RtState) (mode i64) (p i64) (kv i64) (g Dims) (i i64) (n i64) (acc (list Layer))) -> (? (list Layer)) !ffi
+    (if (fx= i n) (reverse acc)
+      (let* ((at (fx* i 16)) (d (dims-d g)) (ff (dims-ff g)) (kw (kv-width g)) (pools (layer-pools st (fx+ kv at) g))
+             (n1 (weight st (i64@ p at) 0 d)) (n2 (weight st (i64@ p (fx+ at 9)) 0 d))
+             (q (quant-weight st mode p (fx+ at 1) d d)) (k (quant-weight st mode p (fx+ at 3) kw d)) (v (quant-weight st mode p (fx+ at 5) kw d))
+             (o (quant-weight st mode p (fx+ at 7) d d)) (gt (quant-weight st mode p (fx+ at 10) ff d)) (up (quant-weight st mode p (fx+ at 12) ff d))
+             (dn (quant-weight st mode p (fx+ at 14) d ff)))
+        (if (or (fx= n1 0) (fx= n2 0) (null pools) (null q) (null k) (null v) (null o) (null gt) (null up) (null dn)) nil
+          (draft-layers st mode p kv g (fx+ i 1) n (cons (make-layer n1 q k v o n2 gt up dn (car pools) (cdr pools)) acc))))))
+
+  ;; Resolves a draft's lm_head: f16 rows when the scale word is -1, int8 rows with a scale tensor when it is a
+  ;; handle, and f32 rows otherwise.
+  (def- draft-head ((st rt/RtState) (h i64) (sc i64) (v i64) (d i64)) -> Proj !ffi
+    (cond
+      ((fx= sc -1) (make-proj 4 (weight st h 7 (fx* v d)) 0))
+      ((fx> sc 0) (let ((s (weight st sc 0 v))) (make-proj 5 (if (fx= s 0) 0 (weight st h 9 (fx* v d))) s)))
+      (t (make-proj 0 (weight st h 0 (fx* v d)) 0))))
+
+  ;; Resolves the draft model at the start of the descriptor, without its layers. Words 13.. are emb norm lm_head
+  ;; lm_scale cos sin.
+  (def- draft-model ((st rt/RtState) (p i64) (table i64)) -> (? Model) !ffi
+    (let* ((g (dims-at p 0)) (v (dims-v g)) (d (dims-d g)) (ph (fx* (dims-npos g) (dims-hd g)))
+           (emb (weight st (i64@ p 13) 0 (fx* v d))) (nrm (weight st (i64@ p 14) 0 d)) (lm (draft-head st (i64@ p 15) (i64@ p 16) v d))
+           (cs (weight st (i64@ p 17) 1 ph)) (sn (weight st (i64@ p 18) 1 ph)))
+      (if (member 0 (list emb nrm (proj-w lm) cs sn)) nil
+        (make-model g (word-f32 p 10) (word-f32 p 11) emb nrm lm cs sn table nil))))
+
+  ;; A decode that is ready to run. draft is nil when k-draft is 0.
+  (struct Job (target Model) (draft (? Model)) (work Work) (eos (list i64)) (k-draft i64) (max-new i64) (d-base i64) (t-base i64))
+
+  ;; Progress of a decode. out holds emitted tokens, newest first, and n counts them. pending is the last one, which
+  ;; no target KV row covers yet, and cur is its position. feed holds the tokens the draft has not seen, from position
+  ;; d-kv. d-done and t-done count committed KV rows. status is 0, or 2 after a nonfinite result. finish is 1 after a
+  ;; stop token. zeros counts rounds in a row without an accepted token, and skip the plain steps left to back off.
+  ;; td and tv are running costs of a draft step and a verify round in nanoseconds.
+  (struct Spec (out (list i64)) (n i64) (accepted i64) (drafted i64) (rounds i64) (status i64) (finish i64) (cur i64) (pending i64)
+               (feed (list i64)) (d-kv i64) (d-done i64) (t-done i64) (k i64) (zeros i64) (skip i64) (td f64) (tv f64))
+
+  ;; Same progress with a failure recorded.
+  (def- broken ((s Spec)) -> Spec
+    (make-spec (spec-out s) (spec-n s) (spec-accepted s) (spec-drafted s) (spec-rounds s) 2 (spec-finish s) (spec-cur s) (spec-pending s)
+               (spec-feed s) (spec-d-kv s) (spec-d-done s) (spec-t-done s) (spec-k s) (spec-zeros s) (spec-skip s) (spec-td s) (spec-tv s)))
+
+  ;; Monotonic clock in nanoseconds.
+  (def- now-ns () -> f64 !ffi
+    (let* ((buf (ffi-alloc-buf 16)) (_rc (c-clock 1 buf)) (v (f64+ (f64* (f64 (i64@ buf 0)) 1000000000.0) (f64 (i64@ buf 1)))))
+      (ffi-free-buf buf 16)
+      v))
+
+  ;; Feeds tokens to the draft from position pos, then lets it propose want tokens greedily. Returns nil on a failure.
+  (def- propose! ((mo Model) (w Work) (toks (list i64)) (pos i64) (want i64) (acc (list i64))) -> (? (list i64)) !ffi
+    (let ((more (not (null (cdr toks)))))
+      (cond
+        ((not (forward! mo w (list (car toks)) pos more)) nil)
+        (more (propose! mo w (cdr toks) (fx+ pos 1) want acc))
+        (t (let ((tok (greedy mo w 0)))
+             (cond
+               ((fx< tok 0) nil)
+               ((fx= want 1) (reverse (cons tok acc)))
+               (t (propose! mo w (list tok) (fx+ pos 1) (fx- want 1) (cons tok acc)))))))))
+
+  ;; Plain target steps to take after a run of rounds that accepted nothing.
+  (def- back-off ((zeros i64) (accepted i64) (drafted i64) (max-new i64)) -> i64
+    (cond
+      ((fx< zeros 2) 0)
+      ((fx< (fx* accepted 4) drafted) (if (fx= zeros 2) 16 max-new))
+      ((fx= zeros 2) 2)
+      ((fx= zeros 3) 4)
+      (t 8)))
+
+  ;; Extends a draft length while the chance that every proposal so far is accepted still pays for one more step.
+  (def- longest-paying ((rate f64) (cost f64) (p f64) (j i64) (k i64) (k-max i64)) -> i64
+    (if (fx> j k-max) k
+      (let ((p2 (f64* p rate))) (if (f64< p2 cost) k (longest-paying rate cost p2 (fx+ j 1) j k-max)))))
+
+  ;; Draft length for the next round from the acceptance rate and the measured cost ratio of a draft step to a verify.
+  (def- best-k ((accepted i64) (drafted i64) (k-max i64) (td f64) (tv f64)) -> i64
+    (if (or (fx< drafted 3) (fx>= accepted drafted) (not (f64> tv 0.0)))
+      k-max
+      (let* ((rate (f64/ (f64 (fx+ accepted 1)) (f64 (fx+ drafted 2))))
+             (ratio (f64/ td tv))
+             (cost
+               (cond
+                 ((f64< ratio 0.05) 0.05)
+                 ((f64> ratio 0.9) 0.9)
+                 (t ratio)))
+             (least (if (and (not (f64< rate 0.4)) (fx>= k-max 2)) 2 1)))
+        (imax least (longest-paying rate cost rate 2 least k-max)))))
+
+  ;; What a verified round yields: all emitted tokens, target rows used, proposals accepted, 1 after a stop token, and
+  ;; the status.
+  (struct Taken (out (list i64)) (rows i64) (hits i64) (stop i64) (status i64))
+
+  ;; Emits verified rows r.. until a proposal disagrees, a stop token appears or the budget ends.
+  (def- accept ((j Job) (s Spec) (props (list i64)) (r i64) (hits i64) (out (list i64))) -> Taken !ffi
+    (let* ((tok (greedy (job-target j) (job-work j) r)) (n (fx+ (fx+ (spec-n s) r) 1)) (stop (if (member tok (job-eos j)) 1 0))
+           (hit (and (not (null props)) (fx= tok (car props)))) (hits2 (if hit (fx+ hits 1) hits)))
+      (cond
+        ((fx< tok 0) (make-taken out r hits 0 2))
+        ((or (fx= stop 1) (fx>= n (job-max-new j)) (not hit)) (make-taken (cons tok out) (fx+ r 1) hits2 stop 0))
+        (t (accept j s (cdr props) (fx+ r 1) hits2 (cons tok out))))))
+
+  ;; Average of a running cost and a new sample; the first sample stands alone.
+  (def- smooth ((old f64) (x f64)) -> f64 (if (f64> old 0.0) (f64+ (f64* 0.5 old) (f64* 0.5 x)) x))
+
+  ;; Last element of a nonempty list.
+  (def- last-of ((xs (list i64))) -> i64 (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+  ;; Verifies proposals in one target pass and commits the accepted prefix plus the target's own next token.
+  (def- verify-round! ((j Job) (s Spec) (props (list i64)) (td f64)) -> Spec !ffi
+    (let* ((t0 (now-ns)) (ke (length props)) (cur (spec-cur s)) (ok (forward! (job-target j) (job-work j) (cons (spec-pending s) props) cur nil))
+           (tv (smooth (spec-tv s) (f64- (now-ns) t0))) (res (if ok (accept j s props 0 0 (spec-out s)) (make-taken (spec-out s) 0 0 0 2)))
+           (used (taken-rows res)) (hits (taken-hits res)) (n (fx+ (spec-n s) used)))
+      (if (fx= (taken-status res) 2)
+        (broken (make-spec (taken-out res) n (spec-accepted s) (spec-drafted s) (spec-rounds s) 2 (spec-finish s) cur (spec-pending s) (spec-feed s)
+                           (spec-d-kv s) (spec-d-done s) (spec-t-done s) (spec-k s) (spec-zeros s) (spec-skip s) td tv))
+        (let* ((acc (fx+ (spec-accepted s) hits)) (dr (fx+ (spec-drafted s) ke)) (last (car (taken-out res))) (kd (job-k-draft j)) (all (fx= hits ke))
+               (d-kv (fx+ cur (imin used ke))) (zeros (if (fx= hits 0) (fx+ (spec-zeros s) 1) 0)) (limit (imin kd (best-k acc dr kd td tv))))
+          (make-spec (taken-out res) n acc dr (fx+ (spec-rounds s) 1) 0 (taken-stop res) (fx+ (fx+ cur hits) 1) last
+                     (if all (list (last-of props) last) (list last)) d-kv (fx- d-kv (job-d-base j)) (fx- (fx+ cur used) (job-t-base j))
+                     (imin limit (if all (fx* 2 ke) (fx+ hits 1))) zeros (back-off zeros acc dr (job-max-new j)) td tv)))))
+
+  ;; Emits one token with the target alone. The draft catches up later from feed.
+  (def- plain-step! ((j Job) (s Spec)) -> Spec !ffi
+    (let* ((cur (spec-cur s)) (ok (forward! (job-target j) (job-work j) (list (spec-pending s)) cur nil))
+           (tok (if ok (greedy (job-target j) (job-work j) 0) -1)))
+      (if (fx< tok 0) (broken s)
+        (make-spec (cons tok (spec-out s)) (fx+ (spec-n s) 1) (spec-accepted s) (spec-drafted s) (fx+ (spec-rounds s) 1) 0
+                   (if (member tok (job-eos j)) 1 0) (fx+ cur 1) tok
+                   (if (fx< (length (spec-feed s)) 64) (append (spec-feed s) (list tok)) (spec-feed s)) (spec-d-kv s) (spec-d-done s)
+                   (fx- (fx+ cur 1) (job-t-base j)) (spec-k s) (spec-zeros s) (imax 0 (fx- (spec-skip s) 1)) (spec-td s) (spec-tv s)))))
+
+  ;; Decodes until the budget ends, a stop token appears or a result is not finite.
+  (def- decode! ((j Job) (s Spec)) -> Spec !ffi
+    (if (or (not (fx= (spec-status s) 0)) (fx= (spec-finish s) 1) (fx>= (spec-n s) (job-max-new j))) s
+      (let ((ke (imin (spec-k s) (fx- (fx- (job-max-new j) (spec-n s)) 1))) (feed (spec-feed s)) (draft (job-draft j)))
+        (if (or (null draft) (fx<= ke 0) (fx> (spec-skip s) 0) (fx>= (length feed) 64))
+          (decode! j (plain-step! j s))
+          (let* ((t0 (now-ns)) (props (propose! draft (job-work j) feed (spec-d-kv s) ke nil))
+                 (steps (f64 (fx- (fx+ (length feed) ke) 1))))
+            (if (null props) (broken s)
+              (decode! j (verify-round! j s props (smooth (spec-td s) (f64/ (f64- (now-ns) t0) steps))))))))))
+
+  ;; Runs a draft over its prompt without computing logits.
+  (def- prefill! ((mo Model) (w Work) (toks (list i64)) (pos i64)) -> bool !ffi
+    (or (null toks) (and (forward! mo w (list (car toks)) pos t) (prefill! mo w (cdr toks) (fx+ pos 1)))))
+
+  ;; Handles both prompts, emits the first token and decodes the rest. t-prompt holds at most one token; without it
+  ;; first is the token the caller already chose.
+  (def- run-job! ((j Job) (first i64) (base i64) (t-prompt (list i64)) (d-prompt (list i64))) -> Spec !ffi
+    (let* ((mo (job-target j))
+           (w (job-work j))
+           (draft (job-draft j))
+           (tok
+             (cond
+               ((null t-prompt) first)
+               ((forward! mo w t-prompt (job-t-base j) nil) (greedy mo w 0))
+               (t -1)))
+           (spec (lambda ((status i64) (d-kv i64))
+                   (make-spec (list tok) 1 0 0 0 status (if (member tok (job-eos j)) 1 0) base tok (list tok) d-kv (fx- d-kv (job-d-base j))
+                              (fx- base (job-t-base j)) (job-k-draft j) 0 0 0.0 0.0))))
+      (cond
+        ((fx< tok 0) (make-spec nil 0 0 0 0 2 0 0 0 nil 0 0 0 0 0 0 0.0 0.0))
+        ((or (member tok (job-eos j)) (fx= (job-max-new j) 1) (null draft)) (decode! j (spec 0 (job-d-base j))))
+        ((prefill! draft w d-prompt (job-d-base j)) (decode! j (spec 0 base)))
+        (t (spec 2 (job-d-base j))))))
+
+  ;; Integers at the start of CPU_LLAMA_SPEC_RUN metadata. The draft prompt, target prompt, stop tokens and the two
+  ;; block tables follow at word 9.
+  (struct Head (first i64) (base i64) (d-base i64) (d-len i64) (t-base i64) (t-len i64) (d-width i64) (t-width i64) (n-eos i64))
+
+  ;; Reads the metadata header.
+  (def- head-at ((p i64)) -> Head !ffi
+    (make-head (i32@ p 0) (i32@ p 1) (i32@ p 2) (i32@ p 3) (i32@ p 4) (i32@ p 5) (i32@ p 6) (i32@ p 7) (i32@ p 8)))
+
+  ;; True when the header agrees with itself and with the metadata size: each prompt ends where decoding starts.
+  (def- head-ok? ((h Head) (n i64) (kd i64)) -> bool
+    (and (fx>= (head-base h) 0) (fx>= (head-d-base h) 0) (fx>= (head-d-len h) 0) (fx<= (head-d-len h) 64)
+         (fx= (fx+ (head-d-base h) (head-d-len h)) (head-base h)) (or (fx> kd 0) (fx= (head-d-len h) 0))
+         (fx>= (head-t-base h) 0) (fx>= (head-t-len h) 0) (fx<= (head-t-len h) 1) (fx= (fx+ (head-t-base h) (head-t-len h)) (head-base h))
+         (fx>= (head-d-width h) 1) (fx>= (head-t-width h) 1) (fx>= (head-n-eos h) 0) (fx<= (head-n-eos h) 64)
+         (fx= n (fx+ 9 (fx+ (fx+ (head-d-len h) (head-t-len h)) (fx+ (head-n-eos h) (fx+ (head-d-width h) (head-t-width h))))))))
+
+  ;; True when both models share their layer count and sizes, and those suit block-quantized rows.
+  (def- spec-dims-ok? ((p i64) (nl i64) (t-at i64) (mode i64) (kd i64) (h Head)) -> bool !ffi
+    (let ((d (dims-at p 0)) (g (dims-at p t-at)))
+      (and (dims-ok? g) (dims-ok? d) (fx= (i64@ p t-at) nl) (fx= (dims-d d) (dims-d g)) (fx= (dims-ff d) (dims-ff g)) (fx= (dims-nh d) (dims-nh g))
+           (fx= (dims-nk d) (dims-nk g)) (fx= (dims-v d) (dims-v g)) (fx= (fxmod (dims-d g) 32) 0) (fx= (fxmod (dims-ff g) 32) 0)
+           (if (fx= kd 0) (fx= mode 0) (and (fx>= mode 1) (fx<= mode 3)))
+           (or (fx= (head-t-len h) 1) (and (fx>= (head-first h) 0) (fx< (head-first h) (dims-v g)))))))
+
+  ;; True when a decode that writes positions [start, end) fits the rotary tables and the block table.
+  (def- span-fits? ((g Dims) (width i64) (start i64) (end i64)) -> bool
+    (or (fx<= end start) (and (fx<= end (dims-npos g)) (fx<= end 2147483648) (fx<= (blocks end (dims-bsz g)) width))))
+
+  ;; True when every token of a list is in the vocabulary.
+  (def- tokens-ok? ((xs (list i64)) (v i64)) -> bool
+    (or (null xs) (and (fx>= (car xs) 0) (fx< (car xs) v) (tokens-ok? (cdr xs) v))))
+
+  ;; Reply: status, tokens emitted, accepted, drafted, rounds, finish, draft and target KV rows, then the tokens when
+  ;; the decode succeeded.
+  (def- spec-reply ((st rt/RtState) (s Spec)) -> Reply !ffi
+    (let ((toks (if (fx= (spec-status s) 0) (reverse (spec-out s)) nil)))
+      (m/let-ok ((out (alloc! st 4 (list (fx+ 8 (length toks))) "OOM")))
+        (put-ints! (ptr out) (append (list (spec-status s) (spec-n s) (spec-accepted s) (spec-drafted s) (spec-rounds s) (spec-finish s)
+                                           (spec-d-done s) (spec-t-done s)) toks) 0)
+        (done out))))
+
+  ;; Decodes greedily with an f32 target and a quantized draft of the same shape. Tokens always equal those of the
+  ;; target alone; the draft only changes how many come from each target pass. The descriptor packs the draft model,
+  ;; the target model, draft KV pools and target KV pools. k_draft 0 runs the target alone.
+  (def- llama-spec ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (let ((verb "CPU_LLAMA_SPEC_RUN") (bad "invalid CPU_LLAMA_SPEC_RUN descriptor or metadata"))
+      (m/let-ok ((a (fused-args st verb "rrnp" args)))
+        (let* ((desc (nth 0 (args-refs a))) (meta (nth 1 (args-refs a))) (kd (nth 0 (args-ints a))) (mx (nth 1 (args-ints a)))
+               (p (ptr desc)) (mp (ptr meta)))
+          (cond
+            ((not (and (fx= (dt-of desc) 4) (fx= (dt-of meta) 2) (fx< kd 16) (fx<= mx 65536)))
+             (fail "BAD_ARGS" "invalid CPU_LLAMA_SPEC_RUN args"))
+            ((or (fx< (numel desc) 40) (fx< (numel meta) 9)) (fail "BAD_SHAPE" bad))
+            (t
+             (let* ((nl (i64@ p 0)) (h (head-at mp)) (t-at (fx+ 19 (fx* 16 (imin 512 (imax 1 nl))))))
+               (if (or (fx< nl 1) (fx> nl 512) (not (fx= (numel desc) (fx+ 36 (fx* 29 nl)))) (not (head-ok? h (numel meta) kd))
+                       (not (spec-dims-ok? p nl t-at (i64@ p 12) kd h)))
+                 (fail "BAD_SHAPE" bad)
+                 (spec-open st verb p mp t-at nl h kd mx (touch-reads nil (args-refs a)))))))))))
+
+  ;; Completes a model with its layers.
+  (def- with-layers ((mo Model) (ls (list Layer))) -> Model
+    (make-model (model-dims mo) (model-eps mo) (model-scale mo) (model-emb mo) (model-fnorm mo) (model-lm mo) (model-cos mo) (model-sin mo)
+                (model-table mo) ls))
+
+  ;; Checks scalars, spans, prompts, handles, block tables and memory of a decode with valid sizes, then runs it.
+  ;; edges holds the ranges of the descriptor and the metadata.
+  (def- spec-open ((st rt/RtState) (verb str) (p i64) (mp i64) (t-at i64) (nl i64) (h Head) (kd i64) (mx i64)
+                    (edges (list i64))) -> Reply !ffi
+    (let* ((bad "invalid CPU_LLAMA_SPEC_RUN descriptor or metadata") (d (dims-at p 0)) (g (dims-at p t-at)) (base (head-base h)) (drafts (fx> kd 0))
+           (t-end (if (fx> mx 1) (fx- (fx+ base mx) 1) base)) (d-end (if (and drafts (fx> mx 1)) (fx- (fx+ base mx) 1) (head-d-base h)))
+           (dp (fx+ mp 36)) (tp (fx+ dp (fx* (head-d-len h) 4))) (ep (fx+ tp (fx* (head-t-len h) 4)))
+           (d-table (fx+ ep (fx* (head-n-eos h) 4))) (t-table (fx+ d-table (fx* (head-d-width h) 4)))
+           (d-prompt (i32-list dp (head-d-len h) nil)) (t-prompt (i32-list tp (head-t-len h) nil))
+           (d-kv (fx+ p (fx* (fx+ (fx+ t-at 17) (fx* 9 nl)) 8))) (t-kv (fx+ d-kv (fx* nl 16)))
+           (t-pools (pools-distinct t-kv 0 (fx* 2 nl) (map)))
+           (code (if (and drafts (fx= (car t-pools) 0)) (car (pools-distinct d-kv 0 (fx* 2 nl) (cdr t-pools))) (car t-pools)))
+           (draft (if drafts (draft-model st p d-table) nil))
+           (reads (touch-words st (if drafts (touch-words st edges p 13 t-at nil) edges) p (fx+ t-at 12) (fx+ (fx+ t-at 17) (fx* 9 nl)) nil)))
+      (cond
+        ((or (not (scalars-ok? p t-at)) (and drafts (not (scalars-ok? p 0)))
+             (not (span-fits? g (head-t-width h) (head-t-base h) t-end)) (not (span-fits? d (head-d-width h) (head-d-base h) d-end))
+             (not (tokens-ok? d-prompt (dims-v g))) (not (tokens-ok? t-prompt (dims-v g))))
+         (fail "BAD_ARGS" bad))
+        ((and drafts (null draft)) (fail "BAD_HANDLE" "invalid model handle in CPU_LLAMA_SPEC_RUN"))
+        (t
+         (m/let-ok ((mo (target-model st verb p t-at t-kv t-table nil (pool-check code "aliased"))))
+           (let ((ls (if drafts (draft-layers st (i64@ p 12) (fx+ p 152) d-kv d 0 nl nil) nil)) (rows (imax (fx+ kd 1) 1)))
+             (cond
+               ((and drafts (null ls)) (fail "BAD_HANDLE" "invalid layer/KV in CPU_LLAMA_SPEC_RUN"))
+               ((or (and (fx> d-end (head-d-base h))
+                         (not (writable-span? d-table (head-d-width h) (dims-bsz d) (head-d-base h) d-end (fewest-blocks ls (MAX-FX)))))
+                    (and (fx> t-end (head-t-base h))
+                         (not (writable-span? t-table (head-t-width h) (dims-bsz g) (head-t-base h) t-end (fewest-blocks (model-layers mo) (MAX-FX))))))
+                (fail "BAD_ARGS" "block OOB or aliased"))
+               (t (with-scratch (ws st (work-bytes g rows) "OOM")
+                    (m/let-ok ((_ (pools-writable st verb reads (if drafts d-kv t-kv) (fx* (if drafts 4 2) nl)))
+                               (dm (rt/ok-val (if (or (null draft) (null ls)) nil (with-layers draft ls)))))
+                      (spec-reply st (run-job! (make-job mo dm (work-at ws g rows) (i32-list ep (head-n-eos h) nil) kd mx (head-d-base h) (head-t-base h))
+                                               (head-first h) base t-prompt d-prompt))))))))))))
+
+  ;; ---- Embedding bags ----
+
+  ;; Checks offsets i..n against [prev, lim]; hostile i64 values were saturated on reading.
+  (def- offsets-rise? ((p i64) (dt i64) (i i64) (n i64) (prev i64) (lim i64)) -> bool !ffi
+    (or (fx> i n) (let ((x (idx@ p dt i))) (and (fx>= x prev) (fx<= x lim) (offsets-rise? p dt (fx+ i 1) n x lim)))))
+
+  ;; True when indices i..n all lie in [0, lim).
+  (def- indices-in? ((p i64) (dt i64) (i i64) (n i64) (lim i64)) -> bool !ffi
+    (or (fx>= i n) (let ((x (idx@ p dt i))) (and (fx>= x 0) (fx< x lim) (indices-in? p dt (fx+ i 1) n lim)))))
+
+  ;; Checks CSR offsets [0..n] against lim and, when values is given, every index they cover against rows. The three
+  ;; messages complete "<what> ...".
+  (def- csr-check ((what str) (off rt/TensorSlot) (n i64) (lim i64) (values (? rt/TensorSlot)) (rows i64) (value-msg str)) -> Reply !ffi
+    (let* ((p (ptr off)) (dt (dt-of off)) (first (idx@ p dt 0)))
+      (cond
+        ((or (fx< first 0) (fx> first lim)) (fail "OOB" (cat what " offset out of bounds")))
+        ((not (offsets-rise? p dt 1 n first lim)) (fail "OOB" (cat what " non-monotonic or OOB offset")))
+        ((and (not (null values)) (not (indices-in? (ptr values) (dt-of values) first (idx@ p dt n) rows)))
+         (fail "OOB" (cat what " " value-msg)))
+        (t (rt/ok-val 0)))))
+
+  ;; dst[j] += src[from + j] * w, rounding the product and the sum. dst has dtype dt, or f32 for a half-width source.
+  (def- add-row! ((dst i64) (at i64) (dt i64) (src i64) (from i64) (sdt i64) (w f64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx= j n) 0
+      (progn
+        (num! dst dt (fx+ at j) (f64+ (num@ dst dt (fx+ at j)) (rnd dt (f64* (num@ src sdt (fx+ from j)) w))))
+        (add-row! dst at dt src from sdt w (fx+ j 1) n))))
+
+  ;; Multiplies n elements from at by w.
+  (def- scale-row! ((p i64) (dt i64) (at i64) (w f64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx= j n) 0
+      (progn (num! p dt (fx+ at j) (f64* (num@ p dt (fx+ at j)) w)) (scale-row! p dt at w (fx+ j 1) n))))
+
+  ;; Narrows an f32 row into a half-width row.
+  (def- narrow-row! ((src i64) (dst i64) (dt i64) (at i64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx= j n) 0 (progn (num! dst dt (fx+ at j) (f32@ src j)) (narrow-row! src dst dt at (fx+ j 1) n))))
+
+  ;; A validated bag batch. weights is 0 when unweighted.
+  (struct Bags (dt i64) (values i64) (vdt i64) (off i64) (odt i64) (weights i64) (n i64) (d i64) (mean bool))
+
+  ;; Weight of index position k: its own weight, or 1.
+  (def- bag-weight ((b Bags) (k i64)) -> f64 !ffi (if (fx= (bags-weights b) 0) 1.0 (num@ (bags-weights b) (bags-dt b) k)))
+
+  ;; Reciprocal of a bag's size for a mean, in the precision of the arithmetic.
+  (def- bag-mean ((b Bags) (count i64)) -> f64 (if (bags-mean b) (rnd (bags-dt b) (f64/ 1.0 (rnd (bags-dt b) (f64 count)))) 1.0))
+
+  ;; Adds table rows of index positions k..end into one output row.
+  (def- gather-bag! ((b Bags) (table i64) (dst i64) (at i64) (adt i64) (k i64) (end i64)) -> i64 !ffi
+    (if (fx= k end) 0
+      (progn
+        (add-row! dst at adt table (fx* (idx@ (bags-values b) (bags-vdt b) k) (bags-d b)) (bags-dt b) (bag-weight b k) 0 (bags-d b))
+        (gather-bag! b table dst at adt (fx+ k 1) end))))
+
+  ;; Pools bags i... Half-width tables sum in an f32 row and round once per bag, so tmp is unused for f32 and f64.
+  (def- pool-bags! ((b Bags) (table i64) (out i64) (tmp i64) (i i64)) -> i64 !ffi
+    (if (fx= i (bags-n b))
+      0
+      (let* ((dt (bags-dt b))
+             (d (bags-d b))
+             (s0 (idx@ (bags-off b) (bags-odt b) i))
+             (s1 (idx@ (bags-off b) (bags-odt b) (fx+ i 1)))
+             (half (not (real-dt? dt)))
+             (dst (if half tmp out))
+             (at (if half 0 (fx* i d)))
+             (adt (if half 0 dt)))
+        (if (fx= s0 s1)
+          0
+          (progn
+            (if half (rt/rt-memset tmp 0 (fx* d 4)) 0)
+            (gather-bag! b table dst at adt s0 s1)
+            (if (and (fx> (fx- s1 s0) 1) (bags-mean b))
+              (scale-row! dst adt at (bag-mean b (fx- s1 s0)) 0 d)
+              0)
+            (if half (narrow-row! tmp out dt (fx* i d) 0 d) 0)))
+        (pool-bags! b table out tmp (fx+ i 1)))))
+
+  ;; Adds one bag's gradient row into the table rows of index positions k..end.
+  (def- scatter-bag! ((b Bags) (grad i64) (out i64) (from i64) (mean f64) (k i64) (end i64)) -> i64 !ffi
+    (if (fx= k end) 0
+      (let ((dt (bags-dt b)))
+        (add-row! out (fx* (idx@ (bags-values b) (bags-vdt b) k) (bags-d b)) dt grad from dt
+                  (if (fx= (bags-weights b) 0) mean (bag-weight b k)) 0 (bags-d b))
+        (scatter-bag! b grad out from mean (fx+ k 1) end))))
+
+  ;; Scatters bags i.. in order.
+  (def- scatter-bags! ((b Bags) (grad i64) (out i64) (i i64)) -> i64 !ffi
+    (if (fx= i (bags-n b)) 0
+      (let ((s0 (idx@ (bags-off b) (bags-odt b) i)) (s1 (idx@ (bags-off b) (bags-odt b) (fx+ i 1))))
+        (if (fx= s0 s1) 0 (scatter-bag! b grad out (fx* i (bags-d b)) (bag-mean b (fx- s1 s0)) s0 s1))
+        (scatter-bags! b grad out (fx+ i 1)))))
+
+  ;; Embedding-bag forward ([B, D] from a [V, D] table) or backward ([V, D] from a [B, D] gradient). mode 1 averages
+  ;; each bag, and only mode 0 takes weights.
+  (def- embedding-bag ((st rt/RtState) (verb str) (args (list str)) (bwd bool)) -> Reply !ffi
+    (m/let-ok ((a (compute-args st verb "ERR_PARSE" "rrroiiib" args)))
+      (let* ((refs (args-refs a)) (ints (args-ints a)) (x (nth 0 refs)) (vals (nth 1 refs)) (off (nth 2 refs)) (w (nth 3 refs)) (dt (dt-of x))
+             (v (nth 0 ints)) (n (nth 1 ints)) (d (nth 2 ints)) (mode (nth 3 ints)) (vd (mul v d)) (bd (mul n d))
+             (what (if bwd "embedding_bag_bwd" "embedding_bag")))
+        (cond
+          ((rt/rt-is-cuda st) (fail "ERR_INVALID_ARG" "CPU op not supported on CUDA backend"))
+          ((or (not (or (real-dt? dt) (and (not bwd) (or (fx= dt 7) (fx= dt 8))))) (not (index-dt? (dt-of vals))) (not (index-dt? (dt-of off)))
+               (and (not (null w)) (or (not (fx= (dt-of w) dt)) (fx< (numel w) (numel vals)) (not (fx= mode 0))))
+               (fx< v 0) (fx< n 0) (fx< d 0) (fx>= n (numel off)) (fx< vd 0) (fx< bd 0) (fx< (numel x) (if bwd bd vd)))
+           (fail "BAD_ARG" (cat "invalid " what " args")))
+          (t
+           (m/let-ok ((_ (csr-check what off n (numel vals) vals v (if bwd "index out of bounds" "value index out of bounds"))))
+             ;; Only a half-width forward with at least one covered index uses a scratch row, regardless of D.
+             (with-scratch (tmp st (if (or bwd (fx= bd 0) (real-dt? dt) (fx= (idx@ (ptr off) (dt-of off) n) (idx@ (ptr off) (dt-of off) 0)))
+                                      0 (mul d 4)) "ERR_OOM")
+               (m/let-ok ((out (alloc! st dt (if bwd (list v d) (list n d)) "ALLOC_FAIL")))
+                 (let ((b (make-bags dt (ptr vals) (dt-of vals) (ptr off) (dt-of off) (ptr w) n d (fx= mode 1))))
+                   (cond
+                     ((fx= (numel out) 0) 0)
+                     (bwd (scatter-bags! b (ptr x) (ptr out) 0))
+                     (t (pool-bags! b (ptr x) (ptr out) tmp 0))))
+                 (done out)))))))))
+
+  ;; ---- Row-wise Adagrad ----
+
+  ;; Sums squares of g + wd * w over elements i, i + step, .. below end, rounding every operation.
+  (def- square-sum ((g i64) (w i64) (dt i64) (wd f64) (i i64) (end i64) (step i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i end) acc
+      (let* ((g0 (num@ g dt i)) (x (if (f64= wd 0.0) g0 (rnd dt (f64+ g0 (rnd dt (f64* wd (num@ w dt i))))))))
+        (square-sum g w dt wd (fx+ i step) end step (rnd dt (f64+ acc (rnd dt (f64* x x))))))))
+
+  ;; Joins the partial sums of sixteen interleaved lanes pairwise at distances 8, 4, 2 and 1. Every backend sums an
+  ;; undecayed f32 row in this order, which keeps optimizer state bit-identical between them.
+  (def- lane-tree ((g i64) (at i64) (end i64) (lane i64) (gap i64)) -> f64 !ffi
+    (if (fx= gap 16) (square-sum g 0 0 0.0 (fx+ at lane) end 16 0.0)
+      (f32-round (f64+ (lane-tree g at end lane (fx* gap 2)) (lane-tree g at end (fx+ lane gap) (fx* gap 2))))))
+
+  ;; Squared norm of row elements at..at+d in the canonical order.
+  (def- row-square ((g i64) (w i64) (dt i64) (wd f64) (at i64) (d i64)) -> f64 !ffi
+    (let ((body (if (and (fx= dt 0) (f64= wd 0.0)) (fxand d -16) 0)) (end (fx+ at d)))
+      (square-sum g w dt wd (fx+ at body) end 1 (if (fx= body 0) 0.0 (lane-tree g at (fx+ at body) 0 1)))))
+
+  ;; sum'[v] = sum[v] + mean squared gradient of row v. A zero gradient keeps the old value exactly.
+  (def- adagrad-sums! ((w i64) (g i64) (sum i64) (out i64) (dt i64) (wd f64) (d i64) (v i64) (n i64)) -> i64 !ffi
+    (if (fx= v n) 0
+      (let ((sq (row-square g w dt wd (fx* v d) d)) (old (num@ sum dt v)))
+        (num! out dt v (if (f64= sq 0.0) old (f64+ old (rnd dt (f64/ sq (rnd dt (f64 d)))))))
+        (adagrad-sums! w g sum out dt wd d (fx+ v 1) n))))
+
+  ;; True when a row has a nonzero element; NaN counts.
+  (def- any-nonzero? ((g i64) (dt i64) (i i64) (end i64)) -> bool !ffi
+    (and (fx< i end) (or (not (f64= (num@ g dt i) 0.0)) (any-nonzero? g dt (fx+ i 1) end))))
+
+  ;; w' = w - lr * g / denom for elements i... step is lr / denom, used when it is a usable factor.
+  (def- adagrad-row! ((w i64) (g i64) (out i64) (dt i64) (wd f64) (lr f64) (denom f64) (step f64) (fast bool) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let* ((w0 (num@ w dt i)) (g0 (num@ g dt i)) (x (if (f64= wd 0.0) g0 (rnd dt (f64+ g0 (rnd dt (f64* wd w0)))))))
+        (num! out dt i (f64- w0 (if fast (rnd dt (f64* x step)) (rnd dt (f64* lr (rnd dt (f64/ x denom)))))))
+        (adagrad-row! w g out dt wd lr denom step fast (fx+ i 1) end))))
+
+  ;; Updates rows v... An undecayed row with a zero gradient is copied when the scalars and its sum are ordinary.
+  (def- adagrad-rows! ((w i64) (g i64) (sum i64) (out i64) (dt i64) (lr f64) (wd f64) (eps f64) (d i64) (v i64) (n i64)) -> i64 !ffi
+    (if (fx= v n) 0
+      (let* ((at (fx* v d)) (end (fx+ at d)) (sq (num@ sum dt v)) (esz (rt/dtype-size dt)))
+        (if (and (f64= wd 0.0) (finite? lr) (finite? eps) (f64> eps 0.0) (finite? sq) (not (f64< sq 0.0)) (not (any-nonzero? g dt at end)))
+          (rt/rt-memcpy (fx+ out (fx* at esz)) (fx+ w (fx* at esz)) (fx* d esz))
+          (let* ((denom (rnd dt (f64+ (rnd dt (f64sqrt sq)) eps))) (step (rnd dt (f64/ lr denom)))
+                 (fast (and (finite? step) (or (f64= lr 0.0) (not (f64= step 0.0))))))
+            (adagrad-row! w g out dt wd lr denom step fast at end)))
+        (adagrad-rows! w g sum out dt lr wd eps d (fx+ v 1) n))))
+
+  ;; Both halves of the optimizer: new row sums, or new weights from sums that are already updated.
+  (def- rowwise-adagrad ((st rt/RtState) (verb str) (args (list str)) (param bool)) -> Reply !ffi
+    (m/let-ok ((a (compute-args st verb "ERR_PARSE" (if param "rrriiddd" "rrriid") args)))
+      (let* ((refs (args-refs a)) (c (args-reals a)) (w (nth 0 refs)) (g (nth 1 refs)) (sum (nth 2 refs)) (dt (dt-of w))
+             (v (nth 0 (args-ints a))) (d (nth 1 (args-ints a))) (vd (mul v d)))
+        (cond
+          ((rt/rt-is-cuda st) (fail "ERR_INVALID_ARG" "CPU op not supported on CUDA backend"))
+          ((or (not (real-dt? dt)) (not (fx= (dt-of g) dt)) (not (fx= (dt-of sum) dt)) (fx< v 0) (fx<= d 0) (fx< vd 0)
+               (fx< (numel w) vd) (fx< (numel g) vd) (fx< (numel sum) v))
+           (fail "BAD_ARG" (if param "invalid rowwise_adagrad_param args" "invalid rowwise_adagrad_state args")))
+          (t (m/let-ok ((out (alloc! st dt (if param (list v d) (list v)) "ALLOC_FAIL")))
+               (if param
+                 (adagrad-rows! (ptr w) (ptr g) (ptr sum) (ptr out) dt (rnd dt (nth 0 c)) (rnd dt (nth 1 c)) (rnd dt (nth 2 c)) d 0 v)
+                 (adagrad-sums! (ptr w) (ptr g) (ptr sum) (ptr out) dt (rnd dt (nth 0 c)) d 0 v))
+               (done out)))))))
+
+  ;; ---- Jagged and padded layouts ----
+
+  ;; Unsigned bits as a two's complement value; half is the weight of the sign bit.
+  (def- signed-word ((bits int) (half int)) -> int (if (< bits half) bits (- bits (* 2 half))))
+
+  ;; Raw bits of a pad scalar in the tensor's own dtype as a signed word, or nil. Integers keep all 64 bits.
+  (def- pad-bits ((s str) (dt i64)) -> (? int) !ffi
+    (if (index-dt? dt)
+      (let ((v (tok-big s))) (if (or (null v) (and (fx= dt 2) (or (< v -2147483648) (> v 2147483647)))) nil v))
+      (let ((v (tok-float s (fx= dt 1)))) (cond ((null v) nil) ((fx= dt 1) (signed-word (f64->bits v) 9223372036854775808))
+                                                       (t (signed-word (f64->f32-bits v) 2147483648))))))
+
+  ;; Fills n elements with the pad value.
+  (def- fill-pad! ((p i64) (dt i64) (bits int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn
+        (case dt
+          ((0 2) (ffi-write-i32 p (fx* i 4) bits))
+          (else (ffi-write-i64 p (fx* i 8) bits)))
+        (fill-pad! p dt bits (fx+ i 1) n))))
+
+  ;; Copies the first max-len rows of each sequence b.. between the layouts. row is a row's size in bytes.
+  (def- move-seqs! ((src i64) (dst i64) (off i64) (odt i64) (max-len i64) (row i64) (to-padded bool) (b i64) (n i64)) -> i64 !ffi
+    (if (fx= b n) 0
+      (let* ((s0 (idx@ off odt b)) (count (imin max-len (fx- (idx@ off odt (fx+ b 1)) s0))) (jagged (fx* s0 row)) (padded (fx* (fx* b max-len) row)))
+        (rt/rt-memcpy (fx+ dst (if to-padded padded jagged)) (fx+ src (if to-padded jagged padded)) (fx* count row))
+        (move-seqs! src dst off odt max-len row to-padded (fx+ b 1) n))))
+
+  ;; [L, D] rows with CSR offsets to a padded [B, max_len, D] tensor.
+  (def- jagged-to-padded ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (let* ((bad "bad JAGGED_TO_PADDED args") (dt (if (null args) -1 (tok-dtype (car args)))))
+      (m/let-ok ((_ (live-session st)) (_n (if (and (fx= (length args) 7) (fx>= dt 0)) (rt/ok-val 0) (fail "ERR_PARSE" bad)))
+                 (a (compute-args st "JAGGED_TO_PADDED" "ERR_PARSE" "wrriiiw" args)))
+        (let* ((x (nth 0 (args-refs a))) (off (nth 1 (args-refs a))) (n (nth 0 (args-ints a))) (len-max (nth 1 (args-ints a))) (d (nth 2 (args-ints a)))
+               (size (mul (mul n len-max) d)) (known (or (real-dt? dt) (index-dt? dt))) (bits (if known (pad-bits (nth 6 args) dt) 0)))
+          (cond
+            ((null bits) (fail "ERR_PARSE" bad))
+            ((rt/rt-is-cuda st) (fail "ERR_INVALID_ARG" "CPU op not supported on CUDA backend"))
+            ((or (not known) (not (fx= (dt-of x) dt)) (not (index-dt? (dt-of off))) (fx< n 0) (fx< len-max 0) (fx<= d 0) (fx>= n (numel off))
+                 (not (fx= (fxmod (numel x) d) 0)) (fx< size 0))
+             (fail "BAD_ARG" "invalid jagged_to_padded args"))
+            (t (m/let-ok ((_c (csr-check "jagged_to_padded" off n (fx/ (numel x) d) nil 0 "")) (out (alloc! st dt (list n len-max d) "ALLOC_FAIL")))
+                 (fill-pad! (ptr out) dt bits 0 size)
+                 (if (fx= size 0) 0 (move-seqs! (ptr x) (ptr out) (ptr off) (dt-of off) len-max (fx* d (rt/dtype-size dt)) t 0 n))
+                 (done out))))))))
+
+  ;; The reverse: [L, D] rows, zero where a sequence is longer than max_len.
+  (def- padded-to-jagged ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (m/let-ok ((a (compute-args st "PADDED_TO_JAGGED" "ERR_PARSE" "rriiii" args)))
+      (let* ((x (nth 0 (args-refs a))) (off (nth 1 (args-refs a))) (ints (args-ints a)) (dt (dt-of x)) (n (nth 0 ints)) (len-max (nth 1 ints))
+             (d (nth 2 ints)) (total (nth 3 ints)) (size (mul (mul n len-max) d)) (out-n (mul total d)))
+        (cond
+          ((rt/rt-is-cuda st) (fail "ERR_INVALID_ARG" "CPU op not supported on CUDA backend"))
+          ((or (not (or (real-dt? dt) (index-dt? dt))) (not (index-dt? (dt-of off))) (fx< n 0) (fx< len-max 0) (fx<= d 0) (fx< total 0)
+               (fx>= n (numel off)) (fx< size 0) (fx< out-n 0) (fx< (numel x) size))
+           (fail "BAD_ARG" "invalid padded_to_jagged args"))
+          (t (m/let-ok ((_c (csr-check "padded_to_jagged" off n total nil 0 "")) (out (alloc! st dt (list total d) "ALLOC_FAIL")))
+               (if (fx= out-n 0) 0 (move-seqs! (ptr x) (ptr out) (ptr off) (dt-of off) len-max (fx* d (rt/dtype-size dt)) nil 0 n))
+               (done out)))))))
+
+  ;; ---- HSTU attention ----
+
+  ;; Elements that a bias code requires, or -1. 1 and H select Toeplitz tables; -1 to -4 dense ones per (batch, head).
+  (def- hstu-bias-size ((code i64) (n i64) (heads i64) (max-s i64)) -> i64
+    (if (fx> code 0) (mul code (fx- (mul 2 max-s) 1))
+      (mul (mul (if (fx<= code -3) n 1) (if (or (fx= code -2) (fx= code -4)) heads 1)) (mul max-s max-s))))
+
+  ;; Checks a bias tensor against its code.
+  (def- hstu-bias-check ((bias (? rt/TensorSlot)) (code i64) (dt i64) (n i64) (heads i64) (max-s i64)) -> Reply
+    (let ((size (hstu-bias-size code n heads max-s)))
+      (cond
+        ((null bias) (if (fx= code 0) (rt/ok-val 0) (fail "BAD_ARG" "HSTU_ATTN bias_H must be 0 when rel_bias is none")))
+        ((fx< code 0)
+         (cond
+           ((or (fx< code -4) (fx<= max-s 0) (fx<= n 0))
+            (fail "BAD_ARG" "HSTU_ATTN dense bias requires bias code in [-4, -1], B >= 1 and max_S >= 1"))
+           ((not (fx= dt 0)) (fail "BAD_DTYPE" "HSTU_ATTN dense bias requires f32 Q/K/V"))
+           ((fx< size 0) (fail "BAD_ARG" "HSTU_ATTN dense bias shape overflow"))
+           ((not (fx= (numel bias) size)) (fail "BAD_SHAPE" "HSTU_ATTN dense bias numel must be Bb * Hb * max_S * max_S"))
+           (t (rt/ok-val 0))))
+        ((or (not (or (fx= code 1) (fx= code heads))) (fx<= max-s 0))
+         (fail "BAD_ARG" "HSTU_ATTN rel_bias requires bias_H in {1, H} and max_S >= 1"))
+        ((fx< size 0) (fail "BAD_ARG" "HSTU_ATTN rel_bias shape overflow"))
+        ((not (fx= (numel bias) size)) (fail "BAD_SHAPE" "HSTU_ATTN rel_bias numel mismatch"))
+        (t (rt/ok-val 0)))))
+
+  ;; Checks sequence offsets b..: rising, within total, and at most max-s apart when limit is set.
+  (def- hstu-seqs-check ((p i64) (dt i64) (b i64) (n i64) (prev i64) (total i64) (max-s i64) (limit bool)) -> Reply !ffi
+    (if (fx> b n) (rt/ok-val 0)
+      (let ((x (idx@ p dt b)))
+        (cond
+          ((or (fx< x prev) (fx> x total)) (fail "BAD_ARG" "HSTU_ATTN seq_offsets not monotonic"))
+          ((and limit (fx> (fx- x prev) max-s)) (fail "BAD_ARG" "HSTU_ATTN sequence length exceeds max_S for rel_bias"))
+          (t (hstu-seqs-check p dt (fx+ b 1) n x total max-s limit))))))
+
+  ;; True when all tensors have dtype dt.
+  (def- all-dt? ((xs (list any)) (dt i64)) -> bool (or (null xs) (and (fx= (dt-of (car xs)) dt) (all-dt? (cdr xs) dt))))
+
+  ;; True when all tensors have n elements.
+  (def- all-numel? ((xs (list any)) (n i64)) -> bool (or (null xs) (and (fx= (numel (car xs)) n) (all-numel? (cdr xs) n))))
+
+  ;; Checks a call under the legacy codes and order. rows holds dout, q, k and v as present.
+  (def- hstu-check ((st rt/RtState) (rows (list any)) (off rt/TensorSlot) (bias (? rt/TensorSlot)) (ints (list i64)) (scale f64)) -> Reply !ffi
+    (let* ((n (nth 0 ints)) (total (nth 1 ints)) (heads (nth 2 ints)) (d (nth 3 ints)) (max-s (nth 4 ints)) (code (nth 5 ints))
+           (norm (nth 6 ints)) (causal (nth 7 ints)) (dt (dt-of (cadr rows))) (size (mul total (mul heads d))))
+      (cond
+        ((and (null bias) (fx< code 0)) (fail "BAD_ARG" "HSTU_ATTN dense bias code requires a bias slot"))
+        ((rt/rt-is-cuda st) (fail "ERR_INVALID_ARG" "HSTU_ATTN CPU op not supported on CUDA backend"))
+        ((or (not (or (fx= dt 0) (fx= dt 8))) (not (all-dt? rows dt)))
+         (fail "BAD_DTYPE" "HSTU_ATTN Q/K/V/dO must have matching f32 or bf16 dtype"))
+        ((not (index-dt? (dt-of off))) (fail "BAD_DTYPE" "HSTU_ATTN seq_offsets must be i64 or i32"))
+        ((and (not (null bias)) (not (fx= (dt-of bias) 0))) (fail "BAD_DTYPE" "HSTU_ATTN rel_bias must be f32"))
+        ((or (fx< n 0) (fx< total 0) (fx<= heads 0) (fx<= d 0) (fx< max-s 0) (fx< norm 0) (fx> norm 2) (fx< causal 0) (fx> causal 1)
+             (not (finite? scale)) (not (finite? (f32-round scale))))
+         (fail "BAD_ARG" "invalid HSTU_ATTN dimensions or flags"))
+        ((and (fx= norm 0) (fx= max-s 0)) (fail "BAD_ARG" "HSTU_ATTN norm_mode=0 requires max_S >= 1"))
+        ((fx< size 0) (fail "BAD_ARG" "HSTU_ATTN shape overflow"))
+        ((not (all-numel? rows size)) (fail "BAD_SHAPE" "HSTU_ATTN Q/K/V/dO numel mismatch"))
+        ((or (fx< (numel off) 1) (not (fx= (fx- (numel off) 1) n))) (fail "BAD_SHAPE" "HSTU_ATTN seq_offsets length must be B+1"))
+        (t
+         (m/let-ok ((_ (hstu-bias-check bias code dt n heads max-s)))
+           (if (or (not (fx= (idx@ (ptr off) (dt-of off) 0) 0)) (not (fx= (idx@ (ptr off) (dt-of off) n) total)))
+             (fail "BAD_ARG" "HSTU_ATTN seq_offsets must start at 0 and end at total_L")
+             (hstu-seqs-check (ptr off) (dt-of off) 1 n 0 total max-s (not (null bias)))))))))
+
+  ;; A checked attention call. bias is 0 without one, size counts the elements of q, and causal keeps keys up to the
+  ;; query's own row.
+  (struct Hstu (dout i64) (q i64) (k i64) (v i64) (off i64) (odt i64) (bias i64) (dt i64) (n i64) (heads i64) (d i64) (max-s i64)
+               (code i64) (scale f64) (norm i64) (causal bool) (size i64))
+
+  ;; Logistic function, evaluated on the side where exp can't overflow.
+  (def- sigmoid ((x f64)) -> f64
+    (if (f64< x 0.0) (let ((e (math/exp x))) (f64/ e (f64+ 1.0 e))) (f64/ 1.0 (f64+ 1.0 (math/exp (f64- 0.0 x))))))
+
+  ;; Gate x * g, where g is sigmoid(x). Strictly below -87 the legacy gate is zero, including a mask of -inf.
+  (def- silu ((x f64) (g f64)) -> f64 (if (f64< x -87.0) 0.0 (f64* x g)))
+
+  ;; Derivative of the gate, with the legacy strict cutoffs -87 and 87. NaN stays NaN in both functions.
+  (def- silu-grad ((x f64) (g f64)) -> f64
+    (cond
+      ((f64< x -87.0) 0.0)
+      ((f64> x 87.0) 1.0)
+      (t (f64+ g (f64* x (f64* g (f64- 1.0 g)))))))
+
+  ;; Index of the bias for query row i and key row j: a Toeplitz table by i - j, or a dense one broadcast over batch b
+  ;; and head h.
+  (def- hstu-bias-at ((c Hstu) (b i64) (h i64) (i i64) (j i64)) -> i64
+    (let ((code (hstu-code c)) (s (hstu-max-s c)))
+      (if (fx> code 0) (fx+ (fx* (if (fx= code 1) 0 h) (fx- (fx* 2 s) 1)) (fx+ (fx- i j) (fx- s 1)))
+        (let ((by-head (or (fx= code -2) (fx= code -4))))
+          (fx+ (fx* (fx+ (fx* (fx+ (fx* (if (fx<= code -3) b 0) (if by-head (hstu-heads c) 1)) (if by-head h 0)) s) i) s) j)))))
+
+  ;; Dot product of two d-wide rows in order.
+  (def- hstu-dot ((dt i64) (a i64) (at i64) (b i64) (bt i64) (j i64) (d i64) (acc f64)) -> f64 !ffi
+    (if (fx= j d) acc
+      (hstu-dot dt a at b bt (fx+ j 1) d (f64+ acc (f64* (num@ a dt (fx+ at j)) (num@ b dt (fx+ bt j)))))))
+
+  ;; First element of a head's row in a [L, H, D] tensor.
+  (def- hstu-row ((c Hstu) (row i64) (h i64)) -> i64 (fx* (fx+ (fx* row (hstu-heads c)) h) (hstu-d c)))
+
+  ;; Score of a query and key row of the sequence starting at row s0, before the gate.
+  (def- hstu-score ((c Hstu) (b i64) (h i64) (s0 i64) (i i64) (j i64)) -> f64 !ffi
+    (f64+ (f64* (hstu-scale c) (hstu-dot (hstu-dt c) (hstu-q c) (hstu-row c (fx+ s0 i) h) (hstu-k c) (hstu-row c (fx+ s0 j) h) 0 (hstu-d c) 0.0))
+          (if (fx= (hstu-bias c) 0) 0.0 (f32@ (hstu-bias c) (hstu-bias-at c b h i j)))))
+
+  ;; Factor on every weight of a sequence of n rows: 1 / max_s, 1 / n or 1.
+  (def- hstu-factor ((c Hstu) (n i64)) -> f64
+    (case (hstu-norm c) (0 (f64/ 1.0 (f64 (hstu-max-s c)))) (1 (f64/ 1.0 (f64 n))) (else 1.0)))
+
+  ;; acc[j] += w * x[at + j] in f64.
+  (def- hstu-add! ((acc i64) (x i64) (dt i64) (at i64) (w f64) (j i64) (d i64)) -> i64 !ffi
+    (if (fx= j d) 0 (progn (f64! acc j (f64+ (f64@ acc j) (f64* w (num@ x dt (fx+ at j))))) (hstu-add! acc x dt at w (fx+ j 1) d))))
+
+  ;; Stores n f64 values from element at on.
+  (def- hstu-store! ((acc i64) (out i64) (dt i64) (at i64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx= j n) 0 (progn (num! out dt (fx+ at j) (f64@ acc j)) (hstu-store! acc out dt at (fx+ j 1) n))))
+
+  ;; Adds keys j..end to one output row.
+  (def- hstu-keys! ((c Hstu) (acc i64) (b i64) (h i64) (s0 i64) (i i64) (j i64) (end i64) (factor f64)) -> i64 !ffi
+    (if (fx= j end) 0
+      (let ((s (hstu-score c b h s0 i j)))
+        (hstu-add! acc (hstu-v c) (hstu-dt c) (hstu-row c (fx+ s0 j) h) (f64* (silu s (sigmoid s)) factor) 0 (hstu-d c))
+        (hstu-keys! c acc b h s0 i (fx+ j 1) end factor))))
+
+  ;; Adds the gradients of one query with keys j..end to g, packed [dQ | dK | dV | dBias]. dQ and dK take the
+  ;; derivative of the gate and dV its weight.
+  (def- hstu-grads! ((c Hstu) (g i64) (b i64) (h i64) (s0 i64) (i i64) (j i64) (end i64) (factor f64)) -> i64 !ffi
+    (if (fx= j end) 0
+      (let* ((dt (hstu-dt c)) (d (hstu-d c)) (size (hstu-size c)) (qi (hstu-row c (fx+ s0 i) h)) (kj (hstu-row c (fx+ s0 j) h))
+             (s (hstu-score c b h s0 i j)) (sg (sigmoid s)) (dw (hstu-dot dt (hstu-dout c) qi (hstu-v c) kj 0 d 0.0))
+             (ds (f64* (f64* dw factor) (silu-grad s sg))) (dqk (f64* ds (hstu-scale c))))
+        (hstu-add! (fx+ g (fx* qi 8)) (hstu-k c) dt kj dqk 0 d)
+        (hstu-add! (fx+ g (fx* (fx+ size kj) 8)) (hstu-q c) dt qi dqk 0 d)
+        (hstu-add! (fx+ g (fx* (fx+ (fx* 2 size) kj) 8)) (hstu-dout c) dt qi (f64* (silu s sg) factor) 0 d)
+        (if (fx= (hstu-bias c) 0) 0
+          (let ((at (fx+ (fx* 3 size) (hstu-bias-at c b h i j)))) (f64! g at (f64+ (f64@ g at) ds))))
+        (hstu-grads! c g b h s0 i (fx+ j 1) end factor))))
+
+  ;; Runs query rows i..n of one sequence and head. out is 0 for the backward, which only fills acc.
+  (def- hstu-rows! ((c Hstu) (acc i64) (out i64) (b i64) (h i64) (s0 i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let ((end (if (hstu-causal c) (fx+ i 1) n)) (factor (hstu-factor c n)) (d (hstu-d c)))
+        (if (fx= out 0) (hstu-grads! c acc b h s0 i 0 end factor)
+          (progn
+            (rt/rt-memset acc 0 (fx* d 8))
+            (hstu-keys! c acc b h s0 i 0 end factor)
+            (hstu-store! acc out (hstu-dt c) (hstu-row c (fx+ s0 i) h) 0 d)))
+        (hstu-rows! c acc out b h s0 (fx+ i 1) n))))
+
+  ;; Runs heads h.. of sequences b.., skipping sequences without rows. The order is fixed, so broadcast bias gradients
+  ;; always sum the same way.
+  (def- hstu-seqs! ((c Hstu) (acc i64) (out i64) (b i64) (h i64)) -> i64 !ffi
+    (cond
+      ((fx= b (hstu-n c)) 0)
+      ((fx= h (hstu-heads c)) (hstu-seqs! c acc out (fx+ b 1) 0))
+      (t (let* ((s0 (idx@ (hstu-off c) (hstu-odt c) b)) (rows (fx- (idx@ (hstu-off c) (hstu-odt c) (fx+ b 1)) s0)))
+           (if (fx= rows 0) (hstu-seqs! c acc out (fx+ b 1) 0)
+             (progn
+               (hstu-rows! c acc out b h s0 0 rows)
+               (hstu-seqs! c acc out b (fx+ h 1))))))))
+
+  ;; Validates a legacy call and runs it. The forward accumulates one f64 row at a time and the backward the whole
+  ;; packed gradient; both round once. A request without rows gets its zeroed output at once: nothing bounds its head
+  ;; count and width, so it must neither loop over heads nor allocate a row.
+  (def- hstu-attn ((st rt/RtState) (verb str) (args (list str)) (bwd bool)) -> Reply !ffi
+    (m/let-ok ((a (compute-args st verb "ERR_PARSE" (if bwd "rrrrroiiiiiidii" "rrrroiiiiiidii") args)))
+      (let* ((refs (args-refs a)) (ints (args-ints a)) (scale (car (args-reals a))) (own (if bwd refs (cons (car refs) refs)))
+             (q (nth 1 own)) (off (nth 4 own)) (bias (nth 5 own)) (dt (dt-of q)))
+        (m/let-ok ((_ (hstu-check st (list (nth 0 own) q (nth 2 own) (nth 3 own)) off bias ints scale)))
+          (let* ((n (nth 0 ints)) (total (nth 1 ints)) (heads (nth 2 ints)) (d (nth 3 ints)) (size (numel q))
+                 (grads (add (mul 3 size) (if (null bias) 0 (numel bias))))
+                 (c (make-hstu (ptr (nth 0 own)) (ptr q) (ptr (nth 2 own)) (ptr (nth 3 own)) (ptr off) (dt-of off) (ptr bias) dt n heads d
+                               (nth 4 ints) (nth 5 ints) (f32-round scale) (nth 6 ints) (fx= (nth 7 ints) 1) size)))
+            (with-scratch (acc st (if (fx= size 0) 0 (mul (if bwd grads d) 8)) "ALLOC_FAIL")
+              (m/let-ok ((out (if bwd (alloc! st 0 (list grads) "ALLOC_FAIL") (alloc! st dt (list total heads d) "ALLOC_FAIL"))))
+                (if (fx= size 0) 0
+                  (progn
+                    (hstu-seqs! c acc (if bwd 0 (ptr out)) 0 0)
+                    (if bwd (hstu-store! acc (ptr out) 0 0 0 grads) 0)))
+                (done out))))))))
+
+  ;; ---- Dispatch ----
+
+  ;; The verbs of this module, in the order of the file header.
+  (def- VERBS () -> (list str)
+    (list "KV_POOL_ALLOC" "KV_POOL_APPLY" "PAGED_ATTN" "CPU_ROPE_NEOX_FWD" "CPU_ROPE_NEOX_BWD" "CPU_LINEAR_BIAS" "CPU_SUM_SQ_F64"
+          "CPU_ADAMW_M" "CPU_ADAMW_V" "CPU_ADAMW_PARAM" "CPU_WPACK" "CPU_POOL_PIN" "CPU_QD_PACK_FILE" "CPU_LLAMA_VERIFY_F32"
+          "CPU_LLAMA_SPEC_RUN" "EMBEDDING_BAG" "EMBEDDING_BAG_BWD" "ROWWISE_ADAGRAD_STATE" "ROWWISE_ADAGRAD_PARAM" "TBE_MMAP_OPEN"
+          "TBE_MMAP_CLOSE" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "HSTU_ATTN_FWD" "HSTU_ATTN_BWD"))
+
+  ;; Runs one verb by direct calls, so callers need no !dyn. The reply is (ok . handle), (ok . "") for an empty reply,
+  ;; or (err . RtErr). Any other name is ERR_UNKNOWN_VERB, so a caller can try the next module.
+  (def compat-pfe-call ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
+    (case verb
+      ("KV_POOL_ALLOC" (kv-pool-alloc st args))
+      ("KV_POOL_APPLY" (kv-pool-apply st args))
+      ("PAGED_ATTN" (paged-attn st args))
+      ("CPU_ROPE_NEOX_FWD" (rope st verb args 1.0))
+      ("CPU_ROPE_NEOX_BWD" (rope st verb args -1.0))
+      ("CPU_LINEAR_BIAS" (linear-bias st args))
+      ("CPU_SUM_SQ_F64" (sum-sq st args))
+      ("CPU_ADAMW_M" (adamw-moment st verb args nil))
+      ("CPU_ADAMW_V" (adamw-moment st verb args t))
+      ("CPU_ADAMW_PARAM" (adamw-param st args))
+      ("CPU_WPACK" (wpack st args))
+      ("CPU_POOL_PIN" (pool-pin st args))
+      ("CPU_QD_PACK_FILE" (qd-pack-file st args))
+      ("CPU_LLAMA_VERIFY_F32" (llama-verify st args))
+      ("CPU_LLAMA_SPEC_RUN" (llama-spec st args))
+      ("EMBEDDING_BAG" (embedding-bag st verb args nil))
+      ("EMBEDDING_BAG_BWD" (embedding-bag st verb args t))
+      ("ROWWISE_ADAGRAD_STATE" (rowwise-adagrad st verb args nil))
+      ("ROWWISE_ADAGRAD_PARAM" (rowwise-adagrad st verb args t))
+      ("TBE_MMAP_OPEN" (tbe-mmap-open st args))
+      ("TBE_MMAP_CLOSE" (tbe-mmap-close st args))
+      ("JAGGED_TO_PADDED" (jagged-to-padded st args))
+      ("PADDED_TO_JAGGED" (padded-to-jagged st args))
+      ("HSTU_ATTN_FWD" (hstu-attn st verb args nil))
+      ("HSTU_ATTN_BWD" (hstu-attn st verb args t))
+      (else (fail "ERR_UNKNOWN_VERB" verb))))
+
+  ;; Registers one handler per name, each passing its own name on.
+  (def- bind-verbs! ((reg rt/VerbRegistry) (verbs (list str))) -> rt/VerbRegistry (!ffi !dyn)
+    (if (null verbs) reg
+      (let ((verb (car verbs)))
+        (bind-verbs! (rt/verb-register! reg verb
+                       (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (compat-pfe-call st verb args)))
+                     (cdr verbs)))))
+
+  ;; Adds all 24 legacy verbs and the mmap close verb to a registry.
+  (def register-compat-paged-fused-emb-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (bind-verbs! reg (VERBS))))

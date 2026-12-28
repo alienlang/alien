@@ -1,0 +1,1179 @@
+;;; tests/ml/rt_aln/parity/test_compat_paged_fused_emb.aln -- Wire parity of cpu.compat_paged_fused_emb
+;;;
+;;; Expected numbers, checksums and token streams come from the legacy CPU runtime, which got the same commands and
+;;; the same generated inputs. Layouts and integers must match exactly, and floats to a few f32 roundings. Error cases
+;;; check the exact code, because clients branch on it. The rest checks what one reply can't show: that a failed
+;;; KV_POOL_APPLY changes nothing, that writes to a mapped table reach its file, that a bad draft model never changes
+;;; the decoded tokens, that no verb writes to a borrowed tensor or to bytes another operand covers, that each session
+;;; has a directory of its own, that an infinite attention bias masks a pair, that numbers read the same in a locale with
+;;; a decimal comma, and that no error path leaks a tensor.
+;;;
+;;; Build and run from the repository root:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/parity/test_compat_paged_fused_emb.aln --link-exe /tmp/test_compat_pfe \
+;;;     --link-lib dl --link-lib pthread --link-lib m && /tmp/test_compat_pfe
+;;; Run the same binary with every group enabled under Memcheck:
+;;;   valgrind --leak-check=full --error-exitcode=1 /tmp/test_compat_pfe
+
+(import cpu.rt_iface :as rt)
+(import cpu.compat_paged_fused_emb :as pfe)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c x-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c x-unlink "unlink" ((path c-str)) -> i32)
+(extern-c x-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c x-mincore "mincore" ((addr c-ptr) (n u64) (vec c-ptr)) -> i32)
+(extern-c x-errno "__errno_location" () -> c-ptr)
+(extern-c x-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c x-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c x-setlocale "setlocale" ((category i32) (name c-str)) -> c-ptr)
+(extern-c x-strtod "strtod" ((s c-str) (end c-ptr)) -> f64)
+
+;; One session with both ways to reach the verbs, a check counter handle, and a private directory.
+(struct Env (st rt/RtState) (reg rt/VerbRegistry) (ctr i64) (dir str))
+
+;; ---- Checks ----
+
+;; Counts a passed check, or stops the suite with its label.
+(def- check ((e Env) (ok bool) (what str)) -> i64 !ffi
+  (if ok (progn (ffi-write-i64 (env-ctr e) 0 (fx+ (ffi-read-i64-fx (env-ctr e) 0) 1)) 0) (error (cat "FAIL: " what))))
+
+;; Runs a verb by direct dispatch.
+(def- call ((e Env) (verb str) (args (list str))) -> (pair sym any) !ffi (pfe/compat-pfe-call (env-st e) verb args))
+
+;; Runs a verb that must succeed and returns its handle as a token.
+(def- ok ((e Env) (verb str) (args (list str))) -> str !ffi
+  (let ((r (call e verb args)))
+    (if (eq (car r) 'ok) (str (cdr r))
+      (error (cat "FAIL: " verb " " (string-join args " ") ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r)))))))
+
+;; Expects one exact error code.
+(def- err ((e Env) (code str) (verb str) (args (list str))) -> i64 !ffi
+  (let ((r (call e verb args)))
+    (check e (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))
+           (cat verb " " (string-join args " ") " should fail with " code ", got "
+                (if (eq (car r) 'ok) "success" (rt/rterr-code (cdr r)))))))
+
+;; The tensor behind a handle token.
+(def- slot ((e Env) (h str)) -> rt/TensorSlot !ffi (cdr (rt/rt-tensor-get (env-st e) (int h))))
+
+;; Reads elements as f64, whatever their dtype.
+(def- values-from ((p i64) (dt i64) (i i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx< i 0) acc
+    (values-from p dt (fx- i 1)
+                 (cons (case dt
+                         (0 (ffi-read-f32 p (fx* i 4)))
+                         (1 (ffi-read-f64 p (fx* i 8)))
+                         (2 (f64 (ffi-read-i32 p (fx* i 4))))
+                         (4 (f64 (ffi-read-i64-fx p (fx* i 8))))
+                         (7 (f16-bits->f32 (ffi-read-u16 p (fx* i 2))))
+                         (8 (f32-bits->f64 (fx* (ffi-read-u16 p (fx* i 2)) 65536)))
+                         (else (f64 (ffi-read-u8 p i))))
+                       acc))))
+
+;; All elements of a tensor.
+(def- values-of ((e Env) (h str)) -> (list f64) !ffi
+  (let ((x (slot e h))) (values-from (rt/tensorslot-host-ptr x) (rt/tensorslot-dtype x) (fx- (rt/tensorslot-numel x) 1) nil)))
+
+;; Raw bytes of a tensor.
+(def- bytes-of ((e Env) (h str)) -> str !ffi
+  (let ((x (slot e h))) (ffi-read-str (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x))))
+
+;; Rolling checksum that also ran over the legacy bytes.
+(def- checksum ((bs str) (i i64) (h i64)) -> i64
+  (if (fx= i (len bs)) h (checksum bs (fx+ i 1) (fxmod (fx+ (fx* h 31) (byte bs i)) 1000003))))
+
+;; Magnitude of a number.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True when lists have equal length and every pair is within tol, or both are NaN.
+(def- close? ((a (list f64)) (b (list f64)) (tol f64)) -> bool
+  (cond
+    ((or (null a) (null b)) (and (null a) (null b)))
+    ((not (or (not (f64> (fabs (f64- (car a) (car b))) tol)) (not (f64= (car b) (car b))))) nil)
+    ((not (eq (f64= (car a) (car a)) (f64= (car b) (car b)))) nil)
+    (t (close? (cdr a) (cdr b) tol))))
+
+;; Compares a tensor with legacy values. All fixtures are of order one, so tol is absolute.
+(def- golden ((e Env) (what str) (h str) (want (list f64)) (tol f64)) -> i64 !ffi
+  (check e (close? (values-of e h) want tol) (cat what ": got " (str (values-of e h)))))
+
+;; Compares a tensor's size and checksum with the legacy bytes.
+(def- golden-bytes ((e Env) (what str) (h str) (n i64) (sum i64)) -> i64 !ffi
+  (check e (and (fx= (len (bytes-of e h)) n) (fx= (checksum (bytes-of e h) 0 7) sum))
+         (cat what ": size " (str (len (bytes-of e h))) " checksum " (str (checksum (bytes-of e h) 0 7)))))
+
+;; ---- Fixtures ----
+
+;; Input generator shared with the legacy run: values j/7 with j in [-9, 9].
+(def- gen ((seed i64) (i i64)) -> f64 (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) (fx* seed 53)) 19) 9)) 7.0))
+
+;; Stores numbers from element i in the given dtype.
+(def- put-all! ((p i64) (dt i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0
+    (let ((x (car xs)))
+      (case dt
+        (0 (ffi-write-f32 p (fx* i 4) x))
+        (1 (ffi-write-f64 p (fx* i 8) x))
+        (2 (ffi-write-i32 p (fx* i 4) (f64->int x)))
+        (4 (ffi-write-i64 p (fx* i 8) (f64->int x)))
+        (7 (ffi-write-u16 p (fx* i 2) (f32->f16-bits x)))
+        (8 (ffi-write-u16 p (fx* i 2) (bf16-of x)))
+        (else (ffi-write-u8 p i (f64->int x))))
+      (put-all! p dt (cdr xs) (fx+ i 1)))))
+
+;; Nearest bf16 bits, ties to even.
+(def- bf16-of ((x f64)) -> i64 (let ((b (f64->f32-bits x))) (fxshr (fx+ b (fx+ 32767 (fxand (fxshr b 16) 1))) 16)))
+
+;; Makes a tensor of a given shape from numbers.
+(def- shaped ((e Env) (dt str) (shape (list i64)) (xs (list f64))) -> str !ffi
+  (let ((x (cdr (rt/rt-tensor-alloc! (env-st e) (rt/dtype-from-str dt) shape nil))))
+    (put-all! (rt/tensorslot-host-ptr x) (rt/tensorslot-dtype x) xs 0)
+    (str (rt/tensorslot-handle x))))
+
+;; Makes a flat tensor from numbers.
+(def- tensor ((e Env) (dt str) (xs (list f64))) -> str !ffi (shaped e dt (list (length xs)) xs))
+
+;; Converts integers for tensor.
+(def- floats ((xs (list i64))) -> (list f64) (if (null xs) nil (cons (f64 (car xs)) (floats (cdr xs)))))
+
+;; Makes an integer tensor.
+(def- ints ((e Env) (dt str) (xs (list i64))) -> str !ffi (tensor e dt (floats xs)))
+
+;; Applies f to n-1 down to 0 and collects the results in order.
+(def- build ((n i64) (f (fn (i64) f64)) (acc (list f64))) -> (list f64) !dyn
+  (if (fx= n 0) acc (build (fx- n 1) f (cons (f (fx- n 1)) acc))))
+
+;; Makes a generated tensor, scaled by f.
+(def- made ((e Env) (dt str) (seed i64) (n i64) (f f64)) -> str (!ffi !dyn)
+  (tensor e dt (build n (lambda ((i i64)) (f64* (gen seed i) f)) nil)))
+
+;; Live tensors in the session.
+(def- live ((e Env)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 8))
+
+;; ---- KV pools and paged attention ----
+
+;; Two pools of 4 blocks, 2 heads, 2 positions and width 3, filled from seeds 20 and 21.
+(def- filled-pools ((e Env)) -> (pair str str) (!ffi !dyn)
+  (let ((k (ok e "KV_POOL_ALLOC" (list "f32" "4" "2" "2" "3"))) (v (ok e "KV_POOL_ALLOC" (list "f32" "4" "2" "2" "3"))))
+    (check e (equal (ok e "KV_POOL_APPLY" (list k v "0" "0" (made e "f32" 20 48 1.0) (made e "f32" 21 48 1.0)
+                                                (ints e "i32" (list 0 0 0 1 1 0 1 1 2 0 2 1 3 0 3 1)) "8")) "")
+           "KV_POOL_APPLY has an empty reply")
+    (cons k v)))
+
+;; Pool contents after writes and a partial block copy, then attention with grouped heads over a ragged batch.
+(def- test-paged ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((pools (filled-pools e)) (k (car pools)) (v (cdr pools)) (kn (made e "f32" 22 6 1.0)) (one (ints e "i32" (list 1 1))))
+    (check e (equal (rt/tensorslot-shape (slot e k)) (list 4 2 2 3)) "pool shape")
+    (golden-bytes e "K pool after writes" k 192 317865)
+    (ok e "KV_POOL_APPLY" (list k v (ints e "i32" (list 0 3 1)) "1" kn (made e "f32" 23 6 1.0) one "1"))
+    (golden-bytes e "K pool after copy and write" k 192 911831)
+    (golden-bytes e "V pool after copy and write" v 192 280367)
+    (let* ((q (made e "f32" 24 36 1.0)) (bt (ints e "i32" (list 2 0 1 3))) (ql (ints e "i32" (list 1 2))) (sl (ints e "i32" (list 3 4)))
+           (args (lambda ((causal str) (scale str)) (list q k v bt ql sl "2" "4" "2" "2" causal scale))))
+      (golden e "PAGED_ATTN causal" (ok e "PAGED_ATTN" (args "1" "0.5"))
+              (list 0.053481292 0.0454252586 -0.0974318758 -0.092313394 0.0701312721 -0.0727258772 -0.0657794178 -0.208636567 -0.351493716
+                    -0.0614667013 -0.204323858 -0.347180992 0.448352516 0.305495411 0.162638217 0.628866374 0.48600927 0.343152076 0.67571348
+                    0.654022336 0.511165142 0.166300625 0.312396973 0.169539809 0.124106601 0.0176287498 -0.0888491347 0.179477856 0.0717911497
+                    -0.0358955823 -0.428670049 0.585316002 0.475850135 -0.681778193 0.777466834 0.661592484) 0.000001)
+      (golden e "PAGED_ATTN full, scale as bits" (ok e "PAGED_ATTN" (args "0" "0x3f000000"))
+              (list 0.053481292 0.0454252586 -0.0974318758 -0.092313394 0.0701312721 -0.0727258772 -0.0657794178 -0.208636567 -0.351493716
+                    -0.0614667013 -0.204323858 -0.347180992 0.365813136 0.249255285 0.132697359 0.548906684 0.424213707 0.299520671 0.621830821
+                    0.601869345 0.47040385 0.126561314 0.237746373 0.129026473 0.124106601 0.0176287498 -0.0888491347 0.179477856 0.0717911497
+                    -0.0358955823 -0.428670049 0.585316002 0.475850135 -0.681778193 0.777466834 0.661592484) 0.000001)
+      (err e "OVERFLOW" "PAGED_ATTN" (list q k v bt ql sl "2" "576460752303423488" "2" "2" "1" "1"))
+      (err e "NON_FINITE" "PAGED_ATTN" (args "1" "nan"))
+      (err e "BAD_ARGS" "PAGED_ATTN" (args "1" "0"))
+      (err e "BAD_ARGS" "PAGED_ATTN" (args "2" "1"))
+      (err e "BAD_ARGS" "PAGED_ATTN" (args "1" "half"))
+      (err e "BAD_ARGS" "PAGED_ATTN" (list q k v))
+      (err e "BAD_ARGS" "PAGED_ATTN" (list q q v bt ql sl "2" "4" "2" "2" "1" "1"))
+      (err e "BAD_ARGS" "PAGED_ATTN" (list q k v bt sl ql "2" "4" "2" "2" "1" "1"))
+      (err e "BAD_ARGS" "PAGED_ATTN" (list q k v (ints e "i32" (list 4 0 1 3)) ql sl "2" "4" "2" "2" "1" "1"))
+      (err e "BAD_SHAPE" "PAGED_ATTN" (list kn k v bt ql sl "2" "4" "2" "2" "1" "1"))
+      (err e "BAD_DTYPE" "PAGED_ATTN" (list bt k v bt ql sl "2" "4" "2" "2" "1" "1"))
+      (err e "ERR_STALE_HANDLE" "PAGED_ATTN" (list "999999" k v bt ql sl "2" "4" "2" "2" "1" "1"))
+      (err e "ERR_PARSE" "PAGED_ATTN" (list "none" k v bt ql sl "2" "4" "2" "2" "1" "1")))))
+
+;; The running sum of q_lens stops at the largest fixnum. No table that fits in memory gets there, so each case starts from
+;; a total that is already large. A bad length is reported before the overflow and a bad block after it, as in the
+;; legacy runtime.
+(def- test-query-total ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((most 1152921504606846975) (at (lambda ((h str)) (rt/tensorslot-host-ptr (slot e h)))) (ql (at (ints e "i32" (list 1 2))))
+         (sl (at (ints e "i32" (list 3 4)))) (bt (at (ints e "i32" (list 2 0 1 3)))) (off (at (ints e "i32" (list 9 9 9 9))))
+         (sum (lambda ((table i64) (q i64) (s i64) (total i64)) (pfe/compat-pfe-paged-total 4 2 table 2 q s 0 2 total))))
+    (check e (fx= (sum bt ql sl 0) 3) "query total")
+    (check e (fx= (sum bt ql sl (fx- most 3)) most) "query total at the largest fixnum")
+    (check e (fx= (sum bt ql sl (fx- most 2)) -3) "query total overflows on the last sequence")
+    (check e (fx= (sum bt ql sl most) -3) "query total overflows on the first sequence")
+    (check e (fx= (sum off ql sl most) -3) "overflow comes before a bad block")
+    (check e (fx= (sum off ql sl 0) -2) "bad block")
+    (check e (fx= (sum bt sl ql most) -1) "bad length comes before overflow")))
+
+;; Pool argument errors, and proof that a rejected update is all or nothing.
+(def- test-pool-errors ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((pools (filled-pools e)) (k (car pools)) (v (cdr pools)) (x (made e "f32" 25 12 1.0)) (before (cat (bytes-of e k) (bytes-of e v)))
+         (copy (lambda ((xs (list i64)) (n str)) (list k v (ints e "i32" xs) n "0" "0" "0" "0")))
+         (write (lambda ((xs (list i64))) (list k v (ints e "i32" (list 0 3 1)) "1" x x (ints e "i32" xs) "2"))))
+    (err e "ALIAS_ERR" "KV_POOL_APPLY" (copy (list 0 1 1 2 1 1) "2"))
+    (err e "ALIAS_ERR" "KV_POOL_APPLY" (copy (list 0 1 1 1 2 1) "2"))
+    (err e "BAD_ARGS" "KV_POOL_APPLY" (copy (list 1 1 1) "1"))
+    (err e "BAD_ARGS" "KV_POOL_APPLY" (copy (list 0 1 3) "1"))
+    (err e "BAD_SHAPE" "KV_POOL_APPLY" (copy (list 0 1 1) "2"))
+    (err e "ALIAS_ERR" "KV_POOL_APPLY" (write (list 0 0 0 0)))
+    (err e "BAD_ARGS" "KV_POOL_APPLY" (write (list 0 0 0 2)))
+    (err e "ALIAS_ERR" "KV_POOL_APPLY" (list k k "0" "0" "0" "0" "0" "0"))
+    (err e "BAD_ARGS" "KV_POOL_APPLY" (list k x "0" "0" "0" "0" "0" "0"))
+    (err e "BAD_ARGS" "KV_POOL_APPLY" (list k v "0" "0" x "0" "0" "0"))
+    (err e "BAD_HANDLE" "KV_POOL_APPLY" (list "999999" v "0" "0" "0" "0" "0" "0"))
+    (err e "BAD_ARGS" "KV_POOL_APPLY" (list k v "0" "0" "0" "0" "0"))
+    (check e (equal before (cat (bytes-of e k) (bytes-of e v))) "a rejected KV_POOL_APPLY changes neither pool")
+    ;; A plain tensor of the same shape is not a pool, even in a table slot that a freed pool used.
+    (rt/rt-tensor-free! (env-st e) (int k))
+    (let ((fake (shaped e "f32" (list 4 2 2 3) nil))) (err e "BAD_ARGS" "KV_POOL_APPLY" (list fake v "0" "0" "0" "0" "0" "0")))
+    (err e "BAD_DTYPE" "KV_POOL_ALLOC" (list "f64" "1" "1" "1" "1"))
+    (err e "BAD_ARGS" "KV_POOL_ALLOC" (list "F32" "1" "1" "1" "1"))
+    (err e "BAD_ARGS" "KV_POOL_ALLOC" (list "f32" "1" "1" "3" "1"))
+    (err e "BAD_ARGS" "KV_POOL_ALLOC" (list "f32" "0" "1" "1" "1"))
+    (err e "OVERFLOW" "KV_POOL_ALLOC" (list "f32" "9223372036854775807" "2" "2" "2"))
+    (err e "OVERFLOW" "KV_POOL_ALLOC" (list "f32" "1048576" "1024" "64" "1"))))
+
+;; ---- Fused verbs ----
+
+;; Rotary, linear, reduction and AdamW values, then their error codes.
+(def- test-fused ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((x (made e "f32" 1 24 1.0)) (m (made e "f32" 6 5 1.0)) (g (made e "f32" 7 5 1.0)) (norm (tensor e "f64" (list 4.0)))
+         (v (tensor e "f32" (build 5 (lambda ((i i64)) (fabs (gen 8 i))) nil))) (p (made e "f32" 9 5 1.0)) (i4 (ints e "i32" (list 1 2 3 4))))
+    (golden e "CPU_ROPE_NEOX_FWD" (ok e "CPU_ROPE_NEOX_FWD" (list x "1" "2" "3" "4" "2" "10000.0"))
+            (list -0.876295805 0.705572069 0.541599572 0.442770481 -0.282855004 0.147077933 0.0403200015 -0.138507798 -0.24570325 -0.399664819
+                  0.589739919 -0.730852664 1.39589441 -0.974087477 -0.303801358 -1.3054558 -1.41396749 1.11663246 -0.808552504 0.891037762
+                  -0.142544389 0.559545994 -0.820706248 0.308336794) 0.0000005)
+    (let ((back (ok e "CPU_ROPE_NEOX_BWD" (list (ok e "CPU_ROPE_NEOX_FWD" (list x "1" "2" "3" "4" "2" "10000.0")) "1" "2" "3" "4" "2" "10000.0"))))
+      (golden e "backward undoes forward" back (values-of e x) 0.0000005))
+    (golden-bytes e "CPU_ROPE_NEOX_BWD" (ok e "CPU_ROPE_NEOX_BWD" (list x "1" "2" "3" "4" "2" "10000.0")) 96 918255)
+    (golden e "f64 rotary" (ok e "CPU_ROPE_NEOX_FWD" (list (made e "f64" 1 12 1.0) "1" "1" "2" "6" "3" "500000.0"))
+            (list -0.909045001 0.702978787 0.571360475 -0.303322492 0.312502096 0.143129253 -0.324343927 -0.113889757 -0.285260685 0.28013298
+                  -0.577899558 -0.714466988) 0.000000001)
+    (golden e "CPU_LINEAR_BIAS" (ok e "CPU_LINEAR_BIAS" (list (made e "f32" 2 6 1.0) (made e "f32" 3 12 1.0) (made e "f32" 4 4 1.0) "2" "4" "3"))
+            (list -1.0 -1.32653069 -1.65306139 -0.816326499 -0.448979586 -0.224489808 -1.16326535 -2.10204077) 0.0000005)
+    (golden e "f64 linear without bias" (ok e "CPU_LINEAR_BIAS" (list (made e "f64" 2 6 1.0) (made e "f64" 3 12 1.0) "none" "2" "4" "3"))
+            (list -0.142857143 -0.326530612 -0.510204082 0.469387755 0.408163265 0.775510204 -0.0204081633 -0.816326531) 0.000000001)
+    (golden e "CPU_SUM_SQ_F64" (ok e "CPU_SUM_SQ_F64" (list (made e "f32" 5 50 1.0))) (list 29.1836742) 0.00000005)
+    (check e (fx= (rt/tensorslot-dtype (slot e (ok e "CPU_SUM_SQ_F64" (list x)))) 1) "the sum of squares is f64")
+    ;; The optimizer verbs round like the legacy kernels, so bytes match.
+    (golden-bytes e "CPU_ADAMW_M clipped" (ok e "CPU_ADAMW_M" (list m g norm "1.0" "0.9")) 20 890682)
+    (golden-bytes e "CPU_ADAMW_V" (ok e "CPU_ADAMW_V" (list v g "0" "1.0" "0.999")) 20 805285)
+    (golden-bytes e "CPU_ADAMW_PARAM" (ok e "CPU_ADAMW_PARAM" (list p m v "0.01" "0.1" "0.001" "1e-8" "0.99")) 20 295458)
+    (check e (equal (bytes-of e (ok e "CPU_ADAMW_M" (list m g (tensor e "f32" (list 1.0e30)) "inf" "0.9")))
+                    (bytes-of e (ok e "CPU_ADAMW_M" (list m g "0" "1" "0x3feccccccccccccd")))) "an infinite max_norm does not clip")
+    (err e "ERR_INVALID_ARG" "CPU_ROPE_NEOX_FWD" (list x "1" "1" "8" "3" "0" "10000.0"))
+    (err e "ERR_INVALID_ARG" "CPU_ROPE_NEOX_FWD" (list x "1" "1" "6" "4" "0" "-1.0"))
+    (err e "ERR_INVALID_ARG" "CPU_ROPE_NEOX_BWD" (list x "1" "1" "6" "4" "-1" "10000.0"))
+    (err e "ERR_INVALID_ARG" "CPU_ROPE_NEOX_BWD" (list x "3037000500" "3037000500" "3037000500" "4" "0" "10000.0"))
+    (err e "ERR_PARSE" "CPU_ROPE_NEOX_FWD" (list x "1" "1" "6" "4" "0"))
+    (err e "ERR_PARSE" "CPU_ROPE_NEOX_FWD" (list x "+1" "1" "6" "4" "0" "10000.0"))
+    (err e "ERR_INVALID_ARG" "CPU_LINEAR_BIAS" (list x x "0" "2" "3" "4"))
+    (err e "ERR_STALE_HANDLE" "CPU_LINEAR_BIAS" (list x "0" "0" "2" "3" "4"))
+    (err e "ERR_INVALID_ARG" "CPU_SUM_SQ_F64" (list i4))
+    (err e "ERR_INVALID_ARG" "CPU_ADAMW_M" (list m g norm "-1" "0.9"))
+    (err e "ERR_INVALID_ARG" "CPU_ADAMW_V" (list v g x "1" "0.9"))
+    (err e "ERR_INVALID_ARG" "CPU_ADAMW_PARAM" (list p m x "1" "1" "1" "1" "1"))
+    (err e "ERR_PARSE" "CPU_ADAMW_PARAM" (list p m v "1" "1" "1e999" "1" "1"))))
+
+;; Every pack layout is byte-identical to the legacy one; pinning reports real CPUs.
+(def- test-packs ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((w (made e "f32" 10 544 1.0)) (sc (made e "f32" 11 17 1.0))
+         (codes (tensor e "u8" (build 544 (lambda ((i i64)) (f64 (fxmod (fx+ (fx* i 41) 3) 256))) nil)))
+         (nibs (tensor e "u8" (build 272 (lambda ((i i64)) (f64 (fxmod (fx+ (fx* i 59) 5) 256))) nil))))
+    (golden-bytes e "f32 pack" (ok e "CPU_WPACK" (list "f32" w "0" "17" "32")) 4096 502323)
+    (golden-bytes e "bf16 pack" (ok e "CPU_WPACK" (list "bf16" w "none" "17" "32")) 2048 664737)
+    (golden-bytes e "q8_vnni pack" (ok e "CPU_WPACK" (list "q8_vnni" codes sc "17" "32")) 1024 470825)
+    (golden-bytes e "q8_0 pack" (ok e "CPU_WPACK" (list "q8_0" codes sc "17" "32")) 1024 758226)
+    (golden-bytes e "q4_g32 pack" (ok e "CPU_WPACK" (list "q4_g32" nibs (made e "f32" 12 17 1.0) "17" "32")) 640 821274)
+    (err e "ERR_PARSE" "CPU_WPACK" (list "F32" w "0" "17" "32"))
+    (err e "ERR_INVALID_ARG" "CPU_WPACK" (list "f32" w sc "17" "32"))
+    (err e "ERR_INVALID_ARG" "CPU_WPACK" (list "q8_0" codes "0" "17" "32"))
+    (err e "ERR_INVALID_ARG" "CPU_WPACK" (list "f32" w "0" "17" "31"))
+    (err e "ERR_PARSE" "CPU_POOL_PIN" (list "busy"))
+    (let ((cpus (values-of e (ok e "CPU_POOL_PIN" (list "idle")))))
+      (check e (or (null cpus) (and (fx= (length cpus) (rt/rt-num-threads (env-st e))) (distinct-cpus? cpus))) "one distinct CPU per thread"))))
+
+;; True for distinct CPU numbers in range.
+(def- distinct-cpus? ((xs (list f64))) -> bool
+  (or (null xs) (and (not (f64< (car xs) 0.0)) (f64< (car xs) 1024.0) (not (member (car xs) (cdr xs))) (distinct-cpus? (cdr xs)))))
+
+;; ---- Files ----
+
+;; Joins one-byte strings for n generated bytes.
+(def- byte-run ((n i64) (f (fn (i64) i64)) (acc (list str))) -> str !dyn
+  (if (fx= n 0) (string-join acc "") (byte-run (fx- n 1) f (cons (bytes-byte (f (fx- n 1))) acc))))
+
+;; A quantized file of 18 rows of two blocks behind a five-byte header, as the legacy run read it.
+(def- quant-file ((block i64)) -> str !dyn
+  (cat "headr"
+       (byte-run (fx* 36 block)
+                 (lambda ((at i64))
+                   (let* ((i (fx/ at block)) (j (fxmod at block)) (h (fx+ 12288 (fx* i 7))))
+                     (cond ((fx= j 0) (fxand h 255)) ((fx= j 1) (fxshr h 8)) (t (fxmod (fx+ (fx* i 29) (fx* (fx- j 2) 13)) 256)))))
+                 nil)))
+
+;; Packs both ggml formats from files with head permutation, then checks path policy and failure atomicity.
+(def- test-pack-file ((e Env)) -> i64 (!ffi !dyn !fs)
+  (let* ((path (cat (env-dir e) "/q8.bin")) (path4 (cat (env-dir e) "/q4.bin")) (link (cat (env-dir e) "/link")) (sc (made e "f16" 1 64 0.0))
+         (args (lambda ((file str) (off str) (heads str)) (list "ggml_q8_0" file off "18" "64" heads sc))))
+    (write-file path (quant-file 34))
+    (write-file path4 (quant-file 18))
+    (golden-bytes e "ggml_q8_0 codes" (ok e "CPU_QD_PACK_FILE" (args path "5" "3")) 2048 12202)
+    (golden-bytes e "ggml_q8_0 scales" sc 128 565170)
+    (golden-bytes e "ggml_q4_0 codes" (ok e "CPU_QD_PACK_FILE" (list "ggml_q4_0" path4 "5" "18" "64" "3" sc)) 1024 696492)
+    (golden-bytes e "ggml_q4_0 scales" sc 128 565170)
+    (x-symlink path link)
+    (err e "IO_ERROR" "CPU_QD_PACK_FILE" (args link "5" "3"))
+    (err e "IO_ERROR" "CPU_QD_PACK_FILE" (args (cat path ".missing") "5" "3"))
+    (err e "BAD_ARGS" "CPU_QD_PACK_FILE" (args "/etc/passwd" "0" "3"))
+    (err e "BAD_ARGS" "CPU_QD_PACK_FILE" (args (cat (env-dir e) "/../../etc/passwd") "0" "3"))
+    (err e "BAD_ARGS" "CPU_QD_PACK_FILE" (args "q8.bin" "0" "3"))
+    (err e "BAD_ARGS" "CPU_QD_PACK_FILE" (args path "6" "3"))
+    (err e "BAD_ARGS" "CPU_QD_PACK_FILE" (args path "5" "4"))
+    (err e "ERR_INVALID_ARG" "CPU_QD_PACK_FILE" (args path "-1" "3"))
+    (err e "BAD_ARGS" "CPU_QD_PACK_FILE" (list "q8_0" path "5" "18" "64" "3" sc))
+    (err e "BAD_SHAPE" "CPU_QD_PACK_FILE" (list "ggml_q8_0" path "5" "18" "63" "3" sc))
+    (err e "BAD_SHAPE" "CPU_QD_PACK_FILE" (list "ggml_q8_0" path "5" "18" "32" "3" sc))
+    (err e "BAD_DTYPE" "CPU_QD_PACK_FILE" (list "ggml_q8_0" path "5" "18" "64" "3" (made e "f32" 1 64 0.0)))
+    ;; An infinite scale in the last block is found late and must leave the scale tensor alone.
+    (let ((body (quant-file 34)) (at (fx+ 5 (fx* 35 34))))
+      (write-file path (cat (sub body 0 at) (bytes-byte 0) (bytes-byte 124) (sub body (fx+ at 2) (len body))))
+      (err e "NON_FINITE" "CPU_QD_PACK_FILE" (args path "5" "3"))
+      (golden-bytes e "scales after a failed pack" sc 128 565170))))
+
+;; Open descriptors of this process.
+(def- fds () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; Requires both verbs that open a file to refuse a path. The pack verb has its own names for the same two errors.
+(def- refuses ((e Env) (sc str) (path str) (code str)) -> i64 !ffi
+  (err e code "TBE_MMAP_OPEN" (list path "u8" "1"))
+  (err e code "TBE_MMAP_OPEN" (list path "u8" "1" "writable=1"))
+  (err e (if (equal code "ERR_IO") "IO_ERROR" "BAD_ARGS") "CPU_QD_PACK_FILE" (list "ggml_q8_0" path "0" "18" "64" "0" sc)))
+
+;; Refuses names that hold each control byte, inside and after a name.
+(def- refuses-bytes ((e Env) (sc str) (path str) (bs (list i64))) -> i64 !ffi
+  (if (null bs) 0
+    (progn
+      (refuses e sc (cat path (bytes-byte (car bs))) "ERR_INVALID_ARG")
+      (refuses e sc (cat path (bytes-byte (car bs)) "z") "ERR_INVALID_ARG")
+      (refuses-bytes e sc path (cdr bs)))))
+
+;; Integers lo..hi.
+(def- upto ((lo i64) (hi i64)) -> (list i64) (if (fx> lo hi) nil (cons lo (upto (fx+ lo 1) hi))))
+
+;; Hostile names and special files are refused without blocking on a FIFO or leaving a descriptor behind.
+(def- test-guard ((e Env)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (let* ((d (cat (env-dir e) "/")) (sc (made e "f16" 1 64 0.0)) (bad "ERR_INVALID_ARG") (io "ERR_IO") (n0 (fds)))
+    (sys-mkdir (cat d ".cache"))
+    (sys-mkdir (cat d "sub"))
+    (write-file (cat d ".cache/x") "x")
+    (write-file (cat d "sub/x") "x")
+    (x-symlink "sub" (cat d "folder"))
+    (x-symlink "sub/x" (cat d "xlink"))
+    (check e (fx= (x-mkfifo (cat d "pipe") 384) 0) "make a FIFO")
+    (x-symlink "pipe" (cat d "pipelink"))
+    (refuses-bytes e sc (cat d "sub/x") (cons 0 (cons 127 (upto 1 31))))
+    (refuses e sc (cat d "sub/../sub/x") bad)
+    (refuses e sc (cat d "..") bad)
+    (refuses e sc (cat d ".cache/x") bad)
+    (refuses e sc (cat d ".x") bad)
+    (refuses e sc (cat d "rt.sock") bad)
+    (refuses e sc (cat d "b_1.bin") bad)
+    (refuses e sc (cat d "bulk-1.bin") bad)
+    (refuses e sc (cat d (string-join (map-times 256 "n") "")) bad)
+    (refuses e sc (cat d "sub/") bad)
+    (refuses e sc "/dev/zero" bad)
+    (refuses e sc "/tmp" bad)
+    (refuses e sc (cat d "pipe") io)
+    (refuses e sc (cat d "pipelink") io)
+    (refuses e sc (cat d "xlink") io)
+    (refuses e sc (cat d "folder/x") io)
+    (refuses e sc (cat d "sub") io)
+    (check e (fx= (fds) n0) "refused paths leave no descriptor open")
+    (let ((h (ok e "TBE_MMAP_OPEN" (list (cat d "./sub//x") "u8" "1"))))
+      (check e (fx= (fds) n0) "a mapped table keeps no descriptor")
+      (check e (equal (ok e "TBE_MMAP_CLOSE" (list h)) "") "harmless separators are accepted"))))
+
+;; n copies of a string.
+(def- map-times ((n i64) (x str)) -> (list str) (if (fx= n 0) nil (cons x (map-times (fx- n 1) x))))
+
+;; Probe a page without reading it. Memcheck's heap summary alone cannot detect a missed munmap.
+(def- unmapped? ((addr i64)) -> bool !ffi
+  (let* ((buf (ffi-alloc-buf 1)) (rc (x-mincore addr 1 buf))
+         (gone (and (fx= rc -1) (fx= (ffi-read-i32 (x-errno) 0) 12))))
+    (ffi-free-buf buf 1)
+    gone))
+
+;; Matches the kernel's permission field for a mapping of this private test file.
+(def- map-perms? ((lines (list str)) (suffix str) (perms str)) -> bool
+  (and (not (null lines))
+       (or (and (s/ends-with (car lines) suffix) (equal (nth 1 (s/split-ws (car lines))) perms))
+           (map-perms? (cdr lines) suffix perms))))
+
+;; Offsets of the nonzero header words from off on, past the ones that cpu.rt_iface uses itself.
+(def- used-words ((raw int) (off i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx= off 512) (reverse acc) (used-words raw (fx+ off 8) (if (= (ffi-read-u64 raw off) 0) acc (cons off acc)))))
+
+;; Maps a table both ways, checks their shared file contents, and closes both mappings.
+(def- test-mmap ((e Env)) -> i64 (!ffi !dyn !fs)
+  (let* ((path (cat (env-dir e) "/table.bin")) (body (byte-run 160 (lambda ((i i64)) (fxmod (fx* i 7) 64)) nil)) (_w (write-file path body))
+         (ro (ok e "TBE_MMAP_OPEN" (list path "f32" "40"))) (rw (ok e "TBE_MMAP_OPEN" (list path "u8" "160" "writable=1")))
+         (ro-slot (slot e ro)) (rw-slot (slot e rw)) (ro-base (rt/tensorslot-host-ptr ro-slot)) (rw-base (rt/tensorslot-host-ptr rw-slot))
+         (vals (ints e "i32" (list 0 1 2))) (off (ints e "i32" (list 0 3))))
+    (check e (equal (bytes-of e ro) body) "a mapped table reads the file")
+    (check e (equal (rt/tensorslot-shape ro-slot) (list 40)) "a mapped table is flat")
+    (check e (equal (used-words (rt/rtstate-raw (env-st e)) 120 nil) (list 344)) "the mmap ledger uses header word 344 and no other")
+    (check e (rt/tensorslot-borrowed ro-slot) "read-only map is borrowed")
+    (check e (rt/tensorslot-borrowed rw-slot) "writable map is borrowed")
+    (let ((maps (s/split-lines (read-file "/proc/self/maps"))) (suffix (cat " " path)))
+      (check e (map-perms? maps suffix "r--s") "read-only map has no write permission")
+      (check e (map-perms? maps suffix "rw-s") "writable map is shared"))
+    (ffi-write-u8 rw-base 0 200)
+    (check e (fx= (byte (read-file path) 0) 200) "a write through a writable map reaches the file")
+    (check e (fx= (ffi-read-u8 ro-base 0) 200) "a read-only map sees shared file writes")
+    (ok e "EMBEDDING_BAG" (list (tensor e "f32" (values-of e ro)) vals off "none" "5" "1" "8" "0"))
+    (err e "ERR_INVALID_ARG" "EMBEDDING_BAG" (list ro vals off "none" "5" "1" "8" "0"))
+    (err e "ERR_INVALID_ARG" "CPU_SUM_SQ_F64" (list ro))
+    (err e "ERR_STALE_HANDLE" "TBE_MMAP_CLOSE" (list vals))
+    (let ((r (rt/verb-dispatch (env-reg e) (env-st e) "TBE_MMAP_CLOSE" (list (cat "h:" ro)))))
+      (check e (and (eq (car r) 'ok) (equal (cdr r) "")) "registered close returns an empty reply"))
+    (check e (eq (car (rt/rt-tensor-get (env-st e) (int ro))) 'err) "close invalidates the borrowed tensor")
+    (check e (unmapped? ro-base) "close unmaps the read-only page")
+    (err e "ERR_STALE_HANDLE" "TBE_MMAP_CLOSE" (list ro))
+    (check e (equal (ok e "TBE_MMAP_CLOSE" (list rw)) "") "close a writable map")
+    (check e (unmapped? rw-base) "close unmaps the writable page")
+    (check e (equal (read-file path) (cat (bytes-byte 200) (sub body 1 160))) "closing a map leaves the file intact")
+    (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list path "f32" "41"))
+    (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list path "f64" "4"))
+    (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list path "f32" "0"))
+    (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list path "f32" "9223372036854775807"))
+    (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list "/etc/passwd" "u8" "4"))
+    (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list "table.bin" "u8" "4"))
+    (err e "ERR_IO" "TBE_MMAP_OPEN" (list (cat path ".missing") "u8" "4"))
+    (err e "ERR_PARSE" "TBE_MMAP_OPEN" (list path "f32" "4" "2"))
+    (err e "ERR_PARSE" "TBE_MMAP_OPEN" (list path "float32" "4"))
+    (err e "ERR_PARSE" "TBE_MMAP_OPEN" (list path "f32"))))
+
+;; An unlinked file stays mapped until its owner drains the ledger, even after one slot is freed and reused.
+(def- test-mmap-teardown ((e Env)) -> i64 (!ffi !fs)
+  (let* ((st (rt/rt-state-new 1)) (peer (make-env st (env-reg e) (env-ctr e) (env-dir e)))
+         (path (cat (env-dir e) "/unlinked.bin")) (_w (write-file path "mmap"))
+         (ro (ok peer "TBE_MMAP_OPEN" (list path "u8" "4" "writable=0"))) (rw (ok peer "TBE_MMAP_OPEN" (list path "u8" "4" "1")))
+         (ro-base (rt/tensorslot-host-ptr (slot peer ro))) (rw-base (rt/tensorslot-host-ptr (slot peer rw))))
+    (err e "ERR_STALE_HANDLE" "TBE_MMAP_CLOSE" (list ro))
+    (check e (fx= (x-unlink path) 0) "unlink the backing file")
+    (check e (equal (bytes-of peer ro) "mmap") "unlink does not invalidate a live mapping")
+    (err peer "ERR_IO" "TBE_MMAP_OPEN" (list path "u8" "4"))
+    (check e (eq (car (rt/rt-tensor-free! st (int ro))) 'ok) "generic free only drops the borrowed slot")
+    (check e (not (unmapped? ro-base)) "the ledger still owns the mapping after generic free")
+    (let ((replacement (ints peer "u8" (list 21))))
+      (rt/rt-set-poisoned! st)
+      (err peer "ERR_SESSION_POISONED" "TBE_MMAP_CLOSE" (list rw))
+      (check e (eq (car (pfe/compat-pfe-teardown! st)) 'ok) "teardown works even on a poisoned session")
+      (check e (and (unmapped? ro-base) (unmapped? rw-base)) "teardown unmaps all pages, including a released slot's page")
+      (check e (eq (car (rt/rt-tensor-get st (int rw))) 'err) "teardown invalidates still-live borrowed slots")
+      (check e (equal (bytes-of peer replacement) (bytes-byte 21)) "teardown does not touch a reused slot")
+      (check e (eq (car (pfe/compat-pfe-teardown! st)) 'ok) "teardown is idempotent"))
+    (rt/rt-state-destroy! st)))
+
+;; ---- Session directories ----
+
+;; Requires a session to map "table.bin" of its own directory by relative name.
+(def- reads-own ((e Env) (want str)) -> i64 !ffi
+  (let ((h (ok e "TBE_MMAP_OPEN" (list "table.bin" "u8" "4"))))
+    (check e (equal (bytes-of e h) want) (cat "a relative path names this session's file: " want))
+    (ok e "TBE_MMAP_CLOSE" (list h))
+    0))
+
+;; Requires compat-pfe-open! to refuse a directory.
+(def- no-root ((e Env) (root str) (what str)) -> i64 !ffi
+  (let ((r (pfe/compat-pfe-open! (env-st e) root nil)))
+    (check e (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG")) (cat "refuse " what " session directory"))))
+
+;; Two sessions of one process live in different directories, whose files share a name. The process-wide variable names
+;; a third directory and must not matter, before a session has a directory or after. Extra roots are per session too.
+(def- test-roots ((e Env)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (let* ((d (cat (env-dir e) "/roots")) (a (make-env (rt/rt-state-new 1) (env-reg e) (env-ctr e) (cat d "/a")))
+         (b (make-env (rt/rt-state-new 1) (env-reg e) (env-ctr e) (cat d "/b"))) (n0 (fds))
+         (pack (lambda ((x Env) (file str)) (list "ggml_q8_0" file "5" "18" "64" "3" (made x "f16" 1 64 0.0)))))
+    (sys-mkdir d)
+    (sys-mkdir (env-dir a))
+    (sys-mkdir (env-dir b))
+    (sys-mkdir (cat d "/c"))
+    (write-file (cat d "/a/table.bin") "aaaa")
+    (write-file (cat d "/b/table.bin") "bbbb")
+    (write-file (cat d "/c/table.bin") "cccc")
+    (write-file (cat d "/b/q8.bin") (quant-file 34))
+    (x-symlink "a" (cat d "/link"))
+    (x-setenv "ALIEN_ML_IO_ROOT" (cat d "/c") 1)
+    (err a "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list "table.bin" "u8" "4"))
+    (no-root a "roots/a" "a relative")
+    (no-root a "" "an empty")
+    (no-root a (cat d "/link") "a symlinked")
+    (no-root a (cat d "/none") "a missing")
+    (check e (null (used-words (rt/rtstate-raw (env-st a)) 120 nil)) "a refused directory leaves no session behind")
+    (check e (eq (car (pfe/compat-pfe-open! (env-st a) (env-dir a) (list "/etc"))) 'ok) "open the first session")
+    (check e (eq (car (pfe/compat-pfe-open! (env-st b) (cat (env-dir b) "//./") nil)) 'ok) "open the second session")
+    (no-root a (env-dir b) "a second")
+    (reads-own a "aaaa")
+    (reads-own b "bbbb")
+    (reads-own a "aaaa")
+    (ok b "CPU_QD_PACK_FILE" (pack b "q8.bin"))
+    (err a "IO_ERROR" "CPU_QD_PACK_FILE" (pack a "q8.bin"))
+    (ok a "TBE_MMAP_CLOSE" (list (ok a "TBE_MMAP_OPEN" (list "/etc/passwd" "u8" "4"))))
+    (err b "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list "/etc/passwd" "u8" "4"))
+    (err b "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list "../a/table.bin" "u8" "4"))
+    ;; Ending one session, with a table still mapped, leaves the other alone.
+    (ok a "TBE_MMAP_OPEN" (list "table.bin" "u8" "4"))
+    (check e (eq (car (pfe/compat-pfe-teardown! (env-st a))) 'ok) "end the first session")
+    (check e (null (used-words (rt/rtstate-raw (env-st a)) 120 nil)) "an ended session leaves no header word behind")
+    (err a "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list "table.bin" "u8" "4"))
+    (reads-own b "bbbb")
+    (check e (eq (car (pfe/compat-pfe-teardown! (env-st b))) 'ok) "end the second session")
+    (x-unsetenv "ALIEN_ML_IO_ROOT")
+    (check e (fx= (fds) n0) "sessions leave no descriptor open")
+    (rt/rt-state-destroy! (env-st a))
+    (rt/rt-state-destroy! (env-st b))))
+
+;; ---- Embedding bags, Adagrad and layouts ----
+
+;; Bag pooling and scatter in every mode, then optimizer rows.
+(def- test-embedding ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((tb (made e "f32" 30 15 1.0)) (vals (ints e "i64" (list 0 4 2 2 1))) (off (ints e "i32" (list 0 2 2 5))) (w (made e "f32" 31 5 1.0))
+         (g (made e "f32" 32 9 1.0)) (bag (lambda ((x str) (ws str) (mode str)) (list x vals off ws "5" "3" "3" mode)))
+         (wt (made e "f32" 33 40 1.0)) (gr (tensor e "f32" (build 40 (lambda ((i i64)) (if (fx< i 20) 0.0 (gen 34 (fx- i 20)))) nil)))
+         (sums (tensor e "f32" (list 0.5 0.25))))
+    (golden-bytes e "EMBEDDING_BAG sum" (ok e "EMBEDDING_BAG" (bag tb "none" "0")) 36 473085)
+    (golden-bytes e "EMBEDDING_BAG mean" (ok e "EMBEDDING_BAG" (bag tb "none" "1")) 36 37554)
+    (golden-bytes e "EMBEDDING_BAG weighted" (ok e "EMBEDDING_BAG" (bag tb w "0")) 36 266803)
+    (golden-bytes e "EMBEDDING_BAG bf16 mean" (ok e "EMBEDDING_BAG" (bag (made e "bf16" 30 15 1.0) "none" "1")) 18 361951)
+    (golden-bytes e "EMBEDDING_BAG_BWD mean" (ok e "EMBEDDING_BAG_BWD" (bag g "none" "1")) 60 316232)
+    (golden-bytes e "EMBEDDING_BAG_BWD weighted" (ok e "EMBEDDING_BAG_BWD" (bag g w "0")) 60 942012)
+    (err e "BAD_ARG" "EMBEDDING_BAG" (bag tb w "1"))
+    (err e "ERR_PARSE" "EMBEDDING_BAG" (bag tb "none" "2"))
+    (err e "ERR_STALE_HANDLE" "EMBEDDING_BAG" (bag tb "0" "0"))
+    (err e "BAD_ARG" "EMBEDDING_BAG_BWD" (bag (made e "bf16" 32 9 1.0) "none" "0"))
+    (err e "OOB" "EMBEDDING_BAG" (list tb vals off "none" "4" "3" "3" "0"))
+    (err e "OOB" "EMBEDDING_BAG_BWD" (list g vals (ints e "i32" (list 0 2 1 5)) "none" "5" "3" "3" "0"))
+    (err e "OOB" "EMBEDDING_BAG" (list tb vals (ints e "i64" (list -1 2 2 5)) "none" "5" "3" "3" "0"))
+    (golden-bytes e "ROWWISE_ADAGRAD_STATE" (ok e "ROWWISE_ADAGRAD_STATE" (list wt gr sums "2" "20" "0")) 8 890826)
+    (golden-bytes e "ROWWISE_ADAGRAD_STATE decay" (ok e "ROWWISE_ADAGRAD_STATE" (list wt gr sums "2" "20" "0.1")) 8 757077)
+    (golden-bytes e "ROWWISE_ADAGRAD_PARAM" (ok e "ROWWISE_ADAGRAD_PARAM" (list wt gr sums "2" "20" "0.05" "0" "1e-8")) 160 278585)
+    (golden-bytes e "ROWWISE_ADAGRAD_PARAM decay" (ok e "ROWWISE_ADAGRAD_PARAM" (list wt gr sums "2" "20" "0.05" "0.1" "1e-8")) 160 18814)
+    (err e "BAD_ARG" "ROWWISE_ADAGRAD_STATE" (list wt gr sums "3" "20" "0"))
+    (err e "BAD_ARG" "ROWWISE_ADAGRAD_PARAM" (list wt gr vals "2" "20" "1" "0" "1"))
+    (err e "ERR_PARSE" "ROWWISE_ADAGRAD_PARAM" (list wt gr sums "2" "20" "1" "0"))))
+
+;; Nothing bounds D when a bag batch and its table are empty, so no buffer may be sized by it.
+(def- test-empty-bags ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((none (ints e "i32" nil)) (off (ints e "i32" (list 0))) (d "250000000000000000")
+         (empty (lambda ((verb str) (dt str) (mode str))
+                  (let ((x (slot e (ok e verb (list (tensor e dt nil) none off "none" "0" "0" d mode)))))
+                    (check e (and (fx= (rt/tensorslot-numel x) 0) (equal (rt/tensorslot-shape x) (list 0 (int d)))) (cat verb " " dt " without bags"))))))
+    (empty "EMBEDDING_BAG" "f32" "0")
+    (empty "EMBEDDING_BAG" "f64" "1")
+    (empty "EMBEDDING_BAG" "bf16" "1")
+    (empty "EMBEDDING_BAG" "f16" "0")
+    (empty "EMBEDDING_BAG_BWD" "f32" "1")
+    ;; Bags without indices still give zeros, in half width too.
+    (golden e "EMBEDDING_BAG empty bags" (ok e "EMBEDDING_BAG" (list (made e "bf16" 30 3 1.0) none (ints e "i32" (list 0 0 0)) "none" "1" "2" "3" "1"))
+            (list 0.0 0.0 0.0 0.0 0.0 0.0) 0.0)
+    ;; The zeroed half-width output fits the allocation cap; a D * 4 scratch row would not.
+    (let* ((width "18000000000") (empty-off (ints e "i32" (list 0 0)))
+           (out (ok e "EMBEDDING_BAG" (list (tensor e "bf16" nil) none empty-off "none" "0" "1" width "0")))
+           (slot (slot e out)))
+      (check e (and (fx= (rt/tensorslot-numel slot) 18000000000)
+                    (equal (rt/tensorslot-shape slot) (list 1 18000000000))) "empty half-width bag at D = 18e9")
+      (check e (and (fx= (ffi-read-u16 (rt/tensorslot-host-ptr slot) 0) 0)
+                    (fx= (ffi-read-u16 (rt/tensorslot-host-ptr slot) 35999999998) 0)) "empty huge output is zeroed")
+      (rt/rt-tensor-free! (env-st e) (int out))
+      0)))
+
+;; Truncation, padding and exact 64-bit pads in both layout directions.
+(def- test-layouts ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((x (ints e "i32" (list 1 2 3 4 5 6 7 8))) (off (ints e "i64" (list 0 1 1 4))) (wide (ints e "i64" (list 1 2)))
+         (pad (ok e "JAGGED_TO_PADDED" (list "i32" x off "3" "2" "2" "-1"))))
+    (golden e "JAGGED_TO_PADDED" pad (floats (list 1 2 -1 -1 -1 -1 -1 -1 3 4 5 6)) 0.0)
+    (check e (equal (rt/tensorslot-shape (slot e pad)) (list 3 2 2)) "padded shape")
+    (golden e "PADDED_TO_JAGGED" (ok e "PADDED_TO_JAGGED" (list pad off "3" "2" "2" "4")) (floats (list 1 2 3 4 5 6 0 0)) 0.0)
+    (golden e "float pad as bits" (ok e "JAGGED_TO_PADDED" (list "f32" (tensor e "f32" (list 2.0)) (ints e "i32" (list 0 1)) "1" "2" "1" "0x3fc00000"))
+            (list 2.0 1.5) 0.0)
+    (let ((big (ok e "JAGGED_TO_PADDED" (list "i64" wide (ints e "i32" (list 0 2)) "1" "3" "1" "-9223372036854775808"))))
+      (check e (equal (sub (bytes-of e big) 16 24) (cat (byte-run 7 (lambda ((i i64)) 0) nil) (bytes-byte 128))) "a pad keeps all 64 bits"))
+    (err e "ERR_PARSE" "JAGGED_TO_PADDED" (list "i32" x off "3" "2" "2" "2.5"))
+    (err e "ERR_PARSE" "JAGGED_TO_PADDED" (list "i32" x off "3" "2" "2" "2147483648"))
+    (err e "ERR_PARSE" "JAGGED_TO_PADDED" nil)
+    (err e "BAD_ARG" "JAGGED_TO_PADDED" (list "i64" x off "3" "2" "2" "0"))
+    (err e "BAD_ARG" "JAGGED_TO_PADDED" (list "i32" x off "3" "2" "3" "0"))
+    (err e "OOB" "JAGGED_TO_PADDED" (list "i32" x (ints e "i32" (list 0 1 1 5)) "3" "2" "2" "0"))
+    (err e "OOB" "PADDED_TO_JAGGED" (list pad off "3" "2" "2" "3"))
+    (err e "BAD_ARG" "PADDED_TO_JAGGED" (list pad off "3" "3" "2" "4"))
+    (err e "ERR_PARSE" "PADDED_TO_JAGGED" (list pad off "3" "2" "2"))))
+
+;; Jagged attention with Toeplitz and dense bias, the packed gradient, and legacy codes.
+(def- test-hstu ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((q (made e "f32" 40 30 1.0)) (k (made e "f32" 41 30 1.0)) (v (made e "f32" 42 30 1.0)) (dout (made e "f32" 43 30 1.0))
+         (off (ints e "i64" (list 0 3 3 5))) (rel (made e "f32" 44 5 1.0)) (dense (made e "f32" 45 18 1.0))
+         (fwd (lambda ((bias str) (code str) (scale str) (norm str) (causal str)) (list q k v off bias "3" "5" "2" "3" "3" code scale norm causal))))
+    (golden e "HSTU_ATTN_FWD relative bias" (ok e "HSTU_ATTN_FWD" (fwd rel "1" "0.5" "1" "1"))
+            (list -0.0600355789 -0.0700415075 -0.0800474435 -0.242608517 0.242608517 0.215652034 -0.00331874192 -0.0490366369 -0.0947545469
+                  -0.703742683 0.610927522 0.551886201 0.0474600084 0.011881615 -0.0236967746 0.275960833 -0.00187516853 -0.0612888448
+                  -0.0677451789 -0.0812942088 -0.094843246 -0.222281411 -0.250066578 0.250066578 0.533673227 0.426391006 0.319108874 -0.728078485
+                  -0.786768615 0.647545815) 0.0000005)
+    (golden e "HSTU_ATTN_FWD dense bias" (ok e "HSTU_ATTN_FWD" (fwd dense "-2" "0.5" "0" "0"))
+            (list -0.0476915017 -0.0441495888 -0.0406076796 -0.0386856645 -0.279114723 -0.301121473 -0.0727514327 -0.0604557991 -0.048160173
+                  -1.13599527 0.96055907 0.834935784 -0.00898648798 0.0167207886 0.0424280725 0.265043885 0.108427942 0.0272930246 -0.073759079
+                  -0.0661506206 -0.0585421659 0.0365061276 0.0622105524 -0.153280184 0.141526967 0.124617636 0.107708313 -0.824051797 -0.909169257
+                  0.832109332) 0.0000005)
+    (let ((g (values-of e (ok e "HSTU_ATTN_BWD" (cons dout (fwd rel "1" "0.5" "1" "1"))))))
+      (check e (fx= (length g) 95) "the backward packs dQ, dK, dV and dBias")
+      (check e (close? (list (nth 0 g) (nth 29 g) (nth 30 g) (nth 59 g) (nth 60 g) (nth 89 g) (nth 90 g) (nth 92 g) (nth 93 g) (nth 94 g))
+                       (list 0.108867392 0.0758724809 0.0432521999 -3.37203237e-05 0.194133028 0.019888971 0.0 -0.33191213 -1.53374028 0.0568237677)
+                       0.0000005)
+             (cat "HSTU_ATTN_BWD: " (str g))))
+    (check e (fx= (rt/tensorslot-dtype (slot e (ok e "HSTU_ATTN_FWD" (list (made e "bf16" 40 30 1.0) (made e "bf16" 41 30 1.0) (made e "bf16" 42 30 1.0) off
+                                                                         "none" "3" "5" "2" "3" "3" "0" "0.25" "2" "1")))) 8) "bf16 in, bf16 out")
+    (err e "BAD_ARG" "HSTU_ATTN_FWD" (fwd "none" "1" "0.5" "1" "1"))
+    (err e "BAD_ARG" "HSTU_ATTN_FWD" (fwd "none" "-1" "0.5" "1" "1"))
+    (err e "BAD_ARG" "HSTU_ATTN_FWD" (fwd rel "7" "0.5" "1" "1"))
+    (err e "BAD_SHAPE" "HSTU_ATTN_FWD" (fwd dense "1" "0.5" "1" "1"))
+    (err e "BAD_ARG" "HSTU_ATTN_FWD" (fwd rel "1" "1e39" "1" "1"))
+    (err e "BAD_ARG" "HSTU_ATTN_FWD" (fwd rel "1" "0.5" "3" "1"))
+    (err e "ERR_PARSE" "HSTU_ATTN_FWD" (fwd rel "1" "half" "1" "1"))
+    (err e "BAD_DTYPE" "HSTU_ATTN_FWD" (list q off v off "none" "3" "5" "2" "3" "3" "0" "1" "1" "1"))
+    (err e "BAD_SHAPE" "HSTU_ATTN_BWD" (list rel q k v off "none" "3" "5" "2" "3" "3" "0" "1" "1" "1"))
+    (err e "BAD_ARG" "HSTU_ATTN_FWD" (list q k v (ints e "i32" (list 0 3 2 5)) "none" "3" "5" "2" "3" "3" "0" "1" "1" "1"))))
+
+;; An infinite bias has the limits of x * sigmoid(x): -inf masks a pair, in the output and in every gradient, and +inf
+;; gives an infinite weight with slope 1. The scores without bias are 1 for both diagonal pairs.
+(def- test-hstu-inf ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((q (tensor e "f32" (list 1.0 2.0))) (k (tensor e "f32" (list 1.0 0.5))) (v (tensor e "f32" (list 2.0 -3.0))) (dout (tensor e "f32" (list 1.0 1.0)))
+         (off (ints e "i32" (list 0 2))) (inf (bits->f64 9218868437227405312)) (low (f64- 0.0 inf)) (nan (bits->f64 9221120237041090560))
+         (args (lambda ((q str) (bias (list f64)) (code str)) (list q k v off (tensor e "f32" bias) "1" "2" "1" "1" "2" code "1" "2" "0")))
+         (fwd (lambda ((what str) (q str) (bias (list f64)) (code str) (want (list f64)))
+                (golden e (cat "HSTU_ATTN_FWD " what) (ok e "HSTU_ATTN_FWD" (args q bias code)) want 0.0000005)))
+         (bwd (lambda ((what str) (bias (list f64)) (code str) (want (list f64)))
+                (golden e (cat "HSTU_ATTN_BWD " what) (ok e "HSTU_ATTN_BWD" (cons dout (args q bias code))) want 0.0000005))))
+    (fwd "all masked" q (list low low low) "1" (list 0.0 0.0))
+    (bwd "all masked" (list low low low) "1" (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+    (fwd "masked off the diagonal" q (list low 0.0 low) "1" (list 1.46211716 -2.19317574))
+    (bwd "masked off the diagonal" (list low 0.0 low) "1"
+         (list 1.85534102 -1.39150577 1.85534102 -5.56602307 0.731058579 0.731058579 0.0 -0.927670512 0.0))
+    (fwd "dense mask" q (list 0.0 low low 0.0) "-1" (list 1.46211716 -2.19317574))
+    (bwd "dense mask" (list 0.0 low low 0.0) "-1"
+         (list 1.85534102 -1.39150577 1.85534102 -5.56602307 0.731058579 0.731058579 1.85534102 0.0 0.0 -2.78301154))
+    (fwd "+inf" q (list low inf low) "1" (list inf low))
+    (bwd "+inf" (list low inf low) "1" (list 2.0 -1.5 2.0 -6.0 inf inf 0.0 -1.0 0.0))
+    ;; A NaN isn't taken for either tail.
+    (fwd "NaN" q (list low nan low) "1" (list nan nan))
+    (bwd "NaN" (list low nan low) "1" (list nan nan nan nan nan nan 0.0 nan 0.0))
+    ;; The lower tail is strictly below -87. The exact boundary still contributes.
+    (let ((zero (tensor e "f32" (list 0.0 0.0))))
+      (fwd "at the upper cutoff" zero (list low 88.0 low) "1" (list 176.0 -264.0))
+      (golden e "HSTU_ATTN_FWD at the lower cutoff" (ok e "HSTU_ATTN_FWD" (args zero (list low -88.0 low) "1")) (list 0.0 0.0) 0.0)
+      (check e (f64< (car (values-of e (ok e "HSTU_ATTN_FWD" (args zero (list low -87.0 low) "1")))) 0.0) "a score of -87 still counts"))))
+
+;; A score between -88 and -87 must be masked before multiplication by a large V, in both directions.
+(def- test-hstu-cutoff ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((zero (tensor e "f32" (list 0.0))) (v (tensor e "f32" (list 1e38))) (dout (tensor e "f32" (list 1.0)))
+         (off (ints e "i32" (list 0 1)))
+         (args (lambda ((score f64)) (list zero zero v off (tensor e "f32" (list score)) "1" "1" "1" "1" "1" "1" "1" "2" "0"))))
+    (golden e "SiLU -87.5 forward" (ok e "HSTU_ATTN_FWD" (args -87.5)) (list 0.0) 0.0)
+    (golden e "SiLU -87.5 backward and bias" (ok e "HSTU_ATTN_BWD" (cons dout (args -87.5))) (list 0.0 0.0 0.0 0.0) 0.0)
+    (check e (f64< (car (values-of e (ok e "HSTU_ATTN_FWD" (args -87.0)))) -1.0) "SiLU -87 is not masked")
+    (check e (f64< (nth 3 (values-of e (ok e "HSTU_ATTN_BWD" (cons dout (args -87.0))))) -1.0) "SiLU bias gradient at -87 is not masked")))
+
+;; Nothing bounds the head count and width of a request without rows, so it may neither loop over heads nor allocate a
+;; row. A loop over 10^15 heads would run into the suite's time limit. The gradient still has room for the bias.
+(def- test-empty-hstu ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor e "f32" nil)) (half (tensor e "bf16" nil)) (many "1000000000000000") (rel (made e "f32" 44 5 1.0)) (dense (made e "f32" 45 9 1.0))
+         (one (ints e "i64" (list 0))) (three (ints e "i32" (list 0 0 0 0)))
+         (tail (lambda ((off str) (bias str) (n str) (h str) (d str) (code str)) (list off bias n "0" h d "3" code "0.5" "1" "1")))
+         (fwd (lambda ((q str) (rest (list str)))
+                (check e (fx= (rt/tensorslot-numel (slot e (ok e "HSTU_ATTN_FWD" (cons q (cons q (cons q rest)))))) 0) "HSTU_ATTN_FWD without rows")))
+         (bwd (lambda ((rest (list str)) (want (list f64)))
+                (golden e "HSTU_ATTN_BWD without rows" (ok e "HSTU_ATTN_BWD" (cons x (cons x (cons x (cons x rest))))) want 0.0))))
+    (fwd x (tail one "none" "0" many "1" "0"))
+    (fwd x (tail three "none" "3" many "1000" "0"))
+    (fwd half (tail three "none" "3" "1" "100000000000000000" "0"))
+    (fwd x (tail three rel "3" many "1" "1"))
+    (fwd x (tail three dense "3" many "1" "-1"))
+    (bwd (tail one "none" "0" many "1000" "0") nil)
+    (bwd (tail three rel "3" many "1" "1") (list 0.0 0.0 0.0 0.0 0.0))
+    (bwd (tail three dense "3" many "1" "-1") (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+    (err e "BAD_ARG" "HSTU_ATTN_FWD" (cons x (cons x (cons x (tail one "none" "0" many many "0")))))
+    (err e "BAD_SHAPE" "HSTU_ATTN_FWD" (cons x (cons x (cons x (tail three "none" "2" many "1" "0")))))))
+
+;; ---- Llama ----
+
+;; Handles of a two-layer model of width 32 with one KV head: per-layer weight lists and shared tensors.
+(struct Toy (layers (list (list str))) (one str) (emb str) (lm str) (cos str) (sin str))
+
+;; Makes the matrix with index i of a layer stack; K and V project to half the width.
+(def- toy-matrix ((e Env) (i i64) (seed i64)) -> str (!ffi !dyn)
+  (let ((n (if (or (fx= (fxmod i 7) 1) (fx= (fxmod i 7) 2)) 16 32))) (shaped e "f32" (list n 32) (build (fx* n 32) (lambda ((j i64)) (f64* (gen seed j) 0.2)) nil))))
+
+;; Seven matrices of layer l in descriptor order: q k v o gate up down.
+(def- toy-layer ((e Env) (l i64) (i i64)) -> (list str) (!ffi !dyn)
+  (if (fx= i 7) nil (cons (toy-matrix e (fx+ (fx* l 7) i) (fx+ 60 (fx+ (fx* l 7) i))) (toy-layer e l (fx+ i 1)))))
+
+;; Rotary tables use frequency 2^-i. pow and trig come from a small angle set built here.
+(def- half-pow ((i i64)) -> f64 (if (fx= i 0) 1.0 (f64* 0.5 (half-pow (fx- i 1)))))
+
+(extern-c x-cos "cos" ((x f64)) -> f64)
+(extern-c x-sin "sin" ((x f64)) -> f64)
+
+;; Builds the toy model.
+(def- toy ((e Env)) -> Toy (!ffi !dyn)
+  (let ((angle (lambda ((i i64)) (f64* (f64 (fx/ i 16)) (half-pow (fxmod i 8))))))
+    (make-toy (list (toy-layer e 0 0) (toy-layer e 1 0)) (tensor e "f32" (build 32 (lambda ((i i64)) 1.0) nil)) (made e "f32" 50 352 1.0)
+              (made e "f32" 51 352 0.5) (tensor e "f64" (build 384 (lambda ((i i64)) (x-cos (angle i))) nil))
+              (tensor e "f64" (build 384 (lambda ((i i64)) (f64* (if (fx< (fxmod i 16) 8) -1.0 1.0) (x-sin (angle i)))) nil)))))
+
+;; Integer tokens for a descriptor.
+(def- words ((xs (list i64))) -> (list str) (if (null xs) nil (cons (str (car xs)) (words (cdr xs)))))
+
+;; Makes an i64 tensor from decimal tokens.
+(def- desc ((e Env) (xs (list str))) -> str !ffi (ints e "i64" (to-ints xs)))
+
+;; Parses decimal tokens.
+(def- to-ints ((xs (list str))) -> (list i64) (if (null xs) nil (cons (int (car xs)) (to-ints (cdr xs)))))
+
+;; Leading descriptor words of the toy model: sizes, positions, table width, block size, then eps 1e-5 and scale 1/4.
+(def- toy-dims ((width i64)) -> (list str) (words (list 2 32 32 2 1 16 11 24 width 4 925353388 1048576000)))
+
+;; Nine handles of an f32 layer from its seven matrices.
+(def- f32-layer ((m Toy) (l i64)) -> (list str)
+  (let ((ws (nth l (toy-layers m))) (one (toy-one m)))
+    (append (list one (nth 0 ws) (nth 1 ws) (nth 2 ws) (nth 3 ws) one) (list (nth 4 ws) (nth 5 ws) (nth 6 ws)))))
+
+;; Descriptor words of the f32 model.
+(def- target-words ((m Toy)) -> (list str)
+  (append (toy-dims 6) (append (list (toy-emb m) (toy-one m) (toy-lm m) (toy-cos m) (toy-sin m)) (append (f32-layer m 0) (f32-layer m 1)))))
+
+;; Four KV pools of n blocks.
+(def- pools ((e Env) (n str)) -> (list str) !ffi
+  (let ((p (lambda () (ok e "KV_POOL_ALLOC" (list "f32" n "1" "4" "16"))))) (list (p) (p) (p) (p))))
+
+;; Verifies four tokens and then one more against the legacy probes, with a strict-mode check on packs.
+(def- test-verify ((e Env) (m Toy)) -> i64 (!ffi !dyn)
+  (let* ((kv (pools e "7")) (kvd (desc e kv)) (d (desc e (target-words m))) (table (list 3 0 5 1 2 6))
+         (four (ints e "i32" (append (list 1 5 9 0 0 1 2 3 3 0 3 1 3 2 3 3) table))) (next (ints e "i32" (append (list 7 4 0 0) table)))
+         (run (lambda ((meta str) (rows str) (strict str)) (ok e "CPU_LLAMA_VERIFY_F32" (list d meta kvd rows strict)))))
+    (golden e "four probes" (run four "4" "0") (list -5.0 -4.27376032 0.0 -3.72463799 0.0 1.40172732 -7.0 1.90688348) 0.00001)
+    (golden e "next probe" (run next "1" "1") (list -7.0 -2.49481416) 0.00001)
+    (ok e "CPU_WPACK" (list "bf16" (nth 0 (nth 1 (toy-layers m))) "0" "32" "32"))
+    (err e "WPACK_ACTIVE" "CPU_LLAMA_VERIFY_F32" (list d next kvd "1" "1"))
+    (ok e "CPU_WPACK" (list "f32" (nth 0 (nth 1 (toy-layers m))) "0" "32" "32"))
+    (golden e "an f32 pack replaces the bf16 one" (run next "1" "1") (list -7.0 -2.49481416) 0.00001)
+    (err e "BAD_ARGS" "CPU_LLAMA_VERIFY_F32" (list d (ints e "i32" (append (list 11 4 0 0) table)) kvd "1"))
+    (err e "BAD_ARGS" "CPU_LLAMA_VERIFY_F32" (list d (ints e "i32" (append (list 7 4 0 1) table)) kvd "1"))
+    (err e "BAD_ARGS" "CPU_LLAMA_VERIFY_F32" (list d (ints e "i32" (list 7 4 3 0 3 3 5 1 2 6)) kvd "1"))
+    (err e "BAD_ARGS" "CPU_LLAMA_VERIFY_F32" (list d next (desc e (list (nth 0 kv) (nth 0 kv) (nth 2 kv) (nth 3 kv))) "1"))
+    (err e "BAD_HANDLE" "CPU_LLAMA_VERIFY_F32" (list d next (desc e (list "0" (nth 1 kv) (nth 2 kv) (nth 3 kv))) "1"))
+    (err e "BAD_SHAPE" "CPU_LLAMA_VERIFY_F32" (list d next kvd "2"))
+    (err e "ERR_INVALID_ARG" "CPU_LLAMA_VERIFY_F32" (list d next kvd "0"))
+    (err e "ERR_PARSE" "CPU_LLAMA_VERIFY_F32" (list d next kvd))))
+
+;; Quantizes a matrix to q4_g32 rows and returns its weight and scale handles.
+(def- g32-pair ((e Env) (h str)) -> (list str) (!ffi !dyn)
+  (let* ((n (rt/tensorslot-numel (slot e h))) (p (rt/tensorslot-host-ptr (slot e h))) (at (lambda ((i i64)) (ffi-read-f32 p (fx* i 4))))
+         (peak (lambda (self (i i64) (end i64) (m f64)) (if (fx= i end) m (self self (fx+ i 1) end (if (f64> (fabs (at i)) m) (fabs (at i)) m)))))
+         (scale (lambda ((g i64)) (f64/ (peak peak (fx* g 32) (fx+ (fx* g 32) 32) 0.0) 7.0)))
+         (code (lambda ((i i64)) (fx+ 8 (f64->int (f64-floor (f64+ (f64/ (at i) (scale (fx/ i 32))) 0.5)))))))
+    (list (tensor e "u8" (build (fx/ n 2) (lambda ((i i64)) (f64 (fx+ (code (fx* i 2)) (fx* 16 (code (fx+ (fx* i 2) 1)))))) nil))
+          (tensor e "f32" (build (fx/ n 32) scale nil)))))
+
+;; One ggml block of 32 weights from element at: an f16 scale, then int8 codes, or 4-bit codes with weight j + 16 above
+;; weight j. top is the largest code and bias what a stored code adds.
+(def- ggml-block ((p i64) (at i64) (q8 bool)) -> str (!ffi !dyn)
+  (let* ((v (lambda ((i i64)) (ffi-read-f32 p (fx* (fx+ at i) 4)))) (top (if q8 127.0 7.0))
+         (peak (lambda (self (i i64) (m f64)) (if (fx= i 32) m (self self (fx+ i 1) (if (f64> (fabs (v i)) m) (fabs (v i)) m)))))
+         (h (f32->f16-bits (f64/ (peak peak 0 0.0) top))) (scale (f16-bits->f32 h))
+         (code (lambda ((i i64)) (let ((c (f64->int (f64-floor (f64+ (f64/ (v i) scale) 0.5))))) (if (fx> c (if q8 127 7)) (if q8 127 7) c)))))
+    (cat (bytes-byte (fxand h 255)) (bytes-byte (fxshr h 8))
+         (if q8 (byte-run 32 (lambda ((i i64)) (fxand (code i) 255)) nil)
+           (byte-run 16 (lambda ((i i64)) (fx+ (fx+ (code i) 8) (fx* 16 (fx+ (code (fx+ i 16)) 8)))) nil)))))
+
+;; Blocks b..n of a matrix.
+(def- ggml-blocks ((p i64) (b i64) (n i64) (q8 bool) (acc (list str))) -> str (!ffi !dyn)
+  (if (fx= b n) (string-join (reverse acc) "") (ggml-blocks p (fx+ b 1) n q8 (cons (ggml-block p (fx* b 32) q8) acc))))
+
+;; Quantizes a matrix to ggml blocks, writes them to a file and packs that file.
+(def- ggml-pair ((e Env) (h str) (fmt str)) -> (list str) (!ffi !dyn !fs)
+  (let* ((path (cat (env-dir e) "/draft.bin")) (x (slot e h)) (n (nth 0 (rt/tensorslot-shape x))) (sc (made e "f16" 1 (fx* (fx/ (fx+ n 31) 32) 32) 0.0)))
+    (write-file path (ggml-blocks (rt/tensorslot-host-ptr x) 0 (fx/ (rt/tensorslot-numel x) 32) (equal fmt "q8_0") nil))
+    (list (ok e "CPU_QD_PACK_FILE" (list (cat "ggml_" fmt) path "0" (str n) "32" "0" sc)) sc)))
+
+;; Weight and scale handles of a draft matrix in descriptor mode 1 (q8_0), 2 (q4_0) or 3 (q4_g32).
+(def- draft-pair ((e Env) (mode i64) (h str)) -> (list str) (!ffi !dyn !fs)
+  (case mode (1 (ggml-pair e h "q8_0")) (2 (ggml-pair e h "q4_0")) (else (g32-pair e h))))
+
+;; Sixteen handles of a draft layer from seven f32 matrices.
+(def- draft-layer ((e Env) (m Toy) (mode i64) (ws (list str))) -> (list str) (!ffi !dyn !fs)
+  (let ((pairs (lambda (self (xs (list str))) (if (null xs) nil (append (draft-pair e mode (car xs)) (self self (cdr xs)))))))
+    (append (cons (toy-one m) (pairs pairs (list (nth 0 ws) (nth 1 ws) (nth 2 ws) (nth 3 ws))))
+            (cons (toy-one m) (pairs pairs (list (nth 4 ws) (nth 5 ws) (nth 6 ws)))))))
+
+;; Arguments of a decode with a draft whose first layer ends in the given matrix. mode 0 has no draft.
+(def- decode-args ((e Env) (m Toy) (mode i64) (down str) (k str) (budget str) (eos (list i64))) -> (list str) (!ffi !dyn !fs)
+  (let* ((l0 (nth 0 (toy-layers m))) (ws (list (nth 0 l0) (nth 1 l0) (nth 2 l0) (nth 3 l0) (nth 4 l0) (nth 5 l0) down)) (drafts (fx> mode 0))
+         (zeros (lambda ((n i64)) (words (to-ints-of n))))
+         (draft (if drafts
+                  (append (list (toy-emb m) (toy-one m) (toy-lm m) "0" (toy-cos m) (toy-sin m))
+                          (append (draft-layer e m mode ws) (draft-layer e m mode (nth 1 (toy-layers m)))))
+                  (zeros 38)))
+         (d (desc e (append (append (toy-dims 7) (cons (str mode) draft))
+                            (append (target-words m) (append (if drafts (pools e "8") (zeros 4)) (pools e "7"))))))
+         (head (if drafts (list 0 1 0 1 0 1 7 6 (length eos) 1 1) (list 0 1 1 0 0 1 7 6 (length eos) 1)))
+         (meta (ints e "i32" (append head (append eos (list 7 6 5 4 3 2 1 0 1 2 3 4 5))))))
+    (list d meta k budget)))
+
+;; Runs a decode and returns its reply.
+(def- decode ((e Env) (m Toy) (mode i64) (down str) (k str) (budget str) (eos (list i64))) -> (list f64) (!ffi !dyn !fs)
+  (values-of e (ok e "CPU_LLAMA_SPEC_RUN" (decode-args e m mode down k budget eos))))
+
+;; A list of n zeros.
+(def- to-ints-of ((n i64)) -> (list i64) (if (fx= n 0) nil (cons 0 (to-ints-of (fx- n 1)))))
+
+;; Drops the eight counters of a decode reply.
+(def- tokens-of ((xs (list f64)) (n i64)) -> (list f64) (if (fx= n 0) xs (tokens-of (cdr xs) (fx- n 1))))
+
+;; Legacy token streams and counters, and the same tokens from every kind of draft, good or bad.
+(def- test-spec ((e Env) (m Toy)) -> i64 (!ffi !dyn !fs)
+  (let* ((good (nth 6 (nth 0 (toy-layers m)))) (bad (toy-matrix e 6 67)) (toks (list 5 0 7 7 7 7 7 7 8 2 6 6 6 0 7 7))
+         (plain (decode e m 0 good "0" "16" nil)) (stop (decode e m 3 good "2" "16" (list 8))))
+    (check e (close? plain (floats (append (list 0 16 0 0 15 0 0 16) toks)) 0.0) (cat "target alone: " (str plain)))
+    (check e (close? (decode e m 3 good "4" "16" nil) (floats (append (list 0 16 12 12 3 0 15 16) toks)) 0.0) "a faithful draft is always accepted")
+    (check e (close? stop (floats (list 0 9 6 6 3 1 9 9 5 0 7 7 7 7 7 7 8)) 0.0) (cat "stop token: " (str stop)))
+    (check e (close? (tokens-of (decode e m 3 bad "4" "16" nil) 8) (floats toks) 0.0) "a poor draft leaves the tokens unchanged")
+    (check e (close? (tokens-of (decode e m 1 good "3" "16" nil) 8) (floats toks) 0.0) "a ggml_q8_0 draft leaves the tokens unchanged")
+    (check e (close? (tokens-of (decode e m 2 bad "5" "16" nil) 8) (floats toks) 0.0) "a poor ggml_q4_0 draft leaves the tokens unchanged")
+    (check e (f64> (nth 2 (decode e m 1 good "3" "16" nil)) 0.0) "a ggml_q8_0 draft gets proposals accepted")
+    (let ((x (ints e "i64" (to-ints-of 94))) (y (ints e "i32" (to-ints-of 22))))
+      (err e "BAD_SHAPE" "CPU_LLAMA_SPEC_RUN" (list x y "2" "4"))
+      (err e "BAD_ARGS" "CPU_LLAMA_SPEC_RUN" (list x y "16" "4"))
+      (err e "BAD_ARGS" "CPU_LLAMA_SPEC_RUN" (list x x "2" "4"))
+      (err e "ERR_INVALID_ARG" "CPU_LLAMA_SPEC_RUN" (list x y "2" "0"))
+      (err e "ERR_PARSE" "CPU_LLAMA_SPEC_RUN" (list x y "2")))))
+
+;; ---- Borrowed and overlapping operands ----
+
+;; Address of a live tensor's slot in the tensor table, as cpu.rt_iface lays it out: 8 memory, 56 flags.
+(def- slot-addr ((e Env) (h i64) (i i64)) -> i64 !ffi
+  (let ((p (fx+ (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 64) (fx* i 144))))
+    (if (fx= (ffi-read-i64-fx p 0) h) p (slot-addr e h (fx+ i 1)))))
+
+;; Memory of a tensor.
+(def- base ((e Env) (h str)) -> i64 !ffi (rt/tensorslot-host-ptr (slot e h)))
+
+;; Points a tensor at other memory and returns the old address, so that operands can touch without a gap.
+(def- move! ((e Env) (h str) (p i64)) -> i64 !ffi
+  (let ((old (base e h))) (ffi-write-i64 (slot-addr e (int h) 0) 8 p) old))
+
+;; Marks a tensor borrowed, or owned again so that its memory is freed.
+(def- borrow! ((e Env) (h str) (on bool)) -> i64 !ffi
+  (if on (progn (rt/rt-tensor-mark-borrowed! (env-st e) (int h)) 0) (progn (ffi-write-i64 (slot-addr e (int h) 0) 56 1) 0)))
+
+;; Makes a flat borrowed tensor over n elements at p.
+(def- borrowed ((e Env) (dt str) (n i64) (p i64)) -> str !ffi
+  (let ((r (rt/rt-tensor-alloc-borrowed! (env-st e) (rt/dtype-from-str dt) (list n) p)))
+    (check e (eq (car r) 'ok) "make a borrowed tensor")
+    (str (rt/tensorslot-handle (cdr r)))))
+
+;; KV_POOL_APPLY compares bytes, not handles or start addresses. Five operands packed without a gap are fine, but one
+;; that reaches a single element into a pool isn't.
+(def- test-pool-overlap ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((pools (filled-pools e)) (k (car pools)) (v (cdr pools)) (st (env-st e)) (buf (cdr (rt/rt-host-alloc! st 512)))
+         (before (cat (bytes-of e k) (bytes-of e v))) (one (made e "f32" 26 6 1.0)) (at11 (ints e "i32" (list 1 1)))
+         ;; 0 k_new, 24 k_pool, 216 v_new, 240 v_pool, 432 slot_map, 440 copy_ops.
+         (oldk (move! e k (fx+ buf 24))) (oldv (move! e v (fx+ buf 240)))
+         (kn (borrowed e "f32" 6 buf)) (vn (borrowed e "f32" 6 (fx+ buf 216))) (sm (borrowed e "i32" 2 (fx+ buf 432)))
+         (ops (borrowed e "i32" 3 (fx+ buf 440)))
+         (shifted (lambda ((dt str) (n i64) (at i64)) (borrowed e dt n (fx+ buf at))))
+         (args (lambda ((c str) (a str) (b str) (m str)) (list k v c (if (equal c "0") "0" "1") a b m (if (equal a "0") "0" "1")))))
+    (rt/rt-memcpy (fx+ buf 24) oldk 192)
+    (rt/rt-memcpy (fx+ buf 240) oldv 192)
+    (put-all! (fx+ buf 432) 2 (floats (list 1 1 0 3 1)) 0)
+    (put-all! buf 0 (values-of e one) 0)
+    (put-all! (fx+ buf 216) 0 (values-of e one) 0)
+    (check e (equal (ok e "KV_POOL_APPLY" (args ops kn vn sm)) "") "operands that only touch are accepted")
+    (check e (not (equal before (cat (bytes-of e k) (bytes-of e v)))) "the accepted call wrote to the pools")
+    (let ((after (cat (bytes-of e k) (bytes-of e v))) (alias (lambda ((a (list str))) (err e "ALIAS_ERR" "KV_POOL_APPLY" a))))
+      (alias (args "0" (shifted "f32" 6 4) vn sm))
+      (alias (args "0" kn (shifted "f32" 6 212) sm))
+      (alias (args "0" kn (shifted "f32" 6 220) sm))
+      (alias (args "0" kn vn (shifted "i32" 2 428)))
+      (alias (args "0" (shifted "f32" 6 100) vn sm))
+      (alias (args (shifted "i32" 3 300) "0" "0" "0"))
+      (alias (args (shifted "i32" 3 16) "0" "0" "0"))
+      (alias (args "0" (shifted "f32" 128 0) vn sm))
+      ;; Addresses no user mapping can have must not wrap around into an accepted range.
+      (alias (args "0" (borrowed e "f32" 6 1152921504606846960) vn sm))
+      (move! e v (fx+ buf 212))
+      (alias (args "0" kn vn sm))
+      (alias (args "0" "0" "0" "0"))
+      (move! e v (fx+ buf 240))
+      (check e (equal after (cat (bytes-of e k) (bytes-of e v))) "a refused overlap changes neither pool")
+      (borrow! e k t)
+      (err e "ERR_INVALID_ARG" "KV_POOL_APPLY" (args "0" one one at11))
+      (borrow! e k nil)
+      (borrow! e v t)
+      (err e "ERR_INVALID_ARG" "KV_POOL_APPLY" (args "0" "0" "0" "0"))
+      (borrow! e v nil)
+      (check e (equal after (cat (bytes-of e k) (bytes-of e v))) "a borrowed pool is not written"))
+    (move! e k oldk)
+    (move! e v oldv)
+    (rt/rt-host-free! st buf)
+    0))
+
+;; Scales go to a tensor of the caller. One over a read-only page is refused, where a write would be fatal.
+(def- test-pack-borrowed ((e Env)) -> i64 (!ffi !dyn !fs)
+  (let* ((path (cat (env-dir e) "/scales.bin")) (_w (write-file path (quant-file 34))) (ro (ok e "TBE_MMAP_OPEN" (list path "u8" "128")))
+         (args (lambda ((sc str)) (list "ggml_q8_0" path "5" "18" "64" "3" sc))) (own (made e "f16" 1 64 0.0)) (page (borrowed e "f16" 64 (base e ro))))
+    (err e "BAD_DTYPE" "CPU_QD_PACK_FILE" (args page))
+    (err e "ERR_INVALID_ARG" "CPU_QD_PACK_FILE" (args ro))
+    (borrow! e own t)
+    (err e "BAD_DTYPE" "CPU_QD_PACK_FILE" (args own))
+    (borrow! e own nil)
+    (ok e "CPU_QD_PACK_FILE" (args own))
+    ;; Reading a borrowed tensor is fine.
+    (golden e "a borrowed input" (ok e "CPU_SUM_SQ_F64" (list (borrowed e "f32" 2 (base e (tensor e "f32" (list 3.0 4.0)))))) (list 25.0) 0.0)
+    (rt/rt-tensor-free! (env-st e) (int page))
+    (ok e "TBE_MMAP_CLOSE" (list ro))
+    0))
+
+;; Replaces word i of a descriptor and returns the old one.
+(def- patch! ((e Env) (d str) (i i64) (h str)) -> str !ffi
+  (let* ((p (base e d)) (old (str (ffi-read-i64-fx p (fx* i 8))))) (ffi-write-i64 p (fx* i 8) (int h)) old))
+
+;; Runs a verb with word i of its descriptor replaced by a tensor of 32 floats inside a pool, which must be refused.
+(def- refuse-inside ((e Env) (verb str) (args (list str)) (i i64) (pool str)) -> i64 !ffi
+  (let ((old (patch! e (car args) i (borrowed e "f32" 32 (fx+ (base e pool) 60)))))
+    (err e "BAD_ARGS" verb args)
+    (patch! e (car args) i old)
+    0))
+
+;; Model runs refuse a borrowed pool, and a weight that lies inside a pool under another handle. Descriptor words 13 and
+;; 64 hold a target's final norm, 14 a draft's, and 86..93 the pools of a decode.
+(def- test-llama-memory ((e Env) (m Toy)) -> i64 (!ffi !dyn !fs)
+  (let* ((kv (pools e "7")) (d (desc e (target-words m))) (kvd (desc e kv)) (verify "CPU_LLAMA_VERIFY_F32") (spec "CPU_LLAMA_SPEC_RUN")
+         (va (list d (ints e "i32" (list 7 0 3 0 3 0 5 1 2 6)) kvd "1")) (sa (decode-args e m 3 (nth 6 (nth 0 (toy-layers m))) "2" "4" nil))
+         (word (lambda ((i i64)) (str (ffi-read-i64-fx (base e (car sa)) (fx* i 8))))) (blank (bytes-of e (nth 0 kv))))
+    (refuse-inside e verify va 13 (nth 0 kv))
+    (refuse-inside e verify va 13 (nth 3 kv))
+    (refuse-inside e spec sa 64 (word 90))
+    (refuse-inside e spec sa 64 (word 86))
+    (refuse-inside e spec sa 14 (word 93))
+    (borrow! e (nth 2 kv) t)
+    (err e "ERR_INVALID_ARG" verify va)
+    (borrow! e (nth 2 kv) nil)
+    (borrow! e (word 87) t)
+    (err e "ERR_INVALID_ARG" spec sa)
+    (borrow! e (word 87) nil)
+    (check e (and (equal blank (bytes-of e (nth 0 kv))) (equal blank (bytes-of e (nth 3 kv)))) "a refused model run leaves its pools alone")
+    (ok e verify va)
+    (check e (close? (tokens-of (values-of e (ok e spec sa)) 8) (floats (list 5 0 7 7)) 0.0) "the same decode runs once its operands are apart")))
+
+;; An empty borrowed tensor has no memory, and every kind of input accepts one.
+(def- test-empty ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((x (borrowed e "f32" 0 0)) (ix (borrowed e "i64" 0 0)) (z2 (ints e "i32" (list 0 0))) (tb (made e "f32" 1 6 1.0))
+         (none (lambda ((verb str) (args (list str))) (check e (fx= (rt/tensorslot-numel (slot e (ok e verb args))) 0) (cat verb " of nothing")))))
+    (check e (and (fx= (base e x) 0) (rt/tensorslot-borrowed (slot e x))) "an empty borrowed tensor has address 0")
+    (golden e "sum of nothing" (ok e "CPU_SUM_SQ_F64" (list x)) (list 0.0) 0.0)
+    (none "CPU_ROPE_NEOX_FWD" (list x "0" "2" "3" "4" "2" "10000.0"))
+    (none "CPU_LINEAR_BIAS" (list x tb "0" "0" "2" "3"))
+    (golden e "no inner dimension" (ok e "CPU_LINEAR_BIAS" (list x x "0" "1" "2" "0")) (list 0.0 0.0) 0.0)
+    (none "CPU_ADAMW_M" (list x x "0" "1.0" "0.9"))
+    (none "CPU_ADAMW_PARAM" (list x x x "1" "1" "1" "1" "1"))
+    (golden e "a bag of nothing" (ok e "EMBEDDING_BAG" (list tb ix z2 x "2" "1" "3" "0")) (list 0.0 0.0 0.0) 0.0)
+    (golden e "a gradient of nothing" (ok e "EMBEDDING_BAG_BWD" (list tb ix z2 "none" "1" "1" "2" "1")) (list 0.0 0.0) 0.0)
+    (none "ROWWISE_ADAGRAD_STATE" (list x x x "0" "4" "0"))
+    (golden e "only padding" (ok e "JAGGED_TO_PADDED" (list "f32" x z2 "1" "2" "1" "1.5")) (list 1.5 1.5) 0.0)
+    (none "PADDED_TO_JAGGED" (list x z2 "1" "0" "3" "0"))
+    (none "HSTU_ATTN_FWD" (list x x x (ints e "i32" (list 0)) "none" "0" "0" "2" "3" "3" "0" "1" "1" "1"))
+    (none "HSTU_ATTN_BWD" (list x x x x (ints e "i32" (list 0)) "none" "0" "0" "2" "3" "3" "0" "1" "1" "1"))))
+
+;; ---- Tokens ----
+
+;; A handle past the largest fixnum is stale like any other dead one, and never stands for an absent operand.
+(def- test-big-handles ((e Env) (hs (list str))) -> i64 (!ffi !dyn)
+  (if (null hs) 0
+    (let* ((h (car hs)) (stale "ERR_STALE_HANDLE") (pools (filled-pools e)) (k (car pools)) (v (cdr pools)) (x (made e "f32" 1 6 1.0)))
+      (err e stale "CPU_SUM_SQ_F64" (list h))
+      (err e stale "CPU_LINEAR_BIAS" (list x x h "1" "1" "6"))
+      (err e stale "EMBEDDING_BAG" (list h x x "none" "1" "1" "1" "0"))
+      (err e stale "HSTU_ATTN_FWD" (list x x x x h "0" "0" "2" "3" "3" "1" "1" "1" "1"))
+      (err e stale "TBE_MMAP_CLOSE" (list h))
+      (err e stale "CPU_LLAMA_VERIFY_F32" (list h x x "1"))
+      ;; This verb has always called a dead handle BAD_HANDLE.
+      (err e "BAD_HANDLE" "KV_POOL_APPLY" (list h v "0" "0" "0" "0" "0" "0"))
+      (err e "BAD_HANDLE" "KV_POOL_APPLY" (list k v h "1" "0" "0" "0" "0"))
+      (err e "BAD_ARGS" "KV_POOL_APPLY" (list k v h "0" "0" "0" "0" "0"))
+      (err e "BAD_ARGS" "KV_POOL_APPLY" (list k v "0" "0" "0" h "0" "0"))
+      (test-big-handles e (cdr hs)))))
+
+;; Handle and dtype spellings that the wire never had.
+(def- test-spellings ((e Env)) -> i64 (!ffi !dyn)
+  (let ((x (made e "f32" 1 2 1.0)) (off (ints e "i32" (list 0 2))))
+    (test-big-handles e (list "1152921504606846976" "h:1152921504606846976" "9223372036854775808" "18446744073709551615"))
+    (err e "ERR_PARSE" "CPU_SUM_SQ_F64" (list "18446744073709551616"))
+    (err e "ERR_PARSE" "CPU_SUM_SQ_F64" (list "-1"))
+    (err e "ERR_PARSE" "TBE_MMAP_CLOSE" (list "18446744073709551616"))
+    (map-dtypes e x off (list "F32" "float32" "Float32" "f32 " "BF16" "I64" "int64"))))
+
+;; Requires each name to be refused as a dtype.
+(def- map-dtypes ((e Env) (x str) (off str) (names (list str))) -> i64 !ffi
+  (if (null names) 0
+    (progn
+      (err e "ERR_PARSE" "JAGGED_TO_PADDED" (list (car names) x off "1" "2" "1" "0"))
+      (err e "BAD_ARGS" "KV_POOL_ALLOC" (list (car names) "1" "1" "1" "1"))
+      (err e "ERR_PARSE" "TBE_MMAP_OPEN" (list "/tmp/x" (car names) "1"))
+      (map-dtypes e x off (cdr names)))))
+
+;; One f32 pad value as its bits. The second element is padding.
+(def- pad-of ((e Env) (dt str) (text str)) -> int !ffi
+  (let ((p (base e (ok e "JAGGED_TO_PADDED" (list dt (tensor e dt (list 2.0)) (ints e "i32" (list 0 1)) "1" "2" "1" text)))))
+    (if (equal dt "f32") (ffi-read-u32 p 4) (ffi-read-u64 p 8))))
+
+;; Decimals are rounded once. The third lies just above the midpoint of two f32 values, on which its nearest f64 falls.
+(def- test-decimals ((e Env) (where str)) -> i64 !ffi
+  (check e (= (pad-of e "f32" "0.5") 1056964608) (cat "0.5 as f32 " where))
+  (check e (= (pad-of e "f32" "-1.5e-3") 3133447078) (cat "-1.5e-3 as f32 " where))
+  (check e (= (pad-of e "f32" "1.0000000596046447753906250000001") 1065353217) (cat "f32 text is rounded once " where))
+  (check e (= (pad-of e "f64" "0.5") 4602678819172646912) (cat "0.5 as f64 " where))
+  (err e "ERR_PARSE" "JAGGED_TO_PADDED" (list "f32" (tensor e "f32" (list 2.0)) (ints e "i32" (list 0 1)) "1" "2" "1" "0,5"))
+  (err e "ERR_PARSE" "ROWWISE_ADAGRAD_STATE" (list "none" "none" "none" "1" "1" "0,5")))
+
+;; Switches to the first installed locale whose decimal point is a comma.
+(def- comma-locale! ((names (list str))) -> (? str) !ffi
+  (cond
+    ((null names) nil)
+    ((and (not (= (x-setlocale 6 (car names)) 0)) (f64= (x-strtod "0,5" 0) 0.5)) (car names))
+    (t (comma-locale! (cdr names)))))
+
+;; Scalars read the same whatever the process locale is.
+(def- test-locale ((e Env)) -> i64 (!ffi !dyn !io)
+  (test-decimals e "in the C locale")
+  (let ((name (comma-locale! (list "en_DK.UTF-8" "de_DE.UTF-8" "fr_FR.UTF-8"))))
+    (if (null name)
+      (print "[SKIP] locale: no installed locale has a decimal comma")
+      (progn
+        (test-decimals e (cat "in " name))
+        (golden-bytes e (cat "CPU_ADAMW_PARAM in " name)
+                      (ok e "CPU_ADAMW_PARAM" (list (made e "f32" 9 5 1.0) (made e "f32" 6 5 1.0) (tensor e "f32" (build 5 (lambda ((i i64)) (fabs (gen 8 i))) nil))
+                                                    "0.01" "0.1" "0.001" "1e-8" "0.99")) 20 295458)
+        (x-setlocale 6 "C")
+        (check e (f64= (x-strtod "0.5" 0) 0.5) "back in the C locale")
+        (print (cat "[PASS] locale: scalars are the same in " name)))))
+  0)
+
+;; ---- Session state and dispatch ----
+
+;; The verbs under test.
+(def- NAMES () -> (list str)
+  (list "KV_POOL_ALLOC" "KV_POOL_APPLY" "PAGED_ATTN" "CPU_ROPE_NEOX_FWD" "CPU_ROPE_NEOX_BWD" "CPU_LINEAR_BIAS" "CPU_SUM_SQ_F64" "CPU_ADAMW_M"
+        "CPU_ADAMW_V" "CPU_ADAMW_PARAM" "CPU_WPACK" "CPU_POOL_PIN" "CPU_QD_PACK_FILE" "CPU_LLAMA_VERIFY_F32" "CPU_LLAMA_SPEC_RUN" "EMBEDDING_BAG"
+        "EMBEDDING_BAG_BWD" "ROWWISE_ADAGRAD_STATE" "ROWWISE_ADAGRAD_PARAM" "TBE_MMAP_OPEN" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "HSTU_ATTN_FWD"
+        "HSTU_ATTN_BWD"))
+
+;; Code of an error reply, or "ok".
+(def- code-of ((r (pair sym any))) -> str (if (eq (car r) 'ok) "ok" (rt/rterr-code (cdr r))))
+
+;; Each verb is registered, both paths agree on a missing argument list, and a poisoned session refuses all of them.
+(def- test-dispatch ((e Env) (names (list str))) -> i64 (!ffi !dyn)
+  (if (null names) 0
+    (let* ((verb (car names)) (raw (rt/rtstate-raw (env-st e))) (direct (code-of (call e verb nil))))
+      (check e (or (equal direct "ERR_PARSE") (equal direct "BAD_ARGS")) (cat verb " rejects an empty argument list, got " direct))
+      (check e (equal direct (code-of (rt/verb-dispatch (env-reg e) (env-st e) verb nil))) (cat verb " agrees between both dispatchers"))
+      (ffi-write-i64 raw 32 4)
+      (err e "ERR_SESSION_POISONED" verb nil)
+      (ffi-write-i64 raw 32 0)
+      (test-dispatch e (cdr names)))))
+
+;; Kibibytes of address space in use, which also counts maps and buffers outside the C heap.
+(def- mapped-kib () -> i64 !fs-ro (fx* 4 (int (car (s/split-ws (read-file "/proc/self/statm"))))))
+
+;; Repeats calls that fail, most of them after allocating or opening something. pack is a file whose last scale is
+;; infinite.
+(def- fail-loop ((e Env) (x str) (off str) (sc str) (pack str) (n i64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (progn
+      (err e "OOB" "JAGGED_TO_PADDED" (list "f32" x off "1" "2" "3" "0"))
+      (err e "ERR_INVALID_ARG" "CPU_LINEAR_BIAS" (list x x x "4" "4" "6"))
+      (err e "ERR_IO" "TBE_MMAP_OPEN" (list "/tmp/no-such-directory/x" "u8" "1"))
+      (err e "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list pack "u8" "1048576"))
+      (err e "NON_FINITE" "CPU_QD_PACK_FILE" (list "ggml_q8_0" pack "5" "18" "64" "3" sc))
+      (fail-loop e x off sc pack (fx- n 1)))))
+
+;; Errors leave no tensor, descriptor or memory behind. The bound leaves room for one step of the garbage-collected heap.
+(def- test-leaks ((e Env)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (let* ((x (made e "f32" 1 24 1.0)) (off (ints e "i32" (list 0 9))) (sc (made e "f16" 1 64 0.0)) (pack (cat (env-dir e) "/bad.bin")) (body (quant-file 34)))
+    (write-file pack (cat (sub body 0 (fx+ 5 (fx* 35 34))) (bytes-byte 0) (bytes-byte 124) (sub body (fx+ 7 (fx* 35 34)) (len body))))
+    (fail-loop e x off sc pack 20)
+    (let ((n (live e)) (open (fds)) (kib (mapped-kib)))
+      (fail-loop e x off sc pack 1000)
+      (check e (fx= (live e) n) "errors leave no tensors behind")
+      (check e (fx= (fds) open) "errors leave no descriptors behind")
+      (check e (fx< (fx- (mapped-kib) kib) 16384) (cat "errors leak memory: " (str kib) " KiB, then " (str (mapped-kib)))))))
+
+;; Runs every group in one session.
+(def- suite ((dir str)) -> bool (!ffi !dyn !fs !fs-ro !io)
+  (let* ((st (rt/rt-state-new 2)) (reg (pfe/register-compat-paged-fused-emb-verbs! (rt/verb-registry-new)))
+         (ctr (ffi-alloc-buf 8)) (e (make-env st reg ctr dir)))
+    (ffi-write-i64 ctr 0 0)
+    (check e (fx= (length (rt/verb-names reg)) 25) "the registrar adds 24 legacy verbs plus mmap close")
+    (check e (equal (code-of (call e "TBE_FWD" nil)) "ERR_UNKNOWN_VERB") "other verbs are left to other modules")
+    (test-dispatch e (cons "TBE_MMAP_CLOSE" (NAMES)))
+    (test-paged e)
+    (test-query-total e)
+    (test-pool-errors e)
+    (print "[PASS] paged attention: KV_POOL_ALLOC, KV_POOL_APPLY, PAGED_ATTN")
+    (test-fused e)
+    (test-packs e)
+    (test-pack-file e)
+    (print "[PASS] fused: rotary, linear, sum of squares, AdamW, weight packs, pool pin, file pack")
+    (test-embedding e)
+    (test-empty-bags e)
+    (test-layouts e)
+    (test-hstu e)
+    (test-hstu-inf e)
+    (test-hstu-cutoff e)
+    (test-empty-hstu e)
+    (print "[PASS] embedding and HSTU: bags, row-wise Adagrad, layouts, attention")
+    (test-guard e)
+    (print "[PASS] guard: control bytes, parents, hidden and reserved names, links, FIFOs and directories")
+    (test-mmap e)
+    (test-mmap-teardown e)
+    (test-roots e)
+    (print "[PASS] TBE_MMAP_OPEN and TBE_MMAP_CLOSE: borrowed slots, unlink, session directories and teardown")
+    (let ((m (toy e)))
+      (test-verify e m)
+      (test-spec e m)
+      (print "[PASS] Llama: verify probes and speculative decoding match the legacy tokens")
+      (test-pool-overlap e)
+      (test-pack-borrowed e)
+      (test-llama-memory e m)
+      (print "[PASS] memory: overlapping byte ranges and borrowed targets are refused"))
+    (test-empty e)
+    (print "[PASS] empty: borrowed tensors without memory are ordinary inputs")
+    (test-spellings e)
+    (print "[PASS] tokens: handles past 2^60 are stale, and dtype names are exact")
+    (test-locale e)
+    (test-leaks e)
+    (check e (eq (car (pfe/compat-pfe-teardown! st)) 'ok) "teardown of the main session")
+    (rt/rt-state-destroy! st)
+    (print (cat "[PASS] test_compat_paged_fused_emb verbs=25 checks=" (str (ffi-read-i64-fx ctr 0))))
+    (ffi-free-buf ctr 8)
+    t))
+
+;; Entry point of the linked executable.
+(def main () -> i64 (!io !ffi !dyn !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-compat-pfe" suite)
+  0)

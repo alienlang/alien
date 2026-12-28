@@ -1,0 +1,2867 @@
+;;; ext/ml/rt_aln/io/compat_arrow_ckpt_bulk.aln -- The 35 legacy IO verbs: Arrow IPC, async checkpoints, bulk frames
+;;;
+;;; Existing clients keep sending the V1 IO verbs, so this module answers them with the argument order, error codes
+;;; and reply text those clients already parse. A handler takes the tokens after the verb. A result is ('ok . text),
+;;; where text is everything that follows "OK <id> " on the wire (often ""), or ('err . RtErr).
+;;;
+;;;   ARROW_OPEN hexpath                                  -> id
+;;;   ARROW_SCHEMA id                                     -> rows ncols {hexname type list?}...
+;;;   ARROW_READ_BATCH id row want projection...          -> rows dense width {values count offsets}..., "0 0 0" at EOF
+;;;   ARROW_CLOSE id                                      -> ""
+;;;     projection: col,raw | col,dense | col,prep,<8 f64 bit patterns> | col,ids | col,mod,n | col,<hash>,seed,n
+;;;   CKPT_ASYNC_INIT bytes                               -> bytes 0
+;;;   CKPT_ASYNC_BEGIN path step rank world [sync fsync]  -> job
+;;;   CKPT_ASYNC_ADD job name handle [global offset]      -> ""
+;;;   CKPT_ASYNC_ADD_MANY job n {name handle global offset}... -> tensors staged so far
+;;;   CKPT_ASYNC_COMMIT job                               -> job file-bytes snapshot-ms disk-ms
+;;;   CKPT_ASYNC_POLL job                                 -> state written total snapshot-ms disk-ms
+;;;   CKPT_ASYNC_WAIT job [timeout-ms]                    -> state total snapshot-ms disk-ms
+;;;   CKPT_ASYNC_STAT                                     -> buffer-bytes 0 jobs busy snapshot-ms disk-ms
+;;;   CKPT_ASYNC_ABORT job                                -> ""
+;;;   CKPT_LOAD_OPEN path                                 -> shard step rank world tensors data-bytes
+;;;   CKPT_LOAD_VERIFY shard                              -> verified data-bytes
+;;;   CKPT_LOAD_SLICE shard name handle [dst src count]   -> ""
+;;;   CKPT_LOAD_SLICE_MANY shard n {name handle dst src count}... -> n
+;;;   CKPT_LOAD_CLOSE shard                               -> ""
+;;;   UPLOAD_MULTI[_INTO] size                            -> handles, from bulk-in.bin in the session directory
+;;;   UPLOAD_MULTI[_INTO]_RING size ticket                -> handles, from the tail of the request ring
+;;;   UPLOAD_MULTI[_INTO]_ARENA size ticket [upto|@buffer] -> handles, or "" for a staged part
+;;;   UPLOAD_MULTI_INTO_ARENA_OVERLAP size ticket [@buffer] -> handles
+;;;   UPLOAD_MULTI[_INTO]_TEXT size septets               -> handles
+;;;   UPLOAD_MULTI_RESERVE in|out|ulbuf [bytes]           -> "" or a buffer id
+;;;   UPLOAD_MULTI_PROFILE [reset]                        -> counters, or ""
+;;;   DOWNLOAD_MULTI[_ARENA] handle...                    -> frame size
+;;;   DOWNLOAD_MULTI_ARENA_ASYNC handle...                -> size token
+;;;   DOWNLOAD_MULTI_ARENA_WAIT [token]                   -> size, or size token
+;;;   DOWNLOAD_MULTI_INLINE handle...                     -> frame bytes and ".", or an arena frame's size
+;;;   UL_RUN_DL sync|pipe size ticket @buffer plan n input... | drain -> size stamp n handle...
+;;;
+;;; compat-io-open! binds a state to its session directory. Relative paths and the bulk files need one, and both start
+;;; at the directory that was opened, even if it has been renamed and another one took its name. Absolute paths may also
+;;; lie under /tmp, $TMPDIR, $ALIEN_ML_PATH_ROOTS or the roots passed to compat-io-open!. Every path a client sends goes
+;;; through io.path_guard, which is stricter than the old daemon: no "..", control byte, hidden or
+;;; reserved name (rt.sock, bulk-*.bin), no symlink anywhere on the way, only regular files, and no setting that turns
+;;; the check off.
+;;;
+;;; CKPT_LOAD_SLICE and UPLOAD_MULTI_INTO write to tensors that already exist. They refuse a borrowed one, whose memory
+;;; may be read-only, and a KV pool, which only the KV verbs may change. The targets of one upload must not share a byte,
+;;; nor touch the memory of a pipelined output that is still to be downloaded. CKPT_ASYNC_ADD refuses KV pools and
+;;; TBE_MMAP_OPEN tables. Other reads accept a borrowed tensor, and an empty one needs no memory. The kernel copies
+;;; borrowed memory for us, so a mapped file that someone truncates gives ERR_IO instead of killing the process.
+;;;
+;;; A handle may be any unsigned 64-bit number. One too large for a live tensor is stale like any other dead handle,
+;;; which the CKPT_ verbs have always reported as ERR_INVALID_ARG.
+;;;
+;;; Transports have two duties. Call compat-io-guard! before each verb of any module, since an unrelated verb ends
+;;; a staged in-place upload. Call compat-io-ring! once a shared-memory ring is attached, or the ring and inline
+;;; verbs are refused. Call compat-io-close! before rt-state-destroy!, on the thread that ran the verbs.
+;;;
+;;; Tensors live in host memory, so an "async" download has already landed when its token is handed out, and a
+;;; CUDA-only step such as overlap or pinning reduces to an ordinary copy. Checkpoint writes really are in the
+;;; background: COMMIT snapshots and digests the tensors, both of which count as snapshot-ms, and a forked writer
+;;; writes, syncs and renames the file. Another thread may have held any lock when we forked, so the writer only makes
+;;; async-signal-safe calls on memory prepared beforehand and never allocates.
+(module io.compat_arrow_ckpt_bulk
+  (import cpu.compat_paged_fused_emb :as pfe)
+  (import cpu.rt_iface :as rt)
+  (import io.bulk_io :as bulk)
+  (import io.path_guard :as pg)
+  (import str :as s)
+  (export register-compat-io-verbs! compat-io-call compat-io-call-with compat-io-verb-names
+          compat-io-open! compat-io-close! compat-io-ring! compat-io-guard!)
+
+  ;; Modules that bind one C symbol must agree on its signature, so these match the other rt_aln modules.
+  (extern-c cio-openat "openat" ((fd i32) (name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c cio-close "close" ((fd i32)) -> i32)
+  (extern-c cio-pipe "pipe2" ((fds c-ptr) (flags i32)) -> i32)
+  (extern-c cio-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c cio-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c cio-opendir "opendir" ((path c-str)) -> c-ptr)
+  (extern-c cio-readdir "readdir" ((dir c-ptr)) -> c-ptr)
+  (extern-c cio-closedir "closedir" ((dir c-ptr)) -> i32)
+  (extern-c cio-statx "statx" ((fd i32) (name c-str) (flags i32) (mask u32) (out c-ptr)) -> i32)
+  (extern-c cio-renameat "renameat" ((od i32) (old c-str) (nd i32) (new c-str)) -> i32)
+  (extern-c cio-unlinkat "unlinkat" ((fd i32) (name c-str) (flags i32)) -> i32)
+  (extern-c cio-symlinkat "symlinkat" ((target c-str) (fd i32) (name c-str)) -> i32)
+  (extern-c cio-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c cio-errno "__errno_location" () -> c-ptr)
+  (extern-c cio-memfd "memfd_create" ((name c-str) (flags u32)) -> i32)
+  (extern-c cio-fchmod "fchmod" ((fd i32) (mode u32)) -> i32)
+  (extern-c cio-ftruncate "ftruncate" ((fd i32) (size i64)) -> i32)
+  (extern-c cio-fcntl "fcntl" ((fd i32) (cmd i32) (arg i64)) -> i32)
+  (extern-c cio-mmap "mmap" ((addr c-ptr) (size u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c cio-munmap "munmap" ((addr c-ptr) (size u64)) -> i32)
+  (extern-c cio-fork "fork" () -> i32)
+  (extern-c cio-close-range "close_range" ((first u32) (last u32) (flags i32)) -> i32)
+  (extern-c cio-exit "_exit" ((code i32)) -> void)
+  (extern-c cio-waitpid "waitpid" ((pid i32) (status c-ptr) (flags i32)) -> i32)
+  (extern-c cio-usleep "usleep" ((us u32)) -> i32)
+  (extern-c cio-getpid "getpid" () -> i32)
+  (extern-c cio-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c cio-vm-readv "process_vm_readv"
+    ((pid i32) (local c-ptr) (nlocal u64) (remote c-ptr) (nremote u64) (flags u64)) -> i64)
+  (extern-c cio-geteuid "geteuid" () -> u32)
+  (extern-c cio-getauxval "getauxval" ((tag u64)) -> u64)
+  (extern-c cio-clock "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c cio-log1p "log1p" ((x f64)) -> f64)
+
+  ;; A verb result, ('ok . reply text) or ('err . RtErr). Helpers carry other values in the ok half.
+  (type Res (pair sym any))
+
+  ;; Allocates a zeroed native buffer, or 0. Addresses always fit a fixnum.
+  (def- alloc! ((n i64)) -> i64 !ffi (small (ffi-alloc-buf n)))
+
+  ;; Frees a buffer of n bytes, if there is one.
+  (def- release! ((p i64) (n i64)) -> i64 !ffi (if (fx> p 0) (progn (ffi-free-buf p n) 0) 0))
+
+  ;; ---- Session state ----
+
+  ;; One Arrow column. ty is 0 unsupported, 1 i32, 2 i64, 3 f32, 4 f64 or 5 bytes; lw is the list offset width or
+  ;; 0; depth is the string offset width; bits is the width of a fixed-size value.
+  (struct ArrowCol (name str) (ty i64) (lw i64) (depth i64) (null bool) (bits i64))
+  ;; One record batch: its first row, its row count and the file offset of its message.
+  (struct ArrowGroup (row i64) (rows i64) (off i64))
+  ;; One column of the loaded batch, as byte offsets into its body. nulls is set when a value a client could read
+  ;; is null, so an empty null list doesn't count.
+  (struct ArrowView (data i64) (dlen i64) (strs i64) (slen i64) (list i64) (llen i64) (count i64) (nulls bool))
+  ;; An open file. The last batch read stays loaded, because clients walk a batch in small steps.
+  (struct ArrowFile (fd i64) (size i64) (end i64) (cols (map i64 ArrowCol)) (ncols i64) (groups (map i64 ArrowGroup))
+                    (ngroups i64) (rows i64) (meta i64) (loaded i64) (body i64) (bbytes i64)
+                    (views (map i64 ArrowView)))
+
+  ;; One checkpoint tensor. handle is 0 for a tensor described by a shard on disk.
+  (struct CkptItem (name str) (handle i64) (dtype i64) (global int) (shard int) (numel i64) (off i64) (bytes i64))
+  ;; A checkpoint being staged. leaf is its name in the session directory, or "" when it goes elsewhere.
+  (struct CkptStage (job i64) (step int) (rank i64) (world i64) (sync bool) (fsync bool) (place Place) (leaf str)
+                    (items (list CkptItem)) (count i64) (bytes i64) (names (map str bool)))
+  ;; A file staged beside its destination: its descriptor, its directory, its name and the name it should get.
+  (struct CkptTemp (fd i64) (dir i64) (name str) (target str))
+  ;; The background writer: its process, the page it reports through and the file it's writing.
+  (struct CkptJob (id i64) (pid i64) (page i64) (temp CkptTemp) (leaf str))
+  ;; A committed job. state is 2 writing, 3 done or 4 error. Times are nanoseconds.
+  (struct CkptRec (id i64) (state i64) (total i64) (written i64) (snap i64) (disk i64) (msg str))
+  ;; An open shard. guards holds one hash per 64 KiB of payload once the shard has been verified.
+  (struct CkptShard (fd i64) (step int) (rank i64) (world i64) (count i64) (total i64) (start i64) (seed int)
+                    (hash int) (items (map str CkptItem)) (guards i64) (verified bool))
+  ;; files maps session-directory names to whether they've been published; only 64 are allowed.
+  (struct CkptState (buf i64) (cap i64) (stage (? CkptStage)) (last-job i64) (shards (map i64 CkptShard))
+                    (job (? CkptJob)) (recs (map i64 CkptRec)) (jobs i64) (snap i64) (disk i64) (files (map str bool)))
+
+  ;; A sealed memfd that the client opens through a symlink. ticket is the last one accepted.
+  (struct BulkArena (base i64) (fd i64) (ticket int) (name str))
+  ;; One tensor of a frame: its span in the frame, its host address and whether that memory is borrowed.
+  (struct BulkEnt (handle i64) (dtype i64) (numel i64) (off i64) (bytes i64) (ptr i64) (borrowed bool))
+  ;; A frame whose descriptors have been checked.
+  (struct BulkFrame (ents (list BulkEnt)) (size i64))
+  ;; An upload arriving in parts. Payload bytes below done have been copied.
+  (struct BulkPart (frame BulkFrame) (ticket int) (into bool) (done i64) (queued bool))
+  ;; The transport's request area and the reply capacity left for an inline frame.
+  (struct BulkRing (req i64) (cap i64) (reply i64) (ticket int))
+  ;; up and down total prepare, slots, copy and publish nanoseconds, then the calls.
+  (struct BulkState (in (? BulkArena)) (out (? BulkArena)) (bufs (map i64 BulkArena)) (last-buf i64)
+                    (ring (? BulkRing)) (stamp i64) (token i64) (wait-size i64) (wait-token i64)
+                    (part (? BulkPart)) (pipe (list i64)) (pipe-first i64) (profile bool) (up (list i64)) (down (list i64)))
+
+  ;; Everything the verbs remember about one RtState.
+  (struct CompatSession (root str) (dir i64) (roots (list str)) (arrows (map i64 ArrowFile)) (last-arrow i64)
+                        (ckpt CkptState) (bulk BulkState))
+
+  ;; Header word with the session's handle, or 0, in bytes 192..511, which cpu.rt_iface reserves for siblings. Others
+  ;; there hold 192 (io.dlpack), 200 (io.shm), 336 (io.register) and 344 (cpu.compat_paged_fused_emb).
+  (def- session-word () -> i64 352)
+
+  ;; A session with nothing open.
+  (def- fresh-session ((root str) (roots (list str))) -> CompatSession
+    (make-compatsession root -1 roots (map) 0
+      (make-ckptstate 0 0 nil 0 (map) nil (map) 0 0 0 (map))
+      (make-bulkstate nil nil (map) 0 nil 0 0 0 0 nil nil 0 nil (list 0 0 0 0 0) (list 0 0 0 0 0))))
+
+  ;; Shorthand for a wire error.
+  (def- bad ((code str) (msg str)) -> Res (rt/err-val code msg))
+
+  ;; The state's session, created on first use so that absolute paths work without compat-io-open!.
+  (def- session-get! ((st rt/RtState)) -> Res !ffi
+    (let ((h (ffi-read-i64-fx (rt/rtstate-raw st) (session-word))))
+      (if (fx= h 0)
+        (let* ((ses (fresh-session "" nil)) (new (ffi-handle-new ses)))
+          (if (fx= new 0)
+            (bad "ERR_OOM" "no free handle for the IO session")
+            (progn (ffi-write-i64 (rt/rtstate-raw st) (session-word) new) (rt/ok-val ses))))
+        (let ((ses (ffi-handle-get h)))
+          (if (compatsession-p ses)
+            (rt/ok-val ses)
+            (bad "ERR_INTERNAL" "IO verbs of one state must run on one thread"))))))
+
+  ;; Replaces the session, which must exist, and hands it back.
+  (def- save! ((st rt/RtState) (ses CompatSession)) -> CompatSession !ffi
+    (ffi-handle-set (ffi-read-i64-fx (rt/rtstate-raw st) (session-word)) ses)
+    ses)
+
+  ;; Saves a session with new checkpoint state.
+  (def- save-ckpt! ((st rt/RtState) (ses CompatSession) (ck CkptState)) -> CompatSession !ffi
+    (save! st (compatsession-with-ckpt ses ck)))
+
+  ;; Saves a session with new bulk state.
+  (def- save-bulk! ((st rt/RtState) (ses CompatSession) (bk BulkState)) -> CompatSession !ffi
+    (save! st (compatsession-with-bulk ses bk)))
+
+  ;; ---- Tokens, clocks and files ----
+
+  ;; Accumulates decimal digits exactly, giving -1 for a bad digit or a value past 64 bits.
+  (def- u64-loop ((x str) (i i64) (n i64) (acc int)) -> int
+    (cond
+      ((> acc 18446744073709551615) -1)
+      ((fx= i n) acc)
+      (t (let ((d (fx- (byte x i) 48)))
+           (if (or (fx< d 0) (fx> d 9)) -1 (u64-loop x (fx+ i 1) n (+ (* acc 10) d)))))))
+
+  ;; An unsigned 64-bit decimal token, or -1. No sign, no hex, no spaces.
+  (def- u64-of ((x str)) -> int (if (fx= (len x) 0) -1 (u64-loop x 0 (len x) 0)))
+
+  ;; The checkpoint and bulk verbs have always refused numbers longer than 24 characters, zeros included.
+  (def- u64-tok ((x str)) -> int (if (fx> (len x) 24) -1 (u64-of x)))
+
+  ;; A decimal in [lo, hi], where 0 <= lo and hi < 2^31, or -1. "-0" is accepted, as it always was.
+  (def- int-tok ((x str) (lo i64) (hi i64)) -> i64
+    (let ((v (if (and (fx<= (len x) 24) (s/starts-with x "-"))
+               (if (= (u64-of (sub x 1 (len x))) 0) 0 -1)
+               (small (u64-tok x)))))
+      (if (and (fx>= v lo) (fx<= v hi)) v -1)))
+
+  ;; Narrows an exact integer to a fixnum, or -1 when it doesn't fit. No live handle or job id is that large.
+  (def- small ((x int)) -> i64 (if (and (fixnump x) (>= x 0)) x -1))
+
+  ;; Parses every token, or returns nil if one of them isn't a number.
+  (def- u64-list ((xs (list str)) (acc (list int))) -> (? (list int))
+    (if (null xs)
+      (reverse acc)
+      (let ((v (u64-tok (car xs)))) (if (< v 0) nil (u64-list (cdr xs) (cons v acc))))))
+
+  ;; Token i, or dflt when the optional tail was left out.
+  (def- tok-or ((args (list str)) (i i64) (dflt str)) -> str (if (fx< i (length args)) (nth i args) dflt))
+
+  ;; The first n tokens; the caller knows there are that many.
+  (def- first-n ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (if (fx= n 0) (reverse acc) (first-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; What follows the first n tokens.
+  (def- after-n ((xs (list str)) (n i64)) -> (list str) (if (fx= n 0) xs (after-n (cdr xs) (fx- n 1))))
+
+  ;; Whether the argument count lies in [lo, hi].
+  (def- argc? ((args (list str)) (lo i64) (hi i64)) -> bool
+    (let ((n (length args))) (and (fx>= n lo) (fx<= n hi))))
+
+  ;; Joins numbers with single spaces, the shape of most replies.
+  (def- words-loop ((xs (list int)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) " ") (words-loop (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; See words-loop.
+  (def- words ((xs (list int))) -> str (words-loop xs nil))
+
+  ;; Milliseconds with three decimals.
+  (def- ms3 ((ns i64)) -> str
+    (let ((us (fx/ (fx+ ns 500) 1000)))
+      (cat (str (fx/ us 1000)) "." (s/pad-left (str (fxmod us 1000)) 3 "0"))))
+
+  ;; Monotonic nanoseconds, which stay far below the fixnum limit, or 0. ts is 16 bytes of scratch.
+  (def- clock-ns ((ts i64)) -> i64 !ffi
+    (if (fx= (cio-clock 1 ts) 0) (fx+ (fx* (ffi-read-i64-fx ts 0) 1000000000) (ffi-read-i64-fx ts 8)) 0))
+
+  ;; Monotonic nanoseconds with scratch of its own.
+  (def- now-ns () -> i64 !ffi
+    (let* ((ts (alloc! 16)) (ns (if (fx> ts 0) (clock-ns ts) 0)))
+      (release! ts 16)
+      ns))
+
+  ;; What the module needs to know about a file. kind is its type, 32768 for a regular file, or 0 when it's missing.
+  (struct FileInfo (kind i64) (uid i64) (ino int) (dev int) (size i64))
+
+  ;; Queries a file, giving nil when the kernel can't answer. flags 256 doesn't follow a final symlink, and 4096 with
+  ;; an empty name asks about fd itself. The kernel must report STATX_TYPE, STATX_MODE, STATX_UID, STATX_INO and
+  ;; STATX_SIZE, which add up to 779.
+  (def- file-info ((fd i64) (name str) (flags i64)) -> (? FileInfo) !ffi
+    (let ((buf (alloc! 256)))
+      (if (fx<= buf 0) nil
+        (let* ((rc (cio-statx fd name flags 779 buf))
+               (info (cond
+                       ((not (fx= rc 0)) (if (fx= (ffi-read-i32 (cio-errno) 0) 2) (make-fileinfo 0 0 0 0 0) nil))
+                       ((fx= (fxand (ffi-read-u32 buf 0) 779) 779)
+                        (make-fileinfo (fxand (ffi-read-u16 buf 28) 61440) (ffi-read-u32 buf 20) (ffi-read-u64 buf 32)
+                                       (+ (* (ffi-read-u32 buf 136) 4294967296) (ffi-read-u32 buf 140))
+                                       (small (ffi-read-u64 buf 40))))
+                       (t nil))))
+          (ffi-free-buf buf 256)
+          info))))
+
+  ;; ---- Borrowed memory ----
+
+  ;; Transfers a span through the kernel, retrying interruptions and refusing unreadable pages without touching them.
+  (def- pipe-span! ((fd i64) (buf i64) (n i64) (write? bool)) -> bool !ffi
+    (if (fx= n 0) t
+      (let ((k (if write? (cio-write fd buf n) (cio-read fd buf n))))
+        (cond
+          ((and (fx> k 0) (fx<= k n)) (pipe-span! fd (fx+ buf k) (fx- n k) write?))
+          ((and (fx< k 0) (fx= (ffi-read-i32 (cio-errno) 0) 4)) (pipe-span! fd buf n write?))
+          (t nil)))))
+
+  ;; At most one page is in flight, below the minimum Linux pipe capacity, so neither end can deadlock.
+  (def- pipe-copy-loop! ((rd i64) (wr i64) (dst i64) (src i64) (n i64)) -> bool !ffi
+    (if (fx= n 0) t
+      (let ((k (if (fx< n 4096) n 4096)))
+        (and (pipe-span! wr src k t) (pipe-span! rd dst k nil)
+             (pipe-copy-loop! rd wr (fx+ dst k) (fx+ src k) (fx- n k))))))
+
+  ;; A seccomp-safe guarded copy: write copies user pages in the kernel and returns EFAULT, never SIGBUS.
+  (def- pipe-copy! ((dst i64) (src i64) (n i64)) -> bool !ffi
+    (let* ((fds (alloc! 8)) (opened (and (fx> fds 0) (fx= (cio-pipe fds 524288) 0)))
+           (ok (and opened (pipe-copy-loop! (ffi-read-i32 fds 0) (ffi-read-i32 fds 4) dst src n))))
+      (if opened (progn (cio-close (ffi-read-i32 fds 0)) (cio-close (ffi-read-i32 fds 4))) 0)
+      (release! fds 8)
+      ok))
+
+  ;; Has the kernel copy n bytes from src with two iovecs. Interruptions retry; denied or unavailable syscalls use a pipe.
+  ;; A page that can't be read ends the copy with an error, not a signal.
+  (def- kernel-copy! ((iov i64) (pid i64) (dst i64) (src i64) (n i64)) -> bool !ffi
+    (if (fx= n 0) t
+      (progn
+        (ffi-write-i64 iov 0 dst)
+        (ffi-write-i64 iov 8 n)
+        (ffi-write-i64 iov 16 src)
+        (ffi-write-i64 iov 24 n)
+        (let* ((k (cio-vm-readv pid iov 1 (fx+ iov 16) 1 0)) (err (if (fx< k 0) (ffi-read-i32 (cio-errno) 0) 0)))
+          (cond
+            ((and (fx> k 0) (fx<= k n)) (kernel-copy! iov pid (fx+ dst k) (fx+ src k) (fx- n k)))
+            ((fx= err 4) (kernel-copy! iov pid dst src n))
+            ((or (fx= err 1) (fx= err 38)) (pipe-copy! dst src n))
+            (t nil))))))
+
+  ;; Copies a tensor's bytes, or returns false. Borrowed memory may be a file mapping, where touching a page past the
+  ;; end of a truncated file raises SIGBUS. Checking the file's size first would leave a race, so the kernel does the
+  ;; copy. Our own tensors take the direct path.
+  (def- read-tensor! ((dst i64) (src i64) (n i64) (borrowed bool)) -> bool !ffi
+    (if (or (not borrowed) (fx= n 0))
+      (progn (rt/rt-memcpy dst src n) t)
+      (let* ((iov (alloc! 32)) (ok (and (fx> iov 0) (kernel-copy! iov (cio-getpid) dst src n))))
+        (release! iov 32)
+        ok)))
+
+  ;; Whether a verb may overwrite a live tensor.
+  (def- writable? ((st rt/RtState) (slot rt/TensorSlot)) -> bool !ffi
+    (not (or (rt/tensorslot-borrowed slot) (pfe/compat-pfe-kv-pool? st slot))))
+
+  ;; ---- Paths ----
+
+  ;; A name in an open directory. Whoever holds one must close-place! it.
+  (struct Place (dir i64) (leaf str))
+
+  ;; Closes the directory of a place.
+  (def- close-place! ((p Place)) -> i64 !ffi (cio-close (place-dir p)))
+
+  ;; The meaningful parts of a path.
+  (def- path-parts ((parts (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null parts) (reverse acc))
+      ((or (equal (car parts) "") (equal (car parts) ".")) (path-parts (cdr parts) acc))
+      (t (path-parts (cdr parts) (cons (car parts) acc)))))
+
+  ;; The same parts, joined again.
+  (def- clean-path ((path str)) -> str (string-join (path-parts (s/split-char path 47) nil) "/"))
+
+  ;; O_DIRECTORY and O_NOFOLLOW, whose values differ between x86-64 and AArch64. AT_PLATFORM names the machine.
+  (def- dir-flags () -> (pair i64 i64) !ffi
+    (let* ((p (small (cio-getauxval 15))) (arch (if (fx> p 0) (ffi-read-cstr p 32) "")))
+      (cond ((equal arch "x86_64") (cons 65536 131072)) ((equal arch "aarch64") (cons 16384 32768)) (t (cons 0 0)))))
+
+  ;; Opens each directory in turn from fd on, following no symlink. Closes fd and returns the last one, or -1.
+  (def- walk-dirs ((fd i64) (parts (list str)) (flags i64)) -> i64 !ffi
+    (if (or (fx< fd 0) (null parts)) fd
+      (let ((next (cio-openat fd (car parts) flags 0))) (cio-close fd) (walk-dirs next (cdr parts) flags))))
+
+  ;; Walks from fd, which it consumes, with O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW. Such a descriptor can only
+  ;; name things, so a directory needs search permission but not read permission.
+  (def- walk-from ((fd i64) (parts (list str))) -> i64 !ffi
+    (let ((native (dir-flags)))
+      (if (fx= (cdr native) 0)
+        (progn (if (fx< fd 0) 0 (cio-close fd)) -1)
+        (walk-dirs fd parts (fx+ 2621440 (fx+ (car native) (cdr native)))))))
+
+  ;; Opens the directory with these parts below "/", or returns -1.
+  (def- open-dir ((parts (list str))) -> i64 !ffi (walk-from (cio-openat -100 "/" 2621440 0) parts))
+
+  ;; Pins the session directory for its entire lifetime, following no symlink in any component.
+  (def- open-root ((root str)) -> i64 !ffi
+    (if (equal root "") -1 (open-dir (path-parts (s/split-char root 47) nil))))
+
+  ;; A fixed name of our own in the session directory, or nil without one. io.path_guard keeps these names from clients.
+  (def- own-place ((root i64) (leaf str)) -> (? Place) !ffi
+    (let ((dir (if (fx< root 0) -1 (cio-fcntl root 1030 0))))
+      (if (fx< dir 0) nil (make-place dir leaf))))
+
+  ;; Opens a file for reading, or returns -1. It is pinned with O_PATH first and only opened once the pinned inode is
+  ;; known to be a regular file, so a FIFO or link that a client swapped in is never opened.
+  (def- open-regular ((p Place)) -> i64 !ffi
+    (let* ((pin (cio-openat (place-dir p) (place-leaf p) (fx+ 2621440 (cdr (dir-flags))) 0))
+           (fd (if (and (fx>= pin 0) (fx>= (pg/path-guard-fd-size pin) 0)) (cio-openat -100 (cat "/proc/self/fd/" (str pin)) 524288 0) -1)))
+      (if (fx>= pin 0) (cio-close pin) 0)
+      fd))
+
+  ;; The two messages path errors have always carried. Neither tells a client what exists outside its roots.
+  (def- policy-msg () -> str
+    (cat "path must be relative to the session dir or under an allowed root (session dir, /tmp, "
+         "$TMPDIR, $ALIEN_ML_PATH_ROOTS), without '..'"))
+  ;; See policy-msg.
+  (def- walk-msg () -> str
+    "path is not reachable under its root (missing, inaccessible, or crosses a symlink)")
+  ;; Refusal for a destination that isn't ours to replace.
+  (def- replace-msg () -> str "refusing to replace an existing non-regular, symlinked or foreign-owned file")
+
+  ;; Asks io.path_guard whether a path is allowed: 0, or an error with one of the messages above. The guard looks paths
+  ;; up by name, but the session directory may no longer have the name it was opened by. So a relative path is judged
+  ;; below /dev/null, where every lookup fails, and only the verdict on its text counts.
+  (def- judge ((ses CompatSession) (path str)) -> Res !ffi
+    (let* ((rel (not (s/starts-with path "/")))
+           (r (if rel (pg/path-confine path "/dev/null" nil)
+                (pg/path-confine path (compatsession-root ses) (pfe/compat-pfe-roots (compatsession-roots ses))))))
+      (if (eq (car r) 'ok) (pg/path-close! (cdr r)) 0)
+      (cond
+        ((and rel (fx< (compatsession-dir ses) 0)) (bad "ERR_INVALID_ARG" (policy-msg)))
+        ((eq (car r) 'ok) (rt/ok-val 0))
+        ((not (equal (rt/rterr-code (cdr r)) "ERR_IO")) (bad "ERR_INVALID_ARG" (policy-msg)))
+        (rel (rt/ok-val 0))
+        (t (bad "ERR_IO" (walk-msg))))))
+
+  ;; Confines a client's path to the session directory or an allowed root, giving the Place of a file that is regular or
+  ;; missing. A relative path starts at the pinned session directory and an absolute one at "/". No symlink is followed.
+  (def- resolve ((ses CompatSession) (path str)) -> Res !ffi
+    (let ((r (judge ses path)))
+      (if (eq (car r) 'err) r
+        (let* ((back (reverse (path-parts (s/split-char path 47) nil))) (up (reverse (cdr back)))
+               (dir (if (s/starts-with path "/") (open-dir up)
+                      (walk-from (cio-fcntl (compatsession-dir ses) 1030 0) up)))
+               (info (if (fx< dir 0) nil (file-info dir (car back) 256))))
+          (if (and info (or (fx= (fileinfo-kind info) 0) (fx= (fileinfo-kind info) 32768)))
+            (rt/ok-val (make-place dir (car back)))
+            (progn (if (fx< dir 0) 0 (cio-close dir)) (bad "ERR_IO" (walk-msg))))))))
+
+  ;; Whether resolve failed because of the file itself, a symlink or a special file, rather than its directory.
+  ;; The guard reports the two alike but legacy replies differ, so this tries another name beside it.
+  (def- leaf-fault? ((ses CompatSession) (path str) (r Res)) -> bool !ffi
+    (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_IO")
+         (let ((probe (resolve ses (cat (sub path 0 (fx+ 1 (s/last-index-of path "/"))) "probe"))))
+           (and (eq (car probe) 'ok) (progn (close-place! (cdr probe)) t)))))
+
+  ;; Opens a confined regular file for reading.
+  (def- open-confined ((ses CompatSession) (path str)) -> Res !ffi
+    (let ((r (resolve ses path)))
+      (if (eq (car r) 'err)
+        r
+        (let ((fd (open-regular (cdr r))))
+          (close-place! (cdr r))
+          (if (fx< fd 0) (bad "ERR_IO" (walk-msg)) (rt/ok-val fd))))))
+
+  ;; The file name of a place directly in the pinned session directory, otherwise "". Directories are compared by
+  ;; identity, since either may have been renamed.
+  (def- session-leaf ((ses CompatSession) (p Place)) -> str !ffi
+    (let ((own (if (fx< (compatsession-dir ses) 0) nil (file-info (compatsession-dir ses) "" 4096)))
+          (here (file-info (place-dir p) "" 4096)))
+      (if (and own here (= (fileinfo-ino own) (fileinfo-ino here)) (= (fileinfo-dev own) (fileinfo-dev here)))
+        (place-leaf p) "")))
+
+  ;; ---- Arrow IPC metadata ----
+  ;;
+  ;; Metadata is FlatBuffers. Every offset is checked before it's used. The readers signal a corrupt field with -1
+  ;; or nil and an absent one with 0. Parsers return ('ok . value) or ('err . status), where the status selects
+  ;; the reply in arrow-err.
+
+  ;; A FlatBuffers table: where its vtable starts, the vtable and table sizes, and where the table starts.
+  (struct FbTab (vt i64) (vlen i64) (olen i64) (pos i64))
+
+  ;; One parsed IPC message. rec is 0 for a readable record batch, otherwise a status. nodes and bufs are
+  ;; (offset . bytes) spans in text, or nil when corrupt, which only matters once the batch is read.
+  (struct ArrowMsg (kind i64) (head i64) (body i64) (rec i64) (rows i64) (nodes (? (pair i64 i64)))
+                   (bufs (? (pair i64 i64))) (body-at i64) (next i64) (text str))
+
+  ;; A failed parse.
+  (def- fault ((status i64)) -> Res (cons 'err status))
+
+  ;; Follows the offset stored at pos, or -1.
+  (def- fb-target ((m str) (pos i64)) -> i64
+    (if (or (fx< pos 0) (fx> (fx+ pos 4) (len m)))
+      -1
+      (let ((off (bytes-u32-at m pos))) (if (or (fx< off 4) (fx> off (fx- (len m) pos))) -1 (fx+ pos off)))))
+
+  ;; Checks the table at pos and its vtable, which must lie in the buffer without overlapping.
+  (def- fb-table ((m str) (pos i64)) -> (? FbTab)
+    (let ((n (len m)))
+      (if (or (fx<= pos 0) (fx> (fx+ pos 4) n))
+        nil
+        (let* ((u (bytes-u32-at m pos)) (back (if (fx>= u 2147483648) (fx- u 4294967296) u)) (vt (fx- pos back)))
+          (if (or (fx= back 0) (fx< vt 0) (fx> (fx+ vt 4) n))
+            nil
+            (let ((vlen (bytes-u16-at m vt)) (olen (bytes-u16-at m (fx+ vt 2))))
+              (if (or (fx< vlen 4) (fx= (fxand vlen 1) 1) (fx< olen 4) (fx> vlen (fx- n vt)) (fx> olen (fx- n pos))
+                      (if (fx< vt pos) (fx> vlen (fx- pos vt)) (fx> olen (fx- vt pos))))
+                nil
+                (make-fbtab vt vlen olen pos))))))))
+
+  ;; Position of field idx, which takes w bytes in the table. 0 when absent, -1 when corrupt.
+  (def- fb-field ((m str) (t1 FbTab) (idx i64) (w i64)) -> i64
+    (let ((vi (fx+ 4 (fx* 2 idx))))
+      (if (fx>= vi (fbtab-vlen t1))
+        0
+        (let ((off (bytes-u16-at m (fx+ (fbtab-vt t1) vi))))
+          (cond
+            ((fx= off 0) 0)
+            ((or (fx< off 4) (fx> (fx+ off w) (fbtab-olen t1))) -1)
+            (t (fx+ (fbtab-pos t1) off)))))))
+
+  ;; An unsigned scalar field, dflt when absent, or -1 when corrupt.
+  (def- fb-num ((m str) (t1 FbTab) (idx i64) (w i64) (dflt i64)) -> int
+    (let ((p (fb-field m t1 idx w)))
+      (cond
+        ((fx< p 0) -1)
+        ((fx= p 0) dflt)
+        ((fx= w 1) (byte m p))
+        ((fx= w 2) (bytes-u16-at m p))
+        ((fx= w 4) (bytes-u32-at m p))
+        (t (bytes-u64-at m p)))))
+
+  ;; Position of a referenced table. 0 when absent, -1 when corrupt.
+  (def- fb-ref ((m str) (t1 FbTab) (idx i64)) -> i64
+    (let ((p (fb-field m t1 idx 4))) (if (fx<= p 0) p (fb-target m p))))
+
+  ;; The (offset . bytes) span of a vector of w-byte elements, (0 . 0) when absent, or nil when corrupt. A 32-bit
+  ;; count times at most 24 bytes can't leave the fixnum range.
+  (def- fb-vec ((m str) (t1 FbTab) (idx i64) (w i64)) -> (? (pair i64 i64))
+    (let ((p (fb-ref m t1 idx)) (n (len m)))
+      (cond
+        ((fx= p 0) (cons 0 0))
+        ((or (fx< p 0) (fx> (fx+ p 4) n)) nil)
+        (t (let ((bytes (fx* (bytes-u32-at m p) w)))
+             (if (fx> bytes (fx- n (fx+ p 4))) nil (cons (fx+ p 4) bytes)))))))
+
+  ;; Replies to a failed Arrow operation. opening picks the wording for damage found while opening.
+  (def- arrow-err ((status i64) (opening bool)) -> Res
+    (case status
+      (2 (bad "ERR_ALLOC" "columnar reader allocation or 256 MiB memory limit"))
+      (3 (bad "ERR_IO" "cannot open or read columnar input"))
+      (4 (bad "ERR_IO" "columnar input changed size while open"))
+      (5 (bad "ERR_UNSUPPORTED" "unsupported columnar schema shape, byte order or column count"))
+      (6 (bad "ERR_UNSUPPORTED" "unsupported column type"))
+      (7 (bad "ERR_UNSUPPORTED" "unsupported Arrow IPC compression codec"))
+      (9 (bad "ERR_UNSUPPORTED" "null value in a projected scalar or list item"))
+      (10 (bad "ERR_UNSUPPORTED" "unsupported columnar file version"))
+      (11 (bad "ERR_UNSUPPORTED" "columnar row-group/RecordBatch count or total row limit exceeded"))
+      (12 (bad "ERR_UNSUPPORTED" "columnar metadata exceeds 64 MiB"))
+      (14 (bad "ERR_UNSUPPORTED" "Arrow RecordBatch exceeds 256 MiB or 8,388,608 rows"))
+      (16 (bad "ERR_UNSUPPORTED" "Arrow IPC dictionaries or variadic buffers are unsupported"))
+      (else (bad "ERR_INVALID_ARG" (if opening "invalid columnar file metadata"
+                                     "invalid column data, selected value or batch range")))))
+
+  ;; Fills the record batch half of a message. The checks run in the order that decides which error a client sees.
+  (def- arrow-record ((m str) (head FbTab) (msg ArrowMsg)) -> ArrowMsg
+    (let ((rows (fb-num m head 0 8 0)) (comp (fb-ref m head 3)) (variadic (fb-vec m head 4 8)))
+      (cond
+        ((or (< rows 0) (> rows 9223372036854775807) (fx< comp 0) (null variadic)) (arrowmsg-with-rec msg 1))
+        ((fx> comp 0) (arrowmsg-with-rec msg 7))
+        ((fx> (cdr variadic) 0) (arrowmsg-with-rec msg 16))
+        ((or (> rows 8388608) (fx> (arrowmsg-body msg) 268435456)) (arrowmsg-with-rec msg 14))
+        (t (make-arrowmsg 3 (arrowmsg-head msg) (arrowmsg-body msg) 0 (small rows) (fb-vec m head 1 16) (fb-vec m head 2 16)
+                          (arrowmsg-body-at msg) (arrowmsg-next msg) m)))))
+
+  ;; Parses a message whose body starts at file offset body-at. A kind other than a record batch keeps rec 16.
+  (def- arrow-message ((m str) (end i64) (body-at i64)) -> Res
+    (let* ((root (fb-table m (fb-target m 0))))
+      (if (null root)
+        (fault 1)
+        (let* ((version (fb-num m root 0 2 0)) (kind (fb-num m root 1 1 0)) (head (fb-ref m root 2))
+               (body (fb-num m root 3 8 0)) (tab (fb-table m head)))
+          (cond
+            ((or (< version 0) (<= kind 0) (null tab) (fx> body-at end) (< body 0) (> body (fx- end body-at))) (fault 1))
+            ((not (or (= version 3) (= version 4))) (fault 10))
+            (t (let* ((n (small body)) (msg (make-arrowmsg (small kind) head n 16 0 nil nil body-at (fx+ body-at n) m)))
+                 (rt/ok-val (if (= kind 3) (arrow-record m tab msg) msg)))))))))
+
+  ;; Reads n bytes at a file offset. A shortfall means the file changed, unless its size is still the same.
+  (def- file-bytes ((fd i64) (size i64) (off i64) (n i64)) -> Res !ffi
+    (if (or (fx< off 0) (fx< n 0) (fx> off size) (fx> n (fx- size off)))
+      (fault 1)
+      (let ((buf (alloc! (fx+ n 1))))
+        (if (= buf 0)
+          (fault 2)
+          (let* ((ok (bulk/pread-native-exact! fd buf off n))
+                 (r (if ok (rt/ok-val (ffi-read-str buf n)) (fault (if (fx= (pg/path-guard-fd-size fd) size) 3 4)))))
+            (ffi-free-buf buf (fx+ n 1))
+            r)))))
+
+  ;; Reads the message at pos. A zero length is an end marker and gives a message of kind 0.
+  (def- arrow-message-at ((fd i64) (size i64) (end i64) (pos i64)) -> Res !ffi
+    (if (or (fx> pos end) (fx< (fx- end pos) 4))
+      (fault 1)
+      (let ((r (file-bytes fd size pos (if (fx>= (fx- end pos) 8) 8 4))))
+        (if (eq (car r) 'err)
+          r
+          (let* (((p str) (cdr r)) (long (fx= (bytes-u32-at p 0) 4294967295)))
+            (if (and long (fx< (len p) 8))
+              (fault 1)
+              (let* ((n (bytes-u32-at p (if long 4 0))) (start (fx+ pos (if long 8 4))))
+                (cond
+                  ((fx= n 0) (rt/ok-val (make-arrowmsg 0 0 0 16 0 nil nil start start "")))
+                  ((fx> n (fx- end start)) (fault 1))
+                  ((fx> n 67108864) (fault 12))
+                  (t (let ((m (file-bytes fd size start n)))
+                       (if (eq (car m) 'err) m (arrow-message (cdr m) end (fx+ start n)))))))))))))
+
+  ;; Classifies a leaf type. Only signed 32 and 64-bit integers, f32, f64 and byte strings can be projected. The
+  ;; others are listed as unsupported, but their widths still matter for checking the buffers around them.
+  (def- arrow-leaf ((m str) (tid int) (tab FbTab) (c ArrowCol)) -> Res
+    (let ((a (small (fb-num m tab 0 (if (or (= tid 2) (= tid 15)) 4 2) (if (or (= tid 8) (= tid 9)) 1 0)))))
+      (case tid
+        (1 (rt/ok-val (arrowcol-with-null c t)))
+        (2 (let ((signed (fb-num m tab 1 1 0)))
+             (if (or (< signed 0) (> signed 1) (not (or (= a 8) (= a 16) (= a 32) (= a 64))))
+               (fault 1)
+               (rt/ok-val (arrowcol-with-bits
+                            (arrowcol-with-ty c (if (and (= signed 1) (>= a 32)) (if (= a 32) 1 2) 0)) a)))))
+        (3 (if (or (< a 0) (> a 2)) (fault 1)
+             (rt/ok-val (arrowcol-with-bits (arrowcol-with-ty c (if (fx= a 0) 0 (fx+ a 2))) (fxshl 16 a)))))
+        ((4 5) (rt/ok-val (arrowcol-with-depth (arrowcol-with-ty c 5) 4)))
+        ((19 20) (rt/ok-val (arrowcol-with-depth (arrowcol-with-ty c 5) 8)))
+        (6 (rt/ok-val (arrowcol-with-bits c 1)))
+        (7 (let ((w (small (fb-num m tab 2 4 128))))
+             (if (or (= w 32) (= w 64) (= w 128) (= w 256)) (rt/ok-val (arrowcol-with-bits c w)) (fault 1))))
+        (8 (if (or (< a 0) (> a 1)) (fault 1) (rt/ok-val (arrowcol-with-bits c (if (= a 0) 32 64)))))
+        (9 (let ((b (small (fb-num m tab 1 4 32))))
+             (if (or (< a 0) (> a 3) (not (= b (if (< a 2) 32 64)))) (fault 1) (rt/ok-val (arrowcol-with-bits c b)))))
+        (10 (rt/ok-val (arrowcol-with-bits c 64)))
+        (11 (if (or (< a 0) (> a 2)) (fault 1) (rt/ok-val (arrowcol-with-bits c (fxshl 32 a)))))
+        (15 (if (or (< a 0) (> a 2147483647)) (fault 1) (rt/ok-val (arrowcol-with-bits c (fx* a 8)))))
+        (18 (if (or (< a 0) (> a 3)) (fault 1) (rt/ok-val (arrowcol-with-bits c 64))))
+        (else (fault 6)))))
+
+  ;; Parses a field, following one level of list. c is nil for a top-level field and the list column for its item,
+  ;; whose own name is ignored and may be empty.
+  (def- arrow-field ((m str) (tab (? FbTab)) (c (? ArrowCol))) -> Res
+    (if (null tab)
+      (fault 1)
+      (let* ((name (fb-vec m tab 0 1)) (nullable (fb-num m tab 1 1 0)) (tid (fb-num m tab 2 1 0))
+             (type (fb-table m (fb-ref m tab 3))) (dict (fb-ref m tab 4)) (kids (fb-vec m tab 5 4)))
+        (cond
+          ((or (null name) (fx> (cdr name) 128) (and (null c) (fx= (cdr name) 0))
+               (fx>= (bytes-find-byte-in m (car name) (fx+ (car name) (cdr name)) 0) 0)
+               (< nullable 0) (> nullable 1) (< tid 0) (null type) (fx< dict 0) (null kids))
+           (fault 1))
+          ((fx> dict 0) (fault 16))
+          (t (let ((col (if (null c)
+                          (make-arrowcol (sub m (car name) (fx+ (car name) (cdr name))) 0 0 0 nil 0)
+                          c)))
+               (cond
+                 ((or (= tid 12) (= tid 21))
+                  (if (or c (not (fx= (cdr kids) 4)))
+                    (fault 5)
+                    (arrow-field m (fb-table m (fb-target m (car kids))) (arrowcol-with-lw col (if (= tid 12) 4 8)))))
+                 ((fx> (cdr kids) 0) (fault 5))
+                 (t (arrow-leaf m tid type col)))))))))
+
+  ;; Parses every field, refusing repeated names because projections and clients key on them.
+  (def- arrow-fields ((m str) (off i64) (i i64) (n i64) (names (map str bool)) (acc (map i64 ArrowCol))) -> Res
+    (if (fx= i n)
+      (rt/ok-val acc)
+      (let ((r (arrow-field m (fb-table m (fb-target m (fx+ off (fx* i 4)))) nil)))
+        (if (eq (car r) 'err)
+          r
+          (let (((c ArrowCol) (cdr r)))
+            (if (map-has names (arrowcol-name c))
+              (arrow-dup-field m off (fx+ i 1) n)
+              (arrow-fields m off (fx+ i 1) n (map-put names (arrowcol-name c) t) (map-put acc i c))))))))
+
+  ;; A repeated name is only reported once the remaining fields parse, so a type error still wins.
+  (def- arrow-dup-field ((m str) (off i64) (i i64) (n i64)) -> Res
+    (if (fx= i n)
+      (fault 1)
+      (let ((r (arrow-field m (fb-table m (fb-target m (fx+ off (fx* i 4)))) nil)))
+        (if (eq (car r) 'err) r (arrow-dup-field m off (fx+ i 1) n)))))
+
+  ;; Parses a schema table into its columns. Only little-endian files with at most 64 columns are read.
+  (def- arrow-schema ((m str) (pos i64)) -> Res
+    (let ((tab (fb-table m pos)))
+      (if (null tab)
+        (fault 1)
+        (let ((endian (fb-num m tab 0 2 0)) (fields (fb-vec m tab 1 4)))
+          (cond
+            ((or (< endian 0) (null fields)) (fault 1))
+            ((or (> endian 0) (fx> (cdr fields) 256)) (fault 5))
+            (t (arrow-fields m (car fields) 0 (fx/ (cdr fields) 4) (map) (map))))))))
+
+  ;; ---- Opening Arrow files ----
+
+  ;; Adds the batch of a checked message. Row totals stay below 2^39, given 65,536 batches of 8,388,608 rows.
+  (def- arrow-add-group ((f ArrowFile) (msg ArrowMsg) (off i64)) -> ArrowFile
+    (let ((n (arrowfile-ngroups f)) (rows (arrowfile-rows f)))
+      (arrowfile-with-rows
+        (arrowfile-with-ngroups
+          (arrowfile-with-groups f (map-put (arrowfile-groups f) n (make-arrowgroup rows (arrowmsg-rows msg) off)))
+          (fx+ n 1))
+        (fx+ rows (arrowmsg-rows msg)))))
+
+  ;; Indexes the batches of a stream, which follow each other until an end marker or the end of the file.
+  (def- arrow-scan-stream ((f ArrowFile) (pos i64)) -> Res !ffi
+    (if (fx>= pos (arrowfile-size f))
+      (rt/ok-val f)
+      (let ((r (arrow-message-at (arrowfile-fd f) (arrowfile-size f) (arrowfile-end f) pos)))
+        (if (eq (car r) 'err)
+          r
+          (let (((msg ArrowMsg) (cdr r)))
+            (cond
+              ((fx= (arrowmsg-kind msg) 0)
+               (if (fx= (arrowmsg-next msg) (arrowfile-size f)) (rt/ok-val f) (fault 1)))
+              ((fx> (arrowmsg-rec msg) 0) (fault (arrowmsg-rec msg)))
+              ((fx>= (arrowfile-ngroups f) 65536) (fault 11))
+              (t (arrow-scan-stream (arrow-add-group f msg pos) (arrowmsg-next msg)))))))))
+
+  ;; Indexes the batches a footer lists. Blocks must ascend without overlap and agree with their messages.
+  (def- arrow-scan-blocks ((f ArrowFile) (m str) (at i64) (stop i64) (last i64)) -> Res !ffi
+    (if (fx>= at stop)
+      (rt/ok-val f)
+      (let ((pos (small (bytes-u64-at m at))))
+        (if (or (fx< pos last) (fx> pos (arrowfile-end f)))
+          (fault 1)
+          (let ((r (arrow-message-at (arrowfile-fd f) (arrowfile-size f) (arrowfile-end f) pos)))
+            (if (eq (car r) 'err)
+              r
+              (let (((msg ArrowMsg) (cdr r)))
+                (cond
+                  ((or (fx= (arrowmsg-kind msg) 0) (not (= (bytes-u32-at m (fx+ at 8)) (- (arrowmsg-body-at msg) pos)))
+                       (not (= (bytes-u64-at m (fx+ at 16)) (arrowmsg-body msg))))
+                   (fault 1))
+                  ((fx> (arrowmsg-rec msg) 0) (fault (arrowmsg-rec msg)))
+                  (t (arrow-scan-blocks (arrow-add-group f msg pos) m (fx+ at 24) stop (arrowmsg-next msg)))))))))))
+
+  ;; Opens the file format from its footer at end, where tail is the footer length.
+  (def- arrow-open-footer ((fd i64) (size i64) (end i64) (tail i64)) -> Res !ffi
+    (let ((r (file-bytes fd size end tail)))
+      (if (eq (car r) 'err)
+        r
+        (let* (((m str) (cdr r)) (root (fb-table m (fb-target m 0))))
+          (if (null root)
+            (fault 1)
+            (let ((version (fb-num m root 0 2 0)) (schema (fb-ref m root 1))
+                  (dicts (fb-vec m root 2 24)) (blocks (fb-vec m root 3 24)))
+              (cond
+                ((or (< version 0) (null (fb-table m schema)) (null dicts) (null blocks)) (fault 1))
+                ((not (or (= version 3) (= version 4))) (fault 10))
+                ((fx> (cdr dicts) 0) (fault 16))
+                ((fx> (cdr blocks) 1572864) (fault 11))
+                (t (let ((cols (arrow-schema m schema)))
+                     (if (eq (car cols) 'err)
+                       cols
+                       (arrow-scan-blocks
+                         (make-arrowfile fd size end (cdr cols) (len (cdr cols)) (map) 0 0 tail -1 0 0 (map))
+                         m (car blocks) (fx+ (car blocks) (cdr blocks)) 8)))))))))))
+
+  ;; Opens the stream format, whose first message is the schema.
+  (def- arrow-open-stream ((fd i64) (size i64)) -> Res !ffi
+    (let ((r (arrow-message-at fd size size 0)))
+      (if (eq (car r) 'err)
+        r
+        (let (((msg ArrowMsg) (cdr r)))
+          (if (not (and (fx= (arrowmsg-kind msg) 1) (fx= (arrowmsg-body msg) 0)))
+            (fault 1)
+            (let ((cols (arrow-schema (arrowmsg-text msg) (arrowmsg-head msg))))
+              (if (eq (car cols) 'err)
+                cols
+                (arrow-scan-stream
+                  (make-arrowfile fd size size (cdr cols) (len (cdr cols)) (map) 0 0 (len (arrowmsg-text msg)) -1 0 0 (map))
+                  (arrowmsg-next msg)))))))))
+
+  ;; Tells the two formats apart by their magic and checks a file's framing at both ends.
+  (def- arrow-open-fd ((fd i64)) -> Res !ffi
+    (let* ((size (pg/path-guard-fd-size fd)) (head (if (fx< size 6) (fault 1) (file-bytes fd size 0 6))))
+      (cond
+        ((eq (car head) 'err) head)
+        ((not (equal (cdr head) "ARROW1")) (arrow-open-stream fd size))
+        ((fx< size 18) (fault 1))
+        (t (let ((r (file-bytes fd size (fx- size 10) 10)))
+             (if (eq (car r) 'err)
+               r
+               (let ((n (bytes-u32-at (cdr r) 0)))
+                 (cond
+                   ((or (not (string-eq-at (cdr r) 4 "ARROW1")) (fx= n 0) (fx> n (fx- size 18))) (fault 1))
+                   ((fx> n 67108864) (fault 12))
+                   (t (arrow-open-footer fd size (fx- (fx- size 10) n) n))))))))))
+
+  ;; Decodes a hex path token, or "" when it is odd, isn't hex, holds a NUL or is too long.
+  (def- hex-path ((x str)) -> str
+    (let ((p (if (and (fx> (len x) 0) (fx= (fxand (len x) 1) 0) (fx< (len x) 8192)) (s/hex-to-bytes x) nil)))
+      (if (or (null p) (fx>= (bytes-find-byte p 0 0) 0)) "" p)))
+
+  ;; The reply for malformed Arrow arguments.
+  (def- arrow-usage () -> Res (bad "ERR_INVALID_ARG" "invalid columnar command or projection"))
+
+  ;; ARROW_OPEN. At most eight files may be open, and the path is checked before that limit.
+  (def- arrow-open! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let ((path (if (fx= (length args) 1) (hex-path (car args)) "")))
+      (if (equal path "")
+        (arrow-usage)
+        (let ((ref (resolve ses path)))
+          (cond
+            ((eq (car ref) 'err) (if (leaf-fault? ses path ref) (arrow-err 3 t) ref))
+            ((fx>= (len (compatsession-arrows ses)) 8)
+             (close-place! (cdr ref))
+             (bad "ERR_ALLOC" "too many open columnar readers"))
+            (t (let ((fd (open-regular (cdr ref))))
+                 (close-place! (cdr ref))
+                 (if (fx< fd 0)
+                   (arrow-err 3 t)
+                   (let ((f (arrow-open-fd fd)) (id (fx+ (compatsession-last-arrow ses) 1)))
+                     (if (eq (car f) 'err)
+                       (progn (cio-close fd) (arrow-err (cdr f) t))
+                       (progn
+                         (save! st (compatsession-with-last-arrow
+                                     (compatsession-with-arrows ses (map-put (compatsession-arrows ses) id (cdr f))) id))
+                         (rt/ok-val (str id)))))))))))))
+
+  ;; Name of a column type in schema replies.
+  (def- arrow-type-name ((ty i64)) -> str
+    (case ty (1 "i32") (2 "i64") (3 "f32") (4 "f64") (5 "bytes") (else "unsupported")))
+
+  ;; Column entries of a schema reply. Names are hex encoded so that they stay single tokens.
+  (def- arrow-schema-words ((f ArrowFile) (i i64) (acc (list str))) -> str
+    (if (fx= i (arrowfile-ncols f))
+      (string-join (reverse acc) " ")
+      (let ((c (map-get (arrowfile-cols f) i)))
+        (arrow-schema-words f (fx+ i 1)
+          (cons (cat (s/bytes-to-hex (arrowcol-name c)) " " (arrow-type-name (arrowcol-ty c))
+                     (if (fx= (arrowcol-lw c) 0) " 0" " 1")) acc)))))
+
+  ;; Releases the loaded batch and the descriptor.
+  (def- arrow-drop! ((f ArrowFile)) -> i64 !ffi
+    (release! (arrowfile-body f) (fx+ 1 (arrowfile-bbytes f)))
+    (cio-close (arrowfile-fd f)))
+
+  ;; ---- Reading Arrow batches ----
+
+  ;; Walk over a batch's field nodes and buffers. end is where the previous nonempty buffer stopped.
+  (struct ArrowWalk (node i64) (nodes i64) (buf i64) (bufs i64) (end i64))
+
+  ;; Pops one buffer as (walk . (offset . bytes)), or nil. Buffers must lie in the body, in order, without overlap.
+  (def- walk-buf ((m str) (n i64) (w ArrowWalk)) -> (? (pair ArrowWalk (pair i64 i64)))
+    (let ((p (arrowwalk-buf w)))
+      (if (fx< (fx- (arrowwalk-bufs w) p) 16)
+        nil
+        (let ((off (small (bytes-u64-at m p))) (bytes (small (bytes-u64-at m (fx+ p 8)))))
+          (if (or (fx< off 0) (fx< bytes 0) (fx> off n) (fx> bytes (fx- n off)) (and (fx> bytes 0) (fx< off (arrowwalk-end w))))
+            nil
+            (cons (make-arrowwalk (arrowwalk-node w) (arrowwalk-nodes w) (fx+ p 16) (arrowwalk-bufs w)
+                                  (if (fx> bytes 0) (fx+ off bytes) (arrowwalk-end w)))
+                  (cons off bytes)))))))
+
+  ;; Pops one node as (walk . (length . nulls)), or nil when it is missing or claims impossible counts.
+  (def- walk-node ((m str) (w ArrowWalk)) -> (? (pair ArrowWalk (pair i64 i64)))
+    (let ((p (arrowwalk-node w)))
+      (if (fx< (fx- (arrowwalk-nodes w) p) 16)
+        nil
+        (let ((n (small (bytes-u64-at m p))) (nulls (small (bytes-u64-at m (fx+ p 8)))))
+          (if (or (fx< n 0) (fx< nulls 0) (fx> n 8388608) (fx> nulls n)) nil
+            (cons (arrowwalk-with-node w (fx+ p 16)) (cons n nulls)))))))
+
+  ;; One list or string offset of width 4 or 8, or -1 when it isn't a fixnum.
+  (def- offset-at ((p i64) (i i64) (w i64)) -> i64 !ffi
+    (if (fx= w 4) (ffi-read-u32 p (fx* i 4)) (small (ffi-read-u64 p (fx* i 8)))))
+
+  ;; Checks that offsets i to n never fall and never pass top.
+  (def- offsets-rise? ((p i64) (i i64) (n i64) (w i64) (last i64) (top i64)) -> bool !ffi
+    (if (fx> i n)
+      t
+      (let ((x (offset-at p i w))) (and (fx>= x last) (fx<= x top) (offsets-rise? p (fx+ i 1) n w x top)))))
+
+  ;; Checks an offsets buffer for n items. A writer may leave it empty when there are none.
+  (def- offsets-ok? ((p i64) (bytes i64) (n i64) (w i64) (top i64)) -> bool !ffi
+    (or (and (fx= n 0) (fx= bytes 0))
+        (and (fx<= (fx* (fx+ n 1) w) bytes) (offsets-rise? p 0 n w 0 top))))
+
+  ;; Counts nulls in a validity bitmap. The result is 2 * count, plus 1 if one of them hides a value, which for a
+  ;; list means a null row with items. offs is 0 for anything but a list.
+  (def- count-nulls ((bits i64) (offs i64) (w i64) (i i64) (n i64) (count i64) (hides i64)) -> i64 !ffi
+    (cond
+      ((fx= i n) (fx+ (fx* 2 count) hides))
+      ((fx= (fxand (ffi-read-u8 bits (fxshr i 3)) (fxshl 1 (fxand i 7))) 0)
+       (count-nulls bits offs w (fx+ i 1) n (fx+ count 1)
+                    (if (or (= offs 0) (not (fx= (offset-at offs i w) (offset-at offs (fx+ i 1) w)))) 1 hides)))
+      (t (count-nulls bits offs w (fx+ i 1) n count hides))))
+
+  ;; Checks a validity buffer against the node's null count. -1 is invalid, 1 hides a value, 0 is fine.
+  (def- validity ((base i64) (buf (pair i64 i64)) (offs i64) (w i64) (n i64) (nulls i64)) -> i64 !ffi
+    (cond
+      ((fx= (cdr buf) 0) (if (fx= nulls 0) 0 -1))
+      ((fx< (cdr buf) (fxshr (fx+ n 7) 3)) -1)
+      (t (let ((r (count-nulls (fx+ base (car buf)) offs w 0 n 0 0)))
+           (if (fx= (fxshr r 1) nulls) (fxand r 1) -1)))))
+
+  ;; Checks the values of a column with n items and builds its view as (walk . view), or nil. lists is the
+  ;; (offset . bytes) of its list offsets, and hides carries a null list with items. A fixed value has at most
+  ;; 2^34 bits and there are at most 2^23, so the product fits.
+  (def- arrow-values ((m str) (base i64) (size i64) (w0 ArrowWalk) (c ArrowCol) (n i64) (nulls i64)
+                      (lists (pair i64 i64)) (hides bool)) -> (? (pair ArrowWalk ArrowView)) !ffi
+    (let* ((bytes? (fx= (arrowcol-ty c) 5))
+           (v (walk-buf m size w0))
+           (o
+             (cond
+               ((null v) nil)
+               (bytes? (walk-buf m size (car v)))
+               (t (cons (car v) (cons 0 0)))))
+           (d (if (null o) nil (walk-buf m size (car o)))))
+      (if (or (null v) (null o) (null d))
+        nil
+        (let ((strs (cdr o)) (data (cdr d)) (state (validity base (cdr v) 0 0 n nulls)))
+          (if (or (fx< state 0)
+                  (if bytes?
+                    (not (offsets-ok? (fx+ base (car strs)) (cdr strs) n (arrowcol-depth c) (cdr data)))
+                    (fx> (fxshr (fx+ (fx* n (arrowcol-bits c)) 7) 3) (cdr data))))
+            nil
+            (cons (car d) (make-arrowview (car data) (cdr data) (car strs) (cdr strs) (car lists) (cdr lists) n
+                                          (or hides (fx= state 1)))))))))
+
+  ;; Checks one column of a batch with rows rows. A null column has a node but no buffers, and no usable view.
+  (def- arrow-column ((m str) (base i64) (size i64) (w0 ArrowWalk) (c ArrowCol) (rows i64))
+    -> (? (pair ArrowWalk ArrowView)) !ffi
+    (let* ((list? (fx> (arrowcol-lw c) 0))
+           (outer (if list? (walk-node m w0) (cons w0 (cons rows 0))))
+           (v
+             (cond
+               ((null outer) nil)
+               (list? (walk-buf m size (car outer)))
+               (t (cons (car outer) (cons 0 0)))))
+           (o
+             (cond
+               ((null v) nil)
+               (list? (walk-buf m size (car v)))
+               (t v)))
+           (node (if (null o) nil (walk-node m (car o)))))
+      (if (or (null outer) (null v) (null o) (null node) (not (fx= (car (cdr outer)) rows)))
+        nil
+        (let* ((n (car (cdr node))) (nulls (cdr (cdr node))) (lists (cdr o)) (w (arrowcol-lw c))
+               (offs (fx+ base (car lists)))
+               (state (cond
+                        ((not list?) (if (fx= n rows) 0 -1))
+                        ((not (offsets-ok? offs (cdr lists) rows w n)) -1)
+                        (t (validity base (cdr v) offs w rows (cdr (cdr outer)))))))
+          (cond
+            ((fx< state 0) nil)
+            ((not (arrowcol-null c)) (arrow-values m base size (car node) c n nulls lists (fx= state 1)))
+            ((fx= nulls n) (cons (car node) (make-arrowview 0 0 0 0 0 0 0 nil)))
+            (t nil))))))
+
+  ;; Checks every column, then that no node or buffer is left over. Returns the views, or nil.
+  (def- arrow-columns ((f ArrowFile) (m str) (base i64) (size i64) (w ArrowWalk) (rows i64) (i i64)
+                       (acc (map i64 ArrowView))) -> (? (map i64 ArrowView)) !ffi
+    (if (fx= i (arrowfile-ncols f))
+      (if (and (fx= (arrowwalk-node w) (arrowwalk-nodes w)) (fx= (arrowwalk-buf w) (arrowwalk-bufs w))) acc nil)
+      (let ((r (arrow-column m base size w (map-get (arrowfile-cols f) i) rows)))
+        (if (null r) nil (arrow-columns f m base size (car r) rows (fx+ i 1) (map-put acc i (cdr r)))))))
+
+  ;; Loads batch g and returns the file holding it. Metadata, message and body share a 256 MiB budget. The caller
+  ;; has already released the previous batch.
+  (def- arrow-load! ((f ArrowFile) (g i64)) -> Res !ffi
+    (let* ((grp (map-get (arrowfile-groups f) g))
+           (r (arrow-message-at (arrowfile-fd f) (arrowfile-size f) (arrowfile-end f) (arrowgroup-off grp))))
+      (if (eq (car r) 'err)
+        r
+        (let* (((msg ArrowMsg) (cdr r)) (m (arrowmsg-text msg)) (n (arrowmsg-body msg))
+               (nodes (arrowmsg-nodes msg)) (bufs (arrowmsg-bufs msg)))
+          (cond
+            ((fx= (arrowmsg-kind msg) 0) (fault 1))
+            ((fx> (arrowmsg-rec msg) 0) (fault (arrowmsg-rec msg)))
+            ((or (not (fx= (arrowmsg-rows msg) (arrowgroup-rows grp))) (null nodes) (null bufs)) (fault 1))
+            ((fx> (fx+ (arrowfile-meta f) (fx+ (len m) n)) 268435456) (fault 2))
+            (t (let ((base (alloc! (fx+ n 1))))
+                 (cond
+                   ((= base 0) (fault 2))
+                   ((not (bulk/pread-native-exact! (arrowfile-fd f) base (arrowmsg-body-at msg) n))
+                    (ffi-free-buf base (fx+ n 1))
+                    (fault (if (fx= (pg/path-guard-fd-size (arrowfile-fd f)) (arrowfile-size f)) 3 4)))
+                   (t (let ((views (arrow-columns f m base n
+                                     (make-arrowwalk (car nodes) (fx+ (car nodes) (cdr nodes))
+                                                     (car bufs) (fx+ (car bufs) (cdr bufs)) 0)
+                                     (arrowgroup-rows grp) 0 (map))))
+                        (if (null views)
+                          (progn (ffi-free-buf base (fx+ n 1)) (fault 1))
+                          (rt/ok-val
+                            (arrowfile-with-views
+                              (arrowfile-with-bbytes (arrowfile-with-body (arrowfile-with-loaded f g) base) n) views)))))))))))))
+
+  ;; ---- Arrow projections ----
+
+  ;; One projection. mode is 0 raw, 1 dense, 2 prep, 3 ids, 4 mod or 5 hash; alg is 0 murmur32, 1 murmur128 or
+  ;; 2 xxh64. params are prep's fill, lo, hi, log, normalize, center, scale and epsilon.
+  (struct ArrowProj (col i64) (mode i64) (alg i64) (seed int) (buckets int) (params (list f64)))
+
+  ;; Decodes eight f64 bit patterns, or nil if one is malformed, infinite or NaN.
+  (def- prep-params ((xs (list str)) (acc (list f64))) -> (? (list f64))
+    (if (null xs)
+      (reverse acc)
+      (let ((bits (u64-of (car xs))))
+        (if (or (< bits 0) (>= (u64-and bits 9223372036854775807) 9218868437227405312))
+          nil
+          (prep-params (cdr xs) (cons (bits->f64 bits) acc))))))
+
+  ;; Whether prep parameters make sense: lo <= hi, log is 0 or 1, normalize is 0, 1 or 2, epsilon is positive and
+  ;; the scale it selects is a nonnegative finite number.
+  (def- prep-ok? ((a (list f64))) -> bool
+    (let* ((norm (nth 4 a)) (scale (if (f64= norm 2.0) (f64- (nth 6 a) (nth 5 a)) (nth 6 a))))
+      (and (not (f64> (nth 1 a) (nth 2 a))) (or (f64= (nth 3 a) 0.0) (f64= (nth 3 a) 1.0)) (f64> (nth 7 a) 0.0)
+           (or (f64= norm 0.0)
+               (and (or (f64= norm 1.0) (f64= norm 2.0)) (not (f64< scale 0.0)) (f64= (f64- scale scale) 0.0))))))
+
+  ;; Parses a projection against the schema: ('ok . ArrowProj) or ('err . status). Status 6 names a column whose
+  ;; type can't be read at all. Anything else is a usage error.
+  (def- arrow-projection ((f ArrowFile) (tok str)) -> Res
+    (let* ((xs (s/split-char tok 44)) (n (length xs)) (col (small (u64-of (car xs)))))
+      (if (or (fx< n 2) (fx< col 0) (fx>= col (arrowfile-ncols f)))
+        (fault 1)
+        (let* ((c (map-get (arrowfile-cols f) col)) (ty (arrowcol-ty c)) (mode (nth 1 xs))
+               (int? (or (fx= ty 1) (fx= ty 2))) (scalar? (and (fx= (arrowcol-lw c) 0) (not (fx= ty 5))))
+               (alg (cond ((equal mode "murmur32") 0) ((equal mode "murmur128") 1) ((equal mode "xxh64") 2) (t -1)))
+               (plain (lambda ((k i64)) -> Res (rt/ok-val (make-arrowproj col k 0 0 0 nil)))))
+          (cond
+            ((fx= ty 0) (fault 6))
+            ((equal mode "raw") (if (and (fx= n 2) scalar?) (plain 0) (fault 1)))
+            ((equal mode "dense") (if (and (fx= n 2) scalar?) (plain 1) (fault 1)))
+            ((equal mode "ids") (if (and (fx= n 2) int?) (plain 3) (fault 1)))
+            ((equal mode "prep")
+             (let ((a (if (and (fx= n 10) scalar?) (prep-params (cdr (cdr xs)) nil) nil)))
+               (if (or (null a) (not (prep-ok? a))) (fault 1) (rt/ok-val (make-arrowproj col 2 0 0 0 a)))))
+            ((equal mode "mod")
+             (let ((b (if (and (fx= n 3) int?) (u64-of (nth 2 xs)) 0)))
+               (if (or (<= b 0) (> b 9223372036854775807)) (fault 1) (rt/ok-val (make-arrowproj col 4 0 0 b nil)))))
+            ((or (fx< alg 0) (not (fx= n 4)) (not (or int? (fx= ty 5)))) (fault 1))
+            (t (let ((seed (u64-of (nth 2 xs))) (b (u64-of (nth 3 xs))))
+                 (if (or (< seed 0) (and (fx< alg 2) (> seed 4294967295)) (<= b 0) (> b 9223372036854775807))
+                   (fault 1)
+                   (rt/ok-val (make-arrowproj col 5 alg seed b nil))))))))))
+
+  ;; Parses the projections in order; the first bad one decides the error.
+  (def- arrow-projections ((f ArrowFile) (toks (list str)) (acc (list ArrowProj))) -> Res
+    (if (null toks)
+      (rt/ok-val (reverse acc))
+      (let ((r (arrow-projection f (car toks))))
+        (if (eq (car r) 'err) r (arrow-projections f (cdr toks) (cons (cdr r) acc))))))
+
+  ;; Tensors made for one reply, newest first, and their total size. A failed batch frees them all.
+  (struct ArrowOuts (handles (list i64)) (bytes i64))
+
+  ;; Allocates an n-element output within the 256 MiB reply budget: (outs . slot), or status 2.
+  (def- out-tensor! ((st rt/RtState) (outs ArrowOuts) (dt i64) (n i64)) -> Res !ffi
+    (let ((w (rt/dtype-size dt)))
+      (if (fx> n (fx/ (fx- 268435456 (arrowouts-bytes outs)) w))
+        (fault 2)
+        (let ((r (rt/rt-tensor-alloc! st dt (list n) nil)))
+          (if (eq (car r) 'err)
+            (fault 2)
+            (rt/ok-val (cons (make-arrowouts (cons (rt/tensorslot-handle (cdr r)) (arrowouts-handles outs))
+                                             (fx+ (arrowouts-bytes outs) (fx* n w)))
+                             (cdr r))))))))
+
+  ;; Frees tensors, ignoring handles that are already gone.
+  (def- free-all! ((st rt/RtState) (hs (list i64))) -> i64 !ffi
+    (if (null hs) 0 (progn (rt/rt-tensor-free! st (car hs)) (free-all! st (cdr hs)))))
+
+  ;; A numeric cell as f64, which is exact except for the largest i64 values.
+  (def- cell-f64 ((p i64) (ty i64) (i i64)) -> f64 !ffi
+    (case ty
+      (1 (f64 (ffi-read-i32 p (fx* i 4))))
+      (2 (f64 (ffi-read-i64 p (fx* i 8))))
+      (3 (ffi-read-f32 p (fx* i 4)))
+      (else (ffi-read-f64 p (fx* i 8)))))
+
+  ;; Whether a finite value fits an f32 without becoming infinite.
+  (def- f32-range? ((x f64)) -> bool
+    (and (f64= (f64- x x) 0.0) (not (f64> x 3.4028234663852886e38)) (not (f64< x -3.4028234663852886e38))))
+
+  ;; Stores rows i to n as f32, stride bytes apart. f32 keeps its bits, i64 rounds once, and an f64 beyond the f32
+  ;; range fails.
+  (def- emit-dense! ((p i64) (ty i64) (i i64) (n i64) (out i64) (stride i64)) -> bool !ffi
+    (cond
+      ((fx= i n) t)
+      ((fx= ty 3) (ffi-copy-at out 0 p (fx* i 4) 4) (emit-dense! p ty (fx+ i 1) n (fx+ out stride) stride))
+      ((fx= ty 4)
+       (let ((x (ffi-read-f64 p (fx* i 8))))
+         (and (or (f32-range? x) (not (f64= (f64- x x) 0.0)))
+              (progn (ffi-write-f32 out 0 x) (emit-dense! p ty (fx+ i 1) n (fx+ out stride) stride)))))
+      (t (ffi-write-f32 out 0 (if (fx= ty 1) (ffi-read-i32 p (fx* i 4)) (ffi-read-i64 p (fx* i 8))))
+         (emit-dense! p ty (fx+ i 1) n (fx+ out stride) stride))))
+
+  ;; Fills, clamps, logs and normalizes rows i to n. a holds fill, lo, hi, log, normalize and center, and denom is
+  ;; the scale floored at epsilon.
+  (def- emit-prep! ((p i64) (ty i64) (i i64) (n i64) (out i64) (stride i64) (a (list f64)) (denom f64)) -> bool !ffi
+    (if (fx= i n)
+      t
+      (let* ((x0 (cell-f64 p ty i)) (x1 (if (f64= (f64- x0 x0) 0.0) x0 (nth 0 a)))
+             (x2 (if (f64< x1 (nth 1 a)) (nth 1 a) x1)) (x3 (if (f64> x2 (nth 2 a)) (nth 2 a) x2))
+             (x4 (if (f64= (nth 3 a) 0.0) x3 (cio-log1p (if (f64> x3 0.0) x3 0.0))))
+             (x5 (if (f64= (nth 4 a) 0.0) x4 (f64/ (f64- x4 (nth 5 a)) denom))))
+        (and (f32-range? x5)
+             (progn (ffi-write-f32 out 0 x5) (emit-prep! p ty (fx+ i 1) n (fx+ out stride) stride a denom))))))
+
+  ;; ---- Feature hashing ----
+
+  ;; Low 32 bits. Fixnum products wrap, but their low half is still right.
+  (def- lo32 ((x i64)) -> i64 (fxand x 4294967295))
+  ;; Rotates a 32-bit value left.
+  (def- rol32 ((x i64) (n i64)) -> i64 (lo32 (fxor (fxshl x n) (fxshr x (fx- 32 n)))))
+  ;; Scrambles one block of MurmurHash3 x86_32.
+  (def- mm32-key ((k i64)) -> i64 (lo32 (fx* (rol32 (lo32 (fx* k 3432918353)) 15) 461845907)))
+  ;; Final mix of MurmurHash3 x86_32.
+  (def- mm32-end ((h0 i64)) -> i64
+    (let* ((h1 (lo32 (fx* (fxxor h0 (fxshr h0 16)) 2246822507))) (h2 (lo32 (fx* (fxxor h1 (fxshr h1 13)) 3266489909))))
+      (fxxor h2 (fxshr h2 16))))
+
+  ;; Little-endian value of k trailing bytes, at most eight.
+  (def- tail-word ((p i64) (off i64) (k i64) (acc int)) -> int !ffi
+    (if (fx<= k 0) acc
+      (tail-word p off (fx- k 1) (u64-or (u64-shl acc 8) (ffi-read-u8 p (fx+ off (fx- k 1)))))))
+
+  ;; MurmurHash3 x86_32 from byte i on.
+  (def- murmur32 ((p i64) (i i64) (n i64) (h i64)) -> i64 !ffi
+    (if (fx>= (fx- n i) 4)
+      (murmur32 p (fx+ i 4) n (lo32 (fx+ (fx* (rol32 (fxxor h (mm32-key (ffi-read-u32 p i))) 13) 5) 3864292196)))
+      (mm32-end (fxxor (fxxor h (mm32-key (small (tail-word p i (fx- n i) 0)))) (lo32 n)))))
+
+  ;; Final 64-bit mix of MurmurHash3 x64_128.
+  (def- mm64-end ((h0 int)) -> int
+    (let* ((h1 (u64* (u64-xor h0 (u64-shr h0 33)) 18397679294719823053))
+           (h2 (u64* (u64-xor h1 (u64-shr h1 33)) 14181476777654086739)))
+      (u64-xor h2 (u64-shr h2 33))))
+
+  ;; Scrambles the first and second lane word of MurmurHash3 x64_128.
+  (def- mm64-k1 ((k int)) -> int (u64* (u64-rotl (u64* k 9782798678568883157) 31) 5545529020109919103))
+  ;; See mm64-k1.
+  (def- mm64-k2 ((k int)) -> int (u64* (u64-rotl (u64* k 5545529020109919103) 33) 9782798678568883157))
+
+  ;; Low half of MurmurHash3 x64_128 from byte i on.
+  (def- murmur128 ((p i64) (i i64) (n i64) (a int) (b int)) -> int !ffi
+    (if (fx>= (fx- n i) 16)
+      (let* ((a1 (u64-rotl (u64-xor a (mm64-k1 (ffi-read-u64 p i))) 27)) (a2 (u64+ (u64* (u64+ a1 b) 5) 1390208809))
+             (b1 (u64-rotl (u64-xor b (mm64-k2 (ffi-read-u64 p (fx+ i 8)))) 31)))
+        (murmur128 p (fx+ i 16) n a2 (u64+ (u64* (u64+ b1 a2) 5) 944331445)))
+      (let* ((k (fx- n i)) (a1 (u64-xor (u64-xor a (mm64-k1 (tail-word p i (if (fx< k 8) k 8) 0))) n))
+             (b1 (u64-xor (u64-xor b (mm64-k2 (tail-word p (fx+ i 8) (fx- k 8) 0))) n))
+             (a2 (u64+ a1 b1)))
+        (u64+ (mm64-end a2) (mm64-end (u64+ b1 a2))))))
+
+  ;; Hashes n bytes and reduces the unsigned result into the vocabulary.
+  (def- hash-bucket ((pr ArrowProj) (p i64) (n i64)) -> int !ffi
+    (let ((seed (arrowproj-seed pr)))
+      (u64-rem (case (arrowproj-alg pr)
+                 (0 (murmur32 p 0 n (small seed)))
+                 (1 (murmur128 p 0 n seed seed))
+                 (else (ffi-xxh64 p n seed)))
+               (arrowproj-buckets pr))))
+
+  ;; Widens the integers i to n to i64, then applies mod or a hash of the eight widened bytes.
+  (def- emit-ids! ((pr ArrowProj) (p i64) (w i64) (i i64) (n i64) (out i64)) -> i64 !ffi
+    (if (fx= i n)
+      0
+      (let ((x (if (fx= w 4) (ffi-read-i32 p (fx* i 4)) (ffi-read-i64 p (fx* i 8)))) (mode (arrowproj-mode pr)))
+        (ffi-write-i64 out 0 x)
+        (cond
+          ((fx= mode 4)
+           (let* ((b (arrowproj-buckets pr)) (r (- x (* (/ x b) b)))) (ffi-write-i64 out 0 (if (< r 0) (+ r b) r))))
+          ((fx= mode 5) (ffi-write-u64 out 0 (hash-bucket pr out 8))))
+        (emit-ids! pr p w (fx+ i 1) n (fx+ out 8)))))
+
+  ;; Hashes the byte strings i to n.
+  (def- emit-strings! ((pr ArrowProj) (data i64) (offs i64) (w i64) (i i64) (n i64) (out i64)) -> i64 !ffi
+    (if (fx= i n)
+      0
+      (let ((lo (offset-at offs i w)) (hi (offset-at offs (fx+ i 1) w)))
+        (ffi-write-u64 out 0 (hash-bucket pr (fx+ data lo) (fx- hi lo)))
+        (emit-strings! pr data offs w (fx+ i 1) n (fx+ out 8)))))
+
+  ;; Writes CSR offsets for rows start to start + n, relative to first. Without a list each row holds one value.
+  (def- emit-offsets! ((lists i64) (w i64) (start i64) (i i64) (n i64) (first i64) (out i64)) -> i64 !ffi
+    (if (fx> i n)
+      0
+      (progn
+        (ffi-write-i64 out (fx* i 8) (if (fx= w 0) i (fx- (offset-at lists (fx+ start i) w) first)))
+        (emit-offsets! lists w start (fx+ i 1) n first out))))
+
+  ;; Emits one projection other than dense or prep as (outs . " values count offsets").
+  (def- emit-column! ((st rt/RtState) (f ArrowFile) (pr ArrowProj) (outs ArrowOuts) (start i64) (n i64)) -> Res !ffi
+    (let* ((c (map-get (arrowfile-cols f) (arrowproj-col pr))) (v (map-get (arrowfile-views f) (arrowproj-col pr)))
+           (ty (arrowcol-ty c)) (w (arrowcol-lw c)) (vw (if (or (fx= ty 1) (fx= ty 3)) 4 8))
+           (data (fx+ (arrowfile-body f) (arrowview-data v))) (lists (fx+ (arrowfile-body f) (arrowview-list v)))
+           (raw? (fx= (arrowproj-mode pr) 0))
+           (first (if (fx= w 0) start (offset-at lists start w)))
+           (last (if (fx= w 0) (fx+ start n) (offset-at lists (fx+ start n) w)))
+           (count (fx- last first))
+           (vals (out-tensor! st outs (if raw? (case ty (1 (rt/DT-I32)) (2 (rt/DT-I64)) (3 (rt/DT-F32)) (else (rt/DT-F64)))
+                                         (rt/DT-I64)) count))
+           (offs (if (or raw? (eq (car vals) 'err)) vals (out-tensor! st (car (cdr vals)) (rt/DT-I64) (fx+ n 1)))))
+      (if (or (eq (car vals) 'err) (eq (car offs) 'err))
+        (progn (if (eq (car vals) 'ok) (rt/rt-tensor-free! st (rt/tensorslot-handle (cdr (cdr vals)))) 0) (fault 2))
+        (let ((vs (cdr (cdr vals))) (os (cdr (cdr offs))))
+          (cond
+            (raw? (rt/rt-memcpy (rt/tensorslot-host-ptr vs) (fx+ data (fx* start vw)) (fx* n vw)))
+            ((fx= ty 5) (emit-strings! pr data (fx+ (arrowfile-body f) (arrowview-strs v)) (arrowcol-depth c)
+                                       first last (rt/tensorslot-host-ptr vs)))
+            (t (emit-ids! pr data vw first last (rt/tensorslot-host-ptr vs))))
+          (if raw? 0 (emit-offsets! lists w start 0 n first (rt/tensorslot-host-ptr os)))
+          (rt/ok-val (cons (car (cdr offs))
+                           (cat " " (words (list (rt/tensorslot-handle vs) count (if raw? 0 (rt/tensorslot-handle os)))))))))))
+
+  ;; Emits the projections in order. The next dense column goes to address cell of the row-major matrix.
+  (def- emit-batch! ((st rt/RtState) (f ArrowFile) (prs (list ArrowProj)) (outs ArrowOuts) (start i64) (n i64)
+                     (cell i64) (stride i64) (acc (list str))) -> Res !ffi
+    (if (null prs)
+      (rt/ok-val (string-join (reverse acc) ""))
+      (let* ((pr (car prs)) (v (map-get (arrowfile-views f) (arrowproj-col pr)))
+             (ty (arrowcol-ty (map-get (arrowfile-cols f) (arrowproj-col pr)))) (a (arrowproj-params pr))
+             (mode (arrowproj-mode pr)) (data (fx+ (arrowfile-body f) (arrowview-data v))))
+        (cond
+          ((arrowview-nulls v) (free-all! st (arrowouts-handles outs)) (fault 9))
+          ((or (fx= mode 1) (fx= mode 2))
+           (if (if (fx= mode 1)
+                 (emit-dense! data ty start (fx+ start n) cell stride)
+                 (let ((scale (if (f64= (nth 4 a) 2.0) (f64- (nth 6 a) (nth 5 a)) (nth 6 a))))
+                   (emit-prep! data ty start (fx+ start n) cell stride a
+                               (if (f64> scale (nth 7 a)) scale (nth 7 a)))))
+             (emit-batch! st f (cdr prs) outs start n (fx+ cell 4) stride acc)
+             (progn (free-all! st (arrowouts-handles outs)) (fault 1))))
+          (t (let ((r (emit-column! st f pr outs start n)))
+               (if (eq (car r) 'err)
+                 (progn (free-all! st (arrowouts-handles outs)) r)
+                 (emit-batch! st f (cdr prs) (car (cdr r)) start n cell stride (cons (cdr (cdr r)) acc)))))))))
+
+  ;; Finds the batch that holds a row by its exclusive end, which skips empty batches.
+  (def- arrow-find ((groups (map i64 ArrowGroup)) (lo i64) (hi i64) (row i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (g (map-get groups mid)))
+        (if (fx<= (fx+ (arrowgroup-row g) (arrowgroup-rows g)) row)
+          (arrow-find groups (fx+ mid 1) hi row)
+          (arrow-find groups lo mid row)))))
+
+  ;; How many projections share the dense matrix.
+  (def- dense-width ((prs (list ArrowProj)) (n i64)) -> i64
+    (if (null prs) n
+      (dense-width (cdr prs) (if (or (fx= (arrowproj-mode (car prs)) 1) (fx= (arrowproj-mode (car prs)) 2)) (fx+ n 1) n))))
+
+  ;; Emits up to want rows of the loaded batch. The matrix is the first tensor made, so its handle is the lowest.
+  ;; 64 columns of 2^20 rows can't overflow its size.
+  (def- arrow-emit! ((st rt/RtState) (f ArrowFile) (prs (list ArrowProj)) (row i64) (want i64)) -> Res !ffi
+    (let* ((g (map-get (arrowfile-groups f) (arrowfile-loaded f))) (start (fx- row (arrowgroup-row g)))
+           (left (fx- (arrowgroup-rows g) start)) (n (if (fx< left want) left want)) (d (dense-width prs 0))
+           (none (make-arrowouts nil 0))
+           (m (if (fx= d 0) (rt/ok-val (cons none nil)) (out-tensor! st none (rt/DT-F32) (fx* n d)))))
+      (if (eq (car m) 'err)
+        m
+        (let* ((slot (cdr (cdr m)))
+               (r (emit-batch! st f prs (car (cdr m)) start n (if (fx= d 0) 0 (rt/tensorslot-host-ptr slot)) (fx* d 4) nil)))
+          (if (eq (car r) 'err) r
+            (rt/ok-val (cat (words (list n (if (fx= d 0) 0 (rt/tensorslot-handle slot)) d)) (cdr r))))))))
+
+  ;; Loads the batch holding row unless it already is, then emits from it.
+  (def- arrow-batch! ((st rt/RtState) (ses CompatSession) (id i64) (f ArrowFile) (prs (list ArrowProj)) (row i64)
+                      (want i64)) -> Res !ffi
+    (let ((g (arrow-find (arrowfile-groups f) 0 (arrowfile-ngroups f) row)))
+      (if (fx= g (arrowfile-loaded f))
+        (arrow-emit! st f prs row want)
+        (let ((empty (arrowfile-with-views (arrowfile-with-body (arrowfile-with-loaded f -1) 0) (map))))
+          (release! (arrowfile-body f) (fx+ 1 (arrowfile-bbytes f)))
+          (let* ((r (arrow-load! empty g)) (next (if (eq (car r) 'ok) (cdr r) empty)))
+            (save! st (compatsession-with-arrows ses (map-put (compatsession-arrows ses) id next)))
+            (if (eq (car r) 'err) r (arrow-emit! st next prs row want)))))))
+
+  ;; ARROW_READ_BATCH, once the file is known. A cursor at the last row is the end of the file, not an error.
+  (def- arrow-read! ((st rt/RtState) (ses CompatSession) (id i64) (f ArrowFile) (args (list str))) -> Res !ffi
+    (let ((row (small (u64-of (nth 1 args)))) (want (small (u64-of (nth 2 args)))))
+      (if (or (fx< row 0) (fx> row (arrowfile-rows f)) (fx<= want 0) (fx> want 1048576))
+        (arrow-usage)
+        (let ((prs (arrow-projections f (cdr (cdr (cdr args))) nil)))
+          (cond
+            ((eq (car prs) 'err) (if (fx= (cdr prs) 6) (arrow-err 6 nil) (arrow-usage)))
+            ((not (fx= (pg/path-guard-fd-size (arrowfile-fd f)) (arrowfile-size f))) (arrow-err 4 nil))
+            ((fx= row (arrowfile-rows f)) (rt/ok-val "0 0 0"))
+            (t (let ((r (arrow-batch! st ses id f (cdr prs) row want)))
+                 (if (eq (car r) 'err) (arrow-err (cdr r) nil) r))))))))
+
+  ;; ARROW_SCHEMA, ARROW_CLOSE and ARROW_READ_BATCH (op 2, 3 and 4). An unknown id is reported before a bad row or
+  ;; count, as clients rely on that to notice a closed file.
+  (def- arrow-by-id! ((st rt/RtState) (ses CompatSession) (op i64) (args (list str))) -> Res !ffi
+    (if (not (if (fx= op 4) (argc? args 4 67) (argc? args 1 1)))
+      (arrow-usage)
+      (let* ((raw (u64-of (car args))) (id (small raw)) (files (compatsession-arrows ses)))
+        (cond
+          ((<= raw 0) (arrow-usage))
+          ((not (map-has files id)) (bad "ERR_STALE_HANDLE" "unknown columnar reader"))
+          (t (let ((f (map-get files id)))
+               (case op
+                 (2 (rt/ok-val (cat (words (list (arrowfile-rows f) (arrowfile-ncols f)))
+                                    (if (fx= (arrowfile-ncols f) 0) "" " ") (arrow-schema-words f 0 nil))))
+                 (3 (arrow-drop! f)
+                    (save! st (compatsession-with-arrows ses (map-del files id)))
+                    (rt/ok-val ""))
+                 (else (arrow-read! st ses id f args)))))))))
+
+  ;; ---- Checkpoint shards ----
+  ;;
+  ;; A shard is a 64-byte header, one 128-byte descriptor per tensor and the payload, all little-endian. ACPT0002
+  ;; digests all of it with the digest word read as zero. ACPT0001, still readable, digests only the payload.
+
+  ;; Digests n bytes from i on: whole words, then single bytes. Everything before the payload is a multiple of
+  ;; eight bytes, so the parts can be digested one after another.
+  (def- digest ((p i64) (i i64) (n i64) (h int)) -> int !ffi
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((x (u64* (u64-xor h (ffi-read-u64 p i)) 11400714785074694791)))
+         (digest p (fx+ i 8) n (u64-xor x (u64-shr x 33)))))
+      ((fx< i n) (digest p (fx+ i 1) n (u64* (u64-xor h (ffi-read-u8 p i)) 1099511628211)))
+      (t h)))
+
+  ;; Initial digest value.
+  (def- digest-seed () -> int 14695981039346656037)
+
+  ;; Largest payload a shard may hold.
+  (def- max-shard () -> i64 34359738368)
+
+  ;; Messages a background write can fail with, by the status it reports.
+  (def- write-error ((status i64)) -> str
+    (case status
+      (0 "")
+      (1 "failed to create checkpoint temp file")
+      (3 (walk-msg))
+      (4 (replace-msg))
+      (else "checkpoint write or fsync failed")))
+
+  ;; A write job shares one page with whoever waits for it. The writer reports in the first four words: bytes written,
+  ;; a finished mark, the status and the duration. The rest is prepared for it: the addresses of three libc functions at
+  ;; 32, a timespec at 64, a statx buffer at 256, and the NUL-terminated names of the staged file at 512 and of its
+  ;; destination at 1024. The functions are called by address because their usual declarations copy a name to the heap.
+  (def- page-bytes () -> i64 4096)
+
+  ;; Writes n bytes in 32 MiB steps, adding each to the progress word.
+  (def- write-span! ((fd i64) (p i64) (i i64) (n i64) (off i64) (page i64)) -> bool !ffi
+    (if (fx= i n)
+      t
+      (let ((k (if (fx< (fx- n i) 33554432) (fx- n i) 33554432)))
+        (and (bulk/pwrite-native-exact! fd (fx+ p i) (fx+ off i) k)
+             (progn
+               (ffi-atomic-xadd-i64! page 0 k)
+               (write-span! fd p (fx+ i k) n off page))))))
+
+  ;; Whether an existing file may be replaced: 0 for our own regular file, otherwise a write-error status.
+  (def- owned-status ((kind i64) (uid i64)) -> i64 !ffi (if (and (fx= kind 32768) (fx= uid (cio-geteuid))) 0 4))
+
+  ;; Whether leaf may be replaced: 0 when it is absent or our own regular file, otherwise a write-error status.
+  (def- target-status ((dir i64) (leaf str)) -> i64 !ffi
+    (let ((info (file-info dir leaf 256)))
+      (cond
+        ((null info) 3)
+        ((fx= (fileinfo-kind info) 0) 0)
+        (t (owned-status (fileinfo-kind info) (fileinfo-uid info))))))
+
+  ;; The same check on the destination named in the page, without allocating.
+  (def- page-status ((page i64) (dir i64)) -> i64 !ffi
+    (let ((rc (call-c-fn (c-fn (i32 c-ptr i32 u32 c-ptr) -> i32) (ffi-read-i64-fx page 32) dir (fx+ page 1024) 256 779 (fx+ page 256))))
+      (cond
+        ((not (fx= rc 0)) (if (fx= (ffi-read-i32 (cio-errno) 0) 2) 0 3))
+        ((fx= (fxand (ffi-read-u32 page 256) 779) 779)
+         (owned-status (fxand (ffi-read-u16 page 284) 61440) (ffi-read-u32 page 276)))
+        (t 3))))
+
+  ;; Creates a private file beside its destination, or returns nil. O_EXCL refuses a name that exists, even as a
+  ;; symlink. The directory is a duplicate of the confined one, so no path is looked up again.
+  (def- stage-file! ((p Place)) -> (? CkptTemp) !ffi
+    (let ((name (cat ".alien-ml-tmp-" (str (cio-getpid)) "-" (str (now-ns)))) (dir (cio-fcntl (place-dir p) 1030 0)))
+      (if (fx< dir 0) nil
+        (let ((fd (cio-openat dir name 524481 384)))
+          (if (fx< fd 0) (progn (cio-close dir) nil) (make-ckpttemp fd dir name (place-leaf p)))))))
+
+  ;; Fills in a zeroed page for a staged file. No file name is longer than 255 bytes, so a longer one never got here.
+  (def- fill-page! ((page i64) (tmp CkptTemp)) -> bool !ffi
+    (let ((name (ckpttemp-name tmp)) (target (ckpttemp-target tmp))
+          (statx (small (cio-dlsym 0 "statx"))) (rename (small (cio-dlsym 0 "renameat"))) (unlink (small (cio-dlsym 0 "unlinkat"))))
+      (and (fx> statx 0) (fx> rename 0) (fx> unlink 0) (fx< (len name) 256) (fx< (len target) 256)
+           (progn
+             (ffi-write-i64 page 32 statx)
+             (ffi-write-i64 page 40 rename)
+             (ffi-write-i64 page 48 unlink)
+             (ffi-write-bytes (fx+ page 512) (len name) name)
+             (ffi-write-bytes (fx+ page 1024) (len target) target)
+             t))))
+
+  ;; Removes a staged file that will not be published, and closes its descriptors.
+  (def- drop-temp! ((tmp CkptTemp)) -> i64 !ffi
+    (cio-close (ckpttemp-fd tmp))
+    (cio-unlinkat (ckpttemp-dir tmp) (ckpttemp-name tmp) 0)
+    (cio-close (ckpttemp-dir tmp)))
+
+  ;; Flushes a file, retrying interrupted calls without allocating in a forked writer.
+  (def- sync-fd! ((fd i64)) -> bool !ffi
+    (let ((rc (cio-fsync fd)))
+      (cond ((fx= rc 0) t)
+            ((fx= (ffi-read-i32 (cio-errno) 0) 4) (sync-fd! fd))
+            (t nil))))
+
+  ;; Writes head then data to fd, and renames the staged file into place or removes it, as the page says. Returns a
+  ;; write-error status. It also runs in a forked writer, where no lock can be trusted, so everything it calls is a
+  ;; plain system call and nothing here may allocate: no string, struct, float or integer past 61 bits.
+  (def- publish! ((page i64) (fd i64) (dir i64) (head i64) (hn i64) (data i64) (n i64) (sync bool)) -> i64 !ffi
+    (let* ((ok (and (write-span! fd head 0 hn 0 page) (write-span! fd data 0 n hn page)
+                    (or (not sync) (sync-fd! fd))))
+           (closed (cio-close fd)) (check (if (and ok (fx= closed 0)) (page-status page dir) 2)) (name (fx+ page 512))
+           (status (cond ((fx> check 0) check)
+                         ((fx= (call-c-fn (c-fn (i32 c-ptr i32 c-ptr) -> i32) (ffi-read-i64-fx page 40) dir name dir (fx+ page 1024)) 0) 0)
+                         (t 4))))
+      (if (fx= status 0) 0 (call-c-fn (c-fn (i32 c-ptr i32) -> i32) (ffi-read-i64-fx page 48) dir name 0))
+      (cio-close dir)
+      status))
+
+  ;; Publishes a staged file from this process.
+  (def- publish-now! ((tmp CkptTemp) (head i64) (hn i64) (data i64) (n i64) (sync bool)) -> i64 !ffi
+    (let* ((page (alloc! (page-bytes))) (ok (and (fx> page 0) (fill-page! page tmp)))
+           (status (if ok (publish! page (ckpttemp-fd tmp) (ckpttemp-dir tmp) head hn data n sync) (progn (drop-temp! tmp) 2))))
+      (release! page (page-bytes))
+      status))
+
+  ;; ---- Checkpoint jobs ----
+
+  ;; Forgets a reserved session file, unless an earlier checkpoint had already published it.
+  (def- drop-file ((ck CkptState) (leaf str)) -> CkptState
+    (if (or (equal leaf "") (map-get-or (ckptstate-files ck) leaf nil)) ck
+      (ckptstate-with-files ck (map-del (ckptstate-files ck) leaf))))
+
+  ;; Records the end of a job: its status, bytes written and duration. Failed jobs keep their partial count.
+  (def- finish-job ((ck CkptState) (rec CkptRec) (leaf str) (status i64) (written i64) (ns i64)) -> CkptState
+    (let* ((id (ckptrec-id rec)) (ok (fx= status 0))
+           (done (make-ckptrec id (if ok 3 4) (ckptrec-total rec) (if ok (ckptrec-total rec) written)
+                               (ckptrec-snap rec) ns (write-error status)))
+           (ck1 (ckptstate-with-recs (ckptstate-with-disk ck ns) (map-put (ckptstate-recs ck) (fxand id 31) done))))
+      (cond
+        ((not ok) (drop-file ck1 leaf))
+        ((equal leaf "") ck1)
+        (t (ckptstate-with-files ck1 (map-put (ckptstate-files ck1) leaf t))))))
+
+  ;; Waits for a process, retrying when a signal interrupts. Returns 0 while it's still running without block.
+  (def- wait-pid ((pid i64) (block bool)) -> i64 !ffi
+    (let* ((buf (alloc! 16)) (r (cio-waitpid pid buf (if block 0 1)))
+           (again (and (fx< r 0) (fx= (ffi-read-u32 (cio-errno) 0) 4))))
+      (release! buf 16)
+      (if again (wait-pid pid block) r)))
+
+  ;; Collects a finished writer, waiting for it when block is set. One that died without a report counts as a failed
+  ;; write, and its staged file is removed.
+  (def- settle ((ck CkptState) (block bool)) -> CkptState !ffi
+    (let ((job (ckptstate-job ck)))
+      (if (or (null job) (fx= (wait-pid (ckptjob-pid job) block) 0))
+        ck
+        (let* ((page (ckptjob-page job)) (ok (fx= (ffi-read-i64-fx page 8) 1))
+               (written (ffi-read-i64-fx page 0)) (status (if ok (ffi-read-i64-fx page 16) 2))
+               (ns (if ok (ffi-read-i64-fx page 24) 0)))
+          (if ok 0 (cio-unlinkat (ckpttemp-dir (ckptjob-temp job)) (ckpttemp-name (ckptjob-temp job)) 0))
+          (cio-close (ckpttemp-dir (ckptjob-temp job)))
+          (cio-munmap page (page-bytes))
+          (finish-job (ckptstate-with-job ck nil) (map-get (ckptstate-recs ck) (fxand (ckptjob-id job) 31))
+                      (ckptjob-leaf job) status written ns)))))
+
+  ;; Drops the staged checkpoint along with its path and file reservation.
+  (def- drop-stage! ((ck CkptState)) -> CkptState !ffi
+    (let ((sg (ckptstate-stage ck)))
+      (if (null sg)
+        ck
+        (progn
+          (close-place! (ckptstage-place sg))
+          (drop-file (ckptstate-with-stage ck nil) (ckptstage-leaf sg))))))
+
+  ;; CKPT_ASYNC_INIT. The snapshot buffer saves an allocation per commit. Zero bytes releases it.
+  (def- ckpt-init! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let* ((raw (u64-tok (car args))) (n (small raw)))
+      (if (> raw 17179869184)
+        (bad "ERR_INVALID_ARG" "CKPT_ASYNC_INIT pinned_bytes exceeds limit")
+        (let ((ck (settle (compatsession-ckpt ses) t)))
+          (rt/rt-host-free! st (ckptstate-buf ck))
+          (let* ((r (if (fx= n 0) (rt/ok-val 0) (rt/rt-host-alloc! st n))) (ok (eq (car r) 'ok)))
+            (save-ckpt! st ses (ckptstate-with-cap (ckptstate-with-buf ck (if ok (cdr r) 0)) (if ok n 0)))
+            (if ok (rt/ok-val (cat (str n) " 0"))
+              (bad "ERR_OOM" (cat "CKPT_ASYNC_INIT host allocation failed (" (str n) " bytes)"))))))))
+
+  ;; Resolves a checkpoint destination, which may be missing but must otherwise be a regular file of ours.
+  (def- resolve-target ((ses CompatSession) (path str)) -> Res !ffi
+    (let ((r (resolve ses path)))
+      (cond
+        ((eq (car r) 'ok)
+         (let ((p (cdr r)))
+           (if (fx> (target-status (place-dir p) (place-leaf p)) 0)
+             (progn (close-place! p) (bad "ERR_INVALID_ARG" (replace-msg)))
+             r)))
+        ((leaf-fault? ses path r) (bad "ERR_INVALID_ARG" (replace-msg)))
+        ;; A well-formed relative path can only be refused for its name.
+        ((and (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG") (pg/path-validate path) (not (s/starts-with path "/"))
+              (not (equal (compatsession-root ses) "")))
+         (bad "ERR_INVALID_ARG"
+              "refusing a daemon-owned location (another session, the kernel cache) or a reserved/dot-file name"))
+        (t r))))
+
+  ;; CKPT_ASYNC_BEGIN. One checkpoint can be staged at a time, and rank must lie below world.
+  (def- ckpt-begin! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let* ((ck (compatsession-ckpt ses)) (path (car args)))
+      (if (ckptstate-stage ck)
+        (bad "ERR_INVALID_ARG" "CKPT_ASYNC_BEGIN: another checkpoint job is already staging")
+        (let* ((place (resolve-target ses path)) (files (ckptstate-files ck))
+               (leaf (if (eq (car place) 'ok) (session-leaf ses (cdr place)) "")))
+          (cond
+            ((eq (car place) 'err) place)
+            ((and (not (equal leaf "")) (not (map-has files leaf)) (fx>= (len files) 64))
+             (close-place! (cdr place))
+             (bad "ERR_INVALID_ARG" "too many files in the session directory (64)"))
+            (t (let* ((job (fx+ (ckptstate-last-job ck) 1))
+                      (sg (make-ckptstage job (u64-tok (nth 1 args)) (int-tok (nth 2 args) 0 2147483647)
+                                          (int-tok (nth 3 args) 1 2147483647) (fx= (int-tok (tok-or args 4 "0") 0 1) 1)
+                                          (fx= (int-tok (tok-or args 5 "1") 0 1) 1) (cdr place) leaf nil 0 0 (map)))
+                      (kept (if (or (equal leaf "") (map-has files leaf)) files (map-put files leaf nil))))
+                 (save-ckpt! st ses (ckptstate-with-files
+                                      (ckptstate-with-last-job (ckptstate-with-stage ck sg) job) kept))
+                 (rt/ok-val (str job)))))))))
+
+  ;; Checks BEGIN's numbers up front, so malformed input is a parse error whatever else is wrong.
+  (def- begin-args? ((args (list str))) -> bool
+    (and (argc? args 4 6)
+         (let ((rank (int-tok (nth 2 args) 0 2147483647)) (world (int-tok (nth 3 args) 1 2147483647)))
+           (and (>= (u64-tok (nth 1 args)) 0) (fx>= rank 0) (fx< rank world)
+                (fx>= (int-tok (tok-or args 4 "0") 0 1) 0) (fx>= (int-tok (tok-or args 5 "1") 0 1) 0)))))
+
+  ;; Stages one tensor. Without a global count, the tensor is the whole of its own shard. User-supplied counts stay
+  ;; exact integers, so no sum here can wrap.
+  (def- stage-one ((st rt/RtState) (sg CkptStage) (name str) (nums (list int))) -> Res !ffi
+    (let* ((h (small (car nums))) (r (if (fx< h 0) (fault 0) (rt/rt-tensor-get st h))) (n (len name)))
+      (cond
+        ((or (fx= n 0) (fx> n 63)) (bad "ERR_INVALID_ARG" "CKPT_ASYNC_ADD: tensor name must be 1..63 bytes"))
+        ((or (eq (car r) 'err) (pfe/compat-pfe-mapped? st (cdr r)) (pfe/compat-pfe-kv-pool? st (cdr r)))
+         (bad "ERR_INVALID_ARG" "CKPT_ASYNC_ADD: invalid, mmap, or kv_pool tensor handle"))
+        ((fx>= (ckptstage-count sg) 16384) (bad "ERR_INVALID_ARG" "CKPT_ASYNC_ADD: tensor limit exceeded"))
+        (t (let* ((slot (cdr r)) (numel (rt/tensorslot-numel slot)) (bytes (rt/tensorslot-nbytes slot))
+                  (global (if (= (nth 1 nums) 0) numel (nth 1 nums))) (off (ckptstage-bytes sg)))
+             (cond
+               ((> (+ (nth 2 nums) numel) global)
+                (bad "ERR_INVALID_ARG" "CKPT_ASYNC_ADD: shard_offset + shard_numel exceeds global_numel"))
+               ((fx> bytes (fx- (max-shard) off))
+                (bad "ERR_INVALID_ARG" "CKPT_ASYNC_ADD: checkpoint byte size exceeds limit"))
+               ((map-has (ckptstage-names sg) name) (bad "ERR_INVALID_ARG" "CKPT_ASYNC_ADD: duplicate tensor name"))
+               (t (rt/ok-val
+                    (make-ckptstage (ckptstage-job sg) (ckptstage-step sg) (ckptstage-rank sg) (ckptstage-world sg)
+                                    (ckptstage-sync sg) (ckptstage-fsync sg) (ckptstage-place sg) (ckptstage-leaf sg)
+                                    (cons (make-ckptitem name h (rt/tensorslot-dtype slot) global (nth 2 nums) numel off bytes)
+                                          (ckptstage-items sg))
+                                    (fx+ (ckptstage-count sg) 1) (fx+ off bytes)
+                                    (map-put (ckptstage-names sg) name t))))))))))
+
+  ;; Splits a batch into (name number...) items of w tokens: (items . t), or (items before the bad one . nil).
+  (def- batch-items ((toks (list str)) (w i64) (acc (list (pair str (list int))))) -> (pair (list (pair str (list int))) bool)
+    (if (null toks)
+      (cons (reverse acc) t)
+      (let ((nums (u64-list (first-n (cdr toks) (fx- w 1) nil) nil)))
+        (if (null nums) (cons (reverse acc) nil) (batch-items (after-n toks w) w (cons (cons (car toks) nums) acc))))))
+
+  ;; Stages items in order, saving after each. A failure keeps the ones before it, as it always has.
+  (def- stage-items! ((st rt/RtState) (ses CompatSession) (items (list (pair str (list int))))) -> Res !ffi
+    (let* ((ck (compatsession-ckpt ses)) (sg (ckptstate-stage ck)))
+      (cond
+        ((null sg) (bad "ERR_INTERNAL" "no staging job"))
+        ((null items) (rt/ok-val (ckptstage-count sg)))
+        (t (let ((r (stage-one st sg (car (car items)) (cdr (car items)))))
+             (if (eq (car r) 'err) r
+               (stage-items! st (save-ckpt! st ses (ckptstate-with-stage ck (cdr r))) (cdr items))))))))
+
+  ;; Whether a token names the checkpoint being staged.
+  (def- staging? ((ses CompatSession) (tok str)) -> bool
+    (let ((sg (ckptstate-stage (compatsession-ckpt ses)))) (if (null sg) nil (= (u64-tok tok) (ckptstage-job sg)))))
+
+  ;; Reply when a staging verb names another job, or none is staged.
+  (def- no-stage ((verb str)) -> Res (bad "ERR_INVALID_ARG" (cat verb ": no matching staging job")))
+  ;; The parse error all checkpoint verbs share.
+  (def- ckpt-usage () -> Res (bad "ERR_PARSE" "invalid arguments for checkpoint/dist verb"))
+  ;; The error for a batch whose item i isn't numeric. The items before it have already taken effect.
+  (def- bad-item ((verb str) (i i64)) -> Res (bad "ERR_PARSE" (cat verb ": invalid numeric arg at item " (str i))))
+
+  ;; CKPT_ASYNC_ADD.
+  (def- ckpt-add! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let ((nums (if (argc? args 3 5) (u64-list (list (nth 2 args) (tok-or args 3 "0") (tok-or args 4 "0")) nil) nil)))
+      (cond
+        ((or (null nums) (< (u64-tok (car args)) 0)) (ckpt-usage))
+        ((not (staging? ses (car args))) (no-stage "CKPT_ASYNC_ADD"))
+        (t (let ((r (stage-items! st ses (list (cons (nth 1 args) nums))))) (if (eq (car r) 'err) r (rt/ok-val "")))))))
+
+  ;; CKPT_ASYNC_ADD_MANY takes up to 60 tensors and replies with the number staged so far.
+  (def- ckpt-add-many! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let ((n (if (fx>= (length args) 2) (int-tok (nth 1 args) 1 60) -1)))
+      (cond
+        ((or (fx< n 0) (not (fx= (length args) (fx+ 2 (fx* 4 n)))) (< (u64-tok (car args)) 0)) (ckpt-usage))
+        ((not (staging? ses (car args))) (no-stage "CKPT_ASYNC_ADD"))
+        (t (let* ((items (batch-items (cdr (cdr args)) 4 nil)) (r (stage-items! st ses (car items))))
+             (cond
+               ((eq (car r) 'err) r)
+               ((cdr items) (rt/ok-val (str (cdr r))))
+               (t (bad-item "CKPT_ASYNC_ADD_MANY" (length (car items))))))))))
+
+  ;; Copies staged tensors to their offsets, failing if one was freed or resized since it was added, or if its borrowed
+  ;; memory went away.
+  (def- snapshot! ((st rt/RtState) (items (list CkptItem)) (dst i64)) -> Res !ffi
+    (if (null items)
+      (rt/ok-val 0)
+      (let* ((it (car items)) (r (rt/rt-tensor-get st (ckptitem-handle it))))
+        (cond
+          ((or (eq (car r) 'err) (not (fx= (rt/tensorslot-nbytes (cdr r)) (ckptitem-bytes it))))
+           (bad "ERR_INVALID_ARG" "CKPT_ASYNC_COMMIT: handle changed or freed before commit"))
+          ((not (read-tensor! (fx+ dst (ckptitem-off it)) (rt/tensorslot-host-ptr (cdr r)) (ckptitem-bytes it)
+                              (rt/tensorslot-borrowed (cdr r))))
+           (bad "ERR_IO" "CKPT_ASYNC_COMMIT: mmap read failed"))
+          (t (snapshot! st (cdr items) dst))))))
+
+  ;; Encodes descriptors from a list that is newest first.
+  (def- encode-items ((items (list CkptItem)) (acc (list str))) -> str
+    (if (null items)
+      (bytes-concat acc)
+      (let ((it (car items)))
+        (encode-items (cdr items)
+          (cons (cat (ckptitem-name it) (s/repeat (bytes-byte 0) (fx- 64 (len (ckptitem-name it))))
+                     (bytes-u32 (ckptitem-dtype it)) (bytes-u32 0) (bytes-u64 (ckptitem-global it))
+                     (bytes-u64 (ckptitem-shard it)) (bytes-u64 (ckptitem-numel it)) (bytes-u64 (ckptitem-off it))
+                     (bytes-u64 (ckptitem-bytes it)) (bytes-u64 0) (bytes-u64 0))
+                acc)))))
+
+  ;; The header and descriptors of a staged checkpoint, with a zero digest word.
+  (def- encode-head ((sg CkptStage)) -> str
+    (cat "ACPT0002" (bytes-u32 2) (bytes-u32 (ckptstage-count sg)) (bytes-u64 (ckptstage-bytes sg))
+         (bytes-u64 (ckptstage-step sg)) (bytes-u32 (ckptstage-rank sg)) (bytes-u32 (ckptstage-world sg))
+         (bytes-u32 (if (ckptstage-fsync sg) 1 0)) (bytes-u32 0) (bytes-u64 0) (bytes-u64 0)
+         (encode-items (ckptstage-items sg) nil)))
+
+  ;; Collects descriptor numbers before fork; readdir's Linux dirent name is at byte 19 on both supported targets.
+  ;; A read error discards the list rather than starting a writer with an incomplete fallback.
+  (def- fd-names! ((dir i64) (acc (list i64))) -> (? (list i64)) !ffi
+    (ffi-write-i32 (cio-errno) 0 0)
+    (let ((ent (small (cio-readdir dir))))
+      (if (fx= ent 0)
+        (if (fx= (ffi-read-i32 (cio-errno) 0) 0) acc nil)
+        (let ((fd (small (u64-of (or (ffi-read-cstr (fx+ ent 19) 32) "")))))
+          (fd-names! dir (if (fx>= fd 3) (cons fd acc) acc))))))
+
+  ;; Materializes the immutable pre-fork descriptor list in native memory for an allocation-free child loop.
+  (def- fd-array! ((dst i64) (fds (list i64)) (i i64)) -> i64 !ffi
+    (if (null fds) i
+      (progn (ffi-write-i32 dst (fx* i 4) (car fds)) (fd-array! dst (cdr fds) (fx+ i 1)))))
+
+  ;; Returns (buffer . count), or (0 . 0) if enumeration or allocation failed. The enumeration FD is already closed.
+  (def- collect-fds! () -> (pair i64 i64) !ffi
+    (let* ((dir (small (cio-opendir "/proc/self/fd"))) (fds (if (fx> dir 0) (fd-names! dir nil) nil))
+           (_ (if (fx> dir 0) (cio-closedir dir) 0)) (n (length fds)) (buf (if (fx> n 0) (alloc! (fx* n 4)) 0)))
+      (if (fx> buf 0) (fd-array! buf fds 0) 0)
+      (cons buf n)))
+
+  ;; Closes the pre-fork list except the writer's own descriptors. EBADF includes the already-closed enumeration FD.
+  (def- close-fds! ((fds i64) (n i64) (fd i64) (dir i64) (i i64)) -> bool !ffi
+    (if (fx= i n) t
+      (let ((x (ffi-read-i32 fds (fx* i 4))))
+        (if (or (fx< x 3) (fx= x fd) (fx= x dir)) (close-fds! fds n fd dir (fx+ i 1))
+          (let* ((rc (cio-close x)) (err (if (fx< rc 0) (ffi-read-i32 (cio-errno) 0) 0)))
+            (and (or (fx= rc 0) (fx= err 9) (fx= err 4)) (close-fds! fds n fd dir (fx+ i 1))))))))
+
+  ;; Tries each disjoint close_range, then uses the pre-fork list if any range call is unsupported or refused.
+  (def- writer-close! ((fd i64) (dir i64) (fds i64) (n i64)) -> bool !ffi
+    (let* ((a (if (fx< fd dir) fd dir)) (b (if (fx< fd dir) dir fd))
+           (lo (if (fx> a 3) (cio-close-range 3 (fx- a 1) 0) 0))
+           (mid (if (fx> b (fx+ a 1)) (cio-close-range (fx+ a 1) (fx- b 1) 0) 0))
+           (hi (cio-close-range (fx+ b 1) 4294967295 0)))
+      (or (and (fx= lo 0) (fx= mid 0) (fx= hi 0)) (close-fds! fds n fd dir 0))))
+
+  ;; Body of the writer process, which never returns to the caller. It follows the rules of publish!. It first closes
+  ;; every descriptor but its own two, or a client's connection would stay open until the write ends. The mark goes last,
+  ;; so a half-written report is never believed.
+  (def- writer-main ((page i64) (fd i64) (dir i64) (head i64) (hn i64) (data i64) (n i64) (sync bool)
+                     (fds i64) (nfds i64)) -> i64 !ffi
+    (let* ((t0 (clock-ns (fx+ page 64)))
+           (closed (writer-close! fd dir fds nfds))
+           (status (if closed (publish! page fd dir head hn data n sync)
+                     (progn
+                       (cio-close fd)
+                       (call-c-fn (c-fn (i32 c-ptr i32) -> i32) (ffi-read-i64-fx page 48) dir (fx+ page 512) 0)
+                       (cio-close dir)
+                       2))))
+      (ffi-write-i64 page 16 status)
+      (ffi-write-i64 page 24 (fx- (clock-ns (fx+ page 64)) t0))
+      (ffi-atomic-store-rel-i64! page 8 1)
+      (cio-exit 0)
+      0))
+
+  ;; Starts the writer as (pid . page), or (-1 . 0). A fork gives it its own copy of the snapshot, so the caller may
+  ;; reuse the buffer at once, and it publishes the file even if this process goes away.
+  (def- start-writer! ((tmp CkptTemp) (head i64) (hn i64) (data i64) (n i64) (sync bool)) -> (pair i64 i64) !ffi
+    (let* ((page (small (cio-mmap 0 (page-bytes) 3 33 -1 0))) (fd (ckpttemp-fd tmp)) (dir (ckpttemp-dir tmp))
+           (fds (collect-fds!))
+           (pid (if (and (fx> page 0) (fx> (car fds) 0) (fill-page! page tmp)) (cio-fork) -1)))
+      (if (fx= pid 0) (writer-main page fd dir head hn data n sync (car fds) (cdr fds)) 0)
+      (release! (car fds) (fx* (cdr fds) 4))
+      (cond
+        ((fx> pid 0) (cons pid page))
+        (t (if (fx> page 0) (cio-munmap page (page-bytes)) 0) (cons -1 0)))))
+
+  ;; Records a new job under its slot, replacing the one 32 jobs ago.
+  (def- add-job ((ck CkptState) (rec CkptRec)) -> CkptState
+    (ckptstate-with-recs
+      (ckptstate-with-jobs (ckptstate-with-snap ck (ckptrec-snap rec)) (fx+ 1 (ckptstate-jobs ck)))
+      (map-put (ckptstate-recs ck) (fxand (ckptrec-id rec) 31) rec)))
+
+  ;; Writes a snapshot in the foreground or hands it to a writer, and records the job. A background job that can't
+  ;; even stage its file is a job that failed, not a failed commit, so clients see the error where they expect it.
+  (def- commit-snapshot! ((st rt/RtState) (ses CompatSession) (ck0 CkptState) (sg CkptStage) (head i64) (hn i64)
+                          (data i64) (snap i64)) -> Res !ffi
+    (let* ((n (ckptstage-bytes sg)) (total (fx+ hn n)) (job (ckptstage-job sg)) (leaf (ckptstage-leaf sg)) (t0 (now-ns))
+           (sync? (ckptstage-sync sg)) (tmp (stage-file! (ckptstage-place sg))) (_ (close-place! (ckptstage-place sg)))
+           (ck (ckptstate-with-stage ck0 nil)) (rec (make-ckptrec job 2 total 0 snap 0 ""))
+           (reply (lambda ((ns i64)) -> Res (rt/ok-val (cat (words (list job total)) " " (ms3 snap) " " (ms3 ns))))))
+      (cond
+        ((or sync? (null tmp))
+         (let* ((status (if (null tmp) 1 (publish-now! tmp head hn data n (ckptstage-fsync sg)))) (ns (fx- (now-ns) t0)))
+           (save-ckpt! st ses (finish-job (add-job ck rec) rec leaf status 0 ns))
+           (if (and sync? (fx> status 0)) (bad "ERR_IO" (cat "CKPT_ASYNC_COMMIT (sync): " (write-error status)))
+             (reply (if sync? ns 0)))))
+        (t (let ((w (start-writer! tmp head hn data n (ckptstage-fsync sg))))
+             (if (fx< (car w) 0)
+               (progn
+                 (drop-temp! tmp)
+                 (save-ckpt! st ses (drop-file ck leaf))
+                 (bad "ERR_INTERNAL" "failed to spawn async checkpoint writer thread"))
+               (progn
+                 (cio-close (ckpttemp-fd tmp))
+                 (save-ckpt! st ses (ckptstate-with-job (add-job ck rec) (make-ckptjob job (car w) (cdr w) tmp leaf)))
+                 (reply 0))))))))
+
+  ;; CKPT_ASYNC_COMMIT. Tensors may change as soon as it returns. A failed commit drops the staged checkpoint.
+  (def- ckpt-commit! ((st rt/RtState) (ses CompatSession)) -> Res !ffi
+    (let* ((ck (settle (compatsession-ckpt ses) t)) (sg (ckptstate-stage ck)))
+      (if (null sg)
+        (no-stage "CKPT_ASYNC_COMMIT")
+        (let* ((wire (encode-head sg)) (hn (len wire)) (head (alloc! hn)) (n (ckptstage-bytes sg)) (t0 (now-ns))
+               (own (fx> n (ckptstate-cap ck)))
+               (mem (cond ((fx<= head 0) (fault 2)) ((fx= n 0) (rt/ok-val 0)) (own (rt/rt-host-alloc! st n)) (t (rt/ok-val (ckptstate-buf ck))))))
+          (if (fx> head 0) (ffi-write-bytes head hn wire) 0)
+          (let* ((shot (if (or (eq (car mem) 'err) (fx= n 0)) (rt/ok-val 0) (snapshot! st (ckptstage-items sg) (cdr mem))))
+                 (r (cond
+                     ((eq (car mem) 'err)
+                      (save-ckpt! st ses (drop-stage! ck))
+                      (bad "ERR_OOM" (cat "CKPT_ASYNC_COMMIT: host staging malloc failed (" (str n) " bytes)")))
+                      ((eq (car shot) 'err) (save-ckpt! st ses (drop-stage! ck)) shot)
+                      ;; The digest needs integers past 61 bits, which allocate, so it can't wait for the writer.
+                      (t (ffi-write-u64 head 48 (digest (cdr mem) 0 n (digest head 0 hn (digest-seed))))
+                         (commit-snapshot! st ses ck sg head hn (cdr mem) (fx- (now-ns) t0))))))
+            (if (and own (eq (car mem) 'ok)) (rt/rt-host-free! st (cdr mem)) nil)
+            (release! head hn)
+            r)))))
+
+  ;; Name of a job state in replies.
+  (def- state-name ((state i64)) -> str (case state (2 "writing") (3 "done") (else "error")))
+
+  ;; Looks up a job among the last 32 committed ones.
+  (def- find-rec ((ck CkptState) (id int)) -> (? CkptRec)
+    (let ((rec (map-get-or (ckptstate-recs ck) (fxand (small id) 31) nil)))
+      (if (and rec (= (ckptrec-id rec) id)) rec nil)))
+
+  ;; CKPT_ASYNC_POLL. Progress comes straight from the writer.
+  (def- ckpt-poll! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let* ((ck (compatsession-ckpt (save-ckpt! st ses (settle (compatsession-ckpt ses) nil))))
+           (rec (find-rec ck (u64-tok (car args)))) (job (ckptstate-job ck)))
+      (if (null rec)
+        (bad "ERR_INVALID_ARG" "unknown job_id")
+        (rt/ok-val (cat (state-name (ckptrec-state rec)) " "
+                        (words (list (if (and job (fx= (ckptrec-state rec) 2)) (ffi-read-i64-fx (ckptjob-page job) 0)
+                                       (ckptrec-written rec))
+                                     (ckptrec-total rec)))
+                        " " (ms3 (ckptrec-snap rec)) " " (ms3 (ckptrec-disk rec)))))))
+
+  ;; Waits for the current writer until deadline, checking every half millisecond. Without one it just blocks.
+  (def- settle-by ((ck CkptState) (deadline i64)) -> CkptState !ffi
+    (let ((next (settle ck (fx= deadline 0))))
+      (if (or (null (ckptstate-job next)) (fx>= (now-ns) deadline))
+        next
+        (progn (cio-usleep 500) (settle-by next deadline)))))
+
+  ;; CKPT_ASYNC_WAIT. Without a timeout it waits for as long as the write takes.
+  (def- ckpt-wait! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let* ((id (u64-tok (car args))) (ms (int-tok (tok-or args 1 "0") 0 2147483647)) (ck (compatsession-ckpt ses))
+           (rec (find-rec ck id)))
+      (if (null rec)
+        (bad "ERR_INVALID_ARG" "unknown job_id")
+        (let* ((done (if (fx= (ckptrec-state rec) 2) (settle-by ck (if (fx= ms 0) 0 (fx+ (now-ns) (fx* ms 1000000)))) ck))
+               (r (map-get (ckptstate-recs done) (fxand (ckptrec-id rec) 31))))
+          (save-ckpt! st ses done)
+          (case (ckptrec-state r)
+            (2 (bad "ERR_TIMEOUT" (cat "CKPT_ASYNC_WAIT timed out after " (str ms) " ms")))
+            (4 (bad "ERR_IO" (cat "CKPT_ASYNC_WAIT failed: " (ckptrec-msg r))))
+            (else (rt/ok-val (cat "done " (str (ckptrec-total r)) " " (ms3 (ckptrec-snap r)) " " (ms3 (ckptrec-disk r))))))))))
+
+  ;; CKPT_ASYNC_STAT. The second field says whether a CUDA driver owns the buffer, which it never does here.
+  (def- ckpt-stat! ((st rt/RtState) (ses CompatSession)) -> Res !ffi
+    (let ((ck (settle (compatsession-ckpt ses) nil)))
+      (save-ckpt! st ses ck)
+      (rt/ok-val (cat (words (list (ckptstate-cap ck) 0 (ckptstate-jobs ck) (if (ckptstate-job ck) 1 0)))
+                      " " (ms3 (ckptstate-snap ck)) " " (ms3 (ckptstate-disk ck))))))
+
+  ;; ---- Loading shards ----
+
+  ;; Parses descriptors, or returns the message for the first bad one. Nothing in a file is trusted, so counts stay
+  ;; exact integers until they're known to fit the payload.
+  (def- decode-items ((m str) (o i64) (total i64) (acc (map str CkptItem))) -> Res
+    (if (fx= o (len m))
+      (rt/ok-val acc)
+      (let* ((z (bytes-find-byte-in m o (fx+ o 64) 0)) (dt (bytes-u32-at m (fx+ o 64))) (w (rt/dtype-size dt))
+             (global (bytes-u64-at m (fx+ o 72))) (shard (bytes-u64-at m (fx+ o 80))) (numel (bytes-u64-at m (fx+ o 88)))
+             (off (bytes-u64-at m (fx+ o 96))) (bytes (bytes-u64-at m (fx+ o 104))))
+        (cond
+          ((fx< z 0) (cons 'err "unterminated tensor name"))
+          ((or (fx= z o) (fx< w 0) (not (= (* numel w) bytes)) (> (+ off bytes) total) (> (+ shard numel) global))
+           (cons 'err "corrupt descriptor"))
+          ((map-has acc (sub m o z)) (cons 'err "duplicate tensor name"))
+          (t (decode-items m (fx+ o 128) total
+               (map-put acc (sub m o z) (make-ckptitem (sub m o z) 0 dt global shard numel off bytes))))))))
+
+  ;; Checks a shard's header against its size, then its descriptors.
+  (def- open-shard ((fd i64)) -> Res !ffi
+    (let* ((size (pg/path-guard-fd-size fd)) (hr (if (fx< size 64) (fault 0) (file-bytes fd size 0 64))))
+      (if (fx< size 64)
+        (bad "ERR_IO" "CKPT_LOAD_OPEN: not a valid checkpoint regular file")
+        (let* (((h str) (if (eq (car hr) 'ok) (cdr hr) (s/repeat (bytes-byte 0) 64))) (v (bytes-u32-at h 8))
+               (n (bytes-u32-at h 12)) (total (bytes-u64-at h 16)) (rank (bytes-u32-at h 32)) (world (bytes-u32-at h 36))
+               (start (fx+ 64 (fx* n 128))))
+          (cond
+            ((or (not (or (and (string-eq-at h 0 "ACPT0001") (fx= v 1)) (and (string-eq-at h 0 "ACPT0002") (fx= v 2))))
+                 (fx> n 16384) (fx>= rank world) (> total (max-shard)))
+             (bad "ERR_INVALID_ARG" "CKPT_LOAD_OPEN: bad checkpoint header"))
+            ((not (= (+ start total) size))
+             (bad "ERR_INVALID_ARG" "CKPT_LOAD_OPEN: checkpoint file size mismatch or truncated"))
+            (t (let* ((dr (file-bytes fd size 64 (fx- start 64))) (ok (eq (car dr) 'ok))
+                      (items (if ok (decode-items (cdr dr) 0 total (map)) dr))
+                      (seed (cond ((or (not ok) (fx= v 1)) (digest-seed))
+                                  (t (digest-text (cat (sub h 0 48) (bytes-u64 0) (sub h 56 64) (cdr dr)))))))
+                 (cond
+                   ((not ok) (bad "ERR_IO" "CKPT_LOAD_OPEN: failed reading tensor descriptors"))
+                   ((eq (car items) 'err) (bad "ERR_INVALID_ARG" (cat "CKPT_LOAD_OPEN: " (cdr items))))
+                   ((< seed 0) (bad "ERR_OOM" "CKPT_LOAD_OPEN: host allocation failed"))
+                   (t (rt/ok-val (make-ckptshard fd (bytes-u64-at h 24) rank world n total start seed
+                                   (bytes-u64-at h 48) (cdr items) 0 nil)))))))))))
+
+  ;; Digests a byte string from the initial value, or returns -1 without memory.
+  (def- digest-text ((x str)) -> int !ffi
+    (let* ((n (len x)) (buf (alloc! n)))
+      (if (fx<= buf 0) -1
+        (let ((h (progn (ffi-write-bytes buf n x) (digest buf 0 n (digest-seed)))))
+          (ffi-free-buf buf n)
+          h))))
+
+  ;; Lowest free shard id, or -1 when all 32 are open.
+  (def- free-shard ((shards (map i64 CkptShard)) (i i64)) -> i64
+    (cond ((fx= i 32) -1) ((map-has shards i) (free-shard shards (fx+ i 1))) (t i)))
+
+  ;; Saves a shard under its id.
+  (def- save-shard! ((st rt/RtState) (ses CompatSession) (id i64) (sh CkptShard)) -> CompatSession !ffi
+    (let ((ck (compatsession-ckpt ses)))
+      (save-ckpt! st ses (ckptstate-with-shards ck (map-put (ckptstate-shards ck) id sh)))))
+
+  ;; CKPT_LOAD_OPEN.
+  (def- load-open! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let ((id (free-shard (ckptstate-shards (compatsession-ckpt ses)) 0)))
+      (if (fx< id 0)
+        (bad "ERR_OOM" "CKPT_LOAD_OPEN: too many open shards")
+        (let ((fd (open-confined ses (car args))))
+          (if (eq (car fd) 'err)
+            fd
+            (let ((r (open-shard (cdr fd))))
+              (if (eq (car r) 'err)
+                (progn (cio-close (cdr fd)) r)
+                (let (((sh CkptShard) (cdr r)))
+                  (save-shard! st ses id sh)
+                  (rt/ok-val (words (list id (ckptshard-step sh) (ckptshard-rank sh) (ckptshard-world sh)
+                                          (ckptshard-count sh) (ckptshard-total sh))))))))))))
+
+  ;; Digests the payload in 64 KiB chunks, leaving one guard hash per chunk. Returns -1 on a read error.
+  (def- verify-chunks ((sh CkptShard) (tmp i64) (guards i64) (i i64) (h int)) -> int !ffi
+    (let* ((at (fx* i 65536)) (left (fx- (ckptshard-total sh) at)) (n (if (fx< left 65536) left 65536)))
+      (cond
+        ((fx<= left 0) h)
+        ((not (bulk/pread-native-exact! (ckptshard-fd sh) tmp (fx+ (ckptshard-start sh) at) n)) -1)
+        (t (ffi-write-u64 guards (fx* i 8) (ffi-xxh64 tmp n 0))
+           (verify-chunks sh tmp guards (fx+ i 1) (digest tmp 0 n h))))))
+
+  ;; Bytes needed for a shard's guards, which is never 0.
+  (def- guard-bytes ((sh CkptShard)) -> i64 (fx+ 8 (fx* 8 (fx/ (fx+ (ckptshard-total sh) 65535) 65536))))
+
+  ;; Verifies a whole shard. A failure leaves earlier guards in place, so what was verified stays readable.
+  (def- verify-shard ((sh CkptShard)) -> Res !ffi
+    (let* ((n (guard-bytes sh)) (guards (alloc! n)) (tmp (alloc! 65536))
+           (h (if (or (fx<= guards 0) (fx<= tmp 0)) -2 (verify-chunks sh tmp guards 0 (ckptshard-seed sh)))))
+      (release! tmp 65536)
+      (if (and (= h (ckptshard-hash sh)) (fx> guards 0))
+        (progn
+          (release! (ckptshard-guards sh) n)
+          (rt/ok-val (ckptshard-with-verified (ckptshard-with-guards sh guards) t)))
+        (progn
+          (release! guards n)
+          (cond ((= h -2) (bad "ERR_OOM" "CKPT_LOAD_VERIFY: host allocation failed"))
+                ((< h 0) (bad "ERR_IO" "CKPT_LOAD_VERIFY: read failed"))
+                (t (bad "ERR_IO" "CKPT_LOAD_VERIFY: checksum mismatch")))))))
+
+  ;; Copies n payload bytes from position at. Each chunk is hashed again in private memory before any of it is
+  ;; copied, so a file changed since it was verified can't reach a tensor. Returns "" or the reason.
+  (def- load-window! ((sh CkptShard) (tmp i64) (dst i64) (at i64) (n i64)) -> str !ffi
+    (if (fx= n 0)
+      ""
+      (let* ((i (fx/ at 65536)) (from (fx* i 65536)) (left (fx- (ckptshard-total sh) from))
+             (size (if (fx< left 65536) left 65536)) (skip (fx- at from)) (room (fx- size skip)) (k (if (fx< n room) n room)))
+        (cond
+          ((not (bulk/pread-native-exact! (ckptshard-fd sh) tmp (fx+ (ckptshard-start sh) from) size)) "pread failed")
+          ((not (= (ffi-xxh64 tmp size 0) (ffi-read-u64 (ckptshard-guards sh) (fx* i 8))))
+           "checkpoint modified after verification (TOCTOU)")
+          (t (ffi-copy-at dst 0 tmp skip k)
+             (load-window! sh tmp (fx+ dst k) (fx+ at k) (fx- n k)))))))
+
+  ;; Loads one slice. nums is the handle, the destination and source offsets in elements, and the count, where 0
+  ;; means a whole tensor of the same size. The offsets are bounded by real tensors before they're multiplied.
+  (def- load-one! ((st rt/RtState) (sh CkptShard) (name str) (nums (list int))) -> Res !ffi
+    (let* ((h (small (car nums))) (r (if (fx< h 0) (fault 0) (rt/rt-tensor-get st h)))
+           (it (map-get-or (ckptshard-items sh) name nil))
+           (fail (lambda ((why str)) -> Res (bad "ERR_INVALID_ARG" (cat "CKPT_LOAD_SLICE: " why " for '" name "'")))))
+      (cond
+        ((or (eq (car r) 'err) (not (writable? st (cdr r))))
+         (bad "ERR_INVALID_ARG" "CKPT_LOAD_SLICE: invalid, mmap, or kv_pool destination handle"))
+        ((or (fx= (len name) 0) (fx> (len name) 63))
+         (bad "ERR_INVALID_ARG" (cat "CKPT_LOAD_SLICE: tensor '" name "' not found in shard")))
+        ((null it) (fail "not found in shard"))
+        ((not (fx= (ckptitem-dtype it) (rt/tensorslot-dtype (cdr r)))) (fail "dtype mismatch"))
+        (t (let* ((slot (cdr r)) (dst (nth 1 nums)) (src (nth 2 nums)) (whole (= (nth 3 nums) 0))
+                  (n (if whole (ckptitem-numel it) (nth 3 nums))) (w (rt/dtype-size (ckptitem-dtype it))))
+             (cond
+               ((and whole (or (> dst 0) (> src 0) (not (fx= (ckptitem-numel it) (rt/tensorslot-numel slot)))))
+                (fail "whole-tensor size mismatch"))
+               ((or (> (+ src n) (ckptitem-numel it)) (> (+ dst n) (rt/tensorslot-numel slot))) (fail "slice bounds overflow"))
+               (t (let* ((tmp (alloc! 65536))
+                         (why (load-window! sh tmp (fx+ (rt/tensorslot-host-ptr slot) (fx* (small dst) w))
+                                            (fx+ (ckptitem-off it) (fx* (small src) w)) (fx* (small n) w))))
+                    (release! tmp 65536)
+                    (if (equal why "") (rt/ok-val 0)
+                      (bad "ERR_IO" (cat "CKPT_LOAD_SLICE: " why " for '" name "'")))))))))))
+
+  ;; Loads slices in order, stopping at the first failure.
+  (def- load-items! ((st rt/RtState) (sh CkptShard) (items (list (pair str (list int))))) -> Res !ffi
+    (if (null items)
+      (rt/ok-val 0)
+      (let ((r (load-one! st sh (car (car items)) (cdr (car items)))))
+        (if (eq (car r) 'err) r (load-items! st sh (cdr items))))))
+
+  ;; Verifies a shard before its first slice, then loads items. An empty list doesn't trigger verification.
+  (def- load-slices! ((st rt/RtState) (ses CompatSession) (id i64) (items (list (pair str (list int))))) -> Res !ffi
+    (let* ((sh (map-get (ckptstate-shards (compatsession-ckpt ses)) id))
+           (v (if (or (ckptshard-verified sh) (null items)) (rt/ok-val sh) (verify-shard sh))))
+      (if (eq (car v) 'err)
+        v
+        (progn (save-shard! st ses id (cdr v)) (load-items! st (cdr v) items)))))
+
+  ;; Whether a shard id is open.
+  (def- shard? ((ses CompatSession) (id i64)) -> bool
+    (and (fx>= id 0) (map-has (ckptstate-shards (compatsession-ckpt ses)) id)))
+
+  ;; Message for a shard that isn't open. The slice verbs have always reported it as a parse error.
+  (def- shard-msg () -> str "invalid checkpoint shard id or arguments")
+
+  ;; CKPT_LOAD_SLICE.
+  (def- load-slice! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let ((nums (if (argc? args 3 6)
+                  (u64-list (list (nth 2 args) (tok-or args 3 "0") (tok-or args 4 "0") (tok-or args 5 "0")) nil)
+                  nil))
+          (id (if (null args) -1 (int-tok (car args) 0 31))))
+      (cond
+        ((or (null nums) (fx< id 0)) (ckpt-usage))
+        ((not (shard? ses id)) (bad "ERR_PARSE" (shard-msg)))
+        (t (let ((r (load-slices! st ses id (list (cons (nth 1 args) nums))))) (if (eq (car r) 'err) r (rt/ok-val "")))))))
+
+  ;; CKPT_LOAD_SLICE_MANY takes up to 48 slices.
+  (def- load-slice-many! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let ((id (if (null args) -1 (int-tok (car args) 0 31))) (n (if (fx>= (length args) 2) (int-tok (nth 1 args) 1 48) -1)))
+      (cond
+        ((or (fx< id 0) (fx< n 0) (not (fx= (length args) (fx+ 2 (fx* 5 n))))) (ckpt-usage))
+        ((not (shard? ses id)) (bad "ERR_PARSE" (shard-msg)))
+        (t (let* ((items (batch-items (cdr (cdr args)) 5 nil)) (r (load-slices! st ses id (car items))))
+             (cond
+               ((eq (car r) 'err) r)
+               ((cdr items) (rt/ok-val (str n)))
+               (t (bad-item "CKPT_LOAD_SLICE_MANY" (length (car items))))))))))
+
+  ;; Closes a shard's file and frees its guards.
+  (def- drop-shard! ((sh CkptShard)) -> i64 !ffi
+    (release! (ckptshard-guards sh) (guard-bytes sh))
+    (cio-close (ckptshard-fd sh)))
+
+  ;; CKPT_LOAD_VERIFY and CKPT_LOAD_CLOSE. An explicit verify always reads the file again.
+  (def- load-by-id! ((st rt/RtState) (ses CompatSession) (args (list str)) (close? bool)) -> Res !ffi
+    (let ((id (if (fx= (length args) 1) (int-tok (car args) 0 31) -1)) (ck (compatsession-ckpt ses)))
+      (if (not (shard? ses id))
+        (bad "ERR_INVALID_ARG" (shard-msg))
+        (let ((sh (map-get (ckptstate-shards ck) id)))
+          (if close?
+            (progn
+              (drop-shard! sh)
+              (save-ckpt! st ses (ckptstate-with-shards ck (map-del (ckptstate-shards ck) id)))
+              (rt/ok-val ""))
+            (let ((v (verify-shard sh)))
+              (if (eq (car v) 'err) v
+                (progn (save-shard! st ses id (cdr v)) (rt/ok-val (cat "verified " (str (ckptshard-total sh))))))))))))
+
+  ;; Address of a shared buffer the caller has checked for.
+  (def- arena-base ((ar (? BulkArena))) -> i64 (if (null ar) 0 (bulkarena-base ar)))
+
+  ;; ---- Bulk frames ----
+  ;;
+  ;; A frame is "MLB1", a u32 count, 32 bytes per tensor (dtype, zero, count, offset, bytes, handle) and the values,
+  ;; each aligned to eight bytes. Shared memory carries a u64 before the frame: the client's ticket on the way in,
+  ;; our stamp on the way out. Offsets are relative to the frame.
+
+  ;; Largest frame.
+  (def- max-frame () -> i64 67108864)
+  ;; Bytes in a shared buffer. The slack past the largest frame holds the ticket.
+  (def- arena-bytes () -> i64 69206016)
+
+  ;; Rounds up to a multiple of eight.
+  (def- align8 ((n i64)) -> i64 (fxand (fx+ n 7) -8))
+
+  ;; Whether [a, a + an) and [b, b + bn) share a byte. Neither address is negative, so no step can overflow.
+  (def- overlap? ((a i64) (an i64) (b i64) (bn i64)) -> bool
+    (and (fx> an 0) (fx> bn 0) (if (fx< a b) (fx< (fx- b a) an) (fx< (fx- a b) bn))))
+
+  ;; Whether ranges, given by their sorted starts and a size for each, follow each other without overlap.
+  (def- in-order? ((starts (list i64)) (sizes (map i64 i64))) -> bool
+    (or (null starts) (null (cdr starts))
+        (and (not (overlap? (car starts) (map-get sizes (car starts)) (cadr starts) (map-get sizes (cadr starts))))
+             (in-order? (cdr starts) sizes))))
+
+  ;; Whether no two upload targets share a byte. Empty ones don't count. O(n log n).
+  (def- disjoint? ((ents (list BulkEnt)) (starts (list i64)) (sizes (map i64 i64))) -> bool
+    (if (null ents)
+      (in-order? (s/sort-i64s starts) sizes)
+      (let ((p (bulkent-ptr (car ents))) (n (bulkent-bytes (car ents))))
+        (cond
+          ((fx= n 0) (disjoint? (cdr ents) starts sizes))
+          ((map-has sizes p) nil)
+          (t (disjoint? (cdr ents) (cons p starts) (map-put sizes p n)))))))
+
+  ;; Checks descriptors i to n against the frame and, for an update, against live tensors. The header is a private
+  ;; copy, so a client writing to shared memory can't change what was checked. seen holds the targets so far.
+  (def- parse-ents ((st rt/RtState) (h str) (i i64) (n i64) (end i64) (size i64) (into bool) (seen (map i64 bool))
+                    (acc (list BulkEnt))) -> Res !ffi
+    (if (fx= i n)
+      (cond
+        ((not (fx= end size)) (bad "ERR_INVALID_ARG" "trailing bulk bytes"))
+        ((and into (not (disjoint? acc nil (map)))) (bad "ERR_INVALID_ARG" "overlapping bulk upload targets"))
+        (t (rt/ok-val (make-bulkframe (reverse acc) size))))
+      (let* ((d (fx+ 8 (fx* i 32))) (dt (bytes-u32-at h d)) (w (rt/dtype-size dt)) (numel (small (bytes-u64-at h (fx+ d 8))))
+             (off (align8 end)) (raw (bytes-u64-at h (fx+ d 24))) (id (small raw)))
+        (cond
+          ((or (fx< w 0) (not (fx= (bytes-u32-at h (fx+ d 4)) 0))) (bad "ERR_INVALID_ARG" "invalid bulk dtype/reserved"))
+          ((or (fx< numel 0) (fx> numel (fx/ (max-frame) w))) (bad "ERR_INVALID_ARG" "bulk numel overflow"))
+          ((or (not (fx= (bytes-u32-at h (fx+ d 16)) off)) (not (fx= (bytes-u32-at h (fx+ d 20)) (fx* numel w)))
+               (fx> (fx+ off (fx* numel w)) size))
+           (bad "ERR_INVALID_ARG" "invalid bulk byte offset/length"))
+          ((not into)
+           (if (> raw 0) (bad "ERR_INVALID_ARG" "new upload has a target handle")
+             (parse-ents st h (fx+ i 1) n (fx+ off (fx* numel w)) size into seen
+                         (cons (make-bulkent 0 dt numel off (fx* numel w) 0 nil) acc))))
+          (t (let ((r (if (fx< id 0) (fault 0) (rt/rt-tensor-get st id))))
+               (cond
+                 ((eq (car r) 'err) (bad "ERR_STALE_HANDLE" "stale bulk upload target"))
+                 ((not (and (fx= dt (rt/tensorslot-dtype (cdr r))) (fx= numel (rt/tensorslot-numel (cdr r)))
+                            (writable? st (cdr r))))
+                  (bad "ERR_INVALID_ARG" "invalid bulk upload target"))
+                 ((map-has seen id) (bad "ERR_INVALID_ARG" "duplicate bulk upload target"))
+                 (t (parse-ents st h (fx+ i 1) n (fx+ off (fx* numel w)) size into (map-put seen id t)
+                                (cons (make-bulkent id dt numel off (fx* numel w) (rt/tensorslot-host-ptr (cdr r)) nil) acc))))))))))
+
+  ;; Checks the frame of size bytes at base.
+  (def- parse-frame ((st rt/RtState) (base i64) (size i64) (into bool)) -> Res !ffi
+    (let ((magic (ffi-read-u32 base 0)) (n (ffi-read-u32 base 4)))
+      (cond
+        ((not (fx= magic 826428493)) (bad "ERR_PARSE" "invalid bulk header"))
+        ((or (fx= n 0) (fx> n 256)) (bad "ERR_PARSE" "invalid bulk count"))
+        ((fx> (fx+ 8 (fx* n 32)) size) (bad "ERR_PARSE" "truncated bulk descriptors"))
+        (t (parse-ents st (ffi-read-str base (fx+ 8 (fx* n 32))) 0 n (fx+ 8 (fx* n 32)) size into (map) nil)))))
+
+  ;; Handles of a frame, in order.
+  (def- ent-handles ((ents (list BulkEnt)) (acc (list i64))) -> (list i64)
+    (if (null ents) (reverse acc) (ent-handles (cdr ents) (cons (bulkent-handle (car ents)) acc))))
+
+  ;; Allocates a tensor for each entry of a new upload, or none at all.
+  (def- alloc-ents! ((st rt/RtState) (ents (list BulkEnt)) (acc (list BulkEnt))) -> Res !ffi
+    (if (null ents)
+      (rt/ok-val (reverse acc))
+      (let* ((e (car ents)) (r (rt/rt-tensor-alloc! st (bulkent-dtype e) (list (bulkent-numel e)) nil)))
+        (if (eq (car r) 'err)
+          (progn (free-all! st (ent-handles acc nil)) (bad "ERR_OOM" "bulk tensor allocation failed"))
+          (alloc-ents! st (cdr ents)
+            (cons (make-bulkent (rt/tensorslot-handle (cdr r)) (bulkent-dtype e) (bulkent-numel e) (bulkent-off e)
+                                (bulkent-bytes e) (rt/tensorslot-host-ptr (cdr r)) nil) acc))))))
+
+  ;; Copies frame bytes lo to hi into the tensors they belong to, and tells whether there were any.
+  (def- copy-in! ((base i64) (ents (list BulkEnt)) (lo i64) (hi i64) (any bool)) -> bool !ffi
+    (if (null ents)
+      any
+      (let* ((e (car ents)) (a (if (fx> (bulkent-off e) lo) (bulkent-off e) lo))
+             (end (fx+ (bulkent-off e) (bulkent-bytes e))) (b (if (fx< end hi) end hi)))
+        (if (fx< a b) (rt/rt-memcpy (fx+ (bulkent-ptr e) (fx- a (bulkent-off e))) (fx+ base a) (fx- b a)) 0)
+        (copy-in! base (cdr ents) lo hi (or any (fx< a b))))))
+
+  ;; ---- Upload lanes ----
+
+  ;; Parsed upload arguments. buf is 0 for the session's own buffer, and upto is below size for a staged part.
+  (struct BulkArgs (size i64) (ticket int) (upto i64) (buf i64))
+
+  ;; Parses the arguments of lane 0 blob, 1 ring, 2 shared buffer or 3 text, or returns nil.
+  (def- upload-args ((lane i64) (args (list str))) -> (? BulkArgs)
+    (let* ((n (length args)) (size (if (fx= n 0) -1 (small (u64-tok (car args))))) (opt (tok-or args 2 "")))
+      (if (or (fx< size 8) (fx> size (max-frame)) (not (or (fx= n (if (fx= lane 0) 1 2)) (and (fx= lane 2) (fx= n 3)))))
+        nil
+        (let* ((ticket (if (or (fx= lane 1) (fx= lane 2)) (u64-tok (nth 1 args)) 0)) (buf? (s/starts-with opt "@"))
+               (buf (if (and buf? (fx<= (len opt) 24)) (u64-of (sub opt 1 (len opt))) 0))
+               (upto (if (and (fx= n 3) (not buf?)) (small (u64-tok opt)) size)))
+          (if (or (< ticket 0) (fx< upto 0) (fx> upto size) (and buf? (<= buf 0)))
+            nil
+            (make-bulkargs size ticket upto (small buf)))))))
+
+  ;; Accepts a ticket if it is newer than the last and is the one the client stamped.
+  (def- fresh-ticket? ((base i64) (ticket int) (last int)) -> bool !ffi
+    (and (> ticket last) (= (ffi-read-u64 base 0) ticket)))
+
+  ;; The reply to a reused or unstamped ticket.
+  (def- stale-ticket () -> Res (bad "ERR_INVALID_ARG" "stale bulk upload ticket"))
+  ;; The reply when a shared buffer was never reserved.
+  (def- no-arena () -> Res (bad "ERR_INVALID_ARG" "bulk arena is not reserved"))
+
+  ;; Checks the ticket of a shared frame and records it: (session . frame address). A ticket is spent even if its
+  ;; frame turns out to be bad.
+  (def- shared-frame! ((st rt/RtState) (ses CompatSession) (a BulkArgs)) -> Res !ffi
+    (let* ((bk (compatsession-bulk ses)) (id (bulkargs-buf a))
+           (ar (if (fx= id 0) (bulkstate-in bk) (map-get-or (bulkstate-bufs bk) id nil))))
+      (cond
+        ((null ar) (if (fx= id 0) (no-arena) (bad "ERR_INVALID_ARG" "unknown or released upload buffer")))
+        ((not (fresh-ticket? (bulkarena-base ar) (bulkargs-ticket a) (bulkarena-ticket ar))) (stale-ticket))
+        (t (let ((next (bulkarena-with-ticket ar (bulkargs-ticket a))))
+             (rt/ok-val
+               (cons (save-bulk! st ses (if (fx= id 0) (bulkstate-with-in bk next)
+                                          (bulkstate-with-bufs bk (map-put (bulkstate-bufs bk) id next))))
+                     (fx+ (bulkarena-base ar) 8))))))))
+
+  ;; Finds a frame at the end of the request ring, which leaves the front to the command line that announces it.
+  (def- ring-frame! ((st rt/RtState) (ses CompatSession) (a BulkArgs)) -> Res !ffi
+    (let* ((bk (compatsession-bulk ses)) (ring (bulkstate-ring bk)) (size (bulkargs-size a)))
+      (if (or (null ring) (fx> size 262144) (fx> (fx+ size 136) (bulkring-cap ring)))
+        (bad "ERR_INVALID_ARG" "bulk frame does not fit in the SHM request tail")
+        (let ((base (fx+ (bulkring-req ring) (fx- (fx- (bulkring-cap ring) size) 8))))
+          (if (not (fresh-ticket? base (bulkargs-ticket a) (bulkring-ticket ring)))
+            (stale-ticket)
+            (rt/ok-val (cons (save-bulk! st ses (bulkstate-with-ring bk (bulkring-with-ticket ring (bulkargs-ticket a))))
+                             (fx+ base 8))))))))
+
+  ;; Claims bulk-in.bin, which can be used once: its name goes away as soon as it's open. Returns the fd or -1.
+  (def- claim-blob! ((root i64) (size i64)) -> i64 !ffi
+    (let ((p (own-place root "bulk-in.bin")))
+      (if (null p) -1
+        (let ((fd (open-regular p)))
+          (if (fx>= fd 0) (cio-unlinkat (place-dir p) (place-leaf p) 0) 0)
+          (close-place! p)
+          (cond
+            ((fx< fd 0) -1)
+            ((fx= (pg/path-guard-fd-size fd) size) fd)
+            (t (cio-close fd) -1))))))
+
+  ;; Reads the blob into a private buffer of size bytes.
+  (def- read-blob! ((root i64) (buf i64) (size i64)) -> Res !ffi
+    (let ((fd (claim-blob! root size)))
+      (if (fx< fd 0)
+        (bad "ERR_IO" "missing, truncated or invalid bulk upload blob")
+        (let ((ok (bulk/pread-native-exact! fd buf 0 size)))
+          (cio-close fd)
+          (if ok (rt/ok-val 0) (bad "ERR_IO" "truncated bulk upload"))))))
+
+  ;; Seven bits from each of eight characters starting at i, least significant first, or -1 when a character lacks
+  ;; the marker bit. 56 bits fit a fixnum.
+  (def- septets ((x str) (i i64) (k i64) (acc i64)) -> i64
+    (if (fx< k 0)
+      acc
+      (let ((b (byte x (fx+ i k)))) (if (fx< b 128) -1 (septets x i (fx- k 1) (fxor (fxshl acc 7) (fxand b 127)))))))
+
+  ;; Stores the low k bytes of v and returns what's left of it.
+  (def- put-bytes! ((buf i64) (off i64) (v i64) (k i64)) -> i64 !ffi
+    (if (fx= k 0) v (progn (ffi-write-u8 buf off (fxand v 255)) (put-bytes! buf (fx+ off 1) (fxshr v 8) (fx- k 1)))))
+
+  ;; Decodes a frame of n bytes from the request line. Padding bits after the last byte must be zero.
+  (def- decode-text! ((x str) (g i64) (buf i64) (n i64)) -> bool !ffi
+    (let ((off (fx* g 7)))
+      (if (fx>= off n)
+        t
+        (let ((v (septets x (fx* g 8) 7 0)) (k (if (fx< (fx- n off) 7) (fx- n off) 7)))
+          (and (fx>= v 0) (fx= (put-bytes! buf off v k) 0) (decode-text! x (fx+ g 1) buf n))))))
+
+  ;; Fills a private buffer from the blob or text lane.
+  (def- private-frame! ((ses CompatSession) (lane i64) (args (list str)) (buf i64) (size i64)) -> Res !ffi
+    (cond
+      ((fx= lane 0) (read-blob! (compatsession-dir ses) buf size))
+      ((and (fx= (len (nth 1 args)) (fx* 8 (fx/ (fx+ size 6) 7))) (decode-text! (nth 1 args) 0 buf size)) (rt/ok-val 0))
+      (t (bad "ERR_PARSE" "invalid bulk text frame"))))
+
+  ;; Adds one call to the counters when profiling is on.
+  (def- profiled ((bk BulkState) (up? bool) (t0 i64) (t1 i64) (t2 i64) (t3 i64) (t4 i64)) -> BulkState
+    (if (not (bulkstate-profile bk))
+      bk
+      (let* ((c (if up? (bulkstate-up bk) (bulkstate-down bk)))
+             (next (list (fx+ (nth 0 c) (fx- t1 t0)) (fx+ (nth 1 c) (fx- t2 t1)) (fx+ (nth 2 c) (fx- t3 t2))
+                         (fx+ (nth 3 c) (fx- t4 t3)) (fx+ (nth 4 c) 1))))
+        (if up? (bulkstate-with-up bk next) (bulkstate-with-down bk next)))))
+
+  ;; Checks the whole frame at base, then allocates, then copies, so a bad frame changes nothing. t0 is when the
+  ;; request began.
+  (def- apply-frame! ((st rt/RtState) (ses CompatSession) (base i64) (size i64) (into bool) (t0 i64)) -> Res !ffi
+    (let* ((f (parse-frame st base size into)) (t1 (now-ns))
+           (ents (cond ((eq (car f) 'err) f)
+                       (into (rt/ok-val (bulkframe-ents (cdr f))))
+                       (t (alloc-ents! st (bulkframe-ents (cdr f)) nil)))))
+      (if (eq (car ents) 'err)
+        ents
+        (let* ((t2 (now-ns)) (_ (copy-in! base (cdr ents) 0 size nil)) (t3 (now-ns)) (text (words (ent-handles (cdr ents) nil))))
+          (save-bulk! st ses (profiled (compatsession-bulk ses) t t0 t1 t2 t3 (now-ns)))
+          (rt/ok-val text)))))
+
+  ;; Drops a staged upload. New tensors are freed. A partial in-place update can't be undone, so it poisons the
+  ;; state unless nothing had been copied yet.
+  (def- abort-part! ((st rt/RtState) (ses CompatSession)) -> CompatSession !ffi
+    (let ((p (bulkstate-part (compatsession-bulk ses))))
+      (cond
+        ((null p) ses)
+        (t (cond
+             ((not (bulkpart-into p)) (free-all! st (ent-handles (bulkframe-ents (bulkpart-frame p)) nil)))
+             ((bulkpart-queued p) (rt/rt-set-poisoned! st)))
+           (save-bulk! st ses (bulkstate-with-part (compatsession-bulk ses) nil))))))
+
+  ;; Whether each nonempty tensor of a staged upload is still the one it started with, and still ours to write.
+  (def- ents-live? ((st rt/RtState) (ents (list BulkEnt))) -> bool !ffi
+    (or (null ents)
+        (let ((r (rt/rt-tensor-get st (bulkent-handle (car ents)))))
+          (and (or (fx= (bulkent-bytes (car ents)) 0)
+                   (and (eq (car r) 'ok) (fx= (rt/tensorslot-host-ptr (cdr r)) (bulkent-ptr (car ents)))
+                        (writable? st (cdr r))))
+               (ents-live? st (cdr ents))))))
+
+  ;; Whether a request continues the staged upload.
+  (def- continues? ((st rt/RtState) (p (? BulkPart)) (a BulkArgs) (into bool)) -> bool !ffi
+    (and p (= (bulkpart-ticket p) (bulkargs-ticket a)) (eq (bulkpart-into p) into)
+         (fx= (bulkframe-size (bulkpart-frame p)) (bulkargs-size a))
+         (or (fx> (bulkargs-upto a) (bulkpart-done p))
+             (and (fx= (bulkargs-upto a) (bulkpart-done p)) (fx= (bulkargs-upto a) (bulkargs-size a))))
+         (ents-live? st (bulkframe-ents (bulkpart-frame p)))))
+
+  ;; Begins a staged upload as (session . part): checks the ticket and descriptors and allocates every tensor.
+  (def- begin-part! ((st rt/RtState) (ses CompatSession) (a BulkArgs) (into bool)) -> Res !ffi
+    (let ((src (shared-frame! st ses a)))
+      (if (eq (car src) 'err)
+        src
+        (let* ((base (cdr (cdr src))) (f (parse-frame st base (bulkargs-size a) into))
+               (ents (cond ((eq (car f) 'err) f)
+                           (into (rt/ok-val (bulkframe-ents (cdr f))))
+                           (t (alloc-ents! st (bulkframe-ents (cdr f)) nil)))))
+          (if (eq (car ents) 'err)
+            ents
+            (let (((ses1 CompatSession) (car (cdr src))))
+              (rt/ok-val (cons ses1 (make-bulkpart (make-bulkframe (cdr ents) (bulkargs-size a)) (bulkargs-ticket a) into
+                                                   (fx+ 8 (fx* 32 (length (cdr ents)))) nil)))))))))
+
+  ;; Copies the next part. Intermediate parts reply with nothing, and the last one with the handles. The payload
+  ;; may still be arriving, but the descriptors were fixed by the first part.
+  (def- upload-part! ((st rt/RtState) (ses0 CompatSession) (a BulkArgs) (into bool)) -> Res !ffi
+    (let* ((old (bulkstate-part (compatsession-bulk ses0))) (go (continues? st old a into))
+           (ses (if go ses0 (abort-part! st ses0))))
+      (if (rt/rt-poisoned? st)
+        (bad "ERR_SESSION_POISONED" "abandoned staged bulk update")
+        (let ((r (if go (rt/ok-val (cons ses old)) (begin-part! st ses a into))))
+          (if (eq (car r) 'err)
+            r
+            (let* (((ses1 CompatSession) (car (cdr r))) (bk (compatsession-bulk ses1)) ((p BulkPart) (cdr (cdr r)))
+                   (ents (bulkframe-ents (bulkpart-frame p))) (upto (bulkargs-upto a))
+                   (any (copy-in! (fx+ (arena-base (bulkstate-in bk)) 8) ents (bulkpart-done p) upto (bulkpart-queued p))))
+              (if (fx< upto (bulkargs-size a))
+                (progn
+                  (save-bulk! st ses1 (bulkstate-with-part bk
+                    (make-bulkpart (bulkpart-frame p) (bulkpart-ticket p) into
+                                   (if (fx> upto (bulkpart-done p)) upto (bulkpart-done p)) any)))
+                  (rt/ok-val ""))
+                (progn (save-bulk! st ses1 (bulkstate-with-part bk nil)) (rt/ok-val (words (ent-handles ents nil)))))))))))
+
+  ;; An upload that arrives in one piece.
+  (def- upload-whole! ((st rt/RtState) (ses CompatSession) (lane i64) (into bool) (args (list str)) (a BulkArgs)
+                       (t0 i64)) -> Res !ffi
+    (let ((size (bulkargs-size a)))
+      (cond
+        ((or (fx= lane 1) (fx= lane 2))
+         (let ((src (if (fx= lane 1) (ring-frame! st ses a) (shared-frame! st ses a))))
+           (if (eq (car src) 'err) src (apply-frame! st (car (cdr src)) (cdr (cdr src)) size into t0))))
+        ((and (fx= lane 3) (fx> size 65536)) (bad "ERR_INVALID_ARG" "bulk text frame exceeds 64 KiB"))
+        (t (let ((buf (alloc! size)))
+             (if (= buf 0)
+               (bad "ERR_OOM" "bulk host buffer allocation failed")
+               (let* ((r (private-frame! ses lane args buf size))
+                      (out (if (eq (car r) 'err) r (apply-frame! st ses buf size into t0))))
+                 (ffi-free-buf buf size)
+                 out)))))))
+
+  ;; All UPLOAD_MULTI verbs that carry a frame. Only the session's own shared buffer takes staged parts, and any
+  ;; other upload ends the one in progress.
+  (def- upload! ((st rt/RtState) (ses CompatSession) (lane i64) (into bool) (overlap bool) (args (list str))) -> Res !ffi
+    (let ((a (upload-args lane args)) (t0 (now-ns)))
+      (cond
+        ((null a) (abort-part! st ses) (bad "ERR_PARSE" "invalid bulk upload size or ticket"))
+        ((and (not overlap) (fx= lane 2) (fx= (bulkargs-buf a) 0)
+              (or (fx< (bulkargs-upto a) (bulkargs-size a)) (continues? st (bulkstate-part (compatsession-bulk ses)) a into)))
+         (upload-part! st ses a into))
+        (t (let ((ses1 (abort-part! st ses)))
+             (cond
+               ((and overlap (fx< (bulkargs-upto a) (bulkargs-size a)))
+                (bad "ERR_PARSE" "overlap bulk upload takes no staged part"))
+               ((rt/rt-poisoned? st) (bad "ERR_SESSION_POISONED" "abandoned staged bulk update"))
+               (t (upload-whole! st ses1 lane into args a t0))))))))
+
+  ;; ---- Shared buffers ----
+
+  ;; Creates a sealed memfd, maps it and links it into the session directory for the client, or returns nil.
+  ;; Sealing its size means a client can't shrink it under our mapping. The link names our descriptor through /proc,
+  ;; so only processes that may inspect this one can follow it.
+  (def- open-arena! ((root i64) (name str)) -> (? BulkArena) !ffi
+    (let ((p (own-place root name)))
+      (if (null p)
+        nil
+        (let* ((fd (cio-memfd "alien-ml-bulk" 3))
+               (ok (and (fx>= fd 0) (fx= (cio-fchmod fd 384) 0) (fx= (cio-ftruncate fd (arena-bytes)) 0)
+                        (fx= (cio-fcntl fd 1033 7) 0)))
+               (base (if ok (small (cio-mmap 0 (arena-bytes) 3 1 fd 0)) -1))
+               (mapped (fx>= base 0))
+               (linked (and mapped (fx= (cio-symlinkat (cat "/proc/" (str (cio-getpid)) "/fd/" (str fd)) (place-dir p) name) 0))))
+          (close-place! p)
+          (cond
+            (linked
+             (make-bulkarena base fd 0 name))
+            (t (if mapped (cio-munmap base (arena-bytes)) 0)
+               (if (fx>= fd 0) (cio-close fd) 0)
+               nil))))))
+
+  ;; Unmaps and closes a buffer. Clients that mapped it keep their own view.
+  (def- drop-arena! ((ar (? BulkArena))) -> i64 !ffi
+    (if (null ar) 0 (progn (cio-munmap (bulkarena-base ar) (arena-bytes)) (cio-close (bulkarena-fd ar)))))
+
+  ;; Drops upload buffers whose link the client removed, which is how it releases one.
+  (def- reap-bufs ((root i64) (ids (list i64)) (bufs (map i64 BulkArena))) -> (map i64 BulkArena) !ffi
+    (if (null ids)
+      bufs
+      (let* ((ar (map-get bufs (car ids)))
+             (info (file-info root (bulkarena-name ar) 256))
+             (gone (and info (fx= (fileinfo-kind info) 0))))
+        (if gone (drop-arena! ar) 0)
+        (reap-bufs root (cdr ids) (if gone (map-del bufs (car ids)) bufs)))))
+
+  ;; Reaps released upload buffers and saves the session.
+  (def- reap! ((st rt/RtState) (ses CompatSession)) -> CompatSession !ffi
+    (let* ((bk (compatsession-bulk ses)) (bufs (bulkstate-bufs bk)))
+      (save-bulk! st ses (bulkstate-with-bufs bk (reap-bufs (compatsession-dir ses) (map-keys bufs) bufs)))))
+
+  ;; UPLOAD_MULTI_RESERVE. Reserving in or out twice is harmless; ulbuf makes a new buffer each time, 32 at most.
+  (def- bulk-reserve! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let* ((what (tok-or args 0 "")) (cap (u64-tok (tok-or args 1 "0"))) (bk (compatsession-bulk ses)) (in? (equal what "in")))
+      (cond
+        ((or (not (argc? args 1 2)) (< cap 0) (> cap (max-frame)) (not (or in? (equal what "out") (equal what "ulbuf"))))
+         (bad "ERR_PARSE" "expected UPLOAD_MULTI_RESERVE in|out|ulbuf [cap]"))
+        ((equal what "ulbuf")
+         (let* ((ses1 (reap! st ses)) (bk1 (compatsession-bulk ses1)) (id (fx+ (bulkstate-last-buf bk1) 1))
+                (full (fx>= (len (bulkstate-bufs bk1)) 32))
+                (ar (if full nil (open-arena! (compatsession-dir ses1) (cat "bulk-ulbuf-" (str id) ".bin"))))
+                (bk2 (if full bk1 (bulkstate-with-last-buf bk1 id))))
+           (save-bulk! st ses1 (if (null ar) bk2 (bulkstate-with-bufs bk2 (map-put (bulkstate-bufs bk2) id ar))))
+           (if (null ar) (bad "ERR_UNSUPPORTED" "bulk upload buffer unavailable") (rt/ok-val (str id)))))
+        ((if in? (bulkstate-in bk) (bulkstate-out bk)) (rt/ok-val ""))
+        (t (let ((ar (open-arena! (compatsession-dir ses) (if in? "bulk-arena-in.bin" "bulk-arena-out.bin"))))
+             (if (null ar)
+               (bad "ERR_UNSUPPORTED" "bulk arena unavailable")
+               (progn (save-bulk! st ses (if in? (bulkstate-with-in bk ar) (bulkstate-with-out bk ar))) (rt/ok-val ""))))))))
+
+  ;; Counters of one direction in reply order. The second is copies from pinned memory, of which there are none.
+  (def- profile-text ((c (list i64))) -> str (words (list (nth 4 c) 0 (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c))))
+
+  ;; UPLOAD_MULTI_PROFILE. reset starts counting from zero, and reading the counters stops it.
+  (def- bulk-profile! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let* ((reset (and (fx= (length args) 1) (equal (car args) "reset")))
+           (bk (compatsession-bulk (reap! st ses))) (zero (list 0 0 0 0 0)))
+      (cond
+        ((not (or (null args) reset)) (bad "ERR_PARSE" "expected UPLOAD_MULTI_PROFILE [reset]"))
+        (reset (save-bulk! st ses (bulkstate-with-down (bulkstate-with-up (bulkstate-with-profile bk t) zero) zero))
+               (rt/ok-val ""))
+        (t (save-bulk! st ses (bulkstate-with-profile bk nil))
+           (rt/ok-val (cat (profile-text (bulkstate-up bk)) " / " (profile-text (bulkstate-down bk))))))))
+
+  ;; ---- Downloads ----
+
+  ;; Lays out a reply frame for live tensors. A handle may appear more than once.
+  (def- describe ((st rt/RtState) (hs (list int)) (end i64) (acc (list BulkEnt))) -> Res !ffi
+    (if (null hs)
+      (rt/ok-val (make-bulkframe (reverse acc) end))
+      (let* ((id (small (car hs))) (r (if (fx< id 0) (fault 0) (rt/rt-tensor-get st id))) (off (align8 end)))
+        (if (eq (car r) 'err)
+          (bad "ERR_STALE_HANDLE" "stale bulk download handle")
+          (let* ((slot (cdr r)) (n (rt/tensorslot-nbytes slot)))
+            (if (or (fx> off (max-frame)) (fx> n (fx- (max-frame) off)))
+              (bad "ERR_TOO_LARGE" "bulk download exceeds cap")
+              (describe st (cdr hs) (fx+ off n)
+                (cons (make-bulkent id (rt/tensorslot-dtype slot) (rt/tensorslot-numel slot) off n
+                                    (rt/tensorslot-host-ptr slot) (rt/tensorslot-borrowed slot)) acc))))))))
+
+  ;; Encodes descriptors.
+  (def- encode-ents ((ents (list BulkEnt)) (acc (list str))) -> str
+    (if (null ents)
+      (bytes-concat (reverse acc))
+      (let ((e (car ents)))
+        (encode-ents (cdr ents)
+          (cons (cat (bytes-u32 (bulkent-dtype e)) (bytes-u32 0) (bytes-u64 (bulkent-numel e)) (bytes-u32 (bulkent-off e))
+                     (bytes-u32 (bulkent-bytes e)) (bytes-u64 (bulkent-handle e))) acc)))))
+
+  ;; Copies tensors into a frame, zeroing the gaps so that no stale bytes leak to the client. Returns false at the first
+  ;; tensor whose memory is gone.
+  (def- copy-out! ((base i64) (ents (list BulkEnt)) (end i64)) -> bool !ffi
+    (if (null ents)
+      t
+      (let ((e (car ents)))
+        (if (fx> (bulkent-off e) end) (ffi-memset (fx+ base end) 0 (fx- (bulkent-off e) end)) 0)
+        (and (read-tensor! (fx+ base (bulkent-off e)) (bulkent-ptr e) (bulkent-bytes e) (bulkent-borrowed e))
+             (copy-out! base (cdr ents) (fx+ (bulkent-off e) (bulkent-bytes e)))))))
+
+  ;; Writes a whole frame at base, or returns false.
+  (def- write-frame! ((base i64) (f BulkFrame)) -> bool !ffi
+    (let* ((n (length (bulkframe-ents f))) (head (cat "MLB1" (bytes-u32 n) (encode-ents (bulkframe-ents f) nil))))
+      (ffi-write-bytes base (len head) head)
+      (copy-out! base (bulkframe-ents f) (len head))))
+
+  ;; The error for a frame that write-frame! couldn't finish.
+  (def- lost-memory () -> Res (bad "ERR_IO" "bulk mmap read failed"))
+
+  ;; Writes a frame to the shared output buffer and returns the saved session. The new stamp goes in first and retires
+  ;; every view a client still holds. A pending wait token dies with the frame it named, even if the new one fails.
+  (def- arena-frame! ((st rt/RtState) (ses CompatSession) (f BulkFrame)) -> Res !ffi
+    (let* ((bk (compatsession-bulk ses)) (stamp (fx+ (bulkstate-stamp bk) 1)) (base (arena-base (bulkstate-out bk)))
+           (next (save-bulk! st ses (bulkstate-with-wait-token (bulkstate-with-wait-size (bulkstate-with-stamp bk stamp) 0) 0))))
+      (ffi-atomic-store-rel-i64! base 0 stamp)
+      (if (write-frame! (fx+ base 8) f) (rt/ok-val next) (lost-memory))))
+
+  ;; Publishes a frame as bulk-out.bin.
+  (def- blob-frame! ((ses CompatSession) (f BulkFrame)) -> Res !ffi
+    (let* ((n (bulkframe-size f)) (buf (alloc! n)) (full (and (fx> buf 0) (write-frame! buf f)))
+           (p (if full (own-place (compatsession-dir ses) "bulk-out.bin") nil)) (tmp (if (null p) nil (stage-file! p)))
+           (ok (if (null tmp) nil (fx= (publish-now! tmp 0 0 buf n nil) 0))))
+      (if (null p) 0 (close-place! p))
+      (release! buf n)
+      (cond (ok (rt/ok-val (str n)))
+            ((fx<= buf 0) (bad "ERR_OOM" "bulk host buffer allocation failed"))
+            ((not full) (lost-memory))
+            (t (bad "ERR_IO" "writing bulk download blob failed")))))
+
+  ;; Returns a frame in the reply itself, with a "." after it so that no transport trims its last bytes.
+  (def- inline-frame ((f BulkFrame)) -> Res !ffi
+    (let* ((n (bulkframe-size f)) (buf (alloc! n)))
+      (if (fx<= buf 0) (bad "ERR_OOM" "bulk host buffer allocation failed")
+        (let ((text (if (write-frame! buf f) (ffi-read-str buf n) nil)))
+          (ffi-free-buf buf n)
+          (if (null text) (lost-memory) (rt/ok-val (cat text ".")))))))
+
+  ;; Whether a frame may go inline. The transport writes "OK <id> " first, which takes at most 24 bytes.
+  (def- inline? ((bk BulkState) (f BulkFrame)) -> bool
+    (let ((ring (bulkstate-ring bk)))
+      (if (null ring) nil (and (fx<= (bulkframe-size f) 32768) (fx<= (fx+ (bulkframe-size f) 25) (bulkring-reply ring))))))
+
+  ;; The DOWNLOAD_MULTI verbs that take handles. mode is 0 blob, 1 shared, 2 shared with a token or 3 inline.
+  (def- download! ((st rt/RtState) (ses0 CompatSession) (mode i64) (args (list str))) -> Res !ffi
+    (let* ((t0 (now-ns)) (bk0 (compatsession-bulk ses0))
+           (ses (if (fx= mode 1) (save-bulk! st ses0 (bulkstate-with-wait-token (bulkstate-with-wait-size bk0 0) 0)) ses0))
+           (hs (if (argc? args 1 256) (u64-list args nil) nil)))
+      (cond
+        ((and (fx= mode 3) (null (bulkstate-ring bk0))) (bad "ERR_UNSUPPORTED" "inline bulk download needs the SHM ring"))
+        ((not (argc? args 1 256)) (bad "ERR_PARSE" "invalid bulk handle count"))
+        ((null hs) (bad "ERR_PARSE" "invalid bulk handle"))
+        (t (let ((f (describe st hs (fx+ 8 (fx* 32 (length args))) nil)) (t1 (now-ns)))
+             (cond
+               ((eq (car f) 'err) f)
+               ((and (fx= mode 3) (inline? bk0 (cdr f))) (inline-frame (cdr f)))
+               ((and (fx> mode 0) (null (bulkstate-out bk0))) (no-arena))
+               (t (let* ((n (bulkframe-size (cdr f))) (r (if (fx= mode 0) (blob-frame! ses (cdr f)) (arena-frame! st ses (cdr f)))) (t3 (now-ns)))
+                    (cond
+                      ((eq (car r) 'err) r)
+                      ((fx= mode 2)
+                       (let* ((bk (compatsession-bulk (cdr r))) (tok (fx+ (bulkstate-token bk) 1)))
+                         (save-bulk! st (cdr r) (bulkstate-with-wait-token (bulkstate-with-wait-size (bulkstate-with-token bk tok) n) tok))
+                         (rt/ok-val (words (list n tok)))))
+                      (t (let (((ses1 CompatSession) (if (fx= mode 0) ses (cdr r))))
+                           (save-bulk! st ses1 (profiled (compatsession-bulk ses1) nil t0 t1 t1 t3 (now-ns)))
+                           (rt/ok-val (str n)))))))))))))
+
+  ;; DOWNLOAD_MULTI_ARENA_WAIT. A token is good once, and only until the next download to the shared buffer.
+  (def- download-wait! ((st rt/RtState) (ses CompatSession) (args (list str))) -> Res !ffi
+    (let* ((bk (compatsession-bulk ses)) (tok (if (null args) 0 (small (u64-tok (car args))))) (size (bulkstate-wait-size bk)))
+      (cond
+        ((or (fx> (length args) 1) (and args (<= (u64-tok (car args)) 0)))
+         (bad "ERR_PARSE" "expected DOWNLOAD_MULTI_ARENA_WAIT [token]"))
+        ((and args (not (= tok (bulkstate-wait-token bk))))
+         (bad "ERR_INVALID_ARG" "stale or mismatched async download wait token"))
+        (t (save-bulk! st ses (bulkstate-with-wait-token (bulkstate-with-wait-size bk 0) 0))
+           (rt/ok-val (if args (words (list size tok)) (str size)))))))
+
+  ;; ---- Upload, run and download in one request ----
+
+  ;; Handles at or above first. Handles only grow, so these are the tensors a plan made, not ones it passed through.
+  (def- made-since ((hs (list i64)) (first i64) (acc (list i64))) -> (list i64)
+    (if (null hs) acc (made-since (cdr hs) first (if (fx>= (car hs) first) (cons (car hs) acc) acc))))
+
+  ;; Whether a plan returned 1 to 256 handles.
+  (def- handles? ((xs any) (n i64)) -> bool
+    (cond ((null xs) (fx> n 0))
+          ((or (fx= n 256) (not (pairp xs)) (not (fixnump (car xs)))) nil)
+          (t (handles? (cdr xs) (fx+ n 1)))))
+
+  ;; Runs the plan and checks its outputs.
+  (def- (run-plan !e) ((st rt/RtState) (plan i64) (inputs (list str))
+                       (run (fn (rt/RtState bool i64 (list str)) (pair sym any) !e))) -> Res (!ffi !e)
+    (let ((r (if (fx< plan 0) (bad "ERR_INVALID_ARG" "unknown plan_id") (run st nil plan inputs))))
+      (cond ((eq (car r) 'err) r)
+            ((handles? (cdr r) 0) r)
+            (t (bad "ERR_INVALID_ARG" "fused bulk run needs 1..256 plan outputs")))))
+
+  ;; Downloads outputs to the shared buffer: (session . reply). The reply names tensors the caller frees next, since
+  ;; the client only needs them in order.
+  (def- fused-reply! ((st rt/RtState) (ses CompatSession) (hs (list i64))) -> Res !ffi
+    (let ((f (describe st hs (fx+ 8 (fx* 32 (length hs))) nil)))
+      (if (eq (car f) 'err)
+        f
+        (let ((r (arena-frame! st ses (cdr f))))
+          (if (eq (car r) 'err) r
+            (rt/ok-val (cons (cdr r) (words (cons (bulkframe-size (cdr f))
+                                                  (cons (bulkstate-stamp (compatsession-bulk (cdr r))) (cons (length hs) hs)))))))))))
+
+  ;; Whether an upload target is tensor h or shares memory with range [p, p + n).
+  (def- hits? ((ents (list BulkEnt)) (h i64) (p i64) (n i64)) -> bool
+    (and ents (or (fx= (bulkent-handle (car ents)) h) (overlap? (bulkent-ptr (car ents)) (bulkent-bytes (car ents)) p n)
+                  (hits? (cdr ents) h p n))))
+
+  ;; Whether an upload would change an output that's still waiting to be downloaded. An output may be a view of a target.
+  (def- overlaps? ((st rt/RtState) (ents (list BulkEnt)) (hs (list i64))) -> bool !ffi
+    (and hs
+         (let* ((r (rt/rt-tensor-get st (car hs))) (live (eq (car r) 'ok)))
+           (or (hits? ents (car hs) (if live (rt/tensorslot-host-ptr (cdr r)) 0) (if live (rt/tensorslot-nbytes (cdr r)) 0))
+               (overlaps? st ents (cdr hs))))))
+
+  ;; Checks the upload half: (session . (frame address . frame)). Fused requests always use a client's own buffer.
+  (def- fused-input! ((st rt/RtState) (ses CompatSession) (toks (list str))) -> Res !ffi
+    (let ((a (upload-args 2 toks)))
+      (if (or (null a) (fx= (bulkargs-buf a) 0))
+        (bad "ERR_PARSE" "fused bulk run expects <size> <ticket> @<ulbuf>")
+        (let ((src (shared-frame! st ses a)))
+          (if (eq (car src) 'err)
+            src
+            (let ((f (parse-frame st (cdr (cdr src)) (bulkargs-size a) t)))
+              (cond
+                ((eq (car f) 'err) f)
+                ((overlaps? st (bulkframe-ents (cdr f)) (bulkstate-pipe (compatsession-bulk ses)))
+                 (bad "ERR_INVALID_ARG" "upload target is a pending pipelined output"))
+                (t (rt/ok-val (cons (car (cdr src)) (cons (cdr (cdr src)) (cdr f))))))))))))
+
+  ;; sync: uploads, runs the plan, downloads its outputs and frees them.
+  (def- (fused-sync! !e) ((st rt/RtState) (ses CompatSession) (base i64) (f BulkFrame) (plan i64) (inputs (list str))
+                          (run (fn (rt/RtState bool i64 (list str)) (pair sym any) !e))) -> Res (!ffi !e)
+    (let* ((first (ffi-read-i64-fx (rt/rtstate-raw st) 0)) (_ (copy-in! base (bulkframe-ents f) 0 (bulkframe-size f) nil))
+           (r (run-plan st plan inputs run)))
+      (if (eq (car r) 'err)
+        r
+        (let ((out (fused-reply! st ses (cdr r))))
+          (free-all! st (made-since (cdr r) first nil))
+          (if (eq (car out) 'err) out (rt/ok-val (cdr (cdr out))))))))
+
+  ;; Remembers a pipeline step's outputs, or none.
+  (def- save-pipe! ((st rt/RtState) (ses CompatSession) (hs (list i64)) (first i64)) -> CompatSession !ffi
+    (save-bulk! st ses (bulkstate-with-pipe-first (bulkstate-with-pipe (compatsession-bulk ses) hs) first)))
+
+  ;; pipe and drain: replies with the previous step's outputs and leaves this step's for the next request. The
+  ;; previous outputs are freed even on failure, so a client can restart the pipeline. drain passes no frame.
+  (def- (fused-pipe! !e) ((st rt/RtState) (ses CompatSession) (base i64) (f (? BulkFrame)) (plan i64) (inputs (list str))
+                          (run (fn (rt/RtState bool i64 (list str)) (pair sym any) !e))) -> Res (!ffi !e)
+    (let* ((prev (bulkstate-pipe (compatsession-bulk ses))) (first0 (bulkstate-pipe-first (compatsession-bulk ses)))
+           (out (if (null prev) (rt/ok-val (cons ses "0 0 0")) (fused-reply! st ses prev)))
+           (first (ffi-read-i64-fx (rt/rtstate-raw st) 0))
+           (r (cond ((and (eq (car out) 'err) (equal (rt/rterr-code (cdr out)) "ERR_IO")) out)
+                    ((eq (car out) 'err) (bad "ERR_STALE_HANDLE" "pipelined output was released"))
+                    ((null f) (rt/ok-val nil))
+                    (t (copy-in! base (bulkframe-ents f) 0 (bulkframe-size f) nil) (run-plan st plan inputs run)))))
+      (free-all! st (made-since prev first0 nil))
+      ;; A frame that failed halfway has already used up its stamp, so this keeps the session saved last.
+      (save-pipe! st (cdr (session-get! st)) (if (eq (car r) 'ok) (cdr r) nil) first)
+      (if (eq (car r) 'err) r (rt/ok-val (cdr (cdr out))))))
+
+  ;; UL_RUN_DL. run answers whether a plan exists (with its output count) when its flag is set, and otherwise runs
+  ;; it. A known plan with too many outputs is refused before any tensor changes.
+  (def- (fused! !e) ((st rt/RtState) (ses CompatSession) (args (list str))
+                     (run (fn (rt/RtState bool i64 (list str)) (pair sym any) !e))) -> Res (!ffi !e)
+    (let* ((n (length args)) (mode (tok-or args 0 "")) (drain (and (fx= n 1) (equal mode "drain")))
+           (ni (if (and (fx>= n 6) (or (equal mode "sync") (equal mode "pipe"))) (small (u64-tok (nth 5 args))) -1))
+           (plan (if (fx< ni 0) -1 (int-tok (nth 4 args) 0 2147483647))) (inputs (if (fx< ni 0) nil (after-n args 6))))
+      (if (not (or drain (and (fx>= ni 0) (fx<= n 256) (fx= n (fx+ 6 ni)))))
+        (bad "ERR_PARSE" "expected UL_RUN_DL sync|pipe <size> <ticket> @<ulbuf> <plan> <ni> <in...> | drain")
+        (let ((count (if (fx< plan 0) (fault 0) (run st t plan inputs))))
+          (cond
+            ((and (eq (car count) 'ok) (or (fx< (cdr count) 1) (fx> (cdr count) 256)))
+             (bad "ERR_INVALID_ARG" "plan output count is outside the bulk protocol limits"))
+            ((null (bulkstate-out (compatsession-bulk ses))) (no-arena))
+            (drain (fused-pipe! st ses 0 nil -1 nil run))
+            (t (let ((in (fused-input! st ses (first-n (cdr args) 3 nil))))
+                 (if (eq (car in) 'err)
+                   in
+                   (let* ((v (cdr in)) (ses1 (car v)) (base (car (cdr v))) (f (cdr (cdr v))))
+                     (if (equal mode "sync")
+                       (fused-sync! st ses1 base f plan inputs run)
+                       (fused-pipe! st ses1 base f plan inputs run)))))))))))
+
+  ;; ---- Dispatch ----
+
+  ;; The verbs, grouped as above.
+  (def compat-io-verb-names () -> (list str)
+    (list "ARROW_OPEN" "ARROW_SCHEMA" "ARROW_CLOSE" "ARROW_READ_BATCH"
+          "CKPT_ASYNC_INIT" "CKPT_ASYNC_BEGIN" "CKPT_ASYNC_ADD" "CKPT_ASYNC_ADD_MANY" "CKPT_ASYNC_COMMIT"
+          "CKPT_ASYNC_ABORT" "CKPT_ASYNC_POLL" "CKPT_ASYNC_WAIT" "CKPT_ASYNC_STAT"
+          "CKPT_LOAD_OPEN" "CKPT_LOAD_VERIFY" "CKPT_LOAD_SLICE" "CKPT_LOAD_SLICE_MANY" "CKPT_LOAD_CLOSE"
+          "UPLOAD_MULTI" "UPLOAD_MULTI_RING" "UPLOAD_MULTI_ARENA" "UPLOAD_MULTI_TEXT" "UPLOAD_MULTI_INTO"
+          "UPLOAD_MULTI_INTO_RING" "UPLOAD_MULTI_INTO_ARENA" "UPLOAD_MULTI_INTO_ARENA_OVERLAP" "UPLOAD_MULTI_INTO_TEXT"
+          "UPLOAD_MULTI_RESERVE" "UPLOAD_MULTI_PROFILE"
+          "DOWNLOAD_MULTI" "DOWNLOAD_MULTI_ARENA" "DOWNLOAD_MULTI_ARENA_ASYNC" "DOWNLOAD_MULTI_ARENA_WAIT"
+          "DOWNLOAD_MULTI_INLINE" "UL_RUN_DL"))
+
+  ;; Arrow files are read on the host, so a CUDA session refuses them.
+  (def- arrow-call ((st rt/RtState) (ses CompatSession) (op i64) (args (list str))) -> Res !ffi
+    (cond
+      ((rt/rt-is-cuda st) (bad "ERR_UNSUPPORTED" "columnar reader requires a CPU session"))
+      ((fx= op 1) (arrow-open! st ses args))
+      (t (arrow-by-id! st ses op args))))
+
+  ;; Checks the arguments of the checkpoint verbs that take a job id and maybe a timeout.
+  (def- job-args? ((args (list str)) (most i64)) -> bool
+    (and (argc? args 1 most) (>= (u64-tok (car args)) 0) (fx>= (int-tok (tok-or args 1 "0") 0 2147483647) 0)))
+
+  ;; The checkpoint verbs. ABORT differs from its siblings in reporting malformed arguments as a missing job.
+  (def- ckpt-call ((st rt/RtState) (ses CompatSession) (verb str) (args (list str))) -> Res !ffi
+    (case verb
+      ("CKPT_ASYNC_INIT" (if (job-args? args 1) (ckpt-init! st ses args) (ckpt-usage)))
+      ("CKPT_ASYNC_BEGIN" (if (begin-args? args) (ckpt-begin! st ses args) (ckpt-usage)))
+      ("CKPT_ASYNC_ADD" (ckpt-add! st ses args))
+      ("CKPT_ASYNC_ADD_MANY" (ckpt-add-many! st ses args))
+      ("CKPT_ASYNC_COMMIT" (cond ((not (job-args? args 1)) (ckpt-usage))
+                                 ((staging? ses (car args)) (ckpt-commit! st ses))
+                                 (t (no-stage verb))))
+      ("CKPT_ASYNC_ABORT" (if (and (job-args? args 1) (staging? ses (car args)))
+                            (progn (save-ckpt! st ses (drop-stage! (compatsession-ckpt ses))) (rt/ok-val ""))
+                            (no-stage verb)))
+      ("CKPT_ASYNC_POLL" (if (job-args? args 1) (ckpt-poll! st ses args) (ckpt-usage)))
+      ("CKPT_ASYNC_WAIT" (if (job-args? args 2) (ckpt-wait! st ses args) (ckpt-usage)))
+      ("CKPT_ASYNC_STAT" (if (null args) (ckpt-stat! st ses) (ckpt-usage)))
+      ("CKPT_LOAD_OPEN" (if (fx= (length args) 1) (load-open! st ses args) (ckpt-usage)))
+      ("CKPT_LOAD_VERIFY" (load-by-id! st ses args nil))
+      ("CKPT_LOAD_CLOSE" (load-by-id! st ses args t))
+      ("CKPT_LOAD_SLICE" (load-slice! st ses args))
+      ("CKPT_LOAD_SLICE_MANY" (load-slice-many! st ses args))
+      (else (bad "ERR_UNKNOWN_VERB" verb))))
+
+  ;; The bulk verbs that carry an upload, or nil for any other verb.
+  (def- upload-call ((st rt/RtState) (ses CompatSession) (verb str) (args (list str))) -> (? Res) !ffi
+    (case verb
+      ("UPLOAD_MULTI" (upload! st ses 0 nil nil args))
+      ("UPLOAD_MULTI_INTO" (upload! st ses 0 t nil args))
+      ("UPLOAD_MULTI_RING" (upload! st ses 1 nil nil args))
+      ("UPLOAD_MULTI_INTO_RING" (upload! st ses 1 t nil args))
+      ("UPLOAD_MULTI_ARENA" (upload! st ses 2 nil nil args))
+      ("UPLOAD_MULTI_INTO_ARENA" (upload! st ses 2 t nil args))
+      ("UPLOAD_MULTI_INTO_ARENA_OVERLAP" (upload! st ses 2 t t args))
+      ("UPLOAD_MULTI_TEXT" (upload! st ses 3 nil nil args))
+      ("UPLOAD_MULTI_INTO_TEXT" (upload! st ses 3 t nil args))
+      (else nil)))
+
+  ;; The remaining bulk verbs, all of which end a staged upload of new tensors.
+  (def- (bulk-call !e) ((st rt/RtState) (ses0 CompatSession) (verb str) (args (list str))
+                        (run (fn (rt/RtState bool i64 (list str)) (pair sym any) !e))) -> Res (!ffi !e)
+    (let ((up (upload-call st ses0 verb args)))
+      (if up up
+        (let ((ses (abort-part! st ses0)))
+          (case verb
+            ("UPLOAD_MULTI_RESERVE" (bulk-reserve! st ses args))
+            ("UPLOAD_MULTI_PROFILE" (bulk-profile! st ses args))
+            ("DOWNLOAD_MULTI" (download! st ses 0 args))
+            ("DOWNLOAD_MULTI_ARENA" (download! st ses 1 args))
+            ("DOWNLOAD_MULTI_ARENA_ASYNC" (download! st ses 2 args))
+            ("DOWNLOAD_MULTI_ARENA_WAIT" (download-wait! st ses args))
+            ("DOWNLOAD_MULTI_INLINE" (download! st ses 3 args))
+            ("UL_RUN_DL" (fused! st ses args run))
+            (else (bad "ERR_UNKNOWN_VERB" verb)))))))
+
+  ;; Notes that a verb is about to run. Anything but the next part ends a staged in-place upload, which poisons the
+  ;; state if tensors were already half written. SYNC also reclaims released upload buffers.
+  (def compat-io-guard! ((st rt/RtState) (verb str)) -> i64 !ffi
+    (if (fx= (ffi-read-i64-fx (rt/rtstate-raw st) (session-word)) 0)
+      0
+      (let ((r (session-get! st)))
+        (if (eq (car r) 'err)
+          0
+          (let* (((ses CompatSession) (cdr r)) (p (bulkstate-part (compatsession-bulk ses))))
+            (if (and p (bulkpart-into p) (not (equal verb "UPLOAD_MULTI_INTO_ARENA"))) (abort-part! st ses) ses)
+            (if (equal verb "SYNC") (reap! st (cdr (session-get! st))) ses)
+            0)))))
+
+  ;; Runs one verb, using run for the plan inside UL_RUN_DL. With its flag set, run returns ('ok . output count) or
+  ;; an error for an unknown plan. Otherwise it runs the plan and returns ('ok . handles), and tensors it made are
+  ;; freed once they've been downloaded. The call has whatever effects run has, besides !ffi.
+  (def (compat-io-call-with !e) ((st rt/RtState) (verb str) (args (list str))
+                                 (run (fn (rt/RtState bool i64 (list str)) (pair sym any) !e))) -> (pair sym any) (!ffi !e)
+    (compat-io-guard! st verb)
+    ;; A poisoned state gets no session, or refusing it would leave a handle behind.
+    (let ((r (if (rt/rt-poisoned? st) (bad "ERR_SESSION_POISONED" (cat "session poisoned: " verb)) (session-get! st))))
+      (cond
+        ((eq (car r) 'err) r)
+        ((s/starts-with verb "CKPT_") (ckpt-call st (cdr r) verb args))
+        (t (case verb
+             ("ARROW_OPEN" (arrow-call st (cdr r) 1 args))
+             ("ARROW_SCHEMA" (arrow-call st (cdr r) 2 args))
+             ("ARROW_CLOSE" (arrow-call st (cdr r) 3 args))
+             ("ARROW_READ_BATCH" (arrow-call st (cdr r) 4 args))
+             (else (bulk-call st (cdr r) verb args run)))))))
+
+  ;; Stands in for a plan store that has no plans.
+  (def- no-plans ((_st rt/RtState) (_check bool) (_plan i64) (_inputs (list str))) -> Res
+    (bad "ERR_INVALID_ARG" "unknown plan_id"))
+
+  ;; Runs one verb by direct calls, with !ffi as the only effect. Plans live in a registry, which this can't reach,
+  ;; so UL_RUN_DL knows no plan here; use compat-io-call-with to supply one.
+  (def compat-io-call ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
+    (compat-io-call-with st verb args no-plans))
+
+  ;; Runs a plan through the registry the verbs were added to, under the legacy error codes.
+  (def- registry-plan ((reg rt/VerbRegistry) (st rt/RtState) (check bool) (plan i64) (inputs (list str)))
+    -> (pair sym any) (!ffi !dyn)
+    (let ((info (rt/verb-dispatch reg st "PLAN_INFO" (list (str plan)))))
+      (cond
+        ((eq (car info) 'err) (bad "ERR_INVALID_ARG" "unknown plan_id"))
+        (check (rt/ok-val (length (map-get (cdr info) "outputs"))))
+        ((not (equal (map-get (cdr info) "params") (length inputs)))
+         (bad "ERR_INVALID_ARG" "PLAN_RUN input count mismatch"))
+        (t (rt/verb-dispatch reg st "PLAN_EXEC" (cons (str plan) inputs))))))
+
+  ;; Adds the named verbs to reg. Plans run on base.
+  (def- add-verbs! ((reg rt/VerbRegistry) (base rt/VerbRegistry) (verbs (list str))) -> rt/VerbRegistry (!ffi !dyn)
+    (if (null verbs)
+      reg
+      (let ((verb (car verbs)))
+        (add-verbs!
+          (rt/verb-register! reg verb
+            (lambda ((st rt/RtState) (args (list str))) -> (pair sym any)
+              (compat-io-call-with st verb args
+                (lambda ((s2 rt/RtState) (check bool) (plan i64) (inputs (list str))) -> (pair sym any)
+                  (registry-plan base s2 check plan inputs)))))
+          base (cdr verbs)))))
+
+  ;; Returns reg with the 35 verbs installed. UL_RUN_DL runs plans that reg could run at this point, so register the
+  ;; plan verbs first.
+  (def register-compat-io-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (add-verbs! reg reg (compat-io-verb-names)))
+
+  ;; ---- Lifecycle ----
+
+  ;; Binds a state to its session directory, an absolute path without symlinks, and allows more roots. A state keeps
+  ;; its directory until compat-io-close!.
+  (def compat-io-open! ((st rt/RtState) (root str) (roots (list str))) -> (pair sym any) !ffi
+    (let ((r (session-get! st)) (probe (pg/path-confine "probe" root nil)))
+      (if (eq (car probe) 'ok) (pg/path-close! (cdr probe)) 0)
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (equal (compatsession-root (cdr r)) "")) (bad "ERR_INVALID_ARG" "the state already has a session directory"))
+        ((eq (car probe) 'err) (bad "ERR_INVALID_ARG" "the session directory must be an absolute path to a real directory"))
+        (t (let ((dir (open-root root)))
+             (if (fx< dir 0) (bad "ERR_INVALID_ARG" "the session directory must be an absolute path to a real directory")
+               (progn
+                 (save! st (compatsession-with-roots
+                             (compatsession-with-dir (compatsession-with-root (cdr r) (cat "/" (clean-path root))) dir) roots))
+                 (rt/ok-val 0))))))))
+
+  ;; Describes the attached request ring: its request area, that area's size, and how many bytes a reply may take.
+  ;; Pass zeros to detach. The memory must stay mapped until then.
+  (def compat-io-ring! ((st rt/RtState) (req i64) (cap i64) (reply i64)) -> (pair sym any) !ffi
+    (let ((r (session-get! st)))
+      (if (eq (car r) 'err) r
+        (let (((ses CompatSession) (cdr r)))
+          (save-bulk! st ses (bulkstate-with-ring (compatsession-bulk ses) (if (= req 0) nil (make-bulkring req cap reply 0))))
+          (rt/ok-val 0)))))
+
+  ;; Closes every Arrow file.
+  (def- close-arrows! ((files (map i64 ArrowFile)) (ids (list i64))) -> i64 !ffi
+    (if (null ids) 0 (progn (arrow-drop! (map-get files (car ids))) (close-arrows! files (cdr ids)))))
+
+  ;; Closes every shard.
+  (def- close-shards! ((shards (map i64 CkptShard)) (ids (list i64))) -> i64 !ffi
+    (if (null ids) 0 (progn (drop-shard! (map-get shards (car ids))) (close-shards! shards (cdr ids)))))
+
+  ;; Removes the link of an arena, if there is one, from the open session directory. Nothing is removed when dir is -1.
+  (def- unlink-arena! ((dir i64) (ar (? BulkArena))) -> i64 !ffi
+    (if (or (null ar) (fx< dir 0)) 0 (cio-unlinkat dir (bulkarena-name ar) 0)))
+
+  ;; Closes every upload buffer and removes its link.
+  (def- close-bufs! ((dir i64) (bufs (map i64 BulkArena)) (ids (list i64))) -> i64 !ffi
+    (if (null ids)
+      0
+      (progn
+        (unlink-arena! dir (map-get bufs (car ids)))
+        (drop-arena! (map-get bufs (car ids)))
+        (close-bufs! dir bufs (cdr ids)))))
+
+  ;; Removes the named files from the open session directory, leaving anything that isn't a regular file.
+  (def- remove-files! ((dir i64) (names (list str))) -> i64 !ffi
+    (if (or (null names) (fx< dir 0))
+      0
+      (let ((info (file-info dir (car names) 256)))
+        (if (and info (fx= (fileinfo-kind info) 32768)) (cio-unlinkat dir (car names) 0) 0)
+        (remove-files! dir (cdr names)))))
+
+  ;; Ends the session: waits for a background checkpoint, closes files and buffers, and removes what the session
+  ;; left in its directory, including checkpoints written there. Its descriptor was pinned at open, so even a real
+  ;; replacement directory loses nothing while our files are removed wherever the original directory moved.
+  ;; Tensors stay live. Returns the last write's error, if it had one. A state without a session is fine.
+  (def compat-io-close! ((st rt/RtState)) -> (pair sym any) !ffi
+    (if (fx= (ffi-read-i64-fx (rt/rtstate-raw st) (session-word)) 0)
+      (rt/ok-val 0)
+      (let ((r (session-get! st)))
+        (if (eq (car r) 'err)
+          r
+          (let* (((ses CompatSession) (abort-part! st (cdr r))) (dir (compatsession-dir ses)) (bk (compatsession-bulk ses))
+                 (busy (ckptstate-job (compatsession-ckpt ses)))
+                 (ck (drop-stage! (settle (compatsession-ckpt ses) t))) (files (ckptstate-files ck))
+                 (raw (rt/rtstate-raw st)) (rec (if busy (map-get (ckptstate-recs ck) (fxand (ckptjob-id busy) 31)) nil)))
+            (free-all! st (made-since (bulkstate-pipe bk) (bulkstate-pipe-first bk) nil))
+            (close-arrows! (compatsession-arrows ses) (map-keys (compatsession-arrows ses)))
+            (close-shards! (ckptstate-shards ck) (map-keys (ckptstate-shards ck)))
+            (rt/rt-host-free! st (ckptstate-buf ck))
+            (close-bufs! dir (bulkstate-bufs bk) (map-keys (bulkstate-bufs bk)))
+            (unlink-arena! dir (bulkstate-in bk))
+            (unlink-arena! dir (bulkstate-out bk))
+            (drop-arena! (bulkstate-in bk))
+            (drop-arena! (bulkstate-out bk))
+            (remove-files! dir (cons "bulk-in.bin" (cons "bulk-out.bin" (map-keys files))))
+            (if (fx< dir 0) 0 (cio-close dir))
+            (ffi-handle-free (ffi-read-i64-fx raw (session-word)))
+            (ffi-write-i64 raw (session-word) 0)
+            (if (and rec (fx= (ckptrec-state rec) 4)) (bad "ERR_IO" (ckptrec-msg rec)) (rt/ok-val 0))))))))
