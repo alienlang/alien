@@ -1781,7 +1781,7 @@
          (aln-os (cat dir "/ambp_stream_os.o"))
          (c-aln (run "Compile -Os AOT-only Alien caller object"
                   (list "build/alien" "--target" (dbm-host-alien-target) "--strict-types"
-                        "--lib-dir" "lib" "--caps" "ffi,io" "-Os" "--file" "tests/touch/c11/test_ambp_stream_c.aln"
+                        "--lib-dir" "lib" "--caps" "ffi,io,try" "-Os" "--file" "tests/touch/c11/test_ambp_stream_c.aln"
                         "--out-obj" aln-os)))
          (abi-os (cat dir "/touch_test_abi_aot_os.o"))
          (c-abi (run "Compile -Os AOT-only ABI bridge"
