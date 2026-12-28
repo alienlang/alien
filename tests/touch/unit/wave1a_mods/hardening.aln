@@ -1,0 +1,194 @@
+;;; tests/touch/unit/wave1a_mods/hardening.aln -- Hardening, dry-run stack, hash-table bound and navigation transition checks for test_wave1a_alien.aln.
+
+(module wave1a_mods.hardening
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.codec :as cod)
+  (import touch.layout :as lay)
+  (import touch.reconcile :as rec)
+  (import touch.reconcile_props :as rp)
+  (import touch.reconcile_wire :as rw)
+  (import touch.reconcile_dryrun :as dr)
+  (import touch.app :as app)
+  (import result :as res)
+  (import wave1a_mods.common)
+  (export test-hardening-div0-dryrun-o1-stack test-admitted-dryrun-o1-stack test-ht-pow2-bounds test-nav-transition-explicit-none)
+
+  ;; Helper repeating byte 65 ('A') n times into a string.
+  (def- mk-a-str ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (mk-a-str (fx- n 1) (strbuf-push-byte! sb 65))))
+
+  ;; Helper building n sorted i32 props via vnode-set-i32 (O(1) stack on Wasm32).
+  (def- mk-many-i32-props ((n i64) (v ui/VNode)) -> ui/VNode
+    (if (fx<= n 0) v (mk-many-i32-props (fx- n 1) (ui/vnode-set-i32 v (fx+ 10000 (fx- 1200 n)) n))))
+
+  ;; Helper building a legal depth-(n+1) nested VStack chain for O(1)-stack layout/reconcile testing.
+  (def- mk-deep-vstack ((n i64) (acc ui/VNode)) -> ui/VNode
+    (if (fx<= n 0) acc (mk-deep-vstack (fx- n 1) (ui/v-vstack n (ui/default-style) (list acc)))))
+
+  ;; Regressions: proto_ids div0 guards, codec u64-from-le-bytes short input, >65535 str dryrun guard,
+  ;; O(1)-stack ui upserts, and legal AM-MAX-TREE-DEPTH (251) layout + reconcile mount + update diff.
+  (def test-hardening-div0-dryrun-o1-stack () -> i64 !io
+    (let* ((big (mk-a-str 70000 (strbuf-new 70000)))
+           (big-vn (ui/v-text 1 (ui/default-style) big))
+           (big-ln (lay/make-layoutnode big-vn (lay/make-frame 0 0 160 32) nil (res/None) (res/None)))
+           (u0 (cod/u64-from-le-bytes ""))
+           (u1 (cod/u64-from-le-bytes "abc"))
+           (many (mk-many-i32-props 1200 (ui/v-text 1 (ui/default-style) "ok")))
+           (deep-vn (mk-deep-vstack 250 (ui/v-text 9999 (ui/default-style) "deep")))
+           (ctx (lay/make-default-layout-ctx 16 t (res/None))))
+      (progn
+        (assert-eq (p/am-lazy-max-window-span-q4 0) 0 "lazy-max-window-span-q4(0) == 0")
+        (assert-eq (p/am-lazy-max-window-span-q4 -16) 0 "lazy-max-window-span-q4(-16) == 0")
+        (assert-eq (p/am-lazy-max-rows 16 0) 0 "lazy-max-rows(16, 0) == 0")
+        (assert-eq (p/am-lazy-max-rows 16 -4) 0 "lazy-max-rows(16, -4) == 0")
+        (assert-eq (p/am-lazy-worst-vis-rows 10 100 0) 0 "lazy-worst-vis-rows(10, 100, 0) == 0")
+        (assert-eq (p/am-lazy-worst-vis-rows 10 100 -4) 0 "lazy-worst-vis-rows(10, 100, -4) == 0")
+        (assert-true (and (= (cod/u64-hi u0) 0) (= (cod/u64-lo u0) 0) (= (cod/u64-hi u1) 0) (= (cod/u64-lo u1) 0))
+                     "u64-from-le-bytes short strings return U64(0,0)")
+        (assert-true (not (dr/dry-run-reset-fits? (p/AM-PROFILE-UI-V1) (res/Some big-ln) nil))
+                     "slow dry-run rejects >65535 string prop")
+        (assert-eq (dr/validate-dryrun-leaf-cost big-ln 20971520) -1 "fast leaf dry-run rejects >65535 string prop")
+        (let* ((big-box-vn (ui/vnode-set-str (ui/v-box 2 (ui/default-style) nil) (p/AM-PROP-A11Y-LABEL) big))
+               (big-box-ln (lay/make-layoutnode big-box-vn (lay/make-frame 0 0 160 160) nil (res/None) (res/None))))
+          (assert-eq (dr/validate-dryrun-leaf-cost big-box-ln 20971520) -1 "fast non-TEXT leaf dry-run rejects >65535 string prop"))
+        (assert-eq (dr/dryrun-props-str-fast (ui/vnode-props-str big-vn) 20971520) -1 "fast list dry-run rejects >65535 string prop")
+        (assert-eq (lay/view-layout-err (list (vec (mk-deep-vstack 600 (ui/v-text 0 (ui/default-style) "ok")) 1600 1600)) ctx -1)
+                   (p/AM-ERR-INVALID) "view-layout-err deep tree runs in O(1) stack and reports AM-ERR-INVALID")
+        (assert-eq (len (ui/VNode-props-i32 many)) 1200 "vnode-set-i32 O(1)-stack upsert 1200 props")
+        (match (lay/layout-tree deep-vn 6400 12800 ctx)
+          ((res/Err e) (assert-true nil (cat "depth-251 layout-tree failed: " (str e))))
+          ((res/Ok dln)
+           (match (rec/reconcile-trees-profile (p/AM-PROFILE-UI-V1) (rec/empty-tree-snapshot) (res/Some dln) nil nil 1 1 nil)
+             ((res/Err e) (assert-true nil (cat "depth-251 reconcile mount failed: " (str e))))
+             ((res/Ok ro1)
+              (match (rec/reconcile-trees-profile (p/AM-PROFILE-UI-V1) (rec/reconcileoutput-snapshot ro1) (res/Some dln) nil nil 2 1 nil)
+                ((res/Err e) (assert-true nil (cat "depth-251 reconcile diff failed: " (str e))))
+                ((res/Ok ro2)
+                 (assert-true (> (len (rec/reconcileoutput-bytes ro2)) 0) "depth-251 diff produced valid AMBP")
+                 (match (rec/emit-recovery-reset-patch-profile (p/AM-PROFILE-UI-V1) (rec/reconcileoutput-snapshot ro2) 3)
+                   ((res/Err e) (assert-true nil (cat "depth-251 recovery reset failed: " (str e))))
+                   ((res/Ok rr) (assert-true (> (len (rec/reconcileoutput-bytes rr)) 0) "depth-251 recovery reset O(1)-stack")))))))))
+        ;; Depth-255 ScrollView app-step scroll fast path (exercises O(1)-stack touch.app tree walkers).
+        (let* ((sv-leaf (ui/make-vnode (p/AM-VIEW-SCROLL-VIEW) 9998 (ui/default-style) nil nil nil
+                                       (list (ui/v-text 9999 (ui/default-style) "bottom"))
+                                       (res/None) (res/Some (ui/make-scrollspec 0 0))))
+               (deep-sv (mk-deep-vstack 253 sv-leaf))
+               (spec (app/make-appspec (lambda () 0)
+                                       (lambda ((s i64) (ev cod/AmevRecord)) (res/Ok (cons s nil)))
+                                       (lambda ((s i64)) (ui/make-view-tree (res/Some deep-sv) nil))
+                                       (res/None) lay/default-measure-text))
+               (rt0 (app/app-init spec)))
+          (match (app/app-step rt0 (res/ok-val (cod/encode-amev (cod/make-amevpacket 0 0 0 nil))))
+            ((res/Err e) (assert-true nil (cat "depth-255 app-step mount failed: " (str e))))
+            ((res/Ok pr1)
+             (match (app/app-commit (car pr1) (app/patchenvelope-pending-token (cdr pr1)))
+               ((res/Err e) (assert-true nil (cat "depth-255 app-commit failed: " (str e))))
+               ((res/Ok rt1)
+                (let ((ev-bytes (res/ok-val (cod/encode-amev
+                                              (cod/make-amevpacket 0 1 1
+                                                (list (cod/make-amevrecord (p/AM-EV-SCROLL) 254 1 0 16 0 0 0 1 0 "")))))))
+                  (match (app/app-step rt1 ev-bytes)
+                    ((res/Err e) (assert-true nil (cat "depth-255 app-step scroll failed: " (str e))))
+                    ((res/Ok pr2) (assert-true (> (len (app/patchenvelope-patch-bytes (cdr pr2))) 0)
+                                               "depth-255 scroll fast path O(1)-stack")))))))))
+        0)))
+
+  ;; Build a 2-child-per-level VStack spine of depth d so validate-dryrun-loop traverses multi-child frames.
+  (def- mk-deep-two-child-vstack ((d i64) (acc ui/VNode)) -> ui/VNode
+    (if (fx<= d 0) acc
+      (let ((leaf (ui/make-vnode (p/AM-VIEW-TEXT) (fx+ 20000 d) (ui/default-style) nil
+                    (list (ui/make-propstr 100 "x")) nil nil (res/None) (res/None))))
+        (mk-deep-two-child-vstack (fx- d 1)
+          (ui/make-vnode (p/AM-VIEW-VSTACK) d (ui/default-style) nil nil nil (list leaf acc) (res/None) (res/None))))))
+
+  ;; Verify reconcile-admitted-trees-profile frame 2 (validate-dryrun-loop) stays O(1) stack at depth 250 on Wasm32.
+  (def test-admitted-dryrun-o1-stack () -> i64
+    (let* ((leaf0 (ui/make-vnode (p/AM-VIEW-TEXT) 1 (ui/default-style) nil
+                    (list (ui/make-propstr 100 "end")) nil nil (res/None) (res/None)))
+           (root (mk-deep-two-child-vstack 250 leaf0))
+           (ctx (lay/make-default-layout-ctx 16 t (res/None))))
+      (match (lay/layout-tree root 6400 9600 ctx)
+        ((res/Err e) (assert-true nil (cat "depth-250 2-child layout-tree failed: " (str e))))
+        ((res/Ok ln)
+         (match (rec/reconcile-admitted-trees-profile (p/AM-PROFILE-LEGACY-V1) (rec/empty-tree-snapshot)
+                  (res/Some ln) nil nil 1 0 nil)
+           ((res/Err e) (assert-true nil (cat "depth-250 admitted frame 1 failed: " (str e))))
+           ((res/Ok r1)
+            (match (rec/reconcile-admitted-trees-profile (p/AM-PROFILE-LEGACY-V1) (rec/reconcileoutput-snapshot r1)
+                     (res/Some ln) nil nil 2 0 nil)
+              ((res/Err e) (assert-true nil (cat "depth-250 admitted frame 2 dryrun failed: " (str e))))
+              ((res/Ok r2)
+               (assert-true (> (len (rec/reconcileoutput-bytes r2)) 0)
+                 "depth-250 admitted frame 2 validate-dryrun-loop O(1)-stack")))))))
+      0))
+
+  ;; Verify ht-pow2 and exported reconcile_wire helpers fail closed on bad bounds and full hash tables.
+  (def test-ht-pow2-bounds () -> i64
+    (let* ((m1 (rw/compute-lis-mask (list 9999) 1))
+           (m2 (rw/compute-lis-mask (list -1) 1))
+           (m3 (rw/compute-lis-mask-vec (i64-vec-make 0 0) 5))
+           (b1 (rw/bit-init (i64-vec-make 1 0) 1 10))
+           (mv (rw/plan-moves-bit (list 1) (list 99) (i64-vec-make 1 0) (i64-vec-make 2 0) 1 -1 0 nil))
+           (g1 (rw/ht-nz-get (i64-vec-make 2 0) 15 1))
+           (g2 (rw/ht-nz-get (i64-vec-make 4 99) 1 1))
+           (g3 (rw/ht-nz-get (i64-vec-make 4 0) 576460752303423487 12345))
+           (p1 (rw/ht-nz-put (i64-vec-make 5 99) 1 4 123 1))
+           (p2 (rw/ht-gen-put (i64-vec-make 5 7) 1 4 7 123))
+           (p3 (rw/ht-nz-put (i64-vec-make 4 0) 576460752303423487 3 12345 1))
+           (p4 (rw/ht-gen-put (i64-vec-make 4 0) 576460752303423487 3 1 12345))
+           (mv2 (rw/plan-moves-bit (list 1) (list 0) (i64-vec-make 2 0) (i64-vec-make 1 0) 1152921504606846975 -1 0 nil)))
+      (progn
+        (assert-eq (rw/ht-pow2 0 10) 16 "ht-pow2 cap=0 recovers to 16")
+        (assert-eq (rw/ht-pow2 -4 5) 8 "ht-pow2 cap<0 recovers to 8")
+        (assert-eq (rw/ht-pow2 4 1152921504606846975) 576460752303423488 "ht-pow2 clamps at 2^59 without infinite loop")
+        (assert-eq (i64-vec-len m1) 1 "compute-lis-mask skips OOB val >= k")
+        (assert-eq (i64-vec-len m2) 1 "compute-lis-mask skips negative val")
+        (assert-eq (i64-vec-len m3) 0 "compute-lis-mask-vec clamps k > len")
+        (assert-eq (i64-vec-len b1) 1 "bit-init clamps k > len(bit)-1")
+        (assert-eq (len mv) 0 "plan-moves-bit rejects OOB position")
+        (assert-eq (len mv2) 0 "plan-moves-bit rejects k=2^60-1 wraparound")
+        (assert-eq g1 0 "ht-nz-get rejects OOB mask")
+        (assert-eq g2 0 "ht-nz-get terminates on full table")
+        (assert-eq g3 0 "ht-nz-get rejects 61-bit shift-wrap mask=2^59-1")
+        (assert-eq (i64-vec-ref p1 4) 1 "ht-nz-put terminates on full table")
+        (assert-eq (i64-vec-ref p2 4) 7 "ht-gen-put terminates on full table")
+        (assert-eq (i64-vec-len p3) 4 "ht-nz-put rejects 61-bit shift-wrap mask=2^59-1")
+        (assert-eq (i64-vec-len p4) 4 "ht-gen-put rejects 61-bit shift-wrap mask=2^59-1")
+        0)))
+
+  ;; Verify explicit AM_PROP_NAV_TRANSITION=0 survives keep-props-i32 and diff-props-i32
+  ;; so apps can opt out of default PRES_NAV slide transitions to instant snap (NONE).
+  (def test-nav-transition-explicit-none () -> i64
+    (let* ((p-none (list (ui/make-propi32 (p/AM-PROP-NAV-TRANSITION) 0)))
+           (p-slide (list (ui/make-propi32 (p/AM-PROP-NAV-TRANSITION) 2)))
+           (kept-none (rp/keep-props-i32 p-none))
+           (ops-mount (rp/diff-props-i32 42 nil nil kept-none nil))
+           (ops-to-none (rp/diff-props-i32 42 nil (rp/keep-props-i32 p-slide) kept-none nil))
+           (ops-unset (rp/diff-props-i32 42 nil (rp/keep-props-i32 p-slide) nil nil)))
+      (progn
+        (assert-eq (len kept-none) 1 "keep-props-i32 preserves explicit NAV_TRANSITION=0")
+        (assert-eq (len ops-mount) 1 "mount emits SetPropI32 for explicit NAV_TRANSITION=0")
+        (match (car ops-mount)
+          ((cod/BpSetPropI32 nid pid val)
+           (progn
+             (assert-eq nid 42 "mount nav_tx node id")
+             (assert-eq pid (p/AM-PROP-NAV-TRANSITION) "mount nav_tx prop id")
+             (assert-eq val 0 "mount nav_tx explicit 0")))
+          (_ (assert-true nil "expected BpSetPropI32 on mount")))
+        (assert-eq (len ops-to-none) 1 "2 -> 0 emits SetPropI32(0), not UnsetProp")
+        (match (car ops-to-none)
+          ((cod/BpSetPropI32 nid pid val)
+           (progn
+             (assert-eq nid 42 "2->0 nav_tx node id")
+             (assert-eq pid (p/AM-PROP-NAV-TRANSITION) "2->0 nav_tx prop id")
+             (assert-eq val 0 "2->0 nav_tx explicit 0")))
+          (_ (assert-true nil "expected BpSetPropI32 on 2 -> 0")))
+        (assert-eq (len ops-unset) 1 "2 -> omitted emits UnsetProp")
+        (match (car ops-unset)
+          ((cod/BpUnsetProp nid pid)
+           (progn
+             (assert-eq nid 42 "unset nav_tx node id")
+             (assert-eq pid (p/AM-PROP-NAV-TRANSITION) "unset nav_tx prop id")))
+          (_ (assert-true nil "expected BpUnsetProp on 2 -> omitted")))
+        0))))

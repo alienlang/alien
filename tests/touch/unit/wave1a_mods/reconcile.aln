@@ -1,0 +1,219 @@
+;;; tests/touch/unit/wave1a_mods/reconcile.aln -- Exhaustive LIS permutations, reconciliation and LazyList windowing checks for test_wave1a_alien.aln.
+
+(module wave1a_mods.reconcile
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.codec :as cod)
+  (import touch.layout :as lay)
+  (import touch.reconcile :as rec)
+  (import result :as res)
+  (import wave1a_mods.common)
+  (import wave1a_mods.math_layout)
+  (export test-lis-and-reconcile test-lazy-list)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Exhaustive LIS + move simulation for ALL permutations of sizes 0..5
+  ;; ---------------------------------------------------------------------------
+
+  ;; Remove integer x from list xs.
+  (def- sim-remove ((x i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((= (car xs) x) (append (reverse acc) (cdr xs)))
+      (t (sim-remove x (cdr xs) (cons (car xs) acc)))))
+
+  ;; Insert integer x at index idx in xs.
+  (def- sim-insert ((x i64) (idx i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (or (<= idx 0) (null xs))
+      (append (reverse acc) (cons x xs))
+      (sim-insert x (- idx 1) (cdr xs) (cons (car xs) acc))))
+
+  ;; Simulate OP_MOVE_CHILD sequence on cur list.
+  (def- sim-apply-moves ((cur (list i64)) (moves (list (pair i64 i64)))) -> (list i64)
+    (if (null moves)
+      cur
+      (let* ((mv (car moves))
+             (cur1 (sim-remove (car mv) cur nil))
+             (cur2 (sim-insert (car mv) (cdr mv) cur1 nil)))
+        (sim-apply-moves cur2 (cdr moves)))))
+
+  ;; Build list (0 1 ... n-1).
+  (def- range-list ((i i64) (n i64)) -> (list i64)
+    (if (>= i n) nil (cons i (range-list (+ i 1) n))))
+
+  ;; Insert x at every possible position in list xs, returning list of lists.
+  (def- insert-everywhere ((x i64) (prefix (list i64)) (suffix (list i64))
+                           (acc (list (list i64)))) -> (list (list i64))
+    (let ((cur (append (reverse prefix) (cons x suffix))))
+      (if (null suffix)
+        (reverse (cons cur acc))
+        (insert-everywhere x (cons (car suffix) prefix) (cdr suffix) (cons cur acc)))))
+
+  ;; Flat-map insert-everywhere over all permutations in perms.
+  (def- extend-perms ((x i64) (perms (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (if (null perms)
+      acc
+      (extend-perms x (cdr perms) (append acc (insert-everywhere x nil (car perms) nil)))))
+
+  ;; Generate all permutations of (0 .. n-1).
+  (def- all-perms ((n i64)) -> (list (list i64))
+    (if (<= n 0)
+      (list nil)
+      (extend-perms (- n 1) (all-perms (- n 1)) nil)))
+
+  ;; Verify every permutation in perms against compute-lis-indices + plan-child-moves.
+  (def- verify-perms-loop ((base (list i64)) (perms (list (list i64))) (cnt i64)) -> i64
+    (if (null perms)
+      cnt
+      (let* ((target (car perms))
+             (lis (rec/compute-lis-indices target))
+             (moves (rec/plan-child-moves base target lis))
+             (after (sim-apply-moves base moves)))
+        (progn
+          (assert-true (equal after target) "LIS move simulation matches target")
+          (assert-eq (len moves) (- (len base) (len lis)) "move count == n - len(LIS)")
+          (verify-perms-loop base (cdr perms) (+ cnt 1))))))
+
+  ;; Simulate OP_MOVE_CHILD and OP_INSERT_CHILD ops on a child ID list for parent-id.
+  (def- sim-bp-child-ops ((parent-id i64) (cur (list i64)) (ops (list cod/BpOp))) -> (list i64)
+    (if (null ops)
+      cur
+      (let ((next-cur (match (car ops)
+                        ((cod/BpMoveChild pid cid tidx)
+                         (if (= pid parent-id)
+                           (sim-insert cid tidx (sim-remove cid cur nil) nil)
+                           cur))
+                        ((cod/BpInsertChild pid cid idx)
+                         (if (= pid parent-id)
+                           (sim-insert cid idx cur nil)
+                           cur))
+                        ((cod/BpRemoveChild pid cid)
+                         (if (= pid parent-id)
+                           (sim-remove cid cur nil)
+                           cur))
+                        (_ cur))))
+        (sim-bp-child-ops parent-id next-cur (cdr ops)))))
+
+  ;; Run exhaustive LIS tests (sizes 0..5 = 154 permutations) and named edge cases.
+  (def test-lis-and-reconcile () -> i64
+    (let ((c0 (verify-perms-loop (range-list 0 0) (all-perms 0) 0))
+          (c1 (verify-perms-loop (range-list 0 1) (all-perms 1) 0))
+          (c2 (verify-perms-loop (range-list 0 2) (all-perms 2) 0))
+          (c3 (verify-perms-loop (range-list 0 3) (all-perms 3) 0))
+          (c4 (verify-perms-loop (range-list 0 4) (all-perms 4) 0))
+          (c5 (verify-perms-loop (range-list 0 5) (all-perms 5) 0))
+          (ctx (lay/make-default-layout-ctx 16 t (res/None)))
+          (st (ui/style-with-size (ui/default-style) 100 100)))
+      (progn
+        (assert-eq (+ c0 c1 c2 c3 c4 c5) 154 "total perms 0..5 == 154")
+        ;; Named case [A,B,C] -> [C,B,A]
+        (let* ((base3 (list 10 20 30))
+               (tgt3 (list 30 20 10))
+               (lis3 (rec/compute-lis-indices (list 2 1 0)))
+               (mvs3 (rec/plan-child-moves base3 tgt3 (list 10))))
+          (progn
+            (assert-eq (len lis3) 1 "[A,B,C]->[C,B,A] LIS len")
+            (assert-eq (len mvs3) 2 "[A,B,C]->[C,B,A] moves len")
+            (assert-true (equal (sim-apply-moves base3 mvs3) tgt3) "[A,B,C]->[C,B,A] sim")))
+        ;; Named case [C,D,A,B] -> [A,B,D,C]
+        (let* ((base4 (list 30 40 10 20))
+               (tgt4 (list 10 20 40 30))
+               (lis4 (rec/compute-lis-indices (list 2 3 1 0)))
+               (mvs4 (rec/plan-child-moves base4 tgt4 (list 10 20))))
+          (progn
+            (assert-eq (len lis4) 2 "[C,D,A,B]->[A,B,D,C] LIS len")
+            (assert-eq (len mvs4) 2 "[C,D,A,B]->[A,B,D,C] moves len")
+            (assert-true (equal (sim-apply-moves base4 mvs4) tgt4) "[C,D,A,B]->[A,B,D,C] sim")))
+        ;; Named case [A,B] -> [N0,B,N1,A] via full reconcile-trees
+        (let* ((t1 (ui/v-vstack 1 st (list (ui/v-text 10 (ui/default-style) "A")
+                                           (ui/v-text 20 (ui/default-style) "B"))))
+               (t2 (ui/v-vstack 1 st (list (ui/v-text 30 (ui/default-style) "N0")
+                                           (ui/v-text 20 (ui/default-style) "B")
+                                           (ui/v-text 40 (ui/default-style) "N1")
+                                           (ui/v-text 10 (ui/default-style) "A"))))
+               (l1 (res/result-unwrap-or (lay/layout-tree t1 100 100 ctx)
+                                         (lay/make-layoutnode t1 (lay/make-frame 0 0 0 0) nil (res/None) (res/None))))
+               (l2 (res/result-unwrap-or (lay/layout-tree t2 100 100 ctx)
+                                         (lay/make-layoutnode t2 (lay/make-frame 0 0 0 0) nil (res/None) (res/None)))))
+          (match (rec/reconcile-trees (rec/empty-tree-snapshot) (res/Some l1) nil t 1 1 nil)
+            ((res/Err e) (assert-true nil (cat "rec1 err " (str e))))
+            ((res/Ok r1)
+             (let ((snap1 (rec/reconcileoutput-snapshot r1)))
+               (match (rec/reconcile-trees snap1 (res/Some l2) nil nil 2 1 nil)
+                 ((res/Err e) (assert-true nil (cat "rec2 err " (str e))))
+                 ((res/Ok r2)
+                  (let* ((ops (cod/ambppacket-ops (rec/reconcileoutput-packet r2)))
+                         ;; Initial children of root (id 1) were [2 (A), 3 (B)]; new nodes are 4 (N0), 5 (N1)
+                         (final-ids (sim-bp-child-ops 1 (list 2 3) ops)))
+                    (assert-true (equal final-ids (list 4 3 5 2)) "[A,B]->[N0,B,N1,A] final IDs"))))))))
+        ;; Duplicate key rejection
+        (let* ((dup-tree (ui/v-vstack 1 st (list (ui/v-text 9 (ui/default-style) "x")
+                                                 (ui/v-text 9 (ui/default-style) "y"))))
+               (ldup (res/result-unwrap-or (lay/layout-tree dup-tree 100 100 ctx)
+                                           (lay/make-layoutnode dup-tree (lay/make-frame 0 0 0 0) nil (res/None) (res/None)))))
+          (match (rec/reconcile-trees (rec/empty-tree-snapshot) (res/Some ldup) nil t 1 1 nil)
+            ((res/Ok _) (assert-true nil "dup key should fail"))
+            ((res/Err e) (assert-eq e (p/AM-ERR-DUP-KEY) "dup key code"))))
+        0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. LazyList windowing and sub-row frame shrink OP_LIST_WINDOW emission
+  ;; ---------------------------------------------------------------------------
+
+  ;; Simple row renderer for LazyList tests.
+  (def- test-row-fn ((lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+    (res/Ok (ui/v-text idx (ui/default-style) (cat "row-" (str idx)))))
+
+  ;; Return true iff BpOp list contains a BpListWindow opcode.
+  (def- has-list-window-op? ((ops (list cod/BpOp))) -> bool
+    (if (null ops)
+      nil
+      (match (car ops)
+        ((cod/BpListWindow _ _ _ _ _ _ _ _ _ _ _) t)
+        (_ (has-list-window-op? (cdr ops))))))
+
+  ;; Verify LazyList empty, zero-height, worst_vis_rows fail-closed, and sub-row shrink emission.
+  (def test-lazy-list () -> i64
+    (let* ((ctx (lay/make-default-layout-ctx 16 t (res/Some test-row-fn)))
+           (ll-empty (ui/v-lazy-list 1 (ui/style-with-size (ui/default-style) 320 400) 7 0 40 2 4 0 0 0))
+           (ll-zero-h (ui/v-lazy-list 2 (ui/style-with-size (ui/default-style) 320 0) 7 1000 40 2 4 0 0 0))
+           ;; At scale 16, item_h=16, max_rows=256; viewport_h=4100 -> worst_vis = (4099/16)+2 = 258 > 256
+           (ll-too-many (ui/v-lazy-list 3 (ui/style-with-size (ui/default-style) 320 4100) 7 500 16 0 0 0 0 0))
+           ;; Normal list: total=100, item_h=40, h=120 -> vis=[0,3), ov=2 -> [0,5)
+           (ll-norm-1 (ui/v-lazy-list 4 (ui/style-with-size (ui/default-style) 320 120) 7 100 40 2 4 0 0 0))
+           ;; Sub-row shrink: h=116 -> vis=[0,3), ov=2 -> [0,5) identical window, h_q4 changed!
+           (ll-norm-2 (ui/v-lazy-list 4 (ui/style-with-size (ui/default-style) 320 116) 7 100 40 2 4 0 0 0)))
+      (progn
+        (match (lay/layout-tree ll-empty 320 400 ctx)
+          ((res/Err e) (assert-true nil (cat "ll-empty err " (str e))))
+          ((res/Ok ln)
+           (assert-eq (len (lay/layoutnode-children ln)) 0 "ll total=0 has 0 rows")))
+        (match (lay/layout-tree ll-zero-h 320 0 ctx)
+          ((res/Err e) (assert-true nil (cat "ll-zero-h err " (str e))))
+          ((res/Ok ln)
+           (assert-eq (len (lay/layoutnode-children ln)) 0 "ll h=0 has 0 rows")))
+        (match (lay/layout-tree ll-too-many 320 4100 ctx)
+          ((res/Ok _) (assert-true nil "ll worst_vis>max_rows should fail"))
+          ((res/Err e) (assert-eq e (p/AM-ERR-VIEWPORT-ROWS) "ll worst_vis err code")))
+        (match (lay/layout-tree ll-norm-1 320 120 ctx)
+          ((res/Err e) (assert-true nil (cat "ll-norm-1 err " (str e))))
+          ((res/Ok ln1)
+           (let ((cs (lay/layoutnode-children ln1)))
+             (progn
+               (assert-eq (len cs) 5 "ll-norm-1 5 rows")
+               (assert-eq (lay/frame-y-q4 (lay/layoutnode-frame (nth-lnode cs 0))) 0 "row 0 y=0")
+               (assert-eq (lay/frame-y-q4 (lay/layoutnode-frame (nth-lnode cs 3))) 120 "row 3 y=120")
+               ;; Reconcile ln1 then sub-row shrink ln2 and verify OP_LIST_WINDOW is emitted!
+               (let ((ctx-inc (lay/make-default-layout-ctx 16 nil (res/Some test-row-fn))))
+                 (match (rec/reconcile-trees (rec/empty-tree-snapshot) (res/Some ln1) nil t 1 1 nil)
+                   ((res/Err e) (assert-true nil (cat "ll rec1 err " (str e))))
+                   ((res/Ok r1)
+                    (match (lay/layout-tree ll-norm-2 320 116 ctx-inc)
+                      ((res/Err e) (assert-true nil (cat "ll-norm-2 err " (str e))))
+                      ((res/Ok ln2)
+                       (match (rec/reconcile-trees (rec/reconcileoutput-snapshot r1) (res/Some ln2) nil nil 2 1 nil)
+                         ((res/Err e) (assert-true nil (cat "ll rec2 err " (str e))))
+                         ((res/Ok r2)
+                          (assert-true (has-list-window-op? (cod/ambppacket-ops (rec/reconcileoutput-packet r2)))
+                                       "sub-row frame shrink MUST emit OP_LIST_WINDOW"))))))))))))
+        0))))

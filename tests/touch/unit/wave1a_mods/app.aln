@@ -1,0 +1,174 @@
+;;; tests/touch/unit/wave1a_mods/app.aln -- Demo app fixtures and the pure AppRuntime transactional state machine checks for test_wave1a_alien.aln.
+
+(module wave1a_mods.app
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.codec :as cod)
+  (import touch.layout :as lay)
+  (import touch.app :as app)
+  (import result :as res)
+  (import wave1a_mods.common)
+  (export DemoState demo-init demo-update demo-view demo-render-row has-odd-text-rev? has-text-prop? must-step must-commit test-app-state-machine)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Pure AppRuntime state machine tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Demo app state for AppRuntime integration tests.
+  (struct DemoState
+    (text str)
+    (scroll-y i64)
+    (jump-seq i64)
+    (jump-target i64))
+
+  ;; Initialize DemoState with text "good".
+  (def demo-init () -> DemoState
+    (make-demostate "good" 0 0 0))
+
+  ;; Demo update: rejects text "bad" (normalizing to "good"), emits HTTP effect on tap, tracks scroll.
+  (def demo-update ((st DemoState) (ev cod/AmevRecord)) -> (res/Result (pair DemoState (list ui/Effect)) i64)
+    (let ((k (cod/amevrecord-kind ev)))
+      (cond
+        ((= k (p/AM-EV-TEXT-CHANGE))
+         (let* ((raw (cod/amevrecord-text ev))
+                (norm (if (equal raw "bad") "good" raw)))
+           (res/Ok (cons (make-demostate norm (demostate-scroll-y st)
+                                         (demostate-jump-seq st) (demostate-jump-target st))
+                         nil))))
+        ((= k (p/AM-EV-TAP))
+         (res/Ok (cons (make-demostate (demostate-text st) (demostate-scroll-y st)
+                                       (+ (demostate-jump-seq st) 1) 400)
+                       (list (ui/make-effect 0 (p/AM-EFF-HTTP) "fetch")))))
+        ((= k (p/AM-EV-SCROLL))
+         (res/Ok (cons (make-demostate (demostate-text st) (cod/amevrecord-arg0 ev)
+                                       (demostate-jump-seq st) (demostate-jump-target st))
+                       nil)))
+        (t (res/Ok (cons st nil))))))
+
+  ;; Demo view: VSTACK containing TEXT_FIELD (field_id=10), BUTTON, and LAZY_LIST (list_id=20).
+  (def demo-view ((st DemoState)) -> ui/ViewTree
+    (let ((tf (ui/v-text-field 100 (ui/style-with-size (ui/default-style) 300 40)
+                               10 (demostate-text st) 101))
+          (btn (ui/v-button 101 (ui/style-with-size (ui/default-style) 100 40) "Jump" 102))
+          (ll (ui/v-lazy-list 102 (ui/style-with-size (ui/default-style) 300 120)
+                              20 100 40 1 2 (demostate-jump-target st) (demostate-jump-seq st) 103)))
+      (ui/make-view-tree
+        (res/Some (ui/v-vstack 1 (ui/style-with-size (ui/default-style) 320 480)
+                               (list tf btn ll)))
+        nil)))
+
+  ;; Demo LazyList row renderer.
+  (def demo-render-row ((st DemoState) (lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+    (res/Ok (ui/v-text idx (ui/default-style) (cat "item-" (str idx)))))
+
+  ;; Return true iff BpOp list contains BpSetPropI32 for PROP_TEXT_REV on nid with odd rev.
+  (def has-odd-text-rev? ((ops (list cod/BpOp)) (nid i64)) -> bool
+    (if (null ops)
+      nil
+      (match (car ops)
+        ((cod/BpSetPropI32 n pid val)
+         (if (and (= n nid) (= pid (p/AM-PROP-TEXT-REV)) (= (mod val 2) 1))
+           t
+           (has-odd-text-rev? (cdr ops) nid)))
+        (_ (has-odd-text-rev? (cdr ops) nid)))))
+
+  ;; Return true iff BpOp list contains BpSetPropStr for PROP_TEXT on nid with val.
+  (def has-text-prop? ((ops (list cod/BpOp)) (nid i64) (want str)) -> bool
+    (if (null ops)
+      nil
+      (match (car ops)
+        ((cod/BpSetPropStr n pid val)
+         (if (and (= n nid) (= pid (p/AM-PROP-TEXT)) (equal val want))
+           t
+           (has-text-prop? (cdr ops) nid want)))
+        (_ (has-text-prop? (cdr ops) nid want)))))
+
+  ;; Run app-step or abort test on error.
+  (def must-step ((rt (app/AppRuntime DemoState)) (amev str) (msg str)) -> (pair (app/AppRuntime DemoState) app/PatchEnvelope)
+    (match (app/app-step rt amev)
+      ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+      ((res/Ok pr) pr)))
+
+  ;; Run app-commit or abort test on error.
+  (def must-commit ((rt (app/AppRuntime DemoState)) (tok i64) (msg str)) -> (app/AppRuntime DemoState)
+    (match (app/app-commit rt tok)
+      ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+      ((res/Ok rt2) rt2)))
+
+  ;; Run app-abort or abort test on error.
+  (def- must-abort ((rt (app/AppRuntime DemoState)) (tok i64) (reason i64) (msg str)) -> (app/AppRuntime DemoState)
+    (match (app/app-abort rt tok reason)
+      ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+      ((res/Ok rt2) rt2)))
+
+  ;; Run app-emit-recovery-reset or abort test on error.
+  (def- must-recovery ((rt (app/AppRuntime DemoState)) (msg str)) -> (pair (app/AppRuntime DemoState) app/PatchEnvelope)
+    (match (app/app-emit-recovery-reset rt)
+      ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+      ((res/Ok pr) pr)))
+
+  ;; Verify AppRuntime bootstrap, text-rev rejection/corrective emit, abort/recovery, scroll_gen, and quarantine.
+  (def test-app-state-machine () -> i64
+    (let* ((spec (app/make-appspec demo-init demo-update demo-view
+                                   (res/Some demo-render-row) lay/default-measure-text))
+           (rt0 (app/app-init spec))
+           (vp-ev (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0 1 ""))
+           (b0 (must-enc-amev (cod/make-amevpacket 0 0 0 (list vp-ev))))
+           (p0 (must-step rt0 b0 "boot step"))
+           (rt2 (must-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "boot commit"))
+           ;; Node IDs: 1=VSTACK, 2=TEXT_FIELD, 3=BUTTON, 4=LAZY_LIST
+           (ev-odd (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 101 2 0 3 0 1 0 0 "odd"))
+           (ev-bad (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 101 3 0 2 0 1 0 0 "bad"))
+           (ev-dup (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 101 4 0 2 0 1 0 0 "dup"))
+           (b1 (must-enc-amev (cod/make-amevpacket 0 1 1 (list ev-odd ev-bad ev-dup))))
+           (p1 (must-step rt2 b1 "tf step"))
+           (env1 (cdr p1))
+           (ops1 (cod/ambppacket-ops (app/patchenvelope-patch-packet env1)))
+           (rt4 (must-commit (car p1) (app/patchenvelope-pending-token env1) "tf commit"))
+           ;; LazyList scroll admission + stale sample_seq drop
+           (sc-ok (cod/make-amevrecord (p/AM-EV-SCROLL) 4 103 5 80 120 0 1 0 1 ""))
+           (sc-stale (cod/make-amevrecord (p/AM-EV-SCROLL) 4 103 6 160 120 0 1 0 1 ""))
+           (b2 (must-enc-amev (cod/make-amevpacket 0 1 2 (list sc-ok sc-stale))))
+           (p2 (must-step rt4 b2 "scroll step"))
+           (env2 (cdr p2))
+           (rt6 (must-abort (car p2) (app/patchenvelope-pending-token env2) (p/AM-ABORT-HOST-RESET) "abort"))
+           (p3 (must-recovery rt6 "recovery"))
+           (rt8 (must-commit (car p3) (app/patchenvelope-pending-token (cdr p3)) "rec commit"))
+           ;; Tap -> emits HTTP effect (id=1) + bumps jump_seq
+           (btap (must-enc-amev (cod/make-amevpacket 0 2 1
+                                  (list (cod/make-amevrecord (p/AM-EV-TAP) 3 102 7 0 0 0 2 0 0 "")))))
+           (p4 (must-step rt8 btap "tap step"))
+           (rt9 (must-commit (car p4) (app/patchenvelope-pending-token (cdr p4)) "tap commit"))
+           (rt10 (app/app-ack-effects rt9))
+           ;; Quarantine async effect id=1
+           (bquar (must-enc-amev (cod/make-amevpacket (p/AM-EV-FLAG-QUARANTINE-ASYNC) 2 2
+                                   (list (cod/make-amevrecord (p/AM-EV-EFFECT-RESULT) 0 0 8 0 1 0 1 0 0 "")))))
+           (p5 (must-step rt10 bquar "quar step"))
+           (env5 (cdr p5))
+           (rt11 (must-commit (car p5) (app/patchenvelope-pending-token env5) "quar commit"))
+           ;; AM_EV_FLAG_REQUEST_RESET with empty in-sync batch triggers direct recovery FULL_RESET
+           (brst (must-enc-amev (cod/make-amevpacket (p/AM-EV-FLAG-REQUEST-RESET) 2 2 nil)))
+           (p6 (must-step rt11 brst "req-reset step"))
+           (rt12 (must-commit (car p6) (app/patchenvelope-pending-token (cdr p6)) "req-reset commit")))
+      (progn
+        (assert-eq (app/appruntime-committed-view-epoch rt2) 1 "boot view_epoch==1")
+        (assert-eq (app/appruntime-committed-frame-seq rt2) 1 "boot frame_seq==1")
+        (assert-eq (len (app/patchenvelope-committed-text-revs env1)) 1 "only rev=2 admitted")
+        (assert-true (has-odd-text-rev? ops1 2) "forced corrective odd TEXT_REV emitted")
+        (assert-true (has-text-prop? ops1 2 "good") "forced corrective PROP_TEXT='good' emitted")
+        (assert-eq (len (app/patchenvelope-committed-scroll-acks env2)) 1 "1 scroll ack")
+        (assert-true (app/appruntime-force-full-reset rt6) "force_full_reset set")
+        (assert-eq (app/appruntime-committed-view-epoch rt8) 2 "recovery epoch==2")
+        (assert-eq (app/appruntime-committed-frame-seq rt8) 1 "recovery frame==1")
+        (assert-true (app/appruntime-unacked-effects rt9) "unacked effects true")
+        (assert-eq (len (app/appruntime-pending-async rt9)) 1 "1 pending async")
+        (match (app/app-emit-recovery-reset rt9)
+          ((res/Ok _) (assert-true nil "should block on unacked effects"))
+          ((res/Err e) (assert-eq e (p/AM-ERR-EFFECTS-PENDING) "effects pending err")))
+        (assert-eq (len (cod/ambppacket-ops (app/patchenvelope-patch-packet env5))) 0 "quarantine 0-op patch")
+        (assert-eq (len (app/patchenvelope-consumed-async env5)) 1 "quarantine 1 consumed async")
+        (assert-eq (len (app/appruntime-pending-async rt11)) 0 "pending async drained")
+        (assert-eq (app/appruntime-committed-frame-seq rt11) 2 "quarantine keeps frame_seq")
+        (assert-eq (app/appruntime-committed-view-epoch rt12) 3 "req-reset bumped epoch==3")
+        (assert-eq (app/appruntime-committed-frame-seq rt12) 1 "req-reset reset frame==1")
+        0))))

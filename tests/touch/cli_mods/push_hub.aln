@@ -1,0 +1,111 @@
+;;; tests/touch/cli_mods/push_hub.aln -- Core sources, push-hub protocol and dev daemon checks for test_touch_cli.aln.
+
+(module cli_mods.push_hub
+  (import sh :as sh)
+  (import str :as s)
+  (import cli_mods.common)
+  (export core-sources host-alien-target push-hub-tests daemon-tests)
+
+  ;; Core sources linked into the reference peer and the AMDV push harness.
+  (def core-sources () -> (list str)
+    (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+          "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/core/am_reload.c"))
+
+  ;; Resolve the Alien --target triple for the current host OS and architecture.
+  (def host-alien-target () -> str !exec
+    (let ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+          (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+      (cond
+        ((and (equal os-name "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
+        ((equal os-name "Darwin") (error (cat "unsupported Darwin host arch: " arch)))
+        ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+        (t "x86-64-linux"))))
+
+  ;; Release guard, -O1 parity build, hardening suite (malformed AMBC -22, FIFO key, 16-RST eviction,
+  ;; slow-client 100 ms concurrent broadcast, HTTP 400/403), and the hub harness.
+  (def push-hub-tests ((dir str) (tool str) (ambc str) (harness str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((rel (sh/exec-env (list (cons "ALIEN_TOUCH_RELEASE" "1"))
+                             (list timeout "-k" "2" "10" tool "push-hub" "0" "--key-out" (cat dir "/rel.key")) ""))
+           (f0 (check (and (= (at rel 0) 2) (s/contains (at rel 2) "ALIEN_TOUCH_RELEASE"))
+                      "touch_dev_posix rejects ALIEN_TOUCH_RELEASE"))
+           (tool-o1 (cat dir "/reference-peer-o1"))
+           (b1 (sh/exec-cmd (list "./build/alien" "--acr" "--strict-types" "--lib-dir" "lib" "-O1"
+                                  "--file" "examples/touch/touch_dev_posix.aln" "--bin" tool-o1) ""))
+           (f1 (result "touch_dev_posix.aln compiles cleanly with --acr --strict-types -O1" b1 (= (at b1 0) 0)))
+           (wdir (cat dir "/push-watch"))
+           (_m (sh/mkdir-p wdir))
+           (run (sh/exec-cmd (list timeout "-k" "2" "30" harness "hub" tool wdir) ""))
+           (wdir1 (cat dir "/push-watch-o1"))
+           (_m1 (sh/mkdir-p wdir1))
+           (run1 (if (= f1 0) (sh/exec-cmd (list timeout "-k" "2" "30" harness "hub" tool-o1 wdir1) "") b1))
+           (hdir (cat dir "/hardening"))
+           (_mh (sh/mkdir-p hdir))
+           (hrun (sh/exec-cmd (list timeout "-k" "2" "30" harness "hardening" tool ambc hdir) ""))
+           (hdir1 (cat dir "/hardening-o1"))
+           (_mh1 (sh/mkdir-p hdir1))
+           (hrun1 (if (= f1 0) (sh/exec-cmd (list timeout "-k" "2" "30" harness "hardening" tool-o1 ambc hdir1) "") b1)))
+      (if (= (at run 0) 0) (print (s/trim (at run 1))) nil)
+      (+ f0 f1
+         (result "watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O2)"
+                 run (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH hub")))
+         (result "watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O1 parity)"
+                 run1 (and (= (at run1 0) 0) (s/contains (at run1 1) "PASS_DEV_PUSH hub")))
+         (result-with-skips "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O2)"
+                 hrun (and (= (at hrun 0) 0) (s/contains (at hrun 1) "PASS_DEV_PUSH hardening")))
+         (result-with-skips "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O1 parity)"
+                 hrun1 (and (= (at hrun1 0) 0) (s/contains (at hrun1 1) "PASS_DEV_PUSH hardening"))))))
+
+  ;; A stand-in push hub for one daemon exit path: never starts, exits before acking the seed image,
+  ;; exits with an edit pending (the daemon's next write hits a closed pipe), or exits while idle.
+  (def- fake-hub ((mode str)) -> str
+    (cat "#!/bin/sh\n"
+         (if (equal mode "never") "exit 3\n"
+           (cat "echo 'LISTEN 1'\n"
+                (if (equal mode "unseeded") "exit 0\n"
+                  (cat "read -r cmd seq n\nhead -c \"$n\" >/dev/null\necho 'OK 0 0'\n"
+                       (if (equal mode "edit")
+                         "sed 's/\"Increment\"/\"Fake edit\"/' \"$4\" > \"$4.tmp\" && mv \"$4.tmp\" \"$4\"\n" "")
+                       "echo 'W 5'\nexit 0\n"))))))
+
+  ;; Human-readable name of a fake-hub exit path.
+  (def- exit-label ((mode str)) -> str
+    (cond
+      ((equal mode "never") "never starts")
+      ((equal mode "unseeded") "exits before acking the seed image")
+      ((equal mode "edit") "exits with an edit pending")
+      (t "exits while idle")))
+
+  ;; Run the daemon against one fake hub; every hub exit must end the daemon with rc 1 and its own message.
+  (def- daemon-exit-case ((daemon str) (app str) (dir str) (mode str) (timeout str) (out str) (err str)) -> i64
+      (!io !fs !fs-ro !exec)
+    (let* ((hub (cat dir "/hub-" mode))
+           (copy (cat dir "/app-" mode ".aln"))
+           (_h (write-file hub (fake-hub mode)))
+           (_c (sh/chmod "755" hub))
+           (_a (write-file copy (read-file app)))
+           (r (sh/exec-cmd (list timeout "-k" "2" "20" daemon copy "--port" "0" "--tool" hub
+                                 "--key-out" (cat dir "/k-" mode) "--delta") "")))
+      (result (cat "daemon exits 1 when its hub " (exit-label mode) " (" (if (equal err "") out err) ")") r
+              (and (= (at r 0) 1) (s/contains (at r 1) out)
+                   (if (equal err "") (equal (at r 2) "") (s/contains (at r 2) err))))))
+
+  ;; Daemon hub-exit guards and the daemon + real hub end-to-end catch-up run of the push harness.
+  (def daemon-tests ((app str) (dir str) (tool str) (harness str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((daemon (cat dir "/touch-dev-daemon"))
+           (built (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--file" "examples/touch/touch_dev_daemon.aln"
+                                     "--bin" daemon) "")))
+      (if (not (= (at built 0) 0)) (result "touch_dev_daemon compilation" built nil)
+        (let* ((gdir (cat dir "/daemon-guards"))
+               (_m (sh/mkdir-p gdir))
+               (nokey (sh/exec-cmd (list timeout "-k" "2" "20" daemon app "--port" "0" "--tool" tool) ""))
+               (e2e (cat dir "/push-daemon"))
+               (_d (sh/mkdir-p e2e))
+               (run (sh/exec-cmd (list timeout "-k" "2" "60" harness "daemon" daemon tool app e2e) "")))
+          (+ (result "daemon refuses to start without a push key option" nokey
+                     (and (= (at nokey 0) 2) (s/contains (at nokey 2) "--key-out KEY or --key KEY")))
+             (daemon-exit-case daemon app gdir "never" timeout "" "push-hub failed to start")
+             (daemon-exit-case daemon app gdir "unseeded" timeout "" "push-hub failed to start")
+             (daemon-exit-case daemon app gdir "edit" timeout "kind=amdp ack=eof" "")
+             (daemon-exit-case daemon app gdir "idle" timeout "mode=noop" "push-hub exited")
+             (result "daemon + hub: epoch-0 image, deltas, reconnect replay == fresh snapshot, DIAG, exit" run
+                     (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH daemon")))))))))

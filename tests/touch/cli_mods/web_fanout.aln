@@ -1,0 +1,75 @@
+;;; tests/touch/cli_mods/web_fanout.aln -- Web diagnostic HUD and multi-target fanout checks for test_touch_cli.aln.
+
+(module cli_mods.web_fanout
+  (import sh :as sh)
+  (import str :as s)
+  (import cli_mods.common)
+  (export web-diag-hud-check multitarget-fanout)
+
+  ;; Verify am_web_dev_client.mjs non-destructive DIAG_ERR HUD (JSON + binary AMDV) and auto-dismiss.
+  (def web-diag-hud-check () -> i64 (!io !fs-ro !exec)
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (progn (print "[SKIP] CLI Web DIAG_ERR HUD: node not found") 0)
+        (let* ((code (cat "import assert from 'node:assert/strict';\n"
+                          "import { connectDevClient } from './ext/touch/web/am_web_dev_client.mjs';\n"
+                          "const kids = [{ id: 'app-root', attrs: {} }];\n"
+                          "const body = { children: kids, appendChild(n){ kids.push(n); n.parentNode = body; return n; },\n"
+                          "  removeChild(n){ const i = kids.indexOf(n); if (i >= 0) kids.splice(i, 1); } };\n"
+                          "const doc = { body,\n"
+                          "  getElementById: (id) => id === 'aw-dev-cfg' ? { textContent: '{\"path\":\"/__alien_dev/ws\"}' } : null,\n"
+                          "  createElement: (tag) => ({ tag, attrs: {}, style: {}, setAttribute(k,v){ this.attrs[k]=v; }, remove(){ body.removeChild(this); } }),\n"
+                          "  querySelector: (s) => s === '[data-alien-dev-hud=\"1\"]' ? kids.find(k => k.attrs['data-alien-dev-hud']==='1') || null : null };\n"
+                          "const socks = []; class WS { constructor(u,p){ socks.push(this); } close(){} }\n"
+                          "const errs = [], host = { x:{ am_wasm_hot_reload(){} }, state:'READY', busy:false, guard:f=>f(), write:()=>true, drain(){}, pump:r=>r, call:()=>0, transact(){}, onDevError:e=>errs.push(e) };\n"
+                          "const win = { location:{ hostname:'127.0.0.1', search:'?dev=1', protocol:'http:', host:'127.0.0.1:8080' }, document:doc, setTimeout };\n"
+                          "const c = connectDevClient({ host, win, WS }); const s = socks[0];\n"
+                          "s.onmessage({ data: JSON.stringify({ type:'hello', protocol:'alien-dev-v1', sessionId:'s1' }) });\n"
+                          "s.onmessage({ data: JSON.stringify({ type:'diag_err', seq:2, msg:'syntax err' }) });\n"
+                          "assert.equal(kids[0].id, 'app-root'); const h1 = doc.querySelector('[data-alien-dev-hud=\"1\"]'); assert(h1 && h1.textContent.includes('syntax err'));\n"
+                          "const f1 = new Uint8Array(8); new DataView(f1.buffer).setUint32(0, 2, true); s.onmessage({ data: f1.buffer });\n"
+                          "assert.equal(doc.querySelector('[data-alien-dev-hud=\"1\"]'), null); assert.equal(kids[0].id, 'app-root');\n"
+                          "const msg = new TextEncoder().encode('amdv err'); const f2 = new Uint8Array(17 + msg.length); const dv = new DataView(f2.buffer);\n"
+                          "dv.setUint32(0, 0x56444D41, true); f2[4] = 3; dv.setUint32(5, 3, true); dv.setUint32(13, msg.length, true); f2.set(msg, 17);\n"
+                          "s.onmessage({ data: f2.buffer }); const h2 = doc.querySelector('[data-alien-dev-hud=\"1\"]'); assert(h2 && h2.textContent.includes('amdv err'));\n"
+                          "const f3 = new Uint8Array(17 + 4); const dv3 = new DataView(f3.buffer); dv3.setUint32(0, 0x56444D41, true); f3[4] = 1; dv3.setUint32(5, 3, true); dv3.setUint32(13, 4, true);\n"
+                          "s.onmessage({ data: f3.buffer }); assert.equal(doc.querySelector('[data-alien-dev-hud=\"1\"]'), null); assert.equal(errs.length, 2);\n"
+                          "const f4 = new Uint8Array(17 + 4); const dv4 = new DataView(f4.buffer); dv4.setUint32(0, 0x56444D41, true); f4[4] = 1; dv4.setBigUint64(5, (1n << 53n) + 1n, true); dv4.setUint32(13, 4, true);\n"
+                          "const f5 = new Uint8Array(17 + 4); const dv5 = new DataView(f5.buffer); dv5.setUint32(0, 0x56444D41, true); f5[4] = 1; dv5.setBigUint64(5, (1n << 53n) + 2n, true); dv5.setUint32(13, 4, true);\n"
+                          "s.onmessage({ data: f4.buffer }); s.onmessage({ data: f5.buffer });\n"
+                          "assert.equal(c.state.applied.length, 4);\n"
+                          "const f6 = new Uint8Array(8); new DataView(f6.buffer).setUint32(0, 3, true); s.onmessage({ data: f6.buffer });\n"
+                          "assert.equal(c.state.applied.length, 5); c.close();\n"
+                          "console.log('PASS_WEB_HUD');\n"))
+               (r (sh/exec-cmd (list node "--input-type=module" "-e" code) "")))
+          (result "Web am_web_dev_client.mjs DIAG_ERR HUD (JSON + binary AMDV) + auto-dismiss"
+                  r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_WEB_HUD")))))))
+
+  ;; Verify simultaneous multi-target fanout (native HMAC peer + Web alien-dev-v1 frame + Android AMBC).
+  (def multitarget-fanout ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (read-file app))
+           (watch (cat dir "/multi.aln"))
+           (wdir (cat dir "/web_fanout"))
+           (aout (cat dir "/android_hot.ambc"))
+           (_ (write-file watch src))
+           (p (proc-spawn (list timeout "-k" "2" "25" cli "dev" watch "--web-dir" wdir "--android-out" aout "--once")))
+           (ready (proc-read-line p)))
+      (if (not (and (stringp ready) (s/starts-with ready "watching ")))
+        (progn (proc-wait p) (check nil "multi-target dev startup"))
+        (progn
+          (write-file watch (s/replace-all src "Increment" "Multi-target live"))
+          (let* ((ack (proc-read-line p))
+                 (rc (proc-wait p))
+                 (w-ambc (if (sh/file-p (cat wdir "/hot.ambc")) (read-file (cat wdir "/hot.ambc")) ""))
+                 (w-frm (if (sh/file-p (cat wdir "/hot.frame")) (read-file (cat wdir "/hot.frame")) ""))
+                 (w-rev (if (sh/file-p (cat wdir "/rev.json")) (read-file (cat wdir "/rev.json")) ""))
+                 (a-ambc (if (sh/file-p aout) (read-file aout) ""))
+                 (rev-hdr (and (>= (len w-frm) 4)
+                               (= (byte w-frm 0) 1) (= (byte w-frm 1) 0)
+                               (= (byte w-frm 2) 0) (= (byte w-frm 3) 0)
+                               (equal (sub w-frm 4 (len w-frm)) w-ambc))))
+            (check (and (= rc 0) (stringp ack) (s/contains ack "targets=native+web+android")
+                        (> (len w-ambc) 80) (equal w-ambc a-ambc) rev-hdr
+                        (s/contains w-rev "\"protocol\":\"alien-dev-v1\"")
+                        (s/contains w-rev "\"rev\":1"))
+                   "multi-target dev fanout delivers byte-identical AMBC to native + Web + Android on 1 save")))))))

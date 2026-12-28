@@ -1,0 +1,35 @@
+;;; tests/touch/cli_mods/common.aln -- Shared check reporting and the CLI build command for test_touch_cli.aln.
+
+(module cli_mods.common
+  (import sh :as sh)
+  (import str :as s)
+  (export check result result-with-skips build)
+
+  ;; Accumulate failures so an APK setup error does not hide a broken watch loop.
+  (def check ((ok bool) (label str)) -> i64 !io
+    (if ok (progn (print (cat "[PASS] CLI " label)) 0)
+      (progn (print-err (cat "[FAIL] CLI " label)) 1)))
+
+  ;; Capture command diagnostics only when a fixture's expected result differs.
+  (def result ((label str) (actual (tuple i64 str str)) (ok bool)) -> i64 !io
+    (if (not ok)
+      (progn (print (str (at actual 1))) (print-err (str (at actual 2)))) nil)
+    (check ok label))
+
+  ;; Print the [SKIP] and [WARN] lines of a child's output. Returns the number of skips.
+  (def- forward-notes ((lines (list str)) (skips i64)) -> i64 !io
+    (if (null lines)
+      skips
+      (let* ((l (car lines)) (skip (s/starts-with l "[SKIP]")))
+        (if (or skip (s/starts-with l "[WARN]")) (print l) nil)
+        (forward-notes (cdr lines) (if skip (+ skips 1) skips)))))
+
+  ;; Like result, but a passing run still shows its skips and warnings, and skips change its label.
+  (def result-with-skips ((label str) (actual (tuple i64 str str)) (ok bool)) -> i64 !io
+    (let ((skips (if ok (forward-notes (s/split-lines (at actual 1)) 0) 0)))
+      (result (if (> skips 0) (cat label ": passed with skips") label) actual ok)))
+
+  ;; Build through the public command, including space-bearing output paths.
+  (def build ((cli str) (app str) (target str) (out str) (release bool)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append (list cli "build" app "--target" target "--out" out)
+                         (if release (list "--release") nil)) "")))

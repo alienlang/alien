@@ -1,0 +1,154 @@
+;;; tests/touch/unit/wave1a_mods/r15_runtime.aln -- R15 runtime and same-batch asynchronous completion checks for test_wave1a_alien.aln.
+
+(module wave1a_mods.r15_runtime
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.codec :as cod)
+  (import touch.layout :as lay)
+  (import touch.app :as app)
+  (import result :as res)
+  (import wave1a_mods.common)
+  (import wave1a_mods.app)
+  (export test-r15-runtime test-r15-same-batch-async)
+
+  ;; Return true iff ops contains any BpSetRoot.
+  (def- has-set-root? ((ops (list cod/BpOp))) -> bool
+    (if (null ops)
+      nil
+      (match (car ops)
+        ((cod/BpSetRoot _) t)
+        (_ (has-set-root? (cdr ops))))))
+
+  ;; View with no main root and no presentation stack (empty FULL_RESET).
+  (def- empty-view ((st DemoState)) -> ui/ViewTree
+    (ui/make-view-tree (res/None) nil))
+
+  ;; Encode an in-sync AMEV batch carrying one record for runtime rt.
+  (def- sync-batch ((rt (app/AppRuntime DemoState)) (flags i64) (ev cod/AmevRecord)) -> str
+    (must-enc-amev (cod/make-amevpacket flags (app/appruntime-committed-view-epoch rt)
+                                        (app/appruntime-committed-frame-seq rt) (list ev))))
+
+  ;; EFFECT_RESULT completion for effect id under runtime rt's code epoch.
+  (def- effect-result ((rt (app/AppRuntime DemoState)) (id i64)) -> cod/AmevRecord
+    (cod/make-amevrecord (p/AM-EV-EFFECT-RESULT) 0 0 9 0 id 0
+                         (app/appruntime-committed-code-epoch rt) 0 0 ""))
+
+  ;; Runtime regressions: submitted-text compare, empty reset root, async admission.
+  (def test-r15-runtime () -> i64
+    (let* ((spec (app/make-appspec demo-init demo-update demo-view
+                                   (res/Some demo-render-row) lay/default-measure-text))
+           (vp-ev (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0 1 ""))
+           (b0 (must-enc-amev (cod/make-amevpacket 0 0 0 (list vp-ev))))
+           (p0 (must-step (app/app-init spec) b0 "r15 boot"))
+           (rt1 (must-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "r15 boot commit"))
+           ;; Host submits "hello" at rev 2 and the app keeps it: the host already
+           ;; shows that text, so no TEXT/TEXT_REV re-emit (am_reconcile.c parity).
+           (ev-txt (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 101 2 0 2 0 1 0 0 "hello"))
+           (p1 (must-step rt1 (sync-batch rt1 0 ev-txt) "r15 text step"))
+           (ops1 (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr p1))))
+           (rt2 (must-commit (car p1) (app/patchenvelope-pending-token (cdr p1)) "r15 text commit"))
+           ;; Tap emits HTTP effect id 1 (pending EFFECT_RESULT completion).
+           (tap (cod/make-amevrecord (p/AM-EV-TAP) 3 102 3 0 0 0
+                                     (app/appruntime-committed-view-epoch rt2) 0 0 ""))
+           (p2 (must-step rt2 (sync-batch rt2 0 tap) "r15 tap step"))
+           (rt3 (app/app-ack-effects (must-commit (car p2) (app/patchenvelope-pending-token (cdr p2))
+                                                  "r15 tap commit")))
+           ;; Forged completion for an effect id that was never issued.
+           (p3 (must-step rt3 (sync-batch rt3 0 (effect-result rt3 77)) "r15 forged step"))
+           (rt4 (must-commit (car p3) (app/patchenvelope-pending-token (cdr p3)) "r15 forged commit"))
+           ;; Real completion, then a duplicate of it.
+           (p4 (must-step rt4 (sync-batch rt4 0 (effect-result rt4 1)) "r15 real step"))
+           (rt5 (must-commit (car p4) (app/patchenvelope-pending-token (cdr p4)) "r15 real commit"))
+           (p5 (must-step rt5 (sync-batch rt5 0 (effect-result rt5 1)) "r15 dup step"))
+           (rt6 (must-commit (car p5) (app/patchenvelope-pending-token (cdr p5)) "r15 dup commit"))
+           ;; Empty main root on FULL_RESET: no OP_SET_ROOT(0).
+           (espec (app/make-appspec demo-init demo-update empty-view
+                                    (res/Some demo-render-row) lay/default-measure-text))
+           (pe (must-step (app/app-init espec) b0 "r15 empty boot")))
+      (progn
+        (assert-true (not (has-text-prop? ops1 2 "hello")) "accepted host text not re-emitted")
+        (assert-true (not (has-odd-text-rev? ops1 2)) "accepted host text not re-revved")
+        (assert-eq (len (app/patchenvelope-committed-text-revs (cdr p1))) 1 "host rev 2 acknowledged")
+        (assert-eq (len (app/appruntime-pending-async rt3)) 1 "one issued effect pending")
+        (assert-eq (len (app/patchenvelope-consumed-async (cdr p3))) 0 "forged completion dropped")
+        (assert-eq (len (app/appruntime-pending-async rt4)) 1 "forged completion leaves pending")
+        (assert-eq (len (app/patchenvelope-consumed-async (cdr p4))) 1 "issued completion consumed")
+        (assert-eq (len (app/appruntime-pending-async rt5)) 0 "issued completion retired")
+        (assert-eq (len (app/patchenvelope-consumed-async (cdr p5))) 0 "duplicate completion dropped")
+        (match (app/app-step rt6 (sync-batch rt6 (p/AM-EV-FLAG-QUARANTINE-ASYNC) (effect-result rt6 1)))
+          ((res/Ok _) (assert-true nil "quarantine of a consumed completion must fail"))
+          ((res/Err e) (assert-eq e (p/AM-ERR-INVALID) "quarantine of unissued completion rejected")))
+        (assert-true (not (has-set-root? (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr pe)))))
+                     "empty FULL_RESET omits OP_SET_ROOT(0)")
+        0)))
+
+  ;; Tick app initial state (Neon HIGH-1 regression).
+  (def- tick-init () -> i64 0)
+
+  ;; Tick update: TAP adds 1 and emits a TIMER effect; a TIMER completion adds 100.
+  (def- tick-update ((st i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+    (let ((k (cod/amevrecord-kind ev)))
+      (cond
+        ((= k (p/AM-EV-TAP))
+         (res/Ok (cons (+ st 1) (list (ui/make-effect 0 (p/AM-EFF-TIMER) "100")))))
+        ((= k (p/AM-EV-TIMER)) (res/Ok (cons (+ st 100) nil)))
+        (t (res/Ok (cons st nil))))))
+
+  ;; Tick view: VSTACK (node 1) holding a BUTTON (node 2) bound to TAP handler 7.
+  (def- tick-view ((st i64)) -> ui/ViewTree
+    (ui/make-view-tree
+      (res/Some (ui/v-vstack 1 (ui/style-with-size (ui/default-style) 320 480)
+                             (list (ui/v-button 2 (ui/style-with-size (ui/default-style) 100 40)
+                                                (cat "n=" (str st)) 7))))
+      nil))
+
+  ;; Run app-step on the tick runtime or abort the test.
+  (def- tick-step ((rt (app/AppRuntime i64)) (amev str) (msg str)) -> (pair (app/AppRuntime i64) app/PatchEnvelope)
+    (match (app/app-step rt amev)
+      ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+      ((res/Ok pr) pr)))
+
+  ;; Commit the tick runtime's staged turn or abort the test.
+  (def- tick-commit ((pr (pair (app/AppRuntime i64) app/PatchEnvelope)) (msg str)) -> (app/AppRuntime i64)
+    (match (app/app-commit (car pr) (app/patchenvelope-pending-token (cdr pr)))
+      ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+      ((res/Ok rt2) rt2)))
+
+  ;; Number of AMEF records committed by the runtime's last turn (-1 if undecodable).
+  (def- tick-effect-count ((rt (app/AppRuntime i64))) -> i64
+    (match (cod/decode-amef (app/app-read-effects rt))
+      ((res/Err _) -1)
+      ((res/Ok pkt) (len (cod/amefpacket-effects pkt)))))
+
+  ;; Neon HIGH-1: [TAP (emits TIMER id 1, +1), TIMER(id 1) (+100)] in ONE batch:
+  ;; the completion names an effect the host has not received, so it is dropped.
+  (def test-r15-same-batch-async () -> i64
+    (let* ((spec (app/make-appspec tick-init tick-update tick-view (res/None) lay/default-measure-text))
+           (vp-ev (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0 1 ""))
+           (rt1 (tick-commit (tick-step (app/app-init spec)
+                                        (must-enc-amev (cod/make-amevpacket 0 0 0 (list vp-ev)))
+                                        "tick boot")
+                             "tick boot commit"))
+           (vep (app/appruntime-committed-view-epoch rt1))
+           (cep (app/appruntime-committed-code-epoch rt1))
+           (tap (cod/make-amevrecord (p/AM-EV-TAP) 2 7 2 0 0 0 vep 0 0 ""))
+           (tmr (cod/make-amevrecord (p/AM-EV-TIMER) 0 0 3 0 1 0 cep 0 0 ""))
+           (p1 (tick-step rt1 (must-enc-amev (cod/make-amevpacket 0 vep (app/appruntime-committed-frame-seq rt1)
+                                                                  (list tap tmr)))
+                          "tick same-batch step"))
+           (rt2 (tick-commit p1 "tick same-batch commit"))
+           (rt3 (app/app-ack-effects rt2))
+           (tmr2 (cod/make-amevrecord (p/AM-EV-TIMER) 0 0 4 0 1 0 cep 0 0 ""))
+           (p2 (tick-step rt3 (must-enc-amev (cod/make-amevpacket 0 vep (app/appruntime-committed-frame-seq rt3)
+                                                                  (list tmr2)))
+                          "tick delivered step"))
+           (rt4 (tick-commit p2 "tick delivered commit")))
+      (progn
+        (assert-eq (len (app/patchenvelope-consumed-async (cdr p1))) 0 "same-batch completion not consumed")
+        (assert-eq (app/appruntime-state rt2) 1 "same-batch completion did not run update")
+        (assert-eq (len (app/appruntime-pending-async rt2)) 1 "emitted timer stays pending")
+        (assert-eq (tick-effect-count rt2) 1 "one AMEF record emitted")
+        (assert-eq (len (app/patchenvelope-consumed-async (cdr p2))) 1 "delivered completion consumed")
+        (assert-eq (app/appruntime-state rt4) 101 "delivered completion ran update")
+        (assert-eq (len (app/appruntime-pending-async rt4)) 0 "delivered completion retired")
+        0))))

@@ -1,0 +1,272 @@
+;;; tests/touch/unit/wave1a_mods/codecs.aln -- Wire protocol codec and R15 codec regression checks for test_wave1a_alien.aln.
+
+(module wave1a_mods.codecs
+  (import touch.proto_ids :as p)
+  (import touch.codec :as cod)
+  (import result :as res)
+  (import wave1a_mods.common)
+  (export test-codecs test-r15-codec)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Wire codecs (AMBP, AMEV, AMEF, AMMQ, AMMR, AMST) + UTF-8 NUL & emoji
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tail-recursively wrap acc in d levels of AmstList for O(1)-stack cap testing.
+  (def- deep-amst-acc ((d i64) (acc cod/AmstVal)) -> cod/AmstVal
+    (if (<= d 0)
+      acc
+      (deep-amst-acc (- d 1) (cod/AmstList (list acc)))))
+
+  ;; Build deeply nested AmstList of depth d for cap testing.
+  (def- deep-amst ((d i64)) -> cod/AmstVal
+    (deep-amst-acc d (cod/AmstNil)))
+
+  ;; Verify all 6 wire protocol codecs with embedded NUL, emoji UTF-8, and error checks.
+  (def test-codecs () -> i64
+    (let* ((nul-str (cat "a" (bytes-byte 0) "b"))
+           ;; U+1F600 grinning face: F0 9F 98 80
+           (emoji (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+           (mixed (cat nul-str "-" emoji))
+           (bad-overlong (cat (bytes-byte 192) (bytes-byte 175)))
+           (bad-surrogate (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))))
+      (progn
+        (assert-true (cod/utf8-valid? mixed) "valid NUL+emoji UTF-8")
+        (assert-eq (cod/utf8-codepoints mixed) 5 "codepoints(a\\0b-emoji)==5")
+        (assert-true (not (cod/utf8-valid? bad-overlong)) "reject overlong UTF-8")
+        (assert-true (not (cod/utf8-valid? bad-surrogate)) "reject surrogate UTF-8")
+        ;; AMBP v1 round-trip covering all 15 opcodes
+        (let* ((ops (list (cod/BpCreate 1 (p/AM-VIEW-VSTACK))
+                          (cod/BpSetRoot 1)
+                          (cod/BpPresentStack (list (cod/make-bppresententry 10 2 (p/AM-PRES-NAV) mixed)))
+                          (cod/BpRemoveChild 1 2)
+                          (cod/BpDestroy 2)
+                          (cod/BpMoveChild 1 3 0)
+                          (cod/BpInsertChild 1 4 1)
+                          (cod/BpSetPropI32 1 (p/AM-PROP-BG-RGBA) -16776961)
+                          (cod/BpSetPropStr 1 (p/AM-PROP-TEXT) mixed)
+                          (cod/BpUnsetProp 1 (p/AM-PROP-RADIUS-Q4))
+                          (cod/BpBindEvent 1 (p/AM-EV-TAP) 42)
+                          (cod/BpSetFrame 1 -16 32 320 480)
+                          (cod/BpListWindow 5 9 1000 10 20 40 40000 400 412 3 7)
+                          (cod/BpScrollTo 5 800 8)
+                          (cod/BpScrollRestore 6 120 2)))
+               (pkt (cod/make-ambppacket (p/AMBP-FLAG-FULL-RESET) 3 1 ops)))
+          (match (cod/encode-ambp pkt)
+            ((res/Err e) (assert-true nil (cat "enc ambp err " (str e))))
+            ((res/Ok bs)
+             (match (cod/decode-ambp bs)
+               ((res/Err e) (assert-true nil (cat "dec ambp err " (str e))))
+               ((res/Ok pkt2)
+                (progn
+                  (assert-eq (cod/ambppacket-view-epoch pkt2) 3 "ambp view_epoch")
+                  (assert-eq (len (cod/ambppacket-ops pkt2)) 15 "ambp 15 ops")
+                  (match (cod/encode-ambp pkt2)
+                    ((res/Err e) (assert-true nil (cat "re-enc ambp err " (str e))))
+                    ((res/Ok bs2) (assert-true (equal bs bs2) "ambp byte-exact round-trip")))))))))
+        ;; AMEV v1 round-trip
+        (let* ((ev1 (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 10 32 320 480 0 0 1 ""))
+               (ev2 (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 100 20 0 2 0 1 0 0 mixed))
+               (epkt (cod/make-amevpacket (p/AM-EV-FLAG-REQUEST-RESET) 1 5 (list ev1 ev2))))
+          (match (cod/encode-amev epkt)
+            ((res/Err e) (assert-true nil (cat "enc amev err " (str e))))
+            ((res/Ok bs)
+             (progn
+               ;; 20 header + 44 + (44 + len(mixed))
+               (assert-eq (len bs) (+ 20 44 44 (len mixed)) "amev exact byte size")
+               (match (cod/decode-amev bs)
+                 ((res/Err e) (assert-true nil (cat "dec amev err " (str e))))
+                 ((res/Ok epkt2)
+                  (assert-true (equal (cod/amevrecord-text (car (cdr (cod/amevpacket-events epkt2)))) mixed)
+                               "amev NUL+emoji text round-trip")))))))
+        ;; AMEF v1 round-trip
+        (let ((fpkt (cod/make-amefpacket 2 (list (cod/make-amefrecord 1 (p/AM-EFF-LOG) mixed)))))
+          (match (cod/encode-amef fpkt)
+            ((res/Err e) (assert-true nil (cat "enc amef err " (str e))))
+            ((res/Ok bs)
+             (match (cod/decode-amef bs)
+               ((res/Err e) (assert-true nil (cat "dec amef err " (str e))))
+               ((res/Ok fpkt2)
+                (assert-eq (cod/amefpacket-code-epoch fpkt2) 2 "amef code_epoch"))))))
+        ;; AMMQ & AMMR v1 round-trip (24-byte aligned header)
+        (let ((qpkt (cod/make-ammqpacket 1 (cod/u64-of 999) 4 (list (cod/make-ammqreq 7 0 400 224 300 2 mixed))))
+              (rpkt (cod/make-ammrpacket 1 (cod/u64-of 999) 4 (list (cod/make-ammrres 7 120 40)))))
+          (match (cod/encode-ammq qpkt)
+            ((res/Err e) (assert-true nil (cat "enc ammq err " (str e))))
+            ((res/Ok bs)
+             (match (cod/decode-ammq bs)
+               ((res/Err e) (assert-true nil (cat "dec ammq err " (str e))))
+               ((res/Ok q2) (assert-eq (cod/ammqpacket-measure-env-gen q2) 4 "ammq env_gen")))))
+          (match (cod/encode-ammr rpkt)
+            ((res/Err e) (assert-true nil (cat "enc ammr err " (str e))))
+            ((res/Ok bs)
+             (progn
+               (assert-eq (len bs) (+ 24 12) "ammr exact 24+12 bytes")
+               (match (cod/decode-ammr bs)
+                 ((res/Err e) (assert-true nil (cat "dec ammr err " (str e))))
+                 ((res/Ok r2) (assert-eq (cod/ammrpacket-measure-env-gen r2) 4 "ammr env_gen")))))))
+        ;; AMST v1 round-trip (all 8 tags) + depth > 64 rejection
+        (let* ((st-val (cod/AmstStruct "AppState"
+                                       (list (cons "nil" (cod/AmstNil))
+                                             (cons "ok" (cod/AmstBool t))
+                                             (cons "min" (cod/AmstI59 (p/AM-I-MOB-MIN)))
+                                             (cons "txt" (cod/AmstUtf8 mixed))
+                                             (cons "xs" (cod/AmstList (list (cod/AmstI59 1) (cod/AmstI59 2))))
+                                             (cons "vs" (cod/AmstVec (list (cod/AmstBool nil))))
+                                             (cons "adt" (cod/AmstAdt "Opt" "Some" (list (cod/AmstI59 77)))))))
+               (desc (wide-struct-desc 130))
+               (spkt (cod/make-amstpacket (cod/amsd-hash desc) desc st-val)))
+          (match (cod/encode-amst spkt)
+            ((res/Err e) (assert-true nil (cat "enc amst err " (str e))))
+            ((res/Ok bs)
+             (match (cod/decode-amst bs)
+               ((res/Err e) (assert-true nil (cat "dec amst err " (str e))))
+               ((res/Ok spkt2)
+                (match (cod/encode-amst spkt2)
+                  ((res/Err e) (assert-true nil (cat "re-enc amst err " (str e))))
+                  ((res/Ok bs2) (assert-true (equal bs bs2) "amst byte-exact round-trip")))))))
+          (match (cod/encode-amst (cod/make-amstpacket (cod/amsd-hash desc) desc (cod/AmstI59 -1)))
+            ((res/Err e) (assert-true nil (cat "enc amst -1 err " (str e))))
+            ((res/Ok bs-neg)
+             (match (cod/decode-amst bs-neg)
+               ((res/Err e) (assert-true nil (cat "dec amst -1 err " (str e))))
+               ((res/Ok spkt-neg)
+                (match (cod/amstpacket-val spkt-neg)
+                  ((cod/AmstI59 v) (assert-eq v -1 "amst negative non-2^32-multiple -1 round-trip"))
+                  (_ (assert-true nil "amst -1 wrong ctor")))))))
+          (match (cod/encode-amst (cod/make-amstpacket (cod/amsd-hash desc) desc (deep-amst 63)))
+            ((res/Err e) (assert-true nil (cat "enc amst depth-64 err " (str e))))
+            ((res/Ok bs64)
+             (match (cod/decode-amst bs64)
+               ((res/Err e) (assert-true nil (cat "dec amst depth-64 err " (str e))))
+               ((res/Ok spkt64)
+                (match (cod/encode-amst spkt64)
+                  ((res/Err e) (assert-true nil (cat "re-enc amst depth-64 err " (str e))))
+                  ((res/Ok bs64-2) (assert-true (equal bs64 bs64-2) "amst depth-64 O(1)-stack round-trip")))))))
+          (match (cod/encode-amst (cod/make-amstpacket (cod/amsd-hash desc) desc (deep-amst 66)))
+            ((res/Ok _) (assert-true nil "amst depth > 64 should fail"))
+            ((res/Err e) (assert-eq e (p/AM-ERR-STATE-TOO-LARGE) "amst depth cap err"))))
+        0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. R15 audit regressions (codec H-7 / M-3, reconcile M-3, app H-8 / M-6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode v as 2 little-endian bytes.
+  (def- le16 ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encode the n field specs `fK: I59` of the wide-struct descriptor.
+  (def- wide-fields ((i i64) (n i64) (acc (list str))) -> str
+    (if (>= i n)
+      (bytes-concat (reverse acc))
+      (let ((nm (cat "f" (str i))))
+        (wide-fields (+ i 1) n (cons (cat (le16 (len nm)) nm (bytes-byte 2)) acc)))))
+
+  ;; AMSD descriptor of `struct Wide { f0 .. f(n-1): I59 }` with root REF 0. For
+  ;; n >= 128 the field-count byte is >= 0x80, so the descriptor is valid AMSD
+  ;; but not valid UTF-8: exactly the input codec.aln used to reject (R15 H-7).
+  (def- wide-struct-desc ((n i64)) -> str
+    (cat (le16 1) (bytes-byte 6) (le16 4) "Wide" (le16 n) (wide-fields 0 n nil)
+         (bytes-byte 8) (le16 0)))
+
+  ;; Flip the low bit of byte i of s.
+  (def- flip-byte ((s str) (i i64)) -> str
+    (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (+ i 1) (len s))))
+
+  ;; Encode one AMEV record in a header-only-valid packet and decode it back.
+  (def- amev-roundtrip ((ev cod/AmevRecord)) -> (res/Result cod/AmevRecord i64)
+    (match (cod/encode-amev (cod/make-amevpacket 0 0 0 (list ev)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok bs)
+       (match (cod/decode-amev bs)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pkt) (res/Ok (car (cod/amevpacket-events pkt))))))))
+
+  ;; Error code of r, or 0 when r is Ok.
+  (def- amev-err-code ((r (res/Result cod/AmevRecord i64))) -> i64
+    (match r
+      ((res/Ok _) 0)
+      ((res/Err e) e)))
+
+  ;; Codec regressions: binary AMSD, 64-bit tokens/hashes, u32 bits, AMEV parity.
+  (def test-r15-codec () -> i64
+    (let* ((desc (wide-struct-desc 130))
+           (val (cod/AmstStruct "Wide" (list (cons "f0" (cod/AmstI59 5)))))
+           (hash (cod/amsd-hash desc)))
+      (progn
+        (assert-true (not (cod/utf8-valid? desc)) "wide AMSD is not UTF-8")
+        (assert-true (cod/amsd-valid? desc) "wide AMSD is valid AMSD")
+        (assert-true (not (cod/amsd-valid? "")) "empty AMSD rejected")
+        (assert-true (not (cod/amsd-valid? "v1-schema")) "text AMSD rejected")
+        (assert-true (not (cod/amsd-valid? (sub desc 0 (- (len desc) 1)))) "truncated AMSD rejected")
+        (assert-true (not (cod/amsd-valid? (cat (le16 1) (bytes-byte 7) (le16 1) "A" (le16 0) (bytes-byte 8) (le16 0))))
+                     "ADT with 0 ctors rejected")
+        (assert-true (not (cod/amsd-valid? (cat (le16 0) (bytes-byte 8) (le16 0)))) "dangling REF rejected")
+        (assert-true (not (cod/amsd-valid? (cat (le16 28673) (bytes-byte 2)))) "type count > 0x7000 rejected")
+        (assert-true (cod/amsd-valid? (cat (le16 0) (bytes-byte 4) (bytes-byte 5) (bytes-byte 3))) "list<vec<utf8>> ok")
+        (match (cod/encode-amst (cod/make-amstpacket hash desc val))
+          ((res/Err e) (assert-true nil (cat "binary AMSD encode err " (str e))))
+          ((res/Ok bs)
+           (progn
+             (assert-true (equal (sub bs 8 16) (sub (sha256 desc) 0 8)) "schema_hash written as full 64 bits")
+             (match (cod/decode-amst bs)
+               ((res/Err e) (assert-true nil (cat "binary AMSD decode err " (str e))))
+               ((res/Ok pkt)
+                (progn
+                  (assert-true (cod/u64-eq? (cod/amstpacket-schema-hash pkt) hash) "schema_hash round-trips")
+                  (assert-true (equal (cod/amstpacket-schema-desc pkt) desc) "binary AMSD round-trips"))))
+             (assert-err-i64 (match (cod/decode-amst (flip-byte bs 15))
+                               ((res/Ok _) (res/Ok 0))
+                               ((res/Err e) (res/Err e)))
+                             (p/AM-ERR-INVALID) "top-byte schema_hash tamper rejected"))))
+        (assert-err-i64 (match (cod/encode-amst (cod/make-amstpacket (cod/u64-of 1) desc val))
+                          ((res/Ok _) (res/Ok 0))
+                          ((res/Err e) (res/Err e)))
+                        (p/AM-ERR-INVALID) "mismatched schema_hash rejected on encode")
+        (match (cod/encode-amst (cod/make-amstpacket hash desc (deep-amst 63)))
+          ((res/Err e) (assert-true nil (cat "64-level AMST must encode, err " (str e))))
+          ((res/Ok _) 0))
+        (assert-err-i64 (match (cod/encode-amst (cod/make-amstpacket hash desc (deep-amst 64)))
+                          ((res/Ok _) (res/Ok 0))
+                          ((res/Err e) (res/Err e)))
+                        (p/AM-ERR-STATE-TOO-LARGE) "65-level AMST rejected like am_codec.c")
+        (let ((tok (cod/make-u64 4026531841 305419896)))
+          (match (cod/encode-ammq (cod/make-ammqpacket 1 tok 4 nil))
+            ((res/Err e) (assert-true nil (cat "ammq hi-token encode err " (str e))))
+            ((res/Ok bs)
+             (match (cod/decode-ammq bs)
+               ((res/Err e) (assert-true nil (cat "ammq hi-token decode err " (str e))))
+               ((res/Ok q)
+                (progn
+                  (assert-eq (cod/u64-hi (cod/ammqpacket-pending-token q)) 4026531841 "token bits 32..63 kept")
+                  (assert-true (cod/u64-eq? (cod/ammqpacket-pending-token q) tok) "token round-trips")))))))
+        (assert-eq (cod/u32-bits -4294967297) 4294967295 "u32-bits below -2^32")
+        (assert-eq (cod/u32-bits -1) 4294967295 "u32-bits -1")
+        (assert-eq (cod/u32-bits 4294967296) 0 "u32-bits 2^32")
+        (match (amev-roundtrip (cod/make-amevrecord (p/AM-EV-TAP) 3 4 1 0 -2 -7 -3 -4 0 ""))
+          ((res/Err e) (assert-true nil (cat "tap round-trip err " (str e))))
+          ((res/Ok r)
+           (progn
+             (assert-eq (cod/amevrecord-arg1 r) 4294967294 "arg1 decodes as raw u32")
+             (assert-eq (cod/amevrecord-arg2 r) -7 "arg2 stays signed")
+             (assert-eq (cod/amevrecord-arg3 r) 4294967293 "arg3 decodes as raw u32")
+             (assert-eq (cod/amevrecord-arg4 r) 4294967292 "arg4 decodes as raw u32"))))
+        (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-TAP) 3 4 1 0 0 0 1 0 0 "x")))
+                   (p/AM-ERR-INVALID) "TAP payload rejected")
+        (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-TAP) 3 4 1 0 0 0 1 0 5 "")))
+                   (p/AM-ERR-INVALID) "TAP aux_seq rejected")
+        (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480
+                                                                       (+ (p/AM-Q4-COORD-MAX) 1) 0 1 "")))
+                   (p/AM-ERR-INVALID) "VIEWPORT safe_top above q4 max rejected")
+        (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480
+                                                                       0 2147483647 1 "")))
+                   (p/AM-ERR-INVALID) "VIEWPORT safe_bot INT32_MAX rejected")
+        (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 9 1 16 320 480 0 0 1 "")))
+                   (p/AM-ERR-INVALID) "VIEWPORT handler must be 0")
+        (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480
+                                                                       (p/AM-Q4-COORD-MAX) (p/AM-Q4-COORD-MAX) 1 "")))
+                   0 "VIEWPORT insets at q4 max accepted")
+        (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0
+                                                                       (p/AM-ROLLOVER-LIMIT) "")))
+                   (p/AM-ERR-INVALID) "VIEWPORT rollover measure_env_gen rejected as INVALID")
+        0))))

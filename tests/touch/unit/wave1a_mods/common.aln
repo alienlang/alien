@@ -1,0 +1,42 @@
+;;; tests/touch/unit/wave1a_mods/common.aln -- Shared assertions and the checked AMEV encoder for test_wave1a_alien.aln.
+
+(module wave1a_mods.common
+  (import touch.codec :as cod)
+  (import result :as res)
+  (export assert-true assert-eq assert-ok-i64 assert-err-i64 must-enc-amev)
+
+  ;; Assert condition ok holds or abort with a descriptive failure message.
+  (def assert-true ((ok bool) (msg str)) -> i64
+    (if ok
+      0
+      (progn
+        (error (cat "FAIL: " msg))
+        1)))
+
+  ;; Assert integer equality between got and want.
+  (def assert-eq ((got i64) (want i64) (msg str)) -> i64
+    (if (= got want)
+      0
+      (progn
+        (error (cat "FAIL: " msg " got=" (str got) " want=" (str want)))
+        1)))
+
+  ;; Assert Result is Ok with integer value equal to want.
+  (def assert-ok-i64 ((r (res/Result i64 i64)) (want i64) (msg str)) -> i64
+    (match r
+      ((res/Err e)
+       (progn (error (cat "FAIL: " msg " expected Ok, got Err " (str e))) 1))
+      ((res/Ok v) (assert-eq v want msg))))
+
+  ;; Assert Result is Err with error code equal to want-err.
+  (def assert-err-i64 ((r (res/Result i64 i64)) (want-err i64) (msg str)) -> i64
+    (match r
+      ((res/Ok v)
+       (progn (error (cat "FAIL: " msg " expected Err, got Ok " (str v))) 1))
+      ((res/Err e) (assert-eq e want-err msg))))
+
+  ;; Helper to encode an AMEV packet or fail test.
+  (def must-enc-amev ((pkt cod/AmevPacket)) -> str
+    (match (cod/encode-amev pkt)
+      ((res/Err e) (progn (error (cat "enc amev failed: " (str e))) ""))
+      ((res/Ok bs) bs))))

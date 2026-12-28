@@ -639,7 +639,28 @@
       "tests/db_mobile/c_core_runner/c_core_suite_build.aln" "tests/db_mobile/c_core_runner/c_core_suite_store.aln"
       "tests/db_mobile/c_core_runner/c_core_suite_leaf.aln" "tests/db_mobile/c_core_runner/c_core_suite_native.aln"
       "tests/db_mobile/abi_shell_hosts/abi_r1_host.aln" "tests/db_mobile/abi_shell_hosts/abi_r1_lib.aln"
-      "tests/db_mobile/abi_shell_hosts/abi_serve_host.aln"))
+      "tests/db_mobile/abi_shell_hosts/abi_serve_host.aln"
+      "tests/touch/cli_mods/common.aln"
+      "tests/touch/cli_mods/builds.aln"
+      "tests/touch/cli_mods/reload.aln"
+      "tests/touch/cli_mods/push_hub.aln"
+      "tests/touch/cli_mods/android_push.aln"
+      "tests/touch/cli_mods/web_fanout.aln"
+      "tests/touch/cli_mods/cli_checks.aln"
+      "tests/touch/cli_mods/init_pack.aln"
+      "tests/touch/cli_mods/dev_host.aln"
+      "tests/touch/cli_mods/native_eject_fs.aln"
+      "tests/touch/cli_mods/alienpic.aln"
+      "tests/touch/cli_mods/ios_package.aln"
+      "tests/touch/unit/wave1a_mods/common.aln"
+      "tests/touch/unit/wave1a_mods/math_layout.aln"
+      "tests/touch/unit/wave1a_mods/reconcile.aln"
+      "tests/touch/unit/wave1a_mods/codecs.aln"
+      "tests/touch/unit/wave1a_mods/app.aln"
+      "tests/touch/unit/wave1a_mods/r15_runtime.aln"
+      "tests/touch/unit/wave1a_mods/admission.aln"
+      "tests/touch/unit/wave1a_mods/scroll.aln"
+      "tests/touch/unit/wave1a_mods/hardening.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)
