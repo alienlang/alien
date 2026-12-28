@@ -16,7 +16,7 @@
         (error (cat (s/join-nonempty argv " ") ": expected " (str want) ", got " (str (at r 0)) "\n"
                     (at r 1) (at r 2))))))
 
-  ;; Compile strict C11 harnesses against the emitted header for the target under test.
+  ;; Compile the production C sources against the emitted header for the target under test.
   (def flags ((cc (list str)) (opt str) (dir str) (tgt str)) -> (list str)
     (append cc (list opt "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
           "-include" (cat dir "/am_reconcile_leaf_s_" tgt ".h"))))
@@ -31,12 +31,13 @@
           ((equal tgt "aarch64-apple-darwin") "arm64-apple-macos14.0") ((equal tgt "wasm32-none") "wasm32")
           (t (error (cat "no triple for " tgt)))))
 
-  ;; What compiles the comparison of all records in `src` for a target, without libc, with the runtime in `core` and the
-  ;; emitted header `h`.
-  (def records ((cc (list str)) (tgt str) (core str) (h str) (src str)) -> (list str)
+  ;; What makes Clang print the layouts of all records for a target, without libc or an object: those of the runtime in
+  ;; `core`, and those of the leaf in the emitted header `h`.
+  (def records ((cc (list str)) (tgt str) (core str) (h str)) -> (list str)
     (append cc (list (cat "--target=" (triple tgt)) "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
                      "-ferror-limit=0" "-DALIEN_TOUCH_RELEASE" "-ffreestanding" "-fsyntax-only" (cat "-I" core)
-                     "-include" h src)))
+                     "-include" h "-Xclang" "-fdump-record-layouts" (cat core "/am_runtime.c")
+                     (cat core "/am_ambp_stream.c"))))
 
   ;; Production C around the AMBS leaves. Section GC drops the codec entry points that need other leaves.
   (def engine () -> (list str) (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"))
@@ -49,7 +50,7 @@
   (def object-paths ((dir str) (srcs (list str))) -> (list str)
     (if (null srcs) nil (cons (cat dir "/" (sh/basename (car srcs)) ".o") (object-paths dir (cdr srcs)))))
 
-  ;; Compile the driver and the production C once; every link in `dir` reuses these objects.
+  ;; Compile the production C once; every ordinary link in `dir` reuses these objects.
   (def objects ((base (list str)) (srcs (list str)) (dir str)) -> (list str) !exec
     (if (null srcs) nil
       (let ((obj (object-paths dir (list (car srcs)))))

@@ -637,16 +637,27 @@
 
 ;; Run one case and return the number of the check that fails, or 0.
 (def- check ((m int) (r int) (c Case) (deep bool)) -> i64 !ffi
-  (let* ((want (if (= (Case-full c) 2) (recovered c) (expected c))) (code (run! m r c (scratch) 1000000))
+  (let* ((want (if (= (Case-full c) 2) (recovered c) (expected c)))
+         (code (run! m r c (scratch) 1000000))
          (n (Out-code want)))
     (cond
       ((not (= code n)) 1)
       ((< n 0) (if (inside? m c (scratch)) 0 5))
       ((not (equal (get-str m (patch-at) n) (Out-patch want))) 2)
       ((not (nodes-ok? m (+ (new-at) 64) (Out-nodes want) 0)) 3)
-      ((not (and (or (= (Case-full c) 2) (= (get32 r 60) (- 1000000 (Out-work want)))) (= (get32 r 64) (Out-epoch want))
-                 (= (get32 r 68) (Out-next want))
-                 (= (get32 r 72) (Out-seq want)))) 4)
+      ((not
+         (and
+           (or (= (Case-full c) 2) (= (get32 r 60) (- 1000000 (Out-work want))))
+           (= (get32 r 64) (Out-epoch want))
+           (= (get32 r 68) (Out-next want))
+           (= (get32 r 72) (Out-seq want))
+           (= (get32 r 76)
+             (cond
+               ((= (byte (Out-patch want) 6) 0) 0)
+               ((= (Case-full c) 2) 2)
+               (t 1)))
+           (= (get32 r 80) (count-ops (sub (Out-patch want) 20 (len (Out-patch want))) 0 0))))
+       4)
       ((not (inside? m c (scratch))) 5)
       ((not deep) 0)
       ((= (least m r c want 0 (scratch)) 0) 6)
@@ -701,10 +712,18 @@
   (or (< code 0) (and (plan-ok? m (arranged (apply vec (count-up 0 n)) 0 code)) (numbered-ok? m n (- code 1)))))
 (def- random-ok? ((m int) (left i64)) -> bool !ffi
   (or (= left 0) (and (plan-ok? m (some-order m (apply vec (count-up 0 (rnd m 129))) 0)) (random-ok? m (- left 1)))))
-;; Every order of up to n elements, where `all` counts those of n, then `left` random orders of up to 128.
+;; Every order of up to n elements, where `all` counts those of n, then `left` random orders of up to 128, plus >128-sibling
+;; moves (257 random and 260 reversed) outside short Valgrind mode without shifting the RNG stream used by `cases`.
 (def- plans-ok? ((m int) (n i64) (all i64) (left i64)) -> bool !ffi
-  (if (= n 0) (and (plan-ok? m (vec)) (random-ok? m left))
-      (and (numbered-ok? m n (- all 1)) (plans-ok? m (- n 1) (/ all n) left))))
+  (if (= n 0)
+    (and (plan-ok? m (vec)) (random-ok? m left)
+         (or (<= left 9)
+             (let* ((seed (ffi-read-i64 m 0))
+                    (ok (and (plan-ok? m (some-order m (apply vec (count-up 0 257)) 0))
+                             (plan-ok? m (apply vec (reverse (count-up 0 260)))))))
+               (ffi-write-i64 m 0 seed)
+               ok)))
+    (and (numbered-ok? m n (- all 1)) (plans-ok? m (- n 1) (/ all n) left))))
 
 ;; True if the window of a list whose numbers need all 64 bits is right. The leaf leaves the tag of the op to others.
 (def- window-ok? ((m int)) -> bool !ffi
@@ -781,11 +800,17 @@
     (and (typed? m r 3 "c" two 20 3) (typed? m r 3 "b" two 41 7)
          (typed? m r 3 "b" (list (vec 9 2 4 "c") (vec 9 2 6 "b") (vec 9 2 8 "d")) 41 9)
          (typed? m r 3 "a" (list (vec 9 2 4 "b") (vec 3 2 6 "c")) 20 3))))
-;; A revision that runs out turns the patch into a full reset, where revisions start over.
+;; A revision that runs out turns the patch into a full reset, where revisions start over. Also cover the last usable
+;; view epoch (limit - 1) and exhaustion (limit).
 (def- revisions-ok? ((m int) (r int)) -> bool !ffi
-  (and (typed? m r (- (limit) 3) "b" nil 41 (- (limit) 1)) (typed? m r (- (limit) 1) "b" nil 115 1)
-       (typed? m r 3 "b" (list (vec 9 2 (- (limit) 2) "c")) 41 (- (limit) 1))
-       (typed? m r 3 "b" (list (vec 9 2 (limit) "c")) 115 1)))
+  (let* ((same (turn (boxed (plain 1 1 nil)) (boxed (plain 1 1 nil))))
+         (last (Case-with-next (Case-with-full same 1) (- (limit) 1)))
+         (gone (Case-with-next (Case-with-full same 1) (limit)))
+         (inc (Case-with-next same (limit))))
+    (and (typed? m r (- (limit) 3) "b" nil 41 (- (limit) 1)) (typed? m r (- (limit) 1) "b" nil 115 1)
+         (typed? m r 3 "b" (list (vec 9 2 (- (limit) 2) "c")) 41 (- (limit) 1))
+         (typed? m r 3 "b" (list (vec 9 2 (limit) "c")) 115 1)
+         (= (check m r last t) 0) (gives? m r gone -18) (gives? m r inc 20))))
 
 ;; An empty tree takes a header and an empty stack, 22 bytes, whether it comes first or follows one with a screen. That
 ;; needs 5 more to destroy the screen, or else is a full reset.
@@ -806,8 +831,10 @@
   (let* ((title (doubled "title" 64000))
          (same (Case-with-room (turn (titled title) (titled title)) 68000))
          (other (Case-with-new same (titled (cat (sub title 0 63999) "!"))))
-         (root (Tree-with-nodes (titled "ab") (vec (plain 1 7 nil)))))
-    (and (gives? m r (turn (titled "ab") root) 67) (= (check m r same nil) 0) (= (run! m r same 28000 1000000) 20) (inside? m same 28000)
+         (root (Tree-with-nodes (titled "ab") (vec (plain 1 7 nil))))
+         (sid (Tree-with-screens (titled "ab") (list (make-Screen 5 1 1 "ab")))))
+    (and (gives? m r (turn (titled "ab") root) 67) (gives? m r (turn (titled "ab") sid) 67)
+         (= (check m r same nil) 0) (= (run! m r same 28000 1000000) 20) (inside? m same 28000)
          (= (run! m r other 28000 1000000) 64033) (inside? m other 28000))))
 
 ;; The result for one node with n bindings, whose full reset takes n + 4 ops, in a slab of its own. The old tree is at
@@ -834,14 +861,22 @@
        (= (bound b r 0 65533 1000 ui) -8) (= (bound b r 131072 65532 700000 ui) 20)
        (= (bound b r 131072 65533 700000 ui) -8)))
 
-;; A list whose offset, content height or neither differs in the high word only.
+;; A list whose offset, content height or neither differs in the high word only, and a SCROLL_VIEW with 64-bit scroll,
+;; jump target and content height.
 (def- listed ((y i64) (content i64)) -> Tree
   (boxed (Node-with-offset (Node-with-window (Node-with-list (plain 9 1 nil) 5) (vec 90 16 1 4 0 0)) (vec y 0 0 content))))
+(def- scrolled ((y i64) (jump i64) (target i64) (seq i64) (content i64)) -> Tree
+  (boxed (Node-with-offset (Node-with-jump (plain 8 1 nil) jump) (vec y target seq content))))
 (def- lists-ok? ((m int) (r int)) -> bool !ffi
-  (let ((old (listed 8589934597 12884901893)))
+  (let ((old (listed 8589934597 12884901893))
+        (sv (scrolled 4294967301 2 0 0 17179869189)))
     (and (gives? m r (turn old (listed 8589934597 12884901893)) 20)
          (gives? m r (turn old (listed 4294967301 12884901893)) 77)
-         (gives? m r (turn old (listed 8589934597 17179869189)) 77))))
+         (gives? m r (turn old (listed 8589934597 17179869189)) 77)
+         (gives? m r (Case-with-staged (turn sv (scrolled 0 0 0 2 17179869189))
+                                       (make-Staged nil (list (vec 2 8589934597)) nil)) 20)
+         (gives? m r (turn sv (scrolled 0 0 12884901893 3 17179869189)) 37)
+         (gives? m r (turn sv (scrolled 0 0 21474836485 3 17179869189)) 37))))
 
 ;; Trees that layout never makes. Five screens share a root, which costs no less than nothing. The last node isn't
 ;; anyone's child, and what follows it looks like a root, as does scratch that nothing filled. Four strings claim so much that the patch would end 11 bytes

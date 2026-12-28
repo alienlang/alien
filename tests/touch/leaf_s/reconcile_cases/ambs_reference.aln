@@ -1,0 +1,111 @@
+;;; Independent AMBS admission model: explicit state updates over named C fields and the wire.
+;;; Only the AMBP header parser is shared with the production bridge.
+
+;; Validate admission fields before the reader or gate can change state.
+(def- valid-chunk ((wire i64) (n i64)) -> bool !ffi
+  (and (not (fx= wire 0)) (fx>= n 28) (fx= (ffi-read-u32 wire 0) 1396854081) (fx= (ffi-read-u16 wire 4) 2)
+       (let ((f (ffi-read-u16 wire 6)) (i (ffi-read-u16 wire 16)) (total (ffi-read-u16 wire 18)))
+         (and (fx<= f 3) (fx> total 0) (fx<= total 64) (fx< i total)
+              (fx= (fxand f 2) (if (fx< (fx+ i 1) total) 2 0))
+              (or (fx= (fxand f 1) 0) (fx= i 0))
+              (fx<= (ffi-read-u32 wire 20) 65536) (fx= (ffi-read-u32 wire 24) (fx- n 28))))))
+
+;; Reader failure resets the public progress totals without clearing the buffer.
+(def- ref-stop ((r i64) (rc i64)) -> i64 !ffi
+  (ffi-write-u8 r (rd-aborted) 1) (ffi-write-u8 r (rd-complete) 0)
+  (ffi-write-i32 r (rd-dst_used) 0) (ffi-write-i32 r (rd-total_ops) 0)
+  rc)
+
+;; Test new streams and continuation chunks in terms of individual fields, not packed words.
+(def- ref-read ((r i64) (b i64) (n i64)) -> i64 !ffi
+  (cond
+    ((fx= r 0) -1)
+    ((or (not (fx= (ffi-read-u8 r (rd-aborted)) 0)) (not (fx= (ffi-read-u8 r (rd-complete)) 0))
+         (not (valid-chunk b n))) (ref-stop r -1))
+    (t
+     (let ((idx (ffi-read-u16 b 16)) (total (ffi-read-u16 b 18)) (epoch (ffi-read-u32 b 8)) (seq (ffi-read-u32 b 12))
+           (ops (ffi-read-u32 b 20)) (size (ffi-read-u32 b 24)) (used (ffi-read-u32 r (rd-dst_used)))
+           (prev (ffi-read-u32 r (rd-total_ops))) (started (ffi-read-u8 r (rd-started))))
+       (cond
+         ((or (if (fx= started 0) (not (fx= idx 0))
+                (not (and (fx= idx (ffi-read-u16 r (rd-expected_idx))) (fx= total (ffi-read-u16 r (rd-total_chunks)))
+                          (fx= epoch (ffi-read-u32 r (rd-view_epoch))) (fx= seq (ffi-read-u32 r (rd-frame_seq))))))
+              (fx> ops (fx- 65536 prev))) (ref-stop r -1))
+         ((fx> size (fx- (ffi-read-u32 r (rd-dst_cap)) used)) (ref-stop r -7))
+         (t
+          (if (fx= started 0)
+            (progn (ffi-write-u8 r (rd-started) 1) (ffi-write-i32 r (rd-view_epoch) epoch) (ffi-write-i32 r (rd-frame_seq) seq)
+                   (ffi-write-u16 r (rd-total_chunks) total) (ffi-write-u8 r (rd-full_reset) (fxand (ffi-read-u8 b 6) 1))))
+          (if (fx> size 0) (copy-bytes (fx+ (address-at r (rd-dst)) used) (fx+ b 28) 0 size))
+          (ffi-write-i32 r (rd-dst_used) (fx+ used size)) (ffi-write-i32 r (rd-total_ops) (fx+ prev ops))
+          (ffi-write-u16 r (rd-expected_idx) (fx+ idx 1))
+          (if (fx= (fx+ idx 1) total) (ffi-write-u8 r (rd-complete) 1))
+          0))))))
+
+;; Unsigned frame identifiers are held in non-negative i64 words, compared lexicographically.
+(def- newer ((e i64) (s i64) (e2 i64) (s2 i64)) -> bool (if (fx= e e2) (fx> s s2) (fx> e e2)))
+
+;; Reject any id at or before the last applied frame.
+(def- fresh ((g i64) (e i64) (s i64)) -> bool !ffi
+  (or (fx= (ffi-read-u8 g (gate-has_applied)) 0) (newer e s (ffi-read-u32 g (gate-applied_epoch)) (ffi-read-u32 g (gate-applied_seq)))))
+
+;; An opening frame must also be newer than the in-flight frame, if any.
+(def- admissible ((g i64) (e i64) (s i64)) -> bool !ffi
+  (and (fresh g e s)
+       (or (fx= (ffi-read-u8 g (gate-has_inflight)) 0)
+           (newer e s (ffi-read-u32 g (gate-inflight_epoch)) (ffi-read-u32 g (gate-inflight_seq))))))
+
+;; Gate abort discards the pending stream but leaves the last applied id in place.
+(def- ref-abort ((g i64) (rc i64)) -> i64 !ffi
+  (let ((r (fx+ g (gate-reader))))
+    (ffi-write-u8 g (gate-has_inflight) 0) (ffi-write-u8 g (gate-chunk0_full_reset) 0)
+    (ffi-write-u8 r (rd-aborted) 1) (ffi-write-u8 r (rd-complete) 0) (ffi-write-i32 r (rd-dst_used) 0)
+    rc))
+
+;; An accepted chunk zero always rebinds the reader to the gate's own buffer.
+(def- reset-reader ((r i64) (dst i64) (cap i64)) -> i64 !ffi
+  (scrub r (rd-size) 0) (put-address r (rd-dst) dst) (ffi-write-i32 r (rd-dst_cap) cap)
+  0)
+
+;; Bind a complete stream only after validating its independent AMBP id and reset bit.
+(def- ref-bind ((g i64) (r i64) (out i64) (parse i64)) -> i64 !ffi
+  (if (fx= (ffi-read-u8 r (rd-complete)) 0) 2
+    (let* ((dst (address-at g (gate-dst))) (n (ffi-read-u32 r (rd-dst_used)))
+           (rc (parse-patch dst n parse (fx+ parse 4) (fx+ parse 8) (fx+ parse 12)))
+           (e (ffi-read-u32 parse 4)) (s (ffi-read-u32 parse 8)))
+      (cond
+        ((or (not (fx= rc 0)) (not (fx= e (ffi-read-u32 r (rd-view_epoch)))) (not (fx= s (ffi-read-u32 r (rd-frame_seq))))
+             (not (fx= (fxand (ffi-read-u16 parse 0) 1) (ffi-read-u8 g (gate-chunk0_full_reset))))) (ref-abort g -1))
+        ((not (fresh g e s)) (ref-abort g -29))
+        (t (ffi-write-i32 out 0 e) (ffi-write-i32 out 4 s) 0)))))
+
+;; State transition for a chunk, retaining distinct error priority for stale versus malformed input.
+(def- ref-feed ((g i64) (b i64) (n i64) (out i64) (parse i64)) -> i64 !ffi
+  (let ((r (fx+ g (gate-reader))) (pending (ffi-read-u8 g (gate-has_inflight))))
+    (if (not (valid-chunk b n)) (if (fx= pending 0) -1 (ref-abort g -1))
+      (let* ((epoch (ffi-read-u32 b 8)) (seq (ffi-read-u32 b 12)) (idx (ffi-read-u16 b 16))
+             (rc (cond
+                   ((fx> idx 0)
+                    (if (or (fx= pending 0) (newer (ffi-read-u32 g (gate-inflight_epoch)) (ffi-read-u32 g (gate-inflight_seq)) epoch seq))
+                      -29 (let ((rc (ref-read r b n))) (if (fx= rc 0) 0 (ref-abort g rc)))))
+                   ((not (admissible g epoch seq)) -29)
+                   (t
+                    (reset-reader r (address-at g (gate-dst)) (ffi-read-u32 g (gate-dst_cap)))
+                    (let ((rc (ref-read r b n)))
+                      (if (not (fx= rc 0)) (ref-abort g rc)
+                        (progn (ffi-write-u8 g (gate-has_inflight) 1) (ffi-write-i32 g (gate-inflight_epoch) epoch)
+                               (ffi-write-i32 g (gate-inflight_seq) seq)
+                               (ffi-write-u8 g (gate-chunk0_full_reset) (fxand (ffi-read-u8 b 6) 1)) 0)))))))
+        (if (fx= rc 0) (ref-bind g r out parse) rc)))))
+
+;; Direct and stream commits both advance the applied id; only a stream must match a completed reader.
+(def- ref-commit ((g i64) (stream bool) (e i64) (s i64)) -> i64 !ffi
+  (let ((r (fx+ g (gate-reader))) (pending (ffi-read-u8 g (gate-has_inflight)))
+        (ie (ffi-read-u32 g (gate-inflight_epoch))) (is (ffi-read-u32 g (gate-inflight_seq))))
+    (if (or (not (fresh g e s))
+            (and stream (or (fx= pending 0) (fx= (ffi-read-u8 r (rd-complete)) 0) (not (fx= (ffi-read-u8 r (rd-aborted)) 0))
+                            (not (fx= e ie)) (not (fx= s is))))) -29
+      (progn (ffi-write-u8 g (gate-has_applied) 1) (ffi-write-i32 g (gate-applied_epoch) e) (ffi-write-i32 g (gate-applied_seq) s)
+             (if (and (not (fx= pending 0)) (not (newer ie is e s))) (ref-abort g 0))
+             (if stream (ffi-write-u8 r (rd-aborted) 0))
+             0))))

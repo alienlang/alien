@@ -1,0 +1,138 @@
+;;; Directed witnesses retain the original statuses; the seeded walk exercises interactions.
+
+;; Corrupt independent wire fields in the same order as the established reader witnesses.
+(def- corrupt-chunk ((b i64) (k i64)) -> i64 !ffi
+  (cond ((fx= k 0) (ffi-write-u16 b 0 19776)) ((fx= k 1) (ffi-write-u16 b 2 54082))
+        ((fx= k 2) (ffi-write-u16 b 4 3)) ((fx= k 3) (ffi-write-u16 b 4 258))
+        ((fx= k 4) (progn (ffi-write-u16 b 6 1) (ffi-write-u16 b 18 0)))
+        ((fx= k 5) (progn (ffi-write-u16 b 6 1) (ffi-write-u16 b 16 2)))
+        ((fx= k 6) (ffi-write-u16 b 18 65)) ((fx= k 7) (ffi-write-u16 b 6 1))
+        ((fx= k 8) (ffi-write-u16 b 18 1)) ((fx= k 9) (ffi-write-u16 b 6 7))
+        ((fx= k 10) (ffi-write-u16 b 6 32771)) ((fx= k 11) (ffi-write-i32 b 20 65537))
+        ((fx= k 12) (ffi-write-u16 b 24 7)) (t (ffi-write-u16 b 24 9)))
+  0)
+
+;; Each malformed opening chunk begins with the same valid envelope before changing its fields.
+(def- malformed-chunks ((f i64) (b i64) (k i64)) -> i64 !ffi
+  (if (fx= k 14) 0
+    (check-stages
+      (53 (new-reader f 64))
+      ((fx+ 54 k) (progn (chunk f 3 1 1 0 2 5 8) (corrupt-chunk b k) (reads f -1)))
+      (:status (malformed-chunks f b (fx+ k 1))))))
+
+;; A bad continuation must be rejected after a valid opening chunk, with no accepted partial state.
+(def- bad-continuations ((f i64) (k i64)) -> i64 !ffi
+  (if (fx= k 6) 0
+    (check-stages
+      (72 (and (new-reader f 64) (progn (chunk f 3 1 2 0 3 65535 8) (reads f 0))))
+      ((fx+ 73 k) (progn (chunk f (if (fx= k 5) 3 2) (if (fx= k 0) 2 1) (if (fx= k 1) 3 2) (if (fx= k 3) 0 1)
+                                (if (fx= k 2) 4 3) (if (fx= k 4) 2 1) 8)
+                         (reads f -1)))
+      (:status (bad-continuations f (fx+ k 1))))))
+
+;; Boundary, validation-priority and error recovery checks for the reader bridge.
+(def- check-reader ((f i64)) -> i64 !ffi
+  (let ((r (buf f (f-rd-a))) (b (buf f (f-wire))))
+    (check-stages
+    (50 (and (fx= (reader-init 0 (buf f (f-body-a)) 1) -1) (fx= (reader-init r 0 1) -1)
+                      (fx= (reader-feed 0 b 28) -1) (fx= (reader-complete 0) 0)))
+    (51 (and (new-reader f 0) (progn (chunk f 0 1 1 0 1 0 0) (reads f 0)) (fx= (ffi-read-u8 r (rd-complete)) 1)))
+    (52 (and (new-reader f 64) (progn (chunk f 3 1 1 0 64 65536 8) (reads f 0)) (fx= (ffi-read-u8 r (rd-full_reset)) 1)))
+    (:status (malformed-chunks f b 0))
+    (68 (and (new-reader f 64) (progn (chunk f 3 1 1 0 2 5 8) (wire-len! f 27) (reads f -1))))
+    (69 (and (new-reader f 64) (fx= (reader-feed r 0 36) -1) (fx= (ffi-read-u8 r (rd-aborted)) 1)))
+    (70 (and (new-reader f 24) (progn (chunk f 2 1 2 0 3 65535 8) (reads f 0))
+                      (progn (chunk f 2 1 2 1 3 1 8) (reads f 0)) (progn (chunk f 0 1 2 2 3 0 8) (reads f 0))
+                      (fx= (ffi-read-u8 r (rd-complete)) 1) (fx= (ffi-read-u32 r (rd-dst_used)) 24)))
+    (71 (and (reads f -1) (progn (chunk f 0 1 2 0 1 0 0) (reads f -1))))
+    (:status (bad-continuations f 0))
+    (79 (and (new-reader f 64) (progn (chunk f 0 1 2 1 2 0 8) (reads f -1))))
+    (80 (and (new-reader f 15) (progn (chunk f 2 1 2 0 2 9 8) (reads f 0))
+                      (progn (chunk f 0 1 2 1 2 0 8) (and (reads f -7) (reads f -1)))))
+    )))
+
+;; Nulls and optional out-parameters, including a valid call with no output slots.
+(def- initial-gate ((f i64) (a i64) (wire i64)) -> bool !ffi
+  (and (fx= (gate-init 0 (buf f (f-body-a)) 1) -1) (fx= (gate-init a 0 1) -1) (new-gate f 64)
+       (progn (gate-abort 0) (whole f 0 0 0 0 0 0)
+              (and (fx= (gate-feed 0 wire 48 0 0 0 0) -1) (fx= (gate-admit 0 (fx+ wire 28) 20 0 0) -1)
+                   (fx= (gate-commit-stream 0 1 1) -1) (fx= (gate-commit-direct 0 1 1) -1)
+                   (fx= (gate-admit a wire 20 0 0) -1) (fx= (gate-admit a (fx+ wire 28) 20 0 0) 0) (same-gate f)))))
+
+;; Aliased outputs retain the id because the bridge stores patch length before epoch and seq.
+(def- aliases ((f i64) (epoch-alias bool)) -> bool !ffi
+  (and (new-gate f 64)
+       (let ((a (buf f (f-gate-a))) (b (buf f (f-gate-b))) (wire (buf f (f-wire)))
+             (x (buf f (f-out))) (ro (buf f (f-ref-out))))
+         (whole f 0 9 3 0 9 3)
+         (ffi-write-i32 x 0 7) (ffi-write-i32 x 4 7)
+         (and (fx= (ref-feed b wire (wire-len f) ro (buf f (f-parse))) 0)
+              (fx= (gate-feed a wire (wire-len f) 0 x (if epoch-alias x (fx+ x 4)) (if epoch-alias (fx+ x 4) x)) 0)
+              (fx= (ffi-read-u32 x 0) (if epoch-alias 9 3)) (fx= (ffi-read-u32 x 4) (if epoch-alias 3 9)) (same-gate f)))))
+
+;; A chunk zero must rebind a reader repointed by its caller; neither the buffer nor cap may be stale.
+(def- rebind-row ((f i64) (cap i64)) -> bool !ffi
+  (and (new-gate f 64) (progn (whole f 0 6 6 0 6 6) (and (feeds f 0) (aborts f)))
+       (fx= (reader-init (fx+ (buf f (f-gate-a)) (gate-reader)) (buf f (f-other-a)) cap) 0)
+       (fx= (reader-init (fx+ (buf f (f-gate-b)) (gate-reader)) (buf f (f-other-b)) cap) 0)
+       (progn (chunk f 0 6 6 0 1 0 20) (scrub (fx+ (buf f (f-wire)) 28) 20 0)
+              (and (feeds f -1) (fx= (ffi-read-u8 (buf f (f-gate-a)) (gate-has_inflight)) 0)))))
+
+;; Check inner/outer reset and id mismatches, and a malformed AMBP header.
+(def- inconsistent-patches ((f i64) (a i64) (wire i64) (k i64)) -> i64 !ffi
+  (if (fx= k 5) 0
+    (check-stages
+      (92 (new-gate f 64))
+      ((fx+ 92 k) (progn (whole f (if (fx= k 0) 1 0) 1 2 (if (fx= k 1) 1 0) (if (fx= k 2) 2 1) (if (fx= k 3) 3 2))
+                         (if (fx= k 4) (ffi-write-u8 wire 28 0))
+                         (and (feeds f -1) (fx= (ffi-read-u8 a (gate-has_inflight)) 0))))
+      (:status (inconsistent-patches f a wire (fx+ k 1))))))
+
+;; These added directed cases must not change what the seeded walk draws.
+(def- rebind-and-alias ((f i64) (rng i64)) -> i64 !ffi
+  (let* ((keep (ffi-read-u32 rng 0))
+         (rc (check-stages (109 (rebind-row f 64)) (110 (rebind-row f 8)) (111 (aliases f t)) (112 (aliases f nil)))))
+    (ffi-write-i32 rng 0 keep) rc))
+
+;; In-flight ordering, reset, cancellation and capacity cases against the independent gate model.
+(def- check-gate ((f i64)) -> i64 !ffi
+  (let* ((a (buf f (f-gate-a))) (b (buf f (f-gate-b))) (wire (buf f (f-wire))) (rng (buf f (f-rng)))
+         (ar (fx+ a (gate-reader))))
+    (check-stages
+    (81 (initial-gate f a wire))
+    (82 (and (admits f 0 0 0) (commits f t 0 0 -29) (feeds f 0) (commits f t 0 0 0)
+                      (commits f t 0 0 -29) (admits f 0 0 -29)))
+    (83 (and (new-gate f 64) (commits f nil 7 10 0) (commits f nil 7 10 -29) (commits f nil 7 9 -29)
+                      (commits f nil 6 11 -29) (commits f nil 2147483648 0 0) (commits f nil 2147483647 4294967295 -29)))
+    (84 (and (new-gate f 64) (progn (chunk f 3 5 5 0 2 0 8) (and (feeds f 2) (feeds f -29)))
+                      (admits f 5 5 -29) (admits f 4 9 -29) (admits f 5 6 0) (commits f t 5 5 -29)
+                      (fx= (gate-feed a 0 36 0 0 0 0) -1) (same-gate f)))
+    (85 (progn (chunk f 0 5 4 1 2 0 8) (and (feeds f -29) (fx= (ffi-read-u8 a (gate-has_inflight)) 1))))
+    (86 (progn (chunk f 0 5 6 1 2 0 8) (and (feeds f -1) (fx= (ffi-read-u8 a (gate-has_inflight)) 0))))
+    (87 (progn (chunk f 0 5 5 1 2 0 8) (feeds f -29)))
+    (88 (and (progn (chunk f 2 5 5 0 2 0 8) (feeds f 2))
+                      (progn (ffi-write-u8 wire 0 0) (and (feeds f -1) (feeds f -1))) (new-gate f 64)
+                      (progn (chunk f 2 5 5 0 2 9 8) (feeds f 2)) (progn (ffi-write-u8 wire 0 0) (feeds f -1))
+                      ;; An invalid header outranks a stale id and aborts the frame in flight.
+                      (progn (chunk f 2 5 5 0 2 0 8) (feeds f 2))
+                      (progn (chunk f 2 5 5 0 2 65537 8) (and (feeds f -1) (fx= (ffi-read-u8 a (gate-has_inflight)) 0)))))
+    (89 (and (progn (chunk f 3 6 1 0 2 0 8) (feeds f 2))
+                      (progn (whole f 0 6 2 0 6 2) (and (feeds f 0) (fx= (ffi-read-u8 a (gate-chunk0_full_reset)) 0)))))
+    (90 (and (commits f t 6 1 -29) (commits f t 7 2 -29) (commits f t 6 2 0)
+                      (fx= (ffi-read-u8 ar (rd-aborted)) 0) (feeds f -29)))
+    (91 (and (new-gate f 19) (progn (whole f 1 1 1 1 1 1) (feeds f -7))
+                      (fx= (ffi-read-u8 a (gate-has_inflight)) 0) (fx= (ffi-read-u8 ar (rd-started)) 0)))
+    (:status (inconsistent-patches f a wire 0))
+    ;; No public call sequence leaves the applied id at or past the inflight id; force that state.
+    (97 (and (new-gate f 64) (progn (chunk f 2 3 3 0 2 0 20) (patch (fx+ wire 28) 0 3 3) (feeds f 2))
+                      (progn (ffi-write-u8 a (gate-has_applied) 1) (ffi-write-u8 b (gate-has_applied) 1)
+                             (ffi-write-i32 a (gate-applied_epoch) 3) (ffi-write-i32 b (gate-applied_epoch) 3)
+                             (ffi-write-i32 a (gate-applied_seq) 3) (ffi-write-i32 b (gate-applied_seq) 3)
+                             (chunk f 0 3 3 1 2 0 0) (and (feeds f -29) (fx= (ffi-read-u8 a (gate-has_inflight)) 0)))))
+    (98 (and (new-gate f 64) (progn (whole f 0 4 4 0 4 4) (feeds f 0)) (commits f nil 4 3 0)
+                      (fx= (ffi-read-u8 a (gate-has_inflight)) 1) (commits f nil 4 4 0)
+                      (fx= (ffi-read-u8 a (gate-has_inflight)) 0) (commits f t 4 4 -29)))
+    (99 (and (progn (whole f 1 4 5 1 4 5) (feeds f 0)) (commits f nil 5 0 0)
+                      (fx= (ffi-read-u8 a (gate-has_inflight)) 0) (fx= (ffi-read-u8 ar (rd-aborted)) 1)))
+    (100 (and (progn (whole f 1 5 1 1 5 1) (feeds f 0)) (aborts f) (commits f t 5 1 -29) (aborts f)))
+    (:status (rebind-and-alias f rng)))))
