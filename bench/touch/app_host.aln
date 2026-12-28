@@ -1,0 +1,124 @@
+;;; bench/touch/app_host.aln -- What every app-only benchmark host shares: the mount packet, the text-measure policy and
+;;; one committed turn, all exactly as the parity oracle and the benchmark scripts have them. A host that mounts a
+;;; different frame or measures text differently would time different work than the parity rows verified, so there is one
+;;; copy here, and app_first_frame.aln --check compares its frame with an independent one.
+;;;
+;;; Hosts link the C file of bench_abi.aln, which checks the offsets below.
+
+(module app_host
+  (export ws-new ws-patch ws-measure boot aot-vtable destroy mount-bytes mount-packet! run-turn patch-ptr patch-len)
+
+  (extern-c c-slab-max "app_abi_slab_max" () -> c-ptr)
+  (extern-c c-vtable "app_get_vtable" () -> c-ptr)
+  (extern-c c-create "am_app_create_with_config_profile" ((profile u32) (mask u32) (cfg c-ptr)) -> c-ptr)
+  (extern-c c-destroy "am_app_destroy" ((app c-ptr)) -> void)
+  (extern-c c-step "am_app_step" ((app c-ptr) (ev c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+  (extern-c c-measures "am_app_provide_measures"
+    ((app c-ptr) (tok u64) (buf c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+  (extern-c c-commit "am_app_commit" ((app c-ptr) (tok u64)) -> i32)
+  (extern-c c-amev-header "am_amev_write_header"
+    ((buf c-ptr) (cap u64) (flags u32) (epoch u32) (seq u32) (count u32)) -> i32)
+  (extern-c c-amev-record "am_amev_write_record" ((buf c-ptr) (cap u64) (rec c-ptr)) -> i32)
+  (extern-c c-ammr-header "am_ammr_write_header"
+    ((buf c-ptr) (cap u64) (round u32) (tok u64) (gen u32) (count u32)) -> i32)
+
+  ;; Workspace slots: AmPatchEnvelope at 0, AmMeasureEnvelope, one AmEvRec, then the AMMR reply.
+  (def ws-patch ((ws int)) -> int ws)
+  (def ws-measure ((ws int)) -> int !ffi (ffi-ptr-add ws 128))
+  (def- ws-event ((ws int)) -> int !ffi (ffi-ptr-add ws 160))
+  (def- ws-reply ((ws int)) -> int !ffi (ffi-ptr-add ws 224))
+  ;; An AMMR header and 512 replies of 12 bytes.
+  (def- reply-cap () -> i64 6168)
+
+  ;; Allocate the zeroed workspace. It lives until the process exits.
+  (def ws-new () -> int !ffi (ffi-alloc-buf 6392))
+
+  ;; Create an app on the UI profile with every host policy and the largest slab, or 0.
+  (def boot () -> int !ffi (c-create 2 63 (c-slab-max)))
+
+  ;; Vtable of the linked AOT module, or 0 when the link carries none.
+  (def aot-vtable () -> int !ffi (c-vtable))
+
+  ;; Release an app.
+  (def destroy ((app int)) -> i64 !ffi (progn (c-destroy app) 0))
+
+  ;; Clear the event record and set its kind, timestamp and sequence number, which the mount's records share.
+  (def- event-begin! ((ev int) (kind i64)) -> int !ffi
+    (progn
+      (ffi-memset ev 0 64)
+      (ffi-write-u8 ev 0 kind)
+      (ffi-write-i32 ev 12 1)
+      (ffi-write-i32 ev 52 1)
+      ev))
+
+  ;; Bytes of the mount packet: an AMEV header and two records.
+  (def mount-bytes () -> i64 108)
+
+  ;; Write the mount that every benchmark script starts with: VIEWPORT at scale 32 in a 6240x13504 quarter-point frame with
+  ;; 944/544 safe areas, then INSETS. Returns its length, or 0 when it doesn't fit in `cap` bytes, before writing any.
+  (def mount-packet! ((ws int) (buf int) (cap i64)) -> i64 !ffi
+    (if (or (= buf 0) (fx< cap (mount-bytes)))
+      0
+      (let* ((ev (event-begin! (ws-event ws) 1))
+             (_ (progn
+                  (ffi-write-i64 ev 16 32)
+                  (ffi-write-i32 ev 24 6240)
+                  (ffi-write-i32 ev 28 13504)
+                  (ffi-write-i32 ev 32 944)
+                  (ffi-write-i32 ev 36 544)))
+             (a (c-amev-header buf cap 0 0 0 2))
+             (b (c-amev-record (ffi-ptr-add buf 20) 44 ev))
+             (c (c-amev-record (ffi-ptr-add buf 64) 44 (event-begin! ev 13))))
+        (if (and (fx= a 20) (fx= b 44) (fx= c 44)) (mount-bytes) 0))))
+
+  ;; Write the 12-byte reply to the request at `q`: width is text bytes times font times 6/10 with a floor of 16 and the
+  ;; request's own clamp, height is font times 12/10, or 224 without a font.
+  (def- reply! ((q int) (out int) (n i64)) -> i64 !ffi
+    (let* ((font (ffi-read-i32 q 8)) (max-w (ffi-read-i32 q 12))
+           (w0 (fx/ (fx* (fx* n font) 6) 10))
+           (w1 (if (fx< w0 16) 16 w0))
+           (w (if (and (fx> max-w 0) (fx> w1 max-w)) max-w w1)))
+      (ffi-write-i32 out 0 (ffi-read-i32 q 0))
+      (ffi-write-i32 out 4 w)
+      (ffi-write-i32 out 8 (if (fx> font 0) (fx/ (fx* font 12) 10) 224))
+      0))
+
+  ;; Answer requests i..count-1 of the `n` bytes at `q`, whose next request starts at `pos`. False when a request overruns
+  ;; the message or bytes trail.
+  (def- replies! ((q int) (n i64) (pos i64) (out int) (i i64) (count i64)) -> bool !ffi
+    (cond
+      ((fx>= i count) (fx= pos n))
+      ((fx< (fx- n pos) 20) nil)
+      (t
+        (let* ((r (ffi-ptr-add q pos)) (text (ffi-read-u16 r 18)))
+          (if (fx< (fx- (fx- n pos) 20) text)
+            nil
+            (progn
+              (reply! r (ffi-ptr-add out (fx+ 24 (fx* i 12))) text)
+              (replies! q n (fx+ pos (fx+ 20 text)) out (fx+ i 1) count)))))))
+
+  ;; Answer the pending measure batch; returns the next status, or -1 for a malformed batch.
+  (def- respond ((ws int) (app int)) -> i64 !ffi
+    (let* ((me (ws-measure ws)) (reply (ws-reply ws)) (q (ffi-read-ptr me 16)) (n (ffi-read-u32 me 24))
+           (count (if (or (= q 0) (fx< n 24) (not (fx= (ffi-read-u32 q 0) 1364020545))) 0 (ffi-read-u32 q 20)))
+           (tok (ffi-read-u64 me 0)))
+      (cond
+        ((or (fx< count 1) (fx> count 512)) -1)
+        ((not (fx= (c-ammr-header reply (reply-cap) (ffi-read-u16 me 12) tok (ffi-read-u32 me 8) count) 24)) -1)
+        ((not (replies! q n 24 reply 0 count)) -1)
+        (t (c-measures app tok reply (fx+ 24 (fx* count 12)) (ws-patch ws) me)))))
+
+  ;; Answer up to `rounds` measure batches from the status `rc` on.
+  (def- settle ((ws int) (app int) (rc i64) (rounds i64)) -> i64 !ffi
+    (if (and (fx= rc 1) (fx> rounds 0)) (settle ws app (respond ws app) (fx- rounds 1)) rc))
+
+  ;; Address and length of the last staged patch. The bytes stay readable until the next turn.
+  (def patch-ptr ((ws int)) -> int !ffi (ffi-read-ptr (ws-patch ws) 16))
+  (def patch-len ((ws int)) -> i64 !ffi (ffi-read-u32 (ws-patch ws) 24))
+
+  ;; Step one turn to a committed nonempty patch, answering every measure round. True means one thing only: such a patch
+  ;; reached commit and commit accepted it. A plain AM_OK staged no frame at all, so it fails exactly as an empty one does.
+  (def run-turn ((ws int) (app int) (body int) (n i64)) -> bool !ffi
+    (let ((rc (settle ws app (c-step app body n (ws-patch ws) (ws-measure ws)) 16)))
+      (and (fx= rc 2) (not (= (patch-ptr ws) 0)) (fx> (patch-len ws) 20)
+           (fx= (c-commit app (ffi-read-u64 (ws-patch ws) 0)) 0)))))

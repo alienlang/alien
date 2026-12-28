@@ -1,13 +1,18 @@
 ;;; bench/touch/engine_ffi.aln -- Calls from the Alien bench drivers into the ext/touch C engine, shared by
 ;;; bench_engine.aln and bench_reload_iter.aln.
 ;;;
-;;; engine_clock.c holds the timed calls and asserts at compile time the struct fields and constants used here. One zeroed block
-;;; `ws` holds every struct and buffer that Alien code passes to the engine.
+;;; The timed calls live here too. Each reads the clock directly before the first and directly after the last engine call it
+;;; covers, and turns the two readings into nanoseconds only after the interval is closed. Crossing from Alien into C costs
+;;; about 10 to 12 ns a call, which the intervals include and ffi-ns-per-call measures on the current host. Against the C
+;;; driver this replaced, that is 60 to 80 ns or 2% of a w4 turn, the shortest one, and lost in noise for the other
+;;; workloads. bench_abi.aln checks at compile time the struct fields and constants used here. One zeroed block `ws` holds
+;;; every struct and buffer that Alien code passes to the engine, the mock iOS host included, so no run needs its own.
 
 (module engine_ffi
+  (import engine_stats :as st)
   (export fail check rc-text load-file count-arg
-          app-open app-destroy step commit elapsed elapsed-slot
-          host-open host-free apply-patch ws-new
+          app-open app-destroy step commit elapsed ffi-ns-per-call
+          host-open host-free apply-patch reload reload-stage ws-new
           send-viewport! send-tap! send-scroll!
           patch-len patch-begin! patch-seq patch-next! patch-left op-u32 stats! stats-u32
           trace-reset! trace-patch! trace-hex)
@@ -16,10 +21,20 @@
   (extern-c c-destroy "am_app_destroy" ((app c-ptr)) -> void)
   (extern-c c-load "am_app_load_bytecode" ((app c-ptr) (bc c-ptr) (n u64)) -> i32)
   (extern-c c-register-aot "am_app_register_aot" ((app c-ptr) (vtable c-ptr)) -> i32)
-  (extern-c c-step "bench_step"
-    ((app c-ptr) (ev c-ptr) (n u64) (pe c-ptr) (rounds i32) (fixed i32) (ns c-ptr)) -> i32)
-  (extern-c c-commit "bench_commit" ((app c-ptr) (pe c-ptr) (ns c-ptr)) -> i32)
-  (extern-c c-stats "bench_stats" ((app c-ptr) (out c-ptr)) -> void)
+  (extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+  (extern-c c-clock-id "bench_abi_clock_id" () -> i32)
+  (extern-c c-step "am_app_step" ((app c-ptr) (ev c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+  (extern-c c-measures "am_app_provide_measures"
+    ((app c-ptr) (tok u64) (buf c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+  (extern-c c-commit "am_app_commit" ((app c-ptr) (tok u64)) -> i32)
+  (extern-c c-reload "am_app_hot_reload_authenticated"
+    ((app c-ptr) (auth c-ptr) (req c-ptr) (n u64) (vp c-ptr) (vp-n u64) (pe c-ptr) (me c-ptr) (mac c-ptr)) -> i32)
+  (extern-c c-stats "am_app_get_stats" ((app c-ptr) (out c-ptr)) -> void)
+  (extern-c c-ammr-header "am_ammr_write_header"
+    ((buf c-ptr) (cap u64) (round u32) (tok u64) (gen u32) (count u32)) -> i32)
+  (extern-c c-ammq-count "bench_ammq_count" ((q c-ptr) (n i64)) -> i64)
+  (extern-c c-reply "bench_measure_reply"
+    ((q c-ptr) (qn i64) (out c-ptr) (cap i64) (count i64) (fixed i64)) -> i64)
   (extern-c c-epoch "am_app_committed_view_epoch" ((app c-ptr)) -> u32)
   (extern-c c-frame-seq "am_app_committed_frame_seq" ((app c-ptr)) -> u32)
   (extern-c c-amev-header "am_amev_write_header"
@@ -29,10 +44,14 @@
     ((buf c-ptr) (n u64) (flags c-ptr) (epoch c-ptr) (seq c-ptr) (ops c-ptr)) -> i32)
   (extern-c c-ambp-next "am_ambp_next_op" ((buf c-ptr) (n u64) (pos c-ptr) (op c-ptr)) -> i32)
   (extern-c c-vtable "am_bench_aot_get_vtable" () -> c-ptr)
-  (extern-c c-host-new "bench_ios_host" () -> c-ptr)
+  (extern-c c-mock-bytes "bench_abi_mock_bytes" () -> i64)
+  (extern-c c-mock-ops-bytes "bench_abi_mock_ops_bytes" () -> i64)
+  (extern-c c-mock-ops "bench_abi_mock_ops" ((out c-ptr)) -> void)
+  (extern-c c-mock-init "am_mock_uikit_init" ((mock c-ptr)) -> void)
+  (extern-c c-host-new "am_ios_host_create" ((mask u32) (ops c-ptr) (mock c-ptr)) -> c-ptr)
   (extern-c c-host-free "am_ios_host_destroy" ((host c-ptr)) -> void)
   (extern-c c-host-load "am_ios_host_load_bytecode" ((host c-ptr) (bc c-ptr) (n u64)) -> i32)
-  (extern-c c-host-apply "bench_apply" ((host c-ptr) (pe c-ptr) (ns c-ptr)) -> i32)
+  (extern-c c-host-apply "am_ios_host_apply_patch" ((host c-ptr) (pe c-ptr) (reset c-ptr)) -> i32)
   (extern-c c-fnv1a "bench_fnv1a" ((acc c-ptr) (acc-n i64) (buf c-ptr) (n i64)) -> i64)
 
   ;; Workspace slots. AmPatchEnvelope is at 0, so `ws` itself points to it.
@@ -43,12 +62,29 @@
   ;; The parsed AMBP header fields, then the op cursor at +16.
   (def- ws-head ((ws int)) -> int !ffi (ffi-ptr-add ws 480))
   (def- ws-trace ((ws int)) -> int !ffi (ffi-ptr-add ws 512))
-  ;; Where engine_clock.c stores the nanoseconds of the last timed call.
-  (def elapsed-slot ((ws int)) -> int !ffi (ffi-ptr-add ws 520))
-  (def elapsed ((ws int)) -> i64 !ffi (ffi-read-i64-fx (elapsed-slot ws) 0))
+  ;; Nanoseconds of the last timed call, 0 after a failed clock read.
+  (def elapsed ((ws int)) -> i64 !ffi (ffi-read-i64-fx ws 520))
+  ;; The measure envelope, the clock readings that open and close an interval, the clock id at 592, the host reset flag at
+  ;; 596, the reached reload stage at 600, the host MAC of a reload and the AMMR reply.
+  (def- ws-measure ((ws int)) -> int !ffi (ffi-ptr-add ws 528))
+  (def- ws-t0 ((ws int)) -> int !ffi (ffi-ptr-add ws 560))
+  (def- ws-t1 ((ws int)) -> int !ffi (ffi-ptr-add ws 576))
+  (def- ws-reset ((ws int)) -> int !ffi (ffi-ptr-add ws 596))
+  (def reload-stage ((ws int)) -> i64 !ffi (ffi-read-i64-fx ws 600))
+  (def- ws-mac ((ws int)) -> int !ffi (ffi-ptr-add ws 608))
+  (def- ws-reply ((ws int)) -> int !ffi (ffi-ptr-add ws 640))
+  ;; An AMMR header and 512 replies of 12 bytes.
+  (def- reply-cap () -> i64 6168)
+
+  ;; The callback table of the mock iOS host, then the mock itself, whose sizes only the C boundary knows.
+  (def- ws-ops ((ws int)) -> int !ffi (ffi-ptr-add ws 6816))
+  (def- mock-offset () -> i64 !ffi (fx+ 6816 (fxand (fx+ (c-mock-ops-bytes) 15) -16)))
 
   ;; Allocate the zeroed workspace. It lives until the process exits.
-  (def ws-new () -> int !ffi (ffi-alloc-buf 528))
+  (def ws-new () -> int !ffi
+    (let ((ws (ffi-alloc-buf (fx+ (mock-offset) (c-mock-bytes)))))
+      (ffi-write-i32 ws 592 (c-clock-id))
+      ws))
 
   ;; Abort the benchmark with a diagnostic on stderr and exit status 1.
   (def fail ((msg str)) -> i64 (progn (error msg) 1))
@@ -59,7 +95,8 @@
   ;; Abort unless the engine status `rc` is AM_OK.
   (def- check-ok ((rc i64) (what str)) -> i64 (if (fx= rc 0) 0 (fail (cat what " rc=" (str rc)))))
 
-  ;; Text for a status of engine_clock.c. It adds -200 and -201 to the engine and host statuses.
+  ;; Text for a status of a timed call. Those add -200 and -201, which lie outside the engine (-31..2) and iOS host
+  ;; (-102..-100) ranges.
   (def rc-text ((rc i64)) -> str
     (cat "rc=" (str rc)
          (cond ((fx= rc -200) " (malformed measure batch)") ((fx= rc -201) " (clock read failed)") (t ""))))
@@ -99,9 +136,14 @@
   ;; Release an engine instance.
   (def app-destroy ((app int)) -> i64 !ffi (progn (c-destroy app) 0))
 
-  ;; Create the mock iOS host, loading the AMBC image when there is one. One host exists at a time.
-  (def host-open ((bc int) (n i64)) -> int !ffi
-    (let* ((host (c-host-new)) (_ (check (not (= host 0)) "am_ios_host_create")))
+  ;; Create the mock iOS host, loading the AMBC image when there is one. Every host of a workspace uses the same mock, so only
+  ;; one may exist at a time.
+  (def host-open ((ws int) (bc int) (n i64)) -> int !ffi
+    (let* ((mock (ffi-ptr-add ws (mock-offset)))
+           (ops (ws-ops ws))
+           (_ (progn (c-mock-init mock) (c-mock-ops ops)))
+           (host (c-host-new 0 ops mock))
+           (_ (check (not (= host 0)) "am_ios_host_create")))
       (if (fx> n 0) (check-ok (c-host-load host bc n) "am_ios_host_load_bytecode") 0)
       host))
 
@@ -149,17 +191,102 @@
       (ffi-write-i32 ev 52 seq)
       (encode-event! ws app epoch)))
 
+  ;; Nanoseconds at the reading `p`, or -1 when the clock failed, tv_nsec is out of range or the total passes i64.
+  (def- stamp-ns ((p int) (rc i64)) -> int !ffi
+    (let* ((nsec (ffi-read-i64 p 8)) (ns (+ (* (ffi-read-i64 p 0) 1000000000) nsec)))
+      (if (and (fx= rc 0) (>= nsec 0) (<= nsec 999999999) (>= ns 0) (<= ns 9223372036854775807)) ns -1)))
+
+  ;; Close the interval whose clock calls returned `rc0` and `rc1`. Stores its nanoseconds and returns `rc`, or stores 0 and
+  ;; returns -201 when either reading failed. Runs after the interval, so none of this is timed.
+  (def- close! ((ws int) (rc0 i64) (rc i64) (rc1 i64)) -> i64 !ffi
+    (let ((t0 (stamp-ns (ws-t0 ws) rc0)) (t1 (stamp-ns (ws-t1 ws) rc1)))
+      (if (or (< t0 0) (< t1 0))
+        (progn (ffi-write-i64 ws 520 0) -201)
+        (progn (ffi-write-i64 ws 520 (- t1 t0)) rc))))
+
+  ;; Answer up to `rounds` measure batches from the status `rc` on; a malformed batch returns -200.
+  (def- settle ((ws int) (app int) (me int) (reply int) (rc i64) (rounds i64) (fixed i64)) -> i64 !ffi
+    (if (or (not (fx= rc 1)) (fx<= rounds 0))
+      rc
+      (let* ((q (ffi-read-ptr me 16)) (qn (ffi-read-u32 me 24)) (tok (ffi-read-u64 me 0)) (count (c-ammq-count q qn)))
+        (if (or (fx< count 0)
+                (not (fx= (c-ammr-header reply (reply-cap) (ffi-read-u16 me 12) tok (ffi-read-u32 me 8) count) 24)))
+          -200
+          (let ((n (c-reply q qn reply (reply-cap) count fixed)))
+            (if (fx< n 0) -200 (settle ws app me reply (c-measures app tok reply n ws me) (fx- rounds 1) fixed)))))))
+
   ;; Step the engine with the staged event and answer up to `rounds` measure batches, where `fixed` selects the metric
   ;; of bench_measure_reply. Returns the last status, -200 for a malformed batch, or -201 when a clock
   ;; read failed. commit and apply-patch also return -201 for that.
   (def step ((ws int) (app int) (rounds i64) (fixed i64)) -> i64 !ffi
-    (c-step app (ws-amev ws) 64 ws rounds fixed (elapsed-slot ws)))
+    (let* ((clock (ffi-read-i32 ws 592)) (t0 (ws-t0 ws)) (t1 (ws-t1 ws)) (ev (ws-amev ws)) (me (ws-measure ws))
+           (reply (ws-reply ws))
+           (rc0 (c-clock clock t0))
+           (rc (settle ws app me reply (c-step app ev 64 ws me) rounds fixed))
+           (rc1 (c-clock clock t1)))
+      (close! ws rc0 rc rc1)))
 
   ;; Commit the staged patch; returns the engine status.
-  (def commit ((ws int) (app int)) -> i64 !ffi (c-commit app ws (elapsed-slot ws)))
+  (def commit ((ws int) (app int)) -> i64 !ffi
+    (let* ((clock (ffi-read-i32 ws 592)) (t0 (ws-t0 ws)) (t1 (ws-t1 ws)) (tok (ffi-read-u64 ws 0))
+           (rc0 (c-clock clock t0))
+           (rc (c-commit app tok))
+           (rc1 (c-clock clock t1)))
+      (close! ws rc0 rc rc1)))
+
+  ;; Count `n` calls that pass a pointer, as every engine call does, and return -1 at once because the message is empty.
+  (def- idle-calls ((ws int) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx<= n 0) acc (idle-calls ws (fx- n 1) (fx- acc (c-ammq-count ws 0)))))
+
+  ;; Prepend the nanoseconds of `n` batches of 1000 such calls to `acc`.
+  (def- idle-batches ((ws int) (n i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx<= n 0)
+      acc
+      (let* ((clock (ffi-read-i32 ws 592)) (t0 (ws-t0 ws)) (t1 (ws-t1 ws))
+             (rc0 (c-clock clock t0))
+             (calls (idle-calls ws 1000 0))
+             (rc1 (c-clock clock t1)))
+        (check (and (fx= (close! ws rc0 0 rc1) 0) (fx= calls 1000)) "FFI call cost: clock read failed")
+        (idle-batches ws (fx- n 1) (cons (elapsed ws) acc)))))
+
+  ;; Median cost of one call into C on this host in nanoseconds with two decimals, loop included. Drivers call this after
+  ;; their last run so that it can't disturb a measurement.
+  (def ffi-ns-per-call ((ws int)) -> str !ffi
+    (let ((h (fx/ (fx+ (st/percentile (st/sorted (idle-batches ws 51 nil)) 50) 5) 10)))
+      (cat (str (fx/ h 100)) "." (if (fx< (mod h 100) 10) "0" "") (str (mod h 100)))))
+
+  ;; Status of a host apply, or 1 when it succeeded but asked for a host reset.
+  (def- apply-rc ((ws int) (rc i64)) -> i64 !ffi (if (and (fx= rc 0) (not (fx= (ffi-read-u8 ws 596) 0))) 1 rc))
 
   ;; Apply the staged patch to the mock host; returns its status, or 1 when it asks for a host reset.
-  (def apply-patch ((ws int) (host int)) -> i64 !ffi (c-host-apply host ws (elapsed-slot ws)))
+  (def apply-patch ((ws int) (host int)) -> i64 !ffi
+    (let* ((clock (ffi-read-i32 ws 592)) (t0 (ws-t0 ws)) (t1 (ws-t1 ws)) (reset (ws-reset ws))
+           (_ (ffi-write-u8 reset 0 0))
+           (rc0 (c-clock clock t0))
+           (rc (c-host-apply host ws reset))
+           (rc1 (c-clock clock t1)))
+      (close! ws rc0 (apply-rc ws rc) rc1)))
+
+  ;; Record that `stage` calls of a reload succeeded and return `rc`.
+  (def- at-stage! ((ws int) (stage i64) (rc i64)) -> i64 !ffi (progn (ffi-write-i64 ws 600 stage) rc))
+
+  ;; One authenticated reload of the `n` request bytes at `req` through host apply and commit, timed as a whole. Returns
+  ;; the status of the call that ended it, and reload-stage counts the calls that succeeded: reload, apply, then commit.
+  (def reload ((ws int) (app int) (host int) (auth int) (req int) (n i64)) -> i64 !ffi
+    (let* ((clock (ffi-read-i32 ws 592)) (t0 (ws-t0 ws)) (t1 (ws-t1 ws)) (me (ws-measure ws)) (reply (ws-reply ws))
+           (reset (ws-reset ws)) (mac (ws-mac ws))
+           (_ (ffi-write-u8 reset 0 0))
+           (rc0 (c-clock clock t0))
+           (rc (settle ws app me reply (c-reload app auth req n 0 0 ws me mac) 4 1)))
+      (if (not (fx= rc 2))
+        (at-stage! ws 0 rc)
+        (let ((rc2 (apply-rc ws (c-host-apply host ws reset))))
+          (if (not (fx= rc2 0))
+            (at-stage! ws 1 rc2)
+            (let* ((rc3 (c-commit app (ffi-read-u64 ws 0)))
+                   (rc1 (c-clock clock t1))
+                   (rc4 (close! ws rc0 rc3 rc1)))
+              (at-stage! ws (if (fx= rc4 0) 3 2) rc4)))))))
 
   ;; Address and length of the staged AMBP patch.
   (def- patch-ptr ((ws int)) -> int !ffi (ffi-read-ptr ws 16))

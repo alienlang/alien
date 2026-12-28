@@ -8,7 +8,11 @@
 ;;; and the JS-boundary arm share that trace. The clock covers only the engine step with its measure replies, the
 ;;; optional host apply and the commit. Patch checks and hashing stay outside it.
 ;;;
-;;; run_touch_bench.aln compiles this file with --out-obj and links it with engine_clock.c, engine_leaf_s.als, the
+;;; The engine is C, so every timed frame includes calls from Alien into C at about 10 to 12 ns each: four without a host,
+;;; six with one, and four more for each batch of text measures. The engine step, the commit and the host apply each take
+;;; one call plus the two halves of the clock reads around it. ffi_ns_per_call reports the cost of one on this host.
+;;;
+;;; run_touch_bench.aln compiles this file with --out-obj and links it with the C file of bench_abi.aln, engine_leaf_s.als, the
 ;;; engine objects and, for the AOT arm, the C file from emit_aot.aln.
 ;;;
 ;;; Usage:
@@ -134,7 +138,7 @@
 ;; One run on a fresh engine and, when requested, one mock host that keeps its view tree across frames.
 (def- run-once ((p Plan)) -> Run (!ffi)
   (let* ((app (e/app-open (Plan-bc p) (Plan-bc-len p) (Plan-aot p)))
-         (host (if (Plan-end-to-end p) (e/host-open (Plan-bc p) (Plan-bc-len p)) 0))
+         (host (if (Plan-end-to-end p) (e/host-open (Plan-ws p) (Plan-bc p) (Plan-bc-len p)) 0))
          (_ (e/trace-reset! (Plan-ws p)))
          (r (run-turns p app host 0 (make-Targets 0 0 0) nil 0 0)))
     (if (= host 0) 0 (e/host-free host))
@@ -162,8 +166,9 @@
 (def- all-frames ((rs (list Run)) (acc (list i64))) -> (list i64)
   (if (null rs) acc (all-frames (cdr rs) (append (Run-frames (car rs)) acc))))
 
-;; Render the result line. Byte counts come from the last run, and all runs share one trace.
-(def- report ((p Plan) (label str) (mode str) (rs (list Run))) -> str
+;; Render the result line. Byte counts come from the last run, and all runs share one trace. `ffi-ns` is the cost of one call
+;; from Alien into C.
+(def- report ((p Plan) (label str) (mode str) (rs (list Run)) (ffi-ns str)) -> str
   (let* ((all (st/sorted (all-frames rs nil)))
          (medians (st/sorted (run-medians rs nil)))
          (last (car rs))
@@ -178,6 +183,7 @@
          ",\"last_patch_bytes\":" (str (Run-patch-bytes last))
          ",\"last_patch_ops\":" (str (Run-patch-ops last))
          ",\"total_patch_bytes\":" (str (Run-total-bytes last))
+         ",\"ffi_ns_per_call\":" ffi-ns
          ",\"p50_ns\":" (str (st/percentile all 50)) ",\"p95_ns\":" (str (st/percentile all 95))
          ",\"p99_ns\":" (str (st/percentile all 99))
          ",\"median_run_p50_ns\":" (str (st/percentile medians 50)) "}")))
@@ -195,8 +201,9 @@
       (t
         (let* ((bc (if (equal (nth 1 args) "-") (cons 0 0) (e/load-file (nth 1 args) 4194303)))
                (e2e (and (> (len args) 7) (equal (nth 7 args) "--end-to-end")))
-               (p (make-Plan wl (e/ws-new) (car bc) (cdr bc) (equal mode "aot-vtable") e2e warm samples)))
-          (print (report p (nth 2 args) mode (run-all p runs nil)))
+               (p (make-Plan wl (e/ws-new) (car bc) (cdr bc) (equal mode "aot-vtable") e2e warm samples))
+               (rs (run-all p runs nil)))
+          (print (report p (nth 2 args) mode rs (e/ffi-ns-per-call (Plan-ws p))))
           0)))))
 
 ;; Entry point.

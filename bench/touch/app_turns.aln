@@ -1,0 +1,76 @@
+;;; bench/touch/app_turns.aln -- Timed app-only turn driver for the native codegen benchmark, in bytecode and C11 AOT
+;;; builds.
+;;;
+;;; It does exactly what the Swift and Kotlin drivers beside it do: read the shared ATSC script, boot the module, then step
+;;; and commit every turn in order, requiring each one to succeed. Sample requests are skipped, because sampling rows for a
+;;; trace is parity work. Nothing is serialized and no oracle code is linked, so the rows time the app and its engine
+;;; rather than our test harness. The parity oracle still verifies the same script once, untimed, before any of this is
+;;; measured.
+;;;
+;;; Usage: app-turns <script.atsc> [app.ambc]
+;;;
+;;; Without an AMBC image it runs the AOT module linked beside it.
+
+(import app_host :as h)
+
+(extern-c c-register "am_app_register_aot" ((app c-ptr) (vtable c-ptr)) -> i32)
+(extern-c c-load "am_app_load_bytecode" ((app c-ptr) (bc c-ptr) (n u64)) -> i32)
+(extern-c c-effects "am_app_read_effects" ((app c-ptr) (out c-ptr) (n c-ptr)) -> i32)
+(extern-c c-ack "am_app_ack_effects" ((app c-ptr)) -> i32)
+
+;; Copy bytes into C memory that lives until the process exits.
+(def- c-copy ((s str)) -> int !ffi
+  (let ((p (ffi-alloc-buf (fx+ (len s) 1)))) (ffi-write-bytes p (len s) s) p))
+
+;; Boot the module from the AMBC image, or from the linked vtable when `bc` is nil.
+(def- load? ((app int) (bc (? str))) -> bool !ffi
+  (if (null bc)
+    (let ((vtable (h/aot-vtable))) (and (not (= vtable 0)) (fx= (c-register app vtable) 0)))
+    (fx= (c-load app (c-copy bc) (len bc)) 0)))
+
+;; One turn through the shared step, then acknowledge its effects. `ef` receives their address and length.
+(def- turn? ((ws int) (app int) (body int) (n i64) (ef int)) -> bool !ffi
+  (and (h/run-turn ws app body n)
+       (fx= (c-effects app ef (ffi-ptr-add ef 8)) 0)
+       (or (fx= (ffi-read-u32 ef 8) 0) (fx= (c-ack app) 0))))
+
+;; Offset after `left` sample requests at `pos`, or -1 when one overruns the script.
+(def- skip-samples ((sc int) (n i64) (pos i64) (left i64)) -> i64 !ffi
+  (cond
+    ((fx<= left 0) pos)
+    ((fx< (fx- n pos) 8) -1)
+    (t (let ((rows (ffi-read-u32 sc (fx+ pos 4))) (body (fx+ pos 8)))
+         (if (fx> rows (fx/ (fx- n body) 4)) -1 (skip-samples sc n (fx+ body (fx* 4 rows)) (fx- left 1)))))))
+
+;; Run the `left` remaining turns from `pos` on.
+(def- turns? ((ws int) (app int) (sc int) (n i64) (pos i64) (left i64) (ef int)) -> bool !ffi
+  (cond
+    ((fx<= left 0) t)
+    ((or (fx< (fx- n pos) 5) (not (fx= (ffi-read-u8 sc pos) 1))) nil)
+    (t
+      (let* ((size (ffi-read-u32 sc (fx+ pos 1))) (body (fx+ pos 5)) (end (fx+ body size)))
+        (if (or (fx> size (fx- n body)) (not (turn? ws app (ffi-ptr-add sc body) size ef)) (fx< (fx- n end) 4))
+          nil
+          (let ((next (skip-samples sc n (fx+ end 4) (ffi-read-u32 sc end))))
+            (if (fx< next 0) nil (turns? ws app sc n next (fx- left 1) ef))))))))
+
+;; Boot the module and run the whole script.
+(def- run ((script str) (bc (? str))) -> bool !ffi
+  (if (or (fx< (len script) 8) (not (equal (sub script 0 4) "ATSC")))
+    nil
+    (let ((app (h/boot)))
+      (if (= app 0)
+        nil
+        (let* ((sc (c-copy script))
+               (ok (and (load? app bc)
+                        (turns? (h/ws-new) app sc (len script) 8 (ffi-read-u32 sc 4) (ffi-alloc-buf 16)))))
+          (h/destroy app)
+          ok)))))
+
+;; Entry point: exits 0 when every turn commits, 1 when one fails and 2 without a script.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) 2)
+      ((run (read-file (car args)) (if (null (cdr args)) nil (read-file (cadr args)))) 0)
+      (t 1))))

@@ -19,7 +19,7 @@
  *    host or in an Xcode target:
  *      clang -framework Foundation -fobjc-arc -O2 -c pulse_feed_bench.m
  *
- * Semantically identical to the Alien/C11/C++/Java/Go matched implementations.
+ * Semantically identical to the Alien/C++/Java/Go matched implementations.
  */
 
 #if defined(ALIEN_TOUCH_IOS_SHIM)

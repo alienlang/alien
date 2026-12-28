@@ -1,9 +1,9 @@
 ;;; tests/touch/tooling/test_app_host_frame.aln -- Builds the app-only benchmark
-;;; host frame test against w5 and requires its first patch to match the frame
-;;; the parity oracle's mount packet and text-measure policy produce. It then
-;;; parses the ByteBuf calls out of the Swift host the generator emits and
-;;; holds those bytes to the C packet, so no swiftc has to be present for the
-;;; two languages to stay on one frame.
+;;; host, bench/touch/app_first_frame.aln, against w5 and requires its --check to
+;;; match its first patch with the frame the parity oracle's mount packet and
+;;; text-measure policy produce. It then parses the ByteBuf calls out of the Swift
+;;; host the generator emits and holds those bytes to the Alien host's packet, so no
+;;; swiftc has to be present for the two hosts to stay on one frame.
 
 (import sh :as sh)
 
@@ -48,7 +48,7 @@
     (let ((r (parse-int-digits txt (+ i 1) 0))) (vec (- 0 (at r 0)) (at r 1)))
     (parse-int-digits txt i 0)))
 
-;; Every integer in the C packet line txt[i..end), consed onto acc in reverse.
+;; Every integer in the packet line txt[i..end), consed onto acc in reverse.
 ;; Separators and brackets are skipped.
 (def- ints-in ((txt str) (i i64) (end i64) (acc (list i64))) -> (list i64)
   (cond
@@ -150,9 +150,9 @@
                     "u32(1_000)" "u32(1.5)" "u32(1 + 2)" "u32(1e3)" "u32()" "u32(-)" "i32(--1)" "i32(-)" "u32(1, 2)"
                     "u32(UInt32(1))" "u32(1" "put([0x41])" "put([65, 6_5])" "put(65)" "f32(1)") 0))))
 
-;; The packet the C host printed, which its own fixture already checked
-;; against the benchmark scripts' mount.
-(def- c-packet ((out str)) -> (list i64)
+;; The packet the Alien host printed, which its --check already compared
+;; with the benchmark scripts' mount.
+(def- host-packet ((out str)) -> (list i64)
   (let ((hit (string-find out "packet=" 0)))
     (if (< hit 0)
       nil
@@ -169,6 +169,14 @@
                                "--lib-dir" "bench/touch" prog) "")))
     (if (= (at r 0) 0) (at r 1) "")))
 
+;; Write the host's C boundary to `out` in a child program, for the same reason.
+(def- write-boundary ((dir str) (out str)) -> i64 (!exec !fs !io)
+  (let* ((prog (cat dir "/emit_app_abi.aln"))
+         (_ (write-file prog
+              (cat "(import bench_abi :only (app-abi-c))\n(def xa-cli-main () -> i64 (!io !fs)"
+                   " (progn (write-file (cadr (sys-argv)) (app-abi-c)) 0))\n"))))
+    (ok! (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/touch" prog out) "emit app_abi.c")))
+
 (def main () -> i64 (!fs !fs-ro !io !exec !try)
   (sh/with-temp-dir "app-host-frame"
     (lambda ((dir str)) -> i64
@@ -181,22 +189,28 @@
                      "emit w5"))
              (ls (build-leaves dir (leaves) tgt nil 0))
              (bin (cat dir "/frame_test"))
-             (c (if (and (= e 0) (= (cdr ls) 0))
+             (host (cat dir "/app_first_frame.o"))
+             (abi (cat dir "/app_abi.c"))
+             (h (+ (write-boundary dir abi)
+                   (ok! (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" tgt "-O2"
+                              "--verify-ir" "--file" "bench/touch/app_first_frame.aln" "--out-obj" host)
+                        "compile app_first_frame.aln")))
+             (c (if (and (= e 0) (= h 0) (= (cdr ls) 0))
                   (ok! (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-Wall" "-Wextra" "-Werror"
-                                     "bench/touch/app_host_frame_test.c" app
+                                     host abi app
                                      "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
                                      "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
                                      "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
                                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
                                      "ext/touch/core/am_vm.c")
                                (car ls) (list "-o" bin))
-                       "compile frame test")
+                       "link frame test")
                   1))
-             (r (if (= c 0) (sh/exec-cmd (list bin) "") (vec 1 "" "")))
-             (want (c-packet (at r 1)))
+             (r (if (= c 0) (sh/exec-cmd (list bin "--check") "") (vec 1 "" "")))
+             (want (host-packet (at r 1)))
              (got (swift-packet (generated-swift-host dir) 0 nil)))
         (if (and (= c 0) (= (at r 0) 0) (> (len want) 0) (equal got want) (reader-ok))
           (progn (print (cat "[PASS] test_app_host_frame: " (str (len want))
-                             " mount bytes identical in C and generated Swift, " (at r 1))) 0)
-          (progn (print-err (cat "[FAIL] test_app_host_frame c=" (str want) " swift=" (str got)
+                             " mount bytes identical in the Alien host and generated Swift, " (at r 1))) 0)
+          (progn (print-err (cat "[FAIL] test_app_host_frame host=" (str want) " swift=" (str got)
                                  " reader=" (str (reader-ok)) " " (at r 1) (at r 2))) 1))))))

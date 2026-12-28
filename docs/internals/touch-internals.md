@@ -905,11 +905,11 @@ Five workloads:
 ### 7.2 Compile & Iteration Time Suite (Matched Endpoints on `pulse_feed`)
 Report each stage separately (emit, compile, link, load, first applied patch) on identical `pulse_feed` showcase app implementations:
 1. **Cold Clean Build** (source -> object/binary):
-   - Alien `bc_emit` (`.ambc`), Alien `aot_c11` (emit time + `clang -O2` host & `arm64-apple-ios17.0`/`aarch64-linux-android29` object time reported separately), and Alien native (`build/alien -O1`/`-O2`).
-   - Baselines: Plain C11 (`clang -O2`), C++ STL (`clang++ -O2`), ObjC iOS (`clang --target=arm64-apple-ios17.0 -fobjc-arc -O2`), Java/JNI (`javac` + `clang -O2`), Rust (`rustc -O0`/`-O`).
+   - Alien `bc_emit` (`.ambc`), Alien `aot_c11` (emit time + `clang -O2` host & `arm64-apple-ios17.0`/`aarch64-linux-android29` object time reported separately), Alien native (`build/alien -O1`/`-O2`), and the matched standalone Alien program (`build/alien -O2 --bin`).
+   - Baselines: C++ STL (`clang++ -O2`), ObjC iOS (`clang --target=arm64-apple-ios17.0 -fobjc-arc -O2`), Go (`go build`), Rust (`rustc -O`), and Java with a JNI library (`javac`, plus Typed Alien-S leaves that `build/alien -O2` compiles and `clang -shared` links). No handwritten C11 program is measured.
 2. **Incremental 1-Line UI Edit -> Rebuild Target Artifact** (warm caches for all arms).
 3. **Edit-to-Headless-Applied-Patch Iteration**: Alien Dev Hot-Reload (`bc_emit` -> mutual-HMAC reload -> applied `AMBP` on live host) vs Node HMR/Fast-Refresh proxy vs incremental native rebuild + restart (noting SwiftUI Previews / Compose Live Edit on macOS/Android Studio as off-host comparators).
-4. **Headless Test Loop**: Alien `--fast` warm daemon vs C11/C++/Java/Rust compile+run.
+4. **Headless Test Loop**: Alien `--fast` warm daemon and standalone Alien compile+run vs C++/Java compile+run.
 
 ---
 

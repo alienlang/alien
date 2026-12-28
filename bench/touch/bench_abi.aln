@@ -1,0 +1,119 @@
+;;; bench/touch/bench_abi.aln -- The C ABI boundary of the Alien bench drivers, written next to their objects at build time.
+;;;
+;;; The drivers call the ext/touch C engine directly. Each function here returns one short C file holding only what needs
+;;; a C compiler: compile-time checks of every struct field and wire constant that the drivers hard-code, C structs passed
+;;; or returned by value, the addresses of const data, and weak defaults for symbols that only some links define.
+;;; Loops, clock reads, arithmetic, decisions and entry points all belong to the drivers.
+
+(module bench_abi
+  (export engine-abi-c anim-abi-c app-abi-c)
+
+  ;; Join C lines, each ending in a line feed.
+  (def- c-lines ((xs (list str))) -> str (cat (string-join xs "\n") "\n"))
+
+  ;; AT checks the offset and width of one struct field.
+  (def- at-macro () -> (list str)
+    (list "#include <stddef.h>"
+          "#define AT(T, f, off, width) \\"
+          "    _Static_assert(offsetof(T, f) == (off) && sizeof(((T *)0)->f) == (width), #T \".\" #f)"))
+
+  ;; The envelope fields that every engine driver reads.
+  (def- envelope-checks () -> (list str)
+    (list "AT(AmPatchEnvelope, pending_token, 0, 8); AT(AmPatchEnvelope, patch_bytes, 16, 8);"
+          "AT(AmPatchEnvelope, patch_len, 24, 4);"
+          "AT(AmMeasureEnvelope, pending_token, 0, 8); AT(AmMeasureEnvelope, measure_env_gen, 8, 4);"
+          "AT(AmMeasureEnvelope, round, 12, 2); AT(AmMeasureEnvelope, ammq_bytes, 16, 8);"
+          "AT(AmMeasureEnvelope, ammq_len, 24, 4);"
+          "AT(AmEvRec, kind, 0, 1); AT(AmEvRec, target_node_id, 4, 4); AT(AmEvRec, handler_id, 8, 4);"
+          "AT(AmEvRec, timestamp_ms, 12, 4); AT(AmEvRec, arg0, 16, 8); AT(AmEvRec, arg1, 24, 4);"
+          "AT(AmEvRec, arg2, 28, 4); AT(AmEvRec, arg3, 32, 4); AT(AmEvRec, arg4, 36, 4); AT(AmEvRec, aux_seq, 52, 4);"
+          "_Static_assert(sizeof(AmPatchEnvelope) <= 128 && sizeof(AmMeasureEnvelope) <= 32 && sizeof(AmEvRec) <= 64 &&"
+          "               sizeof(bool) == 1, \"envelope slots\");"
+          "_Static_assert(AM_OK == 0 && AM_STATUS_MEASURE_PENDING == 1 && AM_STATUS_PATCH_PENDING == 2 &&"
+          "               AM_AMEV_HDR_SIZE == 20 && AM_AMEV_REC_HDR_SIZE == 44 && AM_AMBP_HDR_SIZE == 20 &&"
+          "               AM_AMMQ_HDR_SIZE == 24 && AM_AMMR_HDR_SIZE == 24 && AM_MAX_MEASURE_BATCH == 512, \"wire sizes\");"))
+
+  ;; The clock that the timed drivers read, whose number differs between Linux and macOS.
+  (def- clock-checks () -> (list str)
+    (list "#include <time.h>"
+          "AT(struct timespec, tv_sec, 0, 8); AT(struct timespec, tv_nsec, 8, 8);"
+          "int32_t bench_abi_clock_id(void) { return (int32_t)CLOCK_MONOTONIC; }"))
+
+  ;; Boundary of engine_ffi.aln: am_mock_uikit_ops returns AMUIKitOps by value, sizeof(AmMockUIKit) is not in any table,
+  ;; and only the AOT links define the vtable getter of emit_aot.aln.
+  (def engine-abi-c () -> str
+    (c-lines
+      (append (list "#define _POSIX_C_SOURCE 200809L" "#include \"AMUIKitMockRuntime.h\"")
+        (append (at-macro)
+          (append (envelope-checks)
+            (append (clock-checks)
+              (list "AT(AmBpOp, op, 0, 1); AT(AmBpOp, node_id, 4, 4); AT(AmBpOp, a, 8, 4); AT(AmBpOp, b, 12, 4);"
+                    "AT(AmBpOp, list_id, 60, 4); AT(AmBpOp, total, 64, 4); AT(AmBpOp, first, 68, 4); AT(AmBpOp, end, 72, 4);"
+                    "AT(AmBpOp, scroll_gen, 76, 4); AT(AmBpOp, item_h, 84, 4);"
+                    "AT(AmAppStats, state_bytes_copied, 0, 4); AT(AmAppStats, tree_bytes_copied, 4, 4);"
+                    "AT(AmAppStats, frame_arena_peak, 8, 4);"
+                    "_Static_assert(sizeof(AmBpOp) <= 192 && sizeof(AmAppStats) == 32, \"engine_ffi.aln workspace slots\");"
+                    "_Static_assert(AM_EV_VIEWPORT == 1 && AM_EV_TAP == 2 && AM_EV_SCROLL == 6 && AM_BP_BIND_EVENT == 11 &&"
+                    "               AM_BP_LIST_WINDOW == 13 && AM_BC_MAX_BYTES == 4194304, \"driver constants\");"
+                    "_Static_assert(AM_MAGIC_AMMQ == 1364020545, \"engine_leaf_s.als constants\");"
+                    "#ifndef ALIEN_TOUCH_RELEASE"
+                    "_Static_assert(sizeof(AmReloadAuth) <= 64 && AM_RELOAD_KEY_BYTES == 32 && AM_RELOAD_NONCE_BYTES == 16 &&"
+                    "               AM_RELOAD_REQ_HDR == 60, \"bench_reload_iter.aln blocks\");"
+                    "#endif"
+                    "const AmAotVTable *am_bench_aot_get_vtable(void) __attribute__((weak));"
+                    "const AmAotVTable *am_bench_aot_get_vtable(void) { return NULL; }"
+                    "int64_t bench_abi_mock_bytes(void) { return (int64_t)sizeof(AmMockUIKit); }"
+                    "void bench_abi_mock_ops(AMUIKitOps *out) { *out = am_mock_uikit_ops(); }"
+                    "int64_t bench_abi_mock_ops_bytes(void) { return (int64_t)sizeof(AMUIKitOps); }")))))))
+
+  ;; Boundary of anim_bench.aln: the spring, decay and hero starts take their configs by value, and the presets return
+  ;; them by value.
+  (def anim-abi-c () -> str
+    (c-lines
+      (append (list "#define _POSIX_C_SOURCE 200809L" "#include \"am_anim.h\"")
+        (append (at-macro)
+          (append (clock-checks)
+            (list "AT(AmSpringConfig, pos_eps, 24, 8); AT(AmSpringConfig, vel_eps, 32, 8);"
+                  "AT(AmDecayConfig, min_bound, 16, 8); AT(AmDecayConfig, max_bound, 24, 8);"
+                  "AT(AmDecayConfig, has_bounds, 48, 1); AT(AmDecayConfig, bounce_back, 49, 1);"
+                  "AT(AmHeroRect, x, 0, 4); AT(AmHeroRect, y, 4, 4); AT(AmHeroRect, w, 8, 4); AT(AmHeroRect, h, 12, 4);"
+                  "AT(AmHeroRect, radius, 16, 4); AT(AmHeroRect, opacity, 20, 4); AT(AmAnimOut, value, 8, 4);"
+                  "_Static_assert(sizeof(AmAnimEngine) == 7192 && sizeof(AmAnimOut) == 12 && AM_ANIM_MAX_SLOTS == 64 &&"
+                  "               sizeof(AmSpringConfig) == 40 && sizeof(AmDecayConfig) == 56 && sizeof(AmHeroRect) == 24,"
+                  "               \"anim_bench.aln workspace slots\");"
+                  "_Static_assert(AM_SPRING_SNAPPY == 0 && AM_ANIM_FMT_Q4 == 0 && AM_ANIM_PROP_TRANSLATE_Y_Q4 == 25 &&"
+                  "               AM_ANIM_PROP_SCROLL_Y_Q4 == 31, \"anim_bench.aln constants\");"
+                  "_Static_assert(AM_ANIM_DECEL_FAST == 0.990 && AM_ANIM_DECEL_NORMAL == 0.998 &&"
+                  "               AM_ANIM_HERO_POS_EPS == 0.001 && AM_ANIM_HERO_VEL_EPS == 0.001, \"anim_bench.aln config values\");"
+                  "void anim_abi_preset(int32_t preset, AmSpringConfig *out) {"
+                  "    *out = am_anim_spring_preset((AmSpringPreset)preset);"
+                  "}"
+                  "void anim_abi_decay_default(double decel, AmDecayConfig *out) { *out = am_anim_decay_default(decel); }"
+                  "void anim_abi_spring(AmAnimEngine *e, uint32_t id, uint8_t prop, uint8_t fmt, double pos, double vel,"
+                  "                     double target, const AmSpringConfig *c) {"
+                  "    am_anim_spring_start(e, id, prop, fmt, pos, vel, target, *c);"
+                  "}"
+                  "void anim_abi_decay(AmAnimEngine *e, uint32_t id, uint8_t prop, uint8_t fmt, double pos, double vel,"
+                  "                    const AmDecayConfig *c) {"
+                  "    am_anim_decay_start(e, id, prop, fmt, pos, vel, *c);"
+                  "}"
+                  "void anim_abi_snap(AmAnimEngine *e, uint32_t id, uint8_t prop, uint8_t fmt, double pos, double vel,"
+                  "                   double decel, const double *detents, uint32_t count, const AmSpringConfig *c) {"
+                  "    am_anim_snap_detent(e, id, prop, fmt, pos, vel, decel, detents, count, *c, NULL);"
+                  "}"
+                  "void anim_abi_hero(AmAnimEngine *e, uint32_t id, const AmHeroRect *from, const AmHeroRect *to,"
+                  "                   double pos, double vel, double target, const AmSpringConfig *c) {"
+                  "    am_anim_hero_start(e, id, *from, *to, pos, vel, target, *c);"
+                  "}"))))))
+
+  ;; Boundary of app_host.aln: the address of the slab preset, and a weak getter for the links that carry no AOT module.
+  (def app-abi-c () -> str
+    (c-lines
+      (append (list "#include \"am_runtime.h\"" "#include \"am_aot_rt.h\"")
+        (append (at-macro)
+          (append (envelope-checks)
+            (list "_Static_assert(AM_EV_VIEWPORT == 1 && AM_EV_INSETS == 13 && AM_PROFILE_UI_V1 == 2 && AM_ERR_INVALID == -1 &&"
+                  "               AM_MAGIC_AMMQ == 1364020545, \"app_host.aln constants\");"
+                  "const AmAotVTable *app_get_vtable(void) __attribute__((weak));"
+                  "const AmAotVTable *app_get_vtable(void) { return NULL; }"
+                  "const AmSlabConfig *app_abi_slab_max(void) { return &AM_SLAB_MAX; }")))))))

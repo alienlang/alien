@@ -10,7 +10,7 @@
           make-dex-fixture-2str ins-sorted sort-i64 json-str join-sep replace-once split-byte split-lines
           home-path home-exe env-or-home-exe sdk-exe canonical-linux-wall-methodology canonical-linux-perf-methodology
           canonical-linux-gradle-methodology canonical-macos-ios-methodology
-          swift-turn-driver swift-first-frame-host)
+          swift-turn-driver swift-first-frame-host rooted-link-flags)
 
   ;; Read a 16-bit little-endian integer from bytes s at offset off.
   (def- load-u16le ((s str) (off i64)) -> i64
@@ -446,10 +446,10 @@
   ;; verbatim, so they live here rather than as two copies that can drift apart. A shard measured
   ;; with a different host carries a different Linux string, which is how the merger refuses it.
   (def canonical-linux-wall-methodology () -> str
-    "Cold-process clean AOT compilation (fresh execve per run, all output artifacts and Gradle build/.gradle directories deleted before each trial, zero hot reload, zero compiler daemon, zero incremental cache; C11 -O2 uses production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; the C11 and Swift programs run app-only first-frame hosts and nothing else (bench/touch/app_only_host.c and its Swift counterpart from clean_aot_kit.aln, with no parity main or trace serializer in either): each creates the app, registers the generated module, sends the shared mount packet, answers text measures with the oracle policy, and commits the first frame, so their size and link-time rows exclude the parity oracle, its scripts and traces; the Kotlin rows still contain the parity driver and are not comparable with the others; sizes are smaller than earlier published rows because that host replaced the oracle, which is a change of method and not a code gain; stripped ELF sizes measured via strip -s + /usr/bin/size -A .text + gzip -9 -n). Swift Linux release links do not take --gc-sections, so that side keeps more dead code than Alien and C11; the iOS links do dead strip both sides.")
+    "Cold-process clean AOT compilation (fresh execve per run, all output artifacts and Gradle build/.gradle directories deleted before each trial, zero hot reload, zero compiler daemon, zero incremental cache; C11 -O2 uses production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; the C11 programs hold the generated module and its engine and no host code at all, linked with every engine entry point that a first frame calls as a linker root (rooted-link-flags in clean_aot_kit.aln), and an untimed second link of the same inputs with bench/touch/app_first_frame.aln shows that they create the app, register the module, take the shared mount packet, answer text measures with the oracle policy, and commit the first frame; the Swift programs do the same in an app-only first-frame host from clean_aot_kit.aln and nothing else, so the size and link-time rows of both exclude the parity oracle, its scripts and traces; the Kotlin rows still contain the parity driver and are not comparable with the others; sizes are smaller than earlier published rows because those programs replaced the oracle, which is a change of method and not a code gain; stripped ELF sizes measured via strip -s + /usr/bin/size -A .text + gzip -9 -n). Swift Linux release links do not take --gc-sections, so that side keeps more dead code than Alien and C11; the iOS links do dead strip both sides.")
 
   (def canonical-linux-perf-methodology () -> str
-    "Cold-process hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u directly around each compiler argv, summed across pipeline steps with zero shell wrapper, measured independently from wall-time runs so wall runs incur zero perf overhead) plus stripped ELF release sizes where the C11 and Swift programs run app-only first-frame hosts and nothing else (bench/touch/app_only_host.c and its Swift counterpart from clean_aot_kit.aln, with no parity main or trace serializer in either): each creates the app, registers the generated module, sends the shared mount packet, answers text measures with the oracle policy, and commits the first frame, so their size and link-time rows exclude the parity oracle, its scripts and traces; the Kotlin rows still contain the parity driver and are not comparable with the others; sizes are smaller than earlier published rows because that host replaced the oracle, which is a change of method and not a code gain (strip -s + /usr/bin/size -A .text + gzip -9 -n). Swift Linux release links do not take --gc-sections, so that side keeps more dead code than Alien and C11; the iOS links do dead strip both sides.")
+    "Cold-process hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u directly around each compiler argv, summed across pipeline steps with zero shell wrapper, measured independently from wall-time runs so wall runs incur zero perf overhead) plus stripped ELF release sizes where the C11 programs hold the generated module and its engine and no host code at all, linked with every engine entry point that a first frame calls as a linker root (rooted-link-flags in clean_aot_kit.aln), and an untimed second link of the same inputs with bench/touch/app_first_frame.aln shows that they create the app, register the module, take the shared mount packet, answer text measures with the oracle policy, and commit the first frame; the Swift programs do the same in an app-only first-frame host from clean_aot_kit.aln and nothing else, so the size and link-time rows of both exclude the parity oracle, its scripts and traces; the Kotlin rows still contain the parity driver and are not comparable with the others; sizes are smaller than earlier published rows because those programs replaced the oracle, which is a change of method and not a code gain (strip -s + /usr/bin/size -A .text + gzip -9 -n). Swift Linux release links do not take --gc-sections, so that side keeps more dead code than Alien and C11; the iOS links do dead strip both sides.")
 
   (def canonical-linux-gradle-methodology () -> str
     "Cold-process clean Android SDK 35 Gradle compilation (Gradle --no-daemon --no-build-cache --no-configuration-cache --offline; Kotlin compiler in-process with incrementality disabled; app/build, .gradle and .kotlin deleted before every trial; downloaded dependencies kept warm) plus separate /usr/bin/perf stat -x , -e instructions:u retired user-space instruction counts and release APK + classes.dex (raw and gzip-9) sizes excluding demo assets.")
@@ -458,8 +458,21 @@
     "Cold-process clean AOT compilation on Apple Silicon macOS targeting arm64-apple-ios17.0 (iphoneos SDK). Every trial deletes all output objects and binaries before timing; zero hot reload, zero compiler daemon, zero incremental cache. Release Alien and C11 builds use production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (omitting am_reload.c, verified 0 VM/reload symbols pre-strip on the final timed release link via xcrun nm -U), and every Swift release link (generated and handwritten, -O and -Osize) takes -Xlinker -dead_strip, because Xcode links a Release app that way by default and leaving it off flattered Alien. Neither side takes -exported_symbol _main, -dead_strip_dylibs or -no_function_starts: an Xcode archive measured on this toolchain carries function starts and a full export trie, so trimming them would describe a build nobody ships. Stripping occurs outside timing. Raw, __TEXT/__text (xcrun size -m), and gzip -9 -n sizes are measured on that stripped Mach-O executable (excluding demo assets).")
 
 
-  ;; App-only Swift programs of the same scope as the C ones in
-  ;; bench/touch/app_turn_driver.c and app_only_host.c, mount packet included.
+  ;; Linker flags for an ELF executable that holds a C11 module `app` and its engine but no host: every symbol that
+  ;; app_first_frame.aln uses is a root, so archive members and sections survive exactly as a host would keep them, and
+  ;; `main` is an alias that only satisfies the C startup file. Such a program is measured and never run.
+  (def rooted-link-flags () -> (list str)
+    (append (root-flags (list "app_vtable" "AM_SLAB_MAX" "am_app_create_with_config_profile" "am_app_register_aot"
+                              "am_app_step" "am_app_provide_measures" "am_app_commit" "am_app_destroy"
+                              "am_amev_write_header" "am_amev_write_record" "am_ammr_write_header"))
+            (list "-Wl,--defsym,main=am_app_destroy")))
+
+  ;; One undefined-symbol flag per root.
+  (def- root-flags ((syms (list str))) -> (list str)
+    (if (null syms) nil (cons (cat "-Wl,-u," (car syms)) (root-flags (cdr syms)))))
+
+  ;; App-only Swift programs of the same scope as the Alien hosts of the C11 module in
+  ;; bench/touch/app_turns.aln and app_first_frame.aln, mount packet included.
   ;; Each sits in an enum with a static entry, as the parity main does, because
   ;; Swift 6 strict concurrency rejects mutable top-level state. Parity still
   ;; runs the oracle and the generated parity main, untimed.
@@ -505,7 +518,7 @@ public enum " app-name "TurnDriver {
 "))
 
   ;; The shared mount packet: VIEWPORT at scale 32 in a 6240x13504 quarter-point
-  ;; frame with 944/544 safe areas, then INSETS, byte for byte as the C hosts and
+  ;; frame with 944/544 safe areas, then INSETS, byte for byte as app_host.aln and
   ;; the benchmark scripts send it.
   (def swift-first-frame-host ((app-name str)) -> str
     (cat "

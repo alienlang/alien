@@ -1,5 +1,6 @@
-;;; bench/touch/engine_probe.aln -- Sits between engine_clock.c and the C engine in the `--self-check` builds of
-;;; run_touch_bench.aln, which rename clock_gettime and the engine calls of engine_clock.c to the exports below.
+;;; bench/touch/engine_probe.aln -- Sits between engine_ffi.aln and the C engine in the `--self-check` builds of
+;;; run_touch_bench.aln, which build the drivers over a copy of engine_ffi.aln whose clock_gettime and timed engine calls
+;;; name the exports below.
 ;;; The clock delegates to engine_fake_clock.als except for the overflow and nsec faults, which name a read.
 ;;;
 ;;; Every call reaches the real engine and costs a fixed time on engine_fake_clock.als: step 1, measures 2, commit 10,

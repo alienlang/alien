@@ -1,0 +1,99 @@
+;;; bench/touch/host_fixtures.aln -- Build commands and fixtures of the matched pulse_feed programs, the JNI library and the
+;;; app hosts, for run_touch_bench.aln.
+
+(module host_fixtures
+  (import str :as s)
+  (import touch.codec :as cod)
+  (import result :as res)
+  (export pulse-main-argv jni-obj-argv jni-link-argv pulse-rows jni-probe-java jni-hashes jni-edited-hashes atsc-script bad-scripts)
+
+  ;; Compile the matched standalone Alien program.
+  (def pulse-main-argv ((src str) (bin str)) -> (list str)
+    (list "build/alien" "--file" src "--lib-dir" "lib" "-O2" "--bin" bin))
+
+  ;; Compile the matched JNI leaves.
+  (def jni-obj-argv ((tgt str) (src str) (obj str)) -> (list str)
+    (list "build/alien" "--allow-static-mut" "--target" tgt "-O2" "--verify-ir" "--file" src "--out-obj" obj))
+
+  ;; Link flag that exports the leaf `leaf` as the JNI method `method` too. JNI names are case-sensitive and Typed Alien-S
+  ;; symbols are lowercase.
+  (def- jni-alias ((tgt str) (method str) (leaf str)) -> str
+    (let ((name (cat "Java_com_alien_touch_bench_PulseFeedBench_" method)))
+      (if (s/ends-with tgt "-darwin")
+        (cat "-Wl,-alias,_" leaf ",_" name)
+        (cat "-Wl,--defsym," name "=" leaf))))
+
+  ;; Link the matched JNI library.
+  (def jni-link-argv ((clang str) (tgt str) (obj str) (out str)) -> (list str)
+    (list clang "-shared" "-o" out obj (jni-alias tgt "nativeBump" "pulse_jni_bump")
+          (jni-alias tgt "nativeHash" "pulse_jni_hash")))
+
+  ;; What the standalone Alien and C++ pulse_feed programs must both print, as the C11 program they were matched with did,
+  ;; for arguments that reach every event kind, two- to seven-digit frame numbers, a query longer than its buffer and each
+  ;; way atoi reads a count. (argument . rest of the line).
+  (def pulse-rows () -> (list (pair (list str) str))
+    (list (cons nil "\"frames\":200,\"bumped\":67,\"filter_on\":0,\"visible_hash\":\"4ece00df0c2dd9f6\"}\n")
+          (cons (list "0") "\"frames\":0,\"bumped\":0,\"filter_on\":1,\"visible_hash\":\"93a0e4f61a6d6fd3\"}\n")
+          (cons (list "2") "\"frames\":2,\"bumped\":1,\"filter_on\":1,\"visible_hash\":\"d39f832b28c84a3d\"}\n")
+          (cons (list "5") "\"frames\":5,\"bumped\":2,\"filter_on\":1,\"visible_hash\":\"709e7144fad3466c\"}\n")
+          (cons (list "1001") "\"frames\":1001,\"bumped\":334,\"filter_on\":0,\"visible_hash\":\"4d1403f624369547\"}\n")
+          (cons (list "12345") "\"frames\":12345,\"bumped\":4115,\"filter_on\":0,\"visible_hash\":\"bdc7df3370d0fb3f\"}\n")
+          (cons (list "1000007") "\"frames\":1000007,\"bumped\":333336,\"filter_on\":0,\"visible_hash\":\"1b8f07be8bd0f394\"}\n")
+          (cons (list "+12") "\"frames\":12,\"bumped\":4,\"filter_on\":0,\"visible_hash\":\"18c7fc92a84d2083\"}\n")
+          (cons (list " 12") "\"frames\":12,\"bumped\":4,\"filter_on\":0,\"visible_hash\":\"18c7fc92a84d2083\"}\n")
+          (cons (list "\t\n +7x") "\"frames\":7,\"bumped\":3,\"filter_on\":1,\"visible_hash\":\"c3b3f3f17745a0e4\"}\n")
+          (cons (list "+-3") "\"frames\":0,\"bumped\":0,\"filter_on\":1,\"visible_hash\":\"93a0e4f61a6d6fd3\"}\n")
+          (cons (list "4294967308") "\"frames\":12,\"bumped\":4,\"filter_on\":0,\"visible_hash\":\"18c7fc92a84d2083\"}\n")
+          (cons (list "9223372036854775808") "\"frames\":-1,\"bumped\":0,\"filter_on\":1,\"visible_hash\":\"93a0e4f61a6d6fd3\"}\n")
+          (cons (list "-9223372036854775809") "\"frames\":0,\"bumped\":0,\"filter_on\":1,\"visible_hash\":\"93a0e4f61a6d6fd3\"}\n")
+          (cons (list "-5") "\"frames\":-5,\"bumped\":0,\"filter_on\":1,\"visible_hash\":\"93a0e4f61a6d6fd3\"}\n")
+          (cons (list "-3") "\"frames\":-3,\"bumped\":0,\"filter_on\":1,\"visible_hash\":\"93a0e4f61a6d6fd3\"}\n")
+          (cons (list "12x") "\"frames\":12,\"bumped\":4,\"filter_on\":0,\"visible_hash\":\"18c7fc92a84d2083\"}\n")
+          (cons (list "abc") "\"frames\":0,\"bumped\":0,\"filter_on\":1,\"visible_hash\":\"93a0e4f61a6d6fd3\"}\n")))
+
+  ;; A Java class with the native methods of the JNI library, which prints the hash after 0, 9 and 12 likes.
+  (def jni-probe-java () -> str
+    (cat "package com.alien.touch.bench;\n"
+         "public final class PulseFeedBench {\n"
+         "  private static native void nativeBump();\n"
+         "  private static native long nativeHash();\n"
+         "  public static void main(String[] args) {\n"
+         "    System.load(args[0]);\n"
+         "    for (int i = 0; i <= 12; i++) {\n"
+         "      if (i == 0 || i == 9 || i == 12) System.out.println(i + \" \" + Long.toHexString(nativeHash()));\n"
+         "      nativeBump();\n"
+         "    }\n"
+         "  }\n"
+         "}\n"))
+
+  ;; What that class prints over the matched library, then over one whose text is "LIKES=" instead of "likes=".
+  (def jni-hashes () -> str "0 7fa7e8cfa7bb5c42\n9 7fa7f1cfa7bb6b8d\n12 a5b012da03605925\n")
+  (def jni-edited-hashes () -> str "0 47f720c10275dbe2\n9 47f729c10275eb2d\n12 becc01f72e47a2c5\n")
+
+  ;; Little-endian u32.
+  (def- le32 ((v i64)) -> str
+    (cat (bytes-byte (mod v 256)) (bytes-byte (mod (/ v 256) 256)) (bytes-byte (mod (/ v 65536) 256)) (bytes-byte (/ v 16777216))))
+
+  ;; One ATSC turn of the UI-profile AMEV packet for `evs`, followed by `samples`.
+  (def- atsc-turn ((epoch i64) (seq i64) (evs (list cod/AmevRecord)) (samples str)) -> str
+    (match (cod/encode-amev-profile 2 (cod/make-amevpacket 0 epoch seq evs))
+      ((res/Ok bs) (cat (bytes-byte 1) (le32 (len bs)) bs samples))
+      ((res/Err e) (error (cat "host_fixtures: AMEV encoding failed, rc=" (str e))))))
+
+  ;; ATSC script of three turns: the shared mount with one sample request of two rows, then two taps on node 2.
+  (def atsc-script () -> str
+    (cat "ATSC" (le32 3)
+         (atsc-turn 0 0 (list (cod/make-amevrecord 1 0 0 1 32 6240 13504 944 544 1 "") (cod/make-amevrecord 13 0 0 1 0 0 0 0 0 1 ""))
+           (cat (le32 1) (le32 7) (le32 2) (le32 0) (le32 1)))
+         (atsc-turn 1 1 (list (cod/make-amevrecord 2 2 1 2 0 0 0 1 0 0 "")) (le32 0))
+         (atsc-turn 1 2 (list (cod/make-amevrecord 2 2 1 3 0 0 0 1 0 0 "")) (le32 0))))
+
+  ;; The good script and the ways to break it.
+  (def bad-scripts () -> (list (pair str str))
+    (let* ((good (atsc-script)) (n (len good)))
+      (list (cons "truncated" (sub good 0 (- n 3)))
+            (cons "headless" (sub good 0 6))
+            (cons "wrong magic" (cat "ATSX" (sub good 4 n)))
+            (cons "wrong command" (cat (sub good 0 8) (bytes-byte 2) (sub good 9 n)))
+            (cons "overlong turn" (cat (sub good 0 9) (le32 100000) (sub good 13 n)))
+            (cons "overlong sample" (cat (sub good 0 129) (le32 100000) (sub good 133 n)))))))

@@ -1,0 +1,132 @@
+;;; bench/touch/app_first_frame.aln -- The smallest honest host for a generated AlienTouch AOT module: create an app,
+;;; register the module linked beside it and commit the first frame of the shared mount packet.
+;;;
+;;; bench_clean_aot_compile.aln links it against the same generated C, engine objects and flags as each binary it measures,
+;;; and runs it to show that they can commit a frame. The measured binaries hold no host at all, only the engine entry
+;;; points that this one calls, so that a size row counts the app and its engine and neither a C host nor our runtime.
+;;; The Swift counterpart in clean_aot_kit.aln sends the same packet.
+;;;
+;;; Usage: app-first-frame [--check]
+;;;
+;;; --check also compares the packet and the committed patch with a reference written out here on purpose: sharing the
+;;; host's copy would make the comparison agree with itself. It prints the packet as `packet=b0,b1,...`.
+
+(import app_host :as h)
+
+(extern-c c-register "am_app_register_aot" ((app c-ptr) (vtable c-ptr)) -> i32)
+(extern-c c-step "am_app_step" ((app c-ptr) (ev c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+(extern-c c-measures "am_app_provide_measures"
+  ((app c-ptr) (tok u64) (buf c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+(extern-c c-commit "am_app_commit" ((app c-ptr) (tok u64)) -> i32)
+
+;; An app that runs the linked AOT module, or 0.
+(def- boot () -> int !ffi
+  (let ((app (h/boot)) (vtable (h/aot-vtable)))
+    (cond
+      ((or (= app 0) (= vtable 0)) 0)
+      ((fx= (c-register app vtable) 0) app)
+      (t 0))))
+
+;; Commit the first frame of `app` from the mount packet.
+(def- first-frame ((ws int) (app int) (buf int)) -> bool !ffi
+  (let ((n (h/mount-packet! ws buf (h/mount-bytes))))
+    (and (fx> n 0) (h/run-turn ws app buf n))))
+
+;; The benchmark scripts' mount, byte for byte: AMEV, VIEWPORT, INSETS.
+(def- ref-packet () -> (list i64)
+  (list 65 77 69 86 1 0 0 0 0 0 0 0 0 0 0 0 2 0 0 0
+        1 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 32 0 0 0 0 0 0 0
+        96 24 0 0 192 52 0 0 176 3 0 0 32 2 0 0 1 0 0 0
+        13 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0
+        0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0))
+
+;; Store bytes `xs` at p[i..]; returns the end.
+(def- store! ((p int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-u8 p i (car xs)) (store! p (fx+ i 1) (cdr xs)))))
+
+;; Bytes p[i..n) as a comma-separated list.
+(def- bytes-text ((p int) (i i64) (n i64) (acc str)) -> str !ffi
+  (if (fx>= i n) acc (bytes-text p (fx+ i 1) n (cat acc (if (fx= i 0) "" ",") (str (ffi-read-u8 p i))))))
+
+;; Little-endian `v` of `width` bytes at p[off..).
+(def- put-le! ((p int) (off i64) (v int) (width i64)) -> i64 !ffi
+  (if (fx<= width 0) off (progn (ffi-write-u8 p off (mod v 256)) (put-le! p (fx+ off 1) (/ v 256) (fx- width 1)))))
+
+;; The oracle's reply to request i of the AMMQ message `q`, at `pos`, written into `out`; returns the reply length.
+(def- ref-replies! ((q int) (out int) (pos i64) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count)
+    (fx+ 24 (fx* 12 count))
+    (let* ((font (ffi-read-i32 q (fx+ pos 8))) (clamp (ffi-read-i32 q (fx+ pos 12))) (text (ffi-read-u16 q (fx+ pos 18)))
+           (raw (fx/ (fx* 6 (fx* font text)) 10))
+           (wide (if (fx< raw 16) 16 raw))
+           (w (if (and (fx> clamp 0) (fx< clamp wide)) clamp wide))
+           (at (put-le! out (fx+ 24 (fx* 12 i)) (ffi-read-u32 q pos) 4))
+           (at2 (put-le! out at w 4)))
+      (put-le! out at2 (if (fx> font 0) (fx/ (fx* 12 font) 10) 224) 4)
+      (ref-replies! q out (fx+ pos (fx+ 20 text)) (fx+ i 1) count))))
+
+;; Answer the batch in `me` from the AMMQ header alone: the reply header is the magic AMMR, version 1 and the request's
+;; round, token, generation and count.
+(def- ref-measures ((app int) (pe int) (me int) (out int)) -> i64 !ffi
+  (let* ((q (ffi-read-ptr me 16)) (count (ffi-read-u32 q 20)))
+    (store! out 0 (list 65 77 77 82 1 0))
+    (put-le! out 6 (ffi-read-u16 q 6) 2)
+    (put-le! out 8 (ffi-read-u64 q 8) 8)
+    (put-le! out 16 (ffi-read-u32 q 16) 4)
+    (put-le! out 20 count 4)
+    (c-measures app (ffi-read-u64 q 8) out (ref-replies! q out 24 0 count) pe me)))
+
+;; Answer measure batches from the status `rc` on, at most `rounds` of them.
+(def- ref-settle ((app int) (pe int) (me int) (out int) (rc i64) (rounds i64)) -> i64 !ffi
+  (if (and (fx= rc 1) (fx> rounds 0)) (ref-settle app pe me out (ref-measures app pe me out) (fx- rounds 1)) rc))
+
+;; Commit the reference frame on its own app; returns the patch bytes, or "" when it fails.
+(def- ref-frame () -> str !ffi
+  (let* ((app (boot))
+         (pe (ffi-alloc-buf 128))
+         (me (ffi-alloc-buf 32))
+         (ev (ffi-alloc-buf 108))
+         (n (store! ev 0 (ref-packet)))
+         (rc (if (= app 0) -1 (ref-settle app pe me (ffi-alloc-buf 65536) (c-step app ev n pe me) 16)))
+         (patch (if (fx= rc 2) (ffi-read-str (ffi-read-ptr pe 16) (ffi-read-u32 pe 24)) ""))
+         (ok (and (fx= rc 2) (fx= (c-commit app (ffi-read-u64 pe 0)) 0))))
+    (if (= app 0) 0 (h/destroy app))
+    (if ok patch "")))
+
+;; Compare the mount packet and the first patch of the host with the reference.
+(def- check-frame ((ws int) (buf int)) -> i64 (!io !ffi)
+  (let* ((_ (ffi-memset buf 165 108))
+         ;; Room for the header and one record isn't room for the packet, and the refusal must come before any write.
+         (short (h/mount-packet! ws buf (fx- (h/mount-bytes) 1)))
+         (first (ffi-read-u8 buf 0))
+         (n (h/mount-packet! ws buf (h/mount-bytes)))
+         (want (ffi-alloc-buf 108))
+         (want-n (store! want 0 (ref-packet))))
+    (cond
+      ((or (not (fx= short 0)) (not (fx= first 165)))
+       (print "a short buffer wasn't refused before the first write")
+       1)
+      ((or (not (fx= n want-n)) (not (equal (ffi-read-str buf n) (ffi-read-str want want-n))))
+       (print "mount packet differs from the benchmark scripts'")
+       1)
+      (t
+        (let* ((app (boot))
+               (ok (and (not (= app 0)) (h/run-turn ws app buf n)))
+               (host (if ok (ffi-read-str (h/patch-ptr ws) (h/patch-len ws)) ""))
+               (ref (ref-frame))
+               (same (and ok (equal host ref))))
+          (if (= app 0) 0 (h/destroy app))
+          (print (cat "packet=" (bytes-text buf 0 n "")))
+          (print (cat "first frame " (str (len host)) " patch bytes, " (if same "identical" "DIFFERENT")))
+          (if same 0 1))))))
+
+;; Entry point: exits 0 once the first frame is committed, or with --check once it also matches the reference.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))) (ws (h/ws-new)) (buf (ffi-alloc-buf 108)))
+    (cond
+      ((equal args (list "--check")) (check-frame ws buf))
+      ((not (null args)) (progn (print-err "usage: app-first-frame [--check]") 2))
+      (t
+        (let* ((app (boot)) (ok (and (not (= app 0)) (first-frame ws app buf))))
+          (if (= app 0) 0 (h/destroy app))
+          (if ok 0 1))))))

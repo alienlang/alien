@@ -1,0 +1,89 @@
+;;; bench/touch/compile/pulse_feed_main.aln -- Matched standalone Alien `pulse_feed` program for the docs/TOUCH.md 7.2
+;;; compile & iteration suite.
+;;;
+;;; Same functional surface as the matched C++, ObjC, Java, Go and Rust programs beside it: 10,000 virtualized rows, header
+;;; title with running like count, filter toggle, search query, row 0 tap-bump counter. pulse_feed_bench.aln is the
+;;; AlienTouch app of the same feed; this file needs no engine and prints what the other programs print. It reads the frame
+;;; count as the C++ program does, for every argument.
+;;;
+;;; Build: build/alien --file bench/touch/compile/pulse_feed_main.aln --lib-dir lib -O2 --bin pulse_feed_main
+;;; Run:   ./pulse_feed_main [frames], 200 by default, prints
+;;;        {"impl":"alien","frames":N,"bumped":B,"filter_on":F,"visible_hash":"<16 hex digits>"}
+
+(struct State (bumped i64) (filter-on bool) (query str))
+
+;; Row text: row 0 is the "Likes: N" counter; others are stable labels.
+(def- row-text ((s State) (idx i64)) -> str
+  (if (= idx 0) (cat "Likes: " (str (State-bumped s))) (cat "Pulse " (str idx))))
+
+;; One FNV-1a step modulo 2^64. The byte only touches the low byte of the state.
+(def- fnv-byte ((h int) (b i64)) -> int
+  (let ((low (mod h 256)))
+    (mod (* (+ (- h low) (fxxor low b)) 1099511628211) 18446744073709551616)))
+
+;; FNV-1a over bytes i.. of `s`.
+(def- fnv ((h int) (s str) (i i64)) -> int
+  (if (>= i (len s)) h (fnv (fnv-byte h (byte s i)) s (+ i 1))))
+
+;; FNV-1a over rows idx..15.
+(def- fnv-rows ((h int) (s State) (idx i64)) -> int
+  (if (>= idx 16) h (fnv-rows (fnv h (row-text s idx) 0) s (+ idx 1))))
+
+;; Deterministic FNV-1a over all visible rows, header and search text.
+(def- visible-hash ((s State)) -> int
+  (let* ((title (fnv 14695981039346656037 (cat "Pulse Feed (" (str (State-bumped s)) " likes)") 0))
+         (filter (fnv-byte title (if (State-filter-on s) 1 0))))
+    (fnv-rows (fnv filter (State-query s) 0) s 0)))
+
+;; "q" and the frame number in at least three digits, cut to the seven bytes that the C++ program's buffer holds.
+(def- query-text ((t i64)) -> str
+  (let ((q (cat "q" (cond ((< t 10) "00") ((< t 100) "0") (t "")) (str t))))
+    (if (> (len q) 7) (sub q 0 7) q)))
+
+;; Drive the deterministic event trace of frames t..frames-1.
+(def- drive ((s State) (t i64) (frames i64)) -> State
+  (if (>= t frames)
+    s
+    (drive
+      (cond
+        ((= (mod t 3) 0) (State-with-bumped s (+ (State-bumped s) 1)))
+        ((= (mod t 5) 0) (State-with-filter-on s (= (mod t 2) 1)))
+        (t (State-with-query s (query-text t))))
+      (+ t 1) frames)))
+
+;; `h` as `digits` lowercase hex digits.
+(def- hex ((h int) (digits i64) (acc str)) -> str
+  (if (<= digits 0)
+    acc
+    (let ((d (mod h 16)))
+      (hex (/ h 16) (- digits 1) (cat (sub "0123456789abcdef" d (+ d 1)) acc)))))
+
+;; Value of the leading digits of s[i..], or 2^63 when it is at least that.
+(def- leading-int ((s str) (i i64) (acc int)) -> int
+  (cond
+    ((>= acc 9223372036854775808) 9223372036854775808)
+    ((or (>= i (len s)) (< (byte s i) 48) (> (byte s i) 57)) acc)
+    (t (leading-int s (+ i 1) (+ (* acc 10) (- (byte s i) 48))))))
+
+;; Index of the first byte of s[i..] that isn't C white space.
+(def- skip-space ((s str) (i i64)) -> i64
+  (if (and (< i (len s)) (or (= (byte s i) 32) (and (>= (byte s i) 9) (<= (byte s i) 13)))) (skip-space s (+ i 1)) i))
+
+;; Frame count of an argument as atoi reads it: white space, one optional sign and the leading digits, 0 without any. Like
+;; strtol, which atoi calls, this stops at the ends of the 64-bit range, and then keeps the low 32 bits as a signed int.
+(def- frame-count ((s str)) -> i64
+  (let* ((i (skip-space s 0))
+         (sign (if (< i (len s)) (byte s i) 0))
+         (n (leading-int s (if (or (= sign 43) (= sign 45)) (+ i 1) i) 0))
+         (v (cond ((= sign 45) (- 0 n)) ((= n 9223372036854775808) (- n 1)) (t n)))
+         (low (mod v 4294967296)))
+    (if (>= low 2147483648) (- low 4294967296) low)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 !io
+  (let* ((args (cdr (sys-argv)))
+         (frames (if (null args) 200 (frame-count (car args))))
+         (s (drive (make-State 0 t "") 0 frames)))
+    (print (cat "{\"impl\":\"alien\",\"frames\":" (str frames) ",\"bumped\":" (str (State-bumped s)) ",\"filter_on\":"
+                (if (State-filter-on s) "1" "0") ",\"visible_hash\":\"" (hex (visible-hash s) 16 "") "\"}"))
+    0))

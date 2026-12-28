@@ -16,12 +16,10 @@
 (extern-c c-challenge "am_reload_challenge" ((auth c-ptr) (nonce-h c-ptr)) -> void)
 (extern-c c-client-mac "am_reload_client_mac"
   ((key c-ptr) (nonce-h c-ptr) (nonce-c c-ptr) (seq u64) (bc c-ptr) (n u32) (mac c-ptr)) -> void)
-(extern-c c-reload "bench_reload"
-  ((app c-ptr) (host c-ptr) (auth c-ptr) (req c-ptr) (n u64) (pe c-ptr) (ns c-ptr) (stage c-ptr)) -> i32)
 (extern-c c-prand "bench_prand" ((out c-ptr) (n i64) (seed i64)) -> i64)
 
-;; Reload session: the engine, its host, the AMBC image and the secrets block, which holds AmReloadAuth, the key at 64,
-;; the host nonce at 96 and the reached stage at 112. `req` receives each request.
+;; Reload session: the engine, its host, the AMBC image and the secrets block, which holds AmReloadAuth, the key at 64
+;; and the host nonce at 96. `req` receives each request.
 (struct Session (ws int) (app int) (host int) (bc int) (bc-len i64) (keys int) (req int))
 
 ;; Abort with the tool name, a context and the engine status.
@@ -31,7 +29,7 @@
 (def- boot ((bc int) (n i64)) -> Session (!io !ffi)
   (let* ((ws (e/ws-new))
          (app (e/app-open bc n nil))
-         (host (e/host-open bc n))
+         (host (e/host-open ws bc n))
          (_ (e/send-viewport! ws app 16384 12288))
          (rc (e/step ws app 4 1))
          (_ (if (fx= rc 2) 0 (fail-rc "boot step" rc)))
@@ -39,7 +37,7 @@
          (_ (if (fx= rc2 0) 0 (fail-rc "boot host apply (1 = host reset)" rc2)))
          (rc3 (e/commit ws app))
          (_ (if (fx= rc3 0) 0 (fail-rc "boot commit" rc3)))
-         (keys (ffi-alloc-buf 128)))
+         (keys (ffi-alloc-buf 112)))
     (c-prand (ffi-ptr-add keys 64) 32 (sys-wall-seconds))
     (c-prand (ffi-ptr-add keys 96) 16 4369)
     (c-auth-init keys (ffi-ptr-add keys 64))
@@ -58,11 +56,9 @@
 ;; Run one signed reload through host apply and commit; returns its nanoseconds.
 (def- trial ((s Session) (seq i64)) -> i64 (!ffi)
   (let* ((ws (Session-ws s))
-         (stage (ffi-ptr-add (Session-keys s) 112))
          (_ (sign-request! s seq))
-         (rc (c-reload (Session-app s) (Session-host s) (Session-keys s) (Session-req s) (fx+ 60 (Session-bc-len s))
-               ws (e/elapsed-slot ws) stage))
-         (at (ffi-read-u32 stage 0)))
+         (rc (e/reload ws (Session-app s) (Session-host s) (Session-keys s) (Session-req s) (fx+ 60 (Session-bc-len s))))
+         (at (e/reload-stage ws)))
     (if (fx= at 3)
       (e/elapsed ws)
       (fail-rc
