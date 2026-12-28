@@ -849,7 +849,7 @@
                        (xav-unit-clob-scaling-test)))))))))))))
 
 ;; Unit checks for 19-lane bit-packed rslots (slots 18, 19, 37, 38, 39, unknown tag overflow, ov-merge)
-;; and standalone `xav-amir-step-inst` call ubnd clearing.
+;; standalone `xav-amir-step-inst` call ubnd clearing, and indirect C calls (xav-xc-ind-unit-ok).
 (def- xav-run-rslots-ubnd-unit-tests ((rt-a list))
   (let* ((a18 (xav-rs-put 0 -160 'alloc))
          (a19 (xav-rs-put 0 -168 'alloc))
@@ -884,6 +884,7 @@
                    (eq (xav-rs-get (xav-rslots-merge a39 f39) -328) t)
                    (eq (xav-rs-get (xav-rslots-merge a39 a39) -328) 'alloc)))
          (values nil "rslots unit failed: slot 18/19/39 'alloc merge mismatch"))
+        ((not (xav-xc-ind-unit-ok)) (values nil "C re-entry unit failed: indirect calls of C pointers and closures not told apart"))
         ((not (and (numberp d0) (numberp n0) (numberp cl0)
                    (eq (xav-rs-get d0 -16) 'adr) (eq (xav-rs-get n0 -16) 'nfx-nil)
                    (eq (xav-rs-get (xav-rslots-merge d0 t0) -16) 'adr)

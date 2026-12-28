@@ -2925,7 +2925,7 @@
                                               (bind (ok-gc msg-gc) (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm sn apfix rpfix clofix)
                                                 (if (not ok-gc)
                                                   (values nil (cat "[" mode " A64-MIR-GC] " msg-gc) (fx+ nf-h nf-l) mf mi)
-                                                  (values t "OK" (fx+ nf-h nf-l) mf mi))))))))))))))))))))))))))))
+                                                  (xav-xc-finish (str mode) nil mir-fns hmod lmod cfgm rt-tbls nil sn (fx+ nf-h nf-l) mf mi))))))))))))))))))))))))))))
 
 ;; Verify a parsed dump file containing either an AArch64 MIR dump or a standard AIR/x86-64 MIR dump.
 (def xav-a64-verify-air-file-rt ((air-path str) (rt-tbls list)) -> (values bool str i64 i64 i64) (!fs-ro !try)

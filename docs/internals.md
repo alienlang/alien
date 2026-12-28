@@ -1918,6 +1918,59 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   [`tests/regress/r16-r94/air_passes_and_f64/r16_air_gcroot_r1_slowpath.aln`](../tests/regress/r16-r94/air_passes_and_f64/r16_air_gcroot_r1_slowpath.aln)
   stored a raw word times a fact-trusted fixnum into a GC slot on both targets, and only the x86-64 check
   rejected it.
+- **`alien-ir-verify` GC roots around C calls that can re-enter Alien** (last section of
+  [`tools/ir_verify/xa_irv_mir_pkvec.aln`](../tools/ir_verify/xa_irv_mir_pkvec.aln)): `call.ext` and `call.ext.ind` may
+  run a callback that collects, while C holds the callee-saved root registers in frames the collector never scans and
+  puts the old values back when it returns. The root registers are `rbx`, `r14` and `r15` on x86-64 and `x19..x22` on
+  AArch64. `r15` holds the thread context instead, and is no root, when every AIR-L function has the direct attribute
+  `tgt-win64` and no other `tgt-*`, or `tc-r15` and not `tgt-win64`. With `--target x86-64-linux` it is always a root.
+  The checks run last, on a dump with MIR that all other checks accept. "Reachable" means from the function's entry.
+  - Checked in a function whose AIR-L has such a call in any block (a C re-entry function):
+    - The metadata gives at least one counted GC slot per root register, and so does the first slot count the prologue
+      writes whose value is known. On AArch64 a value is known only from an immediate `movz`, normally right before the
+      store. A count that is loaded, comes from `mov-rr`, `orr-r`, `add-i` or `movk`, or is never written is not proven.
+    - At every C call and every other call that may collect, some slot the current count covers may hold each root register.
+      This is a union over paths: it is enough that the slot holds the register on one path into a join, or after a `csel`
+      or `cmov` that may have picked it. It does not prove that the register is saved on every path.
+    - After a C call each root register is stale until it gets a value that is not from before the call: a load from a
+      word that was a counted slot during the call, a constant, a call result, a load through a fresh pointer, or a number.
+      Nothing may read a stale root register, and no call, trap, tail jump or return may follow while there is one. Values
+      are followed through GPRs, vector registers and stack words, on every path. A number is a constant, a narrow load, a
+      left shift by 3 or more, a result of C or of a runtime routine that returns a raw word, or arithmetic on numbers. A
+      right shift of a left-shifted address gives the address again.
+    - Reachable MIR calls each C function exactly as often as reachable AIR-L does. A direct or conditional tail jump
+      counts as a call and is refused, as the frame that saves the roots is gone. An indirect call is a call of a C
+      function pointer unless its register holds, on every path, the word at `[r + 4]` of an object (a closure's code
+      word), also after copies and spills. C names are compared without case, because the reader folds AIR symbols.
+    - The C function is not named as a runtime routine that never collects, a trap, a tsan hook or a function of the dump.
+    - With AIR-H in the dump, reachable AIR-L calls each C function at least as often as the AIR-H function of the same
+      name does. If AIR-L lacks that function, but a function it has names it in AIR-H, AIR-L must call the C function
+      somewhere. A C call in AIR-H without any AIR-L is refused.
+  - Checked in every function: at a call that may collect, no stack word outside the counted slots may hold a caller's root
+    register, as a second save, a copy, or a save on one path only. Once the function has taken the address of a catch
+    handler, this holds at every call and trap. A call may collect unless its target is a trap, a runtime routine on the
+    never-collects list, a tsan hook or a function of the dump that never collects. Such a function has no indirect call,
+    no indirect jump but verified jump tables, no catch handler, and no call or jump, direct or conditional, to anything
+    else that may collect.
+  - Not checked:
+    - No complete dump of a program that calls C verifies. Both verifiers still refuse a call of a C symbol, a raw function
+      pointer and the thread-context words of the FFI frame chain. The self-test names a runtime routine as the C function.
+    - A value from before the C call that is used without going through a root register: loaded from an uncounted slot into
+      another register and then dereferenced, passed on or stored in the heap. A copy that goes through heap or
+      thread-context memory counts as fresh, as does an address rebuilt from a number by other arithmetic than one shift
+      each way, or from narrow loads.
+    - An Alien pointer that is no caller's root register, in an uncounted slot across an Alien call that collects.
+    - A root register whose save is missing on some paths to a C call, and a first slot count that is unknown or missing, as
+      described above, where no other check refuses them.
+    - Dumps without MIR, and MIR calls of a C function in a function whose AIR-L makes no re-entrant C call.
+    - `call.ext.raw`, which promises that C does not come back into Alien.
+  - Refused although the code is correct: a root register loaded from an uncounted slot after a C call with an integer that
+    only its AIR type shows to be one (about 1.5% of the functions that call C in the repository's FFI tests and
+    examples), a branch with a C call that the optimizer removed between AIR-H and AIR-L, and a prologue that first writes
+    a smaller slot count and raises it later. On AArch64 also a correct slot count that is not known at a C call, such as 4
+    copied with `mov-rr`, and an uncounted save around a call of a function that never collects but tail-jumps through
+    `rt_tail_guard` to a target it put in `x10` more than 16 instructions earlier: that target counts as one that may collect.
+  - The compiler marks Win64 functions but not Android or `--lib-tc=r15` ones, so a dump of those must add `tc-r15` itself.
 - **`alien-ir-verify --arch aarch64` frame-pointer provenance**: the AArch64 MIR verifier tracks the stack,
   frame, TC and catch-record pointers a function holds in registers (`stk-ptrs`, `tc-ptrs`, `unk-m` and the
   catch masks) and refuses stores through or of them. Closed (R141,

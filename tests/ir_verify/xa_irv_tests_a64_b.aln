@@ -1085,6 +1085,29 @@
                (xav-a64-run-pos-loop (cdr cases) rt-a rt-b (fx+ cnt 1)))))
           (t (xav-a64-run-pos-loop (cdr cases) rt-a rt-b (fx+ cnt 1))))))))
 
+;; Positive case `(name also-b dump)` with a GC slot count of 4 written into each frame that opens with xav-a64t-catch-saves,
+;; whose first four words below the count hold `x19..x22`: a function with a catch handler keeps its root registers in
+;; counted slots. The shared saves leave the count out, which the negative fixtures never reach, to keep their numbering.
+(def- xav-a64t-count-roots ((c list)) -> list
+  (let ((d (nth 2 c)))
+    (if (not (and (pairp d) (fx>= (xav-list-len d) 5) (equal (nth 1 d) "a64-test")))
+      c
+      (list (nth 0 c) (nth 1 c)
+        (append (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d)
+                  (reverse (xav-list-fold (lambda ((acc list) fe) -> list
+                                            (cons (append (list (nth 0 fe) (nth 1 fe) (nth 2 fe) (nth 3 fe) (xav-a64t-count-roots-ins (nth 4 fe) nil))
+                                                    (cdr (cdr (cdr (cdr (cdr fe)))))) acc))
+                             nil (nth 4 d))))
+          (cdr (cdr (cdr (cdr (cdr d))))))))))
+
+;; `xs` with the slot count store before each first save of xav-a64t-catch-saves that follows the frame allocation.
+(def- xav-a64t-count-roots-ins ((xs list) (acc list)) -> list
+  (cond
+    ((null xs) (reverse acc))
+    ((and (equal (car xs) '(stp-off 20 19 29 -3)) (pairp acc) (equal (car acc) '(sub-i 31 31 144)))
+     (xav-a64t-count-roots-ins (cdr xs) (cons (car xs) (cons '(stur-x 16 29 -8) (cons '(movz 16 4 0) acc)))))
+    (t (xav-a64t-count-roots-ins (cdr xs) (cons (car xs) acc)))))
+
 ;; Run all synthetic negative AArch64 fixtures and verify every case fails with its expected substring.
 (def- xav-a64-run-neg-loop ((cases list) (rt-a list) (rt-b list) (cnt i64)) -> (values bool i64 (? str))
   (if (null cases)
@@ -2656,7 +2679,7 @@
                    (xav-a64-pos-r1074-cases) (xav-a64-pos-gfp-guard-cases) (xav-a64-pos-h5-sh-cases)
                    (xav-a64-csp-pos-lsel-ovf-cases) (xav-a64-pos-tc-off-cases) (xav-a64-pos-tag0-pro-cases)
                    (xav-a64-pos-vfmov-cases) (xav-a64-csp-pos-cases) (xav-a64-pos-xc-root-cases)))))
-    (bind (okp np errp) (xav-a64-run-pos-loop poss (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
+    (bind (okp np errp) (xav-a64-run-pos-loop (reverse (xav-list-fold (lambda ((acc list) c) -> list (cons (xav-a64t-count-roots c) acc)) nil poss)) (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
       (if (null okp)
         (vec nil 0 np nil errp)
         (bind (okn nn errn) (xav-a64-run-neg-loop negs (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)

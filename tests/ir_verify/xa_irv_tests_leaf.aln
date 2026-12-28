@@ -2632,12 +2632,13 @@
 (def- xav-a64-otel-dump ((fn str) (insts list)) -> list
   (xav-a64-fixture-dump (v1) (list fn 0 32 t insts)))
 
-;; Helper building an AArch64 OTel 64-byte catch-handler dump with `pre-insts` injected before the handler unwind bracket.
+;; Helper building an AArch64 OTel 64-byte catch-handler dump with `pre-insts` injected before the handler unwind bracket. Its
+;; frame saves `x19..x22` in four counted GC slots, as the compiler does in every function with a catch handler.
 (def- xav-a64-otel-hdl-dump ((fn str) (pre-insts list)) -> list
-  (xav-a64-otel-dump fn
+  (xav-a64-fixture-dump (v1) (list fn 4 32 t
     (append
-      (list (list 'lbl fn) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 144)
-        '(stp-off 19 20 29 -2) '(stp-off 21 22 29 -4) '(stp-off 23 24 29 -6) '(stur-x 25 29 -56)
+      (list (list 'lbl fn) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 144) '(movz 16 4 0)
+        '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4) '(stp-off 23 22 29 -6) '(stp-off 25 24 29 -8)
         '(stp-d-off 9 8 29 -11) '(stp-d-off 11 10 29 -13) '(stp-d-off 13 12 29 -15) '(stp-d-off 15 14 29 -17)
         '(ldr-x 1 28 208) '(cbz 1 ".Lz") '(add-i 2 1 64) '(add-i12 0 28 15) '(add-i 0 0 1952)
         '(cmp-r 2 0) '(bcond "cs" ".Ld") '(b ".Lp")
@@ -2647,16 +2648,16 @@
         '(stp-off 0 16 2 2) '(str-x 2 28 208)
         '(bl "rt_otel_span_enter")
         '(ldr-x 16 28 208) '(ldr-x 17 16 0) '(str-x 17 28 208) '(movz 0 8 0) '(b ".Lx")
-        '(lbl ".Lh") '(ldp-off 19 20 29 -2) '(ldp-off 21 22 29 -4) '(ldp-off 23 24 29 -6) '(ldur-x 25 29 -56)
+        '(lbl ".Lh") '(ldp-off 20 19 29 -3) '(ldp-off 22 21 29 -5) '(ldp-off 24 23 29 -7) '(ldur-x 25 29 -64)
         '(ldp-d-off 9 8 29 -11) '(ldp-d-off 11 10 29 -13) '(ldp-d-off 13 12 29 -15) '(ldp-d-off 15 14 29 -17))
       (append pre-insts
         (xav-a64-fixture-code (stp-pre 0 1 31 -8) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)
           (mov-rr 0 28) (mov-rr 1 9) (bl "rt_otel_catch_unwind")
           (ldp-off 6 7 31 6) (ldp-off 4 5 31 4) (ldp-off 2 3 31 2) (ldp-post 0 1 31 8) (str-x 31 28 224)
-          (lbl ".Lx") (ldp-off 19 20 29 -2) (ldp-off 21 22 29 -4) (ldp-off 23 24 29 -6) (ldur-x 25 29 -56)
+          (lbl ".Lx") (ldp-off 20 19 29 -3) (ldp-off 22 21 29 -5) (ldp-off 24 23 29 -7) (ldur-x 25 29 -64)
           (ldp-d-off 9 8 29 -11) (ldp-d-off 11 10 29 -13) (ldp-d-off 13 12 29 -15) (ldp-d-off 15 14 29 -17)
           (:return)
-          (lbl ".Ld") (bl "rt_err_catch_depth") (brk 0))))))
+          (lbl ".Ld") (bl "rt_err_catch_depth") (brk 0)))))))
 
 ;; Positive AArch64 OTel controls: exact arity-4 (`x4` holds `x29`) and OTel 64-byte catch-enter + handler unwind bracket.
 (def xav-a64-otel-pos-cases () -> list

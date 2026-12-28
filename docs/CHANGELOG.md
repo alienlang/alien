@@ -58,6 +58,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `((i << 3) + 256) >> 3`, which hid the stride from the AVX-512 (`vpmullq`) and AVX2 stripe loops. The compiler now
   proves from the range of the loop limit that the step cannot wrap, and emits `i + 32`. A 16 KiB stripe hash runs about
   1.1x faster than before this fix. Steps that can pass `2^60` keep the exact wrapping form.
+- `alien-ir-verify` checks more of the GC root rules around C calls on x86-64 and AArch64. In a function that calls C it
+  now refuses:
+  - fewer counted GC slots than callee-saved root registers, in the metadata or in a constant count the prologue writes;
+  - MIR that calls a C function more or less often than AIR-L, or AIR-L that drops a call AIR-H makes;
+  - a root register that is read, or that reaches a call, trap or exit, with a value from before the C call, also one that
+    came back through an uncounted stack slot.
+
+  In any function it refuses a caller's root register kept in an uncounted stack slot across a call that may collect, or
+  across any call or trap once the function has a catch handler. Compiler-emitted programs without C calls verify as
+  before; a hand-made dump without C calls may now be refused.
+  [Exact rules and gaps](internals.md#known-issues--open-work).
 - **`alien-ir-verify` accepts the newest builtins:** `fd-fchmod`, `proc-spawn-pgrp` and `proc-kill-pgrp` verify on
   x86-64 and AArch64 when called right after a user function, which was refused as a stale argument register. The
   tracing builtins (`trace-event` and the rest of the 25 `--otel` closures) verify as first-class values. The reference
