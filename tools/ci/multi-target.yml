@@ -23,10 +23,11 @@
 #                             (Stage-0 -> Stage-1 == Stage-2 == Stage-3) + clean `alien`/`alien-run` build,
 #                             publishes the exact-hash docs-fast cache, and uploads `cold-toolchain.sha256`.
 #   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, air-m5a, examples,
-#                             test-hygiene, ci-coverage, `check_pre_push --self-test`, offline installer tests, plus post-push
+#                             test-hygiene, ci-coverage, `check_pre_push --self-test`, offline installer tests, NEON/SDOT,
+#                             side by side via `tools/ci/run_gates.aln`, plus post-push
 #                             `check_pre_push` audit on pushes to `main`), every executable
 #                             `tests/multi_target/**/*_test.aln` in parallel via
-#                             `tools/scripts/run-mt-ci.aln --jobs $(nproc) --no-skip`, and NEON/SDOT.
+#                             `tools/scripts/run-mt-ci.aln --jobs $(nproc) --no-skip`.
 #                             (Trusted-toolchain PR enforcement lives in `tools/ci/pre-push-gate.yml`.)
 #   linux-perf-guard-opt-hot  downloads `linux-x64-build`: Perf Guard v3 quick host-independent size/RSS/LOC/
 #                             Valgrind budgets (`--allow-unbudgeted`) + dual-target `@opt-hot` `--fail-on-opt-fallback` gate.
@@ -582,6 +583,7 @@ jobs:
           name: linux-x64-build
 
       - name: Unpack & validate build directory with strict prerequisite mtime ordering
+        id: unpack
         shell: bash
         run: |
           set -euo pipefail
@@ -608,17 +610,38 @@ jobs:
           done
 
       - name: Core gates
+        shell: bash
         run: |
-          build/alien-test --only 0 --dir src
-          make air-m2-selftest
-          make test-umac-batch-image
-          make test-air-m5a
-          make examples
-          make check-test-hygiene
-          make check-ci-coverage
-          make check-lean-extraction
-          PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
-          build/alien-run --lib-dir lib tools/scripts/release/test_release_install.aln
+          set -euo pipefail
+          export PATH="$PWD/build:$PATH"
+          exec 3>&1
+          build/alien-run --lib-dir lib tools/ci/run_gates.aln --self-test
+          # NEON and the policy self-test take most of the time. One extraction worker leaves room for the other gates.
+          export JOBS=1
+          # NAME@SECS: each gate has its own limit. NEON has 1,500 s because its Valgrind part alone may take 1,200 s, and the policy
+          # self-test can have as much beside it at no cost. The runner refuses limits that could take more than the budget, which
+          # leaves 1,100 s of the job for setup and the later steps.
+          build/alien-run --lib-dir lib tools/ci/run_gates.aln --jobs 4 --budget 1600 \
+            'pre-push-self-test@1500: build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test' \
+            'neon-sdot@1500: QEMU_CPU=max build/alien-run --lib-dir lib tests/ml/m13_aarch64_neon_metal_test.aln | tee m13-linux.txt; grep -F "[PASS] qemu-aarch64 live execution" m13-linux.txt; grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt; echo "$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" > m13-linux.ok' \
+            'lean-extraction@600: make check-lean-extraction' \
+            'phase-0@300: build/alien-test --only 0 --dir src' \
+            'air-m2-selftest@300: make air-m2-selftest' \
+            'examples@300: make examples' \
+            'test-hygiene@120: make check-test-hygiene' \
+            'ci-coverage@120: make check-ci-coverage' \
+            'release-install@300: build/alien-run --lib-dir lib tools/scripts/release/test_release_install.aln'
+
+      # A plain line, because the coverage check reads `make test-*` targets only there. It takes a few seconds.
+      - name: AIR-M5A parity tests
+        if: ${{ success() || (!cancelled() && steps.unpack.outcome == 'success') }}
+        run: timeout -k 5 300 make test-air-m5a
+
+      # Also a plain line, for the same reason. The time limit is a key, because the coverage check takes no `timeout` in front.
+      - name: UMAC batch image tests
+        if: ${{ success() || (!cancelled() && steps.unpack.outcome == 'success') }}
+        timeout-minutes: 5
+        run: make test-umac-batch-image
 
       - name: Pure-Alien pre-push policy audit (push to main)
         if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
@@ -646,18 +669,34 @@ jobs:
             "$TRUSTED_DIR/tools/scripts/check_pre_push.aln" \
             --base "$BEFORE_SHA" --head "$HEAD_SHA" --trusted-ref "$BEFORE_SHA" --require-ff
 
+      - name: Multi-target helpers (swarm self-test, fuzz oracle)
+        if: ${{ success() || (!cancelled() && steps.unpack.outcome == 'success') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/build:$PATH"
+          exec 3>&1
+          build/alien-run --lib-dir lib tools/ci/run_gates.aln --jobs 2 --budget 130 \
+            'mt-swarm-self-test@120: build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest' \
+            'fuzz-oracle@120: build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 40'
+
       - name: Multi-target suites (all executable tests/multi_target/**/*_test.aln in parallel + Linux test-mt tools)
+        if: ${{ success() || (!cancelled() && steps.unpack.outcome == 'success') }}
         run: |
           set -eu
           export PATH="$PWD/build:$PATH"
-          timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest
-          timeout 120 build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 40
           build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln -- --jobs "$(nproc)" --no-skip
 
       - name: NEON/SDOT Linux cross-compile and parity harness
+        if: ${{ success() || (!cancelled() && steps.unpack.outcome == 'success') }}
+        shell: bash
         run: |
-          set -o pipefail
-          build/alien-run --lib-dir lib tests/ml/m13_aarch64_neon_metal_test.aln | tee m13-linux.txt
+          set -euo pipefail
+          # The harness is the gate neon-sdot of the core gates. It writes m13-linux.ok last, with the id of this run and attempt.
+          if [ "$(cat m13-linux.ok 2>/dev/null)" != "$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" ]; then
+            echo "FAIL: the gate neon-sdot did not pass in this run; its output is in the step Core gates" >&2
+            exit 1
+          fi
           grep -F '[PASS] qemu-aarch64 live execution' m13-linux.txt
           grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt
 
