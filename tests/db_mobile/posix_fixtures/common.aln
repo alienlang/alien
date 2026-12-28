@@ -61,12 +61,12 @@
     (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (m (s-mutate (at bv (fxmod (fx/ x 8) (len bv))) x1)))
       (if (fx= (fxmod (fx/ x2 8) 3) 0) (s-mutate m x2) m)))
 
-  ;; Output capacity k as (C literal, Alien proxy) for a name of nl bytes: 0 the exact name + NUL fit, 1 one byte
+  ;; Output capacity k as (exact 64-bit value, model proxy) for a name of nl bytes: 0 the exact name + NUL fit, 1 one byte
   ;; short, then the real 160-byte C buffer, the 320-byte bridge buffer, the 16 / 15 floor edges, 0, -1, and extremes.
   (def z-cap ((k i64) (nl i64)) -> (vec any)
     (cond
-      ((fx= k 0) (vec (str (fx+ nl 1)) (fx+ nl 1)))
-      ((fx= k 1) (vec (str nl) nl))
-      (t (at (vec (vec "160" 160) (vec "320" 320) (vec "16" 16) (vec "15" 15) (vec "0" 0) (vec "-1" -1)
-                  (vec "INT64_MIN" -1000000000) (vec "INT64_MAX" 1000000000))
+      ((fx= k 0) (vec (fx+ nl 1) (fx+ nl 1)))
+      ((fx= k 1) (vec nl nl))
+      (t (at (vec (vec 160 160) (vec 320 320) (vec 16 16) (vec 15 15) (vec 0 0) (vec -1 -1)
+                  (vec -9223372036854775808 -1000000000) (vec 9223372036854775807 1000000000))
              (fx- k 2))))))

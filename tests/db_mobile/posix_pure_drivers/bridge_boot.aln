@@ -1,0 +1,113 @@
+;;; Boot id, intent marker and boot intake checks (W12S, W12Z and W13C).
+;;; Expectations come from the real GC predicates. The overlapping-buffer rows run first in each group, so a
+;;; leaf that reads its input after writing over it fails there rather than passing on separate buffers.
+
+(module posix_pure_drivers.bridge_boot
+  (export run-s run-z run-q)
+  (import posix_pure_drivers.driver_support :as d)
+  (import posix_fixtures.boot_intent :as bi)
+  (import posix_fixtures.intent_name :as im)
+  (import posix_fixtures.boot_take :as bt)
+
+  ;; Every boot id against the GC predicate.
+  (def- run-boot ((st int) (xs (list (vec any))) (i i64)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (s (d/bytes (at c 0))))
+        (d/eq st "w12s boot_ok" i (d/boot-ok s (at c 1)) (at c 2))
+        (d/free s)
+        (run-boot st (cdr xs) (fx+ i 1)))))
+
+  ;; Every marker against the GC active-marker predicate.
+  (def- run-int ((st int) (xs (list (vec any))) (i i64)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (nm (d/bytes (at c 0))) (b (d/bytes (at c 2))))
+        (d/eq st "w12s intent_active" i (d/intent-active nm (at c 1) b (at c 3)) (at c 4))
+        (d/free-all (list nm b))
+        (run-int st (cdr xs) (fx+ i 1)))))
+
+  ;; Boot ids, then markers.
+  (def run-s ((st int)) -> i64 (!io !ffi)
+    (run-boot st (bi/s-boot-cases) 0)
+    (run-int st (bi/s-int-cases) 0))
+
+  ;; Overlapping rows for either name leaf. The whole 512-byte buffer must hold the placed input plus exactly
+  ;; the name and its NUL at the output, or stay untouched. take picks boot intake over marker naming.
+  (def- run-overlap ((st int) (xs (list (vec any))) (i i64) (take bool) (v int) (w int)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (in (d/bytes (at c 0))) (out (+ v 192)) (src (+ out (at c 2))))
+        (d/fill-a5 v 512)
+        (d/copy src in (at c 1))
+        (d/copy w v 512)
+        (let ((got (if take (d/boot-take out (at c 3) src (at c 1)) (d/intent-name out (at c 3) src (at c 1)))))
+          (d/eq st (if take "w13c overlap boot_take" "w12z overlap intent_name") i got (at c 4))
+          (if (not (null (at c 5)))
+            (let ((wn (d/bytes (at c 5)))) (d/copy (+ w 192) wn (fx+ (at c 4) 1)) (d/free wn))
+            0)
+          (d/eq st (if take "w13c overlap boot_take bytes" "w12z overlap intent_name bytes") i (d/same v w 512) 1)
+          (d/free in)
+          (run-overlap st (cdr xs) (fx+ i 1) take v w)))))
+
+  ;; Every marker name case with byte-exact output in a separate 320-byte buffer.
+  (def- run-name ((st int) (xs (list (vec any))) (i i64) (out int) (exp int)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (b (d/bytes (at c 0))))
+        (d/fill-a5 out 320)
+        (d/fill-a5 exp 320)
+        (let ((got (d/intent-name (if (fx= (at c 3) 1) 0 out) (at c 2) b (at c 1))))
+          (d/eq st "w12z intent_name" i got (at c 4))
+          (if (not (null (at c 5)))
+            (let ((wn (d/bytes (at c 5)))) (d/copy exp wn (fx+ (at c 4) 1)) (d/free wn))
+            0)
+          (d/eq st "w12z intent_name bytes" i (d/same out exp 320) 1)
+          (d/free b)
+          (run-name st (cdr xs) (fx+ i 1) out exp)))))
+
+  ;; Marker naming: overlaps first, then the table.
+  (def run-z ((st int)) -> i64 (!io !ffi)
+    (let ((v (d/buf 512)) (w (d/buf 512)) (out (d/buf 320)) (exp (d/buf 320)))
+      (run-overlap st (im/z-overlap-cases) 0 nil v w)
+      (run-name st (im/z-cases) 0 out exp)
+      (d/free-all (list v w out exp))))
+
+  ;; The retired boot intake tail: the old trim leaf over its 136-byte buffer, then boot_ok, the capacity
+  ;; check and the copy, in that order.
+  (def- ref-take ((out int) (cap int) (raw int) (rl i64)) -> i64 (!io !ffi)
+    (let ((buf (d/buf 136)))
+      (d/copy buf raw rl)
+      (let ((tlen (d/legacy-boot-op buf 136 0 0 0 rl)))
+        (if (or (fx<= tlen 0) (fx= (d/boot-ok buf tlen) 0) (> (fx+ tlen 1) cap))
+          (progn (d/free buf) -1)
+          (progn (d/copy out buf (fx+ tlen 1)) (d/free buf) tlen)))))
+
+  ;; Every intake case, plus the retired composition where its 136-byte read buffer could hold the raw input.
+  (def- run-take ((st int) (xs (list (vec any))) (i i64) (out int) (exp int) (leg int)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (raw (d/bytes (at c 0))))
+        (d/fill-a5 out 320)
+        (d/fill-a5 exp 320)
+        (let ((got (d/boot-take (if (fx= (at c 3) 1) 0 out) (at c 2) raw (at c 1))))
+          (d/eq st "w13c boot_take" i got (at c 4))
+          (if (not (null (at c 5)))
+            (let ((wn (d/bytes (at c 5)))) (d/copy exp wn (fx+ (at c 4) 1)) (d/free wn))
+            0)
+          (d/eq st "w13c boot_take bytes" i (d/same out exp 320) 1)
+          (if (and (fx= (at c 3) 0) (not (null (at c 0))) (fx>= (at c 1) 0) (fx<= (at c 1) 135)
+                   (>= (at c 2) 0) (<= (at c 2) 320))
+            (progn (d/fill-a5 leg 320)
+                   (d/eq st "w13c boot_take legacy" i got (ref-take leg (at c 2) raw (at c 1)))
+                   (d/eq st "w13c boot_take legacy bytes" i (d/same out leg 320) 1))
+            0)
+          (d/free raw)
+          (run-take st (cdr xs) (fx+ i 1) out exp leg)))))
+
+  ;; Boot intake: overlaps first, then the table.
+  (def run-q ((st int)) -> i64 (!io !ffi)
+    (let ((v (d/buf 512)) (w (d/buf 512)) (out (d/buf 320)) (exp (d/buf 320)) (leg (d/buf 320)))
+      (run-overlap st (bt/q-overlap-cases) 0 t v w)
+      (run-take st (bt/q-cases) 0 out exp leg)
+      (d/free-all (list v w out exp leg)))))

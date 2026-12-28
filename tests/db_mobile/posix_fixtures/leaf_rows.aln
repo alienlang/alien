@@ -1,0 +1,222 @@
+;;; Wave 12F cases for the pure POSIX leaf driver.
+;;; Every expectation comes from an Alien model or the retired GC validators, exactly as the generated C
+;;; tables did. The driver runs these cases in process, and the adapter whitebox still takes the name class
+;;; cases as a C table from here, so one generator feeds both and they can't drift.
+
+(module posix_fixtures.leaf_rows
+  (export w-ndp-cases w-pin-cases w-row-cases w-cls-cases w-cls-table)
+  (import db_mobile.store :as st)
+  (import db_mobile.segment :as sg)
+
+  ;; DB_U60_MAX (2^60 - 1), the largest canonical engine sequence number.
+  (def- w-u60 () -> i64 1152921504606846975)
+
+  ;; One step of a 31-bit LCG so every generated table is deterministic.
+  (def- w-lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+  ;; Concatenate xs in order through a single strbuf (O(total bytes)).
+  (def- w-join ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (w-join (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; C literal for a generated name (the alphabets exclude quote and backslash), or NULL for nil.
+  (def- w-cstr ((s (? str))) -> str (if (null s) "NULL" (cat "\"" s "\"")))
+
+  ;; Byte length of a generated name (0 for nil).
+  (def- w-len ((s (? str))) -> i64 (if (null s) 0 (len s)))
+
+  ;; Operand domain for name_dir_plan: (exact 64-bit value, model proxy); the proxies preserve every range comparison.
+  (def- w-ndp-vals () -> (vec any)
+    (vec (vec -2 -2) (vec -1 -1) (vec 0 0) (vec 1 1) (vec 2 2) (vec 3 3) (vec 4 4) (vec 5 5)
+         (vec -9223372036854775808 -99) (vec 9223372036854775807 99)))
+
+  ;; Pre-W12F store_open_locked_name_dir model: 1 open, 2 mkdir + open, 0 done, else a negative AdmStatus.
+  (def- w-ndp-model ((m i64) (s i64) (k i64)) -> i64
+    (cond
+      ((or (fx< m 0) (fx> m 2) (fx< k 0) (fx< s 0) (fx> s 1)) -1)
+      ((fx= s 1) (cond ((or (fx= m 0) (fx> k 1)) -1) ((fx= k 1) -7) ((fx= m 1) -4) (t -6)))
+      ((fx= m 0) (if (fx= k 0) 1 -1))
+      ((fx= k 0) 1)
+      ((fx= k 1) (if (fx= m 1) -4 -6))
+      ((fx= k 2) (if (fx= m 1) 2 0))
+      ((fx= k 3) -7)
+      (t -1)))
+
+  ;; True iff (m, s, k) is a cell the pre-W12F C branches could reach (compared against the C legacy oracle).
+  (def- w-ndp-dom ((m i64) (s i64) (k i64)) -> bool
+    (or (and (fx= m 0) (fx= s 0) (fx= k 0))
+        (and (or (fx= m 1) (fx= m 2)) (fx= s 0) (fx>= k 0) (fx<= k 3))
+        (and (or (fx= m 1) (fx= m 2)) (fx= s 1) (fx>= k 0) (fx<= k 1))))
+
+  ;; All 1,000 (mode, step, k) cells as cases #(mode step k want in-domain).
+  (def- w-ndp-loop ((i i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (fx>= i 1000)
+      acc
+      (let* ((vs (w-ndp-vals))
+             (a (at vs (fx/ i 100)))
+             (b (at vs (fxmod (fx/ i 10) 10)))
+             (c (at vs (fxmod i 10)))
+             (m (at a 1)) (s (at b 1)) (k (at c 1)))
+        (w-ndp-loop (fx+ i 1)
+                    (cons (vec (at a 0) (at b 0) (at c 0) (w-ndp-model m s k) (if (w-ndp-dom m s k) 1 0)) acc)))))
+
+  ;; Names for the pinned-fd table: manifests, canonical/non-canonical/oversized logs, other engine names, nil.
+  (def- w-pin-names () -> (vec any)
+    (vec "manifest.0" "manifest.1" "manifest.2" "manifest00" "manifest.10" "log-5.adml" "log-6.adml" "log-05.adml"
+         "log-1.adml" "log-1152921504606846975.adml" "log-1152921504606846976.adml" "log-18446744073709551615.adml"
+         "log-5.admlx" "log-5.adm" "seg-5-0.adms" "genesis.adms" "" "log-.adml" "LOG-5.adml" nil))
+
+  ;; Active-log sequences: (exact value, model proxy, legacy-comparable); proxies <= 0 stand for 0 / negative / > U60.
+  (def- w-pin-seqs () -> (vec any)
+    (vec (vec 0 0 t) (vec -1 -1 nil) (vec 5 5 t) (vec 6 6 t) (vec 1 1 t) (vec 1152921504606846975 (w-u60) t)
+         (vec 1152921504606846976 -2 nil) (vec -9223372036854775808 -3 nil)))
+
+  ;; W12F pinned routing model (the canonical log check is the retired GC segment validator).
+  (def- w-pin-model ((nm (? str)) (m0 i64) (m1 i64) (lfd i64) (lseq i64)) -> i64
+    (cond
+      ((null nm) -1)
+      ((equal nm "manifest.0") (if (fx>= m0 0) m0 -1))
+      ((equal nm "manifest.1") (if (fx>= m1 0) m1 -1))
+      ((or (fx< lfd 0) (fx<= lseq 0)) -1)
+      ((sg/log-filename-valid-p lseq nm) lfd)
+      (t -1)))
+
+  ;; All 1,920 pinned cases (20 names x m0 {-1,3} x m1 {-1,4} x lfd {-1,0,7} x 8 seqs) as cases #(s n m0 m1 lfd lseq want cmp).
+  (def- w-pin-loop ((i i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (fx>= i 1920)
+      acc
+      (let* ((nm (at (w-pin-names) (fxmod i 20)))
+             (r (fx/ i 20))
+             (m0 (if (fx= (fxmod r 2) 0) -1 3))
+             (m1 (if (fx= (fxmod (fx/ r 2) 2) 0) -1 4))
+             (lfd (at (vec -1 0 7) (fxmod (fx/ r 4) 3)))
+             (sq (at (w-pin-seqs) (fx/ r 12)))
+             (cmp (and (not (null nm)) (at sq 2))))
+        (w-pin-loop (fx+ i 1)
+                    (cons (vec nm (w-len nm) m0 m1 lfd (at sq 0) (w-pin-model nm m0 m1 lfd (at sq 1)) (if cmp 1 0))
+                          acc)))))
+
+  ;; rows_copy operand domains: (exact 64-bit value, model proxy); INT64 extremes use far-out-of-range proxies.
+  (def- w-row-dl () -> (vec any)
+    (vec (vec 0 0) (vec 63 63) (vec 64 64) (vec 127 127) (vec 128 128) (vec 2048 2048) (vec 4096 4096)
+         (vec 8192 8192) (vec -1 -1) (vec -9223372036854775808 -1099511627776) (vec 9223372036854775807 1099511627776)))
+
+  ;; Source lengths (<= the 4 KiB driver backing) plus negatives.
+  (def- w-row-sl () -> (vec any)
+    (vec (vec 2048 2048) (vec 0 0) (vec 64 64) (vec 2047 2047) (vec 1 1) (vec -1 -1)
+         (vec -9223372036854775808 -1099511627776)))
+
+  ;; Row counts around the 32-row engine cache and the INT64 extremes.
+  (def- w-row-cnt () -> (vec any)
+    (vec (vec 0 0) (vec 1 1) (vec 2 2) (vec 31 31) (vec 32 32) (vec 33 33) (vec 64 64) (vec -1 -1)
+         (vec 9223372036854775807 1099511627776) (vec -9223372036854775808 -1099511627776)))
+
+  ;; Strides: the 64-byte engine row, small/large legal strides, and illegal ones.
+  (def- w-row-stride () -> (vec any)
+    (vec (vec 64 64) (vec 1 1) (vec 0 0) (vec -1 -1) (vec 32 32) (vec 2048 2048) (vec 4096 4096)
+         (vec -9223372036854775808 -1099511627776)))
+
+  ;; W12F rows_copy model: cnt, -3 when dst holds fewer rows, -2 on NULL/negative/oversized arguments.
+  (def- w-row-model ((dl i64) (sl i64) (cnt i64) (stride i64) (dnull bool) (snull bool)) -> i64
+    (cond
+      ((or snull (fx< dl 0) (fx< sl 0) (and dnull (not (fx= dl 0)))) -2)
+      ((or (fx< stride 1) (fx< cnt 0) (fx> cnt (fx/ sl stride))) -2)
+      ((fx> cnt (fx/ dl stride)) -3)
+      (t cnt)))
+
+  ;; One rows_copy case #(dl sl cnt stride dnull snull want cmp). The legacy oracle applies to the real
+  ;; engine-cache shape (64-byte rows, 32-row source).
+  (def- w-row-line ((dl (vec any)) (sl (vec any)) (cn (vec any)) (sd (vec any)) (dnull bool) (snull bool)) -> (vec any)
+    (let ((cmp (and (fx= (at sd 1) 64) (fx= (at sl 1) 2048) (not dnull) (not snull) (fx>= (at dl 1) 0)
+                    (fx>= (at cn 1) 0) (fx<= (at cn 1) 32))))
+      (vec (at dl 0) (at sl 0) (at cn 0) (at sd 0) (if dnull 1 0) (if snull 1 0)
+           (w-row-model (at dl 1) (at sl 1) (at cn 1) (at sd 1) dnull snull) (if cmp 1 0))))
+
+  ;; 3,000 LCG-drawn rows_copy cases (1 in 8 with a NULL dst or src).
+  (def- w-row-loop ((i i64) (x i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (fx>= i 3000)
+      acc
+      (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (x3 (w-lcg x2)) (x4 (w-lcg x3)) (x5 (w-lcg x4)))
+        (w-row-loop (fx+ i 1) x5
+                    (cons (w-row-line (at (w-row-dl) (fxmod (fx/ x1 8) 11)) (at (w-row-sl) (fxmod (fx/ x2 8) 7))
+                                      (at (w-row-cnt) (fxmod (fx/ x3 8) 10)) (at (w-row-stride) (fxmod (fx/ x4 8) 8))
+                                      (fx= (fxmod (fx/ x5 8) 8) 0) (fx= (fxmod (fx/ x5 64) 8) 1))
+                          acc)))))
+
+  ;; Fixed rows_copy boundary cases: capacity and source-row edges at exactly one row beyond.
+  (def- w-row-fixed () -> (list (vec any))
+    (list (w-row-line (vec 63 63) (vec 2048 2048) (vec 1 1) (vec 64 64) nil nil)
+          (w-row-line (vec 4096 4096) (vec 2047 2047) (vec 32 32) (vec 64 64) nil nil)
+          (w-row-line (vec 64 64) (vec 0 0) (vec 1 1) (vec 64 64) nil nil)
+          (w-row-line (vec 2048 2048) (vec 2048 2048) (vec 32 32) (vec 64 64) nil nil)
+          (w-row-line (vec 0 0) (vec 2048 2048) (vec 0 0) (vec 64 64) t nil)
+          (w-row-line (vec 0 0) (vec 2048 2048) (vec 1 1) (vec 64 64) t nil)))
+
+  ;; Retired GC answer for a name: 1 edition dir, 2 S4-created engine file, 3 later engine file, 0 anything else.
+  (def- w-cls-model ((nm (? str))) -> i64
+    (cond
+      ((null nm) 0)
+      ((st/edition-dir-valid-p nm) 1)
+      ((not (and (fx<= (len nm) 32) (st/engine-file-name-p nm))) 0)
+      ((or (equal nm "manifest.0") (equal nm "manifest.1") (equal nm "genesis.adms") (equal nm "log-1.adml")) 2)
+      (t 3)))
+
+  ;; Valid and boundary name templates the name-class fuzz mutates.
+  (def- w-cls-templates () -> (vec any)
+    (vec "ed-0123456789abcdef" "ed-fedcba9876543210" "log-42.adml" "log-1.adml" "log-1152921504606846975.adml"
+         "seg-7-0.adms" "seg-12-34.adms" "seg-1-1152921504606846975.adms" "manifest.0" "manifest.1" "genesis.adms"
+         "log-1152921504606846976.adml" "seg-1152921504606846976-0.adms" "seg-01-0.adms" "seg-1-00.adms" "log-01.adml"
+         "seg-1152921504606846975-123.adms" "seg-1152921504606846975-1234.adms" "ed-0123456789abcdeg"
+         "ed-0123456789ABCDEF"))
+
+  ;; Mutate template t by LCG state x: keep, replace, delete, insert, or truncate one position.
+  (def- w-mutate ((t0 str) (x i64)) -> str
+    (let* ((n (len t0)) (al "ed-0123456789abcfgls.mnitxL") (op (fxmod (fx/ x 8) 6))
+           (p (fxmod (fx/ x 64) (fx+ n 1))) (q (fx/ x 4096)) (j (fxmod q (len al))) (ch (sub al j (fx+ j 1))))
+      (cond
+        ((or (fx= op 0) (fx= n 0)) t0)
+        ((and (fx= op 1) (fx< p n)) (cat (sub t0 0 p) ch (sub t0 (fx+ p 1) n)))
+        ((and (fx= op 2) (fx< p n)) (cat (sub t0 0 p) (sub t0 (fx+ p 1) n)))
+        ((fx= op 3) (cat (sub t0 0 p) ch (sub t0 p n)))
+        ((fx= op 4) (sub t0 0 p))
+        (t (cat t0 ch)))))
+
+  ;; One name class case #(s n want) for name nm.
+  (def- w-cls-line ((nm (? str))) -> (vec any) (vec nm (w-len nm) (w-cls-model nm)))
+
+  ;; 6,000 LCG-mutated names (single and double mutations) plus every template and a NULL row.
+  (def- w-cls-loop ((i i64) (x i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (fx>= i 6000)
+      acc
+      (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (x3 (w-lcg x2))
+             (tp (at (w-cls-templates) (fxmod (fx/ x1 8) 20)))
+             (m1 (w-mutate tp x2))
+             (nm (if (fx= (fxmod (fx/ x3 8) 3) 0) (w-mutate m1 x3) m1)))
+        (w-cls-loop (fx+ i 1) x3 (cons (w-cls-line nm) acc)))))
+
+  ;; Template rows (unmutated) followed by the NULL row.
+  (def- w-cls-fixed ((i i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (fx>= i 20)
+      (reverse (cons (w-cls-line nil) acc))
+      (w-cls-fixed (fx+ i 1) (cons (w-cls-line (at (w-cls-templates) i)) acc))))
+
+  ;; Every case list, in driver and mutant-gate order.
+  (def w-ndp-cases () -> (list (vec any)) (reverse (w-ndp-loop 0 nil)))
+  (def w-pin-cases () -> (list (vec any)) (reverse (w-pin-loop 0 nil)))
+  (def w-row-cases () -> (list (vec any)) (append (w-row-fixed) (reverse (w-row-loop 0 777 nil))))
+  (def w-cls-cases () -> (list (vec any)) (append (w-cls-fixed 0 nil) (reverse (w-cls-loop 0 12345 nil))))
+
+  ;; The name class cases as a C table for the adapter whitebox, which still shares a translation unit with
+  ;; the static adapter functions and so can't link the pure driver.
+  (def w-cls-table () -> str
+    (w-join (append (list "typedef struct WCls { const char *s; int64_t n, want; } WCls;\n"
+                          "static const WCls k_cls[] = {\n")
+                    (append (w-cls-c (w-cls-cases) nil) (list "};\n")))
+            (strbuf-new 262144)))
+
+  ;; Name class cases as C initializer lines. The alphabets exclude quote and backslash, so no escaping is needed.
+  (def- w-cls-c ((xs (list (vec any))) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((c (car xs)))
+        (w-cls-c (cdr xs) (cons (cat "  { " (w-cstr (at c 0)) ", " (str (at c 1)) ", " (str (at c 2)) " },\n") acc)))))
+)

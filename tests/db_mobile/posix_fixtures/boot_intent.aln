@@ -4,19 +4,14 @@
   (import str :as s)
   (import db_mobile.store :as st)
   (import posix_fixtures.common :as fixture)
-  (export s-tables s-bridge s-wb)
+  (export s-tables s-boot-cases s-int-cases s-wb)
 
-  ;; One SBoot row { s, n, want } for byte string b (NULL when nil) with length n.
-  (def- s-boot-line ((b (? str)) (n i64)) -> str
-    (let ((want
-            (cond
-              ((or (null b) (fx< n 0)) 0)
-              ((st/boot-id-valid-p b) 1)
-              (t 0))))
-      (cat "  { " (fixture/s-cstr b) ", " (str n) ", " (str want) " },\n")))
+  ;; One boot case #(s n want) for byte string b (null when nil) with length n.
+  (def- s-boot-line ((b (? str)) (n i64)) -> (vec any)
+    (vec b n (cond ((or (null b) (fx< n 0)) 0) ((st/boot-id-valid-p b) 1) (t 0))))
 
   ;; boot_ok rows: every template, every single byte 0..255, 4,000 LCG draws, then NULL and negative-length rows.
-  (def- s-boot-rows ((bv (vec any)) (i i64) (x i64) (acc (list str))) -> (list str)
+  (def- s-boot-rows ((bv (vec any)) (i i64) (x i64) (acc (list (vec any)))) -> (list (vec any))
     (cond
       ((fx< i (len bv)) (s-boot-rows bv (fx+ i 1) x (cons (s-boot-line (at bv i) (len (at bv i))) acc)))
       ((fx< i (fx+ (len bv) 256))
@@ -40,13 +35,12 @@
       ((and (not (null b)) (fx< bl 0)) (if (st/intent-failed-active-p nm t "") 1 0))
       (t (if (st/intent-failed-active-p nm (not (null b)) (if (null b) "" b)) 1 0))))
 
-  ;; One SInt row { nm, nl, b, bl, want }.
-  (def- s-int-line ((nm (? str)) (b (? str)) (bl i64)) -> str
-    (cat "  { " (fixture/s-cstr nm) ", " (str (if (null nm) 0 (len nm))) ", " (fixture/s-cstr b) ", " (str bl) ", "
-         (str (s-int-want nm b bl)) " },\n"))
+  ;; One marker case #(nm nl b bl want).
+  (def- s-int-line ((nm (? str)) (b (? str)) (bl i64)) -> (vec any)
+    (vec nm (if (null nm) 0 (len nm)) b bl (s-int-want nm b bl)))
 
   ;; 8,000 LCG marker rows: prefix + drawn suffix against a drawn boot, the suffix itself (1 in 3), or NULL (1 in 8).
-  (def- s-int-loop ((bv (vec any)) (i i64) (x i64) (acc (list str))) -> (list str)
+  (def- s-int-loop ((bv (vec any)) (i i64) (x i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 8000)
       acc
       (let* ((x1 (fixture/w-lcg x)) (x2 (fixture/w-lcg x1)) (x3 (fixture/w-lcg x2)) (x4 (fixture/w-lcg x3))
@@ -57,7 +51,7 @@
 
   ;; Fixed marker rows: bare and short prefixes, the unknown sentinels, equal / different / invalid boots, 128/129
   ;; byte suffixes, NULL name, NULL boot, and a negative boot length.
-  (def- s-int-fixed () -> (list str)
+  (def- s-int-fixed () -> (list (vec any))
     (let ((p ".intent-failed-") (l128 (s/repeat "q" 128)) (l129 (s/repeat "q" 129)))
       (list (s-int-line p "bootA" 5) (s-int-line p nil 0) (s-int-line ".intent-failed" "bootA" 5)
             (s-int-line "" "bootA" 5) (s-int-line nil "bootA" 5) (s-int-line nil nil 0)
@@ -70,30 +64,39 @@
             (s-int-line (cat p l129) l129 129) (s-int-line (cat p "bo/t") "bootA" 5)
             (s-int-line "x.intent-failed-bootA" "bootA" 5) (s-int-line (cat p "BOOTA") "bootA" 5))))
 
-  ;; Both Wave 12S tables as C source (shared by the bridge and the whitebox GC FFI check).
-  (def s-tables () -> str
-    (let ((bv (fixture/s-boots)))
-      (cat "typedef struct SBoot { const char *s; int64_t n, want; } SBoot;\n"
-           (fixture/w-join (cons "static const SBoot k_sboot[] = {\n" (append (s-boot-rows bv 0 9001 nil) (list "};\n")))
-                   (strbuf-new 262144))
-           "typedef struct SInt { const char *nm; int64_t nl; const char *b; int64_t bl, want; } SInt;\n"
-           (fixture/w-join (cons "static const SInt k_sint[] = {\n"
-                         (append (s-int-fixed) (append (reverse (s-int-loop bv 0 4711 nil)) (list "};\n"))))
-                   (strbuf-new 1048576)))))
+  ;; Every boot case, in the order the driver runs them and the mutant gate names them.
+  (def s-boot-cases () -> (list (vec any)) (s-boot-rows (fixture/s-boots) 0 9001 nil))
 
-  ;; W12S C bridge: both tables against the zero-GC leaves (run after the W12F and W12L tables).
-  (def s-bridge () -> str
-    (cat "static int s_run(void) {\n"
-         "  for (int64_t i = 0; i < W_N(k_sboot); i++) {\n"
-         "    const SBoot *c = &k_sboot[i];\n"
-         "    W_EQ(\"w12s boot_ok\", i, adm_sp_s_boot_ok((const uint8_t *)c->s, c->n), c->want);\n"
-         "  }\n"
-         "  for (int64_t i = 0; i < W_N(k_sint); i++) {\n"
-         "    const SInt *c = &k_sint[i];\n"
-         "    int64_t got = adm_sp_s_intent_active((const uint8_t *)c->nm, c->nl, (const uint8_t *)c->b, c->bl);\n"
-         "    W_EQ(\"w12s intent_active\", i, got, c->want);\n"
-         "  }\n"
-         "  return 0;\n}\n"))
+  ;; Every marker case: the fixed rows first, then the drawn ones.
+  (def s-int-cases () -> (list (vec any))
+    (append (s-int-fixed) (reverse (s-int-loop (fixture/s-boots) 0 4711 nil))))
+
+  ;; The same cases as C tables for the adapter whitebox, which still calls static functions inside
+  ;; adm_store_posix.c and so can't run in the pure driver yet. One generator feeds both, so they can't drift.
+  (def s-tables () -> str
+    (cat "typedef struct SBoot { const char *s; int64_t n, want; } SBoot;\n"
+         (fixture/w-join (cons "static const SBoot k_sboot[] = {\n" (append (s-boot-c (s-boot-cases) nil) (list "};\n")))
+                 (strbuf-new 262144))
+         "typedef struct SInt { const char *nm; int64_t nl; const char *b; int64_t bl, want; } SInt;\n"
+         (fixture/w-join (cons "static const SInt k_sint[] = {\n" (append (s-int-c (s-int-cases) nil) (list "};\n")))
+                 (strbuf-new 1048576))))
+
+  ;; Boot cases as C initializer lines.
+  (def- s-boot-c ((xs (list (vec any))) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((c (car xs)))
+        (s-boot-c (cdr xs) (cons (cat "  { " (fixture/s-cstr (at c 0)) ", " (str (at c 1)) ", " (str (at c 2)) " },\n") acc)))))
+
+  ;; Marker cases as C initializer lines.
+  (def- s-int-c ((xs (list (vec any))) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((c (car xs)))
+        (s-int-c (cdr xs)
+                 (cons (cat "  { " (fixture/s-cstr (at c 0)) ", " (str (at c 1)) ", " (fixture/s-cstr (at c 2)) ", "
+                            (str (at c 3)) ", " (str (at c 4)) " },\n")
+                       acc)))))
 
   ;; W12S whitebox part 1: every NUL-free table row against the retired GC host-codec adm_boot_id_valid /
   ;; adm_intent_failed_active FFI (with comparison floors so the check can never pass vacuously).

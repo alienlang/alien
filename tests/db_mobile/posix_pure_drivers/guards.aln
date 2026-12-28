@@ -1,0 +1,203 @@
+;;; Guard-page checks for the hosted bridge.
+;;; Every borrowed name, source and boot slice ends flush against a page without access, and outputs land
+;;; flush against one too. A leaf that reads or writes one byte past its slice faults here even though the
+;;; leaf object itself isn't sanitizer-instrumented, which is why these checks can't move to plain buffers.
+
+(module posix_pure_drivers.guards
+  (export extra-tests)
+  (import posix_pure_drivers.driver_support :as d)
+  (import posix_pure_drivers.bridge_verdict :as bv)
+  (import posix_pure_drivers.bridge_stat :as bs)
+  (import host.posix_leaf_s_state :as state)
+
+  ;; Put s flush against the end of a guard mapping and return where it starts.
+  (def- flush ((g (vec any)) (s str)) -> int (!io !ffi)
+    (let* ((p0 (d/bytes s)) (p (- (+ (at g 0) (at g 1)) (len s))))
+      (d/copy p p0 (len s))
+      (d/free p0)
+      p))
+
+  ;; Report a guard mismatch when got isn't want, counting one guard check. Guards don't count as checks, as
+  ;; the C bridge had it, so the guard counter pins them separately.
+  (def- want ((st int) (leaf str) (k i64) (got i64) (w i64)) -> i64 (!io !ffi)
+    (if (fx= got w) (d/ginc st) (d/bad leaf k got w)))
+
+  ;; Names for the class and pinned checks, then a row copy whose source ends at the page.
+  (def- guard-names ((st int) (m (vec any)) (k i64)) -> i64 (!io !ffi)
+    (let ((nm (vec "log-5.adml" "seg-1-0.adms" "ed-0123456789abcdef" "manifest.1")))
+      (if (fx>= k 4)
+        (let* ((dst (d/buf 128))
+               (got (d/rows-copy dst 128 (- (+ (at m 0) (at m 1)) 128) 128 2 64)))
+          (d/free dst)
+          (if (fx= got 2) (d/ginc st) (d/bad "w12f guard rows_copy" 0 -2 2)))
+        (let* ((s (at nm k)) (p (flush m s)) (n (len s)))
+          (if (not (fx= (d/name-class p n) (at (vec 3 3 1 2) k))) (d/bad "w12f guard name_class" k -2 (at (vec 3 3 1 2) k)) (d/ginc st))
+          (if (not (fx= (d/pinned-fd p n 3 4 9 5) (at (vec 9 -1 -1 4) k)))
+            (d/bad "w12f guard pinned_fd" k -2 (at (vec 9 -1 -1 4) k))
+            (d/ginc st))
+          (guard-names st m (fx+ k 1))))))
+
+  ;; A 300-byte component ends flush against the page while the path claims 4096 more bytes. The walk must
+  ;; stop after 256 component bytes, and after 2 when the output holds 2, leaving the output untouched. An
+  ;; unbounded scan faults, and the typed Alien-S handler turns that fault into the exact mismatch.
+  (def- guard-overscan ((st int) (m (vec any)) (o (vec any))) -> i64 (!io !ffi)
+    (let* ((rel (- (+ (at m 0) (at m 1)) 300)) (cb (- (+ (at o 0) (at o 1)) 512)))
+      (d/fill rel 120 300)
+      (ffi-write-u8 cb 0 165)
+      (let* ((prev (d/signal-segv st "[MISMATCH] posix_leaf_s w12l guard comp_next overscan case 0 got -2 want -1\n"))
+             (g1 (d/comp-next cb 512 rel 4396 0))
+             (g1-ok (if (fx= g1 -1) (d/ginc st) (d/bad "w12l guard comp_next overscan" 0 g1 -1)))
+             (g2 (d/comp-next cb 2 (- (+ (at m 0) (at m 1)) 2) 4096 0)))
+        (d/restore-signal prev)
+        (if (and (fx= g2 -1) (fx= (ffi-read-u8 cb 0) 165)) (d/ginc st) (d/bad "w12l guard comp_next overscan" 1 g2 -1)))))
+
+  ;; The errno table and the component slices at page ends.
+  (def- guard-l ((st int) (m (vec any)) (o (vec any)) (ts (list int)) (k i64)) -> i64 (!io !ffi)
+    (let ((gs (vec (vec 15 2 0) (vec 9 11 -5) (vec 18 29 -6) (vec 19 5 -16))) (tb (- (+ (at m 0) (at m 1)) 68)))
+      (cond
+        ((fx= k 0) (d/copy tb (car ts) 68) (guard-l st m o ts 1))
+        ((fx<= k 4)
+         (let ((g (at gs (fx- k 1))))
+           (want st "w12l guard errno_status" (fx- k 1) (d/errno-status (at g 0) (at g 1) tb 68) (at g 2))
+           (guard-l st m o ts (fx+ k 1))))
+        (t (let* ((rel (flush m "/ab//")) (cb (- (+ (at o 0) (at o 1)) 3)) (got (d/comp-next cb 3 rel 5 0)))
+             (if (and (fx= got 5) (fx= (ffi-read-u8 cb 0) 97) (fx= (ffi-read-u8 cb 1) 98) (fx= (ffi-read-u8 cb 2) 0))
+               (d/ginc st)
+               (d/bad "w12l guard comp_next" 0 got 5))
+             (let ((g2 (d/comp-next cb 2 rel 5 0)))
+               (if (and (fx= g2 -1) (fx= (ffi-read-u8 cb 0) 97)) (d/ginc st) (d/bad "w12l guard comp_next" 1 g2 -1)))
+             (want st "w12l guard comp_next" 2 (d/comp-next cb 3 rel 5 5) 0)
+             (guard-overscan st m o))))))
+
+  ;; Boot ids at a page end. The reserved-name probe loads well past the start, so a short id matters here.
+  (def- guard-s ((st int) (m (vec any)) (o (vec any)) (k i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx< k 4)
+       (let* ((s (at (vec "unknown" "UNKNOWN" "a" "bootA:1") k)))
+         (want st "w12s guard boot_ok" k (d/boot-ok (flush m s) (len s)) (at (vec 0 0 1 1) k))
+         (guard-s st m o (fx+ k 1))))
+      ((fx< k 8)
+       (let* ((b (flush o "bootA"))
+              (s (at (vec ".intent-failed-" ".intent-failed-bootA" ".intent-failed-bootB" ".intent-failed") (fx- k 4))))
+         (want st "w12s guard intent_active" (fx- k 4) (d/intent-active (flush m s) (len s) b 5)
+               (at (vec 1 1 0 0) (fx- k 4)))
+         (guard-s st m o (fx+ k 1))))
+      (t 0)))
+
+  ;; Each marker name lands flush against a page end at exact capacity, from a boot id flush against another.
+  ;; One byte less capacity must be rejected with the buffer untouched.
+  (def- guard-z ((st int) (m (vec any)) (o (vec any)) (k i64)) -> i64 (!io !ffi)
+    (if (fx>= k 4)
+      0
+      (let* ((bt (at (vec "bootA" "x" "6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b" nil) k))
+             (bl (if (null bt) 0 (len bt))) (b (if (null bt) 0 (flush m bt)))
+             (n (fx+ 15 (if (null bt) 7 bl))) (out (- (+ (at o 0) (at o 1)) (fx+ n 1)))
+             (got (d/intent-name out (fx+ n 1) b bl))
+             (tail (if (null bt) (d/bytes "unknown") b))
+             (bad (or (not (fx= got n)) (not (fx= (ffi-read-u8 out n) 0))
+                      (fx= (d/same (+ out 15) tail (fx- n 15)) 0))))
+        (if (null bt) (d/free tail) 0)
+        (if bad (d/bad "w12z guard intent_name" k got n) (d/ginc st))
+        (let ((g2 (d/intent-name (+ out 1) n b bl)))
+          (if (and (fx= g2 -1) (fx= (ffi-read-u8 out 1) 105) (fx= (ffi-read-u8 out n) 0))
+            (progn (d/ginc st) (guard-z st m o (fx+ k 1)))
+            (d/bad "w12z guard intent_name short" k g2 -1))))))
+
+  ;; Each raw boot read ends flush against a page, and the boot id plus NUL lands flush against another.
+  (def- guard-q ((st int) (m (vec any)) (o (vec any)) (k i64)) -> i64 (!io !ffi)
+    (if (fx>= k 3)
+      0
+      (let* ((s (at (vec "bootA\n" "x" "6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b\r\n") k)) (raw (flush m s))
+             (n (at (vec 5 1 36) k)) (out (- (+ (at o 0) (at o 1)) (fx+ n 1)))
+             (got (d/boot-take out (fx+ n 1) raw (len s))))
+        (if (and (fx= got n) (fx= (ffi-read-u8 out n) 0) (fx= (d/same out raw n) 1))
+          (d/ginc st)
+          (d/bad "w13c guard boot_take" k got n))
+        (let* ((g2 (d/boot-take (+ out 1) n raw (len s)))
+               (kept (and (fx= (ffi-read-u8 out n) 0) (fx= (d/same out raw n) 1))))
+          (if (and (fx= g2 -1) kept) (progn (d/ginc st) (guard-q st m o (fx+ k 1))) (d/bad "w13c guard boot_take short" k g2 -1))))))
+
+  ;; A verdict row flush against the page, and a 943-byte one refused untouched.
+  (def- guard-h ((st int) (m (vec any))) -> i64 (!io !ffi)
+    (let* ((c (- (+ (at m 0) (at m 1)) 944)))
+      (bv/verdict-row c (vec 0 1 1 1 4096 1 1 1 4096 0 0 0 0 2 37 1 0))
+      (let ((got (d/ed-verdict c 944 2 37 1 0)))
+        (if (and (fx= got 3) (fx= (ffi-read-u8 c 856) 1)) (d/ginc st) (d/bad "w13h guard ed_verdict" 0 got 3)))
+      (let ((c2 (- (+ (at m 0) (at m 1)) 943)))
+        (d/fill c2 0 943)
+        (let ((got (d/ed-verdict c2 943 2 37 1 0)))
+          (if (and (fx= got 2) (fx= (ffi-read-u8 c2 856) 0)) (d/ginc st) (d/bad "w13h guard ed_verdict short" 0 got 2))))))
+
+  ;; The manifest rows and ledger table at a page end, a dot name that must be skipped without reading past
+  ;; it, and retirement in both directions. The retirement calls count as checks, as they did in C.
+  (def- guard-n ((st int) (m (vec any))) -> i64 (!io !ffi)
+    (let* ((top (+ (at m 0) (at m 1))) (r (- top 80)) (good (d/words (vec 29 65536 1 7 5 29 65536 1 7 6))))
+      (d/copy r good 80)
+      (d/free good)
+      (want st "w13s guard man_plan" 0 (d/man-plan r 80) 15)
+      (let ((t (- top 640)))
+        (d/fill t 0 640)
+        (ffi-write-u8 t 624 9)
+        (let ((got (d/log-step t 640 15 3 0 0)))
+          (if (and (= got 9) (fx= (ffi-read-u8 t 632) 9)) (d/ginc st) (d/bad "w13s guard log_step" 0 got 9))))
+      (let ((nr (d/buf 256)) (dots (- top 2)))
+        (ffi-write-u8 dots 0 46)
+        (ffi-write-u8 dots 1 46)
+        (want st "w13s guard row_push" 0 (d/row-push nr 256 1 64 dots 2) 1)
+        (want st "w13s guard row_push" 1 (d/row-push nr 256 2 64 (+ dots 1) 1) 2)
+        (d/free nr))
+      (d/fill (- top 64) 9 64)
+      (d/eq st "w14f guard" 0 (d/retire (- top 64) 64 (at m 0) 128) 128)
+      (d/copy (at m 0) (- top 64) 64)
+      (d/eq st "w14f guard" 1 (d/retire (at m 0) 64 (- top 128) 128) 128)
+      (d/eq st "w14f guard" 2 (d/retire (at m 0) 64 (- top 127) 127) -1)))
+
+  ;; Every handle case flush against the end of its own larger mapping.
+  (def- guard-handles ((st int) (end int) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i (len (state/handle-case-rows)))
+      0
+      (let ((bytes (if (> (at (nth i (state/handle-case-rows)) 0) 4736) 4744 4736)))
+        (bs/handle-case-at st (- end bytes) bytes i)
+        (guard-handles st end (fx+ i 1)))))
+
+  ;; Borrowed fault strings and handle rows at page ends. A mapping failure keeps the C bridge's exit codes.
+  (def- guard-state ((st int) (m (vec any)) (o (vec any))) -> i64 (!io !ffi)
+    (let* ((p (- (+ (at m 0) (at m 1)) 6)) (q (- (+ (at o 0) (at o 1)) 5)) (count (- (+ (at o 0) (at o 1)) 16)))
+      (let ((s (d/bytes "aaaba"))) (d/copy p s 6) (d/free s))
+      (let ((s (d/bytes "aaba"))) (d/copy q s 5) (d/free s))
+      (ffi-write-i32 count 0 0)
+      (d/eq st "fault guard match" 0 (d/fault count p q 13) 13)
+      (ffi-write-u8 p 4 120)
+      (d/eq st "fault guard miss" 0 (d/fault count p q 13) 0)
+      (d/eq st "fault guard null" 0 (d/fault 0 (+ (at m 0) (at m 1)) (+ (at o 0) (at o 1)) 0) 0)
+      (let ((g (d/map-pages 4744)))
+        (if (= (at g 0) 0)
+          121
+          (let* ((end (+ (at g 0) (at g 1)))
+                 (_ (guard-handles st end 0))
+                 (g1 (d/handle-state (- end 1) 1 0))
+                 (_g1 (d/ginc st))
+                 (rc (if (fx= g1 -1)
+                       (let* ((g2 (d/handle-state end 0 0)) (_g2 (d/ginc st)))
+                         (if (fx= g2 -1) 0 123))
+                       122)))
+            (d/guard-free g)
+            rc)))))
+
+  ;; Two independent guard mappings, then every guard in the C bridge's order. A failed mapping exits 120
+  ;; rather than quietly skipping the checks that catch over-reads.
+  (def extra-tests ((st int) (ts (list int))) -> i64 (!io !ffi)
+    (let* ((m (d/guard-map)) (o (if (= (at m 0) 0) (vec 0 0 0) (d/guard-map))))
+      (if (or (= (at m 0) 0) (= (at o 0) 0))
+        (progn (d/guard-free o) (d/guard-free m) 120)
+        (let ((rc (progn (guard-names st m 0)
+                         (guard-l st m o ts 0)
+                         (guard-s st m o 0)
+                         (guard-z st m o 0)
+                         (guard-q st m o 0)
+                         (guard-h st m)
+                         (guard-n st m)
+                         (guard-state st m o))))
+          (d/guard-free o)
+          (d/guard-free m)
+          rc)))))

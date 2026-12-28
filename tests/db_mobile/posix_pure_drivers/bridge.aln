@@ -1,0 +1,54 @@
+;;; Pure Alien bridge driver for the POSIX store leaves.
+;;; posix_leaf_s_test.aln compiles this to an object and links it with the leaf under test and the two retired
+;;; oracle leaves. The mutant gate relinks the same object against each mutated leaf, so the run order and the
+;;; first mismatch line are part of the contract. Argument --freestanding skips the libc guard pages and the
+;;; strstr oracle, as the freestanding AArch64 build always did; --aarch64 only picks system call numbers for
+;;; the fault handler on a hosted AArch64 host.
+
+(import posix_pure_drivers.driver_support :as d)
+(import posix_pure_drivers.bridge_w :as w)
+(import posix_pure_drivers.bridge_l :as l)
+(import posix_pure_drivers.bridge_boot :as boot)
+(import posix_pure_drivers.bridge_verdict :as verdict)
+(import posix_pure_drivers.bridge_plans :as plans)
+(import posix_pure_drivers.bridge_stat :as stat)
+(import posix_pure_drivers.guards :as guards)
+
+;; Every group in the order the C bridge ran them, then the guard pages on the hosted build.
+(def- run-all ((st int)) -> i64 (!io !ffi)
+  (let ((ts (l/errno-tables)))
+    (w/run-w st)
+    (l/run-l st ts)
+    (boot/run-s st)
+    (boot/run-z st)
+    (boot/run-q st)
+    (verdict/run-h st)
+    (verdict/run-n st)
+    (plans/run-f st)
+    (plans/run-io st)
+    (plans/run-pick st)
+    (plans/run-path st)
+    (plans/run-scan st)
+    (stat/run-vec-stat st)
+    (stat/run-reg-stat st)
+    (stat/run-state st)
+    (let ((rc (if (d/hosted-p st) (guards/extra-tests st ts) 0)))
+      (d/free-all ts)
+      rc)))
+
+;; True when the arguments hold flag.
+(def- arg-p ((xs (list str)) (flag str)) -> bool
+  (and (not (null xs)) (or (equal (car xs) flag) (arg-p (cdr xs) flag))))
+
+;; A mismatch stops the run through catch-return with status 3 and no pass line, which is what the mutant
+;; gate requires. Anything else nonzero is a guard or allocation failure and keeps its own code.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (sys-argv)) (st (d/new-state (not (arg-p args "--freestanding")) (arg-p args "--aarch64")))
+         (rc (catch-return (run-all st))))
+    (cond
+      ((= rc 3) 3)
+      ((not (= rc 0)) rc)
+      (t (print (cat "[PASS] posix_leaf_s w12f+w12l+w12s+w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k+w16r+w16x ("
+                     (str (d/checks st)) " checks, " (str (d/guard-checks st)) " guards vs Alien-generated expectations + pre-W12F/W12L oracles + GC store.aln)"))
+         (d/free st)
+         0))))

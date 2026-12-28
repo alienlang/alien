@@ -2,12 +2,12 @@
 
 (module posix_fixtures_b.h
   (import posix_leaf_s_fixtures :as pf)
-  (export h-tables h-bridge h-guard h-wb)
+  (export h-cases h-wb)
 
   ;; ---------------------------------------------------------------------------
-  ;; Wave 13H: the edition evidence + verdict table (each expectation from an Alien model of the retired
-  ;; adm_s_store_policy mode 0 evidence, unreadable fold, and adm_s_ed_classify_state ladder), its bridge (also against
-  ;; the real retired leaves) and guard page, the adm_store_posix.c whitebox for the reworked adapter paths (each
+  ;; Wave 13H: the edition evidence and verdict cases (each expectation from an Alien model of the retired
+  ;; adm_s_store_policy mode 0 evidence, unreadable fold, and adm_s_ed_classify_state ladder) for the pure
+  ;; driver, plus the adm_store_posix.c whitebox for the reworked adapter paths (each
   ;; against a verbatim copy of the retired C where one exists).
   ;; ---------------------------------------------------------------------------
 
@@ -33,10 +33,9 @@
              (t 6))
            ev)))
 
-  ;; One HRow { v[17], want, wev } C initializer line for row r.
-  (def- h-line ((r (vec any))) -> str
-    (let ((w (h-model r)))
-      (cat "  { { " (pf/w-join (pf/l-csv r 0 nil) (strbuf-new 256)) " }, " (str (at w 0)) ", " (str (at w 1)) " },\n")))
+  ;; One verdict case #(v want wev) for the 17-value row r.
+  (def- h-line ((r (vec any))) -> (vec any)
+    (let ((w (h-model r))) (vec r (at w 0) (at w 1))))
 
   ;; Row with unreadable bits f, markers hc / hs, record variant k (0 agree, 1 mode, 2 class, 3 heap differs),
   ;; evidence ev, slot facts sl = (s0v g0 s1v), log facts lg = (lk lsz scan), and unr.
@@ -45,7 +44,7 @@
          (at sl 2) (at lg 0) (at lg 1) (at lg 2) unr))
 
   ;; Marker / record / unreadable block: 7 flag masks x 4 marker pairs x 4 record variants x evidence x unr (448).
-  (def- h-state-rows ((i i64) (acc (list str))) -> (list str)
+  (def- h-state-rows ((i i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 448)
       acc
       (let ((f (at (vec 0 1 2 4 8 16 31) (fx/ i 64))) (m (fxmod (fx/ i 16) 4)) (k (fxmod (fx/ i 4) 4)))
@@ -61,7 +60,7 @@
   (def- h-sizes () -> (vec any) (vec 0 36 37 99 100 101 -3 1099511627776))
 
   ;; Evidence block: 6 slot facts x lk -1..4 x 8 sizes x scan x 4 marker pairs x evidence (4,608 rows).
-  (def- h-ev-rows ((i i64) (acc (list str))) -> (list str)
+  (def- h-ev-rows ((i i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 4608)
       acc
       (let* ((lg (vec (fx- (fxmod (fx/ i 6) 6) 1) (at (h-sizes) (fxmod (fx/ i 36) 8)) (fxmod (fx/ i 288) 2)))
@@ -77,7 +76,7 @@
   (def- h-word ((x i64)) -> i64 (at (vec 0 4096 -1 1099511627776 -1152921504606846975 2) (fxmod x 6)))
 
   ;; 6,000 LCG rows over every field (flag masks mostly clear, marker and slot bytes 0..2, lk -2..5).
-  (def- h-rand-rows ((i i64) (x i64) (acc (list str))) -> (list str)
+  (def- h-rand-rows ((i i64) (x i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 6000)
       acc
       (let* ((a (pf/w-lcg x)) (b (pf/w-lcg a)) (c (pf/w-lcg b)) (d (pf/w-lcg c))
@@ -89,99 +88,9 @@
                      (fxmod (fx/ c 1536) 2) (if (fx= (fxmod d 8) 0) 1 0))))
         (h-rand-rows (fx+ i 1) d (cons (h-line r) acc)))))
 
-  ;; The Wave 13H verdict table as C source.
-  (def h-tables () -> str
-    (cat "typedef struct HRow { int64_t v[17]; int64_t want, wev; } HRow;\n"
-         (pf/w-join (cons "static const HRow k_hrow[] = {\n"
-                       (append (reverse (h-state-rows 0 nil))
-                               (append (reverse (h-ev-rows 0 nil)) (reverse (cons "};\n" (h-rand-rows 0 1313 nil))))))
-                 (strbuf-new 2097152))))
-
-  ;; Compare verdicts and evidence with the retired leaves, allowing only the evidence byte to change.
-  ;; Also exercise NULL, short and negative-length rows.
-  (def h-bridge () -> str
-    (cat "static uint8_t g_hc[944], g_hx[944];\n"
-         "/* Little-endian u64 store (the AdmEdClass words the verdict loads). */\n"
-         "static void h_put64(uint8_t *p, int64_t v) {\n"
-         "  for (int i = 0; i < 8; i++) p[i] = (uint8_t)((uint64_t)v >> (8 * i));\n"
-         "}\n"
-         "/* The 944-byte AdmEdClass row of v over 0xA5 noise (v[0] bits: unreadable flags at 22, 284, 569,\n"
-         "   858, 889). */\n"
-         "static void h_row(uint8_t *c, const int64_t *v) {\n"
-         "  static const int64_t fo[5] = { 22, 284, 569, 858, 889 };\n"
-         "  w_fill(c, 944);\n"
-         "  for (int k = 0; k < 5; k++) c[fo[k]] = (uint8_t)((v[0] >> k) & 1);\n"
-         "  c[283] = (uint8_t)v[1];\n"
-         "  c[288] = (uint8_t)v[2];\n"
-         "  c[289] = (uint8_t)v[3];\n"
-         "  h_put64(c + 296, v[4]);\n"
-         "  c[568] = (uint8_t)v[5];\n"
-         "  c[576] = (uint8_t)v[6];\n"
-         "  c[577] = (uint8_t)v[7];\n"
-         "  h_put64(c + 584, v[8]);\n"
-         "  c[856] = (uint8_t)v[9];\n"
-         "  c[857] = (uint8_t)v[10];\n"
-         "  h_put64(c + 864, v[11]);\n"
-         "  c[888] = (uint8_t)v[12];\n"
-         "}\n"
-         "/* Retired classify tail: adm_s_store_policy mode 0 evidence, unreadable fold,\n"
-         "   adm_s_ed_classify_state. */\n"
-         "static int64_t h_ref(const int64_t *v, int64_t *ev_out) {\n"
-         "  int64_t lk = v[13];\n"
-         "  int64_t hl1 = (lk == 1 || lk == 2) ? 1 : 0;\n"
-         "  int64_t sz = (hl1 != 0 && v[14] > 0) ? v[14] : 0;\n"
-         "  int64_t ev[7] = { v[12], v[10], v[11], hl1, (lk == 2) ? 1 : 0, sz, v[15] };\n"
-         "  int64_t em = adm_s_store_policy(0, ev, NULL);\n"
-         "  int64_t evd = ((em & 1) != 0) ? 1 : v[9];\n"
-         "  int64_t unr = (v[0] != 0 || v[16] != 0 || (em & 2) != 0 || lk == 3) ? 1 : 0;\n"
-         "  int64_t cv[10] = { unr, v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], evd };\n"
-         "  *ev_out = evd;\n"
-         "  return adm_s_ed_classify_state(cv);\n"
-         "}\n"
-         "/* NULL, short, and negative-length rows read as UNREADABLE_META with the row untouched. */\n"
-         "static int h_bad_rows(void) {\n"
-         "  static const int64_t zr[17] = { 0 };\n"
-         "  h_row(g_hc, zr);\n"
-         "  w_copy(g_hx, g_hc, 944);\n"
-         "  W_EQ(\"w13h ed_verdict null\", 0, adm_sp_s_ed_verdict(NULL, 944, 0, 0, 0, 0), 2);\n"
-         "  W_EQ(\"w13h ed_verdict short\", 0, adm_sp_s_ed_verdict(g_hc, 943, 2, 37, 1, 0), 2);\n"
-         "  W_EQ(\"w13h ed_verdict short\", 1, adm_sp_s_ed_verdict(g_hc, -1, 0, 0, 0, 0), 2);\n"
-         "  W_EQ(\"w13h ed_verdict short bytes\", 0, w_same(g_hc, g_hx, 944), 1);\n"
-         "  W_EQ(\"w13h ed_verdict full\", 0, adm_sp_s_ed_verdict(g_hc, 944, 0, 0, 1, 0), 6);\n"
-         "  return 0;\n"
-         "}\n"
-         "static int h_run(void) {\n"
-         "  for (int64_t i = 0; i < W_N(k_hrow); i++) {\n"
-         "    const HRow *c = &k_hrow[i];\n"
-         "    h_row(g_hc, c->v);\n"
-         "    w_copy(g_hx, g_hc, 944);\n"
-         "    g_hx[856] = (uint8_t)c->wev;\n"
-         "    int64_t got = adm_sp_s_ed_verdict(g_hc, 944, c->v[13], c->v[14], c->v[15], c->v[16]);\n"
-         "    W_EQ(\"w13h ed_verdict\", i, got, c->want);\n"
-         "    W_EQ(\"w13h ed_verdict bytes\", i, w_same(g_hc, g_hx, 944), 1);\n"
-         "    if (c->v[13] >= 0 && c->v[13] <= 3) {\n"
-         "      int64_t lev = -1;\n"
-         "      W_EQ(\"w13h ed_verdict legacy\", i, got, h_ref(c->v, &lev));\n"
-         "      W_EQ(\"w13h ed_verdict legacy ev\", i, (int64_t)g_hc[856], lev);\n"
-         "    }\n"
-         "  }\n"
-         "  return h_bad_rows();\n"
-         "}\n"))
-
-  ;; W13H hosted guard: a row ends flush against a PROT_NONE page, and a 943-byte one is refused untouched.
-  (def h-guard () -> str
-    (cat "static int h_guard(uint8_t *m, size_t pg) {\n"
-         "  static const int64_t v[17] = { 0, 1, 1, 1, 4096, 1, 1, 1, 4096, 0, 0, 0, 0, 2, 37, 1, 0 };\n"
-         "  uint8_t *c = m + pg - 944u;\n"
-         "  h_row(c, v);\n"
-         "  int64_t got = adm_sp_s_ed_verdict(c, 944, 2, 37, 1, 0);\n"
-         "  if (got != 3 || c[856] != 1) return w_bad(\"w13h guard ed_verdict\", 0, got, 3);\n"
-         "  c = m + pg - 943u;\n"
-         "  for (int i = 0; i < 943; i++) c[i] = 0;\n"
-         "  got = adm_sp_s_ed_verdict(c, 943, 2, 37, 1, 0);\n"
-         "  if (got != 2 || c[856] != 0) return w_bad(\"w13h guard ed_verdict short\", 0, got, 2);\n"
-         "  return 0;\n"
-         "}\n"))
+  ;; Every verdict case: the marker block, the evidence block, then the drawn rows.
+  (def h-cases () -> (list (vec any))
+    (append (reverse (h-state-rows 0 nil)) (append (reverse (h-ev-rows 0 nil)) (reverse (h-rand-rows 0 1313 nil)))))
 
   ;; W13H whitebox part 1a: verbatim copies of the retired evidence-of-use check and classify tail.
   (def- h-wb-legacy () -> str
@@ -640,10 +549,4 @@
          "  if (rc == 0) rc = wb_w13h_open(st);\n"
          "  return rc;\n"
          "}\n"))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Wave 13S: the manifest open plan, listing row append, and log ledger step tables (every expectation from an Alien
-  ;; model), their bridge (also against the retired adm_s_ed_fast_slot_plan / adm_s_store_policy mode 5 and
-  ;; adm_s_store_log_update vectors), guard pages and the adm_store_posix.c whitebox for the reworked adapter paths.
-  ;; ---------------------------------------------------------------------------
 )

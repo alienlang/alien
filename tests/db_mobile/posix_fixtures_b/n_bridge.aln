@@ -1,8 +1,8 @@
-;;; POSIX fixtures B n bridge.
+;;; Wave 13S manifest plan, row append and ledger cases for the pure POSIX leaf driver.
 
 (module posix_fixtures_b.n_bridge
   (import posix_leaf_s_fixtures :as pf)
-  (export n-tables n-bridge n-guard)
+  (export n-man-cases n-row-cases n-log-cases)
 
   ;; True iff bit b (a power of two) of fl is set.
   (def- n-bit ((fl i64) (b i64)) -> bool (not (fx= (fxand fl b) 0)))
@@ -29,12 +29,11 @@
                   (if (and o1 (or (not o0) newer)) 2 0))
              (fx+ (if (n-pins r 0) 4 0) (if (n-pins r 5) 8 0))))))
 
-  ;; One NMan { r[10], want } C initializer line for row r.
-  (def- n-man-line ((r (vec any))) -> str
-    (cat "  { { " (pf/w-join (pf/l-csv r 0 nil) (strbuf-new 128)) " }, " (str (n-man-model r)) " },\n"))
+  ;; One manifest plan case #(r want) for the 10-value row r.
+  (def- n-man-line ((r (vec any))) -> (vec any) (vec r (n-man-model r)))
 
   ;; Flag block: all 32 x 32 fl pairs over two good (64 KiB, single-linked) manifests, manifest.1 one nanosecond newer.
-  (def- n-man-flags ((i i64) (acc (list str))) -> (list str)
+  (def- n-man-flags ((i i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 1024)
       acc
       (n-man-flags (fx+ i 1) (cons (n-man-line (vec (fx/ i 32) 65536 1 7 5 (fxmod i 32) 65536 1 7 6)) acc))))
@@ -44,7 +43,7 @@
     (if (fx= (fxmod x 8) 0) (fxmod (fx/ x 8) 32) (at (vec 0 2 1 9 13 25 29 29) (fxmod (fx/ x 8) 8))))
 
   ;; 6,000 LCG rows over both slots' flags, sizes, link counts, and mtimes.
-  (def- n-man-rand ((i i64) (x i64) (acc (list str))) -> (list str)
+  (def- n-man-rand ((i i64) (x i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 6000)
       acc
       (let* ((a (pf/w-lcg x)) (b (pf/w-lcg a)) (c (pf/w-lcg b)) (sz (vec 65536 65536 65536 65535 65537 0 -1))
@@ -74,17 +73,15 @@
       ((fx>= (len nm) sd) -4)
       (t (fx+ cnt 1))))
 
-  ;; All 1,440 row append cases (12 names x cnt -1..3 x 4 strides x 6 table lengths) as C NRow lines.
-  (def- n-row-loop ((i i64) (acc (list str))) -> (list str)
+  ;; All 1,440 row append cases #(nm n cnt sd rl want): 12 names x cnt -1..3 x 4 strides x 6 table lengths.
+  (def- n-row-loop ((i i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 1440)
       acc
       (let* ((nm (at (n-names) (fxmod i 12))) (cnt (fx- (fxmod (fx/ i 12) 5) 1))
              (sd (at (vec 1 2 20 64) (fxmod (fx/ i 60) 4)))
              (rl (at (vec 0 19 40 64 128 160) (fx/ i 240))))
         (n-row-loop (fx+ i 1)
-                    (cons (cat "  { " (if (null nm) "NULL" (cat "\"" nm "\"")) ", " (str (if (null nm) 1 (len nm))) ", "
-                               (str cnt) ", " (str sd) ", " (str rl) ", " (str (n-row-model nm cnt sd rl)) " },\n")
-                          acc)))))
+                    (cons (vec nm (if (null nm) 1 (len nm)) cnt sd rl (n-row-model nm cnt sd rl)) acc)))))
 
   ;; Unsigned 64-bit a > b over the signed table values.
   (def- n-ugt ((a i64) (b i64)) -> bool
@@ -100,8 +97,8 @@
       ((fx= op 0) (vec e e a f))
       (t (vec (fx+ e flen) (fx+ e flen) (if (n-ugt lsn a) lsn a) f))))
 
-  ;; 4,000 LCG ledger step rows as C NLog { v[7], want, end, app, fl } lines.
-  (def- n-log-loop ((i i64) (x i64) (acc (list str))) -> (list str)
+  ;; 4,000 LCG ledger step cases #(v want end app fl).
+  (def- n-log-loop ((i i64) (x i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 4000)
       acc
       (let* ((a (pf/w-lcg x)) (b (pf/w-lcg a)) (big 288230376151711744)
@@ -112,383 +109,18 @@
              (f (at (vec 0 5 -1) (fxmod (fx/ b 2048) 3)))
              (w (n-log-model idx op flen lsn e ap f)))
         (n-log-loop (fx+ i 1) b
-                    (cons (cat "  { { " (pf/w-join (pf/l-csv (vec idx op flen lsn e ap f) 0 nil) (strbuf-new 128))
-                               " }, "
-                               (pf/w-join (pf/l-csv w 0 nil) (strbuf-new 128)) " },\n")
-                          acc)))))
+                    (cons (vec (vec idx op flen lsn e ap f) (at w 0) (at w 1) (at w 2) (at w 3)) acc)))))
 
-  ;; The three Wave 13S tables as C source.
-  (def n-tables () -> str
-    (cat "typedef struct NMan { int64_t r[10], want; } NMan;\n"
-         (pf/w-join (cons "static const NMan k_nman[] = {\n"
-                          (append (reverse (n-man-flags 0 nil)) (reverse (n-man-rand 0 4242 nil))))
-                    (strbuf-new 1048576))
-         (n-man-line (vec 29 65536 1 7 5 33 65536 1 7 6))
-         (n-man-line (vec 29 65536 1 7 5 -1 65536 1 7 6))
-         (n-man-line (vec 17 65536 1 7 5 2 0 0 0 0))
-         (n-man-line (vec 21 65536 1 7 5 2 0 0 0 0))
-         (n-man-line (vec 33 65536 1 7 5 29 65536 1 7 6))
-         "};\n"
-         "typedef struct NRow { const char *nm; int64_t n, cnt, sd, rl, want; } NRow;\n"
-         (pf/w-join (cons "static const NRow k_nrow[] = {\n" (reverse (cons "};\n" (n-row-loop 0 nil))))
-                    (strbuf-new 262144))
-         "typedef struct NLog { int64_t v[7], want, e, a, f; } NLog;\n"
-         (pf/w-join (cons "static const NLog k_nlog[] = {\n" (reverse (cons "};\n" (n-log-loop 0 99 nil))))
-                    (strbuf-new 1048576))))
+  ;; Every manifest plan case, ending with the five flag rows the drawn block can't reach.
+  (def n-man-cases () -> (list (vec any))
+    (append (append (reverse (n-man-flags 0 nil)) (reverse (n-man-rand 0 4242 nil)))
+            (list (n-man-line (vec 29 65536 1 7 5 33 65536 1 7 6)) (n-man-line (vec 29 65536 1 7 5 -1 65536 1 7 6))
+                  (n-man-line (vec 17 65536 1 7 5 2 0 0 0 0)) (n-man-line (vec 21 65536 1 7 5 2 0 0 0 0))
+                  (n-man-line (vec 33 65536 1 7 5 29 65536 1 7 6)))))
 
-  ;; W13S C bridge part 1: the manifest plan rows (and, for every fl pair the adapter can produce, the retired
-  ;; vectors) and the row append rows, byte-exact.
-  (def- n-bridge-a () -> str
-    (cat "/* 1 iff open_manifest_pref_fd can produce fl: closed 0 / 2, or open with regular => stat ok. */\n"
-         "static int n_fl_real(int64_t fl) {\n"
-         "  if (fl < 0 || fl > 31) return 0;\n"
-         "  if ((fl & 1) == 0) return fl == 0 || fl == 2;\n"
-         "  return (fl & 2) == 0 && ((fl & 16) == 0 || (fl & 8) != 0);\n"
-         "}\n"
-         "/* The retired open classifier vectors over two rows, as plan bits. */\n"
-         "static int64_t n_man_ref(const int64_t *r) {\n"
-         "  int64_t o0 = r[0] & 1;\n"
-         "  int64_t o1 = r[5] & 1;\n"
-         "  int64_t mv[6] = { r[0] & 8, r[5] & 8, r[3], r[4], r[8], r[9] };\n"
-         "  int64_t m1n = adm_s_ed_fast_slot_plan(0, mv, NULL);\n"
-         "  int64_t g0 = (r[0] & 24) == 24 && r[1] == 65536;\n"
-         "  int64_t g1 = (r[5] & 24) == 24 && r[6] == 65536;\n"
-         "  int64_t fv[7] = { o0, o1, r[0] == 2, r[5] == 2, g0, g1, m1n };\n"
-         "  int64_t g = adm_s_ed_fast_slot_plan(1, fv, NULL);\n"
-         "  int64_t win = (g >= 0) ? g : (o1 != 0 && (o0 == 0 || m1n != 0));\n"
-         "  int64_t m = ((g >= 0) ? 1 : 0) | ((win != 0) ? 2 : 0);\n"
-         "  for (int k = 0; k < 2; k++) {\n"
-         "    const int64_t *q = r + 5 * k;\n"
-         "    int64_t pv[5] = { (q[0] & 1) ? 3 : -1, q[0] & 4, q[0] & 8, q[0] & 16, (q[0] & 8) ? q[2] : 0 };\n"
-         "    if (adm_s_store_policy(5, pv, NULL) != 0) m |= 4 << k;\n"
-         "  }\n"
-         "  return m;\n"
-         "}\n"
-         "static int n_run_man(void) {\n"
-         "  for (int64_t i = 0; i < W_N(k_nman); i++) {\n"
-         "    const NMan *c = &k_nman[i];\n"
-         "    int64_t got = adm_sp_s_man_plan((const uint8_t *)c->r, 80);\n"
-         "    W_EQ(\"w13s man_plan\", i, got, c->want);\n"
-         "    if (n_fl_real(c->r[0]) && n_fl_real(c->r[5])) W_EQ(\"w13s man_plan legacy\", i, got, n_man_ref(c->r));\n"
-         "  }\n"
-         "  static const int64_t good[10] = { 29, 65536, 1, 7, 5, 29, 65536, 1, 7, 6 };\n"
-         "  W_EQ(\"w13s man_plan short\", 0, adm_sp_s_man_plan(NULL, 80), 0);\n"
-         "  W_EQ(\"w13s man_plan short\", 1, adm_sp_s_man_plan((const uint8_t *)good, 79), 0);\n"
-         "  W_EQ(\"w13s man_plan short\", 2, adm_sp_s_man_plan((const uint8_t *)good, -1), 0);\n"
-         "  W_EQ(\"w13s man_plan short\", 3, adm_sp_s_man_plan((const uint8_t *)good, 80), 15);\n"
-         "  return 0;\n"
-         "}\n"
-         "static uint8_t g_nr[256], g_nx[256];\n"
-         "static int n_run_row(void) {\n"
-         "  for (int64_t i = 0; i < W_N(k_nrow); i++) {\n"
-         "    const NRow *c = &k_nrow[i];\n"
-         "    w_fill(g_nr, 256);\n"
-         "    w_fill(g_nx, 256);\n"
-         "    int64_t got = adm_sp_s_row_push(g_nr, c->rl, c->cnt, c->sd, (const uint8_t *)c->nm, c->n);\n"
-         "    W_EQ(\"w13s row_push\", i, got, c->want);\n"
-         "    if (c->want == c->cnt + 1) {\n"
-         "      w_copy(g_nx + c->cnt * c->sd, (const uint8_t *)c->nm, c->n);\n"
-         "      g_nx[c->cnt * c->sd + c->n] = 0;\n"
-         "    }\n"
-         "    W_EQ(\"w13s row_push bytes\", i, w_same(g_nr, g_nx, 256), 1);\n"
-         "  }\n"
-         "  return 0;\n"
-         "}\n"))
+  ;; Every row append case.
+  (def n-row-cases () -> (list (vec any)) (reverse (n-row-loop 0 nil)))
 
-  ;; W13S C bridge part 2: the ledger step rows over a noise table, INT64 edges, 20,000 random steps against the
-  ;; retired adm_s_store_log_update vectors with the whole table compared, and NULL / short tables.
-  (def- n-bridge-b () -> str
-    (cat "static int64_t g_nl[80], g_nw[80];\n"
-         "static uint64_t g_nx64 = 88172645463325252ull;\n"
-         "static uint64_t n_rng(void) {\n"
-         "  g_nx64 ^= g_nx64 << 13;\n"
-         "  g_nx64 ^= g_nx64 >> 7;\n"
-         "  g_nx64 ^= g_nx64 << 17;\n"
-         "  return g_nx64;\n"
-         "}\n"
-         "static int64_t n_step(int64_t *t, const int64_t *v) {\n"
-         "  return adm_sp_s_log_step((uint8_t *)t, 640, v[0], v[1], v[2], v[3]);\n"
-         "}\n"
-         "/* The retired append_log / flush_log ledger vectors for one step. */\n"
-         "static int64_t n_log_ref(int64_t *t, const int64_t *v) {\n"
-         "  int64_t uv[3] = { v[2], v[3], v[1] & 1 };\n"
-         "  int64_t out = 0;\n"
-         "  if (v[1] < 2) {\n"
-         "    int64_t rc = adm_s_store_log_update(0, (uint8_t *)t, 640, v[0], uv, &out);\n"
-         "    return (rc != 0) ? -1 : (v[1] == 1) ? out + v[2] : out;\n"
-         "  }\n"
-         "  int64_t commit = v[1] & 1;\n"
-         "  return (adm_s_store_log_update(1, (uint8_t *)t, 640, v[0], &commit, &out) != 0) ? 0 : out;\n"
-         "}\n"
-         "static int n_run_log(void) {\n"
-         "  for (int64_t i = 0; i < W_N(k_nlog); i++) {\n"
-         "    const NLog *c = &k_nlog[i];\n"
-         "    int64_t b = (c->v[0] >= 0 && c->v[0] < 16) ? c->v[0] * 5 : 0;\n"
-         "    for (int k = 0; k < 80; k++) g_nl[k] = g_nw[k] = 1000 + k;\n"
-         "    for (int k = 0; k < 3; k++) g_nl[b + 2 + k] = c->v[4 + k];\n"
-         "    g_nw[b + 2] = c->e;\n"
-         "    g_nw[b + 3] = c->a;\n"
-         "    g_nw[b + 4] = c->f;\n"
-         "    W_EQ(\"w13s log_step\", i, n_step(g_nl, c->v), c->want);\n"
-         "    W_EQ(\"w13s log_step table\", i, w_same((uint8_t *)g_nl, (uint8_t *)g_nw, 640), 1);\n"
-         "  }\n"
-         "  return 0;\n"
-         "}\n"
-         "/* { idx, op, flen, lsn, end_offset, want } at the INT64 edges. */\n"
-         "static int n_run_edge(void) {\n"
-         "  static const int64_t k[10][6] = {\n"
-         "    { 15, 0, 3, 1, INT64_MAX - 3, INT64_MAX - 3 }, { 15, 0, 4, 1, INT64_MAX - 3, -1 },\n"
-         "    { 15, 1, 3, 1, INT64_MAX - 3, INT64_MAX }, { 0, 1, INT64_MAX, 1, 1, -1 },\n"
-         "    { 0, 1, INT64_MAX, 1, 0, INT64_MAX },\n"
-         "    { 0, 1, INT64_MIN, 1, 0, -1 }, { 0, 0, 0, 1, INT64_MIN, -1 }, { INT64_MIN, 0, 0, 1, 0, -1 },\n"
-         "    { INT64_MAX, 3, 0, 1, 0, 0 }, { 0, INT64_MIN, 0, 1, 0, -1 } };\n"
-         "  for (int64_t i = 0; i < 10; i++) {\n"
-         "    for (int j = 0; j < 80; j++) g_nl[j] = 0;\n"
-         "    for (int j = 0; j < 16; j++) g_nl[5 * j + 2] = k[i][4];\n"
-         "    W_EQ(\"w13s log_step edge\", i, n_step(g_nl, k[i]), k[i][5]);\n"
-         "  }\n"
-         "  int64_t v[4] = { 0, 0, 1, 1 };\n"
-         "  W_EQ(\"w13s log_step null\", 0, adm_sp_s_log_step(NULL, 640, 0, 0, 1, 1), -1);\n"
-         "  W_EQ(\"w13s log_step null\", 1, adm_sp_s_log_step(NULL, 640, 0, 2, 1, 1), 0);\n"
-         "  W_EQ(\"w13s log_step short\", 0, adm_sp_s_log_step((uint8_t *)g_nl, 639, 0, 0, 1, 1), -1);\n"
-         "  W_EQ(\"w13s log_step short\", 1, adm_sp_s_log_step((uint8_t *)g_nl, -1, 0, 3, 1, 1), 0);\n"
-         "  W_EQ(\"w13s log_step full\", 0, n_step(g_nl, v), 0);\n"
-         "  return 0;\n"
-         "}\n"
-         "static int n_run_diff(void) {\n"
-         "  static const int64_t dv[10] = { 0, 1, 5, 36, -1, 65536, INT64_MAX, INT64_MIN, INT64_MAX - 36,\n"
-         "                                  1152921504606846975LL };\n"
-         "  for (int64_t i = 0; i < 20000; i++) {\n"
-         "    for (int j = 0; j < 80; j++) g_nl[j] = g_nw[j] = dv[n_rng() % 10u];\n"
-         "    int64_t v[4] = { (int64_t)(n_rng() % 18u) - 1, (int64_t)(n_rng() % 4u), 0, 0 };\n"
-         "    v[2] = dv[n_rng() % 10u];\n"
-         "    v[3] = dv[n_rng() % 10u];\n"
-         "    W_EQ(\"w13s log_step legacy\", i, n_step(g_nl, v), n_log_ref(g_nw, v));\n"
-         "    W_EQ(\"w13s log_step legacy table\", i, w_same((uint8_t *)g_nl, (uint8_t *)g_nw, 640), 1);\n"
-         "  }\n"
-         "  return 0;\n"
-         "}\n"))
-
-  ;; Compare each byte with the retired S9 loops, including unused output, all action strings up to length eight,
-  ;; all lengths through 64 with uniform and interleaved actions, and every bad action at every input offset.
-  (def- f-bridge () -> str
-    (cat "/* Return the operation count and the expected bytes from the three independent S9 passes. */\n"
-         "static int f_ref(const uint8_t *a, int n, uint8_t *ops) {\n"
-         "  int p = 0;\n"
-         "  for (int i = 0; i < n; i++) if (a[i] & 1) ops[p++] = (uint8_t)i;\n"
-         "  for (int i = 0; i < n; i++) if (a[i] & 2) ops[p++] = (uint8_t)(64 + i);\n"
-         "  for (int i = 0; i < n; i++) ops[p++] = (uint8_t)((a[i] & 4 ? 128 : 192) + i);\n"
-         "  return p;\n"
-         "}\n"
-         "/* Compare a single ordered plan with canaries on both sides. */\n"
-         "static int f_plan(uint8_t *a, int n, int id) {\n"
-         "  uint8_t have[130], want[130], copy[64];\n"
-         "  w_fill(have, 130);\n"
-         "  w_fill(want, 130);\n"
-         "  w_copy(copy, a, n);\n"
-         "  int count = f_ref(a, n, want + 1);\n"
-         "  int64_t got = adm_sp_s_retire(a, n, have + 1, 2 * n);\n"
-         "  W_EQ(\"w14f count\", id, got, count);\n"
-         "  W_EQ(\"w14f order\", id, w_same(have, want, 130), 1);\n"
-         "  W_EQ(\"w14f input\", id, w_same(copy, a, n), 1);\n"
-         "  return 0;\n"
-         "}\n"
-         "/* Map each pair of bits to one legal destroy_actions result. */\n"
-         "static uint8_t f_action(int k) {\n"
-         "  return k == 3 ? 9 : (uint8_t)(2 << k);\n"
-         "}\n"
-         "/* Reject malformed input without publishing even a prefix. */\n"
-         "static int f_run(void) {\n"
-         "  uint8_t a[65], ops[130], blank[130];\n"
-         "  w_fill(ops, 130);\n"
-         "  w_fill(blank, 130);\n"
-         "  for (int i = 0; i < 65; i++) a[i] = 4;\n"
-         "  W_EQ(\"w14f bounds\", 0, adm_sp_s_retire(NULL, 0, ops, 0), -1);\n"
-         "  W_EQ(\"w14f bounds\", 1, adm_sp_s_retire(a, 0, NULL, 0), -1);\n"
-         "  W_EQ(\"w14f bounds\", 2, adm_sp_s_retire(a, -1, ops, 128), -1);\n"
-         "  W_EQ(\"w14f bounds\", 3, adm_sp_s_retire(a, 65, ops, 130), -1);\n"
-         "  W_EQ(\"w14f bounds\", 4, adm_sp_s_retire(a, 0, ops, -1), -1);\n"
-         "  W_EQ(\"w14f bounds\", 5, adm_sp_s_retire(a, 64, ops, 127), -1);\n"
-         "  W_EQ(\"w14f bounds\", 6, adm_sp_s_retire(a, INT64_MIN, ops, 128), -1);\n"
-         "  W_EQ(\"w14f bounds\", 7, adm_sp_s_retire(a, INT64_MAX, ops, 128), -1);\n"
-         "  for (int i = 0; i < 64; i++) a[i] = 9;\n"
-         "  for (int i = 0; i < 64; i++) {\n"
-         "    for (int v = 0; v < 256; v++) {\n"
-         "      if (v == 2 || v == 4 || v == 8 || v == 9) continue;\n"
-         "      a[i] = (uint8_t)v;\n"
-         "      int64_t got = adm_sp_s_retire(a, 64, ops, 130);\n"
-         "      W_EQ(\"w14f invalid\", 256 * i + v, got, -1);\n"
-         "      W_EQ(\"w14f untouched\", 256 * i + v, w_same(ops, blank, 130), 1);\n"
-         "    }\n"
-         "    a[i] = 9;\n"
-         "  }\n"
-         "  for (int n = 0; n <= 64; n++) {\n"
-         "    int cases = n <= 8 ? 1 << (2 * n) : 8;\n"
-         "    for (int j = 0; j < cases; j++) {\n"
-         "      for (int i = 0; i < n; i++) {\n"
-         "        int k = n <= 8 ? j >> (2 * i) : j < 4 ? j : i + j;\n"
-         "        a[i] = f_action(k & 3);\n"
-         "      }\n"
-         "      int rc = f_plan(a, n, n * 100000 + j);\n"
-         "      if (rc) return rc;\n"
-         "    }\n"
-         "  }\n"
-         "  return 0;\n"
-         "}\n"))
-
-  ;; Reuse the Alien name oracle, retired classifier and guard on every name and all 16 handle combinations.
-  ;; Compare log routing to the old append guard and flush contract over signed and unsigned boundary words.
-  (def- io-bridge () -> str
-    (cat "static int io_names(void) {\n"
-         "  for (int64_t i = 0; i < W_N(k_cls); i++) {\n"
-         "    const uint8_t *s = (const uint8_t *)k_cls[i].s;\n"
-         "    int64_t n = k_cls[i].n;\n"
-         "    int64_t seq = adm_sp_s_seq_name(0, s, n);\n"
-         "    int64_t fk = s ? adm_s_ed_scan_classify_name(s, n) : 0;\n"
-         "    for (int j = 0; j < 16; j++) {\n"
-         "      int64_t active = j & 8 ? seq : 0;\n"
-         "      int64_t v[] = { 3, j & 1, (j >> 1) & 1, (j >> 2) & 1, fk, seq && seq == active, 0 };\n"
-         "      int64_t rc = k_cls[i].want < 2 ? -1 : adm_s_store_handle_guard(3, NULL, 0, NULL, 0, v);\n"
-         "      int64_t got = adm_sp_s_delete(s, n, active, v[1], v[2], v[3]);\n"
-         "      W_EQ(\"w14s delete\", i * 16 + j, got, rc ? rc : seq);\n"
-         "    }\n"
-         "  }\n"
-         "  return 0;\n"
-         "}\n"
-         "static int io_logs(void) {\n"
-         "  const int64_t top = 1152921504606846975LL;\n"
-         "  const int64_t vals[] = { 0, 1, top, top + 1, -1, INT64_MIN, INT64_MAX };\n"
-         "  W_EQ(\"w14s op\", 0, adm_sp_s_log_plan(1, 1, -1, 0, 1, 0, 1), -1);\n"
-         "  W_EQ(\"w14s op\", 1, adm_sp_s_log_plan(1, 1, 2, 0, 1, 0, 1), -1);\n"
-         "  int id = 0;\n"
-         "  for (int i = 0; i < W_N(vals); i++) {\n"
-         "    int64_t seq = vals[i];\n"
-         "    for (int j = 0; j < W_N(vals); j++) {\n"
-         "      for (int k = 0; k < W_N(vals); k++) {\n"
-         "        for (int mask = 0; mask < 16; mask++) {\n"
-         "          int app = mask & 1, pois = (mask >> 1) & 1, wr = (mask >> 2) & 1;\n"
-         "          int64_t pin = mask & 8 ? seq : 42;\n"
-         "          int64_t v[] = { 0, pois, wr, 0, seq, vals[j], vals[k] };\n"
-         "          int64_t rc = app ? adm_s_store_handle_guard(3, NULL, 0, NULL, 0, v)\n"
-         "                           : seq < 1 || seq > top ? -1 : pois ? -13 : 0;\n"
-         "          int64_t want = rc ? rc : pin == seq ? 0 : app ? 2 : 1;\n"
-         "          int64_t got = adm_sp_s_log_plan(seq, pin, app, vals[j], vals[k], pois, wr);\n"
-         "          W_EQ(\"w14s log\", id, got, want);\n"
-         "          id++;\n"
-         "        }\n"
-         "      }\n"
-         "    }\n"
-         "  }\n"
-         "  return 0;\n"
-         "}\n"))
-
-  ;; Compare the token after each row with a count and a saved first-live index, independent of directory order.
-  (def- pick-bridge () -> str
-    (cat "static int pick_run(void) {\n"
-         "  W_EQ(\"w14w bound\", 0, adm_sp_s_pick(-3, 0, 65, 1, 0, 0), -6);\n"
-         "  W_EQ(\"w14w bound\", 1, adm_sp_s_pick(-3, -1, 1, 1, 0, 0), -6);\n"
-         "  W_EQ(\"w14w bound\", 2, adm_sp_s_pick(-3, 1, 1, 1, 0, 0), -6);\n"
-         "  W_EQ(\"w14w bound\", 3, adm_sp_s_pick(-3, 0, 1, 0, 0, 0), -6);\n"
-         "  W_EQ(\"w14w bound\", 4, adm_sp_s_pick(-3, 0, 1, 7, 0, 0), -6);\n"
-         "  int id = 0;\n"
-         "  for (int n = 1; n <= 64; n++) for (int j = 0; j <= n; j++) {\n"
-         "    for (int state = 1; state <= 6; state++) for (int f = 0; f < 4; f++) {\n"
-         "      int fd = (f & 1) - 1, known = f >> 1;\n"
-         "      int64_t pick = -3;\n"
-         "      int live = 0, want = -3;\n"
-         "      for (int i = 0; i < n; i++) {\n"
-         "        int k = i == j || i == j + 2 ? state : 6;\n"
-         "        if (k != 6 && ++live == 1) {\n"
-         "          int reuse = fd >= 0 && (known || n == 1);\n"
-         "          want = i + (!reuse ? 128 : n > 1 ? 64 : 0);\n"
-         "        }\n"
-         "        pick = adm_sp_s_pick(pick, i, n, k, fd, known);\n"
-         "        W_EQ(\"w14w pick\", id, pick, live > 1 ? -6 : want);\n"
-         "        id++;\n"
-         "      }\n"
-         "    }\n"
-         "  }\n"
-         "  return 0;\n"
-         "}\n"))
-
-  ;; Check both halves of each identity, root priority, depth and every written word. High bits are significant.
-  (def- path-bridge () -> str
-    (cat "static int path_run(void) {\n"
-         "  static const int64_t walk[][6] = { /* bytes, stage, depth, dev, ino, step */\n"
-         "    {47,1,0,4,5,-1}, {-1,1,0,4,5,-1}, {48,1,-1,4,5,-1}, {48,1,4097,4,5,-1},\n"
-         "    {48,1,0,4,5,1}, {48,1,1,4,5,0}, {48,1,4096,4,5,0}, {48,1,4096,4,6,-1},\n"
-         "    {48,1,4095,4,6,1}, {48,1,2,6,5,1}, {48,1,1,-2,3,-1}, {48,1,1,2,-3,-1},\n"
-         "    {48,0,1,2,-3,1}, {48,1,1,-2,2,1}, {48,1,1,2,3,1}, {48,1,1,-2,-3,1},\n"
-         "    {48,1,1,4294967300LL,5,1}, {48,1,1,4,4294967301LL,1} };\n"
-         "  W_EQ(\"w15d null\", 0, adm_sp_s_ascend(NULL, 48, 1, 0, 0, 0), -1);\n"
-         "  for (int i = 0; i < W_N(walk); i++) {\n"
-         "    const int64_t *v = walk[i];\n"
-         "    int64_t a[] = {-2,3,2,-3,4,5,77};\n"
-         "    int64_t got = adm_sp_s_ascend((uint8_t *)a, v[0], v[1], v[2], v[3], v[4]);\n"
-         "    W_EQ(\"w15d walk\", i, got, v[5]);\n"
-         "    W_EQ(\"w15d dev\", i, a[4], v[5] == 1 ? v[3] : 4);\n"
-         "    W_EQ(\"w15d ino\", i, a[5], v[5] == 1 ? v[4] : 5);\n"
-         "    W_EQ(\"w15d fixed\", i, a[0] == -2 && a[1] == 3 && a[2] == 2 && a[3] == -3 && a[6] == 77, 1);\n"
-         "  }\n"
-         "  int64_t root[] = {1,2,3,4,1,2};\n"
-         "  W_EQ(\"w15d managed\", 0, adm_sp_s_ascend((uint8_t *)root, 48, 0, 1, 1, 2), -1);\n"
-         "  W_EQ(\"w15d null\", 1, adm_sp_s_ascend(NULL, 48, 0, 0, 0, 0), -1);\n"
-         "  static const int64_t sizes[][6] = { /* marker, regular, size, max, capacity, status */\n"
-         "    {1,0,0,0,0,-6}, {0,0,0,0,0,-6}, {1,1,64,0,64,0}, {1,1,65,0,64,1}, {1,1,-1,0,64,1},\n"
-         "    {0,1,-1,-1,-1,-6}, {0,1,65,64,60,-6}, {0,1,64,64,64,0}, {0,1,65,65,64,-11},\n"
-         "    {0,1,64,-1,-1,0}, {0,1,64,64,-1,0}, {0,1,0,0,0,0}, {1,1,0,0,0,0} };\n"
-         "  for (int i = 0; i < W_N(sizes); i++) {\n"
-         "    const int64_t *v = sizes[i];\n"
-         "    int64_t args[] = {5,v[1],0,0,v[2],v[3],v[4]};\n"
-         "    int64_t got = adm_sp_s_read_stat(v[0], v[1], v[2], v[3], v[4]);\n"
-         "    W_EQ(\"w15d read\", i, got, v[5]);\n"
-         "    if (!v[0]) W_EQ(\"w15d legacy\", i, got, adm_s_store_handle_guard(3, NULL, 0, NULL, 0, args));\n"
-         "  }\n"
-         "  return 0;\n}\n"))
-
-  ;; The W13S through W15D C bridges and their common runner.
-  (def n-bridge () -> str
-    (cat (n-bridge-a) (n-bridge-b) (f-bridge) (io-bridge) (pick-bridge) (path-bridge)
-         "static int n_run(void) {\n"
-         "  int rc = n_run_man();\n"
-         "  if (rc == 0) rc = n_run_row();\n"
-         "  if (rc == 0) rc = n_run_log();\n"
-         "  if (rc == 0) rc = n_run_edge();\n"
-         "  if (rc == 0) rc = n_run_diff();\n"
-         "  if (rc == 0) rc = f_run();\n"
-         "  if (rc == 0) rc = io_names();\n"
-         "  if (rc == 0) rc = io_logs();\n"
-         "  if (rc == 0) rc = pick_run();\n"
-         "  if (rc == 0) rc = path_run();\n"
-         "  return rc;\n"
-         "}\n"))
-
-  ;; W13S hosted guard: the 80-byte manifest rows and the 640-byte ledger table end flush against a PROT_NONE page (row
-  ;; 15 stepped), and a dot name is skipped without reading past it.
-  (def n-guard () -> str
-    (cat "static int n_guard(uint8_t *m, size_t pg) {\n"
-         "  static const int64_t good[10] = { 29, 65536, 1, 7, 5, 29, 65536, 1, 7, 6 };\n"
-         "  uint8_t *r = m + pg - 80u;\n"
-         "  w_copy(r, (const uint8_t *)good, 80);\n"
-         "  int64_t got = adm_sp_s_man_plan(r, 80);\n"
-         "  if (got != 15) return w_bad(\"w13s guard man_plan\", 0, got, 15);\n"
-         "  uint8_t *t = m + pg - 640u;\n"
-         "  for (int i = 0; i < 640; i++) t[i] = 0;\n"
-         "  t[15 * 40 + 24] = 9;\n"
-         "  got = adm_sp_s_log_step(t, 640, 15, 3, 0, 0);\n"
-         "  if (got != 9 || t[15 * 40 + 32] != 9) return w_bad(\"w13s guard log_step\", 0, got, 9);\n"
-         "  uint8_t *d = m + pg - 2u;\n"
-         "  d[0] = d[1] = '.';\n"
-         "  got = adm_sp_s_row_push(g_nr, 256, 1, 64, d, 2);\n"
-         "  if (got != 1) return w_bad(\"w13s guard row_push\", 0, got, 1);\n"
-         "  got = adm_sp_s_row_push(g_nr, 256, 2, 64, d + 1, 1);\n"
-         "  if (got != 2) return w_bad(\"w13s guard row_push\", 1, got, 2);\n"
-         "  uint8_t *top = m + pg;\n"
-         "  for (int i = 1; i <= 64; i++) top[-i] = 9;\n"
-         "  W_EQ(\"w14f guard\", 0, adm_sp_s_retire(top - 64, 64, m, 128), 128);\n"
-         "  w_copy(m, top - 64, 64);\n"
-         "  W_EQ(\"w14f guard\", 1, adm_sp_s_retire(m, 64, top - 128, 128), 128);\n"
-         "  W_EQ(\"w14f guard\", 2, adm_sp_s_retire(m, 64, top - 127, 127), -1);\n"
-         "  return 0;\n"
-         "}\n"))
+  ;; Every ledger step case.
+  (def n-log-cases () -> (list (vec any)) (reverse (n-log-loop 0 99 nil)))
 )

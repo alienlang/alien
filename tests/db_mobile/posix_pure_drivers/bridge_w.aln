@@ -1,0 +1,98 @@
+;;; Wave 12F direct leaf checks: name-dir plan, pinned descriptors, row copies and name classes.
+;;; Cases come from the same Alien models that generated the old C tables. Where the retired code could
+;;; reach a case, the driver also compares against that oracle, because a model alone can drift with a leaf.
+
+(module posix_pure_drivers.bridge_w
+  (export run-w)
+  (import posix_pure_drivers.driver_support :as d)
+  (import posix_fixtures.leaf_rows :as rows)
+
+  ;; Pre-W12F name-dir outcome for a reachable cell.
+  (def- ref-ndp ((mode i64) (step i64) (k i64)) -> i64
+    (cond
+      ((fx= step 1) (if (fx= k 0) (if (fx= mode 1) -4 -6) -7))
+      ((fx= mode 1) (cond ((fx= k 0) 1) ((fx= k 1) -4) ((fx= k 2) 2) (t -7)))
+      ((fx= mode 2) (cond ((fx= k 0) 1) ((fx= k 1) -6) ((fx= k 2) 0) (t -7)))
+      (t 1)))
+
+  ;; Pinned routing before W12F, through the real core leaf name classifier and canonical log matcher.
+  (def- ref-pin ((s int) (n i64) (m0 i64) (m1 i64) (lfd i64) (lseq int)) -> i64 !ffi
+    (let ((fk (d/legacy-classify s n)))
+      (cond
+        ((and (fx= fk 6) (fx>= m0 0)) m0)
+        ((and (fx= fk 7) (fx>= m1 0)) m1)
+        ;; The old test read lseq as unsigned, so any nonzero bit pattern reached the matcher.
+        ((and (fx>= lfd 0) (not (= lseq 0)) (not (fx= (d/legacy-log-eq s n lseq) 0))) lfd)
+        (t -1))))
+
+  ;; Every name-dir cell against the model, and the reachable ones against the retired branches too.
+  (def- run-ndp ((st int) (xs (list (vec any))) (i i64)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (got (d/name-dir-plan (at c 0) (at c 1) (at c 2))))
+        (d/eq st "w12f name_dir_plan" i got (at c 3))
+        (if (fx= (at c 4) 1) (d/eq st "w12f name_dir_plan legacy" i got (ref-ndp (at c 0) (at c 1) (at c 2))) 0)
+        (run-ndp st (cdr xs) (fx+ i 1)))))
+
+  ;; Every pinned descriptor case. Each name gets a fresh exact-size allocation.
+  (def- run-pin ((st int) (xs (list (vec any))) (i i64)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (s (d/bytes (at c 0)))
+             (got (d/pinned-fd s (at c 1) (at c 2) (at c 3) (at c 4) (at c 5))))
+        (d/eq st "w12f pinned_fd" i got (at c 6))
+        (if (fx= (at c 7) 1)
+          (d/eq st "w12f pinned_fd legacy" i got (ref-pin s (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)))
+          0)
+        (d/free s)
+        (run-pin st (cdr xs) (fx+ i 1)))))
+
+  ;; Fill the source with the position-dependent pattern the C bridge used.
+  (def- fill-src ((p int) (i i64)) -> i64 !ffi
+    (if (fx>= i 4096)
+      0
+      (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 7) 1) 255)) (fill-src p (fx+ i 1)))))
+
+  ;; The pre-W12F cache handoff: copy at most a table of 64-byte rows into leg, or ask for a rescan.
+  ;; cnt is small here, while dl can be the 64-bit maximum, so the comparison stays exact.
+  (def- ref-rows ((leg int) (src int) (dl int) (cnt i64)) -> i64 !ffi
+    (if (> cnt (/ dl 64)) -3 (progn (d/copy leg src (fx* cnt 64)) cnt)))
+
+  ;; Every row copy case over separate 8 KiB destination, legacy and expected buffers and a 4 KiB source.
+  ;; The whole destination is compared, so a copy that writes one byte too far still fails.
+  (def- run-rows ((st int) (xs (list (vec any))) (i i64) (dst int) (leg int) (exp int) (src int)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let ((c (car xs)))
+        (d/fill-a5 dst 8192)
+        (d/fill-a5 leg 8192)
+        (d/fill-a5 exp 8192)
+        (let ((got (d/rows-copy (if (fx= (at c 4) 1) 0 dst) (at c 0) (if (fx= (at c 5) 1) 0 src) (at c 1) (at c 2) (at c 3))))
+          (d/eq st "w12f rows_copy" i got (at c 6))
+          (if (fx> (at c 6) 0) (d/copy exp src (fx* (at c 6) (at c 3))) 0)
+          (d/eq st "w12f rows_copy bytes" i (d/same dst exp 8192) 1)
+          (if (fx= (at c 7) 1)
+            (progn (d/eq st "w12f rows_copy legacy" i (if (fx< got 0) -3 got) (ref-rows leg src (at c 0) (at c 2)))
+                   (d/eq st "w12f rows_copy legacy bytes" i (d/same dst leg 8192) 1))
+            0)
+          (run-rows st (cdr xs) (fx+ i 1) dst leg exp src)))))
+
+  ;; Every generated name against the retired GC classification.
+  (def- run-cls ((st int) (xs (list (vec any))) (i i64)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (s (d/bytes (at c 0))))
+        (d/eq st "w12f name_class" i (d/name-class s (at c 1)) (at c 2))
+        (d/free s)
+        (run-cls st (cdr xs) (fx+ i 1)))))
+
+  ;; The four W12F leaves in their original order: a mutant gate names the first mismatch, so order is part
+  ;; of the contract here and in every other bridge module.
+  (def run-w ((st int)) -> i64 (!io !ffi)
+    (run-ndp st (rows/w-ndp-cases) 0)
+    (run-pin st (rows/w-pin-cases) 0)
+    (let ((dst (d/buf 8192)) (leg (d/buf 8192)) (exp (d/buf 8192)) (src (d/buf 4096)))
+      (fill-src src 0)
+      (run-rows st (rows/w-row-cases) 0 dst leg exp src)
+      (d/free-all (list dst leg exp src)))
+    (run-cls st (rows/w-cls-cases) 0)))

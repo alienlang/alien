@@ -1,34 +1,6 @@
-;;; POSIX vector and regular-file stat fixtures for the hosted, freestanding and whitebox drivers.
+;;; POSIX vector and regular-file stat whitebox checks and mutants. The direct leaf sweeps run in posix_pure_drivers/.
 (module posix_leaf_s_stat
-  (export vec-stat-bridge vec-stat-wb vec-stat-mutants vec-stat-c-mutants reg-bridge reg-wb reg-mutants reg-c-mutants)
-
-  ;; Differential over all op/kind combinations, all staging prerequisites and each signed/unsigned boundary.
-  ;; Compare import against the retired store_policy vector, and verify/export against the POSIX predicates.
-  (def vec-stat-bridge () -> str
-    (cat "static int vec_stat_run(void) {\n"
-         "  static const int64_t edges[] = { -9223372036854775807LL-1, -1, 0, 1, 63, 64, 65, 83, 84, 85,\n"
-         "    67108863, 67108864, 67108865, 9223372036854775807LL };\n"
-         "  static const int64_t fixed[][5] = {\n"
-         "    {-1,1,84,64,-1}, {4,1,84,64,-1}, {2,1,84,84,0}, {2,1,84,85,-6}, {2,0,84,84,-6},\n"
-         "    {3,-2,0,0,0}, {3,-1,0,0,-16}, {3,0,0,0,-1}, {3,1,0,0,0}, {0,1,83,0,-6},\n"
-         "    {0,1,84,0,0}, {1,1,67108864,64,1}, {1,1,67108865,64,-6}, {1,1,84,63,-1}, {1,1,84,-1,1} };\n"
-         "  for (int i = 0; i < W_N(fixed); i++) {\n"
-         "    const int64_t *v = fixed[i];\n"
-         "    W_EQ(\"w16k stat\", i, adm_sp_s_vec_stat(v[0], v[1], v[2], v[3]), v[4]);\n"
-         "  }\n"
-         "  int i = 0;\n"
-         "  for (int op = -1; op <= 4; op++) for (int k = -2; k <= 2; k++)\n"
-         "    for (int s = 0; s < W_N(edges); s++) for (int a = 0; a < W_N(edges); a++)\n"
-         "      for (int f = 0; f < 8; f++, i++) {\n"
-         "        int64_t sz = edges[s], cap = edges[a], want = -1;\n"
-         "        int64_t v[] = {k == 1, sz, op, f & 1, f & 2, f & 4, cap};\n"
-         "        if (op == 0 || op == 1) want = k < 0 ? -16 : adm_s_store_policy(4, v, NULL);\n"
-         "        if (op == 2) want = k == 1 && sz == cap ? 0 : -6;\n"
-         "        if (op == 3) want = k == -2 || k == 1 ? 0 : k == -1 ? -16 : -1;\n"
-         "        int64_t arg = op == 1 && f != 7 ? 0 : cap;\n"
-         "        W_EQ(\"w16k matrix\", i, adm_sp_s_vec_stat(op, k, sz, arg), want);\n"
-         "      }\n"
-         "  return 0;\n}\n"))
+  (export vec-stat-wb vec-stat-mutants vec-stat-c-mutants reg-wb reg-mutants reg-c-mutants)
 
   ;; Exercise all three adapter calls. A hook acknowledges the whole write without extending the staged file.
   (def vec-stat-wb () -> str
@@ -120,61 +92,6 @@
           (vec "orphan after short copy" "if (st) unlinkat(dir, leaf, 0);" "" "864")
           (vec "reopen fd leaked" "if (st) return close_result(sfd, st);" "if (st) return st;" "862")
           (vec "staging remains writable" "fchmod(dst, 0400)" "fchmod(dst, 0600)" "865")))
-
-  ;; Compare with the retired fstat predicates, including untouched output on rejection and optional size.
-  (def reg-bridge () -> str
-    (cat "static int record_run(void) {\n"
-         "  /* kind, read state, bytes, decode success, plan, changed flag (-1 for none). */\n"
-         "  static const int cases[][6] = {\n"
-         "    {0,1,512,1,1,21}, {1,1,1,1,1,283}, {2,1,512,1,1,568}, {3,1,65536,1,1,857},\n"
-         "    {4,1,65536,1,1,888}, {5,1,65536,1,1,857}, {6,1,65536,1,1,888},\n"
-         "    {0,2,0,0,0,22}, {1,2,0,0,0,284}, {2,2,0,0,0,569}, {3,2,0,0,0,858}, {4,2,0,0,0,889},\n"
-         "    {5,2,0,0,0,-1}, {6,2,0,0,0,-1}, {3,1,65535,1,2,-1}, {4,1,65536,0,2,-1},\n"
-         "    {3,1,65537,1,0,-1}, {5,1,65536,0,0,-1}, {6,1,0,1,0,-1}, {1,1,513,1,0,-1},\n"
-         "    {2,1,512,0,0,-1}, {3,0,0,0,0,-1}, {0,0,512,1,0,-1}, {4,1,-1,1,0,-1},\n"
-         "    {-1,1,512,1,0,-1}, {7,1,65536,1,0,-1}, {4,1,0,0,2,-1} };\n"
-         "  uint8_t ed[945], expected[945];\n"
-         "  for (int i = 0; i < W_N(cases); ++i) {\n"
-         "    const int *v = cases[i];\n"
-         "    w_fill(ed, 945);\n"
-         "    w_fill(expected, 945);\n"
-         "    W_EQ(\"w16x short\", i, adm_sp_s_record(ed, 943, v[0], v[1], v[2], v[3]), 0);\n"
-         "    W_EQ(\"w16x unchanged\", i, w_same(ed, expected, 945), 1);\n"
-         "    if (v[5] >= 0) expected[v[5]] = 1;\n"
-         "    if (i == 0) for (int j = 0; j < 4; j++) expected[j] = j == 0;\n"
-         "    int64_t plan = adm_sp_s_record(ed, 944, v[0], v[1], v[2], v[3]);\n"
-         "    W_EQ(\"w16x plan\", i, plan, v[4]);\n"
-         "    W_EQ(\"w16x bytes\", i, w_same(ed, expected, 945), 1);\n"
-         "  }\n"
-         "  W_EQ(\"w16x null\", 0, adm_sp_s_record(NULL, 944, 1, 1, 512, 1), 0);\n"
-         "  return 0;\n}\n"
-         "static int reg_case(int i, int site, int k, int64_t links, int64_t sz) {\n"
-         "  int want = 0;\n"
-         "  int64_t expected = 99;\n"
-         "  if (k == -1 && site == 7) want = -16;\n"
-         "  else if (k != 1 || (site == -1 && links != 1)) want = -6;\n"
-         "  else expected = sz > 0 || site == -2 || site == 17 ? sz : 0;\n"
-         "  uint64_t out[] = {42, 99, 43};\n"
-         "  int64_t rc = adm_sp_s_reg_stat(site, k, links, sz, out + 1);\n"
-         "  W_EQ(\"w16r rc\", i, rc, want);\n"
-         "  W_EQ(\"w16r size\", i, (int64_t)out[1], expected);\n"
-         "  W_EQ(\"w16r bounds\", i, out[0] == 42 && out[2] == 43, 1);\n"
-         "  W_EQ(\"w16r null\", i, adm_sp_s_reg_stat(site, k, links, sz, NULL), want);\n"
-         "  return 0;\n}\n"
-         "static int reg_stat_run(void) {\n"
-         "  static const int first[][4] = { {7,-1,0,0}, {10,-1,0,0}, {7,0,1,9}, {-1,1,2,9},\n"
-         "    {-1,1,1,9}, {-2,1,2,-3}, {17,1,2,-4}, {10,1,2,-5}, {7,1,1,1}, {-1,1,0,9} };\n"
-         "  static const int sites[] = {-2,-1,7,10,11,14,16,17};\n"
-         "  static const int64_t edges[] = {-9223372036854775807LL-1,-1,0,1,2,4294967297LL,9223372036854775807LL};\n"
-         "  int i = 0;\n"
-         "  for (; i < W_N(first); i++) {\n"
-         "    const int *p = first[i];\n"
-         "    if (reg_case(i, p[0], p[1], p[2], p[3])) return W_MISMATCH;\n"
-         "  }\n"
-         "  for (int s = 0; s < W_N(sites); s++) for (int k = -2; k <= 2; k++)\n"
-         "    for (int n = 0; n < W_N(edges); n++) for (int z = 0; z < W_N(edges); z++, i++)\n"
-         "      if (reg_case(i, sites[s], k, edges[n], edges[z])) return W_MISMATCH;\n"
-         "  return record_run();\n}\n"))
 
   ;; Fault the descriptor stat after creation. Check dirty latching, close ownership and raw size at both APIs.
   (def reg-wb () -> str

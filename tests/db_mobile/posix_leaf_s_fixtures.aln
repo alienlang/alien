@@ -1,40 +1,24 @@
-;;; Compatibility facade for the POSIX leaf suite and later-wave fixtures.
+;;; Compatibility facade for the POSIX leaf suite's whitebox and mutant fixtures.
+;;; The direct leaf cases and drivers live in posix_fixtures/ and posix_pure_drivers/, which the drivers
+;;; import directly. What remains here is the adapter whitebox, still in C because it calls static functions
+;;; inside adm_store_posix.c, plus the mutant lists and the shared generator helpers.
 (module posix_leaf_s_fixtures
   (import posix_fixtures.common :as fixture)
   (import posix_fixtures.errno_path :as errno)
   (import posix_fixtures.boot_intent :as intent)
   (import posix_fixtures.intent_name :as marker)
   (import posix_fixtures.boot_take :as take)
-  (export l-tables l-bridge-a l-bridge-b s-tables s-bridge s-wb z-tables z-bridge z-guard z-wb z-main z-leaf-mutants
-          z-c-mutants q-tables q-bridge q-guard q-trap-hooks q-wb q-leaf-mutants q-c-mutants w-lcg w-join l-csv
-          scan-bridge scan-mutants scan-c-mutants)
+  (export l-bridge-a s-tables s-wb z-wb z-main z-leaf-mutants z-c-mutants q-trap-hooks q-wb q-leaf-mutants
+          q-c-mutants w-lcg scan-mutants scan-c-mutants)
 
-  ;; Generate the W12L errno and path component case tables.
-  (def l-tables () -> str (errno/l-tables))
-
-  ;; Emit the W12L legacy oracle functions.
+  ;; Whitebox-only W12L errno ladders (the pure driver carries its own Alien copy).
   (def l-bridge-a () -> str (errno/l-bridge-a))
 
-  ;; Emit the W12L C table checks.
-  (def l-bridge-b () -> str (errno/l-bridge-b))
-
-  ;; Generate the W12S boot id and active intent marker cases.
+  ;; Boot and marker cases as C tables for the whitebox GC check.
   (def s-tables () -> str (intent/s-tables))
-
-  ;; Emit the W12S C table checks.
-  (def s-bridge () -> str (intent/s-bridge))
 
   ;; Emit the W12S adapter whitebox checks.
   (def s-wb () -> str (intent/s-wb))
-
-  ;; Generate the W12Z intent name and overlap cases.
-  (def z-tables () -> str (marker/z-tables))
-
-  ;; Emit the W12Z C table checks.
-  (def z-bridge () -> str (marker/z-bridge))
-
-  ;; Emit the W12Z intent name guard-page check.
-  (def z-guard () -> str (marker/z-guard))
 
   ;; Emit the W12Z adapter whitebox checks.
   (def z-wb () -> str (marker/z-wb))
@@ -47,15 +31,6 @@
 
   ;; Provide the W12Z C adapter mutant cases.
   (def z-c-mutants () -> (list (vec any)) (marker/z-c-mutants))
-
-  ;; Generate the W13C boot intake and overlap cases.
-  (def q-tables () -> str (take/q-tables))
-
-  ;; Emit the W13C C table checks.
-  (def q-bridge () -> str (take/q-bridge))
-
-  ;; Emit the W13C boot intake guard-page check.
-  (def q-guard () -> str (take/q-guard))
 
   ;; Emit the W13C adapter trap hooks.
   (def q-trap-hooks () -> str (take/q-trap-hooks))
@@ -71,15 +46,6 @@
 
   ;; Advance the deterministic fixture generator one step.
   (def w-lcg ((x i64)) -> i64 (fixture/w-lcg x))
-
-  ;; Concatenate the fixture fragments using the supplied buffer.
-  (def w-join ((xs (list str)) (sb !strbuf)) -> str (fixture/w-join xs sb))
-
-  ;; Accumulate the remaining vector entries as comma-separated decimal fragments.
-  (def l-csv ((v (vec any)) (i i64) (acc (list str))) -> (list str) (errno/l-csv v i acc))
-
-  ;; Emit the directory scan bridge checks.
-  (def scan-bridge () -> str (marker/scan-bridge))
 
   ;; Provide the directory scan leaf mutant cases.
   (def scan-mutants () -> (list (vec any)) (marker/scan-mutants))
