@@ -9,7 +9,7 @@
   (import ml_mobile.ampk_defs :as ad)
   (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count step-probe-text)
 
-  ;; One compiled probe. target is "host", "a64" or "wasm32" and lang "c" or "c++". Two headers define the status codes
+  ;; One compiled probe. target is "host", "a64", "ios", "macos" or "wasm32" and lang "c" or "c++". Two headers define the status codes
   ;; and the first one included wins, so order names it: "ampk.h" states every row, "ampk_numerics.h" the status rows.
   ;; The order "os" states the values and functions of the operating system that target names, "Linux", "Darwin" or "iOS".
   ;; jni adds the rows that need jni.h.
@@ -84,7 +84,7 @@
           "AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_MIN_WORKER_STACK 65536 AMPK_WEIGHTS_COPY 0 AMPK_WEIGHTS_MAP 1"
           "AMPK_BACKEND_AUTO 0 AMPK_BACKEND_CPU 1 AMPK_BACKEND_METAL_PREFERRED 2 AMPK_BACKEND_METAL_REQUIRED 3"
           "AMPK_METAL_POLICY_ANY 0 AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_MTL_PROF_NONE 0 AMPK_MTL_PROF_STRICT 1"
-          "AMPK_MTL_PROF_FTZ_V1 2 AMPK_ENC_NONE 0 AMPK_MTL_REJ_BUDGET 7"
+          "AMPK_MTL_PROF_FTZ_V1 2 AMPK_ENC_NONE 0"
           "AMPK_MARGIN_FLOOR 33554432 AMPK_FILE_LIMIT 1099511627776"
           "AMPK_WHISPER_MAX_LANGS 128 AMPK_WPG_IN_PREV 1 AMPK_WPG_HDR_DONE 4 AMPK_WPG_SAMPLED 5"
           "AMPK_MEL_MIN_BITS 786163455 AMPK_STFT_N_FFT 400 AMPK_STFT_HOP 160"
@@ -92,8 +92,7 @@
           "AMPK_OP_RELU 12 AMPK_OP_ATTN 20"
           "AMPK_OP_LOGIT_RULES 22 AMPK_OP_LSTM 29 AMPK_OP_IMAGE_NORM 30 AMPK_OP_PATCH_EMBED 31 AMPK_OP_CLS_PREPEND 32"
           "AMPK_OP_POOL 33 AMPK_OP_L2_NORM 34 AMPK_OPF_QUANT_A8_32 1 AMPK_OPF_BIAS 4 AMPK_OPF_CONV_PAD1 16"
-          "AMPK_OPF_PAD_ZERO_R 16 AMPK_MTL_MAX_REDUCTION 1048576 AMPK_MTL_MAX_HEAD_DIM 256"
-          "AMPK_MTL_REJ_UNSUPPORTED_OP 8 AMPK_MTL_REJ_REDUCTION_LEN 10 AMPK_HWCAP_ASIMDDP 1048576 AMPK_HWCAP2_I8MM 8192 AMPK_STATE_EMPTY 0 AMPK_BACKEND_METAL_REQUIRED 3"
+          "AMPK_OPF_PAD_ZERO_R 16 AMPK_HWCAP_ASIMDDP 1048576 AMPK_HWCAP2_I8MM 8192 AMPK_STATE_EMPTY 0 AMPK_BACKEND_METAL_REQUIRED 3"
           "AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_WASM_MAX_READS 128"
           "AMPK_WASM_STAGE_BYTES 8388608 AMPK_WASM_MAX_REQ_BYTES 67108864 AMPK_WASM_STAGE_STRUCT 1"
           "AMPK_WASM_STAGE_GAP 2 AMPK_WASM_STAGE_OPTIONAL 3 AMPK_WASM_STAGE_WEIGHTS 4"
@@ -180,22 +179,15 @@
                      "metal_ctx 3656 8 metal_active 3664 4 metal_obj_created 3668 4 metal_stats 3672 104 metal_stats.fallback_reason 3680 4 "
                      "metal_exec_step 3776 8 metal_sample_argmax 3784 8"))))
 
-  ;; Pipelines, limits and rejection reasons that ampk_metal_meta_s.als and ampk_metal_helpers.als spell as numbers.
+  ;; Metal constants that ampk_metal_meta_s.als and ampk_metal_s.als spell as numbers.
   (def- metal-consts () -> (list str)
-    (list "AMPK_MTL_F_CHECK_FINITE 65536 AMPK_MTL_PIPE_EMBED 0 AMPK_MTL_PIPE_NORM 1 AMPK_MTL_PIPE_HEAD_RMSNORM 2"
-          "AMPK_MTL_PIPE_QUANT_A8 3 AMPK_MTL_PIPE_MATMUL_DECODE 4 AMPK_MTL_PIPE_MATMUL_PREFILL 5 AMPK_MTL_PIPE_ELEM 6"
-          "AMPK_MTL_PIPE_ROPE 7 AMPK_MTL_PIPE_KV_WRITE 8 AMPK_MTL_PIPE_ATTN 9 AMPK_MTL_PIPE_ARGMAX 10"
-          "AMPK_MTL_PROF_NONE 0 AMPK_MTL_FAMILY_APPLE1 1001 AMPK_MTL_PROF_STRICT 1 AMPK_MTL_PROF_FTZ_V1 2"
-          "AMPK_MTL_PIPELINE_COUNT 12 AMPK_MTL_OK 0 AMPK_MTL_REJ_NOT_TEXT 1 AMPK_MTL_REJ_UNQUALIFIED_DEVICE 3"
-          "AMPK_MTL_REJ_UNQUALIFIED_OS 4 AMPK_MTL_REJ_MSL_HASH 5 AMPK_MTL_REJ_NO_ALLOWANCE 6"
-          "AMPK_MTL_REJ_MATRIX_DTYPE 9 AMPK_MTL_REJ_ENV_P 11 AMPK_MTL_REJ_ENV_DISPATCHES 12"
-          "AMPK_MTL_REJ_ENV_BINDINGS 13 AMPK_MTL_REJ_ENV_GRID 14 AMPK_MTL_REJ_ENV_SCRATCH 15 AMPK_MTL_REJ_ENV_SPANS 16"
-          "AMPK_MTL_REJ_ENV_WRAPPED 17 AMPK_MTL_REJ_ENV_PIPELINES 18 AMPK_MTL_REJ_ENV_VOCAB 19"
-          "AMPK_MTL_REJ_MAX_BUF_LEN 21 AMPK_MTL_REJ_FOOTPRINT 27 AMPK_MTL_REJ_POLICY 28 AMPK_MTL_REJ_BAD_PROFILE 29"
-          "AMPK_MTL_REJ_IOS_ON_MAC 2 AMPK_MTL_REJ_BUDGET 7 AMPK_MTL_REJ_DEVICE_BIND 30"))
+    (list "AMPK_MTL_OK 0 AMPK_MTL_REJ_FOOTPRINT 27 AMPK_MTL_REJ_DEVICE_BIND 30 AMPK_METAL_MSL_LEN 19986"
+          "AMPK_MTL_FAMILY_APPLE1 1001 AMPK_MTL_FAMILY_APPLE8 1008 AMPK_MTL_CMD_ERR_STEP 1 AMPK_MTL_CMD_ERR_SAMPLE 2"
+          "AMPK_MTL_BUF_WSPAN 1 AMPK_MTL_BUF_AUXSPAN 2 AMPK_MTL_BUF_ARGS 3 AMPK_MTL_RUN_CLOSE 27 AMPK_MTL_RUN_COMMAND 40"
+          "AMPK_MTL_CMD_TERMINAL 1 AMPK_MTL_CMD_SAMPLE 4 AMPK_MTL_CMD_FAULT 8 AMPK_MTL_HOST_BYTES 1288"))
 
-  ;; Metal qualification, plan-demand and test-override layouts of the 64-bit hosts, then the packets that the Apple
-  ;; leaves fill for ampk_metal.m.
+  ;; Metal qualification, plan-demand and test-override layouts of the 64-bit hosts, then the packet and the bridge
+  ;; record that ampk_metal_s.als shares with ampk_metal.m.
   (def- metal-structs () -> (list (pair str str))
     (list (cons "ampk_metal_ftz_params" "8 input_daz 0 1 tininess_rule 1 1 compare_daz 2 1 daz_sign 3 1 ftz_sign 4 1")
           (cons "ampk_metal_envelope"
@@ -209,12 +201,10 @@
                      "allowance_bytes 40 8 profile 48 4 highest_apple_gpu_family 52 4 mtl_device_name 56 8 ftz 64 8 "
                      "env 72 48"))
           (cons "ampk_mtl_packet" "168 args 0 144 pipe 144 4 gx 148 4 gy 152 4 tx 156 4 weights 160 4 aux 164 4")
-          (cons "ampk_mtl_command"
-                (cat "1168 desc 0 328 views_off 328 8 views_len 336 8 ops_off 344 8 log_off 352 8 r4_off 360 8 "
-                     "nspans 368 4 run_terminal 372 4 op_count 376 8 packets 384 336 logits 720 352 post 1072 40 "
-                     "cursor 1112 8 ctrl_off 1120 8 ready 1128 4 taken 1132 4 argmax 1136 4 post_flags 1140 4 "
-                     "cached 1144 4 token 1148 4 vocab 1152 4 max_threads 1156 4 status 1160 8"))
-          (cons "ampk_mtl_qual_state" "448 packet 0 168 scratch 168 280")
+          (cons "ampk_mtl_run"
+                (cat "304 pc 0 8 a 8 8 b 16 8 c 24 8 d 32 8 got 40 8 got2 48 8 model 56 8 host 64 8 qe 72 8 shader 80 8 "
+                     "shader_len 88 8 packet 96 8 made 104 8 valid 112 8 plan 120 8 contract 128 8 hash_ok 136 8 pos 144 8 "
+                     "rows 152 8 flags 160 8 token 168 8 reason 176 8 created 184 8 maps 192 24 state 216 88"))
           (cons "ampk_metal_open_stats"
                 (cat "104 active 0 4 profile 4 4 fallback_reason 8 4 object_created 12 4 residual_bytes 16 8 "
                      "gpu_family 32 32 os_build 64 32 allowance_bytes 96 8"))
@@ -227,18 +217,6 @@
                      "kv_base_off 56 8 kv_side_stride 64 8 kv_head_stride 72 8 in0_stride 80 4 in1_stride 84 4 "
                      "out_stride 88 4 op 92 4 flags 96 4 n_rows 100 4 pos 104 4 dim0 108 4 dim1 112 4 dim2 116 4 "
                      "dt 120 4 layout 124 4 kv_row_bytes 128 4 f0 132 4"))
-          (cons "ampk_mtl_e3_op_desc"
-                (cat "328 a 0 144 r2_off 144 8 r3_off 152 8 r0_gpu_off 160 8 kv_layer_stride 168 8 "
-                     "kv_side_stride 176 8 kv_head_stride 184 8 kv_row_bytes 192 4 emb 196 4 heads 200 4 kvh 204 4 "
-                     "hd 208 4 rope_mode 212 4 kv_fmt 216 4 pos 220 4 n_rows 224 4 pad_m 228 4 pipe 232 4 gx 236 4 "
-                     "gy 240 4 tx 244 4 w_sp 248 4 aux_sp 252 4 w_vid 256 4 aux_vid 260 4 op64 264 64"))
-          (cons "ampk_mtl_e6_logits_io"
-                (cat "352 pair 0 288 row_off 288 8 gpu_off 296 8 r4_off 304 8 log_off 312 8 row_str 320 4 n 324 4 "
-                     "v1_vid 328 4 nspans 332 4 w_sp_out 336 4 gx_out 340 4 pad0 344 8"))
-          (cons "ampk_mtl_e5_post_io"
-                "40 fp0 0 8 fp1 8 8 step_bytes 16 8 vocab 24 4 cached_valid 28 4 cached_idx 32 4 pad 36 4")
-          (cons "ampk_mtl_e4_probe_pkt"
-                "160 a 0 144 pipe 144 4 gx 148 4 tx 152 4")
           (cons "ampk_mtl_gpu_ctrl" "64 status 0 4 argmax_idx 4 4 argmax_val 8 4")))
 
   ;; The runtime layouts that differ on Wasm32.
@@ -479,7 +457,7 @@
       (cons (Size "ampk_tier" (fx* i w)) acc)
       (tier-rows (cdr ws) (fx+ i 1) w (cons (Field "ampk_tier" (car ws) (fx* i w) w) acc))))
 
-  ;; Every row of a probe. "host" and "a64" are LP64 and "wasm32" is ILP32.
+  ;; Every row of a probe. "wasm32" is ILP32 and every other target LP64.
   (def- rows ((p Probe)) -> (list Row)
     (let ((wasm (equal (probe-target p) "wasm32")) (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (cond

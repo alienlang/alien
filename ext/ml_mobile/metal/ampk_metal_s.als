@@ -1,4 +1,4 @@
-;;; C-ABI access to the immutable Metal kernel payload.
+;;; Metal kernel payload, command planner, GPU qualification and the bridge that sequences every SDK call of ampk_metal.m.
 
 (extern-blob metal-data)
 
@@ -43,7 +43,7 @@
   (r5_off u64) (r5_size u64) (slab_size u64) (per_thread_scratch u64)
   (kv_row_bytes u64) (kv_head_stride u64) (kv_side_stride u64) (kv_layer_stride u64))
 
-;; These match the C dispatch packet and command state in ampk_metal.h.
+;; One dispatch, read by mtl_encode in ampk_metal.m, then the state of one command.
 (struct-layout MetalPacket
   (args M3OpArgs) (pipe u32) (gx u32) (gy u32) (tx u32) (weights u32) (aux u32))
 (struct-layout MetalLogits (quant M3OpArgs) (matmul M3OpArgs) (hdr M6LogitsHdr))
@@ -789,6 +789,18 @@
            (set! ok (call-leaf op-packet packet (shr op 4) (bit-and op 15))))))
       (return (if (= ok 0) 0 next)))))
 
+;; Every reason that an open or a plan can be rejected for, as the stats report it:
+;;    1 not a text model or malformed plan        2 iOS app on a Mac          3 unqualified device
+;;    4 unqualified OS          5 shader hash or compile tag                  6 no allowance
+;;    7 memory budget           8 unsupported operation                       9 matrix type
+;;   10 reduction length       11 envelope P                                 12 envelope dispatches
+;;   13 envelope bindings      14 envelope grid                              15 envelope scratch
+;;   16 envelope spans         17 envelope wrapped bytes                     18 envelope pipelines
+;;   19 envelope vocabulary    20 no device                                  21 longest buffer
+;;   22 no contraction control                   23 shader compilation       24 pipeline
+;;   25 buffer over slab or weights              26 GPU qualification        27 footprint
+;;   28 profile policy         29 qualification entry                        30 live device differs from the entry
+
 ;; Map an open rejection to its error code (low byte) and message index (next byte). `created` tells whether the
 ;; rejection came after Metal objects existed.
 (def ampk_mtl_init_status ((reason i64) (created i64)) -> i64
@@ -807,3 +819,356 @@
       ((= reason 22) 0x504)
       ((= reason 5) 0x604)
       (t 0x704))))
+
+;; The record of one open, STEP, sample or close: ampk_mtl_run in ampk_metal.h. C sets pc and the inputs from model to
+;; token. The bridge asks for one operation at a time, with its words a to d. C runs it and calls again with the result
+;; rc, leaving further results in got and got2. maps holds the CPU addresses of the three buffers in bufs. The bridge
+;; owns the handles from lib to bufs until it releases them or the context takes over the device.
+(struct-layout MetalRun
+  (pc u64) (a u64) (b u64) (c u64) (d u64) (got u64) (got2 u64)
+  (model u64) (host u64) (qe u64) (shader u64) (shader_len u64) (packet u64) (made u64)
+  (valid u64) (plan u64) (contract u64) (hash_ok u64) (pos u64) (rows u64) (flags u64) (token u64)
+  (reason u64) (created u64) (maps (array u64 3))
+  (index u64) (fp0 u64) (fp1 u64) (done u64) (cmd u64) (enc u64) (lib u64) (dev u64) (bufs (array u64 3)))
+
+;; The Metal context of an open model. The buffer handles of the weight spans follow it.
+(struct-layout MetalHost (cmd MetalCommand) (dev u64) (queue u64) (slab u64) (pipes (array u64 12)))
+
+;; The ampk_model fields that the bridge uses. mlm_abi_check.aln compares each one with C.
+(struct-layout MetalSection (kind u64) (offset u64) (size u64) (align u64))
+(struct-layout MetalModel
+  (head (array u64 2)) (weights_mode u32) (ledger_slot u32) (has_tok u64) (slab_base u64) (slab_size u64)
+  (weights_base u64) (weights_size u64) (budgets (array u64 5)) (file_size u64) (count u64)
+  (sec (array MetalSection 16)) (idx (array u32 8)) (optional u64) (meta u64) (lay MetalLayout)
+  (rest (array u64 160)) (meta_sec u64) (tensors u64) (plan u64) (memplan u64) (regions (array u64 4))
+  (roles (array u64 14)) (role_size (array u64 14)) (tier (array u64 5)) (first_op u32) (op_count u32)
+  (speech (array u64 151)) (metal_ctx u64) (active u64) (stats (array u64 3)) (step_bytes u64) (tail (array u64 11)))
+
+;; Operations of ampk_metal.m, with their words and their result rc. Handles and addresses are words, and 0 is nil.
+;;   0 finish with status a                       1 drain the autorelease pool
+;;   2 write the footprint to a, or return 0      3 report that Metal objects are about to exist
+;;   4 default device                             5 highest Apple family of device a, leaving its name in got
+;;   6 whether strings a and b are equal          7 longest buffer of device a, leaving the test limit in got
+;;   8 nonzero when TENSORS a, b bytes long, or slab length c breaks the buffer limit d
+;;   9 strict library of device a from c bytes of shader source at b
+;;  10 a bytes of zeroed memory                  11 command queue of device a
+;;  12 pipeline c of library b on device a, leaving its execution width in got and largest threadgroup in got2
+;;  13 buffer of device a over the c bytes at b
+;;  14 new shared buffer of device a, b bytes long, leaving its address in got
+;;  15 save the FP environment and set the default one when a is 1, or restore it
+;;  16 ampk_mtl_qual_next after dispatch a, which leaves its packet at packet
+;;  17 encoder of a new command of queue a with b bound as the slab, leaving the command in got
+;;  18 encode packet d with pipelines a and buffers c on encoder b
+;;  19 end encoder a, then run command b unless it is 0 and return whether it completed
+;;  20 nonzero when the footprint growth from c to d exceeds a + b
+;;  21 release the b handles at a, last one first, then free memory c
+;; A step returns an operation and its word a after storing the other words, or -1 and the step to continue at with rc 0.
+
+;; The reason that rejects an open when the operation before a step returned 0, or 0 when the step takes any result:
+;; no footprint at 1, then no device, family, name, buffer limit, library, context, queue, pipeline, slab or span at 3 to
+;; 13, and a failed qualification at 15 to 20. The open continues at step 28 while nothing exists, at 21 under the
+;; qualification's FP environment, and otherwise at 22.
+(const-table zero-reasons (array u8 21) (0 27 0 20 30 30 21 0 23 7 24 24 25 25 0 26 0 26 26 0 26))
+
+;; Turn addresses from C into pointers.
+(def- as-u32 ((addr i64)) -> (values (ptr u32 mut) i64) (return (values addr 0)))
+(def- as-u64 ((addr i64)) -> (values (ptr u64 mut) i64) (return (values addr 0)))
+
+;; Return the byte length of section s, or 0 when the package has none.
+(def- section-bytes ((m (slice u8)) (s i64)) -> i64
+  (slice-sub model m 0 (sizeof MetalModel))
+  (let ((i i64 (field-at MetalModel idx model 0 (bit-and s 7))))
+    (return (if (< i 16) (load-u64 model (+ (+ (offsetof MetalModel sec) (offsetof MetalSection size)) (shl i 5))) 0))))
+
+;; Return the part of the slab that the GPU sees, everything below Region 5.
+(def- slab-bytes ((m (slice u8))) -> i64
+  (slice-sub lay m (offsetof MetalModel lay) (sizeof MetalLayout))
+  (return (field-get MetalLayout r5_off lay 0)))
+
+;; Return the number of weight spans.
+(def- span-count ((m (slice u8))) -> i64
+  (slice-sub model m 0 (sizeof MetalModel))
+  (let ((tensors (slice u8) (slice-from-addr (field-get MetalModel tensors model 0) 8)))
+    (return (load-u32 tensors 4))))
+
+;; Steps 0 to 9: refuse what needs no device, then create the device, the library and the context. No Metal object
+;; exists before step 2.
+(def- bridge-open ((s (slice u8 mut)) (m (slice u8)) (qe (slice u8)) (at i64) (pc i64) (rc i64)) -> (values i64 i64)
+  (if (or (< (len s) (sizeof MetalRun)) (< (len m) (sizeof MetalModel)) (< (len qe) (sizeof M3QualEnt))) (return (values 0 4)))
+  (let ((dev i64 (field-get MetalRun dev s 0)) (got i64 (field-get MetalRun got s 0)))
+    (cond
+      ((= pc 0)
+       (let ((why i64 (cond ((= (field-get MetalRun valid s 0) 0) 29)
+                            ((!= (field-get MetalRun plan s 0) 0) (field-get MetalRun plan s 0))
+                            ((= (field-get MetalRun contract s 0) 0) 22)
+                            ((= (field-get MetalRun hash_ok s 0) 0) 5)
+                            (t 0))))
+         (field-put! MetalRun reason s 0 why)
+         (if (!= why 0) (return (values -1 28))))
+       (return (values 2 (+ at (offsetof MetalRun fp0)))))
+      ((= pc 1)
+       (field-put! MetalRun created s 0 1)
+       (let-mv ((made (ptr u32 mut)) (unused i64)) (call-leaf as-u32 (field-get MetalRun made s 0))
+         (if (not (ptr-null? made)) (ptr-put-u32! made 0 1)))
+       (return (values 3 0)))
+      ((= pc 2) (return (values 4 0)))
+      ((= pc 3)
+       (field-put! MetalRun dev s 0 rc)
+       (return (values 5 rc)))
+      ((= pc 4)
+       (if (or (!= rc (field-get M3QualEnt fam qe 0)) (= got 0))
+         (progn (field-put! MetalRun reason s 0 30) (return (values -1 22))))
+       (field-put! MetalRun b s 0 (field-get M3QualEnt p7 qe 0))
+       (return (values 6 got)))
+      ((= pc 5) (return (values 7 dev)))
+      ((= pc 6)
+       (field-put! MetalRun b s 0 (call-leaf section-bytes m 2))
+       (field-put! MetalRun c s 0 (call-leaf slab-bytes m))
+       (field-put! MetalRun d s 0 (if (and (!= got 0) (u< got rc)) got rc))
+       (return (values 8 (field-get MetalModel tensors m 0))))
+      ((= pc 7)
+       (if (!= rc 0) (progn (field-put! MetalRun reason s 0 21) (return (values -1 22))))
+       (field-put! MetalRun b s 0 (field-get MetalRun shader s 0))
+       (field-put! MetalRun c s 0 (field-get MetalRun shader_len s 0))
+       (return (values 9 dev)))
+      ((= pc 8)
+       (field-put! MetalRun lib s 0 rc)
+       (return (values 10 (+ (sizeof MetalHost) (shl (call-leaf span-count m) 3)))))
+      ;; C passes the context as h from the next step on.
+      (else
+       (field-put! MetalRun host s 0 rc)
+       (return (values 11 dev))))))
+
+;; Steps 10 to 13: fill the context with the device, the queue, the pipelines, the slab and the weight spans.
+(def- bridge-fill ((s (slice u8 mut)) (m (slice u8)) (h (slice u8 mut)) (pc i64) (rc i64)) -> (values i64 i64)
+  (if (or (< (len s) (sizeof MetalRun)) (< (len m) (sizeof MetalModel)) (< (len h) (sizeof MetalHost))) (return (values 0 4)))
+  (let ((dev i64 (field-get MetalHost dev h 0)) (i i64 (field-get MetalRun index s 0)) (most i64 (field-get MetalRun got2 s 0)))
+    (cond
+      ((= pc 10)
+       (set! dev (field-get MetalRun dev s 0))
+       (field-put! MetalHost dev h 0 dev)
+       (field-put! MetalRun dev s 0 0)
+       (field-put! MetalCommand nspans h 0 (bit-and (call-leaf span-count m) 0xffffffff))
+       (field-put! MetalHost queue h 0 rc)
+       (set! i -1))
+      ;; Kernels rely on 32 lanes, and the widest STEP threadgroup has 128 threads.
+      ((= pc 11)
+       (if (u> i 11) (return (values 0 4)))
+       (field-at-put! MetalHost pipes h 0 i rc)
+       (if (or (!= (field-get MetalRun got s 0) 32) (u< most 128))
+         (progn (field-put! MetalRun reason s 0 24) (return (values -1 22))))
+       (if (= i 10) (field-put! MetalCommand max_threads h 0 (bit-and most 0xffffffff)))
+       (if (= i 11)
+         (progn
+           (field-put! MetalRun b s 0 (field-get MetalModel slab_base m 0))
+           (field-put! MetalRun c s 0 (call-leaf slab-bytes m))
+           (return (values 13 dev)))))
+      ((= pc 12)
+       (field-put! MetalHost slab h 0 rc)
+       (set! i -1))
+      (else
+       (let-mv ((spans (ptr u64 mut)) (unused i64)) (call-leaf as-u64 (+ (field-get MetalRun host s 0) (sizeof MetalHost)))
+         (if (or (ptr-null? spans) (u>= i (field-get MetalCommand nspans h 0))) (return (values 0 4)))
+         (ptr-put-u64! spans i rc))))
+    (set! i (+ i 1))
+    (field-put! MetalRun index s 0 i)
+    (if (< pc 12)
+      (progn
+        (field-put! MetalRun b s 0 (field-get MetalRun lib s 0))
+        (field-put! MetalRun c s 0 i)
+        (field-put! MetalRun pc s 0 11)
+        (return (values 12 dev))))
+    (if (>= i (field-get MetalCommand nspans h 0)) (return (values -1 14)))
+    (local-buf span 16)
+    (let ((tensors (slice u8) (slice-from-addr (field-get MetalModel tensors m 0) (call-leaf section-bytes m 2))))
+      (if (= (call-leaf ampk_mtl_e6_span_slice tensors i span) 0)
+        (progn (field-put! MetalRun reason s 0 25) (return (values -1 22)))))
+    (field-put! MetalRun b s 0 (+ (field-get MetalModel weights_base m 0) (load-u64 span 0)))
+    (field-put! MetalRun c s 0 (load-u64 span 8))
+    (field-put! MetalRun pc s 0 13)
+    (return (values 13 dev))))
+
+;; Steps 14 to 21: qualify the device, with index as the last finished dispatch.
+(def- bridge-qualify ((s (slice u8 mut)) (h (slice u8)) (at i64) (pc i64) (rc i64)) -> (values i64 i64)
+  (if (or (< (len s) (sizeof MetalRun)) (< (len h) (sizeof MetalHost))) (return (values 0 4)))
+  (let ((index i64 (field-get MetalRun index s 0)) (got i64 (field-get MetalRun got s 0)))
+    (cond
+      ((= pc 14)
+       (field-put! MetalRun index s 0 0)
+       (field-put! MetalRun b s 0 32768)
+       (return (values 14 (field-get MetalHost dev h 0))))
+      ;; Buffers of 32768, 2048 and 256 bytes.
+      ((= pc 15)
+       (if (u> index 2) (return (values 0 4)))
+       (field-at-put! MetalRun bufs s 0 index rc)
+       (field-at-put! MetalRun maps s 0 index got)
+       (field-put! MetalRun index s 0 (+ index 1))
+       (if (= index 2)
+         (progn
+           (field-put! MetalRun index s 0 0)
+           (return (values 15 1))))
+       (field-put! MetalRun b s 0 (if (= index 0) 2048 256))
+       (field-put! MetalRun pc s 0 15)
+       (return (values 14 (field-get MetalHost dev h 0))))
+      ((= pc 16) (return (values 16 index)))
+      ((= pc 17)
+       (field-put! MetalRun index s 0 rc)
+       (if (= rc 47) (return (values -1 21)))
+       (field-put! MetalRun b s 0 (field-at MetalRun bufs s 0 0))
+       (return (values 17 (field-get MetalHost queue h 0))))
+      ;; A packet names the weights as buffer 0 and the output as buffer 1, which follow the slab in bufs.
+      ((= pc 18)
+       (field-put! MetalRun cmd s 0 got)
+       (field-put! MetalRun enc s 0 rc)
+       (field-put! MetalRun b s 0 rc)
+       (field-put! MetalRun c s 0 (+ at (+ (offsetof MetalRun bufs) 8)))
+       (field-put! MetalRun d s 0 (field-get MetalRun packet s 0))
+       (return (values 18 (+ (field-get MetalRun host s 0) (offsetof MetalHost pipes)))))
+      ((= pc 19)
+       (field-put! MetalRun b s 0 (field-get MetalRun cmd s 0))
+       (return (values 19 (field-get MetalRun enc s 0))))
+      ;; Each dispatch drains its own command from the pool.
+      ((= pc 20)
+       (field-put! MetalRun pc s 0 16)
+       (return (values 1 0)))
+      (else (return (values 15 0))))))
+
+;; Steps 22 to 28: release the temporaries, check the footprint, then publish the context or undo the open. A close
+;; starts at step 27, which releases the context.
+(def- bridge-settle ((s (slice u8 mut)) (m (slice u8)) (qe (slice u8)) (h (slice u8)) (at i64) (pc i64) (rc i64)) -> (values i64 i64)
+  (if (or (< (len s) (sizeof MetalRun)) (< (len m) (sizeof MetalModel))) (return (values 0 4)))
+  (let ((host i64 (field-get MetalRun host s 0)) (reason i64 (field-get MetalRun reason s 0)))
+    (cond
+      ((= pc 22)
+       (field-put! MetalRun b s 0 5)
+       (field-put! MetalRun c s 0 0)
+       (return (values 21 (+ at (offsetof MetalRun lib)))))
+      ;; Autoreleased objects do not count against the allowance.
+      ((= pc 23)
+       (field-put! MetalRun index s 0 0)
+       (return (values 1 0)))
+      ((= pc 24) (return (values (if (= reason 0) 2 -1) (if (= reason 0) (+ at (offsetof MetalRun fp1)) 27))))
+      ;; An unknown footprint counts as a growth above any limit.
+      ((= pc 25)
+       (if (< (len qe) (sizeof M3QualEnt)) (return (values 0 4)))
+       (field-put! MetalRun b s 0 (if (= (field-get MetalModel weights_mode m 0) 1) (field-get MetalModel weights_size m 0) 0))
+       (field-put! MetalRun c s 0 (if (= rc 0) 0 (field-get MetalRun fp0 s 0)))
+       (field-put! MetalRun d s 0 (if (= rc 0) -1 (field-get MetalRun fp1 s 0)))
+       (return (values 20 (field-get M3QualEnt allowance qe 0))))
+      ;; Measure a second time before giving up.
+      ((= pc 26)
+       (if (= rc 0)
+         (let-mv ((ctx (ptr u64 mut)) (unused i64)) (call-leaf as-u64 (+ (field-get MetalRun model s 0) (offsetof MetalModel metal_ctx)))
+           (if (ptr-null? ctx) (return (values 0 4)))
+           (ptr-put-u64! ctx 0 host)
+           (return (values -1 28))))
+       (if (!= (field-get MetalRun index s 0) 0) (field-put! MetalRun reason s 0 27))
+       (field-put! MetalRun index s 0 1)
+       (return (values -1 24)))
+      ((= pc 27)
+       (if (< (len h) (sizeof MetalHost)) (return (values -1 28)))
+       (field-put! MetalRun host s 0 0)
+       (field-put! MetalRun b s 0 (+ 15 (field-get MetalCommand nspans h 0)))
+       (field-put! MetalRun c s 0 host)
+       (return (values 21 (+ host (offsetof MetalHost dev)))))
+      (else (return (values 0 (call-leaf ampk_mtl_init_status reason (field-get MetalRun created s 0))))))))
+
+;; Begin the command with the model's sections. A set logit mask adds flag 2.
+(def- command-start ((s (slice u8)) (m (slice u8)) (command (slice u8 mut)) (slab (slice u8 mut))) -> i64
+  (slice-sub run s 0 (sizeof MetalRun))
+  (slice-sub model m 0 (sizeof MetalModel))
+  (slice-sub state command 0 (sizeof MetalCommand))
+  (let ((logits i64 (field-at MetalModel roles model 0 4)) (off i64 -1)
+        (flags i64 (bit-or (field-get MetalRun flags run 0) (if (= (field-at MetalModel roles model 0 13) 0) 0 2))))
+    (if (!= logits 0) (set! off (- logits (field-get MetalModel slab_base model 0))))
+    (let ((plan (slice u8) (slice-from-addr (field-get MetalModel plan model 0) (call-leaf section-bytes model 4))))
+      (let ((meta (slice u8) (slice-from-addr (field-get MetalModel meta model 0) 512)))
+        (let ((lay (slice u8) (slice-from-addr (+ (field-get MetalRun model run 0) (offsetof MetalModel lay)) (sizeof MetalLayout))))
+          (return (call-leaf ampk_mtl_command_begin plan lay slab state (field-get MetalModel first_op model 0)
+                    (field-get MetalModel op_count model 0) (field-get MetalRun pos run 0) (field-get MetalRun rows run 0) off
+                    (load-u32 meta 64) flags)))))))
+
+;; Plan the next packet of the command.
+(def- command-packet ((m (slice u8)) (command (slice u8 mut))) -> i64
+  (slice-sub model m 0 (sizeof MetalModel))
+  (let ((plan (slice u8) (slice-from-addr (field-get MetalModel plan model 0) (call-leaf section-bytes model 4))))
+    (let ((memplan (slice u8) (slice-from-addr (field-get MetalModel memplan model 0) (call-leaf section-bytes model 5))))
+      (let ((tensors (slice u8) (slice-from-addr (field-get MetalModel tensors model 0) (call-leaf section-bytes model 2))))
+        (let ((meta (slice u8) (slice-from-addr (field-get MetalModel meta model 0) 512)))
+          (return (call-leaf ampk_mtl_command_next plan memplan tensors meta command)))))))
+
+;; Steps 40 to 46: run one STEP or argmax command, with index as whether the first footprint is known.
+(def- bridge-command ((s (slice u8 mut)) (m (slice u8)) (h (slice u8 mut)) (slab (slice u8 mut)) (at i64) (pc i64) (rc i64)) -> (values i64 i64)
+  ;; A closed or CPU-only model has no context.
+  (if (or (< (len s) (sizeof MetalRun)) (< (len m) (sizeof MetalModel)) (< (len h) (sizeof MetalHost))) (return (values 0 8)))
+  (slice-sub command h 0 (sizeof MetalCommand))
+  (let ((host i64 (field-get MetalRun host s 0)) (known i64 (field-get MetalRun index s 0)))
+    (cond
+      ((= pc 40)
+       (if (!= (call-leaf command-start s m command slab) 1) (return (values -1 46)))
+       (return (values 2 (+ at (offsetof MetalRun fp0)))))
+      ((= pc 41)
+       (field-put! MetalRun index s 0 rc)
+       (field-put! MetalRun b s 0 (field-get MetalHost slab h 0))
+       (return (values 17 (field-get MetalHost queue h 0))))
+      ((= pc 42)
+       (field-put! MetalRun enc s 0 rc)
+       (field-put! MetalRun cmd s 0 (field-get MetalRun got s 0))
+       (return (values -1 (if (= rc 0) 46 43))))
+      ;; Encode every packet, then run the command. A bad operation abandons it.
+      ((= pc 43)
+       (let ((next i64 (call-leaf command-packet m command)) (enc i64 (field-get MetalRun enc s 0)))
+         (if (> next 0)
+           (progn
+             (field-put! MetalRun b s 0 enc)
+             (field-put! MetalRun c s 0 (+ host (sizeof MetalHost)))
+             (field-put! MetalRun d s 0 (+ host (+ (offsetof MetalCommand first) (* (- next 1) (sizeof MetalPacket)))))
+             (field-put! MetalRun pc s 0 43)
+             (return (values 18 (+ host (offsetof MetalHost pipes))))))
+         (if (< next 0) (field-put! MetalRun index s 0 0))
+         (field-put! MetalRun b s 0 (if (< next 0) 0 (field-get MetalRun cmd s 0)))
+         (return (values 19 enc))))
+      ((= pc 44)
+       (field-put! MetalRun done s 0 (if (= rc 0) 0 1))
+       (return (values (if (= known 0) -1 2) (if (= known 0) 46 (+ at (offsetof MetalRun fp1))))))
+      ((= pc 45)
+       (if (!= rc 0) (field-put! MetalRun done s 0 (bit-or (field-get MetalRun done s 0) 2)))
+       (return (values -1 46)))
+      (else
+       (let-mv ((bytes (ptr u64 mut)) (unused-a i64)) (call-leaf as-u64 (+ (field-get MetalRun model s 0) (offsetof MetalModel step_bytes)))
+         (let-mv ((token (ptr u32 mut)) (unused-b i64)) (call-leaf as-u32 (field-get MetalRun token s 0))
+           (return (values 0 (call-leaf ampk_mtl_command_end slab command bytes token (field-get MetalRun fp0 s 0)
+                               (field-get MetalRun fp1 s 0) (field-get MetalRun done s 0))))))))))
+
+;; Advance one open (pc 0), close (27) or command (40) with the result rc of the last operation, and return the next one.
+;; h is the context, empty while there is none, and slab the slab of the model.
+(def ampk_mtl_bridge_next ((s (slice u8 mut)) (h (slice u8 mut)) (slab (slice u8 mut)) (rc i64)) -> i64
+  (if (< (len s) (sizeof MetalRun)) (return 0))
+  (let ((m (slice u8) (slice-from-addr (field-get MetalRun model s 0) (sizeof MetalModel))))
+    (let ((qe (slice u8) (slice-from-addr (field-get MetalRun qe s 0) (if (= (field-get MetalRun qe s 0) 0) 0 (sizeof M3QualEnt)))))
+      (while (= 1 1)
+        (let ((pc i64 (field-get MetalRun pc s 0))
+              (op i64 -1)
+              (a i64 0)
+              (at i64 (slice-addr s)))
+          (field-put! MetalRun pc s 0 (+ pc 1))
+          (cond
+            ((and (< pc 21) (= rc 0) (!= (table-ref zero-reasons pc) 0))
+             (field-put! MetalRun reason s 0 (table-ref zero-reasons pc))
+             (set! a
+               (cond
+                 ((< pc 2) 28)
+                 ((< pc 17) 22)
+                 (t 21))))
+            ((< pc 10) (let-mv ((o i64) (w i64)) (call-leaf bridge-open s m qe at pc rc) (set! op o) (set! a w)))
+            ((< pc 14) (let-mv ((o i64) (w i64)) (call-leaf bridge-fill s m h pc rc) (set! op o) (set! a w)))
+            ((< pc 22) (let-mv ((o i64) (w i64)) (call-leaf bridge-qualify s h at pc rc) (set! op o) (set! a w)))
+            ((< pc 40) (let-mv ((o i64) (w i64)) (call-leaf bridge-settle s m qe h at pc rc) (set! op o) (set! a w)))
+            (else (let-mv ((o i64) (w i64)) (call-leaf bridge-command s m h slab at pc rc) (set! op o) (set! a w))))
+          (if (>= op 0)
+            (progn
+              (field-put! MetalRun a s 0 a)
+              (return op)))
+          (field-put! MetalRun pc s 0 a)
+          (set! rc 0)))))
+  (return 0))

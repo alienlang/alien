@@ -1,0 +1,346 @@
+;;; Drive the Metal bridge of ampk_metal_s.als with a scripted SDK: opens, STEP and argmax commands and closes, with every
+;;; operation failing in turn. The caller owns the memory, so one check runs with plain and with tagged addresses.
+(module mlm_metal_bridge
+  (export memory-bytes check)
+
+  (extern-c bridge "ampk_mtl_bridge_next"
+    ((s c-ptr) (sn i64) (h c-ptr) (hn i64) (slab c-ptr) (bn i64) (rc c-ptr)) -> i64)
+
+  ;; The first nonempty string of the forms, which run in order until then.
+  (defmacro first-bad (form . rest)
+    (if (null rest) form (list 'let (list (list 'complaint-found form)) (list 'if '(equal complaint-found "") (cons 'first-bad rest) 'complaint-found))))
+
+  ;; Bytes of zeroed memory that check needs.
+  (def memory-bytes () -> i64 32768)
+
+  ;; Offsets in that memory: the run record, qualification entry, model, context, sections, slab and caller words.
+  (def- run-at () -> i64 0)
+  (def- qe-at () -> i64 512)
+  (def- model-at () -> i64 1024)
+  (def- host-at () -> i64 5120)
+  (def- tensors-at () -> i64 6656)
+  (def- meta-at () -> i64 6912)
+  (def- plan-at () -> i64 7424)
+  (def- memplan-at () -> i64 7680)
+  (def- slab-at () -> i64 8192)
+  (def- made-at () -> i64 28680)
+  (def- token-at () -> i64 28696)
+  (def- packet-at () -> i64 28704)
+
+  ;; What one script changes: occurrences lo to hi of operation op fail, and twist picks an odd answer.
+  (struct Script (op i64) (lo i64) (hi i64) (twist i64))
+
+  ;; The state of the scripted SDK: live handles, the FP environment, operations newest first, and the first bad word.
+  (struct Sdk (live (list int)) (env i64) (ops (list i64)) (bad str))
+
+  ;; A run's status and what the SDK saw.
+  (struct Result (status int) (sdk Sdk))
+
+  ;; The address off bytes into mem.
+  (def- addr ((mem int) (off i64)) -> int !ffi (ffi-ptr-add mem off))
+
+  ;; Read or write word i of the run record.
+  (def- run-word ((mem int) (i i64)) -> int !ffi (ffi-read-ptr mem (fx+ (run-at) (fx* i 8))))
+  (def- set-run ((mem int) (i i64) (v int)) -> i64 !ffi (progn (ffi-write-ptr mem (fx+ (run-at) (fx* i 8)) v) 0))
+
+  ;; A model word by its byte offset.
+  (def- set-model ((mem int) (off i64) (v int)) -> i64 !ffi (progn (ffi-write-ptr mem (fx+ (model-at) off) v) 0))
+
+  ;; How often op is in ops.
+  (def- times ((op i64) (ops (list i64)) (n i64)) -> i64
+    (if (null ops) n (times op (cdr ops) (if (fx= (car ops) op) (fx+ n 1) n))))
+
+  ;; The most commands that the autorelease pool holds at once: encoders (17) since a drain (1), of which now are live.
+  (def- peak-commands ((ops (list i64)) (now i64) (peak i64)) -> i64
+    (if (null ops) peak
+      (let ((n (cond ((fx= (car ops) 17) (fx+ now 1)) ((fx= (car ops) 1) 0) (t now))))
+        (peak-commands (cdr ops) n (if (fx> n peak) n peak)))))
+
+  ;; Handle n of operation op. Handles share the top byte of mem, so a signed test of one fails when that byte is tagged.
+  (def- handle ((mem int) (op i64) (n i64)) -> int !ffi (addr mem (fx+ (fx+ 65536 (fx* op 1024)) n)))
+
+  ;; Fill the sections of a model with one Q8_0 LOGITS matrix of 64 rows, its input buffer and two weight spans.
+  (def- write-sections ((mem int)) -> i64 !ffi
+    (let ((ten (addr mem (tensors-at))) (plan (addr mem (plan-at))) (mp (addr mem (memplan-at))))
+      (ffi-write-i32 ten 0 1) (ffi-write-i32 ten 4 2)
+      (ffi-write-u16 ten 20 8) (ffi-write-i32 ten 32 128) (ffi-write-u64 ten 48 512)
+      (ffi-write-u64 ten 88 4096) (ffi-write-u64 ten 96 4096) (ffi-write-u64 ten 104 512)
+      (ffi-write-i32 plan 4 1) (ffi-write-i32 plan 8 2)
+      (ffi-write-i32 plan 16 1) (ffi-write-u64 plan 24 64) (ffi-write-i32 plan 32 256)
+      (ffi-write-i32 plan 48 2147483648) (ffi-write-i32 plan 72 64)
+      (ffi-write-u16 plan 80 21) (ffi-write-i32 plan 92 1)
+      (ffi-write-u16 mp 8 2) (ffi-write-u64 mp 56 1024)
+      (ffi-write-i32 mem (fx+ (meta-at) 64) 64)
+      0))
+
+  ;; Fill the model fields that the bridge reads, and a qualification entry with a 1000-byte allowance.
+  (def- write-model ((mem int)) -> i64 !ffi
+    (let ((sec (fx+ (model-at) 120)) (idx (fx+ (model-at) 632)))
+      (ffi-write-i32 mem (fx+ (model-at) 16) 1)
+      (set-model mem 32 (addr mem (slab-at))) (set-model mem 40 20480)
+      (set-model mem 48 (addr mem 4096)) (set-model mem 56 300)
+      ;; Sections TENSORS, PLAN and MEMPLAN are in slots 3, 1 and 5.
+      (ffi-write-i32 mem (fx+ idx 8) 3) (ffi-write-i32 mem (fx+ idx 16) 1) (ffi-write-i32 mem (fx+ idx 20) 5)
+      (ffi-write-u64 mem (fx+ sec 112) 112) (ffi-write-u64 mem (fx+ sec 48) 144) (ffi-write-u64 mem (fx+ sec 176) 80)
+      (set-model mem 672 (addr mem (meta-at)))
+      (set-model mem 696 64) (set-model mem 720 2048) (set-model mem 752 8192) (set-model mem 768 20000)
+      (set-model mem 2120 (addr mem (tensors-at))) (set-model mem 2128 (addr mem (plan-at))) (set-model mem 2136 (addr mem (memplan-at)))
+      (set-model mem 2208 (addr mem (fx+ (slab-at) 16384)))
+      (ffi-write-i32 mem (fx+ (model-at) 2444) 1)
+      (ffi-write-u64 mem (fx+ (qe-at) 40) 1000) (ffi-write-i32 mem (fx+ (qe-at) 52) 1009)
+      (ffi-write-ptr mem (fx+ (qe-at) 56) (addr mem 600))
+      0))
+
+  ;; Start a record at step pc. Its canary, the model's and the context's hold a sentinel.
+  (def- start ((mem int) (pc i64)) -> i64 !ffi
+    (ffi-memset mem 0 304)
+    (set-run mem 0 pc) (set-run mem 7 (addr mem (model-at))) (set-run mem 9 (addr mem (qe-at)))
+    (set-run mem 10 (addr mem 640)) (set-run mem 11 19986) (set-run mem 12 (addr mem (packet-at))) (set-run mem 13 (addr mem (made-at)))
+    (set-run mem 14 1) (set-run mem 16 1) (set-run mem 17 1)
+    (ffi-memset (addr mem 304) 165 8) (ffi-memset (addr mem (fx+ (model-at) 3792)) 165 8) (ffi-memset (addr mem (fx+ (host-at) 1304)) 165 8)
+    (ffi-memset (addr mem (made-at)) 165 16)
+    0)
+
+  ;; Whether n sentinel bytes follow off.
+  (def- sentinel-p ((mem int) (off i64) (n i64)) -> bool !ffi
+    (or (fx= n 0) (and (fx= (ffi-read-u8 mem off) 165) (sentinel-p mem (fx+ off 1) (fx- n 1)))))
+
+  ;; Whether nothing was written past the record, the model, the context and the int at made.
+  (def- bounds-p ((mem int)) -> bool !ffi
+    (and (sentinel-p mem 304 8) (sentinel-p mem (fx+ (model-at) 3792) 8) (sentinel-p mem (fx+ (host-at) 1304) 8)
+         (sentinel-p mem (fx+ (made-at) 4) 12)))
+
+  ;; Whether the words of the nth op of an open or a close are the ones that ampk_metal.m expects.
+  (def- open-words-p ((mem int) (op i64) (n i64) (twist i64) (ops (list i64))) -> bool !ffi
+    (let* ((a (run-word mem 1)) (b (run-word mem 2)) (c (run-word mem 3)) (d (run-word mem 4))
+           (dev (handle mem 4 1)) (host (addr mem (host-at)))
+           (weights (addr mem 4096)))
+      (cond
+        ((fx= op 2) (= a (addr mem (if (fx= n 1) 224 232))))
+        ((or (fx= op 5) (fx= op 7) (fx= op 11)) (= a dev))
+        ((fx= op 6) (and (= a (addr mem 700)) (= b (addr mem 600))))
+        ((fx= op 8) (and (= a (addr mem (tensors-at))) (= b (if (fx= twist 9) 100 112)) (= c 20000) (= d (if (fx= twist 5) 100 1073741824))))
+        ((fx= op 9) (and (= a dev) (= b (addr mem 640)) (= c 19986)))
+        ((fx= op 10) (= a 1304))
+        ((fx= op 12) (and (= a dev) (= b (handle mem 9 1)) (= c (fx- n 1))))
+        ((fx= op 13)
+         (and (= a dev) (= b (cond ((fx= n 1) (addr mem (slab-at))) ((fx= n 2) weights) (t (addr weights 4096))))
+              (= c (cond ((fx= n 1) 20000) ((fx= n 2) 4096) (t 512)))))
+        ((fx= op 14) (and (= a dev) (= b (cond ((fx= n 1) 32768) ((fx= n 2) 2048) (t 256)))))
+        ((fx= op 15) (= a (if (fx= n 1) 1 0)))
+        ((fx= op 16) (and (= a (fx- n 1)) (= (run-word mem 24) (handle mem 30 1)) (= (run-word mem 26) (handle mem 30 3))))
+        ((fx= op 17) (and (= a (handle mem 11 1)) (= b (handle mem 14 1))))
+        ((fx= op 18) (and (= a (addr host 1192)) (= b (handle mem 17 1)) (= c (addr mem 288))
+                          (= d (addr mem (packet-at)))))
+        ((fx= op 19) (and (= a (handle mem 17 1)) (= b (handle mem 17 2))))
+        ((fx= op 20) (and (= a 1000) (= b (if (fx= twist 8) 0 300)) (or (= c 5000) (= c 0))
+                          (= d (if (= c 0) 18446744073709551615 (fx* 5000 (times 2 ops 0))))))
+        ((fx= op 21) (or (and (= a (addr mem 264)) (= b 5) (= c 0)) (and (= a (addr host 1168)) (= c host))))
+        (t t))))
+
+  ;; Whether the words of the nth op of a command are right: its packets are quantize, decode and argmax.
+  (def- command-words-p ((mem int) (op i64) (n i64)) -> bool !ffi
+    (let* ((a (run-word mem 1)) (b (run-word mem 2)) (c (run-word mem 3)) (d (run-word mem 4)) (host (addr mem (host-at)))
+           (first (addr host 384)))
+      (cond
+        ((fx= op 17) (and (= a (handle mem 11 1)) (= b (handle mem 13 1))))
+        ((fx= op 18)
+         (and (= a (addr host 1192)) (= b (handle mem 17 1)) (= c (addr host 1288))
+              (cond
+                ;; Row 2 of the buffer at Region 2 + 1024 + 64 enters the quantizer.
+                ((fx= n 1) (and (= d first) (= (ffi-read-u32 d 144) 3) (= (ffi-read-u64 d 8) 3648)))
+                ((fx= n 2) (and (= d (addr first 168)) (= (ffi-read-u32 d 144) 4) (= (ffi-read-u64 d 32) 512)
+                                (= (ffi-read-u32 d 148) 4) (= (ffi-read-u32 d 160) 0) (= (ffi-read-u64 d 24) 16384)))
+                (t (and (= d first) (= (ffi-read-u32 d 144) 10) (= (ffi-read-u32 d 108) 64) (= (ffi-read-u32 d 156) 256))))))
+        ((fx= op 19) (and (= a (handle mem 17 1)) (or (= b 0) (= b (handle mem 17 2)))))
+        (t t))))
+
+  ;; Drop h from live. A handle that is not there leaves -1.
+  (def- drop-handle ((h int) (live (list int))) -> (list int)
+    (cond ((null live) (list -1))
+          ((= (car live) h) (cdr live))
+          (t (cons (car live) (drop-handle h (cdr live))))))
+
+  ;; Release the n handles at p, last one first, then memory.
+  (def- release ((p int) (n i64) (memory int) (live (list int))) -> (list int) !ffi
+    (let* ((h (if (fx= n 0) memory (ffi-read-ptr p (fx* (fx- n 1) 8)))) (rest (if (= h 0) live (drop-handle h live))))
+      (if (fx= n 0) rest (release p (fx- n 1) memory rest))))
+
+  ;; Answer the nth op: its result rc, after storing got and got2.
+  (def- answer ((mem int) (op i64) (n i64) (twist i64)) -> int !ffi
+    (cond
+      ((fx= op 2) (progn (ffi-write-u64 (run-word mem 1) 0 (fx* 5000 n)) 1))
+      ((fx= op 5) (progn (set-run mem 5 (if (fx= twist 2) 0 (addr mem 700))) (if (fx= twist 1) 1008 1009)))
+      ((fx= op 7) (progn (set-run mem 5 (cond ((fx= twist 5) 100) ((fx= twist 6) 2147483648) (t 0))) 1073741824))
+      ((fx= op 10) (progn (ffi-memset (addr mem (host-at)) 0 1304) (addr mem (host-at))))
+      ((fx= op 12)
+       (progn (set-run mem 5 (if (and (fx= twist 3) (fx= n 7)) 16 32))
+              (set-run mem 6 (cond ((and (fx= twist 4) (fx= n 7)) 127) ((fx= n 11) 512) (t 128)))
+              (handle mem op n)))
+      ((or (fx= op 4) (fx= op 9) (fx= op 11) (fx= op 13)) (handle mem op n))
+      ((fx= op 14) (progn (set-run mem 5 (handle mem 30 n)) (handle mem op n)))
+      ((fx= op 16) n)
+      ((fx= op 17) (progn (set-run mem 5 (handle mem 17 2)) (handle mem 17 1)))
+      ((fx= op 19)
+       (progn (if (= (run-word mem 2) 0) nil
+                (progn (ffi-write-i32 mem (fx+ (slab-at) 64) (if (fx= twist 7) 5 0)) (ffi-write-i32 mem (fx+ (slab-at) 68) 7)))
+              (if (= (run-word mem 2) 0) 0 1)))
+      ((fx= op 6) 1)
+      ;; A footprint that could not be read arrives as growth from 0 to the largest word.
+      ((fx= op 20) (if (and (= (run-word mem 3) 0) (= (run-word mem 4) 18446744073709551615)) 1 0))
+      (t 0)))
+
+  ;; The first thing wrong with op, or "". Footprints are read outside the qualification's FP environment and its
+  ;; dispatches run inside it.
+  (def- complaint ((mem int) (op i64) (n i64) (sdk Sdk) (command bool) (twist i64)) -> str !ffi
+    (cond
+      ((not (equal (Sdk-bad sdk) "")) (Sdk-bad sdk))
+      ((not (if command (command-words-p mem op n) (open-words-p mem op n twist (Sdk-ops sdk)))) (cat "words of operation " (str op) " " (str n)))
+      ((and (not command)
+         (not
+           (fx= (Sdk-env sdk)
+             (cond
+               ((and (fx>= op 16) (fx<= op 19)) 1)
+               ((or (fx= op 15) (fx= op 1)) (Sdk-env sdk))
+               (t 0)))))
+       (cat "FP environment at operation " (str op)))
+      (t "")))
+
+  ;; Run the record until it finishes.
+  (def- run ((mem int) (s Script) (command bool) (rc int) (sdk Sdk)) -> Result !ffi
+    (let* ((host (run-word mem 8))
+           (op (bridge mem 304 host (if (= host 0) 0 1288) (addr mem (slab-at)) 20480 rc))
+           (n (fx+ (times op (Sdk-ops sdk) 0) 1)) (ops (cons op (Sdk-ops sdk)))
+           (bad (complaint mem op n sdk command (Script-twist s)))
+           (fails (and (fx= op (Script-op s)) (fx>= n (Script-lo s)) (fx<= n (Script-hi s)))))
+      (cond
+        ((fx= op 0) (make-Result (run-word mem 1) (make-Sdk (Sdk-live sdk) (Sdk-env sdk) (Sdk-ops sdk) bad)))
+        ((fx> (len ops) 400) (make-Result -1 (make-Sdk nil 0 ops "endless run")))
+        ((fx= op 21)
+         (let ((r (release (run-word mem 1) (ffi-read-i64-fx mem 16) (run-word mem 3) (Sdk-live sdk))))
+           (run mem s command 0 (make-Sdk r (Sdk-env sdk) ops (if (member -1 r) "release of a dead handle" bad)))))
+        (fails (run mem s command (if (or (fx= op 8) (fx= op 20)) 1 0) (make-Sdk (Sdk-live sdk) (Sdk-env sdk) ops bad)))
+        (t (let ((r (answer mem op n (Script-twist s))))
+             (run mem s command r
+                  (make-Sdk (if (or (fx= op 4) (and (fx>= op 9) (fx<= op 14))) (cons r (Sdk-live sdk)) (Sdk-live sdk))
+                            (if (fx= op 15) (fxand (ffi-read-i64-fx mem 8) 1) (Sdk-env sdk)) ops bad)))))))
+
+  ;; An SDK that has done nothing yet, with these live handles.
+  (def- fresh ((live (list int))) -> Sdk (make-Sdk live 0 nil ""))
+
+  ;; Open the model under s and check the outcome. A rejection for reason leaves no handle and no context.
+  (def- open-case ((mem int) (s Script) (reason i64) (status i64)) -> str !ffi
+    (start mem 0)
+    (set-model mem 3656 0)
+    ;; Twist 8 copies the weights, which the allowance then covers. Twist 9 cuts the second span off TENSORS.
+    (ffi-write-i32 mem (fx+ (model-at) 16) (if (fx= (Script-twist s) 8) 0 1))
+    (set-model mem 232 (if (fx= (Script-twist s) 9) 100 112))
+    (let* ((r (run mem s nil 0 (fresh nil))) (sdk (Result-sdk r)) (label (cat "open, operation " (str (Script-op s)) " " (str (Script-lo s))
+                                                                              " twist " (str (Script-twist s)) ": "))
+           (host (addr mem (host-at))))
+      (cond
+        ((not (equal (Sdk-bad sdk) "")) (cat label (Sdk-bad sdk)))
+        ;; Each qualification dispatch drains its command before the next one starts.
+        ((fx> (peak-commands (Sdk-ops sdk) 0 0) 1) (cat label "live commands " (str (peak-commands (Sdk-ops sdk) 0 0))))
+        ((not (and (= (run-word mem 22) reason) (= (Result-status r) status)))
+         (cat label "reason " (str (run-word mem 22)) " status " (str (Result-status r))))
+        ((not (and (fx= (Sdk-env sdk) 0) (bounds-p mem))) (cat label "FP environment or bounds"))
+        ((not (= (run-word mem 23) (if (or (fx= status 259) (fx= status 1028)) 0 1))) (cat label "created"))
+        ((not (= (ffi-read-u32 mem (made-at)) (if (= (run-word mem 23) 1) 1 2779096485))) (cat label "made"))
+        ((fx= reason 0)
+         (if (and (= (ffi-read-ptr mem (fx+ (model-at) 3656)) host) (fx= (len (Sdk-live sdk)) 18) (fx= (times 17 (Sdk-ops sdk) 0) 46)
+                  (= (ffi-read-u32 host 368) 2) (= (ffi-read-u32 host 1156) 512) (= (ffi-read-ptr host 1296) (handle mem 13 3)))
+           "" (cat label "context")))
+        ((not (and (= (ffi-read-ptr mem (fx+ (model-at) 3656)) 0) (= (run-word mem 8) 0) (null (Sdk-live sdk)))) (cat label "leaked handle"))
+        (t ""))))
+
+  ;; Fail each of the occurrences lo to hi of op in turn. Each must reject for reason.
+  (def- open-faults ((mem int) (op i64) (lo i64) (hi i64) (reason i64) (status i64)) -> str !ffi
+    (if (fx> lo hi) ""
+      (let ((bad (open-case mem (make-Script op lo lo 0) reason status)))
+        (if (equal bad "") (open-faults mem op (fx+ lo 1) hi reason status) bad))))
+
+  ;; A refusal before any SDK call: input word i holds v.
+  (def- gate-case ((mem int) (i i64) (v i64) (reason i64) (status i64)) -> str !ffi
+    (start mem 0)
+    (set-run mem i v)
+    (let ((r (run mem (make-Script 0 0 0 0) nil 0 (fresh nil))))
+      (if (and (null (Sdk-ops (Result-sdk r))) (= (run-word mem 22) reason) (= (Result-status r) status) (= (run-word mem 23) 0) (bounds-p mem))
+        "" (cat "gate " (str reason)))))
+
+  ;; Every rejection of an open, the retried footprint and the accepted limits.
+  (def- check-opens ((mem int)) -> str !ffi
+    (first-bad
+      (gate-case mem 14 0 29 1028) (gate-case mem 15 12 12 1796)
+      (gate-case mem 16 0 22 1284) (gate-case mem 17 0 5 1540)
+      (open-faults mem 2 1 1 27 259) (open-faults mem 4 1 1 20 4) (open-faults mem 5 1 1 30 4)
+      (open-faults mem 6 1 1 30 4) (open-faults mem 7 1 1 21 4) (open-faults mem 8 1 1 21 4)
+      (open-faults mem 9 1 1 23 4) (open-faults mem 10 1 1 7 771) (open-faults mem 11 1 1 24 4)
+      (open-faults mem 12 1 12 24 4) (open-faults mem 13 1 3 25 4) (open-faults mem 14 1 3 26 4)
+      (open-faults mem 16 1 47 26 4) (open-faults mem 17 1 46 26 4) (open-faults mem 19 1 46 26 4)
+      ;; One bad footprint is measured again, and two reject.
+      (open-faults mem 2 2 2 0 0) (open-faults mem 20 1 1 0 0)
+      (open-case mem (make-Script 2 2 3 0) 27 515) (open-case mem (make-Script 20 1 2 0) 27 515)
+      (open-case mem (make-Script 0 0 0 1) 30 4) (open-case mem (make-Script 0 0 0 2) 30 4)
+      (open-case mem (make-Script 0 0 0 3) 24 4) (open-case mem (make-Script 0 0 0 4) 24 4)
+      (open-case mem (make-Script 0 0 0 5) 0 0) (open-case mem (make-Script 0 0 0 6) 0 0)
+      (open-case mem (make-Script 0 0 0 8) 0 0) (open-case mem (make-Script 0 0 0 9) 25 4)
+      (open-case mem (make-Script 0 0 0 0) 0 0)))
+
+  ;; Run one command with these flags and compare its status and operations, oldest first.
+  (def- command-case ((mem int) (label str) (s Script) (flags i64) (status i64) (want (list i64))) -> str !ffi
+    (start mem 40)
+    (set-run mem 8 (addr mem (host-at)))
+    (set-run mem 19 3) (set-run mem 20 flags) (set-run mem 21 (if (fx= (fxand flags 4) 0) 0 (addr mem (token-at))))
+    (let* ((r (run mem s t 0 (fresh nil))) (ops (reverse (Sdk-ops (Result-sdk r)))))
+      (cond ((not (equal (Sdk-bad (Result-sdk r)) "")) (cat "command " label ": " (Sdk-bad (Result-sdk r))))
+            ((not (and (= (Result-status r) status) (equal ops want) (bounds-p mem)))
+             (cat "command " label ": status " (str (Result-status r)) " operations " (str ops)))
+            (t ""))))
+
+  ;; Commands of the open context: a STEP with its fused argmax, the cached sample, and each way to fail.
+  (def- check-commands ((mem int)) -> str !ffi
+    (let ((clean (make-Script 0 0 0 0)) (token (fx+ (model-at) 2280)) (logits (fx+ (model-at) 2208)) (full (list 2 17 18 18 18 19 2)))
+      (first-bad
+        (progn (set-model mem 3696 0) (command-case mem "STEP" clean 1 0 full))
+        (if (= (ffi-read-u64 mem (fx+ (model-at) 3696)) 5000) "" "STEP footprint")
+        (progn (ffi-memset (addr mem (token-at)) 165 8) (command-case mem "cached sample" clean 4 0 nil))
+        (if (and (= (ffi-read-u32 mem (token-at)) 7) (sentinel-p mem (fx+ (token-at) 4) 4)) "" "sampled token")
+        (command-case mem "without its terminal" clean 0 0 (list 2 17 19 2))
+        (command-case mem "injected fault" clean 9 8 nil)
+        (command-case mem "no encoder" (make-Script 17 1 1 0) 1 8 (list 2 17))
+        (command-case mem "incomplete" (make-Script 19 1 1 0) 1 8 full)
+        (command-case mem "GPU status" (make-Script 0 0 0 7) 1 5 full)
+        (command-case mem "no first footprint" (make-Script 2 1 1 0) 1 0 (list 2 17 18 18 18 19))
+        (progn (ffi-write-ptr mem token mem) (command-case mem "masked" clean 1 0 (list 2 17 18 18 19 2)))
+        (command-case mem "masked without its terminal" clean 0 0 (list 2 17 19 2))
+        (progn (ffi-write-ptr mem token 0) (ffi-write-ptr mem logits 0)
+               (command-case mem "no logits" clean 1 8 (list 2 17 19)))
+        (progn (ffi-write-ptr mem logits (addr mem (fx+ (slab-at) 16384))) (check-closed mem)))))
+
+  ;; A command without a context fails before any SDK call.
+  (def- check-closed ((mem int)) -> str !ffi
+    (start mem 40)
+    (let ((r (run mem (make-Script 0 0 0 0) t 0 (fresh nil))))
+      (if (and (= (Result-status r) 8) (null (Sdk-ops (Result-sdk r)))) "" "command after close")))
+
+  ;; Close the open context, which releases its 17 handles and its memory. Closing again does nothing.
+  (def- check-close ((mem int)) -> str !ffi
+    (let* ((live (append (list (handle mem 4 1) (handle mem 11 1) (handle mem 13 1) (handle mem 13 2) (handle mem 13 3) (addr mem (host-at)))
+                         (pipes mem 12 nil)))
+           (_ (start mem 27)) (_1 (set-run mem 8 (addr mem (host-at))))
+           (r (Result-sdk (run mem (make-Script 0 0 0 0) nil 0 (fresh live))))
+           (_2 (start mem 27)) (again (Result-sdk (run mem (make-Script 0 0 0 0) nil 0 (fresh nil)))))
+      (cond ((not (equal (Sdk-bad r) "")) (cat "close: " (Sdk-bad r)))
+            ((and (null (Sdk-live r)) (equal (Sdk-ops r) (list 21)) (null (Sdk-ops again))) "")
+            (t "close"))))
+
+  ;; The first n pipeline handles.
+  (def- pipes ((mem int) (n i64) (acc (list int))) -> (list int) !ffi
+    (if (fx= n 0) acc (pipes mem (fx- n 1) (cons (handle mem 12 n) acc))))
+
+  ;; Run every case over the zeroed memory at mem. Return the first complaint, or "".
+  (def check ((mem int)) -> str !ffi
+    (write-sections mem)
+    (write-model mem)
+    (first-bad (check-opens mem) (check-commands mem) (check-close mem))))

@@ -1,6 +1,7 @@
 ;;; AArch64 Linux TBI regression for Android's 0xb4 heap tag. Keep the original addresses for release.
 (import rt_io :as io)
 (import rt_f32_abi :as f32)
+(import mlm_metal_bridge :as mb)
 
 (extern-c validate-prefix "ampk_validate_prefix" ((p c-ptr) (n u64) (wasm i64) (info c-ptr) (d c-ptr)) -> i64)
 (extern-c validate-tensors "ampk_validate_tensors" ((p c-ptr) (n u64) (info c-ptr) (d c-ptr)) -> i64)
@@ -127,11 +128,14 @@
     ((not (tokenizer-ok (ffi-ptr-add b 10592))) "tokenizer")
     ((not (metal-ok (ffi-ptr-add b 10624) plain)) "Metal META/E3")
     ((not (dot-ok (ffi-ptr-add b 10752) plain 0)) "scalar/NEON")
-    (t "")))
+    (t (let ((bad (mb/check (ffi-ptr-add b 10880)))) (if (equal bad "") "" (cat "Metal bridge: " bad))))))
+
+;; The records of the leaves, then the memory of the Metal bridge check.
+(def- block-bytes () -> i64 (fx+ 10880 (mb/memory-bytes)))
 
 ;; Use untagged addresses for file I/O and allocation release. All tagged accesses are userspace loads or stores.
 (def main () -> i64 (!io !fs !ffi)
-  (let* ((b (io/x-buf-alloc 10880)) (plain (io/x-buf-alloc 128))
+  (let* ((b (io/x-buf-alloc (block-bytes))) (plain (io/x-buf-alloc 128))
          (n (if (= plain 0) -1 (io/x-read-file (cadr (sys-argv)) plain)))
          (pkg (if (fx< n 0) 0 (ffi-read-ptr plain 0)))
          (bad (cond
@@ -141,7 +145,7 @@
                 (t (progn (ffi-write-i64 plain 0 0) (check-leaves (tag pkg) n (tag b) plain))))))
     (io/x-file-free pkg n)
     (io/x-buf-free plain 128)
-    (io/x-buf-free b 10880)
+    (io/x-buf-free b (block-bytes))
     (if (equal bad "")
-      (progn (print "[PASS] AArch64 0xb4 tagged heap: validators, layout, Whisper, XXH64, sampler, tokenizer, Metal META/E3, scalar/NEON") 0)
+      (progn (print "[PASS] AArch64 0xb4 tagged heap: validators, layout, Whisper, XXH64, sampler, tokenizer, Metal META/E3/bridge, scalar/NEON") 0)
       (progn (print-err (cat "[FAIL] AArch64 0xb4 tagged heap: " bad)) 1))))
