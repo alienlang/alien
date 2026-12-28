@@ -7,11 +7,24 @@
           NumScan make-numscan numscan-rc numscan-st numscan-me numscan-ee numscan-digits scan-num
           fix-num-text text-to-real IntScan make-intscan intscan-rc intscan-val text-to-int
           real-to-int-box real-int-p real-same-as-int real-text hex-text real-text-e20 fmt-fixed
-          round-fixed-f64 shl64-box shr64-box clamp32-box tdiv-box tmod-box bit-op-box)
+          round-fixed-f64 shl64-box shr64-box clamp32-box tdiv-box tmod-box bit-op-box real-ord int-ord)
 
   ;; Signed 64-bit integer box preserving the full SQLite range past 61-bit fixnums.
   (struct Box64 (v i64))
 
+  ;; A u64 result known to be below 2^60 as an i64.
+  (defmacro small-u64 (x) `(let ((x# ,x)) (if (fixnump x#) x# 0)))
+  ;; Sort class (1 when equal ranks imply equal values, else 3), rank and empty text of a number. Ranks keep the order of
+  ;; doubles in [0, 2^59): the top 59 bits of the magnitude, mirrored below 2^58 for negative numbers.
+  (def real-ord ((r f64)) -> (values i64 i64 str)
+    (let* ((neg (f64< r 0.0))
+           (w (f64->bits (if neg (f64- 0.0 r) (f64+ r 0.0))))
+           (k (small-u64 (u64-shr w 5))))
+      (values (if (u64= (u64-and w 31) 0) 1 3) (if neg (fx- 288230376151711744 k) (fx+ 288230376151711744 k)) "")))
+  ;; real-ord of the double nearest to a 64-bit integer.
+  (def int-ord ((i int)) -> (values i64 i64 str)
+    (bind (c k s) (real-ord (f64 i))
+      (values (if (and (fixnump i) (fx> i -9007199254740992) (fx< i 9007199254740992)) c 3) k s)))
   ;; True when the f64 is NaN.
   (def nan-p ((x f64)) -> bool (not (f64= x x)))
   ;; Positive infinity (IEEE-754 zero-alloc constant, no string parsing).

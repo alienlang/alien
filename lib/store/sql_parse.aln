@@ -124,9 +124,14 @@
     (let ((t0 (tk p i)))
       (or (fx= (tok-kind t0) 2) (and (fx= (tok-kind t0) 1) (not (reserved-p (tok-text t0)))))))
 
-  ;; Lookup name of the identifier at i, lowercased whether quoted or not (SQLite names are case-insensitive).
+  ;; Lookup name of an identifier token, lowercased whether quoted or not (SQLite names are case-insensitive). The lexer
+  ;; already lowercased unquoted ones.
+  (def- tok-name ((t0 Tok)) -> str
+    (if (fx= (tok-kind t0) 1) (tok-text t0) (string-downcase (tok-text t0))))
+
+  ;; tok-name of the required identifier at i.
   (def- ident-at ((p Ps) (i i64)) -> str
-    (if (ident-p p i) (string-downcase (tok-text (tk p i))) (progn (perr p i) "")))
+    (if (ident-p p i) (tok-name (tk p i)) (progn (perr p i) "")))
 
   ;; Case-preserving source spelling of the identifier at i.
   (def- ident-raw ((p Ps) (i i64)) -> str
@@ -208,12 +213,12 @@
         ((and (fx= (tok-kind t1) 6) (fx= (tok-num t1) 5))
          (let ((t2 (tk p (fx+ i 2))))
            (cond ((and (fx= (tok-kind t2) 6) (fx= (tok-num t2) 12) (expr-stop-p (tk p (fx+ i 3))))
-                  (values (EStar t (string-downcase (tok-text t0))) (fx+ i 3)))
+                  (values (EStar t (tok-name t0)) (fx+ i 3)))
                  ((and (ident-p p (fx+ i 2)) (expr-stop-p (tk p (fx+ i 3))))
-                  (values (ECol t (string-downcase (tok-text t0)) (string-downcase (tok-text t2))) (fx+ i 3)))
+                  (values (ECol t (tok-name t0) (tok-name t2)) (fx+ i 3)))
                  (t (values nil i)))))
         ((and (expr-stop-p t1) (not (and (fx= (tok-kind t1) 6) (fx= (tok-num t1) 4))))
-         (values (ECol nil "" (string-downcase (tok-text t0))) (fx+ i 1)))
+         (values (ECol nil "" (tok-name t0)) (fx+ i 1)))
         (t (values nil i)))))
 
   ;; expr := or-expr (with fast literal and simple-column shortcuts when no operator can follow).
@@ -305,12 +310,8 @@
   ;; Continues after postfix ISNULL/NOTNULL/NOT NULL: SQLite's grammar lets the reduced expression start higher-
   ;; precedence binary chains (such as `1 NOT NULL + 1`) as well as equality-level chains.
   (def- p-post-isnull ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (bind (e1 i1) (p-cat-tail p a i d)
-      (bind (e2 i2) (p-mul-tail p e1 i1 d)
-        (bind (e3 i3) (p-add-tail p e2 i2 d)
-          (bind (e4 i4) (p-bit-tail p e3 i3 d)
-            (bind (e5 i5) (p-cmp-tail p e4 i4 d)
-              (p-eq-tail p e5 i5 d)))))))
+    (bind (e j) (p-bin-rest p a i d d 1 5)
+      (p-eq-tail p e j d)))
 
   ;; True for the literal NULL (x IS NULL is the IS NULL test; x IS NULL + 1 compares with the sum).
   (def- null-lit-p ((e Expr)) -> bool
@@ -350,69 +351,26 @@
       (bind (hi k) (p-cmp p (expect p j "and") d)
         (values (EBetween a lo hi neg) k))))
 
-  ;; Comparison level: < <= > >=.
+  ;; Comparison level, the loosest of the binary levels below equality: 1 ||, 2 * / %, 3 + -, 4 & | << >>, 5 < <= > >=.
   (def- p-cmp ((p Ps) (i i64) (d i64)) -> (values Expr i64)
-    (bind (a j) (p-bit p i d)
-      (p-cmp-tail p a j d)))
+    (p-bin p i d 5))
 
-  ;; Left-associative comparison tail.
-  (def- p-cmp-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (let ((op (case (tok-code (tk p i)) ((20) 9) ((21) 10) ((22) 11) ((23) 12) (else 0))))
-      (if (fx= op 0)
-        (values a i)
-        (bind (b j) (p-bit p (fx+ i 1) d)
-          (p-cmp-tail p (EBin op a b) j (deeper p d))))))
-
-  ;; Bitwise level: & | << >>.
-  (def- p-bit ((p Ps) (i i64) (d i64)) -> (values Expr i64)
-    (bind (a j) (p-add p i d)
-      (p-bit-tail p a j d)))
-
-  ;; Left-associative bitwise tail.
-  (def- p-bit-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (let ((op (case (tok-code (tk p i)) ((24) 17) ((25) 18) ((26) 19) ((27) 20) (else 0))))
-      (if (fx= op 0)
-        (values a i)
-        (bind (b j) (p-add p (fx+ i 1) d)
-          (p-bit-tail p (EBin op a b) j (deeper p d))))))
-
-  ;; Additive level: + -.
-  (def- p-add ((p Ps) (i i64) (d i64)) -> (values Expr i64)
-    (bind (a j) (p-mul p i d)
-      (p-add-tail p a j d)))
-
-  ;; Left-associative additive tail.
-  (def- p-add-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (let ((op (case (tok-code (tk p i)) ((10) 1) ((11) 2) (else 0))))
-      (if (fx= op 0)
-        (values a i)
-        (bind (b j) (p-mul p (fx+ i 1) d)
-          (p-add-tail p (EBin op a b) j (deeper p d))))))
-
-  ;; Multiplicative level: * / %.
-  (def- p-mul ((p Ps) (i i64) (d i64)) -> (values Expr i64)
-    (bind (a j) (p-cat p i d)
-      (p-mul-tail p a j d)))
-
-  ;; Left-associative multiplicative tail.
-  (def- p-mul-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (let ((op (case (tok-code (tk p i)) ((12) 3) ((13) 4) ((14) 5) (else 0))))
-      (if (fx= op 0)
-        (values a i)
-        (bind (b j) (p-cat p (fx+ i 1) d)
-          (p-mul-tail p (EBin op a b) j (deeper p d))))))
-
-  ;; Concatenation level: || binds tighter than * / % (SQLite precedence).
-  (def- p-cat ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+  ;; Unary operand and the operators of levels 1..lv after it.
+  (def- p-bin ((p Ps) (i i64) (d i64) (lv i64)) -> (values Expr i64)
     (bind (a j) (p-unary p i d)
-      (p-cat-tail p a j d)))
+      (p-bin-rest p a j d d 1 lv)))
 
-  ;; Left-associative || tail.
-  (def- p-cat-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
-    (if (fx= (tok-code (tk p i)) 15)
-      (bind (b j) (p-unary p (fx+ i 1) d)
-        (p-cat-tail p (EBin 6 a b) j (deeper p d)))
-      (values a i)))
+  ;; Left-associative chains of levels l..lv after the operand a. Depth grows along the chain of one level (d) and starts
+  ;; again from d0 at the next. Operator codes map to EBin numbers: 10..15 to 1..6, 20..23 to 9..12 and 24..27 to 17..20.
+  (def- p-bin-rest ((p Ps) (a Expr) (i i64) (d0 i64) (d i64) (l i64) (lv i64)) -> (values Expr i64)
+    (let* ((c (tok-code (tk p i)))
+           (ol (cond ((fx< c 10) 9) ((fx< c 12) 3) ((fx< c 15) 2) ((fx= c 15) 1) ((fx< c 20) 9) ((fx< c 24) 5) ((fx< c 28) 4) (t 9))))
+      (cond
+        ((fx> ol lv) (values a i))
+        ((fx= ol l)
+         (bind (b j) (p-bin p (fx+ i 1) d (fx- l 1))
+           (p-bin-rest p (EBin (fx- c (cond ((fx< c 16) 9) ((fx< c 24) 11) (t 7))) a b) j d0 (deeper p d) l lv)))
+        (t (p-bin-rest p a i d0 d0 ol lv)))))
 
   ;; Unary - + ~ (a minus before a number literal folds into the literal, as in SQLite, also through parentheses:
   ;; -(9223372036854775808) is the integer -2^63 and -(0.0) is -0.0; negated integer zero stays unary so AND -0 does not fold).
@@ -480,6 +438,11 @@
         ((or (fx= k 3) (fx= k 4)) (values (ELit (num-lit t0 nil)) (fx+ i 1)))
         ((fx= k 5) (values (ELit (LText (tok-text t0))) (fx+ i 1)))
         ((fx= k 7) (values (EParam (tok-num t0)) (fx+ i 1)))
+        ((and (ident-p p i) (not (is p (fx+ i 1) "(")))
+         (cond
+           ((not (is p (fx+ i 1) ".")) (values (ECol nil "" (tok-name t0)) (fx+ i 1)))
+           ((is p (fx+ i 2) "*") (values (EStar t (tok-name t0)) (fx+ i 3)))
+           (t (values (ECol t (tok-name t0) (ident-at p (fx+ i 2))) (fx+ i 3)))))
         ((is p i "null") (values (ELit (LNull)) (fx+ i 1)))
         ((is p i "true") (values (ELit (LBool t)) (fx+ i 1)))
         ((is p i "false") (values (ELit (LBool nil)) (fx+ i 1)))
@@ -502,12 +465,7 @@
            (values (EExists q) (expect p j ")"))))
         ((and (or (fx= k 1) (fx= k 2)) (is p (fx+ i 1) "(")
               (or (fx= k 2) (not (reserved-p (tok-text t0))) (equal (tok-text t0) "like")))
-         (p-call p (string-downcase (tok-text t0)) (sub (ps-src p) (tok-pos t0) (tok-end t0)) (fx+ i 2) (fx+ d 1)))
-        ((ident-p p i)
-         (cond
-           ((and (is p (fx+ i 1) ".") (is p (fx+ i 2) "*")) (values (EStar t (ident-at p i)) (fx+ i 3)))
-           ((is p (fx+ i 1) ".") (values (ECol t (ident-at p i) (ident-at p (fx+ i 2))) (fx+ i 3)))
-           (t (values (ECol nil "" (ident-at p i)) (fx+ i 1)))))
+         (p-call p (tok-name t0) (sub (ps-src p) (tok-pos t0) (tok-end t0)) (fx+ i 2) (fx+ d 1)))
         ((is p i "*") (values (EStar nil "") (fx+ i 1)))
         (t (values (ELit (LInt (make-box64 (perr p i)))) i)))))
 
@@ -605,6 +563,7 @@
   ;; Compound operators and their right-hand cores.
   (def- p-compound ((p Ps) (i i64) (d i64) (cores (list Core)) (ops (list i64))) -> (values (list Core) (list i64) i64)
     (let* ((op (cond
+                 ((from-end-p p i) 0)
                  ((and (is p i "union") (is p (fx+ i 1) "all")) 2)
                  ((is p i "union") 1)
                  ((is p i "intersect") 3)
@@ -774,11 +733,16 @@
       (bind (tree k) (p-joins p it j d 1)
         (values (list tree) k))))
 
+  ;; True when the statement ends or its WHERE clause starts at i, so no join or compound operator follows.
+  (def- from-end-p ((p Ps) (i i64)) -> bool
+    (or (fx= (tok-kind (tk p i)) 8) (is p i "where")))
+
   ;; Join operators after a FROM item.
   (def- p-joins ((p Ps) (left FromItem) (i i64) (d i64) (n i64)) -> (values FromItem i64)
     (let* ((nat (is p i "natural"))
            (i0 (if nat (fx+ i 1) i))
            (kind (cond
+                   ((from-end-p p i0) 0)
                    ((and (not nat) (is p i0 ",")) 3)
                    ((and (is p i0 "left") (is p (fx+ i0 1) "outer") (is p (fx+ i0 2) "join")) 2)
                    ((and (is p i0 "left") (is p (fx+ i0 1) "join")) 2)

@@ -10,14 +10,15 @@
           table-cols table-rows table-indexes table-meta table-sorted-ok?
           table-live col-name col-aff find-table table-exists index-build find-index table-insert table-insert-batch
           bulk-insert-rows table-delete table-delete-batch table-update table-update-batch rowid-order scan-slots table-scan-rows table-scan-rows-mask table-scan-filter table-scan-filter-mask
-          table-matching-slots rows-at rows-at-mask
-          pvec-filter-flat try-fast-insert try-fast-insert-c try-fast-insert-multi make-int-cache make-bulk-cache reserved-obj-p
+          table-matching-slots rows-at rows-at-mask rows-scan-lim
+          pvec-filter-flat try-fast-insert try-fast-insert-multi make-int-cache reserved-obj-p
           has-auto-index-p schema-put col-positions-map ctas-defs build-table remove-index table-with-indexes
           ddl-drop-table ddl-create-index ddl-drop-index)
   (import result :as res)
   (import store.sql_util)
   (import store.sql_num)
   (import store.sql_scope)
+  (import store.sql_text)
   (import store.sql_lex :as slex)
   (import store.sql_parse)
 
@@ -803,35 +804,53 @@
                               chs old-t rem0 b1 nb
                               (fx+ nlen 1) (fx+ live 1) (if gt vn maxid) (and sorted gt) lo (if seq-ok iv hi) nh1 ents1 (cdr pending)))))))))
 
+  ;; Appends pending rows to the 64-row blocks of a table without indexes, whose only constraints are NOT NULL (nn).
+  (def- (batch-plain-loop v) ((null-p (fn (v) bool)) (tname str) (cols (vec Column)) (nn (list i64)) (blocks (pvec (vec (vec v))))
+                              (blk (!vec (vec v))) (boff i64) (nlen i64) (pending (list (vec v)))) -> (RowStore v)
+    (if (null pending)
+      (make-rowstore blocks (let (((t0 (!vec (vec v))) (clone-svec blk 0 boff (vec-make boff (vec))))) t0) nlen nil)
+      (let* ((_nn (if (pairp nn) (check-nn-list null-p tname cols nn (car pending)) t))
+             ((blk1 (!vec (vec v))) (vec-set blk boff (car pending))))
+        (if (fx= boff 63)
+          (batch-plain-loop null-p tname cols nn (pvec-push blocks blk1) (vec-make 64 (vec)) 0 (fx+ nlen 1) (cdr pending))
+          (batch-plain-loop null-p tname cols nn blocks blk1 (fx+ boff 1) (fx+ nlen 1) (cdr pending))))))
+
   ;; Inserts a list of pre-typed rows into tb in order, using a zero-wrapper fast loop for single-IntUniqIndex tables.
   (def- (table-insert-batch-ex v n) ((null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n))
                                      (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (n) v))
                                      (tb (Table v n)) (pending (list (vec v))) (no-nulls bool)) -> (Table v n)
-    (if (null pending) tb
+    (if (null pending)
+      tb
       (match tb
         ((Table name cols rows live ipk maxid maxok sorted ixs meta)
-         (if (and (fx>= ipk 0) (pairp ixs) (null (cdr ixs)))
-           (match (car ixs)
-             ((IntUniqIndex ixn col auto lo hi nh ents)
-              (if (fx= col ipk)
-                (let* ((cm (rowstore-cm rows))
-                       (curmax (if maxok maxid (scan-maxid to-int n-val make-n rows ipk 0 (make-n 0) nil)))
-                       (nn (if no-nulls nil (notnull-indices cols (fx- (vec-len cols) 1) nil))))
-                  (cond
-                    ((null cm)
-                     (let* ((tl (rowstore-tail rows)) (tn (vec-len tl)) ((blk0 (!vec (vec v))) (clone-svec tl 0 tn (vec-make 64 (vec)))))
-                       (batch-ipk-loop null-p int-p to-int n-val make-n int-val name cols nn ipk ixn auto meta
-                                       (rowstore-blocks rows) blk0 tn (rowstore-nlen rows) live curmax sorted lo hi nh ents pending)))
-                    ((pairp (cdr pending))
-                     (let* ((cm1 (cm-flush-tail cm (rowstore-tail rows))) (cb (colmat-cb cm1)) (ks (colbank-kinds cb)) (nc (i32-vec-len ks))
-                            (chs (colbank-chunks cb)) (nl (rowstore-nlen rows)) (rem0 (fxand nl 511))
-                            (old-t (if (fx> rem0 0) (pvec-ref chs (fx- (pvec-len chs) 1)) (colchunk-empty))))
-                       (cm-batch-ipk null-p key int-p to-int n-val make-n int-val name cols nn ipk ixn auto meta cm1 ks nc
-                                     chs old-t rem0 (vec-make 512 (vec)) 0 nl live curmax sorted lo hi nh ents pending)))
-                    (t (table-insert-batch-slow null-p key int-p to-int n-val make-n int-val tb pending))))
-                (table-insert-batch-slow null-p key int-p to-int n-val make-n int-val tb pending)))
-             (_ (table-insert-batch-slow null-p key int-p to-int n-val make-n int-val tb pending)))
-           (table-insert-batch-slow null-p key int-p to-int n-val make-n int-val tb pending))))))
+          (cond
+            ((and (fx>= ipk 0) (pairp ixs) (null (cdr ixs)))
+             (match (car ixs)
+               ((IntUniqIndex ixn col auto lo hi nh ents)
+                (if (fx= col ipk)
+                  (let* ((cm (rowstore-cm rows))
+                         (curmax (if maxok maxid (scan-maxid to-int n-val make-n rows ipk 0 (make-n 0) nil)))
+                         (nn (if no-nulls nil (notnull-indices cols (fx- (vec-len cols) 1) nil))))
+                    (cond
+                      ((null cm)
+                       (let* ((tl (rowstore-tail rows)) (tn (vec-len tl)) ((blk0 (!vec (vec v))) (clone-svec tl 0 tn (vec-make 64 (vec)))))
+                         (batch-ipk-loop null-p int-p to-int n-val make-n int-val name cols nn ipk ixn auto meta
+                                         (rowstore-blocks rows) blk0 tn (rowstore-nlen rows) live curmax sorted lo hi nh ents pending)))
+                      ((pairp (cdr pending))
+                       (let* ((cm1 (cm-flush-tail cm (rowstore-tail rows))) (cb (colmat-cb cm1)) (ks (colbank-kinds cb)) (nc (i32-vec-len ks))
+                              (chs (colbank-chunks cb)) (nl (rowstore-nlen rows)) (rem0 (fxand nl 511))
+                              (old-t (if (fx> rem0 0) (pvec-ref chs (fx- (pvec-len chs) 1)) (colchunk-empty))))
+                         (cm-batch-ipk null-p key int-p to-int n-val make-n int-val name cols nn ipk ixn auto meta cm1 ks nc
+                                       chs old-t rem0 (vec-make 512 (vec)) 0 nl live curmax sorted lo hi nh ents pending)))
+                      (t (table-insert-batch-slow null-p key int-p to-int n-val make-n int-val tb pending))))
+                  (table-insert-batch-slow null-p key int-p to-int n-val make-n int-val tb pending)))
+               (_ (table-insert-batch-slow null-p key int-p to-int n-val make-n int-val tb pending))))
+            ((and (fx< ipk 0) (null ixs) (null (rowstore-cm rows)))
+             (let* ((tl (rowstore-tail rows)) (tn (vec-len tl)) ((blk0 (!vec (vec v))) (clone-svec tl 0 tn (vec-make 64 (vec))))
+                    (rs (batch-plain-loop null-p name cols (notnull-indices cols (fx- (vec-len cols) 1) nil) (rowstore-blocks rows) blk0 tn (rs-len rows) pending)))
+               (Table name cols rs (fx+ live (fx- (rs-len rs) (rs-len rows))) ipk maxid t sorted ixs meta)))
+            (t
+             (table-insert-batch-slow null-p key int-p to-int n-val make-n int-val tb pending)))))))
 
   ;; Public batch insert entry point (checks NOT NULL constraints on every row).
   (def (table-insert-batch v n) ((null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n))
@@ -1079,6 +1098,15 @@
           (cm-chs-filt cm ks nc is6 mask chs (colmat-dels cm) (fx- (pvec-len chs) 1) pred acc0))
         (let* ((acc0 (blk-rows-filter tl (fx- (vec-len tl) 1) no-del pred nil)) (bs (rowstore-blocks rows0)))
           (blocks-rows-filter bs (fx- (pvec-len bs) 1) no-del pred acc0)))))
+
+  ;; Up to take live rows accepted by pred after the first skip, in slot order from row j of block bi (the tail is the last block).
+  (def (rows-scan-lim v) ((rs (RowStore v)) (bi i64) (blk (vec (vec v))) (j i64) (pred (fn ((vec v)) bool)) (skip i64) (take i64) (acc (list (vec v)))) -> (list (vec v))
+    (let ((nb (pvec-len (rowstore-blocks rs))) (more (fx< j (vec-len blk))))
+      (if (or (fx<= take 0) (and (not more) (fx>= bi nb))) (reverse acc)
+        (let* ((r (if more (vec-ref blk j) (vec))) (hit (and (fx> (vec-len r) 0) (funcall pred r))) (out (and hit (fx= skip 0))) (b1 (fx+ bi 1)))
+          (rows-scan-lim rs (if more bi b1)
+                         (cond (more blk) ((fx< b1 nb) (pvec-ref (rowstore-blocks rs) b1)) (t (rowstore-tail rs)))
+                         (if more (fx+ j 1) 0) pred (if (and hit (not out)) (fx- skip 1) skip) (if out (fx- take 1) take) (if out (cons r acc) acc))))))
 
   ;; Slots in SQLite's rowid order: slot order when ipk < 0 or sorted, else ascending INTEGER PRIMARY KEY.
   (def (rowid-order v n) ((cmp (fn (v v) i64)) (tb (Table v n)) (slots (list i64))) -> (list i64)
@@ -1494,12 +1522,10 @@
           (cond
             ((or (fx= d1 0) (fx> d1 15)) (values nil dflt i))
             ((or (fx>= j1 n) (fi-num-stop? (byte s j1)))
-             (if (and neg (fx= acc1 0))
-               (values nil dflt i)
-               (let ((iv (if neg (fx- 0 acc1) acc1)))
-                 (values t (cond ((fx= aff 5) (funcall mk-real (f64 iv)))
-                                 ((fx= aff 2) (funcall mk-text (str iv)))
-                                 (t (funcall mk-int iv))) j1))))
+             (let ((iv (if neg (fx- 0 acc1) acc1)))
+               (values t (cond ((fx= aff 5) (funcall mk-real (f64 iv)))
+                               ((fx= aff 2) (funcall mk-text (str iv)))
+                               (t (funcall mk-int iv))) j1)))
             ((and (fx= (byte s j1) 46) (not (fx= aff 2)) (fx< d1 15))
              (bind (j2 mant fd) (fi-digs s (fx+ j1 1) n acc1 0 (fx- 16 d1))
                (if (or (fx= fd 0) (fx> (fx+ d1 fd) 15) (and neg (fx= mant 0))
@@ -1514,11 +1540,18 @@
 
   ;; Immutable scan configuration for zero-spill 6-arg fi-row-scan.
   (struct (FiCfg v)
-    (src str) (slen i64) (nc i64) (ipk i64) (affs (vec i64)) (icache (vec v)) (ilim i64) (has-rc bool)
+    (src str) (slen i64) (nc i64) (ipk i64) (affs (vec i64)) (icache (vec v)) (ilim i64) (has-rc bool) (nn i64)
     (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v))
 
+  ;; Index of the quote that closes a literal, from i inside it past doubled quotes, or -1.
+  (def- fi-quote-end ((s str) (i i64) (n i64)) -> i64
+    (let ((k (bytes-find-byte s i 39)))
+      (if (and (fx>= k 0) (fx< (fx+ k 1) n) (fx= (byte s (fx+ k 1)) 39)) (fi-quote-end s (fx+ k 2) n) k)))
+
   ;; 6-arg strictly self-tail-recursive single-row VALUES tuple scanner (s in register, col-iv packs (ipk-iv<<5)|col).
-  ;; Returns (values ok row ipk-iv pos-after-rparen scv); ipk-iv holds the parsed fixnum at column ipk or -1.
+  ;; Returns (values ok row ipk-iv pos-after-rparen scv); ipk-iv holds the parsed fixnum at column ipk or -1. NULL is
+  ;; accepted where the column mask nn has no NOT NULL bit; dst already holds it. scv caches short texts by slot; a miss
+  ;; copies the cache, so it takes an occupied slot only one time in 64 and unique texts cost little.
   (def- (fi-row-scan v) ((cfg (FiCfg v)) (s str) (i i64) (col-iv i64) (dst (!vec v))
                          (scv (pair (vec str) (vec v)))) -> (values bool (vec v) i64 i64 (pair (vec str) (vec v)))
     (let* ((n (string-length s)) (nc (ficfg-nc cfg)) (col (fxand col-iv 31))
@@ -1540,10 +1573,14 @@
                  (if (fx> aff 2)
                    (values nil dst -1 0 scv)
                    (let* ((s0 (fx+ p0 1)) (ke (bytes-find-byte s s0 39)))
-                     (if (or (fx< ke 0) (and (fx< (fx+ ke 1) n) (fx= (byte s (fx+ ke 1)) 39)))
+                     (if (fx< ke 0)
                        (values nil dst -1 0 scv)
                        (let ((w (fx- ke s0)))
                          (cond
+                           ((and (fx< (fx+ ke 1) n) (fx= (byte s (fx+ ke 1)) 39))
+                            (let ((je (fi-quote-end s (fx+ ke 2) n)))
+                              (if (fx< je 0) (values nil dst -1 0 scv)
+                                (fi-row-scan cfg s (fx+ je 1) nxt-c (vec-set dst col (funcall (ficfg-mk-text cfg) (string-join (split-on (sub s s0 je) "''" 0 nil) "'"))) scv))))
                            ((fx= w 0)
                             (fi-row-scan cfg s (fx+ ke 1) nxt-c (vec-set dst col (funcall (ficfg-mk-text cfg) "")) scv))
                            ((fx<= w 24)
@@ -1553,7 +1590,7 @@
                                 (fi-row-scan cfg s (fx+ ke 1) nxt-c (vec-set dst col (vec-ref vc slot)) scv)
                                 (let* ((ns (sub s s0 ke)) (v0 (funcall (ficfg-mk-text cfg) ns)))
                                   (fi-row-scan cfg s (fx+ ke 1) nxt-c (vec-set dst col v0)
-                                               (cons (put sc slot ns) (put vc slot v0)))))))
+                                               (if (or (fx= (string-length cached) 0) (fx= (fxand s0 63) 0)) (cons (put sc slot ns) (put vc slot v0)) scv))))))
                            (t
                             (fi-row-scan cfg s (fx+ ke 1) nxt-c
                                          (vec-set dst col (funcall (ficfg-mk-text cfg) (sub s s0 ke))) scv))))))))
@@ -1583,6 +1620,9 @@
                  (bind (ok v0 nxt) (fi-scan-num s p0 n aff (ficfg-icache cfg) (ficfg-mk-int cfg) (ficfg-mk-real cfg) (ficfg-mk-text cfg) (ficfg-dflt cfg))
                    (if ok (fi-row-scan cfg s nxt (if (fx= col (ficfg-ipk cfg)) (fxor -32 (fx+ col 1)) nxt-c) (vec-set dst col v0) scv)
                      (values nil dst -1 0 scv))))
+                ((and (fx= (fxor b 32) 110) (fx< (fx+ p0 4) n) (fx= (fxor (bytes-u32-at s p0) 538976288) 1819047278)
+                      (fi-num-stop? (byte s (fx+ p0 4))) (fx= (fxand (fxshr (ficfg-nn cfg) col) 1) 0))
+                 (fi-row-scan cfg s (fx+ p0 4) nxt-c dst scv))
                 (t (values nil dst -1 0 scv)))))))))
 
   ;; Fused sequential-IPK INSERT tuple scanner filling 64-row flat !vec blocks directly (zero intermediate list or batch pass!).
@@ -1611,24 +1651,40 @@
                    (values t blocks blk1 (fx+ boff 1) iv nxt scv1))))
               (t (values nil blocks blk1 boff hi 0 scv1))))))))
 
-  ;; General VALUES tuple scanner collecting rows into a list (used when table is non-sequential or multi-indexed).
-  (def- (fi-list-loop v) ((cfg (FiCfg v)) (i i64) (acc (list (vec v))) (cnt i64)
-                          (scv (pair (vec str) (vec v)))) -> (values bool (list (vec v)) i64 i64 (pair (vec str) (vec v)))
+  ;; Table row of the listed values vals: column i takes value idx[i], or keeps its NULL when idx[i] < 0.
+  (def- (fi-spread v) ((vals (vec v)) (idx i64-vec) (i i64) (dst (!vec v))) -> (vec v)
+    (if (fx>= i (i64-vec-len idx)) dst
+      (let ((k (i64-vec-ref idx i))) (fi-spread vals idx (fx+ i 1) (if (fx< k 0) dst (vec-set dst i (vec-ref vals k)))))))
+
+  ;; Index after the statement header hd when the next statement from i starts with exactly that text, else -1.
+  (def- fi-same-head ((s str) (i i64) (hd str)) -> i64
+    (let* ((n (string-length s)) (p (fi-ws-semi s i n)) (e (fx+ p (string-length hd))))
+      (if (and (fx> (string-length hd) 0) (fx<= e n) (string-eq-at s p hd)) e -1)))
+
+  ;; General VALUES tuple scanner collecting rows into a list (used when table is non-sequential or multi-indexed, and for
+  ;; column lists, whose values idx spreads over the table's columns; idx is empty otherwise). Statements that repeat the
+  ;; header hd join the batch while it stays within lim rows. Their row counts (newest first) with the rows, count and
+  ;; index at the last statement end are the result, so a statement that does not scan leaves the ones before it.
+  (def- (fi-list-loop v) ((cfg (FiCfg v)) (idx i64-vec) (hd str) (lim i64) (i i64) (acc (list (vec v))) (cnt i64) (cnts (list i64))
+                          (bacc (list (vec v))) (bcnt i64) (bnxt i64) (scv (pair (vec str) (vec v))))
+                         -> (values (list i64) (list (vec v)) i64 i64 (pair (vec str) (vec v)))
     (let ((s (ficfg-src cfg)) (n (ficfg-slen cfg)))
       (bind (ok row _iv p1 scv1) (fi-row-scan cfg s i -32 (vec-make (ficfg-nc cfg) (ficfg-dflt cfg)) scv)
         (if (not ok)
-          (values nil nil 0 0 scv1)
-          (let* ((j (if (and (fx< p1 n) (fx> (byte s p1) 32)) p1 (fi-ws s p1 n)))
-                 (acc1 (cons row acc)) (cnt1 (fx+ cnt 1)))
+          (values cnts (reverse bacc) bcnt bnxt scv1)
+          (let* ((j (if (and (fx< p1 n) (fx> (byte s p1) 32)) p1 (fi-ws s p1 n))) (nt (i64-vec-len idx))
+                 (acc1 (cons (if (fx= nt 0) row (fi-spread row idx 0 (vec-make nt (ficfg-dflt cfg)))) acc)) (cnt1 (fx+ cnt 1)))
             (cond
               ((and (fx< j n) (fx= (byte s j) 44))
                (let* ((j1 (fx+ j 1)) (j2 (if (and (fx< j1 n) (fx> (byte s j1) 32)) j1 (fi-ws s j1 n))))
                  (if (and (fx< j2 n) (fx= (byte s j2) 40))
-                   (fi-list-loop cfg (fx+ j2 1) acc1 cnt1 scv1)
-                   (values nil nil 0 0 scv1))))
-              ((or (fx>= j n) (fx= (byte s j) 59))
-               (values t (reverse acc1) cnt1 (if (fx< j n) (fx+ j 1) n) scv1))
-              (t (values nil nil 0 0 scv1))))))))
+                   (fi-list-loop cfg idx hd lim (fx+ j2 1) acc1 cnt1 cnts bacc bcnt bnxt scv1)
+                   (values cnts (reverse bacc) bcnt bnxt scv1))))
+              ((and (or (fx>= j n) (fx= (byte s j) 59)) (or (null cnts) (fx<= cnt1 lim)))
+               (let* ((nxt (if (fx< j n) (fx+ j 1) n)) (h (fi-same-head s nxt hd)) (cnts1 (cons (fx- cnt1 bcnt) cnts)))
+                 (if (or (fx< h 0) (fx> cnt1 lim)) (values cnts1 (reverse acc1) cnt1 nxt scv1)
+                   (fi-list-loop cfg idx hd lim h acc1 cnt1 cnts1 acc1 cnt1 nxt scv1))))
+              (t (values cnts (reverse bacc) bcnt bnxt scv1))))))))
 
   ;; Attempts fused sequential-IPK direct block ingestion for tb; returns (values ok tb2 cnt nxt scv).
   (def- (fi-try-seq-ipk v n) ((cfg (FiCfg v)) (i0 i64) (tb (Table v n)) (maxr i64)
@@ -1655,57 +1711,78 @@
            (_ (values nil tb 0 0 scv)))
          (values nil tb 0 0 scv)))))
 
-  ;; Zero-token direct INSERT INTO tbl VALUES (...),...; fast path with lazy-allocated persistent text & small-int caches.
+  ;; Positions of the columns named from i up to ")", newest first, and the index after it, or -1 for anything but
+  ;; unquoted and known names.
+  (def- fi-cols ((src str) (i0 i64) (n i64) (cm (map str ColInfo)) (acc (list i64))) -> (values i64 (list i64))
+    (let* ((i (fi-ws src i0 n)) (e (fi-ident-end src i n)) (j (fi-ws src e n)))
+      (if (or (fx= e i) (fx>= j n) (fx<= (byte src i) 57)) (values -1 nil)
+        (let* ((lc (string-downcase (sub src i e))) (ci (get cm lc)) (b (byte src j)))
+          (if (or (null ci) (slex/reserved-p lc)) (values -1 nil)
+            (let ((acc1 (cons (colinfo-idx ci) acc)))
+              (cond ((fx= b 44) (fi-cols src (fx+ j 1) n cm acc1)) ((fx= b 41) (values (fx+ j 1) acc1)) (t (values -1 nil)))))))))
+
+  ;; Header "INSERT INTO table [(columns)] VALUES (" at pos: the index after it (-1 for any other text), the table name and
+  ;; the listed column positions (nil when every column is listed in order or none is). Every fast INSERT starts here, and
+  ;; its scanners pack a value above a 24-bit text index, so a script of 2^24 bytes or more has no header.
+  (def- (fi-head v n) ((src str) (pos i64) (sc (Schema v n))) -> (values i64 str (list i64))
+    (let* ((n (string-length src)) (i0 (fi-ws-semi src pos n)) (i1 (fi-ws src (fx+ i0 6) n)) (i2 (fi-ws src (fx+ i1 4) n)))
+      (if (or (fx>= i2 n) (fx>= n 16777216) (not (fi-kw-ci src i0 n "insert" 0 6)) (fx= i1 (fx+ i0 6)) (not (fi-kw-ci src i1 n "into" 0 4)) (fx= i2 (fx+ i1 4))
+              (let* ((b (byte src i2)) (u (fxand b 223))) (not (or (and (fx>= u 65) (fx<= u 90)) (fx= b 95)))))
+        (values -1 "" nil)
+        (let* ((te (fi-ident-end src i2 n)) (tname (sub src i2 te)) (i3 (fi-ws src te n)) (lst (and (fx< i3 n) (fx= (byte src i3) 40))))
+          (if (or (and (fx= i3 te) (not lst)) (slex/reserved-p (string-downcase tname)) (not (table-exists sc tname))) (values -1 "" nil)
+            (bind (i4 rcols) (if lst (fi-cols src (fx+ i3 1) n (relmeta-colmap (table-meta (find-table sc tname))) nil) (values i3 nil))
+              (let* ((i5 (if (fx< i4 0) n (fi-ws src i4 n))) (i6 (fi-ws src (fx+ i5 6) n)) (cols (reverse rcols)))
+                (if (or (fx>= i6 n) (not (fi-kw-ci src i5 n "values" 0 6)) (not (fx= (byte src i6) 40))) (values -1 "" nil)
+                  (values (fx+ i6 1) tname (if (and lst (equal cols (iota (vec-len (table-cols (find-table sc tname))) nil))) nil cols))))))))))
+
+  ;; NOT NULL bits of the columns at ps, from bit k up, or -1 when the VALUES scanner cannot serve them.
+  (def- fi-nn-mask ((cols (vec Column)) (ps (list i64)) (k i64) (acc i64)) -> i64
+    (cond ((null ps) acc) ((fx>= k 16) -1)
+          (t (fi-nn-mask cols (cdr ps) (fx+ k 1) (match (at cols (car ps)) ((Column _n _l _a nn _d) (if nn (fxor acc (fxshl 1 k)) acc)))))))
+
+  ;; Affinities of the columns at ps.
+  (def- pos-affs ((cols (vec Column)) (ps (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ps) (reverse acc) (pos-affs cols (cdr ps) (cons (col-aff (at cols (car ps))) acc))))
+
+  ;; First value position of each column for a list ps, or an empty vector when an unlisted column other than ipk needs a DEFAULT
+  ;; or a NOT NULL error.
+  (def- fi-idx ((cols (vec Column)) (ps (list i64)) (ipk i64) (i i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i (vec-len cols)) dst
+      (let ((k (int-pos ps i 0)))
+        (if (and (fx< k 0) (match (at cols i) ((Column _n _l _a nn d) (or (pairp d) (and nn (not (fx= i ipk))))))) (i64-vec-make 0 0)
+          (fi-idx cols ps ipk (fx+ i 1) (i64-vec-set dst i k))))))
+
+  ;; Zero-token direct INSERT of the VALUES tuples from i5 (see fi-head) with lazy-allocated persistent text & small-int caches.
   ;; Allocates zero cache memory on non-INSERT statements and reuses immutable text caches without per-statement copies.
-  (def (try-fast-insert-c v n) ((src str) (pos i64) (sc (Schema v n)) (maxr i64)
-                                (null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n))
-                                (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (n) v))
-                                (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v)
-                                (icache (vec v)) (scache (vec str)) (vcache (vec v)))
-                               -> (values bool (Schema v n) i64 i64 (vec v) (vec str) (vec v))
-    (let* ((n (len src))
-           (i0 (fi-ws-semi src pos n)))
-      (if (or (fx>= i0 n) (not (fi-kw-ci src i0 n "insert" 0 6)))
-        (values nil sc 0 pos icache scache vcache)
-        (let ((i1 (fi-ws src (fx+ i0 6) n)))
-          (if (or (fx= i1 (fx+ i0 6)) (not (fi-kw-ci src i1 n "into" 0 4)))
-            (values nil sc 0 pos icache scache vcache)
-            (let ((i2 (fi-ws src (fx+ i1 4) n)))
-              (if (or (fx= i2 (fx+ i1 4)) (fx>= i2 n)
-                      (let* ((b (byte src i2)) (u (fxand b 223))) (not (or (and (fx>= u 65) (fx<= u 90)) (fx= b 95)))))
-                (values nil sc 0 pos icache scache vcache)
-                (let* ((te (fi-ident-end src (fx+ i2 1) n))
-                       (tname (sub src i2 te))
-                       (i3 (fi-ws src te n)))
-                  (if (or (fx= i3 te) (slex/reserved-p (string-downcase tname))
-                          (not (fi-kw-ci src i3 n "values" 0 6)) (not (table-exists sc tname)))
-                    (values nil sc 0 pos icache scache vcache)
-                    (let ((i4 (fi-ws src (fx+ i3 6) n)))
-                      (if (or (fx>= i4 n) (not (fx= (byte src i4) 40)))
-                        (values nil sc 0 pos icache scache vcache)
-                        (let* ((tb (find-table sc tname))
-                               (nc (vec-len (table-cols tb))))
-                          (if (or (fx< nc 1) (fx> nc 16))
-                            (values nil sc 0 pos icache scache vcache)
-                            (let* ((affs (apply vec (relmeta-affs (table-meta tb))))
-                                   (iclen (vec-len icache))
-                                   (has-rc (fx= iclen 5221))
-                                   (ilim (if has-rc 5120 iclen))
-                                   (ipk (match tb ((Table _n _c _r _l ip _m _o _s _x _mt) ip)))
-                                   (cfg (make-ficfg src n nc ipk affs icache ilim has-rc mk-int mk-real mk-text dflt))
-                                   (sc0 (if (fx= (vec-len scache) 64) scache (vec-make 64 "")))
-                                   (vc0 (if (fx= (vec-len vcache) 64) vcache (vec-make 64 dflt)))
-                                   (scv0 (cons sc0 vc0)))
-                              (bind (sok tb2 scnt snxt scv1) (fi-try-seq-ipk cfg (fx+ i4 1) tb maxr n-val make-n scv0)
-                                (if sok
-                                  (values t (schema-put sc tb2) scnt snxt icache (car scv1) (cdr scv1))
-                                  (bind (ok rows cnt nxt scv2) (fi-list-loop cfg (fx+ i4 1) nil 0 scv1)
-                                    (if (not ok)
-                                      (values nil sc 0 pos icache (car scv2) (cdr scv2))
-                                      (progn
-                                        (if (fx> (fx+ (table-live tb) cnt) maxr) (fail "row limit exceeded") nil)
-                                        (let ((tb3 (table-insert-batch-ex null-p key int-p to-int n-val make-n int-val tb rows t)))
-                                          (values t (schema-put sc tb3) cnt nxt icache (car scv2) (cdr scv2))))))))))))))))))))))
+  (def- (try-fast-insert-c v n) ((src str) (i5 i64) (hd str) (tname str) (pcols (list i64)) (sc (Schema v n)) (maxr i64)
+                                 (null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n))
+                                 (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (n) v))
+                                 (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v)
+                                 (icache (vec v)) (scache (vec str)) (vcache (vec v)))
+                                -> (values (list i64) (Schema v n) i64 (vec v) (vec str) (vec v))
+    (let* ((tb (find-table sc tname)) (cols (table-cols tb)) (ntc (vec-len cols)) (listed (pairp pcols))
+           (ps (if listed pcols (iota ntc nil))) (nn (fi-nn-mask cols ps 0 0))
+           (ipk (match tb ((Table _n _c _r _l ip _m _o _s _x _mt) ip)))
+           (idx (if listed (fi-idx cols ps ipk 0 (i64-vec-make ntc -1)) (i64-vec-make 0 0))))
+      (if (or (fx< nn 0) (fx< ntc 1) (and listed (fx= (i64-vec-len idx) 0)))
+        (values nil sc 0 icache scache vcache)
+        (let* ((iclen (vec-len icache)) (has-rc (fx= iclen 5221))
+               (cfg (make-ficfg src (string-length src) (length ps) (if listed -1 ipk) (apply vec (pos-affs cols ps nil)) icache
+                                (if has-rc 5120 iclen) has-rc nn mk-int mk-real mk-text dflt))
+               (scv0 (cons (if (fx= (vec-len scache) 64) scache (vec-make 64 "")) (if (fx= (vec-len vcache) 64) vcache (vec-make 64 dflt)))))
+          (bind (sok tb2 scnt snxt scv1)
+                (if (or listed (let ((e (if (equal hd "") -1 (bytes-find-byte src i5 59)))) (and (fx>= e 0) (fx>= (fi-same-head src e hd) 0))))
+                  (values nil tb 0 0 scv0)
+                  (fi-try-seq-ipk cfg i5 tb maxr n-val make-n scv0))
+            (if sok
+              (values (list scnt) (schema-put sc tb2) snxt icache (car scv1) (cdr scv1))
+              (bind (cnts rows cnt nxt scv2) (fi-list-loop cfg idx hd (fx- maxr (table-live tb)) i5 nil 0 nil nil 0 0 scv1)
+                (cond
+                  ((null cnts) (values nil sc 0 icache (car scv2) (cdr scv2)))
+                  ((fx> (fx+ (table-live tb) cnt) maxr) (values nil (fail "row limit exceeded") 0 icache scache vcache))
+                  (t (let ((tb3 (table-insert-batch-ex null-p key int-p to-int n-val make-n int-val tb rows t)))
+                       (values cnts (schema-put sc tb3) nxt icache (car scv2) (cdr scv2))))))))))))
 
   ;; Populates 0.00..1.00 boxed reals for make-bulk-cache.
   (def- (fill-real-at v) ((k i64) (off i64) (mk-real (fn (f64) v)) (dst (!vec v))) -> (vec v)
@@ -1733,128 +1810,106 @@
                                     (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v))
                                     (ext (fn (v) (values i64 i64 f64 str))) (dflt v)
                                     (icache (vec v)) (scache (vec str)) (vcache (vec v))) -> (values bool (Schema v n) (list i64) i64 (vec v) (vec str) (vec v))
-    (let* ((n (len src))
-           (i0 (fi-ws-semi src pos n)))
-      (if (or (fx>= i0 n) (fx>= n 16777216) (not (fi-kw-ci src i0 n "insert" 0 6)))
-        (bind (ok sc2 cnt nxt ic2 sc2c vc2c) (try-fast-insert-c src pos sc maxr null-p key int-p to-int n-val make-n int-val mk-int mk-real mk-text dflt icache scache vcache)
-          (values ok sc2 (if ok (list cnt) nil) nxt ic2 sc2c vc2c))
-        (let ((i1 (fi-ws src (fx+ i0 6) n)))
-          (if (or (fx= i1 (fx+ i0 6)) (not (fi-kw-ci src i1 n "into" 0 4)))
-            (values nil sc nil pos icache scache vcache)
-            (let ((i2 (fi-ws src (fx+ i1 4) n)))
-              (if (or (fx= i2 (fx+ i1 4)) (fx>= i2 n)
-                      (let* ((b (byte src i2)) (u (fxand b 223))) (not (or (and (fx>= u 65) (fx<= u 90)) (fx= b 95)))))
-                (values nil sc nil pos icache scache vcache)
-                (let* ((te (fi-ident-end src (fx+ i2 1) n))
-                       (tname (sub src i2 te))
-                       (tn (fx- te i2))
-                       (i3 (fi-ws src te n)))
-                  (if (or (fx= i3 te) (slex/reserved-p (string-downcase tname))
-                          (not (fi-kw-ci src i3 n "values" 0 6)) (not (table-exists sc tname)))
-                    (values nil sc nil pos icache scache vcache)
-                    (let ((i4 (fi-ws src (fx+ i3 6) n)))
-                      (if (or (fx>= i4 n) (not (fx= (byte src i4) 40)))
-                        (values nil sc nil pos icache scache vcache)
-                        (let* ((tb (find-table sc tname))
-                               (nc (vec-len (table-cols tb)))
-                               ((sc0 (vec str)) (if (fx= (vec-len scache) 64) scache (vec-make 64 "")))
-                               ((vc0 (vec v)) (if (fx= (vec-len vcache) 64) vcache (vec-make 64 dflt)))
-                               (multi-ok (and (or (fx= nc 4) (fx= nc 6))
-                                              (match tb
-                                                ((Table _nm _cs rows live ipk maxid maxok sorted ixs _mt)
-                                                 (and (fx= ipk 0) maxok sorted (fx= live (rs-len rows)) (pairp ixs) (null (cdr ixs))
-                                                      (match (car ixs)
-                                                        ((IntUniqIndex _ixn col _au lo hi nh ents)
-                                                         (and (fx= col 0) (fx= lo 1) (fx= nh 0) (fx= (map-len ents) 0) (fx= hi live)
-                                                              (or (fx= live 0) (let ((mv (funcall n-val maxid))) (and (fixnump mv) (fx= mv hi))))))
-                                                        (_ nil))))))))
-                          (if multi-ok
-                            (let* ((affs (apply vec (relmeta-affs (table-meta tb))))
-                                   (rows0 (table-rows tb))
-                                   (hi0 (table-live tb))
-                                   (cm0 (rowstore-cm rows0))
-                                   (cb-shape
-                                     (cond
-                                       ((not (or (fx= hi0 0) (not (null cm0)))) 0)
-                                       ((and (fx= nc 6) (not (fx= (at affs 1) 5)) (not (fx= (at affs 1) 2))
-                                             (not (fx= (at affs 2) 5)) (not (fx= (at affs 2) 2))
-                                             (not (fx= (at affs 3) 5)) (not (fx= (at affs 3) 2))
-                                             (fx= (at affs 4) 5) (fx<= (at affs 5) 2)) 6)
-                                       ((and (fx= nc 4) (fx<= (at affs 1) 2) (not (fx= (at affs 2) 5)) (not (fx= (at affs 2) 2))
-                                             (not (fx= (at affs 3) 5)) (not (fx= (at affs 3) 2))) 41)
-                                       ((and (fx= nc 4) (fx<= (at affs 1) 2) (fx= (at affs 2) 5) (fx= (at affs 3) 5)) 42)
-                                       (t 0)))
-                                   (semi (bytes-find-byte src i4 59))
-                                   (send (if (fx< semi 0) n semi))
-                                   (bulk-ok (or (fx>= (fx- send i4) 1024) (and (fx< send n) (fx>= (fi-next-same-ins src (fx+ send 1) n tname tn) 0)))))
-                              (cond
-                                ((and (fx> cb-shape 0) bulk-ok (or (fx= hi0 0) (and (not (null cm0)) (cb-kinds-match? (colbank-kinds (colmat-cb cm0)) cb-shape))))
-                                 (let* ((full0 (fxshr hi0 9)) (rem0 (fxand hi0 511)) (scol-ix (if (fx= cb-shape 6) 5 1))
-                                        (ochs (if (null cm0) (pvec-empty) (colbank-chunks (colmat-cb (cm-flush-tail cm0 (rowstore-tail rows0))))))
-                                        (has-t (fx> rem0 0)) (tc (if has-t (pvec-ref ochs full0) (colchunk-empty)))
-                                        (sd0 (cond ((fx= hi0 0) (vec)) (has-t (at (colchunk-dicts tc) scol-ix)) (t (at (colchunk-dicts (pvec-ref ochs (fx- full0 1))) scol-ix))))
-                                        (dict-ok (or (fx= hi0 0) (fx> (vec-len sd0) 0)))
-                                        (rcw0 (if (or (not dict-ok) (null cm0)) (i64-vec-make 0 0)
-                                                (let ((w0 (colmat-dcw cm0)))
-                                                  (if (and (fx= (i64-vec-len w0) 2240) (eq (colmat-dsd cm0) sd0)) w0 (i64-vec-make 0 0)))))
-                                        (hit-cw (fx= (i64-vec-len rcw0) 2240))
-                                        (htbl (if (or (fx= cb-shape 6) (fx= cb-shape 42)) (fi-make-htbl) (f64-vec-make 0 0.0)))
-                                        (ctx0 (make-cbinsctx tname tn maxr ochs hi0 hi0 pos nil sd0 htbl rcw0)))
-                                   (bind (cb1 ghi gnxt gcnts cw-out)
-                                         (if dict-ok
-                                           (let (((cw0 !i64-vec)
-                                                  (cond
-                                                    (hit-cw (i64-vec-make 0 0))
-                                                    ((fx> (vec-len sd0) 0) (cb-dict-seed-cw sd0 0 (vec-len sd0) (i64-vec-make 2240 0)))
-                                                    (t (i64-vec-make 2240 0)))))
-                                             (cond
-                                               ((fx= cb-shape 6)
-                                                (cb-ins-6d ctx0 cw0 src n (fx+ i4 1) rem0 hi0
-                                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-i has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
-                                                  (cb-seed-i has-t tc 3 rem0) (cb-seed-f has-t tc 4 rem0) (cb-seed-d has-t tc 5 rem0)))
-                                               ((fx= cb-shape 41)
-                                                (cb-ins-4d ctx0 nil cw0 src n (fx+ i4 1) rem0 hi0
-                                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-d has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
-                                                  (cb-seed-i has-t tc 3 rem0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
-                                               (t (cb-ins-4d ctx0 t cw0 src n (fx+ i4 1) rem0 hi0
-                                                    (cb-seed-i has-t tc 0 rem0) (cb-seed-d has-t tc 1 rem0) (i64-vec-make 0 0) (i64-vec-make 0 0)
-                                                    (cb-seed-f has-t tc 2 rem0) (cb-seed-f has-t tc 3 rem0)))))
-                                           (let ((sc-r (vec-make 64 "")))
-                                             (cond
-                                               ((fx= cb-shape 6)
-                                                (cb-ins-6r ctx0 sc-r src n (fx+ i4 1) rem0 hi0
-                                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-i has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
-                                                  (cb-seed-i has-t tc 3 rem0) (cb-seed-f has-t tc 4 rem0) (cb-seed-s has-t tc 5 rem0)))
-                                               ((fx= cb-shape 41)
-                                                (cb-ins-4r ctx0 nil sc-r src n (fx+ i4 1) rem0 hi0
-                                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-s has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
-                                                  (cb-seed-i has-t tc 3 rem0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
-                                               (t (cb-ins-4r ctx0 t sc-r src n (fx+ i4 1) rem0 hi0
-                                                    (cb-seed-i has-t tc 0 rem0) (cb-seed-s has-t tc 1 rem0) (i64-vec-make 0 0) (i64-vec-make 0 0)
-                                                    (cb-seed-f has-t tc 2 rem0) (cb-seed-f has-t tc 3 rem0))))))
-                                     (if (pairp gcnts)
-                                       (let ((tb2 (cb-finish-table tb cb1 ghi scol-ix cw-out make-n mk-int mk-real mk-text ext dflt)))
-                                         (values t (schema-put sc tb2) gcnts gnxt icache sc0 vc0))
-                                       (let (((ic0 (vec v)) (if (and (fx= (vec-len icache) 0) (fx> n 65536)) (make-bulk-cache mk-int mk-real dflt) icache)))
-                                         (bind (ok sc2 cnt nxt ic2 sc2c vc2c)
-                                               (try-fast-insert-c src pos sc maxr null-p key int-p to-int n-val make-n int-val mk-int mk-real mk-text dflt ic0 sc0 vc0)
-                                           (values ok sc2 (if ok (list cnt) nil) nxt ic2 sc2c vc2c)))))))
-                                (t
-                                 (let (((ic0 (vec v)) (if (and (fx= (vec-len icache) 0) (fx> n 65536)) (make-bulk-cache mk-int mk-real dflt) icache)))
-                                   (bind (ok sc2 cnt nxt ic2 sc2c vc2c)
-                                         (try-fast-insert-c src pos sc maxr null-p key int-p to-int n-val make-n int-val mk-int mk-real mk-text dflt ic0 sc0 vc0)
-                                     (values ok sc2 (if ok (list cnt) nil) nxt ic2 sc2c vc2c))))))
-                            (let (((ic0 (vec v)) (if (and (fx= (vec-len icache) 0) (fx> n 65536)) (make-bulk-cache mk-int mk-real dflt) icache)))
-                              (bind (ok sc2 cnt nxt ic2 sc2c vc2c)
-                                    (try-fast-insert-c src pos sc maxr null-p key int-p to-int n-val make-n int-val mk-int mk-real mk-text dflt ic0 sc0 vc0)
-                                (values ok sc2 (if ok (list cnt) nil) nxt ic2 sc2c vc2c))))))))))))))))
+    (bind (i5 tname pcols) (fi-head src pos sc)
+      (if (fx< i5 0)
+        (values nil sc nil pos icache scache vcache)
+        (let* ((n (string-length src)) (tn (string-length tname))
+               (tb (find-table sc tname))
+               (nc (vec-len (table-cols tb)))
+               ((sc0 (vec str)) (if (fx= (vec-len scache) 64) scache (vec-make 64 "")))
+               ((vc0 (vec v)) (if (fx= (vec-len vcache) 64) vcache (vec-make 64 dflt)))
+               (slow (lambda () -> (values bool (Schema v n) (list i64) i64 (vec v) (vec str) (vec v))
+                       (let (((ic0 (vec v)) (if (and (fx= (vec-len icache) 0) (fx> n 65536)) (make-bulk-cache mk-int mk-real dflt) icache)))
+                         (bind (cnts sc2 nxt ic2 sc2c vc2c)
+                               (try-fast-insert-c src i5 (sub src (fi-ws-semi src pos n) i5) tname pcols sc maxr null-p key int-p to-int n-val make-n int-val mk-int mk-real mk-text dflt ic0 sc0 vc0)
+                           (values (pairp cnts) sc2 cnts nxt ic2 sc2c vc2c)))))
+               (multi-ok (and (null pcols) (or (fx= nc 4) (fx= nc 6))
+                              (match tb
+                                ((Table _nm _cs rows live ipk maxid maxok sorted ixs _mt)
+                                 (and (fx= ipk 0) maxok sorted (fx= live (rs-len rows)) (pairp ixs) (null (cdr ixs))
+                                      (match (car ixs)
+                                        ((IntUniqIndex _ixn col _au lo hi nh ents)
+                                         (and (fx= col 0) (fx= lo 1) (fx= nh 0) (fx= (map-len ents) 0) (fx= hi live)
+                                              (or (fx= live 0) (let ((mv (funcall n-val maxid))) (and (fixnump mv) (fx= mv hi))))))
+                                        (_ nil))))))))
+          (if multi-ok
+            (let* ((affs (apply vec (relmeta-affs (table-meta tb))))
+                   (rows0 (table-rows tb))
+                   (hi0 (table-live tb))
+                   (cm0 (rowstore-cm rows0))
+                   (cb-shape
+                     (cond
+                       ((not (or (fx= hi0 0) (not (null cm0)))) 0)
+                       ((and (fx= nc 6) (not (fx= (at affs 1) 5)) (not (fx= (at affs 1) 2))
+                             (not (fx= (at affs 2) 5)) (not (fx= (at affs 2) 2))
+                             (not (fx= (at affs 3) 5)) (not (fx= (at affs 3) 2))
+                             (fx= (at affs 4) 5) (fx<= (at affs 5) 2)) 6)
+                       ((and (fx= nc 4) (fx<= (at affs 1) 2) (not (fx= (at affs 2) 5)) (not (fx= (at affs 2) 2))
+                             (not (fx= (at affs 3) 5)) (not (fx= (at affs 3) 2))) 41)
+                       ((and (fx= nc 4) (fx<= (at affs 1) 2) (fx= (at affs 2) 5) (fx= (at affs 3) 5)) 42)
+                       (t 0)))
+                   (semi (bytes-find-byte src i5 59))
+                   (send (if (fx< semi 0) n semi))
+                   (bulk-ok (or (fx>= (fx- send i5) 1023) (and (fx< send n) (fx>= (fi-next-same-ins src (fx+ send 1) n tname tn) 0)))))
+              (cond
+                ((and (fx> cb-shape 0) bulk-ok (or (fx= hi0 0) (and (not (null cm0)) (cb-kinds-match? (colbank-kinds (colmat-cb cm0)) cb-shape))))
+                 (let* ((full0 (fxshr hi0 9)) (rem0 (fxand hi0 511)) (scol-ix (if (fx= cb-shape 6) 5 1))
+                        (ochs (if (null cm0) (pvec-empty) (colbank-chunks (colmat-cb (cm-flush-tail cm0 (rowstore-tail rows0))))))
+                        (has-t (fx> rem0 0)) (tc (if has-t (pvec-ref ochs full0) (colchunk-empty)))
+                        (sd0 (cond ((fx= hi0 0) (vec)) (has-t (at (colchunk-dicts tc) scol-ix)) (t (at (colchunk-dicts (pvec-ref ochs (fx- full0 1))) scol-ix))))
+                        (dict-ok (or (fx= hi0 0) (fx> (vec-len sd0) 0)))
+                        (rcw0 (if (or (not dict-ok) (null cm0)) (i64-vec-make 0 0)
+                                (let ((w0 (colmat-dcw cm0)))
+                                  (if (and (fx= (i64-vec-len w0) 2240) (eq (colmat-dsd cm0) sd0)) w0 (i64-vec-make 0 0)))))
+                        (hit-cw (fx= (i64-vec-len rcw0) 2240))
+                        (htbl (if (or (fx= cb-shape 6) (fx= cb-shape 42)) (fi-make-htbl) (f64-vec-make 0 0.0)))
+                        (ctx0 (make-cbinsctx tname tn maxr ochs hi0 hi0 pos nil sd0 htbl rcw0)))
+                   (bind (cb1 ghi gnxt gcnts cw-out)
+                         (if dict-ok
+                           (let (((cw0 !i64-vec)
+                                  (cond
+                                    (hit-cw (i64-vec-make 0 0))
+                                    ((fx> (vec-len sd0) 0) (cb-dict-seed-cw sd0 0 (vec-len sd0) (i64-vec-make 2240 0)))
+                                    (t (i64-vec-make 2240 0)))))
+                             (cond
+                               ((fx= cb-shape 6)
+                                (cb-ins-6d ctx0 cw0 src n i5 rem0 hi0
+                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-i has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
+                                  (cb-seed-i has-t tc 3 rem0) (cb-seed-f has-t tc 4 rem0) (cb-seed-d has-t tc 5 rem0)))
+                               ((fx= cb-shape 41)
+                                (cb-ins-4d ctx0 nil cw0 src n i5 rem0 hi0
+                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-d has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
+                                  (cb-seed-i has-t tc 3 rem0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+                               (t (cb-ins-4d ctx0 t cw0 src n i5 rem0 hi0
+                                    (cb-seed-i has-t tc 0 rem0) (cb-seed-d has-t tc 1 rem0) (i64-vec-make 0 0) (i64-vec-make 0 0)
+                                    (cb-seed-f has-t tc 2 rem0) (cb-seed-f has-t tc 3 rem0)))))
+                           (let ((sc-r (vec-make 64 "")))
+                             (cond
+                               ((fx= cb-shape 6)
+                                (cb-ins-6r ctx0 sc-r src n i5 rem0 hi0
+                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-i has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
+                                  (cb-seed-i has-t tc 3 rem0) (cb-seed-f has-t tc 4 rem0) (cb-seed-s has-t tc 5 rem0)))
+                               ((fx= cb-shape 41)
+                                (cb-ins-4r ctx0 nil sc-r src n i5 rem0 hi0
+                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-s has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
+                                  (cb-seed-i has-t tc 3 rem0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+                               (t (cb-ins-4r ctx0 t sc-r src n i5 rem0 hi0
+                                    (cb-seed-i has-t tc 0 rem0) (cb-seed-s has-t tc 1 rem0) (i64-vec-make 0 0) (i64-vec-make 0 0)
+                                    (cb-seed-f has-t tc 2 rem0) (cb-seed-f has-t tc 3 rem0))))))
+                     (if (pairp gcnts)
+                       (let ((tb2 (cb-finish-table tb cb1 ghi scol-ix cw-out make-n mk-int mk-real mk-text ext dflt)))
+                         (values t (schema-put sc tb2) gcnts gnxt icache sc0 vc0))
+                       (funcall slow)))))
+                (t
+                 (funcall slow))))
+            (funcall slow))))))
 
   ;; Populates a small-integer lookup cache [0..n) for zero-allocation literal integer ingestion.
   (def (make-int-cache v) ((i i64) (n i64) (mk-int (fn (i64) v)) (dst (!vec v))) -> (vec v)
     (if (fx>= i n) dst (make-int-cache (fx+ i 1) n mk-int (vec-set dst i (funcall mk-int i)))))
 
   ;; Builds a 5221-slot bulk INSERT cache: [0..5120) small integers + [5120..5221) exact hundredths 0.00..1.00.
-  (def (make-bulk-cache v) ((mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (dflt v)) -> (vec v)
+  (def- (make-bulk-cache v) ((mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (dflt v)) -> (vec v)
     (fill-real-at 0 5120 mk-real (make-int-cache-mut 0 5120 mk-int (vec-make 5221 dflt))))
 
   ;; Affine inner helper for make-bulk-cache keeping dst unique across int and real fill phases.
@@ -1867,10 +1922,12 @@
                               (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (n) v))
                               (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v))
                              -> (values bool (Schema v n) i64 i64)
-    (bind (ok sc2 cnt nxt _ic _sc _vc)
-          (try-fast-insert-c src pos sc maxr null-p key int-p to-int n-val make-n int-val mk-int mk-real mk-text dflt
-                             (vec) (vec) (vec))
-      (values ok sc2 cnt nxt)))
+    (bind (i5 tname pcols) (fi-head src pos sc)
+      (if (fx< i5 0) (values nil sc 0 pos)
+        (bind (cnts sc2 nxt _ic _sc _vc)
+              (try-fast-insert-c src i5 "" tname pcols sc maxr null-p key int-p to-int n-val make-n int-val mk-int mk-real mk-text dflt
+                                 (vec) (vec) (vec))
+          (values (pairp cnts) sc2 (if cnts (car cnts) 0) nxt)))))
 
   ;; Drops table name (and its secondary indexes) from sc, honoring IF EXISTS.
   (def (ddl-drop-table v n) ((sc (Schema v n)) (name str) (ife bool)) -> (Schema v n)

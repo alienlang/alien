@@ -5,7 +5,7 @@
           index-compatible ordinal nulls-first values-names zero-list count-sets aff-decl integer-type-p
           int-pos iota drop-table-indexes list-len-gt str-cmp and3 not3
           fi-ws fi-ws-semi fi-kw-ci fi-ident-end fi-scan-u5 fi-scan-dec2 fi-next-same-ins fi-dec2-f64 fi-make-htbl cb-scan-str
-          cb-dict-find cb-cwords-put cb-dict-seed-cw cb-scan-str-code cb-dict-append cb-u8-copy cb-dict-lut-eq cb-dict-lut-or2 cb-dict-lut-in
+          cb-dict-find cb-cwords-put cb-dict-seed-cw cb-scan-str-code cb-dict-append cb-u8-copy
           ColChunk make-colchunk colchunk-icols colchunk-fcols colchunk-scols colchunk-dcols colchunk-dicts colchunk-nlen
           colchunk-empty colchunk-str-at colchunk-scol-mat
           ColBank make-colbank colbank-kinds colbank-chunks colbank-nlen
@@ -367,26 +367,6 @@
   ;; Single-return unboxed comma-preceded quoted string -> dict-code scanner: returns (code<<24)|nxt or -1 on miss.
   (def cb-scan-str-code ((s str) (p i64) (n i64) (sd (vec str)) (cw &i64-vec)) -> i64
     (if (or (fx>= p n) (not (fx= (byte s p) 44))) -1 (cb-scan-qstr-code s (fx+ p 1) n sd cw)))
-
-  ;; Builds a 256-byte {0,1} LUT for dictionary equality/inequality against tgt (used with u8-vec-lut256!).
-  (def cb-dict-lut-eq ((dt (vec str)) (tgt str) (neg bool)) -> u8-vec
-    (let* ((nd (vec-len dt)) (id (cb-dict-find dt tgt 0 nd)) ((lut !u8-vec) (u8-vec-make 256 (if neg 1 0))))
-      (if (fx>= id 0) (u8-vec-set lut id (if neg 0 1)) lut)))
-
-  ;; Builds a 256-byte {0,1} LUT for dictionary OR of two target strings (used with u8-vec-lut256!).
-  (def cb-dict-lut-or2 ((dt (vec str)) (t1 str) (t2 str)) -> u8-vec
-    (let* ((nd (vec-len dt)) (i1 (cb-dict-find dt t1 0 nd)) (i2 (cb-dict-find dt t2 0 nd))
-           ((l0 !u8-vec) (u8-vec-make 256 0))
-           ((l1 !u8-vec) (if (fx>= i1 0) (u8-vec-set l0 i1 1) l0)))
-      (if (fx>= i2 0) (u8-vec-set l1 i2 1) l1)))
-
-  ;; Builds a 256-byte {0,1} LUT for dictionary membership in vs[0..nv) (neg flips output; used with u8-vec-lut256!).
-  (def- cb-dict-lut-in-lp ((dt (vec str)) (nd i64) (vs (vec str)) (k i64) (nv i64) (v i64) (lut !u8-vec)) -> u8-vec
-    (if (fx>= k nv) lut
-      (let ((id (cb-dict-find dt (at vs k) 0 nd)))
-        (cb-dict-lut-in-lp dt nd vs (fx+ k 1) nv v (if (fx>= id 0) (u8-vec-set lut id v) lut)))))
-  (def cb-dict-lut-in ((dt (vec str)) (vs (vec str)) (neg bool)) -> u8-vec
-    (cb-dict-lut-in-lp dt (vec-len dt) vs 0 (vec-len vs) (if neg 0 1) (u8-vec-make 256 (if neg 1 0))))
 
   ;; One immutable 512-row typed columnar chunk (optional u8-vec dcols + dicts for low-cardinality strings).
   (struct ColChunk (icols (vec i64-vec)) (fcols (vec f64-vec)) (scols (vec (vec str))) (dcols (vec u8-vec)) (dicts (vec (vec str))) (nlen i64))
