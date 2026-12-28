@@ -1,7 +1,7 @@
 ;;; tests/media/tile/png_mods/streaming_steps.aln -- Output clamps, step refusals and progress of the PNG zlib stepper.
 
 (module tile.png_mods.streaming_steps
-  (export test-png-zlib-step-clamp test-png-step-refusals)
+  (export test-png-zlib-step-clamp test-png-step-refusals test-png-ring-filters)
   (import result :as res)
   (import png_zlib :as pz)
   (import deflate :as defl)
@@ -14,6 +14,7 @@
   ;; Verifies png_zlib/zlib-stream-step! clamps step-out <= 32768 before adding po0 (preventing 61-bit fixnum wrap on FX_MAX)
   ;; and clamps step-out < 1 to 1 across partial-page resumes.
   (def test-png-zlib-step-clamp () -> i64 (!io)
+    (test-png-ring-filters)
     (let* ((payload "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
            (z (defl/zlib-compress payload))
            (s0 (unwrap-ok (pz/zlib-stream-open z (list (cons 0 (len z))) 1024 -1 -1 1) "zlib-stream-open")))
@@ -60,6 +61,69 @@
       ;; Input alone is progress too: work for three of ten empty stored blocks reads three, so none is opened twice.
       (bind ((c i64) (o u8-vec) (z1 pz/ZStr)) (pz/zlib-stream-step! (pz/zstr-with-work (funcall st (cat hd (repeat-str (cat (bytes-byte 0) (u16le 0) (u16le 65535)) 10))) 1536) 100 10)
         (check (and (fx= c 0) (fx= (u8-vec-len o) 0) (fx> (pz/zstr-cons z1) 0) (fx= (pz/zstr-work z1) 0)) "input is progress"))))
+
+  ;; Independent scalar oracle over filtered bytes. Rows cycle through all filters, starting with each possible first-row filter.
+  (def- ring-oracle! ((raw u8-vec) (rb i64) (bpp i64) (h i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i (fx* rb h)) out
+      (let* ((x (fxmod i rb)) (y (fx/ i rb)) (ft (u8-vec-ref raw (fx* y (fx+ rb 1))))
+             (a (if (fx>= x bpp) (u8-vec-ref out (fx- i bpp)) 0))
+             (b (if (fx> y 0) (u8-vec-ref out (fx- i rb)) 0))
+             (c (if (and (fx> y 0) (fx>= x bpp)) (u8-vec-ref out (fx- (fx- i rb) bpp)) 0))
+             (p (fx- (fx+ a b) c))
+             (da (fx- p a)) (db (fx- p b)) (dc (fx- p c))
+             (pa (if (fx< da 0) (fx- 0 da) da)) (pb (if (fx< db 0) (fx- 0 db) db)) (pc (if (fx< dc 0) (fx- 0 dc) dc))
+             (pred (case ft (0 0) (1 a) (2 b) (3 (fxshr (fx+ a b) 1))
+                     (else (cond ((and (fx<= pa pb) (fx<= pa pc)) a) ((fx<= pb pc) b) (t c)))))
+             (v (fxand (fx+ (u8-vec-ref raw (fx+ (fx* y (fx+ rb 1)) (fx+ x 1))) pred) 255)))
+        (ring-oracle! raw rb bpp h (fx+ i 1) (u8-vec-set out i v)))))
+
+  ;; Pseudorandom filtered data stresses modulo-256 carries, Paeth ties and both unaligned ring slots.
+  (def- ring-raw! ((rb i64) (h i64) (first i64) (i i64) (seed i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i (fx* (fx+ rb 1) h)) out
+      (let* ((s (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+             (v (if (fx= (fxmod i (fx+ rb 1)) 0) (fxmod (fx+ first (fx/ i (fx+ rb 1))) 5) (fxand (fxshr s 24) 255))))
+        (ring-raw! rb h first (fx+ i 1) s (u8-vec-set out i v)))))
+
+  ;; Compares every byte of an emitted packed strip or cropped ROI to the independent oracle at (rx, sy).
+  (def- ring-check-frame ((want u8-vec) (rb i64) (bpp i64) (rx i64) (sy i64) (fr mf/Frame) (i i64)) -> i64
+    (let* ((got (mf/frame-buffer fr 0))
+           (row (fx* (mf/frame-width fr) bpp)))
+      (cond
+        ((fx>= i (u8-vec-len got)) 0)
+        ((fx= (u8-vec-ref got i) (u8-vec-ref want (fx+ (fx* (fx+ sy (fx/ i row)) rb) (fx+ (fx* rx bpp) (fxmod i row)))))
+         (ring-check-frame want rb bpp rx sy fr (fx+ i 1)))
+        (t (error "PNG ring filter byte mismatch")))))
+
+  ;; One case covers all rows, an unaligned crop, 3-row strips and strict tail validation without changing any work ledger.
+  (def- ring-one ((w i64) (bpp i64) (first i64)) -> i64
+    (let* ((h 13) (rb (fx* w bpp))
+           (raw (ring-raw! rb h first 0 (fx+ (fx* w 17) first) (u8-vec-make (fx* (fx+ rb 1) h) 0)))
+           (want (ring-oracle! raw rb bpp h 0 (u8-vec-make (fx* rb h) 0)))
+           (p (make-raw-png w h 8 (case bpp (1 0) (3 2) (else 6)) 0
+                (list (png-chunk "IDAT" (defl/zlib-compress (bytes-from-tvec raw 0 (u8-vec-len raw)))))))
+           (lim (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 t))
+           (rx (if (fx> w 2) 1 0)) (cw (fx- w rx)))
+      (match (mt/media-decode-region p 0 0 w h lim)
+        ((res/Err e) (error e)) ((res/Ok fr) (ring-check-frame want rb bpp 0 0 fr 0)))
+      (match (mt/media-decode-region p rx 3 cw 7 lim)
+        ((res/Err e) (error e)) ((res/Ok fr) (ring-check-frame want rb bpp rx 3 fr 0)))
+      (match (mt/media-decode-strips p 3 lim 0
+               (lambda ((a i64) (sy i64) (fr mf/Frame)) -> i64
+                 (ring-check-frame want rb bpp 0 sy fr 0)
+                 (fx+ a (mf/frame-height fr))))
+        ((res/Err e) (error e)) ((res/Ok n) (if (fx= n h) 0 (error "PNG ring strip height mismatch"))))
+      1))
+
+  ;; Starts every filter on row zero, including Up with no previous row, Avg and Paeth; odd widths surround SIMD boundaries.
+  (def- ring-widths ((ws (list i64)) (bpp i64) (first i64) (n i64)) -> i64
+    (cond ((null ws) n)
+          ((fx>= first 5) (ring-widths (cdr ws) bpp 0 n))
+          (t (ring-widths ws bpp (fx+ first 1) (fx+ n (ring-one (car ws) bpp first))))))
+
+  ;; Dedicated, runner-wired regressions for the in-place bulk kernel and its first-row filter mapping.
+  (def test-png-ring-filters () -> i64
+    (let ((ws (list 1 2 3 4 5 7 8 15 16 17 31 32 33 63 64 65 127 128 129 257)))
+      (fx+ (ring-widths ws 1 0 0) (fx+ (ring-widths ws 3 0 0) (ring-widths ws 4 0 0)))))
 
   ;; Once ok holds for mode m it holds for the next 1,500 budgets: lo is the least that passed so far, or -1.
   (def- rises ((ok (fn (i64 i64) bool)) (m i64) (k i64) (lo i64)) -> i64 (!io)

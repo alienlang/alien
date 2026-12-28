@@ -643,26 +643,12 @@
 
   ;; Unfilters PNG scanline in place inside the 2-row ring pp (slot size rb+1; filter byte at cur-slot, data at cur-slot+1).
   (def- unfilter-ring-inplace! ((pp !u8-vec) (cur-d i64) (prev-d i64) (ft i64) (has-prev bool)
-                                (bpp i64) (i i64) (rb i64)) -> !u8-vec
-    (if (or (fx>= i rb) (fx= ft 0) (and (fx= ft 2) (not has-prev)))
+                                (bpp i64) (rb i64)) -> !u8-vec
+    (if (or (fx= ft 0) (and (fx= ft 2) (not has-prev)))
       pp
-      (let* ((x (u8-vec-ref pp (fx+ cur-d i)))
-             (a (if (fx>= i bpp) (u8-vec-ref pp (fx+ cur-d (fx- i bpp))) 0))
-             (b (if has-prev (u8-vec-ref pp (fx+ prev-d i)) 0))
-             (c (if (and has-prev (fx>= i bpp)) (u8-vec-ref pp (fx+ prev-d (fx- i bpp))) 0))
-             (p (cond
-                  ((fx= ft 1) a)
-                  ((fx= ft 2) b)
-                  ((fx= ft 3) (fxshr (fx+ a b) 1))
-                  (t (let* ((p0 (fx- (fx+ a b) c))
-                            (pa (let ((d (fx- p0 a))) (if (fx< d 0) (fx- 0 d) d)))
-                            (pb (let ((d (fx- p0 b))) (if (fx< d 0) (fx- 0 d) d)))
-                            (pc (let ((d (fx- p0 c))) (if (fx< d 0) (fx- 0 d) d))))
-                       (cond ((and (fx<= pa pb) (fx<= pa pc)) a)
-                             ((fx<= pb pc) b)
-                             (t c)))))))
-        (unfilter-ring-inplace! (u8-vec-set pp (fx+ cur-d i) (fxand (fx+ x p) 255))
-                                cur-d prev-d ft has-prev bpp (fx+ i 1) rb))))
+      (let ((flt (case (if has-prev ft (fx+ ft 100))
+                   (1 1) (2 2) (3 3) (4 4) (101 1) (103 5) (104 6) (else 0))))
+        (u8-vec-png-unfilter-row flt bpp pp cur-d pp cur-d pp (if has-prev prev-d 0) rb))))
 
   ;; Immutable geometry for unified PNG ROI and strip streaming (zero per-row allocation).
   (struct PngStreamCfg (rx i64) (ry i64) (rw-px i64) (rh i64) (strip-h i64) (stop-y i64) (val-tail bool))
@@ -716,7 +702,7 @@
              (if (or (fx< ft 0) (fx> ft 4)) (err-r "tile: invalid PNG filter byte")
                (let* ((rw2 (fx- rw rb)) (cur-d (fx+ cur-slot 1)) (prev-d (fx+ prev-slot 1))
                       ((pp1 !u8-vec) (unfilter-ring-inplace! pp cur-d prev-d ft (fx> y 0)
-                                                             (pngtilehdr-store-bpp hdr) 0 rb)))
+                                                             (pngtilehdr-store-bpp hdr) rb)))
                  (if (and (fx= (pngtilehdr-ct hdr) 3)
                           (not (check-pal-row pp1 cur-d 0 (pngtilehdr-w hdr) (pngtilehdr-plte-n hdr))))
                    (err-r "tile: PNG palette index out of range")
