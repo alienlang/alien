@@ -1,0 +1,962 @@
+;;; Differential Linux LP64 checks for the 66 + 13 public runtime functions.
+;;; The rt_aln runner discovers and links this test. For a direct run, build with
+;;; build/alien -O2 --lib-dir lib --link-lib dl --link-lib pthread --link-exe <bin> --file <this file>.
+;;; Run the linked executable from the checkout root.
+;;; Always audit and exercise the legacy C library when present under ext/ml/build/.
+;;; Set ALIEN_ML_RT_SO_CANDIDATE for differential checks (the old ALIEN_ML_ABI_CANDIDATE also works).
+;;; ALIEN_ML_ABI_ORACLE overrides the legacy C path. ALIEN_ML_ABI_SELF_CONTROL=1 repeats the C checks.
+
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-close "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-error "dlerror" () -> c-ptr)
+(extern-c c-calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((ptr c-ptr)) -> void)
+(extern-c c-thread-create "thrd_create" ((thread c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-thread-join "thrd_join" ((thread u64) (out c-ptr)) -> i32)
+(extern-c c-usleep "usleep" ((micros u32)) -> i32)
+
+;; Fail before trying a call through an unexpected address or consuming an invalid result.
+(def- check! ((ok bool) (label str)) -> nil
+  (if ok nil (error (cat "ML shared ABI: " label))))
+
+;; Look up a function in this exact DSO; do not use the process-wide namespace.
+(def- symbol! ((lib int) (name str)) -> int !ffi
+  (let ((p (c-sym lib name)))
+    (check! (not (= p 0)) (cat "missing " name))
+    p))
+
+;; A probe run owns its DSO and native trace together, with no mutable process globals.
+(type ProbeRun (pair int int))
+
+;; Snapshot each return and failure diagnostic before the next call can overwrite TLS.
+;; Records: symbol index + 1, normalized result, and up to 512 bytes of error text.
+(def- record! ((run ProbeRun) (index i64) (value int) (failed bool)) -> nil !ffi
+  (let* ((log (cdr run)) (n (ffi-read-i32 log 0)) (row (+ log 8 (* n 528))))
+    (check! (< n 512) "ABI trace capacity exceeded")
+    (ffi-write-i32 log 0 (+ n 1))
+    (ffi-write-i32 row 0 (+ index 1))
+    (ffi-write-i64 row 8 value)
+    (if failed
+      (let* ((f (symbol! (car run) "alien_ml_ffi_last_error"))
+             (ptr (call-c-fn (c-fn () -> c-ptr) f))
+             (msg (if (= ptr 0) nil (ffi-read-cstr ptr 512))))
+        (check! (not (null msg)) "missing or unterminated failure diagnostic")
+        (ffi-write-bytes (+ row 16) (len msg) msg))
+      nil)
+    nil))
+
+;; Give each ABI parameter a local binding and widen floats for the Alien caller.
+(def- abi-params (types i acc)
+  (if (null types) (reverse acc)
+    (let ((ty (cond ((member (car types) '(f32 f64)) 'f64)
+                    ((member (car types) '(i32 u32)) 'i64)
+                    (t 'int))))
+      (abi-params (cdr types) (fx+ i 1) (cons (list (sym (cat "arg-" (str i))) ty) acc)))))
+
+;; Collect wrappers, linker names, and closed-token assertions from the signature inventory.
+(def- abi-forms (rows index wrappers names probes)
+  (if (null rows) (vec (reverse wrappers) (reverse names) (reverse probes))
+    (let* ((row (car rows)) (name (car row)) (ret (nth 1 row)) (types (nth 2 row))
+           (params (abi-params types 0 nil)) (args (abi-arg-names params nil))
+           (link-name (cat "alien_ml_" (str name)))
+           (opaque (member ret '(c-ptr u64)))
+           (failed (cond ((member ret '(i32 i64)) '(< result 0))
+                         ((member name '(ffi_create ffi_gpu_create ffi_tensor_ptr)) '(= result 0))
+                         (t nil)))
+           (wrapper `(def- ,name ((lib ProbeRun) ,@params) -> int !ffi
+                       (let ((result (call-c-fn (c-fn ,types -> ,ret) (symbol! (car lib) ,link-name) ,@args)))
+                         ,(let ((record `(record! lib ,index ,(if opaque '(if (= result 0) 0 1) 'result) ,failed)))
+                            ;; The number of worker polls before a DW batch is not deterministic.
+                            (if (eq name 'ffi_dw_next_batch) `(if (= result 2) nil ,record) record))
+                         result)))
+           (probe (cdr (cddr row))))
+      (abi-forms (cdr rows) (fx+ index 1) (cons wrapper wrappers) (cons link-name names)
+        (if (null probe) probes
+          (cons `(expect! ,link-name (,name lib ,@probe) ,(if opaque 0 -3)) probes))))))
+
+;; Project the parameter names in ABI order.
+(def- abi-arg-names (params acc)
+  (if (null params) (reverse acc) (abi-arg-names (cdr params) (cons (caar params) acc))))
+
+;; Report the affected symbol and the independently expected contract status.
+(def- expect! ((name str) (actual int) (expected int)) -> nil
+  (check! (= actual expected) (cat name ": got " (str actual) ", expected " (str expected))))
+
+;; Generate exact C calls and use well-formed arguments even for wrong-token refusals.
+(defmacro abi-calls (&rest rows)
+  (let ((forms (abi-forms rows 0 nil nil nil)))
+    `(progn
+       ,@(at forms 0)
+       ;; Index follows wrapper order, not nm order.
+       (def- abi-names () -> (list str) ',(at forms 1))
+       ;; The descriptor fixture has already been initialized for argument validation.
+       (def- reject-token! ((lib ProbeRun) (st int) (scratch int) (mt int)) -> nil !ffi
+         ,@(at forms 2)
+         nil))))
+
+(abi-calls
+  (ffi_abi_version u32 ())
+  (ffi_last_error c-ptr ())
+  (ffi_session_id u64 (c-ptr) st)
+  (ffi_create c-ptr (c-ptr i32))
+  (ffi_destroy i32 (c-ptr) st)
+  (ffi_rpc i32 (c-ptr c-ptr u64 c-ptr u64 c-ptr) st scratch 0 (+ scratch 256) 128 (+ scratch 512))
+  (ffi_upload i32 (c-ptr i32 c-ptr i64 c-ptr) st 0 scratch 1 (+ scratch 512))
+  (ffi_upload_f32 i32 (c-ptr c-ptr i64 c-ptr) st scratch 1 (+ scratch 512))
+  (ffi_upload_f32_from_f64 i32 (c-ptr c-ptr i64 c-ptr) st scratch 1 (+ scratch 512))
+  (ffi_write i32 (c-ptr u64 c-ptr u64) st 0 scratch 4)
+  (ffi_download i32 (c-ptr u64 c-ptr u64 c-ptr) st 0 scratch 4 (+ scratch 512))
+  (ffi_download_f32 i32 (c-ptr u64 c-ptr i64 c-ptr) st 0 scratch 1 (+ scratch 512))
+  (ffi_download_f32_as_f64 i32 (c-ptr u64 c-ptr i64 c-ptr) st 0 scratch 1 (+ scratch 512))
+  (ffi_tensor_view i32 (c-ptr u64 c-ptr) st 0 scratch)
+  (ffi_tensor_ptr c-ptr (c-ptr u64 c-ptr c-ptr) st 0 0 0)
+  (ffi_dlpack_export i32 (c-ptr u64 i32 c-ptr c-ptr) st 0 1 0 (+ scratch 512))
+  (ffi_dlpack_stats i32 (c-ptr c-ptr c-ptr))
+  (ffi_scratch_cas u32 (c-ptr u32 u32))
+  (ffi_free i32 (c-ptr u64) st 0)
+  (ffi_stats i32 (c-ptr c-ptr c-ptr c-ptr) st 0 0 0)
+  (ffi_plan_run i32 (c-ptr i64 c-ptr i32 c-ptr i32 c-ptr i32 c-ptr) st 1 0 0 0 0 0 0 (+ scratch 512))
+  (ffi_paged_attn_step i32 (c-ptr c-ptr i64 i64 i64 i64 i64 i32 f64 c-ptr) st scratch 0 1 1 1 1 0 1.0 (+ scratch 512))
+  (ffi_qgemm_step i32 (c-ptr c-ptr u64 u64 u64 i64 i64 i64 c-ptr) st (+ scratch 720) 7 8 9 2 3 32 (+ scratch 736))
+  (ffi_gpu_create c-ptr (c-ptr i32 i32))
+  (ffi_gpu_is_cuda i32 (c-ptr) st)
+  (ffi_exec_cmd i64 (c-ptr c-ptr u64 c-ptr u64) st scratch 0 (+ scratch 256) 128)
+  (ffi_cuda_sync i32 (c-ptr) st)
+  (ffi_cgraph_begin i32 (c-ptr) st)
+  (ffi_cgraph_end i32 (c-ptr c-ptr) st (+ scratch 512))
+  (ffi_cgraph_launch_fast i32 (c-ptr i32) st 1)
+  (ffi_cgraph_launch_ex i32 (c-ptr i32 i32 i32) st 1 1 1)
+  (ffi_cgraph_free i32 (c-ptr i32) st 1)
+  (ffi_upload_direct i32 (c-ptr u64 c-ptr u64) st 0 scratch 4)
+  (ffi_upload_async i32 (c-ptr u64 c-ptr u64) st 0 scratch 4)
+  (ffi_download_async i32 (c-ptr u64 c-ptr u64 c-ptr) st 0 scratch 4 (+ scratch 512))
+  (ffi_upload_multi i32 (c-ptr i32 c-ptr c-ptr c-ptr c-ptr) st 0 0 0 0 0)
+  (ffi_upload_multi_into i32 (c-ptr i32 c-ptr c-ptr c-ptr) st 0 0 0 0)
+  (ffi_download_multi i32 (c-ptr i32 c-ptr c-ptr c-ptr c-ptr) st 0 0 0 0 0)
+  (ffi_ext_multi i32 (c-ptr c-ptr u64 c-ptr) st scratch 0 (+ scratch 512))
+  (ffi_plan_run_handles i32 (c-ptr i32 c-ptr i32 c-ptr i32 c-ptr u32) st 1 0 0 0 0 (+ scratch 512) 0)
+  (ffi_plan_run_repeat i32 (c-ptr i32 i32 c-ptr i32 i32 c-ptr i32 c-ptr u32) st 1 1 0 0 0 0 0 (+ scratch 512) 0)
+  (ffi_pinned_alloc i32 (c-ptr u64 c-ptr) st 8 (+ scratch 512))
+  (ffi_pinned_free i32 (c-ptr c-ptr) st scratch)
+  (ffi_plan_sync_io i32 (c-ptr i32 c-ptr c-ptr c-ptr i32 c-ptr c-ptr c-ptr c-ptr i32 c-ptr u32)
+    st 1 0 0 0 0 0 0 0 0 0 (+ scratch 512) 0)
+  (ffi_dw_open i32 (c-ptr c-ptr c-ptr c-ptr u64 c-ptr u64 c-ptr) st scratch (+ scratch 128) 0 0 0 0 (+ scratch 512))
+  (ffi_dw_next_batch i32 (c-ptr u64 c-ptr u64 c-ptr) st 0 (+ scratch 128) 6 (+ scratch 512))
+  (ffi_dw_close i32 (c-ptr u64) st 0)
+  (ffi_adam_clippy_step i32 (c-ptr u64 u64 u64 u64 u64 u64 c-ptr) st 0 0 0 0 0 0 scratch)
+  (ffi_adam_clippy_v3_step i32 (c-ptr u64 u64 u64 u64 u64 u64 c-ptr) st 0 0 0 0 0 0 scratch)
+  (ffi_shampoo_create i32 (c-ptr u32 u32 u32 u32 u32 c-ptr) st 1 1 1 0 1 (+ scratch 512))
+  (ffi_shampoo_step i32 (c-ptr u64 u64 u64 c-ptr) st 0 0 0 scratch)
+  (ffi_shampoo_destroy i32 (c-ptr u64) st 0)
+  (ffi_rowwise_adagrad_step i32 (c-ptr u64 u64 u64 u64 u32 u32 u32 f32 f32 f32) st 0 0 0 0 1 1 1 0.1 0.01 0.0)
+  (ffi_quant_matmul i32 (c-ptr u32 u64 u64 u64 u64 u64 i64 i64 i64 i32 c-ptr) st 0 0 0 0 0 0 1 1 1 0 (+ scratch 512))
+  (ffi_nccl_alltoall i32 (c-ptr i32 u64 u64 i32 u32) st 0 0 0 1 0)
+  (ffi_nccl_alltoallv i32 (c-ptr i32 u64 u64 i32 c-ptr c-ptr i32 u32) st 0 0 0 1 scratch (+ scratch 64) 1 0)
+  (ffi_nccl_comm_wait i32 (c-ptr i32 i32) st 0 0)
+  (ffi_nccl_comm_sync i32 (c-ptr i32) st 0)
+  (ffi_swish_ln_prepare i32 (c-ptr i64) st 1)
+  (ffi_swish_ln_fwd i32 (c-ptr c-ptr) st scratch)
+  (ffi_swish_ln_bwd i32 (c-ptr c-ptr) st (+ scratch 128))
+  (ffi_wgmma_prepare i32 (c-ptr) st)
+  (ffi_wgmma_jagged_attn_fwd i32 (c-ptr c-ptr) st (+ scratch 288))
+  (ffi_wgmma_grouped_gemm i32 (c-ptr c-ptr) st (+ scratch 432))
+  (ffi_fp8_lt_prepare i32 (c-ptr i64) st 25)
+  (ffi_fp8_lt_gemm_ex i32 (c-ptr c-ptr) st (+ scratch 544))
+  (dlpack_abi_version u32 ())
+  (dlpack_set_stream i32 (c-ptr u64) st 0)
+  (dlpack_get_stream i32 (c-ptr c-ptr) st (+ scratch 512))
+  (dlpack_wrap_cuda i32 (c-ptr i32 u64 i64 c-ptr) st 0 0 0 (+ scratch 512))
+  (dlpack_rebind_cuda i32 (c-ptr u64 u64 i64) st 0 0 0)
+  (dlpack_from_dlpack i32 (c-ptr c-ptr i32 c-ptr) st mt 1 (+ scratch 512))
+  (dlpack_plan_run_ptrs i32 (c-ptr i64 u64 i32 c-ptr i32 c-ptr u32) st 1 0 0 0 0 0 0)
+  (dlpack_plan_stats i32 (c-ptr i64 c-ptr) st 1 scratch)
+  (ctx_set_pool_cap_mb i32 (c-ptr u64) st 0)
+  (ctx_trim_pool i32 (c-ptr u64 c-ptr) st 0 (+ scratch 512))
+  (ctx_pool_stats i32 (c-ptr c-ptr) st scratch)
+  (dlpack_plan_patch_stats i32 (c-ptr i64 c-ptr) st 1 scratch)
+  (dlpack_load_ptx i32 (c-ptr c-ptr u32 u32 u32 u32 c-ptr u64 c-ptr)
+    st (+ scratch 752) 2 3 4 0 (+ scratch 768) 12 (+ scratch 784)))
+
+;; The two checked-in headers use RT_FFI_API at the start of each prototype.
+(def- declared-name ((line str)) -> str
+  (let* ((end (string-find line "(" 11))
+         (words (if (fx> end 11) (s/split-ws (sub line 11 end)) nil))
+         (last-word (if words (car (reverse words)) "")))
+    (if (s/starts-with last-word "*") (sub last-word 1 (len last-word)) last-word)))
+
+;; Record only annotated declarations, without deriving call types from the test implementation.
+(def- header-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((line (car lines)))
+      (header-lines (cdr lines) (if (s/starts-with line "RT_FFI_API ") (cons (declared-name line) acc) acc)))))
+
+;; Keep the runtime sweep in sync with both public headers independently of the linker listing.
+(def- header-names ((path str) (n i64)) -> (list str) !fs-ro
+  (let ((names (header-lines (s/split-lines (read-file path)) nil)))
+    (check! (fx= (len names) n) (cat "unexpected declaration count in " path))
+    names))
+
+;; Read POSIX nm rows as (symbol . type); value and size are not needed.
+(def- nm-rows ((lines (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null lines) acc
+    (let ((words (s/split-ws (car lines))))
+      (cond
+        ((null words) (nm-rows (cdr lines) acc))
+        ((null (cdr words)) (error (cat "malformed nm record: " (car lines))))
+        (t (nm-rows (cdr lines) (cons (cons (car words) (cadr words)) acc)))))))
+
+;; Invoke nm on an explicit artifact; an absent or unreadable file fails the suite.
+(def- nm-list ((nm str) (path str) (mode str)) -> (list (pair str str)) !exec
+  (let ((res (sh/exec-cmd (list nm "-D" "-P" mode "--" path) "")))
+    (check! (fx= (at res 0) 0) (at res 2))
+    (nm-rows (s/split-lines (at res 1)) nil)))
+
+;; Collect only code symbols. There are no public objects in these two headers.
+(def- defined-functions ((rows (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null rows) acc
+    (let ((row (car rows)))
+      (check! (equal (cdr row) "T") (cat "expected a global function: " (car row)))
+      (defined-functions (cdr rows) (cons (car row) acc)))))
+
+;; Standard libc symbols and weak toolchain hooks are the only allowed dynamic imports.
+(def- check-imports! ((rows (list (pair str str)))) -> nil
+  (if (null rows) nil
+    (let* ((row (car rows)) (name (car row)) (kind (cdr row)))
+      (check! (or (s/contains name "@GLIBC_")
+                  (and (equal kind "w") (member name '("_ITM_registerTMCloneTable" "_ITM_deregisterTMCloneTable" "__gmon_start__"))))
+        (cat "unexpected undefined symbol: " name))
+      (check-imports! (cdr rows)))))
+
+;; Legacy C Linux ABI has 92 exports (79 header symbols + 11 rt_dw_* + 2 diagnostics).
+;; Pure-Alien DSOs built by ext/ml/rt_aln/builder/runtime_build_pure.aln export those exact 92
+;; symbols plus alien_ml_bridge_dispose (93 total, matching runtime_build_pure.aln:shared-exports).
+(def- elf-names ((header (list str))) -> (list str)
+  (s/sort-strings
+    (append header '("alien_ml_ffi_live_state" "alien_ml_test_shampoo_reg_stats"
+      "rt_dw_dense_ref" "rt_dw_hash_ref" "rt_dw_source_fd_open" "rt_dw_source_file_open"
+      "rt_dw_source_mem_open" "rt_dw_stream_acquire_gpu_batch" "rt_dw_stream_create"
+      "rt_dw_stream_destroy" "rt_dw_stream_release_gpu_batch" "rt_dw_stream_start" "rt_dw_uhm_ref"))))
+
+(def- pure-elf-names ((legacy-names (list str))) -> (list str)
+  (s/sort-strings (cons "alien_ml_bridge_dispose" legacy-names)))
+
+;; Distinct-file identity via stat device:inode so symlinks and hardlinks to the oracle fail parity.
+(def- file-dev-ino ((path str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "stat" "-L" "-c" "%d:%i" "--" path) "")))
+    (check! (= (at r 0) 0) (cat "stat failed for " path ": " (at r 2)))
+    (s/trim (at r 1))))
+
+;; List the elements of one export set missing from the other.
+(def- absent-names ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (absent-names (cdr xs) ys (if (member (car xs) ys) acc (cons (car xs) acc)))))
+
+;; Compare exact ELF definitions before loading a DSO; count alone misses renamed exports.
+(def- check-elf! ((nm str) (path str) (expected (list str))) -> nil !exec
+  (let ((defined (defined-functions (nm-list nm path "--defined-only") nil)))
+    (check! (equal (s/sort-strings defined) expected)
+      (cat path ": defined symbols differ (found " (str (len defined)) ", expected 92); missing: "
+        (string-join (absent-names expected defined nil) ", ")
+        "; extra: " (string-join (absent-names defined expected nil) ", "))))
+  (check-imports! (nm-list nm path "--undefined-only")))
+
+;; Read the per-thread borrowed diagnostic, which must always be a valid C string.
+(def- last-error ((lib ProbeRun)) -> str !ffi
+  (let ((p (ffi_last_error lib)))
+    (check! (not (= p 0)) "last_error returned NULL")
+    (or (ffi-read-cstr p 512) (error "last_error is not terminated"))))
+
+;; A failed live probe includes the runtime's diagnostic along with its status.
+(def- expect-live! ((lib ProbeRun) (name str) (actual int) (expected int)) -> nil !ffi
+  (if (= actual expected) nil
+    (error (cat "ML shared ABI: " name ": got " (str actual) ", expected " (str expected) ": " (last-error lib)))))
+
+;; Exercise session-independent calls and exact unsigned CAS while a CPU session is live.
+(def- sessionless! ((lib ProbeRun) (p int)) -> nil !ffi
+  (check! (and (= (ffi_abi_version lib) 1) (= (dlpack_abi_version lib) 1) (equal (last-error lib) ""))
+    "ABI versions and initial diagnostic")
+  (ffi-write-u64 p 0 99)
+  (check! (and (= (ffi_dlpack_stats lib p (+ p 8) (+ p 16)) 0) (= (ffi-read-u64 p 0) 0)
+               (= (ffi-read-u64 p 8) 0) (= (ffi-read-u64 p 16) 0)) "initial DLPack accounting")
+  (ffi-write-i32 p 0 -1)
+  (check! (and (= (ffi_scratch_cas lib 0 0 1) 4294967295)
+               (= (ffi_scratch_cas lib p 0 7) 4294967295) (= (ffi-read-u32 p 0) 4294967295)
+               (= (ffi_scratch_cas lib p 4294967295 2147483648) 4294967295)
+               (= (ffi-read-u32 p 0) 2147483648)) "CAS null, mismatch, and success with upper bits set"))
+
+;; Normal tensor data, byte/element capacity units, exact view layout, and generation replacement.
+(def- tensor-roundtrip! ((lib ProbeRun) (st int) (p int)) -> int !ffi
+  (let ((h-out (+ p 16)) (out (+ p 32)) (n-out (+ p 96)) (view (+ p 128)))
+    (ffi-write-f64 p 0 1.5)
+    (ffi-write-f64 p 8 -2.25)
+    (check! (= (ffi_upload_f32_from_f64 lib st p 2 h-out) 0) "narrowing upload")
+    (let ((h (ffi-read-u64 h-out 0)))
+      (check! (and (> h 0) (= (ffi_download lib st h out 7 n-out) -4) (= (ffi-read-u64 n-out 0) 8))
+        "download overflow reports required bytes")
+      (check! (and (= (ffi_download_f32_as_f64 lib st h out 2 n-out) 0) (= (ffi-read-i64 n-out 0) 2)
+                   (f64= (ffi-read-f64 out 0) 1.5) (f64= (ffi-read-f64 out 8) -2.25)) "widening download")
+      (check! (= (ffi_tensor_view lib st h view) 0) "tensor view")
+      (let ((ptr (ffi_tensor_ptr lib st h p (+ p 8))))
+        (check! (and (= (ffi-read-i32 p 0) 0) (= (ffi-read-i64 p 8) 2) (> ptr 0) (= ptr (ffi-read-ptr view 0)) (= (ffi-read-u64 view 8) 0) (= (ffi-read-u64 view 16) h)
+                     (= (ffi-read-i64 view 24) 2) (= (ffi-read-u64 view 32) 8) (= (ffi-read-i32 view 40) 0)
+                     (= (ffi-read-i32 view 44) 4) (= (ffi-read-i32 view 48) 1) (= (ffi-read-u32 view 60) 0))
+          "CPU tensor view offsets and aliasing"))
+      (check! (and (= (ffi_free lib st h) 0) (= (ffi_free lib st h) -7)) "freed generation is stale")
+      (ffi-write-f32 p 0 4.5)
+      (ffi-write-f32 p 4 -7.25)
+      (check! (= (ffi_upload_f32 lib st p 2 h-out) 0) "allocate replacement tensor")
+      (let ((next (ffi-read-u64 h-out 0)))
+        (check! (and (not (= h next)) (= (ffi_write lib st h p 8) -7)
+                     (= (ffi_write lib st next p 8) 0)
+                     (= (ffi_download_f32 lib st next out 3 n-out) 0) (= (ffi-read-i64 n-out 0) 2)
+                     (f64= (ffi-read-f32 out 0) 4.5) (f64= (ffi-read-f32 out 4) -7.25)) "stale handle does not touch replacement")
+        next))))
+
+;; Send an exact wire request through the pointer/length ABI.
+(def- rpc! ((lib ProbeRun) (st int) (p int) (line str)) -> str !ffi
+  (let ((reply (+ p 192)) (n-out (+ p 448)))
+    (ffi-write-bytes p (len line) line)
+    (check! (= (ffi_rpc lib st p (len line) reply 256 n-out) 0) (cat "RPC: " line))
+    (let ((n (ffi-read-u64 n-out 0)))
+      (check! (and (fixnump n) (<= n 256)) "bounded RPC reply length")
+      (ffi-read-str reply n))))
+
+;; Reuse one output across two native plan calls, then observe the CPU pointer ABI.
+(def- replay-plan! ((lib ProbeRun) (st int) (id i64) (p int)) -> nil !ffi
+  (let ((out (+ p 8)) (count (+ p 16)) (data (+ p 24)) (ctl (+ p 40)))
+    (check! (and (= (ffi_plan_run_handles lib st id p 1 out 2 count 0) 0) (= (ffi-read-i32 count 0) 1))
+      "direct CPU plan dispatch")
+    (let ((h (ffi-read-u64 out 0)))
+      (check! (and (= (ffi_plan_run_repeat lib st id 2 p 1 0 out 3 count 4) 0) (= (ffi-read-i32 count 0) 1)
+                   (= (ffi-read-u64 out 0) h)) "repeat reuses caller-owned output")
+      (ffi-write-ptr ctl 0 data)
+      (ffi-write-u64 ctl 8 8)
+      (check! (and (= (ffi_plan_sync_io lib st id p 0 0 1 out ctl (+ ctl 8) (+ ctl 16) 2 count 4) 0)
+                   (= (ffi-read-i32 count 0) 1) (= (ffi-read-u64 ctl 16) 8)
+                   (f64= (ffi-read-f32 data 0) 4.5) (f64= (ffi-read-f32 data 4) 0.0)) "direct plan sync I/O")
+      (check! (= (ffi_free lib st h) 0) "free reused output"))))
+
+;; Check compact caller-owned ptr args and that CPU running produces no CUDA capture or patch activity.
+(def- pointer-plan! ((lib ProbeRun) (st int) (id i64) (p int)) -> nil !ffi
+  (let ((out (+ p 24)) (data (+ p 48)) (result (+ p 56)) (stats (+ p 64)))
+    (ffi-memset p 0 120)
+    (ffi-write-ptr p 0 data)
+    (ffi-write-i64 p 8 2)
+    (ffi-write-ptr out 0 result)
+    (ffi-write-i64 out 8 2)
+    (ffi-write-f32 data 0 -3.5)
+    (ffi-write-f32 data 4 8.0)
+    (check! (and (= (dlpack_plan_run_ptrs lib st id 0 1 p 1 out 2) 0)
+                 (f64= (ffi-read-f32 result 0) 0.0) (f64= (ffi-read-f32 result 4) 8.0)) "CPU pointer-plan output")
+    (check! (and (= (dlpack_plan_stats lib st id stats) 0) (= (ffi-read-i32 stats 0) 1)
+                 (= (ffi-read-i32 stats 8) 0) (= (ffi-read-u64 stats 24) 0)) "CPU plan stats")
+    (check! (and (= (dlpack_plan_patch_stats lib st id stats) 0) (= (ffi-read-i32 stats 4) 0)
+                 (= (ffi-read-u64 stats 16) 0)) "CPU pointer patch stats")))
+
+;; Test both wire entry points and follow a compiled CPU plan through to real output bytes.
+(def- plan-roundtrip! ((lib ProbeRun) (st int) (h int) (p int)) -> nil !ffi
+  (check! (equal (rpc! lib st p "V1 7 PING\n") "OK 7 PONG\n") "V1 PING bytes")
+  (ffi-write-bytes p 4 "PING")
+  (let ((out (+ p 64)))
+    (check! (and (= (ffi_exec_cmd lib st p 4 out 64) 10) (equal (ffi-read-cstr out 64) "OK 1 PONG\n"))
+      "bare exec_cmd framing and NUL termination"))
+  (let* ((line (rpc! lib st p "V1 8 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_UNARY relu p:0"))
+         (words (s/split-ws line))
+         (id (if (and (fx= (len words) 3) (equal (car words) "OK") (equal (cadr words) "8"))
+                 (or (s/parse-uint (nth 2 words)) 0) 0))
+         (out (+ p 8)) (count (+ p 16)) (data (+ p 32)) (n-out (+ p 48)))
+    (check! (> id 0) (cat "plan creation returned " line))
+    (ffi-write-u64 p 0 h)
+    (ffi-write-u64 (+ p 64) 0 h)
+    (check! (and (= (ffi_plan_run lib st id p 1 (+ p 64) 1 out 0 count) -4) (= (ffi-read-i32 count 0) 1)
+                 (> (ffi_tensor_ptr lib st h 0 0) 0)) "insufficient output slots do not consume a donation")
+    (check! (and (= (ffi_plan_run lib st id p 1 0 0 out 3 count) 0) (= (ffi-read-i32 count 0) 1)) "execute CPU plan")
+    (let ((result (ffi-read-u64 out 0)))
+      (check! (and (= (ffi_download_f32 lib st result data 2 n-out) 0) (= (ffi-read-i64 n-out 0) 2)
+                   (f64= (ffi-read-f32 data 0) 4.5) (f64= (ffi-read-f32 data 4) 0.0)
+                   (= (ffi_free lib st result) 0)) "ReLU output and retirement"))
+    (replay-plan! lib st (fx+ id 0) p)
+    (pointer-plan! lib st (fx+ id 0) p)
+    (check! (equal (rpc! lib st p (cat "V1 9 PLAN_FREE " (str id))) "OK 9\n") "retire compiled plan")))
+
+;; CPU async transfers are synchronous, and a caller-owned pinned buffer stays aligned.
+(def- host-io! ((lib ProbeRun) (st int) (h int) (p int)) -> nil !ffi
+  (let ((out (+ p 32)) (n-out (+ p 48)))
+    (check! (= (ffi_pinned_alloc lib st 8 out) 0) "allocate aligned CPU pinned I/O")
+    (let ((buf (ffi-read-ptr out 0)))
+      (check! (and (> buf 0) (= (mod buf 64) 0)) "64-byte aligned CPU pinned buffer")
+      (ffi-write-f32 buf 0 12.0)
+      (ffi-write-f32 buf 4 -7.25)
+      (expect! "ffi_upload_direct" (ffi_upload_direct lib st h buf 8) 0)
+      (check! (and (= (ffi_download lib st h (+ p 64) 12 n-out) 0)
+                   (= (ffi-read-u64 n-out 0) 8) (ffi-memeq buf 0 (+ p 64) 0 8)) "direct upload bytes")
+      (ffi-write-f32 buf 0 13.0)
+      (check! (= (ffi_upload_async lib st h buf 8) 0) "CPU async upload fallback")
+      (ffi-memset buf 0 8)
+      (check! (and (= (ffi_download_async lib st h buf 8 n-out) 0) (= (ffi-read-u64 n-out 0) 8)
+                   (f64= (ffi-read-f32 buf 0) 13.0) (f64= (ffi-read-f32 buf 4) -7.25)) "CPU async download fallback")
+      (ffi-write-f32 buf 0 4.5)
+      (expect! "ffi_write restore tensor" (ffi_write lib st h buf 8) 0)
+      (check! (= (ffi_pinned_free lib st buf) 0) "retire pinned I/O buffer"))))
+
+;; A failed second upload rolls back the first; a short last download cannot copy the first.
+(def- multi-io! ((lib ProbeRun) (st int) (p int)) -> nil !ffi
+  (let ((src (+ p 16)) (counts (+ p 32)) (hs (+ p 48)) (data (+ p 64))
+        (dst (+ p 80)) (caps (+ p 96)) (sizes (+ p 112)))
+    (ffi-write-i32 p 0 9)
+    (ffi-write-i32 p 4 10)
+    (ffi-write-ptr src 0 data)
+    (ffi-write-ptr src 8 (+ data 1))
+    (ffi-write-i64 counts 0 1)
+    (ffi-write-i64 counts 8 1)
+    (ffi-write-u8 data 0 17)
+    (ffi-write-u8 data 1 231)
+    (check! (and (= (ffi_upload_multi lib st 2 p src counts hs) -8) (= (ffi-read-u64 hs 0) 0)
+                 (= (ffi-read-u64 hs 8) 0)) "multi-upload rolls back on bad second dtype")
+    (ffi-write-i32 p 4 9)
+    (check! (= (ffi_upload_multi lib st 2 p src counts hs) 0) "multi-upload distinct tensors")
+    (ffi-write-u8 data 0 41)
+    (ffi-write-u8 data 1 53)
+    (check! (= (ffi_upload_multi_into lib st 2 hs src counts) 0) "multi-upload into live tensors")
+    (ffi-write-ptr dst 0 (+ data 2))
+    (ffi-write-ptr dst 8 (+ data 3))
+    (ffi-write-u64 caps 0 1)
+    (ffi-write-u64 caps 8 0)
+    (ffi-write-u16 data 2 0)
+    (check! (and (= (ffi_download_multi lib st 2 hs dst caps sizes) -4) (= (ffi-read-u16 data 2) 0))
+      "multi-download validates every capacity before copying")
+    (ffi-write-u64 caps 8 1)
+    (check! (and (= (ffi_download_multi lib st 2 hs dst caps sizes) 0) (= (ffi-read-u8 data 2) 41)
+                 (= (ffi-read-u8 data 3) 53) (= (ffi-read-u64 sizes 0) 1) (= (ffi-read-u64 sizes 8) 1))
+      "multi-download order and output bytes")
+    (check! (and (= (ffi_free lib st (ffi-read-u64 hs 0)) 0) (= (ffi_free lib st (ffi-read-u64 hs 8)) 0))
+      "free both batch outputs")))
+
+;; CUDA-only entry points must reject valid-shaped requests on a live CPU context.
+(def- cpu-backend-contract! ((lib ProbeRun) (st int) (h int) (p int)) -> nil !ffi
+  (let ((out (+ p 64)))
+    (check! (and (= (dlpack_get_stream lib st out) 0) (= (ffi-read-u64 out 0) 0)) "CPU has no active CUDA stream")
+    (check! (and (= (dlpack_set_stream lib st 1) 0) (= (dlpack_get_stream lib st out) 0) (= (ffi-read-u64 out 0) 0))
+      "CPU ignores an external CUDA stream")
+    (check! (= (dlpack_wrap_cuda lib st 0 4096 2 out) -9) "CPU refuses CUDA buffer wrapping")
+    (check! (= (dlpack_rebind_cuda lib st h 4096 2) -1) "ordinary CPU tensor cannot be rebound")
+    (ffi-write-bytes p 4 (cat "foo" (bytes-byte 0)))
+    (ffi-write-bytes (+ p 16) 8 ".version")
+    (check! (= (dlpack_load_ptx lib st p 2 3 4 0 (+ p 16) 8 out) -9) "CPU refuses PTX loading")
+    (expect! "ffi_cgraph_begin" (ffi_cgraph_begin lib st) -9)
+    (ffi-write-i32 out 0 177)
+    (expect! "ffi_cgraph_end" (ffi_cgraph_end lib st out) -1)
+    (check! (= (ffi-read-i32 out 0) 0) "failed graph end clears the id")
+    (expect! "ffi_cgraph_launch_fast" (ffi_cgraph_launch_fast lib st 11) -1)
+    (expect! "ffi_cgraph_launch_ex" (ffi_cgraph_launch_ex lib st 13 1 3) -1)
+    (check! (s/contains (last-error lib) "capture state") "extended graph launch gets past scalar validation")
+    (expect! "ffi_cgraph_free" (ffi_cgraph_free lib st 17) -1)
+    (check! (and (= (ctx_set_pool_cap_mb lib st 1) 0) (= (ctx_pool_stats lib st out) 0)
+                 (= (ffi-read-u64 out 0) 0) (= (ffi-read-u64 out 16) 0) (= (ctx_trim_pool lib st 0 out) 0)
+                 (= (ffi-read-u64 out 0) 0)) "CPU context has no idle CUDA pool blocks")))
+
+;; Lay out the fixed LP64 descriptors once, including valid non-zero shapes for the closed-token sweep.
+(def- init-descriptors! ((p int)) -> nil !ffi
+  (let ((b (+ p 128)) (j (+ p 288)) (g (+ p 432)) (f (+ p 544)))
+    (ffi-memset p 0 704)
+    (ffi-write-i64 p 88 2) (ffi-write-i64 p 96 3) (ffi-write-f32 p 104 0.25)
+    (ffi-write-i32 p 112 2)
+    (ffi-write-i64 b 112 2) (ffi-write-i64 b 120 3) (ffi-write-i32 b 132 2)
+    (ffi-write-i32 b 136 1)
+    (ffi-write-i64 j 56 1) (ffi-write-i64 j 64 2) (ffi-write-i64 j 72 3)
+    (ffi-write-i64 j 80 2) (ffi-write-i64 j 88 4) (ffi-write-i64 j 96 1)
+    (ffi-write-i32 j 104 64) (ffi-write-f32 j 112 0.125) (ffi-write-f32 j 116 0.5)
+    (ffi-write-i64 g 48 1) (ffi-write-i64 g 56 2) (ffi-write-i64 g 64 3) (ffi-write-i64 g 72 4)
+    (ffi-write-f32 g 80 0.5) (ffi-write-f32 g 84 0.25) (ffi-write-i32 g 88 1)
+    (ffi-write-i64 f 88 2) (ffi-write-i64 f 96 3) (ffi-write-i64 f 104 4)
+    (ffi-write-f32 f 112 0.5) (ffi-write-i32 f 124 1) (ffi-write-i32 f 128 4)
+    (ffi-write-i32 f 148 1)
+    nil))
+
+;; Create a probe tensor with a caller-owned source and a separate output slot.
+(def- upload! ((lib ProbeRun) (st int) (dtype i64) (n i64) (data int) (out int)) -> int !ffi
+  (ffi-write-u64 out 0 0)
+  (expect! "ffi_upload" (ffi_upload lib st dtype data n out) 0)
+  (let ((h (ffi-read-u64 out 0)))
+    (check! (> h 0) "upload writes a live tensor handle")
+    h))
+
+;; Retire temporary tensors before the session's final accounting check.
+(def- free-tensors! ((lib ProbeRun) (st int) (handles (list int))) -> nil !ffi
+  (if (null handles) nil
+    (progn (expect! "ffi_free" (ffi_free lib st (car handles)) 0)
+           (free-tensors! lib st (cdr handles)))))
+
+;; Local collectives copy from a distinct live source. A mismatched split exposes send/recv reversal in TLS.
+(def- collective-probes! ((lib ProbeRun) (st int) (h int) (p int)) -> nil !ffi
+  (let ((dst (+ p 16)) (got (+ p 32)) (sizes (+ p 48)))
+    (ffi-memset p 0 64)
+    (let ((other (upload! lib st 0 2 p dst)))
+      (expect! "ffi_nccl_alltoall" (ffi_nccl_alltoall lib st -1 h other 3 1) 0)
+      (expect! "local alltoall download" (ffi_download_f32 lib st other got 4 sizes) 0)
+      (check! (and (= (ffi-read-i64 sizes 0) 2) (f64= (ffi-read-f32 got 0) 4.5)
+                   (f64= (ffi-read-f32 got 4) -7.25)) "alltoall preserves copy direction")
+      (ffi-write-i64 p 0 3) (ffi-write-i64 p 8 2)
+      (expect! "ffi_nccl_alltoallv mismatched splits" (ffi_nccl_alltoallv lib st -1 h other 1 p (+ p 8) 5 0) -1)
+      (check! (s/contains (last-error lib) "send=3 recv=2") "alltoallv split argument order")
+      (ffi-write-i64 p 0 2)
+      (expect! "ffi_nccl_alltoallv" (ffi_nccl_alltoallv lib st -1 other h 1 p (+ p 8) 5 0) 0)
+      (expect! "ffi_nccl_comm_wait" (ffi_nccl_comm_wait lib st -1 6) 0)
+      (expect! "ffi_nccl_comm_sync" (ffi_nccl_comm_sync lib st -1) 0)
+      (free-tensors! lib st (list other)))))
+
+;; Check CPU kernels with distinct handles and rectangular, non-interchangeable dimensions.
+(def- quant-probes! ((lib ProbeRun) (st int) (p int)) -> nil !ffi
+  (let ((out (+ p 512)) (buf (+ p 528)) (count (+ p 576)))
+    (ffi-memset p 0 608)
+    (let ((a (upload! lib st 0 8 p out)) (w (upload! lib st 9 12 p out)))
+      (ffi-write-f32 p 0 0.5) (ffi-write-f32 p 4 1.0) (ffi-write-f32 p 8 2.0)
+      (let ((scale (upload! lib st 0 3 p out)))
+        (ffi-write-f32 p 0 7.0) (ffi-write-f32 p 4 -3.0) (ffi-write-f32 p 8 11.0)
+        (let ((bias (upload! lib st 0 3 p out)))
+          (expect! "ffi_quant_matmul" (ffi_quant_matmul lib st 0 a w scale 0 bias 2 3 4 0 out) 0)
+          (let ((res (ffi-read-u64 out 0)))
+            (expect! "quant_matmul download" (ffi_download_f32 lib st res buf 7 count) 0)
+            (check! (and (= (ffi-read-i64 count 0) 6) (f64= (ffi-read-f32 buf 0) 7.0)
+                         (f64= (ffi-read-f32 buf 4) -3.0) (f64= (ffi-read-f32 buf 20) 11.0))
+              "quant_matmul shape and bias order")
+            (free-tensors! lib st (list res bias scale w a))))))))
+
+;; Parse only an OK reply with a positive handle before feeding it back into the ABI.
+(def- rpc-handle! ((lib ProbeRun) (st int) (p int) (cmd str)) -> int !ffi
+  (let* ((line (rpc! lib st p cmd)) (words (s/split-ws line))
+         (h (if (and (= (len words) 3) (equal (car words) "OK")) (or (s/parse-uint (nth 2 words)) 0) 0)))
+    (check! (> h 0) (cat cmd ": " line))
+    h))
+
+;; QGEMM packs real weights; deliberately different M, N and K exercise scalar argument order.
+(def- qgemm-probe! ((lib ProbeRun) (st int) (p int)) -> nil !ffi
+  (let ((a-data (+ p 512)) (out (+ p 928)) (q-mode (+ p 936)) (y (+ p 960)) (n (+ p 1000)))
+    (ffi-memset a-data 0 416)
+    (ffi-write-f32 a-data 0 3.0)
+    (let* ((a (upload! lib st 0 64 a-data out)) (w (upload! lib st 0 96 a-data out))
+           (qw (rpc-handle! lib st p (cat "V1 40 QUANT_PACK_W q8_0 " (str w) " 3 32 0")))
+           (scale (rpc-handle! lib st p (cat "V1 41 QUANT_PACK_S q8_0 " (str w) " 3 32 0"))))
+      (ffi-write-bytes q-mode 5 (cat "q8_0" (bytes-byte 0)))
+      (expect! "ffi_qgemm_step" (ffi_qgemm_step lib st q-mode a qw scale 2 3 32 out) 0)
+      (let ((result (ffi-read-u64 out 0)))
+        (expect! "qgemm download" (ffi_download_f32 lib st result y 7 n) 0)
+        (check! (and (= (ffi-read-i64 n 0) 6) (f64< 8.95 (ffi-read-f32 y 0))
+                     (f64< (ffi-read-f32 y 0) 9.05) (f64= (ffi-read-f32 y 20) 0.0)) "QGEMM output shape and values")
+        (free-tensors! lib st (list result scale qw w a))))))
+
+;; Append one KV row, run paged attention, then use distinct decode-only dimensions.
+(def- paged-probe! ((lib ProbeRun) (st int) (p int)) -> nil !ffi
+  (let* ((hs (+ p 512)) (data (+ p 608)) (out (+ p 912)) (y (+ p 928)) (n (+ p 1072))
+         (kp (rpc-handle! lib st p "V1 30 KV_POOL_ALLOC f32 3 2 4 8"))
+         (vp (rpc-handle! lib st p "V1 31 KV_POOL_ALLOC f32 3 2 4 8")))
+    (ffi-memset data 0 304)
+    (let ((q (upload! lib st 0 32 data out)) (table (upload! lib st 2 3 data out))
+          (k (upload! lib st 0 16 data out)) (slots (upload! lib st 2 2 data out)))
+      (ffi-write-i32 data 0 1)
+      (let ((ql (upload! lib st 2 1 data out)) (sl (upload! lib st 2 1 data out)))
+        (ffi-write-f32 data 0 7.0)
+        (let ((v (upload! lib st 0 16 data out)))
+          (put-u64s! hs 0 (list q kp vp table ql sl k v slots))
+          (expect-live! lib "ffi_paged_attn_step append" (ffi_paged_attn_step lib st hs 1 1 4 2 3 1 0.25 out) 0)
+          (free-tensors! lib st (list (ffi-read-u64 out 0)))
+          (expect-live! lib "ffi_paged_attn_step decode" (ffi_paged_attn_step lib st hs 0 1 4 2 3 1 0.25 out) 0)
+          (let ((result (ffi-read-u64 out 0)))
+            (expect! "paged attention download" (ffi_download_f32 lib st result y 34 n) 0)
+            (check! (and (= (ffi-read-i64 n 0) 32) (f64= (ffi-read-f32 y 0) 7.0)
+                         (f64= (ffi-read-f32 y 64) 0.0)) "paged attention selects V by head")
+            (free-tensors! lib st (list result q kp vp table ql sl k v slots))))))))
+
+;; Store C ABI u64 struct fields or slots at their declared offsets.
+(def- put-u64s! ((p int) (offset i64) (values (list int))) -> nil !ffi
+  (if (null values) nil
+    (progn (ffi-write-u64 p offset (car values))
+           (put-u64s! p (fx+ offset 8) (cdr values)))))
+
+;; Adam uses f32 weights/moments, BF16 shadow, and f32 gradients. Check both option layouts.
+(def- adam-probes! ((lib ProbeRun) (st int) (p int)) -> nil !ffi
+  (let ((opt (+ p 64)) (out (+ p 144)))
+    (ffi-memset p 0 160)
+    (let ((m (upload! lib st 0 2 p out)) (v (upload! lib st 0 2 p out))
+          (vm (upload! lib st 0 2 p out)) (shadow (upload! lib st 8 2 p out)))
+      (ffi-write-f32 p 0 2.0) (ffi-write-f32 p 4 4.0)
+      (let ((grad (upload! lib st 0 2 p out)))
+        (ffi-write-f32 p 0 3.0) (ffi-write-f32 p 4 5.0)
+        (let ((w (upload! lib st 0 2 p out)))
+          (ffi-write-f32 opt 0 0.125) (ffi-write-f32 opt 4 0.5) (ffi-write-f32 opt 8 0.75)
+          (ffi-write-f32 opt 12 0.03125) (ffi-write-f32 opt 16 0.0625) (ffi-write-f32 opt 20 1.0)
+          (ffi-write-f32 opt 24 2.0) (ffi-write-f32 opt 28 3.0) (ffi-write-u64 opt 32 1)
+          (expect! "ffi_adam_clippy_step" (ffi_adam_clippy_step lib st w shadow grad m v vm opt) 0)
+          (expect! "Adam m download" (ffi_download_f32 lib st m p 3 out) 0)
+          (check! (and (f64= (ffi-read-f32 p 0) 1.0) (f64= (ffi-read-f32 p 4) 2.0)) "Adam updates the first moment")
+          (ffi-write-u64 opt 32 2) (ffi-write-i32 opt 40 1)
+          (expect! "ffi_adam_clippy_v3_step" (ffi_adam_clippy_v3_step lib st w shadow grad m v vm opt) 0)
+          (expect! "Adam V3 m download" (ffi_download_f32 lib st m p 3 out) 0)
+          (check! (and (f64= (ffi-read-f32 p 0) 1.5) (f64= (ffi-read-f32 p 4) 3.0)) "Adam V3 updates the first moment")
+          (free-tensors! lib st (list w grad shadow m v vm)))))))
+
+;; Validate optimizer state lifetime and a sparse update with unequal rows/columns/count.
+(def- shampoo-adagrad-probes! ((lib ProbeRun) (st int) (p int)) -> nil !ffi
+  (let ((opt (+ p 64)) (out (+ p 144)))
+    (ffi-memset p 0 160)
+    (let ((w (upload! lib st 0 6 p out)) (acc (upload! lib st 0 2 p out)))
+      (ffi-write-i32 p 0 1)
+      (let ((idx (upload! lib st 3 1 p out)))
+        (ffi-write-f32 p 0 2.0) (ffi-write-f32 p 4 3.0) (ffi-write-f32 p 8 4.0)
+        (let ((sparse (upload! lib st 0 3 p out)) (grad (upload! lib st 0 6 p out)))
+          (expect! "ffi_rowwise_adagrad_step" (ffi_rowwise_adagrad_step lib st w acc idx sparse 2 3 1 0.125 0.03125 0.0) 0)
+          (expect! "Adagrad download" (ffi_download_f32 lib st w p 7 out) 0)
+          (check! (and (f64= (ffi-read-f32 p 0) 0.0) (f64< (ffi-read-f32 p 20) (ffi-read-f32 p 12))
+                       (f64< (ffi-read-f32 p 12) 0.0)) "Adagrad updates only the indexed row")
+          (expect! "ffi_shampoo_create" (ffi_shampoo_create lib st 2 3 4 0 1 out) 0)
+          (let ((shampoo (ffi-read-u64 out 0)))
+            (check! (> shampoo 0) "Shampoo writes its state handle")
+            (ffi-write-f32 opt 0 0.125) (ffi-write-f32 opt 4 0.5) (ffi-write-f32 opt 8 0.75)
+            (ffi-write-f32 opt 12 0.03125) (ffi-write-i32 opt 24 64)
+            (expect-live! lib "ffi_shampoo_step" (ffi_shampoo_step lib st shampoo w grad opt) 0)
+            (expect! "Shampoo download" (ffi_download_f32 lib st w p 7 out) 0)
+            (check! (f64< (ffi-read-f32 p 0) 0.0) "Shampoo consumes the gradient and updates weights")
+            (expect! "ffi_shampoo_destroy" (ffi_shampoo_destroy lib st shampoo) 0)
+            (expect! "ffi_shampoo_destroy stale" (ffi_shampoo_destroy lib st shampoo) -7))
+          (free-tensors! lib st (list grad sparse idx acc w)))))))
+
+;; Swish forward and backward use the same RMS row statistics, in separate descriptors.
+(def- swish-probes! ((lib ProbeRun) (st int) (p int)) -> nil !ffi
+  (let ((back (+ p 128)) (data (+ p 768)) (out (+ p 832)))
+    (ffi-memset data 0 64)
+    (let ((y (upload! lib st 0 6 data out)) (rstd (upload! lib st 0 2 data out)) (dx (upload! lib st 0 6 data out)))
+      (ffi-write-f32 data 0 2.0) (ffi-write-f32 data 4 -1.0) (ffi-write-f32 data 8 0.5)
+      (let ((x (upload! lib st 0 6 data out)) (dy (upload! lib st 0 6 data out)))
+        (expect! "ffi_swish_ln_prepare" (ffi_swish_ln_prepare lib st 19) 0)
+        (ffi-write-u64 p 0 x) (ffi-write-u64 p 40 y) (ffi-write-u64 p 64 rstd)
+        (expect! "ffi_swish_ln_fwd" (ffi_swish_ln_fwd lib st p) 0)
+        (expect! "Swish forward download" (ffi_download_f32 lib st y data 7 out) 0)
+        (check! (and (f64< 0.0 (ffi-read-f32 data 0)) (f64< (ffi-read-f32 data 4) 0.0)) "Swish forward output")
+        (ffi-write-u64 back 0 dy) (ffi-write-u64 back 8 x) (ffi-write-u64 back 40 rstd) (ffi-write-u64 back 48 dx)
+        (expect! "ffi_swish_ln_bwd" (ffi_swish_ln_bwd lib st back) 0)
+        (expect! "Swish backward download" (ffi_download_f32 lib st dx data 7 out) 0)
+        (check! (and (f64< 0.0 (ffi-read-f32 data 0)) (f64= (ffi-read-f32 data 12) 0.0)) "Swish backward output")
+        (free-tensors! lib st (list x dy y rstd dx))))))
+
+;; A non-empty WGMMA attention descriptor selects a single non-zero V component per query head.
+(def- jagged-probe! ((lib ProbeRun) (st int) (desc int) (data int)) -> nil !ffi
+  (let ((out (+ data 1024)))
+    (ffi-memset data 0 1024)
+    (let ((q (upload! lib st 8 512 data out)) (k (upload! lib st 8 192 data out)) (y (upload! lib st 8 512 data out)))
+      (ffi-write-u16 data 0 16576) (ffi-write-u16 data 128 16576) (ffi-write-u16 data 256 16576)
+      (let ((v (upload! lib st 8 192 data out)))
+        (ffi-write-i32 data 0 0) (ffi-write-i32 data 4 2)
+        (ffi-write-i32 data 16 0) (ffi-write-i32 data 20 3)
+        (let ((cq (upload! lib st 2 2 data out)) (ck (upload! lib st 2 2 (+ data 16) out)))
+          (put-u64s! desc 0 (list q k v cq ck y))
+          (expect-live! lib "ffi_wgmma_jagged_attn_fwd" (ffi_wgmma_jagged_attn_fwd lib st desc) 0)
+          (expect! "jagged attention download" (ffi_download lib st y data 1024 out) 0)
+          (check! (and (= (ffi-read-u64 out 0) 1024) (= (ffi-read-u16 data 0) 16448)
+                       (= (ffi-read-u16 data 2) 0)) "WGMMA attention output scaling")
+          (free-tensors! lib st (list q k v cq ck y)))))))
+
+;; Grouped GEMM and FP8 Lt exercise different descriptor widths and typed result buffers.
+(def- gemm-descriptor-probes! ((lib ProbeRun) (st int) (p int)) -> nil !ffi
+  (let ((g (+ p 432)) (f (+ p 544)) (data (+ p 768)) (out (+ p 864)))
+    (ffi-memset data 0 96)
+    (let ((gy (upload! lib st 0 8 data out)) (fy (upload! lib st 0 6 data out)))
+      (ffi-write-u16 data 0 16256)
+      (let ((gx (upload! lib st 8 6 data out)) (gw (upload! lib st 8 12 data out)))
+        (ffi-write-i32 data 0 0) (ffi-write-i32 data 4 2)
+        (let ((offsets (upload! lib st 2 2 data out)))
+          (put-u64s! g 0 (list gx gw offsets 0 0 gy))
+          (expect-live! lib "ffi_wgmma_grouped_gemm" (ffi_wgmma_grouped_gemm lib st g) 0)
+          (expect! "grouped GEMM download" (ffi_download_f32 lib st gy data 9 out) 0)
+          (check! (and (= (ffi-read-i64 out 0) 8) (f64= (ffi-read-f32 data 0) 0.125)) "grouped GEMM output scaling")
+          (ffi-memset data 0 16) (ffi-write-u8 data 0 56)
+          (let ((fa (upload! lib st 9 8 data out)))
+            (ffi-write-u8 data 0 64)
+            (let ((fb (upload! lib st 9 12 data out)))
+              (expect! "ffi_fp8_lt_prepare" (ffi_fp8_lt_prepare lib st 25) 0)
+              (put-u64s! f 0 (list fa fb 0 fy))
+              (expect-live! lib "ffi_fp8_lt_gemm_ex" (ffi_fp8_lt_gemm_ex lib st f) 0)
+              (expect! "FP8 Lt download" (ffi_download_f32 lib st fy data 7 out) 0)
+              (check! (and (= (ffi-read-i64 out 0) 6) (f64= (ffi-read-f32 data 0) 1.0)
+                           (f64= (ffi-read-f32 data 4) 0.0)) "FP8 Lt scaled product")
+              (free-tensors! lib st (list gy gx gw offsets fy fa fb)))))))))
+
+;; Use the extension dispatcher on live CPU, including a count side effect on refusal.
+(def- ext-probe! ((lib ProbeRun) (st int) (p int)) -> nil !ffi
+  (let ((cmd "SHM_DMA_AR_ASYNC 0 1 2 sum 0 0") (out (+ p 96)))
+    (ffi-write-bytes p (len cmd) cmd)
+    (ffi-write-i32 out 0 171)
+    (expect! "ffi_ext_multi" (ffi_ext_multi lib st p (len cmd) out) -9)
+    (check! (= (ffi-read-i32 out 0) 0) "refused EXT_MULTI executes no ops")))
+
+;; Polling speed is variable; the terminal DW status and all output fields are deterministic.
+(def- dw-await! ((lib ProbeRun) (st int) (stream int) (targets int) (out int) (fuel i64)) -> int !ffi
+  (let ((rc (ffi_dw_next_batch lib st stream targets 6 out)))
+    (if (and (= rc 2) (> fuel 0))
+      (progn (c-usleep 1000) (dw-await! lib st stream targets out (fx- fuel 1)))
+      rc)))
+
+;; Open a real ALDW shard, validate capacity, consume one batch, observe EOF, and close.
+(def- dw-probes! ((lib ProbeRun) (st int) (p int) (path str)) -> nil !ffi
+  (let ((rows (+ p 128)) (norm (+ p 160)) (out (+ p 224)) (targets (+ p 256))
+        (data (+ p 352)) (path-buf (+ p 512)))
+    (check! (< (len path) 512) "DW fixture path is bounded")
+    (ffi-write-bytes path-buf (len path) path) (ffi-write-u8 path-buf (len path) 0)
+    (put-u64s! p 0 '(1 1 1 1 2 1 1 0 2 2 3 256 0))
+    (ffi-write-u64 rows 0 17) (ffi-write-f64 norm 0 -1.25) (ffi-write-f64 norm 8 1.0)
+    (ffi-memset data 0 32)
+    (let* ((dense (upload! lib st 8 1 data out)) (offsets (upload! lib st 2 2 data out))
+           (ids (upload! lib st 4 2 data out)) (hist (upload! lib st 4 2 data out))
+           (labels (upload! lib st 0 1 data out)) (weights (upload! lib st 0 1 data out)))
+      (expect-live! lib "ffi_dw_open" (ffi_dw_open lib st path-buf p rows 1 norm 2 out) 0)
+      (let ((stream (ffi-read-u64 out 0)))
+        (put-u64s! targets 0 (list dense offsets ids hist labels weights))
+        (put-u64s! out 0 '(177 251))
+        (expect! "ffi_dw_next_batch wrong count" (ffi_dw_next_batch lib st stream targets 5 out) -1)
+        (check! (and (= (ffi-read-u64 out 0) 177) (= (ffi-read-u64 out 8) 251)) "DW invalid batch leaves both fields")
+        (expect-live! lib "ffi_dw_next_batch" (dw-await! lib st stream targets out 5000) 0)
+        (check! (and (= (ffi-read-u64 out 0) 0) (= (ffi-read-u64 out 8) 1)) "DW batch sequence and sparse length")
+        (expect! "DW labels download" (ffi_download_f32 lib st labels data 2 (+ data 24)) 0)
+        (check! (f64= (ffi-read-f32 data 0) 1.0) "DW label copied")
+        (expect! "ffi_dw_next_batch EOF" (dw-await! lib st stream targets out 5000) 3)
+        (check! (and (= (ffi-read-u64 out 0) 0) (= (ffi-read-u64 out 8) 1)) "DW EOF leaves both fields")
+        (expect! "ffi_dw_close" (ffi_dw_close lib st stream) 0)
+        (expect! "ffi_dw_close stale" (ffi_dw_close lib st stream) -7))
+      (free-tensors! lib st (list dense offsets ids hist labels weights)))))
+
+;; One canonical little-endian ALDW frame: dense 0, one sparse ID, three history IDs, label and weight.
+(def- dw-frame () -> str
+  (bytes-concat
+    (list "ALDW" (bytes-u32 1) (bytes-u32 120) (bytes-u32 16777216)
+          (bytes-u32 1) (bytes-u32 1) (bytes-u32 1) (bytes-u32 1) (bytes-u32 2) (bytes-u32 1)
+          (bytes-u64 1) (bytes-u64 3) (bytes-u64 176)
+          (bytes-u64 120) (bytes-u64 124) (bytes-u64 132) (bytes-u64 140)
+          (bytes-u64 144) (bytes-u64 168) (bytes-u64 172)
+          (bytes-u32 0) (bytes-u32 0) (bytes-u32 1) (bytes-u64 0)
+          (bytes-u32 3) (bytes-u64 -7) (bytes-u64 9) (bytes-u64 42)
+          (bytes-u32 1065353216) (bytes-u32 1056964608))))
+
+;; Keep extension fixtures independent so failure reports name the exercised boundary.
+(def- cpu-extensions! ((lib ProbeRun) (st int) (h int) (p int) (path str)) -> nil !ffi
+  (collective-probes! lib st h p)
+  (quant-probes! lib st p)
+  (qgemm-probe! lib st p)
+  (paged-probe! lib st p)
+  (adam-probes! lib st p)
+  (shampoo-adagrad-probes! lib st p)
+  (ext-probe! lib st p)
+  (init-descriptors! p)
+  (swish-probes! lib st p)
+  (expect! "ffi_wgmma_prepare" (ffi_wgmma_prepare lib st) 0)
+  (gemm-descriptor-probes! lib st p)
+  (jagged-probe! lib st (+ p 288) (+ p 1024))
+  (dw-probes! lib st p path))
+
+;; Export real bytes, then reimport with ownership. Freeing the import must call the escaped deleter.
+(def- pack-import! ((lib ProbeRun) (st int) (h int) (p int)) -> nil !ffi
+  (check! (= (ffi_dlpack_export lib st h 1 0 p) 0) "export compact DLPack descriptor")
+  (let ((mt (ffi-read-ptr p 0)) (out (+ p 8)))
+    (check! (and (> mt 0) (= (ffi-read-i32 mt 8) 1) (= (ffi-read-i32 mt 16) 1)
+                 (= (ffi-read-u8 mt 20) 2) (= (ffi-read-u8 mt 21) 32) (= (ffi-read-u16 mt 22) 1)
+                 (= (ffi-read-i64 (ffi-read-ptr mt 24) 0) 2) (= (ffi-read-ptr mt 32) 0)
+                 (= (ffi-read-u64 mt 40) 0) (> (ffi-read-ptr mt 56) 0)) "legacy DLPack layout")
+    (ffi-write-i32 mt 16 -1)
+    (check! (and (= (dlpack_from_dlpack lib st mt 1 out) -1) (= (ffi_dlpack_stats lib out 0 0) 0)
+                 (= (ffi-read-u64 out 0) 1)) "malformed import does not adopt or delete the descriptor")
+    (ffi-write-i32 mt 16 1)
+    (check! (= (dlpack_from_dlpack lib st mt 1 out) 0) "adopt DLPack descriptor")
+    (let ((imported (ffi-read-u64 out 0)))
+      (check! (= (ffi_tensor_ptr lib st imported 0 0) (ffi-read-ptr mt 0)) "zero-copy import")
+      (check! (= (ffi_free lib st imported) 0) "free imported handle")
+      (check! (and (= (ffi_dlpack_stats lib out 0 0) 0) (= (ffi-read-u64 out 0) 0)) "import deleter ran"))))
+
+;; A C11 thread starts with no Alien runtime attachment; it owns the destroy call and its status.
+;; The LP64 native start ABI is one pointer argument and one 32-bit integer result.
+(def- destroy-on-thread! ((lib ProbeRun) (st int) (p int)) -> nil !ffi
+  (check! (= (c-thread-create p (symbol! (car lib) "alien_ml_ffi_destroy") st) 0) "start foreign destroy thread")
+  (check! (and (= (c-thread-join (ffi-read-u64 p 0) (+ p 8)) 0) (= (ffi-read-i32 p 8) 0)) "destroy on foreign thread"))
+
+;; The consumer keeps the last descriptor after destroy and close, so its buffer remains readable.
+(def- delete-after-close! ((mt int)) -> nil !ffi
+  (let ((data (ffi-read-ptr mt 0)))
+    (check! (and (> data 0) (f64= (ffi-read-f32 data 0) 4.5) (f64= (ffi-read-f32 data 4) -7.25))
+      "export retains bytes after destroy and dlclose")
+    (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr mt 56) mt)
+    nil))
+
+;; Refuse invalid tokens while a real CPU session and a valid DLPack descriptor exist.
+(def- check-wrong-tokens! ((lib ProbeRun) (scratch int) (mt int)) -> nil !ffi
+  (init-descriptors! scratch)
+  (ffi-write-bytes (+ scratch 720) 5 (cat "q8_0" (bytes-byte 0)))
+  (ffi-write-bytes (+ scratch 752) 10 (cat "p3_kernel" (bytes-byte 0)))
+  (ffi-write-bytes (+ scratch 768) 12 ".version 7.0")
+  (reject-token! lib 0 scratch mt)
+  (reject-token! lib 3735928559 scratch mt))
+
+;; Managed ABI failures cannot succeed on fabricated session tokens, even after a subsequent create.
+(def- live-roundtrip! ((lib ProbeRun) (st int) (be int) (p int) (path str)) -> int !ffi
+  (sessionless! lib p)
+  (check! (and (> (ffi_session_id lib st) 0) (= (ffi_create lib be 1) 0) (s/starts-with (last-error lib) "ERR_BUSY"))
+    "unique live singleton")
+  (let ((other (ffi_gpu_create lib be -1 1)) (id (ffi_session_id lib st)))
+    (check! (and (> other 0) (not (= (ffi_session_id lib other) id)) (= (ffi_gpu_is_cuda lib other) 0)
+                 (= (ffi_destroy lib other) 0) (= (ffi_cuda_sync lib other) -3)) "independent CPU context")
+    (let ((h (tensor-roundtrip! lib st p)))
+      (plan-roundtrip! lib st h p)
+      (host-io! lib st h p)
+      (multi-io! lib st p)
+      (cpu-backend-contract! lib st h p)
+      (cpu-extensions! lib st h p path)
+      (check! (and (= (ffi_stats lib st p (+ p 8) (+ p 16)) 0) (= (ffi-read-i64 p 0) 1)
+                   (= (ffi-read-i64 p 8) 8) (= (ffi-read-i64 p 16) 0)) "tensor accounting after batch and plan cleanup")
+      (pack-import! lib st h p)
+      (expect! "ffi_cuda_sync on a live CPU session" (ffi_cuda_sync lib st) 0)
+      (check! (= (ffi_dlpack_export lib st h 1 0 p) 0) "export tensor before destroy")
+      (let ((mt (ffi-read-ptr p 0)))
+        (check-coverage! (cdr lib))
+        (check-wrong-tokens! lib (+ p 3072) mt)
+        (destroy-on-thread! lib st p)
+        (check! (and (= (ffi_destroy lib st) -3) (= (ffi_session_id lib st) 0)) "destroy revokes token")
+        (check! (and (= (ffi_dlpack_stats lib p (+ p 8) (+ p 16)) 0) (= (ffi-read-i64 p 0) 1)
+                     (= (ffi-read-i64 p 8) 1) (>= (ffi-read-i64 p 16) 8)) "one detached DLPack allocation")
+        (let ((replacement (ffi_create lib be 1)))
+          (check! (and (> replacement 0) (not (= replacement st)) (> (ffi_session_id lib replacement) id)
+                       (= (ffi_destroy lib st) -3) (= (ffi_cuda_sync lib replacement) 0)
+                       (= (ffi_destroy lib replacement) 0)) "old token cannot drive or destroy a replacement"))
+        mt))))
+
+;; Failed probes must stop live workers before unloading their DSO.
+(def- cleanup-session! ((so int) (st int)) -> nil !ffi
+  (let ((id (call-c-fn (c-fn (c-ptr) -> u64) (symbol! so "alien_ml_ffi_session_id") st)))
+    (if (= id 0) nil
+      (progn
+        (call-c-fn (c-fn (c-ptr) -> i32) (symbol! so "alien_ml_ffi_destroy") st)
+        nil))))
+
+;; Own the session until the live probes retire it or fail.
+(def- session-roundtrip! ((lib ProbeRun) (be int) (p int) (path str)) -> int !ffi
+  (let ((st (ffi_create lib be 1)))
+    (check! (> st 0) (cat "CPU create failed: " (last-error lib)))
+    (unwind-protect
+      (live-roundtrip! lib st be p path)
+      (cleanup-session! (car lib) st))))
+
+;; Mark symbols called before the wrong-token sweep.
+(def- mark-coverage! ((log int) (seen int) (i i64) (n i64)) -> nil !ffi
+  (if (fx= i n) nil
+    (progn
+      (ffi-write-u8 seen (ffi-read-i32 log (fx+ 8 (fx* i 528))) 1)
+      (mark-coverage! log seen (fx+ i 1) n))))
+
+;; Report the specific live probe that the trace omitted.
+(def- require-coverage! ((seen int) (index i64) (names (list str))) -> nil !ffi
+  (if (null names) nil
+    (progn
+      (check! (= (ffi-read-u8 seen index) 1) (cat "missing live probe: " (car names)))
+      (require-coverage! seen (fx+ index 1) (cdr names)))))
+
+;; Assert coverage before wrong-token probes can hide a missing live invocation.
+(def- check-coverage! ((log int)) -> nil !ffi
+  (let ((seen (c-calloc 80 1)))
+    (check! (> seen 0) "allocate ABI coverage counters")
+    (unwind-protect
+      (progn
+        (mark-coverage! log seen 0 (ffi-read-i32 log 0))
+        (require-coverage! seen 1 (abi-names)))
+      (c-free seen))))
+
+;; Run the CPU contract on one DSO and confirm its retained export survives dlclose.
+(def- trace! ((path str) (p int) (log int) (shard str)) -> nil !ffi
+  (let ((so (c-open path 2)))
+    (check! (not (= so 0)) (if (= so 0) (or (ffi-read-cstr (c-error) 1024) "dlopen failed") ""))
+    (ffi-write-bytes (+ p 3000) 4 (cat "cpu" (bytes-byte 0)))
+    (let ((mt (unwind-protect
+                (session-roundtrip! (cons so log) (+ p 3000) p shard)
+                (check! (= (c-close so) 0) "dlclose"))))
+      (delete-after-close! mt)
+      (let ((reopened (c-open path 2)))
+        (check! (not (= reopened 0)) "reopen pinned DSO")
+        (unwind-protect
+          (check! (and (= (ffi_dlpack_stats (cons reopened log) p (+ p 8) (+ p 16)) 0) (= (ffi-read-i64 p 0) 0)
+                       (= (ffi-read-i64 p 8) 0) (= (ffi-read-i64 p 16) 0)) "last deleter releases detached allocation")
+          (check! (= (c-close reopened) 0) "close reopened DSO")))
+      nil)))
+
+;; Status and TLS diagnostic must agree. Pointer and session-id identity is local to the DSO.
+(def- compare-traces! ((candidate int) (legacy int) (i i64) (n i64)) -> nil !ffi
+  (if (fx= i n) nil
+    (let* ((off (fx+ 8 (fx* i 528))) (id (ffi-read-i32 legacy off)))
+      (check! (and (= (ffi-read-i32 candidate off) id)
+                   (ffi-memeq candidate off legacy off 528))
+        (cat (nth (- id 1) (abi-names)) ": candidate status/diagnostic "
+          (str (ffi-read-i64 candidate (+ off 8))) " " (or (ffi-read-cstr (+ candidate off 16) 512) "")
+          "; baseline " (str (ffi-read-i64 legacy (+ off 8))) " " (or (ffi-read-cstr (+ legacy off 16) 512) "")))
+      (compare-traces! candidate legacy (fx+ i 1) n))))
+
+;; Own all host buffers across the full run, including failures and the optional comparison.
+(def- run-libraries! ((legacy str) (candidate str) (control bool) (shard str)) -> nil (!ffi !io)
+  (let ((p (c-calloc 1 4096)) (a (c-calloc 1 270344)) (b (c-calloc 1 270344)))
+    (unwind-protect
+      (progn
+        (check! (and (> p 0) (> a 0) (> b 0)) "allocate native fixtures and traces")
+        (trace! legacy p a shard)
+        (print "ML_SHARED_ABI_CPU_CONTRACT_PASS (92 ELF exports; 79/79 called)")
+        (if (equal candidate "")
+          (print "[SKIP] candidate comparison: set ALIEN_ML_RT_SO_CANDIDATE")
+          (progn
+            (ffi-memset p 0 4096)
+            (trace! candidate p b shard)
+            (let ((n (ffi-read-i32 a 0)))
+              (check! (= (ffi-read-i32 b 0) n) "candidate trace length differs")
+              (compare-traces! b a 0 n))
+            (print (if control "ML_SHARED_ABI_LEGACY_SELF_CONTROL_PASS (79/79 called)"
+                               "ML_SHARED_ABI_CPU_PARITY_PASS (79/79 called)")))))
+      (c-free p) (c-free a) (c-free b))
+    nil))
+
+;; This ELF contract does not apply to the Darwin library or an ILP32 host.
+(def- linux-lp64? () -> bool !exec
+  (let ((r (sh/exec-cmd '("uname" "-sm") "")))
+    (check! (= (at r 0) 0) (cat "uname failed: " (at r 2)))
+    (member (s/trim (at r 1)) '("Linux x86_64" "Linux aarch64"))))
+
+;; With no candidate, the baseline alone still exercises all public entry points and ELF exports.
+(def- run-contract! () -> nil (!fs !fs-ro !ffi !exec !io !try)
+  (let* ((override (sh/getenv-or "ALIEN_ML_ABI_ORACLE" ""))
+         (legacy (if (equal override "") "ext/ml/build/libalien_ml_rt.so" override))
+         (explicit (sh/getenv-or "ALIEN_ML_RT_SO_CANDIDATE" (sh/getenv-or "ALIEN_ML_ABI_CANDIDATE" "")))
+         (control (equal (sh/getenv-or "ALIEN_ML_ABI_SELF_CONTROL" "") "1"))
+         (headers (s/sort-strings (append (header-names "ext/ml/rt_ffi_api.h" 66)
+                                         (header-names "ext/ml/rt_dlpack.h" 13))))
+         (expected (elf-names headers))
+         (expected-pure (pure-elf-names expected))
+         (cand-is-c (equal (sh/getenv-or "ALIEN_ML_ABI_CANDIDATE_IS_C" "") "1")))
+    (check! (equal headers (s/sort-strings (abi-names))) "call inventory differs from the public headers")
+    (check! (= (len expected) 92) "legacy ELF allowlist must contain 92 symbols")
+    (check! (= (len expected-pure) 93) "pure-Alien ELF allowlist must contain 93 symbols")
+    (check! (not (and control (not (equal explicit "")))) "self-control and candidate modes are exclusive")
+    (if (and (equal override "") (equal explicit "") (not control) (not (sh/file-p legacy)))
+      (progn (print "[SKIP] ML shared ABI: build the C library first (make ml-runtime)")
+             (print "[SKIP-SUITE] ML shared ABI"))
+      (let ((nm (or (sh/which "nm") (error "nm not found"))))
+        (check-elf! nm legacy expected)
+        (if (equal explicit "")
+          nil
+          (progn
+            (check! (not (equal (file-dev-ino legacy) (file-dev-ino explicit)))
+                    "candidate and oracle paths must refer to distinct files")
+            (check-elf! nm explicit (if cand-is-c expected expected-pure))))
+        (sh/with-temp-dir "ml-shared-abi"
+          (lambda ((dir str)) -> nil
+            (let ((path (sh/path-join dir "batch.aldw")) (frame (dw-frame)))
+              (bytes-write-file frame path 384)
+              (run-libraries! legacy (if control legacy explicit) control path))))))
+    nil))
+
+;; Auto-discovery also runs on non-ELF hosts; report that this suite does not apply there.
+(def main () -> i64 (!fs !fs-ro !ffi !exec !io !try)
+  (if (linux-lp64?) (run-contract!) (print "[SKIP-SUITE] ML shared ABI: requires Linux LP64"))
+  0)
