@@ -448,7 +448,54 @@
                      (fx= (pw/small-nth xs 1999 -1) 77777))))
     (and ok100 err101 sm-ok)))
 
-;; Runs all Wave-8I protobuf_wire and protobuf_grammar verification suites.
+;; Checks every fifth byte after four continuation bytes: only canonical uint32 tails 1..15 are valid.
+(def- check-packed-u32-tails ((b i64)) -> bool
+  (if (fx>= b 256) t
+    (let* ((s (cat (rep-b 255 4 (strbuf-new 4)) (bytes-byte b)))
+           (v (pf/pb-pack-u32-vec s 0 5))
+           (valid (and (fx>= b 1) (fx<= b 15))))
+      (and (if valid
+             (and (fx= (i64-vec-len v) 1) (fx= (i64-vec-ref v 0) (fxor 268435455 (fxshl b 28))))
+             (fx= (i64-vec-len v) 0))
+           (check-packed-u32-tails (fx+ b 1))))))
+
+;; Malformed canonical uint32 payloads must fail as a whole, never expose a valid prefix or zero-filled vector.
+(def- check-packed-u32-bad ((xs (list str))) -> bool
+  (or (null xs)
+      (and (fx= (i64-vec-len (pf/pb-pack-u32-vec (car xs) 0 (len (car xs)))) 0)
+           (check-packed-u32-bad (cdr xs)))))
+
+;; Exact slices, all varint widths, truncation, overflow, nonminimal encodings and count bombs at the vector boundary.
+(def- check-packed-u32-boundary () -> bool
+  (let* ((valid (strbuf-to-str (pw/put-v32 (pw/put-v32 (pw/put-v32 (pw/put-v32 (pw/put-v32
+                   (strbuf-new 16) 0) 128) 16384) 2097152) 4294967295)))
+         (v (pf/pb-pack-u32-vec (cat "xx" valid "yy") 2 (len valid)))
+         (cap (rep-b 0 500000 (strbuf-new 500000)))
+         (at-cap (pf/pb-pack-u32-vec cap 0 500000))
+         (too-many (cat cap (bytes-byte 0))))
+    (and (equal (i64-vec-len v) 5)
+         (fx= (i64-vec-ref v 0) 0) (fx= (i64-vec-ref v 1) 128) (fx= (i64-vec-ref v 2) 16384)
+         (fx= (i64-vec-ref v 3) 2097152) (fx= (i64-vec-ref v 4) 4294967295)
+         (fx= (i64-vec-len at-cap) 500000) (fx= (i64-vec-ref at-cap 499999) 0)
+         (fx= (i64-vec-len (pf/pb-pack-u32-vec too-many 0 500001)) 0)
+         (check-packed-u32-tails 0)
+         (check-packed-u32-bad
+           (list (bytes-byte 128) (cat (bytes-byte 1) (bytes-byte 128))
+                 (cat (bytes-byte 128) (bytes-byte 0))
+                 (cat (rep-b 255 9 (strbuf-new 9)) (bytes-byte 1))
+                 (cat (rep-b 255 9 (strbuf-new 9)) (bytes-byte 2))
+                 (cat (rep-b 128 10 (strbuf-new 10)) (bytes-byte 1))))
+         ;; A terminating byte outside the selected slice cannot complete its last varint.
+         (fx= (i64-vec-len (pf/pb-pack-u32-vec (cat (bytes-byte 128) (bytes-byte 1)) 0 1)) 0)
+         (fx= (i64-vec-len (pf/pb-pack-u32-vec "abc" -1 1)) 0)
+         (fx= (i64-vec-len (pf/pb-pack-u32-vec "abc" 0 -1)) 0)
+         (fx= (i64-vec-len (pf/pb-pack-u32-vec "abc" 4 0)) 0)
+         (fx= (i64-vec-len (pf/pb-pack-u32-vec "abc" 2 2)) 0)
+         (fx= (i64-vec-len (pf/pb-pack-u32-vec "abc" 1152921504606846975 2)) 0)
+         (fx= (i64-vec-len (pf/pb-pack-u32-vec "abc" 2 1152921504606846975)) 0)
+         (fx= (i64-vec-len (pf/pb-pack-u32-vec "abc" 3 0)) 0))))
+
+;; Runs the wire, grammar and packed-vector boundary verification suites.
 (def main () -> str
   (let* ((c1 (check-parity-sha256))
          (c2 (check-cesc-swar-lanes 0 0))
@@ -457,7 +504,8 @@
          (c5 (check-wire-bounds))
          (c6 (check-block-comments-linear))
          (c7 (check-tx-line-i64-caps))
-         (c8 (check-o1-stack)))
+         (c8 (check-o1-stack))
+         (c9 (check-packed-u32-boundary)))
     (cond
       ((not c1) "FAIL: parity-sha256")
       ((not c2) "FAIL: cesc-swar-lanes")
@@ -467,4 +515,5 @@
       ((not c6) "FAIL: block-comments-linear")
       ((not c7) "FAIL: tx-line-i64-caps")
       ((not c8) "FAIL: o1-stack")
+      ((not c9) "FAIL: packed-u32-boundary")
       (t "ALL_TESTS_PASSED"))))

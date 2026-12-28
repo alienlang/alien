@@ -1149,17 +1149,25 @@
   (def pb-tape-find-field ((tv i64-vec) (i i64) (tlen i64) (target-num i64)) -> i64
     (if (or (fx< i 0) (fx< tlen 0) (fx> tlen (i64-vec-len tv))) -1
       (pb-tape-find-loop tv i tlen target-num)))
-  ;; Counts varints in validated canonical packed uint32 slice s[p..end).
+  ;; Validates and counts canonical uint32 varints before allocation; -1 rejects malformed input or over 500,000 elements.
   (def- pack-u32-cnt ((s str) (p i64) (end i64) (acc i64)) -> i64
-    (if (fx>= p end) acc
-      (pack-u32-cnt s (fx+ p 1) end (if (fx< (byte s p) 128) (fx+ acc 1) acc))))
+    (cond
+      ((fx>= p end) acc)
+      ((fx>= acc 500000) -1)
+      ((fx< (byte s p) 128) (pack-u32-cnt s (fx+ p 1) end (fx+ acc 1)))
+      (t (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end)
+           (if (or (fx< q 0) (fx> hi 0) (not (fx= (fx- q p) (vsize32 lo)))) -1
+             (pack-u32-cnt s q end (fx+ acc 1)))))))
   ;; Fills out[k..] with decoded uint32 varints from validated slice s[p..end).
   (def- pack-u32-fill ((s str) (p i64) (end i64) (k i64) (out !i64-vec)) -> i64-vec
     (if (fx>= p end) out
       (bind ((_hi i64) (lo i64) (q i64)) (rd-varint s p end)
         (if (or (fx< q 0) (fx>= k (i64-vec-len out))) out
           (pack-u32-fill s q end (fx+ k 1) (put out k lo))))))
-  ;; Decodes a canonical packed uint32 wire slice s[off..off+n) into an exact-length i64-vec in O(n).
+  ;; Decodes a canonical uint32 slice in O(n); invalid bounds, payloads or more than 500,000 elements return an empty vector.
   (def pb-pack-u32-vec ((s str) (off i64) (n i64)) -> i64-vec
-    (let* ((end (fx+ off n)) (cnt (pack-u32-cnt s off end 0)))
-      (pack-u32-fill s off end 0 (i64-vec-make cnt 0)))))
+    (let ((slen (len s)))
+      (if (or (fx< off 0) (fx< n 0) (fx> off slen) (fx> n (fx- slen off)) (fx> n 2500000)) (i64-vec-make 0 0)
+        (let* ((end (fx+ off n)) (cnt (pack-u32-cnt s off end 0)))
+          (if (fx< cnt 0) (i64-vec-make 0 0)
+            (pack-u32-fill s off end 0 (i64-vec-make cnt 0))))))))
