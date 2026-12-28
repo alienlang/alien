@@ -1,7 +1,7 @@
 ;;; XZ framing primitives: bounded VLIs, hardware CRC32, four-lane CRC64, headers, footers and zero padding.
 (module compress.xz_wire
   (export magic zeros? vli vli-value vli-next append-vli check-length checksum checksum-range check-table
-          check-table32 checksum-range32 crc32 crc32-range sealed? stream-check footer? skip-padding)
+          check-table32 checksum-range32 crc32 crc32-range sealed? stream-check footer? skip-padding skip-adjacent-padding)
   (import internal_util :only (u64->fx))
 
   ;; Stream magic, expressed as explicit wire bytes.
@@ -187,11 +187,24 @@
          (fx= (bytes-u32-at s (fx+ p 4)) (fx- (fxshr (fx- p i) 2) 1))
          (fx= (bytes-u32-at s (fx+ p 8)) (fxor 1515782144 (fxshl check 8)))))
 
-  ;; Skips four-byte zero words of stream padding from p, forwards (step 4) or backwards (step -4).
-  (def skip-padding ((s str) (p i64) (step i64)) -> i64
+  ;; Skips adjacent zero padding words. The stride must be 4 or -4.
+  (def skip-adjacent-padding ((s str) (p i64) (step i64)) -> i64
     (let* ((w (if (fx< step 0) (fx- p 4) p)) (q (if (fx< step 0) (fx- w 4) w)) (n (len s)))
       (cond ((and (fx>= q 0) (fx<= q (fx- n 8)) (u64= (bytes-u64-at s q) 0))
-             (skip-padding s (fx+ p (fx+ step step)) step))
+             (skip-adjacent-padding s (fx+ p (fx+ step step)) step))
             ((and (fx>= w 0) (fx<= w (fx- n 4)) (fx= (bytes-u32-at s w) 0))
-             (skip-padding s (fx+ p step) step))
-            (t p)))))
+             (skip-adjacent-padding s (fx+ p step) step))
+            (t p))))
+
+  ;; Checks zero words individually at the caller's non-zero stride.
+  (def- skip-padding-words ((s str) (p i64) (step i64)) -> i64
+    (let ((w (if (fx< step 0) (fx- p 4) p)))
+      (if (and (fx>= w 0) (fx<= w (fx- (len s) 4)) (fx= (bytes-u32-at s w) 0))
+          (skip-padding-words s (fx+ p step) step)
+          p)))
+
+  ;; Dispatches once so only adjacent strides batch zero words.
+  (def skip-padding ((s str) (p i64) (step i64)) -> i64
+    (if (or (fx= step 4) (fx= step -4))
+        (skip-adjacent-padding s p step)
+        (skip-padding-words s p step))))

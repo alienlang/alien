@@ -23,7 +23,7 @@
              (res/Err "xz: index record or padding mismatch"))
             ((not (w/sealed? s p f)) (res/Err "xz: index CRC mismatch"))
             ((not (w/footer? s p f check)) (res/Err "xz: invalid stream footer"))
-            (t (res/Ok (w/skip-padding s (fx+ f 12) 4))))))
+            (t (res/Ok (w/skip-adjacent-padding s (fx+ f 12) 4))))))
 
   ;; Direct self-tail-recursive XZ block and concatenated-member decoder loop (O(1) stack on Wasm32); a check of -1 means a
   ;; stream header comes next. The first nonempty block stays in lone until another follows, so a lone one is never copied.
