@@ -71,29 +71,105 @@
 (def- double ((s str) (left i64)) -> str
   (if (fx= left 0) s (double (cat s s) (fx- left 1))))
 
-;; Measure a single rejection including the public API, excluding fixture allocation.
+;; One TLV with identifier octet id, a three-octet length, and the first contents octet first followed by n octets of s.
+(def- long-tlv ((id i64) (first i64) (s str) (n i64)) -> str
+  (let ((k (fx+ n 1))) (cat (bytes-byte id) (bytes-byte 131) (bytes-byte (fxshr k 16)) (bytes-byte (fxand (fxshr k 8) 255)) (bytes-byte (fxand k 255)) (bytes-byte first) (sub s 0 n))))
+
+;; A complete NULL followed by an OID that takes several milliseconds to scan.
+(def- trailing ((huge str)) -> str
+  (cat (sub (bytes-u32 5) 0 2) (long-tlv 6 129 huge 8388607)))
+
+;; A SET OF two equal 16 MiB strings with this identifier and first octet, which take several milliseconds to compare.
+(def- twins ((id i64) (first i64) (huge str)) -> str
+  (let ((kid (long-tlv id first huge 16777210))) (cat (bytes-byte 49) (bytes-byte 132) (bytes-u32 2) kid kid)))
+
+;; Whether a SET OF these twins is valid under the largest byte limit and this node limit.
+(def- twins-ok? ((der str) (nodes i64)) -> bool
+  (r/some-p (a/der-decode-opts der (r/some-val (a/asn1opts-with-max-nodes (r/some-val (a/asn1opts-with-max-bytes (a/asn1-opts) 67108864)) nodes)))))
+
+;; Decode a fixed hexadecimal fixture.
+(def- hex ((s str)) -> str
+  (match (crypto/hex-decode s) ((r/Ok b) b) ((r/Err _) "")))
+
+;; One TLV with identifier octet id and a three-octet length around body.
+(def- wrap3 ((id i64) (body str)) -> str
+  (let ((n (len body))) (cat (bytes-byte id) (bytes-byte 131) (bytes-byte (fxshr n 16)) (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255)) body)))
+
+;; One malformed value for each built-in type with a rule of its own, tags 1 through 36, plus the nonempty EXTERNAL,
+;; EMBEDDED PDV and CHARACTER STRING. All but the last three are one TLV.
+(def- malformed () -> (list str)
+  '("2800" "2b00" "3d00" "010102" "0200" "0300" "050100" "0600" "090100" "0a00" "0c01ff" "0d00" "0e00" "120141" "130140" "160180" "170100" "180100"
+    "1a0100" "1c0100" "1e0100" "1f1f00" "1f2000" "1f2100" "1f2200" "1f2300" "1f2400" "28020500" "2b020500" "3d020500"))
+
+;; Two equal 7,400,000-octet members, which take milliseconds to compare, and a short last member.
+(def- large-pair ((huge str)) -> str
+  (let ((kid (long-tlv 128 120 huge 7399999))) (cat kid kid (hex "8100"))))
+
+;; Default options with this node limit.
+(def- node-limit ((n i64)) -> (tuple sym i64 i64 i64 sym)
+  (r/some-val (a/asn1opts-with-max-nodes (a/asn1-opts) n)))
+
+;; Measure a single rejection including the public API, excluding fixture allocation. Mode 4 refuses trailing octets before
+;; scanning them. Modes 5 and 6 refuse a SET member that is invalid or over the node limit before comparing it with its
+;; neighbor. Mode 7 decodes deep under the options passed as oversize.
 (def- (reject-ns v w) ((mode i64) (deep str) (huge str) (shared v) (oversize w)) -> i64 !io
   (let* ((start (sys-time-ns))
          (ok (case mode
                (0 (r/none-p (a/der-decode deep)))
                (1 (r/none-p (a/der-decode (bytes-u32 32816))))
                (2 (r/none-p (a/der-encode shared)))
+               (4 (and (r/none-p (a/der-decode deep)) (r/none-p (a/x509-parse deep)) (r/none-p (a/spki-parse deep))))
+               (5 (not (twins-ok? deep 3)))
+               (6 (not (twins-ok? deep 2)))
+               (7 (r/none-p (a/der-decode-opts deep oversize)))
                (else (and (r/none-p (a/der-decode huge)) (r/none-p (a/der-encode oversize))
                           (r/none-p (a/pem-decode-all huge)) (r/none-p (a/x509-parse huge))))))
          (ns (fx- (sys-time-ns) start)))
     (if ok ns -1)))
 
-;; Calibrate the rejection gate independently for each rejection category.
+;; Calibrate the rejection gate independently for each rejection category. A refusal shorter than a tick of a coarse
+;; timer measures as 0 ns; only -1 reports a wrong result.
 (def- (reject-best v w) ((mode i64) (deep str) (huge str) (shared v) (oversize w) (left i64) (best i64)) -> i64 !io
   (if (fx= left 0) best
     (let ((ns (reject-ns mode deep huge shared oversize)))
-      (if (fx> ns 0) (reject-best mode deep huge shared oversize (fx- left 1) (if (fx< ns best) ns best)) -1))))
+      (if (fx>= ns 0) (reject-best mode deep huge shared oversize (fx- left 1) (if (fx< ns best) ns best)) -1))))
 
-;; Track positivity and the strict time limit for each independent bomb case.
+;; The slowest refusal, in the constructed node with octet id, of a value from bad followed by tail, or -1 if one is
+;; accepted. worst is the result so far.
+(def- (late-worst o) ((id i64) (bad (list str)) (tail str) (opts o) (worst i64)) -> i64 !io
+  (if (or (null bad) (fx< worst 0)) worst
+    (let* ((der (wrap3 id (cat (hex (car bad)) tail))) (ns (reject-best 7 der "" opts opts 9 1000000000)))
+      (late-worst id (cdr bad) tail opts (if (or (fx< ns 0) (fx> ns worst)) ns worst)))))
+
+;; The slowest of the refusals that must come before later members are compared or scanned: each malformed built-in value
+;; in a SET OF under a limit of four nodes and under the default limit, and in a SEQUENCE before a long OID.
+(def- built-in-worst ((huge str)) -> i64 !io
+  (let* ((pair (large-pair huge)) (oid (long-tlv 6 129 huge 8388607))
+         (few (late-worst 49 (malformed) pair (node-limit 4) 0)))
+    (late-worst 48 (malformed) oid (a/asn1-opts) (late-worst 49 (malformed) pair (a/asn1-opts) few))))
+
+;; Whether valid built-in values pass in the same places, so that the refusals above are due to the malformed value.
+(def- built-in-control? ((huge str)) -> bool
+  (let* ((pair (large-pair huge)) (oid (long-tlv 6 129 huge 8388607))
+         (ok? (lambda ((id i64) (v str) (tail str) (n i64)) (r/some-p (a/der-decode-opts (wrap3 id (cat (hex v) tail)) (node-limit n))))))
+    (and (ok? 49 "280506012a8100" pair 7) (not (ok? 49 "280506012a8100" pair 6)) (ok? 49 "2b07a00381012a8200" pair 8)
+         (ok? 49 "3d07a00381012a8200" pair 8) (ok? 48 "280506012a8100" oid 5))))
+
+;; The slowest refusal of a SET in fields mode with a member out of order or repeated. The long OID first follows that
+;; member and then is that member, second or third, so its tag must be compared before its contents are scanned.
+(def- fields-worst ((huge str)) -> i64 !io
+  (let ((opts (r/some-val (a/asn1opts-with-set-order (a/asn1-opts) 'fields))) (oid (long-tlv 6 129 huge 8388607)))
+    (if (r/some-p (a/der-decode-opts (wrap3 49 (cat (hex "010100020105") oid)) opts)) (late-worst 49 '("020105010100" "010100010100" "0a0100" "06012a" "0101000a0100") oid opts 0) -1)))
+
+;; Check the result and the strict time limit of each independent bomb case.
 (def- fast-reject? ((ns i64)) -> bool
-  (and (fx> ns 0) (fx< ns 1000000)))
+  (and (fx>= ns 0) (fx< ns 1000000)))
 
-;; Use a single pass/fail marker and report measured nanoseconds for all five gates.
+;; Check the time limit itself: 0 ns, which a coarse timer can report, passes, and -1, which marks a wrong result, fails.
+(def- limit-ok? () -> bool
+  (and (fast-reject? 0) (fast-reject? 999999) (not (fast-reject? 1000000)) (not (fast-reject? -1))))
+
+;; Use a single pass/fail marker and report measured nanoseconds for all ten gates.
 (def main () -> str !io
   (let* ((run (work-best (certificate) 7 10000000000))
          (deep (nest (sub (bytes-u32 5) 0 2) 128)) (huge (double "x" 26))
@@ -102,8 +178,14 @@
          (depth (reject-best 0 deep huge shared oversize 9 1000000000))
          (indef (reject-best 1 deep huge shared oversize 9 1000000000))
          (expand (reject-best 2 deep huge shared oversize 9 1000000000))
-         (bytes (reject-best 3 deep huge shared oversize 9 1000000000)))
-    (cat (if (and (fx> run 0) (fx< run 100000000) (fast-reject? depth) (fast-reject? indef) (fast-reject? expand) (fast-reject? bytes))
+         (bytes (reject-best 3 deep huge shared oversize 9 1000000000))
+         (extra (reject-best 4 (trailing huge) huge shared oversize 9 1000000000))
+         (invalid (reject-best 5 (twins 12 255 huge) huge shared oversize 9 1000000000)) (equals (twins 4 120 huge))
+         (budget (reject-best 6 equals huge shared oversize 9 1000000000)) (built-in (built-in-worst huge)) (fields (fields-worst huge)))
+    (cat (if (and (fx> run 0) (fx< run 100000000) (fast-reject? depth) (fast-reject? indef) (fast-reject? expand) (fast-reject? bytes)
+                  (fast-reject? extra) (fast-reject? invalid) (fast-reject? budget) (fast-reject? built-in) (fast-reject? fields)
+                  (limit-ok?) (built-in-control? huge) (twins-ok? equals 3) (twins-ok? (twins 12 120 huge) 3))
            "ASN1_SCALE_OK " "FAIL: ")
          "50000 mixed rounds=" (str run) " ns; depth=" (str depth) ", indefinite=" (str indef)
-         ", shared DAG=" (str expand) ", 64 MiB=" (str bytes) " ns")))
+         ", shared DAG=" (str expand) ", 64 MiB=" (str bytes) ", trailing=" (str extra) ", invalid SET member=" (str invalid)
+         ", SET member over budget=" (str budget) ", malformed built-in type=" (str built-in) ", SET fields out of order=" (str fields) " ns")))

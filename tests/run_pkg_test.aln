@@ -3078,6 +3078,25 @@
       (run-peak-live-case-list cmd label (cdr fns) marker limits
         (run-peak-live-case cmd (cat label " " (limits-text lim) " " fn) fn marker lim tally)))))
 
+;; Runs case function fn of file at -O1 with every call of callee traced, requiring exit 0, marker and exactly want calls.
+;; This shows which branch gave a result that looks the same from every branch, without measuring time. A traced call
+;; formats its arguments before its body runs and prints them when it returns, so a recursive reader holds a copy of its
+;; input for every open call, before any output. The case keeps that small: its inputs must have at most a few hundred
+;; octets, so that a reader that runs to the end of one still fails at once with a wrong count. Three limits stop
+;; anything worse: 60 s, 2 GiB of address space where the system has that limit, and 4 MiB of output, which bounds only
+;; what this function reads, not the memory of the case.
+(def run-trace-calls (repo-dir alien label file fn callee marker want tally) (!io !fs-ro !exec)
+  (let* ((res (sh/exec-timeout 60 nil
+                (list "sh" "-c" (cat "cd -- \"$1\" || exit 1; shift; ulimit -v 2097152 2>/dev/null; "
+                                     "{ \"$@\"; echo \"EXIT=$?\"; } 2>&1 | head -c 4194304") "sh" repo-dir
+                  alien "-O1" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" file "--trace" callee "--run" fn) ""))
+         (out (cat (at res 1) (at res 2)))
+         (calls (fx- (len (s/split-str out (cat "TRACE {\"fn\":\"" callee "\""))) 1))
+         (ok (and (s/contains out "EXIT=0\n") (s/contains out marker) (fx= calls want)))
+         (note (cat label ": " fn " calls " callee " " (str calls) " times")) (tail (fx- (len out) 2000)))
+    (print (if ok (cat "[PASS] " note) (cat "[FAIL] " note ", want " (str want) "\n" (s/rstrip-nl (sub out (if (fx> tail 0) tail 0) (len out))))))
+    (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+
 ;; Builds file once per mode (extra CLI flags such as --caps none) and runs each case function of fns in its own process
 ;; under --gc-stats and a timeout, so a case's bounds (mem-limits) never include another case's garbage; a failed
 ;; build skips its cases.
@@ -5428,11 +5447,19 @@
         ("--strict-types" "--caps" "io") "DNS_SCALE_OK" (o2))))
     (section-row-graphql)
     ;; Section asn1: strict zero-capability conformance on x86-64, AArch64, and Wasm32 compact/no-tail-call,
-    ;; native throughput and rejection budgets, and the ExtendedKeyUsage heap bound (PEAK_LIVE <= 96 MiB).
+    ;; native throughput and rejection budgets, traced refusal order, and the ExtendedKeyUsage heap bound (PEAK_LIVE <= 96 MiB).
     (sec "asn1" '((rat run-pdf-compiles ("asn1")) (ra run-modes "asn1 --strict-types --caps none" "tests/asn1_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "asn1" "tests/asn1_test.aln") (rat run-pure-wasm32-compact "asn1" "tests/asn1_test.aln")
       (ra run-modes "asn1 50k mixed rounds in <100 ms and each bomb in <1 ms" "tests/asn1_scale_test.aln" ("--strict-types" "--caps" "io")
         "ASN1_SCALE_OK" (o2))
+      (ra run-trace-calls "asn1 refuses before a later member" "tests/asn1_test.aln" "real-unvisited" "asn1/real-ok?" "REAL_REFUSED" 0)
+      (ra run-trace-calls "asn1 reaches a later member" "tests/asn1_test.aln" "real-visited" "asn1/real-ok?" "REAL_REFUSED" 7)
+      (ra run-trace-calls "asn1 checks each of five inputs once" "tests/asn1_test.aln" "scan-once" "asn1/der-scan" "SCANNED" 5)
+      (ra run-trace-calls "asn1 encodes each of ten views after one scan" "tests/asn1_test.aln" "encode-views" "asn1/view-scan" "SCANNED" 10)
+      (ra run-trace-calls "asn1 encodes each of eight views after one scan" "tests/asn1_test.aln" "encode-views" "asn1/der-scan" "SCANNED" 8)
+      (ra run-trace-calls "asn1 checks each of five child views once" "tests/asn1_test.aln" "encode-view-kids" "asn1/der-scan" "SCANNED" 5)
+      (ra run-trace-calls "asn1 reads 64 octets of each long OID arc" "tests/asn1_test.aln" "oid-long-arcs" "asn1/arc-end" "ARC_REFUSED" 256)
+      (ra run-trace-calls "asn1 reads nothing after a leading 0x80" "tests/asn1_test.aln" "oid-zero-arcs" "asn1/arc-end" "ARC_REFUSED" 0)
       (ra run-modes "asn1_mem EKU budget boundary and oid-decode cap" "tests/asn1_mem_test.aln" strict "ASN1_MEM_OK" all)
       (rat run-peak-live-cases "asn1_mem" "tests/asn1_mem_test.aln" strict ("eku-wide" "eku-many") "ASN1_MEM_OK" (mem 100663296 1073741824 0) (o1 o2))
       (rat run-checked-codec "asn1_checked" "tests/asn1_checked_test.aln" "ASN1_CHECKED_OK ALL_TESTS_PASSED")))
