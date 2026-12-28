@@ -273,8 +273,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   representation bridge that brought its own type class instance, such as a `<` that is always false or a numeral that reads as
   999 and means 261, a bridge that held for empty arrays only, because any positive size limit would do, and a bridge that
   left out the value 0 where nothing divides by it. Now every instance has to be in a reviewed list of 55 forms, a size
-  limit has to be at least `2^30`, and only the divisor of `mul_ratio` may be assumed to be not zero. No proof on `main`
-  used any of these gaps.
+  limit has to be at least `2^30`, and only the divisor of `mul_ratio` may be assumed to be not zero. This holds for the
+  actor runtime and app suites that go through these gates, not for every proof. None of them used any of these gaps.
 - **AVX-512 BF16 in Typed Alien-S:** x86-64 ELF leaves can convert `f32` vectors to BF16 pairs and run the BF16 dot
   product (`v512-cvtneps2bf16`, `v512-cvtne2ps2bf16` and `v512-dpbf16ps`), which is what a BF16 matrix multiply needs.
   `(cpu-has-avx512-bf16)` picks the kernel at run time from the same cached probe, and `(attrs avx512-bf16)` contracts

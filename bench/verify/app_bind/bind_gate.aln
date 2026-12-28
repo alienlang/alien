@@ -347,7 +347,7 @@
       "    let root (x : String) : String := if (p.find? (ns ++ \".\" ++ x).toName).isSome then ns else ext"
       "    for x in (bridges.splitOn \",\").filter (. != \"\") do"
       "      unless (<- bridged p ext proof (fun n => homeOf p n == proof && homeOf c0 n != ext) (root x ++ \".\" ++ x).toName (root x ++ \".AlienNative.\" ++ x).toName) do"
-      "        say s!\"no compiled representation bridge for {x}\""
+      "        say s!\"no compiled representation bridge for {x}. If the proof file has one, check its premises: it may only assume that a variable is a fixnum, that an array is smaller than a written number of at least 2^30, or that an argument in the list `divisors` of bind_gate.aln is not zero\""
       "    let used := reach c0 [\"GateClaims\", ext] (names.map (full \"gate_claim_\")) {}"
       "    let cls := classes c0"
       "    for n in (reach c0 [\"GateClaims\"] (names.map (full \"gate_claim_\")) {}).toList do if homeOf c0 n == \"GateClaims\" then"
