@@ -1,0 +1,35 @@
+;;; tests/stdlib/media/media_stdlib_helpers_mods/numeric.aln -- LCG noise, clamping, bounded modulus and f64 vector equality.
+
+(module media_stdlib_helpers_mods.numeric
+  (export lcg clampb below gen-loop f64v-eq?)
+
+  ;; The next state of the 31-bit glibc-style linear congruential generator.
+  (def lcg ((x i64)) -> i64
+    (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+  ;; v clamped to the signed range of a bits-wide sample.
+  (def clampb ((v i64) (bits i64)) -> i64
+    (let ((hi (fx- (fxshl 1 (fx- bits 1)) 1))) (cond ((fx> v hi) hi) ((fx< v (fx- (fx- hi) 1)) (fx- (fx- hi) 1)) (t v))))
+
+  ;; x mod n, or 0 when n is not positive.
+  (def below ((x i64) (n i64)) -> i64
+    (if (fx<= n 0) 0 (fxmod x n)))
+
+  ;; Fills dst[i..n) with LCG noise in [-1, 1) seeded by seed.
+  (def gen-loop ((dst !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+             (v (f64- (f64/ (f64 (fxmod s1 20000)) 10000.0) 1.0)))
+        (gen-loop (f64-vec-set dst i v) (fx+ i 1) n s1))))
+
+  ;; True when a and b hold f64= values at every index from i below n.
+  (def- f64v-eq-loop ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (f64= (f64-vec-ref a i) (f64-vec-ref b i))) nil)
+      (t (f64v-eq-loop a b (fx+ i 1) n))))
+
+  ;; True when a and b have the same length and equal elements.
+  (def f64v-eq? ((a f64-vec) (b f64-vec)) -> bool
+    (and (fx= (f64-vec-len a) (f64-vec-len b)) (f64v-eq-loop a b 0 (f64-vec-len a)))))

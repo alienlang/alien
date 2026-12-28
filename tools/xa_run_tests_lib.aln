@@ -2421,7 +2421,23 @@
       "tests/stdlib/media/vision_regress/parallel_mods/naive_oracles_box.aln"
       "tests/stdlib/media/vision_regress/parallel_mods/naive_oracles_entry.aln"
       "tests/stdlib/media/vision_regress/parallel_mods/naive_oracles_morph.aln"
-      "tests/stdlib/media/vision_regress/parallel_mods/naive_oracles_nearest.aln"))
+      "tests/stdlib/media/vision_regress/parallel_mods/naive_oracles_nearest.aln"
+      "tests/stdlib/media/gif_webp/allocations.aln"
+      "tests/stdlib/media/gif_webp/common_mods/helpers_images.aln"
+      "tests/stdlib/media/gif_webp/common_mods/helpers_limits.aln"
+      "tests/stdlib/media/gif_webp/common_mods/helpers_macros.aln"
+      "tests/stdlib/media/gif_webp/oracles_gif.aln"
+      "tests/stdlib/media/gif_webp/oracles_webp.aln"
+      "tests/stdlib/media/gif_webp/suite.aln"
+      "tests/stdlib/media/media_stdlib_helpers_mods/bit_fields.aln"
+      "tests/stdlib/media/media_stdlib_helpers_mods/bytes.aln"
+      "tests/stdlib/media/media_stdlib_helpers_mods/numeric.aln"
+      "tests/stdlib/media/media_stdlib_helpers_mods/results_args.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_extended_alpha_animation.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_extended_checks.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_extended_consistency.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_extended_header.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_extended_valid_policy.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

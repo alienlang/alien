@@ -1,0 +1,41 @@
+;;; tests/stdlib/media/media_stdlib_helpers_mods/bit_fields.aln -- MSB-first bit fields, FLAC coded numbers and 16-bit sign extension.
+
+(module media_stdlib_helpers_mods.bit_fields
+  (export bits be coded sx16)
+
+  ;; MSB-first bit fields (value . width) packed into bytes, zero-padded to a byte boundary.
+  (def bits ((fs (list (pair i64 i64)))) -> str
+    (bits-loop fs 0 0 (strbuf-new 64)))
+
+  ;; Packs fields one bit at a time (test-side reference writer).
+  (def- bits-loop ((fs (list (pair i64 i64))) (acc i64) (an i64) (sb !strbuf)) -> str
+    (cond
+      ((and (null fs) (fx= an 0)) (strbuf-to-str sb))
+      ((null fs) (bits-loop (list (cons 0 (fx- 8 an))) acc an sb))
+      ((fx= (cdr (car fs)) 0) (bits-loop (cdr fs) acc an sb))
+      (t (let* ((f (car fs)) (w (cdr f)) (bit (fxand (fxshr (car f) (fx- w 1)) 1)) (a2 (fxor (fxshl acc 1) bit)) (n2 (fx+ an 1))
+                (rest (cons (cons (car f) (fx- w 1)) (cdr fs))))
+           (if (fx= n2 8) (bits-loop rest 0 0 (strbuf-push-byte! sb a2)) (bits-loop rest a2 n2 sb))))))
+
+  ;; The low n bytes of v, big-endian.
+  (def be ((v i64) (n i64)) -> str
+    (be-loop v n (strbuf-new n)))
+
+  ;; Appends the remaining k big-endian bytes of v.
+  (def- be-loop ((v i64) (k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (be-loop v (fx- k 1) (strbuf-push-byte! sb (fxand (fxshr v (fx* 8 (fx- k 1))) 255)))))
+
+  ;; UTF-8 style continuation byte k (counting from the least significant 6 bits) of n.
+  (def- cont ((n i64) (k i64)) -> str
+    (bytes-byte (fxor 128 (fxand (fxshr n (fx* 6 k)) 63))))
+
+  ;; FLAC's UTF-8 style coded frame or sample number of n (up to 21 bits).
+  (def coded ((n i64)) -> str
+    (cond ((fx< n 128) (bytes-byte n))
+          ((fx< n 2048) (cat (bytes-byte (fxor 192 (fxshr n 6))) (cont n 0)))
+          ((fx< n 65536) (cat (bytes-byte (fxor 224 (fxshr n 12))) (cont n 1) (cont n 0)))
+          (t (cat (bytes-byte (fxor 240 (fxshr n 18))) (cont n 2) (cont n 1) (cont n 0)))))
+
+  ;; Sign-extends the low 16 bits of u.
+  (def sx16 ((u i64)) -> i64
+    (let ((v (fxand u 65535))) (if (fx>= v 32768) (fx- v 65536) v))))

@@ -1,0 +1,29 @@
+;;; tests/stdlib/media/gif_webp/oracles_webp.aln -- WebP digest and VP8L encoder fixtures for the external oracle.
+
+(module gif_webp.oracles_webp
+  (export webp-oracle webp-encoded-fixture webp-test-bytes webp-test-digest)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_lossless :as webp)
+  (import crypto :as crypto)
+  (import gif_webp.common :only (ok rgba))
+  (import gif_webp.vp8l_cases :only (palette-source))
+
+  ;; Hashes straight RGBA pixels so independent fixture and target runs can compare byte for byte.
+  (def webp-oracle ((data str)) -> str
+    (match (webp/webp-lossless-decode data)
+      ((res/Err e) (cat "FAIL: " e))
+      ((res/Ok im) (crypto/sha256-hex (c/u8-string (img/image-bytes im))))))
+
+  ;; Emits a palette-bundled VP8L fixture with nonzero color beneath zero alpha.
+  (def webp-encoded-fixture () -> str
+    (ok (webp/webp-lossless-encode (rgba 37 11 (palette-source 4 0 407 (strbuf-new 1628))))))
+
+  ;; Exposes deterministic encoder/reference fixtures to the external oracle runner.
+  (def webp-test-bytes ((n i64) (pal bool)) -> str
+    (ok (webp/webp-lossless-encode-opts (rgba 37 11 (palette-source n 0 407 (strbuf-new 1628))) pal (c/codec-default-limits))))
+
+  ;; Hashes the pre-encoding straight RGBA bytes for the external oracle.
+  (def webp-test-digest ((n i64)) -> str
+    (crypto/sha256-hex (palette-source n 0 407 (strbuf-new 1628)))))

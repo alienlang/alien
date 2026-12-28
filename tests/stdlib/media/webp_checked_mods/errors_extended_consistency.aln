@@ -1,0 +1,48 @@
+;;; tests/stdlib/media/webp_checked_mods/errors_extended_consistency.aln -- Checked WebP VP8X consistency conformance.
+
+(module webp_checked_mods.errors_extended_consistency
+  (export test-consistency)
+  (import webp_checked_mods.fixtures :only (u8-of mk-chunk mk-riff mk-vp8-pay mk-vp8l-pay mk-vp8x-pay mk-anim-pay
+          val-def))
+
+  ;; Checks the consistency VP8X cases in their original order.
+  (def test-consistency () -> bool
+    (let* (
+           ;; -7 cases: flag/chunk consistency & policy flags
+           (x-no-img (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4)))))
+           (x-anim-no-anim (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4)))))
+           (x-anim-no-anmf (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4)) (mk-chunk "ANIM" (mk-anim-pay)))))
+           (x-anim-no-flag (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4)) (mk-chunk "ANIM" (mk-anim-pay)))))
+           (x-iccp-no-chunk (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 32 4 4)) (mk-chunk "VP8 " (mk-vp8-pay 4 4)))))
+           (x-iccp-late (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 32 4 4))
+                                       (mk-chunk "VP8 " (mk-vp8-pay 4 4))
+                                       (mk-chunk "ICCP" (u8-vec-make 4 0)))))
+           (x-exif-no-flag (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4))
+                                          (mk-chunk "VP8 " (mk-vp8-pay 4 4))
+                                          (mk-chunk "EXIF" (u8-vec-make 4 0)))))
+           (x-xmp-dup (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 4 4 4))
+                                     (mk-chunk "VP8 " (mk-vp8-pay 4 4))
+                                     (mk-chunk "XMP " (u8-vec-make 4 0))
+                                     (mk-chunk "XMP " (u8-vec-make 4 0)))))
+           (x-alph-dangle (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 4 4))
+                                         (mk-chunk "ALPH" (u8-of (list 1 0))))))
+           (x-alph-vp8l (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 4 4))
+                                       (mk-chunk "ALPH" (u8-of (list 1 0)))
+                                       (mk-chunk "VP8L" (mk-vp8l-pay 4 4 1)))))
+           (x-dim-mis (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4))
+                                     (mk-chunk "VP8 " (mk-vp8-pay 4 5)))))
+           (x-alpha-mis (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 0 4 4))
+                                       (mk-chunk "VP8L" (mk-vp8l-pay 4 4 1))))))
+      (and
+           (fx= (val-def x-no-img 0) -7)
+           (fx= (val-def x-anim-no-anim 0) -7)
+           (fx= (val-def x-anim-no-anmf 0) -7)
+           (fx= (val-def x-anim-no-flag 0) -7)
+           (fx= (val-def x-iccp-no-chunk 0) -7)
+           (fx= (val-def x-iccp-late 0) -7)
+           (fx= (val-def x-exif-no-flag 0) -7)
+           (fx= (val-def x-xmp-dup 0) -7)
+           (fx= (val-def x-alph-dangle 0) -7)
+           (fx= (val-def x-alph-vp8l 0) -7)
+           (fx= (val-def x-dim-mis 0) -7)
+           (fx= (val-def x-alpha-mis 0) -7)))))

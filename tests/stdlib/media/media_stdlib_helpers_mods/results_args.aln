@@ -1,0 +1,17 @@
+;;; tests/stdlib/media/media_stdlib_helpers_mods/results_args.aln -- Assertion, Result and command-line argument helpers.
+
+(module media_stdlib_helpers_mods.results_args
+  (export user-args assert! is-err?)
+  (import result :as res)
+
+  ;; The arguments after the first "--" (none when absent).
+  (def user-args ((xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (user-args (cdr xs)))))
+
+  ;; Returns t when ok, else raises "ASSERT FAILED: " followed by msg.
+  (def assert! ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "ASSERT FAILED: " msg))))
+
+  ;; True iff r is an Err.
+  (def (is-err? a) ((r (res/Result a str))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err _) t))))

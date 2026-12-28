@@ -1,0 +1,31 @@
+;;; tests/stdlib/media/gif_webp/allocations.aln -- WebP allocation controls and cases, each run in its own process.
+
+(module gif_webp.allocations
+  (export webp-alloc-ctl-pal webp-alloc-pal webp-alloc-ctl-abort webp-alloc-abort webp-alloc-ctl-cc webp-alloc-cc
+          webp-alloc-ctl-seq1 webp-alloc-seq1)
+  (import gif_webp.vp8l_w4b :only (alloc-case collide-512 photo-256 seq1-batch seq1-err-ok?))
+
+  ;; Allocation cases (each run in its own process under --gc-stats; a control is the same image refused by the
+  ;; preflight at max-work 1): encode-palette at mw = 5n, the palette-abort Branch-B handoff (run-validated) at mw = 5n,
+  ;; and encode-branch-b's color-cache rewrite at a budget inside its rem3 window (tests/run_pkg_test.aln bounds each).
+  (def webp-alloc-ctl-pal () -> str (alloc-case (collide-512 nil) 2 t 1))
+
+  (def webp-alloc-pal () -> str (alloc-case (collide-512 nil) 2 t 1310720))
+
+  (def webp-alloc-ctl-abort () -> str (alloc-case (collide-512 t) 1 t 1))
+
+  (def webp-alloc-abort () -> str (alloc-case (collide-512 t) 1 t 1310720))
+
+  (def webp-alloc-ctl-cc () -> str (alloc-case (photo-256) 3 nil 1))
+
+  (def webp-alloc-cc () -> str (alloc-case (photo-256) 3 nil 1895207))
+
+  ;; Single-thread batch-decode allocation guard for threads 1, 0, and -7 (checked by tests/run_pkg_test.aln).
+  (def webp-alloc-ctl-seq1 () -> str
+    (if (fx= (vec-len (seq1-batch)) 64) "WEBP_ALLOC_CASE_OK" "WEBP_ALLOC_CASE_BAD_CTL"))
+
+  (def webp-alloc-seq1 () -> str
+    (let ((xs (seq1-batch)))
+      (if (and (seq1-err-ok? xs 1) (seq1-err-ok? xs 0) (seq1-err-ok? xs -7))
+        "WEBP_ALLOC_CASE_OK"
+        "WEBP_ALLOC_CASE_BAD_SEQ1"))))

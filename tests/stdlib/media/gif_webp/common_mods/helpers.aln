@@ -2,117 +2,58 @@
 
 (module gif_webp.common_mods.helpers
   (export rgba32 rgb32 argb32 when-ok when-oks err? err-eq? budget-err? set-u32s! set-i32s! push-u32s!
-            ok hex mk-img clone-u8 push-u32! sample-at exact-sb-pair-empty? peak-mem-ok? px-eq? rgba raster? u16)
+          ok hex mk-img clone-u8 push-u32! sample-at exact-sb-pair-empty? peak-mem-ok? px-eq? rgba raster? u16)
   (import result :as res)
   (import image :as img)
   (import image_codec :as c)
-  (import webp_encode :as we)
   (import webp_encode_huff :as weh)
-  (import crypto :as crypto)
+  (import gif_webp.common_mods.helpers_macros :as m)
+  (import gif_webp.common_mods.helpers_images :as i)
+  (import gif_webp.common_mods.helpers_limits :as l)
 
-  ;; Nests left-to-right 2-arg mutation/setter forms (op (op base k0 v0) k1 v1 ...).
-  (def- m-nest-pair (op base pairs)
-    (if (null pairs)
-      base
-      (let ((pr (car pairs)))
-        (m-nest-pair op (list op base (car pr) (cadr pr)) (cdr pairs)))))
-
-  ;; Nests left-to-right 1-arg push forms (op (op base v0) v1 ...).
-  (def- m-nest-1 (op base vals)
-    (if (null vals) base (m-nest-1 op (list op base (car vals)) (cdr vals))))
-
-  ;; Expands ordered Result unwrap bindings into nested when-ok checks.
-  (def- m-when-oks (bindings body)
-    (if (null bindings) body (list 'when-ok (car bindings) (m-when-oks (cdr bindings) body))))
-
-  ;; Packs a little-endian RGBA8 pixel word from channel values (r, g, b, a).
-  (defmacro rgba32 (r g b a)
-    `(fxor ,r (fxor (fxshl ,g 8) (fxor (fxshl ,b 16) (fxshl ,a 24)))))
-
-  ;; Packs an opaque little-endian RGBA8 pixel word (alpha = 255).
-  (defmacro rgb32 (r g b)
-    `(fxor ,r (fxor (fxshl ,g 8) (fxor (fxshl ,b 16) 4278190080))))
-
-  ;; Packs a VP8L ARGB8 pixel word from channel values (a, r, g, b).
-  (defmacro argb32 (a r g b)
-    `(fxor (fxshl ,a 24) (fxor (fxshl ,r 16) (fxor (fxshl ,g 8) ,b))))
-
-  ;; Runs body with the unwrapped Ok payload, returning nil on Err.
-  (defmacro when-ok (binding body)
-    `(match ,(cadr binding) ((res/Ok ,(car binding)) ,body) ((res/Err _) nil)))
-
-  ;; Chains multiple Result unwraps, short-circuiting to nil on the first Err.
-  (defmacro when-oks (bindings body)
-    (m-when-oks bindings body))
-
-  ;; Returns true iff expr evaluates to res/Err.
-  (defmacro err? (expr)
-    `(match ,expr ((res/Err _) t) ((res/Ok _) nil)))
-
-  ;; Returns true iff expr evaluates to res/Err with exact message msg.
-  (defmacro err-eq? (expr msg)
-    `(match ,expr ((res/Err e#) (equal e# ,msg)) ((res/Ok _) nil)))
-
-  ;; Returns true iff a VP8L encode fails closed with the work-budget error.
-  (defmacro budget-err? (expr)
-    `(err-eq? ,expr "webp: encode work budget exceeded"))
-
-  ;; Applies ordered (byte-offset u32-val) writes to affine !u8-vec base.
-  (defmacro set-u32s! (base &rest pairs)
-    (m-nest-pair 'u8-vec-set-u32 base pairs))
-
-  ;; Applies ordered (index i32-val) writes to affine !i32-vec base.
-  (defmacro set-i32s! (base &rest pairs)
-    (m-nest-pair 'i32-vec-set base pairs))
-
-  ;; Pushes ordered little-endian u32 fields into affine !strbuf sb.
-  (defmacro push-u32s! (sb &rest vals)
-    (m-nest-1 'push-u32! sb vals))
-
-  ;; Unwraps a result only where the fixture constructor guarantees success.
-  (def (ok a) ((r (res/Result a str))) -> a
-    (match r ((res/Ok x) x) ((res/Err e) (error e))))
-
-  ;; Decodes a lowercase hex fixture literal into raw bytes.
-  (def hex ((s str)) -> str (ok (crypto/hex-decode s)))
-
-  ;; Wraps an RGBA8 byte buffer in an img/Image for test fixtures.
-  (def mk-img ((w i64) (h i64) (buf u8-vec)) -> img/Image
-    (ok (img/image-make w h 4 8 buf)))
-
-  ;; Clones n bytes of a u8-vec into a fresh affine !u8-vec for subsequent bit writes.
-  (def clone-u8 ((v u8-vec) (n i64)) -> !u8-vec
-    (u8-vec-copy-str (u8-vec-make n 0) 0 (bytes-from-tvec v 0 n)))
-
-  ;; Pushes one little-endian u32 into affine !strbuf sb for macro-generated header builders.
-  (def push-u32! ((sb !strbuf) (v i64)) -> !strbuf (c/push-u32le sb v))
-
-  ;; Reads one channel sample from im at (x, y, ch) for macro-generated sample tables.
-  (def sample-at ((im img/Image) (x i64) (y i64) (ch i64)) -> i64 (img/image-sample-at im x y ch))
-
-  ;; Checks that both emit-op-exact-sb and emit-alpha-exact-sb fail closed with "" on an invalid tuple.
-  (def exact-sb-pair-empty? ((bw weh/BitW) (h i32-vec) (off i64) (tok i32-vec) (n i64) (gc weh/GroupCodes) (cap i64)) -> bool
-    (and (equal (weh/emit-op-exact-sb bw h off tok n gc cap) "")
-         (equal (weh/emit-alpha-exact-sb bw h off tok n gc cap) "")))
-
-  ;; Forwards to we/peak-mem-ok? for macro-generated peak-memory boundary tables.
-  (def peak-mem-ok? ((w i64) (h i64) (n i64) (b i64) (a i64) (p i64) (m i64) (lim c/CodecLimits)) -> bool
-    (we/peak-mem-ok? w h n b a p m lim))
-
-  ;; Checks all four RGBA channels at (x, y) against exact expected byte values.
-  (def px-eq? ((im img/Image) (x i64) (y i64) (r i64) (g i64) (b i64) (a i64)) -> bool
-    (and (fx= (img/image-sample-at im x y 0) r) (fx= (img/image-sample-at im x y 1) g)
-         (fx= (img/image-sample-at im x y 2) b) (fx= (img/image-sample-at im x y 3) a)))
-
-  ;; Makes a contiguous RGBA8 test image from the given bytes.
-  (def rgba ((w i64) (h i64) (s str)) -> img/Image
-    (mk-img w h (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s)))
-
-  ;; Compares decoded raster metadata and every byte to a fixture expectation.
-  (def raster? ((r (res/Result img/Image str)) (w i64) (h i64) (ch i64) (depth i64) (s str)) -> bool
-    (when-ok (im r)
-      (and (fx= (img/image-width im) w) (fx= (img/image-height im) h) (fx= (img/image-channels im) ch)
-           (fx= (img/image-depth im) depth) (equal (c/u8-string (img/image-bytes im)) s))))
-
-  ;; Builds a 2-byte little-endian string.
-  (def u16 ((v i64)) -> str (sub (bytes-u32 v) 0 2)))
+  ;; Forwards the RGBA word macro to the shared builders.
+  (defmacro rgba32 (r g b a) `(m/rgba32 ,r ,g ,b ,a))
+  ;; Forwards the opaque RGB word macro to the shared builders.
+  (defmacro rgb32 (r g b) `(m/rgb32 ,r ,g ,b))
+  ;; Forwards the ARGB word macro to the shared builders.
+  (defmacro argb32 (a r g b) `(m/argb32 ,a ,r ,g ,b))
+  ;; Forwards a single Result unwrap to the shared macros.
+  (defmacro when-ok (binding body) `(m/when-ok ,binding ,body))
+  ;; Forwards ordered Result unwraps to the shared macros.
+  (defmacro when-oks (bindings body) `(m/when-oks ,bindings ,body))
+  ;; Forwards the Err predicate to the shared macros.
+  (defmacro err? (expr) `(m/err? ,expr))
+  ;; Forwards the exact Err message check to the shared macros.
+  (defmacro err-eq? (expr msg) `(m/err-eq? ,expr ,msg))
+  ;; Forwards the work-budget Err check to the shared macros.
+  (defmacro budget-err? (expr) `(m/budget-err? ,expr))
+  ;; Forwards ordered u32 writes to the shared builders.
+  (defmacro set-u32s! (base &rest pairs) `(m/set-u32s! ,base ,@pairs))
+  ;; Forwards ordered i32 writes to the shared builders.
+  (defmacro set-i32s! (base &rest pairs) `(m/set-i32s! ,base ,@pairs))
+  ;; Forwards ordered u32 pushes to the shared builders.
+  (defmacro push-u32s! (sb &rest vals) `(m/push-u32s! ,sb ,@vals))
+  ;; Forwards the fixture Result unwrap to the image helpers.
+  (def (ok a) ((r (res/Result a str))) -> a (i/ok r))
+  ;; Forwards hex fixture decoding to the image helpers.
+  (def hex ((s str)) -> str (i/hex s))
+  ;; Forwards RGBA image construction to the image helpers.
+  (def mk-img ((w i64) (h i64) (buf u8-vec)) -> img/Image (i/mk-img w h buf))
+  ;; Forwards byte-vector cloning to the image helpers.
+  (def clone-u8 ((v u8-vec) (n i64)) -> !u8-vec (i/clone-u8 v n))
+  ;; Forwards little-endian word emission to the shared builders.
+  (def push-u32! ((sb !strbuf) (v i64)) -> !strbuf (m/push-u32! sb v))
+  ;; Forwards channel sampling to the image helpers.
+  (def sample-at ((im img/Image) (x i64) (y i64) (ch i64)) -> i64 (i/sample-at im x y ch))
+  ;; Forwards paired exact-buffer rejection to the budget helpers.
+  (def exact-sb-pair-empty? ((bw weh/BitW) (h i32-vec) (off i64) (tok i32-vec) (n i64) (gc weh/GroupCodes) (cap i64)) -> bool (l/exact-sb-pair-empty? bw h off tok n gc cap))
+  ;; Forwards peak-memory bounds to the budget helpers.
+  (def peak-mem-ok? ((w i64) (h i64) (n i64) (b i64) (a i64) (p i64) (m i64) (lim c/CodecLimits)) -> bool (l/peak-mem-ok? w h n b a p m lim))
+  ;; Forwards exact pixel comparison to the image helpers.
+  (def px-eq? ((im img/Image) (x i64) (y i64) (r i64) (g i64) (b i64) (a i64)) -> bool (i/px-eq? im x y r g b a))
+  ;; Forwards contiguous RGBA fixture construction to the image helpers.
+  (def rgba ((w i64) (h i64) (s str)) -> img/Image (i/rgba w h s))
+  ;; Forwards raster metadata and byte comparison to the image helpers.
+  (def raster? ((r (res/Result img/Image str)) (w i64) (h i64) (ch i64) (depth i64) (s str)) -> bool (i/raster? r w h ch depth s))
+  ;; Forwards little-endian u16 construction to the image helpers.
+  (def u16 ((v i64)) -> str (i/u16 v)))

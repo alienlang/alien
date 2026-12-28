@@ -1,0 +1,60 @@
+;;; tests/stdlib/media/gif_webp/suite.aln -- Runs every GIF, WebP, BMP and Netpbm check in the original order.
+
+(module gif_webp.suite
+  (export main)
+  (import crypto :as crypto)
+  (import gif_webp.common :only (first-fail))
+  (import gif_webp.bmp_gif :only (bmp-direct bmp-indexed gif-delta gif-disposals gif-interlaced gif-transparent
+          netpbm-cases))
+  (import gif_webp.vp8l_cases :only (chunked-encoders vp8l-cache-and-2d vp8l-color-transform vp8l-predictors
+          vp8l-r5-roundtrips vp8l-roundtrips vp8l-w7-regressions))
+  (import gif_webp.vp8l_encoder :only (vp8l-w9-encoder-tests))
+  (import gif_webp.vp8l_w4b :only (vp8l-w4b-d-regressions))
+  (import gif_webp.gif_regressions :only (gif-disposal2-transparent-bg gif-fold-entropy-budget
+          gif-lzw-cap-and-quant-o1-stack gif-lzw-eoi-and-trailing gif-lzw-out-of-range-indices
+          gif-m3b-enc-quant-regressions gif-many-frames-stack-safe gif-simd-trans-and-lzw-u8 gif-transparent-bg-mode))
+  (import gif_webp.vp8l_fast_anim :only (vp8l-m2g-p0-fast-regressions vp8l-m2h-anim-and-fast-regressions))
+  (import gif_webp.webp_anim :only (vp8l-m2j-anim-regressions))
+  (import gif_webp.webp_parallel :only (vp8l-distance-tables webp-par-batch-and-anim-parity
+          webp-par-errors-bombs-and-nested webp-par-tight-budgets-and-mutants))
+  (import gif_webp.oracles_gif :only (gif-encoded-fixture))
+  (import gif_webp.oracles_webp :only (webp-encoded-fixture))
+
+  ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
+  (def main () -> str
+    (first-fail
+      (let ((w9 (vp8l-w9-encoder-tests)))
+        (if (not (equal w9 "")) (cat "FAIL: Wave 9 VP8L encoder: " w9)
+          (let ((w4b (vp8l-w4b-d-regressions)))
+            (if (not (equal w4b "OK")) (cat "FAIL: Wave 4B-D VP8L regressions: " w4b)
+              (first-fail (cat "ALL_TESTS_PASSED " (crypto/sha256-hex (cat (gif-encoded-fixture) (webp-encoded-fixture))))
+                ("FAIL: VP8L distance tables" (vp8l-distance-tables))
+                ("FAIL: Wave M2G VP8L Preset-0 fast-path regressions" (vp8l-m2g-p0-fast-regressions))
+                ("FAIL: Wave M2H anim & fast-path regressions" (vp8l-m2h-anim-and-fast-regressions))
+                ("FAIL: Wave M2J animated WebP regressions" (vp8l-m2j-anim-regressions))
+                ("FAIL: WebP parallel batch and anim T1..T16 parity" (webp-par-batch-and-anim-parity))
+                ("FAIL: WebP parallel errors, bombs, and nested pmap-vec" (webp-par-errors-bombs-and-nested))
+                ("FAIL: WebP parallel tight budgets and mutant checks" (webp-par-tight-budgets-and-mutants)))))))
+      ("FAIL: Netpbm P1-P6" (netpbm-cases))
+      ("FAIL: indexed BMP and RLE4/RLE8" (bmp-indexed))
+      ("FAIL: truecolor BMP" (bmp-direct))
+      ("FAIL: GIF interlacing" (gif-interlaced))
+      ("FAIL: GIF 4 disposal methods" (gif-disposals))
+      ("FAIL: GIF89a disposal-2 transparent background" (gif-disposal2-transparent-bg))
+      ("FAIL: GIF web/mobile transparent-bg mode" (gif-transparent-bg-mode))
+      ("FAIL: GIF LZW missing-EOI and trailing codes" (gif-lzw-eoi-and-trailing))
+      ("FAIL: GIF real-LZW entropy fold budget" (gif-fold-entropy-budget))
+      ("FAIL: GIF animation delta" (gif-delta))
+      ("FAIL: GIF transparency" (gif-transparent))
+      ("FAIL: GIF SIMD paint-trans and lzw-decode-u8" (gif-simd-trans-and-lzw-u8))
+      ("FAIL: GIF 4000-frame stack safety" (gif-many-frames-stack-safe))
+      ("FAIL: GIF LZW pixel cap and 256-color quant stack safety" (gif-lzw-cap-and-quant-o1-stack))
+      ("FAIL: GIF LZW out-of-range index validation" (gif-lzw-out-of-range-indices))
+      ("FAIL: GIF Wave M3B encode/quant regressions" (gif-m3b-enc-quant-regressions))
+      ("FAIL: VP8L transform round trips" (vp8l-roundtrips (list 2 4 16 256 257)))
+      ("FAIL: VP8L R5 pixel-stream round trips" (vp8l-r5-roundtrips (list 0 1 2 3)))
+      ("FAIL: VP8L 14 predictors" (vp8l-predictors 0 (list 0 90 110 60 100 92 95 100 105 85 90 110 100 100)))
+      ("FAIL: VP8L color transform" (vp8l-color-transform))
+      ("FAIL: VP8L color cache" (vp8l-cache-and-2d))
+      ("FAIL: chunked image encoders" (chunked-encoders))
+      ("FAIL: Wave 7 VP8L regressions" (vp8l-w7-regressions)))))

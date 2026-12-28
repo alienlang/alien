@@ -1,0 +1,69 @@
+;;; tests/stdlib/media/gif_webp/common_mods/helpers_macros.aln -- Pixel-word, Result-unwrap and ordered-write macros, plus the push they emit.
+
+(module gif_webp.common_mods.helpers_macros
+  (export rgba32 rgb32 argb32 when-ok when-oks err? err-eq? budget-err? set-u32s! set-i32s! push-u32s!
+          push-u32!)
+  (import result :as res)
+  (import image_codec :as c)
+
+  ;; Nests left-to-right 2-arg mutation/setter forms (op (op base k0 v0) k1 v1 ...).
+  (def- m-nest-pair (op base pairs)
+    (if (null pairs)
+      base
+      (let ((pr (car pairs)))
+        (m-nest-pair op (list op base (car pr) (cadr pr)) (cdr pairs)))))
+
+  ;; Nests left-to-right 1-arg push forms (op (op base v0) v1 ...).
+  (def- m-nest-1 (op base vals)
+    (if (null vals) base (m-nest-1 op (list op base (car vals)) (cdr vals))))
+
+  ;; Expands ordered Result unwrap bindings into nested when-ok checks.
+  (def- m-when-oks (bindings body)
+    (if (null bindings) body (list 'when-ok (car bindings) (m-when-oks (cdr bindings) body))))
+
+  ;; Packs a little-endian RGBA8 pixel word from channel values (r, g, b, a).
+  (defmacro rgba32 (r g b a)
+    `(fxor ,r (fxor (fxshl ,g 8) (fxor (fxshl ,b 16) (fxshl ,a 24)))))
+
+  ;; Packs an opaque little-endian RGBA8 pixel word (alpha = 255).
+  (defmacro rgb32 (r g b)
+    `(fxor ,r (fxor (fxshl ,g 8) (fxor (fxshl ,b 16) 4278190080))))
+
+  ;; Packs a VP8L ARGB8 pixel word from channel values (a, r, g, b).
+  (defmacro argb32 (a r g b)
+    `(fxor (fxshl ,a 24) (fxor (fxshl ,r 16) (fxor (fxshl ,g 8) ,b))))
+
+  ;; Runs body with the unwrapped Ok payload, returning nil on Err.
+  (defmacro when-ok (binding body)
+    `(match ,(cadr binding) ((res/Ok ,(car binding)) ,body) ((res/Err _) nil)))
+
+  ;; Chains multiple Result unwraps, short-circuiting to nil on the first Err.
+  (defmacro when-oks (bindings body)
+    (m-when-oks bindings body))
+
+  ;; Returns true iff expr evaluates to res/Err.
+  (defmacro err? (expr)
+    `(match ,expr ((res/Err _) t) ((res/Ok _) nil)))
+
+  ;; Returns true iff expr evaluates to res/Err with exact message msg.
+  (defmacro err-eq? (expr msg)
+    `(match ,expr ((res/Err e#) (equal e# ,msg)) ((res/Ok _) nil)))
+
+  ;; Returns true iff a VP8L encode fails closed with the work-budget error.
+  (defmacro budget-err? (expr)
+    `(err-eq? ,expr "webp: encode work budget exceeded"))
+
+  ;; Applies ordered (byte-offset u32-val) writes to affine !u8-vec base.
+  (defmacro set-u32s! (base &rest pairs)
+    (m-nest-pair 'u8-vec-set-u32 base pairs))
+
+  ;; Applies ordered (index i32-val) writes to affine !i32-vec base.
+  (defmacro set-i32s! (base &rest pairs)
+    (m-nest-pair 'i32-vec-set base pairs))
+
+  ;; Pushes ordered little-endian u32 fields into affine !strbuf sb.
+  (defmacro push-u32s! (sb &rest vals)
+    (m-nest-1 'push-u32! sb vals))
+
+  ;; Pushes one little-endian u32 into affine !strbuf sb for macro-generated header builders.
+  (def push-u32! ((sb !strbuf) (v i64)) -> !strbuf (c/push-u32le sb v)))
