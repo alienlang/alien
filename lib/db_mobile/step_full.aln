@@ -640,36 +640,47 @@
   (def- wrap-search-out ((st FullState) (so sstep/SearchStepOut)) -> FullStepOut
     (let* ((ss1 (sstep/searchstepout-state so))
            (drops (core/corestate-last-dropped-pks (sstep/searchstate-core ss1)))
-           (vecs1 (if (null drops)
+           (vecs1 (if (or (null drops)
+                          (ss/step-undone-p (sstep/searchstepout-resp so) (sstep/searchstepout-poisoned so)))
                     (fullstate-vectors st)
                     (sync-dropped-vecs drops (fullstate-vec-tids st) (fullstate-vectors st)))))
       (make-fullstepout (make-fullstate ss1 vecs1 (fullstate-vec-tids st) (fullstate-inc-seq st)
                                         (fullstate-owner-inc-id st))
                         (sstep/searchstepout-resp so) (sstep/searchstepout-poisoned so))))
 
-  ;; Execute one decoded ADMQ Msg under FullState (clears stale publish metadata before non-core ops!).
-  (def- run-msg ((st0 FullState) (msg pr/Msg)) -> FullStepOut
-    (let* ((ss0 (fullstate-search st0))
-           (c (core/core-state-clear-step-meta (sstep/searchstate-core ss0)))
-           (st (make-fullstate (sstep/search-state-with-core ss0 c) (fullstate-vectors st0)
-                               (fullstate-vec-tids st0) (fullstate-inc-seq st0)
-                               (fullstate-owner-inc-id st0)))
-           (op (pr/msg-code msg)) (body (pr/msg-body msg)))
-      (cond
-        ((and (fx= (core/corestate-phase c) (core/PHASE-POISONED))
-              (not (fx= op (pr/OP-STATS))) (not (fx= op (pr/OP-POLL))))
-         (fail-out st (sc/STATUS-HANDLE-POISONED) "adms: database handle is poisoned"))
-        ((and (ss/r2extstate-ckpt-active (core/corestate-r2 c))
-              (not (core/core-op-allowed-during-ckpt-p op body)))
-         (fail-out st (sc/STATUS-BUSY) "adms: checkpoint in progress"))
-        ((fx= op (pr/OP-VECTOR-SEARCH)) (handle-vector-search st body))
-        ((fx= op (pr/OP-MAINTAIN))
-         (let* ((xs (sc/mv-as-list body))
-                (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-as-int (vec-ref xs 0)) nil)))
-           (if (and (not (null xs)) (not (null act)) (fx>= act 20) (fx<= act 27))
-             (handle-vec-maintain st act xs)
-             (wrap-search-out st (sstep/search-step-msg (fullstate-search st) msg)))))
-        (t (wrap-search-out st (sstep/search-step-msg (fullstate-search st) msg))))))
+  ;; Replace the core only when this layer handles a step that changes its metadata.
+  (defmacro with-cleared-step (st search core-state)
+    `(if (and (fx= (core/corestate-last-staged-lsn ,core-state) 0)
+              (null (core/corestate-last-published-ops ,core-state))
+              (null (core/corestate-last-dropped-pks ,core-state)))
+       ,st
+       (make-fullstate (sstep/search-state-with-core ,search (core/core-state-clear-step-meta ,core-state))
+                       (fullstate-vectors ,st) (fullstate-vec-tids ,st)
+                       (fullstate-inc-seq ,st) (fullstate-owner-inc-id ,st))))
+
+  ;; Delegate ordinary operations to the search layer, which clears the core metadata itself.
+  (def- run-msg ((st FullState) (msg pr/Msg)) -> FullStepOut
+    (let* ((ss0 (fullstate-search st))
+           (c (sstep/searchstate-core ss0))
+           (op (pr/msg-code msg))
+           (body (pr/msg-body msg))
+           (poisoned (and (fx= (core/corestate-phase c) (core/PHASE-POISONED))
+                          (not (fx= op (pr/OP-STATS))) (not (fx= op (pr/OP-POLL)))))
+           (busy (and (ss/r2extstate-ckpt-active (core/corestate-r2 c))
+                      (not (core/core-op-allowed-during-ckpt-p op body))))
+           (vec-search (fx= op (pr/OP-VECTOR-SEARCH)))
+           (xs (if (fx= op (pr/OP-MAINTAIN)) (sc/mv-as-list body) nil))
+           (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-as-int (vec-ref xs 0)) nil))
+           (vec-maintain (and (not (null act)) (fx>= act 20) (fx<= act 27))))
+      (if (or poisoned busy vec-search vec-maintain)
+        (let ((st1 (with-cleared-step st ss0 c)))
+          (cond
+            (poisoned (fail-out st1 (sc/STATUS-HANDLE-POISONED) "adms: database handle is poisoned"))
+            (busy (fail-out st1 (sc/STATUS-BUSY) "adms: checkpoint in progress"))
+            (vec-search (handle-vector-search st1 body))
+            ((and (not (null xs)) (not (null act))) (handle-vec-maintain st1 act xs))
+            (t (wrap-search-out st (sstep/search-step-msg ss0 msg)))))
+        (wrap-search-out st (sstep/search-step-msg ss0 msg)))))
 
   ;; Restore the previous state if the response could not be encoded.
   (def- out-or-undo ((st FullState) (out FullStepOut)) -> FullStepOut
@@ -690,10 +701,10 @@
            (ss0 (fullstate-search st0))
            (c0 (sstep/searchstate-core ss0)))
       (if (or (fx< n 68) (fx> n (pr/ADMQ-MAX-BYTES)) (fx> n budget)
+              (not (fx= (bytes-u32-at raw 12) (pr/OP-VECTOR-SEARCH)))
               (not (ss/phase-readable-p (core/corestate-phase c0)))
               (null (core/corestate-eng c0))
               (ss/r2extstate-ckpt-active (core/corestate-r2 c0))
-              (not (fx= (bytes-u32-at raw 12) (pr/OP-VECTOR-SEARCH)))
               (not (string-eq-at raw 0 "ADMQ"))
               (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
               (not (fx= (bytes-u32-at raw 8) n))
@@ -726,10 +737,7 @@
                       nil
                       (let* ((vs (get vecs sid))
                              (exact (fx= (at raw (fx+ tail-pos 18)) 2))
-                             (c1 (core/core-state-clear-step-meta c0))
-                             (st (make-fullstate (sstep/search-state-with-core ss0 c1) vecs
-                                                 (fullstate-vec-tids st0) (fullstate-inc-seq st0)
-                                                 (fullstate-owner-inc-id st0))))
+                             (st (with-cleared-step st0 ss0 c0)))
                         (match (vc/vec-search-mv-reals vs raw 35 qdim k ef exact)
                           ((res/Err _) nil)
                           ((res/Ok hs) (vec-hits-ok st hs))))))))))))))

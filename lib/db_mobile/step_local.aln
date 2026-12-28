@@ -59,10 +59,6 @@
   (defmacro with-input (name vc expr body)
     `(match ,expr ((res/Err e#) (sl-vblk-err ,vc nil nil e#)) ((res/Ok ,name) ,body)))
 
-  ;; Reject malformed optional query components without manufacturing a response.
-  (defmacro with-optional (name expr body)
-    `(match ,expr ((res/Err _) nil) ((res/Ok ,name) ,body)))
-
   ;; Local-only handle state (zero sync replica / sync manager payloads).
   (type LocalState (ss/CoreState i64 i64))
   ;; Output of executing one local-profile ADMQ step.
@@ -129,6 +125,25 @@
                    (id (if (fx= raw 0) 1 raw)))
               (ss/core-ok-out st (pr/MvList (vec (pr/MvInt id))))))))))
 
+  ;; Leave the state in place on clean fast reads, including reads that miss.
+  (defmacro commit-get-cache (st vr)
+    `(let ((dirty# (vv/vblkresult-dirty ,vr))
+           (cid# (vv/vblkresult-corrupt-id ,vr)))
+       (if (or dirty# (not (null cid#)))
+         (ss/core-state-commit-vcache ,st (vv/vblkresult-vcache ,vr) dirty# cid#)
+         ,st)))
+
+  ;; Use the same lookup and response encoding for decoded and raw point reads.
+  (defmacro get-row-out (st eng tid pk commit)
+    `(if (ss/core-state-table-quarantined-p ,st ,tid)
+       (ss/core-fail-code ,st (sc/STATUS-CORRUPT))
+       (let* ((vc# (ss/r2extstate-verified-blocks (ss/corestate-r2 ,st)))
+              (vr# (en/eng-get-row-vcache ,eng ,tid ,pk vc#))
+              (st# (,commit ,st vr#)))
+         (match (vv/vblkresult-val vr#)
+           ((res/Err e#) (ss/core-eng-fail st# e#))
+           ((res/Ok r#) (ss/make-stepout st# (sc/encode-get-ok-resp r#) nil))))))
+
   ;; OP-GET body: [tid, pk]. Returns [found-bool, row-or-null] threading VerifiedCache and latching quarantine.
   (def (handle-get r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
     (let ((eng (ss/corestate-eng st)))
@@ -138,19 +153,9 @@
           (if (or (null xs) (not (fx= (vec-len xs) 2)))
             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
             (let ((tid (sc/mv-as-int (vec-ref xs 0))) (pk (sc/mv-as-int (vec-ref xs 1))))
-              (cond
-                ((or (null tid) (null pk))
-                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
-                ((ss/core-state-table-quarantined-p st tid)
-                 (ss/core-fail-code st (sc/STATUS-CORRUPT)))
-                (t
-                 (let* ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st)))
-                        (vr (en/eng-get-row-vcache eng tid pk vc))
-                        (st1 (ss/core-commit-vr st vr)))
-                   (match (vv/vblkresult-val vr)
-                     ((res/Err ee)
-                      (ss/core-eng-fail st1 ee))
-                     ((res/Ok r0) (ss/make-stepout st1 (sc/encode-get-ok-resp r0) nil))))))))))))
+              (if (or (null tid) (null pk))
+                (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+                (get-row-out st eng tid pk ss/core-commit-vr))))))))
 
   ;; Encode rows for direct R1 range scan, failing closed with ADM-ABI-ERR-TOO-LARGE when exceeding ADMP/ADMR limits.
   (def- finish-fast-range ((rs (list dbt/DbRow))) -> (res/Result str i64)
@@ -356,10 +361,7 @@
   (def- finish-chunk-range ((s str) (cnt i64) (eff-lim i64)) -> str
     (if (fx= cnt eff-lim)
       s
-      (let* (((hb0 !strbuf) (strbuf-new 5))
-             ((hb1 !strbuf) (strbuf-push-byte! hb0 7))
-             ((hb2 !strbuf) (strbuf-push-u32! hb1 cnt)))
-        (cat (strbuf-to-str hb2) (sub s 5 (len s))))))
+      (bytes-patch-u32 s 1 cnt)))
 
   ;; Find smallest index j in [off..end] with cnts[j] - cnts[off] == need (used when lim truncates mid-chunk).
   (def- find-cnt-cutoff ((cnts u8-vec) (base-cnt i64) (j i64) (end i64) (need i64)) -> i64
@@ -367,39 +369,24 @@
       j
       (find-cnt-cutoff cnts base-cnt (fx+ j 1) end need)))
 
-  ;; Single-pass bounded range encoder across [cur..cur+rem): O(1) bulk-slices PackedChunks (mode 0), walks unpacked
-  ;; chunks via delta-chunks (mode 1) and sparse chunks via delta-rows (mode 2) in one strictly self-tail-recursive
-  ;; loop (O(1) stack on Wasm32 --wasm-no-tail-call), pre-checking ADMR-MAX-BYTES before every push.
-  (def- push-unified-range ((ts en/TableSnap) (iit bool) (dm (map i64 dbt/DbRow)) (mode i64)
+  ;; Single-pass bounded range encoder across [cur..cur+rem): bulk-slices packed chunks and walks unpacked rows
+  ;; from the chunk vector or the sparse map in one self-tail-recursive loop (O(1) stack on Wasm32 --wasm-no-tail-call), pre-checking ADMR-MAX-BYTES before every push.
+  (def- push-unified-range ((ts en/TableSnap) (iit bool) (dm (map i64 dbt/DbRow))
                             (cv (? (vec (? dbt/DbRow)))) (off i64) (end i64) (cur i64) (rem i64)
-                            (lim i64) (cnt i64) (rem-bytes i64) (sb !strbuf)) -> (values str i64 bool)
+                            (lim i64) (cnt i64) (rem-bytes i64) (sb !strbuf)) -> (? str)
     (cond
-      ((fx>= cnt lim) (values (strbuf-to-str sb) cnt t))
-      ((fx= mode 1)
-       (if (or (null cv) (fx>= off end))
-         (push-unified-range ts iit dm 0 nil 0 0 cur rem lim cnt rem-bytes sb)
-         (let ((r (vec-ref cv off)))
-           (if (null r)
-             (push-unified-range ts iit dm 1 cv (fx+ off 1) end (fx+ cur 1) (fx- rem 1) lim cnt rem-bytes sb)
-             (let ((rsz (cd/row-mv-wire-size r)))
-               (if (fx> rsz rem-bytes)
-                 (values "" 0 nil)
-                 (let (((sb1 !strbuf) (if iit (push-row-iit! sb r) (push-row-gen! sb r))))
-                   (push-unified-range ts iit dm 1 cv (fx+ off 1) end (fx+ cur 1) (fx- rem 1) lim (fx+ cnt 1)
-                                       (fx- rem-bytes rsz) sb1))))))))
-      ((fx= mode 2)
-       (if (fx<= end 0)
-         (push-unified-range ts iit dm 0 nil 0 0 cur rem lim cnt rem-bytes sb)
-         (let ((r (get-or dm cur nil)))
-           (if (null r)
-             (push-unified-range ts iit dm 2 nil 0 (fx- end 1) (fx+ cur 1) (fx- rem 1) lim cnt rem-bytes sb)
-             (let ((rsz (cd/row-mv-wire-size r)))
-               (if (fx> rsz rem-bytes)
-                 (values "" 0 nil)
-                 (let (((sb1 !strbuf) (if iit (push-row-iit! sb r) (push-row-gen! sb r))))
-                   (push-unified-range ts iit dm 2 nil 0 (fx- end 1) (fx+ cur 1) (fx- rem 1) lim (fx+ cnt 1)
-                                       (fx- rem-bytes rsz) sb1))))))))
-      ((fx<= rem 0) (values (strbuf-to-str sb) cnt t))
+      ((or (fx>= cnt lim) (fx<= rem 0))
+       (finish-chunk-range (strbuf-to-str sb) cnt lim))
+      ((fx< off end)
+       (let ((r (if (null cv) (get-or dm cur nil) (vec-ref cv off))))
+         (if (null r)
+           (push-unified-range ts iit dm cv (fx+ off 1) end (fx+ cur 1) (fx- rem 1) lim cnt rem-bytes sb)
+           (let ((rsz (cd/row-mv-wire-size r)))
+             (if (fx> rsz rem-bytes)
+               nil
+               (let (((sb1 !strbuf) (if iit (push-row-iit! sb r) (push-row-gen! sb r))))
+                 (push-unified-range ts iit dm cv (fx+ off 1) end (fx+ cur 1) (fx- rem 1) lim (fx+ cnt 1)
+                                     (fx- rem-bytes rsz) sb1)))))))
       (t
        (let* ((cid (fxshr cur 6))
               (coff (fxand cur 63))
@@ -414,31 +401,24 @@
                   (need (fx- lim cnt)))
              (cond
                ((fx<= avail 0)
-                (push-unified-range ts iit dm 0 nil 0 0 (fx+ cur step) (fx- rem step) lim cnt rem-bytes sb))
-               ((fx<= avail need)
-                (let* ((offs (cd/packedchunk-offs pc))
-                       (o0 (i32-vec-ref offs coff))
-                       (o1 (i32-vec-ref offs cend))
-                       (sz (fx- o1 o0)))
-                  (if (fx> sz rem-bytes)
-                    (values "" 0 nil)
-                    (let (((sb1 !strbuf) (strbuf-push-slice! sb (cd/packedchunk-data pc) o0 o1)))
-                      (push-unified-range ts iit dm 0 nil 0 0 (fx+ cur step) (fx- rem step) lim (fx+ cnt avail)
-                                          (fx- rem-bytes sz) sb1)))))
+                (push-unified-range ts iit dm nil 0 0 (fx+ cur step) (fx- rem step) lim cnt rem-bytes sb))
                (t
-                (let* ((cut (find-cnt-cutoff cnts c0 (fx+ coff 1) cend need))
+                (let* ((cut (if (fx<= avail need) cend (find-cnt-cutoff cnts c0 (fx+ coff 1) cend need)))
                        (offs (cd/packedchunk-offs pc))
                        (o0 (i32-vec-ref offs coff))
                        (o1 (i32-vec-ref offs cut))
                        (sz (fx- o1 o0)))
                   (if (fx> sz rem-bytes)
-                    (values "" 0 nil)
+                    nil
                     (let (((sb1 !strbuf) (strbuf-push-slice! sb (cd/packedchunk-data pc) o0 o1)))
-                      (values (strbuf-to-str sb1) lim t)))))))
+                      (if (fx>= avail need)
+                        (strbuf-to-str sb1)
+                        (push-unified-range ts iit dm nil 0 0 (fx+ cur step) (fx- rem step) lim (fx+ cnt avail)
+                                            (fx- rem-bytes sz) sb1))))))))
            (let ((dcv (get-or (en/tablesnap-delta-chunks ts) cid nil)))
              (if (not (null dcv))
-               (push-unified-range ts iit dm 1 dcv coff cend cur rem lim cnt rem-bytes sb)
-               (push-unified-range ts iit dm 2 nil 0 step cur rem lim cnt rem-bytes sb))))))))
+               (push-unified-range ts iit dm dcv coff cend cur rem lim cnt rem-bytes sb)
+               (push-unified-range ts iit dm nil 0 step cur rem lim cnt rem-bytes sb))))))))
 
   ;; Encode non-negative narrow delta-only PK range [lo..hi] in one bounded pass (returns nil if > ADMR-MAX-BYTES).
   (def- encode-chunk-range-body ((ts en/TableSnap) (lo i64) (span i64) (lim i64)) -> (? str)
@@ -450,9 +430,7 @@
            ((psb0 !strbuf) (strbuf-new cap))
            ((psb1 !strbuf) (strbuf-push-byte! psb0 7))
            ((psb2 !strbuf) (strbuf-push-u32! psb1 eff-lim)))
-      (bind (ps pcnt pok)
-            (push-unified-range ts iit (en/tablesnap-delta-rows ts) 0 nil 0 0 lo safe-span eff-lim 0 max-body psb2)
-        (if pok (finish-chunk-range ps pcnt eff-lim) nil))))
+      (push-unified-range ts iit (en/tablesnap-delta-rows ts) nil 0 0 lo safe-span eff-lim 0 max-body psb2)))
 
   ;; Stateful direct PK range scan returning `(updated-state-or-nil . Result)` threading VerifiedCache & quarantine.
   (def (fast-range-body-vcache r m) ((st (ss/CoreState r m)) (tid i64) (lo i64) (hi i64) (lim i64))
@@ -520,15 +498,7 @@
                                  (null (ss/corestate-last-dropped-pks st0)))
                           st0
                           (ss/core-state-clear-step-meta st0))))
-                (if (ss/core-state-table-quarantined-p st tid)
-                  (ss/core-fail-code st (sc/STATUS-CORRUPT))
-                  (let* ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st)))
-                         (vr (en/eng-get-row-vcache eng tid pk vc))
-                         (st1 (ss/core-commit-vr st vr)))
-                    (match (vv/vblkresult-val vr)
-                      ((res/Err ee)
-                       (ss/core-eng-fail st1 ee))
-                      ((res/Ok r0) (ss/make-stepout st1 (sc/encode-get-ok-resp r0) nil))))))))))))
+                (get-row-out st eng tid pk commit-get-cache))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared Write Overlay Helpers
@@ -626,29 +596,31 @@
        ((res/Err e#) (en/vblk-fwd-err ,result (sc/status-from-qry e#)))
        ((res/Ok ,name) ,body)))
 
-  ;; Decode amode=0 row query spec fields (xs[3..5]) and execute qr/qry-exec-vcache (shared by spec & direct paths).
-  (def- run-rq-vc ((snap en/DbSnap) (sid qr/SnapId) (tid i64) (acc qr/AccessPath) (pred qr/QPred)
-                   (xs (vec pr/Mv)) (bud qr/QryBudget) (vc vv/VerifiedCache))
-      -> (vv/VblkResult (res/Result qr/QryResult i64))
-    (if (fx< (len (en/dbsnap-schema-fp snap)) 0)
-      (run-rq-vc snap sid tid acc pred xs bud vc)
-      (with-input sorts vc (sc/mv-to-sort-keys (vec-ref xs 3))
-        (with-input page vc (sc/mv-to-page-spec (vec-ref xs 4))
-          (let ((proj-r (match (vec-ref xs 5) ((pr/MvNull) (res/Ok nil)) (v (sc/mv-to-i64-list v)))))
-            (with-input proj vc proj-r
-              (let ((vr (qr/qry-exec-vcache snap sid tid acc pred sorts proj page bud vc)))
-                (with-query r0 vr
-                  (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil (res/Ok r0))))))))))
+  ;; Decode the remaining row-query fields before invoking the verified read.
+  (defmacro with-row-query (xs failure sorts page proj body)
+    `(match (sc/mv-to-sort-keys (vec-ref ,xs 3))
+       ((res/Ok ,sorts)
+        (match (sc/mv-to-page-spec (vec-ref ,xs 4))
+          ((res/Ok ,page)
+           (match (match (vec-ref ,xs 5) ((pr/MvNull) (res/Ok nil)) (v# (sc/mv-to-i64-list v#)))
+             ((res/Ok ,proj) ,body)
+             (_ ,failure)))
+          (_ ,failure)))
+       (_ ,failure)))
 
-  ;; Decode common query prefix (tid, access-path, pred, budget) from xs[0..6] (nil on bad request).
-  (def- dec-qprefix ((xs (vec pr/Mv))) -> (? (pair (pair i64 qr/AccessPath) (pair qr/QPred qr/QryBudget)))
-    (let ((tid (sc/mv-as-int (vec-ref xs 0))))
-      (if (null tid)
-        nil
-        (with-optional acc (sc/mv-to-access-path (vec-ref xs 1))
-          (with-optional pred (sc/mv-to-pred (vec-ref xs 2))
-            (with-optional bud (sc/mv-to-qry-budget (vec-ref xs 6))
-              (cons (cons tid acc) (cons pred bud))))))))
+  ;; Bind the shared query fields in wire order, returning a bad request at the first invalid field.
+  (defmacro with-query-prefix (xs failure tid acc pred bud body)
+    `(if (null ,tid)
+       ,failure
+         (match (sc/mv-to-access-path (vec-ref ,xs 1))
+           ((res/Ok ,acc)
+            (match (sc/mv-to-pred (vec-ref ,xs 2))
+              ((res/Ok ,pred)
+               (match (sc/mv-to-qry-budget (vec-ref ,xs 6))
+                 ((res/Ok ,bud) ,body)
+                 (_ ,failure)))
+              (_ ,failure)))
+           (_ ,failure))))
 
   ;; Execute one decoded query spec against published snapshot snap and SnapId sid threading VerifiedCache.
   (def- exec-query-spec-vc ((snap en/DbSnap) (sid qr/SnapId) (xs (vec pr/Mv)) (vc vv/VerifiedCache))
@@ -657,16 +629,15 @@
       ((fx< (len (en/dbsnap-schema-fp snap)) 0) (exec-query-spec-vc snap sid xs vc))
       ((or (fx< (vec-len xs) 8) (fx> (vec-len xs) 10)) (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)))
       (t
-       (let ((amode (sc/mv-as-int (vec-ref xs 7))) (qp (dec-qprefix xs)))
-         (if (or (null amode) (fx< amode 0) (fx> amode 2) (null qp))
+       (let ((amode (sc/mv-as-int (vec-ref xs 7))) (tid (sc/mv-as-int (vec-ref xs 0))))
+         (if (or (null amode) (fx< amode 0) (fx> amode 2))
            (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))
-           (let ((tid (car (car qp))) (acc (cdr (car qp))) (pred (car (cdr qp))) (bud (cdr (cdr qp))))
+           (with-query-prefix xs (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)) tid acc pred bud
              (cond
                ((fx= amode 0)
-                (let ((vr (run-rq-vc snap sid tid acc pred xs bud vc)))
-                  (match (vv/vblkresult-val vr)
-                    ((res/Err code) (en/vblk-fwd-err vr code))
-                    ((res/Ok r0)
+                (with-row-query xs (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)) sorts page proj
+                  (let ((vr (qr/qry-exec-vcache snap sid tid acc pred sorts proj page bud vc)))
+                    (with-query r0 vr
                      (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
                        (res/Ok (pr/MvList (vec (pr/MvInt (qr/snapid-handle-id sid)) (pr/MvInt (qr/snapid-lsn sid))
                                                (sc/dbrows-to-mv (qr/qryresult-rows r0)) (pr/MvBool (qr/qryresult-has-more r0))
@@ -712,19 +683,6 @@
                                        (vec (vec-ref xs 2))))))))
       (_ (sc/mv-ok-resp env))))
 
-  ;; Execute amode=0 (row) query spec threading VerifiedCache and encoding ADMR directly.
-  (def- exec-query-rows-direct-vc ((snap en/DbSnap) (sid qr/SnapId) (xs (vec pr/Mv)) (vc vv/VerifiedCache))
-      -> (vv/VblkResult (res/Result str i64))
-    (let ((qp (dec-qprefix xs)))
-      (if (null qp)
-        (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))
-        (let ((vr (run-rq-vc snap sid (car (car qp)) (cdr (car qp)) (car (cdr qp)) xs (cdr (cdr qp)) vc)))
-          (match (vv/vblkresult-val vr)
-            ((res/Err code) (en/vblk-fwd-err vr code))
-            ((res/Ok r0)
-             (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
-                                 (res/Ok (sc/encode-query-rows-ok-resp sid r0)))))))))
-
   ;; OP-QUERY body: query spec list. Threads VerifiedCache and enforces degraded quarantine on target table.
   (def (handle-query r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
     (let ((eng (ss/corestate-eng st)))
@@ -740,10 +698,13 @@
                       (vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
                   (if (and (fx>= (vec-len xs) 8) (fx<= (vec-len xs) 10)
                            (let ((am (sc/mv-as-int (vec-ref xs 7)))) (and (not (null am)) (fx= am 0))))
-                    (let* ((vr (exec-query-rows-direct-vc (en/engine-pub-snap eng) sid xs vc))
-                           (st1 (ss/core-commit-vr st vr)))
-                      (with-status resp st1 (vv/vblkresult-val vr)
-                        (ss/core-make-out st1 resp nil)))
+                    (with-query-prefix xs (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)) qtid acc pred bud
+                      (with-row-query xs (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)) sorts page proj
+                        (let* ((vr (qr/qry-exec-vcache (en/engine-pub-snap eng) sid qtid acc pred sorts proj page bud vc))
+                               (st1 (ss/core-commit-vr st vr)))
+                          (match (vv/vblkresult-val vr)
+                            ((res/Err e) (ss/core-fail-code st1 (sc/status-from-qry e)))
+                            ((res/Ok rows) (ss/core-make-out st1 (sc/encode-query-rows-ok-resp sid rows) nil))))))
                     (let* ((vr (exec-query-spec-vc (en/engine-pub-snap eng) sid xs vc))
                            (st1 (ss/core-commit-vr st vr)))
                       (with-status mv st1 (vv/vblkresult-val vr)
@@ -1364,9 +1325,9 @@
   (def- fast-step-local-write ((st0 LocalState) (raw str) (budget i64)) -> (? LocalStepOut)
     (let ((eng (ss/corestate-eng st0)))
       (cond
-        ((or (not (fx= (ss/corestate-phase st0) (ss/PHASE-READY))) (null eng)
-             (ss/r2extstate-ckpt-active (ss/corestate-r2 st0))
-             (fx< (len raw) 36) (not (fx= (bytes-u32-at raw 12) (pr/OP-WRITE))))
+        ((or (fx< (len raw) 36) (not (fx= (bytes-u32-at raw 12) (pr/OP-WRITE)))
+             (not (fx= (ss/corestate-phase st0) (ss/PHASE-READY))) (null eng)
+             (ss/r2extstate-ckpt-active (ss/corestate-r2 st0)))
          nil)
         ((ss/core-state-quarantined-p st0)
          (ss/core-fail-code (ss/core-state-clear-step-meta st0) (sc/STATUS-CORRUPT)))
