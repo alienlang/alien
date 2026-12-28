@@ -2,8 +2,8 @@
 ;;; tests/multi_target/win64_parity/win64_parity_harness_self_test.aln -- the shared Win64 parity harness does what it says
 ;;; Checks tests/multi_target/win64_parity_harness.aln: that its object, program and output checks accept good input and reject
 ;;; damaged copies, that it finds tools and refuses unusable variables, and that it leaves no process and no file behind when a
-;;; suite ends, fails, or is stopped by a signal. Small scripts stand in for Wine, its server and the linker, so all of this runs
-;;; on every host. With a linker and Wine, real programs are linked, run, compared and cancelled too.
+;;; suite ends, fails, or is stopped by a signal, also when the suite starts its commands itself. Small scripts stand in for Wine, its
+;;; server and the linker, so all of this runs on every host. With a linker and Wine, real programs are linked, run, compared and cancelled too.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_parity_harness_self_test.aln [--no-skip]
 ;;; Without Wine or a linker, only the part with real Windows programs is skipped. With --no-skip that is an error, as in every suite
 ;;; of the harness. The suite starts copies of itself with `--child <mode>`, see `child`.
@@ -195,9 +195,10 @@
 ;; - leave: commands leave processes behind, see `check-leave`. Then as hold, if there is an exe.
 ;; - boom, zero, skip, strict, fail, pass: raise an error, or return these counts, with --no-skip for strict.
 ;; - altered, batch: compare outputs that a runner has damaged, see `check-altered` and `check-batch`.
-;; - usage: bad arguments. lacks: print what a suite does without Wine.
+;; - usage: bad arguments. lacks: print what a suite does without Wine. guard-<what>: see `guard-child`.
 (def- child ((mode str) (exe str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (cond
+    ((s/starts-with mode "guard-") (guard-child mode exe))
     ((equal mode "lacks")
      (progn (print (cat "refuse=" (str (h/refuse "x" nil "" (h/make-tools "" "" (list "ld") nil "wine" "") (h/strict? nil))) " flag=" (str (h/strict? (list "--no-skip"))))) 0))
     (t
@@ -222,6 +223,85 @@
              ((equal mode "boom") (error "boom"))
              ((equal mode "zero") (list 0 0 0))
              (t (cond ((member mode (list "skip" "strict")) (list 1 0 1)) ((equal mode "fail") (list 1 1 0)) (t (list 1 0 0)))))))))))
+
+;; A command for sh/run-parallel with 40 seconds.
+(def- job ((name str) (cmd (list str))) -> any (vec name cmd nil nil 40))
+
+;; Print what commands of a guarded suite see that start at once below a shell, `timeout` and `env-i`: the mark, TMPDIR, the Wine
+;; prefix and their input. Then print whether the suite has a session of its own and which of SIGINT (2) and SIGQUIT (4) it ignores, and with
+;; `nest` start this program again, which must become a suite of its own inside, and print the list of sessions. The exit code is 7, or 0 with `pass`.
+(def- guard-probe ((g h/Guard) (nest str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((show (list "/bin/sh" "-c" "echo \"$0 $ALIEN_PARITY_MARK|$TMPDIR|$WINEPREFIX|$(wc -c)\""))
+         (rs (sh/run-parallel 3 (list (job "sh" (append show (list "sh"))) (job "timeout" (append (list "timeout" "20") show (list "timeout"))) (job "env" (h/env-i g (list (cons "TMPDIR" "none") (cons "WINEPREFIX" nil)) (append show (list "env")))))))
+         (text (lambda ((r any)) -> str (cat (at r 2) (at r 3)))))
+    (print (cat "dir=" (h/guard-dir g) "\nprefix=" (h/guard-prefix g) "\nmark=" (h/guard-mark g) "\n" (text (nth 0 rs)) (text (nth 1 rs)) (text (nth 2 rs))))
+    (print (at (sh/exec-cmd (list "/bin/sh" "-c" "s=$(sed 's/.*) //' \"/proc/$PPID/stat\"); set -- $PPID $s; [ $1 = $5 ] && echo 'own session'; ls -d \"$TMPDIR\" \"$WINEPREFIX\"; echo \"ignores $((0x$(sed -n 's/^SigIgn:[^0-9a-f]*//p' \"/proc/$PPID/status\") & 6))\"") "") 1))
+    (if (not (equal nest "nest")) nil (print (at (sh/exec-cmd (list "/bin/sh" "-c" "/proc/$PPID/exe --child guard-probe; cat \"${ALIEN_PARITY_MARK#*:}\"") "") 1)))
+    (if (equal nest "pass") 0 7)))
+
+;; Commands that a guarded suite starts at once and leaves behind. Each writes its number to bin/left in the site. The first has no
+;; mark, but the session of the suite. The second has a session of its own, but the mark. The third has both. The first and the third are `sleep`
+;; and ignore SIGTERM. The fourth, below `timeout`, notes SIGTERM and ends. The last is a server that only notes it.
+(def- leavers ((g h/Guard)) -> (list any)
+  (let ((note "echo $$ >>bin/left; exec sleep 600") (behind (lambda ((cmd (list str))) -> any (job (string-join cmd " ") (append (list "/bin/sh" "-c" "\"$@\" >/dev/null 2>&1 &" "sh") cmd)))))
+    (list (behind (list "env" "-i" "/bin/sh" "-c" (cat "trap '' TERM; " note))) (behind (h/env-i g nil (list "setsid" "/bin/sh" "-c" note))) (behind (list "setsid" "/bin/sh" "-c" (cat "trap '' TERM; " note)))
+      (behind (list "timeout" "600" "/bin/sh" "-c" "trap 'echo TERM >>bin/log; exit' TERM; echo $$ >>bin/left; while :; do sleep 0.1; done")) (behind (list "setsid" "bin/stay-although-asked" "serve")))))
+
+;; Start exe twice below Wine and leave it behind, first with `env-i`. So the server gets only what that hands on.
+(def- wine-leavers ((g h/Guard) (runner str) (exe str)) -> (list any)
+  (let ((vars (list (cons "WINEPREFIX" (h/guard-prefix g)) (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=") (cons "PATH" "/usr/bin:/bin")))
+        (behind (lambda ((n str) (cmd (list str))) -> any (job n (append (list "/bin/sh" "-c" "n=$1; shift; \"$@\" >\"$TMPDIR/$n.out\" 2>/dev/null & until grep -qs started \"$TMPDIR/$n.out\"; do sleep 0.1; done; echo $! >>bin/left" "sh" n) cmd)))))
+    (list (behind "one" (h/env-i g vars (list runner exe))) (behind "two" (list "timeout" "90" "env" "WINEDEBUG=-all" runner exe)))))
+
+;; A suite below `guarded-main`. `guard-probe` is above. The others leave processes behind, of exe below Wine if there is one. When all
+;; of them run, they make the file `ready` in the scratch directory. Then `guard-leave` returns 0, `guard-boom` raises an error, and
+;; `guard-hold` and `guard-late` wait. `guard-late` has only a few seconds. `guard-nest` is a suite whose only command is another one, `guard-hold`
+;; with a prefix of its own and a server that takes three seconds to stop. `guard-twice` runs two suites, one after the other, and prints a line
+;; after each. See `guard-text`, `guard-over` and `guard-wrong` for the others.
+(def- guard-child ((mode str) (exe str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tools (h/find-tools)) (server (h/own-server tools)))
+    (cond ((equal mode "guard-text") (guard-shell server (guard-text) exe))
+      ((equal mode "guard-over") (guard-shell server (guard-over) ""))
+      ((equal mode "guard-twice") (progn (guard-shell server "echo ONE; echo one >&2" "") (print "BETWEEN") (guard-shell server "echo TWO; echo two >&2" "") (print "END") 7))
+      ((equal mode "guard-wrong") (guard-wrong (list "" "a/b" "../a" "a..b" "a\nb" "a b") 0))
+      (t (guard-main mode exe tools server)))))
+
+;; Exit code of a suite that is this shell program with one argument.
+(def- guard-shell ((server str) (script str) (arg str)) -> i64 (!io !fs-ro !exec !try)
+  (h/guarded "win64_guard_child" 90 server (lambda ((g h/Guard)) -> (list str) (list "/bin/sh" "-c" script "sh" arg))))
+
+;; Shell program of the suite `guard-over`. It starts two daemons with nothing that leads to the suite, each in a session whose first process
+;; is gone, writes their numbers to bin/apart, and adds the sessions to the list as those of two suites inside it. Only the first of these is over.
+(def- guard-over () -> str
+  (cat "c=${ALIEN_PARITY_MARK%%:*}-00 list=${ALIEN_PARITY_MARK#*:}; : >bin/apart; for over in ' over' ''; do\n"
+       "  env -i setsid /bin/sh -c 'sleep 600 >/dev/null 2>&1 & echo $$ $!' >\"$TMPDIR/n\"; read -r session q <\"$TMPDIR/n\"; echo $q >>bin/apart\n"
+       "  echo \"$c $session 1\" >>\"$list\"; [ -z \"$over\" ] || echo \"$c $session 1$over\" >>\"$list\"; done; exit 7\n"))
+
+;; Shell program of the suite `guard-text`, which writes to its own output and errors in turn, at last without a line end. It leaves a
+;; process that has both open, ignores SIGTERM and has a session of its own, and one without the mark in its session. For a socket it also leaves a
+;; daemon that has both open and nothing that leads to the suite. Then it gives 7, or waits when a signal must end it.
+(def- guard-text () -> str
+  (cat "echo out1; echo err1 >&2; echo out2; printf err2 >&2; setsid /bin/sh -c 'trap \"\" TERM; echo $$ >>bin/left; exec sleep 600' &\n"
+       "env -i sleep 600 >/dev/null 2>&1 & echo $! >>bin/left; until [ $(wc -l <bin/left) -ge 2 ]; do sleep 0.1; done\n"
+       "case $1 in *socket*) env -i setsid /bin/sh -c 'echo $$ >bin/apart; exec sleep 60' & until [ -s bin/apart ]; do sleep 0.1; done ;; esac\n"
+       "case $1 in end | shut | blind | closed | socket | sockets) exit 7 ;; esac; : >\"$TMPDIR/ready\"; exec sleep 80\n"))
+
+;; Number of these names, and of a server that is no program, with which `guarded` gives 1. It must not run the command.
+(def- guard-wrong ((names (list str)) (n i64)) -> i64 (!io !fs-ro !exec !try)
+  (let ((rc (h/guarded (if (null names) "good.name_1-A" (car names)) 20 (if (null names) "./file" "") (lambda ((g h/Guard)) -> (list str) (list "echo" "ran")))))
+    (if (null names) (fx+ n rc) (guard-wrong (cdr names) (fx+ n rc)))))
+
+;; The modes of `guard-child` that use `guarded-main`.
+(def- guard-main ((mode str) (exe str) (tools h/Tools) (server str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/guarded-main "win64_guard_child" (if (equal mode "guard-late") 8 90) server
+    (lambda ((g h/Guard)) -> i64
+      (cond ((equal mode "guard-probe") (guard-probe g exe))
+        ((equal mode "guard-nest") (at (sh/exec-cmd (list "/usr/bin/env" "-u" "WINEPREFIX" "WINESERVER=bin/slowly" "./self" "--child" "guard-hold") "") 0))
+        (t
+        (let ((wait (if (equal exe "") "until [ $(wc -l <bin/left) -ge 5 ]; do sleep 0.1; done; " "")))
+          (if (equal exe "") (sh/run-parallel 5 (leavers g)) (sh/run-parallel 1 (wine-leavers g (h/tools-runner tools) exe)))
+          (sh/exec-cmd (list "/bin/sh" "-c" (cat wait ": >\"$TMPDIR/ready\"; " (if (member mode (list "guard-hold" "guard-late")) "exec sleep 80" ":"))) "")
+          (if (equal mode "guard-boom") (error "boom") 0)))))))
 
 ;; Run a command that starts `sleep` with an empty environment below the command `before`, adds its number to the file `list` in the site, and
 ;; then does `then`; returns its exit code.
@@ -327,15 +407,22 @@
 ;; Scripts and files that stand in for Windows tools, below the site. `wine` stays. `server` logs what it is asked and gives the
 ;; two exit codes in its name for -k and -w. `link` and `lld-link` copy a small program and write their arguments, as `alien`
 ;; does. `plain` has the commands of PATH without Wine and a linker. `linux` runs the Linux build beside the program. `solo` holds a runner without a server, and `slow` a `mktemp` that
-;; says that it runs and takes two seconds. `helper` leaves a process of its own behind.
+;; says that it runs and takes two seconds. `helper` leaves a process of its own behind. `self` is this program: the
+;; script cache may replace the file from which it was started. `stay-although-asked` is a server that notes -k, -w and
+;; SIGTERM in bin/log but goes on; -w fails while it runs. `slowly` takes three seconds for -k. `order` has an `rm` that first notes there what it removes of a guarded
+;; suite, and each process that outlives it: one that bin/left names or that has the directory in its environment. Its `sleep` starts one more process
+;; with the mark if there is a file bin/late and the supervisor, which ignores SIGTERM only then, waits between two looks. Its `sort` adds the
+;; number in the file bin/foreign, once, as if a process that a look had found were gone and its number given to that one. `sockets` runs a command
+;; whose output, and for 2 also its errors, are a Unix socket. What comes there it writes to its own output, and at the end it makes a file.
 (def- make-site ((env h/Env)) -> i64 (!fs !fs-ro !exec !try)
   (progn
     (sh/mkdir-p (cat (site env) "/tmp"))
     (sh/mkdir-p (cat (site env) "/line\nfeed"))
+    (sh/mkdir-p (cat (site env) "/feed\n"))
     (write-file (cat (h/env-dir env) "/tiny.exe") (importing "KERNEL32.dll"))
     (at (sh/exec-cmd (list "/bin/sh" "-c"
-                       (cat "cd \"$1\" || exit 1; mkdir bin solo slow libs sdk empty part build fix plain\n"
-                            "IFS=:; for d in $PATH; do ln -s \"$d\"/* plain; done 2>/dev/null; unset IFS; rm -f plain/wine plain/wine64 plain/lld-link plain/x86_64-w64-mingw32-gcc\n"
+                       (cat "cd \"$1\" || exit 1; cp \"/proc/$PPID/exe\" self; mkdir bin solo slow libs sdk empty part build fix plain\n"
+                            "IFS=:; for d in $PATH; do ln -s \"$d\"/* plain; done 2>/dev/null; unset IFS; rm -f plain/wine plain/wine64 plain/wineserver plain/lld-link plain/x86_64-w64-mingw32-gcc\n"
                             "for n in kernel32 ws2_32 bcrypt synchronization; do : >libs/lib$n.a; : >sdk/$n.lib; done; : >part/libkernel32.a; : >file\n"
                             "for kw in 0-0 1-0 124-0 0-1 2-0 0-124; do printf '#!/bin/sh\\necho \"$1 $WINEPREFIX\" >>\"${0%%/*}/log\"\\n[ \"$1\" = -k ] && exit %s\\nexit %s\\n' ${kw%-*} ${kw#*-} >bin/server$kw; done\n"
                             "cp bin/server0-0 bin/wineserver\n"
@@ -347,7 +434,20 @@
                             "printf '#!/bin/sh\\nsetsid /bin/sh -c \"sleep 600; :\" >/dev/null 2>&1 & echo $! >\"${0%%/*}/helper.pid\"\\n' >bin/helper\n"
                             "printf '#!/bin/sh\\ncase $1 in\\n  long) echo first; head -c 9000 /dev/zero | tr \"\\\\0\" x; echo last >&2; exit 3 ;;\\n  1*) echo late; exit $1 ;;\\n  warn) echo careful >&2 ;;\\nesac\\necho \"$1,$2,$#\"\\necho complete\\n' >bin/talk\n"
                             "printf '#!/bin/sh\\nPATH=${PATH#*:}\\ncase $* in *win64_child*) : >\"${0%%/*}/../bin/gap\"; sleep 2 ;; esac\\nexec mktemp \"$@\"\\n' >slow/mktemp\n"
-                            "chmod 700 bin/* solo/* slow/* build/alien")
+                            "mkdir order; nl=$(printf '\\nx'); nl=${nl%x}; ln -s \"line${nl}feed\" feed-link; ln -s \"feed$nl\" tail-link; ln -s tmp \"odd${nl}link\"\n"
+                            "cat >bin/stay-although-asked <<'EOF'\n#!/bin/sh\ncd \"${0%/*}\" || exit 3; runs() { grep -qsE '[)] [^ZXx] [^)]*$' \"/proc/$1/stat\"; }\ncase $1 in serve) trap 'echo TERM stay >>log' TERM; echo $$ >stay.pid; echo $$ >>left; while :; do sleep 1; done ;; esac\n"
+                            "echo \"$1 $WINEPREFIX\" >>log; [ \"$1\" = -k ] || ! runs \"$(cat stay.pid)\"\nEOF\n"
+                            "cat >order/rm <<'EOF'\n#!/bin/sh\nPATH=${PATH#*:} bin=${0%/*}/../bin; for p; do :; done\ncase $p in *win64_guard_child*) echo \"rm $p\" >>\"$bin/log\"\n"
+                            "  { while read -r q; do grep -lsE '[)] [^ZXx] [^)]*$' \"/proc/$q/stat\"; done <\"$bin/left\"; grep -lszF \"=${p%-wine}\" /proc/[0-9]*/environ; } | sed 's/^/outlived by /' >>\"$bin/log\" ;; esac\nexec rm \"$@\"\nEOF\n"
+                            "cat >order/sleep <<'EOF'\n#!/bin/sh\nPATH=${PATH#*:} site=${0%/*}/..; if [ \"$1\" = 0.1 ] && [ -e \"$site/bin/late\" ] && [ $((0x$(sed -n 's/^SigIgn:[^0-9a-f]*//p' \"/proc/$PPID/status\") & 0x4000)) -ne 0 ]; then for dir in \"$site\"/guard-*/alien-*[0-9a-f]; do\n"
+                            "  if read -r mark _ <\"$dir/sessions\"; then rm -f \"$site/bin/late\"; cd \"$site\"\n"
+                            "    ALIEN_PARITY_MARK=$mark:$dir/sessions setsid /bin/sh -c 'echo late >>bin/log; echo $$ >>bin/left; exec sleep 600' >/dev/null 2>&1 & until [ -s \"$site/bin/left\" ]; do sleep 0.01; done; fi; done 2>/dev/null; fi\nexec sleep \"$@\"\nEOF\n"
+                            "printf '#!/bin/sh\\n[ \"$1\" != -k ] || sleep 3\\n' >bin/slowly\n"
+                            "printf '#!/bin/sh\\nPATH=${PATH#*:} f=${0%%/*}/../bin/foreign\\nif [ -s \"$f\" ]; then { cat; cat \"$f\"; } | sort \"$@\"; mv \"$f\" \"$f.seen\"; else exec sort \"$@\"; fi\\n' >order/sort\n"
+                            "cat >bin/sockets <<'EOF'\n#!/usr/bin/env perl\nmy ($n, $end) = splice @ARGV, 0, 2; socketpair(my $r, my $w, 1, 1, 0) or die; my $p = fork // die;\n"
+                            "if ($p) { close $r; open STDOUT, '>&', $w or die; $n < 2 or open STDERR, '>&', $w or die; exec @ARGV; die }\n"
+                            "close $w; while (sysread $r, my $text, 4096) { syswrite STDOUT, $text } open my $f, '>', $end or die;\nEOF\n"
+                            "chmod 700 bin/* solo/* slow/* order/* build/alien")
                        "sh" (site env)) "") 0)))
 
 ;; Variables that select the stand-ins by relative paths, with this server.
@@ -408,7 +508,7 @@
 (def- check-hosted ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
   (let* ((vars (list (cons "ALIEN_NO_SKIP" "1") (cons "CI" "true") (cons "PATH" (cat (site env) "/plain")))) (line "[SKIP] linking and running Windows programs: ")
          (st1 (check-copy st env "Linux checks alone are a skip without a linker" (cons (cons "WIN64_RUN" "bin/wine") vars) (list "--child" "pass") 0 (list (cat line "WIN64_LINK or lld-link not found") "PASS=1 FAIL=0 SKIP=1" "PASSED-WITH-SKIPS")))
-         (st2 (check-copy st1 env "Linux checks alone are a skip without Wine" (cons (cons "WIN64_LINK" "bin/link") vars) (list "--child" "pass") 0 (list (cat line "wine not found") "PASS=1 FAIL=0 SKIP=1" "PASSED-WITH-SKIPS"))))
+         (st2 (check-copy st1 env "Linux checks alone are a skip without Wine" (cons (cons "WIN64_LINK" "bin/link") vars) (list "--child" "pass") 0 (list "[SKIP] running under Wine: wine not found" "PASS=1 FAIL=0 SKIP=1" "PASSED-WITH-SKIPS"))))
     (check-copy st2 env "a missing tool is named beside another skip, which is not counted twice" vars (list "--child" "skip") 0
       (list "[NOTE] no Windows program ran: WIN64_LINK or lld-link not found" "PASS=1 FAIL=0 SKIP=1" "PASSED-WITH-SKIPS"))))
 
@@ -522,7 +622,7 @@
 ;; Check that a suite refuses to start when alien-run is gone, but not when a script has started it as a compiled program. This
 ;; program is such a suite: `env` hides the variable from its parent in the first case.
 (def- check-parents ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
-  (let* ((cmd (list (str (sys-readlink "/proc/self/exe")) "--child" "pass")) (script "/gone/wrapper.aln"))
+  (let* ((cmd (list (cat (site env) "/self") "--child" "pass")) (script "/gone/wrapper.aln"))
     (check-command (check-command st env "a suite whose alien-run is gone does not start" nil (append (list "env" (cat "ALIEN_SCRIPT_PATH=" script)) cmd) 1 (list "alien-run ended before the suite started"))
       env "a compiled suite that a script starts runs" (list (cons "ALIEN_SCRIPT_PATH" script)) cmd 0 (list "PASS="))))
 
@@ -553,6 +653,163 @@
          (st5 (tally3-check st4 "a suite without its supervisor stops its Wine server itself" (and gone (s/contains (sh/read-file-or log "") "-w ") (s/contains (sh/read-file-or log "") "-k ")))))
     (check-cancel (check-cancel st5 env "the supervisor while compiling" "supervisor" "running" vars nil (list "compile"))
       env "the supervisor keeps the prefix of a server that stays" "supervisor" "running" (stand-ins "server0-1") nil (list "hold" "x.exe"))))
+
+;; ---- Supervisor of a suite that starts its commands itself ----
+
+;; Shell program with the arguments: site, name of a new directory in it for TMPDIR, signal, exit code that the copy must give, and the
+;; command of the copy. It sends the signal when everything runs that the copy leaves behind: to the copy, for `group-<signal>` to its
+;; process group, for `guard-<signal>` to its supervisor, and for `none` not at all. More signals after a comma follow for the supervisor
+;; when it has begun to end the suite, and must change nothing. Then no process and no file may be left. It prints
+;; bin/log with DIR for the scratch directory. When a real Wine server must be stopped, that must run when the signal comes.
+(def- guard-end-script () -> str
+  (cat "cd \"$1\" && mkdir -- \"$2\" || exit 1; tmp=$(pwd -P)/$2 sig=$3 want=$4; export TMPDIR=\"./$2\"; shift 4; : >bin/left; : >bin/log; rm -f bin/stay.pid\n"
+       "left() { while read -r q; do grep -lsE '[)] [^ZXx] [^)]*$' \"/proc/$q/stat\"; done <bin/left; grep -lszF \"=$tmp/alien-\" /proc/[0-9]*/environ; grep -lsz \"$tmp/[a]lien-\" /proc/[0-9]*/cmdline; ls -A \"$tmp\"; }\n"
+       "server() { [ -e bin/stay.pid ] || for q in $(grep -lszF \"WINEPREFIX=$tmp/alien-\" /proc/[0-9]*/environ); do grep -qsx wineserver \"${q%environ}comm\" && return; done; }\n"
+       "\"$@\" & p=$!; if [ $sig != none ]; then\n"
+       "  until [ -n \"$(ls -d \"$tmp\"/alien-*/ready \"$tmp\"/alien-*/alien-*/ready 2>/dev/null)\" ]; do kill -0 $p 2>/dev/null || { echo 'ended too early'; exit 1; }; sleep 0.02; done; server || { echo 'no Wine server'; kill $p; exit 1; }\n"
+       "  case $sig in guard-*) read -r q _ <\"$(echo \"$tmp\"/alien-*/supervisor)\"; all=${sig#guard-}; kill -s ${all%%,*} \"$q\"\n"
+       "    case $all in *,*) until [ -s bin/log ]; do sleep 0.02; done; for s in $(echo \"${all#*,}\" | tr , ' '); do kill -s $s \"$q\"; done ;; esac ;; group-*) kill -s ${sig#group-} -- \"-$p\" ;; *) kill -s $sig $p ;; esac; fi\n"
+       "wait $p; rc=$?; [ $rc -eq $want ] || { echo \"rc=$rc after $sig\"; exit 1; }\n"
+       "n=0; while [ -n \"$(left)\" ]; do [ $n -lt 150 ] || { echo \"left: $(left)\"; exit 1; }; sleep 0.2; n=$((n+1)); done\n"
+       "[ ! -e bin/foreign.seen ] || { q=$(cat bin/foreign.seen); rm bin/foreign.seen; grep -qsE '[)] [^ZXx] [^)]*$' \"/proc/$q/stat\" && kill -s KILL \"$q\" || { echo 'the later process is gone'; exit 1; }; }\n"
+       "echo log:; sed \"s|$tmp/alien-win64_guard_child[.][0-9a-f]\\{32\\}|DIR|\" bin/log\n"))
+
+;; Check guard-end-script for a copy with these arguments below the command `before`, and that its steps come in this order. Of a suite inside another,
+;; both supervisors note steps at once, so for "" only no process may outlive the files.
+(def- check-guard-end ((st (list i64)) (env h/Env) (name str) (sig str) (rc i64) (vars h/Vars) (before (list str)) (args (list str)) (steps str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((tmp (cat "guard-" (s/replace-all name " " "-"))) (path (cons "PATH" (cat (site env) "/order:" (sh/getenv-or "PATH" "/usr/bin:/bin"))))
+         (r (h/run-file env (child-vars env (cons path vars)) 120 (cat (h/env-dir env) "/" tmp) (append (list "/bin/sh" "-c" (guard-end-script) "sh" (site env) tmp sig (str rc)) before (copy (cons "--child" args)))))
+         (out (at r 1)) (i (s/index-of out "log:\n")) (ok (and (fx= (at r 0) 0) (fx>= i 0) (if (equal steps "") (and (s/contains out "\nrm DIR\n") (not (s/contains out "outlived"))) (equal (sub out (fx+ i 5) (len out)) steps)))))
+    (if ok nil (print (cat "    rc=" (str (at r 0)) " " out (at r 2))))
+    (tally3-check st (cat "guarded: " name) ok)))
+
+;; Check that a guarded suite makes nothing below a TMPDIR with a line feed, whether that is in its name, in what a link leads to, also as
+;; its last byte, or only in the name of a link.
+(def- check-guard-feeds ((st (list i64)) (env h/Env) (tmps (list str))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null tmps) st
+    (let* ((r (run-copy env (stand-ins "stay-although-asked") (car tmps) (copy (list "--child" "guard-probe")))) (dirs (list "/line\nfeed" "/feed\n" "/tmp")) (path (car tmps))
+           (left (append (sys-readdir (cat (site env) (nth 0 dirs))) (sys-readdir (cat (site env) (nth 1 dirs))) (sys-readdir (cat (site env) (nth 2 dirs)))))
+           (ok (and (fx= (at r 0) 1) (equal (at r 1) "") (equal (at r 2) "[FAIL] win64_guard_child: TMPDIR names a path with a line feed\n") (null left))))
+      (if ok nil (print (cat "    rc=" (str (at r 0)) " left " (str left) " " (at r 1) (at r 2))))
+      (check-guard-feeds (tally3-check st (cat "guarded: no directory is made for TMPDIR=" (s/replace-all path "\n" "\\n")) ok) env (cdr tmps)))))
+
+;; Check what else `guarded` refuses before it makes anything: a missing TMPDIR, a suite whose alien-run is gone, bad names, and a bad server.
+(def- check-guard-wrong ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((vars (stand-ins "server0-0")) (exe (cat (site env) "/self")) (gone (run-copy env vars "./gone" (copy (list "--child" "guard-probe"))))
+         (orphan (run-copy env vars "./tmp" (list "/usr/bin/env" "ALIEN_SCRIPT_PATH=/gone/wrapper.aln" exe "--child" "guard-probe"))) (wrong (run-copy env vars "./tmp" (copy (list "--child" "guard-wrong"))))
+         (ok (lambda ((r h/Run) (rc i64) (err str)) -> bool (let ((good (and (fx= (at r 0) rc) (equal (at r 1) "") (equal (at r 2) err)))) (if good nil (print (cat "    rc=" (str (at r 0)) " " (at r 1) (at r 2)))) good)))
+         (st1 (tally3-check st "guarded: a missing TMPDIR is an error" (ok gone 1 "[FAIL] win64_guard_child: TMPDIR names ./gone, which is not a directory\n")))
+         (st2 (tally3-check st1 "guarded: a suite whose alien-run is gone does not start" (ok orphan 1 "[FAIL] win64_guard_child: alien-run ended before the suite started\n"))))
+    (tally3-check st2 "guarded: a name that is no file name and a server that is no program are errors"
+      (and (ok wrong 7 (cat (s/repeat "[FAIL] guarded: the name of a suite has only letters, digits, `_`, `-` and single `.`\n" 6) "[FAIL] good.name_1-A: ./file is not a program\n")) (null (sys-readdir (cat (site env) "/tmp")))))))
+
+;; Text of a line that begins with key, up to its end, or "".
+(def- line-of ((text str) (key str)) -> str
+  (let ((i (s/index-of (cat "\n" text) (cat "\n" key)))) (if (fx< i 0) "" (car (s/split-lines (sub text (fx+ i (len key)) (len text)))))))
+
+;; True when the bytes of text from i on are hex digits in lower case.
+(def- all-hex? ((text str) (i i64)) -> bool (or (fx>= i (len text)) (and (s/contains "0123456789abcdef" (bytes-byte (byte text i))) (all-hex? text (fx+ i 1)))))
+
+;; Check what a guarded suite and its commands see, and its exit code. A second suite inside has a directory and a mark of its own.
+(def- check-guard-view ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((r (run-copy env (stand-ins "stay-although-asked") "./tmp" (copy (list "--child" "guard-probe" "nest")))) (out (at r 1)) (dir (line-of out "dir=")) (mark (line-of out "mark=")) (base (cat (site env) "/tmp/alien-win64_guard_child."))
+         (inner (let ((i (s/last-index-of out "dir="))) (if (fx< i 0) "" (sub out i (len out))))) (digits (if (fx< (len mark) 32) "" (sub mark 0 32)))
+         (seen (list (cat "prefix=" dir "-wine\n") (cat "sh " mark "|" dir "|" dir "-wine|0\n") (cat "timeout " mark "|" dir "|" dir "-wine|0\n") (cat "env " mark "|none||0\n") (cat "own session\n" dir "\n" dir "-wine\n")))
+         (ok (and (fx= (at r 0) 7) (all-hex? digits 0) (equal dir (cat base digits)) (equal mark (cat digits ":" dir "/sessions")) (all-substr-p out seen) (fx= (count-substr out "ignores 0\n") 2) (not (s/contains out "ignores 2")) (null (sys-readdir (cat (site env) "/tmp")))))
+         (in-dir (line-of inner "dir=")) (in-base (cat dir "/alien-win64_guard_child.")) (in-digits (if (s/starts-with in-dir in-base) (sub in-dir (len in-base) (len in-dir)) ""))
+         (ok2 (and (fx= (len in-digits) 32) (not (equal in-digits digits)) (equal (line-of inner "mark=") (cat digits "-" in-digits ":" dir "/sessions"))))
+         (noted (line-of out (cat digits "-" in-digits " "))) (over (cat digits "-" in-digits " " noted " over\n"))
+         (ended (run-copy env (stand-ins "server0-0") "./tmp" (copy (list "--child" "guard-over"))))
+         (daemons (at (sh/exec-cmd (list "/bin/sh" "-c" "for q in $(cat \"$1/bin/apart\"); do grep -qsE '[)] [^ZXx] [^)]*$' \"/proc/$q/stat\" && kill -s KILL \"$q\" && echo runs || echo gone; done" "sh" (site env)) "") 1))
+         (lone (run-copy env (list (cons "WIN64_RUN" "solo/wine") (cons "WIN64_LINK" "bin/link") (cons "PATH" (cat (site env) "/plain"))) "./tmp" (copy (list "--child" "guard-probe")))) (alone (line-of (at lone 1) "dir="))
+         (given (run-copy env (cons (cons "WINEPREFIX" "./given") (stand-ins "stay-although-asked")) "./tmp" (copy (list "--child" "guard-probe")))))
+    (if (and ok ok2) nil (print (cat "    rc=" (str (at r 0)) " " out (at r 2))))
+    (tally3-check (tally3-check (tally3-check (tally3-check (tally3-check (tally3-check st "guarded: a suite inside another notes that its session is over" (and (not (equal noted "")) (s/contains out over)))
+                                                              "guarded: a daemon that got the number of a session that is over is spared" (and (fx= (at ended 0) 7) (equal daemons "runs\ngone\n"))) "guarded: a runner without a server gets a private prefix too" (and (fx= (at lone 0) 7) (all-substr-p (at lone 1) (list (cat "prefix=" alone "-wine\n") (cat "|" alone "-wine|0\n")))))
+                                  "guarded: commands below a shell, timeout and env-i get the mark, the suite its own session, and its exit code counts" ok)
+                    "guarded: a suite inside another is a suite of its own with both marks" ok2)
+      "guarded: a given prefix is not ours" (and (fx= (at given 0) 7) (all-substr-p (at given 1) (list "\nprefix=\n" "|./given|0\n"))))))
+
+;; A server that says it cannot stop, although nothing runs any more, may still use its prefix. That stays then, and a suite that passed fails.
+(def- check-guard-keeps ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (cat (site env) "/guard-keeps")) (made (sh/mkdir-p tmp)) (r (run-copy env (stand-ins "server0-1") "./guard-keeps" (copy (list "--child" "guard-probe" "pass")))) (left (sys-readdir tmp)) (dir (line-of (at r 1) "dir=")))
+    (tally3-check st "guarded: the prefix of a server that stays is kept and named" (and made (fx= (at r 0) 1) (equal (len left) 1) (sh/dir-p (cat dir "-wine")) (s/contains (at r 2) (cat "[FAIL] kept Wine prefix " dir "-wine: wineserver -w rc=1\n"))))))
+
+;; Shell program with the arguments: site, name of a new directory in it for TMPDIR, `end` or what to do when the suite runs, the exit code that it must give, and the
+;; command of a suite with `guard-text` or `guard-twice`. It prints what is in the file for errors, then in that to which the suite, and after it this program, wrote.
+;; - end, twice: the suite ends. Its output and its errors go to two files. For `shut` nobody may open them again, for `blind` nobody may
+;;   read them, as root still can. For `closed` there is no output. For `one` both are one file.
+;; - socket, sockets: the output goes to a Unix socket, or both, and from there to the file. The daemon that has them open may not delay the end.
+;; - KILL: its supervisor is killed. TERM: the command gets SIGTERM. Both write to one file. Although a process has that open, the suite ends soon.
+;;   With a socket, its text follows the errors, or stays in the file <directory>-out, which this prints.
+;; - missing, empty, damaged: the same as KILL after the files `body` and `sessions` were changed. The process without the mark still runs then, and the directory stays.
+(def- guard-file-script () -> str
+  (cat "cd \"$1\" && mkdir -- \"$2\" || exit 1; tmp=$(pwd -P)/$2 how=$3 want=$4; export TMPDIR=\"./$2\"; shift 4; q=0; : >bin/left; : >bin/apart; : >\"$tmp.err\"\n"
+       "live() { while read -r n; do grep -lsE '[)] [^ZXx] [^)]*$' \"/proc/$n/stat\"; done <\"bin/$1\"; }\n"
+       "case $how in sockets*) set -- bin/sockets 2 \"$tmp.end\" \"$@\" ;; socket*) set -- bin/sockets 1 \"$tmp.end\" \"$@\" ;; esac\n"
+       "case $how in KILL | TERM | missing | empty | damaged | *one) same=1 ;; *) same= ;; esac; case $how in shut) mode=000 ;; *blind) mode=200 ;; *) mode=600 ;; esac\n"
+       "stop() { \"$@\" & p=$!; until [ -e \"$(echo \"$tmp\"/alien-*/ready)\" ]; do kill -0 $p || exit 1; sleep 0.02; done; dir=$(echo \"$tmp\"/alien-*/ready); dir=${dir%/ready}; read -r q _ <\"$dir/supervisor\"; t=$(date +%s)\n"
+       "  for f in \"$dir/body\" \"$dir/sessions\"; do case $how in missing) rm \"$f\" ;; empty) : >\"$f\" ;; damaged) sed 's/ .*/ 1/' \"$f\" >\"$tmp.new\"; cat \"$tmp.new\" >\"$f\" ;; esac; done\n"
+       "  case $how in *TERM) kill $p ;; *) kill -s KILL \"$q\" ;; esac; wait $p 2>/dev/null; }\n"
+       "run() { chmod $mode \"$tmp.out\" \"$tmp.err\"; t=$(date +%s); case $how in *KILL | *TERM | missing | empty | damaged) stop \"$@\" ;; closed) \"$@\" >&- ;; *) \"$@\" ;; esac; rc=$?\n"
+       "  case $how in socket*) until [ -e \"$tmp.end\" ]; do sleep 0.02; done ;; esac; t=$(($(date +%s) - t)); case $how in *TERM) ;; *) echo after; [ -n \"$same\" ] || echo after >&2 ;; esac; }\n"
+       "if [ -n \"$same\" ]; then run \"$@\" >\"$tmp.out\" 2>&1; else run \"$@\" >\"$tmp.out\" 2>\"$tmp.err\"; fi; chmod 600 \"$tmp.out\" \"$tmp.err\"; [ $t -lt 25 ] || echo \"it took $t seconds\"\n"
+       "n=0; while [ -e \"/proc/$q/stat\" ] && [ $n -lt 150 ]; do sleep 0.2; n=$((n+1)); done; [ $rc -eq $want ] || echo \"rc=$rc\"; cat \"$tmp.err\"\n"
+       "case $how in socket*) [ -n \"$(live apart)\" ] && kill -s KILL $(cat bin/apart) || echo 'the daemon is gone' ;; esac; [ $how != sockets-TERM ] || { cat \"$tmp\"/alien-*-out && rm \"$tmp\"/alien-*-out; }\n"
+       "case $how in missing | empty | damaged) [ \"$(live left | wc -l)\" -eq 1 ] && kill -s KILL $(live left | sed 's/[^0-9]//g') && [ -e \"$dir/ready\" ] && [ -d \"$dir-wine\" ] || echo 'the directory or its process is gone' ;;\n"
+       "*) [ -z \"$(live left)\" ] || echo \"left: $(live left)\"; ls -A \"$tmp\" | grep -v -- '-wine$' ;; esac; sed \"s|$tmp/alien-win64_guard_child[.][0-9a-f]\\{32\\}|DIR|g\" \"$tmp.out\"\n"))
+
+;; Check guard-file-script for each row, first with alien-run, then for the compiled suite alone: what to do, Wine server, exit code, and what it must print.
+(def- check-guard-files ((st (list i64)) (env h/Env) (run bool) (rows (list (tuple str str i64 str)))) -> (list i64) (!io !fs-ro !exec !try)
+  (cond ((null rows) st)
+    ((and (s/starts-with (at (car rows) 0) "socket") (null (sh/which "perl"))) (check-guard-files (tally3-skip st (cat "guarded: output to a file, " (at (car rows) 0)) "perl") env run (cdr rows)))
+    (t (let* ((row (car rows)) (name (cat (at row 0) (if run " with alien-run" " without alien-run"))) (tmp (cat "file-" (s/replace-all name " " "-")))
+              (args (list "--child" (if (s/starts-with (at row 0) "twice") "guard-twice" "guard-text") (at row 0)))
+              (r (h/run-file env (child-vars env (stand-ins (at row 1))) 90 (cat (h/env-dir env) "/" tmp)
+                   (append (list "/bin/sh" "-c" (guard-file-script) "sh" (site env) tmp (at row 0) (str (at row 2))) (if run (copy args) (cons (cat (site env) "/self") args)))))
+              (ok (equal r (vec 0 (at row 3) ""))))
+         (if ok nil (print (cat "    rc=" (str (at r 0)) " " (at r 1) (at r 2))))
+         (check-guard-files (tally3-check st (cat "guarded: output to a file, " name) ok) env run (cdr rows))))))
+
+;; Rows for check-guard-files, with those for both outputs on a socket and those that damage a file only if all is true. All text is there once
+;; and in its order, also when the supervisor or alien-run was killed, and nothing is added to it.
+(def- guard-file-rows ((all bool)) -> (list (tuple str str i64 str))
+  (let* ((text "out1\nerr1\nout2\nerr2") (apart "err1\nerr2after\nout1\nout2\nafter\n") (over (cat text "[FAIL] win64_guard_child: the supervisor ended before its work was done\n"))
+         (kept (cat over "[FAIL] kept DIR and DIR-wine: its file body is missing or damaged, so a process without the mark may still use it\nafter\n"))
+         (good (lambda ((how str) (want str)) -> (tuple str str i64 str) (vec how "server0-0" 7 want))) (twice "one\ntwo\nafter\nONE\nBETWEEN\nTWO\nEND\nafter\n"))
+    (append (list (good "end" apart) (good "shut" apart) (good "blind" apart) (good "closed" "err1\nerr2after\nafter\n") (good "socket" apart)
+              (good "twice" twice) (good "twice-blind" twice) (good "twice-one" "ONE\none\nBETWEEN\nTWO\ntwo\nEND\nafter\n")
+              (vec "KILL" "server0-0" 1 (cat over "after\n")) (vec "TERM" "server0-1" 143 (cat text "[FAIL] kept Wine prefix DIR-wine: wineserver -w rc=1\n")))
+      (if all (list (good "sockets" (cat "after\n" text "after\n")) (vec "socket-TERM" "server0-0" 143 "err1\nerr2out1\nout2\n") (vec "sockets-TERM" "server0-0" 143 text)
+                (vec "missing" "server0-0" 1 kept) (vec "damaged" "server0-0" 1 kept) (vec "empty" "server0-0" 1 kept)) nil))))
+
+;; Check that the supervisor leaves no file for the output when it ends before its suite starts, because the process that waits has another parent.
+;; Its output is one that it may not open again, so it has made that file.
+(def- check-guard-early ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (h/check-run st "guarded: no file is left when the parent is gone before the suite starts"
+    (h/run-file env nil 30 (cat (h/env-dir env) "/early-run")
+      (list "/bin/sh" "-c" (cat "mkdir -- \"$2\"; { chmod 000 \"$2.out\"; s=$(cat /proc/$$/stat); set -- \"$1\" \"$2\" ${s##*) }; /bin/sh -c \"$1\" sh $$ \"${22}\" 1 20 '' \"0:$2/x/sessions\" \"$2/x\" '' : echo ran 2>\"$2.err\"; rc=$?; } >\"$2.out\"\n"
+                                "[ $rc -eq 143 ] && [ -z \"$(ls -A \"$2\"; cat \"$2.err\")\" ] || { echo \"rc=$rc\"; ls -A \"$2\"; cat \"$2.err\"; exit 1; }") "sh" (h/guard-script) (cat (h/env-dir env) "/early")))))
+
+;; Check that everything of a guarded suite is gone after each way to end, in this order: SIGTERM, the server, SIGKILL for what ignored both,
+;; and only then the files. `rm` in the site sees no process that outlives them. When the supervisor is killed, the suite does its work.
+(def- check-guards ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (equal (h/env-caller env) "") (tally3-skip-reason st "the supervisor of a suite that starts its commands itself" "/proc not found")
+    (let* ((vars (stand-ins "stay-although-asked")) (steps "TERM\n-k DIR-wine\n-w DIR-wine\nTERM stay\n-w DIR-wine\nrm DIR-wine\nrm DIR\n") (now (list "env" "--default-signal=INT"))
+           (go (lambda ((st (list i64)) (name str) (sig str) (rc i64) (before (list str)) (mode str)) -> (list i64) (check-guard-end st env name sig rc vars before (list mode) steps)))
+           (st0 (check-guard-keeps (check-guard-view (check-guard-wrong (check-guard-feeds st env (list "./line\nfeed" "./feed-link" "./tail-link" "./odd\nlink")) env) env) env))
+           (st1 (check-guard-end (check-guard-files (check-guard-files st0 env t (guard-file-rows t)) env nil (guard-file-rows nil)) env "a process that one look misses" "none" 0 (stand-ins "server0-0") (list "/bin/sh" "-c" ": >bin/late; exec \"$@\"" "sh") (list "guard-probe" "pass")
+                  "late\n-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n"))
+           (st1 (check-guard-end st1 env "a later process with the number of one that ended" "none" 0 (stand-ins "server0-0") (list "/bin/sh" "-c" "sleep 600 >/dev/null 2>&1 & echo $! >bin/foreign; exec \"$@\"" "sh") (list "guard-probe" "pass")
+                  "-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n"))
+           (st1 (check-guard-early st1 env))
+           (st2 (go (go (go st1 "a suite that ends" "none" 0 nil "guard-leave") "a suite that raises an error" "none" 1 nil "guard-boom") "a suite whose time is over" "none" 124 nil "guard-late"))
+           (st3 (go (go st2 "SIGTERM for alien-run" "TERM" 143 nil "guard-hold") "SIGINT for alien-run" "INT" 130 now "guard-hold"))
+      (st4 (go (go st3 "SIGKILL for the group" "group-KILL" 137 (list "timeout" "90") "guard-hold") "SIGTERM for the supervisor" "guard-TERM,HUP,INT,QUIT" 143 nil "guard-hold"))
+           (st5 (go (go st4 "SIGHUP for the supervisor" "guard-HUP,INT,QUIT,TERM" 129 nil "guard-hold") "SIGINT for the supervisor of a suite in the background" "guard-INT,QUIT,TERM,HUP" 130 nil "guard-hold"))
+           (st6 (go (go st5 "SIGQUIT for the supervisor of a suite in the background" "guard-QUIT,TERM,HUP,INT" 131 nil "guard-hold") "SIGKILL for the supervisor" "guard-KILL" 1 nil "guard-hold"))
+           (nest (lambda ((st (list i64)) (name str) (sig str) (rc i64)) -> (list i64) (check-guard-end st env name sig rc vars nil (list "guard-nest") ""))))
+      (nest (nest st6 "SIGTERM for the outer of two supervisors" "guard-TERM" 143) "SIGKILL for the outer of two supervisors" "guard-KILL" 1))))
 
 ;; ---- Real programs ----
 
@@ -612,7 +869,14 @@
             (cond ((equal (h/env-caller env) "") st9)
               ((equal (h/tools-server tools) "") (tally3-skip st9 "cancelling while Wine runs" "wineserver"))
               (t (let ((vars (list (cons "WIN64_RUN" (h/tools-runner tools)) (cons "WINESERVER" (h/tools-server tools)) (cons "WIN64_LINK" (cat bin "link")))) (args (list "leave" (h/file-of env (car held) ".exe"))))
-                (check-cancel (check-cancel st9 env "SIGTERM while Wine runs" "TERM" "running" vars nil args) env "the supervisor while Wine runs" "supervisor" "running" vars nil args))))))))))
+                (check-wine-guards (check-cancel (check-cancel st9 env "SIGTERM while Wine runs" "TERM" "running" vars nil args) env "the supervisor while Wine runs" "supervisor" "running" vars nil args)
+                  env vars (h/file-of env (car held) ".exe")))))))))))
+
+;; Check that a guarded suite stops real Wine, whose first program started with `env-i`, when it ends and after signals.
+(def- check-wine-guards ((st (list i64)) (env h/Env) (vars h/Vars) (exe str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let ((go (lambda ((st (list i64)) (name str) (sig str) (rc i64) (before (list str)) (mode str)) -> (list i64) (check-guard-end st env name sig rc vars before (list mode exe) "rm DIR-wine\nrm DIR\n"))))
+    (go (go (go (go st "a suite that leaves Wine behind" "none" 0 nil "guard-leave") "SIGTERM for alien-run while Wine runs" "TERM" 143 nil "guard-hold")
+          "SIGINT for alien-run while Wine runs" "INT" 130 (list "env" "--default-signal=INT") "guard-hold") "SIGKILL for the supervisor while Wine runs" "guard-KILL" 1 nil "guard-hold")))
 
 ;; ---- Suite ----
 
@@ -629,7 +893,7 @@
          (st5 (tally3-check st4 "only CI=true keeps a missing Windows tool a skip under ALIEN_NO_SKIP" (policy-ok (policy-rows))))
          (st6 (tally3-check st5 "more suites beside each other mean fewer compilers in each" (jobs-ok (jobs-rows))))
          (st7 (tally3-check st6 "the stand-ins can be made" (fx= (make-site env) 0))))
-    (check-programs (check-supervisor (check-tools (check-messages (check-commands st7 env) env) env) env) env tools)))
+    (check-programs (check-guards (check-supervisor (check-tools (check-messages (check-commands st7 env) env) env) env) env) env tools)))
 
 ;; Exit code as for every suite of the harness, or that of a copy.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
