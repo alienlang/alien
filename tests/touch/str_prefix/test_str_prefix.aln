@@ -2,8 +2,9 @@
 ;;; tests/touch/str_prefix/test_str_prefix.aln -- str-starts-with? and str-slice-floor on every native engine.
 ;;;
 ;;; str_prefix_cases.aln holds the cases and the reference. This runner builds one app and checks it on the VM and the
-;;; C11 AOT (-O2, trapping UBSan, Valgrind), and on the direct ARM64 AOT under qemu-aarch64. Then it shows that the
-;;; checks can fail: an app with exchanged arguments on each engine, and faults in am_vm.c.
+;;; C11 AOT (-O2, trapping UBSan, Valgrind), and on the direct ARM64 AOT under qemu-aarch64, which first runs the
+;;; freestanding Touch ABI check. Then it shows that the checks can fail: an app with exchanged arguments on each
+;;; engine, and faults in am_vm.c.
 ;;; Last, a VM whose verifier predates the operator must refuse the app at load. Wasm runs in
 ;;; tests/web/touch_wasm32_aot_test.aln.
 ;;; Usage: build/alien-run --lib-dir lib tests/touch/str_prefix/test_str_prefix.aln SCRATCH_DIR
@@ -187,9 +188,16 @@
                (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-mno-outline-atomics" "-fno-builtin"
                      "-Wall" "-Wextra" "-Werror" "-ffunction-sections" "-fdata-sections" "-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY"
                      "-Iext/touch/core" "-c" src "-o" (cat d "/" (s/replace-all (s/replace-all src "/" "_") dir "") ".o"))))
-         (srcs (list "tests/touch/test_arm64_struct_vec_parity.c" "ext/touch/core/am_vm.c" "ext/touch/core/am_codec.c"
-                     "ext/touch/core/am_runtime.c" (cat dir "/app.c")))
-         (cmds (map-list cc srcs)) (objs (cons (cat d "/drv.o") (append (last-args cmds) (leaf-objs d three))))
+         (srcs (list "ext/touch/core/am_vm.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_runtime.c" (cat dir "/app.c")))
+         (kernel (list (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
+                             "tests/touch/c11/touch_abi_check.aln" clang)
+                       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
+                             "tests/touch/a64_parity_entry.aln" (cat d "/entry.o"))
+                       (list "build/alien" "--alien-s" "--target" tgt "-O2" "--allow-static-mut" "--allow-extern-c"
+                             "--file" "tests/touch/a64_parity_kernel.als" "--out-obj" (cat d "/kernel.o"))))
+         (cc-cmds (map-list cc srcs)) (cmds (append kernel cc-cmds))
+         (objs (append (list (cat d "/drv.o") (cat d "/entry.o") (cat d "/kernel.o"))
+                       (append (last-args cc-cmds) (leaf-objs d three))))
          (link (lambda ((app str)) -> (list str)
                  (append (list lld "-static" "--gc-sections" "-e" "_start" app) (append objs (list "-o" (cat d "/run")))))))
     (sh/mkdir-p d)

@@ -999,6 +999,8 @@
       "tests/touch_kit/tk_ios_flat_json_driver.aln"
       "tests/touch_kit/tk_native_driver.aln"
       "tests/touch_kit/tk_native_harness.aln"
+      "tests/touch/a64_parity_kernel.als"
+      "tests/touch/a64_parity_entry.aln"
       "bench/touch/native_bench.aln"
       "bench/touch/run_touch_bench.aln"
       "bench/touch/bench_engine.aln"
@@ -1891,6 +1893,7 @@
                   (a64-o (cat dir "/adv_a64.o"))
                   (c11-c (cat dir "/adv_c11.c"))
                   (drv-o (cat dir "/drv.o"))
+                  (ent-o (cat dir "/entry.o"))
                   (aln-o (cat dir "/drv_aln.o"))
                   (c11-o (cat dir "/adv_c11.o"))
                   (vm-o (cat dir "/am_vm.o"))
@@ -1960,8 +1963,15 @@
                                 "-fno-builtin" "-Wall" "-Wextra" "-Werror" "-ffunction-sections" "-fdata-sections" "-DAM_NO_HOST_ALLOC"
                                 "-DALIEN_TOUCH_AOT_ONLY" "-Iext/touch/core"))
                   (c1 (if (= (+ e1 e2) 0)
-                        (run "Compile test_arm64_struct_vec_parity.c kernel (AArch64)"
-                          (append cflags (list "-c" "tests/touch/test_arm64_struct_vec_parity.c" "-o" drv-o)))
+                        (+ (run "Check Touch ABI in freestanding mode"
+                             (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
+                                   "tests/touch/c11/touch_abi_check.aln" clang))
+                           (+ (run "Emit _start (AArch64)"
+                                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
+                                      "tests/touch/a64_parity_entry.aln" ent-o))
+                              (run "Compile a64_parity_kernel.als (AArch64)"
+                                (list "build/alien" "--alien-s" "--target" "aarch64-linux" "-O2" "--allow-static-mut"
+                                      "--allow-extern-c" "--file" "tests/touch/a64_parity_kernel.als" "--out-obj" drv-o))))
                         1))
                   (c2 (if (= c1 0)
                         (run "Compile adv_c11.c (AArch64)"
@@ -2001,7 +2011,7 @@
                   (lk (if (= c5b 0)
                         (run "Link test_arm64_struct_vec_parity (AArch64 static)"
                           (list lld "-static" "--gc-sections" "-e" "_start"
-                                drv-o aln-o a64-o c11-o vm-o cd-o rt-o cl-o al-o codec-o "-o" bin))
+                                ent-o drv-o aln-o a64-o c11-o vm-o cd-o rt-o cl-o al-o codec-o "-o" bin))
                         1))
                   (qr (if (= lk 0)
                         (run "Run test_arm64_struct_vec_parity under qemu-aarch64"
