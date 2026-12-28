@@ -1,0 +1,118 @@
+;;; TIFF IFD0 orientation cases with the orientation entry first, between and after other tags.
+(import media_meta_build :as m)
+(import media_meta_orient :as o)
+(import result :as r)
+(import w :as w)
+
+;; Render a present payload in full, or show that EXIF was removed.
+(def- optional-hex ((data (? str))) -> str
+  (if (null data) "absent" (w/hex data)))
+
+;; Keep a length and checksum for the large IFD without hiding the byte order.
+(def- optional-summary ((data (? str))) -> str
+  (if (null data) "absent" (str (w/summary data))))
+
+;; Add unique private tags with distinct inline LONG values after orientation.
+(def- private-ifd ((i i64) (n i64) (buf !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str buf)
+    (let* ((tag (fx+ 32768 i))
+           (entry (cat (bytes-byte (fxand tag 255)) (bytes-byte (fxshr tag 8))
+                    (w/bytes "040001000000") (bytes-u32 (fx+ 719 (fx* 37 i))))))
+      (private-ifd (fx+ i 1) n (strbuf-push-str! buf entry)))))
+
+;; Generate a complete IFD of either size, with the same trailing next-IFD pointer.
+(def- large-ifd ((src str) (count i64)) -> str
+  (cat (sub src 0 12) (bytes-byte (fxand count 255)) (bytes-byte (fxshr count 8))
+    (sub src 14 38) (private-ifd 0 (fx- count 2) (strbuf-new (fx* count 12))) (bytes-u32 0)))
+
+;; Normalize every valid orientation from v to 8, stored in the byte at pos; all must give the same bytes.
+(def- each-value ((label str) (src str) (pos i64) (v i64) (want str) (acc str)) -> str
+  (if (fx> v 8) acc
+    (let ((turned (cat (sub src 0 pos) (bytes-byte v) (sub src (fx+ pos 1) (len src)))))
+      (each-value label src pos (fx+ v 1) want
+        (cat acc (w/accept (cat label "." (str v)) (o/apply-orient-policy turned 'normalize-to-1) optional-hex want))))))
+
+;; Build JPEG metadata from the EXIF that a policy left, beside an ICC profile and XMP that it must not touch.
+(def- with-other-meta ((policy sym) (exif str)) -> (r/Result (list str) str)
+  (match (o/apply-orient-policy exif policy)
+    ((r/Ok left) (m/jpeg-build-meta-segs "c17i!" left "xmp:19!"))
+    ((r/Err message) (r/Err message))))
+
+;; Render the segments as one byte string.
+(def- segments-hex ((segs (list str))) -> str (w/hex (string-join segs "")))
+
+;; Both byte orders and all three policies must preserve unrelated entries.
+(def- values-and-limit ((le str) (be str) (absent str)) -> str
+  (cat
+    (each-value "orient.normalize-le" le 34 1 "49492a000c00000067617021030000010400010000007301000012010300010000000100000015010300010000000300000000000000" "")
+    (each-value "orient.normalize-be" be 35 1 "4d4d002a0000000c67617021000301000004000000010000017301120003000000010001000001150003000000010003000000000000" "")
+    (w/accept "orient.first-tag" (o/apply-orient-policy (w/bytes "49492a000c00000067617021030012010300010000000600000000010400010000007301000015010300010000000300000000000000") 'normalize-to-1)
+      optional-hex "49492a000c00000067617021030012010300010000000100000000010400010000007301000015010300010000000300000000000000")
+    (w/accept "orient.last-tag" (o/apply-orient-policy (w/bytes "49492a000c00000067617021030000010400010000007301000015010300010000000300000012010300010000000800000000000000") 'normalize-to-1)
+      optional-hex "49492a000c00000067617021030000010400010000007301000015010300010000000300000012010300010000000100000000000000")
+    (w/accept "orient.absent" (o/apply-orient-policy absent 'normalize-to-1) optional-hex "49492a000c00000067617021030000010400010000007301000001010400010000003d03000015010300010000000300000000000000")
+    (w/accept "orient.verbatim-le" (o/apply-orient-policy le 'verbatim) optional-hex "49492a000c00000067617021030000010400010000007301000012010300010000000700000015010300010000000300000000000000")
+    (w/accept "orient.verbatim-be" (o/apply-orient-policy be 'verbatim) optional-hex "4d4d002a0000000c67617021000301000004000000010000017301120003000000010007000001150003000000010003000000000000")
+    (w/accept "orient.strip" (o/apply-orient-policy be 'strip-exif) optional-hex "absent")
+    (w/accept "orient.strip.keeps-other" (with-other-meta 'strip-exif be) segments-hex
+      "ffe10026687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00786d703a313921ffe200154943435f50524f46494c450001016331376921")
+    (w/accept "orient.entry-cap.exact" (o/apply-orient-policy (large-ifd le 1024) 'normalize-to-1)
+      optional-summary (str (list 12306 123341964 "49492a000c00000067617021000400010400" "010000006096000000000000")))
+    (w/refuse "orient.entry-cap.one-over" (o/apply-orient-policy (large-ifd le 1025) 'normalize-to-1)
+      optional-summary "meta: malformed TIFF IFD0 entry bounds")))
+
+;; The offset starts within its own field, but points to an otherwise complete 256-entry IFD.
+(def- early-ifd ((src str)) -> str
+  (let ((table (large-ifd src 256)))
+    (cat (sub src 0 4) (bytes-u32 7) (bytes-byte 1) (sub table 14 (len table)))))
+
+;; Set only the IFD0 offset of a file. Without the upper bound the library reads outside the file, which `trap` reports.
+(def- at-offset ((label str) (src str) (field str) (message str)) -> str !try
+  (w/refuse label
+    (w/trap (lambda () -> (r/Result (? str) str) (o/apply-orient-policy (cat (sub src 0 4) field (sub src 8 (len src))) 'normalize-to-1)))
+    optional-hex message))
+
+;; The offset must leave room for the two-byte entry count: the last such offset passes this check and fails the next one.
+(def- offset-refusals ((le str) (be str)) -> str !try
+  (let ((n (len le)) (message "meta: malformed TIFF IFD0 offset"))
+    (cat
+      (w/refuse "orient.offset.below-header" (o/apply-orient-policy (early-ifd le) 'normalize-to-1) optional-hex message)
+      (at-offset "orient.offset.len-minus-2" le (bytes-u32 (fx- n 2)) "meta: malformed TIFF IFD0 entry bounds")
+      (at-offset "orient.offset.len-minus-1" le (bytes-u32 (fx- n 1)) message)
+      (at-offset "orient.offset.max-le" le (w/bytes "ffffff7f") message)
+      (at-offset "orient.offset.max-be" be (w/bytes "7fffffff") message))))
+
+;; Change one field or truncate only the IFD's trailing next-pointer.
+(def- refusals ((le str) (be str)) -> str
+  (cat
+    (w/refuse "orient.byte-order" (o/apply-orient-policy (cat "MI" (sub be 2 (len be))) 'normalize-to-1)
+      optional-hex "meta: malformed TIFF byte order")
+    (w/refuse "orient.magic" (o/apply-orient-policy (cat "II+" (sub le 3 (len le))) 'normalize-to-1)
+      optional-hex "meta: malformed TIFF magic")
+    (w/refuse "orient.magic.high-byte-le" (o/apply-orient-policy (cat "II*" (bytes-byte 1) (sub le 4 (len le))) 'normalize-to-1)
+      optional-hex "meta: malformed TIFF magic")
+    (w/refuse "orient.magic.high-byte-be" (o/apply-orient-policy (cat "MM" (bytes-byte 1) (sub be 3 (len be))) 'normalize-to-1)
+      optional-hex "meta: malformed TIFF magic")
+    (w/refuse "orient.ifd-span" (o/apply-orient-policy (sub le 0 (fx- (len le) 1)) 'normalize-to-1)
+      optional-hex "meta: malformed TIFF IFD0 entry bounds")
+    (w/refuse "orient.duplicate" (o/apply-orient-policy (w/bytes "49492a000c00000067617021040000010400010000007301000012010300010000000700000012010300010000000500000015010300010000000300000000000000") 'normalize-to-1)
+      optional-hex "meta: duplicate EXIF orientation tag")
+    (w/refuse "orient.type" (o/apply-orient-policy (w/bytes "49492a000c00000067617021030000010400010000007301000012010400010000000700000015010300010000000300000000000000") 'normalize-to-1)
+      optional-hex "meta: invalid EXIF orientation tag type or count")
+    (w/refuse "orient.count" (o/apply-orient-policy (w/bytes "49492a000c00000067617021030000010400010000007301000012010300020000000700000015010300010000000300000000000000") 'normalize-to-1)
+      optional-hex "meta: invalid EXIF orientation tag type or count")
+    (w/refuse "orient.duplicate-be" (o/apply-orient-policy (w/bytes "4d4d002a0000000c67617021000401000004000000010000017301120003000000010007000001120003000000010005000001150003000000010003000000000000") 'normalize-to-1)
+      optional-hex "meta: duplicate EXIF orientation tag")
+    (w/refuse "orient.type-be" (o/apply-orient-policy (w/bytes "4d4d002a0000000c67617021000301000004000000010000017301120004000000010000000701150003000000010003000000000000") 'normalize-to-1)
+      optional-hex "meta: invalid EXIF orientation tag type or count")
+    (w/refuse "orient.count-be" (o/apply-orient-policy (w/bytes "4d4d002a0000000c67617021000301000004000000010000017301120003000000020007000001150003000000010003000000000000") 'normalize-to-1)
+      optional-hex "meta: invalid EXIF orientation tag type or count")
+    (w/refuse "orient.policy" (o/apply-orient-policy le 'rotate)
+      optional-hex "meta: invalid orient-policy")))
+
+;; Use independent packings of both byte orders for the same middle tag.
+(def xa-cli-main () -> i64 (!io !try)
+  (let ((le (w/bytes "49492a000c00000067617021030000010400010000007301000012010300010000000700000015010300010000000300000000000000"))
+        (be (w/bytes "4d4d002a0000000c67617021000301000004000000010000017301120003000000010007000001150003000000010003000000000000"))
+        (absent (w/bytes "49492a000c00000067617021030000010400010000007301000001010400010000003d03000015010300010000000300000000000000")))
+    (w/finish (cat (values-and-limit le be absent) (offset-refusals le be) (refusals le be)))))

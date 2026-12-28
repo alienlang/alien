@@ -1,0 +1,90 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Pure media_meta_build, media_meta_orient and media_meta_webp parity.
+;;; Scope: bounded join; JPEG APP1 lengths and APP2 split/order; RGB PNG (types 2 and 6)
+;;; iCCP, eXIf and iTXt framing, budgets and both ICC color mismatches; TIFF IFD0
+;;; orientations 1 to 8 between other tags, one each as first and last tag, policies,
+;;; both byte orders and bounds; WebP VP8L promotion with and without alpha, ALPH, VP8X metadata
+;;; replacement, RIFF, chunk, VP8X and VP8L sizes, and a chunk count over VP8X, ICCP,
+;;; VP8L, EXIF, XMP and unknown chunks.
+;;; Wire constants were packed independently with Python struct and zlib.
+;;; Out of scope: direct enc-u16be, opt-len, nuls, list-str-len, err-r and
+;;; with-webp-chunk APIs (exercised through the selected entrypoints only).
+;;; Not a format-wide test: no full decoding. Omitted branches:
+;;; - Build: 64 MiB join maximum; empty ICC and the 255-segment ICC maximum; PNG without
+;;;   ICC, accepted types 0, 3 and 4, invalid types, and ICC below 128 bytes.
+;;; - Orient: absent EXIF input, TIFF below 8 bytes, an IFD without entries, orientation
+;;;   values outside 1 to 8, and tags in IFD1 or sub-IFDs (the library reads IFD0 only).
+;;; - WebP: simple VP8 (its header checks and promotion), ANIM/ANMF and the animation flag,
+;;;   the chunk count over VP8, ALPH, ANIM and ANMF,
+;;;   more than one image chunk, output without metadata, promotion without any image
+;;;   header, input below 8 bytes, and the RIFF/WEBP magic (the library's caller checks it).
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Keep fixture names and expected counts separate from the observed transcripts.
+(def- labels-per-program ((name str)) -> i64
+  (cond ((equal name "build_meta") 13) ((equal name "orient") 42) ((equal name "webp") 21)
+    (t (error (cat "unknown fixture " name)))))
+
+;; Run under the shared supervisor with distinct stdout/stderr files per build.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 45 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Count LF-terminated lines, including the required final complete marker.
+(def- lines ((text str) (start i64) (n i64)) -> i64
+  (let ((next (string-find text "\n" start)))
+    (if (fx< next 0) n (lines text (fx+ next 1) (fx+ n 1)))))
+
+;; Check success, line count, empty stderr and transcript tampering for every build.
+(def- accept ((st (list i64)) (b h/Build) (r h/Run)) -> (list i64) !io
+  (let* ((name (h/label b)) (out (at r 1))
+         (want (fx+ 1 (labels-per-program (h/title b))))
+         (answers (h/check-run st (cat name " gives known answers") r))
+         (complete (tally3-check answers (cat name " gives all labels with empty stderr")
+                    (and (equal (at r 2) "") (fx= (lines out 0 0) want)))))
+    (tally3-check complete (cat name " refuses all transcript tampering") (h/tampering-refused? out))))
+
+;; Store only complete successful Linux -O1 outputs for later byte comparisons.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (r (car rs)) (a (accept st b r))
+           (refs (if (fx= (nth 1 a) (nth 1 st)) (put out (h/title b) (at r 1)) out)))
+      (references a (cdr bs) (cdr rs) refs))))
+
+;; Independently check all other runs, then compare the actual stdout bytes.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (a (accept st b r))
+           (a (tally3-check a (cat (h/label b) " gives byte-identical output")
+                (h/same? (get-or refs (h/title b) "") (at r 1)))))
+      (compare a (cdr bs) (cdr rs) refs))))
+
+;; Compiler slots come from the harness. Link checks enforce its system-DLL allowlist.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (list "build_meta" "webp" "orient"))
+         (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (win (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 l2 win))
+         (fix "tests/multi_target/fixtures/win64_media_meta_build_orient_webp_parity")
+         (st (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 st) 0) st
+      (let* ((ref (references st l1 (h/run-files env (h/compilers) (jobs env l1 nil nil)) (map)))
+             (st (compare (car ref) l2 (h/run-files env (h/compilers) (jobs env l2 nil nil)) (cdr ref))))
+        (if (not (equal (h/tools-no-linker tools) "")) st
+          (let ((linked (h/link-all st env win tools)))
+            (if (or (not (equal (h/tools-no-runner tools) "")) (fx> (nth 1 linked) 0)) linked
+              ;; Serialize Wine startup inside this suite's own prefix, not compilation.
+              (compare linked win
+                (h/run-files env 1 (jobs env win (h/wine-vars env tools) (list (h/tools-runner tools)))) (cdr ref)))))))))
+
+;; Require harness-owned Wine cleanup; --no-skip is enforced by suite-main.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_media_meta_build_orient_webp_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] media metadata parity: unset WINEPREFIX for private Wine cleanup") 1)))

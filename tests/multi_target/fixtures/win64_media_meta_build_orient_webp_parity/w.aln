@@ -1,0 +1,45 @@
+;;; Exact Result checks and binary-safe transcript values for media metadata.
+(module w
+  (import result :as r)
+  (import str :as s)
+  (export bytes hex summary accept refuse trap finish)
+
+  ;; Decode the static, independently packed wire vectors.
+  (def bytes ((hex str)) -> str
+    (or (s/hex-to-bytes hex) (error "invalid fixture hex")))
+
+  ;; Make every byte of a small frame visible without embedding NULs in stdout.
+  (def hex ((data str)) -> str (s/bytes-to-hex data))
+
+  ;; For large frames, keep the whole-frame checksum and the framing bytes.
+  (def summary ((data str)) -> (list any)
+    (let ((n (len data)))
+      (list n (crc32-ieee-str 0 data 0 n)
+        (hex (sub data 0 (if (fx< n 18) n 18)))
+        (hex (sub data (if (fx< n 12) 0 (fx- n 12)) n)))))
+
+  ;; Report the actual value even if the Result has the wrong variant.
+  (def- check ((label str) (got str) (want str)) -> str
+    (if (equal got want) (cat label "=" got "\n")
+      (error (cat "assertion " label ": got " got "; want " want))))
+
+  ;; Observe the complete wire value or the precise error at this assertion.
+  (def (accept a) ((label str) (result (r/Result a str)) (show (fn (a) str)) (want str)) -> str
+    (match result
+      ((r/Ok value) (check label (cat "value:" (show value)) (cat "value:" want)))
+      ((r/Err message) (check label (cat "error:" message) (cat "value:" want)))))
+
+  ;; A refusal must carry its rule's full message, not merely be an Err.
+  (def (refuse a) ((label str) (result (r/Result a str)) (show (fn (a) str)) (want str)) -> str
+    (match result
+      ((r/Ok value) (check label (cat "value:" (show value)) (cat "error:" want)))
+      ((r/Err message) (check label (cat "error:" message) (cat "error:" want)))))
+
+  ;; Turn a crash of the library into an Err, so that the assertion which called it names itself instead of ending the program.
+  (def (trap a) ((call (fn () (r/Result a str)))) -> (r/Result a str) !try
+    (let ((v (xa-try call)))
+      (if (eq (at v 0) 'ok) (at v 1) (r/Err (cat "raised: " (str (at v 1)))))))
+
+  ;; Only a transcript containing every successful check can complete.
+  (def finish ((checks str)) -> i64 !io
+    (progn (print (cat checks "complete")) 0)))
