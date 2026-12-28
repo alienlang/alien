@@ -345,7 +345,7 @@
       (reverse acc)
       (let* ((v (rn/r32-mul (rn/r32-div (rn/r32-sub (car xs) mean) den) (car ws))) (y (if (null bs) v (rn/r32-add v (car bs)))))
         (ln-vals (cdr xs) mean den (cdr ws) (if (null bs) nil (cdr bs)) (cons y acc)))))
-  ;; LAYERNORM of one row (mirrors ampk_op_norm): (rc . values), ERR_ARG on bad lengths/eps, NONFINITE on non-finite var + eps.
+  ;; LAYERNORM of one row (mirrors norm_stats in ampk_ops_text_s.als): (rc . values), ERR_ARG on bad lengths/eps, NONFINITE on non-finite var + eps.
   (def ref-layernorm ((xs (list f64)) (ws (list f64)) (bs (? (list f64))) (eps f64)) -> (pair i64 (list f64))
     (let ((n (len xs)))
       (if (or (fx<= n 0) (not (fx= (len ws) n)) (and (not (null bs)) (not (fx= (len bs) n)))

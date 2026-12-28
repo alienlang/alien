@@ -123,7 +123,6 @@ AMPK_WEAK uint32_t ampk_whisper_grammar_step(const ampk_whisper_meta *w, uint32_
 AMPK_WEAK uint32_t ampk_whisper_grammar_state(const ampk_whisper_meta *w, const int32_t *h, uint32_t l, uint32_t *oh, int *on) { (void)w; (void)h; (void)l; if (oh) *oh = 0u; if (on) *on = 0; return UINT32_MAX; }
 AMPK_WEAK int ampk_whisper_grammar_accept(const ampk_whisper_meta *w, const int32_t *h, uint32_t c, const int32_t *a, uint32_t n) { (void)w; (void)h; (void)c; (void)a; (void)n; return 0; }
 AMPK_WEAK int ampk_exec_logit_rules(ampk_model *m, uint32_t t) { (void)m; (void)t; return AMPK_ERR_UNSUPPORTED; }
-AMPK_WEAK int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t l, float s, uint32_t n) { (void)m; (void)v; (void)l; (void)s; (void)n; return AMPK_ERR_UNSUPPORTED; }
 AMPK_WEAK int ampk_exec_audio_encode(ampk_model *m) { (void)m; return AMPK_ERR_UNSUPPORTED; }
 AMPK_WEAK int ampk_exec_vad_step(ampk_model *m) { (void)m; return AMPK_ERR_UNSUPPORTED; }
 #else
@@ -208,7 +207,7 @@ RUN_MINSIZE static int speech_program(const ampk_model *m, uint32_t first, uint3
                                            c.arena, c.an, c.weights, c.wn, (int64_t)first + i, vad);
             if (rc == AMPK_OK && c.op.mode == 3u) {
                 ampk_op_rec r; ampk_decode_op_rec(ampk_plan_ops_base(m) + 64ull * (first + i), &r); rc = ampk_exec_encoder_common_op(m, &r);
-            } else if (rc == AMPK_OK) rc = (c.op.mode == 2u) ? ampk_run_par(m, c.op.items, speech_worker, &c) : speech_worker(&c, 0u, 0u, c.op.items);
+            } else if (rc == AMPK_OK) rc = (c.op.mode == 2u) ? ampk_run_par(m, c.op.items, speech_worker, &c, 0) : speech_worker(&c, 0u, 0u, c.op.items);
             if (rc != AMPK_OK) return rc;
         } while (c.op.phase == 1u);
     }
@@ -216,12 +215,6 @@ RUN_MINSIZE static int speech_program(const ampk_model *m, uint32_t first, uint3
 }
 RUN_MINSIZE int ampk_exec_audio_encode(ampk_model *m) { return speech_program(m, m->audio_first_op, m->audio_op_count, 0); }
 RUN_MINSIZE int ampk_exec_vad_step(ampk_model *m) { return speech_program(m, m->vad_first_op, m->vad_op_count, 1); }
-RUN_MINSIZE int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n) {
-    const uint8_t *kv = m->role_ptr[AMPK_ROLE_ENCODER_KV]; uint32_t src = ampk_meta32(&m->pi, AMPK_M_T_SRC), dim = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM);
-    uint64_t row = (ampk_meta32(&m->pi, AMPK_M_KV_FORMAT) == AMPK_DT_F16) ? 2ull * dim : 34ull * (dim / 32u);
-    uint64_t head = src * row, side = ampk_meta32(&m->pi, AMPK_M_KV_HEADS) * head;
-    return kv ? ampk_op_kv_attn(m, v, kv, 2u * side, side, head, row, layer, scale, 0u, n, 0, src) : AMPK_ERR_BACKEND;
-}
 #endif
 #if defined(AMPK_VISION_STRONG)
 /* ampk_ops_vision_s.als checks, resizes and runs the vision ops. C supplies what Typed Alien-S cannot call: the row
@@ -257,7 +250,7 @@ RUN_COLD int vis_patch_embed(const ampk_model *m, const ampk_op_rec *r) {
             float *x = buf + (size_t)j * c.k; c.x[j] = x; c.y[j] = ampk_view_f32_row(m, r->v[2], p + j);
             if (!ampk_vis_e10_patch_gather(img, 3 * (int64_t)s * s, x, c.k, s, ps, p + j)) return AMPK_ERR_BACKEND;
         }
-        int rc = ampk_run_par(m, (c.emb + 3u) / 4u, vis_tile_worker, &c);
+        int rc = ampk_run_par(m, (c.emb + 3u) / 4u, vis_tile_worker, &c, 0);
         if (rc != AMPK_OK) return rc;
     }
     return AMPK_OK;
@@ -367,7 +360,7 @@ AMPK_INTERNAL RUN_MINSIZE int ampk_full_attn(const ampk_model *m, uint32_t v_q, 
         c.view[i] = fixed ? (uint8_t *)(uintptr_t)q_fixed : ampk_view_buf_row(m, ids[i], 0u);
         c.len[i] = ((kv ? c.g.t_src : c.g.rows) - 1) * c.g.stride[i] + 4 * (kv ? c.g.kv_heads : c.g.heads) * c.g.head_dim;
     }
-    return ampk_run_par(m, ((rows + 3u) / 4u) * (uint32_t)c.g.kv_heads, fa_worker, &c);
+    return ampk_run_par(m, ((rows + 3u) / 4u) * (uint32_t)c.g.kv_heads, fa_worker, &c, 0);
 }
 /* Shared 4x4 weight-reusing F32 GEMM tile used by MEL_LOG, CONV1D, and PATCH_EMBED (0-ULP bit-exact). */
 AMPK_INTERNAL AMPK_COLD_OP int ampk_gemm_f32_4x4_tile(const ampk_model *m, const float *w, const float *bias, const float *const *xptrs,
@@ -400,11 +393,8 @@ AMPK_INTERNAL AMPK_COLD_OP int ampk_gemm_f32_4x4_tile(const ampk_model *m, const
 /* Dispatch ops with the same semantics in the speech and vision encoders. */
 AMPK_INTERNAL AMPK_COLD_OP int ampk_exec_encoder_common_op(const ampk_model *m, const ampk_op_rec *r) {
     switch (r->op) {
-        case AMPK_OP_LAYERNORM: return ampk_op_norm(m, r->op, r->fl, r->v, r->i[0], r->f0, ampk_view_rows_static(m, r->v[0]));
-        case AMPK_OP_QUANT_A8: return ampk_op_quant_a8(m, r->fl, r->v, r->i[0], ampk_view_rows_static(m, r->v[0]));
-        case AMPK_OP_MATMUL: return ampk_op_matmul(m, r->fl, r->v, ampk_view_rows_static(m, r->v[1]));
-        case AMPK_OP_ADD: case AMPK_OP_GELU: case AMPK_OP_POS_EMBED:
-            return ampk_op_elem(m, r->op, r->fl, r->v, r->i[0], r->i[1], 0u, ampk_view_rows_static(m, r->v[0]));
+        case AMPK_OP_LAYERNORM: case AMPK_OP_QUANT_A8: case AMPK_OP_MATMUL: case AMPK_OP_ADD: case AMPK_OP_GELU: case AMPK_OP_POS_EMBED:
+            return ampk_exec_ops(m, r, 0u, ampk_view_rows_static(m, r->v[r->op == AMPK_OP_MATMUL]), 1);
         case AMPK_OP_ATTN:
             return (r->i[1] == 1u) ? ampk_full_attn(m, r->v[0], NULL, r->v[1], r->v[2], r->v[3], ampk_meta32(&m->pi, AMPK_M_T_SRC), r->f0) : AMPK_ERR_UNSUPPORTED;
         default: return AMPK_ERR_UNSUPPORTED;

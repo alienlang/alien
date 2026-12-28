@@ -66,15 +66,17 @@
          (scratch-case (scratch-sample 16) "vision16meta")))
 
   ;; The only C boundary is the private ampk_model ABI. Pass both calls through the real dispatcher and its leaf,
-  ;; including its plan/view lookups, conversion and store. The final extra row is allocated, not UB.
+  ;; including its plan/view lookups, conversion and store. The final extra row is allocated, not UB. No record here is
+  ;; LOGIT_RULES, which the dispatcher would forward to the speech unit.
   (def- caller () -> str
     (cat "#include \"ampk_rt_internal.h\"\n"
          "extern void finish(uintptr_t, uint64_t, int64_t);\n"
          "static ampk_model m; static float x[256]; static uint8_t kv[2048+64], meta[256];\n"
          "static uint8_t plan[AMPK_PLAN_HEADER+64], mem[AMPK_MEMPLAN_HEADER+32];\n"
+         "int ampk_exec_logit_rules(ampk_model *p, uint32_t n) { (void)p; (void)n; return AMPK_ERR_UNSUPPORTED; }\n"
          "#ifdef __x86_64__\n__attribute__((force_align_arg_pointer))\n#endif\n"
          "void start(void) {\n"
-         "  const uint32_t v[3] = {0,1,0}; uint8_t *a = plan + AMPK_PLAN_HEADER;\n"
+         "  ampk_op_rec r = {.op=AMPK_OP_KV_WRITE,.v={0,1}}; uint8_t *a = plan + AMPK_PLAN_HEADER;\n"
          "  for (unsigned i=0;i<256;i++) x[i]=(float)(i+1);\n"
          "  for (unsigned i=0;i<sizeof kv;i++) kv[i]=0xa5;\n"
          "  m.pi.meta=meta; m.plan_sec=plan; m.memplan_sec=mem; m.r2_static=(uint8_t*)x; m.r3_kv=kv;\n"
@@ -85,8 +87,8 @@
          "  ampk_store_u32(meta+AMPK_M_KV_FORMAT,AMPK_DT_F16);\n"
          "  ampk_store_u32(a+AMPK_V_STRIDE,256); ampk_store_u32(a+32+AMPK_V_STRIDE,256);\n"
          "  ampk_store_u32(a+32+AMPK_V_OFFSET,512);\n"
-         "  int rc=ampk_op_elem(&m,AMPK_OP_KV_WRITE,0,v,0,0,0,1);\n"
-         "  if (!rc) rc=ampk_op_elem(&m,AMPK_OP_KV_WRITE,0,v,1,0,2,2);\n"
+         "  int rc=ampk_exec_ops(&m,&r,0,1,1); r.i[0]=1;\n"
+         "  if (!rc) rc=ampk_exec_ops(&m,&r,2,2,1);\n"
          "  finish((uintptr_t)kv,sizeof kv,rc);\n}\n"))
 
   ;; Return the entire post-state, including embedded zeroes. Short writes and operator errors fail.
@@ -211,7 +213,7 @@
   ;; change any RoPE or embedding subscript, or let a stale binary satisfy the restored check.
   (def- stores ((dir str) (arm bool) (cc str) (ld str) (text str) (self bool)) -> bool (!io !fs !exec)
     (let* ((want (expected 0 nil)) (clean (execute dir arm cc ld text))
-           (old "(* row (field-get Tx kv_row c 0))") (new "(* (+ row 1) (field-get Tx kv_row c 0))"))
+           (old "(* row (field-get KvRows row c kv))") (new "(* (+ row 1) (field-get KvRows row c kv))"))
       (cond
         ((not (equal clean want))
          (print-err (if (and (fx= (len clean) 2112) (not (equal (sub clean 2048 2112) (row 32 0 nil))))
@@ -275,7 +277,11 @@
 
   ;; Return the Lean appendix only after both live checks, never on a build error or partial run.
   (def run ((dir str) (arm bool) (self bool) (emit bool) (pair (pair str str))) -> str (!fs !fs-ro !io !exec !try)
-    (let ((cc (car pair)) (leaf (read-file "ext/ml_mobile/text/ampk_ops_text_s.als")))
+    (let ((cc (car pair))
+          ;; The unit that text/build_text.aln compiles for this target.
+          (leaf (cat (read-file "ext/ml_mobile/text/ampk_ops_text_s.als") "\n"
+                     (read-file "ext/ml_mobile/text/ampk_half_s.als") "\n"
+                     (read-file (if arm "ext/ml_mobile/text/ampk_half_a64_s.als" "ext/ml_mobile/text/ampk_half_x64_s.als")))))
       (if (and (prepare dir arm cc) (stores dir arm cc (cdr pair) leaf self))
         (stack dir cc (read-file "ext/ml_mobile/ampk_ops_text.c") emit) "")))
 )

@@ -17,7 +17,7 @@
           ((q c-ptr) (s c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> u64)
 (extern-c x-q8-mt-sc "ampk_dot_q8_0_l1_mt_a8_32_scalar"
           ((q c-ptr) (s c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> u64)
-(extern-c x-f16-dot-4x2 "ampk_f16_dot_4x2" ((w c-ptr) (ws u64) (xp c-ptr) (n u64) (out c-ptr) (os u64)) -> void)
+(extern-c x-exec-ops "ampk_exec_ops" ((m c-ptr) (r c-ptr) (pos u32) (n u32) (terminal i32)) -> i32)
 (extern-c x-dot-f32-4x4 "ampk_dot_f32_4x4" ((wp c-ptr) (xp c-ptr) (n u64) (out c-ptr)) -> i64)
 (extern-c x-expdiff-row "ampk_expdiff_row_f32" ((sc c-ptr) (m-t f64) (tlen i64)) -> i64)
 (extern-c x-tokenize "ampk_tokenize"
@@ -95,7 +95,7 @@
   (let ((b (x-calloc 1 192)))
     (if (= b 0) nil
       (let ((r (ffi-ptr-add b 64)))
-        (put-words b 0 2141192193) (put-words r 0 1515870810)
+        (fill-words b 0 2141192193) (fill-words r 0 1515870810)
         (ffi-write-u64 b 0 18422743963963097097)
         (let ((ok (and (= (x-decode-op (heap-tagged (heap-tagged b)) (heap-tagged r)) 0)
                        (= (ffi-read-u32 r 0) 9) (= (ffi-read-u32 r 4) 65534) (= (ffi-read-u32 r 8) 6)
@@ -104,8 +104,8 @@
           ok)))))
 
 ;; Fill the 16 words at p, from word i on, with v + i.
-(def- put-words ((p int) (i i64) (v i64)) -> i64 !ffi
-  (if (fx= i 16) 0 (progn (ffi-write-i32 p (fx* 4 i) (fx+ v i)) (put-words p (fx+ i 1) v))))
+(def- fill-words ((p int) (i i64) (v i64)) -> i64 !ffi
+  (if (fx= i 16) 0 (progn (ffi-write-i32 p (fx* 4 i) (fx+ v i)) (fill-words p (fx+ i 1) v))))
 
 ;; Static inline functions of ampk_math.h, linkable through the "meta" probe. Each f64 stands for a C float (rt_f32_abi.aln).
 (extern-c c-dot-f16 "ampk_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u64)) -> f64)
@@ -221,27 +221,50 @@
 (def- chk-tile-cells ((sv int) (w int) (x int) (out int) (n i64) (i i64)) -> bool !ffi
   (if (fx= i 16)
     t
-    (let ((r (fxshr i 2)) (xt (tok-row x (fxand i 3))))
+    (let ((r (fxshr i 2)) (xt (tok-row x (if (= w 0) (fxand i 3) (mod (fxand i 3) 3)))))
       (x-fenv-enter sv)
       (let ((want (if (= w 0) (f32/word (x-dot-f32 (tok-row x r) xt n)) (f32/word (c-dot-f16 (ffi-ptr-add w (fx* (fx* r n) 2)) xt n)))))
         (x-fenv-leave sv)
         (if (fx= (ffi-read-u32 out (fx* (if (= w 0) i (fx+ (fx* (fxand i 3) 4) r)) 4)) want) (chk-tile-cells sv w x out n (fx+ i 1)) nil)))))
 
-;; Fill a 4x4 tile from two F16 tiles of 4 weight rows by 2 activation rows.
-(def- fill-f16-tile ((w int) (xp int) (out int) (n i64)) -> bool !ffi
-  (progn (x-f16-dot-4x2 w (fx* n 2) xp n out 4)
-         (x-f16-dot-4x2 w (fx* n 2) (ffi-ptr-add xp 16) n (ffi-ptr-add out 32) 4)
-         t))
+;; Write (offset . word) fields at p.
+(def- put-words ((p int) (fs (list (pair i64 i64)))) -> i64 !ffi
+  (if (null fs) 0 (progn (ffi-write-i32 p (car (car fs)) (cdr (car fs))) (put-words p (cdr fs)))))
 
-;; Sweep the GEMM tiles: F16 (w not 0) over multiples of 8, F32 over odd lengths too.
+;; Fill a 4x4 tile through an F16 MATMUL of 4 weight rows of n lanes by 3 activation rows, which takes one tile of two
+;; rows and one of a single row. The third result repeats as the fourth. x is the arena, and out lies at an offset from
+;; it. test_abi_pins.aln pins every offset. Every address has the tag of an Android heap pointer.
+(def- fill-f16-tile ((w int) (x int) (out int) (n i64)) -> bool !ffi
+  (let* ((raw (a/c-buf-alloc 4608)) (m (a/c-tagged raw)) (plan (ffi-ptr-add m 3840)) (mem (ffi-ptr-add m 4096)) (tensors (ffi-ptr-add m 4224))
+         (rec (ffi-ptr-add m 4352)))
+    (put-words mem (list (cons 8 1)))
+    (put-words tensors (list (cons 20 1) (cons 32 n)))
+    (put-words rec (list (cons 0 6) (cons 16 1) (cons 20 2)))
+    (put-words plan (list (cons 16 2147483648) (cons 40 4) (cons 52 1) (cons 64 512) (cons 68 (fx* n 4)) (cons 84 1)
+                          (cons 96 16) (cons 100 16)))
+    (ffi-write-i64 plan 88 (- out x))
+    (ffi-write-i32 m 12 1)
+    (ffi-write-ptr m 48 (a/c-tagged w))
+    (ffi-write-ptr m 2120 tensors)
+    (ffi-write-ptr m 2128 plan)
+    (ffi-write-ptr m 2136 mem)
+    (ffi-write-ptr m 2144 (a/c-tagged x))
+    (ffi-write-ptr m 2400 (a/c-find-tier "neon"))
+    (let ((rc (x-exec-ops m rec 0 3 1)))
+      (put-words out (list (cons 48 (ffi-read-u32 out 0)) (cons 52 (ffi-read-u32 out 4)) (cons 56 (ffi-read-u32 out 8))
+                           (cons 60 (ffi-read-u32 out 12))))
+      (a/c-buf-free raw 4608)
+      (fx= rc 0))))
+
+;; Sweep the GEMM tiles, F16 when w is not 0, over lengths with and without a tail of 1 to 7 lanes.
 (def- chk-tile-lens ((sv int) (w int) (x int) (xp int) (out int) (ls (list i64))) -> bool !ffi
   (if (null ls)
     t
     (let ((n (car ls)))
       (x-fenv-enter sv)
-      (if (= w 0) (progn (x-dot-f32-4x4 xp xp n out) t) (fill-f16-tile w xp out n))
-      (x-fenv-leave sv)
-      (if (chk-tile-cells sv w x out n 0) (chk-tile-lens sv w x xp out (cdr ls)) nil))))
+      (let ((ok (if (= w 0) (progn (x-dot-f32-4x4 xp xp n out) t) (fill-f16-tile w x out n))))
+        (x-fenv-leave sv)
+        (if (and ok (chk-tile-cells sv w x out n 0)) (chk-tile-lens sv w x xp out (cdr ls)) nil)))))
 
 ;; Return true iff finite IEEE binary32 bit pattern u represents a value strictly less than 2.0f.
 (def- f32-bits-lt-2 ((u i64)) -> bool
@@ -300,7 +323,7 @@
                          nil
                          (progn
                            (fill-wf16 scratch wf16 0 r3)
-                           (if (not (and (chk-tile-lens sv wf16 x xp out (list 0 8 104 128))
+                           (if (not (and (chk-tile-lens sv wf16 x xp out (list 0 8 12 104 109 128))
                                          (chk-tile-lens sv 0 x xp out (list 0 7 13 128))))
                              nil
                              (and (init-expdiff sv x sc scr 0)

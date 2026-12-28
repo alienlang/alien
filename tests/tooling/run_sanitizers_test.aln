@@ -224,7 +224,6 @@
            (source (cond
                      ((equal name "speech") "ext/ml_mobile/ampk_ops_speech_s.als")
                      ((equal name "full_attn") "ext/ml_mobile/leaves/ampk_ops_full_attn_s.als")
-                     ((equal name "text") "ext/ml_mobile/text/ampk_ops_text_s.als")
                      ((equal name "math") "ext/ml_mobile/ampk_math_e10_s.als")
                      ((equal name "fenv")
                       (cat "ext/ml_mobile/runtime/ampk_fenv_" (if (s/starts-with host "aarch64") "a64" "x64") "_s.als"))
@@ -232,8 +231,9 @@
            (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
                          ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))
            (out (sh/path-join wd (cat "mlm_fp_" name ".o")))
-           (args (if (equal name "scalar")
-                   (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln"
+           (args (if (or (equal name "scalar") (equal name "text"))
+                   (append (list "build/alien-run" "--lib-dir" "lib"
+                                 (if (equal name "text") "ext/ml_mobile/text/build_text.aln" "ext/ml_mobile/build_scalar.aln")
                                  (car target) out) (cdr target))
                    (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "--verify-ir")
                            (if (equal name "full_attn")

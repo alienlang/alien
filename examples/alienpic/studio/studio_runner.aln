@@ -359,6 +359,8 @@
                     (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt out))
                    ((equal src "ext/ml_mobile/ampk_scalar_s.als")
                    (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" tgt out))
+                   ((equal src "ext/ml_mobile/text/ampk_ops_text_s.als")
+                    (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt out))
                    (t (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
                                  "--verify-ir" "--file" src "--out-obj" out)
                            (if (equal qdef "") nil (list "--quoted-def" qdef))))))

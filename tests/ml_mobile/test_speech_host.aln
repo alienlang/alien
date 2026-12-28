@@ -394,6 +394,17 @@
           f)
         1)))
 
+  ;; Signature of each synthetic Whisper package: XXH64 of the logits, the text KV cache and the logit mask, then 4 greedy
+  ;; tokens. The C operators that ampk_ops_text_s.als replaced gave these values. Other runs only have to match the first
+  ;; one, so a fault they share, like cross attention over the text cache, shows here alone.
+  (def- whisper-en-sig () -> str "b16d6377cc059d51:a712769f0d44df34:898a55edaebb0dd1:229,126,253,255")
+  (def- whisper-mu-sig () -> str "69a16bc82ecc43ec:14a089a7b81ba4ed:898a55edaebb0dd1:199,84,199,199")
+
+  ;; Compare a signature with its fixed value; returns failures (0 or 1).
+  (def- check-golden ((label str) (got str) (want str)) -> i64 (!io)
+    (if (equal got want) 0
+      (progn (print-err (cat "[FAIL] " label " golden: sig=" got " != " want)) 1)))
+
   ;; Run Whisper E2E across threads 1/2/4, GCC, UBSan, CLI usage checks, and (in --full) opt levels; returns (fails . sigs).
   (def run-whisper-matrix ((dir str) (bin str) (ubin str) (gbin str) (has-gcc bool) (full bool) (cl str)
                            (rt-obj str) (audited bool)) -> (pair i64 (list str)) (!io !fs !fs-ro !exec)
@@ -408,7 +419,8 @@
            (hot-ok (or (not audited) (and (equal (extract-field (cdr r-en) "hot_allocs=") "0")
                                            (equal (extract-field (cdr r-mu) "hot_allocs=") "0"))))
            (_h (if hot-ok nil (print-err "[FAIL] speech Whisper hot interval: encode/prefill/decode allocated or unchecked")))
-           (f0 (fx+ (fx+ (if (car r-en) 0 1) (if (car r-mu) 0 1)) (if hot-ok 0 1)))
+           (f0 (fx+ (fx+ (check-golden "whisper-en" s-en (whisper-en-sig)) (check-golden "whisper-mu" s-mu (whisper-mu-sig)))
+                    (if hot-ok 0 1)))
            (f1 (fx+ (check-whisper-run "whisper-en t=2" (list bin "whisper-e2e" wen "2") s-en audited)
                     (fx+ (check-whisper-run "whisper-en t=4" (list bin "whisper-e2e" wen "4") s-en audited)
                          (fx+ (check-whisper-run "whisper-mu t=2" (list bin "whisper-e2e" wmu "2") s-mu audited)

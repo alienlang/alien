@@ -55,9 +55,7 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#include "ampk_neon_f16.h"
 #define AMPK_HAVE_V4 1
-#define AMPK_F16_SC(h) ampk_neon_f16_to_f32(h)
 typedef float32x4_t ampk_v4f; typedef uint32x4_t ampk_v4u;
 AMPK_DEF_V4_OPS(return vld1q_f32(p), vst1q_f32(p, v), vdupq_n_f32(x), vdupq_n_u32(x),
                 vaddq_f32(a, b), vsubq_f32(a, b), vmulq_f32(a, b), vdivq_f32(a, b), vnegq_f32(a),
@@ -71,14 +69,10 @@ static inline ampk_v4f ampk_v4f_exp_kf_sc(ampk_v4f x, ampk_v4f *kf_out) {
     float32x4_t kf = vrndnq_f32(vmulq_n_f32(x, AMPK_EXP_INV_LN2)); *kf_out = kf;
     return vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(kf), vdupq_n_s32(127)), 23));
 }
-static inline void ampk_v4f_f16x8_arith(const uint8_t *p, ampk_v4f *w0, ampk_v4f *w1) {
-    float16x8_t h = vreinterpretq_f16_u8(vld1q_u8(p)); *w0 = vcvt_f32_f16(vget_low_f16(h)); *w1 = vcvt_high_f32_f16(h);
-}
 #elif defined(__wasm_simd128__)
 #include <wasm_simd128.h>
 #include "ampk_wasm_f16.h"
 #define AMPK_HAVE_V4 1
-#define AMPK_F16_SC(h) ampk_f16_to_f32(h)
 typedef v128_t ampk_v4f; typedef v128_t ampk_v4u;
 AMPK_DEF_V4_OPS(return wasm_v128_load(p), wasm_v128_store(p, v), wasm_f32x4_splat(x), wasm_i32x4_splat((int32_t)x),
                 wasm_f32x4_add(a, b), wasm_f32x4_sub(a, b), wasm_f32x4_mul(a, b), wasm_f32x4_div(a, b),
@@ -101,7 +95,6 @@ static inline void ampk_v4f_f16x8_arith(const uint8_t *p, ampk_v4f *w0, ampk_v4f
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #define AMPK_X64_SIMD 1
 #define AMPK_HAVE_V4 1
-#define AMPK_F16_SC(h) ampk_f16_to_f32(h)
 typedef float ampk_v4f __attribute__((vector_size(16)));
 typedef int32_t ampk_vi32x4 __attribute__((vector_size(16)));
 typedef uint32_t ampk_v4u __attribute__((vector_size(16)));
@@ -115,24 +108,6 @@ static inline ampk_v4f ampk_v4f_exp_kf_sc(ampk_v4f x, ampk_v4f *kf_out) {
     ampk_v4f magic = ampk_v4f_splat(12582912.0f), kf = (x * ampk_v4f_splat(AMPK_EXP_INV_LN2) + magic) - magic; *kf_out = kf;
     return ampk_v4u_f32((ampk_v4u)((__builtin_convertvector(kf, ampk_vi32x4) + (ampk_vi32x4){127, 127, 127, 127}) << 23));
 }
-__attribute__((noinline, unused)) static ampk_v4f ampk_x64_f16x4_slow(const uint8_t *p) {
-    float a[4]; for (int i = 0; i < 4; i++) a[i] = ampk_f16_to_f32(ampk_load_u16(p + 2u * (unsigned)i)); return ampk_v4f_ld(a);
-}
-static inline ampk_v4f ampk_x64_f16x4_to_f32x4(const uint8_t *p) {
-#if defined(__F16C__) && defined(__clang__) && defined(__FLT16_MANT_DIG__)
-    typedef _Float16 ampk_vf16x4 __attribute__((vector_size(8))); ampk_vf16x4 hv; AMPK_MEMCPY(&hv, p, 8); return __builtin_convertvector(hv, ampk_v4f);
-#elif defined(__F16C__) && !defined(__clang__)
-    typedef short ampk_vh16x8 __attribute__((vector_size(16))); uint16_t h[8] = {0}; AMPK_MEMCPY(h, p, 8); ampk_vh16x8 hv; AMPK_MEMCPY(&hv, h, 16); return __builtin_ia32_vcvtph2ps(hv);
-#else
-    uint16_t h[4]; AMPK_MEMCPY(h, p, 8);
-    ampk_v4u h4 = {h[0], h[1], h[2], h[3]}, ax = h4 & ampk_v4u_splat(0x7FFFu), is_z = (ampk_v4u)(ax == ampk_v4u_splat(0u));
-    if (__builtin_expect(ampk_v4u_any((ampk_v4u)((ax - ampk_v4u_splat(0x0400u)) >= ampk_v4u_splat(0x7800u)) & ~is_z), 0)) return ampk_x64_f16x4_slow(p);
-    return ampk_v4u_f32(((h4 & ampk_v4u_splat(0x8000u)) << 16) | (((ax + ampk_v4u_splat(0x1C000u)) << 13) & ~is_z));
-#endif
-}
-static inline void ampk_v4f_f16x8_arith(const uint8_t *p, ampk_v4f *w0, ampk_v4f *w1) { *w0 = ampk_x64_f16x4_to_f32x4(p); *w1 = ampk_x64_f16x4_to_f32x4(p + 8u); }
-#else
-#define AMPK_F16_SC(h) ampk_f16_to_f32(h)
 #endif
 #undef AMPK_DEF_V4_OPS
 
@@ -177,8 +152,19 @@ AMPK_INTERNAL float ampk_math_e10_log10_f32(float x);
 AMPK_INTERNAL float ampk_math_e10_silu_f32(float x);
 AMPK_INTERNAL float ampk_math_e10_gelu_f32(float x, int64_t variant);
 AMPK_INTERNAL int64_t ampk_math_e10_silu_swiglu_row_f32(AMPK_RO, AMPK_RO, AMPK_RW, int64_t has_up);
-/* Row leaves of ampk_ops_text_s.o that take addresses: RoPE of one head, and binary32 to a binary16 KV row. */
-AMPK_INTERNAL int64_t ampk_tx_rope_head(int64_t src, int64_t dst, int64_t cos_r, int64_t sin_r, int64_t hd, int64_t mode), ampk_tx_f16_row(int64_t src, int64_t dst, int64_t n);
+/* Row leaves of ampk_ops_text_s.o that take addresses: RoPE of one head, a KV row of tensor type fmt, and one of nb quantized blocks. The
+ * binary16 dot product, on native targets only, takes a pointer to its row x and 9 lanes of temporaries. */
+AMPK_INTERNAL int64_t ampk_tx_rope_head(int64_t src, int64_t dst, int64_t cos_r, int64_t sin_r, int64_t hd, int64_t mode), ampk_tx_kv_row(int64_t src, int64_t dst, int64_t n, int64_t fmt), ampk_tx_q8_row(int64_t src, int64_t dst, int64_t nb);
+#if defined(__wasm__)
+static inline float ampk_dot_f16_f32(const uint8_t *w_f16, const float *x, size_t n) {
+    AMPK_REDUCE8_LOOP(n, (void)0, { ampk_v4f w0; ampk_v4f w1; ampk_v4f_f16x8_arith(w_f16 + 2u * e, &w0, &w1);
+        p03 = ampk_v4f_add(p03, ampk_v4f_mul(w0, ampk_v4f_ld(x + e))); p47 = ampk_v4f_add(p47, ampk_v4f_mul(w1, ampk_v4f_ld(x + e + 4u)));
+    }, p[e & 7u] += ampk_f16_to_f32(ampk_load_u16(w_f16 + 2u * e)) * x[e]);
+}
+#else
+AMPK_INTERNAL float ampk_tx_dot_f16(const uint8_t *w, const void *x, int64_t n, float *tmp);
+static inline float ampk_dot_f16_f32(const uint8_t *w_f16, const float *x, size_t n) { float tmp[9]; return ampk_tx_dot_f16(w_f16, &x, (int64_t)n, tmp); }
+#endif
 
 /* Thin target-uniform static inline wrappers forwarding to Typed Alien-S math leaves. */
 static inline float ampk_sqrt_f32(float f) { return ampk_math_e10_sqrt_f32(f); }
@@ -204,12 +190,7 @@ static inline float ampk_expdiff_f32(float a, float b) { return ampk_math_e10_ex
 static inline float ampk_log_f32(float x) { return ampk_math_e10_log_f32(x); }
 static inline float ampk_log10_f32(float x) { return ampk_math_e10_log10_f32(x); }
 static inline float ampk_gelu_f32(float x, uint32_t variant) { return ampk_math_e10_gelu_f32(x, variant); }
-/* Keep lane conversion, division and interleave intrinsics until v128 supports them. */
-static inline float ampk_dot_f16_f32(const uint8_t *w_f16, const float *x, size_t n) {
-    AMPK_REDUCE8_LOOP(n, (void)0, { ampk_v4f w0; ampk_v4f w1; ampk_v4f_f16x8_arith(w_f16 + 2u * e, &w0, &w1);
-        p03 = ampk_v4f_add(p03, ampk_v4f_mul(w0, ampk_v4f_ld(x + e))); p47 = ampk_v4f_add(p47, ampk_v4f_mul(w1, ampk_v4f_ld(x + e + 4u)));
-    }, p[e & 7u] += AMPK_F16_SC(ampk_load_u16(w_f16 + 2u * e)) * x[e]);
-}
+/* Keep lane division and comparison intrinsics until v128 supports them. */
 AMPK_FINLINE float ampk_sum_mode_f32(const float *x, float mean, size_t n, int mode) {
     AMPK_REDUCE8_LOOP(n, ampk_v4f vm = ampk_v4f_splat(mean), { ampk_v4f v0 = ampk_v4f_ld(x + e); ampk_v4f v1 = ampk_v4f_ld(x + e + 4u);
         if (mode == 2) { v0 = ampk_v4f_sub(v0, vm); v1 = ampk_v4f_sub(v1, vm); }
@@ -274,6 +255,5 @@ static inline int ampk_silu_swiglu_row_f32(const float *gate, const float *up, f
 #endif
     return (j < n) ? ampk_silu_swiglu_scalar_n(gate + j, up ? (up + j) : NULL, dst + j, n - j) : AMPK_OK;
 }
-#undef AMPK_F16_SC
 #undef AMPK_FINLINE
 #endif /* AMPK_MATH_H */

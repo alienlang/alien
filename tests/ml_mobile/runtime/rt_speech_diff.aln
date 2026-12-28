@@ -8,9 +8,7 @@
 
   (extern-c c-exec-audio "ampk_exec_audio_encode" ((m c-ptr)) -> i32)
   (extern-c c-exec-vad "ampk_exec_vad_step" ((m c-ptr)) -> i32)
-  ;; scale is a C float. It is declared f64 because an f32 argument is converted from f64, which quiets a signaling NaN.
-  ;; Both native ABIs pass a float in the low half of the register that an f64 fills, so the word in its low half arrives as is.
-  (extern-c c-cross-attn "ampk_exec_cross_attn" ((m c-ptr) (views c-ptr) (layer u32) (scale f64) (nq u32)) -> i32)
+  (extern-c c-exec-ops "ampk_exec_ops" ((m c-ptr) (r c-ptr) (pos u32) (n u32) (terminal i32)) -> i32)
   (extern-c c-exec-logit-rules "ampk_exec_logit_rules" ((m c-ptr) (hlen u32)) -> i32)
   (extern-c c-grammar-state "ampk_whisper_grammar_state"
             ((wm c-ptr) (hist c-ptr) (len u32) (out-hl c-ptr) (out-hn c-ptr)) -> u32)
@@ -19,6 +17,15 @@
 
   ;; Borrow the embedded Whisper metadata from a live or miniature model (pinned by mlm_abi_pins.aln).
   (def whisper-meta ((m int)) -> int !ffi (if (= m 0) 0 (ffi-ptr-add m 2476)))
+
+  ;; Run CROSS_ATTN of layer 0 on the two views at vs over nq rows. Its record takes the raw binary32 bits of the scale,
+  ;; because a float argument would quiet a signaling NaN.
+  (def- c-cross-attn ((m int) (vs int) (scale-bits i64) (nq i64)) -> i64 (!ffi)
+    (let ((r (fc/xalloc 64)))
+      (ffi-write-i32 r 0 28)
+      (ffi-memcpy (ffi-ptr-add r 12) vs 8)
+      (ffi-write-i32 r 60 scale-bits)
+      (let ((rc (c-exec-ops m r 0 nq 1))) (fc/xfree r) rc)))
 
   ;; Pack one PLAN op record in Pure Alien and execute it via audio_encode or vad_step.
   (def- c-sp-exec-op ((e int) (is-audio i64) (op i64) (fl i64) (n-ops i64)
@@ -535,7 +542,7 @@
                                        (and (md/check-rc "CROSS_KV without ENCODER_KV"
                                                          (c-sp-exec-op e 1 (op-cross-kv) 0 2 vs ints 0) 8)
                                             (md/check-rc "CROSS_ATTN without ENCODER_KV"
-                                                         (c-cross-attn (md/mini-model e) vs 0 (bits->f64 sc-u) nq) 8)
+                                                         (c-cross-attn (md/mini-model e) vs sc-u nq) 8)
                                             (not (fx= (md/mini-set-role e (role-ekv) pekv0 (fx* 2 ekv-sz)) 0))
                                             (md/check-rc "CROSS_KV" (c-sp-exec-op e 1 (op-cross-kv) 0 2 vs ints 0) 0)
                                             (md/check-u8-exact "CROSS_KV" pekv wkv ekv-sz)
@@ -543,7 +550,7 @@
                                             (not (fx= (md/mini-set-role e (role-ekv) pekv ekv-sz) 0))
                                             (md/mini-view-pair e vs v2 v3)
                                             (md/check-rc "CROSS_ATTN"
-                                                         (c-cross-attn (md/mini-model e) vs 0 (bits->f64 sc-u) nq) 0)
+                                                         (c-cross-attn (md/mini-model e) vs sc-u nq) 0)
                                             (md/check-u32-bits "CROSS_ATTN" po wo qn))))))))
                 (fc/xfree wkv)
                 (fc/xfree wo)

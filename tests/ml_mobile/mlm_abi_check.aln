@@ -275,11 +275,103 @@
                  (print (cat "[PASS] " label ": ampk_run_s.als mirrors ampk_model (offsets + pointer types)")) 0)
                 (t 1))))))))
 
+  ;; Records of the text leaf that mirror a C type, as (record, C type, fields). A field is its own C path or NAME=PATH.
+  ;; Arrays that stand for named C fields list every element. Those over an opaque part list the first and last one.
+  (def- text-structs () -> (list (list str))
+    (list (list "ten" "ampk_ten_ref" "dt layout d0 rows q s")
+          (list "txtok" "ampk_tok_info"
+                (cat "sec size=sec_size words[0]=family words[1]=vocab words[2]=merges words[3]=ranges words[4]=blob_bytes "
+                     "words[5]=specials words[6]=special_bytes offs[0]=tok_tab_off offs[1]=merge_off offs[2]=range_off "
+                     "offs[3]=blob_off trie nodes[0]=trie_nodes nodes[1]=has_user_defined vocab=vocab_idx "
+                     "ids[0]=vocab_idx_len ids[1]=byte_tok[0] ids[256]=byte_tok[255]"))
+          (list "model" "ampk_model"
+                (cat "head[0]=state head[1]=committed_pos head[2]=eff_ctx eff_threads rest[0]=weights_mode "
+                     "rest[1]=ledger_slot rest[2]=has_tok rest[3]=max_stack_used slab=slab_base slab_size "
+                     "weights=weights_base weights_size map=weights_map_base sizes[0]=weights_map_size "
+                     "sizes[1]=owned_bytes sizes[2]=budget_b sizes[3]=budget_b_cg pi[0]=pi.file_size "
+                     "pi[70]=pi.unknown_optional meta=pi.meta lay[0]=lay.r0_off lay[13]=lay.slab_size "
+                     "per_thread=lay.per_thread_scratch kv_row=lay.kv_row_bytes kv_head=lay.kv_head_stride "
+                     "kv_side=lay.kv_side_stride kv_layer=lay.kv_layer_stride lay_rest[0]=lay.plan_work_off "
+                     "lay_rest[16]=lay.vis_ws_size tok meta_sec tensors=tensors_sec plan=plan_sec mem=memplan_sec "
+                     "r2=r2_static r3=r3_kv r4=r4_scratch r0=r0_bounce roles[0]=role_ptr[0] roles[1]=role_ptr[1] "
+                     "roles[2]=role_ptr[2] roles[3]=role_ptr[3] logits=role_ptr[AMPK_ROLE_LOGITS_OUT] "
+                     "roles5[0]=role_ptr[5] roles5[1]=role_ptr[6] roles5[2]=role_ptr[7] "
+                     "encoder_kv=role_ptr[AMPK_ROLE_ENCODER_KV] roles9[0]=role_ptr[9] roles9[1]=role_ptr[10] "
+                     "roles9[2]=role_ptr[11] roles9[3]=role_ptr[12] roles9[4]=role_ptr[13] role_size[0] role_size[13] "
+                     "tier pool par_run par_run_dyn record_sp step_first_op step_op_count"))))
+
+  ;; Assert the offset, the size and whether it is a pointer of each field, one line per field.
+  (def- text-field-pins ((fields (list str)) (ty str) (cty str)) -> str
+    (if (null fields) ""
+      (let* ((f (car fields)) (eq (s/index-of f "=")) (name (if (< eq 0) f (sub f 0 eq)))
+             (path (if (< eq 0) f (sub f (+ eq 1) (len f)))))
+        (cat "PIN(" ty ", " name ", " cty ", " path ");\n" (text-field-pins (cdr fields) ty cty)))))
+
+  ;; The pins of every record.
+  (def- text-record-pins ((records (list (list str)))) -> str
+    (if (null records) ""
+      (let ((r (car records)))
+        (cat (text-field-pins (s/split-ws (nth 2 r)) (car r) (cadr r)) (text-record-pins (cdr records))))))
+
+  ;; Whether a table of fields states name, as a whole or by element.
+  (def- states-p ((fields (list str)) (name str)) -> bool
+    (and (pairp fields)
+         (or (equal (car fields) name) (s/starts-with (car fields) (cat name "=")) (s/starts-with (car fields) (cat name "["))
+             (states-p (cdr fields) name))))
+
+  ;; The first field of record ty in the compiler's own header that the table leaves out, or an empty string.
+  (def- unpinned ((rows (list (pair str i64))) (ty str) (fields (list str))) -> str
+    (if (null rows) ""
+      (let ((pre (cat ty "_OFF_")) (key (caar rows)))
+        (if (and (s/starts-with key pre) (not (states-p fields (sub key (len pre) (len key))))) key
+          (unpinned (cdr rows) ty fields)))))
+
+  ;; The same for every record. A record that is not in the header is reported as a whole.
+  (def- unpinned-any ((records (list (list str))) (rows (list (pair str i64)))) -> str
+    (if (null records) ""
+      (let* ((r (car records)) (miss (unpinned rows (car r) (s/split-ws (nth 2 r)))))
+        (cond ((< (abi-number (cat (car r) "_SIZEOF") rows) 0) (car r))
+              ((equal miss "") (unpinned-any (cdr records) rows))
+              (t miss)))))
+
+  ;; The records of the text leaf against the C headers, for one target. The leaf's header must also compile as C++20.
+  (def- check-text-leaf ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((label (cat "abi pins text leaf " c-target)) (stem (cat dir "/text_leaf_" c-target)) (abi (cat stem ".h")))
+      (if (null cc)
+        (tc/skip (cat label ": clang not found"))
+        (let ((b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt (cat stem ".o")
+                                    "--emit-header" abi "--emit-struct-defs") "")))
+          (if (not (fx= (at b 0) 0))
+            (progn (print-err (cat "[FAIL] " label ": " (at b 1) (at b 2))) 1)
+            (let* ((flags (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) ""))
+                   ;; Only the records count here. The leaf spells some pointer parameters as byte pointers, so these prototypes
+                   ;; would clash with those of C under their own names.
+                   (src (cat "#define ampk_tx_view_ten leaf_view_ten\n#define ampk_dot_f32_mt leaf_dot_mt\n"
+                             "#define ampk_dot_f32_4x4 leaf_dot_4x4\n#define ampk_tx_dot_f16 leaf_dot_f16\n"
+                             "#define ampk_decode_op_rec leaf_decode_op_rec\n"
+                             "#include \"" abi "\"\n#undef ampk_tx_view_ten\n#undef ampk_dot_f32_mt\n"
+                             "#undef ampk_dot_f32_4x4\n#undef ampk_tx_dot_f16\n#undef ampk_decode_op_rec\n"
+                             "#include \"ampk_rt_internal.h\"\n"
+                             "#define PTR(S, F) (__builtin_classify_type(((S *)0)->F) == 5)\n"
+                             "#define PIN(S, F, T, C) _Static_assert(offsetof(S, F) == offsetof(T, C) && "
+                             "sizeof(((S *)0)->F) == sizeof(((T *)0)->C) && PTR(S, F) == PTR(T, C), #S \".\" #F \" vs \" #C)\n"
+                             (text-record-pins (text-structs))))
+                   (r (sh/exec-cmd (cons cc (append flags (list "-x" "c" "-fsyntax-only" "-"))) src))
+                   (x (sh/exec-cmd (append (list cc "-x" "c++" "-std=c++20" "-ffreestanding" "-fsyntax-only")
+                                           (append (if (equal c-target "wasm32") (list "--target=wasm32-unknown-unknown") nil) (list abi))) ""))
+                   (miss (unpinned-any (text-structs) (alien-offsets (s/split-lines (read-file abi)) nil))))
+              (cond
+                ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label ": " (at r 2))) 1)
+                ((not (fx= (at x 0) 0)) (print-err (cat "[FAIL] " label " as C++20: " (at x 2))) 1)
+                ((not (equal miss "")) (print-err (cat "[FAIL] " label ": no pin for " miss)) 1)
+                (t (print (cat "[PASS] " label ": every field of Ten, TxTok and Model matches C (offset, size, pointer)")) 0))))))))
+
   ;; Check every row with every compiler, reporting each run; returns failures and skip marks.
   (def check-all ((dir str) (jni-dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((host (check-run-leaves dir (tc/find-clang) "x86-64-none" "host"))
-           (wasm (check-run-leaves dir (tc/find-wasm-clang dir) "wasm32-none" "wasm32")))
-      (check-jobs (jobs dir t t) dir jni-dir t (fx+ (check-harness-jobs dir jni-dir) (fx+ host wasm)))))
+    (let* ((cc (tc/find-clang)) (wcc (tc/find-wasm-clang dir))
+           (run (fx+ (check-run-leaves dir cc "x86-64-none" "host") (check-run-leaves dir wcc "wasm32-none" "wasm32")))
+           (text (fx+ (check-text-leaf dir cc "x86-64-none" "host") (check-text-leaf dir wcc "wasm32-none" "wasm32"))))
+      (check-jobs (jobs dir t t) dir jni-dir t (fx+ (check-harness-jobs dir jni-dir) (fx+ run text)))))
 
   ;; Whether every row matches under each compiler present. Silent unless a row differs. jni-dir is "" for a script that
   ;; does not use the JNI rows.

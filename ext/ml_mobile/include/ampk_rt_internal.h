@@ -184,14 +184,11 @@ static inline void ampk_view_ten(const ampk_model *m, uint32_t vid, ampk_ten_ref
     if (ampk_tx_view_ten((int64_t)(uintptr_t)m->tensors_sec, (int64_t)(uintptr_t)m->plan_sec, (int64_t)(uintptr_t)m->weights_base, vid, out, sizeof *out) != 0) __builtin_trap(); /* A size mismatch leaves out unset. */
 }
 static inline const float *ampk_view_ten_f32(const ampk_model *m, uint32_t vid) { ampk_ten_ref t; ampk_view_ten(m, vid, &t); return (const float *)(const void *)t.q; }
-void ampk_f16_dot_4x2(const uint8_t *w_f16, size_t w_stride, const uint8_t *const *x_ptrs, size_t n, float *out, size_t out_stride);
-int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx);
+/* Run fn over total items in the pool, balanced when dyn is set. */
+int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx, int dyn);
 int ampk_store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt);
-int ampk_op_norm(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v, uint32_t dim, float eps, uint32_t n);
-int ampk_op_quant_a8(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t dim, uint32_t n);
-int ampk_op_matmul(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t n);
-int ampk_op_elem(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v, uint32_t i0, uint32_t i1, uint32_t pos, uint32_t n);
-int ampk_op_kv_attn(const ampk_model *m, const uint32_t *v, const uint8_t *kv_base, uint64_t layer_stride, uint64_t side_stride, uint64_t head_stride, uint64_t row_bytes, uint32_t layer, float scale, uint32_t pos, uint32_t n, int is_causal, uint32_t vis_fixed);
+/* Run the text operator r over n rows from pos on, or the STEP program when r is NULL. Only run_terminal runs LOGITS and LOGIT_RULES. CROSS_ATTN without an encoder cache is AMPK_ERR_BACKEND in every build. */
+int ampk_exec_ops(const ampk_model *m, const ampk_op_rec *r, uint32_t pos, uint32_t n, int run_terminal);
 int ampk_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
 AMPK_INTERNAL int ampk_whisper_parse_meta(ampk_model *m, const uint8_t *tail, uint64_t tail_len, ampk_err *e);
 AMPK_INTERNAL uint32_t ampk_whisper_grammar_step(const ampk_whisper_meta *wm, uint32_t st, int32_t tok, uint32_t idx, uint32_t *io_hdr_len, int *io_has_nots);
@@ -229,7 +226,6 @@ static inline int ampk_validate_loaded_sections(ampk_model *m, uint8_t *r1, uint
         return ampk_whisper_parse_meta(m, (const uint8_t *)m->meta_sec + AMPK_META_PREFIX_BYTES, meta_end > AMPK_PREFIX_BYTES ? meta_end - AMPK_PREFIX_BYTES : 0u, e);
     return AMPK_OK;
 }
-int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n);
 int ampk_exec_audio_encode(ampk_model *m);
 int ampk_exec_vad_step(ampk_model *m);
 int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v, uint32_t v_out, uint32_t rows, float scale);

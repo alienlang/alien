@@ -573,8 +573,9 @@
 
   ;; Leaves that both arms link: math, piece boundaries, and the row exponential of the text operators.
   (def- shared-objs ((tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
-    (list (math-obj tgt dir) (tc/view-obj tgt dir)
-          (tc/leaf-obj "ext/ml_mobile/text/ampk_ops_text_s.als" tgt dir (list "--allow-fp-simd"))))
+    (let ((text (cat dir "/text-" tgt ".o")))
+      (checked (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt text))
+      (list (math-obj tgt dir) (tc/view-obj tgt dir) text)))
 
   ;; Constants that only the pinned reference blobs still read. No shipping header declares them.
   (def- reference-defs () -> (list str)
