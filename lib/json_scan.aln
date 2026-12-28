@@ -2,7 +2,7 @@
 
 (module json_scan
   (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p strbuf-push-json-f64! push-json-f64!
-          json-valid-p swar8-u64 swar8-hit swar8-eq swar8-range swar-bad-u64 swar-bad-u32)
+          json-valid-p hex4-word swar8-u64 swar8-hit swar8-eq swar8-range swar-bad-u64 swar-bad-u32)
 
   ;; Replicates byte c (0..255) across all 8 lanes of a u64 using fixnum immediates (zero BigInt boxing).
   (defmacro swar8-u64 (c)
@@ -278,20 +278,20 @@
       (let ((b (byte s i)))
         (if (or (fx= b 32) (fx= b 10) (fx= b 13) (fx= b 9)) (jv-ws s (fx+ i 1) n) i))))
 
-  ;; Decode one hex nibble at byte b, or -1 if invalid.
-  (def- jv-hex ((b i64)) -> i64
-    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1)))
+  ;; Decode four ASCII hex lanes in a u32. A lane's bit 7 marks a digit or a case-folded letter.
+  ;; All sums fit in each lane, so carries cannot affect neighboring bytes.
+  (defmacro hex4-word (word)
+    `(let* ((hx--w ,word) (hx--x (fxand hx--w 2139062143)) (hx--l (fxor hx--x 538976288))
+            (hx--ok (fxxor (fxxor (fx+ hx--x 1347440720) (fx+ hx--x 1179010630))
+                           (fxxor (fx+ hx--l 522133279) (fx+ hx--l 421075225)))))
+       (if (not (fx= (fxand (fxor hx--w (fxxor hx--ok 2155905152)) 2155905152) 0)) -1
+         (let* ((hx--d (fx+ (fxand hx--w 252645135) (fx* (fxand (fxshr hx--w 6) 16843009) 9)))
+                (hx--p (fxand (fxor (fxshl hx--d 4) (fxshr hx--d 8)) 16711935)))
+           (fxor (fxshl (fxand hx--p 255) 8) (fxshr hx--p 16))))))
 
-  ;; Decode four hex digits s[i..i+4) as a 16-bit code unit, or -1 if out of range or invalid.
+  ;; Decode four hex digits at s[i..i+4), returning -1 on invalid input or truncation.
   (def- jv-hex4 ((s str) (i i64) (n i64)) -> i64
-    (if (fx> (fx+ i 4) n) -1
-      (let* ((w (bytes-u32-at s i))
-             (h0 (jv-hex (fxand w 255))) (h1 (jv-hex (fxand (fxshr w 8) 255)))
-             (h2 (jv-hex (fxand (fxshr w 16) 255))) (h3 (jv-hex (fxshr w 24))))
-        (if (fx< (fxor h0 (fxor h1 (fxor h2 h3))) 0) -1
-          (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))))
+    (if (fx> (fx+ i 4) n) -1 (hex4-word (bytes-u32-at s i))))
 
   ;; Validate a JSON string starting at the byte AFTER the opening '"'; returns index past closing '"' or -1.
   ;; A carry-free u64 word settles the usual short key or value before scan-plain-full, which applies directly

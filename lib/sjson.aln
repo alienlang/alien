@@ -768,16 +768,9 @@
   (def- scan-digits ((s str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (not (digit-p (byte s i)))) i (scan-digits s (fx+ i 1) n)))
 
-  ;; Parses four hexadecimal digits at s[i..i+4) from one u32 load, returning 0..65535 or -1 if invalid.
-  ;; Bit 7 of each ok lane is set only for '0'..'9' or a case-folded 'a'..'f'; no lane sum can carry into the next.
+  ;; Decode a bounded Unicode escape, returning -1 on truncation or an invalid hex digit.
   (def- parse-hex4 ((s str) (i i64) (n i64)) -> i64
-    (if (fx> (fx+ i 4) n) -1
-      (let* ((w (bytes-u32-at s i)) (x (fxand w 2139062143)) (l (fxor x 538976288))
-             (ok (fxxor (fxxor (fx+ x 1347440720) (fx+ x 1179010630)) (fxxor (fx+ l 522133279) (fx+ l 421075225)))))
-        (if (not (fx= (fxand (fxor w (fxxor ok 2155905152)) 2155905152) 0)) -1
-          (let* ((d (fx+ (fxand w 252645135) (fx* (fxand (fxshr w 6) 16843009) 9)))
-                 (p (fxand (fxor (fxshl d 4) (fxshr d 8)) 16711935)))
-            (fxor (fxshl (fxand p 255) 8) (fxshr p 16)))))))
+    (if (fx> (fx+ i 4) n) -1 (scan/hex4-word (bytes-u32-at s i))))
 
   ;; Decodes the \uXXXX escape at s[j..n) and the \uYYYY a high surrogate needs after it (the only results >= 65536).
   ;; Returns the code point, or -1 bad escape, -2 lone low surrogate, -3 lone high surrogate, -4 bad low surrogate.
