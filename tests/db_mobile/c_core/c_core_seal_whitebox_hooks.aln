@@ -1,0 +1,146 @@
+;;; tests/db_mobile/c_core/c_core_seal_whitebox_hooks.aln -- Allocator and seal hooks of c_core_seal_whitebox_suite.aln.
+;;;
+;;; seal_sdk_e2e_suite.aln compiles adm_core.c with malloc and free renamed to the exports below. Part of the allocations and the
+;;; seal operations run on the engine's thread, which is foreign to the suite's Alien runtime, so this is a --lib object with its
+;;; own. Word 1 of the suites keeps the state (131264 bytes). The suite reads and writes its first words while the engine is idle:
+;;;   0, 1 (offsets 0, 8): record allocations; fill them with A5h
+;;;   2: allocation that fails, counted down (0: none)
+;;;   3: recorded blocks of at least this size (0: none) are checked for zeros when freed
+;;;   4, 5: recorded blocks; size of the last one that was freed as zeros
+;;;   6 to 8: plaintext of a log unseal over 1 MiB, its size, whether it was freed as zeros
+;;;   9: log unseals claim 16 MiB + 1
+;;;   10, 11: plaintext that segment opens return instead of their own (0: none), its size; 12: opens that got it
+;;;   13, 14: the real segment_open and log_unseal
+;;; A mutex follows at 128 and the table of recorded blocks at 192: 8192 entries of an address (0: free) and a size.
+
+(import adm_test_ffi :as tf)
+(import adm_abi :only (abi-call abi-callback abi-const abi-export abi-extern))
+
+(abi-extern c-malloc "malloc")
+(abi-extern c-free "free")
+(extern-c c-abort "abort" () -> void)
+(extern-c c-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+(extern-c c-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+
+;; Word i of the state s.
+(def- wb ((s int) (i i64)) -> int !ffi (ffi-read-i64 s (fx* 8 i)))
+
+;; Stores v in word i of the state s.
+(def- wb! ((s int) (i i64) (v int)) -> i64 !ffi (ffi-write-i64 s (fx* 8 i) v) 0)
+
+;; Takes and releases the mutex of the state.
+(def- lock ((s int)) -> i64 !ffi (c-lock (ffi-ptr-add s 128)))
+(def- unlock ((s int)) -> i64 !ffi (c-unlock (ffi-ptr-add s 128)))
+
+;; Entries of the table, a power of two.
+(def- cap () -> i64 8192)
+
+;; The entry after or before i by d places.
+(def- wrap-at ((i i64)) -> i64 (fxand i (fx- (cap) 1)))
+
+;; Address of entry i.
+(def- entry ((s int) (i i64)) -> int !ffi (ffi-ptr-add s (fx+ 192 (fx* 16 i))))
+
+;; Entry where the search for block p starts.
+(def- home ((p int)) -> i64 (let ((x (tf/i64-of p))) (wrap-at (fxxor (fx/ x 16) (fx/ x 131072)))))
+
+;; The entry of block p, or the free one where it belongs. At most half of the table is in use.
+(def- find ((s int) (p int) (i i64)) -> i64 !ffi
+  (let ((q (ffi-read-ptr (entry s i) 0))) (if (or (= q 0) (= q p)) i (find s p (wrap-at (fx+ i 1))))))
+
+;; Forgets all allocations and sets words 0 to 3.
+(def- reset ((track i64) (poison i64) (fail i64) (wipe-min i64)) -> i64 !ffi
+  (let ((s (tf/word 1)))
+    (lock s)
+    (tf/mem-set (entry s 0) 0 (fx* 16 (cap)))
+    (wb! s 0 track) (wb! s 1 poison) (wb! s 2 fail) (wb! s 3 wipe-min)
+    (tf/mem-set (ffi-ptr-add s 32) 0 40)
+    (unlock s)
+    0))
+
+;; Counts down to a planned failure; true iff this allocation is the one that fails.
+(def- fails-now ((s int)) -> bool !ffi
+  (let ((n (wb s 2))) (and (> n 0) (progn (wb! s 2 (- n 1)) (= n 1)))))
+
+;; Records block p of sz bytes; the caller holds the mutex.
+(def- record ((s int) (p int) (sz int)) -> i64 (!io !ffi)
+  (if (>= (wb s 4) (fx/ (cap) 2))
+    (progn (print-err "[FAIL] the allocation tracker is full") (c-abort) -1)
+    (let ((e (entry s (find s p (home p)))))
+      (if (= (ffi-read-ptr e 0) 0) (wb! s 4 (+ (wb s 4) 1)) 0)
+      (ffi-write-ptr e 0 p) (ffi-write-u64 e 8 sz)
+      0)))
+
+;; malloc of adm_core.c.
+(def- hooked-malloc ((sz int)) -> int (!io !ffi)
+  (let ((s (tf/word 1)))
+    (lock s)
+    (let ((none (fails-now s)) (track (not (= (wb s 0) 0))) (poison (not (= (wb s 1) 0))))
+      (unlock s)
+      (let ((p (if none 0 (c-malloc sz))))
+        (if (and poison (not (= p 0))) (tf/mem-set p 165 (tf/i64-of sz)) 0)
+        (if (and track (not (= p 0))) (progn (lock s) (record s p sz) (unlock s)) 0)
+        p))))
+
+;; True iff the n bytes at p are all zeros.
+(def- zeros-p ((p int) (n i64)) -> bool !ffi
+  (or (fx<= n 0) (and (fx= (ffi-read-u8 p 0) 0) (tf/mem-eq p (ffi-ptr-add p 1) (fx- n 1)))))
+
+;; Closes the hole at entry i: moves back every later entry of the run that may stay reachable from its home only that way.
+(def- close-hole ((s int) (hole i64) (i i64)) -> i64 !ffi
+  (let* ((e (entry s i)) (q (ffi-read-ptr e 0)))
+    (cond
+      ((= q 0) (ffi-write-ptr (entry s hole) 0 0) 0)
+      ((fx>= (wrap-at (fx- i (home q))) (wrap-at (fx- i hole))) (tf/mem-copy (entry s hole) e 16) (close-hole s i (wrap-at (fx+ i 1))))
+      (t (close-hole s hole (wrap-at (fx+ i 1)))))))
+
+;; Drops the recorded block at entry i, noting its size when it is big enough and all zeros.
+(def- drop-block ((s int) (p int) (i i64)) -> i64 !ffi
+  (let ((sz (ffi-read-u64 (entry s i) 8)) (least (wb s 3)))
+    (if (and (> least 0) (>= sz least) (zeros-p p (tf/i64-of sz))) (wb! s 5 sz) 0)
+    (wb! s 4 (- (wb s 4) 1))
+    (close-hole s i (wrap-at (fx+ i 1)))))
+
+;; free of adm_core.c.
+(def- hooked-free ((p int)) -> i64 !ffi
+  (if (= p 0)
+    0
+    (let ((s (tf/word 1)))
+      (lock s)
+      (if (= p (wb s 6)) (progn (wb! s 8 (if (zeros-p p (tf/i64-of (wb s 7))) 1 0)) (wb! s 6 0)) 0)
+      (let ((i (find s p (home p)))) (if (= (ffi-read-ptr (entry s i) 0) 0) 0 (drop-block s p i)))
+      (unlock s)
+      (c-free p)
+      0)))
+
+;; segment_open: the captured plaintext while there is one and it fits.
+(def- open-segment ((kr int) (kind int) (in int) (il int) (dst int) (room int)) -> int !ffi
+  (let* ((s (tf/word 1)) (n (wb s 11)) (captured (not (= (wb s 10) 0))))
+    (if captured (wb! s 12 (+ (wb s 12) 1)) 0)
+    (if (and captured (<= n room))
+      (progn (tf/mem-copy dst (wb s 10) (tf/i64-of n)) n)
+      (abi-call "AdmShell.seal_ops.segment_open" (wb s 13) kr kind in il dst room))))
+
+;; The result of an unseal that claims one byte more than a log may have.
+(def- too-much ((dst int) (room int)) -> int !ffi
+  (let ((n (fx+ (abi-const "ADM_ADMQ_MAX_BYTES") 1))) (if (< room n) 0 (progn (tf/mem-set dst 119 n) n))))
+
+;; log_unseal: watches the buffer of a plaintext over 1 MiB.
+(def- unseal-log ((kr int) (in int) (il int) (dst int) (room int)) -> int !ffi
+  (let* ((s (tf/word 1))
+         (rc (if (= (wb s 9) 0) (abi-call "AdmShell.seal_ops.log_unseal" (wb s 14) kr in il dst room) (too-much dst room))))
+    (if (> rc (abi-const "ADM_LOAD_CHUNK_BYTES"))
+      (progn (lock s) (wb! s 6 dst) (wb! s 7 rc) (wb! s 8 0) (unlock s))
+      0)
+    rc))
+
+;; Address of open-segment (0) or of unseal-log (1).
+(def- seal-hook ((k i64)) -> int !ffi
+  (if (fx= k 0)
+    (abi-callback "AdmShell.seal_ops.segment_open" open-segment)
+    (abi-callback "AdmShell.seal_ops.log_unseal" unseal-log)))
+
+(abi-export "swb_malloc" hooked-malloc "malloc")
+(abi-export "swb_free" hooked-free "free")
+(export-c "swb_reset" reset ((track i64) (poison i64) (fail i64) (wipe-min i64)) -> i32 :on-error -1)
+(export-c "swb_seal_hook" seal-hook ((k i32)) -> c-ptr)

@@ -1,11 +1,11 @@
 ;;; tests/db_mobile/c_core/c_core_integration_suite.aln -- Pure-Alien Multi-Profile Native C11 Core Integration Suite.
 ;;; Covers Profile 1 (core + fork/SIGKILL + R2 mmap + ADMS v2), Profile 2 (search + OP-OPEN-DEFS + deferred ADMF),
 ;;; Profile 3 (full + ADMH v1 + R2 P2 vector host + serve-loop child), direct R1 shell child, cross-profile
-;;; rejection (--expect-reject), and ADME v1 sealed E2E (--seal-only, which fails unless the seal profile is linked).
+;;; rejection (--expect-reject), and ADME v1 sealed E2E (--seal-only / -DADM_HAS_SEAL).
 
 (import adm_test_ffi :as tf)
-(import c_core_int_engine :as ie)
 (import adm_test_threads :as th)
+(import adm_abi :only (abi-off))
 (import c_core_int_direct :as dir)
 (import c_core_int_core :as co)
 (import c_core_int_search_full :as sf)
@@ -21,6 +21,10 @@
 (extern-c c-db-prof "adm_db_profile_level" ((sh c-ptr)) -> i32)
 (extern-c c-db-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
 (extern-c c-prof-lvl "adm_profile_level" () -> i64)
+
+;; True iff adm_core.c was built with the seal engine, which every shell of it then uses.
+(def- has-seal ((sh int)) -> bool !ffi
+  (fx= (ffi-read-u8 sh (tf/host-pick (abi-off "AdmShell" "has_seal_ops"))) 1))
 
 ;; Run --expect-reject mode: assert profile_core_native fails closed on a search-indexed DB.
 (def- run-expect-reject ((dir-arg str) (db-name str) (flt-off i64)) -> i64 (!io !ffi)
@@ -77,14 +81,14 @@
           (ffi-write-i32 (c-sh-st sh) flt-off 2)
           (cond
             (seal-only
-             (if (ie/has-seal)
-               (sl/run-sealed-e2e-tests chk sh root flt-off)
-               (tf/chk-ok chk nil "--seal-only needs the seal profile, but adm_test_engine_seal is not linked")))
+             ;; Never fall back to the unsealed cases: they would pass without a single sealed one.
+             (tf/chk-ok chk (has-seal sh) "--seal-only: the engine under test has the seal engine")
+             (if (has-seal sh) (sl/run-sealed-e2e-tests chk sh root flt-off) 0))
             ((fx= prof 1)
              (co/run-core-tests chk sh root tmpdir flt-off)
              (co/run-r2-mmap-tests chk sh flt-off)
              (co/run-r2-p2-adms-v2-tests chk sh flt-off)
-             (if (ie/has-seal) (sl/run-sealed-e2e-tests chk sh root flt-off) 0))
+             (if (has-seal sh) (sl/run-sealed-e2e-tests chk sh root flt-off) 0))
             ((fx= prof 2)
              (sf/run-search-tests chk sh root "search_e2e_db" keep-root))
             (t

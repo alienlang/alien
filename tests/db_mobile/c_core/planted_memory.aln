@@ -1,0 +1,73 @@
+;;; tests/db_mobile/c_core/planted_memory.aln -- Faults of an engine in the memory that it lends to the Alien fakes of two suites.
+;;;
+;;; c_core_suite.aln links this --lib object between the engine and a suite with --wrap and requires a report of each fault. The
+;;; environment variable ADM_PLANT names it: 1 memory of a function that has returned, 2 freed memory, 3 a block that is one byte
+;;; short (ASan); 4 a command with 4 unwritten bytes (Memcheck); 5 a misaligned pointer (will-write); 0 nothing.
+
+(import adm_test_ffi :as tf)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+(extern-c c-abort "abort" () -> void)
+(extern-c real-cmd-ptr "__real_adm_host_cmd_ptr" ((ctx c-ptr)) -> c-ptr)
+(extern-c real-wait-cmd "__real_adm_host_wait_cmd" ((ctx c-ptr) (out c-ptr)) -> i32)
+(extern-c real-lost-cb "__real_adm_db_set_durability_lost_cb" ((db c-ptr) (cb c-ptr) (ctx c-ptr)) -> i32)
+(extern-c name-hook "adm_w_on_name" ((path c-ptr)) -> i32)
+
+;; The planned fault.
+(def- plant () -> i64 !ffi (let ((v (tf/getenv "ADM_PLANT"))) (if (= v 0) 0 (fx- (ffi-read-u8 v 0) 48))))
+
+;; True iff the fault is one of the memory that the engine lends.
+(def- lent-p () -> bool !ffi (let ((k (plant))) (and (fx>= k 1) (fx<= k 3))))
+
+;; A copy of the n <= 256 bytes at p in the 512-byte frame of a function that has returned: these two calls are how code that ASan
+;; instruments enters and leaves such a function. ASan reads the first 32 and the last 8 bytes of a frame when it frees or reports
+;; it, so the copy starts after the former.
+(def- dead-frame ((p int) (n i64)) -> int !ffi
+  (let ((b (call-c-fn (c-fn (u64) -> c-ptr) (tf/c-symbol "__asan_stack_malloc_3") 512)))
+    (if (= b 0) (c-abort) nil)
+    (tf/mem-copy (ffi-ptr-add b 32) p n)
+    (call-c-fn (c-fn (c-ptr u64) -> void) (tf/c-symbol "__asan_stack_free_3") b 512)
+    (ffi-ptr-add b 32)))
+
+;; A copy of the n bytes at p that is freed (short nil) or lacks the last byte.
+(def- bad-block ((p int) (n i64) (short bool)) -> int !ffi
+  (let ((b (c-malloc n)))
+    (if (= b 0) (c-abort) nil)
+    (tf/mem-copy b p (if short (fx- n 1) n))
+    (if short (c-realloc b (fx- n 1)) (progn (tf/xfree b) b))))
+
+;; For faults 1 to 3. Larger blocks than any name or small request are passed on as they are.
+(def- bad-copy ((p int) (n i64)) -> int !ffi
+  (cond ((or (fx< n 2) (fx> n 256)) p) ((fx= (plant) 1) (dead-frame p n)) (t (bad-block p n (fx= (plant) 3)))))
+
+;; The request that the mock engine of the conformance suite reads. A READ passes its buffer, which is empty, in the same way,
+;; so only faults 1 to 3 look at the memory.
+(def- cmd-ptr ((ctx int)) -> int !ffi
+  (let ((p (real-cmd-ptr ctx)))
+    (if (and (lent-p) (not (= p 0)) (equal (ffi-read-str p 4) "ADMQ")) (bad-copy p (ffi-read-u32 p 8)) p)))
+
+;; The command that the mock engine reads into a block of its own.
+(def- wait-cmd ((ctx int) (to int)) -> i64 !ffi
+  (let* ((cmd (tf/xalloc 24)) (got (not (fx= (real-wait-cmd ctx cmd) 0))))
+    (if got
+      (progn (tf/mem-copy to cmd (if (fx= (plant) 4) 4 8)) (tf/mem-copy (ffi-ptr-add to 8) (ffi-ptr-add cmd 8) 16))
+      0)
+    (tf/xfree cmd)
+    (if got 1 0)))
+
+;; The durability-lost context. Fault 5 copies its 24 bytes into a wider block, which lives as long as the process, and hands
+;; over the second one, so alignment alone is wrong.
+(def- lost-cb ((db int) (cb int) (ctx int)) -> i64 !ffi
+  (if (fx= (plant) 5)
+    (let ((odd (ffi-ptr-add (tf/xalloc 32) 1))) (tf/mem-copy odd ctx 24) (real-lost-cb db cb odd))
+    (real-lost-cb db cb ctx)))
+
+;; The file name that the fstatat hook of the wrap suite reads.
+(def- on-name ((path int)) -> i64 !ffi
+  (name-hook (if (lent-p) (bad-copy path (fx+ (len (tf/read-cstr path 4096)) 1)) path)))
+
+(export-c "plant_adm_host_cmd_ptr" cmd-ptr ((ctx c-ptr)) -> c-ptr)
+(export-c "plant_adm_host_wait_cmd" wait-cmd ((ctx c-ptr) (out c-ptr)) -> i32)
+(export-c "plant_adm_db_set_durability_lost_cb" lost-cb ((db c-ptr) (cb c-ptr) (ctx c-ptr)) -> i32)
+(export-c "plant_on_name" on-name ((path c-ptr)) -> i32)

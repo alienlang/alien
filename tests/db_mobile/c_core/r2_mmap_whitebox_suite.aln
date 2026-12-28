@@ -2,6 +2,7 @@
 ;;; POSIX mmap error-mapping & capacity guards in adm_core.c (P1..P5 against live profile_core_native.o).
 
 (import adm_test_ffi :as tf)
+(import adm_abi :only (abi-const abi-extern abi-off abi-size))
 
 (extern-c c-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
 (extern-c c-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
@@ -19,22 +20,59 @@
 (extern-c c-db-mapped "adm_db_mapped_segment_count" ((db c-ptr)) -> u32)
 (extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
 (extern-c c-db-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
-(extern-c c-wb-map "r2wb_map_admr_status" ((s u32)) -> i32)
-(extern-c c-wb-r1 "r2wb_sh_use_r1_direct" ((sh c-ptr)) -> bool)
-(extern-c c-wb-stubs "r2wb_sh_install_stubs" ((sh c-ptr)) -> void)
-(extern-c c-wb-words "r2wb_words" () -> c-ptr)
-(extern-c c-wb-trap "r2wb_sh_set_trapped" ((sh c-ptr) (v bool)) -> void)
-(extern-c c-wb-fill "r2wb_fill_table" ((db c-ptr)) -> u32)
-(extern-c c-wb-restore "r2wb_restore_table" ((db c-ptr)) -> void)
+(extern-c c-stub "r2wb_stub" ((k i32)) -> c-ptr)
+
+;; Two static functions of adm_core.c, whose symbols c_core_suite.aln makes global for this program.
+(abi-extern c-wb-map "map_admr_status")
+(abi-extern c-wb-cap "db_ensure_mapped_cap")
+
+;; State of the hooks, which r2_mmap_whitebox_hooks.aln describes.
+(def- hooks () -> int !ffi (tf/word 1))
+
+;; Puts stub k, whose real function goes to offset real of the state, in the member of the shell at off.
+(def- install-stub ((sh int) (off i64) (k i64) (real i64)) -> i64 !ffi
+  (ffi-write-ptr (hooks) real (ffi-read-ptr sh off)) (ffi-write-ptr sh off (c-stub k)) 0)
+
+;; Sends the checkpoint attach and the load of shell sh through the stubs.
+(def- install-stubs ((sh int)) -> i64 !ffi
+  (install-stub sh (tf/host-pick (abi-off "AdmShell" "r1_ckpt_attach_ext")) 0 40)
+  (install-stub sh (tf/host-pick (abi-off "AdmShell" "r1_load_ext")) 1 48))
+
+;; Offset of the number of mapped segments in a database, and of its table.
+(def- count-off () -> i64 !ffi (tf/host-pick (abi-off "AdmDbHandle" "mapped_seg_count")))
+(def- table-off () -> i64 !ffi (tf/host-pick (abi-off "AdmDbHandle" "mapped_segs")))
+
+;; Copies the n first entries of the table of db into a new block.
+(def- save-table ((db int) (n i64)) -> int !ffi
+  (let ((b (tf/xalloc (fx+ 1 (fx* n (abi-size "AdmMappedSegEntry")))))) (tf/mem-copy b (ffi-read-ptr db (table-off)) (fx* n (abi-size "AdmMappedSegEntry"))) b))
+
+;; Writes the fake entries i to n - 1 of table tb.
+(def- fake-entries ((tb int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((e (ffi-ptr-add tb (fx* i (abi-size "AdmMappedSegEntry")))))
+      (tf/write-cstr-at e (abi-off "AdmMappedSegEntry" "name") (cat "zz-wb-fake-" (str i) ".adms"))
+      (ffi-write-i64 e (abi-off "AdmMappedSegEntry" "slot_tok") (fx+ 549739036672 i))
+      (fake-entries tb (fx+ i 1) n))))
+
+;; Fills the table of mapped segments up to its capacity n with fake entries after the have real ones; true on success.
+(def- fill-table ((db int) (have i64) (n i64)) -> bool !ffi
+  (and (c-wb-cap db n) (progn (fake-entries (ffi-read-ptr db (table-off)) have n) (ffi-write-i32 db (count-off) n) t)))
+
+;; Brings the n real entries back from saved, which it frees.
+(def- restore-table ((db int) (saved int) (n i64)) -> i64 !ffi
+  (ffi-write-i32 db (count-off) n)
+  (tf/mem-copy (ffi-read-ptr db (table-off)) saved (fx* n (abi-size "AdmMappedSegEntry")))
+  (tf/xfree saved))
 
 ;; Calls of the stubbed checkpoint attach since the last reset. The engine is idle between two API calls.
-(def- attach-calls () -> int !ffi (ffi-read-i64 (c-wb-words) 0))
+(def- attach-calls () -> int !ffi (ffi-read-i64 (hooks) 0))
 
 ;; Calls of the stubbed segment load since the last reset.
-(def- load-calls () -> int !ffi (ffi-read-i64 (c-wb-words) 8))
+(def- load-calls () -> int !ffi (ffi-read-i64 (hooks) 8))
 
 ;; Sets both counts to 0.
-(def- reset-calls () -> i64 !ffi (tf/mem-set (c-wb-words) 0 16))
+(def- reset-calls () -> i64 !ffi (tf/mem-set (hooks) 0 16))
 
 ;; One white-box ADMR status mapping and attach/load failure test vector.
 (struct WbCase (s i64) (map-rc i64) (ckpt-rc i64) (open-rc i64) (open-fb bool))
@@ -77,7 +115,7 @@
 
 ;; Make the stubs answer with a 21-byte ADMR error frame of that status, the load only load-left times (status 0: not at all).
 (def- set-fake-admr ((status i64) (load-left i64)) -> i64 !ffi
-  (let ((w (c-wb-words)))
+  (let ((w (hooks)))
     (tf/xfree (ffi-read-ptr w 16))
     (tf/mem-set (ffi-ptr-add w 16) 0 24)
     (if (fx= status 0)
@@ -161,14 +199,14 @@
           (tf/chk-ok chk (= d2 0) "P3 fatal status fails open"))
         (run-p3 chk sh (cdr cases))))))
 
-;; P4 on database db, whose table of mapped segments has been filled up to its capacity maxm.
-(def- run-p4-full ((chk int) (db int) (maxm i64) (resp int) (rlen int)) -> i64 (!io !ffi)
+;; P4 on database db, whose table of mapped segments has been filled up to its capacity maxm; saved has the have real ones.
+(def- run-p4-full ((chk int) (db int) (maxm i64) (saved int) (have i64) (resp int) (rlen int)) -> i64 (!io !ffi)
   (set-fake-admr 0 0)
   (reset-calls)
   (tf/chk-ok chk (fx= (c-db-ckpt db resp 262144 rlen) -11) "P4 full table returns CAPACITY_EXCEEDED")
   (tf/chk-ok chk (and (= (attach-calls) 0) (fx= (c-db-mapped db) maxm)) "P4 fails closed with zero engine attach calls")
   (tf/chk-ok chk (and (pk-ok db 7) (pk-ok db 900)) "P4 live lookups intact")
-  (c-wb-restore db)
+  (restore-table db saved have)
   (reset-calls)
   (let ((rc2 (c-db-ckpt db resp 262144 rlen)))
     (tf/chk-ok chk (and (fx= rc2 0) (= (attach-calls) 1) (fx= (c-db-mapped db) 1))
@@ -183,9 +221,10 @@
     (tf/chk-ok chk (and (not (= db 0)) (fx= orc 0)) "reopen for P4")
     (if (= db 0)
       0
-      (let* ((_w (write-rows chk db 900 905 resp rlen)) (maxm (c-wb-fill db)))
-        (tf/chk-ok chk (fx> maxm 0) "P4 reserve full mapped_segs table")
-        (if (fx> maxm 0) (run-p4-full chk db maxm resp rlen) 0)
+      (let* ((_w (write-rows chk db 900 905 resp rlen)) (maxm (abi-const "ADM_MAX_SEG_META")) (have (c-db-mapped db))
+             (saved (if (fx<= have maxm) (save-table db have) 0)) (full (and (not (= saved 0)) (fill-table db have maxm))))
+        (tf/chk-ok chk full "P4 reserve full mapped_segs table")
+        (if full (run-p4-full chk db maxm saved have resp rlen) (tf/xfree saved))
         (tf/chk-ok chk (fx= (c-db-close db) 0) "close after P4")
         0))))
 
@@ -214,6 +253,7 @@
 (def main () -> i64 (!io !fs-ro !ffi !try)
   (let* ((tmpdir (tf/mktemp-dir "adm_r2wb"))
          (chk (tf/chk-new)))
+    (tf/set-word! 1 (tf/xalloc 56))
     (if (equal tmpdir "")
       (progn (print-err "mkdtemp failed") (tf/chk-free chk) 2)
       (let* ((root (cat tmpdir "/AlienDB-Mobile-v1"))
@@ -235,9 +275,9 @@
                    (st (c-sh-st sh))
                    (cases (make-cases)))
               (ffi-write-i32 st flt-off 2)
-              (tf/chk-ok chk (and (c-sh-mmap sh) (c-wb-r1 sh)) "mmap and r1_direct active")
+              (tf/chk-ok chk (and (c-sh-mmap sh) (fx= (ffi-read-u8 sh (tf/host-pick (abi-off "AdmShell" "use_r1_direct"))) 1)) "mmap and r1_direct active")
               (run-p1 chk cases)
-              (c-wb-stubs sh)
+              (install-stubs sh)
               (create-db chk sh "r2_wb_db" resp rlen)
               (let* ((res (open-db sh "r2_wb_db"))
                      (db (car res)))
@@ -252,10 +292,10 @@
               (run-p3 chk sh cases)
               (run-p4 chk sh resp rlen)
               (let ((d5 (tf/xalloc 8)) (w5 (tf/xalloc 4)))
-                (c-wb-trap sh t)
+                (ffi-write-u8 sh (tf/host-pick (abi-off "AdmShell" "trapped")) 1)
                 (let ((rc5a (c-db-open sh "r2_wb_db" 1 d5 w5 0)))
                   (tf/chk-ok chk (and (fx= rc5a -14) (= (ffi-read-ptr d5 0) 0)) "P5 pre-map trap preserves error"))
-                (c-wb-trap sh nil)
+                (ffi-write-u8 sh (tf/host-pick (abi-off "AdmShell" "trapped")) 0)
                 (let* ((rc5b (c-db-open sh "r2_wb_db" 1 d5 w5 0))
                        (h5 (ffi-read-ptr d5 0)))
                   (tf/chk-ok chk (and (fx= rc5b 0) (not (= h5 0)) (fx= (ffi-read-i32 w5 0) 1) (fx= (c-db-close h5) 0))

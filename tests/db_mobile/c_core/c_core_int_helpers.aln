@@ -3,12 +3,13 @@
 
 (module c_core_int_helpers
   (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-off abi-size))
   (export build-create-2col-ext build-create-2col-table build-create-3col-ext build-create-3col-table
           build-write-2col-row build-write-3col-rows
           exec-ok exec-admq-status op-get-pk-found exec-maint-1arg exec-register-search exec-op-search
           build-open-defs-mv exec-vec-search-2hits vec-search-top1 fill-empty-admh92
           read-disk-max-manifest-gen count-disk-logs defopen-find-ed-dir cur-mv-real
-          hash-dir-tree install-tamper-mode clear-tamper-mode tamper-applied)
+          hash-dir-tree engine-ops install-tamper-mode clear-tamper-mode tamper-applied)
 
   (extern-c c-db-exec "adm_db_exec_raw"
             ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
@@ -20,6 +21,12 @@
   (extern-c c-fstat-sz "lseek" ((fd i32) (off i64) (wh i32)) -> i64)
   (extern-c c-ckpt-hook "adm_test_set_ckpt_post_flush_hook" ((hook c-ptr) (ctx c-ptr)) -> void)
   (extern-c c-tamper-sth "adm_db_store_handle" ((db c-ptr)) -> c-ptr)
+
+  ;; A block with the AdmEngineOps of shell sh. A shell that was created without a table has that of the linked engine.
+  (def engine-ops ((sh int)) -> int !ffi
+    (let* ((n (abi-size "AdmEngineOps")) (ops (tf/xalloc n)))
+      (tf/mem-copy ops (ffi-ptr-add sh (tf/host-pick (abi-off "AdmShell" "ops"))) n)
+      ops))
 
   ;; Parse ADMP MvReal (tag 4 + le64 IEEE-754 bits) at pos, returning (bits-int . next-pos) or (0 . -1).
   (def cur-mv-real ((p int) (end i64) (pos i64)) -> (pair int i64) !ffi

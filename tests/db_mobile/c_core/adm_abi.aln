@@ -2,11 +2,13 @@
 ;;;
 ;;; adm_abi_check.aln turns every row into C11 static assertions against ext/db_mobile/core/adm_core.h and the system headers,
 ;;; so a row that no longer matches its header fails to compile. The suites also use some of these offsets as plain numbers.
+;;; The function rows hold C types. The macros below turn a row into the callback, the import or the call of a suite, so what
+;;; Alien passes is the signature that the C compiler has compared with the declaration.
 ;;;
 ;;; A number is either the same on every host or a triple: Linux x86-64, Linux AArch64, macOS arm64 (nil: not used there).
 
 (module adm_abi
-  (export abi-table abi-off abi-width abi-get abi-set! abi-size abi-const)
+  (export abi-table abi-off abi-width abi-get abi-set! abi-size abi-const abi-callback abi-extern abi-export abi-call)
 
   ;; Rows (struct size (member offset size) ...).
   (def- struct-rows () -> (list any)
@@ -28,17 +30,33 @@
       ("AdmSlotHeader" 24 ("generation" 0 8) ("dur_mode" 8 1) ("dur_class" 9 1) ("heap_budget" 16 8))
       ("AdmEdClass" 944 ("state" 0 4) ("has_destroying" 21 1) ("evidence_of_use" 856 1))
       ("AdmConfig" 32 ("root_dir" 0 8) ("container_dir" 8 8) ("process_budget_bytes" 16 8) ("max_open_slots" 24 4) ("reserved" 28 4))
-      ("AdmEngineOps" 48 ("lib_init" 0 8) ("thread_detach" 8 8) ("lib_shutdown" 16 8) ("last_error" 24 8) ("profile_level" 32 8)
-       ("serve_loop" 40 8))
       ("AdmSealKeyConfig" 64 ("db_id" 0 8) ("db_id_len" 8 8) ("dek_atrest" 16 8) ("dek_atrest_len" 24 8) ("group_id" 32 8)
        ("dek_sync" 40 8) ("dek_sync_len" 48 8) ("min_generation" 56 8))
       ("AdmOpenOpts" 24 ("require_writable" 0 4) ("mmap_override" 4 4) ("open_defs_mv" 8 8) ("open_defs_mv_len" 16 8))
       ("AdmOpenOptsV2" 40 ("struct_size" 0 4) ("abi_version" 4 4) ("require_writable" 8 4) ("mmap_override" 12 4) ("open_defs_mv" 16 8)
        ("open_defs_mv_len" 24 8) ("open_verify" 32 4) ("seg_format_override" 36 4))
+      ("AdmEngineOps" 48 ("lib_init" 0 8) ("thread_detach" 8 8) ("lib_shutdown" 16 8) ("last_error" 24 8) ("profile_level" 32 8)
+       ("serve_loop" 40 8))
+      ("AdmSealOps" 152)
       ("struct timespec" 16 ("tv_sec" 0 8) ("tv_nsec" 8 8))
       ("struct pollfd" 8 ("fd" 0 4) ("events" 4 2) ("revents" 6 2))
       ("struct stat" (144 128 144) ("st_dev" 0 (8 8 4)) ("st_mode" (24 16 4) (4 4 2)) ("st_nlink" (16 20 6) (8 4 2))
        ("st_size" (48 48 96) 8))))
+
+  ;; Rows of the structs that adm_core.c keeps private, for the suites that look into a shell or a database. They link the native
+  ;; engine, which is built for x86-64 Linux only. adm_abi_check.aln compiles these rows against adm_core.c itself.
+  (def- private-rows () -> (list any)
+    '(("AdmShell" (84864 nil nil) ("ops" (83192 nil nil) 48) ("has_seal_ops" (83241 nil nil) 1) ("use_r1_direct" (83244 nil nil) 1)
+       ("direct_caller_mode" (83245 nil nil) 1) ("seal_ops.segment_open" (83336 nil nil) 8) ("seal_ops.log_unseal" (83376 nil nil) 8)
+       ("owner_tid" (83408 nil nil) 8) ("r1_load_ext" (83464 nil nil) 8) ("r1_ckpt_attach_ext" (83472 nil nil) 8)
+       ("thread_running" (84441 nil nil) 1) ("trapped" (84443 nil nil) 1))
+      ("AdmDbHandle" (5992 nil nil) ("shell" (0 nil nil) 8) ("store_h" (8 nil nil) 4736) ("seal_kr" (5024 nil nil) 8)
+       ("mapped_segs" (5872 nil nil) 8) ("mapped_seg_count" (5884 nil nil) 4))
+      ("AdmMappedSegEntry" 224 ("name" 1 96) ("slot_tok" 216 8))))
+
+  ;; The constants among them.
+  (def- private-consts () -> (list any)
+    '(("ADM_MAX_SEG_META" 448) ("ADM_LOAD_CHUNK_BYTES" 1048576) ("ADM_ADMQ_MAX_BYTES" 16777216)))
 
   ;; Rows (C-expression value). In a row that ends in <= the expression may be smaller: it is the size of a part of a buffer.
   (def- const-rows () -> (list any)
@@ -47,7 +65,7 @@
       ("O_CLOEXEC" (524288 524288 16777216)) ("O_NOFOLLOW" (131072 32768 256)) ("O_DIRECTORY" (65536 16384 1048576))
       ("AT_REMOVEDIR" (512 512 128)) ("AT_FDCWD" (-100 -100 -2)) ("F_OK" 0) ("F_GETFD" 1) ("F_FULLFSYNC" (nil nil 51))
       ("LOCK_EX | LOCK_NB" 6) ("POLLIN" 1) ("CLOCK_REALTIME" 0) ("CLOCK_MONOTONIC" (1 1 6))
-      ("ENOENT" 2) ("EINTR" 4) ("EIO" 5) ("ENOSPC" 28) ("EAGAIN" (11 11 35)) ("EWOULDBLOCK" (11 11 35)) ("SIGKILL" 9)
+      ("ENOENT" 2) ("EINTR" 4) ("EIO" 5) ("ENOSPC" 28) ("EAGAIN" (11 11 35)) ("EWOULDBLOCK" (11 11 35)) ("ENOSYS" (38 38 78)) ("SYS_getdents64" (217 61 nil)) ("SYS_openat" (257 56 nil)) ("SYS_fcntl" (72 25 nil)) ("SIGKILL" 9)
       ("S_IFMT" 61440) ("S_IFLNK" 40960) ("S_IFDIR" 16384) ("S_IFREG" 32768)
       ("WIFSIGNALED(9) && WTERMSIG(9) == 9 && !WIFSIGNALED(256)" (1 1 nil))
       ("WIFEXITED(256) && WEXITSTATUS(256) == 1 && !WIFEXITED(9)" (1 1 nil))
@@ -61,18 +79,58 @@
       ("ADM_ADMP_MIN_BYTES" 21) ("ADM_ADMR_MAX_BYTES" 4194304) ("ADM_OK" 0) ("ADM_SEG_KIND_ROWS" 2) ("ADM_SEG_KIND_REGISTERS" 3) ("ADM_ABI_ERR_NO_RESP" -5) ("ADM_ABI_ERR_RESP_PENDING" -6)
       ("ADM_CMD_OPEN" 1) ("ADM_CMD_EXEC" 2) ("ADM_CMD_READ" 3) ("ADM_CMD_CLOSE" 4) ("ADM_CMD_SHUTDOWN" 0)))
 
+  ;; Rows (function result parameters) of the public tables and hooks. A function is a member that points to one, a typedef of
+  ;; such a pointer, or the name of a declared function.
+  (def- fn-rows () -> (list any)
+    '(("AdmEngineOps.lib_init" "int32_t" ()) ("AdmEngineOps.thread_detach" "int32_t" ()) ("AdmEngineOps.lib_shutdown" "int32_t" ())
+      ("AdmEngineOps.last_error" "const char *" ()) ("AdmEngineOps.profile_level" "int64_t" ()) ("AdmEngineOps.serve_loop" "int64_t" ("void *"))
+      ("AdmSealOps.lib_init" "int32_t" ()) ("AdmSealOps.thread_detach" "int32_t" ()) ("AdmSealOps.lib_shutdown" "int32_t" ())
+      ("AdmSealOps.last_error" "const char *" ())
+      ("AdmSealOps.is_sealed_manifest" "int64_t" ("const void *" "int64_t")) ("AdmSealOps.is_sealed_magic" "int64_t" ("const void *" "int64_t"))
+      ("AdmSealOps.keyring_open" "int64_t" ("const void *" "int64_t" "const void *" "int64_t" "int64_t" "const void *" "int64_t"))
+      ("AdmSealOps.keyring_close" "int64_t" ("int64_t"))
+      ("AdmSealOps.manifest_seal" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("AdmSealOps.manifest_select_open" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("AdmSealOps.segment_seal" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("AdmSealOps.segment_open" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("AdmSealOps.log_header_seal" "int64_t" ("int64_t" "int64_t" "int64_t" "const void *" "void *" "int64_t"))
+      ("AdmSealOps.log_header_open" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("AdmSealOps.log_frame_seal" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("AdmSealOps.log_frame_open" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("AdmSealOps.log_unseal" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("AdmSealOps.sync_seal" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("AdmSealOps.sync_open" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("typedef AdmCkptTestHookFn" "void" ("AdmDbHandle *" "const char *" "void *"))
+      ("adm_test_set_ckpt_post_flush_hook" "void" ("AdmCkptTestHookFn" "void *"))
+      ("adm_store_handle_file_size" "AdmStatus" ("AdmStoreHandle *" "const char *" "uint64_t *"))
+      ("adm_store_handle_read_file" "AdmStatus" ("AdmStoreHandle *" "const char *" "uint64_t" "uint8_t *" "size_t" "size_t *"))
+      ("malloc" "void *" ("size_t")) ("free" "void" ("void *"))))
+
+  ;; The same of adm_core.c: the engine calls of a shell that a suite replaces, and the static functions that objcopy makes global.
+  (def- private-fns () -> (list any)
+    '(("AdmShell.r1_load_ext" "int64_t" ("int64_t" "const void *" "int64_t" "int64_t" "void *" "int64_t"))
+      ("AdmShell.r1_ckpt_attach_ext" "int64_t" ("int64_t" "const void *" "int64_t" "int64_t" "void *" "int64_t"))
+      ("AdmShell.seal_ops.segment_open" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("AdmShell.seal_ops.log_unseal" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
+      ("map_admr_status" "int32_t" ("uint32_t")) ("db_ensure_mapped_cap" "bool" ("AdmDbHandle *" "uint32_t"))
+      ("seal_open_segment_from_file" "int32_t"
+       ("AdmShell *" "AdmStoreHandle *" "int64_t" "int64_t" "const char *" "uint64_t" "bool" "uint8_t **" "size_t *"))))
+
   ;; The row of xs named n.
   (def- row ((n any) (xs (list any))) -> any
     (cond ((null xs) (error (cat "adm_abi: no row " (str n)))) ((equal (car (car xs)) n) (car xs)) (t (row n (cdr xs)))))
 
+  ;; The row of struct s, public or private.
+  (def- struct-row ((s any)) -> any (row s (append (struct-rows) (private-rows))))
+
   ;; The row of member m of struct s.
-  (def- member-row ((s any) (m any)) -> any (row m (cddr (row s (struct-rows)))))
+  (def- member-row ((s any) (m any)) -> any (row m (cddr (struct-row s))))
 
   ;; Code for table number v. A triple becomes a vector, out of which host-pick of adm_test_ffi.aln takes this host's number.
   (def- num ((v any)) -> any (if (pairp v) (cons 'vec v) v))
 
-  ;; (abi-table): the two row lists as quoted data.
-  (defmacro abi-table () `'(,(struct-rows) ,(const-rows)))
+  ;; (abi-table): the struct, constant and function rows of the headers, then those of adm_core.c, as quoted data.
+  (defmacro abi-table () `'((,(struct-rows) ,(const-rows) ,(fn-rows)) (,(private-rows) ,(private-consts) ,(private-fns))))
 
   ;; (abi-off "struct" "member"): the offset of the member.
   (defmacro abi-off (s m) (num (nth 1 (member-row s m))))
@@ -81,10 +139,10 @@
   (defmacro abi-width (s m) (num (nth 2 (member-row s m))))
 
   ;; (abi-size "struct"): the size of the struct in bytes.
-  (defmacro abi-size (s) (num (nth 1 (row s (struct-rows)))))
+  (defmacro abi-size (s) (num (nth 1 (struct-row s))))
 
   ;; (abi-const "C expression"): the value of the expression.
-  (defmacro abi-const (c) (num (nth 1 (row c (const-rows)))))
+  (defmacro abi-const (c) (num (nth 1 (row c (append (const-rows) (private-consts))))))
 
   ;; Builtin that reads or writes a member of sz bytes. Only 1-, 4- and 8-byte members have one.
   (def- io-op ((sz any) (b any) (w any) (q any)) -> any
@@ -97,4 +155,34 @@
 
   ;; (abi-set! "struct" "member" p v): stores v in that member, with the same builtins as abi-get.
   (defmacro abi-set! (s m p v)
-    (let ((r (member-row s m))) (list (io-op (nth 2 r) 'ffi-write-u8 'ffi-write-i32 'ffi-write-u64) p (num (nth 1 r)) v))))
+    (let ((r (member-row s m))) (list (io-op (nth 2 r) 'ffi-write-u8 'ffi-write-i32 'ffi-write-u64) p (num (nth 1 r)) v)))
+
+  ;; The FFI type of C type c. An enum is an int, and what is not listed is a pointer.
+  (def- ffi-type ((c any)) -> any
+    (let ((r (assoc c '(("void" . void) ("bool" . bool) ("int32_t" . i32) ("uint32_t" . u32) ("int64_t" . i64) ("uint64_t" . u64)
+                        ("size_t" . u64) ("AdmStatus" . i32) ("AdmCkptTestHookFn" . c-ptr)))))
+      (cond (r (cdr r)) ((equal (sub c (fx- (len c) 1) (len c)) "*") 'c-ptr) (t (error (cat "adm_abi: no FFI type for " c))))))
+
+  ;; The FFI types of the parameters cs.
+  (def- ffi-types ((cs (list any))) -> (list any) (if (null cs) nil (cons (ffi-type (car cs)) (ffi-types (cdr cs)))))
+
+  ;; The parameter list for FFI types ts, with names from ns.
+  (def- ffi-params ((ts (list any)) (ns (list any))) -> (list any)
+    (if (null ts) nil (cons (list (car ns) (car ts)) (ffi-params (cdr ts) (cdr ns)))))
+
+  ;; The signature of function f as (parameters -> result), its parameters with names, or as types only.
+  (def- fn-sig ((f any) (named any)) -> (list any)
+    (let* ((r (row f (append (fn-rows) (private-fns)))) (ts (ffi-types (nth 2 r))))
+      (list (if named (ffi-params ts '(a b c d e f g h i)) ts) '-> (ffi-type (nth 1 r)))))
+
+  ;; (abi-callback "function" f): the C function pointer of the Alien function f, with that signature.
+  (defmacro abi-callback (n f) (cons 'ffi-callback (cons f (fn-sig n t))))
+
+  ;; (abi-extern f "function"): the import of that function as f.
+  (defmacro abi-extern (f n) (cons 'extern-c (cons f (cons n (fn-sig n t)))))
+
+  ;; (abi-export "symbol" f "function" option ...): exports f as symbol, which stands in for that function.
+  (defmacro abi-export (s f n &rest opts) (append (cons 'export-c (cons s (cons f (fn-sig n t)))) opts))
+
+  ;; (abi-call "function" p argument ...): calls the function at p, which has that signature.
+  (defmacro abi-call (n p &rest args) (append (list 'call-c-fn (cons 'c-fn (fn-sig n nil)) p) args)))

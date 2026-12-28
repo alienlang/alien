@@ -14,11 +14,15 @@
 (extern-c c-st-classify "adm_store_classify_edition"
           ((st c-ptr) (nfd i32) (enm c-str) (edir c-str) (out c-ptr)) -> i32)
 (extern-c c-admd-enc "adm_admd_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) -> i32)
-(extern-c c-hooks "adm_wrap_hooks" ((fst c-ptr) (dents c-ptr)) -> void)
+(extern-c real-fstatat "__real_fstatat" ((dfd i32) (path c-ptr) (st c-ptr) (flags i32)) -> i32)
+(extern-c real-pread "__real_pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
 
-;; State of the hooks (word 7 of the suites, 64 bytes): fstatat 0 file name to fail on (0: none), 8 errno, 16 nonzero to fail
-;; once, 24 failures, 32 failures after which the errno is EIO (0: never); getdents64 40 name to replace, 48 length of the
-;; long name, 56 replacements.
+;; adm_w_on_name, unless c_core_suite.aln links planted_memory.aln in between.
+(extern-c c-name-errno "adm_w_name_errno" ((path c-ptr)) -> i32)
+
+;; State of the hooks (word 7 of the suites, 64 bytes; 0 before and after the tests): fstatat 0 file name to fail on (0: none),
+;; 8 errno, 16 nonzero to fail once, 24 failures, 32 failures after which the errno is EIO (0: never); getdents64 40 name to
+;; replace, 48 length of the long name, 56 replacements.
 (def- hk () -> int !ffi (tf/word 7))
 
 ;; Puts name s ("" for none) at off, freeing the previous one.
@@ -36,9 +40,9 @@
 ;; Calls of fstatat that failed since fail-fstatat.
 (def- fstatat-hits () -> i64 !ffi (tf/i64-of (ffi-read-i64 (hk) 24)))
 
-;; C hook of fstatat: the errno to fail with, or 0.
-(def- on-fstatat ((path int)) -> i64 !ffi
-  (let ((want (ffi-read-ptr (hk) 0)))
+;; Hook of fstatat: the errno to fail with, or 0.
+(def- on-name ((path int)) -> i64 !ffi
+  (let ((want (if (= (hk) 0) 0 (ffi-read-ptr (hk) 0))))
     (if (or (= want 0) (not (equal (tf/read-cstr path 4096) (tf/read-cstr want 4096))))
       0
       (let ((hits (fx+ (fstatat-hits) 1)) (most (ffi-read-i64 (hk) 32)))
@@ -58,10 +62,10 @@
 ;; Offset of the 2-byte length in a directory entry.
 (def- reclen-off () -> i64 (abi-const "offsetof(struct dirent, d_reclen)"))
 
-;; C hook of getdents64. On 64-bit Linux its entries are struct dirent. When the entry is among the n bytes at buf,
+;; Hook of getdents64. On 64-bit Linux its entries are struct dirent. When the entry is among the n bytes at buf,
 ;; it becomes the only one there: a record of zeros with its length and the long name.
 (def- on-dents ((buf int) (n int) (cap int)) -> int !ffi
-  (let ((want (ffi-read-ptr (hk) 40)) (long (tf/i64-of (ffi-read-i64 (hk) 48))))
+  (let* ((on (not (= (hk) 0))) (want (if on (ffi-read-ptr (hk) 40) 0)) (long (if on (tf/i64-of (ffi-read-i64 (hk) 48)) 0)))
     (if (= want 0) 0 (tf/will-read buf (tf/i64-of n) 1))
     (if (or (= want 0) (fx= long 0) (not (has-entry buf 0 n (tf/read-cstr want 256))))
       n
@@ -78,6 +82,31 @@
   (and (< off n)
        (or (equal (tf/read-cstr (ffi-ptr-add buf (fx+ off (tf/dirent-name))) 256) name)
            (let ((rl (ffi-read-u16 buf (fx+ off (reclen-off))))) (and (fx> rl 0) (has-entry buf (fx+ off rl) n name))))))
+
+;; The store's fstatat, for which the linker calls this one.
+(def- on-fstatat ((dfd i64) (path int) (st int) (flags i64)) -> i64 !ffi
+  (let ((e (if (= path 0) 0 (c-name-errno path))))
+    (if (fx= e 0) (real-fstatat dfd path st flags) (progn (tf/set-errno! e) -1))))
+
+;; The store's syscall. Its sole direct system call is getdents64.
+(def- on-syscall ((nr i64) (fd i64) (buf int) (cap int)) -> int !ffi
+  (if (not (fx= nr (tf/host-pick (abi-const "SYS_getdents64"))))
+    (progn (tf/set-errno! (tf/host-pick (abi-const "ENOSYS"))) -1)
+    (let ((n (tf/linux-call nr fd buf (tf/i64-of cap) 0))) (if (> n 0) (on-dents buf n cap) n))))
+
+;; Every pread of the process: cut to the limit in word 5, if there is one.
+(def- on-pread ((fd i64) (buf int) (n int) (off int)) -> int !ffi
+  (let ((most (tf/word 5)))
+    (if (or (= most 0) (<= n most))
+      (real-pread fd buf n off)
+      (let ((got (real-pread fd buf most off)))
+        (if (> got 0) (tf/set-word! 6 (+ (tf/word 6) 1)) 0)
+        got))))
+
+(export-c "adm_w_on_name" on-name ((path c-ptr)) -> i32)
+(export-c "adm_w_fstatat" on-fstatat ((dfd i32) (path c-ptr) (st c-ptr) (flags i32)) -> i32 :on-error -1)
+(export-c "adm_w_syscall" on-syscall ((nr i64) (fd i32) (buf c-ptr) (cap u64)) -> i64 :on-error -1)
+(export-c "adm_w_pread" on-pread ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64 :on-error -1)
 
 ;; Cuts every pread to n bytes (0: none); the count of cut reads restarts.
 (def- limit-pread ((n i64)) -> i64 !ffi (tf/set-word! 5 n) (tf/set-word! 6 0) 0)
@@ -266,12 +295,10 @@
              (cf (tf/xalloc 48)))
         (tf/make-create-files slot0 gen-buf log-buf 0 0 4194304 cf)
         (tf/set-word! 7 (tf/xalloc 64))
-        (c-hooks (ffi-callback on-fstatat ((path c-ptr)) -> i32) (ffi-callback on-dents ((buf c-ptr) (n i64) (cap i64)) -> i64))
         (test-wrapped-fstatat chk tmpdir cf)
         (test-wrapped-readdir chk tmpdir cf)
         (test-wrapped-short-pread chk tmpdir cf)
-        (c-hooks 0 0)
-        (tf/xfree (hk))
+        (tf/xfree (hk)) (tf/set-word! 7 0)
         (tf/xfree slot0) (tf/xfree gen-buf) (tf/xfree log-buf) (tf/xfree cf)
         (tf/chk-ok chk (tf/rm-rf-ok tmpdir) "wrap: cleanup temp dir ok")
         (tf/chk-ok chk (fx= (tf/count-open-fds) base-fds) "wrap: zero FD leaks")

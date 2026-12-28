@@ -4,10 +4,11 @@
   (import sh :as sh)
   (import str :as s)
   (import san_probe :as sp)
+  (import c_core.c_core_objs :as objs)
   (import posix_cases.support :as support)
   (import posix_cases.whitebox :as whitebox)
 
-  ;; Compile the replay suites, the shared layout shim and the adapter to objects in wd, keep the store leaf header and
+  ;; Compile the replay suites, the state of the suites and the adapter to objects in wd, keep the store leaf header and
   ;; prove under strict C11 that the adm_leaf_s.h prototypes of its leaves match it. Nil on success.
   (def- build-flow ((root str) (wd str) (cc str) (tgt str)) -> (? str) (!io !fs !exec)
     (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (alien (sh/path-join root "build/alien"))
@@ -26,8 +27,7 @@
                              "--out-obj" (sh/path-join wd "flow_leaf.o"))
                        (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" (cat "-I" core-dir)
                              (cat "-I" wd) tu)
-                       (list cc "-std=c11" "-O1" "-c" (cat "-I" core-dir) (sh/path-join cdir "adm_test_posix_shim.c")
-                             "-o" (sh/path-join wd "flow_shim.o")))))
+                       (objs/helper-argv root tgt "adm_test_state" (sh/path-join wd "flow_state.o")))))
       (first-failure (append (suite "flow") (append (suite "io") cmds)))))
 
   ;; Run cmds in order; the output of the first that fails, or nil.
@@ -53,8 +53,8 @@
     (append (replay-cc root k cc flags)
             (append (list src leaf)
                     (append (support/each (lambda ((f str)) -> str (sh/path-join wd f))
-                                  (list (cat k ".o") "flow_shim.o" "cleaf.o" "pleaf_host.o" "core_s.o" "hc.o"))
-                            (list "-lpthread" "-lm" "-o" exe)))))
+                                  (list (cat k ".o") "flow_state.o" "cleaf.o" "pleaf_host.o" "core_s.o" "hc.o"))
+                            (list "-lpthread" "-lm" "-ldl" "-o" exe)))))
 
   ;; File of mutant i of suite k: ext "c" or "aln" is its source, "o" the leaf object, "" the program.
   (def- fm-file ((wd str) (k str) (leaf-p bool) (i i64) (ext str)) -> str
@@ -141,7 +141,7 @@
         (!io !fs !fs-ro !exec !actors !try)
     (let* ((posix (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")) (leaf (sh/path-join wd "flow_leaf.o"))
            (err (or (if (sh/file-p (sh/path-join wd "hc.o")) nil (whitebox/build-wb-deps root wd tgt))
-                    (if (sh/file-p (sh/path-join wd "flow_shim.o")) nil (build-flow root wd cc tgt))))
+                    (if (sh/file-p (sh/path-join wd "flow_state.o")) nil (build-flow root wd cc tgt))))
            (san (sp/san-cc-or-skip! 'asan-ubsan nil (cat "posix_leaf_s " k " suite ASan/UBSan")))
            (fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
            (base (sh/path-join wd (cat k "_base"))) (sexe (sh/path-join wd (cat k "_san")))

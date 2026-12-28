@@ -1,8 +1,8 @@
 ;;; tests/db_mobile/c_core/c_store_conformance_mock.aln -- Mock engine and the threads of c_store_conformance_suite.aln.
 ;;;
-;;; Threads 0 to 2 play the engines of the suite's three mock shells. The hosted serve-loop callback offers them each
-;;; shell's context, and they answer with canned ADMR frames. A shell that a fault keeps from being destroyed blocks only
-;;; its own thread. Threads 3 to 6 are the concurrent callers of run-mt4.
+;;; Threads 0 to 2 play the engines of the suite's three mock shells: c_store_conformance_engine.aln offers them the context of
+;;; each serve loop, and they answer with canned ADMR frames. A shell that a fault keeps from being destroyed blocks only its own
+;;; thread. Threads 3 to 6 are the concurrent callers of run-mt4.
 
 (module c_store_conformance_mock
   (import adm_test_ffi :as tf)
@@ -10,9 +10,9 @@
   (import adm_abi :only (abi-const))
   (export mock-start mock-stop mock-ops set-resp! trap-next! cancel-on-publish! cancel-fired-p override-read! run-mt4 watch-lost!)
 
-  (extern-c c-engine-ops "adm_test_conf_engine_ops" ((state c-ptr)) -> void)
-  (extern-c c-engine-detach "adm_conf_alien_lib_thread_detach" () -> i32)
-  (extern-c c-engine-shutdown "adm_conf_alien_lib_shutdown" () -> i32)
+  (extern-c c-fill-ops "conf_fill_ops" ((ops c-ptr)) -> i32)
+  (extern-c c-engine-detach "conf_alien_lib_thread_detach" () -> i32)
+  (extern-c c-engine-shutdown "conf_alien_lib_shutdown" () -> i32)
   (extern-c c-wait-cmd "adm_host_wait_cmd" ((ctx c-ptr) (cmd c-ptr)) -> i32)
   (extern-c c-cmd-ptr "adm_host_cmd_ptr" ((ctx c-ptr)) -> c-ptr)
   (extern-c c-post "adm_host_post_reply" ((ctx c-ptr) (rc i64)) -> i32)
@@ -20,10 +20,10 @@
   (extern-c c-exec "adm_db_exec_raw" ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
   (extern-c c-lost-cb "adm_db_set_durability_lost_cb" ((db c-ptr) (cb c-ptr) (ctx c-ptr)) -> i32)
 
-  ;; State of the mock (word 1 of the suites, 504 bytes): 0 shared cell, 8 op-70 count, 16 trap the next EXEC,
+  ;; State of the mock (word 1 of the suites, 512 bytes): 0 cell shared with the engine table, 8 op-70 count, 16 trap the next EXEC,
   ;; 24 database to cancel at OP-MANIFEST-PUBLISHED, 32 override the next READ, 40 its reply, 48.. 24 responses as (address,
   ;; length). Responses: 0..6 ops 1..5, 6 and 68, 7 any other op, 8..15 successive ops 70, 16..20 requests tagged 31h..34h and 5Ah.
-  ;; 432..479 the six pointers of AdmEngineOps, 480..503 three C error strings.
+  ;; 432 the AdmEngineOps, 480 the texts of its last error: NULL, a trap, a missing response and any other index.
   (def- mk () -> int !ffi (tf/word 1))
 
   ;; The entry of response idx.
@@ -34,22 +34,22 @@
 
   ;; Starts the threads with an AdmEngineOps table that lives until the last shell has quit.
   (def mock-start () -> i64 (!io !ffi !try !actors)
-    (let ((st (tf/set-word! 1 (tf/xalloc 504))) (cell (th/cell-new)))
+    (let ((st (tf/set-word! 1 (tf/xalloc 512))) (cell (th/cell-new)))
       (ffi-write-ptr st 0 cell)
-      (c-engine-ops st)
-      (ffi-write-ptr st 480 (tf/xalloc-cstr "simulated alien trap"))
-      (ffi-write-ptr st 488 (tf/xalloc-cstr "mock resp missing"))
-      (ffi-write-ptr st 496 (tf/xalloc-cstr "unknown mock error"))
+      (ffi-write-ptr st 488 (tf/xalloc-cstr "simulated alien trap"))
+      (ffi-write-ptr st 496 (tf/xalloc-cstr "mock resp missing"))
+      (ffi-write-ptr st 504 (tf/xalloc-cstr "unknown mock error"))
+      (if (fx= (c-fill-ops (ffi-ptr-add st 432)) 0) nil (error "the engine table of the mock did not start"))
       (start-engines (th/threads-start (fx+ (engines) 4) thread-main) st 0)))
 
   ;; Hands the engine threads i.. their job.
   (def- start-engines ((ts int) (st int) (i i64)) -> i64 !ffi
     (if (fx= i (engines)) 0 (progn (th/service-start ts i 1 st) (start-engines ts st (fx+ i 1)))))
 
-  ;; Ends and joins the threads and frees the mock; true iff every serve loop had returned, no thread raised and the
-  ;; runtime of the callbacks shut down. A serve loop that still runs belongs to a shell that was not destroyed. Its thread
-  ;; cannot be joined, so nothing is freed then. The same holds when the detach or the shutdown fails: a thread that is still
-  ;; attached may call back into the mock.
+  ;; Ends and joins the threads and frees the mock; true iff every serve loop had returned, no thread raised and the runtime of the
+  ;; callbacks shut down. A serve loop that still runs belongs to a shell that was not destroyed. Its thread cannot be joined, so
+  ;; nothing is freed then. The same holds when the detach or the shutdown fails: a thread that is still attached may call back
+  ;; into the mock.
   (def mock-stop () -> bool !ffi
     (let* ((st (mk)) (cell (ffi-read-ptr st 0)))
       (th/cell-lock cell)
@@ -59,17 +59,13 @@
         (if idle
           (let ((joined (th/threads-stop)))
             (if (and (fx= (c-engine-detach) 0) (fx= (c-engine-shutdown) 0))
-              (progn
-                (free-resps 0)
-                (th/cell-free cell)
-                (tf/xfree (ffi-read-ptr st 480))
-                (tf/xfree (ffi-read-ptr st 488))
-                (tf/xfree (ffi-read-ptr st 496))
-                (tf/xfree st)
-                (tf/set-word! 1 0)
-                joined)
+              (progn (free-resps 0) (th/cell-free cell) (free-texts st) (tf/xfree st) (tf/set-word! 1 0) joined)
               nil))
           nil))))
+
+  ;; Frees the error texts.
+  (def- free-texts ((st int)) -> i64 !ffi
+    (tf/xfree (ffi-read-ptr st 488)) (tf/xfree (ffi-read-ptr st 496)) (tf/xfree (ffi-read-ptr st 504)))
 
   ;; Frees the responses i.. .
   (def- free-resps ((i i64)) -> i64 !ffi (if (fx= i 24) 0 (progn (tf/xfree (ffi-read-ptr (resp-slot i) 0)) (free-resps (fx+ i 1)))))
@@ -95,8 +91,7 @@
 
   ;; ---- The engine ----
 
-  ;; The cell holds an offered context, the last error index, a finished context and the number of active serve loops.
-  ;; All four words are protected by the cell mutex. The sentinel 1 ends each suite thread.
+  ;; Serves one shell after the other, until mock-stop offers 1 in place of a context, to all threads. Cell words as in c_store_conformance_engine.aln.
   (def- engine-main ((st int)) -> i64 !ffi
     (let* ((cell (ffi-read-ptr st 0)) (ctx (take-context cell)))
       (if (= ctx 1)
