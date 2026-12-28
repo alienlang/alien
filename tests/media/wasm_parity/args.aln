@@ -1,0 +1,24 @@
+;;; tests/media/wasm_parity/args.aln -- Positional args and --part parsing for the parity entry point.
+
+(module wasm_parity.args
+  (export pos-args part-arg)
+
+  ;; Strips runtime requirements and run modes from positional args.
+  (def pos-args ((args (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null args) (reverse acc))
+      ((member (car args) (list "--require-wasm-rt" "--require-one-wasm-rt" "--preflight-only" "--engine-selftest-only"))
+       (pos-args (cdr args) acc))
+      ((equal (car args) "--part") (pos-args (if (null (cdr args)) nil (cdr (cdr args))) acc))
+      (t (pos-args (cdr args) (cons (car args) acc)))))
+
+  ;; The --part value of args: "" when absent, "?" when the flag repeats, lacks a value, or names no part.
+  (def part-arg ((args (list str))) -> str
+    (cond ((null args) "")
+          ((equal (car args) "--part")
+           (if (or (null (cdr args)) (fx> (len (part-arg (cdr (cdr args)))) 0)
+                   (not (member (cadr args) (list "wasm-a" "wasm-b"))))
+             "?"
+             (cadr args)))
+          (t (part-arg (cdr args)))))
+)

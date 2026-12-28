@@ -1,0 +1,88 @@
+;;; tests/media/wasm_parity/transport_mods/policy_routing.aln -- Preflight and package routing for Wasm parity transport.
+
+(module wasm_parity.transport_mods.policy_routing
+  (import sh :as sh)
+  (import str :as s)
+  (import wasm_parity.transport_mods.engines :only (pinned-node-ver pinned-bun-ver))
+  (import wasm_parity.transport_mods.policy_fixtures :only (write-exec-script resolve-alien-run
+              expect-policy-result preflight-child))
+  (export engine-routing-selftest)
+
+  ;; Exercises the entry point against empty discovery, a Node 22 stub, and invalid explicit overrides.
+  (def- preflight-routing-selftest ((rt str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((empty (sh/path-join rt "empty"))
+           (engines (sh/path-join rt "engines"))
+           (pinned (sh/path-join rt "pinned"))
+           (both (sh/path-join rt "both"))
+           (node (sh/path-join engines "node"))
+           (loop (sh/path-join rt "loop"))
+           (noexec (sh/path-join rt "noexec"))
+           (noread (sh/path-join rt "noread"))
+           (req (list "--require-one-wasm-rt"))
+           (pin-diag (cat "wasm32 engine node: version mismatch, want " (pinned-node-ver) ", got v22.23.4"))
+           (bad-diag "wasm32 engine node: not a readable executable file: NODE_BIN=")
+           (bad (lambda ((bin str)) -> bool
+                  (expect-policy-result (cat "invalid NODE_BIN: " bin)
+                    (preflight-child rt engines bin nil nil req) 1 (cat bad-diag bin)))))
+      (if (not (and (sh/mkdir-p empty) (sh/mkdir-p engines) (sh/mkdir-p pinned) (sh/mkdir-p both)
+                    (write-exec-script (sh/path-join pinned "node") (cat "#!/bin/sh\necho " (pinned-node-ver) "\n"))
+                    (write-exec-script (sh/path-join both "node") (cat "#!/bin/sh\necho " (pinned-node-ver) "\n"))
+                    (write-exec-script (sh/path-join both "bun") (cat "#!/bin/sh\necho " (pinned-bun-ver) "\n"))
+                    (write-exec-script node "#!/bin/sh\necho v22.23.4\n")
+                    (write-exec-script (sh/path-join engines "bun") (cat "#!/bin/sh\necho " (pinned-bun-ver) "\n"))
+                    (write-file noexec "#!/bin/sh\necho v22.23.4\n") (sh/chmod "600" noexec)
+                    (write-file noread "#!/bin/sh\necho v22.23.4\n") (sh/chmod "100" noread)
+                    (= (at (sh/exec-cmd (list "ln" "-s" "loop" loop) "") 0) 0)))
+        (progn (print "[FAIL] wasm32 engine policy: could not create preflight fixtures") nil)
+        (and (expect-policy-result "no engine, required" (preflight-child rt empty nil nil nil req) 1
+               "[FAIL] wasm32 parity: at least one JS runtime is required")
+             (expect-policy-result "no engine, optional" (preflight-child rt empty nil nil "1" nil) 0 "")
+             (expect-policy-result "Node 22, portable" (preflight-child rt empty node nil nil req) 0 "")
+             (expect-policy-result "Node 22, explicit pins"
+               (preflight-child rt engines node nil nil (list "--require-wasm-rt")) 1 pin-diag)
+             (expect-policy-result "Node 22, strict CI with required flag"
+               (preflight-child rt engines node "1" nil req) 1 pin-diag)
+             (expect-policy-result "Node 22, strict CI with MEDIA_WASM_OPT=1"
+               (preflight-child rt engines node "1" "1" nil) 1 pin-diag)
+             (expect-policy-result "pinned Node alone, strict CI"
+               (preflight-child rt pinned nil "1" nil req) 1
+               "[FAIL] wasm32 engine bun: not found (pinned runtime required)")
+             (expect-policy-result "pinned Node and Bun, strict CI"
+               (preflight-child rt both nil "1" nil req) 0 "")
+             (bad (sh/path-join empty "missing-node")) (bad "") (bad loop) (bad noexec) (bad noread)))))
+
+  ;; Checks the real package runner's default and MEDIA_WASM_OPT=1 argument forwarding.
+  (def- package-routing-selftest ((alien str) (rt str) (timeout str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((frepo (sh/path-join rt "fakerepo"))
+           (fcap (sh/path-join frepo "pkg_args.txt"))
+           (argv (list timeout "-k" "2" "--" "15" (resolve-alien-run alien)
+                       "--lib-dir" (sh/abs-path "lib") "--lib-dir" (sh/abs-path "tools/scripts")
+                       (sh/abs-path "tests/run_pkg_test.aln") "media_wasm_a"))
+           (check (lambda ((opt (? str)) (required bool)) -> bool
+                    (let* ((r (sh/exec-in-dir frepo
+                                (list (cons "MEDIA_WASM_OPT" opt) (cons "ALIEN_STRICT_CI" nil) (cons "ALIEN_PKG_STEP_DIR" nil))
+                                argv ""))
+                           (args (if (sh/file-p fcap) (s/split-lines (read-file fcap)) nil)))
+                      (and (expect-policy-result "run_pkg_test" r 0 "[PASS] media part wasm-a")
+                           (if (and (not (null args)) (not (member "--require-wasm-rt" args))
+                                    (equal required (if (member "--require-one-wasm-rt" args) t nil)))
+                             t
+                             (progn (print (cat "[FAIL] wasm32 engine policy: wrong package flags, MEDIA_WASM_OPT="
+                                                (or opt "<unset>") ": " (str args))) nil)))))))
+      (if (not (and (sh/mkdir-p (sh/path-join frepo "tests/tooling"))
+                    (sh/mkdir-p (sh/path-join frepo "build"))
+                    (write-file (sh/path-join frepo "tests/tooling/pkg_test.aln") "")
+                    (write-exec-script (sh/path-join frepo "build/alien") "#!/bin/sh\nexit 0\n")
+                    (write-exec-script (sh/path-join frepo "build/alien-run")
+                      "#!/bin/sh\nprintf '%s\\n' \"$@\" > pkg_args.txt\nprintf 'MEDIA_PART_OK wasm-a\\n'\n")))
+        (progn (print "[FAIL] wasm32 engine policy: could not create package runner fixtures") nil)
+        (and (check nil t) (sh/rm-rf fcap) (check "1" nil)))))
+
+  ;; Checks engine routing before the full suite so a regression cannot trigger any Wasm builds.
+  (def engine-routing-selftest ((alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let ((timeout (sh/find-timeout)))
+      (if (null timeout)
+        (progn (print "[FAIL] wasm32 engine routing self-test: timeout not found") nil)
+        (sh/with-temp-dir-in (sh/abs-path tmp) "rt-policy"
+          (lambda ((rt str)) -> bool
+            (and (preflight-routing-selftest rt) (package-routing-selftest alien rt timeout))))))))

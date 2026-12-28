@@ -1,0 +1,63 @@
+;;; tests/media/wasm_parity/units.aln -- Pool units and --unit re-entry for the parity entry point.
+
+(module wasm_parity.units
+  (import sh :as sh)
+  (import wasm_web_sdk_checks :as web)
+  (import wasm_parity.probes :only (promoted-probes))
+  (import runner.support :only (print-unit-result))
+  (import wasm_parity.transport :only (step! clear-step! run-one-probe run-neg-selftest))
+  (import wasm_parity.checks :only (run-extra))
+  (export engine-arg engine-of unit-specs probe-for websdk-marker run-one-unit)
+
+  ;; An engine binary for a unit argument, with "-" standing for none.
+  (def engine-arg ((bin str)) -> str
+    (if (fx= (len bin) 0) "-" bin))
+
+  ;; An engine pair rebuilt from unit arguments.
+  (def engine-of ((status str) (bin str)) -> (pair str str)
+    (cons status (if (equal bin "-") "" bin)))
+
+  ;; One run-parallel spec per unit: this script re-entered with --unit and the already verified engines,
+  ;; so children neither re-probe nor re-print the engine verdicts.
+  (def unit-specs ((self str) (tmp str) (alien str) (js str) (node-st (pair str str)) (bun-st (pair str str))
+                    (names (list str)) (acc (list (vec any)))) -> (list (vec any))
+    (if (null names)
+      (reverse acc)
+      (unit-specs self tmp alien js node-st bun-st (cdr names)
+                  (cons (vec (car names)
+                             (list self "--unit" (car names) tmp alien js (car node-st) (engine-arg (cdr node-st))
+                                   (car bun-st) (engine-arg (cdr bun-st)))
+                             (list (cons "ALIEN_MEDIA_WORKER" (car names))) "." 3600)
+                        acc))))
+
+  ;; The promoted probe tagged tag, or nil.
+  (def probe-for ((ps (list (list str))) (tag str)) -> any
+    (cond ((null ps) nil) ((equal (nth 0 (car ps)) tag) (car ps)) (t (probe-for (cdr ps) tag))))
+
+  ;; Where the web SDK unit records whether an engine really ran its suites (1) or it verified builds
+  ;; only (0), which the terminal record has to name exactly.
+  (def websdk-marker ((tmp str)) -> str
+    (sh/path-join tmp "wasm_websdk_runtime.txt"))
+
+  ;; One pool unit in this process: a promoted probe, a focused check, the web SDK, or the negative
+  ;; transport self-tests. An unknown name fails closed.
+  (def run-one-unit ((name str) (tmp str) (alien str) (js str) (node-st (pair str str)) (bun-st (pair str str)))
+      -> i64 (!io !fs !fs-ro !exec)
+    (let ((r (cond
+               ((string-eq-at name 0 "wasm-probe-")
+                (let ((p (probe-for (promoted-probes) (sub name 11 (len name)))))
+                  (if (null p)
+                    (progn (print (cat "[FAIL] unknown media wasm32 probe unit " name)) (list 1 0))
+                    (list (run-one-probe alien tmp js node-st bun-st p) 0))))
+               ((equal name "wasm-web-sdk")
+                (let* ((_ (step! "media wasm32 web SDK and studio"))
+                       (_ (sh/rm-rf (websdk-marker tmp)))
+                       (w (web/run-web-sdk-check alien tmp node-st bun-st))
+                       (_ (write-file (websdk-marker tmp) (cat (str (nth 1 w)) "\n"))))
+                  (list (nth 0 w) 0)))
+               ((equal name "wasm-neg-selftest")
+                (progn (step! "media wasm32 negative transport self-tests")
+                       (run-neg-selftest alien tmp js node-st bun-st)))
+               (t (list (run-extra name alien tmp js node-st bun-st) 0)))))
+      (progn (clear-step!) (print-unit-result name r))))
+)

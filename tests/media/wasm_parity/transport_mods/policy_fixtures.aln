@@ -1,0 +1,34 @@
+;;; tests/media/wasm_parity/transport_mods/policy_fixtures.aln -- Fixtures for the Wasm parity routing policy checks.
+
+(module wasm_parity.transport_mods.policy_fixtures
+  (import sh :as sh)
+  (import str :as s)
+  (export write-exec-script resolve-alien-run expect-policy-result preflight-child)
+
+  ;; Writes an executable shell script at path.
+  (def write-exec-script ((path str) (body str)) -> bool (!fs !exec)
+    (and (write-file path body) (= (at (sh/exec-cmd (list "chmod" "+x" path) "") 0) 0)))
+
+  ;; Resolves alien-run next to the passed alien binary, falling back to build/alien-run.
+  (def resolve-alien-run ((alien str)) -> str (!fs-ro)
+    (let* ((cand (cat alien "-run"))
+           (pick (if (and (sh/file-p cand) (sh/exec-p cand)) cand "build/alien-run"))
+           (ap (sh/abs-path pick)))
+      (if (null ap) pick ap)))
+
+  ;; Keeps expected child diagnostics quiet and prints captured output only on a regression.
+  (def expect-policy-result ((label str) (r (tuple i64 str str)) (rc i64) (diag str)) -> bool !io
+    (if (and (= (at r 0) rc) (equal (at r 2) "") (s/contains (at r 1) diag))
+      t
+      (progn (print (cat "[FAIL] wasm32 engine policy: " label ": expected exit " (str rc)
+                         ", got " (str (at r 0)) "\n" (at r 1) (at r 2))) nil)))
+
+  ;; Runs the same compiled entry point with fixture-only discovery. The wasm-a selector also
+  ;; prevents recursion into the self-test if preflight dispatch is broken.
+  (def preflight-child ((tmp str) (dir str) (node (? str)) (strict (? str)) (opt (? str)) (flags (list str))) -> (tuple i64 str str) (!io !fs-ro !exec)
+    (sh/exec-timeout 15
+      (list (cons "MEDIA_WASM_PREFLIGHT_DIR" dir) (cons "NODE_BIN" node)
+            (cons "ALIEN_STRICT_CI" strict) (cons "MEDIA_WASM_OPT" opt) (cons "ALIEN_PKG_STEP_DIR" nil))
+      (append (list (car (sys-argv)) "--preflight-only" "--part" "wasm-a")
+              (append flags (list (sh/path-join tmp "unused-scratch") (sh/path-join tmp "unused-compiler")))) ""))
+)

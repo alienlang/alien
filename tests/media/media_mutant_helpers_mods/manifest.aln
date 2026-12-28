@@ -1,0 +1,62 @@
+;;; tests/media/media_mutant_helpers_mods/manifest.aln -- The manifest mutant stream and reports for the media mutant suites.
+
+(module media_mutant_helpers_mods.manifest
+  (import result :as res)
+  (import image :as img)
+  (import media_mutant_helpers_mods.edits :only (lcg mutant-count))
+  (import media_mutant_helpers_mods.encoding :only (hex-of outcome-line set-digest outcome-digest transcript))
+  (export run-manifest-mutants manifest-report dump-manifest-mutants)
+
+  ;; Cycle through all mutators before visiting the next seed.
+  (def- manifest-seed ((cv (vec str)) (mutators i64) (i i64)) -> str
+    (vec-ref cv (fxmod (fx/ i mutators) (vec-len cv))))
+
+  ;; Run the PNG/VP8L stream after their codec-specific limit cases, retaining the exact decoded-byte transcript.
+  (def run-manifest-mutants ((cv (vec str)) (n i64) (seed i64) (mutators i64) (lines (list str))
+                            (mutate (fn (str i64 i64) str)) (decode (fn (str) (res/Result img/Image str)))
+                            (outcome-ok (fn ((res/Result img/Image str)) str))) -> (pair (list str) (list str))
+    (run-manifest-loop cv 0 n seed seed mutators 0 0 lines nil mutate decode outcome-ok))
+
+  ;; Preserve the stream state, first bad outcome, and sorted presubmit digest inputs.
+  (def- run-manifest-loop ((cv (vec str)) (i i64) (n i64) (st i64) (seed i64) (mutators i64)
+                           (ok i64) (err i64) (lines (list str)) (seen (list str))
+                           (mutate (fn (str i64 i64) str)) (decode (fn (str) (res/Result img/Image str)))
+                           (outcome-ok (fn ((res/Result img/Image str)) str))) -> (pair (list str) (list str))
+    (if (fx>= i n)
+      (cons (list (str ok) (str err) "" (set-digest seen) (outcome-digest seen)) lines)
+      (let* ((s1 (lcg st))
+             (k (fxmod i mutators))
+             (m (funcall mutate (manifest-seed cv mutators i) k s1))
+             (r (funcall decode m))
+             (why (funcall outcome-ok r))
+             (ln (outcome-line i r))
+             (tag (lambda ((o str)) (if (fx< i (mutant-count)) (cons (cat (sub (hex-of (sha256 m) 0 "") 0 16) " " o) seen) seen))))
+        (if (fx> (len why) 0)
+          (cons (list (str ok) (str err) (cat "mutant " (str i) " (seed " (str seed) ", mutator " (str k) "): " why) "" "") lines)
+          (match r
+            ((res/Ok _) (run-manifest-loop cv (fx+ i 1) n (lcg s1) seed mutators (fx+ ok 1) err (cons ln lines) (tag "acc") mutate decode outcome-ok))
+            ((res/Err _) (run-manifest-loop cv (fx+ i 1) n (lcg s1) seed mutators ok (fx+ err 1) (cons ln lines) (tag "rej") mutate decode outcome-ok)))))))
+
+  ;; Check prerequisites in the same order for both manifest-backed suites before emitting the terminal record.
+  (def manifest-report ((size i64) (minimum i64) (n i64) (seed i64) (marker str) (lr (list str))
+                        (limit-prefix str) (no-limit str) (pr (pair (list str) (list str)))) -> str
+    (let ((r (car pr)))
+      (cond
+        ((fx< size minimum) (cat "FAIL: corpus has only " (str size) " files"))
+        ((fx> (len (nth 2 r)) 0) (cat "FAIL: " (nth 2 r)))
+        ((or (equal (nth 0 r) "0") (equal (nth 1 r) "0")) (cat "FAIL: degenerate outcomes ok=" (nth 0 r) " err=" (nth 1 r)))
+        ((fx> (len (nth 3 lr)) 0) (cat limit-prefix (nth 3 lr)))
+        ((or (equal (nth 0 lr) "0") (equal (nth 1 lr) "0")) no-limit)
+        (t (cat marker " n=" (str n) " seed=" (str seed) " ok=" (nth 0 r) " err=" (nth 1 r) " huffman="
+                (nth 0 lr) "," (nth 1 lr) "," (nth 2 lr) " transcript=" (transcript (cdr pr)) " set=" (nth 3 r)
+                " outcomes=" (nth 4 r))))))
+
+  ;; Write the same presubmit stream for the external oracle without running the decoder.
+  (def dump-manifest-mutants ((cv (vec str)) (dir str) (ext str) (i i64) (n i64) (st i64) (mutators i64)
+                              (mutate (fn (str i64 i64) str))) -> i64 !fs
+    (if (fx>= i n)
+      n
+      (let ((s1 (lcg st)))
+        (write-file (cat dir "/" (str i) ext) (funcall mutate (manifest-seed cv mutators i) (fxmod i mutators) s1))
+        (dump-manifest-mutants cv dir ext (fx+ i 1) n (lcg s1) mutators mutate))))
+)
