@@ -1,28 +1,44 @@
 #!/usr/bin/env alien-run
-;;; bench/verify/acr/check-chaselev-layout.aln -- Compare every use of the scheduler context fields that
-;;; ChaseLevDequeSafety.lean lays out with the reviewed table chaselev_layout.txt.
+;;; bench/verify/acr/check-chaselev-layout.aln -- Compare the uses of the scheduler context fields that ChaseLevDequeSafety.lean
+;;; lays out with the reviewed table chaselev_layout.txt.
 ;;;
 ;;; The check reads what the compiler makes of the runtime, not its source text: chaselev_layout_print.aln, compiled with the
-;;; compiler's own modules, prints every routine of Linux, Android, macOS and Windows after macros and lowering. For each
+;;; compiler's own modules, prints every routine after macros and lowering, for each target and each variant that ships. For each
 ;;; address the check follows the values back to where the context comes from. A row of the table is
-;;;   TARGETS ROUTINE FIELD KIND BASE xCOUNT
-;;; FIELD is the Lean offset (`ClSplit`, or `WinLedger+112`), KIND is load, load-acq, store, store-rel, an atomic operation, or
-;;; `to F` for an address passed on. BASE is `tc` for the running thread's own context, `arg:w` for a parameter, `[arg:w+48]`
-;;; for the word at w+48, `?` if unknown. `[&clMask]x8` after it is an index and its scale.
-;;; A `calls` row gives the parameter that decides whose context the callee uses, and the locks that are held on every path to the
-;;; call. Callees without parameters are listed too: nothing in the call tells whose context they use. A routine that calls one
-;;; named _locked also has rows for how often it takes, waits for and frees each lock.
+;;;   ROUTINE FIELD KIND BASE xCOUNT WHERE
+;;; FIELD is the Lean offset (`ClSplit`, or `WinLedger+112`). KIND is load, load-acq, store, store-rel, an atomic operation, or
+;;; `to F` for an address passed on; a width follows if it is not 64 bits. BASE is `tc` for the running thread's own context,
+;;; `arg:w` for a parameter, `[arg:w+48]` for the word at w+48, `?` if unknown. `[&clMask]x8` after it is an index and its scale.
+;;; WHERE names the targets: `all`, `unix` (all but Windows), `linux`, `apple`, or single ones. In brackets are the variants, if
+;;; not every variant of the target has the row: `plain`, or what sets them apart, such as `lib`, `otel` or `no-node`.
+;;; COUNT counts origins: an address that can come from two places has two rows.
+;;; A `calls` row gives the parameter that decides whose context the callee uses. Callees without parameters are listed too:
+;;; nothing in the call tells whose context they use. Then come the locks: `holding A` if A is held on every way to the call,
+;;; `sometimes holding A` if there are ways with and without it, `with no lock seen` for a callee named _locked if there is a
+;;; way with none. `frees A without holding it` is the same for a release. `takes A` and `frees A` count both in every routine of
+;;; the table. The check walks each routine with the locks held and with what is known of the values: 0, not 0 or another
+;;; constant. So a variable that says whether the lock is held does not confuse it. In a large routine it joins the ways that
+;;; hold the same locks.
 ;;; A change of the runtime that alters a row fails here with the difference. If it is right, review it and write the table anew:
 ;;;   build/alien-run --lib-dir lib bench/verify/acr/check-chaselev-layout.aln --update   (from the repository root)
 ;;;
 ;;; Not seen:
 ;;; - whether a row is right: that is the review;
-;;; - the order of two accesses, and what happens to a value after its first comparison;
-;;; - a condition on the base: rt_acr_deliver_msg uses a worker picked by index only where it is the running one;
-;;; - a lock that a variable says is held, as in rt_acr_worker_entry: its row then names no lock;
+;;; - the order of two accesses, and what happens to a value after its first comparison, such as the `t + 1` that is stored;
+;;; - a condition on the base: rt_acr_deliver_msg uses a worker picked by index only where `w == cur_w`;
+;;; - a lock that a routine returns or finds in a table, one that the caller of a routine holds, and one that is taken on some
+;;;   ways only and told by a result. `with no lock seen` is a question for the reader there, not a finding;
+;;; - whether a lock is the right one: `with no lock seen` needs a way without any. A routine named _locked is taken to hold its
+;;;   lock, so its calls of other such routines have no row;
+;;; - that a routine does not return, as one that ends the program. The check takes it that each call returns;
+;;; - an address from a call that lies in no field, such as a context from a table: the base then names the call. Calls inside the
+;;;   callee are followed up to four deep;
 ;;; - a field reached with a variable index from an address before the window, as in tc+8*i;
 ;;; - a field whose address the runtime stores in memory and loads again, or computes with other than + - * << >> & | ^;
-;;; - code that the compiler emits into user functions, and assembly beyond the literal numbers in it.
+;;; - the size of a context outside of the two routines that allocate one, such as an munmap of too few bytes;
+;;; - code that the compiler emits into user functions, and assembly beyond the literal numbers in it. AArch64 assembly builds an
+;;;   address from small shifted numbers, which do not show;
+;;; - the printer runs as an x86-64 program on every host. It prints all targets, but the check needs a host that can run it.
 
 (import str :as s)
 (import sh :as sh)
@@ -100,10 +116,38 @@
 ;; Origin text of the word at entry e. Deeper than two loads, only the last is told.
 (def- word-at (e) (list (cat "[" (if (fx>= (len (s/split-char (car e) "[")) 3) (show (cons ".." (cdr e))) (show e)) "]") 0 ""))
 (def- words-at (v acc) (if (null v) acc (words-at (cdr v) (join acc (list (word-at (car v)))))))
-(def- load-p (op) (member op '(l.load l.load.acq)))
-(def- moves () '(l.i64.to.ptr l.ptr.to.i64 l.val.bits l.val.from.i64 l.bitcast))
+(def- load-p (op) (member op '(l.load l.load.acq l.load.sc l.load.vol)))
+(def- moves () '(l.i64.to.ptr l.ptr.to.i64 l.val.bits l.val.from.i64 l.bitcast l.sext l.zext))
 (def- folds () '(l.shl l.mul l.and l.or l.xor l.shr l.sar))
-;; Value of result k of instruction d. env is #(lean-names compare-bounds).
+;; Default value of a call.
+(def- call-name (g k) (list (list (cat (str g) "()" (if (fx= k 0) "" (cat "#" (str k)))) 0 "")))
+;; Result k of a call of g. If that can be an address in the window, the text of g is solved again with the values of the
+;; arguments, up to four calls deep. This is so if g passes an argument on that lies in the window, or returns such an address
+;; by itself. makers maps the routines that pass something on to their texts, each as (targets . form), and those that return an
+;; address in the window by itself also under their name as a string.
+(def- call-value (g args k vals env)
+  (let* ((mk (at env 2)) (ms (get mk g)) (as (if (null ms) nil (mapcar-vals args vals nil))))
+    (if (or (null ms) (fx>= (at env 3) 4) (not (or (has mk (str g)) (any-window-p as)))) (call-name g k)
+      (let ((v (made-by ms as k env nil))) (if (window-p v) v (call-name g k))))))
+(def- window-p (v) (cond ((null v) nil) ((in-win-p (cadr (car v))) t) (t (window-p (cdr v)))))
+(def- any-window-p (vs) (cond ((null vs) nil) ((window-p (car vs)) t) (t (any-window-p (cdr vs)))))
+(def- mapcar-vals (xs vals acc) (if (null xs) (reverse acc) (mapcar-vals (cdr xs) vals (cons (val-of (car xs) vals) acc))))
+(def- made-by (ms args k env acc)
+  (if (null ms) acc
+    (made-by (cdr ms) args k env
+      (if (shares-p (car (car ms)) (at env 4))
+        (let ((f (solve-with (cdr (car ms)) args (at env 0) (at env 2) (fx+ 1 (at env 3)) (at env 4)))) (join acc (returned (all-lines (at f 2) nil) k f nil)))
+        acc))))
+(def- shares-p (xs ys) (cond ((null xs) nil) ((member (car xs) ys) t) (t (shares-p (cdr xs) ys))))
+;; Result k of the solved routine f, whose lines are xs.
+(def- returned (xs k f acc)
+  (if (null xs) acc
+    (let ((d (op-of (car xs))))
+      (returned (cdr xs) k f
+        (cond ((and (eq (car d) 'ret) (fx< k (len (cdr d)))) (join acc (val-of (nth k (cdr d)) (at f 4))))
+              ((eq (car d) 'tailcall) (join acc (call-value (cadr (cadr d)) (drop 2 d) k (at f 4) (at f 6))))
+              (t acc))))))
+;; Value of result k of instruction d. env is #(lean-names compare-bounds makers depth targets).
 (def- eval-inst (d k vals env)
   (let* ((op (car d)) (a (cdr d)) (x (if (pairp a) (car a) nil)) (y (if (and (pairp a) (pairp (cdr a))) (cadr a) nil)))
     (cond
@@ -123,7 +167,7 @@
       ((eq op 'l.select) (let ((r (reverse a))) (join (val-of (cadr r) vals) (val-of (car r) vals))))
       ((eq op 'l.tc.load) (let ((f (cadr y))) (list (list (if (eq f 'base) "tc" (cat "tc." (str f))) 0 ""))))
       ((eq op 'l.sym.addr) (list (list (cat "&" (str (cadr x))) 0 "")))
-      ((eq op 'call) (list (list (cat (str (cadr x)) "()" (if (fx= k 0) "" (cat "#" (str k)))) 0 "")))
+      ((eq op 'call) (call-value (cadr x) (cdr a) k vals env))
       (t (list (list (str op) 0 ""))))))
 
 (def- block-p (b) (and (pairp b) (eq (car b) 'block)))
@@ -162,12 +206,14 @@
     (let ((d (op-of (car xs))))
       (bounds (cdr xs) (if (and (member (car d) '(l.lt l.ge)) (symbolp (cadr d)) (imm-p (nth 2 d)) (> (cadr (nth 2 d)) 1)) (put m (cadr d) (cadr (nth 2 d))) m)))))
 (def- all-lines (bs acc) (if (null bs) acc (all-lines (cdr bs) (append (insts-of (car bs)) acc))))
-(def- param-vals (ps bps m) (if (or (null ps) (null bps)) m (param-vals (cdr ps) (cdr bps) (put m (car bps) (list (list (cat "arg:" (str (car ps))) 0 ""))))))
 (def- blk-map (bs m) (if (null bs) m (blk-map (cdr bs) (put m (cadr (car bs)) (names-of (nth 2 (car bs)) nil)))))
-;; Solve routine f: #(name parameters blocks labels values lean-names env).
-(def- solve-fn (f lean)
-  (let* ((bs (blocks-of f nil)) (blk (blk-map bs (map))) (ps (names-of (nth 2 f) nil)) (env (vec lean (bounds (all-lines bs nil) (map)))))
-    (vec (cadr f) ps bs blk (solve (all-eqs bs blk nil) (param-vals ps (get blk (cadr (car bs))) (map)) env) lean env)))
+;; Solve routine f: #(name parameters blocks labels values lean-names env). args are the values of its parameters.
+(def- solve-with (f args lean makers depth targets)
+  (let* ((bs (blocks-of f nil)) (blk (blk-map bs (map))) (ps (names-of (nth 2 f) nil)) (env (vec lean (bounds (all-lines bs nil) (map)) makers depth targets)))
+    (vec (cadr f) ps bs blk (solve (all-eqs bs blk nil) (bind-vals (get blk (cadr (car bs))) args (map)) env) lean env)))
+(def- bind-vals (ps vs m) (if (or (null ps) (null vs)) m (bind-vals (cdr ps) (cdr vs) (put m (car ps) (car vs)))))
+(def- param-vals (ps acc) (if (null ps) (reverse acc) (param-vals (cdr ps) (cons (list (list (cat "arg:" (str (car ps))) 0 "")) acc))))
+(def- solve-fn (f lean makers targets) (solve-with f (param-vals (names-of (nth 2 f) nil) nil) lean makers 0 targets))
 
 ;; ---- Rows of a routine: a map from (offset kind base) to a count ----
 
@@ -194,8 +240,19 @@
   (let* ((vals (at f 4)) (vx (val-of x vals)) (vy (val-of y vals)) (fx (loaded-from vx nil)) (fy (loaded-from vy nil))
          (tell (lambda (o v) (if (imm-p o) (const-name (cadr o) (at f 5)) (shows v nil)))))
     (cond ((pairp fx) (count-fields fx (short op) (tell y vy) m)) ((pairp fy) (count-fields fy (cat (short op) " from") (tell x vx) m)) (t m))))
-(def- atomics () '(l.xchg l.xadd l.cas l.xor.at l.or.at l.and.at))
-(def- plain-kinds () '((l.load "load") (l.load.acq "load-acq") (l.store "store") (l.store.rel "store-rel") (l.loadx "load") (l.storex "store")))
+;; Operations with a memory effect that the check knows. Any other one fails the check.
+(def- atomics () '(l.xchg l.xadd l.cas l.xband l.xbor))
+(def- plain-kinds ()
+  '((l.load "load") (l.load.acq "load-acq") (l.load.sc "load-sc") (l.load.vol "load-vol") (l.loadx "load") (v.load "load")
+    (l.store "store") (l.store.rel "store-rel") (l.store.sc "store-sc") (l.store.vol "store-vol") (l.storex "store") (v.store "store")))
+;; Those without an address operand, or whose operands count as addresses passed on.
+(def- passing () '(call call.clo call.rt call.ext.raw l.sys l.memcpy l.memset l.tc.load l.tc.store l.fp.get l.hp.get l.hl.get l.hp.set l.hl.set l.cycles))
+(def- unknown-ops (ops acc)
+  (if (null ops) acc
+    (let* ((op (sym (cadr (car ops)))) (e (nth 2 (car ops))) (known (or (member op (atomics)) (assoc op (plain-kinds)) (member op (passing)))))
+      (unknown-ops (cdr ops) (if (or (null e) (and (not (fx= (fxand e 3) 0)) (not known))) (cons (cadr (car ops)) acc) acc)))))
+;; Width of a memory operation, if it is not 64 bits.
+(def- width (d) (let ((ty (if (and (pairp (cadr d)) (eq (car (cadr d)) 'type)) (cadr (cadr d)) nil))) (if (or (null ty) (member ty '(i64 val ptr))) "" (cat " " (format-sexp ty)))))
 ;; Operation name without its `l.`.
 (def- short (op) (sub (str op) 2 (len (str op))))
 ;; Memory order at the end of line x, as " sc".
@@ -210,9 +267,9 @@
       ((member op '(l.loadx l.storex))
        ;; `(OP TYPE POINTER INDEX SCALE OFFSET ...)`. The index can be a constant, as in tc+16000*8.
        (count-args (drop 6 d) "store of" vals nil
-         (count-uses (add-vals (add-vals (val-of (nth 2 d) vals) (eval-inst (list 'l.mul (nth 3 d) (nth 4 d)) 0 vals (at f 6)) 1) (val-of (nth 5 d) vals) 1) (cadr pk) m)))
-      ((pairp pk) (count-args (drop 4 d) "store of" vals nil (count-uses (address d vals) (cadr pk) m)))
-      ((member op (atomics)) (count-args (drop 4 d) "store of" vals nil (count-uses (address d vals) (cat (short op) (order-of x)) m)))
+         (count-uses (add-vals (add-vals (val-of (nth 2 d) vals) (eval-inst (list 'l.mul (nth 3 d) (nth 4 d)) 0 vals (at f 6)) 1) (val-of (nth 5 d) vals) 1) (cat (cadr pk) (width d)) m)))
+      ((pairp pk) (count-args (drop 4 d) "store of" vals nil (count-uses (address d vals) (cat (cadr pk) (width d)) m)))
+      ((member op (atomics)) (count-args (drop 4 d) "store of" vals nil (count-uses (address d vals) (cat (short op) (width d) (order-of x)) m)))
       ((member op (compares)) (count-compare op (cadr d) (nth 2 d) f m))
       ((eq op 'l.fence) (bump m (list 0 (cat "fence" (order-of x)) "")))
       ((member op '(call tailcall)) (count-args (drop 2 d) (cat "to " (str (cadr (cadr d)))) vals size-p m))
@@ -220,64 +277,229 @@
       (t (count-args (cdr d) (str op) vals size-p m)))))
 (def- count-lines (xs f m) (if (null xs) m (count-lines (cdr xs) f (count-line (car xs) f m))))
 
-;; ---- Locks held at a call ----
+;; ---- Locks ----
 
-;; The one word that value v names, as text, or nil if it can be several.
-(def- one-word (v) (if (and (fx= (len v) 1) (not (equal (car (car v)) "?")) (equal (nth 2 (car v)) "")) (show (car v)) nil))
-(def- without (xs v) (if (null v) xs (without (drop-str xs (show (car v)) nil) (cdr v))))
-(def- drop-str (xs x acc) (if (null xs) (reverse acc) (drop-str (cdr xs) x (if (equal (car xs) x) acc (cons (car xs) acc)))))
-;; Locks after the arguments xs went to a routine that is not known to leave them alone.
-(def- after-args (xs vals held) (if (null xs) held (after-args (cdr xs) vals (without held (val-of (car xs) vals)))))
-(def- take-lock (w held) (if (or (null w) (member w held)) held (cons w held)))
-;; Locks held after line x: an exchange of 1 into a word that was 0 and rt_spin_lock take it, each store to it frees it, and so may each
-;; routine that gets its address, unless its name ends in _locked. A store of 0 to an unknown address frees them all.
-(def- held-after (x vals held)
-  (let* ((d (op-of x)) (op (car d)))
-    (cond
-      ((and (eq op 'l.xchg) (equal (nth 4 d) '(i 1))) (take-lock (one-word (address d vals)) held))
-      ((member op '(l.store l.store.rel l.xchg)) (let ((v (address d vals))) (if (and (equal (car (car v)) "?") (equal (nth 4 d) '(i 0))) nil (without held v))))
-      ((member op '(call tailcall))
-       (let ((g (str (cadr (cadr d)))))
-         (cond ((equal g "rt_spin_lock") (take-lock (one-word (val-of (nth 2 d) vals)) held)) ((s/ends-with g "_locked") held) (t (after-args (drop 2 d) vals held)))))
-      (t held))))
-(def- both (a b acc) (if (null a) acc (both (cdr a) b (if (member (car a) b) (cons (car a) acc) acc))))
-(def- held-end (xs vals held) (if (null xs) held (held-end (cdr xs) vals (held-after (car xs) vals held))))
-;; Instructions by the name of their first result.
+;; A lock is a word that the routine takes: an exchange of 1 whose result it compares with 0, a compare-and-exchange of 0 to 1
+;; whose success it tests, or a call of a routine that takes the word it is given. Its key is its text if that names one word,
+;; else the SSA name of the pointer.
+(def- plain-entry (v) (if (and (fx= (len v) 1) (not (member (car (car v)) '("" "?"))) (equal (nth 2 (car v)) "")) (car v) nil))
 (def- defs-of (xs m)
-  (if (null xs) m (let ((x (car xs))) (defs-of (cdr xs) (if (and (eq (car x) '=) (symbolp (car (cadr x)))) (put m (car (cadr x)) (nth 2 x)) m)))))
-;; The exchange of 1 whose result the branch x tests against 0, as (address-value busy-label), or nil. The word was free only
-;; if the exchange gave 0, so the lock is not held at the busy label.
-(def- busy-edge (x defs vals)
-  (let* ((c (if (and (eq (car x) 'br) (symbolp (cadr x))) (get defs (cadr x)) nil)) (e (if (and (pairp c) (member (car c) '(l.eq l.ne)) (equal (nth 2 c) '(i 0)) (symbolp (cadr c))) (get defs (cadr c)) nil)))
-    (if (and (pairp e) (eq (car e) 'l.xchg) (equal (nth 4 e) '(i 1)))
-      (let ((to (if (eq (car c) 'l.ne) (nth 2 x) (nth 3 x)))) (list (address e vals) (if (pairp to) (car to) to)))
-      nil)))
-;; Give each successor in ss the locks held; a block keeps what holds on every way in. Returns (in . changed-labels).
-(def- flow-to (ss held busy in work)
-  (if (null ss) (cons in work)
-    (let* ((l (car (car ss))) (old (get in l)) (h (if (and (pairp busy) (eq l (cadr busy))) (without held (car busy)) held)) (new (if (has in l) (both old h nil) h)))
-      (if (and (has in l) (fx= (len old) (len new))) (flow-to (cdr ss) held busy in work) (flow-to (cdr ss) held busy (put in l new) (cons l work))))))
-(def- exits (xs blk acc) (if (null xs) acc (exits (cdr xs) blk (append (line-succs (car xs) blk) acc))))
-(def- body-map (bs m) (if (null bs) m (body-map (cdr bs) (put m (cadr (car bs)) (insts-of (car bs))))))
-(def- flow (work bodies defs f in)
-  (if (null work) in
-    (let* ((xs (get bodies (car work))) (busy (busy-edge (car (reverse xs)) defs (at f 4)))
-           (r (flow-to (exits xs (at f 3) nil) (held-end xs (at f 4) (get in (car work))) busy in (cdr work))))
-      (flow (cdr r) bodies defs f (car r)))))
+  (if (null xs) m
+    (let ((x (car xs))) (defs-of (cdr xs) (if (and (eq (car x) '=) (symbolp (car (cadr x)))) (put m (car (cadr x)) (nth 2 x)) m)))))
+(def- source-of (x c defs)
+  (let ((d (if (symbolp x) (get defs x) nil)))
+    (cond ((null d) (cat "%" (str x) "+" (str c)))
+          ((member (car d) '(l.i64.to.ptr l.ptr.to.i64)) (source-of (car (reverse d)) c defs))
+          ((and (member (car d) '(l.add l.ptr.add)) (imm-p (nth 2 d))) (source-of (cadr d) (+ c (cadr (nth 2 d))) defs))
+          (t (cat "%" (str x) "+" (str c))))))
+;; Key and text of the word at x + off as (key . text).
+(def- word-of (x off defs vals)
+  (let* ((v (add-vals (val-of x vals) (val-of off vals) 1)) (e (plain-entry v)))
+    (if (null e) (cons (source-of x (if (imm-p off) (cadr off) 0) defs) (shows v nil)) (cons (show e) (show e)))))
+;; What an instruction does to a word: (take KEY . TEXT), (free KEY . TEXT) or nil. Whether a take worked shows at a branch.
+(def- zero-p (x) (equal x '(i 0)))
+(def- lock-op (d defs vals)
+  (let* ((op (car d)) (w (lambda () (word-of (nth 2 d) (nth 3 d) defs vals))))
+    (cond ((eq op 'l.xchg) (cond ((equal (nth 4 d) '(i 1)) (cons 'take (funcall w))) ((zero-p (nth 4 d)) (cons 'free (funcall w))) (t nil)))
+          ((and (eq op 'l.cas) (zero-p (nth 4 d)) (equal (nth 5 d) '(i 1))) (cons 'take (funcall w)))
+          ((and (member op '(l.store l.store.rel l.store.sc l.store.vol)) (zero-p (nth 4 d))) (cons 'free (funcall w)))
+          (t nil))))
+;; Words that callee g takes or frees. effs maps a routine to its effects (WHAT PARAM OFFSET), or (WHAT -1 TEXT) for a global lock.
+(def- arg-words (es what args defs vals acc)
+  (if (null es) acc
+    (let ((e (car es))) (arg-words (cdr es) what args defs vals (cond ((not (eq (car e) what)) acc) ((fx< (cadr e) 0) (cons (cons (nth 2 e) (nth 2 e)) acc)) ((fx< (cadr e) (len args)) (cons (word-of (nth (cadr e) args) (list 'i (nth 2 e)) defs vals) acc)) (t acc))))))
+(def- callee-words (d what effs defs vals)
+  (if (member (car d) '(call tailcall)) (arg-words (get-or effs (cadr (cadr d)) nil) what (drop 2 d) defs vals nil) nil))
 
-;; How often the lines xs take, wait for and free a lock; locks holds the names of the words that they take.
-(def- lock-rows (xs vals locks m)
+;; Names compared with 0, and names that a branch tests.
+(def- tests (xs m)
   (if (null xs) m
-    (let* ((d (op-of (car xs))) (op (car d)) (call-p (and (eq op 'call) (member (cadr d) '((sym rt_spin_lock) (sym rt_spin_unlock)))))
-           (at-p (member op '(l.xchg l.store l.store.rel))) (w (shows (cond (call-p (val-of (nth 2 d) vals)) (at-p (address d vals)) (t nil)) nil)))
-      (lock-rows (cdr xs) vals locks
-        (cond (call-p (bump m (list 0 (if (equal (cadr d) '(sym rt_spin_lock)) "waits for" "frees") w)))
-              ((not (and at-p (has locks w))) m)
-              (t (bump m (list 0 (if (and (eq op 'l.xchg) (equal (nth 4 d) '(i 1))) "takes" "frees") w))))))))
-(def- lock-words (xs vals m)
+    (let ((d (op-of (car xs)))) (tests (cdr xs) (cond ((and (member (car d) '(l.eq l.ne)) (zero-p (nth 2 d))) (put m (cadr d) t)) ((eq (car d) 'br) (put m (cadr d) t)) (t m))))))
+;; Locks of the lines xs as a map from key to text.
+(def- put-words (ws m) (if (null ws) m (put-words (cdr ws) (put m (car (car ws)) (cdr (car ws))))))
+(def- result-name (x k) (let ((r (cadr x))) (cond ((not (eq (car x) '=)) nil) ((pairp (car r)) (car (nth k r))) (t (car r)))))
+(def- locks-in (xs tested effs defs vals m)
   (if (null xs) m
-    (let ((d (op-of (car xs)))) (lock-words (cdr xs) vals (if (and (eq (car d) 'l.xchg) (equal (nth 4 d) '(i 1))) (put m (shows (address d vals) nil) t) m)))))
-(def- calls-locked-p (ks) (cond ((null ks) nil) ((and (s/starts-with (cadr (car ks)) "calls ") (s/ends-with (cadr (car ks)) "_locked")) t) (t (calls-locked-p (cdr ks)))))
+    (let* ((x (car xs)) (d (op-of x)) (l (lock-op d defs vals)))
+      (locks-in (cdr xs) tested effs defs vals
+        (cond ((and (pairp l) (eq (car l) 'take) (has tested (result-name x (if (eq (car d) 'l.cas) 1 0)))) (put m (cadr l) (cddr l)))
+              (t (put-words (callee-words d 'takes effs defs vals) m)))))))
+
+;; Values worth following: names that can hold a constant or are compared with 0, and that decide a branch. The value `nz` is any
+;; number but 0.
+(def- tests-ops () '(l.eq l.ne l.lt l.le l.gt l.ge))
+(def- const-able-p (x can) (or (imm-p x) (and (symbolp x) (has can x))))
+(def- grow-can (eqs can grew)
+  (if (null eqs) (cons can grew)
+    (let* ((q (car eqs)) (d (cadr q)) (phi (null (cddr q)))
+           (ok (and (not (has can (car q)))
+                    (cond (phi (const-able-p d can)) ((member (car d) (tests-ops)) (and (const-able-p (cadr d) can) (const-able-p (nth 2 d) can))) ((eq (car d) 'l.zext) (const-able-p (car (reverse d)) can)) (t nil)))))
+      (grow-can (cdr eqs) (if ok (put can (car q) t) can) (or grew ok)))))
+(def- all-can (eqs can) (let ((r (grow-can eqs can nil))) (if (cdr r) (all-can eqs (car r)) (car r))))
+(def- put-names (xs m) (if (null xs) m (put-names (cdr xs) (if (and (symbolp (car xs)) (not (null (car xs)))) (put m (car xs) t) m))))
+(def- grow-rel (eqs rel)
+  (if (null eqs) rel
+    (let* ((q (car eqs)) (d (cadr q)))
+      (grow-rel (cdr eqs) (cond ((not (has rel (car q))) rel) ((null (cddr q)) (put-names (list d) rel)) ((or (member (car d) (tests-ops)) (eq (car d) 'l.zext)) (put-names (cdr d) rel)) (t rel))))))
+(def- all-rel (eqs rel) (let ((r (grow-rel eqs rel))) (if (fx= (map-len r) (map-len rel)) rel (all-rel eqs r))))
+(def- br-names (xs m) (if (null xs) m (br-names (cdr xs) (if (eq (car (car xs)) 'br) (put-names (list (cadr (car xs))) m) m))))
+(def- both-in (ks a b m) (if (null ks) m (both-in (cdr ks) a b (if (has b (car ks)) (put m (car ks) t) m))))
+
+;; Followed names that block b needs from its predecessors.
+(def- succ-uses (ss blk fol m)
+  (if (null ss) m (succ-uses (cdr ss) blk fol (arg-uses (get blk (car (car ss))) (cdr (car ss)) fol m))))
+(def- arg-uses (ps args fol m) (if (or (null ps) (null args)) m (arg-uses (cdr ps) (cdr args) fol (if (has fol (car ps)) (put-names (list (car args)) m) m))))
+(def- line-uses (xs blk fol m)
+  (if (null xs) m
+    (let* ((x (car xs)) (d (op-of x)))
+      (line-uses (cdr xs) blk fol
+        (cond ((eq (car x) '=) (if (and (symbolp (car (cadr x))) (has fol (car (cadr x)))) (put-names (cdr d) m) m)) ((eq (car d) 'br) (succ-uses (line-succs x blk) blk fol (put-names (list (cadr d)) m))) (t (succ-uses (line-succs x blk) blk fol m)))))))
+(def- line-defs (xs m) (if (null xs) m (line-defs (cdr xs) (let ((n (if (eq (car (car xs)) '=) (car (cadr (car xs))) nil))) (if (and (symbolp n) (not (null n))) (put m n t) m)))))
+;; Names of live that are followed and not made in the block itself.
+(def- inherited (ks fol made acc) (if (null ks) acc (inherited (cdr ks) fol made (if (and (has fol (car ks)) (not (has made (car ks)))) (cons (car ks) acc) acc))))
+(def- live-from (ss live m) (if (null ss) m (live-from (cdr ss) live (put-names (get-or live (car (car ss)) nil) m))))
+(def- live-round (bs blk fol live grew)
+  (if (null bs) (cons live grew)
+    (let* ((b (car bs)) (l (cadr b)) (xs (insts-of b)) (ps (get blk l)) (m (line-uses xs blk fol (live-from (line-succs (car (reverse xs)) blk) live (map))))
+           (new (inherited (map-keys m) fol (line-defs xs (put-names ps (map))) nil)))
+      (if (fx= (len new) (len (get-or live l nil))) (live-round (cdr bs) blk fol live grew) (live-round (cdr bs) blk fol (put live l new) t)))))
+(def- all-live (bs blk fol live) (let ((r (live-round bs blk fol live nil))) (if (cdr r) (all-live bs blk fol (car r)) (car r))))
+
+;; ---- Walk of a routine ----
+
+;; A state is (LABEL LOCKS CONSTANTS): the keys held in the order of all keys, and the values of the names that the block needs,
+;; in their order. An event of a line is ((LABEL . INDEX) -> (held-always held-sometimes bare)), for calls, frees and returns.
+(def- keep-in (all held) (cond ((null all) nil) ((has held (car all)) (cons (car all) (keep-in (cdr all) held))) (t (keep-in (cdr all) held))))
+(def- set-of (xs m) (if (null xs) m (set-of (cdr xs) (put m (car xs) t))))
+(def- del-all (xs m) (if (null xs) m (del-all (cdr xs) (del m (car (car xs))))))
+(def- note (ev k held)
+  (let ((old (get ev k)) (hs (map-keys held)))
+    (put ev k (if (null old) (list hs hs (null hs)) (list (common (car old) held nil) (map-keys (set-of hs (set-of (cadr old) (map)))) (or (nth 2 old) (null hs)))))))
+(def- common (xs m acc) (if (null xs) (reverse acc) (common (cdr xs) m (if (has m (car xs)) (cons (car xs) acc) acc))))
+(def- const-of (x env) (cond ((imm-p x) (cadr x)) ((symbolp x) (get env x)) (t nil)))
+;; Result of a comparison as 1 or 0, or nil if it is open. `nz` differs from 0; nothing else is known of it.
+(def- test-op (op a b)
+  (cond ((and (integerp a) (integerp b)) (test-ints op a b)) ((not (or (equal a 0) (equal b 0))) nil) ((eq op 'l.eq) 0) ((eq op 'l.ne) 1) (t nil)))
+(def- test-ints (op a b)
+  (let ((r (cond ((eq op 'l.eq) (= a b)) ((eq op 'l.ne) (not (= a b))) ((eq op 'l.lt) (< a b)) ((eq op 'l.le) (<= a b)) ((eq op 'l.gt) (> a b)) (t (>= a b))))) (if r 1 0)))
+(def- const-inst (d env)
+  (cond ((member (car d) (tests-ops)) (let ((a (const-of (cadr d) env)) (b (const-of (nth 2 d) env))) (if (or (null a) (null b)) nil (test-op (car d) a b))))
+        ((eq (car d) 'l.zext) (const-of (car (reverse d)) env)) (t nil)))
+;; ctx is #(blocks locks defs follow live label-parameters effects values). Run the lines xs of block l from index i. Returns
+;; (held env pending events): pending maps the result of an attempt to take a lock to the lock.
+(def- walk-lines (xs l i ctx held env pend ev)
+  (if (null xs) (list held env pend ev)
+    (let* ((x (car xs)) (d (op-of x)) (defs (at ctx 2)) (vals (at ctx 7)) (lo (lock-op d defs vals)) (k (cons l i)) (call (member (car d) '(call tailcall)))
+           (lock (and (pairp lo) (has (at ctx 1) (cadr lo)))) (free (and lock (eq (car lo) 'free)))
+           (ev2 (if (or call free (eq (car d) 'ret)) (note ev k held) ev))
+           (h1 (if free (del held (cadr lo)) held))
+           (h2 (if call (set-of (keys-in (callee-words d 'takes (at ctx 6) defs vals) nil) (del-all (callee-words d 'frees (at ctx 6) defs vals) h1)) h1))
+           (r (if (eq (car x) '=) (car (cadr x)) nil)) (c (if (symbolp r) (const-inst d env) nil)))
+      (walk-lines (cdr xs) l (fx+ i 1) ctx h2
+        (cond ((pairp r) (del-all (cadr x) env)) ((or (null r) (not (symbolp r)) (not (has (at ctx 3) r))) env) ((null c) (del env r)) (t (put env r c)))
+        (if (and lock (not free)) (put pend (result-name x (if (eq (car d) 'l.cas) 1 0)) (cadr lo)) pend) ev2))))
+(def- keys-in (ws acc) (if (null ws) acc (keys-in (cdr ws) (cons (car (car ws)) acc))))
+;; Successor states of the last line x, as a list.
+(def- next-state (to held env ctx)
+  (let* ((to2 (if (pairp to) to (list to))) (l (car to2)) (ps (get (at ctx 5) l)) (e2 (bind-consts ps (cdr to2) env (at ctx 3) env)))
+    (list l (keep-in (map-keys (at ctx 1)) held) (consts-for (append (followed ps (at ctx 3) nil) (get-or (at ctx 4) l nil)) e2 nil))))
+(def- followed (ps fol acc) (if (null ps) (reverse acc) (followed (cdr ps) fol (if (has fol (car ps)) (cons (car ps) acc) acc))))
+(def- bind-consts (ps args env fol m)
+  (if (or (null ps) (null args)) m
+    (let ((c (const-of (car args) env))) (bind-consts (cdr ps) (cdr args) env fol (if (has fol (car ps)) (if (null c) (del m (car ps)) (put m (car ps) c)) m)))))
+(def- consts-for (ns env acc) (if (null ns) (reverse acc) (consts-for (cdr ns) env (cons (get env (car ns)) acc))))
+(def- env-from (ns cs m) (if (or (null ns) (null cs)) m (env-from (cdr ns) (cdr cs) (if (null (car cs)) m (put m (car ns) (car cs))))))
+(def- next-states (x r ctx)
+  (let* ((held (nth 0 r)) (env (nth 1 r)) (pend (nth 2 r)) (op (car x)))
+    (cond
+      ((eq op 'jump) (list (next-state (cdr x) held env ctx)))
+      ((member op '(ret tailcall tailcall.rt)) nil)
+      ((not (eq op 'br)) (error (cat "a block ends in an operation that this check does not know: " (str op))))
+      (t (let* ((c (cadr x)) (v (const-of c env)) (q (if (symbolp c) (get (at ctx 2) c) nil)) (zero (and (pairp q) (member (car q) '(l.eq l.ne)) (zero-p (nth 2 q))))
+                (n (if zero (cadr q) c)) (w (get pend n)) (is-zero (if zero (eq (car q) 'l.eq) nil))
+                ;; The way on which an exchange gave 0, or a compare-and-exchange succeeded, holds the lock.
+                (side (lambda (yes)
+                        (let* ((got (if zero (eq yes is-zero) yes)) (h2 (if (and (not (null w)) got) (put held w t) held))
+                               (e2 (if (and (symbolp n) (has (at ctx 3) n)) (put env n (if (eq yes is-zero) 0 'nz)) env)))
+                          (next-state (if yes (nth 2 x) (nth 3 x)) h2 e2 ctx)))))
+           (cond ((null v) (list (funcall side t) (funcall side nil))) ((equal v 0) (list (funcall side nil))) (t (list (funcall side t)))))))))
+(def- push-new (ss work seen) (cond ((null ss) (cons work seen)) ((has seen (car ss)) (push-new (cdr ss) work seen)) (t (push-new (cdr ss) (cons (car ss) work) (put seen (car ss) t)))))
+;; Walk with each state on its own. Returns the events, or nil if there are too many states.
+(def- walk (work seen ctx ev limit)
+  (cond
+    ((null work) ev)
+    ((> (map-len seen) limit) nil)
+    (t (let* ((r (step (car work) ctx ev)) (p (push-new (car r) (cdr work) seen))) (walk (car p) (cdr p) ctx (cdr r) limit)))))
+;; Results and next states of state s, as (states . events).
+(def- step (s ctx ev)
+  (let* ((l (car s)) (xs (get (at ctx 0) l)) (ps (get (at ctx 5) l))
+         (r (walk-lines xs l 0 ctx (set-of (cadr s) (map)) (env-from (append (followed ps (at ctx 3) nil) (get-or (at ctx 4) l nil)) (nth 2 s) (map)) (map) ev)))
+    (cons (next-states (car (reverse xs)) r ctx) (nth 3 r))))
+;; Walk for a large routine: states with the same block and the same locks become one, which keeps only the values that they
+;; share. A variable that says whether a lock is held keeps its meaning, as the states differ in their locks. seen maps
+;; (LABEL . LOCKS) to the values.
+(def- join-value (a b) (cond ((equal a b) a) ((or (null a) (null b) (equal a 0) (equal b 0)) nil) (t 'nz)))
+(def- join-values (xs ys acc) (if (null xs) (reverse acc) (join-values (cdr xs) (cdr ys) (cons (join-value (car xs) (car ys)) acc))))
+(def- push-merged (ss work seen)
+  (if (null ss) (cons work seen)
+    (let* ((s (car ss)) (k (cons (car s) (cadr s))) (new (not (has seen k))) (old (get seen k)) (vs (if new (nth 2 s) (join-values old (nth 2 s) nil))))
+      (if (and (not new) (equal vs old)) (push-merged (cdr ss) work seen) (push-merged (cdr ss) (cons k work) (put seen k vs))))))
+(def- walk-merged (work seen ctx ev)
+  (if (null work) ev
+    (let* ((k (car work)) (r (step (list (car k) (cdr k) (get seen k)) ctx ev)) (p (push-merged (car r) (cdr work) seen)))
+      (walk-merged (car p) (cdr p) ctx (cdr r)))))
+(def- body-map (bs m) (if (null bs) m (body-map (cdr bs) (put m (cadr (car bs)) (insts-of (car bs))))))
+;; Locks and events of the solved routine f as (locks events defs), or nil if it has none. If held is not empty,
+;; it maps the locks that are held at its start to their texts, and only these are followed.
+(def- lock-walk (f effs held) (lock-walk-to f effs held 4000))
+;; The same with a limit for the exact walk.
+(def- lock-walk-to (f effs held limit)
+  (let* ((bs (at f 2)) (blk (at f 3)) (ls (all-lines bs nil)) (defs (defs-of ls (map))) (locks (if (fx= (map-len held) 0) (locks-in ls (tests ls (map)) effs defs (at f 4) held) held)))
+    (if (fx= (map-len locks) 0) nil
+      (let* ((eqs (all-eqs bs blk nil)) (can (all-can eqs (tests ls (map)))) (rel (all-rel eqs (br-names ls (map)))) (fol (both-in (map-keys can) can rel (map)))
+             (s0 (list (cadr (car bs)) (keep-in (map-keys locks) held) nil)) (ctx (vec (body-map bs (map)) locks defs fol (all-live (reverse bs) blk fol (map)) blk effs (at f 4))))
+        (list locks (or (walk (list s0) (put (map) s0 t) ctx (map) limit) (let ((p (push-merged (list s0) nil (map)))) (walk-merged (car p) (cdr p) ctx (map)))) defs)))))
+
+;; ---- What a routine does to the lock that it is given ----
+
+(def- position (x xs i) (cond ((null xs) -1) ((eq (car xs) x) i) (t (position x (cdr xs) (fx+ i 1)))))
+;; Effect on the word with text w, if it is global or belongs to a parameter.
+(def- arg-effect (what w ps acc)
+  (let* ((plus (string-find w "+" 0)) (e (if (fx< plus 0) (len w) plus)) (i (if (s/starts-with w "arg:") (position (sym (sub w 4 e)) ps 0) -1)) (off (if (fx< plus 0) 0 (s/parse-uint (sub w (fx+ plus 1) (len w))))))
+    (cond ((s/starts-with w "&") (cons (list what -1 w) acc)) ((or (fx< i 0) (null off)) acc) (t (cons (list what i off) acc)))))
+;; Words that instruction d frees, itself or by a call.
+(def- freed (d effs defs vals)
+  (let ((lo (lock-op d defs vals))) (append (if (and (pairp lo) (eq (car lo) 'free)) (list (cdr lo)) nil) (callee-words d 'frees effs defs vals))))
+;; Words that f frees without having taken them. w is the result of the walk.
+(def- bare-words (ws w e m)
+  (if (null ws) m
+    (let ((k (car (car ws)))) (bare-words (cdr ws) w e (if (or (null w) (not (has (car w) k)) (and (pairp e) (not (member k (car e))))) (put m k (cdr (car ws))) m)))))
+(def- bare-lines (xs l i w defs f effs m)
+  (if (null xs) m
+    (bare-lines (cdr xs) l (fx+ i 1) w defs f effs (bare-words (freed (op-of (car xs)) effs defs (at f 4)) w (if (null w) nil (get (nth 1 w) (cons l i))) m))))
+(def- bare-all (bs w defs f effs m) (if (null bs) m (bare-all (cdr bs) w defs f effs (bare-lines (insts-of (car bs)) (cadr (car bs)) 0 w defs f effs m))))
+;; Locks held after each return, or with which = 1 after some return; `any` if f does not return.
+(def- ret-lines (xs l i w f effs which st)
+  (if (null xs) st
+    (let* ((d (op-of (car xs))) (e (if (member (car d) '(ret tailcall)) (get (nth 1 w) (cons l i)) nil)))
+      (ret-lines (cdr xs) l (fx+ i 1) w f effs which
+        (if (null e) st
+          (let ((now (keys-in (callee-words d 'takes effs (nth 2 w) (at f 4)) (lacking (nth which e) (keys-in (freed d effs (nth 2 w) (at f 4)) nil) nil))))
+            (cond ((eq st 'any) now) ((fx= which 0) (common st (set-of now (map)) nil)) (t (append now st)))))))))
+(def- ret-held (bs w f effs which st) (if (null bs) st (ret-held (cdr bs) w f effs which (ret-lines (insts-of (car bs)) (cadr (car bs)) 0 w f effs which st))))
+(def- effects-on (what ws ps acc) (if (or (null ws) (eq ws 'any)) acc (effects-on what (cdr ws) ps (arg-effect what (car ws) ps acc))))
+;; Effects of f: what it takes is held at every return. What it frees is gone at every return if it is held at the start; a free
+;; on one way only, before an error, does not count. Each of the words ks that a caller can name is tried on its own,
+;; if the runtime takes such a word anywhere: ids holds what lock-id gives for these.
+(def- lock-id (k) (let ((p (s/last-index-of k "+"))) (cond ((s/starts-with k "&") k) ((or (fx< p 0) (s/ends-with k "]")) "0") (t (sub k (fx+ p 1) (len k))))))
+(def- free-effects (ks f effs ids acc)
+  (if (null ks) acc
+    (let ((e (if (has ids (lock-id (car ks))) (arg-effect 'frees (car ks) (at f 1) nil) nil)))
+      (free-effects (cdr ks) f effs ids
+        (if (null e) acc (let ((left (ret-held (at f 2) (lock-walk f effs (put (map) (car ks) (car ks))) f effs 1 'any))) (if (or (eq left 'any) (member (car ks) left)) acc (append e acc))))))))
+(def- effects-of (f effs ids)
+  (let ((bs (at f 2)) (w (lock-walk f effs (map))))
+    (effects-on 'takes (if (null w) nil (ret-held bs w f effs 0 'any)) (at f 1) (free-effects (map-keys (bare-all bs w (defs-of (all-lines bs nil) (map)) f effs (map))) f effs ids nil))))
 
 ;; ---- Calls of routines that use the context of a parameter ----
 
@@ -285,16 +507,43 @@
 (def- needed-args (ps args needs vals acc)
   (if (or (null ps) (null args)) acc
     (needed-args (cdr ps) (cdr args) needs vals (if (member (str (car ps)) needs) (cat acc " " (str (car ps)) "=" (shows (val-of (car args) vals) nil)) acc))))
-;; Add the `calls` rows of the lines xs; uses maps a routine to (parameters needed-names).
-(def- call-rows (xs f uses held m)
+(def- texts-of (ks locks acc) (if (null ks) (s/join-nonempty (s/sort-strings acc) " ") (texts-of (cdr ks) locks (cons (get locks (car ks)) acc))))
+(def- locked-name-p (g) (s/ends-with (str g) "_locked"))
+(def- lacking (xs ys acc) (if (null xs) acc (lacking (cdr xs) ys (if (member (car xs) ys) acc (cons (car xs) acc)))))
+;; What event e of a call of g from routine r says about locks.
+(def- lock-text (e locks g r)
+  (let* ((always (car e)) (some (lacking (cadr e) always nil)))
+    (cat (if (null always) "" (cat " holding " (texts-of always locks nil))) (if (null some) "" (cat " sometimes holding " (texts-of some locks nil)))
+         (cond ((or (not (nth 2 e)) (not (locked-name-p g)) (locked-name-p r)) "") ((null some) " with no lock seen") (t " sometimes with no lock seen")))))
+;; Rows of the lines xs of block l. uses maps a routine to (parameters needed-names), w is the result of the walk.
+(def- call-rows (xs l i f uses effs w m)
   (if (null xs) m
-    (let* ((x (car xs)) (d (op-of x)) (g (if (member (car d) '(call tailcall l.sym.addr)) (cadr (cadr d)) nil)) (u (if (null g) nil (get uses g))))
-      (call-rows (cdr xs) f uses (held-after x (at f 4) held)
-        (cond ((null u) m)
-              ((eq (car d) 'l.sym.addr) (bump m (list 0 (cat "address of " (str g)) "")))
-              (t (bump m (list 0 (cat "calls " (str g)) (s/trim (cat (needed-args (car u) (drop 2 d) (cadr u) (at f 4) "")
-                                                                  (if (null held) "" (cat " holding " (s/join-nonempty (s/sort-strings held) " ")))))))))))))
-(def- block-calls (bs in f uses m) (if (null bs) m (block-calls (cdr bs) in f uses (call-rows (insts-of (car bs)) f uses (get in (cadr (car bs))) m))))
+    (let* ((d (op-of (car xs))) (op (car d)) (vals (at f 4)) (g (if (member op '(call tailcall l.sym.addr)) (cadr (cadr d)) nil)) (u (if (null g) nil (get uses g)))
+           (locks (if (null w) (map) (car w))) (e0 (if (null w) nil (get (nth 1 w) (cons l i)))) (e (if (null e0) '(nil nil t) e0)) (reached (or (null w) (pairp e0) (eq op 'l.sym.addr)))
+           (says (if (null g) "" (lock-text e locks g (at f 0)))) (lo (if (null w) nil (lock-op d (nth 2 w) vals))) (frees (append (if (and (pairp lo) (eq (car lo) 'free) (has locks (cadr lo))) (list (cdr lo)) nil)
+                                                                                                                  (if (null w) nil (kept-words (callee-words d 'frees effs (nth 2 w) vals) locks nil)))))
+      (call-rows (cdr xs) l (fx+ i 1) f uses effs w
+        (cond ((not reached) m)
+              ((pairp frees) (free-rows frees e locks m))
+              ((null g) m)
+              ((eq op 'l.sym.addr) (if (null u) m (bump m (list 0 (cat "address of " (str g)) ""))))
+              ((pairp u) (bump m (list 0 (cat "calls " (str g)) (s/trim (cat (needed-args (car u) (drop 2 d) (cadr u) vals "") says)))))
+              ((and (locked-name-p g) (s/ends-with says "with no lock seen")) (bump m (list 0 (cat "calls " (str g)) (s/trim says))))
+              (t m))))))
+(def- kept-words (ws locks acc) (if (null ws) acc (kept-words (cdr ws) locks (if (has locks (car (car ws))) (cons (car ws) acc) acc))))
+;; A free is a row only if the lock is not held on each way to it.
+(def- free-rows (ws e locks m)
+  (if (null ws) m
+    (let ((k (car (car ws)))) (free-rows (cdr ws) e locks (if (member k (car e)) m (bump m (list 0 (cat "frees " (cdr (car ws))) (if (member k (cadr e)) "sometimes without holding it" "without holding it"))))))))
+;; How often the lines xs take and free each lock of the walk. rt_spin_unlock also counts for a lock that was taken elsewhere, as
+;; by an actor that hands it to the worker.
+(def- bump-words (ws what locks m) (if (null ws) m (bump-words (cdr ws) what locks (if (has locks (car (car ws))) (bump m (list 0 what (cdr (car ws)))) m))))
+(def- lock-counts (xs f effs w m)
+  (if (null xs) m
+    (let* ((d (op-of (car xs))) (defs (nth 2 w)) (vals (at f 4)) (lo (lock-op d defs vals)) (took (if (and (pairp lo) (eq (car lo) 'take)) (list (cdr lo)) nil)))
+      (lock-counts (cdr xs) f effs w
+        (bump-words (freed d effs defs vals) "frees" (if (member '(sym rt_spin_unlock) d) (put-words (freed d effs defs vals) (map)) (car w)) (bump-words (append took (callee-words d 'takes effs defs vals)) "takes" (car w) m))))))
+(def- block-calls (bs f uses effs w m) (if (null bs) m (block-calls (cdr bs) f uses effs w (call-rows (insts-of (car bs)) (cadr (car bs)) 0 f uses effs w m))))
 
 ;; ---- Lean offsets ----
 
@@ -317,19 +566,40 @@
   (cond ((equal c 0) "") ((equal c 131072) "schedTcSize")
         (t (let ((b (best-field fields c (cons (win-lo) "OldMag")))) (if (equal (car b) c) (cdr b) (cat (cdr b) "+" (str (- c (car b)))))))))
 
+;; ---- Targets and variants ----
+
+;; Targets that have to be printed, each with the variants that have to occur in some routine.
+(def- all-targets ()
+  (let ((closed '("acr-no-links" "acr-no-monitors" "acr-no-node" "acr-no-reactor" "acr-no-recv-stash" "acr-no-spawn-link" "otel")) (object '("acr-lib" "otel")))
+    (list (cons "linux-x64" closed) (cons "linux-a64" (cons "aarch64-os" closed)) (cons "object-x64" object) (cons "object-a64" '("aarch64-os" "otel")) (cons "android-a64" (cons "aarch64-os" object))
+          (cons "darwin-a64" (cons "aarch64-os" object)) (cons "ios-a64" (cons "aarch64-os" object)) (cons "ios-sim-a64" (cons "aarch64-os" object)) (list "windows"))))
+(def- target-names (ts acc) (if (null ts) (reverse acc) (target-names (cdr ts) (cons (car (car ts)) acc))))
+(def- base-of (l) (car (s/split-char l "+")))
+;; Bases of labels, without repeats.
+(def- bases (ls m) (if (null ls) (map-keys m) (bases (cdr ls) (put m (base-of (car ls)) t))))
+;; Variant of a label in short: `plain`, or the tags without `acr-`.
+(def- variant (l) (let ((ts (cdr (s/split-char l "+")))) (if (null ts) "plain" (s/replace-all (s/replace-all (s/join-nonempty ts "+") "acr-" "") "aarch64-os" "Os"))))
+(def- in-words (bs)
+  (let* ((names (target-names (all-targets) nil)) (apple '("darwin-a64" "ios-a64" "ios-sim-a64")) (linux '("linux-x64" "linux-a64")) (whole (lambda (g) (null (lacking g bs nil)))))
+    (cond ((funcall whole names) "all") ((and (funcall whole (drop-str names "windows" nil)) (fx= (len bs) 8)) "unix")
+          (t (let* ((a (if (funcall whole apple) (cons "apple" (lacking bs apple nil)) bs)) (l (if (funcall whole linux) (cons "linux" (lacking a linux nil)) a))) (s/join-nonempty (s/sort-strings l) ","))))))
+(def- drop-str (xs x acc) (if (null xs) (reverse acc) (drop-str (cdr xs) x (if (equal (car xs) x) acc (cons (car xs) acc)))))
+(def- of-base (ls b acc) (if (null ls) acc (of-base (cdr ls) b (if (equal (base-of (car ls)) b) (cons (car ls) acc) acc))))
+(def- variants-of (ls acc) (if (null ls) (s/join-nonempty (s/sort-strings acc) " ") (variants-of (cdr ls) (cons (variant (car ls)) acc))))
+;; Group the bases bs by the variants of ls that they have; "" stands for every variant of the routine.
+(def- group-bases (bs ls every m)
+  (if (null bs) m
+    (let* ((b (car bs)) (mine (of-base ls b nil)) (k (if (fx= (len mine) (len (of-base every b nil))) "" (variants-of mine nil)))) (group-bases (cdr bs) ls every (put m k (cons b (get-or m k nil)))))))
+(def- group-texts (ks m acc) (if (null ks) (s/join-nonempty (s/sort-strings acc) " ") (group-texts (cdr ks) m (cons (cat (in-words (get m (car ks))) (if (equal (car ks) "") "" (cat "(" (car ks) ")"))) acc))))
+(def- tell-where (ls every) (let ((m (group-bases (bases ls (map)) ls every (map)))) (group-texts (map-keys m) m nil)))
+
 ;; ---- The table ----
 
-;; Targets of a set of rows, in short.
-(def- unix () '("android-a64" "android-x64" "darwin-a64" "linux-a64" "linux-x64"))
-(def- drop-all (xs ys) (if (null ys) xs (drop-all (drop-str xs (car ys) nil) (cdr ys))))
-(def- tell-targets (ts)
-  (let ((rest (drop-all ts (unix))))
-    (cond ((not (fx= (len ts) (fx+ 5 (len rest)))) (s/join-nonempty (s/sort-strings ts) ",")) ((null rest) "unix") (t "all"))))
-;; Add the rows m of routine name on target tag to the table: row text -> count text -> targets.
-(def- merge-rows (ks m name tag fields tab)
+;; Add the rows m of routine name on the variants labels to the table: name -> row text -> count text -> labels.
+(def- merge-rows (ks m name labels fields tab)
   (if (null ks) tab
-    (let* ((k (car ks)) (row (s/join-nonempty (list name (field-name (car k) fields) (cadr k) (nth 2 k)) " ")) (n (str (get m k))) (old (get-or tab row (map))))
-      (merge-rows (cdr ks) m name tag fields (put tab row (put old n (cons tag (get-or old n nil))))))))
+    (let* ((k (car ks)) (row (s/join-nonempty (list (field-name (car k) fields) (cadr k) (nth 2 k)) " ")) (n (str (get m k))) (rows (get-or tab name (map))) (old (get-or rows row (map))))
+      (merge-rows (cdr ks) m name labels fields (put tab name (put rows row (put old n (append labels (get-or old n nil)))))))))
 ;; Names after `arg:` in text b.
 (def- name-end (b i) (if (and (fx< i (len b)) (not (member (byte b i) '(43 93 91 124 32)))) (name-end b (fx+ i 1)) i))
 (def- arg-names (b from acc)
@@ -346,38 +616,88 @@
   (if (null xs) (s/join-nonempty (s/uniq-sorted (s/sort-strings acc)) "|")
     (let ((d (op-of (car xs)))) (results (cdr xs) vals (if (and (eq (car d) 'ret) (pairp (cdr d))) (cons (shows (val-of (cadr d) vals) nil) acc) acc)))))
 (def- only-fences-p (ks) (cond ((null ks) t) ((equal (car (car ks)) 0) (only-fences-p (cdr ks))) (t nil)))
-;; First pass over the routines fs: their rows, and which parameters decide whose context they use. Returns (table . uses).
-(def- first-pass (fs tag lean tab uses)
-  (cond
-    ((null fs) (cons tab uses))
-    ((not (eq (car (car fs)) 'func)) (first-pass (cdr fs) tag lean tab uses))
-    (t
-     (let* ((f (solve-fn (car fs) (cdr lean))) (m (count-lines (all-lines (at f 2) nil) f (map))) (ks (map-keys m)) (args (row-args ks nil)))
-       (if (only-fences-p ks) (first-pass (cdr fs) tag lean tab uses)
-         (first-pass (cdr fs) tag lean (merge-rows ks m (str (at f 0)) tag (car lean) tab) (mark-buckets ks (if (and (null args) (pairp (at f 1))) uses (put uses (at f 0) (list (at f 1) args))))))))))
-;; True if form x names a routine of uses.
-(def- mentions-p (x uses) (cond ((pairp x) (or (mentions-p (car x) uses) (mentions-p (cdr x) uses))) ((and (symbolp x) (not (null x))) (has uses x)) (t nil)))
-;; Second pass: the calls of those routines.
-(def- second-pass (fs tag lean uses tab)
-  (cond
-    ((null fs) tab)
-    ((or (not (eq (car (car fs)) 'func)) (not (or (has uses (cat "result of " (str (cadr (car fs))))) (mentions-p (cdr (cdr (car fs))) uses)))) (second-pass (cdr fs) tag lean uses tab))
-    (t (let* ((f (solve-fn (car fs) (cdr lean))) (bs (at f 2)) (l0 (cadr (car bs))) (ls (all-lines bs nil)) (m1 (block-calls bs (flow (list l0) (body-map bs (map)) (defs-of ls (map)) f (put (map) l0 nil)) f uses (map)))
-              (m0 (if (calls-locked-p (map-keys m1)) (lock-rows ls (at f 4) (lock-words ls (at f 4) (map)) m1) m1))
-              (m (if (has uses (cat "result of " (str (at f 0)))) (bump m0 (list 0 "returns" (results ls (at f 4) nil))) m0)))
-         (second-pass (cdr fs) tag lean uses (merge-rows (map-keys m) m (str (at f 0)) tag (car lean) tab))))))
+
+;; Routines that pass an argument on: an entry of the result is a parameter, a sum of unknown parts, or the result of such a
+;; routine. us is a list of units (labels form).
+(def- passes-p (v makers)
+  (cond ((null v) nil) ((let ((r (car (car v)))) (or (equal r "?") (s/starts-with r "arg:") (and (s/ends-with r "()") (has makers (sym (sub r 0 (fx- (len r) 2))))))) t) (t (passes-p (cdr v) makers))))
+(def- result-of (f) (returned (all-lines (at f 2) nil) 0 f nil))
+(def- add-maker (u f makers) (put makers (at f 0) (cons (cons (bases (car (car u)) (map)) (cadr (car u))) (get-or makers (at f 0) nil))))
+(def- find-makers (sus i makers done)
+  (if (null sus) (cons makers done)
+    (let* ((u (car sus)) (f (cdr u)) (new (and (not (has done i)) (passes-p (result-of f) makers)))) (find-makers (cdr sus) (fx+ i 1) (if new (add-maker u f makers) makers) (if new (put done i t) done)))))
+(def- all-makers (sus r) (let ((r2 (find-makers sus 0 (car r) (cdr r)))) (if (fx= (map-len (cdr r2)) (map-len (cdr r))) r (all-makers sus r2))))
+;; Add the routines that return an address in the window by themselves.
+(def- find-owners (sus i makers done)
+  (if (null sus) (cons makers done)
+    (let* ((u (car sus)) (f (cdr u)) (own (window-p (result-of f))) (new (and own (not (has done i)))) (m2 (if new (add-maker u f makers) makers)))
+      (find-owners (cdr sus) (fx+ i 1) (if own (put m2 (str (at f 0)) t) m2) (if new (put done i t) done)))))
+;; Solve the units s0 with followed calls, until no routine is added.
+(def- solve-calls (s0 lean r)
+  (let* ((sus (solve-again s0 lean (car r) nil)) (r2 (find-owners sus 0 (car r) (cdr r)))) (if (fx= (map-len (car r2)) (map-len (car r))) sus (solve-calls s0 lean r2))))
+
+;; True if form x names a routine of set m.
+(def- mentions-p (x m) (cond ((pairp x) (or (mentions-p (car x) m) (mentions-p (cdr x) m))) ((and (symbolp x) (not (null x))) (has m x)) (t nil)))
+;; Solved units ((labels form) . solved).
+(def- solve-units (us lean acc) (if (null us) (reverse acc) (solve-units (cdr us) lean (cons (cons (car us) (solve-fn (cadr (car us)) lean (map) nil)) acc))))
+(def- solve-again (sus lean makers acc)
+  (if (null sus) (reverse acc)
+    (let ((u (car (car sus)))) (solve-again (cdr sus) lean makers (cons (if (mentions-p (cddr (cadr u)) makers) (cons u (solve-fn (cadr u) lean makers (bases (car u) (map)))) (car sus)) acc)))))
+;; First pass: the rows of each routine, and which parameters decide whose context it uses. Returns (table . uses).
+(def- first-pass (sus lean tab uses)
+  (if (null sus) (cons tab uses)
+    (let* ((u (car (car sus))) (f (cdr (car sus))) (m (count-lines (all-lines (at f 2) nil) f (map))) (ks (map-keys m)) (args (row-args ks nil)) (g (at f 0)))
+      (if (only-fences-p ks) (first-pass (cdr sus) lean tab uses)
+        (first-pass (cdr sus) lean (merge-rows ks m g (car u) (car lean) tab)
+          (mark-buckets ks (if (and (null args) (pairp (at f 1))) uses (put uses g (list (at f 1) (append args (cadr (get-or uses g '(nil nil)))))))))))))
+(def- put-ids (ks ids) (if (null ks) ids (put-ids (cdr ks) (put ids (lock-id (car ks)) t))))
+(def- all-ids (sus effs ids)
+  (if (null sus) ids (let* ((f (cdr (car sus))) (ls (all-lines (at f 2) nil))) (all-ids (cdr sus) effs (put-ids (map-keys (locks-in ls (tests ls (map)) effs (defs-of ls (map)) (at f 4) (map))) ids)))))
+(def- callees (xs m) (if (null xs) m (let ((d (op-of (car xs)))) (callees (cdr xs) (if (member (car d) '(call tailcall)) (put m (cadr (cadr d)) t) m)))))
+(def- all-callees (sus acc) (if (null sus) (reverse acc) (all-callees (cdr sus) (cons (map-keys (callees (all-lines (at (cdr (car sus)) 2) nil) (map))) acc))))
+(def- any-in-p (xs m) (cond ((null xs) nil) ((has m (car xs)) t) (t (any-in-p (cdr xs) m))))
+;; Effects of each unit, a list like sus. Only a unit that calls a routine of set news is walked again.
+(def- unit-effects (sus gs olds news effs ids acc)
+  (if (null sus) (reverse acc)
+    (unit-effects (cdr sus) (cdr gs) (cdr olds) news effs ids (cons (if (or (eq (car olds) 'none) (any-in-p (car gs) news)) (effects-of (cdr (car sus)) effs ids) (car olds)) acc))))
+(def- add-new (xs ys) (cond ((null xs) ys) ((member (car xs) ys) (add-new (cdr xs) ys)) (t (add-new (cdr xs) (cons (car xs) ys)))))
+(def- gather (sus es m) (if (null sus) m (gather (cdr sus) (cdr es) (if (null (car es)) m (let ((g (at (cdr (car sus)) 0))) (put m g (add-new (car es) (get-or m g nil))))))))
+(def- changed (ks a b m) (if (null ks) m (changed (cdr ks) a b (if (equal (get a (car ks)) (get b (car ks))) m (put m (car ks) t)))))
+(def- nones (xs acc) (if (null xs) acc (nones (cdr xs) (cons 'none acc))))
+;; Effects of all routines. Each round reaches one call further; n rounds are the limit.
+(def- all-effects (sus gs olds news effs ids n)
+  (let* ((ids2
+           (cond
+             ((fx= (map-len ids) 0) (all-ids sus effs ids))
+             ((fx= (map-len news) 0) ids)
+             (t (all-ids sus effs ids))))
+         (es (unit-effects sus gs (if (fx= (map-len ids2) (map-len ids)) olds (nones sus nil)) news effs ids2 nil))
+         (e2 (gather sus es (map)))
+         (ch (changed (map-keys e2) effs e2 (changed (map-keys effs) effs e2 (map)))))
+    (cond ((fx= (map-len ch) 0) effs) ((fx= n 0) (error "the locks of the runtime do not settle for this check")) (t (all-effects sus gs es ch e2 ids2 (fx- n 1))))))
+;; Second pass: calls of routines that use a context, calls of locked routines, and frees.
+(def- second-pass (sus lean uses effs tab)
+  (if (null sus) tab
+    (let* ((u (car (car sus))) (f (cdr (car sus))) (ls (all-lines (at f 2) nil)) (w (lock-walk f effs (map))) (m0 (block-calls (at f 2) f uses effs w (map)))
+           (m1 (if (or (null w) (and (fx= (map-len m0) 0) (not (has tab (at f 0))))) m0 (lock-counts ls f effs w m0)))
+           (m (if (has uses (cat "result of " (str (at f 0)))) (bump m1 (list 0 "returns" (results ls (at f 4) nil))) m1)) (ks (map-keys m)))
+      (second-pass (cdr sus) lean uses effs (if (null ks) tab (merge-rows ks m (at f 0) (car u) (car lean) tab))))))
+;; All labels of each routine.
+(def- every-label (us m) (if (null us) m (let ((g (cadr (cadr (car us))))) (every-label (cdr us) (put m g (append (car (car us)) (get-or m g nil)))))))
 ;; Numbers of the assembly that can be, or be the low half of, a window offset.
 (def- count-asm (ns m)
   (if (null ns) m (count-asm (cdr ns) (if (or (in-win-p (car ns)) (in-win-p (+ 65536 (car ns)))) (bump m (list 0 (str (car ns)) "")) m))))
-;; Add target (TAG (asm N...) FUNC...) to the table.
-(def- add-target (tg lean tab)
-  (let* ((tag (str (car tg))) (fs (cdr tg)) (am (if (eq (car (car fs)) 'asm) (count-asm (cdr (car fs)) (map)) (map))) (r (first-pass fs tag lean tab (map))))
-    (second-pass fs tag lean (cdr r) (merge-rows (map-keys am) am "(assembly)" tag (car lean) (car r)))))
-(def- add-targets (ts lean tab) (if (null ts) tab (add-targets (cdr ts) lean (add-target (car ts) lean tab))))
-;; Lines of a table, sorted.
-(def- count-texts (ns row cm acc) (if (null ns) acc (count-texts (cdr ns) row cm (cons (cat row " x" (car ns) " " (tell-targets (get cm (car ns)))) acc))))
-(def- table-texts (rows tab acc) (if (null rows) (s/sort-strings acc) (table-texts (cdr rows) tab (count-texts (map-keys (get tab (car rows))) (car rows) (get tab (car rows)) acc))))
-(def- table-lines (ts lean) (let ((tab (add-targets ts lean (map)))) (table-texts (map-keys tab) tab nil)))
+(def- add-asm (as fields tab) (if (null as) tab (let ((m (count-asm (cddr (car as)) (map)))) (add-asm (cdr as) fields (merge-rows (map-keys m) m "(assembly)" (list (cadr (car as))) fields tab)))))
+;; Lines of the table, sorted.
+(def- count-texts (ns row cm every acc) (if (null ns) acc (count-texts (cdr ns) row cm every (cons (cat row " x" (car ns) " " (tell-where (get cm (car ns)) every)) acc))))
+(def- row-texts (rows name m every acc) (if (null rows) acc (row-texts (cdr rows) name m every (count-texts (map-keys (get m (car rows))) (cat name " " (car rows)) (get m (car rows)) every acc))))
+(def- table-texts (gs tab every acc)
+  (if (null gs) (s/sort-strings acc) (table-texts (cdr gs) tab every (row-texts (map-keys (get tab (car gs))) (str (car gs)) (get tab (car gs)) (get-or every (car gs) (target-names (all-targets) nil)) acc))))
+;; Table of the units us and the assembly numbers as.
+(def- table-lines (us as lean)
+  (let* ((s0 (solve-units us (cdr lean) nil)) (sus (solve-calls s0 (cdr lean) (all-makers s0 (cons (map) (map))))) (r (first-pass sus lean (add-asm as (car lean) (map)) (map)))
+         (effs (all-effects sus (all-callees sus nil) (nones sus nil) (map) (map) (map) 12)) (tab (second-pass sus lean (cdr r) effs (car r))))
+    (table-texts (map-keys tab) tab (every-label us (map)) nil)))
 (def- lean-lines (ds acc) (if (null ds) (reverse acc) (lean-lines (cdr ds) (cons (cat "lean " (car (car ds)) " := " (cdr (car ds))) acc))))
 
 (def- lines-map (xs m) (if (null xs) m (lines-map (cdr xs) (put m (car xs) t))))
@@ -385,7 +705,34 @@
 (def- extra (xs m mark acc) (cond ((null xs) (reverse acc)) ((has m (car xs)) (extra (cdr xs) m mark acc)) (t (extra (cdr xs) m mark (cons (cat mark (car xs)) acc)))))
 (def- differences (old new) (append (extra old (lines-map new (map)) "- " nil) (extra new (lines-map old (map)) "+ " nil)))
 
-;; Compile the printer with the modules of the compiler, run it and read the targets.
+;; ---- What the printer wrote ----
+
+;; Split the printed forms into #(units assembly operations). A unit is (labels form).
+(def- split-forms (xs us as ops)
+  (cond ((null xs) (list (reverse us) (reverse as) ops))
+        ((eq (car (car xs)) 'asm) (split-forms (cdr xs) us (cons (car xs) as) ops))
+        ((eq (car (car xs)) 'op) (split-forms (cdr xs) us as (cons (car xs) ops)))
+        ((or (null (cdr xs)) (not (eq (car (cadr xs)) 'func))) (error "the printer wrote a form that this check does not know"))
+        (t (split-forms (cddr xs) (cons (list (car xs) (cadr xs)) us) as ops))))
+(def- count-labels (us m) (if (null us) m (count-labels (cdr us) (count-each (car (car us)) m))))
+(def- count-each (ls m) (if (null ls) m (count-each (cdr ls) (bump m (car ls)))))
+;; True if a label of target b has tag g.
+(def- tag-seen-p (ls b g) (cond ((null ls) nil) ((and (equal (base-of (car ls)) b) (member g (cdr (s/split-char (car ls) "+")))) t) (t (tag-seen-p (cdr ls) b g))))
+(def- unseen (gs ls b acc) (if (null gs) acc (unseen (cdr gs) ls b (if (tag-seen-p ls b (car gs)) acc (cons (cat "variant " (car gs) " of " b " was not printed") acc)))))
+;; What is missing in the output: a target with under 1,000 routines, a variant, the assembly of a target; and what is unknown.
+(def- gaps (ts counts as acc)
+  (if (null ts) acc
+    (let* ((b (car (car ts))) (n (get-or counts b 0)))
+      (gaps (cdr ts) counts as
+        (append (if (fx< n 1000) (list (cat "target " b " has only " (str n) " routines")) nil)
+          (append (if (has-asm-p as b) nil (list (cat "the assembly of " b " was not printed"))) (unseen (cdr (car ts)) (map-keys counts) b acc)))))))
+(def- has-asm-p (as b) (cond ((null as) nil) ((equal (cadr (car as)) b) t) (t (has-asm-p (cdr as) b))))
+(def- strangers (ls names acc) (if (null ls) acc (strangers (cdr ls) names (if (member (base-of (car ls)) names) acc (cons (cat "unknown target " (car ls)) acc)))))
+(def- op-errors (ops) (let ((u (unknown-ops ops nil))) (if (null u) nil (list (cat "operations that this check does not know: " (s/join-nonempty (s/sort-strings u) " "))))))
+(def- output-errors (p)
+  (let ((counts (count-labels (nth 0 p) (map)))) (append (op-errors (nth 2 p)) (append (gaps (all-targets) counts (nth 1 p) nil) (strangers (map-keys counts) (target-names (all-targets) nil) nil)))))
+
+;; Compile the printer with the modules of the compiler, run it and read what it prints.
 (def- print-runtime () (!io !fs !exec !try)
   (let ((asm (tk/check-assembled ".")))
     (if (not (car asm)) (error (cdr asm))
@@ -395,75 +742,167 @@
                  (_w (write-file src (cat (read-file "build/xa_compiler_all.aln") (read-file "bench/verify/acr/chaselev_layout_print.aln"))))
                  (c (tk/compile-aln "build/alien-compiler" "x86-64" nil src bin)))
             (if (not (fx= (at c 0) 0)) (error (cat "cannot build the printer: " (at c 1) (at c 2)))
-              (let ((r (sh/exec-cmd (list bin) ""))) (if (fx= (at r 0) 0) (parse-lisp (at r 1)) (error (cat "the printer failed: " (at r 2))))))))))))
+              (let ((r (sh/exec-cmd (list bin) ""))) (if (fx= (at r 0) 0) (split-forms (parse-lisp (at r 1)) nil nil nil) (error (cat "the printer failed: " (at r 2))))))))))))
 
 (def- table-path () -> str "bench/verify/acr/chaselev_layout.txt")
-(def- table-head () -> str ";; Every use of the scheduler context fields in the ACR runtime. How to read and change it: check-chaselev-layout.aln\n")
+(def- table-head () -> str ";; Uses of the scheduler context fields in the ACR runtime, and locks. How to read and change it: check-chaselev-layout.aln\n")
 ;; Table lines of a file, without comments.
 (def- read-table (lines acc)
   (cond ((null lines) (reverse acc)) ((or (equal (car lines) "") (s/starts-with (car lines) ";")) (read-table (cdr lines) acc)) (t (read-table (cdr lines) (cons (car lines) acc)))))
 
-;; ---- Planted faults ----
+;; ---- Self-check ----
 
-;; A fault `(ROUTINE OLD NEW ROW)` edits the printed text of a routine, or adds the routine NEW if OLD is empty. ROW is a part of
-;; the difference that has to appear, `=` if the edit keeps the meaning, so that no row may change.
+;; Small routines in the form that the printer writes. They stand for the shapes in the runtime, and no change there touches them.
+(def- samples () -> str
+  "(\"windows\" \"linux-x64\") (func rt_push_locked ((w i64) (act i64)) -> (i64) (block entry ((w i64) (act i64))
+  (= (a ptr) (l.i64.to.ptr w)) (= (tc i64) (l.load (type i64) a (i 48))) (= (p ptr) (l.i64.to.ptr tc)) (= (top i64) (l.load.acq (type i64) p (i 127936)) (ord acq))
+  (= (split i64) (l.load (type i64) p (i 128000))) (= (c b1) (l.ge top split)) (= (r i64) (l.zext (type i64) c)) (ret r)))
+(\"windows\" \"linux-x64\") (func rt_park ((w i64) (act i64) (mode i64)) -> () (block entry ((w i64) (act i64) (mode i64))
+  (= (p ptr) (l.i64.to.ptr w)) (= (x i64) (l.xchg (type i64) p (i 0) (i 1)) (ord sc)) (= (c b1) (l.ne x (i 0))) (br c busy have))
+ (block busy () (call (sym rt_spin_lock) w) (jump have))
+ (block have () (= (m b1) (l.eq mode (i 0))) (br m keep drop))
+ (block keep () (jump go (i 1)))
+ (block drop () (l.store.rel (type i64) p (i 0) (i 0) (ord rel)) (jump go (i 0)))
+ (block go ((held i64)) (= (h b1) (l.ne held (i 0))) (br h work done))
+ (block work () (= (r i64) (call (sym rt_push_locked) w act)) (l.store.rel (type i64) p (i 0) (i 0) (ord rel)) (ret))
+ (block done () (ret)))
+(\"windows\" \"linux-x64\") (func rt_try ((w i64) (act i64)) -> () (block entry ((w i64) (act i64))
+  (= (p ptr) (l.i64.to.ptr w)) (= ((o i64) (ok b1)) (l.cas (type i64) p (i 0) (i 0) (i 1)) (ord sc)) (br ok got done))
+ (block got () (= (r i64) (call (sym rt_push_locked) w act)) (call (sym rt_spin_unlock) w) (ret))
+ (block done () (ret)))
+(\"windows\" \"linux-x64\") (func rt_spin_lock ((l i64)) -> () (block entry ((l i64)) (= (p ptr) (l.i64.to.ptr l)) (jump again))
+ (block again () (= (x i64) (l.xchg (type i64) p (i 0) (i 1)) (ord sc)) (= (c b1) (l.eq x (i 0))) (br c done again)) (block done () (ret)))
+(\"windows\" \"linux-x64\") (func rt_spin_unlock ((l i64)) -> () (block entry ((l i64)) (= (p ptr) (l.i64.to.ptr l)) (l.store.rel (type i64) p (i 0) (i 0) (ord rel)) (ret)))
+(\"windows\" \"linux-x64\") (func rt_slot ((off i64)) -> (i64) (block entry ((off i64))
+  (= (tc i64) (l.tc.load (type i64) (sym base))) (= (p ptr) (l.i64.to.ptr tc)) (= (w i64) (l.load (type i64) p (i 122896))) (= (c b1) (l.eq w (i 0))) (br c none some))
+ (block none () (ret (i 0)))
+ (block some () (= (q ptr) (l.i64.to.ptr w)) (= (s i64) (l.load (type i64) q (i 48))) (= (r i64) (l.add s off)) (ret r)))
+(\"windows\" \"linux-x64\") (func rt_slot_of ((b i64)) -> (i64) (block entry ((b i64)) (= (o i64) (l.shl b (i 4))) (= (a i64) (l.add o (i 130176))) (tailcall (sym rt_slot) a)))
+(\"windows\" \"linux-x64\") (func rt_free ((q i64)) -> () (block entry ((q i64))
+  (= (m i64) (call (sym rt_slot_of) q)) (= (p ptr) (l.i64.to.ptr m)) (l.store (type i64) p (i 8) (i 1)) (ret)))
+(\"windows\" \"linux-x64\") (func rt_ring ((tc i64) (act i64)) -> () (block entry ((tc i64) (act i64))
+  (= (p ptr) (l.i64.to.ptr tc)) (= (b i64) (l.load (type i64) p (i 130432))) (= (room i64) (l.sub (i 256) b)) (= (i0 i64) (l.and b (i 255)))
+  (= (u i64) (l.add tc (i 128128))) (= (q ptr) (l.i64.to.ptr u)) (l.storex (type i64) q i0 (i 8) (i 0) act) (l.fence (ord sc)) (ret)))
+(\"windows\" \"linux-x64\") (func rt_note ((tc i64) (act i64)) -> () (block entry ((tc i64) (act i64))
+  (= (l i64) (l.add act (i 64))) (call (sym rt_spin_lock) l) (= (p ptr) (l.i64.to.ptr tc)) (l.store (type i64) p (i 130448) (i 1)) (call (sym rt_spin_unlock) l) (ret)))
+(\"windows\" \"linux-x64\") (func rt_select ((w i64) (act i64) (tk i64)) -> () (block entry ((w i64) (act i64) (tk i64))
+  (call (sym rt_spin_lock) w) (= (c b1) (l.eq tk (i 0))) (br c drain (pick (i 0) (i 0))))
+ (block drain () (call (sym rt_spin_unlock) w) (= (a i64) (call (sym rt_drain) w)) (= (e b1) (l.eq a (i 0))) (br e retake (pick a (i 1))))
+ (block retake () (call (sym rt_spin_lock) w) (jump pick a (i 0)))
+ (block pick ((x i64) (un i64)) (= (z b1) (l.eq x (i 0))) (br z push skip))
+ (block push () (= (r i64) (call (sym rt_push_locked) w act)) (call (sym rt_spin_unlock) w) (ret))
+ (block skip () (= (h b1) (l.eq un (i 0))) (br h free done))
+ (block free () (call (sym rt_spin_unlock) w) (ret)) (block done () (ret)))
+(\"linux-x64\") (func rt_stop ((tc i64)) -> () (block entry ((tc i64)) (ret)))
+(\"linux-x64+acr-lib\") (func rt_stop ((tc i64)) -> () (block entry ((tc i64)) (= (p ptr) (l.i64.to.ptr tc)) (l.store (type i64) p (i 130176) (i 0)) (ret)))")
+;; Rows that the samples have to give as they are.
+(def- sample-rows ()
+  '("rt_push_locked ClSplit load [arg:w+48] x1 linux-x64,windows"
+    "rt_park calls rt_push_locked w=arg:w holding arg:w x1 linux-x64,windows"
+    "rt_try calls rt_push_locked w=arg:w holding arg:w x1 linux-x64,windows"
+    "rt_free NurMag+8 store [[tc+122896]+48] [*]x16 x1 linux-x64,windows"
+    "rt_ring ClBuf store arg:tc [&clMask]x8 x1 linux-x64,windows"
+    "rt_select calls rt_push_locked w=arg:w holding arg:w x1 linux-x64,windows"
+    "rt_note takes arg:act+64 x1 linux-x64,windows"
+    "rt_stop NurMag store arg:tc x1 linux-x64(lib)"))
+;; A fault `(ROUTINE OLD NEW ROW)` edits a sample, or adds the routine NEW if OLD is empty. ROW is a part of the difference that
+;; has to appear, `=` if the edit keeps the meaning, so that no row may change.
 (def- faults ()
-  '(("rt_acr_win_push_own_locked" "l.load.acq (type i64) ip_6" "l.load (type i64) ip_6" "+ rt_acr_win_push_own_locked ClTop load [arg:w+48]")
-    ("rt_acr_win_push_own_locked" "ip_8 (i 128000)" "ip_8 (i 128008)" "+ rt_acr_win_push_own_locked ClSplit+8 load [arg:w+48]")
-    ("rt_acr_win_push_own_locked" "ip_8 (i 128000)" "ip_8 (i 64)" "- rt_acr_win_push_own_locked ClSplit load [arg:w+48]")
-    ("rt_acr_win_push_own_locked" "(= (ip_1 ptr) (l.i64.to.ptr w))" "(= (ip_1 ptr) (l.i64.to.ptr act))" "+ rt_acr_win_push_own_locked ClSplit load [arg:act+48]")
-    ("rt_acr_win_push_own_locked" "l.ge la_7 ld_9" "l.gt la_7 ld_9" "+ rt_acr_win_push_own_locked ClTop gt [[arg:w+48]+128000]")
-    ("rt_acr_win_push_own_locked" "(= (ip_8 ptr) (l.i64.to.ptr ld_2))" "(= (z0 i64) (l.mul (i 16000) (i 8))) (= (z1 i64) (l.add ld_2 z0)) (= (z2 ptr) (l.i64.to.ptr z1)) (= (z3 i64) (l.load (type i64) z2 (i 0))) (= (ip_8 ptr) (l.i64.to.ptr ld_2))"
-     "+ rt_acr_win_push_own_locked ClSplit load [arg:w+48] x2")
-    ("rt_acr_win_push_own_locked" "(= (ip_8 ptr) (l.i64.to.ptr ld_2))" "(= (z0 i64) (l.sub ld_2 (i -8))) (= (z1 i64) (l.sub z0 (i 8))) (= (ip_8 ptr) (l.i64.to.ptr z1))" "=")
-    ("rt_acr_win_commit_park" "rt_acr_win_push_own_locked) w act" "rt_acr_win_push_own_locked) act w" "+ rt_acr_win_commit_park calls rt_acr_win_push_own_locked w=arg:act holding")
-    ("rt_acr_win_commit_park" "(l.xchg (type i64) ip_4 (i 0) (i 1))" "(l.load (type i64) ip_4 (i 0))" "+ rt_acr_win_commit_park calls rt_acr_win_push_own_locked w=arg:w holding arg:act+64 x1")
-    ("rt_acr_win_commit_park" "(call (sym rt_spin_lock) w)" "(call (sym rt_spin_lock) act)" "+ rt_acr_win_commit_park calls rt_acr_win_push_own_locked w=arg:w holding arg:act+64 x1")
-    ("rt_acr_win_commit_park" "(= (cr_73 i64) (call" "(l.store.rel (type i64) ip_4 (i 0) (i 0) (ord rel)) (= (cr_73 i64) (call" "+ rt_acr_win_commit_park calls rt_acr_win_push_own_locked w=arg:w holding arg:act+64 x1")
-    ("rt_acr_win_commit_park" "(ret))" "(l.store.rel (type i64) ip_4 (i 0) (i 0) (ord rel)) (ret))" "+ rt_acr_win_commit_park frees arg:w x2")
-    ("rt_acr_inbox_drain" "(l.xchg (type i64) ip_4 (i 0) (i 0)) (ord sc)" "(l.load (type i64) ip_4 (i 0))" "+ rt_acr_inbox_drain InboxHead load arg:tc")
-    ("rt_acr_inbox_drain" "(i 256)" "(i 512)" "+ rt_acr_inbox_drain ClBot sub from 512")
-    ("rt_acr_inbox_drain" "(i 255)" "(i 511)" "+ rt_acr_inbox_drain ClBuf store arg:tc [&511]x8")
-    ("rt_acr_inbox_drain" "(l.fence (ord sc))" "(l.fence (ord rel))" "+ rt_acr_inbox_drain fence rel")
-    ("rt_acr_win_alloc_tc" "(i 131072)" "(i 65536)" "- rt_acr_win_alloc_tc schedTcSize")
-    ("rt_win_bt_save" "(l.tc.load (type i64) (sym base))" "(l.sym.addr (sym acr_workers_ptr))" "+ rt_win_bt_save WinLedger load &acr_workers_ptr")
-    ("rt_x" "" "(func rt_x ((tc i64)) -> (i64) (block entry ((tc i64)) (= (p ptr) (l.i64.to.ptr tc)) (= (v i64) (l.load (type i64) p (i 128000))) (ret v)))" "+ rt_x ClSplit load arg:tc")
+  '(("rt_push_locked" "l.load.acq (type i64) p" "l.load (type i64) p" "+ rt_push_locked ClTop load [arg:w+48]")
+    ("rt_push_locked" "p (i 128000)" "p (i 128008)" "+ rt_push_locked ClSplit+8 load [arg:w+48]")
+    ("rt_push_locked" "p (i 128000)" "p (i 64)" "- rt_push_locked ClSplit load [arg:w+48]")
+    ("rt_push_locked" "(l.i64.to.ptr w)" "(l.i64.to.ptr act)" "+ rt_push_locked ClSplit load [arg:act+48]")
+    ("rt_push_locked" "l.ge top split" "l.gt top split" "+ rt_push_locked ClTop gt [[arg:w+48]+128000]")
+    ("rt_push_locked" "(ret r)" "(= (z0 i64) (l.mul (i 16000) (i 8))) (= (z1 i64) (l.add tc z0)) (= (z2 ptr) (l.i64.to.ptr z1)) (= (z3 i64) (l.load (type i64) z2 (i 0))) (ret r)" "+ rt_push_locked ClSplit load [arg:w+48] x2")
+    ("rt_push_locked" "(l.i64.to.ptr tc)" "(l.i64.to.ptr z1)" "- rt_push_locked ClSplit load [arg:w+48]")
+    ("rt_push_locked" "(= (p ptr) (l.i64.to.ptr tc))" "(= (z0 i64) (l.sub tc (i -8))) (= (z1 i64) (l.sub z0 (i 8))) (= (p ptr) (l.i64.to.ptr z1))" "=")
+    ;; The width of an access.
+    ("rt_push_locked" "(split i64) (l.load (type i64)" "(split i32) (l.load (type i32)" "+ rt_push_locked ClSplit load i32 [arg:w+48]")
+    ("rt_push_locked" "l.load (type i64) p" "l.load.sc (type i64) p" "+ rt_push_locked ClSplit load-sc [arg:w+48]")
+    ;; An address that a call returns, also through a routine that passes it on.
+    ("rt_free" "p (i 8) (i 1)" "p (i 16) (i 1)" "+ rt_free NurMag+16 store [[tc+122896]+48]")
+    ("rt_slot" "q (i 48)" "q (i 40)" "+ rt_free NurMag+8 store [[tc+122896]+40]")
+    ;; Locks: taken in another way or not at all, freed too early, twice or on one way only, and a flag that is no lock.
+    ("rt_park" "l.xchg (type i64) p (i 0) (i 1)" "l.load (type i64) p (i 0)" "+ rt_park calls rt_push_locked w=arg:w sometimes holding arg:w sometimes with no lock seen")
+    ("rt_park" "(call (sym rt_spin_lock) w)" "(call (sym rt_spin_lock) act)" "+ rt_park calls rt_push_locked w=arg:w sometimes holding arg:act arg:w")
+    ("rt_park" "(= (r i64) (call" "(l.store.sc (type i64) p (i 0) (i 0) (ord sc)) (= (r i64) (call" "+ rt_park calls rt_push_locked w=arg:w with no lock seen")
+    ("rt_park" "(jump go (i 0))" "(jump go (i 1))" "+ rt_park calls rt_push_locked w=arg:w sometimes holding arg:w sometimes with no lock seen")
+    ("rt_park" "(block done nil (ret))" "(block done nil (l.store.rel (type i64) p (i 0) (i 0) (ord rel)) (ret))" "+ rt_park frees arg:w without holding it")
+    ("rt_park" "(sym rt_push_locked) w act" "(sym rt_push_locked) act w" "+ rt_park calls rt_push_locked w=arg:act holding arg:w")
+    ("rt_spin_lock" "(br c done again)" "(br c done done)" "+ rt_park calls rt_push_locked w=arg:w sometimes holding arg:w sometimes with no lock seen")
+    ("rt_try" "(i 0) (i 0) (i 1)) (ord sc)" "(i 8) (i 0) (i 1)) (ord sc)" "+ rt_try calls rt_push_locked w=arg:w holding arg:w+8")
+    ("rt_try" "(br ok got done)" "(br ok done got)" "+ rt_try calls rt_push_locked w=arg:w with no lock seen")
+    ("rt_try" "(= (r i64) (call" "(= (f i64) (l.xchg (type i64) p (i 152) (i 1)) (ord sc)) (= (r i64) (call" "=")
+    ("rt_try" "(= (r i64) (call" "(call (sym rt_spin_unlock) w) (= (r i64) (call" "+ rt_try calls rt_push_locked w=arg:w with no lock seen")
+    ;; The fault that the scheduler had: the lock is not taken back after a drain that found nothing.
+    ("rt_select" "(block retake nil (call (sym rt_spin_lock) w)" "(block retake nil" "+ rt_select calls rt_push_locked w=arg:w sometimes holding arg:w sometimes with no lock seen")
+    ("rt_select" "(block retake nil (call (sym rt_spin_lock) w)" "(block retake nil" "+ rt_select frees arg:w sometimes without holding it")
+    ("rt_select" "(l.eq a (i 0))" "(l.ne a (i 0))" "+ rt_select calls rt_push_locked w=arg:w sometimes holding arg:w sometimes with no lock seen")
+    ("rt_ring" "(i 256)" "(i 512)" "+ rt_ring ClBot sub from 512")
+    ("rt_ring" "(i 255)" "(i 511)" "+ rt_ring ClBuf store arg:tc [&511]x8")
+    ("rt_ring" "(l.fence (ord sc))" "(l.fence (ord rel))" "+ rt_ring fence rel")
+    ("rt_ring" "(l.i64.to.ptr tc)" "(l.sym.addr (sym acr_workers_ptr))" "+ rt_ring ClBot load &acr_workers_ptr")
+    ("rt_note" "(call (sym rt_spin_lock) l)" "" "- rt_note takes arg:act+64 x1")
+    ("rt_park" "(block done nil (ret))" "(block done nil (call (sym rt_spin_unlock) act) (ret))" "+ rt_park frees arg:act x1")
+    ;; A variant of a routine.
+    ("rt_stop" "p (i 130176)" "p (i 130184)" "+ rt_stop NurMag+8 store arg:tc x1 linux-x64(lib)")
     ("rt_x" "" "(func rt_x ((tc i64)) -> (i64) (block entry ((tc i64)) (= (p ptr) (l.i64.to.ptr tc)) (= (v i64) (l.loadx (type i64) p (i 16000) (i 8) (i 0))) (ret v)))" "+ rt_x ClSplit load arg:tc")
-    ("rt_x" "" "(func rt_x () -> () (block entry () (call (sym rt_win_bt_save)) (ret)))" "+ rt_x calls rt_win_bt_save")
-    ("rt_x" "" "(func rt_x ((w i64)) -> (i64) (block entry ((w i64)) (= (v i64) (l.sym.addr (sym rt_acr_win_push_own_locked))) (ret v)))" "+ rt_x address of rt_acr_win_push_own_locked")
-    ("rt_win_bt_save" "" "(func rt_win_bt_save () -> () (block entry () (= (a i64) (l.sym.addr (sym acr_workers_ptr))) (= (p ptr) (l.i64.to.ptr a)) (= (v i64) (l.load (type i64) p (i 130816))) (ret)))"
-     "+ rt_win_bt_save WinLedger load &acr_workers_ptr")))
+    ("rt_x" "" "(func rt_x ((w i64)) -> (i64) (block entry ((w i64)) (= (v i64) (l.sym.addr (sym rt_push_locked))) (ret v)))" "+ rt_x address of rt_push_locked")))
 
-(def- func-named-p (f names) (and (eq (car f) 'func) (member (str (cadr f)) names)))
-(def- only-named (fs names acc) (if (null fs) (reverse acc) (only-named (cdr fs) names (if (func-named-p (car fs) names) (cons (car fs) acc) acc))))
-(def- fault-names (fs acc) (if (null fs) acc (fault-names (cdr fs) (cons (car (car fs)) acc))))
-(def- edit-named (fs name old new acc)
-  (if (null fs) (reverse acc)
-    (edit-named (cdr fs) name old new (cons (if (func-named-p (car fs) (list name)) (car (parse-lisp (s/replace-all (format-sexp (car fs)) old new))) (car fs)) acc))))
+(def- edit-named (us name old new acc)
+  (if (null us) (reverse acc)
+    (let ((u (car us)))
+      (edit-named (cdr us) name old new (cons (if (equal (str (cadr (cadr u))) name) (list (car u) (car (parse-lisp (s/replace-all (format-sexp (cadr u)) old new)))) u) acc)))))
 (def- any-starts-p (xs p) (cond ((null xs) nil) ((s/starts-with (car xs) p) t) (t (any-starts-p (cdr xs) p))))
-;; Faults that the routines fs do not show, as lines.
-(def- missed (fl fs lean base acc)
+(def- fault-text (f) (cat (car f) ": " (if (equal (cadr f) "") (nth 2 f) (cadr f))))
+;; Faults that the table of the samples us does not show, as lines.
+(def- missed (fl us lean base acc)
   (if (null fl) (reverse acc)
-    (let* ((f (car fl)) (old (cadr f)) (new (nth 2 f)) (want (nth 3 f))
-           (fs2 (if (equal old "") (append fs (parse-lisp new)) (edit-named fs (car f) old new nil)))
-           (ds (differences base (table-lines (list (cons 'windows fs2)) lean)))
-           (ok (cond ((equal fs fs2) nil) ((equal want "=") (null ds)) (t (any-starts-p ds want)))))
-      (missed (cdr fl) fs lean base (if ok acc (cons (cat "planted fault not noticed in " (car f) ": " (if (equal old "") new old)) acc))))))
-(def- find-target (ts name) (cond ((null ts) nil) ((eq (car (car ts)) name) (cdr (car ts))) (t (find-target (cdr ts) name))))
+    (let* ((f (car fl)) (want (nth 3 f)) (us2 (if (equal (cadr f) "") (append us (list (cons '("windows") (parse-lisp (nth 2 f))))) (edit-named us (car f) (cadr f) (nth 2 f) nil)))
+           (ds (differences base (table-lines us2 nil lean))) (ok (cond ((equal us us2) nil) ((equal want "=") (null ds)) (t (any-starts-p ds want)))))
+      (missed (cdr fl) us lean base (if ok acc (cons (s/join-nonempty (cons (cat "planted fault not noticed in " (fault-text f)) ds) "\n    ") acc))))))
+;; Output of the printer that has to be refused: without a target, a variant or an assembly, with an unknown target or operation.
+(def- without-label (us l acc) (if (null us) (reverse acc) (without-label (cdr us) l (let ((ls (drop-like (car (car us)) l nil))) (if (null ls) acc (cons (cons ls (cdr (car us))) acc))))))
+(def- drop-like (ls l acc) (if (null ls) (reverse acc) (drop-like (cdr ls) l (if (s/starts-with (car ls) l) acc (cons (car ls) acc)))))
+(def- output-faults (p)
+  (let ((us (nth 0 p)) (as (nth 1 p)) (ops (nth 2 p)))
+    (list (cons "target ios-a64 has only 0 routines" (list (without-label us "ios-a64" nil) as ops))
+          (cons "variant acr-lib of darwin-a64 was not printed" (list (without-label us "darwin-a64+acr-lib" nil) as ops))
+          (cons "the assembly of linux-x64 was not printed" (list us (cdr as) ops))
+          (cons "unknown target plan9" (list (cons (list '("plan9") (cadr (car us))) us) as ops))
+          (cons "operations that this check does not know: l.swap" (list us as (cons '(op "l.swap" 131) ops)))
+          (cons "operations that this check does not know: l.new" (list us as (cons '(op "l.new" nil) ops))))))
+(def- output-missed (fs acc) (if (null fs) acc (output-missed (cdr fs) (if (member (car (car fs)) (output-errors (cdr (car fs)))) acc (cons (cat "not noticed: " (car (car fs))) acc)))))
+;; Samples for which the walk with merged states tells other locks than the exact one.
+(def- sorted-event (e) (list (s/sort-strings (car e)) (s/sort-strings (cadr e)) (nth 2 e)))
+(def- same-events-p (ks a b) (cond ((null ks) t) ((and (has b (car ks)) (equal (sorted-event (get a (car ks))) (sorted-event (get b (car ks))))) (same-events-p (cdr ks) a b)) (t nil)))
+(def- walks-differ (sus effs acc)
+  (if (null sus) acc
+    (let* ((f (cdr (car sus))) (a (lock-walk f effs (map))) (b (lock-walk-to f effs (map) 0)))
+      (walks-differ (cdr sus) effs (if (or (null a) (same-events-p (map-keys (nth 1 a)) (nth 1 a) (nth 1 b))) acc (cons (cat "the two walks differ on " (str (at f 0))) acc))))))
+(def- walk-errors (us lean)
+  (let ((sus (solve-units us (cdr lean) nil))) (walks-differ sus (all-effects sus (all-callees sus nil) (nones sus nil) (map) (map) (map) 12) nil)))
+(def- self-errors (p lean)
+  (let* ((us (car (split-forms (parse-lisp (samples)) nil nil nil))) (base (table-lines us nil lean)) (m (lines-map base (map))))
+    (append (walk-errors us lean) (append (extra (sample-rows) m "a sample does not give the row " nil) (append (missed (faults) us lean base nil) (output-missed (output-faults p) nil))))))
 
 (def- print-lines (xs) !io (if (null xs) 0 (progn (print (car xs)) (print-lines (cdr xs)))))
 (def- fail (what xs) !io (progn (print (cat "[FAIL] chaselev-layout: " what)) (print-lines xs) 1))
 
-;; Compare the runtime with the table, then check that the comparison notices each planted fault. `--update` writes the table.
+;; Check what the printer wrote and the check itself, then compare the runtime with the table. `--update` writes the table, but
+;; not in CI, where nobody would review it.
 (def xa-cli-main () (!io !fs !exec !try)
-  (let* ((ds (lean-defs (s/split-lines (read-file "bench/verify/acr/ChaseLevDequeSafety.lean")) nil)) (lean (cons (lean-fields ds nil) (lean-sizes ds (map))))
-         (ts (print-runtime)) (now (append (lean-lines ds nil) (table-lines ts lean))))
-    (if (member "--update" (sys-argv))
-      (progn (write-file (table-path) (cat (table-head) (s/join-nonempty now "\n") "\n")) (print (cat "wrote " (str (len now)) " rows to " (table-path))) 0)
-      (let ((diff (differences (read-table (s/split-lines (read-file (table-path))) nil) now)))
-        (if (pairp diff)
-          (fail (cat "the runtime (+) differs from the reviewed table (-) " (table-path) ". If this is right, review it and run the check with --update.") diff)
-          (let* ((fs (only-named (find-target ts 'windows) (fault-names (faults) nil) nil)) (bad (missed (faults) fs lean (table-lines (list (cons 'windows fs)) lean) nil)))
+  (let* ((ds (lean-defs (s/split-lines (read-file "bench/verify/acr/ChaseLevDequeSafety.lean")) nil)) (lean (cons (lean-fields ds nil) (lean-sizes ds (map)))) (update (member "--update" (sys-argv))))
+    (if (and update (not (member (sh/getenv "CI") '(nil "")))) (fail "--update does not run in CI: a new table needs a review." nil)
+      (let* ((p (print-runtime)) (gone (output-errors p)))
+        (if (pairp gone) (fail "the printed runtime is not complete, or holds something new." gone)
+          (let ((bad (self-errors p lean)))
             (if (pairp bad) (fail "the check itself is broken." bad)
-              (progn (print (cat "[PASS] chaselev-layout: " (str (len now)) " rows for " (str (len ts)) " targets match the table, "
-                                 (str (len (faults))) "/" (str (len (faults))) " planted edits judged right")) 0))))))))
+              (let ((now (append (lean-lines ds nil) (table-lines (nth 0 p) (nth 1 p) lean))))
+                (if update
+                  (progn (write-file (table-path) (cat (table-head) (s/join-nonempty now "\n") "\n")) (print (cat "wrote " (str (len now)) " rows to " (table-path))) 0)
+                  (let ((diff (differences (read-table (s/split-lines (read-file (table-path))) nil) now)))
+                    (if (pairp diff)
+                      (fail (cat "the runtime (+) differs from the reviewed table (-) " (table-path) ". If this is right, review it and run the check with --update.") diff)
+                      (progn (print (cat "[PASS] chaselev-layout: " (str (len now)) " rows for " (str (len (all-targets))) " targets match the table, "
+                                         (str (fx+ (len (faults)) (len (output-faults p)))) " planted edits judged right")) 0))))))))))))
