@@ -1,0 +1,185 @@
+;;; tests/test_proc_pgrp.aln -- Verify proc-spawn-pgrp + proc-kill-pgrp across stock and ACR (incl. prompt sweep & waitid EPERM)
+
+(import sh :as sh)
+
+;; Return true if /proc/<pid> disappears within tries*20ms (stock polling via /bin/sleep).
+(def pid-gone-stock-p ((pid-str str) (tries i64)) -> bool (!fs-ro !exec)
+  (cond
+    ((null (sys-stat (cat "/proc/" pid-str))) t)
+    ((fx<= tries 0) nil)
+    (t
+     (progn
+       (sys-exec (list "/bin/sleep" "0.02") "")
+       (pid-gone-stock-p pid-str (fx- tries 1))))))
+
+;; Stock Test 1: Explicit (proc-kill-pgrp h) reaps shell wrapper AND background grandchild sleep.
+(def stock-explicit-kill () -> bool (!fs-ro !exec)
+  (let* ((h (proc-spawn-pgrp (list "/bin/sh" "-c" "sleep 60 </dev/null >/dev/null 2>&1 & echo $!; sleep 60")))
+         (gcpid (proc-read-line h))
+         (alive (and (not (null gcpid)) (fx> (len gcpid) 0) (not (null (sys-stat (cat "/proc/" gcpid))))))
+         (k1 (proc-kill-pgrp h))
+         (rc (proc-wait h))
+         (k2 (proc-kill-pgrp h))
+         (gone (if (null gcpid) nil (pid-gone-stock-p gcpid 50))))
+    (and alive k1 (fx= rc 137) (not k2) gone)))
+
+;; Stock Test 2: Leader exits 0 while grandchild INHERITS stdout (no >/dev/null); proc-wait sweeps -pgid in < 5s!
+(def stock-inherited-stdout-sweep () -> bool (!io !fs-ro !exec)
+  (let* ((h (proc-spawn-pgrp (list "/bin/sh" "-c" "sleep 60 </dev/null & echo $!; exit 0")))
+         (gcpid (proc-read-line h))
+         (t0 (sys-time-ns))
+         (rc (proc-wait h))
+         (dt (fx- (sys-time-ns) t0))
+         (gone (if (null gcpid) nil (pid-gone-stock-p gcpid 50))))
+    (and (not (null gcpid)) (fx> (len gcpid) 0) (fx= rc 0) (fx< dt 5000000000) gone)))
+
+;; Stock Test 3: Plain proc-spawn handle returns nil from proc-kill-pgrp (100% backward compatible).
+(def stock-plain-compat () -> bool !exec
+  (let* ((h (proc-spawn (list "/bin/sh" "-c" "echo ok")))
+         (ln (proc-read-line h))
+         (k (proc-kill-pgrp h))
+         (rc (proc-wait h)))
+    (and (equal ln "ok") (not k) (fx= rc 0))))
+
+;; Return the ACR probe source verifying explicit kill, prompt (<5s) inherited-stdout sweep, plain compat, and exit-actor PGID kill.
+(def acr-probe-src () -> str
+  (cat
+    "(import acr_supervisor :as sup)\n"
+    "(def pid-gone-p ((p str) (n i64)) -> bool (!fs-ro !actors)\n"
+    "  (if (null (sys-stat (cat \"/proc/\" p))) t\n"
+    "    (if (fx<= n 0) nil (progn (recv-match ((:after 20) t)) (pid-gone-p p (fx- n 1))))))\n"
+    "(def chk-kill () -> bool (!fs-ro !exec !actors)\n"
+    "  (let* ((h (proc-spawn-pgrp (list \"/bin/sh\" \"-c\" \"sleep 60 </dev/null >/dev/null 2>&1 & echo $!; sleep 60\")))\n"
+    "         (p (proc-read-line h))\n"
+    "         (al (and (not (null p)) (fx> (len p) 0) (not (null (sys-stat (cat \"/proc/\" p))))))\n"
+    "         (k1 (proc-kill-pgrp h))\n"
+    "         (rc (proc-wait h))\n"
+    "         (k2 (proc-kill-pgrp h))\n"
+    "         (g (if (null p) nil (pid-gone-p p 50))))\n"
+    "    (and al k1 (fx= rc 137) (not k2) g)))\n"
+    "(def chk-inh () -> bool (!io !fs-ro !exec !actors)\n"
+    "  (let* ((h (proc-spawn-pgrp (list \"/bin/sh\" \"-c\" \"sleep 60 </dev/null & echo $!; exit 0\")))\n"
+    "         (p (proc-read-line h))\n"
+    "         (t0 (sys-time-ns))\n"
+    "         (rc (proc-wait h))\n"
+    "         (dt (fx- (sys-time-ns) t0))\n"
+    "         (g (if (null p) nil (pid-gone-p p 50))))\n"
+    "    (and (not (null p)) (fx> (len p) 0) (fx= rc 0) (fx< dt 5000000000) g)))\n"
+    "(def chk-plain () -> bool !exec\n"
+    "  (let* ((h (proc-spawn (list \"/bin/sh\" \"-c\" \"echo ok\")))\n"
+    "         (ln (proc-read-line h)) (k (proc-kill-pgrp h)) (rc (proc-wait h)))\n"
+    "    (and (equal ln \"ok\") (not k) (fx= rc 0))))\n"
+    "(def chk-act () -> bool (!fs-ro !exec !actors)\n"
+    "  (let* ((par (self))\n"
+    "         (w (spawn (lambda () -> bool\n"
+    "                     (let* ((h (proc-spawn-pgrp (list \"/bin/sh\" \"-c\" \"sleep 60 </dev/null & echo $!; sleep 60\")))\n"
+    "                            (p (proc-read-line h)))\n"
+    "                       (send par (vec 'gc p)) (proc-read-line h) (proc-wait h) t)) nil))\n"
+    "         (_m (monitor w))\n"
+    "         (p (recv-match ((vec 'gc x) x) ((:after 3000) nil))))\n"
+    "    (if (or (null p) (fx= (len p) 0)) (progn (sup/exit-actor w 'kill) nil)\n"
+    "      (let* ((al (not (null (sys-stat (cat \"/proc/\" p)))))\n"
+    "             (_k (sup/exit-actor w 'kill))\n"
+    "             (dn (recv-match ((list 'down f _) :when (equal f w) t) ((:after 3000) nil)))\n"
+    "             (g (pid-gone-p p 50)))\n"
+    "        (and al dn g)))))\n"
+    "(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)\n"
+    "  (if (and (chk-kill) (chk-inh) (chk-plain) (chk-act)) 0 1))\n"))
+
+;; Return a minimal grouped 256 KiB pipe-burst probe run under seccomp waitid->EPERM (verifies drain never deadlocks).
+(def waitid-eperm-probe-src () -> str
+  (cat
+    "(def xa-cli-main () -> i64 (!io !exec)\n"
+    "  (let* ((h (proc-spawn-pgrp (list \"/bin/sh\" \"-c\" \"exec dd if=/dev/zero bs=4096 count=64 2>/dev/null\")))\n"
+    "         (t0 (sys-time-ns))\n"
+    "         (rc (proc-wait h))\n"
+    "         (dt (fx- (sys-time-ns) t0)))\n"
+    "    (if (and (fx= rc 0) (fx< dt 5000000000)) 0 1)))\n"))
+
+;; Run a compiled probe under a bounded seccomp cBPF filter returning EPERM on SYS_waitid; returns 'pass, 'skip, or 'fail.
+(def run-under-waitid-eperm ((bin str)) -> sym (!io !fs-ro !exec)
+  (let ((py (cond
+              ((not (null (sys-stat "/usr/bin/python3"))) "/usr/bin/python3")
+              ((not (null (sys-stat "/bin/python3"))) "/bin/python3")
+              (t nil)))
+        (tmo (cond
+               ((not (null (sys-stat "/usr/bin/timeout"))) "/usr/bin/timeout")
+               ((not (null (sys-stat "/bin/timeout"))) "/bin/timeout")
+               (t nil))))
+    (if (or (null py) (null tmo))
+      'skip
+      (let* ((script
+               (cat
+                 "import ctypes, os, platform, struct, sys\n"
+                 "try:\n"
+                 "  libc = ctypes.CDLL(None, use_errno=True)\n"
+                 "  prctl = libc.prctl\n"
+                 "except Exception:\n"
+                 "  sys.exit(92)\n"
+                 "nr = 247 if platform.machine() == 'x86_64' else (95 if platform.machine() == 'aarch64' else -1)\n"
+                 "if nr < 0: sys.exit(91)\n"
+                 "insns = struct.pack('HBBI'*4, 0x20,0,0,0, 0x15,0,1,nr, 0x06,0,0,0x00050001, 0x06,0,0,0x7fff0000)\n"
+                 "buf = ctypes.create_string_buffer(insns)\n"
+                 "fprog = struct.pack('H6xQ', 4, ctypes.addressof(buf))\n"
+                 "if prctl(38, 1, 0, 0, 0) != 0 or prctl(22, 2, ctypes.c_char_p(fprog), 0, 0) != 0: sys.exit(92)\n"
+                 "os.execv(sys.argv[1], [sys.argv[1]])\n"))
+             (r (sys-exec (list tmo "10" py "-c" script bin) ""))
+             (rc (at r 0)))
+        (cond
+          ((fx= rc 0) 'pass)
+          ((or (fx= rc 91) (fx= rc 92)) 'skip)
+          (t 'fail))))))
+
+;; Compile and run the ACR probe, --caps io denial, and seccomp waitid->EPERM 256 KiB pipe-drain tests (both stock & ACR).
+(def run-compiler-lanes () -> (tuple sym sym) (!io !fs !fs-ro !exec)
+  (let ((alien-bin (if (not (null (sys-stat "build/alien"))) "build/alien" nil)))
+    (if (null alien-bin)
+      (progn (print "[SKIP] proc-spawn-pgrp ACR/caps/waitid-EPERM lanes: build/alien not found\n") (vec 'skip 'skip))
+      (let* ((tag (cat (str (sys-time-ns)) "-" (sh/rand-hex 4)))
+             (src (cat "/tmp/alien-pgrp-acr-" tag ".aln"))
+             (bin (cat "/tmp/alien-pgrp-acr-" tag))
+             (cap-src (cat "/tmp/alien-pgrp-cap-" tag ".aln"))
+             (cap-bin (cat "/tmp/alien-pgrp-cap-" tag))
+             (ep-src (cat "/tmp/alien-pgrp-ep-" tag ".aln"))
+             (ep-s-bin (cat "/tmp/alien-pgrp-eps-" tag))
+             (ep-a-bin (cat "/tmp/alien-pgrp-epa-" tag))
+             (_w1 (write-file src (acr-probe-src)))
+             (_w2 (write-file cap-src "(def xa-cli-main () -> i64 !io (let ((h (proc-spawn-pgrp (list \"/bin/true\")))) (proc-kill-pgrp h) 0))\n"))
+             (_w3 (write-file ep-src (waitid-eperm-probe-src)))
+             (b (sys-exec (list alien-bin "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" src "--out-elf" bin) ""))
+             (r (if (fx= (at b 0) 0) (sys-exec (list bin) "") (vec 1 "" "")))
+             (c (sys-exec (list alien-bin "--strict-types" "--caps" "io" "--file" cap-src "--out-elf" cap-bin) ""))
+             (bs (sys-exec (list alien-bin "--strict-types" "-O2" "--file" ep-src "--out-elf" ep-s-bin) ""))
+             (ba (sys-exec (list alien-bin "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" ep-src "--out-elf" ep-a-bin) ""))
+             (es (if (fx= (at bs 0) 0) (run-under-waitid-eperm ep-s-bin) 'fail))
+             (ea (if (fx= (at ba 0) 0) (run-under-waitid-eperm ep-a-bin) 'fail))
+             (acr-st (if (and (fx= (at b 0) 0) (fx= (at r 0) 0) (not (fx= (at c 0) 0))) 'pass 'fail))
+             (ep-st (cond
+                      ((or (eq es 'fail) (eq ea 'fail)) 'fail)
+                      ((and (eq es 'pass) (eq ea 'pass)) 'pass)
+                      (t (progn (print "[SKIP] proc-spawn-pgrp waitid->EPERM seccomp lane unavailable\n") 'skip)))))
+        (sys-unlink src)
+        (sys-unlink bin)
+        (sys-unlink cap-src)
+        (sys-unlink cap-bin)
+        (sys-unlink ep-src)
+        (sys-unlink ep-s-bin)
+        (sys-unlink ep-a-bin)
+        (vec acr-st ep-st)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (null (sys-stat "/proc"))
+    (progn (print "[SKIP] proc-spawn-pgrp test requires Linux /proc\n") 0)
+    (let* ((s1 (stock-explicit-kill))
+           (s2 (stock-inherited-stdout-sweep))
+           (s3 (stock-plain-compat))
+           (lanes (run-compiler-lanes))
+           (acr-st (at lanes 0))
+           (ep-st (at lanes 1)))
+      (if (and s1 s2 s3 (not (eq acr-st 'fail)) (not (eq ep-st 'fail)))
+        (progn
+          (print (cat "[PASS] proc-spawn-pgrp: stock=pass acr=" (str acr-st) " waitid-eperm=" (str ep-st) "\n"))
+          0)
+        (progn
+          (print (cat "[FAIL] s1=" (str s1) " s2=" (str s2) " s3=" (str s3) " acr=" (str acr-st) " ep=" (str ep-st) "\n"))
+          1)))))

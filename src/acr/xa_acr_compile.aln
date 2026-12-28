@@ -1548,7 +1548,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
       "udp_recv_from" "udp_recv_batch" "udp_send_batch"
       "udp_set_gro" "udp_send_gso" "udp_recv_gro" "udp_close" "read_file" "write_file" "append_file" "bytes_write_file" "sys_stat" "sys_mkdir"
       "sys_rename" "sys_unlink" "sys_lstat" "sys_readlink" "sys_getcwd" "sys_readdir" "sys_exec"
-      "proc_spawn" "proc_write" "proc_read_line" "proc_wait" "fd_fdatasync" "fd_open" "fd_close"
+      "proc_spawn" "proc_spawn_pgrp" "proc_kill_pgrp" "proc_write" "proc_read_line" "proc_wait" "fd_fdatasync" "fd_open" "fd_close"
       "sys_fd_read_bytes" "sys_fd_write_bytes" "write_stdout" "read_line"
       "sys_readdir_result" "sys_rename_noreplace" "fd_fsync" "fd_pread" "fd_pwrite" "fd_size" "fd_mmap_ro" "fd_munmap" "fd_fallocate_keep_size")
     (xa-acr-win-dio-bclo-fn-lbls (xa-acr-all-bclo-fn-lbls (map)))

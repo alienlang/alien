@@ -1333,15 +1333,15 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-u56-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
-- **[`u8-vec-u64-at`](../src/air/rt/xa_air_rt_w1_fd.aln#L650):**
+- **[`u8-vec-u64-at`](../src/air/rt/xa_air_rt_w1_fd.aln#L651):**
   - **Signature:** `(u8-vec-u64-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 64-bit little-endian integer (`[0, 2^64 - 1]`) at byte offset `off` (`0 <= off <= len - 8`); borrows `!u8-vec` read-only, tags values `< 2^60` inline, and keeps results unboxed in raw `i64` registers when consumed by `u64` operations across x86-64, AArch64, and Wasm32. Modeled bit-exactly in `alien-lean`.
-- **[`u8-vec-msb16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L654):**
+- **[`u8-vec-msb16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L655):**
   - **Signature:** `(u8-vec-msb16-mask v off)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` has bit 7 (`0x80`) set; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
-- **[`u8-vec-eq16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L663):**
+- **[`u8-vec-eq16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L664):**
   - **Signature:** `(u8-vec-eq16-mask v off byte)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` equals `(byte & 255)`; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + broadcast + `pcmpeqb` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.splat`/`i8x16.eq`/`i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
@@ -2612,19 +2612,27 @@ The descriptions below describe Linux unless they name another platform. Windows
   - **Cap:** `!exec`
   - **Description:** Deadlock-free concurrent subprocess execution, on Linux and Apple only. Windows x64 has no subprocesses, so `--acr` rejects the call while compiling and stock raises `File I/O error`. The mechanism is `pipe2(O_CLOEXEC)` feeding `stdin-str` to `argv-list` (non-empty string list; `argv[0]` with `/` runs verbatim, bare names resolve only in `/usr/bin`, `/bin`, `/usr/local/bin`; failed `execve` exits `127`).
   - **Limits:** `> 1,048,576` argv entries or `> 16 MiB` total strings (incl. NULs) raise before spawning; smaller calls hit kernel `E2BIG` (exit `127`).
-- **[`proc-spawn`](../src/xa_air_rt_w1_sys.aln#L276):**
+- **[`proc-spawn`](../src/xa_air_rt_w1_sys.aln#L312):**
   - **Signature:** `(proc-spawn argv-list)`
   - **Cap:** `!exec`
   - **Description:** Spawn a child process with streaming stdin/stdout pipes (`pipe2(O_CLOEXEC)`, stderr inherited) and return a generation-pinned integer handle (64-slot table). Same bare-name resolution (`/usr/bin`, `/bin`, `/usr/local/bin`), no-embedded-NUL validation and `argv-list` limits as `sys-exec`.
-- **[`proc-write`](../src/xa_air_rt_w1_sys.aln#L316):**
+- **[`proc-spawn-pgrp`](../src/xa_air_rt_w1_sys.aln#L313):**
+  - **Signature:** `(proc-spawn-pgrp argv-list)`
+  - **Cap:** `!exec`
+  - **Description:** POSIX-only (Linux and macOS) opt-in process-group variant of `proc-spawn`. Establishes a dedicated process group (`PGID == child PID`) via `setpgid(0, 0)` + `setpgid(pid, pid)` on Linux and `POSIX_SPAWN_SETPGROUP` on macOS, failing closed with `File I/O error` if group creation fails or on Windows. Returns a generation-pinned handle compatible with `proc-write`, `proc-read-line`, `proc-kill-pgrp`, and `proc-wait`. Under ACR, forced actor exit (`exit-actor 'kill`) sends `SIGKILL` to `-pgid` whenever the actor is killed during an active dirty-I/O subprocess call on that handle (actors idle outside subprocess I/O must explicitly call `proc-kill-pgrp` / `proc-wait`). When `proc-wait` observes the group leader exit via `waitid(P_PID, pid, WEXITED|WNOWAIT)` (including during stdout draining when a grandchild inherits stdout), it sends `SIGKILL` to `-pgid` before reaping the leader via `wait4(2)`. If `waitid(2)` cannot observe leader exit (for example `EPERM`/`ENOSYS` under seccomp or `ECHILD` when `SIGCHLD` is ignored), `proc-wait` continues draining stdout to EOF (so a pipe-writing child never deadlocks, though an inherited grandchild writer can keep `proc-wait` blocked until EOF) and skips the `-pgid` sweep.
+- **[`proc-kill-pgrp`](../src/xa_air_rt_w1_sys.aln#L314):**
+  - **Signature:** `(proc-kill-pgrp handle)`
+  - **Cap:** `!exec`
+  - **Description:** Send `SIGKILL` to the process group of a live `proc-spawn-pgrp` handle under the process table lock (zero PID-reuse race). Returns `t` if `handle` is still live (before `proc-wait` claims and invalidates it), was created by `proc-spawn-pgrp`, and `kill(-pgid, SIGKILL)` returned `0`; returns `nil` for plain `proc-spawn` handles, retired or wait-claimed handles, failed `kill`, or on Windows. Raises `LispError` on non-integer handles.
+- **[`proc-write`](../src/xa_air_rt_w1_sys.aln#L320):**
   - **Signature:** `(proc-write handle data)`
   - **Cap:** `!exec`
   - **Description:** Write binary-safe string `data` (all bytes, `EINTR`-safe) to the child's stdin pipe, or pass `nil` to close child stdin (sending EOF; idempotent). Returns `t`, or raises `LispError` on stale handle, closed stdin, or write error (`EPIPE`).
-- **[`proc-read-line`](../src/xa_air_rt_w1_sys.aln#L330):**
+- **[`proc-read-line`](../src/xa_air_rt_w1_sys.aln#L334):**
   - **Signature:** `(proc-read-line handle)`
   - **Cap:** `!exec`
   - **Description:** Read one `\n`-terminated line from the child's stdout pipe (stripping `\r\n`, dynamic buffer growth up to 16 MiB, `EINTR`-safe). Returns a string, `nil` on EOF, or raises `LispError` on stale handle or >16 MiB line.
-- **[`proc-wait`](../src/xa_air_rt_w1_sys.aln#L346):**
+- **[`proc-wait`](../src/xa_air_rt_w1_sys.aln#L350):**
   - **Signature:** `(proc-wait handle)`
   - **Cap:** `!exec`
   - **Description:** Close the child's stdin, drain its unread stdout (with no size cap, so a child that is still writing never gets `SIGPIPE`), reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled).
@@ -2728,6 +2736,10 @@ Low-level positional file-descriptor operations and generation-pinned read-only 
   - **Signature:** `(fd-ftruncate fd size)`
   - **Cap:** `!fs`
   - **Description:** Truncate or extend open `fd` to `size` bytes via `ftruncate(2)`; returns `0` or `-errno`. On Win64 a descriptor opened with `APPEND` keeps write access to its file for this, also after the file was deleted, and returns `-13` where permissions grant only appending.
+- **[`fd-fchmod`](../src/air/rt/xa_air_rt_w1_fd.aln#L387):**
+  - **Signature:** `(fd-fchmod fd mode)`
+  - **Cap:** `!fs`
+  - **Description:** Change permission bits on an already-open file descriptor `fd` via `fchmod(2)` (`EINTR`-retried) without reopening any pathname (eliminates TOCTOU symlink/FIFO reopen hazards and bypasses `umask`). Validates `0 <= fd <= 2147483647` (returning `-9` / `-EBADF` otherwise) and `0 <= mode <= 4095` (`0o7777`, returning `-22` / `-EINVAL` otherwise); returns `0` or `-errno`. Supported on Linux and macOS; returns `-38` (`-ENOSYS`) at runtime on Windows; rejected at compile time by the Wasm backend.
 - **`fd-fallocate`:**
   - **Signature:** `(fd-fallocate fd off len)`
   - **Cap:** `!fs`

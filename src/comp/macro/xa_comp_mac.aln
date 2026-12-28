@@ -643,7 +643,7 @@
 
 ;; Builtin table partition for `fd-*` file descriptor I/O builtins.
 (def- xa-builtin-info-fd (name)
-  (xa-bi-tbl name " fd-open:3 fd-openat:4 fd-unlinkat:3 fd-fstat:1 fd-fstatat:3 fd-fsync:1 fd-readdir:1 fd-mkdirat:3 fd-renameat2:5 fd-close:1 fd-size:1 fd-pread:3 fd-pwrite:3 fd-write-append:2 fd-pread-u8:3 fd-pwrite-u8:5 fd-pwrite-u8-slice:5:rt_b_fd_pwrite_u8:rt_clo_fd_pwrite_u8_slice fd-fdatasync:1 fd-ftruncate:2 fd-fallocate:3 fd-fallocate-keep-size:3 fd-fsync-dir:1 fd-flock:2 fd-mmap-ro:3 fd-munmap:1 fd-mmap-len:1 fd-mmap-read-u8:3 fd-mmap-read-i64:2 fd-mmap-read-i64-vec:3 fd-mmap-read-f64-vec:3 fd-mmap-read-i32-vec:3 fd-mmap-read-f32-vec:3 "))
+  (xa-bi-tbl name " fd-open:3 fd-openat:4 fd-unlinkat:3 fd-fstat:1 fd-fstatat:3 fd-fsync:1 fd-readdir:1 fd-mkdirat:3 fd-renameat2:5 fd-close:1 fd-size:1 fd-pread:3 fd-pwrite:3 fd-write-append:2 fd-pread-u8:3 fd-pwrite-u8:5 fd-pwrite-u8-slice:5:rt_b_fd_pwrite_u8:rt_clo_fd_pwrite_u8_slice fd-fdatasync:1 fd-ftruncate:2 fd-fchmod:2 fd-fallocate:3 fd-fallocate-keep-size:3 fd-fsync-dir:1 fd-flock:2 fd-mmap-ro:3 fd-munmap:1 fd-mmap-len:1 fd-mmap-read-u8:3 fd-mmap-read-i64:2 fd-mmap-read-i64-vec:3 fd-mmap-read-f64-vec:3 fd-mmap-read-i32-vec:3 fd-mmap-read-f32-vec:3 "))
 
 ;; Builtin table partition (`m*`): HAMT map, actor monitor, mmap, and list member ops.
 (def- xa-builtin-info-m (name)
@@ -655,7 +655,7 @@
 
 ;; Builtin table partition (`p*`): pair/pid predicates, I/O print, parallel map/fold, and Lisp parser.
 (def- xa-builtin-info-p (name)
-  (xa-bi-tbl name " put:3 pairp:1 print:-1 print-err:-1 pidp:1 pmap:2 pmap-vec:2 pfold:4 parse-lisp:1 proc-spawn:1 proc-write:2 proc-read-line:1 proc-wait:1 "))
+  (xa-bi-tbl name " put:3 pairp:1 print:-1 print-err:-1 pidp:1 pmap:2 pmap-vec:2 pfold:4 parse-lisp:1 proc-spawn:1 proc-spawn-pgrp:1 proc-kill-pgrp:1 proc-write:2 proc-read-line:1 proc-wait:1 "))
 
 ;; Builtin table partition (`r*`): list reverse, file/stdin reads, and actor mailbox recv.
 (def- xa-builtin-info-r (name)
@@ -1966,7 +1966,7 @@
        (120 " fx-:br fx+:2r fx*:2r fx/:2r fxmod:2r fxand:2r fxor:2r fxxor:2r fxshl:2r fxshr:2r fx<:2s fx>:2s fx<=:2s fx>=:2s fx=:2s ")
        (54 " f64-vec-len:1r f64p:1s f64-vecp:1s f64<:2s f64>:2s f64=:2s f64->str:1t f64:1e f64sqrt:1e f64-floor:1e f64-ceil:1e f64-trunc:1e f64-vec-sum:1e f64+:2e f64-:2e f64*:2e f64/:2e f64-vec-ref:2e f64-vec-dot:2e f64-vec-dot-sel:3e f64-vec-mask-dot:4e f64-vec-from-list:1f f64-vec-add:2f f64-vec-mul:2f f64-vec-scale:2f f64-vec-axpy:3f f64-vec-set:3f f64-vec-mul-add1:3f f64-vec-scatter-add:5f f64-beam-merge:7f f64-beam-reset:4f f64-beam-pop:2f f64-beam-sort:3f f64-vec-filter-sel:5i f64-vec-mask-filter:6j ")
        (102 " ffi-null-ptr:0r ffi-alloc-buf:1r ffi-secret-alloc:1r ffi-handle-new:1r ffi-handle-poison:1r ffi-handle-free:1r ffi-handle-valid-p:1r ffi-ptr-add:2r ffi-read-i64:2r ffi-read-i64-fx:2r ffi-read-i32:2r ffi-read-u32:2r ffi-read-u16:2r ffi-read-u32-be:2r ffi-read-u8:2r ffi-atomic-load-acq-u32:2r ffi-crc32c:2r ffi-zeroize!:2r ffi-handle-set:2r ffi-handle-put:2r ffi-write-bytes:3r ffi-find-json-special:3r ffi-skip-json-ws:3r ffi-memcpy:3r ffi-memmove:3r ffi-memset:3r ffi-write-f64-vec:3r ffi-write-i64-vec:3r ffi-write-i32-vec:3r ffi-crc32:3r ffi-crc32c-update:3r ffi-atomic-xadd-u32!:3r ffi-write-leb128:4r ffi-write-zigzag:4r ffi-write-i64-dec:4r ffi-find-byte:4r ffi-atomic-cas-u32!:4r ffi-copy-at:5r ffi-parse-i64-to:5r ffi-parse-f64-to:5r ffi-read-leb128-to:5r ffi-read-zigzag-to:5r ffi-read-zigzag-array:5r ffi-write-zigzag-from:5r ffi-write-zigzag-array:5r ffi-scan-copy-json-str:6r ffi-span-eq:3s ffi-memeq:5s ffi-ptr-null?:1s ffi-read-str:2t ffi-read-u64:2a ffi-read-ptr:2a ffi-read-u64-be:2a ffi-atomic-load-acq-i64:2a ffi-atomic-xadd-i64!:3a ffi-atomic-cas-i64!:4a ffi-xxh64:3a ffi-ext-bytes-wrap:1b ffi-read-f64:2e ffi-read-f32:2e ffi-f64-dot-ptr:3e ffi-read-f64-vec:2f ffi-read-f64-vec-into!:3f ffi-read-i64-vec:2h ffi-read-i32-vec:2i ffi-read-i32-vec-into!:3i ffi-read-bytes:2j ffi-read-bytes-into!:3j ffi-read-cstr:2k ")
-       ((51 100 105 117) " f32-vec-len:1r f32-vecp:1s f32-round:1e f32-vec-sum:1e f32-vec-ref:2e f32-vec-dot:2e f32-vec-dot-at:5e f32-vec-dot-batch:8f f32-vec-dot-rows:7f f32-beam-step:af f32-beam-search:af f32-vec-from-list:1g f32-vec-make:2g f32-vec-add:2g f32-vec-scale:2g f32-vec-set:3g f32-vec-rng-select:ai fd-mmap-read-f64-vec:3f fd-mmap-read-f32-vec:3g fd-mmap-read-i64-vec:3h fd-mmap-read-i32-vec:3i fd-mmap-read-u8:3j fixnump:1s functionp:1s futurep:1s ")
+       ((51 100 105 117) " f32-vec-len:1r f32-vecp:1s f32-round:1e f32-vec-sum:1e f32-vec-ref:2e f32-vec-dot:2e f32-vec-dot-at:5e f32-vec-dot-batch:8f f32-vec-dot-rows:7f f32-beam-step:af f32-beam-search:af f32-vec-from-list:1g f32-vec-make:2g f32-vec-add:2g f32-vec-scale:2g f32-vec-set:3g f32-vec-rng-select:ai fd-fchmod:2r fd-mmap-read-f64-vec:3f fd-mmap-read-f32-vec:3g fd-mmap-read-i64-vec:3h fd-mmap-read-i32-vec:3i fd-mmap-read-u8:3j fixnump:1s functionp:1s futurep:1s ")
        (else nil)))
     (105 " i32-vec-len:1r i32-vec-ref:2r i32-vec-cms3-sum:4r i32-vecp:1s i32-vec-hist:4h i32-vec-from-list:1i i32-vec-make:2i i32-vec-add:2i i32-vec-set:3i i32-vec-filter-sel:4i i32-vec-filter-range:5i i32-vec-jpeg-idct8x8:5i i32-vec-simd-batch:5i i32-vec-cms3-add:5i i32-vec-vp8l-xform:6i i32-vec-pack-cond:7i i32-vec-argon2-fill-block:7i i32-vec-mask-range:5j i64-vec-len:1r i64-popcnt:1r i64-ctz:1r i64-clz:1r i64-vec-count-distinct-sel:2r i64-vecp:1s i64-vec-make:2h i64-vec-from-list:1h i64-vec-set:3h i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h i64-vec-jpeg-fdct8x8:7h integerp:1s ")
     (108 " length:1r len:1r ")
@@ -1974,7 +1974,7 @@
            " mut-bytes-len:1r mut-bytes-u8-at:2r mut-bytes-u16-at:2r mut-bytes-u32-at:2r mut-bytes-p:1s mut-bytes-i64-at:2a mut-bytes-set-u8!:3c mut-bytes-set-u16!:3c mut-bytes-set-u32!:3c mut-bytes-set-i64!:3c mut-bytes-fill!:4c mut-bytes-copy-from!:5c mut-bytes-swizzle4!:6c mut-bytes-color-conv!:9c mut-bytes-png-unfilter-row!:9c mut-bytes-yuv420-to-rgba!:9c "
            " map-len:1r mapp:1s map-has:2s make-map:0n map-from-pairs:1n map-del:2n map-merge:2n map-put:3n make-pid:2q mmap-file:1t "))
     (110 " null:1s not:1s numberp:1s number-to-string:1t ")
-    (112 (if (fx< n 4) nil " pvec-len:1r pairp:1s pvecp:1s pidp:1s pvec-empty:0o pvec-push:2o pvec-set:3o pmap-vec:2p "))
+    (112 (if (fx< n 4) nil " pvec-len:1r pairp:1s pvecp:1s pidp:1s pvec-empty:0o pvec-push:2o pvec-set:3o pmap-vec:2p proc-spawn-pgrp:1r proc-kill-pgrp:1s "))
     (115 (if (or (fx= c1 116) (fx= c1 117))
            " string-length:1r strbuf-len:1r string-find:3r stringp:1s strbufp:1s string-append:*t string-downcase:1t str:1t strbuf-to-str:1t string-ref:2t strbuf-new:1d strbuf-clear!:1d string-to-symbol:1l substring:3t sub:3t "
            " sys-wall-seconds:0r sys-eaccess-x-status:1r sys-fd-read-ptr:3r sys-fd-read-exact-ptr:3r sys-fd-write-ptr:3r sys-fd-write-bytes:4r symbolp:1s sys-eaccess-x:1s symbol-to-string:1t sys-fd-read-bytes:2j sym:1l secret-slot-aes128-hp-mask5:3r secret-slot-live-p:1s self:0q shm-ring-close:1s sha256:1t slice-len:1r slice-ref:2r slicep:1s slice-eq:2s slice-to-string:1t slice-to-symbol:1l slice:3m spawn:2q "))
